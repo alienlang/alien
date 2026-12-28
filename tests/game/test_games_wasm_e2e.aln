@@ -5,6 +5,7 @@
 ;;; and HTML <script type="module"> VM scenarios.
 ;;; Drives shared Node V8 runner tests/web/desktop_e2e_shim.mjs via games_wasm_ops_{a,b}.aln & games_html_vm_ops.aln.
 
+(import game_bridge :as b)
 (import games_html_vm_ops :as html-vm)
 (import games_wasm_ops_a :as ops-a)
 (import games_wasm_ops_b :as ops-b)
@@ -254,6 +255,54 @@
 ;; 3. Subsystems (Slab, Share, Canvas2D, Z-order, Audio, Store, Ed25519) & Rollback
 ;; ---------------------------------------------------------------------------
 
+;; Context calls of the frame in subsystems-shell-steps: name, five arguments and the style or blend mode in effect.
+(def- shell-log () -> str
+  (cat "[[\"stop\",0,\"rgba(255,0,0,1.000)\"],[\"stop\",1,\"rgba(0,0,255,1.000)\"],"
+       "[\"fillRect\",0,0,100,50,null,null],[\"beginPath\",null,null,null,null,null,\"source-over\"],"
+       "[\"roundRect\",1,2,20,6,2,\"source-over\"],"
+       "[\"fill\",null,null,null,null,null,\"rgba(255,0,0,1.000)\"],"
+       "[\"stroke\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+       "[\"beginPath\",null,null,null,null,null,\"lighter\"],"
+       "[\"arc\",5,6,7,0,6.283185307179586,\"lighter\"],"
+       "[\"fill\",null,null,null,null,null,\"rgba(255,0,0,1.000)\"],"
+       "[\"beginPath\",null,null,null,null,null,\"source-over\"],"
+       "[\"arc\",5,6,7,0,6.283185307179586,\"source-over\"],"
+       "[\"fill\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+       "[\"fillText\",\"ABCD\",1,2,null,null,\"center\"],[\"trigger\",7,1.5,0.5,-0.5,null,null]]"))
+
+;; Fail unless field key of the results is the text want.
+(def- chk-text ((sub any) (key str) (want str)) -> bool
+  (let ((got (j/jget-str sub key "missing")))
+    (chk (equal got want) (cat key ": got " got " want " want))))
+
+;; Check the host against callbacks that enter or grow the core, dirty staging memory, odd arrays and value types, bad
+;; allocations and repeated colors, and the voice timers and patches of the AudioWorklet processor.
+(def- check-host-edges ((sub any)) -> bool
+  (let ((draws (lambda ((arc str)) -> str
+                 (cat "[[\"beginPath\",null,null,null,null,null,\"source-over\"]," arc
+                      ",[\"fill\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+                      "[\"fillText\",\"ABCD\",1,2,null,null,\"center\"],[\"trigger\",7],[\"vibrate\",30]]"))))
+    (chk-text sub "agovOk" "[true,true,true,true]")
+    (chk-text sub "stale" "[\"null\",\"null\",\"null\",8,8,\"null\",\"null\",\"null\",64,64]")
+    (chk-text sub "strict" "[false,false,true,true,false]")
+    (chk-text sub "holeRow" "{\"keysDown\":0,\"keysPressed\":0,\"ptrX\":0,\"ptrY\":0,\"dtUs\":16670}")
+    (chk (j/jget-bool sub "aginOk" nil) "text and booleans must not become pointer or touch positions")
+    (chk-text sub "ticks" "[0,0,0,0,0,16.5,1]")
+    (chk-text sub "reenterLog" (draws "[\"arc\",5,6,7,0,6.283185307179586,\"source-over\"]"))
+    (chk-text sub "growLog" (draws "[\"arc\",5]"))
+    (chk (fx= (j/jget-int sub "growBytes" 0) 131072) "memory must grow during the replay and in the sound callback")
+    (chk (and (j/jget-bool sub "stageKept" nil) (j/jget-bool sub "negTouchOk" nil) (fx= (j/jget-int sub "fpGrown" -1) 0))
+         "cue render staging, negative touch count or FramePacer heap growth")
+    (chk-text sub "fills" (cat "[\"rgba(255,0,0,1.000)\",{},\"rgba(17,34,44,1.000)\",\"rgba(17,34,51,0.784)\",\"rgba(255,255,255,1.000)\","
+                               "\"rgba(255,255,255,1.000)\",{},\"rgba(255,255,255,1.000)\"]"))
+    (let ((case1 "[null,false,[\"error Error: web core allocation failed\"]]"))
+      (chk-text sub "badAlloc" (cat "[" case1 "," case1 "," case1 "]")))
+    (chk-text sub "wkRelease" "[[64,0],[65,0],[82,0],[83,0]]")
+    (chk-text sub "wkArp" "[[128,0.68],[129,0.55],[16,0.0030589583333333337],[80,0.22],[17,0.0015294791666666668],[81,0.26]]")
+    (chk-text sub "wkBadPatch" "[]")
+    (chk-text sub "wkPatchState" "[0,0,0.55,0,0.26]")
+    (chk-text sub "wkPatch" "[[128,0.5],[129,0.25]]")))
+
 ;; Verify host subsystems and rollback convergence + 100k packet fuzzer.
 (def- run-subsystems-and-rollback ((node-bin str)) -> bool (!io !exec)
   (let* ((res (ops-b/run-subsystems-and-rollback node-bin))
@@ -279,6 +328,10 @@
               (fx= (int (at fm 0)) 0) (f64= (f64 (at fm 1)) 16.5)
               (fx= (int (at fm 2)) 0) (fx= (int (at fm 3)) 1))
          "SlabRegistry, share URLs, Canvas2D hardening/Z-order, CompositeRenderer, FramePacer")
+    (chk (and (equal (j/jget-str sub "shellLog" "") (shell-log)) (fx= (j/jget-int sub "shellReplay" 0) 1)
+              (fx= (j/jget-int sub "longRows" 0) 300) (s/contains (j/jget-str sub "touchHex" "") "09000000050000000000803f00000040"))
+         (cat "Canvas2D call replay, sound once per commit, 300-row share links or touch slots: " (j/jget-str sub "shellLog" "")))
+    (check-host-edges sub)
     (chk (and (fx= (j/jget-int au "maxFrames" 0) 128) (fx= (j/jget-int au "chOut" 0) 2)
               (not (j/jget-bool au "unlockNull" t)) (fx>= (j/jget-int au "frames" 0) 128)
               (j/jget-bool au "fin" nil) (f64> (j/jget-f64 au "peak" 0.0) 0.01)
@@ -289,7 +342,9 @@
               (j/jget-bool au "bad0" nil) (j/jget-bool au "badOob" nil))
          "audio_rt synth64 DSP + step-by-step commit_seq dedup + WORLD_THEME align + rollback music/mutGen + bounds")
     (chk (and (j/jget-bool wk "ready" nil) (j/jget-bool wk "gain0" nil) (j/jget-bool wk "silent" nil)
-              (j/jget-bool wk "shimmer" nil) (j/jget-bool wk "max0Ok" nil)
+              (j/jget-bool wk "shimmer" nil) (j/jget-bool wk "max0Ok" nil) (j/jget-bool wk "sendsCore" nil)
+              (equal (j/jget-str sub "cueParams" "")
+                     "[[128,0.52],[129,0.48],[130,0.08],[131,0.015],[132,0.55],[133,0.08],[0,0.004583333333333333],[64,1],[1,0.006865833333333333],[65,0.55]]")
               (fx= (j/jget-int wk "created" 0) 1) (j/jget-bool wk "muteOk" nil) (j/jget-bool wk "unmuteOk" nil))
          "AudioWorklet processor + single-flight _initWorklet + mute/unmute sync")
     (chk (and (equal (j/jget-str st "noLocksSel" "") "memory")
@@ -349,15 +404,16 @@
                   "import { webCore, validateAgdlStrictBytes, loadWebCoreWith } from './ext/game/web/game_share.mjs';\n"
                   "import { validateAgdl, renderAgdlToCanvas2D } from './ext/game/web/alien_game_host.mjs';\n"
                   "import { rbSlot, rbTargetClamped, hashBytes32, AlienRollbackSession } from './ext/game/web/game_rollback_net.mjs';\n"
+                  "import { AlienAudioRtEngine } from './ext/game/web/game_audio.mjs';\n"
                   "assert.ok(webCore && webCore.ex, 'webCore wasm must load');\n"
                   "assert.equal(rbSlot(2147483651), 3);\n"
                   "assert.equal(rbTargetClamped(2147483650, 2147483660, 2147483655), 2147483655);\n"
                   "assert.equal(rbTargetClamped(100, 50, 60), 50);\n"
                   "assert.equal(hashBytes32(new Uint8Array([65,71,68,76])), 1127353593);\n"
                   "assert.equal(webCore.ex.ag_wc_cue_freq(19), 1046.5);\n"
-                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(12), new DataView(new ArrayBuffer(12))), false);\n"
-                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(41), new DataView(new ArrayBuffer(41))), false);\n"
-                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(131076), new DataView(new ArrayBuffer(131076))), false);\n"
+                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(12)), false);\n"
+                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(41)), false);\n"
+                  "assert.equal(validateAgdlStrictBytes(new Uint8Array(131076)), false);\n"
                   "const fakeHost = { snapshot: () => new Uint8Array(16), restore: () => 0, stepAndRender: async () => ({ tick: 1 }) };\n"
                   "const sessHi = new AlienRollbackSession(fakeHost, 0);\n"
                   "sessHi.currentTick = 2147483650; sessHi.confirmedTick = 2147483650; sessHi._pruneCursor = 2147483650;\n"
@@ -435,18 +491,25 @@
                   "  [[0x7ffffffc, 0x7ffffff4, 0x7ffffff4], [0x80000018, 0x80000010, 0x80000010], [0xffffffff, 4, 4]]);\n"
                   "assert.equal(hashBytes32(new Uint8Array(262145)), 3900464415);\n"
                   "{\n"
-                  "  // A missing core is loaded once more; a core without the kernel, or with the one of the previous release, fails closed with a clear error.\n"
+                  "  // A missing core, a core without the kernel, or the one of the previous release fails closed with a clear error.\n"
                   "  const previous = ['init', 'advance', 'prune', 'begin', 'end', 'accept', 'fail', 'rewind', 'resim'].map((n) => `ag_wc_rbs_${n}() { return 0; }`);\n"
                   "  const { mkdtempSync, writeFileSync, copyFileSync, rmSync } = await import('node:fs');\n"
-                  "  for (const [stubCore, loads] of [['null', 1], ['{ ex: {} }', 0], [`{ bufPtr: 0, ex: { memory: { buffer: new ArrayBuffer(4096) }, ${previous} } }`, 0]]) {\n"
+                  "  for (const stubCore of ['null', '{ ex: {} }', `{ bufPtr: 0, ex: { memory: { buffer: new ArrayBuffer(4096) }, ${previous} } }`]) {\n"
                   "    const dir = mkdtempSync('/tmp/ag-core-load-');\n"
                   "    copyFileSync('ext/game/web/game_rollback_net.mjs', dir + '/game_rollback_net.mjs');\n"
                   "    writeFileSync(dir + '/alien_game_host.mjs', `export const webCore = ${stubCore}; export function encodeAgin() {}\\n`);\n"
-                  "    writeFileSync(dir + '/game_share.mjs', `export async function loadWebCoreWith() { globalThis.__loads = (globalThis.__loads || 0) + 1; return (await import('${process.cwd()}/ext/game/web/game_share.mjs')).webCore; }\\n`);\n"
-                  "    globalThis.__loads = 0;\n"
                   "    const mod = await import(dir + '/game_rollback_net.mjs');\n"
-                  "    if (loads) assert.equal(mod.rbSlot(19), 3); else assert.throws(() => new mod.AlienRollbackSession({}), /current alien_games_web_core/);\n"
-                  "    assert.equal(globalThis.__loads, loads);\n"
+                  "    assert.throws(() => new mod.AlienRollbackSession({}), /current alien_games_web_core/);\n"
+                  "    rmSync(dir, { recursive: true });\n"
+                  "  }\n"
+                  "  // In a browser the shared loader fetches a missing core once more, and only once.\n"
+                  "  const { process: proc, fetch: realFetch } = globalThis, core = readFileSync('build/games/alien_games_web_core.wasm');\n"
+                  "  for (const [good, loads] of [[2, true], [3, false]]) {\n"
+                  "    const dir = mkdtempSync('/tmp/ag-core-retry-'); let gets = 0;\n"
+                  "    copyFileSync('ext/game/web/game_share.mjs', dir + '/game_share.mjs');\n"
+                  "    globalThis.process = undefined; globalThis.fetch = async () => (++gets === good ? new Response(core) : new Response('', { status: 503 }));\n"
+                  "    const mod = await import(dir + '/game_share.mjs').finally(() => { globalThis.process = proc; globalThis.fetch = realFetch; });\n"
+                  "    assert.deepEqual([!!mod.webCore, gets], [loads, 2]);\n"
                   "    rmSync(dir, { recursive: true });\n"
                   "  }\n"
                   "}\n"
@@ -457,6 +520,16 @@
                   "assert.equal(await ex.receiveRemoteBundle([{ tick: 0xffffffee, input: { keysDown: 4 } }]), 16);\n"
                   "assert.equal(ex.desynced, false);\n"
                   "assert.equal(hashBytes32(new Array(262145)), 3900464415);\n"
+                  "const bad = new Uint8Array(64), bv = new DataView(bad.buffer);\n"
+                  "bv.setUint32(0, 0x4c444741, true); bv.setUint16(4, 1, true); bv.setUint32(8, 1, true);\n"
+                  "bv.setUint32(12, 64, true); bv.setUint32(16, 360, true); bv.setUint32(20, 640, true);\n"
+                  "bv.setUint32(40, 3, true); bv.setFloat32(44, Number.NaN, true); bv.setFloat32(48, 10, true); bv.setFloat32(52, 5, true);\n"
+                  "assert.equal(validateAgdl(bad), null);\n"
+                  "bv.setFloat32(44, 10, true); bv.setFloat32(52, -5, true); assert.equal(validateAgdl(bad), null);\n"
+                  "bv.setFloat32(52, 5, true); assert.ok(validateAgdl(bad) !== null);\n"
+                  "const au = new AlienAudioRtEngine(); await au.initWasm(new Uint8Array(readFileSync('build/games-site/assets/adsp_game_sfx.unshared.wasm')));\n"
+                  "const p1 = au.renderCuePcm(1, 1.0), p19 = au.renderCuePcm(19, 1.0);\n"
+                  "assert.ok(p1 && p19 && p19.frames > p1.frames);\n"
                   "// R5 M1/M2: monotonic deadline (event-loop starved + abort-ignoring stream) & strict Content-Length regex\n"
                   "let instCalled = false, abCalls = 0, reads = 0;\n"
                   "const wcBytes = readFileSync('build/games/alien_games_web_core.wasm');\n"
@@ -540,7 +613,64 @@
          (cat "R6 webCore monotonic deadline / reader cancel regression failed: " (at r 2)))
     t))
 
-;; Run Titan Defense HTML pointer handler, SW v9 atomic/scoped cache, and no-Wasm fail-closed checks.
+;; Call each (path args) case and push the ones whose error does not name the web core onto "open".
+(def- no-core-cases ((cases (list any))) -> (list any)
+  (if (null cases)
+    nil
+    (let* ((c (car cases)) (path (car c)))
+      (cons (b/s-try-blk
+              (list (b/s-let "msg" "no error") (b/s-call0 path (car (cdr c))))
+              "e" (list (b/s-mut "msg" (b/rp (list "e" "err"))))
+              (list (b/s-if (b/jnot (b/jinc (b/r "msg") "requires a current alien_games_web_core.wasm"))
+                      (list (b/s-push "open" (b/jlist (list (b/jlist path) (b/r "msg"))))))))
+            (no-core-cases (cdr cases))))))
+
+;; Load the web host with ALIEN_DISABLE_WEB_CORE=1. No kernel has a JS twin, so every entry point must name the missing
+;; module instead of guessing; "open" lists the ones that do not, and any drawing.
+(def- no-core-steps () -> (list any)
+  (let* ((url "https://x.test/")
+         (cases (list
+           (list (list "h" "boot") (list (b/u8 8)))
+           (list (list "gh" "encodeAgin") nil)
+           (list (list "gh" "encodeAgovParamsOnly") (list 1 (b/jlist (list 1.5))))
+           (list (list "gh" "parseParamContract") (list (b/r "agpc")))
+           (list (list "au" "renderCuePcm") (list 1 1))
+           (list (list "au" "playCue") (list 1))
+           (list (list "rb" "rbTargetClamped") (list 100 50 60))
+           (list (list "mk" "pacer") nil)
+           (list (list "gh" "encodeAgmpShareUrl") (list url "a"))
+           (list (list "gh" "encodeReplayShareUrl") (list url 1 (b/jvec)))
+           (list (list "gh" "decodeAgmpFromLocation") (list "?agmp=QQ"))
+           (list (list "gs" "validateAgdlStrictBytes") (list (b/u8 40))))))
+    (append
+      (list
+        (b/s-set (list "process" "env") "ALIEN_DISABLE_WEB_CORE" "1")
+        (b/s-imp "gh" "ext/game/web/alien_game_host.mjs")
+        (b/s-imp "gs" "ext/game/web/game_share.mjs")
+        (b/s-imp "ga" "ext/game/web/game_audio.mjs")
+        (b/s-imp "rb" "ext/game/web/game_rollback_net.mjs")
+        (b/s-let "open" (b/jvec))
+        (b/s-if (b/jne (b/rp (list "gs" "webCore")) (b/jn)) (list (b/s-push "open" "web core loaded")))
+        (b/s-read "sfx" "build/games-site/assets/adsp_game_sfx.unshared.wasm" "bin")
+        (b/s-new "h" (list "gh" "AlienGameHost") nil)
+        (b/s-new "agpc" (list "global" "Uint8Array") (list 1544))
+        (b/s-new "au" (list "ga" "AlienAudioRtEngine") nil)
+        (b/s-call0 (list "au" "initWasm") (list (b/r "sfx")))
+        (b/s-set "au" "ctx" (b/jmap (list (cons "state" "running"))))
+        (b/s-set "au" "workletReady" (b/jt))
+        (b/s-set "au" "workletNode" (b/jmap (list (cons "port" (b/jmap nil)))))
+        (b/s-let "mk" (b/jmap (list (cons "pacer" (b/jfn nil (list (b/s-new "p" (list "gh" "FramePacer") nil)) (b/r "p")))))))
+      (append (no-core-cases cases)
+        (list
+          (b/s-new "ctx" (list "global" "Proxy") (list (b/jmap nil) (b/jmap (list
+            (cons "get" (b/jfn (list "t" "k") (list (b/s-push "open" (b/r "k"))) (b/jundef)))
+            (cons "set" (b/jfn (list "t" "k") (list (b/s-push "open" (b/r "k"))) (b/jt)))))))
+          (b/s-new "dv" (list "global" "DataView") (list (b/rp (list "agpc" "buffer"))))
+          (b/s-call0 (list "gh" "renderAgdlToCanvas2D") (list (b/r "ctx") (b/jmap (list (cons "dv" (b/r "dv")) (cons "cmdCount" 1)
+            (cons "totalBytes" 48) (cons "vw" 360) (cons "vh" 640) (cons "commitSeq" 1)))))
+          (b/s-out "open" (b/jstr (b/r "open"))))))))
+
+;; Run Titan Defense HTML pointer handler, SW v10 atomic/scoped cache, and no-Wasm fail-closed checks.
 (def- run-r2-web-regressions ((node-bin str)) -> bool (!io !exec)
   (run-r2-web-core-and-rollback node-bin)
   (run-r6-deadline-clock-and-cancel node-bin)
@@ -571,7 +701,7 @@
                    "const fakeSelf = { location: { origin: 'https://example.test' }, registration: { scope }, skipWaiting: async () => {}, clients: { claim: async () => {} }, addEventListener: (k, f) => { evs[k] = f; } };\n"
                    "const fakeCaches = {\n"
                    "  open: async () => ({ addAll: async (urls) => { if (urls.some((u) => u.url.includes('web_core'))) throw new Error('404'); written.push(...urls); }, add: async (u) => { written.push(u); } }),\n"
-                   "  keys: async () => ['alien-games-pwa-v8', 'alien-games-pwa-v8::' + scope, 'alien-games-pwa-v9::' + scope, 'alien-games-pwa-v8::https://example.test/other/', 'alien-games-pwa-v9::https://example.test/other/::' + scope, 'other-app-cache'],\n"
+                   "  keys: async () => ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope, 'alien-games-pwa-v10::' + scope, 'alien-games-pwa-v9::https://example.test/other/', 'alien-games-pwa-v10::https://example.test/other/::' + scope, 'other-app-cache'],\n"
                    "  delete: async (k) => { deleted.push(k); return true; }\n"
                    "};\n"
                    "const reqs = []; class FakeReq { constructor(url, o) { this.url = url; reqs.push(o?.cache); } }\n"
@@ -579,51 +709,26 @@
                    "let pInst; evs.install({ waitUntil: (p) => { pInst = p; } });\n"
                    "await assert.rejects(pInst, /404/); assert.equal(written.length, 0);\n"
                    "let pAct; evs.activate({ waitUntil: (p) => { pAct = p; } }); await pAct;\n"
-                   "assert.deepEqual(deleted, ['alien-games-pwa-v8', 'alien-games-pwa-v8::' + scope]);\n"
+                   "assert.deepEqual(deleted, ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope]);\n"
                    "assert.ok(reqs.length > 30 && reqs.every((c) => c === 'reload'), 'precache must bypass the HTTP cache');\n"
                    "console.log('OK_R2_TITAN_SW');\n"))
-         (js2 (cat "import assert from 'node:assert/strict';\n"
-                   "import { readFileSync } from 'node:fs';\n"
-                   "import { webCore, validateAgdlStrictBytes } from './ext/game/web/game_share.mjs';\n"
-                   "import { validateAgdl } from './ext/game/web/alien_game_host.mjs';\n"
-                   "import { rbTargetClamped } from './ext/game/web/game_rollback_net.mjs';\n"
-                   "import { AlienAudioRtEngine } from './ext/game/web/game_audio.mjs';\n"
-                   "assert.equal(webCore, null);\n"
-                   "assert.equal(validateAgdlStrictBytes(new Uint8Array(12), new DataView(new ArrayBuffer(12))), false);\n"
-                   "assert.equal(validateAgdlStrictBytes(new Uint8Array(41), new DataView(new ArrayBuffer(41))), false);\n"
-                   "assert.equal(validateAgdlStrictBytes(new Uint8Array(131076), new DataView(new ArrayBuffer(131076))), false);\n"
-                   "assert.throws(() => rbTargetClamped(100, 50, 60), /alien_games_web_core/, 'rollback kernel has no JS twin');\n"
-                   "const bad = new Uint8Array(64), dv = new DataView(bad.buffer);\n"
-                   "dv.setUint32(0, 0x4c444741, true); dv.setUint16(4, 1, true); dv.setUint32(8, 1, true);\n"
-                   "dv.setUint32(12, 64, true); dv.setUint32(16, 360, true); dv.setUint32(20, 640, true);\n"
-                   "dv.setUint32(40, 3, true); dv.setFloat32(44, Number.NaN, true); dv.setFloat32(48, 10, true); dv.setFloat32(52, 5, true);\n"
-                   "assert.equal(validateAgdl(bad), null);\n"
-                   "dv.setFloat32(44, 10, true); dv.setFloat32(52, -5, true); assert.equal(validateAgdl(bad), null);\n"
-                   "dv.setFloat32(52, 5, true); assert.ok(validateAgdl(bad) !== null);\n"
-                   "const au = new AlienAudioRtEngine(); await au.initWasm(new Uint8Array(readFileSync('build/games-site/assets/adsp_game_sfx.unshared.wasm')));\n"
-                   "const p1 = au.renderCuePcm(1, 1.0), p19 = au.renderCuePcm(19, 1.0);\n"
-                   "assert.ok(p1 && p19 && p19.frames > p1.frames);\n"
-                   "console.log('OK_R2_NOWASM');\n"))
          (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js1) ""))
          (_ (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "OK_R2_TITAN_SW"))
                  (cat "R2 titan/sw regression failed: " (at r1 2))))
-         (r2 (sh/exec-env (list (cons "ALIEN_DISABLE_WEB_CORE" "1"))
-                          (list node-bin "--input-type=module" "-e" js2) ""))
-         (_ (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OK_R2_NOWASM"))
-                 (cat "R2 no-wasm fail-closed regression failed: " (at r2 2)))))
-    (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v9")
+         (r2 (j/jget-str (b/run-steps node-bin (no-core-steps) "games-no-core") "open" "missing"))
+         (_ (chk (equal r2 "[]") (cat "R2 no-wasm fail-closed regression failed: " r2))))
+    (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v10")
     t))
 
 ;; Verify Pure-Alien AGDL v1 WebGL2 decode (pass sizes, halo/capsule/rotation/z/star/ring/light goldens) and the
-;; Canvas2D depth-batch order (stable far-to-near, NaN keep-open, cmdCount cap) with and without webCore.
+;; Canvas2D depth-batch order (stable far-to-near, NaN keep-open, cmdCount cap).
 (def- run-r12-agdl-decode ((node-bin str)) -> bool (!io !exec)
   (let* ((js (cat
                  "import assert from 'node:assert/strict';\n"
                  "import { readFileSync } from 'node:fs';\n"
                  "import { webCore } from './ext/game/web/game_share.mjs';\n"
                  "import { AlienCompositeRenderer, AlienWebGL2Renderer, renderAgdlToCanvas2D } from './ext/game/web/game_render_gl.mjs';\n"
-                 "const expectWc = process.env.ALIEN_DISABLE_WEB_CORE !== '1';\n"
-                 "assert.equal(!!webCore, expectWc, 'webCore must be loaded iff ALIEN_DISABLE_WEB_CORE !== 1');\n"
+                 "assert.ok(webCore);\n"
                  "// Partial PWA upgrade safety: render/audio modules only import pre-existing v7 game_share exports.\n"
                  "const v7Exports = new Set(['agdlRecBytes', 'rgbaCss', 'webCore']);\n"
                  "for (const fp of ['./ext/game/web/game_render_gl.mjs', './ext/game/web/game_audio.mjs']) {\n"
@@ -658,16 +763,14 @@
                  "const big80 = []; for (let i = 0; i < 80; i++) big80.push(tri(0, ((i * 7) % 19) + 1, i, 0xffffffff));\n"
                  "const exp80 = big80.map((_, i) => i).sort((a, b) => (((b * 7) % 19) - ((a * 7) % 19)) || (a - b));\n"
                  "assert.deepEqual(drawOrder(mkFrame(big80).frame), exp80, 'Canvas2D depth batch order (>64 radix)');\n"
-                 "// Large-batch (>bufCap) JS radix fallback must handle 130,000 depth triangles without RangeError.\n"
-                 "{ const N = 130000, tot = 40 + N * 32, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
-                 "  d.setUint32(0, 0x4c444741, true); d.setUint16(4, 1, true); d.setUint32(8, N, true); d.setUint32(12, tot, true); d.setUint32(16, 360, true); d.setUint32(20, 640, true);\n"
+                 "// The largest valid frame (128 KiB, 4094 depth triangles) draws completely and in order; a longer one draws nothing.\n"
+                 "for (const [N, drawn] of [[4094, 4094], [130000, 0]]) { const tot = 40 + N * 32, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
                  "  for (let i = 0, o = 40; i < N; i++, o += 32) { d.setUint32(o, (5 | (((i & 255) + 1) << 16)) >>> 0, true); d.setFloat32(o + 4, i, true); d.setUint32(o + 28, 0xffffffff, true); }\n"
-                 "  let seen = 0, prevZ = 65536;\n"
-                 "  const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => { const z = ((x & 255) + 1); assert.ok(z <= prevZ); prevZ = z; seen++; } : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n"
-                 "  renderAgdlToCanvas2D(ctx, { dv: d, bytes: b, cmdCount: N, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 2 });\n"
-                 "  assert.equal(seen, N, '130k depth batch must complete without stack overflow');\n"
+                 "  const xs = drawOrder({ dv: d, bytes: b, cmdCount: N, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 2 });\n"
+                 "  assert.equal(xs.length, drawn);\n"
+                 "  for (let i = 1; i < xs.length; i++) assert.ok((xs[i] & 255) < (xs[i - 1] & 255) || ((xs[i] & 255) === (xs[i - 1] & 255) && xs[i] > xs[i - 1]), 'depth order at ' + i);\n"
                  "}\n"
-                 "// WebGL2 shell: one Pure-Alien decode per frame when webCore is present, Canvas2D fallback (false) otherwise.\n"
+                 "// WebGL2 shell: one Pure-Alien decode per frame.\n"
                  "const { frame: gf } = mkFrame([[12, 0, 0, [U(0x11223344), U(0x55667788), U(0x99aabbcc), U(0xddeeff00)]], [1, 0, 0, [U(0x010203ff)]],\n"
                  "  [2, 0, 32, [F(10), F(20), F(30), F(40), U(0xff0000ff), U(0x00ff0080)]], [3, 1, 0, [F(100), F(200), F(10), U(0x00ff00ff), U(0)]],\n"
                  "  [4, 0, 0, [F(0), F(0), F(3), F(4), F(1), U(0xffffffff)]], tri(0, 32768, 0, 0xffffffff), tri(0, 0, 0, 0xffffffff), tri(1, 0, 0, 0xffffffff),\n"
@@ -679,7 +782,7 @@
                  "assert.equal(r.ready, true);\n"
                  "calls.length = 0;\n"
                  "const ok = r.renderAgdl(gf);\n"
-                 "assert.equal(ok, expectWc, 'renderAgdl must decode via webCore and decline (Canvas2D fallback) without it');\n"
+                 "assert.equal(ok, true);\n"
                  "if (webCore) {\n"
                  "  const sub = calls.filter(([k]) => k === 'bufferSubData').map(([, a]) => a[2]);\n"
                  "  assert.deepEqual(sub.map((x) => x.length), [30, 30, 48, 30, 60], 'depth/alpha/inst/add-tri/add-inst pass sizes');\n"
@@ -700,10 +803,6 @@
          (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) ""))
          (_ (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "OK_R12_AGDL"))
                  (cat "R12 webCore AGDL GL decode / Canvas2D order regression failed: " (at r1 2))))
-         (r2 (sh/exec-env (list (cons "ALIEN_DISABLE_WEB_CORE" "1"))
-                          (list node-bin "--input-type=module" "-e" js) ""))
-         (_ (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OK_R12_AGDL"))
-                 (cat "R12 no-webCore Canvas2D order / GL fallback regression failed: " (at r2 2))))
          (js-grow (cat
                     "import assert from 'node:assert/strict';\n"
                     "import { webCore } from './ext/game/web/game_share.mjs';\n"

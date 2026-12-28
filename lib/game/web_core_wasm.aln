@@ -3,7 +3,11 @@
 ;;; with unsigned 32-bit tick preservation across the i32 Wasm ABI boundary.
 
 (import game.web_core :as wc)
+(import game.web_mem :only (ru rf wi wf zero-words fin? js-fmod chan))
 (import game.rollback_session) ;; export-c ag_wc_rbs_* (rollback frame-sync kernel)
+(import game.web_canvas :as cv)
+(import game.web_codec :as cd)
+(import game.web_synth :as sy)
 
 ;; Encode unsigned 32-bit value [0, 2^32) as signed 32-bit two's complement for Wasm32 i32 ABI.
 (def- u32-to-i32 ((u i64)) -> i64
@@ -95,42 +99,12 @@
 (export-c "ag_wc_cue_rel" w-cue-rel ((id i32)) -> f64)
 (export-c "ag_wc_cue_gain" w-cue-gain ((id i32)) -> f64)
 
-;; -- AGDL v1 -> WebGL2 instance/triangle decoder and Canvas2D depth-order planner --------------
+;; -- AGDL v1 -> WebGL2 instance/triangle decoder ------------------------------------------------
 ;; Scratch layout (bytes from out): header words [0, 128), op=9 rotation fixups [128, 65664),
 ;; SDF instances (alpha 65664, additive 458880; 8192 x 48 B each), triangle vertices
 ;; (alpha 852096, depth 1343616, additive 1835136; 12288 x 40 B each); total 2326656 B.
 ;; Header words: 0-4 counts (inst, add-inst, tri, depth-tri, add-tri), 5 has-theme, 6 clear,
 ;; 7-10 theme top/bottom/accent/glow, 11-15 light x/y/r/g/b (f32), 16 rotation fixups, 17 best light r.
-
-;; True when x is neither NaN nor +/-Infinity (JS Number.isFinite).
-(def- fin? ((x f64)) -> bool
-  (f64= (f64- x x) 0.0))
-
-;; Load unsigned 32-bit little-endian word at p[o..o+4) (single shared FFI site keeps Wasm32 code compact).
-(def- ru ((p int) (o i64)) -> i64 !ffi
-  (ffi-read-u32 p o))
-
-;; Store f64 v rounded to binary32 at out[o..o+4) (single shared FFI site keeps Wasm32 code compact).
-(def- wf ((out int) (o i64) (v f64)) -> i64 !ffi
-  (ffi-write-f32 out o v)
-  0)
-
-;; Store the low 32 bits of v at out[o..o+4) (single shared FFI site keeps Wasm32 code compact).
-(def- wi ((out int) (o i64) (v i64)) -> i64 !ffi
-  (ffi-write-i32 out o v)
-  0)
-
-;; Zero 32-bit words out[o..e) (a tail loop: ffi-memset pulls ~5 KB of Wasm32 runtime support).
-(def- zero-words ((out int) (o i64) (e i64)) -> i64 !ffi
-  (if (fx>= o e) 0 (progn (wi out o 0) (zero-words out (fx+ o 4) e))))
-
-;; Byte channel (bits sh..sh+8 of rgba) scaled to [0, 1] exactly as JS ((u >>> sh) & 255) / 255.
-(def- chan ((rgba i64) (sh i64)) -> f64
-  (f64/ (f64 (fxand (fxshr rgba sh) 255)) 255.0))
-
-;; Read IEEE-754 binary32 at ptr[off..off+4) promoted exactly to f64.
-(def- rf ((p int) (off i64)) -> f64 !ffi
-  (f32-bits->f64 (ru p off)))
 
 ;; JS Math.min(hi, v) / Math.max(lo, v) with NaN propagation for the op=8 ring ratio clamp.
 (def- ring-ratio ((r-in f64) (r-out f64)) -> f64
@@ -157,25 +131,6 @@
            (if (f64= m 0.0) 0.0
              (let ((n0 (f64/ x m)) (n1 (f64/ y m)))
                (f64* (f64sqrt (f64+ (f64* n0 n0) (f64* n1 n1))) m))))))))
-
-;; Exact |x| mod y for finite x >= y >= 1 via descending power-of-two subtraction (Sterbenz-exact).
-(def- fmod-down ((ax f64) (d f64) (y f64)) -> f64
-  (if (f64< d y)
-    ax
-    (fmod-down (if (f64< ax d) ax (f64- ax d)) (f64* d 0.5) y)))
-
-;; Largest y * 2^k <= ax used to seed fmod-down.
-(def- fmod-top ((ax f64) (d f64)) -> f64
-  (if (f64> (f64* d 2.0) ax) d (fmod-top ax (f64* d 2.0))))
-
-;; Exact JS (x % y) for integer-valued y >= 1 (result keeps the sign of x, -0 preserved).
-(def- js-fmod ((x f64) (y f64)) -> f64
-  (let ((ax (fabs x)))
-    (cond
-      ((not (fin? x)) (f64- x x))
-      ((f64< ax y) x)
-      (t (let ((r (fmod-down ax (fmod-top ax y) y)))
-           (if (f64< x 0.0) (f64* -1.0 r) r))))))
 
 ;; Append one 48-byte SDF instance (alpha or additive pass); returns its byte offset, or 0 if skipped.
 (def- gl-push ((out int) (add i64) (cx f64) (cy f64) (hw f64) (hh f64) (rgba i64)
@@ -342,98 +297,33 @@
       (wf out 56 0.88) (wf out 60 0.72)
       (gl-loop ptr 40 n out vw vh))))
 
-;; Canvas2D depth key of the op=5 record at off: 65535 - z16, so ascending order is far-to-near.
-(def- c2d-key ((p int) (off i64)) -> i64 !ffi
-  (fx- 65535 (fxand (fxshr (ru p off) 16) 65535)))
-
-;; Byte offset of radix digit counter for record offset v (counters live at out + 262144).
-(def- c2d-ctr ((p int) (v i64) (sh i64)) -> i64 !ffi
-  (fx+ 262144 (fxshl (fxand (fxshr (c2d-key p v) sh) 255) 2)))
-
-;; Histogram radix digits of record offsets out[src + 4k] for k in [k, n).
-(def- c2d-hist ((p int) (out int) (src i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
-  (if (fx>= k n)
-    0
-    (let ((co (c2d-ctr p (ru out (fx+ src (fxshl k 2))) sh)))
-      (wi out co (fx+ (ru out co) 1))
-      (c2d-hist p out src (fx+ k 1) n sh))))
-
-;; Exclusive prefix sum over the 256 radix counters.
-(def- c2d-prefix ((out int) (b i64) (s i64)) -> i64 !ffi
-  (if (fx>= b 256)
-    0
-    (let* ((co (fx+ 262144 (fxshl b 2))) (c (ru out co)))
-      (wi out co s)
-      (c2d-prefix out (fx+ b 1) (fx+ s c)))))
-
-;; Stable scatter of out[src + 4k] into out[dst + 4 * slot] by radix digit.
-(def- c2d-scatter ((p int) (out int) (src i64) (dst i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
-  (if (fx>= k n)
-    0
-    (let* ((v (ru out (fx+ src (fxshl k 2)))) (co (c2d-ctr p v sh)) (pos (ru out co)))
-      (wi out (fx+ dst (fxshl pos 2)) v)
-      (wi out co (fx+ pos 1))
-      (c2d-scatter p out src dst (fx+ k 1) n sh))))
-
-;; One stable LSD counting-sort pass over n record offsets on the key byte at shift sh.
-(def- c2d-pass ((p int) (out int) (src i64) (dst i64) (n i64) (sh i64)) -> i64 !ffi
-  (zero-words out 262144 263168)
-  (c2d-hist p out src 0 n sh)
-  (c2d-prefix out 0 0)
-  (c2d-scatter p out src dst 0 n sh))
-
-;; In-place stable insertion sort for small batches (<= 16) avoids clearing 256 radix counters per tiny run.
-(def- c2d-ins-shift ((p int) (out int) (s i64) (j i64) (v i64) (kv i64)) -> i64 !ffi
-  (if (fx< j s)
-    (progn (wi out (fxshl (fx+ j 1) 2) v) 0)
-    (let ((u (ru out (fxshl j 2))))
-      (if (fx> (c2d-key p u) kv)
-        (progn (wi out (fxshl (fx+ j 1) 2) u) (c2d-ins-shift p out s (fx- j 1) v kv))
-        (progn (wi out (fxshl (fx+ j 1) 2) v) 0)))))
-
-;; Outer loop for in-place stable insertion sort on out[s..e).
-(def- c2d-ins-sort ((p int) (out int) (s i64) (i i64) (e i64)) -> i64 !ffi
-  (if (fx>= i e)
-    0
-    (let ((v (ru out (fxshl i 2))))
-      (c2d-ins-shift p out s (fx- i 1) v (c2d-key p v))
-      (c2d-ins-sort p out s (fx+ i 1) e))))
-
-;; Flush depth batch order[s..e): insertion sort for <= 64 items, O(n) two-pass radix sort above, stable far-to-near.
-(def- c2d-flush ((p int) (out int) (s i64) (e i64)) -> i64 !ffi
-  (let ((n (fx- e s)))
-    (cond
-      ((fx< n 2) 0)
-      ((fx<= n 64) (c2d-ins-sort p out s (fx+ s 1) e))
-      (t (progn (c2d-pass p out (fxshl s 2) 131072 n 0)
-                (c2d-pass p out 131072 (fxshl s 2) n 8))))))
-
-;; True when all six f32 vertex coordinates of the op=5 record at off are finite.
-(def- c2d-fin? ((p int) (off i64) (k i64)) -> bool !ffi
-  (or (fx> k 6)
-      (and (wc/wc-f32-bits-ok? (ru p (fx+ off (fxshl k 2))) nil) (c2d-fin? p off (fx+ k 1)))))
-
-;; Plan Canvas2D draw order: opaque non-additive z16 > 0 triangles batch (non-finite ones draw nothing
-;; and keep the batch open); every other record flushes the batch and draws in stream order.
-(def- c2d-loop ((p int) (off i64) (end i64) (rem i64) (out int) (cnt i64) (rs i64)) -> i64 !ffi
-  (let* ((hdr (if (fx> (fx+ off 4) end) 0 (ru p off))) (rec (wc/wc-agdl-rec-bytes hdr)))
-    (if (or (fx<= rem 0) (fx<= rec 0) (fx> (fx+ off rec) end))
-      (progn (c2d-flush p out rs cnt) cnt)
-      (let ((batch (and (fx= (fxand hdr 255) 5) (fx> (fxshr hdr 16) 0) (fx= (fxand hdr 256) 0))))
-        (cond
-          ((and batch (not (c2d-fin? p off 1))) (c2d-loop p (fx+ off rec) end (fx- rem 1) out cnt rs))
-          ((and batch (fx>= (fxand (ru p (fx+ off 28)) 255) 252))
-           (progn (wi out (fxshl cnt 2) off)
-                  (c2d-loop p (fx+ off rec) end (fx- rem 1) out (fx+ cnt 1) rs)))
-          (t (progn (c2d-flush p out rs cnt)
-                    (wi out (fxshl cnt 2) off)
-                    (c2d-loop p (fx+ off rec) end (fx- rem 1) out (fx+ cnt 1) (fx+ cnt 1)))))))))
-
-;; Write Canvas2D record offsets for the first cc records of AGDL v1 ptr[0..n) to out; returns count.
-(def- w-c2d-order ((ptr int) (n i64) (cc i64) (out int)) -> i64 !ffi
-  (if (or (fx< n 40) (fx> n 262144) (ffi-ptr-null? ptr) (ffi-ptr-null? out))
-    0
-    (c2d-loop ptr 40 n cc out 0 0)))
-
 (export-c "ag_wc_gl_decode" w-gl-decode ((ptr c-ptr) (n i32) (out c-ptr) (vw i32) (vh i32)) -> i32)
-(export-c "ag_wc_c2d_order" w-c2d-order ((ptr c-ptr) (n i32) (cc i32) (out c-ptr)) -> i32)
+
+;; -- Canvas2D display list (lib/game/web_mods/web_canvas.aln) --
+(export-c "ag_wc_canvas_plan" cv/cv-plan ((p c-ptr) (n i32) (cc i32) (mode i32) (sc c-ptr)) -> i32)
+(export-c "ag_wc_canvas_next" cv/cv-next ((p c-ptr) (sc c-ptr) (mode i32) (vw i32) (vh i32)) -> i32)
+
+;; -- Packets, share links and frame pacer (lib/game/web_mods/web_codec.aln) --
+(export-c "ag_wc_agin" cd/cd-agin ((out c-ptr) (flags i32) (down i32) (pressed i32) (x f64) (y f64) (ptr-flags i32)
+                                (vw i32) (vh i32) (dpr i32) (touches i32)) -> i32)
+(export-c "ag_wc_agin_touch" cd/cd-agin-touch ((out c-ptr) (i i32) (id i32) (phase i32) (x f64) (y f64)) -> i32)
+(export-c "ag_wc_agov" cd/cd-agov ((p c-ptr) (gen i32) (out c-ptr)) -> i32)
+(export-c "ag_wc_agpc" cd/cd-agpc ((p c-ptr)) -> i32)
+(export-c "ag_wc_b64_encode" cd/cd-b64-encode ((p c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_b64_decode" cd/cd-b64-decode ((p c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_replay_row" cd/cd-replay-row ((p c-ptr) (i i32) (down i32) (pressed i32) (x f64) (y f64) (dt f64)) -> i32)
+(export-c "ag_wc_replay_encode" cd/cd-replay-encode ((p c-ptr) (seed i32) (n i32)) -> i32)
+(export-c "ag_wc_replay_decode" cd/cd-replay-decode ((p c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_fp_init" cd/cd-fp-init ((p c-ptr) (window i32)) -> i32)
+(export-c "ag_wc_fp_tick" cd/cd-fp-tick ((p c-ptr) (ts f64)) -> f64)
+(export-c "ag_wc_fp_record" cd/cd-fp-record ((p c-ptr) (dt f64)) -> i32)
+(export-c "ag_wc_fp_stats" cd/cd-fp-stats ((p c-ptr)) -> i32)
+
+;; -- Cue, voice and arpeggio sequencer (lib/game/web_mods/web_synth.aln) --
+(export-c "ag_wc_syn_init" sy/sy-init ((st c-ptr) (sr f64)) -> i32)
+(export-c "ag_wc_syn_cue" sy/sy-cue ((st c-ptr) (freq f64) (dur f64) (cutoff f64) (res f64) (gain f64)) -> i32)
+(export-c "ag_wc_syn_music" sy/sy-music ((st c-ptr) (on i32)) -> i32)
+(export-c "ag_wc_syn_mutator" sy/sy-mutator ((st c-ptr) (gen i32)) -> i32)
+(export-c "ag_wc_syn_patch" sy/sy-patch ((st c-ptr) (bpm f64) (cutoff f64) (res f64) (transpose f64) (sub f64)) -> i32)
+(export-c "ag_wc_syn_tick" sy/sy-tick ((st c-ptr) (frames i32)) -> i32)
+(export-c "ag_wc_syn_render_cue" sy/sy-render-cue ((st c-ptr) (id i32) (pitch f64) (sr f64)) -> i32)

@@ -1,10 +1,7 @@
 // ext/game/web/game_rollback_net.mjs -- Thin rollback netcode & WebRTC P2P shell. Input merging, frame-sync
 // rings and the confirmed/prune/desync state machine run in Pure-Alien (lib/game/rollback_session.aln
 // inside alien_games_web_core.wasm); this shell owns JS input coercion, the host, snapshots and transport.
-import * as hostMod from './alien_game_host.mjs';
-const { encodeAgin } = hostMod;
-// The rollback kernel has no JS twin: give a slow first core load a longer second try before failing closed.
-const core = hostMod.webCore ?? await import('./game_share.mjs').then((m) => m.loadWebCoreWith({ timeoutMs: 15000 })).catch(() => null);
+import { encodeAgin, webCore as core } from './alien_game_host.mjs';
 function wc() {
   if (typeof core?.ex?.ag_wc_rbs_bundle_target !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
   return core;

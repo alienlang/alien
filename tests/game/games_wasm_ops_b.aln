@@ -6,6 +6,9 @@
 
   (import game_bridge :as b)
 
+  ;; Linear memory size of the shared web core in bytes.
+  (def- core-bytes () -> any (b/rp (list "gh" "webCore" "ex" "memory" "buffer" "byteLength")))
+
   ;; Subsystems part 1: SlabRegistry, _readExportBytes, share URLs, Canvas2D hardening/Z-order, CompositeRenderer, FramePacer.
   (def- subsystems-slab-canvas-steps () -> (list any)
     (let ((noop (b/jfn nil nil (b/jundef))))
@@ -132,11 +135,252 @@
         (b/s-new "fp" (list "gh" "FramePacer") (list 64))
         (b/s-for "fi" 0 64 (list (b/s-call0 (list "fp" "record") (list (b/jcond (b/jeq (b/jmod (b/r "fi") 16) 0) 24.5 16.6)))))
         (b/s-new "fpm" (list "gh" "FramePacer") (list 32))
-        (b/s-call "fpS" (list "fp" "stats") nil)
         (b/s-call "m0" (list "fpm" "tick") (list 100)) (b/s-call "m1" (list "fpm" "tick") (list 116.5))
         (b/s-call "m2" (list "fpm" "tick") (list 110)) (b/s-call "mS" (list "fpm" "stats") nil)
+        (b/s-call "fpS" (list "fp" "stats") nil)
+        (b/s-let "heap0" (core-bytes))
+        (b/s-for "fi" 0 2000 (list (b/s-new "fpx" (list "gh" "FramePacer") nil)))
+        (b/s-set "out" "fpGrown" (b/jsub (core-bytes) (b/r "heap0")))
         (b/s-set "out" "fpStats" (b/r "fpS"))
         (b/s-set "out" "fpMono" (b/jlist (list (b/r "m0") (b/r "m1") (b/r "m2") (b/rp (list "mS" "samples"))))))))
+
+  ;; Lowercase hex of the 32-bit words xs in little-endian order.
+  (def- hex-byte ((b i64)) -> str
+    (cat (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))))
+  (def- hex-words ((xs (list i64)) (acc str)) -> str
+    (if (null xs)
+      acc
+      (let ((w (car xs)))
+        (hex-words (cdr xs) (cat acc (hex-byte (fxand w 255)) (hex-byte (fxand (fxshr w 8) 255))
+                                 (hex-byte (fxand (fxshr w 16) 255)) (hex-byte (fxand (fxshr w 24) 255)))))))
+
+  ;; Context method that logs its name, five arguments and the property prop it would paint with.
+  (def- log-call ((name str) (prop str)) -> any
+    (cons name (b/jfn (list "a" "b" "c" "d" "e")
+                 (list (b/s-push "log" (b/jlist (list name (b/r "a") (b/r "b") (b/r "c") (b/r "d") (b/r "e") (b/rp (list "$this" prop))))))
+                 (b/jundef))))
+
+  ;; Hex bytes of the AGDL v1 frame with cc records on a 100 x 50 view, from the record words xs.
+  (def- frame-hex ((cc i64) (xs (list i64))) -> any
+    (b/hex (hex-words (append (list 1279543105 1 cc (fx+ 40 (fx* 4 (len xs))) 100 50 0 0 5 0) xs) "")))
+
+  ;; One 204-byte AGDL v1 frame (theme, clear, outlined round rect, additive disc, plain disc, centered text, sound, buzz)
+  ;; replayed twice on a logging context with the same commit, a 301-row share link, and a coalesced touch packet.
+  (def- subsystems-shell-steps () -> (list any)
+    (let ((words (list 12 4278190335 65535 0 0  1 0  2097154 1065353216 1073741824 1101004800 1086324736 4278190335 4294967295
+                       259 1084227584 1086324736 1088421888 4278190335 0  3 1084227584 1086324736 1088421888 4294967295 0
+                       262406 1065353216 1073741824 1096810496 4294967295 0 1145258561
+                       1802 1069547520 1056964608 3204448256 0  1966091 1065353216 0)))
+      (list
+        (b/s-let "log" (b/jvec))
+        (b/s-let "grad" (b/jmap (list (cons "addColorStop" (b/jfn (list "p" "c") (list (b/s-push "log" (b/jlist (list "stop" (b/r "p") (b/r "c"))))) (b/jundef))))))
+        (b/s-let "sctx" (b/jmap (list (cons "globalCompositeOperation" "source-over")
+          (log-call "beginPath" "globalCompositeOperation") (log-call "roundRect" "globalCompositeOperation") (log-call "arc" "globalCompositeOperation")
+          (log-call "fill" "fillStyle") (log-call "stroke" "strokeStyle") (log-call "fillRect" "lineWidth") (log-call "fillText" "textAlign")
+          (cons "createLinearGradient" (b/jfn nil nil (b/r "grad"))))))
+        (b/s-let "sfx" (b/jmap (list (log-call "trigger" "none"))))
+        (b/s-let "sbytes" (frame-hex 8 words))
+        (b/s-call "sframe" (list "gh" "validateAgdl") (list (b/r "sbytes")))
+        (b/s-let "last" (b/jmap (list (cons "seq" -1))))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "sctx") (b/r "sframe") (b/r "sfx") (b/jf) (b/r "last")))
+        (b/s-let "first" (b/jlen (b/r "log")))
+        (b/s-set "out" "shellLog" (b/jstr (b/r "log")))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "sctx") (b/r "sframe") (b/r "sfx") (b/jf) (b/r "last")))
+        (b/s-set "out" "shellReplay" (b/jsub (b/jmul (b/r "first") 2) (b/jlen (b/r "log"))))
+        (b/s-let "rows" (b/jvec))
+        (b/s-for "i" 0 301 (list (b/s-push "rows" (b/jlist (list (b/r "i") 0 0 0 16670)))))
+        (b/s-call "longU" (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/r "rows")))
+        (b/s-new "longUrl" "URL" (list (b/r "longU")))
+        (b/s-call "longD" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "longUrl" "search"))))
+        (b/s-set "out" "longRows" (b/jlen (b/rp (list "longD" "inputs"))))
+        (b/s-call "touch" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (b/jlist (list
+          (b/jmap (list (cons "id" 9) (cons "phase" 1) (cons "coalesced" (b/jt)) (cons "x" 1) (cons "y" 2))))))))))
+        (b/s-set "out" "touchHex" (b/hexof (b/r "touch")))
+        (b/s-call "noTouch" (list "gh" "encodeAgin") nil)
+        (b/s-call "negTouch" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (b/jmap (list (cons "length" -3))))))))
+        (b/s-set "out" "negTouchOk" (b/jbufeq (b/r "negTouch") (b/r "noTouch"))))))
+
+  ;; Encode params64 over a staging buffer full of 7.5 and compare with the packet whose first value words are given.
+  (def- agov-case ((params any) (words (list i64))) -> (list any)
+    (list
+      (b/s-new "dirty" (list "global" "Float64Array") (list (b/rp (list "gh" "webCore" "ex" "memory" "buffer")) (b/rp (list "gh" "webCore" "bufPtr")) 256))
+      (b/s-call0 (list "dirty" "fill") (list 7.5))
+      (b/s-call "agov" (list "gh" "encodeAgovParamsOnly") (list 5 params))
+      (b/s-new "want" (list "global" "Uint8Array") (list 528))
+      (b/s-call0 (list "want" "set") (list (b/hex (hex-words (append (list 1448036161 65537 5 0) words) ""))))
+      (b/s-push "agovOk" (b/jbufeq (b/r "agov") (b/r "want")))))
+
+  ;; Override packets from short, long and mixed arrays: missing, extra and non-number values never reach the packet.
+  (def- subsystems-agov-steps () -> (list any)
+    (append
+      (list (b/s-let "agovOk" (b/jvec)) (b/s-new "long" "Array" (list 65)) (b/s-call0 (list "long" "fill") (list 1.5)))
+      (append (agov-case (b/jlist (list 1.5 2.5)) (list 0 1073217536 0 1074003968))
+        (append (agov-case (b/r "long") (repeat-words 64 nil))
+          (append (agov-case (b/jlist (list "3" (b/jn) (b/jt) (b/jnan) (b/jinf 1) 2.5)) (list 0 0 0 0 0 0 0 0 0 0 0 1074003968))
+            (append (agov-case (b/jundef) nil)
+              (list (b/s-set "out" "agovOk" (b/jstr (b/r "agovOk"))))))))))
+
+  ;; Words of n values 1.5.
+  (def- repeat-words ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (repeat-words (fx- n 1) (cons 0 (cons 1073217536 acc)))))
+
+  ;; Stage valid bytes, then check input of the same size: push "null" or the checked field of the result.
+  (def- stale-case ((checker str) (field str) (valid any) (input any)) -> (list any)
+    (list (b/s-call "good" (list "gh" checker) (list valid))
+          (b/s-call "res" (list "gh" checker) (list input))
+          (b/s-push "stale" (b/jcond (b/jisnull (b/r "res")) "null" (b/rp (list "res" field))))))
+
+  ;; Fields of checker's results on a zeroed DataView and ArrayBuffer, a plain array, and the valid bytes in both forms.
+  (def- stale-cases ((checker str) (field str) (valid str)) -> (list any)
+    (let ((c (lambda ((input any)) -> (list any) (stale-case checker field (b/r valid) input))))
+      (append
+        (list (b/s-new "zeroB" "ArrayBuffer" (list (b/jlen (b/r valid)))) (b/s-new "zeroV" "DataView" (list (b/r "zeroB")))
+              (b/s-let "goodB" (b/ab (b/r valid))) (b/s-new "goodV" "DataView" (list (b/r "goodB"))))
+        (append (c (b/r "zeroV")) (append (c (b/r "zeroB"))
+          (append (c (b/jfill 204 0)) (append (c (b/r "goodV")) (c (b/r "goodB")))))))))
+
+  ;; Input that JS or the Wasm ABI would misread: other buffer types after a valid one, holes in a replay log after a
+  ;; full one, and values that only look like numbers.
+  (def- subsystems-boundary-steps () -> (list any)
+    (let ((row (lambda ((v i64) (dt i64)) -> any (b/jlist (list v v v v dt))))
+          (touch (lambda ((x any) (y any)) -> any
+                   (b/jlist (list (b/jmap (list (cons "id" 1) (cons "phase" 1) (cons "x" x) (cons "y" y))))))))
+      (append
+        (list (b/s-let "stale" (b/jvec)) (b/s-new "agpc" "Uint8Array" (list 1544))
+              (b/s-call0 (list "agpc" "set") (list (b/hex (hex-words (list 1129334593 1) "")))))
+        (append (stale-cases "validateAgdl" "cmdCount" "sbytes")
+          (append (cons (b/s-let "strict" (b/jvec))
+                    (list (b/s-each "in" (b/jlist (list (b/r "zeroV") (b/r "zeroB") (b/r "goodV") (b/r "goodB") "text"))
+                      (list (b/s-call0 (list "gs" "validateAgdlStrictBytes") (list (b/r "sbytes")))
+                            (b/s-call "ok" (list "gs" "validateAgdlStrictBytes") (list (b/r "in"))) (b/s-push "strict" (b/r "ok"))))
+                          (b/s-set "out" "strict" (b/jstr (b/r "strict")))))
+          (append (stale-cases "parseParamContract" "defaults" "agpc")
+            (list
+              (b/s-set "out" "stale" (b/jstr (b/jmap-arr (b/r "stale") "v" (b/jcond (b/jeq (b/jtypeof (b/r "v")) "object") (b/jlen (b/r "v")) (b/r "v")))))
+              (b/s-call0 (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/jlist (list (row 7 30000) (row 7 30000) (row 7 30000)))))
+              (b/s-new "holes" "Array" (list 3)) (b/s-set "holes" 0 (row 1 20000)) (b/s-set "holes" 2 (row 3 20000))
+              (b/s-call "holeU" (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/r "holes")))
+              (b/s-new "holeUrl" "URL" (list (b/r "holeU")))
+              (b/s-call "holeD" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "holeUrl" "search"))))
+              (b/s-set "out" "holeRow" (b/jstr (b/rp (list "holeD" "inputs" 1))))
+              (b/s-call "aginBad" (list "gh" "encodeAgin") (list (b/jmap (list (cons "ptrX" "5") (cons "ptrY" (b/jt)) (cons "touches" (touch "6" (b/jt)))))))
+              (b/s-call "aginZero" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (touch 0 0))))))
+              (b/s-set "out" "aginOk" (b/jbufeq (b/r "aginBad") (b/r "aginZero")))
+              (b/s-new "fpBad" (list "gh" "FramePacer") nil)
+              (b/s-let "ticks" (b/jvec))
+              (b/s-each "v" (b/jlist (list (b/jn) "20" (b/jt) 40 "60" 56.5))
+                (list (b/s-call0 (list "fpBad" "record") (list (b/jcond (b/jeq (b/jtypeof (b/r "v")) "number") (b/jnan) (b/r "v"))))
+                      (b/s-call "tk" (list "fpBad" "tick") (list (b/r "v"))) (b/s-push "ticks" (b/r "tk"))))
+              (b/s-call "fpBadS" (list "fpBad" "stats") nil)
+              (b/s-push "ticks" (b/rp (list "fpBadS" "samples")))
+              (b/s-set "out" "ticks" (b/jstr (b/r "ticks"))))))))))
+
+  ;; Replay a frame whose sound comes before its disc and text while callbacks enter the core: sound and buzz fire after
+  ;; the last draw call, so neither a clobbered staging buffer nor a memory.grow can reach the drawing.
+  (def- subsystems-reentry-steps () -> (list any)
+    (let ((replay (lambda ((ctx str) (name str)) -> (list any)
+                    (list (b/s-set "log" "length" 0)
+                          (b/s-call0 (list "gl" "renderAgdlToCanvas2D")
+                            (list (b/r ctx) (b/r "rframe") (b/r "sfx") (b/jt) (b/jmap (list (cons "seq" -1)))))
+                          (b/s-set "out" name (b/jstr (b/r "log"))))))
+          (stage-junk (b/s-call0 (list "gs" "validateAgdlStrictBytes") (list (b/u8 (b/jfill 400 90)))))
+          (grow (b/s-call0 (list "gh" "webCore" "ex" "memory" "grow") (list 1)))
+          (log-it (lambda ((name str) (arg str)) -> any (b/s-push "log" (b/jlist (list name (b/r arg)))))))
+      (append
+        (list
+          (b/s-call "rframe" (list "gh" "validateAgdl")
+            (list (frame-hex 4 (list 1802 1069547520 1056964608 3204448256 0  1966091 1065353216 0
+                                     3 1084227584 1086324736 1088421888 4294967295 0
+                                     262406 1065353216 1073741824 1096810496 4294967295 0 1145258561))))
+          (b/s-def-prop "global" "navigator" (b/jmap (list (cons "vibrate" (b/jfn (list "ms") (list (log-it "vibrate" "ms")) (b/jundef))))))
+          (b/s-read "sfxB" "build/games-site/assets/adsp_game_sfx.unshared.wasm" "bin")
+          (b/s-new "cueAu" (list "ga" "AlienAudioRtEngine") nil)
+          (b/s-call0 (list "cueAu" "initWasm") (list (b/r "sfxB")))
+          (b/s-set "sfx" "trigger" (b/jfn (list "id")
+            (list stage-junk (b/s-call0 (list "cueAu" "renderCuePcm") (list (b/r "id") 1)) (log-it "trigger" "id")) (b/jundef))))
+        (append (replay "sctx" "reenterLog")
+          (append
+            (list (b/s-let "grow0" (core-bytes))
+                  (b/s-set "sfx" "trigger" (b/jfn (list "id") (list grow (log-it "trigger" "id")) (b/jundef)))
+                  (b/s-let "gctx" (b/jspread (list (b/r "sctx") (b/jmap (list
+                    (cons "arc" (b/jfn (list "x") (list grow (log-it "arc" "x")) (b/jundef)))))))))
+            (append (replay "gctx" "growLog")
+              (list
+                (b/s-set "out" "growBytes" (b/jsub (core-bytes) (b/r "grow0")))
+                (b/s-del "global" "navigator")
+                ;; The one-shot cue render keeps the staging buffer as it was.
+                (b/s-new "stage" (list "global" "Uint8Array")
+                  (list (b/rp (list "gh" "webCore" "ex" "memory" "buffer")) (b/rp (list "gh" "webCore" "bufPtr")) 1024))
+                (b/s-call0 (list "stage" "fill") (list 90))
+                (b/s-call0 (list "cueAu" "renderCuePcm") (list 14 1))
+                (b/s-set "out" "stageKept" (b/jbufeq (b/r "stage") (b/u8 (b/jfill 1024 90)))))))))))
+
+  ;; Values given to fillStyle by two red triangles, a saucer, a white triangle, a glow ring and a white triangle. The
+  ;; second red one needs no new value; the white ones do, since restore() and the gradient replaced theirs.
+  (def- subsystems-fill-steps () -> (list any)
+    (let* ((tri (lambda ((rgba i64)) -> (list i64) (list 5 0 0 1065353216 0 0 1065353216 rgba)))
+           (red (tri 4278190335)) (white (tri 4294967295)))
+      (list
+        (b/s-let "fills" (b/jvec))
+        (b/s-new "fctx" (list "global" "Proxy") (list (b/jmap nil) (b/jmap (list
+          (cons "get" (b/jfn nil nil (b/jfn nil nil (b/jmap (list (cons "addColorStop" (b/jfn nil nil (b/jundef))))))))
+          (cons "set" (b/jfn (list "t" "k" "v")
+            (list (b/s-if (b/jeq (b/r "k") "fillStyle") (list (b/s-push "fills" (b/r "v"))))) (b/jt)))))))
+        (b/s-call "fframe" (list "gh" "validateAgdl")
+          (list (frame-hex 6 (append red (append red
+            (append (list 9 1092616192 1101004800 1120403456 1112014848 0 4278190335 287454020 0)
+              (append white (append (list 8 1084227584 1084227584 1073741824 1082130432 4278190335 255) white))))))))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "fctx") (b/r "fframe")))
+        (b/s-set "out" "fills" (b/jstr (b/r "fills"))))))
+
+  ;; Instantiate a web core module whose allocator answers each bad pointer in turn: the loader returns null, and the
+  ;; AudioWorklet reports an error instead of sequencing at that address.
+  (def- bad-alloc-steps () -> (list any)
+    (let ((bad-inst (b/jafn (list "m" "i")
+            (list (b/s-call "in" "realInst" (list (b/r "m") (b/r "i")))
+                  (b/s-let "x" (b/r "in"))
+                  (b/s-if (b/jin "ag_wc_syn_tick" (b/rp (list "in" "exports")))
+                    (list (b/s-mut "x" (b/jmap (list (cons "exports" (b/jspread (list (b/rp (list "in" "exports"))
+                      (b/jmap (list (cons "alien_wasm_alloc" (b/jfn nil nil (b/r "badPtr"))))))))))))))
+            (b/r "x"))))
+      (list
+        (b/s-let "realInst" (b/rp (list "WebAssembly" "instantiate")))
+        (b/s-let "badAlloc" (b/jvec))
+        (b/s-each "badPtr" (b/jlist (list 0 1028 -8))
+          (list
+            (b/s-call "wcBad" (list "gs" "loadWebCoreWith") (list (b/jmap (list (cons "instantiateFn" bad-inst)))))
+            (b/s-new "procBad" "Reg" nil)
+            (b/s-let "sent" (b/jvec))
+            (b/s-set (list "procBad" "port") "postMessage" (b/jfn (list "m") (list (b/s-push "sent" (b/jcat (list (b/rp (list "m" "type")) " " (b/ropt (list "m" "message")))))) (b/jundef)))
+            (b/s-try-blk
+              (list (b/s-set "WebAssembly" "instantiate" bad-inst)
+                    (b/s-call0 (list "procBad" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list
+                      (cons "type" "init") (cons "module" (b/r "sfxMod")) (cons "core" (b/r "coreMod"))))))))))
+              "" nil (list (b/s-set "WebAssembly" "instantiate" (b/r "realInst"))))
+            (b/s-push "badAlloc" (b/jlist (list (b/r "wcBad") (b/rp (list "procBad" "ready")) (b/r "sent"))))))
+        (b/s-set "out" "badAlloc" (b/jstr (b/r "badAlloc"))))))
+
+  ;; Post message fields to the AudioWorklet processor and store the parameter changes it makes, then those of n blocks.
+  (def- worklet-params ((name str) (fields (list any)) (n i64)) -> (list any)
+    (list (b/s-set "ids" "length" 0)
+          (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap fields))))))
+          (b/s-for "k" 0 n (list (b/s-call0 (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))))
+          (b/s-set "out" name (b/jstr (b/r "ids")))))
+
+  ;; Timers and patches of the AudioWorklet processor: the cue and shimmer voices end within 83 blocks, music starts its
+  ;; first step in the next one, and patch fields that are not numbers change nothing.
+  (def- worklet-timer-steps () -> (list any)
+    (append (worklet-params "wkRelease" (list (cons "type" "gain") (cons "value" 0)) 83)
+      (append (worklet-params "wkArp" (list (cons "type" "music") (cons "enabled" (b/jt))) 1)
+        (append (worklet-params "wkBadPatch" (list (cons "type" "synth_patch") (cons "patch" (b/jmap (list
+                  (cons "bpm" (b/jn)) (cons "cutoff" "0.9") (cons "resonance" (b/jt)) (cons "transpose" (b/jlist (list 5)))
+                  (cons "subGain" (b/jn)))))) 0)
+          (append (list (b/s-new "wkSt" (list "global" "Float64Array")
+                          (list (b/rp (list "proc" "core" "memory" "buffer")) (b/jadd (b/rp (list "proc" "seq")) 96) 5))
+                        (b/s-new "wkCopy" "Array" nil)
+                        (b/s-each "v" (b/r "wkSt") (list (b/s-push "wkCopy" (b/r "v"))))
+                        (b/s-set "out" "wkPatchState" (b/jstr (b/r "wkCopy"))))
+            (worklet-params "wkPatch" (list (cons "type" "synth_patch") (cons "patch" (b/jmap (list (cons "cutoff" 0.5) (cons "resonance" 0.25))))) 0))))))
 
   ;; Subsystems part 2: Audio DSP, commit_seq dedup, AudioWorklet processor + single-flight _initWorklet.
   (def- subsystems-audio-worklet-steps () -> (list any)
@@ -146,6 +390,13 @@
         (b/s-new "au" (list "ga" "AlienAudioRtEngine") nil)
         (b/s-call "di" (list "au" "initWasm") (list (b/r "sfxBytes")))
         (b/s-call "pcm" (list "au" "renderCuePcm") (list 14 1.0))
+        (b/s-let "cue" (b/jvec))
+        (b/s-new "auP" (list "ga" "AlienAudioRtEngine") nil)
+        (b/s-call0 (list "auP" "initWasm") (list (b/r "sfxBytes")))
+        (b/s-set "auP" "dspEx" (b/jspread (list (b/rp (list "auP" "dspEx")) (b/jmap (list
+          (cons "param_set" (b/jfn (list "id" "v") (list (b/s-push "cue" (b/jlist (list (b/r "id") (b/r "v"))))) (b/jundef))))))))
+        (b/s-call0 (list "auP" "renderCuePcm") (list 14 0.5))
+        (b/s-set "out" "cueParams" (b/jstr (b/jslice (b/r "cue") 0 10)))
         (b/s-let "peak" 0) (b/s-let "fin" (b/jt))
         (b/s-for "i" 0 (b/rp (list "pcm" "frames"))
           (list
@@ -203,7 +454,7 @@
         (b/s-let "pS" (b/rp (list "global" "sampleRate")))
         (b/s-let "pN" (b/rp (list "global" "AudioWorkletNode")))
         (b/s-try-blk
-          (list
+          (append (list
             (b/s-set "global" "sampleRate" 48000)
             (b/s-set "global" "AudioWorkletProcessor" (b/jfn nil
               (list (b/s-set "$this" "port" (b/jmap (list (cons "onmessage" (b/jn)) (cons "postMessage" noop))))) (b/jundef)))
@@ -211,16 +462,21 @@
             (b/s-impq "wkMod" "ext/game/web/game_audio_worklet.mjs" (b/jcat (list "?t=" (b/jnow))))
             (b/s-new "proc" "Reg" nil)
             (b/s-call "sfxMod" (list "WebAssembly" "compile") (list (b/r "sfxBytes")))
-            (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "init") (cons "module" (b/r "sfxMod")))))))))
+            (b/s-read "coreBytes" "build/games-site/assets/alien_games_web_core.wasm" "bin")
+            (b/s-call "coreMod" (list "WebAssembly" "compile") (list (b/r "coreBytes")))
+            (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "init") (cons "module" (b/r "sfxMod")) (cons "core" (b/r "coreMod")))))))))
             (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "gain") (cons "value" 0))))))))
             (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "cue") (cons "freq" 440) (cons "dur" 0.1) (cons "gain" 0.9))))))))
             (b/s-new "oL" "Float32Array" (list 128)) (b/s-new "oR" "Float32Array" (list 128))
             (b/s-call0 (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))
             (b/s-let "sil" (b/jt))
             (b/s-for "si" 0 128 (list (b/s-if (b/jor (list (b/jne (b/rp (list "oL" (b/r "si"))) 0) (b/jne (b/rp (list "oR" (b/r "si"))) 0))) (list (b/s-mut "sil" (b/jf))))))
-            (b/s-set (list "proc" "voiceTtl") 14 9999)
+            (b/s-let "ids" (b/jvec))
+            (b/s-set "proc" "ex" (b/jspread (list (b/rp (list "proc" "ex")) (b/jmap (list (cons "param_set" (b/jfn (list "id" "v") (list (b/s-push "ids" (b/jlist (list (b/r "id") (b/r "v"))))) (b/jundef))))))))
             (b/s-call0 (list "proc" "port" "onmessage") (list (b/jmap (list (cons "data" (b/jmap (list (cons "type" "mut_gen") (cons "gen" 1))))))))
-            (b/s-let "shimmer" (b/jand (list (b/jeq (b/rp (list "proc" "voiceTtl" 14)) 9999) (b/jgt (b/rp (list "proc" "shimmerTtl")) 0))))
+            (b/s-let "shimmer" (b/jeq (b/jstr (b/r "ids")) "[[128,0.82],[129,0.35],[18,0.010901041666666667],[82,0.42],[19,0.016333125],[83,0.34]]"))
+            )
+          (append (worklet-timer-steps) (append (bad-alloc-steps) (list
             (b/s-let "realMax" (b/rp (list "proc" "ex" "max_frames")))
             (b/s-set "proc" "ex" (b/jspread (list (b/rp (list "proc" "ex")) (b/jmap (list (cons "max_frames" (b/jfn nil nil 0)))))))
             (b/s-call "max0Ok" (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))
@@ -238,6 +494,7 @@
               (cons "audioWorklet" (b/jmap (list (cons "addModule" (b/jafn nil (list (b/s-sleep 10)) (b/jundef)))))))))
             (b/s-start "wP1" (list "au2" "_initWorklet") nil) (b/s-start "wP2" (list "au2" "_initWorklet") nil)
             (b/s-all "" (list (b/r "wP1") (b/r "wP2")))
+            (b/s-let "sendsCore" (b/jand (list (b/jeq (b/rp (list "posted" 0 "type")) "init") (b/jinstof (b/rp (list "posted" 0 "core")) (b/rp (list "WebAssembly" "Module"))))))
             (b/s-call0 (list "au2" "setMusicEnabled") (list (b/jt)))
             (b/s-call0 (list "au2" "setMuted") (list (b/jt)))
             (b/s-let "muteOk" (b/jand (list (b/jsome (b/r "posted") "m" (b/jand (list (b/jeq (b/rp (list "m" "type")) "gain") (b/jeq (b/rp (list "m" "value")) 0))))
@@ -248,7 +505,7 @@
             (b/s-set "out" "worklet" (b/jmap (list
               (cons "ready" (b/rp (list "proc" "ready"))) (cons "gain0" (b/jeq (b/rp (list "proc" "masterGain")) 0))
               (cons "silent" (b/r "sil")) (cons "shimmer" (b/r "shimmer")) (cons "max0Ok" (b/jeq (b/r "max0Ok") (b/jt)))
-              (cons "created" (b/r "created")) (cons "muteOk" (b/r "muteOk")) (cons "unmuteOk" (b/r "unmuteOk"))))))
+              (cons "created" (b/r "created")) (cons "sendsCore" (b/r "sendsCore")) (cons "muteOk" (b/r "muteOk")) (cons "unmuteOk" (b/r "unmuteOk")))))))))
           "" nil
           (list (b/s-set "global" "AudioWorkletProcessor" (b/r "pA"))
                 (b/s-set "global" "registerProcessor" (b/r "pR"))
@@ -577,7 +834,10 @@
   ;; Run subsystems + rollback suites in one Node invocation and return decoded map {sub, rb}.
   (def run-subsystems-and-rollback ((node-bin str)) -> any !exec
     (let ((steps (append (subsystems-slab-canvas-steps)
-                   (append (subsystems-audio-worklet-steps)
+                   (append (append (subsystems-shell-steps)
+                             (append (append (subsystems-agov-steps) (subsystems-boundary-steps))
+                               (append (subsystems-reentry-steps)
+                                 (append (subsystems-fill-steps) (subsystems-audio-worklet-steps)))))
                      (append (subsystems-store-ed25519-steps)
                              (append (rollback-steps) (rollback-bundle-steps)))))))
       (b/run-steps node-bin steps "games-subsystems-rollback")))

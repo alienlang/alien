@@ -95,7 +95,7 @@
          "      }\n"
          "      requestAnimationFrame(frame);\n"
          "    }\n"
-         "    main();\n"
+         "    main().catch((err) => { statusText.textContent = `Load error: ${err?.message || err}`; });\n"
          "  </script>\n"
          "</body>\n"
          "</html>\n"))
@@ -256,7 +256,7 @@
               "      lasers:     '(progn\\n  (set-param 5 3.0)\\n  (set-param 0 22.0)\\n  (set-param 4 3.2)\\n  (set-param 9 2.5))',\n")
          (site/site-cat "    const canvas = $('game-canvas'), fpsPill = $('fps-pill'), glPill = $('gl-pill'), statusText = $('status-text'), agmpDrawer = $('agmp-drawer'), agmpCode = $('agmp-code'), agmpMs = $('agmp-ms'), agmpStatus = $('agmp-status');\n"
               "    const audio = new AlienAudioRtEngine(); audio.muted = true;\n"
-              "    const store = new AlienGameStore('alien_games_hyperion_3d'), pacer = new FramePacer(120);\n"
+              "    const store = new AlienGameStore('alien_games_hyperion_3d');\n"
               "    const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640, bloom: true, bloomStrength: 0.88 }); host.audio.muted = true;\n"
               "    glPill.textContent = host.renderer?.usingWebGL2 ? 'WebGL2 3D' : 'Canvas2D';\n"
               "    let audioLoaded = false, keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 440;\n")
@@ -274,7 +274,7 @@
               "    $('btn-reset').addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default 3D flight parameters restored.'; });\n"
               "    $('btn-restart').addEventListener('click', () => { mutEpoch++; pendingAgov = null; recordedInputs = []; ghostIdx = 0; runSeed = (Date.now() & 0x7fffffff) || 1; host.ex && host.ex.ag_init(runSeed, 360, 640); if (ghostHost && ghostReplay) ghostHost.ex && ghostHost.ex.ag_init(ghostReplay.seed, 360, 640); });\n"
               "\n")
-         (site/site-cat "      await store.init(); const bytes = new Uint8Array(await (await fetch('./hyperion_3d.wasm')).arrayBuffer());\n"
+         (site/site-cat "      const pacer = new FramePacer(120); await store.init(); const bytes = new Uint8Array(await (await fetch('./hyperion_3d.wasm')).arrayBuffer());\n"
               "      const sr = decodeReplayFromLocation(window.location.search);\n"
               "      if (sr) { runSeed = sr.seed; ghostReplay = sr; ghostHost = new AlienGameHost({ seed: sr.seed, vw: 360, vh: 640 }); await ghostHost.boot(bytes, 'hyperion_3d-ghost'); statusText.textContent = `Racing zero-server 3D Ghost (${sr.inputs.length} ticks)!`; }\n"
               "      host.seed = runSeed; await host.boot(bytes, 'hyperion_3d-v1');\n"

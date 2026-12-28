@@ -20,57 +20,55 @@ export const AG_WASM_CACHE_MAX_BYTES = 16 * 1024 * 1024, AG_MAX_AGDL_BYTES = 131
 export const AG_MAX_AGST_BYTES = 262144, AG_MAX_RECOVERIES = 3, AG_PROBATION_TICKS = 120;
 export const AG_CHECKPOINT_INTERVAL_TICKS = 60, AG_REPLAY_MAX_TICKS = 36000, AG_REPLAY_MAX_BYTES = 8 * 1024 * 1024;
 
-const MAGIC_AGIN = 0x4e494741, MAGIC_AGOV = 0x564f4741, MAGIC_AGDL = 0x4c444741, MAGIC_AGPC = 0x43504741;
 const TD = new TextDecoder();
+// Uint8Array.set copies nothing from a DataView or an ArrayBuffer, which would leave older staged bytes in place.
+const asBytes = (b) => (ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : b instanceof ArrayBuffer ? new Uint8Array(b) : null);
+const num = (v) => (typeof v === 'number' ? v : NaN); // Wasm would turn '5' into 5; the kernels write NaN as 0
+
+// The web core, which has no JS twin.
+function requireCore() {
+  if (typeof webCore?.ex?.ag_wc_agin !== 'function') throw new Error('AlienGames requires a current alien_games_web_core.wasm');
+  return webCore;
+}
 
 export function u32Delta(a, b) { return ((a >>> 0) - (b >>> 0)) >>> 0; }
 
+// The packet codecs below run in lib/game/web_mods/web_codec.aln over the staging buffer of the web core.
 export function encodeAgin({
   flags = 0, keysDown = 0, keysPressed = 0, ptrX = 0, ptrY = 0, ptrFlags = 0,
   vw = 360, vh = 640, dprQ16 = 65536, touches = [],
 } = {}) {
-  const tc = Math.min(4, touches.length | 0), buf = new ArrayBuffer(64 + tc * 16), dv = new DataView(buf);
-  dv.setUint32(0, MAGIC_AGIN, true); dv.setUint16(4, 1, true); dv.setUint16(6, flags & 3, true);
-  dv.setUint32(8, keysDown >>> 0, true); dv.setUint32(12, keysPressed >>> 0, true);
-  dv.setFloat32(16, Number.isFinite(ptrX) ? ptrX : 0, true); dv.setFloat32(20, Number.isFinite(ptrY) ? ptrY : 0, true);
-  dv.setUint32(24, ptrFlags & 7, true); dv.setUint32(28, vw >>> 0, true); dv.setUint32(32, vh >>> 0, true);
-  dv.setUint32(36, Math.max(65536, dprQ16 >>> 0), true); dv.setUint32(40, tc, true);
+  const { ex, bufPtr } = requireCore(), tc = Math.max(0, Math.min(4, touches.length | 0));
+  const n = ex.ag_wc_agin(bufPtr, flags, keysDown, keysPressed, num(ptrX), num(ptrY), ptrFlags, vw, vh, dprQ16, tc);
   for (let i = 0; i < tc; i++) {
-    const t = touches[i], o = 64 + i * 16;
-    dv.setUint32(o, t.id >>> 0, true); dv.setUint32(o + 4, (t.phase & 3) | (t.coalesced ? 4 : 0), true);
-    dv.setFloat32(o + 8, Number.isFinite(t.x) ? t.x : 0, true); dv.setFloat32(o + 12, Number.isFinite(t.y) ? t.y : 0, true);
+    const t = touches[i];
+    ex.ag_wc_agin_touch(bufPtr, i, t.id, (t.phase & 3) | (t.coalesced ? 4 : 0), num(t.x), num(t.y));
   }
-  return new Uint8Array(buf);
+  return new Uint8Array(ex.memory.buffer, bufPtr, n).slice();
 }
 
 export function encodeAgovParamsOnly(gen, params64) {
-  const buf = new ArrayBuffer(528), dv = new DataView(buf);
-  dv.setUint32(0, MAGIC_AGOV, true); dv.setUint16(4, 1, true); dv.setUint16(6, 1, true);
-  dv.setUint32(8, gen >>> 0, true);
-  for (let i = 0; i < 64; i++) {
-    const v = params64[i];
-    dv.setFloat64(16 + i * 8, Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : 0, true);
-  }
-  return new Uint8Array(buf);
+  const { ex, bufPtr } = requireCore(), slots = new Float64Array(ex.memory.buffer, bufPtr, 64).fill(0);
+  const n = Math.min(64, params64?.length || 0);
+  for (let i = 0; i < n; i++) slots[i] = num(params64[i]);
+  return new Uint8Array(ex.memory.buffer, bufPtr + 512, ex.ag_wc_agov(bufPtr, gen, bufPtr + 512)).slice();
 }
 
-export function parseParamContract(bytes) {
-  if (!bytes || bytes.byteLength !== 1544) return null;
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (dv.getUint32(0, true) !== MAGIC_AGPC || dv.getUint32(4, true) !== 1) return null;
-  const slots = new Array(64), defaults = new Float64Array(64);
-  for (let i = 0; i < 64; i++) {
-    const o = 8 + i * 24, min = dv.getFloat64(o, true), max = dv.getFloat64(o + 8, true), def = dv.getFloat64(o + 16, true);
-    if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(def) || min > max || def < min || def > max) return null;
-    slots[i] = { index: i, min, max, def }; defaults[i] = Object.is(def, -0) ? 0 : def;
-  }
-  return { slots, defaults };
+export function parseParamContract(input) {
+  const bytes = asBytes(input);
+  if (bytes?.byteLength !== 1544) return null;
+  const { ex, bufPtr } = requireCore();
+  new Uint8Array(ex.memory.buffer, bufPtr, 1544).set(bytes);
+  if (ex.ag_wc_agpc(bufPtr) !== 1) return null;
+  const v = new Float64Array(ex.memory.buffer, bufPtr + 8, 192);
+  const slots = Array.from({ length: 64 }, (_, i) => ({ index: i, min: v[i * 3], max: v[i * 3 + 1], def: v[i * 3 + 2] }));
+  return { slots, defaults: Float64Array.from(slots, (s) => s.def) };
 }
 
-export function validateAgdl(bytes) {
-  if (!bytes || bytes.byteLength < 40 || bytes.byteLength > AG_MAX_AGDL_BYTES || (bytes.byteLength & 3)) return null;
+export function validateAgdl(input) {
+  const bytes = asBytes(input);
+  if (!validateAgdlStrictBytes(bytes)) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (!validateAgdlStrictBytes(bytes, dv)) return null;
   return {
     dv, bytes, cmdCount: dv.getUint32(8, true), totalBytes: dv.getUint32(12, true),
     vw: dv.getUint32(16, true), vh: dv.getUint32(20, true), alphaQ16: dv.getUint32(24, true),
@@ -209,6 +207,7 @@ export class AlienGameHost {
 
   async boot(wasmBytes, execCid = 'boot-v1') {
     if (this.lifecycleState === 'reloading_prep' || this.lifecycleState === 'recovering') throw new Error(`Cannot boot while in ${this.lifecycleState}`);
+    requireCore();
     if (!(wasmBytes instanceof Uint8Array)) wasmBytes = new Uint8Array(wasmBytes);
     if (!wasmBytes.byteLength || wasmBytes.byteLength > AG_MAX_RELOAD_WASM_BYTES) throw new Error(`Invalid Wasm size: ${wasmBytes.byteLength}`);
     this._cacheAcquire(execCid, wasmBytes);
@@ -275,9 +274,7 @@ export class AlienGameHost {
     if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
     const r = this._readExportBytes(this.ex, this.slabs, 'meta', this.ex.ag_telemetry, 512);
     if (r.rc !== 512) return null;
-    const dv = new DataView(r.bytes.buffer, r.bytes.byteOffset, 512), out = new Float64Array(64);
-    for (let i = 0; i < 64; i++) out[i] = dv.getFloat64(i * 8, true);
-    return out;
+    return new Float64Array(r.bytes.buffer);
   }
 
   snapshot() {

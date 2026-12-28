@@ -1,0 +1,141 @@
+;;; lib/game/web_mods/web_synth.aln -- Zero-GC cue, voice and arpeggio sequencer for the AlienGames web synth (audio_rt
+;;; synth64). The AudioWorklet shell calls it for each message and each block, the main-thread PCM fallback for each
+;;; cue; both then apply the returned parameter changes to the synth kernel.
+;;;
+;;; State bytes at st: words 0-60 samples left per voice, 64 shimmer samples left, 68 next cue voice, 72 music on,
+;;; 76 mutator generation, 80 arpeggio step, 84 arpeggio samples left; f64 88 sample rate, 96 patch bpm (0 = none),
+;;; 104 patch cutoff (0 = none), 112 resonance, 120 transpose, 128 sub gain, 136 conversion scratch; parameter
+;;; changes from 256 on as (id, value) f64 pairs. Synth parameters: v phase step and 64 + v gain of voice v,
+;;; 128 cutoff, 129 resonance, 130 attack, 131 decay, 132 sustain, 133 release.
+
+(module game.web_synth
+  (import game.web_core :as wc)
+  (import game.web_mem :only (ru wi wd rd zero-words fin? fmin fmax js-round))
+  (export sy-init sy-cue sy-music sy-mutator sy-patch sy-tick sy-render-cue)
+
+  ;; Append the change of parameter id to v after n changes and return the new count.
+  (def- set-param ((st int) (n i64) (id i64) (v f64)) -> i64 !ffi
+    (wd st (wd st (fx+ 256 (fxshl n 4)) (f64 id)) v)
+    (fx+ n 1))
+
+  ;; Six filter and envelope parameters.
+  (def- set-filter ((st int) (cutoff f64) (res f64) (attack f64) (decay f64) (sustain f64) (release f64)) -> i64 !ffi
+    (let* ((n (set-param st (set-param st 0 128 cutoff) 129 res)) (n1 (set-param st (set-param st n 130 attack) 131 decay)))
+      (set-param st (set-param st n1 132 sustain) 133 release)))
+
+  ;; Phase step of frequency f, below the Nyquist guard.
+  (def- step-of ((st int) (f f64)) -> f64 !ffi
+    (fmin 0.45 (f64/ f (rd st 88))))
+
+  ;; x clamped to [lo, hi], or dflt when x is NaN or 0 (JS Number(x) || dflt).
+  (def- clamp-or ((x f64) (dflt f64) (lo f64) (hi f64)) -> f64
+    (fmax lo (fmin hi (if (or (f64> x 0.0) (f64< x 0.0)) (f64* 1.0 x) dflt))))
+
+  ;; Whole sample count nearest to x, at least 128. The 2^52 bias leaves the integer in the low word (f64->int would
+  ;; pull the BigInt runtime into the core).
+  (def- samples ((st int) (x f64)) -> i64 !ffi
+    (wd st 136 (f64+ (fmax 128.0 (js-round x)) 4503599627370496.0))
+    (ru st 136))
+
+  ;; Reset the sequencer for sample rate sr.
+  (def sy-init ((st int) (sr f64)) -> i64 !ffi
+    (zero-words st 0 144)
+    (wd st 88 sr) (wd st 112 0.55) (wd st 128 0.26)
+    (set-filter st 0.48 0.55 0.06 0.02 0.5 0.06))
+
+  ;; Start a cue on the next even voice of 0-14 with a quieter fifth on the odd voice above it.
+  (def sy-cue ((st int) (freq f64) (dur f64) (cutoff f64) (res f64) (gain f64)) -> i64 !ffi
+    (let* ((f (clamp-or freq 330.0 55.0 4000.0)) (g (clamp-or gain 0.5 0.05 1.0))
+           (ttl (samples st (f64* (clamp-or dur 0.14 0.04 0.8) (rd st 88)))) (v (ru st 68))
+           (n (set-param st 0 128 (clamp-or cutoff 0.5 0.15 0.92)))
+           (n1 (set-param st n 129 (clamp-or res 0.55 0.2 0.95)))
+           (n2 (set-param st (set-param st n1 v (step-of st f)) (fx+ 64 v) g)))
+      (wi st 68 (fxand (fx+ v 2) 14))
+      (wi st (fxshl v 2) ttl) (wi st (fx+ 4 (fxshl v 2)) ttl)
+      (set-param st (set-param st n2 (fx+ v 1) (step-of st (f64* f 1.498))) (fx+ 65 v) (f64* g 0.45))))
+
+  ;; Switch the arpeggio on or off; off silences its voices 16 and 17.
+  (def sy-music ((st int) (on i64)) -> i64 !ffi
+    (wi st 72 on)
+    (if (fx= on 0) (set-param st (set-param st 0 80 0.0) 81 0.0) 0))
+
+  ;; Follow the mutator generation; a new positive one plays a shimmer on voices 18 and 19.
+  (def sy-mutator ((st int) (gen i64)) -> i64 !ffi
+    (let ((g (if (fx< gen 0) 0 gen)))
+      (if (or (fx= g (ru st 76)) (fx= g 0))
+        (wi st 76 g)
+        (let* ((n (set-param st (set-param st 0 128 0.82) 129 0.35))
+               (n1 (set-param st (set-param st n 18 (step-of st 523.25)) 82 0.42)))
+          (wi st 76 g)
+          (wi st 64 (samples st (f64* 0.22 (rd st 88))))
+          (set-param st (set-param st n1 19 (step-of st 783.99)) 83 0.34)))))
+
+  ;; Store patch field v at state offset o, clamped to [lo, hi]; a non-finite value keeps the old field.
+  (def- patch-field ((st int) (o i64) (v f64) (lo f64) (hi f64)) -> i64 !ffi
+    (if (fin? v) (wd st o (fmax lo (fmin hi v))) 0))
+
+  ;; Apply a live synth patch.
+  (def sy-patch ((st int) (bpm f64) (cutoff f64) (res f64) (transpose f64) (sub f64)) -> i64 !ffi
+    (patch-field st 96 bpm 60.0 220.0) (patch-field st 104 cutoff 0.15 0.92) (patch-field st 112 res 0.15 0.92)
+    (patch-field st 120 (js-round transpose) -12.0 12.0) (patch-field st 128 sub 0.0 0.45)
+    (if (f64> (rd st 104) 0.0) (set-param st (set-param st 0 128 (rd st 104)) 129 (rd st 112)) 0))
+
+  ;; Count frames off the timer word at o: 1 when it runs out now, else 0.
+  (def- expired ((st int) (o i64) (frames i64)) -> i64 !ffi
+    (let* ((left (ru st o)) (rest (if (fx> left frames) (fx- left frames) 0)))
+      (wi st o rest)
+      (if (and (fx> left 0) (fx= rest 0)) 1 0)))
+
+  ;; Release every cue voice whose time is up.
+  (def- tick-voices ((st int) (v i64) (frames i64) (n i64)) -> i64 !ffi
+    (if (fx>= v 16)
+      n
+      (tick-voices st (fx+ v 1) frames
+                   (if (fx= (expired st (fxshl v 2) frames) 0) n (set-param st n (fx+ 64 v) 0.0)))))
+
+  ;; Note of arpeggio step k in Hz: A minor, or a brighter line once a mutator is live.
+  (def- arp-note ((k i64) (hot bool)) -> f64
+    (let ((i (fxand k 7)))
+      (cond
+        ((fx= i 0) (if hot 146.83 110.0))
+        ((fx= i 1) (if hot 174.61 130.81))
+        ((fx= i 2) (if hot 220.0 164.81))
+        ((fx= i 3) (if hot 261.63 196.0))
+        ((fx= i 4) (if hot 293.66 220.0))
+        ((fx= i 5) (if hot 329.63 196.0))
+        ((fx= i 6) (if hot 261.63 164.81))
+        (t (if hot 220.0 146.83)))))
+
+  ;; f moved by k semitones, k in [-12, 12], by repeated equal-tempered steps.
+  (def- semitones ((f f64) (k f64)) -> f64
+    (cond
+      ((f64> k 0.5) (semitones (f64* f 1.0594630943592953) (f64- k 1.0)))
+      ((f64< k -0.5) (semitones (f64/ f 1.0594630943592953) (f64+ k 1.0)))
+      (t (f64* 1.0 f))))
+
+  ;; Play the next arpeggio step: lead on voice 16, sub octave on 17.
+  (def- arp-step ((st int) (n i64)) -> i64 !ffi
+    (let* ((hot (fx> (ru st 76) 0)) (k (ru st 80)) (bpm (rd st 96)) (cutoff (rd st 104))
+           (f (semitones (arp-note k hot) (rd st 120)))
+           (n1 (set-param st n 128 (if (f64> cutoff 0.0) (f64* 1.0 cutoff) (if hot 0.68 0.44))))
+           (n2 (set-param st (set-param st n1 129 (rd st 112)) 16 (step-of st f))))
+      (wi st 84 (samples st (f64/ (f64* (rd st 88) 60.0) (f64* (if (f64> bpm 0.0) bpm (if hot 148.0 118.0)) 2.0))))
+      (wi st 80 (fxand (fx+ k 1) 1023))
+      (set-param st (set-param st (set-param st n2 80 0.22) 17 (step-of st (f64* f 0.5))) 81 (rd st 128))))
+
+  ;; Advance all timers by one block of frames.
+  (def sy-tick ((st int) (frames i64)) -> i64 !ffi
+    (let* ((n (tick-voices st 0 frames 0))
+           (n1 (if (fx= (expired st 64 frames) 0) n (set-param st (set-param st n 82 0.0) 83 0.0))))
+      (cond
+        ((fx= (ru st 72) 0) n1)
+        ((fx> (ru st 84) frames) (progn (expired st 84 frames) n1))
+        (t (arp-step st n1)))))
+
+  ;; Parameters of cue id at pitch for a one-shot render at sample rate sr on voices 0 and 1.
+  (def sy-render-cue ((st int) (id i64) (pitch f64) (sr f64)) -> i64 !ffi
+    (wd st 88 sr)
+    (let* ((f (fmax 55.0 (fmin 4000.0 (f64* (wc/wc-cue-freq id) pitch))))
+           (n (set-filter st (wc/wc-cue-svfg id) (wc/wc-cue-svfk id) 0.08 0.015 0.55 (wc/wc-cue-rel id)))
+           (n1 (set-param st (set-param st n 0 (step-of st f)) 64 1.0)))
+      (set-param st (set-param st n1 1 (step-of st (f64* f 1.498))) 65 0.55))))

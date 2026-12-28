@@ -1,10 +1,10 @@
-// ext/game/web/game_share.mjs -- Single shared Pure-Alien Wasm32 web core loader, strict AGDL v1
-// fallback validator, URL share codecs (?agmp=, ?replay=), AlienAudio, and FramePacer telemetry.
+// ext/game/web/game_share.mjs -- Loader of the shared Pure-Alien Wasm32 web core, which every AlienGame needs, and
+// thin browser shells over its AGDL v1 validator, share-link codecs (?agmp=, ?replay=) and frame pacer.
 
 const WC_EXPORTS = [
   'alien_wasm_alloc', 'ag_wc_rb_slot', 'ag_wc_rb_target', 'ag_wc_fnv1a',
   'ag_wc_agdl_rec_bytes', 'ag_wc_validate_agdl', 'ag_wc_cue_freq', 'ag_wc_cue_dur',
-  'ag_wc_cue_svfg', 'ag_wc_cue_svfk', 'ag_wc_cue_rel', 'ag_wc_cue_gain',
+  'ag_wc_cue_svfg', 'ag_wc_cue_svfk', 'ag_wc_cue_rel', 'ag_wc_cue_gain', 'ag_wc_canvas_next', 'ag_wc_agin', 'ag_wc_fp_stats', 'ag_wc_syn_tick',
 ];
 
 const WC_MAX_BYTES = 262144;
@@ -93,49 +93,35 @@ export async function loadWebCoreWith({ fetchFn = null, timeoutMs = 2000, compil
     if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
     const bufCap = WC_MAX_BYTES, bufPtr = ex.alien_wasm_alloc(bufCap) >>> 0;
     const memLen = ex.memory.buffer.byteLength;
-    return (bufPtr > 0 && bufPtr + bufCap <= memLen) ? { ex, bufPtr, bufCap } : null;
+    return (bufPtr > 0 && !(bufPtr & 7) && bufPtr + bufCap <= memLen) ? { ex, bufPtr, bufCap, mod } : null;
   })().catch(() => null);
   try { return await Promise.race([work, deadline]); }
   finally { if (tid) clearTimeout(tid); }
 }
 
-export const webCore = await loadWebCoreWith();
+// No kernel has a JS twin: give a slow first load a longer second try before failing closed.
+export const webCore = (await loadWebCoreWith()) ?? (await loadWebCoreWith({ timeoutMs: 15000 }));
+const OUT = 65536; // output offset of the share-link codecs in the staging buffer
+const TE = new TextEncoder(), TD = new TextDecoder();
 
-const AGDL_SIZES = new Uint8Array([0, 8, 28, 24, 28, 32, 0, 20, 28, 36, 20, 12, 20]);
-const AGDL_MASKS = new Int16Array([-1, 0, 6174, 2062, 62, 126, 14, 12, 6174, 6206, 14, 2, 0]);
-
-export function agdlRecBytes(hdr) {
-  if (webCore) return webCore.ex.ag_wc_agdl_rec_bytes(hdr | 0);
-  const op = hdr & 255;
-  if (op === 6) { const b = (hdr >>> 16) & 65535; return b > 128 ? 0 : 24 + ((b + 3) & ~3); }
-  return op < AGDL_SIZES.length ? AGDL_SIZES[op] : 0;
+function core() {
+  if (!webCore) throw new Error('AlienGames requires a current alien_games_web_core.wasm');
+  return webCore;
+}
+function stage(bytes) {
+  const { ex, bufPtr } = core();
+  new Uint8Array(ex.memory.buffer, bufPtr, bytes.byteLength).set(bytes);
+  return webCore;
 }
 
-export function validateAgdlStrictBytes(bytes, dv) {
-  if (!bytes || !dv) return false;
-  const n = bytes.byteLength;
-  if (n < 40 || n > 131072 || (n & 3) !== 0 || dv.byteLength < n) return false;
-  if (webCore && n <= webCore.bufCap) {
-    new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, n).set(bytes);
-    return webCore.ex.ag_wc_validate_agdl(webCore.bufPtr, n) === 1;
-  }
-  if (dv.getUint32(0, true) !== 0x4c444741 || dv.getUint16(4, true) !== 1 || dv.getUint16(6, true) !== 0) return false;
-  const cc = dv.getUint32(8, true), total = dv.getUint32(12, true), vw = dv.getUint32(16, true), vh = dv.getUint32(20, true), alpha = dv.getUint32(24, true);
-  if (cc > 4096 || total !== n || vw < 1 || vw > 8192 || vh < 1 || vh > 8192 || alpha > 65535) return false;
-  let off = 40, stars = 0;
-  for (let i = 0; i < cc; i++) {
-    if (off + 4 > total) return false;
-    const hdr = dv.getUint32(off, true), op = hdr & 255, rec = agdlRecBytes(hdr), mask = op < AGDL_MASKS.length ? AGDL_MASKS[op] : -1;
-    if (rec <= 0 || mask < 0 || off + rec > total) return false;
-    if (op === 7 && (stars += (hdr >>> 16) & 65535) > 2048) return false;
-    for (let k = 1; k <= 6; k++) {
-      if ((mask & (1 << k)) === 0) continue;
-      const v = dv.getFloat32(off + (k << 2), true);
-      if (!Number.isFinite(v) || ((mask & (1 << (k + 8))) !== 0 && v < 0)) return false;
-    }
-    off += rec;
-  }
-  return off === total;
+export function agdlRecBytes(hdr) { return core().ex.ag_wc_agdl_rec_bytes(hdr | 0); }
+
+const asBytes = (b) => (ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : b instanceof ArrayBuffer ? new Uint8Array(b) : null);
+export function validateAgdlStrictBytes(input) {
+  const bytes = asBytes(input), n = bytes?.byteLength;
+  if (!(n >= 40 && n <= 131072)) return false;
+  const { ex, bufPtr } = stage(bytes);
+  return ex.ag_wc_validate_agdl(bufPtr, n) === 1;
 }
 
 export function rgbaCss(u) {
@@ -176,94 +162,61 @@ export class AlienAudio {
 }
 
 export class FramePacer {
-  constructor(windowSize = 120) {
-    this.cap = Math.max(16, Math.min(240, windowSize | 0));
-    this.ring = new Float32Array(this.cap);
-    this.len = 0; this.idx = 0; this.dropped = 0; this.lastTs = null;
+  constructor(windowSize = 120) { this.st = new Float64Array(250); this._run('ag_wc_fp_init', windowSize); }
+  // Stage the 2000 state bytes for one kernel call, so a pacer never owns core memory.
+  _run(name, ...args) {
+    const { ex, bufPtr } = core(), st = new Float64Array(ex.memory.buffer, bufPtr, 250);
+    st.set(this.st);
+    const rc = ex[name](bufPtr, ...args);
+    this.st.set(st); return rc;
   }
-  tick(tsMs) {
-    if (!Number.isFinite(tsMs)) return 0;
-    if (this.lastTs === null) { this.lastTs = tsMs; return 0; }
-    const raw = tsMs - this.lastTs;
-    if (raw <= 0) return 0;
-    const dt = Math.max(0.1, Math.min(250, raw));
-    this.lastTs = tsMs; this.record(dt); return dt;
-  }
-  record(dtMs) {
-    if (!Number.isFinite(dtMs) || dtMs <= 0) return;
-    const c = Math.max(0.1, Math.min(10000, dtMs));
-    this.ring[this.idx] = c; this.idx = (this.idx + 1) % this.cap;
-    if (this.len < this.cap) this.len++;
-    if (c > 22.0 && this.dropped < 0x7fffffff) this.dropped++;
-  }
+  tick(tsMs) { return Number.isFinite(tsMs) ? this._run('ag_wc_fp_tick', tsMs) : 0; }
+  record(dtMs) { if (Number.isFinite(dtMs)) this._run('ag_wc_fp_record', dtMs); }
   stats() {
-    if (this.len === 0) return { fps: 60, p50: 16.7, p95: 16.7, p99: 16.7, dropped: 0, samples: 0 };
-    const s = Array.from(this.ring.subarray(0, this.len)).sort((a, b) => a - b);
-    const q = (p) => s[Math.min(s.length - 1, Math.floor(p * (s.length - 1)))];
-    const p50 = q(0.50), p95 = q(0.95), p99 = q(0.99);
-    return { fps: p50 > 0 ? Math.min(120, Math.round(1000 / p50)) : 60, p50: +p50.toFixed(1), p95: +p95.toFixed(1), p99: +p99.toFixed(1), dropped: this.dropped, samples: this.len };
+    this._run('ag_wc_fp_stats');
+    const [fps, p50, p95, p99, dropped, samples] = this.st.subarray(244);
+    return { fps, p50, p95, p99, dropped, samples };
   }
   formatBadge() { const st = this.stats(); return `${st.fps} FPS | p95 ${st.p95.toFixed(1)}ms | p99 ${st.p99.toFixed(1)}ms`; }
 }
 
-const toB64Url = (bytes) => {
-  let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-};
-const fromB64Url = (str) => {
-  if (typeof str !== 'string' || !str.length || str.length > 8192) return null;
-  const p = str.replace(/-/g, '+').replace(/_/g, '/');
-  try {
-    const bin = atob(p + '='.repeat((4 - (p.length % 4)) % 4)), out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch (_) { return null; }
-};
-const checkedUrl = (base) => {
+// Set query parameter key of base to the n characters of base64url text the core left at OUT.
+function shareUrl(base, key, n) {
   const u = new URL(base, 'https://alienlang.github.io/alien/games/');
   if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('Unsupported URL scheme');
-  return u;
-};
-
-export function encodeAgmpShareUrl(baseUrl, source) {
-  const full = new TextEncoder().encode(String(source || '')), u = checkedUrl(baseUrl);
-  u.searchParams.set('agmp', toB64Url(full.byteLength > 4096 ? full.subarray(0, 4096) : full));
+  u.searchParams.set(key, TD.decode(new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr + OUT, n)));
   return u.toString();
 }
+// Run a share-link decoder on query parameter key and return its count, or -1.
+function decodeParam(search, key, fn) {
+  const raw = new URLSearchParams(search || '').get(key);
+  if (!raw || raw.length > 8192) return -1;
+  const text = TE.encode(raw), { ex, bufPtr } = stage(text);
+  return ex[fn](bufPtr, text.byteLength);
+}
+
+export function encodeAgmpShareUrl(baseUrl, source) {
+  const src = TE.encode(String(source || '')).subarray(0, 4096), { ex, bufPtr } = stage(src);
+  return shareUrl(baseUrl, 'agmp', ex.ag_wc_b64_encode(bufPtr, src.byteLength));
+}
 export function decodeAgmpFromLocation(search) {
-  try {
-    const raw = new URLSearchParams(search || '').get('agmp'), b = raw ? fromB64Url(raw) : null;
-    return b && b.byteLength > 0 && b.byteLength <= 4096 ? new TextDecoder().decode(b) : null;
-  } catch (_) { return null; }
+  const n = decodeParam(search, 'agmp', 'ag_wc_b64_decode');
+  return n > 0 && n <= 4096 ? TD.decode(new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr + OUT, n)) : null;
 }
 export function encodeReplayShareUrl(baseUrl, seed, compactInputs) {
-  const list = Array.isArray(compactInputs) ? compactInputs : [], cap = Math.min(list.length, 300);
-  const buf = new Uint8Array(8 + cap * 10), dv = new DataView(buf.buffer);
-  dv.setUint32(0, seed >>> 0, true); dv.setUint32(4, cap >>> 0, true);
-  for (let i = 0, o = 8; i < cap; i++, o += 10) {
-    const r = list[i] || [], dt = Number.isFinite(r[4]) ? r[4] : 16667;
-    dv.setUint16(o, (r[0] || 0) & 0xffff, true); dv.setUint16(o + 2, (r[1] || 0) & 0xffff, true);
-    dv.setInt16(o + 4, Math.max(-32768, Math.min(32767, Math.round(r[2] || 0))), true);
-    dv.setInt16(o + 6, Math.max(-32768, Math.min(32767, Math.round(r[3] || 0))), true);
-    dv.setUint16(o + 8, Math.max(0, Math.min(65535, Math.round(dt / 10))), true);
+  const { ex, bufPtr } = core(), rows = Array.isArray(compactInputs) ? compactInputs.slice(0, 300) : [];
+  for (let i = 0; i < rows.length; i++) { // forEach would skip holes and keep the bytes staged before
+    const r = rows[i];
+    ex.ag_wc_replay_row(bufPtr, i, r?.[0], r?.[1], r?.[2] || 0, r?.[3] || 0, Number.isFinite(r?.[4]) ? r[4] : 16667);
   }
-  const u = checkedUrl(baseUrl); u.searchParams.set('replay', toB64Url(buf)); return u.toString();
+  return shareUrl(baseUrl, 'replay', ex.ag_wc_replay_encode(bufPtr, seed, rows.length));
 }
 export function decodeReplayFromLocation(search) {
-  try {
-    const raw = new URLSearchParams(search || '').get('replay'), b = raw ? fromB64Url(raw) : null;
-    if (!b || b.byteLength < 8) return null;
-    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    const seed = (dv.getUint32(0, true) >>> 0) || 2049, n = dv.getUint32(4, true);
-    if (n > 300 || b.byteLength !== 8 + n * 10) return null;
-    const inputs = [];
-    for (let i = 0, o = 8; i < n; i++, o += 10) {
-      inputs.push({ keysDown: dv.getUint16(o, true), keysPressed: dv.getUint16(o + 2, true),
-        ptrX: dv.getInt16(o + 4, true), ptrY: dv.getInt16(o + 6, true),
-        dtUs: Math.max(1000, Math.min(50000, dv.getUint16(o + 8, true) * 10)) });
-    }
-    return { seed, inputs };
-  } catch (_) { return null; }
+  const n = decodeParam(search, 'replay', 'ag_wc_replay_decode'), inputs = [];
+  if (n < 0) return null;
+  const w = new Int32Array(webCore.ex.memory.buffer, webCore.bufPtr, 2 + n * 5);
+  for (let i = 2; i < w.length; i += 5) inputs.push({ keysDown: w[i], keysPressed: w[i + 1], ptrX: w[i + 2], ptrY: w[i + 3], dtUs: w[i + 4] });
+  return { seed: w[0] >>> 0, inputs };
 }
 export function pollGamepadMask() {
   try {

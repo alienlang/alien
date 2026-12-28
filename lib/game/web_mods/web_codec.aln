@@ -1,0 +1,226 @@
+;;; lib/game/web_mods/web_codec.aln -- Zero-GC binary codecs and frame statistics of the AlienGames web host: AGIN v1 input
+;;; and AGOV v1 override packets, the AGPC v1 parameter contract, base64url share links, ?replay= logs and the
+;;; frame pacer. The JS shell reads browser objects and stages bytes in linear memory.
+;;; Share-link codecs read at p and write at p + 65536.
+
+(module game.web_codec
+  (import game.web_mem :only (ru wi wf wd rd rf zero-words fin? fmin fmax js-round))
+  (import game.agin_frame :as ag)
+  (export cd-agin cd-agin-touch cd-agov cd-agpc cd-b64-encode cd-b64-decode
+          cd-replay-row cd-replay-encode cd-replay-decode cd-fp-init cd-fp-tick cd-fp-record cd-fp-stats)
+
+  ;; x if finite, else 0.
+  (def- fin-or-0 ((x f64)) -> f64
+    (if (fin? x) (f64* 1.0 x) 0.0))
+
+  ;; -- AGIN v1, AGOV v1 and AGPC v1 --
+
+  ;; Write the 64-byte AGIN v1 header for touches slots and return the packet length.
+  (def cd-agin ((out int) (flags i64) (down i64) (pressed i64) (x f64) (y f64) (ptr-flags i64)
+                (vw i64) (vh i64) (dpr i64) (touches i64)) -> i64 !ffi
+    (zero-words out 44 64)
+    (wi out 0 1313425217) (wi out 4 (fx+ 1 (fxshl (fxand flags 3) 16)))
+    (wi out 8 down) (wi out 12 pressed)
+    (wf out 16 (fin-or-0 x)) (wf out 20 (fin-or-0 y))
+    (wi out 24 (fxand ptr-flags 7)) (wi out 28 vw) (wi out 32 vh)
+    ;; dpr is unsigned Q16 on a signed i32 ABI: anything negative is above 1.0.
+    (wi out 36 (if (and (fx>= dpr 0) (fx< dpr 65536)) 65536 dpr))
+    (wi out 40 touches)
+    (ag/agin-expected-bytes touches))
+
+  ;; Write touch slot i (id, phase and coalesced bits, position).
+  (def cd-agin-touch ((out int) (i i64) (id i64) (phase i64) (x f64) (y f64)) -> i64 !ffi
+    (let ((o (fx+ 64 (fxshl i 4))))
+      (wi out o id) (wi out (fx+ o 4) phase)
+      (wf out (fx+ o 8) (fin-or-0 x)) (wf out (fx+ o 12) (fin-or-0 y))))
+
+  ;; Copy 64 f64 values from p to out + 16 with non-finite values and -0 as 0.
+  (def- agov-loop ((p int) (i i64) (out int)) -> i64 !ffi
+    (if (fx>= i 512)
+      528
+      (progn (wd out (fx+ i 16) (f64+ (fin-or-0 (rd p i)) 0.0)) (agov-loop p (fx+ i 8) out))))
+
+  ;; Write a parameters-only AGOV v1 packet for generation gen from the 64 f64 values at p.
+  (def cd-agov ((p int) (gen i64) (out int)) -> i64 !ffi
+    (wi out 0 1448036161) (wi out 4 65537) (wi out 8 gen) (wi out 12 0)
+    (agov-loop p 0 out))
+
+  ;; Check slots from o on (min <= default <= max, all finite), normalizing -0 defaults.
+  (def- agpc-loop ((p int) (o i64)) -> bool !ffi
+    (or (fx>= o 1544)
+        (let ((lo (rd p o)) (hi (rd p (fx+ o 8))) (start (rd p (fx+ o 16))))
+          (if (and (fin? lo) (fin? hi) (fin? start) (not (f64< start lo)) (not (f64> start hi)))
+            (progn (wd p (fx+ o 16) (f64+ start 0.0)) (agpc-loop p (fx+ o 24)))
+            nil))))
+
+  ;; Validate the 1544-byte AGPC v1 parameter contract at p: 1 if valid, else 0.
+  (def cd-agpc ((p int)) -> i64 !ffi
+    (if (and (fx= (ru p 0) 1129334593) (fx= (ru p 4) 1) (agpc-loop p 8)) 1 0))
+
+  ;; -- Base64url --
+
+  ;; ASCII digit of the 6-bit value in the low bits of v.
+  (def- b64-char ((v i64)) -> i64
+    (let ((d (fxand v 63)))
+      (cond ((fx< d 26) (fx+ d 65)) ((fx< d 52) (fx+ d 71)) ((fx< d 62) (fx- d 4)) ((fx= d 62) 45) (t 95))))
+
+  ;; 6-bit value of an ASCII digit in either base64 alphabet, or -1.
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+      ((or (fx= c 43) (fx= c 45)) 62)
+      ((or (fx= c 47) (fx= c 95)) 63)
+      (t -1)))
+
+  ;; Encode p[i..n) at out offset o, three bytes to four digits. Whole words are written, so up to three bytes
+  ;; after the text are scratch.
+  (def- enc-loop ((p int) (i i64) (n i64) (o i64)) -> i64 !ffi
+    (if (fx>= i n)
+      (fx- o 65536)
+      (let* ((left (fx- n i))
+             (w (fxand (ru p i) (cond ((fx= left 1) 255) ((fx= left 2) 65535) (t 16777215))))
+             (v (fx+ (fxshl (fxand w 255) 16) (fx+ (fxand w 65280) (fxshr w 16)))))
+        (wi p o (fx+ (b64-char (fxshr v 18))
+                     (fx+ (fxshl (b64-char (fxshr v 12)) 8)
+                          (fx+ (fxshl (b64-char (fxshr v 6)) 16) (fxshl (b64-char v) 24)))))
+        (enc-loop p (fx+ i 3) n (fx+ o (if (fx< left 3) (fx+ left 1) 4))))))
+
+  ;; Encode p[0..n) as unpadded base64url and return the text length.
+  (def cd-b64-encode ((p int) (n i64)) -> i64 !ffi
+    (enc-loop p 0 n 65536))
+
+  ;; True for the ASCII white space that atob ignores.
+  (def- b64-space? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 12) (fx= c 13)))
+
+  ;; Decode digits p[i..n): acc holds the bits not written yet, k the digits seen and pads the '=' seen.
+  ;; Returns k * 8 + pads, or -1 at a byte that atob rejects.
+  (def- dec-loop ((p int) (i i64) (n i64) (o i64) (acc i64) (k i64) (pads i64)) -> i64 !ffi
+    (if (fx>= i n)
+      (fx+ (fxshl k 3) pads)
+      (let* ((c (fxand (ru p i) 255)) (v (b64-val c)))
+        (cond
+          ((b64-space? c) (dec-loop p (fx+ i 1) n o acc k pads))
+          ((and (fx= c 61) (fx< pads 3)) (dec-loop p (fx+ i 1) n o acc k (fx+ pads 1)))
+          ((or (fx< v 0) (fx> pads 0)) -1)
+          (t
+           (let ((bits (fx+ (fxshl (fxand acc 63) 6) v)) (r (fxand k 3)))
+             (if (fx= r 0)
+               (dec-loop p (fx+ i 1) n o v (fx+ k 1) 0)
+               (progn (wi p o (fxshr bits (fx- 6 (fxshl r 1))))
+                      (dec-loop p (fx+ i 1) n (fx+ o 1) v (fx+ k 1) 0)))))))))
+
+  ;; Decode base64 or base64url text p[0..n) as atob does after the shell's padding to a multiple of four.
+  ;; Returns the byte count, or -1.
+  (def cd-b64-decode ((p int) (n i64)) -> i64 !ffi
+    (let* ((r (dec-loop p 0 n 65536 0 0 0)) (k (fxshr r 3))
+           (pads (fx+ (fxand r 7) (fxand (fx- 0 n) 3)))
+           (whole (fx= (fxand (fx+ k pads) 3) 0)))
+      (if (or (fx< r 0) (fx= (fxand k 3) 1) (and (fx> pads 0) (not (and whole (fx< pads 3)))))
+        -1
+        (fxshr (fx* k 3) 2))))
+
+  ;; -- ?replay= logs: u32 seed, u32 count, then 10-byte rows (u16 keys down, u16 pressed, i16 x, i16 y, u16 dt / 10) --
+
+  ;; Low 32 bits of the integral f64 v in two's complement (scratch word pair at p + 65536). f64->int would pull
+  ;; the BigInt runtime into the core.
+  (def- f64-low ((p int) (v f64)) -> i64 !ffi
+    (wd p 65536 (f64+ v 6755399441055744.0))
+    (ru p 65536))
+
+  ;; Rounded v clamped to [lo, hi] as a 16-bit field.
+  (def- field ((p int) (v f64) (lo f64) (hi f64)) -> i64 !ffi
+    (fxand (f64-low p (js-round (fmax lo (fmin hi v)))) 65535))
+
+  ;; Stage row i of the log at p + 8.
+  (def cd-replay-row ((p int) (i i64) (down i64) (pressed i64) (x f64) (y f64) (dt f64)) -> i64 !ffi
+    (let ((o (fx+ 8 (fx* i 10))))
+      (wi p o (fx+ (fxand down 65535) (fxshl (fxand pressed 65535) 16)))
+      (wi p (fx+ o 4) (fx+ (field p x -32768.0 32767.0) (fxshl (field p y -32768.0 32767.0) 16)))
+      (wi p (fx+ o 8) (field p (f64/ dt 10.0) 0.0 65535.0))))
+
+  ;; Finish the log of n staged rows and return the length of its base64url text.
+  (def cd-replay-encode ((p int) (seed i64) (n i64)) -> i64 !ffi
+    (wi p 0 seed) (wi p 4 n)
+    (cd-b64-encode p (fx+ 8 (fx* n 10))))
+
+  ;; Signed 16-bit field.
+  (def- s16 ((v i64)) -> i64
+    (fx- (fxand (fx+ v 32768) 65535) 32768))
+
+  ;; Expand rows i..n of the decoded log at p + 65536 into five words each at p + 8.
+  (def- rows-loop ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      n
+      (let* ((r (fx+ 65544 (fx* i 10))) (o (fx+ 8 (fx* i 20)))
+             (keys (ru p r)) (ptr (ru p (fx+ r 4))) (dt (fx* (fxand (ru p (fx+ r 8)) 65535) 10)))
+        (wi p o (fxand keys 65535)) (wi p (fx+ o 4) (fxshr keys 16))
+        (wi p (fx+ o 8) (s16 ptr)) (wi p (fx+ o 12) (s16 (fxshr ptr 16)))
+        (wi p (fx+ o 16) (cond ((fx< dt 1000) 1000) ((fx> dt 50000) 50000) (t dt)))
+        (rows-loop p (fx+ i 1) n))))
+
+  ;; Decode ?replay= text p[0..n) to the seed at p, and per row keys down, pressed, x, y and dt in microseconds
+  ;; from p + 8 on. Returns the row count, or -1.
+  (def cd-replay-decode ((p int) (n i64)) -> i64 !ffi
+    (let* ((bytes (cd-b64-decode p n)) (seed (ru p 65536)) (rows (ru p 65540)))
+      (if (or (fx< bytes 8) (fx> rows 300) (not (fx= bytes (fx+ 8 (fx* rows 10)))))
+        -1
+        (progn (wi p 0 (if (fx= seed 0) 2049 seed)) (rows-loop p 0 rows)))))
+
+  ;; -- Frame pacer. State bytes at p: words 0 window, 4 samples, 8 next slot, 12 dropped, 16 has-last; f64 last
+  ;; time at 24; f32 ring at 32; f32 sort area at 992; six f64 statistics at 1952. --
+
+  ;; Start with an empty window of window samples, clamped to [16, 240].
+  (def cd-fp-init ((p int) (window i64)) -> i64 !ffi
+    (zero-words p 0 32)
+    (wi p 0 (cond ((fx< window 16) 16) ((fx> window 240) 240) (t window))))
+
+  ;; Record one frame time in ms; frames above 22 ms count as dropped.
+  (def cd-fp-record ((p int) (dt f64)) -> i64 !ffi
+    (if (or (not (fin? dt)) (not (f64> dt 0.0)))
+      0
+      (let* ((c (fmax 0.1 (fmin 10000.0 dt))) (i (ru p 8)) (i1 (fx+ i 1)) (n (ru p 4)) (late (ru p 12)))
+        (wf p (fx+ 32 (fxshl i 2)) c)
+        (wi p 8 (if (fx= i1 (ru p 0)) 0 i1))
+        (if (fx< n (ru p 0)) (wi p 4 (fx+ n 1)) 0)
+        (if (and (f64> c 22.0) (fx< late 2147483647)) (wi p 12 (fx+ late 1)) 0))))
+
+  ;; Record the time since the previous tick and return it, or 0 for the first, a repeated or a bad timestamp.
+  (def cd-fp-tick ((p int) (ts f64)) -> f64 !ffi
+    (let ((dt (if (fx= (ru p 16) 0) 0.0 (f64- ts (rd p 24)))))
+      (if (or (not (fin? ts)) (and (fx= (ru p 16) 1) (not (f64> dt 0.0))))
+        0.0
+        (let ((c (if (f64> dt 0.0) (fmax 0.1 (fmin 250.0 dt)) 0.0)))
+          (wi p 16 1) (wd p 24 ts)
+          (cd-fp-record p c)
+          c))))
+
+  ;; Move larger samples right and insert v.
+  (def- fp-shift ((p int) (j i64) (v f64)) -> i64 !ffi
+    (let ((u (if (fx< j 0) 0.0 (rf p (fx+ 992 (fxshl j 2))))))
+      (if (and (fx>= j 0) (f64> u v))
+        (progn (wf p (fx+ 996 (fxshl j 2)) u) (fp-shift p (fx- j 1) v))
+        (wf p (fx+ 996 (fxshl j 2)) v))))
+
+  ;; Insertion sort of the ring into the sort area.
+  (def- fp-sort ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (fp-shift p (fx- i 1) (rf p (fx+ 32 (fxshl i 2)))) (fp-sort p (fx+ i 1) n))))
+
+  ;; Percentile q of n sorted samples in tenths of a ms as Number(x.toFixed(1)) rounds it.
+  (def- fp-pct ((p int) (n i64) (q i64)) -> f64 !ffi
+    (f64/ (f64-floor (f64+ (f64* (rf p (fx+ 992 (fxshl (fx/ (fx* q (fx- n 1)) 100) 2))) 10.0) 0.5)) 10.0))
+
+  ;; Write fps, p50, p95, p99, dropped and samples as six f64 at p + 1952 (60 fps and 16.7 ms when empty).
+  (def cd-fp-stats ((p int)) -> i64 !ffi
+    (let ((n (ru p 4)))
+      (fp-sort p 0 n)
+      (if (fx= n 0)
+        (wd p (wd p (wd p (wd p 1952 60.0) 16.7) 16.7) 16.7)
+        (let ((mid (rf p (fx+ 992 (fxshl (fx/ (fx- n 1) 2) 2)))))
+          (wd p (wd p (wd p (wd p 1952 (fmin 120.0 (js-round (f64/ 1000.0 mid)))) (fp-pct p n 50)) (fp-pct p n 95))
+              (fp-pct p n 99))))
+      (wd p (wd p 1984 (f64 (ru p 12))) (f64 n)))))
