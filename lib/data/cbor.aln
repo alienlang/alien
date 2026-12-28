@@ -262,16 +262,19 @@
   (def- tag-of ((hi i64) (lo i64) (v CborVal)) -> CborVal
     (bind ((b i64) (k i64)) (summary v)
       (CTag 'cbor-record hi lo v (cap-at (fx+ b (head-size hi lo)) 67108865) (cap-at (fx+ k 1) 67108865))))
+  ;; Tags dynamic content after checking its immediate shape.
+  (def- (tag-checked a) ((hi i64) (lo i64) (v a)) -> (res/Result CborVal str)
+    (if (shape? v) (res/Ok (tag-of hi lo (narrow v))) (res/Err "cbor: invalid tag content")))
   ;; Tags a shallowly validated item using the full unsigned 64-bit number space.
   (def (cbor-tag a b) ((tag a) (v b)) -> (res/Result CborVal str)
     (bind ((ok bool) (hi i64) (lo i64)) (u64-halves tag)
       (cond ((not ok) (res/Err "cbor: tag number must be an exact integer in 0..2^64-1"))
-            ((not (shape? v)) (res/Err "cbor: invalid tag content")) (t (res/Ok (tag-of hi lo (narrow v)))))))
+            (t (tag-checked hi lo v)))))
   ;; Tags a value given two unsigned 32-bit limbs.
   (def (cbor-tag64 a b c) ((hi a) (lo b) (v c)) -> (res/Result CborVal str)
     (let ((h (u32-of hi)) (l (u32-of lo)))
       (cond ((or (fx< h 0) (fx< l 0)) (res/Err "cbor: halves must be exact integers in 0..2^32-1"))
-            ((not (shape? v)) (res/Err "cbor: invalid tag content")) (t (res/Ok (tag-of h l (narrow v)))))))
+            (t (tag-checked h l v)))))
   ;; Boolean item (simple values 20 and 21): true for any non-nil value.
   (def (cbor-bool a) ((b a)) -> CborVal (CBool 'cbor-record (not (null b))))
   ;; Null item (simple value 22).
@@ -371,24 +374,22 @@
                (if (null s) (values nil -2)
                  (let ((cost (fx+ (head-size 0 (len s)) (len s))))
                    (cond ((fx< b cost) (values nil -1))
-                         ((not (cbor-span-utf8? s 0 (len s))) (values nil -1))
+                         ((not (cbor-utf8? s)) (values nil -1))
                          ((equal s ks) (if (shape? (prest e)) (values (narrow (prest e)) 0) (values nil -1)))
                          (t (map-get-text (prest es) (fx- n 1) ks (fx- b cost))))))))))
-  ;; Direct tape scan for a text key on a shallow map CTape; returns -2 to fall back to full unroll.
+  ;; Direct tape scan for a text key (a map CTape holds no other kind); returns -2 to fall back to full unroll.
   (def- (tape-text-lookup a) ((m CborVal) (key a)) -> (values (? CborVal) i64)
     (match m
       ((CTape _ src tv tlen cb ck td)
-       (cond
-         ((or (fx< td 1) (fx> td 16) (not (and (shape? key) (ctext-p key)))
-              (not (eq (cbor-tape-root-kind src tv tlen cb ck td) 'map))) (values nil -2))
-         (t (match (narrow key)
-              ((CText _ ks)
-               (if (not (cbor-span-utf8? ks 0 (len ks))) (values nil -1)
-                 (let ((idx (cbor-tape-find-text-key src tv tlen ks)))
-                   (if (fx< idx 0) (values nil idx)
-                     (bind ((val CborVal) (ni i64) (_b i64) (_k i64)) (cbor-unroll-item src (len src) tv idx tlen 0 td)
-                       (if (fx< ni 0) (values nil -1) (values val 0)))))))
-              (_ (values nil -2))))))
+       (let ((ks (text-key key)))
+         (cond
+           ((or (null ks) (not (cbor-utf8? ks))) (values nil -1))
+           ((not (eq (cbor-tape-root-kind src tv tlen cb ck td) 'map)) (values nil -1))
+           ((fx> td 16) (values nil -2))
+           (t (let ((idx (cbor-tape-find-text-key src tv tlen ks)))
+                (if (fx< idx 0) (values nil idx)
+                  (bind ((val CborVal) (ni i64) (_b i64) (_k i64)) (cbor-unroll-item src (len src) tv idx tlen 0 td)
+                    (if (fx< ni 0) (values nil -1) (values val 0)))))))))
       (_ (values nil -1))))
   ;; Returns the first semantically equal entry, or None on invalid input or a miss (direct tape scan for text keys).
   (def (cbor-map-get a b) ((m a) (key b)) -> (res/Option CborVal)
@@ -645,7 +646,7 @@
                    (if (fx< err 0) (bad-prep err) (prep-loop 0 (narrow x) nd (fx+ depth 1) maxd (fx- b hsz) left mode 0 (cons (PKTag nd x) ks)))))
                 (_ (bind ((cost i64) (lfl i64))
                          (match nd
-                           ((CText _ s) (let ((c (fx+ (head-size 0 (len s)) (len s)))) (if (or (fx< b c) (cbor-span-utf8? s 0 (len s))) (values c 0) (values -5 0))))
+                           ((CText _ s) (let ((c (fx+ (head-size 0 (len s)) (len s)))) (if (or (fx< b c) (cbor-utf8? s)) (values c 0) (values -5 0))))
                            ((CFloat _ x _) (bind ((ai i64) (_hi i64) (_lo i64)) (float-canon x)
                                              (values (case ai (25 3) (26 5) (else 9)) (if (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) 1 0))))
                            ((CUInt _ hi lo) (values (head-size hi lo) 0)) ((CNegInt _ hi lo) (values (head-size hi lo) 0))
@@ -758,6 +759,20 @@
   (def- (text-key a) ((raw a)) -> (? str)
     (if (or (not (vecp raw)) (not (fx= (vec-len raw) 3)) (not (eq (vec-ref raw 1) 'cbor-record))) nil
       (match raw ((CText _ s) (if (stringp s) s nil)) (_ nil))))
+  ;; Continues a container emission unless its child bailed. A container head precedes every child, so a good length is
+  ;; at least 2; a hard failure leaves 0 bytes and a key-order failure leaves the single byte 0xff (see order-bail).
+  (defmacro emit-then (v e body)
+    (if (not (symbolp v)) (error "emit-then: v must be a symbol") `(let (((,v !strbuf) ,e)) (if (fx< (strbuf-len ,v) 2) ,v ,body))))
+  ;; Reports out-of-order map keys, which fast-encode answers with a sorting pass. No canonical item starts with 0xff.
+  (def- order-bail ((sb !strbuf)) -> !strbuf (strbuf-push-byte! (strbuf-clear! sb) 255))
+  ;; Whether es is a proper n-entry spine whose keys can be sorted without preparation (no float, container or tape key).
+  (def- (sortable? a) ((es a) (n i64)) -> bool
+    (cond
+      ((and (fx= n 0) (null es)) t)
+      ((or (fx<= n 0) (not (pairp es)) (not (pairp (pfirst es)))) nil)
+      (t (let ((kr (pfirst (pfirst es))))
+           (and (shape? kr) (let ((m (major-of (narrow kr)))) (or (fx< m 4) (and (fx= m 7) (not (cfloat-p kr)) (not (ctape-p kr)))))
+                (sortable? (prest es) (fx- n 1)))))))
   ;; Single-pass ascending CText-keyed map emitter: checks order and byte cap BEFORE UTF-8 (clears sb to bail).
   (def- (fast-txt-emit-asc a) ((cur a) (rem i64) (prev (? str)) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (cond
@@ -767,11 +782,11 @@
            (if (not (pairp e)) (strbuf-clear! sb)
              (let ((ks (text-key (car e))))
                (cond
-                 ((null ks) (strbuf-clear! sb))
-                 ((and (not (null prev)) (fx>= (cmp-strs prev ks) 0)) (strbuf-clear! sb))
+                 ((null ks) (order-bail sb))
+                 ((and (not (null prev)) (fx>= (cmp-strs prev ks) 0)) (order-bail sb))
                  ((fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len ks)) (len ks))) lim) (strbuf-clear! sb))
-                 ((not (cbor-span-utf8? ks 0 (len ks))) (strbuf-clear! sb))
-                 (t (sb-let* ((s2 (fast-emit (cdr e) depth maxd lim ic (emit-str 3 ks sb))))
+                 ((not (cbor-utf8? ks)) (strbuf-clear! sb))
+                 (t (emit-then s2 (fast-emit (cdr e) depth maxd lim ic (emit-str 3 ks sb))
                       (fast-txt-emit-asc (cdr cur) (fx- rem 1) ks depth maxd lim ic s2))))))))))
   ;; Ascending non-float scalar-keyed map emitter; float and container keys bail to prepare for semantic dedup.
   (def- (fast-scalar-emit-asc a) ((cur a) (rem i64) (prev (? CborVal)) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
@@ -781,18 +796,24 @@
       (t (let* ((e (pfirst cur)) (kr (pfirst e)))
            (if (or (not (shape? kr)) (cfloat-p kr) (ctape-p kr)) (strbuf-clear! sb)
              (let* (((key CborVal) (narrow kr)) (m (major-of key)))
-               (if (or (and (fx>= m 4) (fx<= m 6)) (and (not (null prev)) (fx>= (cbor-cmp prev key nil) 0)))
-                 (strbuf-clear! sb)
-                 (sb-let* ((s1 (fast-emit kr depth maxd lim ic sb)) (s2 (fast-emit (prest e) depth maxd lim ic s1)))
-                   (fast-scalar-emit-asc (prest cur) (fx- rem 1) key depth maxd lim ic s2)))))))))
+               (cond
+                 ((and (fx>= m 4) (fx<= m 6)) (strbuf-clear! sb))
+                 ((and (not (null prev)) (fx>= (cbor-cmp prev key nil) 0)) (order-bail sb))
+                 (t (emit-then s1 (fast-emit kr depth maxd lim ic sb)
+                      (emit-then s2 (fast-emit (prest e) depth maxd lim ic s1)
+                        (fast-scalar-emit-asc (prest cur) (fx- rem 1) key depth maxd lim ic s2)))))))))))
   ;; Emits array elements directly into sb while verifying exact spine count; clears sb to bail.
   (def- (fast-arr-loop a) ((cur a) (rem i64) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (cond
       ((and (fx= rem 0) (null cur)) sb)
       ((or (fx<= rem 0) (not (pairp cur))) (strbuf-clear! sb))
-      (t (sb-let* ((s1 (fast-emit (car cur) depth maxd lim ic sb)))
+      (t (emit-then s1 (fast-emit (car cur) depth maxd lim ic sb)
            (fast-arr-loop (cdr cur) (fx- rem 1) depth maxd lim ic s1)))))
-  ;; Dispatches a map in single-pass fast-emit: ascending CText keys stream in one pass; bails to prepare+emit if unsorted.
+  ;; Entries of a map of two or more in emission order, sorted on request; the flag is nil for a bad spine or repeated key.
+  (def- (map-order a) ((es a) (n i64) (sort? bool)) -> (values (list (pair CborVal CborVal)) bool)
+    (cond ((not sort?) (values (narrow es) (and (pairp es) (pairp (pfirst es))))) ((sortable? es n) (sort-runs-unique (narrow es) n nil))
+          (t (values nil nil))))
+  ;; Emits a map in fast-emit. Even ic streams entries that are already canonical and bails otherwise; odd ic sorts first.
   (def- (fast-map-node a) ((es a) (n i64) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (let (((s0 !strbuf) (wire-head 5 0 n sb)))
       (cond
@@ -801,19 +822,30 @@
         ((fx= n 1)
          (if (or (not (pairp es)) (not (null (prest es))) (not (pairp (pfirst es)))) (strbuf-clear! s0)
            (let ((e (pfirst es)))
-             (sb-let* ((s1 (fast-emit (pfirst e) depth maxd lim ic s0))) (fast-emit (prest e) depth maxd lim ic s1)))))
-        ((and (pairp es) (pairp (pfirst es)) (not (null (text-key (pfirst (pfirst es)))))) (fast-txt-emit-asc es n nil depth maxd lim ic s0))
-        (t (fast-scalar-emit-asc es n nil depth maxd lim ic s0)))))
+             (emit-then s1 (fast-emit (pfirst e) depth maxd lim ic s0) (fast-emit (prest e) depth maxd lim ic s1)))))
+        (t (bind ((xs (list (pair CborVal CborVal))) (ok bool)) (map-order es n (fx= (fxand ic 1) 1))
+             (cond ((not ok) (strbuf-clear! s0))
+                   ((null (text-key (car (car xs)))) (fast-scalar-emit-asc xs n nil depth maxd lim ic s0))
+                   (t (fast-txt-emit-asc xs n nil depth maxd lim ic s0))))))))
   ;; Clears sb to bail when the item just written (a head or scalar of at most 9 bytes) passed the byte limit.
   (def- emit-capped ((sb !strbuf) (lim i64)) -> !strbuf (if (fx> (strbuf-len sb) lim) (strbuf-clear! sb) sb))
   ;; Emits an integer record's head once both dynamic limbs are proven unsigned 32-bit values.
   (def- (emit-int a b) ((mt i64) (hi a) (lo b) (lim i64) (sb !strbuf)) -> !strbuf
     (if (and (fixnump hi) (fixnump lo) (u32-fields? hi lo)) (emit-capped (wire-head mt hi lo sb) lim) (strbuf-clear! sb)))
-  ;; Whether a container's depth, cached byte length and node count fit the remaining budgets.
+  ;; Whether a container's depth, cached byte length and node count fit; ic holds the item limit above its mode bit.
   (defmacro cont-fits? (depth maxd sb cb lim ck ic)
-    `(and (fx< ,depth ,maxd) (fx<= (fx+ (strbuf-len ,sb) ,cb) ,lim) (fx<= ,ck ,ic)))
+    `(and (fx< ,depth ,maxd) (fx<= (fx+ (strbuf-len ,sb) ,cb) ,lim) (fx<= (fxshl ,ck 1) ,ic)))
+  ;; Validates and emits a decoded tape or a one- or two-byte leaf; clears sb on a bad shape or past lim.
+  (def- (fast-other a) ((raw a) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
+    (if (not (shape? raw)) (strbuf-clear! sb)
+      (match (narrow raw)
+        ((CTape _ src tv tlen cb ck td)
+         (let ((len0 (strbuf-len sb)))
+           (if (or (fx> (fx+ depth td) maxd) (fx> (fx+ len0 cb) lim) (fx> (fxshl ck 1) ic)) (strbuf-clear! sb)
+             (cbor-tape-emit-top src tv tlen len0 (fx+ len0 cb) td ck sb))))
+        (_ (emit-capped (emit-leaf (narrow raw) sb) lim)))))
   ;; Single-pass validate+emit directly into sb for depth <= 16 (zero tree cloning, one float-canon per float).
-  ;; Clears sb to length 0 to bail out to the O(1)-stack prepare+emit fallback on depth > 16 or any error.
+  ;; Clears sb to length 0 to bail out to the O(1)-stack prepare+emit fallback on depth > 16 or any error but key order.
   (def- (fast-emit a) ((raw a) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
     (if (or (fx> depth 16) (not (vecp raw))) (strbuf-clear! sb)
       (let ((n (vec-len raw)))
@@ -826,15 +858,11 @@
                  (_ (strbuf-clear! sb))))
             (3 (match raw
                  ((CText _ s)
-                  (if (or (not (stringp s)) (fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len s)) (len s))) lim) (not (cbor-span-utf8? s 0 (len s))))
+                  (if (or (not (stringp s)) (fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len s)) (len s))) lim) (not (cbor-utf8? s)))
                     (strbuf-clear! sb) (emit-str 3 s sb)))
                  ((CBytes _ s)
                   (if (or (not (stringp s)) (fx> (fx+ (strbuf-len sb) (fx+ (head-size 0 (len s)) (len s))) lim)) (strbuf-clear! sb) (emit-str 2 s sb)))
-                 ((CBool _ b) (if (or (null b) (eq b t)) (emit-capped (strbuf-push-byte! sb (if (null b) 244 245)) lim) (strbuf-clear! sb)))
-                 ((CSimple _ sv)
-                  (if (or (not (fixnump sv)) (not (simple-field? sv))) (strbuf-clear! sb)
-                    (emit-capped (if (fx< sv 24) (strbuf-push-byte! sb (fxor 224 sv)) (strbuf-push-u16! sb (fxor 248 (fxshl sv 8)))) lim)))
-                 (_ (strbuf-clear! sb))))
+                 (_ (fast-other raw depth maxd lim ic sb))))
             (6 (match raw
                  ((CMap _ es c cb ck)
                   (if (and (fixnump c) (fixnump cb) (fixnump ck) (cont-fields? es c cb ck) (cont-fits? depth maxd sb cb lim ck ic))
@@ -844,10 +872,6 @@
                     (sb-let* ((s0 (emit-capped (wire-head 4 0 c sb) lim))) (fast-arr-loop xs c (fx+ depth 1) maxd lim ic s0))
                     (strbuf-clear! sb)))
                  (_ (strbuf-clear! sb))))
-            (2 (match raw
-                 ((CNull _) (emit-capped (strbuf-push-byte! sb 246) lim))
-                 ((CUndefined _) (emit-capped (strbuf-push-byte! sb 247) lim))
-                 (_ (strbuf-clear! sb))))
             (7 (match raw
                  ((CTag _ hi lo x cb ck)
                   (if (and (fixnump hi) (fixnump lo) (fixnump cb) (fixnump ck) (tag-fields? hi lo x cb ck)
@@ -855,13 +879,7 @@
                     (sb-let* ((s0 (emit-capped (wire-head 6 hi lo sb) lim))) (fast-emit x (fx+ depth 1) maxd lim ic s0))
                     (strbuf-clear! sb)))
                  (_ (strbuf-clear! sb))))
-            (8 (if (not (shape? raw)) (strbuf-clear! sb)
-                 (match (narrow raw)
-                   ((CTape _ src tv tlen cb ck td)
-                    (if (or (fx> (fx+ depth td) maxd) (fx> (fx+ (strbuf-len sb) cb) lim) (fx> ck ic)) (strbuf-clear! sb)
-                      (cbor-tape-emit-top src tv tlen (strbuf-len sb) (fx+ (strbuf-len sb) cb) td ck sb)))
-                   (_ (strbuf-clear! sb)))))
-            (else (strbuf-clear! sb)))))))
+            (else (fast-other raw depth maxd lim ic sb)))))))
   ;; General fallback encoder using prepare + emit-output for > 4 MiB, errors, complex keys, and -0.0 checks.
   (def- (encode-general a) ((v a) (dc i64) (cap i64) (ic i64)) -> (res/Result str str)
     (bind ((x CborVal) (rem i64) (_rk i64) (fl i64)) (prepare v 0 dc cap ic 1)
@@ -871,16 +889,17 @@
          (bind ((_s CborVal) (srem i64) (_srk i64) (_sfl i64)) (prepare x 0 dc cap ic 3)
            (if (fx< srem 0) (res/Err (err-msg srem)) (res/Ok (emit-output x (fx- cap rem))))))
         (t (res/Ok (emit-output x (fx- cap rem)))))))
-  ;; Encodes a tape value into one exact-size builder, or falls back when it is malformed or over a limit.
-  (def- (encode-tape a) ((v a) (dc i64) (cap i64) (ic i64)) -> (res/Result str str)
-    (let ((ok-str (if (not (shape? v)) ""
-                    (match (narrow v)
-                      ((CTape _ src tv tlen cb ck td)
-                       (if (and (fx<= cb cap) (fx<= ck ic) (fx<= td dc))
-                         (let (((out !strbuf) (cbor-tape-emit-top src tv tlen 0 cb td ck (strbuf-new cb))))
-                           (if (fx= (strbuf-len out) cb) (strbuf-to-str out) "")) ""))
-                      (_ "")))))
-      (if (fx> (len ok-str) 0) (res/Ok ok-str) (encode-general v dc cap ic))))
+  ;; Counts the items of canonical wire s[p..), which bounds the work behind a possibly forged cached node count.
+  (def- wire-items ((s str) (p i64) (k i64)) -> i64
+    (if (fx>= p (len s)) k
+      (let* ((b (byte s p)) (ai (fxand b 31)) (q (fx+ p (if (fx< ai 24) 1 (fx+ 1 (fxshl 1 (fx- ai 24)))))))
+        (wire-items s (if (not (fx= (fxand b 192) 64)) q
+                        (fx+ q (case ai (24 (byte s (fx+ p 1))) (25 (bytes-u16be-at s (fx+ p 1))) (26 (bytes-u32be-at s (fx+ p 1))) (else ai))))
+                    (fx+ k 1)))))
+  ;; Runs fast-emit assuming canonical map order, then once more sorting each map if a container reported a key-order failure.
+  (def- (fast-encode a) ((v a) (cont? bool) (init i64) (dc i64) (cap i64) (ic i64)) -> !strbuf
+    (let (((o1 !strbuf) (fast-emit v 0 dc cap (fxshl ic 1) (strbuf-new init))))
+      (if (and cont? (fx= (strbuf-len o1) 1)) (fast-emit v 0 dc cap (fx+ (fxshl ic 1) 1) (strbuf-clear! o1)) o1)))
   ;; Non-negative fixnum at slot i, else dflt.
   (def- (slot-hint a) ((v (vec a)) (i i64) (dflt i64)) -> i64
     (let ((x (vec-ref v i))) (if (and (fixnump x) (fx>= x 0)) x dflt)))
@@ -889,16 +908,16 @@
   (def- (encode-lim a) ((v a) (dc i64) (cap i64) (ic i64)) -> (res/Result str str)
     (if (not (vecp v)) (encode-general v dc cap ic)
       (let ((n (vec-len v)))
-        (if (fx= n 8) (encode-tape v dc cap ic)
+        (if (and (fx= n 8) (not (shape? v))) (encode-general v dc cap ic)
           (bind ((cb i64) (ck i64))
                 (case n (3 (let ((s (vec-ref v 2))) (values (if (stringp s) (fx+ (len s) 9) 9) 1)))
-                  (6 (values (slot-hint v 4 9) (slot-hint v 5 1))) (7 (values (slot-hint v 5 9) (slot-hint v 6 1))) (else (values 9 1)))
-            (if (or (fx> cb cap) (fx> ck ic) (and (fx> cb 4194304) (fx> cb (fxshl ck 9)))) (encode-general v dc cap ic)
-              (let* ((init (cond ((fx< cb 64) 64) ((fx> (fx+ cb 64) 4194304) 4194304) (t (fx+ cb 64))))
-                     ((out !strbuf) (fast-emit v 0 dc cap ic (strbuf-new init)))
-                     (m (strbuf-len out)))
-                ;; Because every CBOR item writes >= 1 byte, m <= ic guarantees actual item count <= ic.
-                (if (and (fx> m 0) (fx<= m cap) (fx<= m ic)) (res/Ok (strbuf-to-str out)) (encode-general v dc cap ic)))))))))
+                  (6 (values (slot-hint v 4 9) (slot-hint v 5 1))) (7 (values (slot-hint v 5 9) (slot-hint v 6 1))) (8 (values (slot-hint v 5 9) (slot-hint v 6 1))) (else (values 9 1)))
+            (if (or (fx> cb cap) (fx> ck ic) (and (fx> cb 4194304) (fx> cb (fxshl ck 9)) (not (fx= n 8)))) (encode-general v dc cap ic)
+              (let* ((init (cond ((fx= n 8) cb) ((fx< cb 64) 64) ((fx> (fx+ cb 64) 4194304) 4194304) (t (fx+ cb 64))))
+                     ((sb !strbuf) (fast-encode v (and (fx>= n 6) (fx> cb 1)) init dc cap ic)) (m (strbuf-len sb)) (out (strbuf-to-str sb)))
+                ;; Every item takes at least one byte, so only an output longer than ic needs counting. 0xff marks bad key order.
+                (if (and (fx> m 0) (not (fx= (byte out 0) 255)) (or (fx<= m ic) (fx<= (wire-items out 0 0) ic))) (res/Ok out)
+                  (encode-general v dc cap ic)))))))))
   ;; Encodes Core Deterministic CBOR under caller-supplied limits.
   (def (cbor-encode-opts a b) ((v a) (o b)) -> (res/Result str str)
     (if (and (rawcboropts-p o) (opts-ok? o))
@@ -1130,18 +1149,25 @@
       (bind ((v CborVal) (p2 i64) (k2 i64) (pk i64)) (fast-item cx p depth k)
         (if (fx< p2 0) (bad-fast p2)
           (fast-arr cx p2 (fx- left 1) depth k2 cnt (cap-at (fx+ b (fxand pk 134217727)) 67108865) (cap-at (fx+ nodes (fxshr pk 27)) 67108865) (cons v acc))))))
-  ;; Non-det fast-map duplicate-key check: returns a strictly ascending scalar key, or nil to bail -37.
-  (def- fast-text-asc ((key CborVal) (prev (? CborVal))) -> (? CborVal)
-    (match key
-      ((CText _ ks) (if (or (null prev) (match prev ((CText _ ps) (fx< (cmp-strs ps ks) 0)) (_ (fx< (cbor-cmp prev key t) 0)))) key nil))
-      (_ (let ((m (major-of key)))
-           (if (and (or (fx< m 4) (fx= m 7)) (or (null prev) (fx< (cbor-cmp prev key t) 0))) key nil)))))
+  ;; Next order state after a standard-mode key: ps while keys ascend, -2 once one does not, -3 for a container key.
+  ;; State -2 is final for scalar keys, so later keys are no longer compared (long equal keys would cost O(bytes) each).
+  (def- key-step ((prev (? CborVal)) (key CborVal) (ps i64)) -> i64
+    (cond
+      ((and (not (ctext-p key)) (let ((m (major-of key))) (and (fx>= m 4) (fx<= m 6))))
+       -3)
+      ((or (fx= ps -2) (null prev) (fx< (cbor-cmp prev key t) 0)) ps)
+      (t -2)))
+  ;; Whether n normalized keys are pairwise distinct under Section 5.6.1 equivalence, leaving es in wire order.
+  (def- unique-keys? ((es (list (pair CborVal CborVal))) (n i64)) -> bool
+    (bind ((_s (list (pair CborVal CborVal))) (ok bool)) (sort-runs-unique es n t) ok))
   ;; Unified direct-style map loop for depth <= 16 (left >= 0 definite; left < 0 indefinite closing on 0xff with count = -1 - left).
+  ;; Standard mode uses ps = -1 while keys ascend and -2 once they do not, which defers the duplicate check to the close.
   (def- fast-map ((cx Dctx) (p i64) (left i64) (depth i64) (k i64) (cnt i64) (ps i64) (pe i64)
                   (prev (? CborVal)) (b i64) (nodes i64) (acc (list (pair CborVal CborVal)))) -> (values CborVal i64 i64 i64)
     (dispatch-cont-end cx p left done
-      (let* ((n (if (fx< left 0) (fx- -1 left) cnt)) (tb (cap-at (fx+ b (head-size 0 n)) 67108865)))
-        (values (CMap 'cbor-record (if (fx= n 1) acc (rev-onto acc nil)) n tb nodes) done k (fxor tb (fxshl nodes 27))))
+      (let* ((n (if (fx< left 0) (fx- -1 left) cnt)) (tb (cap-at (fx+ b (head-size 0 n)) 67108865)) (es (if (fx= n 1) acc (rev-onto acc nil))))
+        (if (and (fx= ps -2) (not (unique-keys? es n))) (bad-fast -8)
+          (values (CMap 'cbor-record es n tb nodes) done k (fxor tb (fxshl nodes 27)))))
       (bad-fast -9)
       (bind ((key CborVal) (p1 i64) (k1 i64) (kpk i64)) (fast-item cx p depth k)
         (if (fx< p1 0) (bad-fast p1)
@@ -1149,11 +1175,11 @@
                  (o0 (if (and det (fx>= ps 0)) (check-order (dctx-s cx) p p1 ps pe) 0))
                  (ord (if (and det (fx= o0 0) (fx>= ps 0) (fx>= (byte (dctx-s cx) p) 128) (has-neg0-wire? (dctx-s cx) p p1)) -37 o0)))
             (if (fx< ord 0) (bad-fast ord)
-              (let ((np (if (or det (not (dctx-dups cx))) nil (fast-text-asc key prev))))
-                (if (and (not det) (dctx-dups cx) (null np)) (bad-fast -37)
+              (let ((ps1 (cond (det p) ((dctx-dups cx) (key-step prev key ps)) (t ps))))
+                (if (fx= ps1 -3) (bad-fast -37)
                   (bind ((val CborVal) (p2 i64) (k2 i64) (vpk i64)) (fast-item cx p1 depth k1)
                     (if (fx< p2 0) (bad-fast p2)
-                      (fast-map cx p2 (fx- left 1) depth k2 cnt p p1 np
+                      (fast-map cx p2 (fx- left 1) depth k2 cnt ps1 p1 key
                                 (cap-at (fx+ b (fx+ (fxand kpk 134217727) (fxand vpk 134217727))) 67108865)
                                 (cap-at (fx+ nodes (fx+ (fxshr kpk 27) (fxshr vpk 27))) 67108865)
                                 (cons (cons key val) acc))))))))))))
@@ -1168,17 +1194,20 @@
              (cond
                ((fx= mt 7)
                 (cond
-                  ((fx= ai 31) (bad-fast (if det -19 -37)))
+                  ((fx= ai 31) (bad-fast -19))
                   ((fx> ai 27) (bad-fast -17))
                   ((and (fx= ai 27) (not det) (fx<= (fx+ i 9) n)
                         (not (fx= (fxand (bytes-u32be-at s (fx+ i 1)) 2146435072) 2146435072)))
                    (values (CFloat 'cbor-record (bytes-f64be-at s (fx+ i 1)) 0) (fx+ i 9) k1 134217731))
-                  ((and (fx= ai 25) (fx<= (fx+ i 3) n) (fx= (bytes-u16be-at s (fx+ i 1)) 32768))
-                   (values (CFloat 'cbor-record (half-val 32768) 0) (fx+ i 3) k1 134217731))
                   (t (bind ((v CborVal) (p i64)) (std-simple cx i ai) (values v p k1 (fxor (cond ((fx< ai 24) 1) ((fx= ai 24) 2) (t 3)) 134217728))))))
                ((fx= ai 31)
                 (cond ((or (fx<= mt 1) (fx= mt 6)) (bad-fast -20)) (det (bad-fast -21))
-                      ((or (not (dctx-indef cx)) (fx<= mt 3)) (bad-fast -37))
+                      ((not (dctx-indef cx)) (bad-fast -22))
+                      ((fx<= mt 3)
+                       (bind ((bs str) (p2 i64) (k2 i64)) (indef-chunks cx (fx+ i 1) mt k1 nil)
+                         (if (fx< p2 0) (bad-fast p2)
+                           (values (if (fx= mt 2) (CBytes 'cbor-record bs) (CText 'cbor-record bs)) p2 k2
+                                   (fxor (fx+ (len bs) (head-size 0 (len bs))) 134217728)))))
                       ((fx>= depth (dctx-max-depth cx)) (bad-fast -3))
                       ((fx= mt 4) (fast-arr cx (fx+ i 1) -1 (fx+ depth 1) k1 0 0 1 nil))
                       (t (fast-map cx (fx+ i 1) -1 (fx+ depth 1) k1 0 -1 -1 nil 0 1 nil))))
@@ -1524,7 +1553,9 @@
                                                ((fx< left (len s)) -26) (t (fx- left (len s)))))
                            (_ -31))))
                 (if (or (fx< rem 0) (null rest)) rem (check-json-mags-loop (car rest) (cdr rest) rem))))
-             (_ (if (null rest) left (check-json-mags-loop (car rest) (cdr rest) left)))))))
+             (_ (let ((u (if (ctape-p (car xs)) (cbor-unroll-checked (car xs)) nil)))
+                  (cond ((not (null u)) (check-json-mags-loop (MWList (list u)) rest left))
+                        ((null rest) left) (t (check-json-mags-loop (car rest) (cdr rest) left)))))))))
       ((MWMap es)
        (cond ((null es) (if (null stk) left (check-json-mags-loop (car stk) (cdr stk) left)))
              ((not (ctext-p (car (car es)))) -29)
@@ -1548,7 +1579,9 @@
          ((CBool _ b) (to-json-loop 1 v (narrow (if b (json/json-true) (json/json-false))) ks))
          ((CNull _) (to-json-loop 1 v (narrow (json/json-null)) ks))
          ((CTag _ _ _ _ _ _) (match (cbor-bignum-value v) ((res/Some x) (to-json-loop 1 v x ks)) (_ (values (narrow nil) -31))))
-         (_ (values (narrow nil) -32))))
+         ;; A decoded tape nested in a constructed tree expands here; prepare has already validated it.
+         (_ (let ((u (if (ctape-p v) (cbor-unroll-checked v) nil)))
+              (if (null u) (values (narrow nil) -32) (to-json-loop 0 u jv ks))))))
       ((null ks) (values jv 0))
       (t (let ((rest (cdr ks)))
            (match (car ks)
@@ -1576,7 +1609,7 @@
   (def- (fj-check-key a) ((s a) (b i64) (k i64)) -> (values str i64 i64)
     (cond ((not (stringp s)) (values "" -34 0)) ((fx<= k 0) (values "" -2 0)) ((fx<= b 0) (values "" -4 0))
           (t (let* ((ks0 (str s)) (cost (fx+ (head-size 0 (len ks0)) (len ks0))))
-               (cond ((fx< b cost) (values "" -4 0)) ((not (cbor-span-utf8? ks0 0 (len ks0))) (values "" -5 0)) (t (values ks0 (fx- b cost) (fx- k 1))))))))
+               (cond ((fx< b cost) (values "" -4 0)) ((not (cbor-utf8? ks0)) (values "" -5 0)) (t (values ks0 (fx- b cost) (fx- k 1))))))))
   ;; Checks JSON container depth, item, CBOR-record, and header-byte budgets; returns 0 or negative error code.
   (def- fj-cont-err ((d i64) (need i64) (k i64) (rec? bool) (b i64) (hsz i64)) -> i64
     (cond ((fx>= d 64) -3) ((fx>= need k) -2) (rec? -36) ((fx< b hsz) -4) (t 0)))
@@ -1724,7 +1757,7 @@
         (let ((j (plain-end s 0 n)))
           (cond
             ((fx= j n) (sb-fit! sb (fx+ n 2) cap (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)))
-            ((not (cbor-span-utf8? s 0 (len s))) (strbuf-clear! sb))
+            ((not (cbor-utf8? s)) (strbuf-clear! sb))
             (t (sb-let* ((o1 (push-byte sb 34 cap))
                          (o2 (if (fx> j 0) (push-slice o1 s 0 j cap) o1))
                          (o3 (diag-text-loop o2 s j n cap)))
