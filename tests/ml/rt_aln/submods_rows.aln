@@ -1,0 +1,146 @@
+;;; tests/ml/rt_aln/submods_rows.aln -- Row harness of the engine verb suites.
+;;;
+;;; A suite writes every verb down by hand: its arguments, with tensors by name, and the engine entry that must receive
+;;; them. Nothing here reads the modules' own tables, so a row they get wrong can't agree with itself.
+;;;
+;;; An argument is an integer, a float, a string or a tensor name. A string also spells a float whose text matters, and
+;;; a pair (SENT . RECEIVED) a float that the engine must get in another spelling, because its C type rounds it. Each valid
+;;; row is also bent in every way that must be refused: an argument dropped or added, and each tensor swapped for one on
+;;; the wrong side, of the wrong dtype, without elements, or never allocated.
+;;;
+;;; A row can't show which parameter the module took an argument for, because a mock engine only sees positions. So a
+;;; second table, submods_roles, names the C parameter behind every argument, and spoiling an argument must be refused
+;;; under that name. Two arguments of one type also differ in value, or the engine couldn't tell them apart.
+
+(module submods_rows
+  (import submods_contract_shim :as k)
+  (export slots-of tokens received tensors-of code-of check bend-rows drop-last numbers check-roles)
+
+  ;; Fails the test at the first broken expectation.
+  (def check ((label str) (passed bool)) -> i64 (if passed 1 (error (cat "FAILED: " label))))
+
+  ;; Contract error code of a reply, "ok" for a success and "nil" for no reply.
+  (def code-of ((r any)) -> str
+    (cond ((null r) "nil") ((eq (car r) 'ok) "ok") (t (k/rterr-code (cdr r)))))
+
+  ;; Allocates the named tensors, rows of (name dtype count cuda), far apart in memory, and returns their handles.
+  (def slots-of ((st k/RtState) (rows (list any)) (m (map any int))) -> (map any int) !ffi
+    (if (null rows) m
+      (let* ((r (car rows)) (at1 (fx* 1099511627776 (fx+ 1 (len m)))) (cuda (nth 3 r))
+             (h (k/slot-add st (nth 1 r) (nth 2 r) cuda (if cuda 0 at1) (if cuda at1 0))))
+        (if (fx> h 0) (slots-of st (cdr rows) (put m (car r) h)) (error (cat "FAILED: no slot for " (format-sexp (car r))))))))
+
+  ;; Wire tokens of a row's arguments.
+  (def tokens ((m (map any int)) (xs (list any))) -> (list str)
+    (if (null xs) nil (cons (token m (car xs)) (tokens m (cdr xs)))))
+
+  ;; Tokens that the engine must get for a row's arguments.
+  (def received ((m (map any int)) (xs (list any))) -> (list str)
+    (if (null xs) nil (cons (token m (if (pairp (car xs)) (cdr (car xs)) (car xs))) (received m (cdr xs)))))
+
+  ;; Wire token of one argument.
+  (def- token ((m (map any int)) (x any)) -> str
+    (cond ((stringp x) x) ((pairp x) (token m (car x))) ((or (integerp x) (f64p x)) (str x))
+          (t (let ((h (get m x))) (if (null h) (error (cat "FAILED: no tensor named " (format-sexp x))) (str h))))))
+
+  ;; Tensor names among a row's arguments, in order.
+  (def tensors-of ((xs (list any))) -> (list any)
+    (cond ((null xs) nil) ((symbolp (car xs)) (cons (car xs) (tensors-of (cdr xs)))) (t (tensors-of (cdr xs)))))
+
+  ;; All but the last element.
+  (def drop-last ((xs (list any))) -> (list any)
+    (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (drop-last (cdr xs)))))
+
+  ;; The n numbers from a on.
+  (def numbers ((a i64) (n i64)) -> (list any) (if (fx<= n 0) nil (cons a (numbers (fx+ a 1) (fx- n 1)))))
+
+  ;; Checks the roles of every row with two or more arguments and returns how many arguments that were. roles has a row
+  ;; (verb role ...) for each, and narrow lists the roles that may share a value.
+  (def (check-roles !e) ((m (map any int)) (rows (list any)) (roles (list any)) (narrow (list any))
+                         (go (fn (str (list str)) any !e)) (acc i64)) -> i64 !e
+    (if (null rows) acc
+      (let* ((verb (nth 0 (car rows))) (args (nth 1 (car rows))) (row (assoc verb roles)))
+        (check-roles m (cdr rows) roles narrow go
+          (if (or (null args) (null (cdr args))) acc
+            (progn
+              (check (cat verb " has a role for every argument") (and (pairp row) (fx= (len (cdr row)) (len args))))
+              (check-apart verb args (cdr row) narrow)
+              (fx+ acc (check-named verb nil (tokens m args) (cdr row) go 0))))))))
+
+  ;; Type of an argument, tensors having one of their own because their handles always differ.
+  (def- arg-type ((x any)) -> str
+    (cond ((symbolp x) "tensor") ((integerp x) "integer") ((or (pairp x) (f64p x) (float-text x)) "float") (t "text")))
+
+  ;; True for text that spells a float.
+  (def- float-text ((x any)) -> bool
+    (or (pairp (member x '("inf" "-inf" "nan")))
+        (and (stringp x) (fx> (len x) 0) (fx>= (byte x 0) 48) (fx<= (byte x 0) 57) (fx< (string-find x "," 0) 0))))
+
+  ;; Fails when two arguments of one type have the same value, unless both are narrow.
+  (def- check-apart ((verb str) (args (list any)) (roles (list any)) (narrow (list any))) -> bool
+    (or (null args)
+        (progn (apart-from verb (car args) (car roles) (cdr args) (cdr roles) narrow) (check-apart verb (cdr args) (cdr roles) narrow))))
+  (def- apart-from ((verb str) (x any) (role any) (args (list any)) (roles (list any)) (narrow (list any))) -> bool
+    (or (null args)
+        (progn
+          (check (cat verb ": " (format-sexp role) " and " (format-sexp (car roles)) " are both " (format-sexp x))
+            (or (not (equal (arg-type x) (arg-type (car args)))) (not (equal x (car args)))
+                (and (pairp (member role narrow)) (pairp (member (car roles) narrow)))))
+          (apart-from verb x role (cdr args) (cdr roles) narrow))))
+
+  ;; Spoils each token of rest in turn, seen being those before it, newest first. The refusal must name its role.
+  (def- (check-named !e) ((verb str) (seen (list str)) (rest (list str)) (roles (list any)) (go (fn (str (list str)) any !e)) (n i64)) -> i64 !e
+    (if (null rest) n
+      (let* ((send (lambda ((tok str)) -> any (go verb (append (reverse seen) (cons tok (cdr rest)))))) (r1 (send "?"))
+             ;; Only text takes a question mark, and then it may not be empty.
+             (r (if (equal (code-of r1) "ok") (send "") r1)) (want (cat verb ": argument " (format-sexp (car roles)) " ")))
+        (check (cat verb " argument " (str n) " is " (format-sexp (car roles)) ", got " (format-sexp r))
+          (and (equal (code-of r) "ERR_INVALID_ARG") (fx= (string-find (k/rterr-msg (cdr r)) want 0) 0)))
+        (check-named verb (cons (car rest) seen) (cdr rest) (cdr roles) go (fx+ n 1)))))
+
+  ;; Bends every row, which are (verb arguments ...), and returns the number of refusals seen. go sends a call. loose
+  ;; lists what a prototype really leaves open, as (verb what ...), where what is a kind of bend (drop, extra, side, dtype
+  ;; or empty) or (kind tensor-name) for one tensor only.
+  (def (bend-rows !e) ((st k/RtState) (m (map any int)) (rows (list any)) (loose (list any))
+                       (go (fn (str (list str)) any !e)) (acc i64)) -> i64 (!e !ffi)
+    (if (null rows) acc
+      (let* ((verb (nth 0 (car rows))) (args (nth 1 (car rows))) (row (assoc verb loose)) (free (if (null row) nil (cdr row))))
+        (bend-rows st m (cdr rows) loose go
+          (fx+ acc
+            (fx+ (if (or (null args) (member 'drop free)) 0
+                   (refused (cat verb " without its last argument") "ERR_INVALID_ARG" (go verb (tokens m (drop-last args)))))
+            (fx+ (if (member 'extra free) 0
+                   (refused (cat verb " with an extra argument") "ERR_INVALID_ARG" (go verb (append (tokens m args) (list "1")))))
+                 (bend-tensors st m verb args nil free go 0))))))))
+
+  ;; Expects a refusal with a given code, and returns 1.
+  (def- refused ((what str) (code str) (r any)) -> i64
+    (check (cat what ": wanted " code ", got " (format-sexp r)) (equal (code-of r) code)))
+
+  ;; Swaps each tensor from the head of rest on, the arguments before it being in seen, newest first.
+  (def- (bend-tensors !e) ((st k/RtState) (m (map any int)) (verb str) (rest (list any)) (seen (list any)) (free (list any))
+                           (go (fn (str (list str)) any !e)) (acc i64)) -> i64 (!e !ffi)
+    (cond
+      ((null rest) acc)
+      ((not (symbolp (car rest))) (bend-tensors st m verb (cdr rest) (cons (car rest) seen) free go acc))
+      (t (let* ((x (car rest)) (sl (or (k/slot-find st (or (get m x) 0)) (error "FAILED: tensor is gone")))
+                (dt (k/tensorslot-dtype sl)) (n (k/tensorslot-numel sl)) (cuda (k/tensorslot-is-cuda sl))
+                (pre (tokens m (reverse seen))) (post (tokens m (cdr rest))) (what (cat verb " " (format-sexp x)))
+                ;; bool belongs to no parameter.
+                (n1 (if (open-p free 'side x) 0
+                      (swapped st (cat what " on the wrong side") "ERR_INVALID_ARG" dt n (not cuda) verb pre post go)))
+                (n2 (if (open-p free 'dtype x) 0 (swapped st (cat what " as bool") "ERR_DTYPE" (k/DT-BOOL) n cuda verb pre post go)))
+                (n3 (if (open-p free 'empty x) 0 (swapped st (cat what " without elements") "ERR_SHAPE" dt 0 cuda verb pre post go)))
+                (n4 (refused (cat what " never allocated") "ERR_NOT_FOUND" (go verb (append pre (cons "987654321" post))))))
+           (bend-tensors st m verb (cdr rest) (cons x seen) free go (fx+ acc (fx+ n1 (fx+ n2 (fx+ n3 n4)))))))))
+
+  ;; True when a bend is allowed for every tensor of a verb, or for this one.
+  (def- open-p ((free (list any)) (kind any) (x any)) -> bool
+    (or (pairp (member kind free)) (pairp (member (list kind x) free))))
+
+  ;; Sends a call with a temporary tensor between the tokens pre and post, and expects a refusal.
+  (def- (swapped !e) ((st k/RtState) (what str) (code str) (dt i64) (n i64) (cuda bool) (verb str) (pre (list str))
+                      (post (list str)) (go (fn (str (list str)) any !e))) -> i64 (!e !ffi)
+    (let* ((h (k/slot-add st dt n cuda (if cuda 0 4096) (if cuda 4096 0))) (r (go verb (append pre (cons (str h) post)))))
+      (k/slot-forget st (or (k/slot-find st h) (error "FAILED: no temporary slot")))
+      (refused what code r))))

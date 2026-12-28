@@ -1,0 +1,377 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/submods_dw_train_test.aln -- DW-GPU, DW stream, training and MoE verb tests.
+;;;
+;;; The rows below spell out one valid call of each of the 104 verbs and the engine entry it
+;;; must reach, written from the C headers and not from the module's own catalog. The engine
+;;; callables echo the binding, session stream and every parsed argument in order, so a verb
+;;; that drops, retypes or reorders one can't pass by accident. Arguments of one type differ
+;;; in value wherever the C prototype allows it, and submods_roles names the parameter
+;;; behind each one. submods_rows then bends
+;;; every row in the ways that must be refused.
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_dw_train_test.aln
+
+(import submods_args :as a)
+(import submods_contract_shim :as k)
+(import submods_dw_train :as m)
+(import submods_roles :as roles)
+(import submods_rows :as r)
+(import str :as s)
+
+;; Echo of an engine call: entry, stream, integers with tensor handles, floats and texts, then dtype and size per tensor.
+(def- echo ((binding str) (ints (list any)) (floats (list any)) (texts (list any)) (sizes (list any))) -> (pair sym any)
+  (cons 'ok (cat binding " stream=4242 " (format-sexp (list ints floats texts sizes)))))
+
+;; Mock engine: report exactly what arrived, and accept every emitter module.
+(def- mock-engine ((c a/SubmodCall)) -> any
+  (cond
+    ((not (fx= (a/submodcall-stream c) 4242)) (error "FAILED: engine call off the session stream"))
+    ((equal (a/submodcall-binding c) "ptx-get-fn!") (car (a/submodcall-texts c)))
+    (t (echo (a/submodcall-binding c) (a/submodcall-ints c) (a/submodcall-floats c) (a/submodcall-texts c)
+             (sizes-of (a/submodcall-tensors c))))))
+
+;; Dtype and size of each tensor.
+(def- sizes-of ((ts (list k/TensorSlot))) -> (list any)
+  (if (null ts) nil (cons (list (k/tensorslot-dtype (car ts)) (k/tensorslot-numel (car ts))) (sizes-of (cdr ts)))))
+
+;; A session with a stream of its own.
+(def- session ((backend str)) -> k/RtState !ffi (k/rtstate-with-stream (k/session-new backend "gpu" nil nil nil nil) 4242))
+
+;; Tensors of the rows: name, dtype code, elements, on CUDA. Counts are what the calls need, no more.
+(def- tensors () -> (list any)
+  '((col 0 70 nil) (valid 3 3 nil) (raw 9 64 nil) (vecs 9 48 nil) (scale 0 3 nil) (vecs32 0 48 nil) (dists 0 20 nil) (ids 3 20 nil)
+    (cents 0 32 nil) (books 0 4096 nil) (loff 3 3 nil) (llen 3 2 nil) (codes 9 28 nil) (cids 3 7 nil)
+    (adj 3 96 nil) (lo 3 3 nil) (rp 3 6 nil) (ci 3 9 nil) (ni 3 5 nil) (dp 3 5 nil)
+    (toks 2 32 nil) (tgts 2 32 nil) (lp 0 32 nil) (adv 0 32 nil) (flat 0 40 nil) (base 8 40 nil) (lora 0 41 nil)
+    (wgu 8 512 t) (sgu 0 4 t) (wd 9 513 t) (sd 0 5 t) (hgu 8 514 t) (hsg 0 6 t) (hd 9 515 t) (hsd 0 7 t) (bias 0 8 t)
+    (ws 9 4096 t) (x 8 256 t) (lgf 0 16 t) (lgb 8 16 t) (y 8 257 t) (ti 2 4 t) (tw 0 4 t) (cnt 2 8 t) (off 2 9 t) (smap 2 5 t)
+    (wp 0 5 t) (xp 8 512 t) (aux 0 1 t) (raw4 9 256 t) (rsc 0 4 t) (w4 9 257 t) (sc4 0 5 t)
+    (trows 5 3 nil) (mean 0 4 nil) (inv 0 5 nil) (norm 1 8 nil)
+    (dense 8 8 t) (offs 4 7 t) (sids 4 16 t) (hist 4 32 t) (lab 0 2 t) (wts 0 3 t)))
+
+;; DwConfig, a plan of 25 words, AtConfig with its plan of 175 values, and AlienMoeConfig for 128 tokens and 8 experts.
+(def- dw-cfg () -> (list any)
+  '(3 16 1000000 8 4 64 9 1023 2000 129 5 10 11 12 13 14 32 6 17 18 19 20 21 1 0 7 1024 1025 1026 1027 1028 1029 67108864
+    18446744073709551615))
+(def- at-cfg () -> (list any)
+  '(2 3 5 128 256 6 7 64 1024 0 1 -100 4 8 9 32 10 11 12 1 1 0 0 1 8192 ("0.1" . 0.10000000149011612) 0.5 0.25 8.0 1.0 4.0 0.125 0.75 0.0625 0.375 0.875 0.9375
+    0.03125 1.5 13))
+(def- moe-cfg () -> (list any) '(5 128 8 2 256 384 512 3 0 0 1 0 0 0 2.0 0.5))
+
+;; DW-GPU tables, vectors and staging: verb, arguments and engine entry.
+(def- dw-gpu-rows () -> (list any)
+  `(("DW_GPU_COMPUTE_PLAN" ,(dw-cfg) "dw_compute_plan")
+    ("DW_GPU_ARENA_PLAN_EQUAL" ,(r/numbers 5001 50) "dw_arena_plan_equal")
+    ("DW_GPU_ENGINE_CREATE" ,(dw-cfg) "dw_engine_create")
+    ("DW_GPU_ENGINE_DESTROY" (7) "dw_engine_destroy")
+    ("DW_GPU_ENGINE_SYNC" (7) "dw_engine_sync")
+    ("DW_GPU_ENGINE_VRAM_STATS" (7) "dw_engine_get_vram_stats")
+    ("DW_GPU_GRAPH_INVALIDATE" (7) "dw_graph_invalidate")
+    ("DW_GPU_COL_UPLOAD" (7 1 col valid 70 5) "dw_col_upload")
+    ("DW_GPU_COL_DOWNLOAD" (7 1 col valid) "dw_col_download")
+    ("DW_GPU_COL_SET_DICT_META" (7 2 18446744073709551615 1 9) "dw_col_set_dict_meta")
+    ("DW_GPU_COL_CLEAR" (7 1) "dw_col_clear")
+    ("DW_GPU_FILTER_SCAN" (30 2 1 31 32 1000 900 3 7 10 20 33 1.5 2.5 4 5 11 21 34 0.5 "inf") "dw_op_filter_scan")
+    ("DW_GPU_RADIX_SORT" (7 10 11 12 13 1 6 5 1000) "dw_op_radix_sort")
+    ("DW_GPU_HASH_JOIN_BUILD" (7 1 2 0 4 1000) "dw_op_hash_join_build")
+    ("DW_GPU_HASH_JOIN_PROBE" (7 1 2 5 4 3 0 1000 900) "dw_op_hash_join_probe")
+    ("DW_GPU_HASH_GROUPBY" (7 10 11 2 1 0 8 1000 100 98 99 12 13 3 14 15 4) "dw_op_hash_groupby")
+    ("DW_GPU_TPCH_QUERY" (7 5 6 ,@(r/numbers 101 30) 1000 900) "dw_op_tpch_query")
+    ("DW_GPU_VEC_UPLOAD_BASE" (7 vecs 3 15 16 9 scale 1) "dw_vec_upload_base")
+    ("DW_GPU_VEC_UPLOAD_QUERIES" (7 vecs 3 15 16 11 scale 1) "dw_vec_upload_queries")
+    ("DW_GPU_VEC_UPLOAD_BASE_FP32" (7 vecs32 3 15 16) "dw_vec_upload_base_fp32")
+    ("DW_GPU_VEC_UPLOAD_QUERIES_FP32" (7 vecs32 3 15 16) "dw_vec_upload_queries_fp32")
+    ("DW_GPU_VEC_DOWNLOAD_RESULTS" (7 dists ids) "dw_vec_download_results")
+    ("DW_GPU_VEC_EXACT_SEARCH" (7 100 3 16 10 20 2 1 0 5) "dw_vec_exact_search")
+    ("DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" (7 2 4 0 1 1 cents books loff llen codes cids) "dw_vec_ivfpq_load_prebuilt")
+    ("DW_GPU_VEC_IVFPQ_BUILD" (7 2 4 1 0 1 25 18446744073709551615) "dw_vec_ivfpq_build")
+    ("DW_GPU_VEC_IVFPQ_SEARCH" (7 100 3 16 10 20 8 1 0 1 0 5) "dw_vec_ivfpq_search")
+    ("DW_GPU_VEC_GRAPH_LOAD" (7 32 2 5 9 4 adj lo rp ci ni dp) "dw_vec_graph_load")
+    ("DW_GPU_VEC_GRAPH_SEARCH" (7 100 3 16 10 20 64 4 50 1 0 1 1 5 99) "dw_vec_graph_search")
+    ("DW_GPU_FFI_ENGINE_CREATE" ,(dw-cfg) "dw_ffi_engine_create")
+    ("DW_GPU_FFI_ENGINE_DESTROY" (7) "dw_ffi_engine_destroy")
+    ("DW_GPU_FFI_STAGE_ACQUIRE_LEASE" (7) "dw_ffi_stage_acquire_lease")
+    ("DW_GPU_FFI_STAGE_ABORT_LEASE" (7 8) "dw_ffi_stage_abort_lease")
+    ("DW_GPU_FFI_STAGE_BEGIN_COL" (7 8 2 1000 11 1) "dw_ffi_stage_begin_col")
+    ("DW_GPU_FFI_STAGE_WRITE" (7 8 16 raw) "dw_ffi_stage_write")
+    ("DW_GPU_FFI_STAGE_READ" (7 8 16 raw) "dw_ffi_stage_read")
+    ("DW_GPU_FFI_STAGE_COMMIT_CHUNK" (7 8 1 32 64 0) "dw_ffi_stage_commit_chunk")
+    ("DW_GPU_FFI_STAGE_FINALIZE_COL" (7 8 1) "dw_ffi_stage_finalize_col")
+    ("DW_GPU_FFI_CREATE_REL" (0 16 1000 8) "dw_ffi_engine_create_rel_aln")
+    ("DW_GPU_FFI_DESTROY" (7) "dw_ffi_engine_destroy_aln")
+    ("DW_GPU_FFI_ACQUIRE_LEASE" (7) "dw_ffi_stage_acquire_lease_aln")
+    ("DW_GPU_FFI_ABORT_LEASE" (7 8) "dw_ffi_stage_abort_lease_aln")
+    ("DW_GPU_FFI_STAGE_WRITE_I32" (7 8 16 -2147483648) "dw_ffi_stage_write_i32_aln")
+    ("DW_GPU_FFI_STAGE_READ_I32" (7 8 16) "dw_ffi_stage_read_i32_aln")
+    ("DW_GPU_FFI_BEGIN_COL" (7 8 2 2147483646 1 0) "dw_ffi_stage_begin_col_aln")
+    ("DW_GPU_FFI_COMMIT_CHUNK" (7 8 2 32 64 1) "dw_ffi_stage_commit_chunk_aln")
+    ("DW_GPU_FFI_FINALIZE_COL" (7 8 1) "dw_ffi_stage_finalize_col_aln")))
+
+;; Training.
+(def- train-rows () -> (list any)
+  `(("TRAIN_COMPUTE_PLAN" ,(at-cfg) "at_compute_plan")
+    ("TRAIN_ENGINE_CREATE" (,@(at-cfg) ,@(r/numbers 5001 175)) "at_engine_create")
+    ("TRAIN_ENGINE_DESTROY" (7) "at_engine_destroy")
+    ("TRAIN_ENGINE_SYNC" (7) "at_engine_sync")
+    ("TRAIN_ENGINE_VRAM_STATS" (7) "at_engine_get_vram_stats")
+    ("TRAIN_ENGINE_LAST_METRICS" (7) "at_engine_get_last_metrics")
+    ("TRAIN_INIT_WEIGHTS" (7 18446744073709551615) "at_engine_init_weights")
+    ("TRAIN_LOAD_WEIGHTS_F32" (7 flat) "at_engine_load_weights_f32")
+    ("TRAIN_DUMP_WEIGHTS_F32" (7 flat) "at_engine_dump_weights_f32")
+    ("TRAIN_LOAD_BASE_BF16" (7 base) "at_engine_load_base_bf16")
+    ("TRAIN_LOAD_LORA_F32" (7 lora) "at_engine_load_lora_f32")
+    ("TRAIN_DUMP_LORA_F32" (7 lora) "at_engine_dump_lora_f32")
+    ("TRAIN_DUMP_GRADS_F32" (7 flat) "at_engine_dump_grads_f32")
+    ("TRAIN_STEP_PRETRAIN" (7 toks tgts 32 ("0.1" . 0.10000000149011612) 1) "at_engine_step_pretrain")
+    ("TRAIN_STEP_LORA_SFT" (7 toks tgts 32 0.5 1) "at_engine_step_lora_sft")
+    ("TRAIN_STEP_GRPO" (7 toks tgts lp adv 32 0.5 0) "at_engine_step_grpo")
+    ("TRAIN_STEP_FWD_BWD_ONLY" (7 toks tgts lp adv 32) "at_engine_step_fwd_bwd_only")
+    ("TRAIN_APPLY_OPTIM_ONLY" (7 ("1.0000001" . 1.0000001192092896)) "at_engine_apply_optim_only")
+    ("TRAIN_DISCARD_GRADS" (7) "at_engine_discard_grads")
+    ("TRAIN_FFI_CREATE_PRESET" (3 2 8 1024 4 16 1 1 0) "at_ffi_create_preset")
+    ("TRAIN_FFI_CREATE_PRESET_FP8" (3 2 8 1024 4 16 1 1 0 1) "at_ffi_create_preset_fp8")
+    ("TRAIN_FFI_DESTROY" (7) "at_ffi_destroy")
+    ("TRAIN_FFI_WINDOW_ACQUIRE" (7) "at_ffi_window_acquire")
+    ("TRAIN_FFI_WINDOW_ABORT" (7 8) "at_ffi_window_abort")
+    ("TRAIN_FFI_WINDOW_BUF_PTR" (7 8 3) "at_ffi_window_buf_ptr")
+    ("TRAIN_FFI_WINDOW_BUF_CAP" (7 3) "at_ffi_window_buf_cap")
+    ("TRAIN_FFI_COMMIT_WINDOW" (7 8 32 0.1 1) "at_ffi_commit_window")
+    ("TRAIN_FFI_SYNC" (7) "at_ffi_sync")
+    ("TRAIN_FFI_LAST_METRIC" (7 13) "at_ffi_last_metric")
+    ("TRAIN_FFI_VRAM_STAT" (7 6) "at_ffi_vram_stat")
+    ("TRAIN_FFI_INIT_WEIGHTS" (7 -5) "at_ffi_init_weights")
+    ("TRAIN_FFI_STEP_SYNTHETIC" (7 -1 0.5 1) "at_ffi_step_synthetic")))
+
+;; The MoE engine and the DW stream. A third element that starts with "=" is the payload of a verb the module answers.
+(def- moe-stream-rows () -> (list any)
+  `(("MOE_ENGINE_WORKSPACE_BYTES" ,(moe-cfg) "alien_moe_workspace_bytes")
+    ("MOE_ENGINE_W4T_BYTES" (2 4 128) "alien_moe_w4t_bytes")
+    ("MOE_ENGINE_CREATE" (,@(moe-cfg) ws 4096) "alien_moe_create")
+    ("MOE_ENGINE_SET_WEIGHTS" (7 wgu sgu wd sd hgu hsg hd hsd bias) "alien_moe_set_weights")
+    ("MOE_ENGINE_LAST_DISPATCH_FLAGS" (7) "alien_moe_last_dispatch_flags")
+    ("MOE_ENGINE_FORWARD" (7 x lgf 0 y 2) "alien_moe_forward")
+    ("MOE_ENGINE_FORWARD_ROUTED" (7 x ti tw y 2) "alien_moe_forward_routed")
+    ("MOE_ENGINE_QUERY_FAULT" (7) "alien_moe_query_fault")
+    ("MOE_ENGINE_GATE_DISPATCH" (7 x lgb 1 2 0.5 ti tw cnt off smap wp xp aux) "alien_moe_gate_dispatch")
+    ("MOE_ENGINE_GATE_DISPATCH_ARGS" (7 x lgb 1 2 0.5 ti tw cnt off smap wp xp aux) "alien_moe_gate_dispatch_args")
+    ("MOE_ENGINE_PACK_W4" (raw4 rsc w4 sc4 1 4 128) "alien_moe_pack_w4")
+    ("MOE_ENGINE_DESTROY" (7) "alien_moe_destroy")
+    ("DW_STREAM_SOURCE_FILE_OPEN" ("/data/batch.aldw") "rt_dw_source_file_open")
+    ("DW_STREAM_SOURCE_FD_OPEN" (5) "rt_dw_source_fd_open")
+    ("DW_STREAM_SOURCE_MEM_OPEN" (raw) "rt_dw_source_mem_open")
+    ("DW_STREAM_CREATE" (7 9 4 3 6 8 5 1 0 2 16 32 4096 trows 18446744073709551615 mean inv) "rt_dw_stream_create")
+    ("DW_STREAM_START" (7) "rt_dw_stream_start")
+    ("DW_STREAM_ACQUIRE_GPU_BATCH" (7) "rt_dw_stream_acquire_gpu_batch")
+    ("DW_STREAM_RELEASE_GPU_BATCH" (7 65536 0) "rt_dw_stream_release_gpu_batch")
+    ("DW_STREAM_DESTROY" (7) "rt_dw_stream_destroy")
+    ("DW_STREAM_DENSE_REF" (1077936128 1056964608 1073741824) "=16355")
+    ("DW_STREAM_HASH_REF" (42 7 100) "=69")
+    ("DW_STREAM_UHM_REF" (3 5 6 7 8) "=6 7 8")
+    ("DW_OPEN" ("/data/batch.aldw" 7 4 3 6 8 5 0 1 2 16 32 4096 9 trows norm) "alien_ml_ffi_dw_open")
+    ("DW_NEXT_BATCH" (7 dense offs sids hist lab wts) "alien_ml_ffi_dw_next_batch")
+    ("DW_CLOSE" (7) "alien_ml_ffi_dw_close")))
+
+;; What the prototypes leave open: untyped tensors, and sizes that only the engine or the batch knows.
+(def- loose () -> (list any)
+  '(("DW_GPU_COL_DOWNLOAD" (dtype col) empty) ("DW_GPU_FFI_STAGE_WRITE" dtype empty) ("DW_GPU_FFI_STAGE_READ" dtype empty)
+    ("MOE_ENGINE_CREATE" dtype) ("MOE_ENGINE_SET_WEIGHTS" empty) ("MOE_ENGINE_PACK_W4" (dtype w4))
+    ("DW_STREAM_SOURCE_MEM_OPEN" dtype empty) ("DW_STREAM_UHM_REF" drop extra)
+    ("DW_NEXT_BATCH" (empty dense) (empty sids) (empty hist) (empty lab) (empty wts))))
+
+;; Roles whose values one row can't keep apart: switches, modes with two or three values, and numbers that a rule fixes.
+(def- narrow () -> (list any)
+  '(has_valid_mask is_valid_mask metric prenormalized rerank fp16_lut_optin seed_mode ivf_mode has_hint nan_policy has_qk_norm
+    tie_word_embeddings ckpt_mode use_cuda_graph deterministic use_fp8 rope_scale_type use_graph det router_mode fp8_scale_mode renorm
+    n_group topk_group dispatch_only))
+
+;; Further calls that the C engines take, each of which must reach the engine unchanged.
+(def- accepted () -> (list any)
+  `(("DW_GPU_ENGINE_DESTROY" (0)) ("DW_GPU_COL_UPLOAD" (7 1 0 0 0 3)) ("DW_GPU_COL_UPLOAD" (7 1 raw 0 64 9)) ("DW_GPU_COL_DOWNLOAD" (7 1 0 0))
+    ("DW_GPU_COL_SET_DICT_META" (7 1 0 0 0)) ("DW_GPU_VEC_UPLOAD_BASE" (7 vecs32 3 16 16 5 0 0)) ("DW_GPU_VEC_UPLOAD_BASE" (7 vecs 3 16 16 9 scale 3))
+    ("DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" (7 2 4 2 1 1 cents books loff llen codes cids))
+    ("DW_OPEN" ("f" 2 4 3 1 8 1 2 0 4 16 32 4096 9 trows norm))
+    ("DW_GPU_VEC_UPLOAD_QUERIES" (7 0 0 16 16 9 0 0)) ("DW_GPU_VEC_GRAPH_LOAD" (7 32 0 0 0 2 adj 0 0 0 0 0))
+    ("DW_GPU_FILTER_SCAN" (7 1 1 5 0 0 0 1 9 0 0 0 "nan" "-inf")) ("DW_GPU_FFI_STAGE_BEGIN_COL" (7 8 1 0 9 0))
+    ("TRAIN_STEP_FWD_BWD_ONLY" (7 toks tgts 0 0 32)) ("TRAIN_STEP_PRETRAIN" (7 toks tgts 31 0.0 0))
+    ("MOE_ENGINE_CREATE" (,@(moe-cfg) 0 0)) ("MOE_ENGINE_CREATE" (,@(moe-cfg) ws 4095)) ("MOE_ENGINE_SET_WEIGHTS" (7 0 0 0 0 0 0 0 0 0))
+    ("MOE_ENGINE_SET_WEIGHTS" (7 wgu 0 wd 0 0 0 0 0 bias)) ("MOE_ENGINE_FORWARD" (7 x lgb 1 y 2)) ("MOE_ENGINE_FORWARD" (7 x lgf 0 y 0))
+    ("MOE_ENGINE_FORWARD_ROUTED" (7 x ti tw y 0)) ("MOE_ENGINE_GATE_DISPATCH" (7 x lgf 0 2 0.0 ti tw cnt off smap wp xp 0)) ("MOE_ENGINE_DESTROY" (0))
+    ("MOE_ENGINE_WORKSPACE_BYTES" (1 16384 8 4 128 0 128 1 1 1 0 4 2 1 1.0 0.5)) ("DW_STREAM_SOURCE_MEM_OPEN" (0))
+    ("DW_STREAM_CREATE" (7 2 0 0 0 0 0 0 1 2 0 0 120 0 0 0 0)) ("DW_STREAM_CREATE" (7 2 0 0 0 0 0 1 0 4 0 0 120 0 0 0 0))
+    ("DW_OPEN" ("f" 2 0 0 0 0 0 0 0 2 0 0 120 0 0 0)) ("DW_NEXT_BATCH" (7 0 offs 0 0 0 0)) ("DW_STREAM_RELEASE_GPU_BATCH" (7 1 18446744073709551615))))
+
+;; Calls that must be refused before any engine sees them: (code verb arguments).
+(def- refused () -> (list any)
+  `(("ERR_INVALID_ARG" "DW_GPU_COL_UPLOAD" (7 1 col valid 70 42)) ("ERR_DTYPE" "DW_GPU_COL_UPLOAD" (7 1 col valid 70 1))
+    ("ERR_INVALID_ARG" "DW_GPU_COL_UPLOAD" (7 1 col valid 70 0)) ("ERR_SHAPE" "DW_GPU_COL_UPLOAD" (7 1 col valid 71 5))
+    ("ERR_SHAPE" "DW_GPU_COL_UPLOAD" (7 1 0 0 1 5)) ("ERR_SHAPE" "DW_GPU_COL_UPLOAD" (7 1 raw loff 97 10))
+    ("ERR_INVALID_ARG" "DW_GPU_COL_DOWNLOAD" (7 1 valid valid)) ("ERR_INVALID_ARG" "DW_GPU_COL_SET_DICT_META" (7 1 5 0 0))
+    ("ERR_INVALID_ARG" "DW_GPU_COL_CLEAR" (7 4294967296)) ("ERR_INVALID_ARG" "DW_GPU_FILTER_SCAN" (7 2 0 5 0 1000 900 1 7 10 20 0 0.0 0.0))
+    ("ERR_INVALID_ARG" "DW_GPU_FILTER_SCAN" (7 1 2 5 0 0 0 1 9 0 0 0 0.0 0.0)) ("ERR_INVALID_ARG" "DW_GPU_FILTER_SCAN" (7 1 0 5 0 0 0 1 10 0 0 0 0.0 0.0))
+    ("ERR_INVALID_ARG" "DW_GPU_HASH_JOIN_PROBE" (7 1 2 3 4 4 0 1000 900)) ("ERR_INVALID_ARG" "DW_GPU_HASH_GROUPBY" (7 1 2 1 1 0 0 1000 100 0 99 3 4 6))
+    ("ERR_INVALID_ARG" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs 3 16 16 9 0 0)) ("ERR_INVALID_ARG" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs 3 16 16 9 scale 2))
+    ("ERR_INVALID_ARG" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs32 3 16 16 5 scale 3)) ("ERR_INVALID_ARG" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs32 3 16 15 5 0 0))
+    ("ERR_SHAPE" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs32 4 16 16 5 0 0)) ("ERR_INVALID_ARG" "DW_GPU_VEC_UPLOAD_BASE" (7 vecs 3 16 16 10 0 0))
+    ("ERR_SHAPE" "DW_GPU_VEC_UPLOAD_BASE_FP32" (7 vecs32 3 15 17)) ("ERR_SHAPE" "DW_GPU_VEC_UPLOAD_BASE_FP32" (7 vecs32 4294967295 16 4294967295))
+    ("ERR_INVALID_ARG" "DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" (7 2 4 2 0 1 cents books loff llen codes cids))
+    ("ERR_SHAPE" "DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" (7 2 3 1 0 1 cents books loff llen codes cids))
+    ("ERR_SHAPE" "DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" (7 2 4 1 0 1 cents books llen loff codes cids))
+    ("ERR_INVALID_ARG" "DW_GPU_VEC_GRAPH_LOAD" (7 33 0 0 0 2 adj 0 0 0 0 0)) ("ERR_INVALID_ARG" "DW_GPU_VEC_GRAPH_LOAD" (7 32 0 0 0 3 adj 0 0 0 0 0))
+    ("ERR_INVALID_ARG" "DW_GPU_VEC_GRAPH_LOAD" (7 32 0 0 0 2 adj lo 0 0 0 0)) ("ERR_INVALID_ARG" "DW_GPU_VEC_GRAPH_LOAD" (7 32 2 5 9 5 adj lo rp ci ni dp))
+    ("ERR_SHAPE" "DW_GPU_VEC_GRAPH_LOAD" (7 32 2 5 9 4 adj rp lo ci ni dp)) ("ERR_INVALID_ARG" "DW_GPU_FFI_STAGE_WRITE_I32" (7 8 16 2147483648))
+    ("ERR_INVALID_ARG" "DW_GPU_FFI_CREATE_REL" (0 16 2147483647 8)) ("ERR_INVALID_ARG" "DW_GPU_FFI_CREATE_REL" (0 16 1 17))
+    ("ERR_SHAPE" "TRAIN_STEP_PRETRAIN" (7 toks tgts 33 0.5 1)) ("ERR_DTYPE" "TRAIN_STEP_PRETRAIN" (7 lp tgts 32 0.5 1))
+    ("ERR_INVALID_ARG" "TRAIN_STEP_PRETRAIN" (7 toks tgts 0 0.5 1)) ("ERR_INVALID_ARG" "TRAIN_STEP_PRETRAIN" (7 toks tgts 32 -0.5 1))
+    ("ERR_INVALID_ARG" "TRAIN_STEP_PRETRAIN" (7 toks tgts 32 "1e39" 1)) ("ERR_DTYPE" "TRAIN_STEP_GRPO" (7 lp adv toks tgts 32 0.5 0))
+    ("ERR_INVALID_ARG" "TRAIN_STEP_GRPO" (7 toks tgts 0 adv 32 0.5 0)) ("ERR_INVALID_ARG" "TRAIN_APPLY_OPTIM_ONLY" (7 "nan"))
+    ("ERR_INVALID_ARG" "TRAIN_APPLY_OPTIM_ONLY" (7 "1..2")) ("ERR_NOT_FOUND" "TRAIN_LOAD_WEIGHTS_F32" (7 999)) ("ERR_DTYPE" "TRAIN_LOAD_BASE_BF16" (7 flat))
+    ("ERR_INVALID_ARG" "TRAIN_FFI_CREATE_PRESET" (4 2 8 1024 2 16 1 1 0)) ("ERR_SHAPE" "TRAIN_FFI_CREATE_PRESET" (3 2 65536 65536 2 16 1 1 0))
+    ("ERR_INVALID_ARG" "TRAIN_FFI_WINDOW_BUF_PTR" (7 8 4)) ("ERR_INVALID_ARG" "TRAIN_FFI_LAST_METRIC" (7 14)) ("ERR_INVALID_ARG" "TRAIN_FFI_VRAM_STAT" (7 7))
+    ("ERR_SHAPE" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 9 256 384 0 0 0 0 1 0 0 0 1.0 0.5)) ("ERR_SHAPE" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 200 384 0 0 0 0 1 0 0 0 1.0 0.5))
+    ("ERR_SHAPE" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 256 0 0 0 0 0 1 0 0 0 1.0 0.5)) ("ERR_INVALID_ARG" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 256 384 0 0 0 1 1 0 0 0 1.0 0.5))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 256 384 0 0 0 0 1 2 1 0 1.0 0.5)) ("ERR_SHAPE" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 256 384 0 0 1 0 1 3 1 0 1.0 0.5))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_WORKSPACE_BYTES" (0 128 8 2 256 384 0 0 0 0 1 0 0 0 1.0 0.0)) ("ERR_SHAPE" "MOE_ENGINE_CREATE" (,@(moe-cfg) ws 4097))
+    ("ERR_SHAPE" "MOE_ENGINE_CREATE" (,@(moe-cfg) 0 1)) ("ERR_SHAPE" "MOE_ENGINE_CREATE" (,@(moe-cfg) ws 0)) ("ERR_SHAPE" "MOE_ENGINE_W4T_BYTES" (2 2 129))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_W4T_BYTES" (0 2 128)) ("ERR_INVALID_ARG" "MOE_ENGINE_SET_WEIGHTS" (7 wgu 0 0 0 0 0 0 0 0))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_SET_WEIGHTS" (7 0 sgu 0 sd 0 0 0 0 0)) ("ERR_DTYPE" "MOE_ENGINE_SET_WEIGHTS" (7 sgu wgu wd sd 0 0 0 0 0))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_FORWARD" (7 x lgf 0 x 2)) ("ERR_INVALID_ARG" "MOE_ENGINE_FORWARD" (7 x y 1 y 2)) ("ERR_DTYPE" "MOE_ENGINE_FORWARD" (7 x lgf 1 y 2))
+    ("ERR_DTYPE" "MOE_ENGINE_FORWARD" (7 x lgb 0 y 2)) ("ERR_SHAPE" "MOE_ENGINE_FORWARD" (7 x lgf 0 y 3)) ("ERR_SHAPE" "MOE_ENGINE_FORWARD" (7 xp lgf 0 y 3))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_FORWARD_ROUTED" (7 x ti tw x 2)) ("ERR_DTYPE" "MOE_ENGINE_FORWARD_ROUTED" (7 x tw ti y 2)) ("ERR_SHAPE" "MOE_ENGINE_FORWARD_ROUTED" (7 xp ti tw y 3))
+    ("ERR_SHAPE" "MOE_ENGINE_FORWARD_ROUTED" (7 x ti tw y 3)) ("ERR_DTYPE" "MOE_ENGINE_FORWARD_ROUTED" (7 lgf ti tw y 2)) ("ERR_DTYPE" "MOE_ENGINE_FORWARD_ROUTED" (7 x ti tw lgf 2))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_GATE_DISPATCH" (7 x lgb 1 2 0.5 ti tw cnt off ti wp xp aux)) ("ERR_INVALID_ARG" "MOE_ENGINE_GATE_DISPATCH" (7 x lgb 1 2 0.5 ti tw cnt off smap wp x aux))
+    ("ERR_INVALID_ARG" "MOE_ENGINE_GATE_DISPATCH" (7 x lgb 1 2 10000.0 ti tw cnt off smap wp xp aux)) ("ERR_INVALID_ARG" "MOE_ENGINE_PACK_W4" (raw4 rsc raw4 sc4 2 2 128))
+    ("ERR_SHAPE" "MOE_ENGINE_PACK_W4" (raw4 rsc w4 sc4 2 3 128))
+    ("ERR_DTYPE" "DW_OPEN" ("f" 2 4 3 1 8 1 0 0 0 16 32 4096 9 trows norm)) ("ERR_INVALID_ARG" "DW_OPEN" ("f" 0 4 3 1 8 1 0 0 4 16 32 4096 9 trows norm))
+    ("ERR_INVALID_ARG" "DW_OPEN" ("f" 2 4 3 1 8 1 1 0 4 16 32 4096 9 trows norm)) ("ERR_INVALID_ARG" "DW_OPEN" ("f" 2 4 3 1 8 1 3 0 4 16 32 4096 9 trows norm))
+    ("ERR_SHAPE" "DW_OPEN" ("f" 2 4 2 1 8 1 0 0 4 16 32 4096 9 trows norm)) ("ERR_SHAPE" "DW_OPEN" ("f" 2 3 3 1 8 1 0 0 4 16 32 4096 9 trows norm))
+    ("ERR_INVALID_ARG" "DW_OPEN" ("f" 2 4 3 1 8 1 0 0 4 16 32 119 9 trows norm)) ("ERR_INVALID_ARG" "DW_OPEN" ("f" 2 4 0 1 8 1 0 0 4 16 32 4096 9 0 norm))
+    ("ERR_INVALID_ARG" "DW_OPEN" ("f" 2 4 3 1 8 1 0 0 2 2147483648 32 4096 9 trows norm))
+    ("ERR_SHAPE" "DW_STREAM_CREATE" (7 2 4 4 1 8 1 0 0 4 16 32 4096 trows 9 mean inv)) ("ERR_SHAPE" "DW_STREAM_CREATE" (7 2 5 3 1 8 1 0 0 4 16 32 4096 trows 9 mean inv))
+    ("ERR_SHAPE" "DW_STREAM_CREATE" (7 2 4 3 1 8 1 0 0 4 16 32 4096 trows 9 0 inv)) ("ERR_DTYPE" "DW_STREAM_CREATE" (7 2 4 3 1 8 1 0 0 4 16 32 4096 mean 9 trows inv))
+    ("ERR_INVALID_ARG" "DW_NEXT_BATCH" (7 0 0 0 0 0 0)) ("ERR_INVALID_ARG" "DW_NEXT_BATCH" (7 dense 0 sids hist lab wts)) ("ERR_INVALID_ARG" "DW_NEXT_BATCH" (7 dense offs sids sids lab wts))
+    ("ERR_INVALID_ARG" "DW_NEXT_BATCH" (7 dense offs sids hist lab lab)) ("ERR_DTYPE" "DW_NEXT_BATCH" (7 lab offs sids hist dense wts)) ("ERR_INVALID_ARG" "DW_NEXT_BATCH" (7 0 offs offs 0 0 0))
+    ("ERR_INVALID_ARG" "DW_STREAM_HASH_REF" (18446744073709551616 0 1)) ("ERR_INVALID_ARG" "DW_STREAM_HASH_REF" (-1 0 1)) ("ERR_INVALID_ARG" "DW_STREAM_DENSE_REF" (4294967296 0 0))
+    ("ERR_INVALID_ARG" "DW_STREAM_UHM_REF" (1048577)) ("ERR_INVALID_ARG" "MOE_ENGINE_QUERY_FAULT" (0)) ("ERR_INVALID_ARG" "MOE_ENGINE_QUERY_FAULT" ("7x")) ("ERR_INVALID_ARG" "MOE_ENGINE_QUERY_FAULT" ("99999999999999999999"))))
+
+;; Scalar references: (verb arguments payload). The hashes come from a separate implementation of MurmurHash3 fmix64.
+(def- references () -> (list any)
+  '(("DW_STREAM_DENSE_REF" (0 0 1065353216) "0") ("DW_STREAM_HASH_REF" (42 7 0) "0") ("DW_STREAM_HASH_REF" (18446744073709551615 0 18446744073709551615) "7256831767414464289")
+    ("DW_STREAM_HASH_REF" (1152921504606846976 0 18446744073709551615) "10570984811920957919") ("DW_STREAM_HASH_REF" (1 18446744073709551615 1000) "755")
+    ("DW_STREAM_UHM_REF" (4 9) "9 0 0 0") ("DW_STREAM_UHM_REF" (0 1 2) "") ("DW_STREAM_UHM_REF" (2) "0 0")
+    ("DW_STREAM_UHM_REF" (2 5 -9223372036854775808 9223372036854775807) "-9223372036854775808 9223372036854775807")
+    ("DW_STREAM_DENSE_REF" (2143289344 0 1065353216) "0")))
+
+;; Dispatch shorthand.
+(def- call ((st k/RtState) (verb str) (args (list str))) -> any !ffi (m/submods-dw-train-try-dispatch mock-engine st verb args))
+
+;; Reply that a row describes: its own payload, or the echo of the engine entry with the row's arguments sorted by type.
+(def- wanted ((st k/RtState) (ts (map any int)) (args (list any)) (want str)) -> (pair sym any) !ffi
+  (if (equal (sub want 0 1) "=") (cons 'ok (sub want 1 (len want)))
+    (echo want (pick 'int ts args) (pick 'float ts args) (pick 'text ts args) (row-sizes st ts args))))
+
+;; Arguments of one type, in order. Tensor handles are integers, and strings that spell special floats are floats.
+(def- pick ((what sym) (ts (map any int)) (xs (list any))) -> (list any)
+  (if (null xs) nil
+    (let* ((x (if (pairp (car xs)) (cdr (car xs)) (car xs))) (special (pairp (member x '("inf" "-inf" "nan"))))
+           (kind (cond ((or (integerp x) (symbolp x)) 'int) ((or (f64p x) special) 'float) (t 'text)))
+           (v (cond ((symbolp x) (get ts x)) (special (f64 x)) (t x))))
+      (if (eq kind what) (cons v (pick what ts (cdr xs))) (pick what ts (cdr xs))))))
+
+;; Dtype and size of the tensors a row names, in order.
+(def- row-sizes ((st k/RtState) (ts (map any int)) (xs (list any))) -> (list any) !ffi
+  (cond
+    ((null xs) nil)
+    ((symbolp (car xs))
+     (let ((sl (or (k/slot-find st (or (get ts (car xs)) 0)) (error "FAILED: tensor is gone"))))
+       (cons (list (k/tensorslot-dtype sl) (k/tensorslot-numel sl)) (row-sizes st ts (cdr xs)))))
+    (t (row-sizes st ts (cdr xs)))))
+
+;; Checks each row's reply, by dispatch and by registration.
+(def- check-rows ((st k/RtState) (ts (map any int)) (rows (list any)) (n i64)) -> i64 !ffi
+  (if (null rows) n
+    (let* ((row (car rows)) (toks (r/tokens ts (nth 1 row))) (want (wanted st ts (nth 1 row) (nth 2 row))) (got (call st (car row) toks)))
+      (r/check (cat (car row) ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want))
+      (r/check (cat (car row) " by registration")
+        (equal (k/registry-reply (m/register-submods-dw-train-verbs! (k/registry-for st (car row) toks) mock-engine)) want))
+      (check-rows st ts (cdr rows) (fx+ n 1)))))
+
+;; Checks that the accepted calls reach the entry of their verb with their integers unchanged.
+(def- check-accepted ((st k/RtState) (ts (map any int)) (rows (list any)) (calls (list any)) (n i64)) -> i64 !ffi
+  (if (null calls) n
+    (let* ((c (car calls)) (row (assoc (car c) rows)) (got (call st (car c) (r/tokens ts (nth 1 c))))
+           (head (cat (nth 2 row) " stream=4242 (" (format-sexp (pick 'int ts (nth 1 c))) " ")))
+      (r/check (cat (format-sexp c) ": got " (format-sexp got)) (and (eq (car got) 'ok) (s/starts-with (cdr got) head)))
+      (check-accepted st ts rows (cdr calls) (fx+ n 1)))))
+
+;; Checks the refused calls.
+(def- check-refused ((st k/RtState) (ts (map any int)) (calls (list any)) (n i64)) -> i64 !ffi
+  (if (null calls) n
+    (let* ((c (car calls)) (got (call st (nth 1 c) (r/tokens ts (nth 2 c)))))
+      (r/check (cat (format-sexp c) ": got " (format-sexp got)) (equal (r/code-of got) (car c)))
+      (check-refused st ts (cdr calls) (fx+ n 1)))))
+
+;; Checks the reference values.
+(def- check-references ((st k/RtState) (rows (list any)) (n i64)) -> i64 !ffi
+  (if (null rows) n
+    (let* ((row (car rows)) (got (call st (car row) (r/tokens (map) (nth 1 row)))))
+      (r/check (cat (format-sexp row) ": got " (format-sexp got)) (equal got (cons 'ok (nth 2 row))))
+      (check-references st (cdr rows) (fx+ n 1)))))
+
+;; Names of the rows.
+(def- names-of ((rows (list any))) -> (list str) (if (null rows) nil (cons (car (car rows)) (names-of (cdr rows)))))
+
+;; Codes of the replies to several verbs with the same arguments.
+(def- codes ((st k/RtState) (names (list str)) (args (list str))) -> (list str) !ffi
+  (if (null names) nil (cons (r/code-of (call st (car names) args)) (codes st (cdr names) args))))
+
+;; Two views of one allocation: the ranges meet although the handles differ.
+(def- overlap-checks ((st k/RtState) (ts (map any int))) -> i64 !ffi
+  (let* ((big 72057594037927936) (x (k/slot-add st 8 256 t 0 big)) (tail (k/slot-add st 8 256 t 0 (fx+ big 510))) (next (k/slot-add st 8 256 t 0 (fx+ big 512)))
+         (send (lambda ((y i64)) -> str (r/code-of (call st "MOE_ENGINE_FORWARD_ROUTED" (append (list "7" (str x)) (append (r/tokens ts '(ti tw)) (list (str y) "2"))))))))
+    (r/check "an output may touch its input's end, but not overlap it" (equal (list (send tail) (send next)) '("ERR_INVALID_ARG" "ok")))))
+
+;; Session state, engine replies and PTX preparation.
+(def- state-checks ((st k/RtState)) -> i64 !ffi
+  (let ((sick (k/rtstate-with-poisoned st t)) (cpu (session "cpu"))
+        (reply (lambda ((v any)) -> any (m/submods-dw-train-try-dispatch (lambda ((c a/SubmodCall)) -> any v) st "MOE_ENGINE_QUERY_FAULT" '("7")))))
+    (fx+ (r/check "names of the runtime go unanswered"
+           (equal (codes st '("MOE_FORWARD" "MOE_EP_FORWARD" "MOE_EP_N_FWD_BWD" "MOE_ROUTER_TOPK" "MOE_QUERY_FAULT" "MOE_ENGINE_NOPE" "DW_NOPE" "TRAIN_NOPE" "PLAN_RUN" "") '("7"))
+                  '("nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil")))
+    (fx+ (r/check "a CPU session streams but doesn't train"
+           (equal (list (r/code-of (call cpu "TRAIN_ENGINE_SYNC" '("7"))) (r/code-of (call cpu "DW_STREAM_START" '("7")))
+                        (r/code-of (call cpu "DW_OPEN" '("f" "2" "0" "0" "0" "0" "0" "2" "0" "2" "0" "0" "120" "0" "0" "0")))
+                        (r/code-of (call cpu "DW_OPEN" '("f" "2" "0" "0" "0" "0" "0" "1" "0" "2" "0" "0" "120" "0" "0" "0"))))
+                  '("ERR_NO_CUDA" "ok" "ERR_NO_CUDA" "ok")))
+    (fx+ (r/check "poisoned sessions only clean up and compute"
+           (equal (codes sick '("MOE_ENGINE_QUERY_FAULT" "DW_STREAM_START" "DW_CLOSE" "MOE_ENGINE_DESTROY" "TRAIN_FFI_DESTROY" "DW_STREAM_DESTROY" "DW_STREAM_UHM_REF") '("7"))
+                  '("ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ok" "ok" "ok" "ok" "ok")))
+    (fx+ (r/check "a missing engine fails closed" (equal (r/code-of (m/submods-dw-train-try-dispatch a/no-engine st "DW_CLOSE" '("7"))) "ERR_INTERNAL"))
+    (fx+ (r/check "an engine must answer with text or an RtErr"
+           (equal (list (reply "1") (reply (cons 'ok "1")) (r/code-of (reply (cons 'ok 7))) (r/code-of (reply (cons 'err 7))) (r/code-of (reply 7)) (r/code-of (reply nil)))
+                  '((ok . "1") (ok . "1") "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL")))
+         (r/check "PTX modules resolve on CUDA only and never call engine when poisoned"
+           (let ((fail-engine (lambda ((c a/SubmodCall)) -> any (error "poisoned prepare must not call engine"))))
+             (equal (list (m/submods-dw-train-prepare! mock-engine st)
+                          (r/code-of (m/submods-dw-train-prepare! mock-engine cpu))
+                          (r/code-of (m/submods-dw-train-prepare! a/no-engine st))
+                          (r/code-of (m/submods-dw-train-prepare! fail-engine sick)))
+                    '((ok . "14") "ERR_NO_CUDA" "ERR_INTERNAL" "ERR_SESSION_POISONED")))))))))))
+
+;; Runs the whole suite and prints one summary line.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((st (session "cuda")) (ts (r/slots-of st (tensors) (map)))
+         (rows (append (dw-gpu-rows) (append (train-rows) (moe-stream-rows)))) (names (s/sort-strings (names-of rows)))
+         (reg (m/register-submods-dw-train-verbs! (k/make-empty-registry) a/no-engine))
+         (n (fx+ (r/check "rows for 46, 32 and 26 verbs" (equal (list (len (dw-gpu-rows)) (len (train-rows)) (len (moe-stream-rows))) '(46 32 26)))
+            (fx+ (r/check "the module has exactly these verbs" (equal (s/sort-strings (m/submods-dw-train-verb-names)) names))
+            (fx+ (r/check "and registers them, without a prefix" (and (equal (k/registry-verbs reg) names) (null (k/registry-prefixes reg))))
+            (fx+ (r/check "bindings are distinct" (fx= (len (s/uniq-sorted (s/sort-strings (m/submods-dw-train-bindings)))) 104))
+            (fx+ (r/check-roles ts rows (roles/dw-roles) (narrow) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)
+            (fx+ (check-rows st ts rows 0) (fx+ (check-accepted st ts rows (accepted) 0) (fx+ (check-refused st ts (refused) 0)
+            (fx+ (check-references st (references) 0) (fx+ (overlap-checks st ts) (state-checks st))))))))))))
+         (bent (r/bend-rows st ts rows (loose) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)))
+    (print (cat "[OK] submods_dw_train: " (str n) " checks over 104 hand-written verb rows, " (str bent) " bent calls refused"))
+    0))
+
+;; Direct binary entrypoint.
+(def main () -> i64 (!io !ffi) (xa-cli-main))

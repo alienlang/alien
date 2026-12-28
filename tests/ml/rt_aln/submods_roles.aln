@@ -1,0 +1,281 @@
+;;; tests/ml/rt_aln/submods_roles.aln -- C parameter behind every argument of the engine verbs.
+;;;
+;;; One row per verb with two or more arguments: the verb, then a parameter name for each argument that its row in the
+;;; media_serve and dw_train suites passes. The names and their order come from the C headers (ext/ml/diffusion, vlm, embed,
+;;; serve, dw_gpu, train and moe, rt_dw_stream.h and rt_ffi_dw.h), with structs written out and without the versions,
+;;; sizes, reserved words and output pointers that no verb takes. check-roles in submods_rows compares them with the module.
+
+(module submods_roles
+  (export media-roles dw-roles)
+
+  ;; n copies of the roles xs.
+  (def- times ((n i64) (xs (list any))) -> (list any) (if (fx<= n 0) nil (append xs (times (fx- n 1) xs))))
+
+  ;; AdModelConfig.
+  (def- ad-model () -> (list any)
+    '(arch quant_mode has_text_encoders num_layers num_single_layers num_heads head_dim hidden_dim in_channels
+      out_channels patch_size sample_size joint_attn_dim pooled_dim axes_dims_rope axes_dims_rope axes_dims_rope
+      guidance_embeds num_classes vae_latent_channels vae_block_out_channels vae_block_out_channels vae_block_out_channels
+      vae_block_out_channels vae_layers_per_block vae_norm_num_groups vae_use_post_quant_conv clip_vocab_size
+      clip_hidden_dim clip_num_layers clip_num_heads clip_max_len clip_eos_token_id t5_vocab_size t5_hidden_dim t5_ff_dim
+      t5_num_layers t5_num_heads t5_rel_bias_buckets use_dynamic_shifting base_image_seq_len max_image_seq_len
+      num_train_timesteps norm_eps vae_scaling_factor vae_shift_factor sched_shift sched_base_shift sched_max_shift
+      weight_bytes))
+
+  ;; AdRunConfig.
+  (def- ad-run () -> (list any)
+    '(height width batch_size txt_len num_steps sched_kind state_dtype vae_fp32 use_cuda_graph deterministic_plan
+      cfg_scale guidance_scale))
+
+  ;; AdScheduleTables, whose step count and kind come a second time.
+  (def- ad-sched () -> (list any)
+    '(table_steps table_kind sigmas timesteps step_order alpha_t sigma_t inv_alpha sigma_over_alpha ddim_a_prev
+      ddim_b_prev dpm_sigma_ratio dpm_alpha_expm1 dpm_inv_r dpm_c0 dpm_c1 dpm_c2 guidance_scalar))
+
+  ;; AdSlabPlan of two regions.
+  (def- ad-plan () -> (list any)
+    '(num_regions total_work_bytes region_id phase_mask offset size region_id phase_mask offset size))
+
+  ;; VlmModelConfig.
+  (def- vlm-cfg () -> (list any)
+    '(family precision vit_depth vit_hidden vit_heads vit_head_dim vit_inter vit_inter_pad patch_size temporal_patch
+      spatial_merge window_size llm_layers llm_hidden llm_inter llm_heads llm_kv_heads llm_head_dim vocab_size
+      tie_word_emb max_pages page_size max_rope_pos max_grid_side max_patches max_vis max_prefill max_batch max_gen
+      max_media_items vit_mlp_chunk llm_mlp_chunk max_input_rgb_bytes max_horiz_bytes max_resized_bytes min_pixels
+      max_pixels))
+
+  ;; VlmVisMediaEntry.
+  (def- vlm-entry () -> (list any) '(entry_kind grid_t llm_h llm_w entry_seconds embed_offset embed_count))
+
+  ;; AeModelConfig.
+  (def- ae-cfg () -> (list any)
+    '(profile pool_mode precision causal qk_norm has_qkv_bias tie_embeddings l2_normalize num_layers hidden_size num_heads
+      num_kv_heads head_dim intermediate_size vocab_size max_ctx pad_id eos_id pos_table_rows rms_eps rope_theta v_depth
+      v_hidden_size v_intermediate_size v_num_heads v_head_dim v_head_dim_pad v_patch_size v_temporal_patch
+      v_spatial_merge v_pos_grid_side v_img_tok_id v_vis_start_id v_vis_end_id v_ds_layers v_ds_layers v_ds_layers
+      v_num_ds_layers mrope_sec mrope_sec mrope_sec out_dim_max min_allowed_dim img_mean img_mean img_mean img_std img_std
+      img_std))
+
+  ;; AeRuntimeOpts.
+  (def- ae-opts () -> (list any)
+    '(device_id flags max_tokens max_seqs max_images max_raw_patches max_vis_tokens rgb_cap_bytes))
+
+  ;; DwConfig.
+  (def- dw-cfg () -> (list any)
+    '(device_id max_col_slots max_rows_per_slot max_col_elem_bytes max_hash_tables max_hash_partitions max_hash_key_bytes
+      max_groups max_vec_n max_vec_d vec_dtype max_queries max_k max_r max_nlist max_m_sub max_graph_deg max_upper_levels
+      max_upper_nodes max_upper_edges max_graph_visited_cap max_itopk max_search_width rerank_fp32_enabled
+      ivfpq_build_enabled flags max_build_rows max_build_rows max_build_rows max_build_rows max_build_rows max_build_rows
+      staging_bytes vram_budget_bytes))
+
+  ;; AtConfig.
+  (def- at-cfg () -> (list any)
+    '(mode device_id num_layers hidden_size intermediate_size num_heads num_kv_heads head_dim vocab_size has_qk_norm
+      tie_word_embeddings ignore_index batch_size seq_len grad_accum_steps chunk_rows grpo_prompts grpo_group_size
+      lora_rank ckpt_mode use_cuda_graph deterministic use_fp8 rope_scale_type rope_orig_max_pos lora_alpha rms_eps
+      rope_theta rope_factor rope_low_freq_fac rope_high_freq_fac z_loss_coef grpo_clip_eps grpo_beta_kl weight_decay
+      adam_beta1 adam_beta2 adam_eps max_grad_norm vram_budget_bytes))
+
+  ;; AlienMoeConfig.
+  (def- moe-cfg () -> (list any)
+    '(device_id max_tokens num_experts top_k hidden_dim moe_inter_dim shared_inter_dim dtype router_mode fp8_scale_mode
+      renorm n_group topk_group dispatch_only routed_scaling_factor norm_eps))
+
+  ;; VlmSeqHandle.
+  (def- vlm-seq () -> (list any) '(engine_id seq_gen slot_idx))
+
+  ;; VlmMediaDesc.
+  (def- vlm-media () -> (list any) '(media_kind h_in w_in h_out w_out t_frames second_per_grid_t))
+
+  ;; Fields that rt_dw_stream_config_t and RtFfiDwConfig share.
+  (def- stream-cfg () -> (list any)
+    '(batch_size d_dense n_tables n_uhm_seqs uhm_max_len n_task_labels backend repeat sparse_offset_dtype max_sparse_ids
+      max_uhm_ids max_frame_bytes))
+
+  ;; Diffusion, VLM, embed and serve.
+  (def media-roles () -> (list any)
+    `(("DIFFUSION_CREATE" model_dir arch quant_mode load_text_encoders vram_budget_bytes)
+      ("DIFFUSION_PREPARE_RUN" handle ,@(ad-run) ,@(ad-sched) ,@(ad-plan))
+      ("DIFFUSION_ENCODE_TEXT" handle batch_size clip_ids clip_len t5_ids t5_len)
+      ("DIFFUSION_LOAD_COND_SAFETENSORS" handle path required_mask)
+      ("DIFFUSION_SET_LATENTS_HOST" handle z0)
+      ("DIFFUSION_SET_CLASS_IDS" handle class_ids)
+      ("DIFFUSION_SET_STEP_STATE" handle step_idx x_t prev_x0)
+      ("DIFFUSION_RUN_STEP" handle step_idx apply_scheduler_update)
+      ("DIFFUSION_COPY_TENSOR_OUT" handle slot_id dst)
+      ("DIFFUSION_GET_STAT_I64" handle stat_id)
+      ("DIFFUSION_GET_STAT_F64" handle stat_id)
+      ("DIFFUSION_READ_MODEL_FILE" model_dir subdir leaf max_bytes dst)
+      ("DIFFUSION_VALIDATE_SLAB_PLAN" ,@(ad-model) ,@(ad-run) ,@(ad-plan) vram_budget_bytes)
+      ("DIFFUSION_VALIDATE_SCHEDULE" ,@(ad-model) ,@(ad-run) ,@(ad-sched))
+      ("VLM_SMART_RESIZE" h_in w_in min_pixels max_pixels)
+      ("VLM_ENGINE_CREATE" device_id ,@(vlm-cfg) ,@(times 18 '(expected_plan)))
+      ("VLM_ENGINE_LOAD_SAFETENSORS" eng num_shards num_tensors num_eos_ids pad_id image_token_id video_token_id eos_id
+       eos_id eos_id shard_path shard_path shard_path shard_path tensor_name shard_idx tensor_dtype file_offset byte_len
+       ndim tensor_dim tensor_dim tensor_dim tensor_dim tensor_dim)
+      ("VLM_ENGINE_LOAD_MODEL_DIR" eng model_dir)
+      ("VLM_SEQ_ALLOC" eng max_slots rng_seed)
+      ("VLM_SEQ_FREE" eng ,@(vlm-seq))
+      ("VLM_REQUIRED_ENCODE_BYTES" eng num_media ,@(vlm-media) ,@(vlm-media))
+      ("VLM_ENCODE_IMAGES" eng num_media opt_flags ,@(vlm-media) ,@(vlm-media) rgb_in out_vis)
+      ("VLM_PREFILL" eng batch_size emit_first_token ignore_eos opt_flags temperature top_p vis_epoch vis_override
+       model_gen manifest_epoch num_media total_vis_tokens ,@(vlm-entry) ,@(vlm-entry) ,@(vlm-entry) ,@(vlm-seq) seq_len
+       media_start media_count expected_media ,@(vlm-entry) ,@(vlm-entry) ,@(vlm-entry) ,@(vlm-entry) ,@(vlm-seq) seq_len
+       media_start media_count expected_media input_ids out_first_tokens out_logits out_row_status)
+      ("VLM_DECODE" eng batch_size replay_steps ignore_eos opt_flags temperature top_p ,@(vlm-seq) ,@(vlm-seq) out_tokens
+       out_lens out_row_status)
+      ("VLM_ARENA_ADD" a b)
+      ("VLM_ARENA_MUL" a b)
+      ("VLM_ARENA_VALIDATE_CONFIG" ,@(vlm-cfg))
+      ("VLM_ARENA_SIGLIP_LAYOUT" ,@(vlm-cfg))
+      ("VLM_ARENA_PLAN" ,@(vlm-cfg))
+      ("VLM_ARENA_PLAN_EQ" ,@(times 18 '(plan_a)) ,@(times 18 '(plan_b)))
+      ("EMBED_ENGINE_CREATE" ,@(ae-cfg) ,@(ae-opts))
+      ("EMBED_LOAD_SAFETENSORS" eng dir_path)
+      ("EMBED_LOAD_SYNTHETIC" eng seed)
+      ("EMBED_ABORT_SLOT" eng slot_id generation)
+      ("EMBED_SUBMIT_SLOT" eng slot_id generation num_seqs num_tokens num_images flags rgb_used_bytes)
+      ("EMBED_QUERY_SLOT" eng slot_id generation)
+      ("EMBED_WAIT_SLOT" eng slot_id generation)
+      ("EMBED_RELEASE_SLOT" eng slot_id generation)
+      ("EMBED_FFI_CREATE_PRESET" profile_id precision max_tokens max_seqs max_images flags)
+      ("EMBED_FFI_LOAD_SAFETENSORS" eng dir_path)
+      ("EMBED_FFI_LOAD_SYNTHETIC" eng seed)
+      ("EMBED_FFI_ABORT_SLOT" eng slot_id generation)
+      ("EMBED_FFI_SUBMIT_SLOT" eng slot_id generation num_seqs num_tokens num_images flags rgb_used_bytes)
+      ("EMBED_FFI_QUERY_SLOT" eng slot_id generation)
+      ("EMBED_FFI_WAIT_SLOT" eng slot_id generation)
+      ("EMBED_FFI_WAIT_SLOT_STATS" eng slot_id generation)
+      ("EMBED_FFI_RELEASE_SLOT" eng slot_id generation)
+      ("SERVE_ENGINE_CREATE" model_dir gpu_mem_util max_kv_blocks enable_graphs)
+      ("SERVE_GET_DESC_BUF" eng slot)
+      ("SERVE_GET_RESULT_BUF" eng slot)
+      ("SERVE_LAUNCH_STEP" eng slot)
+      ("SERVE_WAIT_STEP" eng slot)
+      ("SERVE_POLL_STEP" eng slot)
+      ("SERVE_COPY_LOGITS_FP32" eng logit_row dst vocab_size)
+      ("SERVE_VERIFY_AWQ_DEQUANT" eng layer_idx ref_fp32 rows cols)
+      ("SERVE_ENGINE_CREATE_EX" model_dir gpu_mem_util max_kv_blocks enable_graphs tp_size transport_mode
+       enable_mb_overlap num_device_ids device_id device_id ar_cutoff_bytes timeout_ms)
+      ("SERVE_VERIFY_TP_PARITY" eng num_hidden_rows num_logits_rows)
+      ("SERVE_VERIFY_AWQ_PROJ" eng layer_idx proj_id ref_fp32 rows cols)
+      ("SERVE_VERIFY_AWQ_GEMM" eng layer_idx proj_id m x_fp32 y_out)
+      ("SERVE_TEST_SAMPLE_ROWS" logits num_rows vocab_size sample_temp sample_top_p sample_top_k sample_seed
+       sample_abs_pos out_sampled_tokens)
+      ("SERVE_ENGINE_CLEAR_SEQ_SLOT" eng seq_slot)
+      ("SERVE_CREATE" model_dir mem_util_milli max_kv_blocks enable_graphs)
+      ("SERVE_GET_INFO" eng field_idx)
+      ("SERVE_RESET_STEP" eng slot is_pure_decode)
+      ("SERVE_SET_PURE_DECODE" eng slot is_pure_decode)
+      ("SERVE_ADD_BLOCK_DELTA" eng slot seq_slot logical_blk phys_blk)
+      ("SERVE_ADD_TOKEN" eng slot tok_id pos seq_slot prev_out_idx)
+      ("SERVE_ADD_DECODE_ROW" eng slot seq_slot kv_len)
+      ("SERVE_ADD_PREFILL_SEQ" eng slot seq_slot tok_off tok_len kv_len)
+      ("SERVE_ADD_LOGITS_ROW" eng slot tok_idx temp_milli top_p_milli top_k seed abs_pos)
+      ("SERVE_LAUNCH" eng slot)
+      ("SERVE_WAIT" eng slot)
+      ("SERVE_GET_SAMPLED" eng slot out_idx)
+      ("SERVE_COMPILE_FSM" eng schema_json)
+      ("SERVE_FSM_RELEASE" eng schema_id)
+      ("SERVE_BIND_FSM" eng slot seq_slot schema_id init_state)
+      ("SERVE_FSM_START_STATE" eng schema_id)
+      ("SERVE_FSM_ADVANCE_HOST" eng schema_id cur_state tok_id)
+      ("SERVE_SPEC_ADD_DRAFT" eng slot draft_tok prob_milli)
+      ("SERVE_SPEC_ACCEPTED_CNT" eng slot)
+      ("SERVE_SPEC_ACCEPTED_TOK" eng slot idx)
+      ("SERVE_CREATE_TP" model_dir mem_util_milli max_kv_blocks enable_graphs tp_size transport_mode enable_mb_overlap
+       devices_csv)
+      ("SERVE_GET_TP_INFO" eng field_idx)
+      ("SERVE_CLEAR_SEQ_SLOT" eng seq_slot)))
+
+  ;; DW-GPU, training, MoE and the DW stream.
+  (def dw-roles () -> (list any)
+    `(("DW_GPU_COMPUTE_PLAN" ,@(dw-cfg))
+      ("DW_GPU_ARENA_PLAN_EQUAL" ,@(times 25 '(plan_a)) ,@(times 25 '(plan_b)))
+      ("DW_GPU_ENGINE_CREATE" ,@(dw-cfg))
+      ("DW_GPU_COL_UPLOAD" eng col_id data valid_words n_rows dtype)
+      ("DW_GPU_COL_DOWNLOAD" eng col_id out_data out_valid)
+      ("DW_GPU_COL_SET_DICT_META" eng col_id dict_id is_sorted_dict dict_cardinality)
+      ("DW_GPU_COL_CLEAR" eng col_id)
+      ("DW_GPU_FILTER_SCAN" eng n_preds combine_mode out_idx_col flags n_rows out_cap pred_col op_code u_lo u_hi
+       pred_dict_id f_lo f_hi pred_col op_code u_lo u_hi pred_dict_id f_lo f_hi)
+      ("DW_GPU_RADIX_SORT" eng in_key_col in_val_col out_key_col out_val_col has_val sort_flags exec_flags n_rows)
+      ("DW_GPU_HASH_JOIN_BUILD" eng table_slot build_key_col unique_keys exec_flags n_build)
+      ("DW_GPU_HASH_JOIN_PROBE" eng table_slot probe_key_col out_probe_row_col out_build_row_col join_mode exec_flags
+       n_probe out_cap)
+      ("DW_GPU_HASH_GROUPBY" eng key_col out_key_col n_aggs has_hint nan_policy exec_flags n_rows out_cap hint_min_bits
+       hint_max_bits val_col out_val_col agg_op val_col out_val_col agg_op)
+      ("DW_GPU_TPCH_QUERY" eng query_id exec_flags ,@(times 12 '(in_col)) ,@(times 12 '(out_col)) ,@(times 6 '(hash_slot))
+       n_rows out_cap)
+      ("DW_GPU_VEC_UPLOAD_BASE" eng data count dim stride_elems dtype scales scale_count)
+      ("DW_GPU_VEC_UPLOAD_QUERIES" eng data count dim stride_elems dtype scales scale_count)
+      ("DW_GPU_VEC_UPLOAD_BASE_FP32" eng data count dim stride_elems)
+      ("DW_GPU_VEC_UPLOAD_QUERIES_FP32" eng data count dim stride_elems)
+      ("DW_GPU_VEC_DOWNLOAD_RESULTS" eng dists ids)
+      ("DW_GPU_VEC_EXACT_SEARCH" eng n q dim k r metric prenormalized rerank exec_flags)
+      ("DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" eng nlist m_sub metric prenormalized ivf_mode centroids codebooks list_row_offsets
+       list_lengths codes ids)
+      ("DW_GPU_VEC_IVFPQ_BUILD" eng nlist m_sub metric prenormalized ivf_mode kmeans_iters rng_seed)
+      ("DW_GPU_VEC_IVFPQ_SEARCH" eng n q dim k r nprobe metric prenormalized rerank fp16_lut_optin exec_flags)
+      ("DW_GPU_VEC_GRAPH_LOAD" eng deg l_max n_upper n_edges entry_node adj level_offsets row_ptr col_idx node_ids
+       down_ptr)
+      ("DW_GPU_VEC_GRAPH_SEARCH" eng n q dim k r itopk search_width max_steps metric prenormalized rerank seed_mode
+       exec_flags rng_seed)
+      ("DW_GPU_FFI_ENGINE_CREATE" ,@(dw-cfg))
+      ("DW_GPU_FFI_STAGE_ABORT_LEASE" handle token)
+      ("DW_GPU_FFI_STAGE_BEGIN_COL" handle token col_id total_rows dtype has_valid_mask)
+      ("DW_GPU_FFI_STAGE_WRITE" handle token offset src)
+      ("DW_GPU_FFI_STAGE_READ" handle token offset dst)
+      ("DW_GPU_FFI_STAGE_COMMIT_CHUNK" handle token col_id row_offset chunk_rows is_valid_mask)
+      ("DW_GPU_FFI_STAGE_FINALIZE_COL" handle token col_id)
+      ("DW_GPU_FFI_CREATE_REL" device_id max_cols max_rows elem_bytes)
+      ("DW_GPU_FFI_ABORT_LEASE" handle token)
+      ("DW_GPU_FFI_STAGE_WRITE_I32" handle token offset value)
+      ("DW_GPU_FFI_STAGE_READ_I32" handle token offset)
+      ("DW_GPU_FFI_BEGIN_COL" handle token col_id total_rows dtype has_valid_mask)
+      ("DW_GPU_FFI_COMMIT_CHUNK" handle token col_id row_offset chunk_rows is_valid_mask)
+      ("DW_GPU_FFI_FINALIZE_COL" handle token col_id)
+      ("TRAIN_COMPUTE_PLAN" ,@(at-cfg))
+      ("TRAIN_ENGINE_CREATE" ,@(at-cfg) ,@(times 30 '(plan_word)) ,@(times 34 '(span_off span_bytes buf_id phase_id))
+       ,@(times 9 '(plan_word)))
+      ("TRAIN_INIT_WEIGHTS" eng seed)
+      ("TRAIN_LOAD_WEIGHTS_F32" eng flat_params)
+      ("TRAIN_DUMP_WEIGHTS_F32" eng flat_params)
+      ("TRAIN_LOAD_BASE_BF16" eng base_bf16)
+      ("TRAIN_LOAD_LORA_F32" eng lora_params)
+      ("TRAIN_DUMP_LORA_F32" eng lora_params)
+      ("TRAIN_DUMP_GRADS_F32" eng flat_grads)
+      ("TRAIN_STEP_PRETRAIN" eng input_ids targets num_tokens lr sync_after)
+      ("TRAIN_STEP_LORA_SFT" eng input_ids targets num_tokens lr sync_after)
+      ("TRAIN_STEP_GRPO" eng input_ids targets lp_old advantages num_tokens lr sync_after)
+      ("TRAIN_STEP_FWD_BWD_ONLY" eng input_ids targets lp_old advantages num_tokens)
+      ("TRAIN_APPLY_OPTIM_ONLY" eng lr)
+      ("TRAIN_FFI_CREATE_PRESET" preset_id mode batch seq_len accum lora_r ckpt_mode use_graph det)
+      ("TRAIN_FFI_CREATE_PRESET_FP8" preset_id mode batch seq_len accum lora_r ckpt_mode use_graph det use_fp8)
+      ("TRAIN_FFI_WINDOW_ABORT" handle lease_token)
+      ("TRAIN_FFI_WINDOW_BUF_PTR" handle lease_token field_id)
+      ("TRAIN_FFI_WINDOW_BUF_CAP" handle field_id)
+      ("TRAIN_FFI_COMMIT_WINDOW" handle lease_token num_tokens lr sync_after)
+      ("TRAIN_FFI_LAST_METRIC" handle field_id)
+      ("TRAIN_FFI_VRAM_STAT" handle field_id)
+      ("TRAIN_FFI_INIT_WEIGHTS" handle seed)
+      ("TRAIN_FFI_STEP_SYNTHETIC" handle step_idx lr sync_after)
+      ("MOE_ENGINE_WORKSPACE_BYTES" ,@(moe-cfg))
+      ("MOE_ENGINE_W4T_BYTES" num_experts out_features in_features)
+      ("MOE_ENGINE_CREATE" ,@(moe-cfg) workspace workspace_bytes)
+      ("MOE_ENGINE_SET_WEIGHTS" eng w_gate_up s_gate_up w_down s_down w_shared_gu s_shared_gu w_shared_down s_shared_down
+       router_bias)
+      ("MOE_ENGINE_FORWARD" eng x_bf16 router_logits logits_is_bf16 y_out_bf16 num_tokens)
+      ("MOE_ENGINE_FORWARD_ROUTED" eng x_bf16 topk_idx topk_w y_out_bf16 num_tokens)
+      ("MOE_ENGINE_GATE_DISPATCH" eng x_bf16 router_logits logits_is_bf16 num_tokens aux_alpha topk_idx topk_w counts
+       offsets slot_map w_perm x_perm aux_loss)
+      ("MOE_ENGINE_GATE_DISPATCH_ARGS" eng x_bf16 router_logits logits_is_bf16 num_tokens aux_alpha topk_idx topk_w counts
+       offsets slot_map w_perm x_perm aux_loss)
+      ("MOE_ENGINE_PACK_W4" raw_int4 raw_scales out_w4t out_scales num_experts out_features in_features)
+      ("DW_STREAM_CREATE" source ,@(stream-cfg) table_rows hash_seed mean inv_std)
+      ("DW_STREAM_RELEASE_GPU_BATCH" stream base sequence)
+      ("DW_STREAM_DENSE_REF" x_bits mean_bits inv_std_bits)
+      ("DW_STREAM_HASH_REF" id seed rows)
+      ("DW_STREAM_UHM_REF" max_len hist_id hist_id hist_id hist_id)
+      ("DW_OPEN" path ,@(stream-cfg) hash_seed table_rows normalization)
+      ("DW_NEXT_BATCH" stream dense sparse_offsets sparse_ids history labels weights))))

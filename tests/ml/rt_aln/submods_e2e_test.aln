@@ -1,0 +1,354 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/submods_e2e_test.aln -- Tests of the unified submods verbs through submods_registry.
+;;;
+;;; The source part checks that ext/ml/rt_aln/submods/ imports no leaf module, holds no C, C++ or Objective-C text, and
+;;; declares contract names only in its shim, and that no verb takes a name the ML library or the C runtime already uses.
+;;; The native part links a driver (the quoted forms at the end of this file)
+;;; against the vendor doubles of submods_gpu_doubles.aln, because the registry reaches the Vulkan and Metal drivers.
+;;; It sends requests through dispatch and through registration, and both must give the same reply. One of its engines has
+;;; real effects, so the driver only compiles while those can reach the engine calls past the shader emitters. The driver
+;;; needs a C linker and is reported as a skip without one.
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_e2e_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import submods_dw_train :only (submods-dw-train-verb-names))
+(import submods_gpu_doubles :as gd)
+(import submods_media_serve :only (submods-media-verb-names))
+
+;; Stops the test when a check fails.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "submods_e2e: " label))))
+
+;; ---- Source rules ----
+
+;; Directory of the modules under test.
+(def- src-dir () -> str "ext/ml/rt_aln/submods")
+
+;; Text no module may contain: leaf modules, the leaf object builder, and signs of embedded C, C++ or Objective-C.
+(def- banned () -> (list str)
+  (list "_leaves" "build_fs_leaf_obj" "#include" "#define" "#pragma" "extern \"C\"" "@interface" "@implementation"
+        "@autoreleasepool" "@import" "std::" "int main("))
+
+;; Definitions that only the shim may hold.
+(def- contract-defs () -> (list str)
+  (list "(struct RtErr" "(struct TensorSlot" "(struct RtState" "(struct VerbReg" "(def DT-" "(def- DT-" "(def verb-register"
+        "(def- verb-register" "(def (verb-register" "(def err " "(def- err " "(def- ok " "(def slot-find" "(def session-new"))
+
+;; First of the needles in a text, or nil.
+(def- first-hit ((text str) (needles (list str))) -> (? str)
+  (cond ((null needles) nil) ((s/contains text (car needles)) (car needles)) (t (first-hit text (cdr needles)))))
+
+;; Applies the rules to every module and returns how many there were.
+(def- check-sources ((names (list str)) (n i64)) -> i64 !fs-ro
+  (cond
+    ((null names) n)
+    ((not (s/ends-with (car names) ".aln")) (error (cat "submods_e2e: not an Alien source: " (car names))))
+    (t (let* ((name (car names)) (text (read-file (sh/path-join (src-dir) name))) (shim (equal name "submods_contract_shim.aln"))
+              (bad (first-hit text (banned))) (dup (if shim nil (first-hit text (contract-defs)))))
+         (check (cat name " contains " (or bad "nothing banned")) (null bad))
+         (check (cat name " redeclares contract name " (or dup "none")) (null dup))
+         (check-sources (cdr names) (fx+ n 1))))))
+
+;; ---- Verb names in use ----
+
+;; Upper-case words that open a string literal of a text, which is how clients and the C dispatcher spell verbs.
+(def- add-words ((text str) (i i64) (words (map str bool))) -> (map str bool)
+  (let ((q (string-find text "\"" i)))
+    (if (fx< q 0) words
+      (let ((e (word-end text (fx+ q 1))))
+        (add-words text (fx+ q 1) (if (fx> e (fx+ q 3)) (put words (sub text (fx+ q 1) e) t) words))))))
+
+;; End of the run of upper-case letters, digits and underscores from byte i.
+(def- word-end ((text str) (i i64)) -> i64
+  (if (fx>= i (len text)) i
+    (let ((b (byte text i))) (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)) (word-end text (fx+ i 1)) i))))
+
+;; Words of every source under a directory, or of its own files only.
+(def- words-under ((dir str) (deep bool) (words (map str bool))) -> (map str bool) !fs-ro (words-in dir (sys-readdir dir) deep words))
+(def- words-in ((dir str) (names (list str)) (deep bool) (words (map str bool))) -> (map str bool) !fs-ro
+  (if (null names) words
+    (let ((path (sh/path-join dir (car names))))
+      (words-in dir (cdr names) deep
+        (cond
+          ((or (s/ends-with path ".aln") (s/ends-with path ".h") (s/ends-with path ".c")) (add-words (read-file path) 0 words))
+          ((and deep (not (s/contains (car names) "."))) (words-under path t words))
+          (t words))))))
+
+;; Names of a list that are in use.
+(def- taken ((names (list str)) (words (map str bool))) -> (list str)
+  (cond ((null names) nil) ((has words (car names)) (cons (car names) (taken (cdr names) words))) (t (taken (cdr names) words))))
+
+;; The engine verbs are new names. The scan must have seen the runtime's own verbs of the same prefixes, or it proves nothing.
+(def- check-names () -> i64 !fs-ro
+  (let ((words (words-under "ext/ml" nil (words-under "lib/ml" t (map)))) (names (append (submods-media-verb-names) (submods-dw-train-verb-names))))
+    (check "the scan sees the runtime's verbs"
+      (and (has words "MOE_FORWARD") (has words "MOE_EP_FORWARD") (has words "VLM_PREPARE") (has words "VLM_SCATTER_BF16")))
+    (check (cat "verb names already in use: " (format-sexp (taken names words))) (null (taken names words)))
+    (len names)))
+
+;; ---- Test entry point ----
+
+;; Runs the driver of this file at an optimization level.
+(def- drive ((dir str) (cc str) (opt str)) -> bool (!io !fs !exec)
+  (gd/run-driver dir cc opt
+    (append (gd/vulkan-double) (append (gd/metal-double) (append (gd/session-kit) (scenarios)))) "SUBMODS_E2E_PASSED"))
+
+;; Test entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((n (check-sources (sys-readdir (src-dir)) 0)) (cc (sh/which "cc")))
+    (check "all eight modules were read" (fx= n 8))
+    (print "[PASS] sources: 8 modules, no leaf import, no foreign text, contract names only in the shim")
+    (print (cat "[PASS] names: none of " (str (check-names)) " engine verbs is one of lib/ml or the C runtime"))
+    (if (null cc) (print "[SKIP] native submods driver: cc not found")
+      (sh/with-temp-dir "submods_e2e" (lambda ((dir str)) -> bool (progn (drive dir cc "-O1") (drive dir cc "-O2")))))
+    0))
+
+;; ---- Native driver source, as data ----
+
+;; Scenarios over the unified surface and the driver's main.
+(def- scenarios () -> (list any)
+  '(
+    (import submods_registry :as r)
+    (import submods_args :as a)
+    (import submods_media_serve :as ms)
+    (import submods_dw_train :as dt)
+
+    ;; Reply of a registration pass over all modules.
+    (def- via-registry ((st k/RtState) (verb str) (args (list str))) -> any !ffi
+      (k/registry-reply (r/register-all-submods-verbs! (k/registry-for st verb args) mock-engine)))
+    ;; Contract code of a reply: ERR_*, "ok" or "nil".
+    (def- code ((x any)) -> str (cond ((null x) "nil") ((eq (car x) 'ok) "ok") (t (k/rterr-code (cdr x)))))
+    ;; Text of a reply, so that two replies compare by value.
+    (def- shown ((x any)) -> str
+      (if (and (pairp x) (eq (car x) 'err)) (cat (k/rterr-code (cdr x)) ": " (k/rterr-msg (cdr x))) (format-sexp x)))
+    ;; Sends a request both ways and returns the common reply. Only for requests that may run twice.
+    (def- both ((st k/RtState) (verb str) (args (list any))) -> any !ffi
+      (let ((a (r/submods-try-dispatch mock-engine st verb (strs args))) (b (via-registry st verb (strs args))))
+        (same (cat verb " by dispatch and by registration") (shown a) (shown b))
+        a))
+
+    ;; Mock engine that echoes what reached it.
+    (def- mock-engine ((call a/SubmodCall)) -> any
+      (cons 'ok (cat (a/submodcall-binding call) "/" (str (len (a/submodcall-tokens call))) " tensors=" (sizes (a/submodcall-tensors call)))))
+    (def- sizes ((ts (list k/TensorSlot))) -> str (if (null ts) "" (cat (str (k/tensorslot-numel (car ts))) "," (sizes (cdr ts)))))
+    (def- mock-session ((backend str)) -> k/RtState !ffi (k/session-new backend backend nil nil nil nil))
+
+    ;; ---- Inventory ----
+
+    ;; Families by longest prefix first, with their verb counts.
+    (def- families () -> (list any)
+      '(("DIFFUSION_" 32) ("VLM_" 21) ("EMBED_" 32) ("SERVE_" 49) ("DW_GPU_" 46) ("DW_STREAM_" 11) ("DW_" 3) ("TRAIN_" 32) ("MOE_ENGINE_" 12) ("MTL_" 15)))
+    ;; Counts each family, removing its names; none may be left over.
+    (def- check-families ((names (list str)) (fams (list any)) (sum i64)) -> i64
+      (if (null fams) (progn (same "names outside every family" names nil) sum)
+        (let* ((pre (nth 0 (car fams))) (rest (without names pre)) (n (fx- (len names) (len rest))))
+          (same (cat pre " verbs") n (nth 1 (car fams)))
+          (check-families rest (cdr fams) (fx+ sum n)))))
+    (def- without ((names (list str)) (pre str)) -> (list str)
+      (cond ((null names) nil) ((s/starts-with (car names) pre) (without (cdr names) pre)) (t (cons (car names) (without (cdr names) pre)))))
+    ;; Error text of a thunk, or "no error".
+    (def- caught ((r any)) -> str (if (eq (at r 0) 'err) (str (at r 1)) "no error"))
+    (def- inventory () -> i64 (!ffi !try)
+      (let* ((all (r/submods-all-verb-names)) (reg (r/register-all-submods-verbs! (k/make-empty-registry) mock-engine))
+             (raw (fx+ (len (ms/submods-media-verb-names)) (fx+ (len (dt/submods-dw-train-verb-names)) (len (m/submods-vk-metal-verb-names))))))
+        (same "no name is listed twice" (len all) raw)
+        (same "registration covers the inventory" (k/registry-verbs reg) all)
+        (same "no prefix is claimed" (k/registry-prefixes reg) nil)
+        (same "an inventory pass runs nothing" (k/registry-reply reg) nil)
+        (same "second registration" (caught (xa-try (lambda () -> any (r/register-all-submods-verbs! reg mock-engine)))) "verb registered twice: DIFFUSION_CREATE")
+        (same "name taken by the caller"
+          (caught (xa-try (lambda () -> any (r/register-all-submods-verbs! (k/verb-register! (k/make-empty-registry) "MTL_INFO" ping) mock-engine))))
+          "verb registered twice: MTL_INFO")
+        (same "the runtime's prefix gets every name but ours"
+          (list (behind-prefix "MOE_FORWARD") (behind-prefix "MOE_EP_FORWARD") (behind-prefix "MOE_ENGINE_LAST_DISPATCH_FLAGS")) '("ok" "ok" "ERR_NO_CUDA"))
+        (same "exact verb after its prefix answered"
+          (caught (xa-try (lambda () -> any (k/verb-register! (k/verb-register-prefix! (k/registry-for (mock-session "cpu") "PING" nil) "PI" ping) "PING" ping))))
+          "verb registered after its prefix: PING")
+        (check-families all (families) 0)))
+    (def- ping ((st k/RtState) (args (list str))) -> (pair sym any) (cons 'ok "pong"))
+    ;; Code of a verb's reply when the runtime registers its MOE_ prefix after our verbs.
+    (def- behind-prefix ((verb str)) -> str !ffi
+      (let ((st (mock-session "cpu"))) (code (k/registry-reply (k/verb-register-prefix! (r/register-all-submods-verbs! (k/registry-for st verb '("7")) mock-engine) "MOE_" ping)))))
+
+    ;; ---- Routing ----
+
+    ;; Every name reaches a handler of its own: without arguments it answers, or complains about them or the session.
+    (def- reaches-all ((st k/RtState) (names (list str))) -> bool !ffi
+      (if (null names) t
+        (let ((c (code (both st (car names) nil))))
+          (check (cat (car names) " reaches its handler: " c) (not (member c '("nil" "ERR_UNKNOWN_VERB" "ERR_INTERNAL"))))
+          (reaches-all st (cdr names)))))
+    ;; Sample rows: verb, arguments and payload.
+    (def- samples ((st k/RtState) (rows (list any))) -> bool !ffi
+      (if (null rows) t
+        (let ((row (car rows))) (same (nth 0 row) (ok! (nth 0 row) (both st (nth 0 row) (nth 1 row))) (nth 2 row)) (samples st (cdr rows)))))
+    ;; Every engine family on one CUDA session, with tensors of its table: activations a and b, routing ix and w, latents z.
+    (def- engine-samples ((st k/RtState) (a i64) (b i64) (ix i64) (w i64) (z i64)) -> bool !ffi
+      (samples st
+        (list (list "DIFFUSION_RUN_STEP" '(1 0 0) "ad_ffi_run_step/3 tensors=") (list "DIFFUSION_SET_LATENTS_HOST" (list 1 z) "ad_ffi_set_latents_host/2 tensors=9,")
+              (list "DIFFUSION_ALLOC_FAMILY" '("cuMemAllocAsync") "18")
+              (list "VLM_ENGINE_LOAD_MODEL_DIR" '(1 "m") "vlm_engine_load_model_dir/2 tensors=") (list "VLM_ARENA_ALIGN256" '(257) "512")
+              (list "EMBED_WAIT_SLOT" '(1 2 99) "ae_engine_wait_slot/3 tensors=") (list "EMBED_PICK_LM_BUCKET" '(100) "128")
+              (list "SERVE_ADD_TOKEN" '(1 0 42 0 0 -1) "as_ffi_add_token/6 tensors=") (list "SERVE_MAX_BLOCK_DELTAS" nil "8192")
+              (list "DW_GPU_COL_CLEAR" '(7 1) "dw_col_clear/2 tensors=") (list "DW_GPU_ENGINE_DESTROY" '(7) "dw_engine_destroy/1 tensors=")
+              (list "TRAIN_APPLY_OPTIM_ONLY" '(7 "0.5") "at_engine_apply_optim_only/2 tensors=")
+              (list "MOE_ENGINE_FORWARD_ROUTED" (list 7 a ix w b 2) "alien_moe_forward_routed/6 tensors=256,4,5,257,")
+              (list "DW_STREAM_START" '(7) "rt_dw_stream_start/1 tensors=") (list "DW_STREAM_HASH_REF" '(42 7 100) "69")
+              (list "DW_STREAM_UHM_REF" '(3 1 2 3 4) "2 3 4") (list "DW_CLOSE" '(7) "alien_ml_ffi_dw_close/1 tensors="))))
+    ;; ---- An engine with effects ----
+
+    ;; A serve engine whose state is a block of foreign memory, at the address in SUBMODS_BLOCK: 0 calls, 8 whether the slot is bad, 16 its drafts. It judges
+    ;; drafts as as_ffi_spec_add_draft does for a vocabulary of 1000, prints every launch, records the last entry in the
+    ;; environment, and fills the output of an AWQ check with twice the sum of each input row.
+    (def- live-engine ((c a/SubmodCall)) -> any (!ffi !io)
+      (let* ((b (env-blk "SUBMODS_BLOCK")) (entry (a/submodcall-binding c)) (ints (a/submodcall-ints c)))
+        (p! b 0 (+ (g b 0) 1))
+        (c-setenv "SUBMODS_ENTRY" entry 1)
+        (cond
+          ((equal entry "as_ffi_reset_step") (p! b 8 0) (p! b 16 0) "0")
+          ((equal entry "as_ffi_spec_add_draft")
+           (cond ((or (< (nth 2 ints) 0) (>= (nth 2 ints) 1000)) (spoil b "bad draft token")) ((not (= (nth 3 ints) 1000)) (spoil b "bad draft probability"))
+                 (t (p! b 16 (+ (g b 16) 1)) (str (- (g b 16) 1)))))
+          ((equal entry "as_ffi_launch") (print (cat "engine: launch, bad=" (str (g b 8)))) (if (= (g b 8) 1) (cons 'err (k/make-rterr "ERR_INVALID_ARG" "bad slot")) "0"))
+          ((equal entry "awq-proj-dims") "384 256")
+          ((equal entry "as_engine_verify_awq_gemm")
+           (let ((ts (a/submodcall-tensors c))) (progn (gemm-rows (k/tensorslot-host-ptr (nth 0 ts)) (k/tensorslot-host-ptr (nth 1 ts)) 0 (c/to-i64 (nth 3 ints))) "0")))
+          (t nil))))
+    (def- spoil ((b int) (why str)) -> any !ffi (progn (p! b 8 1) (cons 'err (k/make-rterr "ERR_INVALID_ARG" why))))
+    (def- gemm-rows ((x int) (y int) (i i64) (n i64)) -> bool !ffi
+      (if (fx>= i n) t (progn (fill-f32 (+ y (fx* i 1024)) 0 256 (f64* 2.0 (sum-f32 (+ x (fx* i 1536)) 0 384 0.0))) (gemm-rows x y (fx+ i 1) n))))
+    (def- fill-f32 ((p int) (i i64) (n i64) (v f64)) -> bool !ffi (if (fx>= i n) t (progn (ffi-write-f32 p (fx* 4 i) v) (fill-f32 p (fx+ i 1) n v))))
+    (def- sum-f32 ((p int) (i i64) (n i64) (acc f64)) -> f64 !ffi (if (fx>= i n) acc (sum-f32 p (fx+ i 1) n (f64+ acc (ffi-read-f32 p (fx* 4 i))))))
+
+    ;; Code of a call to the live engine.
+    (def- live ((st k/RtState) (verb str) (args (list any))) -> str (!ffi !io) (code (r/submods-try-dispatch live-engine st verb (strs args))))
+    ;; Codes of a fresh step's only draft and of its launch, for each (token probability).
+    (def- steps ((st k/RtState) (drafts (list any))) -> (list any) (!ffi !io)
+      (if (null drafts) nil
+        (let* ((reset (live st "SERVE_RESET_STEP" '(1 0 1))) (add (live st "SERVE_SPEC_ADD_DRAFT" (append '(1 0) (car drafts)))) (go (live st "SERVE_LAUNCH" '(1 0))))
+          (check "reset" (equal reset "ok"))
+          (cons (list add go) (steps st (cdr drafts))))))
+    ;; Drives the live engine by dispatch and by registration.
+    (def- effects () -> bool (!ffi !io)
+      (let* ((b (ffi-alloc-buf 64)) (st (mock-session "cuda")))
+        (ffi-memset b 0 64)
+        (c-setenv "SUBMODS_BLOCK" (str b) 1)
+        (same "only a draft of probability 1000 launches"
+          (steps st '((42 1000) (42 0) (42 1) (42 999) (42 1001) (-1 1000) (1000 1000) (999 1000)))
+          '(("ok" "ok") ("ERR_INVALID_ARG" "ERR_INVALID_ARG") ("ERR_INVALID_ARG" "ERR_INVALID_ARG") ("ERR_INVALID_ARG" "ERR_INVALID_ARG") ("ERR_INVALID_ARG" "ERR_INVALID_ARG")
+            ("ERR_INVALID_ARG" "ERR_INVALID_ARG") ("ERR_INVALID_ARG" "ERR_INVALID_ARG") ("ok" "ok")))
+        (same "every call ran once" (list (g b 0) (cs (c-getenv "SUBMODS_ENTRY"))) '(24 "as_ffi_launch"))
+        (same "registration runs it too"
+          (list (k/registry-reply (r/register-all-submods-verbs! (k/registry-for st "SERVE_SPEC_ADD_DRAFT" '("1" "0" "7" "1000")) live-engine)) (g b 0) (g b 16)) '((ok . "1") 25 2))
+        (same "an entry it doesn't have" (list (live st "SERVE_WAIT" '(1 0)) (live st "TRAIN_ENGINE_SYNC" '(1))) '("ERR_INTERNAL" "ERR_INTERNAL"))
+        (let ((x (slot st 0 (halves 768))) (y (slot st 0 (halves 512))) (short (slot st 0 (halves 511))) (n (g b 0)))
+          (same "an AWQ check of two rows" (live st "SERVE_VERIFY_AWQ_GEMM" (list 1 0 0 2 x y)) "ok")
+          (same "fills the rows" (list (ffi-read-f32 (host st y) 0) (ffi-read-f32 (host st y) 2044)) '(384.0 384.0))
+          (same "a short output only costs the question for the widths" (list (live st "SERVE_VERIFY_AWQ_GEMM" (list 1 0 0 2 x short)) (live st "SERVE_VERIFY_AWQ_GEMM" (list 1 0 0 3 x y)) (- (g b 0) n))
+            '("ERR_SHAPE" "ERR_SHAPE" 4))
+          (same "and stays as it was" (ffi-read-f32 (host st short) 0) 0.5)
+          (drops st (list x y short)))
+        (ffi-free-buf b 64)
+        (k/session-end st)))
+    (def- halves ((n i64)) -> (list any) (if (fx<= n 0) nil (cons 0.5 (halves (fx- n 1)))))
+    ;; Unknown names under our prefixes, verbs of the runtime and names of nobody all go unanswered.
+    (def- unanswered ((st k/RtState) (names (list str))) -> bool !ffi
+      (if (null names) t (progn (same (cat "unserved " (car names)) (code (both st (car names) '(1))) "nil") (unanswered st (cdr names)))))
+    (def- check-unknown ((st k/RtState)) -> bool !ffi
+      (progn
+        (unanswered st '("DIFFUSION_NOPE" "VLM_NOPE" "EMBED_NOPE" "SERVE_NOPE" "SERVE_" "DW_GPU_NOPE" "DW_STREAM_NOPE" "DW_NOPE" "TRAIN_NOPE" "MOE_ENGINE_NOPE" "MTL_NOPE" "MTL_ADD_"))
+        (unanswered st '("MOE_FORWARD" "MOE_EP_FORWARD" "MOE_EP_N_FORWARD" "MOE_ROUTER_TOPK" "MOE_GROUPED_GEMM_BF16" "VLM_PREPARE" "VLM_ADD_BF16" "VLM_MROPE_GATHER" "VLM_VIT_ROPE_TABLE"))
+        (unanswered st '("" "MTL" "DW" "PING" "TENSOR_ALLOC" "NCCL_INIT" "moe_engine_forward" " MOE_ENGINE_FORWARD" "GEMM" "CAST" "INFO"))))
+
+    ;; ---- One slot table ----
+
+    ;; A tensor made by the slot allocator serves the reference kernels and the engine verbs alike, until it's dropped.
+    (def- shared-table () -> bool !ffi
+      (let* ((st (mock-session "cpu")) (x (slot st 0 '(1 2 3))) (y (slot st 0 '(10 20 30))))
+        (same "MTL_ADD" (ok! "MTL_ADD" (r/submods-try-dispatch mock-engine st "MTL_ADD" (strs (list x y y 3)))) (str y))
+        (wants "MTL_ADD output" st y '(11 22 33))
+        (same "the DW stream sees it" (ok! "source" (both st "DW_STREAM_SOURCE_MEM_OPEN" (list y))) "rt_dw_source_mem_open/1 tensors=3,")
+        (samples st (list (list "MTL_GEMM" (list "f32" x x y 1 1 3 0 0) (str y)) (list "MTL_SIMDGROUP" '(1) "0")))
+        (wants "MTL_GEMM output" st y '(14 22 33))
+        (drops st (list y))
+        (same "stale in the DW stream" (code (both st "DW_STREAM_SOURCE_MEM_OPEN" (list y))) "ERR_NOT_FOUND")
+        (same "stale in MTL" (code (both st "MTL_ADD" (list x x y 3))) "ERR_NOT_FOUND")
+        (let ((z (slot st 0 '(5 6 7))))
+          (same "the new tensor reuses the record" (fxmod z 4096) (fxmod y 4096))
+          (same "the old handle stays stale" (list (code (both st "DW_STREAM_SOURCE_MEM_OPEN" (list y))) (code (both st "MTL_ADD" (list x x y 3)))) '("ERR_NOT_FOUND" "ERR_NOT_FOUND"))
+          (drops st (list z)))
+        (same "no CUDA for the engines" (list (code (both st "SERVE_LAUNCH" '(1 0))) (code (both st "MOE_ENGINE_QUERY_FAULT" '(1)))) '("ERR_NO_CUDA" "ERR_NO_CUDA"))
+        (reaches-all st (m/submods-vk-metal-verb-names))
+        (drops st (list x))
+        (k/session-end st)))
+
+    ;; ---- Poisoned sessions ----
+
+    ;; Verbs a poisoned session still answers: teardown and releases, disarming, last errors, pure DW, training and MoE planning, and MTL_INFO.
+    (def- survivors () -> (list str)
+      '("DIFFUSION_DESTROY" "DIFFUSION_LAST_ERROR" "VLM_ENGINE_DESTROY" "EMBED_ENGINE_DESTROY" "EMBED_FFI_DESTROY" "SERVE_ENGINE_DESTROY" "SERVE_DESTROY"
+        "DIFFUSION_ALLOC_GUARD_DISARM" "DIFFUSION_CUPTI_DISARM" "DIFFUSION_CUPTI_HOST_DISARM" "DIFFUSION_CUPTI_UNSUBSCRIBE" "VLM_SEQ_FREE" "EMBED_ABORT_SLOT" "EMBED_RELEASE_SLOT" "EMBED_FFI_ABORT_SLOT" "EMBED_FFI_RELEASE_SLOT" "SERVE_FSM_RELEASE"
+        "DW_GPU_COMPUTE_PLAN" "DW_GPU_ARENA_PLAN_EQUAL" "DW_GPU_ENGINE_DESTROY" "DW_GPU_FFI_ENGINE_DESTROY" "DW_GPU_FFI_STAGE_ABORT_LEASE"
+        "DW_GPU_FFI_DESTROY" "DW_GPU_FFI_ABORT_LEASE" "TRAIN_COMPUTE_PLAN" "TRAIN_ENGINE_DESTROY" "TRAIN_FFI_DESTROY" "TRAIN_FFI_WINDOW_ABORT"
+        "MOE_ENGINE_WORKSPACE_BYTES" "MOE_ENGINE_W4T_BYTES" "MOE_ENGINE_DESTROY" "DW_STREAM_RELEASE_GPU_BATCH" "DW_STREAM_DESTROY" "DW_STREAM_DENSE_REF"
+        "DW_STREAM_HASH_REF" "DW_STREAM_UHM_REF" "DW_CLOSE" "MTL_INFO"))
+    ;; Splits all names by whether the poisoned session refuses them.
+    (def- poison-splits ((st k/RtState) (names (list str))) -> bool !ffi
+      (if (null names) t
+        (let ((c (code (both st (car names) nil))) (alive (pairp (member (car names) (survivors)))))
+          (same (cat (car names) " refused when poisoned") (equal c "ERR_SESSION_POISONED") (not alive))
+          (poison-splits st (cdr names)))))
+    ;; Refusals never reach an engine, and teardown does.
+    (def- poisoned ((st k/RtState)) -> bool !ffi
+      (let ((sick (k/rtstate-with-poisoned st t)))
+        (poison-splits sick (r/submods-all-verb-names))
+        (samples sick '(("VLM_ENGINE_DESTROY" (1) "vlm_engine_destroy/1 tensors=") ("DW_CLOSE" (7) "alien_ml_ffi_dw_close/1 tensors=") ("DW_STREAM_HASH_REF" (42 7 100) "69")))
+        (check-unknown sick)))
+
+    ;; ---- GPU sessions ----
+
+    ;; GEMM and MTL_GEMM on a Vulkan session run SPIR-V on the double. A poisoned one refuses them before any dispatch.
+    (def- on-vulkan () -> i64 (!ffi !io)
+      (let* ((b (vk-double-new)) (st (vk-session b t)) (x (slot st 0 '(1 2 3 4 5 6))) (y (slot st 0 '(1 0 0 1 1 1))) (o (slot st 0 '(0 0 0 0)))
+             (args (strs (list x y 2 2 3 0 0))) (h (s/parse-int-strict (ok! "GEMM" (r/submods-try-dispatch mock-engine st "GEMM" args)))) (sick (k/rtstate-with-poisoned st t)))
+        (wants "Vulkan GEMM" st h '(4 5 10 11))
+        (samples st (list (list "MTL_GEMM" (list "f32" x y o 2 2 3 0 0) (str o)))) (wants "Vulkan MTL_GEMM" st o '(4 5 10 11))
+        (let ((n (g b 40)))
+          (same "three Vulkan dispatches" n 3)
+          (same "poisoned Vulkan" (list (code (r/submods-try-dispatch mock-engine sick "GEMM" args)) (code (both sick "MTL_ADD" (list x x x 1)))) '("ERR_SESSION_POISONED" "ERR_SESSION_POISONED"))
+          (same "a refusal dispatches nothing" (g b 40) n))
+        (check "Vulkan MTL_INFO" (s/starts-with (ok! "MTL_INFO" (both sick "MTL_INFO" nil)) "backend=vulkan "))
+        (drops st (list x y o h))
+        (vk-end-session b st "unified Vulkan session")
+        3))
+    ;; The same on Metal, whose double records the pass; CAST and INFO are served there too.
+    (def- on-metal () -> i64 (!ffi !io)
+      (let* ((b (mtl-double-new t)) (st (mtl-session b)) (x (slot st 0 '(1 2 3 4 5 6))) (y (slot st 0 '(1 0 0 1 1 1))) (o (slot st 0 '(0 0 0 0)))
+             (args (strs (list x y 2 2 3 0 0))) (h (s/parse-int-strict (ok! "GEMM" (r/submods-try-dispatch mock-engine st "GEMM" args)))) (p (pass b)) (sick (k/rtstate-with-poisoned st t)))
+        (check (cat "Metal GEMM kernel: " (car p)) (s/starts-with (car p) "alien_gemm_f32")) (same "Metal GEMM parameters" (nth 1 p) '(2 2 3 0 0))
+        (samples st (list (list "MTL_GEMM" (list "f32" x y o 2 2 3 0 0) (str o)))) (same "MTL_GEMM encodes the same pass" (pass b) p)
+        (samples st (list (list "MTL_ADD" (list x x y 6) (str y)))) (wants "Metal MTL_ADD" st y '(2 4 6 8 10 12))
+        (let ((c (s/parse-int-strict (ok! "CAST" (r/submods-try-dispatch mock-engine st "CAST" (strs (list "f16" x)))))) (n (g b 48)))
+          (same "CAST kernel" (car (pass b)) "alien_cast_f32_to_f16")
+          (same "poisoned Metal" (list (code (r/submods-try-dispatch mock-engine sick "GEMM" args)) (code (r/submods-try-dispatch mock-engine sick "CAST" (strs (list "f16" x)))) (code (both sick "MTL_ADD" (list x x x 1))))
+            '("ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED"))
+          (same "a refusal dispatches nothing" (g b 48) n)
+          (same "INFO equals MTL_INFO" (shown (r/submods-try-dispatch mock-engine sick "INFO" nil)) (shown (r/submods-try-dispatch mock-engine sick "MTL_INFO" nil)))
+          (drops st (list x y o h c)))
+        (mtl-end-session b st "unified Metal session")
+        4))
+
+    (def main () -> i64 (!ffi !io !try)
+      (let* ((n (inventory)) (st (mock-session "cuda")) (a (k/slot-add st 8 256 t 0 4096)) (b (k/slot-add st 8 257 t 0 8192))
+             (ix (k/slot-add st 2 4 t 0 16384)) (w (k/slot-add st 0 5 t 0 20480)) (z (k/slot-add st 0 9 nil 4096 0)))
+        ;; The MTL_* verbs refuse a CUDA session, so they are reached on the CPU one of shared-table.
+        (reaches-all st (without (r/submods-all-verb-names) "MTL_"))
+        (engine-samples st a b ix w z) (effects) (check-unknown st)
+        (same "MTL_* on CUDA" (code (both st "MTL_ADD" '(1 2 3 4))) "ERR_INTERNAL")
+        (same "stale handles agree" (list (code (both st "DIFFUSION_SET_LATENTS_HOST" '(1 999))) (code (both st "MOE_ENGINE_FORWARD_ROUTED" '(7 999 999 999 999 2)))) '("ERR_NOT_FOUND" "ERR_NOT_FOUND"))
+        (poisoned st)
+        (k/session-end st)
+        (shared-table) (on-vulkan) (on-metal)
+        (print (cat "SUBMODS_E2E_PASSED: " (str n) " unique verbs in 10 families, routing, an engine with effects, poisoning, one slot table, Vulkan and Metal GEMM"))
+        0))))

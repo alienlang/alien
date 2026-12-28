@@ -1,0 +1,960 @@
+;;; ext/ml/rt_aln/submods/submods_vk_core.aln -- Pure (--caps none) decision core of the Vulkan and Metal backends.
+;;;
+;;; Holds everything the drivers decide without touching foreign memory: Vulkan struct layouts and byte packing,
+;;; device, queue and memory selection, the compute kernel registry, the SPIR-V 1.0 verifier, the 15-op Vulkan push
+;;; constant planner, and the MTL_* argument schemas, shape planner and Metal encoder planner. Sizes are exact
+;;; integers, so no check here can wrap. submods_vk_drv.aln performs the foreign calls.
+
+(module submods_vk_core
+  (export vk-layout vk-off vk-size vk-pack
+          vk-has-ext vk-compute-family vk-pick-memory vk-dev-score vk-check-limits vk-buf-size
+          VkKernel vkkernel-name vkkernel-nbind vkkernel-u32-binding vkkernel-pc-words vkkernel-lx vkkernel-ly
+          vk-kernel vk-kernel-count vk-status-name vk-err-text
+          VkPlan vkplan-pcs vkplan-gx vkplan-gy vk-plan vk-job-seed-p
+          spv-op-table spv-verify
+          MtlVerb mtlverb-op mtlverb-name mtlverb-nargs mtlverb-schema mtlverb-dst mtl-verb mtl-verb-names
+          MtlPlan make-mtlplan mtlplan-na mtlplan-nb mtlplan-nc mtlplan-no mtlplan-aux mtl-plan mtl-copy-extents mtl-check-buffers
+          VkJob make-vkjob vkjob-kernel vkjob-counts vkjob-offs vkjob-params mtl-vk-job
+          MtlEnc mtlenc-kernel mtlenc-params mtlenc-grid mtlenc-tg mtl-encode mtl-sdpa-split mtl-round-alloc
+          mtl-kernel-names mtl-max-dim parse-device-name sanitize-device-name parse-u64 to-i64)
+  (import str :as s)
+
+  ;; ---- Vulkan struct layouts (Khronos registry, LP64) ----
+
+  ;; Every struct the driver writes or reads: name, sType (nil for plain structs), then (field type count) in order.
+  ;; Runs of fields nobody reads are merged under a "_" name so that later offsets still follow from the C rules.
+  (def- vk-specs () -> (list any)
+    '(("VkApplicationInfo" 0 ("pNext" u64) ("pApplicationName" u64) ("applicationVersion" u32) ("pEngineName" u64)
+       ("engineVersion" u32) ("apiVersion" u32))
+      ("VkInstanceCreateInfo" 1 ("pNext" u64) ("flags" u32) ("pApplicationInfo" u64) ("enabledLayerCount" u32)
+       ("ppEnabledLayerNames" u64) ("enabledExtensionCount" u32) ("ppEnabledExtensionNames" u64))
+      ("VkDeviceQueueCreateInfo" 2 ("pNext" u64) ("flags" u32) ("queueFamilyIndex" u32) ("queueCount" u32)
+       ("pQueuePriorities" u64))
+      ("VkDeviceCreateInfo" 3 ("pNext" u64) ("flags" u32) ("queueCreateInfoCount" u32) ("pQueueCreateInfos" u64)
+       ("enabledLayerCount" u32) ("ppEnabledLayerNames" u64) ("enabledExtensionCount" u32)
+       ("ppEnabledExtensionNames" u64) ("pEnabledFeatures" u64))
+      ("VkSubmitInfo" 4 ("pNext" u64) ("waitSemaphoreCount" u32) ("pWaitSemaphores" u64) ("pWaitDstStageMask" u64)
+       ("commandBufferCount" u32) ("pCommandBuffers" u64) ("signalSemaphoreCount" u32) ("pSignalSemaphores" u64))
+      ("VkMemoryAllocateInfo" 5 ("pNext" u64) ("allocationSize" u64) ("memoryTypeIndex" u32))
+      ("VkFenceCreateInfo" 8 ("pNext" u64) ("flags" u32))
+      ("VkBufferCreateInfo" 12 ("pNext" u64) ("flags" u32) ("size" u64) ("usage" u32) ("sharingMode" u32)
+       ("queueFamilyIndexCount" u32) ("pQueueFamilyIndices" u64))
+      ("VkShaderModuleCreateInfo" 16 ("pNext" u64) ("flags" u32) ("codeSize" u64) ("pCode" u64))
+      ("VkPipelineShaderStageCreateInfo" 18 ("pNext" u64) ("flags" u32) ("stage" u32) ("module" u64) ("pName" u64)
+       ("pSpecializationInfo" u64))
+      ("VkComputePipelineCreateInfo" 29 ("pNext" u64) ("flags" u32) ("stage" "VkPipelineShaderStageCreateInfo")
+       ("layout" u64) ("basePipelineHandle" u64) ("basePipelineIndex" u32))
+      ("VkPipelineLayoutCreateInfo" 30 ("pNext" u64) ("flags" u32) ("setLayoutCount" u32) ("pSetLayouts" u64)
+       ("pushConstantRangeCount" u32) ("pPushConstantRanges" u64))
+      ("VkDescriptorSetLayoutCreateInfo" 32 ("pNext" u64) ("flags" u32) ("bindingCount" u32) ("pBindings" u64))
+      ("VkDescriptorPoolCreateInfo" 33 ("pNext" u64) ("flags" u32) ("maxSets" u32) ("poolSizeCount" u32)
+       ("pPoolSizes" u64))
+      ("VkDescriptorSetAllocateInfo" 34 ("pNext" u64) ("descriptorPool" u64) ("descriptorSetCount" u32)
+       ("pSetLayouts" u64))
+      ("VkWriteDescriptorSet" 35 ("pNext" u64) ("dstSet" u64) ("dstBinding" u32) ("dstArrayElement" u32)
+       ("descriptorCount" u32) ("descriptorType" u32) ("pImageInfo" u64) ("pBufferInfo" u64) ("pTexelBufferView" u64))
+      ("VkCommandPoolCreateInfo" 39 ("pNext" u64) ("flags" u32) ("queueFamilyIndex" u32))
+      ("VkCommandBufferAllocateInfo" 40 ("pNext" u64) ("commandPool" u64) ("level" u32) ("commandBufferCount" u32))
+      ("VkCommandBufferBeginInfo" 42 ("pNext" u64) ("flags" u32) ("pInheritanceInfo" u64))
+      ("VkMemoryBarrier" 46 ("pNext" u64) ("srcAccessMask" u32) ("dstAccessMask" u32))
+      ("VkDescriptorSetLayoutBinding" nil ("binding" u32) ("descriptorType" u32) ("descriptorCount" u32)
+       ("stageFlags" u32) ("pImmutableSamplers" u64))
+      ("VkPushConstantRange" nil ("stageFlags" u32) ("offset" u32) ("size" u32))
+      ("VkDescriptorPoolSize" nil ("type" u32) ("descriptorCount" u32))
+      ("VkDescriptorBufferInfo" nil ("buffer" u64) ("offset" u64) ("range" u64))
+      ("VkMemoryRequirements" nil ("size" u64) ("alignment" u64) ("memoryTypeBits" u32))
+      ("VkExtensionProperties" nil ("extensionName" u8 256) ("specVersion" u32))
+      ("VkQueueFamilyProperties" nil ("queueFlags" u32) ("queueCount" u32) ("timestampValidBits" u32)
+       ("minImageTransferGranularity" u32 3))
+      ("VkMemoryType" nil ("propertyFlags" u32) ("heapIndex" u32))
+      ("VkMemoryHeap" nil ("size" u64) ("flags" u32))
+      ("VkPhysicalDeviceMemoryProperties" nil ("memoryTypeCount" u32) ("memoryTypes" "VkMemoryType" 32)
+       ("memoryHeapCount" u32) ("memoryHeaps" "VkMemoryHeap" 16))
+      ("VkPhysicalDeviceLimits" nil ("_images" u32 7) ("maxStorageBufferRange" u32) ("maxPushConstantsSize" u32)
+       ("maxMemoryAllocationCount" u32) ("maxSamplerAllocationCount" u32) ("_granularity" u64 2) ("_stages" u32 38)
+       ("maxComputeSharedMemorySize" u32) ("maxComputeWorkGroupCount" u32 3) ("maxComputeWorkGroupInvocations" u32)
+       ("maxComputeWorkGroupSize" u32 3) ("_draw" u32 5) ("_sampler" u32 2) ("_viewports" u32 6)
+       ("minMemoryMapAlignment" u64) ("_alignments" u64 3) ("_texels" u32 22) ("timestampPeriod" u32)
+       ("_clip" u32 4) ("_points" u32 6) ("_lines" u32 2) ("_copy" u64 3))
+      ("VkPhysicalDeviceProperties" nil ("apiVersion" u32) ("driverVersion" u32) ("vendorID" u32) ("deviceID" u32)
+       ("deviceType" u32) ("deviceName" u8 256) ("pipelineCacheUUID" u8 16) ("limits" "VkPhysicalDeviceLimits")
+       ("sparseProperties" u32 5))))
+
+  ;; Spec row of a struct; an unknown name is a programming error.
+  (def- vk-spec ((name str)) -> any
+    (let ((row (find-spec name (vk-specs)))) (if (null row) (error (cat "unknown Vulkan struct " name)) row)))
+
+  ;; Linear search of the spec rows.
+  (def- find-spec ((name str) (rows (list any))) -> any
+    (cond ((null rows) nil) ((equal (car (car rows)) name) (car rows)) (t (find-spec name (cdr rows)))))
+
+  ;; Rounds n up to a power-of-two alignment.
+  (def- align-up ((n i64) (a i64)) -> i64 (fx* (fx/ (fx+ n (fx- a 1)) a) a))
+
+  ;; Size and alignment of one element of a field type.
+  (def- type-dims ((ty any)) -> (pair i64 i64)
+    (cond
+      ((stringp ty) (let ((l (vk-layout ty))) (cons (get l "") (get l "align"))))
+      ((eq ty 'u64) (cons 8 8))
+      ((eq ty 'u32) (cons 4 4))
+      (t (cons 1 1))))
+
+  ;; Field offsets of a struct by name, plus its size under "" and its alignment under "align".
+  (def vk-layout ((name str)) -> (map str i64)
+    (let* ((row (vk-spec name)) (tagged (not (null (at row 1)))))
+      (layout-fields (cdr (cdr row)) (if tagged 4 0) (if tagged 4 1) (if tagged (map "sType" 0) (map)))))
+
+  ;; Places the remaining fields after offset off and closes the struct with C tail padding.
+  (def- layout-fields ((fs (list any)) (off i64) (al i64) (m (map str i64))) -> (map str i64)
+    (if (null fs)
+      (put (put m "" (align-up off al)) "align" al)
+      (let* ((f (car fs)) (d (type-dims (at f 1))) (n (if (null (cdr (cdr f))) 1 (at f 2)))
+             (o (align-up off (cdr d))))
+        (layout-fields (cdr fs) (fx+ o (fx* n (car d))) (if (fx> (cdr d) al) (cdr d) al) (put m (car f) o)))))
+
+  ;; Byte offset of a field.
+  (def vk-off ((name str) (field str)) -> i64
+    (let ((o (get (vk-layout name) field))) (if (null o) (error (cat name " has no field " field)) o)))
+
+  ;; sizeof a struct.
+  (def vk-size ((name str)) -> i64 (get (vk-layout name) ""))
+
+  ;; Encodes a struct from field name and value pairs: sType comes from the spec, a missing field is zero, a nested
+  ;; struct is given as its own bytes, and an unknown field name is an error, so a typo cannot reach a driver.
+  (def vk-pack ((name str) (vals (list any))) -> str
+    (let* ((row (vk-spec name)) (l (vk-layout name)) (st (at row 1)) (m (vals-map vals l (map)))
+           (head (if (null st) nil (list (bytes-u32 st)))))
+      (bytes-concat (reverse (pack-fields (cdr (cdr row)) l m (if (null st) 0 4) (get l "") head)))))
+
+  ;; Turns the flat name and value list into a map, rejecting names the struct does not have.
+  (def- vals-map ((vals (list any)) (l (map str i64)) (m (map str any))) -> (map str any)
+    (cond
+      ((null vals) m)
+      ((null (get l (car vals))) (error (cat "unknown Vulkan field " (car vals))))
+      (t (vals-map (cdr (cdr vals)) l (put m (car vals) (car (cdr vals)))))))
+
+  ;; Emits the fields in order with C padding, newest first.
+  (def- pack-fields ((fs (list any)) (l (map str i64)) (m (map str any)) (off i64) (total i64) (acc (list str)))
+    -> (list str)
+    (if (null fs)
+      (cons (zeros (fx- total off)) acc)
+      (let* ((f (car fs)) (o (get l (car f))) (v (get m (car f))) (ty (at f 1))
+             (n (fx* (car (type-dims ty)) (if (null (cdr (cdr f))) 1 (at f 2))))
+             (b (cond ((null v) (zeros n)) ((stringp v) v) ((eq ty 'u64) (bytes-u64 v)) (t (bytes-u32 v)))))
+        (pack-fields (cdr fs) l m (fx+ o n) total (cons b (cons (zeros (fx- o off)) acc))))))
+
+  ;; n zero bytes.
+  (def- zeros ((n i64)) -> str (s/repeat (bytes-byte 0) n))
+
+  ;; ---- Device, extension, queue and memory selection ----
+
+  ;; True when one of the first n VkExtensionProperties records of the byte string is named name.
+  (def vk-has-ext ((exts str) (n i64) (name str)) -> bool
+    (and (fx> n 0) (fx>= (len exts) 260)
+         (or (string-eq-at exts 0 (cat name (bytes-byte 0)))
+             (vk-has-ext (sub exts 260 (len exts)) (fx- n 1) name))))
+
+  ;; First family with a compute queue among n VkQueueFamilyProperties records, or nil.
+  (def vk-compute-family ((q str) (n i64)) -> (? i64) (family-from q 0 n))
+
+  ;; The same from record i.
+  (def- family-from ((q str) (i i64) (n i64)) -> (? i64)
+    (cond
+      ((or (fx>= i n) (fx> (fx* 24 (fx+ i 1)) (len q))) nil)
+      ((and (not (fx= (fxand (bytes-u32-at q (fx* i 24)) 2) 0)) (fx> (bytes-u32-at q (fx+ (fx* i 24) 4)) 0)) i)
+      (t (family-from q (fx+ i 1) n))))
+
+  ;; Host-visible coherent memory type of a VkPhysicalDeviceMemoryProperties, preferring a host-cached one, or nil.
+  (def vk-pick-memory ((mp str)) -> (? i64)
+    (if (fx< (len mp) 260) nil
+      (let ((n (bytes-u32-at mp 0))) (memory-from mp 0 (if (fx> n 32) 32 n) nil))))
+
+  ;; The same from type i with the best uncached candidate so far.
+  (def- memory-from ((mp str) (i i64) (n i64) (best (? i64))) -> (? i64)
+    (if (fx>= i n) best
+      (let ((f (bytes-u32-at mp (fx+ 4 (fx* i 8)))))
+        (cond
+          ((not (fx= (fxand f 6) 6)) (memory-from mp (fx+ i 1) n best))
+          ((not (fx= (fxand f 8) 0)) i)
+          (t (memory-from mp (fx+ i 1) n (if (null best) i best)))))))
+
+  ;; Rank of a device, or 0 when it lacks Vulkan 1.1, a compute queue or host-coherent memory. Discrete GPUs come
+  ;; first, then integrated, virtual, CPU and other devices.
+  (def vk-dev-score ((api i64) (dtype i64) (family (? i64)) (mem (? i64))) -> i64
+    (cond
+      ((or (fx< api 4198400) (null family) (null mem)) 0)
+      ((fx= dtype 2) 5) ((fx= dtype 1) 4) ((fx= dtype 3) 3) ((fx= dtype 4) 2) (t 1)))
+
+  ;; #(max allocations, group cap x, group cap y) from a VkPhysicalDeviceLimits, or nil below what the kernels need:
+  ;; 40 bytes of push constants, 256 invocations, a 64 by 16 workgroup and 2 KiB of shared memory.
+  (def vk-check-limits ((lim str)) -> any
+    (let ((u (lambda ((o i64)) -> i64 (bytes-u32-at lim o)))
+          (cap (lambda ((c i64)) -> i64 (if (or (fx= c 0) (fx> c 65535)) 65535 c))))
+      (if (or (fx< (len lim) 248) (fx< (u 32) 40) (fx< (u 232) 256) (fx< (u 236) 64) (fx< (u 240) 16)
+              (fx< (u 216) 2048))
+        nil
+        (vec (u 36) (cap (u 220)) (cap (u 224))))))
+
+  ;; Allocation size of a storage buffer (at least 16 bytes, 16-byte multiple), or nil past the device limit.
+  (def vk-buf-size ((nbytes int) (max-range int)) -> (? int)
+    (let ((sz (if (< nbytes 16) 16 (* 16 (/ (+ nbytes 15) 16)))))
+      (if (or (< nbytes 0) (> sz max-range)) nil sz)))
+
+  ;; ---- Status codes ----
+
+  ;; Meaning of a driver status when the failing call left no message of its own.
+  (def vk-status-name ((st i64)) -> str
+    (cond
+      ((fx= st 0) "ok") ((fx= st -1) "backend unavailable") ((fx= st -2) "invalid argument") ((fx= st -3) "out of memory")
+      ((fx= st -4) "kernel compilation failed") ((fx= st -5) "execution failed or context lost")
+      ((fx= st -6) "bad or stale buffer handle") ((fx= st -7) "extent overflow") (t "unknown status")))
+
+  ;; Message of a failed Vulkan call, with its VkResult when there is one.
+  (def vk-err-text ((msg str) (vr i64)) -> str (if (fx= vr 0) msg (cat msg " (VkResult " (str vr) ")")))
+
+  ;; ---- Compute kernels ----
+
+  ;; One SPIR-V kernel: storage bindings, the binding that holds packed u32 words (-1 for none), push constant words
+  ;; and workgroup size.
+  (struct VkKernel (name str) (nbind i64) (u32-binding i64) (pc-words i64) (lx i64) (ly i64))
+
+  ;; Number of kernels.
+  (def vk-kernel-count () -> i64 15)
+
+  ;; Kernel k, in the order of emit-spv-kernel.
+  (def vk-kernel ((k i64)) -> VkKernel
+    (let ((r (at #(("alien_vk_add_f32" 3 -1 1) ("alien_vk_swiglu_f32" 3 -1 1) ("alien_vk_rmsnorm_f32" 3 -1 4)
+                   ("alien_vk_softmax_f32" 2 -1 2) ("alien_vk_rope_f32" 4 -1 4) ("alien_vk_gemm_f32" 3 -1 5)
+                   ("alien_vk_gemv_f32" 3 -1 3) ("alien_vk_q8_0_gemv" 4 1 2) ("alien_vk_embed_f32" 3 1 4)
+                   ("alien_vk_q4_g32_gemv" 4 1 3) ("alien_vk_sdpa_f32" 4 -1 10) ("alien_vk_cast_f32_to_f16" 2 1 1)
+                   ("alien_vk_cast_f16_to_f32" 2 0 1) ("alien_vk_copy_strided_f32" 2 -1 9)
+                   ("alien_vk_q4_g32_gemm" 4 1 4)) k)))
+      (make-vkkernel (at r 0) (at r 1) (at r 2) (at r 3) (if (fx= k 5) 16 64) (if (fx= k 5) 16 1))))
+
+  ;; ---- Vulkan op planner ----
+
+  ;; Push constant words and workgroup counts of one dispatch.
+  (struct VkPlan (pcs (list int)) (gx int) (gy int))
+
+  ;; True when a product stays inside the shader index range, 2^31 - 1.
+  (def- idx-ok ((n int)) -> bool (and (>= n 0) (<= n 2147483647)))
+
+  ;; Ceiling division.
+  (def- ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; Dispatch plan with the x count clamped to the device cap; the kernels stride over any remaining work.
+  (def- dispatch-plan ((pcs (list any)) (gx int) (gy int) (cap i64)) -> (pair i64 any)
+    (cons 0 (make-vkplan pcs (cond ((<= gx 0) 1) ((> gx cap) cap) (t gx)) gy)))
+
+  ;; Result that stops a dispatch: 1 for a valid op without work, else a negative status.
+  (def- stop ((rc i64)) -> (pair i64 any) (cons rc nil))
+
+  ;; 0 or 1 of a flag word.
+  (def- flag01 ((v int)) -> i64 (if (= v 0) 0 1))
+
+  ;; Validates kernel k and plans its dispatch. h are the buffer handles in binding order (0 for the absent RMSNorm
+  ;; weights), lb their logical and ab their allocated byte sizes, p the nine op parameters, and cap0 and cap1 the
+  ;; device workgroup caps. Returns (0 . VkPlan), (1 . nil) for no work, or (status . nil).
+  (def vk-plan ((k i64) (h any) (lb any) (ab any) (p any) (cap0 i64) (cap1 i64)) -> (pair i64 any)
+    (cond
+      ((or (fx< k 0) (fx> k 14) (any-negative p 0)) (stop -2))
+      ((fx<= k 4) (plan-rows k h lb p cap0))
+      ((fx<= k 7) (plan-matrix k h lb p cap0 cap1))
+      ((fx= k 8) (plan-embed h lb p cap0))
+      ((fx= k 9) (plan-q4 h lb 1 (at p 0) (at p 1) (at p 2) nil cap0))
+      ((fx= k 10) (plan-sdpa h lb p cap0))
+      ((fx= k 13) (plan-copy h lb p cap0))
+      ((fx= k 14) (plan-q4 h lb (at p 0) (at p 1) (at p 2) (at p 3) t cap0))
+      (t (plan-cast k h lb ab p cap0))))
+
+  ;; True when an op parameter from index i on is negative. All of them are sizes, offsets, flags or bit patterns, and two
+  ;; negative sizes would multiply to a plausible positive one.
+  (def- any-negative ((p any) (i i64)) -> bool (and (fx< i (len p)) (or (< (at p i) 0) (any-negative p (fx+ i 1)))))
+
+  ;; True when binding i holds at least n elements of es bytes.
+  (def- holds ((lb any) (i i64) (n int) (es i64)) -> bool (>= (at lb i) (* n es)))
+
+  ;; True when handle i also appears among the first i bindings, where the op would read what it writes.
+  (def- aliased ((h any) (i i64) (j i64)) -> bool
+    (and (fx< j i) (or (= (at h i) (at h j)) (aliased h i (fx+ j 1)))))
+
+  ;; Elementwise and row kernels: add, SwiGLU, RMSNorm, softmax and RoPE.
+  (def- plan-rows ((k i64) (h any) (lb any) (p any) (cap i64)) -> (pair i64 any)
+    (let* ((n (at p 0)) (d (at p 1)) (nd (* n d)))
+      (cond
+        ((fx<= k 1)
+         (cond
+           ((= n 0) (stop 1)) ((not (idx-ok n)) (stop -7))
+           ((not (and (holds lb 0 n 4) (holds lb 1 n 4) (holds lb 2 n 4))) (stop -2))
+           (t (dispatch-plan (list n) (ceil-div n 64) 1 cap))))
+        ((fx= k 2)
+         (let ((w (not (= (at h 1) 0))))
+           (cond
+             ((and w (= (at h 1) (at h 2))) (stop -2)) ((= nd 0) (stop 1)) ((not (idx-ok nd)) (stop -7))
+             ((not (and (holds lb 0 nd 4) (holds lb 2 nd 4) (or (not w) (holds lb 1 d 4)))) (stop -2))
+             (t (dispatch-plan (list n d (at p 2) (if w 1 0)) n 1 cap)))))
+        ((fx= k 3)
+         (cond
+           ((= nd 0) (stop 1)) ((not (idx-ok nd)) (stop -7))
+           ((not (and (holds lb 0 nd 4) (holds lb 1 nd 4))) (stop -2))
+           (t (dispatch-plan (list n d) n 1 cap))))
+        (t (plan-rope h lb n d (at p 2) (at p 3) cap)))))
+
+  ;; RoPE of n rows of width d with s cached positions.
+  (def- plan-rope ((h any) (lb any) (n int) (s int) (d int) (bwd int) (cap i64)) -> (pair i64 any)
+    (let* ((nd (* n d)) (half (/ d 2)) (sh (* s half)))
+      (cond
+        ((or (= (at h 3) (at h 1)) (= (at h 3) (at h 2))) (stop -2))
+        ((= nd 0) (stop 1))
+        ((or (= s 0) (not (= (* half 2) d))) (stop -2))
+        ((not (and (idx-ok nd) (idx-ok sh))) (stop -7))
+        ((not (and (holds lb 0 nd 4) (holds lb 3 nd 4) (holds lb 1 sh 4) (holds lb 2 sh 4))) (stop -2))
+        (t (dispatch-plan (list n s d (flag01 bwd)) (ceil-div (* n half) 64) 1 cap)))))
+
+  ;; GEMM, GEMV and Q8_0 GEMV.
+  (def- plan-matrix ((k i64) (h any) (lb any) (p any) (cap0 i64) (cap1 i64)) -> (pair i64 any)
+    (let* ((a (at p 0)) (b (at p 1)) (c (at p 2)) (ab (* a b)))
+      (cond
+        ((aliased h (if (fx= k 7) 3 2) 0) (stop -2))
+        ((fx= k 5)
+         (cond
+           ((= ab 0) (stop 1))
+           ((not (and (idx-ok (* a c)) (idx-ok (* c b)) (idx-ok ab))) (stop -7))
+           ((not (and (holds lb 0 (* a c) 4) (holds lb 1 (* c b) 4) (holds lb 2 ab 4))) (stop -2))
+           (t (let ((gy (ceil-div a 16)))
+                (dispatch-plan (list a b c (flag01 (at p 3)) (flag01 (at p 4))) (ceil-div b 16)
+                               (if (> gy cap1) cap1 gy) cap0)))))
+        ((= a 0) (stop 1))
+        ((not (and (idx-ok a) (idx-ok ab))) (stop -7))
+        ((fx= k 6)
+         (if (and (holds lb 0 b 4) (holds lb 1 ab 4) (holds lb 2 a 4))
+           (dispatch-plan (list a b (flag01 c)) a 1 cap0)
+           (stop -2)))
+        ((and (holds lb 0 b 4) (holds lb 1 ab 1) (holds lb 2 a 4) (holds lb 3 a 4))
+         (dispatch-plan (list a b) a 1 cap0))
+        (t (stop -2)))))
+
+  ;; Q4 group-quantized product: m rows of a against W [n, k / 2] and scales [n, k / gs]. The matrix form (gemm)
+  ;; passes m as its first push constant and dispatches one workgroup per output element.
+  (def- plan-q4 ((h any) (lb any) (m int) (n int) (k int) (gs int) (gemm bool) (cap i64)) -> (pair i64 any)
+    (cond
+      ((aliased h 3 0) (stop -2))
+      ((= (* m n) 0) (stop 1))
+      ((or (= gs 0) (not (= (mod gs 2) 0)) (not (= (mod k gs) 0))) (stop -2))
+      (t (let ((mk (* m k)) (mn (* m n)) (wb (* n (/ k 2))) (ns (* n (/ k gs))))
+           (cond
+             ((not (and (idx-ok m) (idx-ok n) (idx-ok k) (idx-ok mk) (idx-ok mn) (idx-ok wb) (idx-ok ns))) (stop -7))
+             ((not (and (holds lb 0 mk 4) (holds lb 1 wb 1) (holds lb 2 ns 4) (holds lb 3 mn 4))) (stop -2))
+             (t (dispatch-plan (if gemm (list m n k gs) (list n k gs)) mn 1 cap)))))))
+
+  ;; Token embedding gather of t rows of width d from a table of v rows; kind 2 ids are 64-bit.
+  (def- plan-embed ((h any) (lb any) (p any) (cap i64)) -> (pair i64 any)
+    (let* ((n (at p 0)) (d (at p 1)) (v (at p 2)) (kind (at p 3)) (td (* n d)) (vd (* v d))
+           (idw (* n (if (= kind 2) 2 1))))
+      (cond
+        ((or (< kind 0) (> kind 2)) (stop -2))
+        ((= td 0) (stop 1))
+        ((aliased h 2 0) (stop -2))
+        ((not (and (idx-ok td) (idx-ok vd) (idx-ok idw))) (stop -7))
+        ((not (and (holds lb 0 vd 4) (holds lb 1 idw 4) (holds lb 2 td 4))) (stop -2))
+        (t (dispatch-plan (list n d v kind) (ceil-div td 64) 1 cap)))))
+
+  ;; Grouped-query attention over a key and value cache of skc rows per head.
+  (def- plan-sdpa ((h any) (lb any) (p any) (cap i64)) -> (pair i64 any)
+    (let* ((b (at p 0)) (hq (at p 1)) (hkv (at p 2)) (sq (at p 3)) (sk (at p 4)) (skc (at p 5)) (d (at p 6))
+           (rows (* b hq sq)) (qe (* rows d)) (kvr (* b hkv skc)) (kve (* kvr d)))
+      (cond
+        ((aliased h 3 0) (stop -2))
+        ((= qe 0) (stop 1))
+        ((or (= hkv 0) (not (= (mod hq hkv) 0)) (> sk skc)) (stop -2))
+        ((not (and (idx-ok (* b hq)) (idx-ok (* b hkv)) (idx-ok rows) (idx-ok kvr) (idx-ok qe) (idx-ok kve))) (stop -7))
+        ((not (and (holds lb 0 qe 4) (holds lb 3 qe 4) (holds lb 1 kve 4) (holds lb 2 kve 4))) (stop -2))
+        (t (dispatch-plan (list rows hq hkv (/ hq hkv) sq sk skc d (at p 7) (flag01 (at p 8))) rows 1 cap)))))
+
+  ;; FP32 to FP16 (k = 11) or back (k = 12). The FP16 side is accessed as u32 pairs, so its allocation must cover the
+  ;; last pair of an odd count.
+  (def- plan-cast ((k i64) (h any) (lb any) (ab any) (p any) (cap i64)) -> (pair i64 any)
+    (let* ((n (at p 0)) (pairs (ceil-div n 2)) (half (if (fx= k 11) 1 0)))
+      (cond
+        ((= (at h 0) (at h 1)) (stop -2)) ((= n 0) (stop 1)) ((not (idx-ok n)) (stop -7))
+        ((not (and (holds lb (fx- 1 half) n 4) (holds lb half n 2) (>= (at ab half) (* pairs 4)))) (stop -2))
+        (t (dispatch-plan (list n) (ceil-div pairs 64) 1 cap)))))
+
+  ;; Last element index a strided copy touches on one side.
+  (def- last-elem ((n0 int) (n1 int) (n2 int) (off int) (s0 int) (s1 int)) -> int
+    (+ off (* (- n0 1) s0) (* (- n1 1) s1) (- n2 1)))
+
+  ;; 3-D strided copy; overlapping destination rows are rejected.
+  (def- plan-copy ((h any) (lb any) (p any) (cap i64)) -> (pair i64 any)
+    (let* ((n0 (at p 0)) (n1 (at p 1)) (n2 (at p 2)) (total (* n0 n1 n2)))
+      (cond
+        ((= (at h 0) (at h 1)) (stop -2))
+        ((= total 0) (stop 1))
+        ((not (idx-ok total)) (stop -7))
+        (t (let* ((ss0 (if (> n0 1) (at p 4) 0)) (ss1 (if (> n1 1) (at p 5) 0))
+                  (ds0 (if (> n0 1) (at p 7) 0)) (ds1 (if (> n1 1) (at p 8) 0))
+                  (sl (last-elem n0 n1 n2 (at p 3) ss0 ss1)) (dl (last-elem n0 n1 n2 (at p 6) ds0 ds1)))
+             (cond
+               ((not (idx-ok sl)) (stop -7))
+               ((not (holds lb 0 (+ sl 1) 4)) (stop -2))
+               ((not (idx-ok dl)) (stop -7))
+               ((not (holds lb 1 (+ dl 1) 4)) (stop -2))
+               ((rows-overlap n0 n1 n2 ds0 ds1) (stop -2))
+               (t (dispatch-plan (list n0 n1 n2 (at p 3) ss0 ss1 (at p 6) ds0 ds1) (ceil-div total 64) 1 cap))))))))
+
+  ;; True when two destination rows of a strided copy would share an element.
+  (def- rows-overlap ((n0 int) (n1 int) (n2 int) (s0 int) (s1 int)) -> bool
+    (or (and (> n1 1) (< s1 n2)) (and (> n0 1) (< s0 (+ (* (- n1 1) s1) n2)))))
+
+  ;; True when the kernel leaves part of the output untouched, so staging must start from the caller's bytes: a
+  ;; strided copy, or an odd FP32 to FP16 cast with bytes after its last element.
+  (def vk-job-seed-p ((k i64) (n int) (out-bytes int)) -> bool
+    (or (fx= k 13) (and (fx= k 11) (= (mod n 2) 1) (> out-bytes (* 2 n)))))
+
+  ;; ---- SPIR-V 1.0 structural and semantic verifier ----
+  ;;
+  ;; ids holds 8 words per result id: opcode, storage class, pointee, decoration bits, member count, member Offset
+  ;; bits, defined-in-function flag and seen flag. Id 0 is never valid, so its record carries the pass state, with the
+  ;; first failure (code << 32 | word) in word 0.
+
+  ;; Per-opcode facts for opcodes 0..255: section in bits 0..3 (15 = unsupported), has-type bit 4, has-result bit 5,
+  ;; and the id operand mode in bits 8..11.
+  (def spv-op-table () -> i64-vec (op-table-fill 0 (i64-vec-make 256 15)))
+
+  ;; Fills the table from opcode op.
+  (def- op-table-fill ((op i64) (tab !i64-vec)) -> i64-vec
+    (if (fx>= op 256) tab
+      (let* ((sec (op-section op))
+             (res-only (in-ops op '(11 19 20 21 22 23 28 29 30 32 33 248)))
+             (no-res (in-ops op '(62 224 246 247 249 250 253 255 56)))
+             (typed (and (not res-only) (not no-res) (or (fx= sec 10) (in-ops op '(41 42 43 59 54 55)))))
+             (bits (cond (typed 48) (res-only 32) (t 0))))
+        (op-table-fill (fx+ op 1) (put tab op (fx+ (fx+ sec bits) (fx* 256 (op-id-mode op))))))))
+
+  ;; Membership of an opcode in a list.
+  (def- in-ops ((op i64) (ops (list i64))) -> bool
+    (cond ((null ops) nil) ((fx= (car ops) op) t) (t (in-ops op (cdr ops)))))
+
+  ;; Module section of an opcode (specification section 2.4), or 15 when the kernels never use it.
+  (def- op-section ((op i64)) -> i64
+    (cond
+      ((fx= op 17) 0) ((fx= op 10) 1) ((fx= op 11) 2) ((fx= op 14) 3) ((fx= op 15) 4) ((fx= op 16) 5)
+      ((in-ops op '(5 6)) 6) ((in-ops op '(71 72)) 7)
+      ((in-ops op '(19 20 21 22 23 28 29 30 32 33 41 42 43 59)) 8) ((in-ops op '(54 55 56)) 9)
+      ((in-ops op '(61 62 65 80 81 12 111 112 127 128 129 130 131 132 133 134 136 137 156 157 166 167 168 169 170 171
+                    174 176 180 184 186 194 195 196 197 199 224 246 247 248 249 250 253 255)) 10)
+      (t 15)))
+
+  ;; Which operands are ids: 0 all, 1 none, 2..5 only operand mode - 1, 6 the first two, 7 OpEntryPoint, 8 OpExtInst,
+  ;; 9 OpLoad, 10 OpStore.
+  (def- op-id-mode ((op i64)) -> i64
+    (cond
+      ((in-ops op '(71 72 16 5 6 247)) 2) ((fx= op 15) 7) ((in-ops op '(21 22 43 17 10 11 14 253)) 1) ((fx= op 23) 3)
+      ((in-ops op '(32 81)) 4) ((in-ops op '(59 54)) 5) ((fx= op 12) 8) ((fx= op 246) 6) ((fx= op 61) 9)
+      ((fx= op 62) 10) (t 0)))
+
+  ;; Failure texts by code.
+  (def- spv-messages () -> any
+    #("ok" "bad instruction word count" "unsupported opcode" "section order violation (spec 2.4)"
+      "function-body instruction outside function" "nested OpFunction" "unbalanced OpFunctionEnd" "missing result id"
+      "result id out of bound" "result id defined twice (SSA)" "OpTypePointer must have 4 words"
+      "OpVariable missing storage class" "truncated decoration instruction" "decoration target out of bound"
+      "missing OpFunctionEnd" "exactly one OpMemoryModel required" "missing OpEntryPoint / OpCapability"
+      "instruction too long" "operand id out of bound" "operand id never defined" "label used as value"
+      "use before definition (SSA)" "OpLabel inside open block" "block not terminated before OpFunctionEnd"
+      "instruction outside a block" "merge instruction not followed by branch"
+      "Function OpVariable outside first block" "non-Function OpVariable in function" "variable type is not a pointer"
+      "pointer pointee out of bound" "SSBO missing DescriptorSet/Binding" "SSBO struct missing Block/Offset"
+      "PushConstant block missing Block/Offset" "Input variable without BuiltIn" "unsupported global storage class"
+      "runtime array missing ArrayStride" "more than one PushConstant block"))
+
+  ;; Verifies a SPIR-V 1.0 compute module; returns nil, or "word N: reason" for the first violation.
+  (def spv-verify ((w i64-vec) (tab i64-vec)) -> (? str)
+    (let ((n (len w)))
+      (cond
+        ((fx< n 5) "word 0: module shorter than header")
+        ((fx> n 67108864) "word 0: module exceeds verifier word limit")
+        ((not (fx= (at w 0) 119734787)) "word 0: bad magic")
+        ((not (fx= (at w 1) 65536)) "word 1: not SPIR-V 1.0")
+        ((not (fx= (at w 4) 0)) "word 4: reserved schema word not 0")
+        ((or (fx< (at w 3) 2) (fx> (at w 3) 1048576)) "word 3: bad id bound")
+        (t (let* (((ids !i64-vec) (layout-loop w tab n (at w 3) 5 (i64-vec-make (fx* 8 (at w 3)) 0)))
+                  (e1 (at ids 0)))
+             (if (not (fx= e1 0)) (spv-error e1)
+               (let* (((ids !i64-vec) (flow-loop w tab n (at w 3) 5 (clear-state ids 0))) (e2 (at ids 0)))
+                 (if (not (fx= e2 0)) (spv-error e2)
+                   (let ((e3 (interface-check ids (at w 3) 1 0))) (if (fx= e3 0) nil (spv-error e3)))))))))))
+
+  ;; Text of a failure word.
+  (def- spv-error ((e i64)) -> str
+    (cat "word " (str (fxand e 4294967295)) ": " (at (spv-messages) (fxshr e 32))))
+
+  ;; Zeroes the pass state words 0..7.
+  (def- clear-state ((ids !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 8) ids (clear-state (put ids i 0) (fx+ i 1))))
+
+  ;; Records failure code at word a.
+  (def- spv-fail ((ids !i64-vec) (code i64) (a i64)) -> !i64-vec (put ids 0 (fx+ (fxshl code 32) a)))
+
+  ;; Pass 1, over instruction starts: word counts, section order, unique result ids and decoration bookkeeping.
+  ;; State words: 1 last section, 2 OpMemoryModel count, 3 OpEntryPoint count, 4 OpCapability count, 5 inside function.
+  (def- layout-loop ((w &i64-vec) (tab &i64-vec) (n i64) (bound i64) (a i64) (ids !i64-vec)) -> !i64-vec
+    (cond
+      ((not (fx= (at ids 0) 0)) ids)
+      ((fx>= a n)
+       (cond
+         ((not (fx= (at ids 5) 0)) (spv-fail ids 14 n))
+         ((not (fx= (at ids 2) 1)) (spv-fail ids 15 5))
+         ((or (fx< (at ids 3) 1) (fx< (at ids 4) 1)) (spv-fail ids 16 5))
+         (t ids)))
+      (t (let* ((hdr (at w a)) (wc (fxshr hdr 16)) (op (fxand hdr 65535)) (m (if (fx< op 256) (at tab op) 15)))
+           (if (or (fx= wc 0) (fx> wc (fx- n a))) (spv-fail ids 1 a)
+             (layout-loop w tab n bound (fx+ a wc) (layout-ins w bound a wc op m ids)))))))
+
+  ;; Checks the section of one instruction, then its result id and decoration.
+  (def- layout-ins ((w &i64-vec) (bound i64) (a i64) (wc i64) (op i64) (m i64) (ids !i64-vec)) -> !i64-vec
+    (let* ((in-fn (at ids 5)) (sec (if (and (fx= op 59) (not (fx= in-fn 0))) 10 (fxand m 15))) (last (at ids 1)))
+      (cond
+        ((fx= sec 15) (spv-fail ids 2 a))
+        ((and (fx< sec last) (or (fx< sec 9) (fx< last 9))) (spv-fail ids 3 a))
+        ((and (fx= sec 10) (fx= in-fn 0)) (spv-fail ids 4 a))
+        ((and (fx= op 54) (not (fx= in-fn 0))) (spv-fail ids 5 a))
+        ((and (fx= op 56) (fx= in-fn 0)) (spv-fail ids 6 a))
+        (t (let* (((ids !i64-vec) (put ids 1 (if (fx> sec last) sec last)))
+                  ((ids !i64-vec) (cond ((fx= op 54) (put ids 5 1)) ((fx= op 56) (put ids 5 0))
+                             ((fx= op 14) (bump ids 2)) ((fx= op 15) (bump ids 3)) ((fx= op 17) (bump ids 4)) (t ids))))
+             (cond
+               ((not (fx= (fxand m 32) 0)) (layout-result w bound a wc op (if (fx= (fxand m 16) 0) 1 2) ids))
+               ((or (fx= op 71) (fx= op 72)) (layout-decorate w bound a wc op ids))
+               (t ids)))))))
+
+  ;; Adds one to state word i.
+  (def- bump ((ids !i64-vec) (i i64)) -> !i64-vec (let ((v (at ids i))) (put ids i (fx+ v 1))))
+
+  ;; Records the result id in operand ri with the type facts later passes need.
+  (def- layout-result ((w &i64-vec) (bound i64) (a i64) (wc i64) (op i64) (ri i64) (ids !i64-vec)) -> !i64-vec
+    (let ((id (if (fx> wc ri) (at w (fx+ a ri)) 0)))
+      (cond
+        ((fx<= wc ri) (spv-fail ids 7 a))
+        ((or (fx= id 0) (fx>= id bound)) (spv-fail ids 8 a))
+        ((not (fx= (at ids (fx* id 8)) 0)) (spv-fail ids 9 a))
+        ((and (fx= op 32) (not (fx= wc 4))) (spv-fail ids 10 a))
+        ((and (fx= op 59) (fx< wc 4)) (spv-fail ids 11 a))
+        (t (let* ((r (fx* id 8)) (in-fn (at ids 5)) ((ids !i64-vec) (put (put ids r op) (fx+ r 6) in-fn)))
+             (cond
+               ((fx= op 32) (put (put ids (fx+ r 1) (at w (fx+ a 2))) (fx+ r 2) (at w (fx+ a 3))))
+               ((fx= op 59) (put (put ids (fx+ r 1) (at w (fx+ a 3))) (fx+ r 2) (at w (fx+ a 1))))
+               ((fx= op 30) (put ids (fx+ r 4) (fx- wc 2)))
+               (t ids)))))))
+
+  ;; Records OpDecorate (71) and OpMemberDecorate Offset (72) on their target.
+  (def- layout-decorate ((w &i64-vec) (bound i64) (a i64) (wc i64) (op i64) (ids !i64-vec)) -> !i64-vec
+    (let* ((member (fx= op 72)) (long (fx>= wc (if member 4 3))) (tgt (if long (at w (fx+ a 1)) 0))
+           (dec (if long (at w (fx+ a (if member 3 2))) 0)))
+      (cond
+        ((not long) (spv-fail ids 12 a))
+        ((or (fx= tgt 0) (fx>= tgt bound)) (spv-fail ids 13 a))
+        (member
+         (let ((mem (at w (fx+ a 2))))
+           (if (and (fx= dec 35) (fx< mem 32)) (or-bits ids (fx+ (fx* tgt 8) 5) (fxshl 1 mem)) ids)))
+        (t (or-bits ids (fx+ (fx* tgt 8) 3)
+                    (cond ((fx= dec 2) 1) ((fx= dec 34) 2) ((fx= dec 33) 4) ((fx= dec 11) 8) ((fx= dec 6) 16) (t 0)))))))
+
+  ;; Sets bits in word i.
+  (def- or-bits ((ids !i64-vec) (i i64) (bits i64)) -> !i64-vec
+    (let ((v (at ids i))) (put ids i (fxor v bits))))
+
+  ;; Pass 2: operand ids are defined before use, blocks are balanced, merges precede branches and Function variables
+  ;; sit in the first block. State words: 1 in block, 2 in function, 3 first block, 4 branch required.
+  (def- flow-loop ((w &i64-vec) (tab &i64-vec) (n i64) (bound i64) (a i64) (ids !i64-vec)) -> !i64-vec
+    (if (or (fx>= a n) (not (fx= (at ids 0) 0))) ids
+      (let* ((hdr (at w a)) (wc (fxshr hdr 16)) (op (fxand hdr 65535)) (m (if (fx< op 256) (at tab op) 15))
+             (typed (not (fx= (fxand m 16) 0))) (res (not (fx= (fxand m 32) 0)))
+             (first (fx+ 1 (fx+ (if typed 1 0) (if res 1 0)))) (mode (fxshr m 8))
+             (from (id-from w a wc mode first)) (to (id-to wc mode first))
+             (e (if (fx> wc 64) 17 (operands-error w ids bound a op typed mode from to 1 wc))))
+        (if (not (fx= e 0)) (spv-fail ids e a)
+          (let (((ids !i64-vec) (if res (put ids (fx+ (fx* 8 (at w (fx+ a (if typed 2 1)))) 7) 1) ids)))
+            (flow-loop w tab n bound (fx+ a wc) (flow-block w a wc op (fxand m 15) ids)))))))
+
+  ;; First operand of the id run of an instruction. OpEntryPoint ids follow its literal name.
+  (def- id-from ((w &i64-vec) (a i64) (wc i64) (mode i64) (first i64)) -> i64
+    (cond
+      ((fx= mode 1) wc) ((fx= mode 6) 1) ((fx= mode 7) (name-end w a wc 3)) ((fx= mode 8) 5)
+      ((and (fx>= mode 2) (fx<= mode 5)) (fx- mode 1)) (t first)))
+
+  ;; End of the id run (exclusive).
+  (def- id-to ((wc i64) (mode i64) (first i64)) -> i64
+    (let ((e (cond ((and (fx>= mode 2) (fx<= mode 5)) mode) ((fx= mode 6) 3) ((fx= mode 9) (fx+ first 1))
+                   ((fx= mode 10) (fx+ first 2)) (t wc))))
+      (if (fx> e wc) wc e)))
+
+  ;; Operand index just past the NUL-terminated literal that starts at operand k.
+  (def- name-end ((w &i64-vec) (a i64) (wc i64) (k i64)) -> i64
+    (if (or (fx>= k wc) (fx= (fxshr (at w (fx+ a k)) 24) 0)) (fx+ k 1) (name-end w a wc (fx+ k 1))))
+
+  ;; First failure code among the id operands of one instruction, or 0. Besides the run [from, to), the result type,
+  ;; the OpEntryPoint function (operand 2) and the OpExtInst set (operand 3) are ids.
+  (def- operands-error ((w &i64-vec) (ids &i64-vec) (bound i64) (a i64) (op i64) (typed bool) (mode i64) (from i64)
+                        (to i64) (i i64) (wc i64)) -> i64
+    (cond
+      ((fx>= i wc) 0)
+      ((or (and (fx>= i from) (fx< i to)) (and typed (fx= i 1)) (and (fx= mode 7) (fx= i 2))
+           (and (fx= mode 8) (fx= i 3)))
+       (let* ((id (at w (fx+ a i))) (ok (and (fx> id 0) (fx< id bound))) (def-op (if ok (at ids (fx* id 8)) 0)))
+         (cond
+           ((not ok) 18)
+           ((fx= def-op 0) 19)
+           ((and (fx= def-op 248) (not (in-ops op '(249 250 246 247)))) 20)
+           ((and (fx= (at ids (fx+ (fx* id 8) 7)) 0) (not (in-ops op '(249 250 246 247 15 16 71 72 5 6)))) 21)
+           (t (operands-error w ids bound a op typed mode from to (fx+ i 1) wc)))))
+      (t (operands-error w ids bound a op typed mode from to (fx+ i 1) wc))))
+
+  ;; Tracks basic blocks across one instruction.
+  (def- flow-block ((w &i64-vec) (a i64) (wc i64) (op i64) (sec i64) (ids !i64-vec)) -> !i64-vec
+    (let ((in-block (not (fx= (at ids 1) 0))) (in-fn (not (fx= (at ids 2) 0))) (first (not (fx= (at ids 3) 0)))
+          (need (not (fx= (at ids 4) 0))))
+      (cond
+        ((fx= op 54) (put (put ids 2 1) 3 1))
+        ((fx= op 248) (if (or (not in-fn) in-block) (spv-fail ids 22 a) (put (put ids 1 1) 4 0)))
+        ((fx= op 56) (if in-block (spv-fail ids 23 a) (put ids 2 0)))
+        ((not in-fn) ids)
+        ((fx= op 59)
+         (cond ((or (not in-block) (not first)) (spv-fail ids 26 a))
+               ((or (fx< wc 4) (not (fx= (at w (fx+ a 3)) 7))) (spv-fail ids 27 a)) (t ids)))
+        ((not (fx= sec 10)) ids)
+        ((not in-block) (spv-fail ids 24 a))
+        ((and need (not (fx= op 249)) (not (fx= op 250))) (spv-fail ids 25 a))
+        (t (let (((ids !i64-vec) (put (put ids 3 0) 4 (if (in-ops op '(246 247)) 1 0))))
+             (if (in-ops op '(249 250 253 255)) (put ids 1 0) ids))))))
+
+  ;; Pass 3: storage buffers, push constants, inputs and runtime arrays carry the decorations a driver relies on.
+  ;; Returns 0 or the failure word, whose position is the offending id.
+  (def- interface-check ((ids &i64-vec) (bound i64) (id i64) (pushes i64)) -> i64
+    (if (fx>= id bound) (if (fx> pushes 1) (fxshl 36 32) 0)
+      (let* ((r (fx* id 8)) (op (at ids r)) (dec (at ids (fx+ r 3)))
+             (code (cond
+                     ((and (fx= op 29) (fx= (fxand dec 16) 0)) 35)
+                     ((and (fx= op 59) (fx= (at ids (fx+ r 6)) 0)) (global-error ids bound r dec))
+                     (t 0))))
+        (if (not (fx= code 0)) (fx+ (fxshl code 32) id)
+          (interface-check ids bound (fx+ id 1)
+                           (if (and (fx= op 59) (fx= (at ids (fx+ r 1)) 9)) (fx+ pushes 1) pushes))))))
+
+  ;; Failure code of the global variable whose record starts at r, or 0.
+  (def- global-error ((ids &i64-vec) (bound i64) (r i64) (dec i64)) -> i64
+    (let* ((pt (fx* 8 (at ids (fx+ r 2)))) (sc (at ids (fx+ r 1)))
+           (ptr (and (fx> pt 0) (fx< pt (fx* 8 bound)) (fx= (at ids pt) 32)))
+           (st (if ptr (fx* 8 (at ids (fx+ pt 2))) 0)) (in (and (fx> st 0) (fx< st (fx* 8 bound))))
+           (block (and in (fx= (at ids st) 30) (not (fx= (fxand (at ids (fx+ st 3)) 1) 0))))
+           (offs (if in (at ids (fx+ st 5)) 0)) (nm (if in (at ids (fx+ st 4)) 0))
+           (all (if (fx< nm 32) (fx- (fxshl 1 nm) 1) 4294967295)))
+      (cond
+        ((not ptr) 28) ((not in) 29)
+        ((fx= sc 12) (cond ((not (fx= (fxand dec 6) 6)) 30) ((and block (not (fx= (fxand offs 1) 0))) 0) (t 31)))
+        ((fx= sc 9) (if (and block (fx= (fxand offs all) all)) 0 32))
+        ((fx= sc 1) (if (fx= (fxand dec 8) 0) 33 0))
+        ((fx= sc 4) 0)
+        (t 34))))
+
+  ;; ---- MTL_* verbs: argument schemas and shape planner ----
+
+  ;; Largest extent of a shader loop: indices step by up to 512, so none may wrap below 2^32.
+  (def mtl-max-dim () -> i64 4294966783)
+
+  ;; One MTL_* verb: op number, name, argument count, argument kinds in wire order and destination slot. Kinds: dt a
+  ;; dtype token, d a slot of that dtype, f an f32 slot, o an optional f32 slot ("0" for none), b a u8 slot, a any slot,
+  ;; n an extent, g a 0/1 flag, x a finite float and w a 64-bit offset or stride.
+  (struct MtlVerb (op i64) (name str) (nargs i64) (schema (list sym)) (dst i64))
+
+  ;; Rows (name schema destination) by op number.
+  (def- mtl-verb-rows () -> any
+    '#(("MTL_GEMM" (dt d d d n n n g g) 2) ("MTL_GEMV" (dt d d d n n g) 2) ("MTL_Q8_0_GEMV" (f b f f n n) 3)
+       ("MTL_Q4_G32_GEMV" (f b f f n n n) 3) ("MTL_RMSNORM" (f o f n n x) 2) ("MTL_ROPE" (f f f f n n n n g) 3)
+       ("MTL_SOFTMAX" (f f n n) 1) ("MTL_SWIGLU" (f f f n) 2) ("MTL_SDPA" (f f f f n n n n n n n x g) 3)
+       ("MTL_ADD" (f f f n) 2) ("MTL_EMBED" (f a f n n n) 2) ("MTL_CAST" (a a n) 1)
+       ("MTL_COPY" (f f n n n w w w w w w) 1) ("MTL_SIMDGROUP" (g) 0)))
+
+  ;; Finds a verb by its full name, or nil.
+  (def mtl-verb ((name str)) -> (? MtlVerb) (verb-from name (mtl-verb-rows) 0))
+
+  ;; The same from row i.
+  (def- verb-from ((name str) (rows any) (i i64)) -> (? MtlVerb)
+    (cond
+      ((fx>= i (len rows)) nil)
+      ((equal (at (at rows i) 0) name)
+       (let ((r (at rows i))) (make-mtlverb i name (len (at r 1)) (at r 1) (at r 2))))
+      (t (verb-from name rows (fx+ i 1)))))
+
+  ;; Names of all MTL_* tensor verbs.
+  (def mtl-verb-names () -> (list str) (names-from (mtl-verb-rows) 0))
+
+  ;; The same from row i.
+  (def- names-from ((rows any) (i i64)) -> (list str)
+    (if (fx>= i (len rows)) nil (cons (at (at rows i) 0) (names-from rows (fx+ i 1)))))
+
+  ;; Elements each operand holds in use (a, b, c, output) and one auxiliary value: the id kind of EMBED, 1 for a CAST
+  ;; to FP16, or the first cached element RoPE reads.
+  (struct MtlPlan (na int) (nb int) (nc int) (no int) (aux int))
+
+  ;; (0 . MtlPlan) of the given extents.
+  (def- shape-ok ((na int) (nb int) (nc int) (no int) (aux int)) -> (pair i64 any)
+    (cons 0 (make-mtlplan na nb nc no aux)))
+
+  ;; True when operand i differs from operands 0 .. j-1; absent operands have id 0.
+  (def- distinct ((ids any) (i i64) (j i64)) -> bool
+    (or (fx= j 0) (and (not (= (at ids i) (at ids (fx- j 1)))) (distinct ids i (fx- j 1)))))
+
+  ;; Shape, dtype and alias check of an MTL_* op, or of the generic GEMM (op 14). ids, dts and ns are the identity,
+  ;; dtype and element count of up to four operands, p the extents. Returns (0 . MtlPlan) to run, (1 . nil) for a valid
+  ;; op without work, or (rc . nil): -2 extent, -3 alias, -4 shape, -5 dtype.
+  (def mtl-plan ((op i64) (ids any) (dts any) (ns any) (p any)) -> (pair i64 any)
+    (let ((x (at p 0)) (y (at p 1)) (z (at p 2)) (na (at ns 0)) (nb (at ns 1)) (nc (at ns 2)) (nd (at ns 3)))
+      (cond
+        ((any-negative p 0) (stop -2))
+        ((fx= op 0)
+         (cond ((not (distinct ids 2 2)) (stop -3))
+               ((or (< na (* x z)) (< nb (* z y)) (< nc (* x y))) (stop -2))
+               (t (shape-ok (* x z) (* z y) 0 (* x y) 0))))
+        ((fx= op 1)
+         (cond ((not (distinct ids 2 2)) (stop -3))
+               ((or (< na y) (< nb (* x y)) (< nc x)) (stop -2))
+               (t (shape-ok y (* x y) 0 x 0))))
+        ((fx= op 2)
+         (cond ((not (distinct ids 3 3)) (stop -3))
+               ((or (< na y) (< nb (* x y)) (< nc x) (< nd x)) (stop -2))
+               (t (shape-ok y (* x y) x x 0))))
+        ((fx= op 3)
+         (if (or (= z 0) (not (= (mod z 2) 0)) (not (= (mod y z) 0))) (stop -4)
+           (let ((wb (* x (/ y 2))) (sn (* x (/ y z))))
+             (cond ((or (< na y) (< nb wb) (< nc sn) (< nd x)) (stop -2))
+                   ((not (distinct ids 3 3)) (stop -3))
+                   (t (shape-ok y wb sn x 0))))))
+        ((fx= op 4)
+         (let ((w (not (= (at ids 1) 0))) (xy (* x y)))
+           (cond ((or (< na xy) (< nc xy) (and w (< nb y))) (stop -2))
+                 ((and w (= (at ids 2) (at ids 1))) (stop -3))
+                 ((= xy 0) (stop 1))
+                 (t (shape-ok xy y 0 xy (if w 1 0))))))
+        ((fx= op 6)
+         (cond ((or (< na (* x y)) (< nb (* x y))) (stop -2)) ((= (* x y) 0) (stop 1))
+               (t (shape-ok (* x y) 0 0 (* x y) 0))))
+        ((or (fx= op 7) (fx= op 9))
+         (if (or (< na x) (< nb x) (< nc x)) (stop -2) (shape-ok x x 0 x 0)))
+        (t (mtl-plan-b op ids dts ns p)))))
+
+  ;; The attention, position, gather and cast ops, plus the generic GEMM check.
+  (def- mtl-plan-b ((op i64) (ids any) (dts any) (ns any) (p any)) -> (pair i64 any)
+    (let ((x (at p 0)) (y (at p 1)) (z (at p 2)) (q (at p 3)) (na (at ns 0)) (nb (at ns 1)) (nc (at ns 2)) (nd (at ns 3))
+          (lim (mtl-max-dim)))
+      (cond
+        ((fx= op 5)
+         (let ((end (* (+ q y) (/ z 2))) (xz (* x z)))
+           (cond ((or (= y 0) (not (= (mod z 2) 0)) (> (+ q y) lim)) (stop -4))
+                 ((or (< na xz) (< nd xz) (< nb end) (< nc end)) (stop -2))
+                 ((or (= (at ids 3) (at ids 1)) (= (at ids 3) (at ids 2))) (stop -3))
+                 ((= xz 0) (stop 1))
+                 (t (shape-ok xz (* y (/ z 2)) (* y (/ z 2)) xz (* q (/ z 2)))))))
+        ((fx= op 8)
+         (let* ((sk (at p 4)) (skc (at p 5)) (d (at p 6)) (qe (* x y q d)) (kve (* x z skc d)))
+           (cond ((or (= z 0) (not (= (mod y z) 0)) (> sk skc) (> (* x y) lim) (> (* x z) 4294967295)
+                      (> (* x y q) 4294967295) (> (* x z skc) 4294967295)) (stop -4))
+                 ((or (< na qe) (< nd qe) (< nb kve) (< nc kve)) (stop -2))
+                 ((not (distinct ids 3 3)) (stop -3))
+                 ((= qe 0) (stop 1))
+                 (t (shape-ok qe kve kve qe 0)))))
+        ((fx= op 10)
+         (let* ((dt (at dts 1)) (kind (cond ((fx= dt 3) 0) ((fx= dt 2) 1) ((fx= dt 4) 2) (t -1))))
+           (cond ((fx< kind 0) (stop -5))
+                 ((or (< na (* z y)) (< nb x) (< nc (* x y))) (stop -2))
+                 ((not (distinct ids 2 2)) (stop -3))
+                 ((> (* x y) lim) (stop -4))
+                 ((= x 0) (stop 1))
+                 (t (shape-ok (* z y) x 0 (* x y) kind)))))
+        ((fx= op 11)
+         (let ((to16 (and (fx= (at dts 0) 0) (fx= (at dts 1) 7))) (to32 (and (fx= (at dts 0) 7) (fx= (at dts 1) 0))))
+           (cond ((or (< na x) (< nb x)) (stop -2))
+                 ((not (distinct ids 1 1)) (stop -3))
+                 ((not (or to16 to32)) (stop -5))
+                 (t (shape-ok x 0 0 x (if to16 1 0))))))
+        ((fx= op 14)
+         (if (or (> x lim) (> y lim) (> z lim) (> (* x y) 1152921504606846975) (< na (* x z)) (< nb (* z y))) (stop -2)
+           (shape-ok (* x z) (* z y) 0 (* x y) 0)))
+        (t (stop -2)))))
+
+  ;; Checks an MTL_COPY descriptor (three extents, then offset and strides of source and destination) against the slot
+  ;; sizes. Same results as mtl-plan, plus -7 past 64 bits.
+  (def mtl-copy-extents ((p any) (src-n int) (dst-n int)) -> (pair i64 any)
+    (let* ((n0 (at p 0)) (n1 (at p 1)) (n2 (at p 2)) (u64-max 18446744073709551615))
+      (cond
+        ((any-negative p 0) (stop -2))
+        ((= (* n0 n1 n2) 0) (stop 1))
+        (t (let ((sl (last-elem n0 n1 n2 (at p 3) (at p 4) (at p 5))) (dl (last-elem n0 n1 n2 (at p 6) (at p 7) (at p 8))))
+          (cond
+            ((> sl u64-max) (stop -7))
+            ((>= sl src-n) (stop -2))
+            ((> dl u64-max) (stop -7))
+            ((or (>= dl dst-n) (rows-overlap n0 n1 n2 (at p 7) (at p 8))) (stop -2))
+            (t (shape-ok (+ sl 1) 0 0 (+ dl 1) 0))))))))
+
+  ;; Element bytes and contract dtype codes of the operands of an MTL op in binding order, the output last: (bytes . dtypes).
+  ;; half selects FP16 products, and aux is the plan's id kind of EMBED or direction of CAST.
+  (def- operand-types ((op i64) (half bool) (aux int)) -> (pair any any)
+    (cond
+      ((fx<= op 1) (if half '((2 2 2) . #(7 7 7 0)) '((4 4 4) . #(0 0 0 0))))
+      ((fx<= op 3) '((4 1 4 4) . #(0 9 0 0)))
+      ((or (fx= op 5) (fx= op 8)) '((4 4 4 4) . #(0 0 0 0)))
+      ((or (fx= op 6) (fx= op 12)) '((4 4) . #(0 0 0 0)))
+      ((fx= op 10) (cond ((= aux 0) '((4 4 4) . #(0 3 0 0))) ((= aux 1) '((4 4 4) . #(0 2 0 0))) (t '((4 8 4) . #(0 4 0 0)))))
+      ((fx= op 11) (if (= aux 1) '((4 2) . #(0 7 0 0)) '((2 4) . #(7 0 0 0))))
+      (t '((4 4 4) . #(0 0 0 0)))))
+
+  ;; Repeats the shape and alias check of an MTL op against its actual buffers, given their handles and byte sizes in
+  ;; binding order. Returns 0 to run, 1 for no work, -6 for a wrong operand count or a missing buffer where only RMSNorm's
+  ;; weights may be absent, and -2 when the plan isn't the one these buffers allow.
+  (def mtl-check-buffers ((op i64) (half bool) (p any) (pl MtlPlan) (hs (list int)) (bytes (list int))) -> i64
+    (if (or (fx< op 0) (fx> op 12)) -2
+      (let* ((ty (operand-types op half (mtlplan-aux pl))) (es (car ty)))
+        (if (or (not (fx= (len hs) (len es))) (missing op hs 0)) -6
+          (let* ((ns (pad4 (counts bytes es) 0))
+                 (r (if (fx= op 12) (if (= (car hs) (nth 1 hs)) (stop -3) (mtl-copy-extents p (at ns 0) (at ns 1)))
+                      (mtl-plan op (pad4 hs 0) (cdr ty) ns p))))
+            (cond ((fx= (car r) 1) 1) ((and (fx= (car r) 0) (equal (cdr r) pl)) 0) (t -2)))))))
+
+  ;; True when a required buffer handle is 0.
+  (def- missing ((op i64) (hs (list int)) (i i64)) -> bool
+    (and (pairp hs) (or (and (= (car hs) 0) (not (and (fx= op 4) (fx= i 1)))) (missing op (cdr hs) (fx+ i 1)))))
+
+  ;; Whole elements in each buffer.
+  (def- counts ((bytes (list int)) (es (list any))) -> (list int)
+    (if (or (null bytes) (null es)) nil (cons (/ (car bytes) (car es)) (counts (cdr bytes) (cdr es)))))
+
+  ;; Vector of a list padded with zeros to four elements.
+  (def- pad4 ((xs (list int)) (i i64)) -> any (apply vec (pad-list xs i)))
+  (def- pad-list ((xs (list int)) (i i64)) -> (list int)
+    (cond ((pairp xs) (cons (car xs) (pad-list (cdr xs) (fx+ i 1)))) ((fx< i 4) (cons 0 (pad-list nil (fx+ i 1)))) (t nil)))
+
+  ;; One staged Vulkan job: the kernel, element counts and first elements of its inputs, and the op parameters.
+  (struct VkJob (kernel i64) (counts any) (offs any) (params any))
+
+  ;; Vulkan job of a planned MTL op. p holds the extents (all nine copy values for MTL_COPY), f0 and f1 the flags and
+  ;; bits the binary32 pattern of the float argument. The RoPE cache is staged from its first used position.
+  (def mtl-vk-job ((op i64) (p any) (f0 bool) (f1 bool) (bits i64) (pl MtlPlan)) -> VkJob
+    (let* ((x (at p 0)) (y (at p 1)) (z (at p 2)) (b0 (if f0 1 0)) (aux (mtlplan-aux pl))
+           (n (vec (mtlplan-na pl) (mtlplan-nb pl) (mtlplan-nc pl))) (o #(0 0 0)))
+      (cond
+        ((fx= op 0) (make-vkjob 5 n o (vec x y z b0 (if f1 1 0) 0 0 0 0)))
+        ((fx= op 1) (make-vkjob 6 n o (vec x y b0 0 0 0 0 0 0)))
+        ((fx= op 2) (make-vkjob 7 n o (vec x y 0 0 0 0 0 0 0)))
+        ((fx= op 3) (make-vkjob 9 n o (vec x y z 0 0 0 0 0 0)))
+        ((fx= op 4) (make-vkjob 2 n o (vec x y bits 0 0 0 0 0 0)))
+        ((fx= op 5) (make-vkjob 4 n (vec 0 aux aux) (vec x y z b0 0 0 0 0 0)))
+        ((fx= op 6) (make-vkjob 3 n o (vec x y 0 0 0 0 0 0 0)))
+        ((fx= op 7) (make-vkjob 1 n o (vec x 0 0 0 0 0 0 0 0)))
+        ((fx= op 8) (make-vkjob 10 n o (vec x y z (at p 3) (at p 4) (at p 5) (at p 6) bits b0)))
+        ((fx= op 9) (make-vkjob 0 n o (vec x 0 0 0 0 0 0 0 0)))
+        ((fx= op 10) (make-vkjob 8 n o (vec x y z aux 0 0 0 0 0)))
+        ((fx= op 11) (make-vkjob (if (= aux 1) 11 12) n o (vec x 0 0 0 0 0 0 0 0)))
+        (t (make-vkjob 13 n o p)))))
+
+  ;; ---- Metal encoder planner ----
+
+  ;; Names of the MSL kernels by index. The last two need simdgroup_matrix support.
+  (def mtl-kernel-names () -> any
+    #("alien_gemm_f32" "alien_gemm_f16" "alien_gemv_f32" "alien_gemv_f16" "alien_q8_0_gemv" "alien_q4_g32_gemv"
+      "alien_rmsnorm_f32" "alien_rope_f32" "alien_softmax_f32" "alien_causal_sdpa_f32" "alien_swiglu_f32"
+      "alien_add_f32" "alien_embed_f32" "alien_cast_f32_to_f16" "alien_cast_f16_to_f32" "alien_copy_strided_f32"
+      "alien_gemm_f32_sg" "alien_gemm_f16_sg"))
+
+  ;; One compute encoding: kernel index, constant parameter bytes, threadgroup grid and threads per threadgroup.
+  (struct MtlEnc (kernel i64) (params str) (grid any) (tg any))
+
+  ;; Encoding (0 . MtlEnc) with u32 parameters.
+  (def- enc ((k i64) (ps (list any)) (gx int) (gy int) (tx i64) (ty i64)) -> (pair i64 any)
+    (cons 0 (make-mtlenc k (bytes-concat (u32s ps)) (vec gx gy 1) (vec tx ty 1))))
+
+  ;; Little-endian u32 strings of a list.
+  (def- u32s ((xs (list any))) -> (list str) (if (null xs) nil (cons (bytes-u32 (car xs)) (u32s (cdr xs)))))
+
+  ;; Simdgroups per attention query row (1, 2 or 4): prefill-sized work keeps one, and decode-sized work spreads each
+  ;; row so that about 160 threadgroups stay busy.
+  (def mtl-sdpa-split ((rows int) (heads int)) -> i64
+    (cond ((>= (* (ceil-div rows 4) heads) 160) 1) ((>= (* (ceil-div rows 2) heads) 160) 2) (t 4)))
+
+  ;; Metal buffer size of a request: 16 bytes at least, a power of two up to 4 KiB, then whole pages.
+  (def mtl-round-alloc ((n int)) -> int
+    (cond ((<= n 16) 16) ((<= n 4096) (pow2-from 32 n)) (t (* 4096 (ceil-div n 4096)))))
+
+  ;; Smallest power of two at or above n, starting at b.
+  (def- pow2-from ((b int) (n int)) -> int (if (>= b n) b (pow2-from (* b 2) n)))
+
+  ;; Plans the Metal encoding of a planned MTL op. half selects the FP16 kernels, sg the simdgroup GEMM and split a
+  ;; forced attention split (0 = automatic). Returns (0 . MtlEnc), (1 . nil) for no work, (2 . bytes) when the output is
+  ;; an empty sum and must be zeroed, or (-7 . nil) when a loop extent does not fit.
+  (def mtl-encode ((op i64) (half bool) (p any) (f0 bool) (f1 bool) (bits i64) (pl MtlPlan) (sg bool) (split i64))
+    -> (pair i64 any)
+    (let* ((x (at p 0)) (y (at p 1)) (z (at p 2)) (b0 (if f0 1 0)) (es (if half 2 4)) (h (if half 1 0)) (no (mtlplan-no pl)))
+      (cond
+        ((= no 0) (stop 1))
+        ((fx= op 0)
+         (cond
+           ((= z 0) (cons 2 (* no es)))
+           ((and sg (>= x 16) (>= y 16) (>= z 16))
+            (enc (fx+ 16 h) (list x y z b0 (if f1 1 0)) (ceil-div y 64) (ceil-div x 64) 128 1))
+           (t (enc h (list x y z b0 (if f1 1 0)) (ceil-div y 16) (ceil-div x 16) 16 16))))
+        ((fx<= op 3)
+         (cond
+           ((= y 0) (cons 2 (* no es)))
+           ((fx= op 1) (enc (fx+ 2 h) (list x y b0 0) (ceil-div x 4) 1 128 1))
+           (t (enc (fx+ op 2) (list x y 1 (if (fx= op 3) z 0)) (ceil-div x 8) 1 128 1))))
+        ((fx= op 4) (enc 6 (list x y bits (if (= (mtlplan-aux pl) 0) 0 1)) x 1 256 1))
+        ((fx= op 5)
+         (let ((pairs (* x (/ z 2))))
+           (if (> pairs (mtl-max-dim)) (stop -7) (enc 7 (list x y z b0 (at p 3)) (ceil-div pairs 256) 1 256 1))))
+        ((fx= op 6) (enc 8 (list x y) x 1 256 1))
+        ((or (fx= op 7) (fx= op 9)) (enc (if (fx= op 7) 10 11) (list x) (ceil-div x 256) 1 256 1))
+        ((fx= op 8)
+         (let* ((sq (at p 3)) (sk (at p 4)) (rows (* (/ y z) sq)) (heads (* x z))
+                (sp (if (fx= split 0) (mtl-sdpa-split rows heads) split)))
+           (cond
+             ((> rows (mtl-max-dim)) (stop -7))
+             ((= sk 0) (cons 2 (* no 4)))
+             (t (enc 9 (list x y z sq sk (at p 6) bits b0 (at p 5) sp) (ceil-div rows (fx/ 4 sp)) heads 128 1)))))
+        ((fx= op 10) (enc 12 (list x y z (mtlplan-aux pl)) (ceil-div (* x y) 256) 1 256 1))
+        ((fx= op 11) (enc (if (= (mtlplan-aux pl) 1) 13 14) (list x) (ceil-div x 256) 1 256 1))
+        ((fx= op 12)
+         (cons 0 (make-mtlenc 15 (bytes-concat (append (u32s (list x y z 0)) (u64s p 3 9)))
+                              (vec (ceil-div z 32) (ceil-div y 4) x) #(32 4 1))))
+        (t (stop -2)))))
+
+  ;; Little-endian u64 strings of p[i .. n).
+  (def- u64s ((p any) (i i64) (n i64)) -> (list str)
+    (if (fx>= i n) nil (cons (bytes-u64 (at p i)) (u64s p (fx+ i 1) n))))
+
+  ;; ---- Tokens ----
+
+  ;; Narrows an exact integer that earlier checks bound to the fixnum range.
+  (def to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) (error "integer out of range")))
+
+  ;; Parses an unsigned 64-bit decimal, or nil.
+  (def parse-u64 ((tok str)) -> (? int)
+    (let ((v (s/parse-uint tok))) (if (or (null v) (> v 18446744073709551615)) nil v)))
+
+  ;; (backend . ordinal) of a --device value such as "cpu", "metal" or "vulkan:0", or nil for anything else, which
+  ;; includes a plain CUDA ordinal.
+  (def parse-device-name ((v str)) -> (? (pair str int))
+    (let* ((parts (s/split-char v 58)) (name (car parts)) (ord (if (null (cdr parts)) nil (car (cdr parts)))))
+      (cond
+        ((not (member name '("cpu" "auto" "cuda" "metal" "vulkan"))) nil)
+        ((null (cdr parts)) (cons name 0))
+        ((or (member name '("cpu" "auto")) (not (null (cdr (cdr parts))))) nil)
+        (t (let ((n (parse-u64 ord))) (if (or (null n) (> n 2147483647)) nil (cons name n)))))))
+
+  ;; Device name with blanks, "=", controls and non-ASCII bytes as "_", so that it stays one INFO token.
+  (def sanitize-device-name ((name str)) -> str (strbuf-to-str (sanitize-from name 0 (strbuf-new (fx+ (len name) 16)))))
+
+  ;; The same from byte i.
+  (def- sanitize-from ((name str) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len name)) sb
+      (let ((c (byte name i)))
+        (sanitize-from name (fx+ i 1) (strbuf-push-byte! sb (if (or (fx<= c 32) (fx> c 126) (fx= c 61)) 95 c)))))))

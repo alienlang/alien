@@ -1,0 +1,1136 @@
+;;; ext/ml/rt_aln/submods/submods_vk_drv.aln -- Vulkan 1.1 and Metal compute drivers of the Alien-ML runtime.
+;;;
+;;; Both drivers resolve their system library at run time (dlopen and dlsym, or the Objective-C runtime) and call it
+;;; through call-c-fn, so nothing links against a vendor SDK. Every decision comes from submods_vk_core.aln and every
+;;; shader from the Alien SPIR-V and MSL emitters. A context is single-threaded, all ops are synchronous, and buffer
+;;; handles are generation-tagged, so a stale or forged handle fails cleanly.
+
+(module submods_vk_drv
+  (export DrvErr make-drverr drverr-status drverr-msg embed-ids-ok-p
+          VkCtx vkctx-name vkctx-loader vk-open vk-open-proc vk-close vk-alloc vk-free vk-upload vk-download
+          vk-run-op vk-run-job vk-active-handles
+          VkInfo vkinfo-name vkinfo-loader vkinfo-api vkinfo-vendor vkinfo-device vkinfo-type vkinfo-max-range
+          vkinfo-available vkinfo-active vkinfo-live vkinfo-dispatches vk-info
+          Objc make-objc MtlCtx mtlctx-name mtl-open mtl-open-objc mtl-close mtl-alloc mtl-free mtl-contents mtl-sync
+          mtl-run-op mtl-set-simdgroup mtl-simdgroup-active mtl-set-split mtl-pool-trim
+          MtlInfo mtlinfo-max-buffer mtlinfo-unified mtlinfo-sg-available mtlinfo-sg-enabled mtlinfo-active
+          mtlinfo-live mtlinfo-pool-bytes mtlinfo-pool-hits mtlinfo-pool-misses mtlinfo-dispatches mtl-info)
+  (import submods_vk_core :as c)
+  (import emit_vulkan_spirv :only (emit-spv-kernel))
+  (import emit_metal_msl :as msl)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+
+  ;; ---- Shared helpers ----
+
+  ;; Driver failure: a status code of vk-status-name and its text.
+  (struct DrvErr (status i64) (msg str))
+
+  ;; Reads the 64-bit word at byte offset o of block b.
+  (def- rd ((b int) (o i64)) -> int !ffi (ffi-read-u64 b o))
+
+  ;; Reads a word known to be a small integer.
+  (def- rdi ((b int) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+
+  ;; Writes the 64-bit word at byte offset o of block b.
+  (def- wr ((b int) (o i64) (v int)) -> bool !ffi (progn (ffi-write-u64 b o v) t))
+
+  ;; Adds d to the word at byte offset o.
+  (def- add-to ((b int) (o i64) (d int)) -> bool !ffi (wr b o (+ (rd b o) d)))
+
+  ;; Copies the bytes of s to block b at offset o and returns their address.
+  (def- wr-bytes ((b int) (o i64) (s str)) -> int !ffi
+    (let ((p (ffi-ptr-add b o))) (progn (ffi-write-bytes p (len s) s) p)))
+
+  ;; Copies s with a NUL terminator and returns its address.
+  (def- wr-cstr ((b int) (o i64) (s str)) -> int !ffi (wr-bytes b o (cat s (bytes-byte 0))))
+
+  ;; Bytes of s up to its first NUL.
+  (def- until-nul ((s str)) -> str
+    (let ((i (string-find s (bytes-byte 0) 0))) (if (fx< i 0) s (sub s 0 i))))
+
+  ;; Generation-tagged handle of slot idx: the generation in bits 12..59 is never zero, so neither is the handle.
+  (def- tag-handle ((gen int) (idx i64)) -> int (+ (* gen 4096) idx))
+
+  ;; Generation that follows gen.
+  (def- next-gen ((gen int)) -> int (if (>= gen 281474976710655) 1 (+ gen 1)))
+
+  ;; True when the n little-endian token ids at p are all in [0, v). Kind 0 is u32, 1 i32 and 2 i64.
+  (def embed-ids-ok-p ((p int) (n i64) (v i64) (kind i64)) -> bool !ffi
+    (cond ((fx<= n 0) (fx= n 0)) ((= p 0) nil) (t (ids-ok-from p 0 n v kind))))
+
+  ;; The same from id i.
+  (def- ids-ok-from ((p int) (i i64) (n i64) (v i64) (kind i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= kind 2) (let ((x (ffi-read-i64 p (fx* i 8)))) (and (>= x 0) (< x v) (ids-ok-from p (fx+ i 1) n v kind))))
+      (t (let ((x (ffi-read-u32 p (fx* i 4))))
+           (and (fx< x v) (or (fx= kind 0) (fx< x 2147483648)) (ids-ok-from p (fx+ i 1) n v kind))))))
+
+  ;; ---- Vulkan context ----
+  ;;
+  ;; Context block: 64-bit words up to 256, then three handles per kernel, driver scratch at 1024, the slot table and
+  ;; the stack of free slots. A slot is 64 bytes: buffer, memory, logical bytes, allocated bytes, generation, mapped
+  ;; address and flags (1 in use, 2 retired). Slot 4096 is the dummy bound for absent weights.
+
+  ;; Context block, resolved entry points by name, loader path and device name.
+  (struct VkCtx (blk int) (fns (map str int)) (loader str) (name str))
+
+  ;; Byte offsets of the context words.
+  (def- o-dl () -> i64 0)
+  (def- o-instance () -> i64 8)
+  (def- o-phys () -> i64 16)
+  (def- o-device () -> i64 24)
+  (def- o-queue () -> i64 32)
+  (def- o-cmd-pool () -> i64 40)
+  (def- o-cmd () -> i64 48)
+  (def- o-fence () -> i64 56)
+  (def- o-desc-pool () -> i64 64)
+  (def- o-family () -> i64 72)
+  (def- o-mem-type () -> i64 80)
+  (def- o-max-allocs () -> i64 88)
+  (def- o-cap0 () -> i64 96)
+  (def- o-cap1 () -> i64 104)
+  (def- o-max-range () -> i64 112)
+  (def- o-active () -> i64 120)
+  (def- o-live () -> i64 128)
+  (def- o-dispatches () -> i64 136)
+  (def- o-lost () -> i64 144)
+  (def- o-wait-failed () -> i64 152)
+  (def- o-free-n () -> i64 160)
+  (def- o-high () -> i64 168)
+  (def- o-api () -> i64 176)
+  (def- o-vendor () -> i64 184)
+  (def- o-devid () -> i64 192)
+  (def- o-type () -> i64 200)
+  (def- o-kernels () -> i64 256)
+  (def- o-scratch () -> i64 1024)
+  (def- o-slots () -> i64 8192)
+
+  ;; Offset of the free stack and size of the whole block.
+  (def- o-free () -> i64 270400)
+  (def- blk-bytes () -> i64 286784)
+
+  ;; Byte offset of slot i.
+  (def- slot-off ((i i64)) -> i64 (fx+ (o-slots) (fx* 64 i)))
+
+  ;; Index of the dummy slot.
+  (def- dummy-slot () -> i64 4096)
+
+  ;; Outcome of an init step: the context so far and its failure, or nil.
+  (type Step (pair VkCtx (? DrvErr)))
+
+  ;; Successful step.
+  (def- step-ok ((x VkCtx)) -> Step (cons x nil))
+
+  ;; Failed step with the VkResult of the call that failed.
+  (def- step-err ((x VkCtx) (st i64) (msg str) (vr i64)) -> Step (cons x (make-drverr st (c/vk-err-text msg vr))))
+
+  ;; Context word o.
+  (def- cw ((x VkCtx) (o i64)) -> int !ffi (rd (vkctx-blk x) o))
+
+  ;; Entry point by name.
+  (def- fp ((x VkCtx) (name str)) -> int
+    (let ((p (get (vkctx-fns x) name))) (if (null p) (error (cat "Vulkan entry point not loaded: " name)) p)))
+
+  ;; Packs a struct into the scratch area at offset o and returns its address.
+  (def- put-struct ((x VkCtx) (o i64) (name str) (vals (list any))) -> int !ffi
+    (wr-bytes (vkctx-blk x) (fx+ (o-scratch) o) (c/vk-pack name vals)))
+
+  ;; Address of context word o, for calls that store a result there.
+  (def- cw-addr ((x VkCtx) (o i64)) -> int !ffi (ffi-ptr-add (vkctx-blk x) o))
+
+  ;; Calls a vkCreate or vkAllocate function (parent, info, allocator, out) and clears *out when it fails.
+  (def- vk-create ((x VkCtx) (name str) (parent int) (info int) (out int)) -> i64 !ffi
+    (let ((vr (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (fp x name) parent info 0 out)))
+      (progn (if (fx= vr 0) nil (ffi-write-u64 out 0 0)) vr)))
+
+  ;; Creates a device object into context word o; a failure ends the step with status st.
+  (def- create-into ((x VkCtx) (name str) (info int) (o i64) (st i64)) -> Step !ffi
+    (let ((vr (vk-create x name (cw x (o-device)) info (cw-addr x o))))
+      (if (fx= vr 0) (step-ok x) (step-err x st (cat name " failed") vr))))
+
+  ;; Destroys the device object in block word o, if any.
+  (def- destroy-at ((x VkCtx) (name str) (o i64)) -> bool !ffi
+    (let ((h (cw x o)) (p (get (vkctx-fns x) name)))
+      (if (or (= h 0) (null p)) nil
+        (progn (call-c-fn (c-fn (c-ptr u64 c-ptr) -> void) p (cw x (o-device)) h 0) (wr (vkctx-blk x) o 0)))))
+
+  ;; Resolves names through getter (vkGetInstanceProcAddr or vkGetDeviceProcAddr) into the entry point map.
+  (def- load-fns ((x VkCtx) (getter int) (parent int) (names (list str)) (what str)) -> Step !ffi
+    (if (null names) (step-ok x)
+      (let ((p (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) getter parent (car names))))
+        (if (= p 0) (step-err x -1 (cat "missing " what " entry point " (car names)) 0)
+          (load-fns (make-vkctx (vkctx-blk x) (put (vkctx-fns x) (car names) p) (vkctx-loader x) (vkctx-name x))
+                    getter parent (cdr names) what)))))
+
+  ;; Instance-level entry points.
+  (def- instance-fns () -> (list str)
+    '("vkDestroyInstance" "vkEnumeratePhysicalDevices" "vkGetPhysicalDeviceProperties"
+      "vkGetPhysicalDeviceQueueFamilyProperties" "vkGetPhysicalDeviceMemoryProperties"
+      "vkEnumerateDeviceExtensionProperties" "vkCreateDevice" "vkGetDeviceProcAddr"))
+
+  ;; Device-level entry points. The two that teardown needs come first, so a driver that lacks a later one still has
+  ;; its device destroyed.
+  (def- device-fns () -> (list str)
+    '("vkDestroyDevice" "vkDeviceWaitIdle" "vkGetDeviceQueue" "vkCreateBuffer" "vkDestroyBuffer"
+      "vkGetBufferMemoryRequirements" "vkAllocateMemory" "vkFreeMemory" "vkBindBufferMemory" "vkMapMemory" "vkUnmapMemory"
+      "vkCreateShaderModule" "vkDestroyShaderModule" "vkCreateDescriptorSetLayout" "vkDestroyDescriptorSetLayout"
+      "vkCreatePipelineLayout" "vkDestroyPipelineLayout" "vkCreateComputePipelines" "vkDestroyPipeline"
+      "vkCreateDescriptorPool" "vkDestroyDescriptorPool" "vkResetDescriptorPool" "vkAllocateDescriptorSets"
+      "vkUpdateDescriptorSets" "vkCreateCommandPool" "vkDestroyCommandPool" "vkAllocateCommandBuffers"
+      "vkBeginCommandBuffer" "vkEndCommandBuffer" "vkResetCommandBuffer" "vkCmdBindPipeline" "vkCmdBindDescriptorSets"
+      "vkCmdPushConstants" "vkCmdDispatch" "vkCmdPipelineBarrier" "vkQueueSubmit" "vkCreateFence" "vkDestroyFence"
+      "vkWaitForFences" "vkResetFences"))
+
+  ;; ---- Vulkan init ----
+
+  ;; First loader that opens among names, as (handle . name), or (0 . "").
+  (def- open-first ((names (list str))) -> (pair int str) !ffi
+    (if (null names) (cons 0 "")
+      (let ((h (c-dlopen (car names) 2))) (if (= h 0) (open-first (cdr names)) (cons h (car names))))))
+
+  ;; Opens the Vulkan backend through the loader at path ("" probes the usual names). Returns (ok . VkCtx) or
+  ;; (err . DrvErr) with everything released.
+  (def vk-open ((path str)) -> (pair sym any) !ffi
+    (let* ((names (if (equal path "") '("libvulkan.so.1" "libvulkan.so" "libvulkan.1.dylib" "libMoltenVK.dylib") (list path)))
+           (r (open-first names)) (h (car r)))
+      (if (= h 0)
+        (cons 'err (make-drverr -1 (cat "Vulkan loader not found (" (string-join names " / ") ")")))
+        (let ((gipa (c-dlsym h "vkGetInstanceProcAddr")))
+          (if (= gipa 0)
+            (progn (c-dlclose h) (cons 'err (make-drverr -1 "vkGetInstanceProcAddr missing from Vulkan loader")))
+            (vk-open-from gipa (cdr r) h))))))
+
+  ;; Opens the Vulkan backend through a vkGetInstanceProcAddr the host already has.
+  (def vk-open-proc ((gipa int) (loader str)) -> (pair sym any) !ffi (vk-open-from gipa loader 0))
+
+  ;; Runs the init steps in order and tears everything down at the first failure.
+  (def- vk-open-from ((gipa int) (loader str) (dl int)) -> (pair sym any) !ffi
+    (let* ((b (ffi-alloc-buf (blk-bytes))) (x0 (make-vkctx b (map "vkGetInstanceProcAddr" gipa) loader ""))
+           (_d (wr b (o-dl) dl)) (r (init-steps x0 0)) (e (cdr r)))
+      (if (null e) (cons 'ok (car r)) (progn (vk-close (car r)) (cons 'err e)))))
+
+  ;; Init step i and the ones after it.
+  (def- init-steps ((x VkCtx) (i i64)) -> Step !ffi
+    (let ((r (cond ((fx= i 0) (init-loader x)) ((fx= i 1) (init-instance x)) ((fx= i 2) (init-physical x))
+                   ((fx= i 3) (init-device x)) ((fx= i 4) (init-queue x)) ((fx= i 5) (init-kernels x 0 (c/spv-op-table)))
+                   (t (init-dummy x)))))
+      (if (or (not (null (cdr r))) (fx= i 6)) r (init-steps (car r) (fx+ i 1)))))
+
+  ;; Resolves the loader-level functions and requires Vulkan 1.1.
+  (def- init-loader ((x VkCtx)) -> Step !ffi
+    (let* ((r (load-fns x (fp x "vkGetInstanceProcAddr") 0 '("vkCreateInstance" "vkEnumerateInstanceVersion") "loader"))
+           (y (car r)))
+      (if (not (null (cdr r))) (step-err y -1 "Vulkan 1.1 loader required" 0)
+        (let* ((p (cw-addr y (o-scratch)))
+               (vr (call-c-fn (c-fn (c-ptr) -> i32) (fp y "vkEnumerateInstanceVersion") p)))
+          (if (and (fx= vr 0) (fx>= (ffi-read-u32 p 0) 4198400)) (step-ok y)
+            (step-err y -1 "Vulkan 1.1 loader required" 0))))))
+
+  ;; True when the instance (phys = 0) or device offers an extension. The portability ones are needed on MoltenVK.
+  (def- has-ext ((x VkCtx) (phys int) (name str)) -> bool !ffi
+    (let* ((sz 133120) (buf (ffi-alloc-buf sz)) (n (cw-addr x (o-scratch))) (_n (ffi-write-i32 n 0 512))
+           (q (if (= phys 0)
+                (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (fp x "vkGetInstanceProcAddr") 0 "vkEnumerateInstanceExtensionProperties")
+                (fp x "vkEnumerateDeviceExtensionProperties")))
+           (vr (cond ((= q 0) -4)
+                     ((= phys 0) (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) q 0 n buf))
+                     (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) q phys 0 n buf))))
+           (cnt (ffi-read-u32 n 0))
+           (found (and (or (fx= vr 0) (fx= vr 5)) (c/vk-has-ext (ffi-read-str buf sz) (if (fx> cnt 512) 512 cnt) name))))
+      (progn (ffi-free-buf buf sz) found)))
+
+  ;; Creates the instance and resolves its functions.
+  (def- init-instance ((x VkCtx)) -> Step !ffi
+    (let* ((ext "VK_KHR_portability_enumeration") (port (has-ext x 0 ext)) (b (vkctx-blk x)) (o (o-scratch))
+           (nm (wr-cstr b (fx+ o 512) "alien-ml")) (en (wr-cstr b (fx+ o 544) "alien-ml-vulkan"))
+           (exts (fx+ o 640)) (_e (wr b exts (wr-cstr b (fx+ o 576) ext)))
+           (app (put-struct x 0 "VkApplicationInfo" (list "pApplicationName" nm "pEngineName" en "apiVersion" 4198400)))
+           (ci (put-struct x 128 "VkInstanceCreateInfo"
+                 (list "pApplicationInfo" app "flags" (if port 1 0) "enabledExtensionCount" (if port 1 0)
+                       "ppEnabledExtensionNames" (if port (cw-addr x exts) 0))))
+           (vr (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (fp x "vkCreateInstance") ci 0 (cw-addr x (o-instance)))))
+      (if (not (fx= vr 0))
+        (progn (wr b (o-instance) 0) (step-err x -1 "vkCreateInstance failed" vr))
+        (load-fns x (fp x "vkGetInstanceProcAddr") (cw x (o-instance)) (instance-fns) "instance"))))
+
+  ;; Selects the highest ranked physical device.
+  (def- init-physical ((x VkCtx)) -> Step !ffi
+    (let* ((n (cw-addr x (o-scratch))) (pds (cw-addr x (fx+ (o-scratch) 16))) (_n (ffi-write-i32 n 0 16))
+           (vr (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (fp x "vkEnumeratePhysicalDevices") (cw x (o-instance)) n pds))
+           (cnt (ffi-read-u32 n 0)))
+      (if (or (not (or (fx= vr 0) (fx= vr 5))) (fx= cnt 0)) (step-err x -1 "no Vulkan physical device" vr)
+        (let ((best (best-device x pds 0 (if (fx> cnt 16) 16 cnt) nil)))
+          (if (null best)
+            (step-err x -1 "no Vulkan 1.1 device with a compute queue and host-coherent memory" 0)
+            (keep-device x best))))))
+
+  ;; Best #(rank handle family memory-type properties) among devices i .. n-1 and the candidate so far. The first of
+  ;; equally ranked devices wins.
+  (def- best-device ((x VkCtx) (pds int) (i i64) (n i64) (best any)) -> any !ffi
+    (if (fx>= i n) best
+      (let ((d (probe-device x (rd pds (fx* i 8)))))
+        (best-device x pds (fx+ i 1) n
+                     (if (and (fx> (at d 0) 0) (or (null best) (fx> (at d 0) (at best 0)))) d best)))))
+
+  ;; Queries one physical device.
+  (def- probe-device ((x VkCtx) (pd int)) -> any !ffi
+    (let* ((n (cw-addr x (fx+ (o-scratch) 256))) (buf (cw-addr x (fx+ (o-scratch) 512)))
+           (props-n (c/vk-size "VkPhysicalDeviceProperties"))
+           (_p (call-c-fn (c-fn (c-ptr c-ptr) -> void) (fp x "vkGetPhysicalDeviceProperties") pd buf))
+           (props (ffi-read-str buf props-n))
+           (qf (fp x "vkGetPhysicalDeviceQueueFamilyProperties")) (_z (ffi-write-i32 n 0 0))
+           (_q0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) qf pd n 0))
+           (_q1 (if (fx> (ffi-read-u32 n 0) 64) (ffi-write-i32 n 0 64) nil))
+           (_q2 (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) qf pd n buf))
+           (nq (ffi-read-u32 n 0)) (nq1 (if (fx> nq 64) 64 nq))
+           (fam (c/vk-compute-family (ffi-read-str buf (fx* 64 24)) nq1))
+           (_m (call-c-fn (c-fn (c-ptr c-ptr) -> void) (fp x "vkGetPhysicalDeviceMemoryProperties") pd buf))
+           (mem (c/vk-pick-memory (ffi-read-str buf (c/vk-size "VkPhysicalDeviceMemoryProperties")))))
+      (vec (c/vk-dev-score (bytes-u32-at props 0) (bytes-u32-at props 16) fam mem) pd fam mem props)))
+
+  ;; Stores the selected device with its limits and rejects one below the kernels' minimum.
+  (def- keep-device ((x VkCtx) (d any)) -> Step !ffi
+    (let* ((b (vkctx-blk x)) (props (at d 4)) (lo (c/vk-off "VkPhysicalDeviceProperties" "limits"))
+           (lim (sub props lo (len props))) (caps (c/vk-check-limits lim))
+           (y (make-vkctx b (vkctx-fns x) (vkctx-loader x) (until-nul (sub props 20 275)))))
+      (wr b (o-phys) (at d 1)) (wr b (o-family) (at d 2)) (wr b (o-mem-type) (at d 3))
+      (wr b (o-api) (bytes-u32-at props 0)) (wr b (o-vendor) (bytes-u32-at props 8))
+      (wr b (o-devid) (bytes-u32-at props 12)) (wr b (o-type) (bytes-u32-at props 16))
+      (wr b (o-max-range) (bytes-u32-at lim (c/vk-off "VkPhysicalDeviceLimits" "maxStorageBufferRange")))
+      (if (null caps)
+        (step-err y -1 "Vulkan device compute limits below the 256-invocation / 2 KiB shared minimum" 0)
+        (progn (wr b (o-max-allocs) (at caps 0)) (wr b (o-cap0) (at caps 1)) (wr b (o-cap1) (at caps 2)) (step-ok y)))))
+
+  ;; Creates the logical device and resolves its functions.
+  (def- init-device ((x VkCtx)) -> Step !ffi
+    (let* ((ext "VK_KHR_portability_subset") (sub-p (has-ext x (cw x (o-phys)) ext)) (b (vkctx-blk x)) (o (o-scratch))
+           (_f (ffi-write-f32 b (fx+ o 512) 1.0)) (_e (wr b (fx+ o 640) (wr-cstr b (fx+ o 576) ext)))
+           (qi (put-struct x 0 "VkDeviceQueueCreateInfo"
+                 (list "queueFamilyIndex" (cw x (o-family)) "queueCount" 1 "pQueuePriorities" (cw-addr x (fx+ o 512)))))
+           (di (put-struct x 128 "VkDeviceCreateInfo"
+                 (list "queueCreateInfoCount" 1 "pQueueCreateInfos" qi "enabledExtensionCount" (if sub-p 1 0)
+                       "ppEnabledExtensionNames" (if sub-p (cw-addr x (fx+ o 640)) 0))))
+           (vr (vk-create x "vkCreateDevice" (cw x (o-phys)) di (cw-addr x (o-device)))))
+      (if (not (fx= vr 0)) (step-err x -1 "vkCreateDevice failed" vr)
+        (load-fns x (fp x "vkGetDeviceProcAddr") (cw x (o-device)) (device-fns) "device"))))
+
+  ;; Fetches the queue and creates the command buffer, fence and descriptor pool every dispatch reuses.
+  (def- init-queue ((x VkCtx)) -> Step !ffi
+    (let ((dev (cw x (o-device))) (b (vkctx-blk x)))
+      (call-c-fn (c-fn (c-ptr u32 u32 c-ptr) -> void) (fp x "vkGetDeviceQueue") dev (rdi b (o-family)) 0 (cw-addr x (o-queue)))
+      (if (= (cw x (o-queue)) 0) (step-err x -1 "vkGetDeviceQueue returned no queue" 0)
+        (let ((r (create-into x "vkCreateCommandPool"
+                   (put-struct x 0 "VkCommandPoolCreateInfo" (list "flags" 2 "queueFamilyIndex" (cw x (o-family))))
+                   (o-cmd-pool) -3)))
+          (if (not (null (cdr r))) r
+            (let* ((ai (put-struct x 0 "VkCommandBufferAllocateInfo"
+                         (list "commandPool" (cw x (o-cmd-pool)) "commandBufferCount" 1)))
+                   (vr (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (fp x "vkAllocateCommandBuffers") dev ai (cw-addr x (o-cmd)))))
+              (if (not (fx= vr 0)) (progn (wr b (o-cmd) 0) (step-err x -3 "vkAllocateCommandBuffers failed" vr))
+                (let ((f (create-into x "vkCreateFence" (put-struct x 0 "VkFenceCreateInfo" nil) (o-fence) -3)))
+                  (if (not (null (cdr f))) f
+                    (let ((ps (put-struct x 128 "VkDescriptorPoolSize" (list "type" 7 "descriptorCount" 4))))
+                      (create-into x "vkCreateDescriptorPool"
+                        (put-struct x 0 "VkDescriptorPoolCreateInfo" (list "maxSets" 1 "poolSizeCount" 1 "pPoolSizes" ps))
+                        (o-desc-pool) -3)))))))))))
+
+  ;; Block offset of the layout, pipeline layout and pipeline of kernel k.
+  (def- kernel-off ((k i64)) -> i64 (fx+ (o-kernels) (fx* 24 k)))
+
+  ;; Builds kernels k and up.
+  (def- init-kernels ((x VkCtx) (k i64) (tab i64-vec)) -> Step !ffi
+    (if (fx>= k (c/vk-kernel-count)) (step-ok x)
+      (let ((r (init-kernel x k tab))) (if (null (cdr r)) (init-kernels x (fx+ k 1) tab) r))))
+
+  ;; Bytes of n storage buffer bindings visible to the compute stage.
+  (def- binding-bytes ((i i64) (n i64)) -> (list str)
+    (if (fx>= i n) nil
+      (cons (c/vk-pack "VkDescriptorSetLayoutBinding" (list "binding" i "descriptorType" 7 "descriptorCount" 1 "stageFlags" 32))
+            (binding-bytes (fx+ i 1) n))))
+
+  ;; Creates the layouts of kernel k, then its pipeline.
+  (def- init-kernel ((x VkCtx) (k i64) (tab i64-vec)) -> Step !ffi
+    (let* ((ki (c/vk-kernel k)) (ko (kernel-off k)) (nb (c/vkkernel-nbind ki))
+           (binds (wr-bytes (vkctx-blk x) (fx+ (o-scratch) 256) (bytes-concat (binding-bytes 0 nb))))
+           (r (create-into x "vkCreateDescriptorSetLayout"
+                (put-struct x 0 "VkDescriptorSetLayoutCreateInfo" (list "bindingCount" nb "pBindings" binds)) ko -4)))
+      (if (not (null (cdr r))) r
+        (let* ((pc (put-struct x 128 "VkPushConstantRange" (list "stageFlags" 32 "size" (fx* 4 (c/vkkernel-pc-words ki)))))
+               (r2 (create-into x "vkCreatePipelineLayout"
+                     (put-struct x 0 "VkPipelineLayoutCreateInfo"
+                       (list "setLayoutCount" 1 "pSetLayouts" (cw-addr x ko) "pushConstantRangeCount" 1
+                             "pPushConstantRanges" pc)) (fx+ ko 8) -4)))
+          (if (null (cdr r2)) (init-pipeline x k tab) r2)))))
+
+  ;; Emits, verifies and compiles the SPIR-V of kernel k. The shader module only lives while the pipeline is built.
+  (def- init-pipeline ((x VkCtx) (k i64) (tab i64-vec)) -> Step !ffi
+    (let* ((ws (emit-spv-kernel k)) (n (fx* 4 (length ws))) (bad (c/spv-verify (i64-vec-from-list ws) tab)))
+      (if (not (null bad)) (step-err x -4 bad 0)
+        (let* ((code (ffi-alloc-buf n)) (_w (wr-words code 0 ws)) (sm (fx+ (o-scratch) 512))
+               (r (create-into x "vkCreateShaderModule"
+                    (put-struct x 0 "VkShaderModuleCreateInfo" (list "codeSize" n "pCode" code)) sm -4)))
+          (ffi-free-buf code n)
+          (if (not (null (cdr r))) r
+            (let* ((stage (c/vk-pack "VkPipelineShaderStageCreateInfo"
+                            (list "stage" 32 "module" (cw x sm) "pName" (wr-cstr (vkctx-blk x) (fx+ (o-scratch) 528) "main"))))
+                   (ko (kernel-off k))
+                   (ci (put-struct x 0 "VkComputePipelineCreateInfo"
+                         (list "stage" stage "layout" (cw x (fx+ ko 8)) "basePipelineIndex" 4294967295)))
+                   (vr (call-c-fn (c-fn (c-ptr u64 u32 c-ptr c-ptr c-ptr) -> i32) (fp x "vkCreateComputePipelines")
+                                  (cw x (o-device)) 0 1 ci 0 (cw-addr x (fx+ ko 16)))))
+              (destroy-at x "vkDestroyShaderModule" sm)
+              (if (fx= vr 0) (step-ok x)
+                (progn (wr (vkctx-blk x) (fx+ ko 16) 0) (step-err x -4 "vkCreateComputePipelines failed" vr)))))))))
+
+  ;; Stores 32-bit words from byte offset o.
+  (def- wr-words ((p int) (o i64) (ws (list any))) -> bool !ffi
+    (if (null ws) t (progn (ffi-write-bytes (+ p o) 4 (bytes-u32 (car ws))) (wr-words p (fx+ o 4) (cdr ws)))))
+
+  ;; Allocates the zeroed dummy buffer.
+  (def- init-dummy ((x VkCtx)) -> Step !ffi
+    (let ((e (make-buffer x 16 (dummy-slot))))
+      (if (null e) (progn (ffi-memset (cw x (fx+ (slot-off (dummy-slot)) 40)) 0 16) (step-ok x)) (cons x e))))
+
+  ;; ---- Vulkan buffers ----
+
+  ;; Unmaps and frees the Vulkan objects of slot i.
+  (def- release-slot ((x VkCtx) (i i64)) -> bool !ffi
+    (let* ((o (slot-off i)) (b (vkctx-blk x)))
+      (if (= (rd b (fx+ o 40)) 0) nil
+        (call-c-fn (c-fn (c-ptr u64) -> void) (fp x "vkUnmapMemory") (cw x (o-device)) (rd b (fx+ o 8))))
+      (destroy-at x "vkDestroyBuffer" o)
+      (destroy-at x "vkFreeMemory" (fx+ o 8))
+      (wr b (fx+ o 16) 0) (wr b (fx+ o 24) 0) (wr b (fx+ o 40) 0) (wr b (fx+ o 48) 0)))
+
+  ;; Creates, binds and maps a host-coherent storage buffer in slot i; returns nil or the failure.
+  (def- make-buffer ((x VkCtx) (nbytes int) (i i64)) -> (? DrvErr) !ffi
+    (let ((sz (c/vk-buf-size nbytes (cw x (o-max-range)))) (dev (cw x (o-device))) (o (slot-off i)) (b (vkctx-blk x)))
+      (if (null sz) (make-drverr -3 "requested Vulkan buffer exceeds maxStorageBufferRange")
+        (let ((r (create-into x "vkCreateBuffer" (put-struct x 0 "VkBufferCreateInfo" (list "size" sz "usage" 32)) o -3)))
+          (if (not (null (cdr r))) (cdr r)
+            (let ((req (cw-addr x (fx+ (o-scratch) 256))) (mt (rdi b (o-mem-type))))
+              (call-c-fn (c-fn (c-ptr u64 c-ptr) -> void) (fp x "vkGetBufferMemoryRequirements") dev (rd b o) req)
+              (if (= (fxand (ffi-read-u32 req 16) (fxshl 1 mt)) 0)
+                (buffer-err x i "host-coherent memory type not allowed for storage buffers" 0)
+                (let ((m (create-into x "vkAllocateMemory"
+                           (put-struct x 0 "VkMemoryAllocateInfo" (list "allocationSize" (rd req 0) "memoryTypeIndex" mt))
+                           (fx+ o 8) -3)))
+                  (if (not (null (cdr m))) (progn (release-slot x i) (cdr m))
+                    (let ((vr (map-buffer x o)))
+                      (if (or (not (fx= vr 0)) (= (rd b (fx+ o 40)) 0))
+                        (progn (wr b (fx+ o 40) 0) (buffer-err x i "vkBindBufferMemory / vkMapMemory failed" vr))
+                        (progn (wr b (fx+ o 16) nbytes) (wr b (fx+ o 24) (rd req 0)) nil))))))))))))
+
+  ;; Binds and maps the memory of the slot at o; returns the VkResult.
+  (def- map-buffer ((x VkCtx) (o i64)) -> i64 !ffi
+    (let* ((dev (cw x (o-device))) (buf (cw x o)) (mem (cw x (fx+ o 8)))
+           (vr (call-c-fn (c-fn (c-ptr u64 u64 u64) -> i32) (fp x "vkBindBufferMemory") dev buf mem 0)))
+      (if (fx= vr 0)
+        (call-c-fn (c-fn (c-ptr u64 u64 u64 u32 c-ptr) -> i32) (fp x "vkMapMemory") dev mem 0 18446744073709551615 0
+                   (cw-addr x (fx+ o 40)))
+        vr)))
+
+  ;; Releases a half-built buffer and reports why.
+  (def- buffer-err ((x VkCtx) (i i64) (msg str) (vr i64)) -> DrvErr !ffi
+    (progn (release-slot x i) (make-drverr -3 (c/vk-err-text msg vr))))
+
+  ;; Failure without a message of its own.
+  (def- status-err ((st i64)) -> DrvErr (make-drverr st (c/vk-status-name st)))
+
+  ;; Allocates an uninitialized buffer: (ok . handle) or (err . DrvErr). Two driver allocations stay in reserve.
+  (def vk-alloc ((x VkCtx) (nbytes int)) -> (pair sym any) !ffi
+    (let* ((b (vkctx-blk x)) (nf (rdi b (o-free-n))) (hi (rdi b (o-high))) (lim (rd b (o-max-allocs))))
+      (cond
+        ((not (= (rd b (o-lost)) 0)) (cons 'err (status-err -5)))
+        ((and (not (= lim 0)) (> (rd b (o-active)) (- lim 2)))
+         (cons 'err (make-drverr -3 "maxMemoryAllocationCount reached")))
+        ((and (fx= nf 0) (fx>= hi 4096)) (cons 'err (make-drverr -3 "Vulkan handle table exhausted")))
+        (t (let* ((i (if (fx= nf 0) hi (ffi-read-u32 b (fx+ (o-free) (fx* 4 (fx- nf 1)))))) (e (make-buffer x nbytes i)))
+             (if (null e) (cons 'ok (commit-slot x i (fx= nf 0))) (cons 'err e)))))))
+
+  ;; Marks slot i in use under a new generation and returns its handle.
+  (def- commit-slot ((x VkCtx) (i i64) (fresh bool)) -> int !ffi
+    (let* ((b (vkctx-blk x)) (o (slot-off i)) (g (next-gen (rd b (fx+ o 32)))))
+      (if fresh (add-to b (o-high) 1) (add-to b (o-free-n) -1))
+      (wr b (fx+ o 32) g) (wr b (fx+ o 48) 1)
+      (add-to b (o-active) 1) (add-to b (o-live) (rd b (fx+ o 24)))
+      (tag-handle g i)))
+
+  ;; Slot index of a live handle, or nil.
+  (def- resolve ((b int) (h int)) -> (? i64) !ffi
+    (if (or (<= h 0) (>= h 1152921504606846976)) nil
+      (let* ((i (fxand (c/to-i64 h) 4095)) (o (slot-off i)))
+        (if (and (= (rd b (fx+ o 48)) 1) (= (rd b (fx+ o 32)) (/ h 4096))) i nil))))
+
+  ;; Frees a buffer. After a failed wait the GPU may still use it, so it is only retired until the context closes.
+  (def vk-free ((x VkCtx) (h int)) -> (? DrvErr) !ffi
+    (let* ((b (vkctx-blk x)) (i (resolve b h)))
+      (if (null i) (status-err -6)
+        (let ((o (slot-off i)))
+          (add-to b (o-active) -1)
+          (if (= (rd b (o-wait-failed)) 0)
+            (let ((nf (rdi b (o-free-n))))
+              (add-to b (o-live) (- 0 (rd b (fx+ o 24))))
+              (release-slot x i)
+              (ffi-write-i32 b (fx+ (o-free) (fx* 4 nf)) i)
+              (wr b (o-free-n) (fx+ nf 1)))
+            (wr b (fx+ o 48) 3))
+          nil))))
+
+  ;; Mapped address of n bytes of a buffer: (ok . address) or (err . DrvErr).
+  (def- mapped ((x VkCtx) (h int) (p int) (n int)) -> (pair sym any) !ffi
+    (let* ((b (vkctx-blk x)) (i (resolve b h)))
+      (cond
+        ((null i) (cons 'err (status-err -6)))
+        ((or (< n 0) (> n (rd b (fx+ (slot-off i) 16))) (and (> n 0) (= p 0))) (cons 'err (status-err -2)))
+        (t (cons 'ok (rd b (fx+ (slot-off i) 40)))))))
+
+  ;; Copies n bytes from host address src into a buffer.
+  (def vk-upload ((x VkCtx) (h int) (src int) (n int)) -> (? DrvErr) !ffi
+    (let ((r (mapped x h src n))) (if (eq (car r) 'ok) (progn (copy-bytes (cdr r) src n) nil) (cdr r))))
+
+  ;; Copies n bytes of a buffer to host address dst.
+  (def vk-download ((x VkCtx) (h int) (dst int) (n int)) -> (? DrvErr) !ffi
+    (let ((r (mapped x h dst n))) (if (eq (car r) 'ok) (progn (copy-bytes dst (cdr r) n) nil) (cdr r))))
+
+  ;; memcpy of any size, in pieces that ffi-memcpy accepts.
+  (def- copy-bytes ((dst int) (src int) (n int)) -> bool !ffi
+    (cond
+      ((<= n 0) t)
+      ((<= n 268435456) (progn (ffi-memcpy dst src n) t))
+      (t (ffi-memcpy dst src 268435456) (copy-bytes (+ dst 268435456) (+ src 268435456) (- n 268435456)))))
+
+  ;; Releases every object of a context, including one that failed during init.
+  (def vk-close ((x VkCtx)) -> bool !ffi
+    (let* ((b (vkctx-blk x)) (dev (rd b (o-device))) (inst (rd b (o-instance))) (fns (vkctx-fns x)) (dl (rd b (o-dl))))
+      (if (or (= dev 0) (null (get fns "vkDeviceWaitIdle"))) nil
+        (call-c-fn (c-fn (c-ptr) -> i32) (fp x "vkDeviceWaitIdle") dev))
+      (if (or (= dev 0) (null (get fns "vkFreeMemory"))) nil
+        (progn (release-from x 0 (rd b (o-high))) (release-slot x (dummy-slot))))
+      (if (= dev 0) nil
+        (progn
+          (close-kernels x 0)
+          (destroy-at x "vkDestroyDescriptorPool" (o-desc-pool))
+          (destroy-at x "vkDestroyFence" (o-fence))
+          (destroy-at x "vkDestroyCommandPool" (o-cmd-pool))
+          (if (null (get fns "vkDestroyDevice")) nil
+            (call-c-fn (c-fn (c-ptr c-ptr) -> void) (fp x "vkDestroyDevice") dev 0))))
+      (if (or (= inst 0) (null (get fns "vkDestroyInstance"))) nil
+        (call-c-fn (c-fn (c-ptr c-ptr) -> void) (fp x "vkDestroyInstance") inst 0))
+      (if (= dl 0) nil (c-dlclose dl))
+      (ffi-free-buf b (blk-bytes))
+      t))
+
+  ;; Releases the live and retired slots in [i, n).
+  (def- release-from ((x VkCtx) (i i64) (n int)) -> bool !ffi
+    (if (>= i n) t
+      (progn (if (= (cw x (fx+ (slot-off i) 48)) 0) nil (release-slot x i)) (release-from x (fx+ i 1) n))))
+
+  ;; Destroys the pipelines and layouts of kernels k and up.
+  (def- close-kernels ((x VkCtx) (k i64)) -> bool !ffi
+    (if (fx>= k (c/vk-kernel-count)) t
+      (let ((o (kernel-off k)))
+        (destroy-at x "vkDestroyPipeline" (fx+ o 16))
+        (destroy-at x "vkDestroyPipelineLayout" (fx+ o 8))
+        (destroy-at x "vkDestroyDescriptorSetLayout" o)
+        (close-kernels x (fx+ k 1)))))
+
+  ;; ---- Vulkan dispatch ----
+
+  ;; Runs kernel k on buffer handles hs (0 only for the absent RMSNorm weights) with nine parameters ps. Returns nil
+  ;; when the op completed or had no work, else the failure.
+  (def vk-run-op ((x VkCtx) (k i64) (hs (list int)) (ps any)) -> (? DrvErr) !ffi
+    (let ((slots (resolve-all (vkctx-blk x) k hs 0)))
+      (if (null slots) (status-err -6)
+        (let* ((b (vkctx-blk x)) (r (c/vk-plan k (apply vec hs) (slot-words b slots 16) (slot-words b slots 24) ps
+                                               (rdi b (o-cap0)) (rdi b (o-cap1))))
+               (rc (car r)))
+          (cond
+            ((fx= rc 1) nil)
+            ((not (fx= rc 0)) (status-err rc))
+            ((and (fx= k 8) (not (embed-ids-ok-p (rd b (fx+ (slot-off (nth 1 slots)) 40)) (at ps 0) (at ps 2) (at ps 3))))
+             (make-drverr -2 "embed token id out of range [0, V)"))
+            ((not (= (rd b (o-lost)) 0)) (status-err -5))
+            (t (dispatch x k slots (cdr r))))))))
+
+  ;; Slot indices of the handles, or nil when one is not live.
+  (def- resolve-all ((b int) (k i64) (hs (list int)) (i i64)) -> (? (list i64)) !ffi
+    (if (null hs)
+      nil
+      (let ((s (if (and (= (car hs) 0) (fx= k 2) (fx= i 1)) (dummy-slot) (resolve b (car hs)))))
+        (cond
+          ((null s) nil)
+          ((null (cdr hs)) (list s))
+          (t
+           (let ((rest (resolve-all b k (cdr hs) (fx+ i 1)))) (if (null rest) nil (cons s rest))))))))
+
+  ;; Vector of the words at byte offset o of each slot.
+  (def- slot-words ((b int) (slots (list i64)) (o i64)) -> any !ffi (apply vec (slot-word-list b slots o)))
+
+  ;; The same as a list.
+  (def- slot-word-list ((b int) (slots (list i64)) (o i64)) -> (list int) !ffi
+    (if (null slots) nil (cons (rd b (fx+ (slot-off (car slots)) o)) (slot-word-list b (cdr slots) o))))
+
+  ;; Runs the VkResult steps of one dispatch: descriptors, recording, submission and the fence.
+  (def- dispatch ((x VkCtx) (k i64) (slots (list i64)) (pl c/VkPlan)) -> (? DrvErr) !ffi
+    (let ((r (bind-set x k slots)))
+      (if (not (fx= r 0)) (exec-err "vkAllocateDescriptorSets failed" r)
+        (let ((r (begin-commands x)))
+          (if (not (fx= r 0)) (exec-err "vkBeginCommandBuffer failed" r)
+            (let ((r (record x k pl)))
+              (if (not (fx= r 0)) (exec-err "vkEndCommandBuffer failed" r) (submit x))))))))
+
+  ;; Execution failure.
+  (def- exec-err ((msg str) (vr i64)) -> DrvErr (make-drverr -5 (c/vk-err-text msg vr)))
+
+  ;; Allocates the descriptor set into scratch word 512 and points it at the slots; returns the VkResult.
+  (def- bind-set ((x VkCtx) (k i64) (slots (list i64))) -> i64 !ffi
+    (let* ((dev (cw x (o-device))) (pool (cw x (o-desc-pool))) (so (fx+ (o-scratch) 512))
+           (r (call-c-fn (c-fn (c-ptr u64 u32) -> i32) (fp x "vkResetDescriptorPool") dev pool 0)))
+      (if (not (fx= r 0)) r
+        (let* ((ai (put-struct x 0 "VkDescriptorSetAllocateInfo"
+                     (list "descriptorPool" pool "descriptorSetCount" 1 "pSetLayouts" (cw-addr x (kernel-off k)))))
+               (r2 (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (fp x "vkAllocateDescriptorSets") dev ai (cw-addr x so))))
+          (if (not (fx= r2 0)) r2
+            (progn
+              (write-set x slots 0 (cw x so))
+              (call-c-fn (c-fn (c-ptr u32 c-ptr u32 c-ptr) -> void) (fp x "vkUpdateDescriptorSets") dev (length slots)
+                         (cw-addr x (fx+ (o-scratch) 640)) 0 0)
+              0))))))
+
+  ;; Writes the descriptor of binding i and up: whole-buffer ranges at scratch 1024, their writes at 640.
+  (def- write-set ((x VkCtx) (slots (list i64)) (i i64) (set int)) -> bool !ffi
+    (if (null slots) t
+      (let ((bi (put-struct x (fx+ 1024 (fx* 24 i)) "VkDescriptorBufferInfo"
+                  (list "buffer" (cw x (slot-off (car slots))) "range" 18446744073709551615))))
+        (put-struct x (fx+ 640 (fx* 64 i)) "VkWriteDescriptorSet"
+          (list "dstSet" set "dstBinding" i "descriptorCount" 1 "descriptorType" 7 "pBufferInfo" bi))
+        (write-set x (cdr slots) (fx+ i 1) set))))
+
+  ;; Resets and begins the command buffer; returns the VkResult.
+  (def- begin-commands ((x VkCtx)) -> i64 !ffi
+    (let* ((cb (cw x (o-cmd))) (r (call-c-fn (c-fn (c-ptr u32) -> i32) (fp x "vkResetCommandBuffer") cb 0)))
+      (if (not (fx= r 0)) r
+        (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (fp x "vkBeginCommandBuffer") cb
+                   (put-struct x 0 "VkCommandBufferBeginInfo" (list "flags" 1))))))
+
+  ;; Records a global memory barrier.
+  (def- barrier ((x VkCtx) (src i64) (dst i64) (src-access i64) (dst-access i64)) -> bool !ffi
+    (progn
+      (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 c-ptr u32 c-ptr u32 c-ptr) -> void) (fp x "vkCmdPipelineBarrier")
+                 (cw x (o-cmd)) src dst 0 1
+                 (put-struct x 0 "VkMemoryBarrier" (list "srcAccessMask" src-access "dstAccessMask" dst-access)) 0 0 0 0)
+      t))
+
+  ;; Records the dispatch between a host and shader write barrier and a host read barrier; returns the VkResult.
+  (def- record ((x VkCtx) (k i64) (pl c/VkPlan)) -> i64 !ffi
+    (let* ((cb (cw x (o-cmd))) (ko (kernel-off k)) (lay (cw x (fx+ ko 8))) (pcs (c/vkplan-pcs pl))
+           (pc (cw-addr x (fx+ (o-scratch) 576))) (_p (wr-words pc 0 pcs)))
+      (barrier x 18432 2048 16448 96)
+      (call-c-fn (c-fn (c-ptr i32 u64) -> void) (fp x "vkCmdBindPipeline") cb 1 (cw x (fx+ ko 16)))
+      (call-c-fn (c-fn (c-ptr i32 u64 u32 u32 c-ptr u32 c-ptr) -> void) (fp x "vkCmdBindDescriptorSets") cb 1 lay 0 1
+                 (cw-addr x (fx+ (o-scratch) 512)) 0 0)
+      (call-c-fn (c-fn (c-ptr u64 u32 u32 u32 c-ptr) -> void) (fp x "vkCmdPushConstants") cb lay 32 0 (fx* 4 (length pcs)) pc)
+      (call-c-fn (c-fn (c-ptr u32 u32 u32) -> void) (fp x "vkCmdDispatch") cb
+                 (c/to-i64 (c/vkplan-gx pl)) (c/to-i64 (c/vkplan-gy pl)) 1)
+      (barrier x 2048 16384 64 8192)
+      (call-c-fn (c-fn (c-ptr) -> i32) (fp x "vkEndCommandBuffer") cb)))
+
+  ;; Submits and waits up to 120 seconds. A lost device or a failed wait marks the context lost for good.
+  (def- submit ((x VkCtx)) -> (? DrvErr) !ffi
+    (let* ((b (vkctx-blk x)) (dev (cw x (o-device))) (fences (cw-addr x (o-fence)))
+           (si (put-struct x 0 "VkSubmitInfo" (list "commandBufferCount" 1 "pCommandBuffers" (cw-addr x (o-cmd)))))
+           (r (call-c-fn (c-fn (c-ptr u32 c-ptr u64) -> i32) (fp x "vkQueueSubmit") (cw x (o-queue)) 1 si (cw x (o-fence)))))
+      (if (not (fx= r 0))
+        (progn (if (fx= r -4) (progn (wr b (o-lost) 1) (wr b (o-wait-failed) 1)) nil) (exec-err "vkQueueSubmit failed" r))
+        (let ((w (call-c-fn (c-fn (c-ptr u32 c-ptr u32 u64) -> i32) (fp x "vkWaitForFences") dev 1 fences 1 120000000000)))
+          (if (not (fx= w 0))
+            (progn (wr b (o-lost) 1) (wr b (o-wait-failed) 1)
+                   (exec-err "vkWaitForFences failed; Vulkan context marked lost" w))
+            (let ((f (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (fp x "vkResetFences") dev 1 fences)))
+              (if (fx= f 0) (progn (add-to b (o-dispatches) 1) nil)
+                (progn (wr b (o-lost) 1) (exec-err "vkResetFences failed" f)))))))))
+
+  ;; Runs one job on host memory: ins are (address . bytes) or nil per input, and the host output changes only when the
+  ;; kernel succeeded. All staging buffers are private to the job and freed on every path.
+  (def vk-run-job ((x VkCtx) (k i64) (ins (list any)) (out int) (out-bytes int) (ps any)) -> (? DrvErr) !ffi
+    (cond
+      ((= out-bytes 0) nil)
+      ((= out 0) (status-err -2))
+      (t (stage-in x k ins nil out out-bytes ps))))
+
+  ;; Stages the inputs in order, then runs; hs collects their handles newest first.
+  (def- stage-in ((x VkCtx) (k i64) (ins (list any)) (hs (list int)) (out int) (out-bytes int) (ps any)) -> (? DrvErr) !ffi
+    (cond
+      ((null ins) (stage-run x k hs out out-bytes ps))
+      ((null (car ins)) (stage-in x k (cdr ins) (cons 0 hs) out out-bytes ps))
+      (t (let ((r (vk-alloc x (cdr (car ins)))))
+           (if (eq (car r) 'err) (free-all x hs (cdr r))
+             (let ((e (vk-upload x (cdr r) (car (car ins)) (cdr (car ins)))) (hs1 (cons (cdr r) hs)))
+               (if (null e) (stage-in x k (cdr ins) hs1 out out-bytes ps) (free-all x hs1 e))))))))
+
+  ;; Allocates the output, runs the kernel and copies the result back.
+  (def- stage-run ((x VkCtx) (k i64) (hs (list int)) (out int) (out-bytes int) (ps any)) -> (? DrvErr) !ffi
+    (let ((r (vk-alloc x out-bytes)))
+      (if (eq (car r) 'err) (free-all x hs (cdr r))
+        (let* ((d (cdr r)) (all (cons d hs))
+               (e0 (if (c/vk-job-seed-p k (at ps 0) out-bytes) (vk-upload x d out out-bytes) nil))
+               (e1 (if (null e0) (vk-run-op x k (reverse all) ps) e0))
+               (e2 (if (null e1) (vk-download x d out out-bytes) e1)))
+          (free-all x all e2)))))
+
+  ;; Frees staging handles and passes the job result through.
+  (def- free-all ((x VkCtx) (hs (list int)) (e (? DrvErr))) -> (? DrvErr) !ffi
+    (if (null hs) e (progn (if (= (car hs) 0) nil (vk-free x (car hs))) (free-all x (cdr hs) e))))
+
+  ;; Buffers currently held by callers.
+  (def vk-active-handles ((x VkCtx)) -> int !ffi (cw x (o-active)))
+
+  ;; Device facts and counters of a context.
+  (struct VkInfo (name str) (loader str) (api int) (vendor int) (device int) (type int) (max-range int) (available bool)
+    (active int) (live int) (dispatches int))
+
+  ;; Snapshot of a context.
+  (def vk-info ((x VkCtx)) -> VkInfo !ffi
+    (make-vkinfo (vkctx-name x) (vkctx-loader x) (cw x (o-api)) (cw x (o-vendor)) (cw x (o-devid)) (cw x (o-type))
+                 (cw x (o-max-range)) (= (cw x (o-lost)) 0) (cw x (o-active)) (cw x (o-live)) (cw x (o-dispatches))))
+
+  ;; ---- Metal context ----
+  ;;
+  ;; Metal is reached through the Objective-C runtime. Context block: 64-bit words up to 168, 18 pipelines, scratch at
+  ;; 512, the buffer pool (128 entries of buffer and size), the slot table (buffer, logical bytes, allocated bytes,
+  ;; generation, contents address, in use, two unused words) and the stack of free slots.
+
+  ;; Objective-C runtime entry points: objc_msgSend, objc_getClass, sel_registerName, the autorelease pool pair and
+  ;; MTLCreateSystemDefaultDevice. by-ref is t where a 24-byte MTLSize argument travels as a pointer (AArch64) and nil
+  ;; where it is copied to the stack (x86-64).
+  (struct Objc (send int) (cls int) (sel int) (push int) (pop int) (device int) (by-ref bool))
+
+  ;; Runtime, context block, selectors by name and device name.
+  (struct MtlCtx (rt Objc) (blk int) (sels (map str int)) (name str))
+
+  ;; Byte offsets of the context words.
+  (def- m-device () -> i64 0)
+  (def- m-queue () -> i64 8)
+  (def- m-library () -> i64 16)
+  (def- m-dummy () -> i64 24)
+  (def- m-max () -> i64 32)
+  (def- m-unified () -> i64 40)
+  (def- m-sg-avail () -> i64 48)
+  (def- m-sg-on () -> i64 56)
+  (def- m-split () -> i64 64)
+  (def- m-active () -> i64 72)
+  (def- m-live () -> i64 80)
+  (def- m-pool-n () -> i64 88)
+  (def- m-pool-bytes () -> i64 96)
+  (def- m-hits () -> i64 104)
+  (def- m-misses () -> i64 112)
+  (def- m-dispatches () -> i64 120)
+  (def- m-free-n () -> i64 128)
+  (def- m-high () -> i64 136)
+  (def- m-dl-objc () -> i64 144)
+  (def- m-dl-foundation () -> i64 152)
+  (def- m-dl-metal () -> i64 160)
+  (def- m-pipes () -> i64 256)
+  (def- m-scratch () -> i64 512)
+  (def- m-pool () -> i64 1024)
+  (def- m-free () -> i64 270336)
+  (def- m-bytes () -> i64 286720)
+
+  ;; Byte offset of Metal slot i.
+  (def- m-slot ((i i64)) -> i64 (fx+ 8192 (fx* 64 i)))
+
+  ;; Sends selector name to obj with up to three integer or pointer arguments. Extra argument registers are ignored by
+  ;; a method that takes fewer.
+  (def- msg ((m MtlCtx) (obj int) (name str) (a int) (b int) (c int)) -> int !ffi
+    (let ((s (get (mtlctx-sels m) name)))
+      (if (null s) (error (cat "Objective-C selector not registered: " name))
+        (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64) -> u64) (objc-send (mtlctx-rt m)) obj s a b c))))
+
+  ;; Sends a message without arguments.
+  (def- msg0 ((m MtlCtx) (obj int) (name str)) -> int !ffi (msg m obj name 0 0 0))
+
+  ;; Truth of a BOOL result, whose upper register bits are undefined.
+  (def- yes-p ((r int)) -> bool (not (= (mod r 256) 0)))
+
+  ;; Class object by name.
+  (def- cls ((m MtlCtx) (name str)) -> int !ffi (call-c-fn (c-fn (c-str) -> c-ptr) (objc-cls (mtlctx-rt m)) name))
+
+  ;; Autoreleased NSString of a str.
+  (def- nsstr ((m MtlCtx) (s str)) -> int !ffi
+    (let* ((n (fx+ (len s) 1)) (p (ffi-alloc-buf n)) (_w (wr-cstr p 0 s))
+           (r (msg m (cls m "NSString") "stringWithUTF8String:" p 0 0)))
+      (progn (ffi-free-buf p n) r)))
+
+  ;; Text of an NSString, or alt when there is none.
+  (def- ns-text ((m MtlCtx) (o int) (alt str)) -> str !ffi
+    (let ((p (if (= o 0) 0 (msg0 m o "UTF8String")))) (if (= p 0) alt (or (ffi-read-cstr p 65536) alt))))
+
+  ;; Description of an NSError, or alt.
+  (def- err-text ((m MtlCtx) (e int) (alt str)) -> str !ffi
+    (if (= e 0) alt (ns-text m (msg0 m e "localizedDescription") alt)))
+
+  ;; Releases an owned object.
+  (def- release ((m MtlCtx) (obj int)) -> bool !ffi (if (= obj 0) nil (progn (msg0 m obj "release") t)))
+
+  ;; Opens an autorelease pool.
+  (def- pool-push ((m MtlCtx)) -> int !ffi (call-c-fn (c-fn () -> c-ptr) (objc-push (mtlctx-rt m))))
+
+  ;; Drains an autorelease pool and passes r through.
+  (def- pool-pop ((m MtlCtx) (p int) (r any)) -> any !ffi
+    (progn (call-c-fn (c-fn (c-ptr) -> void) (objc-pop (mtlctx-rt m)) p) r))
+
+  ;; Selectors the driver sends.
+  (def- selector-names () -> (list str)
+    '("UTF8String" "localizedDescription" "release" "alloc" "init" "stringWithUTF8String:" "dictionaryWithObject:forKey:"
+      "respondsToSelector:" "setMathMode:" "setFastMathEnabled:" "setPreprocessorMacros:" "supportsFamily:" "name"
+      "maxBufferLength" "hasUnifiedMemory" "newCommandQueue" "newLibraryWithSource:options:error:" "newFunctionWithName:"
+      "newComputePipelineStateWithFunction:error:" "threadExecutionWidth" "maxTotalThreadsPerThreadgroup"
+      "newBufferWithLength:options:" "contents" "commandBuffer" "computeCommandEncoder" "setComputePipelineState:"
+      "setBuffer:offset:atIndex:" "setBytes:length:atIndex:" "dispatchThreadgroups:threadsPerThreadgroup:" "endEncoding"
+      "commit" "waitUntilCompleted" "status" "error"))
+
+  ;; Registers the selectors.
+  (def- register-sels ((sel int) (names (list str)) (m (map str int))) -> (map str int) !ffi
+    (if (null names) m
+      (register-sels sel (cdr names) (put m (car names) (call-c-fn (c-fn (c-str) -> c-ptr) sel (car names))))))
+
+  ;; ---- Metal init ----
+
+  ;; True on an AArch64 host. utsname fields are 256 bytes on Darwin and 65 on Linux.
+  (def- arm64-host-p () -> bool !ffi
+    (let* ((b (ffi-alloc-buf 2048)) (rc (c-uname b)) (os (until-nul (ffi-read-str b 65)))
+           (arch (until-nul (ffi-read-str (+ b (if (equal os "Darwin") 1024 260)) 64))))
+      (progn (ffi-free-buf b 2048) (and (fx= rc 0) (or (equal arch "arm64") (equal arch "aarch64"))))))
+
+  ;; Opens the system default Metal GPU. Returns (ok . MtlCtx) or (err . DrvErr); status -1 means no Metal here.
+  (def mtl-open () -> (pair sym any) !ffi
+    (let* ((objc (c-dlopen "/usr/lib/libobjc.A.dylib" 2))
+           (found (c-dlopen "/System/Library/Frameworks/Foundation.framework/Foundation" 2))
+           (metal (c-dlopen "/System/Library/Frameworks/Metal.framework/Metal" 2)))
+      (if (or (= objc 0) (= metal 0))
+        (progn (close-libs objc found metal)
+               (cons 'err (make-drverr -1 "Metal backend requires macOS with the Metal framework")))
+        (let ((rt (make-objc (c-dlsym objc "objc_msgSend") (c-dlsym objc "objc_getClass") (c-dlsym objc "sel_registerName")
+                             (c-dlsym objc "objc_autoreleasePoolPush") (c-dlsym objc "objc_autoreleasePoolPop")
+                             (c-dlsym metal "MTLCreateSystemDefaultDevice") (arm64-host-p))))
+          (if (or (= (objc-send rt) 0) (= (objc-cls rt) 0) (= (objc-sel rt) 0) (= (objc-push rt) 0) (= (objc-pop rt) 0)
+                  (= (objc-device rt) 0))
+            (progn (close-libs objc found metal)
+                   (cons 'err (make-drverr -1 "Metal or Objective-C runtime entry point missing")))
+            (mtl-open-from rt objc found metal))))))
+
+  ;; Closes the dlopen handles of the Objective-C runtime, Foundation and Metal, 0 for one that never opened.
+  (def- close-libs ((objc int) (found int) (metal int)) -> bool !ffi
+    (progn (if (= metal 0) nil (c-dlclose metal)) (if (= found 0) nil (c-dlclose found)) (if (= objc 0) nil (c-dlclose objc)) t))
+
+  ;; Opens Metal through runtime entry points the host already has.
+  (def mtl-open-objc ((rt Objc)) -> (pair sym any) !ffi (mtl-open-from rt 0 0 0))
+
+  ;; The same, with the library handles that the context closes on teardown.
+  (def- mtl-open-from ((rt Objc) (objc int) (found int) (metal int)) -> (pair sym any) !ffi
+    (let* ((b (ffi-alloc-buf (m-bytes))) (_d (progn (wr b (m-dl-objc) objc) (wr b (m-dl-foundation) found) (wr b (m-dl-metal) metal)))
+           (m (make-mtlctx rt b (register-sels (objc-sel rt) (selector-names) (map)) "Apple Metal GPU"))
+           (p (pool-push m)) (e (mtl-init m)))
+      (if (null e)
+        (let ((name (ns-text m (msg0 m (rd b (m-device)) "name") "Apple Metal GPU")))
+          (pool-pop m p (cons 'ok (make-mtlctx rt b (mtlctx-sels m) name))))
+        (progn (pool-pop m p nil) (mtl-close m) (cons 'err e)))))
+
+  ;; Creates the device, queue, library, dummy buffer and pipelines; returns nil or the failure.
+  (def- mtl-init ((m MtlCtx)) -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (dev (call-c-fn (c-fn () -> c-ptr) (objc-device (mtlctx-rt m)))))
+      (wr b (m-device) dev)
+      (if (= dev 0) (make-drverr -1 "No Metal GPU device available")
+        (progn
+          (wr b (m-queue) (msg0 m dev "newCommandQueue"))
+          (wr b (m-max) (msg0 m dev "maxBufferLength"))
+          (wr b (m-unified) (if (yes-p (msg0 m dev "hasUnifiedMemory")) 1 0))
+          (wr b (m-dummy) (msg m dev "newBufferWithLength:options:" 16 0 0))
+          (cond
+            ((= (rd b (m-queue)) 0) (make-drverr -3 "Failed to create MTLCommandQueue"))
+            ((= (rd b (m-dummy)) 0) (make-drverr -3 "Failed to allocate Metal dummy buffer"))
+            (t (let* ((sg (or (yes-p (msg m dev "supportsFamily:" 1007 0 0)) (yes-p (msg m dev "supportsFamily:" 2002 0 0))))
+                      (e0 (if sg (compile-library m t) (make-drverr -4 "")))
+                      (e (if (null e0) nil (compile-library m nil))))
+                 (wr b (m-sg-avail) (if (null e0) 1 0))
+                 (if (not (null e)) e
+                   (let ((pe (build-pipes m 0)))
+                     (if (not (null pe)) pe (progn (enable-sg m) nil)))))))))))
+
+  ;; Turns the simdgroup kernels on when both compiled, unless ALIEN_METAL_NO_SIMDGROUP=1.
+  (def- enable-sg ((m MtlCtx)) -> bool !ffi
+    (let* ((b (mtlctx-blk m)) (p (c-getenv "ALIEN_METAL_NO_SIMDGROUP")) (off (and (not (= p 0)) (equal (ffi-read-cstr p 4096) "1"))))
+      (if (= (rd b (m-sg-avail)) 1) nil
+        (progn (drop-pipe m 16) (drop-pipe m 17)))
+      (wr b (m-sg-on) (if off 0 (rd b (m-sg-avail))))))
+
+  ;; Compiles the MSL library with strict IEEE math, with or without the simdgroup_matrix kernels.
+  (def- compile-library ((m MtlCtx) (sg bool)) -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (opts (msg0 m (msg0 m (cls m "MTLCompileOptions") "alloc") "init"))
+           (math (get (mtlctx-sels m) "setMathMode:")) (e (+ b (m-scratch))))
+      (if (yes-p (msg m opts "respondsToSelector:" math 0 0)) (msg m opts "setMathMode:" 0 0 0)
+        (msg m opts "setFastMathEnabled:" 0 0 0))
+      (if sg nil
+        (msg m opts "setPreprocessorMacros:"
+             (msg m (cls m "NSDictionary") "dictionaryWithObject:forKey:" (nsstr m "1") (nsstr m "ALIEN_NO_SIMDGROUP_MATRIX") 0)
+             0 0))
+      (ffi-write-u64 e 0 0)
+      (let ((lib (msg m (rd b (m-device)) "newLibraryWithSource:options:error:" (nsstr m (msl/emit-metal-msl-source)) opts e)))
+        (release m opts)
+        (wr b (m-library) lib)
+        (if (= lib 0) (make-drverr -4 (err-text m (ffi-read-u64 e 0) "MSL compile failed")) nil))))
+
+  ;; Block offset of pipeline k.
+  (def- pipe-off ((k i64)) -> i64 (fx+ (m-pipes) (fx* 8 k)))
+
+  ;; Releases pipeline k.
+  (def- drop-pipe ((m MtlCtx) (k i64)) -> bool !ffi
+    (let ((b (mtlctx-blk m))) (progn (release m (rd b (pipe-off k))) (wr b (pipe-off k) 0))))
+
+  ;; Builds pipelines k and up. A simdgroup kernel (16 and 17) that fails only disables that path.
+  (def- build-pipes ((m MtlCtx) (k i64)) -> (? DrvErr) !ffi
+    (let ((b (mtlctx-blk m)))
+      (if (or (fx>= k 18) (and (fx= k 16) (= (rd b (m-sg-avail)) 0))) nil
+        (let ((e (build-pipe m k)))
+          (cond
+            ((null e) (build-pipes m (fx+ k 1)))
+            ((fx>= k 16) (wr b (m-sg-avail) 0) nil)
+            (t e))))))
+
+  ;; Builds pipeline k and checks the 32-lane SIMD width and threadgroup size the kernels assume.
+  (def- build-pipe ((m MtlCtx) (k i64)) -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (name (at (c/mtl-kernel-names) k)) (e (+ b (m-scratch)))
+           (f (msg m (rd b (m-library)) "newFunctionWithName:" (nsstr m name) 0 0)))
+      (if (= f 0) (make-drverr -4 (cat "Missing MSL function: " name))
+        (let* ((_z (ffi-write-u64 e 0 0))
+               (pso (msg m (rd b (m-device)) "newComputePipelineStateWithFunction:error:" f e 0)))
+          (release m f)
+          (if (= pso 0) (make-drverr -4 (cat name ": " (err-text m (ffi-read-u64 e 0) "pipeline failed")))
+            (let ((w (msg0 m pso "threadExecutionWidth")) (tg (msg0 m pso "maxTotalThreadsPerThreadgroup")))
+              (wr b (pipe-off k) pso)
+              (if (and (= w 32) (>= tg (if (fx>= k 16) 128 256))) nil
+                (make-drverr -1 (cat "Metal GPU unsupported for " name " (simdWidth=" (str w) " maxTG=" (str tg) ")")))))))))
+
+  ;; Releases every object of a context, including one that failed during init.
+  (def mtl-close ((m MtlCtx)) -> bool !ffi
+    (let* ((b (mtlctx-blk m)) (p (pool-push m)))
+      (m-release-from m 0 (rdi b (m-high)))
+      (trim-buffers m)
+      (drop-pipes m 0)
+      (release m (rd b (m-dummy))) (release m (rd b (m-library))) (release m (rd b (m-queue))) (release m (rd b (m-device)))
+      (pool-pop m p nil)
+      (close-libs (rd b (m-dl-objc)) (rd b (m-dl-foundation)) (rd b (m-dl-metal)))
+      (ffi-free-buf b (m-bytes))
+      t))
+
+  ;; Releases the buffers of live slots in [i, n).
+  (def- m-release-from ((m MtlCtx) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t (progn (release m (rd (mtlctx-blk m) (m-slot i))) (m-release-from m (fx+ i 1) n))))
+
+  ;; Releases pipelines k and up.
+  (def- drop-pipes ((m MtlCtx) (k i64)) -> bool !ffi (if (fx>= k 18) t (progn (drop-pipe m k) (drop-pipes m (fx+ k 1)))))
+
+  ;; ---- Metal buffers ----
+
+  ;; Allocates a shared buffer with undefined contents, reusing a pooled one of the same size class: (ok . handle) or
+  ;; (err . DrvErr). Objects that Metal autoreleases on the way are drained here, since the caller may have no pool.
+  (def mtl-alloc ((m MtlCtx) (nbytes int)) -> (pair sym any) !ffi
+    (let ((p (pool-push m))) (pool-pop m p (alloc-buffer m nbytes))))
+
+  ;; The same inside an autorelease pool.
+  (def- alloc-buffer ((m MtlCtx) (nbytes int)) -> (pair sym any) !ffi
+    (let* ((b (mtlctx-blk m)) (sz (c/mtl-round-alloc nbytes)) (nf (rdi b (m-free-n))) (hi (rdi b (m-high))))
+      (cond
+        ((or (< nbytes 0) (> sz (rd b (m-max))))
+         (cons 'err (make-drverr -3 "Requested Metal buffer exceeds device maxBufferLength")))
+        ((and (fx= nf 0) (fx>= hi 4096)) (cons 'err (make-drverr -3 "Metal handle table exhausted")))
+        (t (let* ((pi (pool-find b sz 0 (rdi b (m-pool-n))))
+                  (buf (if (null pi) (msg m (rd b (m-device)) "newBufferWithLength:options:" sz 0 0) (pool-take b pi sz))))
+             (add-to b (if (null pi) (m-misses) (m-hits)) 1)
+             (if (= buf 0) (cons 'err (make-drverr -3 "MTLDevice newBufferWithLength failed"))
+               (cons 'ok (m-commit m buf nbytes sz (if (fx= nf 0) hi (ffi-read-u32 b (fx+ (m-free) (fx* 4 (fx- nf 1)))))
+                                   (fx= nf 0)))))))))
+
+  ;; Fills slot i with a buffer under a new generation and returns its handle.
+  (def- m-commit ((m MtlCtx) (buf int) (nbytes int) (sz int) (i i64) (fresh bool)) -> int !ffi
+    (let* ((b (mtlctx-blk m)) (o (m-slot i)) (g (next-gen (rd b (fx+ o 24)))))
+      (if fresh (add-to b (m-high) 1) (add-to b (m-free-n) -1))
+      (wr b o buf) (wr b (fx+ o 8) nbytes) (wr b (fx+ o 16) sz) (wr b (fx+ o 24) g)
+      (wr b (fx+ o 32) (msg0 m buf "contents")) (wr b (fx+ o 40) 1)
+      (add-to b (m-active) 1) (add-to b (m-live) sz)
+      (tag-handle g i)))
+
+  ;; Index of a pooled buffer of exactly sz bytes among entries i .. n-1, or nil.
+  (def- pool-find ((b int) (sz int) (i i64) (n i64)) -> (? i64) !ffi
+    (cond ((fx>= i n) nil) ((= (rd b (fx+ (m-pool) (fx+ (fx* 16 i) 8))) sz) i) (t (pool-find b sz (fx+ i 1) n))))
+
+  ;; Removes pool entry i, moving the last one into its place, and returns its buffer.
+  (def- pool-take ((b int) (i i64) (sz int)) -> int !ffi
+    (let* ((n (fx- (rdi b (m-pool-n)) 1)) (o (fx+ (m-pool) (fx* 16 i))) (l (fx+ (m-pool) (fx* 16 n))) (buf (rd b o)))
+      (wr b o (rd b l)) (wr b (fx+ o 8) (rd b (fx+ l 8)))
+      (wr b (m-pool-n) n) (add-to b (m-pool-bytes) (- 0 sz))
+      buf))
+
+  ;; Slot index of a live Metal handle, or nil.
+  (def- m-resolve ((b int) (h int)) -> (? i64) !ffi
+    (if (or (<= h 0) (>= h 1152921504606846976)) nil
+      (let* ((i (fxand (c/to-i64 h) 4095)) (o (m-slot i)))
+        (if (and (= (rd b (fx+ o 40)) 1) (= (rd b (fx+ o 24)) (/ h 4096))) i nil))))
+
+  ;; Frees a buffer into the pool (up to 128 entries, 64 MiB each and 256 MiB together) or back to Metal. Releasing one
+  ;; may autorelease objects, which are drained here like those of mtl-alloc.
+  (def mtl-free ((m MtlCtx) (h int)) -> (? DrvErr) !ffi (let ((p (pool-push m))) (pool-pop m p (free-buffer m h))))
+
+  ;; The same inside an autorelease pool.
+  (def- free-buffer ((m MtlCtx) (h int)) -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (i (m-resolve b h)))
+      (if (null i) (status-err -6)
+        (let* ((o (m-slot i)) (buf (rd b o)) (sz (rd b (fx+ o 16))) (n (rdi b (m-pool-n))) (nf (rdi b (m-free-n))))
+          (wr b o 0) (wr b (fx+ o 8) 0) (wr b (fx+ o 16) 0) (wr b (fx+ o 32) 0) (wr b (fx+ o 40) 0)
+          (add-to b (m-active) -1) (add-to b (m-live) (- 0 sz))
+          (ffi-write-i32 b (fx+ (m-free) (fx* 4 nf)) i) (wr b (m-free-n) (fx+ nf 1))
+          (if (and (<= sz 67108864) (fx< n 128) (<= (+ sz (rd b (m-pool-bytes))) 268435456))
+            (progn (wr b (fx+ (m-pool) (fx* 16 n)) buf) (wr b (fx+ (m-pool) (fx+ (fx* 16 n) 8)) sz)
+                   (wr b (m-pool-n) (fx+ n 1)) (add-to b (m-pool-bytes) sz))
+            (release m buf))
+          nil))))
+
+  ;; CPU-visible (address . logical bytes) of a buffer, or nil. Ops are synchronous, so it is coherent between them.
+  (def mtl-contents ((m MtlCtx) (h int)) -> any !ffi
+    (let* ((b (mtlctx-blk m)) (i (m-resolve b h)))
+      (if (null i) nil (cons (rd b (fx+ (m-slot i) 32)) (rd b (fx+ (m-slot i) 8))))))
+
+  ;; Releases all pooled buffers, inside an autorelease pool of its own.
+  (def mtl-pool-trim ((m MtlCtx)) -> bool !ffi (let ((p (pool-push m))) (pool-pop m p (trim-buffers m))))
+
+  ;; The same inside an autorelease pool.
+  (def- trim-buffers ((m MtlCtx)) -> bool !ffi
+    (let* ((b (mtlctx-blk m)) (n (rdi b (m-pool-n))))
+      (if (fx= n 0) t
+        (progn (release m (pool-take b (fx- n 1) (rd b (fx+ (m-pool) (fx+ (fx* 16 (fx- n 1)) 8))))) (trim-buffers m)))))
+
+  ;; ---- Metal dispatch ----
+
+  ;; Commits a command buffer and waits; returns nil or the failure. Only a compute dispatch is counted.
+  (def- commit-wait ((m MtlCtx) (cmd int) (count i64)) -> (? DrvErr) !ffi
+    (progn
+      (msg0 m cmd "commit")
+      (msg0 m cmd "waitUntilCompleted")
+      (let ((e (msg0 m cmd "error")))
+        (if (and (= (msg0 m cmd "status") 4) (= e 0)) (progn (add-to (mtlctx-blk m) (m-dispatches) count) nil)
+          (make-drverr -5 (err-text m e "Metal command buffer failed"))))))
+
+  ;; Queue barrier: an empty command buffer that must complete.
+  (def mtl-sync ((m MtlCtx)) -> (? DrvErr) !ffi
+    (let* ((p (pool-push m)) (cmd (msg0 m (rd (mtlctx-blk m) (m-queue)) "commandBuffer")))
+      (pool-pop m p (if (= cmd 0) (make-drverr -5 "MTLCommandQueue commandBuffer failed") (commit-wait m cmd 0)))))
+
+  ;; Runs a planned MTL op (see mtl-encode) on buffer handles hs in binding order, 0 for absent RMSNorm weights and the
+  ;; output last. The plan is checked against the buffers themselves first, so a caller that planned with other sizes
+  ;; can't make the GPU or the zero fill leave them, and so are the token ids of MTL_EMBED (op 10), which index its table.
+  ;; Returns nil when it completed or had no work, else the failure.
+  (def mtl-run-op ((m MtlCtx) (op i64) (half bool) (hs (list int)) (p any) (f0 bool) (f1 bool) (bits i64) (pl c/MtlPlan))
+    -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (bufs (m-buffers b hs))
+           (ok (if (null bufs) -6 (c/mtl-check-buffers op half p pl hs (buffer-sizes m hs)))))
+      (cond
+        ((fx= ok 1) nil)
+        ((not (fx= ok 0)) (status-err ok))
+        ((and (fx= op 10)
+              (not (embed-ids-ok-p (car (mtl-contents m (nth 1 hs))) (at p 0) (at p 2) (c/to-i64 (c/mtlplan-aux pl)))))
+         (make-drverr -2 "embed token id out of range [0, V)"))
+        (t (let* ((r (c/mtl-encode op half p f0 f1 bits pl (= (rd b (m-sg-on)) 1) (rdi b (m-split)))) (rc (car r)))
+             (cond
+               ((fx= rc 1) nil)
+               ((fx= rc 2) (zero-output m (last-of hs) (cdr r)))
+               ((fx< rc 0) (status-err rc))
+               (t (let ((pool (pool-push m))) (pool-pop m pool (encode m bufs (cdr r)))))))))))
+
+  ;; Logical bytes of each buffer, 0 for an absent one.
+  (def- buffer-sizes ((m MtlCtx) (hs (list int))) -> (list int) !ffi
+    (if (null hs) nil
+      (let ((v (mtl-contents m (car hs)))) (cons (if (null v) 0 (cdr v)) (buffer-sizes m (cdr hs))))))
+
+  ;; Zeroes the first n bytes of an output buffer, or refuses when it has fewer.
+  (def- zero-output ((m MtlCtx) (h int) (n int)) -> (? DrvErr) !ffi
+    (let ((v (mtl-contents m h)))
+      (if (or (null v) (= (car v) 0) (< n 0) (> n (cdr v))) (status-err -2) (progn (zero-bytes (car v) n) nil))))
+
+  ;; Last element of a non-empty list.
+  (def- last-of ((xs (list int))) -> int (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Zeroes n bytes of any size.
+  (def- zero-bytes ((p int) (n int)) -> bool !ffi
+    (cond ((<= n 0) t) ((<= n 268435456) (progn (ffi-memset p 0 n) t))
+          (t (ffi-memset p 0 268435456) (zero-bytes (+ p 268435456) (- n 268435456)))))
+
+  ;; MTLBuffer of every handle, or nil when one is not live.
+  (def- m-buffers ((b int) (hs (list int))) -> (? (list int)) !ffi
+    (if (null hs) nil
+      (let* ((i (if (= (car hs) 0) nil (m-resolve b (car hs))))
+             (buf (cond ((= (car hs) 0) (rd b (m-dummy))) ((null i) 0) (t (rd b (m-slot i))))))
+        (cond
+          ((= buf 0) nil)
+          ((null (cdr hs)) (list buf))
+          (t (let ((rest (m-buffers b (cdr hs)))) (if (null rest) nil (cons buf rest))))))))
+
+  ;; Encodes one compute pass and waits for it.
+  (def- encode ((m MtlCtx) (bufs (list int)) (e c/MtlEnc)) -> (? DrvErr) !ffi
+    (let* ((b (mtlctx-blk m)) (cmd (msg0 m (rd b (m-queue)) "commandBuffer"))
+           (en (if (= cmd 0) 0 (msg0 m cmd "computeCommandEncoder"))) (ps (c/mtlenc-params e)) (n (length bufs)))
+      (if (= en 0) (make-drverr -5 "Metal command encoder unavailable")
+        (progn
+          (msg m en "setComputePipelineState:" (rd b (pipe-off (c/mtlenc-kernel e))) 0 0)
+          (set-buffers m en bufs 0)
+          (msg m en "setBytes:length:atIndex:" (wr-bytes b (m-scratch) ps) (len ps) n)
+          (launch-grid m en (c/mtlenc-grid e) (c/mtlenc-tg e))
+          (msg0 m en "endEncoding")
+          (commit-wait m cmd 1)))))
+
+  ;; Binds buffers i and up.
+  (def- set-buffers ((m MtlCtx) (en int) (bufs (list int)) (i i64)) -> bool !ffi
+    (if (null bufs) t
+      (progn (msg m en "setBuffer:offset:atIndex:" (car bufs) 0 i) (set-buffers m en (cdr bufs) (fx+ i 1)))))
+
+  ;; Dispatches with both MTLSize arguments in the form the host ABI passes 24-byte structs.
+  (def- launch-grid ((m MtlCtx) (en int) (g any) (tg any)) -> bool !ffi
+    (let* ((b (mtlctx-blk m)) (name "dispatchThreadgroups:threadsPerThreadgroup:") (go (fx+ (m-scratch) 128)))
+      (if (objc-by-ref (mtlctx-rt m))
+        (msg m en name (wr-size b go g) (wr-size b (fx+ go 24) tg) 0)
+        (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> void) (objc-send (mtlctx-rt m)) en
+                   (get (mtlctx-sels m) name) 0 0 0 0 (at g 0) (at g 1) (at g 2) (at tg 0) (at tg 1) (at tg 2)))
+      t))
+
+  ;; Stores an MTLSize and returns its address.
+  (def- wr-size ((b int) (o i64) (s any)) -> int !ffi
+    (progn (wr b o (at s 0)) (wr b (fx+ o 8) (at s 1)) (wr b (fx+ o 16) (at s 2)) (+ b o)))
+
+  ;; Turns the simdgroup GEMM kernels on or off; fails when they are not available.
+  (def mtl-set-simdgroup ((m MtlCtx) (on bool)) -> (? DrvErr) !ffi
+    (let ((b (mtlctx-blk m)))
+      (if (and on (= (rd b (m-sg-avail)) 0)) (status-err -1) (progn (wr b (m-sg-on) (if on 1 0)) nil))))
+
+  ;; True when GEMM routes eligible shapes to the simdgroup kernels.
+  (def mtl-simdgroup-active ((m MtlCtx)) -> bool !ffi (= (rd (mtlctx-blk m) (m-sg-on)) 1))
+
+  ;; Forces the attention split to 1, 2 or 4 simdgroups per row; 0 restores the automatic choice.
+  (def mtl-set-split ((m MtlCtx) (n i64)) -> (? DrvErr) !ffi
+    (if (member n '(0 1 2 4)) (progn (wr (mtlctx-blk m) (m-split) n) nil) (status-err -2)))
+
+  ;; Device facts and counters of a Metal context.
+  (struct MtlInfo (max-buffer int) (unified bool) (sg-available bool) (sg-enabled bool) (active int) (live int)
+    (pool-bytes int) (pool-hits int) (pool-misses int) (dispatches int))
+
+  ;; Snapshot of a Metal context.
+  (def mtl-info ((m MtlCtx)) -> MtlInfo !ffi
+    (let ((b (mtlctx-blk m)))
+      (make-mtlinfo (rd b (m-max)) (= (rd b (m-unified)) 1) (= (rd b (m-sg-avail)) 1) (= (rd b (m-sg-on)) 1)
+                    (rd b (m-active)) (rd b (m-live)) (rd b (m-pool-bytes)) (rd b (m-hits)) (rd b (m-misses))
+                    (rd b (m-dispatches))))))
