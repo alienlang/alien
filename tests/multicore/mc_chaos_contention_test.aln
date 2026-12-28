@@ -342,7 +342,7 @@
     (let (((s !i64-vec) (transact st (fx* 100 n))))
       (collect n 'done)
       (reap ps)
-      (mc/participation c (fx* 2 n) (map))
+      (mc/participation-with-witness c (fx* 2 n) (map))
       (if (equal (mc/cell-fault c) "bit") (ets/ets-i64-incr tbl 0 1) nil)
       (let ((hash (counters tbl 0 n 2166136261)))
         (check (ets/ets-i64-delete-table tbl) "ETS teardown")
