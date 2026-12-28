@@ -1,9 +1,10 @@
-;;; What the cases of the tagged heap driver share: exact checks, digests, and turns of a small app.
+;;; What the cases of the tagged heap driver share: exact checks, digests, blocks of the heap, and turns of a small app.
 (module tagged_common
   (import touch_ffi_core :as fc)
   (import diff_reload_common :as dr)
   (import touch_abi :only (abi-size))
-  (export top-byte eq! digest words! small-app app-with finish turn mount tap state)
+  (export top-byte eq! holds! digest words! longs! mem text show take-ptr! release with-bufs
+          small-app app-with finish turn mount tap state)
 
   ;; Bits 56..63 of an address or value.
   (def top-byte ((v int)) -> int (/ v 72057594037927936))
@@ -18,6 +19,36 @@
   ;; Store u32 words from p + o on.
   (def words! ((p int) (o i64) (xs (list i64))) -> i64 !ffi
     (if (null xs) 0 (progn (fc/wr-u32! p o (car xs)) (words! p (fx+ o 4) (cdr xs)))))
+
+  ;; Store i64 words from p + o on.
+  (def longs! ((p int) (o i64) (xs (list int))) -> i64 !ffi
+    (if (null xs) 0 (progn (ffi-write-i64 p o (car xs)) (longs! p (fx+ o 8) (cdr xs)))))
+
+  ;; The i64 words from p + o on must be xs.
+  (def holds! ((p int) (o i64) (xs (list int)) (what str)) -> bool (!io !ffi)
+    (or (null xs)
+        (progn (eq! (ffi-read-i64 p o) (car xs) (cat what ", byte " (str o))) (holds! p (fx+ o 8) (cdr xs) what))))
+
+  ;; A zeroed block of n bytes, a block that holds the bytes of s, and the end of a block.
+  (def mem ((n i64)) -> int (!io !ffi) (fc/xalloc n))
+  (def text ((s str)) -> int (!io !ffi) (fc/alloc-bytes-from-str s))
+  (def release ((p int)) -> i64 !ffi (fc/xfree p))
+
+  ;; The digest of n bytes at p as one word of a line.
+  (def show ((p int) (n i64)) -> str (!io !ffi) (cat " " (digest p n)))
+
+  ;; The word at p + o must be the whole address want, top byte included. Both runs then digest a zero in its place.
+  (def take-ptr! ((p int) (o i64) (want int) (what str)) -> bool (!io !ffi)
+    (eq! (ffi-read-ptr p o) want what)
+    (ffi-write-ptr p o 0)
+    t)
+
+  ;; (release b) for the name of each block.
+  (def- releases (bufs) (if (null bufs) nil (cons (list 'release (car (car bufs))) (releases (cdr bufs)))))
+
+  ;; Bind blocks, evaluate the body to a string and free the blocks.
+  (defmacro with-bufs (bufs &rest body)
+    `(let* (,@bufs (result# (progn ,@body))) ,@(releases bufs) result#))
 
   ;; An app on a slab that fits every module here. The fields are those of AmSlabConfig in order.
   (def small-app ((mask i64)) -> int (!io !ffi)

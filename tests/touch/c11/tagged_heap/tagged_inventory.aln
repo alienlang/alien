@@ -1,0 +1,197 @@
+;;; What the tagged heap test must cover, read from the source tree. Two checks fail closed:
+;;; - Every file beneath ext/touch/core/, ext/touch/android/ and lib/touch/ is a leaf or C file that the test links, passive
+;;;   (a header, Java, a resource or a document), or named in `untested` below with its reason.
+;;; - Every exported function of an Android leaf that takes a pointer or a slice, or an address as a number, is called by a
+;;;   tagged_android*.aln file. tagged_probe.aln then proves that each call runs and passes 0xb4 addresses. Neither looks at
+;;;   modes: the cases check the result of each mode that the host calls with an address.
+(module tagged_inventory
+  (import sh)
+  (import str :as s)
+  (export leaves c-files check-inventory! check-calls! functions)
+
+  ;; Every file beneath dir, in the order of the names.
+  (def- walk ((dir str)) -> (list str) !fs-ro (walk-names dir (s/sort-strings (sys-readdir dir))))
+  (def- walk-names ((dir str) (names (list str))) -> (list str) !fs-ro
+    (if (null names) nil
+      (let ((path (cat dir (car names))) (rest (walk-names dir (cdr names))))
+        (cond ((or (equal (car names) ".") (equal (car names) "..")) rest)
+              ((sh/dir-p path) (append (walk (cat path "/")) rest))
+              (t (cons path rest))))))
+
+  ;; The paths that keep? admits.
+  (def- keep ((xs (list str)) (keep? (fn (str) bool))) -> (list str)
+    (cond ((null xs) nil) ((keep? (car xs)) (cons (car xs) (keep (cdr xs) keep?))) (t (keep (cdr xs) keep?))))
+
+  ;; A Typed Alien-S leaf by its name.
+  (def- leaf? ((path str)) -> bool (or (s/ends-with path ".als") (s/ends-with path "_leaf_s.aln")))
+
+  ;; The leaves of the Android hosts at any depth, and the JNI leaf. A new one joins without an edit here.
+  (def android-leaves () -> (list str) !fs-ro
+    (cons "lib/touch/am_jni_leaf_s.aln" (keep (walk "ext/touch/android/") leaf?)))
+
+  ;; The files right in ext/touch/core/. The core has no folders, so a file in one is a stray.
+  (def- core-files () -> (list str) !fs-ro
+    (keep (walk "ext/touch/core/") (lambda ((p str)) -> bool (< (string-find p "/" 15) 0))))
+
+  ;; Every leaf that the test links: those of the core, then those of the Android hosts.
+  (def leaves () -> (list str) !fs-ro
+    (append (keep (core-files) leaf?)
+            (append (keep (walk "lib/touch/") (lambda ((p str)) -> bool (and (leaf? p) (s/starts-with p "lib/touch/am_core_"))))
+                    (android-leaves))))
+
+  ;; Every C file of the core.
+  (def c-files () -> (list str) !fs-ro
+    (keep (core-files) (lambda ((p str)) -> bool (s/ends-with p ".c"))))
+
+  ;; Native and Alien sources that this test does not link, by directory and reason.
+  (def- untested () -> (list (pair str (list str)))
+    (list
+      ;; The JNI bridges need a JVM. tests/touch/leaf_s and tests/touch/unit/android_sdk run them on one and on a mock.
+      (cons "ext/touch/android/"
+        (list "am_jni_bridge.c" "am_touch_jni_abi.aln" "am_touch_jni_bridge.aln" "am_touch_jni_host.aln" "am_touch_jni_sdk.aln"))
+      ;; iOS gives its heap addresses no tag. tests/touch/leaf_s/test_ios_leaf_s.aln runs this leaf.
+      (cons "lib/touch/" (list "am_ios_leaf_s.aln"))
+      ;; The mock iOS host, which runs on the machine of the developer in place of UIKit.
+      (cons "lib/touch/" (list "ios_mock.aln" "host_mods/ios_mock_ffi.aln"))
+      ;; Hosted compilers and generators, which run on the machine of the developer: the front end, the bytecode writer, and
+      ;; the ARM64, C11, Kotlin, Swift and Wasm back ends.
+      (cons "lib/touch/"
+        (list "aot_arm64.aln" "aot_arm64_emit.aln" "aot_arm64_enc.aln" "aot_arm64_mir.aln" "aot_arm64_opt.aln"
+              "aot_arm64_stubs.aln" "aot_c11.aln" "aot_c11_emit.aln" "aot_direct_native.aln" "aot_emit_util.aln" "aot_kotlin.aln"
+              "aot_kotlin_compose.aln" "aot_kotlin_rt.aln" "aot_kotlin_ui.aln" "aot_kotlin_ui_min.aln" "aot_kotlin_wire.aln"
+              "aot_native_common.aln" "aot_native_features.aln" "aot_swift.aln" "aot_swift_rt.aln" "aot_swift_ui.aln"
+              "aot_swift_ui_min.aln" "aot_swift_views.aln" "aot_swift_wire.aln" "aot_wasm32.aln" "aot_wasm32_enc.aln"
+              "aot_wasm32_eq.aln" "aot_wasm32_link.aln" "aot_wasm32_opt.aln" "aot_wasm32_stubs.aln" "bc_emit.aln" "fe.aln"
+              "fe_builtins.aln" "fe_emit.aln" "fe_sexpr.aln" "gen_proto_ids.aln" "inc_compile.aln" "layout_v2.aln"
+              "proto_ids.aln"))
+      ;; Hosted tools: the desktop host, the development server, project files, the web bundle and the package check.
+      (cons "lib/touch/host_mods/"
+        (list "desktop_host.aln" "dev_server.aln" "devtools.aln" "native_project.aln" "offline_sync.aln" "web_bundle.aln"
+              "web_bundle_lex.aln"))
+      (cons "lib/touch/pack_mods/" (list "apk_check.aln"))
+      ;; The reference engine on the values of the Alien runtime, which holds no address of the C heap.
+      (cons "lib/touch/reconcile_mods/"
+        (list "reconcile.aln" "reconcile_dryrun.aln" "reconcile_props.aln" "reconcile_wire.aln"))
+      (cons "lib/touch/runtime_mods/"
+        (list "ambp_stream.aln" "anim.aln" "app.aln" "bridges.aln" "codec.aln" "dsl.aln" "layout.aln" "mvc.aln" "primitives.aln"
+              "ui.aln" "verify_touch.aln"))))
+
+  ;; The paths of `untested`.
+  (def- under ((dir str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat dir (car names)) (under dir (cdr names)))))
+  (def- untested-paths ((groups (list (pair str (list str))))) -> (list str)
+    (if (null groups) nil
+      (append (under (car (car groups)) (cdr (car groups))) (untested-paths (cdr groups)))))
+
+  ;; Files that hold no code for the phone to link, by their endings. A file of any other kind must be accounted for.
+  (def- passive? ((path str)) -> bool
+    (or (s/ends-with path ".h")
+        (and (s/starts-with path "ext/touch/android/")
+             (or (s/ends-with path ".java") (s/ends-with path ".kt") (s/ends-with path ".xml") (s/ends-with path ".md")
+                 (s/ends-with path "/CMakeLists.txt") (s/ends-with path "/consumer-rules.pro")))
+        (and (s/starts-with path "lib/touch/") (or (s/ends-with path ".lean") (s/ends-with path ".pins")))))
+
+  ;; The members of xs that are not in ys.
+  (def- missing ((xs (list str)) (ys (list str))) -> (list str) (keep xs (lambda ((x str)) -> bool (not (member x ys)))))
+
+  ;; Fail on a file that nothing accounts for and on an entry of `untested` without a file.
+  (def check-inventory! () -> bool (!fs-ro !io)
+    (let* ((files (append (walk "ext/touch/core/") (append (walk "ext/touch/android/") (walk "lib/touch/"))))
+           (skipped (untested-paths (untested))) (known (append (leaves) (append (c-files) skipped)))
+           (stray (missing (keep files (lambda ((p str)) -> bool (not (passive? p)))) known)) (stale (missing skipped files)))
+      (cond (stray (error (cat "tagged heap inventory: neither linked nor listed in tagged_inventory.aln: "
+                               (s/join-nonempty stray " "))))
+            (stale (error (cat "tagged heap inventory: listed in tagged_inventory.aln, but gone: " (s/join-nonempty stale " "))))
+            (t t))))
+
+  ;; A parameter: its name, its type and whether it is an address. A function: its symbol, its parameters and whether its result
+  ;; is an address.
+  (type param (tuple str str bool))
+  (type func (tuple str (list param) bool))
+
+  ;; Parameters that hold an address as a number, which their types do not show: an app handle, a vtable, a payload source
+  ;; and a class reference.
+  (def- number-addresses () -> (list (pair str str))
+    (list (cons "am_jni_s_slots" "handle") (cons "am_jni_s_registry" "vt") (cons "am_jni_s_check_len" "c")
+          (cons "am_jni_s_check_args" "c") (cons "am_and_s_array_class_publish" "ref")))
+
+  ;; Functions whose result is an address, in place of a parameter "".
+  (def- address-results () -> (list (pair str str))
+    (list (cons "am_jni_s_registry" "") (cons "am_and_s_array_class_load" "") (cons "am_and_s_array_class_publish" "")))
+
+  ;; The parameters of the function name: the name of each, its type and whether it is an address.
+  (def- params-of ((name str) (params any)) -> (list param)
+    (if (not (pairp params)) nil
+      (let* ((p (car params)) (type (cadr p)))
+        (cons (vec (str (car p)) (str type)
+                   (if (or (and (pairp type) (member (car type) '(ptr slice)))
+                           (member (cons name (str (car p))) (number-addresses))) t nil))
+              (params-of name (cdr params))))))
+  (def- takes-address? ((ps (list param))) -> bool (and ps (or (at (car ps) 2) (takes-address? (cdr ps)))))
+
+  ;; The exported functions among these forms of a leaf that take or return an address: (def name (params) ...), not def-.
+  (def- wanted ((forms any)) -> (list func)
+    (cond ((null forms) nil)
+          ((and (pairp (car forms)) (eq (car (car forms)) 'def))
+           (let* ((name (str (cadr (car forms)))) (ps (params-of name (car (cddr (car forms)))))
+                  (result (if (member (cons name "") (address-results)) t nil)) (rest (wanted (cdr forms))))
+             (if (or result (takes-address? ps)) (cons (vec name ps result) rest) rest)))
+          (t (wanted (cdr forms)))))
+  (def- names-of ((fs (list func))) -> (list str)
+    (if (null fs) nil (cons (at (car fs) 0) (names-of (cdr fs)))))
+
+  ;; Those of every Android leaf, in the order of the leaves.
+  (def- functions-in ((srcs (list str))) -> (list func) !fs-ro
+    (if (null srcs) nil (append (wanted (parse-lisp (read-file (car srcs)))) (functions-in (cdr srcs)))))
+  (def functions () -> (list func) !fs-ro (functions-in (android-leaves)))
+
+  ;; Whether a function name with this parameter is among fs. A list above must not name one that is gone.
+  (def- param-names ((ps (list param))) -> (list str)
+    (if (null ps) nil (cons (at (car ps) 0) (param-names (cdr ps)))))
+  (def- has? ((fs (list func)) (name str) (param str)) -> bool
+    (and fs (or (and (equal (at (car fs) 0) name) (or (equal param "") (member param (param-names (at (car fs) 1)))) t)
+                (has? (cdr fs) name param))))
+  (def- check-entries! ((fs (list func)) (xs (list (pair str str)))) -> bool !io
+    (cond ((null xs) t) ((has? fs (car (car xs)) (cdr (car xs))) (check-entries! fs (cdr xs)))
+          (t (error (cat "tagged heap coverage: listed in tagged_inventory.aln, but gone: " (car (car xs)) " " (cdr (car xs)))))))
+
+  ;; Whether form calls name anywhere.
+  (def- calls? ((form any) (name any)) -> bool
+    (and (pairp form) (or (eq (car form) name) (calls-in? form name))))
+  (def- calls-in? ((forms any) (name any)) -> bool
+    (and (pairp forms) (or (calls? (car forms) name) (calls-in? (cdr forms) name))))
+
+  ;; An (extern-c alias "symbol" ...) form.
+  (def- extern? ((form any)) -> bool (and (pairp form) (eq (car form) 'extern-c)))
+
+  ;; The symbols that a module binds with extern-c and calls. A binding without a call does not count.
+  (def- called ((forms any) (body any)) -> (list str)
+    (cond ((not (pairp forms)) nil)
+          ((and (extern? (car forms)) (calls-in? body (cadr (car forms))))
+           (cons (car (cddr (car forms))) (called (cdr forms) body)))
+          (t (called (cdr forms) body))))
+  (def- bodies ((forms any)) -> any
+    (cond ((not (pairp forms)) nil) ((extern? (car forms)) (bodies (cdr forms))) (t (cons (car forms) (bodies (cdr forms))))))
+
+  ;; The symbols that the files call.
+  (def- called-by ((files (list str))) -> (list str) !fs-ro
+    (if (null files) nil
+      (let ((forms (cddr (car (parse-lisp (read-file (car files)))))))
+        (append (called forms (bodies forms)) (called-by (cdr files))))))
+
+  ;; Each leaf needs a function to call, or its count would grow without a check, and a call of each of them.
+  (def- check-leaves! ((srcs (list str)) (have (list str)) (n i64)) -> i64 (!fs-ro !io)
+    (if (null srcs) n
+      (let* ((want (names-of (wanted (parse-lisp (read-file (car srcs)))))) (gap (missing want have)))
+        (cond ((null want)
+               (error (cat "tagged heap coverage: no function of " (car srcs) " takes an address, so nothing here tests it")))
+              (gap (error (cat "tagged heap coverage: no tagged_android*.aln file calls these functions of " (car srcs) ": "
+                               (s/join-nonempty gap " "))))
+              (t (check-leaves! (cdr srcs) have (fx+ n (len want))))))))
+
+  ;; Fail unless the tagged_android*.aln files in dir call every wanted function of the Android leaves. Gives their number.
+  (def check-calls! ((dir str)) -> i64 (!fs-ro !io)
+    (check-entries! (functions) (append (number-addresses) (address-results)))
+    (check-leaves! (android-leaves)
+                   (called-by (keep (walk dir) (lambda ((p str)) -> bool (s/starts-with p (cat dir "tagged_android")))))
+                   0)))

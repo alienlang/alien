@@ -8,7 +8,7 @@
 (static-i64 used 0)      ; bytes given out
 (static-i64 tag 0)       ; the top byte of every block address, in place
 (static-i64 live 0)      ; blocks given out and not freed
-(static-i64 bad_frees 0) ; double-free or corrupt-header events seen by tagged_free
+(static-i64 bad_frees 0) ; frees of anything but a live block, null excepted
 
 ;; 16-byte block header layout: word 0 holds the requested size, word 1 holds the state magic.
 ;; Start an empty heap on n zeroed bytes at base, which is 16-byte aligned. The first 256 bytes are the test counters.
@@ -20,7 +20,7 @@
 ;; Blocks that were not freed through the pointer the heap gave out.
 (def tagged_heap_live () -> i64 (return (static-get live)))
 
-;; Double-free or corrupt-header events rejected by tagged_free.
+;; Frees that tagged_free refused.
 (def tagged_heap_bad_frees () -> i64 (return (static-get bad_frees)))
 
 ;; Typed pointers to two addresses.
@@ -44,20 +44,21 @@
   (if (!= (umulh n size) 0) (return 0))
   (return (call-leaf tagged_malloc (* n size))))
 
-;; free. A pointer that lost its tag or that the pool never held stays in the live count. A double-free or corrupt header
-;; increments bad_frees, leaves live unchanged and returns -1 so it cannot hide a leak.
+;; free. The start of a block that is live, tag included, ends the block. A newest block of 0 bytes starts at the end of the
+;; used pool. Null is ignored. Any other address (freed, unaligned, without its tag, inside a block, or from the stack or
+;; another heap) leaves live as it was, counts in bad_frees and returns -1, so it cannot hide a leak.
 (def tagged_free ((p i64)) -> i64
   (if (= p 0) (return 0))
   (let* ((raw i64 (bit-xor p (static-get tag))) (off i64 (- raw (static-get pool))))
-    (if (and (u>= off 272) (u< off (static-get used)) (= (bit-and off 15) 0))
+    (if (and (u>= off 272) (u<= off (static-get used)) (= (bit-and off 15) 0))
       (let-mv ((head (ptr u64 mut)) (none i64)) (call-leaf word-at (- raw 16))
-        (if (!= (ptr-load-u64 head 1) 0x414c495645424c4b)
+        (if (= (ptr-load-u64 head 1) 0x414c495645424c4b)
           (progn
-            (static-set! bad_frees (+ (static-get bad_frees) 1))
-            (return -1)))
-        (ptr-put-u64! head 1 0x4652454544424c4b)
-        (static-set! live (- (static-get live) 1)))))
-  (return 0))
+            (ptr-put-u64! head 1 0x4652454544424c4b)
+            (static-set! live (- (static-get live) 1))
+            (return 0))))))
+  (static-set! bad_frees (+ (static-get bad_frees) 1))
+  (return -1))
 
 ;; realloc, which always moves the block.
 (def tagged_realloc ((p i64) (n i64)) -> i64

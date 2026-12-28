@@ -1,0 +1,60 @@
+;;; Sign checks to plant in copies of the leaves: a leaf, its text, the text with the fault, and the case that must then pass
+;;; on plain addresses and fail on tagged ones.
+(module tagged_faults
+  (export faults driver-faults)
+
+  ;; Faults in the leaves of the core. The first checks a value; the others take a negative address of a record for an error.
+  (def- core-faults () -> (list (tuple str str str str))
+    (list (vec "lib/touch/am_core_reload_leaf_s.aln" "(if (< (len h) 8) (return -1))\n  (let ((p i64 (- (- v base) tag))"
+               "(if (or (< v 0) (< (len h) 8)) (return -1))\n  (let ((p i64 (- (- v base) tag))" "migrate")
+          (vec "ext/touch/core/am_codec_leaf_s.als" "(let ((n i64 (len d)) (p i64 2))"
+               "(if (< (ptr-addr types) 0) (return -22))\n  (let ((n i64 (len d)) (p i64 2))" "app")
+          (vec "ext/touch/core/am_reload_leaf_s.als" "(if (or (slice-null? dst) (slice-null? ev) (<= (len ev) 0)"
+               "(if (or (< (ptr-addr off) 0) (slice-null? dst) (slice-null? ev) (<= (len ev) 0)" "reload")
+          (vec "ext/touch/core/am_layout_leaf_s.aln" "(if (or (ptr-null? vl) (<= y 0)) (return 0))"
+               "(if (or (< (ptr-addr vl) 0) (<= y 0)) (return 0))" "varlist")
+          (vec "ext/touch/core/am_anim_abi.als" "(if (not (ptr-null? vel)) (ptr-put-f64! vel 0 (load-f64 s 8)))"
+               "(if (> (ptr-addr vel) 0) (ptr-put-f64! vel 0 (load-f64 s 8)))" "anim")))
+
+  ;; Faults in the JNI leaf: an app handle, a payload source in two plans, the bytes of a staged event, and an array.
+  (def- jni-faults () -> (list (tuple str str str str))
+    (let ((leaf "lib/touch/am_jni_leaf_s.aln"))
+      (list (vec leaf "(if (or (= tid 0) (= handle 0)) (return 0))" "(if (or (= tid 0) (<= handle 0)) (return 0))" "jni")
+            (vec leaf "(and (> a 0) (= c 0))) 0 1)))" "(and (> a 0) (<= c 0))) 0 1)))" "jni")
+            (vec leaf "(return (if (or (= d -1) (< d -2)" "(return (if (or (< c 0) (= d -1) (< d -2)" "jni")
+            (vec leaf "(put! staged (+ 12 i) (at amev i))"
+                 "(put! staged (+ 12 i) (if (< (slice-addr amev) 0) 0 (at amev i)))" "jni")
+            (vec leaf "(if (or (ptr-null? tops) (ptr-null? heights)) (return 0))"
+                 "(if (or (<= (ptr-addr tops) 0) (ptr-null? heights)) (return 0))" "jni"))))
+
+  ;; The start of the property function after its first check, which tells it from the other functions with that check.
+  (def- prop-start () -> str
+    (cat " (< st_len 36) (ptr-null? out)) (return 0))\n  (ptr-put-i64! out 0 0)\n  (ptr-put-i64! out 1 0)\n"
+         "  (let* ((flags"))
+
+  ;; Faults in the host and SDK leaves: fields of an event, a node, a pinned array, a file and a state with its output.
+  (def- host-faults () -> (list (tuple str str str str))
+    (let ((sdk "ext/touch/android/sdk/am_sdk_leaf_s.aln"))
+      (list (vec "ext/touch/android/am_android_leaf_s.aln" "(if (or (< (len f) 104) (< mode 0) (> mode 2)) (return -1))"
+                 "(if (or (< (slice-addr f) 0) (< (len f) 104) (< mode 0) (> mode 2)) (return -1))" "host")
+            (vec sdk "(if (or (ptr-null? st) (< st_len 36)) (return -1))\n  (let ((i i64 0))"
+                 "(if (or (<= (ptr-addr st) 0) (< st_len 36)) (return -1))\n  (let ((i i64 0))" "sdk-view")
+            (vec sdk "(if (and (> prev_n 0) (ptr-null? prev)) (return 0))"
+                 "(if (and (> prev_n 0) (<= (ptr-addr prev) 0)) (return 0))" "sdk-view")
+            (vec sdk "(if (or (ptr-null? data) (<= data_len 0)) (return 0))"
+                 "(if (or (<= (ptr-addr data) 0) (<= data_len 0)) (return 0))" "sdk-view")
+            (vec sdk (cat "(if (or (ptr-null? st)" (prop-start)) (cat "(if (or (<= (ptr-addr st) 0)" (prop-start)) "sdk-view"))))
+
+  ;; All of them.
+  (def faults () -> (list (tuple str str str str)) (append (core-faults) (append (jni-faults) (host-faults))))
+
+  ;; Edits of tagged_android.aln that keep every check of the driver and lose coverage: a call that never runs, an address
+  ;; without its tag, and a published class that is never read back. Each is a text, the text with the edit, and the only gap
+  ;; that the counts must then show.
+  (def driver-faults () -> (list (tuple str str str))
+    (let ((narrow "(eq! (a-narrow wide thin 4) 1 \"narrow units\")")
+          (load "(eq! (a-class-load (car kinds)) ref \"published class\")"))
+      (list (vec narrow (cat "(if nil " narrow " nil)") "am_and_s_uri_narrow: never called")
+            (vec narrow "(eq! (a-narrow (mod wide 72057594037927936) thin 4) 1 \"narrow units\")"
+                 "am_and_s_uri_narrow: no 0xb4 address in wide")
+            (vec load (cat "(if (fx= top 0) " load " nil)") "am_and_s_array_class_load: returned no 0xb4 address")))))

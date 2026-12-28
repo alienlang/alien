@@ -1,18 +1,24 @@
 ;;; The Touch core on a heap whose addresses are negative as signed numbers. Each case runs twice in one process, first with
 ;;; plain addresses and then with the top byte 0xb4 that Android 11 and later give on arm64, and must produce the same
 ;;; bytes. A case fails by an error, a trap or a changed line. test_arm64_tagged_heap.aln links this file with every leaf
-;;; and C file of the engine. AArch64 ignores the top byte; on x86-64, tests/game/android_tbi_s.aln emulates that.
+;;; and C file of the engine and every leaf of the Android hosts. AArch64 ignores the top byte; on x86-64, tests/game/android_tbi_s.aln emulates that.
 
 (import touch_ffi_core :as fc)
 (import tagged_common :only (eq!))
 (import tagged_engine :only (case-values case-turns case-app case-reload case-migrate))
 (import tagged_leaves :only (case-codec case-layout case-varlist case-gestures case-native case-anim))
+(import tagged_android :only (case-jni case-host))
+(import tagged_android_state :only (case-ledgers case-dispatch))
+(import tagged_android_sdk :only (case-sdk-view case-sdk-input))
 
 ;; The heap under test, and the C library that it hides.
 (extern-c real-calloc "__real_calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c heap-open "tagged_heap_open" ((base c-ptr) (n i64) (top i64)) -> i64)
 (extern-c heap-live "tagged_heap_live" () -> i64)
 (extern-c heap-bad-frees "tagged_heap_bad_frees" () -> i64)
+;; The counts of the calls that reach the Android leaves: tagged_recorder.als.
+(extern-c probe-open "tagged_probe_open" ((table c-ptr)) -> i64)
+(extern-c probe-count "tagged_probe_count" () -> i64)
 (extern-c t-malloc "tagged_malloc" ((n i64)) -> c-ptr)
 (extern-c t-free "tagged_free" ((p c-ptr)) -> i64)
 (extern-c c-exit "exit" ((status i32)) -> void)
@@ -28,7 +34,9 @@
         ((equal name "reload") (case-reload)) ((equal name "migrate") (case-migrate)) ((equal name "codec") (case-codec))
         ((equal name "layout") (case-layout)) ((equal name "varlist") (case-varlist))
         ((equal name "gestures") (case-gestures)) ((equal name "native") (case-native))
-        ((equal name "anim") (case-anim)) (t (error (cat "no case " name)))))
+        ((equal name "anim") (case-anim)) ((equal name "jni") (case-jni top)) ((equal name "host") (case-host))
+        ((equal name "ledgers") (case-ledgers)) ((equal name "dispatch") (case-dispatch))
+        ((equal name "sdk-view") (case-sdk-view)) ((equal name "sdk-input") (case-sdk-input)) (t (error (cat "no case " name)))))
 
 ;; Run every case on a heap with this top byte. A case must free all its blocks cleanly through the pointers it got. The
 ;; name goes out first, because a trap in the engine ends the process.
@@ -36,7 +44,7 @@
   (if (null cases) nil
     (let* ((_ (print (cat (if (fx= top 0) "plain " "tagged ") (car cases)))) (d (run-case (car cases) top module)))
       (eq! (heap-live) 0 (cat (car cases) " blocks not freed"))
-      (eq! (heap-bad-frees) 0 (cat (car cases) " double-free or corrupt header"))
+      (eq! (heap-bad-frees) 0 (cat (car cases) " invalid frees"))
       (cons d (run-all (cdr cases) top module)))))
 
 ;; Both runs must have written the same bytes in every case.
@@ -47,34 +55,50 @@
                    (cat (car cases) " differs on tagged addresses\n" (car plain) "\n" (car tagged)))
       (same! (cdr cases) (cdr plain) (cdr tagged)))))
 
-;; Open a new zeroed pool via calloc and run the cases on it.
-(def- on-heap ((cases (list str)) (top i64) (module str)) -> (list str) (!io !ffi)
+;; The counts of n functions at p as words of a line.
+(def- counts ((p int) (n i64)) -> str !ffi
+  (if (fx= n 0) ""
+    (cat " " (str (ffi-read-i64 p 0)) " " (str (ffi-read-i64 p 8)) " " (str (ffi-read-i64 p 16))
+         (counts (ffi-ptr-add p 24) (fx- n 1)))))
+
+;; Open a new zeroed pool via calloc and run the cases on it, with the calls of the Android leaves counted in table.
+(def- on-heap ((cases (list str)) (top i64) (module str) (table int)) -> (list str) (!io !ffi)
   (let ((pool (real-calloc 1 (pool-bytes))))
     (if (or (= pool 0) (not (= (mod pool 16) 0))) (error "no pool") nil)
     (heap-open pool (pool-bytes) top)
+    (probe-open table)
     (run-all cases top module)))
 
-;; Prove tagged_free rejects double-free and cannot decrement live twice to hide a leak.
+;; Prove that tagged_free takes each live block once, one of 0 bytes included, and counts every other address: a freed block, a
+;; block without its tag, the inside of a block, and memory that the pool never held.
 (def- self-check-heap ((top i64)) -> i64 (!io !ffi)
-  (let ((buf (real-calloc 1 4096)))
-    (if (or (= buf 0) (not (= (mod buf 16) 0))) (error "no self-check buf") nil)
+  (let ((buf (real-calloc 1 4096)) (foreign (real-calloc 1 64)))
+    (if (or (= buf 0) (= foreign 0) (not (= (mod buf 16) 0))) (error "no self-check buf") nil)
     (heap-open buf 4096 top)
-    (let ((a (t-malloc 32)) (b (t-malloc 32)))
+    (let ((a (t-malloc 32)) (b (t-malloc 32))
+          (refused! (lambda ((p int) (bad i64) (what str)) -> bool
+                      (eq! (t-free p) -1 (cat "heap self-check " what))
+                      (eq! (heap-live) 1 (cat "heap self-check live after " what))
+                      (eq! (heap-bad-frees) bad (cat "heap self-check bad_frees after " what)))))
       (eq! (heap-live) 2 "heap self-check live after alloc")
-      (eq! (heap-bad-frees) 0 "heap self-check bad_frees before free")
       (eq! (t-free a) 0 "heap self-check first free")
       (eq! (heap-live) 1 "heap self-check live after first free")
-      (eq! (t-free a) -1 "heap self-check double-free rejected")
-      (eq! (heap-live) 1 "heap self-check live unchanged after double-free")
-      (eq! (heap-bad-frees) 1 "heap self-check bad_frees after double-free")
-      (if (not (fx= top 0))
-        (progn
-          (t-free (- b (* top 72057594037927936)))
-          (eq! (heap-live) 1 "heap self-check tag-stripped free ignored"))
-        nil)
+      (eq! (heap-bad-frees) 0 "heap self-check bad_frees after first free")
+      (refused! a 1 "double free")
+      (refused! (ffi-ptr-add b 8) 2 "unaligned free")
+      (refused! (ffi-ptr-add b 16) 3 "free inside a block")
+      (refused! foreign 4 "foreign free")
+      (refused! (ffi-ptr-add b 4096) 5 "free past the pool")
+      (if (fx= top 0) nil (refused! (- b (* top 72057594037927936)) 6 "tag-stripped free"))
+      (eq! (t-free 0) 0 "heap self-check null free")
       (eq! (t-free b) 0 "heap self-check final free")
-      (eq! (heap-live) 0 "heap self-check live after final free")
-      0)))
+      (let ((z (t-malloc 0)))
+        (eq! (heap-live) 1 "heap self-check live 0-byte block")
+        (eq! (t-free z) 0 "heap self-check free of the newest 0-byte block")
+        (eq! (heap-live) 0 "heap self-check live after final free")
+        (eq! (t-free z) -1 "heap self-check double free of a 0-byte block")
+        (eq! (heap-bad-frees) (if (fx= top 0) 6 7) "heap self-check bad_frees at the end")
+        0))))
 
 ;; Install the named handler where the x86-64 emulation is linked in. The struct is the 152-byte glibc sigaction, with
 ;; SA_SIGINFO.
@@ -95,8 +119,11 @@
   (let ((ok (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step")))
         (module (read-file "tagged_app.ambc")) (cases (lines (read-file "cases"))))
     (if (not ok) (error "sigaction") nil)
-    (let ((plain (on-heap cases 0 module)))
-      (same! cases plain (on-heap cases 180 module))
+    (let* ((n (probe-count)) (untagged (real-calloc n 24)) (tagged (real-calloc n 24))
+           (plain (on-heap cases 0 module untagged)))
+      (same! cases plain (on-heap cases 180 module tagged))
+      (print (cat "coverage plain" (counts untagged n)))
+      (print (cat "coverage tagged" (counts tagged n)))
       (let ((checks (fc/test-checks)))
         (self-check-heap 0)
         (self-check-heap 180)
