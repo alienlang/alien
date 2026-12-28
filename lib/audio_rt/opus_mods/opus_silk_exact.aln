@@ -117,62 +117,6 @@
   (def- silk-bwexpander-32 ((ar i64-vec) (d i64) (chirp-q16 i64)) -> i64-vec
     (bwe32-loop (clone-i64 ar (i64-vec-make d 0) 0 d) 0 d chirp-q16 (fx- chirp-q16 65536)))
 
-  ;; Ordering index for `silk_NLSF2A` (`order = 10` or `16`).
-  (def- nlsf2a-ord ((d i64) (k i64)) -> i64
-    (if (fx= d 16)
-      (case k (0 0) (1 15) (2 8) (3 7) (4 4) (5 11) (6 12) (7 3) (8 2) (9 13) (10 10) (11 5) (12 6) (13 9) (14 14) (else 1))
-      (case k (0 0) (1 9) (2 6) (3 3) (4 4) (5 5) (6 8) (7 1) (8 2) (else 7))))
-
-  ;; Convert Q15 NLSFs to ordered `2*cos(LSF)` in QA=16 (`cos_LSF_QA`).
-  (def- nlsf-to-cos ((nlsf i64-vec) (ctab i64-vec) (d i64) (k i64) (dst !i64-vec)) -> i64-vec
-    (if (fx>= k d)
-      dst
-      (let* ((v (i64-vec-ref nlsf k))
-             (fi (imin 127 (imax 0 (fxshr v 8))))
-             (ff (fx- v (fxshl fi 8)))
-             (cv (i64-vec-ref ctab fi))
-             (dl (fx- (i64-vec-ref ctab (fx+ fi 1)) cv))
-             (cqa (st/silk-rshift-round (fx+ (fxshl cv 8) (fx* dl ff)) 4)))
-        (nlsf-to-cos nlsf ctab d (fx+ k 1) (i64-vec-set dst (nlsf2a-ord d k) cqa)))))
-
-  ;; Inner loop of `silk_NLSF2A_find_poly`.
-  (def- poly-inner ((out !i64-vec) (ftmp i64) (n i64)) -> !i64-vec
-    (if (fx<= n 1)
-      out
-      (let* ((on (i64-vec-ref out n))
-             (on1 (i64-vec-ref out (fx- n 1)))
-             (on2 (i64-vec-ref out (fx- n 2)))
-             (nv (fx+ on (fx- on2 (st/silk-rshift-round (fx* ftmp on1) 16)))))
-        (poly-inner (i64-vec-set out n nv) ftmp (fx- n 1)))))
-
-  ;; Outer loop of `silk_NLSF2A_find_poly`.
-  (def- poly-outer ((out !i64-vec) (clsf i64-vec) (off i64) (k i64) (dd i64)) -> i64-vec
-    (if (fx>= k dd)
-      out
-      (let* ((ftmp (i64-vec-ref clsf (fx+ off (fxshl k 1))))
-             (ok1 (i64-vec-ref out (fx- k 1)))
-             (ok (i64-vec-ref out k))
-             (okp1 (fx- (fxshl ok1 1) (st/silk-rshift-round (fx* ftmp ok) 16)))
-             ((o1 !i64-vec) (poly-inner (i64-vec-set out (fx+ k 1) okp1) ftmp k))
-             (o1-v (i64-vec-ref o1 1)))
-        (poly-outer (i64-vec-set o1 1 (fx- o1-v ftmp)) clsf off (fx+ k 1) dd))))
-
-  ;; Build `a32_QA1` from even/odd polynomials `P` and `Q`.
-  (def- poly-to-a32 ((p i64-vec) (q i64-vec) (d i64) (dd i64) (k i64) (dst !i64-vec)) -> i64-vec
-    (if (fx>= k dd)
-      dst
-      (let* ((pt (fx+ (i64-vec-ref p (fx+ k 1)) (i64-vec-ref p k)))
-             (qt (fx- (i64-vec-ref q (fx+ k 1)) (i64-vec-ref q k))))
-        (poly-to-a32 p q d dd (fx+ k 1)
-                     (i64-vec-set (i64-vec-set dst k (fx- (fx- 0 qt) pt)) (fx- (fx- d k) 1) (fx- qt pt))))))
-
-  ;; Find `(maxabs, idx)` in `a32[0..d)`.
-  (def- a32-maxabs ((a i64-vec) (k i64) (d i64) (mx i64) (mi i64)) -> (values i64 i64)
-    (if (fx>= k d)
-      (values mx mi)
-      (let ((av (_cu/iabs (i64-vec-ref a k))))
-        (if (fx> av mx) (a32-maxabs a (fx+ k 1) d av k) (a32-maxabs a (fx+ k 1) d mx mi)))))
-
   ;; Round `a32` (Q17) to `a12` (Q12) and optionally saturate + write back `a32` on iteration 10.
   (def- a32-to-q12 ((a i64-vec) (k i64) (d i64) (clip-p bool) (a12 !i64-vec) (a32-o !i64-vec)) -> (values i64-vec i64-vec)
     (if (fx>= k d)
@@ -186,7 +130,7 @@
   (def- lpc-fit-exact ((a i64-vec) (d i64) (it i64)) -> (values i64-vec i64-vec)
     (if (fx>= it 10)
       (a32-to-q12 a 0 d t (i64-vec-make d 0) (i64-vec-make d 0))
-      (bind (mx0 idx) (a32-maxabs a 0 d 0 0)
+      (bind (mx0 idx) (st/a32-maxabs a 0 d 0 0)
         (let ((mx (st/silk-rshift-round mx0 5)))
           (if (fx<= mx 32767)
             (a32-to-q12 a 0 d nil (i64-vec-make d 0) (i64-vec-make d 0))
@@ -247,13 +191,7 @@
 
   ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` using precomputed cosine table `ctab`.
   (def silk-nlsf2a-exact-fast ((ctab i64-vec) (nlsf i64-vec) (d i64)) -> i64-vec
-    (let* ((dd (fxshr d 1))
-           (clsf (nlsf-to-cos nlsf ctab d 0 (i64-vec-make d 0)))
-           ((p0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 0))))
-           ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
-           (p (poly-outer p0 clsf 0 1 dd))
-           (q (poly-outer q0 clsf 1 1 dd))
-           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+    (let ((a32 (st/silk-nlsf2a-q17 ctab nlsf d)))
       (bind (a12 a32-fit) (lpc-fit-exact a32 d 0)
         (lpc-stabilize-exact a12 a32-fit d 0))))
 

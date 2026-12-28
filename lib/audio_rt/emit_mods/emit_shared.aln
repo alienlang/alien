@@ -9,7 +9,7 @@
     build-reg-info simplify-iexpr-with match-pack4-load-with
     GemvStep GemvStep-reg GemvStep-wrn GemvStep-inv GemvStep-stride GemvStep-coff GemvStep-fused
     find-reg-loop slab-f32-off const-f32-p ix-free-p split-lin-ix
-    match-mul-pair match-gemv-stmt parse-gemv-steps
+    match-mul-pair match-gemv-stmt parse-gemv-steps split-n-stmts
     match-splat4-let parse-splat-head parse-xcorr-grps parse-xcorr4x4-groups
     RoChan RoChan-is-ring RoChan-ch RoChan-rn RoChan-off
     RoPlan RoPlan-idx-rn RoPlan-idx-off RoPlan-blk-sz RoPlan-mask-p RoPlan-chans
@@ -20,6 +20,7 @@
     finite-float-lit best-scored-key find-region-reset)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.f32_exact :as fe)
@@ -46,37 +47,12 @@
 
   ;; Collect delay line names referenced inside statement list `ss`.
   (def used-delays-stmts ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (used-delays-stmts (cdr ss)
-        (match (car ss)
-          ((ir/SDelayWrite ln e) (used-delays-expr e (if (null (member ln acc)) (cons ln acc) acc)))
-          ((ir/SLet _ _ e) (used-delays-expr e acc))
-          ((ir/SSet _ e) (used-delays-expr e acc))
-          ((ir/SStore _ _ _ e) (used-delays-expr e acc))
-          ((ir/SOut _ e) (used-delays-expr e acc))
-          ((ir/SIf c th el) (used-delays-stmts el (used-delays-stmts th (used-delays-expr c acc))))
-          ((ir/SFor _ _ b) (used-delays-stmts b acc))
-          ((ir/SLoopExit _ _ ex b) (used-delays-stmts b (used-delays-expr ex acc)))))))
+    (ih/used-delays-stmts ss acc))
 
-  ;; Collect delay line names referenced inside expression `e`.
-  (def- used-delays-expr ((e ir/Expr) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XDelayRead ln d) (used-delays-expr d (if (null (member ln acc)) (cons ln acc) acc)))
-      ((ir/XFBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XFUn _ _ a) (used-delays-expr a acc))
-      ((ir/XFma _ a b c) (used-delays-expr c (used-delays-expr b (used-delays-expr a acc))))
-      ((ir/XFCmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIUn _ _ a) (used-delays-expr a acc))
-      ((ir/XICmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XSelect _ m a b) (used-delays-expr b (used-delays-expr a (used-delays-expr m acc))))
-      ((ir/XGuard _ a r) (used-delays-expr r (used-delays-expr a acc)))
-      ((ir/XCvt _ _ _ a) (used-delays-expr a acc))
-      ((ir/XSplat _ a) (used-delays-expr a acc))
-      ((ir/XExtract _ _ a) (used-delays-expr a acc))
-      ((ir/XInsert _ _ a v) (used-delays-expr v (used-delays-expr a acc)))
-      ((ir/XHadd _ a) (used-delays-expr a acc))
-      (_ acc)))
+  ;; Split `ss` after `k` elements into `(head . tail)`.
+  (def split-n-stmts ((ss (list ir/Stmt)) (k i64) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (or (fx<= k 0) (null ss)) (cons (reverse acc) ss)
+      (split-n-stmts (cdr ss) (fx- k 1) (cons (car ss) acc))))
 
   ;; Precompute `step-idx -> (map out-port bool)` of statically non-NaN output ports for all non-XF steps in one O(|IR|) pass.
   (def- precompute-nn-loop ((xfm (map i64 bool)) (sts (list ir/Step)) (si i64) (acc (map i64 (map i64 bool))))

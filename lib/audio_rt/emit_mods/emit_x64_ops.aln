@@ -775,11 +775,6 @@
   (def- f32-finite-nz-p ((bits i64)) -> bool
     (and (f32-finite-p bits) (not (fx= (fxand bits 2147483647) 0))))
 
-  ;; True when IEEE-754 f64 value `v` is finite (not Inf/NaN).
-  (def- f64-finite-p ((v f64)) -> bool
-    (let ((hi (cdr (enc/u64-halves (fe/f64-bits-u v)))))
-      (not (fx= (fxand hi 2146435072) 2146435072))))
-
   ;; True when IEEE-754 f64 value `v` is finite and non-zero.
   (def- f64-finite-nz-p ((v f64)) -> bool
     (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))

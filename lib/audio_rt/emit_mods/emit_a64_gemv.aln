@@ -374,11 +374,6 @@
             (parse-xcorr-steps env vn xnm want-st (cdr ss) iv co fu (cons r seen) (cons gs acc))))
         nil)))
 
-  ;; Split `ss` after `k` elements into `(head . tail)`.
-  (def- split-n-stmts ((ss (list ir/Stmt)) (k i64) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
-    (if (or (fx<= k 0) (null ss)) (cons (reverse acc) ss)
-      (split-n-stmts (cdr ss) (fx- k 1) (cons (car ss) acc))))
-
   ;; Collect accumulator register numbers from `gs` into `acc`.
   (def- collect-step-regs ((gs (list es/GemvStep)) (acc (list i64))) -> (list i64)
     (if (null gs) acc (collect-step-regs (cdr gs) (cons (es/GemvStep-reg (car gs)) acc))))
@@ -434,7 +429,7 @@
                           (not (fx= (car (cdr sp0)) 8)) (not (fx= (car (cdr sp1)) 8))
                           (fx< c0 0) (not (fx= (fxand c0 3) 0)) (not (fx= (cdr (cdr sp1)) (fx+ c0 4))))
                     nil
-                    (let* ((sp (split-n-stmts rest (fxshr (len rest) 1) nil))
+                    (let* ((sp (es/split-n-stmts rest (fxshr (len rest) 1) nil))
                            (lo (parse-xcorr-steps env vn x0 8 (car sp) nil -1 -1 nil nil))
                            (hi (if (null lo) nil
                                  (parse-xcorr-steps env vn x1 8 (cdr sp) nil -1 -1 (collect-step-regs lo nil) nil))))

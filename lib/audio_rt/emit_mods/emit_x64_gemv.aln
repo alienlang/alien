@@ -268,11 +268,6 @@
                      (enc/x-vfp256-rr (enc/x-vfp256-rr ba 0 89 1 0 1) 0 88 rl rl 1)))))
         (emit-xcorr-ymm-muls b1 (cdr ps) fused))))
 
-  ;; Split `ss` into first `k` and remaining elements.
-  (def- split-n-stmts ((ss (list ir/Stmt)) (k i64) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
-    (if (or (fx<= k 0) (null ss)) (cons (reverse acc) ss)
-      (split-n-stmts (cdr ss) (fx- k 1) (cons (car ss) acc))))
-
   ;; Collect accumulator register numbers from `gs` into `acc` (ensures low and high YMM halves use disjoint XMMs).
   (def- collect-gemv-regs ((gs (list es/GemvStep)) (acc (list i64))) -> (list i64)
     (if (null gs) acc (collect-gemv-regs (cdr gs) (cons (es/GemvStep-reg (car gs)) acc))))
@@ -299,7 +294,7 @@
                           (not (fx= s0 8)) (not (fx= s1 8)) (fx< c0 0) (not (fx= c1 (fx+ c0 4))))
                     nil
                     (let* ((half (fxshr (len rest) 1))
-                           (sp (split-n-stmts rest half nil))
+                           (sp (es/split-n-stmts rest half nil))
                            (lo (parse-xcorr-steps env vn x0 (car sp) nil -1 -1 -1 nil nil))
                            (hi (if (null lo) nil
                                  (parse-xcorr-steps env vn x1 (cdr sp) nil -1 -1 -1 (collect-gemv-regs lo nil) nil))))

@@ -43,7 +43,7 @@
     silktables-shell-offsets silktables-sign-icdf silktables-lsf-cos-q12
     silktables-cb-lags-s2 silktables-cb-lags-s2-10 silktables-cb-lags-s3
     silktables-cb-lags-s3-10 silktables-resamp-fir12 silktables-ppb-cost
-    silk-nlsf-unpack-fast silk-nlsf-decode-fast silk-nlsf2a-fast
+    silk-nlsf-unpack-fast silk-nlsf-decode-fast silk-nlsf2a-fast silk-nlsf2a-q17 a32-maxabs
     silk-decode-pitch-fast silk-resamp-up-fast)
 
   (import audio_rt.opus_rc :as rc)
@@ -668,8 +668,8 @@
         (poly-to-a32 p q d dd (fx+ k 1)
                      (i64-vec-set (i64-vec-set dst k (fx- (fx- 0 qt) pt)) (fx- (fx- d k) 1) (fx- qt pt))))))
 
-  ;; Round `a32_QA1` (Q17) into `a_Q12` (Q12) with 16-bit saturation (`silk_LPC_fit` simplified + exact chirp).
-  (def- a32-maxabs ((a i64-vec) (k i64) (d i64) (mx i64) (mi i64)) -> (values i64 i64)
+  ;; Find the first index of the greatest absolute coefficient in `a32`.
+  (def a32-maxabs ((a i64-vec) (k i64) (d i64) (mx i64) (mi i64)) -> (values i64 i64)
     (if (fx>= k d)
       (values mx mi)
       (let ((av (_cu/iabs (i64-vec-ref a k))))
@@ -733,15 +733,19 @@
              (na12 (a32-to-q12 na32 0 d (i64-vec-make d 0))))
         (lpc-stabilize-loop na12 na32 d (fx+ i 1)))))
 
-  ;; Convert Q15 NLSF vector of order `d` (`10` or `16`) to Q12 LPC coefficients (`silk_NLSF2A`).
-  (def silk-nlsf2a ((nlsf i64-vec) (d i64)) -> i64-vec
+  ;; Build Q17 LPC coefficients from a Q15 NLSF vector using the supplied cosine table.
+  (def silk-nlsf2a-q17 ((ctab i64-vec) (nlsf i64-vec) (d i64)) -> i64-vec
     (let* ((dd (fxshr d 1))
-           (clsf (nlsf-to-cos nlsf (silk-lsf-cos-q12) d 0 (i64-vec-make d 0)))
+           (clsf (nlsf-to-cos nlsf ctab d 0 (i64-vec-make d 0)))
            ((p0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 0))))
            ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
            (p (poly-outer p0 clsf 0 1 dd))
-           (q (poly-outer q0 clsf 1 1 dd))
-           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+           (q (poly-outer q0 clsf 1 1 dd)))
+      (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+
+  ;; Convert Q15 NLSF vector of order `d` (`10` or `16`) to Q12 LPC coefficients (`silk_NLSF2A`).
+  (def silk-nlsf2a ((nlsf i64-vec) (d i64)) -> i64-vec
+    (let ((a32 (silk-nlsf2a-q17 (silk-lsf-cos-q12) nlsf d)))
       (bind (a12 a32-fit) (lpc-fit-loop a32 d 0)
         (lpc-stabilize-loop a12 a32-fit d 0))))
 
@@ -1039,14 +1043,7 @@
 
   ;; Cached `silk-nlsf2a` using precomputed `tbl`.
   (def silk-nlsf2a-fast ((tbl SilkTables) (nlsf i64-vec) (d i64)) -> i64-vec
-    (let* ((dd (fxshr d 1))
-           (ctab (silktables-lsf-cos-q12 tbl))
-           (clsf (nlsf-to-cos nlsf ctab d 0 (i64-vec-make d 0)))
-           ((p0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 0))))
-           ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
-           (p (poly-outer p0 clsf 0 1 dd))
-           (q (poly-outer q0 clsf 1 1 dd))
-           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+    (let ((a32 (silk-nlsf2a-q17 (silktables-lsf-cos-q12 tbl) nlsf d)))
       (bind (a12 a32-fit) (lpc-fit-loop a32 d 0)
         (lpc-stabilize-loop a12 a32-fit d 0))))
 

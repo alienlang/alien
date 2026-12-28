@@ -100,9 +100,6 @@
   ;; 2 * pi in f64.
   (def- TWO-PI () -> f64 6.283185307179586476925286766559)
 
-  ;; sqrt(0.5) in f64.
-  (def- INV-SQRT2 () -> f64 0.70710678118654752440084436210485)
-
   ;; Compact Hex Table Decoders (Zero Cons-Cell Code Bloat)
 
   ;; Decode one lowercase ASCII hex digit (`0-9`, `a-f`) to `0..15`.
@@ -812,7 +809,7 @@
   (def celt-renormalise-slice ((v !f64-vec) (base i64) (n i64) (gain f64)) -> !f64-vec
     (renorm-pass v base 0 n gain 0.0))
 
-  ;; Multiply-free 5-param inner butterfly loop for `haar1` (steps `p0 += st2`, hoisted `INV-SQRT2`).
+  ;; Normalized inner butterfly loop for `haar1`, advancing by `st2`.
   (def- haar1-inner ((v !f64-vec) (p0 i64) (end i64) (st i64) (st2 i64)) -> !f64-vec
     (if (fx>= p0 end)
       v

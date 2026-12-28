@@ -530,13 +530,6 @@
             (fx<= (fxand c 2139095040) 1166016512)))
       (_ nil)))
 
-  ;; True when `i32` expr `e` (or a tracked `XVar`) guarantees `BitsIF(e)` is finite in `[-8192, 8192]`.
-  (def- bits-if-s14-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (or (i32-bits-s14-p e)
-        (match e
-          ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bfin_" nm)) nil)))
-          (_ nil))))
-
   ;; True when `i32` expr `e` guarantees `BitsIF(e)` is finite in `[1.0, 2.0)` (sign=0, exp=127).
   (def- i32-bits-unit12-p ((e ir/Expr)) -> bool
     (match e

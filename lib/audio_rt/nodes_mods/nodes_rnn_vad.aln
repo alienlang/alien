@@ -43,16 +43,6 @@
 
   (ir-builders)
 
-  ;; Fused/unfused multiply-add (`a * b + c`) for scalar or vector `ty`.
-  (def- fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c)
-      (ir/XFBin (ir/FAdd) ty c (ir/XFBin (ir/FMul) ty a b))))
-
-  ;; Fused/unfused multiply-sub (`c - a * b`) for scalar or vector `ty`.
-  (def- fmsub ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty (ir/XFUn (ir/FNeg) ty a) b c)
-      (ir/XFBin (ir/FSub) ty c (ir/XFBin (ir/FMul) ty a b))))
-
   ;; ---- Regions & Constants ----
 
   ;; All compact `KConst` regions for RNN-VAD at `sr` (packed int8 weights, LUT, quarter-wave DCT/FFT cosines).

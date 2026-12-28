@@ -49,6 +49,7 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.layout :as lay)
   (import audio_rt.bounds :as bnd)
   (import audio_rt.check :as chk)
@@ -709,43 +710,9 @@
                   (t ""))))
         (delay-violations k (cdr ds) (cons rn seen) (if (equal v "") acc (cons v acc))))))
 
-  ;; Collect delay line names referenced in statements.
-  (def- stmts-delay-names ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (stmts-delay-names (cdr ss)
-        (match (car ss)
-          ((ir/SDelayWrite ln e) (expr-delay-names e (if (null (member ln acc)) (cons ln acc) acc)))
-          ((ir/SLet _ _ e) (expr-delay-names e acc))
-          ((ir/SSet _ e) (expr-delay-names e acc))
-          ((ir/SStore _ _ _ e) (expr-delay-names e acc))
-          ((ir/SOut _ e) (expr-delay-names e acc))
-          ((ir/SIf c th el) (stmts-delay-names el (stmts-delay-names th (expr-delay-names c acc))))
-          ((ir/SFor _ _ b) (stmts-delay-names b acc))
-          ((ir/SLoopExit _ _ ex b) (stmts-delay-names b (expr-delay-names ex acc)))))))
-
-  ;; Collect delay line names referenced in an expression.
-  (def- expr-delay-names ((e ir/Expr) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XDelayRead ln d) (expr-delay-names d (if (null (member ln acc)) (cons ln acc) acc)))
-      ((ir/XFBin _ _ a b) (expr-delay-names b (expr-delay-names a acc)))
-      ((ir/XFUn _ _ a) (expr-delay-names a acc))
-      ((ir/XFma _ a b c) (expr-delay-names c (expr-delay-names b (expr-delay-names a acc))))
-      ((ir/XFCmp _ _ a b) (expr-delay-names b (expr-delay-names a acc)))
-      ((ir/XIBin _ _ a b) (expr-delay-names b (expr-delay-names a acc)))
-      ((ir/XIUn _ _ a) (expr-delay-names a acc))
-      ((ir/XICmp _ _ a b) (expr-delay-names b (expr-delay-names a acc)))
-      ((ir/XSelect _ m a b) (expr-delay-names b (expr-delay-names a (expr-delay-names m acc))))
-      ((ir/XGuard _ a r) (expr-delay-names r (expr-delay-names a acc)))
-      ((ir/XCvt _ _ _ a) (expr-delay-names a acc))
-      ((ir/XSplat _ a) (expr-delay-names a acc))
-      ((ir/XExtract _ _ a) (expr-delay-names a acc))
-      ((ir/XInsert _ _ a v) (expr-delay-names v (expr-delay-names a acc)))
-      ((ir/XHadd _ a) (expr-delay-names a acc))
-      (_ acc)))
-
   ;; Collect every delay line referenced by any step of k.
   (def- all-step-delays ((sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (all-step-delays (cdr sts) (stmts-delay-names (ir/step-body (car sts)) acc))))
+    (if (null sts) acc (all-step-delays (cdr sts) (ih/used-delays-stmts (ir/step-body (car sts)) acc))))
 
   ;; Delay names in `refs` missing from `decls`.
   (def- undeclared-delays ((refs (list str)) (decls (list str)) (acc (list str))) -> (list str)
@@ -976,12 +943,12 @@
   (def- order-stmt ((w Wsets) (st ir/Stmt)) -> Ord
     (match st
       ((ir/SDelayWrite ln v)
-       (let ((e (mixed-in w (expr-delay-names v nil))))
+       (let ((e (mixed-in w (ih/used-delays-expr v nil))))
          (if (equal e "")
            (make-ord (make-wsets (s-union (list ln) (wsets-must w)) (s-union (list ln) (wsets-may w))) "")
            (make-ord w e))))
       ((ir/SIf c th el)
-       (let ((e (mixed-in w (expr-delay-names c nil))))
+       (let ((e (mixed-in w (ih/used-delays-expr c nil))))
          (if (not (equal e "")) (make-ord w e)
            (let* ((a (order-stmts w th)) (b (order-stmts w el)))
              (cond ((not (equal (ord-err a) "")) a) ((not (equal (ord-err b) "")) b)
@@ -989,10 +956,10 @@
                                             (s-union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
       ((ir/SFor _ n b) (if (fx<= n 0) (make-ord w "") (order-loop w b nil (fx>= n 2) t)))
       ((ir/SLoopExit _ m ex b) (if (fx<= m 0) (make-ord w "") (order-loop w b (list ex) (fx>= m 2) nil)))
-      ((ir/SLet _ _ e) (make-ord w (mixed-in w (expr-delay-names e nil))))
-      ((ir/SSet _ e) (make-ord w (mixed-in w (expr-delay-names e nil))))
-      ((ir/SStore _ _ _ e) (make-ord w (mixed-in w (expr-delay-names e nil))))
-      ((ir/SOut _ e) (make-ord w (mixed-in w (expr-delay-names e nil))))))
+      ((ir/SLet _ _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
+      ((ir/SSet _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
+      ((ir/SStore _ _ _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
+      ((ir/SOut _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))))
 
   ;; Loop step of the delay-order walk.
   (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
@@ -1000,7 +967,7 @@
            (may-b (wsets-may (ord-w first)))
            (w2 (if repeats (make-wsets (wsets-must w) (s-union may-b (wsets-may w))) w))
            (again (order-stmts w2 body))
-           (e (if (null exits) "" (mixed-in w2 (expr-delay-names (car exits) nil)))))
+           (e (if (null exits) "" (mixed-in w2 (ih/used-delays-expr (car exits) nil)))))
       (cond ((not (equal (ord-err first) "")) first)
             ((not (equal (ord-err again) "")) again)
             ((not (equal e "")) (make-ord w e))
@@ -1027,14 +994,14 @@
     (if (null ss) acc
       (stmts-delay-reads (cdr ss)
         (match (car ss)
-          ((ir/SLet _ _ e) (s-union (expr-delay-names e nil) acc))
-          ((ir/SSet _ e) (s-union (expr-delay-names e nil) acc))
-          ((ir/SStore _ _ _ v) (s-union (expr-delay-names v nil) acc))
-          ((ir/SOut _ e) (s-union (expr-delay-names e nil) acc))
-          ((ir/SDelayWrite _ v) (s-union (expr-delay-names v nil) acc))
-          ((ir/SIf c th el) (stmts-delay-reads el (stmts-delay-reads th (s-union (expr-delay-names c nil) acc))))
+          ((ir/SLet _ _ e) (s-union (ih/used-delays-expr e nil) acc))
+          ((ir/SSet _ e) (s-union (ih/used-delays-expr e nil) acc))
+          ((ir/SStore _ _ _ v) (s-union (ih/used-delays-expr v nil) acc))
+          ((ir/SOut _ e) (s-union (ih/used-delays-expr e nil) acc))
+          ((ir/SDelayWrite _ v) (s-union (ih/used-delays-expr v nil) acc))
+          ((ir/SIf c th el) (stmts-delay-reads el (stmts-delay-reads th (s-union (ih/used-delays-expr c nil) acc))))
           ((ir/SFor _ _ body) (stmts-delay-reads body acc))
-          ((ir/SLoopExit _ _ ex body) (stmts-delay-reads body (s-union (expr-delay-names ex nil) acc)))))))
+          ((ir/SLoopExit _ _ ex body) (stmts-delay-reads body (s-union (ih/used-delays-expr ex nil) acc)))))))
 
   ;; Collect delay lines written by statements `ss`.
   (def- stmts-delay-writes ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
