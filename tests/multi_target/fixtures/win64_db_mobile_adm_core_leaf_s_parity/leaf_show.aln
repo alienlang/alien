@@ -1,0 +1,52 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_adm_core_leaf_s_parity/leaf_show.aln -- judged rows and FFI buffers for the adm_core_leaf_s parity drivers.
+;;; The only way a case reaches the transcript is check, so nothing here can print a value nobody judged.
+;;; Buffers are detached FFI spans driven through extern-c leaf entry points. A failed check never reaches complete.
+(module leaf_show
+  (export check finish alloc lend put-i64 get-i64 put-u8 get-u8 put-u32 get-u32 put-u64 get-u64)
+
+  ;; Print the actual value, or stop at the first difference with the name of the check and both values.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Emit the completion line that the harness requires, only after every check has returned.
+  (def finish ((checks str)) -> i64 (!io !exec)
+    (progn (write-stdout checks) (write-stdout "complete\n") 0))
+
+  ;; Allocate n detached bytes.
+  (def alloc ((n i64)) -> int !ffi (ffi-alloc-buf n))
+
+  ;; Write s at byte 0 of b and return b.
+  (def lend ((b int) (s str)) -> int !ffi
+    (progn (if (fx> (len s) 0) (ffi-write-bytes b (len s) s) 0) b))
+
+  ;; Write i64 v at byte off of b (little aligned word at off).
+  (def put-i64 ((b int) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i64 b off v) 0))
+
+  ;; Read i64 at byte off of b.
+  (def get-i64 ((b int) (off i64)) -> i64 !ffi (ffi-read-i64 b off))
+
+  ;; Write u8 v at byte off of b.
+  (def put-u8 ((b int) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-u8 b off v) 0))
+
+  ;; Read u8 at byte off of b.
+  (def get-u8 ((b int) (off i64)) -> i64 !ffi (ffi-read-u8 b off))
+
+  ;; Write u32 v at byte off of b.
+  (def put-u32 ((b int) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-u8 b off (fxand v 255)) (ffi-write-u8 b (fx+ off 1) (fxand (fxshr v 8) 255)) (ffi-write-u8 b (fx+ off 2) (fxand (fxshr v 16) 255)) (ffi-write-u8 b (fx+ off 3) (fxand (fxshr v 24) 255)) 0))
+
+  ;; Read u32 at byte off of b.
+  (def get-u32 ((b int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 b off) (fxor (fxshl (ffi-read-u8 b (fx+ off 1)) 8) (fxor (fxshl (ffi-read-u8 b (fx+ off 2)) 16) (fxshl (ffi-read-u8 b (fx+ off 3)) 24)))))
+
+  ;; Write u64 bits v at byte off of b.
+  (def put-u64 ((b int) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i64 b off v) 0))
+
+  ;; Read u64 bits at byte off of b.
+  (def get-u64 ((b int) (off i64)) -> i64 !ffi (ffi-read-i64 b off))
+
+)
