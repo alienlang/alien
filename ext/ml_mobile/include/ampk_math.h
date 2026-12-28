@@ -158,20 +158,9 @@ static inline void ampk_v4f_store8_rescale(float *dst, ampk_v4f c0, ampk_v4f c1,
 
 static inline uint64_t ampk_f64_bits(double d) { uint64_t u; AMPK_MEMCPY(&u, &d, 8); return u; }
 static inline int ampk_f64_is_finite(double d) { return (ampk_f64_bits(d) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
-/* Parameterized scalar tails for the text and speech SIMD kernels. */
-#define AMPK_SIGMOID_WITH(x, EXP_FN) do { uint32_t _ux = ampk_f32_bits(x); \
-    if ((_ux & 0x7FFFFFFFu) > 0x7F800000u) return ampk_bits_f32(0x7FC00000u); \
-    float _e = EXP_FN(ampk_bits_f32(_ux | 0x80000000u)); return ((x) >= 0.0f ? 1.0f : _e) / (1.0f + _e); } while (0)
-#define AMPK_TANH_WITH(x, EXP_FN) do { uint32_t _ux = ampk_f32_bits(x), _au = _ux & 0x7FFFFFFFu; \
-    if (_au > 0x7F800000u) return ampk_bits_f32(0x7FC00000u); \
-    float _ax = ampk_bits_f32(_au); if (_ax >= 9.0109138f) return (_ux & 0x80000000u) ? -1.0f : 1.0f; \
-    if (_ax == 0.0f) return (x); \
-    float _e2 = EXP_FN(-2.0f * _ax), _r = (1.0f - _e2) / (1.0f + _e2); return (_ux & 0x80000000u) ? -_r : _r; } while (0)
-#define AMPK_ERF_POLY_SC(t) ((((1.061405429f * (t) - 1.453152027f) * (t) + 1.421413741f) * (t) - 0.284496736f) * (t) + 0.254829592f)
 static inline float ampk_reduce8_f32(const float p[8]) {
     return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 }
-static inline float ampk_relu_f32(float x) { return ampk_relu(x); }
 
 /* External freestanding Typed Alien-S FP/SIMD math leaves (ext/ml_mobile/ampk_math_e10_s.als -> math_e10_native.o). */
 AMPK_INTERNAL float ampk_math_e10_sqrt_f32(float f);
@@ -182,6 +171,8 @@ AMPK_INTERNAL float ampk_math_e10_log10_f32(float x);
 AMPK_INTERNAL float ampk_math_e10_silu_f32(float x);
 AMPK_INTERNAL float ampk_math_e10_gelu_f32(float x, int64_t variant);
 AMPK_INTERNAL int64_t ampk_math_e10_silu_swiglu_row_f32(AMPK_RO, AMPK_RO, AMPK_RW, int64_t has_up);
+/* Row leaves of ampk_ops_text_s.o that take addresses: RoPE of one head, and binary32 to a binary16 KV row. */
+AMPK_INTERNAL int64_t ampk_tx_rope_head(int64_t src, int64_t dst, int64_t cos_r, int64_t sin_r, int64_t hd, int64_t mode), ampk_tx_f16_row(int64_t src, int64_t dst, int64_t n);
 
 /* Thin target-uniform static inline wrappers forwarding to Typed Alien-S math leaves. */
 static inline float ampk_sqrt_f32(float f) { return ampk_math_e10_sqrt_f32(f); }
@@ -224,47 +215,10 @@ static inline float ampk_sum_f32(const float *x, size_t n) { return ampk_sum_mod
 static inline float ampk_sum_sq_f32(const float *x, size_t n) { return ampk_sum_mode_f32(x, 0.0f, n, 1); }
 static inline float ampk_sum_sq_diff_f32(const float *x, float mean, size_t n) { return ampk_sum_mode_f32(x, mean, n, 2); }
 
-/* Vectorized 0-ULP row primitives: rescale, add/mul, norm_scale, div_scalar, RoPE, F16 narrow. */
+/* Vectorized 0-ULP rescale of a row. */
 static inline void ampk_attn_rescale_f32(float *o, const float *ot, float a, float b, uint32_t hd) {
     AMPK_V4_ROW_LOOP(hd, ampk_v4f va = ampk_v4f_splat(a); ampk_v4f vb = ampk_v4f_splat(b),
         ampk_v4f_st(o + j, ampk_v4f_add(ampk_v4f_mul(ampk_v4f_ld(o + j), va), ampk_v4f_mul(ampk_v4f_ld(ot + j), vb))), o[j] = o[j] * a + ot[j] * b);
-}
-AMPK_FINLINE void ampk_binop_row_f32(const float *a, const float *b, float *d, uint32_t n, int is_mul) {
-    AMPK_V4_ROW_LOOP(n, (void)0, { ampk_v4f va = ampk_v4f_ld(a + j); ampk_v4f vb = ampk_v4f_ld(b + j);
-        ampk_v4f_st(d + j, is_mul ? ampk_v4f_mul(va, vb) : ampk_v4f_add(va, vb)); }, d[j] = is_mul ? (a[j] * b[j]) : (a[j] + b[j]));
-}
-static inline void ampk_add_row_f32(const float *a, const float *b, float *d, uint32_t n) { ampk_binop_row_f32(a, b, d, n, 0); }
-static inline void ampk_mul_row_f32(const float *a, const float *b, float *d, uint32_t n) { ampk_binop_row_f32(a, b, d, n, 1); }
-static inline void ampk_norm_scale_row_f32(const float *x, const float *w, const float *b, float *dst, uint32_t n, float mean, float denom, int sub_mean) {
-    AMPK_V4_ROW_LOOP(n, ampk_v4f vm = ampk_v4f_splat(mean); ampk_v4f vd = ampk_v4f_splat(denom), {
-        ampk_v4f vx = ampk_v4f_ld(x + j); if (sub_mean) vx = ampk_v4f_sub(vx, vm);
-        ampk_v4f r = ampk_v4f_mul(ampk_v4f_div(vx, vd), ampk_v4f_ld(w + j)); ampk_v4f_st(dst + j, b ? ampk_v4f_add(r, ampk_v4f_ld(b + j)) : r);
-    }, { float v = ((sub_mean ? (x[j] - mean) : x[j]) / denom) * w[j]; dst[j] = b ? (v + b[j]) : v; });
-}
-static inline void ampk_div_scalar_row_f32(const float *src, float denom, float *dst, uint32_t n) {
-    AMPK_V4_ROW_LOOP(n, ampk_v4f vd = ampk_v4f_splat(denom), ampk_v4f_st(dst + j, ampk_v4f_div(ampk_v4f_ld(src + j), vd)), dst[j] = src[j] / denom);
-}
-static inline void ampk_rope_head_f32(const float *src, float *dst, const float *cos_r, const float *sin_r, uint32_t hd, uint32_t mode) {
-    uint32_t half = hd / 2u, j = 0u, st = (mode == 1u) ? 2u : 1u, dl = (mode == 1u) ? 1u : half;
-#if defined(__aarch64__) || defined(__wasm_simd128__)
-    for (; j + 4u <= half; j += 4u) {
-        ampk_v4f vx0, vx1, vc = ampk_v4f_ld(cos_r + j), vs = ampk_v4f_ld(sin_r + j);
-        if (mode == 1u) ampk_v4f_ld2(src + 2u * j, &vx0, &vx1); else { vx0 = ampk_v4f_ld(src + j); vx1 = ampk_v4f_ld(src + j + half); }
-        ampk_v4f r0 = ampk_v4f_sub(ampk_v4f_mul(vx0, vc), ampk_v4f_mul(vx1, vs)), r1 = ampk_v4f_add(ampk_v4f_mul(vx0, vs), ampk_v4f_mul(vx1, vc));
-        if (mode == 1u) ampk_v4f_st2(dst + 2u * j, r0, r1); else { ampk_v4f_st(dst + j, r0); ampk_v4f_st(dst + j + half, r1); }
-    }
-#endif
-    for (; j < half; j++) { uint32_t i0 = st * j, i1 = i0 + dl; float x0 = src[i0], x1 = src[i1], c = cos_r[j], s = sin_r[j]; dst[i0] = x0 * c - x1 * s; dst[i1] = x0 * s + x1 * c; }
-}
-static inline int ampk_store_f16_row(const float *src, uint8_t *dst, uint32_t n) {
-#if defined(__aarch64__)
-    return ampk_neon_store_f16_row(src, dst, n);
-#elif defined(__wasm_simd128__)
-    return ampk_wasm_store_f16_row(src, dst, n);
-#else
-    for (uint32_t j = 0u; j < n; j++) { uint16_t h = ampk_f32_to_f16(src[j]); if ((h & 0x7C00u) == 0x7C00u) return AMPK_ERR_NONFINITE; ampk_store_u16(dst + 2u * j, h); }
-    return AMPK_OK;
-#endif
 }
 
 #if defined(AMPK_HAVE_V4)

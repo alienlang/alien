@@ -129,6 +129,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the row
       provider, the worker pool for PATCH_EMBED and the attention probe, and the FP bracket. Only the vision and full
       profiles link it, with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
+    - `ampk_ops_text_s.o` from `ext/ml_mobile/text/ampk_ops_text_s.als` plans and runs the text `STEP` operators: view
+      resolution, `EMBED`, norms, activations, RoPE, KV rows, attention, F32 tiles, tile stores and `MATMUL` fusion.
+      A leaf cannot call a function pointer, so it returns the number of the tier kernel it needs with the arguments
+      in a job record, and `ext/ml_mobile/ampk_ops_text.c` makes the call and re-enters it. That file also keeps the
+      pool entry, the stack probe and two binary16 kernels that use target-specific C implementations.
     - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. The runtime also links
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.

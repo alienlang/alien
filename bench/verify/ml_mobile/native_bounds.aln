@@ -65,7 +65,7 @@
     (cat (scratch-case (scratch-sample 0) "textmeta") (scratch-case (scratch-sample 9) "visionmeta")
          (scratch-case (scratch-sample 16) "vision16meta")))
 
-  ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher,
+  ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher and its leaf,
   ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB.
   (def- caller () -> str
     (cat "#include \"ampk_rt_internal.h\"\n"
@@ -156,25 +156,27 @@
       (if (fx= (at r 0) 0) t
         (progn (print-err (cat "[FAIL] native bounds: " (car args) ": " (at r 1) (at r 2))) nil))))
 
-  ;; The row worker also dispatches activations. Link its real freestanding math dependency, not stubs.
+  ;; Everything but the unit under test: the process exit and the caller.
   (def- prepare ((dir str) (arm bool) (cc str)) -> bool (!io !fs !exec)
     (let* ((out (cat dir "/finish.aln")) (entry (cat dir "/entry.c"))
            (args (list "build/alien" "--alien-s" "--target" (if arm "aarch64-none" "x86-64-none") "-Os")))
       (write-file out (writer arm))
       (write-file entry (caller))
       (and (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
-           (build (append args (list "--allow-fp-simd" "--file" "ext/ml_mobile/ampk_math_e10_s.als" "--out-obj" (cat dir "/math.o"))))
            (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
   ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.
-  (def- execute ((dir str) (cc str) (ld str) (text str)) -> str (!io !fs !exec)
-    (let ((src (cat dir "/ampk_ops_text.c")) (obj (cat dir "/ops.o")) (exe (cat dir "/kv")))
+  (def- execute ((dir str) (arm bool) (cc str) (ld str) (text str)) -> str (!io !fs !exec)
+    (let ((src (cat dir "/ampk_ops_text_s.als")) (leaf (cat dir "/ops_s.o")) (obj (cat dir "/ops.o")) (exe (cat dir "/kv")))
       (write-file src text)
       (if (and (build (list cc "-std=c11" "-O2" "-ffp-contract=off" "-ffreestanding" "-fno-stack-protector"
-                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" src "-o" obj))
+                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
+                             "-c" "ext/ml_mobile/ampk_ops_text.c" "-o" obj))
+               (build (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" (if arm "aarch64-none" "x86-64-none") "-Os"
+                             "--verify-ir" "--file" src "--out-obj" leaf))
                (build (list ld "-static" "--gc-sections" "--threads=1" "-e" "start" (cat dir "/entry.o")
-                            obj (cat dir "/math.o") (cat dir "/finish.o") "-o" exe)))
+                            obj leaf (cat dir "/finish.o") "-o" exe)))
         (let ((r (sh/exec-cmd (list exe) "")))
           (if (and (fx= (at r 0) 0) (fx= (len (at r 1)) 2112)) (at r 1)
             (progn (print-err (cat "[FAIL] KV_WRITE exit=" (str (at r 0)) ", bytes=" (str (len (at r 1))))) "")))
@@ -207,9 +209,9 @@
 
   ;; A kill must be the exact one-row shift, including the last value row in the guard. Never
   ;; change any RoPE or embedding subscript, or let a stale binary satisfy the restored check.
-  (def- stores ((dir str) (cc str) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
-    (let* ((want (expected 0 nil)) (clean (execute dir cc ld text))
-           (old "(c->pos + r) * m->lay.kv_row_bytes") (new "(c->pos + r + 1u) * m->lay.kv_row_bytes"))
+  (def- stores ((dir str) (arm bool) (cc str) (ld str) (text str) (self bool)) -> bool (!io !fs !exec)
+    (let* ((want (expected 0 nil)) (clean (execute dir arm cc ld text))
+           (old "(* row (field-get Tx kv_row c 0))") (new "(* (+ row 1) (field-get Tx kv_row c 0))"))
       (cond
         ((not (equal clean want))
          (print-err (if (and (fx= (len clean) 2112) (not (equal (sub clean 2048 2112) (row 32 0 nil))))
@@ -217,8 +219,8 @@
                       "[FAIL] KV_WRITE: cache bytes or offsets differ from the FP16 row oracle")) nil)
         ((not self) t)
         ((not (fx= (len (s/split-str text old)) 2)) (print-err "[FAIL] ambiguous KV_WRITE mutation site") nil)
-        (t (let ((fault (execute dir cc ld (s/replace-all text old new))))
-             (if (and (equal fault (cat (row 32 0 nil) (sub want 0 2048))) (equal (execute dir cc ld text) want))
+        (t (let ((fault (execute dir arm cc ld (s/replace-all text old new))))
+             (if (and (equal fault (cat (row 32 0 nil) (sub want 0 2048))) (equal (execute dir arm cc ld text) want))
                (progn (print "[PASS] KV_WRITE +1 rejected: sentinel overwritten at byte 2048 (one past eff_ctx)") t)
                (progn (print-err "[FAIL] expected exact KV_WRITE +1 fault and clean restoration") nil)))))))
 
@@ -273,6 +275,7 @@
 
   ;; Return the Lean appendix only after both live checks, never on a build error or partial run.
   (def run ((dir str) (arm bool) (self bool) (emit bool) (pair (pair str str))) -> str (!fs !fs-ro !io !exec !try)
-    (let ((cc (car pair)) (text (read-file "ext/ml_mobile/ampk_ops_text.c")))
-      (if (and (prepare dir arm cc) (stores dir cc (cdr pair) text self)) (stack dir cc text emit) "")))
+    (let ((cc (car pair)) (leaf (read-file "ext/ml_mobile/text/ampk_ops_text_s.als")))
+      (if (and (prepare dir arm cc) (stores dir arm cc (cdr pair) leaf self))
+        (stack dir cc (read-file "ext/ml_mobile/ampk_ops_text.c") emit) "")))
 )

@@ -279,7 +279,7 @@
              (run-ffi-kill cc tgt dir src interpose counts fixtures)
              (tc/skip "ffi guard --acr: this host target has no --acr object output")))))
 
-  ;; Build and run pure-Alien --w2-oracles, --runtime-negatives, --sample, --layout1, and --l2-pad independently;
+  ;; Build and run pure-Alien --w2-oracles, --runtime-negatives, --sample, --layout1, --l2-pad and --text-ops independently;
   ;; returns failure count + skip marks.
   (def run-rt-ffi-checks ((rt-mod str) (e2e-src str) (unit-src str) (guard-src str) (shared-src str)
                            (interpose-src str) (counters-src str) (fixtures (list str)) (cc str) (dir str) (nv i64)
@@ -292,7 +292,8 @@
                   (tc/skip "runtime negatives: unsupported host target for Alien native object link"))
              (fx+ (tc/skip "sampler oracle: unsupported host target for Alien native object link")
                   (fx+ (tc/skip "layout1 parity: unsupported host target for Alien native object link")
-                       (tc/skip "l2-pad: unsupported host target for Alien native object link"))))
+                       (fx+ (tc/skip "l2-pad: unsupported host target for Alien native object link")
+                            (tc/skip "text-ops: unsupported host target for Alien native object link")))))
         (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
                (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
                (aux (append (tc/open-native-objs dir) (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat
@@ -325,11 +326,14 @@
                               (rl2 (run-expect-marker "l2-pad"
                                     "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                                                       (list ubin "--l2-pad")))
+                              (rto (run-expect-marker "text-ops" "[PASS] text-ops: dot tails and aliases, "
+                                                      (list ubin "--text-ops")))
                               (fneg (check-unit-negatives ubin dir)))
                          (if (car rs) (print (cdr rs)) nil)
                          (if (car rl1) (print (cdr rl1)) nil)
                          (if (car rl2) (print (cdr rl2)) nil)
-                         (fx+ (count-failed-runs (list rs rl1 rl2) 0) fneg)))))
+                         (if (car rto) (print (cdr rto)) nil)
+                         (fx+ (count-failed-runs (list rs rl1 rl2 rto) 0) fneg)))))
               (fx+ (fx+ f1 f2)
                    (fx+ (check-ffi-shared shared-src tgt dir)
                         (run-ffi-guard cc tgt dir guard-src interpose-src counters-src fixtures objs aux)))))))))

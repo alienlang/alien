@@ -95,7 +95,6 @@ ext/ml_mobile/include/ampk_math.h
 ext/ml_mobile/include/ampk_neon_f16.h
 ext/ml_mobile/include/ampk_neon_impl.h
 ext/ml_mobile/include/ampk_numerics.h
-ext/ml_mobile/include/ampk_text_gemm.h
 ext/ml_mobile/include/ampk_wasm_f16.h
 ext/ml_mobile/include/ampk_wasm_impl.h
 

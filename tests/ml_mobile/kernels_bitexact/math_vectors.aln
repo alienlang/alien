@@ -232,7 +232,7 @@
                     (silu-line ok5 nf-u2 t) (silu-line nf-g3 ok5 t))
               (silu-tail-loop (list 0 1 2 3 4 5 6 7 8 9 15 16 17 32 63 64 65) 135791113 nil))))
 
-  ;; Reference evaluation of ampk_store_f16_row on binary32 bit list us: (status . le-bytes).
+  ;; Reference evaluation of ampk_tx_f16_row on binary32 bit list us: (status . le-bytes).
   (def- ref-f2h4-eval ((us (list i64)) (acc (list i64))) -> (pair i64 (list i64))
     (if (null us)
       (cons 0 (reverse acc))
