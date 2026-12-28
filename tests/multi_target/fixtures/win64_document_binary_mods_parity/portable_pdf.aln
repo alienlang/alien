@@ -1,0 +1,325 @@
+;;; ISO 32000 filter bytes were independently computed with Python base64 and zlib.
+;;; The input PDF was independently assembled from five objects and decimal xref offsets.
+;;; Writer content, page fields, token escapes and all error text have exact assertions.
+(import w :as w)
+(import result :as r)
+(import pdf :as pdf)
+(import pdf_filter :as f)
+(import pdf_obj :as o)
+(import pdf_read :as rd)
+(import pdf_enc :as enc)
+(import pdf_layout :as layout)
+;; Verify each complete named reference row.
+(def- filters-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (f/asciihex-encode (w/bytes (at row 0))) (at row 2)) (filters-vectors-0 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- filters-vectors-1 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 2) (f/asciihex-decode (at row 0) (at row 1)) (at row 3)) (filters-vectors-1 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- filters-vectors-2 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (f/ascii85-encode (w/bytes (at row 0))) (at row 2)) (filters-vectors-2 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- filters-vectors-3 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 2) (f/ascii85-decode (at row 0) (at row 1)) (at row 3)) (filters-vectors-3 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- filters-vectors-4 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 2) (f/flate-decode (w/bytes (at row 0)) (at row 1)) (at row 3))
+        (filters-vectors-4 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- filters-vectors-5 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 2) (f/runlength-decode (w/bytes (at row 0)) (at row 1)) (at row 3))
+        (filters-vectors-5 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- filters () -> str
+  (cat
+    (filters-vectors-0
+      (list
+        (vec "" "asciihex.empty.encode" ">")
+        (vec "41" "asciihex.41.encode" "41>")
+        (vec "4142" "asciihex.4142.encode" "4142>")
+        (vec "414243" "asciihex.414243.encode" "414243>")
+        (vec "41424344" "asciihex.41424344.encode" "41424344>")
+        (vec "4142434445" "asciihex.4142434445.encode" "4142434445>")
+        (vec
+          "000102030405060708090a0b0c0d0e0f"
+          "asciihex.000102030405060708090a0b0c0d0e0f.encode"
+          "000102030405060708090A0B0C0D0E0F>")
+        (vec "00000000" "asciihex.00000000.encode" "00000000>")
+        (vec
+          "616263646566676861626364656667686162636465666768"
+          "asciihex.616263646566676861626364656667686162636465666768.encode"
+          "616263646566676861626364656667686162636465666768>")))
+    (filters-vectors-1
+      (list
+        (vec ">" 0 "asciihex.empty.N" (r/Ok (w/bytes "")))
+        (vec "41>" 1 "asciihex.41.N" (r/Ok (w/bytes "41")))
+        (vec "41>" 0 "asciihex.41.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "4142>" 2 "asciihex.4142.N" (r/Ok (w/bytes "4142")))
+        (vec "4142>" 1 "asciihex.4142.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "414243>" 3 "asciihex.414243.N" (r/Ok (w/bytes "414243")))
+        (vec "414243>" 2 "asciihex.414243.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "41424344>" 4 "asciihex.41424344.N" (r/Ok (w/bytes "41424344")))
+        (vec "41424344>" 3 "asciihex.41424344.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "4142434445>" 5 "asciihex.4142434445.N" (r/Ok (w/bytes "4142434445")))
+        (vec "4142434445>" 4 "asciihex.4142434445.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "000102030405060708090A0B0C0D0E0F>"
+          16
+          "asciihex.000102030405060708090a0b0c0d0e0f.N"
+          (r/Ok (w/bytes "000102030405060708090a0b0c0d0e0f")))
+        (vec
+          "000102030405060708090A0B0C0D0E0F>"
+          15
+          "asciihex.000102030405060708090a0b0c0d0e0f.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "00000000>" 4 "asciihex.00000000.N" (r/Ok (w/bytes "00000000")))
+        (vec "00000000>" 3 "asciihex.00000000.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "616263646566676861626364656667686162636465666768>"
+          24
+          "asciihex.616263646566676861626364656667686162636465666768.N"
+          (r/Ok (w/bytes "616263646566676861626364656667686162636465666768")))
+        (vec
+          "616263646566676861626364656667686162636465666768>"
+          23
+          "asciihex.616263646566676861626364656667686162636465666768.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "G>" 100 "hex.bad" (r/Err "pdf: invalid ASCIIHexDecode digit"))
+        (vec "A>" 1 "hex.odd" (r/Ok (w/bytes "a0")))
+        (vec "4 1
+42>" 2 "hex.whitespace" (r/Ok "AB"))))))
+
+;; Keep ASCII85 and compression reference tables separate from hex decoding.
+(def- filters-wide () -> str
+  (cat
+    (filters-vectors-2
+      (list
+        (vec "" "ascii85.empty.encode" "~>")
+        (vec "41" "ascii85.41.encode" "5l~>")
+        (vec "4142" "ascii85.4142.encode" "5sb~>")
+        (vec "414243" "ascii85.414243.encode" "5sdp~>")
+        (vec "41424344" "ascii85.41424344.encode" "5sdq,~>")
+        (vec "4142434445" "ascii85.4142434445.encode" "5sdq,70~>")
+        (vec
+          "000102030405060708090a0b0c0d0e0f"
+          "ascii85.000102030405060708090a0b0c0d0e0f.encode"
+          "!!*-'\"9eu7#RLhG$k3[W~>")
+        (vec "00000000" "ascii85.00000000.encode" "z~>")
+        (vec
+          "616263646566676861626364656667686162636465666768"
+          "ascii85.616263646566676861626364656667686162636465666768.encode"
+          "@:E_WAS,Rg@:E_WAS,Rg@:E_WAS,Rg~>")))
+    (filters-vectors-3
+      (list
+        (vec "~>" 0 "ascii85.empty.N" (r/Ok (w/bytes "")))
+        (vec "5l~>" 1 "ascii85.41.N" (r/Ok (w/bytes "41")))
+        (vec "5l~>" 0 "ascii85.41.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "5sb~>" 2 "ascii85.4142.N" (r/Ok (w/bytes "4142")))
+        (vec "5sb~>" 1 "ascii85.4142.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "5sdp~>" 3 "ascii85.414243.N" (r/Ok (w/bytes "414243")))
+        (vec "5sdp~>" 2 "ascii85.414243.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "5sdq,~>" 4 "ascii85.41424344.N" (r/Ok (w/bytes "41424344")))
+        (vec "5sdq,~>" 3 "ascii85.41424344.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "5sdq,70~>" 5 "ascii85.4142434445.N" (r/Ok (w/bytes "4142434445")))
+        (vec "5sdq,70~>" 4 "ascii85.4142434445.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "!!*-'\"9eu7#RLhG$k3[W~>"
+          16
+          "ascii85.000102030405060708090a0b0c0d0e0f.N"
+          (r/Ok (w/bytes "000102030405060708090a0b0c0d0e0f")))
+        (vec
+          "!!*-'\"9eu7#RLhG$k3[W~>"
+          15
+          "ascii85.000102030405060708090a0b0c0d0e0f.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "z~>" 4 "ascii85.00000000.N" (r/Ok (w/bytes "00000000")))
+        (vec "z~>" 3 "ascii85.00000000.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "@:E_WAS,Rg@:E_WAS,Rg@:E_WAS,Rg~>"
+          24
+          "ascii85.616263646566676861626364656667686162636465666768.N"
+          (r/Ok (w/bytes "616263646566676861626364656667686162636465666768")))
+        (vec
+          "@:E_WAS,Rg@:E_WAS,Rg@:E_WAS,Rg~>"
+          23
+          "ascii85.616263646566676861626364656667686162636465666768.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "v~>" 100 "a85.bad.byte" (r/Err "pdf: invalid ASCII85Decode byte"))
+        (vec "!!~x" 100 "a85.bad.end" (r/Err "pdf: invalid ASCII85Decode end marker"))
+        (vec "!~>" 100 "a85.bad.tail" (r/Err "pdf: invalid ASCII85Decode final group"))
+        (vec "uuuuu~>" 100 "a85.bad.group" (r/Err "pdf: invalid ASCII85Decode group"))))
+    (filters-vectors-4
+      (list
+        (vec
+          "789ccb48cdc9c95728cf2fca4901001a0b045d"
+          11
+          "flate.68656c6c6f20776f726c64.N"
+          (r/Ok (w/bytes "68656c6c6f20776f726c64")))
+        (vec
+          "789ccb48cdc9c95728cf2fca4901001a0b045d"
+          10
+          "flate.68656c6c6f20776f726c64.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "789c6360646266616563e7e0e4e2e6e1e5e3171014121611151397909492969195930700157001f1"
+          32
+          "flate.000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f.N"
+          (r/Ok (w/bytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")))
+        (vec
+          "789c6360646266616563e7e0e4e2e6e1e5e3171014121611151397909492969195930700157001f1"
+          31
+          "flate.000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))
+        (vec
+          "789c4b4cc40f00c8300c21"
+          32
+          "flate.6161616161616161616161616161616161616161616161616161616161616161.N"
+          (r/Ok (w/bytes "6161616161616161616161616161616161616161616161616161616161616161")))
+        (vec
+          "789c4b4cc40f00c8300c21"
+          31
+          "flate.6161616161616161616161616161616161616161616161616161616161616161.N1"
+          (r/Err "pdf: decoded stream exceeds limit"))))
+    (filters-vectors-5
+      (list
+        (vec "0241424380" 3 "runlength.0241424380.N" (r/Ok "ABC"))
+        (vec "0241424380" 2 "runlength.0241424380.N1" (r/Err "pdf: decoded stream exceeds limit"))
+        (vec "fe4180" 3 "runlength.fe4180.N" (r/Ok "AAA"))
+        (vec "fe4180" 2 "runlength.fe4180.N1" (r/Err "pdf: decoded stream exceeds limit"))))))
+;; Verify each complete named reference row.
+(def- objects-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (o/parse-object (at row 0)) (at row 2)) (objects-vectors-0 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- objects () -> str
+  (cat
+    (objects-vectors-0
+      (list
+        (vec "null" "object.null.parse" (r/Ok (o/PNull)))
+        (vec "true" "object.true.parse" (r/Ok (o/PBool t)))
+        (vec "-42" "object.-42.parse" (r/Ok (o/PInt -42)))
+        (vec "1.25" "object.1.25.parse" (r/Ok (o/PReal 1.25)))
+        (vec "/A#20B" "object./A#20B.parse" (r/Ok (o/PName "A B")))
+        (vec "(A\\(B\\)\\n)" "object.(A\\(B\\)\\n).parse" (r/Ok (o/PStr "A(B)
+")))
+        (vec "<4142F>" "object.<4142F>.parse" (r/Ok (o/PStr (w/bytes "4142f0"))))
+        (vec "[1 null true]" "object.[1 null true].parse" (r/Ok (o/PArr (vec (o/PInt 1) (o/PNull) (o/PBool t)))))
+        (vec "2 0 R" "object.2 0 R.parse" (r/Ok (o/PRef 2 0)))
+        (vec "1 2" "object.bad.1 2" (r/Err "pdf: trailing data after object"))
+        (vec "]" "object.bad.]" (r/Err "pdf: unexpected delimiter"))
+        (vec "[" "object.bad.[" (r/Err "pdf: unterminated array"))
+        (vec "<< 1 2 >>" "object.bad.<< 1 2 >>" (r/Err "pdf: dictionary key is not a name"))
+        (vec "[oops]" "object.bad.[oops]" (r/Err "pdf: unexpected keyword in array: oops"))))
+    (w/check "object.null.serialize" (o/serialize (o/PNull)) "null")
+    (w/check "object.true.serialize" (o/serialize (o/PBool t)) "true")
+    (w/check "object.-42.serialize" (o/serialize (o/PInt -42)) "-42")
+    (w/check "object.1.25.serialize" (o/serialize (o/PReal 1.25)) "1.25")
+    (w/check "object./A#20B.serialize" (o/serialize (o/PName "A B")) "/A#20B")
+    (w/check "object.(A\\(B\\)\\n).serialize" (o/serialize (o/PStr "A(B)
+")) "(A\\(B\\)\\n)")
+    (w/check "object.<4142F>.serialize" (o/serialize (o/PStr (w/bytes "4142f0"))) (cat "(AB" (w/bytes "f0") ")"))
+    (w/check
+      "object.[1 null true].serialize"
+      (o/serialize (o/PArr (vec (o/PInt 1) (o/PNull) (o/PBool t))))
+      "[1 null true]")
+    (w/check "object.2 0 R.serialize" (o/serialize (o/PRef 2 0)) "2 0 R")))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- document () -> str
+  (let*
+    ((doc (match (pdf/open-strict (w/bytes "255044462d312e370a312030206f626a0a3c3c202f54797065202f436174616c6f67202f5061676573203220302052203e3e0a656e646f626a0a322030206f626a0a3c3c202f54797065202f5061676573202f4b696473205b33203020525d202f436f756e742031203e3e0a656e646f626a0a332030206f626a0a3c3c202f54797065202f50616765202f506172656e74203220302052202f4d65646961426f78205b30203020323030203330305d202f5265736f7572636573203c3c202f466f6e74203c3c202f4631203420302052203e3e203e3e202f436f6e74656e7473203520302052203e3e0a656e646f626a0a342030206f626a0a3c3c202f54797065202f466f6e74202f53756274797065202f5479706531202f42617365466f6e74202f48656c766574696361203e3e0a656e646f626a0a352030206f626a0a3c3c202f4c656e677468203336203e3e0a73747265616d0a4254202f4631203132205466203130203230205464202848656c6c6f2920546a2045540a656e6473747265616d0a656e646f626a0a787265660a3020360a303030303030303030302036353533352066200a30303030303030303039203030303030206e200a30303030303030303538203030303030206e200a30303030303030313135203030303030206e200a30303030303030323431203030303030206e200a30303030303030333131203030303030206e200a747261696c65720a3c3c202f53697a652036202f526f6f74203120302052203e3e0a7374617274787265660a3339360a2525454f460a") (pdf/default-limits)) ((r/Ok doc) (progn (w/holds "pdf.xref-offsets" (not (rd/doc-repaired doc))) doc)) ((r/Err e) (error (cat "wrong pdf.xref-offsets: " e)))))
+      (pages (w/must (pdf/pages doc)))
+      (page (at pages 0))
+      (writer
+        (pdf/text
+          10.0
+          20.0
+          "Hello"
+          (pdf/set-font "Helvetica" 12.0 (pdf/add-page 200.0 300.0 (pdf/set-compress nil 0 (pdf/new-writer))))))
+      (written (w/must (pdf/open (w/must (pdf/render writer)))))
+      (wp (at (w/must (pdf/pages written)) 0)))
+    (cat
+      ;; Independently assembled object headers begin at these exact byte offsets.
+      (w/check "pdf.xref-offsets" (list (rd/xref-entry doc 1) (rd/xref-entry doc 2)
+        (rd/xref-entry doc 3) (rd/xref-entry doc 4) (rd/xref-entry doc 5))
+        (list (rd/XAt 9 0) (rd/XAt 58 0) (rd/XAt 115 0) (rd/XAt 241 0) (rd/XAt 311 0)))
+      (w/check "pdf.pages" (pdf/page-count doc) (r/Ok 1))
+      (w/check "pdf.media" (pdf/page-size page) (vec 0.0 0.0 200.0 300.0))
+      (w/check "pdf.rotation" (pdf/page-rotation page) 0)
+      (w/check "pdf.content" (rd/page-contents doc page) (r/Ok "BT /F1 12 Tf 10 20 Td (Hello) Tj ET\n"))
+      (w/check "pdf.text" (pdf/page-text doc page) (r/Ok "Hello"))
+      (w/check "pdf.writer.content" (rd/page-contents written wp) (r/Ok "BT /F5 12 Tf 10 20 Td (Hello) Tj ET\n"))
+      (w/check "pdf.writer.error" (pdf/writer-error writer) "")
+      (w/check "pdf.writer.media" (pdf/page-size wp) (vec 0.0 0.0 200.0 300.0))
+      (w/check
+        "pdf.writer.bad-page"
+        (pdf/writer-error (pdf/add-page 0.0 300.0 (pdf/new-writer)))
+        "pdf: invalid page size")
+      (w/check
+        "pdf.writer.bad-font"
+        (pdf/writer-error (pdf/set-font "unknown" 12.0 (pdf/new-writer)))
+        "pdf: not a standard font: unknown")
+      (w/check "pdf.courier.width" (pdf/text-width "Courier" 10.0 "ABC" (pdf/new-writer)) 18.0)
+      (w/check "pdf.wrap" (layout/wrap-text 0 10.0 18.0 "ABC DEF" (pdf/new-writer)) ' ("ABC" "DEF"))
+      ;; U+03B1 is absent from PDFDocEncoding: BOM FE FF, then code unit 03 B1.
+      (w/check "pdf.utf16" (enc/encode-text-string (w/bytes "ceb1f09f9880")) (w/bytes "feff03b1d83dde00"))
+      (w/check "pdf.utf16.path" (enc/text-string-utf16? (w/bytes "ceb1")) t)
+      (w/check "pdf.utf16.unmapped" (enc/pdfdoc-of-cp 945) -1)
+      (w/check "pdf.pdfdoc.euro" (enc/encode-text-string (w/bytes "e282ac")) (w/bytes "a0")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- filter-branches () -> str
+  (cat
+    (w/check "hex.odd.N1" (f/asciihex-decode "A>" 0) (r/Err "pdf: decoded stream exceeds limit"))
+    (w/check "a85.partial.overflow" (f/ascii85-decode "uuuu~>" 100) (r/Err "pdf: invalid ASCII85Decode group"))
+    (w/check "a85.whitespace" (f/ascii85-decode "!!!!! ~>" 4) (r/Ok (w/bytes "00000000")))
+    (w/check "a85.scalar-fallback" (f/ascii85-decode "! ! ! ! !~>" 4) (r/Ok (w/bytes "00000000")))))
+
+;; Pin every abbreviated filter name and the identity fallback.
+(def- filter-names () -> str
+  (cat
+    (w/check "filter.AHx" (f/canonical-filter "AHx") "ASCIIHexDecode")
+    (w/check "filter.A85" (f/canonical-filter "A85") "ASCII85Decode")
+    (w/check "filter.LZW" (f/canonical-filter "LZW") "LZWDecode")
+    (w/check "filter.Fl" (f/canonical-filter "Fl") "FlateDecode")
+    (w/check "filter.RL" (f/canonical-filter "RL") "RunLengthDecode")
+    (w/check "filter.CCF" (f/canonical-filter "CCF") "CCITTFaxDecode")
+    (w/check "filter.DCT" (f/canonical-filter "DCT") "DCTDecode")
+    (w/check "filter.identity" (f/canonical-filter "unknown") "unknown")
+    (w/check "object.keyword" (o/parse-object "oops") (r/Err "pdf: unexpected keyword: oops"))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (filters) (filters-wide) (objects) (document) (filter-names) (filter-branches))))

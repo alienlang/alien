@@ -1,0 +1,28 @@
+;;; Pure document and binary parity fixture with independently checked reference vectors.
+(module
+  w
+  (import result :as r)
+  (import str :as s)
+  (export check holds near must bytes finish)
+  ;; Print a value only after exact equality with its independent reference.
+  (def check ((name str) (got any) (want any)) -> str
+    (if
+      (equal got want)
+      (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+  ;; Boolean predicates must be explicitly true, not merely truthy values.
+  (def holds ((name str) (ok bool)) -> str (check name ok t))
+  ;; Positive tolerance comparisons reject NaN; print the actual IEEE bits.
+  (def near ((name str) (got f64) (want f64) (tol f64)) -> str
+    (let*
+      ((delta (f64- got want)) (d (if (f64< delta 0.0) (f64- 0.0 delta) delta)))
+      (if
+        (or (f64< d tol) (f64= d tol))
+        (cat name " = " (str (f64->bits got)) "\n")
+        (error (cat "wrong " name ": float outside tolerance")))))
+  ;; Required setup Results fail closed before any dependent check runs.
+  (def (must a) ((v (r/Result a str))) -> a (match v ((r/Ok x) x) ((r/Err e) (error (cat "setup: " e)))))
+  ;; Reject invalid reference literals instead of substituting empty bytes.
+  (def bytes ((hex str)) -> str (let ((v (s/hex-to-bytes hex))) (if (stringp v) v (error "invalid reference hex"))))
+  ;; The landed harness requires this exact completion marker.
+  (def finish ((checks str)) -> i64 (!io !exec) (progn (write-stdout checks) (write-stdout "complete\n") 0)))

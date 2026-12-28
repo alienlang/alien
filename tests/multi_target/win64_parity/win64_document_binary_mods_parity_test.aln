@@ -1,0 +1,100 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Pure document and binary modules: known answers and Linux/Win64 byte parity.
+;;; Four focused programs cover HTML5/CSS/SVG, TOML/JSON Schema, PDF and binary/Wasm logic.
+;;; Each value is asserted before printing. Python standard-library reference computations
+;;; independently supply wire vectors; error cases each violate one rule only.
+;;; The landed harness owns compile/run bounds, AMD64/COFF and exact DLL checks,
+;;; private Wine prefixes, fail-closed --no-skip and cleanup, including after signals.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/win64_document_binary_mods_parity_test.aln --no-skip
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Slowest program first; the harness shares compiler slots with concurrent suites.
+(def- programs () -> (list str) (list "binary" "markup" "schema" "portable_pdf"))
+
+;; Only these four programs are entry points; w.aln contains assertion helpers.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_document_binary_mods_parity")
+
+;; Execute programs through run-files, with disjoint log files and bounded subprocesses.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Reference programs must succeed, write no errors and supply a complete output.
+;; The map holds only verified outputs, so no failed reference can certify another build.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? text text)))
+           (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (st2 (tally3-check st1 (cat (h/label b) " asserts independent known answers") ok))
+           (st3 (tally3-check st2 (cat (h/label b) " refuses eight planted output changes")
+                  (and ok (damage-refused? text)))))
+      (references st3 (cdr bs) (cdr rs) (if ok (put out (h/title b) text) out)))))
+
+;; Refuse the five harness mutations plus an added byte, a missing first line and empty output.
+(def- damage-refused? ((out str)) -> bool !io
+  (let ((nl (string-find out "\n" 0)))
+    (and (h/tampering-refused? out)
+      (not (h/same-bytes? out (cat out "x")))
+      (not (h/same-bytes? out (if (fx< nl 0) "" (sub out (fx+ nl 1) (len out)))))
+      (not (h/same-bytes? out "")))))
+
+;; Each -O2/Linux and -O1/-O2/Win64 output must equal the independently checked -O1/Linux bytes.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs))
+           (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? (get-or refs (h/title b) "") (at r 1)))))
+      (compare
+        (tally3-check
+          (tally3-check st1 (cat (h/label b) " prints byte-identical checked values") ok)
+          (cat (h/label b) " refuses eight planted output changes") (and ok (damage-refused? (at r 1))))
+        (cdr bs) (cdr rs) refs))))
+
+;; Run serially: a private Wine prefix must never be initialized by competing runners.
+(def- run-builds ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Run)
+  (!io !fs-ro !exec !actors !try)
+  (h/run-files env 1 (jobs env bs vars runner)))
+
+;; Bounded single-worker compilers share slots according to ALIEN_MT_JOBS.
+;; Logs and all process groups remain owned by the landed harness supervisor.
+(def- compile-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 100 (h/file-of env b ".cc")
+              (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (h/build-opt b)
+                            "--mod-cache" (cat (h/env-dir env) "/modules") "--file" (cat (fixtures) "/" (h/build-name b) ".aln"))
+                (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                  (list "--bin" (h/file-of env b ".exe")))))
+        (compile-jobs env (cdr bs))))))
+
+;; Adapt bounded command results to check-compiled's parallel result shape.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+
+;; No local reimplementation of tool detection, PE allowlists, timeouts or Wine cleanup.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         ;; Every target/optimization tuple is built once using a fresh scratch cache.
+         (all (append l1 l2 wins))
+         (st1 (h/check-compiled (list 0 0 0) env all (compiled all (h/run-files env (h/compilers) (compile-jobs env all)))))
+         (ref (references st1 l1 (run-builds env l1 nil nil) (map)))
+         (st2 (compare (car ref) l2 (run-builds env l2 nil nil) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (compare st3 wins (run-builds env wins (h/wine-vars env tools) (list (h/tools-runner tools))) (cdr ref)))))))
+
+;; An entire run has the standard 520-second budget; --no-skip is enforced by suite-main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_document_binary_mods_parity" (cdr (sys-argv)) 520 suite))

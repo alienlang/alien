@@ -1,0 +1,334 @@
+;;; TOML 1.0 values were independently cross-checked with Python tomllib.
+;;; JSON Schema bounds use independent arithmetic and single-rule invalid instances.
+;;; RFC format vectors and regular-language membership cover positive and negative paths.
+(import w :as w)
+(import result :as r)
+(import toml :as t)
+(import jsonschema :as js)
+(import jsonschema_format :as fmt)
+(import jsonschema_dfa :as pd)
+(import jsonschema_fast :as fast)
+(import jtools.jsonpath :as jp)
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- errors ((es (list js/SchemaError))) -> (list any)
+  (if
+    (null es)
+    nil
+    (cons
+      (vec
+        (js/schemaerror-instance-path (car es))
+        (js/schemaerror-schema-path (car es))
+        (js/schemaerror-keyword (car es))
+        (js/schemaerror-message (car es)))
+      (errors (cdr es)))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- validation ((schema js/JsSchema) (text str)) -> any
+  (match (js/js-validate-text schema text) ((r/Ok v) (r/Ok v)) ((r/Err es) (r/Err (errors es)))))
+;; Verify each complete named reference row.
+(def- toml-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (t/toml-parse (at row 0)) (at row 2)) (toml-vectors-0 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- toml-vectors-1 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 1) (t/toml-int-str (w/must (t/toml-int-from-str (at row 0)))) (at row 2))
+        (toml-vectors-1 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- toml-vectors-2 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (t/toml-int-from-str (at row 0)) (at row 2)) (toml-vectors-2 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- toml-vectors-3 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check
+          (at row 4)
+          (t/toml-parse-opts (at row 0) (t/make-tomlopts (at row 1) (at row 2) (at row 3)))
+          (at row 5))
+        (toml-vectors-3 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- toml-vectors-4 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check
+          (at row 3)
+          (t/toml-format-opts (t/TTable (list (cons (at row 0) (t/toml-int (at row 1))))) (at row 2))
+          (at row 4))
+        (toml-vectors-4 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- toml () -> str
+  (cat
+    (toml-vectors-0
+      (list
+        (vec
+          "name = \"Alien\"\nn = -42\non = true\nx = 1.25\na = [1, 2]\nd = 2024-02-29\n[owner]\nid = 7\n"
+          "toml.document"
+          (r/Ok
+            (t/TTable
+              (list
+                (cons "name" (t/TStr "Alien"))
+                (cons "n" (t/toml-int -42))
+                (cons "on" (t/TBool t))
+                (cons "x" (t/TFloat 1.25))
+                (cons "a" (t/TArray (list (t/toml-int 1) (t/toml-int 2))))
+                (cons "d" (t/TDateTime (t/toml-local-date 2024 2 29)))
+                (cons "owner" (t/TTable (list (cons "id" (t/toml-int 7)))))))))
+        (vec "a=1
+a=2" "toml.duplicate" (r/Err "toml: duplicate key"))
+        (vec "d=2023-02-29" "toml.date.invalid" (r/Err "toml: invalid calendar date"))
+        (vec "d=2000-02-29" "toml.date.400-year.pass"
+          (r/Ok (t/TTable (list (cons "d" (t/TDateTime (t/toml-local-date 2000 2 29)))))))
+        (vec "d=1900-02-29" "toml.date.century.fail" (r/Err "toml: invalid calendar date"))))
+    (toml-vectors-1
+      (list
+        (vec "0" "toml.int.0" "0")
+        (vec "127" "toml.int.127" "127")
+        (vec "128" "toml.int.128" "128")
+        (vec "2147483647" "toml.int.2147483647" "2147483647")
+        (vec "2147483648" "toml.int.2147483648" "2147483648")
+        (vec "9223372036854775807" "toml.int.9223372036854775807" "9223372036854775807")
+        (vec "-9223372036854775808" "toml.int.-9223372036854775808" "-9223372036854775808")))
+    (toml-vectors-2
+      (list
+        (vec "9223372036854775808" "toml.int.overflow" (r/Err "toml: integer out of 64-bit signed range"))
+        (vec "" "toml.int.empty" (r/Err "toml: empty integer string"))
+        (vec "+x" "toml.int.invalid" (r/Err "toml: invalid integer string"))))
+    (toml-vectors-3
+      (list
+        (vec "a=1" 8 8 3 "toml.bytes.N" (r/Ok (t/TTable (list (cons "a" (t/toml-int 1))))))
+        (vec "a=1 " 8 8 3 "toml.bytes.N1" (r/Err "toml: input exceeds max-bytes limit"))
+        (vec
+          "a=1\nb=2"
+          8
+          2
+          100
+          "toml.keys.N"
+          (r/Ok (t/TTable (list (cons "a" (t/toml-int 1)) (cons "b" (t/toml-int 2))))))
+        (vec "a=1\nb=2\nc=3" 8 2 100 "toml.keys.N1" (r/Err "toml: key count exceeds max-keys limit"))
+        (vec "a=[1]" 1 8 100 "toml.depth.N" (r/Ok (t/TTable (list (cons "a" (t/TArray (list (t/toml-int 1))))))))
+        (vec "a=[[1]]" 1 8 100 "toml.depth.N1" (r/Err "toml: nesting exceeds max-depth limit"))))
+    (toml-vectors-4
+      (list
+        (vec "a" 1 6 "toml.format.N" (r/Ok "a = 1
+"))
+        (vec "a" 1 5 "toml.format.N1" (r/Err "toml: formatted output exceeds size limit"))))))
+;; Verify each complete named reference row.
+(def- schema-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 2) (validation (w/must (js/js-compile-text (at row 0))) (at row 1)) (at row 3))
+        (schema-vectors-0 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- schema () -> str
+  (cat
+    (schema-vectors-0
+      (list
+        (vec "{\"maximum\":3}" "3" "schema.maximum.pass" (r/Ok nil))
+        (vec
+          "{\"maximum\":3}"
+          "4"
+          "schema.maximum.fail"
+          (r/Err (list (vec "" "/maximum" "maximum" "4 is greater than the maximum of 3"))))
+        (vec "{\"minimum\":3}" "3" "schema.minimum.pass" (r/Ok nil))
+        (vec
+          "{\"minimum\":3}"
+          "2"
+          "schema.minimum.fail"
+          (r/Err (list (vec "" "/minimum" "minimum" "2 is less than the minimum of 3"))))
+        (vec "{\"exclusiveMaximum\":3}" "2" "schema.exclusiveMaximum.pass" (r/Ok nil))
+        (vec
+          "{\"exclusiveMaximum\":3}"
+          "3"
+          "schema.exclusiveMaximum.fail"
+          (r/Err
+            (list (vec "" "/exclusiveMaximum" "exclusiveMaximum" "3 is not less than the exclusive maximum of 3"))))
+        (vec "{\"exclusiveMinimum\":3}" "4" "schema.exclusiveMinimum.pass" (r/Ok nil))
+        (vec
+          "{\"exclusiveMinimum\":3}"
+          "3"
+          "schema.exclusiveMinimum.fail"
+          (r/Err
+            (list (vec "" "/exclusiveMinimum" "exclusiveMinimum" "3 is not greater than the exclusive minimum of 3"))))
+        (vec "true" "null" "schema.true" (r/Ok nil))
+        (vec "false" "null" "schema.false" (r/Err (list (vec "" "" "false" "the false schema rejects every value"))))))
+    (w/check "schema.draft" (js/js-schema-draft (w/must (js/js-compile-text "true"))) 2020)
+    (w/check "schema.size" (js/js-schema-size (w/must (js/js-compile-text "true"))) 1)))
+;; Verify each complete named reference row.
+(def- formats-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 1) (fmt/format-code (at row 0)) (at row 2)) (formats-vectors-0 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- formats-vectors-1 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 2) (fmt/format-check (at row 0) (at row 1)) (at row 3)) (formats-vectors-1 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- formats () -> str
+  (cat
+    (formats-vectors-0
+      (list
+        (vec "date-time" "format.date-time.code" 0)
+        (vec "date" "format.date.code" 1)
+        (vec "time" "format.time.code" 2)
+        (vec "duration" "format.duration.code" 3)
+        (vec "email" "format.email.code" 4)
+        (vec "idn-email" "format.idn-email.code" 5)
+        (vec "hostname" "format.hostname.code" 6)
+        (vec "idn-hostname" "format.idn-hostname.code" 7)
+        (vec "ipv4" "format.ipv4.code" 8)
+        (vec "ipv6" "format.ipv6.code" 9)
+        (vec "uri" "format.uri.code" 10)
+        (vec "uri-reference" "format.uri-reference.code" 11)
+        (vec "iri" "format.iri.code" 12)
+        (vec "iri-reference" "format.iri-reference.code" 13)
+        (vec "uri-template" "format.uri-template.code" 14)
+        (vec "json-pointer" "format.json-pointer.code" 15)
+        (vec "relative-json-pointer" "format.relative-json-pointer.code" 16)
+        (vec "regex" "format.regex.code" 17)
+        (vec "uuid" "format.uuid.code" 18)
+        (vec "unknown" "format.unknown.code" -1)))
+    (formats-vectors-1
+      (list
+        (vec "date-time" "2024-02-29T12:00:00Z" "format.date-time.pass" t)
+        (vec "date-time" "2023-02-29T12:00:00Z" "format.date-time.fail" nil)
+        (vec "date" "2024-02-29" "format.date.pass" t)
+        (vec "date" "2023-02-29" "format.date.fail" nil)
+        (vec "date" "2000-02-29" "format.date.400-year.pass" t)
+        (vec "date" "1900-02-29" "format.date.century.fail" nil)
+        (vec "time" "12:34:56Z" "format.time.pass" t)
+        (vec "time" "25:34:56Z" "format.time.fail" nil)
+        (vec "duration" "P1D" "format.duration.pass" t)
+        (vec "duration" "P" "format.duration.fail" nil)
+        (vec "email" "a@example.org" "format.email.pass" t)
+        (vec "email" "a@@example.org" "format.email.fail" nil)
+        (vec "idn-email" "a@example.org" "format.idn-email.pass" t)
+        (vec "idn-email" "a@@example.org" "format.idn-email.fail" nil)
+        (vec "hostname" "example.org" "format.hostname.pass" t)
+        (vec "hostname" "-example.org" "format.hostname.fail" nil)
+        (vec "idn-hostname" "example.org" "format.idn-hostname.pass" t)
+        (vec "idn-hostname" "-example.org" "format.idn-hostname.fail" nil)
+        (vec "ipv4" "192.0.2.1" "format.ipv4.pass" t)
+        (vec "ipv4" "256.0.2.1" "format.ipv4.fail" nil)
+        (vec "ipv6" "2001:db8::1" "format.ipv6.pass" t)
+        (vec "ipv6" "2001:db8:::1" "format.ipv6.fail" nil)
+        (vec "uri" "https://example.org/a" "format.uri.pass" t)
+        (vec "uri" "not a uri" "format.uri.fail" nil)
+        (vec "uri-reference" "/a?b=c" "format.uri-reference.pass" t)
+        (vec "uri-reference" "/a%xx" "format.uri-reference.fail" nil)
+        (vec "iri" "https://example.org/a" "format.iri.pass" t)
+        (vec "iri" "not an iri" "format.iri.fail" nil)
+        (vec "iri-reference" "/a" "format.iri-reference.pass" t)
+        (vec "iri-reference" "/a%xx" "format.iri-reference.fail" nil)
+        (vec "uri-template" "/a/{id}" "format.uri-template.pass" t)
+        (vec "uri-template" "/a/{" "format.uri-template.fail" nil)
+        (vec "json-pointer" "/a/~0b" "format.json-pointer.pass" t)
+        (vec "json-pointer" "/a/~2b" "format.json-pointer.fail" nil)
+        (vec "relative-json-pointer" "0#" "format.relative-json-pointer.pass" t)
+        (vec "relative-json-pointer" "01#" "format.relative-json-pointer.fail" nil)
+        (vec "regex" "^a+$" "format.regex.pass" t)
+        (vec "regex" "[" "format.regex.fail" nil)
+        (vec "uuid" "12345678-1234-1234-1234-123456789abc" "format.uuid.pass" t)
+        (vec "uuid" "12345678-1234-1234-1234-123456789abz" "format.uuid.fail" nil)
+        (vec "unknown" "anything" "format.unknown.annotation" t)))))
+;; Verify each complete named reference row.
+(def- patterns-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check
+          (at row 3)
+          (pd/pat-search (car (w/must (pd/pattern-compile (at row 0) (at row 1)))) (at row 2))
+          (at row 4))
+        (patterns-vectors-0 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- patterns-vectors-3 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 2) (fast/type-ok? (at row 0) (jp/JInt (at row 1))) (at row 3))
+        (patterns-vectors-3 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- patterns () -> str
+  (cat
+    (patterns-vectors-0
+      (list
+        (vec "^[A-Z]{2}[0-9]{3}$" 10000 "AB123" "dfa.^[A-Z]{2}[0-9]{3}$.pass" t)
+        (vec "^[A-Z]{2}[0-9]{3}$" 10000 "Ab123" "dfa.^[A-Z]{2}[0-9]{3}$.fail" nil)
+        (vec "^a+$" 10000 "aaa" "dfa.^a+$.pass" t)
+        (vec "^a+$" 10000 "ba" "dfa.^a+$.fail" nil)
+        (vec "hello" 10000 "say hello" "dfa.hello.pass" t)
+        (vec "hello" 10000 "HELLO" "dfa.hello.fail" nil)
+        (vec "^[a-z]+$" 10000 "abc" "dfa.^[a-z]+$.pass" t)
+        (vec "^[a-z]+$" 10000 "abc9" "dfa.^[a-z]+$.fail" nil)))
+    (w/check "schema.type.1" (fast/type-ok? 1 (jp/JNull)) t)
+    (w/check "schema.type.2" (fast/type-ok? 2 (jp/JBool t)) t)
+    (patterns-vectors-3 (list (vec 4 3 "schema.type.4" t) (vec 8 3 "schema.type.8" t)))
+    (w/check "schema.type.16" (fast/type-ok? 16 (jp/JStr "a")) t)
+    (w/check "schema.type.32" (fast/type-ok? 32 (jp/JArr (vec))) t)
+    (w/check "schema.type.64" (fast/type-ok? 64 (jp/JObj (map))) t)))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- unknown-formats () -> str
+  (cat
+    (w/check "format.unknown.len3" (fmt/format-code "xxx") -1)
+    (w/check "format.unknown.len4" (fmt/format-code "xxxx") -1)
+    (w/check "format.unknown.len5" (fmt/format-code "xxxxx") -1)
+    (w/check "format.unknown.len8" (fmt/format-code "xxxxxxxx") -1)
+    (w/check "format.unknown.len9" (fmt/format-code "xxxxxxxxx") -1)
+    (w/check "format.unknown.len12" (fmt/format-code "xxxxxxxxxxxx") -1)
+    (w/check "format.unknown.len13" (fmt/format-code "xxxxxxxxxxxxx") -1)
+    (w/check "format.unknown.len21" (fmt/format-code "xxxxxxxxxxxxxxxxxxxxx") -1)))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- type-branches () -> str
+  (cat
+    (w/check "type.null.fail" (fast/type-ok? 2 (jp/JNull)) nil)
+    (w/check "type.bool.fail" (fast/type-ok? 1 (jp/JBool t)) nil)
+    (w/check "type.int.fail" (fast/type-ok? 1 (jp/JInt 3)) nil)
+    (w/check "type.big.pass" (fast/type-ok? 8 (jp/JBig "18446744073709551616")) t)
+    (w/check "type.big.fail" (fast/type-ok? 8 (jp/JBig "oops")) nil)
+    (w/check "type.float.number" (fast/type-ok? 8 (jp/JFloat 1.5)) t)
+    (w/check "type.float.integer" (fast/type-ok? 4 (jp/JFloat 1.0)) t)
+    (w/check "type.float.fail" (fast/type-ok? 4 (jp/JFloat 1.5)) nil)
+    (w/check "type.string.fail" (fast/type-ok? 1 (jp/JStr "x")) nil)
+    (w/check "type.array.fail" (fast/type-ok? 1 (jp/JArr (vec))) nil)
+    (w/check "type.object.fail" (fast/type-ok? 1 (jp/JObj (map))) nil)))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (toml) (schema) (formats) (patterns) (type-branches) (unknown-formats))))
