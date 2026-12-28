@@ -29,8 +29,56 @@ public final class AlienJniBridge {
 
     private AlienJniBridge() {}
 
+    private static final String SDK_LIB = "alien_touch_jni", PACKED_LIB = "alientouch";
+
+    /** Load libalien_touch_jni (SDK / tests), or the libalientouch of a packed module when the first is absent.
+     * A library that is there but fails to load throws its own error: the other one may hold another app. */
     public static synchronized void loadLibrary() {
-        if (!loaded) { System.loadLibrary("alien_touch_jni"); loaded = true; }
+        if (loaded) return;
+        try {
+            System.loadLibrary(SDK_LIB);
+        } catch (UnsatisfiedLinkError e) {
+            if (isPresent(SDK_LIB)) throw e;
+            try {
+                System.loadLibrary(PACKED_LIB);
+            } catch (UnsatisfiedLinkError e2) {
+                UnsatisfiedLinkError out = isPresent(PACKED_LIB) ? e2 : new UnsatisfiedLinkError(
+                    "Found neither " + SDK_LIB + " nor " + PACKED_LIB + " among the native libraries of the app");
+                out.addSuppressed(e);
+                if (out != e2) out.addSuppressed(e2);
+                throw out;
+            }
+        }
+        loaded = true;
+    }
+
+    /** Look the file up as System.loadLibrary does. Its error text can't tell: a dependency can be "not found" too. */
+    private static boolean isPresent(String lib) {
+        ClassLoader loader = AlienJniBridge.class.getClassLoader();
+        // findLibrary can be protected on a JVM. A class that does not link leaves it to its superclass.
+        if (loader != null) {
+            for (Class<?> c = loader.getClass(); c != null && c != ClassLoader.class; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Method find = c.getDeclaredMethod("findLibrary", String.class);
+                    find.setAccessible(true);
+                    if (find.invoke(loader, lib) != null) return true;
+                    break;
+                } catch (NoSuchMethodException | LinkageError missing) {
+                    continue;
+                } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                    break;
+                }
+            }
+        }
+        // As in OpenJDK, any empty entry is the current directory.
+        try {
+            for (String dir : System.getProperty("java.library.path", "").split(java.io.File.pathSeparator, -1)) {
+                if (new java.io.File(dir.isEmpty() ? "." : dir, System.mapLibraryName(lib)).exists()) return true;
+            }
+        } catch (RuntimeException unavailable) {
+            // Not readable: counts as absent.
+        }
+        return false;
     }
 
     public static synchronized void loadLibraryPath(String absolutePath) {
@@ -38,8 +86,7 @@ public final class AlienJniBridge {
     }
 
     /** Bind the leaves on first use: probe a cheap leaf (the DSO may already be bound to this ClassLoader by any
-     * load path), else load libalien_touch_jni (SDK / tests), falling back to the exported AAR's libalientouch.
-     * A failed load throws, never poisons a class. */
+     * load path), else load the library. A failed load throws, never poisons a class. */
     static void ensureLoaded() { if (!loaded) bindLeaves(); }
     static boolean isLoaded() { return loaded; }
 
@@ -48,16 +95,9 @@ public final class AlienJniBridge {
         try {
             nativeLeafScalar(LEAF_PROP_DEFAULT, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
             loaded = true;
-            return;
-        } catch (UnsatisfiedLinkError ignored) {
-            /* Not yet bound in this ClassLoader; fall through to the standard library lookup. */
+        } catch (UnsatisfiedLinkError notBound) {
+            loadLibrary();
         }
-        try {
-            System.loadLibrary("alien_touch_jni");
-        } catch (UnsatisfiedLinkError e) {
-            try { System.loadLibrary("alientouch"); } catch (UnsatisfiedLinkError e2) { e2.addSuppressed(e); throw e2; }
-        }
-        loaded = true;
     }
 
     public static final class AsyncReceipt {

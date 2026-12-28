@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -36,11 +37,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         public String pendingText, committedText = "", displayedImageSource = "";
         public ListWindowState listWindow;
         public AlienImageLruCache.Key committedImageKey, pendingImageKey;
-        public final List<Long> children = new ArrayList<Long>();
-        public final Map<Integer, Integer> intProps = new HashMap<Integer, Integer>();
-        public final Map<Integer, String> strProps = new HashMap<Integer, String>();
-        public final Map<Integer, Long> eventHandlers = new HashMap<Integer, Long>();
-        public final Map<Integer, Long> eventEpochs = new HashMap<Integer, Long>();
+        public final List<Long> children = new ArrayList<>();
+        public final Map<Integer, Integer> intProps = new HashMap<>();
+        public final Map<Integer, String> strProps = new HashMap<>();
+        public final Map<Integer, Long> eventHandlers = new HashMap<>();
+        public final Map<Integer, Long> eventEpochs = new HashMap<>();
 
         HeadlessNode(long id, int kind) { this.id = id; this.kind = kind; }
 
@@ -48,12 +49,12 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         public boolean isChecked() { Integer v = intProps.get(AmProtocol.PROP_CHECKED); return v != null && v != 0; }
     }
 
-    private final Map<Long, HeadlessNode> nodes = new HashMap<Long, HeadlessNode>();
-    private final Map<AlienImageLruCache.Key, Integer> committedImageRefCounts = new HashMap<AlienImageLruCache.Key, Integer>();
-    private final List<PresentationEntry> presentStack = new ArrayList<PresentationEntry>();
-    private final Set<String> imageAllowedHosts = new HashSet<String>();
-    private final Set<String> imageAllowedPaths = new HashSet<String>();
-    private final List<Long> committedFocusAnnouncements = new ArrayList<Long>();
+    private final Map<Long, HeadlessNode> nodes = new HashMap<>();
+    private final Map<AlienImageLruCache.Key, Integer> committedImageRefCounts = new HashMap<>();
+    private final List<PresentationEntry> presentStack = new ArrayList<>();
+    private final Set<String> imageAllowedHosts = new HashSet<>();
+    private final Set<String> imageAllowedPaths = new HashSet<>();
+    private final List<Long> committedFocusAnnouncements = new ArrayList<>();
     private AlienImageLruCache imageCache = new AlienImageLruCache();
     private AlienNavTransition.TransitionPlan lastTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
     private long rootId, mutationCount, nextScrollBindIncarnation, imagePolicyGen = 1L, imageJobsAdmittedCount, pendingFocusRootId;
@@ -127,7 +128,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         if (n == null) return null;
         Integer en = n.intProps.get(AmProtocol.PROP_ENABLED), tr = n.intProps.get(AmProtocol.PROP_A11Y_TRAITS);
         return AlienAccessibility.resolve(n.kind, n.strProps.get(AmProtocol.PROP_A11Y_LABEL),
-            n.strProps.get(AmProtocol.PROP_A11Y_ROLE), (tr != null) ? tr.intValue() : 0, en == null || en.intValue() != 0);
+            n.strProps.get(AmProtocol.PROP_A11Y_ROLE), tr != null ? tr : 0, en == null || en != 0);
     }
 
     public boolean isHiddenInAccessibilitySubtree(long nodeId) {
@@ -135,8 +136,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         for (int depth = 0; cur != 0L && depth <= AmProtocol.AM_MAX_TREE_DEPTH; depth++) {
             HeadlessNode n = nodes.get(cur);
             if (n == null) return true;
-            Integer tr = n.intProps.get(AmProtocol.PROP_A11Y_TRAITS);
-            if (tr != null && (tr.intValue() & AlienAccessibility.A11Y_TRAIT_HIDDEN) != 0) return true;
+            Integer traits = n.intProps.get(AmProtocol.PROP_A11Y_TRAITS);
+            if (traits != null && (traits & AlienAccessibility.A11Y_TRAIT_HIDDEN) != 0) return true;
             cur = n.parentId;
         }
         return false;
@@ -146,9 +147,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         if (isHiddenInAccessibilitySubtree(nodeId)) return false;
         HeadlessNode n = nodes.get(nodeId);
         if (n == null) return false;
-        Long tap = n.eventHandlers.get(AmProtocol.EV_TAP), tog = n.eventHandlers.get(AmProtocol.EV_TOGGLE);
         return AlienAccessibility.isAccessibilityStop(n.kind, getResolvedAccessibility(nodeId),
-            tap != null && tap.longValue() != 0L, tog != null && tog.longValue() != 0L);
+            handlerOrZero(n, AmProtocol.EV_TAP) != 0L, handlerOrZero(n, AmProtocol.EV_TOGGLE) != 0L);
     }
 
     private void recordMutation() {
@@ -158,6 +158,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             if (failAfterMutations == 0) { failAfterMutations = -1; throw new RuntimeException(failMessage); }
             failAfterMutations--;
         }
+    }
+
+    private HeadlessNode nodeForMutation(long nodeId) {
+        recordMutation();
+        return nodes.get(nodeId);
     }
 
     public HeadlessNode findByTestId(String testId) {
@@ -171,13 +176,13 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     private static long handlerOrZero(HeadlessNode n, int evKind) {
-        Long h = n.eventHandlers.get(evKind);
-        return (h != null) ? h.longValue() : 0L;
+        Long h = n != null ? n.eventHandlers.get(evKind) : null;
+        return h != null ? h : 0L;
     }
 
     private static long epochOrOne(HeadlessNode n, int evKind) {
         Long ep = n.eventEpochs.get(evKind);
-        return (ep != null) ? ep.longValue() : 1L;
+        return ep != null ? ep : 1L;
     }
 
     public boolean simulateTap(long nodeId) {
@@ -193,9 +198,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         n.pendingLogicalScrollYQ4 = scrollYQ4;
         n.hasPendingScroll = true;
         n.scrollTargetYQ4 = scrollYQ4;
-        scrollListener.onScroll(n.id, handlerOrZero(n, AmProtocol.EV_SCROLL), scrollYQ4, viewportHQ4, velocityQ4,
-            epochOrOne(n, AmProtocol.EV_SCROLL), (n.listWindow != null) ? n.listWindow.scrollGen : 0L, n.scrollBindIncarnation);
-        return true;
+        return simulateScrollWithProvenance(nodeId, scrollYQ4, viewportHQ4, velocityQ4, epochOrOne(n, AmProtocol.EV_SCROLL),
+            (n.listWindow != null) ? n.listWindow.scrollGen : 0L, n.scrollBindIncarnation);
     }
 
     public boolean simulateScrollWithProvenance(long nodeId, long scrollYQ4, int viewportHQ4,
@@ -209,7 +213,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     public boolean simulateTextChange(long nodeId, String newText) {
         HeadlessNode n = nodes.get(nodeId);
-        long h = (n != null && textChangeListener != null) ? handlerOrZero(n, AmProtocol.EV_TEXT_CHANGE) : 0L;
+        long h = (textChangeListener != null) ? handlerOrZero(n, AmProtocol.EV_TEXT_CHANGE) : 0L;
         if (h == 0L) return false;
         n.strProps.put(AmProtocol.PROP_TEXT, newText != null ? newText : "");
         textChangeListener.onTextChange(n.id, h, newText, epochOrOne(n, AmProtocol.EV_TEXT_CHANGE));
@@ -225,7 +229,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     public boolean simulateToggle(long nodeId, boolean checked) {
         HeadlessNode n = nodes.get(nodeId);
-        long h = (n != null && toggleListener != null) ? handlerOrZero(n, AmProtocol.EV_TOGGLE) : 0L;
+        long h = (toggleListener != null) ? handlerOrZero(n, AmProtocol.EV_TOGGLE) : 0L;
         if (h == 0L) return false;
         n.intProps.put(AmProtocol.PROP_CHECKED, checked ? 1 : 0);
         toggleListener.onToggle(n.id, h, checked, epochOrOne(n, AmProtocol.EV_TOGGLE));
@@ -242,7 +246,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     public boolean simulateLongPress(long nodeId) {
         HeadlessNode n = nodes.get(nodeId);
-        long h = (n != null && longPressListener != null) ? handlerOrZero(n, AmProtocol.EV_LONG_PRESS) : 0L;
+        long h = (longPressListener != null) ? handlerOrZero(n, AmProtocol.EV_LONG_PRESS) : 0L;
         if (h == 0L) return false;
         longPressListener.onLongPress(n.id, h, epochOrOne(n, AmProtocol.EV_LONG_PRESS));
         return true;
@@ -250,7 +254,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     public boolean simulateSwipe(long nodeId, int direction, int dxQ4, int dyQ4, int elapsedMs) {
         HeadlessNode n = nodes.get(nodeId);
-        long h = (n != null && swipeListener != null) ? handlerOrZero(n, AmProtocol.EV_SWIPE) : 0L;
+        long h = (swipeListener != null) ? handlerOrZero(n, AmProtocol.EV_SWIPE) : 0L;
         if (h == 0L) return false;
         swipeListener.onSwipe(n.id, h, direction, dxQ4, dyQ4, elapsedMs, epochOrOne(n, AmProtocol.EV_SWIPE));
         return true;
@@ -258,7 +262,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     public boolean simulateRefresh(long nodeId, int pullQ4) {
         HeadlessNode n = nodes.get(nodeId);
-        long h = (n != null && refreshListener != null) ? handlerOrZero(n, AmProtocol.EV_REFRESH) : 0L;
+        long h = (refreshListener != null) ? handlerOrZero(n, AmProtocol.EV_REFRESH) : 0L;
         if (h == 0L) return false;
         refreshListener.onRefresh(n.id, h, pullQ4, epochOrOne(n, AmProtocol.EV_REFRESH));
         return true;
@@ -270,7 +274,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         HeadlessNode n = nodes.get(nodeId);
         if (n == null) return AlienGestureClassifier.Result.NONE;
         Integer en = n.intProps.get(AmProtocol.PROP_ENABLED);
-        boolean enabled = (en == null || en.intValue() != 0);
+        boolean enabled = en == null || en != 0;
         AlienGestureClassifier.Binding lp = makeGestureBinding(n, AmProtocol.EV_LONG_PRESS, enabled);
         AlienGestureClassifier.Binding sw = makeGestureBinding(n, AmProtocol.EV_SWIPE, enabled);
         AlienGestureClassifier.Binding rf = makeGestureBinding(n, AmProtocol.EV_REFRESH, enabled);
@@ -291,31 +295,14 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         return (h == 0L) ? null : new AlienGestureClassifier.Binding(n.id, h, epochOrOne(n, evKind), n.scrollBindIncarnation, enabled, true);
     }
 
-    private void incImageRef(AlienImageLruCache.Key key) {
-        if (key == null) return;
-        Integer cur = committedImageRefCounts.get(key);
-        committedImageRefCounts.put(key, Integer.valueOf(cur != null ? cur.intValue() + 1 : 1));
-    }
-
+    /** Drop a committed reference to key and its pin. The last one ends its job (no worker holds it) and wait.
+     *  True if anything was freed. */
     private boolean releaseImageRef(AlienImageLruCache.Key key, boolean pinned) {
-        if (key == null) return false;
         if (pinned) imageCache.unpin(key);
-        Integer cur = committedImageRefCounts.get(key);
-        if (cur != null && cur.intValue() > 1) {
-            committedImageRefCounts.put(key, Integer.valueOf(cur.intValue() - 1));
-            return pinned;
-        }
-        committedImageRefCounts.remove(key);
-        // The headless job has no worker to wait for. Release it without publishing.
+        if (committedImageRefCounts.computeIfPresent(key, (k, n) -> (n <= 1) ? null : n - 1) != null) return pinned;
         imageCache.releaseInFlight(key, false, null);
         imageCache.removeWaiting(key);
         return true;
-    }
-
-    private boolean hasCommittedImageRef(AlienImageLruCache.Key key) {
-        if (key == null) return false;
-        Integer cur = committedImageRefCounts.get(key);
-        return cur != null && cur.intValue() > 0;
     }
 
     @Override
@@ -323,8 +310,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         mutationCount++;
         if (onClearAllHook != null) { Runnable h = onClearAllHook; onClearAllHook = null; h.run(); }
         for (HeadlessNode n : nodes.values()) {
-            n.committedImageKey = null; n.pendingImageKey = null;
-            n.imageDirty = false; n.imagePinned = false; n.displayedImageSource = "";
+            n.committedImageKey = null; n.imagePinned = false;
+            discardImageCandidate(n);
         }
         committedImageRefCounts.clear();
         if (profile == AmProtocol.PROFILE_WAVE3_V1) {
@@ -338,15 +325,13 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         pendingFocusRootId = 0L;
     }
 
-    private long oldestCommittedRequestGen(AlienImageLruCache.Key key) {
+    private long waitingRequestGen(AlienImageLruCache.Key key) {
         long best = Long.MAX_VALUE;
         for (HeadlessNode n : nodes.values()) {
-            if (n.kind == AmProtocol.VIEW_IMAGE && key.equals(n.committedImageKey)
-                    && n.imageRequestGen > 0L && n.imageRequestGen < best) {
-                best = n.imageRequestGen;
-            }
+            if (n.kind == AmProtocol.VIEW_IMAGE && key.equals(n.committedImageKey) && n.imageRequestGen > 0L)
+                best = Math.min(best, n.imageRequestGen);
         }
-        return (best == Long.MAX_VALUE) ? 0L : best;
+        return best == Long.MAX_VALUE ? imageCache.nextRequestGeneration() : best;
     }
 
     private void drainHeadlessWaitingQueue() {
@@ -355,33 +340,16 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             AlienImageLruCache.Key next = imageCache.peekWaiting();
             if (next == null) break;
             long estBytes = AlienImageLruCache.rgba8Bytes(next.targetLongSide, next.targetLongSide);
-            if (!isImageSourceAllowed(next.canonicalSource) || !hasCommittedImageRef(next)
+            if (!isImageSourceAllowed(next.canonicalSource) || !committedImageRefCounts.containsKey(next)
                     || imageCache.isInFlight(next) || estBytes <= 0L
                     || estBytes > AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES) {
                 imageCache.dequeueWaiting();
                 continue;
             }
-            long reqGen = oldestCommittedRequestGen(next);
-            if (reqGen <= 0L) reqGen = imageCache.nextRequestGeneration();
-            if (!imageCache.reserveInFlight(next, estBytes, 0, reqGen)) break;
+            if (!imageCache.reserveInFlight(next, estBytes, 0, waitingRequestGen(next))) break;
             imageCache.dequeueWaiting();
             imageJobsAdmittedCount++;
         }
-    }
-
-    private void cancelAndUnpinNodeImage(HeadlessNode n) {
-        if (n == null || n.kind != AmProtocol.VIEW_IMAGE) return;
-        AlienImageLruCache.Key oldKey = n.committedImageKey;
-        n.committedImageKey = null;
-        releaseImageRef(oldKey, n.imagePinned);
-        if (oldKey != null) n.imagePinned = false;
-        discardImageCandidate(n);
-    }
-
-    private static void discardImageCandidate(HeadlessNode n) {
-        n.pendingImageKey = null;
-        n.imageDirty = false;
-        n.displayedImageSource = (n.committedImageKey != null && n.imagePinned) ? n.committedImageKey.canonicalSource : "";
     }
 
     private void stageNodeImageCandidate(HeadlessNode n) {
@@ -392,14 +360,17 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             : (aid != null && !aid.isEmpty()) ? AlienImageUriValidator.canonicalBundleAssetKey(aid) : null;
         int longSide = AlienImageLruCache.targetLongSide(n.wQ4, n.hQ4, imageDisplayScaleQ4);
         AlienImageLruCache.Key nextKey = (src != null && longSide > 0) ? new AlienImageLruCache.Key(src, longSide, imagePolicyGen) : null;
-        boolean matchesCommitted = (nextKey == null) ? (n.committedImageKey == null) : nextKey.equals(n.committedImageKey);
-        if (matchesCommitted) {
-            discardImageCandidate(n);
-        } else {
-            n.displayedImageSource = "";
-            n.pendingImageKey = nextKey;
-            n.imageDirty = true;
-        }
+        discardImageCandidate(n);
+        if (Objects.equals(nextKey, n.committedImageKey)) return;
+        n.displayedImageSource = "";
+        n.pendingImageKey = nextKey;
+        n.imageDirty = true;
+    }
+
+    private static void discardImageCandidate(HeadlessNode n) {
+        n.pendingImageKey = null;
+        n.imageDirty = false;
+        n.displayedImageSource = n.imagePinned && n.committedImageKey != null ? n.committedImageKey.canonicalSource : "";
     }
 
     @Override
@@ -414,24 +385,21 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void onCommitPublished(long codeEpoch, long viewEpoch, long frameSeq) {
         if (pendingFocusRootId != 0L) {
-            committedFocusAnnouncements.add(Long.valueOf(pendingFocusRootId));
+            committedFocusAnnouncements.add(pendingFocusRootId);
             pendingFocusRootId = 0L;
         }
         if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
-        ArrayList<HeadlessNode> misses = new ArrayList<HeadlessNode>();
-        ArrayList<AlienImageLruCache.Key> oldKeys = new ArrayList<AlienImageLruCache.Key>();
-        ArrayList<Boolean> oldPinned = new ArrayList<Boolean>();
+        ArrayList<HeadlessNode> misses = new ArrayList<>();
+        ArrayList<AlienImageLruCache.Key> oldKeys = new ArrayList<>();
+        ArrayList<Boolean> oldPinned = new ArrayList<>();
         /* Phase 1: commit new keys, increment refcounts, and pin cache hits before releasing old keys. */
         for (HeadlessNode n : nodes.values()) {
             if (n.kind != AmProtocol.VIEW_IMAGE || !n.imageDirty) continue;
             n.imageDirty = false;
             AlienImageLruCache.Key oldKey = n.committedImageKey, newKey = n.pendingImageKey;
-            if (oldKey != null) {
-                oldKeys.add(oldKey);
-                oldPinned.add(n.imagePinned);
-            }
+            if (oldKey != null) { oldKeys.add(oldKey); oldPinned.add(n.imagePinned); }
             n.pendingImageKey = null; n.committedImageKey = newKey; n.imagePinned = false;
-            incImageRef(newKey);
+            if (newKey != null) committedImageRefCounts.merge(newKey, 1, Integer::sum);
             if (newKey == null || !isImageSourceAllowed(newKey.canonicalSource)) {
                 n.displayedImageSource = "";
             } else {
@@ -468,9 +436,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     public boolean completeHeadlessImageJob(long nodeId, AlienImageLruCache.Key key, long expectedRequestGen, boolean success) {
-        boolean committed = imageCache.releaseInFlight(key, success, success ? key.canonicalSource : null);
         boolean targetPublished = false;
-        if (committed) {
+        if (imageCache.releaseInFlight(key, success, success ? key.canonicalSource : null)) {
             for (HeadlessNode other : nodes.values()) {
                 if (other.kind != AmProtocol.VIEW_IMAGE || !key.equals(other.committedImageKey)) continue;
                 boolean publish = (other.id == nodeId) ? (other.imageRequestGen == expectedRequestGen)
@@ -520,8 +487,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override public void removeChild(long parentId, long childId) {
-        recordMutation();
-        HeadlessNode p = nodes.get(parentId), c = nodes.get(childId);
+        HeadlessNode p = nodeForMutation(parentId), c = nodes.get(childId);
         if (p != null) p.children.remove(Long.valueOf(childId));
         if (c != null) c.parentId = 0L;
     }
@@ -529,39 +495,39 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override public void destroyView(long nodeId) {
         recordMutation();
         HeadlessNode dead = nodes.remove(nodeId);
-        cancelAndUnpinNodeImage(dead);
-        if (dead != null && dead.kind == AmProtocol.VIEW_IMAGE) drainHeadlessWaitingQueue();
+        if (dead == null || dead.kind != AmProtocol.VIEW_IMAGE) return;
+        AlienImageLruCache.Key key = dead.committedImageKey;
+        dead.committedImageKey = null;
+        if (key != null) { releaseImageRef(key, dead.imagePinned); dead.imagePinned = false; }
+        discardImageCandidate(dead);
+        drainHeadlessWaitingQueue();
     }
 
     @Override public void moveChild(long parentId, long childId, int targetIndex) {
-        recordMutation();
-        HeadlessNode p = nodes.get(parentId);
+        HeadlessNode p = nodeForMutation(parentId);
         if (p != null) { p.children.remove(Long.valueOf(childId)); p.children.add(targetIndex, childId); }
     }
 
     @Override public void insertChild(long parentId, long childId, int index) {
-        recordMutation();
-        HeadlessNode p = nodes.get(parentId), c = nodes.get(childId);
+        HeadlessNode p = nodeForMutation(parentId), c = nodes.get(childId);
         if (p != null) p.children.add(index, childId);
         if (c != null) c.parentId = parentId;
     }
 
     private static void flushPendingTextPair(HeadlessNode n) {
         if (!n.hasPendingText || !n.hasPendingTextRev) return;
-        long incomingRev = n.pendingTextRev;
         String incomingText = n.pendingText;
         n.hasPendingText = false; n.pendingText = null; n.hasPendingTextRev = false;
-        if (incomingRev > n.maxSeenTextRev) {
-            n.maxSeenTextRev = incomingRev;
+        if (n.pendingTextRev > n.maxSeenTextRev) {
+            n.maxSeenTextRev = n.pendingTextRev;
             n.committedText = incomingText;
-            n.intProps.put(AmProtocol.PROP_TEXT_REV, (int) incomingRev);
+            n.intProps.put(AmProtocol.PROP_TEXT_REV, (int) n.pendingTextRev);
             n.strProps.put(AmProtocol.PROP_TEXT, incomingText);
         }
     }
 
     @Override public void setPropInt(long nodeId, int propId, int value) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         if (n.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT_REV) {
             n.pendingTextRev = value & 0xFFFFFFFFL; n.hasPendingTextRev = true; flushPendingTextPair(n);
@@ -569,15 +535,18 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         }
         n.intProps.put(propId, value);
         if (n.kind == AmProtocol.VIEW_TOGGLE && propId == AmProtocol.PROP_CHECKED) n.committedChecked = (value != 0);
-        else if (propId == AmProtocol.PROP_IMAGE_FIT) n.imageFit = value;
+        else setViewProp(n, propId, value);
+    }
+
+    private static void setViewProp(HeadlessNode n, int propId, int value) {
+        if (propId == AmProtocol.PROP_IMAGE_FIT) n.imageFit = value;
         else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) n.imageAspectQ4 = value;
         else if (propId == AmProtocol.PROP_REFRESHING) n.refreshing = (value != 0);
         else if (propId == AmProtocol.PROP_NAV_TRANSITION) n.navTransition = value;
     }
 
     @Override public void setPropString(long nodeId, int propId, String value) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         String text = (value != null) ? value : "";
         if (n.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT) {
@@ -591,23 +560,18 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override public void unsetProp(long nodeId, int propId) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         n.intProps.remove(propId);
         n.strProps.remove(propId);
-        if (propId == AmProtocol.PROP_REFRESHING) n.refreshing = false;
-        else if (propId == AmProtocol.PROP_NAV_TRANSITION) n.navTransition = 0;
-        else if (propId == AmProtocol.PROP_IMAGE_FIT) n.imageFit = 0;
-        else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) n.imageAspectQ4 = 0;
-        else if (propId == AmProtocol.PROP_IMAGE_URI || propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
+        setViewProp(n, propId, 0);
+        if (propId == AmProtocol.PROP_IMAGE_URI || propId == AmProtocol.PROP_ASSET_ID || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
             stageNodeImageCandidate(n);
         }
     }
 
     @Override public void bindEvent(long nodeId, int evKind, long handlerId, long viewEpoch) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         if (handlerId == 0L) { n.eventHandlers.remove(evKind); n.eventEpochs.remove(evKind); }
         else { n.eventHandlers.put(evKind, handlerId); n.eventEpochs.put(evKind, viewEpoch); }
@@ -616,8 +580,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override public void setFrame(long nodeId, int xQ4, int yQ4, int wQ4, int hQ4) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         n.xQ4 = xQ4; n.yQ4 = yQ4; n.wQ4 = wQ4; n.hQ4 = hQ4; n.setFrameCalls++;
         if (n.kind == AmProtocol.VIEW_LAZY_LIST && n.listWindow != null) n.surfaceWidthQ4 = wQ4;
@@ -626,8 +589,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     @Override public void setListWindow(long nodeId, long listId, long totalItems, int itemHQ4, long firstIdx, long endIdx,
                                         long logicalBaseYQ4, long windowOriginYQ4, long restoreScrollYQ4, long scrollGen, long jumpSeq) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n == null) return;
         n.surfaceWidthQ4 = n.wQ4;
         n.listWindow = new ListWindowState(listId, totalItems, itemHQ4, firstIdx, endIdx,
@@ -638,16 +600,14 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override public void scrollTo(long nodeId, long targetYQ4, long jumpSeq) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n != null && (jumpSeq == 0L || jumpSeq >= n.scrollJumpSeq)) {
             n.scrollTargetYQ4 = targetYQ4; n.committedScrollYQ4 = targetYQ4; n.scrollJumpSeq = jumpSeq;
         }
     }
 
     @Override public void scrollRestore(long nodeId, long restoreYQ4, long jumpSeq) {
-        recordMutation();
-        HeadlessNode n = nodes.get(nodeId);
+        HeadlessNode n = nodeForMutation(nodeId);
         if (n != null) { n.scrollTargetYQ4 = restoreYQ4; n.committedScrollYQ4 = restoreYQ4; n.scrollJumpSeq = jumpSeq; }
     }
 
@@ -664,10 +624,9 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override public void ackTextCommit(long nodeId, String committedText, long committedRev) {
         HeadlessNode n = nodes.get(nodeId);
         if (n == null) return;
-        String t = (committedText != null) ? committedText : "";
-        n.committedText = t;
+        n.committedText = (committedText != null) ? committedText : "";
         if (committedRev > n.maxSeenTextRev) n.maxSeenTextRev = committedRev;
-        n.strProps.put(AmProtocol.PROP_TEXT, t);
+        n.strProps.put(AmProtocol.PROP_TEXT, n.committedText);
         n.intProps.put(AmProtocol.PROP_TEXT_REV, (int) committedRev);
     }
 
@@ -683,7 +642,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
 
     @Override public void restoreCommittedToggle(long nodeId) {
         HeadlessNode n = nodes.get(nodeId);
-        if (n != null) { n.intProps.put(AmProtocol.PROP_CHECKED, n.committedChecked ? 1 : 0); n.restoreCount++; }
+        if (n != null) restoreCommittedToggle(nodeId, n.committedChecked);
     }
 
     @Override public void restoreCommittedScroll(long nodeId, long committedLogicalScrollYQ4) {
@@ -705,8 +664,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         for (PresentationEntry pe : presentStack) {
             h = mixString(mixLong(mixLong(mixLong(h, pe.screenId), pe.rootNodeId), pe.presKind), pe.title);
         }
-        if (rootId != 0L && nodes.containsKey(rootId)) h = hashSubtree(h, rootId);
-        for (PresentationEntry pe : presentStack) if (nodes.containsKey(pe.rootNodeId)) h = hashSubtree(h, pe.rootNodeId);
+        if (rootId != 0L) h = hashSubtree(h, rootId);
+        for (PresentationEntry pe : presentStack) h = hashSubtree(h, pe.rootNodeId);
         return h;
     }
 
@@ -714,10 +673,10 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         HeadlessNode n = nodes.get(id);
         if (n == null) return h;
         h = mixLong(mixLong(mixLong(mixLong(mixLong(h, n.kind), n.xQ4), n.yQ4), n.wQ4), n.hQ4);
-        for (Map.Entry<Integer, Integer> e : new TreeMap<Integer, Integer>(n.intProps).entrySet()) {
+        for (Map.Entry<Integer, Integer> e : new TreeMap<>(n.intProps).entrySet()) {
             h = mixLong(mixLong(h, e.getKey()), e.getValue());
         }
-        for (Map.Entry<Integer, String> e : new TreeMap<Integer, String>(n.strProps).entrySet()) {
+        for (Map.Entry<Integer, String> e : new TreeMap<>(n.strProps).entrySet()) {
             h = mixString(mixLong(h, e.getKey()), e.getValue());
         }
         if (n.listWindow != null) {

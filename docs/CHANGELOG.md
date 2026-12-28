@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
+  the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
+  takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not
+  load now throws its own error, also on first use, where the other library used to replace it without a word. When
+  both are absent, the error names both. No app source changes are needed: pack and build the module again to get the
+  new bridge.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every

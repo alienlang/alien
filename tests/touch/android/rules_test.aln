@@ -172,6 +172,12 @@
            (cons "x/R.java" "package x; class R { Object o = c.getDeclaredField(\"modal\" + \"Presenter\"); }") "getDeclaredField reaches ''")
       (vec "a field that TouchKit's rule keeps for TouchKit only" "touch" "" ""
            (cons "x/R.java" "package x; class R { Object o = c.getDeclaredField(\"modalPresenter\"); }") "x/R.java: getDeclaredField")
+      (vec "a field with the name of a platform method" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = c.getDeclaredField(\"findLibrary\"); }") "x/R.java: getDeclaredField")
+      (vec "another overload of a platform method" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = c.getDeclaredMethod(\"findLibrary\", int.class); }") "x/R.java: getDeclaredMethod")
+      (vec "findLibrary(String) outside AlienJniBridge" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = c.getDeclaredMethod(\"findLibrary\", String.class); }") "x/R.java: getDeclaredMethod")
       (vec "a class reached by reflection" "touch" "" ""
            (cons "x/R.java" "package x; class R { Object o = Class.forName(\"com.alien.touch.sdk.AndroidViewBackend\"); }")
            "forName reaches")

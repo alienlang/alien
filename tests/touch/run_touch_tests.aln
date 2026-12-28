@@ -707,6 +707,7 @@
       "tests/touch/leaf_s/android_leaf_s_tree_helpers.aln"
       "tests/touch/leaf_s/helpers/android_leaf_s_fixture_macros.aln"
       "tests/touch/leaf_s/helpers/android_leaf_s_host_probes.aln"
+      "tests/touch/leaf_s/helpers/android_leaf_s_load_helpers.aln"
       "tests/touch/leaf_s/helpers/ios_uikit_leaf_s_parity_fixtures.aln"
       "tests/touch/leaf_s/helpers/jvm_startup.aln"
       "tests/touch/fixtures/r15_textfield.aln"
