@@ -14,9 +14,9 @@
     ApDbSession make-apdbsession apdbsession-photos apdbsession-likes apdbsession-bookmarks
     apdbsession-follows apdbsession-comments apdbsession-hlc apdbsession-sync-count
     apdbsession-tx-seq apdbsession-wal apdbsession-next-cm-id apdbsession-photo-count
-    apdb-open apdb-apply-bridge-json apdb-state-json apdb-photos-json apdb-search-json
+    apdb-open apdb-apply-bridge-json apdb-state apdb-state-json apdb-photos-json apdb-search-json
     apdb-wal-hex apdb-bytes-from-hex apdb-bytes-to-hex APDB-MAX-WAL-BYTES
-    ApJVal AJStr AJInt AJBool AJNull apdb-quote-str apdb-parse-flat-obj apdb-obj-str apdb-obj-int)
+    ApJVal AJStr AJInt AJBool AJNull apdb-quote-str apdb-parse-flat-obj apdb-parse-request apdb-obj-str apdb-obj-int)
 
   (import result :as res)
   (import db_mobile.log :as adml)
@@ -374,6 +374,15 @@
       (t
        (res/Ok (cons (put photos ui-pid (make-photo-entry ui-pid)) (fx+ cnt 1))))))
 
+  ;; The register of kind (like, save or follow) for id: -1 when the store has no entry at all, which the
+  ;; page still draws a default for, and otherwise 1 for on and 0 for off.
+  (def apdb-state ((sess ApDbSession) (kind str) (id i64)) -> i64
+    (let* ((m (cond ((equal kind "like") (apdbsession-likes sess)) ((equal kind "save") (apdbsession-bookmarks sess)) (t (apdbsession-follows sess)))))
+      (cond
+        ((not (has m id)) -1)
+        ((live-reg-alive? (get m id)) 1)
+        (t 0))))
+
   (def- liveness-of-bool ((active bool)) -> reg/Liveness
     (if active (reg/LiveAlive) (reg/LiveDeleted)))
 
@@ -641,9 +650,20 @@
                         trimmed (apdbsession-next-cm-id s1)
                         (apdbsession-photo-count s1))))))))))
 
-  ;; Apply one touch.bridge.db.v1 flat JSON request, updating registers and appending an ADML v1 frame.
+  ;; Read one touch.bridge.db.v1 request: a line of flat JSON, and after it text of the user as typed. The text is never
+  ;; parsed, and belongs to the query, which has to have a start in the JSON.
+  (def apdb-parse-request ((body str)) -> (res/Result (map str ApJVal) str)
+    (let ((lf (find-byte body 10 0 (len body))))
+      (match (apdb-parse-flat-obj (if (fx< lf 0) body (sub body 0 lf)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok obj)
+         (let ((q (apdb-obj-str obj "query" "")))
+           (res/Ok (if (or (fx< lf 0) (equal q "")) obj
+                     (put obj "query" (AJStr (cat q (sub body (fx+ lf 1) (len body))))))))))))
+
+  ;; Apply one touch.bridge.db.v1 request, updating registers and appending an ADML v1 frame.
   (def apdb-apply-bridge-json ((sess ApDbSession) (req-json str)) -> (res/Result ApDbSession str)
-    (match (apdb-parse-flat-obj req-json)
+    (match (apdb-parse-request req-json)
       ((res/Err _) (res/Err "invalid bridge json"))
       ((res/Ok obj)
        (let* ((st-id (apdb-obj-str obj "store" ""))
@@ -657,6 +677,7 @@
             ((not (equal mode "aql"))
              (res/Err "unsupported query mode"))
             ((equal query "sync") (res/Ok sess))
+            ((fx>= (find-byte query 0 0 (len query)) 0) (res/Err "NUL in the query"))
             (t
              (let* ((next-lsn (fx+ (apdbsession-tx-seq sess) 1))
                     (wal-op (if (str-starts-with? query "sync_remote:")

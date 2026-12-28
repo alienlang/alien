@@ -1,7 +1,7 @@
 ;;; tests/web/alienpic_e2e_ops.aln -- Pure-Alien scenario step builders for tests/web/alienpic_e2e_test.aln.
 
 (module alienpic_e2e_ops
-  (export build-ap-init build-ap-flows)
+  (export build-ap-init build-ap-flows typed-comment)
 
   (import sh :as sh)
   (import web_bridge :as b)
@@ -496,6 +496,41 @@
                             (cons "andStage" (b/r "_as")) (cons "andMount" (b/r "_am")) (cons "aria" (b/r "_ar"))
                             (cons "fullStage" (b/rp (list "_sh" "stage" "dataset" "amPlatform"))) (cons "switches" (b/r "_sw")))))))
 
+  ;; A comment that would end the JSON string of a request and add a like of photo 9, if a host parsed it.
+  (def typed-comment () -> str (cat "Sheet comment caf" (bytes-byte 195) (bytes-byte 169) "\",\"query\":\"like:9:1"))
+
+  ;; One turn of the real page with a Refresh and two taps on the like button of the photo that it syncs. Every event that
+  ;; the database view sends to the page is kept in _same: the like of the Refresh is older than both taps and must not come.
+  (def- step-same-photo () -> (list any)
+    (let ((tap (lambda ((ent str) (hid i64))
+                 (b/s-call0 (list "host" "enqueue")
+                   (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list ent 0))) (cons "handler" hid) (cons "arg3" (b/r "_ep")))))))))
+      (append
+        (step-fire-timers) ; ends the second refresh, so the next one syncs photo 2
+        (step-enq 6 4 11 -1 -1 4 11 0 6 0 0 "Kepler" 15 "meta")
+        (step-tap-btn "Top #2" -1 -1 nil 0 "meta")
+        (find-node-by-bind "_rfr" 2 2 -1 -1 -1)
+        (find-node-by-bind "_lik" 2 100002 -1 -1 -1)
+        (list
+          (b/s-let "_same" (b/jvec))
+          (b/s-let "_enq" (b/jbind (list "host" "enqueue")))
+          (b/s-call "_ep" (list "host" "epoch") nil)
+          (b/s-call "_st0" (list "dbSess" "state") nil)
+          (b/s-set "host" "enqueue"
+            (b/jfn (list "e")
+              (list (b/s-if (b/jeq (b/rp (list "e" "kind")) 18)
+                      (list (b/s-push "_same" (b/jlist (list (b/rp (list "e" "arg0")) (b/rp (list "e" "arg1"))
+                                                             (b/rp (list "e" "arg2")) (b/rp (list "e" "str")))))))
+                    (b/s-call0 "_enq" (list (b/r "e"))))
+              (b/jundef)))
+          (b/s-sync (list (tap "_rfr" 2) (tap "_lik" 100002) (tap "_lik" 100002))))
+        (flush-steps 0)
+        (list (b/s-del "host" "enqueue") (b/s-call "_st1" (list "dbSess" "state") nil))
+        (snap-out (b/rp (list "env" "mount")) "full"
+          (list (cons "same" (b/r "_same")) (cons "sameWas" (b/r "_st0")) (cons "sameSt" (b/r "_st1"))
+                (cons "sameLike" (b/jor (list (b/ropt (list "_lik" 1 "el" "textContent")) "")))))
+        (step-nav-pop "meta"))))
+
   ;; Build Flows 28..62 (viewport/kbd through AlienDB + destroy + bridge hardening).
   (def- flows-part-b ((assets-rel str)) -> (list any)
     (list
@@ -527,7 +562,7 @@
       (step-db-state)
       (step-enq -1 2 0 600000 700000 2 -1 0 0 0 0 nil 0 "full")
       ;; 45..54: sheet comment -> db_state -> Post -> db_state -> dismiss -> BM25 -> Clear -> db_state -> Refresh -> db_state
-      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 "Sheet comment via AlienDB!" 0 "meta")
+      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 (typed-comment) 0 "meta")
       (step-db-state)
       (step-tap-btn "Post" 29 -1 nil 15 "full")
       (step-db-state)
@@ -546,15 +581,21 @@
       (step-enq 6 4 11 -1 -1 4 11 0 4 0 0 "Kepler" 15 "full")
       (step-tap-btn "Top #" -1 -1 nil 0 "full")
       (step-nav-pop "meta")
-      ;; 59: db_apply_and_search
-      (list (b/s-call "_bef" (list "dbSess" "state") nil)
-            (b/s-call "_ar" (list "dbSess" "applyFlatJson") (list "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:0:0:1700000000001:2\"}"))
-            (b/s-call "_aft" (list "dbSess" "state") nil)
-            (b/s-call "_k1" (list "dbSess" "search") (list "Kepler" 12))
-            (b/s-call "_k2" (list "dbSess" "search") (list "kepler" 12))
-            (b/s-call "_emp" (list "dbSess" "search") (list "" 12))
-            (b/s-outs (list (cons "ok" (b/jt)) (cons "before" (b/r "_bef")) (cons "ar" (b/r "_ar"))
-                            (cons "after" (b/r "_aft")) (cons "k1" (b/r "_k1")) (cons "k2" (b/r "_k2")) (cons "empty" (b/r "_emp")))))
+      ;; 59: a Refresh and two taps on one photo in one turn, db_apply_and_search, and a refused comment
+      (append
+        (step-same-photo)
+        (list (b/s-call "_bef" (list "dbSess" "state") nil)
+              (b/s-call "_ar" (list "dbSess" "applyFlatJson") (list (aql-body "\"sync_remote:like:0:0:1700000000001:2\"")))
+              (b/s-call "_aft" (list "dbSess" "state") nil)
+              (b/s-call "_k1" (list "dbSess" "search") (list "Kepler" 12))
+              (b/s-call "_k2" (list "dbSess" "search") (list "kepler" 12))
+              (b/s-call "_emp" (list "dbSess" "search") (list "" 12)))
+        (flush-steps 0)
+        (list (b/s-call "_bad" (list "dbSess" "applyFlatJson") (list (cat (aql-body "\"comment:10000:\"") "\n" (typed-comment)))))
+        (flush-steps 0)
+        (snap-out (b/rp (list "env" "mount")) "full"
+          (list (cons "before" (b/r "_bef")) (cons "ar" (b/r "_ar")) (cons "bad" (b/r "_bad"))
+                (cons "after" (b/r "_aft")) (cons "k1" (b/r "_k1")) (cons "k2" (b/r "_k2")) (cons "empty" (b/r "_emp")))))
       ;; 60: destroy
       (list (b/s-let "_f" (b/jlen (b/r "faults")))
             (b/s-call0 (list "host" "destroy") nil)
@@ -753,6 +794,49 @@
           (b/s-call "_wy" (list "_lsy" "storage" "getItem") (list sk))
           (b/s-call "_wy2" (list "_sy" "walHex") nil)))))
 
+  ;; A capturing host: rapid writes in one synchronous block, a first remote unlike, then a refusal.
+  (def- queue-steps () -> (list any)
+    (let ((ask (lambda ((q str)) (b/s-call0 (list "_qs" "applyFlatJson") (list (aql-body (cat "\"" q "\"")))))))
+      (list
+        (b/s-let "_qev" (b/jvec))
+        (b/s-let "_qnode" (b/jmap (list (cons "s" (b/jmap (list (cons "108" "alienpic.db_bridge"))))
+                                        (cons "b" (b/jmap (list (cons "18" 80)))))))
+        (b/s-new "_qnodes" "Map" (list (b/jlist (list (b/jlist (list 7 (b/r "_qnode")))))))
+        (b/s-new "_qels" "Map" (list (b/jlist (list (b/jlist (list 7 (b/jmap (list (cons "el" (b/jmap (list (cons "style" (b/jmap nil)))))))))))))
+        (b/s-let "_qhost" (b/jmap (list
+          (cons "state" "READY")
+          (cons "rec" (b/jmap (list (cons "committed" (b/jmap (list (cons "nodes" (b/r "_qnodes"))))) (cons "els" (b/r "_qels")))))
+          (cons "epoch" (b/jfn nil nil 1))
+          (cons "enqueue" (b/jfn (list "e")
+            (list (b/s-push "_qev" (b/jlist (list (b/rp (list "e" "arg0")) (b/rp (list "e" "arg1"))
+                                                  (b/rp (list "e" "arg2")) (b/rp (list "e" "str")))))) (b/jundef))))))
+        (b/s-mk "_qls" "mock_ls" (b/jmap (list (cons "init" (b/jmap nil)))))
+        (b/s-call "_qs" (list "dbm" "attachAlienPicDb")
+                  (list (b/jmap (list (cons "host" (b/r "_qhost")) (cons "db" (b/r "_rdb"))
+                                      (cons "storage" (b/rp (list "_qls" "storage")))))))
+        (b/s-sleep 0)
+        (b/s-set "_qev" "length" 0)
+        ;; Only the second answer of each field may reach the page.
+        (b/s-sync (list (ask "like:1:1") (ask "like:1:0") (ask "save:2:1") (ask "save:2:0")
+                        (ask "follow:3:1") (ask "follow:3:0")))
+        (b/s-sleep 0)
+        (ask "sync_remote:like:0:0:1700000000001:2")
+        (b/s-sleep 0)
+        (b/s-call0 (list "_qs" "applyFlatJson") (list (cat (aql-body "\"comment:2:\"") "\nkept")))
+        (b/s-call0 (list "_qs" "applyFlatJson") (list (cat (aql-body "\"comment:10000:\"") "\nrefused")))
+        (b/s-sleep 0)
+        ;; The number of merges must come before a refusal, or its toast would replace "Not saved".
+        (b/s-sync (list (ask "sync_remote:like:1:0:1700000000002:2")
+                        (b/s-call0 (list "_qs" "applyFlatJson") (list (cat (aql-body "\"comment:10000:\"") "\nagain")))))
+        (b/s-sleep 0)
+        ;; Writes of another device and of this page on one photo: older than both taps, then newer than both.
+        (b/s-let "_qold" (b/jslice (b/r "_qev") 0 (b/jundef)))
+        (b/s-set "_qev" "length" 0)
+        (b/s-sync (list (ask "sync_remote:like:5:1:1700000000001:2") (ask "like:5:1") (ask "like:5:0")))
+        (b/s-sleep 0)
+        (b/s-sync (list (ask "like:5:1") (ask "like:5:0") (ask "sync_remote:like:5:1:1700000090000:2")))
+        (b/s-sleep 0))))
+
   ;; Real alienpic_db.wasm bridge routing: strict bodies, apply/search/sync_remote events, exact top hits (single
   ;; and multi-digit ids), exact hydration lists, input guards, and startup WAL preservation.
   (def- step-db-hardening-real () -> (list any)
@@ -767,14 +851,20 @@
           (b/s-call "_s14" (list "_rdb" "bridge") (list wal (aql-body "\"search:14\"")))
           (b/s-call "_d14" (list "_rdb" "search") (list wal "14" 12))
           (b/s-call "_sync" (list "_rdb" "bridge") (list wal (aql-body "\"sync_remote:like:3:1:1700000000005:2\""))))
+        (list (b/s-call "_stale" (list "_rdb" "bridge") (list wal (aql-body "\"sync_remote:like:1:0:1700000000001:2\"")))
+              (b/s-call "_save" (list "_rdb" "bridge") (list wal (aql-body "\"sync_remote:save:3:1:1700000000005:2\"")))
+              (b/s-call "_first" (list "_rdb" "bridge") (list wal (aql-body "\"sync_remote:like:0:0:1700000000001:2\""))))
         (input-guard-steps)
         (raw-abi-steps "_abiNone" "{\"op\":\"open\"}")
         (raw-abi-steps "_abiInt" "{\"op\":\"open\",\"wal_hex\":1}")
         (raw-abi-steps "_abiFresh" "{\"op\":\"open\",\"wal_hex\":\"\"}")
         (startup-steps)
+        (queue-steps)
         (list
           (b/s-outs (append
             (list (cons "ok" (b/jt)) (cons "like" (b/r "_like")) (cons "srch" (b/r "_srch")) (cons "sync" (b/r "_sync"))
+                  (cons "stale" (b/rp (list "_stale" "ev"))) (cons "save" (b/rp (list "_save" "ev")))
+                  (cons "first" (b/rp (list "_first" "ev"))) (cons "queued" (b/r "_qold")) (cons "mixed" (b/r "_qev"))
                   (cons "dsr" (b/r "_dsr")) (cons "s14" (b/r "_s14")) (cons "d14" (b/r "_d14"))
                   (cons "loneErr" (b/jor (list (b/ropt (list "_rl" "err")) "")))
                   (cons "loneQErr" (b/jor (list (b/ropt (list "_rq" "err")) "")))

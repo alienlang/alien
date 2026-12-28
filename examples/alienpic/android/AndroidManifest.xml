@@ -6,6 +6,7 @@
 
     <application
         android:label="AlienPic"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@android:style/Theme.DeviceDefault.DayNight.NoActionBar">
         <activity
             android:name=".AlienPicActivity"

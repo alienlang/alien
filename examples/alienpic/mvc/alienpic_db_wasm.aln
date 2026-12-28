@@ -122,7 +122,7 @@
 ;; Fail-closed touch.bridge.db.v1 effect result (status -26, zero events).
 (def- bridge-reject () -> str "{\"status\":-26,\"detail\":\"\",\"ev\":[]}")
 
-;; Accept only the exact flat {"store":"alienpic_main","mode":"aql","query":"..."} body (for search too) with a
+;; Accept only the exact flat {"store":"alienpic_main","mode":"aql","query":"..."} request (for search too) with a
 ;; non-empty, NUL-free query string.
 (def- bridge-req-ok? ((req (map str apdb/ApJVal))) -> bool
   (let ((q (apdb/apdb-obj-str req "query" "")))
@@ -149,31 +149,40 @@
       (bridge-reject)
       (cat "{\"status\":0,\"detail\":\"bm25:" cnt "\",\"ev\":[[7," cnt "," top "]]}"))))
 
-;; Echo events for an applied sync_remote:<kind>:<id>:<0|1>:<hlc_ms>:<replica> query: like(1)/unlike(6)
-;; for "like" kinds, then the HLC merge count (8); "" for local queries. apdb already validated the fields.
-(def- sync-evs ((q str) (merges i64)) -> str
-  (if (not (string-eq-at q 0 "sync_remote:"))
-    ""
-    (let* ((c1 (find-byte q 58 12))
-           (c2 (if (fx< c1 0) -1 (find-byte q 58 (fx+ c1 1))))
-           (c3 (if (fx< c2 0) -1 (find-byte q 58 (fx+ c2 1))))
-           (pid (if (fx< c2 0) 0 (digits-at q (fx+ c1 1) 0)))
-           (merge (ev 8 merges pid "")))
-      (if (and (fx>= c3 0) (equal (sub q 12 c1) "like"))
-        (cat (ev (if (equal (sub q (fx+ c2 1) c3) "1") 1 6) pid 0 "") "," merge)
-        merge))))
+;; Events for an applied like, save or follow, of this page or of another device. A write of this page always
+;; sends what s1 has after it, because an earlier answer can still be queued when the page taps on, and the last
+;; write is the one that has to be drawn last. A write of another device that changed nothing and created no
+;; entry, one that lost included, sends only the HLC merge count (8). Its first entry always sends its state,
+;; because the page draws a default without one, so a first unlike of a photo it shows liked must reach it.
+;; The ops are like(1) and unlike(6), or save(2) and follow(3) with arg2 1 for off. "" for a comment or a sync. apdb already validated the fields.
+(def- write-evs ((q str) (sess apdb/ApDbSession) (s1 apdb/ApDbSession)) -> str
+  (let* ((remote (string-eq-at q 0 "sync_remote:"))
+         (at (if remote 12 0))
+         (c1 (find-byte q 58 at))
+         (kind (if (fx< c1 0) "" (sub q at c1))))
+    (if (not (or (equal kind "like") (equal kind "save") (equal kind "follow")))
+      ""
+      (let* ((id (digits-at q (fx+ c1 1) 0))
+             (on (fx= (apdb/apdb-state s1 kind id) 1))
+             (off (if on 0 1))
+             (state
+               (cond
+                 ((and remote (fx= (apdb/apdb-state sess kind id) (apdb/apdb-state s1 kind id))) "")
+                 ((equal kind "like") (ev (if on 1 6) id 0 ""))
+                 (t (ev (if (equal kind "save") 2 3) id off "")))))
+        (cat state (if (not remote) "" (cat (if (equal state "") "" ",") (ev 8 (apdb/apdbsession-sync-count s1) id ""))))))))
 
-;; Apply one validated bridge body, returning detail, sync echo events, and the new hydrated state.
+;; Apply one validated bridge body, returning detail, the events of the write, and the new hydrated state.
 (def- bridge-apply ((sess apdb/ApDbSession) (body str) (query str)) -> str
   (match (apdb/apdb-apply-bridge-json sess body)
     ((res/Err _) (bridge-reject))
     ((res/Ok s1)
      (cat "{\"status\":0,\"detail\":\"db:tx=" (str (apdb/apdbsession-tx-seq s1)) "\",\"ev\":["
-          (sync-evs query (apdb/apdbsession-sync-count s1)) "],\"state\":" (state-with-wal s1) "}"))))
+          (write-evs query sess s1) "],\"state\":" (state-with-wal s1) "}"))))
 
-;; Route one flat touch.bridge.db.v1 body against sess: "search:<q>" runs BM25, anything else appends to the WAL.
+;; Route one touch.bridge.db.v1 body against sess: "search:<q>" runs BM25, anything else appends to the WAL.
 (def- bridge-json ((sess apdb/ApDbSession) (body str)) -> str
-  (match (apdb/apdb-parse-flat-obj body)
+  (match (apdb/apdb-parse-request body)
     ((res/Err _) (bridge-reject))
     ((res/Ok req)
      (let ((query (apdb/apdb-obj-str req "query" "")))
