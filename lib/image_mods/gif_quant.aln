@@ -244,13 +244,17 @@
            (trans (fx= (i32-vec-ref hist 8192) 1)) (first (if trans 1 0)))
       (bind ((pal i64-vec) (npal i64) (occ i32-vec) (m i64)) (compact-occ hist (i64-vec-make 4096 0) (i32-vec-make 4096 0) 0 0 first)
         (let* ((sn (fx- npal first))
-               (spal (if (fx> sn 0) (build-sorted-pal pal first npal first (i64-vec-make sn 0)) (i64-vec-make 0 0)))
-               ((tab !i32-vec) (seed-reps pal (fx- npal 1) first (i32-vec-make 4096 -1)))
                (can-dither (and diffuse (fx> n 0) (fx> w 0) (fx<= w 33554430)))
+               (has-unmapped (fx< sn m))
+               ;; Seeding maps all occupied buckets when all representatives fit.
+               (spal (if (or can-dither has-unmapped)
+                       (build-sorted-pal pal first npal first (i64-vec-make sn 0))
+                       (i64-vec-make 0 0)))
+               ((tab !i32-vec) (seed-reps pal (fx- npal 1) first (i32-vec-make 4096 -1)))
                (idx (if can-dither
                       (dither (make-ditherctx s pal spal sn first n w) tab 0 1 0 0 0
                               (i64-vec-make (fx+ w 2) 0) (i64-vec-make (fx+ w 2) 0) (u8-vec-make n 0))
-                      (let ((ftab (fill-occ-tab occ 0 m spal sn first tab)))
+                      (let ((ftab (if has-unmapped (fill-occ-tab occ 0 m spal sn first tab) tab)))
                         (if trans
                           (direct-trans s ftab 0 n (u8-vec-make n 0))
                           (direct-opaque s ftab 0 n (u8-vec-make n 0)))))))

@@ -43,13 +43,22 @@
   (defmacro fill-abs-cost (sc c128 src soff n)
     `(u8-vec-byte-op 3 ,sc 0 ,src ,soff ,c128 0 ,n))
 
-  ;; Scalar zero-scratch libpng signed-magnitude byte cost for exotic rows wider than 64 KiB.
-  (def- score-abs-scalar ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      acc
-      (let* ((b (u8-vec-ref src i))
-             (c (if (fx<= b 128) b (fx- 256 b))))
-        (score-abs-scalar src (fx+ i 1) end (fx+ acc c)))))
+  ;; Scores the signed magnitudes of a wide row without another row-sized buffer.
+  (def- score-abs-wide ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((word (u8-vec-u64-at src i))
+              (sign (u64-and word 9259542123273814144))
+              (low (u64-shr sign 7))
+              (mag (u64+ (u64-xor word (u64-or sign (u64- sign low))) low))
+              ;; Sum adjacent magnitudes in 16-bit lanes before the horizontal sum.
+              (pairs (u64+ (u64-and mag 71777214294589695) (u64-and (u64-shr mag 8) 71777214294589695)))
+              (sum (u64->i64 (u64-shr (u64* pairs 281479271743489) 48))))
+         (score-abs-wide src (fx+ i 8) end (fx+ acc (if (fixnump sum) sum 0)))))
+      ((fx< i end)
+       (let ((b (u8-vec-ref src i)))
+         (score-abs-wide src (fx+ i 1) end (fx+ acc (if (fx<= b 128) b (fx- 256 b))))))
+      (t acc)))
 
   ;; Writes filter 3 (Avg) interior [i..rb) into cb on y = 0 (prev = 0, so pred = a >> 1).
   (def- avg-noprev-row ((cb !u8-vec) (cur u8-vec) (coff i64) (i i64) (rb i64) (bpp i64)) -> !u8-vec
@@ -223,9 +232,9 @@
     (if (fx= crows 0) (fx* y rb) (fx* (fxmod y crows) rb)))
 
   ;; Self-tail-recursive adaptive row filter over [y..y1) into pre-sized !u8-vec out (shared by seq, L0, and parallel strips).
-  ;; step: 0=None, 1=Sub, 2=Up (y>0), 3=Avg (emits on y=0), 4=Paeth + emit winner (y>0).
+  ;; step: 0=None, 1=Sub, 2=Up, 3=Avg, 4=Paeth, >4=next byte offset of a wide Paeth row.
   (def- filter-adaptive! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                          (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (pa !u8-vec) (c128 u8-vec)
+                          (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (pa !u8-vec) (c128 !u8-vec)
                           (y0 i64) (y i64) (y1 i64) (step i64) (bft i64) (bc i64)) -> !u8-vec
     (if (fx>= y y1)
       out
@@ -234,12 +243,12 @@
         (cond
           ((fx= step 0)
            (let* (((sc0 !u8-vec) (if simd? (fill-abs-cost sc c128 cur coff rb) sc))
-                  (c0 (if simd? (fx- rb128 (u8-vec-sum sc0)) (score-abs-scalar cur coff (fx+ coff rb) 0))))
+                  (c0 (if simd? (fx- rb128 (u8-vec-sum sc0)) (score-abs-wide cur coff (fx+ coff rb) 0))))
              (if (fx= c0 0)
                (filter-adaptive! (emit-png-row! out y0 y rb 0 cur coff)
                                  bytes chunks crows rb bpp bb cb sc0 pa c128 y0 (fx+ y 1) y1 0 0 0)
                (filter-adaptive! out bytes chunks crows rb bpp bb cb sc0 pa c128 y0 y y1 1 0 c0))))
-          ((fx= step 4)
+          ((fx>= step 4)
            (let* ((prev (row-buf bytes chunks crows (fx- y 1))) (poff (row-off crows rb (fx- y 1))))
              (if (and simd? (fx>= (fx- rb bpp) 16))
                (let* ((n16 (fxand (fx- rb bpp) -16)) (done (fx+ bpp n16))
@@ -257,14 +266,28 @@
                                      bytes chunks crows rb bpp cb2 bb sc1 hi1 c128 y0 (fx+ y 1) y1 0 0 0)
                    (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
                      (filter-adaptive! o1 bytes chunks crows rb bpp bb cb2 sc1 hi1 c128 y0 (fx+ y 1) y1 0 0 0))))
-               (let* (((cb1 !u8-vec) (fill-paeth-scalar cb cur coff prev poff rb bpp))
-                      ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
-                      (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0))))
-                 (if (fx< c1 bc)
-                   (filter-adaptive! (emit-png-row! out y0 y rb 4 cb1 0)
-                                     bytes chunks crows rb bpp cb1 bb sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)
-                   (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
-                     (filter-adaptive! o1 bytes chunks crows rb bpp bb cb1 sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)))))))
+               (let* ((pos (if (fx= step 4) (if (fx< bpp rb) bpp rb) step))
+                      (rem (fx- rb pos))
+                      ((cb0 !u8-vec) (if (fx= step 4) (u8-vec-byte-op 1 cb 0 cur coff prev poff pos) cb)))
+                 (if (fx>= rem 16)
+                   ;; Wide scoring leaves sc, pa, and c128 free for min, max, and predictors.
+                   (let* ((n16 (fxand (if (fx< rem 65536) rem 65536) -16))
+                          (left (fx- pos bpp))
+                          ((lo1 !u8-vec) (u8-vec-byte-op 4 sc 0 cur (fx+ coff left) prev (fx+ poff pos) n16))
+                          ((hi1 !u8-vec) (u8-vec-byte-op 5 pa 0 cur (fx+ coff left) prev (fx+ poff pos) n16))
+                          ((cc0 !u8-vec) (u8-vec-byte-op 5 c128 0 prev (fx+ poff left) lo1 0 n16))
+                          ((cc1 !u8-vec) (u8-vec-byte-op 4 cc0 0 cc0 0 hi1 0 n16))
+                          ((pr1 !u8-vec) (paeth-lohi-up! cc1 lo1 hi1 0 n16))
+                          ((cb1 !u8-vec) (u8-vec-byte-op 1 cb0 pos cur (fx+ coff pos) pr1 0 n16)))
+                     (filter-adaptive! out bytes chunks crows rb bpp bb cb1 lo1 hi1 pr1 y0 y y1 (fx+ pos n16) bft bc))
+                   (let* (((cb1 !u8-vec) (paeth-gen cb0 cur coff prev poff pos rb bpp))
+                          ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
+                          (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-wide cb1 0 rb 0))))
+                     (if (fx< c1 bc)
+                       (filter-adaptive! (emit-png-row! out y0 y rb 4 cb1 0)
+                                         bytes chunks crows rb bpp cb1 bb sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)
+                       (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
+                         (filter-adaptive! o1 bytes chunks crows rb bpp bb cb1 sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)))))))))
           (t
            (let* ((prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
                   (poff (if hp (row-off crows rb (fx- y 1)) coff))
@@ -274,7 +297,7 @@
                      ((fx= step 2) (fill-up cb cur coff prev poff rb))
                      (t (fill-avg cb cur coff prev poff hp rb bpp))))
                   ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
-                  (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0)))
+                  (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-wide cb1 0 rb 0)))
                   (done? (and (fx= step 3) (not hp)))
                   (nxt (if (and (fx= step 1) (not hp)) 3 (fx+ step 1))))
              (cond
