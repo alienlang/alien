@@ -138,14 +138,23 @@
               (test-infonce-cpu sim1 logq1 pos1 1 4 0.5 nil)))))
 
 ;; Equal scores at 1000.0 give exact log(2) only with max-subtraction protection.
+;; Asymmetric scores (-1000, 1000) with pos 0 give exact 2000 only when the
+;; implementation subtracts the true maximum (1000), not the first logit.
+;; Taking the first logit as max would overflow exp(2000) and fail.
 (def- test-infonce-extreme () -> i64
   (let* ((sim (f64v '(1000.0 1000.0))) (logq (f64v '(0.0 0.0)))
          (pos (i64-vec-set (i64-vec-make 1 0) 0 1))
          (r (ic/infonce-cpu-fp64-ref sim pos logq 1 2 1.0 1.0 0))
+         (sim-a (f64v '(-1000.0 1000.0)))
+         (pos-a (i64-vec-set (i64-vec-make 1 0) 0 0))
+         (r-a (ic/infonce-cpu-fp64-ref sim-a pos-a logq 1 2 1.0 1.0 0))
          (log2 (math/log 2.0)))
     (fx+ (close "InfoNCE 1000 loss" 0 (at (car r) 0) log2 1e-12)
          (fx+ (close "InfoNCE 1000 g0" 0 (at (cdr r) 0) 0.5 1e-12)
-              (close "InfoNCE 1000 g1" 1 (at (cdr r) 1) -0.5 1e-12)))))
+              (fx+ (close "InfoNCE 1000 g1" 1 (at (cdr r) 1) -0.5 1e-12)
+                   (fx+ (close "InfoNCE asym loss" 0 (at (car r-a) 0) 2000.0 1e-9)
+                        (fx+ (close "InfoNCE asym g0" 0 (at (cdr r-a) 0) -1.0 1e-12)
+                             (close "InfoNCE asym g1" 1 (at (cdr r-a) 1) 1.0 1e-12))))))))
 
 ;; All query/item rows are already unit vectors. At tau=0.025 the first row
 ;; contains both +40 and -40; another row has a tied maximum and one a hard negative.
@@ -235,6 +244,8 @@
                         (lambda ((base i64) (n i64) (col i64)) (lambda-oracle s y base n col 1.0 0.5))))))
 
 ;; Equal scores at 1000.0 give exact log(2); a wide gap gives exact zero without overflow.
+;; Every gradient slot is checked, including padded zeros, so a dropped
+;; deep element cannot hide. The reversed pair pins loss 2000 with [-1, +1].
 (def- test-ranking-extreme () -> i64
   (let* ((nan (qnan)) (log2 (math/log 2.0))
          (s-eq (f64v (list 1000.0 1000.0 nan nan nan)))
@@ -247,20 +258,22 @@
          (ln-big (lw/listnet-ce-cpu-fp64-ref s-big y-eq sz 1 5 1.0))
          (s-rev (f64v (list -1000.0 1000.0 nan nan nan)))
          (lr-rev (lw/lambdarank-cpu-fp64-ref s-rev y-eq sz 1 5 1.0 1.0))
-         (ln-rev (lw/listnet-ce-cpu-fp64-ref s-rev y-eq sz 1 5 1.0)))
+         (ln-rev (lw/listnet-ce-cpu-fp64-ref s-rev y-eq sz 1 5 1.0))
+         (eq-grad (lambda ((i i64)) (cond ((fx= i 0) -0.5) ((fx= i 1) 0.5) (t 0.0))))
+         (zero-grad (lambda ((i i64)) 0.0))
+         (rev-grad (lambda ((i i64)) (cond ((fx= i 0) -1.0) ((fx= i 1) 1.0) (t 0.0)))))
     (fx+ (close "ListNet 1000 loss" 0 (at (car ln) 0) log2 1e-12)
-         (fx+ (close "ListNet 1000 g0" 0 (at (cdr ln) 0) -0.5 1e-12)
-              (fx+ (close "ListNet 1000 g1" 1 (at (cdr ln) 1) 0.5 1e-12)
-                   (fx+ (close "LambdaRank 1000 loss" 0 (at (car lr) 0) log2 1e-12)
-                        (fx+ (close "LambdaRank 1000 g0" 0 (at (cdr lr) 0) -0.5 1e-12)
-                             (fx+ (close "LambdaRank 1000 g1" 1 (at (cdr lr) 1) 0.5 1e-12)
-                                  (fx+ (close "LambdaRank wide loss" 0 (at (car lr-big) 0) 0.0 1e-12)
-                                       (fx+ (close "ListNet wide loss" 0 (at (car ln-big) 0) 0.0 1e-12)
-                                            (fx+ (close "LambdaRank wide g0" 0 (at (cdr lr-big) 0) 0.0 1e-12)
-                                                 (fx+ (close "ListNet rev loss" 0 (at (car ln-rev) 0) 2000.0 1e-9)
+         (fx+ (check-vec "ListNet 1000 grad" (cdr ln) 5 eq-grad 1e-12)
+              (fx+ (close "LambdaRank 1000 loss" 0 (at (car lr) 0) log2 1e-12)
+                   (fx+ (check-vec "LambdaRank 1000 grad" (cdr lr) 5 eq-grad 1e-12)
+                        (fx+ (close "LambdaRank wide loss" 0 (at (car lr-big) 0) 0.0 1e-12)
+                             (fx+ (check-vec "LambdaRank wide grad" (cdr lr-big) 5 zero-grad 1e-12)
+                                  (fx+ (close "ListNet wide loss" 0 (at (car ln-big) 0) 0.0 1e-12)
+                                       (fx+ (check-vec "ListNet wide grad" (cdr ln-big) 5 zero-grad 1e-12)
+                                            (fx+ (close "ListNet rev loss" 0 (at (car ln-rev) 0) 2000.0 1e-9)
+                                                 (fx+ (check-vec "ListNet rev grad" (cdr ln-rev) 5 rev-grad 1e-12)
                                                       (fx+ (close "LambdaRank rev loss" 0 (at (car lr-rev) 0) 2000.0 1e-9)
-                                                           (fx+ (close "ListNet rev g0" 0 (at (cdr ln-rev) 0) -1.0 1e-12)
-                                                                (close "LambdaRank rev g0" 0 (at (cdr lr-rev) 0) -1.0 1e-12)))))))))))))))
+                                                           (check-vec "LambdaRank rev grad" (cdr lr-rev) 5 rev-grad 1e-12))))))))))))))
 
 ;; Signed expert linear value before ReLU, spanning both signs with step 1/16.
 (def- expert-linear ((expert i64) (row i64) (d i64)) -> f64
@@ -440,6 +453,7 @@
               (check-topk-ix-loop vs ids scores '(0 1 0 1) 0 0)))))
 
 ;; Edge returns for k=0, empty score lists, and k=-1 rejections.
+;; Shapes (2,0), (2,0) and (0,2) plus f32/i64 dtypes are pinned, not just ok.
 (def- test-topk-edges () -> i64 !try
   (let* ((x (ten/tensor-from-f32-list '(2 4) '(5.0 5.0 5.0 1.0 1.0 2.0 3.0 4.0)))
          (lazy0 (xa-try (lambda () (graph/op-topk x 0))))
@@ -449,13 +463,52 @@
          (xzero (ten/tensor-from-f32-list '(0 4) '()))
          (eager-zero (xa-try (lambda () (graph/topk-eval-pure xzero 2))))
          (lazy-neg (xa-try (lambda () (graph/op-topk x -1))))
-         (eager-neg (xa-try (lambda () (graph/topk-eval-pure x -1)))))
+         (eager-neg (xa-try (lambda () (graph/topk-eval-pure x -1))))
+         (lv (car (at lazy0 1))) (li (cdr (at lazy0 1)))
+         (ev (car (at eager0 1))) (ei (cdr (at eager0 1)))
+         (xv (car (at eager-empty 1))) (xi (cdr (at eager-empty 1)))
+         (zv (car (at eager-zero 1))) (zi (cdr (at eager-zero 1))))
     (fx+ (check "top-k k=0 lazy ok" (eq (at lazy0 0) 'ok))
-         (fx+ (check "top-k k=0 eager ok" (eq (at eager0 0) 'ok))
-              (fx+ (check "top-k empty ok" (eq (at eager-empty 0) 'ok))
-                   (fx+ (check "top-k zero-row ok" (eq (at eager-zero 0) 'ok))
-                        (fx+ (check "top-k lazy rejects k=-1" (and (eq (at lazy-neg 0) 'err) (equal (at lazy-neg 1) "op-topk: requires 0 <= k <= last_dim < 2^31")))
-                             (check "top-k eager rejects k=-1" (and (eq (at eager-neg 0) 'err) (equal (at eager-neg 1) "topk-eval-pure: requires 0 <= k <= last_dim < 2^31"))))))))))
+         (fx+ (check "top-k k=0 lazy shape/dtype" (and (equal (ten/tensor-shape lv) '(2 0)) (eq (ten/tensor-dtype lv) 'f32) (equal (ten/tensor-shape li) '(2 0)) (eq (ten/tensor-dtype li) 'i64)))
+              (fx+ (check "top-k k=0 eager ok" (eq (at eager0 0) 'ok))
+                   (fx+ (check "top-k k=0 eager shape/dtype" (and (equal (ten/tensor-shape ev) '(2 0)) (eq (ten/tensor-dtype ev) 'f32) (equal (ten/tensor-shape ei) '(2 0)) (eq (ten/tensor-dtype ei) 'i64)))
+                        (fx+ (check "top-k empty ok" (eq (at eager-empty 0) 'ok))
+                             (fx+ (check "top-k empty shape/dtype" (and (equal (ten/tensor-shape xv) '(2 0)) (eq (ten/tensor-dtype xv) 'f32) (equal (ten/tensor-shape xi) '(2 0)) (eq (ten/tensor-dtype xi) 'i64)))
+                                  (fx+ (check "top-k zero-row ok" (eq (at eager-zero 0) 'ok))
+                                       (fx+ (check "top-k zero-row shape/dtype" (and (equal (ten/tensor-shape zv) '(0 2)) (eq (ten/tensor-dtype zv) 'f32) (equal (ten/tensor-shape zi) '(0 2)) (eq (ten/tensor-dtype zi) 'i64)))
+                                            (fx+ (check "top-k lazy rejects k=-1" (and (eq (at lazy-neg 0) 'err) (equal (at lazy-neg 1) "op-topk: requires 0 <= k <= last_dim < 2^31")))
+                                                 (check "top-k eager rejects k=-1" (and (eq (at eager-neg 0) 'err) (equal (at eager-neg 1) "topk-eval-pure: requires 0 <= k <= last_dim < 2^31"))))))))))))))
+
+;; A transposed (4,2) -> (2,4) view is non-contiguous; both lazy and eager
+;; top-k must still rank by logical order with exact values and indices.
+;; Transposed row 0 is [1,8,3,6] and row 1 is [9,2,7,4].
+(def- test-topk-noncontig () -> i64
+  (let* ((base (ten/tensor-from-f32-list '(4 2) '(1.0 9.0 8.0 2.0 3.0 7.0 6.0 4.0)))
+         (x (ten/t-transpose base 0 1))
+         (scores '(1.0 8.0 3.0 6.0 9.0 2.0 7.0 4.0))
+         (r (graph/topk-eval-pure x 2))
+         (v (car r)) (ix (cdr r)) (vs (ops/tensor-to-list v)) (ids (ops/tensor-to-list ix))
+         (lazy (graph/op-topk x 2)))
+    (fx+ (check "top-k noncontig is noncontiguous" (not (ten/tensor-contiguous-p x)))
+         (fx+ (check "top-k noncontig lazy shape" (and (equal (ten/tensor-shape (car lazy)) '(2 2)) (equal (ten/tensor-shape (cdr lazy)) '(2 2))))
+              (fx+ (check "top-k noncontig values shape/dtype" (and (equal (ten/tensor-shape v) '(2 2)) (eq (ten/tensor-dtype v) 'f32)))
+                   (fx+ (check "top-k noncontig indices shape/dtype" (and (equal (ten/tensor-shape ix) '(2 2)) (eq (ten/tensor-dtype ix) 'i64)))
+                        (fx+ (check "top-k noncontig indices list" (equal ids '(1 3 0 2)))
+                             (check-topk-ix-loop vs ids scores '(1 3 0 2) 0 0))))))))
+
+;; A NaN label inside the valid prefix must propagate as NaN loss and NaN
+;; gradients with no crash and no silent zero. NaN padding stays ignored.
+(def- test-nan-label () -> i64
+  (let* ((nan (qnan))
+         (s (f64v (list 0.0 1.0 2.0 nan nan)))
+         (y (f64v (list 1.0 nan 0.0 nan nan)))
+         (sz (i64-vec-set (i64-vec-make 1 0) 0 3))
+         (ln (lw/listnet-ce-cpu-fp64-ref s y sz 1 5 1.0))
+         (lr (lw/lambdarank-cpu-fp64-ref s y sz 1 5 1.0 1.0)))
+    (fx+ (check "ListNet NaN label loss is NaN" (not (f64= (at (car ln) 0) (at (car ln) 0))))
+         (fx+ (check "LambdaRank NaN label loss is NaN" (not (f64= (at (car lr) 0) (at (car lr) 0))))
+              (fx+ (check "ListNet NaN label grad is NaN" (not (f64= (at (cdr ln) 1) (at (cdr ln) 1))))
+                   (check "LambdaRank NaN label grad is NaN" (not (f64= (at (cdr lr) 1) (at (cdr lr) 1)))))))))
 
 ;; The second row forces NaN precedence and tests ties at negative infinity.
 (def- test-topk () -> i64 !try
@@ -469,14 +522,14 @@
               (fx+ (test-topk-case x scores 1)
                    (fx+ (test-topk-case x scores 3)
                         (fx+ (test-topk-case x scores 8)
-                             (fx+ (test-topk-tie) (test-topk-edges)))))))))
+                             (fx+ (test-topk-tie) (fx+ (test-topk-edges) (test-topk-noncontig))))))))))
 
 ;; Run the gates after checking that near rejects a NaN on either side.
 (def main () -> i64 (!io !try)
   (let* ((guard (check "near rejects NaN" (and (not (near (qnan) 0.0 1e-12)) (not (near 0.0 (qnan) 1e-12)))))
          (info (test-infonce)) (ranking0 (test-listwise)) (ranking1 (test-listwise-l3))
-         (ranking2 (test-ranking-extreme)) (routing (test-routing)) (topk (test-topk))
-         (ranking (fx+ ranking0 (fx+ ranking1 ranking2)))
+         (ranking2 (test-ranking-extreme)) (ranking3 (test-nan-label)) (routing (test-routing)) (topk (test-topk))
+         (ranking (fx+ ranking0 (fx+ ranking1 (fx+ ranking2 ranking3))))
          (total (fx+ guard (fx+ info (fx+ ranking (fx+ routing topk))))))
     (print (cat "[PASS] RecSys parity: " (str total) " checks (InfoNCE " (str info) ", ranking " (str ranking)
                 ", routing " (str routing) ", top-k " (str topk) ", comparator " (str guard) ")"))

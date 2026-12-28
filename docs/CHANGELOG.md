@@ -274,7 +274,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Before stripping, it verifies in the unstripped .symtab that each `rt_dw_*` name resolves to the exact same code address
   as its paired `alien_ml_dw_*` name, failing with `alias address mismatch` when one is bound to the wrong target.
   It then strips .symtab and verifies the stripped DSO exports exactly 93 public .dynsym names.
-  `--verify --daemon PATH --lib PATH` runs the check without loading either file. `--build REPO_ROOT OUT_DIR` replaces
+  `--verify --daemon PATH --lib PATH` runs the check without loading either file. On the stripped library `--verify`
+  checks the exact 93 `.dynsym` exports, while the build additionally checks the 11 pre-strip `.symtab` aliases before stripping.
+  `--build REPO_ROOT OUT_DIR` replaces
   `OUT_DIR/current` in one rename only if both builds used the same source bytes. Individual builds keep their existing output paths.
 
 - **Rescue open for AlienDB Mobile:** a database that no longer opens because a power cut took the end of a log can now be
