@@ -1,0 +1,121 @@
+;;; tests/db_mobile/direct/unit_driver_open_read_only.aln -- Rescue and other read-only opens on a host that traps every write.
+
+(module unit_driver_open_read_only
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import direct_state :as ds)
+  (import direct_budget :as bg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_open :as op)
+  (import unit_driver_support :only (want zeros tag untag st-of))
+  (import unit_driver_fixtures :only (seg-bytes header ml found))
+  (export rescue-policy-ok read-only-open-ok)
+
+  ;; Only mode 3 requests read-only access. Use plaintext to allow mode 2 as well.
+  (def- policy-read-only-p ((verify i64) (expected bool)) -> bool
+    (want (cat "read-only request for verify mode " (str verify))
+      (match (bg/open-policy verify 0 nil t 1 nil)
+        ((res/Ok p) (equal (bg/openpolicy-read-only-requested p) expected)) (_ nil))))
+
+  ;; Rescue accepts both stores, with the expected segment-format and mapping policy for each store.
+  (def rescue-policy-ok () -> bool
+    (and (policy-read-only-p 0 nil) (policy-read-only-p 1 nil) (policy-read-only-p 2 nil) (policy-read-only-p 3 t)
+      (want "rescue policy accepts plaintext format 2 with mapping available"
+        (match (bg/open-policy 3 2 nil t 1 nil)
+          ((res/Ok p) (and (bg/openpolicy-mmap p) (fx= (bg/openpolicy-seg-format p) 2))) (_ nil)))
+      (want "rescue policy also accepts sealed mode and checks the option bounds"
+        (and (match (bg/open-policy 3 1 t t 1 nil)
+               ((res/Ok p) (and (bg/openpolicy-read-only-requested p) (not (bg/openpolicy-mmap p)))) (_ nil))
+             (fx= (st-of (bg/open-policy 3 2 t t 0 nil)) -1) (fx= (st-of (bg/open-policy 4 0 nil t 0 nil)) -1)))))
+
+  ;; Trap unexpected callbacks rather than returning a status the open could swallow.
+  (def- (read-only-trap a) ((call str)) -> a (error (cat "unexpected read-only open callback: " call)))
+
+  ;; The read-only seal adapter can decrypt but must never mint a segment, log header, or manifest.
+  (def- read-only-seal ((rescue bool)) -> (dh/SealIo !pure)
+    (dh/make-sealio
+      (lambda ((_k i64) (_nm str) (_b str)) -> (res/Result str i64) (read-only-trap "seal segment"))
+      (lambda ((_k i64) (_nm str) (b str)) -> (res/Result str i64) (res/Ok (untag b)))
+      (lambda ((_q i64) (_f i64) (_s str)) -> (res/Result str i64) (read-only-trap "seal log header"))
+      (lambda ((b str) (w dh/LogWindow)) -> (res/Result str i64)
+        (let ((first (fx= (dh/logwindow-seq w) 8)))
+          (want (if rescue "rescue sealed log required LSN" "ordinary sealed log required LSN")
+            (fx= (dh/logwindow-required w) (if rescue -1 (if first 49 54))))
+          (want "sealed open preserves recorded and unbounded log ends"
+            (if first (and (fx= (dh/logwindow-end w) 49) (dh/logwindow-end-recorded w))
+              (and (fx= (dh/logwindow-seq w) 9) (fx= (dh/logwindow-end w) -1) (not (dh/logwindow-end-recorded w)))))
+          (res/Ok (untag b))))
+      (lambda ((_q i64) (_b str)) -> (res/Result str i64) (read-only-trap "open unlisted log"))
+      (lambda ((_b str) (_s (list dh/LogSalt))) -> (res/Result str i64) (read-only-trap "seal manifest"))))
+
+  ;; Serve one row segment and two logs. Allow only read-only mapping on plaintext rescue and no mutating callbacks.
+  (def- read-only-host ((sealed bool) (rescue bool) (names (list str))) -> (dh/CoreIo !pure)
+    (let* ((row (car names)) (first (car (cdr names))) (last (car (cdr (cdr names)))) (seg (seg-bytes 2))
+           (log (header)) (files (map row seg first log last log))
+           (read (lambda ((nm str)) -> str
+                   (let ((b (get files nm)))
+                     (cond ((null b) (read-only-trap (cat "read " nm))) (sealed (tag b)) (t b)))))
+           (required (if sealed (vec (pr/MvStr row) (pr/MvStr first) (pr/MvStr last))
+                       (vec (pr/MvStr first) (pr/MvStr last) (pr/MvStr row))))
+           (dir (found (vec (pr/MvStr "log-7.adml")) required (vec)))
+           (end (ml (vec (pr/MvBool nil) (pr/MvBool rescue) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "")
+                         (pr/MvBytes "") (pr/MvNull) (pr/MvBool t)))))
+      (dh/make-coreio
+        (lambda ((o i64) (b pr/Mv)) -> dh/Reply
+          (case o
+            ((4) (want "read-only open inspects the directory" (equal b (rp/ask-inspect names))) (dh/Body dir))
+            ((5) (cond
+                   ;; The last plaintext file is mapped, so only the separate load-done gets its final LSN.
+                   ((equal b (if sealed (rp/ask-load t last log t) (rp/ask-load-done)))
+                    (dh/Body (ml (vec (pr/MvInt (if rescue 42 54))))))
+                   ((equal b (rp/ask-load nil row seg (not sealed)))
+                    (want "plaintext rescue maps the row segment instead of sending bytes" sealed)
+                    (dh/Body (pr/MvNull)))
+                   ((or (equal b (rp/ask-load t first log nil)) (and (not sealed) (equal b (rp/ask-load t last log nil))))
+                    (dh/Body (pr/MvNull)))
+                   (t (read-only-trap "unexpected load"))))
+            ((6) (want "read-only open sends no deferred start or random nonce" (equal b (rp/ask-open-end 10 (zeros 8))))
+                 (dh/Body end))
+            (else (read-only-trap (cat "engine op " (str o))))))
+        (lambda ((_n i64)) -> (res/Result str i64) (read-only-trap "random"))
+        (lambda ((nm str)) -> (res/Result i64 i64) (res/Ok (len (funcall read nm))))
+        (lambda ((nm str) (off i64) (n i64)) -> (res/Result str i64) (res/Ok (sub (funcall read nm) off (fx+ off n))))
+        (lambda ((nm str) (_n i64)) -> dh/Small (dh/SmallAll (funcall read nm)))
+        (lambda ((_nm str) (_off i64) (_b str)) -> i64 (read-only-trap "write"))
+        (lambda ((_nm str)) -> i64 (read-only-trap "flush"))
+        (lambda ((_nm str)) -> i64 (read-only-trap "close-write"))
+        (lambda ((_nm str)) -> (res/Result i64 i64) (read-only-trap "delete"))
+        (lambda () -> i64 (read-only-trap "prepare"))
+        (lambda ((_n i64) (_b str)) -> i64 (read-only-trap "slot write"))
+        (lambda ((nm str) (n i64) (k i64) (checkpoint bool)) -> (res/Result bool i64)
+          (if (and (not sealed) rescue (not checkpoint) (equal nm row) (fx= n (len seg)) (fx= k (sg/SEG-KIND-ROWS)))
+            (res/Ok t)
+            (read-only-trap "attach")))
+        (lambda () -> bool nil)
+        (lambda ((_nm str)) -> (? (dh/Readback !pure)) (read-only-trap "checkpoint readback"))
+        (if sealed (read-only-seal rescue) nil))))
+
+  ;; Rescue stays read-only even with a writable, mapping-enabled plan, pending obsolete files, and a degraded reply. No
+  ;; read-only open passes on the checkpoint request of its reply. Ordinary sealed opens on the same fixture must keep both
+  ;; the first log's bound and the last log's frontier.
+  (def read-only-open-ok ((sealed bool) (rescue bool)) -> bool
+    (let* ((row "seg-3-0.adms") (names (list row "log-8.adml" "log-9.adml"))
+           (segs (map row (cons 2 (len (seg-bytes 2)))))
+           (salts (list (dh/make-logsalt 8 "s8" 41 49) (dh/make-logsalt 9 "s9" 50 0)))
+           (plan (lambda ((fr i64) (need bool)) -> op/OpenPlan
+                   (op/make-openplan (rp/make-selectreply 0 9 2 1 8388608 1 40 fr 9 segs 2 -1)
+                     salts 0 rescue need t t t nil)))
+           (p (funcall plan 54 nil)) (io (read-only-host sealed rescue names)))
+      (and (want (cond ((not rescue) "ordinary sealed open replays through the frontier")
+                       (sealed "sealed rescue replays read-only") (t "plaintext rescue replays with a mapped row"))
+             (match (if rescue (op/open-run-rescue io p names) (op/open-run io p names))
+               ((res/Ok o) (and (fx= (op/opened-lsn o) (if rescue 42 54)) (not (op/opened-writable o))
+                              (fx= (op/opened-deferred o) 0) (null (op/opened-kept o))
+                              (equal (op/opened-degraded o) rescue) (not (op/opened-fence o))))
+               (_ nil)))
+           (want "rescue conflicts with require-writable"
+             (fx= (st-of (op/open-run-rescue io (funcall plan 54 t) nil)) (ds/ADM-BAD-ARG)))
+           (want "ordinary open refuses a negative frontier even in a constructed plan"
+             (fx= (st-of (op/open-run io (funcall plan -1 nil) nil)) (ds/ADM-BAD-RECORD)))))))

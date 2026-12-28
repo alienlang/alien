@@ -1,0 +1,148 @@
+;;; tests/db_mobile/direct/walk_driver_old_open.aln -- The request loop of the old open walker.
+
+(module walk_driver_old_open
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_reply :as rp)
+  (import direct_open :as op)
+  (import direct_core_kit :only (buf vp lend words wipe small b01))
+  (import walk_driver_world :only (World world-sealed world-dir side))
+  (import walk_driver_calls :only (h-send h-random h-size h-read h-delete h-suspect))
+  (import walk_driver_host :only (st-of text-of send-of))
+  (import walk_driver_fixtures :only (log-name body-bytes))
+  (import walk_driver_old_rotation :only (make-oldrot oldrot-salts oldrot-name old-rotate))
+  (import walk_driver_old_loader :only (OldOpen oldopen-body oldopen-msg oldopen-proofs oldopen-obs oldopen-req
+    oldopen-sus oldopen-cur oldopen-nonce oldopen-lsn oldopen-active-bytes oldopen-any oldopen-name oldopen-gen
+    oldopen-salts oldopen-freed oldopen-with-body oldopen-with-msg oldopen-with-proofs oldopen-with-obs
+    oldopen-with-req oldopen-with-sus oldopen-with-cur oldopen-with-nonce oldopen-with-lsn oldopen-with-deferred
+    oldopen-with-active oldopen-with-name oldopen-with-next oldopen-with-gen oldopen-with-salts oldopen-with-freed
+    oldopen-with-kept oldopen-with-ckpt oldopen-with-more oldopen-with-writable oldopen-with-fence pick-at add-names
+    reply-names seq-of start-load))
+  (export make-opencase old-open)
+
+  (extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (n i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c c-engname "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c c-hdrok "adm_s_suspect_log_hdr_ok" ((b c-ptr) (n i64) (crc i64)) -> i64)
+  (extern-c c-defer "adm_s_open_can_defer" ((flags i64) (v c-ptr)) -> i64)
+  (extern-c c-openscan "adm_s_open_scan_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (extern-c c-pend "adm_s_parse_open_end_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+  (extern-c c-pinspect "adm_s_parse_inspect_hdr" ((b c-ptr) (n i64) (skip i64) (out c-ptr)) -> i64)
+
+  ;; Status or freed bytes, and names.
+  (struct Named (n i64) (names (list str)))
+
+  ;; Delete obsolete names on the old side, as adm_core.c does.
+  (def- old-delete ((s int) (w World) (names (list str)) (active str) (freed i64) (kept (list str))) -> Named !ffi
+    (cond
+      ((null names) (make-named freed (reverse kept)))
+      ((or (equal (car names) active) (fx= (c-engname 0 (lend-name s (car names)) (len (car names)) 0 0) 0))
+       (old-delete s w (cdr names) active freed kept))
+      (t (match (h-delete s w (car names))
+           ((res/Ok n) (old-delete s w (cdr names) active (fx+ freed n) kept))
+           ((res/Err e) (old-delete s w (cdr names) active freed (if (fx= e -3) kept (cons (car names) kept))))))))
+
+  ;; Copy a name behind the trace of side s.
+  (def- lend-name ((s int) (nm str)) -> int !ffi (progn (ffi-write-bytes (+ s 2090000) (len nm) nm) (+ s 2090000)))
+
+  ;; What one open is given beside its plan: definitions, feature flags, and whether files may be mapped.
+  (struct OpenCase (p op/OpenPlan) (sel rp/SelectReply) (defs (? pr/Mv)) (feat i64) (mmap bool) (clean bool)
+    (writable bool) (flush bool))
+
+  ;; Run the old open loop on side 1.
+  (def old-open ((m int) (w World) (c OpenCase) (rc i64) (o OldOpen)) -> (pair i64 OldOpen) !ffi
+    (let* ((s (side m 1))
+           (ws (buf m 5))
+           (rq (+ ws 1024))
+           (k (c-openscan ws rc rq))
+           (q (lambda ((i i64)) -> i64 (small (ffi-read-i64 rq (fx* 8 i)))))
+           (put-w (lambda ((i i64) (v i64)) -> i64
+                    (progn (ffi-write-i64 ws (fx* 8 i)
+                             v) 0)))
+           (go (lambda ((r i64) (o2 OldOpen)) -> (pair i64 OldOpen) (old-open m w c r o2)))
+           (sel (opencase-sel c)))
+      (cond
+        ((not (fx= k 1)) (cons k o))
+        ((fx>= (q 0) 15) (old-tail m w c o ws (q 0) (q 1) (q 2) (q 3)))
+        (t
+         (case (q 0)
+           ((0) (progn (put-w 5 (len (world-dir w))) (go (if (fx> (len (world-dir w)) (q 1)) -11 0) o)))
+           ((1) (case (q 2)
+                  ((0) (go (fx- (q 1) 4) (oldopen-with-msg o (cons 4 (rp/ask-inspect (world-dir w))))))
+                  ((1) (go 31 (oldopen-with-proofs o nil)))
+                  (else (go (fx- (q 1) 4) (oldopen-with-msg o (cons 10 (or (opencase-defs c) (pr/MvNull))))))))
+           ((2) (let ((r (send-of (h-send s w (car (oldopen-msg o)) (cdr (oldopen-msg o))))))
+                  (put-w 6 (if (fx= (car r) 0) (len (body-bytes (cdr r))) 0)) (go (car r) (oldopen-with-body o (cdr r)))))
+           ((3) (let ((b (body-bytes (oldopen-body o)))) (go (c-pinspect (lend m 6 b) (len b) (q 1) (+ ws 160)) o)))
+           ((4) (go 0 (match (reply-names (oldopen-body o) 2 (q 1))
+                        ((res/Some xs) (oldopen-with-obs o (add-names (oldopen-obs o) xs)))
+                        ((res/None) (error "obsolete names")))))
+           ((5) (match (reply-names (oldopen-body o) 3 (q 1)) ((res/Some xs) (go 9 (oldopen-with-req o xs)))
+                  ((res/None) (go -1 o))))
+           ((6) (match (reply-names (oldopen-body o) 4 (q 1)) ((res/Some xs) (go 9 (oldopen-with-sus o xs)))
+                  ((res/None) (go -1 o))))
+           ((7) (let ((r (h-size s w (pick-at (oldopen-sus o) (q 1)))))
+                  (put-w 7 (match r ((res/Ok n) n) ((res/Err _) 0))) (go (st-of r) o)))
+           ((8) (let* ((nm (pick-at (oldopen-sus o) (q 2))) (r (h-read s w nm 0 (q 1)))) (put-w 8 (seq-of nm))
+                  (put-w 9 (len (text-of r))) (go (st-of r) (oldopen-with-cur o (text-of r)))))
+           ((9) (let ((r (h-suspect s w (q 1) (oldopen-cur o)))) (put-w 9 (len (text-of r)))
+                  (go (st-of r) (oldopen-with-cur o (text-of r)))))
+           ((10) (let ((b (oldopen-cur o))) (put-w 10 (c-hdrok (lend m 4 (sub b 0 36)) 36 (crc32c-str 0 b 0 32)))
+                   (go (b01 (op/suspect-log-clean-p b)) o)))
+           ((11) (go (fx+ (q 1) (fx+ 19 (q 3)))
+                   (oldopen-with-proofs o (cons (cons (q 2) (sub (oldopen-cur o) 0 (q 3))) (oldopen-proofs o)))))
+           ((12) (go 1 (oldopen-with-obs o (add-names (oldopen-obs o) (list (pick-at (oldopen-sus o) (q 1)))))))
+           ((13) (go (fx+ (q 1) 9) (oldopen-with-msg o (cons 4 (rp/ask-suspects (reverse (oldopen-proofs o)) (q 2))))))
+           (else (let ((r (start-load m s w (opencase-p c) sel (opencase-feat c) (opencase-mmap c)
+                            (pick-at (oldopen-req o) (q 1)) (fx= (q 2) 1) o))) (put-w 11 (b01 (oldopen-any (cdr r))))
+                   (go (car r) (cdr r)))))))))
+
+  ;; Run one request of the end of the old open loop.
+  (def- old-tail ((m int) (w World) (c OpenCase) (o OldOpen) (ws int) (code i64) (a i64) (b i64) (d i64)) ->
+    (pair i64 OldOpen) !ffi
+    (let* ((s (side m 1)) (put-w (lambda ((i i64) (v i64)) -> i64 (progn (ffi-write-i64 ws (fx* 8 i) v) 0)))
+           (go (lambda ((r i64) (o2 OldOpen)) -> (pair i64 OldOpen)
+                 (progn (ffi-write-i64 ws 528 (len (oldopen-obs o2))) (old-open m w c r o2)))) (sel (opencase-sel c))
+           (bb (body-bytes (oldopen-body o))))
+      (case code
+        ((15) (let* ((r (send-of (h-send s w 5 (rp/ask-load-done)))) (l (if (fx= (car r) 0) (rp/load-reply (cdr r)) nil)))
+                (go (car r) (if (null l) o (oldopen-with-lsn o l)))))
+        ((16) (go (c-defer (fx+ (b01 (opencase-writable c))
+                             (fx+ (if (world-sealed w) 2 0)
+                               (fx+ (if (opencase-clean c) 20 0) (if (= (ffi-read-i64 ws 224) 1) 128 0))))
+                           (words (vp m) (list (len (oldopen-obs o)) (rp/selectreply-gen sel)
+                                           (rp/selectreply-log-count sel) (rp/selectreply-cut sel) a
+                                           (rp/selectreply-frontier sel) (oldopen-lsn o) (rp/selectreply-first-lsn sel)
+                                           (oldopen-active-bytes o)) 0)) o))
+        ((17) (let ((r (h-random s w 8))) (go (st-of r) (oldopen-with-nonce o (text-of r)))))
+        ((18)
+         (let ((r (send-of (h-send s w 6 (if (fx= b 1) (rp/ask-open-end-deferred a)
+                                           (rp/ask-open-end a (oldopen-nonce o)))))))
+           (put-w 6 (if (fx= (car r) 0) (len (body-bytes (cdr r))) 0)) (go (car r) (oldopen-with-body o (cdr r)))))
+        ((19) (go (c-pend (lend m 6 bb) (len bb) (+ ws 536)) o))
+        ((20) (go (c-flow 3 (lend m 6 (sub bb a (fx+ a b))) b (+ ws 640) (+ ws 616)) o))
+        ((21) (go 0 (oldopen-with-name (oldopen-with-next (oldopen-with-active (oldopen-with-deferred o a) b) d)
+                      (log-name b))))
+        ((22) (let ((rw (+ (buf m 7) 4096)))
+                (wipe rw 96) (words rw (list 0 2 (fx+ (b01 (world-sealed w)) (fx* 2 (b01 (opencase-flush c)))) a
+                                         (oldopen-gen o) 0 (len bb)) 0) (copy-words (+ ws 536) (+ rw 160) 10)
+                (let* ((r (old-rotate m s w rw 2 (oldopen-salts o) 0 (make-oldrot bb "" "" "" nil "" "" nil)))
+                       (x (cdr r)))
+                  (go (car r) (oldopen-with-salts
+                                (oldopen-with-gen
+                                  (oldopen-with-next (oldopen-with-active (oldopen-with-name o (oldrot-name x)) a)
+                                    (fx+ a 1)) (small (ffi-read-i64 rw 96)))
+                                (oldrot-salts x))))))
+        ((23) (let ((r (send-of (h-send s w 68 (rp/ask-gen (oldopen-gen o))))))
+                (go (car r) (if (fx= (car r) 0)
+                              (oldopen-with-obs o (add-names (oldopen-obs o) (rp/published-reply (cdr r)))) o))))
+        ((24) (let ((r (old-delete s w (reverse (oldopen-obs o)) (oldopen-name o) 0 nil)))
+                (put-w 78 (b01 (not (null (named-names r)))))
+                (go 0 (oldopen-with-kept (oldopen-with-freed o (named-n r)) (named-names r)))))
+        ((25) (go (car (send-of (h-send s w 70 (rp/ask-reclaimed (oldopen-freed o) (fx= a 1))))) o))
+        ((26) (go 0 (oldopen-with-writable (oldopen-with-more (oldopen-with-ckpt o a) (fx= b 1)) (fx= d 1))))
+        (else (go 0 (oldopen-with-fence o t))))))
+
+  ;; Copy n words.
+  (def- copy-words ((from int) (to int) (n i64))
+        -> i64 !ffi (if (fx= n 0) 0 (progn (ffi-write-i64 to (fx* 8 (fx- n 1)) (ffi-read-i64 from (fx* 8 (fx- n 1))))
+                                      (copy-words from to (fx- n 1))))))

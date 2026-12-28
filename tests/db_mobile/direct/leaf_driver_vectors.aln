@@ -1,0 +1,150 @@
+;;; tests/db_mobile/direct/leaf_driver_vectors.aln -- Vector receipts, exports, bindings, mapped rows, and heap rows against the old leaves.
+
+(module leaf_driver_vectors
+  (import db_mobile.proto :as pr)
+  (import direct_vector :as vx)
+  (import direct_core_kit :only (buf vp outp out lend words wipe small rnd one-of b01 same times))
+  (import leaf_driver_reply_fixtures :only (body-bytes mutant))
+  (export check-vector check-vector-steps)
+
+  (extern-c c-receipt "adm_s_vec_parse_commit" ((segs c-ptr) (sn i64) (sid i64) (b c-ptr) (n i64) (mode i64)
+    (out c-ptr)) -> i64)
+  (extern-c c-commit "adm_s_vec_commit" ((mode i64) (tok i64) (held i64) (rv c-ptr)) -> i64)
+  (extern-c c-need "adm_s_vec_heap_need" ((r c-ptr) (rn i64) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64)
+  (extern-c c-upsert "adm_s_vec_heap_upsert" ((r c-ptr) (rn i64) (sid i64) (nb i64) (v c-ptr)) -> i64)
+  (extern-c c-cost "adm_s_vec_heap_budget_check" ((f i64) (max i64) (res i64) (ret i64) (out c-ptr)) -> i64)
+  (extern-c c-expnext "adm_s_vec_export_next" ((att i64) (cls i64) (need i64) (held i64) (extra c-ptr)) -> i64)
+  (extern-c c-expcap "adm_s_vec_export_cap" ((segs c-ptr) (sn i64) (hp c-ptr) (hn i64) (sid i64)) -> i64)
+  (extern-c c-putrow "adm_s_mapped_put_entry" ((segs c-ptr) (sn i64) (v c-ptr) (nm c-ptr) (nn i64) (stage c-ptr)) -> i64)
+  (extern-c c-findname "adm_s_mapped_find_name" ((segs c-ptr) (sn i64) (cnt i64) (nm c-ptr) (nn i64)) -> i64)
+  (extern-c c-findsid "adm_s_mapped_find_sid" ((segs c-ptr) (sn i64) (cnt i64) (sid i64) (any i64)) -> i64)
+  (extern-c c-staged "adm_s_next_staged" ((segs c-ptr) (sn i64) (start i64)) -> i64)
+  (extern-c c-revoke "adm_s_revoke_plan" ((rpc i64) (rc i64) (strict i64)) -> i64)
+  (extern-c c-bind "adm_s_vec_bind_check" ((want c-ptr) (nm c-ptr) (nn i64) (tok i64) (own i64) (meta c-ptr) (ml i64))
+    -> i64)
+
+  ;; ---- Vectors ----
+
+  ;; Every receipt outcome, export step, cost, revoke, and binding.
+  (def check-vector ((m int)) -> i64 !ffi
+    (times 20000 (lambda ((_i i64)) -> i64
+      (let* ((mode (rnd m 3)) (tok (rnd m 2)) (held (rnd m 2)) (old (one-of m (vec "" "" "imp-a" "imp-b")))
+             (sid (rnd m 3))
+             (md (case mode ((0) (vx/VecReopen)) ((1) (vx/VecRebuild))
+                   (else (vx/VecDrop)))) (n (lambda () -> pr/Mv (pr/MvInt (fx- (rnd m 4) 1))))
+             (v (mutant m (if (fx= mode 2) (vec (pr/MvBool (fx> (rnd m 4) 0)) (pr/MvStr old))
+                            (vec (n) (n) (pr/MvStr old))))) (bb (body-bytes v))
+             (rows (list (vx/make-mappedrow (vx/MapCopied) "imp-a" "stage-a" 1 (rnd m 2) 11)
+                     (vx/make-mappedrow (vx/MapSegment) "seg-3-0.adms" "" 0 0 12)
+                     (vx/make-mappedrow (vx/MapExternal) "imp-b" "" 2 500 13)))
+             (mp (add-rows (vx/mapped-new) rows)) (d
+                                                    (vx/vec-receipt md
+                                                      v)) (r (if (or (null d) (not (vx/retired-ok-p mp sid d))) nil d)))
+        (put-rows m rows 0)
+        (let* ((ok (c-receipt (buf m 2) 672 sid (lend m 0 bb) (len bb) mode (outp m)))
+               (bits (c-commit mode (fx* tok 7) (fx* held 9) (if (fx= ok 1) (outp m) 0))))
+          (same m "vector receipt" (b01 (not (null r))) ok (format-sexp (list bb mode sid)))
+          (same m "vec-commit" (plan-bits (vx/vec-commit md (fx= tok 1) (fx= held 1) r)) bits
+            (format-sexp (list mode tok held ok bb))))
+        (check-rows m mp rows sid)))))
+
+  ;; Export steps, heap cost, revoke verdicts, and bindings, then long runs of heap rows.
+  (def check-vector-steps ((m int)) -> i64 !ffi
+    (times 20000 (lambda ((_i i64)) -> i64
+      (let* ((att (rnd m 2)) (cls (one-of m (vec 1 1 0 -11 -20))) (need (one-of m (vec 0 1 500 67108864 67108865)))
+             (hd (one-of m (vec 1 400 4194304))) (r (c-expnext att cls need hd (outp m))) (x (out m 0))
+             (f (one-of m (vec 0 100 67108864 67108865))) (rs
+                                                            (one-of m (vec 0 65736 65735 200000000))) (rt
+                                                                                                        (one-of m
+                                                                                                          (vec 0 1
+                                                                                                            100000))) (k
+                                                                                                                        (c-cost f 67108864 rs rt (outp m)))
+             (a (one-of m (vec 0 0 1 -14))) (b (one-of m (vec 0 0 -13 -4))) (s
+                                                                              (rnd m 2)) (nm
+                                                                                           (one-of m
+                                                                                             (vec "imp-a" "imp-b" ""
+                                                                                               "imp-ab"))) (tk
+                                                                                                             (one-of m
+                                                                                                               (vec 5 5
+                                                                                                                 0 6))) (ow (rnd m 2)))
+        (same m "vec-export-next" (match (vx/vec-export-next (fx= att 1) cls (if (fx= cls 1) need nil) hd)
+                                    ((vx/ExportDone st) (list st 0)) ((vx/ExportGrow cap extra) (list cap extra)))
+              (list r (if (fx> r 0) x 0)) (format-sexp (list att cls need hd)))
+        (same m "vec-heap-cost" (vx/vec-heap-cost f 67108864 rs rt) (if (fx= k 1) (cons (out m 0) (out m 1)) nil)
+          (format-sexp (list f rs rt)))
+        (same m "revoke-verdict" (or (vx/revoke-verdict a b (fx= s 1)) -1) (c-revoke a b s) (format-sexp (list a b s)))
+        (wipe (buf m 3) 12)
+        (same m "bind-ok-p" (b01 (vx/bind-ok-p 5 1 "imp-a" tk ow nm))
+              (c-bind (words (vp m) (list 5 1) 0) (lend m 3 "imp-a") 96 tk ow
+                (lend m 4 (cat "012345678901234567890123456789012345"
+                            nm)) (fx+ 36 (len nm))) (format-sexp (list tk ow nm))))))
+    (times 20 (lambda ((_i i64)) -> i64 (progn (wipe (buf m 7) 900)
+                                          (heap-run m (vx/vec-heap-new) (words (buf m 5) (list 0 448 0 0 0) 0) 4000)))))
+
+  ;; Bit form of a plan, as the old leaf returns it.
+  (def- plan-bits ((p vx/VecPlan)) -> i64
+    (fx+ (b01 (vx/vecplan-poison p))
+         (fx* 2 (fx+ (b01 (vx/vecplan-keep-token p))
+                     (fx* 2 (fx+ (b01 (vx/vecplan-revoke p))
+                                 (fx* 2 (fx+ (b01 (vx/vecplan-drop-heap p))
+                                             (fx* 2 (fx+ (b01 (vx/vecplan-retain p))
+                                                      (fx* 2
+                                                        (fx+ (b01 (vx/vecplan-refund p))
+                                                          (fx* 2 (b01 (vx/vecplan-retire p)))))))))))))))
+
+  ;; Map every row; none is refused here.
+  (def- add-rows ((mp vx/Mapped) (rs (list vx/MappedRow))) -> vx/Mapped
+    (if (null rs) mp (let ((n (vx/mapped-add mp (car rs)))) (if (null n) (error "mapped-add") (add-rows n (cdr rs))))))
+
+  ;; Write rows into the old 224-byte table in buffer 2.
+  (def- put-rows ((m int) (rs (list vx/MappedRow)) (i i64)) -> i64 !ffi
+    (if (null rs)
+      0
+      (let* ((r (car rs)) (k (match (vx/mappedrow-kind r) ((vx/MapSegment) 0) ((vx/MapCopied) 1) ((vx/MapExternal) 2)))
+             (nm (vx/mappedrow-name r)) (sg (vx/mappedrow-stage r)))
+        (c-putrow (buf m 2) 672 (words (vp m) (list i k (vx/mappedrow-sid r) (vx/mappedrow-bytes r)
+                                                (vx/mappedrow-token r) (len sg)) 0)
+          (lend m 3 nm) (len nm) (lend m 4 sg))
+        (put-rows m (cdr rs) (fx+ i 1)))))
+
+  ;; Name of old row i, or nil below 0.
+  (def- row-name ((rows (list vx/MappedRow)) (i i64)) -> (? str)
+    (cond ((or (null rows) (fx< i 0)) nil) ((fx= i 0) (vx/mappedrow-name (car rows)))
+      (t (row-name (cdr rows) (fx- i 1)))))
+
+  ;; Lookups over the mapped rows, the staged files, and the first export size.
+  (def- check-rows ((m int) (mp vx/Mapped) (rows (list vx/MappedRow)) (sid i64)) -> i64 !ffi
+    (let* ((segs (buf m 2)) (nm (one-of m (vec "imp-a" "imp-b" "seg-3-0.adms" "none"))) (f (vx/mapped-find mp nm))
+           (g (vx/mapped-vector mp sid)) (hb (one-of m (vec 0 700 67108865))) (h (vx/vec-heap-record (vx/vec-heap-new)
+                                                                                   sid hb)))
+      (same m "mapped-find" (if (null f) nil (vx/mappedrow-name f))
+        (row-name rows (c-findname segs 672 3 (lend m 3 nm) (len nm))) nm)
+      (same m "mapped-vector" (if (null g) nil (vx/mappedrow-name g)) (row-name rows (c-findsid segs 672 3 sid 0))
+        (format-sexp sid))
+      (same m "mapped-any-vector" (b01 (vx/mapped-any-vector-p mp)) (c-findsid segs 672 3 0 1) "")
+      (same m "mapped-any-vector after delete" (b01
+                                                 (vx/mapped-any-vector-p
+                                                   (vx/mapped-del (vx/mapped-del mp "imp-a") "imp-b")))
+        (c-findsid (+ segs 224) 224 1 0 1) "")
+      (same m "mapped-staged" (len (vx/mapped-staged mp)) (fx+ 1 (c-staged segs 672 0)) "")
+      (same m "next staged" -1 (c-staged segs 672 1) "")
+      (same m "vec-export-cap" (if (null h) -1 (vx/vec-export-cap mp (car h) sid))
+        (c-expcap segs 672 (words (buf m 5) (list sid hb) 0) 16 sid)
+        (format-sexp (list sid hb)))))
+
+  ;; Record and drop heap rows on both sides, past the 448 row limit.
+  (def- heap-run ((m int) (h vx/VecHeap) (v int) (n i64)) -> i64 !ffi
+    (if (fx= n 0)
+      0
+      (let* ((rows (buf m 7)) (cnt (small (ffi-read-i64 v 0))) (sid (rnd m 600)) (mapped (rnd m 2))
+             (need (c-need rows 7168 cnt 448 sid mapped)) (drop (fx= (rnd m 8) 0)) (by (rnd m 1000))
+             (r (if drop (vx/vec-heap-drop h sid) (vx/vec-heap-record h sid by))) (ok
+                                                                                    (c-upsert rows 7168 sid
+                                                                                      (if drop -1 by) v)))
+        (same m "vec-heap-admits" (b01 (vx/vec-heap-admits-p h sid (fx= mapped 1))) (if (fx< need 0) 0 1)
+          (format-sexp (list cnt sid mapped need)))
+        (same m "vec-heap update" (if (null r) nil (list (vx/vec-heap-count (car r)) (vx/vecheap-retained (car r))
+                                                     (vx/vecheap-extra (car r)) (cdr r)))
+              (if (fx= ok 1) (list (ffi-read-i64 v 0) (ffi-read-i64 v 16) (ffi-read-i64 v 24) (ffi-read-i64 v 32))
+                nil) (format-sexp (list sid by drop)))
+        (heap-run m (if (null r) h (car r)) v (fx- n 1))))))

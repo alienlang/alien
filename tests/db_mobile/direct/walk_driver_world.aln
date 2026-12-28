@@ -1,0 +1,62 @@
+;;; tests/db_mobile/direct/walk_driver_world.aln -- One simulated scenario, the call trace of each side, and the outcome counters.
+
+(module walk_driver_world
+  (import db_mobile.proto :as pr)
+  (import direct_core_kit :only (buf wipe small))
+  (export World make-world world-streams world-replies world-seed world-bad world-sealed world-dir side fresh note
+    trace sum fate plain-call file pad stat stats)
+
+  ;; ---- The simulated engine and disk ----
+
+  ;; One scenario. files are the bytes a read finds, whatever was written; engine files are streamed in pieces. replies
+  ;; answer an operation, or operation 100 + k its k-th directory check. bad is how often a call fails, in percent.
+  (struct World (files (map str str)) (streams (map str str)) (replies (map i64 pr/Mv)) (seed i64) (bad i64)
+    (sealed bool) (dir (list str)))
+
+  ;; A side keeps its call count at word 0, directory checks at 1, trace length at 2, and readback closes at 3.
+  ;; The trace starts at byte 4096.
+  (def side ((m int) (k i64)) -> int (buf m (fx+ 8 (fx* 2 k))))
+
+  ;; Start both traces afresh.
+  (def fresh ((m int)) -> i64 !ffi (progn (wipe (side m 0) 4) (wipe (side m 1) 4)))
+
+  ;; Append one call to the trace of side s and return a random number that both sides draw for it.
+  (def note ((s int) (w World) (call str)) -> i64 !ffi
+    (let* ((n (small (ffi-read-i64 s 0))) (at0 (small (ffi-read-i64 s 16))) (line (cat call "\n")))
+      (if (fx> (fx+ at0 (len line)) 1900000) (error "trace too long") nil)
+      (ffi-write-bytes (+ s (fx+ 4096 at0)) (len line) line)
+      (ffi-write-i64 s 0 (fx+ n 1)) (ffi-write-i64 s 16 (fx+ at0 (len line)))
+      (fxand (fxmul-mix (fx+ (world-seed w) (fx* n 7919))) 1048575)))
+
+  ;; Scramble x.
+  (def- fxmul-mix ((x i64)) -> i64 (let ((y (fxand (fx+ (fx* (fxand x 268435455) 1103515245) 12345)
+                                              1152921504606846975))) (fxshr y 11)))
+
+  ;; Trace of side s.
+  (def trace ((s int)) -> str !ffi (let ((n (small (ffi-read-i64 s 16)))) (if (fx= n 0) "" (ffi-read-str (+ s 4096) n))))
+
+  ;; Length and checksums of b, its last four bytes apart: bytes that end in their own checksum all have the same one.
+  (def sum ((b str)) -> str
+    (let* ((n (len b)) (h (if (fx< n 4) 0 (fx- n 4))))
+      (cat (str n) ":" (str (crc32c-str 0 b 0 h)) ":" (str (crc32c-str 0 b h (fx- n h))))))
+
+  ;; Status of a call with random number r: mostly success.
+  (def fate ((w World) (r i64)) -> i64
+    (if (fx< (fxmod r 100) (world-bad w)) (at (vec -16 -11 -6 -7 -20 -21 -10 -13 -1 -3) (fxmod (fxshr r 8) 10)) 0))
+
+  ;; Call with only a status.
+  (def plain-call ((s int) (w World) (call str)) -> i64 !ffi (fate w (note s w call)))
+
+  ;; Bytes of a file, or nil when it is missing.
+  (def file ((w World) (nm str)) -> (? str) (get (world-files w) nm))
+
+  ;; Append n zero words.
+  (def pad ((sb !strbuf) (n i64)) -> !strbuf (if (fx= n 0) sb (pad (strbuf-push-u64! sb 0) (fx- n 1))))
+
+  ;; Count outcome k of a group whose words start at i.
+  (def stat ((m int) (i i64) (k i64)) -> i64 !ffi
+    (progn (ffi-write-i64 m (fx* 8 (fx+ i k)) (+ 1 (ffi-read-i64 m (fx* 8 (fx+ i k))))) 0))
+
+  ;; Outcomes counted from word i on.
+  (def stats ((m int) (i i64) (n i64)) -> str !ffi
+    (if (fx= n 0) "" (cat (str (ffi-read-i64 m (fx* 8 i))) (if (fx= n 1) "" "/") (stats m (fx+ i 1) (fx- n 1))))))

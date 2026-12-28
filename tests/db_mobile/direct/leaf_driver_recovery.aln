@@ -1,0 +1,116 @@
+;;; tests/db_mobile/direct/leaf_driver_recovery.aln -- Suspect log scans, deferred opens, and log windows against the old leaves.
+
+(module leaf_driver_recovery
+  (import result :as res)
+  (import db_mobile.log :as lg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_open :as op)
+  (import direct_core_kit :only (buf vp lend words wipe small rnd one-of b01 same))
+  (export hostile-log check-scan check-recovery)
+
+  (extern-c c-scan "adm_s_susp_log_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (extern-c c-cand "adm_s_suspect_log_next_cand" ((b c-ptr) (n i64) (off i64) (out c-ptr)) -> i64)
+  (extern-c c-defer "adm_s_open_can_defer" ((flags i64) (v c-ptr)) -> i64)
+  (extern-c c-window "adm_s_seal_pack_unseal_log_req" ((l c-ptr) (ln i64) (cnt i64) (v c-ptr) (out c-ptr) (on i64)) ->
+    i64)
+
+  ;; ---- Recovery policy ----
+
+  ;; Drive the old suspect log scan over b, which lies in buffer 1: 0 is clean and -1 dirty.
+  (def- old-scan ((m int) (b str) (ws int) (rq int) (rc i64)) -> i64 !ffi
+    (let ((k (c-scan ws rc rq)))
+      (if (not (fx= k 1))
+        k
+        (let ((o (small (ffi-read-i64 rq 0))) (a (small (ffi-read-i64 rq 8))) (s (small (ffi-read-i64 rq 16)))
+              (n (small (ffi-read-i64 rq 24))))
+          (old-scan m b ws rq (if (fx= o 0) (c-cand (buf m 1) (len b) a (+ ws 64)) (crc32c-str a b s n)))))))
+
+  ;; Log header for sequence 7 with a random salt, sometimes not that of the frames below.
+  (def- log-bytes ((m int)) -> str !ffi
+    (match (lg/adml-header-encode 7 (if (fx= (rnd m 4) 0) "SALTsalt" "saltsalt") 5) ((res/Ok s) (frames m s (rnd m 4)))
+      ((res/Err _) (error "header"))))
+
+  ;; Append n frames to b that are intact, damaged, or cut short, some after noise.
+  (def- frames ((m int) (b str) (n i64)) -> str !ffi
+    (if (fx= n 0)
+      b
+      (let* ((f (match (lg/adml-frame-encode "saltsalt" (fx+ 1 (rnd m 3)) (fx+ 5 n)
+                         (sub "payload bytes of one frame" 0 (rnd m 26))) ((res/Ok s) s)
+                  ((res/Err _) (error "frame")))) (k (rnd m (len f)))
+             (g (case (rnd m 5) ((0) f) ((1) (sub f 0 k)) (else (cat (sub f 0 k) "!" (sub f (fx+ k 1) (len f)))))))
+        (frames m (cat b (one-of m (vec "" "x" "noise")) g) (fx- n 1)))))
+
+  ;; A log of n good frame headers whose payload checksums are bad. Each payload runs to the end of the log, room bytes past
+  ;; the last header, or is empty if flat.
+  (def hostile-log ((n i64) (room i64) (flat bool)) -> str
+    (let ((h (match (lg/adml-header-encode 7 "saltsalt" 5) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (strbuf-to-str (hostile-loop (strbuf-push-str! (strbuf-new 65536) h) (crc32c-str 0 "saltsalt" 0 8) n room flat))))
+
+  ;; Header n, with a bad payload checksum behind it if flat.
+  (def- hostile-head ((seed i64) (n i64) (room i64) (flat bool)) -> str
+    (let ((h (cat (bytes-u32 (if flat 0 (fx- (fx+ room (fx* 20 (fx- n 1))) 4))) (bytes-u32 1) (bytes-u32 9)
+               (bytes-u32 0)))) (cat h (bytes-u32 (crc32c-str seed h 0 16)) (if flat (bytes-u32 0) ""))))
+
+  ;; Append headers n to 1, then the room.
+  (def- hostile-loop ((sb !strbuf) (seed i64) (n i64) (room i64) (flat bool)) -> !strbuf
+    (cond
+      ((fx> n 0) (hostile-loop (strbuf-push-str! sb (hostile-head seed n room flat)) seed (fx- n 1) room flat))
+      ((fx> room 0) (hostile-loop (strbuf-push-byte! sb 0) seed 0 (fx- room 1) flat))
+      (t sb)))
+
+  ;; Scan one log on both sides.
+  (def check-scan ((m int) (b str)) -> i64 !ffi
+    (let ((n (len b)) (ws (buf m 6)))
+      (lend m 1 b) (wipe ws 16) (words ws (list n (if (fx> n 16384) (fx* 4 n) 65536)) 0)
+      (same m "suspect-log-clean-p" (b01 (op/suspect-log-clean-p b)) (fx+ 1 (old-scan m b ws (+ ws 256) 0))
+        (cat (str n) " bytes"))))
+
+  ;; One suspect scan, one deferral with a few values off by one, and sealed windows with and without rescue.
+  (def check-recovery ((m int)) -> i64 !ffi
+    (check-scan m (log-bytes m))
+    (let* ((near (lambda ((v i64)) -> i64 (if (fx= (rnd m 14) 0) (fx+ v (one-of m (vec -1 1))) v))) (cut (rnd m 50))
+           (gen (near 2)) (cnt (near 1)) (dur (near cut)) (lsn (near cut)) (first (near (fx+ cut 1))) (sz (near 36))
+           (fl (if (fx= (rnd m 3) 0) (rnd m 256) 21)) (ob
+                                                        (if (fx= (rnd m 9) 0) 1 0)) (bit (lambda ((k i64))
+                                                                                               -> bool
+                                                                                           (fx= (fxand (fxshr fl k) 1)
+                                                                                             1)))
+           (sel (rp/make-selectreply 0 gen 2 1 8388608 1 cut dur 7 (map) cnt
+                  first)) (p (op/make-openplan sel nil 0 (bit 0) nil
+                               (and (bit 2) (not (bit 3)) (bit 4) (not (bit 5)) (not (bit 6))) t nil nil)))
+      (same m "open-can-defer" (b01 (op/open-can-defer-p p (fx= ob 1) (bit 7) 8 lsn sz (bit 1)))
+        (c-defer fl (words (vp m) (list ob gen cnt cut 8 dur lsn first sz)
+                      0)) (format-sexp (list fl ob gen cnt cut dur lsn first sz))))
+    (let* ((k (fx+ 1 (rnd m 3))) (ss (salts m k 1)) (seq (fx+ 1 (rnd m 4))) (cut (rnd m 9)) (fr (rnd m 40)))
+      (wipe (buf m 1) 96) (put-salts (buf m 1) ss 0)
+      (check-window m ss k seq cut fr nil)
+      (check-window m ss k seq cut fr t)))
+
+  ;; The old leaf spells rescue with -1; the direct path takes an explicit flag and keeps the frontier intact.
+  (def- check-window ((m int) (ss (list dh/LogSalt)) (k i64) (seq i64) (cut i64) (fr i64) (rescue bool)) -> i64 !ffi
+    (let ((w (op/log-window ss seq cut fr rescue))
+          (r (c-window (buf m 1) 768 k (words (vp m) (list seq cut (if rescue -1 fr)) 0) (buf m 2) 72))
+          (q (lambda ((i i64)) -> int (ffi-read-i64 (buf m 2) i))))
+      (same m "log-window" (if (null w) nil (list (dh/logwindow-seq w) (dh/logwindow-first w) (dh/logwindow-cut w)
+                                              (dh/logwindow-required w) (fx+ (dh/logwindow-end w) 1)
+                                              (b01 (dh/logwindow-end-recorded w))))
+            (if (fx= r 1) (list (q 0) (q 32) (q 40) (q 48) (q 56) (ffi-read-u32 (buf m 2) 64))
+              nil) (format-sexp (list seq cut fr k rescue)))
+      (same m "log-window salt" (if (null w) "" (dh/logwindow-salt w))
+        (if (fx= r 1) (ffi-read-str (+ (buf m 2) 8) 24) "") "")))
+
+  ;; Salts of k logs from sequence s on.
+  (def- salts ((m int) (k i64) (s i64)) -> (list dh/LogSalt) !ffi
+    (if (fx= k 0) nil (cons (dh/make-logsalt s (cat "salt of the log no " (str s) "....") (fx* s 10)
+                              (one-of m (vec 0 (fx+ (fx* s 10) 9) (fx+ (fx* s 10) 4)))) (salts m (fx- k 1) (fx+ s 1)))))
+
+  ;; Write salts into the old 48-byte rows.
+  (def- put-salts ((p int) (ss (list dh/LogSalt)) (i i64)) -> i64 !ffi
+    (if (null ss)
+      0
+      (let ((q (+ p (fx* 48 i))) (s (car ss)))
+        (words q (list (dh/logsalt-seq s)) 0) (ffi-write-bytes (+ q 8) 24
+                                                (dh/logsalt-salt
+                                                  s)) (words (+ q 32) (list (dh/logsalt-first s) (dh/logsalt-end s)) 0)
+        (put-salts p (cdr ss) (fx+ i 1))))))

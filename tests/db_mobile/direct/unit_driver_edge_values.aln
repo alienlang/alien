@@ -1,0 +1,87 @@
+;;; tests/db_mobile/direct/unit_driver_edge_values.aln -- Edges of salts, mappings, vector receipts, file sizes, sealed log headers, and paths.
+
+(module unit_driver_edge_values
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_vector :as vx)
+  (import direct_files :as df)
+  (import direct_host :as dh)
+  (import unit_driver_support :only (want make-sim zeros fill-byte host st-of))
+  (export edge-vectors-ok edge-files-ok)
+
+  ;; A salt whose only nonzero byte is number i, or the failure to draw one.
+  (def- lone-salt-st ((i i64)) -> i64
+    (st-of (dh/nonzero-salt (host (make-sim (map) (map) "lone" i nil nil)))))
+
+  ;; Whether token and owner may bind import nm when exactly they are expected.
+  (def- bind-p ((token i64) (owner i64) (nm str)) -> bool (vx/bind-ok-p token owner nm token owner nm))
+
+  ;; Table of n mappings, or nil once one is refused.
+  (def- mapped-fill ((m (? vx/Mapped)) (n i64)) -> (? vx/Mapped)
+    (if (or (null m) (fx= n 0)) m
+      (mapped-fill (vx/mapped-add m (vx/make-mappedrow (vx/MapSegment) (str n) "" 0 9 1)) (fx- n 1))))
+
+  ;; Whether a call may answer with these two counts and a retired name of k bytes.
+  (def- counts-p ((mode vx/VecMode) (a i64) (b i64) (k i64)) -> bool
+    (not (null (vx/vec-receipt mode (pr/MvList (vec (pr/MvInt a) (pr/MvInt b) (pr/MvStr (zeros k))))))))
+
+  ;; Mappings, heap costs, and receipts.
+  (def edge-vectors-ok () -> bool
+    (let ((max 288230376151711743) (u32 4294967295))
+      (and (want "a salt needs one nonzero byte, anywhere"
+             (equal (list (lone-salt-st 0) (lone-salt-st 1) (lone-salt-st 23) (lone-salt-st 24)) (list 0 0 0 -16)))
+           (want "448 mappings fit" (and (mapped-fill (vx/mapped-new) 448) (null (mapped-fill (vx/mapped-new) 449))))
+           (want "an odd revoke result keeps the row" (null (vx/revoke-verdict 0 1 nil)))
+           (want "a binding needs a token, an owner, and a name"
+             (and (bind-p 1 1 "a") (not (bind-p 0 1 "a")) (not (bind-p 1 0 "a")) (not (bind-p 1 1 ""))
+               (not (vx/bind-ok-p 1 1 "a" 1 2 "a"))))
+           (want "a heap cost stays below 2^60"
+             (and (vx/vec-heap-cost max (fx+ max 1) 0 0) (null (vx/vec-heap-cost (fx+ max 1) (fx+ max 1) 0 0))))
+           (want "a positive export status is an error"
+             (match (vx/vec-export-next nil 1 nil 0) ((vx/ExportDone st) (fx= st -1)) (_ nil)))
+           (want "a drop leaves nothing"
+             (let ((r (vx/vec-receipt (vx/VecDrop) (pr/MvList (vec (pr/MvBool t) (pr/MvStr ""))))))
+               (and r (fx= (vx/vecreceipt-live r) 0) (fx= (vx/vecreceipt-shards r) 0))))
+           (want "receipts name at most 95 bytes and 2^32 - 1 shards"
+             (and (counts-p (vx/VecReopen) 5 1 95) (not (counts-p (vx/VecReopen) 5 1 96))
+               (counts-p (vx/VecRebuild) u32 5 95) (not (counts-p (vx/VecRebuild) u32 5 96))
+               (not (counts-p (vx/VecRebuild) (fx+ u32 1) 5 95)))))))
+
+  ;; Header of a sealed log with this version, whose checksum is off by d.
+  (def- sealed-header ((version i64) (d i64)) -> str
+    (let ((h (cat "ADME" (bytes-u32 version) (zeros 88)))) (cat h (bytes-u32 (fx+ (crc32c-str 0 h 0 96) d)))))
+
+  ;; Directory of n tables of 2048 rows, each a million bytes after the last one.
+  (def- wide-dir ((n i64) (pos i64)) -> str
+    (if (fx= n 0) ""
+      (cat (bytes-u32 n) (bytes-u32 0) (bytes-u32 2048) (bytes-u32 pos) (bytes-u32 (fx+ pos 500000)) (bytes-u32 0)
+        (wide-dir (fx- n 1) (fx+ pos 1000000)))))
+
+  ;; Number of blocks to read ahead for a segment head with n such tables.
+  (def- ahead ((magic str) (version i64) (n i64)) -> i64
+    (len (df/middle-blocks (cat magic (bytes-u32 version) (bytes-u32 n) (bytes-u32 24) (zeros 8) (wide-dir n 1000000))
+           9000000)))
+
+  ;; Sizes, headers, and paths.
+  (def edge-files-ok () -> bool
+    (and (want "free bytes are exact up to 2^60 - 1"
+           (and (fx= (df/free-bytes 576460752303423487 2) 1152921504606846974)
+             (fx= (df/free-bytes 576460752303423488 2) 1152921504606846975)))
+         (want "a sealed log header has 100 bytes, its version, and its checksum"
+           (and (df/sealed-log-header-ok-p (sealed-header 66049 0))
+             (not (df/sealed-log-header-ok-p (cat (sealed-header 66049 0) "+")))
+             (not (df/sealed-log-header-ok-p (sealed-header 66050 0)))
+             (not (df/sealed-log-header-ok-p (sealed-header 66049 1)))))
+         (want "a footer that starts on a page is read from there"
+           (let ((p (df/read-plan 73748))) (and (fx= (df/readplan-tail-off p) 69632) (fx= (df/readplan-tail p) 4116))))
+         (want "the first four tables are read ahead"
+           (equal (list (ahead "ADRS" 2 1) (ahead "ADRS" 2 4) (ahead "ADRS" 2 5)) (list 2 8 8)))
+         (want "but only of a whole ADRS v2 head"
+           (and (fx= (ahead "ADRX" 2 1) 0) (fx= (ahead "ADRS" 3 1) 0) (null (df/middle-blocks "ADRS" 9000000))))
+         (want "a path name has at most 255 bytes"
+           (and (not (res/none-p (df/path-parts (cat "a/" (fill-byte 255 97)))))
+             (res/none-p (df/path-parts (cat "a/" (fill-byte 256 97))))))
+         (want "slashes at the end do not count, but the root stays"
+           (and (equal (df/path-normalize "/a///" "") (cons "/a" ""))
+             (equal (df/path-normalize "///" "/") (cons "/" "/"))))
+         (want "an empty root is the working directory" (equal (df/rootplan-start (df/root-plan "" "")) ".")))))

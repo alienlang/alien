@@ -1,0 +1,145 @@
+;;; tests/db_mobile/direct/walk_driver_checkpoint.aln -- Random checkpoints by the direct core and by the old persist walker.
+
+(module walk_driver_checkpoint
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_ckpt :as ck)
+  (import direct_core_kit :only (buf vp lend words wipe small rnd one-of b01 same))
+  (import walk_driver_world :only (World make-world side fresh trace sum stat))
+  (import walk_driver_calls :only (h-send h-size h-read h-write h-flush h-close h-cancelled h-attach lock-up h-seal
+    h-unseal h-manifest))
+  (import walk_driver_host :only (host st-of text-of send-of))
+  (import walk_driver_fixtures :only (poke segment some-rows seg-row manifest genesis-row))
+  (import walk_driver_readback :only (old-readback))
+  (export check-ckpt)
+
+  (extern-c c-persist "adm_s_ckpt_persist_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+  (extern-c c-inner "adm_s_verify_sealed_inner_v1" ((p c-ptr) (n i64) (v c-ptr)) -> i64)
+  (extern-c c-lifecycle "adm_s_core_lifecycle_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+
+  ;; Convert the native lifecycle verdict to the status the checkpoint walker consumes.
+  (def- old-ckpt-attach ((m int) (r (res/Result bool i64))) -> i64 !ffi
+    (match r
+      ((res/Err e) e)
+      ((res/Ok mapped)
+       (let ((verdict (c-lifecycle 2 (words (vp m) (list 1 0 0 0 (b01 mapped) 1) 0) 0)))
+         (if (fx> verdict 0) 0 verdict)))))
+
+  ;; ---- Checkpoint ----
+
+  ;; Inputs of the old persist loop: names, inline bytes, and manifest rows of the row and register segments, and the new log.
+  (struct OldPlan (nm (vec str)) (src (vec str)) (seg sg/SegEntry) (reg (? sg/SegEntry)) (man str)
+    (salts (list dh/LogSalt)))
+
+  ;; Run the old persist loop on side 1. hp is the plaintext held between requests. Returns its status and manifest.
+  (def- old-persist ((m int) (w World) (p OldPlan) (rc i64) (hp str) (man str)) -> (pair i64 str) !ffi
+    (let* ((s (side m 1)) (ws (buf m 7)) (rq (+ ws 512)) (k (c-persist ws rc rq))
+           (q (lambda ((i i64)) -> i64 (small (ffi-read-i64 rq (fx* 8 i))))) (put-w (lambda ((i i64) (v i64))
+                                                                                          -> i64
+                                                                                      (progn
+                                                                                        (ffi-write-i64 ws (fx* 8 i) v)
+                                                                                        0))))
+      (if (not (fx= k 1))
+        (cons k man)
+        (let* ((f (q 1)) (nm (at (oldplan-nm p) f)) (a (q 2)) (b (if (fx= a 0) (at (oldplan-src p) f) hp)))
+          (case (q 0)
+            ((0) (old-persist m w p (b01 (h-cancelled s w)) hp man))
+            ((1) (old-persist m w p (h-write s w nm 0 b) hp man))
+            ((2) (let* ((r (send-of (h-send s w 71 (rp/ask-chunk nm (q 3)))))
+                        (c (if (fx= (car r) 0) (rp/chunk-reply (cdr r) (q 4) (q 3) (q 5)) nil)))
+                   (cond
+                     ((not (fx= (car r) 0)) (old-persist m w p (car r) hp man))
+                     ((null c) (old-persist m w p -2 hp man))
+                     (t (let* ((cb (rp/chunk-bytes c)) (st (if (or (fx= a 1) (equal cb "")) 0 (h-write s w nm (q 3) cb)))
+                               (h2 (if (fx= a 1) (cat (if (fx= (q 3) 0) "" hp) cb) hp)))
+                          (put-w 10 (len cb)) (put-w 16 (rp/chunk-total c)) (put-w 17 (b01 (rp/chunk-done c)))
+                          (old-persist m w p st h2 man))))))
+            ((3) (old-persist m w p (h-flush s w nm) hp man))
+            ((4) (progn (if (fx= a 1) (h-close s w nm) 0) (old-persist m w p 0 hp man)))
+            ((5) (old-persist m w p (old-readback m s w nm (q 3) a (q 4) (q 5)) hp man))
+            ((6) (old-persist m w p (old-ckpt-attach m (h-attach s w nm (q 4) (q 3) t)) hp man))
+            ((7) (let ((n (len b))) (lend m 6 b)
+                   (old-persist m w p (c-inner (buf m 6) n
+                                        (words (vp m)
+                                          (list (q 3) (q 4) (q 5) (if (fx< n 4) 0 (crc32c-str 0 b 0 (fx- n 4)))) 0))
+                                                   (if (fx= a 2) "" hp) man)))
+            ((8) (old-persist m w p (at b 8) hp man))
+            ((9) (let* ((r (h-seal s w (q 3) nm b)) (ct (text-of r)))
+                   (put-w 10 (len ct))
+                   (old-persist m w p (if (fx= (st-of r) 0) (h-write s w nm 0 ct) (st-of r)) "" man)))
+            ((10) (let ((r (h-size s w nm))) (put-w 10 (match r ((res/Ok n) n) ((res/Err _) 0)))
+                    (old-persist m w p (st-of r) hp man)))
+            ((11) (let* ((r (h-read s w nm 0 (q 4)))
+                         (r2 (if (and (fx= (st-of r) 0) (not (fx= (len (text-of r)) (q 4)))) (res/Err -6) r))
+                         (r3 (if (fx= (st-of r2) 0) (h-unseal s w (q 3) nm (text-of r2)) r2)))
+                    (old-persist m w p (st-of r3) (text-of r3) man)))
+            (else (let ((r (h-manifest s w (oldplan-man p) (oldplan-salts p))))
+                    (old-persist m w p (st-of r) hp (text-of r)))))))))
+
+  ;; Trace t, without the reads that end a failed checkpoint: a damaged header stops the direct readback a read earlier.
+  (def- calls ((t0 str) (ok bool)) -> str
+    (let* ((n (len t0)) (k (if (or ok (fx= n 0)) 0 (line-start t0 (fx- n 2)))))
+      (if (and (not ok) (fx> n 0) (string-eq-at t0 k "read ")) (calls (sub t0 0 k) ok) t0)))
+
+  ;; Start of the line that holds byte i.
+  (def- line-start ((t0 str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (at t0 i) 10)) (fx+ i 1) (line-start t0 (fx- i 1))))
+
+  ;; b, or now and then with one byte changed or added.
+  (def- hurt ((m int) (b str)) -> str !ffi (case (rnd m 24) ((0 1) (poke b (rnd m (len b)) (rnd m 256)))
+                                             ((2) (cat b "x")) (else b)))
+
+  ;; One random checkpoint: inline or streamed segments, a register segment and a new log or not, mapped or read back,
+  ;; plaintext or sealed, with damaged files and failing calls.
+  (def check-ckpt ((m int)) -> i64 !ffi
+    (let* ((sealed (fx= (rnd m 3) 0)) (fmt (if sealed 1 (fx+ 1 (rnd m 2)))) (seg (segment 2 fmt (some-rows m)))
+           (reg (segment 3 1 (one-of m (vec "" "registers")))) (sn "seg-3-0.adms") (rn "seg-3-1.adms")
+           (hasr (fx= (rnd m 2) 0)) (hasl (and (not sealed)
+                                            (fx= (rnd m 2)
+                                              0))) (se
+                                                     (seg-row sn 2 seg)) (re
+                                                                           (seg-row rn 3 reg)) (inline
+                                                                                                 (if (fx= (rnd m 2) 0)
+                                                                                                   (if (fx= (rnd m 15)
+                                                                                                         0) (sub seg 0
+                                                                                                              83) seg)
+                                                                                                   "")) (inr
+                                                                                                          (fx= (rnd m 2)
+                                                                                                            0)) (flush
+                                                                                                                  (fx= (rnd m 2) 0))
+           (mapped (if (or sealed (fx> (rnd m 3) 0)) nil
+                     (one-of m (vec 0 447 448)))) (man
+                                                    (manifest 9
+                                                      (if hasr (list (genesis-row) se re) (list (genesis-row) se))
+                                                      (list 7 8) (if (fx= fmt 2) 1 0)))
+           (salts (list (dh/make-logsalt 7 "salt seven" 41 0)
+                    (dh/make-logsalt 8 "salt eight" 50 0))) (hd "012345678901234567890123456789012345")
+           (w (make-world (put (put (map) sn (hurt m (if sealed (lock-up (cat "2" sn) seg) seg))) rn
+                            (hurt m (if sealed (lock-up (cat "3" rn) reg) reg))) (put (put (map) sn (hurt m seg)) rn
+                                                                                   reg) (map) (rnd m 100000000)
+                (one-of m (vec 0 0 2 6)) sealed nil))
+           (body (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline) (pr/MvInt 1) (pr/MvInt 9) (pr/MvBytes man)
+                              (pr/MvStr (if hasr rn "")) (pr/MvBytes (if (and hasr inr) reg ""))
+                              (pr/MvStr (if hasl "log-9.adml" "")) (pr/MvBytes (if hasl hd "")))))
+           (r (rp/ckpt-reply body)) (p (if (null r) nil (ck/ckpt-plan r flush mapped salts))) (ws (buf m 7)))
+      (fresh m)
+      (wipe ws 96)
+      (words ws (list 0 (fx+ (b01 sealed) (fx+ (fx* 2 (b01 flush))
+                                            (fx+ (if (null mapped) 0 4)
+                                              (fx+ (fx* 8 (b01 hasr))
+                                                (fx+ (fx* 16 (b01 hasl)) (if (fx= fmt 2) 32 0))))))
+                  (len inline) (if (and hasr inr) (len reg) 0)
+                      (len seg) (sg/segentry-crc32c se) (if hasr (len reg) 0) (if hasr (sg/segentry-crc32c re)
+                                                                                0) fmt (or mapped 0)) 0)
+      (if (null p)
+        (error "[FAIL] direct_core checkpoint plan refused")
+        (let* ((d (ck/ckpt-persist (host m w nil) p))
+               (o (old-persist m w (make-oldplan (vec sn rn "log-9.adml") (vec inline (if (and hasr inr) reg "") hd) se
+                                     (if hasr re nil) man salts) 0 "" man)))
+          (same m "checkpoint calls" (calls (trace (side m 0)) (fx= (car o) 0)) (calls (trace (side m 1)) (fx= (car o) 0))
+            (cat "direct " (str (st-of d)) " walker " (str (car o))))
+          (same m "checkpoint" (st-of d) (car o) (trace (side m 0)))
+          (if (fx= (st-of d) 0) (same m "checkpoint manifest" (sum (text-of d)) (sum (cdr o)) "") 0)
+          (stat m 1022 (cond ((and (fx= (st-of d) 0) sealed) 0) ((fx= (st-of d) 0) 1) ((fx= (st-of d) -20) 2) (t 3))))))))

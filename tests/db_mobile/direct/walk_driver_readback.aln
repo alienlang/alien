@@ -1,0 +1,78 @@
+;;; tests/db_mobile/direct/walk_driver_readback.aln -- Random readbacks by the direct core and by the old readback walker.
+
+(module walk_driver_readback
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import direct_ckpt :as ck)
+  (import direct_core_kit :only (buf words wipe small rnd one-of b01 same))
+  (import walk_driver_world :only (World make-world side fresh trace stat))
+  (import walk_driver_calls :only (h-size h-read))
+  (import walk_driver_host :only (host))
+  (import walk_driver_fixtures :only (poke segment some-rows seg-row))
+  (export old-readback check-readback-close check-readback)
+
+  (extern-c c-readback "adm_s_ckpt_rb_walk" ((ws c-ptr) (rc i64) (rq c-ptr) (ft c-ptr) (fn i64) (tl c-ptr) (tn i64)) ->
+    i64)
+  (extern-c c-rows "adm_s_adrs_verify_step" ((mode i64) (p0 c-ptr) (n0 i64) (p1 c-ptr) (n1 i64) (io c-ptr)) -> i64)
+  (extern-c c-hdr "adm_s_validate_adms_hdr" ((h c-ptr) (n i64) (kind i64) (fmt i64) (want i64) (pay c-ptr)) -> i64)
+  (extern-c c-foot "adm_s_validate_adms_v2_footer" ((f c-ptr) (n i64) (nb i64)) -> i64)
+
+  ;; ---- Readback ----
+
+  ;; Run the old readback of file nm over side s: 0 or CORRUPT.
+  (def old-readback ((m int) (s int) (w World) (nm str) (kind i64) (fmt i64) (want i64) (crc i64)) -> i64 !ffi
+    (let ((z (h-size s w nm)) (ws (buf m 5)))
+      (match z
+        ((res/Err _) -6)
+        ((res/Ok n) (progn (wipe ws 64) (words (+ ws 264) (list kind fmt want crc 1 n) 0)
+                      (if (fx= (rb-loop m s w nm ws 1) 0) 0 -6))))))
+
+  ;; Run each request of the readback walker.
+  (def- rb-loop ((m int) (s int) (w World) (nm str) (ws int) (rc i64)) -> i64 !ffi
+    (let* ((rq (+ ws 400)) (hd (+ ws 1024)) (ch (buf m 6)) (ft (+ ws 2048)) (tl (+ ws 8192))
+           (k (c-readback ws rc rq ft 4116 tl 4)) (q (lambda ((i i64)) -> i64 (small (ffi-read-i64 rq (fx* 8 i)))))
+           (at-slot (lambda ((i i64)) -> int (case i ((0) hd) ((1) ch) ((2) ft) (else tl)))))
+      (if (not (fx= k 1))
+        k
+        (rb-loop m s w nm ws
+          (case (q 0)
+            ((0) (rb-read s w nm (q 2) (q 3) (at-slot (q 1))))
+            ((1) (crc32c-str (q 4) (ffi-read-str (+ (at-slot (q 1)) (q 2)) (q 3)) 0 (q 3)))
+            ((2) (c-hdr hd 80 (q 4) (q 5) (q 6) (+ ws 312)))
+            ((3) (c-foot ft (q 3) (q 4)))
+            ((4) (if (fx= (rb-read s w nm (q 3) (fx+ (q 4) (q 5)) ch) 1)
+                   (c-rows (q 2) ch (q 4) (+ ch (q 4)) (q 5) (+ ws (fx* 8 (q 6)))) 0))
+            (else (match (h-read s w nm (q 2) 1) ((res/Ok b) (b01 (equal b ""))) ((res/Err _) 0))))))))
+
+  ;; Read exactly n bytes into p: 1 or 0.
+  (def- rb-read ((s int) (w World) (nm str) (off i64) (n i64) (p int)) -> i64 !ffi
+    (match (h-read s w nm off n)
+      ((res/Ok b) (if (fx= (len b) n) (progn (if (fx= n 0) nil (ffi-write-bytes p n b)) 1) 0))
+      ((res/Err _) 0)))
+
+  ;; Once the file is open, every readback exit must close it exactly once.
+  (def check-readback-close ((m int) (label str) (e sg/SegEntry) (disk str) (grow bool) (expected i64)) -> i64 !ffi
+    (let ((w (make-world (map (sg/segentry-name e) disk) (map) (map) 0 0 nil nil)))
+      (fresh m)
+      (let* ((status (ck/verify-readback (host m w grow) e 1)) (closes (small (ffi-read-i64 (side m 0) 24))))
+        (if (and (fx= status expected) (fx= closes 1))
+          0
+          (error (cat "readback " label ": expected status " (str expected) " and 1 close, got status " (str status)
+                   " and " (str closes) " closes"))))))
+
+  ;; One readback of a random segment whose file may be damaged and whose manifest row may be wrong.
+  (def check-readback ((m int)) -> i64 !ffi
+    (let* ((kind (one-of m (vec 2 2 2 3))) (fmt (if (fx= kind 2) (fx+ 1 (rnd m 2)) 1))
+           (b (segment kind fmt (if (fx= kind 2) (some-rows m) "registers"))) (e0 (seg-row "seg-3-0.adms" kind b))
+           (disk (case (rnd m 5) ((0) (poke b (rnd m (len b)) (rnd m 256))) ((1) (cat b "x")) (else b)))
+           (e (case (rnd m 8) ((0) (sg/make-segentry kind "seg-3-0.adms" (len disk) 77 40 0 0))
+                ((1) (sg/make-segentry (fx- 5 kind) "seg-3-0.adms" (len b) (sg/segentry-crc32c e0) 40 0 0)) (else e0)))
+           (f2 (if (fx= (rnd m 9) 0) (fx- 3 fmt) fmt)) (w (make-world (put (map) "seg-3-0.adms" disk) (map) (map)
+                                                            (rnd m 100000000) (one-of m (vec 0 0 3)) nil nil)))
+      (fresh m)
+      (let* ((d (ck/verify-readback (host m w nil) e f2))
+             (o (old-readback m (side m 1) w "seg-3-0.adms" (sg/segentry-kind e) f2 (sg/segentry-length e)
+                  (sg/segentry-crc32c e))))
+        (same m "readback" d o (cat (trace (side m 0)) "----\n" (trace (side m 1))))
+        (if (fx= d 0) (same m "readback calls" (trace (side m 0)) (trace (side m 1)) "") 0)
+        (stat m 1020 (if (fx= d 0) 0 1))))))

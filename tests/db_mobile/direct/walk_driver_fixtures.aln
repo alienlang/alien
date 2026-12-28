@@ -1,0 +1,112 @@
+;;; tests/db_mobile/direct/walk_driver_fixtures.aln -- Random row segments, the manifests and logs that name them, and the replies that carry them.
+
+(module walk_driver_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import direct_core_kit :only (rnd one-of))
+  (export poke segment some-rows seg-row manifest log-name genesis-row body-bytes spoil end-reply log-head)
+
+  ;; ---- Segments ----
+
+  ;; ADRS v2 payload of tables with the given row counts.
+  (def- rows-payload ((counts (list i64))) -> str
+    (let* ((nt (len counts)) (first (fx+ 38 (fx* 24 nt))))
+      (cat "ADRS" (bytes-u32 2) (bytes-u32 nt) (bytes-u32 38) (bytes-u32 first) (bytes-u32 14) "ADSC" (bytes-u32 1)
+        "schema" (dir-bytes counts 1 first "") (table-bytes counts first (strbuf-new 1024)))))
+
+  ;; Bytes of a table of n rows of two bytes each.
+  (def- table-size ((n i64)) -> i64 (fx+ (fx* 14 n) 4))
+
+  ;; Directory rows.
+  (def- dir-bytes ((cs (list i64)) (tid i64) (pos i64) (acc str)) -> str
+    (if (null cs)
+      acc
+      (let* ((n (car cs)) (offs (fx+ pos (fx* 8 n))) (end (fx+ pos (table-size n))))
+        (dir-bytes (cdr cs) (fx+ tid 2) end (cat acc (bytes-u32 tid) (bytes-u32 0) (bytes-u32 n) (bytes-u32 pos)
+                                              (bytes-u32 offs) (bytes-u32 end))))))
+
+  ;; Keys, offsets, and row data of each table.
+  (def- table-bytes ((cs (list i64)) (pos i64) (sb !strbuf)) -> str
+    (if (null cs)
+      (strbuf-to-str sb)
+      (let* ((n (car cs)) (data (fx+ pos (fx+ (fx* 12 n) 4))))
+        (table-bytes (cdr cs) (fx+ pos (table-size n)) (push-data (push-offs (push-keys sb 0 n) data 0 n) n)))))
+
+  ;; Rising keys, some of them negative.
+  (def- push-keys ((sb !strbuf) (i i64) (n i64))
+        -> !strbuf (if (fx= i n) sb (push-keys (strbuf-push-str! sb (i64-bytes (fx- (fx* 3 i) 6))) (fx+ i 1) n)))
+
+  ;; Little-endian bytes of v.
+  (def- i64-bytes ((v i64)) -> str (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Offsets of rows of two bytes.
+  (def- push-offs ((sb !strbuf) (d i64) (i i64) (n i64))
+        -> !strbuf (if (fx> i n) sb (push-offs (strbuf-push-u32! sb (fx+ d (fx* 2 i))) d (fx+ i 1) n)))
+
+  ;; Row data.
+  (def- push-data ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx= n 0) sb (push-data (strbuf-push-byte! (strbuf-push-byte! sb 7) 9) (fx- n 1))))
+
+  ;; s with one byte at i changed.
+  (def poke ((s str) (i i64) (c i64)) -> str (cat (sub s 0 i) (sub (bytes-u32 c) 0 1) (sub s (fx+ i 1) (len s))))
+
+  ;; A segment of a kind and format around payload p.
+  (def segment ((kind i64) (fmt i64) (p str)) -> str
+    (let ((h (sg/make-segheader kind "0123456789abcdef0123456789abcdef" 1 0 0 40 (len p) 3)))
+      (match (if (fx= fmt 2) (sg/adms-encode-v2 h p) (sg/adms-encode h p)) ((res/Ok s) s)
+        ((res/Err e) (error (sg/seg-err-msg e))))))
+
+  ;; A random row payload: right, or with one byte of its first 200 changed and checksummed that way.
+  (def some-rows ((m int)) -> str !ffi
+    (let ((p (rows-payload (case (rnd m 24) ((0) (list 9000 3)) ((1) (list 20000))
+                             (else (one-of m (vec (list 3 2) (list 5) (list 0 1) nil (list 1 0 4))))))))
+      (if (fx= (rnd m 3) 0) (let ((i (rnd m (if (fx> (len p) 200) 200 (len p)))))
+                              (poke p i (fxand (one-of m (vec 0 1 255 (fx+ (at p i) 1) (fx+ (at p i) 255))) 255))) p)))
+
+  ;; Manifest row of segment bytes b.
+  (def seg-row ((nm str) (kind i64) (b str)) -> sg/SegEntry
+    (sg/make-segentry kind nm (len b) (if (and (fx= kind 2) (fx= (bytes-u32-at b 4) 2)) (bytes-u32-at b (fx- (len b) 4))
+                                        (bytes-u32-at b (fx- (len b) 4))) (if (fx= kind 1) 0 40) 0 0))
+
+  ;; A manifest of generation gen with these segments and logs.
+  (def manifest ((gen i64) (segs (list sg/SegEntry)) (logs (list i64)) (feat i64)) -> str
+    (match (sg/admn-encode (sg/make-manifest-feat gen 2 1 8388608 "0123456789abcdef0123456789abcdef" 1 40 40
+                             (last-of logs) nil segs (log-rows logs nil) feat))
+      ((res/Ok s) s) ((res/Err e) (error (cat "manifest: " (sg/seg-err-msg e))))))
+
+  ;; Last of xs.
+  (def- last-of ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; Manifest rows of logs.
+  (def- log-rows ((qs (list i64)) (acc (list sg/LogEntry))) -> (list sg/LogEntry)
+    (if (null qs) (reverse acc) (log-rows (cdr qs) (cons (sg/make-logentry (car qs) (log-name (car qs)) "saltsalt" 41 0)
+                                                     acc))))
+
+  ;; File name of log q.
+  (def log-name ((q i64)) -> str (cat "log-" (str q) ".adml"))
+
+  ;; Row of the first segment.
+  (def genesis-row () -> sg/SegEntry (sg/make-segentry 1 "genesis.adms" 100 5 0 0 0))
+
+  ;; Encoded body of v.
+  (def body-bytes ((v pr/Mv)) -> str
+    (match (pr/admr-encode 0 v) ((res/Ok s) (sub s 16 (fx- (len s) 4)))
+      ((res/Err e) (error (cat "body: " (pr/proto-err-msg e))))))
+
+  ;; xs with one value replaced now and then by one that a sound engine would not send.
+  (def spoil ((m int) (xs (vec pr/Mv)) (odds i64)) -> pr/Mv !ffi
+    (pr/MvList (if (fx= (rnd m odds) 0) (put xs (rnd m (len xs))
+                                          (one-of m (vec (pr/MvNull) (pr/MvInt 0) (pr/MvInt 2) (pr/MvStr "seg-3-0.adms")
+                                                      (pr/MvStr "") (pr/MvStr "log-12.adml") (pr/MvBytes "")
+                                                      (pr/MvBytes "short") (pr/MvBool t) (pr/MvBool nil)))) xs)))
+
+  ;; Open-end reply that starts log 9.
+  (def end-reply ((m int) (man str) (writable bool) (fence bool)) -> pr/Mv !ffi
+    (spoil m (vec (pr/MvBool writable) (pr/MvBool (fx= (rnd m 12) 0)) (pr/MvInt (rnd m 2)) (pr/MvBytes man)
+               (pr/MvStr "log-9.adml") (pr/MvBytes (one-of m (vec "short" (log-head)))) (pr/MvNull) (pr/MvBool fence))
+      4))
+
+  ;; Header of log 9.
+  (def log-head () -> str (match (lg/adml-header-encode 9 "saltsalt" 51) ((res/Ok s) s) ((res/Err e) (error e)))))

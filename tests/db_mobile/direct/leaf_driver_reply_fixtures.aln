@@ -1,0 +1,53 @@
+;;; tests/db_mobile/direct/leaf_driver_reply_fixtures.aln -- Encoded reply bodies, their random mutants, and the names and slots in them.
+
+(module leaf_driver_reply_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_core_kit :only (out small rnd one-of))
+  (export body-bytes mutant span name slot)
+
+  ;; ---- Replies ----
+
+  ;; Encoded body of v.
+  (def body-bytes ((v pr/Mv)) -> str
+    (match (pr/admr-encode 0 v) ((res/Ok s) (sub s 16 (fx- (len s) 4)))
+      ((res/Err e) (error (cat "body: " (pr/proto-err-msg e))))))
+
+  ;; A random value of any kind.
+  (def- any-mv ((m int)) -> pr/Mv !ffi
+    (case (rnd m 9)
+      ((0) (pr/MvNull)) ((1) (pr/MvBool t)) ((2)
+                                             (pr/MvBool nil)) ((3) (pr/MvInt (fx- (rnd m 5) 2))) ((4) (pr/MvInt 65536))
+      ((5) (pr/MvStr (one-of m (vec "" "log-7.adml" "seg-3-0.adms" "x")))) ((6)
+                                                                            (pr/MvBytes (one-of m (vec "" "abc")))) ((7)
+                                                                                                                     (pr/MvList (vec))) (else (pr/MvList (vec (pr/MvInt 1))))))
+
+  ;; xs without its last value.
+  (def- butlast ((xs (vec pr/Mv)) (i i64) (o (!vec pr/Mv)))
+        -> (vec pr/Mv) (if (fx>= i (len o)) o (butlast xs (fx+ i 1) (put o i (at xs i)))))
+
+  ;; A reply list that is right, or has one value replaced, dropped, or added.
+  (def mutant ((m int) (xs (vec pr/Mv))) -> pr/Mv !ffi
+    (let ((n (len xs)))
+      (case (rnd m 6)
+        ((0) (pr/MvList (put xs (rnd m n) (any-mv m))))
+        ((1) (pr/MvList (butlast xs 0 (vec-make (fx- n 1) (pr/MvNull)))))
+        ((2) (pr/MvList (put (butlast xs 0 (vec-make n (pr/MvNull))) (fx- n 1) (any-mv m))))
+        (else (pr/MvList xs)))))
+
+  ;; Text of an output span {offset, length} at word i, or "".
+  (def span ((m int) (b str) (i i64)) -> str !ffi (let ((o (small (out m i))) (n (small (out m (fx+ i 1)))))
+                                                     (sub b o (fx+ o n))))
+
+  ;; A file name: valid, near miss, or long.
+  (def name ((m int)) -> str !ffi
+    (one-of m (vec "log-7.adml" "log-12.adml" "seg-3-0.adms" "seg-12-4.adms" "genesis.adms" "manifest.0" "manifest.2"
+                "log-07.adml" "log-.adml" "log-0.adml" "seg-0-1.adms" "x" ""
+                   "log-1152921504606846975.adml" "log-1152921504606846976.adml" "seg-1-01.adms" "log-7.adms" "0123456789012345678901234567890123456789012345678901234567890123"
+                   "012345678901234567890123456789012345678901234567890123456789012")))
+
+  ;; A manifest slot of the right size, or a short one.
+  (def slot ((m int)) -> str !ffi (if (fx= (rnd m 9) 0) "short" (strbuf-to-str (fill-64k (strbuf-new 65536) 8192))))
+
+  ;; Append n zero words.
+  (def- fill-64k ((sb !strbuf) (n i64)) -> !strbuf (if (fx= n 0) sb (fill-64k (strbuf-push-u64! sb 0) (fx- n 1)))))

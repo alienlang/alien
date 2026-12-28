@@ -1,0 +1,74 @@
+;;; tests/db_mobile/direct/walk_driver_open_files.aln -- Files, suspect logs, and name lists of a random open.
+
+(module walk_driver_open_files
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import direct_core_kit :only (rnd one-of))
+  (import walk_driver_world :only (pad))
+  (import walk_driver_calls :only (lock-up))
+  (import walk_driver_fixtures :only (poke segment log-name log-head))
+  (import walk_driver_old_loader :only (seq-of))
+  (export filler some-files mv-names seg-names list-segs log-range)
+
+  ;; n bytes of text.
+  (def filler ((n i64)) -> str (sub (strbuf-to-str (pad (strbuf-new (fx+ n 8)) (fx+ 1 (fx/ n 8)))) 0 n))
+
+  ;; Text of a plaintext suspect log: mostly a header. Large case k is a log too large to send whole, with a header that is
+  ;; good, wrong, or missing and maybe a frame, or one of two logs that just fit or don't fit one message together.
+  (def- suspect-text ((m int) (k i64)) -> str !ffi
+    (let* ((h (log-head)) (big (if (and (fx>= k 0) (fx< k 4)) (filler 16776200) "")))
+      (case k
+        ((0) (cat h big)) ((1) big) ((2) (let ((h2 (sub (poke h 4 2) 0 32)))
+                                           (cat h2 (bytes-u32 (crc32c-str 0 h2 0 32))
+                                             big))) ((3)
+                                                     (cat (poke h 33 9)
+                                                       big)) ((4)
+                                                              (cat h (filler 16776300)
+                                                                (match
+                                                                  (lg/adml-frame-encode "saltsalt" 1 60 "acknowledged")
+                                                                  ((res/Ok f) f) ((res/Err _) ""))))
+        ((5) (filler 16777217)) ((6) (filler 8387936)) ((7)
+                                                        (filler 8387937)) ((8)
+                                                                           (filler 16776192)) ((9)
+                                                                                               (filler 16776193)) (else
+                                                                                                                    (filler (if (fx= (rnd m 40) 0) 35 36))))))
+
+  ;; Files of names: a segment or log of mixed size, sealed when the database is. The active log of a quiet one is empty.
+  (def some-files ((m int) (names (list str)) (sealed bool) (quiet bool) (four i64) (big i64) (acc (map str str)))
+        -> (map str str) !ffi
+    (if (null names)
+      acc
+      (let* ((nm (car names))
+             (log (string-eq-at nm 0 "log-"))
+             (n
+               (cond
+                 ((and quiet (equal nm "log-8.adml")) 36)
+                 ((and log (fx>= big 10)) (fx+ 16777206 big))
+                 (t
+                  (one-of m (vec 0 36 36 36 100 4096 4097 20000
+                              1048576 1048577 2500000)))))
+             (kind (cond ((equal nm "genesis.adms") 1) ((equal nm "seg-4-0.adms") four) (t 2)))
+             (b (cond
+                  ((and log (fx> (seq-of nm) 8) (or sealed (fx>= big 0) (fx= (rnd m 3) 0))) (suspect-text m big))
+                  ((and sealed (not log)) (segment 2 1 (filler (if (fx< n 24) 24 n))))
+                  (t (filler n))))
+             (x (if sealed (lock-up (if log (if (fx> (seq-of nm) 8) "sus" "log") (cat (str kind) nm)) b) b)))
+        (some-files m (cdr names) sealed quiet four big (if (fx= (rnd m 150) 0) acc (put acc nm x))))))
+
+  ;; Names as a reply list.
+  (def mv-names ((xs (list str))) -> pr/Mv (pr/MvList (name-loop xs 0 (vec-make (len xs) (pr/MvNull)))))
+
+  ;; Fill a list of names.
+  (def- name-loop ((xs (list str)) (i i64) (o (!vec pr/Mv)))
+        -> (vec pr/Mv) (if (null xs) o (name-loop (cdr xs) (fx+ i 1) (put o i (pr/MvStr (car xs))))))
+
+  ;; Names of n row segments, all of them listed with the one kind that can be mapped.
+  (def seg-names ((n i64)) -> (list str) (if (fx= n 0) nil (cons (cat "seg-3-" (str n) ".adms") (seg-names (fx- n 1)))))
+
+  ;; List them in a manifest choice.
+  (def list-segs ((n i64) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (fx= n 0) acc (list-segs (fx- n 1) (put acc (cat "seg-3-" (str n) ".adms") (cons 2 0)))))
+
+  ;; Names of logs a to b.
+  (def log-range ((a i64) (b i64)) -> (list str) (if (fx> a b) nil (cons (log-name a) (log-range (fx+ a 1) b)))))

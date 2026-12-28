@@ -1,0 +1,146 @@
+;;; tests/db_mobile/direct/unit_driver_open_files.aln -- What an open maps, loads, proves, and keeps.
+
+(module unit_driver_open_files
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_ckpt :as ck)
+  (import direct_open :as op)
+  (import unit_driver_support :only (want make-sim zeros tag mapped-as SENT-WHOLE host st-of))
+  (import unit_driver_fixtures :only (seg-bytes man-bytes ckpt-body-of disk rotate-replies header end-reply found))
+  (import unit_driver_open_ends :only (open-it))
+  (import unit_driver_row_tables :only (rows-seg))
+  (import unit_driver_readback :only (readback-st))
+  (export mapping-ok load-st edge-open-ok hostile-reads-ok)
+
+  ;; Fill out with the names 1 to n between pre and end.
+  (def- numbered ((n i64) (pre str) (end str) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx= n 0) out (numbered (fx- n 1) pre end (put out (fx- n 1) (pr/MvStr (cat pre (str n) end))))))
+
+  ;; Names 1 to n between pre and end, as reply values.
+  (def- series ((n i64) (pre str) (end str)) -> (vec pr/Mv) (numbered n pre end (vec-make n (pr/MvNull))))
+
+  ;; File b under every name of xs.
+  (def- files-of ((xs (vec pr/Mv)) (i i64) (b str) (m (map str str))) -> (map str str)
+    (if (fx= i (len xs)) m
+      (files-of xs (fx+ i 1) b (match (at xs i) ((pr/MvStr s) (put m s b)) (_ m)))))
+
+  ;; Row segments under every name of xs, all of n bytes.
+  (def- segs-of ((xs (vec pr/Mv)) (i i64) (n i64) (m (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (fx= i (len xs)) m
+      (segs-of xs (fx+ i 1) n (match (at xs i) ((pr/MvStr s) (put m s (cons 2 n))) (_ m)))))
+
+  ;; Open the database with these row segments and files, whose engine answers dir and then finds no more suspects.
+  (def- open-dir ((dir pr/Mv) (segs (map str (pair i64 i64))) (files (map str str)) (sealed bool) (bad str) (st i64))
+        -> (res/Result op/Opened i64)
+    (let* ((sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 segs 1 41))
+           (done (found (vec) (vec) (vec))) (r (put (put (put (rotate-replies) 4 dir) 401 done) 432 done)))
+      (op/open-run (host (make-sim files r bad st nil sealed))
+        (op/make-openplan sel (list (dh/make-logsalt 8 "salt of the log number 8" 41 0)) 0 t t t t t nil) nil)))
+
+  ;; How an open passes on its only file nm, listed with a kind under these manifest features: mapped-as or SENT-WHOLE.
+  (def- open-route ((nm str) (kind i64) (feat i64) (mmap bool)) -> i64
+    (let* ((b (seg-bytes 2)) (dir (found (vec) (vec (pr/MvStr nm)) (vec)))
+           (sel (rp/make-selectreply 0 9 2 1 8388608 1 40 40 8 (map nm (cons kind (len b))) 1 41)))
+      (st-of (op/open-run (host (make-sim (map nm b) (put (map) 4 dir) "route" 0 nil nil))
+               (op/make-openplan sel nil feat t t t t mmap nil) nil))))
+
+  ;; How a checkpoint under these manifest features maps its row segment.
+  (def- ckpt-route ((feat i64)) -> i64
+    (let* ((man (match (sg/admn-decode (man-bytes))
+                  ((res/Ok m) (match (sg/admn-encode (sg/manifest-with-feat-flags m feat)) ((res/Ok b) b)
+                                ((res/Err e) (error (sg/seg-err-msg e)))))
+                  ((res/Err e) (error (sg/seg-err-msg e)))))
+           (r (rp/ckpt-reply (ckpt-body-of man "seg-3-0.adms" (seg-bytes 2) "" "")))
+           (p (if (null r) nil (ck/ckpt-plan r t 0 nil))))
+      (if (null p) 99 (st-of (ck/ckpt-persist (host (make-sim (disk nil) (map) "route" 0 nil nil)) p)))))
+
+  ;; Which files are mapped, and as what.
+  (def mapping-ok () -> bool
+    (let ((seg "seg-3-0.adms") (sent (SENT-WHOLE)))
+      (and (want "with mapping off every segment is sent"
+             (equal (list (open-route seg 2 0 nil) (open-route seg 2 1 nil) (open-route seg 4 0 nil))
+               (list sent sent sent)))
+           (want "with mapping on row and search segments are mapped"
+             (and (fx= (open-route seg 2 0 t) (mapped-as 2 nil)) (fx= (open-route seg 4 0 t) (mapped-as 4 nil))))
+           (want "with mapping on every other file is still sent"
+             (equal (list (open-route seg 3 0 t) (open-route seg 5 0 t) (open-route seg 6 0 t)
+                      (open-route "genesis.adms" 1 0 t) (open-route "log-8.adml" 0 0 t))
+               (list sent sent sent sent sent)))
+           (want "only a row segment of format 2 is attached with the format flag, 256"
+             (and (fx= (open-route seg 2 1 t) (mapped-as 258 nil)) (fx= (open-route seg 4 1 t) (mapped-as 4 nil))))
+           (want "a checkpoint attaches its row segment with the same flag"
+             (and (fx= (ckpt-route 0) (mapped-as 2 t)) (fx= (ckpt-route 1) (mapped-as 258 t)))))))
+
+  ;; Status of loading file nm of bytes b, listed as a row segment of n bytes unless n is 0.
+  (def load-st ((nm str) (b str) (n i64) (sealed bool) (bad str) (st i64)) -> i64
+    (let ((xs (vec (pr/MvStr nm))))
+      (st-of (open-dir (found (vec) xs (vec)) (if (fx= n 0) (map) (segs-of xs 0 n (map)))
+               (put (map) nm (if sealed (tag b) b)) sealed bad st))))
+
+  ;; Status of an open with n suspects, all of bytes b.
+  (def- suspect-st ((n i64) (b str) (sealed bool) (bad str) (st i64)) -> i64
+    (let ((xs (series n "log-" ".adml")))
+      (st-of (open-dir (found (vec) (vec) xs) (map) (files-of xs 0 (if sealed (tag b) b) (map)) sealed bad st))))
+
+  ;; Status of an open that maps n segments of k bytes and can send no file.
+  (def- mapped-st ((n i64) (k i64)) -> i64
+    (let ((xs (series n "seg-1-" ".adms"))) (st-of (open-dir (found (vec) xs (vec)) (segs-of xs 0 k (map)) (map) nil
+                                                     "small" -7))))
+
+  ;; What an open loads, proves, and keeps.
+  (def edge-open-ok () -> bool
+    (let* ((v1 (seg-bytes 2)) (v2 (rows-seg 2 (sub v1 80 (fx- (len v1) 4)))) (h (header)) (log 16777216) (slog 28311552)
+           (l7 (pr/MvStr "log-7.adml")) (sealed-max (cat h (zeros (fx- slog (len (tag h))))))
+           (kept (open-dir (found (vec l7 l7 (pr/MvStr "")) (vec) (vec)) (map) (map) nil "delete" -16)))
+      (and (want "448 files are mapped, whatever their size"
+             (and (fx= (mapped-st 448 84) 0) (fx= (mapped-st 1 (sg/ADMS-MAX-FILE-BYTES)) 0)))
+           (want "one more is sent, as is one of a wrong size"
+             (and (fx= (mapped-st 449 84) -7) (fx= (mapped-st 1 83) -7)
+               (fx= (mapped-st 1 (fx+ (sg/ADMS-MAX-FILE-BYTES) 1)) -7)))
+           (want "a sealed segment must be listed and of format 1"
+             (and (fx= (load-st "seg-3-0.adms" v1 150 t "" 0) 0) (fx= (load-st "seg-3-0.adms" v1 0 t "" 0) -6)
+               (fx= (load-st "seg-3-0.adms" v2 150 t "" 0) -6)))
+           (want "a sealed log of at most 27 MiB"
+             (and (fx= (load-st "log-8.adml" sealed-max 0 t "padded seal" 0) 0)
+               (fx= (load-st "log-8.adml" h 0 t "long" (fx+ slog 1)) -6)))
+           (want "of at most 16 MiB of text"
+             (and (fx= (load-st "log-8.adml" (zeros log) 0 t "" 0) 0)
+               (fx= (load-st "log-8.adml" (zeros (fx+ log 1)) 0 t "" 0) -6)))
+           (want "a log that is too long or ends early is corrupt"
+             (and (fx= (load-st "log-8.adml" h 0 nil "long" (fx+ log 1)) -6)
+               (fx= (load-st "log-8.adml" h 0 nil "long" 2000000) -6)))
+           (want "one message proves at most 32 suspects"
+             (and (fx= (suspect-st 1 h nil "" 0) 0) (fx= (suspect-st 33 h nil "" 0) 0)))
+           (want "a suspect is as long as a log may be"
+             (and (fx= (suspect-st 1 (cat h (zeros (fx- log (len h)))) nil "" 0) 0) (fx= (suspect-st 1 h nil "long" (fx+ log 1)) -6)
+               (fx= (suspect-st 1 sealed-max t "padded seal" 0) 0) (fx= (suspect-st 1 h t "long" (fx+ slog 1)) -6)))
+           (want "a sealed suspect opens to its header alone" (fx= (suspect-st 1 (cat h "+") t "" 0) -6))
+           (want "a suspect without a name is a bad reply"
+             (fx= (st-of (open-dir (found (vec) (vec) (vec (pr/MvInt 1))) (map) (map) nil "" 0)) -2))
+           (want "an open that starts no log names no slot"
+             (fx= (st-of (open-it (end-reply (pr/MvBytes "") "") t t "" 0)) -2))
+           (want "log 1 is a log"
+             (match (open-it (end-reply (pr/MvBytes (man-bytes)) "log-1.adml") t t "" 0)
+               ((res/Ok o) (fx= (op/opened-active o) 1)) (_ nil)))
+           (want "an obsolete name counts once"
+             (match kept ((res/Ok o) (equal (op/opened-kept o) (list "log-7.adml" "log-8.adml"))) (_ nil))))))
+
+  ;; Reject nonexact reads before the engine or seal adapter receives any bytes.
+  (def hostile-reads-ok () -> bool
+    (let* ((nm "log-8.adml") (b (header)) (n (len b)) (big (fx+ (rp/PIECE-BYTES) 1)))
+      (and
+        (want "a short suspect is not proof of an empty log" (fx= (suspect-st 1 b nil "long" (fx+ n 1)) -6))
+        (want "an oversized suspect read is corrupt" (fx= (suspect-st 1 b t "more" 0) -6))
+        (want "plaintext whole-file short reads fail" (fx= (load-st nm b 0 nil "long" (fx+ n 1)) -6))
+        (want "plaintext chunk reads must be exact" (fx= (load-st nm b 0 nil "long" big) -6))
+        (want "sealed reads must be exact" (and (fx= (load-st nm b 0 t "long" (fx+ n 8)) -6)
+                                              (fx= (load-st nm b 0 t "more" 0) -6)))
+        (want "plaintext oversized reads fail" (fx= (load-st nm b 0 nil "overread" 0) -6))
+        (want "plaintext oversized chunk reads fail" (fx= (load-st nm (zeros big) 0 nil "overread" 0) -6))
+        (want "a negative file size is corrupt" (and (fx= (load-st nm b 0 t "long" -1) -6)
+                                                    (fx= (load-st nm b 0 nil "long" -1) -6)
+                                                    (fx= (suspect-st 1 b nil "long" -1) -6)))
+        (want "one byte appended after stat is caught by the EOF probe" (fx= (readback-st 3 1 (seg-bytes 3) "" "grow") -6))))))

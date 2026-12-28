@@ -1,0 +1,66 @@
+;;; tests/db_mobile/direct/leaf_driver_requests.aln -- Every request against the frame that the old leaves write for it.
+
+(module leaf_driver_requests
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_reply :as rp)
+  (import direct_core_kit :only (buf vp lend words wipe rnd one-of b01 same times))
+  (export check-requests)
+
+  (extern-c c-small "adm_s_admq_enc_small" ((d c-ptr) (n i64) (op i64) (kind i64) (a0 i64) (a1 i64)) -> i64)
+  (extern-c c-encop "adm_s_admq_enc_op" ((d c-ptr) (n i64) (mode i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-blob "adm_s_admq_blob_frame" ((d c-ptr) (n i64) (mode i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-dir "adm_s_admq_enc_inspect_dir" ((d c-ptr) (n i64) (f c-ptr) (fnn i64) (cnt i64) (dir i64)) -> i64)
+  (extern-c c-susp "adm_s_admq_enc_inspect_susp" ((d c-ptr) (n i64) (v c-ptr) (s c-ptr) (sn i64)) -> i64)
+
+  ;; ---- Requests ----
+
+  ;; Encoded request without its checksum.
+  (def- request ((o i64) (v pr/Mv)) -> str
+    (match (pr/admq-encode o v) ((res/Ok s) (sub s 0 (fx- (len s) 4)))
+      ((res/Err e) (error (cat "request: " (pr/proto-err-msg e))))))
+
+  ;; Frame of n bytes that a leaf wrote into buffer 1.
+  (def- frame ((m int) (n i64)) -> str !ffi (if (fx< n 0) "none" (ffi-read-str (buf m 1) n)))
+
+  ;; Every request against the frame the leaves write for it.
+  (def check-requests ((m int)) -> i64 !ffi
+    (let* ((a (rnd m 100000)) (c (rnd m 100000)) (bo (fx= (rnd m 2) 0))
+           (nm (one-of m (vec "log-7.adml" "seg-3-0.adms"))) (np (len nm)) (d (buf m 1)) (nonce "8bytes!!")
+           (data (one-of m (vec "" "file bytes")))
+           (sm (lambda ((o i64) (k i64) (x i64) (z i64)) -> str (frame m (c-small d 64 o k x z))))
+           (eo (lambda ((o i64) (mode i64) (xs (list int)) (s str)) -> str
+                 (frame m (c-encop d 256 (fx+ (fx* o 65536) mode) (words (vp m) xs 0) (lend m 2 s) (len s)))))
+           (bl (lambda ((mode i64) (xs (list int)) (at-slot i64)) -> str
+                 (let ((n (c-blob d 4096 mode (words (vp m) xs 0) (lend m 2 nm) np)))
+                   (if (equal data "") nil (ffi-write-bytes (+ d (ffi-read-i64 (vp m) (fx* 8 at-slot))) (len data)
+                                             data)) (frame m n)))))
+      (same m "ask-gen" (request 68 (rp/ask-gen a)) (sm 68 1 a 0) "")
+      (same m "ask-reclaimed" (request 70 (rp/ask-reclaimed a bo)) (sm 70 3 a (b01 bo)) "")
+      (same m "ask-load-done" (request 5 (rp/ask-load-done)) (sm 5 6 0 0) "")
+      (same m "ask-begin" (request 3 (rp/ask-begin a bo (not bo) 2 c 9 0 0))
+        (eo 3 0 (list a (b01 bo) (b01 (not bo)) 2 c 0 9 0 0 0) "") "")
+      (same m "ask-begin override" (request 3 (rp/ask-begin a bo bo 1 c 9 2 1))
+        (eo 3 0 (list a (b01 bo) (b01 bo) 1 c 0 9 2 1 1) "") "")
+      (same m "ask-open-end" (request 6 (rp/ask-open-end a nonce)) (eo 6 1 (list a 0 0) nonce) "")
+      (same m "ask-open-end-deferred" (request 6 (rp/ask-open-end-deferred a)) (eo 6 1 (list a 1 0) "") "")
+      (same m "ask-open-end-late" (request 6 (rp/ask-open-end-late a nonce c)) (eo 6 1 (list a 2 c) nonce) "")
+      (same m "ask-rotate" (request 70 (rp/ask-rotate a nonce)) (eo 70 2 (list a) nonce) "")
+      (same m "ask-checkpoint" (request 70 (rp/ask-checkpoint a c)) (eo 70 3 (list 0 a c 0) nonce) "")
+      (same m "ask-checkpoint-cut" (request 70 (rp/ask-checkpoint-cut a c 12 nonce)) (eo 70 3 (list 1 a c 12) nonce) "")
+      (same m "ask-chunk" (request 71 (rp/ask-chunk nm a)) (eo 71 4 (list a 1048576) nm) "")
+      (same m "ask-load" (request 5 (rp/ask-load bo nm data bo)) (bl 2 (list (b01 bo) (len data) (b01 bo) 0) 3) "")
+      (same m "ask-load-chunk" (request 9 (rp/ask-load-chunk nm a c data)) (bl 1 (list a c (len data) 0) 3) "")
+      (let ((k (one-of m (vec 0 1 2 70))))
+        (same m "ask-inspect" (request 4 (rp/ask-inspect (replicate k nm)))
+          (progn (times k (lambda ((j i64)) -> i64 (progn (wipe (+ (buf m 2) (fx* 64 (fx- j 1))) 8)
+                                                     (ffi-write-bytes (+ (buf m 2) (fx* 64 (fx- j 1))) np nm) 0)))
+            (frame m (c-dir d 65536 (buf m 2) (fx* 64 k) k k))) ""))
+      (let* ((s (lend m 2 data)) (p0 (c-susp d 4096 (words (vp m) (list 0 0 2) 0) 0 0))
+             (p1 (c-susp d 4096 (words (vp m) (list 1 p0 a) 0) s (len data)))
+             (p2 (c-susp d 4096 (words (vp m) (list 1 p1 c) 0) s
+                   (len data))) (p3 (c-susp d 4096 (words (vp m) (list 2 p2 70) 0) 0 0)))
+        (same m "ask-suspects" (request 4 (rp/ask-suspects (list (cons a data) (cons c data)) 70)) (frame m p3) ""))))
+
+  ;; n copies of s.
+  (def- replicate ((n i64) (s str)) -> (list str) (if (fx= n 0) nil (cons s (replicate (fx- n 1) s)))))

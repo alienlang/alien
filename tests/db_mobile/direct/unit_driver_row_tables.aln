@@ -1,0 +1,76 @@
+;;; tests/db_mobile/direct/unit_driver_row_tables.aln -- Row segments built from tables with chosen gaps, steps, and sizes.
+
+(module unit_driver_row_tables
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import unit_driver_support :only (zeros))
+  (export Tab tab-with-gap tab-with-gap2 tab-with-step tab-with-second tab-with-data tab rows-of rows-seg refoot
+    empty-tabs)
+
+  ;; ---- Edges of a readback ----
+
+  ;; A table: its id, row count, unused bytes before its keys and before its offsets, the step from key to key, the second
+  ;; row's offset, and the bytes of row data.
+  (struct Tab (id i64) (rows i64) (gap i64) (gap2 i64) (step i64) (second i64) (data i64))
+
+  ;; A sound table of n rows, two bytes each.
+  (def tab ((id i64) (n i64)) -> Tab (make-tab id n 0 0 1 2 (fx* 2 n)))
+
+  ;; Offset of the keys of a table at pos.
+  (def- keys-at ((x Tab) (pos i64)) -> i64 (fx+ pos (tab-gap x)))
+
+  ;; Offset of its row offsets.
+  (def- offs-at ((x Tab) (pos i64)) -> i64 (fx+ (keys-at x pos) (fx+ (fx* 8 (tab-rows x)) (tab-gap2 x))))
+
+  ;; Offset of its end.
+  (def- tab-end ((x Tab) (pos i64)) -> i64 (fx+ (offs-at x pos) (fx+ (fx* 4 (fx+ (tab-rows x) 1)) (tab-data x))))
+
+  ;; Append n rising keys.
+  (def- push-keys ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
+    (if (fx= i n) sb (push-keys (strbuf-push-u64! sb (fx* step i)) (fx+ i 1) n step)))
+
+  ;; Append the n + 1 offsets of rows that start at d.
+  (def- push-offs ((sb !strbuf) (i i64) (d i64) (x Tab)) -> !strbuf
+    (if (fx= i (tab-rows x))
+      (strbuf-push-u32! sb (fx+ d (tab-data x)))
+      (push-offs (strbuf-push-u32! sb (fx+ d (if (fx= i 1) (tab-second x) (fx* 2 i)))) (fx+ i 1) d x)))
+
+  ;; Append the directory rows of xs, the first of which starts at pos.
+  (def- push-dir ((sb !strbuf) (xs (list Tab)) (pos i64)) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((x (car xs)) ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u64! sb (tab-id x)) (tab-rows x)))
+             ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 (keys-at x pos)) (offs-at x pos))))
+        (push-dir (strbuf-push-u32! s2 (tab-end x pos)) (cdr xs) (tab-end x pos)))))
+
+  ;; Append the tables xs.
+  (def- push-tabs ((sb !strbuf) (xs (list Tab)) (pos i64)) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((x (car xs)) ((s1 !strbuf) (push-keys (strbuf-push-str! sb (zeros (tab-gap x))) 0 (tab-rows x) (tab-step x)))
+             (d (fx- (tab-end x pos) (tab-data x))) ((s2 !strbuf) (push-offs (strbuf-push-str! s1 (zeros (tab-gap2 x)))
+                                                                    0 d x)))
+        (push-tabs (strbuf-push-str! s2 (zeros (tab-data x))) (cdr xs) (tab-end x pos)))))
+
+  ;; ADRS v2 payload of tables xs, with unused bytes before its directory and after it.
+  (def rows-of ((gap i64) (gap2 i64) (xs (list Tab))) -> str
+    (let* ((dir (fx+ 38 gap)) (rows (fx+ dir (fx+ gap2 (fx* 24 (len xs)))))
+           (h (cat "ADRS" (bytes-u32 2) (bytes-u32 (len xs)) (bytes-u32 dir) (bytes-u32 rows) (bytes-u32 14) "ADSC"
+                (bytes-u32 1) "schema" (zeros gap)))
+           ((sb !strbuf) (push-dir (strbuf-push-str! (strbuf-new 1024) h) xs rows)))
+      (strbuf-to-str (push-tabs (strbuf-push-str! sb (zeros gap2)) xs rows))))
+
+  ;; Row segment of format fmt around payload p.
+  (def rows-seg ((fmt i64) (p str)) -> str
+    (let ((h (sg/make-segheader 2 "0123456789abcdef0123456789abcdef" 1 0 0 40 (len p) 3)))
+      (match (if (fx= fmt 2) (sg/adms-encode-v2 h p) (sg/adms-encode h p)) ((res/Ok b) b)
+        ((res/Err e) (error (sg/seg-err-msg e))))))
+
+  ;; v2 segment b with word v at offset i of its footer, which starts at ft, and the checksum that belongs to it.
+  (def refoot ((b str) (ft i64) (i i64) (v i64)) -> str
+    (let* ((n (len b)) (f (cat (sub b ft (fx+ ft i)) (bytes-u32 v) (sub b (fx+ ft (fx+ i 4)) (fx- n 4)))))
+      (cat (sub b 0 ft) f (bytes-u32 (crc32c-str (crc32c-str 0 b 0 80) f 0 (len f))))))
+
+  ;; n empty tables, the last one with id n.
+  (def empty-tabs ((n i64) (acc (list Tab))) -> (list Tab)
+    (if (fx= n 0) acc (empty-tabs (fx- n 1) (cons (tab n 0) acc)))))

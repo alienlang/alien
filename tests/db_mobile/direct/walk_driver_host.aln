@@ -1,0 +1,60 @@
+;;; tests/db_mobile/direct/walk_driver_host.aln -- The host of the direct core over the simulated calls, and its results in the old form.
+
+(module walk_driver_host
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import direct_state :as ds)
+  (import direct_host :as dh)
+  (import walk_driver_world :only (World world-sealed side))
+  (import walk_driver_calls :only (h-send h-random h-size h-read h-small h-write h-flush h-close h-slot h-prepare
+    h-cancelled h-delete h-attach h-seal h-unseal h-loghead h-openlog h-suspect h-manifest))
+  (export host st-of text-of send-of)
+
+  ;; The host of the direct core, on side 0. With grow, a byte appears after the readback file is statted.
+  (def host ((m int) (w World) (grow bool)) -> (dh/CoreIo !ffi) !ffi
+    (let ((s (side m 0)))
+      (dh/make-coreio (lambda ((o i64) (b pr/Mv)) -> dh/Reply (h-send s w o b))
+        (lambda ((n i64)) -> (res/Result str i64) (h-random s w n))
+        (lambda ((nm str)) -> (res/Result i64 i64) (h-size s w nm))
+        (lambda ((nm str) (o i64) (n i64)) -> (res/Result str i64) (h-read s w nm o n)) (lambda ((nm str) (x i64))
+                                                                                              -> dh/Small
+                                                                                          (h-small s w nm x)) (lambda
+                                                                                                                ((nm str) (o i64) (b str)) -> i64 (h-write s w nm o b))
+        (lambda ((nm str)) -> i64 (h-flush s w nm)) (lambda ((nm str))
+                                                          -> i64 (h-close s w nm)) (lambda ((nm str))
+                                                                                         -> (res/Result i64 i64)
+                                                                                     (h-delete s w nm)) (lambda ()
+                                                                                                              -> i64
+                                                                                                          (h-prepare s
+                                                                                                            w))
+        (lambda ((n i64) (b str)) -> i64 (h-slot s w n b)) (lambda ((nm str) (n i64) (k i64) (c bool))
+                                                                 -> (res/Result bool i64)
+                                                             (h-attach s w nm n k c)) (lambda ()
+                                                                                            -> bool (h-cancelled s w))
+        (lambda ((nm str)) -> (? (dh/Readback !ffi))
+          (match (h-size s w nm)
+            ((res/Err _) nil)
+            ((res/Ok n) (dh/make-readback n
+                          (lambda ((off i64) (k i64)) -> (res/Result str i64)
+                            (if (and grow (fx= off n) (fx= k 1)) (res/Ok "+") (h-read s w nm off k)))
+                          (lambda () -> i64 (progn (ffi-write-i64 s 24 (+ (ffi-read-i64 s 24) 1)) 0))))))
+        (if (not (world-sealed w))
+          nil
+          (dh/make-sealio (lambda ((k i64) (nm str) (b str)) -> (res/Result str i64) (h-seal s w k nm b))
+            (lambda ((k i64) (nm str) (b str)) -> (res/Result str i64) (h-unseal s w k nm b))
+            (lambda ((q i64) (f i64) (x str)) -> (res/Result str i64)
+              (h-loghead s w q f x)) (lambda ((b str) (x dh/LogWindow)) -> (res/Result str i64) (h-openlog s w b x))
+            (lambda ((q i64) (b str)) -> (res/Result str i64)
+              (h-suspect s w q b)) (lambda ((b str) (ss (list dh/LogSalt)))
+                                         -> (res/Result str i64) (h-manifest s w b ss)))))))
+
+  ;; Status of a result.
+  (def (st-of a) ((r (res/Result a i64))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) e)))
+
+  ;; Text of a result, or "".
+  (def text-of ((r (res/Result str i64))) -> str (match r ((res/Ok b) b) ((res/Err _) "")))
+
+  ;; Status and body of a reply as the old host took them.
+  (def send-of ((r dh/Reply)) -> (pair i64 pr/Mv) (match r ((dh/Body v) (cons 0 v))
+                                                     ((dh/Refused c) (cons (ds/admr->adm c) (pr/MvNull)))
+                                                     ((dh/Failed f) (cons f (pr/MvNull))))))

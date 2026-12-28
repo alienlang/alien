@@ -1,0 +1,59 @@
+;;; tests/db_mobile/direct/leaf_driver_tables.aln -- The quarantine, the locks, and the log ledger against the old tables.
+
+(module leaf_driver_tables
+  (import direct_files :as df)
+  (import direct_core_kit :only (buf lend words wipe rnd b01 same))
+  (export tables-run)
+
+  (extern-c c-qmark "adm_s_quar_mark" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+  (extern-c c-qhas "adm_s_quar_has" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+  (extern-c c-lock "adm_s_inproc_lock_op" ((l c-ptr) (ln i64) (nm c-ptr) (nn i64) (mode i64)) -> i64)
+  (extern-c c-ledger "adm_s_log_ledger_op" ((l c-ptr) (ln i64) (seq i64) (act i64) (off i64) (mode i64)) -> i64)
+
+  ;; One random operation on the quarantine, the locks, and the ledger a step, past the limit of each. over is set once the
+  ;; old quarantine reported that it is full.
+  (def tables-run ((m int) (q df/EditionQuar) (l df/LockTable) (g df/LogLedger) (over bool) (n i64)) -> i64 !ffi
+    (if (fx= n 0)
+      0
+      (let* ((qt (buf m 5)) (lt (+ qt 16640)) (gt (+ lt 31000)) (nm (cat "db" (str (rnd m 12))))
+             (ed (cat "e" (str (rnd m 12)))) (np (lend m 1 nm)) (nn (len nm)) (ep (lend m 2 ed)) (en (len ed))
+             (mark (fx= (rnd m 3) 0)) (q2 (if mark (df/edition-quar-mark q nm ed)
+                                            q)) (over2
+                                                  (or over
+                                                    (and mark
+                                                      (fx= (c-qmark qt 16576 np nn ep en)
+                                                        1)))) (ld
+                                                                (cat "k" (str (rnd m 200)))) (lp
+                                                                                               (lend m 3 ld)) (free
+                                                                                                                (fx= (rnd m 4) 0))
+             (tk (df/locks-take l ld)))
+        (same m "edition-quar-has" (b01 (df/edition-quar-has-p q2 nm ed)) (if over2 1 (c-qhas qt 16576 np nn ep en))
+          (cat nm ed))
+        (same m "edition-quar-name" (b01 (df/edition-quar-name-p q2 nm)) (if over2 1 (c-qhas qt 16576 np nn ep 0)) nm)
+        (same m "edition-quar-latched" (b01 (df/edition-quar-latched-p q2)) (b01 over2) "")
+        (if free (c-lock lt 30976 lp (len ld) 1) (same m "locks-take" (cdr tk) (c-lock lt 30976 lp (len ld) 0) ld))
+        (tables-run m q2 (if free (df/locks-release l ld) (car tk))
+          (ledger-step m g gt (fx+ 1 (rnd m 24)) (fx+ 1 (rnd m 24))) over2 (fx- n 1)))))
+
+  ;; Claim or drop log sq on both ledgers. A full table may forget a different idle log on each side, so the old table then
+  ;; takes over the direct rows.
+  (def- ledger-step ((m int) (g df/LogLedger) (gt int) (sq i64) (act i64)) -> df/LogLedger !ffi
+    (if (fx= (rnd m 5) 0)
+      (progn (same m "ledger-drop" (b01 (not (null (df/ledger-find g sq)))) (c-ledger gt 640 sq 0 0 2) (format-sexp sq))
+        (df/ledger-drop g sq))
+      (let* ((had (df/ledger-find g sq)) (r (df/ledger-claim g sq act 36)) (k (c-ledger gt 640 sq act 36 1)))
+        (same m "ledger-claim" (b01 (not (null r))) (if (fx< k 0) 0 1) (format-sexp (list sq act (len g))))
+        (if (null r)
+          g
+          (let ((g2 (df/ledger-put r (if (null had) (df/make-ledgerrow sq 36 (rnd m 5) (rnd m 5)) had))))
+            (wipe gt 80) (sync-ledger gt g2 (map-keys g2) 0)
+            g2)))))
+
+  ;; Write the direct ledger into the old table.
+  (def- sync-ledger ((gt int) (g df/LogLedger) (ks (list i64)) (i i64)) -> i64 !ffi
+    (if (null ks)
+      0
+      (let ((r (get g (car ks))))
+        (if (null r) nil (words (+ gt (fx* 40 i)) (list 1 (df/ledgerrow-seq r) (df/ledgerrow-offset r)
+                                                    (df/ledgerrow-appended r) (df/ledgerrow-flushed r)) 0))
+        (sync-ledger gt g (cdr ks) (fx+ i 1))))))

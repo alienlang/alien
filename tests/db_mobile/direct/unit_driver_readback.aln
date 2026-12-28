@@ -1,0 +1,74 @@
+;;; tests/db_mobile/direct/unit_driver_readback.aln -- Readback of damaged segments, and the one close of every way out.
+
+(module unit_driver_readback
+  (import db_mobile.segment :as sg)
+  (import direct_ckpt :as ck)
+  (import unit_driver_support :only (want make-sim host host-with))
+  (import unit_driver_fixtures :only (seg-bytes))
+  (import unit_driver_row_tables :only (Tab tab-with-gap tab-with-gap2 tab-with-step tab-with-second tab-with-data tab
+    rows-of rows-seg refoot empty-tabs))
+  (export readback-st readback-close-ok edge-readback-ok v2-crc-ok)
+
+  ;; Status of reading segment b of a kind and format back from a file that also holds tail.
+  (def readback-st ((kind i64) (fmt i64) (b str) (tail str) (bad str)) -> i64
+    (let ((n (len b)))
+      (ck/verify-readback (host (make-sim (put (map) "s" (cat b tail)) (map) bad 0 nil nil))
+        (sg/make-segentry kind "s" (fx+ n (len tail)) (bytes-u32-at b (fx- n 4)) 40 0 0) fmt)))
+
+  ;; Whether reading a register segment back from a file of bytes disk ends in st and closes the file. The host traps a
+  ;; second close and a read after the first.
+  (def- closes-once-p ((disk str) (bad str) (st i64)) -> bool
+    (let* ((b (seg-bytes 3)) (n (len b)) (fd (secret-slot-from-bytes "open"))
+           (got (ck/verify-readback (host-with (make-sim (map "s" disk) (map) bad -16 nil nil) fd)
+                  (sg/make-segentry 3 "s" n (bytes-u32-at b (fx- n 4)) 40 0 0) 1))
+           (left-open (secret-slot-wipe! fd)))
+      (and (fx= got st) (not left-open))))
+
+  ;; Every way out of a readback closes its file once.
+  (def readback-close-ok () -> bool
+    (let* ((b (seg-bytes 3)) (n (len b)))
+      (and (want "a good readback closes its file once" (closes-once-p b "" 0))
+           (want "a file of the wrong size is closed once" (closes-once-p (cat b "+") "" -6))
+           (want "a damaged file is closed once" (closes-once-p (cat (sub b 0 (fx- n 1)) "!") "" -6))
+           (want "a file that can't be read is closed once" (closes-once-p b "read" -6))
+           (want "a file that grew is closed once" (closes-once-p b "grow" -6)))))
+
+  ;; Whether a v1 row segment of these tables reads back.
+  (def- rows-ok-p ((gap i64) (gap2 i64) (xs (list Tab))) -> bool
+    (fx= (readback-st 2 1 (rows-seg 1 (rows-of gap gap2 xs)) "" "") 0))
+
+  ;; Damage that keeps every checksum right.
+  (def edge-readback-ok () -> bool
+    (let* ((x (tab 1 2)) (top 2147483647) (v2 (rows-seg 2 (rows-of 0 0 (list (tab-with-data x 65447)))))
+           (ft (fx+ 80 65537)))
+      (and (want "tables read back" (and (rows-ok-p 0 0 (list x (tab 2 3))) (rows-ok-p 0 0 nil)))
+           (want "a row may start where the one before it does" (rows-ok-p 0 0 (list (tab-with-second x 0))))
+           (want "keys and table ids rise"
+             (not (or (rows-ok-p 0 0 (list (tab-with-step x 0))) (rows-ok-p 0 0 (list x x)))))
+           (want "no byte is unused"
+             (not (or (rows-ok-p 1 0 (list x)) (rows-ok-p 0 1 (list x)) (rows-ok-p 0 0 (list (tab-with-gap x 1)))
+                      (rows-ok-p 0 0 (list (tab-with-gap2 x 4))))))
+           (want "a row has two bytes" (not (rows-ok-p 0 0 (list (tab-with-data x 3)))))
+           (want "table ids below 2^31" (and (rows-ok-p 0 0 (list (tab top 1)))
+                                          (not (rows-ok-p 0 0 (list (tab (fx+ top 1) 1))))))
+           (want "256 tables" (and (rows-ok-p 0 0 (empty-tabs 256 nil)) (not (rows-ok-p 0 0 (empty-tabs 257 nil)))))
+           (want "a million rows" (and (rows-ok-p 0 0 (list (tab 1 1000000)))
+                                    (not (rows-ok-p 0 0 (list (tab 1 1000001))))))
+           (want "a block-checked segment of one byte more than a block reads back" (fx= (readback-st 2 2 v2 "" "") 0))
+           (want "its footer has one form"
+             (and (fx= (readback-st 2 2 (refoot v2 ft 12 0) "" "") 0) (fx= (readback-st 2 2 (refoot v2 ft 12 1) "" "") -6)
+               (fx= (readback-st 2 2 (refoot v2 ft 4 65537) "" "") -6) (fx= (readback-st 2 2 (refoot v2 ft 8 3) "" "")
+                                                                         -6)))
+           (want "nothing follows a segment"
+             (and (fx= (readback-st 2 2 v2 "+" "") -6) (fx= (readback-st 3 1 (seg-bytes 3) "+" "") -6)))
+           (want "a read of the wrong length is no proof"
+             (and (fx= (readback-st 3 1 (seg-bytes 3) "" "") 0) (fx= (readback-st 3 1 (seg-bytes 3) "" "more") -6))))))
+
+  ;; Changing the v2 trailer CRC fails even if it matches the value supplied by the manifest.
+  (def v2-crc-ok () -> bool
+    (let* ((b (rows-seg 2 (rows-of 0 0 (list (tab 1 2))))) (n (len b))
+           (crc (bytes-u32-at b (fx- n 4))) (bad (cat (sub b 0 (fx- n 4)) (bytes-u32 (fxxor crc 1)))))
+      (want "the v2 trailer CRC must match recomputation and the manifest"
+        (and (fx= (readback-st 2 2 b "" "") 0) (fx= (readback-st 2 2 bad "" "") -6)
+          (fx= (ck/verify-readback (host (make-sim (map "s" bad) (map) "" 0 nil nil))
+                 (sg/make-segentry 2 "s" n crc 40 0 0) 2) -6))))))
