@@ -2022,15 +2022,25 @@
       (probe-optional-comparator "rust_reqwest_rustls" "reqwest+rustls" "reqwest" "standalone-process-only" "os-kernel-socket"
                                  (list "http_tls_client") (list "reqwest" "rustls")))))
 
-;; Build optional smaps_probe binary, gracefully printing [SKIP] when gcc is absent.
+;; Build the verified accounting leaf and the Linux process launcher.
 (def- build-smaps-probe ((tmp str) (gcc-p (? str))) -> (? str) (!exec !io)
   (if (null gcc-p)
     (progn (print "[SKIP] smaps_probe: gcc not found") nil)
     (let* ((probe-bin (sh/path-join tmp "smaps_probe"))
-           (pr-b (run-cmd (list gcc-p "-O2" "bench/os_net/baselines/smaps_probe.c" "-o" probe-bin))))
-      (if (fx= (at pr-b 0) 0)
+           (account-o (sh/path-join tmp "smaps_account.o"))
+           (probe-o (sh/path-join tmp "smaps_probe.o"))
+           (account (run-cmd (list "./build/alien" "-O2" "--verify-ir" "--file"
+                                   "bench/os_net/baselines/smaps_account.als" "--out-obj" account-o)))
+           (probe (if (fx= (at account 0) 0)
+                    (run-cmd (list "./build/alien" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
+                                   "bench/os_net/baselines/smaps_probe.aln" "--out-obj" probe-o))
+                    account))
+           (link (if (fx= (at probe 0) 0)
+                   (run-cmd (list gcc-p probe-o account-o "-Wl,-z,defs" "-lpthread" "-ldl" "-lm" "-o" probe-bin))
+                   probe)))
+      (if (fx= (at link 0) 0)
         probe-bin
-        (progn (print-err (cat "[SKIP] smaps_probe: build failed: " (at pr-b 2))) nil)))))
+        (error (cat "smaps_probe build failed: " (at link 1) (at link 2)))))))
 
 ;; Measure alternating (name src) Alien native profiles under examples/alien_os/ in order; returns their maps.
 (def- measure-examples ((tmp str) (strip-p (? str)) (probe-bin (? str)) (taskset-p (? str)) (kv (list str))
