@@ -1,0 +1,47 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/value_sweeps_numbers.aln -- Length and transform sweeps.
+
+(module svg_parse_w8q_mods.value_sweeps_numbers
+  (export sweep-lengths length-corpus sweep-transforms transform-corpus)
+  (import svg_parse :as sp)
+  (import svg_parse_w8q_mods.serialize :only (sb-finish rep-str push-f64 push-mat))
+
+  ;; Sweeps svg-parse-length and svg-parse-f64-default across units, decimals, 14/15-digit boundaries, and errors.
+  (def sweep-lengths ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let* ((s (car xs))
+             (v1 (sp/svg-parse-length s 200.0 -9.5))
+             (v2 (sp/svg-parse-f64-default s -9.5))
+             ((o1 !strbuf) (push-f64 (push-f64 (strbuf-push-str! out "LN:") v1) v2)))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-lengths (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 2))
+          (sweep-lengths (cdr xs) o1 chunks (fx+ cnt 2))))))
+
+  ;; Curated length and decimal number cases covering every unit, 0-ULP boundary, exponent, and reject path.
+  (def length-corpus () -> (list str)
+    (list "" "  " "0" "-0" "+0" "-0.0" ".5" "-.25" "+.125" "5." "5.px" "10" "10px" "10PX" "10pt" "10PT"
+          "10pc" "1in" "2.5cm" "12mm" "2.5em" "3.0EX" "50%" " 128.5px " "10em" "10e2" "1.5e-3" "-2.5E+2"
+          "12345678901234" "123456789012345" "1.2345678901234" "1.23456789012345" "0.00000000000001"
+          "0.000000000000001" "99999999999999" "1e308in" "1e309" "10unknown" "10 px" "10px junk"
+          "10% extra" "10zz" "." "-" "+" "+." "-." "1.2.3" "abc" "10e" "10e+" "10e-"))
+
+  ;; Sweeps svg-parse-transform across all 6 functions, mixed case, edge counts, overflows, and caps.
+  (def sweep-transforms ((xs (list str)) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (if (null xs)
+      (values (sb-finish out chunks) cnt)
+      (let (((o1 !strbuf) (push-mat (strbuf-push-str! out "XF:") (sp/svg-parse-transform (car xs)))))
+        (if (fx>= (strbuf-len o1) 3072)
+          (sweep-transforms (cdr xs) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+          (sweep-transforms (cdr xs) o1 chunks (fx+ cnt 1))))))
+
+  ;; Curated transform inputs.
+  (def transform-corpus () -> (list str)
+    (list "" "  " "translate(10)" "translate(10, 20)" "TRANSLATE(12.5 -34.25)" "translate(1,2,3)" "translate()"
+          "scale(2)" "scale(2, -3.5)" "SCALE(0.5)" "scale()" "rotate(45)" "rotate(45, 100, 100)" "rotate(45, 100)"
+          "ROTATE(-30 10 20)" "skewX(15)" "skewx(-12.5)" "skewY(20)" "SKEWY(5.25)" "skewX(bad)"
+          "matrix(1, 0, 0, 1, 10, 20)" "MATRIX(1 0.25 -0.25 1 48.5 -12.75)" "matrix(1, 2, 3)" "unknown(1,2)"
+          "translate(10,20) scale(2) rotate(30, 5, 5)" "scale(1e200) scale(1e200)" "translate(1,2"
+          "translate(-0, -00)" "matrix(-0, -0, -0, -0, -0, -0)"
+          (rep-str "translate(1, 0) " 70)))
+
+)

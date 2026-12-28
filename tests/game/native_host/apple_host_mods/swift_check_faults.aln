@@ -1,0 +1,96 @@
+;;; tests/game/native_host/apple_host_mods/swift_check_faults.aln -- Planted faults, harmless changes and the check driver.
+
+(module apple_host_mods.swift_check_faults
+  (import str :as s)
+  (import apple_host_mods.tokens :only (count-of patch-once tokens uses))
+  (import apple_host_mods.build :only (swift))
+  (import apple_host_mods.swift_check_core :only (expected swift-fault))
+  (export check-swift)
+
+  ;; The Swift declaration of the voice, and a wrong one that takes a Double and has a space before the name.
+  (def- render-decl () -> str
+    "@_silgen_name(\"ag_apple_voice_render\") func ag_apple_voice_render(_ voice: UnsafeMutableRawPointer, _ voiceLen: Int64, _ abl: UnsafeRawPointer, _ ablLen: Int64, _ frames: Int64, _ rate: Float) -> Int64")
+
+  (def- double-decl () -> str (s/replace-all (s/replace-all (render-decl) "name(\"" "name( \"") "rate: Float" "rate: Double"))
+
+  ;; Planted faults of the Swift source.
+  (def- swift-faults () -> (list (list str))
+    (list
+      (list "Float parameter as UInt64" "_ x: Float" "_ x: UInt64")
+      (list "Float rate as UInt64" "_ rate: Float" "_ rate: UInt64")
+      (list "Float as Double" "_ y: Float" "_ y: Double")
+      (list "result as UInt64" "_ y: Float) -> Int64" "_ y: Float) -> UInt64")
+      (list "result as Float" "_ rate: Float) -> Int64" "_ rate: Float) -> Float")
+      (list "length as Int32" "_ aginLen: Int64" "_ aginLen: Int32")
+      (list "swapped coordinates" "_ x: Float, _ y: Float" "_ y: Float, _ x: Float")
+      (list "extra parameter" "_ gen: Int64" "_ gen: Int64, _ more: Int64")
+      (list "read-only output" "_ agov: UnsafeMutablePointer<UInt8>" "_ agov: UnsafePointer<UInt8>")
+      (list "words for bytes" "_ dl: UnsafePointer<UInt8>" "_ dl: UnsafePointer<UInt32>")
+      (list "other symbol" "@_silgen_name(\"ag_apple_override\")" "@_silgen_name(\"ag_apple_input\")")
+      (list "bridge result as Int64" "_ outCap: Int32) -> Int32" "_ outCap: Int32) -> Int64")
+      (list "bridge queue never NULL" "_ ctx: UnsafeMutableRawPointer?, _ seed" "_ ctx: UnsafeMutableRawPointer, _ seed")
+      (list "bridge input it may write" "_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs" "_ inPtr: UnsafeMutablePointer<UInt8>, _ inLen: Int32, _ dtUs")
+      (list "bridge queue as Int64" "_ conditionSize: Int32) -> UnsafeMutableRawPointer?" "_ conditionSize: Int32) -> Int64")
+      (list "bridge sizes swapped" "_ mutexSize: Int32, _ conditionSize: Int32" "_ conditionSize: Int32, _ mutexSize: Int32")
+      (list "optional result" "_ rate: Float) -> Int64" "_ rate: Float) -> Int64?")
+      (list "Double behind a block comment" (render-decl) (cat "/*\n" (render-decl) "\n*/\n" (double-decl)))
+      (list "Double behind nested comments" (render-decl) (cat "/* /* */\n" (render-decl) "\n*/\n" (double-decl)))
+      (list "Double behind a line comment" (render-decl) (cat "// " (render-decl) "\n" (double-decl)))
+      (list "Double behind a string" (render-decl) (cat "let old = \"\"\"\n" (render-decl) "\n\"\"\"\n" (double-decl)))
+      (list "Double in a second declaration" (render-decl) (cat (render-decl) "\n" (double-decl)))
+      (list "Double in a declaration on four lines" (render-decl) (cat (render-decl) "\n" (s/replace-all (s/replace-all (double-decl) "( \"" "\n(\n\"") ") func" ")\nfunc")))
+      (list "Double after a comment in the attribute" (render-decl) (cat (render-decl) "\n" (s/replace-all (double-decl) "name(" "name/* */(")))
+      (list "Double in an interpolation" (render-decl) (cat (render-decl) "\nlet n = \"\\({ " (double-decl) " }())\""))
+      (list "unknown symbol" (render-decl) (cat (render-decl) "\n@_silgen_name(\"ag_other\") func ag_other()"))
+      (list "private declaration" "@_silgen_name(\"ag_apple_parse\") func" "@_silgen_name(\"ag_apple_parse\") private func")
+      (list "no declaration but a comment" (render-decl) (cat "/*\n" (render-decl) "\n*/"))
+      (list "quote in a regular expression" (render-decl) (cat (render-decl) "\nlet r = /\"/"))
+      (list "raw string" (render-decl) (cat (render-decl) "\nlet r = #\"\\\"#"))
+      (list "comment that stays open" (render-decl) (cat (render-decl) "\n/* /* */"))
+      (list "vertices freed in a comment" "verts.deallocate()" "/* verts.deallocate() */")
+      (list "leaked vertices" "verts.deallocate()" "")
+      (list "leaked frame record" "frame.deallocate();" "")
+      (list "typed frame record" "frame.load(fromByteOffset: off, as: UInt32.self)" "frame.assumingMemoryBound(to: UInt32.self)[off / 4]")
+      (list "Float renamed to Double" "import UIKit\n" "import UIKit\ntypealias Float = Swift.Double\n")
+      (list "Int64 renamed to Int32" "import UIKit\n" "import UIKit\ntypealias Int64 = Int32\n")
+      (list "Double behind @_extern" (render-decl) (cat (render-decl) "\n@_extern(c, \"ag_apple_voice_render\") func bad_render(_ x: Double) -> Int64"))
+      (list "refused list not checked" "if ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate) < 0 {"
+            "_ = ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate)\n    if false {")
+      (list "refused list without an error" "return kAudioUnitErr_FormatNotSupported" "return noErr")
+      (list "refused list with old samples" "memset(data, 0, Int(buf.mDataByteSize))" "_ = data")
+      (list "refused list not marked silent" "isSilence.pointee = true" "")
+      (list "callback without the error" "isSilence: isSilence)\n" "isSilence: isSilence)\n      return noErr\n")
+      (list "early return before render" "if ag_apple_voice_render(" "guard abl.count == 2 else { return noErr }\n    if ag_apple_voice_render(")))
+
+  ;; Changes that keep the meaning of the Swift source.
+  (def- swift-same () -> (list (list str))
+    (list
+      (list "declaration on many lines" (render-decl) (s/replace-all (s/replace-all (render-decl) "(" " (\n  ") ", " " ,\n  "))
+      (list "comments in a declaration" (render-decl) (s/replace-all (render-decl) " " " /* a /* b */ \" */ "))
+      (list "Double in comments and strings" (render-decl)
+            (cat "// typealias Float = Double, @_extern " (double-decl) "\n/* /* " (double-decl) " */ */\nlet a = \"\"\"\n" (double-decl) "\n\"\"\"\nlet b = \"\\\" // \\(f(\"/* \\(1)\")) @_silgen_name(\"\n" (render-decl)))))
+
+  ;; How many of these changes the check refuses, or have no text to change.
+  (def- swift-refused ((want (list str)) (src str) (fs (list (list str))) (n i64)) -> i64 !io
+    (if (null fs) n
+      (let* ((f (car fs)) (changed (patch-once src (nth 1 f) (nth 2 f))) (bad (if (null changed) "its text is missing or repeated" (swift-fault want changed))))
+        (print (cat (if (equal bad "") "[ACCEPTED] Swift " "[FAIL] harmless Swift change refused: ") (car f) (if (equal bad "") "" ": ") bad))
+        (swift-refused want src (cdr fs) (if (equal bad "") n (fx+ n 1))))))
+
+  ;; How many faults of the Swift source go unnoticed, or have no text to change.
+  (def- swift-alive ((want (list str)) (src str) (fs (list (list str))) (n i64)) -> i64 !io
+    (if (null fs) n
+      (let* ((f (car fs)) (changed (patch-once src (nth 1 f) (nth 2 f))) (killed (and (not (null changed)) (not (equal (swift-fault want changed) "")))))
+        (print (cat (if killed "[KILLED] Swift " "[FAIL] planted Swift fault survived: ") (car f)))
+        (swift-alive want src (cdr fs) (if killed n (fx+ n 1))))))
+
+  ;; Check the Swift source against the generated leaf and game headers, then the faults of the Swift source.
+  (def check-swift ((wd str)) -> bool (!io !fs-ro)
+    (let* ((c (append (tokens (read-file (cat wd "/leaf_x86-64-none.h")) 0 nil nil) (tokens (read-file (cat wd "/games.h")) 0 nil nil)))
+           (want (s/sort-strings (expected c))) (src (read-file (swift))) (bad (swift-fault want src)))
+      (cond ((or (fx> (uses c (list "unreadable")) 0) (not (fx= (count-of (s/join-nonempty want "") "_silgen_name" 0) 11)))
+             (progn (print (cat "[FAIL] apple_host_test C declarations\n  " (s/join-nonempty want "\n  "))) nil))
+            ((not (equal bad "")) (progn (print (cat "[FAIL] apple_host_test Swift " bad)) nil))
+            ((fx> (fx+ (swift-alive want src (swift-faults) 0) (swift-refused want src (swift-same) 0)) 0) nil)
+            (t (progn (print "[PASS] apple_host_test Swift declares the 5 leaf and 6 bridge functions with their exact types") t)))))
+)

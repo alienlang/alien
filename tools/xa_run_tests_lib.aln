@@ -1537,7 +1537,15 @@
       "tests/stdlib/media/audio/wav_checks_mods/bits_chunks_errors.aln"
       "tests/stdlib/media/audio/wav_checks_mods/checksums_and_formats.aln"
       "tests/stdlib/media/flac_checked_mods/metadata_and_frames_blocks.aln"
-      "tests/stdlib/media/flac_checked_mods/metadata_and_frames_header.aln"))
+      "tests/stdlib/media/flac_checked_mods/metadata_and_frames_header.aln"
+      "tests/game/native_host/apple_host_mods/swift_check_core.aln"
+      "tests/game/native_host/apple_host_mods/swift_check_faults.aln"
+      "tests/media/webp_anim_enc_mods/layout_autocrop_crop.aln"
+      "tests/media/webp_anim_enc_mods/layout_autocrop_peaks.aln"
+      "tests/media/webp_anim_enc_mods/layout_autocrop_wire.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/value_sweeps_colors.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/value_sweeps_numbers.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/value_sweeps_paths.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
