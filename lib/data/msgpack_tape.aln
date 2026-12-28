@@ -6,7 +6,7 @@
           mptaperes-flags
           MpTapeCfg make-mptapecfg
           signed int-tag int-width time-width len-head fixext cap-at
-          valid-utf8-span? valid-utf8-str?
+          utf8-word? valid-utf8-span? valid-utf8-str?
           cmp cmp2 cmp-bytes-at cmp-bytes-rest cmp-bytes
           emit-len emit-int-bounded emit-str-checked emit-time emit-ext
           decode-error tape-root-kind mp-tape-root-kind mp-tape-emit-top mp-tape-decode-raw)
@@ -34,6 +34,26 @@
                                        (u64-or (bytes-u64-at ,s (if (fx> __rm 16) (fx+ ,p 8) ,p))
                                                (bytes-u64-at ,s (fx- ,end 8)))) (u64-hi80)) 0))
            (mp-utf8-loop ,s ,p ,end))))
+  ;; Validates the RFC 3629 UTF-8 bytes of a little-endian word of at most 7 bytes, zero above them. A scalar cut short
+  ;; meets a zero byte, which is no continuation byte. Tests on the top code point bits reject overlong forms, surrogates,
+  ;; and values past U+10FFFF.
+  (def utf8-word? ((w i64)) -> bool
+    (cond
+      ((fx= w 0) t)
+      ((fx= (fxand w 128) 0) (utf8-word? (fxshr w 8)))
+      ((fx= (fxand w 49376) 32960) (and (not (fx= (fxand w 30) 0)) (utf8-word? (fxshr w 16))))
+      ((fx= (fxand w 3233857784) 2155905264)
+       (let ((q (fxor (fxshl (fxand w 7) 6) (fxand (fxshr w 8) 63)))) (and (fx>= q 16) (fx< q 272) (utf8-word? (fxshr w 32)))))
+      ((fx= (fxand w 12632304) 8421600)
+       (let ((q (fxor (fxshl (fxand w 15) 6) (fxand (fxshr w 8) 63))))
+         (and (fx>= q 32) (not (fx= (fxshr q 5) 27)) (utf8-word? (fxshr w 24)))))
+      (t nil)))
+  ;; Loads the n (1..7) in-bounds bytes at s[p..p+n) into one little-endian word, zero above them.
+  (defmacro load-short (s p n)
+    `(cond ((fx>= ,n 4) (fxor (bytes-u32-at ,s ,p) (fxshl (bytes-u32-at ,s (fx- (fx+ ,p ,n) 4)) (fx- (fxshl ,n 3) 32))))
+           ((fx= ,n 2) (bytes-u16-at ,s ,p)) ((fx= ,n 3) (fxor (bytes-u16-at ,s ,p) (fxshl (byte ,s (fx+ ,p 2)) 16))) (t (byte ,s ,p))))
+  ;; Validates 1..7 in-bounds bytes at s[p..p+n): an ASCII word test, then utf8-word?.
+  (defmacro short-utf8? (s p n) `(let ((__w (load-short ,s ,p ,n))) (or (fx= (fxand __w 36170086419038336) 0) (utf8-word? __w))))
   ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 16B->8B u64 SWAR ASCII skips, zero w1 reload, and 2-char CJK fast path.
   (def- mp-utf8-loop ((s str) (i i64) (end i64)) -> bool
     (cond
@@ -60,13 +80,7 @@
                (t (let ((k (scan/utf8-len s j end))) (and (fx> k 0) (mp-utf8-loop s (fx+ j k) end)))))))))
       ((fx>= i end) t)
       (t (let ((rem (fx- end i)))
-           (or (cond ((fx>= rem 4) (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
-                     ((fx= rem 2) (fx= (fxand (bytes-u16-at s i) 32896) 0))
-                     ((fx= rem 3) (fx= (fxand (fxor (bytes-u16-at s i) (byte s (fx+ i 2))) 32896) 0))
-                     (t (fx< (byte s i) 128)))
-               (let ((b (byte s i)))
-                 (if (fx< b 128) (mp-utf8-loop s (fx+ i 1) end)
-                   (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (mp-utf8-loop s (fx+ i k) end))))))))))
+           (short-utf8? s i rem)))))
   ;; Skips 64 in-bounds ASCII bytes per step, then validates the first mixed
   ;; block or tail with the scalar UTF-8 rules.
   (def- mp-utf8-chunks ((s str) (i i64) (end i64)) -> bool
@@ -91,11 +105,7 @@
       (cond
         ((fx= n 0) t)
         ((fx< n 8)
-         (or (cond ((fx>= n 4) (fx= (fxand (fxor (bytes-u32-at s p) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
-                   ((fx= n 2) (fx= (fxand (bytes-u16-at s p) 32896) 0))
-                   ((fx= n 3) (fx= (fxand (fxor (bytes-u16-at s p) (byte s (fx+ p 2))) 32896) 0))
-                   (t (fx< (byte s p) 128)))
-             (mp-utf8-loop s p end)))
+         (short-utf8? s p n))
         ((fx<= n 16)
          (or (u64= (u64-and (u64-or (bytes-u64-at s p) (bytes-u64-at s (fx- end 8))) (u64-hi80)) 0)
              (mp-utf8-loop s p end)))
@@ -123,9 +133,9 @@
          (2 (strbuf-push-u16! (strbuf-push-byte! ,sb 162) (bytes-u16-at __ps 0)))
          (3 (strbuf-push-u32! ,sb (fxor 163 (fxor (fxshl (bytes-u16-at __ps 0) 8) (fxshl (byte __ps 2) 24)))))
          (4 (strbuf-push-u32! (strbuf-push-byte! ,sb 164) (bytes-u32-at __ps 0)))
-         (5 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! ,sb 165) (bytes-u32-at __ps 0)) (byte __ps 4)))
-         (6 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! ,sb 166) (bytes-u32-at __ps 0)) (bytes-u16-at __ps 4)))
-         (7 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-byte! ,sb 167) (bytes-u32-at __ps 0)) (bytes-u16-at __ps 4)) (byte __ps 6)))
+         (5 (strbuf-push-u32! (strbuf-push-u16! ,sb (fxor 165 (fxshl (byte __ps 0) 8))) (bytes-u32-at __ps 1)))
+         (6 (strbuf-push-u56! ,sb (fxor 166 (fxor (fxshl (bytes-u32-at __ps 0) 8) (fxshl (bytes-u16-at __ps 4) 40)))))
+         (7 (strbuf-push-u56! (strbuf-push-byte! ,sb 167) (bytes-u56-at __ps 0)))
          (else (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! ,sb 168) (bytes-u32-at __ps 0)) (bytes-u32-at __ps 4))))))
   ;; Sign-extends the high limb of a two's-complement word of the given width.
   (def signed ((x i64) (mid i64)) -> i64 (if (fx< x mid) x (fx- x (fx+ mid mid))))

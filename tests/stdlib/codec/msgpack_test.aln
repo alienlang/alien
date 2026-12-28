@@ -718,6 +718,75 @@
          (equal (mp/mp-to-json over-depth) (res/Err "msgpack: max-depth exceeded"))
          (equal (mp/mp-to-json bad-child) (res/Err "msgpack: invalid MessagePack value shape")))))
 
+;; Checks that v encodes to raw at a byte cap of its exact size, and that one byte or one item less is refused both ways.
+(def- exact-caps? ((v mp/MpVal) (raw str)) -> bool
+  (let* ((n (len raw)) (fits (mp/mp-opts 0 1 n)) (short (mp/mp-opts 0 1 (fx- n 1))) (no-items (mp/mp-opts 0 0 n)))
+    (and (enc? v raw)
+         (equal (mp/mp-encode-opts v fits) (res/Ok raw))
+         (equal (mp/mp-encode-opts v short) (res/Err "msgpack: max-bytes exceeded"))
+         (equal (mp/mp-encode-opts v no-items) (res/Err "msgpack: max-items exceeded"))
+         (match (mp/mp-decode-opts raw fits) ((res/Ok w) (enc? w raw)) (_ nil))
+         (equal (mp/mp-decode-opts raw short) (res/Err "msgpack: max-bytes exceeded"))
+         (equal (mp/mp-decode-opts raw no-items) (res/Err "msgpack: max-items exceeded"))
+         (equal (mp/mp-decode (sub raw 0 (fx- n 1))) (res/Err "msgpack: truncated input"))
+         (equal (mp/mp-decode (cat raw (bytes-byte 192))) (res/Err "msgpack: trailing bytes")))))
+
+;; Walks every scalar format at its exact byte cap, separates a length past the byte cap from a truncated one, and checks
+;; the cached size of a 256-byte binary payload that a stream decodes to a tree.
+(def- scalar-caps? () -> bool
+  (let ((claim (wire (list 217 5 97))) (three (mp/mp-opts 1 9 3)) (five (mp/mp-opts 1 9 5))
+        (bin256 (cat (wire (list 145 197 1 0)) (rep-wire "z" 256 (strbuf-new 256)))))
+    (and (exact-caps? (mp/mp-nil) (wire (list 192))) (exact-caps? (mp/mp-bool t) (wire (list 195)))
+         (exact-caps? (mp/mp-bool nil) (wire (list 194)))
+         (exact-caps? (val (mp/mp-int 127)) (wire (list 127))) (exact-caps? (val (mp/mp-int 128)) (wire (list 204 128)))
+         (exact-caps? (val (mp/mp-int -32)) (wire (list 224))) (exact-caps? (val (mp/mp-int -33)) (wire (list 208 223)))
+         (exact-caps? (val (mp/mp-int 65535)) (wire (list 205 255 255)))
+         (exact-caps? (val (mp/mp-int 65536)) (wire (list 206 0 1 0 0)))
+         (exact-caps? (val (mp/mp-int 4294967296)) (wire (list 207 0 0 0 1 0 0 0 0)))
+         (exact-caps? (val (mp/mp-str "")) (wire (list 160))) (exact-caps? (val (mp/mp-str "abc")) (wire (list 163 97 98 99)))
+         (exact-caps? (val (mp/mp-str (rep-wire "a" 32 (strbuf-new 32)))) (cat (wire (list 217 32)) (rep-wire "a" 32 (strbuf-new 32))))
+         (exact-caps? (val (mp/mp-bin "")) (wire (list 196 0))) (exact-caps? (val (mp/mp-ext 5 "a")) (wire (list 212 5 97)))
+         (exact-caps? (val (mp/mp-ext 5 "abc")) (wire (list 199 3 5 97 98 99)))
+         (exact-caps? (val (mp/mp-float32-bits 1)) (wire (list 202 0 0 0 1)))
+         (exact-caps? (val (mp/mp-float64-bits 1 2)) (wire (list 203 0 0 0 1 0 0 0 2)))
+         (exact-caps? (val (mp/mp-timestamp 7 0)) (wire (list 214 255 0 0 0 7)))
+         (equal (mp/mp-decode-opts claim three) (res/Err "msgpack: max-bytes exceeded"))
+         (equal (mp/mp-decode-opts claim five) (res/Err "msgpack: truncated input"))
+         (equal (mp/mp-decode-stream-opts claim three) (res/Err "msgpack: max-bytes exceeded"))
+         (equal (mp/mp-decode-stream-opts claim five) (res/Err "msgpack: truncated input"))
+         (match (mp/mp-decode-stream bin256) ((res/Ok vs) (enc? (car vs) bin256)) (_ nil)))))
+
+;; Checks one short text as a value and as a map key, in both directions.
+(def- short-text? ((s str) (ok bool)) -> bool
+  (let* ((v (val (mp/mp-str s))) (m (val (mp/mp-map (list (cons v (mp/mp-nil)) (cons (mp/mp-nil) v)))))
+         (raw (cat (bytes-byte (fx+ 160 (len s))) s)) (mraw (cat (bytes-byte 130) raw (wire (list 192 192)) raw))
+         (bad (res/Err "msgpack: invalid UTF-8")))
+    (if ok (and (enc? v raw) (enc? m mraw) (recode? raw raw) (recode? mraw mraw))
+      (and (equal (mp/mp-encode v) bad) (equal (mp/mp-encode m) bad) (res/err-p (mp/mp-decode raw)) (res/err-p (mp/mp-decode mraw))))))
+
+;; Pins the first and last scalar of each UTF-8 length and the nearest invalid sequences, in texts of under eight bytes.
+(def- short-utf8? () -> bool
+  (and (short-text? (wire (list 97 194 128 98)) t) (short-text? (wire (list 223 191)) t)
+       (short-text? (wire (list 224 160 128 97)) t) (short-text? (wire (list 237 159 191 238 128 128)) t)
+       (short-text? (wire (list 239 191 191)) t) (short-text? (wire (list 97 240 144 128 128)) t)
+       (short-text? (wire (list 244 143 191 191)) t) (short-text? (wire (list 193 191 97)) nil)
+       (short-text? (wire (list 97 128)) nil) (short-text? (wire (list 97 194)) nil) (short-text? (wire (list 194 97 97)) nil)
+       (short-text? (wire (list 224 159 191)) nil) (short-text? (wire (list 224 160)) nil)
+       (short-text? (wire (list 226 130 65)) nil) (short-text? (wire (list 237 160 128)) nil) (short-text? (wire (list 237 191 191)) nil)
+       (short-text? (wire (list 240 143 191 191)) nil) (short-text? (wire (list 240 144 128)) nil)
+       (short-text? (wire (list 240 144 65 128)) nil) (short-text? (wire (list 244 144 128 128)) nil) (short-text? (wire (list 245 128 128 128)) nil)))
+
+;; Refuses containers whose child has a cached item count that is not an integer. Encoding one as a map key or value
+;; used to raise instead of returning an error.
+(def- forged-child-count? () -> bool
+  (let* ((one (val (mp/mp-int 1))) (at-tag (data-tag (val (mp/mp-array nil)))) (mp-tag (data-tag (val (mp/mp-map nil))))
+         (child (vec at-tag nil 0 1 "one" 1)))
+    (and (res/err-p (mp/mp-encode (vec at-tag (list child) 1 2 2 2)))
+         (res/err-p (mp/mp-encode (vec mp-tag (list (cons one child)) 1 3 3 2)))
+         (res/err-p (mp/mp-encode (vec mp-tag (list (cons child one)) 1 3 3 2)))
+         (res/err-p (mp/mp-encode (vec mp-tag (list (cons one one) (cons (mp/mp-nil) child)) 2 5 5 2)))
+         (res/err-p (mp/mp-encode (vec mp-tag (list (cons one one) (cons child one)) 2 5 5 2))))))
+
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
   (cond
@@ -743,4 +812,7 @@
     ((not (ext-hdr-size-checked-regression?)) "FAIL ext-hdr-size checked regression")
     ((not (wire-tape-regressions?)) "FAIL wire tape regressions")
     ((not (encode-budget-order?)) "FAIL encode budget precedence")
+    ((not (scalar-caps?)) "FAIL exact scalar byte and item caps")
+    ((not (short-utf8?)) "FAIL short UTF-8 boundaries")
+    ((not (forged-child-count?)) "FAIL forged child item count")
     (t "ALL_TESTS_PASSED")))
