@@ -2973,7 +2973,8 @@
 
   ;; Accepted SHA-256 digests of the direct newest-green-ancestor + provenance ratchet + extraction-drift step of `lean-provenance-gate`.
   (def- ci-prov-gate-tail-digests () -> (list str)
-    (list "6f47f1c26169ca4dd12427a44f7f721a09ea4d5a1619e4618a329b5b18a756a0"))
+    (list "6f47f1c26169ca4dd12427a44f7f721a09ea4d5a1619e4618a329b5b18a756a0"
+          "4211bb15e154dafe72ae2700e0c35faed0cffa15234e2cc863c9a19fe1ff32ef"))
 
   ;; Judge the body of `lean-provenance-gate:` strictly via exact header + pinned prefix/tail SHA-256 digests.
   (def- ci-prov-gate-ok-p ((body (list str))) -> bool
