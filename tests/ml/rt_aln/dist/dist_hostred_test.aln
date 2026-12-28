@@ -1,0 +1,776 @@
+#!/usr/bin/env alien-run
+;;; Deterministic DMA/transport mock. Transfers remain queued until a fence;
+;;; peer records are synthesized from independent inputs, not the fold output.
+;;; The SHM half is a protocol model: it recomputes every offset from the C layout,
+;;; admits only the next exact counter value, applies queued GPU work no further
+;;; than a wait requires, and checks each access against the waits seen so far.
+(import dist_hostred :as h)
+(import dist_hostred_state :as s)
+(import dist_hostred_codec :as c)
+(import dist_hostred_transport :as net)
+(import str :as text)
+
+(struct Mock (strict bool))
+(def- ok ((predicate bool) (label str)) -> int
+  (if predicate 1 (error (cat "[FAIL] dist_hostred: " label))))
+(def- insist ((predicate bool) (label str)) -> bool
+  (if predicate t (error (cat "[FAIL] strict hostred mock: " label))))
+(def- src () -> int 4611686018427388000)
+(def- dst ((n int)) -> int (- (c/u64-end) (c/larger 1 n)))
+(def- up () -> int 9223372036854775910)
+(def- other () -> int 9223372036854775911)
+(def- down () -> int 9223372036854775912)
+(def- event () -> int 9223372036854775913)
+(def- comm () -> int 9223372036854775914)
+(def- host () -> int 9223372036856827904)
+(def- mapped () -> int 9223372036871553024)
+(def- alias () -> int 9223372037200000000)
+(def- scratch () -> int 9223372037500000000)
+(def- hin () -> int 4611686018427387905)
+(def- hout () -> int 9223372036854775809)
+;; Hexadecimal words are quoted symbols in this Alien reader.
+(def- decode-hex ((s str) (i i64) (v int)) -> int
+  (if (= i (len s)) v
+    (let ((b (byte s i)))
+      (decode-hex s (fx+ i 1) (+ (* v 16) (if (< b 97) (- b 48) (- b 87)))))))
+(def- word ((v any)) -> int (if (integerp v) v (decode-hex (str v) 2 0)))
+(def- bytes-loop ((vs list) (es int) (sb !strbuf)) -> !strbuf
+  (if (null vs) sb (bytes-loop (cdr vs) es (c/push-le sb (word (car vs)) es))))
+(def- words ((vs list) (es int)) -> str (strbuf-to-str (bytes-loop vs es (strbuf-new 64))))
+(def- clip ((v str) (off int) (n int)) -> str (sub v (c/index off) (c/index (+ off n))))
+(def- rank-input ((st map) (r int)) -> str (c/vec-at (get st 'inputs) r))
+(def- response ((st map) (v any)) -> s/Reply (s/make-Reply 0 v st))
+(def- report ((st map) (rc int)) -> s/Reply (s/make-Reply rc nil st))
+;; Integer model fields start at zero.
+(def- n-of ((st map) (k sym)) -> int (get-or st k 0))
+(def- bump ((st map) (k sym)) -> map (put st k (+ 1 (n-of st k))))
+(def- record ((st map) (tag sym) (args vec)) -> map
+  (let ((counts (get st 'counts)))
+    (put (put (bump st 'total) 'counts (put counts tag (+ 1 (get-or counts tag 0)))) 'trace
+      (cons (cons tag args) (get st 'trace)))))
+(def- tag-count ((st map) (tag sym)) -> int (get-or (get st 'counts) tag 0))
+(def- total-calls ((st map)) -> int (n-of st 'total))
+(def- cookie ((r s/Step)) -> map (get (s/step-state r) 'cookie))
+(def- fault ((st map) (tag sym)) -> int
+  (cond ((= (total-calls st) (get-or st 'fail-call -1)) (get st 'fail-code))
+    ((= (tag-count st tag) (get-or (get-or st 'fault-at (map)) tag 1)) (get-or (get-or st 'faults (map)) tag 0))
+    (t 0)))
+(def- known-stream? ((st map) (addr int)) -> bool
+  (or (= addr (up)) (= addr (other)) (and (= addr (down)) (get st 'down-live))))
+;; The C SHM layout, restated so that a codec change cannot hide a wrong offset.
+(def- slot-at ((lane int) (j int)) -> int (+ 4096 (* lane 16777216) (* j 1048576)))
+(def- shm-size ((w int)) -> int (+ 4096 (* 16777216 (+ w 1))))
+(def- pf-at ((seq int) (r int)) -> int (+ 512 (* 512 (mod seq 4)) (* 64 r)))
+;; Byte offset where rank r's shard of an n-byte chunk starts.
+(def- shard-at ((n int) (r int) (w int)) -> int (* 16 (/ (* (/ n 16) r) w)))
+(def- dl () -> int 100000030)
+(def- host-range? ((st map) (p int) (n int)) -> bool
+  (and (c/span? p n) (> n 0)
+       (or (and (> (get st 'host-size) 0) (>= p (host)) (<= (+ p n) (+ (host) (get st 'host-size))))
+           (and (get st 'mapped) (>= p (mapped)) (<= (+ p n) (+ (mapped) (shm-size (get st 'w))))))))
+(def- pending-overlap? ((q list) (p int) (n int)) -> bool
+  (if (null q) nil
+    (let* ((row (car q)) (args (cdr row)) (a (at args 0)) (b (+ a (at args 2))))
+      (or (and (< p b) (< a (+ p n))) (pending-overlap? (cdr q) p n)))))
+(def- clean? ((st map)) -> bool
+  (and (null (get st 'queue)) (has (get st 'drained) (up)) (has (get st 'drained) (other))
+       (or (not (get st 'down-live)) (has (get st 'drained) (down)))))
+(def- out-put ((st map) (p int) (bytes str)) -> map
+  (put st 'output (put (get st 'output) (- p (dst (get st 'dst-size))) bytes)))
+(def- dma ((st map) (row any)) -> map
+  (let* ((a (cdr row)) (p (at a 0)) (q (at a 1)) (n (at a 2)))
+    (case (car row)
+      (w64 (put st (if (= (at a 3) (down)) 'dn-pub 'up-pub) q))
+      (d2h (bump (put (put st 'landed (put (get st 'landed) p (n-of st 'up-land)))
+             'memory (put (get st 'memory) p (clip (rank-input st (get st 'rank)) (- q (src)) n))) 'up-land))
+      (else (let ((b (get-or (get st 'memory) p nil)))
+        (progn (insist (and (stringp b) (= (len b) n)) "H2D must see the original pinned bytes") (out-put st q b)))))))
+(def- drain-queue ((st map) (ss int) (rows list) (keep list)) -> map
+  (if (null rows) (put st 'queue (reverse keep))
+    (let ((row (car rows)))
+      (if (= (at (cdr row) 3) ss) (drain-queue (dma st row) ss (cdr rows) keep)
+        (drain-queue st ss (cdr rows) (cons row keep))))))
+(def- drain-mock ((st map) (ss int)) -> map
+  (progn (insist (known-stream? st ss) "drain unknown stream")
+    (let* ((a (if (and (= ss (up)) (get st 'joined)) (drain-queue st (down) (get st 'queue) nil) st))
+           (b (drain-queue a ss (get a 'queue) nil)))
+      (put b 'drained (put (get b 'drained) ss t)))))
+(def- enqueue ((st map) (tag sym) (a vec)) -> s/Reply
+  (let* ((p (at a 0)) (q (at a 1)) (n (at a 2)) (ss (at a 3)) (upload (eq tag 'd2h))
+         (base (if upload (src) (dst (get st 'dst-size))))
+         (cap (if upload (len (rank-input st (get st 'rank))) (get st 'dst-size))))
+    (progn (insist (and (host-range? st p n) (c/span? q n) (>= q base) (<= (+ q n) (+ base cap))
+                    (= ss (if upload (up) (down))) (known-stream? st ss)) "DMA span or stream")
+      (let* ((next (put (put st 'queue (append (get st 'queue) (list (cons tag a)))) 'drained (del (get st 'drained) ss)))
+             (next (if upload (put next 'submitted (put (get next 'submitted) p (cons (- q base) n))) next)))
+        (response next nil)))))
+(def- group-map ((st map) (epoch int)) -> map (map 'pg 0 'epoch epoch 'rank (get st 'rank) 'world (get st 'w)))
+;; Modify only the peer count in the exact C wire record for uneven gather.
+(def- count-wire ((wire str) (count int)) -> str (cat (sub wire 0 16) (words (list count) 8) (sub wire 24 32)))
+(def- peer-body ((st map) (header str) (r int)) -> str
+  (let* ((part (c/read-le header 24 8)) (wire (sub header 32 (len header))))
+    (if (= part (net/preflight-part))
+      (cond ((get-or st 'wire-mismatch nil) (cat (sub wire 0 8) (words '(333) 8) (sub wire 16 32)))
+        ((= (c/read-le wire 4 4) 2) (count-wire wire (/ (len (rank-input st r)) (get st 'es))))
+        (t wire))
+      (let* ((n (len (rank-input st r))) (off (* part (get st 'chunk))) (take (c/larger 0 (c/smaller (get st 'chunk) (- n off)))))
+        (if (= take 0) "" (clip (rank-input st r) off take))))))
+(def- make-peer ((st map) (header str) (r int)) -> str
+  (let* ((ep (c/read-le header 8 8)) (g (group-map st (if (get-or st 'wrong-epoch nil) (+ ep 1) ep)))
+         (rr (if (get-or st 'wrong-rank nil) (get st 'rank) r)))
+    (net/frame g (c/read-le header 16 8) (c/read-le header 24 8) rr (peer-body st header r))))
+(def- ring-reply ((st map) (a vec)) -> s/Reply
+  (let* ((last (at a 3)) (rank (get st 'rank)) (w (get st 'w)) (r (mod (- (+ w (c/read-le last 4 4)) 1) w))
+         (header (if (= rank (c/read-le last 4 4)) last (get st 'outgoing))))
+    (progn (insist (and (= (at a 0) (comm)) (= (at a 1) (mod (+ rank 1) w))
+                        (= (at a 2) (mod (- (+ rank w) 1) w)) (<= (len last) (at a 4)) (= (at a 5) (dl))) "ring endpoint or frame bound")
+      (response (put st 'outgoing header) (make-peer st header r)))))
+;; Synthesize peer tree edges from independent rank fixtures.
+(def- tree-bundle ((st map) (sent str) (r int) (out str)) -> str
+  (if (= r (get st 'w)) out
+    (let ((row (if (= r (get st 'rank)) sent (make-peer st sent r))))
+      (tree-bundle st sent (+ r 1) (cat out (words (list (len row)) 4) row)))))
+(def- bundle-size ((bytes str) (off int) (rows int)) -> int
+  (if (= off (len bytes)) rows
+    (bundle-size bytes (+ off 4 (c/read-le bytes off 4)) (+ rows 1))))
+(def- tree-send ((st map) (a vec)) -> s/Reply
+  (let ((v (at a 2)) (to (at a 1)))
+    (progn (insist (and (= (at a 0) (comm)) (= (at a 3) (dl))) "tree communicator or deadline")
+      (if (= (get st 'rank) 0)
+        (progn (insist (and (member to '(1 2)) (= (bundle-size v 0 0) 3)) "root fans out complete tree roster") (response st nil))
+        (progn (insist (and (= to 0) (= (c/read-le v 0 4) (- (len v) 4))) "leaf tree bundle")
+          (response (put st 'tree-sent (sub v 4 (len v))) nil))))))
+(def- root-recv ((st map) (rank int)) -> str
+  (let* ((i (tag-count st 'peer-recv)) (pf (<= i 2)) (seq 0) (part (if pf (net/preflight-part) (/ (- i 3) 2)))
+         (input (rank-input st rank)) (off (* part (get st 'chunk)))
+         (p (if pf (c/preflight 0 1 seq (/ (len input) (get st 'es)) (get st 'dt) (get st 'tree-op))
+              (clip input off (c/smaller (get st 'chunk) (- (len input) off)))))
+         (f (net/frame (group-map st 1) seq part rank p)))
+    (cat (words (list (len f)) 4) f)))
+(def- tree-recv ((st map) (a vec)) -> s/Reply
+  (let* ((from (at a 1)) (root (= (get st 'rank) 0))
+         (v (if root (root-recv st from) (tree-bundle st (get st 'tree-sent) 0 ""))))
+    (progn (insist (and (= (at a 0) (comm)) (if root (member from '(1 2)) (= from 0)) (<= (len v) (at a 2)) (= (at a 3) (dl))) "tree receive bound")
+      (response st v))))
+;; SHM model. Peers run the same program in lockstep, so a peer can only have
+;; published what this rank has already submitted; waiting for more would hang.
+;; 'seen holds the newest value of each (rank, counter) that a wait returned.
+(def- seen-key ((r int) (q int)) -> int (+ (* r 8) q))
+(def- all-seen? ((st map) (q int) (want int) (r int)) -> bool
+  (or (= r (get st 'w)) (and (>= (get-or (get st 'seen) (seen-key r q) 0) want) (all-seen? st q want (+ r 1)))))
+;; Apply one stream in FIFO order, stopping at the counter write that releases a wait.
+(def- advance ((st map) (ss int) (key sym) (want int) (rows list) (skipped list)) -> map
+  (cond ((>= (n-of st key) want) st)
+    ((null rows) (error "[FAIL] strict hostred mock: wait for a counter value that is never written"))
+    ((= (at (cdr (car rows)) 3) ss)
+     (advance (put (dma st (car rows)) 'queue (append (reverse skipped) (cdr rows))) ss key want (cdr rows) skipped))
+    (t (advance st ss key want (cdr rows) (cons (car rows) skipped)))))
+;; Chunks cover each message in order, without a gap, at the native chunk size.
+(def- next-off ((st map) (key sym) (off int) (n int) (total int)) -> map
+  (progn (insist (and (= off (n-of st key)) (= n (c/smaller (get-or st 'shm-chunk 65536) (- total off)))) "SHM chunk order or size")
+    (put st key (if (= (+ off n) total) 0 (+ off n)))))
+(def- shm-d2h ((st map) (a vec)) -> s/Reply
+  (let* ((p (at a 0)) (n (at a 2)) (off (- (at a 1) (src))) (g (n-of st 'up-sub)))
+    (progn (insist (= p (+ (mapped) (slot-at (get st 'rank) (mod g 16)))) "D2H must use this rank's next input slot")
+      (insist (= g (n-of st 'up-w64)) "previous D2H has no completion counter")
+      (insist (or (< g 16) (all-seen? st 1 (- g 15) 0)) "D2H overwrites an input slot that a peer still reduces")
+      (insist (or (> off 0) (= (n-of st 'pf-pub) (n-of st 'ordered))) "communicator order precedes a ready pipe")
+      (enqueue (bump (next-off st 'up-off off n (len (rank-input st (get st 'rank)))) 'up-sub) 'd2h a))))
+(def- shm-w64 ((st map) (a vec)) -> s/Reply
+  (let* ((ss (at a 0)) (is-up (= ss (up))) (key (if is-up 'up-w64 'dn-w64)) (v (+ 1 (n-of st key))))
+    (progn (insist (or is-up (= ss (down))) "completion counter stream")
+      (insist (= (at a 1) (+ (alias) (* 64 (get st 'rank)) (if is-up 0 16))) "completion counter address")
+      (insist (and (= (at a 2) v) (= v (n-of st (if is-up 'up-sub 'dn-sub)))) "completion counter value, or written before its DMA")
+      (response (put (bump st key) 'queue (append (get st 'queue) (list (cons 'w64 (vec (at a 1) v 0 ss))))) nil))))
+;; Chunk red-pub may be reduced once all uploads and all old downloads are done.
+(def- reducible? ((st map)) -> bool
+  (let ((g (n-of st 'red-pub)))
+    (and (all-seen? st 0 (+ g 1) 0) (or (< g 16) (all-seen? st 2 (- g 15) 0)))))
+;; (offset . bytes) in the message of the chunk that this rank reduces next.
+(def- reducing ((st map)) -> (pair int int)
+  (get (get st 'submitted) (+ (mapped) (slot-at (get st 'rank) (mod (n-of st 'red-pub) 16)))))
+(def- shm-input ((st map) (p int) (n int)) -> str
+  (let* ((g (n-of st 'red-pub)) (j (mod g 16)) (own (+ (mapped) (slot-at (get st 'rank) j))) (x (reducing st))
+         (w (get st 'w)) (r (/ (- p (mapped) 4096) 16777216)) (lo (shard-at (cdr x) (get st 'rank) w)))
+    (progn (insist (and (< r w) (= p (+ (mapped) (slot-at r j) lo)) (= (+ lo n) (shard-at (cdr x) (+ 1 (get st 'rank)) w))) "SHM input shard range")
+      (insist (and (= (get-or (get st 'landed) own -1) g) (reducible? st)) "SHM read before the wait for this chunk's D2H")
+      (clip (rank-input st r) (+ (car x) lo) n))))
+(def- shm-h2d ((st map) (a vec)) -> s/Reply
+  (let* ((p (at a 0)) (n (at a 2)) (w (get st 'w)) (r (get st 'rank)) (g (n-of st 'dn-sub)) (off (- (at a 1) (dst (get st 'dst-size))))
+         (lo (shard-at n r w)) (hi (shard-at n (+ r 1) w)) (gold (clip (get st 'gold) off n)))
+    (progn (insist (= p (+ (mapped) (slot-at w (mod g 16)))) "H2D must use the next output slot")
+      (insist (= g (n-of st 'dn-w64)) "previous H2D has no completion counter")
+      (insist (and (= (+ g 1) (n-of st 'red-pub)) (all-seen? st 1 (+ g 1) 0)) "H2D before every rank reduced its shard")
+      (insist (or (= lo hi) (equal (get-or (get st 'memory) (+ p lo) nil) (clip gold lo (- hi lo)))) "local SHM reduction shard")
+      (enqueue (bump (next-off (put st 'memory (put (get st 'memory) p gold)) 'dn-off off n (get st 'dst-size)) 'dn-sub) 'h2d a))))
+;; Stores: this rank's next preflight record, or its shard of the current chunk.
+(def- shm-store ((st map) (p int) (v str)) -> map
+  (if (< p (+ (mapped) 4096))
+    (let ((seq (+ 1 (n-of st 'pf-pub))))
+      (progn (insist (and (= p (+ (mapped) (pf-at seq (get st 'rank)) 8)) (= (len v) 32)) "SHM preflight record address")
+        (put (put st 'pf-wrote seq) 'pf-wire v)))
+    (let* ((g (n-of st 'red-pub)) (n (cdr (reducing st))) (w (get st 'w)) (r (get st 'rank)) (lo (shard-at n r w)))
+      (progn (insist (and (= p (+ (mapped) (slot-at w (mod g 16)) lo)) (= (+ lo (len v)) (shard-at n (+ r 1) w))) "output shard range")
+        (insist (reducible? st) "output store before an upload, or over a live download")
+        (put st 'red-wrote (+ g 1))))))
+(def- shm-release ((st map) (p int) (v int)) -> s/Reply
+  (let ((off (- p (mapped))) (r (get st 'rank)))
+    (if (>= off 512)
+      (progn (insist (and (= v (+ 1 (n-of st 'pf-pub))) (= off (pf-at v r)) (= (n-of st 'pf-wrote) v)) "preflight counter before its record, or wrong sequence")
+        (response (put st 'pf-pub v) nil))
+      (let ((n (cdr (reducing st))))
+        (progn (insist (and (= off (+ 8 (* 64 r))) (= v (+ 1 (n-of st 'red-pub)))) "reduce counter address or value")
+          (insist (and (reducible? st) (or (= (n-of st 'red-wrote) v) (= (shard-at n r (get st 'w)) (shard-at n (+ r 1) (get st 'w)))))
+            "reduce counter released before the shard")
+          (response (put st 'red-pub v) nil))))))
+(def- wait-ready ((st map) (r int) (q int) (want int)) -> s/Reply
+  (response (put st 'seen (put (get st 'seen) (seen-key r q) want)) nil))
+(def- shm-wait ((st map) (a vec)) -> s/Reply
+  (let* ((off (- (at a 0) (mapped))) (want (at a 1)) (r (mod (/ off 64) 8)) (q (/ (mod off 64) 8)) (local (= r (get st 'rank))) (red (n-of st 'red-pub)))
+    (progn (insist (and (>= off 0) (< r (get st 'w)) (= (at a 2) (dl)) (= (at a 3) (comm)) (= (at a 4) 1)) "counter wait rank, deadline, communicator or epoch")
+      (if (>= off 512)
+        (progn (insist (and (> want 0) (= want (n-of st 'pf-pub)) (= off (pf-at want r))) "preflight wait address or sequence") (wait-ready st r 3 want))
+        (progn (insist (and (= (mod off 8) 0) (< off 512) (<= q 2)
+                         (= want (case q (0 (+ red 1)) (1 red) (else (- red 15)))) (> want 0)) "counter wait value")
+          (insist (<= want (case q (0 (n-of st 'up-w64)) (1 red) (else (n-of st 'dn-w64)))) "wait on work that no rank has submitted")
+          (wait-ready (cond ((not local) st) ((= q 0) (advance st (up) 'up-pub want (get st 'queue) nil))
+                        ((= q 2) (advance st (down) 'dn-pub want (get st 'queue) nil)) (t st)) r q want))))))
+(def- shm-read ((st map) (p int) (n int)) -> str
+  (if (< p (+ (mapped) 4096))
+    (let* ((seq (n-of st 'pf-pub)) (r (mod (/ (- p (mapped)) 64) 8)) (wire (get st 'pf-wire)))
+      (progn (insist (and (= n 32) (= p (+ (mapped) (pf-at seq r) 8))) "SHM preflight record range")
+        (insist (= (get-or (get st 'seen) (seen-key r 3) 0) seq) "preflight record read before its counter")
+        (if (= r (get-or st 'pf-bad -1)) (count-wire wire 5) wire)))
+    (shm-input st p n)))
+;; Setup votes from every rank. Only rank zero names the segment.
+(def- setup-rows ((st map) (local str) (phase int) (r int) (out vec)) -> vec
+  (if (= r (get st 'w)) out
+    (let ((yes (not (and (= r (get-or st 'reject-rank -1)) (= phase (get-or st 'reject-phase 0))))))
+      (setup-rows st local phase (+ r 1)
+        (vec-push out (if (= r (get st 'rank)) local (c/setup-record r phase yes (if (= r 0) "/alien-hr-test" ""))))))))
+;; A yes vote must be true, and phases advance one at a time.
+(def- setup-vote ((st map) (a vec)) -> s/Reply
+  (let* ((v (at a 6)) (rank (get st 'rank)) (phase (+ 1 (n-of st 'phase))) (yes (c/setup-vote v rank phase)))
+    (progn (insist (and (= (at a 0) (comm)) (= (at a 1) (up)) (= (at a 2) (scratch)) (= (at a 3) (host)) (= (at a 4) rank)
+                     (= (at a 5) (get st 'w)) (= (at a 7) (dl)) (>= yes 0)) "setup ABI")
+      (insist (or (= yes 0)
+                (case phase (1 (or (> rank 0) (and (not (null (get st 'names))) (equal (c/setup-name v) "/alien-hr-test"))))
+                  (2 (and (get st 'mapped) (= (tag-count st 'fd-close) 1)))
+                  (else (and (get st 'registered) (get st 'down-live) (get st 'event-live))))) "vote claims unfinished setup")
+      (response (put (if (>= (get-or st 'reject-rank -1) 0) (put st 'trouble t) st) 'phase phase) (setup-rows st v phase 0 (vec))))))
+;; Rank r backs its own input lane and one page-aligned stripe of all 16 outputs.
+(def- stripes? ((ranges list) (w int) (r int) (j int)) -> bool
+  (or (= j 16)
+    (let* ((share (* 4096 (/ 256 w))) (off (* r share)) (n (if (= (+ r 1) w) (- 1048576 off) share)))
+      (and (member (vec (+ (slot-at w j) off) n) ranges) (stripes? ranges w r (+ j 1))))))
+(def- without ((xs list) (x str)) -> list
+  (cond ((null xs) nil) ((equal (car xs) x) (cdr xs)) (t (cons (car xs) (without (cdr xs) x)))))
+(def- shm-unlink ((st map) (name str)) -> s/Reply
+  (progn (insist (member name (get st 'names)) "unlink of a name that this rank does not own")
+    (insist (or (= (n-of st 'phase) 3) (get-or st 'trouble nil)) "unlink before every rank has mapped")
+    (response (put st 'names (without (get st 'names) name)) nil)))
+(def- mock-destruct ((st map) (tag sym) (a vec)) -> s/Reply
+  (let ((x (at a 0)))
+    (progn (insist (clean? st) (cat "destructor before all owning streams drained: " (str tag)))
+      (case tag
+        (event-destroy (progn (insist (and (= x (event)) (get st 'event-live)) "destroy unknown event") (response (put st 'event-live nil) nil)))
+        (stream-destroy (progn (insist (and (= x (down)) (get st 'down-live)) "destroy unknown stream")
+                          (response (put (put st 'down-live nil) 'joined nil) nil)))
+        (host-free (progn (insist (and (= x (host)) (> (get st 'host-size) 0)) "free unknown pinned memory") (response (put st 'host-size 0) nil)))
+        (device-free (progn (insist (and (= x (scratch)) (get st 'scratch-live)) "free unknown scratch") (response (put st 'scratch-live nil) nil)))
+        (host-unregister (progn (insist (and (= x (mapped)) (get st 'registered)) "unregister unknown SHM") (response (put st 'registered nil) nil)))
+        (shm-unmap (progn (insist (and (= x (mapped)) (get st 'mapped) (not (get st 'registered))) "invalid mapped release") (response (put st 'mapped nil) nil)))
+        (else (error "unexpected destructor"))))))
+;; One preflight echo per rank; 'nccl-bad names a rank with another count.
+(def- nccl-rows ((st map) (wire str) (r int) (out vec)) -> vec
+  (if (= r (get st 'w)) out
+    (nccl-rows st wire (+ r 1) (vec-push out (if (= r (get-or st 'nccl-bad -1)) (count-wire wire 5) wire)))))
+(def- mock-call ((st map) (tag sym) (a vec)) -> s/Reply
+  (case tag
+    (clock-ns (response st 30))
+    (ring-exchange (ring-reply st a)) (peer-send (tree-send st a)) (peer-recv (tree-recv st a))
+    (device-alloc (response (put st 'scratch-live t) (scratch)))
+    (host-alloc (response (put st 'host-size (at a 0)) (host)))
+    (stream-create (response (put st 'down-live t) (down)))
+    (event-create (response (put st 'event-live t) (event)))
+    (group-abort (progn (insist (= (at a 0) (comm)) "abort uses owned communicator") (response st nil)))
+    ((stream-drain stream-drain-until) (progn (insist (if (eq tag 'stream-drain-until) (= (at a 1) (dl)) (> (at a 1) 0)) "bounded stream wait")
+        (response (drain-mock st (at a 0)) nil)))
+    (event-record (progn (insist (and (= (at a 0) (event)) (= (at a 1) (down)) (get st 'event-live)) "record event on private stream")
+                    (insist (and (= (n-of st 'dn-w64) (n-of st 'up-w64)) (= (n-of st 'red-pub) (n-of st 'up-w64)) (= (n-of st 'dn-off) 0)
+                        (= (n-of st 'up-off) 0)) "join before all chunks")
+                    (response (put st 'recorded t) nil)))
+    (stream-wait-event (progn (insist (and (= (at a 0) (up)) (= (at a 1) (event)) (get st 'recorded)) "compute stream misses event join")
+                         (response (put (put (put st 'recorded nil) 'joined t) 'joined-at (n-of st 'dn-sub)) nil)))
+    (d2h (if (get st 'mapped) (shm-d2h st a) (enqueue st tag a)))
+    (h2d (if (get st 'mapped) (shm-h2d st a) (enqueue st tag a)))
+    (host-write (let ((p (at a 0)) (v (at a 1)))
+      (progn (insist (and (host-range? st p (len v)) (not (pending-overlap? (get st 'queue) p (len v)))) "host write overlaps in-flight DMA")
+        (let ((next (if (and (get st 'mapped) (>= p (mapped))) (shm-store st p v) st)))
+          (response (put next 'memory (put (get next 'memory) p v)) nil)))))
+    (host-read (let ((p (at a 0)) (n (at a 1)))
+      (progn (insist (host-range? st p n) "host read span")
+        (response st (if (and (get st 'mapped) (>= p (mapped))) (shm-read st p n)
+                       (let ((v (get-or (get st 'memory) p nil)))
+                         (progn (insist (and (stringp v) (= (len v) n) (not (pending-overlap? (get st 'queue) p n))) "host read before queue drains") v)))))))
+    (nccl-preflight (progn (insist (and (= (at a 0) (comm)) (= (at a 1) (up)) (= (at a 2) (get st 'rank)) (= (at a 3) (get st 'w))
+                                     (= (len (at a 4)) 32) (= (at a 5) (dl))) "NCCL wire layout")
+                      (response st (nccl-rows st (at a 4) 0 (vec)))))
+    (setup-allgather (setup-vote st a))
+    (shm-create (progn (insist (and (= (get st 'rank) 0) (= (at a 0) 0) (= (at a 1) 1) (= (at a 2) (shm-size (get st 'w))) (= (at a 3) 4096)) "shm sizing")
+                  (response (put st 'names (cons "/alien-hr-test" (get st 'names))) "/alien-hr-test")))
+    (shm-open (progn (insist (and (= (n-of st 'phase) 1) (equal (at a 0) "/alien-hr-test") (= (at a 1) (shm-size (get st 'w)))) "shm name, size and phase")
+                (response st (get-or st 'fd 0))))
+    (shm-fallocate (progn (insist (and (= (at a 0) 0) (= (len (at a 1)) 17) (member (vec (slot-at (get st 'rank) 0) 16777216) (at a 1))
+                                   (stripes? (at a 1) (get st 'w) (get st 'rank) 0)) "fallocate fd and ranges") (response (put st 'backed t) nil)))
+    (fd-close (progn (insist (= (at a 0) 0) "descriptor zero closes; negatives never close") (response st nil)))
+    (shm-map (progn (insist (and (= (at a 0) 0) (= (at a 1) (shm-size (get st 'w))) (get-or st 'backed nil)) "map a backed fd") (response
+        (put st 'mapped t) (mapped))))
+    (shm-unlink (shm-unlink st (at a 0)))
+    (host-register (progn (insist (and (= (n-of st 'phase) 2) (= (at a 0) (mapped)) (= (at a 1) (shm-size (get st 'w))) (= (at a 2) 3)) "DEVICEMAP registration")
+                     (response (put st 'registered t) nil)))
+    (host-alias (progn (insist (and (= (at a 0) (mapped)) (get st 'registered)) "get registered alias") (response st (alias))))
+    (comm-order (progn (insist (and (= (at a 0) (comm)) (= (at a 1) (up)) (= (at a 2) (dl))) "communicator order arguments")
+                  (response (put st 'ordered (n-of st 'pf-pub)) nil)))
+    (stream-write64 (shm-w64 st a))
+    (counter-release (shm-release st (at a 0) (at a 1)))
+    (counter-wait (shm-wait st a))
+    ((event-destroy stream-destroy host-free device-free host-unregister shm-unmap) (mock-destruct st tag a))
+    (else (error (cat "mock received unknown tag " (str tag))))))
+(impl (s/HostredDriver Mock !pure)
+  (def capture-state ((d Mock) (st map) (ss int)) -> s/Reply
+    (progn (insist (known-stream? st ss) "capture observation with invalid handle")
+      (let* ((next (record st 'capture-state (vec ss))) (rc (fault next 'capture-state)))
+        (if (not (= rc 0)) (report next rc) (response next (if (= ss (get-or st 'captured -1)) 1 0))))))
+  (def hostred-call ((d Mock) (st map) (tag sym) (a vec)) -> s/Reply
+    (let* ((next (record st tag a)) (rc (fault next tag)))
+      (cond ((not (= rc 0)) (report (put next 'trouble t) rc))
+        ((eq tag (get-or st 'zero 'none)) (response (put next 'trouble t) 0))
+        (t (mock-call next tag a))))))
+
+;; Fixtures scope high-word tensor handles and addresses to monotonic owners.
+(def- max-input ((inputs vec) (i int) (n int)) -> int
+  (if (= i (len inputs)) n (max-input inputs (+ i 1) (c/larger n (len (c/vec-at inputs i))))))
+(def- overlay ((base map) (extra map) (ks list)) -> map
+  (if (null ks) base (overlay (put base (car ks) (get extra (car ks))) extra (cdr ks))))
+(def- fixture ((mode sym) (rank int) (dt int) (inputs vec) (n int) (opts map)) -> vec
+  (let* ((w (len inputs)) (es (c/width dt)) (cap (max-input inputs 0 0))
+         (chunk (c/smaller (c/chunk-bytes cap) (* es (/ 1048576 (* es w)))))
+         (cookie (map 'trace nil 'counts (map) 'queue nil 'drained (map) 'memory (map) 'submitted (map) 'output (map)
+                   'seen (map) 'landed (map) 'names nil
+                   'host-size 0 'mapped nil 'registered nil 'scratch-live nil 'down-live nil 'event-live nil 'joined nil
+                   'w w 'rank rank 'inputs inputs 'dst-size n 'chunk chunk 'es es 'dt dt))
+         (cookie (overlay cookie opts (map-keys opts)))
+         (r (s/open-session (s/new-registry) (up) (list (other)) 1 cookie 0))
+         (st (s/step-value r)) (id (get st 'session-id))
+         (a (s/attach-group st id 0 (comm) rank w mode 100 t nil))
+         (b (h/bind-buffer (s/step-state a) id (hin) (src) (len (rank-input cookie rank)) dt))
+         (d (h/bind-buffer (s/step-state b) id (hout) (dst n) n dt)))
+    (progn (insist (and (= (s/step-status a) 0) (= (s/step-status b) 0) (= (s/step-status d) 0)) "fixture allocation")
+      (vec (s/step-state d) id (s/step-value a) (s/step-state r) (s/step-value b) (s/step-value d)))))
+;; A successful SHM call must leave every download joined to the compute stream.
+(def- run ((f vec) (kind int) (seq int) (op int)) -> s/Step
+  (let ((r (h/collective! (make-Mock t) (at f 0) (at f 1) (at f 2) kind seq op (at f 4) (at f 5))))
+    (progn (insist (or (not (= (s/step-status r) 0)) (= (n-of (cookie r) 'joined-at) (n-of (cookie r) 'dn-sub))) "call returns before the final stream join") r)))
+(def- dispatch ((f vec) (wire str) (args any)) -> s/Step
+  (h/dispatch! (make-Mock t) (at f 0) (at f 1) (at f 2) (h/register-verbs (map)) wire args))
+(def- replace-state ((f vec) (st map)) -> vec (vec-set f 0 st))
+(def- configure-mock ((f vec) (k sym) (v any)) -> vec
+  (let ((st (at f 0))) (replace-state f (put st 'cookie (put (get st 'cookie) k v)))))
+(def- close ((f vec) (st map)) -> s/Step (h/close-group! (make-Mock t) st (at f 1) (at f 2)))
+(def- actual ((st map) (i int) (n int) (out !strbuf)) -> str
+  (if (= i n) (strbuf-to-str out)
+    (let ((part (get-or (get st 'output) i nil)))
+      (if (not (and (stringp part) (> (len part) 0) (<= (+ i (len part)) n))) (error "[FAIL] missing DMA output")
+        (actual st (+ i (len part)) n (strbuf-push-str! out part))))))
+(def- expect-result ((f vec) (r s/Step) (data str) (label str)) -> int
+  (let* ((a (ok (= (s/step-status r) 0) (cat label " submitted: " (str (s/step-status r)))))
+         (done (close f (s/step-state r)))
+         (b (ok (= (s/step-status done) 0) (cat label " teardown")))
+         (cc (cookie done)) (v (actual cc 0 (len data) (strbuf-new (len data)))))
+    (+ a b (ok (equal data v) (cat label " bytes"))
+      (ok (and (= (get cc 'host-size) 0) (not (get cc 'down-live)) (not (get cc 'event-live))) (cat label " no live resources")))))
+
+;; Independent literal expectations for every operation and supported dtype.
+(def- float-case ((dt int)) -> vec
+  (case dt
+    (0 (vec '(0x3f800000 0xc0000000 0x80000000 0x7f800123 0x7f800000 0x3f800000)
+            '(0x40000000 0xc0800000 0 0x40000000 0xff800000 0x40000000)
+            '(0x40400000 0xc0c00000 0x80000000 0x40800000 0 0x40400000)
+            '(0x40c00000 0xc1400000 0 0x7fc00123 0xffc00000 0x40c00000)
+            '(0x40000000 0xc0800000 0 0x7fc00123 0xffc00000 0x40000000)
+            '(0x40400000 0xc0000000 0 0x40800000 0x7f800000 0x40400000)
+            '(0x3f800000 0xc0c00000 0x80000000 0x40000000 0xff800000 0x3f800000)))
+    (8 (vec '(0x3f80 0xc000 0x8000 0x7f85 0x7f80 0x3f80) '(0x4000 0xc080 0 0x4000 0xff80 0x4000)
+            '(0x4040 0xc0c0 0x8000 0x4080 0 0x4040) '(0x40c0 0xc140 0 0x7fc5 0xffc0 0x40c0)
+            '(0x4000 0xc080 0 0x7fc5 0xffc0 0x4000) '(0x4040 0xc000 0 0x4080 0x7f80 0x4040)
+            '(0x3f80 0xc0c0 0x8000 0x4000 0xff80 0x3f80)))
+    (else (vec '(0x3c00 0xc000 0x8000 0x7c05 0x7c00 0x3c00) '(0x4000 0xc400 0 0x4000 0xfc00 0x4000)
+            '(0x4200 0xc600 0x8000 0x4400 0 0x4200) '(0x4600 0xca00 0 0x7e05 0xfe00 0x4600)
+            '(0x4000 0xc400 0 0x7e05 0xfe00 0x4000) '(0x4200 0xc000 0 0x4400 0x7c00 0x4200)
+            '(0x3c00 0xc600 0x8000 0x4000 0xfc00 0x3c00)))))
+(def- int-case ((lo int) (hi int) (third int)) -> vec
+  (vec (list 1 -2 hi lo) '(2 -4 1 -1) '(3 -6 0 1) (list 6 -12 lo lo) (list 2 -4 third third)
+    (list 3 -2 hi 1) (list 1 -6 0 lo)))
+(def- matrix ((dts list) (op int) (rank int) (total int)) -> int
+  (cond ((null dts) total) ((= op 4) (matrix (cdr dts) 0 0 total))
+    ((= rank 3) (matrix dts (+ op 1) 0 total))
+    (t (let* ((dt (car dts)) (es (c/width dt))
+              (v (case dt (2 (int-case -2147483648 2147483647 -715827882))
+                    (4 (int-case -9223372036854775808 9223372036854775807 -3074457345618258602))
+                    (else (float-case dt))))
+              (ins (vec (words (at v 0) es) (words (at v 1) es) (words (at v 2) es)))
+              (gold (words (c/vec-at v (+ op 3)) es))
+              (mode (if (= (mod op 2) 1) 'tree 'ring))
+              (f (fixture mode rank dt ins (len gold) (map 'tree-op op)))
+              (x (expect-result f (run f 1 0 op) gold (cat "matrix dtype=" (str dt) " op=" (str op) " rank=" (str rank)))))
+         (matrix dts op (+ rank 1) (+ total x))))))
+(def- float-edges () -> int
+  (+ (ok (equal (c/reduce-bytes (vec (words '(0x4b800000) 4) (words '(0x3f800000) 4) (words '(0xcb800000) 4)) 0 0 4)
+                (words '(0) 4)) "round each f32 add (rank order)")
+     (ok (equal (c/reduce-bytes (vec (words '(0x7f7fffff 0x80000000) 4) (words '(0x7f7fffff 0x80000000) 4)) 0 1 8)
+                (words '(0x7f800000 0x80000000) 4)) "AVG uses post-sum scale and retains -0")
+     (ok (equal (c/reduce-bytes (vec (words '(0x3f80 0x3f81 0x0001) 2) (words '(0x3b80 0x3b80 0x0002) 2)) 8 0 6)
+                (words '(0x3f80 0x3f82 0x0003) 2)) "BF16 nearest-even ties and subnormals")
+     (ok (equal (c/reduce-bytes (vec (words '(0x7f85 0xff81) 2)) 8 0 4) (words '(0x7fc5 0xffc1) 2)) "one-rank BF16 quiets a signaling NaN")
+     (ok (equal (c/reduce-bytes (vec (words '(0x3c00 0x3c01 0x0001) 2) (words '(0x1000 0x1000 0x0002) 2)) 7 0 6)
+                (words '(0x3c00 0x3c02 0x0003) 2)) "FP16 nearest-even ties and subnormals")))
+(def- schedule-cases () -> int
+  (let* ((a (words '(10 20 30 40 50) 4)) (b (words '(1 2 3 4 5) 4)) (d (words '(2 3 4 5 6) 4))
+         (f (fixture 'ring 1 2 (vec a b d) 8 (map)))
+         (ok-scatter (expect-result f (run f 3 0 0) (words '(25 37) 4) "uneven reduce-scatter"))
+         (a (words '(11) 4)) (b (words '(7 8) 4)) (d "") (f (fixture 'tree 2 2 (vec a b d) 12 (map)))
+         (ok-gather (expect-result f (run f 2 1 0) (words '(11 7 8) 4) "uneven allgather from empty rank"))
+         (bar (run f 5 2 0)))
+    (+ ok-scatter ok-gather (ok (= (s/step-status bar) 0) "barrier exchange")
+      (ok (= (tag-count (cookie bar) 'stream-drain) 2) "barrier drains borrowed streams"))))
+(def- chunk-cases () -> int
+  (let* ((one (text/repeat "!" 131072)) (two (text/repeat "+" 131072))
+         (a (cat one (words '(13) 4))) (b (cat two (words '(-8) 4)))
+         (gold (cat (text/repeat "L" 131072) (words '(5) 4)))
+         (f (fixture 'ring 0 2 (vec a b) (len gold) (map))) (r (run f 1 0 0)))
+    (+ (expect-result f r gold "double-buffer 3 chunks with odd tail")
+       (ok (and (= (tag-count (cookie r) 'd2h) 3) (= (tag-count (cookie r) 'h2d) 3)
+                (= (tag-count (cookie r) 'stream-wait-event) 1)) "chunk count and final join"))))
+(def- trivial-fixture ((opts map)) -> vec
+  (fixture 'ring 0 2 (vec (words '(1 2 3) 4) (words '(3 2 1) 4)) 12 opts))
+(def- refusal ((r s/Step) (rc int) (label str)) -> int
+  (+ (ok (= (s/step-status r) rc) (cat label " status")) (ok (= (total-calls (cookie r)) 0) (cat label " no calls"))))
+(def- guards () -> int
+  (let* ((f (trivial-fixture (map))) (st (at f 0)) (id (at f 1)) (ref (at f 2))
+         (new (s/open-session (at f 3) (up) (list (other)) 1 (get st 'cookie) 0))
+         (st2 (s/step-value new)) (id2 (get st2 'session-id))
+         (a (s/attach-group st2 id2 0 (comm) 0 2 'ring 100 t nil))
+         (foreign (h/dispatch! (make-Mock t) (s/step-state a) id ref (h/register-verbs (map)) "DIST_ALLREDUCE" 7))
+         (cross (h/dispatch! (make-Mock t) (s/step-state a) id2 ref (h/register-verbs (map)) "DIST_ALLREDUCE" 7))
+         (b2 (h/bind-buffer (s/step-state a) id2 (hin) (src) 12 2))
+         (d2 (h/bind-buffer (s/step-state b2) id2 (hout) (dst 12) 12 2))
+         (cross-tensor (h/collective! (make-Mock t) (s/step-state d2) id2 (s/step-value a) 'bad 'bad 'bad (at f 4) (s/step-value d2)))
+         (p (s/open-session (s/step-state new) (up) nil 0 (get st 'cookie) 700))
+         (fresh (s/step-value p)) (pf (vec fresh (get fresh 'session-id) nil))
+         (bad (h/collective! (make-Mock t) st id ref 1 0 0 0 (at f 5)))
+         (cap (dispatch (replace-state f (put st 'capture t)) "DIST_ALLREDUCE" 'bad))
+         (live (run (configure-mock f 'captured (other)) 1 0 0))
+         (changed (s/set-compute-stream! (make-Mock t) st id (other) 100)))
+    (+ (ok (> id2 id) "global allocator increments session ID")
+       (refusal foreign (s/foreign) "ownership before raw parsing") (refusal cross (s/stale) "cross-session group ticket")
+       (refusal cross-tensor (s/stale) "cross-session tensor ticket with same local handle")
+       (refusal (dispatch pf "DIST_HOSTRED" 7) (s/poisoned) "fresh poisoned session before parsing and lookup")
+       (refusal (dispatch (replace-state f (s/poison st 700)) "DIST_ALLREDUCE" 7) (s/poisoned) "poison before parsing")
+       (refusal cap (s/capturing) "cached capture before parsing")
+       (refusal (dispatch (replace-state f (put st 'capture-stuck t)) "DIST_ALLREDUCE" 7) (s/capturing) "stuck capture before parsing")
+       (refusal (s/call! (make-Mock t) st 'd2h (vec 0 (src) 12 (up))) (s/invalid) "zero pinned destination at adapter boundary")
+       (refusal (s/call! (make-Mock t) st 'd2h (vec (host) (src) 12 0)) (s/invalid) "zero stream at adapter boundary")
+       (refusal (s/set-compute-stream! (make-Mock t) st id 0 100) (s/invalid) "zero compute stream on change")
+       (ok (and (= (s/step-status changed) 0) (= (get (s/step-state changed) 'stream) (other))
+                (member (up) (get (s/step-state changed) 'streams)) (= (tag-count (cookie changed) 'stream-drain) 2))
+          "compute stream change drains and retains previous owner")
+       (ok (and (= (s/step-status live) (s/capturing)) (= (total-calls (cookie live)) 2)
+                (= (tag-count (cookie live) 'capture-state) 2)) "live capture permits only observations")
+       (refusal bad (s/stale) "handle zero")
+       (refusal (h/bind-buffer st id 33 0 4 2) (s/invalid) "zero device pointer")
+       (refusal (h/bind-buffer st id 0 (src) 4 2) (s/invalid) "zero bound handle")
+       (refusal (h/bind-buffer st id 33 (- (c/u64-end) 3) 4 2) (s/invalid) "address+bytes overflow")
+       (ok (= (s/step-status (s/open-session (at f 3) 0 nil 0 (map) 0)) (s/invalid)) "stream zero")
+       (ok (and (c/span? 9223372036854775808 9223372036854775808) (c/span? (src) 12)
+                (not (c/span? 9223372036854775808 9223372036854775809))) "64-bit end arithmetic")
+       (ok (equal (s/step-value (dispatch f "DIST_HOSTRED" (vec "0" "0"))) "hostred_bytes=0") "zero config is not omitted")
+       (ok (equal (s/step-value (dispatch f "DIST_HOSTRED" (vec "0" "-1"))) "hostred_bytes=1") "-1 restores env threshold")
+       (expect-result f (dispatch f "DIST_ALLREDUCE" (vec "0" "0" "sum" (str (hin)) (str (hout))))
+                      (words '(4 4 4) 4) "wide handles through static dispatcher"))))
+(def- fatal-tests ((codes list) (total int)) -> int
+  (if (null codes) total
+    (let* ((rc (car codes)) (f (trivial-fixture (map 'faults (map 'd2h rc)))) (r (run f 1 0 0))
+           (next (s/step-state r)) (cc (cookie r)) (again (dispatch (replace-state f next) "DIST_HOSTRED" 5))
+           (end (close f next)))
+      (fatal-tests (cdr codes)
+        (+ total (ok (and (= (s/step-status r) rc) (= (get next 'cause) rc)
+                          (eq (car (car (get cc 'trace))) 'd2h) (> (get cc 'host-size) 0)) (cat "sticky fault " (str rc)))
+                 (ok (and (= (s/step-status again) (s/poisoned)) (= (s/step-status end) (s/poisoned))
+                          (= (total-calls (cookie end)) (total-calls cc)) (= (total-calls (cookie again)) (total-calls cc)))
+                     (cat "no adapter calls after " (str rc))))))))
+(def- ordinary-tests ((codes list) (total int)) -> int
+  (if (null codes) total
+    (let* ((rc (car codes)) (f (trivial-fixture (map 'faults (map 'd2h rc)))) (r (run f 1 0 0)) (end (close f (s/step-state r))))
+      (ordinary-tests (cdr codes) (+ total
+        (ok (and (= (s/step-status r) rc) (= (get (s/step-state r) 'cause) 0) (= (tag-count (cookie r) 'group-abort) 1))
+            (cat "nonsticky " (str rc)))
+        (ok (and (= (s/step-status end) 0) (= (tag-count (cookie end) 'host-free) 1)) "ordinary fault allows explicit teardown"))))))
+(def- safety-errors () -> int
+  (let* ((f (trivial-fixture (map 'faults (map 'stream-drain-until 900)))) (p (run f 1 0 0)) (end (close f (s/step-state p)))
+         (f2 (trivial-fixture (map 'faults (map 'event-create 704 'host-free 713)))) (failed (run f2 1 0 0))
+         (f3 (trivial-fixture (map 'zero 'stream-create))) (bad (run f3 1 0 0))
+         (f4 (trivial-fixture (map 'faults (map 'ring-exchange -124)))) (timed (run f4 1 0 0))
+         (f5 (trivial-fixture (map 'faults (map 'ring-exchange -125)))) (disco (run f5 1 0 0))
+         (f6 (trivial-fixture (map 'wrong-rank t))) (rank (run f6 1 0 0))
+         (f7 (trivial-fixture (map 'wrong-epoch t))) (epoch (run f7 1 0 0))
+         (f8 (trivial-fixture (map 'wire-mismatch t))) (seq (run f8 1 0 0))
+         (q (run (configure-mock (trivial-fixture (map)) 'faults (map 'capture-state 900)) 1 0 0)))
+    (+ (ok (and (= (s/step-status p) 900) (= (get (s/step-state p) 'cause) 900) (not (null (get (cookie p) 'queue)))
+                (= (total-calls (cookie p)) (total-calls (cookie end))) (= (tag-count (cookie end) 'host-free) 0)) "900 wait quarantines pinned DMA")
+       (ok (and (= (s/step-status failed) 704) (= (get (s/step-state failed) 'cause) 713)
+                (= (tag-count (cookie failed) 'host-free) 1)) "cleanup failure preserves first CUDA code")
+       (ok (and (= (s/step-status bad) (s/malformed)) (= (tag-count (cookie bad) 'event-create) 0)
+                (= (tag-count (cookie bad) 'stream-destroy) 0)) "refuse zero driver stream result")
+       (ok (and (= (s/step-status timed) -124) (= (tag-count (cookie timed) 'group-abort) 1)) "bounded timeout abort")
+       (ok (and (= (s/step-status disco) -125) (= (tag-count (cookie disco) 'group-abort) 1)) "disconnect abort")
+       (ok (and (= (s/step-status rank) (s/mismatch)) (= (tag-count (cookie rank) 'd2h) 0)) "wrong rank before DMA")
+       (ok (and (= (s/step-status epoch) (s/mismatch)) (= (tag-count (cookie epoch) 'd2h) 0)) "wrong epoch before DMA")
+       (ok (and (= (s/step-status seq) (s/mismatch)) (= (tag-count (cookie seq) 'd2h) 0)) "wire seq mismatch before DMA")
+       (ok (and (= (s/step-status q) 900) (= (get (s/step-state q) 'cause) 900) (= (total-calls (cookie q)) 1))
+           "status 900 from capture observation quarantines immediately"))))
+(def- shm-loop ((f vec) (seq int) (end int)) -> s/Step
+  (let ((r (run f 1 seq 0)))
+    (if (or (not (= (s/step-status r) 0)) (= seq end)) r
+      (shm-loop (replace-state f (s/step-state r)) (+ seq 1) end))))
+(def- shm-cases () -> int
+  (let* ((a (words '(0x3f800000 0x40000000 0x40400000 0x40800000 0 0 0 0x80000000) 4))
+         (b (words '(0x40000000 0x40000000 0x3f800000 0x3f800000 0 0 0 0x80000000) 4))
+         (gold (words '(0x40400000 0x40800000 0x40800000 0x40a00000 0 0 0 0x80000000) 4))
+         (f (fixture 'shm 0 0 (vec a b) (len gold) (map 'gold gold)))
+         (r (shm-loop f 0 17)) (cc (cookie r))
+         (again (run (replace-state f (s/step-state r)) 1 17 0))
+         (off (dispatch (replace-state f (s/step-state r)) "DIST_HOSTRED" (vec "0" "0")))
+         (fb (run (replace-state f (s/step-state off)) 1 18 0))
+         (r1 (fixture 'shm 1 0 (vec a b) (len gold) (map 'gold gold)))
+         (r1-tests (expect-result r1 (run r1 1 0 0) gold "SHM rank1 shard"))
+         (en (run (configure-mock f 'faults (map 'shm-fallocate -120)) 1 0 0))
+         (fd (run (configure-mock f 'fd -1) 1 0 0))
+         (p (run (configure-mock f 'faults (map 'counter-wait 900)) 1 0 0))
+         (captured (configure-mock (replace-state f (s/step-state r)) 'captured (down)))
+         (cap (close captured (at captured 0)))
+         (setup-cleanup (run (configure-mock f 'faults (map 'host-register 704 'shm-unmap 713)) 1 0 0)))
+    (+ (expect-result f r gold "SHM slot wrap and rank0 shard") r1-tests
+      (ok (and (= (tag-count cc 'setup-allgather) 3) (= (tag-count cc 'nccl-preflight) 1)
+               (= (tag-count cc 'comm-order) 17) (= (tag-count cc 'fd-close) 1) (= (tag-count cc 'shm-unlink) 1)
+               (= (tag-count cc 'counter-wait) (+ (* 18 4) (* 17 2) 4))) "SHM setup, ready preflight ring and prior-slot waits")
+      (ok (and (= (s/step-status again) (s/invalid)) (= (total-calls (cookie again)) (total-calls cc))) "sequence replay refused")
+      (ok (and (= (s/step-status fb) (s/fallback)) (= (tag-count (cookie fb) 'counter-release) (+ 1 (tag-count cc 'counter-release)))
+               (= (tag-count (cookie fb) 'd2h) 18)) "ready fallback still negotiates SHM preflight")
+      (ok (and (= (s/step-status en) (s/fallback)) (= (tag-count (cookie en) 'setup-allgather) 3)
+               (= (tag-count (cookie en) 'host-free) 1) (= (tag-count (cookie en) 'd2h) 0)) "ENOSPC agrees fallback and cleans up")
+      (ok (and (= (s/step-status fd) (s/fallback)) (= (tag-count (cookie fd) 'fd-close) 0)
+               (= (tag-count (cookie fd) 'shm-fallocate) 0)) "negative POSIX descriptor never used")
+      (ok (and (= (s/step-status p) 900) (= (get (s/step-state p) 'cause) 900) (= (tag-count (cookie p) 'group-abort) 0)
+               (not (null (get (cookie p) 'queue))) (= (tag-count (cookie p) 'shm-unmap) 0)) "SHM wait 900 retains registered DMA")
+      (ok (and (= (s/step-status setup-cleanup) 704) (= (get (s/step-state setup-cleanup) 'cause) 713))
+        "SHM setup keeps local error if fallback cleanup fails")
+      (ok (and (= (s/step-status cap) (s/capturing)) (= (total-calls (cookie cap)) (+ 1 (total-calls cc)))
+               (get (cookie cap) 'registered)) "teardown refuses live private-stream capture"))))
+;; One hard 16-byte unit per rank: rounding that depends on rank order, exact
+;; cancellation, BF16 subnormals, -0, ties, overflow, a NaN payload and decimals.
+(def- hard-unit ((dt int) (r int)) -> list
+  (c/vec-at (if (= dt 8)
+        (vec '(0x4380 0x4b80 0x0001 0x8000 0x3f81 0x7f7f 0x3f80 0x3dcd) '(0x3f80 0x3f80 0x0002 0x8000 0x3b80 0x7f7f 0x7f85 0x3e4d)
+             '(0x3f80 0xcb80 0x0003 0x8000 0x3b80 0xff00 0x3f80 0xbf33) '(0x3f80 0x3f80 0x0004 0x8000 0x3b80 0xff00 0x3f80 0x3fa6)
+             '(0x3f80 0x3f80 0x0005 0x8000 0x3b80 0xff00 0x3f80 0x403a) '(0x3f80 0x3f80 0x0006 0x8000 0x3b80 0xff00 0x3f80 0xc0a3)
+             '(0x3f80 0x3f80 0x0007 0x8000 0x3b80 0xff00 0x3f80 0x3f1a) '(0x3f80 0x3f80 0x0008 0x8000 0x3b80 0xff00 0x3f80 0x4053))
+        (vec '(0x4b800000 0x3dcccccd 0x7f7fffff 0x3f800000) '(0x3f800000 0x3e4ccccd 0x7f7fffff 0x7f800123)
+             '(0xcb800000 0xbf333333 0xff000000 0x3f800000) '(0x3f800000 0x3fa66666 0xff000000 0x3f800000)
+             '(0x3f800000 0x4039999a 0xff000000 0x3f800000) '(0x3f800000 0xc0a33333 0xff000000 0x3f800000)
+             '(0x3f800000 0x3f19999a 0xff000000 0x3f800000) '(0x3f800000 0x40533333 0xff000000 0x3f800000))) r))
+;; Literal output of the C rt_hr_reduce_bufs (scalar, AVX2 and AVX-512 agree).
+(def- hard-gold ((dt int) (w int) (op int)) -> list
+  (c/vec-at (if (= dt 8)
+        (vec '(0x4381 0x0000 0x0006 0x8000 0x3f82 0x7f80 0x7fc5 0xbecc) '(0x42ac 0x0000 0x0002 0x8000 0x3ead 0x7f80 0x7fc5 0xbe08)
+             '(0x4382 0x3f80 0x000a 0x8000 0x3f82 0x7f80 0x7fc5 0x3f66) '(0x4282 0x3e80 0x0002 0x8000 0x3e82 0x7f80 0x7fc5 0x3e66)
+             '(0x4384 0x40a0 0x0024 0x8000 0x3f84 0x7f80 0x7fc5 0x4027) '(0x4204 0x3f20 0x0004 0x8000 0x3e04 0x7f80 0x7fc5 0x3ea7))
+        (vec '(0x00000000 0xbecccccc 0x7f800000 0x7fc00123) '(0x00000000 0xbe088888 0x7f800000 0x7fc00123)
+             '(0x3f800000 0x3f666666 0x7f800000 0x7fc00123) '(0x3e800000 0x3e666666 0x7f800000 0x7fc00123)
+             '(0x40a00000 0x40266668 0x7f800000 0x7fc00123) '(0x3f200000 0x3ea66668 0x7f800000 0x7fc00123)))
+    (+ op (case w (3 0) (4 2) (else 4)))))
+;; Two easy units follow: element i holds rank + 4 + i, so any shift is visible.
+(def- easy ((dt int) (base f64) (scale f64) (i int) (acc list)) -> list
+  (if (< i 0) acc
+    (let ((u (f64->f32-bits (f64+ base (f64* scale (f64 (+ i 4)))))))
+      (easy dt base scale (- i 1) (cons (if (= dt 8) (/ u 65536) u) acc)))))
+;; Repeat the 48-byte period. No chunk or shard boundary is a multiple of it.
+(def- spread ((unit str) (n int)) -> str
+  (sub (text/repeat unit (c/index (+ 1 (/ n 48)))) 0 (c/index n)))
+(def- block-row ((dt int) (r int) (n int)) -> str
+  (let ((es (c/width dt))) (spread (words (append (hard-unit dt r) (easy dt (f64 r) 1.0 (- (/ 32 es) 1) nil)) es) n)))
+(def- block-gold ((dt int) (w int) (op int) (n int)) -> str
+  (let* ((es (c/width dt)) (mid (f64/ (f64 (- w 1)) 2.0)) (k (if (= op 1) 1.0 (f64 w))))
+    (spread (words (append (hard-gold dt w op) (easy dt (f64* mid k) k (- (/ 32 es) 1) nil)) es) n)))
+(def- block-rows ((dt int) (w int) (n int) (r int) (out vec)) -> vec
+  (if (= r w) out (block-rows dt w n (+ r 1) (vec-push out (block-row dt r n)))))
+(def- block-fixture ((mode sym) (rank int) (w int) (dt int) (op int) (n int) (opts map)) -> vec
+  (fixture mode rank dt (block-rows dt w n 0 (vec)) n (put opts 'gold (block-gold dt w op n))))
+;; Every local rank of 3, 4 and 8, three chunks each. The 32-byte tail chunk
+;; leaves some shards empty. Ring mode reuses the data on its boundary ranks.
+(def- block-matrix ((ws list) (dt int) (op int) (rank int) (total int)) -> int
+  (cond ((null ws) total) ((= op 2) (if (= dt 0) (block-matrix ws 8 0 0 total) (block-matrix (cdr ws) 0 0 0 total)))
+    ((= rank (car ws)) (block-matrix ws dt (+ op 1) 0 total))
+    (t (let* ((w (car ws)) (n 131104) (label (cat "blocks w=" (str w) " dtype=" (str dt) " op=" (str op) " rank=" (str rank)))
+              (gold (block-gold dt w op n)) (f (block-fixture 'shm rank w dt op n (map))) (r (run f 1 0 op)) (cc (cookie r))
+              (x (expect-result f r gold (cat "SHM " label)))
+              (y (ok (and (= (tag-count cc 'd2h) 3) (= (tag-count cc 'h2d) 3) (= (tag-count cc 'stream-write64) 6)
+                       (= (tag-count cc 'counter-wait) (* 6 w)) (= (tag-count cc 'shm-unlink) (if (= rank 0) 1 0))) (cat label " call counts")))
+              (z (if (or (= rank 0) (= rank (- w 1)))
+                   (let ((g (block-fixture 'ring rank w dt op n (map)))) (expect-result g (run g 1 0 op) gold (cat "ring " label))) 0)))
+         (block-matrix ws dt op (+ rank 1) (+ total x y z))))))
+;; Six 3-chunk calls reuse slots across a call boundary; an 18-chunk call reuses
+;; two of them inside one call. Old downloads gate the reuse on every rank.
+(def- wrap-cases () -> int
+  (let* ((n 131104) (f (block-fixture 'shm 1 3 8 0 n (map))) (r (shm-loop f 0 5)) (big 17825808)
+         (f2 (block-fixture 'shm 5 8 0 0 big (map 'shm-chunk 1048576))) (r2 (run f2 1 0 0))
+         (f3 (block-fixture 'ring 2 4 8 1 n (map))) (r3 (run (replace-state f3 (s/step-state (run f3 1 0 1))) 1 1 1)))
+    (+ (expect-result f r (block-gold 8 3 0 n) "slot reuse across calls")
+      (ok (= (tag-count (cookie r) 'counter-wait) (+ (* 5 3) (* 18 6) (* 2 3))) "only reused slots wait for old downloads")
+      (expect-result f2 r2 (block-gold 0 8 0 big) "slot reuse inside one call")
+      (expect-result f3 r3 (block-gold 8 4 1 n) "ring slots reused across calls")
+      (ok (and (= (tag-count (cookie r2) 'd2h) 18) (= (tag-count (cookie r2) 'counter-wait) (* 8 (+ 18 18 2)))) "18 chunks, two reused slots"))))
+(def- tiny ((rank int) (w int) (opts map)) -> vec (block-fixture 'shm rank w 0 0 48 opts))
+;; Tags of the calls after call number i, oldest first.
+(def- after-call ((cc map) (rows list) (n int) (acc list)) -> list
+  (if (= n 0) acc (after-call cc (cdr rows) (- n 1) (cons (car (car rows)) acc))))
+(def- tail-tags ((cc map) (i int)) -> list (after-call cc (get cc 'trace) (- (total-calls cc) i) nil))
+(def- fail-at ((f vec) (i int) (rc int)) -> vec (configure-mock (configure-mock f 'fail-call i) 'fail-code rc))
+;; Fail each call of one ready 3-rank call that also waits for an old download.
+;; No status may be dropped, and nothing but the abort may follow.
+(def- ready-sweep ((f vec) (seq int) (i int) (end int) (total int)) -> int
+  (if (> i end) total
+    (let* ((r (run (fail-at f i -124) 1 seq 0)) (cc (cookie r)) (tag (car (tail-tags cc (- i 1))))
+           (tail (if (eq tag 'capture-state) nil '(group-abort))))
+      (ready-sweep f seq (+ i 1) end
+        (+ total (ok (and (= (s/step-status r) -124) (equal (tail-tags cc i) tail)) (cat "dropped timeout from call " (str tag))))))))
+(def- vote-rejects ((phase int) (rank int) (total int)) -> int
+  (cond ((= phase 4) total) ((= rank 3) (vote-rejects (+ phase 1) 0 total))
+    (t (let* ((r (run (tiny rank 4 (map 'reject-rank 3 'reject-phase phase)) 1 0 0)) (cc (cookie r)))
+         (vote-rejects phase (+ rank 1)
+           (+ total (ok (and (= (s/step-status r) (s/fallback)) (= (tag-count cc 'setup-allgather) 3) (= (tag-count cc 'd2h) 0)
+                          (null (get cc 'names)) (not (get cc 'mapped)) (not (get cc 'registered)) (= (get cc 'host-size) 0))
+                      (cat "last rank rejects phase " (str phase)))))))))
+(def- sync-cases () -> int
+  (let* ((f (tiny 1 3 (map))) (r (shm-loop f 0 15)) (base (total-calls (cookie r))) (g (replace-state f (s/step-state r)))
+         (good (run g 1 16 0)) (h (tiny 1 4 (map))) (one (run h 1 0 0))
+         (bad (run (configure-mock (replace-state h (s/step-state one)) 'pf-bad 3) 1 1 0))
+         (nccl (run (tiny 1 4 (map 'nccl-bad 3)) 1 0 0)))
+    (+ (ok (= (s/step-status good) 0) "ready call with a reused slot") (ready-sweep g 16 (+ base 1) (total-calls (cookie good)) 0)
+      (vote-rejects 1 0 0)
+      (ok (and (= (s/step-status bad) (s/mismatch)) (= (tag-count (cookie bad) 'd2h) 1) (= (tag-count (cookie bad) 'group-abort) 1))
+          "last rank disagrees in the SHM preflight")
+      (ok (and (= (s/step-status nccl) (s/mismatch)) (= (tag-count (cookie nccl) 'setup-allgather) 0)) "last rank disagrees before setup"))))
+
+;; Segment names. After poison the only legal adapter call is shm-unlink.
+(def- only-unlinks? ((tags list)) -> bool
+  (or (null tags) (and (eq (car tags) 'shm-unlink) (only-unlinks? (cdr tags)))))
+(def- close-all ((f vec) (st map)) -> s/Step (h/close-session! (make-Mock t) st (at f 1)))
+(def- freed? ((cc map)) -> bool
+  (and (= (get cc 'host-size) 0) (not (get cc 'scratch-live)) (not (get cc 'mapped)) (not (get cc 'registered)) (not (get cc 'down-live))
+      (not (get cc 'event-live))))
+;; Call number of the first use of tag, given the newest-first trace.
+(def- call-index ((rows list) (tag sym) (n int) (found int)) -> int
+  (if (null rows) found (call-index (cdr rows) tag (- n 1) (if (eq (car (car rows)) tag) n found))))
+;; Fail every call after shm-create. The name never survives, the first error
+;; is reported, and a poisoned session issues nothing except the unlink.
+(def- leak-sweep ((rank int) (rc int) (i int) (end int) (total int)) -> int
+  (if (> i end) total
+    (let* ((f (tiny rank 3 (map 'fail-call i 'fail-code rc))) (r (run f 1 0 0)) (cc (cookie r)) (st (s/step-state r)) (cause (get st 'cause))
+           (tag (car (tail-tags cc (- i 1)))) (again (eq tag 'shm-unlink)) (done (close-all f st)) (dc (cookie done))
+           (end-again (close-all f (s/step-state done))) (label (cat "rank " (str rank) " status " (str rc) " from " (str tag) ": ")))
+      (leak-sweep rank rc (+ i 1) end
+        (+ total (ok (and (not (= (s/step-status r) 0)) (or (not (= rc 700)) (and (= (s/step-status r) 700) (= cause 700)))) (cat label "first error"))
+          (ok (= (len (get cc 'names)) (if again 1 0)) (cat label "failed setup leaks the segment name"))
+          (ok (and (null (get dc 'names)) (= (tag-count dc 'shm-unlink) (cond ((> rank 0) 0) (again 2) (t 1)))) (cat label "close leaks or repeats"))
+          (ok (= (total-calls (cookie end-again)) (total-calls dc)) (cat label "second close is silent"))
+          (ok (if (= cause 0) (and (= (s/step-status done) 0) (freed? dc))
+                (and (= (s/step-status done) (s/poisoned)) (= (get (s/step-state done) 'cause) cause)
+                  (or (not (= rc 700)) (only-unlinks? (tail-tags dc i))))) (cat label "quarantine or release")))))))
+;; An expected OS failure or nonsticky CUDA setup failure is voted on, then every rank falls back and cleans up.
+(def- provision-cases ((tags list) (rc int) (total int)) -> int
+  (if (null tags) total
+    (let* ((r (run (tiny 0 3 (map 'faults (map (car tags) rc))) 1 0 0)) (cc (cookie r)))
+      (provision-cases (cdr tags) rc
+        (+ total (ok (and (= (s/step-status r) (s/fallback)) (= (tag-count cc 'setup-allgather) 3) (null (get cc 'names)) (freed? cc)
+                       (= (tag-count cc 'shm-unlink) (if (eq (car tags) 'shm-create) 0 1))) (cat "provisioning fallback: " (str (car tags)))))))))
+(def- malformed-cases ((tags list) (total int)) -> int
+  (if (null tags) total
+    (let* ((r (run (tiny 0 3 (map 'zero (car tags))) 1 0 0)) (cc (cookie r)))
+      (malformed-cases (cdr tags)
+        (+ total (ok (and (= (s/step-status r) (s/malformed)) (= (get (s/step-state r) 'cause) (s/malformed)) (null (get cc 'names))
+                       (eq (car (car (get cc 'trace))) 'shm-unlink) (= (tag-count cc 'shm-unlink) 1)) (cat "null result leaks the name: " (str (car tags)))))))))
+;; Two groups that still own a name, as after a failed unlink.
+(def- linked-pair ((opts map)) -> vec
+  (let* ((f (tiny 0 3 (put (put opts 'names (list "/alien-hr-a" "/alien-hr-b")) 'trouble t))) (st (at f 0))
+         (a (s/attach-group st (at f 1) 1 (comm) 0 3 'shm 100 t nil)) (sa (s/step-state a)) (gs (get sa 'groups))
+         (sb (s/put-group (s/put-group sa (put (get gs 0) 'linked "/alien-hr-a")) (put (get gs 1) 'linked "/alien-hr-b"))))
+    (replace-state f sb)))
+(def- close-cases () -> int
+  (let* ((p (linked-pair (map))) (dead (replace-state p (s/poison (at p 0) 700))) (st (at dead 0))
+         (all (close-all dead st)) (one (close dead st)) (two (close-all dead (s/step-state one)))
+         (x (configure-mock dead 'faults (map 'shm-unlink 702))) (fail (close-all x (at x 0)))
+         (other-owner (h/close-group! (make-Mock t) st 999 (at p 2)))
+         (old (h/close-group! (make-Mock t) st (at p 1) (s/make-GroupRef (at p 1) 0 9)))
+         (w (configure-mock p 'faults (map 'stream-drain 900))) (hung (close-all w (at w 0)))
+         (c (configure-mock p 'captured (other))) (cap (close-all c (at c 0)))
+         (e (configure-mock p 'faults (map 'shm-unlink -5))) (io (close e (at e 0))) (retry (close e (s/step-state io)))
+         (io-all (close-all e (at e 0))) (fine (close-all p (at p 0))))
+    (+ (ok (and (= (s/step-status all) (s/poisoned)) (null (get (cookie all) 'names)) (equal (tail-tags (cookie all) 0) '(shm-unlink shm-unlink))
+             (= (get (s/step-state all) 'cause) 700) (not (get (s/step-state all) 'closed))) "poisoned session close unlinks every group")
+      (ok (and (= (s/step-status one) (s/poisoned)) (equal (get (cookie one) 'names) '("/alien-hr-b")) (= (total-calls (cookie one)) 1))
+          "poisoned group close unlinks its own name")
+      (ok (and (null (get (cookie two) 'names)) (= (total-calls (cookie two)) 2)) "session close does not repeat an unlink")
+      (ok (and (= (s/step-status fail) (s/poisoned)) (= (get (s/step-state fail) 'cause) 700) (= (len (get (cookie fail) 'names)) 1))
+          "failed unlink keeps the first cause and visits the next group")
+      (refusal other-owner (s/foreign) "foreign owner cannot unlink") (refusal old (s/poisoned) "stale epoch cannot unlink")
+      (ok (and (= (s/step-status hung) 900) (null (get (cookie hung) 'names)) (= (get (s/step-state hung) 'cause) 900)
+            (= (tag-count (cookie hung) 'stream-drain) 1)) "failed drain on close still unlinks every group")
+      (ok (and (= (s/step-status cap) (s/capturing)) (null (get (cookie cap) 'names)) (= (tag-count (cookie cap) 'stream-drain) 0)) "live capture still unlinks")
+      (ok (and (= (s/step-status io) -5) (= (get (s/step-state io) 'cause) 0) (= (s/step-status retry) 0)
+          (equal (get (cookie retry) 'names) '("/alien-hr-b"))) "ordinary unlink failure is retried by the next close")
+      (ok (and (= (s/step-status io-all) -5) (equal (get (cookie io-all) 'names) '("/alien-hr-a")) (not (get (s/step-state io-all) 'closed)))
+          "session close reports an earlier unlink failure")
+      (ok (and (= (s/step-status fine) 0) (null (get (cookie fine) 'names)) (get (s/step-state fine) 'closed)) "healthy session close"))))
+(def- leak-cases () -> int
+  (let* ((clean (cookie (run (tiny 0 3 (map)) 1 0 0))) (n (total-calls clean)) (i (+ 1 (call-index (get clean 'trace) 'shm-create n 0)))
+         (peer (cookie (run (tiny 1 3 (map)) 1 0 0))) (pn (total-calls peer)) (pi (call-index (get peer 'trace) 'setup-allgather pn 0)))
+    (+ (leak-sweep 0 700 i n 0) (leak-sweep 0 -124 i n 0) (leak-sweep 1 700 pi pn 0)
+      (provision-cases '(shm-create shm-open shm-fallocate shm-map fd-close) -120 0)
+      (provision-cases '(host-register host-alias stream-create event-create) 713 0)
+      (malformed-cases '(shm-map host-alias stream-create event-create) 0) (close-cases))))
+(def- epochs () -> int
+  (let* ((f (trivial-fixture (map))) (a (close f (at f 0))) (id (at f 1)) (old (at f 2))
+         (b (s/attach-group (s/step-state a) id 0 (comm) 0 2 'ring 100 t nil)) (fresh (s/step-value b))
+         (st (s/step-state b)) (r (run (replace-state f st) 1 0 0))
+         (clean (h/close-session! (make-Mock t) st id)))
+    (+ (ok (> (s/groupref-epoch fresh) (s/groupref-epoch old)) "recycled pg advances epoch")
+       (ok (and (= (s/step-status r) (s/stale)) (= (total-calls (cookie r)) (total-calls (cookie a)))) "stale group epoch refuses without calls")
+       (ok (and (= (s/step-status clean) 0) (get (s/step-state clean) 'closed)) "session close retires group and buffers"))))
+(def- layout () -> int
+  (let ((p (c/preflight 15 81 9223372036854775807 3 8 1)) (r (c/setup-record 0 3 t "/alien-hr-test")))
+    (+ (ok (and (= (len p) 32) (= (c/read-le p 0 4) 15) (= (c/read-le p 4 4) 81) (= (c/read-le p 8 8) 9223372036854775807)
+                (= (c/read-le p 16 8) 3) (= (c/read-le p 24 4) 8) (= (c/read-le p 28 4) 1)) "C preflight byte ABI")
+       (ok (and (= (len r) 256) (equal (sub r 0 4) "HHR1") (= (c/read-le r 12 4) 3)
+                (equal (c/setup-name r) "/alien-hr-test") (not (c/shm-name? "/alien-hr-/test"))) "C setup record ABI")
+       (ok (and (= (c/chunk-bytes 15) 65536) (= (c/chunk-bytes 2097152) 524288)
+                (= (c/chunk-bytes 2097153) 262144) (= (c/chunk-bytes 1073741824) 1048576)) "native chunk geometry")
+       (ok (and (= (c/slot-offset 0 0) 4096) (= (c/pf-offset 5 1) 1088) (= (c/counter-offset 7 2) 464)) "C SHM offsets"))))
+
+(def xa-cli-main () -> int !io
+  (let ((n (+ (layout) (float-edges) (guards) (safety-errors) (ordinary-tests '(704 713) 0)
+           (fatal-tests '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 -700) 0)
+           (matrix '(0 8 7 2 4) 0 0 0) (schedule-cases) (chunk-cases) (shm-cases) (block-matrix '(3 4 8) 0 0 0 0) (wrap-cases)
+             (sync-cases) (leak-cases) (epochs))))
+    (progn (print (cat "[PASS] dist_hostred: " (str n) " checks")) 0)))
+(def main () -> int !io (xa-cli-main))

@@ -1,0 +1,272 @@
+;;; Legacy HHR1 shared memory channel. The driver supplies CUDA/OS primitives,
+;;; not votes, reduction, sequence planning or slot reuse policy.
+;;;
+;;; Adapter contract for the shm-* and fd-* tags. It matches the C helpers used
+;;; by ext/ml/rt_dist_hostred.h, and this module relies on every clause:
+;;; - shm-create (pg epoch bytes prealloc), rank 0 only:
+;;;   - Generate a unique "/alien-hr-" name and shm_open it with
+;;;     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW and mode 0600.
+;;;   - fstat the descriptor: a regular file, st_uid equal to the effective uid,
+;;;     and no group or other permission bits (st_mode & 0077 is zero).
+;;;   - ftruncate to exactly `bytes`, posix_fallocate [0, prealloc) for the
+;;;     control page, close the descriptor, and only then return the name.
+;;;   - On any failure after O_EXCL succeeded, close and shm_unlink the
+;;;     half-created object, then return a nonzero status and no name. Never
+;;;     unlink when O_EXCL itself failed: that object belongs to someone else.
+;;; - shm-open (name bytes), every rank:
+;;;   - shm_open with O_RDWR | O_NOFOLLOW | O_NONBLOCK, never O_CREAT.
+;;;   - Repeat the regular file, uid and permission checks, and require st_size
+;;;     to equal `bytes` exactly. On a mismatch close the descriptor and return
+;;;     fd -1 or status -120, so that the ranks vote for fallback.
+;;; - shm-fallocate (fd ranges): posix_fallocate every (offset . length) range on
+;;;   the GPU's NUMA node (best effort placement) before any mapping exists.
+;;; - shm-map (fd bytes): MAP_SHARED, read and write. A new segment reads as zero.
+;;;   Before returning, rank 0 also clears the control page (all counters and
+;;;   preflight records) and each rank clears the ranges that it fallocated.
+;;;   No rank stores to the segment again until every rank has voted in phase 2.
+;;; - fd-close (fd): the mapping outlives the descriptor. Never retry a close.
+;;; - shm-unlink (name): remove only the name; live mappings stay valid. It must
+;;;   work on a poisoned or capturing context and must not touch CUDA or NCCL.
+;;; - An expected provisioning failure (ENOSPC, for example) is status -120. Only
+;;;   these tags may return it: ranks then keep voting and fall back together.
+(module dist_hostred_shm
+  (import dist_hostred_codec :as c)
+  (import dist_hostred_state :as s)
+  (export eligible? setup! preflight! pipe! deadline! join! acquire! unlink!)
+
+  ;; Legacy path selection is deliberately narrower than the ring/tree engine.
+  (def eligible? ((st map) (g map) (kind int) (dt int) (op int) (n int)) -> bool
+    (let ((threshold (s/threshold st g)) (w (get g 'world)))
+      (and (= kind 1) (eq (get g 'mode) 'shm) (not (get g 'prefer-p2p)) (not (eq (get g 'channel) 'failed))
+           (> threshold 0) (>= n threshold) (= (mod n 16) 0) (>= w 2) (<= w 8)
+           (or (= dt 0) (= dt 8)) (or (= op 0) (= op 1)))))
+  ;; A single absolute monotonic deadline covers negotiation and all chunks.
+  (def (deadline! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (let* ((r (s/call! d st 'clock-ns (vec))) (now (s/step-value r)) (ns (* (get g 'timeout) 1000000)))
+      (cond ((not (= (s/step-status r) 0)) r)
+        ((and (c/word? now) (< (+ now ns) (c/i64-end))) (s/make-Step (s/step-state r) 0 (+ now ns)))
+        (t (s/make-Step (s/step-state r) (s/malformed) nil)))))
+  (def- group ((st map) (pg int)) -> map (get (get st 'groups) pg))
+  (def- put-field ((st map) (pg int) (key sym) (val any)) -> map (s/put-group st (put (group st pg) key val)))
+  ;; Internal status: expected OS setup failure (e.g. ENOSPC) votes fallback.
+  (def- os-failure () -> int -120)
+
+  ;; Resource-producing operations are immediately recorded. Null/overflowing
+  ;; replies cannot reach another operation or any destructor.
+  (def (acquire! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (pg int) (op sym) (args vec) (bytes int) (key sym) (drop sym)) -> s/Step !e
+    (let* ((r (s/call! d st op args)) (v (s/step-value r)) (next (s/step-state r)))
+      (cond ((not (= (s/step-status r) 0)) r)
+        ((or (not (c/span? v bytes)) (and (eq op 'stream-create) (member v (get st 'streams))))
+         (s/make-Step (s/poison next (s/malformed)) (s/malformed) nil))
+        (t (let* ((with (put-field next pg key v))
+                  (ss (if (eq op 'stream-create) (s/track-stream with v) with))
+                  (res (if (eq drop 'none) ss
+                         (s/track-resource ss (group ss pg) drop (if (eq drop 'shm-unmap) (vec v bytes) (vec v))))))
+             (s/make-Step res 0 v))))))
+  ;; Scratch 256*(W+1), pinned send/receive stage 2*256*(W+1).
+  (def- (setup-buffers! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (let* ((pg (get g 'pg)) (n (* 256 (+ (get g 'world) 1)))
+           (r (acquire! d st pg 'device-alloc (vec n) n 'scratch 'device-free)))
+      (if (not (= (s/step-status r) 0)) r
+        (acquire! d (s/step-state r) pg 'host-alloc (vec (* n 2)) (* n 2) 'stage 'host-free))))
+  ;; Every peer must return a well-formed vote for this exact phase and rank.
+  (def- all-votes ((rows vec) (phase int) (i int) (yes bool)) -> int
+    (if (= i (len rows)) (if yes 1 0)
+      (let ((v (c/setup-vote (c/vec-at rows i) i phase)))
+        (if (< v 0) -1 (all-votes rows phase (+ i 1) (and yes (= v 1)))))))
+  (def- (vote! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (pg int) (phase int) (ok bool) (deadline int)) -> s/Step !e
+    (let* ((g (group st pg)) (rank (get g 'rank)) (w (get g 'world))
+           (bytes (c/setup-record rank phase ok (get g 'linked)))
+           (r (s/call! d st 'setup-allgather
+                (vec (get g 'comm) (get st 'stream) (get g 'scratch) (get g 'stage) rank w bytes deadline)))
+           (v (s/step-value r)) (next (s/step-state r)))
+      (if (not (= (s/step-status r) 0)) r
+        (let ((vote (if (and (vecp v) (= (len v) w) (equal (c/vec-at v rank) bytes)) (all-votes v phase 0 t) -1)))
+          (cond ((< vote 0) (s/make-Step next (s/mismatch) nil))
+            ((= vote 0) (s/make-Step next (s/fallback) nil)) (t r))))))
+  ;; Non-owners don't create/unlink. Creation must ftruncate and back the control
+  ;; page. The driver returns only the generated exclusive POSIX name.
+  (def- (create! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (if (not (= (get g 'rank) 0)) (s/make-Step st 0 nil)
+      (let* ((r (s/call! d st 'shm-create (vec (get g 'pg) (get g 'epoch) (c/shm-bytes (get g 'world)) 4096)))
+             (v (s/step-value r)))
+        (cond ((not (= (s/step-status r) 0)) r)
+          ((c/shm-name? v) (s/make-Step (put-field (s/step-state r) (get g 'pg) 'linked v) 0 v))
+          (t (s/make-Step (s/step-state r) (s/malformed) nil))))))
+  (def- numa-ranges ((w int) (j int) (off int) (n int) (acc list)) -> list
+    (if (= j 16) acc
+      (numa-ranges w (+ j 1) off n (cons (vec (+ (c/slot-offset w j) off) n) acc))))
+  ;; The adapter validates the shm size, applies best-effort NUMA placement,
+  ;; and fallocates these disjoint per-rank ranges before mmap (no SIGBUS).
+  ;; -120 is a recoverable OS provisioning failure. fd-close consumes the fd
+  ;; on success or failure (Linux close cannot safely be retried).
+  (def- (map-file! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (name str)) -> s/Step !e
+    (let* ((pg (get g 'pg)) (w (get g 'world)) (rank (get g 'rank)) (n (c/shm-bytes w))
+           (r (s/call! d st 'shm-open (vec name n))) (fd (s/step-value r)))
+      (cond ((not (= (s/step-status r) 0)) r)
+        ((not (c/fd? fd)) (s/make-Step (s/step-state r) (os-failure) nil))
+        (t (let* ((next (put-field (s/step-state r) pg 'fd fd)) (stripe (c/numa-range w rank))
+                  (ranges (cons (vec (c/slot-offset rank 0) 16777216) (numa-ranges w 0 (car stripe) (cdr stripe) nil)))
+                  (fa (s/call! d next 'shm-fallocate (vec fd ranges)))
+                  (m (if (= (s/step-status fa) 0)
+                       (acquire! d (s/step-state fa) pg 'shm-map (vec fd n) n 'map 'shm-unmap) fa)))
+             (if (not (= (get (s/step-state m) 'cause) 0)) m
+               (let* ((cl (s/call! d (s/step-state m) 'fd-close (vec fd)))
+                      (rc (if (= (s/step-status m) 0) (s/step-status cl) (s/step-status m))))
+                 (s/make-Step (put-field (s/step-state cl) pg 'fd -1) rc nil))))))))
+  (def- (register! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (let* ((p (get g 'map)) (pg (get g 'pg)) (n (c/shm-bytes (get g 'world)))
+           (r (s/call! d st 'host-register (vec p n 3))))
+      (if (not (= (s/step-status r) 0)) r
+        (let* ((next (s/step-state r)) (ss (s/track-resource next (group next pg) 'host-unregister (vec p)))
+               (a (acquire! d ss pg 'host-alias (vec p) n 'alias 'none)))
+          (if (not (= (s/step-status a) 0)) a
+            (let ((dn (acquire! d (s/step-state a) pg 'stream-create (vec 1) 0 'down 'stream-destroy)))
+              (if (not (= (s/step-status dn) 0)) dn
+                (acquire! d (s/step-state dn) pg 'event-create (vec 2) 0 'event 'event-destroy))))))))
+  ;; Expected local rejection takes part in all remaining vote phases. Fatal
+  ;; replies never enter a vote, so peers take the bounded disconnect/timeout.
+  (def- (next-vote! d !e :where (s/HostredDriver d !e))
+    ((d d) (r s/Step) (pg int) (phase int) (deadline int)) -> s/Step !e
+    (let ((st (s/step-state r)) (rc (s/step-status r)))
+      (if (or (= rc 0) (= rc (s/fallback)) (= rc (os-failure)) (and (= phase 3) (> rc 0) (= (get st 'cause) 0)))
+        (let ((v (vote! d st pg phase (= rc 0) deadline)))
+          (if (= (s/step-status v) (s/fallback))
+            (s/make-Step (s/step-state v) (s/fallback)
+              (cond ((= rc 0) nil) ((= rc (s/fallback)) (s/step-value r)) (t rc))) v)) r)))
+  (def- (setup-phases! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map) (deadline int)) -> s/Step !e
+    (let* ((pg (get g 'pg)) (start (create! d st g)) (a (next-vote! d start pg 1 deadline))
+           (as (s/step-state a))
+           (m (if (not (= (s/step-status a) 0)) a
+                (let ((name (c/setup-name (at (s/step-value a) 0))))
+                  (if (null name) (s/make-Step as (s/mismatch) nil)
+                    (map-file! d as (group as pg) name)))))
+           (b (next-vote! d m pg 2 deadline)) (bs (s/step-state b))
+           (cuda (if (= (s/step-status b) 0) (register! d bs (group bs pg)) b)))
+      (next-vote! d cuda pg 3 deadline)))
+  ;; Unlink after all peers mapped. Mappings stay live through unregister. As in
+  ;; rt_hr_shm_release, the name goes even if a poisoned context must quarantine
+  ;; everything else. A failed unlink keeps the name so that close can retry.
+  (def (unlink! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (pg int) (first int)) -> s/Step !e
+    (let ((name (get (group st pg) 'linked)))
+      (if (equal name "") (s/make-Step st first nil)
+        (let* ((r (s/unlink! d st name)) (rc (s/step-status r)) (next (s/step-state r)))
+          (s/make-Step (if (= rc 0) (put-field next pg 'linked "") next) (if (= first 0) rc first) nil)))))
+  ;; Retire the ledger only after a positive drain, including when setup failed.
+  (def (setup! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map) (deadline int)) -> s/Step !e
+    (let* ((pg (get g 'pg)) (buf (setup-buffers! d st g))
+           (votes (if (= (s/step-status buf) 0) (setup-phases! d (s/step-state buf) g deadline) buf))
+           (rc (s/step-status votes)) (local (s/step-value votes))
+           (u (unlink! d (s/step-state votes) pg 0)) (next (s/step-state u)) (uc (s/step-status u)))
+      (if (and (= rc 0) (= uc 0)) (s/make-Step (put-field next pg 'channel 'ready) 0 nil)
+        (let* ((r (s/release! d next (group next pg) 0)) (rs (s/step-state r))
+               (code (cond ((and (not (= rc 0)) (not (= rc (s/fallback)))) rc)
+                       ((and (= uc 0) (= (s/step-status r) 0)) rc)
+                       ((and (= rc (s/fallback)) (integerp local)) local)
+                       ((not (= uc 0)) uc) (t (s/step-status r)))))
+          (s/make-Step (put-field rs pg 'channel 'failed) code nil)))))
+
+  ;; Bounded acquire wait (adapter also checks fault/disconnect). Raw CUDA
+  ;; wait status 900 is quarantined by the shared driver boundary, not retried.
+  (def- (counter-wait! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (address int) (want int) (deadline int)) -> s/Step !e
+    (s/call! d st 'counter-wait (vec address want deadline (get g 'comm) (get g 'epoch))))
+  (def- (wait-all! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (q int) (want int) (deadline int) (rank int)) -> s/Step !e
+    (if (= rank (get g 'world)) (s/make-Step st 0 nil)
+      (let ((r (counter-wait! d st g (+ (get g 'map) (c/counter-offset rank q)) want deadline)))
+        (if (not (= (s/step-status r) 0)) r (wait-all! d (s/step-state r) g q want deadline (+ rank 1))))))
+  ;; A validated registered mapping backs all host-read views used by the fold.
+  (def- (host-rows! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (slot int) (off int) (n int) (rank int) (rows vec)) -> s/Step !e
+    (if (= rank (get g 'world)) (s/make-Step st 0 rows)
+      (let* ((r (s/call! d st 'host-read (vec (+ (get g 'map) (c/slot-offset rank slot) off) n)))
+             (v (s/step-value r)) (next (s/step-state r)))
+        (cond ((not (= (s/step-status r) 0)) r)
+          ((not (and (stringp v) (= (len v) n))) (s/make-Step next (s/malformed) nil))
+          (t (host-rows! d next g slot off n (+ rank 1) (vec-push rows v)))))))
+  ;; Publish bytes before the release counter; wait before reading a peer record.
+  (def- (pf-peers! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (wire str) (seq int) (deadline int) (rank int)) -> s/Step !e
+    (if (= rank (get g 'world)) (s/make-Step (put-field st (get g 'pg) 'cseq seq) 0 nil)
+      (let* ((p (+ (get g 'map) (c/pf-offset seq rank))) (w (counter-wait! d st g p seq deadline)))
+        (if (not (= (s/step-status w) 0)) w
+          (let ((r (s/call! d (s/step-state w) 'host-read (vec (+ p 8) 32))))
+            (cond ((not (= (s/step-status r) 0)) r)
+              ((not (c/preflight-match? wire (s/step-value r) nil)) (s/make-Step (s/step-state r) (s/mismatch) nil))
+              (t (pf-peers! d (s/step-state r) g wire seq deadline (+ rank 1)))))))))
+  (def (preflight! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (wire str) (deadline int)) -> s/Step !e
+    (let* ((seq (+ 1 (get g 'cseq))) (p (+ (get g 'map) (c/pf-offset seq (get g 'rank)))))
+      (if (not (c/handle? seq)) (s/make-Step st (s/invalid) nil)
+        (let ((r (s/call! d st 'host-write (vec (+ p 8) wire))))
+          (if (not (= (s/step-status r) 0)) r
+            (let ((pub (s/call! d (s/step-state r) 'counter-release (vec p seq))))
+              (if (not (= (s/step-status pub) 0)) pub (pf-peers! d (s/step-state pub) g wire seq deadline 0))))))))
+  ;; Events join the private H2D stream back to the caller's compute stream.
+  (def (join! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (let* ((ev (get g 'event)) (r (s/call! d st 'event-record (vec ev (get g 'down)))))
+      (if (not (= (s/step-status r) 0)) r
+        (s/call! d (s/step-state r) 'stream-wait-event (vec (get st 'stream) ev)))))
+  (struct Pipe (src int) (dst int) (bytes int) (chunk int) (n int) (g0 int) (dt int) (op int) (deadline int))
+  (def- (submit! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Pipe) (k int) (up bool)) -> s/Step !e
+    (let* ((seq (+ (pipe-g0 p) k)) (j (mod seq 16)) (rank (get g 'rank))
+           (off (* k (pipe-chunk p))) (n (c/smaller (pipe-chunk p) (- (pipe-bytes p) off)))
+           (host (+ (get g 'map) (c/slot-offset (if up rank (get g 'world)) j)))
+           (stream (if up (get st 'stream) (get g 'down)))
+           (dev (+ (if up (pipe-src p) (pipe-dst p)) off))
+           (r (s/call! d st (if up 'd2h 'h2d) (vec host dev n stream))))
+      (if (not (= (s/step-status r) 0)) r
+        (s/call! d (s/step-state r) 'stream-write64
+          (vec stream (+ (get g 'alias) (c/counter-offset rank (if up 0 2))) (+ seq 1))))))
+  (def- (prefill! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Pipe) (k int)) -> s/Step !e
+    (if (= k (c/smaller (pipe-n p) 16)) (s/make-Step st 0 nil)
+      (let ((r (submit! d st g p k t)))
+        (if (not (= (s/step-status r) 0)) r (prefill! d (s/step-state r) g p (+ k 1))))))
+  (def- (reduce-shard! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Pipe) (k int) (j int)) -> s/Step !e
+    (let* ((rank (get g 'rank)) (w (get g 'world))
+           (units (/ (c/smaller (pipe-chunk p) (- (pipe-bytes p) (* k (pipe-chunk p)))) 16))
+           (off (* 16 (c/shard units rank w))) (end (* 16 (c/shard units (+ rank 1) w))) (n (- end off)))
+      (if (= n 0) (s/make-Step st 0 nil)
+        (let ((r (host-rows! d st g j off n 0 (vec))))
+          (if (not (= (s/step-status r) 0)) r
+            (let ((out (c/reduce-bytes (s/step-value r) (pipe-dt p) (pipe-op p) n)))
+              (if (null out) (s/make-Step (s/step-state r) (s/malformed) nil)
+                (s/call! d (s/step-state r) 'host-write (vec (+ (get g 'map) (c/slot-offset w j) off) out)))))))))
+  ;; A slot's previous H2D must finish across *all* ranks before any CPU stores
+  ;; into its output region. D2H input and H2D output are separate regions.
+  (def- (process! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Pipe) (k int) (prev int) (j int)) -> s/Step !e
+    (let* ((want (+ 1 (pipe-g0 p) k)) (dl (pipe-deadline p))
+           (up (wait-all! d st g 0 want dl 0))
+           (idle (if (and (= (s/step-status up) 0) (>= prev 0)) (wait-all! d (s/step-state up) g 2 (+ prev 1) dl 0) up))
+           (red (if (= (s/step-status idle) 0) (reduce-shard! d (s/step-state idle) g p k j) idle))
+           (set (if (= (s/step-status red) 0)
+                  (s/call! d (s/step-state red) 'counter-release (vec (+ (get g 'map) (c/counter-offset (get g 'rank) 1)) want)) red))
+           (peers (if (= (s/step-status set) 0) (wait-all! d (s/step-state set) g 1 want dl 0) set)))
+      (if (not (= (s/step-status peers) 0)) peers (submit! d (s/step-state peers) g p k nil))))
+  (def- (pipe-loop! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Pipe) (k int) (last map)) -> s/Step !e
+    (if (= k (pipe-n p))
+      (let* ((r (join! d st g)) (next (s/step-state r)))
+        (if (not (= (s/step-status r) 0)) r
+          (s/make-Step (s/put-group next (put (put g 'last last) 'gseq (+ (pipe-g0 p) k))) 0 nil)))
+      (let* ((seq (+ (pipe-g0 p) k)) (j (mod seq 16))
+             (r (process! d st g p k (get-or last j -1) j))
+             (n (if (and (= (s/step-status r) 0) (< (+ k 16) (pipe-n p))) (submit! d (s/step-state r) g p (+ k 16) t) r)))
+        (if (not (= (s/step-status n) 0)) n
+          (pipe-loop! d (s/step-state n) g p (+ k 1) (put last j seq))))))
+  (def (pipe! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (src int) (dst int) (bytes int) (dt int) (op int) (deadline int)) -> s/Step !e
+    (let* ((chunk (c/chunk-bytes bytes)) (n (c/ceil-div bytes chunk)) (g0 (get g 'gseq))
+           (p (make-Pipe src dst bytes chunk n g0 dt op deadline)))
+      (if (not (c/word? (+ g0 n))) (s/make-Step st (s/invalid) nil)
+        (let ((r (prefill! d st g p 0)))
+          (if (not (= (s/step-status r) 0)) r (pipe-loop! d (s/step-state r) g p 0 (get g 'last)))))))
+)

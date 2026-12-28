@@ -1,0 +1,125 @@
+;;; Double-buffered pinned transfers for rank-host ring/tree collectives.
+(module dist_hostred_staging
+  (import dist_hostred_codec :as c)
+  (import dist_hostred_state :as s)
+  (import dist_hostred_shm :as shm)
+  (import dist_hostred_transport :as net)
+  (export counts run!)
+
+  ;; The C allgather preflight allows unequal source counts but requires
+  ;; agreement on every other field. Require an unchanged local echo as well.
+  (def- counts-loop ((wire str) (rows vec) (uneven bool) (i int) (out vec)) -> (? vec)
+    (if (= i (len rows)) out
+      (let ((r (c/vec-at rows i)))
+        (if (c/preflight-match? wire r uneven)
+          (counts-loop wire rows uneven (+ i 1) (vec-push out (c/read-le r 16 8))) nil))))
+  (def counts ((wire str) (g map) (rows any) (uneven bool)) -> (? vec)
+    (if (and (vecp rows) (= (len rows) (get g 'world)) (equal wire (c/vec-at rows (get g 'rank))))
+      (counts-loop wire rows uneven 0 (vec)) nil))
+  (def- group ((st map) (pg int)) -> map (get (get st 'groups) pg))
+  ;; Two input slots followed by two output slots. Each output slot holds one
+  ;; chunk from every rank for gather, or one reduced chunk for reductions.
+  (def- (allocate! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map)) -> s/Step !e
+    (let* ((pg (get g 'pg)) (a (shm/acquire! d st pg 'host-alloc (vec 4194304) 4194304 'stage 'host-free))
+           (b (if (= (s/step-status a) 0)
+                (shm/acquire! d (s/step-state a) pg 'stream-create (vec 1) 0 'down 'stream-destroy) a))
+           (r (if (= (s/step-status b) 0)
+                (shm/acquire! d (s/step-state b) pg 'event-create (vec 2) 0 'event 'event-destroy) b))
+           (next (s/step-state r)) (rc (s/step-status r)))
+      (if (= rc 0) (s/make-Step (s/put-group next (put (group next pg) 'channel 'pinned)) 0 nil)
+        (s/release! d next (group next pg) rc))))
+  (struct Plan (kind int) (seq int) (dt int) (op int) (src int) (dst int) (sizes vec) (maxbytes int)
+    (chunk int) (lo int) (hi int) (deadline int))
+  (def- max-size ((xs vec) (i int) (n int)) -> int
+    (if (= i (len xs)) n (max-size xs (+ i 1) (c/larger n (c/vec-at xs i)))))
+  (def- byte-sizes ((counts vec) (es int) (i int) (out vec)) -> vec
+    (if (= i (len counts)) out (byte-sizes counts es (+ i 1) (vec-push out (* es (c/vec-at counts i))))))
+  (def- piece ((p Plan) (rank int) (off int)) -> int
+    (c/larger 0 (c/smaller (plan-chunk p) (- (c/vec-at (plan-sizes p) rank) off))))
+  (def- input-slot ((g map) (k int)) -> int (+ (get g 'stage) (* (mod k 2) 1048576)))
+  (def- output-slot ((g map) (k int)) -> int (+ (get g 'stage) (* (+ 2 (mod k 2)) 1048576)))
+  (def- (upload! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map) (p Plan) (k int)) -> s/Step !e
+    (let* ((off (* k (plan-chunk p))) (n (piece p (get g 'rank) off)))
+      (if (= n 0) (s/make-Step st 0 nil)
+        (s/call! d st 'd2h (vec (input-slot g k) (+ (plan-src p) off) n (get st 'stream))))))
+  ;; A failed synchronization is not a proof that no DMA is in flight.
+  (def- (wait! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (stream int) (deadline int)) -> s/Step !e
+    (let* ((r (s/call! d st 'stream-drain-until (vec stream deadline))) (rc (s/step-status r)))
+      (if (= rc 0) r (s/make-Step (s/poison (s/step-state r) rc) rc nil))))
+  (def- (read-up! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Plan) (k int) (n int)) -> s/Step !e
+    (if (= n 0) (s/make-Step st 0 "")
+      (let ((ready (wait! d st (get st 'stream) (plan-deadline p))))
+        (if (not (= (s/step-status ready) 0)) ready
+          (let ((r (s/call! d (s/step-state ready) 'host-read (vec (input-slot g k) n))))
+            (if (or (not (= (s/step-status r) 0)) (and (stringp (s/step-value r)) (= (len (s/step-value r)) n))) r
+              (s/make-Step (s/step-state r) (s/malformed) nil)))))))
+  (def- sizes-match? ((rows vec) (p Plan) (off int) (i int)) -> bool
+    (or (= i (len rows)) (and (= (len (c/vec-at rows i)) (piece p i off)) (sizes-match? rows p off (+ i 1)))))
+  (def- total-bytes ((sizes vec) (i int) (n int)) -> int
+    (if (= i (len sizes)) n (total-bytes sizes (+ i 1) (+ n (c/vec-at sizes i)))))
+  ;; Put each gathered rank directly into its agreed rank-major output slice.
+  (def- (emit-gather! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Plan) (rows vec) (host int) (off int) (rank int) (prefix int) (used int)) -> s/Step !e
+    (if (= rank (len rows)) (s/make-Step st 0 nil)
+      (let* ((data (c/vec-at rows rank)) (n (len data)) (next (+ prefix (c/vec-at (plan-sizes p) rank))))
+        (if (= n 0) (emit-gather! d st g p rows host off (+ rank 1) next used)
+          (let* ((h (+ host used)) (w (s/call! d st 'host-write (vec h data)))
+                 (r (if (= (s/step-status w) 0)
+                      (s/call! d (s/step-state w) 'h2d (vec h (+ (plan-dst p) prefix off) n (get g 'down))) w)))
+            (if (not (= (s/step-status r) 0)) r
+              (emit-gather! d (s/step-state r) g p rows host off (+ rank 1) next (+ used n))))))))
+  ;; Reduce only the local slice for reduce-scatter, including uneven and empty
+  ;; shards. Trim *before* the rank fold, never truncate the rank roster.
+  (def- trimmed ((rows vec) (lo int) (hi int) (i int) (out vec)) -> vec
+    (if (= i (len rows)) out (trimmed rows lo hi (+ i 1) (vec-push out (sub (c/vec-at rows i) (c/index lo) (c/index hi))))))
+  (def- (emit-reduce! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Plan) (rows vec) (host int) (off int)) -> s/Step !e
+    (let* ((lo (c/larger off (plan-lo p))) (hi (c/smaller (+ off (len (at rows 0))) (plan-hi p))) (n (- hi lo)))
+      (if (<= n 0) (s/make-Step st 0 nil)
+        (let ((bytes (if (= (len rows) 1) (sub (at rows 0) (c/index (- lo off)) (c/index (- hi off)))
+                       (c/reduce-bytes (trimmed rows (- lo off) (- hi off) 0 (vec)) (plan-dt p) (plan-op p) n))))
+          (if (null bytes) (s/make-Step st (s/malformed) nil)
+            (let ((r (s/call! d st 'host-write (vec host bytes))))
+              (if (not (= (s/step-status r) 0)) r
+                (s/call! d (s/step-state r) 'h2d (vec host (+ (plan-dst p) (- lo (plan-lo p))) n (get g 'down))))))))))
+  (def- (emit! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (p Plan) (rows vec) (off int) (k int)) -> s/Step !e
+    (if (not (sizes-match? rows p off 0)) (s/make-Step st (s/mismatch) nil)
+      (let ((idle (if (>= k 2) (wait! d st (get g 'down) (plan-deadline p)) (s/make-Step st 0 nil)))
+            (host (output-slot g k)))
+        (cond ((not (= (s/step-status idle) 0)) idle)
+          ((= (plan-kind p) 2) (emit-gather! d (s/step-state idle) g p rows host off 0 0 0))
+          (t (emit-reduce! d (s/step-state idle) g p rows host off))))))
+  ;; Alternate slots. The next upload may run while the CPU exchanges/reduces
+  ;; the current chunk, but an output slot never overwrites unjoined H2D data.
+  (def- (chunks! d !e :where (s/HostredDriver d !e)) ((d d) (st map) (g map) (p Plan) (k int)) -> s/Step !e
+    (let ((off (* k (plan-chunk p))))
+      (if (>= off (plan-maxbytes p)) (shm/join! d st g)
+        (let* ((in (read-up! d st g p k (piece p (get g 'rank) off)))
+               (rows (if (= (s/step-status in) 0)
+                       (net/exchange! d (s/step-state in) g (plan-seq p) k (s/step-value in) (plan-chunk p) (plan-deadline p)) in))
+               (out (if (= (s/step-status rows) 0) (emit! d (s/step-state rows) g p (s/step-value rows) off k) rows))
+               (n (if (and (= (s/step-status out) 0) (< (* (+ k 2) (plan-chunk p)) (plan-maxbytes p)))
+                    (upload! d (s/step-state out) g p (+ k 2)) out)))
+          (if (not (= (s/step-status n) 0)) n (chunks! d (s/step-state n) g p (+ k 1)))))))
+  ;; Reusing a channel across collectives is safe: the previous download was
+  ;; joined to compute; additionally drain the down lane before CPU reuse.
+  (def (run! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (kind int) (seq int) (src int) (dst int) (dst-bytes int) (dt int) (op int)
+      (counts vec) (deadline int)) -> s/Step !e
+    (let* ((es (c/width dt)) (w (get g 'world)) (rank (get g 'rank)) (sizes (byte-sizes counts es 0 (vec)))
+           (n (max-size sizes 0 0)) (elements (c/vec-at counts rank))
+           (chunk (c/smaller (c/chunk-bytes n) (* es (/ 1048576 (* es w)))))
+           (lo (if (= kind 3) (* es (c/shard elements rank w)) 0))
+           (hi (if (= kind 3) (* es (c/shard elements (+ rank 1) w)) (* es elements)))
+           (needed (if (= kind 2) (total-bytes sizes 0 0) (- hi lo)))
+           (p (make-Plan kind seq dt op src dst sizes n chunk lo hi deadline)))
+      (cond ((not (= dst-bytes needed)) (s/make-Step st (s/mismatch) nil))
+        ((= n 0) (s/make-Step st 0 nil))
+        (t (let* ((r (if (eq (get g 'channel) 'pinned) (wait! d st (get g 'down) deadline) (allocate! d st g)))
+                  (next (s/step-state r)) (g (group next (get g 'pg)))
+                  (a (if (= (s/step-status r) 0) (upload! d next g p 0) r))
+                  (b (if (and (= (s/step-status a) 0) (> n chunk)) (upload! d (s/step-state a) g p 1) a)))
+             (if (not (= (s/step-status b) 0)) b (chunks! d (s/step-state b) g p 0)))))))
+)

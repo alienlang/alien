@@ -1,0 +1,212 @@
+;;; Shared resource ledger and adapter boundary. One serialized owner threads
+;;; the current state through each call; stale snapshots must not be replayed.
+(module dist_hostred_state
+  (import dist_hostred_codec :as c)
+  (export HostredDriver hostred-call capture-state Reply make-Reply reply-status reply-value reply-cookie
+    Step make-Step step-state step-status step-value GroupRef make-GroupRef groupref-session-id groupref-pg groupref-epoch
+    new-registry open-session set-compute-stream! attach-group gate lookup-group put-group configure threshold
+    track-stream track-resource capture! call! unlink! drain! release! fail-group!
+    fatal? poison invalid foreign stale poisoned capturing mismatch aborted malformed fallback)
+
+  ;; Status zero is success; the CUDA adapter reports raw CUresult. Transport
+  ;; and POSIX failures must use a separate negative namespace. A cookie is
+  ;; data only (including for mocks); the driver is never retained in state.
+  ;; D2H/H2D args are (pinned-host device nbytes stream); enqueue does not mean
+  ;; complete. Stream drains and setup exchanges prove completion on success.
+  ;; Counter publication is release ordered (write64 on CUDA); counter-wait is
+  ;; acquire ordered, times out on the same absolute clock, and checks peer
+  ;; fault/EOF. group-abort notifies peers without releasing memory or streams.
+  ;; The owner serializes operations and capture transitions for this context.
+  ;; shm-unlink is plain POSIX and must stay callable on a poisoned context.
+  ;; dist_hostred_shm documents the full contract of the shm-* and fd-* tags.
+  (struct Reply (status int) (value any) (cookie map))
+  (trait (HostredDriver d !e)
+    ;; A read-only observation; no queue, allocator, or transport may be touched.
+    (capture-state ((driver d) (cookie map) (stream int)) -> Reply !e)
+    (hostred-call ((driver d) (cookie map) (tag sym) (args vec)) -> Reply !e))
+  (struct Step (state map) (status int) (value any))
+  (struct GroupRef (session-id int) (pg int) (epoch int))
+
+  (def invalid () -> int -100)
+  (def foreign () -> int -101)
+  (def stale () -> int -102)
+  (def poisoned () -> int -103)
+  (def capturing () -> int -104)
+  (def mismatch () -> int -105)
+  (def aborted () -> int -106)
+  (def malformed () -> int -107)
+  (def fallback () -> int -108)
+
+  ;; The process router owns ONE registry, threading Step-state when issuing a
+  ;; session. It is not reset by close or poison and the exact counter never wraps.
+  (def new-registry () -> map (map 'next-session-id 1))
+  (def- streams-ok? ((xs list)) -> bool
+    (or (null xs) (and (c/handle? (car xs)) (streams-ok? (cdr xs)))))
+  ;; Return the updated allocator and a session with all borrowed streams enrolled.
+  (def open-session ((registry map) (stream int) (others list) (env int) (cookie map) (cause int)) -> Step
+    (if (or (not (c/handle? stream)) (not (streams-ok? others)) (< env 0) (> env 2147483648))
+      (make-Step registry (invalid) nil)
+      (let ((id (get registry 'next-session-id)))
+        (make-Step (put registry 'next-session-id (+ id 1)) 0
+          (map 'session-id id 'stream stream 'streams (cons stream others) 'groups (map) 'epochs (map)
+            'cause cause 'capture nil 'capture-stuck nil 'closed nil 'cookie cookie 'env env)))))
+  ;; A ticket carries a session ID even when two sessions use identical raw CUDA handles.
+  (def gate ((st map) (owner any) (_closing bool)) -> int
+    (cond ((not (and (integerp owner) (> owner 0) (= owner (get st 'session-id)))) (foreign))
+      ((not (= (get st 'cause) 0)) (poisoned))
+      ((get st 'closed) (stale)) ((or (get st 'capture) (get st 'capture-stuck)) (capturing)) (else 0)))
+  ;; Session and epoch must both match even if the group number was recycled.
+  (def lookup-group ((st map) (ref any)) -> (? map)
+    (match ref
+      ((: h GroupRef)
+       (if (not (= (groupref-session-id h) (get st 'session-id))) nil
+         (let ((g (get-or (get st 'groups) (groupref-pg h) nil)))
+           (if (and g (= (groupref-epoch h) (get g 'epoch))) g nil))))
+      (_ nil)))
+  (def put-group ((st map) (g map)) -> map (put st 'groups (put (get st 'groups) (get g 'pg) g)))
+  ;; Transport choices: shm (legacy NCCL fast path), ring, tree. A communicator
+  ;; is caller-owned and nonzero; it names the out-of-band group in the adapter.
+  (def attach-group ((st map) (owner int) (pg int) (comm int) (rank int) (world int)
+                     (mode sym) (timeout int) (capable bool) (prefer-p2p bool)) -> Step
+    (let ((rc (gate st owner nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil))
+        ((not (and (>= pg 0) (< pg 16) (c/handle? comm) (>= rank 0) (< rank world) (<= world 256)
+                (member mode '(shm ring tree)) (>= timeout 0) (not (has (get st 'groups) pg))
+                (< (+ 1 (get-or (get st 'epochs) pg 0)) (c/u64-end))))
+         (make-Step st (invalid) nil))
+        (t (let* ((epoch (+ 1 (get-or (get st 'epochs) pg 0)))
+                  (g (map 'pg pg 'epoch epoch 'comm comm 'rank rank 'world world 'mode mode
+                       'timeout (if (= timeout 0) 60000 (c/smaller timeout 2592000000))
+                       'capable capable 'prefer-p2p prefer-p2p 'dead nil 'requested -1
+                       'sequence -1 'cseq 0 'gseq 0 'last (map) 'channel 'none
+                       'resources nil 'map 0 'alias 0 'down 0 'event 0 'linked "" 'fd -1)))
+             (make-Step (put-group (put st 'epochs (put (get st 'epochs) pg epoch)) g) 0
+               (make-GroupRef owner pg epoch)))))))
+  (def threshold ((st map) (g map)) -> int
+    (cond
+      ((not (get g 'capable)) 0)
+      ((< (get g 'requested) 0) (get st 'env))
+      (t (get g 'requested))))
+  ;; The request stays in this epoch and cannot affect a recycled C pg_id.
+  (def configure ((st map) (ref GroupRef) (n int)) -> Step
+    (let* ((rc (gate st (groupref-session-id ref) nil)) (g (lookup-group st ref)))
+      (cond ((not (= rc 0)) (make-Step st rc nil)) ((null g) (make-Step st (stale) nil))
+        ((get g 'dead) (make-Step st (aborted) nil))
+        ((or (< n -1) (> n 2147483648)) (make-Step st (invalid) nil))
+        (t (let ((next (put g 'requested n))) (make-Step (put-group st next) 0 (threshold st next)))))))
+  (def track-stream ((st map) (stream int)) -> map
+    (if (member stream (get st 'streams)) st (put st 'streams (cons stream (get st 'streams)))))
+  (def track-resource ((st map) (g map) (op sym) (args vec)) -> map
+    (put-group st (put g 'resources (cons (cons op args) (get g 'resources)))))
+
+  ;; CUDA's fatal statuses only. Accept negated CUresults from adapters too.
+  (def fatal? ((rc int)) -> bool
+    (case (if (< rc 0) (- 0 rc) rc)
+      ((3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) t) (else nil)))
+  (def poison ((st map) (rc int)) -> map
+    (if (= (get st 'cause) 0) (put st 'cause rc) st))
+  (def- received ((st map) (r Reply)) -> Step
+    (let* ((rc (reply-status r)) (next (put st 'cookie (reply-cookie r))))
+      (make-Step (if (or (fatal? rc) (= rc 900) (= rc -900)) (poison next rc) next) rc (reply-value r))))
+  ;; Guard adapter operands a second time at the primitive boundary. Only
+  ;; POSIX descriptors use fd>=0; bytes and CUDA handles never alias zero.
+  (def- bytes? ((n any)) -> bool (and (c/word? n) (> n 0)))
+  (def- range? ((p any) (n any)) -> bool (and (bytes? n) (c/span? p n)))
+  (def- primitive-operands? ((op sym) (v vec)) -> bool
+    (let ((n (len v)))
+      (case op
+        (clock-ns (= n 0))
+        ((device-alloc host-alloc) (and (= n 1) (bytes? (at v 0))))
+        ((stream-create event-create) (= n 1))
+        ((event-destroy stream-destroy device-free host-free host-unregister host-alias)
+         (and (= n 1) (c/handle? (at v 0))))
+        ((stream-drain stream-drain-until group-abort)
+         (and (= n 2) (c/handle? (at v 0)) (bytes? (at v 1))))
+        ((event-record stream-wait-event) (and (= n 2) (c/handle? (at v 0)) (c/handle? (at v 1))))
+        ((host-read shm-unmap) (and (= n 2) (range? (at v 0) (at v 1))))
+        (host-write (and (= n 2) (stringp (at v 1)) (range? (at v 0) (len (at v 1)))))
+        (host-register (and (= n 3) (range? (at v 0) (at v 1))))
+        ((d2h h2d) (and (= n 4) (range? (at v 0) (at v 2)) (range? (at v 1) (at v 2)) (c/handle? (at v 3))))
+        (stream-write64 (and (= n 3) (c/handle? (at v 0)) (c/span? (at v 1) 8) (bytes? (at v 2))))
+        (counter-release (and (= n 2) (c/span? (at v 0) 8) (bytes? (at v 1))))
+        (counter-wait (and (= n 5) (c/span? (at v 0) 8) (bytes? (at v 1)) (c/handle? (at v 3))))
+        (comm-order (and (= n 3) (c/handle? (at v 0)) (c/handle? (at v 1))))
+        (nccl-preflight (and (= n 6) (c/handle? (at v 0)) (c/handle? (at v 1))))
+        (setup-allgather (and (= n 8) (c/handle? (at v 0)) (c/handle? (at v 1))
+                           (c/handle? (at v 2)) (c/handle? (at v 3))))
+        (shm-create (= n 4))
+        (shm-open (and (= n 2) (c/shm-name? (at v 0)) (bytes? (at v 1))))
+        (shm-unlink (and (= n 1) (c/shm-name? (at v 0))))
+        (shm-map (and (= n 2) (c/fd? (at v 0)) (bytes? (at v 1))))
+        (shm-fallocate (and (= n 2) (c/fd? (at v 0))))
+        (fd-close (and (= n 1) (c/fd? (at v 0))))
+        (ring-exchange (and (= n 6) (c/handle? (at v 0))))
+        ((peer-send peer-recv) (and (= n 4) (c/handle? (at v 0))))
+        (else nil))))
+  ;; Central dispatcher: invalid operands, capture and poison never issue work.
+  (def (call! d !e :where (HostredDriver d !e)) ((d d) (st map) (tag sym) (args vec)) -> Step !e
+    (let ((rc (gate st (get st 'session-id) nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil)) ((not (primitive-operands? tag args)) (make-Step st (invalid) nil))
+        (t (received st (hostred-call d (get st 'cookie) tag args))))))
+  ;; The one operation that ignores poison and capture: it removes a /dev/shm
+  ;; name and never enters CUDA or the transport. The first cause is retained.
+  (def (unlink! d !e :where (HostredDriver d !e)) ((d d) (st map) (name str)) -> Step !e
+    (if (not (c/shm-name? name)) (make-Step st (invalid) nil)
+      (let (((args vec) (vec name))) (received st (hostred-call d (get st 'cookie) 'shm-unlink args)))))
+  (def- (capture-loop! d !e :where (HostredDriver d !e)) ((d d) (st map) (ss list)) -> Step !e
+    (if (null ss) (make-Step st 0 nil)
+      (let* ((r (received st (capture-state d (get st 'cookie) (car ss)))) (next (step-state r)))
+        (cond ((not (= (step-status r) 0)) r)
+          ((not (equal (step-value r) 0)) (make-Step next (capturing) nil))
+          (t (capture-loop! d next (cdr ss)))))))
+  ;; Invalid or cached-capture callers never enter even the observation method.
+  (def (capture! d !e :where (HostredDriver d !e)) ((d d) (st map)) -> Step !e
+    (let ((rc (gate st (get st 'session-id) nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil))
+        ((not (streams-ok? (get st 'streams))) (make-Step st (invalid) nil))
+        (t (capture-loop! d st (get st 'streams))))))
+  ;; Every live owning stream must affirm quiescence before the first destructor.
+  (def- (drain-loop! d !e :where (HostredDriver d !e)) ((d d) (st map) (ss list) (ms int)) -> Step !e
+    (if (null ss) (make-Step st 0 nil)
+      (let* ((r (call! d st 'stream-drain (vec (car ss) ms))) (rc (step-status r)))
+        (if (= rc 0) (drain-loop! d (step-state r) (cdr ss) ms)
+          (make-Step (poison (step-state r) rc) rc nil)))))
+  (def (drain! d !e :where (HostredDriver d !e)) ((d d) (st map) (ms int)) -> Step !e
+    (let ((r (capture! d st)))
+      (if (not (= (step-status r) 0)) r
+        (drain-loop! d (step-state r) (get (step-state r) 'streams) ms))))
+  ;; A new upload lane cannot observe a previous asynchronous result until
+  ;; the old lanes are quiescent. Keep the prior lanes in the ownership ledger.
+  (def (set-compute-stream! d !e :where (HostredDriver d !e))
+    ((d d) (st map) (owner int) (stream any) (ms int)) -> Step !e
+    (let ((rc (gate st owner nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil))
+        ((not (and (c/handle? stream) (bytes? ms))) (make-Step st (invalid) nil))
+        (t (let ((r (drain! d (track-stream st stream) ms)))
+             (if (not (= (step-status r) 0)) r (make-Step (put (step-state r) 'stream stream) 0 nil)))))))
+  (def- without-stream ((ss list) (s int)) -> list
+    (cond ((null ss) nil) ((= (car ss) s) (without-stream (cdr ss) s))
+      (t (cons (car ss) (without-stream (cdr ss) s)))))
+  ;; Forget each successfully released resource, stopping at the first failed
+  ;; destructor (e.g. unregister failure must not be followed by unmap).
+  (def- (unwind! d !e :where (HostredDriver d !e)) ((d d) (st map) (pg int) (xs list)) -> Step !e
+    (if (null xs) (make-Step st 0 nil)
+      (let* ((row (car xs)) (tag (car row)) (args (cdr row))
+             (r (call! d st tag args)) (next (step-state r)) (rc (step-status r)))
+        (if (not (= rc 0)) (make-Step (poison next rc) rc nil)
+          (let* ((s (if (eq tag 'stream-destroy) (put next 'streams (without-stream (get next 'streams) (at args 0))) next))
+                 (g (get (get s 'groups) pg)))
+            (unwind! d (put-group s (put g 'resources (cdr xs))) pg (cdr xs)))))))
+  ;; first is the original failure, not cleanup's error. The ledger retains any
+  ;; resource for which teardown did not confirm safety.
+  (def (release! d !e :where (HostredDriver d !e)) ((d d) (st map) (g map) (first int)) -> Step !e
+    (let* ((dr (drain! d st (get g 'timeout)))
+           (end (if (= (step-status dr) 0) (unwind! d (step-state dr) (get g 'pg) (get g 'resources)) dr)))
+      (make-Step (step-state end) (if (= first 0) (step-status end) first) (step-status end))))
+  ;; Ordinary errors abort the group; sticky/wait poison means not even abort
+  ;; can enter the CUDA or transport adapter. Closing later is explicit.
+  (def (fail-group! d !e :where (HostredDriver d !e)) ((d d) (st map) (g map) (rc int)) -> Step !e
+    (let ((next (put-group st (put g 'dead t))))
+      (if (not (= (get next 'cause) 0)) (make-Step next rc nil)
+        (let ((r (call! d next 'group-abort (vec (get g 'comm) (get g 'epoch)))))
+          (make-Step (step-state r) rc nil))))))

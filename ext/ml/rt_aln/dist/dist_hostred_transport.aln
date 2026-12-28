@@ -1,0 +1,94 @@
+;;; Bounded ring and tree record transport. Rank-order arithmetic is independent
+;;; of the route: neither a ring hop nor a tree branch folds partial FP32 sums.
+(module dist_hostred_transport
+  (import dist_hostred_codec :as c)
+  (import dist_hostred_state :as s)
+  (export exchange! frame preflight-part)
+
+  ;; Private host transport envelope, not the C DistPreflight payload ABI.
+  ;; 32 bytes: pg, rank, epoch, user sequence, chunk (UINT64_MAX for preflight).
+  (def preflight-part () -> int (- (c/u64-end) 1))
+  (def frame ((g map) (seq int) (part int) (rank int) (body str)) -> str
+    (let* (((b !strbuf) (c/push-le (strbuf-new (+ 32 (len body))) (get g 'pg) 4))
+           ((b !strbuf) (c/push-le b rank 4)) ((b !strbuf) (c/push-le b (get g 'epoch) 8))
+           ((b !strbuf) (c/push-le b seq 8)) ((b !strbuf) (c/push-le b part 8)))
+      (strbuf-to-str (strbuf-push-str! b body))))
+  (def- frame-rank ((g map) (seq int) (part int) (bytes any) (cap int)) -> int
+    (if (and (stringp bytes) (>= (len bytes) 32) (<= (len bytes) (+ cap 32))
+          (= (c/read-le bytes 0 4) (get g 'pg)) (= (c/read-le bytes 8 8) (get g 'epoch))
+          (= (c/read-le bytes 16 8) seq) (= (c/read-le bytes 24 8) part)
+          (< (c/read-le bytes 4 4) (get g 'world)))
+      (c/read-le bytes 4 4) -1))
+  (struct Route (seq int) (part int) (cap int) (deadline int))
+  (def- route-rank ((g map) (q Route) (v any)) -> int (frame-rank g (route-seq q) (route-part q) v (route-cap q)))
+  (def- ordered ((rows map) (w int) (i int) (out vec)) -> (? vec)
+    (if (= i w) out
+      (let ((r (get-or rows i nil)))
+        (if (null r) nil (ordered rows w (+ i 1) (vec-push out (sub r 32 (len r))))))))
+  ;; Relay each predecessor frame once. Order/owner is checked at every hop.
+  (def- (ring! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (q Route) (hop int) (last str) (rows map)) -> s/Step !e
+    (let ((rank (get g 'rank)) (w (get g 'world)))
+      (if (= hop w) (s/make-Step st 0 rows)
+        (let* ((from (mod (- (+ rank w) 1) w)) (to (mod (+ rank 1) w))
+               (r (s/call! d st 'ring-exchange
+                     (vec (get g 'comm) to from last (+ (route-cap q) 32) (route-deadline q))))
+               (v (s/step-value r)) (next (s/step-state r)) (want (mod (- (+ rank w) hop) w)))
+          (cond ((not (= (s/step-status r) 0)) r)
+            ((not (= (route-rank g q v) want)) (s/make-Step next (s/mismatch) nil))
+            (t (ring! d next g q (+ hop 1) v (put rows want v))))))))
+  ;; Each tree edge carries a length-prefixed bundle of rank frames. Bound the
+  ;; bundle independently of its advertised internal lengths before decoding.
+  (def- cap-bundle ((g map) (q Route)) -> int (* (get g 'world) (+ 36 (route-cap q))))
+  (def- bundle-add ((rows map) (ks list) (out !strbuf)) -> !strbuf
+    (if (null ks) out
+      (let ((row (get rows (car ks))))
+        (bundle-add rows (cdr ks) (strbuf-push-str! (c/push-le out (len row) 4) row)))))
+  (def- bundle ((rows map)) -> str (strbuf-to-str (bundle-add rows (map-keys rows) (strbuf-new 128))))
+  (def- in-subtree? ((root int) (x int)) -> bool
+    (or (= root x) (and (> x root) (in-subtree? root (/ (- x 1) 2)))))
+  (def- unpack ((g map) (q Route) (bytes str) (i int) (root int) (rows map)) -> (? map)
+    (cond ((= i (len bytes)) rows) ((> (+ i 4) (len bytes)) nil)
+      (t (let* ((n (c/read-le bytes i 4)) (e (+ i 4 n)))
+           (if (or (< n 32) (> n (+ 32 (route-cap q))) (> e (len bytes))) nil
+             (let* ((row (sub bytes (c/index (+ i 4)) (c/index e))) (rank (route-rank g q row)))
+               (if (or (< rank 0) (has rows rank) (not (in-subtree? root rank))) nil
+                 (unpack g q bytes e root (put rows rank row)))))))))
+  (def- (recv! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (q Route) (from int) (root int) (rows map)) -> s/Step !e
+    (let* ((r (s/call! d st 'peer-recv (vec (get g 'comm) from (cap-bundle g q) (route-deadline q))))
+           (v (s/step-value r)) (next (s/step-state r)))
+      (if (not (= (s/step-status r) 0)) r
+        (let ((got (if (and (stringp v) (> (len v) 0) (<= (len v) (cap-bundle g q))) (unpack g q v 0 root rows) nil)))
+          (if (null got) (s/make-Step next (s/mismatch) nil) (s/make-Step next 0 got))))))
+  (def- (send! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (q Route) (to int) (bytes str)) -> s/Step !e
+    (s/call! d st 'peer-send (vec (get g 'comm) to bytes (route-deadline q))))
+  ;; Children finish upward sends before waiting on their parent. Downward
+  ;; fanout starts only after the complete roster was verified by the root.
+  (def- (tree! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (q Route) (own map)) -> s/Step !e
+    (let* ((rank (get g 'rank)) (w (get g 'world)) (left (+ (* rank 2) 1)) (right (+ left 1))
+           (a (if (< left w) (recv! d st g q left left own) (s/make-Step st 0 own)))
+           (b (if (and (< right w) (= (s/step-status a) 0)) (recv! d (s/step-state a) g q right right (s/step-value a)) a))
+           (par (/ (- rank 1) 2))
+           (up (if (and (> rank 0) (= (s/step-status b) 0)) (send! d (s/step-state b) g q par (bundle (s/step-value b))) b))
+           (down (if (and (> rank 0) (= (s/step-status up) 0)) (recv! d (s/step-state up) g q par 0 (map)) up)))
+      (cond ((not (= (s/step-status down) 0)) down)
+        ((or (not (= (len (s/step-value down)) w)) (not (equal (get (s/step-value down) rank) (get own rank))))
+         (s/make-Step (s/step-state down) (s/mismatch) nil))
+        ((>= left w) down)
+        (t (let* ((bytes (bundle (s/step-value down))) (a (send! d (s/step-state down) g q left bytes))
+                  (b (if (and (< right w) (= (s/step-status a) 0)) (send! d (s/step-state a) g q right bytes) a)))
+             (if (not (= (s/step-status b) 0)) b (s/make-Step (s/step-state b) 0 (s/step-value down))))))))
+  ;; Return only rank-ordered payloads, after verifying epoch, sequence, part,
+  ;; rank, duplicate/missing participation, and the tree's own-frame echo.
+  (def (exchange! d !e :where (s/HostredDriver d !e))
+    ((d d) (st map) (g map) (seq int) (part int) (payload str) (cap int) (deadline int)) -> s/Step !e
+    (let* ((rank (get g 'rank)) (own (frame g seq part rank payload)) (q (make-Route seq part cap deadline))
+           (rows (map rank own))
+           (r (if (eq (get g 'mode) 'tree) (tree! d st g q rows) (ring! d st g q 1 own rows))))
+      (if (not (= (s/step-status r) 0)) r
+        (let ((v (ordered (s/step-value r) (get g 'world) 0 (vec))))
+          (if (null v) (s/make-Step (s/step-state r) (s/mismatch) nil) (s/make-Step (s/step-state r) 0 v))))))
+)
