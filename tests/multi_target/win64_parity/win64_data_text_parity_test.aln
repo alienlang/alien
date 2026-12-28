@@ -1,0 +1,84 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_data_text_parity_test.aln -- the data and text
+;;; libraries print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_data_text_parity print the main JSON codec with its byte scanner,
+;;; capped and shape writers and JSON Lines streams, CSV tables and flat tables with their queries,
+;;; statistics, dialects and limits, TOML and YAML at their limits, the regex engines at the sizes
+;;; where one hands over to another, BM25 under several configurations beside posting sets and the
+;;; score accumulator, and multi-pattern automata, transducers, suffix and FM indexes, approximate
+;;; search, ropes and diff. Generated documents appear whole, because a difference in integer
+;;; width, hash order, float rounding or match priority moves one entry long before it changes a count.
+;;; Earlier suites keep what they already cover. The wire suite has strict JSON through sjson and one
+;;; TOML and YAML document of every kind, the CRLF suite runs line endings and a BOM through small
+;;; documents, the Unicode suite prints pattern semantics, and the search suite prints one index of
+;;; each kind; this suite carries the limits, configurations, engine boundaries and direct entry
+;;; points those leave out, with CRLF, a BOM and invalid UTF-8 in each format that can meet them.
+;;; Objects must be whole AMD64 COFF and linked programs PE32+ with no C runtime in the import
+;;; table. Each program checks answers that are known independently, so a bug that both targets
+;;; share still fails, then its output on Linux at -O1 is compared byte for byte with Linux at -O2
+;;; and with a stock Windows program at -O1 and -O2. No program reads a clock or a file, and dates
+;;; appear only as text inside documents.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_data_text_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "search_text" "automata" "regex_text" "config" "json_text" "tables"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_data_text_parity")
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build. `h/tampered-ok` has no copy
+;; with more bytes, and asks for only 64 bytes, but search_text prints about 187000, so its floor sits just under that.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))) (or (not (equal (h/build-name b) "search_text")) (fx> (len out) 180000)))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; True when DLL i of an import table, or a later one, is kernel32 and gives some function.
+(def- kernel32-in? ((dlls (vec pe/PeImportDll)) (i i64)) -> bool
+  (and (fx< i (len dlls))
+       (or (and (equal (string-downcase (pe/peimportdll-name (at dlls i))) "kernel32.dll") (fx> (len (pe/peimportdll-functions (at dlls i))) 0))
+           (kernel32-in? dlls (fx+ i 1)))))
+
+;; One DLL of an import table, which gives the functions fns.
+(def- dll ((name str) (fns (vec pe/PeImportFn))) -> pe/PeImportDll (pe/make-peimportdll name 0 0 fns))
+
+;; kernel32-in? must find kernel32 in any case and at any place, but not in an empty table, in one of other DLLs only, or without functions.
+(def- kernel32-check-ok () -> bool
+  (let* ((fns (vec (pe/make-peimportfn "Sleep" 0 0 nil))) (sockets (dll "ws2_32.dll" fns)) (bare (dll "kernel32.dll" (vec))) (good (dll "KERNEL32.dll" fns)))
+    (and (not (kernel32-in? (vec) 0)) (not (kernel32-in? (vec sockets) 0)) (not (kernel32-in? (vec bare) 0)) (not (kernel32-in? (vec bare sockets) 0))
+         (kernel32-in? (vec good) 0) (kernel32-in? (vec sockets good) 0))))
+
+;; Check that each linked program imports kernel32. `h/link-all` refuses every DLL that is not of Windows, and so each C runtime, but
+;; does not ask for a certain one.
+(def- check-kernel32 ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let ((ok (match (pe/pe-parse (sh/read-file-or (h/file-of env (car bs) ".exe") ""))
+                ((res/Err _) nil)
+                ((res/Ok f) (kernel32-in? (pe/pefile-imports f) 0)))))
+      (check-kernel32 (tally3-check st (cat (h/label (car bs)) " imports kernel32") ok) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st0 (tally3-check (list 0 0 0) "the import check needs a kernel32 that gives a function" (kernel32-check-ok)))
+         (st1 (h/check-compiled st0 env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (check-kernel32 (h/link-all st2 env wins tools) env wins)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_data_text_parity" (cdr (sys-argv)) 520 suite))

@@ -1,0 +1,375 @@
+;;; BM25 configuration, queries and limits, posting sets in every tier and the score
+;;; accumulator, for win64_data_text_parity_test.aln. The search suite prints one index
+;;; under its query forms, so this file varies what the index was built with, reads the
+;;; dictionary and the block maxima back, compares block-max WAND with the exhaustive
+;;; search on the same corpus, and puts posting sets on their tier boundaries.
+
+(import result :as res)
+(import text.bm25 :as bm)
+(import text.posting_query :as pq)
+(import text.posting_set :as ps)
+(import text.search_limits :as lim)
+(import dt_show :as w)
+
+;; Hits as document and score, keeping the score's IEEE bits.
+(def- hits ((r (res/Result (list bm/Bm25Hit) str))) -> any
+  (match r ((res/Err e) e) ((res/Ok hs) (hit-list hs))))
+
+;; Hit list as pairs.
+(def- hit-list ((hs (list bm/Bm25Hit))) -> (list any)
+  (if (null hs) nil (cons (list (bm/bm25hit-id (car hs)) (bm/bm25hit-score (car hs))) (hit-list (cdr hs)))))
+
+;; Documents of a hit list, best first.
+(def- hit-ids ((hs (list bm/Bm25Hit))) -> (list i64)
+  (if (null hs) nil (cons (bm/bm25hit-id (car hs)) (hit-ids (cdr hs)))))
+
+;; Limits through their accessors.
+(def- limits-view ((l lim/SearchLimits)) -> any
+  (list (lim/searchlimits-max-bytes l) (lim/searchlimits-max-docs l) (lim/searchlimits-max-terms l)
+    (lim/searchlimits-max-postings l) (lim/searchlimits-max-positions l) (lim/searchlimits-max-query-bytes l)
+    (lim/searchlimits-max-query-terms l) (lim/searchlimits-max-dim l) (lim/searchlimits-max-m l)
+    (lim/searchlimits-max-layer l) (lim/searchlimits-max-ef l)))
+
+;; Vocabulary with stems, stop words, digits, accents, CJK and Windows paths.
+(def- vocab () -> (vec str)
+  (vec "search" "searching" "searched" "index" "indexes" "the" "and" "windows" "Windows" "2024" "x64"
+    (cat "caf" (w/utf8 (list 233))) "graph" "graphs" "query" "queries" "ranking" "linux" "parity" "work"
+    "C:\\work\\name" (w/utf8 (list 26908 32034)) "running" "runs" "easily" "connections"))
+
+;; Words at the named positions, joined the way a document would be.
+(def- words ((ids (list i64)) (acc str)) -> str
+  (if (null ids) acc
+    (words (cdr ids) (cat acc (at (vocab) (car ids)) (if (fx= (fxmod (car ids) 7) 0) "\r\n" " ")))))
+
+;; n generated documents from i.
+(def- docs ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (docs (fx+ i 1) n (cons (words (w/ints (fx+ 77 i) (fx+ 3 (fxmod (fx* i 13) 40)) 26) "") acc))))
+
+;; Tokenizing, stemming and stop words on their own.
+(def- token-cases () -> str
+  (cat
+    (w/check "edit distance" (list (bm/edit-distance-bounded "kitten" "sitting" 5)
+                                    (bm/edit-distance-bounded "kitten" "sitting" 2)
+                                    (bm/edit-distance-bounded "" "abc" 5)
+                                    (bm/edit-distance-bounded "same" "same" 0)) (list 3 3 3 0))
+    (let ((dt-v (w/each (lambda ((s str)) -> any (list (bm/tokenize s) (bm/tokenize-opts s (bm/english-tok-opts))
+                                              (bm/tokenize-opts s (bm/make-tokopts nil nil 3 5))
+                                              (bm/tokenize-opts s (bm/make-tokopts t t 1 100))))
+        (list (cat "The caf" (w/utf8 (list 201)) "\r\nrunning-FAST 3.14 " (bytes-byte 255))
+          "C:\\Users\\name\\file.txt" "searching searches searched" "a an the of to in is it"
+          "connections easily running runs caresses ponies ties feed agreed plastered bled motoring sing"
+          "conflated troubled sized hopping tanned falling hissing fizzed failing filing happy sky relational"
+          "" "   " "123 45.6 7e8 x64_2 don't o'clock" (cat (w/utf8 (list 26908 32034 128512 233)) " end")
+          (w/rep "longword" 30))))) (w/holds "tokens" (equal (w/fingerprint dt-v) "2222:3782536484:14780670687002889998") dt-v))
+    (let ((dt-v (w/each (lambda ((s str)) -> any (list (bm/stem-english s) (bm/stopword? s)))
+                       (list "running" "the" "THE" "" "a" "ies" "caresses" "vietnamization" "operator" "feudalism")))) (w/holds "stems" (equal (w/fingerprint dt-v) "243:3150061099:8315040353259421961") dt-v))
+    (let ((dt-v (list (limits-view (bm/default-search-limits))
+        (limits-view (bm/sanitize-limits (bm/make-searchlimits -1 0 999999999 5 5 5 5 5 5 5 5)))
+        (limits-view (lim/searchlimits-with-max-docs (lim/searchlimits-with-max-terms (bm/default-search-limits) 7) 9))))) (w/holds "search limits" (equal (w/fingerprint dt-v) "164:3993982592:3862056943788876236") dt-v))))
+
+;; True when block-max and exhaustive search give the same full k hits, scores included.
+(def- bmw-agrees ((i bm/Bm25Index) (q str) (k i64)) -> bool
+  (and (equal (hits (bm/bm25-search-bmw i q k)) (hits (bm/bm25-search-exhaustive i q k)))
+       (fx= (len (w/must (bm/bm25-search-bmw i q k))) k)))
+
+;; One corpus under several configurations, read back through the dictionary.
+(def- config-cases () -> str
+  (let ((ds (docs 0 300 nil)) (d (bm/default-bm25-config)))
+    (cat
+      (let ((dt-v (w/each (lambda ((c bm/Bm25Config)) -> any
+                  (list (bm/bm25config-k1 c) (bm/bm25config-b c) (bm/bm25config-store-positions c)
+                    (match (bm/bm25-validate-config c) ((res/Ok _) 'ok) ((res/Err e) e))
+                    (match (bm/bm25-build-cfg ds c)
+                      ((res/Err e) e)
+                      ((res/Ok i) (list (bm/bm25index-num-docs i) (bm/bm25index-num-terms i) (bm/bm25index-num-postings i)
+                                        (bm/bm25index-num-positions i) (bm/bm25index-total-tokens i) (bm/bm25index-avg-dl i)
+                                        (hits (bm/bm25-search i "windows parity search" 6))
+                                        (hits (bm/bm25-search-phrase i "search index" 4)))))))
+          (list d (bm/bm25-config 1.5 0.6 (bm/english-tok-opts))
+            (bm/bm25config-with-store-positions d nil)
+            (bm/bm25config-with-k1 d 0.0) (bm/bm25config-with-b d 0.0) (bm/bm25config-with-b d 1.0)
+            (bm/bm25config-with-k1 d -1.0) (bm/bm25config-with-b d 2.0)
+            (bm/bm25config-with-k1 d (bits->f64 9221120237041090567))
+            (bm/bm25config-with-tok-opts d (bm/make-tokopts nil nil 4 8)))))) (w/holds "bm25 configs" (equal (w/fingerprint dt-v) "6693:653770925:3293282276941588046") dt-v))
+      (match (bm/bm25-build-cfg ds (bm/bm25-config 1.5 0.6 (bm/english-tok-opts)))
+        ((res/Err e) (error e))
+        ((res/Ok i)
+         (cat
+           (let ((dt-v (list (bm/bm25index-p i)
+               (w/each (lambda ((n i64)) -> any (list (bm/bm25-term-at i n) (bm/bm25-term-df i n)))
+                 (list 0 1 2 5 10 20 -1 9999))
+               (w/each (lambda ((s str)) -> any (bm/bm25-lookup-term i s))
+                 (list "window" "windows" "search" "absent" "" (cat "caf" (w/utf8 (list 233)))))
+               (list (bm/bm25-idf 300 1) (bm/bm25-idf 300 150) (bm/bm25-idf 300 300) (bm/bm25-idf 0 0) (bm/bm25-idf 1 1))
+               (bm/bm25index-blk-max-doc i) (bm/bm25index-blk-max-tf i) (bm/bm25index-blk-max-score i)))) (w/holds "bm25 dictionary" (equal (w/fingerprint dt-v) "3342:1236309085:14399561530276559761") dt-v))
+           (let ((dt-v (list (w/each (lambda ((s str)) -> any (bm/bm25-prefix-terms i s 8)) (list "se" "win" "" "zzz" "s"))
+               (w/each (lambda ((s str)) -> any (list (bm/bm25-fuzzy-terms i s 1 8) (bm/bm25-fuzzy-terms i s 2 8)))
+                 (list "serch" "windos" "parity" "x"))))) (w/holds "bm25 expansions" (equal (w/fingerprint dt-v) "203:1591969715:16187249013146215545") dt-v))
+           ;; One term scans one list and two take the paired loop. Three to seven terms at k under 10
+           ;; cannot take the dense accumulator on this corpus, so they run the general block-max loop
+           ;; itself; the k=20 case below is the accumulator, named for what it is.
+           (w/holds "bm25 block max loop agrees with exhaustive"
+             (and (w/all (lambda ((q str)) -> bool (and (bmw-agrees i q 3) (bmw-agrees i q 9)))
+                    (list "windows" "windows parity" "windows parity search" "windows parity search index"
+                      "windows parity search index graph" "windows parity search index graph linux"
+                      "windows parity search index graph linux ranking"))
+                  (bmw-agrees i "graph linux ranking" 1) (bmw-agrees i "search index graph linux" 9))
+             (list 1 2 3 4 5 6 7))
+           (w/holds "bm25 dense accumulator agrees with exhaustive"
+             (equal (hits (bm/bm25-search-bmw i "windows parity search index" 20))
+                    (hits (bm/bm25-search-exhaustive i "windows parity search index" 20)))
+             (hits (bm/bm25-search-bmw i "windows parity search index" 20)))
+           (let ((dt-v (w/each (lambda ((k i64)) -> any (list (hits (bm/bm25-search i "windows" k)) (hits (bm/bm25-search-bmw i "windows" k))))
+               (list -1 0 1 3 300 10000)))) (w/holds "bm25 k edges" (equal (w/fingerprint dt-v) "41124:1059235926:15655229237250147548") dt-v))
+           (let ((dt-v (w/each (lambda ((n i64)) -> any (bm/bm25-score-doc i "windows parity" n)) (list -1 0 1 299 300 9999)))) (w/holds "bm25 score edges" (equal (w/fingerprint dt-v) "152:3886367604:9612806938107865820") dt-v))))))))
+
+;; A corpus small enough to rank by hand, plus the query language whole.
+(def- query-cases () -> str
+  (let ((small (w/must (bm/bm25-build (vec "apple apple banana" "apple cherry" "banana cherry date" "date"))))
+        (big (w/must (bm/bm25-build-cfg (docs 0 300 nil) (bm/bm25-config 1.5 0.6 (bm/english-tok-opts))))))
+    (cat
+      (w/check "bm25 hand ranking" (hit-ids (w/must (bm/bm25-search small "apple" 10))) (list 0 1))
+      (w/check "bm25 and ranking" (hit-ids (w/must (bm/bm25-search-and small "apple banana" 10))) (list 0))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (list (bm/bm25-parse-query s) (hits (bm/bm25-query big s 5))))
+          (list "windows" "windows AND parity" "windows OR linux" "NOT windows" "windows AND NOT linux"
+            "(windows OR linux) AND parity" "\"search index\"" "win*" "serch~1" "serch~2" "serch~9"
+            "windows parity" "" "   " "(" ")" "AND" "windows AND" "\"unterminated" "windows OR OR linux"
+            "a AND b OR c AND d" "NOT NOT windows" "((windows))" "windows*" "*windows" "windows~"
+            (w/rep "(windows OR " 30) (w/rep "windows " 200))))) (w/holds "bm25 query trees" (equal (w/fingerprint dt-v) "11436:1021595052:4691919578217538971") dt-v))
+      (let ((dt-v (w/each (lambda ((q bm/Bm25Query)) -> any (list (hits (bm/bm25-search-bool big q 5 nil))
+                                                         (hits (bm/bm25-search-bool big q 5 (lambda ((d i64)) -> bool (fx= (fxand d 1) 0))))))
+          (list (bm/QTerm "windows") (bm/QPhrase "search index") (bm/QPrefix "win") (bm/QFuzzy "serch" 2)
+            (bm/QAnd (list (bm/QTerm "windows") (bm/QTerm "parity")))
+            (bm/QOr nil) (bm/QAnd nil) (bm/QNot (bm/QTerm "windows"))
+            (bm/QAnd (list (bm/QOr (list (bm/QTerm "windows") (bm/QTerm "linux"))) (bm/QNot (bm/QPrefix "gra"))))
+            (bm/QFuzzy "serch" 99) (bm/QTerm ""))))) (w/holds "bm25 built queries" (equal (w/fingerprint dt-v) "3850:3528380824:7918968503809588162") dt-v))
+      (w/holds "bm25 parallel batch equals the serial batch"
+        (let ((qs (vec "windows" "parity AND search" "\"search index\"" "win*" "serch~2" "linux OR graph" "" "absent")))
+          (and (equal (bm/bm25-query-batch-par big qs 4 4) (bm/bm25-query-batch big qs 4))
+               (fx= (len (w/must (bm/bm25-query-batch big qs 4))) 8)))
+        8)
+      (let ((dt-v (let ((qs (vec "windows" "parity AND search" "\"search index\"" "win*" "serch~2" "linux OR graph" "" "absent")))
+          (list (bm/bm25-query-batch big qs 4)
+            (equal (bm/bm25-query-batch-par big qs 4 4) (bm/bm25-query-batch big qs 4))
+            (bm/bm25-query-batch-par big (vec "windows" "(" "also (") 4 4)
+            (bm/bm25-query-batch-par big qs 4 0) (bm/bm25-query-batch-par big qs 4 9999)
+            (bm/bm25-search-batch big qs 3))))) (w/holds "bm25 batches" (equal (w/fingerprint dt-v) "2972:1955440819:11225276212254882436") dt-v)))))
+
+;; Build and codec limits, and a wire damaged at several places.
+(def- limit-cases () -> str
+  (let* ((ds (docs 0 120 nil)) (d (bm/default-bm25-config)) (l (bm/default-search-limits))
+         (i (w/must (bm/bm25-build ds))) (wire (w/must (bm/bm25-encode i))))
+    (cat
+      (let ((dt-v (w/each (lambda ((n i64)) -> any
+                  (list (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-docs l n)))
+                          ((res/Ok v) (bm/bm25index-num-docs v)) ((res/Err e) e))
+                    (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-terms l n)))
+                      ((res/Ok v) (bm/bm25index-num-terms v)) ((res/Err e) e))
+                    (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-bytes l n)))
+                      ((res/Ok v) (bm/bm25index-num-docs v)) ((res/Err e) e))
+                    (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-postings l n)))
+                      ((res/Ok v) (bm/bm25index-num-postings v)) ((res/Err e) e))))
+          (list 0 1 10 119 120 100000)))) (w/holds "bm25 build limits" (equal (w/fingerprint dt-v) "858:3431448063:8682735244872689045") dt-v))
+      (w/holds "bm25 parallel build encodes like the serial build"
+        (equal (match (bm/bm25-build-cfg-par ds d 4) ((res/Ok v) (bm/bm25-encode v)) ((res/Err e) e)) (bm/bm25-encode i))
+        (len wire))
+      (let ((dt-v (list (match (bm/bm25-build (vec)) ((res/Ok v) (list (bm/bm25index-num-docs v) (hits (bm/bm25-search v "x" 5)) (bm/bm25-encode v))) ((res/Err e) e))
+          (match (bm/bm25-build (vec "" "" "   ")) ((res/Ok v) (list (bm/bm25index-num-terms v) (bm/bm25index-avg-dl v))) ((res/Err e) e))
+          (match (bm/bm25-build-list (list "one two" "two three") d) ((res/Ok v) (hits (bm/bm25-search v "two" 5))) ((res/Err e) e))
+          (equal (match (bm/bm25-build-cfg-par ds d 4) ((res/Ok v) (bm/bm25-encode v)) ((res/Err e) e)) (bm/bm25-encode i))))) (w/holds "bm25 empty corpora" (equal (w/fingerprint dt-v) "320:2914458266:16045979371833789931") dt-v))
+      (w/holds "bm25 wire round trips whole"
+        (match (bm/bm25-decode wire) ((res/Ok v) (equal (bm/bm25-encode v) (res/Ok wire))) ((res/Err _) nil))
+        (len wire))
+      (let ((dt-v (list (len wire) (bm/bm25-encode-limits i (lim/searchlimits-with-max-bytes l 100))
+          (match (bm/bm25-decode-limits wire (lim/searchlimits-with-max-docs l 10)) ((res/Ok v) (bm/bm25index-num-docs v)) ((res/Err e) e))
+          (match (bm/bm25-decode wire) ((res/Ok v) (equal (bm/bm25-encode v) (res/Ok wire))) ((res/Err e) e))))) (w/holds "bm25 wire limits" (equal (w/fingerprint dt-v) "92:3966779244:11380630951118460553") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any
+                  (match (bm/bm25-decode (cat (sub wire 0 n) (bytes-byte 255) (sub wire (fx+ n 1) (len wire))))
+                    ((res/Ok v) (list 'ok (bm/bm25index-num-terms v))) ((res/Err e) e)))
+          (list 0 1 4 8 16 40 200 1000)))) (w/holds "bm25 damaged wire" (equal (w/fingerprint dt-v) "256:3118380116:8045526937269107088") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any (match (bm/bm25-decode (sub wire 0 n)) ((res/Ok _) 'ok) ((res/Err e) e)))
+          (list 0 1 8 64 500)))) (w/holds "bm25 cut wire" (equal (w/fingerprint dt-v) "170:1942381588:18223117788650968328") dt-v)))))
+
+;; Integers from start below stop, in order.
+(def- progression ((start i64) (step i64) (stop i64) (acc (list i64))) -> (list i64)
+  (if (fx>= start stop) (reverse acc) (progression (fx+ start step) step stop (cons start acc))))
+
+;; A posting set through its accessors.
+(def- set-view ((s ps/PostingSet)) -> any
+  (list (ps/posting-set-tier s) (ps/posting-set-count s) (ps/posting-set-empty? s) (ps/posting-set-max-chunk s)
+    (ps/posting-set-to-i32-vec s)))
+
+;; Posting sets on their tier lines, and every operation across tiers.
+(def- posting-cases () -> str
+  (let* ((tiny (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 7 200 nil))))
+         (sparse (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 11 1997 200000 nil))))
+         (dense (ps/posting-set-range 100 4000)) (evens (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 2 6000 nil)))))
+    (cat
+      (w/check "posting tier lines"
+        (list (ps/posting-set-tier (ps/posting-set-range 0 32)) (ps/posting-set-tier (ps/posting-set-range 0 33))
+          (ps/posting-set-count (ps/posting-set-range 5 5)) (ps/posting-set-count (ps/posting-set-range 9 3))
+          (ps/WP60-TINY-MAX) (ps/wp60-div60 119) (ps/wp60-mod60 119) (ps/wp60-div60 120))
+        (list 'tiny 'dense 0 0 32 1 59 2))
+      (let ((dt-v (list (set-view (ps/posting-set-empty)) (set-view (ps/posting-set-singleton 0))
+          (set-view (ps/posting-set-singleton -1)) (set-view (ps/posting-set-singleton 2013265919))
+          (set-view (ps/posting-set-from-i32-vec (i32-vec-from-list (list 9 3 9 1 3 60 59 61))))
+          (set-view (ps/posting-set-from-i32-vec (i32-vec-from-list (list -5 0 2013265920))))
+          (set-view (ps/posting-set-range 58 63)) (list (ps/WP60-MASK60) (ps/WP60-MAX-DOC) (ps/WP60-MAX-UNIV)
+                                                         (ps/wp60-tail-mask 60) (ps/wp60-tail-mask 61) (ps/wp60-tail-mask 0))))) (w/holds "posting built" (equal (w/fingerprint dt-v) "249:3177161521:15250523290454643446") dt-v))
+      (let ((dt-v (w/each (lambda ((s ps/PostingSet)) -> any (set-view s))
+          (list (ps/posting-set-and tiny dense) (ps/posting-set-and sparse dense) (ps/posting-set-and evens dense)
+            (ps/posting-set-or tiny sparse) (ps/posting-set-or tiny dense)
+            (ps/posting-set-andnot dense evens) (ps/posting-set-andnot tiny dense)
+            (ps/posting-set-xor tiny dense) (ps/posting-set-xor evens dense)
+            (pq/posting-set-complement tiny 200) (pq/posting-set-complement (ps/posting-set-range 0 61) 61)
+            (ps/posting-set-clip dense 500) (ps/posting-set-clip sparse 100) (ps/posting-set-clip dense 0))))) (w/holds "posting operations" (equal (w/fingerprint dt-v) "82835:624344327:15187018061642147922") dt-v))
+      (let ((dt-v (list (w/each (lambda ((n i64)) -> any (list (ps/posting-set-contains? dense n) (ps/posting-set-first-ge dense n)
+                                                      (ps/posting-set-contains? sparse n) (ps/posting-set-first-ge sparse n)))
+                (list -1 0 11 99 100 101 3999 4000 200000))
+          (ps/posting-set-fold tiny 0 (lambda ((a i64) (d i64)) -> i64 (fx+ a d)))
+          (ps/posting-set-equal? tiny (ps/posting-set-from-i32-vec (ps/posting-set-to-i32-vec tiny)))
+          (ps/posting-set-equal? tiny dense) (ps/postingset-p tiny)))) (w/holds "posting reads" (equal (w/fingerprint dt-v) "224:1859281434:9975587783747398398") dt-v)))))
+
+;; Boolean query trees, their simplification and the score accumulator.
+(def- query-tree-cases () -> str
+  (let* ((a (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 3 6000 nil))))
+         (b (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 5 7 6000 nil))))
+         (c (ps/posting-set-range 100 4000))
+         (q (pq/q-and2 (pq/q-or2 (pq/q-leaf a) (pq/q-not (pq/q-leaf b))) (pq/q-andnot (pq/q-leaf c) (pq/q-leaf b))))
+         (silly (pq/q-and-list (list (pq/q-all) (pq/q-or-list (list (pq/q-leaf a) (pq/q-empty))) (pq/q-not (pq/q-not (pq/q-leaf c)))))))
+    (cat
+      (let ((dt-v (list (set-view (pq/eval-query q 6000))
+          (bind (got peak) (pq/eval-query-with-stats q 6000) (list peak (ps/posting-set-count got)))
+          (bind (got peak) (pq/eval-query-with-stats silly 6000) (list peak (ps/posting-set-count got)))
+          (list (pq/query-node-count q) (pq/query-node-count silly) (pq/query-node-count (pq/query-simplify silly))
+            (pq/query-sethi-ullman-need q 6000) (pq/query-sethi-ullman-need silly 6000))
+          (set-view (pq/eval-query (pq/query-simplify silly) 6000))
+          (set-view (pq/eval-query (pq/q-not (pq/q-all)) 130))
+          (set-view (pq/eval-query (pq/q-or (vec)) 130))
+          (ps/posting-set-count (pq/eval-query (pq/q-and (vec)) 130))))) (w/holds "posting queries" (equal (w/fingerprint dt-v) "22263:1990592892:5362111995766289462") dt-v))
+      (let ((dt-v (let* (((a0 pq/ScoreAccum) (pq/score-accum-new 10000))
+               ((a1 pq/ScoreAccum) (pq/score-accum-add-posting! a0 a 1.5))
+               ((a2 pq/ScoreAccum) (pq/score-accum-add-posting! a1 b 2.25))
+               ((a3 pq/ScoreAccum) (pq/score-accum-add! a2 42 10.0))
+               ((a4 pq/ScoreAccum) (pq/score-accum-add! a3 -1 99.0))
+               ((a5 pq/ScoreAccum) (pq/score-accum-add-chunk! a4 10 33 2147483648 2.5))
+               ((a6 pq/ScoreAccum) (pq/score-accum-add-chunk-deltas! a5 10 (i32-vec-from-list (list 5 63 -1 99))
+                     (f64-vec-from-list (list 1.5 3.0 9.0 9.0)) 0 4)))
+          (list (pq/score-accum-num-docs a6) (pq/score-accum-touched-chunks a6) (pq/score-accum-touched-docs a6)
+            (pq/score-accum-doc-score a6 42) (pq/score-accum-doc-hits a6 42)
+            (pq/score-accum-doc-score a6 9999) (pq/score-accum-topk a6 15 1)
+            (pq/score-accum-topk a6 15 2) (pq/score-accum-topk a6 0 1) (pq/score-accum-topk a6 5 99))))) (w/holds "score accumulator" (equal (w/fingerprint dt-v) "2176:2785837584:5748356126653597841") dt-v))
+      (let ((dt-v (let (((e pq/ScoreAccum) (pq/score-accum-add-chunk! (pq/score-accum-with-chunk-cap 100 4) -1 1 0 9.0)))
+          (list (pq/score-accum-touched-docs e) (pq/score-accum-topk e 5 1)
+            (pq/scorehit-doc (pq/make-scorehit 7 1.5 2)) (pq/scorehit-score (pq/make-scorehit 7 1.5 2))
+            (pq/scorehit-hits (pq/make-scorehit 7 1.5 2)))))) (w/holds "score accumulator edges" (equal (w/fingerprint dt-v) "35:584224708:11268558031326891281") dt-v)))))
+
+;; Slab words, which is where the dense operations actually happen.
+(def- slab-cases () -> str
+  (let* ((a (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 3 300 nil))))
+         (b (ps/posting-set-range 50 250))
+         (tail (ps/wp60-tail-mask 300))
+         ((s0 !i64-vec) (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail a))
+         ((s1 !i64-vec) (ps/slab-load-ps! s0 5 5 tail b))
+         (dt-v (list s1 tail
+       (set-view (ps/slab-extract-ps (ps/slab-and-4x! (ps/slab-load-ps! (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail a) 5 5 tail b) 0 5 5) 0 5))
+       (set-view (ps/slab-extract-ps (ps/slab-or-4x! (ps/slab-load-ps! (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail a) 5 5 tail b) 0 5 5) 0 5))
+       (set-view (ps/slab-extract-ps (ps/slab-andnot-4x! (ps/slab-load-ps! (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail a) 5 5 tail b) 0 5 5) 0 5))
+       (set-view (ps/slab-extract-ps (ps/slab-not! (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail a) 0 5 tail) 0 5))
+       (ps/slab-fill-all! (i64-vec-make 8 0) 0 5 tail)
+       (ps/slab-zero! (ps/slab-fill-all! (i64-vec-make 8 0) 0 5 tail) 1 3))))
+    (w/holds "posting slabs" (equal (w/fingerprint dt-v) "2421:248613634:16306015630260899443") dt-v)))
+
+;; Two sets loaded into fresh slabs.
+(def- loaded-slabs ((x ps/PostingSet) (y ps/PostingSet) (tail i64)) -> !i64-vec
+  (ps/slab-load-ps! (ps/slab-load-ps! (i64-vec-make 20 0) 0 5 tail x) 5 5 tail y))
+
+;; Known answers for tokenizing, limits, query forms and the posting algebra.
+(def- search-known () -> str
+  (let* ((small (w/must (bm/bm25-build (vec "apple apple banana" "apple cherry" "banana cherry date" "date"))))
+         (d (bm/default-bm25-config)) (l (bm/default-search-limits)) (ds (docs 0 120 nil))
+         (a (ps/posting-set-from-i32-vec (i32-vec-from-list (list 1 2 3 60 61))))
+         (b (ps/posting-set-from-i32-vec (i32-vec-from-list (list 2 3 4 61 62))))
+         (dense (ps/posting-set-range 100 4000)) (evens (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 2 6000 nil)))))
+    (cat
+      (w/check "tokens and stems known"
+        (list (bm/tokenize "C:\\Users\\name\\file.txt") (bm/tokenize-opts "The running searches" (bm/english-tok-opts))
+          (bm/tokenize-opts "a an the of" (bm/english-tok-opts)) (bm/tokenize-opts "aa bbb cccc" (bm/make-tokopts nil nil 3 5))
+          (bm/stem-english "running") (bm/stem-english "caresses") (bm/stopword? "the") (bm/stopword? "THE")
+          (limits-view l) (limits-view (bm/sanitize-limits (bm/make-searchlimits -1 0 999999999 5 5 5 5 5 5 5 5))))
+        (list (list "c" "users" "name" "file" "txt") (list "run" "searche") nil (list "bbb" "cccc")
+          "run" "caress" t nil (list 67108864 2000000 2000000 16000000 16000000 65536 256 4096 128 32 4096)
+          (list 0 0 16777216 5 5 5 5 5 5 5 5)))
+      (w/holds "bm25 build limits exact"
+        (and (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-docs l 119))) ((res/Err _) t) ((res/Ok _) nil))
+             (fx= (bm/bm25index-num-docs (w/must (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-docs l 120))))) 120)
+             (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-terms l 25))) ((res/Err _) t) ((res/Ok _) nil))
+             (fx= (bm/bm25index-num-terms (w/must (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-terms l 26))))) 26)
+             (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-postings l 1756))) ((res/Err _) t) ((res/Ok _) nil))
+             (fx= (bm/bm25index-num-postings (w/must (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-postings l 1757))))) 1757)
+             (match (bm/bm25-build-cfg ds (bm/bm25config-with-limits d (lim/searchlimits-with-max-bytes l 10))) ((res/Err _) t) ((res/Ok _) nil)))
+        (list 120 26 1757))
+      (w/check "bm25 configs and query forms known"
+        (list (bm/bm25-validate-config (bm/bm25config-with-k1 d -1.0)) (bm/bm25-validate-config (bm/bm25config-with-b d 2.0))
+          (hit-ids (w/must (bm/bm25-query small "apple AND banana" 10)))
+          (hit-ids (w/must (bm/bm25-query small "NOT apple" 10)))
+          (hit-ids (w/must (bm/bm25-query small "\"apple cherry\"" 10)))
+          (hit-ids (w/must (bm/bm25-query small "app*" 10))) (hit-ids (w/must (bm/bm25-query small "appl~1" 10)))
+          (bm/bm25-query small "(" 5) (bm/bm25-query small "" 5) (bm/bm25-search small "apple" 0)
+          (bm/bm25-search small "apple" -1) (len (w/must (bm/bm25-search small "apple" 10000)))
+          (bm/bm25-score-doc small "apple" 99) (bm/bm25index-num-docs small) (bm/bm25index-num-terms small)
+          (match (bm/bm25-build-cfg (vec "apple banana" "banana") (bm/bm25config-with-store-positions d nil))
+            ((res/Ok v) (list (bm/bm25index-num-positions v) (match (bm/bm25-search-phrase v "apple banana" 5) ((res/Err e) e) ((res/Ok _) "ok"))))
+            ((res/Err e) e)))
+        (list (res/Err "bm25: k1 must be finite in [0, 1e6]") (res/Err "bm25: b must be finite and in [0, 1]")
+          (list 0) (list 2 3) (list 1) (list 0 1) (list 0 1) (res/Err "bm25: unexpected end of query")
+          (res/Ok nil) (res/Ok nil) (res/Ok nil) 2 (res/Ok 0.0) 4 4
+          (list 0 "bm25: phrase search requires index built with store-positions")))
+      (w/holds "bm25 dictionary and wire known"
+        (let* ((i (w/must (bm/bm25-build ds))) (wire (w/must (bm/bm25-encode i))))
+          (and (fx= (bm/bm25index-num-docs i) 120) (fx= (bm/bm25index-num-terms i) 26)
+               (fx>= (bm/bm25-lookup-term i "search") 0) (fx= (bm/bm25-lookup-term i "absent") -1)
+               (equal (bm/bm25-term-at i -1) "") (fx= (bm/bm25-term-df i -1) 0)
+               (f64= (bm/bm25-idf 0 0) 0.0)
+               (match (bm/bm25-decode wire) ((res/Ok v) (and (equal (bm/bm25-encode v) (res/Ok wire))
+                                                             (equal (hits (bm/bm25-search v "windows" 5)) (hits (bm/bm25-search i "windows" 5)))))
+                 ((res/Err _) nil))
+               (match (bm/bm25-decode (cat (bytes-byte 255) (sub wire 1 (len wire)))) ((res/Err e) (equal e "bm25: invalid magic")) ((res/Ok _) nil))
+               (match (bm/bm25-decode (sub wire 0 8)) ((res/Err e) (equal e "bm25: truncated header")) ((res/Ok _) nil))
+               (match (bm/bm25-encode-limits i (lim/searchlimits-with-max-bytes l 100)) ((res/Err _) t) ((res/Ok _) nil))))
+        120)
+      (w/check "posting algebra known"
+        (list (ps/posting-set-to-i32-vec (ps/posting-set-and a b)) (ps/posting-set-to-i32-vec (ps/posting-set-or a b))
+          (ps/posting-set-to-i32-vec (ps/posting-set-andnot a b)) (ps/posting-set-to-i32-vec (ps/posting-set-xor a b))
+          (ps/posting-set-to-i32-vec (pq/posting-set-complement a 5)) (ps/posting-set-to-i32-vec (ps/posting-set-clip a 61))
+          (ps/posting-set-count (ps/posting-set-and evens dense)) (ps/posting-set-count (ps/posting-set-andnot dense evens))
+          (ps/posting-set-first-ge dense 99) (ps/posting-set-first-ge dense 4000) (ps/posting-set-contains? dense 3999)
+          (pq/query-node-count (pq/q-and2 (pq/q-leaf a) (pq/q-not (pq/q-leaf b))))
+          (ps/posting-set-to-i32-vec (pq/eval-query (pq/q-and2 (pq/q-leaf a) (pq/q-not (pq/q-leaf b))) 100))
+          (ps/posting-set-equal? a (ps/posting-set-from-i32-vec (ps/posting-set-to-i32-vec a)))
+          (ps/posting-set-fold a 0 (lambda ((x i64) (y i64)) -> i64 (fx+ x y))))
+        (list (i32-vec-from-list (list 2 3 61)) (i32-vec-from-list (list 1 2 3 4 60 61 62))
+          (i32-vec-from-list (list 1 60)) (i32-vec-from-list (list 1 4 60 62)) (i32-vec-from-list (list 0 4))
+          (i32-vec-from-list (list 1 2 3 60)) 1950 1950 100 -1 t 4 (i32-vec-from-list (list 1 60)) t 127))
+      (w/check "score accumulator known"
+        (let* (((a0 pq/ScoreAccum) (pq/score-accum-new 100))
+               ((a1 pq/ScoreAccum) (pq/score-accum-add-posting! a0 a 1.5))
+               ((a2 pq/ScoreAccum) (pq/score-accum-add! a1 2 10.0))
+               ((a3 pq/ScoreAccum) (pq/score-accum-add! a2 -1 99.0)))
+          (list (pq/score-accum-num-docs a3) (pq/score-accum-touched-docs a3) (pq/score-accum-doc-score a3 2)
+            (pq/score-accum-doc-hits a3 2) (pq/score-accum-doc-score a3 99)
+            (pq/scorehit-doc (at (pq/score-accum-topk a3 1 1) 0)) (len (pq/score-accum-topk a3 5 2))))
+        (list 100 5 11.5 2 0.0 2 1))
+      (w/holds "posting slabs agree with the sets"
+        (let* ((x (ps/posting-set-from-sorted-i32 (i32-vec-from-list (progression 0 3 300 nil))))
+               (y (ps/posting-set-range 50 250)) (tail (ps/wp60-tail-mask 300))
+)
+          (and (ps/posting-set-equal? (ps/slab-extract-ps (ps/slab-and-4x! (loaded-slabs x y tail) 0 5 5) 0 5) (ps/posting-set-and x y))
+               (ps/posting-set-equal? (ps/slab-extract-ps (ps/slab-or-4x! (loaded-slabs x y tail) 0 5 5) 0 5) (ps/posting-set-or x y))
+               (ps/posting-set-equal? (ps/slab-extract-ps (ps/slab-andnot-4x! (loaded-slabs x y tail) 0 5 5) 0 5) (ps/posting-set-andnot x y))))
+        300))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (token-cases) (config-cases) (query-cases) (limit-cases) (posting-cases) (query-tree-cases) (slab-cases) (search-known))))

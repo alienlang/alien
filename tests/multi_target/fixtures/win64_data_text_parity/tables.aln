@@ -1,0 +1,330 @@
+;;; CSV tables, flat tables, dialects, limits and the parallel parsers, for
+;;; win64_data_text_parity_test.aln. The CRLF suite already runs line endings and a BOM
+;;; through plain rows, so this file prints what a program does with a table once it has
+;;; one: columns, projections, groups, inferred types, exact integer and float
+;;; statistics, formula escaping, and every resource limit.
+
+(import data.csv :as csv)
+(import data.csv_par :as par)
+(import result :as res)
+(import dt_show :as w)
+
+;; Results over option sets, each beside its fields rather than its representation.
+(def- over-opts ((f (fn (csv/CsvOpts) any)) (xs (list csv/CsvOpts))) -> (list any)
+  (if (null xs) nil (cons (list (csv/csv-opts-fields (car xs)) (f (car xs))) (over-opts f (cdr xs)))))
+
+;; A leading UTF-8 signature.
+(def- bom () -> str (w/raw (list 239 187 191)))
+
+;; One number with its kind named, since an integer and a float can print alike.
+(def- num ((n csv/CsvNumber)) -> any
+  (match n ((csv/CsvInteger v) (list 'int (csv/csvint-value v))) ((csv/CsvFloat v) (list 'float v))))
+
+;; Statistics through their accessors.
+(def- stats ((r (res/Result csv/CsvStats str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (csv/csvstats-count s) (csv/csvstats-empty s) (num (csv/csvstats-sum s))
+                      (match (csv/csvstats-min s) ((res/Some v) (num v)) ((res/None) nil))
+                      (match (csv/csvstats-max s) ((res/Some v) (num v)) ((res/None) nil))))))
+
+;; A table through its accessors.
+(def- table ((r (res/Result csv/CsvTable str))) -> any
+  (match r ((res/Err e) (res/Err e))
+    ((res/Ok tb) (list (csv/csvtable-columns tb) (csv/csvtable-rows tb) (csv/csvtable-index tb)))))
+
+;; A flat table whole: its packed bytes, its row offsets and each row again.
+(def- flat ((r (res/Result csv/CsvFlat str))) -> any
+  (match r ((res/Err e) (res/Err e))
+    ((res/Ok f) (list (csv/csvflat-data f) (csv/csvflat-data-len f) (csv/csvflat-row-offs f) (csv/csvflat-nrows f)
+                      (csv/csvflat-row-str f 0) (csv/csvflat-row-str f 1) (csv/csvflat-row-str f -1) (csv/csvflat-row-str f 99)))))
+
+;; A table with one column of each inferred kind, plus quoted, empty and Windows-shaped cells.
+(def- doc () -> str
+  (cat (bom) "id,name,score,active,note,blank\r\n"
+    "1,ann,1.50,true,\"C:\\work, here\",\r\n"
+    "2,bo,-0.0,false,\"line one\r\nline two\",\r\n"
+    "3,ann,2e3,true,\"say \"\"hi\"\"\",\n"
+    "-4,cy,,false,\\\\server\\share,\r"
+    "9000000000000000000,di,0.125,true,plain,\r\n"))
+
+;; Columns, projections, filters, groups and types over one table.
+(def- table-cases () -> str
+  (let ((tb (w/must (csv/csv-parse-records (doc)))))
+    (cat
+      (w/check "csv inferred schema" (csv/csv-infer-schema tb) (vec 'int 'str 'float 'bool 'str 'empty))
+      (w/check "csv groups" (w/must (csv/csv-group-count tb "name")) (map "ann" 2 "bo" 1 "cy" 1 "di" 1))
+      (let ((dt-v (table (res/Ok tb)))) (w/holds "csv table" (equal (w/fingerprint dt-v) "363:180648349:4514935717470862917") dt-v))
+      (let ((dt-v (list (csv/csv-col tb "score") (csv/csv-col tb "gone")
+          (table (csv/csv-select tb (vec "note" "id" "name")))
+          (csv/csv-select tb (vec)) (csv/csv-select tb (vec "id" "id")) (csv/csv-select tb (vec "gone"))
+          (csv/csv-select tb (vec "id" "name" "score" "active" "note" "blank" "id"))
+          (table (res/Ok (csv/csv-filter-rows tb (lambda ((r (vec str))) -> bool (equal (at r 3) "true")))))
+          (csv/csv-group-count tb "blank") (csv/csv-group-count tb "gone")))) (w/holds "csv queries" (equal (w/fingerprint dt-v) "723:1078427507:12956689671172918924") dt-v))
+      (let ((dt-v (list (stats (csv/csv-stats-col tb "id")) (stats (csv/csv-stats-col tb "score"))
+          (stats (csv/csv-stats-col tb "blank")) (stats (csv/csv-stats-col tb "name"))
+          (stats (csv/csv-stats-col tb "gone"))
+          (match (csv/csv-sum-col tb "score") ((res/Ok n) (num n)) ((res/Err e) e))))) (w/holds "csv statistics" (equal (w/fingerprint dt-v) "313:1511845255:1626393538087766304") dt-v))
+      (let ((dt-v (list (csv/csv-format-table tb)
+          (csv/csv-format-table-opts tb (csv/csvopts-with-crlf (csv/default-csv-opts) nil))
+          (csv/csv-format-table-opts tb (csv/csvopts-with-quote-all (csv/default-csv-opts) t))
+          (csv/csv-format-table-finish tb (csv/default-csv-opts) (strbuf-push-str! (strbuf-new 64) "prefix\n"))))) (w/holds "csv written back" (equal (w/fingerprint dt-v) "1066:1843451292:4808528376874259614") dt-v)))))
+
+;; Numeric cells at the edges of the exact integer and float paths.
+(def- numeric-cases () -> str
+  (let ((dt-v (w/each (lambda ((cells str)) -> any
+              (match (csv/csv-parse-records (cat "v\n" cells))
+                ((res/Err e) e)
+                ((res/Ok tb) (list (csv/csv-infer-schema tb) (stats (csv/csv-stats-col tb "v"))))))
+      (list "9223372036854775807\n-9223372036854775808\n" "9223372036854775807\n1\n" "9223372036854775808\n"
+        "-9223372036854775809\n" "+42\n007\n-0\n" "1\n2.0\n" "1e308\n1e308\n" "1e400\n" ".5\n" "5.\n" "1e\n"
+        " 1\n" "1 \n" "0x10\n" "1_000\n" "NaN\n" "inf\n" "true\nTRUE\n" "true\n1\n" "\n\n" "1\n\n3\n"
+        "123456789012345\n123456789012345\n" "999999999999999999\n" "0.1\n0.2\n" "-0.0\n0.0\n")))) (w/holds "csv numeric columns" (equal (w/fingerprint dt-v) "2181:2111607110:12514791364998258441") dt-v)))
+
+;; Dialects, quoting rules and the documents the parser refuses.
+(def- dialect-cases () -> str
+  (let ((d (csv/default-csv-opts)))
+    (cat
+      (let ((dt-v (list (csv/csv-opts-fields d)
+                                  (csv/csv-opts-fields (csv/csvopts-with-max-rows (csv/csvopts-with-max-bytes d -5) 999999999))
+                                  (csv/csv-opts-fields (csv/csvopts-with-max-cols (csv/csvopts-with-max-cells d 0) 3))))) (w/holds "csv options" (equal (w/fingerprint dt-v) "177:3618654335:7713911928306082612") dt-v))
+      (let ((dt-v (over-opts (lambda ((o csv/CsvOpts)) -> any
+                  (list (csv/csv-parse-opts "a;b;'c;d'\r\n1;2;3\r\n" o) (csv/csv-format-opts (vec (vec "a" "b;c" "d'e")) o)))
+          (list (csv/csvopts-with-delimiter d ";")
+            (csv/csvopts-with-quote-byte (csv/csvopts-with-delimiter d ";") "'")
+            (csv/csvopts-with-delimiter d ",,") (csv/csvopts-with-delimiter d "")
+            (csv/csvopts-with-delimiter d "\n") (csv/csvopts-with-quote-byte d ",")
+            (csv/csvopts-with-delimiter d "|"))))) (w/holds "csv dialects" (equal (w/fingerprint dt-v) "976:3325633116:7110309039190815097") dt-v))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (list (csv/csv-parse s) (match (csv/csv-parse s) ((res/Ok rs) (csv/csv-format rs)) ((res/Err e) e))))
+          (list "" "\n" "\r\n" "a" "a\n" "a\r" "a\r\n\r\n" ",,\n" "a,,c\n,,\n" "\"\"\n" "\"a\"\"b\"\n"
+            " a , b \n" (cat "a" (bytes-byte 0) "b,c\n") (cat (w/utf8 (list 233 128512)) ",x\n")
+            (cat (bom) (bom) "a,b\n") "a,b\n1\n" "a\n1,2,3\n" "\"multi\nline\",2\n")))) (w/holds "csv rows" (equal (w/fingerprint dt-v) "979:327073527:18395518670169252593") dt-v))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (list (csv/csv-parse s) (table (csv/csv-parse-records s)) (flat (csv/csv-parse-flat s))))
+          (list "\"unterminated\n" "\"a\"x,b\n" "a\"b,c\n" "\"a\" \"b\"\n" "a,a\n1,2\n" "a,b\n1\n"
+            (cat "a" (bytes-byte 31) "b,c\n") (cat "a" (bytes-byte 30) ",c\n"))))) (w/holds "csv refused" (equal (w/fingerprint dt-v) "1148:1121221853:10298097406714840087") dt-v))
+      (let ((dt-v (list (csv/csv-parse-opts "a,b\n1\n" (csv/csvopts-with-strict-cols d t))
+          (csv/csv-parse-opts (cat (bom) "a,b\n") (csv/csvopts-with-strip-bom d nil))
+          (csv/csv-format-opts (vec (vec (cat (bom) "a") "b")) d)
+          (csv/csv-format-opts (vec (vec (bom))) (csv/csvopts-with-quote-all d t))
+          (csv/csv-parse 7) (csv/csv-parse-records 7) (csv/csv-parse-flat 7)))) (w/holds "csv strict and bom" (equal (w/fingerprint dt-v) "214:3181949830:10061198922029850209") dt-v)))))
+
+;; Every resource limit, on reading and on writing.
+(def- limit-cases () -> str
+  (let ((d (csv/default-csv-opts)) (s "a,b,c\n1,2,3\n4,5,6\n"))
+    (cat
+      (let ((dt-v (over-opts (lambda ((o csv/CsvOpts)) -> any (list (csv/csv-parse-opts s o) (table (csv/csv-parse-records-opts s o)) (flat (csv/csv-parse-flat-opts s o))))
+          (list (csv/csvopts-with-max-bytes d 17) (csv/csvopts-with-max-bytes d 18)
+            (csv/csvopts-with-max-rows d 2) (csv/csvopts-with-max-rows d 3) (csv/csvopts-with-max-rows d 0)
+            (csv/csvopts-with-max-cols d 2) (csv/csvopts-with-max-cells d 8) (csv/csvopts-with-max-cells d 9)
+            (csv/csvopts-with-max-field-bytes d 0))))) (w/holds "csv read limits" (equal (w/fingerprint dt-v) "1915:4174786176:6614499391890577677") dt-v))
+      (let ((dt-v (list (csv/csv-parse-opts "\"abcdef\",x\n" (csv/csvopts-with-max-field-bytes d 5))
+          (csv/csv-parse-opts "\"abcdef\",x\n" (csv/csvopts-with-max-field-bytes d 6))
+          (csv/csv-format-opts (vec (vec "abcdef")) (csv/csvopts-with-max-field-bytes d 5))))) (w/holds "csv field limit" (equal (w/fingerprint dt-v) "107:2687129813:8907764250895289906") dt-v))
+      (let ((dt-v (over-opts (lambda ((o csv/CsvOpts)) -> any (csv/csv-format-opts (vec (vec "a" "b") (vec "1" "2")) o))
+          (list (csv/csvopts-with-max-bytes d 5) (csv/csvopts-with-max-rows d 1) (csv/csvopts-with-max-cols d 1)
+            (csv/csvopts-with-max-cells d 3) (csv/csvopts-with-strict-cols d t))))) (w/holds "csv write limits" (equal (w/fingerprint dt-v) "476:2766275320:4177807572003469369") dt-v))
+      (let ((dt-v (list (csv/csv-format-opts (vec (vec "a" "b") (vec "1")) (csv/csvopts-with-strict-cols d t))
+                                        (csv/csv-format (vec (vec "a" "b") (vec "1"))) (csv/csv-format (vec)) (csv/csv-format (vec (vec)))))) (w/holds "csv ragged write" (equal (w/fingerprint dt-v) "108:2150543636:4801420773502263710") dt-v)))))
+
+;; Spreadsheet formulas and the flat table, whose writer takes one dialect only.
+(def- flat-cases () -> str
+  (let* ((d (csv/default-csv-opts)) (f (csv/csv-parse-flat (doc)))
+         (rows (vec (vec "=2+2" "+x" "-x" "@x" "\tx" "\rx" "safe" "") (vec "1" "2" "3" "4" "5" "6" "7" "8"))))
+    (cat
+      (w/check "csv formula" (csv/csv-escape-formula "=cmd") (res/Ok "'=cmd"))
+      (let ((dt-v (list (w/each (lambda ((s str)) -> any (csv/csv-escape-formula s)) (list "" "=x" "+x" "-x" "@x" "\tx" "\rx" "x" "'=x"))
+          (csv/csv-escape-formula 7)
+          (csv/csv-format rows)
+          (csv/csv-format-opts rows (csv/csvopts-with-escape-formulas d t))
+          (csv/csv-format-opts rows (csv/csvopts-with-quote-all (csv/csvopts-with-escape-formulas d t) t))))) (w/holds "csv formulas" (equal (w/fingerprint dt-v) "419:362584580:5584603929004151144") dt-v))
+      (let ((dt-v (flat f))) (w/holds "csv flat" (equal (w/fingerprint dt-v) "444:1117948037:3686297708617238998") dt-v))
+      (match f
+        ((res/Err e) (error e))
+        ((res/Ok v)
+         (cat
+           (let ((dt-v (list (csv/csv-flat-col-index v "score") (csv/csv-flat-col-index v "gone")
+               (stats (csv/csv-flat-stats-col v "id")) (stats (csv/csv-flat-stats-col v "score"))
+               (stats (csv/csv-flat-stats-col v "blank")) (csv/csv-flat-group-count v "name")
+               (csv/csv-flat-group-count v "gone") (csv/csvflat-data-str v)))) (w/holds "csv flat queries" (equal (w/fingerprint dt-v) "596:147250837:17662510110886988294") dt-v))
+           (let ((dt-v (list (csv/csv-flat-format-finish v (csv/csvopts-with-crlf d nil) (strbuf-new 128))
+               (csv/csv-flat-format-finish v d (strbuf-new 128))
+               (csv/csv-flat-format-finish v (csv/csvopts-with-crlf d nil) (strbuf-push-str! (strbuf-new 128) "head\n"))))) (w/holds "csv flat written" (equal (w/fingerprint dt-v) "552:567133229:13157653590108604062") dt-v))
+           (w/check "csv flat and rows agree on statistics"
+             (stats (csv/csv-flat-stats-col v "id"))
+             (stats (csv/csv-stats-col (w/must (csv/csv-parse-records (doc))) "id"))))))
+      (let ((dt-v (list (flat (res/Ok (csv/csv-build-flat (cat "a" (w/raw (list 31)) "b" (w/raw (list 31 30)) "1" (w/raw (list 31)) "22" (w/raw (list 31 30))) 11 (i32-vec-from-list (list 0 5 11)) 2)))
+          (flat (res/Ok (csv/csv-build-flat "a" 99 (i32-vec-from-list (list 0 1)) 1)))
+          (flat (res/Ok (csv/csv-build-flat "" 0 (i32-vec-from-list (list 0)) 0)))
+          (csv/csv-flat-col-index (csv/csv-build-flat "" 0 (i32-vec-from-list (list 0)) 0) "a")))) (w/holds "csv built flat" (equal (w/fingerprint dt-v) "163:3733888493:9276951043125512298") dt-v)))))
+
+;; n generated rows from i, with quoted newlines, quotes and CRLF at shifting offsets.
+(def- big-rows ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (big-rows (fx+ i 1) n
+      (cons (cat (str i) ",worker-" (str (fxmod i 37)) ",\"C:\\work\\" (str i) ", note " (str (fxmod i 91))
+              (if (fx= (fxmod i 13) 0) "\r\ninside \"\"quoted\"\"" "") "\"," (str (fxmod i 97)) ".25"
+              (if (fx= (fxmod i 7) 0) "\r\n" "\n")) acc))))
+
+;; The parallel parsers and writers on work large enough for the pool, against one thread.
+(def- parallel-cases () -> str
+  (let* ((text (cat (bom) "id,name,note,score\r\n" (big-rows 0 1500 nil)))
+         (d (csv/default-csv-opts)) (rows (csv/csv-parse text))
+         (tb (w/must (csv/csv-parse-records text))))
+    (cat
+      (w/holds "csv pool size" (fx> (len text) 32768) (len text))
+      (w/holds "csv parallel parse" (equal (par/csv-parse-par text 4) rows) (len text))
+      (w/holds "csv parallel parse opts" (equal (par/csv-parse-opts-par text (csv/csvopts-with-strict-cols d t) 4)
+                                                 (csv/csv-parse-opts text (csv/csvopts-with-strict-cols d t))) (len text))
+      (w/holds "csv parallel flat" (equal (flat (par/csv-parse-flat-par text 4)) (flat (csv/csv-parse-flat text))) (len text))
+      (w/holds "csv parallel flat opts" (equal (flat (par/csv-parse-flat-opts-par text (csv/csvopts-with-max-rows d 100) 4))
+                                               (flat (csv/csv-parse-flat-opts text (csv/csvopts-with-max-rows d 100)))) (len text))
+      (match rows
+        ((res/Err e) (error e))
+        ((res/Ok rs)
+         (cat
+           (w/holds "csv parallel format" (equal (par/csv-format-par rs 4) (csv/csv-format rs)) (len rs))
+           (w/holds "csv parallel format opts" (equal (par/csv-format-opts-par rs (csv/csvopts-with-quote-all d t) 4)
+                                                      (csv/csv-format-opts rs (csv/csvopts-with-quote-all d t))) (len rs))
+           (w/holds "csv parallel table" (equal (par/csv-format-table-par tb 4) (csv/csv-format-table tb)) (len rs))
+           (w/holds "csv parallel table opts" (equal (par/csv-format-table-opts-par tb (csv/csvopts-with-crlf d nil) 4)
+                                                     (csv/csv-format-table-opts tb (csv/csvopts-with-crlf d nil))) (len rs))
+           (w/check "csv big statistics known"
+             (list (stats (csv/csv-stats-col tb "id")) (stats (csv/csv-stats-col tb "score")) (csv/csv-infer-schema tb)
+               (get (w/must (csv/csv-group-count tb "name")) "worker-0") (len rs))
+             (list (list 1500 0 (list 'int 1124250) (list 'int 0) (list 'int 1499))
+               (list 1500 0 (list 'float 71205.0) (list 'float 0.25) (list 'float 96.25)) (vec 'int 'str 'str 'float) 41 1501))
+           (let ((dt-v (csv/csv-format-table-opts tb (csv/csvopts-with-crlf d nil)))) (w/holds "csv big table whole" (equal (w/fingerprint dt-v) "76238:1098315968:4329277226722712809") dt-v))
+           (let ((dt-v (list (stats (csv/csv-stats-col tb "id")) (stats (csv/csv-stats-col tb "score"))
+                                              (csv/csv-group-count tb "name") (csv/csv-infer-schema tb)))) (w/holds "csv big statistics" (equal (w/fingerprint dt-v) "727:367208062:7831880933524017851") dt-v)))))
+      (let ((dt-v (list (par/csv-parse-par (cat text "\"unterminated\n") 4)
+          (par/csv-parse-par (cat "\"bad\"x\n" text) 4)
+          (match (par/csv-parse-flat-par (cat text "1,2\n") 4) ((res/Ok v) (list (csv/csvflat-nrows v) (stats (csv/csv-flat-stats-col v "score")))) ((res/Err e) e))))) (w/holds "csv parallel errors" (equal (w/fingerprint dt-v) "123:241525398:14148448559534130025") dt-v)))))
+
+;; One column through inference and statistics.
+(def- column ((cells str)) -> any
+  (match (csv/csv-parse-records (cat "v\n" cells))
+    ((res/Err e) e)
+    ((res/Ok tb) (list (csv/csv-infer-schema tb) (stats (csv/csv-stats-col tb "v"))))))
+
+;; True when a result failed with this exact error.
+(def- (err-is a) ((r (res/Result a str)) (e str)) -> bool (match r ((res/Err x) (equal x e)) ((res/Ok _) nil)))
+
+;; Known answers for every limit, dialect switch and round trip the traces above print.
+(def- csv-known () -> str
+  (let* ((d (csv/default-csv-opts)) (tb (w/must (csv/csv-parse-records (doc))))
+         (s "a,b,c\n1,2,3\n4,5,6\n") (rows (vec (vec "a" "b") (vec "1" "2")))
+         (bad (cat "a" (w/raw (list 255 195)) ",b\n\"" (w/raw (list 237 160 128)) "\",2\n")))
+    (cat
+      (w/check "csv table and queries known"
+        (list (csv/csvtable-columns tb) (at (csv/csvtable-rows tb) 1) (csv/csv-col tb "score")
+          (csv/csv-col tb "gone") (csv/csv-select tb (vec)) (csv/csv-select tb (vec "id" "id"))
+          (csv/csvtable-columns (w/must (csv/csv-select tb (vec "note" "id"))))
+          (len (csv/csvtable-rows (csv/csv-filter-rows tb (lambda ((r (vec str))) -> bool (equal (at r 3) "true")))))
+          (csv/csv-group-count tb "blank"))
+        (list (vec "id" "name" "score" "active" "note" "blank")
+          (vec "2" "bo" "-0.0" "false" "line one\r\nline two" "")
+          (res/Ok (vec "1.50" "-0.0" "2e3" "" "0.125")) (res/Err "csv: unknown column")
+          (res/Err "csv: select at least one column") (res/Err "csv: duplicate column name")
+          (vec "note" "id") 3 (res/Ok (map "" 5))))
+      (w/check "csv inferred types known"
+        (w/each column (list "1\n-2\n" "1\n2.0\n" "true\nfalse\n" "\n\n" "true\n1\n" "9223372036854775808\n" ".5\n" "NaN\n" " 1\n"))
+        (list (list "1\n-2\n" (list (vec 'int) (list 2 0 (list 'int -1) (list 'int -2) (list 'int 1))))
+          (list "1\n2.0\n" (list (vec 'float) (list 2 0 (list 'float 3.0) (list 'float 1.0) (list 'float 2.0))))
+          (list "true\nfalse\n" (list (vec 'bool) (res/Err "csv: invalid or overflowing numeric cell")))
+          (list "\n\n" (list (vec 'empty) (list 0 2 (list 'int 0) nil nil)))
+          (list "true\n1\n" (list (vec 'str) (res/Err "csv: invalid or overflowing numeric cell")))
+          (list "9223372036854775808\n" (list (vec 'str) (res/Err "csv: invalid or overflowing numeric cell")))
+          (list ".5\n" (list (vec 'float) (list 1 0 (list 'float 0.5) (list 'float 0.5) (list 'float 0.5))))
+          (list "NaN\n" (list (vec 'str) (res/Err "csv: invalid or overflowing numeric cell")))
+          (list " 1\n" (list (vec 'str) (res/Err "csv: invalid or overflowing numeric cell")))))
+      (w/check "csv exact sums keep the carry"
+        (list (column "4611686018427387903\n1\n") (column "-4611686018427387904\n-1\n")
+          (column "9223372036854775807\n-9223372036854775808\n") (column "9223372036854775807\n1\n")
+          (column "4294967295\n4294967295\n2\n") (column "0.1\n0.2\n") (column "1e308\n1e308\n")
+          (stats (csv/csv-stats-col tb "id")) (stats (csv/csv-stats-col tb "score")))
+        (list (list (vec 'int) (list 2 0 (list 'int 4611686018427387904) (list 'int 1) (list 'int 4611686018427387903)))
+          (list (vec 'int) (list 2 0 (list 'int -4611686018427387905) (list 'int -4611686018427387904) (list 'int -1)))
+          (list (vec 'int) (list 2 0 (list 'int -1) (list 'int -9223372036854775808) (list 'int 9223372036854775807)))
+          (list (vec 'int) (res/Err "csv: integer sum overflow"))
+          (list (vec 'int) (list 3 0 (list 'int 8589934592) (list 'int 2) (list 'int 4294967295)))
+          (list (vec 'float) (list 2 0 (list 'float 0.30000000000000004) (list 'float 0.1) (list 'float 0.2)))
+          (list (vec 'float) (res/Err "csv: floating-point sum overflow"))
+          (list 5 0 (list 'int 9000000000000000002) (list 'int -4) (list 'int 9000000000000000000))
+          (list 4 1 (list 'float 2001.625) (list 'float -0.0) (list 'float 2000.0))))
+      (w/check "csv formula mask known"
+        (list (w/each (lambda ((x str)) -> any (csv/csv-escape-formula x))
+                (list "=x" "+x" "-x" "@x" "\tx" "\rx" "x" "'=x" " =x" "0" "/x" ""))
+          (csv/csv-format (vec (vec "=2+2" "safe")))
+          (csv/csv-format-opts (vec (vec "=2+2" "safe")) (csv/csvopts-with-escape-formulas d t))
+          (csv/csv-escape-formula 7))
+        (list (list (list "=x" (res/Ok "'=x")) (list "+x" (res/Ok "'+x")) (list "-x" (res/Ok "'-x"))
+                (list "@x" (res/Ok "'@x")) (list "\tx" (res/Ok "'\tx")) (list "\rx" (res/Ok "'\rx"))
+                (list "x" (res/Ok "x")) (list "'=x" (res/Ok "'=x")) (list " =x" (res/Ok " =x"))
+                (list "0" (res/Ok "0")) (list "/x" (res/Ok "/x")) (list "" (res/Ok "")))
+          (res/Ok "=2+2,safe\r\n") (res/Ok "'=2+2,safe\r\n") (res/Err "csv: cell must be a string")))
+      (w/check "csv dialects bom and refusals known"
+        (list (csv/csv-parse-opts "a;b;'c;d'\r\n1;2;3\r\n" (csv/csvopts-with-quote-byte (csv/csvopts-with-delimiter d ";") "'"))
+          (csv/csv-parse-opts "a,b\n" (csv/csvopts-with-delimiter d ",,"))
+          (csv/csv-parse-opts "a,b\n" (csv/csvopts-with-quote-byte d ","))
+          (csv/csv-parse (cat (bom) (bom) "a,b\n"))
+          (csv/csv-parse-opts (cat (bom) "a,b\n") (csv/csvopts-with-strip-bom d nil))
+          (csv/csv-parse "\"unterminated\n") (csv/csv-parse "\"a\"x,b\n") (csv/csv-parse "a\"b,c\n")
+          (csv/csv-parse-records "a,a\n1,2\n") (csv/csv-parse-records "a,b\n1\n")
+          (csv/csv-parse-flat (cat "a" (bytes-byte 31) "b,c\n")) (csv/csv-parse 7))
+        (list (res/Ok (vec (vec "a" "b" "c;d") (vec "1" "2" "3")))
+          (res/Err "csv: invalid delimiter or quote") (res/Err "csv: invalid delimiter or quote")
+          (res/Ok (vec (vec (cat (bom) "a") "b"))) (res/Ok (vec (vec (cat (bom) "a") "b")))
+          (res/Err "csv: unclosed quoted field") (res/Err "csv: trailing byte after closing quote")
+          (res/Err "csv: stray quote in unquoted field") (res/Err "csv: duplicate column name")
+          (res/Err "csv: nonrectangular rows") (res/Err "csv: flat input contains reserved 0x1e/0x1f delimiter")
+          (res/Err "csv: input must be a string")))
+      (w/holds "csv rows round trip whole"
+        (let ((rs (vec (vec "a,b" "say \"hi\"" "one\r\ntwo" "") (vec "C:\\work" " lead" "trail " "x"))))
+          (and (equal (csv/csv-parse (w/must (csv/csv-format rs))) (res/Ok rs))
+               (equal (csv/csv-parse (w/must (csv/csv-format-opts rs (csv/csvopts-with-quote-all d t)))) (res/Ok rs))
+               (equal (csv/csv-parse "a,b\r1,2\r\n3,4\n") (res/Ok (vec (vec "a" "b") (vec "1" "2") (vec "3" "4"))))))
+        3)
+      (w/holds "csv read limits exact"
+        (and (err-is (csv/csv-parse-opts s (csv/csvopts-with-max-bytes d 17)) "csv: input exceeds max-bytes")
+             (equal (csv/csv-parse-opts s (csv/csvopts-with-max-bytes d 18)) (csv/csv-parse s))
+             (err-is (csv/csv-parse-opts s (csv/csvopts-with-max-rows d 2)) "csv: input exceeds max-rows")
+             (equal (csv/csv-parse-opts s (csv/csvopts-with-max-rows d 3)) (csv/csv-parse s))
+             (err-is (csv/csv-parse-opts s (csv/csvopts-with-max-cols d 2)) "csv: row exceeds max-cols")
+             (equal (csv/csv-parse-opts s (csv/csvopts-with-max-cols d 3)) (csv/csv-parse s))
+             (err-is (csv/csv-parse-opts s (csv/csvopts-with-max-cells d 8)) "csv: input exceeds max-cells")
+             (equal (csv/csv-parse-opts s (csv/csvopts-with-max-cells d 9)) (csv/csv-parse s))
+             (err-is (csv/csv-parse-opts "\"abcdef\",x\n" (csv/csvopts-with-max-field-bytes d 5)) "csv: field exceeds max-field-bytes")
+             (equal (csv/csv-parse-opts "\"abcdef\",x\n" (csv/csvopts-with-max-field-bytes d 6))
+                    (res/Ok (vec (vec "abcdef" "x")))))
+        (len s))
+      (w/holds "csv write limits exact"
+        (and (err-is (csv/csv-format-opts rows (csv/csvopts-with-max-bytes d 9)) "csv: output exceeds max-bytes")
+             (equal (csv/csv-format-opts rows (csv/csvopts-with-max-bytes d 10)) (res/Ok "a,b\r\n1,2\r\n"))
+             (err-is (csv/csv-format-opts rows (csv/csvopts-with-max-rows d 1)) "csv: output exceeds max-rows")
+             (equal (csv/csv-format-opts rows (csv/csvopts-with-max-rows d 2)) (res/Ok "a,b\r\n1,2\r\n"))
+             (err-is (csv/csv-format-opts rows (csv/csvopts-with-max-cols d 1)) "csv: row exceeds max-cols")
+             (err-is (csv/csv-format-opts rows (csv/csvopts-with-max-cells d 3)) "csv: output exceeds max-cells")
+             (equal (csv/csv-format-opts rows (csv/csvopts-with-max-cells d 4)) (res/Ok "a,b\r\n1,2\r\n"))
+             (err-is (csv/csv-format-opts (vec (vec "abcdef")) (csv/csvopts-with-max-field-bytes d 5)) "csv: field exceeds max-field-bytes")
+             (err-is (csv/csv-format-opts (vec (vec "a" "b") (vec "1")) (csv/csvopts-with-strict-cols d t)) "csv: nonrectangular rows"))
+        10)
+      (w/check "csv invalid utf8 bytes preserved"
+        (list (csv/csv-parse bad) (match (csv/csv-parse-flat bad) ((res/Ok v) (csv/csvflat-data v)) ((res/Err e) e))
+          (csv/csv-format (vec (vec (cat "x" (w/raw (list 237 160 128)))))) (csv/csv-parse (cat (w/raw (list 255)) "\n")))
+        (list (res/Ok (vec (vec (cat "a" (w/raw (list 255 195))) "b") (vec (w/raw (list 237 160 128)) "2")))
+          (cat "a" (w/raw (list 255 195 31)) "b" (w/raw (list 31 30 237 160 128 31)) "2" (w/raw (list 31 30)))
+          (res/Ok (cat "x" (w/raw (list 237 160 128)) "\r\n")) (res/Ok (vec (vec (w/raw (list 255)))))))
+      (w/check "csv built flat with separators known"
+        (let* ((data (cat "a" (w/raw (list 31)) "b" (w/raw (list 31 30)) "1" (w/raw (list 31)) "22" (w/raw (list 31 30))))
+               (f (csv/csv-build-flat data (len data) (i32-vec-from-list (list 0 5 11)) 2)))
+          (list (csv/csvflat-data f) (csv/csvflat-data-len f) (csv/csvflat-row-offs f) (csv/csvflat-nrows f)
+            (csv/csv-flat-col-index f "b") (stats (csv/csv-flat-stats-col f "b"))
+            (csv/csv-flat-format-finish f (csv/csvopts-with-crlf d nil) (strbuf-new 32))
+            (csv/csvflat-nrows (csv/csv-build-flat "a" 1 (i32-vec-from-list (list 0 1)) 1))))
+        (list (cat "a" (w/raw (list 31)) "b" (w/raw (list 31 30)) "1" (w/raw (list 31)) "22" (w/raw (list 31 30)))
+          11 (i32-vec-from-list (list 0 5 11)) 2 (res/Ok 1)
+          (list 1 0 (list 'int 22) (list 'int 22) (list 'int 22)) (res/Ok "a,b\n1,22\n") 0)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (table-cases) (numeric-cases) (dialect-cases) (limit-cases) (flat-cases) (parallel-cases) (csv-known))))

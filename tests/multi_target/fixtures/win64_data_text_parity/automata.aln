@@ -1,0 +1,396 @@
+;;; Multi-pattern automata, transducers, suffix and FM indexes, approximate search,
+;;; ropes and diff limits, for win64_data_text_parity_test.aln. The search suite prints
+;;; one index of each kind, so this file prints overlapping matches rather than only the
+;;; leftmost ones, the direct SAIS and Burrows-Wheeler entry points beside the indexes
+;;; built on them, edit distance against a brute force, and every limit.
+
+(import result :as res)
+(import text.aho_corasick :as ac)
+(import text.automata_limits :as lim)
+(import text.diff :as d)
+(import text.fm_index :as fm)
+(import text.fst :as fst)
+(import text.rope :as rope)
+(import text.suffix_array :as sa)
+(import text.textidx_fm :as tfm)
+(import text.textidx_myers :as myers)
+(import text.textidx_sais :as sais)
+(import dt_show :as w)
+
+;; Matches as spans and pattern.
+(def- ac-ms ((r (res/Result (list ac/AcMatch) str))) -> any
+  (match r ((res/Err e) e) ((res/Ok ms) (ac-list ms))))
+
+;; Match list as triples.
+(def- ac-list ((ms (list ac/AcMatch))) -> (list any)
+  (if (null ms) nil
+    (cons (list (ac/acmatch-start (car ms)) (ac/acmatch-end (car ms)) (ac/acmatch-pat-id (car ms))) (ac-list (cdr ms)))))
+
+;; n generated lines from i, some of them changed and some ending in CRLF.
+(def- lines ((i i64) (n i64) (edit i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (lines (fx+ i 1) n edit
+      (cons (cat "line " (str (fxmod (fx* i 37) 101)) (if (fx= (fxmod i edit) 3) " changed" "")
+              (if (fx= (fxmod i 9) 0) "\r\n" "\n")) acc))))
+
+;; Automata limits through their accessors.
+(def- lim-view ((r (res/Result lim/AutomataLimits str))) -> any
+  (match r ((res/Err e) e)
+    ((res/Ok l) (list (lim/automatalimits-text l) (lim/automatalimits-lanes l) (lim/automatalimits-results l)
+                      (lim/automatalimits-bytes l) (lim/automata-limits-valid? l)))))
+
+;; Overlapping matches, suffix patterns, replacements and the batch entry points.
+(def- ac-cases () -> str
+  (let* ((pats (list "he" "she" "his" "hers" "line 1" "ine" "1\r\n" (w/utf8 (list 8364)) "aa" "aaa"))
+         (idx (w/must (ac/ac-compile pats))) (text (cat "ushers his hers\r\n" (lines 0 120 17 nil) "aaaaa" (w/utf8 (list 8364)))))
+    (cat
+      (w/check "ac overlapping" (ac-ms (ac/ac-find-all idx "ushers"))
+        (list (list 1 4 1) (list 2 4 0) (list 2 6 3)))
+      (let ((dt-v (list (ac-ms (ac/ac-find-all idx text)) (ac-ms (ac/ac-find-leftmost-longest idx text))
+          (ac/ac-count idx text)
+          (ac/ac-replace-all idx text (vec "H" "S" "I" "R" "L" "" "|" "E" "A" "B"))
+          (ac/ac-replace-all idx "ushers" (vec "only"))
+          (ac-ms (ac/ac-find-all idx "")) (ac/ac-count idx "")))) (w/holds "ac matches" (equal (w/fingerprint dt-v) "4240:158936119:11462674493307999367") dt-v))
+      (let ((dt-v (list (match (ac/ac-compile nil) ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (ac/ac-compile (list "")) ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (ac/ac-compile (list "a" "a")) ((res/Ok v) (ac-ms (ac/ac-find-all v "aa"))) ((res/Err e) e))
+          (lim-view (lim/automata-limits 10 257 5 10)) (lim-view (lim/automata-limits -1 10 10 10))
+          (lim-view (lim/automata-limits 99999999999 10 10 10))
+          (match (lim/automata-limits 5 257 5 5)
+            ((res/Ok l) (list (match (ac/ac-compile-with-limits pats l) ((res/Ok _) 'ok) ((res/Err e) e))
+                              (match (ac/ac-compile-with-limits (list "a") l)
+                                ((res/Ok v) (list (ac/ac-count v "aaaaaaaaaa") (ac-ms (ac/ac-find-all v "aaaaaaaaaa"))))
+                                ((res/Err e) e))))
+            ((res/Err e) e))
+          (match (lim/automata-limits 100 257 5 100)
+            ((res/Ok l) (match (ac/ac-compile-with-limits (list "a") l)
+                          ((res/Ok v) (list (ac/ac-count v "aaaaaaaaaa") (ac-ms (ac/ac-find-all v "aaaaaaaaaa"))
+                                            (len (w/must (ac/ac-find-all v "aaaaa")))))
+                          ((res/Err e) e)))
+            ((res/Err e) e))))) (w/holds "ac refused" (equal (w/fingerprint dt-v) "208:2113668734:7965942430163118233") dt-v))
+      (let ((dt-v (let ((texts (vec text (lines 0 80 7 nil) "ushers" "" (w/rep "aaaa " 200))))
+          (list (ac/ac-count-batch-par idx texts 4)
+            (match (ac/ac-find-all-batch-par idx texts 4) ((res/Ok vs) (vec (ac-list (at vs 2)) (len (at vs 0)) (len (at vs 4)))) ((res/Err e) e))
+            (match (ac/ac-find-leftmost-longest-batch-par idx texts 4) ((res/Ok vs) (vec (ac-list (at vs 2)) (len (at vs 0)))) ((res/Err e) e))
+            (ac/ac-replace-all-batch-par idx (vec "ushers" "aaaa") (vec "H" "S" "I" "R" "L" "" "|" "E" "A" "B") 4)
+            (ac/ac-count-batch-par idx texts 0) (ac/ac-count-par idx text 9999))))) (w/holds "ac batches" (equal (w/fingerprint dt-v) "176:1144140161:17909041567411944856") dt-v))
+      (let ((big (lines 0 9000 17 nil)))
+        (cat (w/holds "ac pool size" (fx> (len big) 65536) (len big))
+          (w/holds "ac parallel count" (equal (ac/ac-count-par idx big 4) (ac/ac-count idx big)) (ac/ac-count idx big))
+          (w/holds "ac parallel matches" (equal (ac-ms (ac/ac-find-all-par idx big 4)) (ac-ms (ac/ac-find-all idx big)))
+            (len (w/must (ac/ac-find-all idx big)))))))))
+
+;; Transducer hits as key, value and distance.
+(def- fst-hits ((ms (list (fst/FstHit i64)))) -> (list any)
+  (if (null ms) nil
+    (cons (list (fst/fsthit-key (car ms)) (fst/fsthit-value (car ms)) (fst/fsthit-distance (car ms))) (fst-hits (cdr ms)))))
+
+;; Exact, prefix and fuzzy transducer reads, including keys that are not text.
+(def- fst-cases () -> str
+  (let ((keys (w/must (fst/fst-build
+                        (vec (cons "" 0) (cons "caf" 1) (cons "cafe" 2) (cons (cat "caf" (w/utf8 (list 233))) 3)
+                          (cons "cat" 4) (cons "cats" 5) (cons "dog" 6) (cons "winding" 7) (cons "windows" 8)
+                          (cons (cat "z" (bytes-byte 0) "a") 9))))))
+    (cat
+      (w/check "fst exact" (list (fst/fst-get keys "windows") (fst/fst-get keys "window") (fst/fst-get keys ""))
+        (list (res/Some 8) (res/None) (res/Some 0)))
+      (let ((dt-v (list (w/each (lambda ((s str)) -> any (fst/fst-prefix keys s)) (list "" "ca" "caf" "z" "zzz" "windows"))
+          (w/each (lambda ((s str)) -> any
+                    (list (match (fst/fst-fuzzy-search keys s 0) ((res/Ok ms) (fst-hits ms)) ((res/Err e) e))
+                      (match (fst/fst-fuzzy-search keys s 1) ((res/Ok ms) (fst-hits ms)) ((res/Err e) e))
+                      (match (fst/fst-fuzzy-search keys s 2) ((res/Ok ms) (fst-hits ms)) ((res/Err e) e))))
+            (list "cat" "windos" "" "cafe" "dogs" "zzzzzzzz"))
+          (fst/fst-fuzzy-search keys "cat" -1) (fst/fst-fuzzy-search keys "cat" 99)))) (w/holds "fst reads" (equal (w/fingerprint dt-v) "824:2512127964:5423411626980857143") dt-v))
+      (let ((dt-v (list (match (fst/fst-build (vec (cons "b" 1) (cons "a" 2))) ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (fst/fst-build (vec (cons "a" 1) (cons "a" 2))) ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (fst/fst-build (vec)) ((res/Ok v) (list (fst/fst-get v "a") (fst/fst-prefix v ""))) ((res/Err e) e))
+          (match (lim/automata-limits 3 257 1 3)
+            ((res/Ok l) (match (fst/fst-build-with-limits (vec (cons "abcdef" 1)) l) ((res/Ok _) 'ok) ((res/Err e) e)))
+            ((res/Err e) e))))) (w/holds "fst refused" (equal (w/fingerprint dt-v) "113:2018137767:17101609459627510238") dt-v)))))
+
+;; Suffix arrays and FM indexes, direct and through both index types.
+(def- index-cases () -> str
+  (let* ((text (cat (lines 0 200 17 nil) (bytes-byte 0) "tail\r\nmississippi banana"))
+         (l (sais/textidx-default-limits))
+         (order (sais/textidx-suffix-array text l)))
+    (cat
+      (let ((dt-v (list order
+          (match order ((res/Ok o) (list (sais/textidx-lcp-array text o l) (sais/textidx-verify-sa-lcp text o (w/must (sais/textidx-lcp-array text o l)) l))) ((res/Err e) e))
+          (sais/textidx-suffix-array "" l) (sais/textidx-suffix-array "aaaaa" l)
+          (sais/textidx-suffix-array "mississippi" l) (sais/textidx-lcp-array "mississippi" (w/must (sais/textidx-suffix-array "mississippi" l)) l)
+          (sais/textidx-longest-repeated text l) (sais/textidx-longest-repeated "banana" l)
+          (sais/textidx-longest-common "mississippi" "ississippi river" l)
+          (sais/textidx-longest-common "abc" "xyz" l)
+          (sais/textidx-sort-positions (i32-vec-from-list (list 9 3 9 1 60 59)))
+          (list (sais/textidx-budget? l 10 10) (sais/textidx-limits -1 10) (sais/textidx-limits 10 10))))) (w/holds "sais direct" (equal (w/fingerprint dt-v) "11789:1797045070:8927802240173198948") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any (match (sais/textidx-limits n n)
+                                           ((res/Ok v) (list (sais/textidx-suffix-array text v) (sais/textidx-budget? v 100 100)))
+                                           ((res/Err e) e)))
+          (list 0 10 1000 100000)))) (w/holds "sais limits" (equal (w/fingerprint dt-v) "7704:2398393294:564108077133687865") dt-v))
+      (match (sais/textidx-sa-build text l)
+        ((res/Err e) (error e))
+        ((res/Ok q)
+         (let ((dt-v (w/each (lambda ((s str)) -> any (list (sais/textidx-sa-count q s) (sais/textidx-sa-locate q s)))
+             (list "line 7" "mississippi" "issi" "" "absent" "\r\n" (cat (bytes-byte 0) "tail"))))) (w/holds "sais queries" (equal (w/fingerprint dt-v) "7919:92201209:17680270778246453872") dt-v))))
+      (w/holds "burrows wheeler round trips the whole text"
+        (match (tfm/textidx-bwt text l)
+          ((res/Ok pr) (equal (tfm/textidx-ibwt (car pr) (cdr pr) l) (res/Ok (tfm-bytes text))))
+          ((res/Err _) nil))
+        (len text))
+      (let ((dt-v (list (tfm/textidx-bwt "banana" l) (tfm/textidx-bwt "mississippi" l) (tfm/textidx-bwt "" l)
+          (match (tfm/textidx-bwt text l)
+            ((res/Ok pr) (list (car pr) (cdr pr) (equal (tfm/textidx-ibwt (car pr) (cdr pr) l) (res/Ok (tfm-bytes text)))))
+            ((res/Err e) e))
+          (tfm/textidx-ibwt "abc" 99 l) (tfm/textidx-ibwt "abc" -1 l)))) (w/holds "burrows wheeler" (equal (w/fingerprint dt-v) "6262:3888032271:17081959383902585431") dt-v))
+      (match (tfm/textidx-fm-build text 32 l)
+        ((res/Err e) (error e))
+        ((res/Ok q)
+         (let ((dt-v (list (w/each (lambda ((s str)) -> any (list (tfm/textidx-fm-count q s) (tfm/textidx-fm-locate q s)))
+                   (list "line 7" "issi" "" "absent" "\r\n"))
+             (tfm/textidx-fm-count-batch-par q (vec "line" "issi" "tail" "\n" "7") 4)
+             (tfm/textidx-fm-locate-batch-par q (vec "issi" "tail" "banana" "zz") 4)))) (w/holds "textidx fm" (equal (w/fingerprint dt-v) "7916:2949564448:1126213473807928948") dt-v))))
+      (let ((dt-v (let* ((idx (w/must (fm/fm-build text))) (wire (w/must (fm/fm-encode idx)))
+               (sfx (w/must (sa/sa-build text))))
+          (list (sa/sa-locate sfx "issi") (sa/sa-locate sfx "") (sa/sa-longest-repeated-substring sfx)
+            (match (sa/sa-build-with-limits text (w/must (lim/automata-limits 10 257 5 10))) ((res/Ok _) 'ok) ((res/Err e) e))
+            (match (fm/fm-build-with-limits text (w/must (lim/automata-limits 10 257 5 10))) ((res/Ok _) 'ok) ((res/Err e) e))
+            (fm/fm-count-slice idx "xxline 7yy" 2 8) (fm/fm-count-slice idx "line" 0 0)
+            (fm/fm-count-slice idx "line" -1 4) (fm/fm-count-slice idx "line" 3 2)
+            (fm/fm-count-slices-par idx "lineissi" (i32-vec-from-list (list 0 4 0)) (i32-vec-from-list (list 4 4 8)) 4)
+            (fm/fm-locate-batch-par idx (vec "issi" "tail" "banana") 4)
+            (match (fm/fm-decode wire) ((res/Ok v) (list (fm/fm-count v "line") (equal (fm/fm-encode v) (res/Ok wire)))) ((res/Err e) e))
+            (match (fm/fm-decode-with-limits wire (w/must (lim/automata-limits 10 257 5 10))) ((res/Ok _) 'ok) ((res/Err e) e))
+            (w/each (lambda ((n i64)) -> any (match (fm/fm-decode (cat (sub wire 0 n) (bytes-byte 255) (sub wire (fx+ n 1) (len wire))))
+                                               ((res/Ok _) 'ok) ((res/Err e) e)))
+              (list 0 2 8 40 400)))))) (w/holds "fm slices and wire" (equal (w/fingerprint dt-v) "7901:2689185240:7681052829726381305") dt-v)))))
+
+;; The bytes of a string as a byte vector, for the inverse transform.
+(def- tfm-bytes ((s str)) -> u8-vec (fill-bytes! (u8-vec-make (len s) 0) s 0))
+
+;; Fill a byte vector from a string.
+(def- fill-bytes! ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (fill-bytes! (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Levenshtein distance by the textbook recurrence, for short strings only.
+(def- brute ((a str) (b str) (i i64) (j i64)) -> i64
+  (cond
+    ((fx= i 0) j)
+    ((fx= j 0) i)
+    (t (let ((same (fx= (byte a (fx- i 1)) (byte b (fx- j 1)))))
+         (if same (brute a b (fx- i 1) (fx- j 1))
+           (fx+ 1 (min3 (brute a b (fx- i 1) j) (brute a b i (fx- j 1)) (brute a b (fx- i 1) (fx- j 1)))))))))
+
+;; The smallest of three.
+(def- min3 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((and (fx<= a b) (fx<= a c)) a)
+    ((fx<= b c) b)
+    (t c)))
+
+;; Approximate search, checked against the recurrence and run in batches.
+(def- myers-cases () -> str
+  (let ((l (sais/textidx-default-limits)) (text (lines 0 300 17 nil)))
+    (cat
+      (w/holds "myers distance matches the recurrence"
+        (all-brute (list (cons "kitten" "sitting") (cons "flaw" "lawn") (cons "" "abc") (cons "same" "same")
+                         (cons "abc" "xyz") (cons "windows" "windos") (cons "\r\n" "\n")) l) 7)
+      (let ((dt-v (w/each (lambda ((c (pair str str))) -> any (list (myers/textidx-myers-distance (car c) (cdr c) l)
+                                                           (myers/textidx-myers-traceback (car c) (cdr c) (len (car c)) l)))
+          (list (cons "intention" "execution") (cons "C:\\work\\name" "C:\\wrok\\nme")
+            (cons (w/utf8 (list 99 97 102 233)) "cafe") (cons (w/rep "a" 500) (cat (w/rep "a" 499) "b"))
+            (cons "" "") (cons "abc" ""))))) (w/holds "myers distances" (equal (w/fingerprint dt-v) "1793:1084251283:8684720506640911596") dt-v))
+      (let ((dt-v (list (myers/textidx-myers-search text "lime 77 changed" 3 l)
+          (myers/textidx-myers-search text "lime 77 changed" 0 l)
+          (myers/textidx-myers-search text "" 3 l)
+          (myers/textidx-myers-search-par text "lime 77 changed" 3 l 4)
+          (myers/textidx-myers-distance-batch-par text (vec "line" "lime" "changed" "zzzz") l 4)
+          (myers/textidx-myers-search-batch-par text (vec "lime 7" "chnged" "line 42") 2 l 4)
+          (myers/textidx-myers-traceback text "lime 77" 99999 l)))) (w/holds "myers search" (equal (w/fingerprint dt-v) "28379:1894985194:11304503642339194833") dt-v)))))
+
+;; True when every pair agrees with the recurrence.
+(def- all-brute ((cs (list (pair str str))) (l sais/TextIdxLimits)) -> bool
+  (if (null cs) t
+    (and (equal (myers/textidx-myers-distance (car (car cs)) (cdr (car cs)) l)
+                (res/Ok (brute (car (car cs)) (cdr (car cs)) (len (car (car cs))) (len (cdr (car cs))))))
+         (all-brute (cdr cs) l))))
+
+;; Rope edits at boundaries, and diff under its limits.
+(def- rope-diff-cases () -> str
+  (let* ((text (cat (lines 0 300 13 nil) (w/utf8 (list 233 128512)) "\r\nend"))
+         (r (w/must (rope/rope-from-str text))))
+    (cat
+      (w/check "rope round trip" (equal (rope/rope-to-str r) text) t)
+      (let ((dt-v (list (rope/rope-len r) (rope/rope-char-len r) (rope/rope-line-count r) (rope/rope-height r)
+          (rope/rope-leaf-count r) (rope/rope-empty-p r) (rope/rope-check r) (rope/rope-chunks r)
+          (rope/rope-empty-p (rope/rope-empty)) (rope/rope-to-str (rope/rope-empty))))) (w/holds "rope shape" (equal (w/fingerprint dt-v) "3345:1007686817:17973500798390391019") dt-v))
+      (let ((dt-v (list (w/each (lambda ((n i64)) -> any (list (rope/rope-byte-at r n) (rope/rope-char-boundary-p r n)
+                                                      (rope/rope-byte->char r n) (rope/rope-byte->line-col r n)))
+                (list -1 0 1 700 (fx- (len text) 8) (fx- (len text) 7) (len text) 99999))
+          (w/each (lambda ((n i64)) -> any (list (rope/rope-line r n) (rope/rope-line-start r n) (rope/rope-line-col->byte r n 3)))
+            (list -1 0 1 90 300 301 9999))
+          (list (rope/rope-find r "changed" 0) (rope/rope-find r "changed" 1000) (rope/rope-find r "absent" 0)
+            (rope/rope-find r "" 5) (rope/rope-substr r 690 730) (rope/rope-substr r 10 5)
+            (rope/rope-char->byte r 700) (rope/rope-valid-utf8-p text) (rope/rope-valid-utf8-p (w/raw (list 255))))))) (w/holds "rope reads" (equal (w/fingerprint dt-v) "1035:2461397085:12999046985727551571") dt-v))
+      (w/holds "rope split and concat give the rope back"
+        (match (rope/rope-split r 700)
+          ((res/Ok pr) (match (rope/rope-concat (car pr) (cdr pr))
+                         ((res/Ok v) (and (rope/rope-equal v r) (equal (rope/rope-to-str v) text)))
+                         ((res/Err _) nil)))
+          ((res/Err _) nil))
+        (len text))
+      (let ((dt-v (list (match (rope/rope-insert r 700 "\r\ninserted\r\n") ((res/Ok v) (list (rope/rope-len v) (rope/rope-line v 90) (rope/rope-check v))) ((res/Err e) e))
+          (rope/rope-insert r -1 "x") (rope/rope-insert r 99999 "x")
+          (match (rope/rope-insert r (fx- (len text) 7) "x") ((res/Ok v) (rope/rope-len v)) ((res/Err e) e))
+          (match (rope/rope-delete r 100 500) ((res/Ok v) (list (rope/rope-len v) (rope/rope-substr v 90 130))) ((res/Err e) e))
+          (rope/rope-delete r 500 100)
+          (match (rope/rope-split r 700) ((res/Ok pr) (list (rope/rope-len (car pr)) (rope/rope-len (cdr pr))
+                                                             (match (rope/rope-concat (car pr) (cdr pr))
+                                                               ((res/Ok v) (rope/rope-equal v r)) ((res/Err e) e)))) ((res/Err e) e))
+          (match (rope/rope-slice r 100 200) ((res/Ok v) (rope/rope-to-str v)) ((res/Err e) e))
+          (match (rope/rope-from-str-with (rope/rope-default-limits) (w/raw (list 255 97))) ((res/Ok _) 'ok) ((res/Err e) e))))) (w/holds "rope edits" (equal (w/fingerprint dt-v) "411:3162348470:2216003149243316299") dt-v))
+      (let ((dt-v (let ((a (lines 0 200 1000 nil)) (b (lines 0 200 40 nil)) (dl (d/default-limits)))
+          (list (list (d/difflimits-max-lines dl) (d/difflimits-max-edit-d dl) (d/difflimits-max-output-bytes dl) (d/difflimits-max-work dl))
+            (d/split-lines "a\r\nb\nc\rd") (d/split-words "one  two\r\nthree\tfour")
+            (match (d/diff-tokens dl (vec "a" "b" "c" "a") (vec "c" "b" "a")) ((res/Ok v) (list (d/diff-distance v) (d/diff-edits v))) ((res/Err e) e))
+            (match (d/diff-tokens-patience dl (vec "a" "b" "c" "a") (vec "c" "b" "a")) ((res/Ok v) (d/diff-edits v)) ((res/Err e) e))
+            (w/each (lambda ((n i64)) -> any
+                      (let ((lim (d/make-difflimits n n n n)))
+                        (list (match (d/diff-lines-with lim a b) ((res/Ok v) (d/diff-distance v)) ((res/Err e) e))
+                          (match (d/diff-lines-patience-with lim a b) ((res/Ok v) (d/diff-distance v)) ((res/Err e) e))
+                          (match (d/diff-words-with lim a b) ((res/Ok v) (d/diff-distance v)) ((res/Err e) e))
+                          (d/unified-format-with lim 3 nil "a" "b" a b))))
+              (list 0 1 10 100 1000 100000000))
+            (match (d/diff-lines-gnu-with dl 0 a b) ((res/Ok v) (list (d/diff-distance v) (d/diff-edits v))) ((res/Err e) e)))))) (w/holds "diff limits" (equal (w/fingerprint dt-v) "2165:932109534:14330154853154550478") dt-v))
+      (let ((dt-v (let* ((a "one\r\ntwo\nthree\nfour") (b "one\r\n2\nthree\nfive\n")
+               (p (w/must (d/unified-format-with (d/default-limits) 1 nil "a/x" "b/x" a b))))
+          (list p (d/unified-parse p) (d/unified-apply a p) (d/unified-apply-reverse b p)
+            (d/unified-apply "different\n" p) (d/unified-parse "not a patch\n")
+            (d/unified-parse "@@ -1,2 +1,2 @@\n a\n-b\n")
+            (match (d/unified-parse p) ((res/Ok v) (list (d/patch-old-label v) (d/patch-new-label v)
+                                                          (d/unified-render v 10000) (d/unified-render v 10)
+                                                          (d/patch-apply v a nil (d/default-limits)))) ((res/Err e) e))
+            (match (d/merge3 a b "one\r\ntwo\nTHREE\nfour") ((res/Ok v) (list (d/merge3-clean v) (d/merge3-conflicts v)
+                                                                               (d/merge3-chunks v)
+                                                                               (d/merge3-format v t "ours" "base" "theirs"))) ((res/Err e) e)))))) (w/holds "patches" (equal (w/fingerprint dt-v) "981:699709886:7094769789409844925") dt-v)))))
+
+;; A diff result as its distance or its error.
+(def- diff-of ((r (res/Result d/Diff str))) -> any (match r ((res/Ok v) (d/diff-distance v)) ((res/Err e) e)))
+
+;; Known answers for the automata, indexes, ropes and patches. Each diff limit gets a case
+;; where the other three limits are far away, at the exact edge and one past it.
+(def- automata-known () -> str
+  (let* ((l (sais/textidx-default-limits)) (big 100000000) (a "one\ntwo\nthree\n") (b "one\n2\nthree\n")
+         (text (cat (lines 0 300 13 nil) (w/utf8 (list 233 128512)) "\r\nend")) (r (w/must (rope/rope-from-str text))))
+    (cat
+      (w/check "ac limits and batches known"
+        (list (match (lim/automata-limits 100 257 5 100)
+                ((res/Ok v) (match (ac/ac-compile-with-limits (list "a") v)
+                              ((res/Ok x) (list (ac/ac-count x "aaaaaaaaaa") (ac-ms (ac/ac-find-all x "aaaaaaaaaa"))
+                                                (len (w/must (ac/ac-find-all x "aaaaa")))))
+                              ((res/Err e) e)))
+                ((res/Err e) e))
+          (lim-view (lim/automata-limits -1 10 10 10))
+          (let ((i (w/must (ac/ac-compile (list "he" "she" "his" "hers")))))
+            (list (ac-ms (ac/ac-find-leftmost-longest i "ushers")) (ac/ac-count i "ushers")
+              (ac/ac-replace-all i "ushers" (vec "H" "S" "I" "R"))
+              (ac/ac-count-batch-par i (vec "ushers" "") 4) (ac/ac-count-batch-par i (vec "ushers") 0))))
+        (list (list (res/Ok 10) "ac: result limit" 5) "automata: invalid limits"
+          (list (list (list 1 4 1)) (res/Ok 3) (res/Ok "uSrs") (res/Ok (i64-vec-from-list (list 3 0)))
+            (res/Err "ac: threads out of allowed range"))))
+      (w/check "fst reads known"
+        (let ((keys (w/must (fst/fst-build (vec (cons "cat" 4) (cons "cats" 5) (cons "dog" 6) (cons "windows" 8))))))
+          (list (fst/fst-prefix keys "ca") (fst/fst-prefix keys "zzz")
+            (match (fst/fst-fuzzy-search keys "windos" 1) ((res/Ok ms) (fst-hits ms)) ((res/Err e) e))
+            (fst/fst-fuzzy-search keys "cat" -1)
+            (match (fst/fst-build (vec (cons "b" 1) (cons "a" 2))) ((res/Ok _) 'ok) ((res/Err e) e))))
+        (list (res/Ok (list (cons "cat" 4) (cons "cats" 5))) (res/Ok nil) (list (list "windows" 8 1))
+          (res/Err "fst: radius must be 0..2") "trie: keys not strictly ascending"))
+      (w/check "suffix and fm indexes known"
+        (list (sais/textidx-suffix-array "banana" l)
+          (sais/textidx-lcp-array "banana" (w/must (sais/textidx-suffix-array "banana" l)) l)
+          (sais/textidx-longest-repeated "banana" l) (sais/textidx-longest-common "mississippi" "ississippi river" l)
+          (sais/textidx-sort-positions (i32-vec-from-list (list 9 3 9 1 60 59))) (sais/textidx-limits -1 10)
+          (match (sais/textidx-sa-build "mississippi banana" l)
+            ((res/Ok q) (list (sais/textidx-sa-count q "issi") (sais/textidx-sa-locate q "issi") (sais/textidx-sa-count q "absent")))
+            ((res/Err e) e))
+          (match (tfm/textidx-fm-build "mississippi banana" 32 l)
+            ((res/Ok q) (list (tfm/textidx-fm-count q "issi") (tfm/textidx-fm-locate q "issi"))) ((res/Err e) e))
+          (sa/sa-locate (w/must (sa/sa-build "mississippi banana")) "issi"))
+        (list (res/Ok (i32-vec-from-list (list 5 3 1 0 4 2))) (res/Ok (i32-vec-from-list (list 0 1 3 0 0 2)))
+          (res/Ok (cons 1 3)) (res/Ok (vec 1 0 10)) (i32-vec-from-list (list 1 3 9 9 59 60))
+          (res/Err "textidx: invalid limits") (list (res/Ok 2) (res/Ok (i32-vec-from-list (list 1 4))) (res/Ok 0))
+          (list (res/Ok 2) (res/Ok (i32-vec-from-list (list 1 4)))) (res/Ok (i32-vec-from-list (list 1 4)))))
+      (w/holds "burrows wheeler column and round trip known"
+        (and (equal (tfm/textidx-bwt "banana" l)
+                    (res/Ok (cons (u8-vec-from-list (list 97 110 110 98 0 97 97)) 4)))
+             (equal (tfm/textidx-bwt "mississippi" l)
+                    (res/Ok (cons (u8-vec-from-list (list 105 112 115 115 109 0 112 105 115 115 105 105)) 5)))
+             (equal (tfm/textidx-bwt "" l) (res/Ok (cons (u8-vec-from-list (list 0)) 0)))
+             (w/all (lambda ((s str)) -> bool
+                      (match (tfm/textidx-bwt s l)
+                        ((res/Ok pr) (equal (tfm/textidx-ibwt (car pr) (cdr pr) l) (res/Ok (tfm-bytes s))))
+                        ((res/Err _) nil)))
+               (list "" "a" "banana" "mississippi" (cat "x" (bytes-byte 0) "y\r\n" (w/rep "abc" 100))))
+             (match (tfm/textidx-ibwt "abc" 99 l) ((res/Err _) t) ((res/Ok _) nil)))
+        5)
+      (w/holds "fm wire round trips and refuses damage"
+        (let* ((i (w/must (fm/fm-build "mississippi banana"))) (wire (w/must (fm/fm-encode i))))
+          (and (fx= (fm/fm-count-slice i "xxissiyy" 2 6) 2) (fx= (fm/fm-count-slice i "issi" 3 2) 0)
+               (match (fm/fm-decode wire) ((res/Ok v) (and (fx= (fm/fm-count v "issi") 2) (equal (fm/fm-encode v) (res/Ok wire)))) ((res/Err _) nil))
+               (match (fm/fm-decode (cat (bytes-byte 255) (sub wire 1 (len wire)))) ((res/Err _) t) ((res/Ok _) nil))))
+        2)
+      (w/check "myers known"
+        (list (myers/textidx-myers-distance "intention" "execution" l)
+          (myers/textidx-myers-distance "kitten" "sitting" l) (myers/textidx-myers-distance "" "" l)
+          (myers/textidx-myers-search "the quick brown fox" "quik" 1 l)
+          (myers/textidx-myers-search "abc" "zzz" 0 l))
+        (list (res/Ok 5) (res/Ok 3) (res/Ok 0) (res/Ok (vec 1 (i32-vec-from-list (list 7 8 9)) (i32-vec-from-list (list 1 1 1)))) (res/Ok (vec 3 (i32-vec-from-list nil) (i32-vec-from-list nil)))))
+      (w/check "rope known"
+        (list (rope/rope-len r) (rope/rope-line-count r) (rope/rope-check r) (rope/rope-byte-at r 0)
+          (rope/rope-line r 0) (rope/rope-line r 1) (rope/rope-line r 301) (rope/rope-line r 9999)
+          (rope/rope-find r "changed" 0) (rope/rope-find r "absent" 0) (rope/rope-substr r 10 5)
+          (rope/rope-insert r -1 "x") (rope/rope-delete r 500 100)
+          (match (rope/rope-from-str-with (rope/rope-default-limits) (w/raw (list 255 97))) ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (rope/rope-from-str-with (rope/make-ropelimits 5) "abcde") ((res/Ok v) (rope/rope-to-str v)) ((res/Err e) e))
+          (match (rope/rope-from-str-with (rope/make-ropelimits 5) "abcdef") ((res/Ok _) 'ok) ((res/Err e) e))
+          (match (rope/rope-insert-with (rope/make-ropelimits 5) (w/must (rope/rope-from-str "abc")) 3 "def") ((res/Ok _) 'ok) ((res/Err e) e)))
+        (list 2602 302 nil 108 (res/Ok "line 0\r\n") (res/Ok "line 37\n") (res/Ok "end")
+          (res/Err "rope: line out of range") 32 -1 (res/Err "rope: range end before start")
+          (res/Err "rope: offset out of range") (res/Err "rope: range end before start")
+          "rope: input is not valid UTF-8" "abcde" "rope: input exceeds max-bytes" "rope: result exceeds max-bytes"))
+      (w/check "diff max lines alone"
+        (list (diff-of (d/diff-lines-with (d/make-difflimits 2 big big big) a b))
+          (diff-of (d/diff-lines-with (d/make-difflimits 3 big big big) a b))
+          (diff-of (d/diff-words-with (d/make-difflimits 2 big big big) a b)))
+        (list "diff: input exceeds max-lines" 2 "diff: input exceeds max-lines"))
+      (w/check "diff max edit distance alone"
+        (list (diff-of (d/diff-lines-with (d/make-difflimits big 1 big big) a b))
+          (diff-of (d/diff-lines-with (d/make-difflimits big 2 big big) a b))
+          (diff-of (d/diff-lines-patience-with (d/make-difflimits big 1 big big) a b)))
+        (list "diff: edit distance exceeds max-edit-d" 2 "diff: edit distance exceeds max-edit-d"))
+      (w/check "diff max work alone"
+        (list (diff-of (d/diff-lines-with (d/make-difflimits big big big 2) a b))
+          (diff-of (d/diff-lines-with (d/make-difflimits big big big 3) a b))
+          (diff-of (d/diff-words-with (d/make-difflimits big big big 0) a b)))
+        (list "diff: search exceeds max-work" 2 "diff: search exceeds max-work"))
+      (w/check "diff max output bytes alone"
+        (list (d/unified-format-with (d/make-difflimits big big 47 big) 1 nil "a" "b" a b)
+          (d/unified-format-with (d/make-difflimits big big 48 big) 1 nil "a" "b" a b)
+          (diff-of (d/diff-lines-with (d/make-difflimits big big 0 big) a b)))
+        (list (res/Err "diff: output exceeds max-output-bytes")
+          (res/Ok "--- a\n+++ b\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n") 2))
+      (w/holds "patches apply and reverse known"
+        (let* ((x "one\r\ntwo\nthree\nfour") (y "one\r\n2\nthree\nfive\n")
+               (p (w/must (d/unified-format-with (d/default-limits) 1 nil "a/x" "b/x" x y))))
+          (and (equal (d/unified-apply x p) (res/Ok y)) (equal (d/unified-apply-reverse y p) (res/Ok x))
+               (match (d/unified-apply "different\n" p) ((res/Err _) t) ((res/Ok _) nil))
+               (match (d/unified-parse "not a patch\n") ((res/Err _) t) ((res/Ok _) nil))
+               (equal (d/split-lines "a\r\nb\nc\rd") (vec "a\r\n" "b\n" "c\rd"))
+               (fx= (diff-of (d/diff-tokens (d/default-limits) (vec "a" "b" "c" "a") (vec "c" "b" "a"))) 3)
+               (match (d/merge3 x y "one\r\ntwo\nTHREE\nfour")
+                 ((res/Ok v) (and (not (d/merge3-clean v)) (fx= (d/merge3-conflicts v) 1))) ((res/Err _) nil))))
+        7))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (ac-cases) (fst-cases) (index-cases) (myers-cases) (rope-diff-cases) (automata-known))))

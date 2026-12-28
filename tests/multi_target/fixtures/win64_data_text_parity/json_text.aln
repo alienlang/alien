@@ -1,0 +1,341 @@
+;;; The main JSON codec, its byte scanner, its capped and shape writers and the JSON Lines
+;;; streams, for win64_data_text_parity_test.aln. The wire suite prints strict JSON through
+;;; sjson and the CRLF suite runs line endings through one document, so this file carries the
+;;; surface of lib/json itself: duplicate and unique keys, depth and digit limits, ranges,
+;;; the scanner that decides UTF-8, and the parallel batches on work large enough for the pool.
+
+(import json :as j)
+(import json_scan :as scan)
+(import jtools.json_par :as jp)
+(import jtools.jsonl :as jl)
+(import jtools.jsonl_par :as jlp)
+(import dt_show :as w)
+
+;; A document and its canonical text, or the whole error.
+(def- doc-case ((src str)) -> any
+  (let ((r (j/parse src)))
+    (list r (scan/json-valid-p src) (if (car r) (j/stringify (cdr r)) nil))))
+
+;; Arrays nested d deep around a number.
+(def- nested-text ((d i64)) -> str (cat (w/rep "[" d) "7" (w/rep "]" d)))
+
+;; Alien vectors nested d deep around a number.
+(def- nested-vec ((d i64)) -> any (if (fx<= d 0) 7 (vec (nested-vec (fx- d 1)))))
+
+;; Scalars and small containers, each beside the text it came from.
+(def- scalar-cases () -> str
+  (cat
+    (w/check "json duplicate last wins" (cdr (j/parse "{\"a\":1,\"a\":2}")) (map "a" 2))
+    (w/holds "json unique refuses duplicate" (not (car (j/parse-unique "{\"a\":1,\"\\u0061\":2}"))) (j/parse-unique "{\"a\":1,\"\\u0061\":2}"))
+    (w/check "json surrogate pair" (cdr (j/parse "\"\\ud83d\\ude00\"")) (w/utf8 (list 128512)))
+    (w/check "json escapes" (cdr (j/parse "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u001f\""))
+      (cat "\"\\" (w/raw (list 47 8 12 10 13 9 0 31))))
+    (let ((dt-v (w/each doc-case
+        (list "null" "true" "false" "0" "-0" "0.0" "-0.0" "1" "-1" "3.141592653589793" "1e10" "1E+10" "1e-10"
+          "2.5e-1" "1.7976931348623157e308" "5e-324" "2.2250738585072014e-308" "0.1" "123456789.123456789"
+          "1152921504606846975" "1152921504606846976" "-1152921504606846976" "-1152921504606846977"
+          "9223372036854775807" "18446744073709551616" "-18446744073709551616"
+          "12345678901234567890123456789012345678901234567890" "1e400" "-1e400" "1e-400"
+          "\"\"" "\"plain\"" "\"C:\\\\Users\\\\name\"" "\"\\u00e9\\u20ac\\u0001\""
+          "[]" "{}" "[1,2,3]" "{\"b\":1,\"a\":2}" "{\"\":[]}" "[[[[]]]]"
+          " \t\r\n [ 1 ,\r\n 2 ] \r\n" "{\"a\":{\"b\":[true,false,null,\"x\",1.5]}}"
+          "[0.30000000000000004,100000000000000000000,1.0,10.0,100.0,0.5,0.25,0.125]"
+          "{\"z\":1,\"m\":2,\"a\":3,\"Z\":4,\"0\":5,\"\":6}")))) (w/holds "json documents" (equal (w/fingerprint dt-v) "3161:1185118135:2858457493281536492") dt-v))
+    (let ((dt-v (w/each doc-case
+        (list "" " " "01" "-" "1." ".5" "+1" "1e" "1e+" "NaN" "Infinity" "tru" "truex" "nulll" "'a'" "{a:1}"
+          "{\"a\" 1}" "{\"a\":1,}" "[1,]" "[,1]" "[1 2]" "{,}" "\"unterminated" "\"bad\\x\"" "\"bad\\u12\""
+          "\"bad\\uzzzz\"" "\"\\ud800\"" "\"\\udc00\"" "\"\\ud800\\u0041\"" "\"\\ud800x\"" "[1" "{\"a\":1"
+          "1 2" "[] []" (cat (bytes-byte 11) "1") (cat (bytes-byte 12) "1") (cat "\"a" (bytes-byte 1) "b\"")
+          (cat "\"a" (bytes-byte 31) "\"") (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{}")
+          (cat "\"" (w/raw (list 195)) "\"") (cat "\"" (w/raw (list 192 175)) "\"")
+          (cat "\"" (w/raw (list 237 160 128)) "\"") (cat "\"" (w/raw (list 244 144 128 128)) "\"")
+          (cat "\"" (w/raw (list 255)) "\"") (cat "\"" (w/raw (list 226 130)) "\"")
+          (w/rep "9" 4301) (cat "-" (w/rep "9" 4301)) "]" "}" "," ":")))) (w/holds "json refused" (equal (w/fingerprint dt-v) "11861:134472116:8192507225975879730") dt-v))
+    (let ((dt-v (list (car (j/parse (w/rep "9" 4300))) (len (j/stringify (cdr (j/parse (w/rep "9" 4300)))))))) (w/holds "json digit limit" (equal (w/fingerprint dt-v) "8:2579233088:15441468969962943273") dt-v))
+    (let ((dt-v (let ((s (cat "a" (w/utf8 (list 233 8364 128512 1114111 128)) "z" (w/utf8 (list 55295 57344)))))
+        (list s (j/quote-str s) (j/parse (j/quote-str s)) (scan/valid-utf8-p s))))) (w/holds "json unicode text" (equal (w/fingerprint dt-v) "218:4146945180:11740174574957598591") dt-v))))
+
+;; Depth limits at every entry point, including the level an array item reserves.
+(def- depth-cases () -> str
+  (cat
+    (w/check "json depth 128" (list (car (j/parse (nested-text 128))) (car (j/parse (nested-text 129)))) (list t nil))
+    (w/check "json array item depth" (list (car (j/parse-array-item (nested-text 127))) (car (j/parse-array-item (nested-text 128)))) (list t nil))
+    (let ((dt-v (w/each (lambda ((c i64)) -> any
+                (list (car (j/parse-capped (nested-text 4) c)) (cdr (j/parse-capped (nested-text 4) c))
+                  (j/parse-unique-capped "{\"a\":1,\"a\":2}" c) (car (j/parse-capped "7" c))))
+        (list -5 0 1 3 4 5 128 500)))) (w/holds "json capped" (equal (w/fingerprint dt-v) "646:2077570390:16403531181234595619") dt-v))
+    (let ((dt-v (list (j/parse-unique-array-item "{\"a\":[{\"b\":1,\"b\":2}]}") (car (j/parse-unique-array-item (nested-text 127)))))) (w/holds "json unique item" (equal (w/fingerprint dt-v) "53:2160544412:5232941209370674594") dt-v))
+    (let ((dt-v (w/each (lambda ((d i64)) -> any (list (j/try-stringify-at-depth (nested-vec d) 0) (j/try-stringify-at-depth (nested-vec d) 127)
+                                              (j/try-stringify-at-depth (nested-vec d) -3)))
+        (list 0 1 2 128 129)))) (w/holds "json stringify depth" (equal (w/fingerprint dt-v) "930:654802435:6718650573580214854") dt-v))))
+
+;; Values of every kind the serializer meets in Alien.
+(def- alien-values ((nan f64) (up f64) (down f64)) -> (list any)
+  (list nil t 'json-null 'json-true 'json-false 'a-symbol 0 -1 1152921504606846975
+    123456789012345678901234567890 -0.0 1.5 nan up down "text" (list 1 2 3) (vec) (vec 1 "a" nil)
+    (i64-vec-from-list (list 1 -2 3)) (i32-vec-from-list (list 4 5)) (map) (map "b" 1 "a" 2)
+    (map "x" (vec (map "y" nan))) (list (map "k" (list 1 2)))))
+
+;; Values the serializer meets in Alien rather than in a document.
+(def- write-cases () -> str
+  (let ((nan (bits->f64 9221120237041090567)) (up (bits->f64 9218868437227405312)) (down (bits->f64 18442240474082181120)))
+    (cat
+      (let ((dt-v (w/each (lambda ((v any)) -> any (j/try-stringify-at-depth v 0))
+          (alien-values nan up down)))) (w/holds "json writes alien values" (equal (w/fingerprint dt-v) "837:1800721775:8056984023287045945") dt-v))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (list (j/quote-str s) (j/parse (j/quote-str s))))
+          (list "" (w/raw (list 0 1 7 8 9 10 12 13 31 34 47 92 127)) (w/raw (list 128 195 255 97))
+            (w/raw (list 237 160 128)) (cat "plain" (w/utf8 (list 233)) (w/raw (list 255)) "\r\n"))))) (w/holds "json quote bytes" (equal (w/fingerprint dt-v) "425:3191171766:10924568809220241430") dt-v))
+      (let ((dt-v (let ((m (cdr (j/parse "{\"s\":\"x\",\"n\":42,\"big\":18446744073709551616,\"f\":1.5,\"yes\":true,\"no\":false,\"nil\":null}"))))
+          (list (j/get-str m "s" "?") (j/get-str m "n" "?") (j/get-str m "gone" "?") (j/get-str 7 "s" "?")
+            (j/get-int m "n" -1) (j/get-int m "big" -1) (j/get-int m "f" -1) (j/get-int m "s" -1)
+            (j/get-bool m "yes" nil) (j/get-bool m "no" t) (j/get-bool m "nil" t) (j/get-bool m "gone" t)
+            (j/json-get-str m "s" "?") (j/json-get-int m "n" 0) (j/json-get-bool m "yes" nil)
+            (list (j/json-null-p (j/json-null)) (j/json-true-p (j/json-true)) (j/json-false-p (j/json-false))
+              (j/json-bool-p (j/json-true)) (j/json-bool-p (j/json-null)) (j/json-bool-p t)))))) (w/holds "json getters" (equal (w/fingerprint dt-v) "66:2405278294:2538432845438509870") dt-v))
+      (let ((dt-v (let ((s "xx{\"a\":[1,2]}yy [3] zz\"bad"))
+          (list (j/parse-range s 2 13) (j/parse-range s 16 19) (j/parse-range s 0 0) (j/parse-range s 22 (len s))
+            (j/parse-range s 2 12) (j/parse-range s 13 13)
+            (bind (ok v) (j/parse-range-vals s 2 13) (list ok v))
+            (bind (ok v) (j/parse-range-vals s 3 13) (list ok v)))))) (w/holds "json ranges" (equal (w/fingerprint dt-v) "243:2758017257:4980377280235777891") dt-v)))))
+
+;; The fused field writers and the exact length helpers, at the sizes where their fast paths change.
+(def- field-cases () -> str
+  (cat
+    (w/check "json field writers"
+      (strbuf-to-str
+        (j/strbuf-push-json-field-bool!
+          (j/strbuf-push-json-field-i64!
+            (j/strbuf-push-json-slice!
+              (strbuf-push-str! (j/strbuf-push-json-field-slice-open! (strbuf-new 64) "{\"a\":\"" "xxC:\\workyy" 2 9) "\",\"b\":")
+              "\r\n" 0 2)
+            ",\"n\":" -42)
+          ",\"ok\":" t))
+      "{\"a\":\"C:\\\\work\",\"b\":\"\\r\\n\",\"n\":-42,\"ok\":true")
+    (let ((dt-v (w/each (lambda ((v i64)) -> any
+                (list (strbuf-to-str (j/strbuf-push-json-i64! (strbuf-new 24) v)) (j/json-i64-len v)))
+        (list 0 9 10 99 100 999 1000 9999 10000 99999999 100000000 999999999999 1000000000000
+          1152921504606846975 -1 -9 -10 -10000 -100000000 -1152921504606846976)))) (w/holds "json i64 text" (equal (w/fingerprint dt-v) "469:3979654702:16179725264112886284") dt-v))
+    (let ((dt-v (let ((s (cat "ab\"c\\d\re" (w/raw (list 1 255)) "fg" (w/utf8 (list 233)))))
+        (w/each (lambda ((b i64)) -> any (list (j/json-escaped-slice-rem s 0 (len s) b) (j/json-escaped-slice-rem s 2 8 b)
+                                                (j/json-escaped-slice-rem s 3 2 b) (j/json-escaped-slice-rem s 0 999 b)))
+          (list -1 0 5 20 30 40 100))))) (w/holds "json escaped budgets" (equal (w/fingerprint dt-v) "132:2031205759:9399871386281577793") dt-v))
+    (let ((dt-v (list (strbuf-to-str (j/strbuf-push-json-field-str-open! (strbuf-new 32) "{\"p\":\"" "C:\\a\r\n"))
+        (strbuf-to-str (j/strbuf-push-json-field-slice-open! (strbuf-new 32) "\"" "" 0 0)) (strbuf-to-str (j/strbuf-push-json-str! (strbuf-new 32) "a\r\nb"))))) (w/holds "json open fields" (equal (w/fingerprint dt-v) "47:3066857849:9380168950304082259") dt-v))))
+
+;; The scanner itself: where plain text stops, which bytes start a scalar, and how floats print.
+(def- scan-cases () -> str
+  (cat
+    (let ((dt-v (w/each (lambda ((s str)) -> any
+                (list (scan/scan-plain s 0 (len s)) (scan/scan-utf8 s 0 (len s)) (scan/valid-utf8-p s)
+                  (scan/valid-utf8-range-p s 0 (len s)) (scan/valid-utf8-range-p s 1 (len s))
+                  (scan/valid-utf8-range-p s -1 2) (scan/valid-utf8-range-p s 2 1) (scan/valid-utf8-range-p s 0 999)))
+        (list "" "plain text 123" "ab\"cd" "ab\\cd" (cat "ab" (bytes-byte 31) "cd") (w/utf8 (list 233 8364 128512))
+          (cat "ab" (w/raw (list 195))) (cat "ab" (w/raw (list 195 40))) (w/raw (list 192 175)) (w/raw (list 224 128 175))
+          (w/raw (list 237 160 128)) (w/raw (list 240 128 128 175)) (w/raw (list 244 144 128 128))
+          (w/rep "abcdefgh" 20) (cat (w/rep "abcdefgh" 20) "\"") (cat (w/rep "a" 31) (w/utf8 (list 233)))
+          (cat (w/rep "a" 32) (w/raw (list 255))) (cat (w/rep "a" 33) "\r"))))) (w/holds "json scan stops" (equal (w/fingerprint dt-v) "1147:3258129241:9047749757675008710") dt-v))
+    (let ((dt-v (w/each (lambda ((s str)) -> any (list (scan/utf8-len s 0 (len s)) (scan/utf8-len s 0 1) (scan/utf8-len s 0 2)
+                                              (scan/utf8-len s 1 (len s)) (scan/utf8-len s -1 (len s)) (scan/utf8-len s 99 (len s))))
+        (list "a" (w/utf8 (list 128)) (w/utf8 (list 2047)) (w/utf8 (list 2048)) (w/utf8 (list 65535))
+          (w/utf8 (list 65536)) (w/utf8 (list 1114111)) (w/raw (list 195 169)) (w/raw (list 245 128 128 128)))))) (w/holds "json utf8 lengths" (equal (w/fingerprint dt-v) "245:1720403527:129484634254486414") dt-v))
+    (let ((dt-v (w/each (lambda ((x f64)) -> any (list (strbuf-to-str (scan/push-json-f64! (strbuf-new 32) x))
+                                              (strbuf-to-str (scan/strbuf-push-json-f64! x (strbuf-new 32)))))
+        (list 0.0 -0.0 0.01 0.1 0.5 1.0 1.25 12.30 999.999999 1000.0 999999.99 1000000.0 123456.789
+          1.0e-7 1.0e21 3.141592653589793 (bits->f64 9221120237041090567) (bits->f64 9218868437227405312))))) (w/holds "json float text" (equal (w/fingerprint dt-v) "875:3589442005:11270998764741734451") dt-v))))
+
+;; One record, shaped like its neighbours so the shape hint has something to reuse.
+(def- record ((i i64)) -> str
+  (cat "{\"id\":" (str i) ",\"name\":\"worker-" (str (fxmod i 37)) "\",\"path\":\"C:\\\\work\\\\" (str i)
+    "\",\"tags\":[\"a\",\"b" (str (fxmod i 5)) "\"],\"score\":" (str (fxmod i 97)) ".25,\"on\":"
+    (if (fx= (fxmod i 3) 0) "true" "false") "}"))
+
+;; n records from i, one per line, with blank lines and CRLF sprinkled through them.
+(def- records ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (records (fx+ i 1) n
+      (cons (cat (record i) (if (fx= (fxmod i 11) 0) "\r\n" "\n") (if (fx= (fxmod i 101) 0) "  \n" "")) acc))))
+
+;; Documents from i to n as a vector.
+(def- docs ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc)) (docs (fx+ i 1) n (cons (record i) acc))))
+
+;; Keep every seventh physical line, so the predicate depends on the line number.
+(def- seventh ((v any) (line i64)) -> bool (fx= (fxmod line 7) 3))
+
+;; Two records beside scalars, as one list of values.
+(def- mixed-lines ((a any) (b any)) -> (list any) (list a b 7 "x" nil))
+
+;; Shape and capped writers, then the streams at a size that starts the pool.
+(def- stream-cases () -> str
+  (let* ((text (records 0 1400 nil)) (vals (cdr (jl/parse-lines text)))
+         (shape (j/stringify-shape (car vals)))
+         (kept (jl/filter-encode-lines text seventh)))
+    (cat
+      (w/holds "jsonl pool size" (fx> (len text) 32768) (list (len text) (len vals)))
+      (w/holds "jsonl parallel parse" (equal (jl/parse-lines-par text 4) (jl/parse-lines text)) (len vals))
+      (w/holds "jsonl parallel filter" (equal (jl/filter-encode-lines-par text seventh 4) kept) (len (cdr kept)))
+      (w/holds "jsonl parallel encode" (equal (jl/encode-lines-par vals 4) (jl/encode-lines vals)) (len (jl/encode-lines vals)))
+      (let ((dt-v kept)) (w/holds "jsonl kept whole" (equal (w/fingerprint dt-v) "21147:3874201328:12420109952875937963") dt-v))
+      (let ((dt-v (list shape
+                              (strbuf-to-str (j/stringify-line-into (nth 5 vals) shape (strbuf-new 128)))
+                              (strbuf-to-str (j/try-stringify-line-into (map "other" 1) shape (strbuf-new 128)))
+                              (strbuf-to-str (j/try-stringify-line-trusted (nth 6 vals) shape (strbuf-new 128)))
+                              (strbuf-to-str (j/try-stringify-line-into (nested-vec 129) shape (strbuf-new 128)))
+                              (j/stringify-lines (mixed-lines (car vals) (nth 1 vals)))
+                              (j/stringify-lines nil)))) (w/holds "json shape" (equal (w/fingerprint dt-v) "621:2332746059:10421516381575505075") dt-v))
+      (let ((dt-v (w/each (lambda ((c i64)) -> any (list (jp/try-stringify-capped (car vals) 0 c)
+                                                (jp/try-stringify-capped-ex (car vals) 0 c 8)
+                                                (strbuf-to-str (jp/try-stringify-line-capped-into (car vals) 0 c (strbuf-new 128)))))
+          (list 0 1 10 60 90 100 500)))) (w/holds "json capped writes" (equal (w/fingerprint dt-v) "509:3122799843:2572860790050997045") dt-v))
+      (let ((dt-v (list (jp/try-stringify-capped (nested-vec 129) 0 5000) (jp/try-stringify-capped (vec) 128 10)
+                                         (jp/try-stringify-capped nil 0 3) (jp/try-stringify-capped "x" 0 3)))) (w/holds "json capped depth" (equal (w/fingerprint dt-v) "124:1739457427:14817734379573776590") dt-v)))))
+
+;; Recovered tails, folds, limits and the batch entry points with their first error.
+(def- batch-cases () -> str
+  (let ((ds (docs 0 60 nil)) (text (records 0 40 nil)))
+    (cat
+      (w/holds "json batch parallel" (equal (jp/parse-batch-par ds 4) (jp/parse-batch-par ds 1)) (len ds))
+      (let ((dt-v (list (jp/stringify-batch-par (cdr (jp/parse-batch-par ds 4)) 4)
+                                  (jp/parse-batch-opts-par (vec (nested-text 3) (nested-text 9) "bad") 4 4)
+                                  (jp/parse-batch-par (vec "1" "bad" "also bad") 4)
+                                  (jp/parse-batch-par (vec) 4)
+                                  (jp/stringify-batch-par (apply vec (mixed-lines 1 (nested-vec 129))) 4)))) (w/holds "json batch" (equal (w/fingerprint dt-v) "6495:2297096545:5550543628381792475") dt-v))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (bind (head tail) (jl/parse-lines-recover s) (list head tail)))
+          (list "{\"a\":1}\n{\"b\":" "{\"a\":1}\n{\"b\":\n" "bad" "" "\n\n" "1\n2\n3" "1\r\n\t{ ")))) (w/holds "jsonl recover" (equal (w/fingerprint dt-v) "263:2271155498:1373610517623093431") dt-v))
+      (let ((dt-v (list (jl/fold-lines text nil (lambda ((acc any) (v any) (line i64)) -> any (cons (list line (j/get-int v "id" -1)) acc)))
+          (jl/fold-lines "1\n\nbad\n3\n" 0 (lambda ((acc i64) (v any) (line i64)) -> i64 (fx+ acc line)))
+          (jl/encode-line (map "a" "\r\n"))))) (w/holds "jsonl fold" (equal (w/fingerprint dt-v) "403:1857986821:15897627608152084904") dt-v))
+      (let ((dt-v (let ((o (jl/jsonl-default-opts)))
+          (list o
+            (jl/parse-lines-opts-par text (jl/jsonl-opts-with-max-lines o 5) 4)
+            (jl/parse-lines-opts-par text (jl/jsonl-opts-with-max-bytes o 100) 4)
+            (jl/parse-lines-opts-par (cat (nested-text 6) "\n") (jl/jsonl-opts-with-max-depth o 4) 4)
+            (jl/encode-lines-opts-par (list 1 2 3) (jl/jsonl-opts-with-max-lines o 2) 4)
+            (jl/encode-lines-opts-par (list "aaaaaaaaaa") (jl/jsonl-opts-with-max-bytes o 5) 4)
+            (jlp/jsonl-parse-vec-par text 4)
+            (jlp/jsonl-parse-vec-opts-par text (jl/jsonl-opts-with-max-lines o 3) 4)
+            (jlp/jsonl-encode-vec-opts-par (apply vec (mixed-lines 1 "x")) o 4))))) (w/holds "jsonl limits" (equal (w/fingerprint dt-v) "5244:659155270:15825130636359681783") dt-v))
+      (let ((dt-v (w/each (lambda ((s str)) -> any (list (jl/parse-lines s) (jl/parse-lines-par s 4)))
+          (list "1\nbad\n" "1\n\n\n[1,\n" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "1\n")
+            "1\r2\r" "  \n\t\n" "\"a\rb\"\n")))) (w/holds "jsonl errors" (equal (w/fingerprint dt-v) "859:1737613843:1299443638864958294") dt-v)))))
+
+;; Known answers for every limit, switch and round trip the traces above print. The traces keep a
+;; fixed fingerprint as well, but these values follow from the documents, not from a previous run.
+(def- json-known () -> str
+  (let* ((o (jl/jsonl-default-opts)) (m (cdr (j/parse "{\"s\":\"x\",\"n\":42,\"f\":1.5,\"yes\":true,\"z\":null}")))
+         (text (records 0 40 nil)) (vals (cdr (jl/parse-lines text))))
+    (cat
+      (w/check "json duplicate keys refused exactly"
+        (list (j/parse-unique "{\"a\":1,\"a\":2}") (j/parse-unique "{\"a\":1,\"\\u0061\":2}")
+          (j/parse-unique "{\"a\":{\"b\":1,\"b\":2}}") (j/parse-unique-array-item "{\"a\":[{\"b\":1,\"b\":2}]}")
+          (j/parse-unique "{\"a\":1,\"b\":2}"))
+        (list (cons nil "duplicate JSON object key at offset 7") (cons nil "duplicate JSON object key at offset 7")
+          (cons nil "duplicate JSON object key at offset 12") (cons nil "duplicate JSON object key at offset 13")
+          (cons t (map "a" 1 "b" 2))))
+      (w/check "json documents known"
+        (list (j/stringify (cdr (j/parse "{\"z\":1,\"m\":2,\"a\":3,\"Z\":4,\"0\":5,\"\":6}")))
+          (cdr (j/parse "18446744073709551616")) (cdr (j/parse "-1152921504606846977"))
+          (f64->bits (cdr (j/parse "5e-324"))) (f64->bits (cdr (j/parse "-0.0")))
+          (f64->bits (cdr (j/parse "1.7976931348623157e308"))) (f64->bits (cdr (j/parse "0.1")))
+          (j/parse "1e400") (j/parse "1e-400") (cdr (j/parse " \t\r\n [ 1 ,\r\n 2 ] \r\n"))
+          (scan/json-valid-p "[1,2]") (scan/json-valid-p "[1,]"))
+        (list "{\"\":6,\"0\":5,\"Z\":4,\"a\":3,\"m\":2,\"z\":1}" 18446744073709551616 -1152921504606846977
+          1 9223372036854775808 9218868437227405311 4591870180066957722
+          (cons nil "JSON float overflow (non-finite)") (cons t 0.0) (vec 1 2) t nil))
+      (w/holds "json refused documents all refused"
+        (w/all (lambda ((s str)) -> bool (and (not (car (j/parse s))) (not (scan/json-valid-p s))))
+          (list "" "01" "1." ".5" "+1" "1e" "NaN" "truex" "{a:1}" "{\"a\":1,}" "[1,]" "\"bad\\x\"" "\"\\ud800\""
+            "\"\\udc00\"" "[1" "1 2" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{}")
+            (cat "\"" (w/raw (list 195)) "\"") (cat "\"" (w/raw (list 192 175)) "\"")
+            (cat "\"" (w/raw (list 237 160 128)) "\"") (cat "\"" (w/raw (list 255)) "\"") "]" "}"))
+        22)
+      (w/check "json digit and depth limits exact"
+        (list (equal (j/stringify (cdr (j/parse (w/rep "9" 4300)))) (w/rep "9" 4300))
+          (car (j/parse (w/rep "9" 4301))) (car (j/parse (cat "-" (w/rep "9" 4301))))
+          (car (j/parse-capped (nested-text 4) 3)) (cdr (j/parse-capped (nested-text 4) 4))
+          (car (j/parse-capped "7" 0)) (cdr (j/parse-capped "7" -5))
+          (car (j/try-stringify-at-depth (nested-vec 128) 0)) (j/try-stringify-at-depth (nested-vec 129) 0)
+          (j/try-stringify-at-depth (nested-vec 2) 127) (j/try-stringify-at-depth (nested-vec 1) 127))
+        (list t nil nil nil (vec (vec (vec (vec 7)))) t 7 t
+          (cons nil "json/stringify: nesting depth exceeds 128")
+          (cons nil "json/stringify: nesting depth exceeds 128") (cons t "[7]")))
+      (w/check "json alien values and quoting known"
+        (list (j/try-stringify-at-depth (bits->f64 9221120237041090567) 0)
+          (j/try-stringify-at-depth (bits->f64 9218868437227405312) 0) (j/try-stringify-at-depth 'a-symbol 0)
+          (j/try-stringify-at-depth (map "b" 1 "a" 2) 0) (j/quote-str "a\r\n\"\\") (j/quote-str (w/raw (list 1 255)))
+          (cdr (j/parse (j/quote-str (cat "a" (w/utf8 (list 233 128512)) "\r\n")))))
+        (list (cons t "null") (cons t "null") (cons t "\"a-symbol\"") (cons t "{\"a\":2,\"b\":1}")
+          "\"a\\r\\n\\\"\\\\\"" "\"\\u0001\\u00ff\"" (cat "a" (w/utf8 (list 233 128512)) "\r\n")))
+      (w/check "json getters and ranges known"
+        (list (j/get-str m "s" "?") (j/get-str m "n" "?") (j/get-str m "gone" "?") (j/get-int m "n" -1)
+          (j/get-int m "f" -1) (j/get-bool m "yes" nil) (j/get-bool m "z" t) (j/json-null-p (j/json-null))
+          (j/json-bool-p (j/json-true)) (j/json-bool-p t)
+          (j/parse-range "xx{\"a\":[1,2]}yy" 2 13) (j/parse-range "xx{\"a\":[1,2]}yy" 2 12))
+        (list "x" "?" "?" 42 -1 t t t t nil (cons t (map "a" (vec 1 2)))
+          (cons nil "unterminated JSON object")))
+      (w/holds "json i64 text is the decimal text"
+        (w/all (lambda ((v i64)) -> bool
+                 (and (equal (strbuf-to-str (j/strbuf-push-json-i64! (strbuf-new 24) v)) (str v))
+                      (fx= (j/json-i64-len v) (len (str v)))))
+          (list 0 9 10 99 100 9999 10000 99999999 100000000 999999999999 1000000000000 1152921504606846975
+            -1 -10 -10000 -100000000 -1152921504606846976))
+        17)
+      (w/check "json escaped budgets and scanner known"
+        (list (j/json-escaped-slice-rem "ab" 0 2 2) (j/json-escaped-slice-rem "ab" 0 2 1)
+          (j/json-escaped-slice-rem "a\"b" 0 3 4) (j/json-escaped-slice-rem "a\"b" 0 3 3)
+          (j/json-escaped-slice-rem (w/raw (list 1)) 0 1 6) (j/json-escaped-slice-rem (w/raw (list 1)) 0 1 5)
+          (scan/scan-plain "ab\"cd" 0 5) (scan/scan-plain (cat (w/rep "a" 32) "\r") 0 33)
+          (scan/scan-utf8 (cat "ab" (w/raw (list 195))) 0 3)
+          (w/all (lambda ((s str)) -> bool (scan/valid-utf8-p s)) (list "" "plain" (w/utf8 (list 128 2047 2048 65535 65536 1114111))))
+          (w/all (lambda ((s str)) -> bool (not (scan/valid-utf8-p s)))
+            (list (w/raw (list 195)) (w/raw (list 192 175)) (w/raw (list 237 160 128)) (w/raw (list 244 144 128 128)) (w/raw (list 255))))
+          (scan/utf8-len (w/utf8 (list 128)) 0 2) (scan/utf8-len (w/utf8 (list 2048)) 0 3)
+          (scan/utf8-len (w/utf8 (list 1114111)) 0 4) (scan/utf8-len (w/raw (list 245 128 128 128)) 0 4))
+        (list 0 -1 0 -1 0 -1 2 32 2 t t 2 3 4 0))
+      (w/check "json float text known"
+        (w/each (lambda ((x f64)) -> any (strbuf-to-str (scan/push-json-f64! (strbuf-new 32) x)))
+          (list -0.0 0.1 1.0 999999.99 1000000.0 1.0e-7 1.0e21))
+        (list (list -0.0 "-0.0") (list 0.1 "0.1") (list 1.0 "1.0") (list 999999.99 "999999.99")
+          (list 1000000.0 "1000000.0") (list 1.0e-7 "1.0e-7") (list 1.0e21 "1.0e+21")))
+      (w/check "json shape and capped writes known"
+        (let ((shape (j/stringify-shape (car vals))))
+          (list (strbuf-to-str (j/stringify-line-into (nth 5 vals) shape (strbuf-new 128)))
+            (strbuf-to-str (j/try-stringify-line-into (map "other" 1) shape (strbuf-new 128)))
+            (j/stringify-lines (mixed-lines 7 "x")) (jp/try-stringify-capped (vec 1 2 3) 0 6)
+            (jp/try-stringify-capped (vec 1 2 3) 0 7) (jp/try-stringify-capped nil 0 3) (jp/try-stringify-capped nil 0 4)
+            (car (jp/try-stringify-capped (nested-vec 129) 0 5000))))
+        (list "{\"id\":5,\"name\":\"worker-5\",\"on\":false,\"path\":\"C:\\\\work\\\\5\",\"score\":5.25,\"tags\":[\"a\",\"b0\"]}\n"
+          "{\"other\":1}\n" "7\n\"x\"\n7\n\"x\"\nnull\n" (cons 5 "") (cons 0 "[1,2,3]") (cons 5 "") (cons 0 "null") 1))
+      (w/holds "jsonl records round trip and stay in order"
+        (and (equal (cdr (jl/parse-lines (jl/encode-lines vals))) vals) (fx= (len vals) 40)
+             (fx= (j/get-int (car vals) "id" -1) 0) (fx= (j/get-int (nth 39 vals) "id" -1) 39)
+             (equal (jl/filter-encode-lines "1\n2\n3\n4\n" (lambda ((v any) (n i64)) -> bool (fx= (fxmod n 2) 0)))
+                    (cons t "2\n4\n")))
+        (len vals))
+      (w/check "jsonl recovered tail keeps every byte"
+        (list (bind (a b) (jl/parse-lines-recover "{\"a\":1}\n{\"b\":") (list a b))
+          (bind (a b) (jl/parse-lines-recover "1\nxyz") (list a b))
+          (bind (a b) (jl/parse-lines-recover (cat "1\n" (w/raw (list 255)))) (list a b))
+          (bind (a b) (jl/parse-lines-recover "1\r\n\t{ ") (list a b))
+          (bind (a b) (jl/parse-lines-recover "bad") (list a b))
+          (jl/fold-lines "1\n\n3\n" 0 (lambda ((acc i64) (v any) (n i64)) -> i64 (fx+ acc n))))
+        (list (list (list t (map "a" 1)) "{\"b\":") (list (list t 1) "xyz")
+          (list (list t 1) (w/raw (list 255))) (list (list t 1) "\t{ ") (list (list t) "bad") (cons t 4)))
+      (w/check "jsonl and batch limits exact"
+        (list (car (jl/parse-lines-opts-par "1\n2\n3\n" (jl/jsonl-opts-with-max-lines o 2) 1))
+          (jl/parse-lines-opts-par "1\n2\n3\n" (jl/jsonl-opts-with-max-lines o 3) 1)
+          (car (jl/parse-lines-opts-par "1\n2\n3\n" (jl/jsonl-opts-with-max-bytes o 5) 1))
+          (car (jl/parse-lines-opts-par "1\n2\n3\n" (jl/jsonl-opts-with-max-bytes o 6) 1))
+          (car (jl/parse-lines-opts-par (cat (nested-text 4) "\n") (jl/jsonl-opts-with-max-depth o 4) 1))
+          (car (jl/parse-lines-opts-par (cat (nested-text 5) "\n") (jl/jsonl-opts-with-max-depth o 4) 1))
+          (car (jl/encode-lines-opts-par (list 1 2 3) (jl/jsonl-opts-with-max-lines o 2) 1))
+          (jl/encode-lines-opts-par (list 1 2 3) (jl/jsonl-opts-with-max-bytes o 6) 1)
+          (car (jl/encode-lines-opts-par (list 1 2 3) (jl/jsonl-opts-with-max-bytes o 5) 1))
+          (jp/parse-batch-par (vec "1" "bad" "also") 1) (jp/parse-batch-par (vec) 1)
+          (car (jl/parse-lines "1\nbad\n")) (car (jl/parse-lines (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "1\n"))))
+        (list nil (list t 1 2 3) nil t t nil nil (cons t "1\n2\n3\n") nil
+          (cons nil "JSON batch parse error at index 1: unexpected character at offset 0") (cons t (vec)) nil nil)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (scalar-cases) (depth-cases) (write-cases) (field-cases) (scan-cases) (stream-cases) (batch-cases) (json-known))))

@@ -1,0 +1,341 @@
+;;; TOML and YAML at their limits and at their edges, for win64_data_text_parity_test.aln.
+;;; The wire suite prints one document of every value kind and the CRLF suite runs line
+;;; endings through a small one, so this file carries the rest: every resource limit,
+;;; emitter options, accessors on the wrong kind, values a program builds by hand and
+;;; cannot write, invalid UTF-8 in each place it can hide, and generated documents.
+
+(import data.yaml :as yaml)
+(import result :as res)
+(import toml :as toml)
+(import dt_show :as w)
+
+;; True when a result succeeded, for documents too large to be worth printing twice.
+(def- (ok-p a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; A leading UTF-8 signature.
+(def- bom () -> str (w/raw (list 239 187 191)))
+
+;; Tables nested d deep as TOML inline tables.
+(def- toml-nested ((d i64)) -> str
+  (if (fx<= d 0) "1" (cat "{a = " (toml-nested (fx- d 1)) "}")))
+
+;; Sequences nested d deep as YAML flow sequences.
+(def- yaml-nested ((d i64)) -> str (cat (w/rep "[" d) "1" (w/rep "]" d)))
+
+;; TOML limits: depth, keys and bytes, in the shapes that count differently.
+(def- toml-limits () -> str
+  (let ((d (toml/default-toml-opts)))
+    (cat
+      (let ((dt-v (list (toml/tomlopts-max-depth d) (toml/tomlopts-max-keys d) (toml/tomlopts-max-bytes d)
+                                    (toml/default-max-depth) (toml/default-max-keys) (toml/default-max-bytes)
+                                    (toml/max-parse-depth) (toml/max-parse-bytes) (toml/max-format-bytes)
+                                    (toml/tomlopts-p d) (toml/tomlval-p (toml/toml-empty-table))))) (w/holds "toml options" (equal (w/fingerprint dt-v) "66:4091461380:6937860870907991331") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any (list (toml/toml-parse-opts (cat "x = " (toml-nested 6) "\n") (toml/make-tomlopts n 1000 100000))
+                                                (ok-p (toml/toml-parse-opts (cat "x = " (w/rep "[" 6) "1" (w/rep "]" 6) "\n") (toml/make-tomlopts n 1000 100000)))
+                                                (ok-p (toml/toml-parse-opts "a.b.c.d.e.f = 1\n" (toml/make-tomlopts n 1000 100000)))))
+          (list -1 0 1 5 6 7 64 5000)))) (w/holds "toml depth" (equal (w/fingerprint dt-v) "1032:624753148:14997374192771126597") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any (list (toml/toml-parse-opts "a=1\nb=[1,2,3]\n[c]\nd=4\n" (toml/make-tomlopts 64 n 100000))
+                                                (toml/toml-parse-opts "[[x]]\na=1\n[[x]]\na=2\n" (toml/make-tomlopts 64 n 100000))))
+          (list 0 1 4 6 7 8 100)))) (w/holds "toml keys" (equal (w/fingerprint dt-v) "1898:1022605281:5458016703427461542") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any (toml/toml-parse-opts "a = 'C:\\work'\n" (toml/make-tomlopts 64 100 n)))
+          (list -1 0 13 14 100)))) (w/holds "toml bytes" (equal (w/fingerprint dt-v) "249:896270768:3284547983350883668") dt-v))
+      (let ((dt-v (let ((v (w/must (toml/toml-parse "a = 'C:\\work\\name'\nb = [1, 2, 3]\n"))))
+          (w/each (lambda ((n i64)) -> any (toml/toml-format-opts v n)) (list -1 0 10 34 35 1000))))) (w/holds "toml format caps" (equal (w/fingerprint dt-v) "336:3832167109:9224098071901165731") dt-v)))))
+
+;; Date and time fields, accessors on the wrong kind, and values built by hand.
+(def- toml-values () -> str
+  (let* ((doc (w/must (toml/toml-parse
+                        (cat "when = 2024-02-29T23:59:59.123456789+05:30\nz = 1979-05-27T07:32:00Z\n"
+                          "local = 1979-05-27 07:32:00\ndate = 0001-01-01\ntime = 00:00:00.000000001\n"
+                          "n = -9223372036854775808\nf = 1.5\ns = 'x'\nb = true\nxs = [1]\n[tb]\nk = 1\n"))))
+         (dt (match (toml/toml-get-datetime doc "when") ((res/Some v) v) ((res/None) (error "no datetime")))))
+    (cat
+      (w/check "toml datetime fields"
+        (list (toml/tomldatetime-kind dt) (toml/tomldatetime-year dt) (toml/tomldatetime-month dt) (toml/tomldatetime-day dt)
+          (toml/tomldatetime-hour dt) (toml/tomldatetime-minute dt) (toml/tomldatetime-second dt) (toml/tomldatetime-nanos dt)
+          (toml/tomldatetime-tz-kind dt) (toml/tomldatetime-tz-min dt))
+        (list 'offset-datetime 2024 2 29 23 59 59 123456789 'pos 330))
+      (let ((dt-v (w/each (lambda ((k str)) -> any (match (toml/toml-get-datetime doc k)
+                                           ((res/Some v) (list (toml/toml-datetime-format v) (toml/toml-datetime-valid? v) v))
+                                           ((res/None) nil)))
+          (list "when" "z" "local" "date" "time" "s" "gone")))) (w/holds "toml datetimes" (equal (w/fingerprint dt-v) "556:1665673332:3657081099002862036") dt-v))
+      (let ((dt-v (list (toml/toml-get-str doc "n") (toml/toml-get-int doc "f") (toml/toml-get-float doc "n")
+          (toml/toml-get-bool doc "s") (toml/toml-get-array doc "tb") (toml/toml-get-table doc "xs")
+          (toml/toml-get-path doc nil) (toml/toml-get-path doc (list "s" "x")) (toml/toml-get-path doc (list "tb" "gone"))
+          (toml/toml-get (toml/toml-int 3) "a") (toml/toml-get-str (toml/toml-array nil) "a")))) (w/holds "toml wrong kinds" (equal (w/fingerprint dt-v) "804:208591328:18227005938072701956") dt-v))
+      (let ((dt-v (list (toml/toml-int-eq? (toml/make-tomlint 5) (toml/make-tomlint 5))
+          (toml/toml-int-eq? (toml/make-tomlint 5) (toml/make-tomlint -5)) (toml/tomlint-p (toml/make-tomlint 1))
+          (toml/tomlint-val (toml/make-tomlint -7))
+          (w/each (lambda ((s str)) -> any (toml/toml-int-from-str s))
+            (list "9223372036854775807" "-9223372036854775808" "+1" "007" "-0" "1_0" "0b101" "99999999999999999999999"))))) (w/holds "toml integers" (equal (w/fingerprint dt-v) "441:2023461007:2813168625065075628") dt-v))
+      (let ((dt-v (w/each (lambda ((v toml/TomlVal)) -> any (list (toml/toml-format v) (toml/toml-equal? v v)))
+          (list (toml/toml-empty-table) (toml/toml-table (list (cons "a" (toml/toml-str (w/raw (list 255 97))))))
+            (toml/toml-table (list (cons "a" (toml/toml-str (w/raw (list 0 7 27 127))))))
+            (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "a" (toml/toml-int 2))))
+            (toml/toml-table (list (cons "" (toml/toml-int 1)) (cons "a.b" (toml/toml-int 2)) (cons "a b" (toml/toml-int 3))))
+            (toml/toml-table (list (cons (w/raw (list 255)) (toml/toml-int 1))))
+            (toml/toml-int 3) (toml/toml-str "x") (toml/toml-array (list (toml/toml-int 1)))
+            (toml/toml-table (list (cons "d" (toml/toml-datetime (toml/toml-local-date 2023 2 29)))))
+            (toml/toml-table (list (cons "d" (toml/toml-datetime (toml/make-tomldatetime 'local-time 0 0 0 25 0 0 0 'none 0)))))
+            (toml/toml-table (list (cons "f" (toml/toml-float (bits->f64 9221120237041090567)))))
+            (toml/toml-table (list (cons "f" (toml/toml-float -0.0)))))))) (w/holds "toml built and refused" (equal (w/fingerprint dt-v) "1347:963031873:7932954925657747229") dt-v))
+      (let ((dt-v (list (toml/toml-equal? (toml/toml-float -0.0) (toml/toml-float 0.0))
+          (toml/toml-equal? (toml/toml-int 1) (toml/toml-float 1.0))
+          (toml/toml-equal? (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "b" (toml/toml-int 2))))
+                            (toml/toml-table (list (cons "b" (toml/toml-int 2)) (cons "a" (toml/toml-int 1)))))))) (w/holds "toml equality" (equal (w/fingerprint dt-v) "11:3156816879:8746270875267506636") dt-v)))))
+
+;; TOML with CRLF in every construct, and bytes that are not UTF-8 in each place they can hide.
+(def- toml-text () -> str
+  (cat
+    (let ((dt-v (w/each (lambda ((s str)) -> any (match (toml/toml-parse s)
+                                         ((res/Err e) e)
+                                         ((res/Ok v) (list v (toml/toml-format v)))))
+        (list "# comment\r\na = [\r\n  1,\r\n  2,\r\n]\r\n" "a = {b = 1}\r\n[c]\r\nd = 2"
+          "s = \"\"\"\r\none\r\n\r\ntwo\"\"\"\r\n" "s = '''\r\none\r\ntwo'''\r\n"
+          "s = \"\"\"one \\\r\n   two\"\"\"\n" "[[x]]\r\na=1\r\n[[x]]\r\na=2\r\n"
+          "a = 1 # trailing\r\n" (cat "a = \"" (w/utf8 (list 233 128512)) "\"\r\n")
+          (cat (w/utf8 (list 233)) " = 1\n") (cat "\"" (w/utf8 (list 233)) "\" = 1\n"))))) (w/holds "toml crlf everywhere" (equal (w/fingerprint dt-v) "1387:164084428:16745420431784293763") dt-v))
+    (let ((dt-v (w/each (lambda ((s str)) -> any (toml/toml-parse s))
+        (list (cat "a = \"" (w/raw (list 255)) "\"\n") (cat "a = '" (w/raw (list 195)) "'\n")
+          (cat "# " (w/raw (list 255)) "\na=1\n") (cat (w/raw (list 255)) " = 1\n")
+          (cat "a = \"\"\"" (w/raw (list 237 160 128)) "\"\"\"\n")
+          (cat "a=1\n" (bom) "b=2\n") (cat "a = \"" (bom) "\"\n")
+          (cat "a = " (bytes-byte 11) "1\n") (cat "a" (bytes-byte 12) "= 1\n")
+          "a = \"\\uD800\\uDC00\"\n" "a = \"\\U00110000\"\n" "a = 0x_1\n" "a = 1__0\n")))) (w/holds "toml bad bytes" (equal (w/fingerprint dt-v) "806:190706268:8989605985813889366") dt-v))))
+
+;; n generated TOML workers from i.
+(def- toml-rows ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (toml-rows (fx+ i 1) n
+      (cons (cat "[[worker]]\r\nid = " (str i) "\r\nname = \"w-" (str (fxmod i 37)) "\"\npath = 'C:\\work\\" (str i)
+              "'\nscore = " (str (fxmod i 97)) ".25\ntags = [\"a\", \"b" (str (fxmod i 5)) "\"]\nwhen = 2024-02-"
+              (if (fx< (fx+ 1 (fxmod i 28)) 10) "0" "") (str (fx+ 1 (fxmod i 28))) "T01:02:03.5Z\n") acc))))
+
+;; n generated YAML workers from i, with an anchor every so often.
+(def- yaml-rows ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (yaml-rows (fx+ i 1) n
+      (cons (cat "- id: " (str i) "\r\n  name: w-" (str (fxmod i 37)) "\n  path: 'C:\\work\\" (str i)
+              "'\n  score: " (str (fxmod i 97)) ".25\n  tags: [a, b" (str (fxmod i 5)) "]\n"
+              (if (fx= (fxmod i 50) 0) "  shared: *defaults\n" "")) acc))))
+
+;; Generated documents whole, written back and read again.
+(def- generated-cases () -> str
+  (let* ((toml-text (toml-rows 0 300 nil))
+         (yaml-text (cat "defaults: &defaults {retries: 3, on: true}\nworkers:\n" (yaml-rows 0 300 nil))))
+    (cat
+      (match (toml/toml-parse toml-text)
+        ((res/Err e) (error e))
+        ((res/Ok v) (cat (let ((dt-v (toml/toml-format v))) (w/holds "toml generated whole" (equal (w/fingerprint dt-v) "43163:2716039518:9849697980123993783") dt-v))
+                      (w/holds "toml generated round trip"
+                        (match (toml/toml-format v) ((res/Ok s) (match (toml/toml-parse s) ((res/Ok again) (toml/toml-equal? v again)) ((res/Err _) nil))) ((res/Err _) nil))
+                        (len toml-text)))))
+      (match (yaml/yaml-parse yaml-text)
+        ((res/Err e) (error e))
+        ((res/Ok v) (cat (let ((dt-v (yaml/yaml-emit v))) (w/holds "yaml generated whole" (equal (w/fingerprint dt-v) "36317:1257162587:9782291441095362248") dt-v))
+                      (w/holds "yaml generated round trip"
+                        (match (yaml/yaml-emit v) ((res/Ok s) (match (yaml/yaml-parse s) ((res/Ok again) (yaml/yaml-equal? v again)) ((res/Err _) nil))) ((res/Err _) nil))
+                        (len yaml-text))))))))
+
+;; Parser options through their accessors.
+(def- yaml-opts-view ((o yaml/YamlOpts)) -> any
+  (list (yaml/yamlopts-max-bytes o) (yaml/yamlopts-max-depth o) (yaml/yamlopts-max-nodes o)
+    (yaml/yamlopts-max-expanded-nodes o) (yaml/yamlopts-max-anchors o) (yaml/yamlopts-reject-duplicate-keys? o) (yaml/yamlopts-p o)))
+
+;; Emitter options through their accessors.
+(def- yaml-emit-view ((o yaml/YamlEmitOpts)) -> any
+  (list (yaml/yamlemitopts-indent o) (yaml/yamlemitopts-max-bytes o) (yaml/yamlemitopts-doc-markers? o) (yaml/yamlemitopts-p o)))
+
+;; YAML limits and emitter options, including a whole stream under one budget.
+(def- yaml-limits () -> str
+  (let ((d (yaml/yaml-default-opts)) (e (yaml/yaml-default-emit-opts))
+        (doc "a:\n  b:\n    c: [1, 2, 3]\n  d: &x 'C:\\work'\ne: *x\nf: &y 1\ng: *y\n"))
+    (cat
+      (let ((dt-v (list (yaml-opts-view d) (yaml-opts-view (yaml/yaml-opts -1 9999 99999999 0 99999 nil))
+          (yaml-opts-view (yaml/yamlopts-with-max-anchors (yaml/yamlopts-with-max-nodes d 5) 2))
+          (list (yaml/yaml-max-bytes-ceiling) (yaml/yaml-max-depth-ceiling) (yaml/yaml-max-nodes-ceiling)
+            (yaml/yaml-max-expanded-nodes-ceiling) (yaml/yaml-max-anchors-ceiling))
+          (yaml-emit-view e) (yaml-emit-view (yaml/yaml-emit-opts-make 0 -1 t))
+          (yaml-emit-view (yaml/yaml-emit-opts-make 99 999999999 nil))
+          (yaml-emit-view (yaml/yamlemitopts-with-doc-markers (yaml/yamlemitopts-with-indent e 4) t))))) (w/holds "yaml options" (equal (w/fingerprint dt-v) "194:1087767579:5830493973610786985") dt-v))
+      (let ((dt-v (w/each (lambda ((n i64)) -> any
+                  (list (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-depth d n))
+                    (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-nodes d n))
+                    (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-expanded-nodes d n))
+                    (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-anchors d n))
+                    (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-bytes d n))))
+          (list 0 1 2 3 4 8 9 10 11 62 63 1000)))) (w/holds "yaml limit kinds" (equal (w/fingerprint dt-v) "8014:814674498:915543564486583168") dt-v))
+      (let ((dt-v (list (yaml/yaml-parse-all-opts "---\na: 1\n---\nb: 2\n---\nc: 3\n" (yaml/yamlopts-with-max-nodes d 5))
+          (yaml/yaml-parse-all-opts "---\na: &x 1\n---\nb: *x\n" d)
+          (yaml/yaml-parse-all-opts "" d) (yaml/yaml-parse-all-opts "---\n" d)
+          (yaml/yaml-parse-all-opts "...\n" d) (yaml/yaml-parse-all-opts "a: 1\n...\nb: 2\n" d)))) (w/holds "yaml stream limits" (equal (w/fingerprint dt-v) "177:603970239:9899767394931873844") dt-v))
+      (let ((dt-v (let ((v (w/must (yaml/yaml-parse doc))))
+          (w/each (lambda ((n i64)) -> any
+                    (list (yaml/yaml-emit-opts v (yaml/yaml-emit-opts-make n 100000 nil))
+                      (yaml/yaml-emit-opts v (yaml/yaml-emit-opts-make n 100000 t))
+                      (yaml/yaml-emit-opts v (yaml/yamlemitopts-with-max-bytes e n))))
+            (list 1 2 4 8 30 78 79))))) (w/holds "yaml emitter options" (equal (w/fingerprint dt-v) "2716:3702650802:1874938148054690800") dt-v))
+      (let ((dt-v (list (ok-p (yaml/yaml-parse (yaml-nested 64))) (yaml/yaml-parse (yaml-nested 65))
+                                       (ok-p (yaml/yaml-parse-opts (yaml-nested 128) (yaml/yamlopts-with-max-depth d 128))) (yaml/yaml-parse-opts (yaml-nested 129) (yaml/yamlopts-with-max-depth d 128))))) (w/holds "yaml depth text" (equal (w/fingerprint dt-v) "93:1560513264:14290465363262717808") dt-v)))))
+
+;; YAML accessors, values built by hand and the JSON bridge at its edges.
+(def- yaml-values () -> str
+  (let ((doc (w/must (yaml/yaml-parse "s: x\nn: 42\nf: 1.5\nb: true\nz: null\nxs: [1, 'a']\nm: {k: v}\n"))))
+    (cat
+      (w/check "yaml getters" (list (yaml/yaml-get-float doc "f") (yaml/yaml-get-bool doc "b") (yaml/yaml-get-int doc "n"))
+        (list (res/Some 1.5) (res/Some t) (res/Some 42)))
+      (let ((dt-v (list (yaml/yaml-get-str doc "n") (yaml/yaml-get-int doc "f") (yaml/yaml-get-float doc "n")
+          (yaml/yaml-get-bool doc "z") (yaml/yaml-get-seq doc "m") (yaml/yaml-get-map doc "xs")
+          (yaml/yaml-get-path doc nil) (yaml/yaml-get-path doc (list "xs" "0")) (yaml/yaml-get (yaml/YInt 3) "a")
+          (list (yaml/yval-p doc) (yaml/ymap-p doc) (yaml/ystr-p doc) (yaml/ynull-p (yaml/YNull))
+            (yaml/ybool-p (yaml/YBool t)) (yaml/yint-p (yaml/YInt 1)) (yaml/yfloat-p (yaml/YFloat 1.0))
+            (yaml/yseq-p (yaml/YSeq nil)) (yaml/ystr-val (yaml/YStr "x")) (yaml/yint-val (yaml/YInt 7))
+            (yaml/ybool-val (yaml/YBool nil)) (yaml/yfloat-val (yaml/YFloat -0.0))
+            (yaml/yseq-items (yaml/YSeq (list (yaml/YInt 1)))) (yaml/ymap-entries (yaml/YMap (list (cons "a" (yaml/YNull))))))))) (w/holds "yaml wrong kinds" (equal (w/fingerprint dt-v) "372:807159001:4563246329910736742") dt-v))
+      (let ((dt-v (w/each (lambda ((v yaml/YVal)) -> any (list (yaml/yaml-emit v) (yaml/yaml-to-json-str v) (yaml/yaml-equal? v v)))
+          (list (yaml/YNull) (yaml/YSeq nil) (yaml/YMap nil)
+            (yaml/YMap (list (cons "a" (yaml/YStr (w/raw (list 255 97))))))
+            (yaml/YMap (list (cons "a" (yaml/YStr (w/raw (list 0 7 27 127))))))
+            (yaml/YMap (list (cons "a" (yaml/YInt 1)) (cons "a" (yaml/YInt 2))))
+            (yaml/YMap (list (cons "" (yaml/YInt 1)) (cons "a: b" (yaml/YInt 2)) (cons "#x" (yaml/YInt 3))
+                        (cons "true" (yaml/YInt 4)) (cons "1.5" (yaml/YInt 5)) (cons "- x" (yaml/YInt 6))))
+            (yaml/YSeq (list (yaml/YFloat (bits->f64 9221120237041090567)) (yaml/YFloat -0.0)
+                        (yaml/YFloat (bits->f64 9218868437227405312))))
+            (yaml/YSeq (list (yaml/YStr "true") (yaml/YStr "null") (yaml/YStr "1") (yaml/YStr "")
+                        (yaml/YStr "a\nb") (yaml/YStr "a: b") (yaml/YStr "C:\\work"))))))) (w/holds "yaml built and refused" (equal (w/fingerprint dt-v) "1322:361984386:13797402261830123897") dt-v))
+      (let ((dt-v (list (yaml/yaml-to-json doc) (yaml/yaml-from-json (map "a" (vec 1 "x" 'json-null t)))
+          (yaml/yaml-from-json-str "{\"a\":18446744073709551616}")
+          (yaml/yaml-from-json-str "[1e400]") (yaml/yaml-to-json-str (yaml/YFloat (bits->f64 9218868437227405312)))))) (w/holds "yaml json bridge" (equal (w/fingerprint dt-v) "367:3125114062:769792216222896870") dt-v)))))
+
+;; YAML block scalars and line endings in every chomping and folding shape.
+(def- yaml-text () -> str
+  (cat
+    (let ((dt-v (w/each (lambda ((s str)) -> any (match (yaml/yaml-parse s) ((res/Err e) e) ((res/Ok v) (list v (yaml/yaml-emit v)))))
+        (list "a: |\r\n  one\r\n  two\r\n\r\n" "a: |-\r\n  one\r\n  two\r\n\r\n" "a: |+\r\n  one\r\n\r\n\r\n"
+          "a: >\r\n  one\r\n  two\r\n\r\n  three\r\n" "a: >-\n  one\n\n  two\n" "a: |2\n    x\n"
+          "a: |1\n  x\n" "a: |-\n\n  x\n" "a: 'one\n  two'\n" "a: \"one\n  two\"\n"
+          "- |\n  x\n- >\n  y\n" "a: |\n  x\nb: 2\n" (cat (bom) "---\r\na: 1\r\n")
+          (cat "a: " (w/utf8 (list 233 128512)) "\n") (cat (w/utf8 (list 233)) ": 1\n")
+          "a: 1\rbravo: 2\r" "a:\r\n- 1\r\n- 2\r\n")))) (w/holds "yaml block scalars" (equal (w/fingerprint dt-v) "1775:3669577736:14406579717071539957") dt-v))
+    (let ((dt-v (w/each (lambda ((s str)) -> any (yaml/yaml-parse s))
+        (list (cat "a: " (w/raw (list 255)) "\n") (cat "a: '" (w/raw (list 195)) "'\n")
+          (cat "# " (w/raw (list 255)) "\na: 1\n") (cat (w/raw (list 255)) ": 1\n")
+          (cat "a: |\n  " (w/raw (list 237 160 128)) "\n")
+          (cat "a: 1\n" (bom) "b: 2\n") (cat "a: \"" (bom) "\"\n")
+          (cat "a:" (bytes-byte 11) "1\n") (cat "a: " (bytes-byte 0) "\n")
+          "a: \"\\uD800\"\n" "a: \"\\U00110000\"\n" "a: &x [*x]\n" "a: *x\nb: &x 1\n")))) (w/holds "yaml bad bytes" (equal (w/fingerprint dt-v) "924:1238181287:14791478127446620054") dt-v))))
+
+;; True when a result failed with this exact error.
+(def- (err-is a) ((r (res/Result a str)) (e str)) -> bool (match r ((res/Err x) (equal x e)) ((res/Ok _) nil)))
+
+;; The YAML limit document: depth 4, nine nodes, eleven expanded, two anchors, 63 bytes.
+(def- yaml-limit-doc () -> str "a:\n  b:\n    c: [1, 2, 3]\n  d: &x 'C:\\work'\ne: *x\nf: &y 1\ng: *y\n")
+
+;; Known answers for every limit at its exact edge, and for the accessors and round trips.
+(def- config-known () -> str
+  (let* ((d (yaml/yaml-default-opts)) (e (yaml/yaml-default-emit-opts)) (doc (yaml-limit-doc))
+         (y (w/must (yaml/yaml-parse "s: x\nn: 42\nf: 1.5\nb: true\nz: null\nxs: [1, 'a']\nm: {k: v}\n")))
+         (t2 (w/must (toml/toml-parse "s = 'x'\nn = 42\nf = 1.5\nb = true\nxs = [1]\n[tb]\nk = 1\n"))))
+    (cat
+      (w/holds "toml limits exact at the edge"
+        (let ((v (w/must (toml/toml-parse "a = 'C:\\work\\name'\nb = [1, 2, 3]\n"))))
+          (and (not (ok-p (toml/toml-parse-opts (cat "x = " (toml-nested 6) "\n") (toml/make-tomlopts 5 1000 100000))))
+               (ok-p (toml/toml-parse-opts (cat "x = " (toml-nested 6) "\n") (toml/make-tomlopts 6 1000 100000)))
+               (not (ok-p (toml/toml-parse-opts "a=1\nb=[1,2,3]\n[c]\nd=4\n" (toml/make-tomlopts 64 6 100000))))
+               (ok-p (toml/toml-parse-opts "a=1\nb=[1,2,3]\n[c]\nd=4\n" (toml/make-tomlopts 64 7 100000)))
+               (err-is (toml/toml-parse-opts "a = 'C:\\work'\n" (toml/make-tomlopts 64 100 13)) "toml: input exceeds max-bytes limit")
+               (ok-p (toml/toml-parse-opts "a = 'C:\\work'\n" (toml/make-tomlopts 64 100 14)))
+               (err-is (toml/toml-format-opts v 34) "toml: formatted output exceeds size limit")
+               (equal (toml/toml-format-opts v 35) (res/Ok "a = \"C:\\\\work\\\\name\"\nb = [1, 2, 3]\n"))))
+        (list 6 7 14 35))
+      (w/holds "yaml limits exact at the edge"
+        (and (err-is (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-depth d 3)) "yaml: maximum nesting depth exceeded")
+             (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-depth d 4)))
+             (err-is (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-nodes d 8)) "yaml: maximum node count exceeded")
+             (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-nodes d 9)))
+             (not (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-expanded-nodes d 10))))
+             (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-expanded-nodes d 11)))
+             (err-is (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-anchors d 1)) "yaml: anchor limit exceeded")
+             (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-anchors d 2)))
+             (err-is (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-bytes d 62)) "yaml: input exceeds max-bytes")
+             (ok-p (yaml/yaml-parse-opts doc (yaml/yamlopts-with-max-bytes d 63)))
+             (err-is (yaml/yaml-emit-opts (w/must (yaml/yaml-parse doc)) (yaml/yamlemitopts-with-max-bytes e 78))
+                     "yaml: emitted output exceeds max-bytes")
+             (fx= (len (w/must (yaml/yaml-emit-opts (w/must (yaml/yaml-parse doc)) (yaml/yamlemitopts-with-max-bytes e 79)))) 79)
+             (ok-p (yaml/yaml-parse (yaml-nested 64))) (not (ok-p (yaml/yaml-parse (yaml-nested 65))))
+             (ok-p (yaml/yaml-parse-opts (yaml-nested 128) (yaml/yamlopts-with-max-depth d 128)))
+             (not (ok-p (yaml/yaml-parse-opts (yaml-nested 129) (yaml/yamlopts-with-max-depth d 128))))
+             (not (ok-p (yaml/yaml-parse-all-opts "---\na: 1\n---\nb: 2\n---\nc: 3\n" (yaml/yamlopts-with-max-nodes d 5))))
+             (ok-p (yaml/yaml-parse-all-opts "---\na: 1\n---\nb: 2\n---\nc: 3\n" (yaml/yamlopts-with-max-nodes d 6))))
+        (list 4 9 11 2 63 79 128))
+      (w/check "yaml getters known"
+        (list (yaml/yaml-get-str y "s") (yaml/yaml-get-int y "n") (yaml/yaml-get-float y "f")
+          (yaml/yaml-get-bool y "b") (yaml/yaml-get-seq y "xs") (yaml/yaml-get-map y "m")
+          (yaml/yaml-get-path y (list "m" "k")) (yaml/yaml-get-str y "n") (yaml/yaml-get-int y "f")
+          (yaml/yaml-get-bool y "z") (yaml/yaml-get-path y (list "xs" "0")) (yaml/yaml-get (yaml/YInt 3) "a"))
+        (list (res/Some "x") (res/Some 42) (res/Some 1.5) (res/Some t)
+          (res/Some (list (yaml/YInt 1) (yaml/YStr "a"))) (res/Some (list (cons "k" (yaml/YStr "v"))))
+          (res/Some (yaml/YStr "v")) (res/None) (res/None) (res/None) (res/None) (res/None)))
+      (w/check "yaml built values known"
+        (list (yaml/yaml-emit (yaml/YNull)) (yaml/yaml-emit (yaml/YSeq nil))
+          (yaml/yaml-emit (yaml/YMap (list (cons "a" (yaml/YStr (w/raw (list 255 97)))))))
+          (yaml/yaml-emit (yaml/YMap (list (cons "a" (yaml/YInt 1)) (cons "a" (yaml/YInt 2)))))
+          (yaml/yaml-emit (yaml/YSeq (list (yaml/YStr "true") (yaml/YStr "C:\\work"))))
+          (yaml/yaml-to-json-str y) (yaml/yaml-from-json-str "{\"a\":18446744073709551616}")
+          (yaml/ynull-p (yaml/YNull)) (yaml/ystr-val (yaml/YStr "x")) (yaml/yint-val (yaml/YInt 7)))
+        (list (res/Ok "null\n") (res/Ok "[]\n") (res/Err "yaml: cannot emit invalid UTF-8 string")
+          (res/Err "yaml: duplicate mapping key on emit: a") (res/Ok "- \"true\"\n- C:\\work\n")
+          (res/Ok "{\"s\":\"x\",\"n\":42,\"f\":1.5,\"b\":true,\"z\":null,\"xs\":[1,\"a\"],\"m\":{\"k\":\"v\"}}")
+          (res/Err "yaml: JSON integer exceeds 61-bit i64 range") t "x" 7))
+      (w/check "toml getters and built values known"
+        (list (toml/toml-get-str t2 "s") (toml/tomlint-val (match (toml/toml-get-int t2 "n") ((res/Some v) v) ((res/None) (toml/make-tomlint -1))))
+          (toml/toml-get-float t2 "f") (toml/toml-get-bool t2 "b") (toml/toml-get-str t2 "n")
+          (toml/toml-get-array t2 "tb") (toml/toml-get-path t2 (list "tb" "gone"))
+          (toml/toml-format (toml/toml-empty-table))
+          (toml/toml-format (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "a" (toml/toml-int 2)))))
+          (toml/toml-equal? (toml/toml-float -0.0) (toml/toml-float 0.0))
+          (toml/toml-equal? (toml/toml-table (list (cons "a" (toml/toml-int 1)) (cons "b" (toml/toml-int 2))))
+                            (toml/toml-table (list (cons "b" (toml/toml-int 2)) (cons "a" (toml/toml-int 1)))))
+          (toml/toml-int-from-str "9223372036854775807") (toml/toml-int-from-str "99999999999999999999999"))
+        (list (res/Some "x") 42 (res/Some 1.5) (res/Some t) (res/None) (res/None) (res/None)
+          (res/Ok "") (res/Err "toml: duplicate key in table") nil t (res/Ok (toml/make-tomlint 9223372036854775807))
+          (res/Err "toml: integer out of 64-bit signed range")))
+      (w/holds "config documents known by their values"
+        (and (yaml/yaml-equal? (w/must (yaml/yaml-parse "a: |\n  one\n  two\n\n"))
+                               (yaml/YMap (list (cons "a" (yaml/YStr "one\ntwo\n")))))
+             (yaml/yaml-equal? (w/must (yaml/yaml-parse "a: |-\n  one\n  two\n\n"))
+                               (yaml/YMap (list (cons "a" (yaml/YStr "one\ntwo")))))
+             (yaml/yaml-equal? (w/must (yaml/yaml-parse "a: >\n  one\n  two\n\n  three\n"))
+                               (yaml/YMap (list (cons "a" (yaml/YStr "one two\nthree\n")))))
+             (yaml/yaml-equal? (w/must (yaml/yaml-parse "a: &x 1\nb: *x\n"))
+                               (yaml/YMap (list (cons "a" (yaml/YInt 1)) (cons "b" (yaml/YInt 1)))))
+             (err-is (yaml/yaml-parse "a: 1\na: 2\n") "yaml: duplicate mapping key: a")
+             (err-is (yaml/yaml-parse "a: *x\n") "yaml: undefined alias *x")
+             (err-is (toml/toml-parse "a=1\na=2\n") "toml: duplicate key")
+             (equal (toml/toml-get-str (w/must (toml/toml-parse "s = \"\"\"\r\none\r\n\r\ntwo\"\"\"\r\n")) "s")
+                    (res/Some "one\n\ntwo"))
+             (fx= (len (w/must (yaml/yaml-parse-all "---\na: 1\n---\nb: 2\n"))) 2))
+        9)
+      (w/holds "config bad bytes refused"
+        (and (w/all (lambda ((s str)) -> bool (err-is (yaml/yaml-parse s) "yaml: invalid UTF-8 byte sequence in input"))
+               (list (cat "a: " (w/raw (list 255)) "\n") (cat "# " (w/raw (list 255)) "\na: 1\n")
+                 (cat (w/raw (list 255)) ": 1\n") (cat "a: |\n  " (w/raw (list 237 160 128)) "\n")))
+             (w/all (lambda ((s str)) -> bool (err-is (toml/toml-parse s) "toml: invalid UTF-8 sequence"))
+               (list (cat "a = \"" (w/raw (list 255)) "\"\n") (cat "# " (w/raw (list 255)) "\na=1\n")
+                 (cat (w/raw (list 255)) " = 1\n"))))
+        7)
+      (w/check "config options known"
+        (list (yaml-opts-view d) (yaml-opts-view (yaml/yaml-opts -1 9999 99999999 0 99999 nil)) (yaml-emit-view e)
+          (list (toml/default-max-depth) (toml/default-max-keys) (toml/default-max-bytes) (toml/max-parse-depth)))
+        (list (list 16777216 64 100000 100000 1024 t t) (list 0 128 200000 0 4096 nil t)
+          (list 2 67108864 nil t) (list 64 100000 16777216 1024)))
+      (w/holds "generated config counts known"
+        (let ((tv (w/must (toml/toml-parse (toml-rows 0 300 nil))))
+              (yv (w/must (yaml/yaml-parse (cat "defaults: &defaults {retries: 3, on: true}\nworkers:\n" (yaml-rows 0 300 nil))))))
+          (and (fx= (match (toml/toml-get-array tv "worker") ((res/Some xs) (len xs)) ((res/None) -1)) 300)
+               (fx= (match (yaml/yaml-get-seq yv "workers") ((res/Some xs) (len xs)) ((res/None) -1)) 300)))
+        300))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (toml-limits) (toml-values) (toml-text) (yaml-limits) (yaml-values) (yaml-text) (generated-cases) (config-known))))

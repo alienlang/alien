@@ -1,0 +1,256 @@
+;;; The regex engines at the sizes where one hands over to another, for
+;;; win64_data_text_parity_test.aln. The Unicode suite prints pattern semantics, so this
+;;; file puts the same logical subject on both sides of each internal line instead: the
+;;; 256-byte switch from the Pike VM to the lazy DFAs, spans that outgrow the bounded
+;;; capture backtracker and fall back to the anchored Pike VM, match lengths that
+;;; outgrow the compact capture encodings, and generated records whose spans are known
+;;; by arithmetic before the engine runs. There is no general backtracking engine and
+;;; no ReDoS here; the backtracker that does exist only extracts captures on a span the
+;;; DFAs already found, and it is bounded.
+
+(import browser.js_regex :as js)
+(import regex :as re)
+(import result :as res)
+(import dt_show :as w)
+
+;; Compile a pattern that must be accepted.
+(def- rx ((p str)) -> re/Regex (w/must (re/regex-compile p)))
+
+;; One match as spans and captures, or nil.
+(def- m-of ((m (? re/RegexMatch))) -> any
+  (if (null m) nil
+    (list (re/regexmatch-start m) (re/regexmatch-end m) (re/regexmatch-groups m) (re/regex-groups m)
+      (len (re/regexmatch-text m)) (len (re/regexmatch-subject m)))))
+
+;; One long match as spans and capture lengths, where the text itself is one repeated byte.
+(def- m-span ((m (? re/RegexMatch))) -> any
+  (if (null m) nil (list (re/regexmatch-start m) (re/regexmatch-end m) (re/regexmatch-groups m))))
+
+;; Matches as spans and captures.
+(def- ms-of ((ms (list re/RegexMatch))) -> (list any)
+  (if (null ms) nil (cons (m-of (car ms)) (ms-of (cdr ms)))))
+
+;; Every search call for one pattern over one subject.
+(def- run ((p str) (x str)) -> any
+  (let ((r (rx p)))
+    (list (len x) (re/regex-match-p r x) (re/regex-full-match-p r x) (m-of (re/regex-find r x))
+      (ms-of (re/regex-find-all r x)) (re/regex-replace-all r x "<$0|$1|$2>")
+      (re/regex-split r x) (re/regex-split-n r x 3))))
+
+;; The same subject padded to each named length, so only the engine changes.
+(def- padded ((core str) (n i64)) -> str
+  (let ((pad (fx- n (len core))))
+    (if (fx<= pad 0) core (cat (w/rep "." pad) core))))
+
+;; Plan families across the DFA line: exact literals, literal alternation, class runs,
+;; fixed captures, one-pass captures and ambiguous captures.
+(def- boundary-cases () -> str
+  (let ((cores (list (cons "needle" "xxneedlexxneedle")
+                     (cons "cat|dog|bird" "a dog and a cat, no bird")
+                     (cons "\\d+" "a12b345c6")
+                     (cons "(\\d{4})-(\\d{2})-(\\d{2})" "on 2024-02-29 and 1979-05-27")
+                     (cons "(a+)(b+)" "zzaaaabbzzab")
+                     (cons "(a|aa)+b" "zzaaaaabzz")
+                     (cons "(\\w+)=(\\d+)" "id=42 name=7 x=123456")
+                     (cons "status=(WARN|ERR|INFO)" "status=WARN status=INFO status=ERR")
+                     (cons "(?m)^line \\d+$" "line 1\r\nline 22\nxline 3\n")
+                     (cons "[^,]+," "a,bb,ccc,"))))
+    (cat
+      (let ((dt-v (w/each (lambda ((n i64)) -> any
+                  (w/each (lambda ((c (pair str str))) -> any (run (car c) (padded (cdr c) n))) cores))
+          (list 0 254 255 256 257 300)))) (w/holds "regex dfa line" (equal (w/fingerprint dt-v) "49239:802794487:17651267692263418616") dt-v))
+      (w/check "regex span moves with padding"
+        (m-of (re/regex-find (rx "(\\d{4})-(\\d{2})") (padded "x2024-02" 256)))
+        (list 249 256 (i64-vec-from-list (list 249 253 254 256)) (list "2024" "02") 7 256)))))
+
+;; Capture encodings: unset groups and match lengths around 63 and 255, with more groups than fit.
+(def- capture-cases () -> str
+  (cat
+    (let ((dt-v (w/each (lambda ((n i64)) -> any
+                (let ((x (cat (w/rep "a" n) "b" (w/rep "c" 5))))
+                  (list (m-of (re/regex-find (rx "(a+)b") x))
+                    (m-of (re/regex-find (rx "(a+)(b)(c+)") x))
+                    (m-of (re/regex-find (rx "(a+)(x)?b") x))
+                    (m-of (re/regex-find (rx "(a)(a+)(b)(c)(c+)") x))
+                    (m-of (re/regex-find (rx "a+b") x)))))
+        (list 1 30 61 62 63 64 65 100 200 253 254 255 256 300 1000)))) (w/holds "regex capture widths" (equal (w/fingerprint dt-v) "15224:3784949213:2581764319294458024") dt-v))
+    (let ((dt-v (let ((p (w/rep "(.)" 32)) (x (w/rep "abcdefgh" 40)))
+        (list (re/regex-group-count (rx p)) (m-of (re/regex-find (rx p) x))
+          (re/regex-compile (w/rep "(.)" 33))
+          (m-of (re/regex-find (rx "((a)(b))((c)(d))((e)(f))") (padded "abcdef" 300))))))) (w/holds "regex many groups" (equal (w/fingerprint dt-v) "511:2931161569:8706298090898005261") dt-v))
+    (let ((dt-v (let ((m (re/regex-find (rx "(a)(x)?(b)") "zab")))
+        (if (null m) nil
+          (list (re/regex-group m 0) (re/regex-group m 1) (re/regex-group m 2) (re/regex-group m 3)
+            (re/regex-group m 4) (re/regex-group m -1) (re/regex-group-start m 2) (re/regex-group-end m 2)
+            (re/regex-group-start m 99) (re/regexmatch-subject m)))))) (w/holds "regex group access" (equal (w/fingerprint dt-v) "41:178699017:4281860931218495193") dt-v))))
+
+;; Spans that outgrow the capture backtracker, and the classic blowups at those sizes.
+(def- span-cases () -> str
+  (cat
+    (w/holds "regex blowup stays linear"
+      (not (re/regex-match-p (rx "(a+)+b") (w/rep "a" 20000))) 20000)
+    (let ((dt-v (w/each (lambda ((n i64)) -> any
+                (let ((as (w/rep "a" n)))
+                  (list (m-span (re/regex-find (rx "(a|aa)+b") (cat as "b")))
+                    (m-span (re/regex-find (rx "(\\w+)=(\\d+)") (cat as "=" (w/rep "9" 40))))
+                    (m-span (re/regex-find (rx "(a+)(a+)") as))
+                    (m-span (re/regex-find (rx "(a*)*b") (cat as "b")))
+                    (re/regex-match-p (rx "[ab]*a[ab]{9}c") (cat (w/rep "ab" (fx/ n 2)) "c"))
+                    (m-span (re/regex-find (rx ".{100}b") (cat as "b"))))))
+        (list 255 256 1000 4000 8000 20000)))) (w/holds "regex long spans" (equal (w/fingerprint dt-v) "754:4025291122:11000972018882905054") dt-v))
+    (let ((dt-v (let ((x (cat (w/rep "x" 300) "id=42" (w/rep "y" 300) "id=43")))
+        (w/each (lambda ((n i64)) -> any (m-span (re/regex-find-at (rx "id=(\\d+)") x n)))
+          (list -1 0 299 300 301 303 305 600 605 610 611 9999))))) (w/holds "regex find at offsets" (equal (w/fingerprint dt-v) "255:870543548:15819268913588600561") dt-v))))
+
+;; Replacement templates in every spelling, over plans that write them differently.
+(def- template-cases () -> str
+  (let* ((templates (list "X" "$0" "$$" "$1-$2" "${1}-${2}" "${10}" "$10" "$9" "${}" "${x}" "${1" "$" "$x"
+                          "a$" "$$1" "$01" "${01}" "<$2|$1|$0>" "$1$1$1" (cat (w/rep "long-" 40) "$1")))
+         (dt-v (w/each (lambda ((c (pair str str))) -> any
+               (w/each (lambda ((tpl str)) -> any
+                         (list (re/regex-replace (rx (car c)) (cdr c) tpl)
+                           (re/regex-replace-all (rx (car c)) (cdr c) tpl)))
+                 templates))
+       (list (cons "(\\w+)=(\\d+)" "id=42 x=7")
+             (cons "needle" (padded "xxneedlexxneedle" 300))
+             (cons "(\\d{4})-(\\d{2})" "2024-02 1979-05")
+             (cons "a*" "baab")
+             (cons "(a)(x)?(b)" "ab axb")))))
+    (w/holds "regex templates" (equal (w/fingerprint dt-v) "19673:1262016584:9203645239872770842") dt-v)))
+
+;; n records from i, so every span is known before the engine runs.
+(def- records ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (records (fx+ i 1) n
+      (cons (cat "2024-02-29T01:02:03Z " (if (fx= (fxmod i 3) 0) "WARN" "INFO")
+              " worker=" (str (fx+ 1000 i)) " path=C:\\work\\" (str (fx+ 100 i)) " ms=" (str (fx+ 10 (fxmod i 90))) "\r\n") acc))))
+
+;; Generated records whole, under the patterns a log reader would use.
+(def- record-cases () -> str
+  (let ((x (records 0 200 nil)))
+    (cat
+      (w/check "regex record count" (len (re/regex-find-all (rx "worker=\\d+") x)) 200)
+      (w/check "regex first record span"
+        (let ((m (re/regex-find (rx "worker=(\\d+)") x)))
+          (if (null m) nil (list (re/regexmatch-start m) (re/regex-group m 1))))
+        (list 26 "1000"))
+      (let ((dt-v (list (len x)
+          (ms-of (re/regex-find-all (rx "(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})Z (WARN|INFO)") x))
+          (re/regex-replace-all (rx "worker=(\\d+)") x "w[$1]")
+          (re/regex-replace-all (rx "(?m)^(\\S+) (WARN|INFO)") x "$2 $1")
+          (len (re/regex-split (rx "\r\n") x))
+          (re/regex-split-n (rx "\r\n|\r|\n") x 4)
+          (ms-of (re/regex-find-all (rx "path=\\S+") (sub x 0 600)))))) (w/holds "regex records" (equal (w/fingerprint dt-v) "68766:3636363843:12537359166521938460") dt-v)))))
+
+;; Bytes are bytes in the main engine, while the browser engine reads code points.
+(def- unicode-cases () -> str
+  (let* ((e (w/utf8 (list 233))) (face (w/utf8 (list 128512)))
+         (x (cat (w/raw (list 239 187 191)) "caf" e " " face face " stra" (w/utf8 (list 223)) "e\r\ncaf" e "\n")))
+    (cat
+      (let ((dt-v (list x
+          (run (cat "caf" e) x) (run "." x) (run "(?s)." (padded x 300))
+          (run (re/regex-escape (cat face "\r\n")) x)
+          (m-of (re/regex-find-at (rx ".") x 4)) (m-of (re/regex-find-at (rx ".") x 5))
+          (ms-of (re/regex-find-all (rx "[\\x80-\\xbf]") x))
+          (re/regex-replace-all (rx "\r\n|\r|\n") x "|")))) (w/holds "regex unicode bytes" (equal (w/fingerprint dt-v) "11829:349127249:10012938397482975079") dt-v))
+      (let ((dt-v (w/each (lambda ((c (vec str))) -> any
+                  (match (js/rx-compile (at c 0) (at c 1))
+                    ((res/Err e2) e2)
+                    ((res/Ok p) (list (js/rx-test p (at c 2)) (js/rx-match-all p (at c 2))
+                                      (js/rx-replace p (at c 2) "<$0>")
+                                      (match (js/rx-exec-from p (at c 2) 3 100000)
+                                        ((res/Ok m) (list (js/rxmatch-ok m) (js/rxmatch-start m) (js/rxmatch-end m)
+                                                          (js/rxmatch-groups m) (js/rxmatch-steps m)))
+                                        ((res/Err e2) e2))))))
+          (list (vec "." "g" x) (vec (cat "caf" e) "g" x) (vec "(.)(.)" "g" (cat face e "ab"))
+            (vec "^caf" "gm" x) (vec "\\s+" "g" (cat "a" (w/utf8 (list 160 8232 65279)) "b"))
+            (vec "[a-z]+" "gi" (cat "AbC" e "dEf")) (vec "(a+)+b" "" (w/rep "a" 2000))
+            (vec "." "g" (w/rep x 40)))))) (w/holds "js regex code points" (equal (w/fingerprint dt-v) "16583:901923409:14994813372950739274") dt-v)))))
+
+;; Empty matches and splits, where the rules are easiest to get wrong at a boundary.
+(def- empty-cases () -> str
+  (let ((dt-v (w/each (lambda ((n i64)) -> any
+              (let ((x (w/rep "b" n)))
+                (list (len (re/regex-find-all (rx "a*") x)) (re/regex-replace-all (rx "a*") x "-")
+                  (re/regex-split (rx "a*") x) (ms-of (re/regex-find-all (rx "x|") (sub x 0 (if (fx> n 10) 10 n)))))))
+      (list 0 1 3 255 256 300)))) (w/holds "regex empty matches" (equal (w/fingerprint dt-v) "5800:3545729363:15366847287385086377") dt-v)))
+
+;; Spans follow from the padding and the repetition counts, so each engine switch is judged
+;; against arithmetic: the Pike VM under 256 bytes, the DFAs at and over it, and the anchored
+;; Pike VM again when a capture span outgrows the backtracker's cells and frames.
+(def- regex-known () -> str
+  (cat
+    (w/holds "regex dfa line spans by arithmetic"
+      (w/all (lambda ((n i64)) -> bool
+               (and (equal (m-span (re/regex-find (rx "(\\d{4})-(\\d{2})") (padded "x2024-02" n)))
+                           (list (fx- n 7) n (i64-vec-from-list (list (fx- n 7) (fx- n 3) (fx- n 2) n))))
+                    (fx= (len (re/regex-find-all (rx "cat|dog|bird") (padded "a dog and a cat, no bird" n))) 3)
+                    (equal (m-span (re/regex-find (rx "(a+)(b+)") (padded "zzaaaabbzzab" n)))
+                           (let ((p (fx- n 12))) (list (fx+ p 2) (fx+ p 8) (i64-vec-from-list (list (fx+ p 2) (fx+ p 6) (fx+ p 6) (fx+ p 8))))))))
+        (list 254 255 256 257 300 1000))
+      6)
+    (w/holds "regex capture widths by arithmetic"
+      (w/all (lambda ((n i64)) -> bool
+               (let ((x (cat (w/rep "a" n) "b" (w/rep "c" 5))))
+                 (and (equal (m-span (re/regex-find (rx "(a+)(b)(c+)") x))
+                             (list 0 (fx+ n 6) (i64-vec-from-list (list 0 n n (fx+ n 1) (fx+ n 1) (fx+ n 6)))))
+                      (equal (m-span (re/regex-find (rx "(a+)(x)?b") x))
+                             (list 0 (fx+ n 1) (i64-vec-from-list (list 0 n -1 -1))))
+                      (equal (m-span (re/regex-find (rx "a+b") x)) (list 0 (fx+ n 1) (i64-vec-from-list nil))))))
+        (list 1 61 62 63 64 65 253 254 255 256 300 1000))
+      12)
+    (w/check "regex groups known"
+      (list (re/regex-group-count (rx (w/rep "(.)" 32))) (re/regex-compile (w/rep "(.)" 33))
+        (let ((m (re/regex-find (rx "(a)(x)?(b)") "zab")))
+          (if (null m) nil (list (re/regex-group m 0) (re/regex-group m 1) (re/regex-group m 2)
+                               (re/regex-group m 3) (re/regex-group m 4) (re/regex-group-start m 2)))))
+      (list 32 (res/Err "regex: more than 32 capture groups at offset 96") (list "ab" "a" nil "b" nil -1)))
+    (w/holds "regex fallback spans by arithmetic"
+      (w/all (lambda ((n i64)) -> bool
+               (let ((as (w/rep "a" n)))
+                 (and (equal (m-span (re/regex-find (rx "(a|aa)+b") (cat as "b")))
+                             (list 0 (fx+ n 1) (i64-vec-from-list (list (fx- n 1) n))))
+                      (equal (m-span (re/regex-find (rx "(\\w+)=(\\d+)") (cat as "=" (w/rep "9" 40))))
+                             (list 0 (fx+ n 41) (i64-vec-from-list (list 0 n (fx+ n 1) (fx+ n 41)))))
+                      (equal (m-span (re/regex-find (rx "(a+)(a+)") as))
+                             (list 0 n (i64-vec-from-list (list 0 (fx- n 1) (fx- n 1) n))))
+                      (equal (m-span (re/regex-find (rx "(a*)*b") (cat as "b")))
+                             (list 0 (fx+ n 1) (i64-vec-from-list (list n n))))
+                      (equal (m-span (re/regex-find (rx ".{100}b") (cat as "b")))
+                             (list (fx- n 100) (fx+ n 1) (i64-vec-from-list nil))))))
+        (list 255 256 1000 4000 8000 20000))
+      6)
+    (w/check "regex offsets templates and splits known"
+      (let ((x (cat (w/rep "x" 300) "id=42" (w/rep "y" 300) "id=43")))
+        (list (m-span (re/regex-find-at (rx "id=(\\d+)") x 300)) (m-span (re/regex-find-at (rx "id=(\\d+)") x 301))
+          (m-span (re/regex-find-at (rx "id=(\\d+)") x 610)) (m-span (re/regex-find-at (rx "id=(\\d+)") x -1))
+          (re/regex-replace (rx "(\\w+)=(\\d+)") "id=42 x=7" "$2/$1/$$/$9/${1}0")
+          (re/regex-replace-all (rx "(a)(x)?(b)") "ab axb" "<$0|$1|$2|$3>")
+          (re/regex-split (rx "\r\n|\r|\n") "a\r\nb\rc\nd") (re/regex-split-n (rx ",") "a,b,c,d" 2)
+          (re/regex-escape "a.b*c") (len (re/regex-find-all (rx "a*") (w/rep "b" 300)))
+          (re/regex-replace-all (rx "a*") "bbb" "-") (re/regex-split (rx "a*") "bbb")))
+      (list (list 300 305 (i64-vec-from-list (list 303 305))) (list 605 610 (i64-vec-from-list (list 608 610)))
+        nil nil "42/id/$//id0 x=7" "<ab|a||b> <axb|a|x|b>" (list "a" "b" "c" "d") (list "a" "b" "c,d")
+        "a\\.b\\*c" 301 "-b-b-b-" (list "" "b" "b" "b" "")))
+    (w/check "regex invalid utf8 bytes known"
+      (list (m-span (re/regex-find (rx ".") (w/raw (list 255 195))))
+        (m-span (re/regex-find (rx (w/raw (list 255))) (cat "a" (w/raw (list 255 195)) "b")))
+        (m-span (re/regex-find (rx ".") (padded (w/raw (list 255)) 300)))
+        (re/regex-replace-all (rx ".") (cat "a" (w/raw (list 255 195)) "b") "-")
+        (len (re/regex-find-all (rx "[\\x80-\\xff]") (cat "a" (w/raw (list 255 195 128)) "b")))
+        (re/regex-replace-all (rx (w/raw (list 255))) (cat "a" (w/raw (list 255)) "b" (w/raw (list 255))) "X")
+        (match (js/rx-compile "." "g") ((res/Ok p) (js/rx-test p (w/raw (list 255)))) ((res/Err e) e)))
+      (list (list 0 1 (i64-vec-from-list nil)) (list 1 2 (i64-vec-from-list nil))
+        (list 0 1 (i64-vec-from-list nil)) "----" 3 "aXbX"
+        (res/Err "RangeError: invalid UTF-8 in RegExp input")))
+    (w/holds "regex records known by construction"
+      (let ((x (records 0 200 nil)))
+        (and (fx= (len (re/regex-find-all (rx "(\\d{4})-(\\d{2})-(\\d{2})T") x)) 200)
+             (fx= (len (re/regex-find-all (rx "WARN") x)) 67) (fx= (len (re/regex-find-all (rx "INFO") x)) 133)
+             (fx= (len (re/regex-split (rx "\r\n") x)) 201)
+             (equal (re/regex-group (or (re/regex-find (rx "worker=(\\d+)") x) (error "no record")) 1) "1000")))
+      200)))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (boundary-cases) (capture-cases) (span-cases) (template-cases) (record-cases) (unicode-cases) (empty-cases) (regex-known))))
