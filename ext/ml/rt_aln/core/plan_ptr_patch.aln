@@ -1,0 +1,752 @@
+;;; ext/ml/rt_aln/core/plan_ptr_patch.aln -- Kernel plans that run over raw caller pointers, replayed as patched CUDA Graphs.
+;;;
+;;; A plan is a fixed list of kernel launches whose pointer parameters name positions, not addresses. plan-register!
+;;; compiles it into one block of foreign memory: launch records, parameter blobs and, for each position, the list of
+;;; blob words that hold its address. plan-run-ptrs! has the contract of alien_ml_dlpack_plan_run_ptrs in rt_dlpack.h. It
+;;; takes the addresses as RtDlPtrArg arrays and builds no string and no heap object unless it refuses the run:
+;;;   1. Both arrays are checked in full before anything changes. A refused run leaves the plan as it was.
+;;;   2. A position whose address moved rewrites its blob words and marks only the launches that read them.
+;;;   3. Marked nodes get one cuGraphExecKernelNodeSetParams_v2 each, then the graph is launched once.
+;;; If the driver refuses a node, the graph mixes old and new addresses. It is destroyed without being launched and a new
+;;; one is built from the blobs. A graph that the driver will not destroy is quarantined: never launched again, and retried
+;;; by plan-ctx-close!. If no graph can be built, the plan launches its kernels one by one from then on.
+;;;
+;;; Differences from the C runtime:
+;;;   - Graphs are built with cuGraphAddKernelNode_v2, one node after the other in plan order. Stream capture and the search
+;;;     for addresses in captured parameters (rt_cuda_cg_patch.h) are not needed, since the plan knows every node and word.
+;;;   - Buffers are always used in place, never staged. RT_DLPACK_RUN_CG_PATCH is accepted and changes nothing.
+;;;   - An output may not share a byte with another buffer. A kernel that updates a buffer in place names it as an output
+;;;     only. Intermediate results are outputs too. Inputs may overlap each other.
+;;;   - Empty buffers are refused, as are unknown flags and a static input that moved between two runs that call it static.
+;;;
+;;; A failed launch or update waits for the stream of that run before the graph is destroyed, as dlp_cg_replay does. If the
+;;; wait fails too, the context is poisoned: it takes no more plans or runs, and only plan-release! and plan-ctx-close!
+;;; still work.
+;;;
+;;; A PlanCtx belongs to the thread that opened it. Other threads see it as closed, except for the workers of par-run and
+;;; the like, where ffi-handle calls raise an error. It holds one of the 62 generation-tagged ffi-handle slots of its thread.
+;;; Closing frees the slot and all memory of the context, and a call through a closed context is refused even when the slot
+;;; has a new owner.
+;;;
+;;; The CUDA context must be current on the calling thread and the stream must not be capturing. Runs on different streams
+;;; are ordered only as far as the caller orders them. An address passed as PaBytes is not checked. A buffer is looked up in
+;;; the driver when its address changes, so memory freed and used again at the same address goes unnoticed.
+
+(module core.plan_ptr_patch
+  (export PlanBuf make-planbuf PlanArg PaIn PaOut PaBytes PlanOp make-planop PlanCtx planctx-p
+          PlanStats planstats-captures planstats-replays planstats-launches planstats-node-sets planstats-eager-runs
+          planstats-quarantined planstats-live planstats-disabled
+          plan-driver-symbols plan-ctx-open plan-ctx-open-with plan-ctx-close! plan-register! plan-release!
+          plan-run-ptrs! plan-stats plan-error plan-error-text)
+
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+
+  ;; Buffer at one position: RtDtype code and element count.
+  (struct PlanBuf (dtype i64) (numel int))
+
+  ;; Kernel parameter: the address of input or output pos plus off bytes, or literal bytes.
+  (data PlanArg (PaIn (pos i64) (off i64)) (PaOut (pos i64) (off i64)) (PaBytes (bytes str)))
+
+  ;; One launch: CUfunction, grid, block, dynamic shared memory in bytes and the parameters in order.
+  (struct PlanOp (func int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (args (list PlanArg)))
+
+  ;; Context: its ffi-handle token, the address of its header, which is valid only while the token is, and the driver entry
+  ;; points in the order of plan-driver-symbols.
+  (struct PlanCtx (tok i64) (hdr i64) (fns i64-vec))
+
+  ;; Counters of a plan. captures counts graphs built, replays the launches of a graph after its first, node-sets the
+  ;; SetParams calls and quarantined the graphs set aside. live tells whether a graph exists.
+  (struct PlanStats (captures i64) (replays i64) (launches i64) (node-sets i64) (eager-runs i64) (quarantined i64)
+                    (live bool) (disabled bool))
+
+  ;;; ---- Limits and layouts ----
+
+  ;; Limits of rt_plan.h and rt_cuda_cg_patch.h, and the largest buffer in bytes.
+  (def- max-io () -> i64 4096)
+  (def- max-ops () -> i64 16384)
+  (def- max-params () -> i64 1024)
+  (def- max-param-bytes () -> i64 32768)
+  (def- max-buf-bytes () -> i64 68719476736)
+  ;; Limits of this module: end of the address range, bytes of one compiled plan, plans per context, and quarantined graphs
+  ;; after which no new graph is built.
+  (def- addr-end () -> i64 1152921504606846975)
+  (def- max-block () -> i64 268435456)
+  (def- max-plans () -> i64 1024)
+  (def- max-quarantine () -> i64 64)
+  ;; Largest device ordinal and end of the range of a driver handle.
+  (def- max-dev () -> i64 2147483647)
+  (def- word-end () -> int 18446744073709551616)
+
+  ;; Context header, 128 bytes of words, followed by the plan slots. cell is scratch for four driver results.
+  (def- h-dev () -> i64 0)
+  (def- h-reason () -> i64 8)
+  (def- h-index () -> i64 16)
+  (def- h-poisoned () -> i64 24)
+  (def- h-qhead () -> i64 32)
+  (def- h-qn () -> i64 40)
+  (def- h-cell () -> i64 64)
+  (def- h-slots () -> i64 128)
+  (def- ctx-bytes () -> i64 16512)
+
+  ;; Plan header. nodes, dirty and order are addresses of the tables behind the positions, graph is a graph record or 0.
+  (def- p-size () -> i64 0)
+  (def- p-nin () -> i64 8)
+  (def- p-npos () -> i64 16)
+  (def- p-nops () -> i64 24)
+  (def- p-nodes () -> i64 32)
+  (def- p-dirty () -> i64 40)
+  (def- p-ndirty () -> i64 48)
+  (def- p-order () -> i64 56)
+  (def- p-sites () -> i64 64)
+  (def- p-graph () -> i64 72)
+  (def- p-disabled () -> i64 80)
+  (def- p-captures () -> i64 88)
+  (def- p-replays () -> i64 96)
+  (def- p-launches () -> i64 104)
+  (def- p-sets () -> i64 112)
+  (def- p-eager () -> i64 120)
+  (def- p-quar () -> i64 128)
+  (def- p-pos () -> i64 144)
+
+  ;; Position record, 48 bytes: an RtDlPtrArg (address, numel, dtype and flags) as last accepted, then its size in bytes,
+  ;; first site and number of sites.
+  (def- pos-bytes () -> i64 48)
+  (def- arg-bytes () -> i64 24)
+  (def- r-numel () -> i64 8)
+  (def- r-dtype () -> i64 16)
+  (def- r-flags () -> i64 20)
+  (def- r-nbytes () -> i64 24)
+  (def- r-first () -> i64 32)
+  (def- r-count () -> i64 40)
+
+  ;; Node record, 96 bytes: a CUDA_KERNEL_NODE_PARAMS_v2 (72 bytes), the CUgraphNode and whether the graph is behind the
+  ;; blob. The graph calls and the plain launch all read this one record.
+  (def- node-bytes () -> i64 96)
+  (def- n-argv () -> i64 40)
+  (def- n-handle () -> i64 72)
+  (def- n-dirty () -> i64 80)
+
+  ;; Site record, 24 bytes: address of a blob word, offset added to the buffer address and index of the launch.
+  (def- site-bytes () -> i64 24)
+  ;; Entry of the order table, 16 bytes: buffer address and position.
+  (def- ord-bytes () -> i64 16)
+  ;; Graph record, 24 bytes: next quarantined record, CUgraphExec and CUgraph.
+  (def- g-exec () -> i64 8)
+  (def- g-graph () -> i64 16)
+  (def- graph-bytes () -> i64 24)
+
+  ;; Reads a word that this module wrote.
+  (def- rd ((b i64) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+  ;; Writes a word.
+  (def- wr! ((b i64) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 b o v) 0))
+  ;; Adds one to a counter.
+  (def- bump! ((b i64) (o i64)) -> i64 !ffi (wr! b o (fx+ 1 (rd b o))))
+  ;; Zeroed foreign block.
+  (def- alloc ((n i64)) -> i64 !ffi (ffi-alloc-buf n))
+  ;; True when v fits the 64 bits of a driver handle. The FFI raises an error for any other integer.
+  (def- word-ok ((v int)) -> bool (and (>= v 0) (< v (word-end))))
+  ;; Address of position record i.
+  (def- pos-at ((p i64) (i i64)) -> i64 (fx+ (fx+ p (p-pos)) (fx* (pos-bytes) i)))
+  ;; Address of node record k.
+  (def- node-at ((p i64) (k i64)) -> i64 !ffi (fx+ (rd p (p-nodes)) (fx* (node-bytes) k)))
+
+  ;;; ---- Refusals ----
+
+  ;; Reasons with their RT_FFI_E_* status and text. The macros below turn a name into its row number, so 0 means none.
+  (def- reason-rows () -> (list (pair sym (pair i64 str)))
+    '((none 0 . "no error")
+      (closed -3 . "the plan context is closed or belongs to another thread")
+      (poisoned -10 . "an earlier stream synchronization failed")
+      (stale-plan -1 . "unknown or released plan id")
+      (run-flag -1 . "unknown run flag")
+      (bad-stream -1 . "stream handle is out of range")
+      (io-count -1 . "wrong number of inputs or outputs")
+      (null-table -1 . "NULL or negative address of the inputs or outputs array")
+      (arg-flag -1 . "unknown buffer flag")
+      (zero-size -1 . "empty buffer")
+      (shape -1 . "dtype or element count differs from the plan")
+      (too-large -1 . "buffer or plan exceeds a size limit")
+      (null-ptr -1 . "NULL buffer address")
+      (addr-range -1 . "buffer runs past the end of the address range")
+      (misaligned -1 . "buffer address is not aligned to its element size")
+      (static-moved -1 . "static input moved")
+      (alias -1 . "output shares memory with another buffer")
+      (not-resident -1 . "buffer is not inside a live allocation of this device")
+      (bad-op -1 . "malformed launch")
+      (param-layout -1 . "parameters do not match the kernel")
+      (plans-full -6 . "too many plans")
+      (driver -11 . "CUDA call failed")))
+
+  ;; Row number of a reason. Runs at compile time, where an unknown name stops the build.
+  (def- reason-ix (name rows i)
+    (cond ((null rows) (error "plan_ptr_patch: unknown reason" name))
+          ((eq (car (car rows)) name) i)
+          (t (reason-ix name (cdr rows) (fx+ i 1)))))
+  (defmacro reason (name) (reason-ix name (reason-rows) 0))
+  (defmacro refuse (x name index) `(refuse-at ,x ,(reason-ix name (reason-rows) 0) ,index))
+
+  ;; True until the context is closed. Every public call asks this before it reads the header.
+  (def- is-open ((x PlanCtx)) -> bool !ffi (fx= (ffi-handle-valid-p (planctx-tok x)) 1))
+
+  ;; Records reason row k with a position, launch or CUresult and returns its status. A closed context has no header to
+  ;; record anything in.
+  (def- refuse-at ((x PlanCtx) (k i64) (index i64)) -> i64 !ffi
+    (progn (if (fx= k (reason closed)) 0 (progn (wr! (planctx-hdr x) (h-reason) k) (ffi-write-i64 (planctx-hdr x) (h-index) index) 0))
+           (cadr (nth k (reason-rows)))))
+
+  ;; Row number of the last recorded reason.
+  (def- last-reason ((x PlanCtx)) -> i64 !ffi (if (is-open x) (rd (planctx-hdr x) (h-reason)) (reason closed)))
+  ;; Reason of the last refusal or failure and its index: a position (outputs follow the inputs), a launch for bad-op and
+  ;; param-layout, or a CUresult for driver and poisoned. -1 when none of these applies, so a new context has (none . -1).
+  ;; A successful run does not reset it. A closed context always has (closed . -1).
+  (def plan-error ((x PlanCtx)) -> (pair sym i64) !ffi
+    (cons (car (nth (last-reason x) (reason-rows))) (if (is-open x) (ffi-read-i64-fx (planctx-hdr x) (h-index)) -1)))
+  ;; The same as text.
+  (def plan-error-text ((x PlanCtx)) -> str !ffi
+    (let ((e (plan-error x)))
+      (cat (cddr (nth (last-reason x) (reason-rows))) (if (fx< (cdr e) 0) "" (cat " (" (str (cdr e)) ")")))))
+
+  ;;; ---- Driver ----
+
+  ;; Entry points. All are required: cuFuncGetParamInfo needs a CUDA 12.4 driver, the others are older.
+  (def plan-driver-symbols () -> (list str)
+    '("cuGraphCreate" "cuGraphAddKernelNode_v2" "cuGraphInstantiateWithFlags" "cuGraphLaunch" "cuGraphExecDestroy"
+      "cuGraphDestroy" "cuGraphExecKernelNodeSetParams_v2" "cuLaunchKernel" "cuStreamSynchronize" "cuFuncGetParamInfo"
+      "cuPointerGetAttribute"))
+  ;; Index of an entry point, resolved at compile time.
+  (def- symbol-ix (name rows i)
+    (cond ((null rows) (error "plan_ptr_patch: unknown symbol" name))
+          ((equal (car rows) name) i)
+          (t (symbol-ix name (cdr rows) (fx+ i 1)))))
+  ;; Calls an entry point and returns its CUresult.
+  (defmacro cu (x name sig &rest args)
+    `(call-c-fn (c-fn ,sig -> i32) (i64-vec-ref (planctx-fns ,x) ,(symbol-ix name (plan-driver-symbols) 0)) ,@args))
+
+  ;; Resolves names in order, or returns the first missing one.
+  (def- find-symbols ((lookup (fn (str) int !ffi)) (names (list str)) (acc (list int))) -> (or str i64-vec) !ffi
+    (if (null names)
+      (i64-vec-from-list (reverse acc))
+      (let ((p (lookup (car names)))) (if (= p 0) (car names) (find-symbols lookup (cdr names) (cons p acc))))))
+
+  ;; Opens a context for device ordinal dev from any name -> address function. Returns the name of the first missing symbol,
+  ;; "device ordinal is out of range" or "too many open contexts" when it cannot.
+  (def plan-ctx-open-with ((lookup (fn (str) int !ffi)) (dev int)) -> (or str PlanCtx) !ffi
+    (if (not (and (>= dev 0) (<= dev (max-dev))))
+      "device ordinal is out of range"
+      (let ((fns (find-symbols lookup (plan-driver-symbols) nil))) (if (stringp fns) fns (new-ctx fns dev)))))
+  ;; Allocates the header and takes a handle slot for it.
+  (def- new-ctx ((fns i64-vec) (dev int)) -> (or str PlanCtx) !ffi
+    (let* ((h (alloc (ctx-bytes))) (tok (ffi-handle-new h)))
+      (wr! h (h-dev) dev)
+      (ffi-write-i64 h (h-index) -1)
+      (if (fx> tok 0) (make-planctx tok h fns) (progn (ffi-free-buf h (ctx-bytes)) "too many open contexts"))))
+
+  ;; Opens a context on a libcuda handle from dlopen, or returns why not, as above or "library handle is out of range". The
+  ;; caller keeps the handle open as long as the context.
+  (def plan-ctx-open ((libcuda int) (dev int)) -> (or str PlanCtx) !ffi
+    (if (word-ok libcuda) (plan-ctx-open-with (lambda (name) (c-dlsym libcuda name)) dev) "library handle is out of range"))
+
+  ;;; ---- Plan ids ----
+
+  ;; A slot is (plan address or 0, generation). An id is generation * 1024 + slot and fits the int32 ids of the C runtime. A
+  ;; slot is given up when its generation is used up, so no id ever comes back.
+  (def- slot-at ((h i64) (s i64)) -> i64 (fx+ (fx+ h (h-slots)) (fx* 16 s)))
+  (def- max-gen () -> i64 2097151)
+
+  ;; First free slot from s on, or -1.
+  (def- free-slot ((h i64) (s i64)) -> i64 !ffi
+    (cond ((fx>= s (max-plans)) -1)
+          ((and (fx= (rd (slot-at h s) 0) 0) (fx< (rd (slot-at h s) 8) (max-gen))) s)
+          (t (free-slot h (fx+ s 1)))))
+
+  ;; Address of the plan with this id, or 0.
+  (def- plan-of ((h i64) (id int)) -> i64 !ffi
+    (if (or (not (fixnump id)) (fx< id (max-plans)))
+      0
+      (let ((s (slot-at h (fxand id 1023)))) (if (fx= (rd s 8) (fxshr id 10)) (rd s 0) 0))))
+
+  ;; Reason why the context takes no work, or 0.
+  (def- ctx-fault ((x PlanCtx)) -> i64 !ffi
+    (cond ((not (is-open x)) (reason closed)) ((fx= (rd (planctx-hdr x) (h-poisoned)) 1) (reason poisoned)) (t 0)))
+
+  ;;; ---- Registration checks ----
+
+  ;; Bytes per element of an RtDtype code, 0 for an unknown one.
+  (def- elem-size ((dt i64)) -> i64 (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else 0)))
+
+  ;; Reason to refuse a registered buffer, or 0.
+  (def- buf-fault ((b PlanBuf)) -> i64
+    (let ((n (planbuf-numel b)) (es (elem-size (planbuf-dtype b))))
+      (cond ((or (fx= es 0) (< n 0)) (reason shape))
+            ((= n 0) (reason zero-size))
+            ((> (* n es) (max-buf-bytes)) (reason too-large))
+            (t 0))))
+  ;; First bad buffer as (reason . position), or nil.
+  (def- first-bad-buf ((bs (list PlanBuf)) (i i64)) -> (? (pair i64 i64))
+    (if (null bs)
+      nil
+      (let ((k (buf-fault (car bs)))) (if (fx= k 0) (first-bad-buf (cdr bs) (fx+ i 1)) (cons k i)))))
+
+  ;; Size of a valid buffer in bytes.
+  (def- buf-bytes ((b PlanBuf)) -> i64 (fx* (elem-size (planbuf-dtype b)) (small (planbuf-numel b))))
+  ;; Narrows an integer already known to be small.
+  (def- small ((v int)) -> i64 (if (fixnump v) v 0))
+  (def- sizes-of ((bs (list PlanBuf)) (acc (list i64))) -> i64-vec
+    (if (null bs) (i64-vec-from-list (reverse acc)) (sizes-of (cdr bs) (cons (buf-bytes (car bs)) acc))))
+
+  ;; Bytes of a parameter as the kernel sees it, and as stored in the blob.
+  (def- arg-size ((a PlanArg)) -> i64 (match a ((PaBytes s) (len s)) (_ 8)))
+  (def- arg-room ((a PlanArg)) -> i64 (fxand (fx+ (arg-size a) 7) -8))
+  ;; Position of a pointer parameter, -1 for literal bytes, or -2 when it points outside its buffer.
+  (def- arg-pos ((a PlanArg) (nin i64) (sizes i64-vec)) -> i64
+    (match a
+      ((PaBytes s) (if (fx= (len s) 0) -2 -1))
+      ((PaIn i off) (if (and (fx>= i 0) (fx< i nin) (fx>= off 0) (fx< off (i64-vec-ref sizes i))) i -2))
+      ((PaOut j off)
+       (if (and (fx>= j 0) (fx< j (fx- (len sizes) nin)) (fx>= off 0) (fx< off (i64-vec-ref sizes (fx+ nin j)))) (fx+ nin j) -2))))
+
+  ;; True when there are at most max-params parameters, all valid and together at most max-param-bytes long.
+  (def- args-ok ((as (list PlanArg)) (nin i64) (sizes i64-vec) (n i64) (bytes i64)) -> bool
+    (cond ((or (fx> n (max-params)) (fx> bytes (max-param-bytes))) nil)
+          ((null as) t)
+          ((fx= (arg-pos (car as) nin sizes) -2) nil)
+          (t (args-ok (cdr as) nin sizes (fx+ n 1) (fx+ bytes (arg-size (car as)))))))
+  (def- dim-ok ((v i64)) -> bool (and (fx> v 0) (fx<= v 2147483647)))
+  (def- op-ok ((o PlanOp) (nin i64) (sizes i64-vec)) -> bool
+    (and (word-ok (planop-func o)) (not (= (planop-func o) 0)) (dim-ok (planop-gx o)) (dim-ok (planop-gy o)) (dim-ok (planop-gz o))
+         (dim-ok (planop-bx o)) (dim-ok (planop-by o)) (dim-ok (planop-bz o)) (dim-ok (fx+ 1 (planop-smem o))) (args-ok (planop-args o) nin sizes 0 0)))
+
+  ;; 0 when the driver reports exactly these parameter sizes, 1 when it reports others and its CUresult when it cannot tell.
+  ;; It answers INVALID_VALUE (1) past the last parameter.
+  (def- layout-fault ((x PlanCtx) (func int) (as (list PlanArg)) (i i64)) -> i64 !ffi
+    (let* ((cell (fx+ (planctx-hdr x) (h-cell)))
+           (rc (cu x "cuFuncGetParamInfo" (c-ptr u64 c-ptr c-ptr) func i cell (fx+ cell 8))))
+      (cond ((not (or (fx= rc 0) (fx= rc 1))) rc)
+            ((null as) (fx- 1 rc))
+            ((or (fx= rc 1) (not (= (ffi-read-u64 cell 8) (arg-size (car as))))) 1)
+            (t (layout-fault x func (cdr as) (fx+ i 1))))))
+
+  ;; Checks the launches from k on. Returns 0 or the status of the refusal.
+  (def- check-ops ((x PlanCtx) (ops (list PlanOp)) (nin i64) (sizes i64-vec) (k i64)) -> i64 !ffi
+    (cond ((null ops) 0)
+          ((not (op-ok (car ops) nin sizes)) (refuse x bad-op k))
+          (t (let ((f (layout-fault x (planop-func (car ops)) (planop-args (car ops)) 0)))
+               (cond ((fx= f 0) (check-ops x (cdr ops) nin sizes (fx+ k 1)))
+                     ((fx= f 1) (refuse x param-layout k))
+                     (t (refuse x driver f)))))))
+
+  ;;; ---- Compilation ----
+
+  ;; Sum of f over the parameters of all launches, on top of acc.
+  (def- sum-args ((f (fn (PlanArg) i64)) (as (list PlanArg)) (acc i64)) -> i64
+    (if (null as) acc (sum-args f (cdr as) (fx+ acc (f (car as))))))
+  (def- sum-ops ((f (fn (PlanArg) i64)) (ops (list PlanOp)) (acc i64)) -> i64
+    (if (null ops) acc (sum-ops f (cdr ops) (sum-args f (planop-args (car ops)) acc))))
+  ;; Sites of a parameter: one for a pointer, none for literal bytes.
+  (def- arg-sites ((a PlanArg)) -> i64 (match a ((PaBytes _) 0) (_ 1)))
+
+  ;; Writes the position records.
+  (def- fill-pos! ((p i64) (bs (list PlanBuf)) (i i64)) -> i64 !ffi
+    (if (null bs)
+      0
+      (let ((r (pos-at p i)) (b (car bs)))
+        (wr! r (r-numel) (planbuf-numel b))
+        (wr! r (r-dtype) (planbuf-dtype b))
+        (wr! r (r-nbytes) (buf-bytes b))
+        (fill-pos! p (cdr bs) (fx+ i 1)))))
+
+  ;; Counts the sites of each position.
+  (def- count-sites! ((p i64) (as (list PlanArg)) (nin i64) (sizes i64-vec)) -> i64 !ffi
+    (if (null as)
+      0
+      (let ((i (arg-pos (car as) nin sizes)))
+        (if (fx>= i 0) (bump! (pos-at p i) (r-count)) 0)
+        (count-sites! p (cdr as) nin sizes))))
+  (def- count-all-sites! ((p i64) (ops (list PlanOp)) (nin i64) (sizes i64-vec)) -> i64 !ffi
+    (if (null ops) 0 (progn (count-sites! p (planop-args (car ops)) nin sizes) (count-all-sites! p (cdr ops) nin sizes))))
+  ;; Turns the counts into first sites and clears them for fill-args!, which counts again.
+  (def- place-sites! ((p i64) (i i64) (n i64) (first i64)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (let* ((r (pos-at p i)) (c (rd r (r-count))))
+        (wr! r (r-first) first)
+        (wr! r (r-count) 0)
+        (place-sites! p (fx+ i 1) n (fx+ first c)))))
+
+  ;; Writes the parameters of launch k: argv entries at av, blob from bl on and a site per pointer. Returns the blob end.
+  (def- fill-args! ((p i64) (as (list PlanArg)) (k i64) (sizes i64-vec) (av i64) (bl i64)) -> i64 !ffi
+    (if (null as)
+      bl
+      (let* ((a (car as)) (nin (rd p (p-nin))) (i (arg-pos a nin sizes)))
+        (wr! av 0 bl)
+        (match a
+          ((PaBytes s) (ffi-write-bytes bl (len s) s))
+          ((PaIn _ off) (add-site! p i bl off k))
+          ((PaOut _ off) (add-site! p i bl off k)))
+        (fill-args! p (cdr as) k sizes (fx+ av 8) (fx+ bl (arg-room a))))))
+  (def- add-site! ((p i64) (i i64) (word i64) (off i64) (k i64)) -> i64 !ffi
+    (let* ((r (pos-at p i)) (s (site-at p (fx+ (rd r (r-first)) (rd r (r-count))))))
+      (wr! s 0 word)
+      (wr! s 8 off)
+      (wr! s 16 k)
+      (bump! r (r-count))))
+  (def- site-at ((p i64) (i i64)) -> i64 !ffi (fx+ (rd p (p-sites)) (fx* (site-bytes) i)))
+
+  ;; Writes the launch records from k on. A kernel without parameters gets a NULL kernelParams.
+  (def- fill-ops! ((p i64) (ops (list PlanOp)) (k i64) (sizes i64-vec) (av i64) (bl i64)) -> i64 !ffi
+    (if (null ops)
+      0
+      (let ((o (car ops)) (n (node-at p k)))
+        (wr! n 0 (planop-func o))
+        (ffi-write-i32 n 8 (planop-gx o))
+        (ffi-write-i32 n 12 (planop-gy o))
+        (ffi-write-i32 n 16 (planop-gz o))
+        (ffi-write-i32 n 20 (planop-bx o))
+        (ffi-write-i32 n 24 (planop-by o))
+        (ffi-write-i32 n 28 (planop-bz o))
+        (ffi-write-i32 n 32 (planop-smem o))
+        (wr! n (n-argv) (if (null (planop-args o)) 0 av))
+        (fill-ops! p (cdr ops) (fx+ k 1) sizes (fx+ av (fx* 8 (length (planop-args o)))) (fill-args! p (planop-args o) k sizes av bl)))))
+
+  ;; Lays a checked plan out in one block and returns its address, or 0 when it would exceed max-block.
+  (def- compile-plan ((bufs (list PlanBuf)) (nin i64) (sizes i64-vec) (ops (list PlanOp))) -> i64 !ffi
+    (let* ((n (len sizes)) (nops (length ops))
+           (nodes (fx+ (p-pos) (fx* (pos-bytes) n))) (dirty (fx+ nodes (fx* (node-bytes) nops)))
+           (order (fx+ dirty (fx* 8 nops))) (sites (fx+ order (fx* (ord-bytes) n)))
+           (argv (fx+ sites (fx* (site-bytes) (sum-ops arg-sites ops 0))))
+           (blob (fx+ argv (fx* 8 (sum-ops (lambda (_) 1) ops 0)))) (total (sum-ops arg-room ops blob)))
+      (if (fx> total (max-block))
+        0
+        (let ((p (alloc total)))
+          (wr! p (p-size) total)
+          (wr! p (p-nin) nin)
+          (wr! p (p-npos) n)
+          (wr! p (p-nops) nops)
+          (wr! p (p-nodes) (fx+ p nodes))
+          (wr! p (p-dirty) (fx+ p dirty))
+          (wr! p (p-order) (fx+ p order))
+          (wr! p (p-sites) (fx+ p sites))
+          (fill-pos! p bufs 0)
+          (count-all-sites! p ops nin sizes)
+          (place-sites! p 0 n 0)
+          (fill-ops! p ops 0 sizes (fx+ p argv) (fx+ p blob))
+          p))))
+
+  ;; Registers a plan over the given inputs and outputs. Returns its id, always positive, or a negative status.
+  (def plan-register! ((x PlanCtx) (ins (list PlanBuf)) (outs (list PlanBuf)) (ops (list PlanOp))) -> i64 !ffi
+    (let* ((h (planctx-hdr x)) (fault (ctx-fault x)) (nin (length ins)) (bufs (append ins outs)))
+      (cond
+        ((not (fx= fault 0)) (refuse-at x fault -1))
+        ((or (fx> nin (max-io)) (fx> (length outs) (max-io))) (refuse x io-count -1))
+        ((or (null ops) (fx> (length ops) (max-ops))) (refuse x bad-op -1))
+        (t
+         (let ((bad (first-bad-buf bufs 0)))
+           (if (not (null bad))
+             (refuse-at x (car bad) (cdr bad))
+             (let* ((sizes (sizes-of bufs nil)) (rc (check-ops x ops nin sizes 0)) (s (free-slot h 0)))
+               (cond ((not (fx= rc 0)) rc)
+                     ((fx< s 0) (refuse x plans-full -1))
+                     (t (install-plan! x s (compile-plan bufs nin sizes ops)))))))))))
+  ;; Puts plan p into slot s under a new generation and returns the id.
+  (def- install-plan! ((x PlanCtx) (s i64) (p i64)) -> i64 !ffi
+    (if (fx= p 0)
+      (refuse x too-large -1)
+      (let ((e (slot-at (planctx-hdr x) s)))
+        (wr! e 0 p)
+        (bump! e 8)
+        (fx+ s (fx* (max-plans) (rd e 8))))))
+
+  ;;; ---- Run checks ----
+
+  ;; RT_DLPACK_ARG_STATIC. Outputs have no flags.
+  (def- arg-static () -> i64 1)
+
+  ;; Reason to refuse the RtDlPtrArg at a for position record r, or 0. Touches only host memory.
+  (def- arg-fault ((a i64) (r i64) (known-flags i64)) -> i64 !ffi
+    (let* ((v (ffi-read-u64 a 0)) (n (ffi-read-u64 a (r-numel))) (dt (ffi-read-u32 a (r-dtype))) (fl (ffi-read-u32 a (r-flags))))
+      (cond ((not (fx= fl (fxand fl known-flags))) (reason arg-flag))
+            ((= n 0) (reason zero-size))
+            ((or (not (= n (rd r (r-numel)))) (not (fx= dt (ffi-read-u32 r (r-dtype))))) (reason shape))
+            ((= v 0) (reason null-ptr))
+            ((or (not (fixnump v)) (fx> v (fx- (addr-end) (rd r (r-nbytes))))) (reason addr-range))
+            ((not (fx= (fxand v (fx- (elem-size dt) 1)) 0)) (reason misaligned))
+            ((and (fx= fl (arg-static)) (fx= (ffi-read-u32 r (r-flags)) (arg-static)) (not (fx= v (rd r 0)))) (reason static-moved))
+            (t 0))))
+
+  ;; True when argument a repeats the address and flags last accepted for r.
+  (def- same-arg ((a i64) (r i64)) -> bool !ffi
+    (and (fx= (rd a 0) (rd r 0)) (fx= (ffi-read-u32 a (r-flags)) (ffi-read-u32 r (r-flags)))))
+
+  ;; Checks positions i .. e-1 against the arguments from a on. Returns how many changed, added to acc, or -1 after recording
+  ;; the first refusal.
+  (def- scan-args ((x PlanCtx) (p i64) (a i64) (i i64) (e i64) (known-flags i64) (acc i64)) -> i64 !ffi
+    (if (fx= i e)
+      acc
+      (let* ((r (pos-at p i)) (k (arg-fault a r known-flags)))
+        (if (fx= k 0)
+          (scan-args x p (fx+ a (arg-bytes)) (fx+ i 1) e known-flags (if (same-arg a r) acc (fx+ acc 1)))
+          (progn (refuse-at x k i) -1)))))
+
+  ;; Address of argument i of a run with the arrays at ti and to.
+  (def- arg-at ((ti i64) (to i64) (nin i64) (i i64)) -> i64
+    (if (fx< i nin) (fx+ ti (fx* (arg-bytes) i)) (fx+ to (fx* (arg-bytes) (fx- i nin)))))
+
+  ;; Writes the unsorted order table from entry i on.
+  (def- load-order! ((o i64) (ti i64) (to i64) (nin i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n)
+      0
+      (let ((e (fx+ o (fx* (ord-bytes) i))))
+        (wr! e 0 (rd (arg-at ti to nin i) 0))
+        (wr! e 8 i)
+        (load-order! o ti to nin (fx+ i 1) n))))
+  ;; Restores the max-heap below entry i of the first n entries.
+  (def- sift! ((o i64) (i i64) (n i64)) -> i64 !ffi
+    (let ((l (fx+ 1 (fx* 2 i))))
+      (if (fx>= l n)
+        0
+        (let* ((c (if (and (fx< (fx+ l 1) n) (before o l (fx+ l 1))) (fx+ l 1) l)))
+          (if (before o i c) (progn (swap! o i c) (sift! o c n)) 0)))))
+  (def- ord-key ((o i64) (i i64)) -> i64 !ffi (rd o (fx* (ord-bytes) i)))
+  (def- ord-pos ((o i64) (i i64)) -> i64 !ffi (rd o (fx+ 8 (fx* (ord-bytes) i))))
+  ;; Orders by address, then by position, so that a refusal always names the same buffer.
+  (def- before ((o i64) (i i64) (j i64)) -> bool !ffi
+    (let ((a (ord-key o i)) (b (ord-key o j))) (or (fx< a b) (and (fx= a b) (fx< (ord-pos o i) (ord-pos o j))))))
+  (def- swap! ((o i64) (i i64) (j i64)) -> i64 !ffi
+    (let* ((a (fx+ o (fx* (ord-bytes) i))) (b (fx+ o (fx* (ord-bytes) j))) (ak (rd a 0)) (ai (rd a 8)))
+      (wr! a 0 (rd b 0))
+      (wr! a 8 (rd b 8))
+      (wr! b 0 ak)
+      (wr! b 8 ai)))
+  ;; Heapsort by address, in place: heapify from entry i down, then move the maximum behind the shrinking heap.
+  (def- heapify! ((o i64) (i i64) (n i64)) -> i64 !ffi (if (fx< i 0) 0 (progn (sift! o i n) (heapify! o (fx- i 1) n))))
+  (def- unheap! ((o i64) (e i64)) -> i64 !ffi (if (fx<= e 0) 0 (progn (swap! o 0 e) (sift! o 0 e) (unheap! o (fx- e 1)))))
+
+  ;; Walks the buffers by address. all-end and out-end are the highest ends so far of any buffer and of an output. Returns
+  ;; the first position that shares a byte with an earlier one where either is an output, or -1.
+  (def- first-alias ((p i64) (o i64) (nin i64) (i i64) (n i64) (all-end i64) (out-end i64)) -> i64 !ffi
+    (if (fx= i n)
+      -1
+      (let* ((v (ord-key o i)) (k (ord-pos o i)) (out (fx>= k nin)) (e (fx+ v (rd (pos-at p k) (r-nbytes)))))
+        (if (fx< v (if out all-end out-end))
+          k
+          (first-alias p o nin (fx+ i 1) n (if (fx> e all-end) e all-end) (if (and out (fx> e out-end)) e out-end))))))
+  (def- alias-of ((p i64) (ti i64) (to i64)) -> i64 !ffi
+    (let ((o (rd p (p-order))) (nin (rd p (p-nin))) (n (rd p (p-npos))))
+      (load-order! o ti to nin 0 n)
+      (heapify! o (fx- (fx/ n 2) 1) n)
+      (unheap! o (fx- n 1))
+      (first-alias p o nin 0 n 0 0)))
+
+  ;; True when [v, v + nb) lies in one device allocation of this context's device. Reads CU_POINTER_ATTRIBUTE_MEMORY_TYPE (2,
+  ;; where 2 is device memory), DEVICE_ORDINAL (9), RANGE_START_ADDR (11) and RANGE_SIZE (12).
+  (def- resident ((x PlanCtx) (v i64) (nb i64)) -> bool !ffi
+    (let* ((h (planctx-hdr x)) (c (fx+ h (h-cell))))
+      (and (ptr-attr x c 2 v) (fx= (ffi-read-u32 c 0) 2)
+           (ptr-attr x c 9 v) (fx= (ffi-read-u32 c 0) (rd h (h-dev)))
+           (ptr-attr x c 11 v) (ptr-attr x (fx+ c 8) 12 v)
+           (<= (ffi-read-u64 c 0) v) (<= (+ v nb) (+ (ffi-read-u64 c 0) (ffi-read-u64 c 8))))))
+  (def- ptr-attr ((x PlanCtx) (out i64) (attr i64) (v i64)) -> bool !ffi
+    (fx= 0 (cu x "cuPointerGetAttribute" (c-ptr i32 u64) out attr v)))
+  ;; First position from i on whose new address is not resident, or -1. Addresses that did not move are not looked up.
+  (def- first-stray ((x PlanCtx) (p i64) (ti i64) (to i64) (i i64)) -> i64 !ffi
+    (if (fx= i (rd p (p-npos)))
+      -1
+      (let* ((r (pos-at p i)) (v (rd (arg-at ti to (rd p (p-nin)) i) 0)))
+        (if (or (fx= v (rd r 0)) (resident x v (rd r (r-nbytes)))) (first-stray x p ti to (fx+ i 1)) i))))
+
+  ;;; ---- Pointer updates ----
+
+  ;; Writes address v into sites s .. e-1 and marks their launches.
+  (def- retarget! ((p i64) (s i64) (e i64) (v i64)) -> i64 !ffi
+    (if (fx= s e)
+      0
+      (let ((w (site-at p s)))
+        (wr! (rd w 0) 0 (fx+ v (rd w 8)))
+        (mark! p (rd w 16))
+        (retarget! p (fx+ s 1) e v))))
+  ;; Puts launch k on the dirty stack unless it is there.
+  (def- mark! ((p i64) (k i64)) -> i64 !ffi
+    (let ((n (node-at p k)) (d (rd p (p-ndirty))))
+      (if (fx= (rd n (n-dirty)) 1)
+        0
+        (progn (wr! n (n-dirty) 1) (wr! (rd p (p-dirty)) (fx* 8 d) k) (wr! p (p-ndirty) (fx+ d 1))))))
+  ;; Launch on top of the dirty stack.
+  (def- top-dirty ((p i64)) -> i64 !ffi (rd (rd p (p-dirty)) (fx* 8 (fx- (rd p (p-ndirty)) 1))))
+  (def- pop-dirty! ((p i64)) -> i64 !ffi
+    (progn (wr! (node-at p (top-dirty p)) (n-dirty) 0) (wr! p (p-ndirty) (fx- (rd p (p-ndirty)) 1))))
+  (def- clear-dirty! ((p i64)) -> i64 !ffi (if (fx= (rd p (p-ndirty)) 0) 0 (progn (pop-dirty! p) (clear-dirty! p))))
+
+  ;; Accepts the checked arguments from position i on.
+  (def- accept! ((p i64) (ti i64) (to i64) (i i64)) -> i64 !ffi
+    (if (fx= i (rd p (p-npos)))
+      0
+      (let* ((r (pos-at p i)) (a (arg-at ti to (rd p (p-nin)) i)) (v (rd a 0)) (s (rd r (r-first))))
+        (ffi-write-i32 r (r-flags) (ffi-read-u32 a (r-flags)))
+        (if (fx= v (rd r 0)) 0 (progn (wr! r 0 v) (retarget! p s (fx+ s (rd r (r-count))) v)))
+        (accept! p ti to (fx+ i 1)))))
+
+  ;;; ---- Graphs ----
+
+  ;; Destroys what is left of graph record g and forgets each handle the driver took back. True when none is left.
+  (def- destroy-handles! ((x PlanCtx) (g i64)) -> bool !ffi
+    (let ((e (ffi-read-u64 g (g-exec))) (t0 (ffi-read-u64 g (g-graph))))
+      (if (and (not (= e 0)) (fx= (cu x "cuGraphExecDestroy" (c-ptr) e) 0)) (wr! g (g-exec) 0) 0)
+      (if (and (not (= t0 0)) (fx= (cu x "cuGraphDestroy" (c-ptr) t0) 0)) (wr! g (g-graph) 0) 0)
+      (and (= (ffi-read-u64 g (g-exec)) 0) (= (ffi-read-u64 g (g-graph)) 0))))
+
+  ;; Takes the graph away from plan p. A graph that is still running is released by the driver when it finishes. The record
+  ;; itself becomes the quarantine entry, so this path never allocates.
+  (def- drop-graph! ((x PlanCtx) (p i64)) -> i64 !ffi
+    (let ((g (rd p (p-graph))) (h (planctx-hdr x)))
+      (wr! p (p-graph) 0)
+      (cond ((fx= g 0) 0)
+            ((destroy-handles! x g) (progn (ffi-free-buf g (graph-bytes)) 0))
+            (t (wr! g 0 (rd h (h-qhead))) (wr! h (h-qhead) g) (bump! h (h-qn)) (bump! p (p-quar))))))
+
+  ;; Adds launches k .. nops-1 to the CUgraph, each after the one before. Returns the first nonzero CUresult, else 0.
+  (def- add-nodes! ((x PlanCtx) (p i64) (graph int) (k i64)) -> i64 !ffi
+    (if (fx= k (rd p (p-nops)))
+      0
+      (let* ((n (node-at p k)) (prev (if (fx= k 0) 0 (fx+ (node-at p (fx- k 1)) (n-handle))))
+             (rc (cu x "cuGraphAddKernelNode_v2" (c-ptr c-ptr c-ptr u64 c-ptr) (fx+ n (n-handle)) graph prev (if (fx= k 0) 0 1) n)))
+        (if (fx= rc 0) (add-nodes! x p graph (fx+ k 1)) rc))))
+
+  ;; Builds the graph from the blobs. The CUgraph is kept, because its node handles name the nodes in later patches. On a
+  ;; failure everything built so far is dropped and the plan gives up on graphs.
+  (def- build-graph! ((x PlanCtx) (p i64)) -> bool !ffi
+    (if (fx>= (rd (planctx-hdr x) (h-qn)) (max-quarantine))
+      (progn (wr! p (p-disabled) 1) nil)
+      (let ((g (alloc (graph-bytes))))
+        (wr! p (p-graph) g)
+        (if (and (fx= (cu x "cuGraphCreate" (c-ptr u32) (fx+ g (g-graph)) 0) 0)
+                 (fx= (add-nodes! x p (ffi-read-u64 g (g-graph)) 0) 0)
+                 (fx= (cu x "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) (fx+ g (g-exec)) (ffi-read-u64 g (g-graph)) 0) 0))
+          (progn (clear-dirty! p) (bump! p (p-captures)) t)
+          (progn (drop-graph! x p) (wr! p (p-disabled) 1) nil)))))
+
+  ;; Sends every marked launch to the graph. False at the first refusal, which leaves the graph with mixed addresses.
+  (def- patch-graph! ((x PlanCtx) (p i64)) -> bool !ffi
+    (if (fx= (rd p (p-ndirty)) 0)
+      t
+      (let ((n (node-at p (top-dirty p))))
+        (bump! p (p-sets))
+        (if (fx= (cu x "cuGraphExecKernelNodeSetParams_v2" (c-ptr c-ptr c-ptr)
+                     (ffi-read-u64 (rd p (p-graph)) (g-exec)) (ffi-read-u64 n (n-handle)) n) 0)
+          (progn (pop-dirty! p) (patch-graph! x p))
+          nil))))
+
+  ;; Waits for the stream. A failure poisons the context, since the state of the caller's buffers is then unknown.
+  (def- join! ((x PlanCtx) (stream int)) -> i64 !ffi
+    (let ((rc (cu x "cuStreamSynchronize" (c-ptr) stream)))
+      (if (fx= rc 0) 0 (progn (wr! (planctx-hdr x) (h-poisoned) 1) (refuse x poisoned rc)))))
+  ;; Drops the graph after a failure, once the stream has finished the runs queued before. Returns 0, or the status of a
+  ;; failed wait. The graph then stays with the poisoned context, which never launches it, until it is released or closed.
+  (def- retire-graph! ((x PlanCtx) (p i64) (stream int)) -> i64 !ffi
+    (let ((joined (join! x stream))) (if (fx= joined 0) (drop-graph! x p) 0) joined))
+
+  ;; Makes the graph agree with the blobs by patching it, or by building a new one. Returns 0 or the status of a failed
+  ;; wait. After a 0 the plan has a graph to launch, or none and the kernels must be launched directly.
+  (def- ready-graph! ((x PlanCtx) (p i64) (stream int)) -> i64 !ffi
+    (let* ((none (fx= (rd p (p-graph)) 0)) (good (and (not none) (patch-graph! x p))) (rc (if (or none good) 0 (retire-graph! x p stream))))
+      (if (and (fx= rc 0) (not good) (fx= (rd p (p-disabled)) 0)) (build-graph! x p) nil)
+      rc))
+
+  ;;; ---- Execution ----
+
+  ;; Launches the graph once. A graph that fails to launch is retired, and the next run builds another.
+  (def- launch-graph! ((x PlanCtx) (p i64) (stream int) (async bool) (first bool)) -> i64 !ffi
+    (let ((rc (cu x "cuGraphLaunch" (c-ptr c-ptr) (ffi-read-u64 (rd p (p-graph)) (g-exec)) stream)))
+      (if (fx= rc 0)
+        (progn (bump! p (p-launches)) (if first 0 (bump! p (p-replays))) (if async 0 (join! x stream)))
+        (let ((joined (retire-graph! x p stream))) (if (fx= joined 0) (refuse x driver rc) joined)))))
+
+  ;; Launches the kernels from k on directly. After a failure it waits for the ones already queued, by this run or before.
+  (def- launch-each! ((x PlanCtx) (p i64) (stream int) (async bool) (k i64)) -> i64 !ffi
+    (if (fx= k (rd p (p-nops)))
+      (progn (bump! p (p-eager)) (if async 0 (join! x stream)))
+      (let* ((n (node-at p k))
+             (rc (cu x "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) (ffi-read-u64 n 0)
+                     (ffi-read-u32 n 8) (ffi-read-u32 n 12) (ffi-read-u32 n 16) (ffi-read-u32 n 20) (ffi-read-u32 n 24)
+                     (ffi-read-u32 n 28) (ffi-read-u32 n 32) stream (rd n (n-argv)) 0))
+             (joined (if (fx= rc 0) 0 (join! x stream))))
+        (cond ((fx= rc 0) (launch-each! x p stream async (fx+ k 1)))
+              ((fx= joined 0) (refuse x driver rc))
+              (t joined)))))
+
+  ;; Runs plan p with the accepted addresses. run-flags are RT_DLPACK_RUN_ASYNC (1), NO_CGRAPH (2) and CG_PATCH (4).
+  (def- execute! ((x PlanCtx) (p i64) (stream int) (run-flags i64)) -> i64 !ffi
+    (let* ((async (fx= (fxand run-flags 1) 1)) (built (rd p (p-captures))) (graph (fx= (fxand run-flags 2) 0))
+           (rc (if graph (ready-graph! x p stream) 0)))
+      (cond ((not (fx= rc 0)) rc)
+            ((and graph (not (fx= (rd p (p-graph)) 0))) (launch-graph! x p stream async (not (fx= built (rd p (p-captures))))))
+            (t (launch-each! x p stream async 0)))))
+
+  ;; Runs a plan over nin and nout RtDlPtrArg records at inputs and outputs on a CUstream, 0 for the default stream. Returns
+  ;; RT_FFI_OK (0) or a negative RT_FFI_E_* status. plan-error then tells why.
+  (def plan-run-ptrs! ((x PlanCtx) (id int) (stream int) (nin i64) (inputs i64) (nout i64) (outputs i64) (run-flags i64)) -> i64 !ffi
+    (let* ((h (planctx-hdr x)) (fault (ctx-fault x)) (p (if (fx= fault 0) (plan-of h id) 0)))
+      (cond
+        ((not (fx= fault 0)) (refuse-at x fault -1))
+        ((not (fx= run-flags (fxand run-flags 7))) (refuse x run-flag -1))
+        ((not (word-ok stream)) (refuse x bad-stream -1))
+        ((fx= p 0) (refuse x stale-plan -1))
+        ((or (not (fx= nin (rd p (p-nin)))) (not (fx= (fx+ nin nout) (rd p (p-npos))))) (refuse x io-count -1))
+        ((or (and (fx> nin 0) (fx<= inputs 0)) (and (fx> nout 0) (fx<= outputs 0))) (refuse x null-table -1))
+        (t
+         (let* ((c0 (scan-args x p inputs 0 nin (arg-static) 0))
+                (changed (if (fx< c0 0) c0 (scan-args x p outputs nin (fx+ nin nout) 0 c0))))
+           (cond ((fx= changed 0) (execute! x p stream run-flags))
+                 ((fx< changed 0) (reason-status h))
+                 (t (rebind! x p inputs outputs stream run-flags))))))))
+  ;; Status of the reason just recorded.
+  (def- reason-status ((h i64)) -> i64 !ffi (cadr (nth (rd h (h-reason)) (reason-rows))))
+
+  ;; Checks a run with changed arguments against its other buffers and the driver, then accepts and runs it. Inputs may
+  ;; overlap, so a plan without outputs has nothing to sort.
+  (def- rebind! ((x PlanCtx) (p i64) (inputs i64) (outputs i64) (stream int) (run-flags i64)) -> i64 !ffi
+    (let* ((a (if (fx= (rd p (p-nin)) (rd p (p-npos))) -1 (alias-of p inputs outputs))) (s (if (fx< a 0) (first-stray x p inputs outputs 0) -1)))
+      (cond ((fx>= a 0) (refuse x alias a))
+            ((fx>= s 0) (refuse x not-resident s))
+            (t (accept! p inputs outputs 0) (execute! x p stream run-flags)))))
+
+  ;;; ---- Lifetime ----
+
+  ;; Counters of a plan, or nil for an unknown id.
+  (def plan-stats ((x PlanCtx) (id int)) -> (? PlanStats) !ffi
+    (let ((p (if (is-open x) (plan-of (planctx-hdr x) id) 0)))
+      (if (fx= p 0)
+        nil
+        (make-planstats (rd p (p-captures)) (rd p (p-replays)) (rd p (p-launches)) (rd p (p-sets)) (rd p (p-eager)) (rd p (p-quar))
+                        (not (fx= (rd p (p-graph)) 0)) (fx= (rd p (p-disabled)) 1)))))
+
+  ;; Frees the plan in slot entry e, if any. Its id is never valid again.
+  (def- free-plan! ((x PlanCtx) (e i64)) -> i64 !ffi
+    (let ((p (rd e 0)))
+      (if (fx= p 0) 0 (progn (drop-graph! x p) (wr! e 0 0) (ffi-free-buf p (rd p (p-size))) 0))))
+
+  ;; Releases a plan, also in a poisoned context. Runs already queued finish normally.
+  (def plan-release! ((x PlanCtx) (id int)) -> i64 !ffi
+    (let ((h (planctx-hdr x)))
+      (cond ((not (is-open x)) (refuse x closed -1))
+            ((or (not (fixnump id)) (fx= (plan-of h id) 0)) (refuse x stale-plan -1))
+            (t (free-plan! x (slot-at h (fxand id 1023)))))))
+
+  (def- free-plans! ((x PlanCtx) (s i64)) -> i64 !ffi
+    (if (fx= s (max-plans)) 0 (progn (free-plan! x (slot-at (planctx-hdr x) s)) (free-plans! x (fx+ s 1)))))
+  ;; Retries the quarantined graphs from g on. Returns how many the driver still refuses, added to acc.
+  (def- drain-quarantine! ((x PlanCtx) (g i64) (acc i64)) -> i64 !ffi
+    (if (fx= g 0)
+      acc
+      (let ((next (rd g 0)) (gone (destroy-handles! x g)))
+        (ffi-free-buf g (graph-bytes))
+        (drain-quarantine! x next (if gone acc (fx+ acc 1))))))
+
+  ;; Releases everything and returns how many graphs the driver would not destroy; those live until the CUDA context goes.
+  ;; Returns RT_FFI_E_CLOSED (-3) if the context is not open on this thread.
+  (def plan-ctx-close! ((x PlanCtx)) -> i64 !ffi
+    (if (not (is-open x))
+      (refuse x closed -1)
+      (let* ((h (planctx-hdr x)) (_plans (free-plans! x 0)) (stuck (drain-quarantine! x (rd h (h-qhead)) 0)))
+        (ffi-handle-free (planctx-tok x))
+        (ffi-free-buf h (ctx-bytes))
+        stuck))))
