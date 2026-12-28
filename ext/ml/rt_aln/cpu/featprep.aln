@@ -1,0 +1,1289 @@
+;;; ext/ml/rt_aln/cpu/featprep.aln -- Pure-Alien CPU feature preprocessing verbs
+;;;
+;;; This module implements the feature preprocessing wire protocol on the
+;;; Frozen Contract v1 tensor table: seeded ID, byte-string and crossed-column
+;;; hashing, tensor-backed vocabularies, CSR list slicing, and dense
+;;; statistics, quantile edges and transforms. Handlers take the arguments
+;;; after the verb name and return (ok . handle) or (err . RtErr), keeping the
+;;; historical ERR_PARSE, ERR_INVALID_ARG, ERR_STALE_HANDLE and ERR_ALLOC
+;;; codes so existing clients need no changes.
+;;;
+;;; Two limits come from the frozen contract rather than from this module.
+;;; TensorSlot has no vocab provenance flag, so VOCAB_REMAP can validate the
+;;; table magic, shape, count and every probe path but cannot distinguish a
+;;; byte-perfect uploaded copy of a real table. The registry also carries no
+;;; batch context, so LOAD_FEATURE validates its bounded payload here and the
+;;; batch layer remains responsible for deciding where the verb may appear.
+;;; Registration carries (!ffi !dyn) because the handlers escape into the
+;;; registry, so the contract's verb-dispatch needs !dyn as well; without it
+;;; the compiler rejects any program that registers a real handler.
+;;;
+;;; Every verb allocates a fresh output tensor and takes no caller-supplied
+;;; write target, so a borrowed tensor can never be written here and no
+;;; read/write byte range can overlap. Borrowed or mutually aliased inputs
+;;; stay legal because the handlers only read them.
+(module cpu.featprep
+  (import cpu.rt_iface :as rt)
+  (export register-featprep-verbs!
+          murmur3-32-id murmur3-128-id xxh64-id featprep-bucket
+          featprep-log1p featprep-variance featprep-stddev)
+
+  ;; The largest tensor the runtime accepts is 64 GiB, and preprocessing
+  ;; outputs check that same bound by division before any size product.
+  ;; That order matters throughout this module: wire scalars stay exact
+  ;; integers until a division-first bound admits them, size products only
+  ;; happen after their bound, and the remaining fixnum products are byte
+  ;; offsets of indices inside an allocated tensor (at most 64 GiB), the
+  ;; deliberate modulo-2^32 hash arithmetic, or counts capped at sixty
+  ;; columns, eight config fields, or a 4096-byte payload.
+  (def- MAX-SLOT-BYTES () -> int 68719476736)
+  ;; Signed 64-bit bounds matter on the wire even though Alien fixnums are
+  ;; narrower, so protocol scalars stay exact integers until checked.
+  (def- I64-MAX () -> int 9223372036854775807)
+  ;; The unsigned bound lets seed parsing accept every 64-bit seed.
+  (def- U64-MAX () -> int 18446744073709551615)
+  ;; xxHash64 prime 1, used by rounds, words and the byte tail.
+  (def- XX-P1 () -> int 11400714785074694791)
+  ;; xxHash64 prime 2, used by rounds and the final avalanche.
+  (def- XX-P2 () -> int 14029467366897019727)
+  ;; xxHash64 prime 3, used by the 32-bit tail and avalanche.
+  (def- XX-P3 () -> int 1609587929392839161)
+  ;; xxHash64 prime 4, added after each merged accumulator or word.
+  (def- XX-P4 () -> int 9650029242287828579)
+  ;; xxHash64 prime 5, which seeds short inputs and byte tails.
+  (def- XX-P5 () -> int 2870177450012600261)
+  ;; MurmurHash3 x64 first mixing constant.
+  (def- MUR-M1 () -> int 9782798678568883157)
+  ;; MurmurHash3 x64 second mixing constant.
+  (def- MUR-M2 () -> int 5545529020109919103)
+  ;; The vocabulary header magic ("FPVOCAB1") identifies the table layout.
+  (def- VOCAB-MAGIC () -> int 5066644479222563377)
+
+  ;; Dense column configuration after validation, with the denominator already
+  ;; floored at epsilon so the row loop never re-derives it.
+  (struct DenseCol
+    (fill f64)
+    (lo f64)
+    (hi f64)
+    (center f64)
+    (denom f64)
+    (use-log bool)
+    (normalize bool))
+
+  ;; Welford moments for one 4096-value chunk or for their ordered merge;
+  ;; m2 is the sum of squared deviations, not yet a variance.
+  (struct Stats
+    (count i64)
+    (mean f64)
+    (m2 f64)
+    (lo f64)
+    (hi f64))
+
+  ;; --- Protocol scalars and tensor references ---
+
+  ;; Parses an unsigned decimal token exactly, because seeds and bucket
+  ;; counts legitimately exceed the fixnum range.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc int)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'some acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (cons 'none 0)
+          (let ((next (+ (* acc 10) (fx- c 48))))
+            (if (> next (U64-MAX))
+              (cons 'none 0)
+              (parse-uint-loop s (fx+ i 1) n next)))))))
+
+  ;; Accepts only a nonempty run of decimal digits as an unsigned 64-bit value.
+  (def- parse-u64 ((s str)) -> (pair sym any)
+    (if (fx= (len s) 0) (cons 'none 0) (parse-uint-loop s 0 (len s) 0)))
+
+  ;; Accepts an optional minus sign before a magnitude that fits signed 64
+  ;; bits. The wire never spells a leading plus, so this rejects one.
+  (def- parse-i64 ((s str)) -> (pair sym any)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (cons 'none 0))
+        ((fx= (byte s 0) 45)
+         (if (fx= n 1)
+           (cons 'none 0)
+           (let* ((neg (fx= (byte s 0) 45))
+                  (r (parse-uint-loop s 1 n 0))
+                  (limit (if neg 9223372036854775808 (I64-MAX))))
+             (if (or (eq (car r) 'none) (> (cdr r) limit))
+               (cons 'none 0)
+               (cons 'some (if neg (- 0 (cdr r)) (cdr r)))))))
+        (t (let ((r (parse-uint-loop s 0 n 0)))
+             (if (or (eq (car r) 'none) (> (cdr r) (I64-MAX)))
+               (cons 'none 0)
+               r))))))
+
+  ;; Narrows an exact integer a validator has already bounded, with a
+  ;; caller-chosen fallback for the impossible out-of-range case.
+  (def- fixnum-or ((x int) (fallback i64)) -> i64
+    (if (fixnump x) x fallback))
+
+  ;; True for decimal digits from i onward. A digit token that u64 parsing
+  ;; refused can only be too large, never malformed.
+  (def- digits-from? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-from? s (fx+ i 1) n))))
+
+  ;; Resolves a plain or "h:" handle token; batch registers need batch state
+  ;; the registry does not carry, so they fail as malformed references here.
+  ;; A syntactically valid handle at or past 2^60 names no live tensor, so
+  ;; it earns ERR_STALE_HANDLE however far past the fixnum range it sits.
+  (def- tensor-ref ((st rt/RtState) (tok str)) -> (pair sym any) !ffi
+    (let* ((body (if (and (fx>= (len tok) 3) (fx= (byte tok 0) 104) (fx= (byte tok 1) 58))
+                   (sub tok 2 (len tok))
+                   tok))
+           (r (parse-u64 body)))
+      (cond
+        ((and (eq (car r) 'none) (fx> (len body) 0) (digits-from? body 0 (len body)))
+         (rt/err-val "ERR_STALE_HANDLE" "stale feature buffer"))
+        ((eq (car r) 'none) (rt/err-val "ERR_PARSE" "invalid feature buffer reference"))
+        ((or (= (cdr r) 0) (not (fixnump (cdr r))))
+         (rt/err-val "ERR_STALE_HANDLE" "stale feature buffer"))
+        (t (let ((g (rt/rt-tensor-get st (cdr r))))
+             (if (eq (car g) 'ok)
+               g
+               (rt/err-val "ERR_STALE_HANDLE" "stale feature buffer")))))))
+
+  ;; Allocates a one-dimensional output within the runtime slot limit and
+  ;; reports adapter failures under the protocol's allocation code.
+  (def- alloc-1d ((st rt/RtState) (dt i64) (n i64)) -> (pair sym any) !ffi
+    (if (or (fx< n 0) (> n (/ (MAX-SLOT-BYTES) (rt/dtype-size dt))))
+      (rt/err-val "ERR_ALLOC" "feature output exceeds slot limit")
+      (let ((r (rt/rt-tensor-alloc! st dt (list n) nil)))
+        (if (eq (car r) 'ok)
+          r
+          (rt/err-val "ERR_ALLOC" (rt/rterr-msg (cdr r)))))))
+
+  ;; Every handler returns the new tensor's handle, as the wire protocol does.
+  (def- ok-handle ((slot rt/TensorSlot)) -> (pair sym any)
+    (rt/ok-val (rt/tensorslot-handle slot)))
+
+  ;; The shared invalid-argument error keeps handler validation readable.
+  (def- invalid ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; The shared parse error covers arity, algorithm and scalar syntax.
+  (def- parse-err ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_PARSE" msg))
+
+  ;; Feature preprocessing reads host memory directly, so a CUDA state is
+  ;; rejected before any argument is touched.
+  (def- cpu-only ((st rt/RtState)) -> bool !ffi
+    (not (rt/rt-is-cuda st)))
+
+  ;; The exact poisoned-session error. The shared dispatcher already gives
+  ;; it for every verb except an exact SHUTDOWN, and each handler repeats
+  ;; the check first so no entry point can read a poisoned session.
+  (def- poison-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+
+  ;; --- Raw tensor access ---
+
+  ;; Reads one unsigned 64-bit lane, which is how IDs, hashes and vocabulary
+  ;; entries are stored regardless of their signed interpretation.
+  (def- word-at ((ptr int) (i i64)) -> int !ffi
+    (ffi-read-u64 ptr (fx* i 8)))
+
+  ;; Writes one unsigned 64-bit lane.
+  (def- word-put! ((ptr int) (i i64) (v int)) -> i64 !ffi
+    (progn (ffi-write-u64 ptr (fx* i 8) v) 0))
+
+  ;; Reads one signed 64-bit lane exactly, since stored counts and offsets can
+  ;; sit outside the fixnum range before validation rejects them.
+  (def- signed-at ((ptr int) (i i64)) -> int !ffi
+    (ffi-read-i64 ptr (fx* i 8)))
+
+  ;; Walks CSR offsets once, requiring a non-decreasing run that stays inside
+  ;; the values it points into.
+  (def- offsets-from? ((ptr int) (i i64) (n i64) (len i64) (prev int)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((x (signed-at ptr i)))
+        (and (>= x prev) (<= x len) (offsets-from? ptr (fx+ i 1) n len x)))))
+
+  ;; Valid CSR offsets are i64, start at zero and end exactly at the value
+  ;; count, which lets every later row read trust its span.
+  (def- offsets-ok? ((off rt/TensorSlot) (len i64)) -> bool !ffi
+    (let ((n (rt/tensorslot-numel off)) (ptr (rt/tensorslot-host-ptr off)))
+      (and (fx= (rt/tensorslot-dtype off) (rt/DT-I64))
+           (fx> n 0)
+           (= (signed-at ptr 0) 0)
+           (= (signed-at ptr (fx- n 1)) len)
+           (offsets-from? ptr 1 n len 0))))
+
+  ;; Reads an offset a validator has bounded, so it always fits a fixnum.
+  (def- offset-at ((ptr int) (i i64)) -> i64 !ffi
+    (fixnum-or (signed-at ptr i) 0))
+
+  ;; --- Hashing ---
+  ;;
+  ;; MurmurHash3 x86_32, the low 64 bits of MurmurHash3 x64_128 and xxHash64,
+  ;; all over little-endian bytes. The u64 builtins keep the wide hashes in
+  ;; wrapping registers, and the 32-bit hash masks fixnum arithmetic, whose
+  ;; low 32 bits agree with the exact product.
+
+  ;; Masks a value to 32 bits after wrapping fixnum arithmetic.
+  (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+  ;; Multiplies modulo 2^32.
+  (def- u32-mul ((a i64) (b i64)) -> i64 (u32 (fx* a b)))
+  ;; Adds modulo 2^32.
+  (def- u32-add ((a i64) (b i64)) -> i64 (u32 (fx+ a b)))
+  ;; Rotates a 32-bit value left; callers pass the nonzero counts the hash uses.
+  (def- u32-rotl ((x i64) (n i64)) -> i64
+    (u32 (fxor (fxshl x n) (fxshr x (fx- 32 n)))))
+
+  ;; Mixes one MurmurHash3 x86_32 block or tail word.
+  (def- m32-key ((x i64)) -> i64
+    (u32-mul (u32-rotl (u32-mul x 3432918353) 15) 461845907))
+
+  ;; Folds a mixed block into the running 32-bit state.
+  (def- m32-block ((h i64) (x i64)) -> i64
+    (u32-add (u32-mul (u32-rotl (fxxor h (m32-key x)) 13) 5) 3864292196))
+
+  ;; Runs the 32-bit final avalanche.
+  (def- m32-final ((h0 i64)) -> i64
+    (let* ((h (u32-mul (fxxor h0 (fxshr h0 16)) 2246822507))
+           (h (u32-mul (fxxor h (fxshr h 13)) 3266489909)))
+      (fxxor h (fxshr h 16))))
+
+  ;; Avalanches a 64-bit state; MurmurHash3 x64 and the vocabulary probe both
+  ;; rely on this exact mixing.
+  (def- mix64 ((h0 int)) -> int
+    (let* ((h (u64* (u64-xor h0 (u64-shr h0 33)) 18397679294719823053))
+           (h (u64* (u64-xor h (u64-shr h 33)) 14181476777654086739)))
+      (u64-xor h (u64-shr h 33))))
+
+  ;; Combines the two MurmurHash3 x64 states with the input length.
+  (def- m128-final ((a0 int) (b0 int) (n i64)) -> int
+    (let* ((a (u64+ (u64-xor a0 n) (u64-xor b0 n)))
+           (b (u64+ (u64-xor b0 n) a)))
+      (u64+ (mix64 a) (mix64 b))))
+
+  ;; One xxHash64 round, shared by accumulators and single words.
+  (def- xx-round ((h int) (key int)) -> int
+    (u64* (u64-rotl (u64+ h (u64* key (XX-P2))) 31) (XX-P1)))
+
+  ;; Folds one 64-bit word into a short xxHash64 input.
+  (def- xx-word ((h int) (key int)) -> int
+    (u64+ (u64* (u64-rotl (u64-xor h (xx-round 0 key)) 27) (XX-P1)) (XX-P4)))
+
+  ;; Runs the xxHash64 final avalanche.
+  (def- xx-final ((h0 int)) -> int
+    (let* ((h (u64* (u64-xor h0 (u64-shr h0 33)) (XX-P2)))
+           (h (u64* (u64-xor h (u64-shr h 29)) (XX-P3))))
+      (u64-xor h (u64-shr h 32))))
+
+  ;; Reads up to eight little-endian tail bytes without touching memory past
+  ;; the row, which matters at the end of a tensor.
+  (def- le-tail ((ptr int) (off i64) (n i64) (i i64) (acc int)) -> int !ffi
+    (if (fx>= i n)
+      acc
+      (le-tail ptr off n (fx+ i 1)
+               (u64-or acc (u64-shl (ffi-read-u8 ptr (fx+ off i)) (fx* 8 i))))))
+
+  ;; Consumes the 4-byte blocks of a byte string for the 32-bit hash.
+  (def- m32-blocks ((ptr int) (start i64) (n i64) (i i64) (h i64)) -> i64 !ffi
+    (if (fx>= (fx- n i) 4)
+      (m32-blocks ptr start n (fx+ i 4) (m32-block h (ffi-read-u32 ptr (fx+ start i))))
+      (let ((tail (fixnum-or (le-tail ptr (fx+ start i) (fx- n i) 0 0) 0)))
+        (m32-final (fxxor (fxxor h (m32-key tail)) (u32 n))))))
+
+  ;; Consumes 16-byte blocks for MurmurHash3 x64, then folds a tail of up to
+  ;; fifteen bytes into one or both states.
+  (def- m128-blocks ((ptr int) (start i64) (n i64) (i i64) (a int) (b int)) -> int !ffi
+    (if (fx>= (fx- n i) 16)
+      (let* ((a (u64-xor a (u64* (u64-rotl (u64* (ffi-read-u64 ptr (fx+ start i)) (MUR-M1)) 31) (MUR-M2))))
+             (a (u64+ (u64* (u64+ (u64-rotl a 27) b) 5) 1390208809))
+             (b (u64-xor b (u64* (u64-rotl (u64* (ffi-read-u64 ptr (fx+ start (fx+ i 8))) (MUR-M2)) 33) (MUR-M1))))
+             (b (u64+ (u64* (u64+ (u64-rotl b 31) a) 5) 944331445)))
+        (m128-blocks ptr start n (fx+ i 16) a b))
+      (let ((tail (fx- n i)))
+        (if (fx= tail 0)
+          (m128-final a b n)
+          (let* ((a (u64-xor a (u64* (u64-rotl (u64* (le-tail ptr (fx+ start i) (if (fx< tail 8) tail 8) 0 0) (MUR-M1)) 31) (MUR-M2))))
+                 (b (if (fx> tail 8)
+                      (u64-xor b (u64* (u64-rotl (u64* (le-tail ptr (fx+ start (fx+ i 8)) (fx- tail 8) 0 0) (MUR-M2)) 33) (MUR-M1)))
+                      b)))
+            (m128-final a b n))))))
+
+  ;; Finishes an xxHash64 input with 8-byte words, one 4-byte word and then
+  ;; single bytes, exactly as the reference algorithm orders them.
+  (def- xx-tail-bytes ((ptr int) (start i64) (n i64) (i i64) (h int)) -> int !ffi
+    (if (fx>= i n)
+      (xx-final h)
+      (xx-tail-bytes ptr start n (fx+ i 1)
+                     (u64* (u64-rotl (u64-xor h (u64* (ffi-read-u8 ptr (fx+ start i)) (XX-P5))) 11) (XX-P1)))))
+
+  ;; Handles the optional 32-bit word between the wide words and byte tail.
+  (def- xx-tail ((ptr int) (start i64) (n i64) (i i64) (h int)) -> int !ffi
+    (cond
+      ((fx>= (fx- n i) 8)
+       (xx-tail ptr start n (fx+ i 8) (xx-word h (ffi-read-u64 ptr (fx+ start i)))))
+      ((fx>= (fx- n i) 4)
+       (xx-tail-bytes ptr start n (fx+ i 4)
+                      (u64+ (u64* (u64-rotl (u64-xor h (u64* (ffi-read-u32 ptr (fx+ start i)) (XX-P1))) 23) (XX-P2)) (XX-P3))))
+      (t (xx-tail-bytes ptr start n i h))))
+
+  ;; Merges one xxHash64 accumulator into the combined state.
+  (def- xx-merge ((h int) (v int)) -> int
+    (u64+ (u64* (u64-xor h (xx-round 0 v)) (XX-P1)) (XX-P4)))
+
+  ;; Runs the four xxHash64 accumulators over 32-byte stripes, then merges
+  ;; them in order before the shared tail.
+  (def- xx-stripes ((ptr int) (start i64) (n i64) (i i64)
+                    (v0 int) (v1 int) (v2 int) (v3 int)) -> int !ffi
+    (if (fx>= (fx- n i) 32)
+      (xx-stripes ptr start n (fx+ i 32)
+                  (xx-round v0 (ffi-read-u64 ptr (fx+ start i)))
+                  (xx-round v1 (ffi-read-u64 ptr (fx+ start (fx+ i 8))))
+                  (xx-round v2 (ffi-read-u64 ptr (fx+ start (fx+ i 16))))
+                  (xx-round v3 (ffi-read-u64 ptr (fx+ start (fx+ i 24)))))
+      (let* ((h (u64+ (u64+ (u64-rotl v0 1) (u64-rotl v1 7))
+                      (u64+ (u64-rotl v2 12) (u64-rotl v3 18))))
+             (h (xx-merge (xx-merge (xx-merge (xx-merge h v0) v1) v2) v3)))
+        (xx-tail ptr start n i (u64+ h n)))))
+
+  ;; Hashes one byte span in tensor memory under algorithm 0, 1 or 2.
+  (def- hash-bytes-at ((alg i64) (ptr int) (start i64) (n i64) (seed int)) -> int !ffi
+    (cond
+      ((fx= alg 0) (m32-blocks ptr start n 0 (fixnum-or seed 0)))
+      ((fx= alg 1) (m128-blocks ptr start n 0 seed seed))
+      ((fx>= n 32)
+       (xx-stripes ptr start n 0
+                   (u64+ (u64+ seed (XX-P1)) (XX-P2)) (u64+ seed (XX-P2)) seed (u64- seed (XX-P1))))
+      (t (xx-tail ptr start n 0 (u64+ (u64+ seed (XX-P5)) n)))))
+
+  ;; Hashes the eight little-endian bytes of an ID with MurmurHash3 x86_32;
+  ;; the seed must already fit 32 bits, as the wire parser requires.
+  (def murmur3-32-id ((x int) (seed int)) -> int
+    (m32-final (fxxor (m32-block (m32-block (fixnum-or (u64-and seed 4294967295) 0)
+                                            (fixnum-or (u64-and x 4294967295) 0))
+                                 (fixnum-or (u64-shr x 32) 0))
+                      8)))
+
+  ;; Hashes an ID's bytes with MurmurHash3 x64_128 and keeps the low 64 bits.
+  (def murmur3-128-id ((x int) (seed int)) -> int
+    (m128-final (u64-xor seed (u64* (u64-rotl (u64* x (MUR-M1)) 31) (MUR-M2))) seed 8))
+
+  ;; Hashes an ID's bytes with xxHash64, the vocabulary's OOV hash as well.
+  (def xxh64-id ((x int) (seed int)) -> int
+    (xx-final (xx-word (u64+ (u64+ seed (XX-P5)) 8) x)))
+
+  ;; Dispatches an ID hash by the parsed algorithm code.
+  (def- hash-id ((alg i64) (x int) (seed int)) -> int
+    (cond
+      ((fx= alg 0) (murmur3-32-id x seed))
+      ((fx= alg 1) (murmur3-128-id x seed))
+      (t (xxh64-id x seed))))
+
+  ;; A positive power of two reduces by masking, including counts past 2^32.
+  (def- pow2? ((n int)) -> bool
+    (and (> n 0) (u64= (u64-and n (- n 1)) 0)))
+
+  ;; Reduces a hash to a bucket by unsigned masking or modulo. A 32-bit hash
+  ;; under a wider count stays itself, because the remainder already is.
+  (def featprep-bucket ((h int) (buckets int)) -> int
+    (if (pow2? buckets) (u64-and h (- buckets 1)) (u64-rem h buckets)))
+
+  ;; Applies the optional bucket reduction, where zero buckets means raw.
+  (def- maybe-bucket ((h int) (buckets int)) -> int
+    (if (= buckets 0) h (featprep-bucket h buckets)))
+
+  ;; Bucket counts must keep every result inside a signed i64 tensor.
+  (def- buckets-ok? ((n int)) -> bool
+    (and (> n 0) (<= n (I64-MAX))))
+
+  ;; Parses an algorithm name with its seed; Murmur seeds are 32-bit, and a
+  ;; wider one is a parse error rather than a silent truncation.
+  (def- hash-spec ((name str) (seed-tok str)) -> (pair sym any)
+    (let* ((alg (cond
+                  ((equal name "murmur32") 0)
+                  ((equal name "murmur128") 1)
+                  ((equal name "xxh64") 2)
+                  (t -1)))
+           (seed (parse-u64 seed-tok)))
+      (if (or (fx< alg 0) (eq (car seed) 'none)
+              (and (fx< alg 2) (> (cdr seed) 4294967295)))
+        (parse-err "invalid hash arguments or seed")
+        (rt/ok-val (cons alg (cdr seed))))))
+
+  ;; --- Hash verbs ---
+
+  ;; Hashes every ID lane into the output, raw or bucketed.
+  (def- hash-ids-loop ((alg i64) (seed int) (buckets int) (in int) (out int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (word-put! out i (maybe-bucket (hash-id alg (word-at in i) seed) buckets))
+        (hash-ids-loop alg seed buckets in out (fx+ i 1) n))))
+
+  ;; Hashes each CSR byte-string row, empty rows included.
+  (def- hash-rows-loop ((alg i64) (seed int) (buckets int) (off int) (bytes int)
+                        (out int) (i i64) (rows i64)) -> i64 !ffi
+    (if (fx>= i rows)
+      0
+      (let* ((start (offset-at off i))
+             (n (fx- (offset-at off (fx+ i 1)) start)))
+        (word-put! out i (maybe-bucket (hash-bytes-at alg bytes start n seed) buckets))
+        (hash-rows-loop alg seed buckets off bytes out (fx+ i 1) rows))))
+
+  ;; Allocates u64 for raw hashes and i64 for buckets, then fills IDs.
+  (def- hash-ids-out ((st rt/RtState) (spec (pair sym any)) (buckets int) (ids rt/TensorSlot)) -> (pair sym any) !ffi
+    (let ((r (alloc-1d st (if (= buckets 0) (rt/DT-U64) (rt/DT-I64)) (rt/tensorslot-numel ids))))
+      (if (eq (car r) 'err)
+        r
+        (progn
+          (hash-ids-loop (car (cdr spec)) (cdr (cdr spec)) buckets
+                         (rt/tensorslot-host-ptr ids) (rt/tensorslot-host-ptr (cdr r))
+                         0 (rt/tensorslot-numel ids))
+          (ok-handle (cdr r))))))
+
+  ;; Validates the CSR pair before hashing byte-string rows.
+  (def- hash-bytes-out ((st rt/RtState) (spec (pair sym any)) (buckets int)
+                        (off rt/TensorSlot) (bytes rt/TensorSlot)) -> (pair sym any) !ffi
+    (if (not (and (fx= (rt/tensorslot-dtype bytes) (rt/DT-U8))
+                  (offsets-ok? off (rt/tensorslot-numel bytes))))
+      (invalid "invalid hash dtype, offsets, shape or buckets")
+      (let* ((rows (fx- (rt/tensorslot-numel off) 1))
+             (r (alloc-1d st (if (= buckets 0) (rt/DT-U64) (rt/DT-I64)) rows)))
+        (if (eq (car r) 'err)
+          r
+          (progn
+            (hash-rows-loop (car (cdr spec)) (cdr (cdr spec)) buckets
+                            (rt/tensorslot-host-ptr off) (rt/tensorslot-host-ptr bytes)
+                            (rt/tensorslot-host-ptr (cdr r)) 0 rows)
+            (ok-handle (cdr r)))))))
+
+  ;; HASH_IDS alg seed ids, returning one raw u64 hash per i64 ID.
+  (def- verb-hash-ids ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "HASH_IDS"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 3)) (parse-err "invalid hash arguments or seed"))
+      (t (let ((spec (hash-spec (car args) (at args 1))))
+           (if (eq (car spec) 'err)
+             spec
+             (let ((ids (tensor-ref st (at args 2))))
+               (cond
+                 ((eq (car ids) 'err) ids)
+                 ((not (fx= (rt/tensorslot-dtype (cdr ids)) (rt/DT-I64)))
+                  (invalid "invalid hash dtype, offsets, shape or buckets"))
+                 (t (hash-ids-out st spec 0 (cdr ids))))))))))
+
+  ;; HASH_BYTES alg seed offsets bytes, hashing each CSR row's raw bytes.
+  (def- verb-hash-bytes ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "HASH_BYTES"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 4)) (parse-err "invalid hash arguments or seed"))
+      (t (let ((spec (hash-spec (car args) (at args 1))))
+           (if (eq (car spec) 'err)
+             spec
+             (let ((off (tensor-ref st (at args 2))))
+               (if (eq (car off) 'err)
+                 off
+                 (let ((bytes (tensor-ref st (at args 3))))
+                   (if (eq (car bytes) 'err)
+                     bytes
+                     (hash-bytes-out st spec 0 (cdr off) (cdr bytes)))))))))))
+
+  ;; HASH_BUCKET alg seed buckets input [bytes]; the optional u8 tensor turns
+  ;; the input from IDs into CSR byte-string offsets.
+  (def- verb-hash-bucket ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "HASH_BUCKET"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (or (fx= (len args) 4) (fx= (len args) 5)))
+       (parse-err "invalid hash arguments or seed"))
+      (t (let* ((spec (hash-spec (car args) (at args 1)))
+                (buckets (parse-u64 (at args 2))))
+           (cond
+             ((eq (car spec) 'err) spec)
+             ((eq (car buckets) 'none) (parse-err "invalid hash arguments or seed"))
+             ((not (buckets-ok? (cdr buckets)))
+              (invalid "invalid hash dtype, offsets, shape or buckets"))
+             (t (let ((in (tensor-ref st (at args 3))))
+                  (cond
+                    ((eq (car in) 'err) in)
+                    ((fx= (len args) 5)
+                     (let ((bytes (tensor-ref st (at args 4))))
+                       (if (eq (car bytes) 'err)
+                         bytes
+                         (hash-bytes-out st spec (cdr buckets) (cdr in) (cdr bytes)))))
+                    ((not (fx= (rt/tensorslot-dtype (cdr in)) (rt/DT-I64)))
+                     (invalid "invalid hash dtype, offsets, shape or buckets"))
+                    (t (hash-ids-out st spec (cdr buckets) (cdr in)))))))))))
+
+  ;; Collects the two or three crossed columns, requiring i64 lanes of one
+  ;; shared length so rows always line up.
+  (def- cross-cols ((st rt/RtState) (toks (list str)) (acc (list rt/TensorSlot)) (n i64)) -> (pair sym any) !ffi
+    (if (null toks)
+      (rt/ok-val (cons (reverse acc) n))
+      (let ((r (tensor-ref st (car toks))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx= (rt/tensorslot-dtype (cdr r)) (rt/DT-I64)))
+           (invalid "invalid hash dtype, offsets, shape or buckets"))
+          ((and (fx>= n 0) (not (fx= n (rt/tensorslot-numel (cdr r)))))
+           (invalid "invalid hash dtype, offsets, shape or buckets"))
+          (t (cross-cols st (cdr toks) (cons (cdr r) acc) (rt/tensorslot-numel (cdr r))))))))
+
+  ;; Folds one row's columns in order, which equals xxHash64 over their
+  ;; concatenated little-endian bytes.
+  (def- cross-row ((cols (list rt/TensorSlot)) (i i64) (h int)) -> int !ffi
+    (if (null cols)
+      h
+      (cross-row (cdr cols) i (xx-word h (word-at (rt/tensorslot-host-ptr (car cols)) i)))))
+
+  ;; Writes every crossed row's bucket.
+  (def- cross-loop ((seed int) (buckets int) (cols (list rt/TensorSlot)) (out int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((init (u64+ (u64+ seed (XX-P5)) (fx* (len cols) 8))))
+        (word-put! out i (featprep-bucket (xx-final (cross-row cols i init)) buckets))
+        (cross-loop seed buckets cols out (fx+ i 1) n))))
+
+  ;; HASHED_CROSS seed buckets col col [col], always xxHash64 and bucketed.
+  (def- verb-hashed-cross ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "HASHED_CROSS"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (or (fx= (len args) 4) (fx= (len args) 5)))
+       (parse-err "invalid hash arguments or seed"))
+      (t (let ((seed (parse-u64 (car args))) (buckets (parse-u64 (at args 1))))
+           (cond
+             ((or (eq (car seed) 'none) (eq (car buckets) 'none))
+              (parse-err "invalid hash arguments or seed"))
+             ((not (buckets-ok? (cdr buckets)))
+              (invalid "invalid hash dtype, offsets, shape or buckets"))
+             (t (let ((cols (cross-cols st (cdr (cdr args)) nil -1)))
+                  (if (eq (car cols) 'err)
+                    cols
+                    (let ((r (alloc-1d st (rt/DT-I64) (cdr (cdr cols)))))
+                      (if (eq (car r) 'err)
+                        r
+                        (progn
+                          (cross-loop (cdr seed) (cdr buckets) (car (cdr cols))
+                                      (rt/tensorslot-host-ptr (cdr r)) 0 (cdr (cdr cols)))
+                          (ok-handle (cdr r)))))))))))))
+
+  ;; --- Vocabulary ---
+  ;;
+  ;; A vocabulary is a u64 tensor holding a magic word, the dense count, then
+  ;; a power-of-two open-addressing table of (key, index+1) pairs. Zero marks
+  ;; an empty slot, and indices follow first qualifying occurrence.
+
+  ;; The table holds at least twice the eligible IDs, so probes stay short and
+  ;; a miss always reaches an empty slot in a table this module built.
+  (def- vocab-capacity ((eligible i64) (cap int)) -> int
+    (if (>= cap (* eligible 2)) cap (vocab-capacity eligible (* cap 2))))
+
+  ;; Counts IDs meeting the threshold and rejects any negative count, even
+  ;; one the threshold would have filtered out.
+  (def- vocab-eligible ((counts int) (min-count int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n)
+      acc
+      (let ((c (signed-at counts i)))
+        (if (< c 0)
+          -1
+          (vocab-eligible counts min-count (fx+ i 1) n (if (>= c min-count) (fx+ acc 1) acc))))))
+
+  ;; Finds where a key lives or belongs by linear probing from its mixed hash.
+  (def- vocab-slot ((base int) (mask i64) (key int) (p i64)) -> i64 !ffi
+    (let ((y (word-at base (fx+ 3 (fx* p 2)))))
+      (if (or (= y 0) (= (word-at base (fx+ 2 (fx* p 2))) key))
+        p
+        (vocab-slot base mask key (fxand (fx+ p 1) mask)))))
+
+  ;; Inserts qualifying IDs in encounter order; duplicates keep their index.
+  (def- vocab-insert-loop ((ids int) (counts int) (has-counts bool) (min-count int)
+                           (base int) (mask i64) (i i64) (n i64) (count i64)) -> i64 !ffi
+    (if (fx>= i n)
+      count
+      (let ((freq (if has-counts (signed-at counts i) 1)))
+        (if (< freq min-count)
+          (vocab-insert-loop ids counts has-counts min-count base mask (fx+ i 1) n count)
+          (let* ((key (word-at ids i))
+                 (p (vocab-slot base mask key (fixnum-or (u64-and (mix64 key) mask) 0))))
+            (if (not (= (word-at base (fx+ 3 (fx* p 2))) 0))
+              (vocab-insert-loop ids counts has-counts min-count base mask (fx+ i 1) n count)
+              (progn
+                (word-put! base (fx+ 2 (fx* p 2)) key)
+                (word-put! base (fx+ 3 (fx* p 2)) (fx+ count 1))
+                (vocab-insert-loop ids counts has-counts min-count base mask
+                                   (fx+ i 1) n (fx+ count 1)))))))))
+
+  ;; Sizes and fills the table once eligibility is known.
+  (def- vocab-build-out ((st rt/RtState) (ids rt/TensorSlot) (counts bool) (counts-ptr int)
+                         (min-count int) (eligible i64)) -> (pair sym any) !ffi
+    (let ((cap (vocab-capacity eligible 16)))
+      (if (> cap (/ (- (MAX-SLOT-BYTES) 16) 16))
+        (invalid "vocab table exceeds slot limit")
+        (let* ((cap (fixnum-or cap 16))
+               (r (alloc-1d st (rt/DT-U64) (fx+ 2 (fx* 2 cap)))))
+          (if (eq (car r) 'err)
+            r
+            (let* ((base (rt/tensorslot-host-ptr (cdr r)))
+                   (count (vocab-insert-loop (rt/tensorslot-host-ptr ids) counts-ptr counts
+                                             min-count base (fx- cap 1) 0
+                                             (rt/tensorslot-numel ids) 0)))
+              (word-put! base 0 (VOCAB-MAGIC))
+              (word-put! base 1 count)
+              (ok-handle (cdr r))))))))
+
+  ;; VOCAB_BUILD ids counts-or-none min-count; missing counts mean one each.
+  (def- verb-vocab-build ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "VOCAB_BUILD"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 3)) (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((min-count (parse-i64 (at args 2))))
+           (if (eq (car min-count) 'none)
+             (parse-err "invalid feature preprocessing arguments")
+             (let ((ids (tensor-ref st (car args))))
+               (if (eq (car ids) 'err)
+                 ids
+                 (let ((counts (if (equal (at args 1) "none")
+                                 (rt/ok-val nil)
+                                 (tensor-ref st (at args 1)))))
+                   (cond
+                     ((eq (car counts) 'err) counts)
+                     ((or (not (fx= (rt/tensorslot-dtype (cdr ids)) (rt/DT-I64)))
+                          (< (cdr min-count) 0)
+                          (and (not (null (cdr counts)))
+                               (or (not (fx= (rt/tensorslot-dtype (cdr counts)) (rt/DT-I64)))
+                                   (not (fx= (rt/tensorslot-numel (cdr counts))
+                                             (rt/tensorslot-numel (cdr ids)))))))
+                      (invalid "invalid feature dtype, size, or parameter"))
+                     ((null (cdr counts))
+                      (vocab-build-out st (cdr ids) nil 0 (cdr min-count)
+                                       (if (<= (cdr min-count) 1) (rt/tensorslot-numel (cdr ids)) 0)))
+                     (t (let ((eligible (vocab-eligible (rt/tensorslot-host-ptr (cdr counts))
+                                                        (cdr min-count) 0
+                                                        (rt/tensorslot-numel (cdr ids)) 0)))
+                          (if (fx< eligible 0)
+                            (invalid "negative vocab count")
+                            (vocab-build-out st (cdr ids) t (rt/tensorslot-host-ptr (cdr counts))
+                                             (cdr min-count) eligible)))))))))))))
+
+  ;; Validates the table header and OOV range, returning (capacity . count).
+  ;; The frozen slot carries no provenance flag, so a byte-perfect copy of a
+  ;; real table passes; probe paths still reject corrupt entries below. The
+  ;; limits match the format exactly: at least four words (a one-slot table
+  ;; behind the two-word header) and a count no larger than half the
+  ;; capacity, which is the load factor the builder promises every probe.
+  (def- vocab-header ((table rt/TensorSlot) (oov int)) -> (pair sym any) !ffi
+    (let* ((n (rt/tensorslot-numel table))
+           (base (rt/tensorslot-host-ptr table)))
+      (if (or (not (fx= (rt/tensorslot-dtype table) (rt/DT-U64)))
+              (fx< n 4)
+              (not (fx= (fxmod (fx- n 2) 2) 0)))
+        (invalid "invalid feature dtype, size, or parameter")
+        (let* ((cap (fx/ (fx- n 2) 2))
+               (count (word-at base 1)))
+          (if (or (not (= (word-at base 0) (VOCAB-MAGIC)))
+                  (not (pow2? cap))
+                  (> count (fx/ cap 2))
+                  (<= oov 0)
+                  (> (+ count oov) (I64-MAX)))
+            (invalid "invalid feature dtype, size, or parameter")
+            (rt/ok-val (cons cap (fixnum-or count 0))))))))
+
+  ;; Probes one key, failing on an out-of-range index or a table with no
+  ;; empty slot, and hashing misses into the OOV range after the vocabulary.
+  (def- vocab-probe ((base int) (cap i64) (count i64) (oov int) (seed int)
+                     (key int) (p i64) (probes i64)) -> (pair sym any) !ffi
+    (if (fx>= probes cap)
+      (invalid "invalid feature dtype, size, or parameter")
+      (let ((y (word-at base (fx+ 3 (fx* p 2)))))
+        (cond
+          ((= y 0) (rt/ok-val (+ count (featprep-bucket (xxh64-id key seed) oov))))
+          ((> y count) (invalid "invalid feature dtype, size, or parameter"))
+          ((= (word-at base (fx+ 2 (fx* p 2))) key) (rt/ok-val (- y 1)))
+          (t (vocab-probe base cap count oov seed key
+                          (fxand (fx+ p 1) (fx- cap 1)) (fx+ probes 1)))))))
+
+  ;; Remaps every ID, stopping at the first corrupt probe path so the caller
+  ;; can drop the partial output.
+  (def- vocab-remap-loop ((ids int) (base int) (cap i64) (count i64) (oov int) (seed int)
+                          (out int) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let* ((key (word-at ids i))
+             (r (vocab-probe base cap count oov seed key
+                             (fixnum-or (u64-and (mix64 key) (fx- cap 1)) 0) 0)))
+        (if (eq (car r) 'err)
+          nil
+          (progn
+            (word-put! out i (cdr r))
+            (vocab-remap-loop ids base cap count oov seed out (fx+ i 1) n))))))
+
+  ;; VOCAB_REMAP ids table num-oov seed, with seeded xxHash64 OOV buckets.
+  (def- verb-vocab-remap ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "VOCAB_REMAP"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 4)) (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((oov (parse-u64 (at args 2))) (seed (parse-u64 (at args 3))))
+           (if (or (eq (car oov) 'none) (eq (car seed) 'none))
+             (parse-err "invalid feature preprocessing arguments")
+             (let ((ids (tensor-ref st (car args))))
+               (if (eq (car ids) 'err)
+                 ids
+                 (let ((table (tensor-ref st (at args 1))))
+                   (cond
+                     ((eq (car table) 'err) table)
+                     ((not (fx= (rt/tensorslot-dtype (cdr ids)) (rt/DT-I64)))
+                      (invalid "invalid feature dtype, size, or parameter"))
+                     (t (let ((hdr (vocab-header (cdr table) (cdr oov))))
+                          (if (eq (car hdr) 'err)
+                            hdr
+                            (let ((r (alloc-1d st (rt/DT-I64) (rt/tensorslot-numel (cdr ids)))))
+                              (cond
+                                ((eq (car r) 'err) r)
+                                ((vocab-remap-loop (rt/tensorslot-host-ptr (cdr ids))
+                                                   (rt/tensorslot-host-ptr (cdr table))
+                                                   (car (cdr hdr)) (cdr (cdr hdr))
+                                                   (cdr oov) (cdr seed)
+                                                   (rt/tensorslot-host-ptr (cdr r)) 0
+                                                   (rt/tensorslot-numel (cdr ids)))
+                                 (ok-handle (cdr r)))
+                                (t (progn
+                                     (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr r)))
+                                     (invalid "invalid feature dtype, size, or parameter")))))))))))))))))
+
+  ;; --- Floating point helpers ---
+
+  ;; Finiteness by exponent bits, which raises no floating point flags and
+  ;; treats every NaN payload the same way.
+  (def- finite-f64? ((x f64)) -> bool
+    (< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+  ;; The log1p polynomial over the reduced mantissa, with the coefficients in
+  ;; the reference order so results agree bit for bit.
+  (def- log1p-poly ((s f64)) -> f64
+    (let* ((p (f64+ (f64* (f64/ 1.0 17.0) s) (f64/ 1.0 15.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 13.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 11.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 9.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 7.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 5.0)))
+           (p (f64+ (f64* p s) (f64/ 1.0 3.0))))
+      (f64+ (f64* p s) 1.0)))
+
+  ;; Accurate log(1+x) for finite x >= 0: the correction term recovers what
+  ;; 1+x rounded away, so tiny inputs do not collapse to zero.
+  (def featprep-log1p ((x f64)) -> f64
+    (let* ((u (f64+ 1.0 x))
+           (c (if (f64< x 1.0) (f64- x (f64- u 1.0)) (f64- 1.0 (f64- u x))))
+           (ui (f64->bits u))
+           (k (fx- (fixnum-or (u64-shr (u64+ ui 2638147582215219) 52) 1023) 1023))
+           (m (bits->f64 (u64- ui (u64-shl k 52))))
+           (t (f64/ (f64- m 1.0) (f64+ m 1.0)))
+           (logm (f64* (f64+ t t) (log1p-poly (f64* t t))))
+           (lo (f64+ (f64+ (f64* (f64 k) (bits->f64 4408728642709317424)) logm) (f64/ c u)))
+           (res (f64+ (f64* (f64 k) (bits->f64 4604418534313441280)) lo)))
+      (if (f64= u 1.0) x res)))
+
+  ;; Population variance from DENSE_STATS moments; an empty sample has none,
+  ;; which NaN states more honestly than zero would.
+  (def featprep-variance ((count f64) (m2 f64)) -> f64
+    (if (f64> count 0.0) (f64/ m2 count) (bits->f64 9221120237041090560)))
+
+  ;; Population standard deviation, the scale a z-score config installs.
+  (def featprep-stddev ((count f64) (m2 f64)) -> f64
+    (f64sqrt (featprep-variance count m2)))
+
+  ;; --- Dense statistics and quantile edges ---
+
+  ;; Folds the finite values of one chunk into Welford moments, skipping
+  ;; NaNs and infinities entirely.
+  (def- stats-chunk ((ptr int) (i i64) (end i64) (s Stats)) -> Stats !ffi
+    (if (fx>= i end)
+      s
+      (let ((x (ffi-read-f32 ptr (fx* i 4))))
+        (if (not (finite-f64? x))
+          (stats-chunk ptr (fx+ i 1) end s)
+          (let* ((count (fx+ (stats-count s) 1))
+                 (delta (f64- x (stats-mean s)))
+                 (mean (f64+ (stats-mean s) (f64/ delta (f64 count)))))
+            (stats-chunk ptr (fx+ i 1) end
+                         (make-stats count mean
+                                     (f64+ (stats-m2 s) (f64* delta (f64- x mean)))
+                                     (if (f64< x (stats-lo s)) x (stats-lo s))
+                                     (if (f64> x (stats-hi s)) x (stats-hi s)))))))))
+
+  ;; Merges one chunk into the running moments with Chan's update, in
+  ;; ascending chunk order so the result never depends on scheduling.
+  (def- stats-merge ((s Stats) (b Stats)) -> Stats
+    (cond
+      ((fx= (stats-count b) 0) s)
+      ((fx= (stats-count s) 0) b)
+      (t (let* ((count (fx+ (stats-count s) (stats-count b)))
+                (d (f64- (stats-mean b) (stats-mean s)))
+                (w (f64/ (f64 (stats-count b)) (f64 count))))
+           (make-stats count
+                       (f64+ (stats-mean s) (f64* d w))
+                       (f64+ (stats-m2 s)
+                             (f64+ (stats-m2 b)
+                                   (f64* (f64* (f64* d d) (f64 (stats-count s))) w)))
+                       (if (f64< (stats-lo b) (stats-lo s)) (stats-lo b) (stats-lo s))
+                       (if (f64> (stats-hi b) (stats-hi s)) (stats-hi b) (stats-hi s)))))))
+
+  ;; Walks fixed 4096-value chunks, which keeps multi-chunk rounding stable.
+  (def- stats-chunks ((ptr int) (start i64) (n i64) (s Stats)) -> Stats !ffi
+    (if (fx>= start n)
+      s
+      (let* ((end (if (fx> (fx+ start 4096) n) n (fx+ start 4096)))
+             (empty (make-stats 0 0.0 0.0 (bits->f64 9218868437227405312)
+                                (bits->f64 18442240474082181120))))
+        (stats-chunks ptr end n (stats-merge s (stats-chunk ptr start end empty))))))
+
+  ;; DENSE_STATS column, returning f64 [count, mean, m2, min, max]. An empty
+  ;; or wholly nonfinite sample reports zero moments with NaN extremes.
+  (def- verb-dense-stats ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "DENSE_STATS"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 1)) (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((a (tensor-ref st (car args))))
+           (cond
+             ((eq (car a) 'err) a)
+             ((not (fx= (rt/tensorslot-dtype (cdr a)) (rt/DT-F32)))
+              (invalid "invalid feature dtype, size, or parameter"))
+             (t (let* ((nan (bits->f64 9221120237041090560))
+                       (s (stats-chunks (rt/tensorslot-host-ptr (cdr a)) 0
+                                        (rt/tensorslot-numel (cdr a))
+                                        (make-stats 0 0.0 0.0 nan nan)))
+                       (r (alloc-1d st (rt/DT-F64) 5)))
+                  (if (eq (car r) 'err)
+                    r
+                    (let ((out (rt/tensorslot-host-ptr (cdr r))))
+                      (ffi-write-f64 out 0 (f64 (stats-count s)))
+                      (ffi-write-f64 out 8 (stats-mean s))
+                      (ffi-write-f64 out 16 (stats-m2 s))
+                      (ffi-write-f64 out 24 (stats-lo s))
+                      (ffi-write-f64 out 32 (stats-hi s))
+                      (ok-handle (cdr r)))))))))))
+
+  ;; Orders f32 bit patterns as integers: flipping the sign bit for positive
+  ;; values and every bit for negative ones preserves float order. Signed
+  ;; zeros canonicalize to +0.0 first, because -0.0 and +0.0 are one value
+  ;; and must produce one edge rather than shifting every positive bucket.
+  (def- f32-key ((bits i64)) -> i64
+    (let ((bits (if (fx= bits 2147483648) 0 bits)))
+      (if (fx= (fxand bits 2147483648) 0)
+        (fxor bits 2147483648)
+        (fxand (fx- -1 bits) 4294967295))))
+
+  ;; Inverts the ordered key back to the original f32 bits.
+  (def- key-f32 ((key i64)) -> i64
+    (if (not (fx= (fxand key 2147483648) 0))
+      (fxand key 2147483647)
+      (fxand (fx- -1 key) 4294967295)))
+
+  ;; Collects the finite sample as ordered keys, ignoring nonfinite values.
+  (def- finite-keys ((ptr int) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i n)
+      acc
+      (let ((bits (ffi-read-u32 ptr (fx* i 4))))
+        (finite-keys ptr (fx+ i 1) n
+                     (if (fx= (fxand bits 2139095040) 2139095040)
+                       acc
+                       (cons (f32-key bits) acc))))))
+
+  ;; Splits a list into alternating halves for the merge sort.
+  (def- split-keys ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (cond
+      ((null xs) (cons a b))
+      ((null (cdr xs)) (cons (cons (car xs) a) b))
+      (t (split-keys (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Merges two sorted key runs, accumulating in reverse to stay in tail calls.
+  (def- merge-keys ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (car a) (car b)) (merge-keys (cdr a) b (cons (car a) acc)))
+      (t (merge-keys a (cdr b) (cons (car b) acc)))))
+
+  ;; Sorts ordered keys in O(n log n); quantile samples can be large even
+  ;; though only a few interior edges survive.
+  (def- sort-keys ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-keys xs nil nil)))
+        (merge-keys (sort-keys (car halves)) (sort-keys (cdr halves)) nil))))
+
+  ;; Advances the sorted tail to a target position, so edge selection walks
+  ;; the sample once however many buckets the caller asked for.
+  (def- advance-keys ((xs (list i64)) (pos i64) (target i64)) -> (pair (list i64) i64)
+    (if (or (fx>= pos target) (null xs))
+      (cons xs pos)
+      (advance-keys (cdr xs) (fx+ pos 1) target)))
+
+  ;; Picks sorted[floor(i*n/k)] for interior i, skipping repeated edges. The
+  ;; bucket index jumps straight to the next distinct position, because k can
+  ;; dwarf n and a per-bucket loop would spin for billions of identical picks.
+  (def- quantile-edges ((xs (list i64)) (pos i64) (n i64) (k int) (i int)
+                         (prev i64) (acc (list i64))) -> (list i64)
+    (if (or (>= i k) (null xs))
+      (reverse acc)
+      (let* ((idx (fixnum-or (/ (* i n) k) 0))
+             (at (advance-keys xs pos idx))
+             (key (car (car at)))
+             (next (/ (+ (* (+ idx 1) k) (- n 1)) n)))
+        (quantile-edges (car at) (cdr at) n k (if (> next i) next (+ i 1)) key
+                        (if (fx= key prev) acc (cons key acc))))))
+
+  ;; Writes the surviving edges with their exact f32 bits.
+  (def- write-edges! ((out int) (keys (list i64)) (i i64)) -> i64 !ffi
+    (if (null keys)
+      0
+      (progn
+        (ffi-write-f32 out (fx* i 4) (f32-bits->f64 (key-f32 (car keys))))
+        (write-edges! out (cdr keys) (fx+ i 1)))))
+
+  ;; QUANTILE_BOUNDARIES sample num-buckets, fitting bucketize edges from the
+  ;; finite values. One bucket, or no finite values, needs no edges at all.
+  (def- verb-quantile-boundaries ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "QUANTILE_BOUNDARIES"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 2)) (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((k (parse-u64 (at args 1))))
+           (cond
+             ((eq (car k) 'none) (parse-err "invalid feature preprocessing arguments"))
+             ((or (= (cdr k) 0) (> (cdr k) 2147483647))
+              (invalid "invalid feature dtype, size, or parameter"))
+             (t (let ((a (tensor-ref st (car args))))
+                  (cond
+                    ((eq (car a) 'err) a)
+                    ((not (fx= (rt/tensorslot-dtype (cdr a)) (rt/DT-F32)))
+                     (invalid "invalid feature dtype, size, or parameter"))
+                    (t (let* ((keys (if (or (= (cdr k) 1) (fx= (rt/tensorslot-numel (cdr a)) 0))
+                                      nil
+                                      (sort-keys (finite-keys (rt/tensorslot-host-ptr (cdr a)) 0
+                                                              (rt/tensorslot-numel (cdr a)) nil))))
+                              (edges (quantile-edges keys 0 (len keys) (cdr k) 1 -1 nil))
+                              (r (alloc-1d st (rt/DT-F32) (len edges))))
+                         (if (eq (car r) 'err)
+                           r
+                           (progn
+                             (write-edges! (rt/tensorslot-host-ptr (cdr r)) edges 0)
+                             (ok-handle (cdr r))))))))))))))
+
+  ;; --- Dense transform ---
+
+  ;; Reads one f64 config field; rows hold fill, clip low/high, log flag,
+  ;; mode, center or minimum, scale or maximum, and epsilon.
+  (def- cfg-field ((cfg int) (col i64) (j i64)) -> f64 !ffi
+    (ffi-read-f64 cfg (fx* (fx+ (fx* col 8) j) 8)))
+
+  ;; Checks that all eight config fields are finite before any comparison.
+  (def- cfg-finite? ((cfg int) (col i64) (j i64)) -> bool !ffi
+    (or (fx>= j 8)
+        (and (finite-f64? (cfg-field cfg col j)) (cfg-finite? cfg col (fx+ j 1)))))
+
+  ;; Validates one config row and lowers mode 1 (mean/std) or mode 2
+  ;; (min/max) to a center with an epsilon-floored denominator.
+  (def- dense-col ((cfg int) (col i64)) -> (pair sym any) !ffi
+    (if (not (cfg-finite? cfg col 0))
+      (invalid "invalid feature dtype, size, or parameter")
+      (let* ((fill (cfg-field cfg col 0)) (lo (cfg-field cfg col 1))
+             (hi (cfg-field cfg col 2)) (log-flag (cfg-field cfg col 3))
+             (mode (cfg-field cfg col 4)) (a (cfg-field cfg col 5))
+             (b (cfg-field cfg col 6)) (eps (cfg-field cfg col 7))
+             (scale (if (f64= mode 2.0) (f64- b a) b)))
+        (if (or (f64> lo hi)
+                (not (or (f64= log-flag 0.0) (f64= log-flag 1.0)))
+                (not (or (f64= mode 0.0) (f64= mode 1.0) (f64= mode 2.0)))
+                (not (f64> eps 0.0))
+                (and (f64= mode 1.0) (f64< b 0.0))
+                (and (f64= mode 2.0) (f64< b a))
+                (not (finite-f64? scale)))
+          (invalid "invalid feature dtype, size, or parameter")
+          (rt/ok-val (make-densecol fill lo hi a (if (f64< scale eps) eps scale)
+                                    (f64= log-flag 1.0) (not (f64= mode 0.0))))))))
+
+  ;; Resolves each f32 column beside its config row, requiring one shared
+  ;; length, and returns the paired lists with that length.
+  (def- dense-cols ((st rt/RtState) (cfg int) (toks (list str)) (col i64)
+                    (slots (list rt/TensorSlot)) (cfgs (list DenseCol)) (n i64)) -> (pair sym any) !ffi
+    (if (null toks)
+      (rt/ok-val (cons (reverse slots) (cons (reverse cfgs) n)))
+      (let ((r (tensor-ref st (car toks))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((or (not (fx= (rt/tensorslot-dtype (cdr r)) (rt/DT-F32)))
+               (and (fx>= n 0) (not (fx= n (rt/tensorslot-numel (cdr r))))))
+           (invalid "invalid feature dtype, size, or parameter"))
+          (t (let ((c (dense-col cfg col)))
+               (if (eq (car c) 'err)
+                 c
+                 (dense-cols st cfg (cdr toks) (fx+ col 1) (cons (cdr r) slots)
+                             (cons (cdr c) cfgs) (rt/tensorslot-numel (cdr r))))))))))
+
+  ;; Transforms one value: fill nonfinite, clip, optionally log1p of the
+  ;; nonnegative part, then standardize or normalize. Nil means the result
+  ;; left the finite f32 range, which fails the whole verb.
+  (def- dense-one ((v f64) (c DenseCol)) -> (? f64)
+    (let* ((x (if (finite-f64? v) v (densecol-fill c)))
+           (x (if (f64< x (densecol-lo c)) (densecol-lo c) x))
+           (x (if (f64> x (densecol-hi c)) (densecol-hi c) x))
+           (x (if (densecol-use-log c) (featprep-log1p (if (f64> x 0.0) x 0.0)) x))
+           (x (if (densecol-normalize c)
+                (f64/ (f64- x (densecol-center c)) (densecol-denom c))
+                x)))
+      (if (or (not (finite-f64? x)) (f64> x 3.4028234663852886e38)
+              (f64< x -3.4028234663852886e38))
+        nil
+        x)))
+
+  ;; Writes one output row across the columns, which is the transpose from
+  ;; column inputs to the row-major dense matrix downstream kernels read.
+  (def- dense-row ((slots (list rt/TensorSlot)) (cfgs (list DenseCol))
+                   (out int) (row i64) (cols i64) (j i64)) -> bool !ffi
+    (if (null slots)
+      t
+      (let ((x (dense-one (ffi-read-f32 (rt/tensorslot-host-ptr (car slots)) (fx* row 4))
+                          (car cfgs))))
+        (if (null x)
+          nil
+          (progn
+            (ffi-write-f32 out (fx* (fx+ (fx* row cols) j) 4) x)
+            (dense-row (cdr slots) (cdr cfgs) out row cols (fx+ j 1)))))))
+
+  ;; Writes every row, stopping at the first out-of-range value so the caller
+  ;; can drop the partial output instead of publishing it.
+  (def- dense-rows ((slots (list rt/TensorSlot)) (cfgs (list DenseCol))
+                    (out int) (row i64) (n i64) (cols i64)) -> bool !ffi
+    (cond
+      ((fx>= row n) t)
+      ((dense-row slots cfgs out row cols 0) (dense-rows slots cfgs out (fx+ row 1) n cols))
+      (t nil)))
+
+  ;; DENSE_TRANSFORM params col..., with at most sixty f32 columns.
+  (def- verb-dense-transform ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "DENSE_TRANSFORM"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((or (fx< (len args) 2) (fx> (fx- (len args) 1) 60))
+       (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((cfg (tensor-ref st (car args))))
+           (cond
+             ((eq (car cfg) 'err) cfg)
+             ((or (not (fx= (rt/tensorslot-dtype (cdr cfg)) (rt/DT-F64)))
+                  (not (fx= (rt/tensorslot-numel (cdr cfg)) (fx* (fx- (len args) 1) 8))))
+              (invalid "invalid feature dtype, size, or parameter"))
+             (t (let ((cols (dense-cols st (rt/tensorslot-host-ptr (cdr cfg)) (cdr args) 0 nil nil -1)))
+                  (if (eq (car cols) 'err)
+                    cols
+                    (let* ((slots (car (cdr cols)))
+                           (cfgs (car (cdr (cdr cols))))
+                           (n (cdr (cdr (cdr cols))))
+                           (ncols (len slots)))
+                      (if (> n (/ (/ (MAX-SLOT-BYTES) 4) ncols))
+                        (invalid "invalid feature dtype, size, or parameter")
+                        (let ((r (alloc-1d st (rt/DT-F32) (fixnum-or (* n ncols) 0))))
+                          (cond
+                            ((eq (car r) 'err) r)
+                            ((dense-rows slots cfgs (rt/tensorslot-host-ptr (cdr r)) 0 n (len slots))
+                             (ok-handle (cdr r)))
+                            (t (progn
+                                 (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr r)))
+                                 (invalid "dense output exceeds finite f32 range")))))))))))))))
+
+  ;; --- CSR list slicing ---
+
+  ;; Chooses a row's window: the first or last limit values, with a limit past
+  ;; the row length simply keeping the whole row. Returns (start . length).
+  (def- slice-span ((off int) (row i64) (limit int) (last bool)) -> (pair i64 i64) !ffi
+    (let* ((start (offset-at off row))
+           (end (offset-at off (fx+ row 1)))
+           (len (fx- end start))
+           (kept (if (< limit len) (fixnum-or limit 0) len)))
+      (cons (if (and last (fx< kept len)) (fx- end kept) start) kept)))
+
+  ;; Counts or collects a window's first occurrences in encounter order. The
+  ;; seen map keys on exact 64-bit IDs, so sign bits never collide.
+  (def- dedup-window ((vals int) (i i64) (end i64) (seen (map int bool))
+                      (acc (list int))) -> (list int) !ffi
+    (if (fx>= i end)
+      (reverse acc)
+      (let ((x (word-at vals i)))
+        (if (map-has seen x)
+          (dedup-window vals (fx+ i 1) end seen acc)
+          (dedup-window vals (fx+ i 1) end (map-put seen x t) (cons x acc))))))
+
+  ;; Returns one row's surviving values, copied plainly or deduplicated.
+  (def- slice-row-values ((vals int) (span (pair i64 i64)) (unique bool)) -> (list int) !ffi
+    (if unique
+      (dedup-window vals (car span) (fx+ (car span) (cdr span)) (map) nil)
+      (copy-window vals (car span) (fx+ (car span) (cdr span)) nil)))
+
+  ;; Copies a window verbatim, duplicates included.
+  (def- copy-window ((vals int) (i i64) (end i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i end)
+      (reverse acc)
+      (copy-window vals (fx+ i 1) end (cons (word-at vals i) acc))))
+
+  ;; Scans the capped row lengths first, because the slot limit applies to the
+  ;; slice before deduplication shrinks it.
+  (def- slice-total ((off int) (row i64) (rows i64) (limit int) (acc int)) -> int !ffi
+    (if (fx>= row rows)
+      acc
+      (slice-total off (fx+ row 1) rows limit
+                   (+ acc (cdr (slice-span off row limit nil))))))
+
+  ;; Measures each row's surviving length so the packed output is exact;
+  ;; values are recomputed on the write pass rather than held for huge lists.
+  (def- slice-lengths ((vals int) (off int) (row i64) (rows i64) (limit int)
+                       (last bool) (unique bool) (acc (list i64)) (used i64)) -> (pair (list i64) i64) !ffi
+    (if (fx>= row rows)
+      (cons (reverse acc) used)
+      (let* ((span (slice-span off row limit last))
+             (n (if unique (len (slice-row-values vals span t)) (cdr span))))
+        (slice-lengths vals off (fx+ row 1) rows limit last unique
+                       (cons n acc) (fx+ used n)))))
+
+  ;; Writes one row's values at the packed cursor.
+  (def- write-values! ((out int) (xs (list int)) (i i64)) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn (word-put! out i (car xs)) (write-values! out (cdr xs) (fx+ i 1)))))
+
+  ;; Packs offsets and values together: rows+1 prefix offsets first, then the
+  ;; surviving values in row order.
+  (def- slice-write ((vals int) (off int) (out int) (row i64) (rows i64) (limit int)
+                     (last bool) (unique bool) (lengths (list i64)) (cursor i64)) -> i64 !ffi
+    (if (fx>= row rows)
+      cursor
+      (let* ((span (slice-span off row limit last))
+             (next (fx+ cursor (car lengths))))
+        (write-values! out (slice-row-values vals span unique) (fx+ (fx+ rows 1) cursor))
+        (word-put! out (fx+ row 1) next)
+        (slice-write vals off out (fx+ row 1) rows limit last unique (cdr lengths) next))))
+
+  ;; LIST_SLICE values offsets limit last unique. Slicing happens before
+  ;; deduplication, so a unique row can end up shorter than the limit.
+  (def- verb-list-slice ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "LIST_SLICE"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (fx= (len args) 5)) (parse-err "invalid feature preprocessing arguments"))
+      (t (let ((limit (parse-u64 (at args 2)))
+               (last (parse-u64 (at args 3)))
+               (unique (parse-u64 (at args 4))))
+           (if (or (eq (car limit) 'none) (eq (car last) 'none) (eq (car unique) 'none))
+             (parse-err "invalid feature preprocessing arguments")
+             (let ((vals (tensor-ref st (car args))))
+               (if (eq (car vals) 'err)
+                 vals
+                 (let ((off (tensor-ref st (at args 1))))
+                   (cond
+                     ((eq (car off) 'err) off)
+                     ((or (not (fx= (rt/tensorslot-dtype (cdr vals)) (rt/DT-I64)))
+                          (not (offsets-ok? (cdr off) (rt/tensorslot-numel (cdr vals))))
+                          (> (cdr last) 1) (> (cdr unique) 1))
+                      (invalid "invalid feature dtype, size, or parameter"))
+                     (t (let* ((rows (fx- (rt/tensorslot-numel (cdr off)) 1))
+                               (total (slice-total (rt/tensorslot-host-ptr (cdr off)) 0 rows
+                                                   (cdr limit) 0)))
+                          (if (> (+ rows 1 total) (/ (MAX-SLOT-BYTES) 8))
+                            (invalid "slice exceeds slot limit")
+                            (let* ((measured (slice-lengths (rt/tensorslot-host-ptr (cdr vals))
+                                                            (rt/tensorslot-host-ptr (cdr off))
+                                                            0 rows (cdr limit) (= (cdr last) 1)
+                                                            (= (cdr unique) 1) nil 0))
+                                   (r (alloc-1d st (rt/DT-I64)
+                                                (fx+ (fx+ rows 1) (cdr measured)))))
+                              (if (eq (car r) 'err)
+                                r
+                                (progn
+                                  (word-put! (rt/tensorslot-host-ptr (cdr r)) 0 0)
+                                  (slice-write (rt/tensorslot-host-ptr (cdr vals))
+                                               (rt/tensorslot-host-ptr (cdr off))
+                                               (rt/tensorslot-host-ptr (cdr r))
+                                               0 rows (cdr limit) (= (cdr last) 1)
+                                               (= (cdr unique) 1) (car measured) 0)
+                                  (ok-handle (cdr r)))))))))))))))))
+
+  ;; --- Inline feature payloads ---
+
+  ;; Decodes one hex digit, accepting either case and nothing else.
+  (def- hex-digit ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Checks the whole payload before allocating, so bad hex leaves no tensor.
+  (def- hex-ok? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (hex-digit (byte s i)) 0) (hex-ok? s (fx+ i 1) n))))
+
+  ;; Writes a validated hex payload as raw little-endian tensor bytes.
+  (def- hex-write! ((out int) (s str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u8 out i (fx+ (fx* (hex-digit (byte s (fx* i 2))) 16)
+                                 (hex-digit (byte s (fx+ (fx* i 2) 1)))))
+        (hex-write! out s (fx+ i 1) n))))
+
+  ;; LOAD_FEATURE dtype n [hex] carries a small host column inline, capped at
+  ;; 4096 payload bytes and limited to the dtypes preprocessing consumes.
+  (def- verb-load-feature ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err "LOAD_FEATURE"))
+      ((not (cpu-only st)) (invalid "feature preprocessing requires CPU backend"))
+      ((not (or (fx= (len args) 2) (fx= (len args) 3)))
+       (parse-err "invalid batch feature payload header"))
+      (t (let* ((dt (rt/dtype-from-str (car args)))
+                (n (parse-i64 (at args 1))))
+           (cond
+             ((or (eq (car n) 'none) (< (cdr n) 0)
+                  (not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))
+                           (fx= dt (rt/DT-I64)) (fx= dt (rt/DT-U8)))))
+              (parse-err "invalid batch feature payload header"))
+             ((> (cdr n) (/ 4096 (rt/dtype-size dt)))
+              (parse-err "invalid batch feature payload header"))
+             ((not (fx= (len args) (if (= (cdr n) 0) 2 3)))
+              (parse-err "invalid batch feature payload length"))
+             ((and (fx= (len args) 3)
+                   (not (= (len (at args 2)) (* (cdr n) (rt/dtype-size dt) 2))))
+              (parse-err "invalid batch feature payload length"))
+             ((and (fx= (len args) 3) (not (hex-ok? (at args 2) 0 (len (at args 2)))))
+              (parse-err "invalid batch feature payload byte"))
+             (t (let ((r (alloc-1d st dt (fixnum-or (cdr n) 0))))
+                  (if (eq (car r) 'err)
+                    r
+                    (progn
+                      (if (fx= (len args) 3)
+                        (hex-write! (rt/tensorslot-host-ptr (cdr r)) (at args 2) 0
+                                    (fixnum-or (* (cdr n) (rt/dtype-size dt)) 0))
+                        0)
+                      (ok-handle (cdr r)))))))))))
+
+  ;; --- Registration ---
+
+  ;; Registers every feature preprocessing verb, plus VOCAB_LOOKUP as an alias
+  ;; for the remap, and returns the extended registry.
+  (def register-featprep-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "HASH_IDS" verb-hash-ids))
+           (reg (rt/verb-register! reg "HASH_BYTES" verb-hash-bytes))
+           (reg (rt/verb-register! reg "HASH_BUCKET" verb-hash-bucket))
+           (reg (rt/verb-register! reg "HASHED_CROSS" verb-hashed-cross))
+           (reg (rt/verb-register! reg "VOCAB_BUILD" verb-vocab-build))
+           (reg (rt/verb-register! reg "VOCAB_REMAP" verb-vocab-remap))
+           (reg (rt/verb-register! reg "VOCAB_LOOKUP" verb-vocab-remap))
+           (reg (rt/verb-register! reg "DENSE_TRANSFORM" verb-dense-transform))
+           (reg (rt/verb-register! reg "DENSE_STATS" verb-dense-stats))
+           (reg (rt/verb-register! reg "QUANTILE_BOUNDARIES" verb-quantile-boundaries))
+           (reg (rt/verb-register! reg "LIST_SLICE" verb-list-slice)))
+      (rt/verb-register! reg "LOAD_FEATURE" verb-load-feature))))

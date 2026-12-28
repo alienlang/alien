@@ -1,0 +1,819 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_interact.aln -- CPU interaction runtime tests
+;;;
+;;; The tests drive the real Frozen Contract v1 registry. Forward results get
+;;; checked against hand values and an independent list reference; dot and
+;;; cross gradients also get central finite-difference checks for every input.
+
+(import cpu.rt_iface :as rt)
+(import cpu.interact :as ix)
+
+;; One fresh runtime state with every interaction verb registered.
+(struct Ctx
+  (st rt/RtState)
+  (reg rt/VerbRegistry))
+
+;; Builds a fresh context, which keeps tensor slots from leaking across tests.
+(def- new-ctx () -> Ctx (!ffi !dyn)
+  (make-ctx (rt/rt-state-new 2) (ix/register-interact-verbs! (rt/verb-registry-new))))
+
+;; Destroys a test context after its section finishes.
+(def- drop-ctx ((c Ctx)) -> i64 !ffi
+  (rt/rt-state-destroy! (ctx-st c)))
+
+;; Fails with a clear message when a condition doesn't hold.
+(def- need! ((where str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " where))))
+
+;; Returns the absolute value of a float.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Sums a list of check counts.
+(def- sum-ints ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ints (cdr xs) (fx+ acc (car xs)))))
+
+;; Checks two float lists element by element within tol, naming any mismatch.
+(def- close-loop ((where str) (a (list f64)) (b (list f64)) (i i64) (tol f64)) -> i64
+  (cond
+    ((null a) i)
+    ((and (not (null b)) (not (f64> (fabs (f64- (car a) (car b))) tol)))
+     (close-loop where (cdr a) (cdr b) (fx+ i 1) tol))
+    (t
+     (error (cat "FAIL: " where " at " (str i) " got " (format-sexp (car a))
+                 " want " (format-sexp (if (null b) 0.0 (car b))))))))
+
+;; Checks equal lengths first, then delegates to the element comparison.
+(def- close! ((where str) (a (list f64)) (b (list f64)) (tol f64)) -> i64
+  (if (fx= (length a) (length b))
+    (close-loop where a b 0 tol)
+    (error (cat "FAIL: " where " length " (str (length a)) " want " (str (length b))))))
+
+;; Checks bit-for-bit equality for ordinary floats by using zero tolerance.
+(def- exact! ((where str) (a (list f64)) (b (list f64))) -> i64
+  (close! where a b 0.0))
+
+;; Generates deterministic values that aren't exact in binary32.
+(def- gen-loop ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((q (fx- (fxmod (fx+ (fx* i 37) (fx* seed 11)) 23) 11)))
+      (gen-loop (fx+ i 1) n seed (cons (f64/ (f64 q) 7.0) acc)))))
+
+;; Generates n deterministic test values.
+(def- gen ((n i64) (seed i64)) -> (list f64)
+  (gen-loop 0 n seed (list)))
+
+;; Rounds a reference list the way storing it in the chosen dtype would.
+(def- rounded ((dt i64) (xs (list f64))) -> (list f64)
+  (if (null xs)
+    (list)
+    (cons (if (fx= dt 0) (f32-round (car xs)) (car xs)) (rounded dt (cdr xs)))))
+
+;; Replaces one float in a list, which finite differences use for perturbations.
+(def- set-nth ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- i 1) v))))
+
+;; Replaces one nested list without caring what the list contains.
+(def- set-nth-any ((xs (list any)) (i i64) (v any)) -> (list any)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (set-nth-any (cdr xs) (fx- i 1) v))))
+
+;; Builds a zero float list of length n.
+(def- zeros ((n i64)) -> (list f64)
+  (if (fx<= n 0) (list) (cons 0.0 (zeros (fx- n 1)))))
+
+;; Sums paired products to form a scalar loss from a forward output.
+(def- loss-loop ((g (list f64)) (y (list f64)) (acc f64)) -> f64
+  (if (null g) acc (loss-loop (cdr g) (cdr y) (f64+ acc (f64* (car g) (car y))))))
+
+;; Writes float values into a fresh tensor and returns its handle.
+(def- write-fs! ((p i64) (dt i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (if (fx= dt 0) (ffi-write-f32 p (fx* i 4) (car xs)) (ffi-write-f64 p (fx* i 8) (car xs)))
+      (write-fs! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocates a flat float tensor holding xs.
+(def- alloc-f ((c Ctx) (dt i64) (xs (list f64))) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) dt (list (length xs)) nil)))
+    (if (eq (car r) 'err)
+      (error "FAIL: float tensor allocation")
+      (progn (write-fs! (rt/tensorslot-host-ptr (cdr r)) dt xs 0)
+             (rt/tensorslot-handle (cdr r))))))
+
+;; Writes integer indices in the chosen integer dtype.
+(def- write-is! ((p i64) (dt i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (cond
+        ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) (car xs)))
+        ((fx= dt (rt/DT-I32)) (ffi-write-i32 p (fx* i 4) (car xs)))
+        (t (ffi-write-i32 p (fx* i 4) (car xs))))
+      (write-is! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocates a flat index tensor holding xs.
+(def- alloc-i ((c Ctx) (dt i64) (xs (list i64))) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) dt (list (length xs)) nil)))
+    (if (eq (car r) 'err)
+      (error "FAIL: index tensor allocation")
+      (progn (write-is! (rt/tensorslot-host-ptr (cdr r)) dt xs 0)
+             (rt/tensorslot-handle (cdr r))))))
+
+;; Frees one handle, treating the absent-handle value 0 as already free.
+(def- free-h ((c Ctx) (h i64)) -> i64 !ffi
+  (progn (if (fx= h 0) (rt/ok-val 0) (rt/rt-tensor-free! (ctx-st c) h)) 0))
+
+;; Frees a list of handles after a call helper reads its output.
+(def- free-all ((c Ctx) (hs (list i64))) -> i64 !ffi
+  (if (null hs) 0 (progn (free-h c (car hs)) (free-all c (cdr hs)))))
+
+;; Turns integer handles and dims into string wire arguments.
+(def- strs ((xs (list i64))) -> (list str)
+  (if (null xs) (list) (cons (str (car xs)) (strs (cdr xs)))))
+
+;; Dispatches one verb through the registry that the module populated.
+(def- call ((c Ctx) (verb str) (args (list i64))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb (strs args)))
+
+;; Unwraps a successful verb result or reports its error code and message.
+(def- ok-h ((where str) (r (pair sym any))) -> i64
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "FAIL: " where " returned " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Reads float elements [i..n) from tensor storage.
+(def- read-loop ((p i64) (dt i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-loop p dt (fx+ i 1) n
+               (cons (if (fx= dt 0) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))) acc))))
+
+;; Looks up a live tensor slot or fails the test.
+(def- slot ((c Ctx) (h i64)) -> any !ffi
+  (let ((r (rt/rt-tensor-get (ctx-st c) h)))
+    (if (eq (car r) 'ok) (cdr r) (error "FAIL: missing output tensor"))))
+
+;; Reads a whole float tensor back as a list.
+(def- read-f ((c Ctx) (h i64)) -> (list f64) !ffi
+  (let ((s (slot c h)))
+    (read-loop (rt/tensorslot-host-ptr s) (rt/tensorslot-dtype s) 0 (rt/tensorslot-numel s) (list))))
+
+;; Runs a verb, reads its float output, and frees every handle involved.
+(def- run-f ((c Ctx) (verb str) (args (list i64)) (owned (list i64))) -> (list f64) (!ffi !dyn)
+  (let* ((h (ok-h verb (call c verb args))) (ys (read-f c h)))
+    (free-h c h)
+    (free-all c owned)
+    ys))
+
+;; True when x appears in a string list.
+(def- member-s ((x str) (xs (list str))) -> bool
+  (if (null xs) nil (or (equal x (car xs)) (member-s x (cdr xs)))))
+
+;; Counts registered names that the module promises to provide.
+(def- names-loop ((want (list str)) (got (list str)) (n i64)) -> i64
+  (if (null want)
+    n
+    (names-loop (cdr want) got (fx+ n (need! (cat "registered " (car want))
+                                             (member-s (car want) got))))))
+
+;; Runs dot forward from lists; flags is empty for the legacy wire form.
+(def- dot-fwd ((c Ctx) (dt i64) (dense (list f64)) (sparse (list f64))
+               (nb i64) (nt i64) (nd i64) (flags (list i64))) -> (list f64) (!ffi !dyn)
+  (let* ((hd (alloc-f c dt dense)) (hs (alloc-f c dt sparse)))
+    (run-f c "INTERACT_DOT_FWD" (append (list hd hs nb nt nd) flags) (list hd hs))))
+
+;; Runs dot backward from lists and returns the packed gradient.
+(def- dot-bwd ((c Ctx) (dt i64) (dout (list f64)) (dense (list f64)) (sparse (list f64))
+               (nb i64) (nt i64) (nd i64) (flags (list i64))) -> (list f64) (!ffi !dyn)
+  (let* ((hg (alloc-f c dt dout)) (hd (alloc-f c dt dense)) (hs (alloc-f c dt sparse)))
+    (run-f c "INTERACT_DOT_BWD" (append (list hg hd hs nb nt nd) flags) (list hg hd hs))))
+
+;; Rounds one reference operation in f32 mode.
+(def- rr ((dt i64) (x f64)) -> f64
+  (if (fx= dt 0) (f32-round x) x))
+
+;; Loads one coordinate in the list reference; vector 0 is dense.
+(def- ref-vec ((dense (list f64)) (sparse (list f64)) (b i64) (nt i64)
+               (nd i64) (v i64) (k i64)) -> f64
+  (if (fx= v 0)
+    (nth (fx+ (fx* b nd) k) dense)
+    (nth (fx+ (fx* (fx+ (fx* b nt) (fx- v 1)) nd) k) sparse)))
+
+;; Computes one reference dot in ascending coordinate order.
+(def- ref-dot-k ((dt i64) (dense (list f64)) (sparse (list f64)) (b i64) (nt i64)
+                 (nd i64) (r i64) (col i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k nd)
+    acc
+    (ref-dot-k dt dense sparse b nt nd r col (fx+ k 1)
+               (rr dt (f64+ acc (rr dt (f64* (ref-vec dense sparse b nt nd r k)
+                                             (ref-vec dense sparse b nt nd col k))))))))
+
+;; Gives the reference first column for a row and flag set.
+(def- ref-start ((tri i64) (diag i64) (r i64)) -> i64
+  (if (fx= tri 0) (fx+ r (if (fx= diag 1) 0 1)) 0))
+
+;; Gives the reference exclusive last column for a row.
+(def- ref-end ((nt i64) (tri i64) (diag i64) (r i64)) -> i64
+  (if (fx= tri 0) (fx+ nt 1) (fx+ r (if (fx= diag 1) 1 0))))
+
+;; Walks reference pairs in row-major order, collecting them in reverse.
+(def- ref-pairs ((dt i64) (dense (list f64)) (sparse (list f64)) (b i64) (nt i64)
+                 (nd i64) (tri i64) (diag i64) (r i64) (col i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((fx> r nt) (reverse acc))
+    ((fx>= col (ref-end nt tri diag r))
+     (ref-pairs dt dense sparse b nt nd tri diag (fx+ r 1) (ref-start tri diag (fx+ r 1)) acc))
+    (t (ref-pairs dt dense sparse b nt nd tri diag r (fx+ col 1)
+                  (cons (ref-dot-k dt dense sparse b nt nd r col 0 0.0) acc)))))
+
+;; Extracts one dense row for the concat part of the reference.
+(def- slice ((xs (list f64)) (i i64) (n i64)) -> (list f64)
+  (if (fx>= i n) (list) (cons (nth i xs) (slice xs (fx+ i 1) n))))
+
+;; Computes the whole reference dot output batch by batch.
+(def- ref-dot ((dt i64) (dense (list f64)) (sparse (list f64)) (cfg (list i64)) (b i64)) -> (list f64)
+  (if (fx>= b (nth 0 cfg))
+    (list)
+    (let* ((nt (nth 1 cfg)) (nd (nth 2 cfg))
+           (prefix (if (fx= (nth 5 cfg) 1) (slice dense (fx* b nd) (fx+ (fx* b nd) nd)) (list)))
+           (pairs (ref-pairs dt dense sparse b nt nd (nth 3 cfg) (nth 4 cfg)
+                             0 (ref-start (nth 3 cfg) (nth 4 cfg) 0) (list))))
+      (append prefix (append pairs (ref-dot dt dense sparse cfg (fx+ b 1)))))))
+
+;; Checks one dot configuration exactly in f32 and f64.
+(def- dot-config ((c Ctx) (cfg (list i64))) -> i64 (!ffi !dyn)
+  (let* ((dense (gen (fx* (nth 0 cfg) (nth 2 cfg)) 3))
+         (sparse (gen (fx* (fx* (nth 0 cfg) (nth 1 cfg)) (nth 2 cfg)) 9))
+         (flags (list (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)))
+         (f32 (exact! (cat "dot f32 " (format-sexp cfg))
+                      (dot-fwd c 0 dense sparse (nth 0 cfg) (nth 1 cfg) (nth 2 cfg) flags)
+                      (ref-dot 0 (rounded 0 dense) (rounded 0 sparse) cfg 0)))
+         (f64 (exact! (cat "dot f64 " (format-sexp cfg))
+                      (dot-fwd c 1 dense sparse (nth 0 cfg) (nth 1 cfg) (nth 2 cfg) flags)
+                      (ref-dot 1 dense sparse cfg 0))))
+    (fx+ f32 f64)))
+
+;; Runs every dot configuration in a list.
+(def- dot-configs ((c Ctx) (cfgs (list any)) (n i64)) -> i64 (!ffi !dyn)
+  (if (null cfgs) n (dot-configs c (cdr cfgs) (fx+ n (dot-config c (car cfgs))))))
+
+;; Forms the scalar dot loss for one pair of possibly perturbed inputs.
+(def- dot-loss ((c Ctx) (dense (list f64)) (sparse (list f64)) (dout (list f64))
+                (cfg (list i64))) -> f64 (!ffi !dyn)
+  (loss-loop dout
+             (dot-fwd c 1 dense sparse (nth 0 cfg) (nth 1 cfg) (nth 2 cfg)
+                      (list (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)))
+             0.0))
+
+;; Central-differences every dense and sparse element against the gradient.
+(def- dot-fd-loop ((c Ctx) (dense (list f64)) (sparse (list f64)) (dout (list f64))
+                   (grad (list f64)) (cfg (list i64)) (p i64)) -> i64 (!ffi !dyn)
+  (if (fx>= p (length grad))
+    p
+    (let* ((eps 0.00001) (dn (length dense))
+           (plus (if (fx< p dn)
+                   (dot-loss c (set-nth dense p (f64+ (nth p dense) eps)) sparse dout cfg)
+                   (dot-loss c dense (set-nth sparse (fx- p dn)
+                                              (f64+ (nth (fx- p dn) sparse) eps)) dout cfg)))
+           (minus (if (fx< p dn)
+                    (dot-loss c (set-nth dense p (f64- (nth p dense) eps)) sparse dout cfg)
+                    (dot-loss c dense (set-nth sparse (fx- p dn)
+                                               (f64- (nth (fx- p dn) sparse) eps)) dout cfg)))
+           (fd (f64/ (f64- plus minus) (f64* 2.0 eps))))
+      (need! (cat "dot finite difference " (format-sexp cfg) " at " (str p)
+                  " got " (format-sexp (nth p grad)) " fd " (format-sexp fd))
+             (not (f64> (fabs (f64- (nth p grad) fd)) 0.00000001)))
+      (dot-fd-loop c dense sparse dout grad cfg (fx+ p 1)))))
+
+;; Runs a full dot gradient check for one configuration.
+(def- dot-fd ((c Ctx) (cfg (list i64))) -> i64 (!ffi !dyn)
+  (let* ((dense (gen (fx* (nth 0 cfg) (nth 2 cfg)) 5))
+         (sparse (gen (fx* (fx* (nth 0 cfg) (nth 1 cfg)) (nth 2 cfg)) 13))
+         (flags (list (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)))
+         (out (dot-fwd c 1 dense sparse (nth 0 cfg) (nth 1 cfg) (nth 2 cfg) flags))
+         (dout (gen (length out) 21))
+         (grad (dot-bwd c 1 dout dense sparse (nth 0 cfg) (nth 1 cfg) (nth 2 cfg) flags)))
+    (dot-fd-loop c dense sparse dout grad cfg 0)))
+
+;; Runs dot gradient checks for a list of configurations.
+(def- dot-fds ((c Ctx) (cfgs (list any)) (n i64)) -> i64 (!ffi !dyn)
+  (if (null cfgs) n (dot-fds c (cdr cfgs) (fx+ n (dot-fd c (car cfgs))))))
+
+;; Checks shapes, NaN-prefix bits, spare tails, and the legacy hand example.
+(def- dot-basics ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hd (alloc-f c 0 (list 1.0 2.0 3.0 99.0)))
+         (hs (alloc-f c 0 (list 4.0 5.0 6.0 0.0 1.0 0.0 88.0)))
+         (h (ok-h "legacy dot" (call c "INTERACT_DOT_FWD" (list hd hs 1 2 3))))
+         (s (slot c h))
+         (a (need! "legacy dot shape" (equal (rt/tensorslot-shape s) (list 1 6))))
+         (b (need! "legacy dot dtype" (fx= (rt/tensorslot-dtype s) (rt/DT-F32))))
+         (d (exact! "legacy dot values with spare tails" (read-f c h)
+                    (list 1.0 2.0 3.0 32.0 2.0 5.0)))
+         (_f (free-all c (list h hd hs)))
+         (hg (alloc-f c 0 (list 1.0 0.0 0.0 1.0 2.0 3.0)))
+         (hd2 (alloc-f c 0 (list 1.0 2.0 3.0)))
+         (hs2 (alloc-f c 0 (list 4.0 5.0 6.0 0.0 1.0 0.0)))
+         (hb (ok-h "legacy dot bwd" (call c "INTERACT_DOT_BWD" (list hg hd2 hs2 1 2 3))))
+         (e (need! "packed backward shape" (equal (rt/tensorslot-shape (slot c hb)) (list 9))))
+         (f (exact! "legacy dot backward values" (read-f c hb)
+                    (list 5.0 7.0 6.0 1.0 5.0 3.0 14.0 19.0 24.0)))
+         (_g (free-all c (list hb hg hd2 hs2))))
+    (sum-ints (list a b d e f (dot-nan-prefix c) (dot-order c)) 0)))
+
+;; Pins lower-triangle and diagonal pair order with small hand values.
+(def- dot-order ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((dense (list 1.0 2.0)) (sparse (list 3.0 4.0 5.0 6.0))
+         (a (exact! "lower diagonal order" (dot-fwd c 1 dense sparse 1 2 2 (list 1 1 0))
+                    (list 5.0 11.0 25.0 17.0 39.0 61.0)))
+         (b (exact! "upper diagonal order" (dot-fwd c 1 dense sparse 1 2 2 (list 0 1 0))
+                    (list 5.0 11.0 17.0 25.0 39.0 61.0)))
+         (large (dot-fwd c 0 (gen (fx* 64 32) 2) (gen (fx* (fx* 64 26) 32) 6)
+                         64 26 32 (list)))
+         (d (need! "standard RecSys shape length" (fx= (length large) (fx* 64 383)))))
+    (sum-ints (list a b d) 0)))
+
+;; Writes a NaN payload directly and checks concat copies it byte for byte.
+(def- dot-nan-prefix ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hd (alloc-f c 0 (list 1.0 2.0))) (hs (alloc-f c 0 (list 1.0 1.0)))
+         (p (rt/tensorslot-host-ptr (slot c hd))))
+    (ffi-write-i32 p 0 2143289374)
+    (let* ((h (ok-h "NaN prefix" (call c "INTERACT_DOT_FWD" (list hd hs 1 1 2))))
+           (bits (ffi-read-u32 (rt/tensorslot-host-ptr (slot c h)) 0))
+           (n (need! "NaN payload preserved" (fx= bits 2143289374))))
+      (free-all c (list h hd hs))
+      n)))
+
+;; Cross inputs travel together as (x0 xl w bias), with empty bias meaning none.
+(def- cross-handles ((c Ctx) (dt i64) (ins (list any))) -> (list i64) !ffi
+  (list (alloc-f c dt (nth 0 ins)) (alloc-f c dt (nth 1 ins))
+        (alloc-f c dt (nth 2 ins))
+        (if (null (nth 3 ins)) 0 (alloc-f c dt (nth 3 ins)))))
+
+;; Runs one cross forward variant from its four input lists.
+(def- cross-fwd ((c Ctx) (verb str) (dt i64) (ins (list any))
+                 (nb i64) (nd i64)) -> (list f64) (!ffi !dyn)
+  (let ((hs (cross-handles c dt ins)))
+    (run-f c verb (append hs (list nb nd)) hs)))
+
+;; Runs one cross backward variant and returns its packed gradient.
+(def- cross-bwd ((c Ctx) (verb str) (dt i64) (dout (list f64)) (ins (list any))
+                 (nb i64) (nd i64)) -> (list f64) (!ffi !dyn)
+  (let* ((hg (alloc-f c dt dout)) (hs (cross-handles c dt ins)))
+    (run-f c verb (append (cons hg hs) (list nb nd)) (cons hg hs))))
+
+;; Finds which cross input and offset a packed gradient position names.
+(def- locate ((ins (list any)) (p i64) (which i64)) -> (pair i64 i64)
+  (if (fx< p (length (nth which ins)))
+    (cons which p)
+    (locate ins (fx- p (length (nth which ins))) (fx+ which 1))))
+
+;; Forms the scalar cross loss for possibly perturbed inputs.
+(def- cross-loss ((c Ctx) (verb str) (ins (list any)) (dout (list f64))
+                  (nb i64) (nd i64)) -> f64 (!ffi !dyn)
+  (loss-loop dout (cross-fwd c verb 1 ins nb nd) 0.0))
+
+;; Central-differences every cross input, weights and bias included.
+(def- cross-fd-loop ((c Ctx) (verb str) (ins (list any)) (dout (list f64))
+                     (grad (list f64)) (nb i64) (nd i64) (p i64)) -> i64 (!ffi !dyn)
+  (if (fx>= p (length grad))
+    p
+    (let* ((eps 0.00001) (where (locate ins p 0)) (which (car where)) (i (cdr where))
+           (xs (nth which ins))
+           (plus (cross-loss c verb (set-nth-any ins which
+                                                 (set-nth xs i (f64+ (nth i xs) eps)))
+                             dout nb nd))
+           (minus (cross-loss c verb (set-nth-any ins which
+                                                  (set-nth xs i (f64- (nth i xs) eps)))
+                              dout nb nd))
+           (fd (f64/ (f64- plus minus) (f64* 2.0 eps))))
+      (need! (cat verb " finite difference at " (str p) " got " (format-sexp (nth p grad))
+                  " fd " (format-sexp fd))
+             (not (f64> (fabs (f64- (nth p grad) fd)) 0.00000001)))
+      (cross-fd-loop c verb ins dout grad nb nd (fx+ p 1)))))
+
+;; Runs hand, f32, absent-bias, and finite-difference cross checks.
+(def- cross-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hand (list (list 2.0 3.0) (list 1.0 -1.0) (list 1.0 2.0 3.0 4.0) (list 0.5 -0.5)))
+         (a (exact! "DCNv2 hand forward" (cross-fwd c "INTERACT_CROSS_FWD" 1 hand 1 2)
+                    (list 0.0 -5.5)))
+         (hand1 (list (list 2.0 3.0) (list 1.0 -1.0) (list 2.0 -1.0) (list 0.5 -0.5)))
+         (b (exact! "DCN v1 hand forward" (cross-fwd c "INTERACT_CROSS_V1_FWD" 1 hand1 1 2)
+                    (list 7.5 7.5)))
+         (ins (list (gen 15 2) (gen 15 7) (gen 25 11) (gen 5 17)))
+         (dout (gen 15 23))
+         (fd (cross-fd-loop c "INTERACT_CROSS_FWD" ins dout
+                            (cross-bwd c "INTERACT_CROSS_BWD" 1 dout ins 3 5) 3 5 0))
+         (ins1 (list (gen 15 3) (gen 15 8) (gen 5 12) (gen 5 19)))
+         (fd1 (cross-fd-loop c "INTERACT_CROSS_V1_FWD" ins1 dout
+                             (cross-bwd c "INTERACT_CROSS_V1_BWD" 1 dout ins1 3 5) 3 5 0))
+         (no-bias (set-nth-any ins 3 (list)))
+         (zero-bias (set-nth-any ins 3 (zeros 5)))
+         (d (close! "absent bias equals zero bias"
+                    (cross-fwd c "INTERACT_CROSS_FWD" 1 no-bias 3 5)
+                    (cross-fwd c "INTERACT_CROSS_FWD" 1 zero-bias 3 5) 0.0))
+         (e (close! "DCNv2 f32 close to f64" (cross-fwd c "INTERACT_CROSS_FWD" 0 ins 3 5)
+                    (cross-fwd c "INTERACT_CROSS_FWD" 1 ins 3 5) 0.00001))
+         (g (close! "absent bias backward equals zero bias"
+                    (cross-bwd c "INTERACT_CROSS_BWD" 1 dout no-bias 3 5)
+                    (cross-bwd c "INTERACT_CROSS_BWD" 1 dout zero-bias 3 5) 0.0))
+         (f (close! "DCNv2 f32 backward close to f64"
+                    (cross-bwd c "INTERACT_CROSS_BWD" 0 dout ins 3 5)
+                    (cross-bwd c "INTERACT_CROSS_BWD" 1 dout ins 3 5) 0.00001)))
+    (sum-ints (list a b fd fd1 d e f g) 0)))
+
+;; Runs pool forward or backward from lists.
+(def- pool-call ((c Ctx) (bwd i64) (dout (list f64)) (x (list f64))
+                 (nb i64) (nf i64) (nd i64) (mode i64)) -> (list f64) (!ffi !dyn)
+  (let* ((hx (alloc-f c 1 x)) (hg (if (fx= bwd 1) (alloc-f c 1 dout) 0)))
+    (if (fx= bwd 1)
+      (run-f c "INTERACT_POOL_BWD" (list hg hx nb nf nd mode) (list hg hx))
+      (run-f c "INTERACT_POOL_FWD" (list hx nb nf nd mode) (list hx)))))
+
+;; Checks sum, mean, and first-max pooling in both directions.
+(def- pool-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((x (list 1.0 4.0 3.0 4.0 2.0 -1.0))
+         (a (exact! "pool sum" (pool-call c 0 (list) x 1 3 2 0) (list 6.0 7.0)))
+         (b (close! "pool mean" (pool-call c 0 (list) x 1 3 2 1)
+                    (list 2.0 (f64/ 7.0 3.0)) 0.0))
+         (d (exact! "pool max" (pool-call c 0 (list) x 1 3 2 2) (list 3.0 4.0)))
+         (e (exact! "pool sum bwd" (pool-call c 1 (list 2.0 5.0) x 1 3 2 0)
+                    (list 2.0 5.0 2.0 5.0 2.0 5.0)))
+         (f (close! "pool mean bwd" (pool-call c 1 (list 3.0 6.0) x 1 3 2 1)
+                    (list 1.0 2.0 1.0 2.0 1.0 2.0) 0.0))
+         (g (exact! "pool max bwd keeps first tie" (pool-call c 1 (list 2.0 5.0) x 1 3 2 2)
+                    (list 0.0 5.0 2.0 0.0 0.0 0.0))))
+    (sum-ints (list a b d e f g) 0)))
+
+;; Checks row concat and its packed split backward.
+(def- concat-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((ha (alloc-f c 1 (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (hb (alloc-f c 1 (list 10.0 20.0)))
+         (a (exact! "concat forward"
+                    (run-f c "INTERACT_CONCAT_FWD" (list ha hb 2 3 1) (list ha hb))
+                    (list 1.0 2.0 3.0 10.0 4.0 5.0 6.0 20.0)))
+         (hg (alloc-f c 1 (list 1.0 2.0 3.0 10.0 4.0 5.0 6.0 20.0)))
+         (b (exact! "concat backward"
+                    (run-f c "INTERACT_CONCAT_BWD" (list hg 2 3 1) (list hg))
+                    (list 1.0 2.0 3.0 4.0 5.0 6.0 10.0 20.0))))
+    (fx+ a b)))
+
+;; Runs gather in one index dtype so all three dtypes get the same check.
+(def- gather-dtype ((c Ctx) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((table (list 1.0 2.0 3.0 4.0 5.0 6.0))
+         (ht (alloc-f c 1 table)) (hi (alloc-i c dt (list 2 0 2)))
+         (a (exact! (cat "gather dtype " (str dt))
+                    (run-f c "INTERACT_GATHER_FWD" (list ht hi 3 1 3 2) (list ht hi))
+                    (list 5.0 6.0 1.0 2.0 5.0 6.0)))
+         (hg (alloc-f c 1 (list 1.0 10.0 2.0 20.0 4.0 40.0)))
+         (hi2 (alloc-i c dt (list 2 0 2)))
+         (b (exact! (cat "gather backward dtype " (str dt))
+                    (run-f c "INTERACT_GATHER_BWD" (list hg hi2 3 1 3 2) (list hg hi2))
+                    (list 2.0 20.0 0.0 0.0 5.0 50.0))))
+    (fx+ a b)))
+
+;; Checks fused gather-dot against plain gather followed by dot.
+(def- gather-dot-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((dense (gen 6 4)) (table (gen 15 8)) (idx (list 4 0 2 2 1 4))
+         (ht (alloc-f c 1 table)) (hi (alloc-i c (rt/DT-I32) idx))
+         (sparse (run-f c "INTERACT_GATHER_FWD" (list ht hi 5 2 3 3) (list ht hi)))
+         (hd (alloc-f c 1 dense)) (ht2 (alloc-f c 1 table)) (hi2 (alloc-i c (rt/DT-I32) idx))
+         (fused (run-f c "INTERACT_GATHER_DOT_FWD"
+                       (list hd ht2 hi2 5 2 3 3 1 1 0) (list hd ht2 hi2)))
+         (a (exact! "gather-dot forward" fused
+                    (dot-fwd c 1 dense sparse 2 3 3 (list 1 1 0))))
+         (dout (gen (length fused) 15))
+         (plain (dot-bwd c 1 dout dense sparse 2 3 3 (list 1 1 0)))
+         (hg (alloc-f c 1 dout)) (hd2 (alloc-f c 1 dense))
+         (ht3 (alloc-f c 1 table)) (hi3 (alloc-i c (rt/DT-I64) idx))
+         (grad (run-f c "INTERACT_GATHER_DOT_BWD"
+                      (list hg hd2 ht3 hi3 5 2 3 3 1 1 0) (list hg hd2 ht3 hi3)))
+         (b (need! "gather-dot packed length" (fx= (length grad) 21)))
+         (d (exact! "gather-dot d_dense" (slice grad 0 6) (slice plain 0 6)))
+         (hg2 (alloc-f c 1 (slice plain 6 24))) (hi4 (alloc-i c (rt/DT-I32) idx))
+         (dtable (run-f c "INTERACT_GATHER_BWD" (list hg2 hi4 5 2 3 3) (list hg2 hi4)))
+         (e (exact! "gather-dot d_table" (slice grad 6 21) dtable)))
+    (sum-ints (list a b d e) 0)))
+
+;; Checks one result is an error with the expected stable code.
+(def- err! ((where str) (r (pair sym any)) (code str)) -> i64
+  (need! (cat where " should return " code
+              (if (eq (car r) 'err) (cat ", got " (rt/rterr-code (cdr r))) ", got ok"))
+         (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; Checks validation errors, empty shapes, and unknown verbs.
+(def- error-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hf (alloc-f c 0 (list 1.0 2.0))) (hg (alloc-f c 1 (list 1.0 2.0)))
+         (hi (alloc-i c (rt/DT-I32) (list 0 1)))
+         (a (err! "arity" (call c "INTERACT_DOT_FWD" (list hf)) "ERR_INVALID_ARG"))
+         (b (err! "stale handle" (call c "INTERACT_DOT_FWD" (list 999 hf 1 1 2))
+                  "ERR_STALE_HANDLE"))
+         (d (err! "mixed dtypes" (call c "INTERACT_DOT_FWD" (list hf hg 1 1 2)) "ERR_INVALID_ARG"))
+         (e (err! "integer float input" (call c "INTERACT_DOT_FWD" (list hi hi 1 1 2))
+                  "ERR_INVALID_ARG"))
+         (f (err! "too small" (call c "INTERACT_DOT_FWD" (list hf hf 2 2 2)) "ERR_RANGE"))
+         (g (err! "negative dim" (call c "INTERACT_DOT_FWD" (list hf hf -1 1 2)) "ERR_INVALID_ARG"))
+         (h (err! "bad flag" (call c "INTERACT_DOT_FWD" (list hf hf 1 1 2 2 0 1)) "ERR_INVALID_ARG"))
+         (i (err! "overflowing dims"
+                  (call c "INTERACT_DOT_FWD" (list hf hf 1000000000000 1 1000000000))
+                  "ERR_INVALID_ARG"))
+         (j (err! "bad pool mode" (call c "INTERACT_POOL_FWD" (list hf 1 1 2 3)) "ERR_INVALID_ARG"))
+         (k (err! "mean needs features" (call c "INTERACT_POOL_FWD" (list hf 1 0 2 1))
+                  "ERR_INVALID_ARG"))
+         (l (err! "stale bias" (call c "INTERACT_CROSS_FWD" (list hf hf hf 999 1 2))
+                  "ERR_STALE_HANDLE"))
+         (m (err! "unknown verb" (call c "INTERACT_NOPE" (list)) "ERR_UNKNOWN_VERB"))
+         (_f (free-all c (list hf hg hi))))
+    (sum-ints (list a b d e f g h i j k l m (index-errors c) (cross-name-tests c) (empty-tests c)) 0)))
+
+;; Checks negative, out-of-range, huge, and mistyped gather indices.
+(def- index-errors ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((ht (alloc-f c 1 (list 1.0 2.0 3.0 4.0)))
+         (neg (alloc-i c (rt/DT-I32) (list -1)))
+         (a (err! "negative index" (call c "INTERACT_GATHER_FWD" (list ht neg 2 1 1 2)) "ERR_RANGE"))
+         (big (alloc-i c (rt/DT-U32) (list 2)))
+         (b (err! "index at row count" (call c "INTERACT_GATHER_FWD" (list ht big 2 1 1 2))
+                  "ERR_RANGE"))
+         (huge (alloc-i c (rt/DT-I64) (list 0)))
+         (p (rt/tensorslot-host-ptr (slot c huge))))
+    (ffi-write-u8 p 7 64)
+    (let* ((d (err! "huge i64 index doesn't trap"
+                    (call c "INTERACT_GATHER_FWD" (list ht huge 2 1 1 2)) "ERR_RANGE"))
+           (hf (alloc-f c 1 (list 0.0)))
+           (e (err! "float indices" (call c "INTERACT_GATHER_FWD" (list ht hf 2 1 1 2))
+                    "ERR_INVALID_ARG"))
+           (_f (free-all c (list ht neg big huge hf))))
+      (sum-ints (list a b d e) 0))))
+
+;; One cross stale-bias error, checked for the verb name it carries.
+(def- cross-name! ((c Ctx) (verb str) (args (list i64))) -> i64 (!ffi !dyn)
+  (let ((r (call c verb args)))
+    (need! (cat verb " error names itself cleanly")
+           (and (eq (car r) 'err)
+                (fx>= (string-find (rt/rterr-msg (cdr r)) verb 0) 0)
+                (fx< (string-find (rt/rterr-msg (cdr r)) "(car" 0) 0)))))
+
+;; All four cross verbs name themselves in errors, with no Lisp source leaking
+;; into the text a caller reads.
+(def- cross-name-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let ((hf (alloc-f c 0 (list 1.0 2.0))))
+    (sum-ints (list (cross-name! c "INTERACT_CROSS_FWD" (list hf hf hf 999 1 2))
+                    (cross-name! c "INTERACT_CROSS_BWD" (list hf hf hf hf 999 1 2))
+                    (cross-name! c "INTERACT_CROSS_V1_FWD" (list hf hf hf 999 1 2))
+                    (cross-name! c "INTERACT_CROSS_V1_BWD" (list hf hf hf hf 999 1 2)))
+              0)))
+
+;; Checks zero batches, tables, widths, and feature counts where they're legal.
+(def- empty-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((a (need! "zero batch dot" (null (dot-fwd c 1 (list) (list) 0 3 5 (list)))))
+         (b (exact! "zero tables dot" (dot-fwd c 1 (list 1.0 2.0) (list) 1 0 2 (list))
+                    (list 1.0 2.0)))
+         (d (exact! "zero width dot" (dot-fwd c 1 (list) (list) 2 2 0 (list))
+                    (list 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (e (need! "zero width backward" (null (dot-bwd c 1 (zeros 6) (list) (list) 2 2 0 (list)))))
+         (ins (list (list) (list) (gen 9 4) (gen 3 5)))
+         (f (exact! "zero batch cross backward"
+                    (cross-bwd c "INTERACT_CROSS_BWD" 1 (list) ins 0 3) (zeros 12)))
+         (g (exact! "empty sum pool" (pool-call c 0 (list) (list) 2 0 3 0) (zeros 6)))
+         (ha (alloc-f c 1 (list 1.0 2.0))) (hb (alloc-f c 1 (list)))
+         (h (exact! "zero width concat"
+                    (run-f c "INTERACT_CONCAT_FWD" (list ha hb 2 1 0) (list ha hb))
+                    (list 1.0 2.0))))
+    (sum-ints (list a b d e f g h) 0)))
+
+;; One raw-string dispatch, for wire tokens no integer list could carry.
+(def- call-strs ((c Ctx) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb args))
+
+;; Strict wire integers, division-first size checks in every family, and a
+;; fused gather-dot whose output can't allocate after its scratch exists.
+;; No verb here takes a float scalar, so float spellings are simply bad
+;; integers. The scratch itself is host memory the state doesn't own, which
+;; means a leak on that path would survive the state and fail Memcheck.
+(def- hardening-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hf (alloc-f c 0 (list 1.0 2.0)))
+         (hi (alloc-i c (rt/DT-I32) (list 0)))
+         (a (err! "float-spelled dim"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "1.5" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (b (err! "exponent dim"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "1e3" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (d (err! "signed-plus dim"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "+1" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (e (err! "dim past the safe range"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "1152921504606846976" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (f (err! "dim with a suffix"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "1x" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (g (err! "cross weight overflow"
+                  (call c "INTERACT_CROSS_FWD" (list hf hf hf 0 1 1000000000)) "ERR_INVALID_ARG"))
+         (h (err! "pool overflow"
+                  (call c "INTERACT_POOL_FWD" (list hf 1000000000 1000000000 1 0)) "ERR_INVALID_ARG"))
+         (i (err! "concat overflow"
+                  (call c "INTERACT_CONCAT_FWD" (list hf hf 1000000000 1000000000 1)) "ERR_INVALID_ARG"))
+         (j (err! "gather table overflow"
+                  (call c "INTERACT_GATHER_FWD" (list hf hi 1000000000 1 1 1000000000)) "ERR_INVALID_ARG"))
+         ;; Zero width keeps the inputs tiny while 200000 tables still make
+         ;; about 2e10 pairs, so the output passes the size checks and then
+         ;; fails the runtime's byte cap with scratch already allocated.
+         (idx-r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-I32) (list 200000) nil))
+         (idx (rt/tensorslot-handle (cdr idx-r)))
+         (empty (alloc-f c 1 (list)))
+         (k (err! "gather-dot output past the byte cap frees its scratch"
+                  (call c "INTERACT_GATHER_DOT_FWD" (list empty empty idx 1 1 200000 0)) "ERR_OOM"))
+         (_f (free-all c (list hf hi idx empty))))
+    (sum-ints (list a b d e f g h i j k) 0)))
+
+;; Handle spellings and the bias size guard. A bias one element short of D
+;; must refuse before the kernel reads it, "h:" prefixes work for tensors
+;; and the optional bias alike, handles at or past 2^60 are stale however
+;; they're spelled, and dims stay strict integers.
+(def- handle-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((hf (alloc-f c 1 (list 1.0 2.0)))
+         (short (alloc-f c 1 (list 0.5)))
+         (bias (alloc-f c 1 (list 0.5 -0.5)))
+         (a (err! "bias one element short of D"
+                  (call c "INTERACT_CROSS_V1_FWD" (list hf hf hf short 1 2)) "ERR_RANGE"))
+         (hd (ok-h "prefixed dot handles"
+                   (call-strs c "INTERACT_DOT_FWD"
+                              (list (cat "h:" (str hf)) (cat "h:" (str hf)) "1" "1" "2"))))
+         (b (exact! "prefixed handles compute" (read-f c hd) (list 1.0 2.0 5.0)))
+         (hc (ok-h "prefixed bias handle"
+                   (call-strs c "INTERACT_CROSS_V1_FWD"
+                              (list (str hf) (str hf) (str hf) (cat "h:" (str bias)) "1" "2"))))
+         (d (exact! "prefixed bias computes" (read-f c hc) (list 6.5 11.5)))
+         (e (err! "handle at 2^60"
+                  (call-strs c "INTERACT_DOT_FWD"
+                             (list "1152921504606846976" (str hf) "1" "1" "2"))
+                  "ERR_STALE_HANDLE"))
+         (f (err! "prefixed handle far past 2^60"
+                  (call-strs c "INTERACT_DOT_FWD"
+                             (list "h:99999999999999999999999999" (str hf) "1" "1" "2"))
+                  "ERR_STALE_HANDLE"))
+         (g (err! "bias handle at 2^60"
+                  (call-strs c "INTERACT_CROSS_V1_FWD"
+                             (list (str hf) (str hf) (str hf) "1152921504606846976" "1" "2"))
+                  "ERR_STALE_HANDLE"))
+         (h (err! "dim with a handle prefix"
+                  (call-strs c "INTERACT_DOT_FWD" (list (str hf) (str hf) "h:1" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (i (err! "handle with a leading plus"
+                  (call-strs c "INTERACT_DOT_FWD" (list "h:+1" (str hf) "1" "1" "2"))
+                  "ERR_INVALID_ARG"))
+         (_f (free-all c (list hd hc hf short bias))))
+    (sum-ints (list a b d e f g h i) 0)))
+
+;; Borrowed inputs are read-only here. The dense row and the sparse row
+;; share one external buffer at overlapping byte ranges, and the fresh
+;; output lands outside that range with every external value intact.
+(def- borrowed-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((buf (cdr (rt/rt-host-alloc! (ctx-st c) 24)))
+         (_w (write-fs! buf 1 (list 1.0 2.0 3.0) 0))
+         (dense (cdr (rt/rt-tensor-alloc-borrowed! (ctx-st c) (rt/DT-F64) (list 2) buf)))
+         (sparse (cdr (rt/rt-tensor-alloc-borrowed! (ctx-st c) (rt/DT-F64) (list 2) (fx+ buf 8))))
+         (h (ok-h "borrowed dot"
+                  (call c "INTERACT_DOT_FWD"
+                        (list (rt/tensorslot-handle dense) (rt/tensorslot-handle sparse) 1 1 2))))
+         (out (slot c h))
+         (ptr (rt/tensorslot-host-ptr out))
+         (a (exact! "overlapping borrowed rows compute" (read-f c h) (list 1.0 2.0 8.0)))
+         (b (need! "fresh output doesn't overlap the borrowed bytes"
+                   (or (fx<= (fx+ ptr (rt/tensorslot-nbytes out)) buf) (fx>= ptr (fx+ buf 24)))))
+         (d (need! "borrowed buffer is unchanged"
+                   (and (f64= (ffi-read-f64 buf 0) 1.0) (f64= (ffi-read-f64 buf 8) 2.0)
+                        (f64= (ffi-read-f64 buf 16) 3.0)
+                        (rt/rt-tensor-borrowed? (ctx-st c) (rt/tensorslot-handle dense))))))
+    (free-all c (list h (rt/tensorslot-handle dense) (rt/tensorslot-handle sparse)))
+    (rt/rt-host-free! (ctx-st c) buf)
+    (sum-ints (list a b d) 0)))
+
+;; Allocates n uninitialized elements, for shapes no list fixture should carry.
+(def- alloc-n ((c Ctx) (dt i64) (n i64)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) dt (list n) nil)))
+    (if (eq (car r) 'err) (error "FAIL: large tensor allocation") (rt/tensorslot-handle (cdr r)))))
+
+;; Host pointer of a live handle.
+(def- ptr-of ((c Ctx) (h i64)) -> i64 !ffi
+  (rt/tensorslot-host-ptr (slot c h)))
+
+;; Reads one f64 element by handle.
+(def- at-f64 ((c Ctx) (h i64) (i i64)) -> f64 !ffi
+  (ffi-read-f64 (ptr-of c h) (fx* i 8)))
+
+;; Fills f64 elements [i..n) with one value.
+(def- fill-const! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f64 p (fx* i 8) v) (fill-const! p (fx+ i 1) n v))))
+
+;; Fills cross xl rows with b+1, so each row's ds has a distinct weight.
+(def- fill-rows! ((p i64) (i i64) (n i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-f64 p (fx* i 8) (f64 (fx+ 1 (fx/ i d)))) (fill-rows! p (fx+ i 1) n d))))
+
+;; Fills a pool input whose column j peaks only in feature j mod F.
+(def- fill-pool! ((p i64) (i i64) (n i64) (nf i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((j (fxmod i d)) (f (fxmod (fx/ i d) nf)))
+      (ffi-write-f64 p (fx* i 8) (if (fx= f (fxmod j nf)) 10.0 0.0))
+      (fill-pool! p (fx+ i 1) n nf d))))
+
+;; Large-D backward regressions. DCN v1 at B=512, D=4096 made the old
+;; per-element inner loop run about 8.6 billion redundant steps, and max
+;; pooling at B=4, F=512, D=512 added about 537 million more. Computing
+;; ds once per row and the
+;; argmax once per column keeps both linear in the tensors they touch.
+;; The suite timeout catches a quadratic relapse, and the spot values pin
+;; the exact gradients the faster loops must keep.
+(def- large-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((nb 512) (nd 4096) (n (fx* nb nd))
+         (dout (alloc-n c 1 n)) (x0 (alloc-n c 1 n)) (xl (alloc-n c 1 n)) (w (alloc-n c 1 nd))
+         (_a (fill-const! (ptr-of c dout) 0 n 1.0))
+         (_b (fill-const! (ptr-of c x0) 0 n 1.0))
+         (_d (fill-rows! (ptr-of c xl) 0 n nd))
+         (_e (fill-const! (ptr-of c w) 0 nd 0.0))
+         (g (ok-h "large cross v1 backward"
+                  (call c "INTERACT_CROSS_V1_BWD" (list dout x0 xl w 0 nb nd))))
+         ;; ds is D for every row, so dw sums 4096*(1+...+512) per column.
+         (a (need! "large cross gradients"
+                   (and (f64= (at-f64 c g 0) 0.0)
+                        (f64= (at-f64 c g n) 1.0)
+                        (f64= (at-f64 c g (fx* 2 n)) 537919488.0)
+                        (f64= (at-f64 c g (fx- (fx+ (fx* 2 n) nd) 1)) 537919488.0)
+                        (f64= (at-f64 c g (fx+ (fx* 2 n) nd)) 512.0))))
+         (_f (free-all c (list g dout x0 xl w)))
+         (nf 512) (pd 512) (pn (fx* 4 (fx* nf pd)))
+         (x (alloc-n c 1 pn)) (pg (alloc-n c 1 (fx* 4 pd)))
+         (_g (fill-pool! (ptr-of c x) 0 pn nf pd))
+         (_h (fill-rows! (ptr-of c pg) 0 (fx* 4 pd) pd))
+         (out (ok-h "large max pool backward"
+                    (call c "INTERACT_POOL_BWD" (list pg x 4 nf pd 2))))
+         (b (need! "large max pool credits only the winning rows"
+                   (and (f64= (at-f64 c out 0) 1.0)
+                        (f64= (at-f64 c out (fx+ pd 1)) 1.0)
+                        (f64= (at-f64 c out 1) 0.0)
+                        (f64= (at-f64 c out 256) 0.0)
+                        (f64= (at-f64 c out (fx+ (fx* 256 pd) 256)) 1.0)
+                        (f64= (at-f64 c out (fx+ (fx* 511 pd) 511)) 1.0)
+                        (f64= (at-f64 c out (fx+ (fx* 3 (fx* nf pd)) (fx+ (fx* 7 pd) 7))) 4.0)
+                        (f64= (at-f64 c out (fx+ (fx* nf pd) (fx+ (fx* 3 pd) 3))) 2.0)
+                        (f64= (at-f64 c out (fx+ (fx* nf pd) 3)) 0.0))))
+         (_i (free-all c (list out x pg))))
+    (fx+ a b)))
+
+;; Every verb in the list must refuse a poisoned session, even when the
+;; arguments wouldn't survive parsing on a live one.
+(def- poisoned-verbs ((c Ctx) (verbs (list str)) (n i64)) -> i64 (!ffi !dyn)
+  (if (null verbs)
+    n
+    (poisoned-verbs c (cdr verbs)
+                    (fx+ n (err! (cat "poisoned " (car verbs))
+                                 (call-strs c (car verbs)
+                                            (list "not-a-handle" "+1" "1152921504606846976"))
+                                 "ERR_SESSION_POISONED")))))
+
+;; A poisoned session through the public dispatcher: interaction verbs and a
+;; registered prefix get the exact poison error, while an exact SHUTDOWN
+;; still reaches its own handler instead of the SH prefix.
+(def- poison-tests () -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (ix/register-interact-verbs! (rt/verb-registry-new)))
+         (reg (rt/verb-register-prefix! reg "SH" (lambda (s a) (rt/ok-val "prefix"))))
+         (reg (rt/verb-register! reg "SHUTDOWN" (lambda (s a) (rt/ok-val "bye"))))
+         (c (make-ctx st reg)))
+    (rt/rt-set-poisoned! st)
+    (let ((n (sum-ints (list (poisoned-verbs c (ix/interact-verb-names) 0)
+                             (err! "poisoned prefix" (call-strs c "SH_TEST" (list)) "ERR_SESSION_POISONED")
+                             (err! "poisoned unknown verb" (call-strs c "NOPE" (list)) "ERR_SESSION_POISONED")
+                             (need! "exact SHUTDOWN is exempt"
+                                    (equal (cdr (call-strs c "SHUTDOWN" (list))) "bye")))
+                       0)))
+      (drop-ctx c)
+      n)))
+
+;; Runs all sections and prints one exact pass line with the check count.
+(def main () -> i64 (!io !ffi !dyn)
+  (let* ((c (new-ctx))
+         (names (names-loop (ix/interact-verb-names) (rt/verb-names (ctx-reg c)) 0))
+         (name-count (need! "fourteen verbs" (fx= (length (rt/verb-names (ctx-reg c))) 14)))
+         (basics (dot-basics c))
+         (exact (dot-configs c (list (list 3 5 7 0 0 1) (list 3 5 7 0 1 1)
+                                     (list 2 4 5 1 0 1) (list 2 4 5 1 1 0)
+                                     (list 1 1 1 0 1 0) (list 4 3 9 0 0 0)
+                                     (list 2 7 3 1 1 1)) 0))
+         (grads (dot-fds c (list (list 3 4 5 0 0 1) (list 2 3 7 0 1 1)
+                                 (list 3 5 3 1 0 1) (list 2 4 5 1 1 0)
+                                 (list 1 1 3 0 1 0)) 0))
+         (cross (cross-tests c))
+         (rest (sum-ints (list (pool-tests c) (concat-tests c)
+                               (gather-dtype c (rt/DT-I32)) (gather-dtype c (rt/DT-U32))
+                               (gather-dtype c (rt/DT-I64)) (gather-dot-tests c)
+                               (error-tests c) (hardening-tests c) (handle-tests c)
+                               (borrowed-tests c) (large-tests c) (poison-tests)) 0))
+         (total (sum-ints (list names name-count basics exact grads cross rest) 0)))
+    (drop-ctx c)
+    (print (cat "[PASS] test_cpu_interact checks=" (str total) " verbs=14"))
+    0))
