@@ -334,6 +334,24 @@
   (tool! (list "cc" "-O2" (cat base "/ports.c") "-o" (cat base "/ports")))
   (int (string-to-number (tool! (list (cat base "/ports"))))))
 
+;; Reuse the engine object across defect cases. Broker failure stops before compile, and two
+;; reference failures stop before engine execution. Each case gets a fresh run directory.
+(def- prepare-engine-fixture ((base str) (repo str)) -> str (!fs !exec)
+  (let* ((root (cat base "/engine-fixture")) (compiler (cat root "/build/alien")))
+    (tool! (list "mkdir" "-p" (cat root "/build")))
+    (tool! (list "ln" "-s" (cat repo "/lib") (cat repo "/bench") root))
+    (tool! (list (cat repo "/build/alien") "--caps" "ffi,io,fs" "-O2" "--lib-dir" (cat repo "/lib")
+                 "--file" (cat repo "/bench/ml/serve/gate_a_engine.aln") "--out-obj" (cat root "/engine.o")))
+    (write-file compiler
+      (cat "#!/bin/sh\nset -eu\nroot=${0%/build/alien}\n"
+           "if [ \"$#\" -eq 9 ] && [ \"$1\" = --caps ] && [ \"$2\" = ffi,io,fs ] && [ \"$3\" = -O2 ] && "
+           "[ \"$4\" = --lib-dir ] && [ \"$5\" = \"$root/lib\" ] && [ \"$6\" = --file ] && "
+           "[ \"$7\" = \"$root/bench/ml/serve/gate_a_engine.aln\" ] && [ \"$8\" = --out-obj ]; then\n"
+           "  case \"$9\" in /*/engine.o) exec cp -- \"$root/engine.o\" \"$9\";; esac\nfi\n"
+           "printf 'Unexpected Gate A compiler arguments: %s\\n' \"$*\" >&2\nexit 2\n"))
+    (tool! (list "chmod" "0700" compiler))
+    root))
+
 ;; Build everything in base and run the gate.
 (def- check-gate ((base str) (repo str) (library str)) -> bool (!io !fs !exec !actors !try)
   (let* ((libs (list "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--lib-dir" "tests/ml/serve"))
@@ -366,7 +384,7 @@
     (check-pass base repo (list exe) port "preload")
     (check-pass base repo (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/serve")
                                 (cat repo "/bench/ml/serve/gate_a.aln")) port "short-gen")
-    (run-defects base repo (list exe) (defects) port)
+    (run-defects base (prepare-engine-fixture base repo) (list exe) (defects) port)
     (let ((r (sh/exec-cmd (list exe "--fast") "")))
       (require (and (fx= (at r 0) 2) (string-eq-at (at r 2) 0 "usage: gate_a.aln")) "an argument must be an error"))))
 
