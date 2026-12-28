@@ -16,6 +16,8 @@
 (import dw.aql_exec_util :as au)
 (import dw.aql_exec_cd :as cd)
 (import dw.aql_exec_vec :as av)
+(import dw.plan :as p)
+(import dw.ref_eval :as re)
 (import data.arrow_ipc_meta :as am)
 (import data.arrow_ipc_write :as aw)
 (import dw.codec_arrow :as ca)
@@ -577,6 +579,432 @@
          (assert-true (eq (vec-ref (xa-try (lambda () (probe-empty-2k-cols c-null c-sbm))) 0) 'err) "short second validity bitmap with NULL first")
          (assert-true (fx= (probe-empty-2k-cols c-sdata c-ok) 0) "empty build skips key payload load"))))
 
+;; Deterministic 30-bit value stream for the join-kernel model test.
+(def- jk-rnd ((g i64)) -> i64
+  (fxand (fxxor (fx* (fx+ g 77) 1103515245) (fxshr (fx* (fx+ g 991) 69069) 9)) 1073741823))
+
+;; Key layouts: 0 dense, 1 sparse (hashed), 2 dense around zero, 3 both ends of the 61-bit range, 4 dense at its top.
+(def- jk-key ((lay i64) (md i64) (h i64)) -> i64
+  (let ((m (fxmod h md)))
+    (cond ((fx= lay 0) m) ((fx= lay 1) (fx* 1000003 m)) ((fx= lay 2) (fx- m (fx/ md 2)))
+          ((and (fx= lay 3) (fx= (fxand h 1) 0)) (fx- (fx- m 1) 1152921504606846975))
+          (t (fx- 1152921504606846975 m)))))
+
+(def- jk-i64 ((sd i64) (lay i64) (md i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (jk-i64 sd lay md (fx+ i 1) n (i64-vec-set out i (jk-key lay md (jk-rnd (fx+ sd i)))))))
+(def- jk-i32 ((sd i64) (md i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (jk-i32 sd md (fx+ i 1) n (i32-vec-set out i (fxmod (jk-rnd (fx+ sd i)) md)))))
+(def- jk-u8 ((sd i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (jk-u8 sd (fx+ i 1) n (u8-vec-set out i (fxand (jk-rnd (fx+ sd i)) 1)))))
+(def- jk-f64 ((sd i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (jk-f64 sd (fx+ i 1) n (f64-vec-set out i (f64 (jk-rnd (fx+ sd i)))))))
+(def- jk-bm ((sd i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm (jk-bm sd (fx+ i 1) n (c/dw-valid-set bm i (fx> (fxand (jk-rnd (fx+ sd (fx* i 7))) 3) 0)))))
+
+;; One table chunk: key (i64, i32 or bool), nullable f64, nullable dictionary string and a small i32 second key.
+(def- jk-chunk ((sd i64) (n i64) (kty i64) (lay i64) (md i64) (nulls bool)) -> c/DwChunk
+  (let* ((bm (if nulls (jk-bm (fx+ sd 5) 0 n (i64-vec-make (c/dw-valid-words n) 0)) nil))
+         (bm2 (if nulls (jk-bm (fx+ sd 9) 0 n (i64-vec-make (c/dw-valid-words n) 0)) nil))
+         (key (cond ((fx= kty 0) (c/ChunkI64 (jk-i64 sd lay md 0 n (i64-vec-make n 0)) bm))
+                    ((fx= kty 1) (c/ChunkI32 (jk-i32 sd md 0 n (i32-vec-make n 0)) bm))
+                    (t (c/ChunkBool (jk-u8 sd 0 n (u8-vec-make n 0)) bm)))))
+    (c/make-dwchunk n (s/dw-pvec-from-list
+                        (list key (c/ChunkF64 (jk-f64 (fx+ sd 1) 0 n (f64-vec-make n 0.0)) bm2)
+                              (c/ChunkStrDict (jk-i32 (fx+ sd 2) 3 0 n (i32-vec-make n 0)) (s/dw-pvec-from-list (list "" "b" "cc")) bm)
+                              (c/ChunkI32 (jk-i32 (fx+ sd 3) 3 0 n (i32-vec-make n 0)) bm2))))))
+
+(def- jk-chunks ((sd i64) (tot i64) (csz i64) (kty i64) (lay i64) (md i64) (nulls bool) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx<= tot 0) acc
+    (let ((n (if (fx< tot csz) tot csz)))
+      ;; Only every other chunk is nullable, so flattening must also join bitmaps with all-valid runs.
+      (jk-chunks (fx+ sd 7919) (fx- tot n) csz kty lay md nulls
+                 (pvec-push acc (jk-chunk sd n kty lay md (and nulls (fx= (fxand (pvec-len acc) 1) 0))))))))
+
+(def- jk-schema ((kty i64)) -> s/DwSchema
+  (s/make-dwschema "jk" (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "k" (if (fx= kty 0) (s/DwI64) (if (fx= kty 1) (s/DwI32) (s/DwBool))) t)
+                                (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "s" (s/DwStrDict) t) (s/make-dwcoldef "g" (s/DwI32) t)))
+                   (pvec-empty) 0))
+
+(def- jk-build ((kty i64) (chs (pvec c/DwChunk)) (tot i64)) -> av/DwVecHashTable
+  (let ((st (c/make-dwstripe tot chs (pvec-empty) (pvec-empty) (pvec-empty))))
+    (av/dw-vec-build-ht (c/make-dwtable (jk-schema kty) (pvec-push (pvec-empty) st) tot nil) 0)))
+
+;; Every third row, or nil for the whole chunk.
+(def- jk-sel ((on bool) (n i64) (i i64) (out !i32-vec) (o i64)) -> (? c/DwSelVec)
+  (cond ((not on) nil) ((fx>= i n) (c/make-dwselvec out o)) (t (jk-sel on n (fx+ i 3) (i32-vec-set out o i) (fx+ o 1)))))
+
+;; Integer key of row r, or nil when it is NULL.
+(def- jk-kv ((col c/DwColChunk) (r i64)) -> (? i64)
+  (if (c/dw-valid-get (c/dw-col-valid col) r) (c/dw-col-i64-at col r) nil))
+
+;; Build rows matching (k, k2), newest row first, by checking every build row.
+(def- jk-matches ((bk c/DwColChunk) (bk2 (? c/DwColChunk)) (k i64) (k2 (? i64)) (b i64) (nb i64) (acc (list i64))) -> (list i64)
+  (if (fx>= b nb) acc
+    (jk-matches bk bk2 k k2 (fx+ b 1) nb
+                (if (and (equal (jk-kv bk b) k) (or (null bk2) (and (not (null k2)) (equal (jk-kv bk2 b) k2)))) (cons b acc) acc))))
+
+(def- jk-any-null ((bk c/DwColChunk) (b i64) (nb i64)) -> bool
+  (cond ((fx>= b nb) nil) ((null (jk-kv bk b)) t) (t (jk-any-null bk (fx+ b 1) nb))))
+
+(def- jk-push ((r i64) (bs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null bs) acc (jk-push r (cdr bs) (cons (cons r (car bs)) acc))))
+
+;; Reference join of one chunk: reversed (probe row, build row) pairs, where -1 means no build row.
+(def- jk-pairs ((kind p/DwJoinKind) (pcols (pvec c/DwColChunk)) (bcols (pvec c/DwColChunk)) (two bool) (sel (? c/DwSelVec))
+                (i i64) (n i64) (nb i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) acc
+    (let* ((r (if (null sel) i (i32-vec-ref (c/dwselvec-idx sel) i))) (bk (pvec-ref bcols 0))
+           (k (jk-kv (pvec-ref pcols 0) r)) (k2 (if two (jk-kv (pvec-ref pcols 3) r) nil))
+           (ms (if (null k) nil (jk-matches bk (if two (pvec-ref bcols 3) nil) k k2 0 nb nil)))
+           (keep1 (match kind (p/JoinInner nil) (p/JoinLeft (null ms)) (p/JoinSemi (not (null ms))) (p/JoinAnti (null ms))
+                    (_ (or (fx= nb 0) (and (not (null k)) (null ms) (not (jk-any-null bk 0 nb))))))))
+      (jk-pairs kind pcols bcols two sel (fx+ i 1) n nb
+                (if keep1 (cons (cons r -1) acc)
+                  (match kind (p/JoinInner (jk-push r ms acc)) (p/JoinLeft (jk-push r ms acc)) (_ acc)))))))
+
+;; Check output columns against their source list at one output row: c is probe column c, and 10 + c is build column c.
+(def- jk-row-ok ((ch c/DwChunk) (j i64) (pcols (pvec c/DwColChunk)) (bcols (pvec c/DwColChunk)) (pr (pair i64 i64))
+                 (src (list i64)) (oc i64)) -> bool
+  (if (null src) (fx= oc (pvec-len (c/dwchunk-cols ch)))
+    (let* ((sc (car src)) (probe-p (fx< sc 10)) (r (if probe-p (car pr) (cdr pr)))
+           (want (if (fx< r 0) (s/DwValNull) (c/dw-col-val-at (s/DwI64) (if probe-p (pvec-ref pcols sc) (pvec-ref bcols (fx- sc 10))) r)))
+           (got (c/dw-col-val-at (s/DwI64) (pvec-ref (c/dwchunk-cols ch) oc) j)))
+      (and (equal got want) (jk-row-ok ch j pcols bcols pr (cdr src) (fx+ oc 1))))))
+
+;; Match one probe chunk's pairs to output chunks from ci on. Every chunk but the last must hold 2,048 rows.
+;; Returns the next output chunk, or -1 on a mismatch.
+(def- jk-chunk-ok ((out (pvec c/DwChunk)) (ci i64) (j i64) (prs (list (pair i64 i64))) (pcols (pvec c/DwColChunk))
+                   (bcols (pvec c/DwColChunk)) (src (list i64))) -> i64
+  (cond
+    ((null prs)
+     (cond
+       ((fx= j 0) ci)
+       ((fx= j (c/dwchunk-rows (pvec-ref out ci))) (fx+ ci 1))
+       (t -1)))
+    ((fx>= ci (pvec-len out)) -1)
+    ((fx= j 2048) (if (fx= (c/dwchunk-rows (pvec-ref out ci)) 2048) (jk-chunk-ok out (fx+ ci 1) 0 prs pcols bcols src) -1))
+    ((not (jk-row-ok (pvec-ref out ci) j pcols bcols (car prs) src 0)) -1)
+    (t (jk-chunk-ok out ci (fx+ j 1) (cdr prs) pcols bcols src))))
+
+(def- jk-all-ok ((kind p/DwJoinKind) (out (pvec c/DwChunk)) (ci i64) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (i i64)
+                 (bcols (pvec c/DwColChunk)) (nb i64) (two bool) (src (list i64))) -> bool
+  (cond
+    ((fx< ci 0) nil)
+    ((fx>= i (pvec-len items)) (fx= ci (pvec-len out)))
+    (t (let* ((it (pvec-ref items i)) (ch (car it)) (sel (cdr it)) (pcols (c/dwchunk-cols ch))
+              (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+         (jk-all-ok kind out (jk-chunk-ok out ci 0 (reverse (jk-pairs kind pcols bcols two sel 0 n nb nil)) pcols bcols src)
+                    items (fx+ i 1) bcols nb two src)))))
+
+(def- jk-items ((chs (pvec c/DwChunk)) (sel bool) (i i64) (acc (pvec (pair c/DwChunk (? c/DwSelVec))))) -> (pvec (pair c/DwChunk (? c/DwSelVec)))
+  (if (fx>= i (pvec-len chs)) acc
+    (let ((ch (pvec-ref chs i)))
+      (jk-items chs sel (fx+ i 1)
+                (pvec-push acc (cons ch (jk-sel (and sel (fx= (fxand i 1) 0)) (c/dwchunk-rows ch) 0 (i32-vec-make (c/dwchunk-rows ch) 0) 0)))))))
+
+;; Compare the direct-index semi filter with the reference. It keeps a nullable-key chunk whole and drops a chunk without hits.
+(def- jk-semi-ok ((out (pvec (pair c/DwChunk (? c/DwSelVec)))) (oi i64) (chs (pvec c/DwChunk)) (i i64) (bcols (pvec c/DwColChunk)) (nb i64)) -> bool
+  (if (fx>= i (pvec-len chs)) (fx= oi (pvec-len out))
+    (let* ((pcols (c/dwchunk-cols (pvec-ref chs i))) (n (c/dwchunk-rows (pvec-ref chs i))) (nullable (not (null (c/dw-col-valid (pvec-ref pcols 0)))))
+           (want (reverse (jk-pairs (p/JoinSemi) pcols bcols nil nil 0 n nb nil))))
+      (cond ((and (null want) (not nullable)) (jk-semi-ok out oi chs (fx+ i 1) bcols nb))
+            ((fx>= oi (pvec-len out)) nil)
+            (t (let ((sel (cdr (pvec-ref out oi))))
+                 (and (if (null sel) nullable (jk-sel-eq sel 0 want)) (jk-semi-ok out (fx+ oi 1) chs (fx+ i 1) bcols nb))))))))
+
+;; True iff sel[i..] lists exactly the probe rows of prs.
+(def- jk-sel-eq ((sel c/DwSelVec) (i i64) (prs (list (pair i64 i64)))) -> bool
+  (cond ((null prs) (fx= i (c/dwselvec-len sel)))
+        ((fx>= i (c/dwselvec-len sel)) nil)
+        (t (and (fx= (i32-vec-ref (c/dwselvec-idx sel) i) (car (car prs))) (jk-sel-eq sel (fx+ i 1) (cdr prs))))))
+
+(def- jk-work ((chs (pvec c/DwChunk)) (i i64) (acc (pvec (pair c/DwChunk (? p/DwPred))))) -> (pvec (pair c/DwChunk (? p/DwPred)))
+  (if (fx>= i (pvec-len chs)) acc (jk-work chs (fx+ i 1) (pvec-push acc (cons (pvec-ref chs i) nil)))))
+
+;; Run every probe entry point on one random table pair and compare all rows, order and chunk sizes with the reference.
+(def- jk-case ((label str) (sd i64) (kty i64) (lay i64) (nb i64) (md i64) (np i64) (csz i64) (nulls bool) (bnulls bool) (sel bool)) -> bool
+  (let* ((ht (jk-build kty (jk-chunks sd nb 61 kty lay md bnulls (pvec-empty)) nb))
+         (bflat (jk-chunks sd nb 61 kty lay md bnulls (pvec-empty)))
+         (bcols (c/dwchunk-cols (jk-flat bflat nb)))
+         (pchs (jk-chunks (fx+ sd 31) np csz kty lay (fx+ md 2) nulls (pvec-empty))) (npc (pvec-len pchs))
+         (items (jk-items pchs sel 0 (pvec-empty)))
+         (ni (pvec-len items))
+         (ps (list 0 1 2 3)) (bs (list 10 11 12 13))
+         (both (append ps bs)))
+    (and (assert-true (jk-all-ok (p/JoinInner) (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 items 0 ni) 0 items 0 bcols nb nil both) (cat label " inner"))
+         (assert-true (jk-all-ok (p/JoinLeft) (av/dw-vec-probe-join-slice ht (p/JoinLeft) 0 items 0 ni) 0 items 0 bcols nb nil both) (cat label " left"))
+         (assert-true (jk-all-ok (p/JoinSemi) (av/dw-vec-probe-join-slice ht (p/JoinSemi) 0 items 0 ni) 0 items 0 bcols nb nil ps) (cat label " semi"))
+         (assert-true (jk-all-ok (p/JoinAnti) (av/dw-vec-probe-join-slice ht (p/JoinAnti) 0 items 0 ni) 0 items 0 bcols nb nil ps) (cat label " anti"))
+         (assert-true (jk-all-ok (p/JoinNullAwareAnti) (av/dw-vec-probe-join-slice ht (p/JoinNullAwareAnti) 0 items 0 ni) 0 items 0 bcols nb nil ps)
+                      (cat label " null-aware anti"))
+         (assert-true (jk-all-ok (p/JoinInner) (av/dw-vec-probe-join-flip-slice ht 0 items 0 ni) 0 items 0 bcols nb nil (append bs ps)) (cat label " flip"))
+         (assert-true (jk-all-ok (p/JoinInner) (av/dw-vec-probe-join-proj-slice ht 0 4 (s/dw-pvec-from-list (list 5 1 7)) items 0 ni) 0 items 0 bcols nb nil
+                                 (list 11 1 13)) (cat label " projected"))
+         (assert-true (jk-all-ok (p/JoinInner) (av/dw-vec-probe-join-2k-slice ht 0 3 3 items 0 ni) 0 items 0 bcols nb t both) (cat label " two-key"))
+         (or (fx= kty 2) (not (av/dwvechashtable-use-dir ht))
+             (match (av/dw-vec-filter-work-slice-semi (jk-schema kty) ht 0 (jk-work pchs 0 (pvec-empty)) 0 npc)
+               ((res/Ok r) (assert-true (jk-semi-ok r 0 pchs 0 bcols nb) (cat label " semi filter")))
+               ((res/Err _) (assert-true nil (cat label " semi filter raised"))))))))
+
+;; Rebuild chunks as one chunk row by row, independent of the kernel's own flattening.
+(def- jk-flat ((chs (pvec c/DwChunk)) (tot i64)) -> c/DwChunk
+  (c/make-dwchunk tot (s/dw-pvec-from-list (list (jk-flat-int chs 0 tot) (jk-flat-f64 chs tot) (jk-flat-str chs tot) (jk-flat-int chs 3 tot)))))
+
+;; Value of flat row i in column ci when every chunk but the last has 61 rows.
+(def- jk-at ((chs (pvec c/DwChunk)) (ci i64) (i i64)) -> (pair c/DwColChunk i64)
+  (cons (pvec-ref (c/dwchunk-cols (pvec-ref chs (fx/ i 61))) ci) (fxmod i 61)))
+(def- jk-flat-bm ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm
+    (let ((x (jk-at chs ci i))) (jk-flat-bm chs ci (fx+ i 1) n (c/dw-valid-set bm i (c/dw-valid-get (c/dw-col-valid (car x)) (cdr x)))))))
+(def- jk-mkbm ((chs (pvec c/DwChunk)) (ci i64) (n i64)) -> i64-vec (jk-flat-bm chs ci 0 n (i64-vec-make (c/dw-valid-words n) 0)))
+(def- jk-ints ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i n) out (let ((x (jk-at chs ci i))) (jk-ints chs ci (fx+ i 1) n (i64-vec-set out i (c/dw-col-i64-at (car x) (cdr x)))))))
+(def- jk-to-i32 ((v i64-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (jk-to-i32 v (fx+ i 1) n (i32-vec-set out i (i64-vec-ref v i)))))
+(def- jk-to-u8 ((v i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (jk-to-u8 v (fx+ i 1) n (u8-vec-set out i (i64-vec-ref v i)))))
+(def- jk-flat-int ((chs (pvec c/DwChunk)) (ci i64) (n i64)) -> c/DwColChunk
+  (let ((v (jk-ints chs ci 0 n (i64-vec-make n 0))) (bm (jk-mkbm chs ci n)))
+    (if (fx= n 0) (c/ChunkI64 v nil)
+      (match (car (jk-at chs ci 0))
+        ((c/ChunkI32 _ _) (c/ChunkI32 (jk-to-i32 v 0 n (i32-vec-make n 0)) bm))
+        ((c/ChunkBool _ _) (c/ChunkBool (jk-to-u8 v 0 n (u8-vec-make n 0)) bm))
+        (_ (c/ChunkI64 v bm))))))
+(def- jk-f64s ((chs (pvec c/DwChunk)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (let ((x (jk-at chs 1 i))) (jk-f64s chs (fx+ i 1) n (f64-vec-set out i (c/dw-col-f64-at (car x) (cdr x)))))))
+(def- jk-flat-f64 ((chs (pvec c/DwChunk)) (n i64)) -> c/DwColChunk (c/ChunkF64 (jk-f64s chs 0 n (f64-vec-make n 0.0)) (jk-mkbm chs 1 n)))
+(def- jk-strs ((chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+  (if (fx>= i n) acc (let ((x (jk-at chs 2 i))) (jk-strs chs (fx+ i 1) n (pvec-push acc (c/dw-col-str-at (car x) (cdr x)))))))
+(def- jk-flat-str ((chs (pvec c/DwChunk)) (n i64)) -> c/DwColChunk (c/dw-col-make-str-view (jk-strs chs 0 n (pvec-empty)) (jk-mkbm chs 2 n)))
+
+;; Group 10: vectorized join kernels equal a nested-loop reference for every join kind, key layout, chunk seam and batch size.
+(def- test-join-kernels-model () -> bool
+  (and (jk-case "dense" 1 0 0 90 200 400 113 nil nil nil)
+       (jk-case "dense nulls sel" 2 0 0 90 60 400 113 t t t)
+       (jk-case "dense dups past 2048" 3 0 0 120 4 400 300 nil nil nil)
+       (jk-case "dense dups nulls" 4 0 0 120 5 330 200 t t nil)
+       (jk-case "NULL probe keys only" 17 0 0 90 60 400 113 t nil nil)
+       (jk-case "hashed" 5 0 1 90 80 400 113 nil nil t)
+       (jk-case "hashed nulls" 6 0 1 113 100 400 57 t t nil)
+       (jk-case "around zero" 7 0 2 75 90 300 56 t t t)
+       (jk-case "61-bit ends" 8 0 3 60 40 300 112 t t nil)
+       (jk-case "61-bit top" 9 0 4 60 40 300 112 nil nil t)
+       (jk-case "i32" 10 1 0 90 70 400 113 nil nil nil)
+       (jk-case "i32 nulls sel" 11 1 0 90 70 400 113 t t t)
+       (jk-case "bool" 12 2 0 20 2 150 56 t t nil)
+       (jk-case "empty build" 13 0 0 0 9 120 57 t t t)
+       (jk-case "one row" 14 0 0 1 1 57 57 nil nil nil)
+       (jk-case "unique, 5000-row chunk" 15 0 0 1 1 5000 5000 nil nil nil)
+       (jk-case "two-chunk batch edge" 16 0 0 2 1 2049 1024 nil nil nil)))
+
+;; Fill i64-vec[i..n) with n-1-i.
+(def- jk-down ((v !i64-vec) (i i64) (n i64)) -> i64-vec (if (fx>= i n) v (jk-down (i64-vec-set v i (fx- (fx- n 1) i)) (fx+ i 1) n)))
+
+;; Join a 60-row left chunk of the given columns to right keys 59..0, so every left key in 0..59 hits.
+(def- jk-full-hit ((lcols (list c/DwColChunk)) (kind p/DwJoinKind)) -> (pvec c/DwChunk)
+  (let* ((keys (jk-down (i64-vec-make 60 0) 0 60))
+         (one (s/make-dwschema "k" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) t))) (pvec-empty) 0))
+         (st (c/make-dwstripe 60 (pvec-push (pvec-empty) (c/make-dwchunk 60 (pvec-push (pvec-empty) (c/ChunkI64 keys nil))))
+                              (pvec-empty) (pvec-empty) (pvec-empty)))
+         (ht (av/dw-vec-build-ht (c/make-dwtable one (pvec-push (pvec-empty) st) 60 nil) 0))
+         (ch (c/make-dwchunk 60 (s/dw-pvec-from-list lcols))))
+    (av/dw-vec-probe-join-slice ht kind 0 (pvec-push (pvec-empty) (cons ch nil)) 0 1)))
+
+;; Group 11: a fully matched chunk may share its columns, but output bitmaps and lengths stay exact, and only bad payloads raise.
+(def- test-join-kernels-edges () -> bool (!try)
+  (let* ((ident (fill-shift (i64-vec-make 60 0) 0 60 0 0)) (k (c/ChunkI64 ident nil))
+         (stray (c/ChunkI64 ident (i64-vec-set (i64-vec-make 2 72057594037927935) 1 255)))
+         (longer (c/ChunkI64 (i64-vec-make 61 7) nil))
+         (o1 (pvec-ref (jk-full-hit (list k stray longer) (p/JoinInner)) 0))
+         (cols (c/dwchunk-cols o1))
+         ;; Key row 59 is NULL and its payload is missing.
+         (nullkey (c/ChunkI64 (fill-shift (i64-vec-make 59 0) 0 59 0 0) (i64-vec-set (i64-vec-make 2 72057594037927935) 1 7)))
+         (o2 (pvec-ref (jk-full-hit (list nullkey k) (p/JoinInner)) 0))
+         ;; Left keys 1..60, so key 60 has no match.
+         (o3 (pvec-ref (jk-full-hit (list (c/ChunkI64 (fill-shift (i64-vec-make 60 0) 0 60 0 1) nil) longer) (p/JoinLeft)) 0)))
+    (and (assert-true (fx= (c/dwchunk-rows o1) 60) "full hit keeps every row")
+         (assert-true (fx= (c/dw-valid-count (c/dw-col-valid (pvec-ref cols 1)) 60) 60) "full hit drops stray validity bits")
+         (assert-true (fx= (c/dw-col-len (pvec-ref cols 2)) 60) "full hit trims an over-long column")
+         (assert-true (null (c/dw-col-valid (pvec-ref cols 3))) "full hit adds no bitmap")
+         (assert-true (null (c/dw-col-valid (pvec-ref (c/dwchunk-cols (pvec-ref (jk-full-hit (list k) (p/JoinLeft)) 0)) 1))) "left join without a miss adds no bitmap")
+         (assert-true (and (fx= (c/dw-col-i64-at (pvec-ref cols 3) 0) 0) (fx= (c/dw-col-i64-at (pvec-ref cols 3) 59) 59)) "full hit still gathers build columns")
+         (assert-true (null (c/dw-col-valid (pvec-ref (c/dwchunk-cols o3) 1))) "a left miss adds no bitmap to left columns")
+         (assert-true (fx= (c/dw-valid-count (c/dw-col-valid (pvec-ref (c/dwchunk-cols o3) 2)) 60) 59) "a left miss is one NULL right row")
+         (assert-true (fx= (c/dwchunk-rows o2) 59) "missing payload under a NULL key is never read")
+         (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (jk-full-hit (list (c/ChunkI64 (i64-vec-make 59 0) nil)) (p/JoinInner))))) 0) 'err) "short key payload")
+         (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (jk-full-hit (list k (c/ChunkF64 (f64-vec-make 59 0.0) nil)) (p/JoinInner))))) 0) 'err) "short output column"))))
+
+;; Join the selected rows of one 60-row chunk with columns lcols to nb right rows (59-b, 1), on key 0 or on keys 0 and 1.
+;; Right rows from 60 on all have key 0.
+(def- jk-sel-hit ((lcols (list c/DwColChunk)) (sel (? c/DwSelVec)) (two bool) (nb i64)) -> (pvec c/DwChunk)
+  (let* ((sc (s/make-dwschema "k" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) t) (s/make-dwcoldef "o" (s/DwI64) t))) (pvec-empty) 0))
+         (rch (c/make-dwchunk nb (s/dw-pvec-from-list (list (c/ChunkI64 (jk-down (i64-vec-make nb 0) 0 60) nil) (c/ChunkI64 (i64-vec-make nb 1) nil)))))
+         (st (c/make-dwstripe nb (pvec-push (pvec-empty) rch) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (ht (av/dw-vec-build-ht (c/make-dwtable sc (pvec-push (pvec-empty) st) nb nil) 0))
+         (it (pvec-push (pvec-empty) (cons (c/make-dwchunk 60 (s/dw-pvec-from-list lcols)) sel))))
+    (if two (av/dw-vec-probe-join-2k-slice ht 0 1 1 it 0 1) (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it 0 1))))
+
+;; True iff output row j holds key 59-j, payload 159-j and right key 59-j, for j in [j..60).
+(def- jk-rev-ok ((ch c/DwChunk) (j i64)) -> bool
+  (if (fx>= j 60) (fx= (c/dwchunk-rows ch) 60)
+    (let ((cols (c/dwchunk-cols ch)))
+      (and (equal (jk-kv (pvec-ref cols 0) j) (fx- 59 j)) (equal (jk-kv (pvec-ref cols 1) j) (fx- 159 j)) (equal (jk-kv (pvec-ref cols 2) j) (fx- 59 j))
+           (jk-rev-ok ch (fx+ j 1))))))
+
+;; Group 12: selected rows that all match keep their order, and key columns of other lengths and kinds act on real rows only.
+(def- test-join-selected-rows () -> bool (!try)
+  (let* ((up (fill-shift (i64-vec-make 60 0) 0 60 0 0)) (k (c/ChunkI64 up nil))
+         (rev (c/make-dwselvec (jk-to-i32 (jk-down (i64-vec-make 60 0) 0 60) 0 60 (i32-vec-make 60 0)) 60))
+         (all2 (i64-vec-make 2 72057594037927935)) (all1 (i64-vec-make 1 72057594037927935))
+         (ones (c/ChunkI64 (i64-vec-make 60 1) all1)) (last3 (jk-sel3 57)) (first3 (jk-sel3 0))
+         (late (c/ChunkI64 (fill-shift (i64-vec-make 60 0) 0 60 0 -30) nil))
+         (odd (c/ChunkBool (jk-to-u8 (jk-odd (i64-vec-make 60 0) 0 60) 0 60 (u8-vec-make 60 0)) nil)))
+    (and (assert-true (fx= (jk-far-rows 1152921504606846975 1152921504606846975) 1) "largest key")
+         (assert-true (fx= (jk-far-rows 1152921504606846975 7) 0) "smallest key against the largest")
+         (assert-true (fx= (jk-far-rows -1152921504606846976 1152921504606846975) 1) "smallest key")
+         (assert-true (jk-rev-ok (pvec-ref (jk-sel-hit (list k (c/ChunkI64 (fill-shift (i64-vec-make 60 0) 0 60 0 100) nil)) rev nil 60) 0) 0) "reversed selection")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list (c/ChunkI64 (fill-shift (i64-vec-make 61 0) 0 60 0 0) nil)) nil nil 60) 0)) 60) "over-long key column")
+         (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (jk-sel-hit (list late (c/ChunkF64 (f64-vec-make 30 0.0) nil)) nil nil 60)))) 0) 'err) "short output column as long as the matches")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list late k) nil nil 60) 0)) 30) "matches in the later rows only")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list k odd) nil t 60) 0)) 30) "bool second key")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list k odd) nil t 61) 0)) 30) "bool second key, repeated build key")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list (c/ChunkI64 up all2) ones) first3 t 60) 0)) 3) "short second bitmap away from the selection")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list (c/ChunkI64 up (i64-vec-set all2 0 5)) ones) first3 t 60) 0)) 2) "NULL first key beside a short second bitmap")
+         (assert-true (fx= (c/dwchunk-rows (pvec-ref (jk-sel-hit (list k (c/ChunkI64 (i64-vec-make 60 1) (i64-vec-set (i64-vec-make 2 72057594037927935) 0 5))) first3 t 60) 0)) 2) "NULL in the second key only")
+         (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (jk-sel-hit (list (c/ChunkI64 up all2) ones) last3 t 60)))) 0) 'err) "short second bitmap in the selection"))))
+;; Matches of the probe keys -2^60 and k when the only build key is b. The distance from b to -2^60 can wrap around.
+(def- jk-far-rows ((b i64) (k i64)) -> i64
+  (let* ((one (s/make-dwschema "k" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) t))) (pvec-empty) 0))
+         (rch (c/make-dwchunk 1 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 1 b) nil))))
+         (st (c/make-dwstripe 1 (pvec-push (pvec-empty) rch) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (ht (av/dw-vec-build-ht (c/make-dwtable one (pvec-push (pvec-empty) st) 1 nil) 0))
+         (ch (c/make-dwchunk 2 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-set (i64-vec-make 2 k) 0 -1152921504606846976) nil)))))
+    (jk-rows (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 (pvec-push (pvec-empty) (cons ch nil)) 0 1) 0 0)))
+(def- jk-rows ((out (pvec c/DwChunk)) (i i64) (n i64)) -> i64
+  (if (fx>= i (pvec-len out)) n (jk-rows out (fx+ i 1) (fx+ n (c/dwchunk-rows (pvec-ref out i))))))
+(def- jk-odd ((v !i64-vec) (i i64) (n i64)) -> i64-vec (if (fx>= i n) v (jk-odd (i64-vec-set v i (fxand i 1)) (fx+ i 1) n)))
+(def- jk-sel3 ((b i64)) -> c/DwSelVec (c/make-dwselvec (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 b) 1 (fx+ b 1)) 2 (fx+ b 2)) 3))
+
+;; Join a 6-row chunk with keys 0..5 through its selected rows (1, r, 2) to right keys 5..0, using entry point e.
+(def- jk-row-id ((e i64) (key c/DwColChunk) (r i64)) -> (pvec c/DwChunk)
+  (let* ((one (s/make-dwschema "k" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) t))) (pvec-empty) 0))
+         (rch (c/make-dwchunk 6 (pvec-push (pvec-empty) (c/ChunkI64 (jk-down (i64-vec-make 6 0) 0 6) nil))))
+         (st (c/make-dwstripe 6 (pvec-push (pvec-empty) rch) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (ht (av/dw-vec-build-ht (c/make-dwtable one (pvec-push (pvec-empty) st) 6 nil) 0))
+         (sel (c/make-dwselvec (i32-vec-set (i32-vec-set (i32-vec-make 3 2) 0 1) 1 r) 3))
+         (it (pvec-push (pvec-empty) (cons (c/make-dwchunk 6 (pvec-push (pvec-empty) key)) sel))))
+    (cond ((fx= e 0) (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it 0 1))
+          ((fx= e 1) (av/dw-vec-probe-join-slice ht (p/JoinLeft) 0 it 0 1))
+          ((fx= e 2) (av/dw-vec-probe-join-slice ht (p/JoinSemi) 0 it 0 1))
+          ((fx= e 3) (av/dw-vec-probe-join-slice ht (p/JoinAnti) 0 it 0 1))
+          ((fx= e 4) (av/dw-vec-probe-join-slice ht (p/JoinNullAwareAnti) 0 it 0 1))
+          ((fx= e 5) (av/dw-vec-probe-join-flip-slice ht 0 it 0 1))
+          ((fx= e 6) (av/dw-vec-probe-join-proj-slice ht 0 1 (s/dw-pvec-from-list (list 1)) it 0 1))
+          (t (av/dw-vec-probe-join-2k-slice ht 0 0 0 it 0 1)))))
+
+;; For a key without a bitmap, or whose bitmap words are all ones, every entry point from e on must refuse row -7 of a
+;; 6-row chunk. Row -1 counts from the end, as in any packed vector, so it keeps its place in the output.
+(def- jk-row-ids-ok ((e i64) (key c/DwColChunk) (label str)) -> bool (!try)
+  (if (fx>= e 8) t
+    (let ((o (jk-row-id e key -1)) (at (cat label " entry " (str e))))
+      (and (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (jk-row-id e key -7)))) 0) 'err) (cat "refuse a negative row id: " at))
+           (assert-true (if (or (fx= e 3) (fx= e 4)) (fx= (pvec-len o) 0) (fx= (c/dwchunk-rows (pvec-ref o 0)) 3)) (cat "keep a row counted from the end: " at))
+           (jk-row-ids-ok (fx+ e 1) key label)))))
+
+;; Group 13: a negative selected row id of a key without NULLs is not taken for a NULL key. This holds for a key column
+;; without a bitmap or with an all-ones bitmap word. A word with clear bits, such as 63 for 6 rows, can still drop the row.
+(def- test-join-bad-row-ids () -> bool (!try)
+  (let ((k64 (fill-shift (i64-vec-make 6 0) 0 6 0 0)) (all-ok (i64-vec-make 1 72057594037927935))
+        (k32 (jk-to-i32 (fill-shift (i64-vec-make 6 0) 0 6 0 0) 0 6 (i32-vec-make 6 0))))
+    (and (jk-row-ids-ok 0 (c/ChunkI64 k64 nil) "i64") (jk-row-ids-ok 0 (c/ChunkI64 k64 all-ok) "nullable i64")
+         (jk-row-ids-ok 0 (c/ChunkI32 k32 nil) "i32") (jk-row-ids-ok 0 (c/ChunkI32 k32 all-ok) "nullable i32"))))
+
+;; True iff output rows [j..) of chunks out from ci on are keys i, i+1, .. n-1. The build key column bc, when bc >= 0, must
+;; repeat keys below nb and be NULL from nb on. Every chunk but the last holds 2,048 rows.
+(def- jk-run-ok ((out (pvec c/DwChunk)) (ci i64) (j i64) (i i64) (n i64) (bc i64) (nb i64)) -> bool
+  (if (fx>= ci (pvec-len out)) (fx= i n)
+    (let* ((ch (pvec-ref out ci)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
+      (cond
+        ((fx>= j nr) (and (or (fx= nr 2048) (fx= (fx+ ci 1) (pvec-len out))) (jk-run-ok out (fx+ ci 1) 0 i n bc nb)))
+        ((not (equal (jk-kv (pvec-ref cols 0) j) i)) nil)
+        ((and (fx>= bc 0) (not (equal (jk-kv (pvec-ref cols bc) j) (if (fx< i nb) i nil)))) nil)
+        (t (jk-run-ok out ci (fx+ j 1) (fx+ i 1) n bc nb))))))
+
+;; The first n rows as a selection.
+(def- jk-first ((n i64)) -> c/DwSelVec (c/make-dwselvec (jk-to-i32 (fill-shift (i64-vec-make n 0) 0 n 0 0) 0 n (i32-vec-make n 0)) n))
+
+;; Group 14: more than 2,048 one-to-one matches from one chunk split into full batches, in row order. A column that ends after
+;; the first batch still raises.
+(def- test-join-large-batches () -> bool (!try)
+  (let* ((one (s/make-dwschema "k" (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) t))) (pvec-empty) 0))
+         (rch (c/make-dwchunk 4500 (pvec-push (pvec-empty) (c/ChunkI64 (jk-down (i64-vec-make 4500 0) 0 4500) nil))))
+         (st (c/make-dwstripe 4500 (pvec-push (pvec-empty) rch) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (ht (av/dw-vec-build-ht (c/make-dwtable one (pvec-push (pvec-empty) st) 4500 nil) 0))
+         (ch (c/make-dwchunk 6500 (pvec-push (pvec-empty) (c/ChunkI64 (fill-shift (i64-vec-make 6500 0) 0 6500 0 0) nil))))
+         (it (pvec-push (pvec-empty) (cons ch nil))) (it1 (pvec-push (pvec-empty) (cons ch (jk-first 2049))))
+         (it2 (pvec-push (pvec-empty) (cons ch (jk-first 4600))))
+         (short (c/make-dwchunk 4096 (s/dw-pvec-from-list (list (c/ChunkI64 (fill-shift (i64-vec-make 4096 0) 0 4096 0 0) nil) (c/ChunkF64 (f64-vec-make 2048 0.0) nil)))))
+         (it3 (pvec-push (pvec-empty) (cons short nil))))
+    (and (assert-true (jk-run-ok (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it 0 1) 0 0 0 4500 1 4500) "inner, 4500 matches")
+         (assert-true (jk-run-ok (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it1 0 1) 0 0 0 2049 1 4500) "inner, 2049 selected rows, all match")
+         (assert-true (jk-run-ok (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it2 0 1) 0 0 0 4500 1 4500) "inner, 4600 selected rows, 4500 match")
+         (assert-true (jk-run-ok (av/dw-vec-probe-join-slice ht (p/JoinSemi) 0 it 0 1) 0 0 0 4500 -1 0) "semi, 4500 matches")
+         (assert-true (jk-run-ok (av/dw-vec-probe-join-slice ht (p/JoinLeft) 0 it 0 1) 0 0 0 6500 1 4500) "left, 6500 rows")
+         (assert-true (jk-run-ok (av/dw-vec-probe-join-2k-slice ht 0 0 0 it 0 1) 0 0 0 4500 1 4500) "two-key, 4500 matches")
+         (assert-true (eq (vec-ref (xa-try (lambda () (pvec-len (av/dw-vec-probe-join-slice ht (p/JoinInner) 0 it3 0 1)))) 0) 'err) "column as long as the first batch"))))
+
+;; Row-built table of an i64 key, then either an i64 value column or two dictionary string columns.
+(def- star-table ((fact bool) (rows (list (pvec s/DwVal)))) -> c/DwTable
+  (let ((cols (if fact (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil))
+                (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "a" (s/DwStrDict) nil) (s/make-dwcoldef "b" (s/DwStrDict) nil)))))
+    (c/dw-build-table-from-rows (s/dw-sbbf-make-table) (s/make-dwschema (if fact "f" "d") (s/dw-pvec-from-list cols) (pvec-empty) 0)
+                                (s/dw-pvec-from-list rows) 0)))
+(def- star-fact ((k i64) (v i64)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list (s/DwValI64 k) (s/DwValI64 v))))
+(def- star-dim ((k i64) (a str) (b str)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list (s/DwValI64 k) (s/DwValStr a) (s/DwValStr b))))
+(def- star-out ((a str) (b str) (cnt i64) (sum i64)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list (s/DwValStr a) (s/DwValStr b) (s/DwValI64 cnt) (s/DwValI64 sum))))
+
+;; True iff a and b hold the same rows in any order.
+(def- same-rows-p ((a (list (pvec s/DwVal))) (b (list (pvec s/DwVal)))) -> bool
+  (if (null a) (null b) (let ((r (car a))) (and (has-row-p r b) (same-rows-p (cdr a) (drop-row r b nil))))))
+(def- has-row-p ((r (pvec s/DwVal)) (b (list (pvec s/DwVal)))) -> bool
+  (cond ((null b) nil) ((equal r (car b)) t) (t (has-row-p r (cdr b)))))
+(def- drop-row ((r (pvec s/DwVal)) (b (list (pvec s/DwVal))) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (cond ((null b) acc) ((equal r (car b)) (append (cdr b) acc)) (t (drop-row r (cdr b) (cons (car b) acc)))))
+
+;; COUNT(*) and SUM(v) by (a, b) over fact JOIN dim on k equal the wanted rows, both vectorized and in the row reference.
+(def- star-ok ((label str) (facts (list (pvec s/DwVal))) (pred (? p/DwPred)) (want (list (pvec s/DwVal)))) -> bool
+  (let* ((cfg (s/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1))
+         ;; Keys 11 and 13 are holes inside the key range, and key 14 has two rows in different groups.
+         (dim (star-table nil (list (star-dim 10 "a" "b") (star-dim 12 "c" "d") (star-dim 14 "a" "b") (star-dim 14 "e" "f"))))
+         (ts (map "f" (star-table t facts) "d" dim)) (key (s/dw-pvec-from-list (list 0)))
+         (join (p/PlanHashJoin (p/JoinInner) (p/PlanScan "f" (pvec-empty) pred) (p/PlanScan "d" (pvec-empty) nil) key key nil t))
+         (aggs (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggCountStar) -1 nil "cnt") (p/make-dwaggspec (p/AggSum) 1 nil "sum"))))
+         (plan (p/PlanHashAgg join (s/dw-pvec-from-list (list 3 4)) aggs)))
+    (match (av/dw-vec-eval-plan cfg ts plan)
+      ((res/Err e) (error (cat "DW_W5B_R62 FAIL: star " label ": " (s/dw-err-msg e))))
+      ((res/Ok got)
+       (match (re/dw-ref-eval-plan cfg ts plan)
+         ((res/Err e) (error (cat "DW_W5B_R62 FAIL: star reference " label ": " (s/dw-err-msg e))))
+         ((res/Ok ref)
+          (and (assert-true (same-rows-p ref want) (cat "star reference, " label))
+               (assert-true (same-rows-p got want) (cat "star, " label)))))))))
+
+;; Group 15: the direct-index star join finds build row 0 and later rows, walks chains and skips keys without a match.
+(def- test-star-group-by-direct () -> bool
+  ;; An empty star result falls back to the general join, so build row 0 needs a second group beside it to be checked.
+  (and (star-ok "build row 0" (list (star-fact 10 7) (star-fact 12 1)) nil (list (star-out "a" "b" 1 7) (star-out "c" "d" 1 1)))
+       (star-ok "later build row" (list (star-fact 12 7)) nil (list (star-out "c" "d" 1 7)))
+       (star-ok "missing key in range" (list (star-fact 11 7)) nil nil)
+       (star-ok "keys out of range" (list (star-fact 9 7) (star-fact 15 7)) nil nil)
+       (star-ok "duplicate build key" (list (star-fact 14 7)) nil (list (star-out "a" "b" 1 7) (star-out "e" "f" 1 7)))
+       (star-ok "mixed" (list (star-fact 11 1) (star-fact 10 2) (star-fact 14 4) (star-fact 13 8) (star-fact 12 16) (star-fact 99 32) (star-fact 10 64)) nil
+                (list (star-out "a" "b" 3 70) (star-out "c" "d" 1 16) (star-out "e" "f" 1 4)))
+       (star-ok "filtered" (list (star-fact 10 2) (star-fact 12 16) (star-fact 11 32) (star-fact 14 64) (star-fact 10 1))
+                (p/PredCmp (p/CmpGt) (p/ExprCol 1) (p/ExprLit (s/DwValI64 1)))
+                (list (star-out "a" "b" 2 66) (star-out "c" "d" 1 16) (star-out "e" "f" 1 64)))))
+
 ;; Run all Wave 5B R62 adversarial regressions and return marker string.
 (def main () -> str (!try)
   (if (and (test-hll-fast-avalanche)
@@ -588,6 +1016,12 @@
            (test-substr-filter-edges)
            (test-substr-filter-edges-r10)
            (test-empty-two-key-join)
+           (test-join-kernels-model)
+           (test-join-kernels-edges)
+           (test-join-selected-rows)
+           (test-join-bad-row-ids)
+           (test-join-large-batches)
+           (test-star-group-by-direct)
            (test-arrow-date32-as-i64)
            (test-arrow-bitmap-slices))
     "DW_W5B_R62_OK ALL_TESTS_PASSED"

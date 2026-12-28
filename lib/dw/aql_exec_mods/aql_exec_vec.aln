@@ -115,14 +115,14 @@
   (def- first-dir-hit-i64 ((d i64-vec) (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
       (let ((k (i64-vec-ref d i)))
-        (if (and (fx>= k bmin) (fx<= k bmax) (fx> (i32-vec-ref dhead (fx- k bmin)) 0))
+        (if (and (fx>= k bmin) (fx<= k bmax) (fx>= (i32-vec-ref dhead (fx- k bmin)) 0))
           i
           (first-dir-hit-i64 d dhead bmin bmax (fx+ i 1) n)))))
 
   (def- first-dir-hit-i32 ((d i32-vec) (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
       (let ((k (i32-vec-ref d i)))
-        (if (and (fx>= k bmin) (fx<= k bmax) (fx> (i32-vec-ref dhead (fx- k bmin)) 0))
+        (if (and (fx>= k bmin) (fx<= k bmax) (fx>= (i32-vec-ref dhead (fx- k bmin)) 0))
           i
           (first-dir-hit-i32 d dhead bmin bmax (fx+ i 1) n)))))
 
@@ -130,7 +130,7 @@
                         (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
       (let ((k (i64-vec-ref d i)))
-        (if (and (fx>= k bmin) (fx<= k bmax) (fx> (i32-vec-ref dhead (fx- k bmin)) 0))
+        (if (and (fx>= k bmin) (fx<= k bmax) (fx>= (i32-vec-ref dhead (fx- k bmin)) 0))
           (dir-semi-i64-lp d dhead bmin bmax (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
           (dir-semi-i64-lp d dhead bmin bmax (fx+ i 1) n out o)))))
 
@@ -138,7 +138,7 @@
                         (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
       (let ((k (i32-vec-ref d i)))
-        (if (and (fx>= k bmin) (fx<= k bmax) (fx> (i32-vec-ref dhead (fx- k bmin)) 0))
+        (if (and (fx>= k bmin) (fx<= k bmax) (fx>= (i32-vec-ref dhead (fx- k bmin)) 0))
           (dir-semi-i32-lp d dhead bmin bmax (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
           (dir-semi-i32-lp d dhead bmin bmax (fx+ i 1) n out o)))))
 
@@ -333,7 +333,8 @@
     (ht-next i32-vec)
     (bcols (pvec c/DwColChunk))
     (use-dir bool)
-    (dir-head i32-vec))
+    (dir-head i32-vec)
+    (uniq bool))
 
   ;; Collect all DwChunks of a DwTable into a flat pvec.
   (def- collect-all-chunks-st ((sts (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
@@ -344,56 +345,37 @@
   (def- append-chunks-pvec ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
     (if (fx>= ci nc) acc (append-chunks-pvec chs (fx+ ci 1) nc (pvec-push acc (pvec-ref chs ci)))))
 
-  ;; Flatten one column ci across all chunks into a single contiguous DwColChunk of length tot.
-  (def- copy-flat-i64 ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                       (d i64-vec) (off i64) (dst !i64-vec)) -> i64-vec
-    (cond
-      ((fx< r nr) (copy-flat-i64 chs ci chi nc (fx+ r 1) nr d (fx+ off 1) (i64-vec-set dst off (i64-vec-ref d r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))) (col (pvec-ref (c/dwchunk-cols ch) ci)))
-           (match col
-             ((c/ChunkI64 d2 _) (copy-flat-i64 chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) d2 off dst))
+  ;; Copy one packed run src[i..n) to out[off+i..) with no per-element chunk state, so -O2 can vectorize it.
+  (defmacro def-copy-run (nm ty mty ref-op set-op)
+    `(def- ,nm ((src ,ty) (i i64) (n i64) (off i64) (out ,mty)) -> ,mty
+       (if (fx>= i n) out (,nm src (fx+ i 1) n off (,set-op out (fx+ off i) (,ref-op src i))))))
+
+  (def-copy-run copy-run-i64 i64-vec !i64-vec i64-vec-ref i64-vec-set)
+  (def-copy-run copy-run-i32 i32-vec !i32-vec i32-vec-ref i32-vec-set)
+  (def-copy-run copy-run-f64 f64-vec !f64-vec f64-vec-ref f64-vec-set)
+  (def-copy-run copy-run-f32 f32-vec !f32-vec f32-vec-ref f32-vec-set)
+  (def-copy-run copy-run-u8 u8-vec !u8-vec u8-vec-ref u8-vec-set)
+
+  ;; Column ci of every chunk, paired with that chunk's row count.
+  (def- col-runs ((chs (pvec c/DwChunk)) (ci i64) (i i64) (nc i64) (acc (pvec (pair c/DwColChunk i64)))) -> (pvec (pair c/DwColChunk i64))
+    (if (fx>= i nc) acc
+      (let ((ch (pvec-ref chs i)))
+        (col-runs chs ci (fx+ i 1) nc (pvec-push acc (cons (pvec-ref (c/dwchunk-cols ch) ci) (c/dwchunk-rows ch)))))))
+
+  ;; Flatten column runs[i..nc) into dst, stopping at the first run of another column kind.
+  (defmacro def-flat-col (nm run ctor ty mty)
+    `(def- ,nm ((runs (pvec (pair c/DwColChunk i64))) (i i64) (nc i64) (off i64) (dst ,mty)) -> ,ty
+       (if (fx>= i nc) dst
+         (let* ((x (pvec-ref runs i)) (nr (cdr x)))
+           (match (car x)
+             ((,ctor d _) (,nm runs (fx+ i 1) nc (fx+ off nr) (,run d 0 nr off dst)))
              (_ dst))))))
 
-  (def- copy-flat-i32 ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                       (d i32-vec) (off i64) (dst !i32-vec)) -> i32-vec
-    (cond
-      ((fx< r nr) (copy-flat-i32 chs ci chi nc (fx+ r 1) nr d (fx+ off 1) (i32-vec-set dst off (i32-vec-ref d r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))) (col (pvec-ref (c/dwchunk-cols ch) ci)))
-           (match col
-             ((c/ChunkI32 d2 _) (copy-flat-i32 chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) d2 off dst))
-             (_ dst))))))
-
-  (def- copy-flat-f64 ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                       (d f64-vec) (off i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx< r nr) (copy-flat-f64 chs ci chi nc (fx+ r 1) nr d (fx+ off 1) (f64-vec-set dst off (f64-vec-ref d r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))) (col (pvec-ref (c/dwchunk-cols ch) ci)))
-           (match col
-             ((c/ChunkF64 d2 _) (copy-flat-f64 chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) d2 off dst))
-             (_ dst))))))
-
-  (def- copy-flat-f32 ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                       (d f32-vec) (off i64) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx< r nr) (copy-flat-f32 chs ci chi nc (fx+ r 1) nr d (fx+ off 1) (f32-vec-set dst off (f32-vec-ref d r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))) (col (pvec-ref (c/dwchunk-cols ch) ci)))
-           (match col
-             ((c/ChunkF32 d2 _) (copy-flat-f32 chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) d2 off dst))
-             (_ dst))))))
-
-  (def- copy-flat-u8 ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                      (d u8-vec) (off i64) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx< r nr) (copy-flat-u8 chs ci chi nc (fx+ r 1) nr d (fx+ off 1) (u8-vec-set dst off (u8-vec-ref d r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))) (col (pvec-ref (c/dwchunk-cols ch) ci)))
-           (match col
-             ((c/ChunkBool d2 _) (copy-flat-u8 chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) d2 off dst))
-             (_ dst))))))
+  (def-flat-col copy-flat-i64 copy-run-i64 c/ChunkI64 i64-vec !i64-vec)
+  (def-flat-col copy-flat-i32 copy-run-i32 c/ChunkI32 i32-vec !i32-vec)
+  (def-flat-col copy-flat-f64 copy-run-f64 c/ChunkF64 f64-vec !f64-vec)
+  (def-flat-col copy-flat-f32 copy-run-f32 c/ChunkF32 f32-vec !f32-vec)
+  (def-flat-col copy-flat-u8 copy-run-u8 c/ChunkBool u8-vec !u8-vec)
 
   (def- copy-flat-strs ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
                         (col c/DwColChunk) (acc (pvec str))) -> (pvec str)
@@ -405,28 +387,37 @@
       (t (let* ((ch (pvec-ref chs (fx+ chi 1))))
            (copy-flat-strs chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch) (pvec-ref (c/dwchunk-cols ch) ci) acc)))))
 
-  (def- any-chunk-has-null-p ((chs (pvec c/DwChunk)) (ci i64) (i i64) (nc i64)) -> bool
+  (def- any-run-has-null-p ((runs (pvec (pair c/DwColChunk i64))) (i i64) (nc i64)) -> bool
     (cond
       ((fx>= i nc) nil)
-      ((not (null (c/dw-col-valid (pvec-ref (c/dwchunk-cols (pvec-ref chs i)) ci)))) t)
-      (t (any-chunk-has-null-p chs ci (fx+ i 1) nc))))
+      ((not (null (c/dw-col-valid (car (pvec-ref runs i))))) t)
+      (t (any-run-has-null-p runs (fx+ i 1) nc))))
 
-  (def- copy-flat-bm ((chs (pvec c/DwChunk)) (ci i64) (chi i64) (nc i64) (r i64) (nr i64)
-                      (bm (? i64-vec)) (off i64) (dst !i64-vec)) -> i64-vec
+  ;; Append validity bits bm[r..nr) at bit db of dst word wi, whose lower bits are in w. Each step moves up to 56 bits.
+  (def- copy-bits ((bm (? i64-vec)) (r i64) (nr i64) (wi i64) (db i64) (w i64) (dst !i64-vec)) -> !i64-vec
     (cond
-      ((fx< r nr) (copy-flat-bm chs ci chi nc (fx+ r 1) nr bm (fx+ off 1) (c/dw-valid-set dst off (c/dw-valid-get bm r))))
-      ((fx>= (fx+ chi 1) nc) dst)
-      (t (let* ((ch (pvec-ref chs (fx+ chi 1))))
-           (copy-flat-bm chs ci (fx+ chi 1) nc 0 (c/dwchunk-rows ch)
-                         (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) ci)) off dst)))))
+      ((fx= db 56) (copy-bits bm r nr (fx+ wi 1) 0 0 (i64-vec-set dst wi w)))
+      ((fx>= r nr) (if (fx= db 0) dst (i64-vec-set dst wi w)))
+      (t
+       (let* ((sb (fxmod r 56)) (k0 (fx- 56 (if (fx> sb db) sb db))) (left (fx- nr r)) (k (if (fx< left k0) left k0))
+              (sw (if (null bm) 72057594037927935 (i64-vec-ref bm (fx/ r 56))))
+              (bits (fxand (fxshr sw sb) (fx- (fxshl 1 k) 1))))
+         (copy-bits bm (fx+ r k) nr wi (fx+ db k) (fxor w (fxshl bits db)) dst)))))
+
+  ;; Flatten the validity of column runs[i..nc) into zeroed dst (a run with no bitmap is all non-NULL).
+  (def- copy-flat-bm ((runs (pvec (pair c/DwColChunk i64))) (i i64) (nc i64) (off i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i nc) dst
+      (let* ((x (pvec-ref runs i)) (wi (fx/ off 56)) (db (fxmod off 56)) (w (if (fx= db 0) 0 (i64-vec-ref dst wi))))
+        (copy-flat-bm runs (fx+ i 1) nc (fx+ off (cdr x)) (copy-bits (c/dw-col-valid (car x)) 0 (cdr x) wi db w dst)))))
 
   ;; Flatten column ci of chunks chs into one contiguous DwColChunk of length tot.
   (def- flatten-col ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (tot i64)) -> c/DwColChunk
     (let* ((nc (pvec-len chs))
            (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
-           (has-bm (any-chunk-has-null-p chs ci 0 nc))
+           (runs (col-runs chs ci 0 nc (pvec-empty)))
+           (has-bm (any-run-has-null-p runs 0 nc))
            (bm (if (or (not has-bm) (fx= tot 0)) nil
-                 (copy-flat-bm chs ci -1 nc 0 0 nil 0 (i64-vec-make (c/dw-valid-words tot) 0)))))
+                 (copy-flat-bm runs 0 nc 0 (i64-vec-make (c/dw-valid-words tot) 0)))))
       (if (fx= tot 0)
         (match ty
           (s/DwI32 (c/ChunkI32 (i32-vec-make 0 0) nil))
@@ -444,11 +435,11 @@
                (nr0 (c/dwchunk-rows ch0))
                (c0 (pvec-ref (c/dwchunk-cols ch0) ci)))
           (match c0
-            ((c/ChunkI64 d0 _) (c/ChunkI64 (copy-flat-i64 chs ci 0 nc 0 nr0 d0 0 (i64-vec-make tot 0)) bm))
-            ((c/ChunkI32 d0 _) (c/ChunkI32 (copy-flat-i32 chs ci 0 nc 0 nr0 d0 0 (i32-vec-make tot 0)) bm))
-            ((c/ChunkF64 d0 _) (c/ChunkF64 (copy-flat-f64 chs ci 0 nc 0 nr0 d0 0 (f64-vec-make tot 0.0)) bm))
-            ((c/ChunkF32 d0 _) (c/ChunkF32 (copy-flat-f32 chs ci 0 nc 0 nr0 d0 0 (f32-vec-make tot 0.0)) bm))
-            ((c/ChunkBool d0 _) (c/ChunkBool (copy-flat-u8 chs ci 0 nc 0 nr0 d0 0 (u8-vec-make tot 0)) bm))
+            ((c/ChunkI64 _ _) (c/ChunkI64 (copy-flat-i64 runs 0 nc 0 (i64-vec-make tot 0)) bm))
+            ((c/ChunkI32 _ _) (c/ChunkI32 (copy-flat-i32 runs 0 nc 0 (i32-vec-make tot 0)) bm))
+            ((c/ChunkF64 _ _) (c/ChunkF64 (copy-flat-f64 runs 0 nc 0 (f64-vec-make tot 0.0)) bm))
+            ((c/ChunkF32 _ _) (c/ChunkF32 (copy-flat-f32 runs 0 nc 0 (f32-vec-make tot 0.0)) bm))
+            ((c/ChunkBool _ _) (c/ChunkBool (copy-flat-u8 runs 0 nc 0 (u8-vec-make tot 0)) bm))
             ((c/ChunkBytes _ _ _)
              (let ((sv (c/dw-col-make-str-view (copy-flat-strs chs ci 0 nc 0 nr0 c0 (pvec-empty)) bm)))
                (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b bm)) (_ sv))))
@@ -479,15 +470,16 @@
                       (dhead !i32-vec) (hnext !i32-vec)) -> DwVecHashTable
     (cond
       ((fx>= r n)
-       (make-dwvechashtable sc n 1 0 bmin bmax hnull (i64-vec-make 0 0) (i32-vec-make 0 0) hnext bcols t dhead))
+       (let ((uniq (not (ht-has-dups-p hnext 0 n))))
+         (make-dwvechashtable sc n 1 0 bmin bmax hnull (i64-vec-make 0 0) (i32-vec-make 0 0) hnext bcols t dhead uniq)))
       ((not (c/dw-valid-get kbm r))
        (dir-build-lp sc bcols kcol kbm (fx+ r 1) n bmin bmax t dhead hnext))
       (t
        (let* ((sl (fx- (col-fx-at kcol r) bmin))
               (old (i32-vec-ref dhead sl)))
          (dir-build-lp sc bcols kcol kbm (fx+ r 1) n bmin bmax hnull
-                       (i32-vec-set dhead sl (fx+ r 1))
-                       (if (fx> old 0) (i32-vec-set hnext r old) hnext))))))
+                       (i32-vec-set dhead sl r)
+                       (if (fx>= old 0) (i32-vec-set hnext r (fx+ old 1)) hnext))))))
 
   ;; Scan non-null integer key bounds (min, max, count) over rows [r..n) of kcol.
   ;; @opt-hot
@@ -509,7 +501,8 @@
                      (hks !i64-vec) (hhead !i32-vec) (hnext !i32-vec)) -> DwVecHashTable
     (cond
       ((fx>= r n)
-       (make-dwvechashtable sc n (fx+ mask 1) mask bmin bmax hnull hks hhead hnext bcols nil (i32-vec-make 0 0)))
+       (let ((uniq (not (ht-has-dups-p hnext 0 n))))
+         (make-dwvechashtable sc n (fx+ mask 1) mask bmin bmax hnull hks hhead hnext bcols nil (i32-vec-make 0 0) uniq)))
       ((not (c/dw-valid-get kbm r))
        (ht-build-lp sc bcols kcol kbm (fx+ r 1) n mask bmin bmax hnull hks hhead hnext))
       (t
@@ -549,7 +542,7 @@
                                   (fx<= (fx- mx mn) 2097151)))
                (span (if dir-range-ok (fx+ (fx- mx mn) 1) 0)))
           (if (and dir-range-ok (fx> span 0) (fx<= span 2097152) (fx<= span (fx+ (fx* tot 16) 65536)))
-            (dir-build-lp sc bcols kcol kbm 0 tot mn mx nil (i32-vec-make span 0) (i32-vec-make tot 0))
+            (dir-build-lp sc bcols kcol kbm 0 tot mn mx nil (i32-vec-make (fx+ span 1) -1) (i32-vec-make tot 0))
             (let ((cap (_cu/next-pow2-2 (fx* (if (fx< tot 16) 16 tot) 2) 32)))
               (ht-build-lp sc bcols kcol kbm 0 tot (fx- cap 1) mn mx (fx< seen tot)
                            (i64-vec-make cap 0) (i32-vec-make cap 0) (i32-vec-make tot 0))))))))
@@ -567,12 +560,26 @@
         ((fx= (i64-vec-ref hks sl) k) hd)
         (t (ht-probe-head hks hhead k (fxand (fx+ sl 1) mask) mask)))))
 
-  ;; Gather column chunk by index vector `idxs[0..n)` where index `-1` produces NULL (for LEFT JOIN!).
-  (def- gather-col-opt-bm ((old-bm (? i64-vec)) (idxs i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i n) out
-      (let* ((r (i32-vec-ref idxs i))
-             (ok (and (fx>= r 0) (c/dw-valid-get old-bm r))))
-        (gather-col-opt-bm old-bm idxs (fx+ i 1) n (c/dw-valid-set out i ok)))))
+  ;; Gather validity for rows idxs[i..n) (-1 is NULL), where bit-op maps (bm, row) to 0 or 1. New bits enter w at bit 56
+  ;; behind a marker that starts there, so the marker reaches bit 0 when 56 rows are in and the word can be stored once.
+  (defmacro def-gather-bits (nm bit-op)
+    `(def- ,nm ((bm i64-vec) (idxs i32-vec) (i i64) (n i64) (w i64) (out !i64-vec)) -> i64-vec
+       (cond
+         ((fx= (fxand w 1) 1) (,nm bm idxs i n 72057594037927936 (i64-vec-set out (fx/ (fx- i 1) 56) (fxshr w 1))))
+         ((fx>= i n)
+          (if (fx= w 72057594037927936) out
+            (i64-vec-set out (fx/ i 56) (fxshr w (fx- 57 (fxmod i 56))))))
+         (t
+          (let ((r (i32-vec-ref idxs i)))
+            (,nm bm idxs (fx+ i 1) n (fxor (fxshr w 1) (if (fx< r 0) 0 (fxshl (,bit-op bm r) 56))) out))))))
+
+  ;; Validity bit of row r in a bitmap, and the same for a column with no bitmap.
+  (defmacro bm-bit (bm r)
+    `(let* ((r# ,r) (wi# (fx/ r# 56))) (fxand (fxshr (i64-vec-ref ,bm wi#) (fx- r# (fx* wi# 56))) 1)))
+  (defmacro no-bm-bit (bm r) 1)
+
+  (def-gather-bits gather-bm bm-bit)
+  (def-gather-bits gather-neg no-bm-bit)
 
   (def- gather-opt-i64 ((d i64-vec) (idxs i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n) out
@@ -604,11 +611,12 @@
       (let ((r (i32-vec-ref idxs i)))
         (gather-opt-strs col idxs (fx+ i 1) n (pvec-push acc (if (fx>= r 0) (c/dw-col-str-at col r) ""))))))
 
+  ;; Gather one column at idxs[0..n). A new bitmap is built only for a nullable column or when has-neg marks -1 rows.
   (def- gather-col-with-neg ((col c/DwColChunk) (idxs i32-vec) (n i64) (has-neg bool)) -> c/DwColChunk
     (let* ((old-bm (c/dw-col-valid col))
-           (nbm (if (and (null old-bm) (not has-neg))
-                  nil
-                  (gather-col-opt-bm old-bm idxs 0 n (i64-vec-make (c/dw-valid-words n) 0)))))
+           (nbm (cond ((not (null old-bm)) (gather-bm old-bm idxs 0 n 72057594037927936 (i64-vec-make (c/dw-valid-words n) 0)))
+                      (has-neg (gather-neg (i64-vec-make 0 0) idxs 0 n 72057594037927936 (i64-vec-make (c/dw-valid-words n) 0)))
+                      (t nil))))
       (match col
         ((c/ChunkI64 d _) (c/ChunkI64 (gather-opt-i64 d idxs 0 n (i64-vec-make n 0)) nbm))
         ((c/ChunkI32 d _) (c/ChunkI32 (gather-opt-i32 d idxs 0 n (i32-vec-make n 0)) nbm))
@@ -623,74 +631,62 @@
         ((c/ChunkListI64 offs vals _) (au/dw-gather-list-i64-opt offs vals idxs n nbm))
         (_ (c/dw-col-make-str-view (gather-opt-strs col idxs 0 n (pvec-empty)) nbm)))))
 
-  (def- gather-cols-lp ((cols (pvec c/DwColChunk)) (idxs i32-vec) (n i64) (has-neg bool)
-                        (ci i64) (nc i64) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
-    (if (fx>= ci nc) acc
-      (gather-cols-lp cols idxs n has-neg (fx+ ci 1) nc
-                      (pvec-push acc (gather-col-with-neg (pvec-ref cols ci) idxs n has-neg)))))
+  ;; True iff bm is exactly the bitmap a gather of rows [0..n) would build (right length, no stray high bits).
+  (def- bm-canonical-p ((bm i64-vec) (n i64) (i i64) (hi i64)) -> bool
+    (if (fx>= i (i64-vec-len bm)) (fx= hi 0)
+      (let ((left (fx- n (fx* i 56))))
+        (bm-canonical-p bm n (fx+ i 1) (fxor hi (fxshr (i64-vec-ref bm i) (if (fx> left 56) 56 left)))))))
 
-  ;; Materialize one matched batch of (l_idxs[0..m), r_idxs[0..m)) into a joined DwChunk.
-  (def- emit-joined-chunk ((lcols (pvec c/DwColChunk)) (rcols (pvec c/DwColChunk))
-                           (l-idxs i32-vec) (r-idxs i32-vec) (m i64) (left-only bool) (has-neg bool)) -> c/DwChunk
-    (let* ((lc (gather-cols-lp lcols l-idxs m nil 0 (pvec-len lcols) (pvec-empty)))
-           (all-c (if left-only lc (gather-cols-lp rcols r-idxs m has-neg 0 (pvec-len rcols) lc))))
-      (c/make-dwchunk m all-c)))
+  ;; True iff fixed-width column col of a fully selected n-row chunk can be shared instead of copied.
+  (def- share-col-p ((col c/DwColChunk) (n i64)) -> bool
+    (let ((bm (c/dw-col-valid col)))
+      (and (match col
+             ((c/ChunkStrView _ _ _ _) nil) ((c/ChunkBytes _ _ _) nil)
+             ((c/ChunkFixedF32 _ _ _) nil) ((c/ChunkListI64 _ _ _) nil) (_ t))
+           (fx= (c/dw-col-len col) n)
+           (or (null bm)
+               (and (fx= (i64-vec-len bm) (c/dw-valid-words n)) (bm-canonical-p bm n 0 0))))))
 
-  ;; Hoisted tight INNER-join direct-index probe for non-null ChunkI32 (pure self-tail, O(1) Wasm32 stack).
-  (def- probe-dir-i32-lp ((ht DwVecHashTable) (lcols (pvec c/DwColChunk)) (d i32-vec) (idx (? i32-vec))
-                          (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64) (cur-r i64) (hd i64)
-                          (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (cond
-      ((fx> hd 0)
-       (if (fx>= m 2048)
-         (let ((ch (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil)))
-           (probe-dir-i32-lp ht lcols d idx dhead bmin bmax i n cur-r hd
-                             (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 (pvec-push acc ch)))
-         (let* ((br (fx- hd 1)) (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br)))
-           (probe-dir-i32-lp ht lcols d idx dhead bmin bmax (if (fx= nxt 0) (fx+ i 1) i) n cur-r nxt
-                             (i32-vec-set lbuf m cur-r) (i32-vec-set rbuf m br) (fx+ m 1) acc))))
-      ((fx>= i n)
-       (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil))))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (k (i32-vec-ref d r))
-              (h0 (if (or (fx< k bmin) (fx> k bmax)) 0 (i32-vec-ref dhead (fx- k bmin)))))
-         (cond
-           ((fx= h0 0)
-            (probe-dir-i32-lp ht lcols d idx dhead bmin bmax (fx+ i 1) n 0 0 lbuf rbuf m acc))
-           ((and (fx= (i32-vec-ref (dwvechashtable-ht-next ht) (fx- h0 1)) 0) (fx< m 2048))
-            (probe-dir-i32-lp ht lcols d idx dhead bmin bmax (fx+ i 1) n 0 0
-                              (i32-vec-set lbuf m r) (i32-vec-set rbuf m (fx- h0 1)) (fx+ m 1) acc))
-           (t
-            (probe-dir-i32-lp ht lcols d idx dhead bmin bmax i n r h0 lbuf rbuf m acc)))))))
+  ;; Second join key of one chunk. NULL probe keys are already misses, so only the build side carries a bitmap.
+  (struct ProbeKey1
+    (pc c/DwColChunk)
+    (bc c/DwColChunk)
+    (bbm (? i64-vec)))
 
-  ;; Hoisted tight INNER-join direct-index probe for non-null ChunkI64 (pure self-tail, O(1) Wasm32 stack).
-  (def- probe-dir-i64-lp ((ht DwVecHashTable) (lcols (pvec c/DwColChunk)) (d i64-vec) (idx (? i32-vec))
-                          (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64) (cur-r i64) (hd i64)
-                          (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (cond
-      ((fx> hd 0)
-       (if (fx>= m 2048)
-         (let ((ch (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil)))
-           (probe-dir-i64-lp ht lcols d idx dhead bmin bmax i n cur-r hd
-                             (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 (pvec-push acc ch)))
-         (let* ((br (fx- hd 1)) (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br)))
-           (probe-dir-i64-lp ht lcols d idx dhead bmin bmax (if (fx= nxt 0) (fx+ i 1) i) n cur-r nxt
-                             (i32-vec-set lbuf m cur-r) (i32-vec-set rbuf m br) (fx+ m 1) acc))))
-      ((fx>= i n)
-       (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil))))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (k (i64-vec-ref d r))
-              (h0 (if (or (fx< k bmin) (fx> k bmax)) 0 (i32-vec-ref dhead (fx- k bmin)))))
-         (cond
-           ((fx= h0 0)
-            (probe-dir-i64-lp ht lcols d idx dhead bmin bmax (fx+ i 1) n 0 0 lbuf rbuf m acc))
-           ((and (fx= (i32-vec-ref (dwvechashtable-ht-next ht) (fx- h0 1)) 0) (fx< m 2048))
-            (probe-dir-i64-lp ht lcols d idx dhead bmin bmax (fx+ i 1) n 0 0
-                              (i32-vec-set lbuf m r) (i32-vec-set rbuf m (fx- h0 1)) (fx+ m 1) acc))
-           (t
-            (probe-dir-i64-lp ht lcols d idx dhead bmin bmax i n r h0 lbuf rbuf m acc)))))))
+  ;; Per-chunk output shape, read only when a chunk is emitted. Output column c is probe column c below ln and build
+  ;; column c - ln above it. one-p means a looked-up row yields at most one output row, left-p that build rows can be -1,
+  ;; and nr is the row count of the whole probe chunk.
+  (struct ProbeOut
+    (ht DwVecHashTable)
+    (pcols (pvec c/DwColChunk))
+    (ln i64)
+    (proj (pvec i64))
+    (one-p bool)
+    (left-p bool)
+    (k1 (? ProbeKey1))
+    (nr i64))
+
+  ;; Gather output columns proj[i..np) for m (probe row, build row) pairs. ident means the probe rows are exactly 0..m-1,
+  ;; so plain probe columns are shared, and has-neg means some build row is -1.
+  (def- gather-proj-lp ((o ProbeOut) (pidx i32-vec) (bidx i32-vec) (m i64) (ident bool) (has-neg bool)
+                        (i i64) (np i64) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
+    (if (fx>= i np) acc
+      (let* ((ci (pvec-ref (probeout-proj o) i)) (ln (probeout-ln o)) (probe-p (fx< ci ln))
+             (col (if probe-p (pvec-ref (probeout-pcols o) ci) (pvec-ref (dwvechashtable-bcols (probeout-ht o)) (fx- ci ln)))))
+        (gather-proj-lp o pidx bidx m ident has-neg (fx+ i 1) np
+                        (pvec-push acc (if (and probe-p ident (share-col-p col m)) col
+                                         (gather-col-with-neg col (if probe-p pidx bidx) m (and has-neg (not probe-p)))))))))
+
+  ;; True iff some build row index in bidx[i..n) is -1 (an unmatched LEFT row).
+  (def- any-neg-p ((bidx &i32-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx< (i32-vec-ref bidx i) 0) t) (t (any-neg-p bidx (fx+ i 1) n))))
+
+  ;; Materialize m matched (probe row, build row) pairs as one output chunk appended to acc.
+  (def- emit-joined-chunk ((o ProbeOut) (pidx i32-vec) (bidx i32-vec) (m i64) (ident bool)
+                           (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (pvec-push acc
+      (c/make-dwchunk m (gather-proj-lp o pidx bidx m ident (and (probeout-left-p o) (any-neg-p bidx 0 m))
+                                        0 (pvec-len (probeout-proj o)) (pvec-empty)))))
 
   ;; Look up 1-based chain head index for key k in direct-index or open-addressed DwVecHashTable (0 = miss).
   (def- ht-lookup-head ((ht DwVecHashTable) (k i64)) -> i64
@@ -698,320 +694,198 @@
       (cond
         ((or (fx< k bmin) (fx> k (dwvechashtable-bmax ht))) 0)
         ((dwvechashtable-use-dir ht)
-         (i32-vec-ref (dwvechashtable-dir-head ht) (fx- k bmin)))
+         (fx+ (i32-vec-ref (dwvechashtable-dir-head ht) (fx- k bmin)) 1))
         (t
          (let ((mask (dwvechashtable-mask ht)))
            (ht-probe-head (dwvechashtable-ht-keys ht) (dwvechashtable-ht-head ht) k
                           (au/dw-hash-i64-slot k mask) mask))))))
 
-  ;; Probe one left chunk against DwVecHashTable emitting joined DwChunks (pure self-tail, O(1) Wasm32 stack).
+  ;; Selected rows that are valid in bm. A negative row id tests an unrelated bit, as c/dw-valid-get does: a clear bit drops
+  ;; the row like a NULL key, and a set bit keeps it for the key read that follows, which can still refuse it.
+  ;; The unconditional store is safe because m never passes i.
   ;; @opt-hot
-  (def- probe-chunk-lp ((ht DwVecHashTable) (kind p/DwJoinKind) (lcols (pvec c/DwColChunk)) (kcol c/DwColChunk) (kbm (? i64-vec))
-                        (idx (? i32-vec)) (i i64) (n i64) (cur-r i64) (hd i64)
-                        (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (has-neg bool) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (let ((left-only (match kind (p/JoinSemi t) (p/JoinAnti t) (p/JoinNullAwareAnti t) (_ nil))))
-      (cond
-        ((fx> hd 0)
-         (if (fx>= m 2048)
-           (let ((ch (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil has-neg)))
-             (probe-chunk-lp ht kind lcols kcol kbm idx i n cur-r hd (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 nil (pvec-push acc ch)))
-           (let* ((br (fx- hd 1)) (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br)))
-             (probe-chunk-lp ht kind lcols kcol kbm idx (if (fx= nxt 0) (fx+ i 1) i) n cur-r nxt
-                             (i32-vec-set lbuf m cur-r) (i32-vec-set rbuf m br) (fx+ m 1) has-neg acc))))
-        ((fx>= i n)
-         (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m left-only has-neg))))
-        ((fx>= m 2048)
-         (let ((ch (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m left-only has-neg)))
-           (probe-chunk-lp ht kind lcols kcol kbm idx i n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 nil (pvec-push acc ch))))
-        (t
-         (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-                (valid (c/dw-valid-get kbm r))
-                (h0 (if (or (not valid) (fx= (dwvechashtable-nrows ht) 0))
-                      0
-                      (ht-lookup-head ht (c/dw-col-i64-at kcol r)))))
-           (match kind
-             (p/JoinInner
-              (if (fx= h0 0)
-                (probe-chunk-lp ht kind lcols kcol kbm idx (fx+ i 1) n 0 0 lbuf rbuf m has-neg acc)
-                (probe-chunk-lp ht kind lcols kcol kbm idx i n r h0 lbuf rbuf m has-neg acc)))
-             (p/JoinLeft
-              (if (fx= h0 0)
-                (probe-chunk-lp ht kind lcols kcol kbm idx (fx+ i 1) n 0 0
-                                (i32-vec-set lbuf m r) (i32-vec-set rbuf m -1) (fx+ m 1) t acc)
-                (probe-chunk-lp ht kind lcols kcol kbm idx i n r h0 lbuf rbuf m has-neg acc)))
-             (_
-              (let ((keep (match kind
-                            (p/JoinSemi (fx> h0 0))
-                            (p/JoinAnti (fx= h0 0))
-                            (_ (or (fx= (dwvechashtable-nrows ht) 0)
-                                   (and valid (not (dwvechashtable-has-null ht)) (fx= h0 0)))))))
-                (probe-chunk-lp ht kind lcols kcol kbm idx (fx+ i 1) n 0 0
-                                (if keep (i32-vec-set lbuf m r) lbuf) rbuf (if keep (fx+ m 1) m) has-neg acc)))))))))
+  (def- key-rows-lp ((bm i64-vec) (idx (? i32-vec)) (i i64) (n i64) (out !i32-vec) (m i64)) -> (values i32-vec i64)
+    (if (fx>= i n) (values out m)
+      (let ((r (if (null idx) i (i32-vec-ref idx i))))
+        (key-rows-lp bm idx (fx+ i 1) n (i32-vec-set out m r) (fx+ m (bm-bit bm r))))))
 
-  ;; Probe left surviving chunk slice items[lo..hi) against build HT -> joined DwChunks!
-  (def- probe-slice-lp ((ht DwVecHashTable) (kind p/DwJoinKind) (lkey i64)
+  ;; The same for two bitmaps. Both are read for every row, so each refuses its own bad rows.
+  (def- key-rows2-lp ((bm0 i64-vec) (bm1 i64-vec) (idx (? i32-vec)) (i i64) (n i64) (out !i32-vec) (m i64)) -> (values i32-vec i64)
+    (if (fx>= i n) (values out m)
+      (let ((r (if (null idx) i (i32-vec-ref idx i))))
+        (key-rows2-lp bm0 bm1 idx (fx+ i 1) n (i32-vec-set out m r) (fx+ m (fxand (bm-bit bm0 r) (bm-bit bm1 r)))))))
+
+  ;; True iff build row b has the non-NULL second key v.
+  (defmacro key1-match-p (bc bbm b v)
+    `(let ((b# ,b) (v# ,v)) (and (c/dw-valid-get ,bbm b#) (fx= (col-fx-at ,bc b#) v#))))
+
+  ;; Copy the integer keys d of rows idx[i..n) into out. A bad row id is refused here.
+  (defmacro def-pick (nm ty ref-op)
+    `(def- ,nm ((d ,ty) (idx i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+       (if (fx>= i n) out (,nm d idx (fx+ i 1) n (i64-vec-set out i (,ref-op d (i32-vec-ref idx i)))))))
+
+  (def-pick pick-i64 i64-vec i64-vec-ref)
+  (def-pick pick-i32 i32-vec i32-vec-ref)
+  (def-pick pick-u8 u8-vec u8-vec-ref)
+
+  ;; Integer keys of the n listed rows, read once per row (0 for a column that is not an integer).
+  (def- key-vals ((pc c/DwColChunk) (rows i32-vec) (n i64)) -> i64-vec
+    (let (((out !i64-vec) (i64-vec-make n 0)))
+      (match pc
+        ((c/ChunkI64 d _) (pick-i64 d rows 0 n out))
+        ((c/ChunkI32 d _) (pick-i32 d rows 0 n out))
+        ((c/ChunkBool d _) (pick-u8 d rows 0 n out))
+        (_ out))))
+
+  ;; Body of a loop nm that expands kept rows [i..n) along their build chains into 2,048-row output chunks (b = current build
+  ;; row, -1 = NULL). The first build row of kept row i is heads[h+i], and hit tells whether b matches. Each candidate is
+  ;; stored before it is tested, so the buffers hold one spare slot. A 2,049th pair flushes the rest.
+  (defmacro expand-body (nm keys hit)
+    `(if (fx>= i n)
+       (if (fx= m 0) acc (emit-joined-chunk o pbuf bbuf m nil acc))
+       (let* ((r (i32-vec-ref rows i))
+              (nxt (if (fx< b 0) 0 (i32-vec-ref hnext b)))
+              (i1 (if (fx= nxt 0) (fx+ i 1) i))
+              (b1 (cond ((fx> nxt 0) (fx- nxt 1)) ((fx< i1 n) (i32-vec-ref heads (fx+ h i1))) (t 0)))
+              (m1 (if ,hit (fx+ m 1) m)))
+         (if (fx> m1 2048)
+           (,nm o ,@keys hnext rows heads h i1 n b1 (i32-vec-make 2049 r) (i32-vec-make 2049 b) 1
+                (emit-joined-chunk o pbuf bbuf 2048 nil acc))
+           (,nm o ,@keys hnext rows heads h i1 n b1 (i32-vec-set pbuf m r) (i32-vec-set bbuf m b) m1 acc)))))
+
+  ;; Expand a one-key join, where every build row of a chain matches.
+  ;; @opt-hot
+  (def- expand-hits-lp ((o ProbeOut) (hnext i32-vec) (rows i32-vec) (heads i32-vec) (h i64) (i i64) (n i64) (b i64)
+                        (pbuf !i32-vec) (bbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (expand-body expand-hits-lp () t))
+
+  ;; Expand a two-key join. pv holds the second key of each kept row, and (bc, bbm) is the build side.
+  ;; @opt-hot
+  (def- expand-hits-2k-lp ((o ProbeOut) (pv i64-vec) (bc c/DwColChunk) (bbm (? i64-vec)) (hnext i32-vec) (rows i32-vec) (heads i32-vec)
+                           (h i64) (i i64) (n i64) (b i64) (pbuf !i32-vec) (bbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (expand-body expand-hits-2k-lp (pv bc bbm) (key1-match-p bc bbm b (i64-vec-ref pv i))))
+
+  ;; Emit one-to-one pairs (rows[i], heads[h+i]) for i in [i..n) as 2,048-row output chunks. A gather reads only the first m
+  ;; slots of a list, so a list that already starts at slot 0 is passed as it is. Any other slice is copied once.
+  (def- emit-pairs ((o ProbeOut) (rows i32-vec) (heads i32-vec) (h i64) (i i64) (n i64) (ident bool) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= i n) acc
+      (let* ((left (fx- n i)) (m (if (fx< left 2048) left 2048)) (hi (fx+ h i)))
+        (emit-pairs o rows heads h (fx+ i m) n nil
+                    (emit-joined-chunk o (if (fx= i 0) rows (copy-run-i32 rows i (fx+ i m) (fx- 0 i) (i32-vec-make m 0)))
+                                       (if (fx= hi 0) heads (copy-run-i32 heads hi (fx+ hi m) (fx- 0 hi) (i32-vec-make m 0)))
+                                       m ident acc)))))
+
+  ;; Emit n looked-up pairs (rows[i], heads[h+i]) of one chunk: directly when each is one output row, else by expanding
+  ;; build chains.
+  (def- emit-hits ((o ProbeOut) (rows i32-vec) (heads i32-vec) (h i64) (n i64) (ident bool) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (or (probeout-one-p o) (fx= n 0))
+      (emit-pairs o rows heads h 0 n ident acc)
+      (let ((k1 (probeout-k1 o)) (hnext (dwvechashtable-ht-next (probeout-ht o))) (b (i32-vec-ref heads h)))
+        (if (null k1)
+          (expand-hits-lp o hnext rows heads h 0 n b (i32-vec-make 2049 0) (i32-vec-make 2049 0) 0 acc)
+          (expand-hits-2k-lp o (key-vals (probekey1-pc k1) rows n) (probekey1-bc k1) (probekey1-bbm k1) hnext rows heads h 0 n b
+                             (i32-vec-make 2049 0) (i32-vec-make 2049 0) 0 acc)))))
+
+  ;; Collect every i64 key in d that a direct-index table holds: positions go to out[0..m) and head rows to out[n..n+m),
+  ;; where out holds 2n slots. The live values just fit in x86-64 registers: there is one output vector, a slot is checked
+  ;; against the table length instead of the largest key, and testing m, which never exceeds i, shows that a store fits.
+  (def- dir-hits-i64 ((d i64-vec) (dhead i32-vec) (bmin i64) (i i64) (out !i32-vec) (m i64)) -> (values i32-vec i64)
+    (if (fx>= i (i64-vec-len d)) (values out m)
+      (let* ((j (fx- (i64-vec-ref d i) bmin)) (h (if (or (fx< j 0) (fx>= j (i32-vec-len dhead))) -1 (i32-vec-ref dhead j))))
+        (if (or (fx< h 0) (fx>= m (i32-vec-len out))) (dir-hits-i64 d dhead bmin (fx+ i 1) out m)
+          (dir-hits-i64 d dhead bmin (fx+ i 1) (i32-vec-set (i32-vec-set out (fx+ (i64-vec-len d) m) h) m i) (fx+ m 1))))))
+
+  ;; INNER or SEMI join of the n rows idx (nil = all) with keys d in a direct-index table. When every row hits, the
+  ;; selection is already the list of probe rows.
+  (def- join-dir-i64 ((o ProbeOut) (d i64-vec) (idx (? i32-vec)) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (bind ((pos i32-vec) (m i64))
+          (dir-hits-i64 d (dwvechashtable-dir-head (probeout-ht o)) (dwvechashtable-bmin (probeout-ht o)) 0 (i32-vec-make (fx+ n n) 0) 0)
+      (emit-hits o (cond ((null idx) pos) ((fx= m n) idx) (t (gather-opt-i32 idx pos 0 m (i32-vec-make m 0))))
+                 pos n m (and (null idx) (fx= m n)) acc)))
+
+  ;; Collect and emit (row, head) pairs for every other table layout, key column and join kind, plus one-to-one joins on a
+  ;; second key k1.
+  ;; want is 0 to keep hits, -1 to keep misses and 1 to keep both. A NULL key, or any key of an empty table, takes the
+  ;; head nullh without a payload read: -1 counts as a miss, 0 as a hit.
+  (def- gen-hits ((o ProbeOut) (ht DwVecHashTable) (kcol c/DwColChunk) (bm (? i64-vec)) (k1 (? ProbeKey1)) (want i64) (nullh i64)
+                  (idx (? i32-vec)) (i i64) (n i64) (rows !i32-vec) (heads !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= i n) (emit-hits o rows heads 0 m (and (null idx) (fx= m (probeout-nr o))) acc)
+      (let* ((r (if (null idx) i (i32-vec-ref idx i))) (ok (c/dw-valid-get bm r))
+             (h (if (or (not ok) (fx= (dwvechashtable-nrows ht) 0)) nullh (fx- (ht-lookup-head ht (col-fx-at kcol r)) 1))))
+        (if (and (or (fx> want 0) (fx= (if (fx< h 0) -1 0) want))
+                 (or (null k1) (key1-match-p (probekey1-bc k1) (probekey1-bbm k1) h (col-fx-at (probekey1-pc k1) r))))
+          (gen-hits o ht kcol bm k1 want nullh idx (fx+ i 1) n (i32-vec-set rows m r) (i32-vec-set heads m h) (fx+ m 1) acc)
+          (gen-hits o ht kcol bm k1 want nullh idx (fx+ i 1) n rows heads m acc)))))
+
+  ;; Widen i32 or Date32 keys d[i..n) for the i64 lookup loop.
+  (def- widen-i32 ((d i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (widen-i32 d (fx+ i 1) n (i64-vec-set out i (i32-vec-ref d i)))))
+
+  ;; Join the n rows ix (nil = all) of one chunk, using the direct lookup loop where it applies.
+  (def- probe-rows ((o ProbeOut) (kind p/DwJoinKind) (want i64) (kcol c/DwColChunk) (ix (? i32-vec)) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (let* ((ht (probeout-ht o)) (k1c (if (probeout-one-p o) (probeout-k1 o) nil))
+           (naaj-p (and (fx> (dwvechashtable-nrows ht) 0) (match kind (p/JoinNullAwareAnti t) (_ nil)))))
+      (match (if (and (dwvechashtable-use-dir ht) (fx= want 0) (null k1c)) kcol (c/ChunkBool (u8-vec-make 0 0) nil))
+        ((c/ChunkI64 d _)
+         (join-dir-i64 o (cond ((not (null ix)) (key-vals kcol ix n))
+                               ((fx= (i64-vec-len d) n) d)
+                               (t (copy-run-i64 d 0 n 0 (i64-vec-make n 0))))
+                       ix n acc))
+        ((c/ChunkI32 d _)
+         (join-dir-i64 o (if (null ix) (widen-i32 d 0 n (i64-vec-make n 0)) (key-vals kcol ix n)) ix n acc))
+        (_ (gen-hits o ht kcol (if (fx= want 0) nil (c/dw-col-valid kcol)) k1c (if (and naaj-p (dwvechashtable-has-null ht)) -2 want)
+                     (if naaj-p 0 -1) ix 0 n (i32-vec-make n 0) (i32-vec-make n 0) 0 acc)))))
+
+  ;; Join one chunk with n selected rows. INNER and SEMI joins drop rows with a NULL key first.
+  (def- probe-chunk ((o ProbeOut) (kind p/DwJoinKind) (kcol c/DwColChunk) (idx (? i32-vec)) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (let* ((k1 (probeout-k1 o)) (want (match kind (p/JoinInner 0) (p/JoinSemi 0) (p/JoinLeft 1) (_ -1)))
+           (bm0 (c/dw-col-valid kcol)) (bm1 (if (null k1) nil (c/dw-col-valid (probekey1-pc k1)))) (bm (if (null bm0) bm1 bm0)))
+      (if (or (null bm) (not (fx= want 0)))
+        (probe-rows o kind want kcol idx n acc)
+        (bind ((ix i32-vec) (m i64)) (if (or (null bm0) (null bm1)) (key-rows-lp bm idx 0 n (i32-vec-make n 0) 0)
+                                       (key-rows2-lp bm bm1 idx 0 n (i32-vec-make n 0) 0))
+          (probe-rows o kind want kcol ix m acc)))))
+
+  ;; Probe chunk items[lo..hi) on key column pk, plus pk1 = bk1 when bk1 is given. ln >= 0 outputs proj over
+  ;; [ln probe columns | build columns]. Else all columns: -1 probe then build, -2 build then probe, -3 probe only.
+  (def- probe-slice-lp ((ht DwVecHashTable) (kind p/DwJoinKind) (ln i64) (proj (pvec i64)) (pk i64) (pk1 i64) (bk1 (? c/DwColChunk))
                         (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                         (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= lo hi)
-      acc
-      (let* ((it (pvec-ref items lo))
-             (ch (car it))
-             (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (cols (c/dwchunk-cols ch))
-             (kcol (pvec-ref cols lkey))
-             (acc1
-               (if (fx= n 0) acc
-                 (let (((lbuf !i32-vec) (i32-vec-make 2048 0))
-                       ((rbuf !i32-vec) (i32-vec-make 2048 0))
-                       (use-dir (and (match kind (p/JoinInner t) (_ nil))
-                                     (dwvechashtable-use-dir ht)
-                                     (fx> (dwvechashtable-nrows ht) 0))))
-                   (cond
-                     ((and use-dir (match kcol ((c/ChunkI32 _ bm) (null bm)) (_ nil)))
-                      (match kcol
-                        ((c/ChunkI32 d _)
-                         (probe-dir-i32-lp ht cols d idx (dwvechashtable-dir-head ht)
-                                           (dwvechashtable-bmin ht) (dwvechashtable-bmax ht)
-                                           0 n 0 0 lbuf rbuf 0 acc))
-                        (_ acc)))
-                     ((and use-dir (match kcol ((c/ChunkI64 _ bm) (null bm)) (_ nil)))
-                      (match kcol
-                        ((c/ChunkI64 d _)
-                         (probe-dir-i64-lp ht cols d idx (dwvechashtable-dir-head ht)
-                                           (dwvechashtable-bmin ht) (dwvechashtable-bmax ht)
-                                           0 n 0 0 lbuf rbuf 0 acc))
-                        (_ acc)))
-                     (t
-                      (probe-chunk-lp ht kind cols kcol (c/dw-col-valid kcol) idx 0 n 0 0
-                                      lbuf rbuf 0 nil acc)))))))
-        (probe-slice-lp ht kind lkey items (fx+ lo 1) hi acc1))))
+    (if (fx>= lo hi) acc
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
+             (n (if (null sel) nr (c/dwselvec-len sel)))
+             (acc1 (if (and (fx= n 0) (not (null bk1))) acc
+                     (let ((kcol (pvec-ref cols pk))
+                           (k1 (if (null bk1) nil (make-probekey1 (pvec-ref cols pk1) bk1 (c/dw-col-valid bk1)))))
+                       (if (fx= n 0) acc
+                         (let* ((np (pvec-len cols)) (nc (fx+ np (pvec-len (dwvechashtable-bcols ht))))
+                                (pj (if (fx>= ln 0) proj
+                                      (all-col-idxs 0 (if (fx= ln -1) nc np) (if (fx= ln -2) (all-col-idxs np nc (pvec-empty)) (pvec-empty)))))
+                                (o (make-probeout ht cols (if (fx>= ln 0) ln np) pj (or (fx= ln -3) (dwvechashtable-uniq ht))
+                                                  (match kind (p/JoinLeft t) (_ nil)) k1 nr)))
+                           (probe-chunk o kind kcol (if (null sel) nil (c/dwselvec-idx sel)) n acc)))))))
+        (probe-slice-lp ht kind ln proj pk pk1 bk1 items (fx+ lo 1) hi acc1))))
 
-  ;; Flipped INNER join probe: build HT is on LEFT table, probe chunks are from RIGHT table!
-  ;; Emits [left_cols (from ht), right_cols (from probe)] in exact original schema order!
-  (def- emit-joined-chunk-flip ((rcols (pvec c/DwColChunk)) (lcols (pvec c/DwColChunk))
-                                (r-idxs i32-vec) (l-idxs i32-vec) (m i64)) -> c/DwChunk
-    (let* ((lc (gather-cols-lp lcols l-idxs m nil 0 (pvec-len lcols) (pvec-empty)))
-           (all-c (gather-cols-lp rcols r-idxs m nil 0 (pvec-len rcols) lc)))
-      (c/make-dwchunk m all-c)))
-
-  ;; Probe flipped INNER join chunk with inline chain drain (pure self-tail, O(1) Wasm32 stack).
-  ;; @opt-hot
-  (def- probe-flip-chunk ((ht DwVecHashTable) (rcols (pvec c/DwColChunk)) (kcol c/DwColChunk) (idx (? i32-vec))
-                          (i i64) (n i64) (cur-r i64) (hd i64)
-                          (rbuf !i32-vec) (lbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (cond
-      ((fx> hd 0)
-       (if (fx>= m 2048)
-         (let ((ch (emit-joined-chunk-flip rcols (dwvechashtable-bcols ht) rbuf lbuf m)))
-           (probe-flip-chunk ht rcols kcol idx i n cur-r hd (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 (pvec-push acc ch)))
-         (let* ((br (fx- hd 1)) (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br)))
-           (probe-flip-chunk ht rcols kcol idx (if (fx= nxt 0) (fx+ i 1) i) n cur-r nxt
-                             (i32-vec-set rbuf m cur-r) (i32-vec-set lbuf m br) (fx+ m 1) acc))))
-      ((fx>= i n)
-       (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk-flip rcols (dwvechashtable-bcols ht) rbuf lbuf m))))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (valid (c/dw-valid-get (c/dw-col-valid kcol) r))
-              (h0 (if (or (not valid) (fx= (dwvechashtable-nrows ht) 0)) 0 (ht-lookup-head ht (c/dw-col-i64-at kcol r)))))
-         (if (fx= h0 0)
-           (probe-flip-chunk ht rcols kcol idx (fx+ i 1) n 0 0 rbuf lbuf m acc)
-           (probe-flip-chunk ht rcols kcol idx i n r h0 rbuf lbuf m acc))))))
-
-  ;; Hoisted direct-index flipped INNER join probe for non-null ChunkI64 (pure self-tail, O(1) Wasm32 stack).
-  (def- probe-flip-dir-i64 ((ht DwVecHashTable) (rcols (pvec c/DwColChunk)) (d i64-vec) (idx (? i32-vec))
-                            (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64)
-                            (rbuf !i32-vec) (lbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= i n)
-      (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk-flip rcols (dwvechashtable-bcols ht) rbuf lbuf m)))
-      (let* ((r (if (null idx) i (i32-vec-ref idx i))) (k (i64-vec-ref d r)))
-        (if (or (fx< k bmin) (fx> k bmax))
-          (probe-flip-dir-i64 ht rcols d idx dhead bmin bmax (fx+ i 1) n rbuf lbuf m acc)
-          (let ((hd (i32-vec-ref dhead (fx- k bmin))))
-            (if (fx= hd 0)
-              (probe-flip-dir-i64 ht rcols d idx dhead bmin bmax (fx+ i 1) n rbuf lbuf m acc)
-              (let ((br (fx- hd 1)))
-                (if (and (fx= (i32-vec-ref (dwvechashtable-ht-next ht) br) 0) (fx< m 2048))
-                  (probe-flip-dir-i64 ht rcols d idx dhead bmin bmax (fx+ i 1) n
-                                      (i32-vec-set rbuf m r) (i32-vec-set lbuf m br) (fx+ m 1) acc)
-                  (probe-flip-chunk ht rcols (c/ChunkI64 d nil) idx i n r hd rbuf lbuf m acc)))))))))
-
-  (def- probe-flip-slice-lp ((ht DwVecHashTable) (rkey i64) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
-                             (lo i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= lo hi)
-      acc
-      (let* ((it (pvec-ref items lo))
-             (ch (car it))
-             (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (cols (c/dwchunk-cols ch))
-             (kcol (pvec-ref cols rkey))
-             (acc1
-               (cond
-                 ((fx= n 0) acc)
-                 ((and (dwvechashtable-use-dir ht) (fx> (dwvechashtable-nrows ht) 0))
-                  (match kcol
-                    ((c/ChunkI64 d bm)
-                     (if (null bm)
-                       (probe-flip-dir-i64 ht cols d idx (dwvechashtable-dir-head ht) (dwvechashtable-bmin ht) (dwvechashtable-bmax ht)
-                                           0 n (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)
-                       (probe-flip-chunk ht cols kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)))
-                    (_ (probe-flip-chunk ht cols kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc))))
-                 (t
-                  (probe-flip-chunk ht cols kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)))))
-        (probe-flip-slice-lp ht rkey items (fx+ lo 1) hi acc1))))
-
+  ;; INNER join with the hash table on the LEFT input: output keeps [left (build), right (probe)] column order.
   (def dw-vec-probe-join-flip-slice ((ht DwVecHashTable) (rkey i64)
                                      (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> (pvec c/DwChunk)
-    (probe-flip-slice-lp ht rkey items lo hi (pvec-empty)))
+    (probe-slice-lp ht (p/JoinInner) -2 (pvec-empty) rkey 0 nil items lo hi (pvec-empty)))
 
-  ;; Projected INNER-join gather: ONLY gathers exact requested output columns (cuts join memcpy & GC by 4x-8x!).
-  (def- gather-proj-lp ((lcols (pvec c/DwColChunk)) (rcols (pvec c/DwColChunk)) (ln i64)
-                        (proj (pvec i64)) (l-idxs i32-vec) (r-idxs i32-vec) (m i64)
-                        (i i64) (np i64) (acc (pvec c/DwColChunk))) -> c/DwChunk
-    (if (fx>= i np) (c/make-dwchunk m acc)
-      (let* ((ci (pvec-ref proj i))
-             (cc (if (fx< ci ln)
-                   (gather-col-with-neg (pvec-ref lcols ci) l-idxs m nil)
-                   (gather-col-with-neg (pvec-ref rcols (fx- ci ln)) r-idxs m nil))))
-        (gather-proj-lp lcols rcols ln proj l-idxs r-idxs m (fx+ i 1) np (pvec-push acc cc)))))
-
-  ;; Probe projected INNER join chunk with inline chain drain (pure self-tail, O(1) Wasm32 stack).
-  ;; @opt-hot
-  (def- probe-proj-chunk ((ht DwVecHashTable) (lcols (pvec c/DwColChunk)) (ln i64) (proj (pvec i64))
-                          (kcol c/DwColChunk) (idx (? i32-vec)) (i i64) (n i64) (cur-r i64) (hd i64)
-                          (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (cond
-      ((fx> hd 0)
-       (if (fx>= m 2048)
-         (let ((ch (gather-proj-lp lcols (dwvechashtable-bcols ht) ln proj lbuf rbuf m 0 (pvec-len proj) (pvec-empty))))
-           (probe-proj-chunk ht lcols ln proj kcol idx i n cur-r hd (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 (pvec-push acc ch)))
-         (let* ((br (fx- hd 1)) (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br)))
-           (probe-proj-chunk ht lcols ln proj kcol idx (if (fx= nxt 0) (fx+ i 1) i) n cur-r nxt
-                             (i32-vec-set lbuf m cur-r) (i32-vec-set rbuf m br) (fx+ m 1) acc))))
-      ((fx>= i n)
-       (if (fx= m 0) acc (pvec-push acc (gather-proj-lp lcols (dwvechashtable-bcols ht) ln proj lbuf rbuf m 0 (pvec-len proj) (pvec-empty)))))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (valid (c/dw-valid-get (c/dw-col-valid kcol) r))
-              (h0 (if (or (not valid) (fx= (dwvechashtable-nrows ht) 0)) 0 (ht-lookup-head ht (c/dw-col-i64-at kcol r)))))
-         (if (fx= h0 0)
-           (probe-proj-chunk ht lcols ln proj kcol idx (fx+ i 1) n 0 0 lbuf rbuf m acc)
-           (probe-proj-chunk ht lcols ln proj kcol idx i n r h0 lbuf rbuf m acc))))))
-
-  (def- probe-proj-dir-i64 ((ht DwVecHashTable) (lcols (pvec c/DwColChunk)) (ln i64) (proj (pvec i64))
-                            (d i64-vec) (idx (? i32-vec)) (dhead i32-vec) (bmin i64) (bmax i64) (i i64) (n i64)
-                            (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= i n)
-      (if (fx= m 0) acc (pvec-push acc (gather-proj-lp lcols (dwvechashtable-bcols ht) ln proj lbuf rbuf m 0 (pvec-len proj) (pvec-empty))))
-      (let* ((r (if (null idx) i (i32-vec-ref idx i))) (k (i64-vec-ref d r)))
-        (if (or (fx< k bmin) (fx> k bmax))
-          (probe-proj-dir-i64 ht lcols ln proj d idx dhead bmin bmax (fx+ i 1) n lbuf rbuf m acc)
-          (let ((hd (i32-vec-ref dhead (fx- k bmin))))
-            (if (fx= hd 0)
-              (probe-proj-dir-i64 ht lcols ln proj d idx dhead bmin bmax (fx+ i 1) n lbuf rbuf m acc)
-              (let ((br (fx- hd 1)))
-                (if (and (fx= (i32-vec-ref (dwvechashtable-ht-next ht) br) 0) (fx< m 2048))
-                  (probe-proj-dir-i64 ht lcols ln proj d idx dhead bmin bmax (fx+ i 1) n
-                                      (i32-vec-set lbuf m r) (i32-vec-set rbuf m br) (fx+ m 1) acc)
-                  (probe-proj-chunk ht lcols ln proj (c/ChunkI64 d nil) idx i n r hd lbuf rbuf m acc)))))))))
-
-  (def- probe-proj-slice-lp ((ht DwVecHashTable) (lkey i64) (ln i64) (proj (pvec i64))
-                             (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
-                             (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= lo hi)
-      acc
-      (let* ((it (pvec-ref items lo))
-             (ch (car it))
-             (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (cols (c/dwchunk-cols ch))
-             (kcol (pvec-ref cols lkey))
-             (acc1
-               (cond
-                 ((fx= n 0) acc)
-                 ((and (dwvechashtable-use-dir ht) (fx> (dwvechashtable-nrows ht) 0))
-                  (match kcol
-                    ((c/ChunkI64 d bm)
-                     (if (null bm)
-                       (probe-proj-dir-i64 ht cols ln proj d idx (dwvechashtable-dir-head ht)
-                                           (dwvechashtable-bmin ht) (dwvechashtable-bmax ht)
-                                           0 n (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)
-                       (probe-proj-chunk ht cols ln proj kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)))
-                    (_ (probe-proj-chunk ht cols ln proj kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc))))
-                 (t
-                  (probe-proj-chunk ht cols ln proj kcol idx 0 n 0 0 (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 acc)))))
-        (probe-proj-slice-lp ht lkey ln proj items (fx+ lo 1) hi acc1))))
-
+  ;; INNER join that gathers only output columns proj over [ln left columns | right columns].
   (def dw-vec-probe-join-proj-slice ((ht DwVecHashTable) (lkey i64) (ln i64) (proj (pvec i64))
                                      (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> (pvec c/DwChunk)
-    (probe-proj-slice-lp ht lkey ln proj items lo hi (pvec-empty)))
+    (probe-slice-lp ht (p/JoinInner) ln proj lkey 0 nil items lo hi (pvec-empty)))
 
+  ;; Probe left chunk items[lo..hi) for any join kind; Semi and Anti kinds output left columns only.
   (def dw-vec-probe-join-slice ((ht DwVecHashTable) (kind p/DwJoinKind) (lkey i64)
                                 (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> (pvec c/DwChunk)
-    (probe-slice-lp ht kind lkey items lo hi (pvec-empty)))
-
-  ;; 2-key integer HashJoin probe with inline chain drain (pure self-tail, O(1) Wasm32 stack).
-  ;; @opt-hot
-  (def- probe-2k-chunk ((ht DwVecHashTable) (lcols (pvec c/DwColChunk))
-                       (k0c c/DwColChunk) (k0bm (? i64-vec)) (k1c c/DwColChunk) (k1bm (? i64-vec))
-                       (rk1c c/DwColChunk) (rk1bm (? i64-vec))
-                       (idx (? i32-vec)) (i i64) (n i64) (cur-r i64) (kv1 i64) (hd i64)
-                       (lbuf !i32-vec) (rbuf !i32-vec) (m i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (cond
-      ((fx> hd 0)
-       (let* ((br (fx- hd 1))
-              (nxt (i32-vec-ref (dwvechashtable-ht-next ht) br))
-              (ni (if (fx= nxt 0) (fx+ i 1) i))
-              (hit (and (c/dw-valid-get rk1bm br) (fx= (col-fx-at rk1c br) kv1))))
-         (cond
-           ((not hit)
-            (probe-2k-chunk ht lcols k0c k0bm k1c k1bm rk1c rk1bm idx ni n cur-r kv1 nxt lbuf rbuf m acc))
-           ((fx>= m 2048)
-            (let ((ch (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil)))
-              (probe-2k-chunk ht lcols k0c k0bm k1c k1bm rk1c rk1bm idx i n cur-r kv1 hd
-                              (i32-vec-make 2048 0) (i32-vec-make 2048 0) 0 (pvec-push acc ch))))
-           (t
-            (probe-2k-chunk ht lcols k0c k0bm k1c k1bm rk1c rk1bm idx ni n cur-r kv1 nxt
-                            (i32-vec-set lbuf m cur-r) (i32-vec-set rbuf m br) (fx+ m 1) acc)))))
-      ((fx>= i n)
-       (if (fx= m 0) acc (pvec-push acc (emit-joined-chunk lcols (dwvechashtable-bcols ht) lbuf rbuf m nil nil))))
-      (t
-       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
-              (v0 (c/dw-valid-get k0bm r))
-              (v1 (c/dw-valid-get k1bm r))
-              (h0 (if (and v0 v1 (fx> (dwvechashtable-nrows ht) 0))
-                    (ht-lookup-head ht (col-fx-at k0c r)) 0))
-              (miss (fx= h0 0)))
-         (probe-2k-chunk ht lcols k0c k0bm k1c k1bm rk1c rk1bm idx
-                         (if miss (fx+ i 1) i) n (if miss 0 r) (if miss 0 (col-fx-at k1c r)) h0
-                         lbuf rbuf m acc)))))
-
-  ;; Probe left chunk slice items[lo..hi) against 2-key build HT emitting joined DwChunks.
-  (def- probe-2k-slice-lp ((ht DwVecHashTable) (lk0 i64) (lk1 i64) (rk1c c/DwColChunk) (rk1bm (? i64-vec))
-                           (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
-                           (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= lo hi) acc
-      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (cols (c/dwchunk-cols ch))
-             (acc1 (if (fx= n 0) acc
-                     (let ((k0c (pvec-ref cols lk0)) (k1c (pvec-ref cols lk1))
-                           (bsz (if (fx= (dwvechashtable-nrows ht) 0) 0 2048)))
-                       (probe-2k-chunk ht cols k0c (c/dw-col-valid k0c) k1c (c/dw-col-valid k1c) rk1c rk1bm
-                                       idx 0 n 0 0 0 (i32-vec-make bsz 0) (i32-vec-make bsz 0) 0 acc)))))
-        (probe-2k-slice-lp ht lk0 lk1 rk1c rk1bm items (fx+ lo 1) hi acc1))))
+    (probe-slice-lp ht kind (match kind (p/JoinInner -1) (p/JoinLeft -1) (_ -3)) (pvec-empty) lkey 0 nil items lo hi (pvec-empty)))
 
   ;; Probe surviving left slice items[lo..hi) against 2-key hash table ht on keys (lk0, lk1) = (rk0, rk1).
   ;; Look up the right key even for an empty table, so an invalid index still raises.
   (def dw-vec-probe-join-2k-slice ((ht DwVecHashTable) (lk0 i64) (lk1 i64) (rk1 i64)
                                    (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> (pvec c/DwChunk)
-    (let ((rk1c (pvec-ref (dwvechashtable-bcols ht) rk1)))
-      (probe-2k-slice-lp ht lk0 lk1 rk1c (c/dw-col-valid rk1c) items lo hi (pvec-empty))))
+    (probe-slice-lp ht (p/JoinInner) -1 (pvec-empty) lk0 lk1 (pvec-ref (dwvechashtable-bcols ht) rk1) items lo hi (pvec-empty)))
 
   ;; Zero-copy columnar PlanProject (supports in-bounds ExprCol and ExprLit I64/F64 -> 0 row boxing!).
   (def- col-proj-exprs-p ((es (pvec p/DwExpr)) (nc i64) (i i64) (n i64)) -> bool
@@ -1169,7 +1043,7 @@
     (or (fx= (pvec-len proj) 0) (and (fx= (pvec-len proj) nc) (identity-proj-lp proj 0 nc))))
 
   ;; Check whether any key in ht has duplicate build rows (ht-next[r] != 0); O(nrows) scan.
-  (def- ht-has-dups-p ((ht-next i32-vec) (i i64) (n i64)) -> bool
+  (def- ht-has-dups-p ((ht-next &i32-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
       ((not (fx= (i32-vec-ref ht-next i) 0)) t)
@@ -1224,7 +1098,7 @@
                 (res/Ok nil)
                 (let ((ht (dw-vec-build-ht mrtbl rk)))
                   (if (and (fx> ltot 0)
-                           (ht-has-dups-p (dwvechashtable-ht-next ht) 0 (dwvechashtable-nrows ht))
+                           (not (dwvechashtable-uniq ht))
                            (fx> rtot 0) (fx> ltot (fx/ ms rtot)))
                     (res/Ok nil)
                     (let ((lwork (dw-vec-collect-stripe-work mltbl nil)))
@@ -1429,6 +1303,7 @@
             (star-str2-chain ht-next b2g nxt val-ok val step-idx max-steps a2))))))
 
   ;; Fast direct-array probe loop for non-null ChunkI64 left key & non-null ChunkI64 left sum column (0 boxing!).
+  ;; dhead holds 0-based build rows and -1 for no match, while chains in ht-next are 1-based and end at 0.
   ;; @opt-hot
   (def- star-str2-dir-i64 ((dhead i32-vec) (ht-next i32-vec) (b2g i32-vec) (bmin i64) (bmax i64)
                            (kd i64-vec) (vd i64-vec) (idx (? i32-vec)) (i i64) (n i64)
@@ -1437,12 +1312,11 @@
       acc
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (k (i64-vec-ref kd r))
-             (hd (if (and (fx>= k bmin) (fx<= k bmax)) (i32-vec-ref dhead (fx- k bmin)) 0)))
-        (if (fx= hd 0)
+             (br (if (and (fx>= k bmin) (fx<= k bmax)) (i32-vec-ref dhead (fx- k bmin)) -1)))
+        (if (fx< br 0)
           (let (((am !i64-vec) (i64-vec-set acc step-idx (fx+ (i64-vec-ref acc step-idx) 1))))
             (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps am))
-          (let* ((br (fx- hd 1))
-                 (nxt (i32-vec-ref ht-next br))
+          (let* ((nxt (i32-vec-ref ht-next br))
                  (v (i64-vec-ref vd r)))
             (if (fx= nxt 0)
               (let* ((st1 (fx+ (i64-vec-ref acc step-idx) 1))
@@ -1455,7 +1329,7 @@
                          ((a3 !i64-vec) (i64-vec-set a2 (fx+ off 2) (fx+ (i64-vec-ref a2 (fx+ off 2)) 1))))
                     (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps a3))))
               (star-str2-dir-i64 dhead ht-next b2g bmin bmax kd vd idx (fx+ i 1) n step-idx max-steps
-                                 (star-str2-chain ht-next b2g hd t v step-idx max-steps acc))))))))
+                                 (star-str2-chain ht-next b2g (fx+ br 1) t v step-idx max-steps acc))))))))
 
   ;; General nullable/hash probe loop for one left chunk.
   ;; @opt-hot
