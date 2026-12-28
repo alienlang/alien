@@ -97,10 +97,19 @@
   (def- mask-mk-to-depth ((mk rg/MixedKey) (depth i64)) -> rg/MixedKey
     (if (fx= depth 16) mk (key-from-top60 (mask-top60 mk depth) 0)))
 
-  ;; True iff MixedKey mk has valid non-negative halves hi31 in [0, 2^31 - 1] and lo30 in [0, 2^30 - 1].
+  ;; True iff MixedKey mk has halves hi31 in [0, 2^31 - 1] and lo30 in [0, 2^30 - 1]. The arithmetic shifts keep the
+  ;; sign, so both give 0 exactly for halves in range.
   (def- mk-valid-p ((mk rg/MixedKey)) -> bool
     (let ((hi (rg/mixedkey-hi31 mk)) (lo (rg/mixedkey-lo30 mk)))
-      (and (fx>= hi 0) (fx<= hi 2147483647) (fx>= lo 0) (fx<= lo 1073741823))))
+      (fx= (fxor (fxshr hi 31) (fxshr lo 30)) 0)))
+
+  ;; Sign of a - b in key order. Valid halves cannot overflow, and hot loops usually need only the high halves.
+  (def- mk-cmp ((a rg/MixedKey) (b rg/MixedKey)) -> i64
+    (let ((dh (fx- (rg/mixedkey-hi31 a) (rg/mixedkey-hi31 b))))
+      (if (fx= dh 0) (fx- (rg/mixedkey-lo30 a) (rg/mixedkey-lo30 b)) dh)))
+
+  ;; Four-bit child digit at level 0..14. An inner node holds more than 32 entries, so its depth never exceeds 13.
+  (def- mk-digit ((mk rg/MixedKey) (lvl i64)) -> i64 (fxand (fxshr (key-top60 mk) (fx- 56 (fxshl lvl 2))) 15))
 
   ;; Construct a canonical aligned Prefix at depth (0..16) with lower bits zeroed.
   (def prefix-canonicalize ((depth i64) (mk rg/MixedKey)) -> (res/Result Prefix FptErr)
@@ -108,11 +117,12 @@
       (res/Err (FptBadPrefix))
       (res/Ok (make-prefix depth (mask-mk-to-depth mk depth)))))
 
-  ;; True iff p has depth in [0..16], valid MixedKey halves, and all bits below depth are zero.
+  ;; True iff p has depth in [0..16], valid MixedKey halves, and all bits below depth are zero. The packed bits are
+  ;; compared in place, so no masked key is built.
   (def prefix-valid-p ((p Prefix)) -> bool
     (let ((d (prefix-depth p)) (mk (prefix-key p)))
       (and (fx>= d 0) (fx<= d (FPT-MAX-DEPTH)) (mk-valid-p mk)
-           (prefix-contains-unchecked-p p mk))))
+           (or (fx= d 16) (and (fx= (fxand (rg/mixedkey-lo30 mk) 1) 0) (fx= (key-top60 mk) (mask-top60 mk d)))))))
 
   ;; Construct a child of a validated parent using its next four-bit digit or its final one-bit digit.
   (def- child-prefix ((p Prefix) (digit i64)) -> Prefix
@@ -128,12 +138,9 @@
       (res/Err (FptBadPrefix))
       (res/Ok (child-prefix p digit))))
 
-  ;; Compare the covered key bits without building a temporary masked MixedKey.
+  ;; A key lies inside a canonical prefix exactly when both share at least the prefix depth, so no masked key is built.
   (def- prefix-contains-unchecked-p ((p Prefix) (mk rg/MixedKey)) -> bool
-    (let ((d (prefix-depth p)) (key (prefix-key p)))
-      (if (fx= d 16)
-        (fx= (rg/mixedkey-cmp key mk) 0)
-        (and (fx= (fxand (rg/mixedkey-lo30 key) 1) 0) (fx= (key-top60 key) (mask-top60 mk d))))))
+    (fx>= (common-prefix-depth (prefix-key p) mk) (prefix-depth p)))
 
   ;; True iff p is a valid canonical prefix, mk is a valid MixedKey, and mk lies inside p.
   (def prefix-contains-p ((p Prefix) (mk rg/MixedKey)) -> bool
@@ -157,29 +164,27 @@
   (def- last-entry ((es (list LeafEntry)) (cur LeafEntry)) -> LeafEntry
     (if (null es) cur (last-entry (cdr es) (car es))))
 
-  ;; Insert or replace e, returning the rebuilt list, count change and digest change.
-  (def- leaf-upsert-loop ((e LeafEntry) (rest (list LeafEntry)) (pref (list LeafEntry)))
-      -> (values (list LeafEntry) i64 rg/RowDigest)
+  ;; Insert or replace e, returning the new list, count change and digest change. A leaf holds at most 64 entries, so
+  ;; bounded recursion copies the changed prefix once, where a reversed accumulator would copy it twice.
+  (def- leaf-upsert ((e LeafEntry) (rest (list LeafEntry))) -> (values (list LeafEntry) i64 rg/RowDigest)
     (if (null rest)
-      (values (sl/dbm-rev-append pref (list e)) 1 (leafentry-digest e))
-      (let* ((h (car rest)) (c (rg/mixedkey-cmp (leafentry-mk e) (leafentry-mk h))))
+      (values (list e) 1 (leafentry-digest e))
+      (let* ((h (car rest)) (c (mk-cmp (leafentry-mk e) (leafentry-mk h))))
         (cond
-          ((fx= c 0)
-           (values (sl/dbm-rev-append pref (cons e (cdr rest)))
-                   0 (rg/digest-xor (leafentry-digest h) (leafentry-digest e))))
-          ((fx< c 0) (values (sl/dbm-rev-append pref (cons e rest)) 1 (leafentry-digest e)))
-          (t (leaf-upsert-loop e (cdr rest) (cons h pref)))))))
+          ((fx= c 0) (values (cons e (cdr rest)) 0 (rg/digest-xor (leafentry-digest h) (leafentry-digest e))))
+          ((fx< c 0) (values (cons e rest) 1 (leafentry-digest e)))
+          (t (bind (es dc dx) (leaf-upsert e (cdr rest)) (values (cons h es) dc dx)))))))
 
-  ;; Delete key mk from ascending-by-mk list rest; returns (new-list . old-digest-or-nil).
-  (def- leaf-del-loop ((mk rg/MixedKey) (rest (list LeafEntry)) (pref (list LeafEntry)))
-      -> (pair (list LeafEntry) (? rg/RowDigest))
+  ;; Delete mk, returning the new list and the old digest (nil for a miss, which copies nothing).
+  (def- leaf-del ((mk rg/MixedKey) (rest (list LeafEntry))) -> (values (list LeafEntry) (? rg/RowDigest))
     (if (null rest)
-      (cons nil nil)
-      (let* ((h (car rest)) (c (rg/mixedkey-cmp mk (leafentry-mk h))))
+      (values nil nil)
+      (let* ((h (car rest)) (c (mk-cmp mk (leafentry-mk h))))
         (cond
-          ((fx= c 0) (cons (sl/dbm-rev-append pref (cdr rest)) (leafentry-digest h)))
-          ((fx< c 0) (cons nil nil))
-          (t (leaf-del-loop mk (cdr rest) (cons h pref)))))))
+          ((fx= c 0) (values (cdr rest) (leafentry-digest h)))
+          ((fx< c 0) (values nil nil))
+          (t (bind (es dx) (leaf-del mk (cdr rest))
+               (if (null dx) (values nil nil) (values (cons h es) dx))))))))
 
   ;; Extract node summary (count, xor).
   (def- node-summary ((nd FpNode)) -> FpSummary
@@ -198,7 +203,7 @@
   ;; Sorted entries with the same split digit are contiguous. Finalize each run directly into the child map.
   (def- split-runs ((es (list LeafEntry)) (depth i64) (digit i64) (rev-es (list LeafEntry))
                     (count i64) (xor rg/RowDigest) (children (map i64 FpNode))) -> (map i64 FpNode)
-    (let* ((e (car es)) (next-digit (if (null es) -1 (rg/mixedkey-digit (leafentry-mk e) depth))))
+    (let* ((e (car es)) (next-digit (if (null es) -1 (mk-digit (leafentry-mk e) depth))))
       (if (fx= digit next-digit)
         (split-runs (cdr es) depth digit (cons e rev-es) (fx+ count 1) (rg/digest-xor xor (leafentry-digest e)) children)
         (let* ((sorted (reverse rev-es))
@@ -210,7 +215,7 @@
   ;; Split an overfull leaf at its longest common prefix into at least two children.
   (def- split-leaf ((p Prefix) (es (list LeafEntry))) -> (map i64 FpNode)
     (let ((depth (prefix-depth p)) (e (car es)))
-      (split-runs (cdr es) depth (rg/mixedkey-digit (leafentry-mk e) depth)
+      (split-runs (cdr es) depth (mk-digit (leafentry-mk e) depth)
                   (list e) 1 (leafentry-digest e) (map))))
 
   ;; Insert or update e, passing node, count and digest deltas up to the root.
@@ -220,7 +225,7 @@
         ((FpEmpty)
          (values (FpLeaf (make-prefix (FPT-MAX-DEPTH) mk) 1 (leafentry-digest e) (list e)) 1 1 (leafentry-digest e)))
         ((FpLeaf p c x es)
-         (bind (es1 dc dx) (leaf-upsert-loop e es nil)
+         (bind (es1 dc dx) (leaf-upsert e es)
            (let* ((c1 (fx+ c dc)) (x1 (rg/digest-xor x dx))
                   (d (common-prefix-depth (prefix-key p) mk))
                   (p1 (if (fx>= d (prefix-depth p)) p (make-prefix d (mask-mk-to-depth mk d)))))
@@ -233,13 +238,13 @@
            (if (not (prefix-contains-unchecked-p p mk))
              (let* ((cd (common-prefix-depth (prefix-key p) mk))
                     (np (make-prefix cd (mask-mk-to-depth mk cd)))
-                    (d-old (rg/mixedkey-digit (prefix-key p) cd))
-                    (d-new (rg/mixedkey-digit mk cd))
+                    (d-old (mk-digit (prefix-key p) cd))
+                    (d-new (mk-digit mk cd))
                     (dx (leafentry-digest e))
                     (lf (FpLeaf (make-prefix (FPT-MAX-DEPTH) mk) 1 dx (list e)))
                     (cm (put (put (map) d-old nd) d-new lf)))
                (values (FpInner np (fx+ c 1) (rg/digest-xor x dx) cm) 2 1 dx))
-             (let ((dig (rg/mixedkey-digit mk d)))
+             (let ((dig (mk-digit mk d)))
                (bind (child dn dc dx) (node-put (get-or ch dig (FpEmpty)) e)
                  (values (FpInner p (fx+ c dc) (rg/digest-xor x dx) (put ch dig child)) dn dc dx)))))))))
 
@@ -263,7 +268,7 @@
       ((FpLeaf p c x es)
        (if (not (prefix-contains-unchecked-p p mk))
          (values nd 0 nil)
-         (let* ((dl (leaf-del-loop mk es nil)) (es1 (car dl)) (dx (cdr dl)))
+         (bind (es1 dx) (leaf-del mk es)
            (cond
              ((null dx) (values nd 0 nil))
              ((null es1) (values (FpEmpty) -1 dx))
@@ -271,7 +276,7 @@
       ((FpInner p c x ch)
        (if (not (prefix-contains-unchecked-p p mk))
          (values nd 0 nil)
-         (let ((dig (rg/mixedkey-digit mk (prefix-depth p))))
+         (let ((dig (mk-digit mk (prefix-depth p))))
            (bind (child dn dx) (node-del (get-or ch dig (FpEmpty)) mk)
              (if (null dx)
                (values nd 0 nil)
@@ -294,34 +299,39 @@
   ;; Root summary (count and 120-bit XOR over the entire table, for ADMC `roots`).
   (def fpt-root-summary ((tree FpTree)) -> FpSummary (node-summary (fptree-root tree)))
 
-  ;; True iff prefix a covers (is an ancestor of or equal to) prefix b (trusted canonical prefixes).
-  (def- prefix-covers-p ((a Prefix) (b Prefix)) -> bool
-    (and (fx<= (prefix-depth a) (prefix-depth b))
-         (prefix-contains-unchecked-p a (prefix-key b))))
+  ;; Relation of trusted canonical prefixes: 1 when q covers p, -1 when p strictly covers q, 0 when disjoint. A prefix
+  ;; covers the other when it is no deeper and both agree in all its digits, so one common depth decides.
+  (def- prefix-rel ((q Prefix) (p Prefix)) -> i64
+    (let ((dq (prefix-depth q)) (dp (prefix-depth p)) (d (common-prefix-depth (prefix-key q) (prefix-key p))))
+      (cond ((fx>= d dq) (if (fx<= dq dp) 1 -1)) ((fx>= d dp) -1) (t 0))))
 
-  ;; Summarize entries of a leaf matching prefix q (100% tail-recursive).
-  (def- leaf-filter-summary ((es (list LeafEntry)) (q Prefix) (c i64) (x rg/RowDigest)) -> FpSummary
-    (if (null es)
-      (make-fpsummary c x)
-      (let ((e (car es)))
-        (if (prefix-contains-unchecked-p q (leafentry-mk e))
-          (leaf-filter-summary (cdr es) q (fx+ c 1) (rg/digest-xor x (leafentry-digest e)))
-          (leaf-filter-summary (cdr es) q c x)))))
+  ;; Drop the leading entries whose key order against k is below bound: 0 keeps k itself, 1 drops it too.
+  (def- drop-below ((es (list LeafEntry)) (k rg/MixedKey) (bound i64)) -> (list LeafEntry)
+    (if (and (not (null es)) (fx< (mk-cmp (leafentry-mk (car es)) k) bound)) (drop-below (cdr es) k bound) es))
+
+  ;; Summarize the run of entries inside prefix q at the head of es, stopping at the first entry past it.
+  (def- run-summary ((es (list LeafEntry)) (q Prefix) (c i64) (x rg/RowDigest)) -> FpSummary
+    (let ((e (car es)))
+      (if (or (null es) (not (prefix-contains-unchecked-p q (leafentry-mk e))))
+        (make-fpsummary c x)
+        (run-summary (cdr es) q (fx+ c 1) (rg/digest-xor x (leafentry-digest e))))))
 
   ;; Exact O(depth) count and 120-bit XOR of ANY valid prefix q over node nd (depth <= 16).
   (def- node-prefix-summary ((nd FpNode) (q Prefix)) -> FpSummary
     (match nd
       ((FpEmpty) (fpsummary-empty))
       ((FpLeaf p c x es)
-       (cond
-         ((prefix-covers-p q p) (make-fpsummary c x))
-         ((prefix-covers-p p q) (leaf-filter-summary es q 0 (rg/rowdigest-zero)))
-         (t (fpsummary-empty))))
+       (let ((r (prefix-rel q p)))
+         (cond
+           ((fx= r 1) (make-fpsummary c x))
+           ((fx= r 0) (fpsummary-empty))
+           (t (run-summary (drop-below es (prefix-key q) 0) q 0 (rg/rowdigest-zero))))))
       ((FpInner p c x ch)
-       (cond
-         ((prefix-covers-p q p) (make-fpsummary c x))
-         ((not (prefix-covers-p p q)) (fpsummary-empty))
-         (t (node-prefix-summary (get-or ch (rg/mixedkey-digit (prefix-key q) (prefix-depth p)) (FpEmpty)) q))))))
+       (let ((r (prefix-rel q p)))
+         (cond
+           ((fx= r 1) (make-fpsummary c x))
+           ((fx= r 0) (fpsummary-empty))
+           (t (node-prefix-summary (get-or ch (mk-digit (prefix-key q) (prefix-depth p)) (FpEmpty)) q)))))))
 
   ;; Exact O(depth) count and 120-bit XOR for any canonical prefix q (empty or non-empty, section 9.6).
   (def fpt-prefix-summary ((tree FpTree) (q Prefix)) -> (res/Result FpSummary FptErr)
@@ -342,16 +352,12 @@
         (res/Err (FptBadPrefix))
         (res/Ok (children-loop (fptree-root tree) q 0 nc nil)))))
 
-  ;; Collect entries of leaf es inside q (and > after-mk when has-after is true) up to rem remaining (tail-rec).
-  (def- leaf-take-range ((es (list LeafEntry)) (q Prefix) (has-after bool) (after rg/MixedKey) (rem i64)
-                         (acc (list LeafEntry))) -> (pair (list LeafEntry) i64)
-    (if (or (null es) (fx<= rem 0))
+  ;; Collect up to rem entries of the run inside prefix q at the head of es, stopping at the first entry past it. A nil
+  ;; q means that every entry is inside.
+  (def- run-take ((es (list LeafEntry)) (q (? Prefix)) (rem i64) (acc (list LeafEntry))) -> (pair (list LeafEntry) i64)
+    (if (or (null es) (fx<= rem 0) (and (not (null q)) (not (prefix-contains-unchecked-p q (leafentry-mk (car es))))))
       (cons acc rem)
-      (let* ((e (car es)) (mk (leafentry-mk e)))
-        (if (and (prefix-contains-unchecked-p q mk)
-                 (or (not has-after) (fx> (rg/mixedkey-cmp mk after) 0)))
-          (leaf-take-range (cdr es) q has-after after (fx- rem 1) (cons e acc))
-          (leaf-take-range (cdr es) q has-after after rem acc)))))
+      (run-take (cdr es) q (fx- rem 1) (cons (car es) acc))))
 
   ;; Walk node nd collecting up to rem entries inside q (and > after when has-after) in ascending mk order.
   (def- node-take-range ((nd FpNode) (q Prefix) (has-after bool) (after rg/MixedKey) (rem i64)
@@ -361,42 +367,35 @@
       (match nd
         ((FpEmpty) (cons acc rem))
         ((FpLeaf p _ _ es)
-         (if (or (prefix-covers-p q p) (prefix-covers-p p q))
-           (leaf-take-range es q has-after after rem acc)
-           (cons acc rem)))
+         (let ((r (prefix-rel q p)))
+           (if (fx= r 0)
+             (cons acc rem)
+             (let ((run (if (fx= r 1) es (drop-below es (prefix-key q) 0))))
+               (run-take (if has-after (drop-below run after 1) run) (if (fx= r 1) nil q) rem acc)))))
         ((FpInner p _ _ ch)
-         (cond
-           ((and has-after (fx< (rg/mixedkey-cmp (prefix-key p) (mask-mk-to-depth after (prefix-depth p))) 0))
-            (cons acc rem))
-           ((prefix-covers-p q p)
-            (let ((start-d (if (and has-after (prefix-contains-unchecked-p p after))
-                             (rg/mixedkey-digit after (prefix-depth p)) 0)))
-              (inner-take-range start-d (prefix-child-count p) ch q has-after after rem acc)))
-           ((not (prefix-covers-p p q)) (cons acc rem))
-           (t (let ((dig (rg/mixedkey-digit (prefix-key q) (prefix-depth p))))
-                (if (has ch dig)
-                  (node-take-range (get ch dig) q has-after after rem acc)
-                  (cons acc rem)))))))))
+         (let ((d (prefix-depth p)) (r (prefix-rel q p)) (inside (and has-after (prefix-contains-unchecked-p p after))))
+           (cond
+             ((or (fx= r 0) (and has-after (not inside) (fx< (mk-cmp (prefix-key p) after) 0))) (cons acc rem))
+             ((fx= r 1)
+              (inner-take-range (if inside (mk-digit after d) 0) (prefix-child-count p) ch q has-after after rem acc))
+             (t (node-take-range (get-or ch (mk-digit (prefix-key q) d) (FpEmpty)) q has-after after rem acc))))))))
 
   ;; Iterate children digits d..lim collecting range entries in ascending mk order.
   (def- inner-take-range ((d i64) (lim i64) (ch (map i64 FpNode)) (q Prefix) (has-after bool) (after rg/MixedKey)
                           (rem i64) (acc (list LeafEntry))) -> (pair (list LeafEntry) i64)
-    (cond
-      ((or (fx>= d lim) (fx<= rem 0)) (cons acc rem))
-      ((not (has ch d)) (inner-take-range (fx+ d 1) lim ch q has-after after rem acc))
-      (t (let ((pr (node-take-range (get ch d) q has-after after rem acc)))
-           (inner-take-range (fx+ d 1) lim ch q has-after after (cdr pr) (car pr))))))
+    (if (or (fx>= d lim) (fx<= rem 0))
+      (cons acc rem)
+      (let ((pr (node-take-range (get-or ch d (FpEmpty)) q has-after after rem acc)))
+        (inner-take-range (fx+ d 1) lim ch q has-after after (cdr pr) (car pr)))))
 
-  ;; Flag prefixes with more than 64 entries; otherwise return all entries in strictly ascending mixed-key order.
+  ;; Flag prefixes with more than 64 entries; otherwise return all entries in strictly ascending mixed-key order. The
+  ;; summary gives the exact count n, so an empty prefix needs no second walk and the walk stops after n entries.
   (def fpt-keys ((tree FpTree) (q Prefix)) -> (res/Result (pair bool (list LeafEntry)) FptErr)
     (if (not (prefix-valid-p q))
       (res/Err (FptBadPrefix))
-      (let ((sm (node-prefix-summary (fptree-root tree) q)))
-        (cond
-          ((fx> (fpsummary-count sm) (FPT-LEAF-MAX)) (res/Ok (cons t nil)))
-          ((fx= (fpsummary-count sm) 0) (res/Ok (cons nil nil)))
-          (t (res/Ok (cons nil (reverse (car (node-take-range (fptree-root tree) q nil (rg/make-mixedkey 0 0)
-                                                              (FPT-LEAF-MAX) nil))))))))))
+      (let* ((n (fpsummary-count (node-prefix-summary (fptree-root tree) q))) (big (fx> n (FPT-LEAF-MAX))))
+        (res/Ok (cons big (if (or big (fx= n 0)) nil
+                            (reverse (car (node-take-range (fptree-root tree) q nil (prefix-key q) n nil)))))))))
 
   ;; ADMC `rows(table, prefix, after)`: up to `limit` entries strictly ascending by mixed key inside `q` (and strictly
   ;; above `after` when `has-after` is true). Rejects invalid `q`, `limit < 1`, or out-of-range `after`.
@@ -413,7 +412,7 @@
     (if (null es)
       (values t c x)
       (let* ((e (car es)) (mk (leafentry-mk e)))
-        (if (or (not (prefix-contains-p p mk)) (and has-prev (fx<= (rg/mixedkey-cmp mk prev) 0)))
+        (if (or (not (prefix-contains-p p mk)) (and has-prev (fx<= (mk-cmp mk prev) 0)))
           (values nil 0 (rg/rowdigest-zero))
           (check-leaf-entries (cdr es) p t mk (fx+ c 1) (rg/digest-xor x (leafentry-digest e)))))))
 
@@ -448,7 +447,7 @@
           ((res/Err _) (values nil 0 (rg/rowdigest-zero) 0 0))
           ((res/Ok cp)
            (let ((child (get ch dig)))
-             (if (or (match child ((FpEmpty) t) (_ nil)) (not (prefix-covers-p cp (node-prefix child))))
+             (if (or (match child ((FpEmpty) t) (_ nil)) (not (fx= (prefix-rel cp (node-prefix child)) 1)))
                (values nil 0 (rg/rowdigest-zero) 0 0)
                (bind (ok cc cx cn cl) (check-node-inv child)
                  (if (not ok)
@@ -458,5 +457,4 @@
   ;; Verify every section 9.6 structural invariant of tree (including exact node-count and node-count <= 2 * leaves).
   (def fpt-check-invariants ((tree FpTree)) -> bool
     (bind (ok _c _x tn tl) (check-node-inv (fptree-root tree))
-      (and ok (fx= tn (fptree-node-count tree)) (fx<= tn (fx* 2 tl)))))
-)
+      (and ok (fx= tn (fptree-node-count tree)) (fx<= tn (fx* 2 tl))))))
