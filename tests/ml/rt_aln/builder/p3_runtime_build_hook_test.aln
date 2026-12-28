@@ -105,19 +105,23 @@
     "rt_dw_source_mem_open rt_dw_stream_acquire_gpu_batch rt_dw_stream_create rt_dw_stream_destroy "
     "rt_dw_stream_release_gpu_batch rt_dw_stream_start rt_dw_uhm_ref")))
 
-;; Read the complete output contract: the linker adds the legacy DW names beside the compiler spellings.
+;; Read the complete output contract: the DSO defines exactly these 93 names. The alien_ml_dw_* bridge spellings stay local.
 (def- published-names ((names (list str)) (acc (list str))) -> (list str)
   (if (null names) (reverse acc)
-    (let* ((name (car names)) (source (fixture-export-name name)))
-      (published-names (cdr names) (if (equal name source) (cons name acc) (cons name (cons source acc)))))))
+    (published-names (cdr names) (cons (car names) acc))))
 
-;; Write bridge names the real compiler accepts; only the builder may supply the legacy aliases.
+;; Write bridge names the real compiler accepts; only the builder supplies the rt_dw_* aliases, and the alien_ml_dw_* side stays local.
 (def- fixture-export-name ((name str)) -> str
   (if (s/starts-with name "rt_dw_") (cat "alien_ml_" (sub name 3 (len name))) name))
 
 ;; Most fixture exports are trivial; one links against the separate Typed Alien-S storage object.
+;; Each DW bridge export uses its own dw_* definition with a distinct value so alias swaps are observable.
 (def- bridge-export ((name str)) -> str
-  (cat "(export-c \"" (fixture-export-name name) "\" " (if (equal name "alien_ml_ffi_abi_version") "load () -> u32" "number () -> i64") ")\n"))
+  (cat "(export-c \"" (fixture-export-name name) "\" "
+       (cond ((equal name "alien_ml_ffi_abi_version") "load () -> u32")
+             ((s/starts-with name "rt_dw_") (cat (sub name 3 (len name)) " () -> i64"))
+             (t "number () -> i64"))
+       ")\n"))
 
 ;; Assemble a single fixture entry point without quadratic string concatenation.
 (def- bridge-source-lines ((names (list str)) (acc (list str))) -> (list str)
@@ -143,7 +147,14 @@
         "(static-i64 cell 7 :atomic) (def fixture_load () -> i64 (return (static-atomic-load-acq cell)))\n")
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln"
         (cat "(extern-c load-cell \"fixture_load\" () -> i64) (def load () -> i64 !ffi (load-cell))\n"
-             "(def number () -> i64 42)\n" (string-join (bridge-source-lines (abi-names) nil) "")
+             "(def number () -> i64 42)\n"
+             "(def dw_dense_ref () -> i64 1001)\n" "(def dw_hash_ref () -> i64 1002)\n"
+             "(def dw_source_fd_open () -> i64 1003)\n" "(def dw_source_file_open () -> i64 1004)\n"
+             "(def dw_source_mem_open () -> i64 1005)\n" "(def dw_stream_acquire_gpu_batch () -> i64 1006)\n"
+             "(def dw_stream_create () -> i64 1007)\n" "(def dw_stream_destroy () -> i64 1008)\n"
+             "(def dw_stream_release_gpu_batch () -> i64 1009)\n" "(def dw_stream_start () -> i64 1010)\n"
+             "(def dw_uhm_ref () -> i64 1011)\n"
+             (string-join (bridge-source-lines (abi-names) nil) "")
              (bridge-export "must_be_local") (bridge-export "alien_ml_internal_fixture")))
       (cons "ext/ml/rt_aln/wire/legacy_leaves.aln" "(module legacy_leaves (export value) (def value () -> i64 0))\n"))))
 
@@ -253,7 +264,7 @@
   (let ((dynamic (run! (list readelf "-d" so))))
     (check "DSO has NODELETE and the expected SONAME"
       (and (s/contains dynamic "NODELETE") (s/contains dynamic "[libalien_ml_rt.so]"))))
-  (check "DSO exports the complete public ABI and no private or lifecycle symbols"
+  (check "DSO exports the complete 93-symbol public ABI and no private, lifecycle, or alien_ml_dw_* symbols"
     (equal (defined-symbols (s/split-lines (run! (list readelf "--wide" "--dyn-syms" so))) nil)
       (s/sort-strings (published-names (abi-names) nil))))
   (check "both artifacts were stripped"
@@ -443,14 +454,30 @@
       (and (not (equal old-key (sub (read-file stamp) 0 64))) (not (equal di (ino daemon)))
            (equal (run! (list daemon)) "B!\n")))))
 
-;; Check the public aliases and the separate Typed Alien-S storage through the system C ABI.
+;; Check the public rt_dw_* names and the separate Typed Alien-S storage through the system C ABI.
+;; All 11 DW entry points are reached via dlsym and must return their distinct fixture values.
 (def- call-bridge ((root str) (so str)) -> nil (!io !fs !exec)
   (let* ((src (put-file root "caller.c"
-                (cat "extern long long rt_dw_uhm_ref(void);\nextern unsigned alien_ml_ffi_abi_version(void);\n"
-                     "int main(void) { return !(rt_dw_uhm_ref() == 42 && alien_ml_ffi_abi_version() == 7); }\n")))
+                (cat "#include <dlfcn.h>\ntypedef long long (*dw_fn)(void);\n"
+                     "int main(int argc, char **argv) {\n"
+                     "void *h = dlopen(argv[1], RTLD_NOW);\nif (!h) return 1;\n"
+                     "unsigned (*abi)(void) = (unsigned (*)(void)) dlsym(h, \"alien_ml_ffi_abi_version\");\n"
+                     "if (!abi || abi() != 7) return 2;\n"
+                     "struct { const char *n; long long w; } c[] = {\n"
+                     "{\"rt_dw_dense_ref\", 1001},\n" "{\"rt_dw_hash_ref\", 1002},\n"
+                     "{\"rt_dw_source_fd_open\", 1003},\n" "{\"rt_dw_source_file_open\", 1004},\n"
+                     "{\"rt_dw_source_mem_open\", 1005},\n" "{\"rt_dw_stream_acquire_gpu_batch\", 1006},\n"
+                     "{\"rt_dw_stream_create\", 1007},\n" "{\"rt_dw_stream_destroy\", 1008},\n"
+                     "{\"rt_dw_stream_release_gpu_batch\", 1009},\n" "{\"rt_dw_stream_start\", 1010},\n"
+                     "{\"rt_dw_uhm_ref\", 1011}\n};\n"
+                     "for (int i = 0; i < 11; i++) {\n"
+                     "dw_fn f = (dw_fn) dlsym(h, c[i].n);\n"
+                     "if (!f || f() != c[i].w) return 3 + i;\n}\n"
+                     "return 0;\n}\n")))
          (bin (sh/path-join root "caller")))
-    (run! (list "cc" src so "-Xlinker" "-rpath" "-Xlinker" (sh/dirname so) "-o" bin))
-    (check "a native C caller reaches the legacy DW export and the bridge storage" (equal (run! (list bin)) ""))))
+    (run! (list "cc" src so "-ldl" "-Xlinker" "-rpath" "-Xlinker" (sh/dirname so) "-o" bin))
+    (check "a native C caller reaches all 11 DW exports via dlsym with distinct values and the bridge storage"
+      (equal (run! (list bin so)) ""))))
 
 ;; Observe a warm build in isolation, with its inode and exact stamp unchanged.
 (def- cache-probe ((root str) (shared bool)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -625,7 +652,28 @@
 (def- linker-arg ((args (list str)) (flag str)) -> (? str)
   (cond ((null args) nil) ((equal (car args) flag) (cadr args)) (t (linker-arg (cdr args) flag))))
 
-;; Change exactly one linker option while leaving the real linking and its ELF format intact.
+;; Rewrite one defsym argument for DW alias faults while leaving other options untouched.
+(def- fault-arg ((arg str) (fault str)) -> str
+  (cond
+    ((and (equal fault "dw-single")
+          (equal arg "--defsym=rt_dw_stream_destroy=alien_ml_dw_stream_destroy"))
+     "--defsym=rt_dw_stream_destroy=alien_ml_dw_stream_start")
+    ((and (equal fault "dw-all") (s/starts-with arg "--defsym=rt_dw_"))
+     (let* ((a1 (s/replace-all arg "alien_ml_dw_hash_ref" "alien_ml_dw_dense_ref"))
+            (a2 (s/replace-all a1 "alien_ml_dw_source_fd_open" "alien_ml_dw_dense_ref"))
+            (a3 (s/replace-all a2 "alien_ml_dw_source_file_open" "alien_ml_dw_dense_ref"))
+            (a4 (s/replace-all a3 "alien_ml_dw_source_mem_open" "alien_ml_dw_dense_ref"))
+            (a5 (s/replace-all a4 "alien_ml_dw_stream_acquire_gpu_batch" "alien_ml_dw_dense_ref"))
+            (a6 (s/replace-all a5 "alien_ml_dw_stream_create" "alien_ml_dw_dense_ref"))
+            (a7 (s/replace-all a6 "alien_ml_dw_stream_destroy" "alien_ml_dw_dense_ref"))
+            (a8 (s/replace-all a7 "alien_ml_dw_stream_release_gpu_batch" "alien_ml_dw_dense_ref"))
+            (a9 (s/replace-all a8 "alien_ml_dw_stream_start" "alien_ml_dw_dense_ref"))
+            (a10 (s/replace-all a9 "alien_ml_dw_uhm_ref" "alien_ml_dw_dense_ref")))
+       a10))
+    (t arg)))
+
+;; Change exactly one linker option while leaving the real linking and its ELF format intact. The alias fault
+;; edits the version script instead of argv; the DW faults rewrite defsym arguments here.
 (def- fault-args ((args (list str)) (fault str) (acc (list str))) -> (list str)
   (cond
     ((null args) (reverse acc))
@@ -633,9 +681,7 @@
           (or (and (equal fault "unpin") (equal (cadr args) "nodelete"))
               (and (equal fault "undef") (equal (cadr args) "defs"))))
      (fault-args (cddr args) fault acc))
-    ((and (equal fault "alias") (s/starts-with (car args) "--defsym=rt_dw_uhm_ref="))
-     (fault-args (cdr args) fault (cons "--defsym=rt_dw_uhm_ref=alien_ml_ffi_abi_version" acc)))
-    (t (fault-args (cdr args) fault (cons (car args) acc)))))
+    (t (fault-args (cdr args) fault (cons (fault-arg (car args) fault) acc)))))
 
 ;; Invoked as ld through the native driver's COMPILER_PATH. Keep a separate witness from the real linker.
 (def- fault-linker ((args (list str))) -> i64 (!exec !fs !fs-ro)
@@ -647,6 +693,8 @@
           (cond
             ((equal fault "leak")
              (write-file script (s/replace-all original "local: *;" "alien_ml_internal_fixture; local: *;")))
+            ((equal fault "alias")
+             (write-file script (s/replace-all original "local: *;" "alien_ml_dw_uhm_ref; local: *;")))
             ((equal fault "missing")
              (write-file script (s/replace-all (s/replace-all original "alien_ml_bridge_dispose; " "")
                                    "rt_dw_uhm_ref; " "")))
@@ -704,12 +752,15 @@
            (why (cond
                   ((equal fault "leak") "unexpected defined dynamic symbol: alien_ml_internal_fixture")
                   ((equal fault "missing") "missing required exports: alien_ml_bridge_dispose, rt_dw_uhm_ref")
-                  ((equal fault "alias") "alias address mismatch: rt_dw_uhm_ref != alien_ml_dw_uhm_ref")
+                  ((equal fault "alias") "unexpected defined dynamic symbol: alien_ml_dw_uhm_ref")
+                  ((equal fault "dw-single") "alias address mismatch: rt_dw_stream_destroy != alien_ml_dw_stream_destroy")
+                  ((equal fault "dw-all") "alias address mismatch: rt_dw_hash_ref != alien_ml_dw_hash_ref")
                   ((equal fault "undef") "unexpected undefined strong symbol: fixture_undefined_strong")
                   (t "missing NODELETE in FLAGS_1")))
            (all (published-names (abi-names) nil))
            (names (cond
                     ((equal fault "leak") (cons "alien_ml_internal_fixture" all))
+                    ((equal fault "alias") (cons "alien_ml_dw_uhm_ref" all))
                     ((equal fault "missing") (without-missing all nil))
                     (t all))))
       (check (cat fault ": native linker produced the intended faulty shared object")
@@ -732,6 +783,8 @@
     (check-link-fault self tmp readelf ld "leak")
     (check-link-fault self tmp readelf ld "missing")
     (check-link-fault self tmp readelf ld "alias")
+    (check-link-fault self tmp readelf ld "dw-single")
+    (check-link-fault self tmp readelf ld "dw-all")
     (check-link-fault self tmp readelf ld "undef")))
 
 ;; Fill a synthetic export table in reverse manifest order to expose quadratic list membership scans.
@@ -777,7 +830,7 @@
       (put-file root src (lib-version "B"))
       (let ((r (sh/exec-env (cons (cons "RT_BUILD_TEST_FAULT" "alias") env) cmd "")))
         (check "a late shared ELF audit failure leaves the prior pair and directory intact"
-          (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) "alias address mismatch")
+          (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) "alien_ml_dw_uhm_ref")
                (sh/file-p (sh/path-join tmp "pair-fault.so")) (equal old (ino out)) (equal da (ino a))
                (equal so (ino b)) (equal bytes (read-file b)) (equal (run! (list a)) "A!\n"))))
       (let ((r (sh/exec-env (cons (cons "RT_BUILD_TEST_FAULT" "edit-source") env) cmd "")))

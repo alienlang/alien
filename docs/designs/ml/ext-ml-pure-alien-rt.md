@@ -809,12 +809,12 @@ of section 3.4. No signature and no layout changes.
   in Appendix B and nothing else, because the version script keeps the `19` `alien_*` lifecycle and ext-bytes
   symbols local rather than asking reviewers to allowlist them. Internal and leaf globals don't leak either.
   `tests/ml/rt_aln/core/p3_ml_shared_abi_test.aln` pins `92` names for the C library and `93` for the new one.
-- The landed builder doesn't meet that contract yet. `shared-exports` in `builder/runtime_build_pure.aln` returns
-  `104` names: the `93`, plus the `11` `alien_ml_dw_*` names the compiler accepts, which the linker aliases to
-  `rt_dw_*`. Three files enforce both spellings today: `builder/runtime_build_pure.aln` (both `shared-exports` and
-  the alias pairs passed into the audit), `builder/runtime_build_elf.aln` (which requires both names of each alias
-  pair in the dynamic symbol table), and `tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln`. Before cutover
-  all three have to move together so those `11` names stay local and the `93` symbol check passes.
+- The landed builder meets that contract: `shared-exports` in `builder/runtime_build_pure.aln` returns exactly `93`
+  names, the `82` base symbols plus the `11` public `rt_dw_*` aliases, while the `11` `alien_ml_dw_*` bridge spellings
+  stay local via `local: *;`. `builder/runtime_build_pure.aln` verifies each alias pair against unstripped `.symtab`
+  addresses before stripping, `builder/runtime_build_elf.aln` enforces the exact `93`-symbol set on the stripped DSO,
+  and `tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln` pins the same set with distinct DW return values and
+  fault tests for mis-bound aliases.
 - No public header declares `alien_ml_bridge_dispose`, and nothing implements it until `bridge/` lands. The
   per-export manifest has to give it an ownership rule and a poison disposition like every other export.
 - A per-export manifest references the header contract and pins status, error lifetime, caller-visible writes,

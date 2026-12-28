@@ -6,7 +6,7 @@
   (import result :as r)
   (import sh :as sh)
   (import str :as s)
-  (export image-error daemon-error shared-error abi-error)
+  (export image-error daemon-error shared-error abi-error symtab-alias-error)
 
   ;; Native Linux expects the on-disk ELF64 header and program-header widths exactly.
   (def image-error ((h elf/ElfEhdr) (machine i64) (shared bool)) -> (? str)
@@ -280,7 +280,8 @@
     (if (null names) (reverse acc)
       (missing (cdr names) seen (if (has seen (car names)) acc (cons (car names) acc)))))
 
-  ;; Each manifest pair must name one actual code address, not merely two exported functions.
+  ;; Each manifest pair must name one actual code address, not merely two exported functions. The public 93-symbol audit
+  ;; passes no pairs because the alien_ml_dw_* side is local and has no dynamic address to compare.
   (def- alias-error ((pairs (list (pair str str))) (seen (map str int))) -> (? str)
     (if (null pairs) nil
       (let* ((row (car pairs)) (a (car row)) (b (cdr row)))
@@ -288,7 +289,21 @@
           (alias-error (cdr pairs) seen)
           (cat "alias address mismatch: " a " != " b)))))
 
-  ;; Expected O(exports + required + aliases) map work; also used by the large-manifest regression.
+  ;; Collect defined function addresses from the unstripped .symtab, where the local alias side still exists.
+  (def- symtab-addrs ((syms (vec elf/ElfSym)) (i i64) (acc (map str int))) -> (map str int)
+    (if (fx>= i (len syms)) acc
+      (let* ((sym (at syms i)) (name (elf/elfsym-name sym)) (va (elf/elfsym-value sym)))
+        (symtab-addrs syms (fx+ i 1)
+          (if (and (not (fx= (elf/elfsym-shndx sym) 0)) (fx= (elf/elfsym-type sym) 2)
+                   (not (equal name "")) (not (= va 0)) (not (has acc name)))
+            (put acc name va) acc)))))
+
+  ;; Check each alias pair against unstripped .symtab addresses before strip discards the local side.
+  (def symtab-alias-error ((syms (vec elf/ElfSym)) (aliases (list (pair str str)))) -> (? str)
+    (alias-error aliases (symtab-addrs syms 0 (map))))
+
+  ;; Expected O(exports + required) map work; also used by the large-manifest regression. The frozen 93-symbol audit
+  ;; passes no aliases, so the exact set is enforced by required alone.
   (def abi-error ((syms (vec elf/ElfSym)) (required (list str)) (aliases (list (pair str str)))) -> (? str)
     (match (record-exports syms 0 (export-map required (map)) (map))
       ((r/Err e) e)
@@ -369,7 +384,7 @@
                       (if (fx= (len syms) 0) "cannot bound daemon dynamic symbols"
                         (imports-error b ps d syms machine shared)))))))))))
 
-  ;; The shared library also has a closed, unversioned ABI and must not have an interpreter.
+  ;; The shared library also has a closed, unversioned 93-symbol ABI with the alien_ml_dw_* names local, and no interpreter.
   (def shared-error ((b str) (f elf/ElfFile) (machine i64) (required (list str)) (aliases (list (pair str str)))) -> (? str) !fs-ro
     (cond ((not (code-at? (elf/elffile-phdrs f) nil 0)) "missing file-backed executable PT_LOAD")
           ((r/some-p (elf/elffile-interp f)) "shared object has PT_INTERP")
