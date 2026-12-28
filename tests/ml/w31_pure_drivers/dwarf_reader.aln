@@ -7,11 +7,9 @@
 
 (module dwarf_reader
   (import str :as s)
-  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of
-          addrs-of tls-of size-of field-of scalar-of ;; For readers of whole types and
-          prototypes: a unit, its entries by file offset, their attributes. Unit unit-base
-          root-type Die die-at die-tag die-kids die-next past-kids num with? ref die-name bare
-          dims type-size)
+  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of addrs-of tls-of size-of field-of scalar-of
+          ;; For readers of whole types and prototypes: a unit, its entries by file offset, and their attributes.
+          Unit unit-base root-type Die die-at die-tag die-kids die-next past-kids num with? ref die-name bare dims type-size)
 
   ;; Named byte ranges of one image and its symbol table, without the names that several private symbols share.
   (struct Image (bytes str) (sects (map str (pair i64 i64))) (syms (map str Mark)))
@@ -250,7 +248,7 @@
         (attrs-at u ab (cdr (cdr sp)) next (if (null v) nums (put nums a v)) (if (and (null v) (kept? a)) (put blocks a (cons f i)) blocks)))))
 
   ;; Entry at i, which must lie inside the unit; the null entry has tag 0.
-  (def- die-at ((u Unit) (i i64)) -> Die
+  (def die-at ((u Unit) (i i64)) -> Die
     (let* ((code (if (and (fx> i (unit-base u)) (fx< i (unit-end u))) (uleb (unit-b u) i 0 0) (error (damaged "entry outside its unit" i))))
            (ab (map-get-or (unit-abbrevs u) (car code) nil))
            (d (cond ((fx= (car code) 0) (make-die 0 nil (cdr code) (map) (map)))
@@ -259,18 +257,18 @@
       (if (fx> (die-next d) (unit-end u)) (error (damaged "entry that runs past its unit" i)) d)))
 
   ;; Number in attribute a of d, or nil when d lacks it.
-  (def- num ((d Die) (a i64)) -> (? int)
+  (def num ((d Die) (a i64)) -> (? int)
     (let ((v (map-get-or (die-nums d) a nil)) (f (map-get-or (die-blocks d) a nil)))
       (if (null f) v (error (cat "DWARF attribute " (str a) " has form " (str (car f)) ", which states no number")))))
 
   ;; True when d has attribute a in any form.
-  (def- with? ((d Die) (a i64)) -> bool (or (has (die-nums d) a) (has (die-blocks d) a)))
+  (def with? ((d Die) (a i64)) -> bool (or (has (die-nums d) a) (has (die-blocks d) a)))
 
   ;; Entry that attribute a of d refers to, or 0 when d lacks it; die-at checks that it lies in the unit.
-  (def- ref ((d Die) (a i64)) -> i64 (small (or (num d a) 0) "an entry offset"))
+  (def ref ((d Die) (a i64)) -> i64 (small (or (num d a) 0) "an entry offset"))
 
   ;; Name of d, following the entry it completes; "" when it has none.
-  (def- die-name ((u Unit) (d Die)) -> str (name-at u d 16))
+  (def die-name ((u Unit) (d Die)) -> str (name-at u d 16))
   ;; die-name through at most fuel entries.
   (def- name-at ((u Unit) (d Die) (fuel i64)) -> str
     (let ((up (if (with? d 49) (ref d 49) (ref d 71))))
@@ -287,7 +285,7 @@
           (t (type-of u (die-at u (ref d 71)) (fx- fuel 1)))))
 
   ;; File offset after the children that follow d.
-  (def- past-kids ((u Unit) (d Die)) -> i64
+  (def past-kids ((u Unit) (d Die)) -> i64
     (cond ((not (die-kids d)) (die-next d))
           ((not (with? d 1)) (past-level u (die-next d)))
           ((fx> (ref d 1) (die-next d)) (ref d 1))
@@ -464,7 +462,7 @@
     (let ((loc (location x nm))) (if (or (null loc) (not (fx= (car loc) 14))) nil (below-2^60 (cdr loc) (cat "the TLS offset of " nm)))))
 
   ;; Strips typedefs and qualifiers from the type at i; 0 is void.
-  (def- bare ((u Unit) (i i64)) -> i64 (bare-at u i 64))
+  (def bare ((u Unit) (i i64)) -> i64 (bare-at u i 64))
   ;; bare through at most fuel entries.
   (def- bare-at ((u Unit) (i i64) (fuel i64)) -> i64
     (if (fx= i 0) 0
@@ -474,7 +472,7 @@
               (t (bare-at u (ref d 73) (fx- fuel 1)))))))
 
   ;; Dimensions of array d, outermost first.
-  (def- dims ((u Unit) (d Die)) -> (list int) (if (die-kids d) (dims-at u (die-next d)) nil))
+  (def dims ((u Unit) (d Die)) -> (list int) (if (die-kids d) (dims-at u (die-next d)) nil))
   ;; Dimensions from entry i. A flexible array states neither count nor bound and has no elements.
   (def- dims-at ((u Unit) (i i64)) -> (list int)
     (let ((d (die-at u i)))
@@ -487,7 +485,7 @@
   (def- product ((ns (list int))) -> int (if (null ns) 1 (* (car ns) (product (cdr ns)))))
 
   ;; Byte size of the type at i.
-  (def- type-size ((u Unit) (i i64)) -> int (size-at u i 64))
+  (def type-size ((u Unit) (i i64)) -> int (size-at u i 64))
   ;; type-size through at most fuel nested arrays.
   (def- size-at ((u Unit) (i i64) (fuel i64)) -> int
     (let* ((j (bare u i)) (d (if (or (fx= j 0) (fx= fuel 0)) (error (damaged "type without a size" i)) (die-at u j))))
@@ -538,7 +536,7 @@
            (if (null m) nil (walk u (cdr m) (cdr ps) (+ off (car m)) nil what))))))
 
   ;; Unit and type of root: "struct tag", a typedef, or a file-scope variable.
-  (def- root-type ((x Dwarf) (root str)) -> (? (pair Unit i64))
+  (def root-type ((x Dwarf) (root str)) -> (? (pair Unit i64))
     (let ((ty (type-def x root)) (v (var-def x root)))
       (cond ((and ty v) (error (cat "conflicting definitions of " root " as a type and a variable")))
             ((null v) ty)
