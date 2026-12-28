@@ -1,0 +1,850 @@
+;;; RFC 3339 strict wire validator, Gregorian calendar, newline-delimited timestamps batch, and canonical emitter tests.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import rfc3339_checked :as r)
+
+;; Copy string `s` bytes into `!u8-vec` starting at index `i`.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (fill s (u8-vec-set b i (byte s i)) (+ i 1))))
+
+;; Borrowable wire bytes for fixture `s`.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Repeat fragment `s` `n` times front to back.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; Validate exact span `buf[start..end)` with `max-frac` and return status code.
+(def- code ((buf &u8-vec) (start i64) (end i64) (max-frac i64)) -> i64
+  (r/rfc3339-meta-rc (r/rfc3339-validate-into buf start end max-frac (r/rfc3339-meta-new))))
+
+;; Validate string `s` over its full span with `max-frac` and return status code.
+(def- scode ((s str) (max-frac i64)) -> i64
+  (code (wire s) 0 (len s) max-frac))
+
+;; Validate string `s` and return its absolute error offset.
+(def- soff ((s str) (max-frac i64)) -> i64
+  (r/rfc3339-meta-err-off (r/rfc3339-validate-into (wire s) 0 (len s) max-frac (r/rfc3339-meta-new))))
+
+;; Validate span `buf[start..end)` with `max-frac` and return its absolute error offset.
+(def- coff ((buf &u8-vec) (start i64) (end i64) (max-frac i64)) -> i64
+  (r/rfc3339-meta-err-off (r/rfc3339-validate-into buf start end max-frac (r/rfc3339-meta-new))))
+
+;; Compare every metadata slot `0..12` against the expected list.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Validate `s` and compare all 13 metadata slots.
+(def- meta ((s str) (max-frac i64) (want (list i64))) -> bool
+  (let ((b (wire s)))
+    (slots (r/rfc3339-validate-into b 0 (len s) max-frac (r/rfc3339-meta-new)) 0 want)))
+
+;; Check exact status code and absolute error offset for `s` with `max-frac`.
+(def- both ((s str) (max-frac i64) (wc i64) (wo i64)) -> bool
+  (and (= (scode s max-frac) wc) (= (soff s max-frac) wo)))
+
+;; True iff every byte in `buf[i..end)` equals `val`.
+(def- all-u8 ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((>= i end) t)
+    ((not (= (u8-vec-ref buf i) val)) nil)
+    (t (all-u8 buf (+ i 1) end val))))
+
+;; Bytewise equality over whole vectors.
+(def- same ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b))
+       (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same a b (+ i 1))))))
+
+;; Compare emitted prefix `out[off..off+len(golden))` against string `golden` (buffer length is preserved).
+(def- golden ((out &u8-vec) (off i64) (golden str)) -> bool
+  (let ((b (wire golden)))
+    (same-out out off b 0 (len golden))))
+
+;; Bytewise compare of `out[off..)` against `b[0..n)`.
+(def- same-out ((out &u8-vec) (off i64) (b &u8-vec) (i i64) (n i64)) -> bool
+  (or (>= i n) (and (= (u8-vec-ref out (+ off i)) (u8-vec-ref b i)) (same-out out off b (+ i 1) n))))
+
+;; 1. Bounds, caps, and truncation errors with absolute offsets.
+(def- test-bounds () -> bool
+  (and (= (scode "" 100) -2) (= (soff "" 100) 0)
+       (= (scode "2024-02-29T23:59:59" 100) -2) (= (soff "2024-02-29T23:59:59" 100) 19)
+       (= (scode "2024-02-29T23:59:5" 100) -2) (= (soff "2024-02-29T23:59:5" 100) 18)
+       (= (scode "2024-02-29T2" 100) -2) (= (soff "2024-02-29T2" 100) 12)
+       (= (scode "2024-02-29T23:59:59+2" 100) -2) (= (soff "2024-02-29T23:59:59+2" 100) 21)
+       (= (scode "2024-02-29T23:59:59+23:" 100) -2) (= (soff "2024-02-29T23:59:59+23:" 100) 23)
+       (= (code (wire "2024-02-29T23:59:59Z") -1 20 100) -1)
+       (= (coff (wire "2024-02-29T23:59:59Z") -1 20 100) 0)
+       (= (code (wire "2024-02-29T23:59:59Z") 0 21 100) -1)
+       (= (coff (wire "2024-02-29T23:59:59Z") 0 21 100) 0)
+       (= (code (wire "2024-02-29T23:59:59Z") 10 5 100) -1)
+       (= (coff (wire "2024-02-29T23:59:59Z") 10 5 100) 10)
+       (= (scode "2024-02-29T23:59:59Z" -1) -1) (= (soff "2024-02-29T23:59:59Z" -1) 0)
+       (= (scode "2024-02-29T23:59:59Z" 1000001) -1) (= (soff "2024-02-29T23:59:59Z" 1000001) 0)
+       (= (scode "2024-02-29T23:59:59Z" 1000000) 0)
+       (= (scode "2024-02-29T23:59:59Z" 0) 0)
+       (= (r/rfc3339-meta-rc (i64-vec-make 12 0)) -1)
+       (= (r/rfc3339-meta-rc (i64-vec-make 0 0)) -1)))
+
+;; 2. Separator and digit errors with exact offsets, including `start > 0`.
+(def- test-structure () -> bool
+  (let ((p (wire "##2024/02-29T23:59:59Z")))
+    (and (both "2024/02-29T23:59:59Z" 100 -3 4)
+      (both "2024-02/29T23:59:59Z" 100 -3 7)
+      (both "2024-02-29X23:59:59Z" 100 -3 10)
+      (both "2024-02-29T23X59:59Z" 100 -3 13)
+      (both "2024-02-29T23:59X59Z" 100 -3 16)
+      (both "2024-02-29 23:59:59Z" 100 0 -1)
+      (both "2024-02-29t23:59:59z" 100 0 -1)
+      (both "20A4-02-29T23:59:59Z" 100 -4 0)
+      (both "2024-0A-29T23:59:59Z" 100 -4 5)
+      (both "2024-02-2AT23:59:59Z" 100 -4 8)
+      (both "2024-02-29TA3:59:59Z" 100 -4 11)
+      (both "2024-02-29T23:0A:59Z" 100 -4 14)
+      (both "2024-02-29T23:59:5BZ" 100 -4 17)
+      (both "2024-02-29T23:59:59.Z" 100 -4 20)
+      (both "2024-02-29T23:59:59+2A:00" 100 -4 20)
+      (both "2024-02-29T23:59:59+23:0A" 100 -4 23)
+      (= (code p 2 22 100) -3)
+      (= (coff p 2 22 100) 6)
+      (= (code (wire "##2024/02-29T23:59:59Z##") 2 22 100) -3)
+      (= (coff (wire "##2024/02-29T23:59:59Z##") 2 22 100) 6))))
+
+;; 3. Gregorian calendar boundaries and leap year rules.
+(def- test-calendar () -> bool
+  (and (both "1900-02-29T23:59:59Z" 100 -5 8)
+       (both "2100-02-29T23:59:59Z" 100 -5 8)
+       (both "2023-02-29T23:59:59Z" 100 -5 8)
+       (both "2024-02-30T23:59:59Z" 100 -5 8)
+       (both "2024-04-31T23:59:59Z" 100 -5 8)
+       (both "2024-06-31T23:59:59Z" 100 -5 8)
+       (both "2024-09-31T23:59:59Z" 100 -5 8)
+       (both "2024-11-31T23:59:59Z" 100 -5 8)
+       (both "2024-00-01T23:59:59Z" 100 -5 5)
+       (both "2024-13-01T23:59:59Z" 100 -5 5)
+       (both "2024-01-00T23:59:59Z" 100 -5 8)
+       (both "2000-02-29T23:59:59Z" 100 0 -1)
+       (both "2024-02-29T23:59:59Z" 100 0 -1)
+       (both "0000-02-29T23:59:59Z" 100 0 -1)
+       (both "1900-02-28T23:59:59Z" 100 0 -1)
+       (both "2023-02-28T23:59:59Z" 100 0 -1)
+       (both "2024-04-30T23:59:59Z" 100 0 -1)
+       (both "2024-06-30T23:59:59Z" 100 0 -1)
+       (both "2024-09-30T23:59:59Z" 100 0 -1)
+       (both "2024-11-30T23:59:59Z" 100 0 -1)
+       (both "2024-01-31T23:59:59Z" 100 0 -1)
+       (both "9999-12-31T23:59:59Z" 100 0 -1)))
+
+;; 4. Time and timezone boundaries (second `60` rejected everywhere).
+(def- test-time-tz () -> bool
+  (and (both "2024-02-29T24:00:00Z" 100 -6 11)
+       (both "2024-02-29T99:00:00Z" 100 -6 11)
+       (both "2024-02-29T23:60:00Z" 100 -6 14)
+       (both "2024-02-29T23:99:00Z" 100 -6 14)
+       (both "2024-02-29T23:59:60Z" 100 -6 17)
+       (both "2024-02-29T23:59:99Z" 100 -6 17)
+       (both "2024-02-29T23:59:59X" 100 -7 19)
+       (both "2024-02-29T23:59:59+24:00" 100 -7 20)
+       (both "2024-02-29T23:59:59-24:00" 100 -7 20)
+       (both "2024-02-29T23:59:59+23:60" 100 -7 20)
+       (both "2024-02-29T23:59:59-00:60" 100 -7 20)
+       (both "2024-02-29T23:59:59+23X00" 100 -7 22)
+       (both "2024-02-29T23:59:59+23:59" 100 0 -1)
+       (both "2024-02-29T23:59:59-23:59" 100 0 -1)
+       (both "2024-02-29T23:59:59-00:00" 100 0 -1)
+       (both "2024-02-29T23:59:59+00:00" 100 0 -1)
+       (both "2024-02-29T00:00:00Z" 100 0 -1)
+       (both "2024-02-29T23:59:59z" 100 0 -1)))
+
+;; 5. Trailing bytes and fractional cap with exact offsets.
+(def- test-trailing-frac () -> bool
+  (let ((b (wire "2024-02-29T23:59:59ZXYZ")))
+    (and (both "2024-02-29T23:59:59Zjunk" 100 -8 20)
+         (both "2024-02-29T23:59:59+00:00x" 100 -8 25)
+         (= (code b 0 23 100) -8) (= (coff b 0 23 100) 20)
+         (= (code b 0 20 100) 0)
+         (both "2024-02-29T23:59:59.123456Z" 3 -9 23)
+         (both "2024-02-29T23:59:59.123456Z" 5 -9 25)
+         (both "2024-02-29T23:59:59.123456Z" 6 0 -1)
+         (both "2024-02-29T23:59:59.123Z" 0 -9 20)
+         (both "2024-02-29T23:59:59.1Z" 1 0 -1))))
+
+;; 6. Exact parsed fields and nanosec scaling.
+(def- test-fields () -> bool
+  (and (meta "2024-02-29T23:59:59Z" 100 (list 0 -1 20 2024 2 29 23 59 59 0 0 0 1))
+       (meta "2024-02-29T23:59:59.1Z" 100 (list 0 -1 22 2024 2 29 23 59 59 100000000 1 0 1))
+       (meta "2024-02-29T23:59:59.123456789Z" 100 (list 0 -1 30 2024 2 29 23 59 59 123456789 9 0 1))
+       (meta "2024-02-29T23:59:59.123456789012Z" 100 (list 0 -1 33 2024 2 29 23 59 59 123456789 12 0 1))
+       (meta "2000-01-01T00:00:00+05:30" 100 (list 0 -1 25 2000 1 1 0 0 0 0 0 330 1))
+       (meta "0000-02-29T00:00:00-01:00" 100 (list 0 -1 25 0 2 29 0 0 0 0 0 -60 1))
+       (meta "2024-02-29T23:59:59-00:00" 100 (list 0 -1 25 2024 2 29 23 59 59 0 0 0 1))
+       (r/rfc3339-valid? (wire "2024-02-29T23:59:59Z") 0 20 100)
+       (not (r/rfc3339-valid? (wire "2024-02-29T23:59:60Z") 0 20 100))))
+
+;; 7. Large 500-digit fraction (exercises compact/no-tail-call stack use).
+(def- test-large-frac () -> bool
+  (let* ((s (cat "2024-02-29T23:59:59." (rep "9" 500 "") "Z"))
+         (b (wire s)))
+    (and (= (len s) 521)
+         (meta s 1000 (list 0 -1 521 2024 2 29 23 59 59 999999999 500 0 1))
+         (= (code b 0 (len s) 499) -9)
+         (= (coff b 0 (len s) 499) 519)
+         (= (scode s 500) 0))))
+
+;; 8. 777-prefilled metadata clearing on ok, fail, short, and reuse cycles.
+(def- test-meta-clear () -> bool
+  (let ((ok (wire "2024-02-29T23:59:59Z"))
+        (bad (wire "2024/02-29T23:59:59Z")))
+    (let ((m1 (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 13 777)))
+          (m2 (r/rfc3339-validate-into bad 0 20 100 (i64-vec-make 13 777)))
+          (m3 (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 5 777)))
+          (m4 (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 14 777))))
+      (and (slots m1 0 (list 0 -1 20 2024 2 29 23 59 59 0 0 0 1))
+           (slots m2 0 (list -3 4 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+           (= (i64-vec-len m3) 5)
+           (slots m3 0 (list -1 -1 -1 -1 -1))
+           (= (r/rfc3339-meta-rc m3) -1)
+           (= (i64-vec-ref m4 13) 777)
+           (= (r/rfc3339-meta-rc m4) 0)
+           (slots (r/rfc3339-validate-into bad 0 20 100 (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 13 777)))
+                  0 (list -3 4 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+           (slots (r/rfc3339-validate-into ok 0 20 100 (r/rfc3339-validate-into bad 0 20 100 (i64-vec-make 13 777)))
+                  0 (list 0 -1 20 2024 2 29 23 59 59 0 0 0 1))))))
+
+;; 9. Short metadata stays cleared and never reads past its length.
+(def- test-short-meta () -> bool
+  (let ((ok (wire "2024-02-29T23:59:59Z")))
+    (and (= (i64-vec-len (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 0 0))) 0)
+         (= (i64-vec-ref (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 1 9)) 0) -1)
+         (= (i64-vec-len (r/rfc3339-validate-lines-into ok 0 20 100 (i64-vec-make 3 5))) 3)
+         (loop-short ok 0))))
+
+;; Auxiliary loop for short-meta lengths `0..12` (direct self tail recursion).
+(def- loop-short ((ok &u8-vec) (k i64)) -> bool
+  (if (>= k 13)
+    t
+    (let ((m (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make k 9))))
+      (and (= (i64-vec-len m) k)
+           (= (r/rfc3339-meta-rc m) -1)
+           (loop-short ok (+ k 1))))))
+
+;; 10. newline-delimited timestamps batch validation, trailing newline, and absolute line errors.
+(def- test-batch () -> bool
+  (let ((good "2024-02-29T23:59:59Z\n2023-01-01T00:00:00+01:00\n")
+        (notrail "2024-02-29T23:59:59Z\n2023-01-01T00:00:00+01:00")
+        (empty "")
+        (gap "2024-02-29T23:59:59Z\n\n2023-01-01T00:00:00Z\n")
+        (bad2 "2024-02-29T23:59:59Z\n2023-13-01T00:00:00Z\n"))
+    (and (slots (r/rfc3339-validate-lines-into (wire good) 0 (len good) 100 (r/rfc3339-meta-new))
+                0 (list 0 -1 47 2023 1 1 0 0 0 0 0 60 2))
+         (slots (r/rfc3339-validate-lines-into (wire notrail) 0 (len notrail) 100 (r/rfc3339-meta-new))
+                0 (list 0 -1 46 2023 1 1 0 0 0 0 0 60 2))
+         (slots (r/rfc3339-validate-lines-into (wire "2024-02-29T23:59:59Z") 0 20 100 (r/rfc3339-meta-new))
+                0 (list 0 -1 20 2024 2 29 23 59 59 0 0 0 1))
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into (wire empty) 0 0 100 (r/rfc3339-meta-new))) -2)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into (wire empty) 0 0 100 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into (wire gap) 0 (len gap) 100 (r/rfc3339-meta-new))) -2)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into (wire gap) 0 (len gap) 100 (r/rfc3339-meta-new))) 21)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into (wire bad2) 0 (len bad2) 100 (r/rfc3339-meta-new))) -5)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into (wire bad2) 0 (len bad2) 100 (r/rfc3339-meta-new))) 26))))
+
+;; 11. Emitter canonical golden bytes and round trips.
+(def- test-emit-golden () -> bool
+  (let (((out !u8-vec) (u8-vec-make 40 0)))
+    (and (= (r/rfc3339-wire-size 0 0) 20)
+         (= (r/rfc3339-wire-size 0 1) 25)
+         (= (r/rfc3339-wire-size 1 0) 30)
+         (= (r/rfc3339-wire-size 1 1) 35)
+         (= (r/rfc3339-wire-size -1 0) -1)
+         (= (r/rfc3339-wire-size 1000000000 0) -1)
+         (= (r/rfc3339-wire-size 0 1440) -1)
+         (= (r/rfc3339-wire-size 0 -1440) -1)
+         (= (r/rfc3339-wire-size 999999999 1439) 35)
+         (golden (r/rfc3339-emit-into out 0 2024 2 29 23 59 59 0 0) 0 "2024-02-29T23:59:59Z")
+         (golden (r/rfc3339-emit-into (u8-vec-make 40 0) 0 2024 2 29 23 59 59 123456789 0) 0 "2024-02-29T23:59:59.123456789Z")
+         (golden (r/rfc3339-emit-into (u8-vec-make 40 0) 0 2024 2 29 23 59 59 1 330) 0 "2024-02-29T23:59:59.000000001+05:30")
+         (golden (r/rfc3339-emit-into (u8-vec-make 40 0) 0 0 2 29 0 0 0 0 -60) 0 "0000-02-29T00:00:00-01:00"))))
+
+;; 12. Emitter round trip: emitted bytes re-validate to the same fields (frac-len `9` iff nanosec nonzero).
+(def- roundtrip ((year i64) (mo i64) (dy i64) (hh i64) (mm i64) (ss i64) (ns i64) (tz i64)) -> bool
+  (let* ((sz (r/rfc3339-wire-size ns tz))
+         ((out !u8-vec) (r/rfc3339-emit-into (u8-vec-make sz 0) 0 year mo dy hh mm ss ns tz))
+         ((m !i64-vec) (r/rfc3339-validate-into out 0 sz 100 (r/rfc3339-meta-new))))
+    (and (= (r/rfc3339-meta-rc m) 0)
+         (= (r/rfc3339-meta-year m) year)
+         (= (r/rfc3339-meta-month m) mo)
+         (= (r/rfc3339-meta-day m) dy)
+         (= (r/rfc3339-meta-hour m) hh)
+         (= (r/rfc3339-meta-minute m) mm)
+         (= (r/rfc3339-meta-second m) ss)
+         (= (r/rfc3339-meta-nanosec m) ns)
+         (= (r/rfc3339-meta-tz-mins m) tz))))
+
+;; 13. Emit and re-validate a matrix of canonical field combinations.
+(def- test-emit-roundtrip () -> bool
+  (and (roundtrip 2024 2 29 23 59 59 0 0)
+       (roundtrip 2000 2 29 0 0 0 1 1439)
+       (roundtrip 0 2 29 0 0 0 999999999 -1439)
+       (roundtrip 9999 12 31 23 59 59 123456789 330)
+       (roundtrip 1900 2 28 12 30 45 100000000 -60)
+       (roundtrip 2024 4 30 1 2 3 0 60)))
+
+;; 14. Untouched-output canary on every emitter failure.
+(def- canary ((year i64) (mo i64) (dy i64) (hh i64) (mm i64) (ss i64) (ns i64) (tz i64)) -> bool
+  (let (((out !u8-vec) (r/rfc3339-emit-into (fill-canary (u8-vec-make 40 0) 0 40) 0 year mo dy hh mm ss ns tz)))
+    (all-u8 out 0 40 99)))
+
+;; Fill `out[i..i+n)` with canary byte `99`.
+(def- fill-canary ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (>= i n) out (fill-canary (u8-vec-set out i 99) (+ i 1) n)))
+
+;; Every field violation and every undersized-output case leaves `out` untouched.
+(def- test-emit-canary () -> bool
+  (and (canary -1 1 1 0 0 0 0 0)
+       (canary 10000 1 1 0 0 0 0 0)
+       (canary 2024 0 1 0 0 0 0 0)
+       (canary 2024 13 1 0 0 0 0 0)
+       (canary 2023 2 29 0 0 0 0 0)
+       (canary 2024 4 31 0 0 0 0 0)
+       (canary 2024 1 1 24 0 0 0 0)
+       (canary 2024 1 1 0 60 0 0 0)
+       (canary 2024 1 1 0 0 60 0 0)
+       (canary 2024 1 1 0 0 0 -1 0)
+       (canary 2024 1 1 0 0 0 1000000000 0)
+       (canary 2024 1 1 0 0 0 0 1440)
+       (canary 2024 1 1 0 0 0 0 -1440)
+       (all-u8 (r/rfc3339-emit-into (fill-canary (u8-vec-make 20 0) 0 20) 0 2024 1 1 0 0 0 1 0) 0 20 99)
+       (all-u8 (r/rfc3339-emit-into (fill-canary (u8-vec-make 40 0) 0 40) 21 2024 1 1 0 0 0 0 0) 0 40 99)))
+
+;; 15. Error messages for every code are distinct and nonempty.
+(def- test-err-msg () -> bool
+  (and (not (equal (r/rfc3339-err-msg -1) (r/rfc3339-err-msg 0)))
+       (not (equal (r/rfc3339-err-msg -2) (r/rfc3339-err-msg -3)))
+       (not (equal (r/rfc3339-err-msg -9) (r/rfc3339-err-msg -8)))))
+
+;; Reuse one metadata vector across ok calls and read back nanosec and offset.
+(def- test-reuse () -> bool
+  (let* ((b (wire "2024-02-29T23:59:59.987654321+23:59"))
+         (m (r/rfc3339-validate-into b 0 35 100 (r/rfc3339-meta-new))))
+    (and (= (r/rfc3339-meta-rc m) 0)
+         (= (r/rfc3339-meta-nanosec m) 987654321)
+         (= (r/rfc3339-meta-tz-mins m) 1439))))
+
+;; 16. Emitter pre-check: invalid 2025-02-29 and each field violation return < 0.
+;; `rfc3339-emit-check` is the required explicit-error gate; `rfc3339-wire-size` alone never validates the date.
+(def- test-emit-check () -> bool
+  (let* (((out !u8-vec) (r/rfc3339-emit-into (u8-vec-make 40 0) 0 2024 2 29 12 0 0 0 0))
+         ((out2 !u8-vec) (r/rfc3339-emit-into out 0 2025 2 29 12 0 0 0 0)))
+    (and (< (r/rfc3339-emit-check 2025 2 29 12 0 0 0 0 40 0) 0)
+         (= (r/rfc3339-emit-check 2024 2 29 12 0 0 0 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 0 0 0 0 0 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 -1 0 0 0 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 0 -1 0 0 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 0 0 -1 0 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 0 0 0 -1 0 40 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 0 0 0 0 0 10 0) 0)
+         (< (r/rfc3339-emit-check 2024 1 1 0 0 0 0 0 40 21) 0)
+         (= (r/rfc3339-emit-check 2024 1 1 0 0 0 0 0 40 5) 0)
+         (r/rfc3339-fields-valid? 2024 2 29 12 0 0 0 0)
+         (not (r/rfc3339-fields-valid? 2025 2 29 12 0 0 0 0))
+         (canary 2024 1 0 0 0 0 0 0)
+         (canary 2024 1 1 -1 0 0 0 0)
+         (canary 2024 1 1 0 -1 0 0 0)
+         (canary 2024 1 1 0 0 -1 0 0)
+         (golden out2 0 "2024-02-29T12:00:00Z"))))
+
+;; 17. Writer at non-zero `off` emits `T` and `Z` at the shifted positions.
+(def- test-emit-off () -> bool
+  (let* (((out !u8-vec) (r/rfc3339-emit-into (u8-vec-make 40 0) 5 2024 2 29 23 59 59 0 0))
+         ((out2 !u8-vec) (r/rfc3339-emit-into (u8-vec-make 50 0) 7 2024 2 29 23 59 59 123456789 330)))
+    (and (golden out 5 "2024-02-29T23:59:59Z")
+         (= (u8-vec-ref out 15) 84)
+         (= (u8-vec-ref out 24) 90)
+         (all-u8 out 0 5 0)
+         (golden out2 7 "2024-02-29T23:59:59.123456789+05:30"))))
+
+;; 18. All 31-day months accept day 31 and reject day 32 (validator and emitter pre-check).
+(def- test-31day () -> bool
+  (and (both "2024-03-31T00:00:00Z" 100 0 -1)
+       (both "2024-03-32T00:00:00Z" 100 -5 8)
+       (both "2024-05-31T00:00:00Z" 100 0 -1)
+       (both "2024-05-32T00:00:00Z" 100 -5 8)
+       (both "2024-07-31T00:00:00Z" 100 0 -1)
+       (both "2024-07-32T00:00:00Z" 100 -5 8)
+       (both "2024-08-31T00:00:00Z" 100 0 -1)
+       (both "2024-08-32T00:00:00Z" 100 -5 8)
+       (both "2024-10-31T00:00:00Z" 100 0 -1)
+       (both "2024-10-32T00:00:00Z" 100 -5 8)
+       (= (r/rfc3339-emit-check 2024 3 31 0 0 0 0 0 40 0) 0)
+       (= (r/rfc3339-emit-check 2024 5 31 0 0 0 0 0 40 0) 0)
+       (= (r/rfc3339-emit-check 2024 7 31 0 0 0 0 0 40 0) 0)
+       (= (r/rfc3339-emit-check 2024 8 31 0 0 0 0 0 40 0) 0)
+       (= (r/rfc3339-emit-check 2024 10 31 0 0 0 0 0 40 0) 0)
+       (< (r/rfc3339-emit-check 2024 3 32 0 0 0 0 0 40 0) 0)
+       (< (r/rfc3339-emit-check 2024 5 32 0 0 0 0 0 40 0) 0)
+       (< (r/rfc3339-emit-check 2024 7 32 0 0 0 0 0 40 0) 0)
+       (< (r/rfc3339-emit-check 2024 8 32 0 0 0 0 0 40 0) 0)
+       (< (r/rfc3339-emit-check 2024 10 32 0 0 0 0 0 40 0) 0)))
+
+;; 19. Colon and slash are rejected as digits at every digit field with field-start offset `-4`.
+(def- test-digit-chars () -> bool
+  (and (both "20:4-02-29T23:59:59Z" 100 -4 0)
+       (both "20/4-02-29T23:59:59Z" 100 -4 0)
+       (both "2024-0:-29T23:59:59Z" 100 -4 5)
+       (both "2024-0/-29T23:59:59Z" 100 -4 5)
+       (both "2024-02-/9T23:59:59Z" 100 -4 8)
+       (both "2024-02-2/T23:59:59Z" 100 -4 8)
+       (both "2024-02-29T:3:59:59Z" 100 -4 11)
+       (both "2024-02-29T2/:59:59Z" 100 -4 11)
+       (both "2024-02-29T23:/9:59Z" 100 -4 14)
+       (both "2024-02-29T23:5/:59Z" 100 -4 14)
+       (both "2024-02-29T23:59::9Z" 100 -4 17)
+       (both "2024-02-29T23:59:5/Z" 100 -4 17)
+       (both "2024-02-29T23:59:59+2::00" 100 -4 20)
+       (both "2024-02-29T23:59:59+2/:00" 100 -4 20)
+       (both "2024-02-29T23:59:59+23::0" 100 -4 23)
+       (both "2024-02-29T23:59:59+23:0/" 100 -4 23)))
+
+;; 20. Fractional digits of width 2, 5, 8 (and 10 past the 9th) scale exactly to nanoseconds.
+(def- test-frac-scale () -> bool
+  (and (meta "2024-02-29T23:59:59.57Z" 100 (list 0 -1 23 2024 2 29 23 59 59 570000000 2 0 1))
+       (meta "2024-02-29T23:59:59.12345Z" 100 (list 0 -1 26 2024 2 29 23 59 59 123450000 5 0 1))
+       (meta "2024-02-29T23:59:59.12345678Z" 100 (list 0 -1 29 2024 2 29 23 59 59 123456780 8 0 1))
+       (meta "2024-02-29T23:59:59.1234567899Z" 100 (list 0 -1 31 2024 2 29 23 59 59 123456789 10 0 1))))
+
+;; 21. Codes -5..-9 report absolute offsets when `start > 0`.
+(def- test-offset-abs () -> bool
+  (let ((b5 (wire "##2024-13-01T00:00:00Z"))
+        (b6 (wire "##2024-02-29T24:00:00Z"))
+        (b7 (wire "##2024-02-29T23:59:59X"))
+        (b8 (wire "##2024-02-29T23:59:59Zjunk"))
+        (b9 (wire "##2024-02-29T23:59:59.123456Z")))
+    (and (= (code b5 2 22 100) -5) (= (coff b5 2 22 100) 7)
+         (= (code b6 2 22 100) -6) (= (coff b6 2 22 100) 13)
+         (= (code b7 2 22 100) -7) (= (coff b7 2 22 100) 21)
+         (= (code b8 2 26 100) -8) (= (coff b8 2 26 100) 22)
+         (= (code b9 2 29 3) -9) (= (coff b9 2 29 3) 25))))
+
+;; 22. Spans ending inside the timestamp or past the buffer are rejected; a stamp ending right after `.` reports `-4` at `end`.
+(def- test-past-end () -> bool
+  (let ((b (wire "2024-02-29T23:59:59Z")))
+    (and (= (code b 0 19 100) -2) (= (coff b 0 19 100) 19)
+         (= (code b 0 21 100) -1) (= (coff b 0 21 100) 0)
+         (= (code b 0 100 100) -1) (= (coff b 0 100 100) 0)
+         (= (code b 10 100 100) -1) (= (coff b 10 100 100) 10)
+         (= (code b 0 20 100) 0)
+         (both "2024-02-29T23:59:59." 100 -4 20))))
+
+;; 23. Every getter reads its exact slot (distinct ramp values kill slot swaps).
+(def- ramp-getters ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (>= i 13) m (ramp-getters (i64-vec-set m i (+ 100 i)) (+ i 1))))
+
+(def- test-getters-exact () -> bool
+  (let ((m (ramp-getters (i64-vec-make 13 0) 0)))
+    (and (= (r/rfc3339-meta-rc m) 100)
+         (= (r/rfc3339-meta-err-off m) 101)
+         (= (r/rfc3339-meta-end m) 102)
+         (= (r/rfc3339-meta-year m) 103)
+         (= (r/rfc3339-meta-month m) 104)
+         (= (r/rfc3339-meta-day m) 105)
+         (= (r/rfc3339-meta-hour m) 106)
+         (= (r/rfc3339-meta-minute m) 107)
+         (= (r/rfc3339-meta-second m) 108)
+         (= (r/rfc3339-meta-nanosec m) 109)
+         (= (r/rfc3339-meta-frac-len m) 110)
+         (= (r/rfc3339-meta-tz-mins m) 111)
+         (= (r/rfc3339-meta-lines m) 112))))
+
+;; 24. CRLF line ends are rejected at the carriage return.
+(def- test-crlf () -> bool
+  (let* ((s "2024-02-29T23:59:59Z\r\n")
+         (b (wire s)))
+    (and (= (len s) 22)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into b 0 (len s) 100 (r/rfc3339-meta-new))) -8)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into b 0 (len s) 100 (r/rfc3339-meta-new))) 20))))
+
+;; 25. Error message for code -4 is the exact non-digit text.
+(def- test-err-msg-4 () -> bool
+  (equal (r/rfc3339-err-msg -4) "rfc3339: non-digit where a digit is required"))
+
+;; 26. M1 nonzero start/offset loops covering every defined error code -1..-9 with slice and canary checks.
+;; Validator prefix "AB" / "XYZ" proves absolute offsets shift by start and prefix bytes stay untouched.
+(def- test-m1-shifted-codes () -> bool
+  (let ((p2 (wire "AB2024/02-29T23:59:59Z"))
+        (p2y (wire "AB20A4-02-29T23:59:59Z"))
+        (p2mo (wire "AB2024-13-01T00:00:00Z"))
+        (p2h (wire "AB2024-02-29T24:00:00Z"))
+        (p2tz (wire "AB2024-02-29T23:59:59X"))
+        (p2trail (wire "AB2024-02-29T23:59:59Zjunk"))
+        (p2frac (wire "AB2024-02-29T23:59:59.123456Z"))
+        (p3 (wire "XYZ2024-02-29T23:59:59Z"))
+        (p3bad (wire "XYZ2024/02-29T23:59:59Z"))
+        (ok2 (wire "AB2024-02-29T23:59:59Z"))
+        (ok3 (wire "XYZ2024-02-29T23:59:59Z")))
+    (and (= (code ok2 2 22 100) 0) (= (coff ok2 2 22 100) -1)
+         (= (code ok3 3 23 100) 0) (= (coff ok3 3 23 100) -1)
+         (= (code (wire "AB2024-02-29T23:59:59Z") 2 99 100) -1) (= (coff (wire "AB2024-02-29T23:59:59Z") 2 99 100) 2)
+         (= (code (wire "AB2024-02-29T23:59:59Z") 2 22 -1) -1) (= (coff (wire "AB2024-02-29T23:59:59Z") 2 22 -1) 2)
+         (= (code (wire "AB2024-02-29T23:59:5") 2 20 100) -2) (= (coff (wire "AB2024-02-29T23:59:5") 2 20 100) 20)
+         (= (code p2 2 22 100) -3) (= (coff p2 2 22 100) 6)
+         (= (code p3bad 3 23 100) -3) (= (coff p3bad 3 23 100) 7)
+         (= (code p2y 2 22 100) -4) (= (coff p2y 2 22 100) 2)
+         (= (code (wire "AB2024-0A-29T23:59:59Z") 2 22 100) -4) (= (coff (wire "AB2024-0A-29T23:59:59Z") 2 22 100) 7)
+         (= (code (wire "AB2024-02-2AT23:59:59Z") 2 22 100) -4) (= (coff (wire "AB2024-02-2AT23:59:59Z") 2 22 100) 10)
+         (= (code p2mo 2 22 100) -5) (= (coff p2mo 2 22 100) 7)
+         (= (code (wire "AB2024-02-30T00:00:00Z") 2 22 100) -5) (= (coff (wire "AB2024-02-30T00:00:00Z") 2 22 100) 10)
+         (= (code p2h 2 22 100) -6) (= (coff p2h 2 22 100) 13)
+         (= (code (wire "AB2024-02-29T23:60:00Z") 2 22 100) -6) (= (coff (wire "AB2024-02-29T23:60:00Z") 2 22 100) 16)
+         (= (code (wire "AB2024-02-29T23:59:60Z") 2 22 100) -6) (= (coff (wire "AB2024-02-29T23:59:60Z") 2 22 100) 19)
+         (= (code p2tz 2 22 100) -7) (= (coff p2tz 2 22 100) 21)
+         (= (code (wire "AB2024-02-29T23:59:59+24:00") 2 27 100) -7) (= (coff (wire "AB2024-02-29T23:59:59+24:00") 2 27 100) 22)
+         (= (code p2trail 2 26 100) -8) (= (coff p2trail 2 26 100) 22)
+         (= (code p2frac 2 29 3) -9) (= (coff p2frac 2 29 3) 25)
+         (= (code (wire "XYZ2024-02-29T23:59:59.123456Z") 3 30 5) -9) (= (coff (wire "XYZ2024-02-29T23:59:59.123456Z") 3 30 5) 28))))
+
+;; Slice outside the timestamp is ignored: validator reads only buf[start..end) and emitter leaves prefix/suffix canary intact.
+(def- test-m1-slice-canary () -> bool
+  (let* ((buf (wire "AB2024-02-29T23:59:59Zcdef"))
+         ((meta !i64-vec) (r/rfc3339-validate-into buf 2 22 100 (r/rfc3339-meta-new)))
+         ((out !u8-vec) (fill-canary (u8-vec-make 40 0) 0 40))
+         ((out1 !u8-vec) (r/rfc3339-emit-into out 5 2024 2 29 23 59 59 0 0))
+         ((out2 !u8-vec) (fill-canary (u8-vec-make 40 0) 0 40))
+         ((outBad !u8-vec) (r/rfc3339-emit-into out2 5 2023 2 29 0 0 0 0 0)))
+    (and (= (r/rfc3339-meta-rc meta) 0)
+         (= (r/rfc3339-meta-year meta) 2024)
+         (golden out1 5 "2024-02-29T23:59:59Z")
+         (all-u8 out1 0 5 99)
+         (= (u8-vec-ref out1 15) 84)
+         (= (u8-vec-ref out1 24) 90)
+         (all-u8 outBad 0 40 99))))
+
+;; Fractional-width loop: each width 1..12 scales exactly, and the 13th digit controls only frac-len.
+(def- frac-width-nano ((buf &u8-vec) (start i64) (end i64) (want-len i64) (want-nano i64)) -> bool
+  (let ((m (r/rfc3339-validate-into buf start end 1000 (r/rfc3339-meta-new))))
+    (and (= (r/rfc3339-meta-rc m) 0)
+         (= (r/rfc3339-meta-frac-len m) want-len)
+         (= (r/rfc3339-meta-nanosec m) want-nano))))
+
+(def- loop-frac-widths ((k i64)) -> bool
+  (cond
+    ((> k 12) t)
+    ((= k 1) (and (frac-width-nano (wire "2024-02-29T23:59:59.1Z") 0 22 1 100000000) (loop-frac-widths (+ k 1))))
+    ((= k 2) (and (frac-width-nano (wire "2024-02-29T23:59:59.12Z") 0 23 2 120000000) (loop-frac-widths (+ k 1))))
+    ((= k 3) (and (frac-width-nano (wire "2024-02-29T23:59:59.123Z") 0 24 3 123000000) (loop-frac-widths (+ k 1))))
+    ((= k 4) (and (frac-width-nano (wire "2024-02-29T23:59:59.1234Z") 0 25 4 123400000) (loop-frac-widths (+ k 1))))
+    ((= k 5) (and (frac-width-nano (wire "2024-02-29T23:59:59.12345Z") 0 26 5 123450000) (loop-frac-widths (+ k 1))))
+    ((= k 6) (and (frac-width-nano (wire "2024-02-29T23:59:59.123456Z") 0 27 6 123456000) (loop-frac-widths (+ k 1))))
+    ((= k 7) (and (frac-width-nano (wire "2024-02-29T23:59:59.1234567Z") 0 28 7 123456700) (loop-frac-widths (+ k 1))))
+    ((= k 8) (and (frac-width-nano (wire "2024-02-29T23:59:59.12345678Z") 0 29 8 123456780) (loop-frac-widths (+ k 1))))
+    ((= k 9) (and (frac-width-nano (wire "2024-02-29T23:59:59.123456789Z") 0 30 9 123456789) (loop-frac-widths (+ k 1))))
+    ((= k 10) (and (frac-width-nano (wire "2024-02-29T23:59:59.1234567899Z") 0 31 10 123456789) (loop-frac-widths (+ k 1))))
+    ((= k 11) (and (frac-width-nano (wire "2024-02-29T23:59:59.12345678999Z") 0 32 11 123456789) (loop-frac-widths (+ k 1))))
+    ((= k 12) (and (frac-width-nano (wire "2024-02-29T23:59:59.123456789999Z") 0 33 12 123456789) (loop-frac-widths (+ k 1))))
+    (t nil)))
+
+(def- test-m1-frac-widths () -> bool
+  (and (loop-frac-widths 1)
+       (frac-width-nano (wire "AB2024-02-29T23:59:59.123Z") 2 26 3 123000000)
+       (frac-width-nano (wire "AB2024-02-29T23:59:59.123456789012Z") 2 35 12 123456789)))
+
+;; 27. L1 meta-length boundary: length < 13 clears to -1 with exact -1 offset and every getter -1; length 13 is the success threshold.
+(def- short-getters-all-negative ((m &i64-vec)) -> bool
+  (and (= (r/rfc3339-meta-rc m) -1)
+       (= (r/rfc3339-meta-err-off m) -1)
+       (= (r/rfc3339-meta-end m) -1)
+       (= (r/rfc3339-meta-year m) -1)
+       (= (r/rfc3339-meta-month m) -1)
+       (= (r/rfc3339-meta-day m) -1)
+       (= (r/rfc3339-meta-hour m) -1)
+       (= (r/rfc3339-meta-minute m) -1)
+       (= (r/rfc3339-meta-second m) -1)
+       (= (r/rfc3339-meta-nanosec m) -1)
+       (= (r/rfc3339-meta-frac-len m) -1)
+       (= (r/rfc3339-meta-tz-mins m) -1)
+       (= (r/rfc3339-meta-lines m) -1)))
+
+(def- loop-meta-len ((ok &u8-vec) (k i64)) -> bool
+  (if (>= k 13)
+    (let ((m13 (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make 13 9))))
+      (and (= (r/rfc3339-meta-rc m13) 0)
+           (= (r/rfc3339-meta-year m13) 2024)
+           (= (r/rfc3339-meta-err-off m13) -1)))
+    (let ((m (r/rfc3339-validate-into ok 0 20 100 (i64-vec-make k 9))))
+      (and (= (i64-vec-len m) k)
+           (short-getters-all-negative m)
+           (loop-meta-len ok (+ k 1))))))
+
+(def- test-l1-meta-boundary () -> bool
+  (let ((ok (wire "2024-02-29T23:59:59Z")))
+    (and (loop-meta-len ok 0)
+         (= (r/rfc3339-meta-rc (i64-vec-make 12 42)) -1)
+         (= (r/rfc3339-meta-err-off (i64-vec-make 12 42)) -1)
+         (= (r/rfc3339-meta-end (i64-vec-make 12 42)) -1)
+         (= (r/rfc3339-meta-rc (i64-vec-make 13 42)) 42))))
+
+;; 28. R4-A: position-by-position bad-byte sweep at start 3 for fraction+Z and fraction+numeric-offset stamps.
+;; Separators 4,7,10,13,16 use `_`, every other position uses `X`; -4 reports the field start, -3/-7 report the bad byte.
+(def- sweep-bad-byte ((p i64)) -> i64
+  (cond
+    ((= p 4) 95)
+    ((= p 7) 95)
+    ((= p 10) 95)
+    ((= p 13) 95)
+    ((= p 16) 95)
+    (t 88)))
+
+;; Expected status for fraction+Z stamp of length 24.
+(def- sweep-z-code ((p i64)) -> i64
+  (cond
+    ((= p 4) -3)
+    ((= p 7) -3)
+    ((= p 10) -3)
+    ((= p 13) -3)
+    ((= p 16) -3)
+    ((= p 19) -7)
+    ((= p 20) -4)
+    ((= p 21) -7)
+    ((= p 22) -7)
+    ((= p 23) -7)
+    (t -4)))
+
+;; Expected absolute offset for fraction+Z stamp at start 3.
+(def- sweep-z-off ((p i64)) -> i64
+  (cond
+    ((= p 4) 7)
+    ((= p 7) 10)
+    ((= p 10) 13)
+    ((= p 13) 16)
+    ((= p 16) 19)
+    ((= p 19) 22)
+    ((= p 20) 23)
+    ((= p 21) 24)
+    ((= p 22) 25)
+    ((= p 23) 26)
+    ((< p 4) 3)
+    ((< p 7) 8)
+    ((< p 10) 11)
+    ((< p 13) 14)
+    ((< p 16) 17)
+    ((< p 19) 20)
+    (t -1)))
+
+;; Expected status for fraction+numeric-offset stamp of length 29.
+(def- sweep-off-code ((p i64)) -> i64
+  (cond
+    ((= p 4) -3)
+    ((= p 7) -3)
+    ((= p 10) -3)
+    ((= p 13) -3)
+    ((= p 16) -3)
+    ((= p 19) -7)
+    ((= p 20) -4)
+    ((= p 21) -7)
+    ((= p 22) -7)
+    ((= p 23) -7)
+    ((= p 24) -4)
+    ((= p 25) -4)
+    ((= p 26) -7)
+    ((= p 27) -4)
+    ((= p 28) -4)
+    (t -4)))
+
+;; Expected absolute offset for fraction+numeric-offset stamp at start 3.
+(def- sweep-off-off ((p i64)) -> i64
+  (cond
+    ((= p 4) 7)
+    ((= p 7) 10)
+    ((= p 10) 13)
+    ((= p 13) 16)
+    ((= p 16) 19)
+    ((= p 19) 22)
+    ((= p 20) 23)
+    ((= p 21) 24)
+    ((= p 22) 25)
+    ((= p 23) 26)
+    ((= p 24) 27)
+    ((= p 25) 27)
+    ((= p 26) 29)
+    ((= p 27) 30)
+    ((= p 28) 30)
+    ((< p 4) 3)
+    ((< p 7) 8)
+    ((< p 10) 11)
+    ((< p 13) 14)
+    ((< p 16) 17)
+    ((< p 19) 20)
+    (t -1)))
+
+;; Sweep every byte of the fraction+Z stamp at start 3.
+(def- loop-sweep-z ((k i64)) -> bool
+  (if (>= k 24)
+    t
+    (let ((b (u8-vec-set (wire "XYZ2024-02-29T23:59:59.123Z") (+ k 3) (sweep-bad-byte k))))
+      (and (= (code b 3 27 100) (sweep-z-code k))
+           (= (coff b 3 27 100) (sweep-z-off k))
+           (loop-sweep-z (+ k 1))))))
+
+;; Sweep every byte of the fraction+numeric-offset stamp at start 3.
+(def- loop-sweep-off ((k i64)) -> bool
+  (if (>= k 29)
+    t
+    (let ((b (u8-vec-set (wire "XYZ2024-02-29T23:59:59.123+05:30") (+ k 3) (sweep-bad-byte k))))
+      (and (= (code b 3 32 100) (sweep-off-code k))
+           (= (coff b 3 32 100) (sweep-off-off k))
+           (loop-sweep-off (+ k 1))))))
+
+;; R4-A sweep plus bare dot, trailing bytes, underscore separators, and named digit/colon cases.
+(def- test-r4-sweep () -> bool
+  (let ((bare (wire "XYZ2024-02-29T23:59:59.Z"))
+        (trail-off (wire "XYZ2024-02-29T23:59:59.123+05:30X"))
+        (trail-z (wire "XYZ2024-02-29T23:59:59.123ZX")))
+    (and (loop-sweep-z 0)
+         (loop-sweep-off 0)
+         (= (code bare 3 24 100) -4)
+         (= (coff bare 3 24 100) 23)
+         (= (code trail-off 3 33 100) -8)
+         (= (coff trail-off 3 33 100) 32)
+         (= (code trail-z 3 28 100) -8)
+         (= (coff trail-z 3 28 100) 27)
+         (both "2024_02-29T23:59:59Z" 100 -3 4)
+         (both "2024-02_29T23:59:59Z" 100 -3 7)
+         (both "2024-02-29_23:59:59Z" 100 -3 10)
+         (both "2024-02-29T23_59:59Z" 100 -3 13)
+         (both "2024-02-29T23:59_59Z" 100 -3 16)
+         (both "202X-02-29T23:59:59Z" 100 -4 0)
+         (both "2024-02-29T23:59:59+X5:30" 100 -4 20)
+         (both "2024-02-29T2X:59:59Z" 100 -4 11)
+         (both "2024-02-29T23:5X:59Z" 100 -4 14)
+         (both "2024-02-29T23:59:5XZ" 100 -4 17)
+         (both "2024-02-29T23:59:59+05X30" 100 -7 22))))
+
+;; 29. R4-B: line reader at start>0, short meta, reversed span, and max-frac cap.
+(def- slots-all-neg ((m &i64-vec) (i i64)) -> bool
+  (if (>= i (i64-vec-len m)) t (and (= (i64-vec-ref m i) -1) (slots-all-neg m (+ i 1)))))
+
+;; Loop line-reader meta lengths 0..12 (every slot -1) with length 13 as the success threshold.
+(def- loop-lines-short ((ok &u8-vec) (k i64)) -> bool
+  (if (>= k 13)
+    (let ((m13 (r/rfc3339-validate-lines-into ok 0 (u8-vec-len ok) 100 (i64-vec-make 13 9))))
+      (and (= (r/rfc3339-meta-rc m13) 0)
+           (= (r/rfc3339-meta-lines m13) 1)
+           (= (r/rfc3339-meta-err-off m13) -1)))
+    (let ((m (r/rfc3339-validate-lines-into ok 0 (u8-vec-len ok) 100 (i64-vec-make k 9))))
+      (and (= (i64-vec-len m) k)
+           (slots-all-neg m 0)
+           (= (r/rfc3339-meta-rc m) -1)
+           (= (r/rfc3339-meta-err-off m) -1)
+           (= (r/rfc3339-meta-end m) -1)
+           (loop-lines-short ok (+ k 1))))))
+
+;; R4-B line-reader cases.
+(def- test-r4-lines () -> bool
+  (let ((good "XYZ2024-02-29T23:59:59Z\n2023-01-01T00:00:00+01:00\n")
+        (goodb (wire "XYZ2024-02-29T23:59:59Z\n2023-01-01T00:00:00+01:00\n"))
+        (bad2 "XYZ2024-02-29T23:59:59Z\n2023-13-01T00:00:00Z\n")
+        (bad2b (wire "XYZ2024-02-29T23:59:59Z\n2023-13-01T00:00:00Z\n"))
+        (ok (wire "2024-02-29T23:59:59Z"))
+        (fracbad (wire "2024-02-29T23:59:59.123456Z\n")))
+    (and (slots (r/rfc3339-validate-lines-into goodb 3 (len good) 100 (r/rfc3339-meta-new))
+                0 (list 0 -1 (len good) 2023 1 1 0 0 0 0 0 60 2))
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into bad2b 3 (len bad2) 100 (r/rfc3339-meta-new))) -5)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into bad2b 3 (len bad2) 100 (r/rfc3339-meta-new))) 29)
+         (loop-lines-short ok 0)
+         (slots (r/rfc3339-validate-lines-into goodb 3 (len good) 100 (i64-vec-make 5 777))
+                0 (list -1 -1 -1 -1 -1))
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into ok 10 5 100 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into ok 10 5 100 (r/rfc3339-meta-new))) 10)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into ok -1 20 100 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into ok -1 20 100 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into ok 0 20 -1 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into ok 0 20 -1 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into ok 0 20 1000001 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into ok 0 20 1000001 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into (wire "") 0 0 -1 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into (wire "") 0 0 -1 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into (wire "") 0 0 1000001 (r/rfc3339-meta-new))) -1)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into (wire "") 0 0 1000001 (r/rfc3339-meta-new))) 0)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into fracbad 0 (u8-vec-len fracbad) 3 (r/rfc3339-meta-new))) -9)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into fracbad 0 (u8-vec-len fracbad) 3 (r/rfc3339-meta-new))) 23))))
+
+;; 30. R4-C: spans cut inside a longer buffer with valid continuation bytes past end.
+(def- test-r4-past-end-cont () -> bool
+  (let ((off (wire "2024-02-29T23:59:59+05:30"))
+        (frac (wire "2024-02-29T23:59:59.123456Z"))
+        (lines (wire "2024-02-29T23:59:59Z\n2023-01-01T00:00:00Z\n"))
+        (off-s (wire "XYZ2024-02-29T23:59:59+05:30"))
+        (frac-s (wire "XYZ2024-02-29T23:59:59.123456Z")))
+    (and (= (code off 0 22 100) -2)
+         (= (coff off 0 22 100) 22)
+         (= (code off 0 24 100) -2)
+         (= (coff off 0 24 100) 24)
+         (= (code frac 0 23 100) -2)
+         (= (coff frac 0 23 100) 23)
+         (= (code frac 0 23 3) -2)
+         (= (coff frac 0 23 3) 23)
+         (= (code frac 0 25 100) -2)
+         (= (coff frac 0 25 100) 25)
+         (= (r/rfc3339-meta-rc (r/rfc3339-validate-lines-into lines 0 15 100 (r/rfc3339-meta-new))) -2)
+         (= (r/rfc3339-meta-err-off (r/rfc3339-validate-lines-into lines 0 15 100 (r/rfc3339-meta-new))) 15)
+         (slots (r/rfc3339-validate-lines-into lines 0 21 100 (r/rfc3339-meta-new))
+                0 (list 0 -1 21 2024 2 29 23 59 59 0 0 0 1))
+         (= (code off-s 3 25 100) -2)
+         (= (coff off-s 3 25 100) 25)
+         (= (code frac-s 3 26 100) -2)
+         (= (coff frac-s 3 26 100) 26)
+         (= (code frac-s 3 26 3) -2)
+         (= (coff frac-s 3 26 3) 26)
+         (= (code off 0 25 100) 0)
+         (= (code frac 0 27 100) 0))))
+
+;; 31. R4-D: emitter fraction+Z at off 5 and negative off refusal.
+(def- test-r4-emit-extra () -> bool
+  (let* (((out !u8-vec) (fill-canary (u8-vec-make 40 0) 0 40))
+         ((out2 !u8-vec) (r/rfc3339-emit-into out 5 2024 2 29 23 59 59 123456789 0))
+         ((neg !u8-vec) (fill-canary (u8-vec-make 40 0) 0 40))
+         ((neg-out !u8-vec) (r/rfc3339-emit-into neg -1 2024 2 29 23 59 59 0 0)))
+    (and (golden out2 5 "2024-02-29T23:59:59.123456789Z")
+         (all-u8 out2 0 5 99)
+         (all-u8 out2 35 40 99)
+         (= (u8-vec-ref out2 15) 84)
+         (= (u8-vec-ref out2 24) 46)
+         (= (u8-vec-ref out2 34) 90)
+         (< (r/rfc3339-emit-check 2024 2 29 23 59 59 0 0 40 -1) 0)
+         (< (r/rfc3339-emit-check 2024 2 29 23 59 59 0 0 -1 0) 0)
+         (all-u8 neg-out 0 40 99)
+         (all-u8 (r/rfc3339-emit-into (fill-canary (u8-vec-make 40 0) 0 40) -1 2024 2 29 23 59 59 123456789 0) 0 40 99))))
+
+(def main () -> str
+  (cond ((not (test-bounds)) "RFC3339_ASSERT bounds")
+        ((not (test-structure)) "RFC3339_ASSERT structure")
+        ((not (test-calendar)) "RFC3339_ASSERT calendar")
+        ((not (test-time-tz)) "RFC3339_ASSERT time-tz")
+        ((not (test-trailing-frac)) "RFC3339_ASSERT trailing-frac")
+        ((not (test-fields)) "RFC3339_ASSERT fields")
+        ((not (test-large-frac)) "RFC3339_ASSERT large-frac")
+        ((not (test-meta-clear)) "RFC3339_ASSERT meta-clear")
+        ((not (test-short-meta)) "RFC3339_ASSERT short-meta")
+        ((not (test-batch)) "RFC3339_ASSERT batch")
+        ((not (test-emit-golden)) "RFC3339_ASSERT emit-golden")
+        ((not (test-emit-roundtrip)) "RFC3339_ASSERT emit-roundtrip")
+        ((not (test-emit-canary)) "RFC3339_ASSERT emit-canary")
+        ((not (test-err-msg)) "RFC3339_ASSERT err-msg")
+        ((not (test-reuse)) "RFC3339_ASSERT reuse")
+        ((not (test-emit-check)) "RFC3339_ASSERT emit-check")
+        ((not (test-emit-off)) "RFC3339_ASSERT emit-off")
+        ((not (test-31day)) "RFC3339_ASSERT 31day")
+        ((not (test-digit-chars)) "RFC3339_ASSERT digit-chars")
+        ((not (test-frac-scale)) "RFC3339_ASSERT frac-scale")
+        ((not (test-offset-abs)) "RFC3339_ASSERT offset-abs")
+        ((not (test-past-end)) "RFC3339_ASSERT past-end")
+        ((not (test-getters-exact)) "RFC3339_ASSERT getters-exact")
+        ((not (test-crlf)) "RFC3339_ASSERT crlf")
+        ((not (test-err-msg-4)) "RFC3339_ASSERT err-msg-4")
+        ((not (test-m1-shifted-codes)) "RFC3339_ASSERT m1-shifted-codes")
+        ((not (test-m1-slice-canary)) "RFC3339_ASSERT m1-slice-canary")
+        ((not (test-m1-frac-widths)) "RFC3339_ASSERT m1-frac-widths")
+        ((not (test-l1-meta-boundary)) "RFC3339_ASSERT l1-meta-boundary")
+        ((not (test-r4-sweep)) "RFC3339_ASSERT r4-sweep")
+        ((not (test-r4-lines)) "RFC3339_ASSERT r4-lines")
+        ((not (test-r4-past-end-cont)) "RFC3339_ASSERT r4-past-end-cont")
+        ((not (test-r4-emit-extra)) "RFC3339_ASSERT r4-emit-extra")
+        (t "RFC3339_CHECKED_OK ALL_TESTS_PASSED")))
