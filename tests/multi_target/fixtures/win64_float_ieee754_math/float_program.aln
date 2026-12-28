@@ -39,8 +39,8 @@
       (print "--- end of the shared part ---")
       (cons s4 key)))
 
-  ;; Print the number of checks and return the exit status.
+  ;; Print the number of checks, and `complete` after a run without a failure. Return the exit status.
   (def finish ((st c/Tally)) -> i64 !io
     (let ((ok (fx= (c/tally-bad st) 0)))
       (print (cat (if ok "PASS" "FAIL") " win64_float_ieee754_math: " (str (c/tally-n st)) " checks, " (str (c/tally-bad st)) " failed"))
-      (if ok 0 1))))
+      (if ok (progn (print "complete") 0) 1))))

@@ -23,12 +23,12 @@
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
-  (export Run Vars Tools make-tools tools-runner tools-server tools-linker tools-libs tools-no-runner tools-no-linker
+  (export Run Vars Job Tools make-tools tools-runner tools-server tools-linker tools-libs tools-no-runner tools-no-linker
           Env make-env env-caller env-dir env-prefix env-own env-until More make-more more-tag more-flags more-linking more-args more-rc
           Build make-build build-name build-opt build-win build-more builds with-more title label file-of
-          absolute find-tools wrong-names missing skips-fatal? strict? refuse run-file wine-vars
+          absolute find-tools wrong-names missing skips-fatal? strict? refuse run-file run-files wine-vars
           job-count compilers compile-all check-run check-compiled amd64-coff? amd64-exe? first-diff around same-bytes? same?
-          tampered-ok output references check-outputs link-all supervisor-script take-over parent-pid start-supervisor
+          tampered-ok tampering-refused? output references check-outputs link-all supervisor-script take-over parent-pid start-supervisor
           stop-wine-via-supervisor stop-wine supervised finish suite-main)
 
   ;; Exit code, output and errors of a command.
@@ -36,6 +36,9 @@
 
   ;; Variables to set for a command, or to unset when the value is nil.
   (type Vars (list (pair str (? str))))
+
+  ;; A command for `run-files`: its variables, seconds, base of its files, and words.
+  (type Job (tuple Vars i64 str (list str)))
 
   ;; A runner and its Wine server, a linker command with its import libraries (none for a wrapper), and what is missing to
   ;; run or to link Windows programs, or "".
@@ -227,6 +230,21 @@
     (let ((r (sh/exec-env (marked env vars) (bounded env secs base cmd) "")))
       (vec (at r 0) (sh/read-file-or (cat base ".out") "") (cat (at r 2) (sh/read-file-or (cat base ".err") "")))))
 
+  ;; Jobs of `run-files` for sh/run-parallel. The time limit is that of `bounded`.
+  (def- run-jobs ((env Env) (jobs (list Job))) -> (list any) (!fs-ro !try)
+    (if (null jobs) nil
+      (let ((j (car jobs))) (cons (vec (at j 2) (bounded env (at j 1) (at j 2) (at j 3)) (marked env (at j 0)) nil nil) (run-jobs env (cdr jobs))))))
+
+  ;; Results of `run-jobs` as `run-file` gives them.
+  (def- run-results ((rs (list any))) -> (list Run) (!fs-ro !try)
+    (if (null rs) nil
+      (let* ((r (car rs)) (base (at r 0)))
+        (cons (vec (at r 1) (sh/read-file-or (cat base ".out") "") (cat (at r 3) (sh/read-file-or (cat base ".err") ""))) (run-results (cdr rs))))))
+
+  ;; Run the jobs as `run-file` does, at most n at once; returns their results in the same order. Each needs a base of its own.
+  (def run-files ((env Env) (n i64) (jobs (list Job))) -> (list Run) (!io !fs-ro !exec !actors !try)
+    (run-results (sh/run-parallel n (run-jobs env jobs))))
+
   ;; Variables for the runner. Without its add-ons Wine would ask to install them. A given server may be a relative path.
   (def wine-vars ((env Env) (tools Tools)) -> Vars !exec
     (list (cons "WINEPREFIX" (env-prefix env)) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")
@@ -370,13 +388,16 @@
                     (not (fx= (fxand (pe/pesection-characteristics s) 536870912) 0)))
                (entry-ok? secs (fx+ i 1) entry)))))
 
-  ;; True when each imported DLL from i on gives some function and is one of those whose import libraries a program is linked with,
-  ;; so none is a C runtime. Windows ignores the case of these names.
+  ;; System libraries that a program may import. No C runtime is among them. The API set is the one that the import library
+  ;; `synchronization` names; any other is refused.
+  (def- system-dlls () -> (list str)
+    (list "kernel32.dll" "ws2_32.dll" "bcrypt.dll" "ntdll.dll" "synchronization.dll" "api-ms-win-core-synch-l1-2-0.dll"))
+
+  ;; True when each imported DLL from i on gives some function and is one of `system-dlls`. Windows ignores the case of these names.
   (def- only-windows? ((dlls (vec pe/PeImportDll)) (i i64)) -> bool
     (or (fx>= i (len dlls))
-        (let ((name (string-downcase (pe/peimportdll-name (at dlls i)))))
-          (and (or (s/starts-with name "api-ms-win-core-") (not (null (member name (list "kernel32.dll" "ws2_32.dll" "bcrypt.dll")))))
-               (fx> (len (pe/peimportdll-functions (at dlls i))) 0) (only-windows? dlls (fx+ i 1))))))
+        (and (not (null (member (string-downcase (pe/peimportdll-name (at dlls i))) (system-dlls))))
+             (fx> (len (pe/peimportdll-functions (at dlls i))) 0) (only-windows? dlls (fx+ i 1)))))
 
   ;; True when there is no table of delayed imports (directory 13). The parser does not read it, so a DLL there would go unseen.
   (def- no-delayed? ((dirs (vec pe/PeDataDir))) -> bool
@@ -424,20 +445,33 @@
         ((fx>= i 0) (print (cat "    byte " (str i) " of " (str (len want)) " and " (str (len got)) "\n    want " (around want i) "\n    got  " (around got i))) nil)
         (t (print "    the output is empty or cut off") nil))))
 
-  ;; True when the changed output bad is not equal to out and first differs from it at offset i.
-  (def- seen-at? ((out str) (bad str) (i i64)) -> bool (and (not (same-bytes? out bad)) (fx= (first-diff out bad 0) i)))
+  ;; True when each changed output is not equal to out and first differs from it at the offset beside it.
+  (def- all-seen? ((out str) (changed (list (pair i64 str)))) -> bool
+    (or (null changed)
+        (let ((bad (cdr (car changed)))) (and (not (same-bytes? out bad)) (fx= (first-diff out bad 0) (car (car changed))) (all-seen? out (cdr changed))))))
+
+  ;; True when same? refuses each changed output.
+  (def- all-refused? ((out str) (changed (list (pair i64 str)))) -> bool !io
+    (or (null changed) (and (not (same? out (cdr (car changed)))) (all-refused? out (cdr changed)))))
 
   ;; Out with the lowest bit of byte i changed.
   (def- flipped ((out str) (i i64)) -> str (cat (sub out 0 i) (bytes-byte (fxxor (byte out i) 1)) (sub out (fx+ i 1) (len out))))
 
-  ;; Negative control on a real output: the comparison must reject one changed bit in the first, middle or last byte, a lost last
-  ;; byte and a CRLF line end, each at its exact offset. False for an output that is incomplete or too short (64) to be real.
-  (def tampered-ok ((out str)) -> bool
-    (let ((n (len out)))
-      (and (fx>= n 64) (same-bytes? out out)
-           (let ((mid (fx/ n 2)) (last (fx- n 1)) (eol (string-find out "\n" 0)))
-             (and (seen-at? out (flipped out 0) 0) (seen-at? out (flipped out mid) mid) (seen-at? out (flipped out last) last)
-                  (seen-at? out (sub out 0 last) last) (seen-at? out (cat (sub out 0 eol) "\r" (sub out eol n)) eol))))))
+  ;; Copies of a complete output with one changed bit in the first, middle or last byte, a lost last byte and a CRLF line end, each
+  ;; with the offset of its change.
+  (def- tampered ((out str)) -> (list (pair i64 str))
+    (let* ((n (len out)) (mid (fx/ n 2)) (last (fx- n 1)) (eol (string-find out "\n" 0)))
+      (list (cons 0 (flipped out 0)) (cons mid (flipped out mid)) (cons last (flipped out last)) (cons last (sub out 0 last))
+        (cons eol (cat (sub out 0 eol) "\r" (sub out eol n))))))
+
+  ;; Negative control on a real output: same-bytes? must reject each copy of `tampered` at its exact offset. False for an output
+  ;; that is incomplete or too short (64) to be real. It prints nothing.
+  (def tampered-ok ((out str)) -> bool (and (fx>= (len out) 64) (same-bytes? out out) (all-seen? out (tampered out))))
+
+  ;; tampered-ok, and same?, which decides whether outputs are equal, must refuse each copy too. It prints what same? says of them.
+  (def tampering-refused? ((out str)) -> bool !io
+    (and (tampered-ok out) (same? out out)
+         (progn (print "    planted changes, which the comparison must refuse:") (all-refused? out (tampered out)))))
 
   ;; Run a built program below a runner, or none; returns its output, or "" when it wrote an error or gave another exit code than
   ;; it must. Of a program that must fail, the errors and the exit code follow the output, and then the line `complete`, so that
