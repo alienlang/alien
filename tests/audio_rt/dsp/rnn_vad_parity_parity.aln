@@ -1,0 +1,139 @@
+;;; tests/audio_rt/dsp/rnn_vad_parity_parity.aln -- split from rnn_vad_parity_test.aln.
+
+(module dsp.rnn_vad_parity_parity
+  (export check-backends check-upstream run-profile-lean-certs)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_rnn_vad :as nrv)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_test_helpers :only (take-n))
+  (import dsp.spectral_oracle_test :as host)
+  (import dsp.driver_helpers :as dh)
+  (import dsp.rnn_vad_parity_c11 :only (find-webrtc-src find-webrtc-build emit-all-c11 run-upstream-parity))
+  (import audio_rt.cert_emit :as ce)
+  (import audio_rt_host_helpers :only (repo-root))
+
+  ;; Map `f` over the list, in order, without importing a runtime list helper.
+  (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+  (struct BackendRow (name str) (kind sym) (sr i64) (voice bool))
+  ;; Build the same eight blocks, including silence/reset and a NaN at the start of block 6.
+  (def- parity-frame ((fr i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc
+      (let ((v (cond
+                 ((or (fx= fr 4) (fx= fr 5)) 0.0)
+                 ((and (fx= fr 6) (fx= i 0)) (f32-bits->f64 2143289344))
+                 (t (let ((seed (host/xorshift32 (fx+ (fx* fr 240) i))))
+                      (fe/f32-mul (f64 (fx- (fxand seed 65535) 32768)) (fe/f32-div 0.18 32768.0)))))))
+        (parity-frame fr (fx- i 1) (cons v acc)))))
+  ;; Capture the last scheduler block's audio and probability prefixes.
+  (def- parity-data ((p sc/Program) (st sc/SchedState) (n i64) (fr i64) (audio-n i64)
+                     (sb !strbuf)) -> (pair str str)
+    (let* ((input (parity-frame fr (fx- n 1) nil))
+           (o (host/sched-block p st (list input) n))
+           ((packed !strbuf) (host/pack-frame sb input)))
+      (if (fx= fr 7)
+        (let* ((out (sc/schedout-outs o))
+               ((last !strbuf) (host/pack-frame (strbuf-new 80) (take-n (car out) audio-n nil))))
+          (cons (strbuf-to-str packed)
+                (strbuf-to-str (if (null (cdr out)) last (host/pack-frame last (take-n (cadr out) 4 nil))))))
+        (parity-data p (sc/schedout-state o) n (fx+ fr 1) audio-n packed))))
+  ;; Read the original final-block prefixes from the compiled host's output.
+  (def- parity-prefix ((bs str) (n i64) (voice bool)) -> str
+    (let* ((stride (fx* 4 n)) (base (fx* 7 (if voice (fx* 2 stride) stride))))
+      (if voice (cat (sub bs base (fx+ base 64))
+                     (sub bs (fx+ base stride) (fx+ (fx+ base stride) 16)))
+        (sub bs base (fx+ base 16)))))
+  ;; Choose the program factory in a backend row.
+  (def- backend-program ((kind sym) (sr i64) (fused bool)) -> sc/Program
+    (if (eq kind 'w10b) (nrv/w10b-full-program sr fused) (nrv/w7-rnn-vad-program sr fused)))
+  ;; Run one profile of a row, using fused native legs or unfused Wasm and C11 as requested.
+  (def- parity-profile ((h host/Hosts) (dir str) (name str) (kind sym) (sr i64) (voice bool) (fused bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((n (fx/ sr 100)) (audio-n (if voice 16 4)) (p (backend-program kind sr fused))
+           (disp (cat name (if fused " fused" " unfused")))
+           (data (parity-data p (host/sched-start p sr nil) n 0 audio-n (strbuf-new 16384)))
+           (bs (host/backend-verdicts h dir p sr n 8 (car data) nil 262144 (if fused "cxa" "cn") disp
+                 (lambda ((got str)) -> bool (equal (parity-prefix got n voice) (cdr data))))))
+      (if (host/all-verdicts bs)
+        (progn (print (cat "[OK] " disp " 0-ULP vs sched" (if (host/hosts-cc h) " (including C11)" ""))) 0)
+        (progn (print-err (cat "[FAIL] " disp " parity (C11/x64/a64/node/bun): " (format-sexp bs))) 1))))
+  ;; Reproduce the quiet background in the first 40 upstream corpus blocks for the split check.
+  (def- split-input ((left i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx= left 0) (strbuf-to-str sb)
+      (let* ((next (host/xorshift32 seed))
+             (u (f64- (f64/ (f64 (fxand next 65535)) 32768.0) 1.0))
+             (x (fe/f32-round (f64* 0.003 u))))
+        (split-input (fx- left 1) next (host/pack-frame sb (list x))))))
+  ;; Check all 6,400 samples for each backend across 160- and 128-sample calls.
+  (def- check-splits ((h host/Hosts) (dir str) (c11 bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((p (nrv/w7-rnn-vad-program 16000 t)) (in (split-input 6400 246829579 (strbuf-new 25600)))
+           (same (cond
+                   (c11 (if-some (cc (host/hosts-cc h))
+                          (equal (host/run-c11 dir cc p 16000 160 40 in nil 262144)
+                                 (host/run-c11 dir cc p 16000 128 50 in nil 262144))
+                          nil))
+                   ((host/hosts-native h)
+                    (equal (host/run-native dir nil p 16000 160 40 in nil 262144)
+                           (host/run-native dir nil p 16000 128 50 in nil 262144)))
+                   (t (equal (host/run-native dir (host/hosts-qemu h) p 16000 160 40 in nil 262144)
+                             (host/run-native dir (host/hosts-qemu h) p 16000 128 50 in nil 262144)))))
+           (backend (cond (c11 "C11") ((host/hosts-native h) "x86-64") (t "AArch64"))))
+      (if same
+        (progn (print (cat "[OK] RNN VAD " backend " irregular split (6,400 samples bit-exact)")) 0)
+        (progn (print-err (cat "[FAIL] RNN VAD " backend " irregular split output differs")) 1))))
+  ;; Run the fused native split check when a native host exists.
+  (def- check-splits-native ((h host/Hosts) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (or (host/hosts-native h) (host/hosts-qemu h)) (check-splits h dir nil)
+      (progn (print "[SKIP] rnn_vad_parity_test (irregular splits): native host unavailable") 0)))
+  ;; Run every fused and unfused backend profile in row order.
+  (def check-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((h (host/hosts "rnn_vad_parity_test" "node"))
+           (rows (list (make-backendrow "w7_16.wasm" 'w7 16000 nil)
+                       (make-backendrow "w7_24.wasm" 'w7 24000 nil)
+                       (make-backendrow "w7_48.wasm" 'w7 48000 nil)
+                       (make-backendrow "w10b_16.wasm" 'w10b 16000 t)
+                       (make-backendrow "w10b_48.wasm" 'w10b 48000 t))))
+      (fx+ (check-rows h dir rows)
+           (fx+ (if (host/hosts-cc h) (check-splits h dir t) 0) (check-splits-native h dir)))))
+  ;; The row runner lives beside its row table so all five profiles share one call chain.
+  (def- check-rows-all ((h host/Hosts) (dir str) (rows (list BackendRow))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null rows) 0
+      (let ((r (car rows)))
+        (fx+ (fx+ (parity-profile h dir (backendrow-name r) (backendrow-kind r) (backendrow-sr r) (backendrow-voice r) t)
+                 (parity-profile h dir (backendrow-name r) (backendrow-kind r) (backendrow-sr r) (backendrow-voice r) nil))
+             (check-rows-all h dir (cdr rows))))))
+  ;; Refuse an empty backend case table instead of passing without running anything.
+  (def- check-rows ((h host/Hosts) (dir str) (rows (list BackendRow))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null rows) (error "rnn_vad_parity: empty backend case table")
+      (check-rows-all h dir rows)))
+  ;; Build only the C11 objects that the genuine external comparator links.
+  (def check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc-src)))
+      (cond
+        ((or (null cc) (null cxx)) (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): clang/clang++ not found") 0))
+        ((null web) (run-upstream-parity cxx nil dir nil))
+        ((null (find-webrtc-build web)) (run-upstream-parity cxx web dir nil))
+        (t (let* ((so (emit-all-c11 dir))
+                  (rc (dh/compile-c-list (list cc "-std=c11" "-O3" "-mfma" "-mavx2" "-fno-fast-math" "-ffp-contract=off")
+                                          (car so) (cdr so))))
+             (if (fx= rc 0) (run-upstream-parity cxx web dir (cdr so)) rc))))))
+  ;; Verify `_fused` and `_unfused` profile certificates directly with Lean when it is present.
+  (def run-profile-lean-certs ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((lean-bin (sh/find-lean)))
+      (if (null lean-bin)
+        (progn (print "[SKIP] rnn_vad_parity_test (lean profile certs): lean not found") 0)
+        (let* ((model (read-file (sh/path-join (repo-root) "bench/verify/audio_rt/AdspModel.lean.in")))
+               (s1 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program t))))
+               (s2 (res/ok-val (ce/cert-for-program-profile (nrv/rnn-net-only-program nil))))
+               (lf (sh/path-join tdir "RnnVadCerts.lean"))
+               (thms (s/join-nonempty (map-list (lambda ((n str)) -> str (cat "#print axioms AdspCertificates." n))
+                                   (list "adsp_rv_net_f_fused_layout_ok" "adsp_rv_net_f_fused_access_in_bounds" "adsp_rv_net_f_fused_work_bound"
+                                         "adsp_rv_net_u_unfused_layout_ok" "adsp_rv_net_u_unfused_access_in_bounds" "adsp_rv_net_u_unfused_work_bound")) "\n"))
+               (_ (write-file lf (cat model "\n" s1 "\n" s2 "\n" thms)))
+               (rl (sh/exec-cmd (list lean-bin "-DwarningAsError=true" "-DmaxRecDepth=4096" lf) "")))
+          (if (and (fx= (at rl 0) 0) (not (s/contains (at rl 1) "sorryAx")))
+            (progn (print "[OK] rnn_vad_parity (lean): verified _fused + _unfused Lean 4.36.0 neural RNN certs (6 theorems, 0 sorry, axiom-audited)") 0)
+            (progn (print-err (cat "[FAIL] Lean profile cert failed:\n" (at rl 1) "\n" (at rl 2))) 1))))))
+)

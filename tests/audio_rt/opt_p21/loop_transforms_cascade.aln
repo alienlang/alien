@@ -1,0 +1,112 @@
+;;; tests/audio_rt/opt_p21/loop_transforms_cascade.aln -- split from loop_transforms.aln.
+
+(module opt_p21.loop_transforms_cascade
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.emit_c11 :as ec)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import opt_p21.fixtures :as fx)
+  (export test-cascade-positives test-cascade-negatives mk-cas-kern)
+
+  ;; Build a `ci`-in / `co`-out 1-step kernel with `KState` `st` (64 f32) and `KParam` `p` (32 f32) for cascade tests.
+  (def mk-cas-kern ((nm str) (ci i64) (co i64) (fused bool) (ss (list ir/Stmt))) -> ir/Kernel
+    (let* ((regs (list (ir/make-region "p" (ir/EF32) 32 16 (ir/KParam) "")
+                       (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t")))
+           (step (ir/make-step "t" (ir/SKFrame) ci co ss)))
+      (ir/make-kernel nm 128 ci co (list 48000) 6 8 4 fused 262144 regs (list step))))
+
+  ;; Frame statements for one cascade channel, with its loop body supplied by the case.
+  (def- cascade-channel ((channel i64) (carry str) (stage str) (n i64) (body (list ir/Stmt))) -> (list ir/Stmt)
+    (list (ir/SLet carry (ir/TF32) (ir/XIn channel)) (ir/SFor stage n body) (ir/SOut channel (ir/XVar carry))))
+
+  ;; Positive Cascade-Stage Interchange & Wavefront tests: W1_biquad8 (lockstep 2-ch) + mono n=5 (wf + tail) + n=3 (scalar).
+  (def test-cascade-positives () -> i64
+    (let* ((f32 (ir/TF32))
+           (p1f (kw1/w1-biquad8 t)) (k1f (sc/program-kernel p1f))
+           (cas1 (opt/step-match-cascade-interchange k1f 2 2 (ir/step-body (car (ir/kernel-steps k1f)))))
+           (_1 (fx/need (not (null cas1)) "W1 biquad8 MUST match step-match-cascade-interchange"))
+           (cs1 (if-some (pl cas1) (opt/cas-chans pl) nil))
+           (hs1 (if-some (pl cas1) (opt/cas-hoist pl) nil))
+           (_2 (fx/need (fx= (len cs1) 2) "W1 biquad8 cascade plan must have 2 channels"))
+           (_3 (fx/need (opt/cas-lockstep-p hs1 (car cs1) (car (cdr cs1))) "W1 biquad8 channels must match 2-ch lockstep wavefront"))
+           ;; Verify W1 compiles & audits cleanly on all 3 backends (C11, AArch64 ELF, Wasm32 unshared + shared)
+           (_4 (fx/need-emitted-size (ec/emit-c11 p1f) 100 "W1 c11" ""))
+           (_5 (fx/need-emitted-size (ea/emit-a64-elf p1f) 100 "W1 a64" ""))
+           (p1u (kw1/w1-biquad8 nil))
+           (_6 (fx/need-emitted-size (ew/emit-wasm p1u nil) 100 "W1 wasm u" ""))
+           (_7 (fx/need-emitted-size (ew/emit-wasm p1u t) 100 "W1 wasm s" ""))
+           ;; Mono n=5 (1 wavefront group + 1 scalar tail stage) and n=3 (pure scalar cascade)
+           (mk-body
+             (lambda ((n i64)) -> (list ir/Stmt)
+               (cascade-channel 0 "x" "s" n
+                 (list (ir/SLet "g" f32 (ir/XLoad f32 "p" (ir/IVar "s")))
+                       (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IVar "s")))
+                       (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "g") (ir/XVar "x")) (ir/XVar "z")))
+                       (ir/SStore f32 "st" (ir/IVar "s") (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "x") (ir/XF32 0))))
+                       (ir/SSet "x" (ir/XVar "y"))))))
+           (k5f (mk-cas-kern "adsp_cas5" 1 1 t (funcall mk-body 5)))
+           (k5u (mk-cas-kern "adsp_cas5" 1 1 nil (funcall mk-body 5)))
+           (k3f (mk-cas-kern "adsp_cas3" 1 1 t (funcall mk-body 3)))
+           (k3u (mk-cas-kern "adsp_cas3" 1 1 nil (funcall mk-body 3)))
+           (_8 (fx/need (not (null (opt/step-match-cascade-interchange k5f 1 1 (ir/step-body (car (ir/kernel-steps k5f)))))) "n=5 cascade matches"))
+           (_9 (fx/need (not (null (opt/step-match-cascade-interchange k3f 1 1 (ir/step-body (car (ir/kernel-steps k3f)))))) "n=3 cascade matches"))
+           (p5f (fx/mono-program k5f 128))
+           (p5u (fx/mono-program k5u 128))
+           (p3f (fx/mono-program k3f 128))
+           (p3u (fx/mono-program k3u 128))
+           (_10 (fx/need-emitted-size (ea/emit-a64-elf p5f) 100 "n=5 a64" ""))
+           (_11 (fx/need-emitted-size (ew/emit-wasm p5u nil) 100 "n=5 wasm" ""))
+           (_12 (fx/need-emitted-size (ea/emit-a64-elf p3f) 100 "n=3 a64" ""))
+           (_13 (fx/need-emitted-size (ew/emit-wasm p3u nil) 100 "n=3 wasm" "")))
+      0))
+
+  ;; Adversarial Negative Cascade-Stage Interchange tests: shared KState, overlapping affine slots, cross-channel deps, extra SSet.
+  (def test-cascade-negatives () -> i64
+    (let* ((f32 (ir/TF32))
+           ;; Neg 1: Stage writes shared non-`s`-indexed KState slot `st[0]` -> MUST REJECT!
+           (b-shared-ks (cascade-channel 0 "x" "s" 4
+                          (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                                (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "x"))
+                                (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "z"))))))
+           (_1 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n1" 1 1 t b-shared-ks) 1 1 b-shared-ks))
+                     "shared constant-index KState write MUST be rejected"))
+           ;; Neg 2: Same-channel overlapping affine KState (`2*s + 0` and `2*s + 2` collide at s=1 vs s=0) -> MUST REJECT!
+           (b-ovl-same (cascade-channel 0 "x" "s" 4
+                         (list (ir/SLet "a" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s"))))
+                               (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s")) (ir/IConst 2)) (ir/XVar "x"))
+                               (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "a"))))))
+           (_2 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n2" 1 1 t b-ovl-same) 1 1 b-ovl-same))
+                     "same-channel aliasing 2*s+0 / 2*s+2 MUST be rejected"))
+           ;; Neg 3: Cross-channel KState overlap (ch0 uses 2*s+0..15, ch1 uses 2*s+14..29) -> MUST REJECT!
+           (b-ovl-xch (append (cascade-channel 0 "x0" "s0" 8
+                               (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IMulc 2 (ir/IVar "s0"))))
+                                     (ir/SStore f32 "st" (ir/IMulc 2 (ir/IVar "s0")) (ir/XVar "x0"))
+                                     (ir/SSet "x0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XVar "z")))))
+                             (cascade-channel 1 "x1" "s1" 8
+                               (list (ir/SLet "z" f32 (ir/XLoad f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14))))
+                                     (ir/SStore f32 "st" (ir/IAdd (ir/IMulc 2 (ir/IVar "s1")) (ir/IConst 14)) (ir/XVar "x1"))
+                                     (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "z")))))))
+           (_3 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n3" 2 2 t b-ovl-xch) 2 2 b-ovl-xch))
+                     "cross-channel KState overlap MUST be rejected"))
+           ;; Neg 4: Cross-channel lexical dependency (ch1 reads `x0` from ch0!) -> MUST REJECT!
+           (b-dep-xch (append (cascade-channel 0 "x0" "s0" 4
+                               (list (ir/SStore f32 "st" (ir/IVar "s0") (ir/XVar "x0"))
+                                     (ir/SSet "x0" (ir/XLoad f32 "st" (ir/IVar "s0")))))
+                             (cascade-channel 1 "x1" "s1" 4
+                               (list (ir/SStore f32 "st" (ir/IAdd (ir/IVar "s1") (ir/IConst 16)) (ir/XVar "x0"))
+                                     (ir/SSet "x1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x1") (ir/XVar "x0")))))))
+           (_4 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n4" 2 2 t b-dep-xch) 2 2 b-dep-xch))
+                     "cross-channel lexical dependency on x0 MUST be rejected"))
+           ;; Neg 5: Extra `SSet` to variable other than `x` -> MUST REJECT!
+           (b-extra-set (cons (ir/SLet "c" f32 (ir/XF32 0))
+                              (cascade-channel 0 "x" "s" 4
+                                (list (ir/SSet "c" (ir/XFBin (ir/FAdd) f32 (ir/XVar "c") (ir/XVar "x")))
+                                      (ir/SSet "x" (ir/XVar "c"))))))
+           (_5 (fx/need (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_n5" 1 1 t b-extra-set) 1 1 b-extra-set))
+                     "extra SSet outside x-var MUST be rejected")))
+      0))
+
+)

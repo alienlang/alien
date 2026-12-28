@@ -1,0 +1,196 @@
+;;; tests/audio_rt/compiler/c_header_layout_types.aln -- split from c_header_layout.aln.
+
+(module compiler.c_header_layout_types
+  (import str :as chl-str)
+  (import compiler.c_header_layout_parse :only (chl-die chl-die-attrs chl-die-children chl-die-tag chl-field chl-field-bits chl-field-path chl-layout chl-layout-by-path chl-object chl-object-dies chl-object-little-endian chl-object-records make-chl-field make-chl-layout chl-attr chl-type-id chl-die-at chl-constant chl-record-kind chl-union chl-qualifier chl-nested-record signed-constant))
+  (export chl-type chl-record chl-find-field chl-find-ordinary-field record-layout)
+
+  ;; Normalize differing spellings for GCC and Clang's builtin integer types.
+  (def- chl-base-name ((name str)) -> str
+    (cond ((equal name "short int") "short")
+          ((equal name "long int") "long")
+          ((equal name "long long int") "long long")
+          ((equal name "short unsigned int") "unsigned short")
+          ((equal name "long unsigned int") "unsigned long")
+          ((equal name "long long unsigned int") "unsigned long long")
+          ((equal name "__int128 unsigned") "unsigned __int128")
+          (t name)))
+
+  ;; Render qualifiers in the same order for both compilers.
+  (def- chl-qualifiers ((bits i64)) -> str
+    (chl-str/join-nonempty
+      (list (if (fx= (fxand bits 1) 0) "" "const")
+            (if (fx= (fxand bits 2) 0) "" "volatile")
+            (if (fx= (fxand bits 4) 0) "" "restrict")
+            (if (fx= (fxand bits 8) 0) "" "_Atomic"))
+      " "))
+
+  ;; Join a base type, its qualifiers and an optional declarator.
+  (def- chl-base-decl ((base str) (quals i64) (decl str)) -> str
+    (cat (if (fx= quals 0) "" (cat (chl-qualifiers quals) " ")) base
+         (cond ((equal decl "") "") ((chl-str/starts-with decl "[") decl) (t (cat " " decl)))))
+
+  ;; Parenthesize a pointer before appending a function or array suffix.
+  (def- chl-postfix ((decl str) (suffix str)) -> str
+    (cat (if (chl-str/starts-with decl "*") (cat "(" decl ")") decl) suffix))
+
+  ;; Return a DWARF array dimension. Clang usually prints a count and GCC an inclusive bound.
+  (def- chl-array-dims ((ids (list str)) (dies (map str chl-die)) (decl str)) -> str
+    (if (null ids) decl
+      (let* ((range (chl-die-at dies (car ids))) (count (chl-attr range "DW_AT_count"))
+             (upper (chl-attr range "DW_AT_upper_bound")))
+        (if (not (equal (chl-die-tag range) "DW_TAG_subrange_type"))
+          (error "unsupported DWARF array dimension")
+          (chl-array-dims
+            (cdr ids) dies
+            (chl-postfix decl (cat "[" (cond ((not (equal count "")) (str (chl-constant "array count" count)))
+                                              ((not (equal upper "")) (str (fx+ (chl-constant "array upper bound" upper) 1)))
+                                              (t ""))
+                                   "]")))))))
+
+  ;; Render parameter types in declaration order, including variadic signatures.
+  (def- chl-param-types ((ids (list str)) (dies (map str chl-die)) (fuel i64) (types (list str))) -> (list str)
+    (if (null ids) (reverse types)
+      (let* ((param (chl-die-at dies (car ids))) (tag (chl-die-tag param)))
+        (chl-param-types
+          (cdr ids) dies fuel
+          (cons (cond ((equal tag "DW_TAG_unspecified_parameters") "...")
+                      ((equal tag "DW_TAG_formal_parameter")
+                       (chl-type dies (chl-type-id param) "" 0 fuel))
+                      (t (error (cat "unsupported DWARF parameter: " tag))))
+                types)))))
+
+  ;; Render a type from its DIE graph, following typedefs so changes under aliases are visible.
+  (def chl-type ((dies (map str chl-die)) (id str) (decl str) (quals i64) (fuel i64)) -> str
+    (cond
+      ((fx<= fuel 0) (error "DWARF type chain too deep"))
+      ((equal id "") (chl-base-decl "void" quals decl))
+      (t
+       (let* ((die (chl-die-at dies id)) (tag (chl-die-tag die)) (name (chl-attr die "DW_AT_name"))
+              (next (chl-type-id die)) (more (fx- fuel 1)) (qual (chl-qualifier tag))
+              (kind (chl-record-kind tag)))
+         (cond
+           ((equal tag "DW_TAG_base_type") (chl-base-decl (chl-base-name name) quals decl))
+           ((or (not (equal kind "")) (equal tag "DW_TAG_enumeration_type"))
+            (chl-base-decl (cat (if (equal kind "") "enum" kind) " " (if (equal name "") "<anonymous>" name))
+                           quals decl))
+           ((equal tag "DW_TAG_typedef") (chl-type dies next decl quals more))
+           ((fx> qual 0) (chl-type dies next decl (fxor quals qual) more))
+           ((equal tag "DW_TAG_pointer_type")
+            (let ((pointer (if (fx= quals 0) "*" (cat "*" (chl-qualifiers quals) (if (equal decl "") "" " ")))))
+              (chl-type dies next (cat pointer decl) 0 more)))
+           ((equal tag "DW_TAG_array_type")
+            (chl-type dies next (chl-array-dims (chl-die-children die) dies decl) quals more))
+           ((equal tag "DW_TAG_subroutine_type")
+            (let* ((params (chl-param-types (chl-die-children die) dies more nil))
+                   (args (if (and (null params) (equal (chl-attr die "DW_AT_prototyped") "1"))
+                             "void" (chl-str/join-nonempty params ", "))))
+              (chl-type dies next (chl-postfix decl (cat "(" args ")")) quals more)))
+           (t (error (cat "unsupported DWARF type: " tag))))))))
+
+  ;; Union members can omit the byte location because their storage starts at zero.
+  (def- chl-member-location ((die chl-die) (path str) (union bool)) -> i64
+    (let ((raw (chl-attr die "DW_AT_data_member_location")))
+      (if (and union (equal raw "")) 0
+        (chl-constant (cat "member location for " path) raw))))
+
+  ;; Convert the legacy high-order bit offset from its storage unit to the record's bit numbering.
+  (def- chl-legacy-bit-offset ((die chl-die) (path str) (union bool) (little-endian bool) (width i64)) -> i64
+    (let ((offset (chl-attr die "DW_AT_bit_offset")) (size (chl-attr die "DW_AT_byte_size")))
+      (if (or (equal offset "") (equal size ""))
+        (error (cat "unsupported DWARF bit-field " path ": need DW_AT_data_bit_offset or DW_AT_bit_offset with DW_AT_byte_size"))
+        (let* ((high (signed-constant (cat "bit offset for " path) offset))
+               (low (- (* 8 (chl-constant (cat "bit-field byte size for " path) size)) high width))
+               (bit (+ (* 8 (chl-member-location die path union)) (if little-endian low high))))
+          (if (and (fixnump bit) (>= bit 0)) bit
+            (error (cat "invalid DWARF bit-field storage for " path)))))))
+
+  ;; Return a record-relative bit offset regardless of which DWARF attributes the compiler used.
+  (def- chl-bit-offset ((die chl-die) (path str) (union bool) (little-endian bool) (width i64)) -> i64
+    (let ((raw (chl-attr die "DW_AT_data_bit_offset")))
+      (if (equal raw "") (chl-legacy-bit-offset die path union little-endian width)
+        (chl-constant (cat "data bit offset for " path) raw))))
+
+  ;; Decode direct members relative to their outermost record. Inline named and anonymous records.
+  (def- chl-fields ((ids (list str)) (dies (map str chl-die)) (parent str) (base i64)
+                    (union bool) (little-endian bool) (fuel i64) (fields (list chl-field))) -> (list chl-field)
+    (cond
+      ((null ids) fields)
+      ((fx<= fuel 0) (error "DWARF record nesting too deep"))
+      (t
+       (let* ((die (chl-die-at dies (car ids))) (tag (chl-die-tag die)))
+         (if (not (equal tag "DW_TAG_member"))
+           (chl-fields (cdr ids) dies parent base union little-endian fuel fields)
+           (let* ((name (chl-attr die "DW_AT_name"))
+                  (path (cond ((equal name "") "") ((equal parent "") name) (t (cat parent "." name))))
+                  (type (chl-type-id die))
+                  (bit-size (if (has (chl-die-attrs die) "DW_AT_bit_size")
+                              (chl-constant (cat "bit size for " path) (chl-attr die "DW_AT_bit_size"))
+                              nil))
+                  (bit-offset (cond ((null bit-size) nil)
+                                    ((fx= bit-size 0) (error (cat "invalid DWARF bit size for " path)))
+                                    (t (chl-bit-offset die path union little-endian bit-size))))
+                  (offset (fx+ base (cond (bit-offset (fx/ bit-offset 8))
+                                         (t (chl-member-location die path union)))))
+                  (bits (if (null bit-offset) nil
+                          (let ((lo (fxmod bit-offset 8)))
+                            (cat (str lo) "-" (str (- (+ lo bit-size) 1))))))
+                  (field (if (equal type "") (error (cat "missing DWARF type for field " path))
+                           (make-chl-field path (chl-type dies type "" 0 64) offset bits)))
+                  (nested (chl-nested-record dies type 64))
+                  (with-field (cons field fields))
+                  (with-nested
+                   (if (null nested) with-field
+                     (chl-fields (chl-die-children nested) dies (if (equal name "") parent path) offset
+                                 (equal (chl-die-tag nested) "DW_TAG_union_type") little-endian
+                                 (fx- fuel 1) with-field))))
+             (chl-fields (cdr ids) dies parent base union little-endian fuel with-nested)))))))
+
+  ;; Index only named members. Ambiguous paths cannot be used for assertions.
+  (def- chl-field-index ((fields (list chl-field)) (index (map str chl-field))) -> (map str chl-field)
+    (if (null fields) index
+      (let* ((field (car fields)) (path (chl-field-path field)))
+        (cond
+          ((equal path "") (chl-field-index (cdr fields) index))
+          ((has index path) (error (cat "ambiguous C field " path)))
+          (t (chl-field-index (cdr fields) (put index path field)))))))
+
+  ;; The definitions a requested name can mean, and whether anything at all has that name. A label such as "union x" or
+  ;; "typedef x" means only itself. A bare name means a tag or a typedef, so two different records under it are ambiguous.
+  (def- chl-candidates ((records (map str (list str))) (name str)) -> (pair bool (list str))
+    (if (has records name) (cons t (map-get-or records name nil))
+      (let ((tag (cat "struct " name)) (union (cat "union " name)) (alias (cat "typedef " name)))
+        (cons (or (has records tag) (has records union) (has records alias))
+              (chl-union (map-get-or records tag nil)
+                         (chl-union (map-get-or records union nil) (map-get-or records alias nil)))))))
+
+  ;; Compute the requested record layout from the object's DIEs.
+  (def chl-record ((object chl-object) (name str)) -> chl-layout
+    (let* ((found (chl-candidates (chl-object-records object) name)) (ids (cdr found)))
+      (cond
+        ((null ids) (error (cat (if (car found) "incomplete C record " "missing C record ") name)))
+        ((not (null (cdr ids))) (error (cat "ambiguous C record " name)))
+        (t
+         (let* ((dies (chl-object-dies object)) (die (chl-die-at dies (car ids)))
+                (fields (reverse (chl-fields (chl-die-children die) dies "" 0
+                                            (equal (chl-die-tag die) "DW_TAG_union_type")
+                                            (chl-object-little-endian object) 64 nil)))
+                (alignment (chl-attr die "DW_AT_alignment")))
+           (make-chl-layout (chl-constant "record size" (chl-attr die "DW_AT_byte_size"))
+                            (if (equal alignment "") nil (chl-constant "alignment" alignment))
+                            fields (chl-field-index fields (map))))))))
+
+  ;; Find a named field, including a dotted path through an inline record.
+  (def chl-find-field ((layout chl-layout) (path str)) -> chl-field
+    (or (map-get-or (chl-layout-by-path layout) path nil) (error (cat "missing C field " path))))
+
+  ;; Byte-offset and type assertions require an ordinary field. Bit-fields have their own assertion.
+  (def chl-find-ordinary-field ((object chl-object) (name str) (path str)) -> chl-field
+    (let ((field (chl-find-field (record-layout object name) path)))
+      (if (null (chl-field-bits field)) field
+        (error (cat "C field " name "." path " is a bit-field; use assert-bitfield")))))
+
+  ;; Find a record by its exact label ("struct x", "union x" or "typedef x"), or by a bare tag or typedef name.
+  (def record-layout ((object chl-object) (name str)) -> chl-layout (chl-record object name))
+
+)

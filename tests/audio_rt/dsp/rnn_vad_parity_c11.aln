@@ -1,0 +1,110 @@
+;;; tests/audio_rt/dsp/rnn_vad_parity_c11.aln -- split from rnn_vad_parity_test.aln.
+
+(module dsp.rnn_vad_parity_c11
+  (export find-webrtc-src find-webrtc-build emit-all-c11 run-upstream-parity)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.nodes_rnn_vad :as nrv)
+  (import audio_rt.nodes_agc :as nagc)
+  (import dsp.driver_helpers :as dh)
+  (import audio_rt_host_helpers :only (repo-root))
+  (import dsp.rnn_vad_parity_cpp_base :only (cpp-preamble cpp-test1-net cpp-test2-features))
+  (import dsp.rnn_vad_parity_cpp_tests :only (cpp-test3-w7 cpp-test4-w10b cpp-test5-bench))
+
+  ;; Staged upstream tree, or nil when absent.
+  (def find-webrtc-src () -> (? str) (!fs-ro !exec)
+    (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/agc2/rnn_vad/rnn.cc"))
+  ;; Static archives linked into the upstream comparison.
+  (def- webrtc-libs ((dir str)) -> (list str)
+    (dh/under dir (cat "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a "
+                       "subprojects/abseil-cpp-20230125.1/libabsl_strings.a subprojects/abseil-cpp-20230125.1/libabsl_base.a "
+                       "subprojects/abseil-cpp-20230125.1/libabsl_types.a")))
+  ;; Require each linked archive before starting the optional comparison.
+  (def- all-files-p ((paths (list str))) -> bool !fs-ro
+    (or (null paths) (and (sh/file-p (car paths)) (all-files-p (cdr paths)))))
+  ;; Locate a build containing the complete static link dependencies.
+  (def find-webrtc-build ((wsrc str)) -> (? str) (!fs-ro !exec)
+    (let* ((env (or (sh/getenv "WEBRTC_BUILD_DIR") ""))
+           (sib (sh/path-join (sh/dirname wsrc) "build")))
+      (cond
+        ((and (not (equal env "")) (all-files-p (webrtc-libs env))) env)
+        ((all-files-p (webrtc-libs sib)) sib)
+        (t nil))))
+  ;; C11 rows for the kernels the upstream comparator links. The stem carries the rate and profile, and the final
+  ;; symbol appends `_f` or `_u` (empty for `agc16`). The `net` and `tr` kernels already carry `_f`/`_u` in their
+  ;; program names, so those rows use the full name as both the old and the new prefix.
+  (def- kernel-spec-rows () -> (list any)
+    (list
+      (list (nrv/rnn-net-only-program t) "net_f" "adsp_rv_net_f" "")
+      (list (nrv/rnn-net-only-program nil) "net_u" "adsp_rv_net_u" "")
+      (list (nrv/features-trace-program t) "tr_f" "adsp_rv_trace_f" "")
+      (list (nrv/features-trace-program nil) "tr_u" "adsp_rv_trace_u" "")
+      (list (nrv/w7-rnn-vad-program 16000 t) "w7_16" "adsp_w7_rnn_vad_16k" "f")
+      (list (nrv/w7-rnn-vad-program 24000 t) "w7_24" "adsp_w7_rnn_vad_24k" "f")
+      (list (nrv/w7-rnn-vad-program 32000 t) "w7_32" "adsp_w7_rnn_vad_32k" "f")
+      (list (nrv/w7-rnn-vad-program 48000 t) "w7_48" "adsp_w7_rnn_vad_48k" "f")
+      (list (nrv/w7-rnn-vad-program 16000 nil) "w7_16" "adsp_w7_rnn_vad_16k" "u")
+      (list (nrv/w7-rnn-vad-program 24000 nil) "w7_24" "adsp_w7_rnn_vad_24k" "u")
+      (list (nrv/w7-rnn-vad-program 32000 nil) "w7_32" "adsp_w7_rnn_vad_32k" "u")
+      (list (nrv/w7-rnn-vad-program 48000 nil) "w7_48" "adsp_w7_rnn_vad_48k" "u")
+      (list (nrv/w10b-full-program 16000 t) "w10_16" "adsp_w10b_full_16k" "f")
+      (list (nrv/w10b-full-program 32000 t) "w10_32" "adsp_w10b_full_32k" "f")
+      (list (nrv/w10b-full-program 48000 t) "w10_48" "adsp_w10b_full_48k" "f")
+      (list (nrv/w10b-full-program 16000 nil) "w10_16" "adsp_w10b_full_16k" "u")
+      (list (nrv/w10b-full-program 32000 nil) "w10_32" "adsp_w10b_full_32k" "u")
+      (list (nrv/w10b-full-program 48000 nil) "w10_48" "adsp_w10b_full_48k" "u")
+      (list (nagc/agc2-program 16000 t) "agc16" "adsp_agc2_16k" "")))
+  ;; Emit all fused and unfused C11 sources into `dir`, returning sources and objects in row order.
+  (def emit-all-c11 ((dir str)) -> (pair (list str) (list str)) !fs
+    (dh/emit-kernel-specs dir
+      (let* ((rows (kernel-spec-rows)) (spec (lambda ((r (list any))) -> (list any)
+                                              (list (nth 0 r) (cat (nth 1 r) (if (equal (nth 3 r) "") "" (cat "_" (nth 3 r))))
+                                                    (nth 2 r) (cat (nth 2 r) (if (equal (nth 3 r) "") "" (cat "_" (nth 3 r))))))))
+        (let ((make (lambda ((self any) (rs (list any))) -> (list any)
+                      (if (null rs) nil (cons (apply spec (list (car rs))) (funcall self self (cdr rs)))))))
+          (funcall make make rows)))))
+  ;; Verify upstream `wsrc` closure via `bench/audio_rt/fetch_webrtc.aln --verify-only` and check `wbld` ownership (H1).
+  (def- verify-webrtc-provenance ((wsrc str) (wbld str)) -> bool (!io !fs-ro !exec)
+    (let* ((root (repo-root))
+           (vr (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root "bench/audio_rt/fetch_webrtc.aln") "--verify-only" wsrc) ""))
+           (ru (sh/exec-cmd (list "id" "-u") ""))
+           (st (sh/exec-cmd (list "stat" "-c" "%u %a" wbld) ""))
+           (ws (s/split-ws (s/trim (at st 1))))
+           (own-ok (and (fx= (at ru 0) 0) (fx= (at st 0) 0) (not (null ws)) (equal (car ws) (s/trim (at ru 1))))))
+      (if (and (fx= (at vr 0) 0) own-ok)
+        t
+        (progn (print-err (cat "[FAIL] WebRTC provenance verification failed:\n" (at vr 1) "\n" (at vr 2))) nil))))
+  ;; Compile and run the full upstream WebRTC parity + benchmark binary (after H1 provenance verification).
+  (def run-upstream-parity ((cxx str) (wsrc (? str)) (tdir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null wsrc)
+      (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged") 0)
+      (let ((wbld (find-webrtc-build wsrc)))
+        (cond
+          ((null wbld)
+           (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): WebRTC or Abseil static archives missing") 0))
+          ((not (verify-webrtc-provenance wsrc wbld)) 1)
+          (t
+           (let* ((wroot (sh/path-join wsrc "webrtc"))
+                  (absl-inc (sh/path-join wsrc "subprojects/abseil-cpp-20230125.1"))
+                  (drv (sh/path-join tdir "rnn_vad_par.cc"))
+                  (bin (sh/path-join tdir "rnn_vad_par"))
+                  (_ (write-file drv (cat (cpp-preamble)
+                                          (cat (cpp-test1-net)
+                                               (cat (cpp-test2-features)
+                                                    (cat (cpp-test3-w7)
+                                                         (cat (cpp-test4-w10b) (cpp-test5-bench))))))))
+                  (libs (webrtc-libs wbld))
+                  (cmd (append (list cxx "-std=c++17" "-O3" "-mfma" "-mavx2" "-fno-fast-math" "-ffp-contract=off"
+                                     "-Wno-deprecated-builtins" "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG"
+                                     "-DWEBRTC_APM_DEBUG_DUMP=0"
+                                     (cat "-I" wroot) (cat "-I" absl-inc) drv)
+                               (append objs (append libs (list "-lm" "-lpthread" "-o" bin)))))
+                  (cr (sh/exec-cmd cmd "")))
+             (if (not (fx= (at cr 0) 0))
+               (progn (print-err (cat "[FAIL] compile upstream RNN-VAD parity:\n" (at cr 2))) 1)
+               (let ((rr (sh/exec-cmd (list bin) "")))
+                 (if (not (fx= (at rr 0) 0))
+                   (progn (print-err (cat "[FAIL] upstream RNN-VAD parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
+                   (progn (print (cat "[OK] rnn_vad_parity (upstream webrtc-audio-processing 1.3, 124-file closure verified):\n" (s/trim (at rr 1)))) 0))))))))))
+)

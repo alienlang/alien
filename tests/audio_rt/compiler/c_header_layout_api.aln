@@ -1,0 +1,237 @@
+;;; tests/audio_rt/compiler/c_header_layout_api.aln -- split from c_header_layout.aln.
+
+(module compiler.c_header_layout_api
+  (import sh :as chl-sh)
+  (import str :as chl-str)
+  (import compiler.c_header_layout_parse :only (chl-die chl-die-children chl-die-tag chl-field chl-field-bits chl-field-offset chl-field-path chl-field-type-spelling chl-layout chl-layout-alignment chl-layout-fields chl-layout-size chl-object chl-object-compiler chl-object-dies chl-object-globals make-chl-object chl-attr chl-type-id chl-die-at chl-constant chl-number chl-dies chl-index-records chl-index-typedefs chl-input chl-producer chl-run))
+  (import compiler.c_header_layout_types :only (chl-type chl-find-field chl-find-ordinary-field record-layout))
+  (export compile-object read-layouts compiler struct-size struct-alignment struct-fields field-offset field-path field-type field-byte-offset field-bit-range typedef-type enumerator-value type-alignment read-defines macro-value define-int assert-struct-size assert-field-offset assert-field-type assert-bitfield assert-define-int assert-enumerator assert-variable-type probe-declarations)
+
+  ;; Index object-like macros from the same C driver's preprocessor output.
+  (def- chl-defines ((lines (list str)) (index (map str str))) -> (map str str)
+    (if (null lines) index
+      (let* ((line (car lines))
+             (space (if (chl-str/starts-with line "#define ") (string-find line " " 8) 0))
+             (end (if (fx< space 0) (len line) space)))
+        (if (fx<= end 8)
+          (chl-defines (cdr lines) index)
+          (let ((name (sub line 8 end)))
+            (chl-defines
+              (cdr lines)
+              (if (chl-str/contains name "(") index
+                (put index name (if (fx< space 0) "" (chl-str/trim (sub line (fx+ space 1) (len line))))))))))))
+
+  ;; Accept nonnegative decimal or hexadecimal literals with optional U, UL or ULL, ignoring case.
+  ;; Other C spellings such as 32lu, 32L and -1 are outside this grammar.
+  (def- chl-literal ((raw str)) -> (? int)
+    (let* ((token (string-downcase raw))
+           (suffix (cond ((chl-str/ends-with token "ull") 3)
+                         ((chl-str/ends-with token "ul") 2)
+                         ((chl-str/ends-with token "u") 1)
+                         (t 0)))
+           (end (fx- (len token) suffix))
+           (leading-zero (and (fx> end 1) (chl-str/starts-with token "0")
+                              (not (chl-str/starts-with token "0x")))))
+      (if leading-zero nil (chl-number token end))))
+
+  ;; Distinguish a missing macro from a present but malformed integer replacement.
+  (def- chl-macro-value ((defines (map str str)) (name str)) -> int
+    (let ((raw (map-get-or defines name nil)))
+      (if (null raw) (error (cat "missing C macro " name))
+        (or (chl-literal raw) (error (cat "malformed integer C macro " name " = " raw))))))
+
+  ;; Include the observed and expected values in the failure.
+  (def- chl-assert-equal ((label str) (actual any) (expected any)) -> bool
+    (if (equal actual expected) t
+      (error (cat label " expected " (str expected) ", got " (str actual)))))
+
+  ;; Compile to the object path the caller will pass to the linker and the inspector.
+  ;; For a source without a .c suffix, pass "-x" "c" in flags. The output suffix is independent.
+  (def compile-object ((cc str) (source str) (obj str) (flags (list str))) -> str !exec
+    (chl-run (cons cc (append flags (list "-g" "-c" (chl-input source) "-o" (chl-input obj)))) source)
+    obj)
+
+  ;; Read the ELF byte order used to interpret DW_AT_bit_offset.
+  (def- chl-little-endian ((lines (list str))) -> bool
+    (if (null lines) (error "readelf did not report the ELF byte order")
+      (let ((line (chl-str/trim (car lines))))
+        (cond ((not (chl-str/starts-with line "Data:")) (chl-little-endian (cdr lines)))
+              ((chl-str/ends-with line "little endian") t)
+              ((chl-str/ends-with line "big endian") nil)
+              (t (error (cat "unsupported ELF byte order: " line)))))))
+
+  ;; Read the caller's ELF object in place. Compile the translation unit with -g to retain its types.
+  (def read-layouts ((obj str)) -> chl-object !exec
+    (let* ((r (chl-sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" "DEBUGINFOD_URLS="
+                                  "readelf" "-W" "--file-header" "--debug-dump=info" (chl-input obj)) ""))
+           (lines (if (fx= (at r 0) 0) (chl-str/split-lines (at r 1))
+                    (error (cat "readelf failed for " obj "\n" (at r 2)))))
+           (little-endian (chl-little-endian lines))
+           (parsed (chl-dies lines 0 (map) nil))
+           (dies (at parsed 0))
+           (globals (chl-globals (at parsed 1) dies)))
+      (make-chl-object (chl-producer (at parsed 1) dies "") little-endian dies
+                       (chl-index-typedefs globals dies (chl-index-records (map-keys dies) dies (map))) globals)))
+
+  ;; The direct children of every compile unit. Whatever a function declares sits deeper, under its own DIE.
+  (def- chl-globals ((units (list str)) (dies (map str chl-die))) -> (list str)
+    (cond ((null units) nil)
+          ((equal (chl-die-tag (chl-die-at dies (car units))) "DW_TAG_compile_unit")
+           (append (chl-die-children (chl-die-at dies (car units))) (chl-globals (cdr units) dies)))
+          (t (chl-globals (cdr units) dies))))
+
+  ;; Return the producer family recorded in the object, either gcc or clang.
+  (def compiler ((object chl-object)) -> str (chl-object-compiler object))
+
+  ;; Collect the DIEs with this tag and name.
+  (def- chl-named ((ids (list str)) (dies (map str chl-die)) (tag str) (name str) (acc (list chl-die))) -> (list chl-die)
+    (if (null ids) acc
+      (let ((die (chl-die-at dies (car ids))))
+        (chl-named (cdr ids) dies tag name
+          (if (and (equal (chl-die-tag die) tag) (equal (chl-attr die "DW_AT_name") name)) (cons die acc) acc)))))
+
+  ;; Collect the members of every file-scope enumeration.
+  (def- chl-enumerators ((ids (list str)) (dies (map str chl-die)) (acc (list str))) -> (list str)
+    (if (null ids) acc
+      (let ((die (chl-die-at dies (car ids))))
+        (chl-enumerators (cdr ids) dies
+          (if (equal (chl-die-tag die) "DW_TAG_enumeration_type") (append (chl-die-children die) acc) acc)))))
+
+  ;; Take the only DIE found, or nil. Several are ambiguous even when they agree, as for records: two equal spellings can
+  ;; still hide different records.
+  (def- chl-only ((what str) (name str) (found (list chl-die))) -> (? chl-die)
+    (cond ((null found) nil)
+          ((null (cdr found)) (car found))
+          (t (error (cat "ambiguous C " what " " name)))))
+
+  ;; Return the type behind a file-scope typedef, spelled as field-type spells it.
+  (def typedef-type ((object chl-object) (name str)) -> str
+    (let* ((dies (chl-object-dies object))
+           (die (chl-only "typedef" name (chl-named (chl-object-globals object) dies "DW_TAG_typedef" name nil))))
+      (if (null die) (error (cat "missing C typedef " name)) (chl-type dies (chl-type-id die) "" 0 64))))
+
+  ;; Return the value of a nonnegative file-scope enumeration constant, or nil when the object has none of that name.
+  (def enumerator-value ((object chl-object) (name str)) -> (? i64)
+    (let* ((dies (chl-object-dies object)) (members (chl-enumerators (chl-object-globals object) dies nil))
+           (die (chl-only "enumerator" name (chl-named members dies "DW_TAG_enumerator" name nil))))
+      (if (null die) nil (chl-constant (cat "value of " name) (chl-attr die "DW_AT_const_value")))))
+
+  ;; Measure the alignment C gives a type: the offset the compiler picks for it right after a lone char. DWARF states an
+  ;; alignment only for types declared with one, and the type of a member says nothing about a packed record around it.
+  ;; `flags` has to include the header that declares `type`.
+  (def type-alignment ((cc str) (obj str) (flags (list str)) (type str)) -> i64 !exec
+    (let ((r (chl-sh/exec-cmd (cons cc (append flags (list "-g" "-x" "c" "-c" "-" "-o" obj)))
+                              (cat "struct abi_align { char before; " type " value; } abi_align_probe;\n"))))
+      (if (fx= (at r 0) 0) (field-offset (record-layout (read-layouts obj) "struct abi_align") "value")
+        (error (cat "C alignment probe failed for " type ":\n" (at r 2))))))
+
+  ;; Return the record's size in bytes.
+  (def struct-size ((layout chl-layout)) -> i64 (chl-layout-size layout))
+
+  ;; Return explicit DWARF alignment in bytes when emitted.
+  (def struct-alignment ((layout chl-layout)) -> (? i64) (chl-layout-alignment layout))
+
+  ;; Return member rows in declaration order, with inline record members after their parent.
+  (def struct-fields ((layout chl-layout)) -> (list chl-field) (chl-layout-fields layout))
+
+  ;; Return a named field's byte offset in the outer record.
+  (def field-offset ((layout chl-layout) (path str)) -> i64
+    (chl-field-offset (chl-find-field layout path)))
+
+  ;; Return a dotted path or the empty string for an unnamed member.
+  (def field-path ((field chl-field)) -> str (chl-field-path field))
+
+  ;; Return a normalized DWARF type spelling with typedefs resolved.
+  (def field-type ((field chl-field)) -> str (chl-field-type-spelling field))
+
+  ;; Return the outer byte offset of any member row.
+  (def field-byte-offset ((field chl-field)) -> i64 (chl-field-offset field))
+
+  ;; Return a bit-field's inclusive range relative to its byte, or nil for an ordinary field.
+  (def field-bit-range ((field chl-field)) -> (? str) (chl-field-bits field))
+
+  ;; Read active object-like macros. Force C input even for headers or paths with no extension.
+  (def read-defines ((cc str) (source str) (target str) (flags (list str))) -> (map str str) !exec
+    (let ((opts (if (equal target "") flags (cons (cat "--target=" target) flags))))
+      (chl-defines
+        (chl-str/split-lines (chl-run (cons cc (append opts (list "-E" "-dM" "-x" "c" (chl-input source)))) source))
+        (map))))
+
+  ;; Parse a nonnegative decimal or hexadecimal literal, with optional U, UL or ULL.
+  (def macro-value ((defines (map str str)) (name str)) -> int (chl-macro-value defines name))
+
+  ;; Keep the integer accessor name used by the assertion helpers.
+  (def define-int ((defines (map str str)) (name str)) -> int (chl-macro-value defines name))
+
+  ;; Assert the compiled byte size for a record.
+  (def assert-struct-size ((object chl-object) (name str) (expected i64)) -> bool
+    (chl-assert-equal (cat "size of " name) (struct-size (record-layout object name)) expected))
+
+  ;; Assert the compiled byte offset for an ordinary field.
+  (def assert-field-offset ((object chl-object) (name str) (path str) (expected i64)) -> bool
+    (chl-assert-equal (cat "offset of " name "." path)
+                      (field-byte-offset (chl-find-ordinary-field object name path)) expected))
+
+  ;; Assert the normalized DWARF type for an ordinary field.
+  (def assert-field-type ((object chl-object) (name str) (path str) (expected str)) -> bool
+    (chl-assert-equal (cat "type of " name "." path) (field-type (chl-find-ordinary-field object name path)) expected))
+
+  ;; Assert a bit-field's type, outer byte offset and inclusive bit range starting at that byte.
+  (def assert-bitfield ((object chl-object) (name str) (path str) (offset i64) (bits str) (type str)) -> bool
+    (let* ((field (chl-find-field (record-layout object name) path))
+           (label (cat name "." path))
+           (actual (field-bit-range field)))
+      (if (null actual) (error (cat "C field " label " is an ordinary field"))
+        (progn
+          (chl-assert-equal (cat "offset of " label) (field-byte-offset field) offset)
+          (chl-assert-equal (cat "bit range of " label) actual bits)
+          (chl-assert-equal (cat "type of " label) (field-type field) type)))))
+
+  ;; Find the named top-level symbol, ignoring parameter and local-variable names.
+  (def- chl-symbol ((ids (list str)) (dies (map str chl-die)) (tag str) (name str)) -> chl-die
+    (if (null ids) (error (cat "missing DWARF symbol " name))
+      (let ((die (chl-die-at dies (car ids))))
+        (if (and (equal (chl-die-tag die) tag) (equal (chl-attr die "DW_AT_name") name)) die
+          (chl-symbol (cdr ids) dies tag name)))))
+
+  ;; ELF ABI probes use a single C translation unit.
+  (def- chl-object-symbol ((obj chl-object) (tag str) (name str)) -> chl-die
+    (let* ((dies (chl-object-dies obj)) (unit (chl-find-unit (map-keys dies) dies)))
+      (chl-symbol (chl-die-children unit) dies tag name)))
+
+  ;; The first compile unit owns the public declarations of the inspected object.
+  (def- chl-find-unit ((ids (list str)) (dies (map str chl-die))) -> chl-die
+    (if (null ids) (error "no DWARF compile unit")
+      (let ((die (chl-die-at dies (car ids))))
+        (if (equal (chl-die-tag die) "DW_TAG_compile_unit") die (chl-find-unit (cdr ids) dies)))))
+
+  ;; Pin a public enum member even when it is not emitted as a preprocessor macro.
+  (def assert-enumerator ((obj chl-object) (name str) (member str) (expected i64)) -> bool
+    (let* ((die (chl-object-symbol obj "DW_TAG_enumeration_type" name))
+           (entry (chl-symbol (chl-die-children die) (chl-object-dies obj) "DW_TAG_enumerator" member)))
+      (chl-assert-equal (cat "value of " member) (chl-attr entry "DW_AT_const_value") (str expected))))
+
+  ;; Compare a declaration probe such as a pointer to a header's declared function.
+  (def assert-variable-type ((obj chl-object) (name str) (expected str)) -> bool
+    (let ((die (chl-object-symbol obj "DW_TAG_variable" name)))
+      (chl-assert-equal (cat "type of " name) (chl-type (chl-object-dies obj) (chl-type-id die) "" 0 64) expected)))
+
+  ;; Retain declarations which the optimized wrapper may not itself reference. This deliberately
+  ;; emits data declarations only, never C assertions, executable code or ABI expectations.
+  (def probe-declarations ((cc str) (obj str) (flags (list str)) (functions (list str))) -> chl-object !exec
+    (let* ((src (string-join (chl-probe-rows functions) "\n"))
+           (r (chl-sh/exec-cmd (cons cc (append flags (list "-g" "-fno-eliminate-unused-debug-types"
+                                                            "-x" "c" "-c" "-" "-o" obj))) (cat src "\n"))))
+      (if (fx= (at r 0) 0) (read-layouts obj)
+        (error (cat "C declaration probe failed:\n" (at r 2))))))
+
+  ;; GNU typeof preserves the actual return, parameter and pointee types of each public declaration.
+  (def- chl-probe-rows ((functions (list str))) -> (list str)
+    (if (null functions) nil
+      (let ((name (car functions)))
+        (cons (cat "__typeof__(&" name ") abi_probe_" name ";") (chl-probe-rows (cdr functions))))))
+
+  ;; Assert the integer value of an active object-like macro.
+  (def assert-define-int ((defines (map str str)) (name str) (expected int)) -> bool
+    (chl-assert-equal name (macro-value defines name) expected))
+)
