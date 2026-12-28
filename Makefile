@@ -5600,7 +5600,7 @@ test-repo-template: build/alien-compiler build/alien build/alien-run build/alien
 
 # Fail-closed CI coverage gate: verifies workflow mirror parity, every Makefile test-* target is wired in CI or
 # hardware/subset allowlisted, and every tests/<domain>/ directory with .aln files is exercised by a test-* target.
-# Also replays a stalled package mirror against the package steps of nine jobs (a few seconds, no network).
+# Also replays a stalled package mirror against the package steps of ten jobs (a few seconds, no network).
 # Also checks that the Lean shard plan runs every `verify` prerequisite and mutant slice exactly once.
 # Also runs the script of the `changes` job offline: whatever it cannot tell must route to the full matrix.
 # docs_readers_test.aln fails when a program starts to name docs that the job counts as quick.

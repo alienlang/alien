@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
 ;;;
-;;; Nine jobs of .github/workflows/multi-target.yml carry the same shell functions around `apt_install`. The test checks
+;;; Ten jobs of .github/workflows/multi-target.yml carry the same shell functions around `apt_install`. The test checks
 ;;; that each copy is the reviewed text, by its digest, that its call can fail the step, and that no other job calls apt
 ;;; itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
@@ -19,8 +19,8 @@
 
 ;; Jobs that carry the functions, in the order of the workflow.
 (def- copy-jobs () -> (list str)
-  (list "docs-fast" "cold-bootstrap-x64" "core-and-mt" "linux-acr" "linux-acr-a64" "linux-perf-guard-opt-hot" "arm-host-crossbuild"
-        "linux-aarch64" "win64-stock-crossbuild"))
+  (list "docs-fast" "cold-bootstrap-x64" "core-and-mt" "linux-mt-suites" "linux-acr" "linux-acr-a64" "linux-perf-guard-opt-hot"
+        "arm-host-crossbuild" "linux-aarch64" "win64-stock-crossbuild"))
 
 ;; Jobs that may call apt-get directly, because a digest of their whole text is pinned elsewhere.
 (def- plain-jobs () -> (list str)
