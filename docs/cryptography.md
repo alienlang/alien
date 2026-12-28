@@ -550,6 +550,11 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
   - For generated or checked keys, `crypto_mldsa` and `crypto_mlkem` inputs are inside every range. In absolute value they
     are at most `8380416` (`q - 1`) for ML-DSA. For ML-KEM they are at most `3327` for the forward transform, `2340` for
     the inverse and `3328` for the products. Other callers with secret lanes must keep them in range themselves.
+  - The expanded-key functions `mlkem-encaps-expanded`, `mlkem-decaps-expanded`, `mldsa-sign-expanded`,
+    `mldsa-sign-expanded-deterministic` and `mldsa-verify-expanded` do not make a key checked, because they recheck
+    only the rank or parameter set and the sizes of the key fields, not the ranges of the key coefficients or
+    whether the fields agree with each other, so pass them only keys returned by `mlkem{512,768,1024}-expand-{ek,dk}`,
+    `mldsa-expand-sk` or `mldsa-expand-pk`.
   - These bounds for `crypto_mlkem` and `crypto_mldsa` inputs were derived by hand.
     [`pq_range_gate_test.aln`](../tests/crypto/constant_time/pq_range_gate_test.aln) (`35` checks) runs both libraries with
     the out-of-range exits turned into traps.
