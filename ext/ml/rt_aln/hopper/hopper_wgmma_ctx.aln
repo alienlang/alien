@@ -1,0 +1,1374 @@
+;;; ext/ml/rt_aln/hopper/hopper_wgmma_ctx.aln -- Dependency-injected Hopper
+;;; runtime context, native state records, token parsing, span validation, and
+;;; the Pure-Alien replacement for the h100 CUDA driver shim.
+;;;
+;;; A session is one function (ctx op args). The core writes it as a static case
+;;; on op, bound to one RtState, and passes it down as a lambda. It must not store
+;;; it: a stored function with effects makes the compiler reject the closure calls
+;;; of the PTX emitters, so the two could not link into one program. The 'snapshot
+;;; operation returns an HSnap of plain facts, and each hctx- function below names
+;;; one other operation with its types. This subsystem has no flat byte layouts and
+;;; no C-ABI marshaling: pointers stay exact Alien integers, kernel arguments stay
+;;; tagged Alien lists, and the core turns them into driver calls.
+;;;
+;;; PTX keys name modules of hopper_ptx_catalog, which the core calls for
+;;; ptx-source. This module never contains PTX or another language as text.
+;;;   - "sm90a_wgmma", "sm89_wgmma_fb", "sm80_wgmma_fb": emit_sm90a_wgmma
+;;;   - "hopper_soc", "hopper_soc_rms": hopper_soc
+;;;   - "h100_b1_flash_decode", "h100_b1_fp8", "h100_b1_qkv_rope",
+;;;     "h100_b1_swiglu", "h100_b1_kvq", "h100_b1_swiglu_fast": Batch 1 PTX
+;;;   - "h100_b2_moe", "h100_b2_embed", "h100_b2_w4a16",
+;;;     "h100_b2_w8a16_rms": Batch 2 PTX
+;;;
+;;; The core serializes state per session, which replaces the driver shim's
+;;; mutex and condition variable around module, arch, and opt-in caches.
+;;;
+;;; Kernel argument tags name the C type of each argument, plus 'tmap for a
+;;; 128-byte tensor map passed by value. A 'tmap handle of 0 means the core
+;;; passes a zeroed tensor map, matching the old memset before a launch.
+
+(module hopper_wgmma_ctx
+  (import hopper_float :only (float-token-ok parse-f32-bits))
+  (export RtErr Tmap Launch LibLoad HCtx Lib Arch SmemSlot Drv Hsoc Rms Sm90 HState
+          make-rterr rterr-code rterr-msg
+          make-tmap tmap-data-type tmap-rank tmap-address tmap-global-dim
+          tmap-global-strides tmap-box-dim tmap-element-strides tmap-interleave
+          tmap-swizzle tmap-l2-promotion tmap-oob-fill
+          make-launch launch-fn launch-name launch-grid launch-block
+          launch-cluster launch-smem launch-stream launch-args
+          make-libload libload-rc libload-lib libload-log
+          HSnap make-hsnap hsnap-with-loaded hsnap-with-poisoned hsnap-with-capturing
+          hsnap-with-generated-ptx hsnap-with-env hctx-loaded hctx-poisoned hctx-mock hctx-capturing
+          hctx-capture-stuck hctx-generated-ptx hctx-hsoc-enabled hctx-dev hctx-stream
+          hctx-env hctx-dl-handle hctx-has-module-load hctx-has-module-get-fn
+          hctx-has-module-unload hctx-has-device-attr hctx-has-func-set-attr
+          hctx-has-launch hctx-dlopen hctx-dlclose hctx-dlsym hctx-defer-handle
+          hctx-device-attr hctx-module-load hctx-module-get-fn hctx-module-unload
+          hctx-func-set-attr hctx-tmap-encode hctx-launch hctx-ptx-source hctx-cu-init
+          hctx-cu-driver-version hctx-cu-ctx-get hctx-cu-ctx-push hctx-cu-ctx-pop
+          hctx-cu-ctx-set hctx-cu-ctx-id hctx-cu-ctx-device hctx-cu-stream-ctx
+          hctx-cu-primary-retain hctx-cu-primary-release hctx-cu-library-load
+          hctx-cu-library-unload hctx-cu-library-get-kernel
+          hctx-cu-kernel-set-attr hctx-cu-alloc-async hctx-cu-free-async hctx-cu-memset-d8
+          hctx-cu-graph-launch hctx-cu-graph-launch-concurrent hctx-log-error
+          hctx-cancel-off hctx-cancel-on hctx-host-sync
+          make-lib lib-handle lib-fns lib-loading
+          make-arch arch-cid arch-sm90a arch-tick
+          make-smemslot smemslot-kern smemslot-dev smemslot-smem
+          make-drv drv-flavor drv-tried drv-quiet drv-lib drv-syms drv-prim-ctx
+          drv-libs drv-arch drv-smem drv-tick drv-alloc-ctx
+          drv-with-flavor drv-with-tried drv-with-quiet drv-with-lib drv-with-syms
+          drv-with-prim-ctx drv-with-libs drv-with-arch drv-with-smem
+          drv-with-tick drv-with-alloc-ctx
+          make-hsoc hsoc-mod hsoc-fns hsoc-ready hsoc-with-mod hsoc-with-fns
+          hsoc-with-ready
+          make-rms rms-mod rms-d8192 rms-gen rms-state rms-with-mod
+          rms-with-d8192 rms-with-gen rms-with-state
+          make-sm90 sm90-initialized sm90-has-sm90a sm90-has-sm89 sm90-cc-major
+          sm90-cc-minor sm90-num-sms sm90-mod-sm90a sm90-mod-fb sm90-cu-lib
+          sm90-fn-tmap sm90-fn-set-attr sm90-fns sm90-hsoc sm90-rms sm90-counters
+          sm90-with-initialized sm90-with-has-sm90a sm90-with-has-sm89
+          sm90-with-cc-major sm90-with-cc-minor sm90-with-num-sms
+          sm90-with-mod-sm90a sm90-with-mod-fb sm90-with-cu-lib sm90-with-fn-tmap
+          sm90-with-fn-set-attr sm90-with-fns sm90-with-hsoc sm90-with-rms
+          sm90-with-counters
+          make-hstate hstate-sm90 hstate-drv-b1 hstate-drv-b2 hstate-drv-only
+          hstate-with-sm90 hstate-with-drv-b1 hstate-with-drv-b2
+          hstate-with-drv-only
+          hopper-state-new hsoc-new rms-new sm90-new drv-new
+          env-get env-is kptr ki32 ki64 ku64 kf32 ktmap launch-spec launch-ok-p
+          int-to-i64 aligned-p align-p f32-bits-finite-p
+          f32-bits-nonneg-p span-wraps-p any-span-wraps-p range-overlap-p
+          outs-bad-p checked-mul-bytes checked-stride-bytes align16
+          args-ok tok-int tok-i64 tok-f32 tok-str rt-err rt-ok-int
+          counter-bump counter-get drv-tag drv-err drv-chk drv-unsup
+          h100-cu-check-sm90a h100-cu-pin-mod h100-cu-unpin-mod h100-cu-launch
+          h100-cu-set-attr h100-cu-alloc-async h100-cu-free-async
+          h100-cu-memset-d8-async h100-cu-tma-encode-2d-u8
+          h100-cu-graph-launch-pair h100-cu-reg-mu h100-cu-reg-cv
+          h100-cu-reg-buf h100-cu-cancel-off h100-cu-cancel-on
+          drv-launch-named h100-cu-close)
+
+  ;; Error record returned inside (cons 'err ...).
+  (struct RtErr (code str) (msg str))
+
+  ;; Native tensor-map request for cuTensorMapEncodeTiled.
+  (struct Tmap
+    (data-type i64) (rank i64) (address int) (global-dim (list int))
+    (global-strides (list int)) (box-dim (list i64))
+    (element-strides (list i64)) (interleave i64) (swizzle i64)
+    (l2-promotion i64) (oob-fill i64))
+
+  ;; Native kernel launch request. A non-unit cluster selects the core's
+  ;; cuLaunchKernelEx path, while (1 1 1) keeps cuLaunchKernel.
+  (struct Launch
+    (fn int) (name str) (grid (list i64)) (block (list i64))
+    (cluster (list i64)) (smem i64) (stream int) (args (list any)))
+
+  ;; cuLibraryLoadData result, including the driver error log text.
+  (struct LibLoad (rc i64) (lib int) (log str))
+
+  ;; Plain session facts for one dispatch.
+  (struct HSnap
+    (loaded bool) (poisoned bool) (mock bool) (capturing bool)
+    (capture-stuck bool) (generated-ptx bool) (hsoc-enabled bool)
+    (dev i64) (stream int) (env (map str str)) (dl-handle int)
+    (has-module-load bool) (has-module-get-fn bool) (has-module-unload bool)
+    (has-device-attr bool) (has-func-set-attr bool) (has-launch bool))
+
+  ;; The session as one operation function: a name and its arguments in, a value out.
+  ;; It is only ever passed down as a parameter, never stored (see the header).
+  (type (HCtx !e) (fn (sym (list any)) any !e))
+
+  ;; True when the CUDA driver is loaded.
+  (def (hctx-loaded !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-loaded (funcall ctx 'snapshot nil)))
+
+  ;; True after a failure that makes the session unusable.
+  (def (hctx-poisoned !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-poisoned (funcall ctx 'snapshot nil)))
+
+  ;; True for the mock driver.
+  (def (hctx-mock !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-mock (funcall ctx 'snapshot nil)))
+
+  ;; True during CUDA Graph capture.
+  (def (hctx-capturing !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-capturing (funcall ctx 'snapshot nil)))
+
+  ;; True when a capture could not end.
+  (def (hctx-capture-stuck !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-capture-stuck (funcall ctx 'snapshot nil)))
+
+  ;; True when the build carries PTX.
+  (def (hctx-generated-ptx !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-generated-ptx (funcall ctx 'snapshot nil)))
+
+  ;; True when the build has the Hopper microkernels.
+  (def (hctx-hsoc-enabled !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-hsoc-enabled (funcall ctx 'snapshot nil)))
+
+  ;; CUDA device ordinal.
+  (def (hctx-dev !e) ((ctx (HCtx !e))) -> i64 !e
+    (hsnap-dev (funcall ctx 'snapshot nil)))
+
+  ;; Compute stream of the session.
+  (def (hctx-stream !e) ((ctx (HCtx !e))) -> int !e
+    (hsnap-stream (funcall ctx 'snapshot nil)))
+
+  ;; Environment overrides.
+  (def (hctx-env !e) ((ctx (HCtx !e))) -> (map str str) !e
+    (hsnap-env (funcall ctx 'snapshot nil)))
+
+  ;; Handle of the loaded driver library, or 0.
+  (def (hctx-dl-handle !e) ((ctx (HCtx !e))) -> int !e
+    (hsnap-dl-handle (funcall ctx 'snapshot nil)))
+
+  ;; True when cuModuleLoadDataEx resolved.
+  (def (hctx-has-module-load !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-module-load (funcall ctx 'snapshot nil)))
+
+  ;; True when cuModuleGetFunction resolved.
+  (def (hctx-has-module-get-fn !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-module-get-fn (funcall ctx 'snapshot nil)))
+
+  ;; True when cuModuleUnload resolved.
+  (def (hctx-has-module-unload !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-module-unload (funcall ctx 'snapshot nil)))
+
+  ;; True when cuDeviceGetAttribute resolved.
+  (def (hctx-has-device-attr !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-device-attr (funcall ctx 'snapshot nil)))
+
+  ;; True when cuFuncSetAttribute resolved.
+  (def (hctx-has-func-set-attr !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-func-set-attr (funcall ctx 'snapshot nil)))
+
+  ;; True when cuLaunchKernel resolved.
+  (def (hctx-has-launch !e) ((ctx (HCtx !e))) -> bool !e
+    (hsnap-has-launch (funcall ctx 'snapshot nil)))
+
+  ;; Opens a library, or gives 0.
+  (def (hctx-dlopen !e) ((ctx (HCtx !e)) (name str)) -> int !e
+    (funcall ctx 'dlopen (list name)))
+
+  ;; Closes a library.
+  (def (hctx-dlclose !e) ((ctx (HCtx !e)) (lib int)) -> i64 !e
+    (funcall ctx 'dlclose (list lib)))
+
+  ;; Address of a library symbol, or 0.
+  (def (hctx-dlsym !e) ((ctx (HCtx !e)) (lib int) (name str)) -> int !e
+    (funcall ctx 'dlsym (list lib name)))
+
+  ;; Hands a handle that capture still holds to the core for a later release.
+  (def (hctx-defer-handle !e) ((ctx (HCtx !e)) (h int)) -> i64 !e
+    (funcall ctx 'defer-handle (list h)))
+
+  ;; Reads one device attribute as (CUresult . value).
+  (def (hctx-device-attr !e) ((ctx (HCtx !e)) (dev i64) (attr i64)) -> (pair i64 i64) !e
+    (funcall ctx 'device-attr (list dev attr)))
+
+  ;; cuModuleLoadDataEx as (CUresult . module).
+  (def (hctx-module-load !e) ((ctx (HCtx !e)) (ptx str)) -> (pair i64 int) !e
+    (funcall ctx 'module-load (list ptx)))
+
+  ;; cuModuleGetFunction as (CUresult . function).
+  (def (hctx-module-get-fn !e) ((ctx (HCtx !e)) (m int) (name str)) -> (pair i64 int) !e
+    (funcall ctx 'module-get-fn (list m name)))
+
+  ;; cuModuleUnload.
+  (def (hctx-module-unload !e) ((ctx (HCtx !e)) (m int)) -> i64 !e
+    (funcall ctx 'module-unload (list m)))
+
+  ;; cuFuncSetAttribute.
+  (def (hctx-func-set-attr !e) ((ctx (HCtx !e)) (fn int) (attr i64) (v i64)) -> i64 !e
+    (funcall ctx 'func-set-attr (list fn attr v)))
+
+  ;; cuTensorMapEncodeTiled as (CUresult . map handle).
+  (def (hctx-tmap-encode !e) ((ctx (HCtx !e)) (tm Tmap)) -> (pair i64 int) !e
+    (funcall ctx 'tmap-encode (list tm)))
+
+  ;; cuLaunchKernel, or cuLaunchKernelEx for a cluster.
+  (def (hctx-launch !e) ((ctx (HCtx !e)) (spec Launch)) -> i64 !e
+    (funcall ctx 'launch (list spec)))
+
+  ;; PTX text of a hopper_ptx_catalog key.
+  (def (hctx-ptx-source !e) ((ctx (HCtx !e)) (key str)) -> str !e
+    (funcall ctx 'ptx-source (list key)))
+
+  ;; cuInit.
+  (def (hctx-cu-init !e) ((ctx (HCtx !e)) (flags i64)) -> i64 !e
+    (funcall ctx 'cu-init (list flags)))
+
+  ;; cuDriverGetVersion as (CUresult . version).
+  (def (hctx-cu-driver-version !e) ((ctx (HCtx !e))) -> (pair i64 i64) !e
+    (funcall ctx 'cu-driver-version nil))
+
+  ;; cuCtxGetCurrent as (CUresult . context).
+  (def (hctx-cu-ctx-get !e) ((ctx (HCtx !e))) -> (pair i64 int) !e
+    (funcall ctx 'cu-ctx-get nil))
+
+  ;; cuCtxPushCurrent.
+  (def (hctx-cu-ctx-push !e) ((ctx (HCtx !e)) (c int)) -> i64 !e
+    (funcall ctx 'cu-ctx-push (list c)))
+
+  ;; cuCtxPopCurrent as (CUresult . context).
+  (def (hctx-cu-ctx-pop !e) ((ctx (HCtx !e))) -> (pair i64 int) !e
+    (funcall ctx 'cu-ctx-pop nil))
+
+  ;; cuCtxSetCurrent.
+  (def (hctx-cu-ctx-set !e) ((ctx (HCtx !e)) (c int)) -> i64 !e
+    (funcall ctx 'cu-ctx-set (list c)))
+
+  ;; cuCtxGetId as (CUresult . id).
+  (def (hctx-cu-ctx-id !e) ((ctx (HCtx !e)) (c int)) -> (pair i64 int) !e
+    (funcall ctx 'cu-ctx-id (list c)))
+
+  ;; cuCtxGetDevice as (CUresult . device).
+  (def (hctx-cu-ctx-device !e) ((ctx (HCtx !e))) -> (pair i64 i64) !e
+    (funcall ctx 'cu-ctx-device nil))
+
+  ;; cuStreamGetCtx as (CUresult . context).
+  (def (hctx-cu-stream-ctx !e) ((ctx (HCtx !e)) (stream int)) -> (pair i64 int) !e
+    (funcall ctx 'cu-stream-ctx (list stream)))
+
+  ;; cuDevicePrimaryCtxRetain as (CUresult . context).
+  (def (hctx-cu-primary-retain !e) ((ctx (HCtx !e)) (dev i64)) -> (pair i64 int) !e
+    (funcall ctx 'cu-primary-retain (list dev)))
+
+  ;; cuDevicePrimaryCtxRelease, which undoes one retain.
+  (def (hctx-cu-primary-release !e) ((ctx (HCtx !e)) (dev i64)) -> i64 !e
+    (funcall ctx 'cu-primary-release (list dev)))
+
+  ;; cuLibraryLoadData with its error log.
+  (def (hctx-cu-library-load !e) ((ctx (HCtx !e)) (ptx str)) -> LibLoad !e
+    (funcall ctx 'cu-library-load (list ptx)))
+
+  ;; cuLibraryUnload.
+  (def (hctx-cu-library-unload !e) ((ctx (HCtx !e)) (lib int)) -> i64 !e
+    (funcall ctx 'cu-library-unload (list lib)))
+
+  ;; cuLibraryGetKernel as (CUresult . kernel).
+  (def (hctx-cu-library-get-kernel !e) ((ctx (HCtx !e)) (lib int) (name str)) -> (pair i64 int) !e
+    (funcall ctx 'cu-library-get-kernel (list lib name)))
+
+  ;; cuKernelSetAttribute.
+  (def (hctx-cu-kernel-set-attr !e) ((ctx (HCtx !e)) (attr i64) (v i64) (kern int) (dev i64)) -> i64 !e
+    (funcall ctx 'cu-kernel-set-attr (list attr v kern dev)))
+
+  ;; cuMemAllocAsync as (CUresult . pointer).
+  (def (hctx-cu-alloc-async !e) ((ctx (HCtx !e)) (bytes int) (stream int)) -> (pair i64 int) !e
+    (funcall ctx 'cu-alloc-async (list bytes stream)))
+
+  ;; cuMemFreeAsync.
+  (def (hctx-cu-free-async !e) ((ctx (HCtx !e)) (p int) (stream int)) -> i64 !e
+    (funcall ctx 'cu-free-async (list p stream)))
+
+  ;; cuMemsetD8Async.
+  (def (hctx-cu-memset-d8 !e) ((ctx (HCtx !e)) (p int) (v i64) (n int) (stream int)) -> i64 !e
+    (funcall ctx 'cu-memset-d8 (list p v n stream)))
+
+  ;; cuGraphLaunch.
+  (def (hctx-cu-graph-launch !e) ((ctx (HCtx !e)) (g int) (stream int)) -> i64 !e
+    (funcall ctx 'cu-graph-launch (list g stream)))
+
+  ;; Launches two graphs at once, or gives a negative value without a second thread.
+  (def (hctx-cu-graph-launch-concurrent !e)
+      ((ctx (HCtx !e)) (c0 int) (g0 int) (s0 int) (c1 int) (g1 int) (s1 int))
+      -> i64 !e
+    (funcall ctx 'cu-graph-launch-concurrent (list c0 g0 s0 c1 g1 s1)))
+
+  ;; Writes one line to stderr.
+  (def (hctx-log-error !e) ((ctx (HCtx !e)) (msg str)) -> i64 !e
+    (funcall ctx 'log-error (list msg)))
+
+  ;; Defers thread cancellation and gives the old state.
+  (def (hctx-cancel-off !e) ((ctx (HCtx !e))) -> i64 !e
+    (funcall ctx 'cancel-off nil))
+
+  ;; Restores the cancellation state.
+  (def (hctx-cancel-on !e) ((ctx (HCtx !e)) (old i64)) -> i64 !e
+    (funcall ctx 'cancel-on (list old)))
+
+  ;; Handle of a named host object: reg_mu, reg_cv or reg_buf.
+  (def (hctx-host-sync !e) ((ctx (HCtx !e)) (name str)) -> int !e
+    (funcall ctx 'host-sync (list name)))
+
+  ;; One pinned CUlibrary slot and its kernel-name cache.
+  (struct Lib (handle int) (fns (map str int)) (loading bool))
+
+  ;; One cached architecture decision for a CUDA context id.
+  (struct Arch (cid int) (sm90a bool) (tick int))
+
+  ;; One dynamic shared-memory opt-in already applied to a kernel and device.
+  (struct SmemSlot (kern int) (dev i64) (smem i64))
+
+  ;; Driver shim state for one flavor: 1 is Batch 1, 2 is Batch 2, and 0 is
+  ;; the driver-only library. Batch 1 and Batch 2 keep separate state because
+  ;; their module ids overlap.
+  (struct Drv
+    (flavor i64) (tried bool) (quiet bool) (lib int) (syms (map str int))
+    (prim-ctx int) (libs (map i64 Lib)) (arch (list Arch))
+    (smem (list SmemSlot)) (tick int) (alloc-ctx int))
+
+  ;; Hopper modular microkernel module and its four function handles by name.
+  (struct Hsoc (mod int) (fns (map str int)) (ready bool))
+
+  ;; Lazy Hopper residual RMSNorm loader state.
+  (struct Rms (mod int) (d8192 int) (gen int) (state i64))
+
+  ;; SM90a WGMMA session state. Function handles live in one map keyed by the
+  ;; exact kernel symbol, so dispatch can't mix attention and GEMM slots.
+  (struct Sm90
+    (initialized bool) (has-sm90a bool) (has-sm89 bool) (cc-major i64)
+    (cc-minor i64) (num-sms i64) (mod-sm90a int) (mod-fb int) (cu-lib int)
+    (fn-tmap int) (fn-set-attr int) (fns (map str int)) (hsoc Hsoc)
+    (rms Rms) (counters (map str i64)))
+
+  ;; Complete Hopper subsystem state threaded through every dispatch.
+  (struct HState (sm90 Sm90) (drv-b1 Drv) (drv-b2 Drv) (drv-only Drv))
+
+  ;; Empty Hopper microkernel state.
+  (def hsoc-new () -> Hsoc (make-hsoc 0 (make-map) nil))
+
+  ;; Empty lazy RMSNorm state.
+  (def rms-new () -> Rms (make-rms 0 0 0 0))
+
+  ;; Empty SM90a state with the driver's pre-probe defaults cleared.
+  (def sm90-new () -> Sm90
+    (make-sm90 nil nil nil 0 0 0 0 0 0 0 0 (make-map) (hsoc-new) (rms-new)
+               (make-map)))
+
+  ;; Empty driver state for one library flavor.
+  (def drv-new ((flavor i64)) -> Drv
+    (make-drv flavor nil nil 0 (make-map) 0 (make-map) nil nil 0 0))
+
+  ;; Fresh state for a new runtime session.
+  (def hopper-state-new () -> HState
+    (make-hstate (sm90-new) (drv-new 1) (drv-new 2) (drv-new 0)))
+
+  ;; Looks up an environment value without inventing an empty string.
+  (def (env-get !e) ((ctx (HCtx !e)) (name str)) -> (? str) !e
+    (if (has (hctx-env ctx) name) (get (hctx-env ctx) name) nil))
+
+  ;; Tests whether an environment value equals one exact string.
+  (def (env-is !e) ((ctx (HCtx !e)) (name str) (want str)) -> bool !e
+    (let ((v (env-get ctx name)))
+      (and (not (null v)) (equal v want))))
+
+  ;; Tags a device pointer kernel argument.
+  (def kptr ((p int)) -> (list any) (list 'ptr p))
+
+  ;; Tags a 32-bit kernel argument.
+  (def ki32 ((v i64)) -> (list any) (list 'i32 v))
+
+  ;; Tags a signed 64-bit kernel argument.
+  (def ki64 ((v int)) -> (list any) (list 'i64 v))
+
+  ;; Tags an unsigned 64-bit kernel argument.
+  (def ku64 ((v int)) -> (list any) (list 'u64 v))
+
+  ;; Tags a float kernel argument; the core narrows it once to binary32.
+  (def kf32 ((v f64)) -> (list any) (list 'f32 v))
+
+  ;; Tags a tensor map passed by value, with 0 meaning a zeroed map.
+  (def ktmap ((h int)) -> (list any) (list 'tmap h))
+
+  ;; True when every i32 argument fits 32 bits.
+  (def- i32-args-ok-p ((args (list any))) -> bool
+    (cond
+      ((null args) t)
+      ((and (eq (car (car args)) 'i32)
+            (or (< (nth 1 (car args)) -2147483648) (> (nth 1 (car args)) 2147483647)))
+       nil)
+      (t (i32-args-ok-p (cdr args)))))
+
+  ;; True when a launch has at least one block on each axis and no argument
+  ;; that the driver would truncate.
+  (def launch-ok-p ((gx i64) (gy i64) (gz i64) (args (list any))) -> bool
+    (and (fx> gx 0) (fx> gy 0) (fx> gz 0) (fx<= gx 4294967295)
+         (fx<= gy 4294967295) (fx<= gz 4294967295) (i32-args-ok-p args)))
+
+  ;; Builds the common unit-cluster launch request.
+  (def launch-spec ((fn int) (name str) (gx i64) (gy i64) (gz i64)
+                    (bx i64) (by i64) (bz i64) (smem i64) (stream int)
+                    (args (list any))) -> Launch
+    (make-launch fn name (list gx gy gz) (list bx by bz) (list 1 1 1)
+                 smem stream args))
+
+  ;; Narrows an exact integer to i64. A value that does not fit raises, so it can never reach a launch as another number.
+  ;; Every caller checks its range first and answers with its own error code.
+  (def int-to-i64 ((x int)) -> i64
+    (if (fixnump x) x (error (cat "int-to-i64: out of range: " (str x)))))
+
+  ;; Returns true when a pointer is non-null and has the required alignment.
+  (def aligned-p ((p int) (al int)) -> bool
+    (and (not (= p 0)) (= (mod p al) 0)))
+
+  ;; Returns true when an address has no low bits below an alignment.
+  (def align-p ((p int) (al int)) -> bool (= (mod p al) 0))
+
+  ;; Finite test for binary32 bits after one narrowing from f64.
+  (def f32-bits-finite-p ((x f64)) -> bool
+    (let ((u (f64->f32-bits x)))
+      (not (fx= (fxand u 2139095040) 2139095040))))
+
+  ;; Finite and non-negative test for binary32 bits, including negative zero.
+  (def f32-bits-nonneg-p ((x f64)) -> bool
+    (let ((u (f64->f32-bits x)))
+      (and (not (fx= (fxand u 2139095040) 2139095040))
+           (or (fx= (fxand u 2147483648) 0)
+               (fx= (fxand u 2147483647) 0)))))
+
+  ;; Returns true when a nonempty byte span wraps past the 64-bit address end.
+  (def span-wraps-p ((a int) (na int)) -> bool
+    (if (or (= a 0) (<= na 0))
+      nil
+      (or (< a 0) (> (+ a (- na 1)) 18446744073709551615))))
+
+  ;; Returns true when any (pointer bytes) span wraps.
+  (def any-span-wraps-p ((rs (list (list int)))) -> bool
+    (cond
+      ((null rs) nil)
+      ((span-wraps-p (car (car rs)) (nth 1 (car rs))) t)
+      (t (any-span-wraps-p (cdr rs)))))
+
+  ;; Returns true when two nonempty byte spans overlap.
+  (def range-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (if (or (= a 0) (= b 0) (<= na 0) (<= nb 0))
+      nil
+      (and (< a (+ b nb)) (< b (+ a na)))))
+
+  ;; Returns true when one span overlaps any span in a list.
+  (def- any-overlap-one ((a int) (na int) (rs (list (list int)))) -> bool
+    (cond
+      ((null rs) nil)
+      ((range-overlap-p a na (car (car rs)) (nth 1 (car rs))) t)
+      (t (any-overlap-one a na (cdr rs)))))
+
+  ;; Checks each output against later outputs and every input.
+  (def- outs-overlap-loop ((outs (list (list int))) (ins (list (list int)))) -> bool
+    (if (null outs)
+      nil
+      (let* ((a (car (car outs))) (na (nth 1 (car outs))))
+        (if (and (not (= a 0)) (> na 0)
+                 (or (any-overlap-one a na (cdr outs))
+                     (any-overlap-one a na ins)))
+          t
+          (outs-overlap-loop (cdr outs) ins)))))
+
+  ;; Rejects wrapping spans and forbidden output aliasing.
+  (def outs-bad-p ((outs (list (list int))) (ins (list (list int)))) -> bool
+    (or (any-span-wraps-p outs) (any-span-wraps-p ins)
+        (outs-overlap-loop outs ins)))
+
+  ;; Overflow-checked byte count, or -1 for invalid or overflowing inputs.
+  (def checked-mul-bytes ((a int) (b int) (esz int)) -> int
+    (if (or (<= a 0) (<= b 0) (<= esz 0))
+      -1
+      (let ((max-e (/ 9223372036854775807 esz)))
+        (if (> a (/ max-e b)) -1 (* (* a b) esz)))))
+
+  ;; Overflow-checked strided token span in bytes, or -1.
+  (def checked-stride-bytes ((toks int) (stride int) (tail int) (esz int)) -> int
+    (if (or (<= toks 0) (< stride tail) (<= tail 0) (<= esz 0))
+      -1
+      (let ((max-e (/ 9223372036854775807 esz)))
+        (if (or (> tail max-e)
+                (and (> toks 1) (> (- toks 1) (/ (- max-e tail) stride))))
+          -1
+          (* (+ (* (- toks 1) stride) tail) esz)))))
+
+  ;; Rounds a byte count up to 16 bytes.
+  (def align16 ((x int)) -> int (* (/ (+ x 15) 16) 16))
+
+  ;; Checks that bytes from a position are all decimal digits.
+  (def- digits-from-p ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) nil)
+      (t (digits-from-p s (fx+ i 1)))))
+
+  ;; Checks hexadecimal digits from a position.
+  (def- hex-from-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s))
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57))
+                 (and (fx>= b 97) (fx<= b 102))
+                 (and (fx>= b 65) (fx<= b 70)))
+             (hex-from-p s (fx+ i 1))))))
+
+  ;; Strict integer token test for decimal and unsigned hexadecimal tokens.
+  (def- int-token-p ((s str)) -> bool
+    (cond
+      ((fx= (len s) 0) nil)
+      ((and (fx> (len s) 2) (fx= (byte s 0) 48)
+            (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+       (hex-from-p s 2))
+      ((or (fx= (byte s 0) 45) (fx= (byte s 0) 43))
+       (and (fx> (len s) 1) (digits-from-p s 1)))
+      (t (digits-from-p s 0))))
+
+  ;; Parses hexadecimal digits into an exact integer.
+  (def- hex-value ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s))
+      acc
+      (let* ((b (byte s i))
+             (d (cond ((fx<= b 57) (fx- b 48))
+                      ((fx<= b 70) (fx- b 55))
+                      (t (fx- b 87)))))
+        (hex-value s (fx+ i 1) (+ (* acc 16) d)))))
+
+  ;; Names of the values that are not finite. A float parameter can hold them, so each verb refuses them itself.
+  (def- nonfinite-name-p ((s str)) -> bool
+    (or (equal s "nan") (equal s "inf") (equal s "-inf") (equal s "+inf")))
+
+  ;; True when an integer token lies in an inclusive range.
+  (def- int-in-p ((s str) (lo int) (hi int)) -> bool
+    (and (int-token-p s)
+         (let ((v (parse-int-token s))) (and (>= v lo) (<= v hi)))))
+
+  ;; Validates one token by the C type it stands for: p is a pointer, handle or
+  ;; size_t, i an int64_t, w an int, u a uint32_t, d a flag or token that fits
+  ;; i64, f a float and s a string. A value that C could not hold is refused
+  ;; here, so no later step can narrow it into another number.
+  (def- token-ok-p ((s str) (kind i64)) -> bool
+    (cond
+      ((fx= kind 115) t)
+      ((fx= kind 102) (or (nonfinite-name-p s) (float-token-ok s)))
+      ((fx= kind 112) (int-in-p s 0 18446744073709551615))
+      ((fx= kind 105) (int-in-p s -9223372036854775808 9223372036854775807))
+      ((fx= kind 119) (int-in-p s -2147483648 2147483647))
+      ((fx= kind 117) (int-in-p s 0 4294967295))
+      (t (int-in-p s -1152921504606846976 1152921504606846975))))
+
+  ;; Parses a token already accepted by token-ok-p.
+  (def- parse-int-token ((s str)) -> int
+    (if (and (fx> (len s) 2) (fx= (byte s 0) 48)
+             (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+      (hex-value s 2 0)
+      (int s)))
+
+  ;; Checks tokens against a compact shape such as "pppwwfp".
+  (def- args-loop-ok-p ((args (list str)) (spec str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len spec)) (null args))
+      ((null args) nil)
+      ((token-ok-p (car args) (byte spec i))
+       (args-loop-ok-p (cdr args) spec (fx+ i 1)))
+      (t nil)))
+
+  ;; Returns true when arity and every token match the verb shape.
+  (def args-ok ((args (list str)) (spec str)) -> bool
+    (args-loop-ok-p args spec 0))
+
+  ;; Reads an exact integer token after shape validation.
+  (def tok-int ((args (list str)) (i i64)) -> int
+    (parse-int-token (nth i args)))
+
+  ;; Reads a bounded i64 token after shape validation.
+  (def tok-i64 ((args (list str)) (i i64)) -> i64
+    (int-to-i64 (tok-int args i)))
+
+  ;; Reads a float token after shape validation, rounded once to binary32 as C does for a float parameter.
+  (def tok-f32 ((args (list str)) (i i64)) -> f64
+    (let ((u (parse-f32-bits (nth i args))))
+      (if (null u) (f64 (nth i args)) (f32-bits->f64 u))))
+
+  ;; Reads a string token.
+  (def tok-str ((args (list str)) (i i64)) -> str (nth i args))
+
+  ;; Builds an error reply.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-rterr code msg)))
+
+  ;; Builds a success reply carrying one exact integer.
+  (def rt-ok-int ((v int)) -> (pair sym any) (cons 'ok (str v)))
+
+  ;; Increments one named launch counter in SM90a state.
+  (def counter-bump ((ws Sm90) (name str)) -> Sm90
+    (sm90-with-counters
+      ws (put (sm90-counters ws) name
+              (fx+ (map-get-or (sm90-counters ws) name 0) 1))))
+
+  ;; Reads one named launch counter.
+  (def counter-get ((ws Sm90) (name str)) -> i64
+    (map-get-or (sm90-counters ws) name 0))
+
+  ;; Stderr tag for one driver library flavor.
+  (def drv-tag ((d Drv)) -> str
+    (cond ((fx= (drv-flavor d) 1) "alien_h100_batch1")
+          ((fx= (drv-flavor d) 0) "alien_gpu_drv")
+          (t "alien_h100_batch2")))
+
+  ;; Unsupported-device code for one flavor.
+  (def drv-unsup ((d Drv)) -> i64 (if (fx= (drv-flavor d) 2) -2 -801))
+
+  ;; Maps a CUresult to the flavor's driver error code.
+  (def drv-err ((d Drv) (rc i64)) -> i64
+    (cond
+      ((fx= (drv-flavor d) 2) -10)
+      ((fx> rc 0) (fx- 0 rc))
+      (t -999)))
+
+  ;; Maps a capability-check CUresult to the flavor's check code.
+  (def drv-chk ((d Drv) (rc i64)) -> i64
+    (cond
+      ((fx= (drv-flavor d) 2) -2)
+      ((fx> rc 0) (fx- 0 rc))
+      (t -801)))
+
+  ;; Logs one driver failure unless ALIEN_H100_QUIET starts with 1.
+  (def- (drv-log !e) ((ctx (HCtx !e)) (d Drv) (op str) (rc i64)) -> i64 !e
+    (if (drv-quiet d)
+      0
+      (hctx-log-error ctx
+               (cat (drv-tag d) ": " op " failed (CUresult=" (str rc) ")\n"))))
+
+  ;; Symbol table entries, with the versioned context names first.
+  (def- drv-symbol-names () -> (list str)
+    (list "cuInit" "cuDriverGetVersion" "cuCtxGetDevice" "cuCtxGetCurrent"
+          "cuCtxPushCurrent" "cuCtxPopCurrent" "cuCtxGetId" "cuStreamGetCtx"
+          "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease"
+          "cuDeviceGetAttribute" "cuLibraryLoadData" "cuLibraryUnload"
+          "cuLibraryGetKernel" "cuLaunchKernel"
+          "cuMemAllocAsync" "cuMemFreeAsync" "cuMemsetD8Async"
+          "cuKernelSetAttribute" "cuTensorMapEncodeTiled" "cuCtxSetCurrent"
+          "cuGraphLaunch"))
+
+  ;; Resolves one symbol, trying the _v2 spelling of a versioned name first.
+  (def- (drv-resolve !e) ((ctx (HCtx !e)) (lib int) (name str)) -> int !e
+    (let ((v2 (if (or (equal name "cuCtxPushCurrent")
+                      (equal name "cuCtxPopCurrent")
+                      (equal name "cuDevicePrimaryCtxRelease"))
+                (hctx-dlsym ctx lib (cat name "_v2"))
+                0)))
+      (if (not (= v2 0)) v2 (hctx-dlsym ctx lib name))))
+
+  ;; Resolves the full symbol table in the old shim's order.
+  (def- (drv-syms-loop !e) ((ctx (HCtx !e)) (lib int) (names (list str))
+                            (acc (map str int))) -> (map str int) !e
+    (if (null names)
+      acc
+      (drv-syms-loop ctx lib (cdr names)
+                     (put acc (car names) (drv-resolve ctx lib (car names))))))
+
+  ;; Loads libcuda and its symbols once per flavor.
+  (def- (drv-load-syms !e) ((ctx (HCtx !e)) (d Drv)) -> Drv !e
+    (if (drv-tried d)
+      d
+      (let* ((q (env-get ctx "ALIEN_H100_QUIET"))
+             (quiet (and (not (null q)) (fx> (len q) 0) (fx= (byte q 0) 49)))
+             (lib0 (hctx-dlopen ctx "libcuda.so.1"))
+             (lib (if (= lib0 0) (hctx-dlopen ctx "libcuda.so") lib0))
+             (d1 (drv-with-lib (drv-with-quiet (drv-with-tried d t) quiet) lib)))
+        (if (= lib 0)
+          d1
+          (drv-with-syms d1 (drv-syms-loop ctx lib (drv-symbol-names)
+                                           (make-map)))))))
+
+  ;; Returns true when a driver symbol resolved.
+  (def- sym-p ((d Drv) (name str)) -> bool
+    (not (= (map-get-or (drv-syms d) name 0) 0)))
+
+  ;; Call-scoped CUDA context guard.
+  (struct Guard (ctx int) (cid int) (err i64) (pushed bool) (ok bool))
+
+  ;; Pops a pushed context and records a pop failure in the guard.
+  (def- (ctx-leave !e) ((ctx (HCtx !e)) (d Drv) (g Guard))
+      -> (pair bool Guard) !e
+    (if (not (guard-pushed g))
+      (cons t g)
+      (let* ((g1 (guard-with-pushed g nil))
+             (rc (if (sym-p d "cuCtxPopCurrent")
+                   (car (hctx-cu-ctx-pop ctx))
+                   -10)))
+        (if (fx= rc 0)
+          (cons t g1)
+          (progn (drv-log ctx d "cuCtxPopCurrent" rc)
+                 (cons nil (guard-with-err g1 rc)))))))
+
+  ;; Leaves the context, then maps an operation result like cu_finish did.
+  (def- (cu-finish !e) ((ctx (HCtx !e)) (d Drv) (g Guard) (rc i64) (op str))
+      -> i64 !e
+    (let ((left (ctx-leave ctx d g)))
+      (cond
+        ((not (fx= rc 0)) (progn (drv-log ctx d op rc) (drv-err d rc)))
+        ((car left) 0)
+        (t (drv-err d (guard-err (cdr left)))))))
+
+  ;; Binds a stream's context, or the current or primary context for default
+  ;; streams. The returned guard carries the exact failure code to map.
+  (def- (ctx-bind !e) ((ctx (HCtx !e)) (d0 Drv) (stream int) (need-id bool))
+      -> (pair Guard Drv) !e
+    (let ((d (drv-load-syms ctx d0)) (g0 (make-guard 0 0 0 nil nil)))
+      (if (not (sym-p d "cuCtxGetCurrent"))
+        (cons g0 d)
+        (let* ((first (hctx-cu-ctx-get ctx))
+               (init-rc (if (and (fx= (car first) 3) (sym-p d "cuInit"))
+                          (hctx-cu-init ctx 0)
+                          -1))
+               (cur-r (cond
+                        ((fx= init-rc 0) (hctx-cu-ctx-get ctx))
+                        ((fx>= init-rc 0) (cons init-rc 0))
+                        (t first)))
+               (rc (car cur-r)) (cur (cdr cur-r)))
+          (if (not (fx= rc 0))
+            (progn (drv-log ctx d "cuCtxGetCurrent" rc)
+                   (cons (guard-with-err g0 rc) d))
+            (ctx-bind-target ctx d g0 stream need-id cur))))))
+
+  ;; Second half of context binding, once the current context is known.
+  (def- (ctx-bind-target !e) ((ctx (HCtx !e)) (d Drv) (g0 Guard) (stream int)
+                              (need-id bool) (cur int))
+      -> (pair Guard Drv) !e
+    (let* ((stream-r (if (and (> stream 2) (sym-p d "cuStreamGetCtx"))
+                       (hctx-cu-stream-ctx ctx stream)
+                       (cons 0 0)))
+           (prim-r (if (and (<= stream 2) (= cur 0) (= (drv-prim-ctx d) 0)
+                            (sym-p d "cuDevicePrimaryCtxRetain"))
+                     (hctx-cu-primary-retain ctx 0)
+                     (cons 0 0)))
+           (d1 (if (and (<= stream 2) (= cur 0) (= (drv-prim-ctx d) 0)
+                        (sym-p d "cuDevicePrimaryCtxRetain") (fx= (car prim-r) 0))
+                 (drv-with-prim-ctx d (cdr prim-r))
+                 d))
+           (rc (if (> stream 2) (car stream-r) (car prim-r)))
+           (tgt (cond ((> stream 2) (cdr stream-r))
+                      ((not (= cur 0)) cur)
+                      (t (drv-prim-ctx d1)))))
+      (cond
+        ((and (> stream 2)
+              (or (not (sym-p d "cuStreamGetCtx")) (not (fx= rc 0)) (= tgt 0)))
+         (progn (drv-log ctx d1 "cuStreamGetCtx" (if (fx= rc 0) -10 rc))
+                (cons (guard-with-err g0 rc) d1)))
+        ((= tgt 0)
+         (progn (drv-log ctx d1 "cuDevicePrimaryCtxRetain"
+                         (if (fx= rc 0) -2 rc))
+                (cons (guard-with-err g0 rc) d1)))
+        (t (ctx-bind-push ctx d1 g0 need-id cur tgt)))))
+
+  ;; Pushes the target context when needed and reads its id on request.
+  (def- (ctx-bind-push !e) ((ctx (HCtx !e)) (d Drv) (g0 Guard) (need-id bool)
+                            (cur int) (tgt int)) -> (pair Guard Drv) !e
+    (let* ((push-rc (if (and (not (= tgt cur)) (sym-p d "cuCtxPushCurrent"))
+                      (hctx-cu-ctx-push ctx tgt)
+                      0)))
+      (if (and (not (= tgt cur))
+               (or (not (sym-p d "cuCtxPushCurrent")) (not (fx= push-rc 0))))
+        (progn (drv-log ctx d "cuCtxPushCurrent"
+                        (if (fx= push-rc 0) -10 push-rc))
+               (cons (guard-with-err g0 push-rc) d))
+        (let ((g (make-guard tgt 0 0 (not (= tgt cur)) t)))
+          (if (not need-id)
+            (cons g d)
+            (let ((id-r (if (sym-p d "cuCtxGetId")
+                          (hctx-cu-ctx-id ctx tgt)
+                          (cons 0 0))))
+              (if (or (not (sym-p d "cuCtxGetId")) (not (fx= (car id-r) 0)))
+                (progn
+                  (ctx-leave ctx d g)
+                  (drv-log ctx d "cuCtxGetId"
+                           (if (sym-p d "cuCtxGetId") (car id-r) -2))
+                  (cons (make-guard tgt 0
+                                    (if (sym-p d "cuCtxGetId") (car id-r) 0)
+                                    nil nil)
+                        d))
+                (cons (guard-with-cid g (cdr id-r)) d))))))))
+
+  ;; Runs a driver operation inside deferred-cancellation protection.
+  (def- (drv-wrap-i64 !e) ((ctx (HCtx !e)) (body (fn () (pair i64 Drv) !e)))
+      -> (pair i64 Drv) !e
+    (let* ((old (hctx-cancel-off ctx)) (r (funcall body)))
+      (hctx-cancel-on ctx old)
+      r))
+
+  ;; Arch-cache lookup that also refreshes the entry's tick.
+  (def- arch-touch ((xs (list Arch)) (cid int) (tick int))
+      -> (pair i64 (list Arch))
+    (if (null xs)
+      (cons -1 nil)
+      (let ((rest (arch-touch (cdr xs) cid tick)))
+        (if (= (arch-cid (car xs)) cid)
+          (cons (if (arch-sm90a (car xs)) 1 0)
+                (cons (arch-with-tick (car xs) tick) (cdr rest)))
+          (cons (car rest) (cons (car xs) (cdr rest)))))))
+
+  ;; Least recently used arch slot position.
+  (def- arch-lru ((xs (list Arch)) (i i64) (best i64) (best-tick int)) -> i64
+    (cond
+      ((null xs) best)
+      ((< (arch-tick (car xs)) best-tick)
+       (arch-lru (cdr xs) (fx+ i 1) i (arch-tick (car xs))))
+      (t (arch-lru (cdr xs) (fx+ i 1) best best-tick))))
+
+  ;; Replaces one arch slot by position.
+  (def- arch-replace ((xs (list Arch)) (i i64) (v Arch)) -> (list Arch)
+    (cond ((null xs) nil)
+          ((fx= i 0) (cons v (cdr xs)))
+          (t (cons (car xs) (arch-replace (cdr xs) (fx- i 1) v)))))
+
+  ;; Inserts an arch decision, evicting the least recent of 32 slots.
+  (def- arch-put ((xs (list Arch)) (v Arch)) -> (list Arch)
+    (let ((hit (arch-touch xs (arch-cid v) (arch-tick v))))
+      (cond
+        ((fx>= (car hit) 0)
+         (arch-swap-cid (cdr hit) v))
+        ((fx< (length xs) 32) (append xs (list v)))
+        (t (arch-replace xs (arch-lru (cdr xs) 1 0 (arch-tick (car xs))) v)))))
+
+  ;; Replaces the slot for one context id.
+  (def- arch-swap-cid ((xs (list Arch)) (v Arch)) -> (list Arch)
+    (cond ((null xs) (list v))
+          ((= (arch-cid (car xs)) (arch-cid v)) (cons v (cdr xs)))
+          (t (cons (car xs) (arch-swap-cid (cdr xs) v)))))
+
+  ;; Removes one context id from the arch cache.
+  (def- arch-purge ((xs (list Arch)) (cid int)) -> (list Arch)
+    (cond ((null xs) nil)
+          ((= (arch-cid (car xs)) cid) (arch-purge (cdr xs) cid))
+          (t (cons (car xs) (arch-purge (cdr xs) cid)))))
+
+  ;; Capability check body: driver version, cached context, then compute
+  ;; capability 9.0 exactly.
+  (def- (check-sm90a-body !e) ((ctx (HCtx !e)) (d0 Drv) (stream int))
+      -> (pair i64 Drv) !e
+    (let* ((bound (ctx-bind ctx d0 stream t)) (g (car bound)) (d (cdr bound)))
+      (if (not (guard-ok g))
+        (cons (drv-chk d (guard-err g)) d)
+        (let ((ver (if (sym-p d "cuDriverGetVersion")
+                     (hctx-cu-driver-version ctx)
+                     (cons 999 0))))
+          (cond
+            ((not (fx= (car ver) 0))
+             (cons (cu-finish ctx d g (car ver) "cuDriverGetVersion") d))
+            ((fx< (cdr ver) 12050)
+             (progn (ctx-leave ctx d g)
+                    (drv-log ctx d "cuDriverGetVersion" (cdr ver))
+                    (cons (drv-unsup d) d)))
+            (t (check-sm90a-cached ctx d g)))))))
+
+  ;; Cached and cold capability decisions after the version gate.
+  (def- (check-sm90a-cached !e) ((ctx (HCtx !e)) (d Drv) (g Guard))
+      -> (pair i64 Drv) !e
+    (let* ((tick (+ (drv-tick d) 1))
+           (hit (arch-touch (drv-arch d) (guard-cid g) tick)))
+      (if (fx>= (car hit) 0)
+        (let* ((d1 (drv-with-tick (drv-with-arch d (cdr hit)) tick))
+               (left (ctx-leave ctx d1 g)))
+          (cons (if (car left)
+                  (if (fx= (car hit) 1) 0 (drv-unsup d1))
+                  (drv-err d1 (guard-err (cdr left))))
+                d1))
+        (let* ((dev-r (if (and (sym-p d "cuCtxGetDevice")
+                               (sym-p d "cuDeviceGetAttribute"))
+                        (hctx-cu-ctx-device ctx)
+                        (cons 999 0)))
+               (maj-r (if (fx= (car dev-r) 0)
+                        (hctx-device-attr ctx (cdr dev-r) 75)
+                        dev-r))
+               (min-r (if (fx= (car maj-r) 0)
+                        (hctx-device-attr ctx (cdr dev-r) 76)
+                        maj-r)))
+          (if (not (fx= (car min-r) 0))
+            (cons (cu-finish ctx d g (car min-r) "cuDeviceGetAttribute") d)
+            (let* ((ok (and (fx= (cdr maj-r) 9) (fx= (cdr min-r) 0)))
+                   (d1 (drv-with-tick
+                         (drv-with-arch d (arch-put (drv-arch d)
+                                                    (make-arch (guard-cid g) ok tick)))
+                         tick))
+                   (left (ctx-leave ctx d1 g)))
+              (cons (if (car left)
+                      (if ok 0 (drv-unsup d1))
+                      (drv-err d1 (guard-err (cdr left))))
+                    d1)))))))
+
+  ;; h100_cu_check_sm90a.
+  (def (h100-cu-check-sm90a !e) ((ctx (HCtx !e)) (d Drv) (stream int))
+      -> (pair i64 Drv) !e
+    (drv-wrap-i64 ctx (lambda () (check-sm90a-body ctx d stream))))
+
+  ;; Pins one of seven CUlibrary slots. An empty PTX string probes the cache
+  ;; and returns 0 on a cold miss, which lets callers emit PTX lazily.
+  (def- (pin-mod-body !e) ((ctx (HCtx !e)) (d0 Drv) (mod-id i64) (ptx str)
+                           (stream int)) -> (pair int Drv) !e
+    (let* ((valid (and (fx> mod-id 0) (fx< mod-id 8)))
+           (bound (if valid (ctx-bind ctx d0 stream t)
+                      (cons (make-guard 0 0 0 nil nil) d0)))
+           (g (car bound)) (d (cdr bound)))
+      (cond
+        ((not (guard-ok g))
+         (progn (ctx-leave ctx d g) (cons (drv-err d (guard-err g)) d)))
+        ((has (drv-libs d) mod-id)
+         (let ((left (ctx-leave ctx d g)))
+           (cons (if (car left) mod-id (drv-err d (guard-err (cdr left)))) d)))
+        ((fx= (len ptx) 0) (cons (cu-finish ctx d g 0 "") d))
+        ((not (sym-p d "cuLibraryLoadData"))
+         (progn (ctx-leave ctx d g) (cons (drv-err d 0) d)))
+        (t
+         (let ((r (hctx-cu-library-load ctx ptx)))
+           (if (or (not (fx= (libload-rc r) 0)) (= (libload-lib r) 0))
+             (progn
+               (ctx-leave ctx d g)
+               (drv-log ctx d "cuLibraryLoadData" (libload-rc r))
+               (if (and (fx> (len (libload-log r)) 0) (not (drv-quiet d)))
+                 (hctx-log-error ctx (cat (libload-log r) "\n"))
+                 0)
+               (cons (drv-err d (libload-rc r)) d))
+             (let* ((d1 (drv-with-libs
+                          d (put (drv-libs d) mod-id
+                                 (make-lib (libload-lib r) (make-map) nil))))
+                    (left (ctx-leave ctx d1 g)))
+               (cons (if (car left) mod-id (drv-err d1 (guard-err (cdr left))))
+                     d1))))))))
+
+  ;; h100_cu_pin_mod.
+  (def (h100-cu-pin-mod !e) ((ctx (HCtx !e)) (d Drv) (mod-id i64) (ptx str)
+                             (stream int)) -> (pair int Drv) !e
+    (let* ((old (hctx-cancel-off ctx))
+           (r (pin-mod-body ctx d mod-id ptx stream)))
+      (hctx-cancel-on ctx old)
+      r))
+
+  ;; h100_cu_unpin_mod keeps the library until h100-cu-close and always succeeds.
+  (def h100-cu-unpin-mod ((d Drv) (tok int)) -> (pair i64 Drv)
+    (cons 0 d))
+
+  ;; Applies or reuses a dynamic shared-memory opt-in for a kernel on the
+  ;; current device. The cache keeps at most 64 slots.
+  (def- (ensure-smem !e) ((ctx (HCtx !e)) (d Drv) (kern int) (smem i64))
+      -> (pair i64 Drv) !e
+    (let ((dev-r (if (and (sym-p d "cuCtxGetDevice")
+                          (sym-p d "cuKernelSetAttribute"))
+                   (hctx-cu-ctx-device ctx)
+                   (cons 999 0))))
+      (if (not (fx= (car dev-r) 0))
+        (cons (car dev-r) d)
+        (let ((hit (smem-find (drv-smem d) kern (cdr dev-r))))
+          (cond
+            ((and (not (null hit)) (fx>= hit smem)) (cons 0 d))
+            ((not (null hit))
+             (let ((rc (hctx-cu-kernel-set-attr ctx 8 smem kern
+                                (cdr dev-r))))
+               (cons rc (if (fx= rc 0)
+                          (drv-with-smem d (smem-update (drv-smem d) kern
+                                                        (cdr dev-r) smem))
+                          d))))
+            (t
+             (let ((rc (hctx-cu-kernel-set-attr ctx 8 smem kern
+                                (cdr dev-r))))
+               (cons rc (if (and (fx= rc 0) (fx< (length (drv-smem d)) 64))
+                          (drv-with-smem
+                            d (append (drv-smem d)
+                                      (list (make-smemslot kern (cdr dev-r) smem))))
+                          d)))))))))
+
+  ;; Finds a cached shared-memory opt-in.
+  (def- smem-find ((xs (list SmemSlot)) (kern int) (dev i64)) -> (? i64)
+    (cond ((null xs) nil)
+          ((and (= (smemslot-kern (car xs)) kern) (fx= (smemslot-dev (car xs)) dev))
+           (smemslot-smem (car xs)))
+          (t (smem-find (cdr xs) kern dev))))
+
+  ;; Updates one shared-memory cache slot.
+  (def- smem-update ((xs (list SmemSlot)) (kern int) (dev i64) (smem i64))
+      -> (list SmemSlot)
+    (cond ((null xs) nil)
+          ((and (= (smemslot-kern (car xs)) kern) (fx= (smemslot-dev (car xs)) dev))
+           (cons (make-smemslot kern dev smem) (cdr xs)))
+          (t (cons (car xs) (smem-update (cdr xs) kern dev smem)))))
+
+  ;; Looks up a kernel by name and caches at most 48 names per library.
+  (def- (lookup-kern !e) ((ctx (HCtx !e)) (d Drv) (tok i64) (name str))
+      -> (pair (pair int i64) Drv) !e
+    (if (not (has (drv-libs d) tok))
+      (cons (cons 0 0) d)
+      (let ((slot (get (drv-libs d) tok)))
+        (cond
+          ((has (lib-fns slot) name)
+           (cons (cons (get (lib-fns slot) name) 0) d))
+          ((fx>= (length (map-keys (lib-fns slot))) 48)
+           (cons (cons 0 0) d))
+          (t
+           (let ((r (hctx-cu-library-get-kernel ctx
+                             (lib-handle slot) name)))
+             (if (and (fx= (car r) 0) (not (= (cdr r) 0)))
+               (cons (cons (cdr r) 0)
+                     (drv-with-libs
+                       d (put (drv-libs d) tok
+                              (make-lib (lib-handle slot)
+                                        (put (lib-fns slot) name (cdr r))
+                                        (lib-loading slot)))))
+               (cons (cons 0 (car r)) d))))))))
+
+  ;; Shared token, name, and symbol gate for launch and attribute calls.
+  (def- drv-tok-ok-p ((d Drv) (tok i64) (name str)) -> bool
+    (and (fx> tok 0) (fx< tok 8) (fx> (len name) 0)))
+
+  ;; cuKernelSetAttribute body, routing positive shared memory via the cache.
+  (def- (set-attr-body !e) ((ctx (HCtx !e)) (d0 Drv) (tok i64) (name str)
+                            (attr i64) (val i64) (stream int))
+      -> (pair i64 Drv) !e
+    (let* ((valid (drv-tok-ok-p d0 tok name))
+           (bound (if valid (ctx-bind ctx d0 stream t)
+                      (cons (make-guard 0 0 0 nil nil) d0)))
+           (g (car bound)) (d (cdr bound)))
+      (if (or (not (guard-ok g)) (not (sym-p d "cuLibraryGetKernel"))
+              (not (sym-p d "cuKernelSetAttribute"))
+              (not (sym-p d "cuCtxGetDevice")))
+        (progn (ctx-leave ctx d g) (cons (drv-err d (guard-err g)) d))
+        (let* ((found (lookup-kern ctx d tok name)) (d1 (cdr found))
+               (kern (car (car found))) (grc (cdr (car found))))
+          (if (= kern 0)
+            (progn (ctx-leave ctx d1 g)
+                   (drv-log ctx d1 "cuLibraryGetKernel"
+                            (if (fx= grc 0) -10 grc))
+                   (cons (drv-err d1 grc) d1))
+            (let ((dev-r (hctx-cu-ctx-device ctx)))
+              (if (not (fx= (car dev-r) 0))
+                (cons (cu-finish ctx d1 g (car dev-r) "cuKernelSetAttribute") d1)
+                (let ((r (if (and (fx= attr 8) (fx> val 0))
+                           (ensure-smem ctx d1 kern val)
+                           (cons (hctx-cu-kernel-set-attr ctx attr val
+                                          kern (cdr dev-r))
+                                 d1))))
+                  (cons (cu-finish ctx (cdr r) g (car r) "cuKernelSetAttribute")
+                        (cdr r))))))))))
+
+  ;; h100_cu_set_attr.
+  (def (h100-cu-set-attr !e) ((ctx (HCtx !e)) (d Drv) (tok i64) (name str)
+                              (attr i64) (val i64) (stream int))
+      -> (pair i64 Drv) !e
+    (drv-wrap-i64 ctx (lambda () (set-attr-body ctx d tok name attr val stream))))
+
+  ;; Kernel launch body. Shared memory above 48 KiB opts in first, and a dead
+  ;; context purges its arch and shared-memory cache entries.
+  (def- (launch-body !e) ((ctx (HCtx !e)) (d0 Drv) (tok i64) (spec Launch))
+      -> (pair i64 Drv) !e
+    (let* ((name (launch-name spec)) (stream (launch-stream spec))
+           (valid (and (drv-tok-ok-p d0 tok name)
+                       (not (null (launch-args spec)))))
+           (bound (if valid (ctx-bind ctx d0 stream t)
+                      (cons (make-guard 0 0 0 nil nil) d0)))
+           (g (car bound)) (d (cdr bound)))
+      (if (or (not (guard-ok g)) (not (sym-p d "cuLaunchKernel"))
+              (not (sym-p d "cuLibraryGetKernel")))
+        (progn (ctx-leave ctx d g) (cons (drv-err d (guard-err g)) d))
+        (let* ((found (lookup-kern ctx d tok name)) (d1 (cdr found))
+               (kern (car (car found))) (grc (cdr (car found))))
+          (if (= kern 0)
+            (progn (ctx-leave ctx d1 g)
+                   (drv-log ctx d1 "cuLibraryGetKernel"
+                            (if (fx= grc 0) -10 grc))
+                   (cons (drv-err d1 grc) d1))
+            (launch-after-smem ctx d1 g kern spec))))))
+
+  ;; Shared-memory opt-in and the launch itself.
+  (def- (launch-after-smem !e) ((ctx (HCtx !e)) (d Drv) (g Guard) (kern int)
+                                (spec Launch)) -> (pair i64 Drv) !e
+    (let ((sr (if (fx> (launch-smem spec) 49152)
+                (ensure-smem ctx d kern (launch-smem spec))
+                (cons 0 d))))
+      (if (not (fx= (car sr) 0))
+        (cons (cu-finish ctx (cdr sr) g (car sr) "cuKernelSetAttribute")
+              (cdr sr))
+        (let* ((d1 (cdr sr))
+               (rc (hctx-launch ctx (launch-with-fn spec kern)))
+               (d2 (if (fx= rc 709)
+                     (drv-with-smem
+                       (drv-with-arch d1 (arch-purge (drv-arch d1) (guard-cid g)))
+                       (smem-purge (drv-smem d1) kern))
+                     d1)))
+          (cons (cu-finish ctx d2 g rc "cuLaunchKernel") d2)))))
+
+  ;; Removes shared-memory slots for one kernel.
+  (def- smem-purge ((xs (list SmemSlot)) (kern int)) -> (list SmemSlot)
+    (cond ((null xs) nil)
+          ((= (smemslot-kern (car xs)) kern) (smem-purge (cdr xs) kern))
+          (t (cons (car xs) (smem-purge (cdr xs) kern)))))
+
+  ;; h100_cu_launch with native tagged kernel arguments.
+  (def (h100-cu-launch !e) ((ctx (HCtx !e)) (d Drv) (tok i64) (spec Launch))
+      -> (pair i64 Drv) !e
+    (drv-wrap-i64 ctx (lambda () (launch-body ctx d tok spec))))
+
+  ;; Convenience launch used by the Batch hosts.
+  (def (drv-launch-named !e) ((ctx (HCtx !e)) (d Drv) (tok i64) (name str)
+                              (gx i64) (gy i64) (gz i64) (bx i64) (by i64)
+                              (smem i64) (stream int) (args (list any)))
+      -> (pair i64 Drv) !e
+    (h100-cu-launch ctx d tok
+                    (launch-spec 0 name gx gy gz bx by 1 smem stream args)))
+
+  ;; Async allocation body, including rollback when leaving the context fails.
+  (def- (alloc-body !e) ((ctx (HCtx !e)) (d0 Drv) (bytes int) (stream int))
+      -> (pair int Drv) !e
+    (let* ((bound (ctx-bind ctx d0 stream nil)) (g (car bound)) (d (cdr bound)))
+      (if (or (not (guard-ok g)) (not (sym-p d "cuMemAllocAsync"))
+              (not (sym-p d "cuMemFreeAsync")))
+        (progn (ctx-leave ctx d g) (cons 0 d))
+        (let* ((r (hctx-cu-alloc-async ctx bytes stream))
+               (left (ctx-leave ctx d g)))
+          (cond
+            ((not (fx= (car r) 0))
+             (progn (drv-log ctx d "cuMemAllocAsync" (car r)) (cons 0 d)))
+            ((not (car left))
+             (progn (alloc-rollback ctx d g (cdr r) stream) (cons 0 d)))
+            (t (cons (cdr r)
+                     (if (= (cdr r) 0) d
+                         (drv-with-alloc-ctx d (guard-ctx g))))))))))
+
+  ;; Frees an allocation in its own context after a failed context pop.
+  (def- (alloc-rollback !e) ((ctx (HCtx !e)) (d Drv) (g Guard) (dptr int)
+                             (stream int)) -> i64 !e
+    (if (= dptr 0)
+      0
+      (let* ((cur-r (if (sym-p d "cuCtxGetCurrent")
+                      (hctx-cu-ctx-get ctx)
+                      (cons 999 0)))
+             (same (and (fx= (car cur-r) 0) (= (cdr cur-r) (guard-ctx g))))
+             (pushed (and (not same) (sym-p d "cuCtxPushCurrent")
+                          (fx= (hctx-cu-ctx-push ctx (guard-ctx g)) 0))))
+        (if (or same pushed)
+          (let ((fr (hctx-cu-free-async ctx dptr stream)))
+            (if (and pushed (sym-p d "cuCtxPopCurrent"))
+              (car (hctx-cu-ctx-pop ctx))
+              0)
+            (if (fx= fr 0) 0 (drv-log ctx d "cuMemFreeAsync(rollback)" fr)))
+          0))))
+
+  ;; h100_cu_alloc_async.
+  (def (h100-cu-alloc-async !e) ((ctx (HCtx !e)) (d Drv) (bytes int)
+                                 (stream int)) -> (pair int Drv) !e
+    (let* ((old (hctx-cancel-off ctx))
+           (r (alloc-body ctx d bytes stream)))
+      (hctx-cancel-on ctx old)
+      r))
+
+  ;; Async free body. The allocation context wins over the stream context.
+  (def- (free-body !e) ((ctx (HCtx !e)) (d0 Drv) (dptr int) (stream int))
+      -> (pair i64 Drv) !e
+    (let* ((sctx (drv-alloc-ctx d0)) (d (drv-with-alloc-ctx d0 0)))
+      (cond
+        ((= dptr 0) (cons 0 d))
+        ((not (sym-p d "cuMemFreeAsync")) (cons (drv-err d 0) d))
+        ((not (= sctx 0)) (free-in-saved-ctx ctx d dptr stream sctx))
+        (t
+         (let* ((bound (ctx-bind ctx d stream nil)) (g (car bound))
+                (d1 (cdr bound)))
+           (if (not (guard-ok g))
+             (progn (ctx-leave ctx d1 g) (cons (drv-err d1 (guard-err g)) d1))
+             (cons (cu-finish ctx d1 g
+                              (hctx-cu-free-async ctx dptr stream)
+                              "cuMemFreeAsync")
+                   d1)))))))
+
+  ;; Frees in the saved allocation context, pushing it when necessary.
+  (def- (free-in-saved-ctx !e) ((ctx (HCtx !e)) (d Drv) (dptr int) (stream int)
+                                (sctx int)) -> (pair i64 Drv) !e
+    (let* ((cur-r (if (sym-p d "cuCtxGetCurrent")
+                    (hctx-cu-ctx-get ctx)
+                    (cons 999 0)))
+           (same (and (fx= (car cur-r) 0) (= (cdr cur-r) sctx)))
+           (push-rc (if (and (not same) (sym-p d "cuCtxPushCurrent"))
+                      (hctx-cu-ctx-push ctx sctx)
+                      0)))
+      (if (and (not same)
+               (or (not (sym-p d "cuCtxPushCurrent")) (not (fx= push-rc 0))))
+        (progn (drv-log ctx d "cuCtxPushCurrent(free)" -10)
+               (cons (drv-err d 0) d))
+        (cons (cu-finish ctx d (make-guard sctx 0 0 (not same) t)
+                         (hctx-cu-free-async ctx dptr stream)
+                         "cuMemFreeAsync")
+              d))))
+
+  ;; h100_cu_free_async. The module token never affected the old shim. In a poisoned session it only forgets the
+  ;; allocation context: the driver may still use the memory, so it must not be asked to free it.
+  (def (h100-cu-free-async !e) ((ctx (HCtx !e)) (d Drv) (dptr int)
+                                (stream int) (tok int)) -> (pair i64 Drv) !e
+    (if (hctx-poisoned ctx)
+      (cons 0 (drv-with-alloc-ctx d 0))
+      (drv-wrap-i64 ctx (lambda () (free-body ctx d dptr stream)))))
+
+  ;; Async memset body. Zero bytes succeed without binding a context.
+  (def- (memset-body !e) ((ctx (HCtx !e)) (d0 Drv) (dptr int) (val i64)
+                          (nbytes int) (stream int)) -> (pair i64 Drv) !e
+    (if (= nbytes 0)
+      (cons 0 d0)
+      (let* ((bound (ctx-bind ctx d0 stream nil)) (g (car bound))
+             (d (cdr bound)))
+        (if (or (not (guard-ok g)) (not (sym-p d "cuMemsetD8Async")))
+          (progn (ctx-leave ctx d g) (cons (drv-err d (guard-err g)) d))
+          (cons (cu-finish ctx d g
+                           (hctx-cu-memset-d8 ctx dptr (fxand val 255)
+                                    nbytes stream)
+                           "cuMemsetD8Async")
+                d)))))
+
+  ;; h100_cu_memset_d8_async.
+  (def (h100-cu-memset-d8-async !e) ((ctx (HCtx !e)) (d Drv) (dptr int)
+                                     (val i64) (nbytes int) (stream int))
+      -> (pair i64 Drv) !e
+    (drv-wrap-i64 ctx (lambda () (memset-body ctx d dptr val nbytes stream))))
+
+  ;; Two-dimensional UINT8 tensor map with 128-byte swizzle. An encode
+  ;; failure returns -1 in every flavor, exactly as the shim did.
+  (def- (tma-2d-body !e) ((ctx (HCtx !e)) (d0 Drv) (base int) (rows int)
+                          (cols int) (brows i64) (bcols i64) (stream int))
+      -> (pair (pair i64 int) Drv) !e
+    (let* ((bound (if (= base 0) (cons (make-guard 0 0 0 nil nil) d0)
+                      (ctx-bind ctx d0 stream nil)))
+           (g (car bound)) (d (cdr bound)))
+      (if (or (not (guard-ok g)) (not (sym-p d "cuTensorMapEncodeTiled")))
+        (progn (ctx-leave ctx d g) (cons (cons (drv-err d (guard-err g)) 0) d))
+        (let ((r (hctx-tmap-encode ctx
+                          (make-tmap 0 2 base (list cols rows) (list cols)
+                                     (list bcols brows) (list 1 1) 0 3 2 0))))
+          (if (not (fx= (car r) 0))
+            (progn (ctx-leave ctx d g)
+                   (drv-log ctx d "cuTensorMapEncodeTiled" (car r))
+                   (cons (cons -1 0) d))
+            (cons (cons (cu-finish ctx d g 0 "") (cdr r)) d))))))
+
+  ;; h100_cu_tma_encode_2d_u8, returning the tensor-map handle too.
+  (def (h100-cu-tma-encode-2d-u8 !e) ((ctx (HCtx !e)) (d Drv) (base int)
+                                      (rows int) (cols int) (brows i64)
+                                      (bcols i64) (stream int))
+      -> (pair (pair i64 int) Drv) !e
+    (let* ((old (hctx-cancel-off ctx))
+           (r (tma-2d-body ctx d base rows cols brows bcols stream)))
+      (hctx-cancel-on ctx old)
+      r))
+
+  ;; One graph launch under its own context.
+  (def- (graph-one !e) ((ctx (HCtx !e)) (c int) (g int) (s int)) -> i64 !e
+    (let ((r (hctx-cu-ctx-set ctx c)))
+      (if (fx= r 0) (hctx-cu-graph-launch ctx g s) r)))
+
+  ;; Driver-only graph pair. The core runs the second launch concurrently
+  ;; when it can; a negative concurrent result means no thread was available,
+  ;; so this code takes the old sequential fallback and restores context zero.
+  (def- (graph-pair-body !e) ((ctx (HCtx !e)) (d0 Drv) (c0 int) (g0 int)
+                              (s0 int) (c1 int) (g1 int) (s1 int))
+      -> (pair i64 Drv) !e
+    (let ((d (drv-load-syms ctx d0)))
+      (if (or (not (sym-p d "cuCtxSetCurrent")) (not (sym-p d "cuGraphLaunch")))
+        (cons -1 d)
+        (let ((both (hctx-cu-graph-launch-concurrent ctx
+                             c0 g0 s0 c1 g1 s1)))
+          (if (fx>= both 0)
+            (cons both d)
+            (let* ((r0 (graph-one ctx c0 g0 s0))
+                   (r1 (graph-one ctx c1 g1 s1))
+                   (restore (hctx-cu-ctx-set ctx c0))
+                   (r1b (if (fx= r1 0) restore r1)))
+              (cons (if (fx= r0 0) r1b r0) d)))))))
+
+  ;; h100_cu_graph_launch_pair.
+  (def (h100-cu-graph-launch-pair !e) ((ctx (HCtx !e)) (d Drv) (c0 int)
+                                       (g0 int) (s0 int) (c1 int) (g1 int)
+                                       (s1 int)) -> (pair i64 Drv) !e
+    (drv-wrap-i64 ctx
+                  (lambda () (graph-pair-body ctx d c0 g0 s0 c1 g1 s1))))
+
+  ;; Unloads each library, or defers its handle while a capture blocks the driver. Gives the first failure, and goes on
+  ;; after one so that a bad library cannot keep the others loaded.
+  (def- (close-libs !e) ((ctx (HCtx !e)) (d Drv) (ids (list i64)) (cap bool) (first-rc i64)) -> i64 !e
+    (if (null ids)
+      first-rc
+      (let* ((lib (lib-handle (get (drv-libs d) (car ids))))
+             (rc (cond
+                   (cap (progn (hctx-defer-handle ctx lib) 0))
+                   ((sym-p d "cuLibraryUnload") (hctx-cu-library-unload ctx lib))
+                   (t -10))))
+        (if (fx= rc 0) 0 (drv-log ctx d "cuLibraryUnload" rc))
+        (close-libs ctx d (cdr ids) cap (if (fx= first-rc 0) rc first-rc)))))
+
+  ;; Releases the primary context when this library retained it. A capture that could not end still has live objects in
+  ;; that context, so then it stays retained.
+  (def- (close-ctx !e) ((ctx (HCtx !e)) (d Drv) (cap bool)) -> i64 !e
+    (if (or cap (= (drv-prim-ctx d) 0))
+      0
+      (let ((rc (if (sym-p d "cuDevicePrimaryCtxRelease") (hctx-cu-primary-release ctx 0) -10)))
+        (if (fx= rc 0) 0 (drv-log ctx d "cuDevicePrimaryCtxRelease" rc))
+        rc)))
+
+  ;; Closes the driver state of one flavor when its session ends: unloads every library, releases the retained primary
+  ;; context and closes libcuda, in that order. A CUlibrary belongs to no context, so none has to be current. The core
+  ;; synchronizes its streams first. A poisoned session only forgets its records. The result is a fresh state.
+  (def (h100-cu-close !e) ((ctx (HCtx !e)) (d Drv)) -> (pair i64 Drv) !e
+    (let ((fresh (drv-new (drv-flavor d))))
+      (if (or (hctx-poisoned ctx) (= (drv-lib d) 0))
+        (cons 0 fresh)
+        (let* ((old (hctx-cancel-off ctx))
+               (cap (or (hctx-capturing ctx) (hctx-capture-stuck ctx)))
+               (rl (close-libs ctx d (map-keys (drv-libs d)) cap 0))
+               (rc (close-ctx ctx d cap)))
+          (if cap (hctx-defer-handle ctx (drv-lib d)) (hctx-dlclose ctx (drv-lib d)))
+          (hctx-cancel-on ctx old)
+          (cons (cond
+                  ((not (fx= rl 0)) (drv-err d rl))
+                  ((not (fx= rc 0)) (drv-err d rc))
+                  (t 0))
+                fresh)))))
+
+  ;; Registry mutex handle supplied by the core.
+  (def (h100-cu-reg-mu !e) ((ctx (HCtx !e))) -> int !e
+    (hctx-host-sync ctx "reg_mu"))
+
+  ;; Registry condition-variable handle supplied by the core.
+  (def (h100-cu-reg-cv !e) ((ctx (HCtx !e))) -> int !e
+    (hctx-host-sync ctx "reg_cv"))
+
+  ;; Registry buffer handle supplied by the core.
+  (def (h100-cu-reg-buf !e) ((ctx (HCtx !e))) -> int !e
+    (hctx-host-sync ctx "reg_buf"))
+
+  ;; Disables deferred cancellation and returns the old state.
+  (def (h100-cu-cancel-off !e) ((ctx (HCtx !e))) -> i64 !e
+    (hctx-cancel-off ctx))
+
+  ;; Restores deferred cancellation.
+  (def (h100-cu-cancel-on !e) ((ctx (HCtx !e)) (old i64)) -> i64 !e
+    (hctx-cancel-on ctx old)))

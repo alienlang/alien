@@ -1,0 +1,878 @@
+;;; tests/ml/rt_aln/hopper_wgmma_tma_test.aln -- Mock-Hopper parity suite for
+;;; the Pure-Alien SM90a WGMMA, TMA, microkernel, driver, and Batch hosts.
+;;;
+;;; The mock records every module load, shared-memory opt-in, tensor map,
+;;; and launch in an FFI buffer. Tests then check exact kernel names, all
+;;; grid and block sizes, every argument in order, descriptor fields, replies,
+;;; and error codes without a GPU. The mock refuses handle 0 and operations it
+;;; does not know. Run with:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper \
+;;;     tests/ml/rt_aln/hopper_wgmma_tma_test.aln
+
+(import hopper_wgmma_ctx :as c)
+(import hopper_wgmma_tma :as w)
+
+;; Mock buffer slot read. Slots are eight bytes apart.
+(def- slot ((buf int) (i i64)) -> i64 !ffi (ffi-read-i64 buf (fx* i 8)))
+
+;; Mock buffer slot write.
+(def- put-slot! ((buf int) (i i64) (v i64)) -> i64 !ffi
+  (ffi-write-i64 buf (fx* i 8) v)
+  v)
+
+;; Increments one mock counter and returns its new value.
+(def- bump! ((buf int) (i i64)) -> i64 !ffi
+  (put-slot! buf i (fx+ (slot buf i) 1)))
+
+;; Small string hash so the mock can record names in integer slots.
+(def- hash-loop ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (hash-loop s (fx+ i 1) (fxmod (fx+ (fx* acc 31) (byte s i)) 1000003))))
+
+;; Hash of one mock-recorded name.
+(def- name-hash ((s str)) -> i64 (hash-loop s 0 7))
+
+;; Mock configuration and counter slots.
+;;   0..2 cc major/minor/SMs, 3 driver version, 4 launch rc, 5 tmap fail at,
+;;   6 module fail at, 7 missing kernel hash, 8 missing symbol hash,
+;;   9 stream context, 10 graph concurrent rc, 11 library fail,
+;;   12 attribute rc, 13 allocation result, 14 current context
+;;   20 launches, 21 tensor maps, 22 module loads, 23 library loads,
+;;   24 function attrs, 25 kernel attrs, 26 unloads, 27 defers, 28 dlclose,
+;;   29 allocations, 30 frees, 31 memsets, 32 logs, 33 cancel offs,
+;;   34 pushes, 35 pops, 36 graph launches, 37 maximum opt-in
+(def- mock-buf () -> int !ffi
+  (let ((buf (ffi-alloc-buf 262144)))
+    (put-slot! buf 0 9)
+    (put-slot! buf 1 0)
+    (put-slot! buf 2 132)
+    (put-slot! buf 3 12080)
+    (put-slot! buf 9 111)
+    (put-slot! buf 13 600000)
+    (put-slot! buf 14 111)
+    buf))
+
+;; Records a launch at slot 1000 + 64*n, with tagged arguments after field 20.
+(def- record-launch! ((buf int) (spec c/Launch)) -> i64 !ffi
+  (let* ((n (slot buf 20)) (base (fx+ 1000 (fx* n 64)))
+         (g (c/launch-grid spec)) (b (c/launch-block spec))
+         (cl (c/launch-cluster spec)))
+    (put-slot! buf (fx+ base 0) (name-hash (c/launch-name spec)))
+    (put-slot! buf (fx+ base 1) (c/int-to-i64 (c/launch-fn spec)))
+    (put-slot! buf (fx+ base 2) (nth 0 g))
+    (put-slot! buf (fx+ base 3) (nth 1 g))
+    (put-slot! buf (fx+ base 4) (nth 2 g))
+    (put-slot! buf (fx+ base 5) (nth 0 b))
+    (put-slot! buf (fx+ base 6) (nth 1 b))
+    (put-slot! buf (fx+ base 7) (nth 2 b))
+    (put-slot! buf (fx+ base 8) (nth 0 cl))
+    (put-slot! buf (fx+ base 9) (nth 1 cl))
+    (put-slot! buf (fx+ base 10) (nth 2 cl))
+    (put-slot! buf (fx+ base 11) (c/launch-smem spec))
+    (put-slot! buf (fx+ base 12) (c/int-to-i64 (c/launch-stream spec)))
+    (put-slot! buf (fx+ base 13) (length (c/launch-args spec)))
+    (record-args! buf (fx+ base 20) (c/launch-args spec))
+    (bump! buf 20)
+    (nonzero (c/launch-fn spec) "launch")
+    (slot buf 4)))
+
+;; Gives a handle back, or raises for 0, which no driver object has.
+(def- nonzero ((h int) (what str)) -> int
+  (if (= h 0) (error (cat "mock: " what " of handle 0")) h))
+
+;; Records tagged kernel arguments as tag-code and value pairs.
+(def- record-args! ((buf int) (base i64) (args (list any))) -> i64 !ffi
+  (if (null args)
+    0
+    (let* ((one (car args)) (tag (car one)) (v (nth 1 one)))
+      (put-slot! buf base
+                 (cond ((eq tag 'ptr) 1) ((eq tag 'tmap) 2)
+                       ((eq tag 'i32) 3) ((eq tag 'i64) 4)
+                       ((eq tag 'u64) 5) ((eq tag 'f32) 6) (t 9)))
+      (put-slot! buf (fx+ base 1)
+                 (if (eq tag 'f32) (f64->f32-bits v) (c/int-to-i64 v)))
+      (record-args! buf (fx+ base 2) (cdr args)))))
+
+;; Records a tensor map at slot 8000 + 32*n.
+(def- record-tmap! ((buf int) (tm c/Tmap)) -> (pair i64 int) !ffi
+  (let* ((n (fx+ (slot buf 21) 1)) (base (fx+ 8000 (fx* (fx- n 1) 32))))
+    (put-slot! buf 21 n)
+    (if (fx= (slot buf 5) n)
+      (cons 1 0)
+      (progn
+        (put-slot! buf base (c/tmap-data-type tm))
+        (put-slot! buf (fx+ base 1) (c/tmap-rank tm))
+        (put-slot! buf (fx+ base 2) (c/int-to-i64 (c/tmap-address tm)))
+        (record-ints! buf (fx+ base 3) (c/tmap-global-dim tm))
+        (record-ints! buf (fx+ base 7) (c/tmap-global-strides tm))
+        (record-i64s! buf (fx+ base 10) (c/tmap-box-dim tm))
+        (record-i64s! buf (fx+ base 14) (c/tmap-element-strides tm))
+        (put-slot! buf (fx+ base 18) (c/tmap-interleave tm))
+        (put-slot! buf (fx+ base 19) (c/tmap-swizzle tm))
+        (put-slot! buf (fx+ base 20) (c/tmap-l2-promotion tm))
+        (put-slot! buf (fx+ base 21) (c/tmap-oob-fill tm))
+        (cons 0 (+ 8000 n))))))
+
+;; Records exact integers that fit the mock's test ranges.
+(def- record-ints! ((buf int) (base i64) (xs (list int))) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (put-slot! buf base (c/int-to-i64 (car xs)))
+           (record-ints! buf (fx+ base 1) (cdr xs)))))
+
+;; Records i64 fields.
+(def- record-i64s! ((buf int) (base i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (put-slot! buf base (car xs))
+           (record-i64s! buf (fx+ base 1) (cdr xs)))))
+
+;; Session facts of the mock: a loaded driver with every entry point present.
+(def- mock-snap () -> c/HSnap
+  (c/make-hsnap t nil nil nil nil t t 0 77 (make-map) 0 t t t t t t))
+
+;; Loads a mock CUDA module, or fails at the configured one.
+(def- mock-module-load ((buf int) (ptx str)) -> (pair i64 int) !ffi
+  (let ((n (bump! buf 22)))
+    (put-slot! buf (fx+ 100 n) (name-hash ptx))
+    (if (fx= (slot buf 6) n) (cons 702 0) (cons 0 (+ 5000 n)))))
+
+;; Loads a mock CUlibrary, or fails with a driver log.
+(def- mock-library-load ((buf int) (ptx str)) -> c/LibLoad !ffi
+  (let ((n (bump! buf 23)))
+    (put-slot! buf (fx+ 200 n) (name-hash ptx))
+    (if (fx= (slot buf 11) 1)
+      (c/make-libload 218 0 "mock ptxas error")
+      (c/make-libload 0 (+ 4000 n) ""))))
+
+;; Resolves a mock kernel above a base handle, or fails for the missing name.
+(def- mock-kernel ((buf int) (name str) (base i64)) -> (pair i64 int) !ffi
+  (if (fx= (slot buf 7) (name-hash name))
+    (cons 500 0)
+    (cons 0 (+ base (name-hash name)))))
+
+;; Counts one attribute call and tracks the largest opt-in.
+(def- mock-attr ((buf int) (counter i64) (val i64)) -> i64 !ffi
+  (bump! buf counter)
+  (if (fx> val (slot buf 37)) (put-slot! buf 37 val) 0)
+  (slot buf 12))
+
+;; Counts a call and gives a fixed result.
+(def- counted ((buf int) (counter i64) (v any)) -> any !ffi
+  (bump! buf counter)
+  v)
+
+;; Session operations of the module path.
+(def- mock-op ((buf int) (snap c/HSnap) (op sym) (a (list any))) -> any !ffi
+  (case op
+    (snapshot snap)
+    (dlopen 9000)
+    (dlclose (nonzero (nth 0 a) "dlclose") (bump! buf 28))
+    (dlsym (nonzero (nth 0 a) "dlsym") (if (fx= (slot buf 8) (name-hash (nth 1 a))) 0 7000))
+    (defer-handle (nonzero (nth 0 a) "deferral") (bump! buf 27))
+    (device-attr (cons 0 (cond ((fx= (nth 1 a) 75) (slot buf 0))
+                               ((fx= (nth 1 a) 76) (slot buf 1))
+                               (t (slot buf 2)))))
+    (module-load (mock-module-load buf (nth 0 a)))
+    (module-get-fn (nonzero (nth 0 a) "function lookup") (mock-kernel buf (nth 1 a) 100000))
+    (module-unload (nonzero (nth 0 a) "module unload") (bump! buf 26))
+    (func-set-attr (nonzero (nth 0 a) "attribute") (mock-attr buf 24 (nth 2 a)))
+    (tmap-encode (record-tmap! buf (nth 0 a)))
+    (launch (record-launch! buf (nth 0 a)))
+    (ptx-source (cat "PTX:" (nth 0 a)))
+    (log-error (bump! buf 32))
+    (cancel-off (counted buf 33 5))
+    (cancel-on 0)
+    (host-sync (+ 3000 (name-hash (nth 0 a))))
+    (t (mock-cu-op buf op a))))
+
+;; Session operations of the driver shim path.
+(def- mock-cu-op ((buf int) (op sym) (a (list any))) -> any !ffi
+  (case op
+    (cu-init 0)
+    (cu-driver-version (cons 0 (slot buf 3)))
+    (cu-ctx-get (cons 0 (slot buf 14)))
+    (cu-ctx-push (nonzero (nth 0 a) "context push") (counted buf 34 0))
+    (cu-ctx-pop (counted buf 35 (cons 0 111)))
+    (cu-ctx-set 0)
+    (cu-ctx-id (cons 0 42))
+    (cu-ctx-device (cons 0 0))
+    (cu-stream-ctx (cons 0 (slot buf 9)))
+    (cu-primary-retain (cons 0 111))
+    (cu-library-load (mock-library-load buf (nth 0 a)))
+    (cu-library-get-kernel (nonzero (nth 0 a) "kernel lookup") (mock-kernel buf (nth 1 a) 200000))
+    (cu-kernel-set-attr (nonzero (nth 2 a) "kernel attribute") (mock-attr buf 25 (nth 1 a)))
+    (cu-alloc-async (counted buf 29 (cons 0 (slot buf 13))))
+    (cu-free-async (nonzero (nth 0 a) "free") (counted buf 30 0))
+    (cu-memset-d8 (nonzero (nth 0 a) "memset") (counted buf 31 0))
+    (cu-graph-launch (nonzero (nth 0 a) "graph launch") (counted buf 36 0))
+    (cu-graph-launch-concurrent (slot buf 10))
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; One mock session: a recording buffer and its session facts. It stays plain
+;; data, so each dispatch passes its operation function down directly.
+(struct Mock (rec int) (facts c/HSnap))
+
+;; Builds a complete mock Hopper session around one recording buffer.
+(def- mock-ctx ((buf int)) -> Mock (make-mock buf (mock-snap)))
+
+;; Finds the latest launch with one kernel name, or -1.
+(def- launch-find ((buf int) (name str) (i i64)) -> i64 !ffi
+  (cond ((fx< i 0) -1)
+        ((fx= (slot buf (fx+ 1000 (fx* i 64))) (name-hash name)) i)
+        (t (launch-find buf name (fx- i 1)))))
+
+;; Latest launch index for a kernel name.
+(def- launch-of ((buf int) (name str)) -> i64 !ffi
+  (launch-find buf name (fx- (slot buf 20) 1)))
+
+;; One recorded argument as text: @ and the handle of a tensor map, Pn for the
+;; n-th pointer of 16 MiB, a float by value, and an integer with its width.
+(def- arg-text ((tag i64) (v i64)) -> str
+  (cond
+    ((and (fx= tag 1) (fx< v 16777216)) (str v))
+    ((fx= tag 1) (cat "P" (str (fx/ v 16777216)) (if (fx= (fxmod v 16777216) 0) "" (cat "+" (str (fxmod v 16777216))))))
+    ((fx= tag 2) (cat "@" (str v)))
+    ((fx= tag 3) (str v))
+    ((fx= tag 4) (cat (str v) "L"))
+    ((fx= tag 5) (cat (str v) "UL"))
+    ((fx= tag 6) (str (f32-bits->f64 v)))
+    (t "?")))
+
+;; Recorded arguments from a slot on, each after a space.
+(def- args-text ((buf int) (base i64) (n i64)) -> str !ffi
+  (if (fx<= n 0)
+    ""
+    (cat " " (arg-text (slot buf base) (slot buf (fx+ base 1))) (args-text buf (fx+ base 2) (fx- n 1)))))
+
+;; Three recorded sizes with commas.
+(def- size-text ((buf int) (base i64)) -> str !ffi
+  (cat (str (slot buf base)) "," (str (slot buf (fx+ base 1))) "," (str (slot buf (fx+ base 2)))))
+
+;; The latest launch of a kernel as text: grid, block, cluster unless it is one
+;; block, shared memory, and every argument in order.
+(def- launch-record ((buf int) (name str)) -> str !ffi
+  (let ((i (launch-of buf name)))
+    (if (fx< i 0)
+      "not launched"
+      (let* ((base (fx+ 1000 (fx* i 64))) (cluster (size-text buf (fx+ base 8))))
+        (cat (size-text buf (fx+ base 2)) " " (size-text buf (fx+ base 5))
+             (if (equal cluster "1,1,1") "" (cat " cluster " cluster))
+             " " (str (slot buf (fx+ base 11))) ":" (args-text buf (fx+ base 20) (slot buf (fx+ base 13))))))))
+
+;; Compares the latest launch of a kernel with its record, and raises with both
+;; when they differ.
+(def- launch-is ((buf int) (name str) (want str)) -> bool !ffi
+  (let ((got (launch-record buf name)))
+    (if (equal got want) t (error (cat "CHECK FAILED: " name ": want " want " got " got)))))
+
+;; Dispatches one verb on a mock session, or gives nil for a foreign verb.
+(def- dispatch ((ctx Mock) (st c/HState) (verb str) (args (list str)))
+    -> (? (pair (pair sym any) c/HState)) !ffi
+  (w/hopper-wgmma-try-dispatch
+    (lambda ((op sym) (a (list any))) -> any
+      (mock-op (mock-rec ctx) (mock-facts ctx) op a))
+    st verb args))
+
+;; Dispatches one verb and fails the test shape when the subsystem misses it.
+(def- call ((ctx Mock) (st c/HState) (verb str) (args (list str)))
+    -> (pair (pair sym any) c/HState) !ffi
+  (let ((r (dispatch ctx st verb args)))
+    (if (null r)
+      (cons (cons 'err (c/make-rterr "MISSING" verb)) st)
+      r)))
+
+;; Success payload of a dispatch result, or a marker for an error.
+(def- payload ((r (pair (pair sym any) c/HState))) -> str
+  (if (eq (car (car r)) 'ok) (cdr (car r)) "ERR"))
+
+;; Error code of a dispatch result.
+(def- err-code ((r (pair (pair sym any) c/HState))) -> str
+  (if (eq (car (car r)) 'err) (c/rterr-code (cdr (car r))) "-"))
+
+;; Error message of a dispatch result.
+(def- err-msg ((r (pair (pair sym any) c/HState))) -> str
+  (if (eq (car (car r)) 'err) (c/rterr-msg (cdr (car r))) "-"))
+
+;; Distinct 16 MiB-spaced aligned device pointer as a token.
+(def- p ((n i64)) -> str (str (* n 16777216)))
+
+;; Integer token.
+(def- s ((n i64)) -> str (str n))
+
+;; Checks a list of booleans.
+(def- all-p ((xs (list bool))) -> bool
+  (cond ((null xs) t) ((car xs) (all-p (cdr xs))) (t nil)))
+
+;; Initializes WGMMA in a fresh mock and returns context pieces by closure
+;; convention: callers keep buf and ctx, this returns the state.
+(def- initialized ((ctx Mock)) -> c/HState !ffi
+  (cdr (call ctx (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil)))
+
+;; Initialization, architecture gating, and exact init failures.
+(def- test-init () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf))
+         (r (call ctx (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil))
+         (ws (c/hstate-sm90 (cdr r)))
+         (sizing (list
+                   (payload (call ctx (cdr r) "rt_sm90_dim_idx" (list "192")))
+                   (payload (call ctx (cdr r) "rt_sm90_attn_smem"
+                                  (list "0" "128")))
+                   (payload (call ctx (cdr r) "rt_sm90_ggemm_smem" nil))
+                   (payload (call ctx (cdr r) "rt_fb_attn_smem"
+                                  (list "0" "128")))))
+         (buf80 (mock-buf)) (ctx80 (mock-ctx buf80))
+         (_80 (progn (put-slot! buf80 0 8) (put-slot! buf80 1 0) 0))
+         (r80 (call ctx80 (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil))
+         (buf89 (mock-buf)) (ctx89 (mock-ctx buf89))
+         (_89 (progn (put-slot! buf89 0 8) (put-slot! buf89 1 9) 0))
+         (r89 (call ctx89 (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil))
+         (bufd (mock-buf))
+         (ctxd (make-mock bufd (c/hsnap-with-env (mock-snap)
+                                 (map "ALIEN_ML_ENABLE_SM90A_WGMMA" "0"))))
+         (rd (call ctxd (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil)))
+    (all-p
+      (list (equal (payload r) "1")
+            (c/sm90-has-sm90a ws) (c/sm90-has-sm89 ws)
+            (fx= (c/sm90-num-sms ws) 132)
+            (fx= (slot buf 22) 3)
+            (fx= (slot buf 37) 230400)
+            (fx>= (slot buf 24) 19)
+            (fx= (length (map-keys (c/sm90-fns ws))) 34)
+            (has (c/sm90-fns ws) "alien_sm90a_jag_attn_fwd_bf16_bf16_d128")
+            (has (c/sm90-fns ws) "alien_fb_grouped_gemm_e4m3_f32_sm_89")
+            (c/hsoc-ready (c/sm90-hsoc ws))
+            (equal sizing (list "2" "230400" "148480" "27648"))
+            (equal (payload r80) "1")
+            (not (c/sm90-has-sm90a (c/hstate-sm90 (cdr r80))))
+            (not (c/sm90-has-sm89 (c/hstate-sm90 (cdr r80))))
+            (has (c/sm90-fns (c/hstate-sm90 (cdr r80)))
+                 "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_80")
+            (fx= (slot buf80 22) 1)
+            (c/sm90-has-sm89 (c/hstate-sm90 (cdr r89)))
+            (not (c/sm90-has-sm90a (c/hstate-sm90 (cdr r89))))
+            (not (c/sm90-has-sm90a (c/hstate-sm90 (cdr rd))))
+            (test-init-errors)))))
+
+;; Exact initializer error text and freed state on each failure.
+(def- test-init-errors () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (c/hopper-state-new))
+         (no-drv (call (make-mock buf (c/hsnap-with-loaded (mock-snap) nil)) st
+                       "rt_cuda_sm90a_wgmma_init" nil))
+         (cap (call (make-mock buf (c/hsnap-with-capturing (mock-snap) t)) st
+                    "rt_cuda_sm90a_wgmma_init" nil))
+         (no-ptx (call (make-mock buf (c/hsnap-with-generated-ptx (mock-snap) nil)) st
+                       "rt_cuda_sm90a_wgmma_init" nil))
+         (buf1 (mock-buf)) (ctx1 (mock-ctx buf1))
+         (_1 (put-slot! buf1 6 1))
+         (fb-fail (call ctx1 st "rt_cuda_sm90a_wgmma_init" nil))
+         (buf2 (mock-buf)) (ctx2 (mock-ctx buf2))
+         (_2 (put-slot! buf2 7
+                        (name-hash "alien_sm90a_grouped_gemm_bf16_bf16")))
+         (missing (call ctx2 st "rt_cuda_sm90a_wgmma_init" nil))
+         (buf3 (mock-buf)) (ctx3 (mock-ctx buf3))
+         (_3 (put-slot! buf3 6 2))
+         (soft (call ctx3 st "rt_cuda_sm90a_wgmma_init" nil)))
+    (all-p
+      (list (equal (err-msg no-drv) "sm90a_wgmma: CUDA driver not initialized")
+            (equal (err-msg cap) "sm90a_wgmma: call init before CGRAPH_BEGIN")
+            (equal (err-msg no-ptx)
+                   "sm90a_wgmma: built without generated PTX overlay")
+            (equal (err-msg fb-fail)
+                   "sm90a_wgmma: fallback module load failed (702)")
+            (equal (err-msg missing) "sm90a_wgmma: missing kernel symbol")
+            (not (c/sm90-initialized (c/hstate-sm90 (cdr missing))))
+            (equal (payload soft) "1")
+            (not (c/sm90-has-sm90a (c/hstate-sm90 (cdr soft))))))))
+
+;; Jagged attention TMA geometry, fallback, FP8, and refusal codes.
+(def- test-jagged () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx))
+         (args (list "0" "0" "128" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6)
+                     (p 7) "3" "200" "500" "150" "12" "4" "0.125" "2.0" "1"))
+         (r (call ctx st "rt_cuda_sm90a_jagged_attn_fwd" args))
+         (bad-q (call ctx (cdr r) "rt_cuda_sm90a_jagged_attn_fwd"
+                      (list "0" "0" "128" (str (+ 16777216 2)) (p 2) (p 3)
+                            (p 4) (p 5) (p 6) (p 7) "3" "200" "500" "150"
+                            "12" "4" "0.125" "2.0" "0")))
+         (fp8 (call ctx (cdr bad-q) "rt_cuda_sm90a_jagged_attn_fwd"
+                    (list "1" "0" "64" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6)
+                          "0" "3" "192" "320" "64" "8" "4" "0.5" "2.0" "2")))
+         (zero (call ctx (cdr fp8) "rt_cuda_sm90a_jagged_attn_fwd"
+                     (list "0" "0" "128" (p 1) (p 2) (p 3) (p 4) (p 5)
+                           (p 6) "0" "0" "0" "0" "0" "8" "2" "1.0" "1.0"
+                           "0")))
+         (launches (slot buf 20))
+         (mode (call ctx (cdr zero) "rt_cuda_sm90a_jagged_attn_fwd"
+                     (list "0" "0" "128" (p 1) (p 2) (p 3) (p 4) (p 5)
+                           (p 6) "0" "1" "64" "64" "64" "8" "2" "1.0"
+                           "1.0" "4")))
+         (nan (call ctx (cdr zero) "rt_cuda_sm90a_jagged_attn_fwd"
+                    (list "0" "0" "128" (p 1) (p 2) (p 3) (p 4) (p 5)
+                          (p 6) "0" "1" "64" "64" "64" "8" "2" "nan"
+                          "1.0" "0")))
+         (uninit (call ctx (c/hopper-state-new)
+                       "rt_cuda_sm90a_jagged_attn_fwd" args)))
+    (all-p
+      (list (equal (payload r) "0")
+            (launch-is buf "alien_sm90a_jag_attn_fwd_bf16_bf16_d128"
+                       "6,12,1 384,1,1 230400: @8001 @8002 @8003 P4 P5 P6 P7 3L 200L 500L 12L 4L 0.125 2.0 1")
+            (fx= (slot buf 8000) 9) (fx= (slot buf 8001) 3)
+            (fx= (slot buf 8003) 128) (fx= (slot buf 8004) 12)
+            (fx= (slot buf 8005) 200) (fx= (slot buf 8007) 256)
+            (fx= (slot buf 8008) 3072) (fx= (slot buf 8010) 64)
+            (fx= (slot buf 8012) 64) (fx= (slot buf 8019) 3)
+            (fx= (slot buf 8044) 128)
+            (equal (payload bad-q) "0")
+            (launch-is buf "alien_fb_jag_attn_fwd_bf16_bf16_d128_sm_89"
+                       "36,3,1 128,1,1 27648: P1+2 P2 P3 P4 P5 P6 P7 3L 200L 500L 12L 4L 0.125 2.0 0")
+            (equal (payload fp8) "0")
+            (launch-is buf "alien_sm90a_jag_attn_fwd_e4m3_bf16_d64"
+                       "24,1,1 128,1,1 21504: @8004 @8005 @8006 P4 P5 P6 0 3L 192L 320L 8L 4L 0.5 2.0 2")
+            (equal (payload zero) "0") (fx= launches 3)
+            (equal (payload mode) "1") (equal (payload nan) "1")
+            (equal (payload uninit) "1")))))
+
+;; Dense BF16 and FP8 attention across 4D, legacy, D=64, and refusal.
+(def- test-dense () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx))
+         (fa3 (call ctx st "rt_cuda_sm90a_dense_bshd_attn_fwd"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "3" "256" "384" "12" "4" "0.125" "0")))
+         (fa3-ok (launch-is buf "alien_hopper_fa3_bf16_s2q2"
+                            "72,1,1 384,1,1 230400: @8001 @8002 @8003 @8004 P4 P5 P6 3 256 384 12 4 0.125 0 1"))
+         (causal (call ctx (cdr fa3) "rt_cuda_sm90a_dense_bshd_attn_fwd"
+                       (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "3" "256"
+                             "256" "12" "4" "0.125" "1")))
+         (legacy (call ctx (cdr causal) "rt_cuda_sm90a_dense_bshd_attn_fwd"
+                       (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "3" "768" "8192" "12" "4" "0.125" "0")))
+         (d64 (call ctx (cdr legacy) "rt_cuda_sm90a_dense_bshd_attn_fwd"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "3" "128" "192" "12" "4" "0.125" "3")))
+         (fp8 (call ctx (cdr d64) "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "3" "256" "384" "12" "4" "0.125" "2.0" "0")))
+         (legacy-ok (launch-is buf "alien_sm90a_jag_attn_fwd_bf16_bf16_d128"
+                       "132,1,1 384,1,1 230400: @8009 @8010 @8011 0 P6 P4 P5 3L 2304L 24576L 12L 4L 0.125 1.0 0"))
+         (small (call ctx (cdr fp8) "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd"
+                      (list (p 1) (p 2) (p 3) (p 4) (p 5) "1" "64" "256"
+                            "8" "2" "0.125" "1.0" "0")))
+         (neg (call ctx (cdr fp8) "rt_cuda_sm90a_dense_bshd_attn_fwd"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "0" "2" "256"
+                          "256" "8" "2" "-0.125" "0"))))
+    (all-p
+      (list (equal (payload fa3) "0") fa3-ok (equal (payload causal) "0")
+            (launch-is buf "alien_hopper_fa3_bf16_s2q2"
+                       "72,1,1 384,1,1 230400: @8005 @8006 @8007 @8008 P4 P5 P6 3 256 256 12 4 0.125 1 1")
+            (fx= (slot buf 8001) 4) (fx= (slot buf 8012) 64)
+            (equal (payload legacy) "0")
+            legacy-ok
+            (fx= (c/counter-get (c/hstate-sm90 (cdr legacy))
+                                "legacy_fa3_bf16_launches") 1)
+            (equal (payload d64) "0")
+            (launch-is buf "alien_sm90a_jag_attn_fwd_bf16_bf16_d64"
+                       "36,2,1 128,1,1 33792: @8012 @8013 @8014 0 P6 P4 P5 3L 384L 576L 12L 4L 0.125 1.0 1")
+            (equal (payload fp8) "0")
+            (launch-is buf "alien_hopper_fa3_fp8_bc128"
+                       "72,1,1 384,1,1 230400: @8015 @8016 @8017 @8018 P4 P5 3 256 384 12 4 0.125 2.0 0 1")
+            (equal (payload small) "-1")
+            (fx= (slot buf 20) 6)))))
+
+;; Grouped GEMM and dense FP8 GEMM across every dispatch tier.
+(def- test-gemm () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx))
+         (args (list "0" "0" "0" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "5" "384" "256" "512" "1.5" "0.5" "2"))
+         (hsoc (call ctx st "rt_cuda_sm90a_grouped_gemm" args))
+         (fp8 (call ctx (cdr hsoc) "rt_cuda_sm90a_grouped_gemm"
+                    (list "1" "0" "1" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "5" "384" "256" "512" "0.5" "2.0" "3")))
+         (ctx-leg (make-mock buf (c/hsnap-with-env (mock-snap)
+                                   (map "ALIEN_ML_DISABLE_HSOC_GG" "1"))))
+         (legacy (call ctx-leg (cdr fp8) "rt_cuda_sm90a_grouped_gemm" args))
+         (fb (call ctx (cdr legacy) "rt_cuda_sm90a_grouped_gemm"
+                   (list "0" "2" "0" (str (+ 16777216 2)) (p 2) (p 3) "0"
+                         "0" (p 6) "5" "384" "256" "512" "1.5" "0.5" "1")))
+         (zero (call ctx (cdr fb) "rt_cuda_sm90a_grouped_gemm"
+                     (list "0" "0" "0" (p 1) (p 2) (p 3) "0" "0" (p 6)
+                           "0" "0" "256" "512" "1.0" "1.0" "0")))
+         (bad (call ctx (cdr zero) "rt_cuda_sm90a_grouped_gemm"
+                    (list "0" "1" "0" (p 1) (p 2) (p 3) "0" "0" (p 6)
+                          "1" "64" "64" "64" "1.0" "1.0" "0")))
+         (dense (call ctx (cdr zero) "rt_cuda_sm90a_dense_fp8_gemm"
+                      (list (p 1) (p 2) (p 3) (p 4) (p 5) "2112" "8192" "2176" "0.5")))
+         (wide (call ctx (cdr dense) "rt_cuda_sm90a_dense_fp8_gemm"
+                     (list (p 1) (p 2) (p 3) (p 4) (p 5) "2112" "8256" "2176" "0.5")))
+         (small (call ctx (cdr wide) "rt_cuda_sm90a_dense_fp8_gemm"
+                      (list (p 1) (p 2) (p 3) (p 4) (p 5) "1024" "2048"
+                            "2048" "1.0"))))
+    (all-p
+      (list (equal (payload hsoc) "0")
+            (launch-is buf "alien_hopper_ggemm_bf16_c1"
+                       "132,1,1 384,1,1 230400: @8001 @8002 @8003 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2 0 1")
+            (fx= (slot buf 8000) 9) (fx= (slot buf 8001) 2)
+            (fx= (slot buf 8033) 3)
+            (equal (payload fp8) "0")
+            (equal (payload legacy) "0")
+            (launch-is buf "alien_sm90a_grouped_gemm_bf16_bf16"
+                       "132,1,1 384,1,1 148480: @8007 @8008 P3 P4 P5 P6 5L 384L 256L 512L 1.5 0.5 2 0")
+            (equal (payload fb) "0")
+            (launch-is buf "alien_fb_grouped_gemm_bf16_f32_sm_89"
+                       "264,1,1 256,1,1 0: P1+2 P2 P3 0 0 P6 5L 384L 256L 512L 1.5 0.5 1 0")
+            (equal (payload zero) "0") (equal (payload bad) "1")
+            (equal (payload dense) "0") (equal (payload wide) "0")
+            (equal (payload small) "-1")))))
+
+;; Direct microkernel verbs, RMSNorm, capture deferral, and cluster launch.
+(def- test-hsoc () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx))
+         (enabled (call ctx st "rt_hopper_soc_fa3_enabled" nil))
+         (rms (call ctx st "rt_hopper_soc_res_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "4" "8192"
+                          "0.000001" "0" "256")))
+         (gen (call ctx (cdr rms) "rt_hopper_soc_res_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) "0" (p 5) "7" "4096"
+                          "0.000001" "0" "256")))
+         (bf16 (call ctx (cdr gen) "rt_hopper_soc_fa3_bf16_launch"
+                     (list "8001" "8002" "8003" "8004" (p 4) (p 5) (p 6) "3"
+                           "256" "384" "12" "4" "0.125" "1" "0" "32")))
+         (fp8 (call ctx (cdr bf16) "rt_hopper_soc_fa3_fp8_launch"
+                    (list "8001" "8002" "8003" "8004" (p 4) (p 5) "3"
+                          "256" "384" "12" "4" "0.125" "2.0" "0" "1" "16")))
+         (gg (call ctx (cdr fp8) "rt_hopper_soc_ggemm_launch"
+                   (list "1" "8001" "8002" "8003" (p 7) (p 4) (p 5) (p 6)
+                         "5" "2048" "2176" "2112" "0.5" "1.5" "3" "0" "1" "100")))
+         (four-d (call ctx (cdr gg) "rt_hopper_soc_fa3_4d_dispatch"
+                       (list "0" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6)
+                             "3" "256" "384" "12" "4" "0.125" "1.0" "0" "16")))
+         (dense (call ctx (cdr four-d) "rt_hopper_soc_dense_fp8_dispatch"
+                      (list "132" (p 1) (p 2) (p 3) (p 4) (p 5) "2048"
+                            "2048" "2048" "1.0")))
+         (cluster (call ctx (cdr dense) "hopper_wgmma_cluster_launch"
+                        (list "alien_sm90a_grouped_gemm_bf16_bf16" "8" "3" "5" "384" "7" "9" "2" "3" "4" "148480" "77"
+                              "tmap:8001" "ptr:16777216" "i32:4" "f32:1.5")))
+         (clear (call ctx (cdr cluster) "rt_hopper_soc_rms_clear_host" nil))
+         (reinit (call ctx (cdr clear) "rt_hopper_soc_90a_init" nil))
+         (cap-ctx (make-mock buf (c/hsnap-with-capturing (mock-snap) t)))
+         (defer (call cap-ctx (cdr reinit) "rt_hopper_soc_90a_free_ex" nil))
+         (freed (call cap-ctx (cdr defer) "rt_cuda_sm90a_wgmma_free" nil)))
+    (all-p
+      (list (equal (payload enabled) "1") (equal (payload rms) "1 0 -")
+            (launch-is buf "alien_hopper_res_rmsnorm_bf16_d8192"
+                       "4,1,1 512,1,1 0: P1 P2 P3 P4 P5 4 9.999999974752427e-7 0.0001220703125")
+            (launch-is buf "alien_hopper_res_rmsnorm_bf16_gen"
+                       "7,1,1 256,1,1 0: P1 P2 P3 0 P5 7 512 9.999999974752427e-7 0.000244140625")
+            (equal (payload bf16) "0") (equal (payload fp8) "0")
+            (equal (payload gg) "0") (equal (payload four-d) "0")
+            (equal (payload dense) "0") (equal (payload cluster) "0")
+            (launch-is buf "alien_sm90a_grouped_gemm_bf16_bf16"
+                       "8,3,5 384,7,9 cluster 2,3,4 148480: @8001 P1 4 1.5")
+            (equal (payload clear) "0")
+            (fx= (c/rms-state (c/sm90-rms (c/hstate-sm90 (cdr clear)))) 0)
+            (not (equal (payload defer) "0"))
+            (fx>= (slot buf 27) 2)
+            (equal (payload freed) "0")
+            (test-rms-error)))))
+
+;; RMSNorm capture failure text and ineligible shapes.
+(def- test-rms-error () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx))
+         (ok (call ctx st "rt_hopper_soc_res_rmsnorm_bf16"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "4096" "0.001"
+                         "0" "256")))
+         (_ (put-slot! buf 4 5))
+         (bad (call (make-mock buf (c/hsnap-with-capturing (mock-snap) t)) (cdr ok)
+                    "rt_hopper_soc_res_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "4096" "0.001"
+                          "1" "256")))
+         (small (call ctx (cdr ok) "rt_hopper_soc_res_rmsnorm_bf16"
+                      (list (p 1) (p 2) (p 3) (p 4) (p 5) "2" "1024"
+                            "0.001" "0" "256"))))
+    (all-p
+      (list (equal (payload bad)
+                   "-1 1 ERR_CUDA hopper_soc residual_rmsnorm launch failed: 5")
+            (equal (payload small) "0 0 -")))))
+
+;; Driver shim caching, error flavors, TMA, allocation, graphs, and sync.
+(def- test-driver () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st0 (c/hopper-state-new))
+         (check (call ctx st0 "h100_cu_check_sm90a" (list "1" "0")))
+         (again (call ctx (cdr check) "h100_cu_check_sm90a" (list "1" "0")))
+         (probe (call ctx (cdr again) "h100_cu_pin_mod"
+                      (list "1" "2" "-" "0")))
+         (pin (call ctx (cdr probe) "h100_cu_pin_mod"
+                    (list "1" "2" "h100_b1_fp8" "0")))
+         (cached (call ctx (cdr pin) "h100_cu_pin_mod"
+                       (list "1" "2" "-" "0")))
+         (launch-args (list "1" "2" "k_mock" "3" "2" "5" "384" "7" "9"
+                            "100000" "0" "ptr:16777216" "ptr:33554432"
+                            "i32:7" "i64:8" "u64:9" "f32:0x1p-2" "tmap:8001"))
+         (l1 (call ctx (cdr cached) "h100_cu_launch" launch-args))
+         (attrs (slot buf 25))
+         (l2 (call ctx (cdr l1) "h100_cu_launch" launch-args))
+         (attr (call ctx (cdr l2) "h100_cu_set_attr"
+                     (list "1" "2" "k_mock" "8" "120000" "0")))
+         (alloc (call ctx (cdr attr) "h100_cu_alloc_async"
+                      (list "1" "4096" "0")))
+         (free (call ctx (cdr alloc) "h100_cu_free_async"
+                     (list "1" "600000" "0" "2")))
+         (memset (call ctx (cdr free) "h100_cu_memset_d8_async"
+                       (list "1" (p 1) "0" "64" "0")))
+         (tma (call ctx (cdr memset) "h100_cu_tma_encode_2d_u8"
+                    (list "1" (p 1) "128" "256" "128" "128" "0")))
+         (unpin (call ctx (cdr tma) "h100_cu_unpin_mod" (list "1" "2")))
+         (graph (call ctx (cdr unpin) "h100_cu_graph_launch_pair"
+                      (list "0" "111" "10" "0" "222" "20" "0")))
+         (_ (put-slot! buf 10 -1))
+         (seq (call ctx (cdr graph) "h100_cu_graph_launch_pair"
+                    (list "0" "111" "10" "0" "222" "20" "0")))
+         (sync (list (payload (call ctx (cdr seq) "h100_cu_reg_mu" nil))
+                     (payload (call ctx (cdr seq) "h100_cu_reg_cv" nil))
+                     (payload (call ctx (cdr seq) "h100_cu_reg_buf" nil))
+                     (payload (call ctx (cdr seq) "h100_cu_cancel_off" nil))
+                     (payload (call ctx (cdr seq) "h100_cu_cancel_on"
+                                    (list "5"))))))
+    (all-p
+      (list (equal (payload check) "0") (equal (payload again) "0")
+            (equal (payload probe) "0") (equal (payload pin) "2")
+            (equal (payload cached) "2") (fx= (slot buf 23) 1)
+            (equal (payload l1) "0")
+            (launch-is buf "k_mock"
+                       "3,2,5 384,7,9 100000: P1 P2 7 8L 9UL 0.25 @8001")
+            (fx= attrs 1) (equal (payload l2) "0") (fx= (slot buf 25) 2)
+            (equal (payload attr) "0") (equal (payload alloc) "600000")
+            (equal (payload free) "0") (equal (payload memset) "0")
+            (equal (payload tma) "0 8001") (fx= (slot buf 8000) 0)
+            (fx= (slot buf 8003) 256) (fx= (slot buf 8019) 3)
+            (equal (payload unpin) "0") (equal (payload graph) "0")
+            (equal (payload seq) "0") (fx= (slot buf 36) 2)
+            (not (equal (nth 0 sync) "0")) (equal (nth 3 sync) "5")
+            (test-driver-errors)))))
+
+;; Unsupported devices, old drivers, dead contexts, and flavor codes.
+(def- test-driver-errors () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (c/hopper-state-new))
+         (_ (progn (put-slot! buf 0 8) (put-slot! buf 1 0) 0))
+         (b1 (call ctx st "h100_cu_check_sm90a" (list "1" "0")))
+         (b2 (call ctx (cdr b1) "h100_cu_check_sm90a" (list "2" "0")))
+         (bufv (mock-buf)) (ctxv (mock-ctx bufv))
+         (_v (put-slot! bufv 3 12000))
+         (old (call ctxv st "h100_cu_check_sm90a" (list "1" "0")))
+         (bufd (mock-buf)) (ctxd (mock-ctx bufd))
+         (pin (call ctxd st "h100_cu_pin_mod"
+                    (list "2" "1" "h100_b2_moe" "0")))
+         (_d (put-slot! bufd 4 709))
+         (dead (call ctxd (cdr pin) "h100_cu_launch"
+                     (list "2" "1" "k_dead" "1" "1" "1" "128" "1" "1" "0"
+                           "0" "ptr:16777216")))
+         (bad-tok (call ctxd (cdr dead) "h100_cu_launch"
+                        (list "1" "8" "k_x" "1" "1" "1" "128" "1" "1" "0"
+                              "0" "ptr:1"))))
+    (all-p
+      (list (equal (payload b1) "-801") (equal (payload b2) "-2")
+            (equal (payload old) "-801") (equal (payload dead) "-10")
+            (equal (payload bad-tok) "-999")))))
+
+;; Every Batch 1 entrypoint, including sizing, TMA GEMM, and error codes.
+(def- test-b1 () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (c/hopper-state-new))
+         (lse (call ctx st "alien_h100_flash_decode_lse_floats"
+                    (list "2" "8" "4")))
+         (qkv-ws (call ctx st "alien_h100_qkv_rope_bwd_workspace_floats"
+                       (list "8" "2" "128")))
+         (swi-ws (call ctx st "alien_h100_swiglu_bwd_workspace_floats"
+                       (list "16" "512")))
+         (splits (call ctx st "alien_h100_kvq_decode_pick_splits"
+                       (list "2" "2" "64")))
+         (fd (call ctx st "alien_h100_flash_decode"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) "3" "8" "2" "100" "4" "16" "7" "9" "0.125" "0" "1"
+                         "0")))
+         (qt (call ctx (cdr fd) "alien_h100_fp8_quant_tensor"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "4096" "0")))
+         (qr (call ctx (cdr qt) "alien_h100_fp8_quant_rowwise"
+                   (list (p 1) (p 2) (p 3) "8" "512" "0")))
+         (qtr (call ctx (cdr qr) "alien_h100_fp8_quant_transpose"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7)
+                          "128" "192" "1" "0")))
+         (dq (call ctx (cdr qtr) "alien_h100_fp8_dequant"
+                   (list (p 1) (p 2) (p 3) "4096" "0")))
+         (wg (call ctx (cdr dq) "alien_h100_fp8_wgmma_gemm"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) "128" "512" "384"
+                         "0")))
+         (qf (call ctx (cdr wg) "alien_h100_qkv_rope_fwd"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (p 8)
+                         (p 9) (p 10) "64" "8" "2" "128" "1" "1" "0")))
+         (qb (call ctx (cdr qf) "alien_h100_qkv_rope_bwd"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (p 8)
+                         (p 9) (p 10) (p 11) (p 12) (p 13) (p 14)
+                         (payload qkv-ws) "64" "8" "2" "128" "1" "0")))
+         (sf (call ctx (cdr qb) "alien_h100_swiglu_fwd"
+                   (list (p 1) "0" (p 3) "16" "512" "0" "0" "0")))
+         (sb (call ctx (cdr sf) "alien_h100_swiglu_bwd"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6)
+                         (payload swi-ws) "16" "512" "1" "1" "0")))
+         (kw (call ctx (cdr sb) "alien_h100_kvq_write"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) "20"
+                         "3" "16" "9" "1" "0")))
+         (kd (call ctx (cdr kw) "alien_h100_kvq_decode"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) (p 8)
+                         (p 9) (p 10) "3" "8" "2" "7" "9" "5" "0.125"
+                         "1" "0")))
+         (bad (call ctx (cdr kd) "alien_h100_fp8_wgmma_gemm"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "64" "256" "128"
+                          "0"))))
+    (all-p
+      (list (equal (payload lse) "128")
+            (not (equal (payload qkv-ws) "0"))
+            (not (equal (payload swi-ws) "0"))
+            (fx> (c/tok-i64 (list (payload splits)) 0) 0)
+            (equal (payload fd) "0")
+            (launch-is buf "k_h100_flash_decode_splitk_bf16_paged"
+                       "4,2,3 64,1,1 0: P1 P2 P3 P4 P6 P7 3 8 2 100 4 16 7 9 0.125")
+            (launch-is buf "k_h100_flash_decode_reduce_bf16"
+                       "8,3,1 128,1,1 0: P9 P10 P8 3 8 5")
+            (equal (payload qt) "0") (equal (payload qr) "0")
+            (launch-is buf "k_h100_fp8_quant_rowwise_reg_8_32_4"
+                       "1,1,1 256,1,1 0: P1 P2 P3 8 512")
+            (equal (payload qtr) "0") (equal (payload dq) "0")
+            (equal (payload wg) "0")
+            (launch-is buf "k_h100_fp8_wgmma_gemm"
+                       "2,1,1 384,1,1 196736: @8001 @8002 P3 P4 P5 128 512 384")
+            (equal (payload qf) "0")
+            (launch-is buf "k_h100_qkv_rope_fwd_d128_qkn1_s1"
+                       "2,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 64 8 2")
+            (equal (payload qb) "0")
+            (launch-is buf "k_h100_qkv_rope_dw_tree_step"
+                       "4,1,1 32,16,1 0: P14+163840 0 P13 2L 128")
+            (equal (payload sf) "0")
+            (launch-is buf "k_h100_swiglu_fwd_swi_b0_fast"
+                       "1,16,1 128,1,1 0: P1 0 P3 16 512")
+            (equal (payload sb) "0") (equal (payload kw) "0")
+            (equal (payload kd) "0")
+            (launch-is buf "k_h100_kvq_decode_splitk_fp8"
+                       "5,2,3 64,1,1 0: P1 P2 P3 P4 P5 P6 P7 P9 P10 3 8 2 7 9 5 0.125")
+            (equal (payload bad) "1")
+            (test-b1-unsupported)))))
+
+;; Batch 1 reports cudaErrorNotSupported after host validation passes.
+(def- test-b1-unsupported () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf))
+         (_ (progn (put-slot! buf 0 8) 0))
+         (r (call ctx (c/hopper-state-new) "alien_h100_fp8_dequant"
+                  (list (p 1) (p 2) (p 3) "4096" "0")))
+         (bad (call ctx (c/hopper-state-new) "alien_h100_fp8_dequant"
+                    (list (str (+ 16777216 1)) (p 2) (p 3) "4096" "0"))))
+    (and (equal (payload r) "801") (equal (payload bad) "1"))))
+
+;; Every Batch 2 entrypoint, including pre-pass allocation and aliasing.
+(def- test-b2 () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (c/hopper-state-new))
+         (ws (call ctx st "alien_h100_moe_workspace_bytes"
+                   (list "128" "8" "2")))
+         (gate (call ctx st "alien_h100_moe_gate_dispatch_bf16"
+                     (list (p 1) "128" "8" "2" (p 2) (p 3) (p 4) (p 5)
+                           (p 6) (p 7) (p 8) (payload ws) "0")))
+         (perm (call ctx (cdr gate) "alien_h100_moe_permute_bf16"
+                     (list (p 1) (p 2) (p 3) (p 4) (p 5) "128" "64" "2"
+                           "0")))
+         (comb (call ctx (cdr perm) "alien_h100_moe_combine_bf16"
+                     (list (p 1) (p 2) (p 3) (p 4) "128" "64" "2" "0")))
+         (fa (call ctx (cdr comb) "alien_h100_embed_varlen_fa_bf16"
+                   (list (p 1) (p 2) (p 3) (p 4) (p 5) "3" "8" "2" "128"
+                         "300" "250" "1100" "310" "320" "0.125" "1" "0")))
+         (pre (call ctx (cdr fa) "alien_h100_embed_varlen_fa_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) "600" "4" "2"
+                          "64" "700" "90" "0" "0" "0" "0.125" "0" "0")))
+         (pool (call ctx (cdr pre) "alien_h100_embed_pool_l2norm_bf16"
+                     (list (p 1) (p 2) (p 3) "2" "128" "256" "1" "0.001"
+                           "0")))
+         (w4 (call ctx (cdr pool) "alien_h100_w4a16_gemv_bf16"
+                   (list (p 1) (p 2) (p 3) (p 4) "40" "320" "256" "0")))
+         (w4d (call ctx (cdr w4) "alien_h100_w4a16_dequant_bf16"
+                    (list (p 1) (p 2) (p 3) "256" "256" "0")))
+         (w8 (call ctx (cdr w4d) "alien_h100_w8a16_gemv_bf16"
+                   (list (p 1) (p 2) (p 3) (p 4) "1" "320" "240" "0")))
+         (w8d (call ctx (cdr w8) "alien_h100_w8a16_dequant_bf16"
+                    (list (p 1) (p 2) (p 3) "256" "256" "0")))
+         (qkv (call ctx (cdr w8d) "alien_h100_qkv_rope_d64_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) "64"
+                          "8" "2" "512" "0")))
+         (rms (call ctx (cdr qkv) "alien_h100_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 1) "20" "512" "0.125" "0")))
+         (add (call ctx (cdr rms) "alien_h100_add_rmsnorm_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) "20" "2048" "0.125" "0")))
+         (alias (call ctx (cdr add) "alien_h100_rmsnorm_bf16"
+                      (list (p 1) (p 2) (str (+ 16777216 16)) "16" "512"
+                            "0.001" "0")))
+         (bad (call ctx (cdr add) "alien_h100_w4a16_gemv_bf16"
+                    (list (p 1) (p 2) (p 3) (p 4) "1" "256" "64" "0"))))
+    (all-p
+      (list (not (equal (payload ws) "0")) (equal (payload gate) "0")
+            (launch-is buf "k_h100_moe_topk_softmax_bf16"
+                       "16,1,1 256,1,1 0: P1 P2 P3 P8+64 128 8 2 16 1")
+            (launch-is buf "k_h100_moe_aux_loss_finalize"
+                       "1,1,1 256,1,1 0: P8+1088 P4 P7 128 8 2")
+            (equal (payload perm) "0") (equal (payload comb) "0")
+            (equal (payload fa) "0")
+            (launch-is buf "k_h100_embed_varlen_fa_bf16_d128_c1"
+                       "4,8,3 128,1,1 82944: P1 P2 P3 P4 0 P5 3 8 2 300 250 1100L 310L 320L 0.125")
+            (equal (payload pre) "0")
+            (launch-is buf "k_h100_embed_validate_cu"
+                       "1,1,1 256,1,1 0: P4 600 700 90 600000")
+            (fx= (slot buf 29) 1) (fx= (slot buf 30) 1)
+            (equal (payload pool) "0") (equal (payload w4) "0")
+            (launch-is buf "k_h100_w4a16_tc_gemm_bf16_bm2"
+                       "20,2,1 128,1,1 0: P1 P2 P3 P4 40 320 256")
+            (equal (payload w4d) "0") (equal (payload w8) "0")
+            (launch-is buf "k_h100_w8a16_gemv_smallm_bf16_m1"
+                       "80,1,1 128,1,1 0: P1 P2 P3 P4 1 320 240")
+            (equal (payload w8d) "0") (equal (payload qkv) "0")
+            (equal (payload rms) "0")
+            (launch-is buf "k_h100_rmsnorm_bf16_w_add0"
+                       "3,1,1 256,1,1 0: P1 0 P2 P1 20 512 0.125")
+            (equal (payload add) "0")
+            (launch-is buf "k_h100_rmsnorm_bf16_add1"
+                       "20,1,1 256,1,1 0: P1 P2 P3 P4 20 2048 0.125")
+            (equal (payload alias) "-3") (equal (payload bad) "-1")
+            (test-b2-unsupported)))))
+
+;; Batch 2 probes the device before arguments and reports -2.
+(def- test-b2-unsupported () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf))
+         (_ (progn (put-slot! buf 0 8) 0))
+         (r (call ctx (c/hopper-state-new) "alien_h100_rmsnorm_bf16"
+                  (list "0" "0" "0" "0" "0" "0.001" "0"))))
+    (equal (payload r) "-2")))
+
+;; Verb count, unknown verbs, and malformed known verbs.
+(def- test-registry () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (c/hopper-state-new))
+         (names (w/hopper-wgmma-verb-names))
+         (unknown (dispatch ctx st "CUDA_NOT_MINE" nil))
+         (bad (call ctx st "rt_cuda_sm90a_jagged_attn_fwd" (list "0")))
+         (bad-token (call ctx st "rt_sm90_dim_idx" (list "12x"))))
+    (all-p
+      (list (fx= (length names) 66) (null unknown)
+            (equal (err-code bad) "ERR_INVALID_ARG")
+            (equal (err-code bad-token) "ERR_INVALID_ARG")))))
+
+;; Runs every suite and reports the first failing family by name.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((suites (list (cons "init" (test-init))
+                      (cons "jagged" (test-jagged))
+                      (cons "dense" (test-dense))
+                      (cons "gemm" (test-gemm))
+                      (cons "hsoc" (test-hsoc))
+                      (cons "driver" (test-driver))
+                      (cons "b1" (test-b1))
+                      (cons "b2" (test-b2))
+                      (cons "registry" (test-registry)))))
+    (report suites 0)))
+
+;; Prints suite results and returns a process exit code.
+(def- report ((suites (list (pair str bool))) (failed i64)) -> i64 !io
+  (if (null suites)
+    (progn
+      (print (if (fx= failed 0)
+               "PASS hopper_wgmma_tma_test (66 verbs, mock Hopper)"
+               "FAIL hopper_wgmma_tma_test"))
+      (if (fx= failed 0) 0 1))
+    (progn
+      (print (cat (if (cdr (car suites)) "ok " "FAIL ") (car (car suites))))
+      (report (cdr suites) (if (cdr (car suites)) failed (fx+ failed 1))))))

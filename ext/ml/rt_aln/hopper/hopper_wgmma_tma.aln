@@ -1,0 +1,1973 @@
+;;; ext/ml/rt_aln/hopper/hopper_wgmma_tma.aln -- Pure-Alien Hopper SM90a
+;;; WGMMA, TMA, FP8/BF16, and modular microkernel runtime.
+;;;
+;;; This module replaces rt_cuda_sm90a_wgmma.h, rt_cuda_hopper_soc.h, and
+;;; rt_cuda_hopper_soc.c. Its helpers replace the h100 driver shim and carry
+;;; the Batch 1 and Batch 2 contracts from their public headers. Planning
+;;; uses native records and exact integer arithmetic throughout; no C-ABI
+;;; request, plan, tensor-map, or state layout survives the rebuild.
+;;;
+;;; The assigned C files handled no daemon verbs of their own. Flash, xform,
+;;; cuBLASLt, and FFI callers reached these functions by name, so the verb
+;;; surface below keeps every entrypoint name exact for calls inside the
+;;; runtime. None of them may be reachable from a client: hopper_registry.aln
+;;; lists the wire verbs apart. A reply is (cons 'ok payload) or
+;;; (cons 'err RtErr). Most payloads carry the exact integer result the old
+;;; function returned, including 1 for EINVAL, -1 for an ineligible fast path,
+;;; and raw CUresult values.
+;;;
+;;; Tokens are checked against the C type of each parameter, so a negative
+;;; pointer or a dimension beyond int is a bad argument, not a wrapped number.
+;;;
+;;; Driver verbs take a flavor first (0 driver-only, 1 Batch 1, 2 Batch 2)
+;;; because the three libraries had separate module caches and error codes.
+;;; Kernel arguments after a launch verb's fixed fields use tags such as
+;;; ptr:4096, i32:128, i64:9, u64:9, f32:1.5, and tmap:7.
+
+(module hopper_wgmma_tma
+  (import hopper_wgmma_ctx :as c)
+  (import hopper_wgmma_h100 :as h)
+  (export RmsResult make-rmsresult rmsresult-rc rmsresult-cap-fail
+          rmsresult-errcode rmsresult-errbuf
+          sm90-dim-idx sm90-attn-smem sm90-ggemm-smem fb-attn-smem
+          sm90-kernel-symbol rt-cuda-sm90a-wgmma-init rt-cuda-sm90a-wgmma-free
+          rt-cuda-sm90a-jagged-attn-fwd rt-cuda-sm90a-dense-bshd-attn-fwd
+          rt-cuda-sm90a-dense-bshd-attn-fp8-fwd rt-cuda-sm90a-grouped-gemm
+          rt-cuda-sm90a-dense-fp8-gemm
+          rt-hopper-soc-fa3-enabled rt-hopper-soc-res-rmsnorm-bf16
+          rt-hopper-soc-rms-clear-host rt-hopper-soc-90a-init
+          rt-hopper-soc-90a-free-ex rt-hopper-soc-fa3-bf16-launch
+          rt-hopper-soc-fa3-fp8-launch rt-hopper-soc-ggemm-launch
+          rt-hopper-soc-fa3-4d-dispatch rt-hopper-soc-dense-fp8-dispatch
+          hopper-cluster-launch hopper-wgmma-verb-names
+          hopper-wgmma-cleanup-p hopper-wgmma-session-close
+          hopper-wgmma-try-dispatch)
+
+  ;; Residual RMSNorm result, including the exact capture and error outputs.
+  (struct RmsResult (rc i64) (cap-fail bool) (errcode str) (errbuf str))
+
+  ;; Jagged-attention plan for both the SM90a and fallback geometries.
+  (struct JaggedPlan
+    (rc i64) (ti i64) (di i64) (use90 bool) (gx i64) (gy i64) (bx i64)
+    (smem i64) (fb-gx i64) (fb-gy i64) (fb-bx i64) (fb-smem i64))
+
+  ;; Dense BSHD plan. rc 2 selects 4D FA3 and rc 1 selects legacy 3D TMA.
+  (struct DensePlan
+    (rc i64) (gx i64) (gy i64) (bx i64) (smem i64) (tq int) (tk int)
+    (gxp i64))
+
+  ;; Grouped-GEMM plan. rc 2, 1, 3, and 0 mean microkernel TMA, legacy TMA,
+  ;; fallback, and zero work.
+  (struct GgemmPlan
+    (rc i64) (ti i64) (tdt i64) (gx i64) (bx i64) (smem i64) (fb-gx i64)
+    (fb-bx i64) (eb i64) (box-k i64) (flags i64) (tmo-ok bool))
+
+  ;; Head-dimension index for 64, 128, 192, and 256.
+  (def sm90-dim-idx ((hd i64)) -> i64
+    (cond ((fx= hd 64) 0) ((fx= hd 128) 1) ((fx= hd 192) 2)
+          ((fx= hd 256) 3) (t -1)))
+
+  ;; SM90a attention dynamic shared memory.
+  (def sm90-attn-smem ((is-fp8 bool) (hd i64)) -> i64
+    (if (fx= hd 128)
+      (if is-fp8 148480 230400)
+      (let ((ns (fxshr hd 6)) (sb (if is-fp8 4096 8192)))
+        (fx+ (fx* (if is-fp8 (fx+ (fxshl ns 2) 1) (fxshl ns 2)) sb) 1024))))
+
+  ;; SM90a grouped-GEMM dynamic shared memory.
+  (def sm90-ggemm-smem () -> i64 148480)
+
+  ;; Fallback attention shared memory, rounded to 128 bytes.
+  (def fb-attn-smem ((native-fp8 bool) (hd i64)) -> i64
+    (let* ((qb (if native-fp8 (fx* 64 (fx+ hd 16)) (fx* 128 (fx+ hd 8))))
+           (kb (if native-fp8 (fx* 32 (fx+ hd 16)) (fx* 64 (fx+ hd 8))))
+           (vb (fx* hd (if native-fp8 48 80)))
+           (kv (if (fx> kb vb) kb vb)))
+      (fxshl (fxshr (fx+ (fx+ qb kv) 127) 7) 7)))
+
+  ;; Kernel dtype tag by kind (0 attention, 1 grouped GEMM) and table index.
+  (def- dt-tag ((kind i64) (ti i64)) -> str
+    (cond
+      ((fx= kind 0)
+       (cond ((fx= ti 0) "bf16_bf16") ((fx= ti 1) "e4m3_bf16")
+             ((fx= ti 2) "e4m3_e4m3") (t "")))
+      ((fx= ti 0) "bf16_bf16")
+      ((fx= ti 1) "bf16_f32")
+      ((fx= ti 2) "e4m3_bf16")
+      ((fx= ti 3) "e4m3_f32")
+      ((fx= ti 4) "e4m3_e4m3")
+      (t "")))
+
+  ;; Exact emitted kernel symbol, or an empty string for invalid indices.
+  (def sm90-kernel-symbol ((kind i64) (is-90a bool) (has-sm89 bool)
+                           (ti i64) (di i64)) -> str
+    (cond
+      ((or (and (not (fx= kind 0)) (not (fx= kind 1)))
+           (and (fx= kind 0)
+                (or (fx< ti 0) (fx> ti 2) (fx< di 0) (fx> di 3)))
+           (and (fx= kind 1) (or (fx< ti 0) (fx> ti 4))))
+       "")
+      ((fx= kind 0)
+       (cat
+         (if is-90a "alien_sm90a_jag_attn_fwd_" "alien_fb_jag_attn_fwd_")
+         (dt-tag kind ti)
+         "_d"
+         (str (fx* (fx+ di 1) 64))
+         (cond
+           (is-90a "")
+           (has-sm89 "_sm_89")
+           (t "_sm_80"))))
+      (t
+       (cat
+         (if is-90a "alien_sm90a_grouped_gemm_" "alien_fb_grouped_gemm_")
+         (dt-tag kind ti)
+         (cond
+           (is-90a "")
+           (has-sm89 "_sm_89")
+           (t "_sm_80"))))))
+
+  ;; Function handle by exact symbol, with 0 for a missing slot.
+  (def- sm90-fn ((ws c/Sm90) (name str)) -> int
+    (map-get-or (c/sm90-fns ws) name 0))
+
+  ;; Encodes one tensor map and reports success with its handle.
+  (def- (tmap-enc !e) ((ctx (c/HCtx !e)) (tm c/Tmap)) -> (pair bool int) !e
+    (let ((r (c/hctx-tmap-encode ctx tm)))
+      (cons (fx= (car r) 0) (cdr r))))
+
+  ;; 3D Q, K, and V tensor maps. Validation returns no handles at all rather
+  ;; than leaving a caller with a partial set.
+  (def- (tma-qkv-3d !e) ((ctx (c/HCtx !e)) (is-fp8 bool) (hd i64) (heads int)
+                         (hkv int) (tq int) (tk int) (q int) (k int)
+                         (v int)) -> (list int) !e
+    (if (or (fx< (sm90-dim-idx hd) 0) (<= heads 0) (<= hkv 0) (<= tq 0)
+            (<= tk 0) (> tq 2147483647) (> tk 2147483647))
+      nil
+      (let* ((eb (if is-fp8 1 2)) (s0 (* hd eb)))
+        (if (or (not (= (mod s0 16) 0))
+                (> (* s0 heads) 18446744073709551615)
+                (> (* s0 hkv) 18446744073709551615))
+          nil
+          (let* ((bkv (if (fx= hd 128) 128 64)) (tdt (if is-fp8 0 9))
+                 (sw-qk (if is-fp8 2 3)) (sw-v (if is-fp8 0 3))
+                 (estr (list 1 1 1))
+                 (rq (tmap-enc ctx
+                               (c/make-tmap tdt 3 q (list hd heads tq)
+                                            (list s0 (* s0 heads))
+                                            (list 64 1 64) estr 0 sw-qk 2 0)))
+                 (rk (if (car rq)
+                       (tmap-enc ctx
+                                 (c/make-tmap tdt 3 k (list hd hkv tk)
+                                              (list s0 (* s0 hkv))
+                                              (list 64 1 bkv) estr 0 sw-qk 2 0))
+                       (cons nil 0)))
+                 (rv (if (car rk)
+                       (tmap-enc ctx
+                                 (c/make-tmap tdt 3 v (list hd hkv tk)
+                                              (list s0 (* s0 hkv))
+                                              (list 64 1 bkv) estr 0 sw-v 2 0))
+                       (cons nil 0))))
+            (if (car rv) (list (cdr rq) (cdr rk) (cdr rv)) nil))))))
+
+  ;; Grouped-GEMM tensor-map dimensions, or nil when the old planner refused.
+  (def- ggemm-tma-dims ((eb i64) (box-k i64) (g int) (tm int) (k int)
+                        (n int)) -> (list any)
+    (if (or (and (not (fx= eb 1)) (not (fx= eb 2)))
+            (and (not (fx= box-k 64)) (not (fx= box-k 128)))
+            (<= g 0) (<= tm 0) (<= k 0) (<= n 0)
+            (> g 2147483647) (> tm 2147483647) (> k 2147483647)
+            (> n 2147483647))
+      nil
+      (let ((kx (* k eb)))
+        (if (or (not (= (mod kx 16) 0))
+                (> (* kx n) 18446744073709551615)
+                (> (* kx n) 1099511627775))
+          nil
+          (list kx (* kx n) (* n 2))))))
+
+  ;; Clears RMSNorm host handles without a driver call, which keeps fork and
+  ;; abandon paths safe.
+  (def rt-hopper-soc-rms-clear-host ((ws c/Sm90)) -> c/Sm90
+    (c/sm90-with-rms ws (c/rms-new)))
+
+  ;; Whether the modular FA3 path is compiled in and not disabled.
+  (def (rt-hopper-soc-fa3-enabled !e) ((ctx (c/HCtx !e))) -> bool !e
+    (and (c/hctx-hsoc-enabled ctx)
+         (not (c/env-is ctx "ALIEN_ML_DISABLE_HSOC_FA3" "1"))))
+
+  ;; Hopper microkernel names in loader order.
+  (def- hsoc-names () -> (list str)
+    (list "alien_hopper_ggemm_bf16_c1" "alien_hopper_ggemm_fp8_c1"
+          "alien_hopper_fa3_bf16_s2q2" "alien_hopper_fa3_fp8_bc128"))
+
+  ;; Loads every microkernel symbol, stopping at the first failure.
+  (def- (hsoc-get-fns !e) ((ctx (c/HCtx !e)) (mod int) (names (list str))
+                           (acc (map str int))) -> (? (map str int)) !e
+    (if (null names)
+      acc
+      (let ((r (c/hctx-module-get-fn ctx mod (car names))))
+        (if (fx= (car r) 0)
+          (hsoc-get-fns ctx mod (cdr names) (put acc (car names) (cdr r)))
+          nil))))
+
+  ;; Applies the 230400-byte opt-in to every microkernel in loader order.
+  (def- (hsoc-set-attrs !e) ((ctx (c/HCtx !e)) (names (list str))
+                             (fns (map str int))) -> bool !e
+    (cond
+      ((null names) t)
+      ((fx= (c/hctx-func-set-attr ctx
+                     (map-get-or fns (car names) 0) 8 230400)
+            0)
+       (hsoc-set-attrs ctx (cdr names) fns))
+      (t nil)))
+
+  ;; rt_hopper_soc_90a_init. Failure leaves the microkernel state empty and
+  ;; doesn't disturb the legacy SM90a module. A module from an earlier call is
+  ;; released first, so that a second call can't leak it.
+  (def (rt-hopper-soc-90a-init !e) ((ctx (c/HCtx !e)) (ws c/Sm90))
+      -> c/Sm90 !e
+    (let* ((old (rt-hopper-soc-90a-free-ex ctx ws)) (cleared (cdr old)))
+      (defer-handle ctx (car old))
+      (if (or (not (c/hctx-hsoc-enabled ctx)) (not (c/hctx-generated-ptx ctx))
+              (not (c/hctx-loaded ctx))
+              (c/hctx-poisoned ctx) (c/hctx-capturing ctx)
+              (c/hctx-capture-stuck ctx) (= (c/sm90-fn-set-attr ws) 0)
+              (not (c/hctx-has-module-load ctx))
+              (not (c/hctx-has-module-get-fn ctx)))
+        cleared
+        (let ((loaded (c/hctx-module-load ctx
+                               (c/hctx-ptx-source ctx "hopper_soc"))))
+          (if (or (not (fx= (car loaded) 0)) (= (cdr loaded) 0))
+            cleared
+            (let ((fns (hsoc-get-fns ctx (cdr loaded) (hsoc-names)
+                                     (make-map))))
+              (if (or (null fns) (not (hsoc-set-attrs ctx (hsoc-names) fns)))
+                (progn
+                  (if (c/hctx-has-module-unload ctx)
+                    (c/hctx-module-unload ctx (cdr loaded))
+                    0)
+                  cleared)
+                (c/sm90-with-hsoc cleared
+                                  (c/make-hsoc (cdr loaded) fns t)))))))))
+
+  ;; rt_hopper_soc_90a_free_ex, returning a module the caller must defer when
+  ;; capture blocks an unload.
+  (def (rt-hopper-soc-90a-free-ex !e) ((ctx (c/HCtx !e)) (ws c/Sm90))
+      -> (pair int c/Sm90) !e
+    (let* ((mod (c/hsoc-mod (c/sm90-hsoc ws)))
+           (cap (or (c/hctx-capturing ctx) (c/hctx-capture-stuck ctx)))
+           (can (and (c/hctx-loaded ctx) (not (c/hctx-poisoned ctx))
+                     (c/hctx-has-module-unload ctx)))
+           (defer (cond ((= mod 0) 0)
+                        ((and can (not cap))
+                         (progn (c/hctx-module-unload ctx mod) 0))
+                        ((and cap (not (c/hctx-poisoned ctx))) mod)
+                        (t 0))))
+      (cons defer (c/sm90-with-hsoc ws (c/hsoc-new)))))
+
+  ;; Defers a nonzero handle with the core's stuck-capture registry.
+  (def- (defer-handle !e) ((ctx (c/HCtx !e)) (handle int)) -> i64 !e
+    (if (= handle 0) 0 (c/hctx-defer-handle ctx handle)))
+
+  ;; rt_cuda_sm90a_wgmma_free. RMSNorm state and counters belong to the
+  ;; session, so freeing WGMMA modules preserves both. In a poisoned session it
+  ;; only forgets the handles, since the driver must not be called again.
+  (def (rt-cuda-sm90a-wgmma-free !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90))
+      -> c/Sm90 !e
+    (if (not (c/hctx-poisoned ctx)) (free-modules ctx ws0) 0)
+    (c/sm90-with-counters (c/sm90-with-rms (c/sm90-new) (c/sm90-rms ws0))
+                          (c/sm90-counters ws0)))
+
+  ;; Unloads the WGMMA modules, or defers them while a capture blocks that.
+  ;; Returns the first non-zero unload error while still releasing all handles.
+  (def- (free-modules !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90)) -> i64 !e
+    (let* ((cap (or (c/hctx-capturing ctx) (c/hctx-capture-stuck ctx)))
+           (can (and (c/hctx-loaded ctx) (not cap) (c/hctx-has-module-unload ctx)))
+           (hsoc-mod (c/hsoc-mod (c/sm90-hsoc ws0)))
+           (r-hsoc (cond
+                     ((= hsoc-mod 0) 0)
+                     (can (c/hctx-module-unload ctx hsoc-mod))
+                     (cap (progn (defer-handle ctx hsoc-mod) 0))
+                     (t 0)))
+           (r-90a (cond
+                    ((= (c/sm90-mod-sm90a ws0) 0) 0)
+                    (can (c/hctx-module-unload ctx (c/sm90-mod-sm90a ws0)))
+                    (cap (progn (defer-handle ctx (c/sm90-mod-sm90a ws0)) 0))
+                    (t 0)))
+           (r-fb (cond
+                   ((= (c/sm90-mod-fb ws0) 0) 0)
+                   (can (c/hctx-module-unload ctx (c/sm90-mod-fb ws0)))
+                   (cap (progn (defer-handle ctx (c/sm90-mod-fb ws0)) 0))
+                   (t 0)))
+           (r-dl (cond
+                   ((= (c/sm90-cu-lib ws0) 0) 0)
+                   (cap (progn (defer-handle ctx (c/sm90-cu-lib ws0)) 0))
+                   (t (c/hctx-dlclose ctx (c/sm90-cu-lib ws0))))))
+      (cond
+        ((not (fx= r-hsoc 0)) r-hsoc)
+        ((not (fx= r-90a 0)) r-90a)
+        ((not (fx= r-fb 0)) r-fb)
+        (t r-dl))))
+
+  ;; Loads one kernel and applies its shared-memory opt-in above 48 KiB.
+  (def- (sm90-load-fn !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (mod int) (kind i64)
+                           (is-90a bool) (ti i64) (di i64) (smem i64))
+      -> (? c/Sm90) !e
+    (let ((name (sm90-kernel-symbol kind is-90a (c/sm90-has-sm89 ws) ti di)))
+      (if (fx= (len name) 0)
+        nil
+        (let ((r (c/hctx-module-get-fn ctx mod name)))
+          (cond
+            ((not (fx= (car r) 0)) nil)
+            ((and (fx> smem 49152)
+                  (or (= (c/sm90-fn-set-attr ws) 0)
+                      (not (fx= (c/hctx-func-set-attr ctx (cdr r) 8
+                                         smem)
+                                0))))
+             nil)
+            (t (c/sm90-with-fns ws (put (c/sm90-fns ws) name (cdr r)))))))))
+
+  ;; Attention loader specs as (module-kind ti di), fallback before SM90a.
+  (def- attn-specs ((ti i64) (di i64) (acc (list any))) -> (list any)
+    (cond
+      ((fx> ti 2) acc)
+      ((fx> di 3) (attn-specs (fx+ ti 1) 0 acc))
+      (t (attn-specs ti (fx+ di 1)
+                     (append acc (list (list 0 ti di nil)
+                                       (list 0 ti di t)))))))
+
+  ;; Grouped-GEMM loader specs in the old table order.
+  (def- ggemm-specs ((ti i64) (acc (list any))) -> (list any)
+    (if (fx> ti 4)
+      acc
+      (ggemm-specs (fx+ ti 1)
+                   (append acc (list (list 1 ti 0 nil) (list 1 ti 0 t))))))
+
+  ;; Shared memory for one loader spec.
+  (def- spec-smem ((ws c/Sm90) (kind i64) (ti i64) (di i64) (is-90a bool))
+      -> i64
+    (cond
+      ((and (fx= kind 1) is-90a) (sm90-ggemm-smem))
+      ((fx= kind 1) 0)
+      (is-90a (sm90-attn-smem (fx> ti 0) (fx* (fx+ di 1) 64)))
+      (t (fb-attn-smem (and (c/sm90-has-sm89 ws) (fx> ti 0))
+                       (fx* (fx+ di 1) 64)))))
+
+  ;; Loads loader specs until one fails. SM90a specs vanish when the module
+  ;; didn't load, matching the conditional loops in the old initializer.
+  (def- (sm90-load-specs !e) ((ctx (c/HCtx !e)) (ws c/Sm90)
+                              (specs (list any))) -> (? c/Sm90) !e
+    (if (null specs)
+      ws
+      (let* ((sp (car specs)) (kind (nth 0 sp)) (ti (nth 1 sp))
+             (di (nth 2 sp)) (is-90a (nth 3 sp)))
+        (if (and is-90a (not (c/sm90-has-sm90a ws)))
+          (sm90-load-specs ctx ws (cdr specs))
+          (let ((next (sm90-load-fn ctx ws
+                                    (if is-90a (c/sm90-mod-sm90a ws)
+                                        (c/sm90-mod-fb ws))
+                                    kind is-90a ti di
+                                    (spec-smem ws kind ti di is-90a))))
+            (if (null next) nil (sm90-load-specs ctx next (cdr specs))))))))
+
+  ;; Device attributes with the old defaults when the driver can't answer.
+  (def- (device-probe !e) ((ctx (c/HCtx !e))) -> (list i64) !e
+    (if (not (c/hctx-has-device-attr ctx))
+      (list 8 0 108)
+      (let* ((maj (c/hctx-device-attr ctx (c/hctx-dev ctx) 75))
+             (minor (c/hctx-device-attr ctx (c/hctx-dev ctx) 76))
+             (sms (c/hctx-device-attr ctx (c/hctx-dev ctx) 16)))
+        (list (if (fx= (car maj) 0) (cdr maj) 8)
+              (if (fx= (car minor) 0) (cdr minor) 0)
+              (if (fx= (car sms) 0) (cdr sms) 108)))))
+
+  ;; rt_cuda_sm90a_wgmma_init. The result pairs success with the exact error
+  ;; text, and failure always returns the freed state. The modules of an earlier
+  ;; init are unloaded first, so that a second one can't leak them.
+  (def (rt-cuda-sm90a-wgmma-init !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90))
+      -> (pair (pair bool str) c/Sm90) !e
+    (cond
+      ((or (not (c/hctx-loaded ctx)) (c/hctx-poisoned ctx)
+           (not (c/hctx-has-module-load ctx))
+           (not (c/hctx-has-module-get-fn ctx)))
+       (cons (cons nil "sm90a_wgmma: CUDA driver not initialized") ws0))
+      ((or (c/hctx-capturing ctx) (c/hctx-capture-stuck ctx))
+       (cons (cons nil "sm90a_wgmma: call init before CGRAPH_BEGIN") ws0))
+      (t (sm90-init-probed ctx (rt-cuda-sm90a-wgmma-free ctx ws0)))))
+
+  ;; Initialization after the session and capture gates.
+  (def- (sm90-init-probed !e) ((ctx (c/HCtx !e)) (ws0 c/Sm90))
+      -> (pair (pair bool str) c/Sm90) !e
+    (let* ((probe (device-probe ctx)) (maj (nth 0 probe))
+           (minor (nth 1 probe)) (sms (nth 2 probe))
+           (owned (if (= (c/hctx-dl-handle ctx) 0)
+                    (c/hctx-dlopen ctx "libcuda.so.1")
+                    0))
+           (lib (if (= (c/hctx-dl-handle ctx) 0) owned (c/hctx-dl-handle ctx)))
+           (fn-tmap (if (= lib 0) 0
+                        (c/hctx-dlsym ctx lib
+                                 "cuTensorMapEncodeTiled")))
+           (fn-attr0 (if (= lib 0) 0
+                         (c/hctx-dlsym ctx lib
+                                  "cuFuncSetAttribute")))
+           (fn-attr (if (and (= fn-attr0 0) (c/hctx-has-func-set-attr ctx))
+                      1 fn-attr0))
+           (dis90 (c/env-is ctx "ALIEN_ML_ENABLE_SM90A_WGMMA" "0"))
+           (has89 (or (fx> maj 8) (and (fx= maj 8) (fx>= minor 9))))
+           (has90 (and (fx= maj 9) (fx= minor 0) (not dis90)
+                       (not (= fn-tmap 0))))
+           (num-sms (if (and (fx> sms 0) (fx<= sms 2147483647)) sms 108))
+           (base (c/sm90-with-counters
+                   (c/sm90-with-rms (c/sm90-new) (c/sm90-rms ws0))
+                   (c/sm90-counters ws0)))
+           (ws (c/sm90-with-fn-set-attr
+                 (c/sm90-with-fn-tmap
+                   (c/sm90-with-num-sms
+                     (c/sm90-with-cc-minor
+                       (c/sm90-with-cc-major
+                         (c/sm90-with-has-sm89
+                           (c/sm90-with-has-sm90a
+                             (c/sm90-with-cu-lib base owned) has90)
+                           has89)
+                         maj)
+                       minor)
+                     num-sms)
+                   fn-tmap)
+                 fn-attr)))
+      (if (not (c/hctx-generated-ptx ctx))
+        (cons (cons nil "sm90a_wgmma: built without generated PTX overlay")
+              (rt-cuda-sm90a-wgmma-free ctx ws))
+        (sm90-init-modules ctx ws))))
+
+  ;; Module and kernel loading for SM90a initialization.
+  (def- (sm90-init-modules !e) ((ctx (c/HCtx !e)) (ws c/Sm90))
+      -> (pair (pair bool str) c/Sm90) !e
+    (let* ((fb-key (if (c/sm90-has-sm89 ws) "sm89_wgmma_fb" "sm80_wgmma_fb"))
+           (fb (c/hctx-module-load ctx
+                        (c/hctx-ptx-source ctx fb-key))))
+      (if (not (fx= (car fb) 0))
+        (cons (cons nil (cat "sm90a_wgmma: fallback module load failed ("
+                             (str (car fb)) ")"))
+              (rt-cuda-sm90a-wgmma-free ctx ws))
+        (let* ((ws1 (c/sm90-with-mod-fb ws (cdr fb)))
+               (loaded90 (if (c/sm90-has-sm90a ws1)
+                           (c/hctx-module-load ctx
+                                    (c/hctx-ptx-source ctx
+                                             "sm90a_wgmma"))
+                           (cons 1 0)))
+               (ws2 (cond
+                      ((not (c/sm90-has-sm90a ws1)) ws1)
+                      ((fx= (car loaded90) 0)
+                       (c/sm90-with-mod-sm90a ws1 (cdr loaded90)))
+                      (t (c/sm90-with-has-sm90a ws1 nil))))
+               (ready (sm90-load-specs
+                        ctx ws2
+                        (append (attn-specs 0 0 nil) (ggemm-specs 0 nil)))))
+          (if (null ready)
+            (cons (cons nil "sm90a_wgmma: missing kernel symbol")
+                  (rt-cuda-sm90a-wgmma-free ctx ws2))
+            (let ((with-hsoc (if (c/sm90-has-sm90a ready)
+                               (rt-hopper-soc-90a-init ctx ready)
+                               ready)))
+              (cons (cons t "")
+                    (c/sm90-with-initialized with-hsoc t))))))))
+
+  ;; Exact integer product bound for positive dimensions.
+  (def- mul-le-p ((a int) (b int) (lim int)) -> bool (<= (* a b) lim))
+
+  ;; Jagged-attention dtype table index, or -1.
+  (def- jagged-ti ((in-dt i64) (out-dt i64)) -> i64
+    (cond ((and (fx= in-dt 0) (fx= out-dt 0)) 0)
+          ((and (fx= in-dt 1) (fx= out-dt 0)) 1)
+          ((and (fx= in-dt 1) (fx= out-dt 1)) 2)
+          (t -1)))
+
+  ;; Plans jagged attention with the old validation order and geometry.
+  (def- plan-jagged ((ws c/Sm90) (in-dt i64) (out-dt i64) (hd i64) (q int)
+                     (k int) (v int) (cu-q int) (cu-k int) (out int)
+                     (lse int) (b int) (tq int) (tk int) (mq int)
+                     (heads int) (hkv int) (mode i64)) -> JaggedPlan
+    (let ((bad (make-jaggedplan -1 0 0 nil 0 0 0 0 0 0 0 0))
+          (di (sm90-dim-idx hd)))
+      (cond
+        ((or (fx< di 0) (= q 0) (= k 0) (= v 0) (= cu-q 0) (= cu-k 0)
+             (= out 0))
+         bad)
+        ((or (<= heads 0) (<= hkv 0) (not (= (mod heads hkv) 0)) (< b 0)
+             (< tq 0) (< tk 0) (< mq 0) (fx< mode 0) (fx> mode 3))
+         bad)
+        ((not (and (c/align-p cu-q 4) (c/align-p cu-k 4) (c/align-p lse 4)))
+         bad)
+        ((and (fx= in-dt 0)
+              (not (and (c/align-p q 2) (c/align-p k 2) (c/align-p v 2))))
+         bad)
+        ((and (fx= out-dt 0) (not (c/align-p out 2))) bad)
+        ((fx< (jagged-ti in-dt out-dt) 0) bad)
+        ((or (= b 0) (= tq 0) (= mq 0))
+         (make-jaggedplan 0 (jagged-ti in-dt out-dt) di nil 0 0 0 0 0 0 0 0))
+        (t (plan-jagged-geometry ws in-dt out-dt hd q k v b tq tk mq heads
+                                 hkv di)))))
+
+  ;; Jagged geometry after basic validation.
+  (def- plan-jagged-geometry ((ws c/Sm90) (in-dt i64) (out-dt i64) (hd i64)
+                              (q int) (k int) (v int) (b int) (tq int)
+                              (tk int) (mq int) (heads int) (hkv int)
+                              (di i64)) -> JaggedPlan
+    (let* ((qt (/ (+ mq 63) 64)) (is-fp8 (fx= in-dt 1)))
+      (if (or (not (mul-le-p b heads 2147483647)) (> qt 65535))
+        (make-jaggedplan -1 0 0 nil 0 0 0 0 0 0 0 0)
+        (let* ((d128 (fx= hd 128)) (qt128 (/ (+ mq 127) 128))
+               (gqa (/ heads hkv))
+               (d128-ok (or (not d128)
+                            (and (mul-le-p b hkv 65535)
+                                 (mul-le-p gqa qt128 2147483647))))
+               (use90 (and (c/sm90-has-sm90a ws) d128-ok (> tk 0)
+                           (c/align-p q 16) (c/align-p k 16) (c/align-p v 16)
+                           (<= tq 2147483647) (<= tk 2147483647))))
+          (make-jaggedplan
+            1 (jagged-ti in-dt out-dt) di use90
+            (c/int-to-i64 (if d128 (* gqa qt128) (* b heads)))
+            (c/int-to-i64 (if d128 (* b hkv) qt))
+            (if d128 384 128) (sm90-attn-smem is-fp8 hd)
+            (c/int-to-i64 (* b heads)) (c/int-to-i64 qt)
+            (if (fx= hd 256) 256 128)
+            (fb-attn-smem (and (c/sm90-has-sm89 ws) is-fp8) hd))))))
+
+  ;; rt_cuda_sm90a_jagged_attn_fwd.
+  (def (rt-cuda-sm90a-jagged-attn-fwd !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (in-dt i64) (out-dt i64) (hd i64)
+       (q int) (k int) (v int) (cu-q int) (cu-k int) (out int) (lse int)
+       (b int) (tq int) (tk int) (mq int) (heads int) (hkv int)
+       (eff f64) (out-scale f64) (mode i64)) -> (pair i64 c/Sm90) !e
+    (if (or (not (c/sm90-initialized ws)) (not (c/f32-bits-finite-p eff))
+            (not (c/f32-bits-finite-p out-scale)))
+      (cons 1 ws)
+      (let ((plan (plan-jagged ws in-dt out-dt hd q k v cu-q cu-k out lse b
+                               tq tk mq heads hkv mode)))
+        (cond
+          ((fx< (jaggedplan-rc plan) 0) (cons 1 ws))
+          ((fx= (jaggedplan-rc plan) 0) (cons 0 ws))
+          (t
+           (let* ((tmaps (if (jaggedplan-use90 plan)
+                           (tma-qkv-3d ctx (fx= in-dt 1) hd heads hkv tq tk
+                                       q k v)
+                           nil))
+                  (use90 (not (null tmaps)))
+                  (name (sm90-kernel-symbol 0 use90 (c/sm90-has-sm89 ws)
+                                            (jaggedplan-ti plan)
+                                            (jaggedplan-di plan)))
+                  (args (list (if use90 (c/ktmap (nth 0 tmaps)) (c/kptr q))
+                              (if use90 (c/ktmap (nth 1 tmaps)) (c/kptr k))
+                              (if use90 (c/ktmap (nth 2 tmaps)) (c/kptr v))
+                              (c/kptr cu-q) (c/kptr cu-k) (c/kptr out)
+                              (c/kptr lse) (c/ki64 b) (c/ki64 tq) (c/ki64 tk)
+                              (c/ki64 heads) (c/ki64 hkv) (c/kf32 eff)
+                              (c/kf32 out-scale) (c/ki32 mode))))
+             (cons (c/hctx-launch ctx
+                     (c/launch-spec
+                       (sm90-fn ws name) name
+                       (if use90 (jaggedplan-gx plan) (jaggedplan-fb-gx plan))
+                       (if use90 (jaggedplan-gy plan) (jaggedplan-fb-gy plan))
+                       1
+                       (if use90 (jaggedplan-bx plan) (jaggedplan-fb-bx plan))
+                       1 1
+                       (if use90 (jaggedplan-smem plan)
+                           (jaggedplan-fb-smem plan))
+                       (c/hctx-stream ctx) args))
+                   ws)))))))
+
+  ;; Plans dense BSHD FA3 and chooses 4D microkernels or legacy 3D TMA.
+  (def- plan-dense ((is-fp8 bool) (hsoc-ok bool) (leg-ok bool) (pos-sc bool)
+                    (hd i64) (q int) (k int) (v int) (out int) (lse int)
+                    (nrm int) (b int) (sq int) (sk int) (heads int)
+                    (hkv int) (sms i64) (causal i64)) -> DensePlan
+    (let ((bad (make-denseplan -1 0 0 0 0 0 0 0)))
+      (cond
+        ((or (= q 0) (= k 0) (= v 0) (= out 0)) bad)
+        ((or (<= b 0) (<= sq 0) (<= sk 0) (<= heads 0) (<= hkv 0)
+             (not (= (mod heads hkv) 0)))
+         bad)
+        ((and is-fp8
+              (or (not (fx= hd 128)) (< sq 128) (< sk 128) (not pos-sc)
+                  (and (not (fx= causal 0)) (not (= sq sk)))))
+         bad)
+        ((or (not (and (c/align-p q 16) (c/align-p k 16) (c/align-p v 16)))
+             (not (c/align-p out 2)) (not (c/align-p lse 4))
+             (and (not is-fp8) (not (c/align-p nrm 8))))
+         bad)
+        ((or (not (mul-le-p b sq 2147483647))
+             (not (mul-le-p b sk 2147483647))
+             (not (mul-le-p b hkv 65535))
+             (not (mul-le-p b heads 2147483647)))
+         bad)
+        ((fx= hd 64)
+         (let* ((qt64 (/ (+ sq 63) 64))
+                (leg64 (or (= b 1)
+                           (and (= (mod sk 64) 0) (= (mod sq 64) 0)))))
+           (if (or (not leg-ok) (not leg64) (> qt64 65535))
+             bad
+             (make-denseplan 1 (c/int-to-i64 (* b heads))
+                             (c/int-to-i64 qt64) 128 (sm90-attn-smem nil 64)
+                             (* b sq) (* b sk) (c/int-to-i64 (* b heads))))))
+        (t (plan-dense-128 is-fp8 hsoc-ok leg-ok pos-sc b sq sk heads hkv
+                           sms causal)))))
+
+  ;; Dense D=128 geometry and persistent-grid choice.
+  (def- plan-dense-128 ((is-fp8 bool) (hsoc-ok bool) (leg-ok bool)
+                        (pos-sc bool) (b int) (sq int) (sk int) (heads int)
+                        (hkv int) (sms i64) (causal i64)) -> DensePlan
+    (let* ((qt128 (/ (+ sq 127) 128)) (gqa (/ heads hkv))
+           (bh (* b heads)))
+      (if (or (not (mul-le-p gqa qt128 2147483647))
+              (not (mul-le-p bh qt128 2147483647)))
+        (make-denseplan -1 0 0 0 0 0 0 0)
+        (let* ((nwork (* bh qt128)) (smv (if (fx> sms 0) sms 132))
+               (gxp (if (< nwork smv) nwork smv))
+               (tma4 (and (mul-le-p sq heads 4294967295)
+                          (mul-le-p sk hkv
+                                    (if is-fp8 8589934591 4294967295))))
+               (leg3d (or (= b 1)
+                          (and (= (mod sk 128) 0) (= (mod sq 64) 0))))
+               (rc (cond
+                     ((and tma4 hsoc-ok pos-sc
+                           (not (and (not (fx= causal 0)) (not (= sq sk))))
+                           (>= sq 128) (>= sk 128)
+                           (or (<= sk 4096) (not leg3d)))
+                      2)
+                     ((or (not leg3d) (and is-fp8 (not leg-ok))) -1)
+                     (t 1))))
+          (make-denseplan rc
+                          (c/int-to-i64 (if is-fp8 (* gqa qt128) gxp))
+                          (c/int-to-i64 (if is-fp8 (* b hkv) 1))
+                          384 (sm90-attn-smem is-fp8 128) (* b sq) (* b sk)
+                          (c/int-to-i64 gxp))))))
+
+  ;; Modular 384-thread launch with function selection and counters.
+  (def- (hsoc-launch384 !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (name str)
+                             (counter str) (gx i64) (smem i64)
+                             (args (list any))) -> (pair i64 c/Sm90) !e
+    (let ((fn (map-get-or (c/hsoc-fns (c/sm90-hsoc ws)) name 0)))
+      (if (or (not (c/hctx-has-launch ctx)) (not (c/launch-ok-p gx 1 1 args))
+              (not (c/hsoc-ready (c/sm90-hsoc ws))) (= fn 0))
+        (cons -1 ws)
+        (let ((rc (c/hctx-launch ctx
+                           (c/launch-spec fn name gx 1 1 384 1 1 smem
+                                          (c/hctx-stream ctx) args))))
+          (cons rc (if (fx= rc 0) (c/counter-bump ws counter) ws))))))
+
+  ;; rt_hopper_soc_fa3_bf16_launch.
+  (def (rt-hopper-soc-fa3-bf16-launch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (tmq int) (tmk int) (tmv int)
+       (tmo int) (out int) (lse int) (nrm int) (b i64) (sq i64) (sk i64)
+       (heads i64) (hkv i64) (eff f64) (mode i64) (use-tma-o i64)
+       (gx i64)) -> (pair i64 c/Sm90) !e
+    (hsoc-launch384 ctx ws "alien_hopper_fa3_bf16_s2q2"
+                    "hsoc_fa3_bf16_launches" gx 230400
+                    (list (c/ktmap tmq) (c/ktmap tmk) (c/ktmap tmv)
+                          (c/ktmap tmo) (c/kptr out) (c/kptr lse)
+                          (c/kptr nrm) (c/ki32 b) (c/ki32 sq) (c/ki32 sk)
+                          (c/ki32 heads) (c/ki32 hkv) (c/kf32 eff)
+                          (c/ki32 mode) (c/ki32 use-tma-o))))
+
+  ;; rt_hopper_soc_fa3_fp8_launch.
+  (def (rt-hopper-soc-fa3-fp8-launch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (tmq int) (tmk int) (tmv int)
+       (tmo int) (out int) (lse int) (b i64) (sq i64) (sk i64)
+       (heads i64) (hkv i64) (eff f64) (out-scale f64) (causal i64)
+       (use-tma-o i64) (gx i64)) -> (pair i64 c/Sm90) !e
+    (hsoc-launch384 ctx ws "alien_hopper_fa3_fp8_bc128"
+                    "hsoc_fa3_fp8_launches" gx 230400
+                    (list (c/ktmap tmq) (c/ktmap tmk) (c/ktmap tmv)
+                          (c/ktmap tmo) (c/kptr out) (c/kptr lse)
+                          (c/ki32 b) (c/ki32 sq) (c/ki32 sk) (c/ki32 heads)
+                          (c/ki32 hkv) (c/kf32 eff) (c/kf32 out-scale)
+                          (c/ki32 causal) (c/ki32 use-tma-o))))
+
+  ;; rt_hopper_soc_ggemm_launch.
+  (def (rt-hopper-soc-ggemm-launch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (is-fp8 bool) (tmx int) (tmw int)
+       (tmo int) (offs int) (bias int) (alpha int) (out int) (g i64)
+       (tm i64) (k i64) (n i64) (ab f64) (out-inv f64) (ep i64) (bf i64)
+       (flags i64) (sms i64)) -> (pair i64 c/Sm90) !e
+    (hsoc-launch384 ctx ws
+                    (if is-fp8 "alien_hopper_ggemm_fp8_c1"
+                        "alien_hopper_ggemm_bf16_c1")
+                    "hsoc_gg_launches" sms 230400
+                    (list (c/ktmap tmx) (c/ktmap tmw) (c/ktmap tmo)
+                          (c/kptr offs) (c/kptr bias) (c/kptr alpha)
+                          (c/kptr out) (c/ki32 g) (c/ki32 tm) (c/ki32 k)
+                          (c/ki32 n) (c/kf32 ab) (c/kf32 out-inv)
+                          (c/ki32 ep) (c/ki32 bf) (c/ki32 flags))))
+
+  ;; Encodes tensor-map requests in order, returning nil on the first failure.
+  (def- (tmap-encode-all !e) ((ctx (c/HCtx !e)) (reqs (list c/Tmap))
+                              (acc (list int))) -> (list int) !e
+    (if (null reqs)
+      (reverse acc)
+      (let ((r (tmap-enc ctx (car reqs))))
+        (if (car r)
+          (tmap-encode-all ctx (cdr reqs) (cons (cdr r) acc))
+          nil))))
+
+  ;; True when a dimension is positive and fits the kernel's 32-bit argument.
+  (def- dim32-p ((n int)) -> bool (and (> n 0) (<= n 2147483647)))
+
+  ;; True when 4D attention dimensions fit the kernel arguments and the byte
+  ;; strides of every tensor map fit 64 bits. 256 is the widest row in bytes.
+  (def- dims-4d-ok-p ((b int) (sq int) (sk int) (heads int) (hkv int)) -> bool
+    (and (dim32-p b) (dim32-p sq) (dim32-p sk) (dim32-p heads) (dim32-p hkv)
+         (mul-le-p (* 256 heads) sq 18446744073709551615)
+         (mul-le-p (* 256 hkv) sk 18446744073709551615)))
+
+  ;; rt_hopper_soc_fa3_4d_dispatch with 4D Q, K, V, and optional output maps.
+  (def (rt-hopper-soc-fa3-4d-dispatch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (is-fp8 bool) (q int) (k int) (v int)
+       (out int) (lse int) (nrm int) (b int) (sq int) (sk int)
+       (heads int) (hkv int) (eff f64) (out-scale f64) (causal i64)
+       (gx i64)) -> (pair i64 c/Sm90) !e
+    (if (or (not (c/hctx-hsoc-enabled ctx)) (= (c/sm90-fn-tmap ws) 0)
+            (not (dims-4d-ok-p b sq sk heads hkv)))
+      (cons -1 ws)
+      (let* ((eb (if is-fp8 1 2)) (s0 (* 128 eb)) (sq1 (* s0 heads))
+             (sq2 (* sq1 sq)) (sk1 (* s0 hkv)) (sk2 (* sk1 sk))
+             (so1 (* 256 heads)) (so2 (* so1 sq)) (dt (if is-fp8 0 9))
+             (sw-qk (if is-fp8 2 3)) (sw-v (if is-fp8 0 3))
+             (estr (list 1 1 1 1))
+             (reqs (list
+                     (c/make-tmap dt 4 q (list 128 heads sq b)
+                                  (list s0 sq1 sq2) (list 64 1 64 1) estr 0
+                                  sw-qk 2 0)
+                     (c/make-tmap dt 4 k (list 128 hkv sk b)
+                                  (list s0 sk1 sk2) (list 64 1 128 1) estr 0
+                                  sw-qk 2 0)
+                     (c/make-tmap dt 4 v (list 128 hkv sk b)
+                                  (list s0 sk1 sk2) (list 64 1 128 1) estr 0
+                                  sw-v 2 0)))
+             (tms (tmap-encode-all ctx reqs nil)))
+        (if (null tms)
+          (cons -1 ws)
+          (let* ((can-o (and (c/align-p out 16) (= (mod sq 64) 0)))
+                 (ro (if can-o
+                       (tmap-enc ctx
+                                 (c/make-tmap 9 4 out (list 128 heads sq b)
+                                              (list 256 so1 so2)
+                                              (list 64 1 64 1) estr 0 3 2 0))
+                       (cons nil 0)))
+                 (uo (if (car ro) 1 0)) (tmo (if (car ro) (cdr ro) 0)))
+            (if is-fp8
+              (rt-hopper-soc-fa3-fp8-launch
+                ctx ws (nth 0 tms) (nth 1 tms) (nth 2 tms) tmo out lse
+                (c/int-to-i64 b) (c/int-to-i64 sq) (c/int-to-i64 sk)
+                (c/int-to-i64 heads) (c/int-to-i64 hkv) eff out-scale causal
+                uo gx)
+              (rt-hopper-soc-fa3-bf16-launch
+                ctx ws (nth 0 tms) (nth 1 tms) (nth 2 tms) tmo out lse nrm
+                (c/int-to-i64 b) (c/int-to-i64 sq) (c/int-to-i64 sk)
+                (c/int-to-i64 heads) (c/int-to-i64 hkv) eff causal uo
+                gx)))))))
+
+  ;; Dense BSHD dispatch shared by BF16 and FP8 entrypoints.
+  (def- (dense-bshd !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (is-fp8 bool) (q int)
+                         (k int) (v int) (out int) (lse int) (nrm int)
+                         (b int) (sq int) (sk int) (heads int) (hkv int)
+                         (eff f64) (out-scale f64) (causal i64))
+      -> (pair i64 c/Sm90) !e
+    (let* ((rdy (and (c/sm90-initialized ws) (c/sm90-has-sm90a ws)
+                     (not (= (c/sm90-fn-tmap ws) 0))))
+           (hd (if (and (not is-fp8) (not (fx= (fxand causal 2) 0))) 64 128))
+           (di (if (fx= hd 64) 0 1)) (c32 (fxand causal 1))
+           (hsoc-name (if is-fp8 "alien_hopper_fa3_fp8_bc128"
+                          "alien_hopper_fa3_bf16_s2q2"))
+           (leg-name (sm90-kernel-symbol 0 t (c/sm90-has-sm89 ws)
+                                         (if is-fp8 1 0) di))
+           (hsoc-ok (and rdy (c/hsoc-ready (c/sm90-hsoc ws))
+                         (not (= (map-get-or (c/hsoc-fns (c/sm90-hsoc ws))
+                                             hsoc-name 0)
+                                 0))
+                         (rt-hopper-soc-fa3-enabled ctx)))
+           (leg-ok (and rdy (not (= (sm90-fn ws leg-name) 0))))
+           (eff32 (f32-bits->f64 (f64->f32-bits eff)))
+           (pos-sc (let ((u (f64->f32-bits eff)))
+                     (and (fx> u 0) (fx< u 2139095040)))))
+      (if (or (not rdy) (not (c/f32-bits-finite-p eff))
+              (and is-fp8 (not (c/f32-bits-finite-p out-scale)))
+              (not (c/f32-bits-finite-p
+                     (* eff32 (f32-bits->f64 (f64->f32-bits 1.44269504089))))))
+        (cons -1 ws)
+        (let ((plan (plan-dense is-fp8 hsoc-ok leg-ok pos-sc hd q k v out lse
+                                nrm b sq sk heads hkv (c/sm90-num-sms ws)
+                                c32)))
+          (cond
+            ((fx< (denseplan-rc plan) 0) (cons -1 ws))
+            ((fx= (denseplan-rc plan) 2)
+             (rt-hopper-soc-fa3-4d-dispatch
+               ctx ws is-fp8 q k v out lse (if is-fp8 0 nrm) b sq sk heads
+               hkv eff out-scale c32 (denseplan-gxp plan)))
+            (t (dense-legacy ctx ws is-fp8 hd leg-name q k v out lse nrm b
+                             heads hkv eff out-scale c32 plan)))))))
+
+  ;; Legacy 3D-TMA dense launch and its launch counter.
+  (def- (dense-legacy !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (is-fp8 bool)
+                           (hd i64) (name str) (q int) (k int) (v int)
+                           (out int) (lse int) (nrm int) (b int)
+                           (heads int) (hkv int) (eff f64) (out-scale f64)
+                           (c32 i64) (plan DensePlan))
+      -> (pair i64 c/Sm90) !e
+    (let ((tms (tma-qkv-3d ctx is-fp8 hd heads hkv (denseplan-tq plan)
+                           (denseplan-tk plan) q k v)))
+      (if (null tms)
+        (cons -1 ws)
+        (let ((rc (c/hctx-launch ctx
+                    (c/launch-spec
+                      (sm90-fn ws name) name (denseplan-gx plan)
+                      (denseplan-gy plan) 1 (denseplan-bx plan) 1 1
+                      (denseplan-smem plan) (c/hctx-stream ctx)
+                      (list (c/ktmap (nth 0 tms)) (c/ktmap (nth 1 tms))
+                            (c/ktmap (nth 2 tms)) (c/kptr 0)
+                            (c/kptr (if is-fp8 0 nrm)) (c/kptr out)
+                            (c/kptr lse) (c/ki64 b)
+                            (c/ki64 (denseplan-tq plan))
+                            (c/ki64 (denseplan-tk plan)) (c/ki64 heads)
+                            (c/ki64 hkv) (c/kf32 eff) (c/kf32 out-scale)
+                            (c/ki32 c32))))))
+          (cons rc (if (fx= rc 0)
+                     (c/counter-bump ws (if is-fp8 "legacy_fa3_fp8_launches"
+                                            "legacy_fa3_bf16_launches"))
+                     ws))))))
+
+  ;; rt_cuda_sm90a_dense_bshd_attn_fwd. Causal bit 1 selects D=64.
+  (def (rt-cuda-sm90a-dense-bshd-attn-fwd !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (q int) (k int) (v int) (out int)
+       (lse int) (nrm int) (b int) (sq int) (sk int) (heads int)
+       (hkv int) (eff f64) (causal i64)) -> (pair i64 c/Sm90) !e
+    (dense-bshd ctx ws nil q k v out lse nrm b sq sk heads hkv eff 1.0
+                causal))
+
+  ;; rt_cuda_sm90a_dense_bshd_attn_fp8_fwd.
+  (def (rt-cuda-sm90a-dense-bshd-attn-fp8-fwd !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (q int) (k int) (v int) (out int)
+       (lse int) (b int) (sq int) (sk int) (heads int) (hkv int)
+       (eff f64) (out-scale f64) (causal bool)) -> (pair i64 c/Sm90) !e
+    (dense-bshd ctx ws t q k v out lse 0 b sq sk heads hkv eff out-scale
+                (if causal 1 0)))
+
+  ;; Grouped-GEMM dtype table index, or -1.
+  (def- ggemm-ti ((in-dt i64) (out-dt i64)) -> i64
+    (cond ((and (fx= in-dt 0) (fx= out-dt 0)) 0)
+          ((and (fx= in-dt 0) (fx= out-dt 2)) 1)
+          ((and (fx= in-dt 1) (fx= out-dt 0)) 2)
+          ((and (fx= in-dt 1) (fx= out-dt 2)) 3)
+          ((and (fx= in-dt 1) (fx= out-dt 1)) 4)
+          (t -1)))
+
+  ;; Plans persistent grouped GEMM across microkernel, legacy, and fallback.
+  (def- plan-ggemm ((ws c/Sm90) (hsoc-ok bool) (bias-f32 bool) (in-dt i64)
+                    (out-dt i64) (x int) (w int) (offs int) (bias int)
+                    (alpha int) (out int) (g int) (tm int) (k int) (n int)
+                    (ep i64)) -> GgemmPlan
+    (let ((bad (make-ggemmplan -1 0 0 0 0 0 0 0 0 0 0 nil)))
+      (cond
+        ((or (= x 0) (= w 0) (= offs 0) (= out 0) (< g 0) (< tm 0) (< k 0)
+             (< n 0) (fx< ep 0) (fx> ep 3))
+         bad)
+        ((and (fx= in-dt 0)
+              (not (and (c/align-p x 2) (c/align-p w 2))))
+         bad)
+        ((not (and (c/align-p offs 4) (c/align-p alpha 4))) bad)
+        ((and bias-f32 (not (c/align-p bias 4))) bad)
+        ((and (not bias-f32) (not (c/align-p bias 2))) bad)
+        ((and (fx= out-dt 2) (not (c/align-p out 4))) bad)
+        ((and (fx= out-dt 0) (not (c/align-p out 2))) bad)
+        ((fx< (ggemm-ti in-dt out-dt) 0) bad)
+        ((or (= g 0) (= tm 0) (= n 0))
+         (make-ggemmplan 0 (ggemm-ti in-dt out-dt) 0 0 0 0 0 0 0 0 0 nil))
+        (t
+         (let* ((is-fp8 (fx= in-dt 1)) (eb (if is-fp8 1 2))
+                (smv (if (fx> (c/sm90-num-sms ws) 0) (c/sm90-num-sms ws) 108))
+                (ke (* k eb)) (ne (* n eb))
+                (tma-ok (and (c/sm90-has-sm90a ws) (> k 0) (<= k 2147483647)
+                             (c/align-p x 16) (c/align-p w 16)
+                             (= (mod ke 16) 0) (<= tm 2147483647)
+                             (<= n 2147483647) (<= g 2147483647)
+                             (mul-le-p k ne 1099511627775)))
+                (odc (cond ((fx= out-dt 0) 0) ((fx= out-dt 2) 1) (t 2)))
+                (flags (fxor (if (> n 8192) 2 0) (fxshl odc 2)))
+                (tmo-ok (and (fx= out-dt 0) (c/align-p out 16)
+                             (= (mod (* n 2) 16) 0) (>= n 64) (>= tm 64))))
+           (make-ggemmplan (cond ((not tma-ok) 3) (hsoc-ok 2) (t 1))
+                           (ggemm-ti in-dt out-dt) (if is-fp8 0 9) smv 384
+                           148480 (fxshl smv 1) 256 eb
+                           (if is-fp8 128 64) flags tmo-ok))))))
+
+  ;; rt_cuda_sm90a_grouped_gemm.
+  (def (rt-cuda-sm90a-grouped-gemm !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (in-dt i64) (out-dt i64)
+       (bias-f32 bool) (x int) (w int) (offs int) (bias int) (alpha int)
+       (out int) (g int) (tm int) (k int) (n int) (ab f64) (out-inv f64)
+       (ep i64)) -> (pair i64 c/Sm90) !e
+    (let* ((is-fp8 (fx= in-dt 1)) (rdy (c/sm90-initialized ws))
+           (hsoc-name (if is-fp8 "alien_hopper_ggemm_fp8_c1"
+                          "alien_hopper_ggemm_bf16_c1"))
+           (hsoc-ok (and rdy (c/hsoc-ready (c/sm90-hsoc ws))
+                         (not (= (map-get-or (c/hsoc-fns (c/sm90-hsoc ws))
+                                             hsoc-name 0)
+                                 0))
+                         (not (c/env-is ctx "ALIEN_ML_DISABLE_HSOC_GG" "1")))))
+      (if (or (not rdy) (not (c/f32-bits-finite-p ab))
+              (not (c/f32-bits-finite-p out-inv)))
+        (cons 1 ws)
+        (let ((plan (plan-ggemm ws hsoc-ok bias-f32 in-dt out-dt x w offs
+                                bias alpha out g tm k n ep)))
+          (cond
+            ((fx< (ggemmplan-rc plan) 0) (cons 1 ws))
+            ((fx= (ggemmplan-rc plan) 0) (cons 0 ws))
+            (t (ggemm-dispatch ctx ws is-fp8 bias-f32 x w offs bias alpha out
+                               g tm k n ab out-inv ep plan)))))))
+
+  ;; Encodes grouped-GEMM X and W maps when the plan allows TMA.
+  (def- (ggemm-tmaps !e) ((ctx (c/HCtx !e)) (x int) (w int) (g int) (tm int)
+                          (k int) (n int) (plan GgemmPlan))
+      -> (list int) !e
+    (let ((dims (if (or (fx= (ggemmplan-rc plan) 1)
+                        (fx= (ggemmplan-rc plan) 2))
+                  (ggemm-tma-dims (ggemmplan-eb plan)
+                                  (ggemmplan-box-k plan) g tm k n)
+                  nil)))
+      (if (null dims)
+        nil
+        (let ((estr (list 1 1 1)))
+          (tmap-encode-all
+            ctx
+            (list (c/make-tmap (ggemmplan-tdt plan) 2 x (list k tm)
+                               (list (nth 0 dims))
+                               (list (ggemmplan-box-k plan) 128) estr 0 3 2 0)
+                  (c/make-tmap (ggemmplan-tdt plan) 3 w (list k n g)
+                               (list (nth 0 dims) (nth 1 dims))
+                               (list (ggemmplan-box-k plan) 128 1) estr 0 3
+                               2 0))
+            nil)))))
+
+  ;; Grouped-GEMM microkernel, legacy TMA, and fallback launches.
+  (def- (ggemm-dispatch !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (is-fp8 bool)
+                             (bias-f32 bool) (x int) (w int) (offs int)
+                             (bias int) (alpha int) (out int) (g int)
+                             (tm int) (k int) (n int) (ab f64) (out-inv f64)
+                             (ep i64) (plan GgemmPlan))
+      -> (pair i64 c/Sm90) !e
+    (let* ((tms (ggemm-tmaps ctx x w g tm k n plan)) (use90 (not (null tms)))
+           (bf (if bias-f32 1 0)))
+      (if (and use90 (fx= (ggemmplan-rc plan) 2))
+        (let* ((ro (if (ggemmplan-tmo-ok plan)
+                       (tmap-enc ctx
+                                 (c/make-tmap 9 2 out (list n tm)
+                                              (list (* n 2)) (list 64 64)
+                                              (list 1 1 1) 0 3 2 0))
+                       (cons nil 0)))
+               (flags (if (car ro) (fxor (ggemmplan-flags plan) 1)
+                          (ggemmplan-flags plan))))
+          (rt-hopper-soc-ggemm-launch
+            ctx ws is-fp8 (nth 0 tms) (nth 1 tms) (if (car ro) (cdr ro) 0)
+            offs bias alpha out (c/int-to-i64 g) (c/int-to-i64 tm)
+            (c/int-to-i64 k) (c/int-to-i64 n) ab out-inv ep bf flags
+            (ggemmplan-gx plan)))
+        (let* ((name (sm90-kernel-symbol 1 use90 (c/sm90-has-sm89 ws)
+                                         (ggemmplan-ti plan) 0))
+               (rc (c/hctx-launch ctx
+                     (c/launch-spec
+                       (sm90-fn ws name) name
+                       (if use90 (ggemmplan-gx plan) (ggemmplan-fb-gx plan))
+                       1 1
+                       (if use90 (ggemmplan-bx plan) (ggemmplan-fb-bx plan))
+                       1 1 (if use90 (ggemmplan-smem plan) 0)
+                       (c/hctx-stream ctx)
+                       (list (if use90 (c/ktmap (nth 0 tms)) (c/kptr x))
+                             (if use90 (c/ktmap (nth 1 tms)) (c/kptr w))
+                             (c/kptr offs) (c/kptr bias) (c/kptr alpha)
+                             (c/kptr out) (c/ki64 g) (c/ki64 tm) (c/ki64 k)
+                             (c/ki64 n) (c/kf32 ab) (c/kf32 out-inv)
+                             (c/ki32 ep) (c/ki32 bf))))))
+          (cons rc (if (fx= rc 0)
+                     (c/counter-bump ws (if use90 "legacy_gg_tma_launches"
+                                            "legacy_gg_fb_launches"))
+                     ws))))))
+
+  ;; rt_hopper_soc_dense_fp8_dispatch.
+  (def (rt-hopper-soc-dense-fp8-dispatch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (sms i64) (a int) (b int) (out int)
+       (sca int) (scb int) (m int) (n int) (k int) (alpha f64))
+      -> (pair i64 c/Sm90) !e
+    (if (or (not (c/hctx-hsoc-enabled ctx)) (= (c/sm90-fn-tmap ws) 0)
+            (not (c/hsoc-ready (c/sm90-hsoc ws)))
+            (= (map-get-or (c/hsoc-fns (c/sm90-hsoc ws))
+                           "alien_hopper_ggemm_fp8_c1" 0)
+               0)
+            (c/env-is ctx "ALIEN_ML_DISABLE_HSOC_GG" "1")
+            (< m 2048) (< n 2048) (< k 2048)
+            (> m 2147483647) (> n 2147483647) (> k 2147483647)
+            (not (= (mod k 128) 0)) (not (= (mod n 64) 0))
+            (= a 0) (= b 0) (= out 0)
+            (not (and (c/align-p a 16) (c/align-p b 16) (c/align-p out 16)))
+            (not (and (c/align-p sca 4) (c/align-p scb 4)))
+            (not (c/f32-bits-finite-p alpha))
+            (> (* k n) 1099511627775))
+      (cons -1 ws)
+      (let* ((estr (list 1 1 1 1))
+             (tms (tmap-encode-all
+                    ctx
+                    (list (c/make-tmap 0 2 a (list k m) (list k)
+                                       (list 128 128) estr 0 3 2 0)
+                          (c/make-tmap 0 3 b (list k n 1)
+                                       (list k (* k n)) (list 128 128 1)
+                                       estr 0 3 2 0)
+                          (c/make-tmap 9 2 out (list n m) (list (* n 2))
+                                       (list 64 64) estr 0 3 2 0))
+                    nil)))
+        (if (null tms)
+          (cons -1 ws)
+          (rt-hopper-soc-ggemm-launch
+            ctx ws t (nth 0 tms) (nth 1 tms) (nth 2 tms) 0 sca scb out 1
+            (c/int-to-i64 m) (c/int-to-i64 k) (c/int-to-i64 n) alpha 1.0 0 0
+            (if (> n 8192) 3 1) sms)))))
+
+  ;; rt_cuda_sm90a_dense_fp8_gemm.
+  (def (rt-cuda-sm90a-dense-fp8-gemm !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (a int) (b int) (out int) (sca int)
+       (scb int) (m int) (n int) (k int) (alpha f64))
+      -> (pair i64 c/Sm90) !e
+    (if (not (and (c/sm90-initialized ws) (c/sm90-has-sm90a ws)))
+      (cons -1 ws)
+      (rt-hopper-soc-dense-fp8-dispatch
+        ctx ws
+        (if (and (fx> (c/sm90-num-sms ws) 0)
+                 (fx<= (c/sm90-num-sms ws) 2147483647))
+          (c/sm90-num-sms ws)
+          132)
+        a b out sca scb m n k alpha)))
+
+  ;; Loads the RMSNorm module after the state and capability gates pass.
+  (def- (rms-load !e) ((ctx (c/HCtx !e)) (ws c/Sm90)) -> c/Sm90 !e
+    (let ((loaded (c/hctx-module-load ctx
+                           (c/hctx-ptx-source ctx
+                                    "hopper_soc_rms"))))
+      (if (or (not (fx= (car loaded) 0)) (= (cdr loaded) 0))
+        (c/sm90-with-rms ws (c/make-rms 0 0 0 -1))
+        (let* ((f8 (c/hctx-module-get-fn ctx (cdr loaded)
+                            "alien_hopper_res_rmsnorm_bf16_d8192"))
+               (fg (if (fx= (car f8) 0)
+                     (c/hctx-module-get-fn ctx (cdr loaded)
+                              "alien_hopper_res_rmsnorm_bf16_gen")
+                     (cons 1 0))))
+          (if (or (not (fx= (car f8) 0)) (not (fx= (car fg) 0))
+                  (= (cdr f8) 0) (= (cdr fg) 0))
+            (progn
+              (if (c/hctx-has-module-unload ctx)
+                (c/hctx-module-unload ctx (cdr loaded))
+                0)
+              (c/sm90-with-rms ws (c/make-rms 0 0 0 -1)))
+            (c/sm90-with-rms ws (c/make-rms (cdr loaded) (cdr f8) (cdr fg)
+                                            1)))))))
+
+  ;; Lazy RMSNorm loader with cached, transient-capture, and permanent
+  ;; ineligible states.
+  (def- (rms-ensure !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (capturing bool))
+      -> c/Sm90 !e
+    (let* ((state (c/rms-state (c/sm90-rms ws)))
+           (st-ok (and (c/hctx-loaded ctx) (not (c/hctx-mock ctx))
+                       (not (c/hctx-poisoned ctx))
+                       (not (c/hctx-capture-stuck ctx))))
+           (has-fns (and (c/hctx-has-device-attr ctx)
+                         (c/hctx-has-module-load ctx)
+                         (c/hctx-has-module-get-fn ctx))))
+      (cond
+        ((not st-ok) ws)
+        ((fx= state 1) ws)
+        ((fx< state 0) ws)
+        ((or (c/env-is ctx "ALIEN_ML_DISABLE_HSOC_RMSNORM" "1")
+             (not has-fns))
+         (c/sm90-with-rms ws (c/make-rms 0 0 0 -1)))
+        (t
+         (let* ((maj (c/hctx-device-attr ctx (c/hctx-dev ctx) 75))
+                (minor (if (fx= (car maj) 0)
+                         (c/hctx-device-attr ctx (c/hctx-dev ctx) 76)
+                         (cons 1 0)))
+                (cc-ok (and (fx= (car maj) 0) (fx= (car minor) 0)
+                            (fx= (cdr maj) 9) (fx= (cdr minor) 0))))
+           (cond
+             ((not cc-ok) (c/sm90-with-rms ws (c/make-rms 0 0 0 -1)))
+             ((or capturing (c/hctx-capturing ctx)
+                  (c/hctx-capture-stuck ctx))
+              ws)
+             ((not (c/hctx-generated-ptx ctx))
+              (c/sm90-with-rms ws (c/make-rms 0 0 0 -1)))
+             (t (rms-load ctx ws))))))))
+
+  ;; Truncates an error message the way snprintf did for a bounded buffer.
+  (def- bounded-err ((msg str) (errsz i64)) -> str
+    (if (fx<= errsz 0)
+      ""
+      (let ((lim (if (fx> errsz 256) 255 (fx- errsz 1))))
+        (if (fx<= (len msg) lim) msg (sub msg 0 lim)))))
+
+  ;; rt_hopper_soc_res_rmsnorm_bf16. Returns 1 when it launched, 0 when the
+  ;; caller should use another path, and -1 with exact error outputs.
+  (def (rt-hopper-soc-res-rmsnorm-bf16 !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (px int) (pr int) (pw int) (pxs int)
+       (py int) (m i64) (hd i64) (eps f64) (capturing bool) (errsz i64))
+      -> (pair RmsResult c/Sm90) !e
+    (let ((none (make-rmsresult 0 nil "" "")))
+      (if (or (not (c/hctx-hsoc-enabled ctx)) (not (c/hctx-loaded ctx))
+              (not (c/hctx-has-launch ctx)))
+        (cons none ws)
+        (let* ((aligned (and (c/align-p px 16) (c/align-p pr 16)
+                             (c/align-p pw 16) (c/align-p py 16)
+                             (or (= pxs 0) (c/align-p pxs 16))))
+               (eligible (and (not (= px 0)) (not (= pr 0)) (not (= pw 0))
+                              (not (= py 0)) (fx> m 0) (fx>= hd 2048)
+                              (fx<= hd 8192) (fx= (fxand hd 7) 0)
+                              (c/f32-bits-nonneg-p eps) aligned)))
+          (if (not eligible)
+            (cons none ws)
+            (let ((ready (rms-ensure ctx ws capturing)))
+              (if (or (not (fx= (c/rms-state (c/sm90-rms ready)) 1))
+                      (= (c/rms-d8192 (c/sm90-rms ready)) 0)
+                      (= (c/rms-gen (c/sm90-rms ready)) 0))
+                (cons none ready)
+                (rms-launch ctx ready px pr pw pxs py m hd eps
+                            errsz))))))))
+
+  ;; RMSNorm launch, counters, and exact failure text.
+  (def- (rms-launch !e) ((ctx (c/HCtx !e)) (ws c/Sm90) (px int) (pr int)
+                         (pw int) (pxs int) (py int) (m i64) (hd i64)
+                         (eps f64) (errsz i64)) -> (pair RmsResult c/Sm90) !e
+    (let* ((fast (and (fx= hd 8192) (not (= pxs 0))))
+           (invd (f32-bits->f64
+                   (f64->f32-bits (/ 1.0 (f64 hd)))))
+           (name (if fast "alien_hopper_res_rmsnorm_bf16_d8192"
+                     "alien_hopper_res_rmsnorm_bf16_gen"))
+           (fn (if fast (c/rms-d8192 (c/sm90-rms ws))
+                   (c/rms-gen (c/sm90-rms ws))))
+           (args (if fast
+                   (list (c/kptr px) (c/kptr pr) (c/kptr pw) (c/kptr pxs)
+                         (c/kptr py) (c/ki32 m) (c/kf32 eps) (c/kf32 invd))
+                   (list (c/kptr px) (c/kptr pr) (c/kptr pw) (c/kptr pxs)
+                         (c/kptr py) (c/ki32 m) (c/ki32 (fxshr hd 3))
+                         (c/kf32 eps) (c/kf32 invd))))
+           (rc (c/hctx-launch ctx
+                        (c/launch-spec fn name m 1 1 (if fast 512 256) 1 1 0
+                                       (c/hctx-stream ctx) args))))
+      (if (fx= rc 0)
+        (cons (make-rmsresult 1 nil "" "")
+              (c/counter-bump (c/counter-bump ws "cuda_launches")
+                              "hsoc_rms_launches"))
+        (cons (make-rmsresult
+                -1 (c/hctx-capturing ctx) "ERR_CUDA"
+                (bounded-err
+                  (cat "hopper_soc residual_rmsnorm launch failed: "
+                       (str rc))
+                  errsz))
+              ws))))
+
+  ;; True when every extent of a block or cluster is positive.
+  (def- extents-ok-p ((xs (list i64))) -> bool
+    (or (null xs) (and (fx> (car xs) 0) (extents-ok-p (cdr xs)))))
+
+  ;; Cluster launch for a loaded SM90a kernel. The core uses
+  ;; cuLaunchKernelEx whenever the cluster isn't unit-sized. A kernel that isn't
+  ;; loaded or an empty extent gives -1 without a driver call.
+  (def (hopper-cluster-launch !e)
+      ((ctx (c/HCtx !e)) (ws c/Sm90) (name str) (grid (list i64))
+       (block (list i64)) (cluster (list i64)) (smem i64) (stream int)
+       (args (list any))) -> i64 !e
+    (if (or (= (sm90-fn ws name) 0) (not (c/hctx-has-launch ctx)) (fx< smem 0)
+            (not (extents-ok-p block)) (not (extents-ok-p cluster))
+            (not (c/launch-ok-p (nth 0 grid) (nth 1 grid) (nth 2 grid) args)))
+      -1
+      (c/hctx-launch ctx
+                     (c/make-launch (sm90-fn ws name) name grid block cluster
+                                    smem stream args))))
+
+  ;; Every entrypoint in the assigned files, plus the cluster launch the
+  ;; core needs for cuLaunchKernelEx.
+  (def hopper-wgmma-verb-names () -> (list str)
+    (list "rt_sm90_dim_idx" "rt_sm90_attn_smem" "rt_sm90_ggemm_smem"
+          "rt_fb_attn_smem" "rt_cuda_sm90a_wgmma_init"
+          "rt_cuda_sm90a_wgmma_free" "rt_cuda_sm90a_jagged_attn_fwd"
+          "rt_cuda_sm90a_dense_bshd_attn_fwd"
+          "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd"
+          "rt_cuda_sm90a_grouped_gemm" "rt_cuda_sm90a_dense_fp8_gemm"
+          "rt_hopper_soc_fa3_enabled" "rt_hopper_soc_res_rmsnorm_bf16"
+          "rt_hopper_soc_rms_clear_host" "rt_hopper_soc_90a_init"
+          "rt_hopper_soc_90a_free_ex" "rt_hopper_soc_fa3_bf16_launch"
+          "rt_hopper_soc_fa3_fp8_launch" "rt_hopper_soc_ggemm_launch"
+          "rt_hopper_soc_fa3_4d_dispatch" "rt_hopper_soc_dense_fp8_dispatch"
+          "hopper_wgmma_cluster_launch"
+          "h100_cu_check_sm90a" "h100_cu_pin_mod" "h100_cu_unpin_mod"
+          "h100_cu_launch" "h100_cu_set_attr" "h100_cu_alloc_async"
+          "h100_cu_free_async" "h100_cu_memset_d8_async"
+          "h100_cu_tma_encode_2d_u8" "h100_cu_graph_launch_pair"
+          "h100_cu_reg_mu" "h100_cu_reg_cv" "h100_cu_reg_buf"
+          "h100_cu_cancel_off" "h100_cu_cancel_on"
+          "alien_h100_flash_decode_lse_floats"
+          "alien_h100_qkv_rope_bwd_workspace_floats"
+          "alien_h100_swiglu_bwd_workspace_floats"
+          "alien_h100_kvq_decode_pick_splits" "alien_h100_flash_decode"
+          "alien_h100_fp8_quant_tensor" "alien_h100_fp8_quant_rowwise"
+          "alien_h100_fp8_quant_transpose" "alien_h100_fp8_dequant"
+          "alien_h100_fp8_wgmma_gemm" "alien_h100_qkv_rope_fwd"
+          "alien_h100_qkv_rope_bwd" "alien_h100_swiglu_fwd"
+          "alien_h100_swiglu_bwd" "alien_h100_kvq_write"
+          "alien_h100_kvq_decode"
+          "alien_h100_moe_workspace_bytes"
+          "alien_h100_moe_gate_dispatch_bf16" "alien_h100_moe_permute_bf16"
+          "alien_h100_moe_combine_bf16" "alien_h100_embed_varlen_fa_bf16"
+          "alien_h100_embed_pool_l2norm_bf16" "alien_h100_w4a16_gemv_bf16"
+          "alien_h100_w4a16_dequant_bf16" "alien_h100_w8a16_gemv_bf16"
+          "alien_h100_w8a16_dequant_bf16" "alien_h100_qkv_rope_d64_bf16"
+          "alien_h100_rmsnorm_bf16" "alien_h100_add_rmsnorm_bf16"))
+
+  ;; String membership without depending on a map.
+  (def- name-in-p ((xs (list str)) (name str)) -> bool
+    (cond ((null xs) nil)
+          ((equal (car xs) name) t)
+          (t (name-in-p (cdr xs) name))))
+
+  ;; Bad-argument reply that leaves state untouched.
+  (def- bad-args ((verb str) (st c/HState))
+      -> (pair (pair sym any) c/HState)
+    (cons (c/rt-err "ERR_INVALID_ARG" (cat verb ": bad arguments")) st))
+
+  ;; Integer success reply with replacement SM90a state.
+  (def- sm90-reply ((st c/HState) (r (pair i64 c/Sm90)))
+      -> (pair (pair sym any) c/HState)
+    (cons (c/rt-ok-int (car r)) (c/hstate-with-sm90 st (cdr r))))
+
+  ;; Driver state for one flavor.
+  (def- get-drv ((st c/HState) (flavor i64)) -> c/Drv
+    (cond ((fx= flavor 1) (c/hstate-drv-b1 st))
+          ((fx= flavor 2) (c/hstate-drv-b2 st))
+          (t (c/hstate-drv-only st))))
+
+  ;; Replacement state for one driver flavor.
+  (def- put-drv ((st c/HState) (flavor i64) (d c/Drv)) -> c/HState
+    (cond ((fx= flavor 1) (c/hstate-with-drv-b1 st d))
+          ((fx= flavor 2) (c/hstate-with-drv-b2 st d))
+          (t (c/hstate-with-drv-only st d))))
+
+  ;; Integer success reply with replacement driver state.
+  (def- drv-reply ((st c/HState) (flavor i64) (r (pair i64 c/Drv)))
+      -> (pair (pair sym any) c/HState)
+    (cons (c/rt-ok-int (car r)) (put-drv st flavor (cdr r))))
+
+  ;; Boolean token value, where every nonzero integer is true.
+  (def- tok-bool ((args (list str)) (i i64)) -> bool
+    (not (fx= (c/tok-i64 args i) 0)))
+
+  ;; Finds a colon in a tagged kernel argument.
+  (def- colon-at ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) -1)
+          ((fx= (byte s i) 58) i)
+          (t (colon-at s (fx+ i 1)))))
+
+  ;; Parses trailing tagged kernel arguments, or nil when one is malformed.
+  (def- kernel-args ((args (list str))) -> (list any)
+    (if (null args)
+      nil
+      (let* ((s (car args)) (at (colon-at s 0)))
+        (if (fx<= at 0)
+          (list 'bad)
+          (let* ((tag (sub s 0 at)) (v (list (sub s (fx+ at 1) (len s))))
+                 (rest (kernel-args (cdr args)))
+                 (one (cond
+                        ((and (equal tag "ptr") (c/args-ok v "p"))
+                         (c/kptr (c/tok-int v 0)))
+                        ((and (equal tag "tmap") (c/args-ok v "p"))
+                         (c/ktmap (c/tok-int v 0)))
+                        ((and (equal tag "i32") (c/args-ok v "w"))
+                         (c/ki32 (c/tok-i64 v 0)))
+                        ((and (equal tag "i64") (c/args-ok v "i"))
+                         (c/ki64 (c/tok-int v 0)))
+                        ((and (equal tag "u64") (c/args-ok v "p"))
+                         (c/ku64 (c/tok-int v 0)))
+                        ((and (equal tag "f32") (c/args-ok v "f"))
+                         (c/kf32 (c/tok-f32 v 0)))
+                        (t 'bad))))
+            (if (or (eq one 'bad)
+                    (and (not (null rest)) (eq (car rest) 'bad)))
+              (list 'bad)
+              (cons one rest)))))))
+
+  ;; Drops a fixed prefix from verb tokens.
+  (def- args-drop ((args (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null args)) args (args-drop (cdr args) (fx- n 1))))
+
+  ;; Takes a fixed prefix from verb tokens.
+  (def- args-take ((args (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null args))
+      nil
+      (cons (car args) (args-take (cdr args) (fx- n 1)))))
+
+  ;; SM90a and microkernel verb dispatch.
+  (def- (dispatch-sm90 !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                            (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((ws (c/hstate-sm90 st)))
+      (cond
+        ((equal verb "rt_sm90_dim_idx")
+         (if (c/args-ok a "w")
+           (cons (c/rt-ok-int (sm90-dim-idx (c/tok-i64 a 0))) st)
+           (bad-args verb st)))
+        ((equal verb "rt_sm90_attn_smem")
+         (if (c/args-ok a "dw")
+           (cons (c/rt-ok-int (sm90-attn-smem (tok-bool a 0) (c/tok-i64 a 1)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "rt_sm90_ggemm_smem")
+         (if (c/args-ok a "")
+           (cons (c/rt-ok-int (sm90-ggemm-smem)) st)
+           (bad-args verb st)))
+        ((equal verb "rt_fb_attn_smem")
+         (if (c/args-ok a "dw")
+           (cons (c/rt-ok-int (fb-attn-smem (tok-bool a 0) (c/tok-i64 a 1)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_wgmma_init")
+         (if (c/args-ok a "")
+           (let ((r (rt-cuda-sm90a-wgmma-init ctx ws)))
+             (cons (if (car (car r)) (c/rt-ok-int 1)
+                       (c/rt-err "ERR_CUDA" (cdr (car r))))
+                   (c/hstate-with-sm90 st (cdr r))))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_wgmma_free")
+         (if (c/args-ok a "")
+           (cons (c/rt-ok-int 0)
+                 (c/hstate-with-sm90 st (rt-cuda-sm90a-wgmma-free ctx ws)))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_jagged_attn_fwd")
+         (if (c/args-ok a "wwwpppppppiiiiiiffw")
+           (sm90-reply st
+             (rt-cuda-sm90a-jagged-attn-fwd
+               ctx ws (c/tok-i64 a 0) (c/tok-i64 a 1) (c/tok-i64 a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)
+               (c/tok-int a 7) (c/tok-int a 8) (c/tok-int a 9)
+               (c/tok-int a 10) (c/tok-int a 11) (c/tok-int a 12)
+               (c/tok-int a 13) (c/tok-int a 14) (c/tok-int a 15)
+               (c/tok-f32 a 16) (c/tok-f32 a 17) (c/tok-i64 a 18)))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_dense_bshd_attn_fwd")
+         (if (c/args-ok a "ppppppiiiiifw")
+           (sm90-reply st
+             (rt-cuda-sm90a-dense-bshd-attn-fwd
+               ctx ws (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)
+               (c/tok-int a 7) (c/tok-int a 8) (c/tok-int a 9)
+               (c/tok-int a 10) (c/tok-f32 a 11) (c/tok-i64 a 12)))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd")
+         (if (c/args-ok a "pppppiiiiiffd")
+           (sm90-reply st
+             (rt-cuda-sm90a-dense-bshd-attn-fp8-fwd
+               ctx ws (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)
+               (c/tok-int a 7) (c/tok-int a 8) (c/tok-int a 9)
+               (c/tok-f32 a 10) (c/tok-f32 a 11) (tok-bool a 12)))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_grouped_gemm")
+         (if (c/args-ok a "wwdppppppiiiiffw")
+           (sm90-reply st
+             (rt-cuda-sm90a-grouped-gemm
+               ctx ws (c/tok-i64 a 0) (c/tok-i64 a 1) (tok-bool a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)
+               (c/tok-int a 7) (c/tok-int a 8) (c/tok-int a 9)
+               (c/tok-int a 10) (c/tok-int a 11) (c/tok-int a 12)
+               (c/tok-f32 a 13) (c/tok-f32 a 14) (c/tok-i64 a 15)))
+           (bad-args verb st)))
+        ((equal verb "rt_cuda_sm90a_dense_fp8_gemm")
+         (if (c/args-ok a "pppppiiif")
+           (sm90-reply st
+             (rt-cuda-sm90a-dense-fp8-gemm
+               ctx ws (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-f32 a 8)))
+           (bad-args verb st)))
+        (t (dispatch-hsoc ctx st verb a)))))
+
+  ;; Modular microkernel and cluster verb dispatch.
+  (def- (dispatch-hsoc !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                            (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((ws (c/hstate-sm90 st)))
+      (cond
+        ((equal verb "rt_hopper_soc_fa3_enabled")
+         (if (c/args-ok a "")
+           (cons (c/rt-ok-int (if (rt-hopper-soc-fa3-enabled ctx) 1 0)) st)
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_res_rmsnorm_bf16")
+         (dispatch-rms ctx st verb a))
+        ((equal verb "rt_hopper_soc_rms_clear_host")
+         (if (c/args-ok a "")
+           (cons (c/rt-ok-int 0)
+                 (c/hstate-with-sm90 st (rt-hopper-soc-rms-clear-host ws)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_90a_init")
+         (if (c/args-ok a "")
+           (cons (c/rt-ok-int 0)
+                 (c/hstate-with-sm90 st (rt-hopper-soc-90a-init ctx ws)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_90a_free_ex")
+         (if (c/args-ok a "")
+           (let ((r (rt-hopper-soc-90a-free-ex ctx ws)))
+             (cons (c/rt-ok-int (car r)) (c/hstate-with-sm90 st (cdr r))))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_fa3_bf16_launch")
+         (if (c/args-ok a "pppppppwwwwwfwwu")
+           (sm90-reply st
+             (rt-hopper-soc-fa3-bf16-launch
+               ctx ws (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)
+               (c/tok-i64 a 7) (c/tok-i64 a 8) (c/tok-i64 a 9)
+               (c/tok-i64 a 10) (c/tok-i64 a 11) (c/tok-f32 a 12)
+               (c/tok-i64 a 13) (c/tok-i64 a 14) (c/tok-i64 a 15)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_fa3_fp8_launch")
+         (if (c/args-ok a "ppppppwwwwwffwwu")
+           (sm90-reply st
+             (rt-hopper-soc-fa3-fp8-launch
+               ctx ws (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-i64 a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-f32 a 11)
+               (c/tok-f32 a 12) (c/tok-i64 a 13) (c/tok-i64 a 14)
+               (c/tok-i64 a 15)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_ggemm_launch")
+         (if (c/args-ok a "dpppppppwwwwffwwwu")
+           (sm90-reply st
+             (rt-hopper-soc-ggemm-launch
+               ctx ws (tok-bool a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-i64 a 11)
+               (c/tok-f32 a 12) (c/tok-f32 a 13) (c/tok-i64 a 14)
+               (c/tok-i64 a 15) (c/tok-i64 a 16) (c/tok-i64 a 17)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_fa3_4d_dispatch")
+         (if (c/args-ok a "dppppppiiiiiffwu")
+           (sm90-reply st
+             (rt-hopper-soc-fa3-4d-dispatch
+               ctx ws (tok-bool a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-int a 9) (c/tok-int a 10) (c/tok-int a 11)
+               (c/tok-f32 a 12) (c/tok-f32 a 13) (c/tok-i64 a 14)
+               (c/tok-i64 a 15)))
+           (bad-args verb st)))
+        ((equal verb "rt_hopper_soc_dense_fp8_dispatch")
+         (if (c/args-ok a "upppppiiif")
+           (sm90-reply st
+             (rt-hopper-soc-dense-fp8-dispatch
+               ctx ws (c/tok-i64 a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-f32 a 9)))
+           (bad-args verb st)))
+        ((equal verb "hopper_wgmma_cluster_launch")
+         (dispatch-cluster ctx st verb a))
+        (t nil))))
+
+  ;; RMSNorm verb, kept separate because its reply carries error outputs.
+  (def- (dispatch-rms !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                           (a (list str)))
+      -> (pair (pair sym any) c/HState) !e
+    (if (c/args-ok a "pppppwwfdd")
+        (let* ((r (rt-hopper-soc-res-rmsnorm-bf16
+                    ctx (c/hstate-sm90 st) (c/tok-int a 0) (c/tok-int a 1)
+                    (c/tok-int a 2) (c/tok-int a 3) (c/tok-int a 4)
+                    (c/tok-i64 a 5) (c/tok-i64 a 6) (c/tok-f32 a 7)
+                    (tok-bool a 8) (c/tok-i64 a 9)))
+               (v (car r)))
+          (cons (cons 'ok
+                      (cat (str (rmsresult-rc v)) " "
+                           (if (rmsresult-cap-fail v) "1" "0") " "
+                           (if (fx= (len (rmsresult-errcode v)) 0) "-"
+                               (rmsresult-errcode v))
+                           (if (fx= (len (rmsresult-errbuf v)) 0) ""
+                               (cat " " (rmsresult-errbuf v)))))
+                (c/hstate-with-sm90 st (cdr r))))
+      (bad-args verb st)))
+
+  ;; Cluster launch verb with trailing tagged kernel arguments.
+  (def- (dispatch-cluster !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                               (a (list str)))
+      -> (pair (pair sym any) c/HState) !e
+    (let ((kargs (kernel-args (args-drop a 12))))
+      (if (or (fx< (length a) 12)
+              (not (c/args-ok (args-take a 12) "suuuuuuuuuup"))
+              (and (not (null kargs)) (eq (car kargs) 'bad)))
+        (bad-args verb st)
+        (cons (c/rt-ok-int
+                (hopper-cluster-launch
+                  ctx (c/hstate-sm90 st) (c/tok-str a 0)
+                  (list (c/tok-i64 a 1) (c/tok-i64 a 2) (c/tok-i64 a 3))
+                  (list (c/tok-i64 a 4) (c/tok-i64 a 5) (c/tok-i64 a 6))
+                  (list (c/tok-i64 a 7) (c/tok-i64 a 8) (c/tok-i64 a 9))
+                  (c/tok-i64 a 10) (c/tok-int a 11) kargs))
+              st))))
+
+  ;; Driver shim verbs. The pin verb takes a PTX emitter key, or "-" to probe
+  ;; the cache with empty PTX, because PTX text can't ride a token wire.
+  (def- (dispatch-driver !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                              (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (cond
+      ((equal verb "h100_cu_reg_mu")
+       (if (c/args-ok a "") (cons (c/rt-ok-int (c/h100-cu-reg-mu ctx)) st)
+           (bad-args verb st)))
+      ((equal verb "h100_cu_reg_cv")
+       (if (c/args-ok a "") (cons (c/rt-ok-int (c/h100-cu-reg-cv ctx)) st)
+           (bad-args verb st)))
+      ((equal verb "h100_cu_reg_buf")
+       (if (c/args-ok a "") (cons (c/rt-ok-int (c/h100-cu-reg-buf ctx)) st)
+           (bad-args verb st)))
+      ((equal verb "h100_cu_cancel_off")
+       (if (c/args-ok a "")
+         (cons (c/rt-ok-int (c/h100-cu-cancel-off ctx)) st)
+         (bad-args verb st)))
+      ((equal verb "h100_cu_cancel_on")
+       (if (c/args-ok a "w")
+         (cons (c/rt-ok-int (c/h100-cu-cancel-on ctx (c/tok-i64 a 0))) st)
+         (bad-args verb st)))
+      ((equal verb "h100_cu_launch") (dispatch-drv-launch ctx st verb a))
+      ((name-in-p (list "h100_cu_check_sm90a" "h100_cu_pin_mod"
+                        "h100_cu_unpin_mod" "h100_cu_set_attr"
+                        "h100_cu_alloc_async" "h100_cu_free_async"
+                        "h100_cu_memset_d8_async" "h100_cu_tma_encode_2d_u8"
+                        "h100_cu_graph_launch_pair")
+                  verb)
+       (dispatch-driver-fixed ctx st verb a))
+      (t nil)))
+
+  ;; Fixed-arity driver verbs after their flavor token.
+  (def- (dispatch-driver-fixed !e) ((ctx (c/HCtx !e)) (st c/HState)
+                                    (verb str) (a (list str)))
+      -> (pair (pair sym any) c/HState) !e
+    (if (or (null a) (not (c/args-ok (list (car a)) "d"))
+            (fx< (c/tok-i64 a 0) 0) (fx> (c/tok-i64 a 0) 2))
+      (bad-args verb st)
+      (let* ((fl (c/tok-i64 a 0)) (d (get-drv st fl)))
+        (cond
+          ((equal verb "h100_cu_check_sm90a")
+           (if (c/args-ok a "dp")
+             (drv-reply st fl (c/h100-cu-check-sm90a ctx d (c/tok-int a 1)))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_pin_mod")
+           (if (c/args-ok a "dwsp")
+             (let* ((key (c/tok-str a 2))
+                    (r (c/h100-cu-pin-mod
+                         ctx d (c/tok-i64 a 1)
+                         (if (equal key "-") ""
+                             (c/hctx-ptx-source ctx key))
+                         (c/tok-int a 3))))
+               (cons (c/rt-ok-int (car r)) (put-drv st fl (cdr r))))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_unpin_mod")
+           (if (c/args-ok a "di")
+             (drv-reply st fl (c/h100-cu-unpin-mod d (c/tok-int a 1)))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_set_attr")
+           (if (c/args-ok a "ddswwp")
+             (drv-reply st fl
+               (c/h100-cu-set-attr ctx d (c/tok-i64 a 1) (c/tok-str a 2)
+                                   (c/tok-i64 a 3) (c/tok-i64 a 4)
+                                   (c/tok-int a 5)))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_alloc_async")
+           (if (c/args-ok a "dpp")
+             (let ((r (c/h100-cu-alloc-async ctx d (c/tok-int a 1)
+                                             (c/tok-int a 2))))
+               (cons (c/rt-ok-int (car r)) (put-drv st fl (cdr r))))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_free_async")
+           (if (c/args-ok a "dppi")
+             (drv-reply st fl
+               (c/h100-cu-free-async ctx d (c/tok-int a 1) (c/tok-int a 2)
+                                     (c/tok-int a 3)))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_memset_d8_async")
+           (if (c/args-ok a "dpupp")
+             (drv-reply st fl
+               (c/h100-cu-memset-d8-async ctx d (c/tok-int a 1)
+                                          (c/tok-i64 a 2) (c/tok-int a 3)
+                                          (c/tok-int a 4)))
+             (bad-args verb st)))
+          ((equal verb "h100_cu_tma_encode_2d_u8")
+           (if (c/args-ok a "dpppuup")
+             (let ((r (c/h100-cu-tma-encode-2d-u8
+                        ctx d (c/tok-int a 1) (c/tok-int a 2) (c/tok-int a 3)
+                        (c/tok-i64 a 4) (c/tok-i64 a 5) (c/tok-int a 6))))
+               (cons (cons 'ok (cat (str (car (car r))) " "
+                                    (str (cdr (car r)))))
+                     (put-drv st fl (cdr r))))
+             (bad-args verb st)))
+          (t
+           (if (c/args-ok a "dpppppp")
+             (drv-reply st fl
+               (c/h100-cu-graph-launch-pair
+                 ctx d (c/tok-int a 1) (c/tok-int a 2) (c/tok-int a 3)
+                 (c/tok-int a 4) (c/tok-int a 5) (c/tok-int a 6)))
+             (bad-args verb st)))))))
+
+  ;; Driver launch verb with trailing tagged kernel arguments.
+  (def- (dispatch-drv-launch !e) ((ctx (c/HCtx !e)) (st c/HState)
+                                  (verb str) (a (list str)))
+      -> (pair (pair sym any) c/HState) !e
+    (let ((kargs (kernel-args (args-drop a 11))))
+      (if (or (fx< (length a) 11)
+              (not (c/args-ok (args-take a 11) "ddsuuuuuuup"))
+              (fx< (c/tok-i64 a 0) 0) (fx> (c/tok-i64 a 0) 2)
+              (null kargs)
+              (and (not (null kargs)) (eq (car kargs) 'bad)))
+        (bad-args verb st)
+        (let ((fl (c/tok-i64 a 0)))
+          (drv-reply st fl
+            (c/h100-cu-launch
+              ctx (get-drv st fl) (c/tok-i64 a 1)
+              (c/launch-spec 0 (c/tok-str a 2) (c/tok-i64 a 3)
+                             (c/tok-i64 a 4) (c/tok-i64 a 5) (c/tok-i64 a 6)
+                             (c/tok-i64 a 7) (c/tok-i64 a 8) (c/tok-i64 a 9)
+                             (c/tok-int a 10) kargs)))))))
+
+  ;; Batch 1 verbs, all on the Batch 1 driver flavor.
+  (def- (dispatch-b1 !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                          (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((d (c/hstate-drv-b1 st)))
+      (cond
+        ((equal verb "alien_h100_flash_decode_lse_floats")
+         (if (c/args-ok a "www")
+           (cons (c/rt-ok-int (h/b1-flash-decode-lse-floats
+                                (c/tok-i64 a 0) (c/tok-i64 a 1)
+                                (c/tok-i64 a 2)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "alien_h100_qkv_rope_bwd_workspace_floats")
+         (if (c/args-ok a "www")
+           (cons (c/rt-ok-int (h/b1-qkv-rope-bwd-workspace-floats
+                                (c/tok-i64 a 0) (c/tok-i64 a 1)
+                                (c/tok-i64 a 2)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "alien_h100_swiglu_bwd_workspace_floats")
+         (if (c/args-ok a "ww")
+           (cons (c/rt-ok-int (h/b1-swiglu-bwd-workspace-floats
+                                (c/tok-i64 a 0) (c/tok-i64 a 1)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "alien_h100_kvq_decode_pick_splits")
+         (if (c/args-ok a "www")
+           (cons (c/rt-ok-int (h/b1-kvq-decode-pick-splits
+                                (c/tok-i64 a 0) (c/tok-i64 a 1)
+                                (c/tok-i64 a 2)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "alien_h100_flash_decode")
+         (if (c/args-ok a "pppppppwwwwwwwwfwwp")
+           (drv-reply st 1
+             (h/b1-flash-decode
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-i64 a 11)
+               (c/tok-i64 a 12) (c/tok-i64 a 13) (c/tok-i64 a 14)
+               (c/tok-f32 a 15) (c/tok-i64 a 16) (c/tok-i64 a 17)
+               (c/tok-int a 18)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_fp8_quant_tensor")
+         (if (c/args-ok a "ppppppip")
+           (drv-reply st 1
+             (h/b1-fp8-quant-tensor ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                    (c/tok-int a 2) (c/tok-int a 3)
+                                    (c/tok-int a 4) (c/tok-int a 5)
+                                    (c/tok-int a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_fp8_quant_rowwise")
+         (if (c/args-ok a "pppwwp")
+           (drv-reply st 1
+             (h/b1-fp8-quant-rowwise ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                     (c/tok-int a 2) (c/tok-i64 a 3)
+                                     (c/tok-i64 a 4) (c/tok-int a 5)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_fp8_quant_transpose")
+         (if (c/args-ok a "pppppppwwwp")
+           (drv-reply st 1
+             (h/b1-fp8-quant-transpose
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-int a 10)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_fp8_dequant")
+         (if (c/args-ok a "pppip")
+           (drv-reply st 1
+             (h/b1-fp8-dequant ctx d (c/tok-int a 0) (c/tok-int a 1)
+                               (c/tok-int a 2) (c/tok-int a 3)
+                               (c/tok-int a 4)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_fp8_wgmma_gemm")
+         (if (c/args-ok a "pppppwwwp")
+           (drv-reply st 1
+             (h/b1-fp8-wgmma-gemm ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                  (c/tok-int a 2) (c/tok-int a 3)
+                                  (c/tok-int a 4) (c/tok-i64 a 5)
+                                  (c/tok-i64 a 6) (c/tok-i64 a 7)
+                                  (c/tok-int a 8)))
+           (bad-args verb st)))
+        (t (dispatch-b1-rest ctx st verb a)))))
+
+  ;; Remaining Batch 1 verbs.
+  (def- (dispatch-b1-rest !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                               (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((d (c/hstate-drv-b1 st)))
+      (cond
+        ((equal verb "alien_h100_qkv_rope_fwd")
+         (if (c/args-ok a "ppppppppppwwwwwwp")
+           (drv-reply st 1
+             (h/b1-qkv-rope-fwd
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-int a 9) (c/tok-i64 a 10) (c/tok-i64 a 11)
+               (c/tok-i64 a 12) (c/tok-i64 a 13) (c/tok-i64 a 14)
+               (c/tok-i64 a 15) (c/tok-int a 16)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_qkv_rope_bwd")
+         (if (c/args-ok a "ppppppppppppppiwwwwwp")
+           (drv-reply st 1
+             (h/b1-qkv-rope-bwd
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-int a 9) (c/tok-int a 10) (c/tok-int a 11)
+               (c/tok-int a 12) (c/tok-int a 13) (c/tok-int a 14)
+               (c/tok-i64 a 15) (c/tok-i64 a 16) (c/tok-i64 a 17)
+               (c/tok-i64 a 18) (c/tok-i64 a 19) (c/tok-int a 20)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_swiglu_fwd")
+         (if (c/args-ok a "pppwwwwp")
+           (drv-reply st 1
+             (h/b1-swiglu-fwd ctx d (c/tok-int a 0) (c/tok-int a 1)
+                              (c/tok-int a 2) (c/tok-i64 a 3)
+                              (c/tok-i64 a 4) (c/tok-i64 a 5)
+                              (c/tok-i64 a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_swiglu_bwd")
+         (if (c/args-ok a "ppppppiwwwwp")
+           (drv-reply st 1
+             (h/b1-swiglu-bwd
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-int a 11)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_kvq_write")
+         (if (c/args-ok a "pppppppwwwwwp")
+           (drv-reply st 1
+             (h/b1-kvq-write
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-i64 a 11)
+               (c/tok-int a 12)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_kvq_decode")
+         (if (c/args-ok a "ppppppppppwwwwwwfwp")
+           (drv-reply st 1
+             (h/b1-kvq-decode
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-int a 9) (c/tok-i64 a 10) (c/tok-i64 a 11)
+               (c/tok-i64 a 12) (c/tok-i64 a 13) (c/tok-i64 a 14)
+               (c/tok-i64 a 15) (c/tok-f32 a 16) (c/tok-i64 a 17)
+               (c/tok-int a 18)))
+           (bad-args verb st)))
+        (t nil))))
+
+  ;; Batch 2 verbs, all on the Batch 2 driver flavor.
+  (def- (dispatch-b2 !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                          (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((d (c/hstate-drv-b2 st)))
+      (cond
+        ((equal verb "alien_h100_moe_workspace_bytes")
+         (if (c/args-ok a "www")
+           (cons (c/rt-ok-int (h/b2-moe-workspace-bytes
+                                (c/tok-i64 a 0) (c/tok-i64 a 1)
+                                (c/tok-i64 a 2)))
+                 st)
+           (bad-args verb st)))
+        ((equal verb "alien_h100_moe_gate_dispatch_bf16")
+         (if (c/args-ok a "pwwwppppppppp")
+           (drv-reply st 2
+             (h/b2-moe-gate-dispatch
+               ctx d (c/tok-int a 0) (c/tok-i64 a 1) (c/tok-i64 a 2)
+               (c/tok-i64 a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-int a 7) (c/tok-int a 8)
+               (c/tok-int a 9) (c/tok-int a 10) (c/tok-int a 11)
+               (c/tok-int a 12)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_moe_permute_bf16")
+         (if (c/args-ok a "pppppwwwp")
+           (drv-reply st 2
+             (h/b2-moe-permute ctx d (c/tok-int a 0) (c/tok-int a 1)
+                               (c/tok-int a 2) (c/tok-int a 3)
+                               (c/tok-int a 4) (c/tok-i64 a 5)
+                               (c/tok-i64 a 6) (c/tok-i64 a 7)
+                               (c/tok-int a 8)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_moe_combine_bf16")
+         (if (c/args-ok a "ppppwwwp")
+           (drv-reply st 2
+             (h/b2-moe-combine ctx d (c/tok-int a 0) (c/tok-int a 1)
+                               (c/tok-int a 2) (c/tok-int a 3)
+                               (c/tok-i64 a 4) (c/tok-i64 a 5)
+                               (c/tok-i64 a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_embed_varlen_fa_bf16")
+         (if (c/args-ok a "pppppwwwwwwiiifwp")
+           (drv-reply st 2
+             (h/b2-embed-varlen-fa
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-i64 a 5)
+               (c/tok-i64 a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-int a 11)
+               (c/tok-int a 12) (c/tok-int a 13) (c/tok-f32 a 14)
+               (c/tok-i64 a 15) (c/tok-int a 16)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_embed_pool_l2norm_bf16")
+         (if (c/args-ok a "pppwwwwfp")
+           (drv-reply st 2
+             (h/b2-embed-pool-l2norm ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                     (c/tok-int a 2) (c/tok-i64 a 3)
+                                     (c/tok-i64 a 4) (c/tok-i64 a 5)
+                                     (c/tok-i64 a 6) (c/tok-f32 a 7)
+                                     (c/tok-int a 8)))
+           (bad-args verb st)))
+        (t (dispatch-b2-rest ctx st verb a)))))
+
+  ;; Remaining Batch 2 verbs.
+  (def- (dispatch-b2-rest !e) ((ctx (c/HCtx !e)) (st c/HState) (verb str)
+                               (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (let ((d (c/hstate-drv-b2 st)))
+      (cond
+        ((equal verb "alien_h100_w4a16_gemv_bf16")
+         (if (c/args-ok a "ppppwwwp")
+           (drv-reply st 2
+             (h/b2-w4a16-gemv ctx d (c/tok-int a 0) (c/tok-int a 1)
+                              (c/tok-int a 2) (c/tok-int a 3)
+                              (c/tok-i64 a 4) (c/tok-i64 a 5)
+                              (c/tok-i64 a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_w4a16_dequant_bf16")
+         (if (c/args-ok a "pppwwp")
+           (drv-reply st 2
+             (h/b2-w4a16-dequant ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                 (c/tok-int a 2) (c/tok-i64 a 3)
+                                 (c/tok-i64 a 4) (c/tok-int a 5)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_w8a16_gemv_bf16")
+         (if (c/args-ok a "ppppwwwp")
+           (drv-reply st 2
+             (h/b2-w8a16-gemv ctx d (c/tok-int a 0) (c/tok-int a 1)
+                              (c/tok-int a 2) (c/tok-int a 3)
+                              (c/tok-i64 a 4) (c/tok-i64 a 5)
+                              (c/tok-i64 a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_w8a16_dequant_bf16")
+         (if (c/args-ok a "pppwwp")
+           (drv-reply st 2
+             (h/b2-w8a16-dequant ctx d (c/tok-int a 0) (c/tok-int a 1)
+                                 (c/tok-int a 2) (c/tok-i64 a 3)
+                                 (c/tok-i64 a 4) (c/tok-int a 5)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_qkv_rope_d64_bf16")
+         (if (c/args-ok a "pppppppwwwwp")
+           (drv-reply st 2
+             (h/b2-qkv-rope-d64
+               ctx d (c/tok-int a 0) (c/tok-int a 1) (c/tok-int a 2)
+               (c/tok-int a 3) (c/tok-int a 4) (c/tok-int a 5)
+               (c/tok-int a 6) (c/tok-i64 a 7) (c/tok-i64 a 8)
+               (c/tok-i64 a 9) (c/tok-i64 a 10) (c/tok-int a 11)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_rmsnorm_bf16")
+         (if (c/args-ok a "pppwwfp")
+           (drv-reply st 2
+             (h/b2-rmsnorm ctx d (c/tok-int a 0) (c/tok-int a 1)
+                           (c/tok-int a 2) (c/tok-i64 a 3) (c/tok-i64 a 4)
+                           (c/tok-f32 a 5) (c/tok-int a 6)))
+           (bad-args verb st)))
+        ((equal verb "alien_h100_add_rmsnorm_bf16")
+         (if (c/args-ok a "ppppwwfp")
+           (drv-reply st 2
+             (h/b2-add-rmsnorm ctx d (c/tok-int a 0) (c/tok-int a 1)
+                               (c/tok-int a 2) (c/tok-int a 3)
+                               (c/tok-i64 a 4) (c/tok-i64 a 5)
+                               (c/tok-f32 a 6) (c/tok-int a 7)))
+           (bad-args verb st)))
+        (t nil))))
+
+  ;; True for the entrypoints that still run in a poisoned session. They only
+  ;; forget or restore something of the host then, and never call the driver.
+  (def hopper-wgmma-cleanup-p ((verb str)) -> bool
+    (name-in-p (list "rt_cuda_sm90a_wgmma_free" "rt_hopper_soc_90a_free_ex"
+                     "rt_hopper_soc_rms_clear_host" "h100_cu_unpin_mod"
+                     "h100_cu_free_async" "h100_cu_cancel_on")
+               verb))
+
+  ;; Unloads the RMSNorm module when the session ends, or defers its handle.
+  (def- (rms-close !e) ((ctx (c/HCtx !e)) (ws c/Sm90)) -> i64 !e
+    (let ((mod (c/rms-mod (c/sm90-rms ws))))
+      (cond
+        ((or (= mod 0) (c/hctx-poisoned ctx)) 0)
+        ((or (c/hctx-capturing ctx) (c/hctx-capture-stuck ctx))
+         (progn (defer-handle ctx mod) 0))
+        ((and (c/hctx-loaded ctx) (c/hctx-has-module-unload ctx))
+         (c/hctx-module-unload ctx mod))
+        (t 0))))
+
+  ;; Ends a session: unloads every module and library, releases every retained
+  ;; primary context, and returns the first failure with a fresh state. The core
+  ;; synchronizes its streams first. A poisoned session only forgets its records.
+  (def (hopper-wgmma-session-close !e) ((ctx (c/HCtx !e)) (st c/HState))
+      -> (pair i64 c/HState) !e
+    (let* ((rms (rms-close ctx (c/hstate-sm90 st)))
+           (wgmma (if (not (c/hctx-poisoned ctx)) (free-modules ctx (c/hstate-sm90 st)) 0))
+           (r1 (car (c/h100-cu-close ctx (c/hstate-drv-b1 st))))
+           (r2 (car (c/h100-cu-close ctx (c/hstate-drv-b2 st))))
+           (r0 (car (c/h100-cu-close ctx (c/hstate-drv-only st)))))
+      ;; Same order as the calls above.
+      (cons (cond ((not (fx= rms 0)) rms) ((not (fx= wgmma 0)) wgmma)
+                  ((not (fx= r1 0)) r1) ((not (fx= r2 0)) r2)
+                  (t r0))
+            (c/hopper-state-new))))
+
+  ;; Dispatches one Hopper verb, or returns nil when another subsystem owns
+  ;; the name. A known verb with malformed tokens is an error, never a miss.
+  ;; A poisoned session refuses every verb that isn't a cleanup.
+  (def (hopper-wgmma-try-dispatch !e) ((ctx (c/HCtx !e)) (st c/HState)
+                                       (verb str) (a (list str)))
+      -> (? (pair (pair sym any) c/HState)) !e
+    (cond
+      ((not (name-in-p (hopper-wgmma-verb-names) verb)) nil)
+      ((and (not (hopper-wgmma-cleanup-p verb)) (c/hctx-poisoned ctx))
+       (cons (c/rt-err "ERR_SESSION_POISONED" "session is poisoned") st))
+      (t
+       (let ((r1 (dispatch-sm90 ctx st verb a)))
+         (if (not (null r1))
+           r1
+           (let ((r2 (dispatch-driver ctx st verb a)))
+             (if (not (null r2))
+               r2
+               (let ((r3 (dispatch-b1 ctx st verb a)))
+                 (if (not (null r3)) r3 (dispatch-b2 ctx st verb a)))))))))))

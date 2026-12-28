@@ -1,0 +1,1149 @@
+;;; tests/ml/rt_aln/hopper_blackwell_test.aln -- Mock-driver parity tests for
+;;; Blackwell SM100 FA4/CG2, 4D P2P, 8-GPU scale, MoE EP-N, and CUDA cast.
+;;;
+;;; Run: ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper tests/ml/rt_aln/hopper_blackwell_test.aln
+;;; The mock records module loads, tensor maps, launches, collectives, events,
+;;; allocations, and copy spans, so checks can pin PTX entry names, all grid and
+;;; block sizes, and every argument in order. It refuses handle 0, handles that it
+;;; did not give out, and operations that it does not know.
+
+(import hopper_blackwell :as hb)
+(import hopper_blackwell_ctx :as hc)
+
+;; Fails with a named message when a check doesn't hold.
+(def- check (name cond-val)
+  (if cond-val t (error (cat "CHECK FAILED: " name))))
+
+;; Fails with both values when a structural comparison differs.
+(def- check-eq (name want got)
+  (if (equal want got)
+    t
+    (error (cat "CHECK FAILED: " name ": want " (format-sexp want)
+                " got " (format-sexp got)))))
+
+;; Actor cell holding the mock's mutable state in one immutable map.
+(def- cell-loop ((v any)) -> any (!actors)
+  (recv-match
+    ((list 'get from) (send from v) (cell-loop v))
+    ((list 'put from nv) (send from t) (cell-loop nv))))
+
+;; Reads the whole mock state map.
+(def- mstate ((cell any)) -> any (!actors)
+  (send cell (list 'get (self))) (recv-match (x x)))
+
+;; Replaces the whole mock state map.
+(def- mstate-put ((cell any) (v any)) -> any (!actors)
+  (send cell (list 'put (self) v)) (recv-match (x x)))
+
+;; Reads one mock field.
+(def- mf ((cell any) (k sym)) -> any (!actors) (get (mstate cell) k))
+
+;; Writes one mock field.
+(def- mf-put ((cell any) (k sym) (v any)) -> any (!actors)
+  (mstate-put cell (put (mstate cell) k v)))
+
+;; Appends one recorded driver or collective call.
+(def- mlog ((cell any) (entry any)) -> any (!actors)
+  (mf-put cell 'log (append (mf cell 'log) (list entry))))
+
+;; Returns recorded calls whose tag matches, in call order.
+(def- logs ((cell any) (tag sym)) -> any (!actors !dyn)
+  (filter-tag tag (mf cell 'log)))
+
+;; Filters a recorded call list by tag.
+(def- filter-tag (tag xs)
+  (cond ((null xs) nil)
+        ((eq (car (car xs)) tag) (cons (car xs) (filter-tag tag (cdr xs))))
+        (t (filter-tag tag (cdr xs)))))
+
+;; Returns the last recorded call with a tag.
+(def- last-log ((cell any) (tag sym)) -> any (!actors !dyn)
+  (let ((xs (logs cell tag))) (nth (- (len xs) 1) xs)))
+
+;; Tells whether a string appears in a list.
+(def- member-str (s xs)
+  (and (not (null xs)) (or (equal s (car xs)) (member-str s (cdr xs)))))
+
+;; Tells whether a value appears in a list.
+(def- member-any (s xs)
+  (and (not (null xs)) (or (equal s (car xs)) (member-any s (cdr xs)))))
+
+;; Byte size for a dtype code in mock allocations.
+(def- dt-size (dt) (cond ((or (= dt 0) (= dt 2)) 4) ((or (= dt 7) (= dt 8)) 2) (t 1)))
+
+;; Installs one CUDA tensor in the mock.
+(def- add-tensor ((cell any) (h any) (dt any) (numel any) (ptr any)) -> any (!actors)
+  (mf-put cell 'tensors
+          (put (mf cell 'tensors) h
+               (hc/make-tensorslot h dt numel (* numel (dt-size dt)) (list numel)
+                                   t 0 ptr nil))))
+
+;; Allocates a fresh aligned mock tensor and returns its handle.
+(def- alloc-tensor ((cell any) (dt any) (numel any)) -> any (!actors)
+  (let ((h (mf cell 'next-handle)))
+    (mf-put cell 'next-handle (+ h 1))
+    (add-tensor cell h dt numel (* h 1048576))
+    (mlog cell (list 'alloc h dt numel))
+    h))
+
+;; Sets one environment override.
+(def- set-env ((cell any) (name any) (v any)) -> any (!actors)
+  (mf-put cell 'env (put (mf cell 'env) name v)))
+
+;; Installs a process group.
+(def- add-group ((cell any) (id any) (rank any) (world any)) -> any (!actors)
+  (mf-put cell 'groups
+          (put (mf cell 'groups) id (hc/make-hbgroup id rank world t 9000))))
+
+;; Builds fresh mock state: a real Blackwell device unless a test says otherwise.
+(def- new-cell () -> any (!actors)
+  (spawn (lambda ()
+           (cell-loop
+             (map 'log nil 'tensors (map) 'groups (map) 'env (map) 'bag (map)
+                  'cuda t 'loaded t 'mock nil 'capturing nil 'stuck nil 'ctx 1
+                  'poisoned nil 'det nil 'cc 10 'sms 152 'max-smem 232448
+                  'next-handle 1000 'next-mod 500 'next-fn 7000 'fns (map)
+                  'missing-syms nil 'missing-fns nil 'missing-ptx nil
+                  'load-rc 0 'launch-rc 0 'tmap-fails 0 'nccl t 'nccl-rc 0
+                  'events (map) 'count-queue nil 'launches 0 'attr-fails nil
+                  'finish-err nil 'memcpy-rc 0 'poison-at nil)))
+         nil))
+
+;; Merges callback maps, with later maps winning.
+(def- merge-maps (a b)
+  (let ((ks (map-keys b))) (merge-go a b ks)))
+
+;; Folds one callback map into another.
+(def- merge-go (a b ks)
+  (if (null ks) a (merge-go (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+;; Returns a result or a configured error for stream and MoE helper calls.
+(def- mok (v) (cons 'ok v))
+
+;; State, tensor, group, and environment callbacks.
+(def- mock-state ((cell any)) -> any (!actors !dyn)
+  (map
+    'rt-is-cuda (lambda () (mf cell 'cuda))
+    'cu-loaded? (lambda () (mf cell 'loaded))
+    'cu-mock? (lambda () (mf cell 'mock))
+    'cu-capturing? (lambda () (mf cell 'capturing))
+    'cu-capture-stuck? (lambda () (mf cell 'stuck))
+    'cu-ctx (lambda () (mf cell 'ctx))
+    'rt-stream (lambda () 5)
+    'rt-poisoned? (lambda () (mf cell 'poisoned))
+    'deterministic? (lambda () (mf cell 'det))
+    'env (lambda (name) (get (mf cell 'env) name))
+    'state-get (lambda (k) (get (mf cell 'bag) k))
+    'state-put! (lambda (k v) (mf-put cell 'bag (put (mf cell 'bag) k v)))
+    'device-attr (lambda (a)
+                   (mlog cell (list 'device-attr a))
+                   (mok (cond ((= a 75) (mf cell 'cc)) ((= a 16) (mf cell 'sms)) (t 0))))
+    'max-smem-optin (lambda () (mf cell 'max-smem))
+    'cuda-launches++! (lambda () (mf-put cell 'launches (+ (mf cell 'launches) 1)))
+    'cgraph-mark-failed! (lambda () (mlog cell (list 'cgraph-failed)))
+    'defer-stuck-handle! (lambda (h) (mlog cell (list 'defer h)))
+    'cu-sync (lambda () (mlog cell (list 'sync)) 0)
+    'rt-tensor-get (lambda (h) (get (mf cell 'tensors) h))
+    'dist-get-group (lambda (id)
+                      (let ((g (get (mf cell 'groups) id)))
+                        (if g (mok g)
+                            (cons 'err (hc/make-rterr "ERR_INVALID_ARG" "no such group")))))
+    'p2p-group (lambda (id)
+                 (let ((g (get (mf cell 'groups) id)))
+                   (if g (mok g)
+                       (cons 'err (hc/make-rterr "ERR_INVALID_ARG" "no such group")))))))
+
+;; Loads a mock module, honoring a configured driver failure.
+(def- mock-load ((cell any) (k any)) -> any (!actors !dyn)
+  (mlog cell (list 'load k))
+  (if (not (= (mf cell 'load-rc) 0))
+    (cons 'err (mf cell 'load-rc))
+    (let ((m (mf cell 'next-mod)))
+      (mf-put cell 'next-mod (+ m 1)) (mok m))))
+
+;; Resolves a mock kernel by name and remembers the name for launch checks.
+(def- mock-get-fn ((cell any) (mod any) (name any)) -> any (!actors)
+  (nonzero mod "function lookup")
+  (mlog cell (list 'get-fn mod name))
+  (if (member-str name (mf cell 'missing-fns))
+    (cons 'err 500)
+    (let ((f (mf cell 'next-fn)))
+      (mf-put cell 'next-fn (+ f 1))
+      (mf-put cell 'fns (put (mf cell 'fns) f name))
+      (mok f))))
+
+;; Encodes a tensor map, failing a configured number of times first.
+(def- mock-tmap ((cell any) (plan any)) -> any (!actors)
+  (mlog cell (list 'tmap plan))
+  (if (> (mf cell 'tmap-fails) 0)
+    (progn (mf-put cell 'tmap-fails (- (mf cell 'tmap-fails) 1)) (cons 'err 700))
+    (mok (list 'tm plan))))
+
+;; Gives a handle back, or raises for 0, which no driver object has.
+(def- nonzero (h what)
+  (if (or (null h) (= h 0)) (error (cat "mock: " what " of handle 0")) h))
+
+;; Name of the kernel behind a handle. A handle that the mock did not give out raises.
+(def- kernel-of ((cell any) (fn any)) -> any (!actors)
+  (let ((name (get (mf cell 'fns) fn)))
+    (if name name (error (cat "mock: unknown kernel handle " (str fn))))))
+
+;; CUDA driver callbacks, including clustered launches and events.
+(def- mock-driver ((cell any)) -> any (!actors !dyn)
+  (map
+    'ptx-built? (lambda (k) (not (member-str k (mf cell 'missing-ptx))))
+    'cu-module-load (lambda (k) (mock-load cell k))
+    'cu-module-get-fn (lambda (mod name) (mock-get-fn cell mod name))
+    'cu-module-unload (lambda (m) (nonzero m "module unload") (mlog cell (list 'unload m)) 0)
+    'cu-sym? (lambda (n) (not (member-str n (mf cell 'missing-syms))))
+    'cu-func-set-attr (lambda (fn attr v)
+                        (kernel-of cell fn)
+                        (mlog cell (list 'set-attr (get (mf cell 'fns) fn) attr v))
+                        (if (member-str (get (mf cell 'fns) fn) (mf cell 'attr-fails)) 1 0))
+    'cu-tensor-map-encode (lambda (plan) (mock-tmap cell plan))
+    'launch-ptx! (lambda (fn gx gy gz bx by bz smem stream args)
+                   (mlog cell (list 'launch (kernel-of cell fn) gx gy gz bx by bz
+                                    smem stream args))
+                   (mf cell 'launch-rc))
+    'launch-ptx-ex! (lambda (fn gx gy gz bx by bz smem stream attrs args)
+                      (mlog cell (list 'launch-ex (kernel-of cell fn) gx gy gz
+                                       bx by bz smem stream attrs args))
+                      (mf cell 'launch-rc))
+    'cu-memcpy-dtod-async (lambda (dst src n stream)
+                            (mlog cell (list 'memcpy dst src n stream))
+                            (mf cell 'memcpy-rc))
+    'cu-event-create (lambda (flags)
+                       (let ((e (+ 8000 (len (logs cell 'event-create)))))
+                         (mlog cell (list 'event-create flags e)) (mok e)))
+    'cu-event-destroy (lambda (e) (nonzero e "event destroy") (mlog cell (list 'event-destroy e)) 0)
+    'cu-event-record (lambda (e stream) (nonzero e "event record") (mlog cell (list 'event-record e stream)) 0)))
+
+;; Stream, event-pool, and collective callbacks.
+(def- mock-streams ((cell any)) -> any (!actors !dyn)
+  (map
+    'streams-ensure (lambda () (mlog cell (list 'streams-ensure)) (mok t))
+    'streams-check-event-opt (lambda (eid what)
+                               (mlog cell (list 'check-event eid what)) (mok t))
+    'streams-ensure-lane (lambda (pg) (mlog cell (list 'lane pg)) (mok 77))
+    'streams-wait-event-on (lambda (stream eid)
+                             (mlog cell (list 'wait-event stream eid)) (mok t))
+    'streams-comm-seq++! (lambda (pg) (mlog cell (list 'comm-seq pg)))
+    'streams-lane-mark! (lambda (pg) (mlog cell (list 'lane-mark pg)))
+    'streams-note-group-op! (lambda (pg) (mlog cell (list 'note-op pg)))
+    'streams-record-done-on-lane (lambda (pg eid)
+                                   (mlog cell (list 'record-done pg eid)) (mok t))
+    'streams-lane-audit (lambda (pg rec) (mlog cell (list 'audit pg rec)) (mok t))
+    'fx-audit-prepare (lambda (pg) (mlog cell (list 'audit-prepare pg)) (mok t))
+    'streams-wait-bounded (lambda (pg what) (mlog cell (list 'wait-bounded pg what)) (mok t))
+    'event-used? (lambda (eid) (not (null (get (mf cell 'events) eid))))
+    'event-handle (lambda (eid) (get (mf cell 'events) eid))
+    'event-bind! (lambda (eid ev) (mf-put cell 'events (put (mf cell 'events) eid ev)))
+    'event-unbind! (lambda (eid)
+                     (let ((old (get (mf cell 'events) eid)))
+                       (mf-put cell 'events (del (mf cell 'events) eid)) old))
+    'event-mark-recorded! (lambda (eid dep) (mlog cell (list 'event-marked eid dep)))
+    'stream-dep (lambda (stream) 42)
+    'nccl-loaded? (lambda () (mf cell 'nccl))
+    'nccl-p2p-resolve! (lambda () (mlog cell (list 'p2p-resolve)))
+    'nccl-p2p-sym? (lambda (n) (not (member-str n (mf cell 'missing-syms))))
+    'nccl-group-start (lambda () (mlog cell (list 'group-start)) 0)
+    'nccl-group-end (lambda () (mlog cell (list 'group-end)) 0)
+    'nccl-send (lambda (ptr n dt peer comm stream)
+                 (mlog cell (list 'send ptr n dt peer comm stream)) (mf cell 'nccl-rc))
+    'nccl-recv (lambda (ptr n dt peer comm stream)
+                 (mlog cell (list 'recv ptr n dt peer comm stream)) (mf cell 'nccl-rc))
+    'nccl-abort-comm! (lambda (pg)
+                        (if (eq (mf cell 'poison-at) 'nccl-abort-comm!) (mf-put cell 'poisoned t) nil)
+                        (mlog cell (list 'abort pg)))
+    'dist-abort-group-consistent! (lambda (pg) (mlog cell (list 'abort-consistent pg)))
+    'nccl-alltoall (lambda (pg seq sh rh)
+                     (mlog cell (list 'alltoall pg seq sh rh)) (mok t))
+    'nccl-alltoall-async (lambda (pg sh rh wait done)
+                           (mlog cell (list 'alltoall-async pg sh rh wait done)) (mok t))
+    'dist-allgather-into (lambda (pg seq send gathered)
+                           (mlog cell (list 'allgather pg seq send gathered)) (mok t))))
+
+;; Allocates n mock handles.
+(def- alloc-many ((cell any) (n any) (acc any)) -> any (!actors)
+  (if (= n 0) (reverse acc)
+      (alloc-many cell (- n 1) (cons (alloc-tensor cell 2 16) acc))))
+
+;; Pops the next configured gathered-count readback.
+(def- mock-counts ((cell any) (ptr any) (n any) (what any)) -> any (!actors)
+  (mlog cell (list 'count-readback ptr n what))
+  (let ((q (mf cell 'count-queue)))
+    (mf-put cell 'count-queue (cdr q)) (mok (car q))))
+
+;; MoE layer callbacks; every EP-N decision still comes from the module.
+(def- mock-moe ((cell any)) -> any (!actors !dyn)
+  (map
+    'moe-alloc (lambda (dt n) (mok (alloc-tensor cell dt n)))
+    'moe-drop! (lambda (h)
+                 (nonzero h "drop")
+                 (mlog cell (list 'drop h))
+                 (mf-put cell 'tensors (del (mf cell 'tensors) h)))
+    'moe-zero (lambda (ptr n)
+                (if (eq (mf cell 'poison-at) 'moe-zero) (mf-put cell 'poisoned t) nil)
+                (mlog cell (list 'zero ptr n)) (mok t))
+    'moe-ep-copy (lambda (dst src n) (mlog cell (list 'ep-copy dst src n)) (mok t))
+    'host-to-slot (lambda (h xs) (mlog cell (list 'host-to-slot h xs)) (mok t))
+    'moe-count-readback (lambda (ptr n what) (mock-counts cell ptr n what))
+    'moe-copy-spans (lambda (spans) (mlog cell (list 'spans spans)) (mok t))
+    'moe-route (lambda (h tok exp topk)
+                 (mlog cell (list 'route h tok exp topk)) (mok (alloc-many cell 7 nil)))
+    'moe-permute (lambda (x route tok topk dim)
+                   (mlog cell (list 'permute x tok topk dim))
+                   (mok (alloc-tensor cell 0 (* (* tok topk) dim))))
+    'moe-grouped (lambda (dt gin rows exp dim hid)
+                   (mlog cell (list 'grouped dt gin rows exp dim hid))
+                   (mok (alloc-tensor cell dt (* rows dim))))
+    'moe-experts (lambda (dt x gate down y offs rows local dim hid)
+                   (mlog cell (list 'experts dt offs rows local dim hid)) (mok t))
+    'moe-combine (lambda (h route weights tok topk dim)
+                   (mlog cell (list 'combine h weights tok topk dim))
+                   (mok (alloc-tensor cell 0 (* tok dim))))
+    'moe-unperm-bwd (lambda (uin tok topk dim)
+                      (mlog cell (list 'unperm-bwd uin tok topk dim))
+                      (mok (list (alloc-tensor cell 0 (* (* tok topk) dim))
+                                 (alloc-tensor cell 0 (* tok topk)))))
+    'moe-router-bwd (lambda (rin tok exp topk aux)
+                      (mlog cell (list 'router-bwd rin tok exp topk aux))
+                      (mok (alloc-tensor cell 0 (* tok exp))))
+    'moe-grouped-bwd (lambda (dt bin rows exp dim hid)
+                       (mlog cell (list 'grouped-bwd dt bin rows exp dim hid))
+                       (let ((wts (hc/tensorslot-numel (get (mf cell 'tensors) (nth 3 bin)))))
+                         (mok (list (alloc-tensor cell dt (* rows dim))
+                                    (alloc-tensor cell dt wts)
+                                    (alloc-tensor cell dt (/ wts 2))))))
+    'moe-layer-forward (lambda (dt ins shape)
+                         (mlog cell (list 'layer-forward dt ins shape))
+                         (mok (alloc-tensor cell dt (* (nth 0 shape) (nth 3 shape)))))
+    'moe-finish (lambda (r)
+                  (if (mf cell 'finish-err)
+                      (cons 'err (hc/make-rterr "ERR_SESSION_POISONED" "session is poisoned"))
+                      r))))
+
+;; Runs one session operation from the mock's callback table, or raises when it has none of that name.
+(def- mock-op ((ops any) (op sym) (args any)) -> any (!actors !dyn)
+  (cond
+    ((eq op 'has-op?) (has ops (car args)))
+    ((has ops op) (apply (get ops op) args))
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; Binds every callback of one mock cell behind a single operation function.
+(def- mock-ctx ((cell any)) -> (hc/HbCtx (!actors !dyn)) (!actors !dyn)
+  (let ((ops (merge-maps (merge-maps (mock-state cell) (mock-driver cell))
+                         (merge-maps (mock-streams cell) (mock-moe cell)))))
+    (lambda ((op sym) (args (list any))) -> any (mock-op ops op args))))
+
+;; Integers as text with commas between them.
+(def- ints-text (xs)
+  (cond ((null xs) "") ((null (cdr xs)) (str (car xs))) (t (cat (str (car xs)) "," (ints-text (cdr xs))))))
+
+;; An address or number as text: the pointers of this suite are multiples of 1 MiB, so P3+8 is the third plus 8.
+(def- num-text (n)
+  (let ((r (mod n 1048576)))
+    (if (or (< n 1048576) (> n 1073741824))
+      (str n)
+      (cat "P" (str (/ n 1048576)) (if (= r 0) "" (cat "+" (str r)))))))
+
+;; Launch arguments as text, each after a space. A tensor map is @ and the address that it maps.
+(def- args-text (args)
+  (if (null args)
+    ""
+    (let* ((tag (car (car args))) (v (nth 1 (car args))))
+      (cat " "
+           (cond
+             ((eq tag 'tmap) (cat "@" (num-text (get (nth 1 v) 'ptr))))
+             ((eq tag 'f32bits) (str (f32-bits->f64 v)))
+             ((or (eq tag 'ptr) (eq tag 'u64)) (num-text v))
+             (t (str v)))
+           (args-text (cdr args))))))
+
+;; A recorded launch as text: kernel, grid, block, cluster, shared memory, stream, and every argument in order.
+(def- record-text (l)
+  (let ((ex (eq (car l) 'launch-ex)))
+    (cat (nth 1 l) " " (ints-text (list (nth 2 l) (nth 3 l) (nth 4 l))) " "
+         (ints-text (list (nth 5 l) (nth 6 l) (nth 7 l)))
+         (if ex (cat " cluster " (ints-text (cdr (car (nth 10 l))))) "")
+         " " (str (nth 8 l)) " on " (str (nth 9 l)) ":" (args-text (nth (if ex 11 10) l)))))
+
+;; Compares the last launch with its record.
+(def- launch-is ((cell any) (want any)) -> any (!actors !dyn)
+  (check-eq "launch" want (record-text (last-log cell 'launch))))
+
+;; Compares the last launch on a cluster with its record.
+(def- cluster-launch-is ((cell any) (want any)) -> any (!actors !dyn)
+  (check-eq "launch" want (record-text (last-log cell 'launch-ex))))
+
+;; Dispatches one verb with string arguments.
+(def- run-verb ((cell any) (verb any) (args any)) -> any (!actors !dyn)
+  (hb/hopper-blackwell-try-dispatch (mock-ctx cell) verb args))
+
+;; Checks an error result's exact code and message.
+(def- check-err (name code msg r)
+  (check (cat name " is error") (eq (car r) 'err))
+  (check-eq (cat name " code") code (hc/rterr-code (cdr r)))
+  (check-eq (cat name " message") msg (hc/rterr-msg (cdr r))))
+
+;; The nine wire verbs are owned, and unknown verbs fall through.
+(def- test-ownership () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (check-eq "verb count" 9 (len (hb/hopper-blackwell-verb-names)))
+    (check "unknown falls through" (null (run-verb cell "CAST" nil)))
+    (check "prefixed unknown falls through" (null (run-verb cell "SCALE8_NOPE" nil)))))
+
+;; Maps a function over a list in tests.
+(def- map-list ((f any) (xs any)) -> any (!dyn)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; FA4 pointers P1 to Pn, 1 MiB apart.
+(def- fa4-ptrs ((n any)) -> any (!dyn !actors) (map-list (lambda (i) (* (+ i 1) 1048576)) (range-to n)))
+
+;; Builds 0..n-1 for tests.
+(def- range-to (n) (range-go n 0 nil))
+
+;; Accumulates a test range.
+(def- range-go (n i acc) (if (>= i n) (reverse acc) (range-go n (+ i 1) (cons i acc))))
+
+;; Base BF16 forward picks B128, with exact maps, geometry, and counters.
+(def- test-fa4-base () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell))
+         (r (hb/hopper-blackwell-fa4-try-bf16-fwd
+              ctx (fa4-ptrs 6) (list 3 8 4 128 200 128) 0.125 1 0)))
+    (check-eq "bf16 launched" (cons 'ok 1) r)
+    (launch-is cell
+               "fa4_fwd_bf16_bhsd_d128 24,1,1 192,1,1 165888 on 5: @P1 @P2 @P3 P4 P5 P6 3 8 4 128 200 0.125 1")
+    (let ((tm (logs cell 'tmap)))
+      (check-eq "three tmaps" 3 (len tm))
+      (let ((q (nth 1 (nth 0 tm))))
+        (check-eq "q map" (list 9 3 (list 128 128 24) (list 256 32768)
+                                (list 64 128 1) 3 2)
+                  (list (get q 'dtype) (get q 'rank) (get q 'gdim) (get q 'gstr)
+                        (get q 'box) (get q 'swizzle) (get q 'l2)))))
+    (let ((info (hb/hopper-blackwell-fa4-info ctx)))
+      (check-eq "info" (list 1 1 0 0 0)
+                (list (get info 'ready) (get info 'fwd-bf16) (get info 'fwd-fp8)
+                      (get info 'fwd-b256) (get info 'cg2))))
+    (check-eq "all symbols" 11 (len (logs cell 'get-fn)))
+    (check-eq "shared memory opt-in of every kernel"
+              '((set-attr "fa4_fwd_bf16_bhsd_d128" 8 165888) (set-attr "fa4_fwd_bf16_bshd_d128" 8 165888)
+                (set-attr "fa4_fwd_bf16_bhsd_b256_d128" 8 199680) (set-attr "fa4_fwd_bf16_bshd_b256_d128" 8 199680)
+                (set-attr "fa4_fwd_fp8_bhsd_d128" 8 149504) (set-attr "fa4_fwd_fp8_bhsd_b256_d128" 8 166912)
+                (set-attr "fa4_bwd_bf16_bhsd_d128" 8 232448) (set-attr "fa4_bwd_bf16_bshd_d128" 8 232448)
+                (set-attr "fa4_fwd_cg2_bf16_bhsd_d128" 8 231424) (set-attr "fa4_fwd_cg2_bf16_bshd_d128" 8 231424)
+                (set-attr "fa4_fwd_cg2_fp8_bhsd_d128" 8 165888))
+              (logs cell 'set-attr))))
+
+;; Large work picks the two-CTA cluster for BF16 and FP8, BSHD included.
+(def- test-fa4-cg2 () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "cg2 bf16" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 5 8 4 1024 1280 128) 0.125 0 1))
+    (cluster-launch-is cell
+               "fa4_fwd_cg2_bf16_bshd_d128 152,1,1 384,1,1 cluster 2,1,1 231424 on 5: @P1 @P2 @P3 P1 P2 P3 P4 P5 P6 5 8 4 1024 1280 0.125 0")
+    (check-eq "cluster attribute" (list (list 'cluster-dim 2 1 1)) (nth 10 (last-log cell 'launch-ex)))
+    (let ((k (nth 1 (nth 1 (logs cell 'tmap)))))
+      (check-eq "half k box" (list 64 1 64 1) (get k 'box))
+      (check-eq "cg2 l2" 0 (get k 'l2)))
+    (check-eq "cg2 fp8" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-fp8-fwd
+                ctx (fa4-ptrs 5) (list 5 8 4 1024 16384 128) 0.125 2.0 1))
+    (cluster-launch-is cell
+               "fa4_fwd_cg2_fp8_bhsd_d128 152,1,1 384,1,1 cluster 2,1,1 165888 on 5: @P1 @P2 @P3 P1 P2 P3 P4 P5 5 8 4 1024 16384 0.125 2.0 1")
+    (let ((info (hb/hopper-blackwell-fa4-info ctx)))
+      (check-eq "cg2 counters" (list 1 1 1 1)
+                (list (get info 'fwd-bf16) (get info 'fwd-fp8)
+                      (get info 'cg2) (get info 'fp8-cg2))))))
+
+;; Deterministic work skips CG2, and dense work takes B256 ping-pong.
+(def- test-fa4-b256 () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (mf-put cell 'sms 16) (mf-put cell 'det t)
+    (let ((ctx (mock-ctx cell)))
+      (check-eq "b256" (cons 'ok 1)
+                (hb/hopper-blackwell-fa4-try-bf16-fwd
+                  ctx (fa4-ptrs 6) (list 3 8 4 512 640 128) 0.125 0 0))
+      (launch-is cell
+               "fa4_fwd_bf16_bhsd_b256_d128 16,1,1 320,1,1 199680 on 5: @P1 @P2 @P3 P4 P5 P6 3 8 4 512 640 0.125 0")
+      (check-eq "no cluster" 0 (len (logs cell 'launch-ex)))
+      (check-eq "bwd deterministic decline" (cons 'ok 0)
+                (hb/hopper-blackwell-fa4-try-bf16-bwd
+                  ctx (fa4-ptrs 9) (list 1 8 4 128 128 128) 0.1 0 0)))))
+
+;; Backward uses a key-tile grid, five tensor maps, and dQ reduction maps.
+(def- test-fa4-bwd () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "bwd" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-bf16-bwd
+                ctx (fa4-ptrs 9) (list 3 8 4 256 320 128) 0.125 1 1))
+    (launch-is cell
+               "fa4_bwd_bf16_bshd_d128 3,24,1 320,1,1 232448 on 5: @P1 @P2 @P3 @P4 @P7 P5 P6 P8 P9 3 8 4 256 320 0.125 1")
+    (let ((dq (nth 1 (nth 4 (logs cell 'tmap)))))
+      (check-eq "dq map" (list 7 4 (list 32 1 128 1) 0)
+                (list (get dq 'dtype) (get dq 'rank) (get dq 'box) (get dq 'l2))))))
+
+;; SM90, capture, environment, and missing optional symbols gate preparation.
+(def- test-fa4-gates () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (mf-put cell 'cc 9)
+    (check "sm90 declined" (not (hb/hopper-blackwell-fa4-prepare (mock-ctx cell))))
+    (check-eq "sm90 no load" 0 (len (logs cell 'load)))
+    (mf-put cell 'cc 10)
+    (check "decline remembered" (not (hb/hopper-blackwell-fa4-prepare (mock-ctx cell))))
+    (check-eq "no reprobe" 3 (len (logs cell 'device-attr))))
+  (let ((cell (new-cell)))
+    (mf-put cell 'capturing t)
+    (check "capture declined" (not (hb/hopper-blackwell-fa4-prepare (mock-ctx cell))))
+    (mf-put cell 'capturing nil)
+    (check "later prepare works" (hb/hopper-blackwell-fa4-prepare (mock-ctx cell))))
+  (let ((cell (new-cell)))
+    (set-env cell "ALIEN_ML_FA4_SM100" "0")
+    (check "env disabled" (not (hb/hopper-blackwell-fa4-prepare (mock-ctx cell))))
+    (check-eq "env no probe" 0 (len (logs cell 'device-attr))))
+  (let ((cell (new-cell)))
+    (mf-put cell 'missing-fns (list "fa4_fwd_cg2_fp8_bhsd_d128"))
+    (let ((ctx (mock-ctx cell)))
+      (check "missing fp8 cg2 still ready" (hb/hopper-blackwell-fa4-prepare ctx))
+      (check-eq "bf16 cg2 survives" (cons 'ok 1)
+                (hb/hopper-blackwell-fa4-try-bf16-fwd
+                  ctx (fa4-ptrs 6) (list 4 8 4 1024 1024 128) 0.1 0 0))
+      (check-eq "fp8 falls back in module" (cons 'ok 1)
+                (hb/hopper-blackwell-fa4-try-fp8-fwd
+                  ctx (fa4-ptrs 5) (list 4 8 4 1024 1024 128) 0.1 1.0 0))
+      (check-eq "fp8 non-cg2" 1 (len (logs cell 'launch-ex))))))
+
+;; Scale, alignment, map failure, and launch failure keep exact behavior.
+(def- test-fa4-errors () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "tiny scale declines" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 1 8 4 128 128 128) 0.0 0 0))
+    (check-eq "misaligned declines" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (cons 1048584 (cdr (fa4-ptrs 6))) (list 1 8 4 128 128 128)
+                0.1 0 0))
+    (check-eq "ineligible shape before launch" 0 (len (logs cell 'launch))))
+  (let ((cell (new-cell)))
+    (mf-put cell 'tmap-fails 1)
+    (let ((ctx (mock-ctx cell)))
+      (check-eq "cg2 map retry" (cons 'ok 1)
+                (hb/hopper-blackwell-fa4-try-bf16-fwd
+                  ctx (fa4-ptrs 6) (list 4 8 4 1024 1024 128) 0.1 0 0))
+      (check-eq "retry is plain launch" 1 (len (logs cell 'launch)))
+      (check-eq "no cluster after retry" 0 (len (logs cell 'launch-ex)))))
+  (let ((cell (new-cell)))
+    (mf-put cell 'launch-rc 700)
+    (check-err "fa4 launch" "ERR_CUDA" "FA4 sm_100 BF16 fwd launch failed: 700"
+               (hb/hopper-blackwell-fa4-try-bf16-fwd
+                 (mock-ctx cell) (fa4-ptrs 6) (list 1 8 4 128 128 128) 0.1 0 0))
+    (check-eq "graph marked" 1 (len (logs cell 'cgraph-failed))))
+  (let ((cell (new-cell)))
+    (check-eq "checked nwork" 64 (hb/hopper-blackwell-fa4-checked-nwork 4 8 1024 512))
+    (check-eq "nwork overflow" 0
+              (hb/hopper-blackwell-fa4-checked-nwork 2147483647 2 128 128))
+    (check "cg2 auto gate" (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 512 8))
+    (set-env cell "ALIEN_ML_FA4_CG2" "1")
+    (check "cg2 forced floor" (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 256 1))
+    (check "half tmap" (hb/hopper-blackwell-fa4-cg2-half-tmap
+                          (mock-ctx cell) 1048576 2 8 512 0 64 2))))
+
+;; All six cast pairs launch, with vector and scalar-tail geometry.
+(def- test-cast () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell))
+         (pairs (list (list 0 8) (list 0 7) (list 8 0)
+                      (list 7 0) (list 8 7) (list 7 8))))
+    (map-list (lambda (p)
+                (hc/hopper-blackwell-cast-launch ctx (nth 0 p) (nth 1 p)
+                                                 1048576 2097152 4098))
+              pairs)
+    (check-eq "cast entries"
+              (list "alien_cr9_cast_f32_bf16" "alien_cr9_cast_f32_f16"
+                    "alien_cr9_cast_bf16_f32" "alien_cr9_cast_f16_f32"
+                    "alien_cr9_cast_bf16_f16" "alien_cr9_cast_f16_bf16")
+              (map-list (lambda (l) (nth 1 l)) (logs cell 'launch)))
+    (launch-is cell "alien_cr9_cast_f16_bf16 2,1,1 256,1,1 0 on 5: P1 P2 512 4098")
+    (check-eq "empty cast" (cons 'ok 1)
+              (hc/hopper-blackwell-cast-launch ctx 0 8 1048576 2097152 0))
+    (check-eq "same dtype fallback" (cons 'ok 0)
+              (hc/hopper-blackwell-cast-launch ctx 0 0 1048576 2097152 9))
+    (hc/hopper-blackwell-cast-launch ctx 0 8 1048580 2097152 2050)
+    (launch-is cell "alien_cr9_cast_f32_bf16 9,1,1 256,1,1 0 on 5: P1+4 P2 0 2050")
+    (mf-put cell 'capturing t)
+    (check-eq "captured cast works" (cons 'ok 1)
+              (hc/hopper-blackwell-cast-launch ctx 0 8 1048576 2097152 16)))
+  (let ((cell (new-cell)))
+    (set-env cell "ALIEN_ML_CUDA_CAST" "0")
+    (check-eq "cast disabled" (cons 'ok 0)
+              (hc/hopper-blackwell-cast-launch (mock-ctx cell) 0 8 16 32 8)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'missing-ptx (list "cuda_cast"))
+    (check-eq "cast no module fallback" (cons 'ok 0)
+              (hc/hopper-blackwell-cast-launch (mock-ctx cell) 0 8 16 32 8)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'launch-rc 701)
+    (check-err "cast launch" "ERR_CUDA" "CUDA cast launch failed: 701"
+               (hc/hopper-blackwell-cast-launch (mock-ctx cell) 0 8 16 32 8))))
+
+;; Installs four scale8 tensors with distinct aligned storage.
+(def- s8-tensors ((cell any)) -> any (!actors)
+  (add-tensor cell 11 0 100000 1048576)
+  (add-tensor cell 12 0 100000 2097152)
+  (add-tensor cell 13 8 100000 3145728)
+  (add-tensor cell 14 0 100000 4194304))
+
+;; Scale8 PTX verbs pick exact kernels, grids, and argument lists.
+(def- test-scale8 () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (s8-tensors cell)
+    (check-eq "prepare" (cons 'ok "") (run-verb cell "SCALE8_PREPARE" nil))
+    (check-eq "eight symbols" 8 (len (logs cell 'get-fn)))
+    (check-eq "add v4" (cons 'ok "")
+              (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "4096")))
+    (launch-is cell "scale8_add_f32_v4 4,1,1 256,1,1 0 on 5: P1 P2 1024")
+    (check-eq "merge bf16 v4" (cons 'ok "")
+              (run-verb cell "RING_ATTN_MERGE" (list "11" "12" "13" "14" "17" "128")))
+    (launch-is cell "scale8_ring_merge_bf16_v4 5,1,1 128,1,1 0 on 5: P1 P2 P3 P4 17 128")
+    (check-eq "lse" (cons 'ok "")
+              (run-verb cell "RING_ATTN_LSE_TO_NORM" (list "11" "12" "513" "1")))
+    (launch-is cell "scale8_ring_lse_to_norm 3,1,1 256,1,1 0 on 5: P1 P2 513 0")
+    (check-eq "slice" (cons 'ok "")
+              (run-verb cell "RING_ATTN_SLICE_SEQ"
+                        (list "11" "12" "3" "40" "30" "5" "7" "20" "12")))
+    (launch-is cell "scale8_slice_seq 3,1,1 256,1,1 0 on 5: P1 P2 3 40 30 5 7 20 12")
+    (check-eq "empty add" (cons 'ok "")
+              (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "0")))))
+
+;; Scale8 preparation and validation preserve their wire errors.
+(def- test-scale8-errors () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (mf-put cell 'cuda nil)
+    (check-err "no cuda" "ERR_NO_CUDA" "8-GPU scale verbs require a CUDA session"
+               (run-verb cell "SCALE8_PREPARE" nil)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'capturing t)
+    (check-err "capture prepare" "ERR_CAPTURE"
+               "run SCALE8_PREPARE before CUDA Graph capture"
+               (run-verb cell "SCALE8_PREPARE" nil)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'missing-ptx (list "scale8"))
+    (check-err "no overlay" "ERR_NO_CUDA" "scale8: built without generated PTX overlay"
+               (run-verb cell "SCALE8_PREPARE" nil)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'load-rc 700)
+    (check-err "load fail" "ERR_CUDA" "cuModuleLoadDataEx(scale8) failed: 700"
+               (run-verb cell "SCALE8_PREPARE" nil)))
+  (let ((cell (new-cell)))
+    (mf-put cell 'missing-fns (list "scale8_slice_seq"))
+    (check-err "symbol fail" "ERR_CUDA" "cuModuleGetFunction(scale8_slice_seq) failed"
+               (run-verb cell "SCALE8_PREPARE" nil))
+    (check-eq "failed module unloaded" 1 (len (logs cell 'unload))))
+  (let ((cell (new-cell)))
+    (s8-tensors cell)
+    (check-err "stale" "ERR_STALE_HANDLE" "SCALE8_ADD_INPLACE: stale handle"
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "99" "4")))
+    (check-err "alias" "ERR_INVALID_ARG"
+               "SCALE8_ADD_INPLACE: invalid args, dtype, alignment, or aliasing"
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "11" "4")))
+    (check-err "bad rows" "ERR_PARSE"
+               "RING_ATTN_MERGE: invalid args, dtype, alignment, or aliasing"
+               (run-verb cell "RING_ATTN_MERGE" (list "11" "12" "13" "14" "0" "128")))
+    (check-err "arity" "ERR_PARSE" "SCALE8_ADD_INPLACE: invalid argument count or format"
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12")))
+    (check-err "plus rejected" "ERR_PARSE"
+               "SCALE8_ADD_INPLACE: invalid argument count or format"
+               (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "+4")))))
+
+;; Grouped P2P carries a four-way 1F1B exchange on the communication lane.
+(def- test-p2p () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-group cell 3 1 4)
+    (check-eq "p2p" (cons 'ok "")
+              (run-verb cell "NCCL_P2P_ASYNC"
+                        (list "3" "4" "5" "4" "s" "2" "11" "r" "0" "12"
+                              "s" "0" "13" "r" "2" "14")))
+    (check-eq "sends: address, count, NCCL dtype, peer, communicator, lane"
+              (list (list 'send 1048576 100000 7 2 9000 77) (list 'send 3145728 100000 9 0 9000 77)) (logs cell 'send))
+    (check-eq "receives"
+              (list (list 'recv 2097152 100000 7 0 9000 77) (list 'recv 4194304 100000 7 2 9000 77)) (logs cell 'recv))
+    (check-eq "wait and completion events" (list (list (list 'wait-event 77 4)) (list (list 'record-done 3 5)))
+              (list (logs cell 'wait-event) (logs cell 'record-done)))
+    (check-eq "grouped once" (list 1 1 1)
+              (list (len (logs cell 'group-start)) (len (logs cell 'group-end))
+                    (len (logs cell 'record-done)))))
+  (let ((cell (new-cell)))
+    (add-tensor cell 11 0 0 1048576) (add-group cell 3 1 4)
+    (check-eq "empty p2p" (cons 'ok "")
+              (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "s" "2" "11")))
+    (check-eq "empty skips nccl" 0 (len (logs cell 'group-start)))))
+
+;; P2P parsing, capture, peers, aliasing, and transfer failure stay exact.
+(def- test-p2p-errors () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-group cell 3 1 4)
+    (check-err "p2p dir" "ERR_PARSE" "NCCL_P2P_ASYNC dir must be 's' or 'r'"
+               (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "x" "2" "11")))
+    (check-err "p2p self peer" "ERR_INVALID_ARG"
+               "NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=1 rank=1 world=4)"
+               (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "s" "1" "11")))
+    (check-err "p2p stale" "ERR_STALE_HANDLE" "NCCL_P2P_ASYNC stale handle at op 0"
+               (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "s" "2" "99")))
+    (check-err "p2p alias" "ERR_INVALID_ARG"
+               "NCCL_P2P_ASYNC recv slot aliases another op in same group"
+               (run-verb cell "NCCL_P2P_ASYNC"
+                         (list "3" "0" "5" "2" "s" "2" "11" "r" "0" "11")))
+    (mf-put cell 'capturing t)
+    (check-err "p2p capture" "ERR_CAPTURE"
+               "NCCL_P2P_ASYNC is not allowed during CUDA Graph capture"
+               (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "s" "2" "11"))))
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-group cell 3 1 4) (mf-put cell 'nccl-rc 3)
+    (check-err "p2p transfer" "ERR_DIST_NCCL" "NCCL_P2P_ASYNC grouped send/recv failed"
+               (run-verb cell "NCCL_P2P_ASYNC"
+                         (list "3" "0" "5" "2" "s" "2" "11" "r" "0" "12")))
+    (check-eq "group still ended" 1 (len (logs cell 'group-end)))
+    (check-eq "comm aborted" 1 (len (logs cell 'abort))))
+  (map-list (lambda (c)
+              (let ((cell (new-cell)))
+                (s8-tensors cell) (add-group cell 3 1 4) (mf-put cell 'nccl-rc 3) (mf-put cell 'poison-at 'nccl-abort-comm!)
+                (check-err "transfer that poisons" "ERR_SESSION_POISONED" (cat (car c) " grouped send/recv failed")
+                           (run-verb cell (car c) (cdr c)))))
+            '(("NCCL_P2P_ASYNC" "3" "0" "5" "2" "s" "2" "11" "r" "0" "12")
+              ("NCCL_RING_EXCHANGE_ASYNC" "3" "2" "0" "0" "5" "1" "11" "12"))))
+
+;; Ring exchange covers grouped NCCL, audit records, and local self copies.
+(def- test-ring () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-tensor cell 15 8 100000 5242880) (add-group cell 2 0 8)
+    (check-eq "ring" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "2" "1" "7" "4" "5" "2" "11" "12" "13" "15")))
+    (check-eq "ring sends"
+              (list (list 'send 1048576 100000 7 1 9000 77) (list 'send 3145728 100000 9 1 9000 77)) (logs cell 'send))
+    (check-eq "ring receives"
+              (list (list 'recv 2097152 100000 7 7 9000 77) (list 'recv 5242880 100000 9 7 9000 77)) (logs cell 'recv))
+    (let ((rec (nth 2 (last-log cell 'audit))))
+      (check-eq "audit" (list 262 200000 0 2)
+                (list (get rec 'kind) (get rec 'count) (get rec 'dtype)
+                      (get rec 'n-pairs)))))
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-group cell 2 0 1)
+    (check-eq "ring self" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "2" "0" "0" "0" "5" "1" "11" "12")))
+    (check-eq "self copy" (list 'memcpy 2097152 1048576 400000 77) (last-log cell 'memcpy))
+    (check-eq "self skips nccl" 0 (len (logs cell 'group-start))))
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (add-group cell 2 0 8)
+    (check-err "ring stale" "ERR_STALE_HANDLE" "stale handle in NCCL_RING_EXCHANGE_ASYNC"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "2" "1" "7" "0" "5" "1" "11" "99")))
+    (check-err "ring peer" "ERR_INVALID_ARG"
+               "NCCL_RING_EXCHANGE_ASYNC invalid peer, dtype, aliasing, or overflow"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "2" "8" "7" "0" "5" "1" "11" "12")))
+    (mf-put cell 'capturing t)
+    (check-err "ring capture" "ERR_INVALID_ARG"
+               "NCCL_RING_EXCHANGE_ASYNC is not allowed during CUDA Graph capture"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "2" "1" "7" "0" "5" "1" "11" "12")))))
+
+;; Installs MoE inputs for tokens=4, experts=4, topk=2, dim=8, hidden=4.
+(def- moe-tensors ((cell any) (weights any)) -> any (!actors)
+  (add-tensor cell 21 0 32 1048576)
+  (add-tensor cell 22 0 16 2097152)
+  (add-tensor cell 23 0 weights 3145728)
+  (add-tensor cell 24 0 (/ weights 2) 4194304)
+  (add-tensor cell 25 0 32 5242880))
+
+;; Builds one gathered count row with its five-field header.
+(def- count-row ((counts any)) -> any (!dyn !actors)
+  (append (list 4 8 4 2 0) counts
+          (map-list (lambda (i) 0) (range-to (- 128 (len counts))))))
+
+;; Queues one two-rank count readback.
+(def- queue-counts ((cell any) (a any) (b any)) -> any (!dyn !actors)
+  (mf-put cell 'count-queue
+          (append (mf cell 'count-queue)
+                  (list (append (count-row a) (count-row b))))))
+
+;; Tells whether a payload holds n distinct nonzero handles.
+(def- payload-handles (r n)
+  (and (eq (car r) 'ok) (> (len (cdr r)) 0)
+       (= (len (split-space (cdr r))) n)
+       (not (member-str "0" (split-space (cdr r))))))
+
+;; Splits a handle payload on single spaces.
+(def- split-space (s) (split-go s 0 0 nil))
+
+;; Accumulates space-separated payload fields.
+(def- split-go (s lo i acc)
+  (cond ((>= i (len s)) (reverse (cons (sub s lo i) acc)))
+        ((= (byte s i) 32) (split-go s (+ i 1) (+ i 1) (cons (sub s lo i) acc)))
+        (t (split-go s lo (+ i 1) acc))))
+
+;; Single-rank MoE uses the layer forward, then the full local training path.
+(def- test-moe-single () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 256)
+    (let ((r (run-verb cell "MOE_EP_N_FORWARD"
+                       (list "-1" "0" "21" "22" "23" "24" "4" "4" "2" "8" "4"))))
+      (check "single forward payload" (payload-handles r 1))
+      (check-eq "layer forward used" 1 (len (logs cell 'layer-forward))))
+    (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                       (list "-1" "0" "21" "22" "23" "24" "25"
+                             "4" "4" "2" "8" "4" "0.25" "1"))))
+      (check "single training payload" (payload-handles r 5))
+      (check-eq "router backward" 1 (len (logs cell 'router-bwd)))
+      (check-eq "grouped backward" 1 (len (logs cell 'grouped-bwd)))
+      (check-eq "no collectives" 0 (len (logs cell 'alltoall))))))
+
+;; Two-rank forward packs, exchanges, reorders, and combines with exact sequences.
+(def- test-moe-forward () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 2 2 2 2) (list 2 2 2 2))
+    (let ((r (run-verb cell "MOE_EP_N_FORWARD"
+                       (list "2" "10" "21" "22" "23" "24" "4" "4" "2" "8" "4"))))
+      (check "ep forward payload" (payload-handles r 1))
+      (check-eq "allgather seq" 10 (nth 2 (last-log cell 'allgather)))
+      (check-eq "alltoall seqs" (list 11 12)
+                (map-list (lambda (x) (nth 2 x)) (logs cell 'alltoall)))
+      (check-eq "experts rows" (list (list 0 4 8) 8 2)
+                (list (nth 2 (last-log cell 'experts)) (nth 3 (last-log cell 'experts))
+                      (nth 4 (last-log cell 'experts))))
+      (check "copy spans ran" (>= (len (logs cell 'spans)) 3)))))
+
+;; Synchronous training uses four collectives and returns every gradient.
+(def- test-moe-sync () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 2 2 2 2) (list 2 2 2 2))
+    (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                       (list "2" "20" "21" "22" "23" "24" "25"
+                             "4" "4" "2" "8" "4" "1e-2" "0"))))
+      (check "sync payload" (payload-handles r 5))
+      (check-eq "sync seqs" (list 22 23 24 25)
+                (map-list (lambda (x) (nth 2 x)) (logs cell 'alltoall)))
+      (check-eq "no temp events" 0 (len (logs cell 'event-create))))))
+
+;; Overlap slices two chunks, overlaps eight exchanges, and accumulates gradients.
+(def- test-moe-overlap () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    (queue-counts cell (list 1 1 1 1) (list 1 1 1 1))
+    (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                       (list "2" "30" "21" "22" "23" "24" "25"
+                             "4" "4" "2" "8" "4" "0.5" "1"))))
+      (check "overlap payload" (payload-handles r 5))
+      (check-eq "async exchanges" 8 (len (logs cell 'alltoall-async)))
+      (check-eq "six events" 6 (len (logs cell 'event-create)))
+      (check-eq "events freed" 6 (len (logs cell 'event-destroy)))
+      (check-eq "gradient accumulation launches" 2 (len (logs cell 'launch)))
+      (check-eq "cleanup wait" 1 (len (logs cell 'wait-bounded)))
+      (check-eq "route full plus chunks" 3 (len (logs cell 'route))))))
+
+;; MoE validation, aux_grad, count agreement, and finish failures stay exact.
+(def- test-moe-errors () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (check-err "moe stale" "ERR_STALE_HANDLE" "stale MoE tensor handle"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "99" "22" "23" "24" "4" "4" "2" "8" "4")))
+    (check-err "moe shape" "ERR_INVALID_ARG"
+               "invalid MoE EP-N shape, dtype, or slot size"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "21" "22" "23" "24" "4" "5" "2" "8" "4")))
+    (check-err "moe aux" "ERR_PARSE" "MOE_EP_N_FWD_BWD: invalid aux_grad"
+               (run-verb cell "MOE_EP_N_FWD_BWD"
+                         (list "2" "0" "21" "22" "23" "24" "25"
+                               "4" "4" "2" "8" "4" "inf" "0")))
+    (check-err "moe seq" "ERR_PARSE"
+               "MOE_EP_N_FORWARD: invalid argument count or format"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "-1" "21" "22" "23" "24" "4" "4" "2" "8" "4"))))
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2)
+    (mf-put cell 'count-queue
+            (list (append (count-row (list 2 2 2 2))
+                          (append (list 4 9 4 2 0) (list 2 2 2 2)
+                                  (map-list (lambda (i) 0) (range-to 124))))))
+    (check-err "count mismatch" "ERR_DIST_SCHEDULE_MISMATCH"
+               "MoE EP-N ranks disagree on layer shape"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "2" "0" "21" "22" "23" "24" "4" "4" "2" "8" "4")))
+    (check-eq "consistent abort" 1 (len (logs cell 'abort-consistent))))
+  (let ((cell (new-cell)))
+    (moe-tensors cell 256) (mf-put cell 'finish-err t)
+    (check-err "finish poisoned" "ERR_SESSION_POISONED" "session is poisoned"
+               (run-verb cell "MOE_EP_N_FORWARD"
+                         (list "-1" "0" "21" "22" "23" "24" "4" "4" "2" "8" "4")))
+    (check "failed output dropped" (>= (len (logs cell 'drop)) 1))))
+
+;; FP8 small work and scale8 scalar routes pick their remaining kernels.
+(def- test-remaining-kernels () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "fp8 b128" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-fp8-fwd
+                ctx (fa4-ptrs 5) (list 3 8 4 128 200 128) 0.125 2.0 0))
+    (launch-is cell
+               "fa4_fwd_fp8_bhsd_d128 24,1,1 192,1,1 149504 on 5: @P1 @P2 @P3 P4 P5 3 8 4 128 200 0.125 2.0 0"))
+  (let ((cell (new-cell)))
+    (s8-tensors cell)
+    (add-tensor cell 15 0 100000 5242880)
+    (check-eq "merge f32" (cons 'ok "")
+              (run-verb cell "RING_ATTN_MERGE" (list "11" "12" "15" "14" "17" "64")))
+    (launch-is cell "scale8_ring_merge_f32 17,1,1 64,1,1 0 on 5: P1 P2 P5 P4 17 64")
+    (add-tensor cell 16 8 100000 6291456)
+    (check-eq "add bf16" (cons 'ok "")
+              (run-verb cell "SCALE8_ADD_INPLACE" (list "13" "16" "1000")))
+    (launch-is cell "scale8_add_bf16 4,1,1 256,1,1 0 on 5: P3 P6 1000"))
+  (let ((cell (new-cell)))
+    (add-tensor cell 21 0 0 1048576) (add-tensor cell 22 0 0 2097152)
+    (add-tensor cell 23 0 128 3145728) (add-tensor cell 24 0 64 4194304)
+    (add-group cell 2 0 2)
+    (queue-counts cell (list 0 0 0 0) (list 0 0 0 0))
+    (let ((r (run-verb cell "MOE_EP_N_FORWARD"
+                       (list "2" "0" "21" "22" "23" "24" "0" "4" "2" "8" "4"))))
+      (check "empty moe payload" (payload-handles r 1))
+      (check-eq "empty moe no alltoall" 0 (len (logs cell 'alltoall))))))
+
+;; Runs a scale8 verb on tensors 1 to 4 that sit off bytes past P1 to P4, where one row gives dtype and offset of each.
+(def- s8-at ((verb any) (tail any) (rows any)) -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (map-list (lambda (i) (add-tensor cell (+ i 1) (nth 0 (nth i rows)) 100000 (+ (* (+ i 1) 1048576) (nth 1 (nth i rows)))))
+              (range-to (len rows)))
+    (let ((r (run-verb cell verb (append (map-list (lambda (i) (str (+ i 1))) (range-to (len rows))) tail))))
+      (if (eq (car r) 'ok)
+        (record-text (last-log cell 'launch))
+        (progn (check-eq "no launch after a refusal" 0 (len (logs cell 'launch))) (hc/rterr-code (cdr r)))))))
+
+;; Fields of the half-width map of 3 batches, 8 heads and 640 tokens in one layout.
+(def- half-map ((bshd any)) -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (hb/hopper-blackwell-fa4-cg2-half-tmap (mock-ctx cell) 1048576 3 8 640 bshd 96 2)
+    (let ((m (nth 1 (last-log cell 'tmap))))
+      (map-list (lambda (k) (get m k)) '(dtype rank ptr gdim gstr box estr interleave swizzle l2 oob)))))
+
+;; Every kernel refuses a pointer below its alignment, one pointer at a time, and takes it at that alignment.
+(def- test-alignment () -> any (!actors !dyn)
+  (let ((bad "ERR_INVALID_ARG"))
+    (check-eq "f32 add: 16 bytes for the vector kernel, else 4"
+              (list "scale8_add_f32_v4 1,1,1 256,1,1 0 on 5: P1+16 P2 100" "scale8_add_f32 2,1,1 256,1,1 0 on 5: P1+4 P2 400"
+                    "scale8_add_f32 2,1,1 256,1,1 0 on 5: P1 P2+4 400" bad bad)
+              (map-list (lambda (rows) (s8-at "SCALE8_ADD_INPLACE" (list "400") rows))
+                        '(((0 16) (0 0)) ((0 4) (0 0)) ((0 0) (0 4)) ((0 2) (0 0)) ((0 0) (0 2)))))
+    (check-eq "bf16 add: 2 bytes"
+              (list "scale8_add_bf16 2,1,1 256,1,1 0 on 5: P1+2 P2+2 400" bad bad)
+              (map-list (lambda (rows) (s8-at "SCALE8_ADD_INPLACE" (list "400") rows))
+                        '(((8 2) (8 2)) ((8 1) (8 0)) ((8 0) (8 1)))))
+    (check-eq "merge: 4 bytes, and 2 for a bf16 output"
+              (list "scale8_ring_merge_f32 17,1,1 64,1,1 0 on 5: P1+4 P2+4 P3+4 P4+4 17 64"
+                    "scale8_ring_merge_bf16 17,1,1 64,1,1 0 on 5: P1+4 P2+4 P3+2 P4+4 17 64" bad bad bad bad bad)
+              (map-list (lambda (rows) (s8-at "RING_ATTN_MERGE" (list "17" "64") rows))
+                        '(((0 4) (0 4) (0 4) (0 4)) ((0 4) (0 4) (8 2) (0 4)) ((0 2) (0 0) (0 0) (0 0))
+                          ((0 0) (0 2) (0 0) (0 0)) ((0 0) (0 0) (0 2) (0 0)) ((0 0) (0 0) (8 1) (0 0))
+                          ((0 0) (0 0) (0 0) (0 2)))))
+    (check-eq "vector merge: 16 bytes in, 8 bytes out"
+              (list "scale8_ring_merge_bf16_v4 5,1,1 128,1,1 0 on 5: P1+16 P2+4 P3+8 P4+4 17 64"
+                    "scale8_ring_merge_bf16 17,1,1 64,1,1 0 on 5: P1+8 P2 P3 P4 17 64"
+                    "scale8_ring_merge_bf16 17,1,1 64,1,1 0 on 5: P1 P2 P3+4 P4 17 64")
+              (map-list (lambda (rows) (s8-at "RING_ATTN_MERGE" (list "17" "64") rows))
+                        '(((0 16) (0 4) (8 8) (0 4)) ((0 8) (0 0) (8 0) (0 0)) ((0 0) (0 0) (8 4) (0 0)))))
+    (check-eq "norm: 4 bytes in, 8 bytes out"
+              (list "scale8_ring_lse_to_norm 3,1,1 256,1,1 0 on 5: P1+4 P2+8 513 0" bad bad)
+              (map-list (lambda (rows) (s8-at "RING_ATTN_LSE_TO_NORM" (list "513" "0") rows))
+                        '(((0 4) (0 8)) ((0 2) (0 0)) ((0 0) (0 4)))))
+    (check-eq "slice: 4 bytes even for bf16"
+              (list "scale8_slice_seq 2,1,1 256,1,1 0 on 5: P1+4 P2+4 3 40 30 5 7 20 6" bad bad)
+              (map-list (lambda (rows) (s8-at "RING_ATTN_SLICE_SEQ" (list "3" "40" "30" "5" "7" "20" "12") rows))
+                        '(((8 4) (8 4)) ((8 2) (8 0)) ((8 0) (8 2)))))
+    (check-eq "slice: whole 32-bit words" bad (s8-at "RING_ATTN_SLICE_SEQ" (list "3" "40" "30" "5" "7" "20" "3") '((8 0) (8 0))))
+    (check-eq "half-width map: 16 bytes" (list t nil)
+              (map-list (lambda (ptr) (not (null (hb/hopper-blackwell-fa4-cg2-half-tmap (mock-ctx (new-cell)) ptr 2 8 512 0 64 2))))
+                        (list 1048592 1048584)))
+    (check-eq "half-width map, heads first" '(9 3 1048576 (128 640 24) (256 163840) (64 96 1) (1 1 1) 0 3 2 0) (half-map 0))
+    (check-eq "half-width map, tokens first" '(9 4 1048576 (128 8 640 3) (256 2048 1310720) (64 1 96 1) (1 1 1 1) 0 3 2 0)
+              (half-map 1))
+    (fa4-alignment "BF16" 6 (list 16 16 16 16 4 4)
+                   (lambda (ctx ps) (hb/hopper-blackwell-fa4-try-bf16-fwd ctx ps (list 3 8 4 128 200 128) 0.125 1 0)))
+    (fa4-alignment "FP8" 5 (list 16 16 16 16 4)
+                   (lambda (ctx ps) (hb/hopper-blackwell-fa4-try-fp8-fwd ctx ps (list 3 8 4 128 200 128) 0.125 2.0 1)))
+    (fa4-alignment "backward" 9 (list 16 16 16 16 4 4 16 16 16)
+                   (lambda (ctx ps) (hb/hopper-blackwell-fa4-try-bf16-bwd ctx ps (list 3 8 4 128 200 128) 0.125 1 0)))))
+
+;; Checks each FA4 pointer: it is taken at its alignment and declined, without a launch, at half of that.
+(def- fa4-alignment ((name any) (n any) (units any) (run any)) -> any (!actors !dyn)
+  (map-list
+    (lambda (i)
+      (let ((cell (new-cell)) (unit (nth i units)))
+        (check-eq (cat name " pointer " (str i) " aligned") (cons 'ok 1)
+                  (funcall run (mock-ctx cell) (shifted (fa4-ptrs n) i unit)))
+        (check-eq (cat name " pointer " (str i) " not aligned") (cons 'ok 0)
+                  (funcall run (mock-ctx cell) (shifted (fa4-ptrs n) i (/ unit 2))))
+        (check-eq (cat name " launches") 1 (len (logs cell 'launch)))))
+    (range-to n)))
+
+;; Adds an offset to one entry of a list.
+(def- shifted (xs i off)
+  (if (= i 0) (cons (+ (car xs) off) (cdr xs)) (cons (car xs) (shifted (cdr xs) (- i 1) off))))
+
+;; Commands of all nine verbs, valid and not.
+(def- all-commands ()
+  '(("SCALE8_PREPARE") ("SCALE8_PREPARE" "1") ("SCALE8_ADD_INPLACE" "11" "12" "4096") ("SCALE8_ADD_INPLACE" "11" "12" "0")
+    ("SCALE8_ADD_INPLACE") ("RING_ATTN_MERGE" "11" "12" "13" "14" "17" "128") ("RING_ATTN_LSE_TO_NORM" "11" "12" "513" "1")
+    ("RING_ATTN_SLICE_SEQ" "11" "12" "3" "40" "30" "5" "7" "20" "12")
+    ("NCCL_RING_EXCHANGE_ASYNC" "2" "1" "0" "4" "5" "1" "11" "12") ("NCCL_P2P_ASYNC" "2" "4" "5" "1" "s" "1" "11")
+    ("MOE_EP_N_FORWARD" "2" "10" "21" "22" "23" "24" "4" "4" "2" "8" "4")
+    ("MOE_EP_N_FWD_BWD" "2" "20" "21" "22" "23" "24" "25" "4" "4" "2" "8" "4" "0.5" "1")
+    ("MOE_EP_N_FWD_BWD" "2" "20" "21" "22" "23" "24" "25" "4" "4" "2" "8" "4" "inf" "1")))
+
+;; A session that also logs each operation except the poison flag and the runtime's own records.
+(def- poisoned-ctx ((cell any)) -> (hc/HbCtx (!actors !dyn)) (!actors !dyn)
+  (let ((ctx (mock-ctx cell)))
+    (lambda ((op sym) (args (list any))) -> any
+      (if (or (eq op 'rt-poisoned?) (eq op 'state-get) (eq op 'state-put!)) nil (mlog cell (list 'asked op)))
+      (funcall ctx op args))))
+
+;; A poisoned session refuses every verb with one error, and asks the session nothing but whether it is poisoned.
+(def- test-poisoned () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (s8-tensors cell) (moe-tensors cell 128) (add-group cell 2 0 2)
+    (check-eq "module is loaded" (cons 'ok "") (run-verb cell "SCALE8_PREPARE" nil))
+    (mf-put cell 'log nil) (mf-put cell 'poisoned t)
+    (map-list (lambda (c)
+                (check-err (car c) "ERR_SESSION_POISONED" "session is poisoned"
+                           (hb/hopper-blackwell-try-dispatch (poisoned-ctx cell) (car c) (cdr c))))
+              (append (all-commands) (map-list (lambda (v) (list v)) (hb/hopper-blackwell-verb-names))))
+    (check-eq "nothing was asked or called" nil (mf cell 'log))
+    (check "a foreign verb still falls through" (null (run-verb cell "CAST" nil)))
+    (mf-put cell 'poisoned nil)
+    (check-eq "a healthy session runs it" (cons 'ok "") (run-verb cell "SCALE8_ADD_INPLACE" (list "11" "12" "4096")))))
+
+;; Loads the cast, scale8 and FA4 modules of a session.
+(def- load-all ((cell any)) -> any (!actors !dyn)
+  (check-eq "cast" (cons 'ok 1) (hc/hopper-blackwell-cast-launch (mock-ctx cell) 0 8 1048576 2097152 16))
+  (check-eq "scale8" (cons 'ok "") (run-verb cell "SCALE8_PREPARE" nil))
+  (check "FA4" (hb/hopper-blackwell-fa4-prepare (mock-ctx cell)))
+  (check-eq "four modules" 4 (len (logs cell 'load)))
+  (mf-put cell 'log nil))
+
+;; Closing a session unloads its four modules once. A poisoned one only forgets them, and one in a capture defers them.
+(def- test-poisoned-cleanup () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (load-all cell)
+    (hb/hopper-blackwell-session-close (mock-ctx cell))
+    (hb/hopper-blackwell-session-close (mock-ctx cell))
+    (check-eq "unloads" '((unload 500) (unload 501) (unload 503) (unload 502)) (mf cell 'log)))
+  (let ((cell (new-cell)))
+    (load-all cell) (mf-put cell 'poisoned t) (mf-put cell 'stuck t)
+    (hb/hopper-blackwell-session-close (poisoned-ctx cell))
+    (check-eq "nothing was asked or called" nil (mf cell 'log))
+    (check-eq "the records are gone" (list nil nil nil)
+              (list (get (mf cell 'bag) 'cast) (get (mf cell 'bag) 'scale8) (get (mf cell 'bag) 'fa4))))
+  (let ((cell (new-cell)))
+    (load-all cell) (mf-put cell 'stuck t)
+    (hb/hopper-blackwell-session-close (mock-ctx cell))
+    (check-eq "deferrals" '((defer 500) (defer 501) (defer 503) (defer 502)) (mf cell 'log)))
+  (let ((cell (new-cell)))
+    (moe-tensors cell 128) (add-group cell 2 0 2) (mf-put cell 'poison-at 'moe-zero)
+    (queue-counts cell (list 0 0 0 0) (list 0 0 0 0)) (queue-counts cell (list 0 0 0 0) (list 0 0 0 0))
+    (run-verb cell "MOE_EP_N_FWD_BWD" (list "2" "30" "21" "22" "23" "24" "25" "4" "4" "2" "8" "4" "0.5" "1"))
+    (check "the session was poisoned on the way" (mf cell 'poisoned))
+    (check-eq "events were created" 6 (len (logs cell 'event-create)))
+    (check-eq "cleanup waits on nothing and destroys nothing" (list 0 0 0)
+              (list (len (logs cell 'wait-bounded)) (len (logs cell 'sync)) (len (logs cell 'event-destroy))))
+    (check-eq "but it forgets the events" 0 (len (map-keys (mf cell 'events))))))
+
+;; Handles, pointers, sizes and communicators use all 64 bits of C, which is more than an i64 field holds.
+(def- test-wide () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (h1 9223372036854775808) (h2 18446744073709551615) (h3 9223231299366420020)
+         (p1 9223372036854775808) (p2 9223231299366420480) (p3 18446744073709486080) (big 1152921504606846976))
+    (add-tensor cell h1 0 4096 p1) (add-tensor cell h2 0 4096 p2) (add-tensor cell h3 8 4096 p3)
+    (check-eq "slot fields" (list h1 p1 (list big) (* 4 big) h2)
+              (let ((s (hc/make-tensorslot h1 0 big (* 4 big) (list big) t h2 p1 nil)))
+                (list (hc/tensorslot-handle s) (hc/tensorslot-dev-ptr s) (hc/tensorslot-shape s) (hc/tensorslot-nbytes s)
+                      (hc/tensorslot-host-ptr s))))
+    (check-eq "wide add" (cons 'ok "") (run-verb cell "SCALE8_ADD_INPLACE" (list (str h1) (str h2) "4096")))
+    (launch-is cell
+               "scale8_add_f32_v4 4,1,1 256,1,1 0 on 5: 9223372036854775808 9223231299366420480 1024")
+    (check-eq "wide merge" (cons 'ok "")
+              (progn (add-tensor cell 14 0 4096 4194304)
+                     (run-verb cell "RING_ATTN_MERGE" (list (str h1) (str h2) (str h3) "14" "17" "128"))))
+    (launch-is cell (cat "scale8_ring_merge_bf16_v4 5,1,1 128,1,1 0 on 5: 9223372036854775808 9223231299366420480 "
+                         "18446744073709486080 P4 17 128"))
+    (check-eq "wide cast" (cons 'ok 1) (hc/hopper-blackwell-cast-launch (mock-ctx cell) 0 8 p1 p2 16))
+    (launch-is cell
+               "alien_cr9_cast_f32_bf16 1,1,1 256,1,1 0 on 5: 9223372036854775808 9223231299366420480 2 16")
+    (mf-put cell 'groups (put (mf cell 'groups) 3 (hc/make-hbgroup 3 1 4 t h2)))
+    (add-tensor cell 15 0 big p1)
+    (check-eq "wide P2P" (cons 'ok "") (run-verb cell "NCCL_P2P_ASYNC" (list "3" "0" "5" "1" "s" "2" "15")))
+    (check-eq "wide send" (list 'send p1 big 7 2 h2 77) (last-log cell 'send))
+    (check-err "wide sizes overlap" "ERR_INVALID_ARG"
+               "SCALE8_ADD_INPLACE: invalid args, dtype, alignment, or aliasing"
+               (progn (add-tensor cell 16 0 big (+ p1 (* 2 big)))
+                      (run-verb cell "SCALE8_ADD_INPLACE" (list "15" "16" "4096"))))
+    (check-eq "wide sizes apart" (cons 'ok "")
+              (progn (add-tensor cell 17 0 big (+ p1 (* 4 big)))
+                     (run-verb cell "SCALE8_ADD_INPLACE" (list "15" "17" "4096"))))
+    (check-eq "wide FA4" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                (mock-ctx cell) (list p1 (+ p1 16) (+ p1 32) (+ p1 48) (+ p1 64) (+ p1 68)) (list 3 8 4 128 200 128) 0.125 1 0))
+    (check-eq "wide FA4 map" p1 (get (nth 1 (nth 0 (logs cell 'tmap))) 'ptr))))
+
+;; aux_grad is rounded once, from the token to binary32, and hexadecimal floats of C are accepted.
+(def- test-aux-grad () -> any (!actors !dyn)
+  (map-list (lambda (row)
+              (let ((v (hc/parse-aux-grad (nth 0 row))))
+                (check-eq (cat "aux_grad " (nth 0 row)) (nth 1 row) (if (null v) nil (f64->f32-bits v)))))
+            '(("1.0000000596046448" 1065353217) ("1.00000005960464477539" 1065353216) ("1.0000000596046447754" 1065353217)
+              ("-1.0000000596046448" 3212836865) ("1.000000178813934326171875" 1065353218) ("0x1p-2" 1048576000)
+              ("-0x1.8p+1" 3225419776) ("0X.8P0" 1056964608) ("0x1.8" 1069547520) ("0x1.000001p0" 1065353216)
+              ("0x1.0000010001p0" 1065353217) ("0x1.000003p0" 1065353218) ("0x1p-149" 1) ("0x1p-150" 0) ("0x1.8p-150" 1)
+              ("0x1.fffffep127" 2139095039) ("0x1.ffffffp127" nil) ("0x1p128" nil) ("3.4028234e38" 2139095039)
+              ("3.4028236e38" nil) ("1e39" nil) ("1e50" nil) ("1e999999999999" nil) ("1e-999999999999" 0) ("1e-45" 1)
+              ("-0" 2147483648) ("+.5" 1056964608) ("5." 1084227584) ("1e-2" 1008981770) ("1-2" nil) ("1e" nil) ("1e+" nil)
+              ("1e1.2" nil) ("+-1" nil) ("" nil) ("." nil) ("-" nil) ("0x" nil) ("0x." nil) ("0x1p" nil) ("0x1p-" nil)
+              ("0x1p1.0" nil) ("0xg" nil) ("0x-1" nil) ("1p3" nil) ("1.2.3" nil) ("1f" nil) ("nan" nil) ("inf" nil)
+              ("infinity" nil)))
+  (map-list (lambda (row)
+              (let ((cell (new-cell)))
+                (moe-tensors cell 256)
+                (let ((r (run-verb cell "MOE_EP_N_FWD_BWD"
+                                   (list "-1" "0" "21" "22" "23" "24" "25" "4" "4" "2" "8" "4" (nth 0 row) "0"))))
+                  (check (cat "training with aux_grad " (nth 0 row)) (payload-handles r 5))
+                  (check-eq (cat "router backward gets " (nth 0 row)) (nth 1 row)
+                            (f64->f32-bits (nth 5 (last-log cell 'router-bwd)))))))
+            '(("1.0000000596046448" 1065353217) ("0x1p-2" 1048576000) ("-0x1.8p+1" 3225419776)))
+  (map-list (lambda (tok)
+              (let ((cell (new-cell)))
+                (moe-tensors cell 256)
+                (check-err (cat "training with aux_grad " tok) "ERR_PARSE" "MOE_EP_N_FWD_BWD: invalid aux_grad"
+                           (run-verb cell "MOE_EP_N_FWD_BWD"
+                                     (list "-1" "0" "21" "22" "23" "24" "25" "4" "4" "2" "8" "4" tok "0")))))
+            '("1-2" "1e" "1e1.2" "0x1p" "1e39" "nan")))
+
+;; A plan needs a mode from 0 to 2.
+(def- test-plan-mode () -> any (!actors !dyn)
+  (let ((r (map 'mode 0 'd 128 'b 3 'hq 8 'hkv 4 'sq 128 'sk 200 'flags 8 'scale-bits 1040187392 'vscale-bits 1073741824
+                'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+    (check-eq "plans by mode" '(3 3 4)
+              (map-list (lambda (m) (get (hb/hopper-blackwell-fa4-plan-launch (put r 'mode m)) 'variant)) '(0 1 2)))
+    (check-eq "no plan for heads that KV heads do not divide" nil (hb/hopper-blackwell-fa4-plan-launch (put r 'hkv 3)))
+    (check-eq "no plan for another mode" '(nil nil nil nil)
+              (map-list (lambda (m) (hb/hopper-blackwell-fa4-plan-launch (put r 'mode m))) '(-1 -2 3 -1152921504606846976)))))
+
+;; Runs every mock parity suite and reports one clear result.
+(def xa-cli-main () -> i64 (!actors !dyn !io)
+  (test-ownership)
+  (test-fa4-base) (test-fa4-cg2) (test-fa4-b256) (test-fa4-bwd)
+  (test-fa4-gates) (test-fa4-errors)
+  (test-cast) (test-scale8) (test-scale8-errors)
+  (test-p2p) (test-p2p-errors) (test-ring)
+  (test-moe-single) (test-moe-forward) (test-moe-sync)
+  (test-moe-overlap) (test-moe-errors) (test-remaining-kernels)
+  (test-alignment) (test-poisoned) (test-poisoned-cleanup) (test-wide) (test-aux-grad) (test-plan-mode)
+  (print "PASS hopper_blackwell_test (9 wire verbs, FA4 and casts, mock driver)")
+  0)

@@ -1,0 +1,83 @@
+;;; ext/ml/rt_aln/hopper/hopper_ptx_catalog.aln -- PTX modules of the Hopper and Blackwell runtime by key.
+;;;
+;;; Each key names one CUDA module, and hopper-ptx-emit calls the Alien emitter that writes it. No generated C header is
+;;; involved. hopper_wgmma_ctx passes a key to its ptx-source operation, and hopper_blackwell to cu-module-load.
+;;;   - hopper_soc_rms, hopper_soc (sm_90a): RT_HOPPER_SOC_RMS_SM90A_PTX and RT_HOPPER_SOC_SM90A_PTX of the C runtime
+;;;   - h100_b1_* and h100_b2_* (sm_90a): the modules that emit_h100_b1_ptx.aln and emit_h100_b2_ptx.aln write to files
+;;;   - sm90a_wgmma, sm89_wgmma_fb, sm80_wgmma_fb: RT_CUDA_SM90A_WGMMA_PTX and its sm_89 and sm_80 fallbacks
+;;;   - fa4_sm100, fa4_cg2_sm100 (sm_100f): RT_FLASH_FA4_SM100_PTX and RT_FLASH_FA4_CG2_SM100_PTX
+;;;   - scale8, cuda_cast (sm_80): RT_CUDA_8GPU_SCALE_PTX and RT_CUDA_CAST_PTX
+;;;
+;;; Emitting is pure and deterministic but can take a second, and nothing is cached here: load each module once per
+;;; session. Importing this module links every emitter, so build with --lib-dir lib, ext/ml/hopper, ext/ml/kernels and
+;;; ext/ml/rt_aln/hopper. A program that links it must not store a function with effects (see hopper_registry).
+
+(module hopper_ptx_catalog
+  (import emit_8gpu_scale :only (emit-8gpu-scale-ptx))
+  (import emit_cuda_cast :only (emit-cuda-cast-ptx))
+  (import emit_flash_fa4_cg2_sm100 :only (emit-flash-fa4-cg2-sm100-ptx))
+  (import emit_flash_fa4_sm100 :only (emit-flash-fa4-sm100-ptx))
+  (import emit_sm90a_wgmma :only (emit-sm90a-wgmma-ptx emit-sm89-wgmma-fb-ptx emit-sm80-wgmma-fb-ptx))
+  (import h100_b1_swiglu_fast :only (h100-b1-swiglu-fast-ptx))
+  (import h100_b2_embed :only (h100-b2-embed-ptx))
+  (import h100_b2_moe :only (h100-b2-moe-ptx))
+  (import h100_b2_w4a16 :only (h100-b2-w4a16-ptx))
+  (import h100_b2_w8a16_rms :only (h100-b2-w8a16-rms-ptx))
+  (import hopper_soc :only (hopper-soc-rms-ptx hopper-soc-sm90a-ptx))
+  (import hopper_wgmma_ctx :only (rt-err))
+  (import ml.h100_b1_flash_decode :only (h100-b1-flash-decode-ptx))
+  (import ml.h100_b1_fp8 :only (h100-b1-fp8-ptx))
+  (import ml.h100_b1_kvq :only (h100-b1-kvq-ptx))
+  (import ml.h100_b1_qkv_rope :only (h100-b1-qkv-rope-ptx))
+  (import ml.h100_b1_swiglu :only (h100-b1-swiglu-ptx))
+  (import str :as s)
+  (export hopper-ptx-keys hopper-ptx-emit)
+
+  ;; Every key once: the modules of ext/ml/hopper first, then those of ext/ml/kernels.
+  (def hopper-ptx-keys () -> (list str)
+    (list "hopper_soc_rms" "hopper_soc"
+          "h100_b1_flash_decode" "h100_b1_fp8" "h100_b1_qkv_rope" "h100_b1_swiglu" "h100_b1_swiglu_fast" "h100_b1_kvq"
+          "h100_b2_moe" "h100_b2_embed" "h100_b2_w4a16" "h100_b2_w8a16_rms"
+          "sm90a_wgmma" "sm89_wgmma_fb" "sm80_wgmma_fb" "fa4_sm100" "fa4_cg2_sm100" "scale8" "cuda_cast"))
+
+  ;; Text of a module of ext/ml/hopper, or nil for any other key.
+  (def- hopper-text ((key str)) -> (? str)
+    (cond
+      ((equal key "hopper_soc_rms") (hopper-soc-rms-ptx))
+      ((equal key "hopper_soc") (hopper-soc-sm90a-ptx))
+      ((equal key "h100_b1_flash_decode") (h100-b1-flash-decode-ptx))
+      ((equal key "h100_b1_fp8") (h100-b1-fp8-ptx))
+      ((equal key "h100_b1_qkv_rope") (h100-b1-qkv-rope-ptx))
+      ((equal key "h100_b1_swiglu") (h100-b1-swiglu-ptx))
+      ((equal key "h100_b1_swiglu_fast") (h100-b1-swiglu-fast-ptx))
+      ((equal key "h100_b1_kvq") (h100-b1-kvq-ptx))
+      ((equal key "h100_b2_moe") (h100-b2-moe-ptx))
+      ((equal key "h100_b2_embed") (h100-b2-embed-ptx))
+      ((equal key "h100_b2_w4a16") (h100-b2-w4a16-ptx))
+      ((equal key "h100_b2_w8a16_rms") (h100-b2-w8a16-rms-ptx))
+      (t nil)))
+
+  ;; Text of a module of ext/ml/kernels, or nil for any other key.
+  (def- kernel-text ((key str)) -> (? str)
+    (cond
+      ((equal key "sm90a_wgmma") (emit-sm90a-wgmma-ptx))
+      ((equal key "sm89_wgmma_fb") (emit-sm89-wgmma-fb-ptx))
+      ((equal key "sm80_wgmma_fb") (emit-sm80-wgmma-fb-ptx))
+      ((equal key "fa4_sm100") (emit-flash-fa4-sm100-ptx))
+      ((equal key "fa4_cg2_sm100") (emit-flash-fa4-cg2-sm100-ptx))
+      ((equal key "scale8") (emit-8gpu-scale-ptx))
+      ((equal key "cuda_cast") (emit-cuda-cast-ptx))
+      (t nil)))
+
+  ;; True for a PTX module, which starts with its version. A generated C header does not.
+  (def- ptx-text-p ((text str)) -> bool
+    (s/starts-with text ".version"))
+
+  ;; Emits the module of a key as (ok . ptx). An unknown key is ERR_NOT_FOUND, and text that isn't PTX is ERR_INTERNAL.
+  ;; An emitter that fails its own checks raises.
+  (def hopper-ptx-emit ((key str)) -> (pair sym any)
+    (let ((text (or (hopper-text key) (kernel-text key))))
+      (cond
+        ((null text) (rt-err "ERR_NOT_FOUND" (cat "no Hopper PTX module named '" key "'")))
+        ((ptx-text-p text) (cons 'ok text))
+        (t (rt-err "ERR_INTERNAL" (cat "the emitter of '" key "' did not return PTX")))))))
