@@ -1,0 +1,289 @@
+;;; ALNCKPT1: little-endian header and descriptors, followed by raw CPU tensor bytes.
+;;; This is a CPU runtime format, not the legacy CUDA shard/safetensors format.
+;;; SAVE path step epoch optimizer-metadata [handle ...]; LOAD, VERIFY, MANIFEST path.
+;;; Handle order is preserved; include optimizer tensors in the ordered handle list.
+;;; Optimizer metadata is opaque bytes (for example optimizer kind, hyperparameters,
+;;; and indexes of optimizer tensors). Loads allocate new slots, not old handles.
+;;; The serialized runtime caller must keep source slots stable through SAVE.
+(module io.checkpoint
+  (import cpu.rt_iface :as rt)
+  (import io.bulk_io :as io)
+  (import io.path_guard :as pg)
+  (export register-checkpoint-verbs! run-checkpoint!)
+
+  ;; Bounded v1 framing. Header: magic, version, count, step, epoch,
+  ;; metadata byte count and manifest CRC32. Descriptor: dtype, rank,
+  ;; byte count, payload CRC32, reserved zero word and eight dimensions.
+  (def- header-size () -> i64 40)
+
+  ;; Descriptor width is fixed even for scalars or empty tensors.
+  (def- desc-size () -> i64 88)
+
+  ;; Match the frozen table capacity before allocating manifest or result lists.
+  (def- max-tensors () -> i64 4096)
+
+  ;; Opaque resume metadata is bounded independently of tensor data.
+  (def- max-metadata () -> i64 1048576)
+
+  ;; Parsed descriptor plus its derived (not user-supplied) file offset.
+  (struct CkptDesc (dtype i64) (shape (list i64)) (nbytes i64) (crc i64) (offset i64))
+
+  ;; The storage layer consumes one fully checked manifest before reading tensor data.
+  (struct CkptManifest (step i64) (epoch i64) (optimizer str) (tensors (list CkptDesc)))
+
+  ;; Return structured data to the callers, including checksums and positional offsets.
+  (def- describe ((m CkptManifest)) -> (map str any)
+    (map "version" 1 "step" (ckptmanifest-step m) "epoch" (ckptmanifest-epoch m)
+         "optimizer" (ckptmanifest-optimizer m)
+         "tensors" (describe-tensors (ckptmanifest-tensors m) nil)))
+
+  ;; Keep descriptor and returned handle order consistent across all verbs.
+  (def- describe-tensors ((ds (list CkptDesc)) (acc (list (map str any)))) -> (list (map str any))
+    (if (null ds)
+      (reverse acc)
+      (let ((d (car ds)))
+        (describe-tensors (cdr ds)
+                          (cons (map "dtype" (rt/dtype-to-str (ckptdesc-dtype d)) "shape" (ckptdesc-shape d)
+                                     "nbytes" (ckptdesc-nbytes d) "crc32" (ckptdesc-crc d)
+                                     "offset" (ckptdesc-offset d)) acc)))))
+
+  ;; Compute the same IEEE CRC32 as the streaming verifier without copying tensor data.
+  (def- crc-native ((ptr i64) (n i64) (seed i64)) -> i64 !ffi
+    (if (fx= n 0)
+      seed
+      (let* ((step (if (fx< n 65536) n 65536)) (crc (ffi-crc32 ptr step seed)))
+        (crc-native (fx+ ptr step) (fx- n step) crc))))
+
+  ;; Resolve every tensor before publishing anything. Repeated handles are legal snapshots.
+  (def- collect-slots ((st rt/RtState) (args (list str)) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (null args)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/arg-tensor st args 0 "checkpoint handle")))
+        (if (eq (car r) 'err)
+          r
+          (let ((slot (cdr r)))
+            (if (or (rt/tensorslot-is-cuda slot) (and (fx= (rt/tensorslot-host-ptr slot) 0) (fx> (rt/tensorslot-nbytes slot) 0)))
+              (rt/err-val "ERR_NO_HOST" "checkpoint requires host tensors")
+              (collect-slots st (cdr args) (cons slot acc))))))))
+
+  ;; Encode dimensions as eight little-endian words, padding with canonical zeros.
+  (def- encode-dims ((shape (list i64)) (left i64) (acc (list str))) -> str
+    (if (fx= left 0)
+      (bytes-concat (reverse acc))
+      (encode-dims (if (null shape) nil (cdr shape)) (fx- left 1)
+                   (cons (bytes-u64 (if (null shape) 0 (car shape))) acc))))
+
+  ;; Materialize only descriptors; preflight cumulative offsets before adding them.
+  (def- encode-descs ((slots (list rt/TensorSlot)) (off i64) (acc (list str))) -> (pair sym any) !ffi
+    (if (null slots)
+      (rt/ok-val (bytes-concat (reverse acc)))
+      (let* ((slot (car slots)) (n (rt/tensorslot-nbytes slot)) (shape (rt/tensorslot-shape slot)))
+        (if (fx> n (fx- (io/io-max-offset) off))
+          (rt/err-val "ERR_INVALID_ARG" "checkpoint size overflows file offset")
+          (let ((row (cat (bytes-u32 (rt/tensorslot-dtype slot)) (bytes-u32 (length shape))
+                          (bytes-u64 n) (bytes-u32 (crc-native (rt/tensorslot-host-ptr slot) n 0))
+                          (bytes-u32 0) (encode-dims shape 8 nil))))
+            (encode-descs (cdr slots) (fx+ off n) (cons row acc)))))))
+
+  ;; Build one contiguous manifest, excluding its checksum field from the checksum.
+  (def- encode-manifest ((step i64) (epoch i64) (optimizer str) (slots (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (let* ((count (length slots))
+           (desc (encode-descs slots (fx+ (header-size) (fx+ (len optimizer) (fx* count (desc-size)))) nil)))
+      (if (eq (car desc) 'err)
+        desc
+        (let* ((prefix (cat "ALNCKPT1" (bytes-u32 1) (bytes-u32 count) (bytes-u64 step) (bytes-u64 epoch)
+                            (bytes-u32 (len optimizer))))
+               (body (cat optimizer (cdr desc)))
+               (crc (crc32-ieee-str (crc32-ieee-str 0 prefix 0 (len prefix)) body 0 (len body))))
+          (rt/ok-val (cat prefix (bytes-u32 crc) body))))))
+
+  ;; Write payloads positionally and directly from their source slots.
+  (def- write-tensors! ((fd i64) (slots (list rt/TensorSlot)) (off i64)) -> bool !ffi
+    (if (null slots)
+      t
+      (let* ((s (car slots)) (n (rt/tensorslot-nbytes s)))
+        (and (io/pwrite-native-exact! fd (rt/tensorslot-host-ptr s) off n)
+             (write-tensors! fd (cdr slots) (fx+ off n))))))
+
+  ;; Stage a complete image, then hand off both syncs and publication to the guard.
+  (def- publish! ((path str) (slots (list rt/TensorSlot)) (wire str)) -> (pair sym any) (!ffi !fs !try)
+    (let ((opened (pg/path-guard-open-write-tmp path)))
+      (if (eq (car opened) 'err) opened
+        (let* ((tmp (cdr opened)) (fd (pg/pathtemp-fd tmp))
+               (ready (xa-try (lambda ()
+                                (and (fx= (fd-pwrite fd wire 0) (len wire))
+                                     (write-tensors! fd slots (len wire)))))))
+          (pg/path-guard-finish-write! tmp
+            (if (and (eq (at ready 0) 'ok) (at ready 1)) (rt/ok-val (length slots))
+              (rt/err-val "ERR_IO" "checkpoint write failed")))))))
+
+  ;; Pin the parent directory for both staging and publication, even if it moves.
+  (def- save! ((path str) (step i64) (epoch i64) (optimizer str) (st rt/RtState) (args (list str))) -> (pair sym any)
+    (!ffi !fs !fs-ro !io !try)
+    (cond
+      ((not (pg/path-validate path))
+       (rt/err-val "ERR_INVALID_ARG" "invalid checkpoint path"))
+      ((or (fx> (length args) (max-tensors)) (fx> (len optimizer) (max-metadata)))
+       (rt/err-val "ERR_INVALID_ARG" "checkpoint manifest exceeds limits"))
+      (t
+       (let ((slots (collect-slots st args nil)))
+         (if (eq (car slots) 'err)
+           slots
+           (let ((wire (encode-manifest step epoch optimizer (cdr slots))))
+             (if (eq (car wire) 'err)
+               wire
+               (publish! path (cdr slots) (cdr wire)))))))))
+
+  ;; Centralize malformed/truncated manifest errors separately from checksum errors.
+  (def- format-error ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_CKPT_FORMAT" msg))
+
+  ;; Read a bounded v1 field, treating short reads and exceptions as malformed input.
+  (def- read-field ((fd i64) (off i64) (n i64)) -> (pair sym any) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (fd-pread fd n off)))))
+      (if (and (eq (at r 0) 'ok) (fx= (len (at r 1)) n))
+        (rt/ok-val (at r 1))
+        (format-error "truncated checkpoint manifest or read error"))))
+
+  ;; Check every dimension (including padding) before passing it to RtState.
+  (def- parse-dims ((wire str) (pos i64) (rank i64) (i i64) (acc (list i64))) -> (pair sym any)
+    (if (fx= i 8)
+      (rt/ok-val (reverse acc))
+      (let ((dim (bytes-u64-at wire (fx+ pos (fx* i 8)))))
+        (cond
+          ((not (fixnump dim)) (format-error "checkpoint dimension overflows"))
+          ((fx< i rank) (parse-dims wire pos rank (fx+ i 1) (cons dim acc)))
+          ((fx= dim 0) (parse-dims wire pos rank (fx+ i 1) acc))
+          (t (format-error "nonzero checkpoint dimension padding"))))))
+
+  ;; Infer each consecutive payload offset, and require the last byte to match EOF.
+  (def- parse-descs ((wire str) (pos i64) (i i64) (off i64) (size i64) (acc (list CkptDesc))) -> (pair sym any)
+    (if (fx= i 0)
+      (if (fx= off size) (rt/ok-val (reverse acc)) (format-error "unexpected trailing bytes in checkpoint"))
+      (let* ((dt (bytes-u32-at wire pos)) (rank (bytes-u32-at wire (fx+ pos 4)))
+             (nb (bytes-u64-at wire (fx+ pos 8))) (crc (bytes-u32-at wire (fx+ pos 16)))
+             (width (rt/dtype-size dt)))
+        (if (or (fx<= width 0) (fx> rank 8) (not (fixnump nb)) (fx> nb (fx- size off))
+                (not (fx= (bytes-u32-at wire (fx+ pos 20)) 0)))
+          (format-error "invalid or truncated checkpoint tensor descriptor")
+          (let ((dims (parse-dims wire (fx+ pos 24) rank 0 nil)))
+            (if (eq (car dims) 'err)
+              dims
+              (let ((numel (rt/shape-numel (cdr dims))))
+                (if (or (fx< numel 0) (fx> numel (fx/ nb width)) (not (fx= (fx* numel width) nb)))
+                  (format-error "checkpoint shape and byte length disagree")
+                  (parse-descs wire (fx+ pos (desc-size)) (fx- i 1) (fx+ off nb) size
+                               (cons (make-ckptdesc dt (cdr dims) nb crc off) acc))))))))))
+
+  ;; Validate header limits before reading any attacker-controlled number of bytes.
+  (def- read-manifest ((fd i64)) -> (pair sym any) (!ffi !fs-ro !try)
+    (let ((size (pg/path-guard-fd-size fd)))
+      (if (or (not (fixnump size)) (fx< size (header-size)))
+        (format-error "invalid checkpoint file size")
+        (let ((hr (read-field fd 0 (header-size))))
+          (if (eq (car hr) 'err)
+            hr
+            (let* ((h (cdr hr)) (count (bytes-u32-at h 12)) (step (bytes-u64-at h 16))
+                   (epoch (bytes-u64-at h 24)) (meta-len (bytes-u32-at h 32))
+                   (expected-crc (bytes-u32-at h 36)) (n (fx+ meta-len (fx* count (desc-size)))))
+              (if (or (not (equal (sub h 0 8) "ALNCKPT1")) (not (fx= (bytes-u32-at h 8) 1))
+                      (fx> count (max-tensors)) (not (fixnump step)) (not (fixnump epoch))
+                      (fx> meta-len (max-metadata)) (fx> n (fx- size (header-size))))
+                (format-error "unknown version or invalid checkpoint manifest bounds")
+                (let ((br (read-field fd (header-size) n)))
+                  (if (eq (car br) 'err)
+                    br
+                    (let ((body (cdr br)))
+                      (if (not (fx= expected-crc (crc32-ieee-str (crc32-ieee-str 0 h 0 36) body 0 n)))
+                        (rt/err-val "ERR_CHECKSUM" "checkpoint manifest checksum mismatch")
+                        (let ((ds (parse-descs body meta-len count (fx+ (header-size) n) size nil)))
+                          (if (eq (car ds) 'err)
+                            ds
+                            (rt/ok-val (make-ckptmanifest step epoch (sub body 0 meta-len) (cdr ds))))))))))))))))
+
+  ;; Stream one tensor into fixed scratch for verification, with no RtState slot allocation.
+  (def- verify-crc ((fd i64) (scratch i64) (off i64) (rem i64) (crc i64)) -> i64 !ffi
+    (if (fx= rem 0)
+      crc
+      (let ((n (if (fx< rem 65536) rem 65536)))
+        (if (io/pread-native-exact! fd scratch off n)
+          (verify-crc fd scratch (fx+ off n) (fx- rem n) (ffi-crc32 scratch n crc))
+          -1))))
+
+  ;; Return the first failed payload, without interpreting tensor element values.
+  (def- verify-tensors ((fd i64) (scratch i64) (ds (list CkptDesc))) -> (pair sym any) !ffi
+    (if (null ds)
+      (rt/ok-val t)
+      (let* ((d (car ds)) (crc (verify-crc fd scratch (ckptdesc-offset d) (ckptdesc-nbytes d) 0)))
+        (cond
+          ((fx< crc 0) (rt/err-val "ERR_IO" "short checkpoint tensor read"))
+          ((not (fx= crc (ckptdesc-crc d))) (rt/err-val "ERR_CHECKSUM" "checkpoint tensor checksum mismatch"))
+          (t (verify-tensors fd scratch (cdr ds)))))))
+
+  ;; Roll back every slot allocated by this load, leaving existing slots untouched.
+  (def- release-slots! ((st rt/RtState) (handles (list i64))) -> i64 !ffi
+    (if (null handles)
+      0
+      (progn (rt/rt-tensor-free! st (car handles)) (release-slots! st (cdr handles)))))
+
+  ;; Read into the final slot and publish handles only after all checksums pass.
+  (def- load-tensors! ((st rt/RtState) (fd i64) (ds (list CkptDesc)) (handles (list i64))) -> (pair sym any) !ffi
+    (if (null ds)
+      (rt/ok-val (reverse handles))
+      (let* ((d (car ds)) (r (rt/rt-tensor-alloc! st (ckptdesc-dtype d) (ckptdesc-shape d) nil)))
+        (if (eq (car r) 'err)
+          (progn (release-slots! st handles) r)
+          (let* ((s (cdr r)) (ptr (rt/tensorslot-host-ptr s)) (n (ckptdesc-nbytes d))
+                 (next (cons (rt/tensorslot-handle s) handles)))
+            (cond
+              ((not (io/pread-native-exact! fd ptr (ckptdesc-offset d) n))
+               (release-slots! st next) (rt/err-val "ERR_IO" "short checkpoint tensor read"))
+              ((not (fx= (crc-native ptr n 0) (ckptdesc-crc d)))
+               (release-slots! st next) (rt/err-val "ERR_CHECKSUM" "checkpoint tensor checksum mismatch"))
+              (t (load-tensors! st fd (cdr ds) next))))))))
+
+  ;; Inspect a manifest, verify its payloads, or allocate and restore new slots.
+  (def- read-checkpoint ((st rt/RtState) (fd i64) (verb str)) -> (pair sym any) (!ffi !fs-ro !try)
+    (let ((r (read-manifest fd)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((m (cdr r)) (ds (ckptmanifest-tensors m)))
+          (cond
+            ((equal verb "CKPT_MANIFEST") (rt/ok-val (describe m)))
+            ((equal verb "CKPT_LOAD")
+             (let ((loaded (load-tensors! st fd ds nil)))
+               (if (eq (car loaded) 'err) loaded (rt/ok-val (put (describe m) "handles" (cdr loaded))))))
+            (t (let ((ws (rt/rt-host-alloc! st 65536)))
+                 (if (eq (car ws) 'err)
+                   ws
+                   (unwind-protect
+                     (verify-tensors fd (cdr ws) ds)
+                     (rt/rt-host-free! st (cdr ws)))))))))))
+
+  ;; Complete a registered checkpoint command with explicit filesystem capabilities.
+  (def run-checkpoint! ((st rt/RtState) (cmd io/IoCommand)) -> (pair sym any) (!ffi !fs !fs-ro !io !try)
+    (let ((verb (io/iocommand-verb cmd)) (args (io/iocommand-args cmd)))
+      (cond
+        ((equal verb "CKPT_SAVE")
+         (if (fx< (length args) 4)
+           (rt/err-val "ERR_INVALID_ARG" "expected path step epoch optimizer-metadata [handle ...]")
+           (let ((step (rt/arg-u64 args 1 "step")) (epoch (rt/arg-u64 args 2 "epoch")))
+             (cond
+               ((eq (car step) 'err) step)
+               ((eq (car epoch) 'err) epoch)
+               (t (save! (car args) (cdr step) (cdr epoch) (nth 3 args) st (cdr (cdr (cdr (cdr args))))))))))
+        ((or (equal verb "CKPT_LOAD") (equal verb "CKPT_VERIFY") (equal verb "CKPT_MANIFEST"))
+         (if (not (fx= (length args) 1))
+           (rt/err-val "ERR_INVALID_ARG" "expected a checkpoint path")
+           (let ((opened (pg/path-guard-open-read (car args))))
+             (if (eq (car opened) 'err) opened
+               (let ((fd (cdr opened)))
+                 (unwind-protect (read-checkpoint st fd verb) (pg/path-guard-close-fd! fd)))))))
+        (t (rt/err-val "ERR_UNKNOWN_VERB" verb)))))
+
+  ;; Install the checkpoint planners in the frozen registry.
+  (def register-checkpoint-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (let* ((r1 (io/register-io-command reg "CKPT_SAVE"))
+           (r2 (io/register-io-command r1 "CKPT_LOAD"))
+           (r3 (io/register-io-command r2 "CKPT_VERIFY")))
+      (io/register-io-command r3 "CKPT_MANIFEST"))))

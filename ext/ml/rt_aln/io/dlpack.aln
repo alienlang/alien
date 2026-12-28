@@ -1,0 +1,366 @@
+;;; Native LP64 CPU DLPack. v0.8 uses DLManagedTensor; v1.0 uses DLManagedTensorVersioned.
+;;; The facade never frees borrowed storage. Use dlpack-free-tensor! to also release its
+;;; descriptor; require dlpack-close-all! to succeed before destroying the state. Dispatch and
+;;; slot operations on a state are serialized by the caller, as with the CPU slot table.
+;;; DLPACK_EXPORT tensor [0.8|1.0] -> export ID; DLPACK_IMPORT export-ID -> borrowed slot;
+;;; DLPACK_RELEASE ID drops either an export ID or an imported slot's tensor handle.
+(module io.dlpack
+  (import cpu.rt_iface :as rt)
+  (export register-dlpack-verbs! dlpack-export-pointer dlpack-export-native! dlpack-import-native!
+          dlpack-release! dlpack-free-tensor! dlpack-close-all!)
+
+  (extern-c dl-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
+  (extern-c dl-free "free" ((p c-ptr)) -> void)
+
+  ;; DLPack ledger anchor in the reserved IO region of the RtState header.
+  (def- list-anchor () -> i64 192)
+  ;; Entry words: next, ID, managed tensor, ABI version, kind, source handle, native release flag.
+  (def- entry-size () -> i64 56)
+  ;; Private storage trails the 64-byte legacy or 80-byte versioned public struct.
+  (def- managed-size () -> i64 216)
+  ;; Tagged integer limit of the CPU facade, used before native values become slot metadata.
+  (def- slot-limit () -> i64 1152921504606846975)
+
+  ;; Stage validated tensor fields before touching the destination slot table.
+  (struct DlView (dtype i64) (shape (list i64)) (data i64))
+
+  ;; Map runtime dtypes to DLDataType.code; bit width and lanes are independent fields.
+  (def- dtype-code ((dt i64)) -> i64
+    (cond ((or (fx= dt 2) (fx= dt 4)) 0)
+          ((or (fx= dt 3) (fx= dt 5) (fx= dt 9)) 1)
+          ((fx= dt 6) 6) ((fx= dt 8) 4) (t 2)))
+
+  ;; Decode only exact supported scalar types, including byte-sized bool.
+  (def- decode-dtype ((code i64) (bits i64) (lanes i64)) -> i64
+    (cond
+      ((not (fx= lanes 1)) -1)
+      ((fx= code 0) (cond ((fx= bits 32) 2) ((fx= bits 64) 4) (t -1)))
+      ((fx= code 1) (cond ((fx= bits 32) 3) ((fx= bits 64) 5) ((fx= bits 8) 9) (t -1)))
+      ((fx= code 2) (cond ((fx= bits 32) 0) ((fx= bits 64) 1) ((fx= bits 16) 7) (t -1)))
+      ((and (fx= code 4) (fx= bits 16)) 8)
+      ((and (fx= code 6) (fx= bits 8)) 6)
+      (t -1)))
+
+  ;; The actual C deleter on locally produced descriptors owns only the descriptor block.
+  (def- delete-managed ((mt int)) -> i64 !ffi
+    (dl-free mt)
+    0)
+
+  ;; The embedded DLTensor moves from offset 0 to offset 32 in the versioned ABI.
+  (def- tensor-offset ((version i64)) -> i64
+    (if (fx= version 10) 32 0))
+
+  ;; The manager context follows DLTensor in v0.8 and follows the version word in v1.0.
+  (def- context-offset ((version i64)) -> i64
+    (if (fx= version 10) 8 48))
+
+  ;; Publish completion only after freeing the descriptor; do not touch the entry after the store.
+  (def- delete-native! ((mt int) (ctx-off i64)) -> i64 !ffi
+    (let ((entry (ffi-read-ptr mt ctx-off)))
+      (dl-free mt)
+      (ffi-atomic-store-rel-u32! entry 48 1)
+      0))
+
+  ;; Legacy native callback reads the trailing manager context.
+  (def- delete-native-legacy ((mt int)) -> i64 !ffi
+    (delete-native! mt 48))
+
+  ;; Versioned native callback reads the leading manager context.
+  (def- delete-native-versioned ((mt int)) -> i64 !ffi
+    (delete-native! mt 8))
+
+  ;; The terminal deleter pointer moves from legacy offset 56 to versioned offset 16.
+  (def- deleter-offset ((version i64)) -> i64
+    (if (fx= version 10) 16 56))
+
+  ;; Call the producer's native deleter, if it has one, without adopting it on import errors.
+  (def- call-deleter! ((mt int) (version i64)) -> i64 !ffi
+    (let ((fn (ffi-read-ptr mt (deleter-offset version))))
+      (if (= fn 0) nil (call-c-fn (c-fn (c-ptr) -> void) fn mt))
+      0))
+
+  ;; Fill the private backing storage for shape and (nonempty) row-major strides.
+  (def- write-shape! ((p int) (i i64) (rev (list i64)) (stride i64) (empty? bool)) -> i64 !ffi
+    (if (null rev) 0
+      (let ((d (car rev)) (off (fx* i 8)))
+        (ffi-write-i64 p (fx+ 80 off) d)
+        (if empty? nil (ffi-write-i64 p (fx+ 144 off) stride))
+        (write-shape! p (fx- i 1) (cdr rev) (if empty? 0 (fx* stride d)) empty?))))
+
+  ;; Make an ABI-exact descriptor and give the export ledger its initial reference.
+  (def- make-managed! ((slot rt/TensorSlot) (version i64)) -> int !ffi
+    (let ((mt (dl-calloc 1 (managed-size))))
+      (if (= mt 0) 0
+        (let* ((dlt (ffi-ptr-add mt (tensor-offset version))) (dt (rt/tensorslot-dtype slot))
+               (shape (rt/tensorslot-shape slot)) (rank (length shape))
+               (empty? (fx= (rt/tensorslot-numel slot) 0)))
+          (if (fx= version 10) (ffi-write-i32 mt 0 1) nil)
+          (ffi-write-ptr mt (context-offset version) (ffi-ptr-add mt 208))
+          (ffi-write-ptr mt (deleter-offset version) (ffi-callback delete-managed ((mt c-ptr)) -> void))
+          (ffi-write-i64 mt 208 1)
+          (ffi-write-ptr dlt 0 (if empty? 0 (rt/tensorslot-host-ptr slot)))
+          (ffi-write-i32 dlt 8 1)
+          (ffi-write-i32 dlt 16 rank)
+          (ffi-write-u8 dlt 20 (dtype-code dt))
+          (ffi-write-u8 dlt 21 (fx* 8 (rt/dtype-size dt)))
+          (ffi-write-u16 dlt 22 1)
+          (if (fx= rank 0) nil (ffi-write-ptr dlt 24 (ffi-ptr-add mt 80)))
+          (if (or (fx= rank 0) empty?) nil (ffi-write-ptr dlt 32 (ffi-ptr-add mt 144)))
+          (write-shape! mt (fx- rank 1) (reverse shape) 1 empty?)
+          mt))))
+
+  ;; Gather dimension words without letting a full-width value alias a valid fixnum.
+  (def- read-dims ((shape int) (n i64) (acc (list i64))) -> (pair sym any) !ffi
+    (if (fx= n 0) (rt/ok-val acc)
+      (let ((d (ffi-read-i64 shape (fx* (fx- n 1) 8))))
+        (if (and (fixnump d) (>= d 0)) (read-dims shape (fx- n 1) (cons d acc))
+          (rt/err-val "ERR_SHAPE" "invalid DLPack dimension")))))
+
+  ;; Extent-one axes do not constrain strides, but all other nonempty axes must be compact.
+  (def- compact? ((strides int) (i i64) (dims (list i64)) (needed i64)) -> bool !ffi
+    (or (null dims)
+        (let ((d (car dims)))
+          (and (or (fx= d 1) (= (ffi-read-i64 strides (fx* i 8)) needed))
+               (compact? strides (fx- i 1) (cdr dims) (fx* needed d))))))
+
+  ;; Check offset, alignment and integer addition before binding the foreign data pointer.
+  (def- data-view ((tensor int) (dt i64) (dims (list i64)) (nb i64)) -> (pair sym any) !ffi
+    (if (fx= nb 0) (rt/ok-val (make-dlview dt dims 0))
+      (let* ((base (ffi-read-ptr tensor 0)) (off (ffi-read-u64 tensor 40))
+             (ptr (+ base off)) (width (rt/dtype-size dt)))
+        (if (and (fixnump ptr) (> base 0) (<= nb (fx- (slot-limit) ptr)) (= (mod ptr width) 0))
+          (rt/ok-val (make-dlview dt dims ptr))
+          (rt/err-val "ERR_INVALID_ARG" "invalid DLPack data span or alignment")))))
+
+  ;; Check device, dtype, compact shape and byte count before touching an RtState slot.
+  (def- read-tensor ((tensor int)) -> (pair sym any) !ffi
+    (let* ((rank (ffi-read-i32 tensor 16)) (shape (ffi-read-ptr tensor 24))
+           (strides (ffi-read-ptr tensor 32))
+           (dt (decode-dtype (ffi-read-u8 tensor 20) (ffi-read-u8 tensor 21) (ffi-read-u16 tensor 22))))
+      (cond
+        ((or (not (fx= (ffi-read-i32 tensor 8) 1)) (not (fx= (ffi-read-i32 tensor 12) 0)))
+         (rt/err-val "ERR_NO_CUDA" "DLPack tensor must be on CPU device 0"))
+        ((fx< dt 0) (rt/err-val "ERR_DTYPE" "unsupported DLPack dtype"))
+        ((or (fx< rank 0) (fx> rank 8) (and (fx> rank 0) (= shape 0)))
+         (rt/err-val "ERR_SHAPE" "invalid DLPack rank or shape pointer"))
+        (t (let ((shape-result (read-dims shape rank nil)))
+             (if (eq (car shape-result) 'err) shape-result
+               (let* ((dims (cdr shape-result)) (ne (rt/shape-numel dims)) (width (rt/dtype-size dt)))
+                 (cond
+                   ((or (fx< ne 0) (fx> ne (fx/ (slot-limit) width)))
+                    (rt/err-val "ERR_SHAPE" "DLPack tensor size overflow"))
+                   ((and (fx> ne 0) (not (= strides 0)) (not (compact? strides (fx- rank 1) (reverse dims) 1)))
+                    (rt/err-val "ERR_SHAPE" "DLPack tensor is not compact row-major"))
+                   (t (data-view tensor dt dims (fx* ne width)))))))))))
+
+  ;; This is a native boundary, not a wire parser: pointers and pointed-to spans must be valid.
+  (def- read-managed ((mt int) (version i64)) -> (pair sym any) !ffi
+    (cond
+      ((or (= mt 0) (not (or (fx= version 8) (fx= version 10))))
+       (rt/err-val "ERR_INVALID_ARG" "expected a DLPack descriptor and version 8 or 10"))
+      ((and (fx= version 10) (or (not (fx= (ffi-read-u32 mt 0) 1)) (not (fx= (ffi-read-u32 mt 4) 0))))
+       (rt/err-val "ERR_INVALID_ARG" "unsupported DLPack version"))
+      ((and (fx= version 10) (let ((flags (ffi-read-u64 mt 24))) (not (or (= flags 0) (= flags 2)))))
+       (rt/err-val "ERR_INVALID_ARG" "read-only or unknown DLPack flags"))
+      (t (read-tensor (ffi-ptr-add mt (tensor-offset version))))))
+
+  ;; Find the link owning an ID. Verbs never convert an untrusted integer to a pointer.
+  (def- locate ((link int) (id i64)) -> int !ffi
+    (let ((p (ffi-read-ptr link 0)))
+      (cond ((= p 0) 0) ((fx= (ffi-read-i64-fx p 8) id) link) (t (locate p id)))))
+
+  ;; Return the first link of the per-state lifetime ledger.
+  (def- anchor ((st rt/RtState)) -> int !ffi
+    (ffi-ptr-add (rt/rtstate-raw st) (list-anchor)))
+
+  ;; Kinds 0/1 hold local descriptor references, 2/3 borrow/own foreign descriptors,
+  ;; and 4 tracks an export until a native consumer calls its deleter.
+  (def- link-entry! ((st rt/RtState) (p int) (id i64) (mt int) (version i64) (kind i64) (source i64)) -> i64 !ffi
+    (let ((link (anchor st)))
+      (ffi-write-ptr p 0 (ffi-read-ptr link 0))
+      (ffi-write-i64 p 8 id)
+      (ffi-write-ptr p 16 mt)
+      (ffi-write-i64 p 24 version)
+      (ffi-write-i64 p 32 kind)
+      (ffi-write-i64 p 40 source)
+      (ffi-write-ptr link 0 p)
+      id))
+
+  ;; A native entry stays pending until its foreign-thread deleter has finished.
+  (def- native-pending? ((p int)) -> bool !ffi
+    (and (fx= (ffi-read-i64-fx p 32) 4) (fx= (ffi-atomic-load-acq-u32 p 48) 0)))
+
+  ;; Keep source slots live while any descriptor or alias can reach them.
+  (def- pinned? ((p int) (id i64)) -> bool !ffi
+    (and (not (= p 0))
+         (or (and (fx= (ffi-read-i64-fx p 40) id)
+                  (or (not (fx= (ffi-read-i64-fx p 32) 4)) (native-pending? p)))
+             (pinned? (ffi-read-ptr p 0) id))))
+
+  ;; Reap completed native exports anywhere in the list. Bound all leases, including
+  ;; imports whose slot was freed directly, and separately cap live exports at 64.
+  (def- room? ((link int) (entries i64) (exports i64) (export? bool)) -> bool !ffi
+    (let ((p (ffi-read-ptr link 0)))
+      (if (= p 0) (and (fx< entries 256) (or (not export?) (fx< exports 64)))
+        (let ((kind (ffi-read-i64-fx p 32)))
+          (if (and (fx= kind 4) (not (native-pending? p)))
+            (progn (ffi-write-ptr link 0 (ffi-read-ptr p 0)) (ffi-free-buf p (entry-size))
+                   (room? link entries exports export?))
+            (room? p (fx+ entries 1) (if (or (fx= kind 0) (fx= kind 4)) (fx+ exports 1) exports) export?))))))
+
+  ;; Do not accumulate unbounded descriptors or entries on a long-lived state.
+  (def- lease-limit () -> (pair sym any)
+    (rt/err-val "ERR_LIMIT" "DLPack lease limit reached"))
+
+  ;; Commit a loan only after validation and atomic borrowed-slot allocation both succeed.
+  (def- import! ((st rt/RtState) (mt int) (version i64) (kind i64) (source i64)) -> (pair sym any) !ffi
+    (let ((view (if (room? (anchor st) 0 0 nil) (read-managed mt version) (lease-limit))))
+      (if (eq (car view) 'err) view
+        (let ((p (ffi-alloc-buf (entry-size))))
+          (if (= p 0) (rt/err-val "ERR_OOM" "DLPack ledger allocation failed")
+            (let* (((v DlView) (cdr view))
+                   (r (rt/rt-tensor-alloc-borrowed! st (dlview-dtype v) (dlview-shape v) (dlview-data v))))
+              (if (eq (car r) 'err) (ffi-free-buf p (entry-size))
+                (progn
+                  (link-entry! st p (rt/tensorslot-handle (cdr r)) mt version kind source)
+                  (if (fx= kind 1) (ffi-write-i64 mt 208 (fx+ (ffi-read-i64-fx mt 208) 1)) nil)))
+              r))))))
+
+  ;; Import a trusted in-process descriptor. With take? true exclusive deleter ownership transfers
+  ;; on success only. Otherwise the descriptor and data must stay live until slot release.
+  (def dlpack-import-native! ((st rt/RtState) (mt int) (version i64) (take? bool)) -> (pair sym any) !ffi
+    (import! st mt version (if take? 3 2) 0))
+
+  ;; Borrow the native descriptor from a live export ID; do not call its deleter on this view.
+  (def dlpack-export-pointer ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let ((link (locate (anchor st) id)))
+      (if (and (not (= link 0)) (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 0))
+        (rt/ok-val (ffi-read-ptr (ffi-read-ptr link 0) 16))
+        (rt/err-val "ERR_NOT_FOUND" "unknown DLPack export"))))
+
+  ;; Retire leases for slots freed directly, but never free an owning slot through an import entry.
+  (def- detach-slot! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let ((r (rt/rt-tensor-get st id)))
+      (cond
+        ((eq (car r) 'err) (rt/ok-val 0))
+        ((rt/tensorslot-borrowed (cdr r)) (rt/rt-tensor-free! st id))
+        (t (rt/err-val "ERR_INTERNAL" "DLPack import slot is not borrowed")))))
+
+  ;; Detach before releasing the descriptor; unlink before calling any external deleter.
+  (def- release-link! ((st rt/RtState) (link int)) -> (pair sym any) !ffi
+    (let* ((p (ffi-read-ptr link 0)) (id (ffi-read-i64-fx p 8)) (mt (ffi-read-ptr p 16))
+           (version (ffi-read-i64-fx p 24)) (kind (ffi-read-i64-fx p 32))
+           (r (if (or (fx= kind 0) (fx= kind 4)) (rt/ok-val 0) (detach-slot! st id))))
+      (if (eq (car r) 'err) r
+        (progn
+          (ffi-write-ptr link 0 (ffi-read-ptr p 0))
+          (ffi-free-buf p (entry-size))
+          (cond
+            ((fx<= kind 1)
+             (let ((refs (fx- (ffi-read-i64-fx mt 208) 1)))
+               (if (fx= refs 0) (call-deleter! mt version) (ffi-write-i64 mt 208 refs))))
+            ((fx= kind 3) (call-deleter! mt version))
+            (t nil))
+          r))))
+
+  ;; Release exactly one export or borrowed slot, or refuse a slot pinned by a newer export.
+  (def dlpack-release! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let* ((head (anchor st)) (link (locate head id)))
+      (cond
+        ((or (= link 0) (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 4))
+         (rt/err-val "ERR_NOT_FOUND" "unknown DLPack ID"))
+        ((pinned? (ffi-read-ptr head 0) id) (rt/err-val "ERR_BUSY" "tensor has live DLPack exports"))
+        (t (release-link! st link)))))
+
+  ;; Integration entry point for normal FREE, including DLPack-backed tensor handles.
+  (def dlpack-free-tensor! ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let* ((head (anchor st)) (link (locate head id)))
+      (cond
+        ((pinned? (ffi-read-ptr head 0) id) (rt/err-val "ERR_BUSY" "tensor has live DLPack exports"))
+        ((or (= link 0) (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 0)
+             (fx= (ffi-read-i64-fx (ffi-read-ptr link 0) 32) 4)) (rt/rt-tensor-free! st id))
+        (t (release-link! st link)))))
+
+  ;; Report outstanding native leases without modifying the ledger.
+  (def- have-native-loans? ((p int)) -> bool !ffi
+    (and (not (= p 0)) (or (native-pending? p) (have-native-loans? (ffi-read-ptr p 0)))))
+
+  ;; Release newest first so dependent aliases are detached before their producer slots.
+  (def- drain! ((st rt/RtState) (head int)) -> (pair sym any) !ffi
+    (if (= (ffi-read-ptr head 0) 0) (rt/ok-val 0)
+      (let ((r (release-link! st head)))
+        (if (eq (car r) 'err) r (drain! st head)))))
+
+  ;; Refuse teardown while a native consumer may still access any source tensor.
+  (def dlpack-close-all! ((st rt/RtState)) -> (pair sym any) !ffi
+    (let ((head (anchor st)))
+      (if (have-native-loans? (ffi-read-ptr head 0)) (rt/err-val "ERR_BUSY" "outstanding native DLPack export")
+        (drain! st head))))
+
+  ;; Native consumers take ownership of the descriptor and must call its deleter once.
+  (def- give-native! ((p int) (mt int) (version i64)) -> int !ffi
+    (ffi-atomic-store-rel-u32! p 48 0)
+    (ffi-write-ptr mt (context-offset version) p)
+    (ffi-write-ptr mt (deleter-offset version)
+      (if (fx= version 10)
+        (ffi-callback delete-native-versioned ((mt c-ptr)) -> void)
+        (ffi-callback delete-native-legacy ((mt c-ptr)) -> void)))
+    mt)
+
+  ;; Create a session-local export ID in the same monotonic namespace as tensor handles.
+  (def- export! ((st rt/RtState) (slot rt/TensorSlot) (version i64) (native? bool)) -> (pair sym any) (!ffi !try)
+    (cond
+      ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_NO_CUDA" "DLPack tensor must be on CPU"))
+      ((not (or (fx= version 8) (fx= version 10))) (rt/err-val "ERR_INVALID_ARG" "expected DLPack version 8 or 10"))
+      ((not (room? (anchor st) 0 0 t)) (lease-limit))
+      (t
+       (let ((r (xa-try (lambda () (rt/rt-next-handle! st)))))
+         (if (not (eq (at r 0) 'ok))
+           (rt/err-val "ERR_LIMIT" "DLPack handle allocation failed")
+           (let ((id (at r 1)) (p (ffi-alloc-buf (entry-size))))
+             (if (= p 0) (rt/err-val "ERR_OOM" "DLPack ledger allocation failed")
+               (let ((mt (make-managed! slot version)))
+                 (if (= mt 0)
+                   (progn (ffi-free-buf p (entry-size)) (rt/err-val "ERR_OOM" "DLPack descriptor allocation failed"))
+                   (progn
+                     (link-entry! st p id mt version (if native? 4 0) (rt/tensorslot-handle slot))
+                     (rt/ok-val (if native? (give-native! p mt version) id))))))))))))
+
+  ;; Export a descriptor for a native consumer. Its deleter is an Alien callback:
+  ;; standalone executables require a runtime-managed thread, not a foreign pthread.
+  (def dlpack-export-native! ((st rt/RtState) (handle i64) (version i64)) -> (pair sym any) (!ffi !try)
+    (let ((r (rt/rt-tensor-get st handle)))
+      (if (eq (car r) 'err) r (export! st (cdr r) version t))))
+
+  ;; Version defaults to v1.0; accepts legacy v0.8 explicitly.
+  (def- export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (let* ((n (length args)) (v (if (fx= n 2) (car (cdr args)) "1.0")) (slot (rt/arg-tensor st args 0 "tensor")))
+      (cond
+        ((or (fx> n 2) (not (or (equal v "0.8") (equal v "1.0"))))
+         (rt/err-val "ERR_INVALID_ARG" "expected tensor [0.8|1.0]"))
+        ((eq (car slot) 'err) slot)
+        (t (export! st (cdr slot) (if (equal v "0.8") 8 10) nil)))))
+
+  ;; Parse IDs as opaque session keys; raw pointers are accepted only by the native API.
+  (def- id-arg ((args (list str))) -> (pair sym any)
+    (if (fx= (length args) 1) (rt/arg-u64 args 0 "DLPack ID")
+      (rt/err-val "ERR_INVALID_ARG" "expected one DLPack ID")))
+
+  ;; Import only from a still-live export in this session.
+  (def- import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (id-arg args)))
+      (if (eq (car r) 'err) r
+        (let* ((link (locate (anchor st) (cdr r))) (p (if (= link 0) 0 (ffi-read-ptr link 0))))
+          (if (or (= p 0) (not (fx= (ffi-read-i64-fx p 32) 0)))
+            (rt/err-val "ERR_NOT_FOUND" "unknown DLPack export")
+            (import! st (ffi-read-ptr p 16) (ffi-read-i64-fx p 24) 1 (ffi-read-i64-fx p 40)))))))
+
+  ;; Release an export or an import by ID, never a raw memory address.
+  (def- release-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (id-arg args))) (if (eq (car r) 'err) r (dlpack-release! st (cdr r)))))
+
+  ;; Add the three DLPack verbs without requiring mutable registry state.
+  (def register-dlpack-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
+    (let* ((r1 (rt/verb-register! reg "DLPACK_EXPORT" export-verb))
+           (r2 (rt/verb-register! r1 "DLPACK_IMPORT" import-verb)))
+      (rt/verb-register! r2 "DLPACK_RELEASE" release-verb))))

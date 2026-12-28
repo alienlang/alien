@@ -1,0 +1,358 @@
+;;; Link every CPU IO module into one native executable and dispatch through the combined registry.
+;;; To run all CPU runtime and IO suites, link this test with the repo compiler,
+;;; then pass --all to its executable from the repo root.
+(import cpu.rt_iface :as rt)
+(import io.register :as io)
+(import io.path_guard :as pg)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.tokenizer_io :as tok)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c t-link "link" ((target c-str) (path c-str)) -> i32)
+(extern-c t-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c t-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c t-getenv "getenv" ((key c-str)) -> c-ptr)
+(extern-c t-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c t-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c t-chdir "chdir" ((path c-str)) -> i32)
+(extern-c t-unlink "unlink" ((path c-str)) -> i32)
+
+;; Keep assertion failures tied to their verb or invariant.
+(def- check ((yes bool) (label str)) -> bool
+  (if yes t (error label)))
+
+;; Traverse every case, consuming its last value to keep assertion failures observable.
+(def- (visit-cases a !e) ((run (fn (a) bool !e)) (xs (list a))) -> bool (!dyn !e)
+  (or (null xs) (and (funcall run (car xs)) (visit-cases run (cdr xs)))))
+
+;; Return true after each row, even when its successful dispatch returned an empty value.
+(defmacro dolist (binding &rest body)
+  `(check (visit-cases (lambda (,(car binding)) ,@body t) ,(cadr binding)) "case traversal"))
+
+;; Unwrap a success or report the exact runtime error.
+(def- need ((r (pair sym any)) (verb str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat verb ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Dispatch only through the unified registry, even for planned IO effects.
+(def- dispatch ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (need (rt/verb-dispatch reg st verb args) verb))
+
+;; Fail if a parser rather than the path guard rejects an unsafe path.
+(def- refused ((r (pair sym any)) (code str) (verb str)) -> bool
+  (if (eq (car r) 'ok) (error (cat verb " accepted an unsafe path"))
+    (check (equal (rt/rterr-code (cdr r)) code) (cat verb ": " (rt/rterr-msg (cdr r))))))
+
+;; Count available handles through the public allocator, not its private token layout.
+(def- take-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 1))) (if (fx= h 0) acc (take-handles (cons h acc)))))
+
+;; Release all probes, leaving handle availability unchanged.
+(def- release-handles ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-handle-free (car xs)) (release-handles (cdr xs)))))
+
+;; Sample available native handles before and after failing registrations.
+(def- available-handles () -> i64 !ffi
+  (let* ((ids (take-handles nil)) (n (length ids))) (release-handles ids) n))
+
+;; Failures in a normal verb, an ST alias, and the last module must not consume handles.
+(def- collision-cases () -> bool (!ffi !dyn !try)
+  (let* ((available (available-handles)) (none (rt/verb-registry-new)))
+    (check (fx> available 0) "need a working FFI handle table")
+    (dolist (alias (list "GGUF_OPEN" "NPY_LOAD" "ST_OPEN" "SAFETENSORS_OPEN" "SAFETENSORS_LOAD_QUANT_W4_SLICE"))
+      (let* ((r (rt/verb-register! none alias nil))
+             (attempt (xa-try (lambda () (io/register-io-verbs! r)))))
+        (check (eq (at attempt 0) 'err) (cat "duplicate registration must fail: " alias))
+        (check (equal (rt/verb-names r) (list alias)) "failed registration changed input registry")))
+    (check (fx= (available-handles) available) "failed registrations consumed FFI handles")))
+
+;; Both tokenizer paths (including the second BPE input) must go through confinement.
+(def- blocked-inputs ((r rt/VerbRegistry) (st rt/RtState) (h str) (path str) (code str))
+  -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (dolist (verb (list "GGUF_OPEN" "NPY_LOAD" "NPZ_LIST" "ST_OPEN" "ST_OPEN_INDEX"))
+    (refused (rt/verb-dispatch r st verb (list path)) code verb))
+  (refused (bulk/run-bulk-io! st (dispatch r st "BULK_FILE_READ" (list h path "0"))) code "BULK_FILE_READ")
+  (refused (ckpt/run-checkpoint! st (dispatch r st "CKPT_LOAD" (list path))) code "CKPT_LOAD")
+  (let ((ctx (tok/tokenizer-io-new)))
+    (dolist (row (list (cons "TOK_LOAD_TIKTOKEN" (list path))
+                      (cons "TOK_LOAD_BPE" (list path "vocab.json"))
+                      (cons "TOK_LOAD_BPE" (list "vocab.json" path))))
+      (refused (cdr (tok/run-tokenizer-io! ctx st (dispatch r st (car row) (cdr row)))) code (car row))))
+  t)
+
+;; All writers must reject an out-of-root leaf and refuse to replace a symlink.
+(def- blocked-outputs ((r rt/VerbRegistry) (st rt/RtState) (h str) (path str) (code str))
+  -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (refused (rt/verb-dispatch r st "GGUF_SAVE" (list path)) code "GGUF_SAVE")
+  (refused (rt/verb-dispatch r st "NPY_SAVE" (list path h)) code "NPY_SAVE")
+  (refused (rt/verb-dispatch r st "NPZ_SAVE" (list path)) code "NPZ_SAVE")
+  (refused (rt/verb-dispatch r st "ST_SAVE_BEGIN" (list path)) code "ST_SAVE_BEGIN")
+  (refused (ckpt/run-checkpoint! st (dispatch r st "CKPT_SAVE" (list path "0" "0" ""))) code "CKPT_SAVE")
+  (refused (bulk/run-bulk-io! st (dispatch r st "BULK_FILE_WRITE" (list h path "0"))) code "BULK_FILE_WRITE"))
+
+;; Session and cache directories, and every leaf the daemon keeps for itself. The files exist, so only the
+;; name check can refuse them.
+(def- reserved-names ((r rt/VerbRegistry) (st rt/RtState) (root str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (dolist (dir (list "/alien-ml-0-test" "/alien-ml-cache-0"))
+    (check (fx= (t-mkdir (cat root dir) 448) 0) "make daemon directory"))
+  (dolist (name (list "alien-ml-0-test/f" "alien-ml-cache-0/f" "rt.sock" "rpc.shm" "b_0.bin" "b_8.bin"
+                      "bulk-in.bin" "bulk-out.bin" "bulk-arena-in.bin" "bulk-arena-out.bin"
+                      "bulk-ulbuf-0.bin" "bulk-ulbuf-123.bin" "bulk-later.bin"))
+    (write-file (cat root "/" name) "daemon")
+    (dolist (path (list name (cat root "/" name)))
+      (blocked-inputs r st h path "ERR_INVALID_ARG")
+      (blocked-outputs r st h path "ERR_INVALID_ARG"))
+    (check (equal (read-file (cat root "/" name)) "daemon") (cat "reserved file changed: " name)))
+  (dolist (name (list "bulk.bin" "bulk-notes.txt" "my-bulk-in.bin" "rt.sock.txt"))
+    (need (pg/path-guard-check-write name) name)))
+
+;; Without a session directory neither relative paths nor the working directory resolve, only the absolute roots.
+(def- unconfigured ((r rt/VerbRegistry) (st rt/RtState) (root str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((p (t-getenv "HOME")) (value (if (= p 0) nil (ffi-read-cstr p 4096))) (home (if (null value) "" value)))
+    (dolist (path (append (list "passwd" "./passwd" "/etc/passwd" "/root/model.bin" "/srv/model.bin" "/var/lib/model.bin")
+                          (if (or (not (s/starts-with home "/")) (s/starts-with home "/tmp")) nil (list (cat home "/model.bin")))))
+      (blocked-inputs r st h path "ERR_INVALID_ARG")
+      (blocked-outputs r st h path "ERR_INVALID_ARG")))
+  (let ((path (cat root "/absolute.npy")))
+    (dispatch r st "NPY_SAVE" (list path h))
+    (dispatch r st "NPY_LOAD" (list path)))
+  (dolist (row (list (cons "TMPDIR" "/etc") (cons "ALIEN_ML_PATH_ROOTS" "relative::/etc/")))
+    (check (fx= (t-setenv (car row) (cdr row) 1) 0) "set extra root")
+    (pg/path-guard-close-fd! (need (pg/path-guard-open-read "/etc/passwd") (car row)))
+    (refused (pg/path-guard-open-read "passwd") "ERR_INVALID_ARG" "relative path with extra roots")
+    (refused (pg/path-guard-open-read "/etcetera/passwd") "ERR_INVALID_ARG" "root component boundary")
+    (check (fx= (t-unsetenv (car row)) 0) "clear extra root"))
+  (dolist (row (list (cons "TMPDIR" "/") (cons "TMPDIR" "etc") (cons "TMPDIR" "/usr/../etc")
+                     (cons "ALIEN_ML_PATH_ROOTS" "etc:/usr") (cons "ALIEN_ML_PATH_ROOTS" (cat "/etc:/" (s/repeat "x" 70000)))))
+    (check (fx= (t-setenv (car row) (cdr row) 1) 0) "set invalid root")
+    (refused (pg/path-guard-open-read "/etc/passwd") "ERR_INVALID_ARG" (cat (car row) " as an invalid root"))
+    (check (fx= (t-unsetenv (car row)) 0) "clear invalid root")))
+
+;; Run with /etc as the working directory, so a fallback to it would find a real file; then restore the session.
+(def- without-session ((r rt/VerbRegistry) (st rt/RtState) (root str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((cwd (sys-getcwd)))
+    (check (and (fx= (t-unsetenv "ALIEN_ML_IO_ROOT") 0) (fx= (t-chdir "/etc") 0)) "leave the session directory")
+    (unwind-protect (unconfigured r st root h)
+      (progn (t-chdir cwd) (t-setenv "ALIEN_ML_IO_ROOT" root 1)))))
+
+;; Every staged writer can create and then replace its own file under dir.
+(def- write-twice ((r rt/VerbRegistry) (st rt/RtState) (h str) (path str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (dispatch r st "NPY_SAVE" (list path h))
+  (dispatch r st "NPY_LOAD" (list path))
+  (dispatch r st "GGUF_SAVE" (list path "weights" h))
+  (need (ckpt/run-checkpoint! st (dispatch r st "CKPT_SAVE" (list path "1" "0" "" h))) "checkpoint in shared directory")
+  (need (bulk/run-bulk-io! st (dispatch r st "BULK_FILE_WRITE" (list h path "0"))) "bulk write in shared directory")
+  (dispatch r st "ST_SAVE_COMMIT" (list (dispatch r st "ST_SAVE_BEGIN" (list path))))
+  t)
+
+;; Group-writable parents and /tmp itself are fine: publication checks the file it replaces, not its directory.
+(def- shared-dirs ((r rt/VerbRegistry) (st rt/RtState) (root str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((dir (cat root "/shared")) (top (cat root ".out")))
+    (check (and (fx= (t-mkdir dir 448) 0) (fx= (t-chmod dir 504) 0)) "make 0770 directory")
+    (write-twice r st h "shared/out")
+    (write-twice r st h (cat dir "/absolute"))
+    (check (equal (s/sort-strings (sys-readdir dir)) (list "absolute" "out")) "exactly the published files in shared directory")
+    (check (equal (sh/dirname top) "/tmp") "output directly in /tmp")
+    (unwind-protect (write-twice r st h top) (t-unlink top))))
+
+;; Drive every shared file-path adapter against the same independent set of fixtures.
+(def- confinement ((r rt/VerbRegistry) (st rt/RtState) (root str) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (check (fx= (t-symlink "/etc/hosts" (cat root "/leaf")) 0) "make symlink leaf")
+  (check (fx= (t-symlink "/etc" (cat root "/parent")) 0) "make symlink parent")
+  (dolist (path (list "/etc/hosts" "/etc/passwd" "../vocab.json" ".hide/file"
+                      (cat "escape" (bytes-byte 127)) (cat "escape" (bytes-byte 31))))
+    (blocked-inputs r st h path "ERR_INVALID_ARG"))
+  (dolist (path (list "leaf" "parent/hosts"))
+    (blocked-inputs r st h path "ERR_IO"))
+  (blocked-outputs r st h "/etc/hosts" "ERR_INVALID_ARG")
+  (blocked-outputs r st h "leaf" "ERR_IO")
+  (let ((fd (need (pg/path-guard-open-read "vocab.json") "open under ALIEN_ML_IO_ROOT")))
+    (check (fx= (pg/path-guard-close-fd! fd) 0) "close guarded reader"))
+  ;; A hard link is not a symlink, but a staged bulk writer must not modify its other name.
+  (write-file (cat root "/original") "preserve this inode")
+  (check (fx= (t-link (cat root "/original") (cat root "/hard")) 0) "make hard link")
+  (need (bulk/run-bulk-io! st (dispatch r st "BULK_FILE_WRITE" (list h "hard" "0" "0" "1"))) "publish bulk update")
+  (check (equal (read-file (cat root "/original")) "preserve this inode") "bulk write clobbered another name"))
+
+;; Prove the W4 full and slice handlers resolve the ID opened by the alias in this registry.
+(def- safetensors ((r rt/VerbRegistry) (st rt/RtState) (h str)) -> bool (!ffi !dyn)
+  (let* ((w (dispatch r st "ST_SAVE_BEGIN" (list "weights.st")))
+         (pk (need (rt/rt-tensor-alloc! st (rt/DT-U32) (list 256) nil) "allocate packed W4"))
+         (sc (need (rt/rt-tensor-alloc! st (rt/DT-F32) (list 1) nil) "allocate scales"))
+         (cd (need (rt/rt-tensor-alloc! st (rt/DT-U8) (list 16) nil) "allocate codes"))
+         (scid (str (rt/tensorslot-handle sc))) (cdid (str (rt/tensorslot-handle cd))))
+    (dispatch r st "ST_SAVE_ADD" (list w "weights" h))
+    (dispatch r st "ST_SAVE_COMMIT" (list w))
+    (let* ((fid (car (s/split-ws (dispatch r st "SAFETENSORS_OPEN" (list "weights.st")))))
+           (full (list fid (str (rt/tensorslot-handle pk)) scid cdid "32" "weights"))
+           (slice (list fid cdid scid "32" "0" "1" "0" "32" "weights")))
+      (dolist (verb (list "ST_LOAD_QUANT_W4" "SAFETENSORS_LOAD_QUANT_W4")) (dispatch r st verb full))
+      (dolist (verb (list "ST_LOAD_QUANT_W4_SLICE" "SAFETENSORS_LOAD_QUANT_W4_SLICE")) (dispatch r st verb slice))
+      (check (fx= (ffi-read-u8 (rt/tensorslot-host-ptr cd) 15) 136) "expected zero-valued W4 codes"))))
+
+;; GGUF, NPY, NPZ and checkpoint each save and load through the same linked program.
+(def- formats ((r rt/VerbRegistry) (st rt/RtState) (h str)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (dispatch r st "GGUF_SAVE" (list "tensor.gguf" "weights" h))
+  (let ((id (str (dispatch r st "GGUF_OPEN" (list "tensor.gguf")))))
+    (check (equal (dispatch r st "GGUF_LIST" (list id)) (list "weights")) "GGUF names")
+    (dispatch r st "GGUF_LOAD" (list id "weights")))
+  (dispatch r st "NPY_SAVE" (list "tensor.npy" h))
+  (dispatch r st "NPY_LOAD" (list "tensor.npy"))
+  (dispatch r st "NPZ_SAVE" (list "tensor.npz" "weights" h))
+  (check (equal (dispatch r st "NPZ_LIST" (list "tensor.npz")) (list "weights")) "NPZ names")
+  (dispatch r st "NPZ_LOAD" (list "tensor.npz" "weights"))
+  (need (ckpt/run-checkpoint! st (dispatch r st "CKPT_SAVE" (list "tensor.ckpt" "7" "0" "" h))) "checkpoint save")
+  (let ((loaded (need (ckpt/run-checkpoint! st (dispatch r st "CKPT_LOAD" (list "tensor.ckpt"))) "checkpoint load")))
+    (check (and (fx= (get loaded "step") 7) (fx= (length (get loaded "handles")) 1)) "checkpoint round trip")))
+
+;; Keep allocations live to force the initial 256-slot pool to grow.
+(def- grow-slots! ((st rt/RtState) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (progn (need (rt/rt-tensor-alloc! st (rt/DT-U8) (list 0) nil) "grow tensor pool")
+           (grow-slots! st (fx- n 1)))))
+
+;; Keep all three IO ledgers live across slot growth and persist an empty borrowed view.
+(def- transport ((r rt/VerbRegistry) (st rt/RtState) (name str) (h str)) -> bool (!ffi !dyn !try)
+  (let* ((empty (need (rt/rt-tensor-alloc! st (rt/DT-F32) (list 2 0 3) nil) "empty source"))
+         (export (str (dispatch r st "DLPACK_EXPORT" (list (str (rt/tensorslot-handle empty))))))
+         (view (dispatch r st "DLPACK_IMPORT" (list export)))
+         (view-id (rt/tensorslot-handle view))
+         (id (str (dispatch r st "SHM_CREATE" (list name "128")))))
+    (unwind-protect
+      (progn
+        (grow-slots! st 260)
+        (check (rt/rt-tensor-borrowed? st view-id) "slot growth preserves borrowed flag")
+        (check (fx= (dispatch r st "NPY_SAVE" (list "empty.npy" (str view-id))) 0) "save empty borrowed view")
+        (let* ((loaded-id (dispatch r st "NPY_LOAD" (list "empty.npy")))
+               (loaded (need (rt/rt-tensor-get st loaded-id) "empty reload")))
+          (check (equal (rt/tensorslot-shape loaded) (list 2 0 3)) "persist empty shape"))
+        (dispatch r st "SHM_EXPORT" (list id h))
+        (check (fx= (rt/tensorslot-nbytes (dispatch r st "SHM_IMPORT" (list id))) 128) "SHM tensor extent"))
+      (dispatch r st "SHM_UNLINK" (list name)))))
+
+;; Descriptors of this process, counting the one that lists them.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; A poisoned state must still release its files. A step that fails keeps its handle for the retry.
+(def- poisoned-teardown ((r rt/VerbRegistry)) -> bool (!ffi !dyn !fs-ro)
+  (let* ((st (rt/rt-state-new 1)) (handles (available-handles)) (fds (fd-count)))
+    (dispatch r st "ST_OPEN" (list "weights.st"))
+    (dispatch r st "SAFETENSORS_OPEN" (list "weights.st"))
+    (dispatch r st "ST_SAVE_BEGIN" (list "unfinished.st"))
+    (let* ((id (dispatch r st "GGUF_OPEN" (list "tensor.gguf"))) (file (ffi-handle-get id)))
+      (check (fx= (fd-count) (fx+ fds 3)) "three files open")
+      (rt/rt-set-poisoned! st)
+      (refused (rt/verb-dispatch r st "ST_TEARDOWN" nil) "ERR_SESSION_POISONED" "ST_TEARDOWN")
+      (ffi-handle-set id "not a GGUF file")
+      (refused (io/io-teardown-all! st) "ERR_NOT_FOUND" "teardown with a failing step")
+      (check (fx= (fd-count) (fx+ fds 1)) "a failing step must not stop the others")
+      (refused (io/io-teardown-all! st) "ERR_NOT_FOUND" "the failed handle stays tracked")
+      (ffi-handle-set id file)
+      (need (io/io-teardown-all! st) "retry teardown")
+      (check (fx= (fd-count) fds) "teardown of a poisoned state leaked a descriptor")
+      (check (fx= (available-handles) handles) "teardown of a poisoned state leaked a handle")
+      (need (io/io-teardown-all! st) "repeated teardown")
+      (fx= (rt/rt-state-destroy! st) 0))))
+
+;; Confirm the remaining planned and pure codec handlers run, not just register.
+(def- token-wire ((r rt/VerbRegistry) (st rt/RtState) (root str)) -> bool (!ffi !dyn !fs !fs-ro !try)
+  (write-file (cat root "/ranks") "YQ== 0\n")
+  (let* ((loaded (tok/run-tokenizer-io! (tok/tokenizer-io-new) st (dispatch r st "TOK_LOAD_TIKTOKEN" (list "ranks"))))
+         (id (str (need (cdr loaded) "load ranks")))
+         (count (tok/run-tokenizer-io! (car loaded) st (dispatch r st "TOK_VOCAB_SIZE" (list id)))))
+    (check (fx= (need (cdr count) "vocabulary size") 1) "tokenizer inventory"))
+  (let* ((raw (dispatch r st "WIRE_FRAME_ENCODE" (list "1" "2" "PING" "ping")))
+         (frame (dispatch r st "WIRE_FRAME_DECODE" (list raw))))
+    (check (equal (wire/wireframe-payload frame) "ping") "wire round trip")))
+
+;; Teardown must close handles left open through both GGUF and the ST alias.
+(def- suite ((root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (dolist (name (list "TMPDIR" "ALIEN_ML_PATH_ROOTS"))
+    (check (fx= (t-unsetenv name) 0) "clear inherited roots"))
+  (check (fx= (t-setenv "ALIEN_ML_IO_ROOT" root 1) 0) "configure explicit root")
+  (collision-cases)
+  (let* ((r (io/register-io-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (f32 (need (rt/rt-tensor-alloc! st (rt/DT-F32) (list 1 32) nil) "allocate weights"))
+         (h (str (rt/tensorslot-handle f32))) (name (cat "/alien_ml_reg_" (sub root (fx- (len root) 6) (len root)))))
+    (unwind-protect
+      (progn
+        (check (fx= (length (rt/verb-names r)) 72) "combined registry has exactly 72 distinct verb names")
+        (safetensors r st h)
+        (formats r st h)
+        (transport r st name h)
+        (token-wire r st root)
+        (print "[PASS] unified IO registry: 72 verbs, all families linked and dispatched; no collision-path handle leaks")
+        (poisoned-teardown r)
+        (print "[PASS] teardown: poisoned state closes every descriptor, and a failed step is retried")
+        (write-file (cat root "/vocab.json") "{\"a\":0}")
+        (reserved-names r st root h)
+        (without-session r st root h)
+        (shared-dirs r st root h)
+        (print "[PASS] path policy: reserved names, no working-directory fallback, shared directories and /tmp")
+        (confinement r st root h)
+        (print "[PASS] path confinement: shared read/write refusals, configured root and safe bulk replacement")
+        0)
+      (let ((r (io/io-teardown-all! st)))
+        (rt/rt-state-destroy! st)
+        (need r "teardown IO")))))
+
+;; Match each final marker as well as the child's exit status.
+(def- io-suites () -> (list (pair str str))
+  (list (cons "test_cpu_rt_iface" "[PASS] test_cpu_rt_iface:")
+        (cons "test_io_safetensors" "[PASS] test_io_safetensors: all checks passed")
+        (cons "test_io_safetensors_w4" "[PASS] test_io_safetensors_w4: all checks passed")
+        (cons "test_io_gguf" "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, 25 malformed files, strict numeric text and long-name streaming")
+        (cons "test_io_npy" "NPY/NPZ PASS: 10 NPY round trips, 14 malformed NPY cases, stored NPZ, 5 ZIP64 local variants and full ZIP64 directory")
+        (cons "test_io_ckpt_tok" "[PASS] test_io_ckpt_tok: bulk I/O, checkpoints and tokenizers")
+        (cons "test_io_dlpack_shm" "PASS cleanup: no test /dev/shm object remains")
+        (cons "test_io_wire_codec" "[PASS] test_io_wire_codec")
+        (cons "test_io_register" "[PASS] path confinement: shared read/write refusals, configured root and safe bulk replacement")))
+
+;; Isolate each native build and run; the linked tests exercise the real libc ABI.
+(def- io-jobs ((xs (list (pair str str))) (root str) (tmp str) (compile? bool)) -> (list (vec any)) !fs
+  (if (null xs) nil
+    (let* ((name (car (car xs))) (dir (cat tmp "/" name)) (bin (cat dir "/suite"))
+           (argv (if compile?
+                   (list (cat root "/build/alien") "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+                         "--file" (cat "tests/ml/rt_aln/" name ".aln") "--link-exe" bin
+                         "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m")
+                   (list bin))))
+      (if (and compile? (not (sh/mkdir-p dir))) (error (cat "cannot create " dir))
+        (cons (vec name argv nil (if compile? root dir) 120) (io-jobs (cdr xs) root tmp compile?))))))
+
+;; Report all output, including child skips. Only the CPU suite's locale suffix varies.
+(def- check-io-jobs ((xs (list (pair str str))) (rows (list (vec any))) (compile? bool)) -> i64 !io
+  (cond
+    ((and (null xs) (null rows)) 0)
+    ((or (null xs) (null rows)) (print-err "[FAIL] incomplete IO job results") 1)
+    (t
+     (let* ((name (car (car xs))) (want (cdr (car xs))) (row (car rows))
+            (out (s/trim (at row 2))) (err (s/trim (at row 3)))
+            (last (if (equal out "") "" (car (reverse (s/split-char out 10)))))
+            (marker? (if (equal name "test_cpu_rt_iface") (s/starts-with last want) (equal last want)))
+            (ok (and (equal (at row 0) name) (fx= (at row 1) 0) (or compile? marker?))))
+       (if (or (not compile?) (not ok)) (print (cat "== " name (if compile? " build ==" " =="))) 0)
+       (if (fx> (len out) 0) (print out) 0)
+       (if (fx> (len err) 0) (print-err err) 0)
+       (if ok 0 (print-err (cat "[FAIL] " name ": exit=" (str (at row 1)) " or unexpected output")))
+       (fx+ (if ok 0 1) (check-io-jobs (cdr xs) (cdr rows) compile?))))))
+
+;; Bound concurrent native compiler jobs and do not run suites after a build failure.
+(def- run-io-suites ((tmp str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((root (sys-getcwd)) (xs (io-suites)))
+    (if (fx= (check-io-jobs xs (sh/run-parallel 3 (io-jobs xs root tmp t)) t) 0)
+      (check-io-jobs xs (sh/run-parallel 3 (io-jobs xs root tmp nil)) nil)
+      1)))
+
+;; Run the registry test by default, or the whole linked suite with --all.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !try !exec !actors)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal args (list "--call" "main")))
+       (sh/with-temp-dir-in "/tmp" "alien_ml_register" suite))
+      ((equal args (list "--all")) (sh/with-temp-dir-in "/tmp" "alien_ml_io_runner" run-io-suites))
+      (t (print-err "Usage: test_io_register [--all]") 2))))

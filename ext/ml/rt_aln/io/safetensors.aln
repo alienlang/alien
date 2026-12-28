@@ -1,0 +1,1110 @@
+;;; ext/ml/rt_aln/io/safetensors.aln -- Safetensors runtime verbs for the CPU host runtime
+;;;
+;;; File format: u64 LE header length (2 B..64 MiB), strict RFC 8259 JSON header with optional space padding,
+;;; then tensor data. Tensor objects hold exactly dtype, shape (rank <= 8) and data_offsets. Non-empty extents
+;;; must tile the data section exactly: no gap, overlap or unreferenced tail.
+;;;
+;;; Layers, from pure to effectful:
+;;;   1. JSON cursor and schema checks over an immutable header string (`--caps none`).
+;;;   2. Confined path walk that never follows a symlink and only opens regular files.
+;;;   3. Exact pread/pwrite loops. Loads are staged, so a truncated file never touches a live tensor.
+;;;   4. ST_* verbs over an immutable session record per RtState, held in one GC-rooted handle per registry.
+;;;
+;;; Tokens: paths and names are percent-encoded, `#<i>` names a tensor by header order, shapes read `2x3` or `s`.
+;;;   ST_OPEN path, ST_OPEN_INDEX path     -> "fid ntensors data-bytes header-bytes"
+;;;   ST_CLOSE fid                         -> ""
+;;;   ST_LIST fid start limit              -> "total next i:name:DTYPE:shape:nbytes ..."
+;;;   ST_INFO fid name                     -> "i DTYPE rank shape nbytes file-offset"
+;;;   ST_LOAD fid name dtype|raw           -> "handle"
+;;;   ST_LOAD_INTO fid name handle elem-off, ST_LOAD_SLICE_INTO fid name handle r0 nr c0 nc -> ""
+;;;   ST_SAVE_BEGIN path                   -> "wid"
+;;;   ST_SAVE_ADD wid name[:shape] handle, ST_SAVE_ABORT wid -> ""
+;;;   ST_SAVE_COMMIT wid                   -> "file-bytes"
+;;;   ST_STAT                              -> "key=value ..."
+;;;   ST_TEARDOWN                          -> "" (closes every file and writer of the calling RtState)
+
+(module io.safetensors
+  (import cpu.rt_iface :as rt)
+  (import common_util :as cu)
+  (import io.path_guard :as pg)
+  (import json :as json)
+  (import json_scan :as js)
+  (import str :as s)
+  (export register-safetensors-verbs! register-safetensors-context! safetensors-verb-names safetensors-teardown!
+          parse-st-header parse-st-index
+          StTensor make-sttensor sttensor-name sttensor-dtype sttensor-shape sttensor-numel sttensor-nbytes
+          sttensor-begin sttensor-shard)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+  ;; Tagged outcome shared with the verb contract: `(ok . value)` or `(err . RtErr)`.
+  (type Res (pair sym any))
+
+  ;; A verb body before it is closed over the state handle of its registry.
+  (type Verb (fn (int rt/RtState (list str)) Res !ffi))
+
+  ;; Header cap: the runtime's string limit. A 64 MiB header describes roughly half a million tensors.
+  (def- MAX-HEADER () -> i64 67108864)
+  (def- MAX-TENSORS () -> i64 1048576)
+  (def- MAX-NAME () -> i64 4096)
+  (def- MAX-FILES () -> i64 16)
+  (def- MAX-WRITERS () -> i64 4)
+  (def- MAX-SHARDS () -> i64 256)
+  ;; ST_LIST replies stay below one 64 KiB wire frame.
+  (def- MAX-REPLY () -> i64 65536)
+  ;; Staging window for strided slices, and the largest single pread/pwrite request.
+  (def- CHUNK () -> i64 33554432)
+  (def- MAX-FIX () -> i64 1152921504606846975)
+
+  ;; One tensor of an open file. `begin` is relative to the data section of shard number `shard`.
+  (struct StTensor
+    (name str) (dtype str) (shape (list i64)) (numel i64) (nbytes i64) (begin i64) (shard i64))
+
+  ;; An open data file: descriptor, size when opened and absolute offset of its data section.
+  (struct StShard (fd i64) (size i64) (data-off i64))
+
+  ;; One open file id: tensors in header order, a name index, and one shard per data file.
+  (struct StFile
+    (tensors (vec StTensor)) (by-name (map str i64)) (shards (vec StShard)) (data-len i64) (header-len i64))
+
+  ;; A pending save entry. A nil shape means "use the shape of the slot at commit time".
+  (struct StEntry (name str) (shape any) (handle i64))
+
+  ;; A pending save: decoded path, entries newest first and the set of names already taken.
+  (struct StWriter (path str) (entries (list StEntry)) (names (map str bool)))
+
+  ;; Everything one RtState owns, plus its transfer counters.
+  (struct StSession
+    (files (map i64 StFile)) (writers (map i64 StWriter))
+    (tensors-loaded i64) (bytes-loaded i64) (load-ns i64) (bytes-saved i64))
+
+  ;; Root record behind the registry handle. Ids only grow, so a closed id can never name a newer file.
+  (struct StRoot (next-id i64) (sessions (map int StSession)))
+
+  ;; Binds each payload in order and returns the first error unchanged.
+  (defmacro let-ok (bindings &rest body)
+    (if (null bindings)
+      `(progn ,@body)
+      `(let ((r# ,(car (cdr (car bindings)))))
+         (if (eq (car r#) 'err)
+           r#
+           (let ((,(car (car bindings)) (cdr r#)))
+             (let-ok ,(cdr bindings) ,@body))))))
+
+  ;; Runs body with p bound to n zeroed native bytes and releases them afterwards.
+  (defmacro with-buf (spec &rest body)
+    `(let* ((,(car spec) (c-calloc 1 ,(car (cdr spec))))
+            (out# (progn ,@body)))
+       (c-free ,(car spec))
+       out#))
+
+  ;; Shorthand for the most common refusal.
+  (def- bad ((msg str)) -> Res
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; ---- Pure format helpers, independent of the daemon client ----
+
+  ;; Returns the byte width of an exact Safetensors dtype tag, including types without host slots.
+  (def- st-dtype-size ((dt str)) -> i64
+    (cond
+      ((or (equal dt "F64") (equal dt "I64") (equal dt "U64")) 8)
+      ((or (equal dt "F32") (equal dt "I32") (equal dt "U32")) 4)
+      ((or (equal dt "F16") (equal dt "BF16") (equal dt "I16") (equal dt "U16")) 2)
+      ((or (equal dt "U8") (equal dt "I8") (equal dt "BOOL") (equal dt "F8_E4M3") (equal dt "F8_E5M2")) 1)
+      (t 0)))
+
+  ;; Finds the end of a run of plain protocol bytes: [A-Za-z0-9._/-].
+  (def- pct-first-special ((raw str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte raw i)))
+        (if (or (cu/alpha? b) (cu/digit? b) (fx= b 46) (fx= b 95) (fx= b 47) (fx= b 45))
+          (pct-first-special raw (fx+ i 1) n) i))))
+
+  ;; Copies plain runs as slices and escapes other bytes with uppercase hex, joining once.
+  (def- pct-chunks ((raw str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let* ((p (pct-first-special raw i n))
+             (a1 (if (fx> p i) (cons (sub raw i p) acc) acc)))
+        (if (fx>= p n) (bytes-concat (reverse a1))
+          (let ((b (byte raw p)))
+            (pct-chunks raw (fx+ p 1) n
+              (cons (bytes-byte (cu/hex-hi (fxand b 15)))
+                    (cons (bytes-byte (cu/hex-hi (fxshr b 4))) (cons "%" a1)))))))))
+
+  ;; Encodes a name as one protocol token, reusing the original string when it is already plain.
+  (def- st-pct-encode ((raw str)) -> str
+    (let* ((n (len raw)) (first (pct-first-special raw 0 n)))
+      (if (fx= first n) raw (pct-chunks raw first n (if (fx> first 0) (list (sub raw 0 first)) nil)))))
+
+  ;; Formats a shape for LIST and INFO, keeping scalars distinct from zero-length axes.
+  (def- st-shape-spec ((shape (list i64))) -> str
+    (if (null shape) "s" (string-join (cu/join-ints-loop shape nil) "x")))
+
+  ;; ---- JSON cursor over text that json-valid-p has already accepted ----
+
+  ;; A decoded object member name with the span [lo, hi) of its value.
+  (struct Member (key str) (lo i64) (hi i64))
+
+  ;; Skips JSON whitespace from i.
+  (def- ws ((h str) (i i64)) -> i64
+    (bytes-skip-json-ws h i (len h)))
+
+  ;; Position after the closing quote of a string whose body starts at i.
+  (def- quote-end ((h str) (i i64)) -> i64
+    (let ((c (byte h i)))
+      (cond
+        ((fx= c 34) (fx+ i 1))
+        ((fx= c 92) (quote-end h (fx+ i 2)))
+        (t (quote-end h (fx+ i 1))))))
+
+  ;; Position after the container whose nesting depth at i is depth.
+  (def- nest-end ((h str) (i i64) (depth i64)) -> i64
+    (let ((c (byte h i)))
+      (cond
+        ((fx= c 34) (nest-end h (quote-end h (fx+ i 1)) depth))
+        ((or (fx= c 123) (fx= c 91)) (nest-end h (fx+ i 1) (fx+ depth 1)))
+        ((not (or (fx= c 125) (fx= c 93))) (nest-end h (fx+ i 1) depth))
+        ((fx= depth 1) (fx+ i 1))
+        (t (nest-end h (fx+ i 1) (fx- depth 1))))))
+
+  ;; Position after a number or literal: the next separator, closer or whitespace byte.
+  (def- atom-end ((h str) (i i64)) -> i64
+    (if (fx>= i (len h))
+      i
+      (let ((c (byte h i)))
+        (if (or (fx<= c 32) (fx= c 44) (fx= c 93) (fx= c 125)) i (atom-end h (fx+ i 1))))))
+
+  ;; Position after the value that starts at i.
+  (def- value-end ((h str) (i i64)) -> i64
+    (let ((c (byte h i)))
+      (cond
+        ((fx= c 34) (quote-end h (fx+ i 1)))
+        ((or (fx= c 123) (fx= c 91)) (nest-end h (fx+ i 1) 1))
+        (t (atom-end h i)))))
+
+  ;; True when [i, hi) holds a backslash, so the string needs real unescaping.
+  (def- escaped-p ((h str) (i i64) (hi i64)) -> bool
+    (cond ((fx>= i hi) nil) ((fx= (byte h i) 92) t) (t (escaped-p h (fx+ i 1) hi))))
+
+  ;; Decoded text of the string literal at [lo, hi), quotes included in the span.
+  (def- string-at ((h str) (lo i64) (hi i64)) -> str
+    (if (escaped-p h lo hi)
+      (cdr (json/parse-range h lo hi))
+      (sub h (fx+ lo 1) (fx- hi 1))))
+
+  ;; Collects members from the quote at p to the end of its object.
+  (def- members-from ((h str) (p i64) (acc (list Member))) -> (list Member)
+    (let* ((ke (quote-end h (fx+ p 1)))
+           (lo (ws h (fx+ (ws h ke) 1)))
+           (hi (value-end h lo))
+           (q (ws h hi))
+           (acc1 (cons (make-member (string-at h p ke) lo hi) acc)))
+      (if (fx= (byte h q) 44) (members-from h (ws h (fx+ q 1)) acc1) (reverse acc1))))
+
+  ;; Members of the object that starts at lo, in source order and with duplicates kept.
+  (def- object-members ((h str) (lo i64)) -> (list Member)
+    (let ((p (ws h (fx+ lo 1))))
+      (if (fx= (byte h p) 125) nil (members-from h p nil))))
+
+  ;; Unsigned decimal at [i, hi): -1 for any other token, -2 at 2^60 and above.
+  (def- uint-span ((h str) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi)
+      acc
+      (let ((d (fx- (byte h i) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) -1)
+          ((fx> acc (fx/ (fx- (MAX-FIX) d) 10)) -2)
+          (t (uint-span h (fx+ i 1) hi (fx+ (fx* acc 10) d)))))))
+
+  ;; Collects array items from p as unsigned integers; an item that is not one ends the walk with an error.
+  (def- uints-from ((h str) (p i64) (acc (list i64))) -> Res
+    (let* ((hi (value-end h p)) (v (uint-span h p hi 0)) (q (ws h hi)))
+      (cond
+        ((fx= v -1) (bad "expected an unsigned integer"))
+        ((fx= v -2) (bad "integer overflow"))
+        ((fx= (byte h q) 44) (uints-from h (ws h (fx+ q 1)) (cons v acc)))
+        (t (rt/ok-val (reverse (cons v acc)))))))
+
+  ;; Reads the value at lo as an array of unsigned integers.
+  (def- uint-array ((h str) (lo i64) (what str)) -> Res
+    (if (not (fx= (byte h lo) 91))
+      (bad (cat what " must be an array"))
+      (let ((p (ws h (fx+ lo 1))))
+        (if (fx= (byte h p) 93) (rt/ok-val nil) (uints-from h p nil)))))
+
+  ;; First member name that appears twice, or nil.
+  (def- first-dup ((ms (list Member)) (seen (!map str bool))) -> (? str)
+    (cond
+      ((null ms) nil)
+      ((has seen (member-key (car ms))) (member-key (car ms)))
+      (t (first-dup (cdr ms) (put seen (member-key (car ms)) t)))))
+
+  ;; Members of the object at lo, refusing any other value and duplicate names.
+  (def- unique-members ((h str) (lo i64) (what str)) -> Res
+    (if (not (fx= (byte h lo) 123))
+      (bad (cat what " must be an object"))
+      (let* ((ms (object-members h lo))
+             (dup (let (((none (!map str bool)) (make-map))) (first-dup ms none))))
+        (if (null dup)
+          (rt/ok-val ms)
+          (bad (cat "duplicate key in " what ": " (st-pct-encode dup)))))))
+
+  ;; Span start of the named member's value, or -1.
+  (def- find-member ((ms (list Member)) (key str)) -> i64
+    (cond
+      ((null ms) -1)
+      ((equal (member-key (car ms)) key) (member-lo (car ms)))
+      (t (find-member (cdr ms) key))))
+
+  ;; ---- Header and index schemas ----
+
+  ;; Builds a tensor after checking its element count, byte size and extent.
+  (def- checked-tensor ((name str) (dtype str) (shape (list i64)) (offs (list i64)) (data-len i64)) -> Res
+    (let ((es (st-dtype-size dtype)) (numel (rt/shape-numel shape)))
+      (cond
+        ((fx= es 0) (bad (cat "unknown dtype for tensor " (st-pct-encode name))))
+        ((fx> (length shape) 8) (bad "rank exceeds 8"))
+        ((fx< numel 0) (bad "shape product overflows"))
+        ((fx> numel (fx/ (MAX-FIX) es)) (bad "tensor byte size overflows"))
+        ((not (fx= (length offs) 2)) (bad "data_offsets needs exactly two integers"))
+        (t
+         (let ((b (car offs)) (e (car (cdr offs))) (nb (fx* numel es)))
+           (cond
+             ((or (fx> b e) (fx> e data-len))
+              (bad (cat "data_offsets outside the data section for tensor " (st-pct-encode name))))
+             ((not (fx= (fx- e b) nb))
+              (bad (cat "data_offsets span " (str (fx- e b)) " bytes, shape needs " (str nb))))
+             (t (rt/ok-val (make-sttensor name dtype shape numel nb b 0)))))))))
+
+  ;; Reads one tensor object, which holds exactly dtype, shape and data_offsets.
+  (def- parse-tensor ((h str) (m Member) (data-len i64)) -> Res
+    (let ((name (member-key m)))
+      (if (or (fx> (len name) (MAX-NAME)) (fx>= (bytes-find-byte name 0 0) 0))
+        (bad "tensor name is longer than 4096 bytes or holds U+0000")
+        (let-ok (((ms (list Member)) (unique-members h (member-lo m) "tensor entry")))
+          (let ((d (find-member ms "dtype")) (sh (find-member ms "shape")) (o (find-member ms "data_offsets")))
+            (cond
+              ((or (fx< d 0) (fx< sh 0) (fx< o 0) (not (fx= (length ms) 3)))
+               (bad "tensor entry needs exactly dtype, shape and data_offsets"))
+              ((not (fx= (byte h d) 34)) (bad "dtype must be a string"))
+              (t
+               (let-ok ((shape (uint-array h sh "shape")) (offs (uint-array h o "data_offsets")))
+                 (checked-tensor name (string-at h d (value-end h d)) shape offs data-len)))))))))
+
+  ;; True when every member value is a string, as __metadata__ requires.
+  (def- all-strings-p ((h str) (ms (list Member))) -> bool
+    (cond
+      ((null ms) t)
+      ((fx= (byte h (member-lo (car ms))) 34) (all-strings-p h (cdr ms)))
+      (t nil)))
+
+  ;; Checks header members in order, collecting tensors newest first.
+  (def- parse-tensors ((h str) (ms (list Member)) (data-len i64) (acc (list StTensor))) -> Res
+    (cond
+      ((null ms) (rt/ok-val (reverse acc)))
+      ((equal (member-key (car ms)) "__metadata__")
+       (let-ok (((meta (list Member)) (unique-members h (member-lo (car ms)) "__metadata__")))
+         (if (all-strings-p h meta)
+           (parse-tensors h (cdr ms) data-len acc)
+           (bad "__metadata__ values must be strings"))))
+      (t
+       (let-ok ((x (parse-tensor h (car ms) data-len)))
+         (parse-tensors h (cdr ms) data-len (cons x acc))))))
+
+  ;; Maps each non-empty extent's start to its end. A repeated start drops an extent, which the walk notices.
+  (def- extent-map ((ts (list StTensor)) (m (!map i64 i64))) -> (!map i64 i64)
+    (if (null ts)
+      m
+      (let* ((x (car ts)) (b (sttensor-begin x)) (nb (sttensor-nbytes x)))
+        (extent-map (cdr ts) (if (fx= nb 0) m (put m b (fx+ b nb)))))))
+
+  ;; Follows extents from one end to the next start and returns (position . extents visited).
+  (def- extent-walk ((m (map i64 i64)) (pos i64) (steps i64)) -> (pair i64 i64)
+    (if (has m pos) (extent-walk m (get m pos) (fx+ steps 1)) (cons pos steps)))
+
+  ;; Number of tensors that own at least one byte.
+  (def- count-nonempty ((ts (list StTensor)) (n i64)) -> i64
+    (cond
+      ((null ts) n)
+      ((fx= (sttensor-nbytes (car ts)) 0) (count-nonempty (cdr ts) n))
+      (t (count-nonempty (cdr ts) (fx+ n 1)))))
+
+  ;; True when every zero-byte tensor sits on a boundary between extents.
+  (def- empties-aligned-p ((ts (list StTensor)) (m (map i64 i64)) (data-len i64)) -> bool
+    (cond
+      ((null ts) t)
+      ((or (fx> (sttensor-nbytes (car ts)) 0) (fx= (sttensor-begin (car ts)) data-len)
+           (has m (sttensor-begin (car ts))))
+       (empties-aligned-p (cdr ts) m data-len))
+      (t nil)))
+
+  ;; Requires the extents to tile [0, data-len) in linear time: the walk must reach the end and use them all.
+  (def- check-tiling ((ts (list StTensor)) (data-len i64)) -> Res
+    (let* ((m (let (((none (!map i64 i64)) (make-map))) (extent-map ts none)))
+           (w (extent-walk m 0 0)))
+      (cond
+        ((not (fx= (car w) data-len))
+         (bad (cat "data_offsets leave a gap, overlap or unreferenced tail at byte " (str (car w)))))
+        ((not (fx= (cdr w) (count-nonempty ts 0))) (bad "data_offsets overlap"))
+        ((not (empties-aligned-p ts m data-len)) (bad "data_offsets of an empty tensor point inside another tensor"))
+        (t (rt/ok-val ts)))))
+
+  ;; Validates a header against its data section size and returns its tensors in header order.
+  (def parse-st-header ((h str) (data-len i64)) -> Res
+    (cond
+      ((or (fx= (len h) 0) (not (fx= (byte h 0) 123))) (bad "header must start with '{'"))
+      ((not (js/json-valid-p h)) (bad "header is not one strict RFC 8259 JSON object"))
+      (t
+       (let-ok (((ms (list Member)) (unique-members h 0 "header")))
+         (if (fx> (length ms) (MAX-TENSORS))
+           (bad "too many tensors")
+           (let-ok (((ts (list StTensor)) (parse-tensors h ms data-len nil)))
+             (check-tiling ts data-len)))))))
+
+  ;; True when the shard name is a plain file name that stays in the index's directory.
+  (def- shard-name-ok ((n str)) -> bool
+    (and (fx> (len n) 0) (fx<= (len n) 255) (not (equal n ".")) (not (equal n ".."))
+         (fx< (bytes-find-byte n 0 47) 0) (fx< (bytes-find-byte n 0 92) 0) (fx< (bytes-find-byte n 0 0) 0)))
+
+  ;; Numbers shard names by first use; returns (shard-names . ((tensor-name . shard) ...)).
+  (def- parse-weight-map ((h str) (ms (list Member)) (ids (map str i64)) (names (list str))
+                          (acc (list (pair str i64)))) -> Res
+    (if (null ms)
+      (rt/ok-val (cons (reverse names) (reverse acc)))
+      (let* ((m (car ms)) (lo (member-lo m)) (is-str (fx= (byte h lo) 34))
+             (sn (if is-str (string-at h lo (value-end h lo)) "")))
+        (cond
+          ((not (shard-name-ok sn)) (bad "unsafe or invalid shard filename in weight_map"))
+          ((has ids sn) (parse-weight-map h (cdr ms) ids names (cons (cons (member-key m) (get ids sn)) acc)))
+          ((fx>= (len ids) (MAX-SHARDS)) (bad "too many shards in weight_map"))
+          (t
+           (let ((k (len ids)))
+             (parse-weight-map h (cdr ms) (put ids sn k) (cons sn names) (cons (cons (member-key m) k) acc))))))))
+
+  ;; Validates a model.safetensors.index.json document: an optional metadata value and a non-empty weight_map.
+  (def parse-st-index ((h str)) -> Res
+    (if (not (js/json-valid-p h))
+      (bad "index is not strict RFC 8259 JSON")
+      (let-ok (((ms (list Member)) (unique-members h (ws h 0) "index JSON")))
+        (let ((wm (find-member ms "weight_map")) (meta (find-member ms "metadata")))
+          (cond
+            ((fx< wm 0) (bad "index JSON must contain a weight_map"))
+            ((not (fx= (length ms) (if (fx< meta 0) 1 2))) (bad "unknown top-level key in index JSON"))
+            (t
+             (let-ok (((ws-ms (list Member)) (unique-members h wm "weight_map")))
+               (cond
+                 ((null ws-ms) (bad "weight_map is empty"))
+                 ((fx> (length ws-ms) (MAX-TENSORS)) (bad "too many tensors in weight_map"))
+                 (t (parse-weight-map h ws-ms (map) nil nil))))))))))
+
+  ;; ---- Protocol tokens ----
+
+  ;; Decodes %XX escapes, or returns nil for a malformed escape or an encoded NUL.
+  (def- pct-decode-from ((x str) (i i64) (acc (list str))) -> (? str)
+    (let ((p (bytes-find-byte x i 37)) (n (len x)))
+      (cond
+        ((fx< p 0) (bytes-concat (reverse (cons (sub x i n) acc))))
+        ((fx>= (fx+ p 2) n) nil)
+        (t
+         (let ((hi (cu/hex-val (byte x (fx+ p 1)))) (lo (cu/hex-val (byte x (fx+ p 2)))))
+           (if (or (fx< hi 0) (fx< lo 0) (fx= (fx+ hi lo) 0))
+             nil
+             (pct-decode-from x (fx+ p 3) (cons (bytes-byte (fx+ (fxshl hi 4) lo)) (cons (sub x i p) acc)))))))))
+
+  ;; Decodes a path or name token; nil when it is malformed, empty or holds a NUL byte.
+  (def- decode-token ((x str)) -> (? str)
+    (let ((d (if (fx>= (bytes-find-byte x 0 0) 0) nil (pct-decode-from x 0 nil))))
+      (cond ((null d) nil) ((fx= (len d) 0) nil) (t d))))
+
+  ;; Strict argument count check, so a malformed request never runs half-parsed.
+  (def- want-args ((args (list str)) (n i64) (verb str)) -> Res
+    (if (fx= (length args) n)
+      (rt/ok-val 0)
+      (rt/err-val "ERR_PARSE" (cat verb ": expected " (str n) " arguments"))))
+
+  ;; ---- Descriptors ----
+
+  ;; Last libc error. EINTR (4) is the only value the loops below act on.
+  (def- errno () -> i64 !ffi (ffi-read-i32 (c-errno-loc) 0))
+
+  ;; Reads exactly n bytes at file offset off, retrying EINTR. False at end of file or on error.
+  (def- pread-exact! ((fd i64) (dst i64) (off i64) (n i64)) -> bool !ffi
+    (if (fx<= n 0)
+      t
+      (let ((r (c-pread fd dst (cu/imin n 1073741824) off)))
+        (cond
+          ((fx> r 0) (pread-exact! fd (fx+ dst r) (fx+ off r) (fx- n r)))
+          ((and (fx< r 0) (fx= (errno) 4)) (pread-exact! fd dst off n))
+          (t nil)))))
+
+  ;; Writes exactly n bytes at file offset off, retrying EINTR.
+  (def- pwrite-exact! ((fd i64) (src i64) (off i64) (n i64)) -> bool !ffi
+    (if (fx<= n 0)
+      t
+      (let ((r (c-pwrite fd src (cu/imin n 1073741824) off)))
+        (cond
+          ((fx> r 0) (pwrite-exact! fd (fx+ src r) (fx+ off r) (fx- n r)))
+          ((and (fx< r 0) (fx= (errno) 4)) (pwrite-exact! fd src off n))
+          (t nil)))))
+
+  ;; Reads n bytes at off as an immutable string, or nil when the file is shorter or memory runs out.
+  (def- pread-str ((fd i64) (off i64) (n i64)) -> (? str) !ffi
+    (let ((p (c-malloc (cu/imax n 1))))
+      (if (= p 0)
+        nil
+        (let ((x (if (pread-exact! fd p off n) (ffi-read-str p n) nil)))
+          (c-free p)
+          x))))
+
+  ;; Monotonic clock in nanoseconds for the load statistics.
+  (def- now-ns () -> i64 !ffi
+    (with-buf (p 16)
+      (c-clock-gettime 1 p)
+      (fx+ (fx* (ffi-read-i64-fx p 0) 1000000000) (ffi-read-i64-fx p 8))))
+
+  ;; Require statx type, mode and size on the confined fd. Close it if the size is missing or out of range.
+  (def- open-regular! ((path str) (min i64) (max i64)) -> Res !ffi
+    (let-ok ((fd (pg/path-guard-open-read path)))
+      (let ((size (pg/path-guard-fd-size fd)))
+        (if (or (fx< size min) (fx> size max))
+          (progn (c-close fd) (bad "file size is outside the accepted range"))
+          (rt/ok-val (cons fd size))))))
+
+  ;; ---- Opening files ----
+
+  ;; Reads and validates the header of an open file: (header-length . tensors).
+  (def- read-header ((fd i64) (size i64)) -> Res !ffi
+    (let* ((p8 (pread-str fd 0 8)) (avail (fx- size 8)) (avail-hi (fxshr avail 32))
+           (hlen (if (null p8) 0 (bytes-u32-at p8 0)))
+           (hi (if (null p8) 0 (bytes-u32-at p8 4))))
+      (cond
+        ((null p8) (bad "file truncated while reading the header length"))
+        ((or (and (fx= hi 0) (fx< hlen 2)) (fx> hi avail-hi)
+             (and (fx= hi avail-hi) (fx> hlen (fxand avail 4294967295))))
+         (bad (cat "header length invalid for a " (str size) "-byte file")))
+        ((or (not (fx= hi 0)) (fx> hlen (MAX-HEADER))) (bad "header exceeds the 64 MiB limit"))
+        (t
+         (let ((h (pread-str fd 8 hlen)))
+           (if (null h)
+             (rt/err-val "ERR_IO" "file truncated while reading the header")
+             (let-ok ((ts (parse-st-header h (fx- size (fx+ 8 hlen)))))
+               (rt/ok-val (cons hlen ts)))))))))
+
+  ;; Copies a list into a flat vector for O(1) lookup by header index.
+  (def- fill-tensors ((v (!vec StTensor)) (i i64) (ts (list StTensor))) -> (!vec StTensor)
+    (if (null ts) v (fill-tensors (put v i (car ts)) (fx+ i 1) (cdr ts))))
+
+  (def- fill-shards ((v (!vec StShard)) (i i64) (xs (list StShard))) -> (!vec StShard)
+    (if (null xs) v (fill-shards (put v i (car xs)) (fx+ i 1) (cdr xs))))
+
+  ;; Maps each tensor name to its header index.
+  (def- index-names ((ts (list StTensor)) (i i64) (m (!map str i64))) -> (!map str i64)
+    (if (null ts) m (index-names (cdr ts) (fx+ i 1) (put m (sttensor-name (car ts)) i))))
+
+  ;; Assembles an open file record from validated parts.
+  (def- build-file ((ts (list StTensor)) (shards (list StShard)) (data-len i64) (header-len i64)) -> StFile
+    (make-stfile (fill-tensors (vec-make (length ts) (make-sttensor "" "U8" nil 0 0 0 0)) 0 ts)
+                 (let (((none (!map str i64)) (make-map))) (index-names ts 0 none))
+                 (fill-shards (vec-make (length shards) (make-stshard -1 0 0)) 0 shards)
+                 data-len header-len))
+
+  ;; Opens and validates one .safetensors file.
+  (def- open-single! ((path str)) -> Res !ffi
+    (let-ok (((fs (pair i64 i64)) (open-regular! path 10 (MAX-FIX))))
+      (let ((r (read-header (car fs) (cdr fs))))
+        (if (eq (car r) 'err)
+          (progn (c-close (car fs)) r)
+          (let* ((hlen (car (cdr r))) (off (fx+ 8 hlen)))
+            (rt/ok-val (build-file (cdr (cdr r)) (list (make-stshard (car fs) (cdr fs) off))
+                                   (fx- (cdr fs) off) hlen)))))))
+
+  ;; Closes the first n shards of a file record.
+  (def- close-shards! ((v (vec StShard)) (i i64)) -> i64 !ffi
+    (if (fx>= i (len v)) 0 (progn (c-close (stshard-fd (at v i))) (close-shards! v (fx+ i 1)))))
+
+  (def- close-file! ((f StFile)) -> i64 !ffi (close-shards! (stfile-shards f) 0))
+
+  (def- close-files! ((fs (list StFile))) -> i64 !ffi
+    (if (null fs) 0 (progn (close-file! (car fs)) (close-files! (cdr fs)))))
+
+  ;; Opens every shard next to the index. On failure the ones already open are closed.
+  (def- open-shards! ((dir str) (names (list str)) (acc (list StFile))) -> Res !ffi
+    (if (null names)
+      (rt/ok-val (reverse acc))
+      (let ((r (open-single! (cat dir (car names)))))
+        (if (eq (car r) 'err)
+          (progn (close-files! acc) r)
+          (open-shards! dir (cdr names) (cons (cdr r) acc))))))
+
+  ;; Finds every weight_map entry in its shard, keeping the order of the index.
+  (def- bind-entries ((es (list (pair str i64))) (files (vec StFile)) (acc (list StTensor))) -> Res
+    (if (null es)
+      (rt/ok-val (reverse acc))
+      (let* ((name (car (car es))) (k (cdr (car es))) (f (at files k)) (idx (stfile-by-name f)))
+        (if (not (has idx name))
+          (bad (cat "tensor " (st-pct-encode name) " not found in its shard"))
+          (let ((x (at (stfile-tensors f) (get idx name))))
+            (bind-entries (cdr es) files
+              (cons (make-sttensor name (sttensor-dtype x) (sttensor-shape x) (sttensor-numel x)
+                                   (sttensor-nbytes x) (sttensor-begin x) k)
+                    acc)))))))
+
+  (def- fill-files ((v (!vec StFile)) (i i64) (xs (list StFile))) -> (!vec StFile)
+    (if (null xs) v (fill-files (put v i (car xs)) (fx+ i 1) (cdr xs))))
+
+  ;; Merges single-shard records into one file whose tensors follow the index.
+  (def- merge-shards ((ts (list StTensor)) (fs (list StFile)) (shards (list StShard)) (d i64) (h i64)) -> StFile
+    (if (null fs)
+      (build-file ts (reverse shards) d h)
+      (merge-shards ts (cdr fs) (cons (at (stfile-shards (car fs)) 0) shards)
+                    (fx+ d (stfile-data-len (car fs))) (fx+ h (stfile-header-len (car fs))))))
+
+  ;; Opens a sharded checkpoint from its index file.
+  (def- open-index! ((path str)) -> Res !ffi
+    (let-ok (((fs (pair i64 i64)) (open-regular! path 2 (MAX-HEADER))))
+      (let ((txt (pread-str (car fs) 0 (cdr fs))))
+        (c-close (car fs))
+        (if (null txt)
+          (rt/err-val "ERR_IO" "short read on the index file")
+          (let-ok ((ix (parse-st-index txt))
+                   ((files (list StFile))
+                    (open-shards! (sub path 0 (fx+ (s/last-index-of path "/") 1)) (car ix) nil)))
+            (let ((r (bind-entries (cdr ix) (fill-files (vec-make (length files) (car files)) 0 files) nil)))
+              (if (eq (car r) 'err)
+                (progn (close-files! files) r)
+                (rt/ok-val (merge-shards (cdr r) files nil 0 0)))))))))
+
+  ;; ---- Session state ----
+
+  (def- empty-session () -> StSession (make-stsession (map) (map) 0 0 0 0))
+
+  ;; Root record of a registry. The handle is only visible on the thread that registered the verbs.
+  (def- root-get ((ctx int)) -> Res !ffi
+    (let ((r (ffi-handle-get ctx)))
+      (if (null r)
+        (rt/err-val "ERR_INTERNAL" "safetensors verbs must run on the thread that registered them")
+        (rt/ok-val r))))
+
+  ;; Session of the calling RtState. An unknown state starts empty.
+  (def- session-get ((ctx int) (st rt/RtState)) -> Res !ffi
+    (let-ok (((root StRoot) (root-get ctx)))
+      (let ((k (rt/rtstate-raw st)))
+        (rt/ok-val (if (has (stroot-sessions root) k) (get (stroot-sessions root) k) (empty-session))))))
+
+  ;; Commits a session and moves the id counter past id.
+  (def- session-put! ((ctx int) (st rt/RtState) (ss StSession) (id i64)) -> Res !ffi
+    (let-ok (((root StRoot) (root-get ctx)))
+      (ffi-handle-set ctx (make-stroot (cu/imax (stroot-next-id root) (fx+ id 1))
+                                       (put (stroot-sessions root) (rt/rtstate-raw st) ss)))
+      (rt/ok-val "")))
+
+  ;; Next unused id for a file or writer.
+  (def- fresh-id ((ctx int)) -> i64 !ffi
+    (let ((r (root-get ctx))) (if (eq (car r) 'err) 0 (stroot-next-id (cdr r)))))
+
+  (def- with-files ((ss StSession) (fs (map i64 StFile))) -> StSession
+    (make-stsession fs (stsession-writers ss) (stsession-tensors-loaded ss) (stsession-bytes-loaded ss)
+                    (stsession-load-ns ss) (stsession-bytes-saved ss)))
+
+  (def- with-writers ((ss StSession) (ws (map i64 StWriter)) (saved i64)) -> StSession
+    (make-stsession (stsession-files ss) ws (stsession-tensors-loaded ss) (stsession-bytes-loaded ss)
+                    (stsession-load-ns ss) (fx+ (stsession-bytes-saved ss) saved)))
+
+  ;; Counts one finished load.
+  (def- note-load! ((ctx int) (st rt/RtState) (ss StSession) (bytes i64) (t0 i64)) -> Res !ffi
+    (session-put! ctx st
+      (make-stsession (stsession-files ss) (stsession-writers ss) (fx+ (stsession-tensors-loaded ss) 1)
+                      (fx+ (stsession-bytes-loaded ss) bytes) (fx+ (stsession-load-ns ss) (fx- (now-ns) t0))
+                      (stsession-bytes-saved ss))
+      0))
+
+  ;; Resolves the file id in args[0].
+  (def- file-arg ((ss StSession) (args (list str))) -> Res
+    (let ((r (rt/arg-u64 args 0 "file id")))
+      (if (and (eq (car r) 'ok) (has (stsession-files ss) (cdr r)))
+        (rt/ok-val (get (stsession-files ss) (cdr r)))
+        (bad "stale or unknown safetensors file id"))))
+
+  ;; Resolves the writer id in args[0] to (id . writer).
+  (def- writer-arg ((ss StSession) (args (list str))) -> Res
+    (let ((r (rt/arg-u64 args 0 "writer id")))
+      (if (and (eq (car r) 'ok) (has (stsession-writers ss) (cdr r)))
+        (rt/ok-val (cons (cdr r) (get (stsession-writers ss) (cdr r))))
+        (bad "stale or unknown writer id"))))
+
+  ;; Header index of a name token. A literal '#' selects by position; an encoded one is part of the name.
+  (def- tensor-arg ((f StFile) (tok str)) -> Res
+    (let* ((n (len tok)) (by-pos (and (fx> n 1) (fx= (byte tok 0) 35)))
+           (name (if by-pos nil (decode-token tok)))
+           (i (cond
+                (by-pos (uint-span tok 1 n 0))
+                ((null name) (if (and (fx= n 0) (has (stfile-by-name f) "")) (get (stfile-by-name f) "") -1))
+                ((has (stfile-by-name f) name) (get (stfile-by-name f) name))
+                (t -1))))
+      (if (or (fx< i 0) (fx>= i (len (stfile-tensors f))))
+        (rt/err-val "ERR_NOT_FOUND" "tensor not found")
+        (rt/ok-val i))))
+
+  ;; Runtime dtype that stores a file dtype unchanged, or -1. F8_E4M3 is carried as raw bytes.
+  (def- raw-dtype ((dtype str)) -> i64
+    (if (equal dtype "F8_E4M3") (rt/DT-U8) (rt/dtype-from-str dtype)))
+
+  ;; ---- Loading ----
+
+  ;; False once the file is shorter than when it was opened. Checked after each read, so a file that shrinks
+  ;; meanwhile is caught even when the requested bytes were still there.
+  (def- intact-p ((sh StShard)) -> bool !ffi
+    (fx>= (pg/path-guard-fd-size (stshard-fd sh)) (stshard-size sh)))
+
+  (def- read-err () -> Res (rt/err-val "ERR_IO" "safetensors file was truncated or unreadable during load"))
+
+  ;; Fills a private buffer of n bytes with fill, then copies it to dst. A failed fill leaves dst untouched.
+  (def- staged! ((dst i64) (n i64) (fill (fn (i64) bool !ffi))) -> Res !ffi
+    (let ((tmp (c-malloc (cu/imax n 1))))
+      (if (= tmp 0)
+        (rt/err-val "ERR_OOM" "staging buffer allocation failed")
+        (let ((ok (fill tmp)))
+          (if ok (rt/rt-memcpy dst tmp n) 0)
+          (c-free tmp)
+          (if ok (rt/ok-val n) (read-err))))))
+
+  ;; Copies cb bytes of each of n source rows into consecutive destination rows.
+  (def- pack-rows! ((dst i64) (src i64) (stride i64) (cb i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (rt/rt-memcpy dst src cb) (pack-rows! (fx+ dst cb) (fx+ src stride) stride cb (fx- n 1)))))
+
+  ;; Reads n rows of cb bytes, stride bytes apart, up to `per` rows for each pread through a window.
+  (def- read-rows! ((fd i64) (dst i64) (off i64) (stride i64) (cb i64) (n i64) (win i64) (per i64)) -> bool !ffi
+    (if (fx<= n 0)
+      t
+      (let ((k (cu/imin n per)))
+        (if (pread-exact! fd win off (fx+ (fx* (fx- k 1) stride) cb))
+          (progn
+            (pack-rows! dst win stride cb k)
+            (read-rows! fd (fx+ dst (fx* k cb)) (fx+ off (fx* k stride)) stride cb (fx- n k) win per))
+          nil))))
+
+  ;; Reads n rows of cb bytes, one pread each. Best when most of every row is skipped.
+  (def- read-sparse-rows! ((fd i64) (dst i64) (off i64) (stride i64) (cb i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx<= n 0) t)
+      ((pread-exact! fd dst off cb) (read-sparse-rows! fd (fx+ dst cb) (fx+ off stride) stride cb (fx- n 1)))
+      (t nil)))
+
+  ;; Picks one contiguous read, one read per row, or windowed reads that skip the unused columns in memory.
+  (def- read-slice! ((fd i64) (dst i64) (off i64) (stride i64) (cb i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx= stride cb) (pread-exact! fd dst off (fx* n cb)))
+      ((or (fx> stride (CHUNK)) (and (fx>= stride 65536) (fx> (fx/ stride cb) 8)))
+       (read-sparse-rows! fd dst off stride cb n))
+      (t
+       (let* ((per (cu/imin n (fx/ (CHUNK) stride))) (win (c-malloc (fx* per stride))))
+         (if (= win 0)
+           (read-sparse-rows! fd dst off stride cb n)
+           (let ((ok (read-rows! fd dst off stride cb n win per)))
+             (c-free win)
+             ok))))))
+
+  ;; Data file that holds a tensor.
+  (def- shard-of ((f StFile) (x StTensor)) -> StShard (at (stfile-shards f) (sttensor-shard x)))
+
+  ;; Absolute file offset of a tensor in its shard.
+  (def- file-off ((sh StShard) (x StTensor)) -> i64 (fx+ (stshard-data-off sh) (sttensor-begin x)))
+
+  ;; Host slot named by args[i]. Device slots belong to the CUDA runtime.
+  (def- host-slot ((st rt/RtState) (args (list str)) (i i64)) -> Res !ffi
+    (let ((r (rt/arg-tensor st args i "handle")))
+      (cond
+        ((eq (car r) 'err) (rt/err-val "ERR_STALE_HANDLE" "invalid tensor handle"))
+        ((rt/tensorslot-is-cuda (cdr r)) (rt/err-val "ERR_UNSUPPORTED" "device tensors need the CUDA runtime"))
+        (t r))))
+
+  ;; Accepts a load into runtime dtype want only when the file bytes already have that representation.
+  (def- check-dtype ((x StTensor) (want i64)) -> Res
+    (let ((have (raw-dtype (sttensor-dtype x))))
+      (cond
+        ((fx< have 0) (rt/err-val "ERR_DTYPE" (cat (sttensor-dtype x) " tensors have no runtime dtype")))
+        ((fx= have want) (rt/ok-val want))
+        ((and (float-dtype-p have) (float-dtype-p want))
+         (rt/err-val "ERR_UNSUPPORTED" "dtype conversion requires a CUDA session"))
+        (t (rt/err-val "ERR_DTYPE" "dtype mismatch for load")))))
+
+  ;; The dtypes that the CUDA loader can convert between.
+  (def- float-dtype-p ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+
+  ;; ---- Saving ----
+
+  ;; Safetensors name of a runtime dtype, in the order of the DT-* codes.
+  (def- file-dtype ((dt i64)) -> str
+    (at (vec "F32" "F64" "I32" "U32" "I64" "U64" "BOOL" "F16" "BF16" "U8") dt))
+
+  ;; Parses `2x3` or `s` into dims.
+  (def- parse-spec ((x str)) -> Res
+    (cond
+      ((equal x "s") (rt/ok-val nil))
+      ((fx= (len x) 0) (bad "empty shape"))
+      (t (spec-dims (s/split-char x "x") nil))))
+
+  (def- spec-dims ((xs (list str)) (acc (list i64))) -> Res
+    (if (null xs)
+      (if (fx> (length acc) 8) (bad "rank exceeds 8") (rt/ok-val (reverse acc)))
+      (let ((v (if (fx= (len (car xs)) 0) -1 (uint-span (car xs) 0 (len (car xs)) 0))))
+        (if (fx< v 0) (bad "invalid shape dimension") (spec-dims (cdr xs) (cons v acc))))))
+
+  ;; One resolved save entry.
+  (struct StOut (name str) (dtype str) (shape (list i64)) (ptr i64) (nbytes i64))
+
+  ;; Resolves entries (newest first) against live slots, returning them in the order they were added.
+  (def- resolve-entries ((st rt/RtState) (es (list StEntry)) (acc (list StOut))) -> Res !ffi
+    (if (null es)
+      (rt/ok-val acc)
+      (let* ((e (car es)) (r (rt/rt-tensor-get st (stentry-handle e))))
+        (if (eq (car r) 'err)
+          (rt/err-val "ERR_STALE_HANDLE" (cat "tensor " (st-pct-encode (stentry-name e)) " references a freed slot"))
+          (let* (((slot rt/TensorSlot) (cdr r))
+                 ((shape (list i64))
+                  (if (eq (stentry-shape e) 'slot) (rt/tensorslot-shape slot) (stentry-shape e)))
+                 (want (rt/shape-numel shape)))
+            (cond
+              ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_UNSUPPORTED" "device tensors need the CUDA runtime"))
+              ((not (fx= want (rt/tensorslot-numel slot)))
+               (bad (cat "shape of tensor " (st-pct-encode (stentry-name e)) " has " (str want)
+                         " elements, slot has " (str (rt/tensorslot-numel slot)))))
+              (t
+               (resolve-entries st (cdr es)
+                 (cons (make-stout (stentry-name e) (file-dtype (rt/tensorslot-dtype slot)) shape
+                                   (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot))
+                       acc)))))))))
+
+  ;; Appends dims as a JSON array body.
+  (def- push-dims! ((out !strbuf) (xs (list i64)) (first bool)) -> !strbuf
+    (if (null xs)
+      out
+      (let (((o1 !strbuf) (if first out (strbuf-push-byte! out 44))))
+        (push-dims! (strbuf-push-i64! o1 (car xs)) (cdr xs) nil))))
+
+  ;; Appends header members, laying tensors out back to back from off.
+  (def- push-members! ((out !strbuf) (es (list StOut)) (off i64)) -> !strbuf
+    (if (or (null es) (fx> (strbuf-len out) (MAX-HEADER)))
+      out
+      (let* ((e (car es)) (end (fx+ off (stout-nbytes e)))
+             ((o1 !strbuf) (json/strbuf-push-json-str! (strbuf-push-byte! out 44) (stout-name e)))
+             ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 ":{\"dtype\":\"") (stout-dtype e)))
+             ((o3 !strbuf) (push-dims! (strbuf-push-str! o2 "\",\"shape\":[") (stout-shape e) t))
+             ((o4 !strbuf) (strbuf-push-i64! (strbuf-push-str! o3 "],\"data_offsets\":[") off))
+             ((o5 !strbuf) (strbuf-push-i64! (strbuf-push-byte! o4 44) end)))
+        (push-members! (strbuf-push-str! o5 "]}") (cdr es) end))))
+
+  ;; Header text padded with spaces so that the data section starts on an 8-byte boundary.
+  (def- header-text ((es (list StOut))) -> str
+    (let* (((b0 !strbuf) (strbuf-push-str! (strbuf-new 1024) "{\"__metadata__\":{\"format\":\"pt\"}"))
+           ((b1 !strbuf) (strbuf-push-byte! (push-members! b0 es 0) 125))
+           (pad (fxand (fx- 0 (strbuf-len b1)) 7)))
+      (strbuf-to-str (strbuf-push-str! b1 (sub "       " 0 pad)))))
+
+  ;; Streams payloads after the header and returns the final file size, or -1.
+  (def- write-payloads! ((fd i64) (es (list StOut)) (off i64)) -> i64 !ffi
+    (cond
+      ((null es) off)
+      ((pwrite-exact! fd (stout-ptr (car es)) off (stout-nbytes (car es)))
+       (write-payloads! fd (cdr es) (fx+ off (stout-nbytes (car es)))))
+      (t -1)))
+
+  ;; Writes the length-prefixed header and payloads. Returns the file size, or -1.
+  (def- write-image! ((fd i64) (h str) (es (list StOut))) -> i64 !ffi
+    (let* ((n (fx+ 8 (len h))) (p (c-malloc n)))
+      (if (= p 0)
+        -1
+        (progn
+          (ffi-write-i64 p 0 (len h))
+          (ffi-write-bytes (ffi-ptr-add p 8) (len h) h)
+          (let ((ok (pwrite-exact! fd p 0 n)))
+            (c-free p)
+            (if ok (write-payloads! fd es n) -1))))))
+
+  ;; Save resolved entries through the common atomic writer and return the file size.
+  (def- save-file! ((path str) (es (list StOut))) -> Res !ffi
+    (let ((h (header-text es)))
+      (if (fx> (len h) (MAX-HEADER))
+        (bad "header exceeds the 64 MiB limit")
+        (let-ok ((tmp (pg/path-guard-open-write-tmp path)))
+          (let ((n (write-image! (pg/pathtemp-fd tmp) h es)))
+            (pg/path-guard-finish-write! tmp
+              (if (fx< n 0) (rt/err-val "ERR_IO" "cannot write safetensors output") (rt/ok-val n))))))))
+
+  ;; ---- Verbs ----
+
+  ;; Shared body of ST_OPEN and ST_OPEN_INDEX.
+  (def- open-verb! ((ctx int) (st rt/RtState) (args (list str)) (is-index bool)) -> Res !ffi
+    (let-ok ((_n (want-args args 1 (if is-index "ST_OPEN_INDEX" "ST_OPEN")))
+             ((ss StSession) (session-get ctx st)))
+      (let ((path (decode-token (car args))))
+        (cond
+          ((null path) (bad "bad path token"))
+          ((fx>= (len (stsession-files ss)) (MAX-FILES)) (rt/err-val "ERR_OOM" "too many open files (max 16)"))
+          (t
+           (let-ok (((f StFile) (if is-index (open-index! path) (open-single! path))))
+             (let ((id (fresh-id ctx)))
+               (session-put! ctx st (with-files ss (put (stsession-files ss) id f)) id)
+               (rt/ok-val (string-join (list (str id) (str (len (stfile-tensors f))) (str (stfile-data-len f))
+                                             (str (stfile-header-len f))) " ")))))))))
+
+  (def- st-open! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args nil))
+
+  (def- st-open-index! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi (open-verb! ctx st args t))
+
+  ;; Closes a file id. Tensors loaded from it stay valid.
+  (def- st-close! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 1 "ST_CLOSE"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             (id (rt/arg-u64 args 0 "file id")))
+      (close-file! f)
+      (session-put! ctx st (with-files ss (del (stsession-files ss) id)) 0)))
+
+  ;; Formats entries from i while they fit the reply budget; returns (next . reversed entries).
+  (def- list-page ((v (vec StTensor)) (i i64) (end i64) (room i64) (acc (list str))) -> (pair i64 (list str))
+    (if (fx>= i end)
+      (cons i acc)
+      (let* ((x (at v i))
+             (e (string-join (list (str i) (st-pct-encode (sttensor-name x)) (sttensor-dtype x)
+                                   (st-shape-spec (sttensor-shape x)) (str (sttensor-nbytes x))) ":"))
+             (left (fx- room (fx+ (len e) 1))))
+        (if (fx< left 0) (cons i acc) (list-page v (fx+ i 1) end left (cons e acc))))))
+
+  ;; Lists up to `limit` tensors from `start`. `next` tells the caller where to resume.
+  (def- st-list! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 3 "ST_LIST"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             ((start i64) (rt/arg-u64 args 1 "start"))
+             ((limit i64) (rt/arg-u64 args 2 "limit")))
+      (let* ((v (stfile-tensors f)) (n (len v)) (i0 (cu/imin start n))
+             (pg (list-page v i0 (fx+ i0 (cu/imin limit (fx- n i0))) (fx- (MAX-REPLY) 64) nil)))
+        (rt/ok-val (string-join (cons (str n) (cons (str (cu/imax start (car pg))) (reverse (cdr pg)))) " ")))))
+
+  ;; Describes one tensor.
+  (def- st-info! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 2 "ST_INFO"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             ((i i64) (tensor-arg f (car (cdr args)))))
+      (let* ((x (at (stfile-tensors f) i)) (sh (shard-of f x)))
+        (rt/ok-val (string-join (list (str i) (sttensor-dtype x) (str (length (sttensor-shape x)))
+                                      (st-shape-spec (sttensor-shape x)) (str (sttensor-nbytes x))
+                                      (str (file-off sh x))) " ")))))
+
+  ;; Loads a tensor into a new slot with the file's shape. The slot is freed again if the read fails.
+  (def- st-load! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 3 "ST_LOAD"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             ((i i64) (tensor-arg f (car (cdr args)))))
+      (let* ((x (at (stfile-tensors f) i)) (sh (shard-of f x)) (tok (car (cdr (cdr args)))) (t0 (now-ns))
+             (want (if (equal tok "raw") (raw-dtype (sttensor-dtype x)) (rt/dtype-from-str tok))))
+        (if (and (fx< want 0) (not (equal tok "raw")))
+          (rt/err-val "ERR_PARSE" "bad dtype")
+          (let-ok (((dt i64) (check-dtype x want))
+                   ((slot rt/TensorSlot) (rt/rt-tensor-alloc! st dt (sttensor-shape x) nil)))
+            (if (and (pread-exact! (stshard-fd sh) (rt/tensorslot-host-ptr slot) (file-off sh x) (sttensor-nbytes x))
+                     (intact-p sh))
+              (progn
+                (note-load! ctx st ss (sttensor-nbytes x) t0)
+                (rt/ok-val (str (rt/tensorslot-handle slot))))
+              (progn
+                (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+                (read-err))))))))
+
+  ;; Loads a tensor into a live slot of the same dtype, starting at an element offset.
+  (def- st-load-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 4 "ST_LOAD_INTO"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             ((i i64) (tensor-arg f (car (cdr args))))
+             ((slot rt/TensorSlot) (host-slot st args 2))
+             ((off i64) (rt/arg-u64 args 3 "element offset")))
+      (let* ((x (at (stfile-tensors f) i)) (sh (shard-of f x)) (t0 (now-ns)) (n (sttensor-nbytes x))
+             (cap (rt/tensorslot-numel slot)))
+        (let-ok (((dt i64) (check-dtype x (rt/tensorslot-dtype slot))))
+          (if (or (fx> off cap) (fx> (sttensor-numel x) (fx- cap off)))
+            (bad "tensor does not fit slot at offset")
+            (let-ok ((_m (staged! (fx+ (rt/tensorslot-host-ptr slot) (fx* off (rt/dtype-size dt))) n
+                                  (lambda ((tmp i64))
+                                    (and (pread-exact! (stshard-fd sh) tmp (file-off sh x) n) (intact-p sh))))))
+              (note-load! ctx st ss n t0)))))))
+
+  ;; Loads rows [r0, r0+nr) and columns [c0, c0+nc) of a matrix, packed, into the start of a same-dtype slot.
+  (def- st-load-slice-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 7 "ST_LOAD_SLICE_INTO"))
+             ((r0 i64) (rt/arg-u64 args 3 "r0")) ((nr i64) (rt/arg-u64 args 4 "nr"))
+             ((c0 i64) (rt/arg-u64 args 5 "c0")) ((nc i64) (rt/arg-u64 args 6 "nc"))
+             ((ss StSession) (session-get ctx st))
+             ((f StFile) (file-arg ss args))
+             ((slot rt/TensorSlot) (host-slot st args 2))
+             ((i i64) (tensor-arg f (car (cdr args)))))
+      (let* ((x (at (stfile-tensors f) i)) (sh (shard-of f x)) (dims (sttensor-shape x)) (is-mat (fx= (length dims) 2)) (t0 (now-ns))
+             (rows (if is-mat (car dims) 0)) (cols (if is-mat (car (cdr dims)) 0)))
+        (let-ok (((dt i64) (check-dtype x (rt/tensorslot-dtype slot))))
+          (if (or (fx= nr 0) (fx= nc 0) (fx> r0 rows) (fx> nr (fx- rows r0)) (fx> c0 cols) (fx> nc (fx- cols c0))
+                  (fx> nr (fx/ (rt/tensorslot-numel slot) nc)))
+            (bad "invalid slice geometry or destination too small")
+            (let* ((es (rt/dtype-size dt)) (stride (fx* cols es)) (cb (fx* nc es)) (n (fx* nr cb)))
+              (let-ok ((_m (staged! (rt/tensorslot-host-ptr slot) n
+                                    (lambda ((tmp i64))
+                                      (and (read-slice! (stshard-fd sh) tmp
+                                                        (fx+ (file-off sh x) (fx+ (fx* r0 stride) (fx* c0 es)))
+                                                        stride cb nr)
+                                           (intact-p sh))))))
+                (note-load! ctx st ss n t0))))))))
+
+  ;; Starts a writer. The path is checked now and again at commit.
+  (def- st-save-begin! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 1 "ST_SAVE_BEGIN")) ((ss StSession) (session-get ctx st)))
+      (let ((path (decode-token (car args))) (ws (stsession-writers ss)))
+        (cond
+          ((null path) (bad "bad path token"))
+          ((fx>= (len ws) (MAX-WRITERS)) (rt/err-val "ERR_OOM" "too many open writers (max 4)"))
+          (t
+           (let-ok ((_checked (pg/path-guard-check-write path)))
+             (let ((id (fresh-id ctx)))
+               (session-put! ctx st (with-writers ss (put ws id (make-stwriter path nil (map))) 0) id)
+               (rt/ok-val (str id)))))))))
+
+  ;; Splits `name[:shape]`. Without a shape the entry takes the slot's own.
+  (def- save-spec ((tok str) (handle i64)) -> Res
+    (let* ((c (bytes-find-byte tok 0 58))
+           (name (decode-token (if (fx< c 0) tok (sub tok 0 c)))))
+      (if (or (null name) (fx> (len name) (MAX-NAME)) (not (js/valid-utf8-p name)) (equal name "__metadata__"))
+        (bad "ST_SAVE_ADD: bad name[:shape] spec")
+        (let-ok ((shape (if (fx< c 0) (rt/ok-val 'slot) (parse-spec (sub tok (fx+ c 1) (len tok))))))
+          (rt/ok-val (make-stentry name shape handle))))))
+
+  ;; Adds a live slot to a writer. Its bytes are read at commit time.
+  (def- st-save-add! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 3 "ST_SAVE_ADD"))
+             ((ss StSession) (session-get ctx st))
+             ((iw (pair i64 StWriter)) (writer-arg ss args))
+             ((slot rt/TensorSlot) (host-slot st args 2))
+             ((e StEntry) (save-spec (car (cdr args)) (rt/tensorslot-handle slot))))
+      (let* ((w (cdr iw)) (names (stwriter-names w)) (name (stentry-name e)))
+        (cond
+          ((has names name) (bad "ST_SAVE_ADD: duplicate tensor name"))
+          ((fx>= (len names) (MAX-TENSORS)) (rt/err-val "ERR_OOM" "writer holds too many tensors"))
+          (t
+           (session-put! ctx st
+             (with-writers ss (put (stsession-writers ss) (car iw)
+                                   (make-stwriter (stwriter-path w) (cons e (stwriter-entries w)) (put names name t)))
+                           0)
+             0))))))
+
+  ;; Writes the file atomically. The writer is gone afterwards, whether or not the save worked.
+  (def- st-save-commit! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 1 "ST_SAVE_COMMIT"))
+             ((ss StSession) (session-get ctx st))
+             ((iw (pair i64 StWriter)) (writer-arg ss args)))
+      (let* ((w (cdr iw)) (es (resolve-entries st (stwriter-entries w) nil))
+             (r (if (eq (car es) 'err) es (save-file! (stwriter-path w) (cdr es))))
+             (n (if (eq (car r) 'err) 0 (cdr r))))
+        (session-put! ctx st (with-writers ss (del (stsession-writers ss) (car iw)) n) 0)
+        (if (eq (car r) 'err) r (rt/ok-val (str n))))))
+
+  ;; Drops a writer. Nothing has reached the file system yet.
+  (def- st-save-abort! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 1 "ST_SAVE_ABORT"))
+             ((ss StSession) (session-get ctx st))
+             ((iw (pair i64 StWriter)) (writer-arg ss args)))
+      (session-put! ctx st (with-writers ss (del (stsession-writers ss) (car iw)) 0) 0)))
+
+  ;; Formats thousandths as a decimal with three fraction digits.
+  (def- milli-str ((v i64)) -> str
+    (cat (str (fx/ v 1000)) "." (s/pad-left (str (fxmod v 1000)) 3 "0")))
+
+  ;; Reports open handles and transfer totals.
+  (def- st-stat! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 0 "ST_STAT")) ((ss StSession) (session-get ctx st)))
+      (let* ((ns (stsession-load-ns ss)) (b (stsession-bytes-loaded ss))
+             (mgbps (if (fx= ns 0) 0 (f64->int (f64/ (f64* (f64 b) 1000.0) (f64 ns))))))
+        (rt/ok-val
+          (string-join
+            (list (cat "open_files=" (str (len (stsession-files ss))))
+                  (cat "open_writers=" (str (len (stsession-writers ss))))
+                  (cat "tensors_loaded=" (str (stsession-tensors-loaded ss)))
+                  (cat "bytes_loaded=" (str b))
+                  (cat "load_ms=" (milli-str (fx/ ns 1000)))
+                  (cat "load_gbps=" (milli-str mgbps))
+                  (cat "bytes_saved=" (str (stsession-bytes-saved ss)))
+                  "pinned_bytes=0")
+            " ")))))
+
+  (def- close-ids! ((fs (map i64 StFile)) (ids (list i64))) -> i64 !ffi
+    (if (null ids) 0 (progn (close-file! (get fs (car ids))) (close-ids! fs (cdr ids)))))
+
+  ;; Closes everything the calling RtState still holds, so a later state at the same address starts clean.
+  (def- st-teardown! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
+    (let-ok ((_n (want-args args 0 "ST_TEARDOWN")) ((ss StSession) (session-get ctx st)) ((root StRoot) (root-get ctx)))
+      (close-ids! (stsession-files ss) (map-keys (stsession-files ss)))
+      (ffi-handle-set ctx (make-stroot (stroot-next-id root) (del (stroot-sessions root) (rt/rtstate-raw st))))
+      (rt/ok-val "")))
+
+  ;; Registers each (name . verb) as a contract handler closed over the registry's state handle.
+  (def- bind-verbs! ((reg rt/VerbRegistry) (ctx int) (vs (list (pair str Verb)))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null vs)
+      reg
+      (let ((f (cdr (car vs))))
+        (bind-verbs! (rt/verb-register! reg (car (car vs)) (lambda ((st rt/RtState) (args (list str))) (f ctx st args)))
+                     ctx (cdr vs)))))
+
+  ;; Single source for registration and resource-free collision checks.
+  (def- verb-specs () -> (list (pair str Verb)) (!ffi !dyn)
+    (list (cons "ST_OPEN" st-open!)
+            (cons "ST_OPEN_INDEX" st-open-index!)
+            (cons "ST_CLOSE" st-close!)
+            (cons "ST_LIST" st-list!)
+            (cons "ST_INFO" st-info!)
+            (cons "ST_LOAD" st-load!)
+            (cons "ST_LOAD_INTO" st-load-into!)
+            (cons "ST_LOAD_SLICE_INTO" st-load-slice-into!)
+            (cons "ST_SAVE_BEGIN" st-save-begin!)
+            (cons "ST_SAVE_ADD" st-save-add!)
+            (cons "ST_SAVE_COMMIT" st-save-commit!)
+            (cons "ST_SAVE_ABORT" st-save-abort!)
+            (cons "ST_STAT" st-stat!)
+            (cons "ST_TEARDOWN" st-teardown!)))
+
+  ;; Enumerate verb names without allocating a native handle.
+  (def- spec-names ((vs (list (pair str Verb))) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc) (spec-names (cdr vs) (cons (car (car vs)) acc))))
+
+  ;; Expose the name inventory for the unified registrar's collision preflight.
+  (def safetensors-verb-names () -> (list str) (!ffi !dyn)
+    (spec-names (verb-specs) nil))
+
+  ;; Check collisions before taking the persistent, thread-local registry handle.
+  (def- check-names ((names (list str)) (reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (if (null names) reg (check-names (cdr names) (rt/verb-register! reg (car names) nil))))
+
+  ;; Registers the verbs and returns (context . registry); safetensors-teardown! takes the context.
+  ;; State lives on the calling thread, which must also dispatch the verbs.
+  (def register-safetensors-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn)
+    (check-names (safetensors-verb-names) reg)
+    (let ((ctx (ffi-handle-new (make-stroot 1 (map)))))
+      (if (fx= ctx 0) (error "safetensors registry handle table full")
+        (cons ctx (bind-verbs! reg ctx (verb-specs))))))
+
+  ;; Registers the verbs for callers that tear down through ST_TEARDOWN alone.
+  (def register-safetensors-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (cdr (register-safetensors-context! reg)))
+
+  ;; Releases the files and writers of st. Call it before rt-state-destroy!.
+  ;; It bypasses verb dispatch, which refuses every verb of a poisoned session.
+  (def safetensors-teardown! ((ctx int) (st rt/RtState)) -> Res !ffi
+    (st-teardown! ctx st nil)))

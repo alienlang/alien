@@ -1,0 +1,233 @@
+;;; Native integration test for all 14 CPU IO registrations and their executors.
+(import cpu.rt_iface :as rt)
+(import io.bulk_io :as bulk)
+(import io.path_guard :as pg)
+(import io.checkpoint :as ck)
+(import io.tokenizer_io :as tok)
+(import sh :as sh)
+
+;; Fail the native executable rather than relying on main's return as an exit code.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 0 (error (cat "IO test failed: " label))))
+
+;; Unwrap a result while preserving the actual error in the failure message.
+(def- value ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Assert precise error classes, rather than merely expecting any failure.
+(def- expect-err ((code str) (r (pair sym any))) -> i64
+  (check (cat "expected " code ", got " (str r))
+         (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; The frozen registry plans IO; the owning executor explicitly applies the plan.
+(def- plan ((r rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> bulk/IoCommand (!ffi !dyn)
+  (value verb (rt/verb-dispatch r st verb args)))
+
+;; Route each test through the public registry and bulk executor.
+(def- bcall ((r rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro)
+  (bulk/run-bulk-io! st (plan r st verb args)))
+
+;; Route each test through the public registry and checkpoint executor.
+(def- ccall ((r rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro !io !try)
+  (ck/run-checkpoint! st (plan r st verb args)))
+
+;; Use the same explicit tokenizer context threading as a serialized CPU session.
+(def- tcall ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo (pair sym any)) (!ffi !dyn !fs !fs-ro !try)
+  (tok/run-tokenizer-io! ctx st (plan r st verb args)))
+
+;; Read back the tiny fixtures and compare exact bytes, including NUL.
+(def- slot-bytes ((s rt/TensorSlot)) -> str !ffi
+  (ffi-read-str (rt/tensorslot-host-ptr s) (rt/tensorslot-nbytes s)))
+
+;; Fetch a live tensor by ID, failing loudly if it was not installed.
+(def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (value "get tensor" (rt/rt-tensor-get st h)))
+
+;; Check whole and partial copies, direct file transfers with offsets, and invalid spans.
+(def- test-bulk ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((path (cat dir "/bulk.bin")) (bad-path (cat path (bytes-byte 0)))
+         (a (value "allocate source" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 5) (cat "ab" (bytes-byte 0) "cd"))))
+         (b (value "allocate destination" (rt/rt-tensor-alloc! st (rt/DT-U8) (list 5) nil)))
+         (ha (str (rt/tensorslot-handle a))) (hb (str (rt/tensorslot-handle b))))
+    (write-file path "0123456789")
+    (check "bulk write whole slot at offset" (= (value "write" (bcall r st "BULK_FILE_WRITE" (list ha path "3"))) 5))
+    (check "bulk write preserves adjacent ranges" (equal (read-file path) (cat "012" (slot-bytes a) "89")))
+    (check "bulk read whole slot" (= (value "read" (bcall r st "BULK_FILE_READ" (list hb path "3"))) 5))
+    (check "bulk exact round-trip" (equal (slot-bytes a) (slot-bytes b)))
+    (check "bulk partial read" (= (value "partial read" (bcall r st "BULK_FILE_READ" (list hb path "8" "1" "2"))) 2))
+    (check "bulk read preserves adjacent bytes" (equal (slot-bytes b) "a89cd"))
+    (check "bulk copy whole slot" (= (value "copy" (bcall r st "BULK_COPY_SLOTS" (list hb ha))) 5))
+    (check "bulk copy exact" (equal (slot-bytes a) "a89cd"))
+    (value "overlapping copy" (bcall r st "BULK_COPY_SLOTS" (list ha ha "0" "1" "4")))
+    (check "copy uses overlap-safe byte semantics" (equal (slot-bytes a) "aa89c"))
+    (expect-err "ERR_IO" (bcall r st "BULK_FILE_READ" (list hb path "8")))
+    (check "preflight short file does not mutate slot" (equal (slot-bytes b) "a89cd"))
+    (expect-err "ERR_IO" (bcall r st "BULK_FILE_READ" (list hb dir "0")))
+    (expect-err "ERR_INVALID_ARG" (bcall r st "BULK_FILE_WRITE" (list hb "/dev/null" "0")))
+    (expect-err "ERR_INVALID_ARG" (bcall r st "BULK_FILE_READ" (list hb bad-path "0")))
+    (expect-err "ERR_INVALID_ARG" (bcall r st "BULK_FILE_WRITE" (list ha path "1152921504606846975")))
+    (expect-err "ERR_INVALID_ARG" (bcall r st "BULK_FILE_WRITE" (list ha path "-1")))
+    (expect-err "ERR_INVALID_ARG" (bcall r st "BULK_COPY_SLOTS" (list ha hb "1" "4" "2")))
+    (expect-err "ERR_NOT_FOUND" (bcall r st "BULK_COPY_SLOTS" (list ha "99999")))
+    (let ((stats (value "stage stats" (bcall r st "BULK_STAGE_STATS" nil))))
+      (check "direct path has no staging buffers" (and (equal (get stats "mode") "direct-host") (= (get stats "staging_bytes") 0))))))
+
+;; A write past 64 GiB must fail before staging: no sparse file, no leftover, and the original stays intact.
+(def- test-bulk-cap ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((path (cat dir "/capped.dat")) (absent (cat dir "/absent.dat"))
+         (a (value "allocate one byte" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 1) "z")))
+         (h (str (rt/tensorslot-handle a))) (files (length (sys-readdir dir))))
+    (write-file path "keep")
+    (expect-err "ERR_TOO_LARGE" (bcall r st "BULK_FILE_WRITE" (list h absent "1099511627776")))
+    (expect-err "ERR_TOO_LARGE" (bcall r st "BULK_FILE_WRITE" (list h path "1099511627776")))
+    (expect-err "ERR_TOO_LARGE" (bcall r st "BULK_FILE_WRITE" (list h path "68719476736")))
+    (check "zero bytes may end exactly at the cap"
+           (= (value "empty write" (bcall r st "BULK_FILE_WRITE" (list h path "68719476736" "0" "0"))) 0))
+    (check "refused writes left the original intact" (equal (read-file path) "keep"))
+    (check "refused writes created no file" (= (length (sys-readdir dir)) (+ files 1)))))
+
+;; Cross the native transfer chunk boundary with a sparse source and uneven tail.
+(def- test-bulk-chunks ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((path (cat dir "/chunks.bin")) (n 1048585)
+         (a (value "allocate multichunk source" (rt/rt-tensor-alloc! st (rt/DT-U8) (list n) nil)))
+         (b (value "allocate multichunk destination" (rt/rt-tensor-alloc! st (rt/DT-U8) (list n) nil)))
+         (ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b)))
+    (ffi-write-u8 ap 1048575 77)
+    (ffi-write-u8 ap 1048576 88)
+    (ffi-write-u8 ap 1048584 99)
+    (check "write more than one chunk"
+           (= (value "chunk write" (bcall r st "BULK_FILE_WRITE" (list (str (rt/tensorslot-handle a)) path "1"))) n))
+    (check "read more than one chunk"
+           (= (value "chunk read" (bcall r st "BULK_FILE_READ" (list (str (rt/tensorslot-handle b)) path "1"))) n))
+    (check "advance exact offsets at the chunk boundary"
+           (and (= (ffi-read-u8 bp 1048575) 77) (= (ffi-read-u8 bp 1048576) 88) (= (ffi-read-u8 bp 1048584) 99)))))
+
+;; Save and inspect a checkpoint before replacing it, preserving an already-open reader.
+(def- checkpoint-round-trip ((r rt/VerbRegistry) (st rt/RtState) (dir str) (path str)) -> (list i64)
+  (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((a (value "checkpoint source" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 3 3) "123456789")))
+         (empty (value "empty source" (rt/rt-tensor-alloc! st (rt/DT-I32) (list 0) nil)))
+         (b (value "optimizer source" (rt/rt-tensor-alloc! st (rt/DT-I64) (list 9000) nil)))
+         (handles (list (str (rt/tensorslot-handle a)) (str (rt/tensorslot-handle empty)) (str (rt/tensorslot-handle b))))
+         (meta (cat "adamw" (bytes-byte 0) "lr=0.0001;state=2")))
+    (ffi-write-i64 (rt/tensorslot-host-ptr b) 71992 314159)
+    (check "initial save" (= (value "save" (ccall r st "CKPT_SAVE" (append (list path "41" "3" meta) handles))) 3))
+    (let ((prior (value "open saved checkpoint" (pg/path-guard-open-read path))))
+      (check "open saved checkpoint" (>= prior 0))
+      (unwind-protect
+        (progn
+          (expect-err "ERR_NOT_FOUND" (ccall r st "CKPT_SAVE" (list path "1" "0" "" "99999")))
+          (check "failed save preserves existing file" (= (get (value "manifest" (ccall r st "CKPT_MANIFEST" (list path))) "step") 41))
+          (value "replace checkpoint" (ccall r st "CKPT_SAVE" (append (list path "42" "4" meta) handles)))
+          (check "open prior inode survives atomic replacement" (= (bytes-u64-at (fd-pread prior 8 16) 0) 41)))
+        (fd-close prior)))
+    (expect-err "ERR_IO" (ccall r st "CKPT_SAVE" (list dir "0" "0" "")))
+    (check "sibling temporary files were cleaned"
+           (let ((fd (fd-open dir 512 0)))
+             (unwind-protect (= (length (fd-readdir fd)) 3) (fd-close fd))))
+    (let* ((manifest (value "manifest" (ccall r st "CKPT_MANIFEST" (list path)))) (ds (get manifest "tensors")))
+      (check "resume metadata exact" (and (= (get manifest "version") 1) (= (get manifest "step") 42)
+                                           (= (get manifest "epoch") 4) (equal (get manifest "optimizer") meta)))
+      (check "known IEEE CRC and shape" (and (= (get (car ds) "crc32") 3421780262) (equal (get (car ds) "shape") (list 3 3))))
+      (check "verify checksum including multichunk tensor" (value "verify" (ccall r st "CKPT_VERIFY" (list path))))
+      (let* ((loaded (value "load" (ccall r st "CKPT_LOAD" (list path))))
+             (hs (get loaded "handles")) (restored (slot st (nth 2 hs))))
+        (check "restore generates new handles and preserves data"
+               (and (not (= (car hs) (rt/tensorslot-handle a))) (equal (slot-bytes (slot st (car hs))) "123456789")
+                    (= (rt/tensorslot-numel (slot st (nth 1 hs))) 0) (= (rt/tensorslot-dtype restored) (rt/DT-I64))
+                    (= (ffi-read-i64 (rt/tensorslot-host-ptr restored) 71992) 314159)))
+        (list (get (nth 2 ds) "offset") (nth 2 hs))))))
+
+;; Corrupt the last tensor after earlier allocations, then test rollback and truncation.
+(def- test-checkpoint ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((path (cat dir "/checkpoint")) (layout (checkpoint-round-trip r st dir path))
+         (fd (fd-open path 2 0)) (off (car layout)) (last-handle (nth 1 layout)))
+    (check "open checkpoint for fault injection" (>= fd 0))
+    (unwind-protect
+      (progn
+        (check "mutate optimizer bytes" (= (fd-pwrite fd "!" off) 1))
+        (expect-err "ERR_CHECKSUM" (ccall r st "CKPT_VERIFY" (list path)))
+        (expect-err "ERR_CHECKSUM" (ccall r st "CKPT_LOAD" (list path)))
+        (expect-err "ERR_NOT_FOUND" (rt/rt-tensor-get st (+ last-handle 1)))
+        (expect-err "ERR_NOT_FOUND" (rt/rt-tensor-get st (+ last-handle 2)))
+        (expect-err "ERR_NOT_FOUND" (rt/rt-tensor-get st (+ last-handle 3)))
+        (check "mutate manifest bytes" (= (fd-pwrite fd "!" 40) 1))
+        (expect-err "ERR_CHECKSUM" (ccall r st "CKPT_MANIFEST" (list path)))
+        (check "restore manifest bytes" (= (fd-pwrite fd "a" 40) 1))
+        (check "truncate tensor payload" (= (fd-ftruncate fd (- (fd-size fd) 1)) 0))
+        (expect-err "ERR_CKPT_FORMAT" (ccall r st "CKPT_VERIFY" (list path)))
+        (expect-err "ERR_CKPT_FORMAT" (ccall r st "CKPT_LOAD" (list path)))
+        (expect-err "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+        0)
+      (fd-close fd))))
+
+;; GPT-2 fixture distinguishes merge rank from ID, with overlapping and stale candidates.
+(def- test-bpe ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> tok/TokenizerIo (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/vocab.json")) (mp (cat dir "/merges.txt")))
+    (write-file vp "{\"a\":9,\"b\":7,\"ab\":22,\"aba\":3,\"\\u0120\":10}")
+    (write-file mp "#version: 0.2\r\na b\r\nab a\n")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (value "load BPE" (cdr loaded))))
+           (enc (value "encode i32" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "ababa ")))))
+           (h (get enc "handle")) (buf (rt/tensorslot-host-ptr (slot st h))))
+      (check "vocab count" (= (value "vocab size" (cdr (tcall ctx r st "TOK_VOCAB_SIZE" (list id)))) 5))
+      (check "BPE expected i32 token IDs" (and (= (get enc "count") 3) (= (ffi-read-i32 buf 0) 22)
+                                                (= (ffi-read-i32 buf 4) 3) (= (ffi-read-i32 buf 8) 10)))
+      (check "BPE decode round-trip" (equal (value "decode i32" (cdr (tcall ctx r st "TOK_DECODE" (list id (str h))))) "ababa "))
+      (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "?"))))
+      (expect-err "ERR_DTYPE" (cdr (tcall ctx r st "TOK_ENCODE" (list id "f32" "ab"))))
+      (write-file mp "a z\n")
+      (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
+      (let ((closed (tcall ctx r st "TOK_CLOSE" (list id))))
+        (value "close BPE" (cdr closed))
+        (expect-err "ERR_NOT_FOUND" (cdr (tcall (car closed) r st "TOK_VOCAB_SIZE" (list id))))
+        (car closed)))))
+
+;; The ranked fixture has sparse IDs, binary tokens and competing adjacent pairs.
+(def- test-ranked ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((path (cat dir "/vocab.tiktoken")))
+    (write-file path "YQ== 9\nYg== 7\nYw== 5\nYWI= 10\nYmM= 4\nAA== 13\n/w== 44\n")
+    (let* ((loaded (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list path)))
+           (next (car loaded)) (id (str (value "load ranked" (cdr loaded))))
+           (dst (value "i64 destination" (rt/rt-tensor-alloc! st (rt/DT-I64) (list 5) nil)))
+           (h (str (rt/tensorslot-handle dst))) (buf (rt/tensorslot-host-ptr dst))
+           (text (cat "abc" (bytes-byte 0) (bytes-byte 255))))
+      (check "closed tokenizer ID is not reused" (equal id "2"))
+      (check "sparse ranked vocab count" (= (value "ranked size" (cdr (tcall next r st "TOK_VOCAB_SIZE" (list id)))) 7))
+      (ffi-write-i64 buf 32 999)
+      (check "ranked encode into existing i64 slot"
+             (= (get (value "ranked encode" (cdr (tcall next r st "TOK_ENCODE" (list id "i64" text h)))) "count") 4))
+      (check "ranked expected i64 IDs and untouched tail"
+             (equal (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 8) (ffi-read-i64 buf 16)
+                          (ffi-read-i64 buf 24) (ffi-read-i64 buf 32)) (list 9 4 13 44 999)))
+      (check "ranked binary decode round-trip" (equal (value "ranked decode" (cdr (tcall next r st "TOK_DECODE" (list id h "4")))) text))
+      (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall next r st "TOK_DECODE" (list id h))))
+      (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_DECODE" (list id h "6"))))
+      (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_ENCODE" (list id "i32" text h))))
+      (write-file path "YQ== 9\nYg== 9\n")
+      (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall next r st "TOK_LOAD_TIKTOKEN" (list path))))
+      (write-file path "@A== 9\n")
+      (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall next r st "TOK_LOAD_TIKTOKEN" (list path))))
+      (value "close ranked" (cdr (tcall next r st "TOK_CLOSE" (list id))))
+      0)))
+
+;; One registry and one runtime for the complete isolated integration test.
+(def- suite ((dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((r (tok/register-tokenizer-io-verbs! (ck/register-checkpoint-verbs! (bulk/register-bulk-io-verbs! (rt/verb-registry-new)))))
+         (st (rt/rt-state-new 1)))
+    (unwind-protect
+      (progn
+        (check "register all 14 IO verbs" (= (length (rt/verb-names r)) 14))
+        (test-bulk r st dir)
+        (test-bulk-chunks r st dir)
+        (test-checkpoint r st dir)
+        (test-bulk-cap r st dir)
+        (test-ranked (test-bpe r st dir) r st dir))
+      (rt/rt-state-destroy! st))))
+
+;; Run with the linked executable, or invoke main explicitly by name.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_ckpt_tok" suite)
+  (print "[PASS] test_io_ckpt_tok: bulk I/O, checkpoints and tokenizers")
+  0)

@@ -1,0 +1,205 @@
+;;; CPU bulk IO. Byte offsets are decimal, nonnegative and zero-based.
+;;; BULK_FILE_READ / BULK_FILE_WRITE: handle path file-offset [slot-offset nbytes]
+;;; BULK_COPY_SLOTS: src dst [src-offset dst-offset nbytes]
+;;; Without a byte count, transfer the entire slot (equal sizes for a copy).
+;;; A concurrent truncate or IO failure can leave a partial direct read into the slot.
+;;; A write atomically publishes a new inode, preserving untouched ranges in that file.
+(module io.bulk_io
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (export register-bulk-io-verbs! run-bulk-io!
+          IoCommand make-iocommand iocommand-verb iocommand-args
+          register-io-command io-max-offset
+          read-small-file pread-native-exact! pwrite-native-exact!)
+
+  ;; Registry handlers are pure: the frozen dynamic dispatcher cannot call
+  ;; escaping effectful handlers. The caller sends the command to its IO executor.
+  (struct IoCommand (verb str) (args (list str)))
+
+  ;; Bind a name to a pure planner without granting the registry FS or native effects.
+  (def register-io-command ((reg rt/VerbRegistry) (verb str)) -> rt/VerbRegistry
+    (rt/verb-register! reg verb (lambda (_st args) (rt/ok-val (make-iocommand verb args)))))
+
+  ;; Use libc only as the Linux raw-pointer IO boundary; fd-open handles the path policy.
+  (extern-c bulk-pread "pread" ((fd i32) (ptr c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c bulk-pwrite "pwrite" ((fd i32) (ptr c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c bulk-errno "__errno_location" () -> c-ptr)
+  (extern-c bulk-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+  ;; File offsets are bounded by the range of the frozen argument parser.
+  (def io-max-offset () -> i64 1152921504606846975)
+
+  ;; Bulk files may not grow past 64 GiB, so an offset cannot create a huge sparse file.
+  (def- max-file-bytes () -> i64 68719476736)
+
+  ;; Check a half-open span without overflowing either endpoint.
+  (def- span? ((capacity i64) (off i64) (n i64)) -> bool
+    (and (fx>= off 0) (fx>= n 0) (fx<= off capacity) (fx<= n (fx- capacity off))))
+
+  ;; Retry EINTR and short positive transfers in fixed-size calls, without staging.
+  (def- native-exact-loop! ((write? bool) (fd i64) (ptr i64) (off i64) (n i64)) -> bool !ffi
+    (if (fx= n 0)
+      t
+      (let* ((chunk (if (fx< n 1048576) n 1048576))
+             (rc (if write? (bulk-pwrite fd ptr chunk off) (bulk-pread fd ptr chunk off))))
+        (cond
+          ((and (fx= rc -1) (fx= (ffi-read-i32 (bulk-errno) 0) 4))
+           (native-exact-loop! write? fd ptr off n))
+          ((or (fx<= rc 0) (fx> rc chunk)) nil)
+          (t (native-exact-loop! write? fd (fx+ ptr rc) (fx+ off rc) (fx- n rc)))))))
+
+  ;; Guard both offset additions and the narrowing at the descriptor ABI boundary.
+  (def- native-span? ((fd i64) (ptr i64) (off i64) (n i64)) -> bool
+    (and (fx>= fd 0) (fx<= fd 2147483647) (or (fx> ptr 0) (and (fx= ptr 0) (fx= n 0)))
+         (span? (io-max-offset) ptr n) (span? (io-max-offset) off n)))
+
+  ;; The caller owns a writable native span of n bytes and an open read fd.
+  (def pread-native-exact! ((fd i64) (ptr i64) (off i64) (n i64)) -> bool !ffi
+    (and (native-span? fd ptr off n) (native-exact-loop! nil fd ptr off n)))
+
+  ;; The caller owns a readable native span of n bytes and an open write fd.
+  (def pwrite-native-exact! ((fd i64) (ptr i64) (off i64) (n i64)) -> bool !ffi
+    (and (native-span? fd ptr off n) (native-exact-loop! t fd ptr off n)))
+
+  ;; Close a bounded immutable file snapshot even if fd-pread raises.
+  (def read-small-file ((path str) (cap i64)) -> (pair sym any) (!ffi !fs-ro !try)
+    (let ((opened (pg/path-guard-open-read path)))
+      (if (eq (car opened) 'err) opened
+        (let ((fd (cdr opened)))
+          (unwind-protect
+            (let ((sz (pg/path-guard-fd-size fd)))
+              (if (or (fx< sz 0) (fx> sz cap))
+                (rt/err-val "ERR_IO" "invalid input file size")
+                (let* ((attempt (xa-try (lambda () (fd-pread fd sz 0))))
+                       (data (at attempt 1)))
+                  (if (and (eq (at attempt 0) 'ok) (fx= (len data) sz))
+                    (rt/ok-val data)
+                    (rt/err-val "ERR_IO" "short read or input error")))))
+            (pg/path-guard-close-fd! fd))))))
+
+  ;; Require a CPU slot that can safely be passed to native IO.
+  (def- host-slot ((st rt/RtState) (args (list str)) (idx i64)) -> (pair sym any) !ffi
+    (let ((r (rt/arg-tensor st args idx "tensor handle")))
+      (if (eq (car r) 'err)
+        r
+        (let ((slot (cdr r)))
+          (if (or (rt/tensorslot-is-cuda slot) (and (fx= (rt/tensorslot-host-ptr slot) 0) (fx> (rt/tensorslot-nbytes slot) 0)))
+            (rt/err-val "ERR_NO_HOST" "bulk IO requires a host tensor")
+            r)))))
+
+  ;; Preserve an untouched range in fixed-size chunks without copying any slot bytes.
+  (def- copy-file-range! ((src i64) (dst i64) (buf i64) (off i64) (end i64)) -> bool !ffi
+    (if (fx>= off end) t
+      (let* ((left (fx- end off)) (n (if (fx< left 65536) left 65536)))
+        (and (pread-native-exact! src buf off n) (pwrite-native-exact! dst buf off n)
+             (copy-file-range! src dst buf (fx+ off n) end)))))
+
+  ;; Clone only the prefix and suffix that the incoming range will not replace.
+  (def- preserve-ranges! ((src i64) (dst i64) (off i64) (end i64)) -> bool !ffi
+    (let ((size (pg/path-guard-fd-size src)))
+      (cond
+        ((or (fx< size 0) (fx> size (max-file-bytes))) nil)
+        ((and (fx= off 0) (fx>= end size)) t)
+        (t (let ((buf (ffi-alloc-buf 65536)))
+             (if (= buf 0) nil
+               (let ((ok (and (copy-file-range! src dst buf 0 (if (fx< off size) off size))
+                              (copy-file-range! src dst buf end size))))
+                 (ffi-free-buf buf 65536)
+                 ok)))))))
+
+  ;; Never write the existing inode: other names may still point at it.
+  (def- write-range! ((tmp pg/PathTemp) (ptr i64) (off i64) (n i64)) -> (pair sym any) !ffi
+    (let ((original (pg/path-guard-open-original tmp)) (fd (pg/pathtemp-fd tmp)))
+      (if (eq (car original) 'err) original
+        (let* ((src (cdr original))
+               (kept (or (fx< src 0) (preserve-ranges! src fd off (fx+ off n)))))
+          (if (fx>= src 0) (pg/path-guard-close-fd! src) 0)
+          (if (and kept (pwrite-native-exact! fd ptr off n)) (rt/ok-val n)
+            (rt/err-val "ERR_IO" "bulk file transfer failed"))))))
+
+  ;; Check both spans before opening anything, then perform a guarded read or staged write.
+  (def- file-transfer! ((write? bool) (slot rt/TensorSlot) (path str) (foff i64) (soff i64) (n i64))
+    -> (pair sym any) !ffi
+    (cond
+      ((not (and (span? (rt/tensorslot-nbytes slot) soff n) (span? (io-max-offset) foff n)))
+       (rt/err-val "ERR_INVALID_ARG" "bulk file or slot range exceeds bounds"))
+      ((and write? (not (span? (max-file-bytes) foff n)))
+       (rt/err-val "ERR_TOO_LARGE" "bulk write would extend the file past 64 GiB"))
+      (t
+       (let* ((ptr (fx+ (rt/tensorslot-host-ptr slot) soff))
+              (opened (if write? (pg/path-guard-open-write-tmp path) (pg/path-guard-open-read path))))
+         (cond
+           ((eq (car opened) 'err) opened)
+           (write? (let ((tmp (cdr opened))) (pg/path-guard-finish-write! tmp (write-range! tmp ptr foff n))))
+           (t (let* ((fd (cdr opened))
+                     (ok (and (span? (pg/path-guard-fd-size fd) foff n) (pread-native-exact! fd ptr foff n)))
+                     (closed (pg/path-guard-close-fd! fd)))
+                (if (and ok (fx= closed 0)) (rt/ok-val n) (rt/err-val "ERR_IO" "bulk file transfer failed")))))))))
+
+  ;; Parse the whole-slot and ranged forms before opening any files.
+  (def- file-verb! ((st rt/RtState) (args (list str)) (write? bool)) -> (pair sym any) (!ffi !fs !fs-ro)
+    (let ((argc (length args)))
+      (if (not (or (fx= argc 3) (fx= argc 5)))
+        (rt/err-val "ERR_INVALID_ARG" "expected handle path file-offset [slot-offset nbytes]")
+        (let* ((slot (host-slot st args 0))
+               (foff (rt/arg-u64 args 2 "file offset"))
+               (soff (if (fx= argc 5) (rt/arg-u64 args 3 "slot offset") (rt/ok-val 0)))
+               (n (if (fx= argc 5) (rt/arg-u64 args 4 "byte count") (rt/ok-val 0))))
+          (cond
+            ((eq (car slot) 'err) slot)
+            ((eq (car foff) 'err) foff)
+            ((eq (car soff) 'err) soff)
+            ((eq (car n) 'err) n)
+            (t (file-transfer! write? (cdr slot) (nth 1 args) (cdr foff) (cdr soff)
+                               (if (fx= argc 5) (cdr n) (rt/tensorslot-nbytes (cdr slot))))))))))
+
+  ;; Raw byte copies permit identical or overlapping slots and never cast elements.
+  (def- copy-range! ((src rt/TensorSlot) (dst rt/TensorSlot) (soff i64) (doff i64) (n i64)) -> (pair sym any) !ffi
+    (if (and (span? (rt/tensorslot-nbytes src) soff n) (span? (rt/tensorslot-nbytes dst) doff n))
+      (progn
+        (if (fx> n 0) (bulk-memmove (fx+ (rt/tensorslot-host-ptr dst) doff) (fx+ (rt/tensorslot-host-ptr src) soff) n) 0)
+        (rt/ok-val n))
+      (rt/err-val "ERR_INVALID_ARG" "bulk copy range exceeds slot bounds")))
+
+  ;; Validate both handles before reading their sizes or copying any bytes.
+  (def- copy-verb! ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (length args)))
+      (if (not (or (fx= argc 2) (fx= argc 5)))
+        (rt/err-val "ERR_INVALID_ARG" "expected src dst [src-offset dst-offset nbytes]")
+        (let ((src (host-slot st args 0)) (dst (host-slot st args 1)))
+          (cond
+            ((eq (car src) 'err) src)
+            ((eq (car dst) 'err) dst)
+            ((fx= argc 2)
+             (let ((n (rt/tensorslot-nbytes (cdr src))))
+               (if (fx= n (rt/tensorslot-nbytes (cdr dst)))
+                 (copy-range! (cdr src) (cdr dst) 0 0 n)
+                 (rt/err-val "ERR_INVALID_ARG" "whole-slot copy requires equal byte sizes"))))
+            (t (let ((soff (rt/arg-u64 args 2 "source offset"))
+                     (doff (rt/arg-u64 args 3 "destination offset"))
+                     (n (rt/arg-u64 args 4 "byte count")))
+                 (cond
+                   ((eq (car soff) 'err) soff)
+                   ((eq (car doff) 'err) doff)
+                   ((eq (car n) 'err) n)
+                   (t (copy-range! (cdr src) (cdr dst) (cdr soff) (cdr doff) (cdr n)))))))))))
+
+  ;; Execute a planned bulk command against the caller-owned runtime state.
+  (def run-bulk-io! ((st rt/RtState) (cmd IoCommand)) -> (pair sym any) (!ffi !fs !fs-ro)
+    (let ((verb (iocommand-verb cmd)) (args (iocommand-args cmd)))
+      (cond
+        ((equal verb "BULK_FILE_READ") (file-verb! st args nil))
+        ((equal verb "BULK_FILE_WRITE") (file-verb! st args t))
+        ((equal verb "BULK_COPY_SLOTS") (copy-verb! st args))
+        ((equal verb "BULK_STAGE_STATS")
+         (if (null args)
+           (rt/ok-val (map "mode" "direct-host" "staging_buffers" 0 "staging_bytes" 0))
+           (rt/err-val "ERR_INVALID_ARG" "BULK_STAGE_STATS takes no arguments")))
+        (t (rt/err-val "ERR_UNKNOWN_VERB" verb)))))
+
+  ;; Register the four CPU bulk IO planners in the frozen registry.
+  (def register-bulk-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (let* ((r1 (register-io-command reg "BULK_FILE_READ"))
+           (r2 (register-io-command r1 "BULK_FILE_WRITE"))
+           (r3 (register-io-command r2 "BULK_COPY_SLOTS")))
+      (register-io-command r3 "BULK_STAGE_STATS"))))

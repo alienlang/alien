@@ -1,0 +1,273 @@
+;;; Strict ML runtime argument and wire codecs. Results use cpu.rt_iface's (ok . value) / (err . RtErr).
+;;; Binary frames and JSON lines are codec formats, not the legacy V1 daemon's socket envelope.
+(module io.wire_codec
+  (import cpu.rt_iface :as rt)
+  (import json :as json)
+  (export parse-f64-strict parse-i64-strict parse-u64-strict parse-bool-strict
+          parse-shape-strict parse-dtype-strict wire-encode-frame wire-decode-frame
+          WireFrame wireframe-magic wireframe-seq wireframe-verb wireframe-payload
+          wire-format-ok wire-format-err register-wire-codec-verbs!)
+
+  ;; Decoded frame; the caller interprets the magic and dispatches the verb.
+  (struct WireFrame
+    (magic i64)
+    (seq int)
+    (verb str)
+    (payload str))
+
+  ;; Report untrusted input errors without copying the input into the diagnostic.
+  (def- invalid ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; ASCII digit value, accepting either case for the extra hex digits.
+  (def- digit ((b i64) (radix i64)) -> i64
+    (let ((c (fxor b 32)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx= radix 16) (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1))))
+
+  ;; Start of the magnitude after an optional sign (including a bare sign).
+  (def- skip-sign ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Detect the two allowed spellings of the hex radix prefix.
+  (def- hex-prefix? ((s str) (i i64) (end i64)) -> bool
+    (and (fx<= (fx+ i 2) end) (fx= (byte s i) 48) (letter-at? s (fx+ i 1) end 120)))
+
+  ;; Check the quotient and final digit of the bound before every multiply-add.
+  (def- mag-loop ((s str) (i i64) (end i64) (radix i64) (q int) (r i64) (acc int)) -> (? int)
+    (if (fx= i end)
+      acc
+      (let ((d (digit (byte s i) radix)))
+        (if (or (fx< d 0) (> acc q) (and (= acc q) (fx> d r)))
+          nil
+          (mag-loop s (fx+ i 1) end radix q r (+ (* acc radix) d))))))
+
+  ;; Bounded magnitude of a nonempty span; nil is neither a digit nor a numeric zero.
+  (def- magnitude ((s str) (i i64) (end i64) (radix i64) (limit int)) -> (? int)
+    (if (fx< i end) (mag-loop s i end radix (/ limit radix) (mod limit radix) 0) nil))
+
+  ;; Signed decimal integer, including -2^63. Use int to retain boxed endpoint values.
+  (def parse-i64-strict ((s str)) -> (pair sym any)
+    (let* ((end (len s)) (start (skip-sign s 0 end))
+           (neg (and (fx> start 0) (fx= (byte s 0) 45)))
+           (m (magnitude s start end 10 (if neg 9223372036854775808 9223372036854775807))))
+      (if (null m) (invalid "invalid or out-of-range i64") (rt/ok-val (if neg (- 0 m) m)))))
+
+  ;; Unsigned decimal or 0x/0X hex integer, with optional plus but no minus.
+  (def parse-u64-strict ((s str)) -> (pair sym any)
+    (let* ((end (len s)) (start (if (and (fx> end 0) (fx= (byte s 0) 43)) 1 0))
+           (hex (hex-prefix? s start end))
+           (m (magnitude s (if hex (fx+ start 2) start) end (if hex 16 10) 18446744073709551615)))
+      (if (null m) (invalid "invalid or out-of-range u64") (rt/ok-val m))))
+
+  ;; Return the first byte not belonging to a digit run, or the end of the token.
+  (def- digit-end ((s str) (i i64) (end i64) (radix i64)) -> i64
+    (if (and (fx< i end) (fx>= (digit (byte s i) radix) 0))
+      (digit-end s (fx+ i 1) end radix)
+      i))
+
+  ;; Match one ASCII letter in either case, never reading outside the string.
+  (def- letter-at? ((s str) (i i64) (end i64) (lower i64)) -> bool
+    (and (fx< i end) (fx= (fxor (byte s i) 32) lower)))
+
+  ;; Match only the entire three-letter token (not a prefix or nan(payload)).
+  (def- special? ((s str) (i i64) (end i64) (a i64) (b i64) (c i64)) -> bool
+    (and (fx= (fx- end i) 3) (letter-at? s i end a)
+         (letter-at? s (fx+ i 1) end b) (letter-at? s (fx+ i 2) end c)))
+
+  ;; IEEE sign bit, kept separate from magnitude to preserve negative zero and NaN.
+  (def- signed-float ((bits int) (neg bool)) -> f64
+    (bits->f64 (if neg (+ bits 9223372036854775808) bits)))
+
+  ;; The Alien decimal converter rounds to binary64; call it only after full token validation.
+  (def- decimal-float ((s str)) -> (pair sym any)
+    (let ((x (f64 s)))
+      (if (f64= (f64- x x) 0.0) (rt/ok-val x) (invalid "f64 overflow"))))
+
+  ;; Scan a validated exponent's magnitude with a cap beyond any significand correction.
+  (def- exp-loop ((s str) (i i64) (end i64) (cap i64) (acc i64)) -> i64
+    (if (or (fx= i end) (fx>= acc cap))
+      acc
+      (exp-loop s (fx+ i 1) end cap (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Read the optional exponent sign after the scanner has validated the digits.
+  (def- exponent ((s str) (start i64) (digits i64) (end i64)) -> i64
+    (let ((v (exp-loop s digits end (fx+ (fx* 4 end) 2048) 0)))
+      (if (fx= (byte s start) 45) (fx- 0 v) v)))
+
+  ;; Round a 60-bit significand at the binary64 unit, including sticky bits beyond it.
+  (def- round-hex ((m i64) (shift i64) (sticky bool)) -> i64
+    (if (fx<= shift 0)
+      (fxshl m (fx- 0 shift))
+      (let* ((q (fxshr m shift)) (half (fxshl 1 (fx- shift 1))))
+        (if (and (fx>= (fxand m half) 1)
+                 (or sticky (fx> (fxand m (fx- half 1)) 0) (fx= (fxand q 1) 1)))
+          (fx+ q 1)
+          q))))
+
+  ;; Assemble the rounded IEEE magnitude. A carry from rounding advances the exponent.
+  (def- finish-hex ((m i64) (scale i64) (sticky bool) (neg bool)) -> (pair sym any)
+    (if (fx= m 0)
+      (rt/ok-val (signed-float 0 neg))
+      (let ((top (fx+ scale (fx- 63 (i64-clz m)))))
+        (cond
+          ((fx< top -1075) (rt/ok-val (signed-float 0 neg)))
+          ((fx> top 1023) (invalid "f64 overflow"))
+          (t (let* ((normal (fx>= top -1022))
+                    (unit (if normal (fx- top 52) -1074))
+                    (q (round-hex m (fx- unit scale) sticky))
+                    (bits (+ (if normal (* (+ top 1022) 4503599627370496) 0) q)))
+               (if (>= bits 9218868437227405312)
+                 (invalid "f64 overflow")
+                 (rt/ok-val (signed-float bits neg)))))))))
+
+  ;; Skip the radix point and leading zeros, keep 15 significant nibbles (at least 57 bits
+  ;; when the prefix fills up), and fold the rest into scale and a sticky flag.
+  (def- hex-mantissa ((s str) (i i64) (end i64) (scale i64) (neg bool)
+                      (m i64) (kept i64) (sticky bool)) -> (pair sym any)
+    (if (fx= i end)
+      (finish-hex m scale sticky neg)
+      (let ((d (digit (byte s i) 16)) (next (fx+ i 1)))
+        (cond
+          ((or (fx< d 0) (and (fx= kept 0) (fx= d 0))) (hex-mantissa s next end scale neg m kept sticky))
+          ((fx< kept 15) (hex-mantissa s next end scale neg (fx+ (fxshl m 4) d) (fx+ kept 1) sticky))
+          (t (hex-mantissa s next end (fx+ scale 4) neg m kept (or sticky (fx> d 0))))))))
+
+  ;; Validate [digits][.digits], requiring at least one digit; hex requires p/P and an exponent.
+  (def- scan-float ((s str) (start i64) (end i64) (hex bool) (neg bool)) -> (pair sym any)
+    (let* ((radix (if hex 16 10)) (whole (digit-end s start end radix))
+           (frac (if (and (fx< whole end) (fx= (byte s whole) 46)) (fx+ whole 1) whole))
+           (stop (digit-end s frac end radix)))
+      (cond
+        ((and (fx= start whole) (fx= frac stop)) (invalid "missing f64 significand digits"))
+        ((and (not hex) (fx= stop end)) (decimal-float s))
+        ((not (letter-at? s stop end (if hex 112 101))) (invalid "invalid f64 suffix"))
+        (t (let* ((exp-start (fx+ stop 1)) (exp-digits (skip-sign s exp-start end)))
+             (cond
+               ((or (fx= exp-digits end) (fx< (digit-end s exp-digits end 10) end))
+                (invalid "invalid f64 exponent"))
+               (hex (let ((scale (fx- (exponent s exp-start exp-digits end) (fx* 4 (fx- stop frac)))))
+                      (hex-mantissa s start stop scale neg 0 0 nil)))
+               (t (decimal-float s))))))))
+
+  ;; Parse one whole decimal or C99 hex token, or signed inf/nan (ASCII case-insensitive).
+  ;; Numeric overflow is an error; underflow rounds to a subnormal or signed zero.
+  (def parse-f64-strict ((s str)) -> (pair sym any)
+    (let* ((end (len s)) (start (skip-sign s 0 end))
+           (neg (and (fx> start 0) (fx= (byte s 0) 45))))
+      (cond
+        ((special? s start end 105 110 102) (rt/ok-val (signed-float 9218868437227405312 neg)))
+        ((special? s start end 110 97 110) (rt/ok-val (signed-float 9221120237041090560 neg)))
+        ((hex-prefix? s start end) (scan-float s (fx+ start 2) end t neg))
+        (t (scan-float s start end nil neg)))))
+
+  ;; Use the four V1 boolean spellings; false is (ok . nil), not an error.
+  (def parse-bool-strict ((s str)) -> (pair sym any)
+    (cond
+      ((or (equal s "1") (equal s "true")) (rt/ok-val t))
+      ((or (equal s "0") (equal s "false")) (rt/ok-val nil))
+      (t (invalid "invalid bool"))))
+
+  ;; Read a dimension up to its delimiter, bounding each multiply by the allocator's fixnum max.
+  (def- shape-digit-loop ((s str) (i i64) (end i64) (acc i64)) -> (pair i64 i64)
+    (let ((d (if (fx< i end) (digit (byte s i) 10) -1)))
+      (cond
+        ((fx< d 0) (cons i acc))
+        ((or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5))) (cons i -1))
+        (t (shape-digit-loop s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+
+  ;; Shapes share the allocator's rank and positive-fixnum limits, not full boxed i64.
+  (def- shape-loop ((s str) (i i64) (end i64) (rank i64) (rev (list i64))) -> (pair sym any)
+    (if (fx= rank 8)
+      (rt/err-val "ERR_SHAPE" "shape rank exceeds 8")
+      (let* ((start (if (and (fx< i end) (fx= (byte s i) 43)) (fx+ i 1) i))
+             (span (shape-digit-loop s start end 0))
+             (stop (car span)) (dim (cdr span)))
+        (cond
+          ((or (fx= start stop) (fx< dim 0)) (rt/err-val "ERR_SHAPE" "invalid or out-of-range dimension"))
+          ((fx= stop end) (let ((shape (reverse (cons dim rev))))
+                             (if (fx< (rt/shape-numel shape) 0)
+                               (rt/err-val "ERR_SHAPE" "shape numel overflow")
+                               (rt/ok-val shape))))
+          ((or (fx= (byte s stop) 44) (fx= (byte s stop) 120))
+           (shape-loop s (fx+ stop 1) end (fx+ rank 1) (cons dim rev)))
+          (t (rt/err-val "ERR_SHAPE" "invalid dimension separator"))))))
+
+  ;; Parse comma/x-delimited nonnegative dimensions or the explicit rank-zero token scalar.
+  (def parse-shape-strict ((s str)) -> (pair sym any)
+    (if (equal s "scalar") (rt/ok-val (list)) (shape-loop s 0 (len s) 0 (list))))
+
+  ;; Reuse the phase-1 canonical names and their exact aliases.
+  (def parse-dtype-strict ((s str)) -> (pair sym any)
+    (let ((dt (rt/dtype-from-str s)))
+      (if (fx< dt 0) (rt/err-val "ERR_DTYPE" "invalid dtype") (rt/ok-val dt))))
+
+  ;; Frame layout: magic:u32, seq:u64, verb_len:u32, payload_len:u32,
+  ;; verb bytes, payload bytes, CRC:u32. All integers are little-endian.
+  ;; IEEE CRC32 covers every byte before the checksum, including both lengths.
+  ;; Bound the full frame to the native byte-string concatenation limit.
+  (def- max-frame-bytes () -> i64 67108864)
+
+  ;; Encode a nonempty verb and a possibly empty payload as opaque byte strings.
+  (def wire-encode-frame ((magic int) (seq int) (verb str) (payload str)) -> (pair sym any)
+    (let* ((vlen (len verb)) (plen (len payload)) (size (fx+ 24 (fx+ vlen plen))))
+      (cond
+        ((or (< magic 0) (> magic 4294967295)) (invalid "frame magic is not u32"))
+        ((or (< seq 0) (> seq 18446744073709551615)) (invalid "frame sequence is not u64"))
+        ((or (fx= vlen 0) (fx> size (max-frame-bytes))) (invalid "invalid frame size"))
+        (t (let* ((header (strbuf-to-str
+                           (strbuf-push-u32! (strbuf-push-u32!
+                            (strbuf-push-u64! (strbuf-push-u32! (strbuf-new 20) magic) seq) vlen) plen)))
+                  (crc (crc32-ieee-str (crc32-ieee-str (crc32-ieee-str 0 header 0 20) verb 0 vlen) payload 0 plen))
+                  (trailer (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc))))
+             (rt/ok-val (cat header verb payload trailer)))))))
+
+  ;; Admit exactly one frame. Check lengths and integrity before extracting variable fields.
+  (def wire-decode-frame ((buf str)) -> (pair sym any)
+    (let ((n (len buf)))
+      (if (or (fx< n 24) (fx> n (max-frame-bytes)))
+        (rt/err-val "ERR_FRAME" "invalid frame size")
+        (let* ((vlen (bytes-u32-at buf 12)) (plen (bytes-u32-at buf 16)) (end (fx- n 4)))
+          (cond
+            ((or (fx= vlen 0) (not (fx= (fx+ vlen plen) (fx- n 24))))
+             (rt/err-val "ERR_FRAME" "frame length mismatch"))
+            ((not (fx= (bytes-u32-at buf end) (crc32-ieee-str 0 buf 0 end)))
+             (rt/err-val "ERR_CRC" "frame CRC32 mismatch"))
+            (t (let ((mid (fx+ 20 vlen)))
+                 (rt/ok-val (make-wireframe (bytes-u32-at buf 0) (bytes-u64-at buf 4)
+                              (sub buf 20 mid) (sub buf mid end))))))))))
+
+  ;; Quote a text payload rather than injecting raw JSON, and terminate exactly one line.
+  (def wire-format-ok ((payload str)) -> str
+    (cat "{\"ok\":true,\"payload\":" (json/quote-str payload) "}\n"))
+
+  ;; Quote both fields so callers cannot inject additional JSON or response lines.
+  (def wire-format-err ((code str) (msg str)) -> str
+    (cat "{\"ok\":false,\"code\":" (json/quote-str code) ",\"message\":" (json/quote-str msg) "}\n"))
+
+  ;; ENCODE takes u32 magic, u64 sequence, verb bytes, and payload bytes as four arguments.
+  (def- encode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+    (if (not (fx= (length args) 4))
+      (invalid "WIRE_FRAME_ENCODE expects magic, sequence, verb, payload")
+      (let ((magic (parse-u64-strict (car args))) (seq (parse-u64-strict (cadr args))))
+        (cond ((eq (car magic) 'err) magic)
+              ((eq (car seq) 'err) seq)
+              (t (wire-encode-frame (cdr magic) (cdr seq) (nth 2 args) (nth 3 args)))))))
+
+  ;; DECODE accepts one complete byte string, not a stream or a partial frame.
+  (def- decode-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+    (if (and (pairp args) (null (cdr args))) (wire-decode-frame (car args))
+      (invalid "WIRE_FRAME_DECODE expects one frame")))
+
+  ;; PARSE_F64 accepts exactly one token with no whitespace normalization.
+  (def- f64-verb ((_st rt/RtState) (args (list str))) -> (pair sym any)
+    (if (and (pairp args) (null (cdr args))) (parse-f64-strict (car args))
+      (invalid "WIRE_PARSE_F64 expects one token")))
+
+  ;; Install the codec handlers in the runtime's functional verb registry.
+  (def register-wire-codec-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (let* ((r1 (rt/verb-register! reg "WIRE_FRAME_ENCODE" encode-verb))
+           (r2 (rt/verb-register! r1 "WIRE_FRAME_DECODE" decode-verb)))
+      (rt/verb-register! r2 "WIRE_PARSE_F64" f64-verb))))
