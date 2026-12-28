@@ -256,20 +256,20 @@
           (skip name "see test_kabi output above")
           (report nil name (why r)))))))
 
-;; Run the user_cap_files.c leaf suite: MIR, layouts, parity with the replaced C loops, region bounds and mutants.
+;; Run the AlienFS service suite: C-free build, verification, layouts, real-FSM runs, action limits and mutants.
 (def- check-user-files () -> sym (!io !fs-ro !exec)
-  (let* ((r (sh/exec-timeout 600 nil
-              (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/test_user_cap_files_leaves.aln") ""))
-         (name "offline: test_user_cap_files_leaves.aln (7000 parity runs, real-FSM story, 6000 bounds cases, 43 leaf + 20 C mutants)")
+  (let* ((r (sh/exec-timeout 900 nil
+              (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/capstone_fs/test_capstone_ufiles.aln") ""))
+         (name "offline: test_capstone_ufiles.aln (C-free cap_files.elf, real-FSM stories, C-service digests, 229 limit checks, 99 mutants)")
          (rc (at r 0))
          (out (s/trim (at r 1)))
          (lines (s/split-lines out)))
     (cond
-      ((and (fx= rc 0) (member "UCF-LEAVES: PASS" lines) (member "[PASS] mutants killed: leaves 43/43, C 20/20" lines))
+      ((and (fx= rc 0) (member "UFILES: PASS" lines) (member "[PASS] mutants killed: runners 88/88, entry points 11/11" lines))
        (report t name ""))
-      ((and (fx= rc 77) (member "UCF-LEAVES: PASSED-WITH-SKIPS" lines))
+      ((and (fx= rc 77) (member "UFILES: PASSED-WITH-SKIPS" lines))
        (print out)
-       (skip name "see test_user_cap_files_leaves output above"))
+       (skip name "see test_capstone_ufiles output above"))
       (t (report nil name (why r))))))
 
 ;; Run offline packer self-test (6 peer policies, AOSH1 pos+neg, SIG-HYBRID-1, NEG-1e) and leaf gate.

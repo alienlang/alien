@@ -5,7 +5,7 @@
 ;; matching the freestanding x86-64 guest; no unified-isa.a64.airdump is emitted; dual MIR gate: non-strict
 ;; PASS + --strict-unpriv REJECT), the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux syscall
 ;; baseline and disk.img with its disk.map. Stale outputs and dangling symlinks are removed first and on failure.
-;; Usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]
+;; Usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER] | build_unified.aln --files-only WORKDIR
 
 (import sh :as sh)
 (import str :as s)
@@ -28,7 +28,9 @@
 (import x64_knb_emit :as knb)
 (import x64_ktest_emit :as ktest)
 (import x64_kvm_emit :as kvm)
+(import x64_ubind_emit :as ubind)
 (import x64_ufiles_emit :as ufiles)
+(import x64_ustore_emit :as ustore)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str
@@ -59,11 +61,11 @@
         "capstone-fs-leaves.a64.elf" "capstone-fs-leaves.a64.elf.b2" "capstone-fs-leaves.a64.elf.map"
         "capstone-fs-leaves.a64.S"
         "capstone_policy_tables.h" "unified_abi.h" "kernel_abi.h" "files_abi.h" "policy_abi.h"
-        "kernel_leaves.h" "files_leaves.h" "kvm_uapi_probe.c" "user_start.o" "user_fpu.o"
+        "kernel_leaves.h" "kvm_uapi_probe.c" "user_start.o" "user_fpu.o"
         "u_bench.o" "u_fpu.o" "u_spawner.o" "u_child.o" "u_irqio.o" "u_mover.o" "u_rogue.o" "bench.elf" "fpu.elf"
         "spawner.elf" "child.elf" "irqio.elf" "mover.elf" "rogue.elf"
-        "u_cap_init.o" "u_cap_blk.o" "u_cap_files.o" "u_cap_probe.o" "u_cap_display.o" "u_cap_alienpic.o"
-        "u_cap_nic.o" "u_cap_alienai.o" "x64_uapp_rt.o" "x64_ufiles.o"
+        "u_cap_init.o" "u_cap_blk.o" "u_cap_probe.o" "u_cap_display.o" "u_cap_alienpic.o"
+        "u_cap_nic.o" "u_cap_alienai.o" "x64_uapp_rt.o" "x64_ufiles.o" "x64_ubind.o" "x64_ustore.o" "capstone_fs_policy.bin"
         "cap_init.elf" "cap_blk.elf" "cap_files.elf" "cap_probe.elf" "cap_display.elf" "cap_alienpic.elf"
         "cap_nic.elf" "cap_alienai.elf"
         "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
@@ -679,10 +681,20 @@
     ((equal name "probe") (cons "usvc_leaf_probe_step" 64))
     (t (cons "usvc_leaf_alienai_step" 64))))
 
-;; Emits/compiles and links the Capstone Ring-3 service ELFs; 7 services emit directly via x64_el0_emit.aln +
-;; shared x64_uapp_rt.o while cap_files.elf compiles user_cap_files.c against the verified .text.alien_fs leaves. It
-;; uses -Os, because at -O2 the image takes the last of its 64 pages.
-(def- build-cap-users ((work str) (cc str) (ld str) (names (list str))) -> bool (!fs-ro !fs !io !exec)
+;; Objects of cap_files.elf behind user_start.o: the emitted entry points, policy helpers and storage, the Typed
+;; Alien-S FSMs with their effect runners, and the verified storage, policy and coroutine leaves.
+(def- cap-files-objs ((work str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (cap-files-objs work (cdr names) (cons (cat work "/" (car names) ".o") acc))))
+(def- cap-files-link ((work str)) -> (list str)
+  (append (kfiles/regs-defsyms)
+    (cap-files-objs work
+      '("x64_ufiles" "x64_ubind" "x64_ustore" "x64_uapp_rt" "x64_fspol" "capstone-fs-cabi" "capstone-ufiles-exec-s"
+        "capstone-ufiles-store-s" "capstone-ufiles-mount-s" "capstone-ufiles-rpc-s" "capstone-ufiles-v21-s"
+        "capstone-fs-leaves" "capstone-fspol-leaves" "capstone-uapp-leaves" "capstone-uapp-rt-leaves") nil)))
+
+;; Emits and links the Capstone Ring-3 service ELFs without a C compiler: x64_el0_emit.aln emits seven of the programs,
+;; and cap_files.elf links the objects of cap-files-link.
+(def- build-cap-users ((work str) (ld str) (names (list str))) -> bool (!fs-ro !fs !io !exec)
   (if (null names) t
     (let* ((name (car names))
            (files (equal name "files"))
@@ -691,32 +703,17 @@
                      (equal name "nic") (equal name "probe") (equal name "alienai")))
            (obj (cat work "/u_cap_" name ".o"))
            (spec (cap-svc-spec name)))
-      (and (if files
-             (run-ok (append (list cc) (base-flags)
-                             (list "-Os" "-I" work "-c" (src "capstone_fs/user_cap_files.c") "-o" obj))
-                     120)
-             (el0/emit-cap-svc-obj (car spec) (cdr spec) obj))
+      (and (or files (el0/emit-cap-svc-obj (car spec) (cdr spec) obj))
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
-                                 "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
-                           (cond (files (append (kfiles/regs-defsyms)
-                                        (list (cat work "/x64_uapp_rt.o") (cat work "/x64_ufiles.o")
-                                              (cat work "/x64_fspol.o")
-                                              (cat work "/capstone-fs-cabi.o")
-                                              (cat work "/capstone-ufiles-store-s.o")
-                                              (cat work "/capstone-ufiles-mount-s.o")
-                                              (cat work "/capstone-ufiles-rpc-s.o")
-                                              (cat work "/capstone-ufiles-v21-s.o")
-                                              (cat work "/user-cap-files-leaves.o")
-                                              (cat work "/capstone-fs-leaves.o")
-                                              (cat work "/capstone-fspol-leaves.o")
-                                              (cat work "/capstone-uapp-leaves.o") (cat work "/capstone-uapp-rt-leaves.o"))))
-                                 (disp (list (cat work "/x64_uapp_rt.o") (cat work "/capstone-disp-leaves.o")
+                                 "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o"))
+                           (cond (files (cap-files-link work))
+                                 (disp (list obj (cat work "/x64_uapp_rt.o") (cat work "/capstone-disp-leaves.o")
                                              (cat work "/capstone-uapp-rt-leaves.o")))
-                                 (usvc (list (cat work "/x64_uapp_rt.o") (cat work "/capstone-usvc-leaves.o")
+                                 (usvc (list obj (cat work "/x64_uapp_rt.o") (cat work "/capstone-usvc-leaves.o")
                                              (cat work "/capstone-uapp-rt-leaves.o")))
-                                 (t nil)))
+                                 (t (list obj))))
                    120)
-           (build-cap-users work cc ld (cdr names))))))
+           (build-cap-users work ld (cdr names))))))
 
 ;; Standalone Typed Alien-S module specs: #(src-name out-stem zero-simd-scope).
 (def- typed-s-specs () -> (list (vec str))
@@ -724,7 +721,7 @@
         (vec "capstone_fs/capstone_ufiles_mount_s.als" "capstone-ufiles-mount-s" "ufiles.mount.s")
         (vec "capstone_fs/capstone_ufiles_rpc_s.als" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
         (vec "capstone_fs/capstone_ufiles_v21_s.als" "capstone-ufiles-v21-s" "ufiles.v21.s")
-        (vec "capstone_fs/user_cap_files_leaves.aln" "user-cap-files-leaves" "ufiles.policy")
+        (vec "capstone_fs/capstone_ufiles_exec_s.als" "capstone-ufiles-exec-s" "ufiles.exec.s")
         (vec "capstone_kernel/capstone_kafs_s.als" "capstone-kafs-s" "kafs.s")
         (vec "capstone_kernel/capstone_afs_leaves.aln" "capstone-afs-leaves" "afs.leaves")
         (vec "capstone_kernel/capstone_kt_caps_s.als" "capstone-kt-caps-s" "kt.caps.s")
@@ -2164,10 +2161,29 @@
       ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
       (t 1))))
 
-;; Keep the capability-table leaf hidden and supply the script runner's embedded table.
+;; What the effect runners of capstone_ufiles_exec_s.als may import: the six storage FSMs,
+(def- fsm-leaf-names () -> (list str)
+  '("ufs_st_step" "ufs_mt_step" "ufs_pub_step" "ufs_v21_pub_step" "ufs_v21_ops_step" "ufs_rpc_handle_step"))
+;; the verified storage leaves of capstone_leaves.aln and capstone_fs_leaves.aln,
+(def- fs-leaf-imports () -> (list str)
+  '("cap_crc32c" "afs_frame_seal" "afs_frame_check" "afs_blob_check" "afs_pad_split" "afs_pad_plan" "afs_wrap_need"
+    "afs_idx_lower" "afs_label_ok" "afs_name_ok"))
+;; and the emitted entry points and helpers of x64_ubind.o, x64_ufiles.o, x64_fspol.o and x64_uapp_rt.o.
+(def- glue-imports () -> (list str)
+  '("afs_desc" "cap_msg_blk_raw_req" "sys6" "fs_sha256" "aosb1_leaf_cid" "slice_addr" "copy_from_addr" "copy_to_addr"
+    "ipc_send" "ipc_recv5" "ks_try" "blk_read_4k" "blk_write_4k" "blk_flush" "blk_twophase_write_verify"
+    "entries_root_live" "snap_entries_root" "space_root_cid" "enc_checkpoint" "apply_checkpoint" "cmp_collect"
+    "v1_blob_read" "v21_blob_read" "v21_publish_state" "verify_policy_view" "rebuild_sp3_index" "enc_commit"
+    "files_reply" "files_fsm" "rpc_grant" "rpc_obj_check" "rpc_eff_policy" "rpc_fold_add" "rpc_count" "rpc_mutate_ok"))
+
+;; Extra compiler flags per module: a hidden leaf, an embedded table, and link-time signature checks with an explicit
+;; import list for the AlienFS service modules.
 (def- typed-s-flags ((work str) (out-stem str)) -> (list str)
   (cond ((equal out-stem "capstone-kt-caps-s") (list "--hidden"))
         ((equal out-stem "capstone-kt-run-s") (list "--allow-static-mut" "--embed-blob" (cat "kt_tbl=" work "/kt_tbl.bin")))
+        ((equal out-stem "capstone-ufiles-exec-s")
+         (list "--emit-leaf-sigs" "--allow-extern-leaf" (string-join (append (fsm-leaf-names) (append (fs-leaf-imports) (glue-imports))) ",")))
+        ((s/starts-with out-stem "capstone-ufiles-") (list "--emit-leaf-sigs"))
         (t nil)))
 
 ;; Build and dual-arch MIR-verify one standalone Typed Alien-S object plus its zero-SIMD check.
@@ -2206,12 +2222,12 @@
       (cat acc (leaf-proto-lines (s/split-lines (read-file (cat work "/" (car stems) ".h"))) nil)))))
 
 ;; Requires every struct offset and size compiled into the standalone Typed Alien-S modules to equal the ABI tables.
-;; The exact totals stop a rename from silently dropping a field out of the check: 462 matched, and 129 padding or
+;; The exact totals stop a rename from silently dropping a field out of the check: 453 matched, and 139 padding or
 ;; split-array words without a C member of their own. ktest_table_emit.aln resolves the fields its scripts name itself.
 (def- check-leaf-layouts ((work str) (idx (map str str)) (specs (list (vec str))) (n i64) (u i64)) -> bool (!fs-ro !io)
   (if (null specs)
     (let ((msg (cat "matched=" (str n) " unmatched=" (str u))))
-      (if (and (fx= n 462) (fx= u 129)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
+      (if (and (fx= n 453) (fx= u 139)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
         (progn (print-err (cat "FAIL: ABI leaf layout totals changed: " msg)) nil)))
     (let ((r (abi/leaf-layout-drift idx (s/split-lines (read-file (cat work "/" (at (car specs) 1) ".h"))))))
       (if (equal (at r 2) "") (check-leaf-layouts work idx (cdr specs) (fx+ n (at r 0)) (fx+ u (at r 1)))
@@ -2222,10 +2238,6 @@
 (def- build-abi-headers ((work str)) -> bool (!fs-ro !fs)
   (progn
     (abi/emit-abi-headers work)
-    (write-file (cat work "/files_leaves.h")
-      (leaf-protos work (list "capstone-ufiles-store-s" "capstone-ufiles-mount-s" "capstone-ufiles-rpc-s"
-                              "capstone-ufiles-v21-s" "user-cap-files-leaves")
-                   "#pragma once\n#include <stdint.h>\n"))
     (write-file (cat work "/kernel_leaves.h")
       (cat (leaf-protos work (list "capstone-kafs-s" "capstone-afs-leaves")
                         "#pragma once\n#include <stdint.h>\n")
@@ -2258,6 +2270,63 @@
   (and (build-fpu-state-one work "fpu_state_xsave.als" "fpu-state-xsave" req-simd)
        (build-fpu-state-one work "fpu_state_fxsave.als" "fpu-state-fxsave" req-simd)))
 
+;; Emits the policy tables and static storage of the Files service, and its entry points with the signature companions of
+;; the storage leaves, which are read from the leaf sources.
+(def- build-fs-storage ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (let ((pol (cat work "/capstone_fs_policy.bin")) (bind (cat work "/x64_ubind.o")))
+    (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln" "--emit-fs-policy" pol) 120)
+         (ustore/emit-ustore-obj (cat work "/x64_ustore.o") (read-file pol))
+         (ubind/emit-ubind-obj bind
+           (append (ubind/leaf-src-sigs (read-file (src "capstone_leaves.aln")) (fs-leaf-imports))
+                   (ubind/leaf-src-sigs (read-file (src "capstone_fs/capstone_fs_leaves.aln")) (fs-leaf-imports))))
+         (check-zero-simd-target bind "" "ubind" t req-simd))))
+
+;; Emits the shared Ring-3 runtime, the policy view and service helpers, and compiles the C-ABI pack helpers.
+(def- emit-files-objs ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (and (el0/emit-uapp-rt-obj (cat work "/x64_uapp_rt.o"))
+       (fspol/emit-fspol-obj (cat work "/x64_fspol.o"))
+       (check-zero-simd-target (cat work "/x64_fspol.o") "" "fspol" t req-simd)
+       (ufiles/emit-ufiles-obj (cat work "/x64_ufiles.o"))
+       (check-zero-simd-target (cat work "/x64_ufiles.o") "" "ufiles" t req-simd)
+       (run-ok (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-Os"
+                     "--caps" "ffi" "--verify-ir" "--file" (src "capstone_fs/capstone_fs_cabi.aln")
+                     "--out-obj" (cat work "/capstone-fs-cabi.o"))
+               120)
+       (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)))
+
+;; Audits the linked cap_files.elf and prints its page and byte budget.
+(def- audit-files-elf ((work str)) -> bool (!fs-ro !io)
+  (let ((why (fs-linked-audit work)))
+    (if (fx= (len why) 0)
+      (let ((raw (read-file (cat work "/cap_files.elf"))))
+        (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB")
+        (print (cat "CAPSTONE-FS-BUDGET cap_files.elf "
+                    (elf-budget (elf-phdrs raw (rd-le raw 32 8) (rd-le raw 56 2) nil) 0 0)))
+        t)
+      (progn (print-err (cat "FAIL: linked storage leaf audit: " why)) nil))))
+
+;; The Typed Alien-S modules of the Files service.
+(def- files-s-specs ((specs (list (vec str))) (acc (list (vec str)))) -> (list (vec str))
+  (if (null specs) (reverse acc)
+    (files-s-specs (cdr specs) (if (s/starts-with (at (car specs) 0) "capstone_fs/") (cons (car specs) acc) acc))))
+
+;; Builds cap_files.elf and its objects alone, for test_capstone_ufiles.aln. No C compiler takes part.
+(def- build-files-only ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((as (sh/which "as")) (ld (sh/which "ld")))
+    (cond
+      ((not (and as ld)) (print "[SKIP] files service build: as or ld not found") 77)
+      ((and (build-leaves work)
+            (entry/emit-user-start-obj (cat work "/user_start.o"))
+            (entry/emit-user-fpu-obj (cat work "/user_fpu.o"))
+            (emit-files-objs work nil)
+            (build-typed-s-loop work (files-s-specs (typed-s-specs) nil) nil)
+            (as-stems work as (list "capstone-fs-leaves" "capstone-fspol-leaves" "capstone-uapp-leaves" "capstone-uapp-rt-leaves"))
+            (build-fs-storage work nil)
+            (build-cap-users work ld (list "files"))
+            (audit-files-elf work))
+       0)
+      (t 1))))
+
 ;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
 ;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
 (def- build-clean ((work str) (pq-stage1 bool) (req-simd bool)) -> i64 (!fs-ro !fs !io !exec)
@@ -2282,16 +2351,7 @@
             (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-uprog-leaves.o") (cat work "/capstone-uprog-leaves.S"))
                     120)
             (build-user work ld (user-kinds) 0)
-            (el0/emit-uapp-rt-obj (cat work "/x64_uapp_rt.o"))
-            (fspol/emit-fspol-obj (cat work "/x64_fspol.o"))
-            (check-zero-simd-target (cat work "/x64_fspol.o") "" "fspol" t req-simd)
-            (ufiles/emit-ufiles-obj (cat work "/x64_ufiles.o"))
-            (check-zero-simd-target (cat work "/x64_ufiles.o") "" "ufiles" t req-simd)
-            (run-ok (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-Os"
-                          "--caps" "ffi" "--verify-ir" "--file" (src "capstone_fs/capstone_fs_cabi.aln")
-                          "--out-obj" (cat work "/capstone-fs-cabi.o"))
-                    120)
-            (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)
+            (emit-files-objs work req-simd)
             (build-typed-s-mods work req-simd)
             (build-fpu-state work req-simd)
             (check-leaf-layouts work (abi/leaf-layout-index) (typed-s-specs) 0 0)
@@ -2302,15 +2362,9 @@
             (as-stems work as
               (list "capstone-fs-leaves" "capstone-fspol-leaves" "capstone-disp-leaves"
                     "capstone-uapp-leaves" "capstone-uapp-rt-leaves" "capstone-usvc-leaves"))
-            (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
-            (let ((why (fs-linked-audit work)))
-              (if (fx= (len why) 0)
-                (let ((raw (read-file (cat work "/cap_files.elf"))))
-                  (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB")
-                  (print (cat "CAPSTONE-FS-BUDGET cap_files.elf "
-                              (elf-budget (elf-phdrs raw (rd-le raw 32 8) (rd-le raw 56 2) nil) 0 0)))
-                  t)
-                (progn (print-err (cat "FAIL: linked storage leaf audit: " why)) nil)))
+            (build-fs-storage work req-simd)
+            (build-cap-users work ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
+            (audit-files-elf work)
             (build-kernel work cc as ld)
             (if pq-stage1 (build-pq-kernel work cc as ld req-simd) t)
             (build-host work cc as req-simd)
@@ -2339,14 +2393,17 @@
            (strict-leaf (not (equal scope "kernel"))))
       (if (check-zero-simd-target target sec scope strict-leaf nil) 0 1))))
 
-;; Dispatches gate-only `--check-mir`, `--check-zero-simd`, or a full clean, MIR-gated build into WORKDIR.
+;; Dispatches gate-only `--check-mir`, `--check-zero-simd`, `--files-only`, or a full clean, MIR-gated build into WORKDIR.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((args (cdr (sys-argv)))
          (env-pq (equal (sh/getenv "CAPSTONE_PQ_STAGE1") "1"))
-         (usage-msg "usage: build_unified.aln [--pq-stage1] [--require-zero-simd] WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER] | build_unified.aln --check-zero-simd TARGET SECTION SCOPE"))
+         (usage-msg "usage: build_unified.aln [--pq-stage1] [--require-zero-simd] WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER] | build_unified.aln --check-zero-simd TARGET SECTION SCOPE | build_unified.aln --files-only WORKDIR"))
     (cond
       ((and (pairp args) (equal (car args) "--check-mir")) (check-mir-main (cdr args)))
       ((and (pairp args) (equal (car args) "--check-zero-simd")) (check-zero-simd-main (cdr args)))
+      ((and (pairp args) (equal (car args) "--files-only") (pairp (cdr args)))
+       (let ((work (canon-workdir (nth 1 args))))
+         (if (or (null work) (not (sh/mkdir-p work))) (progn (print-err usage-msg) 2) (build-files-only work))))
       (t
        (let ((parsed (parse-build-args args env-pq nil "")))
          (if (null parsed)

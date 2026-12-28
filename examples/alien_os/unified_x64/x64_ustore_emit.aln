@@ -1,0 +1,126 @@
+;;; examples/alien_os/unified_x64/x64_ustore_emit.aln -- Pure-Alien EM_X86_64 object emitter for x64_ustore.o: the static
+;;; storage of the ring-3 AlienFS service (dom_id = 3) and its read-only signed policy tables. The policy bytes come
+;;; from `tools/os_capstone_pack.aln --emit-fs-policy`, the same source as the kernel's capstone_policy_tables.h, and
+;;; every struct size comes from kabi_files.aln. The object holds no code.
+
+(module x64_ustore_emit
+  (import x64_asm_lib :as a)
+  (import kabi_files :as fl)
+  (export emit-ustore-obj policy-chunks)
+
+  ;; ---- Policy tables ----
+
+  ;; Little-endian u32 at `o`.
+  (def- rd32 ((b str) (o i64)) -> i64
+    (fx+ (byte b o) (fx+ (fxshl (byte b (fx+ o 1)) 8) (fx+ (fxshl (byte b (fx+ o 2)) 16) (fxshl (byte b (fx+ o 3)) 24)))))
+
+  ;; Remaining length-prefixed chunks of `b` from `o`; an incomplete chunk is an error.
+  (def- chunks-from ((b str) (o i64) (acc (list str))) -> (list str)
+    (cond ((fx= o (len b)) (reverse acc))
+          ((or (fx> (fx+ o 4) (len b)) (fx> (fx+ (fx+ o 4) (rd32 b o)) (len b))) (error "x64_ustore_emit: truncated policy file"))
+          (t (let ((e (fx+ (fx+ o 4) (rd32 b o)))) (chunks-from b e (cons (sub b (fx+ o 4) e) acc))))))
+
+  ;; The eight chunks of an --emit-fs-policy file: AOSP1 bytes, AOSBS1 bytes, Space rows, grant rows, sealed rows,
+  ;; NUL-terminated labels, AOSP1 digest and AOSBS1 digest. The label word of a sealed row is an offset into the labels.
+  (def policy-chunks ((b str)) -> (list str)
+    (let ((cs (if (and (fx>= (len b) 8) (equal (sub b 0 8) "AOSFPOL1")) (chunks-from b 8 nil) nil)))
+      (if (and (fx= (length cs) 8) (fx= (fxmod (len (nth 2 cs)) 40) 0) (fx= (fxmod (len (nth 3 cs)) 16) 0)
+               (fx= (fxmod (len (nth 4 cs)) 72) 0) (fx= (len (nth 6 cs)) 32) (fx= (len (nth 7 cs)) 32))
+        cs
+        (error "x64_ustore_emit: malformed policy file"))))
+
+  ;; Place `cs` one after another on 16-byte boundaries from `off`; returns their offsets.
+  (def- place ((cs (list str)) (off i64) (acc (list i64))) -> (list i64)
+    (if (null cs) (reverse acc) (place (cdr cs) (fxand (fx+ (fx+ off (len (car cs))) 15) -16) (cons off acc))))
+
+  ;; Bytes of `cs` laid out as `place` does.
+  (def- padded ((cs (list str)) (acc (list str))) -> str
+    (if (null cs) (bytes-concat (reverse acc))
+      (padded (cdr cs) (cons (a/zero-bytes (fxand (fx- 0 (len (car cs))) 15)) (cons (car cs) acc)))))
+
+  ;; R_X86_64_64 relocations of the label pointers in `n` sealed rows at `rows`, against section symbol 1.
+  (def- label-relas ((sealed str) (rows i64) (labels i64) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((at0 (fx+ (fx* i 72) 32)))
+        (label-relas sealed rows labels (fx+ i 1) n
+          (cons (a/enc-rela (fx+ rows at0) 1 1 (fx+ labels (rd32 sealed at0))) acc)))))
+
+  ;; `sealed` with its label words cleared, because the relocations carry the addresses.
+  (def- clear-labels ((sealed str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len sealed)) (bytes-concat (reverse acc))
+      (clear-labels sealed (fx+ i 72)
+        (cons (sub sealed (fx+ i 40) (fx+ i 72)) (cons (a/zero-bytes 8) (cons (sub sealed i (fx+ i 32)) acc))))))
+
+  ;; Words of a constant pointer table at rodata offset `off`: `(ptr . offset)` or `(imm . value)`; returns #(bytes relas).
+  (def- words ((ws (list (pair sym i64))) (off i64) (bs (list str)) (rs (list str))) -> (vec str)
+    (if (null ws) (vec (bytes-concat (reverse bs)) (bytes-concat (reverse rs)))
+      (let ((v (cdr (car ws))))
+        (if (eq (car (car ws)) 'ptr)
+          (words (cdr ws) (fx+ off 8) (cons (a/zero-bytes 8) bs) (cons (a/enc-rela off 1 1 v) rs))
+          (words (cdr ws) (fx+ off 8) (cons (a/u64le v) bs) rs)))))
+
+  ;; ---- Service storage ----
+
+  ;; Byte size of ABI struct `tag` in kabi_files.aln.
+  (def- struct-size ((tag str) (rows (list (list any)))) -> i64
+    (cond ((null rows) (error (cat "x64_ustore_emit: unknown struct " tag)))
+          ((equal (str (car (car rows))) tag) (int (nth 1 (car rows))))
+          (t (struct-size tag (cdr rows)))))
+
+  ;; Byte offset of `field` in ABI struct `tag`.
+  (def- field-off ((tag str) (field str) (rows (list (list any)))) -> i64
+    (cond ((null rows) (error (cat "x64_ustore_emit: unknown struct " tag)))
+          ((equal (str (car (car rows))) tag) (field-at field (cdr (cdr (car rows)))))
+          (t (field-off tag field (cdr rows)))))
+  (def- field-at ((field str) (fs (list any))) -> i64
+    (cond ((null fs) (error (cat "x64_ustore_emit: unknown field " field)))
+          ((equal (str (nth 1 (car fs))) field) (int (car (car fs))))
+          (t (field-at field (cdr fs)))))
+
+  ;; A zeroed struct `tag` with one u32 `field` set.
+  (def- struct-with ((tag str) (field str) (v i64)) -> str
+    (let ((o (field-off tag field (fl/files-structs))))
+      (cat (a/zero-bytes o) (a/u32le v) (a/zero-bytes (fx- (struct-size tag (fl/files-structs)) (fx+ o 4))))))
+
+  ;; Zero-fill objects: (name . struct tag or byte size). The run contexts come first, then pages and pointers.
+  (def- bss-objs () -> (list (pair str any))
+    '(("g_st" . "st_ctx") ("g_mt" . "mt_ctx") ("g_pub" . "pub_ctx") ("g_rpc" . "rpc_ctx") ("g_op" . "pubop")
+      ("g_pend" . 320) ("g_sp3_keys" . 512) ("g_blk_buf" . 4096) ("g_blk_rb" . 4096) ("g_cache_buf" . 4096)
+      ("g_req" . 4096) ("g_rep" . 4096) ("g_v21_seed" . 1424) ("g_sha_scratch" . 512) ("g_grant" . 8)
+      ("S" . 8) ("B" . 8) ("G_CKPT" . 8) ("G_FRAME" . 8) ("G_PAD" . 8) ("g_commit_pl" . 8)))
+
+  ;; Symbols of the zero-fill objects on 16-byte boundaries from `off`; returns #(end symbols).
+  (def- bss-syms ((os (list (pair str any))) (off i64) (acc (list (vec any)))) -> (vec any)
+    (if (null os) (vec off (reverse acc))
+      (let* ((v (cdr (car os))) (n (if (stringp v) (struct-size (str v) (fl/files-structs)) (int v))))
+        (bss-syms (cdr os) (fxand (fx+ (fx+ off n) 15) -16) (cons (vec (car (car os)) 1 1 3 off n) acc)))))
+
+  ;; Emit x64_ustore.o from an --emit-fs-policy file: .rodata (1), .data (2) and .bss (3).
+  (def emit-ustore-obj ((out-path str) (policy str)) -> bool !fs
+    (let* ((cs (policy-chunks policy))
+           (os (place cs 0 nil))
+           (body (list (nth 0 cs) (nth 1 cs) (nth 2 cs) (nth 3 cs) (clear-labels (nth 4 cs) 0 nil) (nth 5 cs) (nth 6 cs) (nth 7 cs)))
+           (text (padded body nil))
+           (sealed (nth 4 cs))
+           (cfg-at (len text))
+           (cfg (words (list (cons 'ptr (nth 0 os)) (cons 'imm (len (nth 0 cs))) (cons 'ptr (nth 1 os)) (cons 'imm (len (nth 1 cs)))
+                             (cons 'ptr (nth 2 os)) (cons 'imm (len (nth 2 cs))) (cons 'ptr (nth 3 os)) (cons 'imm (len (nth 3 cs)))
+                             (cons 'ptr (nth 4 os)) (cons 'imm (len sealed)) (cons 'imm (fx/ (len sealed) 72))
+                             ;; g_ufiles_pol
+                             (cons 'ptr (nth 6 os)) (cons 'ptr (nth 7 os)) (cons 'imm (fx/ (len (nth 3 cs)) 16))
+                             (cons 'imm (fx/ (len (nth 2 cs)) 40)))
+                       cfg-at nil nil))
+           (svc (struct-size "ufs_svc" (fl/files-structs)))
+           (regs (struct-with "ufs_regs" "u32 cache_blk" 4294967295))
+           (v21-at (fxand (fx+ svc 15) -16))
+           (v21 (struct-with "v21_state" "u32 next_bseq" 1))
+           (bss (bss-syms (bss-objs) 0 nil)))
+      (a/write-elf-secs out-path
+        (list (vec ".rodata" 1 2 16 (cat text (at cfg 0)) (cat (label-relas sealed (nth 4 os) (nth 5 os) 0 (fx/ (len sealed) 72) nil) (at cfg 1)))
+              (vec ".data" 1 3 16 (cat regs (a/zero-bytes (fx- v21-at (len regs))) v21) "")
+              (vec ".bss" 8 3 16 (int (at bss 0)) ""))
+        (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 1 0 0)
+                      (vec "g_fspol_cfg" 1 1 1 cfg-at 88) (vec "g_ufiles_pol" 1 1 1 (fx+ cfg-at 88) 32)
+                      (vec "g_ufs" 1 1 2 0 svc) (vec "g_v21" 1 1 2 v21-at (len v21)))
+                (at bss 1))
+        2))))

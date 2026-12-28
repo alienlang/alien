@@ -69,7 +69,7 @@
               (return 1) (return 0))))
         (return (call-leaf uapp2_range_ok (load-u64 io 0) (load-u64 io 16) sb sl rx))))))
 
-;; Files service policy-view, superblock unpack, evaluation, and coroutine wrapper leaves for user_cap_files.c.
+;; Files service policy-view, superblock unpack, evaluation, and coroutine wrapper leaves for x64_ufiles.o.
 (def xa-uapp2-src ()
   '(;; Verifies kernel policy info (pol[72]) against expected grants_len@0, digest1@4, digest2@36, hash1@68, hash2@100.
     (def uapp2_policy_check ((pol (slice u8)) (dh (slice u8))) -> i64

@@ -4,7 +4,7 @@
 ;;;   unified_abi.h  guest layout, the stable Layer-0 syscall ABI (kernel, Ring-3 programs and the
 ;;;                  `--target x86-64-alienos` PAL), the Capstone IPC registry and syscall structs
 ;;;   kernel_abi.h   Ring-0 constants, state layouts, objects and prototypes (kabi_kernel.aln)
-;;;   files_abi.h    Ring-3 AlienFS service layouts and prototypes (kabi_files.aln)
+;;;   files_abi.h    Ring-3 AlienFS service layouts (kabi_files.aln)
 ;;;   policy_abi.h   layout locks over the generated capstone_policy_tables.h
 ;;; Every struct row pins its size and every field its offset: the renderer emits one _Static_assert per
 ;;; struct covering all of them, and kabi_pins.aln pins the constant values, so a C view that drifts from the
@@ -308,9 +308,10 @@
          "sbscanhdr" "sb_scan+40" "mtobjhdr" "afs_obj+16" "mtfloor" "afs_floor" "mtblobhdr" "afs_blob+16"
          "mtblobhdr.blen" "len" "mtsnaphdr" "afs_snap+24" "mtspacehdr" "afs_space+88" "afsobjhdr" "afs_obj+16"
          "afsfloor" "afs_floor" "afsblobhdr" "afs_blob+16" "afsblobhdr.blen" "len" "afssnaphdr" "afs_snap+24"
-         "afsspacehdr" "afs_space+88" "ucffx" "ufs_fx" "ucfrg" "ufs_rg" "ucfregs" "ufs_regs" "ucfspace" "afs_space"
-         "ucfcorehead" "afs_core+872" "ucfobj" "afs_obj+24" "ucfpubop" "pubop" "ucfprov" "afs_ticket_prov"
-         "ucfreq" "req" "ucffold" "fold" "ucfgrant" "cap_fs_grant_row"))
+         "afsspacehdr" "afs_space+88" "ufxregs" "ufs_regs" "ufxsvc" "ufs_svc" "ufxspace" "afs_space"
+         "ufxcorehead" "afs_core+872" "ufxobj" "afs_obj+24" "ufxpubop" "pubop" "ufxnew" "v21_new"
+         "ufxnew.cid0" "cid" "ufxnew.data0" "data" "ufxnew.len0" "len" "ufxprov" "afs_ticket_prov"
+         "ufxreq" "req" "ufxfold" "fold" "ufxgrant" "cap_fs_grant_row"))
 
   ;; Size and offset index of every ABI struct, for leaf-layout-drift.
   (def leaf-layout-index () -> (map str str)

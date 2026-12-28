@@ -1,6 +1,6 @@
 ;;; AlienOS Capstone Ring-3 AlienFS: freestanding MIR-verified Typed Alien-S leaves
-;;; for publication, compaction, and RPC validation/packing (user_cap_files_pub.inc +
-;;; user_cap_files_rpc.inc). Zero GC, zero SIMD/x87, zero external symbols.
+;;; for publication, compaction, and RPC validation/packing (run by
+;;; capstone_ufiles_exec_s.als). Zero GC, zero SIMD/x87, zero external symbols.
 
 (const-table CRC32C_NIB (array u32 16)
   (0x00000000 0x105ec76f 0x20bd8ede 0x30e349b1

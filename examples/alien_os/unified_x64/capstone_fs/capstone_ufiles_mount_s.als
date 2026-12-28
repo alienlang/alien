@@ -1,6 +1,6 @@
 ;;; examples/alien_os/unified_x64/capstone_fs/capstone_ufiles_mount_s.als -- Freestanding MIR-verified
 ;;; Typed Alien-S leaves for Ring-3 AlienFS superblock scanning, record replay, snapshot
-;;; consistency, and canonical Checkpoint decoding/validation (user_cap_files_mount.inc).
+;;; consistency, and canonical Checkpoint decoding/validation (run by capstone_ufiles_exec_s.als).
 ;;;
 ;;; Compiled standalone with:
 ;;;   ./build/alien --target x86-64-none --alien-s -Os --verify-ir --file <this> --out-obj <o>

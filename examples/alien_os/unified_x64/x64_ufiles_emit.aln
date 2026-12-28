@@ -1,12 +1,12 @@
 ;;; examples/alien_os/unified_x64/x64_ufiles_emit.aln -- Pure-Alien EM_X86_64 Ring-3 object emitter
-;;; for x64_ufiles.o (user_cap_files.c AlienFS service helpers, files_fsm, and user_main;
-;;; direct ELF relocations to service state/helpers; 0 SIMD/x87, 0 red-zone).
+;;; for x64_ufiles.o (AlienFS service policy helpers, files_fsm and user_main; direct ELF relocations to the
+;;; state in x64_ustore.o and the entry points in x64_ubind.o; 0 SIMD/x87, 0 red-zone).
 
 (module x64_ufiles_emit
   (import x64_asm_lib :as a)
   (export emit-ufiles-obj)
 
-  ;; External symbol table indices (eb = 16: 0=null, 1=.bss, 2..15=14 global fns).
+  ;; External symbol table indices (eb = 15: 0=null, 1=.bss, 2..14=13 global fns).
   ;; Policy tables: +0=g_fspol_cfg +1=g_ufiles_pol
   ;; Globals (+2..+32): S, B, G_CKPT, G_FRAME, G_PAD, g_commit_pl, g_v1_saw_aosk, g_v21_mode,
   ;;   g_store_halted, g_blk_gen, g_sp3_keys, g_sp3_nkeys, g_blk_buf, g_pend, g_pend_head,
@@ -14,7 +14,7 @@
   ;;   g_ring_tail, g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit,
   ;;   g_cache_blk, g_sb_next, g_store_uuid
   ;; Scalar g_* names are linker symbols into struct ufs_regs g_ufs (kabi_files.aln regs-defsyms).
-  ;; Functions (+33..+73): uapp3_op..handle_request
+  ;; Functions (+33..+71): uapp3_op..handle_request
   (def- ufiles-exts () -> (list (pair str bool))
     (a/ext-pairs
       (list "g_fspol_cfg" "g_ufiles_pol" "S" "B" "G_CKPT" "G_FRAME" "G_PAD" "g_commit_pl"
@@ -26,8 +26,7 @@
       (list "uapp3_op" "uapp3_files_step" "uapp_files_sys" "fs_files_init_heap" "fs_unpack_sb"
             "fs_files_prep_pol" "afs_mutate_ok" "afs_frame_check" "afs_blob_check" "u_memcpy"
             "u_memeq" "cap_fs_aosp1_view_ok" "cap_fs_aosbs1_view_ok" "cap_fs_grant"
-            "enc_checkpoint" "space_snap_bytes" "space_ordinary_bytes" "fs_sha256" "entries_root"
-            "space_root_cid" "blob_find" "blob_index" "maybe_compact" "v21_publish_state"
+            "enc_checkpoint" "space_snap_bytes" "space_ordinary_bytes" "fs_sha256" "blob_find" "blob_index" "maybe_compact" "v21_publish_state"
             "publish_op" "v21_wait_attach_keystore" "blk_flush_recovery" "v21_mount_region3"
             "blk_read_4k" "log_read_bytes" "scan_superblocks" "aosb1_leaf_cid" "apply_checkpoint"
             "apply_space_create" "apply_commit" "apply_snap_op" "scan_block"
@@ -202,7 +201,7 @@
       (a/x-cmp-ri (a/RAX) 1) (a/x-sete (a/RAX)) (a/x-add-ri (a/RSP) 184) (a/x-ret)
       (a/lbl "mo_0") (a/x-zero (a/RAX)) (a/x-add-ri (a/RSP) 184) (a/x-ret)))
 
-  ;; Part 2b: count_visible, enc_commit, sp3_advance_root.
+  ;; Part 2b: count_visible, enc_commit.
   (def- ufiles-part2b ((eb i64)) -> (list any)
     (list
       (a/lbl "count_visible")
@@ -245,21 +244,7 @@
       (a/lbl "ec_ok")
       (a/x-mov-rr (a/RDX) (a/RAX)) (a/x-mov-imm (a/RCX) 4096)
       (a/x-call-lbl "files_eval") (a/x-mov32-rr (a/RAX) (a/RAX))
-      (a/x-add-ri (a/RSP) 8) (a/x-ret)
-
-      (a/lbl "sp3_advance_root")
-      (a/x-push (a/RBX)) (a/x-sub-ri (a/RSP) 32)
-      (a/x-ld64-rip (a/RBX) (fx+ eb 2) 0) (a/x-add-ri (a/RBX) 648)
-      (a/x-mov-imm (a/RDI) 3) (a/x-zero (a/RSI)) (a/x-zero (a/RDX))
-      (a/x-zero (a/RCX)) (a/x-mov-rr (a/R8) (a/RSP))
-      (a/x-call-sym (fx+ eb 51))
-      (a/x-lea (a/RDI) (a/RBX) 152) (a/x-lea (a/RSI) (a/RBX) 184) (a/x-mov-imm (a/RDX) 32)
-      (a/x-call-sym (fx+ eb 42))
-      (a/x-ld64 (a/RSI) (a/RBX) 40) (a/x-add-ri (a/RSI) 1) (a/x-st64 (a/RBX) 40 (a/RSI))
-      (a/x-mov-imm (a/RDI) 3) (a/x-lea (a/RDX) (a/RBX) 152)
-      (a/x-mov-rr (a/RCX) (a/RSP)) (a/x-lea (a/R8) (a/RBX) 184)
-      (a/x-call-sym (fx+ eb 52))
-      (a/x-add-ri (a/RSP) 32) (a/x-pop (a/RBX)) (a/x-ret)))
+      (a/x-add-ri (a/RSP) 8) (a/x-ret)))
 
   ;; Part 3: files_fsm prologue, lio/mtbl/ltbl init, step loop, and act 1/2/6.
   (def- ufiles-fsm-head ((eb i64)) -> (list any)
@@ -354,14 +339,15 @@
       (a/x-ld32 (a/RCX) (a/RSP) 568) (a/x-st32 (a/RSP) 496 (a/RCX)) (a/x-st32-imm (a/RSP) 500 0)
       (a/x-zero (a/RDI)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "f5_2v2")
       (a/x-test-rr (a/RCX) (a/RCX)) (a/x-je "f5_2v2")
-      (a/x-mov-rr (a/RDI) (a/RAX)) (a/x-call-sym (fx+ eb 53))
+      (a/x-mov-rr (a/RDI) (a/RAX)) (a/x-call-sym (fx+ eb 51))
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-sete (a/RDI))
       (a/lbl "f5_2v2")
-      (a/x-lea (a/RSI) (a/RSP) 464) (a/x-lea (a/RDX) (a/RSP) 480) (a/x-lea (a/RCX) (a/RSP) 496)
-      (a/x-call-sym (fx+ eb 56)) (a/x-and-ri (a/RAX) 65535) (a/x-jmp "f5_2s")
+      ;; struct v21_new at [rsp+464]: cid[2], data[2], len[2]
+      (a/x-lea (a/RSI) (a/RSP) 464) (a/x-mov-imm (a/RDX) 40)
+      (a/x-call-sym (fx+ eb 54)) (a/x-and-ri (a/RAX) 65535) (a/x-jmp "f5_2s")
       (a/lbl "f5_2v1")
       (a/x-ld64 (a/RDI) (a/RSP) 552) (a/x-lea (a/RSI) (a/RSP) 504)
-      (a/x-call-sym (fx+ eb 57)) (a/x-and-ri (a/RAX) 65535)
+      (a/x-call-sym (fx+ eb 55)) (a/x-and-ri (a/RAX) 65535)
       (a/lbl "f5_2s")
       (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-ld64 (a/RAX) (a/RSP) 504) (a/x-st64 (a/R13) 56 (a/RAX))
       (a/x-ld64-rip (a/RAX) (fx+ eb 18) 0) (a/x-st64 (a/R13) 64 (a/RAX))
@@ -369,14 +355,14 @@
       (a/lbl "f5_o")
       (a/x-cmp-ri (a/RAX) 4) (a/x-jne "f5_5")
       (a/x-ld64 (a/RDI) (a/RSP) 560) (a/x-ld64 (a/RSI) (a/R13) 8) (a/x-ld32 (a/RDX) (a/RSP) 568)
-      (a/x-call-sym (fx+ eb 54))
+      (a/x-call-sym (fx+ eb 52))
       (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-jmp "ff_loop")
       (a/lbl "f5_5")
       (a/x-cmp-ri (a/RAX) 5) (a/x-jne "f5_mc")
       (a/x-call-lbl "rebuild_sp3_index")
       (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-jmp "ff_loop")
       (a/lbl "f5_mc")
-      (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-call-sym (fx+ eb 55))
+      (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-call-sym (fx+ eb 53))
       (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-jmp "ff_loop")))
 
   ;; Part 5a: files_fsm act==4 (io[0] == 0..7).
@@ -398,28 +384,28 @@
       (a/x-jmp "ff_loop")
       (a/lbl "f4_1")
       (a/x-cmp-ri (a/RAX) 1) (a/x-jne "f4_2")
-      (a/x-call-sym (fx+ eb 58)) (a/x-jmp "ff_loop")
+      (a/x-call-sym (fx+ eb 56)) (a/x-jmp "ff_loop")
       (a/lbl "f4_2")
       (a/x-cmp-ri (a/RAX) 2) (a/x-jne "f4_3")
-      (a/x-call-sym (fx+ eb 59)) (a/x-jmp "f4_i6")
+      (a/x-call-sym (fx+ eb 57)) (a/x-jmp "f4_i6")
       (a/lbl "f4_3")
       (a/x-cmp-ri (a/RAX) 3) (a/x-jne "f4_6")
-      (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-call-sym (fx+ eb 60)) (a/x-jmp "f4_i6")
+      (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-call-sym (fx+ eb 58)) (a/x-jmp "f4_i6")
       (a/lbl "f4_6")
       (a/x-cmp-ri (a/RAX) 6) (a/x-jne "f4_7")
       (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-lea-rip (a/RSI) (fx+ eb 14) 0)
-      (a/x-call-sym (fx+ eb 61)) (a/x-jmp "f4_i6")
+      (a/x-call-sym (fx+ eb 59)) (a/x-jmp "f4_i6")
       (a/lbl "f4_7")
       (a/x-cmp-ri (a/RAX) 7) (a/x-jne "f4_4")
       (a/x-ld64 (a/RDI) (a/R13) 8) (a/x-ld64-rip (a/RSI) (fx+ eb 5) 0)
-      (a/x-ld32 (a/RDX) (a/R13) 16) (a/x-call-sym (fx+ eb 62))
+      (a/x-ld32 (a/RDX) (a/R13) 16) (a/x-call-sym (fx+ eb 60))
       (a/lbl "f4_i6")
       (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-jmp "ff_loop")
       (a/lbl "f4_4")
       (a/x-cmp-ri (a/RAX) 4) (a/x-jne "f4_5")
       (a/x-st32-imm (a/RSP) 528 -1) (a/x-st32-imm (a/RSP) 536 0)
       (a/x-lea (a/RDI) (a/R12) 224) (a/x-lea (a/RSI) (a/RSP) 528) (a/x-lea (a/RDX) (a/RSP) 536)
-      (a/x-call-sym (fx+ eb 63))
+      (a/x-call-sym (fx+ eb 61))
       (a/x-movsx-32-64 (a/RAX) (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX))
       (a/x-ld32s (a/RAX) (a/RSP) 528) (a/x-st64 (a/R13) 56 (a/RAX))
       (a/x-ld32s (a/RAX) (a/RSP) 536) (a/x-st64 (a/R13) 64 (a/RAX))
@@ -461,29 +447,29 @@
       (a/x-st64 (a/RSP) 512 (a/RAX))
       (a/x-ld64-rip (a/RDI) (fx+ eb 5) 0) (a/x-add-ri (a/RDI) 65)
       (a/x-mov-rr (a/RSI) (a/RAX)) (a/x-lea (a/RDX) (a/RSP) 432)
-      (a/x-call-sym (fx+ eb 64))
+      (a/x-call-sym (fx+ eb 62))
       (a/x-lea (a/RDI) (a/RSP) 432) (a/x-ld64-rip (a/RSI) (fx+ eb 5) 0)
       (a/x-add-ri (a/RSI) 28) (a/x-mov-imm (a/RDX) 32) (a/x-call-sym (fx+ eb 43))
       (a/x-mov32-rr (a/RAX) (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "f4_8z")
       (a/x-ld64-rip (a/RDI) (fx+ eb 5) 0) (a/x-add-ri (a/RDI) 28)
       (a/x-ld64 (a/RSI) (a/R13) 16) (a/x-add-ri (a/RSI) 65) (a/x-ld32 (a/RDX) (a/RSP) 512)
-      (a/x-call-sym (fx+ eb 54)) (a/x-mov32-rr (a/RAX) (a/RAX))
+      (a/x-call-sym (fx+ eb 52)) (a/x-mov32-rr (a/RAX) (a/RAX))
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-setne (a/RAX)) (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-jmp "ff_loop")
       (a/lbl "f4_8z") (a/x-st64-imm (a/R13) 48 0) (a/x-jmp "ff_loop")
       (a/lbl "f4_8a")
       (a/x-cmp-ri (a/RCX) 41) (a/x-jne "f4_8s")
       (a/x-ld64-rip (a/RDI) (fx+ eb 4) 0) (a/x-ld64 (a/RSI) (a/R13) 40)
-      (a/x-call-sym (fx+ eb 65)) (a/x-jmp "f4_i6")
+      (a/x-call-sym (fx+ eb 63)) (a/x-jmp "f4_i6")
       (a/lbl "f4_8s")
       (a/x-ld64 (a/R8) (a/RDI) 16) (a/x-lea (a/RSI) (a/RDI) 28) (a/x-mov-rr (a/RDI) (a/R8))
       (a/x-ld32 (a/RDX) (a/R13) 24)
       (a/x-cmp-ri (a/RCX) 5) (a/x-jne "f4_8c")
-      (a/x-call-sym (fx+ eb 66)) (a/x-jmp "f4_i6")
+      (a/x-call-sym (fx+ eb 64)) (a/x-jmp "f4_i6")
       (a/lbl "f4_8c")
       (a/x-cmp-ri (a/RCX) 2) (a/x-jne "f4_8sn")
-      (a/x-ld64 (a/RCX) (a/R13) 16) (a/x-call-sym (fx+ eb 67)) (a/x-jmp "f4_i6")
+      (a/x-ld64 (a/RCX) (a/R13) 16) (a/x-call-sym (fx+ eb 65)) (a/x-jmp "f4_i6")
       (a/lbl "f4_8sn")
-      (a/x-call-sym (fx+ eb 68)) (a/x-jmp "f4_i6")
+      (a/x-call-sym (fx+ eb 66)) (a/x-jmp "f4_i6")
       (a/lbl "f4_9")
       (a/x-cmp-ri (a/RAX) 9) (a/x-jne "f4_10")
       (a/x-call-lbl "verify_policy_view") (a/x-mov32-rr (a/RAX) (a/RAX))
@@ -495,15 +481,15 @@
       (a/x-st32-imm (a/RSP) 528 1)
       (a/x-ld64 (a/RAX) (a/R13) 16) (a/x-cmp-ri (a/RAX) 1) (a/x-jne "f4_10w")
       (a/x-lea-rip (a/RDI) (fx+ eb 14) 0) (a/x-lea (a/RSI) (a/R12) 352)
-      (a/x-call-sym (fx+ eb 69)) (a/x-jmp "ff_loop")
+      (a/x-call-sym (fx+ eb 67)) (a/x-jmp "ff_loop")
       (a/lbl "f4_10w")
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-jne "f4_10m")
       (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-lea-rip (a/RSI) (fx+ eb 14) 0)
-      (a/x-call-sym (fx+ eb 70)) (a/x-cmp-ri (a/RAX) 1) (a/x-sete (a/RAX)) (a/x-jmp "f4_10s")
+      (a/x-call-sym (fx+ eb 68)) (a/x-cmp-ri (a/RAX) 1) (a/x-sete (a/RAX)) (a/x-jmp "f4_10s")
       (a/lbl "f4_10m")
       (a/x-ld32 (a/RDI) (a/R13) 8) (a/x-lea (a/RSI) (a/R12) 224)
       (a/x-lea-rip (a/RAX) (fx+ eb 31) 0) (a/x-ld32-idx (a/RDX) (a/RAX) (a/RDI) 4 0)
-      (a/x-lea (a/RCX) (a/RSP) 528) (a/x-call-sym (fx+ eb 71)) (a/x-movsx-32-64 (a/RAX) (a/RAX))
+      (a/x-lea (a/RCX) (a/RSP) 528) (a/x-call-sym (fx+ eb 69)) (a/x-movsx-32-64 (a/RAX) (a/RAX))
       (a/lbl "f4_10s")
       (a/x-st64 (a/R13) 48 (a/RAX)) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "ff_loop")
       (a/x-ld32s (a/RCX) (a/R13) 8) (a/x-shl-ri (a/RCX) 2)
@@ -511,7 +497,7 @@
       (a/x-ld32 (a/RAX) (a/RSP) 528) (a/x-st32 (a/RDX) 0 (a/RAX)) (a/x-jmp "ff_loop")
       (a/lbl "f4_11")
       (a/x-cmp-ri (a/RAX) 11) (a/x-jne "f4_13")
-      (a/x-call-sym (fx+ eb 72)) (a/x-jmp "ff_loop")
+      (a/x-call-sym (fx+ eb 70)) (a/x-jmp "ff_loop")
       (a/lbl "f4_13")
       (a/x-cmp-ri (a/RAX) 13) (a/x-jne "f4_hr")
       (a/x-ld32-rip (a/RAX) (fx+ eb 16) 0) (a/x-st64 (a/RSP) 512 (a/RAX))
@@ -526,7 +512,7 @@
       (a/lbl "f4_hr")
       (a/x-ld64 (a/RDI) (a/R13) 48) (a/x-ld64 (a/RSI) (a/R13) 56)
       (a/x-ld64 (a/RDX) (a/R13) 64) (a/x-ld64 (a/RCX) (a/R13) 72)
-      (a/x-ld64 (a/R8) (a/R13) 80) (a/x-call-sym (fx+ eb 73)) (a/x-jmp "ff_loop")
+      (a/x-ld64 (a/R8) (a/R13) 80) (a/x-call-sym (fx+ eb 71)) (a/x-jmp "ff_loop")
 
       (a/lbl "user_main")
       (a/x-sub-ri (a/RSP) 40)
@@ -535,28 +521,18 @@
       (a/x-mov-imm (a/RDI) 4) (a/x-zero (a/RSI)) (a/x-zero (a/RDX))
       (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-zero (a/R9))
       (a/x-call-lbl "files_fsm") (a/x-add-ri (a/RSP) 40) (a/x-ret)
-
-      ;; send_env_reply(rt, op, err, out, oid, pln, [8]=pl, [16]=dg, [24]=dc) -> files_reply(..., 0)
-      (a/lbl "send_env_reply")
-      (a/x-sub-ri (a/RSP) 40)
-      (a/x-ld64 (a/RAX) (a/RSP) 48) (a/x-st64 (a/RSP) 0 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/RSP) 56) (a/x-st64 (a/RSP) 8 (a/RAX))
-      (a/x-ld64 (a/RAX) (a/RSP) 64) (a/x-st64 (a/RSP) 16 (a/RAX))
-      (a/x-st64-imm (a/RSP) 24 0)
-      (a/x-call-lbl "files_reply") (a/x-add-ri (a/RSP) 40) (a/x-ret)
       (a/lbl "_end")))
 
-  ;; Emit x64_ufiles.o exporting AlienFS service helpers, files_fsm, user_main, and send_env_reply.
+  ;; Emit x64_ufiles.o exporting AlienFS service helpers, files_fsm and user_main.
   (def emit-ufiles-obj ((out-path str)) -> bool !fs
-    (let* ((eb 17)
+    (let* ((eb 15)
            (lk (a/asm-link (a/x-concat (list (ufiles-part1 eb) (ufiles-part2a eb) (ufiles-part2b eb)
                                              (ufiles-fsm-head eb) (ufiles-fsm-act5 eb)
                                              (ufiles-fsm-act4a eb) (ufiles-fsm-act4b eb)))))
            (lbls (at lk 2))
            (fnames (list "files_eval" "rebuild_sp3_index" "eff_policy" "sp3_quota_check"
                          "verify_policy_view" "files_reply" "obj_check" "fold_add" "mutate_ok"
-                         "count_visible" "enc_commit" "sp3_advance_root" "files_fsm" "user_main"
-                         "send_env_reply" "_end"))
+                         "count_visible" "enc_commit" "files_fsm" "user_main" "_end"))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 3 0 0))
                          (a/fn-syms-from-lbls fnames lbls nil)
                          (a/build-ext-syms (ufiles-exts) nil))))

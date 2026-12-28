@@ -1,7 +1,7 @@
 ;;; examples/alien_os/unified_x64/kabi_files.aln -- Ring-3 AlienFS service (dom_id = 3) ABI tables: store
 ;;; constants, on-heap state and FSM contexts shared with the Typed Alien-S modules
-;;; capstone_ufiles_{store,mount,rpc,v21}_s.als and user_cap_files_leaves.aln, and the C view of the emitted
-;;; service helpers.
+;;; capstone_ufiles_{store,mount,rpc,v21,exec}_s.als and with x64_ustore_emit.aln, which sizes the static storage from
+;;; them. The rendered C view only locks the numbers.
 
 (module kabi_files
   (import kabi_pins :as p)
@@ -21,39 +21,7 @@
     ("OM_CID" "8u") ("OM_TYPE" "40u") ("OM_CLS" "42u") ("OM_SEALED" "43u") ("OM_SINKS" "44u")
     ("OM_FOREIGN" "45u") ("OM_PEP" "46u") ("OM_OWNER" "54u") ("OM_SIZE" "62u") ("OM_LLEN" "94u")
     ("OM_LABEL" "96u") ("PEND_CAP" "8u") ("BLK_OK" "1") ("KS_BUF_VA" "(U_HEAP + 16384ull)")
-    ("V21_MAX_LIVE_BLKS" "24u") ("V21_MAX_CKPT_PARTS" "9u")
-    ;; Effect opcodes of struct ufs_fx: ucf_*_fx in user_cap_files_leaves.aln emits them, fx_exec / rpc_exec run them.
-    ("FX_NOP" "0u")  ;; result a0
-    ("FX_FAULT" "1u")  ;; failed region check or unknown action: fence the store and exit
-    ("FX_HALT" "2u")  ;; fence the store
-    ("FX_SYS" "3u")  ;; copy a5[0..a6) to a4, then sys3(a0, a1, a2, a3)
-    ("FX_COPY" "4u")  ;; copy a1[0..a2) to a0 and a4[0..a5) to a3; result a6
-    ("FX_SHA" "5u") ("FX_CID" "6u")  ;; (dst, src, len)
-    ("FX_CRC" "7u")  ;; copy a1[0..a2) to a0 when set; result CRC32C of the source when a3 is set, else 0
-    ("FX_BLK_RD" "8u")  ;; (block, dst)
-    ("FX_BLK_WR" "9u")  ;; (block, src, flush, digest slot or 0)
-    ("FX_BLK_2P" "10u")  ;; (block, src) two-phase write and verify
-    ("FX_SEND" "11u")  ;; (message, page to move or 0); m[10] takes the token
-    ("FX_RECV" "12u")  ;; (first m[] slot, page destination or 0)
-    ("FX_PAGE" "13u")  ;; copy received page a1 to a0 when set, then unmap it
-    ("FX_ADVANCE" "14u")  ;; (Space, descriptor)
-    ("FX_REJECT" "15u")  ;; FX_REPLY that takes the operation id from received page a5 and unmaps it
-    ("FX_SEAL" "16u") ("FX_FRAME_CHECK" "17u") ("FX_PAD_SPLIT" "18u") ("FX_PAD_PLAN" "19u") ("FX_WRAP" "20u")
-    ("FX_KS" "21u")  ;; (operation, length, compare): keystore outcome, or outcome == BOOT_OK when a2 is set
-    ("FX_KS_ABORT" "22u")  ;; abort the AOSK transaction, then fence the store
-    ("FX_ENTRIES" "23u") ("FX_SNAP_ENTRIES" "24u")  ;; (Space or snapshot, dst)
-    ("FX_SPACE_ROOT" "25u")  ;; (Space, generation, prev, entries, dst)
-    ("FX_GENESIS" "26u")  ;; (Space, dst)
-    ("FX_BLOB_CHECK" "27u") ("FX_CKPT_ENC" "28u") ("FX_CKPT_APPLY" "29u")
-    ("FX_BLOB" "30u")  ;; (cid, want, dst, capacity)
-    ("FX_V21_PUB" "31u")  ;; (count, cid 0, cid 1, data 0, data 1, length 0, length 1)
-    ("FX_POLICY" "32u")
-    ("FX_REPLY" "33u")  ;; (rtok, op, error, outcome, op_id, length, payload, diagnostic, descriptor?, ok?, exit code)
-    ("FX_PROV" "34u") ("FX_GRANT" "35u") ("FX_LABEL" "36u") ("FX_NAME" "37u") ("FX_INDEX" "38u")
-    ("FX_OBJ_CHECK" "39u") ("FX_EFF_POLICY" "40u") ("FX_FOLD" "41u") ("FX_COUNT" "42u") ("FX_MUTATE" "43u")
-    ("FX_BEGIN" "44u")
-    ("FX_PUBLISH" "45u")  ;; (meta, meta_len, deleted oid, cid, blob_len, reply_len, reply, advance root?)
-    ("FX_REFUSE" "46u")))
+    ("V21_MAX_LIVE_BLKS" "24u") ("V21_MAX_CKPT_PARTS" "9u")))
 
   ;; Service state: (name size (offset "C declaration") ...).
   (def files-structs () -> (list (list any))
@@ -65,10 +33,8 @@
      (88 "u32 prog_unit") (92 "u32 cache_blk") (96 "u32 pend_head") (100 "u32 pend_n") (104 "int store_halted")
      (108 "int v1_saw_aosk") (112 "int v21_mode") (116 "u32 res") (120 "u32 sb_next[2]")
      (128 "u8 store_uuid[16]"))
-    ("ufs_rg" 16 (0 "u64 base") (8 "u64 len"))
-    ("ufs_fx" 136 (0 "u64 op") (8 "u64 ret") (16 "u64 a0") (24 "u64 a1") (32 "u64 a2") (40 "u64 a3") (48 "u64 a4")
-     (56 "u64 a5") (64 "u64 a6") (72 "u64 a7") (80 "u64 a8") (88 "u64 a9") (96 "u64 a10") (104 "u64 fault")
-     (112 "u8 lit[24]"))
+    ;; g_ufs: the scalar state, then the scratch digests of the effect runners.
+    ("ufs_svc" 248 (0 "struct ufs_regs r") (144 "u8 dig[32]") (176 "u8 prev[32]") (208 "u8 ents[32]") (240 "u64 outc"))
     ("afs_obj" 376 (0 "u8 used") (1 "u8 sid") (2 "u16 meta_len") (4 "u32 res") (8 "u64 oid") (16 "u8 meta[360]"))
     ("afs_snap" 11000 (0 "u8 used") (1 "u8 name_len") (2 "u16 n") (4 "u32 res") (8 "u64 snap_id")
      (16 "u64 space_gen") (24 "u8 root[32]") (56 "u8 name[64]") (120 "u16 mlen[64]") (248 "u8 metas[64][168]"))
@@ -97,6 +63,7 @@
      (0 "u8 kind")  ;; 0 = none, 1 = BLOB + COMMIT, 2 = COMMIT, 3 = SNAP_OP
      (1 "u8 rtype") (8 "u64 sid") (16 "const u8 *blob") (24 "u32 blob_len") (32 "const u8 *blob_cid")
      (40 "const u8 *meta_pl") (48 "u32 meta_len"))
+    ("v21_new" 40 (0 "const u8 *cid[2]") (16 "const u8 *data[2]") (32 "u32 len[2]"))
     ("pub_ctx" 15048 (0 "u64 m[42]") (336 "u8 blk[4096]") (4432 "u8 sizes[256]") (4688 "u8 sb_raw[100]")
      (4788 "u8 uuid[16]") (4804 "u32 pad0") (4808 "const u8 *cids[512]") (8904 "u32 lens[512]")
      (10952 "u64 locs[512]"))
@@ -124,44 +91,8 @@
   ;; Linker options that let x64_ufiles.o address every `ufs_regs` field as g_<field>.
   (def regs-defsyms () -> (list str) (field-defsyms (cdr (cdr (car (files-structs)))) nil))
 
-  ;; Syscall and FSM call wrappers.
-  (def- files-macros () -> (list (list str))
-    '(
-    ("sys0(n)" "sys6((n), 0, 0, 0, 0, 0)") ("sys1(n, a)" "sys6((n), (a), 0, 0, 0, 0)")
-    ("sys2(n, a, b)" "sys6((n), (a), (b), 0, 0, 0)") ("sys3(n, a, b, c)" "sys6((n), (a), (b), (c), 0, 0)")
-    ("grant_for(dom, sid)" "cap_fs_grant((dom), (sid))")
-    ("fold_desc(f, op)" "afs_desc((op), (u32)(f)->cls, (u32)(f)->fgn, (u32)(f)->sinks)")
-    ("refuse_clean(r, err)" "((void)files_fsm(2, (r), 0, 0, 0, 0, 0, 0, (err), 0))")
-    ("begin_mutation(r, ab)" "((int)files_fsm(0, (r), 0, 0, 0, 0, 0, 0, (ab), 0))")
-    ("run_publication(r, op, bc, bl, pm, rl, rep)"
-     "((void)files_fsm(1, (r), (op), (bc), (bl), (pm), (rl), (rep), 0, 0))")))
-
-  ;; Pure-Alien Ring-3 helpers (x64_uapp_rt.o, x64_ufiles.o).
-  (def- files-protos () -> (list str)
-    '("i64 sys6(i64, u64, u64, u64, u64, u64)"
-      "i64 cap_sys_send(u64, u64, u64, u64, u64 *)"
-      "i64 cap_sys_keystore(u64, u64, u64, u64, u64 *)"
-      "i64 cap_sys_recv(int, u64 *, u64 *, u64 *, u64 *)"
-      "void u_memset(void *, u8, size_t)"
-      "void u_memcpy(void *, const void *, size_t)"
-      "i64 files_fsm(u64, const struct req *, struct pubop *, const u8 *, u32, const u8 *, u16, const u8 *,
-         u32, u64 *)"
-      "i64 files_reply(u64, u16, u16, u64, u64, u16, const u8 *, u64, u64, u64)"
-      "int rebuild_sp3_index(void)"
-      "int verify_policy_view(void)"
-      "int obj_check(u32, const struct cap_fs_grant_row *, u64, const u8 *, u64, u64)"
-      "int mutate_ok(const struct req *, const struct cap_fs_grant_row *, u64, u64, u64, u64, u64, u64, u64,
-         u64, u64, u64, u64)"
-      "void eff_policy(u64, const u8 *, u64 *, u64 *, u64 *, u64 *)"
-      "void fold_add(struct fold *, u64, const u8 *)"
-      "void sp3_advance_root(void)"
-      "u32 count_visible(u32, u64, u64, struct fold *)"
-      "u32 enc_commit(const u8 *, u16, u64)"))
-
-  ;; C view of the Files service (after capstone_policy_tables.h).
+  ;; C view of the Files service: the C compiler checks every constant, size and offset. No C code includes it.
   (def files-abi-h () -> str
     (r/header "ALIENOS_FILES_ABI_H"
-      (list "#include \"unified_abi.h\"\n\nstruct cap_fs_grant_row;\n"
-            (r/consts (files-consts)) (r/pins (p/files-pins)) (r/structs (files-structs))
-            (r/objects '(("struct pend_msg g_pend[8]" 320) ("struct ufs_regs g_ufs" 144))) (r/protos (files-protos))
-            (r/macros (files-macros))))))
+      (list "#include \"unified_abi.h\"\n\n" (r/consts (files-consts)) (r/pins (p/files-pins)) (r/structs (files-structs))
+            (r/objects '(("struct pend_msg g_pend[8]" 320) ("struct ufs_svc g_ufs" 248)))))))
