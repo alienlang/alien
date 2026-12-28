@@ -1,11 +1,12 @@
 # Pure-Alien `alien-ml-rt` Design: A Native Runtime Under `ext/ml/rt_aln/`
 
-**Status:** draft v9 (Round 6), under design review. This draft gives every mechanism an owner that
-exists when the work happens, and it separates what Typed Alien-S does today from the Tier-3
-compiler work that has to land first.
+**Status:** v10. Draft v9 merged after its Round 6 review. V10 syncs the doc with the landed tree and changes
+two contract facts: the shared library exports `93` symbols, and nine C-family files outlive the cutover.
 **Scope:** `ext/ml/rt_aln/`, `tests/ml/rt_aln/`, the build rules that produce both artifacts, and the legacy
 files the cutover deletes.
 **Baseline:** `5d0a3379aa`, counted as section 1.2 describes.
+**Landed snapshot:** `68ebb2edf0`. Statements about what has landed describe that commit. Section 2 lists which
+paths exist there. A path marked planned doesn't exist yet.
 **Companions:** [design review](../../design-review.md), [Pure-Alien GPU stack](alien-pure-aln-gpu-design.md),
 [hosted daemon prototype](daemon-control-plane-aln-proto.md), [ML internals](../../internals/ml-internals.md).
 
@@ -19,10 +20,13 @@ the ones that didn't go well.
 
 ## At a Glance
 
-- **`6.5x` to `10.9x` less production source** is the target, production measured against production. The
+- **`6.2x` to `10.1x` less production source** is the target, production measured against production. The
   roughly `239K` lines of C host and C-ABI leaf mirrors become a `20K` to `35K` line native runtime plus the
-  `1,853` retained lines of public headers and Metal boundary. Section 1.2 gives the full-perimeter ratio
+  `3,652` retained lines of public headers and SDK adapters. Section 1.2 gives the full-perimeter ratio
   beside it, with replacement tests counted.
+- **The landed runtime misses that target today, at about `1.7x`.** `ext/ml/rt_aln/` holds `132,991` lines, `3.8x`
+  the `35K` ceiling, before `bridge/` and `wire/` exist. Under section 1.2 that stops the phase for a design
+  decision, which is still open.
 - **Flat foreign state, not heap state.** Everything that outlives one call lives in `malloc` memory behind
   named locks, anchored by a small Typed Alien-S object, because each OS thread owns a private GC heap and
   the only GC-rooted handles stop at `62` per thread.
@@ -32,9 +36,10 @@ the ones that didn't go well.
 
 Two limits belong up front. The compiler can't yet guard a mapping, gate an attach-in-progress fork, call a
 driver function pointer from Typed Alien-S, or export the DW stream ABI, so section 3.6 names one Tier-3
-compiler and runtime prerequisite that gates the Phase 1 shared-library cutover. Metal also stays behind its
-existing thin Objective-C SDK boundary, since `MTLSize` crosses Objective-C methods by value. Calling either
-one solved in Pure Alien today would be false, and section 1.5 says exactly which pieces a spike did prove.
+compiler and runtime prerequisite that gates the Phase 1 shared-library cutover. Vulkan and Metal also stay
+behind five thin C and Objective-C SDK adapter files; for Metal the reason is that `MTLSize` crosses Objective-C
+methods by value. Calling either limit solved in Pure Alien today would be false, and section 1.5 says exactly
+which pieces a spike did prove.
 
 ## 1. Goal and Scope
 
@@ -70,10 +75,19 @@ manifest before any sizing decision depends on it, rather than waiting for Phase
   matches `166` files at `122,970` lines, and the two builders add `2,695` lines.
 - `ext/ml/kernels/` held `277` `emit_*.aln` files at the baseline, `273` of them using explicit `any`.
   `emit_ml_ptx.aln` emits `69` headers and `emit_ml_ptx_w3e.aln` emits `29`, for `93` unique PTX headers.
-  Topic-folder moves since then changed paths, which is exactly why the manifest carries paths and the
-  gates don't.
+  Topic-folder moves since then changed paths (`emit_ml_ptx_w3e.aln` now sits in `emit_llm_mods/`), which is
+  exactly why the manifest carries paths and the gates don't.
 - Under `tests/ml/`, `126` suites both reference a leaf object and emit C, at `132,006` lines. The manifest
   pins the selection predicate, so that count becomes reproducible instead of approximate.
+
+The same count at the landed snapshot shows that the legacy side hasn't shrunk yet, because the new runtime lands
+beside it:
+
+- **Legacy:** `173` root C and header files at `142,069` lines, `165` non-builder leaf files plus the two builders
+  (`166` leaf-pattern files at `124,672` lines including `build_rt_lib_leaves.aln` at `819` lines, and `2,817` lines
+  across the two builders).
+- **New production:** `183` `.aln` and `.als` files at `132,991` lines under `ext/ml/rt_aln/`.
+- **New tests:** `135` files at `108,361` lines under `tests/ml/rt_aln/`, against the `25K` budget below.
 
 The counting rules are part of the manifest. Production, tests, retained dependencies, generated output,
 and relocated code each get their own line, moved helpers count where they land, and the `35K` budget covers
@@ -84,24 +98,30 @@ Both ratios therefore use one perimeter on each side, and neither one double-cou
 copy:
 
 - **Production to production:** roughly `239K` lines (`115K` C host plus `124K` leaf mirrors) become `20K` to
-  `35K` lines under `ext/ml/rt_aln/` plus `1,853` retained lines (the three public headers at `1,131` and
-  `rt_metal_ops.m` at `722`) and the bounded C11 prologue asset from section 3.5. That's `6.5x` to `10.9x`.
+  `35K` lines under `ext/ml/rt_aln/` plus `3,652` retained lines (the three public headers at `1,131` and the
+  five SDK adapter files at `2,521`) and the bounded C11 prologue asset from section 3.5. That's `6.2x` to
+  `10.1x`. The held Blackwell header adds `546` lines until section 3.8 releases it.
 - **Full perimeter to full perimeter:** roughly `355K` lines, which add the `116K` of C-emitting leaf suites,
   become that same production total plus a `15K` to `25K` line budget for the differential harness and its
-  replacement suites. That's `5.7x` to `9.6x`. The test budget is a budget rather than a hope, so a phase
+  replacement suites. That's `5.6x` to `9.2x`. The test budget is a budget rather than a hope, so a phase
   that projects past `25K` of replacement tests stops for the same design decision as one that misses `35K`.
 
 The generated manifest recomputes every one of those numbers from paths before Phase 1 exits. If the manifest
 moves a ratio, this doc takes the manifest's number.
+
+Both landed counts are past their stop limits: production is `3.8x` its ceiling and tests are `4.3x` theirs. V10
+records that and leaves both budgets alone. Shrinking the runtime or changing a budget is a reviewed design
+decision, and the cutover waits for it.
 
 ### 1.3 In scope and out of scope
 
 In scope:
 
 - The daemon, its `V1` protocol, its shared-memory ring, its CLI, and its environment.
-- `libalien_ml_rt.so`, where three headers declare `90` entry points (`66` in `rt_ffi_api.h`, `13` in
-  `rt_dlpack.h`, `11` in `rt_dw_stream.h`) and the built library exports `92` symbols. The two extras are
-  `alien_ml_ffi_live_state` and `alien_ml_test_shampoo_reg_stats`, and both stay exported.
+- `libalien_ml_rt.so`, which exports `93` symbols, listed in Appendix B. Three headers declare `90` of them (`66`
+  in `rt_ffi_api.h`, `13` in `rt_dlpack.h`, `11` in `rt_dw_stream.h`). The legacy C library adds
+  `alien_ml_ffi_live_state` and `alien_ml_test_shampoo_reg_stats`, for `92`, and both stay exported. The new
+  library adds one more, `alien_ml_bridge_dispose`, its own disposal entry point.
 - CPU execution, checkpoint and bulk IO, CUDA and Hopper execution, distributed collectives, and the engine
   bridges the daemon serves today.
 - The shipped target matrix: Linux x86-64 and AArch64 with CPU, CUDA, and Vulkan, plus Darwin AArch64 with
@@ -192,13 +212,35 @@ Phase 1 has to reproduce each result in tree before depending on it.
 
 Every directory holds at most `50` direct files, with no grace for new code.
 
-- **Phase 1:** `ffi/`, `core/`, `wire/`, `bridge/`, `smoke/`, `build/`. The Typed Alien-S objects for state
-  anchoring, signals, and deleters land here too, because Phase 2 can't be built on an unproven link route.
-- **Phase 2:** `cpu/` and `io/`, then `cuda/`, `hopper/`, `dist/`, and `submods/`. `cpu/simd_kernels.als`
-  is the only SIMD boundary, and `submods/` bridges engines plus the Vulkan backend and the retained Metal
-  SDK boundary.
-- **Tests:** `tests/ml/rt_aln/`, split by the same families and wired into a runner in the commit that adds
-  them.
+Large families split into topic folders named after the family, so `cuda/` doesn't have to hold all of them.
+
+**Landed under `ext/ml/rt_aln/`,** `18` folders with `183` source files:
+
+- `builder/` (`5`): the staged build in `builder/runtime_build_pure.aln`, the ELF audit in `builder/runtime_build_elf.aln`, the Valgrind gate, and the
+  A-B-B-A statistics. The design first called this folder `build/`.
+- `core/` (`7`): `dist_io_ops.aln`, `exact_f32_parse.aln`, `fork_guard.aln`, `plan_ptr_patch.aln`,
+  `ptx_disk_cache.aln`, and the SDK adapter helpers `metal_as_helpers.als` and `vulkan_as_helpers.als`.
+- `cpu/` (`43`): CPU verbs, `cpu/static_dispatch.aln`, the temporary `cpu/rt_iface.aln`, and the SIMD tier.
+  `cpu/simd_kernels.aln` is the portable kernel interface, and the wide kernels sit in `simd_*.als` files beside it.
+- `io/` (`14`): checkpoints, Safetensors, GGUF, NPY, DLPack, the ring, the wire codec, and `io/path_guard.aln`.
+- `cuda/` (`31`): the `cuda_attn*`, `cuda_core_vision*`, `cuda_kv*`, `cuda_llm*`, and `cuda_optim*` families and
+  `cuda_ptx_catalog.aln`. These five families don't have folders of their own yet.
+- Split-out CUDA families: `cuda_async_ckpt/` (`5`), `cuda_cublas/` (`2`), `cuda_cublaslt/` (`4`), `cuda_dlpack/`
+  (`1`), `cuda_dyn_emb/` (`5`), `cuda_ffi_abi/` (`5`), `cuda_frontier_llms/` (`5`), `cuda_moe/` (`3`), and
+  `cuda_recsys_ext/` (`4`).
+- `dist/` (`16`), `engines/` (`10`), `hopper/` (`11`), and `submods/` (`12`): NCCL and host reduction, the engine
+  bridges, Hopper and Blackwell routes, and the daemon CLI and accept loop with the Vulkan and Metal backends.
+
+**Planned, not in the tree yet:**
+
+- `ffi/`, `wire/`, `bridge/`, and `smoke/`. The landed builder already names its two missing entry points,
+  `wire/cli_entry.aln` and `bridge/libalien_ml_rt_exports.aln`, and fails closed without them, so neither
+  artifact builds today.
+- In `core/`: `core/checked_size.aln`, `core/path_guard.aln`, `core/state_anchor.als`, `core/dlpack_deleter.als`,
+  `core/sigbus_guard.als`, and the other modules section 3.3 names. The Typed Alien-S objects land in Phase 1,
+  because Phase 2 can't be built on an unproven link route.
+
+**Tests** live in `tests/ml/rt_aln/` (topic subdirs plus top-level legacy files, actively migrating into subdirs as suites land). `tests/ml/run_ml_tests.aln` discovers them.
 
 Dependencies run one way. `ffi/` imports nothing here, `core/` imports `ffi/`, verb families import `core/`,
 and `wire/` and `bridge/` sit on top. The build gate checks the import graph rather than trusting review.
@@ -255,16 +297,15 @@ binary on its own and a load-path dependency is a deployment change nobody asked
 
 - Each artifact stays at or below `12,582,912` bytes, which puts the deployed pair at or below `25,165,824`
   bytes. Both numbers appear in the gate output, so nobody has to infer one from the other.
-- Phase 1 adds `--emitter-only` to the checker before Phase 1 exits, since the current tool rejects the
-  option outright. That mode fails closed with a nonzero exit when `--bin` or `--lib` is missing, when a
-  named path doesn't exist, or when either artifact isn't a regular file. It never prints `[SKIP]` and exits
-  zero, which is what the current unbuilt-artifact path does.
+- `check-ml-rt-size.aln --emitter-only` has landed. It exits nonzero when neither `--bin` nor `--lib` is given or
+  when a named artifact is missing, and it never turns an unbuilt artifact into a `[SKIP]`. It accepts one artifact
+  alone, so the cutover gate has to pass both.
 - The standing downward-only compilation and header budgets stay independent of this ceiling. Meeting the new
   aggregate doesn't excuse a tracked file that grew.
 
 ### 3.2 `ffi/`: foreign calls and full-width handles
 
-Files: `dl_loader`, `cuda_driver`, `cuda_vmm_ipc`, `cublaslt`, `nccl`.
+Planned files: `dl_loader`, `cuda_driver`, `cuda_vmm_ipc`, `cublaslt`, `nccl`.
 
 - `dl_loader` declares `dlopen`, `dlsym`, `dlclose`, `dladdr`, and `dlerror` through `extern-c`. Everything
   else resolves symbols through it and calls them with `(call-c-fn ...)`. A missing library and a missing
@@ -293,7 +334,7 @@ Handles split by type, since one convention can't describe them all:
   keep holding them as `i64`. Phase 1 tests zero, `UINT64_MAX`, the fixnum boundary, and high-bit values
   before families adopt the interface.
 
-**Checked geometry has one owner, `core/checked_size.aln`.** Full-width transport didn't protect any of
+**Checked geometry has one owner, `core/checked_size.aln` (planned).** Full-width transport didn't protect any of
 this, since `(fx* 288230376151711744 8)` prints `0` and a wrapped zero passes every later bound. So no
 module computes a request size, element count, shape product, stride, offset, byte extent, or allocation
 length with raw `fx*`, `fx+`, `fx-`, or wrapping `i64` arithmetic, and section 5 makes that a gate rather
@@ -317,9 +358,9 @@ translate at this boundary. Nothing above `ffi/` sees a raw `CUresult`.
 
 ### 3.3 `core/`: flat state, threads, and lifetime
 
-Files: `error`, `checked_size`, `path_guard`, `device`, `context`, `stream`, `event`, `cuda_graph`, `mem_pool`, `tensor_table`,
-`ptx_module`, `kernel_launch`, `ptx_registry`, `dlpack`, `arena_planner`, `rt_state`, plus the Typed Alien-S
-objects named below.
+Planned files: `error`, `checked_size`, `path_guard`, `device`, `context`, `stream`, `event`, `cuda_graph`,
+`mem_pool`, `tensor_table`, `ptx_module`, `kernel_launch`, `ptx_registry`, `dlpack`, `arena_planner`, `rt_state`,
+plus the Typed Alien-S objects named below. Section 2 lists the `core/` modules that have landed.
 
 All long-lived state is flat foreign memory. Sessions, plans, graphs, tensor tables, the module and PTX
 caches, DLPack refcounts, fork state, thread-local error text, and every lock live in `malloc` allocations
@@ -328,7 +369,7 @@ duration of one call, and nothing stores a GC string, closure, or registry entry
 read it. PTX caches hold bytes and lengths, and callers copy out under the cache lock or take a retained
 reference to an immutable flat entry.
 
-A small Typed Alien-S object, `core/state_anchor.als`, makes that state findable. It compiles with
+A small Typed Alien-S object, `core/state_anchor.als` (planned), makes that state findable. It compiles with
 `--allow-static-mut`, holds the process root word and an atomic state word, and stays hidden in both
 artifacts. The spike proved that much today, including publishing a root with a compare-and-swap and reading
 it back exact from threads that never attached. It didn't prove a mutex, because Typed Alien-S can't yet
@@ -361,7 +402,7 @@ say whether it was mid-initialization when the fork happened.
 - **Lifetimes are explicit.** Streams, events, graphs, modules, pool blocks, and exports each have one owner
   and one release path, and teardown runs them in a fixed order. Finalizers don't release device resources.
 
-**DLPack deleters free their own buffer, in the deleter.** `core/dlpack_deleter.als` is a freestanding
+**DLPack deleters free their own buffer, in the deleter.** `core/dlpack_deleter.als` (planned) is a freestanding
 Typed Alien-S function whose address comes from `const-ptr-table`, so it needs no thread attachment and runs
 on threads Alien never saw. There's no reaper queue in this design and no
 release that waits for a future call, since a queue drained only on export entry would leak the last buffer
@@ -468,23 +509,21 @@ and parent-death shutdown on both implementations, including an unchanged ring c
 - The library installs no termination handler, since a host process owns its own.
 
 **Runtime accesses to file mappings go through a guarded copy with per-thread state.** `core/sigbus_guard.als`
-owns the handler, the chain records, and both a guarded read and a guarded write-back, because in-place updates
-of mapped tables fault exactly like reads do. Several workers can sit inside the guard at once, so the armed
-flag and jump buffer can't be process-wide. Typed Alien-S thread-local storage is Local-Exec and fails to link
-with `-shared` by design, which a probe confirmed, so the guard keeps its record behind a `pthread_key_t`
-created once by the loader-time initializer (never deleted while
-the library is loaded) and reached through `pthread_getspecific`. That record holds the armed flag, the jump
-buffer, and the chaining depth. POSIX does not standardize `pthread_getspecific` as async-signal-safe, so this
-design relies on glibc (Linux) and libpthread (Darwin) lock-free TSD slot reads for an already-created key:
-Phase 1 on Linux and Phase 2 on Darwin verify that assumption under signal stress (including with >= 32 keys allocated by
-the host), allocates and installs a thread's record via `pthread_setspecific` strictly outside signal context
-before arming, and clears the armed flag before any thread-exit destructor runs, so a thread with no record is
-unarmed by construction. The runtime doesn't
-install an alternate stack, since `SA_ONSTACK` in the legacy code means the handler uses the host's when the
-host set one. The jump stays inside that
-freestanding object and never crosses an Alien frame, and kernels never dereference a mapping directly, since
-the runtime stages the chunks it needs into private memory first and writes results back through the guarded
-write.
+(planned) owns the handler, the chain records, and both a guarded read and a guarded write-back, because
+in-place updates of mapped tables fault exactly like reads do. Several workers can sit inside the guard at once,
+so the armed flag and jump buffer can't be process-wide. Typed Alien-S thread-local storage is Local-Exec and
+fails to link with `-shared` by design, which a probe confirmed, so the guard keeps its record behind a
+`pthread_key_t` created once by the loader-time initializer (never deleted while the library is loaded) and
+reached through `pthread_getspecific`. That record holds the armed flag, the jump buffer, and the chaining
+depth. POSIX does not standardize `pthread_getspecific` as async-signal-safe, so this design relies on glibc
+(Linux) and libpthread (Darwin) lock-free TSD slot reads for an already-created key: Phase 1 on Linux and Phase
+2 on Darwin verify that assumption under signal stress (including with >= 32 keys allocated by the host),
+allocates and installs a thread's record via `pthread_setspecific` strictly outside signal context before
+arming, and clears the armed flag before any thread-exit destructor runs, so a thread with no record is unarmed
+by construction. The runtime doesn't install an alternate stack, since `SA_ONSTACK` in the legacy code means the
+handler uses the host's when the host set one. The jump stays inside that freestanding object and never crosses
+an Alien frame, and kernels never dereference a mapping directly, since the runtime stages the chunks it needs
+into private memory first and writes results back through the guarded write.
 
 The guard keeps the legacy semantics in `rt_common.h`, which `rt_sigbus_init`, `rt_sigbus_handler`, and
 `rt_sigbus_uninstall_and_drain` define and `tests/ml/rt_cuda/m21_rt_guard_sigbus.aln` exercises:
@@ -515,7 +554,9 @@ inside a managed body is far too late, because a fork during `pthread_key_create
 already left the child with inherited initialization state and no thread to finish it. The idle child has its
 own problem: Alien's fork-join pool for `par-let` is inherited without its threads, so pooled work in the child
 hangs even when nobody held a lock. Section 3.6 makes both part of the Tier-3 prerequisite, and this section
-freezes what that work has to deliver.
+freezes what that work has to deliver. `core/fork_guard.aln` has landed the runtime's half: the fork record, the
+idle and busy states, and the prepare, parent, and child steps. Registering the handlers, checking before a thread
+attaches, and resetting the pool still need the compiler runtime.
 
 - Generated export trampolines check a raw fork record before `rt_lib_attach_tc_slow`, before any
   `pthread_key_create`, and before touching a lock. The record holds the owner process id and a generation, and
@@ -591,9 +632,15 @@ quietly.
 
 ### 3.5 `wire/`: protocol, ring, CLI, and environment
 
-Files: `verb_registry`, `wire_protocol`, `plan_exec`, `transport`, `core_verbs`, `elem_verbs`, `cli_main`.
+Planned files: `verb_registry`, `wire_protocol`, `plan_exec`, `transport`, `core_verbs`, `elem_verbs`, `cli_main`.
 Dispatch maps a verb name to an integer tag and matches on it statically, so handlers stay ordinary
 definitions with their own effects and the dispatcher needs no `!dyn`.
+
+`cpu/static_dispatch.aln` has landed that shape for `126` CPU verbs in eight modules (`bf16`,
+`fast_lowbit_gemm`, `fp8`, `mt_accel`, `ops`, `quant_extra`, `tbe`, and `thread_pool`). It stores no handler
+closures, and its differential test matches the registry on `126/126` verbs for success, errors, and poison. The
+other CPU verb modules still register closures through `cpu/rt_iface.aln` and have to move to tags before that
+adapter goes away.
 
 - A request is `V1 <req_id> <VERB>` plus arguments, LF terminated, and the `V1` isn't optional. Replies are
   `OK <req_id>` with an optional payload, or `ERR` with request id, operation index, code, and message.
@@ -667,11 +714,12 @@ text dispatcher in the legacy layout and a per-verb check is a check somebody fo
   lets a client detect death by `SIGKILL` inside its wait slices. Waits use cross-process futexes on Linux
   and the documented polling equivalent elsewhere.
 
-**One path capability confines every client-supplied path.** `core/path_guard.aln` carries the whole
+**One path capability confines every client-supplied path.** `core/path_guard.aln` (planned) carries the whole
 `rt_path_guard.h` contract, since `O_NOFOLLOW` on the last component says nothing about how the parent
 descriptor was obtained. Every verb and C-ABI entry that opens, creates, reads, writes, stats, or unlinks a
 client path goes through it, including bulk and checkpoint IO, safetensors and Parquet readers and their index
 and shard followups, blob paths, profile export, and PTX file loads. Section 5 bans direct opens outside it.
+`io/path_guard.aln` has landed the confinement for Linux CPU IO only, and it moves into `core/` in Phase 1.
 
 - A relative path resolves under the session directory. An absolute path has to stay lexically inside the
   session directory, `/tmp`, `$TMPDIR` when it isn't `/`, or one of up to `16` colon-separated
@@ -757,9 +805,18 @@ already treats them as permanent, and the build compiles the bridge against them
 The one change to the retained headers is the comment of `alien_ml_ffi_last_error`, which names the exception
 of section 3.4. No signature and no layout changes.
 
-- The symbol gate compares dynamic symbols against a per-platform manifest. On Linux that's the `92` ML
-  symbols and nothing else, because the version script keeps the `19` `alien_*` lifecycle and ext-bytes
+- The symbol gate compares dynamic symbols against a per-platform manifest. On Linux that's the `93` ML symbols
+  in Appendix B and nothing else, because the version script keeps the `19` `alien_*` lifecycle and ext-bytes
   symbols local rather than asking reviewers to allowlist them. Internal and leaf globals don't leak either.
+  `tests/ml/rt_aln/core/p3_ml_shared_abi_test.aln` pins `92` names for the C library and `93` for the new one.
+- The landed builder doesn't meet that contract yet. `shared-exports` in `builder/runtime_build_pure.aln` returns
+  `104` names: the `93`, plus the `11` `alien_ml_dw_*` names the compiler accepts, which the linker aliases to
+  `rt_dw_*`. Three files enforce both spellings today: `builder/runtime_build_pure.aln` (both `shared-exports` and
+  the alias pairs passed into the audit), `builder/runtime_build_elf.aln` (which requires both names of each alias
+  pair in the dynamic symbol table), and `tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln`. Before cutover
+  all three have to move together so those `11` names stay local and the `93` symbol check passes.
+- No public header declares `alien_ml_bridge_dispose`, and nothing implements it until `bridge/` lands. The
+  per-export manifest has to give it an ownership rule and a poison disposition like every other export.
 - A per-export manifest references the header contract and pins status, error lifetime, caller-visible writes,
   and ownership. Symbol parity alone doesn't prove any of that.
 - The C API has two result channels. `alien_ml_ffi_rpc` returns `RT_FFI_OK` with an `ERR` line for a protocol
@@ -773,7 +830,7 @@ of section 3.4. No signature and no layout changes.
 **Compiler and runtime prerequisite, Tier 3, gating the Phase 1 shared-library cutover.** Probes settled what
 exists today, so this list doesn't ask for anything the compiler already does. Typed Alien-S has static
 storage and atomics behind `--allow-static-mut`, it takes a leaf address through `const-ptr-table` on ELF64
-Linux (not yet on Mach-O Darwin, which fails closed today), and
+Linux and through read-only `static-data` with `leaf-addr` on ELF64 and Mach-O, and
 `--link-shared` links an `.als` object through `--link-lib`. Calling `free` through `extern-leaf` even works
 in a spike, but it emits an undefined `xa_leafsig_free_*` companion, so `-Wl,-z,defs` rejects the production
 link. A spike that links without `-z defs` hasn't proved a shippable library, and building on an undefined
@@ -793,14 +850,17 @@ signature companion would be exactly the kind of quiet workaround this design is
   without opening reserved prefixes, since `export-c` rejects `rt_` and Typed Alien-S rejects an `alien_`
   leaf name. `u8`, `u16`, `i8`, and `i16` export returns come with it, using the masking rules `call-c-fn`
   already applies.
-- **Mach-O leaf addresses (gating Darwin Phase 2):** `const-ptr-table` (or direct `leaf-addr`) on
-  `aarch64-apple-darwin` Mach-O objects so `core/dlpack_deleter.als`, `core/sigbus_guard.als`, and the Darwin
-  self-pipe signal handler can take freestanding function addresses on macOS without C shims.
+- **Mach-O leaf addresses (gating Darwin Phase 2):** the compiler half has landed. Read-only `static-data` accepts
+  `(leaf-addr f)` on `aarch64-apple-darwin`, while `const-ptr-table` is still refused there. Darwin Phase 2 still
+  has to link and run `core/dlpack_deleter.als`, `core/sigbus_guard.als`, and the self-pipe signal handler on
+  macOS through that route without C shims.
 - **DW aggregates, both directions:** by-value aggregate returns for `rt_dw_source_file_open`,
-  `rt_dw_source_fd_open`, and `rt_dw_source_mem_open`, which hosted `--lib` exports reject today. The
-  by-value parameter in `rt_dw_stream_create(rt_dw_source_t)` already compiles as a `c-struct` parameter, and
-  a C caller passed a `32` byte source between two pointers and got the right field back, so that direction
-  needs qualification rather than new lowering. Neither direction becomes a hidden pointer in the public ABI.
+  `rt_dw_source_fd_open`, and `rt_dw_source_mem_open`, which hosted `--lib` exports reject today. Typed Alien-S
+  leaves can now return a C aggregate over `16` bytes on both ABIs, so a freestanding entry is a possible route
+  once the `rt_dw_*` names can be exported. The by-value parameter in `rt_dw_stream_create(rt_dw_source_t)`
+  already compiles as a `c-struct` parameter, and a C caller passed a `32` byte source between two pointers and
+  got the right field back, so that direction needs qualification rather than new lowering. Neither direction
+  becomes a hidden pointer in the public ABI.
 
 Phase 1 proves all of it with real calls on x86-64 SysV and AArch64 AAPCS64 against the unchanged
 `rt_dw_stream.h`, including a source vtable opened, consumed by create, and closed by the runtime, source
@@ -855,10 +915,14 @@ first managed call may map a context and collect, and no gate measures that call
 - **Linux x86-64 and AArch64** cover CPU, CUDA, and Vulkan. AArch64 cross-compilation and a CPU differential
   run belong to Phase 1 exit, not Phase 3, because the `.als` objects and the SIMD boundary have to work there
   before families assume them.
-- **Darwin AArch64** keeps `rt_metal_ops.m` as a thin Objective-C SDK boundary outside `ext/ml/rt_aln/`, called
-  through `ffi/`, with Metal and Foundation linked and an `@rpath` install name. Pure Alien can't express
-  `MTLSize` by value into Objective-C methods today. An `objc_msgSend` spike may revisit that later, and this
-  design doesn't wait for it.
+- **SDK adapters:** `rt_vulkan_ops.c`, `rt_vulkan_ops.h`, `rt_vulkan_spirv.h`, `rt_metal_ops.m`, and
+  `rt_metal_ops.h` stay outside `ext/ml/rt_aln/` as the Vulkan and Metal boundary. `make -C ext/ml sdk-adapters`
+  builds both adapter libraries from those five files, the Alien helpers in `core/`, and the shader emitters, with
+  no leaf object. An unresolved helper fails that link.
+- **Darwin AArch64** keeps `rt_metal_ops.m` as a thin Objective-C SDK boundary, called through `ffi/`, with
+  Metal and Foundation linked and an `@rpath` install name. Pure Alien can't express `MTLSize` by value into
+  Objective-C methods today. An `objc_msgSend` spike may revisit that later, and this design doesn't wait for
+  it.
 - **Darwin Vulkan ships too.** The legacy loader probes `libvulkan.1.dylib` and then `libMoltenVK.dylib`, and
   macOS CI builds the runtime, checks `--device vulkan:99` rejection, and runs the Vulkan FFI smoke program
   against the library without a Vulkan device. That's build and fallback evidence rather than live parity, and
@@ -866,11 +930,12 @@ first managed call may map a context and collect, and no gate measures that call
   CLI and ABI fallback behavior under differential test on macOS CI, and it claims live Darwin Vulkan parity
   only if a MoltenVK host actually runs it.
 - **The Metal boundary loses its leaf dependency.** `rt_metal_ops.m` calls seven `mtl_as_*` helpers for slot
-  resolution, allocation rounding, pool admission, and operation planning, and today those come from
-  `rt_vk_metal_leaves.o`. Keeping the `.m` file while banning leaf objects and deleting their builders wouldn't
-  link. Those helpers move into the freestanding Typed Alien-S closure as ordinary runtime modules with the
-  same flat layouts, the Metal object links against them directly, and the build gate proves no `*_leaves.aln`
-  source and no leaf object appears in the Darwin closure. Stubbing them to unavailable isn't an option, since
+  resolution, allocation rounding, pool admission, and operation planning. The legacy build takes them from
+  `rt_vk_metal_leaves.o`, so keeping the `.m` file while deleting leaf objects wouldn't have linked. They have
+  landed as ordinary Typed Alien-S in `core/metal_as_helpers.als` with the same flat layouts, beside the three
+  `w5a_md_metal_*` checks that `rt_metal_ops.h` calls, and `core/vulkan_as_helpers.als` does the same for Vulkan.
+  The build gate still has to prove that no `*_leaves.aln` source and no leaf object appears in the Darwin
+  closure. Stubbing them to unavailable isn't an option, since
   the current source already shows what that costs.
 
 Clean Darwin builds of both artifacts, unchanged callers, a Metal smoke check, and the Vulkan fallback cases are
@@ -913,7 +978,9 @@ Phase 2 exit criteria, and section 7 won't delete either legacy route before the
   `rt_cuda_flash_fa4_sm100.h`, and A100 and H100 can't qualify it. Either live Blackwell hardware certifies the
   replacement route, or that header stays with the route failing closed behind its environment switch and its
   deletion waits for live `sm_100f` qualification. Deleting it on the strength of `sm_90a` results isn't
-  available.
+  available. The replacement in `hopper/hopper_blackwell.aln` has landed without that qualification, so the header
+  is held today (still included by `rt_cuda_flash_b128.h:91` until cutover deletes `rt_cuda_flash_b128.h`). After cutover it stays only as reference source, not as a build input: it includes
+  `rt_cuda_flash_fa4_cg2_sm100.h` and needs leaf objects, and the cutover deletes both.
 - **Statistical claims carry over:** the approved design's wave non-inferiority gate and its public certification
   procedure aren't superseded by section 6.3, which gates this runtime against the legacy one. Where the two
   overlap, the stricter bound applies, and a public performance claim still needs the simultaneous interval
@@ -926,7 +993,11 @@ doesn't exercise any of them, so it doesn't stand in for those tests.
 
 ## 4. Phase Plan
 
-- **Phase 1** builds `ffi/`, `core/`, `wire/`, `bridge/`, `smoke/`, and `build/`, and it settles the risks
+At the landed snapshot, Phase 2 families are well ahead of Phase 1. Phase 1 hasn't exited: `ffi/`, `wire/`,
+`bridge/`, and `smoke/` don't exist, and the compiler prerequisite in section 3.6 is still open. Phase 3 hasn't
+started, and the C runtime is still the default.
+
+- **Phase 1** builds `ffi/`, `core/`, `wire/`, `bridge/`, `smoke/`, and `builder/`, and it settles the risks
   that could sink the design. Exit needs the Tier-3 compiler prerequisite landed and proven, the flat state
   anchor with create, use, and destroy on different threads across `64` contexts, a deleter that frees host,
   mapped, and mock-CUDA buffers after destroy and `dlclose`, the guarded read and write-back, idle, busy, and
@@ -945,11 +1016,11 @@ backend selection of the legacy binary.
 
 ## 5. Anti-Gaming Gates
 
-`build/` holds a Pure-Alien gate that pre-push calls, and it fails closed on a missing tool.
+`builder/` will hold a Pure-Alien gate that pre-push calls and that fails closed on a missing tool. It's planned;
+so far `runtime_build_pure.aln`, `runtime_build_elf.aln`, `valgrind_gate.aln`, and `abba_stats.aln` have landed there.
 
-- Zero C, header, Objective-C, CUDA, or assembly files under `ext/ml/rt_aln/`. The retained Metal boundary and
-  the three public headers live outside it and are named in this doc, so the gate doesn't need an exception
-  list that grows.
+- Zero C, header, Objective-C, CUDA, or assembly files under `ext/ml/rt_aln/`. The nine files in section 7.1
+  live outside it and are named in this doc, so the gate doesn't need an exception list that grows.
 - Zero C inside `.aln` string literals, zero leaf imports or leaf object references, and zero
   `(lambda (...) !cap ...)` annotations. The one named exemption is the `88` line C11 kernel prologue asset
   from section 3.5, which the gate pins by path and size and refuses to let grow or multiply. User kernel
@@ -1146,12 +1217,11 @@ A run that didn't happen on hardware says so, and mock-driver results never stan
    to compare against after deletion.
 5. Soak for at least seven days of real use with the legacy files intact and selectable. Rollback here is a
    one-line switch revert, and the soak restarts if a parity or performance fix lands.
-6. Delete in an order that keeps every intermediate tree buildable: C-emitting leaf suites and leaf mirrors first,
-   then the C host, or both atomically where a consumer needs it. Each deletion names the tests that stay and
-   replays the faults the removed suite was known to catch. The three public headers, the Metal boundary, and the
-   C11 prologue asset stay, and `rt_cuda_flash_fa4_sm100.h` stays too unless live Blackwell has certified its
-   replacement. Darwin's Metal and Vulkan routes aren't deleted before their clean builds and fallback cases
-   pass.
+6. Delete in an order that keeps every intermediate tree buildable: C-emitting leaf suites and leaf mirrors
+   first, then the C host, or both atomically where a consumer needs it. Each deletion names the tests that stay
+   and replays the faults the removed suite was known to catch. The files in section 7.1 stay, and the bulk
+   deletion waits for the engine packages in section 7.2. Darwin's Metal and Vulkan routes aren't deleted before
+   their clean builds and fallback cases pass.
 7. Remove mock drivers that only served deleted suites, packer scripts with no consumer, stale ratchet entries,
    and dead build variables, then ratchet the `ext_ml` size budgets down to what remains.
 
@@ -1160,6 +1230,35 @@ still have an oracle to run against. Rollback after deletion means reverting the
 the switch, since reverting the switch
 alone points the build at files that no longer exist. The cutover tests that restore procedure for both artifacts
 before anyone needs it.
+
+### 7.1 Files that stay
+
+Nine C-family files survive the bulk deletion, and the manifest pins them by name. All of them are in `ext/ml/`:
+
+- **Five SDK adapter files** (`2,521` lines): `rt_vulkan_ops.c`, `rt_vulkan_ops.h`, `rt_vulkan_spirv.h`,
+  `rt_metal_ops.m`, and `rt_metal_ops.h`.
+- **Three public C API headers** (`1,131` lines): `rt_ffi_api.h`, `rt_dlpack.h`, and `rt_dw_stream.h`.
+- **One held header** (`546` lines): `rt_cuda_flash_fa4_sm100.h`, until live Blackwell `sm_100f` hardware certifies
+  its replacement. Section 3.8 has the rule. The first eight files stay for good.
+
+The C11 kernel prologue from section 3.5 isn't a tenth file. It lives in `rt_common.h` today and becomes a planned
+data asset of the new runtime before that header goes.
+
+### 7.2 Engine packages have to build first
+
+The deletion also removes inputs of the engine packages beside the runtime, so it waits until all `11` of them
+(`audio_gpu`, `diffusion`, `dw_gpu`, `embed`, `fsm`, `hopper`, `moe`, `rocm`, `serve`, `train`, and `vlm`) build as
+Pure Alien without a file from the deletion set. Only `audio_gpu` does today.
+
+- **The shared CUDA driver shim goes first.** Nine packages, all but `audio_gpu` and `rocm`, compile
+  `ext/ml/hopper/h100_cu_driver.c` (`254` lines). A planned Pure-Alien shim replaces it before the bulk deletion. It
+  opens `libcuda` through `dlopen` and `dlsym` and keeps the helper names and error codes the packages call, so
+  the C file isn't on the kept list.
+- **The shim alone doesn't reach `11/11`.** The Makefiles of `diffusion`, `dw_gpu`, `moe`, `rocm`, `serve`, `train`,
+  and `vlm` also build `*_leaves.aln` files, and `dw_gpu` links the C shim `ext/ml/dw_gpu/dw_gate_z_preload.c` into
+  its library. Those inputs need replacements outside the deletion set too.
+- **Package headers need a decision.** Public headers such as `ext/ml/moe/alien_moe_cuda.h` aren't among the nine
+  files. Each one gets a generated replacement or a reviewed entry in section 7.1 before the deletion.
 
 ## 8. Risks and Spikes
 
@@ -1186,9 +1285,10 @@ before anyone needs it.
    and timings against the C kernels.
 7. **Vendor layouts and CPU speed (core, Phase 1 and 2).** Offset and size tests run against installed headers.
    CPU kernels time at small sizes and at one and eight threads before a family claims parity, and the `.als`
-   boundary growing past a handful of kernels is a design signal.
+   boundary growing past a handful of kernels is a design signal. `13` `simd_*.als` files have landed, so that
+   review is due.
 8. **Size budget (core, every phase).** Families report lines landed against lines replaced under the manifest
-   rules, and a projection past `35K` stops the phase.
+   rules, and a projection past `35K` stops the phase. The landed `132,991` lines have already triggered that stop.
 9. **Vulkan and Metal (non-core, Phase 2).** Both have thin coverage and plenty of platform behavior, and Darwin
    Vulkan has build and fallback evidence rather than live parity. Settle by spike or test in Phase 2, keeping
    the legacy binary selectable for a backend that hasn't reached parity, and don't delete either route first.
@@ -1197,6 +1297,8 @@ before anyone needs it.
 11. **Registry completeness (core, Phase 1).** A generated verb manifest is only as good as the inventory it
     comes from. Test: the legacy self-control over the full corpus, topic-only names rejected, and every verb in
     the manifest reached by at least one differential case.
+12. **Engine package inputs (core, before deletion).** The driver shim and the package leaves have no landed
+    replacement. Test: all `11` packages build and pass their suites in a tree without the deletion set.
 
 ## 9. Decision Record
 
@@ -1224,6 +1326,10 @@ before anyone needs it.
   forks a directly linked C host that runs with a preloaded jemalloc from its main thread and from a
   fresh thread before any export has created a record. Section 3.6 now points at the busy-child rule
   of section 3.4 instead of restating the error text.
+- V10 syncs the doc with `68ebb2edf0`. It sets the export contract at `93` symbols and records that the builder
+  still publishes `104`, replaces the planned directory layout with the landed one, names the nine files that
+  outlive the cutover, puts the engine packages and their shared driver shim ahead of the bulk deletion, and
+  reports that the landed runtime is past its size budget.
 
 ## Appendix A. Runtime Environment Names
 
@@ -1270,4 +1376,37 @@ ALIEN_ML_TBE_FAST ALIEN_ML_TBE_PREFETCH ALIEN_ML_TF32 ALIEN_ML_THREADS ALIEN_ML_
 ALIEN_ML_VIT_FORCE_SPLITK_TEST ALIEN_ML_VIT_GEMM_SWEEP ALIEN_ML_VIT_GEMM_SWEEP_MS
 ALIEN_VD_CONV_NARROW CUDA_DEVICE_MAX_CONNECTIONS LD_LIBRARY_PATH NCCL_CONF_FILE NCCL_SHM_DISABLE
 TMPDIR XDG_CACHE_HOME
+```
+
+## Appendix B. Shared Library Exports
+
+These `93` symbols are the whole dynamic export surface of the new Linux `libalien_ml_rt.so`. The legacy C library
+exports all of them except `alien_ml_bridge_dispose`.
+
+```text
+alien_ml_bridge_dispose alien_ml_ctx_pool_stats alien_ml_ctx_set_pool_cap_mb alien_ml_ctx_trim_pool
+alien_ml_dlpack_abi_version alien_ml_dlpack_from_dlpack alien_ml_dlpack_get_stream alien_ml_dlpack_load_ptx
+alien_ml_dlpack_plan_patch_stats alien_ml_dlpack_plan_run_ptrs alien_ml_dlpack_plan_stats
+alien_ml_dlpack_rebind_cuda alien_ml_dlpack_set_stream alien_ml_dlpack_wrap_cuda alien_ml_ffi_abi_version
+alien_ml_ffi_adam_clippy_step alien_ml_ffi_adam_clippy_v3_step alien_ml_ffi_cgraph_begin
+alien_ml_ffi_cgraph_end alien_ml_ffi_cgraph_free alien_ml_ffi_cgraph_launch_ex
+alien_ml_ffi_cgraph_launch_fast alien_ml_ffi_create alien_ml_ffi_cuda_sync alien_ml_ffi_destroy
+alien_ml_ffi_dlpack_export alien_ml_ffi_dlpack_stats alien_ml_ffi_download alien_ml_ffi_download_async
+alien_ml_ffi_download_f32 alien_ml_ffi_download_f32_as_f64 alien_ml_ffi_download_multi alien_ml_ffi_dw_close
+alien_ml_ffi_dw_next_batch alien_ml_ffi_dw_open alien_ml_ffi_exec_cmd alien_ml_ffi_ext_multi
+alien_ml_ffi_fp8_lt_gemm_ex alien_ml_ffi_fp8_lt_prepare alien_ml_ffi_free alien_ml_ffi_gpu_create
+alien_ml_ffi_gpu_is_cuda alien_ml_ffi_last_error alien_ml_ffi_live_state alien_ml_ffi_nccl_alltoall
+alien_ml_ffi_nccl_alltoallv alien_ml_ffi_nccl_comm_sync alien_ml_ffi_nccl_comm_wait
+alien_ml_ffi_paged_attn_step alien_ml_ffi_pinned_alloc alien_ml_ffi_pinned_free alien_ml_ffi_plan_run
+alien_ml_ffi_plan_run_handles alien_ml_ffi_plan_run_repeat alien_ml_ffi_plan_sync_io alien_ml_ffi_qgemm_step
+alien_ml_ffi_quant_matmul alien_ml_ffi_rowwise_adagrad_step alien_ml_ffi_rpc alien_ml_ffi_scratch_cas
+alien_ml_ffi_session_id alien_ml_ffi_shampoo_create alien_ml_ffi_shampoo_destroy alien_ml_ffi_shampoo_step
+alien_ml_ffi_stats alien_ml_ffi_swish_ln_bwd alien_ml_ffi_swish_ln_fwd alien_ml_ffi_swish_ln_prepare
+alien_ml_ffi_tensor_ptr alien_ml_ffi_tensor_view alien_ml_ffi_upload alien_ml_ffi_upload_async
+alien_ml_ffi_upload_direct alien_ml_ffi_upload_f32 alien_ml_ffi_upload_f32_from_f64
+alien_ml_ffi_upload_multi alien_ml_ffi_upload_multi_into alien_ml_ffi_wgmma_grouped_gemm
+alien_ml_ffi_wgmma_jagged_attn_fwd alien_ml_ffi_wgmma_prepare alien_ml_ffi_write
+alien_ml_test_shampoo_reg_stats rt_dw_dense_ref rt_dw_hash_ref rt_dw_source_fd_open rt_dw_source_file_open
+rt_dw_source_mem_open rt_dw_stream_acquire_gpu_batch rt_dw_stream_create rt_dw_stream_destroy
+rt_dw_stream_release_gpu_batch rt_dw_stream_start rt_dw_uhm_ref
 ```
