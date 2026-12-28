@@ -2886,7 +2886,7 @@
 
   ;; Exact known sharded foreign jobs in `multi-target.yml` allowed to interpolate literal `${{ matrix.shard }}` in job `name:`.
   (def- ci-known-sharded-jobs () -> (list str)
-    (list "  linux-domain-suites:" "  linux-acr:" "  linux-acr-a64:"))
+    (list "  linux-domain-suites:" "  linux-acr:" "  linux-acr-a64:" "  linux-mt-suites:"))
 
   ;; True iff a foreign job-level `name:` cannot forge `Lean Provenance Ratchet & Extraction Gate` in either layout:
   ;; forbids block scalars, `provenance ratchet`, arbitrary `${{ ... }}`, and restricts `${{ matrix.shard }}` strictly
@@ -2996,7 +2996,8 @@
 
   ;; Accepted SHA-256 digests of the entire post-split `ci-summary:` job body (full fail-closed pin; zero substring matching).
   (def- ci-summary-digests () -> (list str)
-    (list "650d6de813b34834a53731a2a7fa084135cefc96c18bfbfb4e35536fdd1ed691"))
+    (list "650d6de813b34834a53731a2a7fa084135cefc96c18bfbfb4e35536fdd1ed691"
+          "e09f643e803ca636d222c3a772fca2eb78597b0eace10d8b8cd4d552b379e0a7"))
 
   ;; Post-split `multi-target.yml` trigger block (`main` pushes, `v*` release tags, PRs, and manual dispatch).
   (def- ci-split-mt-triggers () -> (list str)
