@@ -1,0 +1,242 @@
+;;; bench/db_mobile/c_abi.aln -- Compares what the Alien benchmark drivers assume about C with the real headers. The C compiler
+;;; checks and preprocesses checked-in and system headers; c_decls.aln reads the result, so no C is generated.
+
+(module c_abi
+  (import sh :as sh)
+  (import str :as s)
+  (import c_facts :only (Fact FactSizeof FactFieldType FactConst))
+  (import c_decls :only (CType CEnv Ptr Fn parse-c type-named fn-named macro-p fact-problem same-type-p show-type param-type))
+  (import dbm_bench_kit :only (must-exec-argv))
+  (export abi-mismatch links-p)
+
+  ;; Options that make cc define what the drivers use: POSIX, and strfromd of C23. Without _GNU_SOURCE, getrusage() takes an
+  ;; int and not an enum.
+  (def- feature-flags () -> (list str) (list "-std=c11" "-D_DEFAULT_SOURCE" "-D__STDC_WANT_IEC_60559_BFP_EXT__"))
+
+  ;; Each x of xs after its own flag.
+  (def- flagged ((flag str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons flag (cons (car xs) (flagged flag (cdr xs))))))
+
+  ;; Run cc in directory cwd with options on an empty unit that includes the files in order. dirs are searched before the system
+  ;; directories, but -include looks in cwd before both, so that has to be an empty directory.
+  (def- on-headers ((cwd str) (cc str) (options (list str)) (dirs (list str)) (files (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-in-dir cwd nil
+      (append (cons cc (feature-flags))
+              (append options (append (flagged "-I" dirs) (append (flagged "-include" files) (list "-x" "c" "/dev/null")))))
+      ""))
+
+  ;; How options start that change a layout, a calling convention, the members of a struct or the name of a symbol, and @ for a
+  ;; file with options. No header shows them, and a wrapper, a specs file or a configuration file can add them to any call of cc.
+  (def- layout-options () -> (list str)
+    '("-fpack-struct" "-fshort-enums" "-fsso-struct" "-frandomize-layout" "-fms-" "-fplan9-extensions" "-fleading-underscore"
+      "-fpcc-struct-return" "-freg-struct-return" "-fcall-" "-ffixed-" "-m16" "-m32" "-mx32" "-m96bit-long-double"
+      "-mlong-double-" "-malign-double" "-mms-bitfields" "-mabi=ms" "-mabi=ilp32" "-mregparm" "-mrtd" "@"))
+  (def- starts-with-any-p ((x str) (starts (list str))) -> bool
+    (and (not (null starts)) (or (s/starts-with x (car starts)) (starts-with-any-p x (cdr starts)))))
+  ;; The words among xs that are such an option.
+  (def- layout-words ((xs (list str))) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((starts-with-any-p (car xs) (layout-options)) (cons (car xs) (layout-words (cdr xs))))
+      (t (layout-words (cdr xs)))))
+
+  ;; True for the command line of the compiler proper: cc1 of GCC, or clang -cc1.
+  (def- cc1-p ((ws (list str))) -> bool
+    (and (not (null ws)) (or (equal (sh/basename (car ws)) "cc1") (not (null (member "-cc1" ws))))))
+  ;; Why the compiler that prints lines for -v cannot stand for a plain LP64 one, or "". found is whether its command line was
+  ;; among those before. A search directory that is not absolute is another one, or none, where cc runs for the build.
+  (def- option-problem ((lines (list str)) (found bool)) -> str
+    (if (null lines)
+      (if found "" "cc -v does not show the options of the compiler")
+      (let* ((x (car lines)) (ws (s/split-ws (s/replace-all x "\"" ""))) (cc1 (cc1-p ws)) (odd (if cc1 (layout-words ws) nil)))
+        (cond
+          ((not (null odd)) (cat "cc adds options that are not modeled: " (string-join odd " ")))
+          ((or (s/starts-with x " .")
+               (and (s/starts-with x "ignoring nonexistent directory \"") (not (s/starts-with x "ignoring nonexistent directory \"/"))))
+           (cat "cc searches a directory that is not absolute: " x))
+          (t (option-problem (cdr lines) (or found cc1)))))))
+
+  ;; The files, preprocessed and followed by the macros that are left at their end, or why cc refuses them. c_decls.aln doesn't
+  ;; look for errors, so cc first has to accept every assertion, function body and repeated declaration in them.
+  (def- read-in ((cwd str) (cc str) (dirs (list str)) (files (list str))) -> (pair bool str) !exec
+    (let* ((shown (on-headers cwd cc (list "-v" "-fsyntax-only") dirs nil))
+           (odd (if (fx= (at shown 0) 0) (option-problem (s/split-lines (at shown 2)) nil) (at shown 2)))
+           (checked (on-headers cwd cc (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-fsyntax-only") dirs files)))
+      (cond
+        ((not (equal odd "")) (cons nil odd))
+        ((not (fx= (at checked 0) 0)) (cons nil (at checked 2)))
+        (t (let ((text (on-headers cwd cc (list "-E" "-P") dirs files)) (macros (on-headers cwd cc (list "-E" "-dM") dirs files)))
+             (if (and (fx= (at text 0) 0) (fx= (at macros 0) 0))
+               (cons t (cat (at text 1) "\n" (at macros 1)))
+               (cons nil (cat (at text 2) (at macros 2)))))))))
+
+  ;; Absolute paths of dirs, which must exist.
+  (def- resolved ((dirs (list str))) -> (list str) !exec
+    (if (null dirs)
+      nil
+      (let (((dir (? str)) (sh/realpath-existing (car dirs))))
+        (if (null dir) (error (cat "c_abi: no directory " (car dirs))) (cons dir (resolved (cdr dirs)))))))
+  ;; Compiler cc as it can be run from any directory, or nil. A bare name stays one, for PATH. The .. of a path stay too, because
+  ;; one after a symbolic link does not lead back to the directory that holds the link.
+  (def- cc-path ((cc str)) -> (? str) !fs-ro
+    (if (or (s/starts-with cc "/") (not (s/contains cc "/")))
+      cc
+      (let (((here (? str)) (sh/cwd))) (if (null here) nil (cat here "/" cc)))))
+  ;; read-in from a new empty directory, so that no file where the user stands can take the place of a header. A file with a path
+  ;; must have an absolute one.
+  (def- read-headers ((cc str) (dirs (list str)) (files (list str))) -> (pair bool str) (!fs-ro !exec)
+    (let* ((found (resolved dirs)) ((exe (? str)) (cc-path cc))
+           ((empty (? str)) (sh/mktemp-dir "alien_c_abi")))
+      (if (or (null empty) (null exe))
+        (cons nil "no temporary directory to run it in")
+        (let* ((got (read-in empty exe found files)) (_rm (sh/exec-cmd (list "rmdir" "--" empty) ""))) got))))
+
+  ;; Why Alien source src or one of facts does not match what the C files declare, or "" if all of it does. The files also get
+  ;; the headers that the planted mismatches need.
+  (def abi-mismatch ((cc str) (dirs (list str)) (files (list str)) (src str) (facts (list Fact)) (own (list (pair str str))))
+      -> str (!fs-ro !exec)
+    (let ((r (read-headers cc dirs (append files (list "stdint.h" "stdlib.h")))))
+      (if (not (car r))
+        (cat "cc refuses the headers: " (cdr r))
+        (let* ((env (parse-c (cdr r))) (odd (false-facts env (lp64-facts) nil)))
+          (cond
+            ((not (null odd)) (cat "cc does not compile for a plain LP64 target: " (string-join odd "\n")))
+            ((blind-p env) "a planted mismatch was not found")
+            (t (string-join (problems env src facts own) "\n")))))))
+
+  ;; What the compiler must say about the sizes that c_decls.aln gives the arithmetic types.
+  (def- lp64-facts () -> (list Fact)
+    (list (FactConst "__LP64__" 1) (FactConst "__CHAR_BIT__" 8) (FactConst "__SIZEOF_SHORT__" 2) (FactConst "__SIZEOF_INT__" 4)
+          (FactConst "__SIZEOF_LONG__" 8) (FactConst "__SIZEOF_LONG_LONG__" 8) (FactConst "__SIZEOF_POINTER__" 8)
+          (FactConst "__SIZEOF_FLOAT__" 4) (FactConst "__SIZEOF_DOUBLE__" 8) (FactConst "__SIZEOF_LONG_DOUBLE__" 16)))
+
+  ;; True unless the comparison accepts what is right about malloc, int64_t, ldiv_t and an LP64 target and finds exactly what is
+  ;; wrong with a planted declaration and four planted facts. One of them is a member of another type with the same size.
+  (def- blind-p ((env CEnv)) -> bool
+    (not (and (not (null (fn-named env "malloc")))
+              (null (problems env "(extern-c right \"malloc\" ((n u64)) -> c-ptr)"
+                              (list (FactSizeof "int64_t" 8) (FactSizeof "void *" 8) (FactConst "__SIZEOF_POINTER__" 8)
+                                    (FactFieldType "ldiv_t" "quot" "long")) nil))
+              (equal (problems env "(extern-c planted \"malloc\" ((n i64)) -> c-ptr)"
+                               (list (FactSizeof "int64_t" 4) (FactConst "__SIZEOF_POINTER__" 4) (FactConst "no such name" 0)
+                                     (FactFieldType "ldiv_t" "quot" "double"))
+                               nil)
+                     (list (cat "malloc: Alien has function(long) returning pointer to void, "
+                                "C has function(unsigned long) returning pointer to void")
+                           "size of int64_t: Alien has 4, C has 8"
+                           "__SIZEOF_POINTER__: Alien has 4, C has 8"
+                           "no such name: C has no value that can be read here"
+                           "type of quot in ldiv_t: Alien has double, C has long")))))
+
+  ;; True iff the headers declare what program probe of probes/ calls and cc links it with libs. Its calls are what needs
+  ;; the libs, so it does not matter which linker cc runs or whether that drops libraries that nothing needs.
+  (def links-p ((root str) (alien str) (wd str) (cc str) (probe str) (headers (list str)) (libs (list str)))
+      -> bool (!io !fs-ro !exec)
+    (let* ((src (sh/path-join root (cat "bench/db_mobile/probes/" probe ".aln")))
+           (exe (sh/path-join wd (cat "probe_" probe))) (obj (cat exe ".o"))
+           (why (abi-mismatch cc nil headers (read-file src) nil nil)))
+      (if (not (equal why ""))
+        (progn (print-err (cat "probes/" probe ".aln: " why)) nil)
+        (progn
+          (must-exec-argv (list alien "--target" "x86-64-linux" "--strict-types" "-O2" "--file" src "--out-obj" obj))
+          (fx= (at (sh/exec-cmd (append (list cc obj "-Wl,--no-as-needed" "-pthread") (append libs (list "-o" exe))) "") 0) 0)))))
+
+  ;; ---- The C types that Alien declarations stand for ----
+
+  ;; What a c-ptr parameter points to, by its name, in every driver. A slice that a leaf only reads is named in- and one it
+  ;; writes into-.
+  (def- common-names () -> (list (pair str str))
+    '(("sq" . "sqlite3 *") ("out-sq" . "sqlite3 **") ("stmt" . "sqlite3_stmt *") ("stmt2" . "sqlite3_stmt *")
+      ("out-st" . "sqlite3_stmt **") ("sql" . "const char *") ("name" . "const char *") ("vfs" . "const char *")
+      ("tail" . "const char **") ("err" . "char **") ("arg" . "void *") ("cb" . "int (*)(void *, int, char **, char **)")
+      ("dtor" . "void (*)(void *)") ("block" . "void *") ("chars" . "char *") ("ts" . "struct timespec *")))
+
+  ;; C type of pointer parameter name: the one in own, the names of one family of drivers, or else the common one.
+  (def- ptr-type ((name str) (own (list (pair str str)))) -> str
+    (let ((hit (or (assoc name own) (assoc name (common-names)))))
+      (cond
+        ((s/starts-with name "in-") "const uint8_t *")
+        ((s/starts-with name "into-") "uint8_t *")
+        ((null hit) (error (cat "c_abi: no C type for pointer parameter " name)))
+        (t (cdr hit)))))
+
+  ;; C type of a parameter of function sym with type ty. sqlite3_int64 must be long long, which C keeps apart from int64_t.
+  (def- c-type ((env CEnv) (own (list (pair str str))) (sym str) (name str) (ty any)) -> CType
+    (if (and (pairp ty) (eq (car ty) 'c-fn))
+      (Ptr (fn-type env own sym (nth 1 ty) (nth 3 ty)))
+      (type-named env
+        (cond
+          ((eq ty 'c-ptr) (ptr-type name own))
+          ((eq ty 'c-str) "const char *")
+          ((eq ty 'bool) "_Bool")
+          ((eq ty 'f64) "double")
+          ((eq ty 'void) "void")
+          ((eq ty 'i32) "int32_t")
+          ((eq ty 'u32) "uint32_t")
+          ((eq ty 'i64) (if (s/starts-with sym "sqlite3_") "long long" "int64_t"))
+          ((eq ty 'u64) (if (s/starts-with sym "sqlite3_") "unsigned long long" "uint64_t"))
+          (t (error (cat "c_abi: no C type for " (str ty))))))))
+
+  ;; C type of what function sym returns.
+  (def- return-type ((env CEnv) (own (list (pair str str))) (sym str) (ty any)) -> CType
+    (cond
+      ((not (eq ty 'c-ptr)) (c-type env own sym "" ty))
+      ((or (equal sym "sqlite3_errmsg") (equal sym "sqlite3_libversion")) (type-named env "const char *"))
+      ((equal sym "getenv") (type-named env "char *"))
+      ((equal sym "adm_shell_store") (type-named env "AdmStore *"))
+      (t (type-named env "void *"))))
+
+  ;; C function type with parameters ps and result type ret, each spelled as in Alien.
+  (def- fn-type ((env CEnv) (own (list (pair str str))) (sym str) (ps (list any)) (ret any)) -> CType
+    (Fn (return-type env own sym ret) (param-types env own sym ps) nil))
+  ;; C types of the parameters ps, as a function type holds them.
+  (def- param-types ((env CEnv) (own (list (pair str str))) (sym str) (ps (list any))) -> (list CType)
+    (if (null ps)
+      nil
+      (cons (param-type (c-type env own sym (str (car (car ps))) (cadr (car ps)))) (param-types env own sym (cdr ps)))))
+
+  ;; The function that a fault wrapper stands in for, where sym names one, and sym itself otherwise.
+  (def- wrapped ((sym str)) -> str
+    (cond
+      ((s/starts-with sym "__real_") (sub sym 7 (len sym)))
+      ((s/starts-with sym "ref_fault_") (sub sym 10 (len sym)))
+      (t sym)))
+
+  ;; ---- The comparison ----
+
+  ;; Why declaration d, (extern-c name "sym" params -> ret) or (export-c "sym" name params -> ret) of a fault wrapper, is
+  ;; not the function that the headers declare, or nil. The types must be the same, whatever C would convert in a call.
+  (def- decl-problem ((env CEnv) (own (list (pair str str))) (d any)) -> (? str)
+    (let* ((sym (wrapped (nth (if (eq (car d) 'export-c) 1 2) d))) (have (fn-named env sym))
+           (want (fn-type env own sym (nth 3 d) (nth 5 d))))
+      (cond
+        ((macro-p env sym) (cat sym " is a macro, so C does not always call the function"))
+        ((null have) (cat sym " is not declared"))
+        ((same-type-p have want) nil)
+        (t (cat sym ": Alien has " (show-type want) ", C has " (show-type have))))))
+
+  ;; Declarations of C functions in the forms, inside a module or not.
+  (def- c-decls-of ((forms (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null forms) (reverse acc))
+      ((not (pairp (car forms))) (c-decls-of (cdr forms) acc))
+      ((eq (car (car forms)) 'module) (c-decls-of (append (cddr (car forms)) (cdr forms)) acc))
+      ((or (eq (car (car forms)) 'extern-c) (eq (car (car forms)) 'export-c)) (c-decls-of (cdr forms) (cons (car forms) acc)))
+      (t (c-decls-of (cdr forms) acc))))
+
+  ;; Problems of all declarations ds, in order, after those in acc.
+  (def- decl-problems ((env CEnv) (own (list (pair str str))) (ds (list any)) (acc (list str))) -> (list str)
+    (if (null ds)
+      (reverse acc)
+      (let ((p (decl-problem env own (car ds)))) (decl-problems env own (cdr ds) (if (null p) acc (cons p acc))))))
+  ;; The facts that do not hold, in order, after those in acc.
+  (def- false-facts ((env CEnv) (facts (list Fact)) (acc (list str))) -> (list str)
+    (if (null facts)
+      (reverse acc)
+      (let ((p (fact-problem env (car facts)))) (false-facts env (cdr facts) (if (null p) acc (cons p acc))))))
+
+  ;; Everything in Alien source src and in facts that does not match env. own names the pointer parameters of this family of
+  ;; drivers. A source without C declarations is a problem too, because then nothing was compared.
+  (def- problems ((env CEnv) (src str) (facts (list Fact)) (own (list (pair str str)))) -> (list str)
+    (let ((ds (c-decls-of (parse-lisp src) nil)))
+      (append (if (null ds) (list "no C declarations to check") (decl-problems env own ds nil)) (false-facts env facts nil)))))

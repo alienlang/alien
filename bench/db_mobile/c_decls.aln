@@ -1,0 +1,781 @@
+;;; bench/db_mobile/c_decls.aln -- Reads preprocessed C declarations: the types of functions, the layout of structs and the
+;;; values of constants. c_abi.aln feeds it the real headers, so the drivers are checked without generating any C.
+;;;
+;;; It covers the C11 and GNU declarations of system headers for LP64 targets. What it does not model (attributes that are not
+;;; known to be harmless, bit-fields, exotic types, constants it cannot fold) has no size, value or equal type, and a check that
+;;; needs it fails. The C compiler must have accepted the same text, because this module does not look for errors in it.
+
+(module c_decls
+  (import str :as s)
+  (import c_facts :only (Fact FactSizeof FactOffsetof FactFieldSize FactFieldType FactConst))
+  (export CType Prim Qual Ptr Arr Fn Agg Enum Opaque CEnv parse-c type-named fn-named macro-p fact-problem same-type-p show-type
+          param-type)
+
+  ;; A type with its aliases resolved. Prim covers arithmetic types and void; Agg is the key of a struct or union in CEnv-aggs
+  ;; and Enum that of an enum, which is never the same type as another enum or an integer. Arr has n = -1 without a size and -2
+  ;; where the size is not known here. Opaque is a type that is not modeled: it has no size and is not the same type as any other.
+  (data CType
+    (Prim (name str))
+    (Qual (mask i64) (inner CType))
+    (Ptr (to CType))
+    (Arr (n i64) (elem CType))
+    (Fn (ret CType) (params (list CType)) (variadic bool))
+    (Agg (key str))
+    (Enum (key str))
+    (Opaque (why str)))
+
+  ;; A member and its type. An anonymous struct or union inside another one is a member without a name.
+  (struct CField (name str) (ty CType))
+  ;; Members of a struct or union, whether it is a union, and whether nothing in it changes the plain layout.
+  (struct Layout (union-p bool) (plain bool) (members (list CField)))
+
+  ;; A constant with the integer type C gives it: 64 bits wide or 32, and unsigned or not.
+  (struct CInt (v i64) (wide bool) (uns bool))
+
+  ;; Everything that the declarations read so far define. enums holds whether an enum has the size of an int. macros holds the text
+  ;; of each macro, and that of one with parameters under its name and an opening bracket, which is never a token.
+  (struct CEnv (types (map str CType)) (aggs (map str Layout)) (enums (map str bool)) (nums (map str CInt)) (macros (map str str))
+               (fns (map str CType)))
+
+  ;; Tokens of preprocessed C in order.
+  (type Toks (vec str))
+
+  ;; ---- Tokens ----
+
+  ;; True for a byte of an identifier or a number.
+  (def- word-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36)))
+  ;; True for a decimal digit.
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; End of the word at i. A number may also hold periods and the sign of an exponent, so 0x1e+5 is one token and no constant.
+  (def- word-end ((x str) (i i64) (number bool)) -> i64
+    (if (and (fx< i (len x)) (or (word-byte-p (byte x i)) (and number (or (fx= (byte x i) 46) (exponent-sign-p x i)))))
+      (word-end x (fx+ i 1) number)
+      i))
+  ;; True for a sign at i after the letter of an exponent.
+  (def- exponent-sign-p ((x str) (i i64)) -> bool
+    (and (or (fx= (byte x i) 43) (fx= (byte x i) 45)) (fx> i 0) (in-p (sub x (fx- i 1) i) '("e" "E" "p" "P"))))
+
+  ;; End of the string or character literal that byte q closes, from i on.
+  (def- quote-end ((x str) (i i64) (q i64)) -> i64
+    (cond
+      ((fx>= i (len x)) (error (cat "c_decls: literal without an end: " x)))
+      ((fx= (byte x i) 92) (quote-end x (fx+ i 2) q))
+      ((fx= (byte x i) q) (fx+ i 1))
+      (t (quote-end x (fx+ i 1) q))))
+
+  ;; End of the punctuation at i.
+  (def- punct-end ((x str) (i i64)) -> i64
+    (cond
+      ((string-eq-at x i "...") (fx+ i 3))
+      ((and (fx< (fx+ i 1) (len x))
+            (not (null (member (sub x i (fx+ i 2)) '("==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "->" "++" "--")))))
+       (fx+ i 2))
+      (t (fx+ i 1))))
+
+  ;; Tokens of line x from i on, in front of acc in reverse.
+  (def- lex-line ((x str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len x))
+      acc
+      (let ((c (byte x i)))
+        (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
+          (lex-line x (fx+ i 1) acc)
+          (let ((end (cond ((word-byte-p c) (word-end x i (digit-p c)))
+                           ((or (fx= c 34) (fx= c 39)) (quote-end x (fx+ i 1) c))
+                           (t (punct-end x i)))))
+            (lex-line x end (cons (sub x i end) acc)))))))
+
+  ;; Reversed list xs of n items as a vector in order.
+  (def- fill-back ((v (!vec str)) (i i64) (xs (list str))) -> (vec str)
+    (if (null xs) v (fill-back (vec-set v i (car xs)) (fx- i 1) (cdr xs))))
+  ;; Token vector from a reversed list.
+  (def- to-toks ((rev (list str))) -> Toks (let ((n (len rev))) (fill-back (vec-make n "") (fx- n 1) rev)))
+  ;; Tokens of one line.
+  (def- lex ((x str)) -> Toks (to-toks (lex-line x 0 nil)))
+
+  ;; Macros after the directive line x, by name. The name of one with parameters ends with the bracket.
+  (def- directive ((x str) (ms (map str str))) -> (map str str)
+    (cond
+      ((s/starts-with x "#define ")
+       (let* ((end (word-end x 8 nil)) (after (if (and (fx< end (len x)) (fx= (byte x end) 40)) (fx+ end 1) end)))
+         (put ms (sub x 8 after) (sub x after (len x)))))
+      ((s/starts-with (s/trim (sub x 1 (len x))) "pragma")
+       (if (neutral-pragma-p (lex x)) ms (error (cat "c_decls: not modeled: " x))))
+      (t ms)))
+  ;; True for a pragma that cannot change a layout, a type or the name of a symbol. #pragma pack can. The options and targets of
+  ;; the intrinsics headers only choose instructions, and no vector type is modeled.
+  (def- neutral-pragma-p ((ts Toks)) -> bool
+    (let ((x (tok ts 2)) (y (tok ts 3)))
+      (or (equal x "once")
+          (and (equal x "GCC") (in-p y '("diagnostic" "visibility" "push_options" "pop_options" "target")))
+          (and (equal x "clang") (equal y "diagnostic")))))
+
+  ;; Split preprocessed lines into the tokens of declarations and the macros.
+  (def- scan ((lines (list str)) (acc (list str)) (ms (map str str))) -> (values (list str) (map str str))
+    (cond
+      ((null lines) (values acc ms))
+      ((s/starts-with (s/trim (car lines)) "#") (scan (cdr lines) acc (directive (s/trim (car lines)) ms)))
+      (t (scan (cdr lines) (lex-line (car lines) 0 acc) ms))))
+
+  ;; Token i, or "" past the end.
+  (def- tok ((ts Toks) (i i64)) -> str (if (fx< i (len ts)) (at ts i) ""))
+  ;; True iff x is among xs.
+  (def- in-p ((x str) (xs (list str))) -> bool (not (null (member x xs))))
+  ;; True for an identifier or keyword.
+  (def- word-p ((x str)) -> bool (and (fx> (len x) 0) (word-byte-p (byte x 0)) (not (digit-p (byte x 0)))))
+
+  ;; Fail at token i with what was expected there.
+  (def- expected ((ts Toks) (i i64) (what str)) -> i64
+    (error (cat "c_decls: expected " what " at: " (string-join (toks-from ts (if (fx< i 6) 0 (fx- i 6)) (fx+ i 6)) " "))))
+  ;; Tokens i to end, for messages and short comparisons.
+  (def- toks-from ((ts Toks) (i i64) (end i64)) -> (list str)
+    (if (or (fx>= i end) (fx>= i (len ts))) nil (cons (at ts i) (toks-from ts (fx+ i 1) end))))
+  ;; Index after token x, which must be at i.
+  (def- skip-tok ((ts Toks) (i i64) (x str)) -> i64 (if (equal (tok ts i) x) (fx+ i 1) (expected ts i x)))
+
+  ;; Index after the bracket that closes the one at i.
+  (def- close-of ((ts Toks) (i i64) (depth i64)) -> i64
+    (let ((d (cond ((in-p (tok ts i) '("(" "[" "{")) (fx+ depth 1)) ((in-p (tok ts i) '(")" "]" "}")) (fx- depth 1)) (t depth))))
+      (cond
+        ((fx>= i (len ts)) (expected ts i "a closing bracket"))
+        ((fx= d 0) (fx+ i 1))
+        (t (close-of ts (fx+ i 1) d)))))
+
+  ;; First index from i on, outside all brackets, whose token is among ends.
+  (def- skip-to ((ts Toks) (i i64) (ends (list str))) -> i64
+    (cond
+      ((or (fx>= i (len ts)) (in-p (tok ts i) ends)) i)
+      ((in-p (tok ts i) '("(" "[" "{")) (skip-to ts (close-of ts i 0) ends))
+      (t (skip-to ts (fx+ i 1) ends))))
+
+  ;; ---- Attributes ----
+
+  ;; True for a keyword whose bracket holds an attribute, an assembler name or an alignment.
+  (def- attr-p ((x str)) -> bool (in-p x '("__attribute__" "__attribute" "__asm__" "__asm" "asm" "_Alignas" "alignas")))
+
+  ;; Attributes that change neither how a function is called nor how a value is laid out, without their underscores.
+  (def- neutral-names () -> (list str)
+    '("nonnull" "returns_nonnull" "malloc" "alloc_size" "alloc_align" "nothrow" "pure" "const" "leaf" "cold" "hot" "noreturn"
+      "deprecated" "warn_unused_result" "access" "format" "format_arg" "unused" "nonstring" "gnu_inline" "always_inline"))
+  ;; Attribute name x without the underscores around it.
+  (def- plain-name ((x str)) -> str
+    (if (and (fx> (len x) 4) (s/starts-with x "__") (s/ends-with x "__")) (sub x 2 (fx- (len x) 2)) x))
+
+  ;; True iff all attributes from i to the bracket that closes the list are neutral. The only neutral visibility is the default.
+  (def- neutral-p ((ts Toks) (i i64)) -> bool
+    (let ((x (tok ts i)))
+      (cond
+        ((equal x ")") t)
+        ((equal x ",") (neutral-p ts (fx+ i 1)))
+        ((equal (plain-name x) "visibility")
+         (and (equal (toks-from ts (fx+ i 1) (fx+ i 4)) '("(" "\"default\"" ")")) (neutral-p ts (fx+ i 4))))
+        ((in-p (plain-name x) (neutral-names))
+         (neutral-p ts (if (equal (tok ts (fx+ i 1)) "(") (close-of ts (fx+ i 1) 0) (fx+ i 1))))
+        (t nil))))
+
+  ;; Skip attributes, assembler names and alignments at i, noting in odd whether one of them is not a neutral attribute. An
+  ;; assembler name is not: the function would be another symbol than the one it is declared as.
+  (def- skip-attrs ((ts Toks) (i i64) (odd bool)) -> (values i64 bool)
+    (if (attr-p (tok ts i))
+      (skip-attrs ts (close-of ts (fx+ i 1) 0)
+                  (or odd (not (and (in-p (tok ts i) '("__attribute__" "__attribute")) (equal (tok ts (fx+ i 2)) "(")
+                                    (neutral-p ts (fx+ i 3))))))
+      (values i odd)))
+  ;; Type ty, or one that is not modeled if odd.
+  (def- unless-odd ((odd bool) (ts Toks) (i i64) (ty CType)) -> CType
+    (if odd (Opaque (cat "a type with an attribute that is not modeled before " (tok ts i))) ty))
+
+  ;; ---- Specifiers ----
+
+  ;; True for a specifier that says nothing about the type.
+  (def- storage-p ((x str)) -> bool
+    (in-p x '("extern" "static" "inline" "__inline" "__inline__" "_Noreturn" "register" "auto" "_Thread_local" "__thread"
+              "__extension__")))
+
+  ;; Fail if the specifiers from i to end hold a storage class or another word of storage-p that is not among allowed. The
+  ;; compiler has checked the declarations of the headers, but not the text of a macro.
+  (def- check-storage ((ts Toks) (i i64) (end i64) (allowed (list str))) -> i64
+    (let ((x (tok ts i)))
+      (cond
+        ((fx>= i end) end)
+        ((in-p x '("(" "[" "{")) (check-storage ts (close-of ts i 0) end allowed))
+        ((and (or (equal x "typedef") (storage-p x)) (not (in-p x allowed)))
+         (error (cat "c_decls: " x " cannot stand in a type name, member or parameter: "
+                     (string-join (toks-from ts i (fx+ i 6)) " "))))
+        (t (check-storage ts (fx+ i 1) end allowed)))))
+
+  ;; Bit of a qualifier, or 0. The order of qualifiers does not matter in C.
+  (def- qual-bit ((x str)) -> i64
+    (cond ((in-p x '("const" "__const" "__const__")) 1) ((in-p x '("volatile" "__volatile__" "__volatile")) 2)
+          ((in-p x '("restrict" "__restrict" "__restrict__")) 4) ((equal x "_Atomic") 8) (t 0)))
+  ;; Type ty with the qualifiers of mask, next to those it has. Those of an array belong to its elements.
+  (def- qualify ((mask i64) (ty CType)) -> CType
+    (if (fx= mask 0)
+      ty
+      (match ty
+        ((Qual m inner) (Qual (fxor (fxxor mask m) (fxand mask m)) inner))
+        ((Arr n elem) (Arr n (qualify mask elem)))
+        (_ (Qual mask ty)))))
+  ;; Type ty without its outermost qualifiers.
+  (def- unqualify ((ty CType)) -> CType (match ty ((Qual _ inner) inner) (_ ty)))
+
+  ;; True for a word of an arithmetic type or void.
+  (def- arith-p ((x str)) -> bool
+    (or (rare-p x)
+        (in-p x '("void" "char" "short" "int" "long" "signed" "__signed__" "unsigned" "float" "double" "_Bool"))))
+
+  ;; Words of arithmetic types that are only told apart here and have no size, as in _Float16 _Complex.
+  (def- rare-p ((x str)) -> bool
+    (or (s/starts-with x "_Float") (in-p x '("_Complex" "__complex__" "__int128" "__float128" "__bf16"))))
+  ;; True iff one of the words is rare.
+  (def- any-rare-p ((ws (list str))) -> bool (if (null ws) nil (or (rare-p (car ws)) (any-rare-p (cdr ws)))))
+  ;; How often x is among xs, plus n.
+  (def- times ((x str) (xs (list str)) (n i64)) -> i64
+    (if (null xs) n (times x (cdr xs) (if (equal x (car xs)) (fx+ n 1) n))))
+
+  ;; The arithmetic type that the words ws spell, in any order.
+  (def- arith-type ((ws (list str))) -> str
+    (let ((long (times "long" ws 0)) (sign (if (in-p "unsigned" ws) "unsigned " "")))
+      (cond
+        ((any-rare-p ws) (string-join (s/sort-strings ws) " "))
+        ((in-p "void" ws) "void") ((in-p "_Bool" ws) "_Bool") ((in-p "float" ws) "float")
+        ((in-p "double" ws) (if (fx> long 0) "long double" "double"))
+        ((in-p "char" ws) (if (or (in-p "signed" ws) (in-p "__signed__" ws)) "signed char" (cat sign "char")))
+        ((in-p "short" ws) (cat sign "short"))
+        ((fx= long 2) (cat sign "long long")) ((fx= long 1) (cat sign "long")) (t (cat sign "int")))))
+
+  ;; True iff a type starts at token x.
+  (def- type-start-p ((x str) (env CEnv)) -> bool
+    (or (arith-p x) (storage-p x) (fx> (qual-bit x) 0) (in-p x '("struct" "union" "enum" "__typeof__" "typeof"))
+        (has (CEnv-types env) x)))
+
+  ;; Specifiers at i: whether they start an alias, whether one of their attributes is not neutral, the type, the next index and
+  ;; the names defined so far. mask holds the qualifiers, ws the arithmetic words in reverse and ty any other type.
+  (def- specs ((ts Toks) (i i64) (env CEnv) (alias bool) (odd bool) (mask i64) (ws (list str)) (ty (? CType)))
+      -> (values bool bool CType i64 CEnv)
+    (let* ((x (tok ts i)) (free (and (null ws) (null ty))))
+      (cond
+        ((equal x "typedef") (specs ts (fx+ i 1) env t odd mask ws ty))
+        ((storage-p x) (specs ts (fx+ i 1) env alias odd mask ws ty))
+        ((and (equal x "_Atomic") (equal (tok ts (fx+ i 1)) "("))
+         (specs ts (close-of ts (fx+ i 1) 0) env alias t mask ws (if free (Opaque "_Atomic(...)") ty)))
+        ((fx> (qual-bit x) 0) (specs ts (fx+ i 1) env alias odd (fxor (fxand mask (fx- 15 (qual-bit x))) (qual-bit x)) ws ty))
+        ((attr-p x) (bind ((j i64) (o bool)) (skip-attrs ts i odd) (specs ts j env alias o mask ws ty)))
+        ((and free (in-p x '("struct" "union")))
+         (bind ((a CType) (j i64) (e CEnv)) (aggregate ts (fx+ i 1) env x) (specs ts j e alias odd mask ws a)))
+        ((and free (equal x "enum"))
+         (bind ((a CType) (j i64) (e CEnv)) (enumeration ts (fx+ i 1) env) (specs ts j e alias odd mask ws a)))
+        ((and free (in-p x '("__typeof__" "typeof")))
+         (specs ts (close-of ts (fx+ i 1) 0) env alias odd mask ws (Opaque "typeof")))
+        ((and (null ty) (arith-p x)) (specs ts (fx+ i 1) env alias odd mask (cons x ws) ty))
+        ((and free (word-p x))
+         (specs ts (fx+ i 1) env alias odd mask ws (get-or (CEnv-types env) x (Opaque (cat "unknown type " x)))))
+        (free (expected ts i "a type") (values alias odd (Opaque "?") i env))
+        (t (values alias odd (qualify mask (if (null ty) (Prim (arith-type ws)) ty)) i env)))))
+
+  ;; ---- Structs, unions and enums ----
+
+  ;; Struct or union whose tag or body is at i. kind is the keyword.
+  (def- aggregate ((ts Toks) (i i64) (env CEnv) (kind str)) -> (values CType i64 CEnv)
+    (bind ((j i64) (odd bool)) (skip-attrs ts i nil)
+      (let* ((tagged (word-p (tok ts j))) (key (cat kind " " (if tagged (tok ts j) (cat "#" (str i))))) (k (if tagged (fx+ j 1) j)))
+        (if (equal (tok ts k) "{")
+          (bind ((ms (list CField)) (plain bool) (m i64) (e CEnv)) (members ts (fx+ k 1) env (not odd) nil)
+            (bind ((n i64) (odd2 bool)) (skip-attrs ts m nil)
+              (values (Agg key) n
+                      (CEnv-with-aggs e (put (CEnv-aggs e) key (make-Layout (equal kind "union") (and plain (not odd2)) ms))))))
+          (values (Agg key) k env)))))
+
+  ;; True iff the specifiers at i define a struct or union without a tag. Only its members belong to the struct around it if no
+  ;; name follows. Any other type without a name declares nothing.
+  (def- untagged-p ((ts Toks) (i i64)) -> bool
+    (let ((x (tok ts i)))
+      (cond
+        ((or (storage-p x) (fx> (qual-bit x) 0)) (untagged-p ts (fx+ i 1)))
+        ((attr-p x) (untagged-p ts (close-of ts (fx+ i 1) 0)))
+        ((in-p x '("struct" "union")) (bind ((j i64) (_o bool)) (skip-attrs ts (fx+ i 1) nil) (equal (tok ts j) "{")))
+        (t nil))))
+
+  ;; Members from i to the closing brace, and whether all of them have a plain layout.
+  (def- members ((ts Toks) (i i64) (env CEnv) (plain bool) (acc (list CField))) -> (values (list CField) bool i64 CEnv)
+    (cond
+      ((equal (tok ts i) "}") (values (reverse acc) plain (fx+ i 1) env))
+      ((equal (tok ts i) ";") (members ts (fx+ i 1) env plain acc))
+      ((equal (tok ts i) "_Static_assert") (members ts (skip-to ts i '(";")) env plain acc))
+      (t (bind ((_a bool) (odd bool) (ty CType) (j i64) (e CEnv)) (specs ts i env nil nil 0 nil nil)
+           (check-storage ts i j '("__extension__"))
+           (if (equal (tok ts j) ";")
+             (members ts j e (and plain (not odd)) (if (untagged-p ts i) (cons (make-CField "" ty) acc) acc))
+             (bind ((acc2 (list CField)) (plain2 bool) (k i64)) (member-names ts j e ty (and plain (not odd)) acc)
+               (members ts k e plain2 acc2)))))))
+
+  ;; Members of type ty that one declaration names from i on. A bit-field has no plain layout.
+  (def- member-names ((ts Toks) (i i64) (env CEnv) (ty CType) (plain bool) (acc (list CField))) -> (values (list CField) bool i64)
+    (bind ((name str) (mt CType) (j i64)) (declarator ts i env ty nil)
+      (bind ((k i64) (odd bool)) (skip-attrs ts j nil)
+        (let* ((bits (equal (tok ts k) ":")) (end (if bits (skip-to ts k '("," ";")) k)) (ok (and plain (not odd) (not bits)))
+               (acc2 (cons (make-CField name mt) acc)))
+          (if (equal (tok ts end) ",")
+            (member-names ts (fx+ end 1) env ty ok acc2)
+            (values acc2 ok (skip-tok ts end ";")))))))
+
+  ;; Enum whose tag or body is at i. It has the size of an int if no attribute and no value could change that.
+  (def- enumeration ((ts Toks) (i i64) (env CEnv)) -> (values CType i64 CEnv)
+    (bind ((j i64) (odd bool)) (skip-attrs ts i nil)
+      (let* ((tagged (word-p (tok ts j))) (key (cat "enum " (if tagged (tok ts j) (cat "#" (str i))))) (k (if tagged (fx+ j 1) j)))
+        (if (equal (tok ts k) "{")
+          (bind ((plain bool) (m i64) (e CEnv)) (enumerators ts (fx+ k 1) env (int32 0) (not odd))
+            (bind ((n i64) (odd2 bool)) (skip-attrs ts m nil)
+              (values (Enum key) n (CEnv-with-enums e (put (CEnv-enums e) key (and plain (not odd2)))))))
+          (values (Enum key) k env)))))
+
+  ;; Enumerators from i on, and whether plain and all of them are known and fit in an int. next is the value of one without its
+  ;; own, or nil where that is not known here.
+  (def- enumerators ((ts Toks) (i i64) (env CEnv) (next (? CInt)) (plain bool)) -> (values bool i64 CEnv)
+    (if (equal (tok ts i) "}")
+      (values plain (fx+ i 1) env)
+      (bind ((j i64) (_o bool)) (skip-attrs ts (fx+ i 1) nil)
+        (bind ((n (? CInt)) (k i64)) (if (equal (tok ts j) "=") (fold ts (fx+ j 1) env) (values next j))
+          (let* ((v (if (null n) nil (int32 (CInt-v n))))
+                 (e (CEnv-with-nums env (if (null v) (del (CEnv-nums env) (tok ts i)) (put (CEnv-nums env) (tok ts i) v)))))
+            (enumerators ts (if (equal (tok ts k) "}") k (skip-tok ts k ",")) e (if (null v) nil (int32 (fx+ (CInt-v v) 1)))
+                         (and plain (not (null v)))))))))
+
+  ;; ---- Declarators ----
+
+  ;; Declarator at i for a value of type base: its name, or "", its type and the next index. param is whether it declares a
+  ;; parameter. Then the array next to the name, and no other, may have static and qualifiers in its bound.
+  (def- declarator ((ts Toks) (i0 i64) (env CEnv) (base0 CType) (param bool)) -> (values str CType i64)
+    (bind ((i i64) (odd bool)) (skip-attrs ts i0 nil)
+      (let ((x (tok ts i)) (base (unless-odd odd ts i base0)))
+        (cond
+          ((equal x "*") (bind ((mask i64) (j i64)) (quals ts (fx+ i 1) 0) (declarator ts j env (qualify mask (Ptr base)) param)))
+          ((and (equal x "(") (nested-p ts (fx+ i 1) env))
+           (bind ((outer CType) (k i64)) (suffix ts (close-of ts i 0) env base (and param (name-only-p ts (fx+ i 1))))
+             (bind ((name str) (ty CType) (_j i64)) (declarator ts (fx+ i 1) env outer param) (values name ty k))))
+          ((and (word-p x) (not (attr-p x))) (bind ((ty CType) (j i64)) (suffix ts (fx+ i 1) env base param) (values x ty j)))
+          (t (bind ((ty CType) (j i64)) (suffix ts i env base param) (values "" ty j)))))))
+  ;; Qualifiers from i on, added to mask, and the index after them.
+  (def- quals ((ts Toks) (i i64) (mask i64)) -> (values i64 i64)
+    (let ((b (qual-bit (tok ts i)))) (if (fx= b 0) (values mask i) (quals ts (fx+ i 1) (fxor (fxand mask (fx- 15 b)) b)))))
+
+  ;; True iff the bracket before i holds another declarator and not a parameter list.
+  (def- nested-p ((ts Toks) (i i64) (env CEnv)) -> bool
+    (let ((x (tok ts i)))
+      (or (in-p x '("*" "(")) (attr-p x) (and (word-p x) (not (type-start-p x env))))))
+
+  ;; True iff the declarator inside a bracket that opened before i is a name, maybe in more brackets.
+  (def- name-only-p ((ts Toks) (i i64)) -> bool
+    (if (equal (tok ts i) "(") (name-only-p ts (fx+ i 1)) (and (word-p (tok ts i)) (equal (tok ts (fx+ i 1)) ")"))))
+
+  ;; Index after static and the qualifiers at i in the bound of an array.
+  (def- bound-start ((ts Toks) (i i64)) -> i64
+    (if (or (equal (tok ts i) "static") (fx> (qual-bit (tok ts i)) 0)) (bound-start ts (fx+ i 1)) i))
+
+  ;; Array sizes and parameter lists at i, which apply to ty. param is whether an array at i is the outermost type of a parameter.
+  (def- suffix ((ts Toks) (i i64) (env CEnv) (ty CType) (param bool)) -> (values CType i64)
+    (cond
+      ((equal (tok ts i) "[")
+       (let* ((a (bound-start ts (fx+ i 1)))
+              (n (cond
+                   ((and (fx> a (fx+ i 1)) (not param))
+                    (error (cat "c_decls: " (tok ts (fx+ i 1)) " in the bound of an array that is not a parameter: "
+                                (string-join (toks-from ts i (fx+ i 6)) " "))))
+                   ((equal (tok ts a) "]") -1)
+                   (t (array-length ts a env)))))
+         (bind ((elem CType) (j i64)) (suffix ts (close-of ts i 0) env ty nil) (values (Arr n elem) j))))
+      ((equal (tok ts i) "(")
+       (bind ((ps (list CType)) (more bool) (j i64)) (params ts (fx+ i 1) env nil)
+         (bind ((ret CType) (k i64)) (suffix ts j env ty nil) (values (Fn ret ps more) k))))
+      (t (values ty i))))
+  ;; Length of an array from its expression at i, or -2.
+  (def- array-length ((ts Toks) (i i64) (env CEnv)) -> i64
+    (bind ((n (? CInt)) (end i64)) (fold ts i env)
+      (if (and (not (null n)) (fx>= (CInt-v n) 0) (equal (tok ts end) "]")) (CInt-v n) -2)))
+
+  ;; Parameter types from i on. An empty list says nothing about the parameters, so it matches no declaration.
+  (def- params ((ts Toks) (i i64) (env CEnv) (acc (list CType))) -> (values (list CType) bool i64)
+    (cond
+      ((and (null acc) (equal (tok ts i) ")")) (values (list (Opaque "unspecified parameters")) nil (fx+ i 1)))
+      ((and (null acc) (equal (tok ts i) "void") (equal (tok ts (fx+ i 1)) ")")) (values nil nil (fx+ i 2)))
+      ((equal (tok ts i) "...") (values (reverse acc) t (skip-tok ts (fx+ i 1) ")")))
+      (t (bind ((_a bool) (odd bool) (ty CType) (j i64) (e CEnv)) (specs ts i env nil nil 0 nil nil)
+           (check-storage ts i j '("register"))
+           (bind ((_n str) (pt CType) (d i64)) (declarator ts j e ty t)
+             (bind ((k i64) (odd2 bool)) (skip-attrs ts d odd)
+               (let ((acc2 (cons (unless-odd odd2 ts k (param-type pt)) acc)))
+                 (if (equal (tok ts k) ",")
+                   (params ts (fx+ k 1) env acc2)
+                   (values (reverse acc2) nil (skip-tok ts k ")"))))))))))
+
+  ;; Type that a parameter declared with type ty has: an array or function becomes a pointer, and qualifiers do not count, except
+  ;; _Atomic. An array with a length stays one, because the compiler also warns where a pointer is declared in its place.
+  (def param-type ((ty CType)) -> CType
+    (match ty
+      ((Qual m inner) (if (fx= (fxand m 8) 0) (param-type inner) (Qual 8 inner)))
+      ((Arr n elem) (if (fx= n -1) (Ptr elem) ty))
+      ((Fn _ _ _) (Ptr ty))
+      (_ ty)))
+
+  ;; True iff a and b are the same type and all of it is modeled.
+  (def same-type-p ((a CType) (b CType)) -> bool (and (modeled-p a) (equal a b)))
+  ;; True iff no part of ty is Opaque.
+  (def- modeled-p ((ty CType)) -> bool
+    (match ty
+      ((Opaque _) nil)
+      ((Qual _ inner) (modeled-p inner))
+      ((Ptr to) (modeled-p to))
+      ((Arr n elem) (and (fx> n -2) (modeled-p elem)))
+      ((Fn ret ps _) (and (modeled-p ret) (all-modeled-p ps)))
+      (_ t)))
+  (def- all-modeled-p ((tys (list CType))) -> bool (or (null tys) (and (modeled-p (car tys)) (all-modeled-p (cdr tys)))))
+
+  ;; ---- Sizes and offsets ----
+
+  ;; Bytes of an arithmetic type on an LP64 target.
+  (def- base-size ((name str)) -> i64
+    (cond
+      ((in-p name '("char" "signed char" "unsigned char" "_Bool")) 1)
+      ((in-p name '("short" "unsigned short")) 2)
+      ((in-p name '("int" "unsigned int" "float")) 4)
+      ((in-p name '("long" "unsigned long" "long long" "unsigned long long" "double")) 8)
+      ((equal name "long double") 16)
+      (t (error (cat "c_decls: the size of " name " is not known")))))
+  ;; The first multiple of align from n on.
+  (def- round-up ((n i64) (align i64)) -> i64 (fx* (fx/ (fx- (fx+ n align) 1) align) align))
+
+  ;; Size and alignment of ty in bytes.
+  (def- size-of ((env CEnv) (ty CType)) -> (values i64 i64)
+    (match ty
+      ((Prim name) (let ((n (base-size name))) (values n n)))
+      ((Qual m inner)
+       (if (fx= (fxand m 8) 0) (size-of env inner) (error "c_decls: the layout of an _Atomic type is not modeled")))
+      ((Ptr _) (values 8 8))
+      ((Arr n elem)
+       (bind ((b i64) (a i64)) (size-of env elem)
+         (if (or (fx< n 0) (and (fx> b 0) (fx> n (fx/ (int-limit) b))))
+           (error "c_decls: the length of an array is not known")
+           (values (fx* n b) a))))
+      ((Fn _ _ _) (error "c_decls: a function has no size"))
+      ((Opaque why) (error (cat "c_decls: no size for " why)))
+      ((Enum key) (if (get-or (CEnv-enums env) key nil) (values 4 4) (error (cat "c_decls: the size of " key " is not modeled"))))
+      ((Agg key)
+       (let ((l (layout-of env key)))
+         (bind ((end i64) (align i64)) (extent env (Layout-union-p l) (Layout-members l) 0 1)
+           (values (round-up end align) align))))))
+  ;; Layout of struct or union key. Fails if it is not defined or not plain.
+  (def- layout-of ((env CEnv) (key str)) -> Layout
+    (let ((l (get (CEnv-aggs env) key)))
+      (cond ((null l) (error (cat "c_decls: " key " is not defined")))
+            ((not (Layout-plain l)) (error (cat "c_decls: the layout of " key " is not modeled")))
+            (t l))))
+
+  ;; Size and alignment of the first of the members ms. Only an array at the end of a struct can be without a length.
+  (def- member-size ((env CEnv) (union-p bool) (ms (list CField))) -> (values i64 i64)
+    (let ((ty (CField-ty (car ms))))
+      (match ty
+        ((Arr n elem) (if (and (fx= n -1) (null (cdr ms)) (not union-p))
+                        (bind ((_n i64) (a i64)) (size-of env elem) (values 0 a))
+                        (size-of env ty)))
+        (_ (size-of env ty)))))
+
+  ;; End of the last member and largest alignment.
+  (def- extent ((env CEnv) (union-p bool) (ms (list CField)) (end i64) (align i64)) -> (values i64 i64)
+    (if (null ms)
+      (values end align)
+      (bind ((n i64) (a i64)) (member-size env union-p ms)
+        (extent env union-p (cdr ms) (if union-p (if (fx> n end) n end) (fx+ (round-up end a) n)) (if (fx> a align) a align)))))
+
+  ;; Offset and type of member name of struct or union key, also inside its anonymous members, or -1.
+  (def- find-member ((env CEnv) (key str) (name str)) -> (values i64 CType)
+    (let ((l (layout-of env key))) (find-in env (Layout-union-p l) (Layout-members l) name 0)))
+  ;; The same among the members ms, which start after byte end.
+  (def- find-in ((env CEnv) (union-p bool) (ms (list CField)) (name str) (end i64)) -> (values i64 CType)
+    (if (null ms)
+      (values -1 (Opaque "no member"))
+      (bind ((n i64) (a i64)) (member-size env union-p ms)
+        (let ((off (if union-p 0 (round-up end a))) (ty (CField-ty (car ms))))
+          (if (equal (CField-name (car ms)) name)
+            (values off ty)
+            (bind ((in i64) (it CType)) (match (unqualify ty)
+                                          ((Agg k) (if (equal (CField-name (car ms)) "") (find-member env k name) (values -1 ty)))
+                                          (_ (values -1 ty)))
+              (if (fx>= in 0) (values (fx+ off in) it) (find-in env union-p (cdr ms) name (fx+ off n)))))))))
+
+  ;; Offset and type of the member path a.b.c in tokens ts from i on, inside ty.
+  (def- path-of ((ts Toks) (i i64) (env CEnv) (ty CType) (base i64)) -> (values i64 CType)
+    (bind ((off i64) (mt CType)) (match (unqualify ty)
+                                   ((Agg key) (find-member env key (tok ts i)))
+                                   (_ (values -1 ty)))
+      (cond
+        ((fx< off 0) (error (cat "c_decls: no member " (tok ts i) " of " (show-type ty))))
+        ((equal (tok ts (fx+ i 1)) ".") (path-of ts (fx+ i 2) env mt (fx+ base off)))
+        ((fx< (fx+ i 1) (len ts)) (expected ts (fx+ i 1) "the end of a member") (values off mt))
+        (t (values (fx+ base off) mt)))))
+
+  ;; ---- Constant expressions ----
+  ;; Every value has the type that C computes it in. One that does not fit in that type, or that this module cannot hold, is nil
+  ;; even where C defines it, as for unsigned arithmetic that wraps.
+
+  ;; The largest absolute value that is folded. The sum of two of them is still exact.
+  (def- int-limit () -> i64 576460752303423487)
+  ;; Constant v of the integer type that wide and uns describe, or nil if it does not fit.
+  (def- c-int ((v i64) (wide bool) (uns bool)) -> (? CInt)
+    (if (and (fx>= v (cond (uns 0) (wide (fx- 0 (int-limit))) (t -2147483648)))
+             (fx<= v (cond (wide (int-limit)) (uns 4294967295) (t 2147483647))))
+      (make-CInt v wide uns)
+      nil))
+  ;; Constant v of type int, or nil. That of a condition is 1 or 0.
+  (def- int32 ((v i64)) -> (? CInt) (c-int v nil nil))
+  (def- truth ((b bool)) -> (? CInt) (int32 (if b 1 0)))
+
+  ;; Type name at i, as in a cast. It names a type and declares nothing, so one with the name of a declarator, a storage class
+  ;; or static in the bound of an array is refused. The parameters of a function type in it follow their own rules.
+  (def- type-name ((ts Toks) (i i64) (env CEnv)) -> (values CType i64)
+    (bind ((_a bool) (odd bool) (ty CType) (j i64) (e CEnv)) (specs ts i env nil nil 0 nil nil)
+      (check-storage ts i j nil)
+      (bind ((name str) (full CType) (k i64)) (declarator ts j e ty nil)
+        (if (equal name "") (values (unless-odd odd ts j full) k) (error (cat "c_decls: a type name cannot declare " name))))))
+
+  ;; Value of the constant expression at i, or nil where it cannot be folded here, and the next index.
+  (def- fold ((ts Toks) (i i64) (env CEnv)) -> (values (? CInt) i64)
+    (bind ((c (? CInt)) (j i64)) (fold-ops ts i env 1)
+      (if (equal (tok ts j) "?")
+        (bind ((a (? CInt)) (k i64)) (fold ts (fx+ j 1) env)
+          (bind ((b (? CInt)) (m i64)) (fold ts (skip-tok ts k ":") env)
+            (values (if (or (null c) (null a) (null b)) nil (common (if (fx= (CInt-v c) 0) b a) a b)) m)))
+        (values c j))))
+
+  ;; Binding strength of a binary operator, or 0.
+  (def- strength ((op str)) -> i64
+    (cond ((in-p op '("*" "/" "%")) 10) ((in-p op '("+" "-")) 9) ((in-p op '("<<" ">>")) 8) ((in-p op '("<" ">" "<=" ">=")) 7)
+          ((in-p op '("==" "!=")) 6) ((equal op "&") 5) ((equal op "^") 4) ((equal op "|") 3) ((equal op "&&") 2)
+          ((equal op "||") 1) (t 0)))
+  ;; Operators that bind at least as strongly as least, by precedence climbing.
+  (def- fold-ops ((ts Toks) (i i64) (env CEnv) (least i64)) -> (values (? CInt) i64)
+    (bind ((a (? CInt)) (j i64)) (fold-unary ts i env) (fold-rest ts j env least a)))
+  ;; What follows operand a: operators of strength least and up, from the left.
+  (def- fold-rest ((ts Toks) (i i64) (env CEnv) (least i64) (a (? CInt))) -> (values (? CInt) i64)
+    (let* ((op (tok ts i)) (p (strength op)))
+      (if (or (fx= p 0) (fx< p least))
+        (values a i)
+        (bind ((b (? CInt)) (j i64)) (fold-ops ts (fx+ i 1) env (fx+ p 1))
+          (fold-rest ts j env least (if (or (null a) (null b)) nil (binary op a b)))))))
+
+  ;; Constant x in the type that C computes a and b in, or nil if its value would change.
+  (def- common ((x CInt) (a CInt) (b CInt)) -> (? CInt)
+    (let ((wide (or (CInt-wide a) (CInt-wide b))))
+      (c-int (CInt-v x) wide
+             (or (and (CInt-uns a) (or (CInt-wide a) (not wide))) (and (CInt-uns b) (or (CInt-wide b) (not wide)))))))
+  ;; Value of a op b, or nil.
+  (def- binary ((op str) (a CInt) (b CInt)) -> (? CInt)
+    (cond
+      ((equal op "&&") (truth (and (not (fx= (CInt-v a) 0)) (not (fx= (CInt-v b) 0)))))
+      ((equal op "||") (truth (or (not (fx= (CInt-v a) 0)) (not (fx= (CInt-v b) 0)))))
+      ((in-p op '("<<" ">>")) (shift op a (CInt-v b)))
+      (t (let ((x (common a a b)) (y (common b a b)))
+           (if (or (null x) (null y)) nil (arith op (CInt-v x) (CInt-v y) (CInt-wide x) (CInt-uns x)))))))
+  ;; Constant a shifted by n bits, in its own type.
+  (def- shift ((op str) (a CInt) (n i64)) -> (? CInt)
+    (let ((v (CInt-v a)))
+      (cond
+        ((or (fx< v 0) (fx< n 0) (fx>= n (if (CInt-wide a) 59 32))) nil)
+        ((equal op ">>") (c-int (fxshr v n) (CInt-wide a) (CInt-uns a)))
+        ((fx> v (fxshr (int-limit) n)) nil)
+        (t (c-int (fxshl v n) (CInt-wide a) (CInt-uns a))))))
+  ;; Absolute value of a constant.
+  (def- magnitude ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
+  ;; Value of a op b, computed in the type that wide and uns describe.
+  (def- arith ((op str) (a i64) (b i64) (wide bool) (uns bool)) -> (? CInt)
+    (cond
+      ((equal op "+") (c-int (fx+ a b) wide uns))
+      ((equal op "-") (c-int (fx- a b) wide uns))
+      ((equal op "*") (if (or (fx= a 0) (fx<= (magnitude b) (fx/ (int-limit) (magnitude a)))) (c-int (fx* a b) wide uns) nil))
+      ((equal op "<") (truth (fx< a b))) ((equal op ">") (truth (fx> a b)))
+      ((equal op "<=") (truth (fx<= a b))) ((equal op ">=") (truth (fx>= a b)))
+      ((equal op "==") (truth (fx= a b))) ((equal op "!=") (truth (not (fx= a b))))
+      ((or (fx< a 0) (fx< b 0)) nil)
+      ((equal op "&") (c-int (fxand a b) wide uns))
+      ((equal op "^") (c-int (fxxor a b) wide uns))
+      ((equal op "|") (c-int (fxor a b) wide uns))
+      ((fx= b 0) nil)
+      ((equal op "/") (c-int (fx/ a b) wide uns))
+      ((equal op "%") (c-int (fxmod a b) wide uns))
+      (t nil)))
+
+  ;; Operand at i with its prefix operators: a literal, an enumerator, a cast, a bracket or the size of a type. Any other token,
+  ;; such as ++, has no value.
+  (def- fold-unary ((ts Toks) (i i64) (env CEnv)) -> (values (? CInt) i64)
+    (let ((x (tok ts i)) (y (tok ts (fx+ i 1))))
+      (cond
+        ((in-p x '("-" "!" "+" "~"))
+         (bind ((v (? CInt)) (j i64)) (fold-unary ts (fx+ i 1) env)
+           (values (cond ((or (null v) (equal x "~")) nil)
+                         ((equal x "!") (truth (fx= (CInt-v v) 0)))
+                         ((equal x "-") (c-int (fx- 0 (CInt-v v)) (CInt-wide v) (CInt-uns v)))
+                         (t v))
+                   j)))
+        ((and (equal x "(") (type-start-p y env))
+         (bind ((ty CType) (j i64)) (type-name ts (fx+ i 1) env)
+           (bind ((v (? CInt)) (k i64)) (fold-unary ts (skip-tok ts j ")") env)
+             (values (if (null v) nil (cast ty (CInt-v v))) k))))
+        ((equal x "(")
+         (bind ((v (? CInt)) (j i64)) (fold ts (fx+ i 1) env)
+           (if (equal (tok ts j) ")") (values v (fx+ j 1)) (values nil (close-of ts i 0)))))
+        ((and (equal x "sizeof") (equal y "(") (type-start-p (tok ts (fx+ i 2)) env))
+         (bind ((ty CType) (j i64)) (type-name ts (fx+ i 2) env)
+           (bind ((n i64) (_a i64)) (size-of env ty) (values (c-int n t t) (skip-tok ts j ")")))))
+        ((equal y "(") (values nil (close-of ts (fx+ i 1) 0)))
+        ((and (fx> (len x) 0) (digit-p (byte x 0))) (values (number x) (fx+ i 1)))
+        (t (values (get (CEnv-nums env) x) (fx+ i 1))))))
+
+  ;; Value v cast to type ty, or nil where that changes it or ty is not an integer type from int up.
+  (def- cast ((ty CType) (v i64)) -> (? CInt)
+    (match (unqualify ty)
+      ((Prim name)
+       (cond
+         ((in-p name '("int" "unsigned int")) (c-int v nil (equal name "unsigned int")))
+         ((in-p name '("long" "unsigned long" "long long" "unsigned long long")) (c-int v t (s/starts-with name "unsigned")))
+         (t nil)))
+      (_ nil)))
+
+  ;; Value of an integer literal, or nil. Without a suffix that says so, it has the first type that holds it, and only one that
+  ;; is not decimal can be unsigned.
+  (def- number ((x str)) -> (? CInt)
+    (let* ((end (suffix-start x (len x))) (tail (sub x end (len x))) (hex (or (s/starts-with x "0x") (s/starts-with x "0X")))
+           (v (cond ((or (not (suffix-p tail)) (and hex (fx= end 2))) nil) (hex (digits x 2 end 16 0))
+                    ((s/starts-with x "0") (digits x 0 end 8 0)) (t (digits x 0 end 10 0))))
+           (long (or (s/contains tail "l") (s/contains tail "L"))) (uns (or (s/contains tail "u") (s/contains tail "U"))))
+      (cond
+        ((null v) nil)
+        (uns (c-int v (or long (fx> v 4294967295)) t))
+        ((or long (fx<= v 2147483647)) (c-int v long nil))
+        ((and (s/starts-with x "0") (fx<= v 4294967295)) (c-int v nil t))
+        (t (c-int v t nil)))))
+  ;; True for a suffix that C allows after an integer, or none.
+  (def- suffix-p ((x str)) -> bool
+    (in-p x '("" "u" "U" "l" "L" "ll" "LL" "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU" "ull"
+              "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU")))
+  ;; Length of literal x without the suffix that ends at n.
+  (def- suffix-start ((x str) (n i64)) -> i64
+    (if (and (fx> n 1) (in-p (sub x (fx- n 1) n) '("u" "U" "l" "L"))) (suffix-start x (fx- n 1)) n))
+  ;; Value of the digits i to end after acc, or nil for another character or too many digits.
+  (def- digits ((x str) (i i64) (end i64) (base i64) (acc i64)) -> (? i64)
+    (if (fx>= i end)
+      acc
+      (let* ((c (byte x i)) (d (cond ((digit-p c) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                                     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t 99))))
+        (if (or (fx>= d base) (fx> acc 36028797018963967)) nil (digits x (fx+ i 1) end base (fx+ (fx* acc base) d))))))
+
+  ;; Tokens ts from i on in front of acc in reverse, with every macro in ms replaced by its tokens. A macro is not replaced inside
+  ;; its own text. The tokens of one macro can bind to those around it, as in C.
+  (def- expand ((ts Toks) (i i64) (ms (map str str)) (acc (list str))) -> (list str)
+    (if (fx>= i (len ts))
+      acc
+      (let* ((x (at ts i)) (body (get ms x)))
+        (expand ts (fx+ i 1) ms (if (null body) (cons x acc) (expand (lex body) 0 (del ms x) acc))))))
+  ;; Value of the macro or enumerator name after all headers, or nil. Text of declarations never comes here: the preprocessor has
+  ;; already replaced the macros that were defined where it stands. The text must be one token or in brackets, because the value of
+  ;; any other text, such as 2 & 2, depends on what stands around the name.
+  (def- named ((name str) (env CEnv)) -> (? CInt)
+    (let ((ts (to-toks (expand (lex name) 0 (CEnv-macros env) nil))))
+      (bind ((v (? CInt)) (end i64)) (fold ts 0 env)
+        (if (and (fx= end (len ts)) (or (fx= end 1) (and (equal (tok ts 0) "(") (fx= (close-of ts 0 0) end)))) v nil))))
+
+  ;; ---- Declarations ----
+
+  ;; Function name with type ty, next to those in fns. Two declarations that differ leave a type that is equal to none.
+  (def- put-fn ((fns (map str CType)) (name str) (ty CType)) -> (map str CType)
+    (let ((old (get fns name)))
+      (put fns name (if (or (null old) (equal old ty)) ty (Opaque (cat "declarations of " name " with different types"))))))
+
+  ;; Record what the declarators from i on name. odd is whether an attribute before them is not neutral.
+  (def- names ((ts Toks) (i i64) (env CEnv) (alias bool) (odd0 bool) (base CType)) -> (values i64 CEnv)
+    (bind ((name str) (ty CType) (d i64)) (declarator ts i env base nil)
+      (bind ((j i64) (odd bool)) (skip-attrs ts d odd0)
+        (let ((e (if alias
+                   (CEnv-with-types env (put (CEnv-types env) name (unless-odd odd ts j ty)))
+                   (match ty
+                     ((Fn _ _ _) (CEnv-with-fns env (put-fn (CEnv-fns env) name (unless-odd odd ts j ty))))
+                     (_ (if (null (get (CEnv-fns env) name)) env (CEnv-with-fns env (put-fn (CEnv-fns env) name ty)))))))
+              (k (if (equal (tok ts j) "=") (skip-to ts j '("," ";")) j)))
+          (cond
+            ((equal (tok ts k) ",") (names ts (fx+ k 1) e alias odd0 base))
+            ((equal (tok ts k) "{") (values (close-of ts k 0) e))
+            (t (values (skip-tok ts k ";") e)))))))
+
+  ;; Read declarations from i to the end.
+  (def- declarations ((ts Toks) (i i64) (env CEnv)) -> CEnv
+    (cond
+      ((fx>= i (len ts)) env)
+      ((equal (tok ts i) ";") (declarations ts (fx+ i 1) env))
+      ((in-p (tok ts i) '("_Static_assert" "asm" "__asm" "__asm__")) (declarations ts (skip-to ts i '(";")) env))
+      (t (bind ((alias bool) (odd bool) (ty CType) (j i64) (e CEnv)) (specs ts i env nil nil 0 nil nil)
+           (if (equal (tok ts j) ";")
+             (declarations ts j e)
+             (bind ((k i64) (e2 CEnv)) (names ts j e alias odd ty)
+               (declarations ts k e2)))))))
+
+  ;; What the preprocessed C text defines. Its #define lines must be the macros that are left at its end, each of them once.
+  (def parse-c ((text str)) -> CEnv
+    (bind ((rev (list str)) (ms (map str str))) (scan (s/split-lines text) nil (map))
+      (declarations (to-toks rev) 0 (make-CEnv (map) (map) (map) (map) ms (map)))))
+
+  ;; True iff name is a macro at the end of the headers, with parameters or without. In C it then stands for the text of the
+  ;; macro and not, or not always, for what was declared with that name.
+  (def macro-p ((env CEnv) (name str)) -> bool (or (has (CEnv-macros env) name) (has (CEnv-macros env) (cat name "("))))
+  ;; Tokens of the name of a type or member in env, none of which can be a macro.
+  (def- name-toks ((env CEnv) (name str)) -> Toks (no-macro env (lex name) 0))
+  (def- no-macro ((env CEnv) (ts Toks) (i i64)) -> Toks
+    (cond
+      ((fx>= i (len ts)) ts)
+      ((macro-p env (at ts i)) (error (cat "c_decls: " (at ts i) " is a macro, not only the name of a type or member")))
+      (t (no-macro env ts (fx+ i 1)))))
+
+  ;; The type that a C type name such as "const uint8_t *" stands for in env.
+  (def type-named ((env CEnv) (name str)) -> CType
+    (let ((ts (name-toks env name)))
+      (bind ((ty CType) (end i64)) (type-name ts 0 env) (if (fx= end (len ts)) ty (error (cat "c_decls: not a type: " name))))))
+
+  ;; Type of function name, or nil.
+  (def fn-named ((env CEnv) (name str)) -> (? CType) (get (CEnv-fns env) name))
+
+  ;; Why fact does not hold in env, or nil if it does.
+  (def fact-problem ((env CEnv) (fact Fact)) -> (? str)
+    (match fact
+      ((FactSizeof type bytes)
+       (bind ((n i64) (_a i64)) (size-of env (type-named env type)) (differs (cat "size of " type) bytes n)))
+      ((FactOffsetof type member bytes)
+       (bind ((off i64) (_t CType)) (path-of (name-toks env member) 0 env (type-named env type) 0)
+         (differs (cat "offset of " member " in " type) bytes off)))
+      ((FactFieldSize type member bytes)
+       (bind ((_o i64) (ty CType)) (path-of (name-toks env member) 0 env (type-named env type) 0)
+         (bind ((n i64) (_a i64)) (size-of env ty) (differs (cat "size of " member " in " type) bytes n))))
+      ((FactFieldType type member is)
+       (bind ((_o i64) (have CType)) (path-of (name-toks env member) 0 env (type-named env type) 0)
+         (let ((want (type-named env is)))
+           (if (same-type-p have want)
+             nil
+             (cat "type of " member " in " type ": Alien has " (show-type want) ", C has " (show-type have))))))
+      ((FactConst name value)
+       (let ((v (named name env)))
+         (if (null v) (cat name ": C has no value that can be read here") (differs name value (CInt-v v)))))))
+  ;; The message that what is have in C and want in Alien, or nil if they are equal.
+  (def- differs ((what str) (want i64) (have i64)) -> (? str)
+    (if (fx= want have) nil (cat what ": Alien has " (str want) ", C has " (str have))))
+
+  ;; Readable form of a type, for messages.
+  (def show-type ((ty CType)) -> str
+    (match ty
+      ((Prim name) name)
+      ((Qual m inner) (cat (if (fx> (fxand m 1) 0) "const " "") (if (fx> (fxand m 2) 0) "volatile " "")
+                           (if (fx> (fxand m 4) 0) "restrict " "") (if (fx> (fxand m 8) 0) "atomic " "") (show-type inner)))
+      ((Ptr to) (cat "pointer to " (show-type to)))
+      ((Arr n elem) (cat "array of " (str n) " " (show-type elem)))
+      ((Fn r ps more) (cat "function(" (string-join (show-types ps) ", ") (if more ", ...)" ")") " returning " (show-type r)))
+      ((Agg key) key)
+      ((Enum key) key)
+      ((Opaque why) why)))
+  ;; Readable forms of several types.
+  (def- show-types ((tys (list CType))) -> (list str) (if (null tys) nil (cons (show-type (car tys)) (show-types (cdr tys))))))

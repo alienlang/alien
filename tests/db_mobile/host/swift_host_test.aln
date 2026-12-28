@@ -958,10 +958,6 @@ func databaseNames() async throws {
          (core (sh/path-join root "ext/db_mobile/core"))
          (dir (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile"))
          (srcs (in-dir dir (sources)))
-         (hdr (lambda ((n str)) -> str (cat "header \"" core "/" n "\"\n")))
-         (_m (write-file (p "module.modulemap")
-               (cat "module AlienDBMobileCore {\n" (hdr "adm_types.h") (hdr "adm_store.h") (hdr "adm_core.h") "export *\n}\n")))
-         (_h (write-file (p "core.h") (cat "#include \"" core "/adm_core.h\"\n")))
          (_c (write-file (p "core.swift") (cat (core-swift) (core-lifecycle-swift) (core-rest-swift))))
          (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-lifecycle) (driver-typed-calls) (driver-typed-answers)
                                                    (driver-native-buffers) (driver-bridge) (wire-fixture) (wire-checks)
@@ -970,9 +966,9 @@ func databaseNames() async throws {
                   (list (sh/path-join root "build/alien") "--target" target "-O2" "--allow-static-mut" "--allow-crc32"
                         "--verify-ir" "--file" (sh/path-join core "adm_codec_s.als") "--out-obj" (p "codec.o")) "") 0) 1)
           ((fx> (step "swiftc core" (list swiftc "-warnings-as-errors" "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
-                                          "-import-objc-header" (p "core.h") "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
+                                          "-import-objc-header" (sh/path-join core "adm_core.h") "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
           ((fx> (step "swiftc AlienDBMobile"
-                  (append (list swiftc "-warnings-as-errors" "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
+                  (append (list swiftc "-warnings-as-errors" "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" (sh/path-join root "tests/db_mobile/host"))
                           (append srcs (list (p "driver.swift") (p "core.o") (p "codec.o") "-o" (p "driver")))) "") 0) 1)
           (t (step "driver" (list (p "driver")) "SWIFT_HOST_OK")))))
 

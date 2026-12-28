@@ -11,7 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import dbm_bench_kit :only (must-exec-argv))
-(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p))
+(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p ref-sqlite-p))
 
 ;; Extract a JSON string value for key `"key":"val"` from a compact single-line JSON object.
 (def- json-str-field ((line str) (key str)) -> str
@@ -84,31 +84,27 @@
 (def- run-bench-in-tmp ((root str) (alien-bin str) (tmp str) (quick bool) (out-path str))
     -> i64 (!exec !fs !fs-ro !io !try)
   (check-ref-host)
-  (let* ((probe-c (sh/path-join tmp "probe.c"))
-         (probe-bin (sh/path-join tmp "probe"))
-         (_wp (sh/write-atomic probe-c "#include <sqlite3.h>\nint main(void){return 0;}\n" nil))
-         (chk (sh/exec-cmd (list "cc" probe-c "-lsqlite3" "-o" probe-bin) "")))
-    (if (or (not (fx= (at chk 0) 0)) (not (ref-strfromd-p "cc")))
-      (progn (print "[SKIP] db_mobile bench: cc cannot link libsqlite3 or strfromd") 0)
-      (let* ((_sq (build-ref root alien-bin tmp "cc" "fts"))
-             (al-src (sh/path-join root "bench/db_mobile/alien_dbm_bench.aln"))
-             (al-bin (sh/path-join tmp "alien_dbm_bench"))
-             (_al (must-exec-argv (list alien-bin "--file" al-src "--bin" al-bin
-                                        "-O2" "--lib-dir" (sh/path-join root "lib"))))
-             (scales (if quick
-                       (run-scale tmp 2000 20)
-                       (cat (run-scale tmp 10000 200) ",\n    " (run-scale tmp 100000 1000)))))
-        (if (and quick (equal out-path ""))
-          (progn (print "[PASS] run_bench --quick: both engines agree with the recorded hashes") 0)
-          (let* ((sizes-p (sh/path-join root "bench/db_mobile/results_sizes.json"))
-                 (sizes (if (sh/file-p sizes-p) (s/trim (sh/read-file-or sizes-p "{}")) "{}"))
-                 (out (if (equal out-path "") (sh/path-join root "bench/db_mobile/results.json") out-path))
-                 (doc (cat "{\n  \"suite\": \"alien-db-mobile-vs-sqlite3-fts5\",\n"
-                           "  \"scales\": [\n    " scales "\n  ],\n"
-                           "  \"sizes\": " sizes "\n}\n")))
-            (if (sh/write-atomic out doc nil)
-              (progn (print (cat "[OK] Wrote " out)) 0)
-              (error (cat "failed to write " out)))))))))
+  (if (not (and (ref-sqlite-p root alien-bin tmp "cc") (ref-strfromd-p root alien-bin tmp "cc")))
+    (progn (print "[SKIP] db_mobile bench: cc cannot link libsqlite3 or strfromd") 0)
+    (let* ((_sq (build-ref root alien-bin tmp "cc" "fts"))
+           (al-src (sh/path-join root "bench/db_mobile/alien_dbm_bench.aln"))
+           (al-bin (sh/path-join tmp "alien_dbm_bench"))
+           (_al (must-exec-argv (list alien-bin "--file" al-src "--bin" al-bin
+                                      "-O2" "--lib-dir" (sh/path-join root "lib"))))
+           (scales (if quick
+                     (run-scale tmp 2000 20)
+                     (cat (run-scale tmp 10000 200) ",\n    " (run-scale tmp 100000 1000)))))
+      (if (and quick (equal out-path ""))
+        (progn (print "[PASS] run_bench --quick: both engines agree with the recorded hashes") 0)
+        (let* ((sizes-p (sh/path-join root "bench/db_mobile/results_sizes.json"))
+               (sizes (if (sh/file-p sizes-p) (s/trim (sh/read-file-or sizes-p "{}")) "{}"))
+               (out (if (equal out-path "") (sh/path-join root "bench/db_mobile/results.json") out-path))
+               (doc (cat "{\n  \"suite\": \"alien-db-mobile-vs-sqlite3-fts5\",\n"
+                         "  \"scales\": [\n    " scales "\n  ],\n"
+                         "  \"sizes\": " sizes "\n}\n")))
+          (if (sh/write-atomic out doc nil)
+            (progn (print (cat "[OK] Wrote " out)) 0)
+            (error (cat "failed to write " out))))))))
 
 ;; The options of args: whether it is a quick check, where the results go, the words that are left, and whether an
 ;; option was malformed. A missing, empty or option-looking --out-json value is a usage error;

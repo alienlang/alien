@@ -6,6 +6,7 @@
 (import str :as s)
 (import sjson :as j)
 (import dbm_bench_kit :only (median-f64 must-exec-argv must-exec-all adm-leaf-argvs))
+(import ref_build :only (ref-sqlite-p))
 
 ;; Collect numeric field k from trial maps into a list of f64.
 (def- col-f64 ((ms (list any)) (k str) (acc (list f64))) -> (list f64)
@@ -67,14 +68,6 @@
       (if (not (and (equal al-d (w3-digests)) (equal sq-d (w3-digests))))
         (error (cat "W3 PARITY MISMATCH trial " (str i) ": alien " (str al-d) " vs sqlite " (str sq-d) ", expected " (str (w3-digests))))
         (run-w3-trials exe tmp (fx+ i 1) n (cons al-m al-acc) (cons sq-m sq-acc))))))
-
-;; Probe that cc and libsqlite3-dev are available in tmp.
-(def- probe-cc-sqlite ((tmp str) (cc str)) -> bool (!exec !fs !io !try)
-  (let* ((probe-c (sh/path-join tmp "probe.c"))
-         (probe-bin (sh/path-join tmp "probe"))
-         (_wp (sh/write-atomic probe-c "#include <sqlite3.h>\nint main(void){return 0;}\n" nil))
-         (chk (sh/exec-cmd (list cc probe-c "-lsqlite3" "-o" probe-bin) "")))
-    (fx= (at chk 0) 0)))
 
 ;; Join every name onto directory dir.
 (def- paths-in ((dir str) (names (list str))) -> (list str)
@@ -177,7 +170,7 @@
 
 ;; Execute the W3 durable and W4 sync benchmarks inside temporary directory tmp.
 (def- run-w3w4-in-tmp ((root str) (alien-bin str) (tmp str) (cc str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (if (not (probe-cc-sqlite tmp cc))
+  (if (not (ref-sqlite-p root alien-bin tmp cc))
     (progn (print "[SKIP] db_mobile w3w4 bench: libsqlite3-dev not found") 0)
     (let* ((w3 (run-w3-durable root alien-bin tmp cc)) (w4 (run-w4-sync root alien-bin tmp))
            (out-path (sh/path-join root "bench/db_mobile/results_w3w4.json")))
