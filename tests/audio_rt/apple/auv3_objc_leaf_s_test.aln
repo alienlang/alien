@@ -15,20 +15,29 @@
 ;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
 (def- mutations () -> (list (vec str))
   (list (vec "channel clamp" "(if (> n 32) 32 n)" "(if (>= n 32) 31 n)")
+        (vec "empty bus" "(if (= channels 0) 0.0 48000.0)" "(if (= channels 1) 0.0 48000.0)")
+        (vec "parameter ID ceiling" "(u> address 4294967295)" "(u>= address 4294967295)")
         (vec "frame fallback" "(if (= asked 0)" "(if (= asked 1)")
         (vec "rate ceiling" "(f64-le rate 384000.0)" "(f64-lt rate 384000.0)")
         (vec "rate rounding" "(f64+ rate 0.5)" "(f64+ rate 0.0)")
         (vec "frame cap" "(> n (bit-and h_max 4294967295))" "(>= n (bit-and h_max 4294967295))")
-        (vec "pulled mono buffers" "(put-u32! dst (shl i 4) 1)" "(put-u32! dst (shl i 4) 2)")
+        (vec "pulled mono buffers" "(field-put! AdspAuBuffer num_channels dst off 1)"
+              "(field-put! AdspAuBuffer num_channels dst off 2)")
         (vec "silence flag" "(if (!= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))"
               "(if (= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))")
-        (vec "short input buffer" "(< (load-u32 src (+ (shl i 4) 4)) bytes)" "(<= (load-u32 src (+ (shl i 4) 4)) bytes)")
-        (vec "event link" "(put-u64! nodes (- off 40) node)" "(put-u64! nodes off node)")
+        (vec "short input buffer" "(< (field-get AdspAuBuffer data_byte_size src off) bytes)"
+              "(<= (field-get AdspAuBuffer data_byte_size src off) bytes)")
+        (vec "event link" "(field-put! AdspAuEvent next nodes (- off (sizeof AdspAuEvent)) node)"
+              "(field-put! AdspAuEvent next nodes off node)")
         (vec "MIDI type" "(= type 8)" "(= type 9)")
+        (vec "parameter payload address" "(field-put! AdspAuEvent param_address dst 0 address)"
+              "(field-put! AdspAuEvent param_address dst 0 (bit-and address 4294967295))")
+        (vec "MIDI payload length" "(field-put! AdspAuEvent length dst 0 length)" "(field-put! AdspAuEvent length dst 0 n)")
+        (vec "MIDI payload copy" "(if (> n 0) (slice-memmove!" "(if (> n 1) (slice-memmove!")
         (vec "timestamp ceiling" "9223372036854774784.0" "9223372036854775808.0")
         (vec "failed render writeback" "(if (!= status 0) (return status))" "(if (= status 999) (return status))")
-        (vec "span guard" "(< (len dst) (shl n 4)) (< (len src) (shl n 4))))\n      (return 0))"
-              "(<= (len dst) (shl n 4)) (< (len src) (shl n 4))))\n      (return 0))")))
+        (vec "span guard" "(< (len dst) span) (< (len src) span)))\n      (return 0))"
+              "(<= (len dst) span) (< (len src) span)))\n      (return 0))")))
 
 ;; Report tool output and stop if a build or verification subprocess fails.
 (def- run! ((args (list str))) -> i64 (!io !exec)
@@ -53,9 +62,9 @@
                   extra))
     obj))
 
-;; True when exactly the six leaf symbols appear, each with hidden ELF visibility.
+;; Count the C-ABI symbols and require hidden ELF visibility for each one.
 (def- elf-hidden-p ((lines (list str)) (seen i64)) -> bool
-  (cond ((null lines) (fx= seen 6))
+  (cond ((null lines) (fx= seen 10))
         ((s/contains (car lines) "adsp_s_auv3o_")
          (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
            (elf-hidden-p (cdr lines) (fx+ seen 1))
@@ -74,7 +83,7 @@
       (print (cat "[SKIP] auv3_objc_leaf_s_test (" label " hidden symbols): readelf not found"))
       (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
         (if (or (not (= (at r 0) 0)) (not (elf-hidden-p (s/split-lines (at r 1)) 0)))
-          (error (cat label " needs exactly 6 hidden adsp_s_auv3o_ symbols\n" (at r 1) (at r 2))))))
+          (error (cat label " needs exactly 10 hidden adsp_s_auv3o_ symbols\n" (at r 1) (at r 2))))))
     0))
 
 ;; Read a little-endian u32 from a binary string.
@@ -103,7 +112,7 @@
                -1))
             (t (macho-syms b symoff stroff strsz (fx+ i 1) nsyms seen))))))
 
-;; Walk Mach-O64 load commands to LC_SYMTAB and require 0 UND with 6 N_PEXT symbols.
+;; Walk Mach-O64 load commands to LC_SYMTAB for the visibility audit.
 (def- macho-find ((b str) (off i64) (left i64)) -> i64
   (if (or (fx<= left 0) (fx> (fx+ off 8) (len b)))
     -1
@@ -123,8 +132,8 @@
 (def- audit-macho ((obj str) (label str)) -> i64 (!fs-ro)
   (let ((b (read-file obj)))
     (if (or (fx< (len b) 32) (not (fx= (rd-u32 b 0) 4277009103))
-            (not (fx= (macho-find b 32 (rd-u32 b 16)) 6)))
-      (error (cat label " needs Mach-O64 magic, 0 UND, and 6 N_PEXT leaf symbols"))
+            (not (fx= (macho-find b 32 (rd-u32 b 16)) 10)))
+      (error (cat label " needs Mach-O64 magic, 0 UND, and 10 N_PEXT leaf symbols"))
       0)))
 
 ;; Link the minimal C caller to the exact object emitted for the host ABI.
@@ -170,12 +179,12 @@
     (audit-elf (compile-leaf root dir source "aarch64-linux" "a64") "aarch64-linux")
     (audit-macho (compile-leaf root dir source "aarch64-apple-darwin" "macos") "aarch64-apple-darwin")
     (audit-macho (compile-leaf root dir source "aarch64-apple-ios" "ios") "aarch64-apple-ios")
-    (print "[OK] strict IR, 0 UND, and 6 hidden symbols for Linux ELF and Apple Mach-O targets")
+    (print "[OK] strict IR, 0 UND, and 10 hidden symbols for Linux ELF and Apple Mach-O targets")
     (check-wrapper root dir)
     (write-file driver (drv/auv3-objc-driver-c))
     (let* ((result (exercise root dir cc target source driver))
            (output (s/trim (at result 1))))
-      (if (or (not (= (at result 0) 0)) (not (equal output "12858 parity cases")))
+      (if (or (not (= (at result 0) 0)) (not (equal output "12911 parity cases")))
         (error (cat "Clean AUv3 wrapper differential failed\n" output "\n" (at result 2))))
       (print (cat "[OK] " output))
       (let ((kills (kill-mutants root dir cc target (read-file source) driver (mutations) 0)))

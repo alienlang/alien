@@ -55,6 +55,21 @@ static void fill(struct adsp_au_buffer *b, unsigned n, int sparse) {
 }
 
 static int scalars(void) {
+  const struct { uint32_t channels; double rate; } buses[] = {
+    {0, 0.0}, {1, 48000.0}, {ADSP_AU_MAX_CHANS, 48000.0}, {UINT32_MAX, 48000.0}
+  };
+  for (unsigned i = 0; i < sizeof(buses) / sizeof(*buses); ++i) {
+    ++cases;
+    if (adsp_s_auv3o_bus_rate(buses[i].channels) != buses[i].rate) return bad(\"bus rate\");
+  }
+  const struct { int64_t address, id; } params[] = {
+    {0, 0}, {1, 1}, {UINT32_MAX - 1, UINT32_MAX - 1}, {UINT32_MAX, UINT32_MAX},
+    {INT64_C(1) << 32, -1}, {INT64_MAX, -1}, {INT64_MIN, -1}, {-1, -1}
+  };
+  for (unsigned i = 0; i < sizeof(params) / sizeof(*params); ++i) {
+    ++cases;
+    if (adsp_s_auv3o_param_id(params[i].address) != params[i].id) return bad(\"parameter ID\");
+  }
   const double rates[] = {NAN, -INFINITY, INFINITY, -1.0, -0.0, 0.0, 0.9999999999, 1.0, 1.4999999999, 1.5,
                           47999.499, 47999.5, 48000.0, 48000.49999999999, 48000.5, 383999.5, 384000.0,
                           384000.00000000006, 1e30, 4.9e-324};
@@ -174,6 +189,57 @@ static int events(void) {
   return 0;
 }
 
+/* Compare the payload writes over the real portable event, including untouched bytes. */
+static int payloads(void) {
+  struct adsp_au_render_event actual, expected;
+  const int64_t addresses[] = {0, UINT32_MAX, INT64_C(1) << 32, INT64_MIN, -1};
+  const uint32_t values[] = {0, 0x80000000u, 0x3f800000u, 0x7f800000u, 0x7fc12345u};
+  for (unsigned i = 0; i < sizeof(addresses) / sizeof(*addresses); ++i) {
+    for (unsigned j = 0; j < sizeof(values) / sizeof(*values); ++j) {
+      float value;
+      memcpy(&value, &values[j], sizeof(value));
+      memset(&actual, 0xa5, sizeof(actual));
+      memcpy(&expected, &actual, sizeof(expected));
+      expected.param_address = (uint64_t)addresses[i];
+      expected.param_value = value;
+      ++cases;
+      if (adsp_s_auv3o_event_param((uint8_t *)&actual, sizeof(actual), addresses[i], value) != 0 ||
+          memcmp(&actual, &expected, sizeof(actual))) return bad(\"parameter payload\");
+    }
+  }
+  static const uint8_t midi[UINT16_MAX] = {0x90, 0x33, 0x7f, 0xff};
+  const struct { uint16_t length, prefix; } messages[] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 3}, {UINT16_MAX, 3}};
+  const uint8_t cables[] = {0, UINT8_MAX};
+  for (unsigned i = 0; i < sizeof(messages) / sizeof(*messages); ++i) {
+    uint16_t length = messages[i].length;
+    for (unsigned j = 0; j < sizeof(cables) / sizeof(*cables); ++j) {
+      memset(&actual, 0xa5, sizeof(actual));
+      memcpy(&expected, &actual, sizeof(expected));
+      expected.cable = cables[j];
+      expected.length = length;
+      memcpy(expected.midi_data, midi, messages[i].prefix);
+      ++cases;
+      if (adsp_s_auv3o_event_midi((uint8_t *)&actual, sizeof(actual), length ? midi : NULL,
+                                 length, cables[j]) != 0 || memcmp(&actual, &expected, sizeof(actual)))
+        return bad(\"MIDI payload\");
+    }
+  }
+  memset(&actual, 0xa5, sizeof(actual));
+  memcpy(&expected, &actual, sizeof(expected));
+  uint8_t *out = (uint8_t *)&actual;
+  const int64_t failures[] = {
+    adsp_s_auv3o_event_param(NULL, sizeof(actual), 0, 0.0f),
+    adsp_s_auv3o_event_param(out, sizeof(actual) - 1, 0, 0.0f),
+    adsp_s_auv3o_event_midi(out, sizeof(actual) - 1, midi, 3, 1),
+    adsp_s_auv3o_event_midi(out, sizeof(actual), NULL, 1, 1)
+  };
+  for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+    ++cases;
+    if (failures[i] != ADSP_AU_ERR_PARAM) return bad(\"payload span guard\");
+  }
+  return memcmp(&actual, &expected, sizeof(actual)) ? bad(\"payload guard write\") : 0;
+}
+
 /* Short and null spans fail closed without touching the destination. */
 static int guards(void) {
   static struct adsp_au_buffer src[32], dst[34], ref[34];
@@ -207,6 +273,7 @@ int main(void) {
   int rc = scalars();
   if (!rc) rc = buffers();
   if (!rc) rc = events();
+  if (!rc) rc = payloads();
   if (!rc) rc = guards();
   if (rc) return rc;
   printf(\"%lu parity cases\\n\", cases);
