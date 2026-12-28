@@ -511,6 +511,8 @@
   (def- copy-weak ((dst int) (src int)) -> i64 !ffi (store-weak dst (ld src 0)) 0)
   (def- load-weak ((slot int)) -> int !ffi (retain (ld slot 0)))
   (def- once ((flag int) (b int)) -> i64 !ffi (if (= (ld flag 0) 0) (progn (st! flag 0 1) (call-c-fn (c-fn (c-ptr) -> void) (ld b 2) b) 0) 0))
+  ;; A returned object that its owner keeps. Some clang versions make this one call for such a return, others two.
+  (def- retain-autorelease ((p int)) -> int !ffi (autorelease (retain p)))
   (def- main-queue () -> int 0)
   (def- deadline ((from i64) (ns i64)) -> i64 (+ from ns))
   (def- never ((p int)) -> int (error "objc model: an exception or a changed list"))
@@ -519,6 +521,7 @@
   (export-c "objc_retainAutoreleasedReturnValue" retain ((p c-ptr)) -> c-ptr)
   (export-c "objc_release" release! ((p c-ptr)) -> void)
   (export-c "objc_autoreleaseReturnValue" autorelease ((p c-ptr)) -> c-ptr)
+  (export-c "objc_retainAutoreleaseReturnValue" retain-autorelease ((p c-ptr)) -> c-ptr)
   (export-c "objc_storeStrong" store-strong ((slot c-ptr) (p c-ptr)) -> void)
   (export-c "objc_storeWeak" store-weak ((slot c-ptr) (p c-ptr)) -> c-ptr)
   (export-c "objc_initWeak" init-weak ((slot c-ptr) (p c-ptr)) -> c-ptr)
