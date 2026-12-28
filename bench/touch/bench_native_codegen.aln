@@ -208,7 +208,7 @@
                  (cat label " am_reload_leaf_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec))
                  (cat label " am_reconcile_leaf_s"))
-    (time-cmd-us (append base (list "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm))
+    (time-cmd-us (append base (list "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm))
                  (cat label " am_vm_leaf_s"))
     (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
                        "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)

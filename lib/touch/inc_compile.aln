@@ -482,7 +482,14 @@
     (if (null ids) n
       (delta-fn-size (cdr ids) fns (fx+ (fx+ n 12) (len (bc/compiledfn-code (vec-ref fns (car ids))))))))
 
-  ;; Write the 84-byte AMDP header, then appended pool entries and replacements.
+  ;; First word of an AMDP patch: "AMDP" in little-endian order.
+  (def- AMDP-MAGIC () -> i64 1346653505)
+  ;; AMDP version (low u16) and flags (high u16).
+  (def- AMDP-VERSION () -> i64 1)
+  ;; Bytes of the AMDP header: magic, version, two SHA-256 digests and three u32 counts.
+  (def- AMDP-HDR-BYTES () -> i64 84)
+
+  ;; Write the AMDP header, then appended pool entries and replacements.
   (def- make-delta ((base IncSession) (target IncSession) (ids (list i64))) -> str
     (let* ((old (incsession-pools base))
            (pools (incsession-pools target))
@@ -490,14 +497,14 @@
            (consts (bc/bcpoolbytes-consts packed))
            (raw (bc/bcpoolbytes-str-raw packed))
            (fns (incsession-fns target))
-           (old-cb (fx* 12 (bc/bcpools-const-count old)))
+           (old-cb (fx* (bc/AMBC-CONST-BYTES) (bc/bcpools-const-count old)))
            (old-sc (bc/bcpools-str-count old))
            (nc (fx- (bc/bcpools-const-count pools) (bc/bcpools-const-count old)))
            (ns (fx- (bc/bcpools-str-count pools) old-sc))
            (raw-new (fx- (len raw) (len (bc/bcpoolbytes-str-raw (incsession-pool-bytes base)))))
-           (size (fx+ (fx+ (fx+ (fx+ 84 (fx* nc 12)) (fx* ns 4)) raw-new) (delta-fn-size ids fns 0)))
-           ((s1 !strbuf) (strbuf-push-str! (strbuf-new size) "AMDP"))
-           ((s2 !strbuf) (strbuf-push-u32! s1 1))
+           (size (fx+ (fx+ (fx+ (fx+ (AMDP-HDR-BYTES) (fx* nc (bc/AMBC-CONST-BYTES))) (fx* ns 4)) raw-new) (delta-fn-size ids fns 0)))
+           ((s1 !strbuf) (strbuf-push-u32! (strbuf-new size) (AMDP-MAGIC)))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (AMDP-VERSION)))
            ((s3 !strbuf) (strbuf-push-str! s2 (incsession-ambc-sha256 base)))
            ((s4 !strbuf) (strbuf-push-str! s3 (incsession-ambc-sha256 target)))
            ((s5 !strbuf) (strbuf-push-u32! s4 nc))

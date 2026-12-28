@@ -82,10 +82,10 @@
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.h" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
-        "am_bc_spec.h" "am_layout_leaf_s.aln" "am_reconcile_leaf_s.aln"
+        "am_layout_leaf_s.aln" "am_reconcile_leaf_s.aln"
         "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
-        "am_runtime.h" "am_val.h" "am_vm_leaf_s.aln"))
+        "am_runtime.h" "am_vm_leaf_s.als"))
 
 ;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.
 (def- font-input-files () -> (list str)
@@ -893,7 +893,7 @@
                                       "--out-obj" delta-o) ""))
              (_dfok (need (= (at df-r 0) 0) (cat "am_reload_leaf_s compile failed:\n" (at df-r 2))))
              (vf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
-                                      "-O2" "--verify-ir" "--file" (cat root "/ext/touch/core/am_vm_leaf_s.aln")
+                                      "-O2" "--verify-ir" "--file" (cat root "/ext/touch/core/am_vm_leaf_s.als")
                                       "--out-obj" vm-o) ""))
              (_vfok (need (= (at vf-r 0) 0) (cat "am_vm_leaf_s compile failed:\n" (at vf-r 2))))
              (codec-o (cat tmp "/am_codec_leaf_s.o"))

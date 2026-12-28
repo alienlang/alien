@@ -128,9 +128,6 @@
                   (fx= (p0 "am_rd_u32" buf) m-ambp)) "wire u32")
       (p0 "am_wr_i64" buf imin)
       (need! (fx= (p0 "am_rd_i64" buf) imin) "wire i64"))
-    (let ((w (p0 "am_bc_enc_call" 23 63 12 4095)))
-      (need! (and (fx= (p0 "am_bc_op" w) 23) (fx= (p0 "am_bc_call_dst" w) 63)
-                  (fx= (p0 "am_bc_call_base" w) 12) (fx= (p0 "am_bc_call_fn" w) 4095)) "bc call"))
     (let ((abuf (xalloc 64)) (bad-base (xalloc 32)) (bad-used (xalloc 32)) (ok-ar (xalloc 32)))
       ;; bad_base = { NULL, 64, 0, AM_ARENA_FRAME(0) }
       (ffi-write-ptr bad-base 0 0) (ffi-write-u64 bad-base 8 64) (ffi-write-u64 bad-base 16 0) (ffi-write-u8 bad-base 24 0)
@@ -244,7 +241,7 @@
         "AM_MAGIC_AMMR" "AM_MAGIC_AMST" "AM_MAGIC_AMBC" "AM_AMBP_HDR_SIZE"
         "AM_AMEV_REC_HDR_SIZE" "AM_AMMQ_HDR_SIZE" "AM_AMBC_HDR_SIZE"
         "AM_BP_SCROLL_RESTORE" "AM_PROP_SCROLL_CONTENT_H" "AM_PROP_TEST_ID"
-        "AM_OP_COUNT" "AM_MAX_PRESENT_DEPTH")
+        "AM_MAX_PRESENT_DEPTH")
       (progn
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)

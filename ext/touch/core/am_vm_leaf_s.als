@@ -1,0 +1,254 @@
+;;; AMBC v1 bytecode: the load-time checks (am_vm_s_consts, am_vm_s_verify) and the register VM
+;;; (am_vm_s_run). The loader supplies bounded sections after checking the AMBC digest and handles the schema,
+;;; UTF-8 and string ranges. am_vm.c runs only the instructions that allocate or follow a pointer.
+;;;
+;;; Instruction words are little-endian u32, with the opcode in bits 0..7:
+;;;   ABC   a = 8..15, b = 16..23, c = 24..31
+;;;   AD    a = 8..15, u16 or s16 = 16..31. A jump target is the next pc plus s16, inside the function.
+;;;   CALL  dst = 8..13, base = 14..19, fn = 20..31. Arguments are r[base .. base + arity - 1].
+;;; Opcodes: 0 NOP, 1 MOV, 2 LOAD_CONST (AD u16), 3 LOAD_IMM (AD s16), 4 LOAD_NIL, 5 LOAD_BOOL (b), 6 ADD, 7 SUB,
+;;;   8 MUL, 9 DIV, 10 MOD, 11 SHL, 12 SHR_A, 13 SHR_L, 14 AND, 15 OR, 16 XOR, 17 CMP_EQ, 18 CMP_LT, 19 CMP_LE,
+;;;   20 NOT, 21 JMP, 22 JMP_IF_FALSE, 23 CALL, 24 TAIL_CALL, 25 RET, 26 TRAP (AD s16), 27 STR_OP, 28 MAKE_VEC,
+;;;   29 VEC_GET, 30 VEC_LEN, 31 VEC_SET, 32 MAKE_STRUCT, 33 STRUCT_GET, 34 MAKE_VNODE, 35 PRIM.
+;;; Values are tagged u64 words: x << 3 for an i59, 1 nil, 9 false, 17 true, and pointers tagged 2 str, 3 vec,
+;;; 4 struct, 5 vnode, 6 pair.
+
+;; Read the tag with its three reserved zero bytes. Compare indices and immediates unsigned
+;; so negative payloads cannot alias valid ones. Bias i59 by 2^58 before the range test.
+(def am_vm_s_consts ((pool (slice u8)) (strings i64)) -> i64
+  (if (or (slice-null? pool) (u> (len pool) 786432) (u> strings 65536)) (return -22))
+  (let ((i i64 0))
+    (while (<= i (- (len pool) 12))
+      (let ((kind i64 (load-u32 pool i)) (v i64 (load-u64 pool (+ i 4))))
+        (if (= kind 1)
+          (if (u>= (+ v 0x400000000000000) 0x800000000000000) (return -22))
+          (progn
+            (if (and (!= kind 2) (!= kind 3)) (return -22))
+            (if (u>= v (if (= kind 2) strings 3)) (return -22)))))
+      (set! i (+ i 12)))
+    (return (if (= i (len pool)) 0 -22))))
+
+;; Check the 0,2,1,2,3 entry arities, then walk each nonempty span once, in order.
+;; Function records and code occupy one contiguous little-endian byte slice.
+(def am_vm_s_verify ((hdr (slice u8)) (body (slice u8))) -> i64
+  (if (or (slice-null? hdr) (slice-null? body) (!= (len hdr) 48)) (return -22))
+  (let* ((nf i64 (load-u16 hdr 32))
+         (nc i64 (load-u32 hdr 24))
+         (words i64 (load-u32 hdr 44))
+         (code i64 (* nf 12))
+         (i i64 0)
+         (pc i64 0))
+    (if (or (> nf 4096) (> nc 65536) (> words 524288) (!= (len body) (+ code (* words 4)))) (return -22))
+    ;; Five consecutive u16 entry indices. Only migrate and render-row may be absent.
+    (while (< i 10)
+      (let ((idx i64 (load-u16 hdr (+ 34 i))))
+        (if (or (< i 6) (!= idx 65535))
+          (progn
+            (if (>= idx nf) (return -22))
+            (if (!= (load-u16 body (+ (* idx 12) 8)) (bit-and (shr 0x398 i) 3)) (return -22)))))
+      (set! i (+ i 2)))
+    (set! i 0)
+    (while (< i code)
+      (let* ((start i64 pc)
+             (end i64 (load-u32 body (+ i 4)))
+             (arity i64 (load-u16 body (+ i 8)))
+             (limit i64 (load-u16 body (+ i 10)))
+             (op i64 0))
+        (if (or (!= (load-u32 body i) start) (<= end start) (> end words)
+                (> arity 16) (> arity limit) (> limit 64)) (return -22))
+        (while (< pc end)
+          (let* ((w i64 (load-u32 body (+ code (* pc 4))))
+                 (a i64 (bit-and (shr w 8) 255))
+                 (b i64 (bit-and (shr w 16) 255))
+                 (c i64 (shr w 24)))
+            (set! pc (+ pc 1))
+            (set! op (bit-and w 255))
+            (if (= op 0) (continue))
+            (if (= op 26)
+              (progn
+                (if (< c 128) (return -22))
+                (continue)))
+            (if (or (= op 23) (= op 24))
+              (let ((fn i64 (shr w 20)) (base i64 (bit-and (shr w 14) 63)))
+                (if (or (>= fn nf) (>= (bit-and a 63) limit)) (return -22))
+                (if (> (+ base (load-u16 body (+ (* fn 12) 8))) limit) (return -22))
+                (continue)))
+            (if (and (!= op 21) (>= a limit)) (return -22))
+            (if (or (= op 21) (= op 22))
+              (let ((target i64 (+ pc (sar (shl w 32) 48))))
+                (if (or (< target start) (>= target end)) (return -22))
+                (continue)))
+            (if (or (and (>= op 2) (<= op 5)) (= op 25))
+              (progn
+                (if (and (= op 2) (>= (shr w 16) nc)) (return -22))
+                (continue)))
+            (if (or (= op 28) (= op 32) (= op 34))
+              (progn
+                (if (and (= op 34) (or (< c 2) (> c 7))) (return -22))
+                (if (> (+ b (+ c (if (= op 32) 1 0))) limit) (return -22))
+                (continue)))
+            (if (>= b limit) (return -22))
+            ;; String and primitive arities, two bits per ID, least significant first.
+            (if (or (= op 27) (= op 35))
+              (progn
+                (if (>= c (if (= op 27) 8 17)) (return -22))
+                (if (> (+ b (bit-and (shr (if (= op 27) 0xe7a5 0x1555aee56) (* c 2)) 3)) limit) (return -22))
+                (continue)))
+            (if (or (= op 1) (= op 20) (= op 30) (= op 33)) (continue))
+            ;; Remaining known opcodes use three registers; VEC_SET also reads r[c+1].
+            (if (or (> op 35) (>= (+ c (if (= op 31) 1 0)) limit)) (return -22))))
+        (if (and (!= op 21) (!= op 24) (!= op 25) (!= op 26)) (return -22)))
+      (set! i (+ i 12)))
+    (return (if (= pc words) 0 -22))))
+
+;; Evaluate one pure i59 arithmetic, shift, bitwise or ordered-comparison opcode (6..16, 18..19) on tagged words.
+;; The result is a tagged integer or boolean, whose bit 2 is clear, or a status -4..-1, whose bit 2 is set.
+(def- vm-arith ((op i64) (x i64) (y i64)) -> i64
+  (let ((a i64 (sar (shl x 2) 5))
+        (b i64 (sar (shl y 2) 5))
+        (r i64 0))
+    (if (or (!= (shl a 3) x) (!= (shl b 3) y))
+      (return -1))
+    (cond
+      ((= op 6) (set! r (+ a b)))
+      ((= op 18) (return (if (< a b) 17 9)))
+      ((= op 7) (set! r (- a b)))
+      ((= op 19) (return (if (<= a b) 17 9)))
+      ((u<= (- op 8) 2)
+       (let ((prod i64 (* a b)) (num i64 a) (den i64 b))
+         (if (= op 8)
+           (progn (set! num prod) (set! den (if (= a 0) 1 a)))
+           (if (= b 0) (return -3)))
+         (let ((q i64 (/ num den)))
+           (if (= op 8)
+             (progn (if (and (!= a 0) (!= q b)) (return -2)) (set! r prod))
+             (set! r (if (= op 9) q (- a (* q b))))))))
+      ((u<= (- op 11) 2)
+       (if (u> b 58) (return -4))
+       (let ((k i64 (+ b 5)))
+         (if (= op 11)
+           (progn
+             (if (!= (sar (shl a k) k) a) (return -2))
+             (set! r (shl a b)))
+           (set! r
+             (cond
+               ((= op 12) (sar a b))
+               ((= b 0) a)
+               (t (shr (shl a 5) k)))))))
+      ((= op 14) (set! r (bit-and a b)))
+      ((= op 15) (set! r (bit-or a b)))
+      (t (set! r (bit-xor a b))))
+    (return (if (= (sar (shl r 5) 5) r) (shl r 3) -2))))
+
+;; Evaluate primitive id, one of 3, 7..10 and 12..16, on x and the registers after it, which start at byte `rest` and are
+;; read only when id takes them: a result or status as in vm-arith. Tagged integers order and negate like the integers
+;; they hold.
+(def- vm-prim ((id i64) (x i64) (regs (slice u8)) (rest i64)) -> i64
+  (cond
+    ((= id 3) (return (if (= x 1) 17 9)))
+    ;; IS_PAIR, IS_VEC, IS_STR, IS_INT, IS_STRUCT: one expected tag per nibble.
+    ((>= id 12) (return (if (= (bit-and x 7) (bit-and (shr 0x40236 (* (- id 12) 4)) 7)) 17 9))))
+  (if (!= (shl (sar (shl x 2) 5) 3) x) (return -1))
+  (if (= id 10)
+    (return
+      (cond
+        ((>= x 0) x)
+        ((= x -0x2000000000000000) -2)
+        (t (- 0 x)))))
+  ;; MIN and MAX have no third word, so y stands in for it.
+  (let* ((y i64 (load-u64 regs rest)) (hi i64 y))
+    (if (= id 7) (set! hi (load-u64 regs (+ rest 8))))
+    (if (or (!= (shl (sar (shl y 2) 5) 3) y) (!= (shl (sar (shl hi 2) 5) 3) hi) (> y hi)) (return -1))
+    (if (and (!= id 8) (< x y)) (return y))
+    (return (if (and (!= id 9) (> x hi)) hi x))))
+
+;; Run verified code from the saved pc until it returns (0, value in the first register), traps (a negative status) or
+;; reaches an instruction for am_vm.c (its word). body is the function table of nf entries, then the code. consts and
+;; regs hold u64 values. work holds the i64 units of work left, of which a comparison takes one. st holds i64 words, and its
+;; offsets and the registers' are in bytes:
+;;   0 fuel   8 pc and the frame's first register << 32   16 end of the saved frames
+;;   24 bytes of locals and the next saved frame << 32   32 saved frames, each words 8 and 24 of its caller with the
+;;   offset of the call's result in place of the next frame
+;; Moves and loads are two thirds of what apps run, so they are decoded first.
+(def am_vm_s_run ((body (slice u8)) (nf i64) (consts (slice u8)) (regs (slice u8 mut)) (st (slice u8 mut)) (work (slice u8 mut)))
+  -> i64
+  (if (or (slice-null? body) (slice-null? consts) (slice-null? regs) (slice-null? st) (slice-null? work)) (return -1))
+  ;; One size check here removes one from every fixed offset below.
+  (if (or (< (len body) 16) (< (len regs) 8) (< (len st) 48) (< (len work) 8)) (return -1))
+  (let* ((fuel i64 (load-u64 st 0)) (rc i64 (load-u64 st 8)) (pc i64 (bit-and rc 4294967295)) (base i64 (shr rc 32)))
+    (set! rc -5)
+    (while (> fuel 0)
+      (let* ((w i64 (load-u32 body (+ (* nf 12) (* pc 4))))
+             (op i64 (bit-and w 255))
+             (dst i64 (+ base (bit-and (shr w 5) 2040)))
+             (v i64 1))
+        (set! fuel (- fuel 1))
+        (set! pc (+ pc 1))
+        (cond
+          ((= op 3) (put-u64! regs dst (shl (sar (shl w 32) 48) 3)))
+          ((= op 1) (put-u64! regs dst (load-u64 regs (+ base (bit-and (shr w 13) 2040)))))
+          ;; 2, 4..20 and 35 compute one value.
+          ((!= (bit-and (shr 0x8001ffffe op) 1) 0)
+           (cond
+             ((= op 2) (set! v (load-u64 consts (* (shr w 16) 8))))
+             ((= op 5) (set! v (if (= (bit-and w 0xff0000) 0) 9 17)))
+             ((!= op 4)
+              (let ((b i64 (+ base (bit-and (shr w 13) 2040))))
+                ;; Primitives 0..2, 4..6 and 11 allocate or follow a pointer.
+                (if (and (= op 35) (!= (bit-and (shr 0x877 (shr w 24)) 1) 0)) (progn (set! rc w) (break)))
+                (set! v (load-u64 regs b))
+                (cond
+                  ((= op 20) (set! v (if (= (bit-or v 8) 9) 17 9)))
+                  ((= op 17)
+                   (let ((y i64 (load-u64 regs (+ base (* (shr w 24) 8)))) (units i64 (load-u64 work 0)))
+                     ;; Only am_vm.c follows pointers. Comparing integers and immediates costs it one unit of work.
+                     (if (!= (bit-and (bit-or v y) 6) 0) (progn (set! rc w) (break)))
+                     (if (< units 1) (progn (put-u64! work 0 0) (break)))
+                     (put-u64! work 0 (- units 1))
+                     (set! v (if (= v y) 17 9))))
+                  (t
+                   (set! v (if (< op 20) (call-leaf vm-arith op v (load-u64 regs (+ base (* (shr w 24) 8))))
+                             (call-leaf vm-prim (shr w 24) v regs (+ b 8))))
+                   (if (!= (bit-and v 4) 0) (progn (set! rc v) (break))))))))
+           (put-u64! regs dst v))
+          ((>= op 27) (set! rc w) (break))
+          ((or (= op 21) (= op 22))
+           (if (or (= op 21) (= (bit-or (load-u64 regs dst) 8) 9)) (set! pc (+ pc (sar (shl w 32) 48)))))
+          ((or (= op 23) (= op 24))
+           (let* ((args i64 (+ base (bit-and (shr w 11) 504))) (f i64 (* (shr w 20) 12)) (i i64 0)
+                  (top i64 (load-u64 st 24)) (locals i64 (bit-and top 4294967295)))
+             (set! top (shr top 32))
+             (if (= op 23)
+               (progn
+                 (set! fuel (- fuel 1))
+                 (if (<= fuel 0) (progn (set! fuel 0) (break)))
+                 (if (>= top (load-u64 st 16)) (progn (set! rc -6) (break)))
+                 (put-u64! st top (bit-or pc (shl base 32)))
+                 (put-u64! st (+ top 8) (bit-or locals (shl (+ base (bit-and (shr w 5) 504)) 32)))
+                 (set! top (+ top 16))
+                 (set! base (+ base locals))))
+             ;; Copy the arguments down and make the other locals nil. A tail call has args >= base, so the forward
+             ;; copy is overlap-safe.
+             (set! pc (load-u32 body f))
+             (set! locals (* (load-u16 body (+ f 10)) 8))
+             (put-u64! st 24 (bit-or locals (shl top 32)))
+             (let ((arity i64 (* (load-u16 body (+ f 8)) 8)))
+               (while (< i arity)
+                 (put-u64! regs (+ base i) (load-u64 regs (+ args i)))
+                 (set! i (+ i 8))))
+             (while (< i locals)
+               (put-u64! regs (+ base i) 1)
+               (set! i (+ i 8)))))
+          ((= op 25)
+           (let ((top i64 (- (shr (load-u64 st 24) 32) 16)))
+             (set! v (load-u64 regs dst))
+             (if (< top 32) (progn (put-u64! regs 0 v) (set! rc 0) (break)))
+             (let ((lo i64 (load-u64 st top)) (hi i64 (load-u64 st (+ top 8))))
+               (set! pc (bit-and lo 4294967295))
+               (set! base (shr lo 32))
+               (put-u64! st 24 (bit-or (bit-and hi 4294967295) (shl top 32)))
+               (put-u64! regs (shr hi 32) v))))
+          ((!= op 0) (set! rc (if (= op 26) (sar (shl w 32) 48) w)) (break)))))
+    (put-u64! st 0 fuel)
+    (put-u64! st 8 (bit-or pc (shl base 32)))
+    (return rc)))

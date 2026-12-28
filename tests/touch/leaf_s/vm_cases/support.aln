@@ -10,7 +10,7 @@
   (def find-root-up ((dir (? str))) -> str (!fs-ro)
     (cond
       ((or (null dir) (equal dir "")) ".")
-      ((sh/file-p (sh/path-join dir "ext/touch/core/am_vm_leaf_s.aln")) dir)
+      ((sh/file-p (sh/path-join dir "ext/touch/core/am_vm_leaf_s.als")) dir)
       (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
   ;; Report one passed check.
@@ -35,8 +35,8 @@
 
   ;; Shared-audit compile job for tier `o`: source, object stem, exact hidden leaf set and flags.
   (def- abi-job ((root str) (o str)) -> (tuple str str (tuple str (list str)) (list str))
-    (vec (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln") "am_vm_leaf_s"
-         (vec "am_vm_s_" (list "am_vm_s_consts" "am_vm_s_verify" "am_vm_s_arith")) (list o)))
+    (vec (sh/path-join root "ext/touch/core/am_vm_leaf_s.als") "am_vm_leaf_s"
+         (vec "am_vm_s_" (list "am_vm_s_consts" "am_vm_s_verify" "am_vm_s_run")) (list o)))
 
   ;; Compile and audit all 8 targets at tier `o` (fresh non-empty outputs, 0 UND, only the three strong hidden leaves),
   ;; then require every header to declare exactly the three am_vm.c prototypes; returns the failure count.

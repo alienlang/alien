@@ -1,12 +1,9 @@
 /*
- * ext/touch/core/am_vm.c -- AMBC v1 load-time verifier, fixed-frame register
- * VM (36 opcodes), and the am_rt_* AOT runtime helper ABI for AlienTouch.
+ * ext/touch/core/am_vm.c -- AMBC v1 loader, the VM instructions that call the
+ * runtime, and the am_rt_* AOT runtime helper ABI for AlienTouch.
  *
- * Branch convention: JMP / JMP_IF_FALSE target = (pc of the instruction) + 1
- * + s16 and must lie inside the owning function span. TAIL_CALL, RET, TRAP
- * and JMP are terminators. Every frame activation (entrypoint, CALL,
- * TAIL_CALL) zeroes r[arity .. local_count - 1] to AM_NIL; TAIL_CALL slides
- * its argument window forward to the beginning of the same frame.
+ * am_vm_leaf_s.als specifies the instruction set, verifies code and runs
+ * every other instruction.
  */
 #include "am_runtime.h"
 
@@ -962,20 +959,8 @@ AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err) {
 /* ========================================================================= */
 #if !defined(ALIEN_TOUCH_AOT_ONLY) && !defined(AM_WASM_AOT_ONLY)
 
-typedef struct {
-    uint32_t pc_start, pc_end;
-    uint16_t arity, locals;
-} BcFn;
-
-static BcFn bc_fn(const uint8_t *fn_table, uint32_t i) {
-    BcFn f;
-    am_memcpy(&f, fn_table + sizeof(f) * i, sizeof(f));
-    return f;
-}
-
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && AM_OK == 0 && AM_ERR_VERIFY == -22, "AMBC ABI");
-#define BC_FIELD(t, f, n, ty) (offsetof(t, f) == (n) && _Generic(((const t *)0)->f, ty: 1, default: 0))
-#define BC_HDR(f, n, ty) BC_FIELD(AmBcHeader, f, n, ty)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "AMBC wire order");
+#define BC_HDR(f, n, ty) (offsetof(AmBcHeader, f) == (n) && _Generic(((const AmBcHeader *)0)->f, ty: 1, default: 0))
 _Static_assert(sizeof(AmBcHeader) == 48 && BC_HDR(magic, 0, uint32_t) && BC_HDR(version, 4, uint16_t) &&
     BC_HDR(flags, 6, uint16_t) && BC_HDR(total_bytes, 8, uint32_t) && BC_HDR(cap_mask, 12, uint32_t) &&
     BC_HDR(schema_hash, 16, uint64_t) && BC_HDR(const_count, 24, uint32_t) && BC_HDR(str_count, 28, uint32_t) &&
@@ -983,48 +968,30 @@ _Static_assert(sizeof(AmBcHeader) == 48 && BC_HDR(magic, 0, uint32_t) && BC_HDR(
     BC_HDR(entry_view, 38, uint16_t) && BC_HDR(entry_migrate, 40, uint16_t) &&
     BC_HDR(entry_render_row, 42, uint16_t) && BC_HDR(code_words, 44, uint32_t), "AMBC header wire layout");
 #undef BC_HDR
-_Static_assert(sizeof(BcFn) == 12 && AM_BC_FN_ENT_WIRE_SIZE == 12 && BC_FIELD(BcFn, pc_start, 0, uint32_t) &&
-    BC_FIELD(BcFn, pc_end, 4, uint32_t) && BC_FIELD(BcFn, arity, 8, uint16_t) &&
-    BC_FIELD(BcFn, locals, 10, uint16_t) && AM_BC_ENTRY_ABSENT == 65535 && AM_BC_MAX_ARITY == 16 &&
-    AM_BC_MAX_LOCALS == 64, "AMBC frames");
-#undef BC_FIELD
-_Static_assert(AM_BC_MAX_BYTES == 4194304 && AM_BC_MAX_CONSTS == 65536 && AM_BC_MAX_STRS == 65536 &&
+_Static_assert(AM_BC_ENTRY_ABSENT == 65535 && AM_BC_MAX_ARITY == 16 && AM_BC_MAX_LOCALS == 64 &&
+    AM_BC_MAX_BYTES == 4194304 && AM_BC_MAX_CONSTS == 65536 && AM_BC_MAX_STRS == 65536 &&
     AM_BC_MAX_STR_POOL == 2097152 && AM_BC_MAX_FNS == 4096 && AM_BC_MAX_CODE_WORDS == 524288 &&
-    AM_AMBC_HDR_SIZE == 48 && AM_BC_CONST_WIRE_SIZE == 12 && AM_BC_CONST_PAYLOAD_OFF == 4 &&
-    AM_BC_STR_ENT_WIRE_SIZE == 8 && AM_BC_SHA256_BYTES == 32, "AMBC section bounds");
-_Static_assert(AM_BC_A_SHIFT == 8 && AM_BC_B_SHIFT == 16 && AM_BC_C_SHIFT == 24 && AM_BC_BYTE_MASK == 255 &&
-    AM_BC_WORD_MASK == 65535 && AM_BC_SIGN_BIT == 32768 && AM_BC_CALL_REG_MASK == 63 &&
-    AM_BC_CALL_BASE_SHIFT == 14 && AM_BC_CALL_FN_SHIFT == 20 && AM_BC_CALL_FN_MASK == 4095, "AMBC operands");
+    AM_AMBC_HDR_SIZE == 48 && AM_BC_CONST_WIRE_SIZE == 12 && AM_BC_STR_ENT_WIRE_SIZE == 8 &&
+    AM_BC_FN_ENT_WIRE_SIZE == 12 && AM_BC_SHA256_BYTES == 32, "AMBC section bounds");
 _Static_assert(AM_CONST_I59 == 1 && AM_CONST_STR == 2 && AM_CONST_IMM == 3 && AM_BC_IMM_NIL == 0 &&
     AM_BC_IMM_FALSE == 1 && AM_BC_IMM_TRUE == 2 && AM_I_MOB_MIN == -(INT64_C(1) << 58) &&
-    AM_I_MOB_MAX == (INT64_C(1) << 58) - 1, "AMBC constants");
-_Static_assert(AM_OP_NOP == 0 && AM_OP_MOV == 1 && AM_OP_LOAD_CONST == 2 && AM_OP_LOAD_IMM == 3 &&
-    AM_OP_LOAD_NIL == 4 && AM_OP_LOAD_BOOL == 5 && AM_OP_ADD == 6 && AM_OP_SUB == 7 && AM_OP_MUL == 8 &&
-    AM_OP_DIV == 9 && AM_OP_MOD == 10 && AM_OP_SHL == 11 && AM_OP_SHR_A == 12 && AM_OP_SHR_L == 13 &&
-    AM_OP_BIT_AND == 14 && AM_OP_BIT_OR == 15 && AM_OP_BIT_XOR == 16 && AM_OP_CMP_EQ == 17 &&
-    AM_OP_CMP_LT == 18 && AM_OP_CMP_LE == 19 && AM_OP_NOT == 20 && AM_OP_JMP == 21 && AM_OP_JMP_IF_FALSE == 22 &&
-    AM_OP_CALL == 23 && AM_OP_TAIL_CALL == 24 && AM_OP_RET == 25 && AM_OP_TRAP == 26 && AM_OP_STR_OP == 27 &&
-    AM_OP_MAKE_VEC == 28 && AM_OP_VEC_GET == 29 && AM_OP_VEC_LEN == 30 && AM_OP_VEC_SET == 31 &&
-    AM_OP_MAKE_STRUCT == 32 && AM_OP_STRUCT_GET == 33 && AM_OP_MAKE_VNODE == 34 && AM_OP_PRIM == 35 &&
-    AM_OP_COUNT == 36 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7, "AMBC opcodes");
-_Static_assert(AM_STR_BYTE_LEN == 0 && AM_STR_CODEPOINTS == 1 && AM_STR_EQ == 2 && AM_STR_CAT == 3 &&
-    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_STARTS_WITH == 6 && AM_STR_SLICE_FLOOR == 7 &&
-    AM_STR_OP_COUNT == 8, "AMBC string arities");
-_Static_assert(AM_PRIM_CONS == 0 && AM_PRIM_CAR == 1 && AM_PRIM_CDR == 2 && AM_PRIM_IS_NIL == 3 &&
-    AM_PRIM_VEC_PUSH == 4 && AM_PRIM_VEC_SLICE == 5 && AM_PRIM_MAKE_EFFECT == 6 && AM_PRIM_MOB_CLAMP == 7 &&
-    AM_PRIM_MOB_MIN == 8 && AM_PRIM_MOB_MAX == 9 && AM_PRIM_MOB_ABS == 10 && AM_PRIM_FREEZE == 11 &&
-    AM_PRIM_IS_PAIR == 12 && AM_PRIM_IS_VEC == 13 && AM_PRIM_IS_STR == 14 && AM_PRIM_IS_INT == 15 &&
-    AM_PRIM_IS_STRUCT == 16 && AM_PRIM_COUNT == 17, "AMBC primitive IDs");
-_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0xe7a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
-    "AMBC sub-opcode arities");
-_Static_assert(AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4 &&
-    AM_TAG_MASK == 7 && AM_TAG_FIXNUM == 0 && AM_FALSE == 9 && AM_TRUE == 17, "AMBC value ABI");
+    AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7, "AMBC operands");
+_Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 &&
+    AM_ERR_SHIFT == -4 && AM_ERR_FUEL == -5 && AM_ERR_STACK == -6 && AM_ERR_VERIFY == -22 && AM_TAG_MASK == 7 &&
+    AM_TAG_FIXNUM == 0 && AM_TAG_STR == 2 && AM_TAG_VEC == 3 && AM_TAG_STRUCT == 4 && AM_TAG_PAIR == 6 &&
+    AM_NIL == 1 && AM_FALSE == 9 && AM_TRUE == 17, "AMBC value ABI");
 
 #pragma GCC visibility push(hidden)
 int64_t am_vm_s_consts(const uint8_t *pool_base, int64_t pool_len, int64_t strings);
 int64_t am_vm_s_verify(const uint8_t *hdr_base, int64_t hdr_len, const uint8_t *body_base, int64_t body_len);
-int64_t am_vm_s_arith(int64_t op, uint64_t x, uint64_t y, uint64_t *out);
+int64_t am_vm_s_run(const uint8_t *body_base, int64_t body_len, int64_t nf, const uint8_t *consts_base, int64_t consts_len,
+                    uint8_t *regs_base, int64_t regs_len, uint8_t *st_base, int64_t st_len, uint8_t *work_base, int64_t work_len);
 #pragma GCC visibility pop
+
+/* The function table and code are one span. */
+static int64_t bc_body_len(const AmBcHeader *h) {
+    return (int64_t)(h->fn_count * AM_BC_FN_ENT_WIRE_SIZE + h->code_words * 4U);
+}
 
 static int bc_verify_tables(const AmBcView *out, uint8_t *scratch, size_t scratch_bytes) {
     const AmBcHeader *h = &out->hdr;
@@ -1042,8 +1009,7 @@ static int bc_verify_tables(const AmBcView *out, uint8_t *scratch, size_t scratc
         }
         if (!am_utf8_valid(out->str_bytes + off, bl)) return AM_ERR_VERIFY;
     }
-    return (int)am_vm_s_verify((const uint8_t *)h, sizeof(*h), out->fn_table,
-                               h->fn_count * AM_BC_FN_ENT_WIRE_SIZE + h->code_words * 4U);
+    return (int)am_vm_s_verify((const uint8_t *)h, sizeof(*h), out->fn_table, bc_body_len(h));
 }
 
 int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
@@ -1142,7 +1108,7 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
     }
     for (uint32_t i = 0; i < v.hdr.const_count; ++i) {
         const uint8_t *c = v.consts + 12U * i;
-        int64_t pl = am_rd_i64(c + AM_BC_CONST_PAYLOAD_OFF);
+        int64_t pl = am_rd_i64(c + 4U);
         if (c[0] == AM_CONST_I59) slot->consts[i] = am_val_from_i59(pl);
         else if (c[0] == AM_CONST_STR) slot->consts[i] = slot->strs[pl];
         else slot->consts[i] = (pl == AM_BC_IMM_NIL) ? AM_NIL : (pl == AM_BC_IMM_FALSE ? AM_FALSE : AM_TRUE);
@@ -1165,202 +1131,93 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
 /* Interpreter                                                               */
 /* ========================================================================= */
 
-static int vm_fix2(AmVal x, AmVal y, int64_t *a, int64_t *b) {
-    if (!am_val_get_i64(x, a) || !am_val_get_i64(y, b)) return AM_ERR_INVALID;
-    return AM_OK;
-}
+/* The instructions am_vm_s_run hands back. The c operand of STR_OP and PRIM picks a sub-operation, which
+ * vm_exec numbers after the opcodes. */
+enum { OP_CMP_EQ = 17, OP_STR_OP = 27, OP_MAKE_VEC, OP_VEC_GET, OP_VEC_LEN, OP_VEC_SET,
+       OP_MAKE_STRUCT, OP_STRUCT_GET, OP_MAKE_VNODE, OP_PRIM };
+enum { STR_BYTE_LEN = 36, STR_CODEPOINTS, STR_EQ, STR_CAT, STR_SLICE, STR_FROM_INT, STR_STARTS_WITH,
+       STR_SLICE_FLOOR };
+enum { PRIM_CONS = 44, PRIM_CAR, PRIM_CDR, PRIM_VEC_PUSH = PRIM_CONS + 4, PRIM_VEC_SLICE, PRIM_MAKE_EFFECT,
+       PRIM_FREEZE = PRIM_CONS + 11 };
 
-static AmVal vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, int *err) {
-    int64_t x, y;
-    switch (sub) {
-        case AM_STR_BYTE_LEN: return am_val_from_i59(am_rt_str_byte_len(ctx, w[0], err));
-        case AM_STR_CODEPOINTS: return am_val_from_i59(am_rt_str_codepoints(ctx, w[0], err));
-        case AM_STR_EQ: return am_val_from_bool(am_rt_str_eq(ctx, w[0], w[1], err));
-        case AM_STR_CAT: return am_rt_str_cat(ctx, w[0], w[1], err);
-        case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);
-        case AM_STR_SLICE:
-        case AM_STR_SLICE_FLOOR:
-            if (vm_fix2(w[1], w[2], &x, &y) != AM_OK) break;
-            return str_slice(ctx, w[0], x, y, sub == AM_STR_SLICE_FLOOR, err);
-        case AM_STR_FROM_INT:
-            if (am_val_get_i64(w[0], &x)) return am_rt_str_from_int(ctx, x, err);
+/* Run instruction w on frame r: x is its operand window at r[b]. r[a] changes only on success. */
+static int vm_exec(AmExecCtx *ctx, uint32_t w, AmVal *r) {
+    uint32_t op = w & 255U, c = w >> 24;
+    const AmVal *x = r + ((w >> 16) & 255U);
+    int64_t i, j;
+    int err = AM_OK;
+    AmVal v = AM_NIL;
+    switch (op == OP_STR_OP ? STR_BYTE_LEN + c : op == OP_PRIM ? PRIM_CONS + c : op) {
+        case OP_CMP_EQ: v = am_val_from_bool(am_rt_val_eq(ctx, x[0], r[c], &err)); break;
+        case OP_MAKE_VEC: v = am_rt_mk_vec(ctx, c != 0U ? x : NULL, c, &err); break;
+        case OP_VEC_LEN: v = am_val_from_i59(am_rt_vec_len(ctx, x[0], &err)); break;
+        case OP_VEC_GET:
+        case OP_VEC_SET:
+            if (!am_val_get_i64(r[c], &i)) return AM_ERR_INVALID;
+            v = op == OP_VEC_GET ? am_rt_vec_get(ctx, x[0], i, &err) : am_rt_vec_set(ctx, x[0], i, r[c + 1U], &err);
             break;
-    }
-    *err = AM_ERR_INVALID;
-    return AM_NIL;
-}
-
-static int vm_prim(AmExecCtx *ctx, uint8_t pid, const AmVal *w, AmVal *out) {
-    int err = 0;
-    int64_t x, y, z;
-    switch (pid) {
-        case AM_PRIM_CONS: *out = am_rt_mk_pair(ctx, w[0], w[1], &err); return err;
-        case AM_PRIM_CAR: *out = am_rt_car(ctx, w[0], &err); return err;
-        case AM_PRIM_CDR: *out = am_rt_cdr(ctx, w[0], &err); return err;
-        case AM_PRIM_IS_NIL: *out = am_val_from_bool(w[0] == AM_NIL); return AM_OK;
-        case AM_PRIM_VEC_PUSH: *out = am_rt_vec_push(ctx, w[0], w[1], &err); return err;
-        case AM_PRIM_VEC_SLICE:
-            if (vm_fix2(w[1], w[2], &x, &y) != AM_OK) return AM_ERR_INVALID;
-            *out = am_rt_vec_slice(ctx, w[0], x, y, &err);
-            return err;
-        case AM_PRIM_MAKE_EFFECT:
-            if (!am_val_get_i64(w[0], &x)) return AM_ERR_INVALID;
-            *out = am_rt_mk_effect(ctx, x, w[1], &err);
-            return err;
-        case AM_PRIM_MOB_CLAMP:
-            if (vm_fix2(w[0], w[1], &x, &y) != AM_OK || !am_val_get_i64(w[2], &z)) return AM_ERR_INVALID;
-            if (y > z) return AM_ERR_INVALID;
-            *out = am_val_from_i59(am_clamp_i64(x, y, z));
-            return AM_OK;
-        case AM_PRIM_MOB_MIN:
-        case AM_PRIM_MOB_MAX:
-            if (vm_fix2(w[0], w[1], &x, &y) != AM_OK) return AM_ERR_INVALID;
-            *out = am_val_from_i59(pid == AM_PRIM_MOB_MIN ? (x < y ? x : y) : (x > y ? x : y));
-            return AM_OK;
-        case AM_PRIM_MOB_ABS:
-            if (!am_val_get_i64(w[0], &x)) return AM_ERR_INVALID;
-            if (x == AM_I_MOB_MIN) return AM_ERR_OVERFLOW;
-            *out = am_val_from_i59(x < 0 ? -x : x);
-            return AM_OK;
-        case AM_PRIM_FREEZE: *out = am_rt_freeze(ctx, w[0], &err); return err;
-        case AM_PRIM_IS_PAIR: *out = am_val_from_bool(am_val_tag(w[0]) == AM_TAG_PAIR); return AM_OK;
-        case AM_PRIM_IS_VEC: *out = am_val_from_bool(am_val_tag(w[0]) == AM_TAG_VEC); return AM_OK;
-        case AM_PRIM_IS_STR: *out = am_val_from_bool(am_val_tag(w[0]) == AM_TAG_STR); return AM_OK;
-        case AM_PRIM_IS_INT: *out = am_val_from_bool(am_val_is_fixnum(w[0])); return AM_OK;
-        case AM_PRIM_IS_STRUCT: *out = am_val_from_bool(am_val_tag(w[0]) == AM_TAG_STRUCT); return AM_OK;
+        case OP_MAKE_STRUCT:
+            if (!am_val_get_i64(x[0], &i) || (i >> 32) != 0 || (i >> 16) == AM_EVENT_TYPE_ID ||
+                (i >> 16) == AM_EFFECT_TYPE_ID) return AM_ERR_INVALID;
+            v = am_rt_mk_struct(ctx, (uint32_t)i, c != 0U ? x + 1 : NULL, c, &err);
+            break;
+        case OP_STRUCT_GET:
+            v = c == 255U ? am_val_from_i59((int64_t)am_rt_struct_tag_of(ctx, x[0], &err))
+                          : am_rt_struct_get(ctx, x[0], c, &err);
+            break;
+        case OP_MAKE_VNODE: v = am_rt_mk_vnode(ctx, x, c, &err); break;
+        case STR_BYTE_LEN: v = am_val_from_i59(am_rt_str_byte_len(ctx, x[0], &err)); break;
+        case STR_CODEPOINTS: v = am_val_from_i59(am_rt_str_codepoints(ctx, x[0], &err)); break;
+        case STR_EQ: v = am_val_from_bool(am_rt_str_eq(ctx, x[0], x[1], &err)); break;
+        case STR_CAT: v = am_rt_str_cat(ctx, x[0], x[1], &err); break;
+        case STR_STARTS_WITH: v = am_rt_str_starts_with(ctx, x[0], x[1], &err); break;
+        case STR_SLICE:
+        case STR_SLICE_FLOOR:
+        case PRIM_VEC_SLICE:
+            if (!am_val_get_i64(x[1], &i) || !am_val_get_i64(x[2], &j)) return AM_ERR_INVALID;
+            v = op == OP_STR_OP ? str_slice(ctx, x[0], i, j, c == 7U, &err) : am_rt_vec_slice(ctx, x[0], i, j, &err);
+            break;
+        case PRIM_CONS: v = am_rt_mk_pair(ctx, x[0], x[1], &err); break;
+        case PRIM_CAR: v = am_rt_car(ctx, x[0], &err); break;
+        case PRIM_CDR: v = am_rt_cdr(ctx, x[0], &err); break;
+        case PRIM_VEC_PUSH: v = am_rt_vec_push(ctx, x[0], x[1], &err); break;
+        case STR_FROM_INT:
+        case PRIM_MAKE_EFFECT:
+            if (!am_val_get_i64(x[0], &i)) return AM_ERR_INVALID;
+            v = op == OP_STR_OP ? am_rt_str_from_int(ctx, i, &err) : am_rt_mk_effect(ctx, i, x[1], &err);
+            break;
+        case PRIM_FREEZE: v = am_rt_freeze(ctx, x[0], &err); break;
         default: return AM_ERR_INVALID;
     }
-}
-
-static void vm_init_frame(AmVal *r, const AmVal *args, uint32_t arity, uint32_t locals) {
-    for (uint32_t i = 0; i < arity; ++i) r[i] = args[i];
-    for (uint32_t i = arity; i < locals; ++i) r[i] = AM_NIL;
-}
-
-static int vm_exec_data(AmExecCtx *ctx, uint8_t op, uint8_t a, uint8_t b, uint8_t c, AmVal *r) {
-    int err = 0;
-    int64_t idx = 0;
-    AmVal res = AM_NIL;
-    switch (op) {
-        case AM_OP_STR_OP:
-            res = vm_str_op(ctx, c, r + b, &err);
-            break;
-        case AM_OP_MAKE_VEC: res = am_rt_mk_vec(ctx, c != 0U ? r + b : NULL, c, &err); break;
-        case AM_OP_VEC_GET:
-            if (!am_val_get_i64(r[c], &idx)) return AM_ERR_INVALID;
-            res = am_rt_vec_get(ctx, r[b], idx, &err);
-            break;
-        case AM_OP_VEC_LEN: {
-            int64_t n = am_rt_vec_len(ctx, r[b], &err);
-            res = am_val_from_i59(n);
-            break;
-        }
-        case AM_OP_VEC_SET:
-            if (!am_val_get_i64(r[c], &idx)) return AM_ERR_INVALID;
-            res = am_rt_vec_set(ctx, r[b], idx, r[c + 1U], &err);
-            break;
-        case AM_OP_MAKE_STRUCT:
-            if (!am_val_get_i64(r[b], &idx) || idx < 0 || idx > INT64_C(0xFFFFFFFF)) return AM_ERR_INVALID;
-            if (((uint32_t)idx >> 16) == AM_EVENT_TYPE_ID || ((uint32_t)idx >> 16) == AM_EFFECT_TYPE_ID)
-                return AM_ERR_INVALID;
-            res = am_rt_mk_struct(ctx, (uint32_t)idx, c != 0U ? r + b + 1 : NULL, c, &err);
-            break;
-        case AM_OP_STRUCT_GET:
-            res = (c == 255U) ? am_val_from_i59((int64_t)am_rt_struct_tag_of(ctx, r[b], &err))
-                              : am_rt_struct_get(ctx, r[b], c, &err);
-            break;
-        case AM_OP_MAKE_VNODE: res = am_rt_mk_vnode(ctx, r + b, c, &err); break;
-        case AM_OP_PRIM:       err = vm_prim(ctx, c, r + b, &res); break;
-        default:               return AM_ERR_INVALID;
-    }
-    if (err == 0) r[a] = res;
+    if (err == AM_OK) r[(w >> 8) & 255U] = v;
     return err;
 }
 
 int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
                  const AmVal *args, uint32_t argc, AmVal *out) {
     if (!slot->loaded || slot->is_aot || fn_idx >= slot->hdr.fn_count) return AM_ERR_INVALID;
-    BcFn f0 = bc_fn(slot->fn_table, fn_idx);
-    if (argc != f0.arity) return AM_ERR_INVALID;
+    const uint8_t *body = slot->fn_table, *f = body + AM_BC_FN_ENT_WIRE_SIZE * fn_idx;
+    if (argc != am_rd_u16(f + 8U)) return AM_ERR_INVALID;
     int rc = am_rt_enter_fn(ctx);
     if (rc != AM_OK) return rc;
-    uint32_t entry_depth = ctx->depth, d = 0, cur_locals = f0.locals;
     AmVal *regs = app->vm_regs;
-    AmVmFrame *frames = app->vm_frames;
-    frames[0].fn = fn_idx; frames[0].pc = f0.pc_start; frames[0].base = 0; frames[0].ret_dst = 0;
-    vm_init_frame(regs, args, f0.arity, f0.locals);
-
-    for (;;) {
-        if (ctx->fuel <= 0) { ctx->depth = entry_depth - 1U; return am_ctx_fail(ctx, AM_ERR_FUEL); }
-        ctx->fuel -= 1;
-        AmVmFrame *fr = &frames[d];
-        AmVal *r = regs + fr->base;
-        uint32_t w = am_rd_u32(slot->code + 4U * fr->pc), next = fr->pc + 1U;
-        uint8_t op = am_bc_op(w), a = am_bc_a(w), b = am_bc_b(w), c = am_bc_c(w);
-        int err = 0;
-        switch (op) {
-            case AM_OP_NOP: break;
-            case AM_OP_MOV: r[a] = r[b]; break;
-            case AM_OP_LOAD_CONST: r[a] = slot->consts[am_bc_u16(w)]; break;
-            case AM_OP_LOAD_IMM: r[a] = am_val_from_i59((int64_t)am_bc_s16(w)); break;
-            case AM_OP_LOAD_NIL: r[a] = AM_NIL; break;
-            case AM_OP_LOAD_BOOL: r[a] = am_val_from_bool(b != 0U); break;
-            case AM_OP_ADD: case AM_OP_SUB: case AM_OP_MUL: case AM_OP_DIV:
-            case AM_OP_MOD: case AM_OP_SHL: case AM_OP_SHR_A: case AM_OP_SHR_L:
-            case AM_OP_BIT_AND: case AM_OP_BIT_OR: case AM_OP_BIT_XOR:
-            case AM_OP_CMP_LT: case AM_OP_CMP_LE:
-                err = (int)am_vm_s_arith(op, r[b], r[c], &r[a]);
-                break;
-            case AM_OP_CMP_EQ: {
-                bool e = am_rt_val_eq(ctx, r[b], r[c], &err);
-                if (err == 0) r[a] = am_val_from_bool(e);
-                break;
-            }
-            case AM_OP_NOT: r[a] = am_val_from_bool(!am_val_truthy(r[b])); break;
-            case AM_OP_JMP:
-            case AM_OP_JMP_IF_FALSE:
-                if (op == AM_OP_JMP || !am_val_truthy(r[a])) next += (uint32_t)am_bc_s16(w);
-                break;
-            case AM_OP_CALL:
-            case AM_OP_TAIL_CALL: {
-                uint16_t callee = am_bc_call_fn(w);
-                BcFn cf = bc_fn(slot->fn_table, callee);
-                if (op == AM_OP_CALL) {
-                    if (d >= AM_MAX_CALL_DEPTH) {
-                        err = AM_ERR_STACK;
-                        break;
-                    }
-                    err = am_rt_enter_fn(ctx);
-                    if (err != AM_OK) break;
-                    fr->pc = next;
-                    frames[d + 1U].base = fr->base + cur_locals;
-                    ++d;
-                    fr = &frames[d];
-                    fr->ret_dst = am_bc_call_dst(w);
-                }
-                fr->fn = callee;
-                fr->pc = cf.pc_start;
-                /* CALL is disjoint. For TAIL_CALL dst <= src, so the forward copy is overlap-safe. */
-                vm_init_frame(regs + fr->base, r + am_bc_call_base(w), cf.arity, cf.locals);
-                cur_locals = cf.locals;
-                continue;
-            }
-            case AM_OP_RET: {
-                AmVal v = r[a];
-                am_rt_leave_fn(ctx);
-                if (d == 0U) { *out = v; return AM_OK; }
-                uint32_t dst = fr->ret_dst;
-                d -= 1U;
-                cur_locals = bc_fn(slot->fn_table, (uint16_t)frames[d].fn).locals;
-                regs[frames[d].base + dst] = v;
-                continue;
-            }
-            case AM_OP_TRAP: err = (int)am_bc_s16(w); break;
-            default:         err = vm_exec_data(ctx, op, a, b, c, r); break;
-        }
-        if (err != 0) { ctx->depth = entry_depth - 1U; return am_ctx_fail(ctx, err); }
-        fr->pc = next;
-    }
+    int64_t *st = app->vm_state, w = am_rd_u16(f + 10U); /* locals, then the instruction to run or a status */
+    /* Frame 0, then fuel, pc, the end of the saved frames, and bytes of locals with the next saved frame. */
+    for (int64_t i = 0; i < w; ++i) regs[i] = i < argc ? args[i] : AM_NIL;
+    st[0] = ctx->fuel;
+    st[1] = am_rd_u32(f);
+    st[2] = 32 + 16 * (int64_t)(AM_MAX_CALL_DEPTH - ctx->depth);
+    st[3] = w * 8 | INT64_C(32) << 32;
+    const int64_t len = bc_body_len(&slot->hdr), nf = slot->hdr.fn_count, consts = slot->hdr.const_count * 8;
+    do {
+        w = am_vm_s_run(body, len, nf, (const uint8_t *)slot->consts, consts, (uint8_t *)regs, AM_VM_REG_WORDS * sizeof(AmVal),
+                        (uint8_t *)st, sizeof(app->vm_state), (uint8_t *)&ctx->work, sizeof(ctx->work));
+    } while (w > 0 && (w = vm_exec(ctx, (uint32_t)w, regs + (st[1] >> 35))) == AM_OK);
+    ctx->fuel = st[0];
+    am_rt_leave_fn(ctx);
+    if (w != AM_OK) return am_ctx_fail(ctx, (int)w);
+    *out = regs[0];
+    return AM_OK;
 }
 
 #endif /* !ALIEN_TOUCH_AOT_ONLY && !AM_WASM_AOT_ONLY */

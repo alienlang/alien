@@ -474,7 +474,7 @@
                 (android-host-leaf alien host-o bridge t)
                 (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
                              (append (pack-common-leaves)
-                                     (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil))))
+                                     (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil))))
                 (or release
                     (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                     "--android-api" "29" "-O2" "--verify-ir"
@@ -1423,7 +1423,7 @@
             (cond
               ((not (pack-leaves alien dir ".o" (list "--target" htgt)
                                  (append (pack-common-leaves)
-                                         (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil)))))
+                                         (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil)))))
                (fail "replay: runtime leaf build failed"))
               ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
                                  (replay-core-srcs)
@@ -1682,11 +1682,10 @@
 (def- pack-core-headers () -> (list str)
   (list "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
         "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
-        "ext/touch/core/am_bc_spec.h" "ext/touch/core/am_layout_v2.h"
-        "ext/touch/core/am_mem.h"
+        "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
         "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
         "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
-        "ext/touch/core/am_runtime.h" "ext/touch/core/am_val.h"))
+        "ext/touch/core/am_runtime.h"))
 
 ;; Reject every unsafe output before compiling any of the requested leaves.
 (def- leaf-outputs-safe? ((out-dir str) (suffix str) (specs (list (tuple str str bool)))) -> bool !fs-ro
@@ -1827,10 +1826,10 @@
                              "-unexported_symbol _am_nsv_*` "
                              "when archiving into a static framework; prelink the UIKit/Kit adapters with these leaves) "
                              "in Other Linker Flags. For non-AOT-only AMBC builds (removing `ALIEN_TOUCH_AOT_ONLY`), "
-                             "also compile `ext/touch/core/am_vm_leaf_s.aln` (`--alien-s --hidden --target "
+                             "also compile `ext/touch/core/am_vm_leaf_s.als` (`--alien-s --hidden --target "
                              "aarch64-apple-ios --minos 15.0 -O2 --verify-ir`), link `am_vm_leaf_s_ios_arm64.o`, "
                              "and pass `-unexported_symbol _am_vm_s_consts -unexported_symbol _am_vm_s_verify "
-                             "-unexported_symbol _am_vm_s_arith` to `ld -r`.\n"
+                             "-unexported_symbol _am_vm_s_run` to `ld -r`.\n"
                              "3. Write `@import AlienTouchCore;` in Objective-C (or `import AlienTouchCore` in Swift), then register "
                              "`&am_aot_vtable` in Objective-C or `am_aot_get_vtable()` in Swift via `AMUIKitViewController` and the optional `AMSwiftUIBridge.register(...)`.\n\n"
                              "Xcode already compiles this package at `-Os`, links the app with `-dead_strip` and strips an archive, "

@@ -139,7 +139,7 @@
                              "--out-obj" rec-leaf-o))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                             "-O2" "--verify-ir" "--file" "ext/touch/core/am_vm_leaf_s.aln"
+                             "-O2" "--verify-ir" "--file" "ext/touch/core/am_vm_leaf_s.als"
                              "--out-obj" vm-leaf-o))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"

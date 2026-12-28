@@ -1061,6 +1061,7 @@
       "tests/touch/leaf_s/vm_cases/driver_cases.aln"
       "tests/touch/leaf_s/vm_cases/parity_mutants.aln"
       "tests/touch/leaf_s/vm_cases/loader.aln"
+      "tests/touch/leaf_s/vm_cases/run_cases.aln"
       "tests/ml_mobile/kernel_builds/common.aln"
       "tests/ml_mobile/kernel_builds/footprint.aln"
       "tests/ml_mobile/kernel_builds/isa.aln"

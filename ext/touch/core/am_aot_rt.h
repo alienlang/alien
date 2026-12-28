@@ -9,7 +9,7 @@
 #ifndef ALIEN_TOUCH_AOT_RT_H
 #define ALIEN_TOUCH_AOT_RT_H
 
-#include "am_bc_spec.h"
+#include "am_protocol.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -6,6 +6,14 @@
 ;;; Its MAC covers the client prefix below plus SHA-256(AMBC). The reply MAC
 ;;; covers the host prefix with a signed status in place of body_len. The C
 ;;; adapter consumes the challenge before checking either the body or the MAC.
+;;;
+;;; AMDP v1 is little-endian (lib/touch/inc_compile.aln writes it):
+;;;   [0..3] magic 0x50444D41 "AMDP"   [4..5] version 1        [6..7] flags 0
+;;;   [8..39] base_sha256              [40..71] target_sha256
+;;;   [72..75] new_const_count u32     [76..79] new_str_count u32
+;;;   [80..81] patched_fn_count u16    [82..83] reserved 0
+;;;   new_const_count 12-byte AMBC constants, then new_str_count records of (len u32, utf8), then
+;;;   patched_fn_count records of (fn_idx u16, arity u16, locals u16, reserved 0 u16, word_count u32, words)
 
 ;; The first eleven words of the AMDP scratch plan are the base section
 ;; counts and offsets, in the order audited by the AMDP leaf test. This is

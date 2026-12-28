@@ -89,7 +89,7 @@
                      (leaf-build "ext/touch/core/am_layout_leaf_s.aln" lay-o)
                      (leaf-build "ext/touch/core/am_reconcile_leaf_s.aln" rec-o)
                      (leaf-build "ext/touch/core/am_reload_leaf_s.als" delta-o)
-                     (leaf-build "ext/touch/core/am_vm_leaf_s.aln" vm-o)
+                     (leaf-build "ext/touch/core/am_vm_leaf_s.als" vm-o)
                      (leaf-build "ext/touch/core/am_codec_leaf_s.als" codec-o)
                      (alien-build "tests/touch/unit/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")

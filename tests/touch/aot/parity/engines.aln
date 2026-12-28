@@ -104,7 +104,7 @@
             (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.aln" "-O2")
             (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
             (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
-            (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.aln" "-O2")
+            (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
             (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os"))
       nil))
 

@@ -96,7 +96,7 @@
       nil
       (run "Compile core VM Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
-              "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vo)))
+              "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vo)))
     (if (sh/file-p codec) nil
       (run "Compile codec Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"

@@ -22,7 +22,7 @@ UIKit app and the Wasm32 web PWA.
    [SDK CMake project](../../../ext/touch/android/sdk/README.md). It links the required Typed Alien-S objects,
    including `am_codec_leaf_s.o` for `am_codec.c`, `am_layout_leaf_s.o` for `am_layout.c` and
    `am_reconcile_leaf_s.o`. Builds without `ALIEN_TOUCH_AOT_ONLY` also link `am_vm_leaf_s.o`
-   (`ext/touch/core/am_vm_leaf_s.aln`) for the `am_vm.c` AMBC verifier. Bundle `/tmp/alienpic-android/alienpic.ambc` and
+   (`ext/touch/core/am_vm_leaf_s.als`) for the `am_vm.c` AMBC verifier. Bundle `/tmp/alienpic-android/alienpic.ambc` and
    `examples/alienpic/assets/{photos/*,avatars}/*.jpg` flat into `assets/`, and compile Java sources under
    `ext/touch/android/src/main/java`, `ext/touch/android/sdk/java`, and
    `examples/alienpic/android/src` with `javac --release 8 -Xlint:all -Werror`. Copy into an empty `assets/`, stop if the

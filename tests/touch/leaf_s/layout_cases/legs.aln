@@ -94,7 +94,7 @@
            (leaves (core-leaves
                      (list "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_codec_leaf_s.als"
                            "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
-                           "ext/touch/core/am_vm_leaf_s.aln" "lib/touch/am_core_leaf_s.aln"
+                           "ext/touch/core/am_vm_leaf_s.als" "lib/touch/am_core_leaf_s.aln"
                            "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od)))
       (oa/need-absent (list drv))
       (need-run (list "build/alien" "--target" target "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--strict-types"

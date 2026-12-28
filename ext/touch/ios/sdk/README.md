@@ -28,10 +28,10 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_abi.o` (from
      `ext/touch/core/am_anim_abi.als`, with `--allow-fp-simd` added to the flags below), `am_codec_leaf_s.o` (from
      `ext/touch/core/am_codec_leaf_s.als`, linked with `am_codec.c`), `am_vm_leaf_s.o` (from
-     `ext/touch/core/am_vm_leaf_s.aln`, linked with `am_vm.c` unless defining `ALIEN_TOUCH_AOT_ONLY`), and (for
+     `ext/touch/core/am_vm_leaf_s.als`, linked with `am_vm.c` unless defining `ALIEN_TOUCH_AOT_ONLY`), and (for
      non-release dev builds that compile `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from
      `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` and
-     `ext/touch/core/am_vm_leaf_s.aln` and `ext/touch/core/am_codec_leaf_s.als` via
+     `ext/touch/core/{am_codec_leaf_s,am_vm_leaf_s}.als` via
      `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir
      --file <leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
    - Link `am_layout_leaf_s.o` whenever you compile `am_layout.c` or call `am_layout_v2.h`. Use the same target and

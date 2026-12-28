@@ -390,7 +390,7 @@
 ;; Build the verifier's existing engine leaves in link order.
 (def- build-reload-leaves ((dir str) (target str) (rows (list (list str))) (objs (list str))) -> (list str) (!exec !io)
   (if (null rows) (reverse objs)
-    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (or (equal stem "am_reload") (equal stem "am_codec")) ".als" ".aln")))
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_reload" "am_codec" "am_vm")) ".als" ".aln")))
            (obj (cat dir "/" stem "_leaf_s.o")))
       (must-exec-to 30
         (list "build/alien" "--alien-s" "--hidden" "--target" target (nth 2 row) "--verify-ir" "--file" src "--out-obj" obj)

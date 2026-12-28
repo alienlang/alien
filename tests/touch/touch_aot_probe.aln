@@ -92,7 +92,7 @@
                  0))
            (f7 (run-step quiet "am_vm_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                       "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o)))
+                       "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o)))
            (f8 (run-step quiet "am_codec_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                        "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))))

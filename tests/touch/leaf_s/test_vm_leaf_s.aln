@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check and i59 arithmetic leaves (am_vm_leaf_s.aln).
+;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check and register VM leaves (am_vm_leaf_s.als).
 ;;; Builds 8 targets at -O2 and -Os, audits the exact hidden symbol set, emitted headers and Wasm32 stack policy, then
-;;; compares all three leaves with a C11 oracle of the am_vm.c checks and vm_arith they replaced. The oracle, fixtures,
-;;; sweeps and fuzz run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32.
+;;; compares the load checks with a C11 oracle of the am_vm.c checks they replaced. The oracle, fixtures, sweeps and
+;;; fuzz run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32. The VM runs
+;;; the Alien-S cases in helpers/vm_run_cases.als against their own reference on the same three architectures.
 ;;; llvm-objdump and llvm-readobj audit all 16 objects, and resealed AMBC fixtures drive the am_vm.c loader bounds
 ;;; under ASan and guard pages. Each one-site source mutant (leaf or loader) must exit with the id of its own fixture.
-;;; The driver, parity and loader definitions live by topic under vm_cases/; this file keeps the object
+;;; The driver, parity, VM and loader definitions live by topic under vm_cases/; this file keeps the object
 ;;; audit, the host gates and the entry point.
 
 (import sh :as sh)
@@ -14,6 +15,7 @@
 (import vm_cases.support :only (find-root-up ok skip fail leaf-path check-tier check-all wasm-audit check-abi check-a64-regs))
 (import vm_cases.parity_mutants :only (hosted-parity a64-parity wasm-parity check-mutants host-target))
 (import vm_cases.loader :only (check-loader))
+(import vm_cases.run_cases :only (check-vm))
 
 ;; Expected llvm-readobj architecture name for triple `tgt`.
 (def- target-arch ((tgt str)) -> str
@@ -28,9 +30,9 @@
       ((oa/not= (at h 0) 0) (fail (cat "llvm-readobj exit " (str (at h 0)) " on " obj ":\n" (at h 2))))
       ((oa/not= (at d 0) 0) (fail (cat "llvm-objdump exit " (str (at d 0)) " on " obj ":\n" (at d 2))))
       ((not (and (s/contains (at h 1) (cat "Arch: " arch "\n")) (s/contains (at h 1) "am_vm_s_consts")
-                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at h 1) "am_vm_s_arith")
+                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at h 1) "am_vm_s_run")
                  (s/contains (at d 1) "am_vm_s_consts") (s/contains (at d 1) "am_vm_s_verify")
-                 (s/contains (at d 1) "am_vm_s_arith")))
+                 (s/contains (at d 1) "am_vm_s_run")))
        (fail (cat "llvm audit of " obj ": wrong arch or missing leaf:\n" (at h 1))))
       (t 0))))
 
@@ -68,8 +70,9 @@
              (r6 (if (< r5 0) -1 (wasm-parity wd "-O2")))
              (r7 (if (< r6 0) -1 (wasm-parity wd "-Os")))
              (r8 (if (< r7 0) -1 (check-mutants root wd cc htgt)))
-             (r9 (if (< r8 0) -1 (check-loader root wd cc htgt))))
-        (if (< r9 0) -1 (+ ra (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 r9)))))))))))))
+             (r9 (if (< r8 0) -1 (check-loader root wd cc htgt)))
+             (rv (if (< r9 0) -1 (check-vm root wd htgt))))
+        (if (< rv 0) -1 (+ ra (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r9 rv))))))))))))))
 
 ;; Entry point: object, header and Wasm32 policy audits, then the execution gates.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

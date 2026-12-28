@@ -37,11 +37,103 @@
 #ifndef ALIEN_TOUCH_RUNTIME_H
 #define ALIEN_TOUCH_RUNTIME_H
 
-#include "am_val.h"
+#include "am_arena.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ========================================================================= */
+/* AMBC v1 modules and AMDP v1 patches                                       */
+/*                                                                           */
+/* am_vm_leaf_s.als specifies the instruction set, am_reload_leaf_s.als the  */
+/* patch layout. A module is this header, then constants (kind:u32, i64),    */
+/* strings (off:u32, len:u32), functions (start:u32, end:u32, arity:u16,     */
+/* locals:u16), code words, the AMSD descriptor and a SHA-256 trailer.       */
+/* ========================================================================= */
+
+#define AM_BC_MAX_CONSTS        65536U
+#define AM_BC_MAX_STRS          65536U
+#define AM_BC_MAX_STR_POOL      (2U * 1024U * 1024U)
+#define AM_BC_MAX_FNS           4096U
+#define AM_BC_MAX_CODE_WORDS    524288U
+#define AM_BC_MAX_LOCALS        64U
+#define AM_BC_MAX_ARITY         16U
+#define AM_BC_ENTRY_ABSENT      0xFFFFU
+#define AM_BC_SHA256_BYTES      32U
+#define AM_BC_CONST_WIRE_SIZE   12U
+#define AM_BC_STR_ENT_WIRE_SIZE 8U
+#define AM_BC_FN_ENT_WIRE_SIZE  12U
+#define AM_AMDP_MAGIC           0x50444D41U
+#define AM_AMDP_VERSION         1U
+#define AM_AMDP_HDR_SIZE        84U
+
+typedef struct {
+    uint32_t magic;            /* 0..3:   "AMBC" */
+    uint16_t version;          /* 4..5:   1 */
+    uint16_t flags;            /* 6..7:   0 */
+    uint32_t total_bytes;      /* 8..11:  <= 4 MiB, includes trailing 32B SHA-256 */
+    uint32_t cap_mask;         /* 12..15: subset of host_policy_mask */
+    uint64_t schema_hash;      /* 16..23: 8-byte aligned fast discriminator */
+    uint32_t const_count;      /* 24..27: <= 65536 */
+    uint32_t str_count;        /* 28..31: <= 65536 */
+    uint16_t fn_count;         /* 32..33: 1..4096 */
+    uint16_t entry_init;       /* 34..35: arity 0 */
+    uint16_t entry_update;     /* 36..37: arity 2 */
+    uint16_t entry_view;       /* 38..39: arity 1 */
+    uint16_t entry_migrate;    /* 40..41: arity 2 or 0xFFFF */
+    uint16_t entry_render_row; /* 42..43: arity 3 or 0xFFFF */
+    uint32_t code_words;       /* 44..47: <= 524288 */
+} AmBcHeader;
+
+/* Constant kinds, and the payloads of an immediate. */
+enum { AM_CONST_I59 = 1, AM_CONST_STR, AM_CONST_IMM };
+enum { AM_BC_IMM_NIL, AM_BC_IMM_FALSE, AM_BC_IMM_TRUE };
+
+/* Reserved struct types: type_tag = (type_id << 16) | ctor_id. User schema types use type_id = named_type_index + 1. */
+#define AM_USER_TYPE_ID_MAX     0x7000U
+/* Event passed to update(state, ev): ctor = AmEventKind, fields [target_node_id, handler_id, arg0..arg4,
+ * utf8-or-nil]. Effect built by mk-effect: ctor = AmEffectKind, one payload field. */
+#define AM_EVENT_TYPE_ID        0x7D00U
+#define AM_EVENT_FIELD_COUNT    8U
+#define AM_EFFECT_TYPE_ID       0x7E00U
+/* AmstVal ADT: Nil, Bool b, I59 n, Utf8 s, List vec, Vec vec, Struct name fields, Adt name ctor vals. */
+#define AM_AMST_TYPE_ID         0x7F00U
+#define AM_AMST_CTOR_NIL        0U
+#define AM_AMST_CTOR_BOOL       1U
+#define AM_AMST_CTOR_I59        2U
+#define AM_AMST_CTOR_UTF8       3U
+#define AM_AMST_CTOR_LIST       4U
+#define AM_AMST_CTOR_VEC        5U
+#define AM_AMST_CTOR_STRUCT     6U
+#define AM_AMST_CTOR_ADT        7U
+
+static inline uint32_t am_struct_tag(uint16_t type_id, uint16_t ctor_id) {
+    return ((uint32_t)type_id << 16) | (uint32_t)ctor_id;
+}
+
+/* MAKE_VNODE / am_rt_mk_vnode argument convention (argc 2..7, missing=nil)  */
+/*   [0] kind:i59 (AmViewKind 0..11)                                         */
+/*   [1] key:i59                                                             */
+/*   [2] props:   nil | vec of pairs (prop_id:i59 . i59-or-str)              */
+/*   [3] binds:   nil | vec of pairs (ev_kind:i59 . handler_id:i59)          */
+/*   [4] children:nil | vec of vnodes (containers only)                      */
+/*   [5] style:   nil | vec of 17 (legacy) or 18 (v2 layout_flags) i59      */
+/*                in AmLayoutStyle field order                              */
+/*   [6] extra:   nil | vec: LAZY_LIST [list_id, total_items, item_h_q4,     */
+/*                base_overscan, max_overscan, jump_target_y_q4, jump_seq];  */
+/*                SCROLL_VIEW [jump_target_y_q4, jump_seq]                   */
+/* view(state) returns a vnode (main root) or a vec                          */
+/*   [main_root_vnode, screen...] with screen = vec                          */
+/*   [screen_id:i59, pres_kind:i59 (1..3), title:str, root:vnode].           */
+/* update(state, ev) returns pair (new_state . effects) where effects is     */
+/*   nil, a proper list, or a vec of effect structs.                         */
+
+enum { AM_VN_ARG_KIND, AM_VN_ARG_KEY, AM_VN_ARG_PROPS, AM_VN_ARG_BINDS, AM_VN_ARG_CHILDREN, AM_VN_ARG_STYLE,
+       AM_VN_ARG_EXTRA, AM_VN_ARGC_MAX, AM_VN_ARGC_MIN = 2 };
+#define AM_VN_STYLE_FIELDS     17U
+#define AM_VN_STYLE_FIELDS_V2  18U
+#define AM_VN_FLAG_HAS_JUMP    0x01U
 
 /* ========================================================================= */
 /* Sizing constants                                                          */
@@ -471,13 +563,6 @@ typedef struct {
     AmArena            str_arena;    /* AM_ARENA_CODE */
 } AmCodeSlot;
 
-typedef struct {
-    uint32_t fn;
-    uint32_t pc;
-    uint32_t base;
-    uint32_t ret_dst;
-} AmVmFrame;
-
 /* Parsed (but not yet materialized) view of a verified AMBC module. */
 typedef struct {
     AmBcHeader     hdr;
@@ -640,7 +725,7 @@ struct AmApp {
     uint32_t        mreq_count;
     uint32_t        mmq_len;
     AmVal          *vm_regs;
-    AmVmFrame       vm_frames[AM_MAX_CALL_DEPTH + 1U];
+    int64_t         vm_state[4U + 2U * (AM_MAX_CALL_DEPTH - 1U)]; /* am_vm_s_run: its state, then saved frames */
     AmEvRec         ev_recs[AM_MAX_EVENTS_PER_BATCH];
     AmAsyncReceipt  consumed[AM_MAX_EVENTS_PER_BATCH];
     AmTextRevReceipt text_revs[AM_MAX_EVENTS_PER_BATCH];

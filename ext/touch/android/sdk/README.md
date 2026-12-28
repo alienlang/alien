@@ -13,7 +13,7 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `ext/touch/android/sdk/am_sdk_leaf_s.aln` (with `--allow-fp-simd`), `lib/touch/am_core_leaf_s.aln`,
   `lib/touch/am_core_aot_leaf_s.aln`, `ext/touch/core/am_anim_abi.als` (with `--allow-fp-simd`), `ext/touch/core/am_codec_leaf_s.als`,
   `ext/touch/core/am_layout_leaf_s.aln`, `ext/touch/core/am_reconcile_leaf_s.aln`, and (when `ALIEN_TOUCH_AOT_ONLY`
-  is `OFF`) `ext/touch/core/am_vm_leaf_s.aln` via `ALIEN_COMPILER` by default. Every core link needs the
+  is `OFF`) `ext/touch/core/am_vm_leaf_s.als` via `ALIEN_COMPILER` by default. Every core link needs the
   layout and reconciliation objects (`--alien-s --hidden -O2 --verify-ir` for the target ABI).
   Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln` and
   `ext/touch/core/am_reload_leaf_s.als`. For Android Studio / Gradle

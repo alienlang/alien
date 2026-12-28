@@ -47,7 +47,7 @@
                 (vec "-O2" "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s.o")
                 (vec "-O2" "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s.o")
-                (vec "-O2" "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s.o")
+                (vec "-O2" "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s.o")))
         (list (build-nsv-leaf dir)))))
 

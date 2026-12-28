@@ -207,9 +207,9 @@
                     (vec "am_anim_abi (aarch64-apple-ios)" "ext/touch/core/am_anim_abi.als" "am_anim_abi_ios_arm64.o" "aarch64-apple-ios" t)
                     (vec "am_anim_abi (aarch64-apple-ios-sim)" "ext/touch/core/am_anim_abi.als"
                          "am_anim_abi_sim_arm64.o" "aarch64-apple-ios-sim" t)
-                    (vec "am_vm_leaf_s (aarch64-apple-ios)" "ext/touch/core/am_vm_leaf_s.aln"
+                    (vec "am_vm_leaf_s (aarch64-apple-ios)" "ext/touch/core/am_vm_leaf_s.als"
                          "am_vm_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
-                    (vec "am_vm_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_vm_leaf_s.aln"
+                    (vec "am_vm_leaf_s (aarch64-apple-ios-sim)" "ext/touch/core/am_vm_leaf_s.als"
                          "am_vm_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
                     (vec "codec (iphoneos)" "ext/touch/core/am_codec_leaf_s.als"
                          "am_codec_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
