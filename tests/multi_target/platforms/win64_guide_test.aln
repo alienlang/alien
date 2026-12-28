@@ -1003,11 +1003,11 @@
       (list "" 0 "mapped")
       (list "unsupported runtime call" 0 ""))))
 
-;; What sh/getenv answers under ACR. Wine shows the host's /usr/bin/env through drive Z: and fails to start it with an
-;; error that raises. Real Windows has neither that program nor /usr/bin/printenv, so both get status 127 and the answer
-;; is nil. No run may answer with a value.
+;; What sh/getenv answers under ACR. The bare names "env" and "printenv" resolve only in the Windows system directory,
+;; which has neither, so both get status 127 and the answer is nil. The probe runs from drive Z: of Wine, where the
+;; host's own tools exist but must never be started. No run may raise or answer with a value.
 (def- getenv-acr-want () -> any
-  (list "" 0 "(getenv-result (raised \"File I/O error\\n\"))" nil "(getenv-result nil-value)"))
+  (list "" 0 "(getenv-result nil-value)"))
 
 ;; Actors, timers, parallelism and processes.
 (def- probes-concurrency () -> (list any)
@@ -1479,10 +1479,10 @@
                (and (not (null windows-text)) (s/contains (at r 1) windows-text))))
          (or (null stderr-text) (s/contains (at r 2) stderr-text)))))
 
-;; True when the ACR getenv probe may raise or answer nil, but may not answer a value or exit with another status.
+;; True when the ACR getenv probe answers nil only, and may not raise, answer a value, or exit with another status.
 (def- getenv-want-ok () -> bool
   (let ((ok (lambda ((rc i64) (out str)) -> bool (run-ok (list rc out "") (getenv-acr-want)))))
-    (and (ok 0 "(getenv-result (raised \"File I/O error\\n\"))\n") (ok 0 "(getenv-result nil-value)\n")
+    (and (ok 0 "(getenv-result nil-value)\n") (not (ok 0 "(getenv-result (raised \"File I/O error\\n\"))\n"))
          (not (ok 0 "(getenv-result (value \"0123456789abcdef0123\"))\n")) (not (ok 1 "(getenv-result nil-value)\n")))))
 
 ;; Run a probe, retrying once. Wine occasionally loses a program at startup, and a second run in a new
@@ -1578,7 +1578,7 @@
          (_h (print "=== Windows x64 guide: commands, Windows link lines and feature probes ==="))
          (hidden (accepted-edit guide (fold-edits guide)))
          (st0 (check (check (list 0 0 0) "self-check: no unlabeled fence hides behind the Alien-H fold-out" (equal hidden "") hidden)
-                "self-check: getenv under ACR may raise or answer nil, never a value" (getenv-want-ok) ""))
+                "self-check: getenv under ACR answers nil, and never raises or gives a value" (getenv-want-ok) ""))
          (st1 (guide-linux ctx blocks st0))
          (st2 (guide-windows-lines ctx blocks st1))
          (st3 (guide-wine ctx blocks st2))

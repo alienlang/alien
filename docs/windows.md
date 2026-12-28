@@ -16,7 +16,7 @@ This guide says what works today. A test compiles every example and a probe prog
   - The default runtime is called **stock**. It supports native actors in executables and is the only choice for a C library.
   - Stock executables give each spawned actor a Windows thread. Stock parallel forms run on the calling thread.
   - `--acr` selects the **ACR** green-actor runtime. Use it for links, supervisors, the `acr_net` socket APIs and parallel forms that use multiple workers.
-- **Subprocesses need `--acr` too.** `sys-exec` and `proc-spawn` start Windows programs there, while stock still raises an error. Reading an environment variable through `sh/getenv` works in neither runtime, because it runs `/usr/bin/env`.
+- **Subprocesses need `--acr` too.** `sys-exec` and `proc-spawn` start Windows programs there, while stock still raises an error. Reading an environment variable through `sh/getenv` works in neither runtime, because Windows has no POSIX `env` program for it to run.
 - **Files, console I/O, clocks, random bytes, hashes and pure computation work in both.** Stock has the wider file-descriptor surface, while ACR rejects much of it while compiling.
 
 ## Before You Start
@@ -251,10 +251,9 @@ Stock compiles the same program, and `fd-fstat` works there. Under ACR, `sys-sta
 
 Stock is quieter, which makes it more dangerous. A stock program usually compiles, and the missing piece shows up while the program runs, as `-38`, as `nil`, or as an error.
 
-- **Stock can't start a subprocess.** `sys-exec` and `proc-spawn` compile and then raise `File I/O error` at run time. Use `--acr` for a program that runs others.
-- **The standard library can't read the environment.** `sh/getenv` runs `/usr/bin/env`, which Windows doesn't have.
-  - Under ACR it returns `nil` for every name, and `sh/getenv-or` quietly gives you the fallback. Nothing tells you that the variable was set.
-  - Under Wine an ACR program can find the host's `/usr/bin/env` through drive `Z:`. That file fails to start with an error outside the `127` list, so the call raises `File I/O error` there.
+- **Stock can't start a subprocess.** `sys-exec` and `proc-spawn` compile and then raise `File I/O error` at run time. Use `--acr` for a program that runs others. An ordinary `sh/run-parallel` job doesn't raise, because stock does start its worker threads: the worker catches that same error and returns it as the job's result, with status 1, and no child runs.
+- **The standard library can't read the environment.** `sh/getenv` looks for a POSIX `env` program, and then for `printenv`. Windows has neither.
+  - Under ACR both bare names resolve only in the Windows system directory, so the call returns `nil` for every name on every drive. Drive `Z:` of Wine is no exception, and neither is a drive with a planted `\usr\bin\env.exe`, because `sh` never looks there. `sh/getenv-or` quietly gives you the fallback, and nothing tells you that the variable was set.
   - Stock raises `File I/O error`, as it does for every subprocess.
   - A stock program can call `GetEnvironmentVariableW` through `extern-c`. Pass an ACR program what it needs as arguments, which `sys-argv` reads.
   - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
