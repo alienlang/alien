@@ -1462,7 +1462,11 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 	fi
 
 alien-serve: build/alien-serve
-build/alien-serve: tools/ml/alien_serve.aln lib/ml/serve_mods/openai_server.aln build/alien
+# The model servers import up to about 90 modules each, so take every module of the packages they come from. An import from
+# another package has to be named here; tests/tooling/tool_inputs_test.aln checks that.
+ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.als lib/ml/*.aln lib/ml/*.als lib/ml/*_mods/*.aln lib/ml/*_mods/*.als) \
+	lib/devtools/mod_path.aln
+build/alien-serve: tools/ml/alien_serve.aln $(ALN_SERVE_LIBS) build/alien build/alien-compiler Makefile | build
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
@@ -5323,7 +5327,6 @@ ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
 ALN_TOOL_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.als) lib/ml/math_pure.aln
 # The model server is an ACR HTTP front plus an engine process that links the in-process ML runtime.
 ALN_SERVE_BINS := build/aln/aln_serve_daemon build/aln/aln_serve_engine
-ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.als lib/ml/*.aln lib/ml/*.als lib/ml/*_mods/*.aln lib/ml/*_mods/*.als)
 ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
 
 .PHONY: build-aln-tools test-aln-tools
