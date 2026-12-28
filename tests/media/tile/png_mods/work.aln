@@ -1,0 +1,219 @@
+;;; PNG work accounting for the media tile suite: hostile and flat charges, argument edges and charge order.
+
+(module tile.png_mods.work
+  (export test-png-hostile-charges test-png-flat-bound test-png-work-arguments test-png-work-edges
+          test-png-charge-order)
+  (import result :as res)
+  (import image :as img)
+  (import png_decode :as pngd)
+  (import png_zlib :as pz)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import tile.helpers :only (adler32-zeros check empty-dyn-block-bits err-text least-work make-raw-png
+          pack-lsb-bits png-chunk repeat-bits repeat-byte repeat-str u16le u32be unwrap-ok work-lim))
+  (import tile.png_mods.common :only (noise-png full-frame check-stream-modes flood-png native-ml base-of
+          flat-of kernel? check-charge dyn-data-bits))
+
+  ;; Every mode refuses p with a work error, not a stream error: thumbnail and decode-image under the default native limits, region
+  ;; and strips under tile units of work.
+  (def- check-flood ((tag str) (p str) (thumb bool) (tile i64)) -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits)) (tl (work-lim tile nil)) (want "tile: work budget exceeded") (over (if thumb "png: work limit exceeded" ""))
+           (h (mt/mediaprobe-height (unwrap-ok (mt/media-probe p lim) (cat tag " probe")))))
+      (check (equal (err-text (mt/media-decode-thumbnail p 8 8 nil lim)) over) (cat tag " thumb"))
+      (check (equal (err-text (mdc/decode-image p (native-ml 536870912))) over) (cat tag " decode-image"))
+      (check (equal (err-text (mt/media-decode-region p 0 (fx- h 1) 1 1 tl)) want) (cat tag " region refused"))
+      (check (equal (err-text (mt/media-decode-strips p 64 tl 0 (lambda ((a i64) (_y i64) (_s mf/Frame)) -> i64 a))) want)
+             (cat tag " strips refused"))))
+
+  ;; The 8-bit gray PNG p as an indexed one with pre before its image data.
+  (def- as-indexed ((p str) (pre (list str))) -> str
+    (let ((f (mt/media-probe p (mt/tile-default-limits))))
+      (match f
+        ((res/Ok m) (make-raw-png (mt/mediaprobe-width m) (mt/mediaprobe-height m) 8 3 0
+                                  (append pre (list (png-chunk "IDAT" (sub p 41 (fx- (len p) 16)))))))
+        ((res/Err _) ""))))
+
+  ;; Hostile shapes: exact charges at small sizes, refusal at the default limits at large ones.
+  (def test-png-hostile-charges () -> i64 (!io)
+    (let* ((dyn0 (pack-lsb-bits (repeat-bits (empty-dyn-block-bits) 8 nil) 0 0 (strbuf-new 64)))
+           (dyn1 (pack-lsb-bits (repeat-bits (dyn-data-bits (empty-dyn-block-bits)) 8 nil) 0 0 (strbuf-new 64)))
+           (fix-bits '(0 1 0 0 0 0 0 0 0 0))
+           (fix0 (pack-lsb-bits (repeat-bits fix-bits 4 nil) 0 0 (strbuf-new 8)))
+           (fix1 (pack-lsb-bits (repeat-bits '(0 1 0 0 0 1 1 0 0 0 0 0 0 0 0 0 0 0) 4 nil) 0 0 (strbuf-new 16)))
+           (alt (pack-lsb-bits (repeat-bits (append (empty-dyn-block-bits) fix-bits) 8 nil) 0 0 (strbuf-new 128)))
+           (sto0 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+           ;; A dynamic block here has 3 codes. Each needs room for 316, so the last one leaves more than the fixed block takes.
+           (dyn (fx+ 20480 (fx* 128 3))) (room (fx+ 20480 (fx* 128 316))))
+      (check-charge "empty dynamic" (flood-png 4 dyn0 40 0 1023 256 0) (fx+ (fx* 319 dyn) room) 7911808 1671581)
+      (check-charge "1-byte dynamic" (flood-png 4 dyn1 40 8 1023 256 0) (fx+ (fx* 319 dyn) room) 7911808 1671533)
+      (check-charge "empty fixed" (flood-png 4 fix0 400 0 1023 256 0) (fx+ 20480 (fx* 1600 512)) 866304 1832141)
+      (check-charge "1-byte fixed" (flood-png 4 fix1 200 4 1023 256 0) (fx+ 20480 (fx* 800 512)) 456704 1422081)
+      (check-charge "dynamic and fixed in turn" (flood-png 4 alt 40 0 1023 256 0) (fx+ (fx+ (fx* 319 dyn) (fx+ 20480 (fx* 318 2048))) room) 8075648 1836221)
+      (check-charge "empty stored" (flood-png 4 sto0 400 0 1023 256 0) 20480 251904 1217741)
+      (check-charge "long matches" (flood-png 4 "" 0 0 1023 2048 0) 20480 67584 4699989)
+      (check-charge "15-byte IDAT chunks" (flood-png 4 dyn0 40 0 1023 256 15) (fx+ (fx* 319 dyn) room) 7911808 1866787)
+      ;; Indexed images take the palette routes of the streaming decoder; an index past the palette is an error on each.
+      (let* ((pl (png-chunk "PLTE" "abc")) (tr (png-chunk "tRNS" "a")) (q (flood-png 4 dyn0 40 0 1023 256 0))
+             (blk (fx+ (fx* 319 dyn) room)) (nz (noise-png 300 300 8 0 0 nil)))
+        (check-charge "indexed" (as-indexed q (list pl)) blk 7932672 1671596)
+        (check-charge "indexed with tRNS" (as-indexed q (list pl tr)) blk 7932672 1671609)
+        (check (equal (err-text (mdc/decode-image (as-indexed nz (list pl)) (native-ml 536870912))) "png: palette index out of range") "indexed range")
+        (check (equal (err-text (mdc/decode-image (as-indexed nz (list pl tr)) (native-ml 536870912))) "png: palette index out of range") "indexed tRNS range"))
+      ;; 27,200 dynamic blocks cost region and strips 2,048 each, 55.7 million; their default limit buys 262,000.
+      (check-flood "empty dynamic" (flood-png 0 dyn0 3400 0 255 16 0) t 55000000)
+      (check-flood "1-byte dynamic" (flood-png 0 dyn1 3400 8 255 256 0) t 55000000)
+      (check-flood "empty fixed" (flood-png 0 (repeat-str fix0 1000) 263 0 255 16 0) t 536870912)
+      (check-flood "1-byte fixed" (flood-png 0 (repeat-str fix1 1000) 263 4000 1023 1100 0) t 536870912)
+      ;; Empty stored blocks build nothing: the fast decoder pays them per byte, the standard one and the streaming modes per block.
+      (check-flood "empty stored" (flood-png 0 (repeat-str sto0 1000) 1050 0 255 16 0) (not (kernel?)) 536870912)))
+
+  ;; A file whose bound from the headers fits keeps its result or its own error, whatever its blocks cost: 14,000 empty dynamic
+  ;; and fixed blocks in turn, whole and with a bad last block.
+  (def test-png-flat-bound () -> i64 (!io)
+    (let* ((alt (pack-lsb-bits (repeat-bits (append (empty-dyn-block-bits) '(0 1 0 0 0 0 0 0 0 0)) 8 nil) 0 0 (strbuf-new 128)))
+           (p (flood-png 0 alt 1750 0 255 16 0)) (z (sub p 41 (fx- (len p) 16))) (f (full-frame p "alternating"))
+           (bad (make-raw-png 255 16 8 0 0 (list (png-chunk "IDAT" (cat (sub z 0 (fx+ 2 (fx* 1750 (len alt)))) (repeat-byte 7 8))))))
+           (wl (mdc/wasm32-default-limits)) (nl (native-ml 536870912)) (tl (mt/tile-default-limits)) (msg "png: deflate: invalid block type")
+           (metered (if (kernel?) "png: work limit exceeded" msg)))
+      (check (and (fx> (len p) 176000) (fx<= (flat-of p) 536870912)) "the bound from the headers fits")
+      (check (mf/frame-equal? f (unwrap-ok (mdc/decode-image p nl) "alternating native")) "alternating native bytes")
+      (check (mf/frame-equal? f (unwrap-ok (mdc/decode-image p wl) "alternating wasm")) "alternating wasm bytes")
+      (check (mf/frame-equal? f (unwrap-ok (mt/media-decode-thumbnail p 255 16 nil tl) "alternating thumb")) "alternating thumb bytes")
+      (check (equal (err-text (mdc/decode-image bad nl)) msg) "late bad block native")
+      (check (equal (err-text (mdc/decode-image bad wl)) msg) "late bad block wasm")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 255 16 nil tl)) msg) "late bad block thumb")
+      ;; One unit under the bound the blocks are metered, and two passes cannot pay for the bad file; without a kernel there is
+      ;; one. A thumbnail also needs its resize on top of the bound.
+      (check (equal (err-text (mdc/decode-image bad (native-ml (flat-of bad)))) msg) "late bad block at the bound")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 255 16 nil (work-lim (flat-of bad) nil))) msg) "late bad block thumb at the bound")
+      (check (equal (err-text (mt/media-decode-thumbnail bad 8 8 nil (work-lim (flat-of bad) nil))) metered) "late bad block, resize not covered")
+      (check (equal (err-text (mdc/decode-image bad (native-ml (fx- (flat-of bad) 1)))) metered) "late bad block, metered")))
+
+  ;; Public entry points with a block budget refuse a negative one and check every other argument.
+  (def test-png-work-arguments () -> i64 (!io)
+    (let* ((w 399) (h 1503) (n (fx* h (fx+ w 1))) (raw (repeat-byte 0 n)) (hd (cat (bytes-byte 120) (bytes-byte 156)))
+           (block (lambda ((k i64) (fin i64)) -> str (cat (bytes-byte fin) (u16le k) (u16le (fx- 65535 k)) (repeat-byte 0 k))))
+           ;; Stored blocks only, so nothing but the entry check can refuse them.
+           (z (cat hd (repeat-str (funcall block 60000 0) 10) (funcall block (fx- n 600000) 1) (u32be (adler32-zeros n)))) (zn (len z))
+           (p (make-raw-png w h 8 0 0 (list (png-chunk "IDAT" z)))) (il (img/image-default-limits)) (over "png: work limit exceeded") (one (list (cons 0 zn)))
+           (ptab (u8-vec-make 1024 0)) (none (u8-vec-make 0 0))
+           (st (lambda ((bpp i64) (tab u8-vec) (pal-ch i64) (pn i64) (work i64)) -> i64
+                 (match (pz/zlib-inflate-stream-work z one zn w h bpp tab pal-ch pn work) ((res/Ok v) (fx+ 5000000 (u8-vec-len v))) ((res/Err left) left)))))
+      (check (fx= (len raw) n) "raw length")
+      (let ((neg (lambda ((k i64)) -> i64
+                   (check (equal (err-text (pngd/png-decode-work p il k)) over) "png-decode-work below zero")
+                   (check (equal (err-text (pngd/png-decode-work "x" il k)) over) "png-decode-work below zero, before anything else")
+                   (check (equal (err-text (mdc/decode-png-to-frame-work p (mf/frame-default-limits) k)) over) "decode-png-to-frame-work below zero")
+                   (check (equal (err-text (pz/zlib-inflate-png-work z 0 zn n k)) (pz/zlib-work-err)) "zlib-inflate-png-work below zero")
+                   (check (equal (err-text (pz/zlib-inflate-png-slices-work z one zn n k)) (pz/zlib-work-err)) "zlib-inflate-png-slices-work below zero")
+                   (check (fx< (funcall st 1 none 0 0 k) 0) "zlib-inflate-stream-work below zero"))))
+        (neg -1) (neg -60000) (neg -1152921504606846976))
+      (unwrap-ok (pngd/png-decode-work p il 0) "stored blocks need no budget")
+      ;; A bad checksum sends the picture to the standard decoder with the work that is left: 512 for each of its 11 stored blocks.
+      (let ((sum (lambda ((k i64)) -> str (err-text (pngd/png-decode-work (make-raw-png w h 8 0 0 (list (png-chunk "IDAT" (cat (sub z 0 (fx- zn 4)) "abcd")))) il k)))))
+        (check (and (equal (funcall sum 5632) "png: zlib: adler-32 mismatch") (equal (funcall sum 5631) over)) "bad checksum of a streamed picture"))
+      (check (fx= (funcall st 1 none 0 0 0) (fx+ 5000000 (fx* w h))) "stream arguments, gray")
+      (check (fx= (funcall st 1 ptab 3 1 0) (fx+ 5000000 (fx* 3 (fx* w h)))) "stream arguments, palette")
+      (check (fx= (funcall st 1 ptab 2 1 77) 77) "two palette channels")
+      (check (fx= (funcall st 1 ptab 5 1 77) 77) "five palette channels")
+      (check (fx= (funcall st 1 none 3 1 77) 77) "no palette table")
+      (check (fx= (funcall st 1 ptab 4 0 77) 77) "no palette entries")
+      (check (fx= (funcall st 1 ptab 4 257 77) 77) "too many palette entries")
+      ;; The same rows as 133 pixels of three bytes fit the stream, but a palette has one byte per pixel.
+      (check (equal (match (pz/zlib-inflate-stream-work z one zn 133 h 3 ptab 3 1 77) ((res/Ok _) "ok") ((res/Err left) (str left))) "77")
+             "palette with three bytes per pixel")
+      ;; A stream step refuses a negative budget in the middle of a block too.
+      (let ((s0 (unwrap-ok (pz/zlib-stream-open z one n -1 -1 1) "stream open")))
+        (bind ((c1 i64) (_o u8-vec) (s1 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work s0 512) 100 10)
+          (bind ((c2 i64) (_o2 u8-vec) (s2 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work s1 -1) 100 10)
+            (bind ((c3 i64) (_o3 u8-vec) (_s3 pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work s1 0) 100 10)
+              (check (and (fx= c1 0) (fx= c2 -3) (equal (pz/zstr-err s2) over) (fx= c3 0)) "stream step below zero")))))
+      ;; A table price below the 512 of any other block is refused, whatever the work.
+      (let* ((s0 (unwrap-ok (pz/zlib-stream-open z one n -1 -1 1) "stream for prices"))
+             (at (lambda ((d i64) (w i64)) -> i64 (bind ((c i64) (_o u8-vec) (_s pz/ZStr)) (pz/zlib-stream-step! (pz/zstr-with-work (pz/zstr-with-dyn s0 d) w) 100 10) c))))
+        (check (and (fx= (funcall at 512 1000) 0) (fx= (funcall at 1152921504606846975 1000) 0)) "table prices that are fine")
+        (check (and (fx= (funcall at 511 1000) -3) (fx= (funcall at 0 0) -3) (fx= (funcall at -5000 1000) -3)
+                    (fx= (funcall at -1 1152921504606846975) -3) (fx= (funcall at -1152921504606846976 1000) -3)) "table prices below 512"))
+      ;; What the decoder may spend: nothing is unlimited unless the bound from the headers and the later work fit.
+      (let* ((b (unwrap-ok (mdc/png-admit-budget-with (noise-png 90 70 8 2 0 nil) (native-ml 536870912) 16 nil) "budget"))
+             (flat (mdc/pngbudget-work b)) (base (mdc/pngbudget-base-work b)) (low -1152921504606846976) (top 1152921504606846975)
+             (at (lambda ((post i64) (mx i64) (want i64)) -> i64
+                   (check (fx= (mdc/png-block-work b post mx) want) (cat "block work after " (str post) " of " (str mx))))))
+        (check (and (fx< 0 base) (fx< base flat)) "budget order")
+        (at 0 low -1) (at 0 -1 -1) (at -1 top -1) (at -1 flat -1) (at 1 low -1) (at low top -1) (at low low -1) (at top 5 -1) (at top low -1) (at top top -1)
+        (at 0 (fx- base 1) -1) (at 0 base 0) (at 7 (fx+ base 7) 0) (at 7 (fx+ base 6) -1)
+        (at 0 (fx- flat 1) (fx- (fx- flat 1) base)) (at 0 flat top) (at 7 (fx+ flat 6) (fx- (fx- flat 1) base)) (at 7 (fx+ flat 7) top) (at 0 top top))))
+
+  ;; Stream errors stay stream errors, memory is refused before the decode, and small images may have several blocks.
+  (def test-png-work-edges () -> i64 (!io)
+    (let* ((p (noise-png 500 600 8 2 0 nil)) (n (len p)) (ml (native-ml 536870912))
+           (flat (mdc/pngbudget-work (unwrap-ok (mdc/png-admit-budget p (mdc/media-default-limits)) "flat bound")))
+           (bad (cat (sub p 0 5000) (bytes-byte (fxxor (byte p 5000) 255)) (sub p 5001 n)))
+           (z (sub p 41 (fx- n 16)))
+           ;; One row more than the stream has, and one byte cut from the zlib stream.
+           (short (make-raw-png 500 601 8 2 0 (list (png-chunk "IDAT" z))))
+           (cut (make-raw-png 500 600 8 2 0 (list (png-chunk "IDAT" (sub z 0 (fx- (len z) 1))))))
+           (small (flood-png 0 (pack-lsb-bits (repeat-bits (dyn-data-bits (empty-dyn-block-bits)) 8 nil) 0 0 (strbuf-new 64)) 2 8 15 4 0)))
+      (check (equal (err-text (mdc/decode-image short ml)) "png: decompressed scanline byte count mismatch") "short stream error")
+      (check (equal (err-text (mdc/decode-image cut ml)) "png: zlib: truncated adler-32 trailer") "cut stream error")
+      (check (equal (err-text (mdc/decode-image bad (mdc/media-limits 67108864 (mf/frame-default-limits) (mf/pipeline-limits 1048576 536870912))))
+                    "media: PNG working bytes exceed limit") "memory is refused before the decode")
+      (check (equal (err-text (mdc/decode-image p (native-ml (fx- (base-of p) 1)))) "media: PNG work exceeds limit") "work without blocks is refused first")
+      (unwrap-ok (mt/media-decode-thumbnail p 64 64 nil (work-lim (fx+ flat 16) nil)) "thumb with work just at the flat bound")
+      ;; 16 data blocks in a 15x4 image were over the former cap of one block per 1,024 scanline bytes.
+      (check-stream-modes small (full-frame small "small") (mt/tile-default-limits) "small multi-block")
+      (check-stream-modes small (full-frame small "small") (work-lim 536870912 t) "small multi-block with tail")))
+
+  ;; Charges come before the work: with too little left, a bad block is never looked at, so the error is the work error. One
+  ;; ledger covers every fallback of the decoder, and blocks after the last row are charged by validate-tail alone.
+  (def test-png-charge-order () -> i64 (!io)
+    (let* ((dyn0 (pack-lsb-bits (repeat-bits (empty-dyn-block-bits) 8 nil) 0 0 (strbuf-new 64)))
+           (hdr (cat (bytes-byte 120) (bytes-byte 156))) (work "tile: work budget exceeded")
+           (sto (cat (bytes-byte 0) (u16le 60000) (u16le 5535) (repeat-byte 0 60000)))
+           (gray (lambda ((w i64) (h i64) (z str)) -> str (make-raw-png w h 8 0 0 (list (png-chunk "IDAT" z)))))
+           (bad1 (gray 4 4 (cat hdr (repeat-byte 7 8)))) (bad "deflate: invalid block type")
+           ;; A dynamic block with 288 litlen codes, two more than DEFLATE allows.
+           (bad2 (gray 4 4 (cat hdr (bytes-byte 252) (repeat-byte 255 8))))
+           (first-err (lambda ((p str) (k i64)) -> str (err-text (mt/media-decode-region p 0 0 1 1 (work-lim k nil)))))
+           ;; Four stored blocks, 320 dynamic ones and a bad one: the fast passes read the 320, the standard one reads all.
+           (late (lambda ((h i64) (fast i64) (tag str)) -> i64
+                   (let* ((p (gray 1023 h (cat hdr (cat (repeat-str sto 4) (repeat-str dyn0 40) (repeat-byte 7 8)))))
+                          (lim (fx+ (base-of p) (fx+ (fx* fast (if (kernel?) (fx* 320 20864) 20864)) (fx+ (fx* 320 24576) (fx* 5 512))))))
+                     (check (equal (err-text (mdc/decode-image p (native-ml lim))) (cat "png: " bad)) (cat tag ", paid"))
+                     (check (equal (err-text (mdc/decode-image p (native-ml (fx- lim 1)))) "png: work limit exceeded") (cat tag ", one under")))))
+           ;; 240,000 stored bytes are all 60 rows of 3,999 pixels; k groups of empty blocks and an empty last block follow.
+           (tl (lambda ((k i64)) -> str
+                 (gray 3999 60 (cat hdr (cat (repeat-str sto 4) (repeat-str dyn0 k) (cat (bytes-byte 3) (bytes-byte 0)) (u32be (adler32-zeros 240000)))))))
+           (t40 (tl 40)) (flood (tl 3400))
+           (row (lambda ((p str) (w i64) (tail bool)) -> str (err-text (mt/media-decode-region p 0 59 1 1 (work-lim w tail))))))
+      ;; 57 for the headers, 512 (2,048) for the block, and one unit each of input and output that the smallest step sets aside.
+      (check (equal (first-err bad1 571) bad) "bad first block, paid")
+      (check (equal (first-err bad1 570) work) "bad first block, one under")
+      (check (equal (first-err bad2 2107) "deflate: too many length or distance codes") "bad dynamic block, paid")
+      (check (equal (first-err bad2 2106) work) "bad dynamic block, one under")
+      ;; The fast pass wants 60,928 before it looks at a dynamic header. With one unit less nobody finds
+      ;; out that this one is bad, although the standard pass could pay for it. The stored block before it costs that pass 512.
+      (let ((big (gray 40 40 (cat hdr (bytes-byte 0) (u16le 9) (u16le 65526) (repeat-byte 0 9) (bytes-byte 252) (repeat-byte 255 60)))))
+        (check (equal (err-text (mdc/decode-image big (native-ml (fx+ (base-of big) 60927)))) "png: work limit exceeded") "bad dynamic header, one under")
+        (check (equal (err-text (mdc/decode-image big (native-ml (fx+ (base-of big) (fx+ 60928 25088))))) "png: deflate: too many length or distance codes")
+               "bad dynamic header, paid twice"))
+      (late 256 1 "bad block after one fast pass")
+      (late 1024 2 "bad block after two fast passes")
+      (let ((k (least-work (lambda ((w i64)) -> bool (equal (row t40 w t) "")) 0 536870912)))
+        (check (fx= k 1626785) (cat "blocks after the last row " (str k))))
+      (check (equal (row flood 55000000 t) work) "block flood after the last row")
+      (check (equal (row flood 536870912 nil) "") "blocks after the last row are not read without validate-tail")
+      ;; A row that ends with its block: the 1,000 empty blocks behind it cost nothing unless the tail is checked.
+      (let* ((sto0 (cat (bytes-byte 0) (u16le 0) (u16le 65535)))
+             (p1 (gray 1 1 (cat hdr (cat (bytes-byte 0) (u16le 2) (u16le 65533) (repeat-byte 0 2)) (repeat-str sto0 1000) (cat (bytes-byte 1) (u16le 0) (u16le 65535)) (u32be (adler32-zeros 2)))))
+             (at (lambda ((w i64) (tail bool)) -> str (err-text (mt/media-decode-region p1 0 0 1 1 (work-lim w tail))))))
+        (check (equal (funcall at 160000 nil) "") "empty blocks behind a full row")
+        (check (equal (funcall at 577 nil) "") "empty blocks behind a full row cost nothing: 57 + 512 + 5 in + 2 out + 1 for the row")
+        (check (equal (funcall at 576 nil) work) "one unit less does not pay for the block of the row")
+        (check (equal (funcall at 160000 t) work) "empty blocks behind a full row, with tail")
+        (check (equal (funcall at 700000 t) "") "empty blocks behind a full row, with tail, paid")
+        ;; A bad block right behind the last wanted row is not looked at, unless the tail is checked.
+        (let ((p2 (gray 1 1 (cat hdr (cat (bytes-byte 0) (u16le 2) (u16le 65533) (repeat-byte 0 2)) (repeat-byte 7 8)))))
+          (check (equal (err-text (mt/media-decode-region p2 0 0 1 1 (work-lim 100000 nil))) "") "bad block behind a full row")
+          (check (equal (err-text (mt/media-decode-region p2 0 0 1 1 (work-lim 100000 t))) bad) "bad block behind a full row, with tail"))))))

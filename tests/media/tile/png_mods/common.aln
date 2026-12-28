@@ -1,0 +1,91 @@
+;;; PNG stream and work fixtures shared by the tile container, streaming and work-accounting checks:
+;;; noise and flood images, full frames, admission budgets, charges and dynamic-block bits.
+
+(module tile.png_mods.common
+  (export fill-noise! noise-png full-frame check-stream-modes flood-png cut-idat native-ml base-of flat-of
+          kernel? check-charge small-block dyn-data-bits)
+  (import result :as res)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import png_geom :as pgeo)
+  (import media_decode_core :as mdc)
+  (import tile.helpers :only (adler32-zeros check err-text least-work make-raw-png pack-lsb-bits png-chunk
+          repeat-bits repeat-byte repeat-str u16le u32be unwrap-ok work-lim))
+
+  ;; Fills v[i..n) with pseudorandom bytes masked by m.
+  (def fill-noise! ((v !u8-vec) (i i64) (n i64) (m i64) (x i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+        (fill-noise! (u8-vec-set v i (fxand (fxshr x1 16) m)) (fx+ i 1) n m x1))))
+
+  ;; A PNG with the given header fields whose scanlines are noise bytes 0..3, so every filter byte is valid.
+  (def noise-png ((w i64) (h i64) (bd i64) (ct i64) (im i64) (pre (list str))) -> str
+    (let* ((n (pgeo/png-expected-bytes w h ct bd im)) (raw (fill-noise! (u8-vec-make n 0) 0 n 3 (fx+ (fx* 8 ct) (fx+ bd im)))))
+      (make-raw-png w h bd ct im (append pre (list (png-chunk "IDAT" (defl/zlib-compress-level (bytes-from-tvec raw 0 n) 1)))))))
+
+  ;; Full decode through the raster-limits path, which has no work estimate.
+  (def full-frame ((p str) (tag str)) -> mf/Frame (!io)
+    (unwrap-ok (mdc/decode-image-raster-limits-only p (mdc/media-default-limits)) (cat tag " full decode")))
+
+  ;; Region rows and concatenated strips of p must equal the full decode f under lim.
+  (def check-stream-modes ((p str) (f mf/Frame) (lim mt/TileLimits) (tag str)) -> i64 (!io)
+    (let* ((w (mf/frame-width f)) (h (mf/frame-height f)) (y (fx/ h 3)) (rb (mf/plane-row-stride (mf/frame-plane f 0)))
+           (buf (mf/frame-buffer f 0))
+           (rg (unwrap-ok (mt/media-decode-region p 0 y w (fx- h y) lim) (cat tag " region")))
+           (n (fx- (u8-vec-len buf) (fx* y rb)))
+           (ad (unwrap-ok (mt/media-decode-strips p 64 lim 1 (lambda ((a i64) (_y i64) (s mf/Frame)) -> i64
+                                                              (adler32-update a (mf/frame-buffer s 0) 0 (u8-vec-len (mf/frame-buffer s 0)))))
+                          (cat tag " strips"))))
+      (check (equal (bytes-from-tvec (mf/frame-buffer rg 0) 0 n) (bytes-from-tvec buf (fx* y rb) n))
+             (cat tag " region bytes"))
+      (check (fx= ad (adler32-update 1 buf 0 (u8-vec-len buf))) (cat tag " strip bytes"))))
+
+  ;; A gray PNG of zero scanline bytes: fill stored blocks of 60,000 bytes, k copies of the byte-aligned block group unit (out
+  ;; zero bytes each), then one fixed block of long matches; cut > 0 splits the stream into IDAT chunks of cut bytes.
+  (def flood-png ((fill i64) (unit str) (k i64) (out i64) (w i64) (h i64) (cut i64)) -> str
+    (let* ((s (fx* h (fx+ w 1))) (rest (fx- s (fx+ (fx* 60000 fill) (fx* k out))))
+           (sto (cat (bytes-byte 0) (u16le 60000) (u16le 5535) (repeat-byte 0 60000)))
+           (lit '(0 0 1 1 0 0 0 0)) (mat '(1 1 0 0 0 1 0 1 0 0 0 0 0)) (m (fx/ (fx- rest 1) 258))
+           (tail (append '(1 1 0) (append lit (repeat-bits mat m (repeat-bits lit (fx- (fx- rest 1) (fx* 258 m)) '(0 0 0 0 0 0 0))))))
+           (z (cat (bytes-byte 120) (bytes-byte 156) (repeat-str sto fill) (repeat-str unit k) (pack-lsb-bits tail 0 0 (strbuf-new 64)) (u32be (adler32-zeros s)))))
+      (make-raw-png w h 8 0 0 (if (fx<= cut 0) (list (png-chunk "IDAT" z)) (cut-idat z 0 cut nil)))))
+
+  ;; Splits z into IDAT chunks of cut bytes.
+  (def cut-idat ((z str) (i i64) (cut i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len z)) (reverse acc)
+      (let ((e (if (fx< (fx+ i cut) (len z)) (fx+ i cut) (len z)))) (cut-idat z e cut (cons (png-chunk "IDAT" (sub z i e)) acc)))))
+
+  ;; Media limits with the native 16 MiB of working memory and the given work.
+  (def native-ml ((work i64)) -> mdc/MediaLimits
+    (mdc/media-limits 67108864 (mf/frame-default-limits) (mf/pipeline-limits 16777216 work)))
+
+  ;; Admission work of p without its DEFLATE blocks, for the 16 units spent before it, and its bound from the headers alone.
+  (def base-of ((p str)) -> i64 (match (mdc/png-admit-budget-with p (native-ml 536870912) 16 nil) ((res/Ok b) (mdc/pngbudget-base-work b)) ((res/Err _) -1)))
+
+  (def flat-of ((p str)) -> i64 (match (mdc/png-admit-budget-with p (native-ml 536870912) 16 nil) ((res/Ok b) (mdc/pngbudget-work b)) ((res/Err _) -1)))
+
+  ;; True when this CPU has the inflate kernel of the fast decoder (not with ALIEN_NO_HW_MEDIA=1). Otherwise the standard one reads all.
+  (def kernel? () -> bool (fx= (u8-vec-ref (u8-vec-png-unfilter-row 13 0 (u8-vec-make 328 0) 288 "01234567" 8 (u8-vec-make 16384 0) 0 0) 320) 1))
+
+  ;; One hostile shape: full decode and thumbnail need exactly base + fast, or base + plain without a kernel, strips with their tail
+  ;; exactly strips. plain is 24,576 per dynamic block and first fixed one and 512 per other block. In a stream that starts with a
+  ;; stored block the fast decoder also pays for the first tables, in one or two tries, before it finds that there is no kernel.
+  (def check-charge ((tag str) (p str) (fast i64) (plain i64) (strips i64)) -> i64 (!io)
+    (let* ((f (full-frame p tag)) (w (mf/frame-width f)) (h (mf/frame-height f)) (lim (fx+ (base-of p) (if (kernel?) fast plain))) (over "png: work limit exceeded")
+           (sink (lambda ((a i64) (_y i64) (_s mf/Frame)) -> i64 a)) (str-ok (lambda ((k i64)) -> bool (res/ok-p (mt/media-decode-strips p 64 (work-lim k t) 0 sink)))))
+      (check (fx<= lim (flat-of p)) (cat tag " costs no more than the bound from the headers"))
+      (check (mf/frame-equal? f (unwrap-ok (mdc/decode-image p (native-ml lim)) (cat tag " decode at limit"))) (cat tag " bytes at limit"))
+      (check (mf/frame-equal? f (unwrap-ok (mt/media-decode-thumbnail p w h nil (work-lim lim nil)) (cat tag " thumb at limit"))) (cat tag " thumb bytes"))
+      (check (equal (err-text (mdc/decode-image p (native-ml (fx- lim 1)))) over) (cat tag " decode one over"))
+      (check (equal (err-text (mt/media-decode-thumbnail p w h nil (work-lim (fx- lim 1) nil))) over) (cat tag " thumb one over"))
+      (let ((k (least-work str-ok 0 536870912)))
+        (check (fx= k strips) (cat tag " strip charge " (str k))))))
+
+  ;; The block bs with n zero literals (one 0 bit each) before its end code.
+  (def small-block ((bs (list i64)) (n i64)) -> (list i64)
+    (if (fx<= n 0) bs (small-block (dyn-data-bits bs) (fx- n 1))))
+
+  ;; Turns an empty dynamic block into one that emits a zero byte before its end code.
+  (def dyn-data-bits ((bs (list i64))) -> (list i64)
+    (if (null (cdr bs)) (cons 0 bs) (cons (car bs) (dyn-data-bits (cdr bs))))))
