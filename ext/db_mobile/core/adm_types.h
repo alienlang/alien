@@ -183,11 +183,6 @@ static inline uint16_t adm_get_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static inline void adm_put_le16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-}
-
 static inline uint32_t adm_get_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -254,19 +249,11 @@ AdmStatus adm_admf_decode(const uint8_t *buf, size_t len, const char *exp_ed, co
 /* Shared ADMN 64 KiB manifest slot structural validator & header parser. */
 AdmStatus adm_admn_slot_header(const uint8_t *slot, size_t len, AdmSlotHeader *out);
 
-/* Core/store helpers. */
+/* Core/store helper. */
 uint32_t adm_hc_parse_mountinfo_class(const char *text, uint64_t tlen, uint64_t dev_major, uint64_t dev_minor);
-int32_t adm_hc_classify_edition_state(bool any_unreadable, bool has_created, uint32_t cm, uint32_t cc, uint64_t chb,
-                                      bool has_stable, uint32_t sm, uint32_t sc, uint64_t shb, bool ev);
 uint64_t adm_hc_parse_seq_name(int32_t mode, const char *fname);
 int32_t adm_hc_map_err(int32_t kind, int64_t code);
 int32_t adm_hc_map_abi_err(int64_t code);
-int32_t adm_hc_seal_validate_key_cfg(bool has_did, uint64_t did_len, bool has_ar, uint64_t ar_len,
-                                     uint64_t gid, bool has_sy, uint64_t sy_len, uint64_t min_gen);
-int64_t adm_hc_seal_inspect(int32_t mode, const uint8_t *buf, uint64_t len);
-int64_t adm_hc_mv_skip(const uint8_t *buf, uint64_t len, uint64_t pos);
-int32_t adm_hc_admr_header(const uint8_t *buf, uint32_t len, uint32_t crc, uint32_t *out_status);
-int32_t adm_hc_admq_policy(int32_t prof, const uint8_t *buf, uint32_t len, uint32_t crc, uint32_t *out_op);
 int32_t adm_hc_find_manifest_seg_meta(const uint8_t *slot, uint64_t slen, const char *nm,
                                       uint64_t *out_len, uint32_t *out_crc);
 int32_t adm_hc_verify_adrs_step(int32_t mode, const uint8_t *p0, uint64_t in_len, const uint8_t *p1,

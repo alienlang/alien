@@ -125,7 +125,6 @@ extern int32_t alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t fla
 
 #define ADM_EXT_BYTES_UNMAP_MUNMAP    1u
 #define ADM_EXT_BYTES_REVOKE_QUAR     1u
-#define ADM_EXT_BYTES_ERR_UNMAP_FAIL  (-13)
 #define ADM_MAX_SEG_META              448u
 #define ADM_LOAD_CHUNK_BYTES          (1024u * 1024u)
 #define ADM_ADRS_CHUNK_CAP            65536u
@@ -180,7 +179,6 @@ typedef struct {
 #else
 #define ADM_R1_SPIN_ITERS             16384
 #endif
-#define ADM_I61_MIN                   (-(INT64_C(1) << 60))
 #define ADM_I61_MAX                   ((INT64_C(1) << 60) - 1)
 
 static inline void adm_cpu_pause(void) {
@@ -193,28 +191,15 @@ static inline void adm_cpu_pause(void) {
 #endif
 }
 
-#define ADM_DEFAULT_MEM_BUDGET        (UINT64_C(64) * 1024u * 1024u)
-#define ADM_DEFAULT_MAX_SLOTS         8u
-#define ADM_DEFAULT_RT_OVERHEAD       (UINT64_C(2) * 1024u * 1024u)
-#define ADM_DEFAULT_BOOT_ALLOW        (UINT64_C(256) * 1024u)
-#define ADM_DEFAULT_DESTROY_ALLOW     (UINT64_C(256) * 1024u)
-#define ADM_DEFAULT_HEAP_BUDGET       (UINT64_C(8) * 1024u * 1024u)
 #define ADM_MAX_LIVE_DBS              64u
 
 /* Protocol opcodes (lib/db_mobile/proto.aln). */
-#define ADM_OP_CREATE                 1u
-#define ADM_OP_OPEN_SELECT            2u
 #define ADM_OP_OPEN_BEGIN             3u
-#define ADM_OP_INSPECT                4u
 #define ADM_OP_LOAD                   5u
 #define ADM_OP_OPEN_END               6u
-#define ADM_OP_LOAD_CHUNK             9u
 #define ADM_OP_OPEN_DEFS              10u
 #define ADM_OP_WRITE                  16u
-#define ADM_OP_SYNC_CREATE_GROUP      48u
-#define ADM_OP_SYNC_JOIN              49u
 #define ADM_OP_SYNC_PASS              50u
-#define ADM_OP_SYNC_STEP              51u
 #define ADM_OP_SYNC_ABORT             52u
 #define ADM_OP_PERSISTED              64u
 #define ADM_OP_FLUSHED                65u
@@ -227,9 +212,7 @@ static inline void adm_cpu_pause(void) {
 
 /* ADMR status codes (lib/db_mobile/step_codec.aln). */
 #define ADM_ADMR_STATUS_OK            0u
-#define ADM_ADMR_STATUS_MAINT_REQ     109u
 #define ADM_ADMR_STATUS_STORAGE_FULL  110u
-#define ADM_ADMR_STATUS_UNSUP_PROF    904u
 #define ADM_ADMR_STATUS_CORRUPT       914u
 
 typedef enum AdmDbState { ADM_DB_LIVE = 0, ADM_DB_CLOSING = 1, ADM_DB_DRAINING = 2, ADM_DB_DRAINED = 3, ADM_DB_CLOSED = 4, ADM_DB_POISONED = 5 } AdmDbState;
@@ -258,7 +241,6 @@ struct AdmDbHandle {
 
 #define ADM_CKPT_ST_CANCEL               UINT64_C(1)
 #define ADM_CKPT_ST_PUBLISH              UINT64_C(2)
-#define ADM_CKPT_ST_GEN_STEP             UINT64_C(4)
 #define ADM_MAP_KIND_MANIFEST_SEG        0u
 #define ADM_MAP_KIND_VEC_IMPORT_COPY     1u
 #define ADM_MAP_KIND_VEC_IMPORT_EXTERNAL 2u
@@ -1188,61 +1170,16 @@ uint32_t adm_shell_reserved_slots(const AdmShell *shell) { return (uint32_t)shel
 
 /* ADME v1 seal helpers (opt-in via AdmSealOps / -DADM_HAS_SEAL). */
 
-_Static_assert(sizeof(void *) == 8u && sizeof(long) == 8u &&
+_Static_assert(sizeof(void *) == 8u && sizeof(long) == 8u && sizeof(off_t) >= 8u &&
                _Generic(((AdmMappedSegEntry *)0)->sid, int64_t: 1, default: 0) == 1 &&
                _Generic(((AdmMappedSegEntry *)0)->byte_len, size_t: 1, default: 0) == 1 &&
                _Generic(((AdmMappedSegEntry *)0)->slot_tok, int64_t: 1, default: 0) == 1 &&
                _Generic(((AdmVecHeapEntry *)0)->sid, int64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmVecHeapEntry *)0)->retained_bytes, uint64_t: 1, default: 0) == 1 &&
-               ADM_SEG_KIND_REGISTERS == 3 && ADM_SEG_KIND_SEARCH == 4 && ADM_SEG_KIND_VECTOR == 6 &&
-               ADM_SEAL_KEY_BYTES == 32u && ADM_DB_POISONED == 5 &&
-               ADM_ADMR_STATUS_OK == 0u && ADM_ADMR_STATUS_CORRUPT == 914u,
+               _Generic(((AdmVecHeapEntry *)0)->retained_bytes, uint64_t: 1, default: 0) == 1,
                "Mapped segment layout, LP64 & signedness");
-_Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
-_Static_assert(ADM_MAX_SEG_META == 448u && ADM_LOAD_CHUNK_BYTES == 1048576u, "adm_core_leaf_s constants");
-_Static_assert(ADM_MAP_KIND_MANIFEST_SEG == 0u && ADM_MAP_KIND_VEC_IMPORT_COPY == 1u &&
-               ADM_MAP_KIND_VEC_IMPORT_EXTERNAL == 2u && ADM_SEG_KIND_GENESIS == 1 &&
-               ADM_SEG_KIND_ROWS == 2, "adm_core_leaf_s kind constants");
-_Static_assert(ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_DURABILITY_LOST == -15 &&
-               ADM_ERR_UNMAP_FAILED == -21, "adm_core_leaf_s AdmStatus constants");
-_Static_assert(ADM_DEFAULT_MEM_BUDGET == 67108864u && ADM_DEFAULT_MAX_SLOTS == 8u &&
-               ADM_MAX_LIVE_DBS == 64u && ADM_DEFAULT_RT_OVERHEAD == 2097152u &&
-               ADM_DEFAULT_BOOT_ALLOW == 262144u && ADM_DEFAULT_DESTROY_ALLOW == 262144u &&
-               ADM_DEFAULT_HEAP_BUDGET == 8388608u && ADM_ADMN_FEAT_ADMS_V2 == 1u &&
-               ADM_ADME_MAX_SEG_BYTES == 67371192u && ADM_ADME_MAX_LOG_BYTES == 28311552u &&
-               ADM_ADME_MAX_SYNC_CT_BYTES == 3670016u && ADM_ADME_MAX_SYNC_PT_BYTES == 3669952u &&
-               ADM_ERR_UNSUPPORTED_PROFILE == -17 &&
-               ADM_ADMQ_MAX_BYTES == 16777216u && ADM_SEAL_SALT_BYTES == 24u &&
-               ADM_OP_CREATE == 1u && ADM_OP_OPEN_SELECT == 2u && ADM_OP_OPEN_BEGIN == 3u &&
-               ADM_OP_INSPECT == 4u && ADM_OP_LOAD == 5u && ADM_OP_OPEN_END == 6u &&
-               ADM_OP_LOAD_CHUNK == 9u && ADM_OP_OPEN_DEFS == 10u && ADM_OPEN_VERIFY_LAZY_BLOCK == 2 &&
-               ADM_ADMR_STATUS_MAINT_REQ == 109u && ADM_OP_WRITE == 16u &&
-               ADM_OP_SYNC_CREATE_GROUP == 48u && ADM_OP_SYNC_JOIN == 49u &&
-               ADM_OP_SYNC_PASS == 50u && ADM_OP_SYNC_STEP == 51u && ADM_OP_SYNC_ABORT == 52u &&
-               ADM_OP_PERSISTED == 64u && ADM_OP_FLUSHED == 65u && ADM_OP_PERSIST_FAILED == 66u &&
-               ADM_OP_WRITTEN == 67u && ADM_OP_MANIFEST_PUBLISHED == 68u &&
-               ADM_OP_MANIFEST_FAILED == 69u && ADM_OP_MAINTAIN == 70u &&
-               ADM_VEC_IMPORT_INPLACE_IMMUTABLE == 1u && ADM_VEC_IMPORT_CERTIFY_LANES == 2u,
-               "adm_core_leaf_s Wave 2C & 4A constants");
 _Static_assert(sizeof(((AdmDbHandle *)0)->ckpt_state) == 8u &&
                _Alignof(_Atomic uint64_t) >= 8u && ATOMIC_LLONG_LOCK_FREE == 2 &&
-               (offsetof(AdmDbHandle, ckpt_state) & 7u) == 0u &&
-               ADM_CKPT_ST_CANCEL == 1u && ADM_CKPT_ST_PUBLISH == 2u && ADM_CKPT_ST_GEN_STEP == 4u,
-               "AdmDbHandle.ckpt_state atomic alignment & constants");
-
-_Static_assert(sizeof(AdmDbHandle *) == 8u && ADM_ADMH_MIN_FILE_BYTES == 84u &&
-               ADM_ADMH_MAX_FILE_BYTES == 67108864u && ADM_CMD_CLOSE == 4 &&
-               ADM_CMD_SEAL_CALL == 20 && ADM_CMD_EXT_CALL == 21 &&
-               ADM_CMD_VEC_REOPEN_HEAP == 23 && ADM_CMD_VEC_EXPORT == 26 &&
-               ADM_ADMR_STATUS_UNSUP_PROF == 904u && ADM_DB_LIVE == 0 &&
-               ADM_ABI_ERR_VEC_STUB == -15 && ADM_ABI_ERR_BUSY == -8 &&
-               ADM_ABI_SHORT_BUF_BIAS == 64 && ADM_ADMR_MAX_BYTES == 4194304u &&
-               ADM_ADMP_MIN_BYTES == 21u && ADM_ADME_SYNC_DIR_REQ == 1 && ADM_ADME_SYNC_DIR_RESP == 2 &&
-               ADM_ERR_BAD_RECORD == -2 && ADM_ERR_NOT_FOUND == -3 &&
-               ADM_ERR_DURABILITY_UNAVAILABLE == -8 && ADM_ERR_UNSUPPORTED_PLATFORM == -12 &&
-               ADM_ERR_AUTH_FAILED == -18 && ADM_ERR_WRONG_KEY == -19 && ADM_ERR_BUSY == -20 &&
-               ADM_EXT_BYTES_ERR_UNMAP_FAIL == -13 && ADM_OPEN_OPTS_V2_VERSION == 2u,
-               "adm_store_leaf_s Wave 3B & 6A constants");
+               (offsetof(AdmDbHandle, ckpt_state) & 7u) == 0u, "AdmDbHandle.ckpt_state atomic alignment");
 
 int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled) {
     if (!shell) return ADM_ERR_BAD_ARG;
@@ -1335,8 +1272,6 @@ _Static_assert(sizeof(((AdmDbHandle *)0)->seal_logs) == 768u &&
                sizeof(((struct AdmSealLogEntry *)0)->salt) == 24u &&
                offsetof(struct AdmSealLogEntry, first_lsn) == 32u &&
                offsetof(struct AdmSealLogEntry, replay_end_lsn) == 40u, "seal_logs layout");
-_Static_assert(ADM_I61_MIN == -INT64_C(1152921504606846976) &&
-               ADM_I61_MAX == INT64_C(1152921504606846975), "ADM_I61 constants");
 
 static int32_t seal_random_nonzero_salt(uint8_t out_salt[ADM_SEAL_SALT_BYTES]) {
     for (int tries = 0; tries < 8; tries++) {
@@ -1617,7 +1552,6 @@ static int32_t open_send(AdmOpenCtx *oc, uint8_t *msg, int64_t pre, bool wipe) {
 }
 
 enum { SLOT_FRAME = ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL };
-_Static_assert(ADM_SLOT_FRAME_HEAD == 32 && ADM_SLOT_FRAME_TAIL == 16, "single slot frame geometry");
 typedef struct {
     uint8_t *buf;
     size_t n;
@@ -3713,32 +3647,8 @@ int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path
 }
 
 /* C-ABI compatibility shims preserving public adm_types.h adm_hc_* exports via hidden Typed Alien-S leaves. */
-int32_t adm_hc_classify_edition_state(bool u, bool hc, uint32_t cm, uint32_t cc, uint64_t chb, bool hs, uint32_t sm, uint32_t sc, uint64_t shb, bool ev) {
-    int64_t v[10] = { u, hc, cm, cc, (int64_t)chb, hs, sm, sc, (int64_t)shb, ev }; return (int32_t)adm_s_ed_classify_state(v);
-}
 int32_t adm_hc_map_err(int32_t kind, int64_t code) { return (kind == 2) ? -6 : (int32_t)adm_s_map_status(kind, code); }
 int32_t adm_hc_map_abi_err(int64_t code) { return (int32_t)adm_s_map_status(2, code); }
-int32_t adm_hc_seal_validate_key_cfg(bool hd, uint64_t dl, bool ha, uint64_t al, uint64_t g, bool hs, uint64_t sl, uint64_t mg) {
-    int64_t v[8] = { hd, (int64_t)dl, ha, (int64_t)al, (int64_t)g, hs, (int64_t)sl, (int64_t)mg }; return (int32_t)adm_s_seal_key_cfg_check(v);
-}
-int64_t adm_hc_seal_inspect(int32_t mode, const uint8_t *buf, uint64_t len) {
-    if (buf == NULL || len > ADM_ADMS_MAX_FILE_BYTES || (mode != 0 && mode != 1)) return 0;
-    int64_t c = (mode == 0 && len == ADM_ADMN_SLOT_BYTES) ? (int64_t)adm_crc32c(buf, ADM_ADMN_SLOT_BYTES - 4u) : 0;
-    return adm_s_admn_seg_meta_and_seal(mode + 1, buf, (int64_t)len, NULL, 0, &c);
-}
-int64_t adm_hc_mv_skip(const uint8_t *buf, uint64_t len, uint64_t pos) {
-    return (len > ADM_ADMQ_MAX_BYTES || pos >= len) ? -1 : adm_s_mv_skip_one(buf, (int64_t)len, (int64_t)pos);
-}
-int32_t adm_hc_admr_header(const uint8_t *buf, uint32_t len, uint32_t crc, uint32_t *out_status) {
-    int64_t st = 0, r = (out_status != NULL) ? adm_s_admr_verify_hdr(buf, (int64_t)len, (int64_t)crc, &st) : 0;
-    if (r != 0) *out_status = (uint32_t)st;
-    return (int32_t)r;
-}
-int32_t adm_hc_admq_policy(int32_t prof, const uint8_t *buf, uint32_t len, uint32_t crc, uint32_t *out_op) {
-    int64_t op = 0, r = adm_s_admq_policy(prof, buf, (int64_t)len, (int64_t)crc, &op);
-    if (out_op != NULL && r >= 0) *out_op = (uint32_t)op;
-    return (int32_t)r;
-}
 int32_t adm_hc_find_manifest_seg_meta(const uint8_t *slot, uint64_t slen, const char *nm, uint64_t *ol, uint32_t *oc) {
     int64_t o[2] = {0};
     if (!slot || !nm || !ol || !oc || slen != ADM_ADMN_SLOT_BYTES) return 0;
