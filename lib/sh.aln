@@ -391,9 +391,9 @@
                      acc)))
         (parse-environ-loop buf (fx+ end 1) n acc2))))
 
-  ;; Returns the real process environment as a map from the NUL-separated output of /usr/bin/env -0, exec'd directly (no shell), so shell variables such as SHLVL, RANDOM, PWD or IFS never leak in and nothing is expanded.
+  ;; Returns the real process environment as a map from the NUL-separated output of `env -0`, exec'd directly (no shell), so shell variables such as SHLVL, RANDOM, PWD or IFS never leak in and nothing is expanded.
   (def- environ-map () -> EnvMap !exec
-    (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+    (let ((ex (sys-exec (list "env" "-0") "")))
       (if (fx= (car ex) 0)
         (parse-environ-loop (cadr ex) 0 (len (cadr ex)) (make-map))
         (make-map))))
@@ -411,14 +411,14 @@
 
   ;; BSD env lacks -0; printenv adds exactly one newline even when the value already ends in one.
   (def- getenv-bsd ((name str)) -> (? str) !exec
-    (let ((ex (sys-exec (list "/usr/bin/printenv" name) "")))
+    (let ((ex (sys-exec (list "printenv" name) "")))
       (if (fx= (car ex) 0) (chomp-nl (cadr ex)) nil)))
 
   ;; Read an exported environment variable by name, returning its exact string value or nil if unset.
   ;; Lookup is exact, because folding case the way Windows does would merge distinct POSIX variables.
   (def getenv ((name (? str))) -> (? str) !exec
     (if (and (stringp name) (valid-env-read-name-p name))
-      (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+      (let ((ex (sys-exec (list "env" "-0") "")))
         (if (fx= (car ex) 0)
           (let ((buf (cadr ex)) (prefix (cat name "=")))
             (find-environ-value buf 0 (len buf) prefix (len prefix)))
@@ -903,10 +903,10 @@
   (def- lstat-miss-p ((p str) (seg str)) -> bool
     (and (fx< (len p) 1024) (fx<= (len seg) 255)))
 
-  ;; O(D) POSIX kernel canonicalization via clean-env `/usr/bin/env -i /bin/sh` with live-dir-p validation.
+  ;; O(D) POSIX kernel canonicalization via clean-env `env -i /bin/sh` with live-dir-p validation.
   (def- sh-canon-dir-or-prefix ((dir str)) -> KernelCanonRes (!fs-ro !exec)
     (let* ((sc "CDPATH=;LC_ALL=C;set -f;unset -f cd pwd printf [ 2>/dev/null\nnp(){ p=$(pwd -P;printf x);p=${p%x};while :;do case \"$p\" in //*)p=${p#/};;*)break;;esac;done;case \"$p\" in /proc/*)exit 4;;esac;printf %s \"$p\";}\ncd -P -- \"$1\" 2>/dev/null&&{ np;exit 0;}\nk=0;c=$1;while [ \"$c\" != / ]&&[ -n \"$c\" ];do q=$c;c=${c%/*};k=$((k+1));cd -P -- \"${c:-/}\" 2>/dev/null&&{ s=./${q##*/};[ -e \"$s\" ]&&{ [ -d \"$s\" ]&&exit 2;[ \"$k\" -eq 1 ]&&{ printf '1\\n';np;exit 11;};exit 3;};printf '%s\\n' \"$k\";np;exit 10;};done;exit 4")
-           (ex (sys-exec (list "/usr/bin/env" "-i" "/bin/sh" "-c" sc "_" dir) ""))
+           (ex (sys-exec (list "env" "-i" "/bin/sh" "-c" sc "_" dir) ""))
            (rc (car ex))
            (raw-out (cadr ex)))
       (cond
@@ -927,9 +927,9 @@
         ((fx= rc 3) (vec 5 nil 0))
         (t (vec 6 nil 0)))))
 
-  ;; Read HOME and TMPDIR via /usr/bin/env -0 (never /proc/self/environ, so chmod 111 non-dumpable binaries never raise File I/O error), falling back to printenv on BSD/macOS. Returns (home-opt . tmpdir-opt).
+  ;; Read HOME and TMPDIR via `env -0` (never /proc/self/environ, so chmod 111 non-dumpable binaries never raise File I/O error), falling back to printenv on BSD/macOS. Returns (home-opt . tmpdir-opt).
   (def- read-home-tmpdir-env () -> (pair (? str) (? str)) !exec
-    (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+    (let ((ex (sys-exec (list "env" "-0") "")))
       (if (fx= (car ex) 0)
         (let* ((buf (cadr ex)) (n (len buf)))
           (cons (find-environ-value buf 0 n "HOME=" 5)
@@ -1066,7 +1066,7 @@
           (cons nil cache)
           (let ((pr (canon-walk rl 40 cache 5)))
             (cons (if (fx= (at pr 0) 0) (at pr 1) nil) (at pr 3)))))
-      (let* ((ex (sys-exec (list "/bin/pwd" "-P") ""))
+      (let* ((ex (sys-exec (list "pwd" "-P") ""))
              (out (chomp-nl (cadr ex))))
         (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47))
           (cons (norm-abs-loop out 1 (len out) nil) cache)
@@ -1275,7 +1275,7 @@
       (if (or (not (valid-str-p parent)) (not (valid-prefix-p pfx)))
         nil
         (let* ((script "IFS=' \t\n';set -f;unset -f '[' test mktemp chmod printf 2>/dev/null;PATH=/usr/bin:/bin;d=\"$1\";[ -n \"$d\" ]||d=\"${TMPDIR:-/tmp}\";d=$(mktemp -d -- \"$d/${2}.XXXXXX\")&&chmod -- 700 \"$d\"&&printf %s \"$d\"")
-               (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" parent pfx) ""))
+               (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" parent pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
@@ -1290,7 +1290,7 @@
       (if (or (not (valid-prefix-p pfx)) (not (valid-str-p d)))
         nil
         (let* ((script "IFS=' \t\n'; set -f; unset -f '[' test mktemp printf 2>/dev/null; PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || d=\"${TMPDIR:-/tmp}\"; f=$(mktemp -- \"$d/${2}.XXXXXX\") && printf '%s' \"$f\"")
-               (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" d pfx) ""))
+               (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" d pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
@@ -1342,7 +1342,7 @@
                         "case \"$1\" in ''|.|..|*/*|*\"$nl\"*)exit 1;;esac;"
                         "for d in /usr/bin /bin /usr/local/bin;do p=\"$d/$1\";"
                         "if [ -f \"$p\" ]&&[ -x \"$p\" ];then printf %s \"$p\";exit 0;fi;done;exit 1"))
-           (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+           (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                                "/bin/sh" "-c" script "_" name) ""))
            (out (chomp-nl (cadr ex))))
       (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
@@ -1350,7 +1350,7 @@
   ;; Shared tool-discovery probe across verified $HOME subdirs and optional validated absolute PATH entries.
   (def- probe-safe-tool ((name str) (dirs str) (use-path str)) -> (? str) (!fs-ro !exec)
     (let* ((script (cat (safe-chk-sh) ";hh \"$1\" \"$2\" \"$3\""))
-           (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+           (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                                "/bin/sh" "-c" script "_" name dirs use-path) ""))
            (out (chomp-nl (cadr ex))))
       (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
@@ -1398,16 +1398,16 @@
   ;; Report whether path is an absolute executable file passing the checks sys-which, which and find-lean apply to their hits, so an explicitly named tool (such as a `--lean FILE` flag) cannot be one other users could replace.
   (def safe-exe-p ((path (? str))) -> bool (!fs-ro !exec)
     (and (stringp path) (valid-nonempty-str-p path) (fx= (byte path 0) 47)
-         (fx= (car (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
+         (fx= (car (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
                                    (cat (safe-chk-sh) ";chk_hit \"$1\"") "_" path)
                              ""))
               0)))
 
-  ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved absolute true (time itself would search $PATH, where an empty entry selects ./true).
+  ;; Return "/usr/bin/time" if GNU time is present and supports `-q -f "%M"`, else nil; the probe runs a resolved absolute true (time itself would search $PATH, where an empty entry selects ./true). It names `time` without its directory, which is /usr/bin here once the file is there, so Windows starts nothing of the current drive.
   (def find-gnu-time () -> (? str) (!fs-ro !exec)
     (let ((true-bin (resolve-exe "true")))
       (if (and (not (null true-bin)) (file-p "/usr/bin/time") (exec-p "/usr/bin/time"))
-        (let ((ex (sys-exec (list "/usr/bin/time" "-q" "-f" "%M" "--" true-bin) "")))
+        (let ((ex (sys-exec (list "time" "-q" "-f" "%M" "--" true-bin) "")))
           (if (fx= (car ex) 0) "/usr/bin/time" nil))
         nil)))
 
@@ -1469,9 +1469,9 @@
             (find-env-override (cdr pairs) target nil (cons t v)))
           (find-env-override (cdr pairs) target seen-unset last-set)))))
 
-  ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
+  ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via `env -0`, returning #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
   (def- read-parent-sh-env () -> ParentShEnv !exec
-    (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+    (let ((ex (sys-exec (list "env" "-0") "")))
       (if (not (fx= (car ex) 0))
         (vec "k" "" nil)
         (let* ((buf (cadr ex)) (n (len buf))
@@ -1495,30 +1495,35 @@
           (filter-inherited-sh-opts env-pairs (cdr opts) acc)))))
 
   ;; Applies environment changes without a shell. GNU env treats any argv[0] containing '=' as an assignment, even after '--'; coreutils nice -n 0 runs the explicit path without changing its niceness or environment.
-  (def- env-command-argv ((unsets ArgvList) (sets ArgvList) (argv ArgvList)) -> ArgvList
+  ;; env-bin is "env" when sys-exec starts the result, because sys-exec looks only in system directories (System32 on Windows, where a path such as /usr/bin/env would name a file of the current drive).
+  ;; It must be "/usr/bin/env" when `timeout` or a shell starts the result, because those search $PATH, which can select a planted ./env.
+  (def- env-command-argv ((env-bin str) (unsets ArgvList) (sets ArgvList) (argv ArgvList)) -> ArgvList
     (if (and (null unsets) (null sets))
       argv
       (let* (((nice-head ArgvList) (list "/usr/bin/nice" "-n" "0" "--"))
              (command (if (fx>= (bytes-find-byte (argv-str (car argv)) 0 61) 0)
                         (append nice-head argv)
                         argv)))
-        (cons "/usr/bin/env" (append unsets (cons "--" (append sets command)))))))
+        (cons env-bin (append unsets (cons "--" (append sets command)))))))
 
   ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
+  ;; The lookup names `env` without its directory. POSIX hosts find it in /usr/bin, /bin or /usr/local/bin, never through $PATH. Windows looks only in System32, so it never starts what /usr/bin/env means on the current drive, and says so in an error that no other host gives.
+  ;; Then argv goes to sys-exec as given: a path with backslashes or a drive is not bare there, and bare names resolve only in System32.
   (def- resolve-bare-argv ((env-pairs (? EnvPairs)) (argv ArgvList)) -> ResolvedArgv !exec
     (let ((argv0 (argv-str (car argv))))
       (if (fx>= (bytes-find-byte argv0 0 47) 0)
         (vec t argv "")
         (let* ((p-ov (find-env-override env-pairs "PATH" nil nil))
                (ex (sys-exec
-                     (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                     (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
                            "/bin/sh" "-c" (resolve-bare-sh) "_" argv0 (at p-ov 0) (at p-ov 1))
                      ""))
                (out (chomp-nl (cadr ex))))
-          (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
-            (vec t (cons out (cdr argv)) "")
-            (vec nil nil (cat "sh: command not found in /usr/bin, /bin, /usr/local/bin or an absolute PATH entry: "
-                              argv0 "\n")))))))
+          (cond
+            ((and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47)) (vec t (cons out (cdr argv)) ""))
+            ((equal ex (list 127 "" "sys-exec: cannot execute 'env' (bare names resolve only in System32; use .\\x or an absolute path)\n")) (vec t argv ""))
+            (t (vec nil nil (cat "sh: command not found in /usr/bin, /bin, /usr/local/bin or an absolute PATH entry: "
+                                 argv0 "\n"))))))))
 
   ;; Execute argv with stdin string via sys-exec, returning #(norm-rc stdout stderr).
   (def exec-cmd ((argv ArgvList) (stdin (? str))) -> ExecResult !exec
@@ -1578,21 +1583,21 @@
   (def- env-args ((pairs (? EnvPairs))) -> EnvArgsBuilt
     (build-env-args pairs 0 (env-last-index pairs 0 (make-map)) nil nil))
 
-  ;; Builds a `/bin/sh -c` trampoline that strips SHELLOPTS/BASHOPTS, runs prefix-sh with $3=a3, then restores IFS and execs argv.
-  (def- sh-wrap-argv ((prefix-sh str) (a3 str) (argv ArgvList) (ifs-m str) (ifs-v str)) -> ArgvList
-    (let (((head ArgvList) (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
+  ;; Builds a `/bin/sh -c` trampoline that strips SHELLOPTS/BASHOPTS, runs prefix-sh with $3=a3, then restores IFS and execs argv; env-bin is as in env-command-argv.
+  (def- sh-wrap-argv ((env-bin str) (prefix-sh str) (a3 str) (argv ArgvList) (ifs-m str) (ifs-v str)) -> ArgvList
+    (let (((head ArgvList) (list env-bin "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
                                  (cat prefix-sh " && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; case \"$1\" in -*) _c=\"$1\"; shift; exec \"./$_c\" \"$@\";; *) exec \"$@\";; esac; }")
                                  "_" ifs-m ifs-v a3)))
       (append head argv)))
 
   ;; Builds the chdir-wrapped command with validated env-pairs and resolved argv, preserving inherited IFS and SHELLOPTS/BASHOPTS.
-  (def- build-in-dir-cmd ((dir str) (env-pairs (? EnvPairs)) (built EnvArgsBuilt) (rargv ArgvList)) -> ArgvList !exec
+  (def- build-in-dir-cmd ((env-bin str) (dir str) (env-pairs (? EnvPairs)) (built EnvArgsBuilt) (rargv ArgvList)) -> ArgvList !exec
     (let* ((pe (read-parent-sh-env))
            (ifs-ov (find-env-override env-pairs "IFS" nil nil))
            (ifs (if (equal (at ifs-ov 0) "i") (vec (at pe 0) (at pe 1)) ifs-ov))
            (inh-opts (filter-inherited-sh-opts env-pairs (at pe 2) nil))
-           (inner (env-command-argv (at built 1) (append inh-opts (at built 2)) rargv)))
-      (sh-wrap-argv "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac"
+           (inner (env-command-argv "/usr/bin/env" (at built 1) (append inh-opts (at built 2)) rargv)))
+      (sh-wrap-argv env-bin "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac"
                     dir inner (at ifs 0) (at ifs 1))))
 
   ;; Shared validated execution core for exec-env, exec-in-dir, exec-timeout, and run-one-spec (strictly !exec).
@@ -1601,10 +1606,12 @@
     (let ((res (resolve-bare-argv env-pairs argv)))
       (if (not (at res 0))
         (vec 127 "" (at res 2))
-        (let* ((cmd1 (if (null dir)
-                       (env-command-argv (at built 1) (at built 2) (at res 1))
-                       (build-in-dir-cmd dir env-pairs built (at res 1))))
-               (cmd2 (if (or (null sec-s) (null tbin))
+        (let* ((direct (or (null sec-s) (null tbin)))
+               (env-bin (if direct "env" "/usr/bin/env"))
+               (cmd1 (if (null dir)
+                       (env-command-argv env-bin (at built 1) (at built 2) (at res 1))
+                       (build-in-dir-cmd env-bin dir env-pairs built (at res 1))))
+               (cmd2 (if direct
                        cmd1
                        (cons tbin (cons "-k" (cons "2" (cons "--" (cons sec-s cmd1))))))))
           (exec-cmd cmd2 stdin)))))
@@ -1767,8 +1774,8 @@
            (if (not (at rres 0))
              (vec 127 "" (at rres 2))
              (let* ((pe (read-parent-sh-env))
-                    (inner (env-command-argv nil (at pe 2) (at rres 1))))
-               (exec-cmd (sh-wrap-argv "unset -f ulimit 2>/dev/null; ulimit -v \"$3\"" kb-s inner (at pe 0) (at pe 1))
+                    (inner (env-command-argv "/usr/bin/env" nil (at pe 2) (at rres 1))))
+               (exec-cmd (sh-wrap-argv "env" "unset -f ulimit 2>/dev/null; ulimit -v \"$3\"" kb-s inner (at pe 0) (at pe 1))
                          stdin))))))))
 
   ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.

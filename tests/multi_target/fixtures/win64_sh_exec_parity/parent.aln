@@ -1,0 +1,372 @@
+;;; tests/multi_target/fixtures/win64_sh_exec_parity/parent.aln -- start children through sys-exec and lib/sh
+;;; win64_sh_exec_parity_test.aln runs this on Linux and Windows and compares the transcripts byte for byte. Every answer that
+;;; is known independently is checked here first. Paths differ between the hosts, so messages show <name> for them.
+;;; A relative path becomes absolute through sh/abs-path here, which gives the native spelling of the host.
+;;; Usage: parent <mode> <child> [arguments], in a directory with the subdirectory "a dir", an empty "meet", and notes.txt.
+;;;   parity <child> <raw child> <environment child> <own path>   the transcript that must be the same everywhere
+;;;   relay <program> [arguments]                                 start one more program and pass on what it did
+;;;   env-dir-limit <child>                                       calls that need the POSIX tools env, sh, timeout and others
+;;;   names <child>                                               every spelling of a program on Windows, and the current drive
+;;;   refused <child>                                             every call, on a host that cannot start a process at all
+
+(import exec_flood :as fl)
+(import sh :as sh)
+(import str :as s)
+
+;; Stop with the name of the check that failed.
+(def- must ((label str) (ok bool) (detail str)) -> nil
+  (if ok nil (error (cat "parent: " label ": " (if (fx> (len detail) 600) (cat (sub detail 0 600) "...") detail)))))
+
+;; What a child did, as text.
+(def- seen (r) -> str (format-sexp (list (at r 0) (at r 1) (at r 2))))
+
+;; Print what a child did, with a name in place of its path.
+(def- show ((label str) (path str) (name str) r) -> nil !io
+  (print (cat label " = " (s/replace-all (seen r) (escaped path) (cat "<" name ">")))))
+
+;; A path as format-sexp writes it.
+(def- escaped ((path str)) -> str (let ((x (format-sexp path))) (sub x 1 (fx- (len x) 1))))
+
+;;; Arguments ------------------------------------------------------------------------------------------------
+
+;; What the child prints for a list of arguments.
+(def- dump-of ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc))
+    (dump-of (cdr xs) (cons (cat (str (len (car xs))) ":" (s/bytes-to-hex (car xs)) "\n") acc))))
+
+;; Hand over a list of arguments and require the same list back.
+(def- round-trip ((child str) (label str) (xs (list str))) -> nil (!io !exec)
+  (let ((r (sh/exec-cmd (cons child (cons "args" xs)) "")) (want (dump-of xs nil)))
+    (must (cat "arguments, " label) (and (fx= (at r 0) 0) (equal (at r 1) want) (equal (at r 2) "")) (seen r))
+    (print (cat "arguments, " label " = " (str (length xs)) " in " (str (len want)) " bytes " (sub (s/bytes-to-hex (sha256 (at r 1))) 0 16)))))
+
+;; Every string of n pieces out of those that Windows quoting treats specially, before those in acc.
+(def- words ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (words (fx- n 1) (longer (list "a" "\"" "\\" " " "\t") acc nil))))
+(def- longer ((pieces (list str)) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null pieces) acc (longer (cdr pieces) xs (prefixed (car pieces) xs acc))))
+(def- prefixed ((p str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (prefixed p (cdr xs) (cons (cat p (car xs)) acc))))
+
+;; Numbered arguments, some of them empty or with a space.
+(def- numbered ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (numbered (fx- i 1) (cons (cond ((fx= (fxmod i 7) 0) "") ((fx= (fxmod i 5) 0) (cat "n " (str i))) (t (str i))) acc))))
+
+(def- check-arguments ((child str)) -> nil (!io !exec)
+  (round-trip child "none" nil)
+  (round-trip child "empty ones" (list "" "x" "" ""))
+  (round-trip child "spaces and tabs" (list "a b" " a" "a " "  " "\t" "a\tb" "\ta b\t"))
+  (round-trip child "quotes" (list "\"" "\"\"" "a\"b" "\"a b\"" "say \"hi\" now" "'a b'" "'"))
+  (round-trip child "backslashes" (list "\\" "\\\\" "a\\" "a b\\" "a b\\\\" "C:\\dir\\" "C:\\my dir\\" "a\\\\b" "\\\\srv\\share\\"))
+  (round-trip child "backslashes and quotes" (list "a\\\"b" "a\\\\\"b" "\\\"" "\\\\\"" "a b\\\"" "\"\\" "\" \\\\" "a\\\"b c\\\\"))
+  (round-trip child "UTF-8" 
+    ;; Accents, a combining accent, Chinese, Russian with a space, an emoji (two UTF-16 units), Japanese and a final backslash.
+    (list (cat "h" (fl/utf8 "c3a9") "llo") (cat "na" (fl/utf8 "c3af") "ve caf" (fl/utf8 "c3a9")) (cat "e" (fl/utf8 "cc81")) (fl/utf8 "e4b896e7958c")
+          (fl/utf8 "d0bfd180d0b8d0b2d0b5d18220d0bcd0b8d180") (fl/utf8 "f09f8e89") (cat (fl/utf8 "f09f8e89") " party " (fl/utf8 "f09f8e89"))
+          (cat (fl/utf8 "e697a5e69cac") " " (fl/utf8 "e8aa9e") "\\") (cat "\"" (fl/utf8 "c3bc") "\"")))
+  (round-trip child "shell and Windows metacharacters"
+    (list "%PATH%" "$HOME" "*.txt" "?" "^" "a^b" "&" "|" "<in" ">out" "(x)" "!x!" ";" "," "=" "@x" "`id`" "$(id)" "~" "#" "/?" "-" "--"))
+  (round-trip child "paths with spaces" (list "C:\\Program Files (x86)\\A B\\c.exe" "/usr/local/my dir/x" "T:/a b/c d.txt" "--out=C:\\a b\\"))
+  (round-trip child "line ends and controls" (list "a\nb" "a\r\nb" "\n" "a\rb" (bytes-byte 11) (bytes-byte 12) (bytes-byte 1) (bytes-byte 127)))
+  (round-trip child "two hundred" (numbered 199 nil))
+  (round-trip child "one of 20,000 bytes" (list (cat (s/repeat (cat "long \"" (fl/utf8 "c3a9") "\"\\ ") 1666) "end\\")))
+  (round-trip child "all words of up to 3 pieces" (append (words 1 (list "")) (append (words 2 (list "")) (words 3 (list "")))))
+  (round-trip child "all words of 4 pieces" (words 4 (list ""))))
+
+;;; Streams --------------------------------------------------------------------------------------------------
+
+;; What report-input in the child prints for n lines.
+(def- input-report ((n i64) (bytes i64)) -> str (cat "input " (str n) " lines " (str bytes) " bytes\n"))
+
+;; What raw-report in the child prints for its whole input.
+(def- raw-report ((in str)) -> str (cat "input " (str (len in)) " bytes " (s/bytes-to-hex (sha256 in)) "\n"))
+
+;; 48 blocks are at least 192 KiB on each stream, and the input is as long. The child reads none of it before all is written.
+(def- check-flood ((child str) (mode str) (label str) (lines-p bool)) -> nil (!io !exec)
+  (let* ((n 48) (lines 1900) (out (fl/blocks "out" 0 n nil)) (err (fl/blocks "err" 0 n nil)) (in (fl/input 0 lines nil))
+         (r (sh/exec-cmd (list child mode (str n) (if lines-p "lines" "raw")) in)))
+    (must "the streams are longer than two pipes" (and (fx> (len out) 196608) (fx> (len err) 196608) (fx> (len in) 196608)) "")
+    (must label (and (fx= (at r 0) 0) (equal (at r 1) (cat out (if lines-p (input-report lines (fx- (len in) lines)) (raw-report in)))) (equal (at r 2) err))
+      (cat (str (at r 0)) " " (str (len (at r 1))) " " (str (len (at r 2)))))
+    (print (cat label " = " (str (len in)) " in, " (str (len (at r 1))) " out, " (str (len (at r 2))) " err"))))
+
+;; The input comes back on both streams while it is still being written.
+(def- check-echo ((child str) (mode str) (label str) (in str)) -> nil (!io !exec)
+  (let ((r (sh/exec-cmd (list child mode) in)))
+    (must label (and (fx= (at r 0) 0) (equal (at r 1) in) (equal (at r 2) in))
+      (cat (str (at r 0)) " " (str (len (at r 1))) " " (str (len (at r 2))) " " (if (fx< (len (at r 2)) 200) (at r 2) "")))
+    (print (cat label " = " (str (len in)) " bytes " (sub (s/bytes-to-hex (sha256 (at r 1))) 0 16)))))
+
+;; Every byte value, 1,025 times, which is no multiple of any buffer.
+(def- all-bytes ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (s/repeat (bytes-concat acc) 1025) (all-bytes (fx- i 1) (cons (bytes-byte i) acc))))
+
+;; Wait for a file until the given time; returns whether it came.
+(def- appears? ((path str) (end int)) -> bool (!io !fs-ro !actors)
+  (cond ((sh/file-p path) t) ((> (sys-time-ns) end) nil) (t (recv-timeout 20) (appears? path end))))
+
+;; The amount matters: while nobody reads, the same child is stuck, so an exec that did not read while it waits would hang.
+(def- check-stuck ((child str)) -> nil (!io !fs !fs-ro !exec !actors)
+  (let ((h (proc-spawn (list child "flood-out" "48" "flood-done" "flood-started"))))
+    (must "the child without a reader starts" (appears? "flood-started" (+ (sys-time-ns) 60000000000)) "")
+    (recv-timeout 700)
+    (must "a child with 192 KiB and no reader waits" (not (sh/file-p "flood-done")) "")
+    (let ((rc (proc-wait h)))
+      (must "the child ends once it is read" (and (fx= rc 0) (sh/file-p "flood-done")) (str rc))
+      (sys-unlink "flood-done")
+      (sys-unlink "flood-started")
+      (print "an unread child waits, and proc-wait frees it"))))
+
+(def- check-streams ((child str) (raw str)) -> nil (!io !fs !fs-ro !exec !actors)
+  (check-flood child "flood" "both streams at once" t)
+  (check-flood raw "flood" "both streams at once, raw input" nil)
+  (check-flood raw "flood-err-first" "all errors before the output, raw input" nil)
+  (check-echo child "echo" "lines through the child" (fl/input 0 400 nil))
+  (check-echo raw "raw" "every byte value through the child" (all-bytes 255 nil))
+  (check-echo raw "raw" "one byte" "x")
+  (check-echo raw "raw" "nothing" "")
+  (check-stuck child)
+  (show "a child that ignores 256 KiB of input" child "child" (sh/exec-cmd (list child "deaf") (s/repeat "0123456789abcdef" 16384)))
+  (show "no input" child "child" (sh/exec-cmd (list child "flood" "0" "lines") nil)))
+
+;;; Status and errors ----------------------------------------------------------------------------------------
+
+;; Exit codes through each function that starts a program directly.
+(def- check-exits ((child str) (codes (list i64))) -> nil (!io !fs !fs-ro !exec !try)
+  (if (null codes) nil
+    (let* ((n (str (car codes))) (argv (list child "both" n)) (raw (sys-exec argv "")) (cmd (sh/exec-cmd argv ""))
+           (timed (sh/exec-timed argv "")) (rss (sh/exec-timed-rss nil nil argv "")) (env (sh/exec-env nil argv ""))
+           (want (format-sexp (list (car codes) (cat "out " n "\n") (cat "err " n "\n")))))
+      (must (cat "exit " n) (and (equal (format-sexp raw) want) (equal (seen cmd) want) (equal (seen env) want)) (cat (seen cmd) (seen env)))
+      (must (cat "exec-timed, exit " n) (and (equal (seen timed) want) (fx>= (at timed 3) 0)) (seen timed))
+      (must (cat "exec-timed-rss, exit " n) (and (equal (seen rss) want) (fx>= (at rss 3) 0) (null (at rss 4))) (seen rss))
+      (print (cat "exit " n " = " want))
+      (check-exits child (cdr codes)))))
+
+;; Programs that cannot run. dir is the working directory with its separator.
+(def- check-missing ((dir str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((gone (cat dir "no such program")) (deep (cat dir "no such dir/program")) (sub-dir (cat dir "a dir")) (text (cat dir "notes.txt")))
+    (show "a missing program" gone "gone" (sh/exec-cmd (list gone "x") ""))
+    (show "a missing program with input" gone "gone" (sh/exec-cmd (list gone) (s/repeat "x" 200000)))
+    (show "a missing directory" deep "deep" (sh/exec-cmd (list deep) ""))
+    (show "a missing program, relative" "./gone" "gone" (sh/exec-cmd (list "./gone") ""))
+    (show "a directory" sub-dir "dir" (sh/exec-cmd (list sub-dir) ""))
+    (show "a text file" text "text" (sh/exec-cmd (list text) ""))
+    (show "exec-timed, a missing program" gone "gone" (sh/exec-timed (list gone) ""))
+    (show "exec-timed-rss, a directory" sub-dir "dir" (sh/exec-timed-rss nil nil (list sub-dir) ""))
+    ;; Each host names its own search path for a bare name, so only the start of that message is common.
+    (let ((r (sh/exec-cmd (list "no-such-bare-name") "")))
+      (print (cat "a missing bare name = " (str (at r 0)) " " (format-sexp (at r 1)) " "
+                  (car (s/split-char (at r 2) 40)))))
+    (show "no arguments" "" "" (sh/exec-cmd nil ""))
+    (show "an empty name" "" "" (sh/exec-cmd (list "") ""))
+    (show "a NUL in an argument" "" "" (sh/exec-cmd (list "./x" (cat "a" (bytes-byte 0) "b")) ""))))
+
+;;; Directory and environment --------------------------------------------------------------------------------
+
+;; What a child must print for the variables that the suite sets: names, lengths and bytes in hex, written out here by hand.
+(def- env-want () -> str
+  (cat "EXEC_PLAIN=5:706c61696e\nEXEC_UTF8=18:68c3a96c6c6f20e4b896e7958c20f09f8e89\nEXEC_SPACES=7:20206120206220\nEXEC_QUOTES=6:61226220635c\nEXEC_MISSING is not set\n"))
+
+;; Require these variables from a child and show them.
+(def- show-env ((label str) (r any)) -> nil !io
+  (must label (equal (seen r) (format-sexp (list 0 (env-want) ""))) (seen r))
+  (show label "" "" r))
+
+(def- check-inherited ((child str) (env-child str) (own str)) -> nil (!io !fs-ro !exec)
+  (let ((cwd (or (sh/cwd) "")) (r (sh/exec-cmd (list child "cwd") "")) (deep (sh/exec-cmd (list own "relay" own "relay" child "cwd") ""))
+        (names (list "EXEC_PLAIN" "EXEC_UTF8" "EXEC_SPACES" "EXEC_QUOTES" "EXEC_MISSING")))
+    (must "the child runs in the directory of its parent" (and (fx> (len cwd) 0) (equal (at r 1) (cat cwd "\n"))) (seen r))
+    (must "so does a child two programs further down" (equal (at deep 1) (at r 1)) (seen deep))
+    (print (cat "directory = " (sh/basename (s/replace-all cwd "\\" "/"))))
+    (show-env "environment" (sh/exec-cmd (cons env-child names) ""))
+    (show-env "environment two programs further down" (sh/exec-cmd (append (list own "relay" own "relay" env-child) names) ""))
+    (show "status and streams through two programs" child "child" (sh/exec-cmd (list own "relay" own "relay" child "both" "42") ""))))
+
+;; Start one program with the rest of the command line, and pass on its output, errors and status.
+(def- relay ((argv (list str))) -> i64 (!io !fs !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (sys-fd-write-bytes 1 (at r 1) 0 (len (at r 1)))
+    (sys-fd-write-bytes 2 (at r 2) 0 (len (at r 2)))
+    (at r 0)))
+
+;;; Many children at once -------------------------------------------------------------------------------------
+
+;; One actor: start a child with an input of its own and send back what it did.
+(def- job-actor ((parent pid) (child str) (i i64)) (!exec !actors)
+  (send parent (vec 'job i (sh/exec-cmd (list child "job" (str i)) (fl/input 0 (fx* i 8) nil)))))
+
+;; One actor whose child ends only when all n children run at the same time.
+(def- meet-actor ((parent pid) (child str) (i i64) (n i64)) (!exec !actors)
+  (send parent (vec 'job i (sh/exec-cmd (list child "meet" "meet" (str i) (str n)) ""))))
+
+(def- start-jobs ((me pid) (child str) (i i64) (n i64)) -> nil (!exec !actors)
+  (if (fx>= i n) nil (progn (spawn job-actor (list me child i)) (start-jobs me child (fx+ i 1) n))))
+(def- start-meeting ((me pid) (child str) (i i64) (n i64)) -> nil (!exec !actors)
+  (if (fx>= i n) nil (progn (spawn meet-actor (list me child i n)) (start-meeting me child (fx+ i 1) n))))
+
+;; Collect n results by number.
+(def- collect ((left i64) (acc (map i64 any))) -> (map i64 any) !actors
+  (if (fx<= left 0) acc
+    (let ((m (recv-timeout 90000)))
+      (if (pairp m) (collect (fx- left 1) (put acc (at (cdr m) 1) (at (cdr m) 2)))
+        (error (cat "parent: " (str left) " actors never answered"))))))
+
+;; Each child must have had its own arguments, input and status.
+(def- check-jobs ((rs (map i64 any)) (i i64) (n i64)) -> nil
+  (if (fx>= i n) nil
+    (let ((r (get rs i)) (lines (fx* i 8)))
+      (must (cat "actor " (str i))
+        (and (fx= (at r 0) i) (equal (at r 2) "")
+             (equal (at r 1) (cat "job " (str i) "\n" (input-report lines (fx- (len (fl/input 0 lines nil)) lines)))))
+        (seen r))
+      (check-jobs rs (fx+ i 1) n))))
+(def- check-meeting ((rs (map i64 any)) (i i64) (n i64)) -> nil
+  (if (fx>= i n) nil
+    (progn (must (cat "meeting " (str i)) (equal (seen (get rs i)) "(0 \"\" \"\")") (seen (get rs i))) (check-meeting rs (fx+ i 1) n))))
+
+;; Specifications for sh/run-parallel: mostly children, and some that cannot start.
+(def- specs ((child str) (dir str) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc
+    (specs child dir (fx- i 1)
+      (cons (vec i (cond ((fx= (fxmod i 10) 3) (list (cat dir "gone") "x")) ((fx= (fxmod i 10) 7) (list (cat dir "a dir")))
+                         (t (list child "both" (str i))))
+              nil nil nil)
+            acc))))
+
+;; What job i of `specs` must give: status i and its number on both streams, or the message that its program cannot run.
+(def- pool-want ((dir str) (i i64)) -> str
+  (let ((gone (lambda ((name str)) -> str (format-sexp (list 127 "" (cat "sys-exec: cannot execute '" dir name "'\n"))))))
+    (cond ((fx= (fxmod i 10) 3) (gone "gone")) ((fx= (fxmod i 10) 7) (gone "a dir"))
+          (t (format-sexp (list i (cat "out " (str i) "\n") (cat "err " (str i) "\n")))))))
+
+;; Check each result of the pool and print it, in order.
+(def- show-pool ((child str) (dir str) (rs (list any)) (i i64)) -> nil !io
+  (if (null rs) nil
+    (let ((r (car rs)))
+      (must "the results are in order" (fx= (at r 0) i) (str (at r 0)))
+      (must (cat "pool " (str i)) (equal (seen (cdr-vec r)) (pool-want dir i)) (seen (cdr-vec r)))
+      (show (cat "pool " (str i)) dir "dir" (vec (at r 1) (at r 2) (at r 3)))
+      (show-pool child dir (cdr rs) (fx+ i 1)))))
+
+(def- check-many ((child str) (dir str)) -> nil (!io !fs-ro !exec !actors !try)
+  (let ((me (self)) (jobs 24) (meeting 8))
+    (start-jobs me child 0 jobs)
+    (check-jobs (collect jobs (make-map)) 0 jobs)
+    (print (cat (str jobs) " actors = each has the status, output and input count of its own child"))
+    (start-meeting me child 0 meeting)
+    (check-meeting (collect meeting (make-map)) 0 meeting)
+    (print (cat (str meeting) " actors = all children ran at the same time"))
+    (show-pool child dir (sh/run-parallel 6 (specs child dir 29 nil)) 0)))
+
+;;; Where Windows differs -------------------------------------------------------------------------------------
+
+;; Print one answer, whether the child ran without what was asked for, and which planted programs ran since the last answer.
+(def- noted ((label str) (answer str)) -> nil (!io !fs !fs-ro !try)
+  (let ((ran (sh/read-file-or "planted.log" "")))
+    (print (cat label " = " answer (if (sh/file-p "touched") " STARTED" "") (if (equal ran "") "" (cat " PLANTED:" ran))))
+    (if (equal ran "") nil (sys-unlink "planted.log"))))
+(def- limited ((label str) r) -> nil (!io !fs !fs-ro !try) (noted label (seen r)))
+
+;; One job of the pool.
+(def- pooled ((label str) (argv (list str)) (env (list any)) (dir (? str)) (secs (? i64))) -> nil (!io !fs !fs-ro !exec !actors !try)
+  (limited label (cdr-vec (car (sh/run-parallel 1 (list (vec 0 argv env dir secs)))))))
+
+;; These need env, /bin/sh or timeout. Without them the call must fail with a message and must not start the child with the
+;; wrong environment, in the wrong directory or without a limit. Nor may it start a file of the current drive in their place.
+(def- env-dir-limit ((child str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((argv (list child "touch" "touched")) (env (list (cons "EXEC_NEW" "1"))))
+    (limited "exec-env" (sh/exec-env env argv ""))
+    (limited "exec-in-dir" (sh/exec-in-dir "a dir" nil argv ""))
+    (limited "exec-in-dir, environment" (sh/exec-in-dir "a dir" env argv ""))
+    (limited "exec-timeout" (sh/exec-timeout 5 nil argv ""))
+    (limited "exec-ulimit-v" (sh/exec-ulimit-v 4000000 argv ""))
+    (limited "exec-env, a bare name" (sh/exec-env env (list "cmd.exe" "/c" "exit 3") ""))
+    (pooled "run-parallel, environment" argv env nil nil)
+    (pooled "run-parallel, directory" argv nil "a dir" nil)
+    (pooled "run-parallel, limit" argv nil nil 5)
+    ;; A CPU pin and GNU time are only wishes: without the tools the program runs, unpinned and unmeasured.
+    (limited "exec-timed-rss, pin" (sh/exec-timed-rss nil 0 (list child "both" "4") ""))
+    (let ((both (sh/exec-timed-rss "/usr/bin/time" 0 (list child "both" "5") "")))
+      (noted "exec-timed-rss, pin and memory" (cat (seen both) (if (null (at both 4)) " not measured" " measured"))))
+    ;; Questions about the environment and about tools have no answer without them.
+    (noted "getenv" (format-sexp (sh/getenv "EXEC_PLAIN")))
+    (noted "getenv-many" (str (map-len (sh/getenv-many (list "EXEC_PLAIN" "EXEC_UTF8")))))
+    (noted "mktemp-dir" (format-sexp (sh/mktemp-dir "exec")))
+    (noted "mktemp-file" (format-sexp (sh/mktemp-file "a dir" "exec")))
+    (noted "sys-which" (format-sexp (sh/sys-which "sh")))
+    (noted "which" (format-sexp (sh/which "sh")))
+    (noted "find-timeout" (format-sexp (sh/find-timeout)))
+    (noted "find-lean" (format-sexp (sh/find-lean)))
+    (noted "find-gnu-time" (format-sexp (sh/find-gnu-time)))
+    (noted "safe-exe-p" (format-sexp (sh/safe-exe-p "/usr/bin/env")))
+    (noted "rm-rf-allowed-p" (format-sexp (sh/rm-rf-allowed-p "a dir")))
+    (print "complete")
+    0))
+(def- cdr-vec ((r any)) -> any (vec (at r 1) (at r 2) (at r 3)))
+
+;; Start one program in the pool and with exec-timed-rss. Both look up bare names first, and both must do what sys-exec does with
+;; the name as given.
+(def- same-start ((label str) (argv (list str))) -> nil (!io !fs !fs-ro !exec !actors !try)
+  (let ((want (seen (sh/exec-cmd argv ""))) (pool (seen (cdr-vec (car (sh/run-parallel 1 (list (vec 0 argv nil nil nil))))))) (rss (seen (sh/exec-timed-rss nil nil argv ""))))
+    (must label (and (equal pool want) (equal rss want)) (cat want pool rss))
+    (print (cat label " = " want))))
+
+;; Spellings of a program that have no slash. A drive without a separator after it means the current directory of that drive.
+(def- names ((child str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((drive (sub (or (sh/cwd) "none") 0 2)))
+    (must "the path is native" (and (equal (sub child 0 2) drive) (fx< (string-find child "/" 0) 0)) child)
+    (print (cat "drive " drive))
+    (same-start "a path with a drive" (list child "both" "5"))
+    (same-start "a path from the root of the drive" (list (sub child 2 (len child)) "both" "6"))
+    (same-start "a relative path" (list "a dir\\..\\notes.txt"))
+    (same-start "a drive and a name" (list "C:notes.txt"))
+    (same-start "a program of the system" (list "cmd.exe" "/c" "exit 3"))
+    (same-start "a missing bare name" (list "no-such-bare-name"))
+    (print "complete")
+    0))
+
+;; Call f and print the error it raises, or what it returned instead.
+(def- raised ((label str) (f (fn () any (!io !fs !fs-ro !exec !actors !try)))) -> nil (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (xa-try f)))
+    (print (cat label " " (if (eq (at r 0) 'ok) "returned" "raised") " " (format-sexp (at r 1)) (if (sh/file-p "touched") " STARTED" "")))))
+
+(def- refused ((child str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((argv (list child "touch" "touched")))
+    (raised "sys-exec" (lambda () (sys-exec argv "")))
+    (raised "sys-exec, missing program" (lambda () (sys-exec (list "./gone") "")))
+    (raised "proc-spawn" (lambda () (proc-spawn argv)))
+    (raised "exec-cmd" (lambda () (sh/exec-cmd argv "")))
+    (raised "exec-timed" (lambda () (sh/exec-timed argv "")))
+    (raised "exec-timed-rss" (lambda () (sh/exec-timed-rss nil nil argv "")))
+    (raised "exec-env" (lambda () (sh/exec-env (list (cons "EXEC_NEW" "1")) argv "")))
+    (raised "exec-in-dir" (lambda () (sh/exec-in-dir "a dir" nil argv "")))
+    (raised "exec-timeout" (lambda () (sh/exec-timeout 5 nil argv "")))
+    (raised "run-parallel" (lambda () (sh/run-parallel 2 (list (vec 'one argv nil nil nil)))))
+    (print "complete")
+    0))
+
+;; Absolute path, or the error that there is none.
+(def- absolute ((path str)) -> str !fs-ro (or (sh/abs-path path) (error (cat "parent: no absolute path for " path))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (cdr (sys-argv))) (mode (car av)) (child (absolute (cadr av))))
+    (cond
+      ((equal mode "relay") (relay (cdr av)))
+      ((equal mode "env-dir-limit") (env-dir-limit child))
+      ((equal mode "names") (names child))
+      ((equal mode "refused") (refused child))
+      ((equal mode "parity")
+       (let* ((raw (absolute (nth 2 av))) (env-child (absolute (nth 3 av))) (own (absolute (nth 4 av))) (x (absolute "x")) (dir (sub x 0 (fx- (len x) 1))))
+         (check-arguments child)
+         (check-streams child raw)
+         (check-exits child (list 0 1 42 127 255))
+         (show "a relative path" child "child" (sh/exec-cmd (list (cadr av) "both" "7") ""))
+         (show "a relative path in the pool" child "child" (cdr-vec (car (sh/run-parallel 1 (list (vec 0 (list (cadr av) "both" "8") nil nil nil))))))
+         (check-missing dir)
+         (check-inherited child env-child own)
+         (check-many child dir)
+         (print "complete")
+         0))
+      (t (print-err (cat "parent: unknown mode " (format-sexp mode))) 99))))

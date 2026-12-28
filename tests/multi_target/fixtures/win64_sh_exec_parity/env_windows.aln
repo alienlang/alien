@@ -1,0 +1,29 @@
+;;; tests/multi_target/fixtures/win64_sh_exec_parity/env_windows.aln -- print variables, the Windows half
+;;; lib/sh cannot read the environment on Windows yet, so this asks Windows itself. Only stock has extern-c there.
+;;; env_linux.aln prints the same report for the same environment.
+
+(import str :as s)
+
+(extern-c c-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c c-wc "WideCharToMultiByte" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (f c-ptr) (u c-ptr)) -> i32)
+(extern-c c-getenv "GetEnvironmentVariableW" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c c-err "GetLastError" () -> u32)
+(extern-c c-seterr "SetLastError" ((n u32)) -> void)
+
+;; Value of a variable, or nil. An empty value has length 0 too, and only the error 203 tells them apart.
+(def- value ((name str) (w i64) (b i64) (u i64)) -> (? str) (!io !ffi)
+  (c-mb 65001 8 name -1 w 2048)
+  (c-seterr 0)
+  (let* ((n (c-getenv w b 32768)) (e (c-err)) (m (if (fx> n 0) (c-wc 65001 128 b n u 65536 0 0) 0)))
+    (cond ((fx> m 0) (ffi-read-str u m)) ((fx= e 203) nil) (t ""))))
+
+;; Name, length and hex of each variable, or that there is none.
+(def- show ((names (list str)) (w i64) (b i64) (u i64)) -> i64 (!io !ffi)
+  (if (null names) 0
+    (let ((v (value (car names) w b u)))
+      (print (cat (car names) (if (null v) " is not set" (cat "=" (str (len v)) ":" (s/bytes-to-hex v)))))
+      (show (cdr names) w b u))))
+
+;; Entry point: the arguments are names.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (show (cdr (sys-argv)) (ffi-alloc-buf 4096) (ffi-alloc-buf 65536) (ffi-alloc-buf 65536)))

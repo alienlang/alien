@@ -1,0 +1,348 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_sh_exec_parity_test.aln -- sys-exec and lib/sh start processes the same way on both hosts
+;;; fixtures/win64_sh_exec_parity/parent.aln starts children and prints what they saw: about a thousand arguments that Windows
+;;; quoting treats specially, three streams of more than 190 KiB at once, exit codes, programs that cannot run, the inherited
+;;; directory and environment, and many children at the same time. Its transcript on Linux is compared byte for byte with the
+;;; one on Windows, at -O1 and -O2, for stock and ACR children. The parent checks each answer that is known independently.
+;;;
+;;; On Windows only ACR can start a process (docs/windows.md). So ACR is the parent there, stock and ACR are the children, and
+;;; a stock parent must refuse every call with an error and start nothing. The calls of lib/sh that need env, /bin/sh or
+;;; timeout must fail with a message under ACR. A test pins both, and it has to change when Windows gains one of them.
+;;;
+;;; Wine shows the Linux files as drive Z:, where /usr/bin/env and /bin/sh exist but are no Windows programs. Most Windows
+;;; runs are on drive T:, which holds only the Windows programs, as a real Windows drive would. Some are on Z:, where a lookup
+;;; that names /usr/bin/env fails in another way. At last T: gets programs named \usr\bin\env.exe, \bin\pwd.exe and so on, which
+;;; anybody could put on a real drive. No call may start one. The calls that need a tool answer the same on all three.
+;;; The control builds lib/sh without the fix. It must fail on both drives, and it must start the planted programs.
+;;;
+;;; Other suites cover the parts below this one. win64_console_argv_test.aln passes raw command lines to one child, and
+;;; tests/acr/win64 covers proc-spawn, cancellation, name lookup and inherited handles.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+;;;          tests/multi_target/win64_parity/win64_sh_exec_parity_test.aln [--no-skip]
+;;; tests/multi_target/win64_parity_harness.aln finds the tools, builds and links the programs, limits every command, cleans up also
+;;; after a signal, and decides whether a missing tool is a skip or a failure. Its header lists the variables. ALIEN_MT_JOBS
+;;; says how many suites run at once, and this one runs fewer compilers and parents beside others. A given WINEPREFIX gets no
+;;; drive T:, so the runs on that drive count as a skip.
+
+(import mt_test_helpers :only (tally3-check tally3-skip-reason))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One run of a parent: label, program, its arguments, a number for its files, and the drive "T" or "Z", or "" for Linux.
+(struct Start (label str) (program str) (args (list str)) (id i64) (drive str))
+
+;; Results by the number of the run.
+(type Results (map i64 h/Run))
+
+;; The smaller of two numbers.
+(def- at-most ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Add one check and show the detail when it fails.
+(def- check ((st (list i64)) (label str) (ok bool) (detail str)) -> (list i64) !io
+  (if ok nil (print (cat "    " (s/replace-all (s/trim (sub detail 0 (at-most (len detail) 2000))) "\n" "\n    "))))
+  (tally3-check st label ok))
+
+;; ---- Builds ----
+
+;; Fixture directory.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_sh_exec_parity")
+
+;; Text outside ASCII, given as the hex of its UTF-8 bytes.
+(def- utf8 ((hex str)) -> str (or (s/hex-to-bytes hex) (error (cat "bad hex " hex))))
+
+;; Names of the program directory and of the directory in which a parent starts. Both have a space and a letter outside ASCII
+;; (e with an acute accent, u with a diaeresis), so every start passes both.
+(def- kids-name () -> str (cat "kids " (utf8 "c3a9")))
+(def- start-name () -> str (cat "start " (utf8 "c3bc")))
+
+;; Directory with everything for one host. The one for Windows is drive T:.
+(def- root ((env h/Env) (win bool)) -> str (cat (h/env-dir env) (if win "/win" "/lin")))
+
+;; Relative path of a program from the directory in which a parent starts.
+(def- from-start ((name str)) -> str (cat "../../" (kids-name) "/" name))
+
+;; parent and child with one runtime and level.
+(def- pair-of ((tag str) (flags (list str)) (opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (list "parent" "child") opt win) (h/make-more tag flags nil nil 0)))
+
+;; Every program for one host.
+(def- programs ((win bool)) -> (list h/Build)
+  (append (pair-of "-acr" (list "--acr") "-O2" win) (pair-of "-acr" (list "--acr") "-O1" win) (pair-of "-stock" nil "-O2" win) (pair-of "-stock" nil "-O1" win)
+          (h/builds (if win (list "env_windows" "planted") (list "env_linux")) "-O2" win)))
+
+;; The parent with the lib/sh of before the fix, for the control, and the one with today's lib/sh on a host without /proc.
+(def- changed-parent ((tag str)) -> (list h/Build) (h/with-more (h/builds (list "parent") "-O2" t) (h/make-more tag (list "--acr") nil nil 0)))
+
+;; Name under which a program runs, such as child-acr2, or env for both programs that print variables.
+(def- run-name ((b h/Build)) -> str (if (s/starts-with (h/build-name b) "env") "env" (cat (h/title b) (sub (h/build-opt b) 2 3))))
+
+;; Put each program under its name into the program directory of its host. Returns the first that is missing, or "".
+(def- place ((env h/Env) (bs (list h/Build))) -> str (!fs !fs-ro !exec)
+  (if (null bs) ""
+    (let* ((b (car bs)) (dir (cat (root env (h/build-win b)) "/" (kids-name))))
+      (if (and (sh/mkdir-p dir) (sh/hardlink (h/file-of env b ".exe") (cat dir "/" (run-name b) (if (h/build-win b) ".exe" "")))) (place env (cdr bs)) (h/label b)))))
+
+;; What the fix changed in lib/sh, as the text now and the text before. The control puts the old text back everywhere.
+(def- changes () -> (list (pair str str))
+  (list (cons "(list \"env\" " "(list \"/usr/bin/env\" ") (cons "(sh-wrap-argv \"env\" " "(sh-wrap-argv \"/usr/bin/env\" ")
+        (cons "(if direct \"env\" \"/usr/bin/env\")" "\"/usr/bin/env\"") (cons "(list \"printenv\" name)" "(list \"/usr/bin/printenv\" name)")
+        (cons "(list \"pwd\" \"-P\")" "(list \"/bin/pwd\" \"-P\")") (cons "(list \"time\" \"-q\"" "(list \"/usr/bin/time\" \"-q\"")
+        (cons "((equal ex (list 127 \"\" \"sys-exec: cannot execute 'env' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")) (vec t argv \"\"))" "")
+        (no-proc) (own-name)))
+
+;; A path such as /proc/self/cwd with slashes means the file of Linux to Wine, on every drive. Windows has none, and then lib/sh asks pwd.
+(def- no-proc () -> (pair str str) (cons "\"/proc/self/cwd\"" "\"/proc/self/none\""))
+(def- own-name () -> (pair str str) (cons "(module sh\n" "(module sh_changed\n"))
+
+;; Text with each change made, or nil when one of them is not there.
+(def- changed ((text str) (cs (list (pair str str)))) -> (? str)
+  (cond ((null cs) text) ((s/contains text (car (car cs))) (changed (s/replace-all text (car (car cs)) (cdr (car cs))) (cdr cs))) (t nil)))
+
+;; Write the sources of a parent that uses lib/sh with the given changes, into directory `name`. Returns whether that was possible.
+(def- write-changed ((env h/Env) (name str) (cs (list (pair str str)))) -> bool (!fs !fs-ro !exec)
+  (let* ((dir (cat (h/env-dir env) "/" name)) (lib (changed (read-file "lib/sh.aln") cs))
+         (parent (changed (read-file (cat (fixtures) "/parent.aln")) (list (cons "(import sh :as sh)" "(import sh_changed :as sh)")))))
+    (if (or (null lib) (null parent) (not (sh/mkdir-p dir))) nil
+      (progn (write-file (cat dir "/sh_changed.aln") lib) (write-file (cat dir "/parent.aln") parent)
+             (sh/cp-file (cat (fixtures) "/exec_flood.aln") (cat dir "/exec_flood.aln"))))))
+
+;; POSIX tools that lib/sh knows, as paths on drive T:. The one without .exe is for sh/file-p.
+(def- tool-paths () -> (list str)
+  (list "/usr/bin/env.exe" "/usr/bin/printenv.exe" "/usr/bin/time.exe" "/usr/bin/time" "/usr/bin/nice.exe" "/usr/bin/taskset.exe" "/usr/bin/timeout.exe" "/usr/bin/true.exe"
+        "/usr/bin/pwd.exe" "/usr/bin/sh.exe" "/bin/env.exe" "/bin/pwd.exe" "/bin/sh.exe"))
+
+;; Put the planted program at each path. Returns whether that was possible.
+(def- plant ((env h/Env) (paths (list str))) -> bool (!fs !fs-ro !exec)
+  (or (null paths)
+      (let ((to (cat (root env t) (car paths))))
+        (and (sh/mkdir-p (sh/dirname to)) (sh/hardlink (h/file-of env (car (h/builds (list "planted") "-O2" t)) ".exe") to) (plant env (cdr paths))))))
+
+;; ---- Runs ----
+
+;; What the children look up. UTF-8, outer spaces, a quote and a final backslash must arrive as they are.
+(def- env-cases () -> h/Vars
+  (list (cons "EXEC_PLAIN" "plain") (cons "EXEC_UTF8" (utf8 "68c3a96c6c6f20e4b896e7958c20f09f8e89")) (cons "EXEC_SPACES" "  a  b ") (cons "EXEC_QUOTES" "a\"b c\\") (cons "EXEC_MISSING" nil)))
+
+;; Variables for Wine. Without its debugger a crash is reported at once.
+(def- wine ((env h/Env) (tools h/Tools)) -> h/Vars !exec
+  (append (h/wine-vars env tools) (list (cons "LC_ALL" "C.UTF-8") (cons "WINEDLLOVERRIDES" "mscoree,mshtml,winedbg.exe="))))
+
+;; Make the directory a parent expects and return it. A repeated run starts with a new one.
+(def- prepare ((env h/Env) (r Start)) -> str (!fs !fs-ro !exec)
+  (let* ((run (cat (root env (not (equal (start-drive r) ""))) "/run" (str (start-id r)))) (dir (cat run "/" (start-name))))
+    (sh/rm-rf run)
+    (if (and (sh/mkdir-p (cat dir "/a dir")) (sh/mkdir-p (cat dir "/meet"))) (progn (write-file (cat dir "/notes.txt") "Not a program.\n") dir)
+      (error (cat "cannot prepare " dir)))))
+
+;; Run one parent in its directory. Wine finds the current directory on drive T: once that exists, and on Z: before.
+(def- run-one ((env h/Env) (tools h/Tools) (r Start)) -> h/Run (!fs !fs-ro !exec !try)
+  (let* ((drive (start-drive r)) (dir (prepare env r)) (name (cat "/" (kids-name) "/" (start-program r) ".exe")))
+    (h/run-file env (append (env-cases) (if (equal drive "") nil (wine env tools))) 240 (cat (h/env-dir env) "/run" (str (start-id r)))
+      (append (list "/bin/sh" "-c" "cd -- \"$1\" && shift && exec \"$@\"" "sh" dir)
+        (cond ((equal drive "") (list (from-start (start-program r)))) ((equal drive "T") (list (h/tools-runner tools) (cat "T:" name)))
+              (t (list (h/tools-runner tools) (cat (root env t) name))))
+        (start-args r)))))
+
+;; True when text reports the crash of Wine 11.22 itself while it starts a program: it loads the program elsewhere than planned
+;; and still jumps to the planned address, so the fault is at the instruction itself and none of our code ran.
+(def- start-crash? ((text str)) -> bool
+  (let* ((key "wine: Unhandled page fault on execute access to ") (mid " at address ") (i (string-find text key 0)) (a (fx+ i (len key))) (b (fx+ a (fx+ 16 (len mid)))))
+    (and (fx>= i 0) (fx>= (len text) (fx+ b 16)) (string-eq-at text (fx+ a 16) mid) (equal (sub text a (fx+ a 16)) (sub text b (fx+ b 16))))))
+
+;; Run r, up to three times when Wine crashed while it started a program.
+(def- run-again ((env h/Env) (tools h/Tools) (r Start) (left i64)) -> h/Run (!io !fs !fs-ro !exec !try)
+  (let ((got (run-one env tools r)))
+    (if (and (fx> left 1) (not (equal (start-drive r) "")) (or (start-crash? (at got 1)) (start-crash? (at got 2))))
+      (progn (print (cat "  [NOTE] Wine crashed while it started a program; repeating " (start-label r))) (run-again env tools r (fx- left 1)))
+      got)))
+
+;; Runs after the first n.
+(def- after ((rs (list Start)) (n i64)) -> (list Start) (if (or (null rs) (fx<= n 0)) rs (after (cdr rs) (fx- n 1))))
+
+;; An actor that makes every step-th run from the first of rs on, and sends the results.
+(def- runner ((parent pid) (env h/Env) (tools h/Tools) (rs (list Start)) (step i64)) (!io !fs !fs-ro !exec !actors !try)
+  (send parent (vec 'ran (xa-try (lambda () -> (list (pair i64 h/Run)) (run-some env tools rs step nil))))))
+(def- run-some ((env h/Env) (tools h/Tools) (rs (list Start)) (step i64) (acc (list (pair i64 h/Run)))) -> (list (pair i64 h/Run)) (!io !fs !fs-ro !exec !try)
+  (if (null rs) acc (run-some env tools (after rs step) step (cons (cons (start-id (car rs)) (run-again env tools (car rs) 3)) acc))))
+
+;; Run parents, as many at once as the harness runs compilers.
+(def- run-all ((env h/Env) (tools h/Tools) (rs (list Start))) -> Results (!io !fs !fs-ro !exec !actors !try)
+  (let ((n (at-most (h/compilers) (length rs)))) (start-runners (self) env tools rs n n) (collect n (make-map))))
+(def- start-runners ((me pid) (env h/Env) (tools h/Tools) (rs (list Start)) (left i64) (step i64)) -> nil (!io !fs !fs-ro !exec !actors !try)
+  (if (fx<= left 0) nil (progn (spawn runner (list me env tools rs step)) (start-runners me env tools (cdr rs) (fx- left 1) step))))
+(def- collect ((left i64) (acc Results)) -> Results !actors
+  (if (fx<= left 0) acc
+    (let ((r (recv-match ((vec 'ran r) r))))
+      (if (eq (at r 0) 'ok) (collect (fx- left 1) (put-all (at r 1) acc)) (error (str (at r 1)))))))
+(def- put-all ((rs (list (pair i64 h/Run))) (acc Results)) -> Results (if (null rs) acc (put-all (cdr rs) (put acc (car (car rs)) (cdr (car rs))))))
+
+;; Arguments of a parent for the transcript, with the raw input child, which must be stock on Windows, because ACR cannot read
+;; raw standard input there.
+(def- parity-args ((parent str) (child str) (win bool)) -> (list str)
+  (list "parity" (from-start child) (from-start (if win (s/replace-all child "-acr" "-stock") child)) (from-start "env") (from-start parent)))
+
+;; A run of each parent with each child.
+(def- cross ((parents (list str)) (children (list str)) (all (list str)) (id i64) (drive str) (acc (list Start))) -> (list Start)
+  (cond ((null parents) (reverse acc))
+        ((null children) (cross (cdr parents) all all id drive acc))
+        (t (cross parents (cdr children) all (fx+ id 1) drive (cons (parity (car parents) (car children) id drive) acc)))))
+(def- parity ((parent str) (child str) (id i64) (drive str)) -> Start
+  (make-start (cat parent " starts " child) parent (parity-args parent child (not (equal drive ""))) id drive))
+
+;; The transcripts to compare. The reference has number 0.
+(def- linux-runs () -> (list Start)
+  (let ((children (list "child-stock1" "child-stock2" "child-acr1" "child-acr2"))) (cross (list "parent-stock1" "parent-stock2" "parent-acr1" "parent-acr2") children children 0 "" nil)))
+(def- t-runs () -> (list Start)
+  (let ((children (list "child-stock1" "child-stock2" "child-acr1" "child-acr2"))) (cross (list "parent-acr1" "parent-acr2") children children 100 "T" nil)))
+(def- z-runs () -> (list Start) (list (parity "parent-acr1" "child-stock2" 200 "Z") (parity "parent-acr2" "child-acr1" 201 "Z")))
+
+;; A run of a parent in another mode.
+(def- other ((program str) (mode str) (child str) (id i64) (drive str)) -> Start (make-start (cat program " " mode) program (list mode (from-start child)) id drive))
+
+;; Every spelling of a program at both levels, and the control, on one drive.
+(def- name-runs ((id i64) (drive str)) -> (list Start)
+  (list (other "parent-acr1" "names" "child-stock1" id drive) (other "parent-acr2" "names" "child-acr2" (fx+ id 1) drive)
+        (make-start "parent-old2" "parent-old2" (parity-args "parent-acr2" "child-acr2" t) (fx+ id 2) drive)))
+
+;; Calls that need POSIX tools at both levels, and refusals.
+(def- limit-runs ((id i64) (drive str)) -> (list Start)
+  (list (other "parent-acr1" "env-dir-limit" "child-acr1" id drive) (other "parent-acr2" "env-dir-limit" "child-stock2" (fx+ id 1) drive)))
+(def- refused-runs () -> (list Start) (list (other "parent-stock1" "refused" "child-stock1" 152 "T") (other "parent-stock2" "refused" "child-acr2" 153 "T")))
+
+;; ---- Comparison ----
+
+;; "" when a run ended well, wrote no error and printed exactly the bytes of `want`, which must be complete.
+(def- fault ((want str) (r h/Run)) -> str
+  (let ((i (h/first-diff want (at r 1) 0)))
+    (cond ((not (and (fx= (at r 0) 0) (equal (at r 2) ""))) (cat "exit " (str (at r 0)) " " (at r 2) (h/around (at r 1) (len (at r 1)))))
+          ((h/same-bytes? want (at r 1)) "")
+          ((fx< i 0) "the transcript is not complete")
+          (t (cat "byte " (str i) " differs\nwant " (h/around want i) "\ngot  " (h/around (at r 1) i))))))
+
+;; Compare each run with the text it must print.
+(def- check-runs ((st (list i64)) (rs (list Start)) (got Results) (want str)) -> (list i64) !io
+  (if (null rs) st
+    (let* ((r (car rs)) (why (fault want (get got (start-id r)))))
+      (check-runs (check st (cat (if (equal (start-drive r) "") "Linux " (cat "Win64 " (start-drive r) ": ")) (start-label r) " prints what it must") (equal why "") why) (cdr rs) got want))))
+
+;; Lines the reference must have, so that a parent which skips a section cannot agree with itself.
+(def- landmarks () -> (list str)
+  (list "arguments, all words of 4 pieces = 625 in " "both streams at once = 202190 in, 201502 out, 201472 err\n" "\nall errors before the output, raw input = 202190 in, "
+        "\nevery byte value through the child = 262400 bytes " "\nan unread child waits, and proc-wait frees it\n" "\na child that ignores 256 KiB of input = (0 "
+        "\nexit 0 = (0 " "\nexit 1 = (1 " "\nexit 42 = (42 " "\nexit 127 = (127 " "\nexit 255 = (255 "
+        "\na missing program = (127 \"\" \"sys-exec: cannot execute '<gone>'\\n\")\n" "\na directory = (127 \"\" \"sys-exec: cannot execute '<dir>'\\n\")\n"
+        "\na text file = (127 " (cat "\ndirectory = " (start-name) "\n") "EXEC_UTF8=18:" "EXEC_MISSING is not set" "\nstatus and streams through two programs = (42 "
+        "\n24 actors = " "\n8 actors = all children ran at the same time\n" "\npool 29 = (29 "))
+
+;; First of the lines that text does not have, or "".
+(def- lacking ((text str) (xs (list str))) -> str
+  (cond ((null xs) "") ((s/contains text (car xs)) (lacking text (cdr xs))) (t (car xs))))
+
+;; The comparison must see a damaged transcript, an exit code, a message on the error output, and two transcripts that are equal
+;; but cut off. The crash rule must accept only a fault at the instruction itself.
+(def- controls-ok ((want str)) -> bool
+  (let ((half (sub want 0 (fx/ (len want) 2)))
+        (crash (lambda ((a str) (b str)) -> str (cat "(5 \"\" \"wine: Unhandled page fault on execute access to 00000001" a " at address 00000001" b " (thread 0158)"))))
+    (and (h/tampered-ok want) (equal (fault want (vec 0 want "")) "") (not (equal (fault want (vec 1 want "")) "")) (not (equal (fault want (vec 0 want "x")) ""))
+         (not (equal (fault want (vec 0 half "")) "")) (not (equal (fault half (vec 0 half "")) ""))
+         (start-crash? (funcall crash "40001000" "40001000")) (not (start-crash? (funcall crash "40001000" "40001008"))) (not (start-crash? "")))))
+
+;; What a parent prints on Windows for the calls that need POSIX tools, on every drive. Nothing may start.
+(def- limits-want () -> str
+  (let ((env " = (127 \"\" \"sys-exec: cannot execute 'env' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")\n"))
+    (cat "exec-env" env "exec-in-dir" env "exec-in-dir, environment" env
+         "exec-timeout = (127 \"\" \"exec-timeout: timeout not found (refusing to run without a time limit)\")\n"
+         "exec-ulimit-v" env "exec-env, a bare name" env "run-parallel, environment" env "run-parallel, directory" env
+         "run-parallel, limit = (127 \"\" \"run-parallel: timeout not found (refusing to run without a time limit)\")\n"
+         "exec-timed-rss, pin = (4 \"out 4\\n\" \"err 4\\n\")\nexec-timed-rss, pin and memory = (5 \"out 5\\n\" \"err 5\\n\") not measured\n"
+         "getenv = nil\ngetenv-many = 0\nmktemp-dir = nil\nmktemp-file = nil\nsys-which = nil\nwhich = nil\nfind-timeout = nil\nfind-lean = nil\n"
+         "find-gnu-time = nil\nsafe-exe-p = nil\nrm-rf-allowed-p = nil\ncomplete\n")))
+
+;; What a parent prints on a drive for the spellings of a program.
+(def- names-want ((drive str)) -> str
+  (cat "drive " drive ":\na path with a drive = (5 \"out 5\\n\" \"err 5\\n\")\na path from the root of the drive = (6 \"out 6\\n\" \"err 6\\n\")\n"
+       "a relative path = (127 \"\" \"sys-exec: cannot execute 'a dir\\\\..\\\\notes.txt'\\n\")\na drive and a name = (127 \"\" \"sys-exec: cannot execute 'C:notes.txt'\\n\")\n"
+       "a program of the system = (3 \"\" \"\")\n"
+       "a missing bare name = (127 \"\" \"sys-exec: cannot execute 'no-such-bare-name' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")\ncomplete\n"))
+
+;; What a stock parent prints on Windows, where the runtime has no way to start a process or a thread.
+(def- refused-want () -> str
+  (let ((io " raised \"File I/O error\\n\"\n"))
+    (cat "sys-exec" io "sys-exec, missing program" io "proc-spawn" io "exec-cmd" io "exec-timed" io "exec-timed-rss" io "exec-env" io
+         "exec-in-dir" io "exec-timeout" io "run-parallel raised \"Thread spawn/pool error\"\ncomplete\n")))
+
+;; ---- Suite ----
+
+;; The old lib/sh must fail in the first call that treats a native path as a bare name, after the same start as the reference. T: has
+;; no /usr/bin/env, so the path counts as a missing program. The one on Z: is no Windows program, which is an error.
+(def- old-fails? ((want str) (r h/Run) (drive str)) -> bool
+  (and (fx= (at r 0) 1) (fx> (len (at r 1)) 1000) (s/starts-with want (at r 1)) (not (equal (fault want r) ""))
+       (if (equal drive "T") (s/starts-with (at r 2) "LispError: parent: exec-timed-rss, exit 0: (127 \"\" \"sh: command not found in /usr/bin")
+         (s/starts-with (at r 2) "LispError: File I/O error\nBacktrace:\n  at sh_changed/resolve-bare-argv\n"))))
+
+;; Whether a line for label says that the planted tool ran.
+(def- ran? ((lines (list str)) (label str) (tool str)) -> bool
+  (and (pairp lines) (or (and (s/starts-with (car lines) (cat label " = ")) (s/contains (car lines) " PLANTED:") (s/contains (car lines) tool)) (ran? (cdr lines) label tool))))
+
+;; With the old lib/sh each of these calls starts a planted program, and together they start every one that it names.
+(def- old-planted? ((r h/Run)) -> bool
+  (let ((ls (s/split-char (at r 1) 10)) (env "/usr/bin/env"))
+    (and (ran? ls "exec-env" env) (ran? ls "exec-in-dir" env) (ran? ls "exec-ulimit-v" env) (ran? ls "run-parallel, environment" env) (ran? ls "run-parallel, directory" env)
+         (ran? ls "exec-timed-rss, pin" env) (ran? ls "getenv" "/usr/bin/printenv") (ran? ls "exec-timeout" "/usr/bin/time") (ran? ls "rm-rf-allowed-p" "/bin/pwd"))))
+
+;; Plant the programs on T: and repeat the calls that need a tool.
+(def- check-planted ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (not (plant env (tool-paths))) (check st "drive T: gets planted programs" nil "")
+    (let* ((rs (append (limit-runs 170 "T") (list (other "parent-noproc2" "env-dir-limit" "child-acr1" 172 "T"))))
+           (got (run-all env tools (append rs (list (other "parent-old2" "env-dir-limit" "child-acr2" 173 "T"))))) (old (get got 173)))
+      (check (check-planted-runs st rs got) "control: lib/sh without its fix starts the planted programs" (old-planted? old) (str old)))))
+(def- check-planted-runs ((st (list i64)) (rs (list Start)) (got Results)) -> (list i64) !io
+  (if (null rs) st
+    (let ((why (fault (limits-want) (get got (start-id (car rs))))))
+      (check-planted-runs (check st (cat "Win64 T: " (start-label (car rs)) " never starts a planted \\usr\\bin\\env.exe or another tool") (equal why "") why) (cdr rs) got))))
+
+;; Check the spellings and the control on one drive.
+(def- check-drive ((st (list i64)) (got Results) (id i64) (drive str) (want str)) -> (list i64) !io
+  (let ((rs (name-runs id drive)) (old (get got (fx+ id 2))))
+    (check (check-runs st (list (nth 0 rs) (nth 1 rs)) got (names-want drive)) (cat "control: lib/sh without its fix fails on drive " drive ":") (old-fails? want old drive) (str old))))
+
+;; Start Wine once, so that the parents find a complete prefix. Returns "" or what went wrong.
+(def- boot ((env h/Env) (tools h/Tools) (left i64)) -> str (!fs-ro !exec !try)
+  (let ((r (h/run-file env (wine env tools) 120 (cat (h/env-dir env) "/boot") (list (h/tools-runner tools) "cmd" "/c" "exit 0"))))
+    (cond ((fx= (at r 0) 0) "") ((and (fx> left 1) (start-crash? (at r 2))) (boot env tools (fx- left 1))) (t (cat "exit " (str (at r 0)) " " (at r 1) (at r 2))))))
+
+;; Run the Windows programs, first on Z:, which is the only drive with files of Linux in a new prefix, then on T:, and at last
+;; on T: with planted programs.
+(def- check-windows ((st (list i64)) (env h/Env) (tools h/Tools) (want str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((why (boot env tools 3)))
+    (if (not (equal why "")) (check st "Wine starts" nil why)
+      (let* ((z (run-all env tools (append (z-runs) (name-runs 210 "Z") (limit-runs 220 "Z")))) (st1 (check-runs (check-drive (check-runs st (z-runs) z want) z 210 "Z" want) (limit-runs 220 "Z") z (limits-want))))
+        (cond
+          ((not (h/env-own env)) (tally3-skip-reason st1 "runs on drive T:" "only a private Wine prefix gets that drive"))
+          ((not (fx= (at (sh/exec-cmd (list "ln" "-s" "--" (root env t) (cat (h/env-prefix env) "/dosdevices/t:")) "") 0) 0)) (check st1 "the prefix gets a drive T:" nil ""))
+          (t
+           (let* ((got (run-all env tools (append (t-runs) (name-runs 160 "T") (limit-runs 150 "T") (refused-runs)))) (st2 (check-drive (check-runs st1 (t-runs) got want) got 160 "T" want)))
+             ;; ACR fails closed without the POSIX tools, and stock refuses to start a process, as documented.
+             (check-planted (check-runs (check-runs st2 (limit-runs 150 "T") got (limits-want)) (refused-runs) got (refused-want)) env tools))))))))
+
+;; Compile everything and run the Linux programs, then link and run the Windows ones when the tools are there.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((bs (append (programs nil) (programs t))) (more (append (changed-parent "-old") (changed-parent "-noproc")))
+         (st (check (list 0 0 0) "lib/sh has the fix that the control takes back" (and (write-changed env "old" (changes)) (write-changed env "noproc" (list (no-proc) (own-name)))) (str (changes)))))
+    (if (fx> (nth 1 st) 0) st
+      (let* ((st1 (h/check-compiled st env bs (h/compile-all env (fixtures) bs))) (st2 (h/check-compiled st1 env more (append (h/compile-all env (cat (h/env-dir env) "/old") (changed-parent "-old")) (h/compile-all env (cat (h/env-dir env) "/noproc") (changed-parent "-noproc"))))))
+        (if (fx> (nth 1 st2) 0) st2
+          (let* ((gone (place env (programs nil))) (got (if (equal gone "") (run-all env tools (linux-runs)) (error (cat "cannot place " gone))))
+                 (want (at (get got 0) 1)) (gap (lacking want (landmarks)))
+                 (st3 (check (check-runs st2 (linux-runs) got want) "the reference has every section" (equal gap "") (cat "missing: " gap "\n" want)))
+                 (st4 (check st3 "control: the comparison sees damage" (and (fx> (len want) 1000) (controls-ok want)) "a damaged transcript passes")))
+            (if (not (equal (h/missing tools) "")) st4
+              (let* ((wins (append (programs t) more)) (st5 (h/link-all st4 env wins tools)))
+                (if (fx> (nth 1 st5) 0) st5
+                  (let ((lost (place env wins))) (if (equal lost "") (check-windows st5 env tools want) (error (cat "cannot place " lost)))))))))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (cdr (sys-argv))) (args (if (and (pairp av) (equal (car av) "--")) (cdr av) av)))
+    (h/suite-main "win64_sh_exec_parity" args 520 suite)))

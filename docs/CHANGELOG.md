@@ -8,6 +8,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
+- `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every
+  path from `sh/abs-path` does there. They took such a path for a bare name and answered `command not found`, or raised
+  `File I/O error` on a drive that has `/usr/bin/env`, such as drive `Z:` of Wine. Names of system programs such as `cmd.exe`
+  work too. No function of `sh` looks for its POSIX tools on the current drive of Windows any more. So a planted
+  `\usr\bin\env.exe` never runs, a CPU pin is ignored on every drive, and calls that need such a tool return `127` or `nil`.
+  A new suite compares process starts on Linux and under Wine byte for byte: about a thousand awkward arguments, three
+  streams of more than 190 KiB at once, exit codes, start failures, inheritance and children that run at the same time.
 
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.

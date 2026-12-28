@@ -1,0 +1,23 @@
+;;; tests/multi_target/fixtures/win64_sh_exec_parity/exec_flood.aln -- the bytes parent.aln and child.aln agree on
+
+(module exec_flood
+  (import str :as s)
+  (export utf8 block blocks line input)
+
+  ;; Text outside ASCII, given as the hex of its UTF-8 bytes.
+  (def utf8 ((hex str)) -> str (or (s/hex-to-bytes hex) (error (cat "bad hex " hex))))
+
+  ;; Block i of a stream: 4 KiB or a little more, with UTF-8 and CRLF, and different from every other block.
+  (def block ((stream str) (i i64)) -> str
+    (s/repeat (cat stream "-" (str i) "-h" (utf8 "c3a9") "llo-" (utf8 "e4b896e7958c") "-0123456789\r\n") 128))
+
+  ;; Blocks i to n of a stream.
+  (def blocks ((stream str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc)) (blocks stream (fx+ i 1) n (cons (block stream i) acc))))
+
+  ;; Input line i without its line end.
+  (def line ((i i64)) -> str (cat "line " (str i) " " (s/repeat "in" 48)))
+
+  ;; The first n input lines.
+  (def input ((i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc)) (input (fx+ i 1) n (cons (cat (line i) "\n") acc)))))
