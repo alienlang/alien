@@ -1,0 +1,89 @@
+;;; tests/stdlib/media/raster_hostile/fuzz_mods/runner.aln -- SVG and TTF xa-try mutation loops and seed corpus runner.
+
+(module raster_hostile.fuzz_mods.runner
+  (export run-fuzz-count)
+  (import result :as res)
+  (import ttf :as ttf)
+  (import svg :as svg)
+  (import raster_hostile.fixtures :only (assert! seed-ttf cyclic-compound-ttf adv-parity-range?))
+  (import raster_hostile.fuzz_mods.mutators :only (mutate-bytes mutate-slice))
+
+  ;; Runs one mutated SVG input through svg-render-opts under xa-try; returns 1 if rendered Ok, 0 if Err, raises on crash.
+  (def- fuzz-one-svg ((raw str) (lim svg/SvgLimits)) -> i64 !try
+    (let ((rv (xa-try (lambda () -> i64
+                        (match (svg/svg-render-opts raw 0 0 lim nil)
+                          ((res/Ok _) 1)
+                          ((res/Err _) 0))))))
+      (if (eq (at rv 0) 'ok) (at rv 1) (error (cat "SVG FUZZ RAISE: " (str (at rv 1)))))))
+
+  ;; Runs one mutated TTF input through ttf-parse-opts + cmap/metrics/kern/glyph-path under xa-try; returns 1 if parsed Ok.
+  (def- fuzz-one-ttf ((raw str) (lim ttf/TtfLimits)) -> i64 !try
+    (let ((rv (xa-try (lambda () -> i64
+                        (match (ttf/ttf-parse-opts raw lim)
+                          ((res/Err _) 0)
+                          ((res/Ok f)
+                           (let* ((g1 (ttf/ttf-glyph-id f 65))
+                                  (g2 (ttf/ttf-glyph-id f 66))
+                                  (_m (ttf/ttf-glyph-metrics f g1))
+                                  (_a (assert! (adv-parity-range? f -2 8) "ttf-glyph-advance parity on mutant"))
+                                  (_k (ttf/ttf-kern-advance f g1 g2))
+                                  (_p1 (ttf/ttf-glyph-path f g1 0.0 0.0 24.0))
+                                  (_p2 (ttf/ttf-glyph-path f g2 0.0 0.0 24.0)))
+                             1)))))))
+      (if (eq (at rv 0) 'ok) (at rv 1) (error (cat "TTF FUZZ RAISE: " (str (at rv 1)))))))
+
+  ;; Mutates a seed SVG either structurally (preserving <svg> wrapper to stress path/style/raster) or raw bytes.
+  (def- next-svg-mutant ((seeds (vec str)) (d-seeds (vec str)) (i i64) (rng i64) (cur str)) -> (values str i64)
+    (if (fx= (fxand i 1) 0)
+      (let* ((ds (vec-ref d-seeds (fxmod (fxshr i 1) (vec-len d-seeds)))))
+        (bind (md nrng) (mutate-slice ds 0 (len ds) rng)
+          (values (cat "<svg width=\"24\" height=\"24\" viewBox=\"0 0 32 32\"><path d=\""
+                       (cat md "\" fill=\"#336699\" stroke=\"red\" stroke-width=\"1.5\" stroke-dasharray=\"2,2\"/></svg>"))
+                  nrng)))
+      (let ((base (if (fx= (fxand i 7) 1) (vec-ref seeds (fxmod (fxshr i 3) (vec-len seeds))) cur)))
+        (mutate-bytes base rng))))
+
+  ;; Runs n mutated SVG trials (50% deep path/attribute mutations, 50% raw XML/byte mutations).
+  (def- fuzz-svg-loop ((seeds (vec str)) (d-seeds (vec str)) (lim svg/SvgLimits)
+                       (i i64) (n i64) (rng i64) (cur str) (ok-cnt i64)) -> (values i64 i64) !try
+    (if (fx>= i n)
+      (values i ok-cnt)
+      (bind (mut nrng) (next-svg-mutant seeds d-seeds i rng cur)
+        (let ((hit (fuzz-one-svg mut lim)))
+          (fuzz-svg-loop seeds d-seeds lim (fx+ i 1) n nrng mut (fx+ ok-cnt hit))))))
+
+  ;; Runs n mutated TTF trials (50% interior table mutations past SFNT header to stress cmap/loca/glyf, 50% raw byte mutations).
+  (def- fuzz-ttf-loop ((seeds (vec str)) (lim ttf/TtfLimits) (i i64) (n i64)
+                       (rng i64) (cur str) (ok-cnt i64)) -> (values i64 i64) !try
+    (cond
+      ((fx>= i n) (values i ok-cnt))
+      ((fx= (fxand i 1) 0)
+       (let ((base (vec-ref seeds (fxmod (fxshr i 1) (vec-len seeds)))))
+         (bind (mut nrng) (mutate-slice base 124 (len base) rng)
+           (let ((hit (fuzz-one-ttf mut lim)))
+             (fuzz-ttf-loop seeds lim (fx+ i 1) n nrng mut (fx+ ok-cnt hit))))))
+      (t
+       (let ((base (if (fx= (fxand i 7) 1) (vec-ref seeds (fxmod (fxshr i 3) (vec-len seeds))) cur)))
+         (bind (mut nrng) (mutate-bytes base rng)
+           (let ((hit (fuzz-one-ttf mut lim)))
+             (fuzz-ttf-loop seeds lim (fx+ i 1) n nrng mut (fx+ ok-cnt hit))))))))
+
+  ;; Runs half-n SVG mutants and half-n TTF mutants, returning summary string with ok/err hit stats.
+  (def run-fuzz-count ((half-n i64)) -> str (!io !try)
+    (let* ((s1 "<svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs><path d=\"M2 2 C10 2 20 10 30 30 A8 6 15 01 4 28 Z\" fill=\"url(#g)\" stroke=\"#123\" stroke-width=\"2\" stroke-dasharray=\"3,2\"/></svg>")
+           (s2 "<svg width=\"24\" height=\"24\"><g transform=\"translate(2,2) rotate(30) scale(1.2)\"><rect x=\"1\" y=\"1\" width=\"16\" height=\"12\" rx=\"3\" style=\"fill:rgba(10,20,30,0.5);stroke:teal\"/><circle cx=\"12\" cy=\"12\" r=\"6\" fill=\"gold\"/></g></svg>")
+           (s3 "<svg width=\"20\" height=\"20\"><polygon points=\"1,1 19,2 10,19\" fill=\"lime\" fill-rule=\"evenodd\"/><polyline points=\"0,10 10,0 20,10\" stroke=\"navy\" stroke-linecap=\"round\" stroke-linejoin=\"bevel\"/></svg>")
+           (d1 "M2,2 L28,4 C25,18 14,28 4,26 Q12,12 20,18 T28,28 A10,6 30 1 0 6,10 Z")
+           (d2 "m1,1 h15 v15 h-15 z M5,5 l10,5 s5,10 -5,10 a5,5 0 01-8,-4")
+           (svg-seeds (vec s1 s2 s3))
+           (d-seeds (vec d1 d2))
+           (ttf-seeds (vec (seed-ttf) (cyclic-compound-ttf)))
+           (slim (svg/svg-limits 65536 32 512 64 64 4096 2048 2048 64))
+           (tlim (ttf/ttf-limits 65536 32 256 64 512 8 32))
+           (t0 (sys-time-ns)))
+      (bind (ns ok-s) (fuzz-svg-loop svg-seeds d-seeds slim 0 half-n 123456789 s1 0)
+        (bind (nt ok-t) (fuzz-ttf-loop ttf-seeds tlim 0 half-n 987654321 (vec-ref ttf-seeds 0) 0)
+          (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+            (cat "FUZZ_OK svg=" (cat (str ns) (cat "(ok=" (cat (str ok-s) (cat ") ttf=" (cat (str nt)
+                 (cat "(ok=" (cat (str ok-t) (cat ") total=" (cat (str (fx+ ns nt))
+                 (cat " raises=0 ms=" (str ms))))))))))))))))))

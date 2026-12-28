@@ -1,0 +1,71 @@
+;;; tests/stdlib/media/png_checked_mods/limits_and_roundtrip_errors.aln -- PNG error codes -9 to -13, DoS caps, ancillary bombs and trailing bytes.
+
+(module png_checked_mods.limits_and_roundtrip_errors
+  (import result :as res)
+  (import png_checked :as png)
+  (import png_checked_mods.helpers
+    :only (u8-eq? copy-bytes u8-zeros u8-fill make-ihdr-data mk-tag build-png val-def))
+  (export test-errors-9-to-13)
+
+  ;; Test error codes -9 through -13 (unknown critical, DoS caps, ancillary bombs, trailing, dst too small).
+  (def test-errors-9-to-13 () -> bool
+    (let* ((ih (cons 1229472850 (make-ihdr-data 1 1 8 6 0 0 0)))
+           (idat4 (cons 1229209940 (u8-fill 4 7)))
+           (iend (cons 1229278788 (u8-zeros 0)))
+           (unk-crit (cons (mk-tag 65 66 67 68) (u8-zeros 2)))
+           (unk-anc (cons (mk-tag 97 66 67 68) (u8-zeros 2)))
+           (iccp10 (cons 1766015824 (u8-zeros 10)))
+           (ztxt10 (cons 2052348020 (u8-zeros 10)))
+           (itxt10 (cons 1767135348 (u8-zeros 10)))
+           (text10 (cons (mk-tag 116 69 88 116) (u8-zeros 10)))
+           (p-iccp (build-png (list ih iccp10 idat4 iend)))
+           (p-ztxt (build-png (list ih ztxt10 idat4 iend)))
+           (p-itxt (build-png (list ih itxt10 idat4 iend)))
+           (p-text (build-png (list ih text10 idat4 iend)))
+           (p-2idat (build-png (list ih idat4 idat4 iend)))
+           (enc-r (png/png-encode-1x1-rgba-checked 10 20 30 40))
+           (ok (if (res/ok-p enc-r) (res/ok-val enc-r) (u8-vec-make 0 0)))
+           ;; Build 73-byte PNG + 5 trailing bytes
+           (trail (copy-bytes (u8-vec-make 78 99) 0 ok 0 73))
+           ;; Build 2 chained PNGs (146 bytes)
+           ((chain0 !u8-vec) (copy-bytes (u8-vec-make 146 0) 0 ok 0 73))
+           (chain (copy-bytes chain0 73 ok 0 73))
+           ;; -13: dst too small leaves 0xAA-filled dst sentinel bytes untouched
+           (small-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 72 170) 0))
+           (off-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 80 170) 8)))
+      (and
+        ;; -9 unknown critical chunk vs unknown ancillary chunk allowed
+        (fx= (val-def (build-png (list ih unk-crit idat4 iend)) 0) -9)
+        (fx> (val-def (build-png (list ih unk-anc idat4 iend)) 0) 0)
+        ;; -10 max-chunks and cumulative max-idat-bytes DoS caps
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 0 1024 1024) -10)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 2 1024 1024) -10)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 3 1024 1024) 73)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 16 15 1024) -10)
+        (fx= (png/png-validate ok 0 73 0 16 256 1024 16 16 1024) 73)
+        (fx= (png/png-validate p-2idat 0 (u8-vec-len p-2idat) 0 16 256 1024 16 7 1024) -10)
+        (fx= (png/png-validate p-2idat 0 (u8-vec-len p-2idat) 0 16 256 1024 16 8 1024) (u8-vec-len p-2idat))
+        ;; -11 ancillary decompression-bomb caps (iCCP, zTXt, iTXt)
+        (fx= (png/png-validate p-iccp 0 (u8-vec-len p-iccp) 0 16 256 1024 16 1024 9) -11)
+        (fx> (png/png-validate p-iccp 0 (u8-vec-len p-iccp) 0 16 256 1024 16 1024 10) 0)
+        (fx= (val-def p-iccp 4) -11)
+        (fx= (png/png-validate p-ztxt 0 (u8-vec-len p-ztxt) 0 16 256 1024 16 1024 9) -11)
+        (fx= (val-def p-ztxt 4) -11)
+        (fx= (png/png-validate p-itxt 0 (u8-vec-len p-itxt) 0 16 256 1024 16 1024 9) -11)
+        (fx= (val-def p-itxt 4) -11)
+        ;; Benign uncompressed tEXt still allowed under FLAG-FORBID-ANCILLARY-BOMBS=4
+        (fx> (val-def p-text 4) 0)
+        ;; -12 trailing garbage without FLAG-ALLOW-TRAILING=1, plus multi-PNG chaining with flag=1
+        (fx= (val-def trail 0) -12)
+        (fx= (val-def trail 1) 73)
+        (fx= (png/png-validate chain 0 146 1 16 256 1024 16 1024 1024) 73)
+        (fx= (png/png-validate chain 73 146 0 16 256 1024 16 1024 1024) 146)
+        ;; -13 encoder dst too small + dst untouched + bad RGBA -> -1
+        (fx= (png/png-encode-1x1-rgba-size) 73)
+        (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 72 0) -13)
+        (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 80 8) -13)
+        (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 80 7) 73)
+        (fx= (png/png-encode-1x1-rgba-check -1 2 3 4 73 0) -1)
+        (fx= (png/png-encode-1x1-rgba-check 1 256 3 4 73 0) -1)
+        (u8-eq? small-dst (u8-vec-make 72 170))
+        (u8-eq? off-dst (u8-vec-make 80 170))))))
