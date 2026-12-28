@@ -1,0 +1,294 @@
+;;; Pure-Alien CPU ANN/IVF runtime for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until the daemon switches routers.
+;;; Flat and IVF use SEQ scores. PQ stores encoded residuals rather than re-encoding at search time.
+
+(module ann_cpu_index
+  (import ann_cpu_contract :as c)
+  (import ann_rank :as r)
+  (import ann_graph :as g)
+  (import ml.ann :as a)
+  (import ml.num :as n)
+  (export AnnIndex make-annindex annindex-cfg annindex-readonly annindex-trained annindex-max-id
+          annindex-rows annindex-cells annindex-centers annindex-codebook annindex-graph annindex-capacity
+          Cell make-cell cell-rows cell-capacity empty-cell ann-index-new ann-index-size ann-index-bytes
+          ann-index-train ann-index-add ann-index-search ann-vec-finite?)
+
+  ;; Inverted lists keep row positions in insertion order; capacity represents the legacy byte accounting.
+  (struct Cell (rows (pvec i64)) (capacity i64))
+
+  ;; Only trained indexes may own centers/codebooks. Graph and IVF both store ids independently of row order.
+  (struct AnnIndex (cfg c/AnnCfg) (readonly bool) (trained bool) (max-id i64)
+                   (rows (pvec g/AnnRow)) (cells (map i64 Cell))
+                   (centers (? f32-vec)) (codebook (? f32-vec)) (graph g/Graph) (capacity i64))
+
+  ;; Empty lists allocate neither row ids nor payload buffers.
+  (def empty-cell () -> Cell (make-cell (pvec-empty) 0))
+
+  ;; Flat and HNSW are trained at creation and do not allocate an IVF quantizer.
+  (def ann-index-new ((cfg c/AnnCfg)) -> AnnIndex
+    (let ((kind (c/anncfg-kind cfg)))
+      (make-annindex cfg nil (or (eq kind 'flat) (eq kind 'hnsw)) -1
+                     (pvec-empty) (map) nil nil (g/graph-empty) 0)))
+
+  ;; The persistent row slab tracks logical enrollment independently of allocation capacity.
+  (def ann-index-size ((ix AnnIndex)) -> i64 (pvec-len (annindex-rows ix)))
+
+  ;; The C index allocates power-of-two capacities, except for its final capped bucket.
+  (def- grow ((cap i64) (need i64) (ceiling i64)) -> i64
+    (if (fx>= cap need) cap
+      (let ((next (fx* cap 2))) (grow (if (fx> next ceiling) ceiling next) need ceiling))))
+
+  ;; Reject non-finite f32 values, which foreign tensor slots need not have checked.
+  (def- finite-from? ((x f32-vec) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (and (n/f64-finite-p (f32-vec-ref x i)) (finite-from? x (fx+ i 1) end))))
+
+  ;; Empty f32 tensors are finite, including the no-op add path.
+  (def ann-vec-finite? ((x f32-vec)) -> bool (finite-from? x 0 (len x)))
+
+  ;; First compute each row's coarse assignment, then check binary32 residual subtraction.
+  (def- residual-ok? ((x f32-vec) (cent f32-vec) (asg i64-vec) (d i64) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i (len asg)) t)
+      ((fx>= j d) (residual-ok? x cent asg d (fx+ i 1) 0))
+      (t (let* ((a (f32-vec-ref x (fx+ (fx* i d) j)))
+                (b (f32-vec-ref cent (fx+ (fx* (i64-vec-ref asg i) d) j))))
+           (and (n/f64-finite-p (n/f32-round (f64- a b)))
+                (residual-ok? x cent asg d i (fx+ j 1)))))))
+
+  ;; MINSTD needs only the seed modulo 2^31-2; reduce before handing a wide seed to the numeric kernel.
+  (def- kseed ((cfg c/AnnCfg)) -> i64
+    (let ((x (u64->i64 (u64-rem (c/anncfg-seed cfg) 2147483646)))) (if (fixnump x) x 0)))
+
+  ;; Transactionally fit and install fresh coarse centroids and any residual codebooks.
+  (def- fit ((ix AnnIndex) (x f32-vec) (rows i64)) -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix)) (d (c/anncfg-d cfg)) (nl (c/anncfg-nlist cfg))
+           (metric (c/anncfg-metric cfg)) (iters (c/anncfg-iters cfg)) (seed (kseed cfg))
+           (cent (a/ann-kmeans x rows d nl iters seed metric))
+           (m (c/anncfg-m cfg)))
+      (if (and (fx> m 0) (not (residual-ok? x cent (a/ann-assign x rows d cent nl metric) d 0 0)))
+        (c/ann-err "ERR_RANGE" "IVF-PQ residuals overflow f32 (|x - centroid| > FLT_MAX)")
+        (let ((cb (if (fx> m 0) (a/ann-pq-train x rows d cent nl m iters seed metric) nil)))
+          (c/ann-ok (make-annindex cfg nil t (annindex-max-id ix) (annindex-rows ix) (annindex-cells ix)
+                       cent cb (annindex-graph ix) (annindex-capacity ix)))))))
+
+  ;; Validation before k-means is deliberate: a valid flat/HNSW no-op still checks finite rows.
+  (def ann-index-train ((ix AnnIndex) (x f32-vec) (rows i64)) -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix)) (d (c/anncfg-d cfg)) (cnt (c/ann-count rows 1 d)))
+      (cond
+        ((null cnt) (c/ann-err "ERR_PARSE" "ANN_TRAIN expects index x n>=1"))
+        ((annindex-readonly ix) (c/ann-err "ERR_INVALID_ARG" "index is read-only (mmap load)"))
+        ((not (fx= cnt (len x))) (c/ann-err "ERR_INVALID_ARG" "ANN_TRAIN x must be a cpu f32 tensor of n*d"))
+        ((not (ann-vec-finite? x)) (c/ann-err "ERR_INVALID_ARG" "ANN_TRAIN x has non-finite values"))
+        (t (let ((gate (c/ann-train-gate cfg (ann-index-size ix) rows)))
+             (cond ((eq (car gate) 'err) gate) ((null (cdr gate)) (c/ann-ok ix)) (t (fit ix x rows))))))))
+
+  ;; Max-id calculation also validates every custom id before assigning or changing any list.
+  (def- check-ids ((ids i64-vec) (i i64) (mx i64)) -> (? i64)
+    (if (fx>= i (len ids)) mx
+      (let ((id (i64-vec-ref ids i)))
+        (if (and (fixnump id) (fx>= id 0) (fx<= id (c/max-handle)))
+          (check-ids ids (fx+ i 1) (if (fx> id mx) id mx)) nil))))
+
+  ;; Copy only the m bytes of each PQ row; do not retain a wide temporary code matrix.
+  (def- copy-codes ((codes i64-vec) (off i64) (j i64) (m i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= j m) out
+      (copy-codes codes off (fx+ j 1) m (u8-vec-set out j (i64-vec-ref codes (fx+ off j))))))
+
+  ;; Append validated rows in input order and reserve the touched lists, but not empty lists.
+  (def- append-rows ((cfg c/AnnCfg) (x f32-vec) (nrows i64) (ids (? i64-vec)) (asg (? i64-vec)) (codes (? i64-vec))
+                     (i i64) (rows (pvec g/AnnRow)) (cells (map i64 Cell)) (empty-raw f32-vec) (empty-code u8-vec))
+      -> (pair (pvec g/AnnRow) (map i64 Cell))
+    (if (fx>= i nrows) (cons rows cells)
+      (let* ((pos (pvec-len rows)) (id (if ids (i64-vec-ref ids i) pos)) (m (c/anncfg-m cfg))
+             (raw (if (or (fx= m 0) (c/anncfg-store cfg)) x empty-raw))
+             (off (if (or (fx= m 0) (c/anncfg-store cfg)) (fx* i (c/anncfg-d cfg)) 0))
+             (code (if codes (copy-codes codes (fx* i m) 0 m (u8-vec-make m 0)) empty-code))
+             (next (if (eq (c/anncfg-kind cfg) 'hnsw) cells
+                     (let* ((l (if asg (i64-vec-ref asg i) 0)) (cell (get-or cells l (empty-cell)))
+                            (positions (pvec-push (cell-rows cell) pos))
+                            (cap (cell-capacity cell)))
+                       (put cells l (make-cell positions (grow (if (fx= cap 0) 16 cap) (pvec-len positions) 2147483584)))))))
+        (append-rows cfg x nrows ids asg codes (fx+ i 1) (pvec-push rows (g/make-annrow id raw off code))
+          next empty-raw empty-code))))
+
+  ;; Enroll only after assignment and PQ residual checks have completed successfully.
+  (def- add-encoded ((ix AnnIndex) (x f32-vec) (rows i64) (ids (? i64-vec)) (mx i64) (asg (? i64-vec)) (codes (? i64-vec)))
+      -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix)) (hnsw (eq (c/anncfg-kind cfg) 'hnsw)) (base (ann-index-size ix))
+           (next (append-rows cfg x rows ids asg codes 0 (annindex-rows ix) (annindex-cells ix) (f32-vec-make 0 0.0) (u8-vec-make 0 0)))
+           (cap (annindex-capacity ix)))
+      (c/ann-ok (make-annindex cfg nil t mx (car next) (cdr next) (annindex-centers ix) (annindex-codebook ix)
+                  (if hnsw (g/graph-add cfg (annindex-graph ix) (car next) base) (annindex-graph ix))
+                  (if hnsw (grow (if (fx= cap 0) 1024 cap) (fx+ base rows) (c/max-total)) 0)))))
+
+  ;; Scalar and vectorized PQ encoders reuse the common CPU ANN numerical library.
+  (def- encode-add ((ix AnnIndex) (x f32-vec) (rows i64) (ids (? i64-vec)) (mx i64)) -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix)) (d (c/anncfg-d cfg)) (nl (c/anncfg-nlist cfg)) (m (c/anncfg-m cfg))
+           (metric (c/anncfg-metric cfg)) (cent (annindex-centers ix)) (cb (annindex-codebook ix))
+           (asg (if cent (a/ann-assign x rows d cent nl metric) nil)))
+      (cond
+        ((and cb cent asg (not (residual-ok? x cent asg d 0 0)))
+         (c/ann-err "ERR_RANGE" "IVF-PQ append residual overflow"))
+        ((and cb cent)
+         (add-encoded ix x rows ids mx asg (cdr (a/ann-pq-encode x rows d cent nl cb m metric))))
+        (t (add-encoded ix x rows ids mx asg nil)))))
+
+  ;; Match the CPU daemon's order: sizes and ids slot, finite values, writability, training, limit, ids.
+  (def ann-index-add ((ix AnnIndex) (x f32-vec) (rows i64) (ids (? i64-vec))) -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix))
+           (d (c/anncfg-d cfg))
+           (cnt (c/ann-count rows 0 d))
+           (base (ann-index-size ix))
+           (old-max (annindex-max-id ix)))
+      (cond
+        ((null cnt) (c/ann-err "ERR_PARSE" "ANN_ADD expects index x n ids|none"))
+        ((not (fx= cnt (len x))) (c/ann-err "ERR_INVALID_ARG" "ANN_ADD x must be a cpu f32 tensor of n*d"))
+        ((and ids (not (fx= rows (len ids)))) (c/ann-err "ERR_INVALID_ARG" "ANN_ADD ids must be a cpu i64 tensor of n"))
+        ((not (ann-vec-finite? x)) (c/ann-err "ERR_INVALID_ARG" "ANN_ADD x has non-finite values"))
+        ((annindex-readonly ix) (c/ann-err "ERR_INVALID_ARG" "index is read-only (mmap load)"))
+        ((not (annindex-trained ix)) (c/ann-err "ERR_INVALID_ARG" "index must be trained before ANN_ADD"))
+        ((fx= rows 0) (c/ann-ok ix))
+        ((fx> rows (fx- (c/max-total) base)) (c/ann-err "ERR_RANGE" "index would exceed max ntotal"))
+        (t
+         (let* ((last (fx- (fx+ base rows) 1))
+                (mx
+                  (cond
+                    (ids (check-ids ids 0 old-max))
+                    ((fx> last old-max) last)
+                    (t old-max))))
+           (if (null mx) (c/ann-err "ERR_RANGE" "ANN id out of range [0, 2^60)") (encode-add ix x rows ids mx)))))))
+
+  ;; Count the modeled C list reservations, not Alien's persistent-node overhead.
+  (def- list-bytes ((xs (list i64)) (cells (map i64 Cell)) (stride i64) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((lc (cell-capacity (get-or cells (car xs) (empty-cell)))))
+        (list-bytes (cdr xs) cells stride (fx+ acc (fx* lc stride))))))
+
+  ;; Report the byte accounting visible to ANN_INFO for both graph and IVF layouts.
+  (def ann-index-bytes ((ix AnnIndex)) -> i64
+    (let* ((cfg (annindex-cfg ix)) (d (c/anncfg-d cfg)) (m (c/anncfg-m cfg))
+           (g (annindex-graph ix)) (c0 (annindex-centers ix)) (cb (annindex-codebook ix))
+           (cap (annindex-capacity ix)) (cells (annindex-cells ix)))
+      (if (eq (c/anncfg-kind cfg) 'hnsw)
+        (let ((gm (c/anncfg-hnsw-m cfg)))
+          (fx+ (fx* cap (fx+ (fx* d 4) (fx+ (fx* gm 8) 24)))
+               (fx+ (if (fx> cap 0) 8 0) (fx* (g/graph-up-cap g) (fx* (fx+ gm 1) 4)))))
+        (list-bytes (map-keys cells) cells (fx+ 8 (fx+ m (if (or (fx= m 0) (c/anncfg-store cfg)) (fx* d 4) 0)))
+          (fx+ (if c0 (fx* (len c0) 8) 0) (if cb (fx* (len cb) 8) 0))))))
+
+  ;; Query inputs and options are immutable and shared across the probe and rerank loops.
+  (struct Query (ix AnnIndex) (q f32-vec) (off i64) (d i64) (metric sym) (bitmap (? u8-vec)) (rr (? f32-vec)))
+
+  ;; Calculate the exact score of a row or of the external row sharing its id.
+  (def- exact ((w Query) (row g/AnnRow) (rr (? f32-vec))) -> f64
+    (let* ((d (query-d w)) (met (query-metric w))
+           (x (if rr rr (g/annrow-raw row))) (off (if rr (fx* d (g/annrow-id row)) (g/annrow-offset row))))
+      (a/ann-raw-score (a/ann-seq-raw (query-q w) (query-off w) x off d met) met)))
+
+  ;; Compute the minimized query-to-centroid scores and keep the best probe ids.
+  (def- probes ((w Query) (cent f32-vec) (i i64) (nl i64) (rank r/TopK)) -> r/TopK
+    (if (fx>= i nl) rank
+      (let* ((d (query-d w)) (met (query-metric w))
+             (sc (a/ann-raw-score (a/ann-seq-raw (query-q w) (query-off w) cent (fx* i d) d met) met)))
+        (probes w cent (fx+ i 1) nl (r/topk-offer rank (r/make-hit sc i i))))))
+
+  ;; L2 uses f32 residuals; IP shares the original query across all probed lists.
+  (def- residual-row ((w Query) (cent f32-vec) (off i64) (j i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= j (query-d w)) out
+      (let* ((q (f32-vec-ref (query-q w) (fx+ (query-off w) j))) (v (f32-vec-ref cent (fx+ off j))))
+        (residual-row w cent off (fx+ j 1) (f32-vec-set out j (n/f32-round (f64- q v)))))))
+
+  ;; Generate exactly one lookup entry per (subquantizer, codeword) using the SEQ kernel.
+  (def- make-lut ((q f32-vec) (qo i64) (cb f32-vec) (ds i64) (met sym) (i i64) (end i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i end) out
+      (let ((s (a/ann-seq-raw q (fx+ qo (fx* (fxshr i 8) ds)) cb (fx* i ds) ds met)))
+        (make-lut q qo cb ds met (fx+ i 1) end (f32-vec-set out i s)))))
+
+  ;; ADC accumulates subquantizers in increasing order, with f32 rounding after every add.
+  (def- adc ((lut f32-vec) (codes u8-vec) (m i64) (acc f64)) -> f64
+    (if (fx>= m (len codes)) acc
+      (let ((term (f32-vec-ref lut (fx+ (fxshl m 8) (u8-vec-ref codes m)))))
+        (adc lut codes (fx+ m 1) (n/f32-round (f64+ acc term))))))
+
+  ;; Scan one immutable list, considering only its live rows, not the T16 padding lanes.
+  (def- scan-cell ((w Query) (ps (pvec i64)) (i i64) (lut (? f32-vec)) (init f64) (rank r/TopK)) -> r/TopK
+    (if (fx>= i (pvec-len ps)) rank
+      (let* ((p (pvec-ref ps i)) (row (pvec-ref (annindex-rows (query-ix w)) p)) (uid (g/annrow-id row)))
+        (scan-cell w ps (fx+ i 1) lut init
+          (if (r/allowed-id? (query-bitmap w) uid)
+            (let ((s (if lut (a/ann-raw-score (adc lut (g/annrow-codes row) 0 init) (query-metric w)) (exact w row nil))))
+              (r/topk-offer rank (r/make-hit s uid p))) rank)))))
+
+  ;; Probe nonempty cells in ranked order. IP uses one LUT and adds the original centroid dot.
+  (def- scan-probes ((w Query) (probed (list r/Hit)) (cent f32-vec) (cb (? f32-vec)) (lut-ip (? f32-vec)) (rank r/TopK)) -> r/TopK
+    (if (null probed) rank
+      (let* ((h (car probed)) (l (r/hit-id h)) (d (query-d w)) (m (c/anncfg-m (annindex-cfg (query-ix w))))
+             (ps (cell-rows (get-or (annindex-cells (query-ix w)) l (empty-cell)))))
+        (if (fx= (pvec-len ps) 0) (scan-probes w (cdr probed) cent cb lut-ip rank)
+          (let* ((lut (if (and cb (null lut-ip))
+                        (let ((end (fxshl m 8)))
+                          (make-lut (residual-row w cent (fx* l d) 0 (f32-vec-make d 0.0)) 0 cb (fx/ d m) 'l2 0 end
+                            (f32-vec-make end 0.0))) lut-ip))
+                 (init (if lut-ip (n/f64-neg (r/hit-score h)) 0.0)))
+            (scan-probes w (cdr probed) cent cb lut-ip (scan-cell w ps 0 lut init rank)))))))
+
+  ;; Exact rerank retains the candidate's row position even when user ids repeat.
+  (def- rerank-exact ((w Query) (xs (list r/Hit)) (rank r/TopK)) -> r/TopK
+    (if (null xs) rank
+      (let* ((p (r/hit-pos (car xs))) (row (pvec-ref (annindex-rows (query-ix w)) p)))
+        (rerank-exact w (cdr xs) (r/topk-offer rank (r/make-hit (exact w row (query-rr w)) (g/annrow-id row) p))))))
+
+  ;; Dispatch one query over the actual stored flat, IVF, PQ, or HNSW structure.
+  (def- query-one ((w Query) (k i64) (np i64) (ef i64) (rr i64)) -> (list r/Hit)
+    (let* ((ix (query-ix w)) (cfg (annindex-cfg ix)) (cent (annindex-centers ix)) (cb (annindex-codebook ix))
+           (met (query-metric w)))
+      (cond
+        ((eq (c/anncfg-kind cfg) 'hnsw)
+         (g/graph-find cfg (annindex-graph ix) (annindex-rows ix) (query-q w) (query-off w) k ef (query-bitmap w)))
+        (cent (let* ((m (c/anncfg-m cfg))
+                     (lut-ip (if (and cb (eq met 'ip))
+                               (let ((end (fxshl m 8)))
+                                 (make-lut (query-q w) (query-off w) cb (fx/ (query-d w) m) 'ip 0 end (f32-vec-make end 0.0))) nil))
+                     (coarse (r/topk-sorted (probes w cent 0 (c/anncfg-nlist cfg) (r/topk-empty np))))
+                     (top (scan-probes w coarse cent cb lut-ip (r/topk-empty (if (fx> rr k) rr k)))))
+                (r/topk-sorted (if (fx> rr 0) (rerank-exact w (r/topk-heap-order top) (r/topk-empty k)) top))))
+        (t (r/topk-sorted (scan-cell w (cell-rows (get-or (annindex-cells ix) 0 (empty-cell))) 0 nil 0.0 (r/topk-empty k)))))))
+
+  ;; Fill the live scores, leaving the initialized infinity padding untouched.
+  (def- emit-dist ((xs (list r/Hit)) (off i64) (metric sym) (s !f32-vec)) -> !f32-vec
+    (if (null xs) s
+      (emit-dist (cdr xs) (fx+ off 1) metric (f32-vec-set s off (a/ann-score-output (r/hit-score (car xs)) metric)))))
+
+  ;; Fill the live labels, leaving the initialized -1 padding untouched.
+  (def- emit-label ((xs (list r/Hit)) (off i64) (ids !i64-vec)) -> !i64-vec
+    (if (null xs) ids
+      (emit-label (cdr xs) (fx+ off 1) (i64-vec-set ids off (r/hit-id (car xs))))))
+
+  ;; Output row-major distances and ids, with the daemon's metric-dependent padding.
+  (def- query-all ((ix AnnIndex) (q f32-vec) (d i64) (met sym) (i i64) (nq i64) (k i64) (np i64) (ef i64) (rr i64)
+                   (bm (? u8-vec)) (src (? f32-vec)) (dist !f32-vec) (ids !i64-vec)) -> (pair f32-vec i64-vec)
+    (if (fx>= i nq) (cons dist ids)
+      (let* ((w (make-query ix q (fx* i d) d met bm src))
+             (hits (query-one w k np ef rr)) (base (fx* i k)))
+        (query-all ix q d met (fx+ i 1) nq k np ef rr bm src (emit-dist hits base met dist) (emit-label hits base ids)))))
+
+  ;; Search validates shape and cross-options before inspecting query bytes or allocating output tensors.
+  (def ann-index-search ((ix AnnIndex) (q f32-vec) (nq i64) (k i64) (np i64) (ef i64) (rr i64) (bm (? u8-vec)) (src (? f32-vec)))
+      -> (pair sym any)
+    (let* ((cfg (annindex-cfg ix)) (d (c/anncfg-d cfg)) (metric (c/anncfg-metric cfg))
+           (shape (c/ann-search-shape nq k (annindex-trained ix) (ann-index-size ix) d)))
+      (cond
+        ((eq (car shape) 'err) shape)
+        ((or (fx< np 1) (fx> np 1048576) (fx< ef 1) (fx> ef 65536) (fx< rr 0) (fx> rr 65536))
+         (c/ann-err "ERR_INVALID_ARG" "bad ANN_SEARCH option"))
+        ((and src (not (fx= (fxmod (len src) d) 0))) (c/ann-err "ERR_INVALID_ARG" "rerank_src numel must be rows*d"))
+        (t (let* ((options (c/ann-search-options cfg k np rr (if src (fx/ (len src) d) nil) (annindex-max-id ix)))
+                  (count (fx* nq k)))
+             (cond
+               ((eq (car options) 'err) options)
+               ((not (fx= (len q) (cdr shape))) (c/ann-err "ERR_INVALID_ARG" "ANN_SEARCH q must be a cpu f32 tensor of nq*d"))
+               ((not (ann-vec-finite? q)) (c/ann-err "ERR_INVALID_ARG" "ANN_SEARCH q has non-finite values"))
+               ((fx> count 33554432) (c/ann-err "ERR_OOM" "ANN_SEARCH output exceeds packed vector capacity"))
+               (t (c/ann-ok (query-all ix q d metric 0 nq k (cdr options) ef rr bm src
+                              (f32-vec-make count (if (eq metric 'l2) (n/f64-inf) (n/f64-ninf)))
+                              (i64-vec-make count -1)))))))))))

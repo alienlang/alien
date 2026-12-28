@@ -1,0 +1,883 @@
+;;; Runner: alien-run
+;;; ANN RPC parity for the CPU ext/ml/rt_ann_ops.h and CUDA ext/ml/rt_cuda_ann.h routers.
+;;; CPU numeric outputs and CUDA driver argument tapes come from standalone C probes.
+
+(import ann_cpu_contract :as c)
+(import ann_cpu_file :as f)
+(import ann_cpu_index :as ix)
+(import ann_cpu_router :as rt)
+(import ann_graph :as g)
+(import ann_rank :as rank)
+(import ann_gpu_runtime :as gpu)
+(import ann_gpu_plan :as gp)
+(import ann_gpu_launch :as gl)
+(import sh :as sh)
+(import str :as s)
+
+;; Use an assertion's result as a count and fail immediately with its unique name.
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "ANN assertion failed: " name))))
+
+;; Build the C oracle's four equally sized PQ training clusters.
+(def- pq-rows ((i i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i 512) out
+    (pq-rows (fx+ i 1) (f32-vec-set out i (f64 (fx* (fxshr i 7) 10))))))
+
+;; Each fixture uses one checked tensor slot lookup for each argument handle.
+(struct Mock (scores (list f64)) (labels (list i64)) (path str) (blob str) (fail-label bool))
+
+;; Build f32 inputs with the same row-major layout as the C fixture.
+(def- floats ((xs (list f64)) (i i64) (out !f32-vec)) -> f32-vec
+  (if (null xs) out (floats (cdr xs) (fx+ i 1) (f32-vec-set out i (car xs)))))
+
+;; Build label tensors as i64 rather than assuming host fixnum representation.
+(def- ints ((xs (list i64)) (i i64) (out !i64-vec)) -> i64-vec
+  (if (null xs) out (ints (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Compare the full score payload bit-for-bit, including infinity and signed zero.
+(def- scores-equal? ((v f32-vec) (xs (list f64)) (i i64)) -> bool
+  (if (null xs) (fx= i (len v))
+    (and (fx< i (len v)) (= (f64->f32-bits (f32-vec-ref v i)) (f64->f32-bits (car xs)))
+         (scores-equal? v (cdr xs) (fx+ i 1)))))
+
+;; Compare every label in output order and reject a wrong output extent.
+(def- ids-equal? ((v i64-vec) (xs (list i64)) (i i64)) -> bool
+  (if (null xs) (fx= i (len v))
+    (and (fx< i (len v)) (= (i64-vec-ref v i) (car xs)) (ids-equal? v (cdr xs) (fx+ i 1)))))
+
+(impl (rt/CpuAnnDriver Mock)
+  ;; Deterministic tensor fixture with missing, wrong-type, and non-finite inputs.
+  (def ann-get-tensor ((m Mock) (h int)) -> (? rt/AnnTensor)
+    (cond ((= h 101) (rt/F32Tensor (floats '(1.0 1.0 3.0 4.0 1.0 1.0) 0 (f32-vec-make 6 0.0))))
+          ((= h 102) (rt/I64Tensor (ints '(9 3 5) 0 (i64-vec-make 3 0))))
+          ((= h 103) (rt/F32Tensor (floats '(1.0 2.0) 0 (f32-vec-make 2 0.0))))
+          ((= h 104) (rt/U8Tensor (u8-vec-set (u8-vec-make 2 0) 0 32)))
+          ((= h 105) (rt/F32Tensor (floats '(0.0 0.0 0.0 0.0 10.0 10.0 10.0 10.0) 0 (f32-vec-make 8 0.0))))
+          ((= h 106) (rt/OtherTensor))
+          ((= h 107) (rt/F32Tensor (f32-vec-make 2 (f32-bits->f64 2139095040))))
+          ((= h 108) (rt/F32Tensor (f32-vec-make 0 0.0)))
+          ((= h 109) (rt/I64Tensor (i64-vec-make 1 -1)))
+          ((= h 110) (rt/F32Tensor (pq-rows 0 (f32-vec-make 512 0.0))))
+          ((= h 111) (rt/F32Tensor (f32-vec-make 1 0.0)))
+          ((= h 199) (error "ANN assertion failed: unexpected tensor lookup"))
+          (t nil)))
+  ;; Refuse malformed publications rather than returning a handle to a bad test result.
+  (def ann-put-tensor ((m Mock) (value rt/AnnTensor)) -> (pair sym any)
+    (match value
+      ((rt/F32Tensor v) (if (scores-equal? v (mock-scores m) 0) (c/ann-ok 201) (error (cat "ANN assertion failed: published scores: " (str v) " expected " (str (mock-scores m))))))
+      ((rt/I64Tensor v) (cond ((not (ids-equal? v (mock-labels m) 0)) (error "ANN assertion failed: published labels"))
+                            ((mock-fail-label m) (c/ann-err "ERR_OOM" "mock label allocation failed"))
+                            (t (c/ann-ok 202))))
+      (_ (error "ANN assertion failed: unexpected published dtype"))))
+  ;; Do not allow an unrelated allocation to be retired on search failure.
+  (def ann-drop-tensor ((m Mock) (h i64)) -> bool
+    (if (and (mock-fail-label m) (fx= h 201)) t (error "ANN assertion failed: unexpected retired handle")))
+  ;; File requests must resolve the expected path and carry the immutable fixture.
+  (def ann-read-file ((m Mock) (path str) (ro bool)) -> (pair sym any)
+    (if (equal (mock-path m) path) (c/ann-ok (mock-blob m)) (error "ANN assertion failed: unexpected read")))
+  ;; Compare the complete file payload against the expected bytes, not a prefix.
+  (def ann-write-file ((m Mock) (path str) (blob str)) -> (pair sym any)
+    (if (and (equal (mock-path m) path) (equal (mock-blob m) blob)) (c/ann-ok nil)
+      (error "ANN assertion failed: unexpected write"))))
+
+;; All error fixtures exercise the actual router from one unchanged registry.
+(def- errors ((m Mock) (reg rt/Registry) (xs (list any)) (n i64)) -> i64
+  (if (null xs) n
+    (let* ((row (car xs)) (result (rt/reply-result (rt/ann-dispatch m reg 1 nil (nth 1 row) (nth 2 row))))
+           (ok (equal result (c/ann-err (nth 3 row) (nth 4 row)))))
+      (errors m reg (cdr xs) (fx+ n (check (car row) ok))))))
+
+;; Exercise malformed create/load commands without contacting the driver.
+(def- initial-errors ((m Mock) (reg rt/Registry)) -> i64
+  (errors m reg
+    '(("create-arity" "ANN_CREATE" ("flat" "l2") "ERR_PARSE" "ANN_CREATE expects type metric d [k=v...]")
+      ("create-type-first" "ANN_CREATE" ("bad" "bad" "0") "ERR_PARSE" "unknown ANN index type")
+      ("create-metric-first" "ANN_CREATE" ("flat" "cosine" "0") "ERR_PARSE" "unknown ANN metric (l2|ip)")
+      ("create-dim-low" "ANN_CREATE" ("flat" "l2" "0") "ERR_INVALID_ARG" "ANN d out of range")
+      ("create-dim-high" "ANN_CREATE" ("flat" "l2" "65537") "ERR_INVALID_ARG" "ANN d out of range")
+      ("create-dim-first" "ANN_CREATE" ("flat" "l2" "bad" "bad") "ERR_INVALID_ARG" "ANN d out of range")
+      ("create-option-negative" "ANN_CREATE" ("flat" "l2" "2" "iters=-1") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-nlist-low" "ANN_CREATE" ("ivf_flat" "l2" "2" "nlist=0") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-nlist-high" "ANN_CREATE" ("ivf_flat" "l2" "2" "nlist=1048577") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-pq-shape" "ANN_CREATE" ("ivf_pq" "l2" "3" "m=2") "ERR_INVALID_ARG" "IVF-PQ needs nbits=8 and d divisible by m")
+      ("create-pq-bits" "ANN_CREATE" ("ivf_pq" "l2" "2" "m=2" "nbits=7") "ERR_INVALID_ARG" "IVF-PQ needs nbits=8 and d divisible by m")
+      ("create-m-low" "ANN_CREATE" ("flat" "l2" "2" "m=0") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-m-high" "ANN_CREATE" ("ivf_pq" "l2" "257" "m=257") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-store" "ANN_CREATE" ("ivf_pq" "l2" "2" "m=2" "store=2") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-hnsw-m-low" "ANN_CREATE" ("hnsw" "l2" "2" "hnsw_m=1") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-hnsw-m-high" "ANN_CREATE" ("hnsw" "l2" "2" "hnsw_m=257") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-efc-low" "ANN_CREATE" ("hnsw" "l2" "2" "efc=0") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-efc-high" "ANN_CREATE" ("hnsw" "l2" "2" "efc=65537") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-iters-high" "ANN_CREATE" ("flat" "l2" "2" "iters=1001") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("create-wide-seed-overflow" "ANN_CREATE" ("hnsw" "l2" "2" "seed=9223372036854775808") "ERR_INVALID_ARG" "bad ANN_CREATE option")
+      ("load-arity" "ANN_LOAD" () "ERR_PARSE" "ANN_LOAD expects path [mmap=0|1]")
+      ("load-mmap-first" "ANN_LOAD" ("relative" "mmap=-1") "ERR_INVALID_ARG" "bad ANN_LOAD option")
+      ("load-relative" "ANN_LOAD" ("relative") "ERR_INVALID_ARG" "ANN_LOAD path must be absolute")
+      ("missing-index" "ANN_FREE" () "ERR_PARSE" "ANN verb expects an index handle")
+      ("bad-index" "ANN_FREE" ("h:65") "ERR_PARSE" "bad ANN index handle")
+      ("handle-limit" "ANN_FREE" ("1152921504606846976") "ERR_STALE_HANDLE" "stale ANN index handle")) 0))
+
+;; Obtain the positive index handle and fail rather than continue with an invalid fixture.
+(def- value ((name str) (r rt/Reply)) -> str
+  (let ((res (rt/reply-result r)))
+    (if (eq (car res) 'ok) (cdr res) (error (cat "ANN assertion failed: fixture " name " " (str res))))))
+
+;; Lexical numeric bounds guard callers that use the structural rather than wire API.
+(def- contract-checks () -> i64
+  (+ (check "unsigned-max" (equal (c/ann-uint "18446744073709551615") 18446744073709551615))
+     (check "unsigned-overflow" (null (c/ann-uint "18446744073709551616")))
+     (check "unsigned-plus" (null (c/ann-uint "+1")))
+     (check "signed-min" (equal (c/ann-sint "-9223372036854775808") -9223372036854775808))
+     (check "signed-underflow" (null (c/ann-sint "-9223372036854775809")))
+     (check "leading-zeroes" (= (c/ann-uint "00000000000000000000000000001") 1))
+     (check "create-wide-seed-valid" (eq (car (c/ann-create-cfg '("hnsw" "l2" "2" "seed=9223372036854775807"))) 'ok))
+     (check "generation-wrap" (= (c/ann-next-generation 18014398509481983 17) 1))
+     (check "generation-max" (= (c/ann-encode-handle 63 18014398509481983) 1152921504606846975))
+     (check "slot-zero" (null (c/ann-lookup-slot 128)))
+     (check "slot-last" (equal (c/ann-lookup-slot 1152921504606846975) 63))))
+
+;; Check early shape, option and stale/dtype diagnostics after a successful add.
+(def- search-errors ((m Mock) (reg rt/Registry) (h str)) -> i64
+  (errors m reg
+    (list (list "search-shape-first" "ANN_SEARCH" (list h "199" "0" "2" "bad") "ERR_PARSE" "ANN_SEARCH expects index q nq k [k=v...]")
+          (list "search-topk-first" "ANN_SEARCH" (list h "199" "1" "4" "bad") "ERR_INVALID_ARG" "ANN_SEARCH needs 1 <= k <= min(ntotal, 65536)")
+          (list "search-nprobe-low" "ANN_SEARCH" (list h "199" "1" "2" "nprobe=0") "ERR_INVALID_ARG" "bad ANN_SEARCH option")
+          (list "search-ef-high" "ANN_SEARCH" (list h "199" "1" "2" "ef=65537") "ERR_INVALID_ARG" "bad ANN_SEARCH option")
+          (list "search-rerank-negative" "ANN_SEARCH" (list h "199" "1" "2" "rerank=-1") "ERR_INVALID_ARG" "bad ANN_SEARCH option")
+          (list "search-filter-first" "ANN_SEARCH" (list h "199" "1" "2" "filter=" "bad") "ERR_STALE_HANDLE" "ANN filter must be a live cpu u8 bitmap")
+          (list "search-rerank-first" "ANN_SEARCH" (list h "199" "1" "2" "rerank=2") "ERR_INVALID_ARG" "rerank only applies to ivf_pq")
+          (list "search-src-shape" "ANN_SEARCH" (list h "199" "1" "2" "rerank_src=111" "bad") "ERR_INVALID_ARG" "rerank_src numel must be rows*d")
+          (list "search-wrong-dtype" "ANN_SEARCH" (list h "102" "1" "2") "ERR_DTYPE" "ANN_SEARCH q must be a cpu f32 tensor of nq*d")
+          (list "search-wrong-size" "ANN_SEARCH" (list h "101" "1" "2") "ERR_INVALID_ARG" "ANN_SEARCH q must be a cpu f32 tensor of nq*d")
+          (list "search-non-finite" "ANN_SEARCH" (list h "107" "1" "2") "ERR_INVALID_ARG" "ANN_SEARCH q has non-finite values")
+          (list "flat-export" "ANN_EXPORT" (list h "centroids") "ERR_INVALID_ARG" "nothing to export (untrained or wrong type)")) 0))
+
+;; Run deterministic flat L2/IP, including a tie at the cutoff and an output rollback.
+(def- flat-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((new (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("flat" "l2" "2"))) (h (value "flat-create" new))
+         (r1 (rt/reply-registry new)) (train (rt/ann-dispatch m r1 1 nil "ANN_TRAIN" (list h "101" "3")))
+         (add (rt/ann-dispatch m (rt/reply-registry train) 1 nil "ANN_ADD" (list h "101" "3" "102")))
+         (r2 (rt/reply-registry add)) (info (rt/ann-dispatch m r2 1 nil "ANN_INFO" (list h)))
+         (l2 (make-mock '(1.0 1.0) '(5 9) "" "" nil))
+         (l2r (rt/ann-dispatch l2 r2 1 nil "ANN_SEARCH" (list h "h:103" "1" "2")))
+         (bm (make-mock (list 1.0 (f32-bits->f64 2139095040)) '(5 -1) "" "" nil))
+         (filtered (rt/ann-dispatch bm r2 1 nil "ANN_SEARCH" (list h "103" "1" "2" "filter=104")))
+         (fail (rt/ann-dispatch (make-mock '(1.0 1.0) '(5 9) "" "" t) r2 1 nil "ANN_SEARCH" (list h "103" "1" "2")))
+         (freed (rt/ann-dispatch m r2 1 nil "ANN_FREE" (list h)))
+         (again (rt/ann-dispatch m (rt/reply-registry freed) 1 nil "ANN_CREATE" '("flat" "ip" "2"))) (ip (value "flat-ip-create" again))
+         (iadd (rt/ann-dispatch m (rt/reply-registry again) 1 nil "ANN_ADD" (list ip "101" "3" "102")))
+         (ipm (make-mock '(11.0 3.0) '(3 5) "" "" nil))
+         (ipc (rt/ann-dispatch ipm (rt/reply-registry iadd) 1 nil "ANN_SEARCH" (list ip "103" "1" "2"))))
+    (+ (check "flat-first-handle" (equal h "65"))
+       (check "flat-train" (equal (value "flat-train" train) "3"))
+       (check "flat-add" (equal (value "flat-add" add) "3"))
+       (check "flat-info" (equal (value "flat-info" info) "type=flat metric=l2 d=2 ntotal=3 trained=1 readonly=0 nlist=1 pq_m=0 nbits=0 store=0 hnsw_m=0 efc=0 max_level=0 max_id=9 bytes=256"))
+       (check "flat-l2-publish" (equal (value "flat-search" l2r) "201 202"))
+       (check "flat-filter-publish" (equal (value "flat-filter" filtered) "201 202"))
+       (check "flat-label-first-error" (equal (rt/reply-result fail) (c/ann-err "ERR_OOM" "mock label allocation failed")))
+       (check "flat-free" (equal (value "flat-free" freed) ""))
+       (check "flat-reuse-slot" (equal ip "129"))
+       (check "flat-stale-generation" (equal (rt/reply-result (rt/ann-dispatch m (rt/reply-registry iadd) 1 nil "ANN_FREE" (list h)))
+                                            (c/ann-err "ERR_STALE_HANDLE" "stale ANN index handle")))
+       (check "flat-wrong-owner" (equal (rt/reply-result (rt/ann-dispatch m r2 2 nil "ANN_INFO" (list h)))
+                                      (c/ann-err "ERR_STALE_HANDLE" "stale ANN index handle")))
+       (check "flat-ip-publish" (equal (value "ip-search" ipc) "201 202"))
+       (search-errors m r2 h))))
+
+;; Compare the C-generated file extent and CRC, then exercise readonly load and re-save.
+(def- snapshot-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((cfg (cdr (c/ann-create-cfg '("flat" "l2" "2"))))
+         (x (floats '(1.0 1.0 3.0 4.0 1.0 1.0) 0 (f32-vec-make 6 0.0)))
+         (ids (ints '(9 3 5) 0 (i64-vec-make 3 0))) (ix (cdr (ix/ann-index-add (ix/ann-index-new cfg) x 3 ids)))
+         (saved (f/ann-save-bytes ix)) (blob (cdr saved)) (path "/flat.ann")
+         (io (make-mock '(1.0 1.0) '(5 9) path blob nil))
+         (ld (rt/ann-dispatch io reg 1 nil "ANN_LOAD" (list path "mmap=1"))) (h (value "snapshot-load" ld))
+         (r (rt/reply-registry ld)) (bad (cat (sub blob 0 20) "x" (sub blob 21 (len blob))))
+         (bad-io (make-mock nil nil path bad nil)))
+    (+ (check "snapshot-c-size" (and (eq (car saved) 'ok) (= (len blob) 592)))
+       (check "snapshot-c-crc" (= (bytes-u32-at blob 584) 3330217742))
+       (check "snapshot-c-order" (and (equal (sub blob 128 132) "LSIZ") (equal (sub blob 256 260) "IDS ") (equal (sub blob 384 388) "VECT")))
+       (check "snapshot-load-info" (equal (value "snapshot-info" (rt/ann-dispatch io r 1 nil "ANN_INFO" (list h)))
+         "type=flat metric=l2 d=2 ntotal=3 trained=1 readonly=1 nlist=1 pq_m=0 nbits=0 store=0 hnsw_m=0 efc=0 max_level=0 max_id=9 bytes=256"))
+       (check "snapshot-save-again" (equal (value "snapshot-save" (rt/ann-dispatch io r 1 nil "ANN_SAVE" (list h path))) "592"))
+       (check "snapshot-search" (equal (value "snapshot-search" (rt/ann-dispatch io r 1 nil "ANN_SEARCH" (list h "103" "1" "2"))) "201 202"))
+       (check "snapshot-checksum" (equal (rt/reply-result (rt/ann-dispatch bad-io reg 1 nil "ANN_LOAD" (list path))) (c/ann-err "ERR_IO" "checksum mismatch")))
+       (errors m r
+         (list (list "readonly-train-first" "ANN_TRAIN" (list h "199" "3") "ERR_INVALID_ARG" "index is read-only (mmap load)")
+               (list "readonly-add-parses-first" "ANN_ADD" (list h "bad" "3" "none") "ERR_PARSE" "ANN_ADD x must be a cpu f32 tensor of n*d")
+               (list "readonly-add-finite-first" "ANN_ADD" (list h "107" "1" "none") "ERR_INVALID_ARG" "ANN_ADD x has non-finite values")
+               (list "readonly-add" "ANN_ADD" (list h "101" "3" "none") "ERR_INVALID_ARG" "index is read-only (mmap load)")
+               (list "save-relative" "ANN_SAVE" (list h "relative") "ERR_INVALID_ARG" "ANN_SAVE path must be absolute")) 0))))
+
+;; Mirror C IVF training, add, centroid export and exact search over coarse lists.
+(def- ivf-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((mk (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("ivf_flat" "l2" "2" "nlist=2"))) (h (value "ivf-create" mk))
+         (r0 (rt/reply-registry mk)) (tr (rt/ann-dispatch m r0 1 nil "ANN_TRAIN" (list h "105" "4")))
+         (ad (rt/ann-dispatch m (rt/reply-registry tr) 1 nil "ANN_ADD" (list h "105" "4" "none"))) (r (rt/reply-registry ad))
+         (mock (make-mock '(5.0 5.0 145.0) '(0 1 2) "" "" nil))
+         (cent (make-mock '(4.9951171875 5.0048828125 5.0048828125 4.9951171875) nil "" "" nil)))
+    (+ (check "ivf-c-export" (equal (value "ivf-export" (rt/ann-dispatch cent r 1 nil "ANN_EXPORT" (list h "centroids"))) "201"))
+       (check "ivf-train" (equal (value "ivf-train" tr) "4"))
+       (check "ivf-add" (equal (value "ivf-add" ad) "4"))
+       (check "ivf-search" (equal (value "ivf-search" (rt/ann-dispatch mock r 1 nil "ANN_SEARCH" (list h "103" "1" "3" "nprobe=2"))) "201 202"))
+       (errors m r0
+         (list (list "ivf-untrained" "ANN_SEARCH" (list h "199" "1" "1") "ERR_INVALID_ARG" "index is not trained")
+               (list "ivf-train-small" "ANN_TRAIN" (list h "103" "1") "ERR_INVALID_ARG" "IVF training needs n >= nlist")
+               (list "ivf-untrained-save" "ANN_SAVE" (list h "/p") "ERR_INVALID_ARG" "cannot save an untrained index")
+               (list "ivf-untrained-add-zero" "ANN_ADD" (list h "108" "0" "none") "ERR_INVALID_ARG" "index must be trained before ANN_ADD")) 0)
+       (errors m r
+         (list (list "ivf-nprobe" "ANN_SEARCH" (list h "199" "1" "1" "nprobe=3") "ERR_INVALID_ARG" "nprobe must be <= nlist")
+               (list "ivf-retrain" "ANN_TRAIN" (list h "105" "4") "ERR_INVALID_ARG" "cannot retrain a non-empty IVF index")
+               (list "ivf-negative-id" "ANN_ADD" (list h "103" "1" "109") "ERR_RANGE" "ANN id out of range [0, 2^60)")) 0))))
+
+;; Check real stored PQ codes, exact reranking and legacy byte accounting.
+(def- pq-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((mk (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("ivf_pq" "l2" "2" "nlist=2" "m=2" "store=1"))) (h (value "pq-create" mk))
+         (r0 (rt/reply-registry mk)) (tr (rt/ann-dispatch m r0 1 nil "ANN_TRAIN" (list h "110" "256")))
+         (ad (rt/ann-dispatch m (rt/reply-registry tr) 1 nil "ANN_ADD" (list h "110" "256" "none"))) (r (rt/reply-registry ad))
+         (s (f32-bits->f64 1084288944)) (approx (make-mock (list s s) '(0 1) "" "" nil))
+         (exact (make-mock '(5.0 5.0) '(0 1) "" "" nil)))
+    (+ (check "pq-train" (equal (value "pq-train" tr) "256"))
+       (check "pq-add" (equal (value "pq-add" ad) "256"))
+       (check "pq-info" (equal (value "pq-info" (rt/ann-dispatch m r 1 nil "ANN_INFO" (list h)))
+         "type=ivf_pq metric=l2 d=2 ntotal=256 trained=1 readonly=0 nlist=2 pq_m=2 nbits=8 store=1 hnsw_m=0 efc=0 max_level=0 max_id=255 bytes=8736"))
+       (check "pq-approx" (equal (value "pq-approx" (rt/ann-dispatch approx r 1 nil "ANN_SEARCH" (list h "103" "1" "2" "nprobe=2"))) "201 202"))
+       (check "pq-rerank" (equal (value "pq-rerank" (rt/ann-dispatch exact r 1 nil "ANN_SEARCH" (list h "103" "1" "2" "nprobe=2" "rerank=3"))) "201 202"))
+       (errors m r0 (list (list "pq-train-min" "ANN_TRAIN" (list h "105" "4") "ERR_INVALID_ARG" "IVF-PQ training needs n >= 256")) 0)
+       (errors m r
+         (list (list "pq-rerank-small" "ANN_SEARCH" (list h "199" "1" "2" "rerank=1") "ERR_INVALID_ARG" "rerank must be >= k")
+               (list "pq-src-short" "ANN_SEARCH" (list h "199" "1" "1" "rerank=1" "rerank_src=105") "ERR_RANGE" "rerank_src has fewer rows than max id + 1")
+               (list "pq-src-needs-rerank" "ANN_SEARCH" (list h "199" "1" "1" "rerank_src=105") "ERR_INVALID_ARG" "rerank_src requires rerank > 0")) 0))))
+
+;; Compare a generated graph or PQ snapshot against the C oracle's extent and CRC.
+(def- codec-index-checks ((kind str) (opts (list str)) (x f32-vec) (ids (? i64-vec)) (n i64)
+                          (bytes i64) (crc i64) (footprint i64)) -> i64
+  (let* ((cfg (cdr (c/ann-create-cfg (append (list kind "l2" "2") opts))))
+         (tr (ix/ann-index-train (ix/ann-index-new cfg) x n))
+         (ix (cdr (ix/ann-index-add (cdr tr) x n ids)))
+         (b (cdr (f/ann-save-bytes ix))))
+    (+ (check (cat kind " snapshot C extent") (fx= (len b) bytes))
+       (check (cat kind " snapshot C CRC") (fx= (bytes-u32-at b (fx- bytes 8)) crc))
+       (let* ((hd (f/ann-load-header b)) (r (if (eq (car hd) 'ok) (f/ann-load-index (cdr hd) nil) hd)))
+         (if (eq (car r) 'err) (error (cat "ANN assertion failed: snapshot load " kind " " (str r)))
+           (+ (check (cat kind " snapshot loaded bytes") (fx= (ix/ann-index-bytes (cdr r)) footprint))
+              (check (cat kind " snapshot round trip") (equal (f/ann-save-bytes (cdr r)) (c/ann-ok b)))))))))
+
+;; Verify graph topology is exercised by construction and ranked traversal of a nonempty graph.
+(def- graph-checks ((m Mock) (reg rt/Registry)) -> i64
+  (let* ((mk (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("hnsw" "l2" "2" "hnsw_m=2" "efc=8"))) (h (value "graph-create" mk))
+         (ad (rt/ann-dispatch m (rt/reply-registry mk) 1 nil "ANN_ADD" (list h "101" "3" "102"))) (r (rt/reply-registry ad))
+         (mock (make-mock '(1.0 1.0 8.0) '(5 9 3) "" "" nil)))
+    (+ (check "graph-add" (equal (value "graph-add" ad) "3"))
+       (check "graph-info" (equal (value "graph-info" (rt/ann-dispatch m r 1 nil "ANN_INFO" (list h)))
+         "type=hnsw metric=l2 d=2 ntotal=3 trained=1 readonly=0 nlist=0 pq_m=0 nbits=0 store=0 hnsw_m=2 efc=8 max_level=1 max_id=9 bytes=49172"))
+       (check "graph-search" (equal (value "graph-search" (rt/ann-dispatch mock r 1 nil "ANN_SEARCH" (list h "103" "1" "3"))) "201 202")))))
+
+;; Build the same indexes as the standalone C oracle, failing before using a bad fixture.
+(def- fixture-index ((cfg (list str)) (x f32-vec) (train (? f32-vec)) (n i64) (ids (? i64-vec))) -> ix/AnnIndex
+  (let* ((parsed (c/ann-create-cfg cfg)) (index (ix/ann-index-new (cdr parsed)))
+         (d (c/anncfg-d (ix/annindex-cfg index)))
+         (tr (if train (ix/ann-index-train index train (fx/ (len train) d)) (c/ann-ok index)))
+         (ad (if (eq (car tr) 'ok) (ix/ann-index-add (cdr tr) x n ids) tr)))
+    (if (eq (car ad) 'ok) (cdr ad) (error (cat "ANN assertion failed: fixture " (str cfg) " " (str ad))))))
+
+;; Build wide test vectors with deliberately nonzero lanes above dimension 15.
+(def- wide-value ((row i64) (j i64)) -> f64
+  (f64+ (f64 (fx- (fxmod (fx+ (fx* (fx* row (fx+ j 5)) 17) (fx* (fx* j j) 7)) 61) 30))
+        (if (fx>= j 16) (f64* (f64 (fx+ row 1)) 0.25) 0.0)))
+
+;; Four separated clusters give the small IVF case exactly two live rows per list.
+(def- cluster-value ((row i64) (j i64)) -> f64
+  (f64+ (if (fx= (fxmod j 4) (fxmod row 4)) 40.0 0.0)
+        (f64* (f64 (fx- (fxmod (fx+ (fx/ row 4) (fx* j 3)) 7) 3)) 0.25)))
+
+;; Build row-major data, distinct perturbed queries, or an independent external rerank slab.
+(def- wide-rows ((mode sym) (i i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i (len out)) out
+    (let* ((row (fx/ i 24)) (j (fxmod i 24))
+           (delta (f64* (f64 (fx- (fxmod j 5) 2)) 0.125))
+           (v (cond ((eq mode 'q) (f64+ (wide-value (nth row '(1 11 23 37)) j) delta))
+                    ((eq mode 'cq) (f64+ (cluster-value row j) delta))
+                    ((eq mode 'cluster) (cluster-value row j))
+                    ((eq mode 'src) (f64* (wide-value (fx- 255 row) j) 0.5))
+                    (t (wide-value row j)))))
+      (wide-rows mode (fx+ i 1) (f32-vec-set out i v)))))
+
+;; Reverse external IDs to exercise HNSW's by-id result heap rather than position order.
+(def- wide-ids ((i i64) (out !i64-vec)) -> i64-vec
+  (if (fx>= i 48) out (wide-ids (fx+ i 1) (i64-vec-set out i (fx- 47 i)))))
+
+;; Compare the exact C f32 bits, without a second float rounding in the fixture.
+(def- score-bits-equal? ((score f32-vec) (bits (list i64)) (i i64)) -> bool
+  (if (null bits) (fx= i (len score))
+    (and (fx< i (len score)) (fx= (f64->f32-bits (f32-vec-ref score i)) (car bits))
+         (score-bits-equal? score (cdr bits) (fx+ i 1)))))
+
+;; Compare all four query rows, including result extents and exact output order.
+(def- wide-search ((name str) (index ix/AnnIndex) (q f32-vec) (k i64) (np i64)
+                   (rr i64) (bm (? u8-vec)) (src (? f32-vec)) (bits (list i64)) (ids (list i64))) -> i64
+  (let* ((res (ix/ann-index-search index q 4 k np 48 rr bm src)) (out (cdr res)))
+    (+ (check (cat name " scores") (and (eq (car res) 'ok) (score-bits-equal? (car out) bits 0)))
+       (check (cat name " ids") (and (eq (car res) 'ok) (ids-equal? (cdr out) ids 0))))))
+
+;; Count saturated rows separately at level 0 and upper layers to pin diversity coverage.
+(def- full-links ((graph g/Graph) (i i64) (lv i64) (upper bool) (count i64)) -> i64
+  (cond ((fx= i 48) count)
+        ((and upper (fx> lv (pvec-ref (g/graph-levels graph) i))) (full-links graph (fx+ i 1) 1 upper count))
+        (t (let* ((row (g/graph-link-row graph i lv))
+                  (next (if (fx= (len row) (if upper 4 8)) (fx+ count 1) count)))
+             (if upper (full-links graph i (fx+ lv 1) upper next) (full-links graph (fx+ i 1) 0 upper next))))))
+
+;; Connect every ground node so the tie fixture visits all 48 candidates regardless of build edges.
+(def- tie-ring ((graph g/Graph) (i i64)) -> g/Graph
+  (if (fx= i 48) graph (tie-ring (g/graph-put-row graph i 0 (list (fxmod (fx+ i 1) 48))) (fx+ i 1))))
+
+;; C visits all 48 equal keys. Its k=1 selection keeps position 8; a full heapsort gives 9.
+(def- graph-selection-check () -> i64
+  (let* ((x (f32-vec-make 1152 0.0)) (ids (i64-vec-make 48 0))
+         (ix (fixture-index '("hnsw" "l2" "24" "hnsw_m=4" "efc=48") x nil 48 ids))
+         (graph (tie-ring (ix/annindex-graph ix) 0))
+         (hits (g/graph-find (ix/annindex-cfg ix) graph (ix/annindex-rows ix) x 0 1 48 nil)))
+    (check "HNSW top-1 C tie position without full ef sort"
+           (and (fx= (len hits) 1) (fx= (rank/hit-pos (car hits)) 8)
+                (fx= (rank/hit-id (car hits)) 0) (f64= (rank/hit-score (car hits)) 0.0)))))
+
+;; C's wide goldens use nq=4, k=4 and d=24, with eight total IVF-flat rows.
+(def- wide-ivf-checks () -> i64
+  (let* ((cl (wide-rows 'cluster 0 (f32-vec-make 6144 0.0)))
+         (small (wide-rows 'cluster 0 (f32-vec-make 192 0.0)))
+         (q (wide-rows 'cq 0 (f32-vec-make 96 0.0)))
+         (src (wide-rows 'src 0 (f32-vec-make 6144 0.0)))
+         (ivf (fixture-index '("ivf_flat" "l2" "24" "nlist=4") small small 8 nil))
+         (pq (fixture-index '("ivf_pq" "ip" "24" "nlist=4" "m=3") (wide-rows 'cluster 0 (f32-vec-make 1152 0.0)) cl 48 nil)))
+    (+ (wide-search "wide IVF three probes" ivf q 4 3 0 nil nil
+         '(1060634624 1094680576 1184220528 1184226288 1060634624 1094680576 1184225648 1184230768
+           1060634624 1094680576 1184230768 1184236528 1060634624 1094680576 1184241008 1184246128)
+         '(0 4 3 7 1 5 3 2 2 6 3 7 3 7 2 1))
+       (wide-search "wide PQ IP centroid start" pq q 4 3 0 nil nil
+         '(1175881195 1175873568 1175864055 1175864055 1175849856 1175849856 1175838656 1175838656
+           1175904318 1175894774 1175894774 1175883467 1175869376 1175869376 1175859520 1175859520)
+         '(20 24 0 28 9 37 13 41 26 2 30 6 15 43 19 47))
+       (wide-search "wide PQ IP external rerank" pq q 4 3 8 nil src
+         '(1162591488 1161768192 1160845824 1160371712 1162790784 1159272320 1158392448 1157682560
+           1167723648 1160838656 1159518208 1158022400 1161418624 1161299840 1158619776 1157825664)
+         '(4 28 8 20 37 13 25 41 14 34 30 10 31 3 27 47)))))
+
+;; Exercise upper-layer greedy descent with ef=4 well below n=128 rows (mutating descend->start fails).
+(def- wide-hnsw-descend-rows ((n i64) (i i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i (fx* n 24)) out
+    (wide-hnsw-descend-rows n (fx+ i 1) (f32-vec-set out i (wide-value (fx/ i 24) (fxmod i 24))))))
+
+(def- wide-hnsw-descend-q ((rows (list i64)) (r i64) (j i64) (out !f32-vec)) -> f32-vec
+  (cond
+    ((null rows) out)
+    ((fx>= j 24) (wide-hnsw-descend-q (cdr rows) (fx+ r 1) 0 out))
+    (t
+     (let ((delta (f64* (f64 (fx- (fxmod j 5) 2)) 0.125)))
+       (wide-hnsw-descend-q rows r (fx+ j 1)
+         (f32-vec-set out (fx+ (fx* r 24) j) (f64+ (wide-value (car rows) j) delta)))))))
+
+(def- wide-hnsw-descend-check () -> i64
+  (let* ((x (wide-hnsw-descend-rows 128 0 (f32-vec-make 3072 0.0)))
+         (q (wide-hnsw-descend-q '(3 41 87 119) 0 0 (f32-vec-make 96 0.0)))
+         (ix (fixture-index '("hnsw" "l2" "24" "hnsw_m=2" "efc=12") x nil 128 nil))
+         (g (ix/annindex-graph ix))
+         (res (ix/ann-index-search ix q 4 4 1 4 0 nil nil))
+         (out (cdr res))
+         (bits '(1175479264 1175882720 1176151520 1176247008 1060634624 1156097792 1173748160 1175544544
+                 1176782816 1177880800 1178064352 1178375648 1060634624 1156097792 1173937088 1175546080))
+         (ids '(39 32 11 6 41 102 62 123 72 84 57 11 119 58 118 113)))
+    (+ (check "wide HNSW upper layers present" (fx>= (g/graph-max-layer g) 2))
+       (check "wide HNSW greedy descent ef=4 scores" (and (eq (car res) 'ok) (score-bits-equal? (car out) bits 0)))
+       (check "wide HNSW greedy descent ef=4 ids" (and (eq (car res) 'ok) (ids-equal? (cdr out) ids 0))))))
+
+;; A C snapshot CRC pins graph topology and order even where ef=48 makes search exact.
+(def- wide-graph-checks () -> i64
+  (let* ((x (wide-rows 'wide 0 (f32-vec-make 1152 0.0))) (q (wide-rows 'q 0 (f32-vec-make 96 0.0)))
+         (ids (wide-ids 0 (i64-vec-make 48 0))) (flat (fixture-index '("flat" "l2" "24") x nil 48 ids))
+         (ix (fixture-index '("hnsw" "l2" "24" "hnsw_m=4" "efc=40") x nil 48 ids))
+         (g (ix/annindex-graph ix)) (blob (cdr (f/ann-save-bytes ix)))
+         (bm (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6 36) 0 73) 1 146) 3 73) 4 146))
+         (bits '(1060634624 1175284960 1176284128 1176311264 1060634624 1173935552 1174433760 1174481888
+                 1060634624 1174489568 1176622304 1177046496 1060634624 1174880992 1176990176 1179040480))
+         (labels '(46 27 15 30 36 15 34 24 24 36 28 29 10 9 37 2)))
+    (+ (wide-search "wide flat distinct queries" flat q 4 1 0 nil nil bits labels)
+       (wide-search "wide HNSW L16 stride" ix q 4 1 0 nil nil bits labels)
+       (wide-search "wide HNSW filtered" ix q 4 1 0 bm nil
+         '(1175284960 1176284128 1176311264 1176330976 1060634624 1173935552 1174481888 1176734176
+           1060634624 1174489568 1177839840 1178403808 1174880992 1179401440 1179785696 1180337120)
+         '(27 15 30 6 36 15 24 21 24 36 21 30 9 3 24 0))
+       (wide-search "wide HNSW top-1" ix q 1 1 0 nil nil '(1060634624 1060634624 1060634624 1060634624) '(46 36 24 10))
+       (check "wide HNSW diversity C topology CRC" (and (fx= (len blob) 7568) (fx= (bytes-u32-at blob 7560) 3618207596)))
+       (check "wide HNSW saturated ground and upper rows"
+              (and (fx= (g/graph-max-layer g) 2) (fx= (full-links g 0 0 nil 0) 12) (fx= (full-links g 0 1 t 0) 1)))
+       (wide-hnsw-descend-check))))
+
+;; Locate a field relative to the start of a section in a known-good v1 fixture.
+(def- fixture-section ((body str) (tag str) (off i64)) -> i64
+  (cond ((fx>= off (len body)) (error (cat "ANN assertion failed: missing fixture section " tag)))
+        ((equal tag (sub body off (fx+ off 4))) off)
+        (t (let* ((size (bytes-u64-at body (fx+ off 8))) (next (+ off 64 size 63)))
+             (fixture-section body tag (fxand next -64))))))
+
+;; Write little-endian fixture fields and the recomputed CRC32C trailer (never reuse the original CRC).
+(def- malformed-snapshot ((blob str) (tag str) (relative i64) (width i64) (v int)) -> str
+  (let* ((base (sub blob 0 (fx- (len blob) 16)))
+         (body (cond ((fx< width 0) (sub base 0 (fx- (len base) 64)))
+                     ((fx= width 0) (cat base (s/hex-to-bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
+                     (t (let* ((off (if (equal tag "") relative (fx+ relative (fixture-section base tag 128))))
+                               (word (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) v))))
+                          (cat (sub base 0 off) (sub word 0 width) (sub base (fx+ off width) (len base)))))))
+         (size (fx+ (len body) 16)) (crc (bytes-crc32c body 0 (len body)))
+         (tail (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 16) size) crc)))
+    (cat body (strbuf-to-str (strbuf-push-str! tail "AEND")))))
+
+;; C oracle columns: kind, name, section (empty for header), relative offset, width, bits, wire code/text, CRC32C.
+;; Width 0 adds an aligned trailing block; width -1 removes one without changing the VECT extent.
+(def- malformed-golden () -> (list any)
+  '((flat "trailing-bytes" "" 0 0 0 "ERR_IO" "trailing bytes after last section" 2575476932)
+    (flat "d-zero" "" 24 8 0 "ERR_IO" "bad d or ntotal" 1289646421)
+    (flat "d-over" "" 24 8 65537 "ERR_IO" "bad d or ntotal" 1336483964)
+    (flat "ntotal-negative" "" 32 8 18446744073709551615 "ERR_IO" "bad d or ntotal" 747938895)
+    (flat "ntotal-over" "" 32 8 2147483584 "ERR_IO" "bad d or ntotal" 806179749)
+    (flat "bad-magic" "" 0 4 0 "ERR_IO" "bad magic or version" 2590141355)
+    (flat "bad-version" "" 8 4 2 "ERR_IO" "bad magic or version" 2941894594)
+    (flat "bad-type" "" 12 4 4 "ERR_IO" "bad type, metric or flags" 1429494652)
+    (flat "bad-metric" "" 16 4 2 "ERR_IO" "bad type, metric or flags" 1582794090)
+    (flat "flags-range" "" 20 4 2 "ERR_IO" "bad type, metric or flags" 2578779165)
+    (flat "flags-flat" "" 20 4 1 "ERR_IO" "bad flags or PQ header" 1802248703)
+    (flat "iters-over" "" 112 8 1001 "ERR_IO" "bad iters" 2472608467)
+    (flat "iters-negative" "" 112 8 18446744073709551615 "ERR_IO" "bad iters" 3210038583)
+    (flat "flat-nlist" "" 40 8 2 "ERR_IO" "bad nlist" 4142114378)
+    (flat "sizes-tag" "LSIZ" 0 4 0 "ERR_IO" "bad LSIZ section" 1132752616)
+    (flat "ids-tag" "IDS " 0 4 0 "ERR_IO" "bad IDS section" 3045980259)
+    (flat "negative-id" "IDS " 64 8 18446744073709551615 "ERR_IO" "bad id" 1018719261)
+    (flat "vectors-nan" "VECT" 64 4 2143289344 "ERR_IO" "non-finite vectors" 56028197)
+    (flat "vectors-inf" "VECT" 64 4 2139095040 "ERR_IO" "non-finite vectors" 418903173)
+    (flat "vectors-extent-overflow" "VECT" 8 8 18446744073709551615 "ERR_IO" "bad VECT section" 2208932121)
+    (flat "vectors-short-body" "" 0 -1 0 "ERR_IO" "bad VECT section" 1890840316)
+    (ivf "trailing-bytes" "" 0 0 0 "ERR_IO" "trailing bytes after last section" 1480369053)
+    (ivf "nlist-zero" "" 40 8 0 "ERR_IO" "bad nlist" 2107633992)
+    (ivf "nlist-over" "" 40 8 1048577 "ERR_IO" "bad nlist" 1470091240)
+    (ivf "centroid-tag" "CENT" 0 4 0 "ERR_IO" "bad CENT section" 3258244776)
+    (ivf "centroid-nan" "CENT" 64 4 2143289344 "ERR_IO" "non-finite centroids" 3156420472)
+    (ivf "list-size-over" "LSIZ" 64 8 100 "ERR_IO" "bad list size" 3682206149)
+    (ivf "list-size-negative" "LSIZ" 64 8 18446744073709551615 "ERR_IO" "bad list size" 2836290306)
+    (ivf "list-size-sum" "LSIZ" 64 8 0 "ERR_IO" "list sizes do not sum to ntotal" 3880119513)
+    (pq "trailing-bytes" "" 0 0 0 "ERR_IO" "trailing bytes after last section" 327739222)
+    (pq "pq-m-zero" "" 48 8 0 "ERR_IO" "bad PQ header" 394812704)
+    (pq "pq-m-divisor" "" 48 8 5 "ERR_IO" "bad PQ header" 1133211888)
+    (pq "pq-bits" "" 56 8 7 "ERR_IO" "bad PQ header" 1353669091)
+    (pq "codebook-tag" "CBK " 0 4 0 "ERR_IO" "bad CBK section" 2756666899)
+    (pq "codebook-inf" "CBK " 64 4 2139095040 "ERR_IO" "non-finite codebooks" 1006979779)
+    (pq "code-tag" "CODE" 0 4 0 "ERR_IO" "bad CODE section" 2339995104)
+    (pq "raw-tag" "RAW " 0 4 0 "ERR_IO" "bad RAW section" 2577946713)
+    (pq "raw-nan" "RAW " 64 4 2143289344 "ERR_IO" "non-finite RAW vectors" 3841349663)
+    (graph "trailing-bytes" "" 0 0 0 "ERR_IO" "trailing bytes after last section" 4254901925)
+    (graph "graph-m0" "" 72 8 7 "ERR_IO" "bad HNSW header" 2577288691)
+    (graph "graph-entry-range" "" 96 8 3 "ERR_IO" "bad HNSW header" 2058713177)
+    (graph "graph-vector-tag" "VECR" 0 4 0 "ERR_IO" "bad HNSW vector/level/link0 section" 1549267330)
+    (graph "graph-level-tag" "LEVL" 0 4 0 "ERR_IO" "bad HNSW vector/level/link0 section" 763216835)
+    (graph "graph-link0-tag" "LNK0" 0 4 0 "ERR_IO" "bad HNSW vector/level/link0 section" 1596518483)
+    (graph "graph-vector-inf" "VECR" 64 4 4286578688 "ERR_IO" "non-finite HNSW vectors" 596663127)
+    (graph "graph-level" "LEVL" 64 4 25 "ERR_IO" "bad HNSW level" 2282946067)
+    (graph "graph-entry-level" "LEVL" 68 4 0 "ERR_IO" "bad HNSW entry level" 2465977973)
+    (graph "graph-upper-tag" "LNKU" 0 4 0 "ERR_IO" "bad LNKU section" 1124880359)
+    (graph "graph-neighbor-count" "LNK0" 64 4 5 "ERR_IO" "bad HNSW link count" 3760675319)
+    (graph "graph-neighbor-range" "LNK0" 68 4 3 "ERR_IO" "bad HNSW link" 3571738028)
+    (graph "graph-upper-count" "LNKU" 64 4 3 "ERR_IO" "bad HNSW upper link count" 728094906)
+    (graph "graph-upper-target-level" "LNKU" 64 8 1 "ERR_IO" "bad HNSW upper link" 3279423166)
+    (graph "graph-upper-target-range" "LNKU" 64 8 12884901889 "ERR_IO" "bad HNSW upper link" 1572137555)
+    (graph "graph-negative-id" "IDS " 64 8 18446744073709551615 "ERR_IO" "bad id" 1390805390)))
+
+;; Each rejected file must have the same valid CRC as C and return the exact C result through ANN_LOAD.
+(def- malformed-rows ((reg rt/Registry) (bases (map sym str)) (rows (list any)) (count i64)) -> i64 !try
+  (if (null rows) count
+    (let* ((row (car rows)) (kind (car row)) (name (cat "snapshot " (str kind) " " (nth 1 row)))
+           (blob (malformed-snapshot (get-or bases kind "") (nth 2 row) (nth 3 row) (nth 4 row) (nth 5 row)))
+           (crc (check (cat name " valid C CRC32C") (fx= (bytes-u32-at blob (fx- (len blob) 8)) (nth 8 row))))
+           (m (make-mock nil nil "/malformed.ann" blob nil))
+           (r (xa-try (lambda () (rt/reply-result (rt/ann-dispatch m reg 1 nil "ANN_LOAD" '("/malformed.ann"))))))
+           (why (check name (and (eq (at r 0) 'ok) (equal (at r 1) (c/ann-err (nth 6 row) (nth 7 row)))))))
+      (malformed-rows reg bases (cdr rows) (+ count crc why)))))
+
+;; Reuse small valid snapshots with all section types, including stored PQ raw rows and upper HNSW links.
+(def- malformed-checks ((reg rt/Registry)) -> i64 !try
+  (let* ((tiny (floats '(1.0 1.0 3.0 4.0 1.0 1.0) 0 (f32-vec-make 6 0.0)))
+         (iv (floats '(0.0 0.0 0.0 0.0 10.0 10.0 10.0 10.0) 0 (f32-vec-make 8 0.0)))
+         (pv (pq-rows 0 (f32-vec-make 512 0.0))) (ids (ints '(9 3 5) 0 (i64-vec-make 3 0)))
+         (flat (fixture-index '("flat" "l2" "2") tiny nil 3 ids))
+         (ivf (fixture-index '("ivf_flat" "l2" "2" "nlist=2") iv iv 4 nil))
+         (pq (fixture-index '("ivf_pq" "l2" "2" "nlist=2" "m=2" "store=1") pv pv 256 nil))
+         (graph (fixture-index '("hnsw" "l2" "2" "hnsw_m=2" "efc=8") tiny nil 3 ids)))
+    (malformed-rows reg (map 'flat (cdr (f/ann-save-bytes flat)) 'ivf (cdr (f/ann-save-bytes ivf))
+                              'pq (cdr (f/ann-save-bytes pq)) 'graph (cdr (f/ann-save-bytes graph)))
+      (malformed-golden) 0)))
+
+;; CUDA captures every driver interaction in a private tape, including module binding and cleanup.
+(struct CudaMock (file str) (layout str) (failure str) (status i64) (slots (map i64 gp/Slot)))
+
+;; Keep fixture defaults separate from the precise slot overrides used for refusals.
+(def- cuda-mock ((file str) (layout str) (failure str) (status i64)) -> CudaMock
+  (make-cudamock file layout failure status (map)))
+
+;; Match the C fixture's dtype sizes while retaining high-bit unsigned device addresses.
+(def- cuda-slot ((h i64) (dt i64) (n int) (ptr int) (span int)) -> gp/Slot
+  (gp/make-slot dt (cond ((fx= dt 8) 2) ((fx= dt 9) 1) (t 4)) n ptr span 0 h))
+
+;; Allocate spaced mock addresses, without allocating the described buffers.
+(def- cuda-pointer ((h i64)) -> int
+  (+ -9223372036854775808 (fx* (fx- h 16384) 1048576)))
+
+;; C uses these sixteen names and this order when binding the emitter's functions.
+(def- c-kernel-names () -> (list str)
+  '("ann_qknorm_rope_split_bf16" "ann_attn_merge_lse_bf16" "ann_pool_l2norm_bf16" "ann_rerank_score_bf16"
+    "ann_topk_stage1_f32" "ann_topk_merge_f32" "ann_quant_query_sq8" "ann_ivf_count"
+    "ann_ivf_prefix_sum" "ann_ivf_scatter_sq8" "ann_ivf_sq8_scan_single" "ann_ivf_group_scatter"
+    "ann_ivf_sq8_scan_multi" "ann_kmeans_accum_bf16" "ann_kmeans_norm_bf16" "ann_gen_clustered_bf16"))
+
+;; Names are matched without using the implementation's emitter metadata as the reference.
+(def- c-kernel-handle ((name str) (names (list str)) (n i64)) -> i64
+  (cond ((null names) (error (cat "ANN assertion failed: unexpected kernel " name)))
+        ((equal name (car names)) n) (t (c-kernel-handle name (cdr names) (fx+ n 1)))))
+
+;; Log each call before returning the injected status, so unexpected cleanup is also detected.
+(def- event! ((m CudaMock) (line str)) -> i64 !fs
+  (if (append-file (cudamock-file m) (cat line "\n"))
+    (if (and (fx> (len (cudamock-failure m)) 0) (fx= (string-find line (cudamock-failure m) 0) 0)) (cudamock-status m) 0)
+    (error "ANN assertion failed: cannot append driver tape")))
+
+;; Encode exact argument bytes with per-argument boundaries as in the CUDA C oracle.
+(def- hex-args ((xs (list str)) (first bool)) -> str
+  (if (null xs) "" (cat (if first "" ",") (s/bytes-to-hex (car xs)) (hex-args (cdr xs) nil))))
+
+(impl (gpu/CudaAnnDriver CudaMock !fs)
+  ;; Store pointers as signed high-bit encodings while preserving the unsigned C pointer pattern.
+  (def gpu-slot ((m CudaMock) (h i64)) -> (? gp/Slot) !fs
+    (let* ((i (fx- h 16385)) (d (cudamock-layout m)) (override (map-get (cudamock-slots m) h)))
+      (cond (override override)
+            ((or (fx< i 0) (fx>= i (len d))) nil)
+            ((fx= (byte d i) 120) (error "ANN assertion failed: optional zero handle fetched"))
+            (t (cuda-slot h (fx- (byte d i) 48) 65536 (cuda-pointer h) 16)))))
+  ;; Allocation, free and memcpy record exact unsigned addresses, extents, and stream.
+  (def gpu-alloc ((m CudaMock) (bytes int)) -> (pair i64 int) !fs
+    (cons (event! m (cat "A|" (str bytes)))
+      (if (equal (cudamock-failure m) "null alloc") 0 -9223372036854775552)))
+  (def gpu-free ((m CudaMock) (ptr int)) -> i64 !fs
+    (event! m (cat "F|" (str (u64+ ptr 0)))))
+  (def gpu-copy ((m CudaMock) (dst int) (src int) (bytes int) (stream int)) -> i64 !fs
+    (event! m (cat "C|" (str (u64+ dst 0)) "|" (str (u64+ src 0)) "|" (str bytes) "|" (str stream))))
+  (def gpu-set32 ((m CudaMock) (dst int) (v i64) (words int) (stream int)) -> i64 !fs
+    (event! m (cat "S|" (str (u64+ dst 0)) "|" (str v) "|" (str words) "|" (str stream))))
+  ;; Fail hard on the wrong function handle as well as mismatched name, geometry or arguments.
+  (def gpu-launch ((m CudaMock) (fn int) (call gl/GpuCall) (stream int)) -> i64 !fs
+    (match call
+      ((gl/GpuLaunch n gx gy gz bx by bz sm raw)
+       (if (not (= fn (c-kernel-handle n (c-kernel-names) 1))) (error "ANN assertion failed: wrong kernel handle")
+         (event! m (cat "L|" n "|" (str gx) "," (str gy) "," (str gz) "|" (str bx) "," (str by) "," (str bz)
+                   "|" (str sm) "|" (str stream) "|" (hex-args raw t)))))
+      (_ (error "ANN assertion failed: nonlaunch in CUDA launch driver"))))
+  ;; The owner stream is visible; invoking context sync is not interchangeable.
+  (def gpu-stream-sync ((m CudaMock) (stream int)) -> i64 !fs (event! m (cat "D|" (str stream))))
+  (def gpu-context-sync ((m CudaMock)) -> i64 !fs (event! m "CTX"))
+  (def gpu-capture-state ((m CudaMock) (stream int)) -> i64 !fs (event! m (cat "Q|" (str stream))))
+  ;; Require a nonempty emitted module and validate every binding against C's name order.
+  (def gpu-load ((m CudaMock) (ptx str)) -> (pair i64 int) !fs
+    (if (fx> (len ptx) 0) (cons (event! m "M") 71) (error "ANN assertion failed: empty emitted PTX")))
+  (def gpu-bind ((m CudaMock) (mod int) (name str)) -> (pair i64 int) !fs
+    (if (= mod 71) (cons (event! m (cat "B|" name)) (c-kernel-handle name (c-kernel-names) 1))
+      (error "ANN assertion failed: incorrect module handle")))
+  (def gpu-unload ((m CudaMock) (mod int)) -> i64 !fs (event! m (cat "U|" (str mod)))))
+
+;; For launch-oracle fixtures, C token handles encode the matching tensor's slot and generation.
+(def- cuda-tokens ((layout str) (i i64) (view bool) (scalars (list str))) -> (list str)
+  (if (fx>= i (len layout)) scalars
+    (cons (cond ((fx= (byte layout i) 120) "0") ((and view (fx= i 0)) "16385+8") (t (str (fx+ 16385 i))))
+          (cuda-tokens layout (fx+ i 1) view scalars))))
+
+;; A test resets its own tape and must never ignore an I/O failure.
+(def- reset-tape! ((file str)) -> bool !fs
+  (or (write-file file "") (error "ANN assertion failed: cannot reset driver tape")))
+
+;; The C probe emits newline-terminated driver lines, not a digest of the tape.
+(def- lines ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (lines (cdr xs)))))
+
+;; Check exact order, including complete absence of unexpected calls or trailing driver events.
+(def- tape-check! ((name str) (file str) (expected str)) -> i64 !fs-ro
+  (let ((actual (read-file file)))
+    (if (equal actual expected) 1
+      (error (cat "ANN assertion failed: " name "\nexpected:\n" expected "actual:\n" (str actual))))))
+
+;; Each fixture compares the whole recorded tape, then the exact wire result.
+(def- cuda-fixtures! ((file str) (st gpu/GpuState) (xs (list any)) (n i64)) -> i64 (!fs !fs-ro)
+  (if (null xs) n
+    (let* ((row (car xs)) (name (car row)) (layout (nth 2 row))
+           (m (cuda-mock file layout "" 0))
+           (reply (if (reset-tape! file)
+                    (gpu/ann-gpu-dispatch m st (nth 1 row) (cuda-tokens layout 0 (equal name "scatter") (nth 3 row)))
+                    (error "ANN assertion failed: reset prevented submission")))
+           (score (check (cat "CUDA result " name) (equal (gpu/gpureply-result reply) (c/ann-ok (nth 4 row)))))
+           (tape (tape-check! (cat "CUDA ordered tape " name) file (lines (nth 5 row)))))
+      (cuda-fixtures! file st (cdr xs) (fx+ n (fx+ score tape))))))
+
+;; Construct the expected cold prepare order from the C loader's function array.
+(def- bind-lines ((names (list str))) -> str
+  (if (null names) "" (cat "B|" (car names) "\n" (bind-lines (cdr names)))))
+
+;; CUDA statuses that poison the context must stop both the current tape and every later verb.
+(def- fatal-checks! ((file str) (st gpu/GpuState) (codes (list i64)) (n i64)) -> i64 (!fs !fs-ro)
+  (if (null codes) n
+    (let* ((code (car codes)) (m (cuda-mock file "00202" "L|ann_topk_stage1" code))
+           (argv (cuda-tokens "00202" 0 nil '("4" "8192" "8")))
+           (r (if (reset-tape! file) (gpu/ann-gpu-dispatch m st "ANN_TOPK_F32" argv) (error "cannot reset tape")))
+           (next (gpu/gpureply-state r)) (retry (gpu/ann-gpu-dispatch m next "ANN_TOPK_F32" argv))
+           (lease (gpu/ann-scratch-new m next 128))
+           (label (cat "fatal CUDA " (str code)))
+           (a (check label (and (= (gpu/gpureply-status r) code) (= (gpu/gpustate-poison next) code)
+                                (= (gpu/gpureply-status retry) code) (= (gpu/gpureply-status lease) code)
+                                (equal (gpu/gpureply-result r) (c/ann-err "ERR_CUDA" (cat "ann kernel 4 launch failed: " (str code)))))))
+           (poison (c/ann-err "ERR_SESSION_POISONED" "session is poisoned"))
+           (wire (check (cat label " poisoned wire")
+                   (and (equal (gpu/gpureply-result retry) poison) (equal (gpu/gpureply-result lease) poison))))
+           (b (tape-check! label file
+                 "L|ann_topk_stage1_f32|2,4,1|256,1,1|0|23|0000100000000080,0000400000000080,0000500000000080,04000000,00200000,08000000,02000000\n")))
+      (fatal-checks! file st (cdr codes) (+ n a b wire)))))
+
+;; A scratch lease is drained and freed on its original stream, not the current router stream.
+(def- scratch-checks! ((file str) (st gpu/GpuState)) -> i64 (!fs !fs-ro)
+  (let* ((m (cuda-mock file "" "" 0))
+         (new (if (reset-tape! file) (gpu/ann-scratch-new m st 128) (error "cannot reset tape")))
+         (r (gpu/gpureply-result new))
+         (lease (if (eq (car r) 'ok) (cdr r) (error "ANN assertion failed: scratch allocation")))
+         (other (gpu/ann-gpu-state t 91))
+         (free (gpu/ann-scratch-free m other lease))
+         (success (check "scratch release" (equal (gpu/gpureply-result free) (c/ann-ok ""))))
+         (tape (tape-check! "scratch drain before free" file "Q|23\nA|128\nQ|23\nD|23\nF|9223372036854776064\n"))
+         (cap (cuda-mock file "" "Q|" 900))
+         (refused (if (reset-tape! file) (gpu/ann-scratch-new cap st 128) (error "cannot reset tape")))
+         (refusal (check "scratch capture 900" (and (= (gpu/gpureply-status refused) 900)
+                    (= (gpu/gpustate-poison (gpu/gpureply-state refused)) 0)
+                    (equal (gpu/gpureply-result refused) (c/ann-err "ERR_CAPTURE" "cannot allocate ANN scratch during CUDA Graph capture")))))
+         (cap-tape (tape-check! "capture refusal has no subsequent calls" file "Q|23\n"))
+         (null-alloc (cuda-mock file "" "null alloc" 0))
+         (empty (if (reset-tape! file) (gpu/ann-scratch-new null-alloc st 128) (error "cannot reset tape")))
+         (bad-ptr (check "scratch success status with null pointer" (and (fx= (gpu/gpureply-status empty) 0)
+                   (equal (gpu/gpureply-result empty) (c/ann-err "ERR_CUDA" "ANN scratch allocation returned a null pointer")))))
+         (null-tape (tape-check! "null scratch has no subsequent calls" file "Q|23\nA|128\n"))
+         (drain (cuda-mock file "" "D|" 700))
+         (failed (if (reset-tape! file) (gpu/ann-scratch-free drain other lease) (error "cannot reset tape")))
+         (drain-status (check "scratch drain first error" (and (= (gpu/gpureply-status failed) 700) (= (gpu/gpustate-poison (gpu/gpureply-state failed)) 700))))
+         (drain-tape (tape-check! "failed drain cannot free" file "Q|23\nD|23\n")))
+    (+ success tape refusal cap-tape bad-ptr null-tape drain-status drain-tape)))
+
+;; Golden driver lines recorded from the standalone ext/ml/rt_cuda_ann.h fixture.
+(def- cuda-golden () -> (list any)
+  '(("qknorm" "ANN_QKNORM_ROPE_SPLIT_BF16" "888002888" ("3" "4" "2" "64" "0.125") ""
+      ("L|ann_qknorm_rope_split_bf16|6,1,1|128,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,0000500000000080,0000600000000080,0000700000000080,0000800000000080,0000900000000080,03000000,04000000,02000000,40000000,00080000,0000003e"))
+    ("attention" "ANN_ATTN_MERGE_LSE_BF16" "80808" ("5" "3" "16") ""
+      ("L|ann_attn_merge_lse_bf16|4,1,1|128,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,0000500000000080,05000000,03000000,10000000"))
+    ("pool" "ANN_POOL_L2NORM_BF16" "820x" ("3" "8" "32" "0.25") ""
+      ("L|ann_pool_l2norm_bf16|3,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000000000000000,03000000,08000000,20000000,0000803e"))
+    ("rerank" "ANN_RERANK_SCORE_BF16" "828800" ("6" "8" "32") ""
+      ("L|ann_rerank_score_bf16|6,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,0000500000000080,0000600000000080,06000000,08000000,20000000"))
+    ("topk-plan" "ANN_TOPK_PLAN" "" ("4" "8192" "8") "2 64" ())
+    ("topk-plan-32chunk" "ANN_TOPK_PLAN" "" ("16" "131072" "8") "32 4096" ())
+    ("topk-multi" "ANN_TOPK_F32" "00202" ("4" "8192" "8") ""
+      ("L|ann_topk_stage1_f32|2,4,1|256,1,1|0|23|0000100000000080,0000400000000080,0000500000000080,04000000,00200000,08000000,02000000"
+       "L|ann_topk_merge_f32|4,1,1|256,1,1|0|23|0000400000000080,0000500000000080,0000200000000080,0000300000000080,04000000,10000000,08000000"))
+    ("topk-single" "ANN_TOPK_F32" "002xx" ("4" "8192" "8") ""
+      ("L|ann_topk_stage1_f32|1,4,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,04000000,00200000,08000000,01000000"))
+    ("merge" "ANN_TOPK_MERGE_F32" "0202" ("4" "16" "8") ""
+      ("L|ann_topk_merge_f32|4,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,04000000,10000000,08000000"))
+    ("quant" "ANN_QUANT_QUERY_SQ8" "890" ("4" "128") ""
+      ("L|ann_quant_query_sq8|4,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,04000000,80000000,01000000"))
+    ("count" "ANN_IVF_COUNT" "22" ("1025" "8") ""
+      ("L|ann_ivf_count|5,1,1|256,1,1|0|23|0000100000000080,0000200000000080,01040000,08000000"))
+    ("prefix" "ANN_IVF_PREFIX_SUM" "22" ("8") ""
+      ("L|ann_ivf_prefix_sum|1,1,1|256,1,1|0|23|0000100000000080,0000200000000080,08000000"))
+    ("scatter" "ANN_IVF_SCATTER_SQ8" "822902" ("4" "128" "8" "17") ""
+      ("L|ann_ivf_scatter_sq8|4,1,1|256,1,1|0|23|1000100000000080,0000200000000080,0000300000000080,0000400000000080,0000500000000080,0000600000000080,04000000,80000000,08000000,00020000,11000000,01000000"))
+    ("ivf-plan" "ANN_IVF_PLAN" "" ("36" "8" "2" "8") "1 1 576" ())
+    ("ivf-single" "ANN_IVF_SEARCH_SQ8" "90229020202xxx" ("4" "128" "8" "2" "8") ""
+      ("L|ann_ivf_sq8_scan_single|8,4,1|256,1,1|4272|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,0000500000000080,0000600000000080,0000700000000080,0000800000000080,0000900000000080,04000000,80000000,08000000,02000000,04000000,08000000,00020000"
+       "L|ann_topk_merge_f32|4,1,1|256,1,1|0|23|0000800000000080,0000900000000080,0000a00000000080,0000b00000000080,04000000,40000000,08000000"))
+    ("ivf-multi" "ANN_IVF_SEARCH_SQ8" "90229020202223" ("36" "128" "8" "2" "8") ""
+      ("S|9223372036867358720|0|8|23" "S|9223372036864212992|4294967295|576|23"
+       "L|ann_ivf_count|1,1,1|256,1,1|0|23|0000300000000080,0000c00000000080,48000000,08000000"
+       "L|ann_ivf_prefix_sum|1,1,1|256,1,1|0|23|0000c00000000080,0000d00000000080,08000000"
+       "C|9223372036867358720|9223372036868407296|32|23"
+       "L|ann_ivf_group_scatter|1,1,1|256,1,1|0|23|0000300000000080,0000c00000000080,0000e00000000080,24000000,08000000,02000000,48000000"
+       "L|ann_ivf_sq8_scan_multi|8,1,1|256,1,1|8800|23|0000100000000080,0000200000000080,0000400000000080,0000d00000000080,0000e00000000080,0000500000000080,0000600000000080,0000700000000080,0000800000000080,0000900000000080,24000000,80000000,08000000,02000000,08000000,00020000"
+       "L|ann_topk_merge_f32|36,1,1|256,1,1|0|23|0000800000000080,0000900000000080,0000a00000000080,0000b00000000080,24000000,10000000,08000000"))
+    ("accum" "ANN_KMEANS_ACCUM" "8202" ("9" "32" "8") ""
+      ("L|ann_kmeans_accum_bf16|9,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0000400000000080,09000000,20000000,08000000"))
+    ("norm" "ANN_KMEANS_NORM" "028" ("8" "32") ""
+      ("L|ann_kmeans_norm_bf16|8,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,08000000,20000000"))
+    ("generate" "ANN_GEN_CLUSTERED_BF16" "882" ("11" "4" "8" "32" "0.125" "-3") ""
+      ("L|ann_gen_clustered_bf16|4,1,1|256,1,1|0|23|0000100000000080,0000200000000080,0000300000000080,0b000000,04000000,08000000,20000000,0000003e,fdffffff"))))
+
+;; Inject an error midway through a grouped tape and check the complete prefix and recoverability.
+(def- copy-fault-checks! ((file str) (st gpu/GpuState)) -> i64 (!fs !fs-ro)
+  (let* ((layout "90229020202223") (argv (cuda-tokens layout 0 nil '("36" "128" "8" "2" "8")))
+         (m (cuda-mock file layout "C|" 2))
+         (r (if (reset-tape! file) (gpu/ann-gpu-dispatch m st "ANN_IVF_SEARCH_SQ8" argv) (error "cannot reset tape")))
+         (status (check "CUDA copy first error" (and (fx= (gpu/gpureply-status r) 2)
+                    (equal (gpu/gpureply-result r) (c/ann-err "ERR_CUDA" "ANN_IVF_SEARCH_SQ8: cuMemcpyDtoDAsync(cursors) failed"))
+                    (fx= (gpu/gpustate-poison (gpu/gpureply-state r)) 0))))
+         (tape (tape-check! "CUDA copy stops grouped tape" file
+           (lines '("S|9223372036867358720|0|8|23" "S|9223372036864212992|4294967295|576|23"
+                    "L|ann_ivf_count|1,1,1|256,1,1|0|23|0000300000000080,0000c00000000080,48000000,08000000"
+                    "L|ann_ivf_prefix_sum|1,1,1|256,1,1|0|23|0000c00000000080,0000d00000000080,08000000"
+                    "C|9223372036867358720|9223372036868407296|32|23")))))
+    (+ status tape)))
+
+;; Fill planner slots using the same mock descriptors as the wire request, without invoking CUDA.
+(def- planner-slots! ((m CudaMock) (i i64) (slots (map i64 gp/Slot))) -> (map i64 gp/Slot) !fs
+  (if (fx>= i (len (cudamock-layout m))) slots
+    (let ((slot (if (fx= (byte (cudamock-layout m) i) 120) nil (gpu/gpu-slot m (fx+ 16385 i)))))
+      (planner-slots! m (fx+ i 1) (if slot (put slots i slot) slots)))))
+
+;; These plan fixtures use valid scalar wire syntax; only the structural planner rejects them.
+(def- planner-params ((args (list str)) (ps (vec int))) -> (vec int)
+  (if (null args) ps
+    (let ((n (c/ann-sint (car args))))
+      (if n (planner-params (cdr args) (vec-push ps n)) (error "ANN assertion failed: malformed plan fixture")))))
+
+;; A refusal must retain the exact wire reason, issue no CUDA status, and touch no driver entry point.
+(def- refused! ((m CudaMock) (st gpu/GpuState) (name str) (verb str) (args (list str)) (code str) (text str)) -> i64 (!fs !fs-ro)
+  (let* ((file (cudamock-file m)) (r (if (reset-tape! file) (gpu/ann-gpu-dispatch m st verb args) (error "cannot reset tape")))
+         (wire (check (cat name " wire error") (and (fx= (gpu/gpureply-status r) 0)
+                 (equal (gpu/gpureply-result r) (c/ann-err code text)))))
+         (tape (tape-check! (cat name " zero driver calls") file "")))
+    (fx+ tape wire)))
+
+;; Assert both the internal negative planner status and the routed result for each cold request.
+(def- plan-refusals! ((file str) (rows (list any)) (n i64)) -> i64 (!fs !fs-ro)
+  (if (null rows) n
+    (let* ((row (car rows)) (name (car row)) (verb (nth 1 row)) (layout (nth 2 row)) (args (nth 3 row))
+           (op (nth 4 row)) (code (nth 5 row)) (detail (nth 6 row))
+           (m (make-cudamock file layout "" 0 (nth 7 row)))
+           (plan (gp/ann-gpu-plan (gp/make-request op (planner-slots! m 0 (map)) (planner-params args (vec)) 0 0)))
+           (status (check (cat name " plan code " (str code)) (and (fx= (car plan) code) (null (cdr plan)))))
+           (wire (refused! m (gpu/ann-gpu-state t 23) name verb (cuda-tokens layout 0 nil args) "ERR_INVALID_ARG" (cat verb ": " detail))))
+      (plan-refusals! file (cdr rows) (+ n status wire)))))
+
+;; Huge virtual slots pass dtype, count and overlap checks so a merge reaches grid validation.
+(def- grid-slots ((i i64) (slots (map i64 gp/Slot))) -> (map i64 gp/Slot)
+  (if (fx= i 5) slots
+    (let* ((h (fx+ 16385 i)) (n 8589934592)
+           (p (+ -9223372036854775808 (fx* (fx+ i 1) 1099511627776)))
+           (dt (if (or (fx= i 1) (fx= i 3)) 0 8)))
+      (grid-slots (fx+ i 1) (put slots h (cuda-slot h dt n p (* n (if (fx= dt 8) 2 4))))))))
+
+;; -1..-6 match the C leaf codes; three independent -3 inputs isolate alignment, dtype, and count.
+(def- cuda-plan-refusal-rows () -> (list any)
+  (let ((p0 (cuda-pointer 16385)) (p1 (cuda-pointer 16386)))
+    (list
+      (list "CUDA invalid dimensions" "ANN_TOPK_F32" "002xx" '("0" "8192" "8") 6 -1 "invalid args" (map))
+      (list "CUDA signed shape overflow" "ANN_QKNORM_ROPE_SPLIT_BF16" "888002888"
+            '("2147483647" "2147483647" "2147483647" "256" "0") 1 -2 "shape overflow" (map))
+      (list "CUDA misaligned pointer" "ANN_TOPK_F32" "002xx" '("4" "8192" "8") 6 -3 "slot dtype/size/alignment mismatch"
+            (map 16386 (cuda-slot 16386 0 65536 (+ p1 4) 16)))
+      (list "CUDA wrong dtype" "ANN_TOPK_F32" "082xx" '("4" "8192" "8") 6 -3 "slot dtype/size/alignment mismatch" (map))
+      (list "CUDA insufficient elements" "ANN_TOPK_F32" "002xx" '("4" "8192" "8") 6 -3 "slot dtype/size/alignment mismatch"
+            (map 16386 (cuda-slot 16386 0 31 p1 16)))
+      (list "CUDA overlapping distinct buffers" "ANN_TOPK_F32" "002xx" '("4" "8192" "8") 6 -4 "output aliasing not allowed"
+            (map 16385 (cuda-slot 16385 0 65536 p0 32) 16386 (cuda-slot 16386 0 65536 (+ p0 16) 16)))
+      (list "CUDA grid overflow" "ANN_ATTN_MERGE_LSE_BF16" "80808" '("131072" "65536" "1") 2 -5 "grid overflow" (grid-slots 0 (map)))
+      (list "CUDA grouped scratch mismatch" "ANN_IVF_SEARCH_SQ8" "90229020202222" '("36" "128" "8" "2" "8") 13 -6
+            "multi-query scratch slot mismatch" (map)))))
+
+;; Exercise the independent token parsers and all early exits with a cold module and an empty tape.
+(def- token-refusals! ((file str) (rows (list any)) (n i64)) -> i64 (!fs !fs-ro)
+  (if (null rows) n
+    (let* ((row (car rows)) (m (cuda-mock file (nth 2 row) "" 0))
+           (r (refused! m (gpu/ann-gpu-state t 23) (car row) (nth 1 row) (nth 3 row) (nth 4 row) (nth 5 row))))
+      (token-refusals! file (cdr rows) (fx+ n r)))))
+
+;; Bad wire syntax is distinct from a parsed but invalid plan.
+(def- cuda-token-refusal-rows () -> (list any)
+  '(("CUDA wrong arity" "ANN_TOPK_PLAN" "" ("4" "8192") "ERR_PARSE" "ANN_TOPK_PLAN expects 3 arguments")
+    ("CUDA malformed handle" "ANN_TOPK_F32" "002xx" ("h:16385" "16386" "16387" "0" "0" "4" "8192" "8")
+     "ERR_INVALID_ARG" "ANN_TOPK_F32: invalid slot argument")
+    ("CUDA stale handle" "ANN_TOPK_F32" "002xx" ("16399" "16386" "16387" "0" "0" "4" "8192" "8")
+     "ERR_INVALID_ARG" "ANN_TOPK_F32: invalid slot argument")
+    ("CUDA offset on non-view" "ANN_TOPK_F32" "002xx" ("16385+4" "16386" "16387" "0" "0" "4" "8192" "8")
+     "ERR_INVALID_ARG" "ANN_TOPK_F32: invalid slot argument")
+    ("CUDA malformed view offset" "ANN_KMEANS_ACCUM" "8202" ("16385++4" "16386" "16387" "16388" "9" "32" "8")
+     "ERR_INVALID_ARG" "ANN_KMEANS_ACCUM: invalid slot argument")
+    ("CUDA integer overflow token" "ANN_TOPK_PLAN" "" ("2147483648" "8192" "8")
+     "ERR_INVALID_ARG" "ANN_TOPK_PLAN: invalid integer argument")
+    ("CUDA bad float token" "ANN_POOL_L2NORM_BF16" "820x" ("16385" "16386" "16387" "0" "3" "8" "32" "0.25junk")
+     "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+    ("CUDA seed before slot parsing" "ANN_GEN_CLUSTERED_BF16" "882" ("bad" "16386" "16387" "11" "4" "8" "32" "0.125" "oops")
+     "ERR_INVALID_ARG" "ANN_GEN_CLUSTERED_BF16: invalid seed")
+    ("CUDA qknorm negative eps" "ANN_QKNORM_ROPE_SPLIT_BF16" "888002888"
+     ("16385" "16386" "16387" "16388" "16389" "16390" "16391" "16392" "16393" "3" "4" "2" "64" "-0.125")
+     "ERR_INVALID_ARG" "ANN_QKNORM_ROPE_SPLIT_BF16: invalid args")
+    ("CUDA qknorm f32-inf eps" "ANN_QKNORM_ROPE_SPLIT_BF16" "888002888"
+     ("16385" "16386" "16387" "16388" "16389" "16390" "16391" "16392" "16393" "3" "4" "2" "64" "1e39")
+     "ERR_INVALID_ARG" "ANN_QKNORM_ROPE_SPLIT_BF16: invalid args")
+    ("CUDA pool negative eps" "ANN_POOL_L2NORM_BF16" "820x"
+     ("16385" "16386" "16387" "0" "3" "8" "32" "-0.125")
+     "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid args")
+    ("CUDA pool f32-inf eps" "ANN_POOL_L2NORM_BF16" "820x"
+     ("16385" "16386" "16387" "0" "3" "8" "32" "1e39")
+     "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid args")
+    ("CUDA gen negative sigma" "ANN_GEN_CLUSTERED_BF16" "882"
+     ("16385" "16386" "16387" "11" "4" "8" "32" "-0.125" "-3")
+     "ERR_INVALID_ARG" "ANN_GEN_CLUSTERED_BF16: invalid args")
+    ("CUDA gen f32-inf sigma" "ANN_GEN_CLUSTERED_BF16" "882"
+     ("16385" "16386" "16387" "11" "4" "8" "32" "1e39" "-3")
+     "ERR_INVALID_ARG" "ANN_GEN_CLUSTERED_BF16: invalid args")))
+
+;; Once the second bind fails, the only remaining CUDA call must be one module unload, never a launch.
+(def- bind-fault-checks! ((file str) (code i64)) -> i64 (!fs !fs-ro)
+  (let* ((name "ann_attn_merge_lse_bf16") (m (cuda-mock file "002xx" (cat "B|" name) code))
+         (st (gpu/ann-gpu-state t 23)) (args (cuda-tokens "002xx" 0 nil '("4" "8192" "8")))
+         (r (if (reset-tape! file) (gpu/ann-gpu-dispatch m st "ANN_TOPK_F32" args) (error "cannot reset tape")))
+         (label (cat "CUDA failed bind " (str code)))
+         (next (gpu/gpureply-state r))
+         (status (check (cat label " exact error") (and (fx= (gpu/gpureply-status r) code)
+                   (= (gpu/gpustate-module next) 0) (fx= (gpu/gpustate-poison next) 0)
+                   (equal (gpu/gpureply-result r) (c/ann-err "ERR_CUDA" (cat "cuModuleGetFunction(" name ") failed"))))))
+         (tape (tape-check! (cat label " unload and no launch") file (cat "Q|23\nM\nB|ann_qknorm_rope_split_bf16\nB|" name "\nU|71\n"))))
+    (fx+ status tape)))
+
+;; Prepare once, then compare all warm CUDA driver tapes and the fatal/capture paths.
+(def- gpu-checks! ((dir str)) -> i64 (!fs !fs-ro)
+  (let* ((file (cat dir "/driver.log")) (cold (gpu/ann-gpu-state t 23))
+         (capture (cuda-mock file "" "Q|" 900))
+         (refusal (if (reset-tape! file) (gpu/ann-gpu-dispatch capture cold "ANN_PREPARE" nil) (error "cannot reset tape")))
+         (capture-status (check "cold module capture 900" (and (= (gpu/gpureply-status refusal) 900)
+                           (= (gpu/gpustate-poison (gpu/gpureply-state refusal)) 0)
+                           (equal (gpu/gpureply-result refusal) (c/ann-err "ERR_CAPTURE" "run ANN_PREPARE before CUDA Graph capture")))))
+         (capture-tape (tape-check! "cold capture has no load" file "Q|23\n"))
+         (m (cuda-mock file "" "" 0))
+         (prep (if (reset-tape! file) (gpu/ann-gpu-dispatch m cold "ANN_PREPARE" nil) (error "cannot reset tape")))
+         (s (gpu/gpureply-state prep)) (prepared (check "CUDA prepare" (and (equal (gpu/gpureply-result prep) (c/ann-ok "")) (= (gpu/gpustate-module s) 71))))
+         (again (gpu/ann-gpu-dispatch m s "ANN_PREPARE" nil))
+         (warm (check "CUDA warm prepare" (equal (gpu/gpureply-result again) (c/ann-ok ""))))
+         (tape (tape-check! "CUDA module load and bind order" file (cat "Q|23\nM\n" (bind-lines (c-kernel-names))))))
+    (+ capture-status capture-tape prepared warm tape (cuda-fixtures! file s (cuda-golden) 0)
+       (fatal-checks! file s '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) 0)
+       (scratch-checks! file s) (copy-fault-checks! file s)
+       (plan-refusals! file (cuda-plan-refusal-rows) 0) (token-refusals! file (cuda-token-refusal-rows) 0)
+       (bind-fault-checks! file 500) (bind-fault-checks! file 900))))
+
+;; Test both ANN routers and return one count derived from assertions that all executed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((m (make-mock nil nil "" "" nil)) (reg (rt/ann-registry 0))
+         (n (+ (wide-graph-checks) (wide-ivf-checks) (graph-selection-check)
+               (malformed-checks reg) (contract-checks) (initial-errors m reg) (flat-checks m reg)
+               (snapshot-checks m reg) (ivf-checks m reg) (pq-checks m reg) (graph-checks m reg)
+               (codec-index-checks "hnsw" '("hnsw_m=2" "efc=8")
+                 (floats '(1.0 1.0 3.0 4.0 1.0 1.0) 0 (f32-vec-make 6 0.0))
+                 (ints '(9 3 5) 0 (i64-vec-make 3 0)) 3 784 3078023612 164)
+               (codec-index-checks "ivf_pq" '("nlist=2" "m=2" "store=1")
+                 (pq-rows 0 (f32-vec-make 512 0.0)) nil 256 7312 3381082031 8736)
+               (sh/with-temp-dir "alien-ann-tape" gpu-checks!)
+               (check "unsupported-cpu-ann-on-cuda"
+                 (equal (rt/reply-result (rt/ann-dispatch m reg 1 t "ANN_INFO" nil))
+                   (c/ann-err "ERR_UNSUPPORTED" "ANN verbs require the cpu backend"))))))
+    (progn (print (cat "PASS ANN: " (str n) " checks")) 0)))

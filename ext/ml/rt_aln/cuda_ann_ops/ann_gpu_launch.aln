@@ -1,0 +1,115 @@
+;;; Pure-Alien CUDA ANN/IVF/RAG launch IR for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h remains the CPU router until the daemon switches.
+;;; Kernel order, names and parameter widths come from the Pure-Alien ANN emitter.
+
+(module ann_gpu_launch
+  (import ann_gpu_plan :as p)
+  (import emit_ann :as emit)
+  (import ptx_emit_cabi :as abi)
+  (export GpuCall GpuLaunch GpuSet32 GpuCopy ann-gpu-calls ann-gpu-kernels ann-gpu-names ann-gpu-ptx)
+
+  ;; Raw arguments are separate byte strings so no extra ABI padding is implied.
+  (data GpuCall
+    (GpuLaunch (kernel str) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+               (shared i64) (args (list str)))
+    (GpuSet32 (dst int) (value i64) (words int))
+    (GpuCopy (dst int) (src int) (bytes int)))
+
+  ;; Walk the emission order, preserving names exactly as the loader sees them.
+  (def- names-loop ((ks (list any)) (out (list str))) -> (list str)
+    (if (null ks) (reverse out) (names-loop (cdr ks) (cons (caar ks) out))))
+
+  ;; Drop emitter bodies and retain just the descriptors needed for launch encoding.
+  (def- kernel-abis ((ks (list any)) (out (list any))) -> (list any)
+    (if (null ks) (reverse out)
+      (let ((k (car ks)))
+        (kernel-abis (cdr ks) (cons (cons (abi/cabikernel-name k) (abi/cabikernel-params k)) out)))))
+
+  ;; Build the compact descriptor tape once at cold prepare.
+  (def ann-gpu-kernels () -> (list any) (kernel-abis (emit/ann-kernels) nil))
+
+  ;; Read the ordered names from the cached descriptors, not a second name table.
+  (def ann-gpu-names ((ks (list any))) -> (list str) (names-loop ks nil))
+
+  ;; Build verified sm_80 PTX only when the native adapter needs to bind it.
+  (def ann-gpu-ptx () -> str (emit/emit-ann-ptx))
+
+  ;; Refer to a packed argument selector by byte, least-significant first.
+  (def- selector ((bits int) (i i64)) -> i64
+    (let ((v (u64->i64 (u64-and (u64-shr bits (fx* i 8)) 255)))) (if (fixnump v) v 0)))
+
+  ;; Interpret the legacy four-byte word selectors using the immutable request and plan.
+  ;; Slots only expose pointer word six, never host C-struct addresses.
+  (def- word ((q p/Request) (p p/Plan) (i i64)) -> int
+    (cond
+      ((and (fx>= i 2) (fx<= i 10) (fx= (fxand i 1) 0)) (p/req-num q (fxshr (fx- i 2) 1)))
+      ((fx= i 12) (p/request-f0 q)) ((fx= i 13) (p/request-seed q))
+      ((and (fx>= i 22) (fx<= i 204) (fx= (fxmod (fx- i 22) 14) 0)) (p/req-ptr q (fx/ (fx- i 22) 14)))
+      ((fx= i 212) (p/plan-mode p)) ((fx= i 213) (p/plan-slices p)) ((fx= i 214) (p/plan-chunks p))
+      ((fx= i 219) (p/plan-a0 p)) ((fx= i 220) (p/plan-a1 p)) ((fx= i 221) (p/plan-a2 p))
+      ((fx= i 224) (p/plan-view p)) (t (error (cat "ANN kernel has unknown ABI word selector " (str i))))))
+
+  ;; Encode each argument using the width of its declared PTX ABI parameter.
+  (def- arg-bytes ((v int) (param abi/CabiParam)) -> str
+    (let ((ty (abi/cabiparam-ty param)) (kind (abi/cabiparam-kind param)))
+      (cond
+        ((or (eq kind 'ptr) (eq ty 'u64) (eq ty 's64) (eq ty 'i64) (eq ty 'f64) (eq ty 'b64))
+         (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) (u64+ v 0))))
+        (t (let ((bits (u64->i64 (u64-and v 4294967295))))
+             (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (if (fixnump bits) bits 0))))))))
+
+  ;; The emitter fixes arity. Absent trailing descriptor bytes are never read.
+  (def- encode-args ((q p/Request) (p p/Plan) (ps (list abi/CabiParam)) (lo int) (hi int) (i i64) (xs (list str))) -> (list str)
+    (if (null ps) (reverse xs)
+      (let ((j (if (fx< i 8) (selector lo i) (selector hi (fx- i 8)))))
+        (encode-args q p (cdr ps) lo hi (fx+ i 1) (cons (arg-bytes (word q p j) (car ps)) xs)))))
+
+  ;; Every C ANN launch uses singleton z and block yz components.
+  (def- launch ((q p/Request) (p p/Plan) (ks (list any)) (id i64) (gx i64) (gy i64) (bx i64) (sm i64) (lo int) (hi int)) -> GpuCall
+    (let ((k (nth id ks)))
+      (GpuLaunch (car k) gx gy 1 bx 1 1 sm (encode-args q p (cdr k) lo hi 0 nil))))
+
+  ;; Launch on the common plan geometry; case-specific operands are ABI word selectors.
+  (def- planned ((q p/Request) (p p/Plan) (ks (list any)) (id i64) (lo int) (hi int)) -> GpuCall
+    (launch q p ks id (p/plan-gx p) (p/plan-gy p) (p/plan-bx p) 0 lo hi))
+
+  ;; Launch dimensions and sizing inputs fit narrow integers after validation.
+  (def- dim ((q p/Request) (i i64)) -> i64
+    (let ((v (p/req-num q i))) (if (fixnump v) v (error "ANN validated dimension is not a fixnum"))))
+
+  ;; Single-query scans use one block per probe slice and query; grouped scans run the sort tape first.
+  (def- ivf-calls ((q p/Request) (p p/Plan) (ks (list any))) -> (list GpuCall)
+    (let* ((nq (dim q 0)) (np (dim q 3)) (nl (dim q 2))
+           (gqp (fxshr (fx+ (p/plan-a2 p) 255) 8)) (sm (p/plan-shared p)) (cnt (p/req-ptr q 11))
+           (merge (launch q p ks 5 nq 1 256 0 3056653642794616 0)))
+      (if (fx= (p/plan-mode p) 0)
+        (list (launch q p ks 10 (fx* np (p/plan-slices p)) nq 256 sm 8676849123236914198 15783662074510705286) merge)
+        (list (GpuSet32 cnt 0 nl) (GpuSet32 (p/req-ptr q 8) 4294967295 (p/plan-parts p))
+              (launch q p ks 7 gqp 1 256 0 115191858 0)
+              (launch q p ks 8 1 1 256 0 442032 0)
+              (GpuCopy cnt (p/req-ptr q 12) (fx* nl 4))
+              (launch q p ks 11 gqp 1 256 0 62214791762849842 0)
+              (launch q p ks 12 nl 1 256 sm 7664087307149911062 15783436666003424888) merge))))
+
+  ;; Emit the exact ordered launches for the chosen verb from its validated plan.
+  (def ann-gpu-calls ((q p/Request) (p p/Plan) (ks (list any))) -> (list GpuCall)
+    (let ((op (p/request-op q)))
+      (cond
+        ((fx= op 1) (list (planned q p ks 0 8676849123236914198 3618527227675270)))
+        ((fx= op 2) (list (planned q p ks 1 433473999242142742 0)))
+        ((fx= op 3) (list (planned q p ks 2 866384386028872726 0)))
+        ((fx= op 4) (list (planned q p ks 3 288894817259365398 6)))
+        ((fx= op 6) (if (fx= (p/plan-chunks p) 1)
+                      (list (planned q p ks 4 60242259302556694 0))
+                      (list (planned q p ks 4 60242259304398870 0)
+                            (launch q p ks 5 (dim q 0) 1 256 0 1930751849549376 0))))
+        ((fx= op 7) (list (planned q p ks 5 1693257573737494 0)))
+        ((fx= op 8) (list (planned q p ks 6 240810263192598 0)))
+        ((fx= op 9) (list (planned q p ks 7 67249174 0)))
+        ((fx= op 10) (list (planned q p ks 8 140310 0)))
+        ((fx= op 11) (list (planned q p ks 9 288894817259365600 3691567878)))
+        ((fx= op 13) (ivf-calls q p ks))
+        ((fx= op 14) (list (planned q p ks 13 1693257573737696 0)))
+        ((fx= op 15) (list (planned q p ks 14 17216709654 0)))
+        ((fx= op 16) (list (planned q p ks 15 866949542555296790 13)))
+        (t nil)))))

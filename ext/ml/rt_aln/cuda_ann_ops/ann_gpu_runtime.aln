@@ -1,0 +1,232 @@
+;;; Pure-Alien CUDA ANN/IVF/RAG core for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_ann_ops.h remains in service for CPU until the daemon switches routers.
+;;; CUDA ANN caller-provided scratch stays caller-owned; internal leases are explicitly stream-owned.
+
+(module ann_gpu_runtime
+  (import ann_cpu_contract :as c)
+  (import ann_gpu_plan :as p)
+  (import ann_gpu_launch :as l)
+  (import raster_math :as m)
+  (import str :as s)
+  (export CudaAnnDriver gpu-slot gpu-alloc gpu-free gpu-copy gpu-set32 gpu-launch
+          gpu-stream-sync gpu-context-sync gpu-capture-state gpu-load gpu-bind gpu-unload
+          GpuState ann-gpu-state gpustate-poison gpustate-module gpustate-stream
+          GpuReply gpureply-state gpureply-status gpureply-result gpu-fatal? ann-gpu-dispatch
+          Scratch make-scratch scratch-ptr scratch-stream ann-scratch-new ann-scratch-free)
+
+  ;; Adapter returns 0 for success; alloc/load/bind return (status . opaque value).
+  ;; gpu-capture-state returns 0 for idle and 900 for capturing; it must be a cached state read.
+  ;; gpu-slot is a tensor registry lookup, never a CUDA driver call. No effectful closures are stored.
+  (trait (CudaAnnDriver a !e)
+    (gpu-slot ((drv a) (handle i64)) -> (? p/Slot) !e)
+    (gpu-alloc ((drv a) (bytes int)) -> (pair i64 int) !e)
+    (gpu-free ((drv a) (ptr int)) -> i64 !e)
+    (gpu-copy ((drv a) (dst int) (src int) (bytes int) (stream int)) -> i64 !e)
+    (gpu-set32 ((drv a) (dst int) (word i64) (words int) (stream int)) -> i64 !e)
+    (gpu-launch ((drv a) (kernel int) (call l/GpuCall) (stream int)) -> i64 !e)
+    (gpu-stream-sync ((drv a) (stream int)) -> i64 !e)
+    (gpu-context-sync ((drv a)) -> i64 !e)
+    (gpu-capture-state ((drv a) (stream int)) -> i64 !e)
+    (gpu-load ((drv a) (ptx str)) -> (pair i64 int) !e)
+    (gpu-bind ((drv a) (mod int) (name str)) -> (pair i64 int) !e)
+    (gpu-unload ((drv a) (mod int)) -> i64 !e))
+
+  ;; First fatal status is sticky for the entire CUDA context, not just its current stream.
+  (struct GpuState (supported bool) (stream int) (module int) (functions (map str int))
+                   (kernels (list any)) (names (list str)) (poison i64))
+
+  ;; Status preserves CUDA's exact numeric result; result contains the wire payload or error.
+  (struct GpuReply (state GpuState) (status i64) (result (pair sym any)))
+
+  ;; A lease records the stream on which its last use must be drained before being freed.
+  (struct Scratch (ptr int) (stream int))
+
+  ;; The router supplies the device eligibility result and its own current stream.
+  (def ann-gpu-state ((supported bool) (stream int)) -> GpuState (make-gpustate supported stream 0 (map) nil nil 0))
+
+  ;; Match the native fatal CUDA statuses, excluding recoverable allocation and capture errors.
+  (def gpu-fatal? ((code i64)) -> bool
+    (or (member code '(3 4 46 201 214 700 702 709 710 803 810 911 999)) (and (fx>= code 714) (fx<= code 719))))
+
+  ;; Preserve the original poison even if invoked after the context was already marked lost.
+  (def- observe ((st GpuState) (code i64)) -> GpuState
+    (if (or (fx> (gpustate-poison st) 0) (not (gpu-fatal? code))) st
+      (make-gpustate (gpustate-supported st) (gpustate-stream st) (gpustate-module st) (gpustate-functions st)
+        (gpustate-kernels st) (gpustate-names st) code)))
+
+  ;; Match the daemon's session gate without touching the CUDA driver.
+  (def- poisoned ((st GpuState)) -> GpuReply
+    (make-gpureply st (gpustate-poison st) (c/ann-err "ERR_SESSION_POISONED" "session is poisoned")))
+
+  ;; Validation failures have no CUDA status and do not change context state.
+  (def- err ((st GpuState) (code str) (msg str)) -> GpuReply (make-gpureply st 0 (c/ann-err code msg)))
+
+  ;; Like the C ANN router, classify actual driver failures (including CUDA status 900) as ERR_CUDA.
+  (def- driver-error ((st GpuState) (code i64) (msg str)) -> GpuReply
+    (make-gpureply (observe st code) code (c/ann-err "ERR_CUDA" msg)))
+
+  ;; Only a cached capture-policy refusal maps the adapter's 900 sentinel to ERR_CAPTURE.
+  (def- capture-error ((st GpuState) (code i64) (msg str)) -> GpuReply
+    (if (fx= code 900) (make-gpureply st code (c/ann-err "ERR_CAPTURE" msg)) (driver-error st code msg)))
+
+  ;; Non-launch planning results and completed submissions use the same wire convention.
+  (def- ok ((st GpuState) (v any)) -> GpuReply (make-gpureply st 0 (c/ann-ok v)))
+
+  ;; Map a wire verb to its operation, argument-kind tape, and total argument count including seed.
+  (def- contract ((verb str)) -> (list any)
+    (cond ((equal verb "ANN_PREPARE") '(0 "" 0))
+          ((equal verb "ANN_QKNORM_ROPE_SPLIT_BF16") '(1 "11111111144448" 14))
+          ((equal verb "ANN_ATTN_MERGE_LSE_BF16") '(2 "11111444" 8))
+          ((equal verb "ANN_POOL_L2NORM_BF16") '(3 "11224448" 8))
+          ((equal verb "ANN_RERANK_SCORE_BF16") '(4 "111112444" 9))
+          ((equal verb "ANN_TOPK_PLAN") '(5 "444" 3))
+          ((equal verb "ANN_TOPK_F32") '(6 "11122444" 8))
+          ((equal verb "ANN_TOPK_MERGE_F32") '(7 "1111444" 7))
+          ((equal verb "ANN_QUANT_QUERY_SQ8") '(8 "11144" 5))
+          ((equal verb "ANN_IVF_COUNT") '(9 "1144" 4))
+          ((equal verb "ANN_IVF_PREFIX_SUM") '(10 "114" 3))
+          ((equal verb "ANN_IVF_SCATTER_SQ8") '(11 "3111114444" 10))
+          ((equal verb "ANN_IVF_PLAN") '(12 "4444" 4))
+          ((equal verb "ANN_IVF_SEARCH_SQ8") '(13 "1111111111122244444" 19))
+          ((equal verb "ANN_KMEANS_ACCUM") '(14 "3111444" 7))
+          ((equal verb "ANN_KMEANS_NORM") '(15 "11144" 5))
+          ((equal verb "ANN_GEN_CLUSTERED_BF16") '(16 "11244448" 9)) (t nil)))
+
+  ;; CUDA wire ints are signed 32-bit even though some derived launch counts are larger.
+  (def- int32 ((token str)) -> (? i64)
+    (let ((n (c/ann-sint token))) (if (and (fixnump n) (fx>= n -2147483648) (fx<= n 2147483647)) n nil)))
+
+  ;; Parse epsilon or sigma before rounding to its exact wire binary32 bits.
+  (def- float32 ((tok str)) -> (? i64)
+    (let ((x (s/trim-left tok)))
+      (bind (ok v end) (m/parse-f64-scan x 0 (len x))
+        (if (and ok (fx= end (len x)) (f64= (f64- v v) 0.0)) (f64->f32-bits v) nil))))
+
+  ;; A tensor reference may have an offset only for the two view-aware operations.
+  (def- (parse-slot a !e :where (CudaAnnDriver a !e)) ((drv a) (kind i64) (token str)) -> (pair i64 (? p/Slot)) !e
+    (let* ((plus (string-find token "+" 0)) (has (fx>= plus 0))
+           (h (c/ann-uint (if has (sub token 0 plus) token)))
+           (off (if has (c/ann-uint (sub token (fx+ plus 1) (len token))) 0)))
+      (cond
+        ((and (not has) (fixnump h) (fx= h 0) (fx= kind 50)) (cons 0 nil))
+        ((or (not (fixnump h)) (fx<= h 0) (fx> h (c/max-handle)) (null off) (and has (fx>= plus 32))) (cons 1 nil))
+        (t (let* (((handle i64) (if (fixnump h) h 0)) (slot (gpu-slot drv handle)))
+             (if (and slot (not (u64= (p/slot-pointer slot) 0))
+                      (or (not has) (<= off (p/slot-length slot))) (or (= off 0) (fx= kind 51)))
+               (cons 0 (p/make-slot (p/slot-dtype slot) (p/slot-size slot) (p/slot-length slot)
+                         (p/slot-pointer slot) (p/slot-span slot) off (p/slot-identity slot))) (cons 1 nil)))))))
+
+  ;; Walk tensor and scalar arguments in order, returning the first kind-specific error.
+  (def- (args-loop a !e :where (CudaAnnDriver a !e))
+      ((drv a) (sig str) (toks (list str)) (i i64) (sidx i64) (q p/Request)) -> (pair i64 (? p/Request)) !e
+    (if (fx>= i (len sig)) (cons 0 q)
+      (let* ((kind (byte sig i)) (tok (car toks)) (rest (cdr toks)) (next (fx+ i 1))
+             (op (p/request-op q)) (ss (p/request-slots q)) (ps (p/request-params q)) (fb (p/request-f0 q)) (seed (p/request-seed q)))
+        (cond
+          ((fx<= kind 51)
+           (let* ((r (parse-slot drv kind tok)) (slot (cdr r)))
+             (if (not (fx= (car r) 0)) (cons 1 nil)
+               (args-loop drv sig rest next (fx+ sidx 1) (p/make-request op (if slot (put ss sidx slot) ss) ps fb seed)))))
+          ((fx= kind 52)
+           (let ((x (int32 tok)))
+             (if (fixnump x) (args-loop drv sig rest next sidx (p/make-request op ss (vec-push ps x) fb seed)) (cons 4 nil))))
+          (t (let ((x (float32 tok)))
+               (if (fixnump x) (args-loop drv sig rest next sidx (p/make-request op ss ps x seed)) (cons 8 nil))))))))
+
+  ;; A binding failure unloads a recoverable module but cannot obscure the first driver error.
+  (def- (bind-fns a !e :where (CudaAnnDriver a !e))
+      ((drv a) (st GpuState) (mod int) (names (list str)) (fns (map str int))) -> GpuReply !e
+    (if (null names) (ok (make-gpustate (gpustate-supported st) (gpustate-stream st) mod fns
+                          (gpustate-kernels st) (gpustate-names st) 0) "")
+      (let* ((name (car names)) (r (gpu-bind drv mod name)) (code (car r)))
+        (if (fx= code 0) (bind-fns drv st mod (cdr names) (put fns name (cdr r)))
+          (let* ((next (observe st code))
+                 (final (if (gpu-fatal? code) next (observe next (gpu-unload drv mod)))))
+            (driver-error final code (cat "cuModuleGetFunction(" name ") failed")))))))
+
+  ;; Module load is disallowed during capture; a warm module submits captured launches normally.
+  (def- (prepare a !e :where (CudaAnnDriver a !e)) ((drv a) (st GpuState)) -> GpuReply !e
+    (if (not (u64= (gpustate-module st) 0)) (ok st "")
+      (let ((cap (gpu-capture-state drv (gpustate-stream st))))
+        (if (not (fx= cap 0)) (capture-error st cap "run ANN_PREPARE before CUDA Graph capture")
+          (let* ((r (gpu-load drv (l/ann-gpu-ptx))) (code (car r)))
+            (if (and (fx= code 0) (not (u64= (cdr r) 0)))
+              (let* ((ks (l/ann-gpu-kernels)) (names (l/ann-gpu-names ks))
+                     (cached (make-gpustate (gpustate-supported st) (gpustate-stream st) 0 (map) ks names 0)))
+                (bind-fns drv cached (cdr r) names (map)))
+              (driver-error st code (cat "cuModuleLoadDataEx(ann) failed: " (str code)))))))))
+
+  ;; Match the legacy failing operation in the error text, including numeric kernel index.
+  (def- kernel-index ((name str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal name (car xs)) i) (t (kernel-index name (cdr xs) (fx+ i 1)))))
+
+  ;; Submit in tape order; after the first failing driver call no later tape entry runs.
+  (def- (submit a !e :where (CudaAnnDriver a !e)) ((drv a) (st GpuState) (xs (list l/GpuCall))) -> GpuReply !e
+    (if (null xs) (ok st "")
+      (let* ((call (car xs)) (sm (gpustate-stream st))
+             (code (match call
+                     ((l/GpuLaunch name gx gy gz bx by bz shared args) (gpu-launch drv (get-or (gpustate-functions st) name 0) call sm))
+                     ((l/GpuSet32 dst value words) (gpu-set32 drv dst value words sm))
+                     ((l/GpuCopy dst src bytes) (gpu-copy drv dst src bytes sm)))))
+        (if (fx= code 0) (submit drv st (cdr xs))
+          (driver-error st code
+            (match call
+              ((l/GpuLaunch name gx gy gz bx by bz shared args)
+               (cat "ann kernel " (str (kernel-index name (gpustate-names st) 0)) " launch failed: " (str code)))
+              ((l/GpuSet32 dst value words) "ANN_IVF_SEARCH_SQ8: cuMemsetD32Async(scratch) failed")
+              ((l/GpuCopy dst src bytes) "ANN_IVF_SEARCH_SQ8: cuMemcpyDtoDAsync(cursors) failed")))))))
+
+  ;; A validated plan is either a pure sizing query or a request to submit its ordered tape.
+  (def- (execute a !e :where (CudaAnnDriver a !e)) ((drv a) (st GpuState) (q p/Request) (plan p/Plan)) -> GpuReply !e
+    (let ((op (p/request-op q)) (n (str (p/plan-parts plan))))
+      (cond ((fx= op 5) (ok st (cat (str (p/plan-chunks plan)) " " n)))
+            ((fx= op 12) (ok st (cat (str (p/plan-mode plan)) " " (str (p/plan-slices plan)) " " n)))
+            (t (let ((r (prepare drv st)))
+                 (if (eq (car (gpureply-result r)) 'err) r
+                   (let ((ready (gpureply-state r)))
+                     (submit drv ready (l/ann-gpu-calls q plan (gpustate-kernels ready))))))))))
+
+  ;; Parse the generator's seed first, independent of the ordinary argument tape.
+  (def- (plan-request a !e :where (CudaAnnDriver a !e))
+      ((drv a) (st GpuState) (verb str) (cfg (list any)) (argv (list str))) -> GpuReply !e
+    (let* ((op (car cfg)) (seed (if (fx= op 16) (int32 (nth 8 argv)) 0)))
+      (if (not (fixnump seed)) (err st "ERR_INVALID_ARG" "ANN_GEN_CLUSTERED_BF16: invalid seed")
+        (let* ((parsed (args-loop drv (cadr cfg) argv 0 0 (p/make-request op (map) (vec) 0 seed)))
+               (why (car parsed)) (req (cdr parsed)))
+          (if (null req) (err st "ERR_INVALID_ARG" (cat verb ": " (cond ((fx= why 1) "invalid slot argument")
+                                                                      ((fx= why 4) "invalid integer argument") (t "invalid float argument"))))
+            (let* ((r (p/ann-gpu-plan req)) (plan (cdr r)))
+              (if plan (execute drv st req plan)
+                (err st "ERR_INVALID_ARG" (cat verb ": " (nth (fx- 0 (car r))
+                  '("ok" "invalid args" "shape overflow" "slot dtype/size/alignment mismatch" "output aliasing not allowed" "grid overflow" "multi-query scratch slot mismatch")))))))))))
+
+  ;; Eligibility and validation follow the CUDA RPC order; unrecognized verbs remain routable elsewhere.
+  (def (ann-gpu-dispatch a !e :where (CudaAnnDriver a !e))
+      ((drv a) (st GpuState) (verb str) (argv (list str))) -> GpuReply !e
+    (let ((cfg (contract verb)))
+      (cond ((null cfg) (make-gpureply st 0 (cons 'unhandled nil)))
+            ((fx> (gpustate-poison st) 0) (poisoned st))
+            ((not (fx= (len argv) (nth 2 cfg))) (err st "ERR_PARSE" (cat verb " expects " (str (nth 2 cfg)) " arguments")))
+            ((not (gpustate-supported st)) (err st "ERR_UNSUPPORTED" "ANN kernels require an sm_80+ NVIDIA CUDA device"))
+            ((fx= (car cfg) 0) (prepare drv st)) (t (plan-request drv st verb cfg argv)))))
+
+  ;; Allocate only when not capturing, tracking the stream owning the new lease.
+  (def (ann-scratch-new a !e :where (CudaAnnDriver a !e)) ((drv a) (st GpuState) (bytes int)) -> GpuReply !e
+    (cond ((fx> (gpustate-poison st) 0) (poisoned st))
+          ((or (<= bytes 0) (> bytes 18446744073709551615)) (err st "ERR_INVALID_ARG" "invalid ANN scratch size"))
+          (t (let ((cap (gpu-capture-state drv (gpustate-stream st))))
+               (if (not (fx= cap 0)) (capture-error st cap "cannot allocate ANN scratch during CUDA Graph capture")
+                 (let* ((r (gpu-alloc drv bytes)) (code (car r)) (ptr (cdr r)))
+                   (cond ((not (fx= code 0)) (driver-error st code (cat "ANN scratch allocation failed: " (str code))))
+                         ((u64= ptr 0) (driver-error st 0 "ANN scratch allocation returned a null pointer"))
+                         (t (ok st (make-scratch ptr (gpustate-stream st)))))))))))
+
+  ;; Do not free a live lease unless its owner stream has drained. A failed drain leaves ownership with the caller.
+  (def (ann-scratch-free a !e :where (CudaAnnDriver a !e)) ((drv a) (st GpuState) (lease Scratch)) -> GpuReply !e
+    (cond ((fx> (gpustate-poison st) 0) (poisoned st))
+          (t (let* ((sm (scratch-stream lease)) (cap (gpu-capture-state drv sm)))
+               (if (not (fx= cap 0)) (capture-error st cap "cannot release ANN scratch during CUDA Graph capture")
+                 (let ((drain (gpu-stream-sync drv sm)))
+                   (if (not (fx= drain 0)) (driver-error st drain (cat "ANN scratch stream drain failed: " (str drain)))
+                     (let ((code (gpu-free drv (scratch-ptr lease))))
+                       (if (fx= code 0) (ok st "") (driver-error st code (cat "ANN scratch free failed: " (str code)))))))))))))

@@ -1,0 +1,264 @@
+;;; Pure-Alien CUDA ANN/IVF/RAG planning core for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service for CPU ANN until the daemon switches routers.
+;;; The companion ext/ml/rt_cuda_ann.h ABI accepts caller-owned device buffers.
+;;; Planning does not allocate, synchronize, or access device memory.
+
+(module ann_gpu_plan
+  (export Slot make-slot slot-dtype slot-size slot-length slot-pointer slot-span slot-offset slot-identity
+          Request make-request request-op request-slots request-params request-f0 request-seed
+          Plan plan-mode plan-slices plan-chunks plan-gx plan-gy plan-bx plan-shared plan-a0 plan-a1 plan-a2 plan-parts plan-view
+          ann-gpu-plan req-slot req-num req-ptr slot-fit)
+
+  ;; Device pointers and overlap spans are unsigned bit patterns, not Alien handles.
+  (struct Slot (dtype i64) (size i64) (length int) (pointer int) (span int) (offset int) (identity int))
+
+  ;; Params are parsed wire scalars in declaration order, independent of tensor arguments.
+  (struct Request (op i64) (slots (map i64 Slot)) (params (vec int)) (f0 i64) (seed i64))
+
+  ;; Plan fields are stable CUDA launch dimensions and ABI auxiliary parameters.
+  (struct Plan (mode i64) (slices i64) (chunks i64) (gx i64) (gy i64) (bx i64) (shared i64)
+               (a0 i64) (a1 i64) (a2 i64) (parts int) (view int))
+
+  ;; Missing optional slots have no descriptor, including when their handle token is zero.
+  (def req-slot ((q Request) (i i64)) -> (? Slot) (map-get (request-slots q) i))
+
+  ;; The checked wire ranges distinguish a missing scalar from its default during argument parsing.
+  (def req-num ((q Request) (i i64)) -> int (if (fx< i (len (request-params q))) (at (request-params q) i) 0))
+
+  ;; Kernels with optional outputs receive zero for missing slots.
+  (def req-ptr ((q Request) (i i64)) -> int
+    (let ((s (req-slot q i))) (if s (u64+ (slot-pointer s) 0) 0)))
+
+  ;; The planned dimensions fit fixnums; the test is for callers of the direct planning API.
+  (def- small ((v int)) -> i64 (if (fixnump v) v -1))
+
+  ;; Checked products produce the legacy signed shape-overflow sentinel.
+  (def- mul ((a int) (b int)) -> int
+    (let ((v (* a b))) (if (and (>= a 0) (>= b 0) (<= v 9223372036854775807)) v -1)))
+
+  ;; Multiply in legacy order to keep the overflow sentinel sticky.
+  (def- mul3 ((a int) (b int) (c int)) -> int (mul (mul a b) c))
+
+  ;; A valid slice fits within numel, does not wrap the pointer, and starts on a 16-byte boundary.
+  (def slot-fit ((q Request) (idx i64) (dtype i64) (n int)) -> int
+    (let ((s (req-slot q idx)))
+      (if (or (null s) (not (fx= (slot-dtype s) dtype)) (< n 0)) 0
+        (let* ((off (slot-offset s)) (dp (u64+ (slot-pointer s) 0)) (shift (* off (slot-size s)))
+               (p (u64+ dp shift)))
+          (if (or (< off 0) (u64= dp 0) (< (slot-length s) (+ off n)) (> shift 18446744073709551615)
+                  (u64< p dp) (not (u64= (u64-and p 15) 0))) 0 p)))))
+
+  ;; Pointer differences are unsigned and avoid overflow even for views ending above INT64_MAX.
+  (def- overlap? ((q Request) (a i64) (b i64)) -> bool
+    (let ((sa (req-slot q a)) (sb (req-slot q b)))
+      (if (and sa sb)
+        (let ((x (slot-pointer sa)) (y (slot-pointer sb)) (na (slot-span sa)) (nb (slot-span sb)))
+          (or (= (slot-identity sa) (slot-identity sb))
+              (and (not (u64= na 0)) (not (u64= nb 0))
+                   (if (u64<= x y) (u64< (u64- y x) na) (u64< (u64- x y) nb))))) nil)))
+
+  ;; Check each output against all inputs and all subsequent outputs.
+  (def- disjoint-row? ((q Request) (i i64) (rest (list i64))) -> bool
+    (or (null rest) (and (not (overlap? q i (car rest))) (disjoint-row? q i (cdr rest)))))
+
+  ;; Input aliasing alone is valid; only writes need exclusivity.
+  (def- disjoint? ((q Request) (out (list i64)) (in (list i64))) -> bool
+    (or (null out)
+        (and (disjoint-row? q (car out) in) (disjoint-row? q (car out) (cdr out)) (disjoint? q (cdr out) in))))
+
+  ;; A common ordered dtype/extent check does not reinterpret missing required slots as zero lengths.
+  (def- fits? ((q Request) (spec (list any))) -> bool
+    (or (null spec) (let ((entry (car spec)))
+      (and (not (u64= (slot-fit q (car entry) (cadr entry) (nth 2 entry)) 0)) (fits? q (cdr spec))))))
+
+  ;; For an optional output, omission is accepted, but a present slot must meet the same ABI checks.
+  (def- optional? ((q Request) (i i64) (dt i64) (n int)) -> bool
+    (or (null (req-slot q i)) (not (u64= (slot-fit q i dt n) 0))))
+
+  ;; Give the router a numeric reason instead of constructing protocol diagnostics at each branch.
+  (def- valid ((p Plan)) -> (pair i64 (? Plan)) (cons 0 p))
+
+  ;; Every invalid request yields no plan and therefore no submission.
+  (def- invalid ((e i64)) -> (pair i64 (? Plan)) (cons e nil))
+
+  ;; Single-step launch without any quantization/search auxiliary fields.
+  (def- simple ((gx i64) (bx i64)) -> (pair i64 (? Plan))
+    (valid (make-plan 0 0 0 gx 1 bx 0 0 0 0 0 0)))
+
+  ;; f32 epsilon/sigma use the original nonnegative-finite check that also admits negative zero.
+  (def- nonneg32? ((bits i64)) -> bool (or (fx< bits 2139095040) (fx= bits 2147483648)))
+
+  ;; Require a dimension made of full SQ8 groups.
+  (def- sq8-d? ((d i64)) -> bool (and (fx>= d 128) (fx<= d 8192) (fx= (fxand d 127) 0)))
+
+  ;; Normalize the optional vector source dtype only after confirming the slot is present.
+  (def- slot-dt ((q Request) (i i64)) -> i64
+    (let ((s (req-slot q i))) (if s (slot-dtype s) 0)))
+
+  ;; Match the wire's zeroed optional descriptors for length queries.
+  (def- elements ((q Request) (i i64)) -> int
+    (let ((s (req-slot q i))) (if s (slot-length s) 0)))
+
+  ;; Dimensions used as CUDA grids cannot exceed the leaf's signed or unsigned u32 cap.
+  (def- between? ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+
+  ;; Q/K normalization and split: each block owns four head warps.
+  (def- qknorm ((q Request) (tok i64) (heads i64) (kv i64) (d i64)) -> (pair i64 (? Plan))
+    (if (or (fx< tok 1) (fx< heads 1) (fx< kv 1) (not (fx= (fxmod heads kv) 0))
+            (not (between? d 2 256)) (not (fx= (fxand d 1) 0)) (not (nonneg32? (request-f0 q)))) (invalid -1)
+      (let* ((nh (+ heads (* 2 kv))) (in (mul3 tok nh d)) (nq (mul3 tok heads d)) (nk (mul3 tok kv d))
+             (warps (mul tok nh)) (half (fxshr d 1)) (ct (elements q 3)) (mp (if (>= ct 0) (small (/ ct half)) 0))
+             (gx (small (/ (+ warps 3) 4))))
+        (cond ((or (< in 0) (< nq 0) (< nk 0) (< warps 0)) (invalid -2))
+              ((or (not (between? mp 1 4294967295))
+                   (not (fits? q (list (list 0 8 in) (list 1 8 d) (list 2 8 d)
+                                       (list 3 0 (* mp half)) (list 4 0 (* mp half)) (list 5 2 tok)
+                                       (list 6 8 nq) (list 7 8 nk) (list 8 8 nk))))) (invalid -3))
+              ((not (disjoint? q '(6 7 8) '(0 1 2 3 4 5))) (invalid -4))
+              ((or (fx< gx 0) (fx> gx 4294967295)) (invalid -5))
+              (t (valid (make-plan 0 0 0 gx 1 128 0 mp 0 0 0 0)))))))
+
+  ;; Two attention sources merge with one warp per batch/head pair.
+  (def- merge-lse ((q Request) (a i64) (b i64) (d i64)) -> (pair i64 (? Plan))
+    (let* ((ln (mul a b)) (on (mul ln d)) (gx (small (/ (+ ln 3) 4))))
+      (cond ((or (fx< a 1) (fx< b 1) (not (between? d 1 512))) (invalid -1))
+            ((not (fits? q (list (list 0 8 on) (list 1 0 ln) (list 2 8 on) (list 3 0 ln) (list 4 8 on)))) (invalid -3))
+            ((not (disjoint? q '(4) '(0 1 2 3))) (invalid -4))
+            ((not (between? gx 1 2147483647)) (invalid -5)) (t (simple gx 128)))))
+
+  ;; Pooling normalizes each row; at least one of f32 and bf16 outputs must be requested.
+  (def- pool ((q Request) (n i64) (rows i64) (d i64)) -> (pair i64 (? Plan))
+    (let ((xn (mul rows d)) (on (mul n d)))
+      (cond ((or (and (null (req-slot q 2)) (null (req-slot q 3))) (not (between? n 1 2147483647))
+                 (fx< rows 1) (fx< d 1) (not (nonneg32? (request-f0 q)))) (invalid -1))
+            ((or (not (fits? q (list (list 0 8 xn) (list 1 2 n)))) (not (optional? q 2 0 on)) (not (optional? q 3 8 on))) (invalid -3))
+            ((not (disjoint? q '(2 3) '(0 1))) (invalid -4)) (t (simple n 256)))))
+
+  ;; Reranking launches one block per candidate, with an optional second score output.
+  (def- rerank ((q Request) (n i64) (rows i64) (d i64)) -> (pair i64 (? Plan))
+    (cond ((or (not (between? n 1 2147483647)) (fx< rows 1) (fx< d 1)) (invalid -1))
+          ((or (not (fits? q (list (list 0 8 (mul rows d)) (list 1 2 n) (list 2 8 d) (list 3 8 d) (list 4 0 n))))
+               (not (optional? q 5 0 n))) (invalid -3))
+          ((not (disjoint? q '(4 5) '(0 1 2 3))) (invalid -4)) (t (simple n 256))))
+
+  ;; Bound both input bytes per block and the number of partial lists.
+  (def- chunks ((q i64) (n i64)) -> i64
+    (if (fx<= n 4096)
+      1
+      (let* ((sm (fx/ (fx+ 107 q) q))
+             (cm (fxshr (fx+ n 4095) 12))
+             (c (if (and (fx< sm 8) (fx>= n 65536) (fx<= q 16)) 32 sm)))
+        (cond
+          ((fx< cm c) cm)
+          ((fx> c 256) 256)
+          (t c)))))
+
+  ;; Short or missing partial scratch falls back to one chunk, before checking output aliases.
+  (def- topk ((q Request) (only-plan bool) (nq i64) (n i64) (k i64)) -> (pair i64 (? Plan))
+    (if (or (not (between? nq 1 65535)) (fx< n 1) (not (between? k 1 128)) (fx> k n)) (invalid -1)
+      (let* ((c (if (or only-plan (and (req-slot q 3) (req-slot q 4))) (chunks nq n) 1)) (pe (mul3 nq c k))
+             (sc (mul nq n)) (out (mul nq k))
+             (multi (and (fx> c 1) (fits? q (list (list 3 0 pe) (list 4 2 pe))))))
+        (cond ((< pe 0) (invalid -2))
+              (only-plan (valid (make-plan 0 0 c 0 0 0 0 0 0 0 pe 0)))
+              ((or (< sc 0) (< out 0)) (invalid -2))
+              ((not (fits? q (list (list 0 0 sc) (list 1 0 out) (list 2 2 out)))) (invalid -3))
+              ((not (disjoint? q (if multi '(1 2 3 4) '(1 2)) '(0))) (invalid -4))
+              (t (let ((nc (if multi c 1))) (valid (make-plan 0 0 nc nc nq 256 0 0 (fx* nc k) 0 (if multi pe out) 0))))))))
+
+  ;; The explicit merge verb accepts already-produced partial lists.
+  (def- topk-merge ((q Request) (nq i64) (n i64) (k i64)) -> (pair i64 (? Plan))
+    (let ((pn (mul nq n)) (on (mul nq k)))
+      (cond ((or (not (between? nq 1 2147483647)) (fx< n 1) (not (between? k 1 128)) (fx> k n)) (invalid -1))
+            ((not (fits? q (list (list 0 0 pn) (list 1 2 pn) (list 2 0 on) (list 3 2 on)))) (invalid -3))
+            ((not (disjoint? q '(2 3) '(0 1))) (invalid -4)) (t (simple nq 256)))))
+
+  ;; SQ8 query quantization stores D bytes and D/128 scales per query.
+  (def- quant ((q Request) (nq i64) (d i64)) -> (pair i64 (? Plan))
+    (let* ((dt (slot-dt q 0)) (n (mul nq d)) (g (mul nq (fxshr d 7))))
+      (cond ((or (not (between? nq 1 2147483647)) (not (sq8-d? d)) (not (or (fx= dt 0) (fx= dt 8)))) (invalid -1))
+            ((not (fits? q (list (list 0 dt n) (list 1 9 n) (list 2 0 g)))) (invalid -3))
+            ((not (disjoint? q '(1 2) '(0))) (invalid -4))
+            (t (valid (make-plan 0 0 0 nq 1 256 0 (if (fx= dt 8) 1 0) 0 0 0 0))))))
+
+  ;; Both histogram variants reject an aliased or incorrectly shaped output with reason 1.
+  (def- histogram ((q Request) (prefix bool) (n i64) (nl i64)) -> (pair i64 (? Plan))
+    (if (and (between? n 1 (if prefix 65536 549755813632)) (between? nl 1 65536)
+             (fits? q (list (list 0 2 n) (list 1 2 (if prefix (fx+ n 1) nl)))) (not (overlap? q 0 1)))
+      (simple (if prefix 1 (fxshr (fx+ n 255) 8)) 256) (invalid -1)))
+
+  ;; Query batches of 32 or more normally group probes by list; otherwise cap at four slices.
+  (def- slices ((nq i64) (np i64)) -> i64
+    (if (fx>= nq 32) 1
+      (let ((x (fx/ (fx+ 107 (fx* nq np)) (fx* nq np)))) (if (fx> x 4) 4 x))))
+
+  ;; Shared bounds for public IVF planning and the actual search.
+  (def- ivf-shape? ((nq i64) (nl i64) (np i64) (k i64)) -> bool
+    (and (between? nq 1 65535) (between? nl 1 65536) (between? np 1 4095) (fx<= np nl) (between? k 1 128)))
+
+  ;; The client uses this result to size the partial-score and partial-id buffers.
+  (def- ivf-shape ((nq i64) (nl i64) (np i64) (k i64)) -> (pair i64 (? Plan))
+    (if (not (ivf-shape? nq nl np k)) (invalid -1)
+      (let ((s (slices nq np))) (valid (make-plan (if (fx>= nq 32) 1 0) s 0 0 0 0 0 0 0 0 (mul3 (mul nq np) s k) 0)))))
+
+  ;; A database may have extra bytes in one buffer; the shortest of code, scales and ids sets capacity.
+  (def- db-rows ((q Request) (i i64) (d i64)) -> i64
+    (let* ((a (elements q i)) (b (elements q (fx+ i 1))) (c (elements q (fx+ i 2)))
+           (na (if (>= a 0) (/ a d) 0)) (nb (if (< na b) na b)))
+      (small (if (< nb c) nb c))))
+
+  ;; Quantize and scatter vectors, using the adjusted input pointer on offset requests.
+  (def- scatter ((q Request) (n i64) (d i64) (nl i64) (base i64)) -> (pair i64 (? Plan))
+    (let ((dt (slot-dt q 0)))
+      (if (or (not (between? n 1 2147483647)) (not (sq8-d? d)) (not (between? nl 1 65536)) (fx< base 0)
+              (not (or (fx= dt 8) (fx= dt 0)))) (invalid -1)
+        (let* ((v (mul n d)) (cap (db-rows q 3 d)) (vp (slot-fit q 0 dt v)))
+          (cond ((< v 0) (invalid -2))
+                ((or (not (between? cap n 4294967295)) (u64= vp 0)
+                     (not (fits? q (list (list 1 2 n) (list 2 2 nl) (list 3 9 (mul cap d)) (list 4 0 cap) (list 5 2 cap))))) (invalid -3))
+                ((not (disjoint? q '(2 3 4 5) '(0 1))) (invalid -4))
+                (t (valid (make-plan 0 0 0 n 1 256 0 cap (if (fx= dt 8) 1 0) 0 0 vp))))))))
+
+  ;; Search validates mandatory buffers, then the grouped-only workspace, then all output aliases.
+  (def- ivf-search ((q Request) (nq i64) (d i64) (nl i64) (np i64) (k i64)) -> (pair i64 (? Plan))
+    (if (or (not (ivf-shape? nq nl np k)) (not (sq8-d? d))) (invalid -1)
+      (let* ((ng (fxshr d 7)) (g (and (fx>= nq 32) (req-slot q 11) (req-slot q 12) (req-slot q 13)))
+             (s (slices nq np)) (qp (fx* nq np)) (on (mul nq k)) (pn (mul3 qp s k)) (cap (db-rows q 4 d))
+             (shared (if g (fx+ (fxand (fx+ (fx+ (fxshl d 2) (fxshl ng 4)) 15) -16) 8272)
+                          (fx+ (fxand (fx+ (fx+ d (fxshl ng 2)) 15) -16) 4128))))
+        (cond ((or (< pn 0) (< on 0)) (invalid -2))
+              ((or (not (between? cap 1 2147483647))
+                   (not (fits? q (list (list 0 9 (mul nq d)) (list 1 0 (mul nq ng)) (list 2 2 qp) (list 3 2 (fx+ nl 1))
+                                      (list 4 9 (mul cap d)) (list 5 0 cap) (list 6 2 cap) (list 7 0 pn) (list 8 2 pn)
+                                      (list 9 0 on) (list 10 2 on))))) (invalid -3))
+              ((and g (not (fits? q (list (list 11 2 nl) (list 12 2 (fx+ nl 1)) (list 13 3 qp))))) (invalid -6))
+              ((not (disjoint? q (if g '(7 8 9 10 11 12 13) '(7 8 9 10)) '(0 1 2 3 4 5 6))) (invalid -4))
+              (t (valid (make-plan (if g 1 0) s 0 0 0 0 shared cap (fx* (fx* np s) k) qp pn 0)))))))
+
+  ;; Accumulation uses an adjusted bf16 view; normalization reads the resulting sums and counts.
+  (def- kmeans ((q Request) (norm bool) (n i64) (d i64) (k i64)) -> (pair i64 (? Plan))
+    (let* ((cn (mul (if norm n k) d)) (vn (mul n d)) (vp (if norm 0 (slot-fit q 0 8 vn))))
+      (cond ((or (fx< d 1) (not (between? n 1 (if norm 65536 2147483647))) (and (not norm) (not (between? k 1 65536)))) (invalid -1))
+            ((if norm (not (fits? q (list (list 0 0 cn) (list 1 2 n) (list 2 8 cn))))
+               (or (u64= vp 0) (not (fits? q (list (list 1 2 n) (list 2 0 cn) (list 3 2 k)))))) (invalid -3))
+            ((not (disjoint? q (if norm '(2) '(2 3)) '(0 1))) (invalid -4))
+            (t (valid (make-plan 0 0 0 n 1 256 0 0 0 0 0 vp))))))
+
+  ;; Cluster generation has a nonnegative base id and optional assignment output.
+  (def- gen ((q Request) (base int) (n i64) (nc i64) (d i64)) -> (pair i64 (? Plan))
+    (cond ((or (< base 0) (not (between? n 1 2147483647)) (fx< nc 1) (fx< d 2) (not (fx= (fxand d 1) 0))
+               (not (nonneg32? (request-f0 q)))) (invalid -1))
+          ((or (not (fits? q (list (list 0 8 (mul nc d)) (list 1 8 (mul n d))))) (not (optional? q 2 2 n))) (invalid -3))
+          ((not (disjoint? q '(1 2) '(0))) (invalid -4)) (t (simple n 256))))
+
+  ;; Plan all sixteen GPU ANN operations; module preparation has no launch geometry.
+  (def ann-gpu-plan ((q Request)) -> (pair i64 (? Plan))
+    (let ((op (request-op q)) (a (small (req-num q 0))) (b (small (req-num q 1))) (c (small (req-num q 2)))
+          (d (small (req-num q 3))) (e (small (req-num q 4))))
+      (cond ((fx= op 1) (qknorm q a b c d)) ((fx= op 2) (merge-lse q a b c))
+            ((fx= op 3) (pool q a b c)) ((fx= op 4) (rerank q a b c))
+            ((or (fx= op 5) (fx= op 6)) (topk q (fx= op 5) a b c)) ((fx= op 7) (topk-merge q a b c))
+            ((fx= op 8) (quant q a b)) ((fx= op 9) (histogram q nil a b)) ((fx= op 10) (histogram q t a a))
+            ((fx= op 11) (scatter q a b c d)) ((fx= op 12) (ivf-shape a b c d)) ((fx= op 13) (ivf-search q a b c d e))
+            ((or (fx= op 14) (fx= op 15)) (kmeans q (fx= op 15) a b c)) ((fx= op 16) (gen q (req-num q 0) b c d))
+            (t (invalid -1))))))

@@ -1,0 +1,279 @@
+;;; Pure-Alien CPU ANN RPC runtime for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until the daemon switches routers.
+;;; The driver provides only tensor and filesystem effects; routing, validation,
+;;; ranking, index lifetime and file layout are independent of the native driver.
+
+(module ann_cpu_router
+  (import ann_cpu_contract :as c)
+  (import ann_cpu_index :as ix)
+  (import ann_cpu_file :as f)
+  (import ann_graph :as g)
+  (export CpuAnnDriver ann-get-tensor ann-put-tensor ann-drop-tensor ann-read-file ann-write-file
+          AnnTensor F32Tensor I64Tensor U8Tensor OtherTensor
+          Registry ann-registry ann-release-owner ann-release-all
+          Reply reply-registry reply-result ann-dispatch)
+
+  ;; OtherTensor represents a live slot with the wrong device or dtype, not a stale handle.
+  (data AnnTensor (F32Tensor (payload f32-vec)) (I64Tensor (payload i64-vec))
+                  (U8Tensor (payload u8-vec)) (OtherTensor))
+
+  ;; Handle lookup distinguishes missing from wrong dtype. Writes return the daemon error convention.
+  ;; File adapters must enforce path policy and commit atomically; readonly requests may use a
+  ;; guarded mapping, but return an immutable byte snapshot. No capability or closure lives in Registry.
+  (trait (CpuAnnDriver a !e)
+    (ann-get-tensor ((drv a) (h int)) -> (? AnnTensor) !e)
+    (ann-put-tensor ((drv a) (value AnnTensor)) -> (pair sym any) !e)
+    (ann-drop-tensor ((drv a) (h i64)) -> bool !e)
+    (ann-read-file ((drv a) (path str) (readonly bool)) -> (pair sym any) !e)
+    (ann-write-file ((drv a) (path str) (blob str)) -> (pair sym any) !e))
+
+  ;; Empty slots retain their last generation; the owner belongs only to a live entry.
+  (struct Entry (generation i64) (owner int) (index (? ix/AnnIndex)))
+
+  ;; Registry state is separate from tensor slots and may serve multiple in-process owners.
+  (struct Registry (slots (map i64 Entry)) (seed i64))
+
+  ;; State is returned even on failure, since a load can use and release a generation.
+  (struct Reply (registry Registry) (result (pair sym any)))
+
+  ;; Seed the never-used slots from the same low 16 handle seed bits as the daemon.
+  (def ann-registry ((seed int)) -> Registry
+    (let ((k (u64->i64 (u64-and seed 65535))))
+      (make-registry (map) (fx+ (if (fixnump k) k 0) 1))))
+
+  ;; Find the first free slot, never using slot zero.
+  (def- free-slot ((slots (map i64 Entry)) (i i64)) -> i64
+    (if (fx>= i 64) 0
+      (let ((s (map-get slots i))) (if (and s (entry-index s)) (free-slot slots (fx+ i 1)) i))))
+
+  ;; Install a live index into the next available slot with an advanced generation.
+  (def- reserve ((reg Registry) (slot i64) (owner int) (index (? ix/AnnIndex))) -> Registry
+    (let* ((slots (registry-slots reg)) (old (map-get slots slot)) (gen (if old (entry-generation old) 0))
+           (seed (registry-seed reg)))
+      (make-registry (put slots slot (make-entry (c/ann-next-generation gen seed) owner index))
+        (if (fx= gen 0) (fx+ seed 1) seed))))
+
+  ;; Update an existing slot without changing its generation or ownership.
+  (def- replace ((reg Registry) (slot i64) (index (? ix/AnnIndex))) -> Registry
+    (let* ((slots (registry-slots reg)) (s (map-get slots slot)))
+      (if s (make-registry (put slots slot (make-entry (entry-generation s) (entry-owner s) index)) (registry-seed reg)) reg)))
+
+  ;; Check handle generation and owner before interpreting subverb arguments.
+  (def- lookup ((reg Registry) (owner int) (h int)) -> (? ix/AnnIndex)
+    (let* ((i (c/ann-lookup-slot h)) (s (if i (map-get (registry-slots reg) i) nil)))
+      (if (and s (fixnump h) (= (entry-owner s) owner) (= (entry-generation s) (fxshr h 6))) (entry-index s) nil)))
+
+  ;; Release all selected live entries while preserving their generations for reuse.
+  (def- release-loop ((reg Registry) (owner (? int)) (i i64)) -> Registry
+    (if (fx>= i 64) reg
+      (let ((s (map-get (registry-slots reg) i)))
+        (release-loop (if (and s (entry-index s) (or (null owner) (= owner (entry-owner s)))) (replace reg i nil) reg)
+          owner (fx+ i 1)))))
+
+  ;; In-process teardown releases just the indexes of the closing context.
+  (def ann-release-owner ((reg Registry) (owner int)) -> Registry (release-loop reg owner 1))
+
+  ;; Daemon teardown drops every index but does not revive any stale handle if the table is reused.
+  (def ann-release-all ((reg Registry)) -> Registry (release-loop reg nil 1))
+
+  ;; Result payloads are ready for the V1 envelope; the ANN router does not own framing.
+  (def- success ((reg Registry) (payload str)) -> Reply (make-reply reg (c/ann-ok payload)))
+
+  ;; Propagate the first wire error without losing the registry snapshot.
+  (def- fail ((reg Registry) (code str) (msg str)) -> Reply (make-reply reg (c/ann-err code msg)))
+
+  ;; Format the positive handle for a slot just reserved in this state.
+  (def- handle-payload ((reg Registry) (slot i64)) -> str
+    (let ((s (map-get (registry-slots reg) slot)))
+      (if s (str (c/ann-encode-handle slot (entry-generation s))) (error "ANN slot was not reserved"))))
+
+  ;; Parse and validate the full create configuration before consuming a slot generation.
+  (def- create ((reg Registry) (owner int) (args (list str))) -> Reply
+    (let ((cfg (c/ann-create-cfg args)))
+      (if (eq (car cfg) 'err) (make-reply reg cfg)
+        (let ((slot (free-slot (registry-slots reg) 1)))
+          (if (fx= slot 0) (fail reg "ERR_LIMIT" "ANN index table full")
+            (let ((next (reserve reg slot owner (ix/ann-index-new (cdr cfg)))))
+              (success next (handle-payload next slot))))))))
+
+  ;; ANN_INFO names fields in the same order as the daemon output.
+  (def- info ((reg Registry) (index ix/AnnIndex)) -> Reply
+    (let* ((cfg (ix/annindex-cfg index)) (kind (c/anncfg-kind cfg)) (m (c/anncfg-m cfg)))
+      (success reg (cat
+        "type=" (cond ((eq kind 'ivf-flat) "ivf_flat") ((eq kind 'ivf-pq) "ivf_pq") (t (str kind)))
+        " metric=" (str (c/anncfg-metric cfg)) " d=" (str (c/anncfg-d cfg)) " ntotal=" (str (ix/ann-index-size index))
+        " trained=" (if (ix/annindex-trained index) "1" "0") " readonly=" (if (ix/annindex-readonly index) "1" "0")
+        " nlist=" (str (c/anncfg-nlist cfg)) " pq_m=" (str m) " nbits=" (if (fx> m 0) "8" "0")
+        " store=" (if (c/anncfg-store cfg) "1" "0") " hnsw_m=" (str (c/anncfg-hnsw-m cfg)) " efc=" (str (c/anncfg-efc cfg))
+        " max_level=" (str (g/graph-max-layer (ix/annindex-graph index))) " max_id=" (str (ix/annindex-max-id index))
+        " bytes=" (str (ix/ann-index-bytes index))))))
+
+  ;; Parse the optional h: prefix for tensor references only, then validate slot class and element count.
+  (def- (tensor a !e :where (CpuAnnDriver a !e)) ((drv a) (tok str) (dtype sym) (count (? i64)) (msg str) (option bool))
+      -> (pair sym any) !e
+    (let ((h (c/ann-uint (if (and (fx>= (len tok) 2) (equal (sub tok 0 2) "h:")) (sub tok 2 (len tok)) tok))))
+      (if (null h) (c/ann-err (if option "ERR_STALE_HANDLE" "ERR_PARSE") msg)
+        (let* (((handle int) (int h)) (slot (ann-get-tensor drv handle)))
+          (if (null slot) (c/ann-err "ERR_STALE_HANDLE" msg)
+            (let ((payload (match slot
+                             ((F32Tensor v) (if (eq dtype 'f32) v nil))
+                             ((I64Tensor v) (if (eq dtype 'i64) v nil))
+                             ((U8Tensor v) (if (eq dtype 'u8) v nil)) ((OtherTensor) nil))))
+              (cond ((null payload) (c/ann-err "ERR_DTYPE" msg))
+                    ((and count (not (fx= count (len payload)))) (c/ann-err "ERR_INVALID_ARG" msg))
+                    (t (c/ann-ok payload)))))))))
+
+  ;; Resolve x and then ids; training checks readonly before either resolution, add checks it later.
+  (def- (train-add a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (slot i64) (index ix/AnnIndex) (args (list str)) (add bool)) -> Reply !e
+    (let* ((d (c/anncfg-d (ix/annindex-cfg index)))
+           (n (if (fx= (len args) (if add 3 2)) (c/ann-sint (cadr args)) nil))
+           (count (c/ann-count n (if add 0 1) d)))
+      (cond
+        ((or (null count) (not (fixnump n))) (fail reg "ERR_PARSE" (if add "ANN_ADD expects index x n ids|none" "ANN_TRAIN expects index x n>=1")))
+        ((and (not add) (ix/annindex-readonly index)) (fail reg "ERR_INVALID_ARG" "index is read-only (mmap load)"))
+        (t
+         (let ((x (tensor drv (car args) 'f32 count (if add "ANN_ADD x must be a cpu f32 tensor of n*d" "ANN_TRAIN x must be a cpu f32 tensor of n*d") nil)))
+           (if (eq (car x) 'err)
+             (make-reply reg x)
+             (let* ((ids (if (and add (not (equal (nth 2 args) "none")))
+                           (tensor drv (nth 2 args) 'i64 n "ANN_ADD ids must be a cpu i64 tensor of n" nil) (c/ann-ok nil)))
+                    (res
+                      (cond
+                        ((eq (car ids) 'err) ids)
+                        (add (ix/ann-index-add index (cdr x) n (cdr ids)))
+                        (t (ix/ann-index-train index (cdr x) n)))))
+               (if (eq (car res) 'err) (make-reply reg res)
+                 (success (replace reg slot (cdr res)) (str (if add (ix/ann-index-size (cdr res)) n)))))))))))
+
+  ;; Accumulate search options with the daemon defaults, including tensor payloads looked up as the tokens arrive.
+  (struct SearchOpts (np i64) (ef i64) (rr i64) (bitmap (? u8-vec)) (rr-src (? f32-vec)))
+
+  ;; Parse options in wire order so an earlier bad tensor wins over a later bad token.
+  (def- (options a !e :where (CpuAnnDriver a !e)) ((drv a) (d i64) (args (list str)) (o SearchOpts)) -> (pair sym any) !e
+    (if (null args) (c/ann-ok o)
+      (let* ((kv (c/ann-kv (car args))) (key (car kv)) (val (cdr kv))
+             (np (searchopts-np o)) (ef (searchopts-ef o)) (rr (searchopts-rr o))
+             (bm (searchopts-bitmap o)) (src (searchopts-rr-src o)))
+        (cond
+          ((equal key "filter")
+           (let ((r (tensor drv val 'u8 nil "ANN filter must be a live cpu u8 bitmap" t)))
+             (if (eq (car r) 'err) r (options drv d (cdr args) (make-searchopts np ef rr (cdr r) src)))))
+          ((equal key "rerank_src")
+           (let ((r (tensor drv val 'f32 nil "ANN rerank_src must be a live cpu f32 tensor" t)))
+             (cond ((eq (car r) 'err) r)
+                   ((not (fx= (fxmod (len (cdr r)) d) 0)) (c/ann-err "ERR_INVALID_ARG" "rerank_src numel must be rows*d"))
+                   (t (options drv d (cdr args) (make-searchopts np ef rr bm (cdr r)))))))
+          (t (let ((n (c/ann-sint val)))
+               (cond
+                 ((and (fixnump n) (equal key "nprobe") (fx>= n 1) (fx<= n 1048576))
+                  (options drv d (cdr args) (make-searchopts n ef rr bm src)))
+                 ((and (fixnump n) (equal key "ef") (fx>= n 1) (fx<= n 65536))
+                  (options drv d (cdr args) (make-searchopts np n rr bm src)))
+                 ((and (fixnump n) (equal key "rerank") (fx>= n 0) (fx<= n 65536))
+                  (options drv d (cdr args) (make-searchopts np ef n bm src)))
+                 (t (c/ann-err "ERR_INVALID_ARG" "bad ANN_SEARCH option")))))))))
+
+  ;; Publish score tensor first. If publishing labels fails, retire the score and preserve the label error.
+  (def- (publish a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (results (pair f32-vec i64-vec))) -> Reply !e
+    (let ((d (ann-put-tensor drv (F32Tensor (car results)))))
+      (if (eq (car d) 'err) (make-reply reg d)
+        (let ((l (ann-put-tensor drv (I64Tensor (cdr results)))))
+          (if (eq (car l) 'err)
+            (progn (ann-drop-tensor drv (cdr d)) (make-reply reg l))
+            (success reg (cat (str (cdr d)) " " (str (cdr l)))))))))
+
+  ;; Cross-field validation precedes query slot lookup, then the index core handles numeric execution.
+  (def- (search-run a !e :where (CpuAnnDriver a !e))
+      ((drv a) (reg Registry) (index ix/AnnIndex) (tok str) (nq i64) (k i64) (count i64) (o SearchOpts)) -> Reply !e
+    (let* ((cfg (ix/annindex-cfg index)) (src (searchopts-rr-src o))
+           (gate (c/ann-search-options cfg k (searchopts-np o) (searchopts-rr o)
+                   (if src (fx/ (len src) (c/anncfg-d cfg)) nil) (ix/annindex-max-id index))))
+      (if (eq (car gate) 'err) (make-reply reg gate)
+        (let* ((q (tensor drv tok 'f32 count "ANN_SEARCH q must be a cpu f32 tensor of nq*d" nil))
+               (r (if (eq (car q) 'err) q
+                    (ix/ann-index-search index (cdr q) nq k (cdr gate) (searchopts-ef o) (searchopts-rr o) (searchopts-bitmap o) src))))
+          (if (eq (car r) 'err) (make-reply reg r) (publish drv reg (cdr r)))))))
+
+  ;; Parse mandatory shape before touching any optional slot or cross-field settings.
+  (def- (search a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (index ix/AnnIndex) (args (list str))) -> Reply !e
+    (let* ((nq (if (fx>= (len args) 3) (c/ann-sint (cadr args)) nil))
+           (k (if (fx>= (len args) 3) (c/ann-sint (nth 2 args)) nil))
+           (d (c/anncfg-d (ix/annindex-cfg index)))
+           (shape (c/ann-search-shape nq k (ix/annindex-trained index) (ix/ann-index-size index) d)))
+      (if (eq (car shape) 'err) (make-reply reg shape)
+        (let ((opts (options drv d (cdr (cddr args)) (make-searchopts 1 16 0 nil nil))))
+          (cond ((eq (car opts) 'err) (make-reply reg opts))
+                ((and (fixnump nq) (fixnump k)) (search-run drv reg index (car args) nq k (cdr shape) (cdr opts)))
+                (t (error "ANN search shape did not narrow")))))))
+
+  ;; Publication never exposes the immutable program's retained codebook as a writable alias.
+  (def- (export-table a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (index ix/AnnIndex) (args (list str))) -> Reply !e
+    (if (not (fx= (len args) 1)) (fail reg "ERR_PARSE" "ANN_EXPORT expects index centroids|codebook")
+      (let ((data (and (ix/annindex-trained index)
+                       (cond ((equal (car args) "centroids") (ix/annindex-centers index))
+                             ((equal (car args) "codebook") (ix/annindex-codebook index)) (t nil)))))
+        (if (null data) (fail reg "ERR_INVALID_ARG" "nothing to export (untrained or wrong type)")
+          (let ((out (ann-put-tensor drv (F32Tensor data))))
+            (if (eq (car out) 'err) (make-reply reg out) (success reg (str (cdr out)))))))))
+
+  ;; Check absolute path before serializing or calling the filesystem driver.
+  (def- absolute? ((path str)) -> bool (and (fx> (len path) 0) (fx= (byte path 0) 47)))
+
+  ;; The path driver owns safe resolution and atomic file commit, never the pure ANN codec.
+  (def- (save-index a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (index ix/AnnIndex) (args (list str))) -> Reply !e
+    (cond
+      ((not (fx= (len args) 1)) (fail reg "ERR_PARSE" "ANN_SAVE expects index path"))
+      ((not (absolute? (car args))) (fail reg "ERR_INVALID_ARG" "ANN_SAVE path must be absolute"))
+      ((fx>= (len (car args)) 4032) (fail reg "ERR_INVALID_ARG" "ANN_SAVE path too long"))
+      (t (let ((bytes (f/ann-save-bytes index)))
+           (if (eq (car bytes) 'err) (make-reply reg bytes)
+             (let* ((blob (cdr bytes)) (write (ann-write-file drv (car args) blob)))
+               (if (eq (car write) 'err) (make-reply reg write) (success reg (str (len blob))))))))))
+
+  ;; Loading consumes a slot generation only after the outer header and checksum have been checked.
+  (def- load-blob ((reg Registry) (owner int) (blob str) (ro bool)) -> Reply
+    (let ((header (f/ann-load-header blob)))
+      (if (eq (car header) 'err) (make-reply reg header)
+        (let ((slot (free-slot (registry-slots reg) 1)))
+          (if (fx= slot 0) (fail reg "ERR_LIMIT" "ANN index table full")
+            (let* ((reserved (reserve reg slot owner nil)) (index (f/ann-load-index (cdr header) ro)))
+              (if (eq (car index) 'err) (make-reply reserved index)
+                (let ((next (replace reserved slot (cdr index)))) (success next (handle-payload next slot))))))))))
+
+  ;; Parse the optional mmap token before resolving the path.
+  (def- (load-index a !e :where (CpuAnnDriver a !e)) ((drv a) (reg Registry) (owner int) (args (list str))) -> Reply !e
+    (let* ((count (len args)) (kv (if (fx= count 2) (c/ann-kv (cadr args)) (cons "mmap" "0")))
+           (mm (and (equal (car kv) "mmap") (c/ann-sint (cdr kv)))))
+      (cond
+        ((or (fx< count 1) (fx> count 2)) (fail reg "ERR_PARSE" "ANN_LOAD expects path [mmap=0|1]"))
+        ((not (and (fixnump mm) (or (fx= mm 0) (fx= mm 1)))) (fail reg "ERR_INVALID_ARG" "bad ANN_LOAD option"))
+        ((not (absolute? (car args))) (fail reg "ERR_INVALID_ARG" "ANN_LOAD path must be absolute"))
+        (t (let* ((ro (fx= mm 1)) (r (ann-read-file drv (car args) ro)))
+             (if (eq (car r) 'err) (make-reply reg r) (load-blob reg owner (cdr r) ro)))))))
+
+  ;; All verbs here already passed the common index handle and owner gate.
+  (def- (index-op a !e :where (CpuAnnDriver a !e))
+      ((drv a) (reg Registry) (slot i64) (index ix/AnnIndex) (verb str) (args (list str))) -> Reply !e
+    (cond
+      ((equal verb "ANN_FREE") (if (null args) (success (replace reg slot nil) "") (fail reg "ERR_PARSE" "ANN_FREE expects index")))
+      ((equal verb "ANN_INFO") (if (null args) (info reg index) (fail reg "ERR_PARSE" "ANN_INFO expects index")))
+      ((equal verb "ANN_TRAIN") (train-add drv reg slot index args nil))
+      ((equal verb "ANN_ADD") (train-add drv reg slot index args t))
+      ((equal verb "ANN_SEARCH") (search drv reg index args))
+      ((equal verb "ANN_SAVE") (save-index drv reg index args))
+      (t (export-table drv reg index args))))
+
+  ;; The router recognizes exactly the CPU ANN verbs, leaving all other verbs to other runtime modules.
+  (def (ann-dispatch a !e :where (CpuAnnDriver a !e))
+      ((drv a) (reg Registry) (owner int) (cuda bool) (verb str) (args (list str))) -> Reply !e
+    (cond
+      ((not (member verb '("ANN_CREATE" "ANN_LOAD" "ANN_FREE" "ANN_INFO" "ANN_TRAIN" "ANN_ADD" "ANN_SEARCH" "ANN_SAVE" "ANN_EXPORT")))
+       (make-reply reg (cons 'unhandled nil)))
+      (cuda (fail reg "ERR_UNSUPPORTED" "ANN verbs require the cpu backend"))
+      ((equal verb "ANN_CREATE") (create reg owner args))
+      ((equal verb "ANN_LOAD") (load-index drv reg owner args))
+      ((null args) (fail reg "ERR_PARSE" "ANN verb expects an index handle"))
+      (t (let* ((h (c/ann-uint (car args))) (slot (if h (c/ann-lookup-slot h) nil)) (index (if (fixnump h) (lookup reg owner h) nil)))
+           (cond ((null h) (fail reg "ERR_PARSE" "bad ANN index handle"))
+                 ((and index (fixnump slot)) (index-op drv reg slot index verb (cdr args)))
+                 (t (fail reg "ERR_STALE_HANDLE" "stale ANN index handle"))))))))
