@@ -5,6 +5,7 @@
   (import android_leaf_s_helpers :as alh)
   (import android_leaf_s_settle_helpers :as alsh)
   (import android_leaf_s_track_helpers :as tr)
+  (import helpers.android_leaf_s_load_helpers :as ld)
   (import android_cases.common :only (chain-zero! def-text! gate! log-fail log-ok* log-skip))
   (import android_cases.packaging :as packaging)
   (export run-jvm-checks)
@@ -499,7 +500,8 @@
     "    chk(c.enqueueWaiting(k1, 4L) && k1.equals(c.dequeueWaiting()) && c.peekWaiting() == null, \"fresh key\");"
     "  }\n  public static void main(String[] args) throws Exception {\n    int k0 = Integer.parseInt(args[0]);"
     "    if (k0 < 0) {\n      checkNoDso();\n      System.out.println(\"[OK] LeafJvmProbe \" + k0);\n      return;"
-    "    }\n    chk(first(k0), \"first call \" + k0);\n    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);"
+    "    }\n    if (k0 == 4) AlienJniBridge.loadLibrary();\n    else chk(first(k0), \"first call \" + k0);\n"
+    "    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);"
     "    ThreadMXBean t = (ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();"
     "    t.setThreadAllocatedMemoryEnabled(true);\n    checkAsciiIds(t);\n    checkCaps(t);"
     "    checkArrayKinds();\n    checkImgRollback();"
@@ -536,16 +538,18 @@
     (cond ((> k 3) 0) ((< (run-probe java cls dir env k label) 0) -1) (t (run-probes java cls dir env (+ k 1) label))))
 
   ;; Fresh JVM whose java.library.path holds ONLY libalientouch.so (the exported AAR DSO name, a copy of the plain
-  ;; build): lazy binding must fall back from alien_touch_jni to alientouch with no preload; returns 0 or -1.
+  ;; build): lazy binding (1) and a loadLibrary() call (4) must fall back from alien_touch_jni to alientouch; 0 or -1.
   (def- run-aar-probe ((java str) (cls str) (wd str) (plain str)) -> i64 (!io !fs !exec)
     (let* ((dir (sh/path-join wd "jvm-aar")) (_ (sh/mkdir-p dir))
            (cp (sh/exec-cmd (list "cp" (sh/path-join plain "libalien_touch_jni.so")
                                   (sh/path-join dir "libalientouch.so")) "")))
-      (if (= (at cp 0) 0) (run-probe java cls dir nil 1 "AAR libalientouch-only")
+      (if (= (at cp 0) 0) (chain-zero! (run-probe java cls dir nil 1 "AAR libalientouch-only")
+                                        (run-probe java cls dir nil 4 "AAR libalientouch-only, loadLibrary()"))
         (log-fail (cat "test_android_leaf_s AAR DSO copy:\n" (at cp 2))))))
 
-  ;; Fresh JVM probes with NO AlienJniBridge.loadLibrary* call: plain -O2 DSO, then an ASan/UBSan DSO with the
-  ;; dynamic ASan runtime preloaded; htgt builds the stale leaf object. Returns 0 ok, >= 1 skips, -1 failure.
+  ;; Fresh JVM probes: plain -O2 DSO bound lazily, then the loadLibrary() cases (mode 4 and LoadProbe), then an
+  ;; ASan/UBSan DSO with the dynamic ASan runtime preloaded; htgt builds the stale leaf object. 0 ok, >= 1 skips,
+  ;; -1 failure.
   (def run-jvm-checks ((root str) (wd str) (jc str) (obj str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((jh (alh/java-home))
           (javac (or (alh/find-tool "javac") ""))
@@ -565,7 +569,8 @@
                                (cons "CommitProbe.java" (alh/commit-probe-java))
                                (cons "StaleProbe.java" (alh/stale-probe-java))
                                (cons "SettleProbe.java" (alsh/settle-probe-java))
-                               (cons "TrackProbe.java" (tr/track-probe-java))) nil))
+                               (cons "TrackProbe.java" (tr/track-probe-java))
+                               (cons "LoadProbe.java" (ld/load-probe-java))) nil))
                (srcs (prefix-paths jdir
                        (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                              "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -589,6 +594,7 @@
              (let ((rc (chain-zero!
                          (run-probes java cls plain nil 0 "plain")
                          (run-aar-probe java cls wd plain)
+                         (ld/check-load cc jh javac java (sh/path-join jdir "AlienJniBridge.java") wd cls)
                          (run-probe java cls nd nil -1 "no-DSO pure-Java")
                          (alh/check-host-probe cc jh java root jc obj wd cls htgt)
                          (alh/check-turn-probe cc jh java root jc obj wd cls htgt)
@@ -601,7 +607,8 @@
                          (tr/check-track javac java srcs (sh/path-join pdir "TrackProbe.java") wd cls))))
                (if (< rc 0) -1
                  (progn
-                   (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only lazy load,"
+                   (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only"
+                                 " lazy load and loadLibrary(), 20 library lookups + 17 loader mutants,"
                                  " O(1) caps, array kinds, AMBP pre-allocation + op 8 header rejects, body/path caps,"
                                  " streamed mode-3 paths and mode-8 ASCII IDs, broken-trace and AMEV bounds, UTF-8 bound parity, LongTable"
                                  " rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable growth,"

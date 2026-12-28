@@ -15,6 +15,8 @@
 ;;; types whose outer class does not begin with a capital letter, and annotated constructors (counted like methods).
 ;;; The scan reads source text and does not resolve names as a compiler does: a type parameter or a nested class that
 ;;; hides an import, and similar cases, are not covered. Where R8 is available, the DEX check of the same test finds them.
+;;; getDeclaredMethod("findLibrary", String.class) needs no rule: ClassLoader declares it, and R8 keeps the name of a method
+;;; that overrides one of the platform.
 ;;;
 ;;; Refused although R8 would accept them: rules with private, public, an array, a wildcard or <init> among the members,
 ;;; newInstance, a member declared after a < or > that is no type argument, a declaration such as `int f, g;`, and a member of
@@ -342,6 +344,12 @@
     (not (null (member tok (list "getConstructor" "getDeclaredConstructor" "newInstance" "getFields" "getDeclaredFields" "getMethods"
                                  "getDeclaredMethods" "MethodHandles")))))
 
+  ;; True only for AlienJniBridge's lookup of ClassLoader.findLibrary(String), which walks loader classes up to ClassLoader.
+  (def- platform-method-p ((file str) (ts (list str))) -> bool
+    (and (equal file "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java")
+         (equal (nth 1 ts) "(") (equal (nth 2 ts) "\"findLibrary") (equal (nth 3 ts) ",") (equal (nth 4 ts) "String")
+         (equal (nth 5 ts) ".") (equal (nth 6 ts) "class") (equal (nth 7 ts) ")") (equal (car ts) "getDeclaredMethod")))
+
   ;; Names that Java or Kotlin reaches by reflection and no rule keeps.
   (def- reflect-problems ((ts (list str)) (file str) (sources (list (pair str str))) (rs (list Rule)) (acc (list str))) -> (list str)
     (cond
@@ -353,7 +361,8 @@
               (by-class (member (car ts) (list "forName" "loadClass"))))
          (reflect-problems (cdr ts) file sources rs
            (unless-ok (and (not (equal name ""))
-                           (if by-class (or (platform-p name) (class-ok rs name)) (member-ok rs sources name nil)))
+                           (cond (by-class (or (platform-p name) (class-ok rs name))) ((platform-method-p file ts) t)
+                                 (t (member-ok rs sources name nil))))
              (cat file ": " (car ts) " reaches '" name "', and no rule names it") acc))))
       (t (reflect-problems (cdr ts) file sources rs acc))))
 

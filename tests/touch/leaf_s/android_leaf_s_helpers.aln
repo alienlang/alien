@@ -7,7 +7,7 @@
   (import helpers.android_leaf_s_host_probes :as host)
   (import sh :as sh)
   (import str :as s)
-  (export find-tool java-home build-leaf-so jni-clean host-mutant-runs host-probe-java check-leaf-gates check-host-probe
+  (export find-tool java-home build-leaf-so jni-clean replace-once host-mutant-runs host-probe-java check-leaf-gates check-host-probe
           unit-c-plan unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging jni-base-mutants
           jni-staging-mutants turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
           check-commit-mutants stale-op-probe stale-probe-java check-stale-leaf)
@@ -35,6 +35,10 @@
   ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
   (def jni-clean ((ls (list str))) -> bool
     (host/jni-clean ls))
+
+  ;; Replace needle with repl iff needle occurs exactly once in src, else nil.
+  (def replace-once ((src str) (needle str) (repl str)) -> (? str)
+    (host/replace-once src needle repl))
 
   ;; Compile mutated Java sources with probe source probe of class pc[0] against wd/<pc[1]>; return surviving count.
   (def host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
