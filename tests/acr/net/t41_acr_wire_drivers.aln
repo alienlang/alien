@@ -371,6 +371,12 @@
            (progn (net/acr-tcp-close cfd) 'done)
            (mock-redis-client cfd kv rem)))))))
 
+;; Accept one client within about 50 ms, or nil. Wine 11.22 can stop signalling a listener after an accept that found
+;; nothing, so an expired wait is followed by one direct try, which takes a client left in the backlog and revives it.
+(def- mock-accept ((lfd i64)) -> (? i64) !io
+  (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+    (if (null cfd) (net/acr-tcp-accept-opt lfd 0) cfd)))
+
 ;; Typed stop message for the mock TCP accept loops.
 (data MockSrvCtl (MockSrvStop))
 
@@ -379,7 +385,7 @@
   (let ((stop (recv-match ((MockSrvStop) t) ((:after 0) nil))))
     (if stop
       (progn (net/acr-tcp-close lfd) 'stopped)
-      (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+      (let ((cfd (mock-accept lfd)))
         (if (not (null cfd))
           (spawn (lambda () (mock-redis-client cfd kv "")) nil)
           nil)
@@ -744,11 +750,12 @@
       (check "pool1 stop returns promptly" (redis/redis-pool-stop pool))
       (check "pool1 checkout after stop -> Err" (is-err (redis/redis-pool-checkout pool 1000)))
       (check "pool1 stopping keeps lease" (wait-pool pool 1 1 5))
-      (check "pool1 stop-holder checked in" (await-bool))
+      ;; The exit notice can overtake the holder's report, and await-bool takes any message, so match the notice first.
       (check "pool1 pool actor exits after lease returns"
         (recv-match
           ((list 'down p _) :when (equal p pa) t)
-          ((:after 5000) nil)))))
+          ((:after 5000) nil)))
+      (check "pool1 stop-holder checked in" (await-bool))))
   t)
 
 ;; Re-listens on port, retrying every 100 ms (tries times) while a stopped mock server's listener finishes closing; nil
@@ -1031,10 +1038,9 @@
       (spawn-fifo-waiters pool 1 5 me)
       (redis/redis-pool-checkin pool held)
       (check "pool FIFO wakeup order" (equal (collect-ints 5 nil) (list 1 2 3 4 5)))
-      (let ((st (redis/redis-pool-stats pool)))
-        (check "pool FIFO drained waiters=0"
-          (and (not (null st)) (fx= (redis/redispoolstats-waiters st) 0)
-               (fx= (redis/redispoolstats-idle st) 1))))
+      ;; A waiter reports before it checks the connection in, so the last one may still hold it here.
+      (check "pool FIFO conn back idle" (wait-pool pool 0 1 40))
+      (check "pool FIFO drained waiters=0" (pool-stats-are pool 1 0 1 0))
       (redis/redis-pool-stop pool))
     t))
 
@@ -2024,7 +2030,7 @@
   (let ((stop (recv-match ((MockSrvStop) t) ((:after 0) nil))))
     (if stop
       (progn (net/acr-tcp-close lfd) 'stopped)
-      (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+      (let ((cfd (mock-accept lfd)))
         (if (not (null cfd))
           (spawn (lambda () (mock-pg-client cfd auth-mode)) nil)
           nil)
