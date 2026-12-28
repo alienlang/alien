@@ -1,0 +1,662 @@
+;;; Verify and run the freestanding GEMM, transpose and row panel kernels at -O1 and -O2.
+;;; Each object is exercised in a fresh process with AVX-512 enabled and forced off.
+;;; ALIEN_V512_BMM_LIBRARY selects an already linked object for Memcheck or mutation testing.
+;;; ALIEN_V512_BMM_EXPECT=1 (or 0) then requires the corresponding dispatch result.
+;;; Under Valgrind set ALIEN_V512_BMM_MEMCHECK=1: LibVEX does not reproduce FP exception flags.
+;;; The invalid-flag assertions are native-only; the nonfinite result bits are still checked.
+;;; For timings from the repo root, compile with:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/parity/test_simd_v512_bmm.aln --link-exe /tmp/v512-bmm \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+;;; Run ALIEN_V512_BMM_BENCH=1 /tmp/v512-bmm on a quiet AVX-512 host with at least eight available CPUs.
+;;; Optional: narrow the process mask with taskset. The benchmark reports the inherited effective mask.
+
+(import ml.cabi_harness :as ch)
+(import cpu.thread_pool :as tp)
+(import cpu.rt_iface :as rt)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-thread-id "pthread_self" () -> i64)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (bytes u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (bytes u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (bytes u64)) -> i32)
+(extern-c c-feholdexcept "feholdexcept" ((env c-ptr)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fesetenv "fesetenv" ((env c-ptr)) -> i32)
+
+;; Typed wrappers keep native pointers out of the numerical oracles.
+(struct Api (bmm i64) (transpose i64) (pack i64) (unpack i64) (overlap i64) (has512 i64))
+(struct Shape (count i64) (m i64) (n i64) (k i64) (ta i64) (tb i64))
+(struct Mat (base i64) (ld i64) (step i64))
+(struct Guard (map i64) (page i64) (end i64))
+(struct Bench (m i64) (n i64) (k i64) (reps i64))
+(struct Rival (gemm i64) (ws-len i64))
+
+;; Stop at the first violated property.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v512 BMM: " label))))
+
+;; Load an exported entry point or fail before making any indirect call.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (check (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Resolve all the tested symbols from the same object.
+(def- api-of ((lib i64)) -> Api !ffi
+  (make-api (entry lib "v512_bmm_f32") (entry lib "v512_transpose_2d_f32")
+    (entry lib "v512_pack_row_panel_f32") (entry lib "v512_unpack_row_panel_f32")
+    (entry lib "v512_bmm_check_overlap") (entry lib "v512_bmm_has_avx512")))
+
+;; Invoke batched GEMM with the strided views as supplied, including intentionally invalid ones.
+(def- bmm ((api Api) (x Shape) (a Mat) (b Mat) (c Mat) (alpha f64) (beta f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64 i64 f32 f32) -> i64)
+    (api-bmm api) (shape-count x) (shape-m x) (shape-n x) (shape-k x) (fx+ (shape-ta x) (fx* 2 (shape-tb x)))
+    (mat-base a) (mat-ld a) (mat-step a) (mat-base b) (mat-ld b) (mat-step b)
+    (mat-base c) (mat-ld c) (mat-step c) alpha beta))
+
+;; Transpose views whose leading dimensions differ.
+(def- transpose ((api Api) (r i64) (n i64) (a Mat) (b Mat)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> i64) (api-transpose api)
+    r n (mat-base a) (mat-ld a) (mat-base b) (mat-ld b)))
+
+;; Gather a panel; the packed side always has leading dimension 16.
+(def- pack ((api Api) (r i64) (n i64) (a Mat) (dst i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr) -> i64) (api-pack api) r n (mat-base a) (mat-ld a) dst))
+
+;; Scatter the selected lanes; the strided side can have row padding.
+(def- unpack ((api Api) (r i64) (n i64) (src i64) (b Mat)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr i64) -> i64) (api-unpack api) r n src (mat-base b) (mat-ld b)))
+
+;; Byte range inputs are full-width u64 values, not signed fixnums.
+(def- overlap ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) (u64 a) (u64 an) (u64 b) (u64 bn)))
+
+;; Allocate a buffer in units of binary32 elements.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (fx* (if (fx> n 0) n 1) 4))))
+    (check (not (= p 0)) "out of memory")
+    p))
+
+;; Read an f32 as f64 and keep bitwise data movement on the separate u32 path.
+(def- read-f ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Write an f32 from a numerical fixture.
+(def- write-f ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) x) 0))
+;; Read one cell without converting or quieting NaNs.
+(def- read-bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+;; Write exact bits, including arbitrary quiet or signaling NaN payloads.
+(def- write-bits ((p i64) (i i64) (x i64)) -> i64 !ffi
+  (let ((off (fx* i 4)))
+    (ffi-write-u16 p off (fxand x 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxshr x 16))
+    0))
+
+;; Traverse checks explicitly and consume each result. A discarded map result would not test its body.
+(def- (for-index !e) ((i i64) (n i64) (run (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0
+    (progn (check (fx= (funcall run i) 0) "index check") (for-index (fx+ i 1) n run))))
+
+;; Iterate the bounded range [start, end) with a zero-returning assertion body.
+(defmacro each-index (binding &rest body)
+  `(for-index ,(cadr binding) ,(car (cdr (cdr binding))) (lambda ((,(car binding) i64)) -> i64 ,@body)))
+
+;; A deterministic signed numerical fixture with non-dyadic f32 values.
+(def- value-at ((i i64) (seed i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* (fx+ i 3) 67) (fx+ seed (fx/ i 7))) 127) 63)) 117.0))
+
+;; Fill every element, including the padding, so unintended writes are observable.
+(def- fill! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each-index (i 0 n) (write-f p i (value-at i seed))))
+
+;; Vary payload and sign, mixing sNaNs, qNaNs, infinities, signed zeros and arbitrary finite bits.
+(def- payload ((i i64)) -> i64
+  (let ((x (fx+ (fxmod (fx* (fx+ i 1) 104729) 4194303) 1)))
+    (case (fxmod i 7)
+      ((0) (fx+ 2139095040 x)) ((1) (fx+ 4290772992 x)) ((2) 4286578688) ((3) 2147483648)
+      ((4) (fx+ 2143289344 x)) ((5) 0) (t (fx* x 173)))))
+
+;; Initialize with exact bits and no floating point conversions.
+(def- fill-bits! ((p i64) (n i64)) -> i64 !ffi
+  (each-index (i 0 n) (write-bits p i (payload i))))
+
+;; Maximum absolute error, explicitly failing on NaN (a normal maximum would mask it).
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (let ((d (f64- got want)))
+    (if (not (and (f64= worst worst) (f64= d d)))
+      (f64/ 1.0 0.0)
+      (let ((gap (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (if (f64> gap worst) gap worst)))))
+
+;; Widen the input elements and accumulate a reference dot product in f64.
+(def- dot-ref ((x Shape) (a Mat) (b Mat) (q i64) (i i64) (j i64) (p i64) (s f64)) -> f64 !ffi
+  (if (fx>= p (shape-k x)) s
+    (let ((ai (if (fx= (shape-ta x) 0) (fx+ (fx* i (mat-ld a)) p) (fx+ (fx* p (mat-ld a)) i)))
+          (bi (if (fx= (shape-tb x) 0) (fx+ (fx* p (mat-ld b)) j) (fx+ (fx* j (mat-ld b)) p))))
+      (dot-ref x a b q i j (fx+ p 1)
+        (f64+ s (f64* (read-f (mat-base a) (fx+ (fx* q (mat-step a)) ai))
+                     (read-f (mat-base b) (fx+ (fx* q (mat-step b)) bi))))))))
+
+;; Check active values and every row/batch padding cell, across all batches.
+(def- bmm-gap ((x Shape) (a Mat) (b Mat) (c Mat) (alpha f64) (beta f64) (pos i64) (worst f64)) -> f64 !ffi
+  (if (fx>= pos (fx* (mat-step c) (shape-count x))) worst
+    (let* ((z (fxmod pos (mat-step c))) (q (fx/ pos (mat-step c))) (i (fx/ z (mat-ld c))) (j (fxmod z (mat-ld c)))
+           (old (f32-bits->f64 (f64->f32-bits (value-at pos 7))))
+           (gap (if (and (fx< i (shape-m x)) (fx< j (shape-n x)))
+                  (worst-gap worst (read-f (mat-base c) pos)
+                    (f64+ (f64* alpha (dot-ref x a b q i j 0 0.0)) (f64* beta old)))
+                  (progn
+                    (check (fx= (read-bits (mat-base c) pos) (f64->f32-bits old)) "GEMM wrote padding")
+                    worst))))
+      (bmm-gap x a b c alpha beta (fx+ pos 1) gap))))
+
+;; Allocate padded batches, with a one-element offset to exercise unaligned vector loads/stores.
+(def- bmm-case ((api Api) (x Shape) (alpha f64) (beta f64)) -> f64 !ffi
+  (let* ((m (shape-m x)) (n (shape-n x)) (k (shape-k x)) (q (shape-count x))
+         (ar (if (fx= (shape-ta x) 0) m k)) (ac (if (fx= (shape-ta x) 0) k m))
+         (br (if (fx= (shape-tb x) 0) k n)) (bc (if (fx= (shape-tb x) 0) n k))
+         (lda (fx+ ac 3)) (ldb (fx+ bc 2)) (ldc (fx+ n 5))
+         (sa (fx+ (fx* ar lda) 7)) (sb (fx+ (fx* br ldb) 11)) (sc (fx+ (fx* m ldc) 13))
+         (na (fx* q sa)) (nb (fx* q sb)) (nc (fx* q sc))
+         (pa (buf (fx+ na 1))) (pb (buf (fx+ nb 1))) (pc (buf (fx+ nc 1)))
+         (a (make-mat (ffi-ptr-add pa 4) lda sa)) (b (make-mat (ffi-ptr-add pb 4) ldb sb))
+         (c (make-mat (ffi-ptr-add pc 4) ldc sc)))
+    (fill! (mat-base a) na 37)
+    (fill! (mat-base b) nb 83)
+    (fill! (mat-base c) nc 7)
+    (check (fx= (bmm api x a b c alpha beta) 0) "padded GEMM rejected")
+    (let ((gap (bmm-gap x a b c alpha beta 0 0.0)))
+      (c-free pa) (c-free pb) (c-free pc)
+      gap)))
+
+;; Compare both scaling choices for each shape and transpose combination.
+(def- sweep-gap ((api Api) (shapes (list (list i64))) (tag i64) (worst f64)) -> f64 !ffi
+  (if (null shapes) worst
+    (let* ((s (car shapes)) (k (at s 2)) (x (make-shape 2 (at s 0) (at s 1) k (fx/ tag 2) (fxmod tag 2)))
+           (gap (worst-gap (bmm-case api x -0.75 0.5) (bmm-case api x 1.25 -0.0) 0.0))
+           (limit (f64* 1.0e-5 (f64/ (f64 (if (fx> k 65) k 65)) 65.0))))
+      (check (f64< gap limit) (cat "absolute f64 oracle gap " (str gap) ", limit " (str limit)))
+      (sweep-gap api (cdr shapes) tag (worst-gap worst gap 0.0)))))
+
+;; Sweep all transpose combinations, including 0, 1, 15, 16, 17, 65 and asymmetric tails.
+(def- accuracy! ((api Api) (tag i64) (worst f64)) -> f64 !ffi
+  (if (fx= tag 4) worst
+    (accuracy! api (fx+ tag 1)
+      (sweep-gap api '((0 17 16) (17 0 15) (16 15 0) (1 1 1) (15 16 17) (16 17 15) (17 15 16)
+                       (65 17 65) (17 65 63) (1 1 65) (65 1 17) (1 65 33) (19 32 32)
+                       (5 65 129) (65 17 257) (6 5 200) (7 17 224) (6 17 256) (7 5 200)) tag worst))))
+
+;; Flags and enum values below are the Linux x86-64 ABI. Derive mapping length with sysconf(_SC_PAGESIZE).
+(def- guard () -> Guard !ffi
+  (let* ((page (fx* 8 (c-sysconf 30))) (total (fx* page 2)))
+    (check (fx>= page 4096) "sysconf(_SC_PAGESIZE)")
+    (let ((p (c-mmap 0 total 3 34 -1 0)))
+      (check (and (not (= p -1)) (not (= p 0))) "mmap")
+      (let ((end (ffi-ptr-add p page)))
+        (check (fx= (c-mprotect end page 0) 0) "mprotect")
+        (make-guard p page end)))))
+
+;; Return a view ending exactly before its inaccessible guard page.
+(def- tail ((g Guard) (n i64)) -> i64 !ffi (ffi-ptr-add (guard-end g) (fx* n -4)))
+
+;; Release both pages, including the PROT_NONE page.
+(def- unguard ((g Guard)) -> i64 !ffi
+  (check (fx= (c-munmap (guard-map g) (fx* 2 (guard-page g))) 0) "munmap"))
+
+;; End each physical operand at a guard page. Poison old C for beta=0 and protect A/B for alpha=0.
+(def- guarded-case! ((api Api) (ga Guard) (gb Guard) (gc Guard) (m i64) (n i64) (k i64) (tag i64)) -> i64 !ffi
+  (let* ((ta (fx/ tag 2)) (tb (fxmod tag 2))
+         (pa (tail ga (fx* m k))) (pb (tail gb (fx* k n))) (pc (tail gc (fx* m n)))
+         (a (make-mat pa (if (fx= ta 0) k m) 0)) (b (make-mat pb (if (fx= tb 0) n k) 0))
+         (c (make-mat pc n 0)) (x (make-shape 1 m n k ta tb)))
+    (fill! pa (fx* m k) 37)
+    (fill! pb (fx* k n) 83)
+    (fill-bits! pc (fx* m n))
+    (check (fx= (bmm api x a b c 1.0 -0.0) 0) "guarded beta=0 call")
+    (each-index (i 0 (fx* m n))
+      (check (f64< (worst-gap 0.0 (read-f pc i) (dot-ref x a b 0 (fx/ i n) (fxmod i n) 0 0.0)) 1.0e-5)
+        "guarded beta=0 oracle")
+      (write-f pc i 3.0))
+    (fill-bits! pa (fx* m k))
+    (fill-bits! pb (fx* k n))
+    (check (fx= (bmm api x a b c -0.0 -0.5) 0) "alpha=0 with poisoned A/B")
+    (check (fx= (bmm api x (make-mat (guard-end ga) (mat-ld a) 0)
+                  (make-mat (guard-end gb) (mat-ld b) 0) c 0.0 2.0) 0) "alpha=0 read inaccessible A/B")
+    (each-index (i 0 (fx* m n))
+      (check (f64= (read-f pc i) -3.0) "alpha=0 must only scale C"))
+    (fill-bits! pc (fx* m n))
+    (check (fx= (bmm api x a b c 0.0 -0.0) 0) "alpha=beta=0 call")
+    (each-index (i 0 (fx* m n))
+      (check (fx= (read-bits pc i) 0) "alpha=beta=0 must clear C"))))
+
+;; Cover every row fringe both as a whole tile and after a full tile, in all four layouts.
+(def- guarded-bmm! ((api Api) (ga Guard) (gb Guard) (gc Guard)) -> i64 !ffi
+  (each-index (m 1 6)
+    (each-index (tag 0 4)
+      (each-index (n 1 18)
+        (guarded-case! api ga gb gc m n 17 tag))
+      (guarded-case! api ga gb gc m 5 193 tag))))
+
+;; Dyadic products and their bounded sums are exact in f32 and f64. C ends at PROT_NONE,
+;; so reloading a nonexistent second or third row after the 192-deep block must fault.
+(def- deep-guarded-bmm! ((api Api) (ga Guard) (gb Guard) (gc Guard)) -> i64 !ffi
+  (each-index (m 6 8)
+    (each-index (ki 0 3)
+      (let ((k (at '(200 224 256) ki)))
+        (each-index (ni 0 3)
+          (let ((n (at '(1 5 17) ni)))
+            (each-index (tag 0 4)
+              (let* ((ta (fx/ tag 2)) (tb (fxmod tag 2))
+                     (pa (tail ga (fx* m k))) (pb (tail gb (fx* k n))) (pc (tail gc (fx* m n)))
+                     (x (make-shape 1 m n k ta tb))
+                     (a (make-mat pa (if (fx= ta 0) k m) 0)) (b (make-mat pb (if (fx= tb 0) n k) 0)))
+                (bench-fill! pa (fx* m k) 37) (bench-fill! pb (fx* k n) 83)
+                (fill-bits! pc (fx* m n))
+                (check (fx= (bmm api x a b (make-mat pc n 0) 1.0 0.0) 0) "deep guarded beta=0 call")
+                (each-index (i 0 (fx* m n))
+                  (check (f64= (read-f pc i) (dot-ref x a b 0 (fx/ i n) (fxmod i n) 0 0.0))
+                    "deep guarded exact f64 parity"))))))))))
+
+;; Linux x86-64 FE_INVALID is 1. Save the fenv, clear flags and mask traps before executing the real BMM.
+(def- invalid-case! ((api Api) (ta i64) (k i64) (first i64) (second-b f64) (want i64) (out i64)
+                      (native-flags bool)) -> i64 !ffi
+  (let* ((m (if (fx> k 2) 5 1)) (a (buf (fx* m k))) (b (buf (fx* k 5))) (c (buf (fx* m 5))) (env (buf 32))
+         (x (make-shape 1 m 5 k ta 0)) (av (make-mat a (if (fx= ta 0) k m) 0)))
+    (each-index (i 0 (fx* m k))
+      (let ((p (if (fx= ta 0) (fxmod i k) (fx/ i m))))
+        (write-bits a i (cond ((fx= p 0) first) ((fx= p (fx- k 1)) 4286578688) (t 0)))))
+    (each-index (i 0 (fx* k 5)) (write-f b i (if (fx= (fx/ i 5) (fx- k 1)) second-b 1.0)))
+    (check (fx= (c-feholdexcept env) 0) "feholdexcept")
+    (let* ((rc (bmm api x av (make-mat b 5 0) (make-mat c 5 0) 1.0 0.0))
+           (raised (c-fetestexcept 1)))
+      (check (fx= (c-fesetenv env) 0) "fesetenv")
+      (check (fx= rc 0) "fenv BMM call")
+      (check (or (not native-flags) (fx= raised want)) (cat "FE_INVALID: expected " (str want) ", got " (str raised)))
+      (each-index (i 0 (fx* m 5))
+        (let ((bits (read-bits c i)))
+          (check (if (fx= out 2143289344)
+                   (fx> (fxand bits 2147483647) 2139095040)
+                   (fx= bits out)) "nonfinite BMM result"))))
+    (c-free a) (c-free b) (c-free c) (c-free env)
+    0))
+
+;; Inactive lanes never raise invalid. Opposite infinities in an active sum must still raise it.
+(def- invalid-lanes! ((api Api) (native-flags bool)) -> i64 !ffi
+  (each-index (ta 0 2)
+    (invalid-case! api ta 1 2139095040 1.0 0 2139095040 native-flags)
+    (invalid-case! api ta 1 4286578688 1.0 0 4286578688 native-flags)
+    (invalid-case! api ta 1 2143289344 1.0 0 2143289344 native-flags)
+    (invalid-case! api ta 2 2139095040 -1.0 0 2139095040 native-flags)
+    (invalid-case! api ta 2 2139095040 1.0 1 2143289344 native-flags)
+    (invalid-case! api ta 193 2139095040 -1.0 0 2139095040 native-flags)
+    (invalid-case! api ta 193 2139095040 1.0 1 2143289344 native-flags)))
+
+;; The two terms leave -2^-46 with a fused multiply-add but zero with separate mul/add.
+;; Put them in the same K lane for transposed B, and test every real dispatch arm.
+(def- dispatch-witness! ((api Api) (mode i64)) -> i64 !ffi
+  (let ((a (buf 17)) (b (buf 17)) (c (buf 1)))
+    (each-index (tag 0 4)
+      (let* ((ta (fx/ tag 2)) (tb (fxmod tag 2)) (k (if (fx= tb 0) 2 17)) (last (fx- k 1)))
+        (each-index (i 0 k) (write-bits a i 0) (write-bits b i 0))
+        (write-f a 0 -1.0) (write-f b 0 1.0)
+        (write-bits a last 1065353217) (write-bits b last 1065353214)
+        (check (fx= (bmm api (make-shape 1 1 1 k ta tb) (make-mat a (if (fx= ta 0) k 1) 0)
+                      (make-mat b (if (fx= tb 0) 1 k) 0) (make-mat c 1 0) 1.0 0.0) 0) "dispatch witness call")
+        (check (fx= (read-bits c 0) (if (fx= mode 1) 2826960896 0)) "BMM arithmetic does not match reported dispatch")))
+    (c-free a) (c-free b) (c-free c)
+    0))
+
+;; Memcheck sees any undefined value that escapes into a result when beta is zero.
+(def- uninitialized-c! ((api Api)) -> i64 !ffi
+  (let* ((p (buf 17)) (q (buf 17)) (a (make-mat p 1 0)) (b (make-mat p 17 0))
+         (c (make-mat q 17 0)))
+    (fill! p 17 11)
+    (check (fx= (bmm api (make-shape 1 1 17 1 0 0) a b c 1.0 0.0) 0) "uninitialized C call")
+    (each-index (i 0 17)
+      (check (f64< (worst-gap 0.0 (read-f q i) (f64* (read-f p 0) (read-f p i))) 1.0e-5) "uninitialized C result"))
+    (c-free p) (c-free q)
+    0))
+
+;; Check exact transpose values, row padding and zero-sized behavior against independent indexing.
+(def- check-transpose! ((api Api) (r i64) (n i64) (a Mat) (b Mat) (out-n i64)) -> i64 !ffi
+  (let ((ab (mat-base a)) (bb (mat-base b)) (ld (mat-ld b)))
+    (fill-bits! bb out-n)
+    (check (fx= (transpose api r n a b) 0) "valid transpose")
+    (each-index (i 0 out-n)
+      (let ((j (fx/ i ld)) (k (fxmod i ld)))
+        (check (fx= (read-bits bb i) (if (and (fx< j n) (fx< k r))
+          (read-bits ab (fx+ (fx* k (mat-ld a)) j)) (payload i))) "transpose payload or padding")))))
+
+;; All panel widths including empty; allocation ends at the guard immediately after active data.
+(def- moves! ((api Api) (ga Guard) (gb Guard) (gc Guard)) -> i64 !ffi
+  (each-index (n 0 17)
+    (let* ((r 17) (ld (fx+ n 2)) (sz (fx+ (fx* (fx- r 1) ld) n))
+           (a (tail ga sz)) (b (tail gb (fx* r 16))) (c (tail gc sz)))
+      (fill-bits! a sz) (fill-bits! b (fx* r 16)) (fill! c sz 5)
+      (check (fx= (pack api r n (make-mat a ld 0) b) 0) "valid pack")
+      (check (fx= (unpack api r n b (make-mat c ld 0)) 0) "valid unpack")
+      (each-index (i 0 (fx* r 16))
+        (let ((j (fxmod i 16)) (p (fx* (fx/ i 16) ld)))
+          (check (fx= (read-bits b i) (cond ((fx= n 0) (payload i)) ((fx< j n) (payload (fx+ p j))) (t 0)))
+            "packed panel payload or zero-fill")))
+      (each-index (i 0 sz)
+        (check (fx= (read-bits c i) (if (fx< (fxmod i ld) n) (payload i) (f64->f32-bits (value-at i 5))))
+          "unpacked panel or destination padding"))))
+  (let ((edges '(0 1 15 16 17 65)))
+    (each-index (i 0 6)
+      (each-index (j 0 6)
+        (let* ((r (at edges i)) (n (at edges j)) (lds (fx+ n 3)) (ldd (fx+ r 5))
+               (sa (fx* r lds)) (sb (fx* n ldd)) (a (buf sa)) (b (buf sb)))
+          (fill-bits! a sa)
+          (check-transpose! api r n (make-mat a lds 0) (make-mat b ldd 0) sb)
+          (c-free a) (c-free b)
+          0))))
+  (let ((a (tail ga 289)) (b (tail gb 289)))
+    (fill-bits! a 289)
+    (check-transpose! api 17 17 (make-mat a 17 0) (make-mat b 17 0) 289)))
+
+;; Rejected calls must not mutate output, even if the operation is empty or alpha is zero.
+(def- bad-bmm! ((api Api) (a Mat) (b Mat) (c Mat)) -> i64 !ffi
+  (let ((over 1073741825) (inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (x (make-shape 2 2 2 2 0 0))
+        (empty (make-shape 0 2 2 2 0 0)))
+    (check (and
+      (fx= -1 (bmm api (make-shape -1 2 2 2 0 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape over 0 2 2 0 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape 0 over 2 2 0 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape 0 2 -1 2 0 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape 0 2 2 over 0 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape 0 2 2 2 -1 0) a b c 1.0 0.0))
+      (fx= -1 (bmm api (make-shape 0 2 2 2 0 2) a b c 1.0 0.0))) "invalid dimensions and flags")
+    (check (and
+      (fx= -1 (bmm api empty (make-mat 0 2 4) b c 1.0 0.0))
+      (fx= -1 (bmm api empty a (make-mat 0 2 4) c 1.0 0.0))
+      (fx= -1 (bmm api empty a b (make-mat 0 2 4) 1.0 0.0))
+      (fx= -1 (bmm api empty a b c inf 0.0)) (fx= -1 (bmm api empty a b c nan 0.0))
+      (fx= -1 (bmm api empty a b c 1.0 inf)) (fx= -1 (bmm api empty a b c 1.0 nan))
+      (fx= -1 (bmm api empty a b c 1.0 (f64- 0.0 inf)))) "null and nonfinite inputs before empty return")
+    (check (and
+      (fx= -1 (bmm api empty (make-mat (mat-base a) 1 4) b c 1.0 0.0))
+      (fx= -1 (bmm api empty a (make-mat (mat-base b) over 4) c 1.0 0.0))
+      (fx= -1 (bmm api empty a b (make-mat (mat-base c) -1 4) 1.0 0.0))
+      (fx= -1 (bmm api empty (make-mat (mat-base a) 2 over) b c 1.0 0.0))
+      (fx= -1 (bmm api empty a (make-mat (mat-base b) 2 -1) c 1.0 0.0))
+      (fx= -1 (bmm api x a b (make-mat (mat-base c) 2 3) 1.0 0.0))
+      (fx= -1 (bmm api x (make-mat (mat-base a) 2 3) b c 1.0 0.0))
+      (fx= -1 (bmm api x a (make-mat (mat-base b) 2 3) c 1.0 0.0))) "invalid strides")
+    (check (and (fx= -1 (bmm api x a b a 0.0 0.0)) (fx= -1 (bmm api x a b b 1.0 0.0))
+                (fx= -1 (bmm api x a b (make-mat (ffi-ptr-add (mat-base a) 28) 2 4) 1.0 0.0)))
+      "GEMM output overlaps an input, including second batch")
+    (check (fx= 0 (bmm api empty a b c 1.0 0.0)) "valid empty batch")
+    (check (fx= 0 (bmm api (make-shape 1 1 1 1 0 0) a a c 0.0 1.0)) "read-only alias allowed")
+    0))
+
+;; Validate both orders and unsigned boundary cases without dereferencing synthetic addresses.
+(def- bad-moves! ((api Api) (a Mat) (b Mat)) -> i64 !ffi
+  (let ((p (mat-base a)) (out (mat-base b)) (null (make-mat 0 2 0)) (over 1073741825))
+    (check (and (fx= (overlap api 4 8 12 8) 0) (fx= (overlap api 12 8 4 8) 0)
+             (fx= (overlap api 4 9 12 8) 1) (fx= (overlap api 12 8 4 9) 1)
+             (fx= (overlap api 4 0 3 8) 0) (fx= (overlap api 3 8 4 0) 0)
+             (fx= (overlap api 9223372036854775807 3 9223372036854775808 2) 1)
+             (fx= (overlap api 9223372036854775807 1 9223372036854775808 2) 0)
+             (fx= (overlap api 18446744073709551600 16 4 0) -1)
+             (fx= (overlap api 4 0 18446744073709551600 17) -1)) "unsigned half-open overlap")
+    (check (and (fx= (transpose api 0 2 null b) -1) (fx= (transpose api 2 0 a null) -1)
+             (fx= (transpose api over 0 a b) -1) (fx= (transpose api 0 -1 a b) -1)
+             (fx= (transpose api 1 2 (make-mat p 1 0) b) -1)
+             (fx= (transpose api 2 1 a (make-mat out 1 0)) -1)
+             (fx= (transpose api 2 2 a (make-mat (ffi-ptr-add p 4) 2 0)) -1)) "transpose validation")
+    (check (and (fx= (pack api 0 2 null out) -1) (fx= (pack api 0 2 a 0) -1)
+             (fx= (pack api 0 17 (make-mat p 17 0) out) -1) (fx= (pack api over 0 a out) -1)
+             (fx= (pack api 0 3 a out) -1) (fx= (pack api 1 2 a p) -1)
+             (fx= (unpack api 0 2 0 b) -1) (fx= (unpack api 0 2 p null) -1)
+             (fx= (unpack api 0 17 p (make-mat out 17 0)) -1) (fx= (unpack api 0 3 p b) -1)
+             (fx= (unpack api 1 2 p (make-mat (ffi-ptr-add p 60) 2 0)) -1)) "pack/unpack validation")))
+
+;; Test each kernel's source/output pair using unequal, padded multi-row spans. BMM spans
+;; include two batches; the uninvolved input is a separate allocation and may not mask a bad check.
+(def- boundary-call ((api Api) (kind i64) (src i64) (dst i64) (other i64)) -> i64 !ffi
+  (case kind
+    ((0) (bmm api (make-shape 2 3 5 4 0 0) (make-mat src 7 27) (make-mat other 8 34)
+           (make-mat dst 9 30) 0.0 1.0))
+    ((1) (bmm api (make-shape 2 3 5 4 0 0) (make-mat other 7 27) (make-mat src 8 34)
+           (make-mat dst 9 30) 0.0 1.0))
+    ((2) (transpose api 3 5 (make-mat src 7 0) (make-mat dst 6 0)))
+    ((3) (pack api 3 5 (make-mat src 7 0) dst))
+    (t (unpack api 3 5 src (make-mat dst 7 0)))))
+
+;; In each direction only the last element overlaps (-1), or the ranges are exactly adjacent (0).
+;; Rejected calls must preserve every bit in both ranges, including gaps between rows/batches.
+(def- overlap-boundaries! ((api Api)) -> i64 !ffi
+  (let ((p (buf 256)) (other (buf 128)))
+    (fill! other 128 37)
+    (each-index (kind 0 5)
+      (let ((sn (at '(45 63 19 19 48) kind)) (dn (at '(53 53 27 48 19) kind)))
+        (each-index (direction 0 2)
+          (each-index (adjacent 0 2)
+            (let* ((offset (fx- (if (fx= direction 0) sn dn) (fx- 1 adjacent)))
+                   (src (if (fx= direction 0) p (ffi-ptr-add p (fx* 4 offset))))
+                   (dst (if (fx= direction 0) (ffi-ptr-add p (fx* 4 offset)) p)))
+              (fill-bits! p 256)
+              (check (fx= (boundary-call api kind src dst other) (if (fx= adjacent 0) -1 0))
+                (cat "overlap boundary kind=" (str kind) " direction=" (str direction) " adjacent=" (str adjacent)))
+              (if (fx= adjacent 0)
+                (each-index (i 0 256)
+                  (check (fx= (read-bits p i) (payload i)) "last-element rejection changed memory"))
+                0))))))
+    (c-free p) (c-free other)
+    0))
+
+;; After valid empty and invalid calls every input and output must retain its exact payload.
+(def- validation! ((api Api)) -> i64 !ffi
+  (let* ((p (buf 32)) (q (buf 32)) (r (buf 32)) (a (make-mat p 2 4)) (b (make-mat q 2 4)) (c (make-mat r 2 4)))
+    (fill-bits! p 32) (fill-bits! q 32) (fill-bits! r 32)
+    (bad-bmm! api a b c)
+    (bad-moves! api a b)
+    (each-index (i 0 32)
+      (check (and (fx= (read-bits p i) (payload i)) (fx= (read-bits q i) (payload i)) (fx= (read-bits r i) (payload i)))
+        "validation changed memory"))
+    (c-free p) (c-free q) (c-free r)
+    0))
+
+;; Run a single loaded object against all properties and report dispatch state.
+(def- run-library! ((path str) (expect str) (native-flags bool)) -> i64 (!ffi !io)
+  (let ((lib (c-dlopen path 2)))
+    (check (not (= lib 0)) (cat "cannot load " path))
+    (let* ((api (api-of lib)) (mode (call-c-fn (c-fn () -> i64) (api-has512 api))))
+      (check (or (equal expect "auto") (equal expect (str mode))) "incorrect AVX-512 dispatch")
+      (check (not (f64< (worst-gap 0.0 (f64/ 0.0 0.0) 0.0) 1.0e-5)) "NaN must fail the oracle")
+      (overlap-boundaries! api)
+      (let ((ga (guard)) (gb (guard)) (gc (guard)))
+        (guarded-bmm! api ga gb gc)
+        (deep-guarded-bmm! api ga gb gc)
+        (moves! api ga gb gc)
+        (unguard ga) (unguard gb) (unguard gc))
+      (dispatch-witness! api mode)
+      (invalid-lanes! api native-flags)
+      (validation! api)
+      (uninitialized-c! api)
+      (print (cat "[PASS] v512 BMM dispatch=" (str mode)
+                  (if native-flags " FE_INVALID OK;" " FP flags not checked under Memcheck;")
+                  " M=1..7 guards and exact deep-K parity OK; bidirectional overlap boundaries OK; worst absolute gap=" (str (accuracy! api 0 0.0)))))
+    (check (fx= (c-dlclose lib) 0) "dlclose")))
+
+;; Return checked child output. exec-env applies overrides in the child only, preserving the parent's
+;; exact inherited environment (including the distinction between unset and empty).
+(def- step! ((argv (list str)) (env (list (pair str str)))) -> str !exec
+  (let ((r (sh/exec-env env argv "")))
+    (check (fx= (at r 0) 0) (cat "child error " (str (at r 0)) ": " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Use the same total workload for 1T and 8T; workers split NN output rows and share read-only B.
+(def- bench-shapes () -> (list Bench)
+  (list (make-bench 192 193 127 32) (make-bench 256 2048 769 2)))
+
+;; Dyadic inputs keep all expected products and sums exactly representable in f32 for these shapes.
+(def- bench-fill! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each-index (i 0 n)
+    (write-f p i (f64/ (f64 (fx- (fxmod (fx+ (fx* i 67) (fx+ (fx/ i 7) seed)) 127) 63)) 128.0))))
+
+;; Compare the independent SIMD implementation on exactly the same row chunk and slices.
+(def- rival-gemm! ((r Rival) (x Shape) (a Mat) (b Mat) (c Mat) (ws i64) (wl i64)) -> i64 !ffi
+  (let ((m (shape-m x)) (n (shape-n x)) (k (shape-k x)))
+    (call-c-fn (c-fn (i64 i64 i64 f32 c-ptr i64 i64 c-ptr i64 i64 f32 c-ptr i64 i64 c-ptr i64) -> i64)
+      (rival-gemm r) m n k 1.0 (mat-base a) (fx* m k) k (mat-base b) (fx* k n) n 0.0
+      (mat-base c) (fx* m n) n ws wl)))
+
+;; Benchmark one dispatch, including thread launch/join and kernel packing, but not allocations.
+(def- bench-product! ((pool tp/CpuPool) (api Api) (r Rival) (x Bench) (a i64) (b i64) (c i64)
+                       (ws i64) (wl i64) (ids i64) (reps i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((m (bench-m x)) (n (bench-n x)) (k (bench-k x)) (width (tp/cpu-pool-threads pool))
+         (grain (fx/ m width))
+         (rr (tp/cpu-parallel-for! pool m grain
+               (lambda ((lo i64) (hi i64))
+                 (let* ((chunk (fx/ lo grain)) (sh (make-shape 1 (fx- hi lo) n k 0 0))
+                        (av (make-mat (ffi-ptr-add a (fx* 4 (fx* lo k))) k 0)) (bv (make-mat b n 0))
+                        (cv (make-mat (ffi-ptr-add c (fx* 4 (fx* lo n))) n 0))
+                        (work (ffi-ptr-add ws (fx* 4 (fx* chunk wl)))))
+                   (ffi-write-i64 ids (fx* 8 chunk) (c-thread-id))
+                   (each-index (i 0 reps)
+                     (check (fx= 0 (if (fx= (rival-gemm r) 0) (bmm api sh av bv cv 1.0 0.0)
+                                      (rival-gemm! r sh av bv cv work wl))) "benchmark GEMM status")))))))
+    (check (and (eq (car rr) 'ok) (equal (cdr rr) width)) (cat "benchmark thread dispatch: " (str rr)))))
+
+;; First-touch buffers, warm the arm, time it, then verify deterministic samples across all row chunks.
+(def- bench-sample! ((api Api) (r Rival) (x Bench) (width i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((m (bench-m x)) (n (bench-n x)) (k (bench-k x)) (reps (bench-reps x))
+         (a (buf (fx* m k))) (b (buf (fx* k n))) (c (buf (fx* m n)))
+         (wl (if (fx= (rival-gemm r) 0) 0
+               (call-c-fn (c-fn (i64 i64 i64) -> i64) (rival-ws-len r) (fx/ m width) n k)))
+         (ws (buf (fx* wl width))) (ids (buf (fx* width 2)))
+         (state (rt/rt-state-new width)) (pool (tp/cpu-pool-for-state state)))
+    (check (or (fx= (rival-gemm r) 0) (fx> wl 0)) "benchmark workspace length")
+    (bench-fill! a (fx* m k) 37) (bench-fill! b (fx* k n) 83)
+    (ffi-memset c 255 (fx* 4 (fx* m n))) (ffi-memset ws 0 (fx* 4 (fx* wl width)))
+    (bench-product! pool api r x a b c ws wl ids 1)
+    (ffi-memset c 255 (fx* 4 (fx* m n))) (ffi-memset ids 0 (fx* 8 width))
+    (let* ((start (sys-time-ns))
+           (ok (bench-product! pool api r x a b c ws wl ids reps)) (elapsed (fx- (sys-time-ns) start))
+           (sh (make-shape 1 m n k 0 0)) (av (make-mat a k 0)) (bv (make-mat b n 0)))
+      (check (and (fx= ok 0) (fx> elapsed 0)) "benchmark time")
+      (each-index (i 0 width)
+        (let ((id (ffi-read-i64-fx ids (fx* 8 i))))
+          (check (not (fx= id 0)) "benchmark missing a worker")
+          (each-index (j 0 i)
+            (check (not (fx= id (ffi-read-i64-fx ids (fx* 8 j)))) "benchmark worker ran more than one chunk"))))
+      (each-index (i 0 m)
+        (let ((j (fxmod (fx* i 37) n)))
+          (check (f64= (read-f c (fx+ (fx* i n) j)) (dot-ref sh av bv 0 i j 0 0.0)) "benchmark oracle")))
+      (rt/rt-state-destroy! state)
+      (c-free a) (c-free b) (c-free c) (c-free ws) (c-free ids)
+      elapsed)))
+
+;; Keep CPU probing and kernel loading private to each benchmark arm's process.
+(def- benchmark-child! ((path str) (wide str) (arm str)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((lib (c-dlopen path 2)) (rival (if (equal arm "2") (c-dlopen wide 2) 0)))
+    (check (and (not (= lib 0)) (or (not (equal arm "2")) (not (= rival 0)))) "benchmark dlopen")
+    (let* ((api (api-of lib)) (mode (call-c-fn (c-fn () -> i64) (api-has512 api)))
+           (r (if (= rival 0) (make-rival 0 0) (make-rival (entry rival "swf32_gemm") (entry rival "swf32_gemm_ws_len")))))
+      (check (fx= mode (if (equal arm "0") 1 0)) "benchmark dispatch state")
+      (let ((shapes (bench-shapes)))
+        (each-index (i 0 4)
+          (print (str (bench-sample! api r (nth (fx/ i 2) shapes) (if (fx= (fxmod i 2) 0) 1 8))))
+          0)))
+    (if (= rival 0) 0 (check (fx= (c-dlclose rival) 0) "benchmark rival dlclose"))
+    (check (fx= (c-dlclose lib) 0) "benchmark dlclose")))
+
+;; Extract diagnostic metadata without introducing an optional command dependency.
+(def- meta-line ((lines (list str)) (prefix str)) -> str
+  (cond ((null lines) (cat prefix ": unknown")) ((s/starts-with (car lines) prefix) (car lines))
+        (t (meta-line (cdr lines) prefix))))
+
+;; Rotate the first arm each round. Four child results are NN small 1T/8T, then NN wide 1T/8T.
+(def- bench-trials! ((self str) (so str) (wide str) (round i64) (i i64) (times (vec (list i64)))) -> (vec (list i64)) !exec
+  (cond
+    ((fx= round 3) times)
+    ((fx= i 3) (bench-trials! self so wide (fx+ round 1) 0 times))
+    (t
+     (let* ((arm (fxmod (fx+ i round) 3))
+            (out (step! (list self) (list (cons "ALIEN_V512_BMM_LIBRARY" so) (cons "ALIEN_V512_BMM_WIDE" wide)
+                                        (cons "ALIEN_V512_BMM_BENCH_ARM" (str arm))
+                                        (cons "ALIEN_NO_AVX512" (if (fx= arm 0) "0" "1")))))
+            (lines (s/split-lines (s/rstrip-nl out))) (base (fx* arm 4)))
+       (check (fx= (len lines) 4) (cat "benchmark sample output: " out))
+       (bench-trials! self so wide round (fx+ i 1) (bench-times lines base times))))))
+
+;; Collect strictly positive nanosecond samples in the respective result slots.
+(def- bench-times ((lines (list str)) (slot i64) (times (vec (list i64)))) -> (vec (list i64))
+  (if (null lines) times
+    (let ((ns (s/parse-pos-int (car lines))))
+      (if (null ns) (error "v512 BMM: malformed benchmark time")
+        (bench-times (cdr lines) (fx+ slot 1) (vec-set times slot (cons ns (at times slot))))))))
+
+;; Run the verified, in-tree simd_wide_f32 baseline and the actual forced scalar fallback.
+(def- benchmark! ((self str) (alien str) (cc (list str)) (dir str) (so str)) -> i64 (!exec !io !fs-ro !try)
+  (let* ((obj (cat dir "/wide.o")) (wide (cat dir "/wide.so"))
+         (cpu (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")))
+         (status (s/split-lines (sh/read-file-or "/proc/self/status" ""))))
+    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd_wide_f32.als" "--target" "x86-64-linux" "-O2"
+                "--allow-fp-simd" "--verify-ir" "--out-obj" obj) nil)
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" wide obj)) nil)
+    (print (cat "[BENCH] " (meta-line cpu "model name")))
+    (print (cat "[BENCH] " (meta-line cpu "flags")))
+    (print (cat "[BENCH] " (meta-line status "Cpus_allowed_list")))
+    (print "[BENCH] -O2 --target x86-64-linux --allow-fp-simd --verify-ir; 3 interleaved trials, median GFLOP/s")
+    (print "[BENCH] contiguous NN, batch=1, alpha=1, beta=0; warmed, includes dispatch and packing")
+    (let ((times (bench-trials! self so wide 0 0 (vec nil nil nil nil nil nil nil nil nil nil nil nil)))
+          (shapes (bench-shapes)))
+      (each-index (i 0 4)
+        (let* ((x (nth (fx/ i 2) shapes)) (width (if (fx= (fxmod i 2) 0) "1T" "8T"))
+               (work (f64 (fx* (fx* (fx* (fx* 2 (bench-m x)) (bench-n x)) (bench-k x)) (bench-reps x))))
+               (v512 (f64/ work (f64 (s/median-i64 (at times i)))))
+               (scalar (f64/ work (f64 (s/median-i64 (at times (fx+ i 4))))))
+               (wide-rate (f64/ work (f64 (s/median-i64 (at times (fx+ i 8)))))))
+          (print (cat "[BENCH] M=" (str (bench-m x)) " N=" (str (bench-n x)) " K=" (str (bench-k x))
+                      " reps=" (str (bench-reps x)) " " width " GFLOP/s: AVX-512=" (str v512)
+                      " vs scalar fallback=" (str scalar) " vs simd_wide_f32 (swf32_gemm)=" (str wide-rate)))
+          0)))))
+
+;; Require the dispatch marker from a successful child and surface a missing AVX-512 run to the runner.
+(def- parity-child! ((self str) (so str) (disable str) (expect str) (opt str)) -> bool (!exec !io)
+  (let* ((out (step! (list self) (list (cons "ALIEN_V512_BMM_LIBRARY" so) (cons "ALIEN_V512_BMM_MEMCHECK" "0")
+                                      (cons "ALIEN_NO_AVX512" disable) (cons "ALIEN_V512_BMM_EXPECT" expect))))
+         (scalar (s/starts-with out "[PASS] v512 BMM dispatch=0 ")))
+    (check (or scalar (s/starts-with out "[PASS] v512 BMM dispatch=1 ")) "missing child dispatch marker")
+    (print (s/rstrip-nl out))
+    (if (and (equal disable "0") scalar) (print (cat "[SKIP] v512 BMM " opt ": AVX-512 unavailable")) nil)
+    (not scalar)))
+
+;; Launch each optimization level in a fresh process: the CPU probe caches its result per object.
+(def- build-and-test! ((alien str) (cc (list str)) (dir str)) -> i64 (!ffi !exec !io !fs-ro !try)
+  (let ((self (cat "/proc/" (str (c-getpid)) "/exe")) (inherited (sh/getenv "ALIEN_NO_AVX512")))
+    (each-index (i 1 3)
+      (let* ((opt (cat "-O" (str i))) (obj (cat dir "/kernel" opt ".o")) (so (cat dir "/kernel" opt ".so")))
+        (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_bmm.als" "--target" "x86-64-linux" opt
+                  "--allow-fp-simd" "--verify-ir" "--out-obj" obj) nil)
+        (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)) nil)
+        (let ((active (parity-child! self so "0" (sh/getenv-or "ALIEN_V512_BMM_EXPECT" "auto") opt)))
+          (parity-child! self so "1" "0" opt)
+          (if (and active (fx= i 2) (equal (sh/getenv "ALIEN_V512_BMM_BENCH") "1"))
+            (benchmark! self alien cc dir so)
+            0))))
+    (check (equal inherited (sh/getenv "ALIEN_NO_AVX512")) "parent AVX-512 override changed")))
+
+;; Auto-discovered Linux x86-64 parity suite; other targets do not implement the v512 surface.
+(def main () -> i64 (!io !exec !ffi !fs-ro !try !actors !dyn)
+  (let ((lib (sh/getenv "ALIEN_V512_BMM_LIBRARY")) (arm (sh/getenv "ALIEN_V512_BMM_BENCH_ARM")))
+    (if lib
+      (if arm (benchmark-child! lib (sh/getenv-or "ALIEN_V512_BMM_WIDE" "") arm)
+        (run-library! lib (sh/getenv-or "ALIEN_V512_BMM_EXPECT" "auto")
+          (not (equal (sh/getenv "ALIEN_V512_BMM_MEMCHECK") "1"))))
+      (let ((alien (sh/getenv-or "ALIEN" "build/alien")) (cc (ch/cc-command)))
+        (cond
+          ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] v512 BMM: needs x86-64 Linux") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] v512 BMM: compiler not found") 0)
+          ((null cc) (print "[SKIP-SUITE] v512 BMM: object linker not found") 0)
+          (t (sh/with-temp-dir "v512-bmm" (lambda ((dir str)) -> i64 (build-and-test! alien cc dir)))))))))
