@@ -1,0 +1,330 @@
+;;; C-ABI calls into the audited JNI leaf and its real bridge. Memcheck checks each separate heap buffer;
+;;; am_jni_leaf_s.h pins the record offsets. Every output gets 0xA5 poison before each leaf call, envelope
+;;; padding stays poisoned too, and names get exact-size blocks. With an argument, run only the named plan vector.
+(import helpers.jni_plan_cases :only (plan-cases))
+
+(extern-c c-slots "am_jni_s_slots"
+  ((slots c-ptr) (n i64) (op i64) (handle i64) (tid i64) (dead c-ptr) (dn i64)) -> i64)
+(extern-c c-key-eq "am_jni_s_key_eq" ((name c-ptr) (key c-ptr) (n i64)) -> i64)
+(extern-c c-registry "am_jni_s_registry"
+  ((tab c-ptr) (n i64) (name c-ptr) (vt i64) (reg i64) (alias c-ptr)) -> i64)
+(extern-c c-tape "am_jni_s_tape_turn"
+  ((staged c-ptr) (sn i64) (ev c-ptr) (n i64) (op i64) (token i64) (patch i64)) -> i64)
+(extern-c c-len "am_jni_s_check_len" ((mode i64) (a i64) (b i64) (c i64)) -> i64)
+(extern-c c-args "am_jni_s_check_args" ((mode i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c c-meta "am_jni_s_pack_staged_meta" ((meta c-ptr) (mn i64) (env c-ptr) (en i64) (rc i64) (ep i64)) -> i64)
+(extern-c c-receipts "am_jni_s_pack_receipts"
+  ((dst c-ptr) (cap i64) (env c-ptr) (n i64) (events c-ptr) (revs c-ptr) (acks c-ptr)) -> i64)
+(extern-c c-plan "am_jni_s_protocol" ((op i64) (kind i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+(extern-c c-anim "am_jni_s_anim_op" ((mode i64) (a i64) (b i64) (c i64)) -> i64)
+(extern-c c-v2 "am_jni_s_pack_v2" ((dst c-ptr) (dn i64) (src c-ptr) (sn i64) (n i64)) -> i64)
+(extern-c c-sticky "am_jni_s_sticky_op"
+  ((secs c-ptr) (n i64) (ids c-ptr) (tops c-ptr) (heights c-ptr) (meta c-ptr)) -> i64)
+(extern-c c-bridge "Java_com_alien_touch_AmProtocol_plan"
+  ((env c-ptr) (cls c-ptr) (op i32) (kind i32) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (z u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; Bind each (name bytes) to its own zeroed heap block around body, then free them all.
+(defmacro with-bufs (binds &rest body)
+  (if (null binds) `(progn ,@body)
+    (let ((p (car (car binds))))
+      `(let ((,p (alloc! ,(cadr (car binds))))) (with-bufs ,(cdr binds) ,@body) (c-free ,p) 0))))
+
+;; Fail before a null allocation can be mistaken for an intentional null input.
+(def- alloc! ((n i64)) -> int !ffi
+  (let ((p (c-calloc 1 n))) (if (ffi-ptr-null? p) (error "JNI fixture allocation failed") p)))
+
+;; Poison n bytes with 0xA5, so a narrow or missing write cannot hide in calloc zeros.
+(def- poison! ((p int) (n i64)) -> i64 !ffi (progn (c-memset p 165 n) 0))
+
+;; True iff bytes i..n of p are all zero.
+(def- zero? ((p int) (i i64) (n i64)) -> bool !ffi
+  (or (= i n) (and (= (ffi-read-u8 p i) 0) (zero? p (+ i 1) n))))
+
+;; Exit with 99 unless ok.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "UNIT FAIL " (str id))) (c-exit 99) 1)))
+
+;; Store x as a C string and return p.
+(def- cstr! ((p int) (x str) (i i64)) -> int !ffi
+  (if (= i (len x)) (progn (ffi-write-u8 p i 0) p) (progn (ffi-write-u8 p i (byte x i)) (cstr! p x (+ i 1)))))
+
+;; Read and write the i-th u32 of p.
+(def- u32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (* 4 i)))
+(def- u32! ((p int) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (* 4 i) (if (> v 2147483647) (- v 4294967296) v)) 0))
+
+;; Store xs as consecutive i64 words and return p, or compare them.
+(def- words! ((p int) (xs (list i64))) -> int !ffi
+  (progn (words-from! p 0 xs) p))
+(def- words-from! ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i64 p i (car xs)) (words-from! p (+ i 8) (cdr xs)))))
+(def- words? ((p int) (i i64) (xs (list i64))) -> bool !ffi
+  (or (null xs) (and (= (ffi-read-i64 p i) (car xs)) (words? p (+ i 8) (cdr xs)))))
+
+;; Store or compare consecutive u32 words from index i.
+(def- u32s! ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (u32! p i (car xs)) (u32s! p (+ i 1) (cdr xs)))))
+
+;; True iff dead holds a whole retired slot (dying, generation g, owner and app, zero elsewhere) and the byte
+;; past the copied stride still carries its poison.
+(def- dead? ((p int) (g i64) (owner i64) (app i64) (n i64)) -> bool !ffi
+  (and (words? p 0 (list (+ (* g 4294967296) 16777217) owner app)) (zero? p 24 n) (= (ffi-read-u8 p n) 165)))
+
+;; Handle encoding, the slot lifecycle, deferred retirement, thread ownership and generation exhaustion. A slot is 112
+;; bytes in development builds and 96 in release builds: in-use, busy, applying and dying flags, then the generation at 4,
+;; the owner at 8 and the app at 16. Free slots are zero by contract, while the dead snapshot starts poisoned each call.
+(def- test-slots () -> i64 (!io !ffi)
+  (with-bufs ((s 7168) (r 6144) (dead 113))
+    (let* ((op (lambda ((o i64) (h int) (tid i64)) -> int (progn (poison! dead 113) (c-slots s 7168 o h tid dead 112))))
+           (rel (lambda ((o i64) (h int)) -> int (progn (poison! dead 113) (c-slots r 6144 o h 7 dead 112))))
+           (h1 4294967296) (h2 8589934592))
+      (ck! 1 (= (op 0 0 42) -1))
+      (ck! 2 (= (op 0 64 42) -1))
+      (ck! 3 (= (op 0 -9223372036854775808 42) -1))
+      (ck! 4 (= (c-slots 0 7168 7 1 42 0 0) 0))
+      (ck! 5 (= (op 7 0 42) 0))
+      (ck! 6 (= (op 7 4096 42) h1))
+      (ck! 7 (= (op 7 4096 0) 0))
+      (ck! 8 (= (c-slots s 6656 7 4096 42 0 0) 0))
+      (ck! 9 (= (op 0 h1 99) -20))
+      (ck! 10 (and (= (op 0 h1 42) 0) (= (ffi-read-u8 s 1) 1)))
+      (ck! 11 (= (op 0 h1 42) -21))
+      (ck! 12 (and (= (op 1 h1 42) 0) (= (ffi-read-u8 s 3) 1)))
+      (ck! 13 (and (= (op 5 0 42) 1) (dead? dead 1 42 4096 112)))
+      (ck! 14 (and (= (ffi-read-u8 s 0) 0) (= (ffi-read-u8 s 4) 1) (= (ffi-read-u8 s 17) 0)))
+      (ck! 15 (= (op 0 h1 42) -1))
+      (ck! 16 (= (op 7 8192 42) h2))
+      (ck! 17 (= (op 3 h2 42) 0))
+      (ck! 18 (= (op 1 h2 42) 0))
+      (ck! 19 (and (= (op 4 h2 42) 1) (dead? dead 2 42 8192 112)))
+      ;; Slot 0 has used its last generation, so installs start at slot 1.
+      (u32! r 1 2147483647)
+      (ck! 20 (= (rel 7 12288) 4294967297))
+      (ck! 21 (and (= (rel 1 4294967297) 1) (dead? dead 1 7 12288 96)))
+      (ck! 22 (and (= (ffi-read-u8 r 96) 0) (= (ffi-read-u8 r 100) 1) (= (ffi-read-u8 r 113) 0)))
+      (let ((h (rel 7 16384)))
+        (ck! 23 (= (rel 3 h) 0))
+        (ck! 24 (= (rel 1 h) 0))
+        (ck! 25 (and (= (rel 2 h) 1) (dead? dead 2 7 16384 96)))))))
+
+;; Register or look up x in the 2,304-byte table. Each name gets a heap block of exactly its bytes plus the
+;; NUL, so Memcheck catches even a one-byte overread past it.
+(def- reg ((tab int) (x str) (v i64)) -> i64 !ffi
+  (let* ((nm (alloc! (+ (len x) 1))) (rc (c-registry tab 2304 (cstr! nm x 0) v 1 0))) (c-free nm) rc))
+(def- find ((tab int) (alias int) (x str)) -> i64 !ffi
+  (let* ((nm (alloc! (+ (len x) 1))) (rc (c-registry tab 2304 (cstr! nm x 0) 42 0 alias))) (c-free nm) rc))
+
+;; Mark every 144-byte entry empty after poisoning, leaving the rest of each entry 0xA5 so a narrow value
+;; write cannot pass as the full i64 the lookup reads back.
+(def- empty-registry! ((tab int) (i i64)) -> i64 !ffi
+  (if (= i 2304) 0 (progn (ffi-write-u8 tab i 0) (empty-registry! tab (+ i 144)))))
+
+;; Register mod_0 to mod_15 and look each one up.
+(def- fill-registry ((tab int) (alias int) (i i64)) -> i64 (!io !ffi)
+  (if (= i 16) 0
+    (let ((x (cat "mod_" (str i))))
+      (ck! 35 (and (= (reg tab x (+ 4096 i)) 0) (= (find tab alias x) (+ 4096 i))))
+      (fill-registry tab alias (+ i 1)))))
+
+;; Bounded key comparison, and the AOT registry with its fallback, default and alias names, a full table, replacement and
+;; an unterminated 128-byte name.
+(def- test-registry () -> i64 (!io !ffi)
+  (with-bufs ((tab 2304) (key 8) (alias 11) (long 128))
+    (let* ((add (lambda ((x str) (v i64)) -> i64 (reg tab x v)))
+           (look (lambda ((x str)) -> i64 (find tab alias x))))
+      (poison! tab 2304) (empty-registry! tab 0)
+      (cstr! key "default" 0) (cstr! alias "pulse_feed" 0) (c-memset long 97 128)
+      (ck! 30 (and (= (c-key-eq key key 7) 1) (= (c-key-eq key key 8) 1)))
+      (ck! 31 (and (= (c-key-eq key key 6) 0) (= (c-key-eq key key -1) 0)))
+      (ck! 83 (and (= (c-registry tab 2304 0 42 0 alias) 42) (= (look "") 42) (= (look "default") 42)))
+      (ck! 84 (and (= (look "pulse_feed") 42) (= (look "other") 0) (= (look "default_") 0) (= (look "pulse") 0)))
+      (ck! 32 (= (c-registry tab 2304 0 256 1 0) -1))
+      (ck! 33 (= (add "" 256) -1))
+      (ck! 34 (and (= (c-registry tab 2304 long 256 1 0) -1) (= (ffi-read-u8 tab 0) 0)))
+      (ck! 89 (= (c-registry tab 2304 long 42 0 long) 0))
+      (fill-registry tab alias 0)
+      (ck! 36 (= (add "mod_16" 8192) -7))
+      (ck! 37 (= (c-registry tab 2304 long 8192 1 0) -7))
+      (ck! 38 (= (add "mod_5" 39321) 0))
+      (ck! 39 (and (= (look "mod_5") 39321) (= (look "pulse_feed") 42) (= (look "default") 42)))
+      (ck! 40 (= (look "missing") 0)))))
+
+;; Stage n event bytes under step status rc, then commit, commit with a wrong token or discard. Measure turns take the
+;; first token and patch turns the second.
+(def- tape-turn ((turn int) (ev int) (zero int) (rc i64) (n i64) (action i64)) -> i64 (!io !ffi)
+  (let* ((lo -9223372036854775808) (hi 9223372036854775807) (pend (or (= rc 1) (= rc 2)))
+         (valid (and pend (> n 0) (<= n 65536))) (token (if (= rc 2) lo hi)) (other (if (= rc 2) hi lo))
+         (want (if valid n 0)) (data (ffi-ptr-add turn 12)))
+    (poison! turn 65549)
+    (ck! 41 (= (c-tape turn 65548 ev n rc hi lo) (if (or (not pend) valid) 1 0)))
+    (ck! 42 (and (= (ffi-read-i64 turn 0) (if valid token 0)) (= (u32 turn 2) want)))
+    (ck! 43 (and (= (c-memcmp data ev want) 0) (= (ffi-read-u8 data want) 165)))
+    (ck! 44 (= (c-tape turn 65548 0 0 (if (= action 2) 4 3) (if (= action 1) other token) 0) (if (= action 0) want 0)))
+    (ck! 45 (and (= (c-memcmp turn zero 12) 0) (= (c-memcmp data ev want) 0)))
+    (ck! 46 (= (c-tape turn 65548 0 0 3 token 0) 0))))
+
+;; Cross every status from -27 to 2 with each length and all three actions.
+(def- tape-grid ((turn int) (ev int) (zero int) (sizes (vec i64)) (i i64)) -> i64 (!io !ffi)
+  (if (= i 900) 0
+    (progn (tape-turn turn ev zero (- (/ i 30) 27) (at sizes (mod (/ i 3) 10)) (mod i 3))
+           (tape-grid turn ev zero sizes (+ i 1)))))
+
+;; Fill p with the bytes 1, 2, 3 and so on, wrapping at 256.
+(def- count-up! ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0 (progn (ffi-write-u8 p i (fxand (+ i 1) 255)) (count-up! p (+ i 1) n))))
+
+;; Development tape staging, including null and short buffers.
+(def- test-tape () -> i64 (!io !ffi)
+  (with-bufs ((turn 65549) (ev 65537) (zero 12))
+    (count-up! ev 0 65537)
+    (tape-grid turn ev zero (vec -1 0 1 7 8 9 19 65535 65536 65537) 0)
+    (ck! 47 (= (c-tape 0 65548 ev 1 2 7 9) 0))
+    (poison! turn 65549)
+    (ck! 48 (and (= (c-tape turn 65547 ev 1 2 7 9) 0) (= (ffi-read-u8 turn 0) 165) (= (ffi-read-u8 turn 65548) 165)))
+    (poison! turn 65549)
+    (ck! 88 (and (= (c-tape turn 65548 0 1 2 7 9) 0) (= (c-memcmp turn zero 12) 0) (= (ffi-read-u8 turn 12) 165)))))
+
+;; Slice, bytecode, delta, copy-out, profile, tier, pair, string and staged-error validators, with the INT64_MAX sums.
+(def- test-validators () -> i64 (!io !ffi)
+  (let ((mx 9223372036854775807) (cap 4194304))
+    (ck! 49 (and (= (c-len 0 100 50 60) 50) (= (c-len 1 100 50 60) -27)))
+    (ck! 50 (= (c-len 0 100 101 200) -1))
+    (ck! 51 (= (c-len 2 4194305 cap 0) -27))
+    (ck! 52 (and (= (c-len 2 1025 1024 0) -22) (= (c-len 2 512 1024 0) 512)))
+    (ck! 53 (and (= (c-len 3 1000 200 cap) 5496) (= (c-len 3 4000000 500000 cap) cap)))
+    (ck! 531 (and (= (c-len 3 mx mx mx) mx) (= (c-len 3 1 (- mx 1) mx) mx)))
+    (ck! 54 (= (c-len 3 0 10 cap) 0))
+    (ck! 55 (and (= (c-args 0 2 1 31 31) 1) (= (c-args 0 2 1 32 31) 0)))
+    (ck! 56 (and (= (c-args 0 4 0 0 31) 0) (= (c-args 1 3 0 0 0) 3) (= (c-args 1 99 0 0 0) 0)))
+    ;; 2^32 as the copy-out pointer has zero low bits, so truncating it to 32 bits would read as null.
+    (ck! 57 (and (= (c-len 4 16 64 4096) 1) (= (c-len 4 16 64 4294967296) 1) (= (c-len 4 16 64 0) 0)
+                 (= (c-len 4 0 64 0) 1)))
+    (ck! 58 (and (= (c-args 2 0 4294967295 0 0) 1) (= (c-args 2 -1 0 0 0) 0) (= (c-args 2 0 4294967296 0 0) 0)))
+    (ck! 74 (and (= (c-args 3 1 0 0 0) 1) (= (c-args 3 0 0 0 0) 0)))
+    (ck! 85 (and (= (c-args 4 10 12 0 0) 1) (= (c-args 4 128 12 0 0) 0)))
+    (ck! 86 (and (= (c-args 5 2 1 0 1) 1) (= (c-args 5 2 1 1 0) 2) (= (c-args 5 2 2 1 1) 3) (= (c-args 5 2 1 1 1) 0)))))
+
+;; Fill 1,024 of each receipt with distinct fields. Event kinds have junk in their three padding bytes.
+(def- receipts! ((events int) (revs int) (acks int) (i i64)) -> i64 !ffi
+  (if (= i 1024) 0
+    (progn
+      (u32s! events (* 2 i) (list (+ 50462976 (fxand i 255)) (- 4294967295 i)))
+      (u32s! revs (* 2 i) (list (+ i 99) (+ i 777)))
+      (u32s! acks (* 3 i) (list (+ i 42) (+ 2147483648 i) (fxand (- 9 i) 4294967295)))
+      (receipts! events revs acks (+ i 1)))))
+
+;; Write the words that n receipts of one kind must pack to, field by field from the values receipts! gave them.
+(def- packed! ((p int) (j i64) (kind i64) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) j
+    (let ((xs (cond ((= kind 0) (list (fxand i 255) (- 4294967295 i)))
+                    ((= kind 1) (list (+ i 99) (+ i 777)))
+                    (t (list (+ i 42) (+ 2147483648 i) (fxand (- 9 i) 4294967295))))))
+      (u32s! p j xs)
+      (packed! p (+ j (len xs)) kind (+ i 1) n))))
+
+;; Cross the count boundaries with every set of missing spans, for exact and short capacities with canaries around dst.
+(def- receipt-grid ((e int) (src (vec int)) (got int) (want int) (counts (vec i64)) (k i64)) -> i64 (!io !ffi)
+  (if (= k 2744) 0
+    (let* ((mask (mod k 8)) (q (/ k 8)) (a (at counts (mod q 7))) (b (at counts (mod (/ q 7) 7))) (c (at counts (/ q 49)))
+           (x (if (= (fxand mask 1) 0) 0 (at src 0))) (y (if (= (fxand mask 2) 0) 0 (at src 1)))
+           (z (if (= (fxand mask 4) 0) 0 (at src 2))) (dst (ffi-ptr-add got 4))
+           (valid (and (<= a 1024) (<= b 1024) (<= c 1024)
+                       (or (= a 0) (not (= x 0))) (or (= b 0) (not (= y 0))) (or (= c 0) (not (= z 0)))))
+           (n (if valid (+ (* 2 a) (* 2 b) (* 3 c)) -1)))
+      ;; Poison first, so the bytes after the counts at 44 and 60 stay 0xA5 and a u64 count load cannot pass.
+      (poison! e 72) (u32! e 7 a) (u32! e 10 b) (u32! e 14 c)
+      (ck! 93 (= (c-receipts 0 0 e 72 x y z) n))
+      (poison! got 28680) (poison! want 28680)
+      (ck! 94 (= (c-receipts dst (if valid (- n 1) 7168) e 72 x y z) -1))
+      (ck! 95 (= (c-memcmp got want 28680) 0))
+      (if valid
+        (progn
+          (packed! want (packed! want (packed! want 1 0 0 a) 1 0 b) 2 0 c)
+          (ck! 96 (= (c-receipts dst n e 72 x y z) n))
+          (ck! 97 (= (c-memcmp got want 28680) 0)))
+        0)
+      (receipt-grid e src got want counts (+ k 1)))))
+
+;; Receipt packing: short, null and unsized calls, then the whole grid.
+(def- test-receipts () -> i64 (!io !ffi)
+  (with-bufs ((e 72) (events 8192) (revs 8192) (acks 12288) (got 28680) (want 28680))
+    (receipts! events revs acks 0)
+    (ck! 90 (= (c-receipts 0 0 e 71 0 0 0) -1))
+    (ck! 91 (= (c-receipts 0 0 0 72 0 0 0) -1))
+    (ck! 92 (= (c-receipts 0 1 e 72 0 0 0) -1))
+    (receipt-grid e (vec events revs acks) got want (vec 0 1 2 64 1024 1025 4294967295) 0)))
+
+;; Staged metadata of both envelopes, animation handles and records, and the variable-list window.
+(def- test-packing () -> i64 (!io !ffi)
+  (with-bufs ((meta 80) (pe 72) (me 32) (byte1 1) (ao 12) (ap 16) (vw 40) (vout 48))
+    ;; Envelope padding keeps its poison, including offsets 44 and 60 after the patch counts and the
+    ;; measure round's pad, so a wider count or round load changes the packed words.
+    (poison! pe 72) (poison! me 32)
+    (ffi-write-i64 pe 0 555) (u32s! pe 2 (list 7 11)) (ffi-write-ptr pe 16 byte1)
+    (u32s! pe 6 (list 1 1)) (u32! pe 10 1) (u32! pe 14 1)
+    (ffi-write-ptr pe 32 byte1) (ffi-write-ptr pe 48 byte1) (ffi-write-ptr pe 64 byte1)
+    (poison! meta 80)
+    (ck! 60 (= (c-meta meta 80 pe 72 2 38654705677) 1))
+    (ck! 61 (words? meta 0 (list 2 555 7 11 0 13 1 1 1 1)))
+    (ffi-write-i64 pe 16 0) (poison! meta 80)
+    (ck! 62 (and (= (c-meta meta 80 pe 72 2 0) 2) (words? meta 0 (list 2 555 7 11 0 0 1 1 1 1))))
+    (ffi-write-i64 me 0 999) (u32! me 2 5) (ffi-write-u16 me 12 2) (ffi-write-ptr me 16 byte1) (u32! me 6 1)
+    (poison! meta 80)
+    (ck! 65 (= (c-meta meta 80 me 32 1 17179869190) 1))
+    (ck! 66 (words? meta 0 (list 1 999 4 5 2 6 0 0 0 1)))
+    (ck! 67 (and (= (c-anim 0 5 12 0) 786437) (= (c-anim 0 64 1 0) -1)))
+    (ck! 68 (and (= (c-anim 1 786437 0 0) 786437) (= (c-anim 1 -1 0 0) 65535)))
+    (ck! 69 (and (= (c-anim 2 0 255 1) 1) (= (c-anim 2 -1 0 0) 0) (= (c-anim 3 8333 500 0) 64)))
+    ;; Node 99, property 24, Q8, settled, slot_index 165 (poisoned), value -160.
+    (u32s! ao 0 (list 99 65816 4294967136)) (ffi-write-u8 ao 7 165) (poison! ap 16)
+    (ck! 70 (= (c-v2 ap 16 ao 12 1) 4))
+    (ck! 71 (and (= (u32 ap 0) 99) (= (u32 ap 1) 24) (= (u32 ap 2) 257) (= (ffi-read-i32 ap 12) -160)))
+    (u32s! vw 0 (list 3 12)) (words-from! vw 8 (list -32 4096 3000 128)) (poison! vout 48)
+    (ck! 72 (= (c-v2 vout 48 vw 40 0) 1))
+    (ck! 73 (words? vout 0 (list 3 12 -32 4096 3000 128)))))
+
+;; Sticky-header metadata, section packing with order and overflow guards, and the pinned solve.
+(def- test-sticky () -> i64 (!io !ffi)
+  (with-bufs ((hm 40) (ids 16) (tops 16) (hs 16) (sm 24) (secs 48) (ps 16))
+    (let ((low -70368744177664))
+      (ck! 75 (and (= (c-sticky 0 0 0 0 0 (words! hm (list 2 2 2 2 0))) 1)
+                   (= (c-sticky 0 0 0 0 0 (words! hm (list 4097 4097 4097 2 0))) 0)))
+      (words! ids (list 1 2)) (words! tops (list 100 200)) (words! hs (list 32 48)) (poison! secs 48)
+      (ck! 76 (= (c-sticky secs 48 ids tops hs (words! sm (list 0 2 low))) 1))
+      (ck! 77 (and (words? secs 0 (list 1 100 32 2 200 48)) (= (ffi-read-i64 sm 16) 200)))
+      (words! tops (list 100 50)) (poison! secs 48)
+      (ck! 78 (= (c-sticky secs 48 ids tops hs (words! sm (list 0 2 low))) 0))
+      (poison! secs 48)
+      (ck! 79 (= (c-sticky secs 48 ids tops hs (words! sm (list 9223372036854775807 1 low))) 0))
+      (words! tops (list 100 200)) (poison! secs 48)
+      (ck! 80 (and (= (c-sticky secs 48 ids tops hs (words! sm (list 0 2 low))) 1)
+                   (words? secs 0 (list 1 100 32 2 200 48))))
+      (ck! 81 (and (= (c-sticky secs 48 0 0 0 (words! ps (list 2 180))) 1) (words? ps 0 (list 1 -12))))
+      (ck! 82 (= (c-sticky secs 48 0 0 0 (words! ps (list 2 50))) 0)))))
+
+;; True iff the leaf, and with via-jni also the shipped bridge entry, returns the plan of row m.
+(def- plan? ((m (tuple str str (vec i64) i64)) (via-jni bool)) -> bool !ffi
+  (let ((a (at m 2)))
+    (and (= (c-plan (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6)) (at m 3))
+         (or (not via-jni)
+             (= (c-bridge 0 0 (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6)) (at m 3))))))
+
+;; Number of the first row from i with a wrong plan, or 0.
+(def- bad-plan ((xs (list (tuple str str (vec i64) i64))) (i i64)) -> i64 !ffi
+  (cond ((null xs) 0) ((plan? (car xs) t) (bad-plan (cdr xs) (+ i 1))) (t i)))
+
+;; Run the one vector named by the argument, or every vector and every unit check.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))) (cases (plan-cases)))
+    (if (null args)
+      (let ((bad (bad-plan cases 1)))
+        (if (= bad 0)
+          (progn (test-slots) (test-registry) (test-tape) (test-validators) (test-receipts) (test-packing) (test-sticky)
+                 (print "JNI_LEAF_OK") 0)
+          bad))
+      (let ((i (car (parse-lisp (car args))))) (if (plan? (nth (- i 1) cases) nil) 0 i)))))

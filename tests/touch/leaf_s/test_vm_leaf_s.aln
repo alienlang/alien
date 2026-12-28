@@ -1,93 +1,465 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_vm_leaf_s.aln -- AMBC load-check and register VM leaves (am_vm_leaf_s.als).
-;;; Builds 8 targets at -O2 and -Os, audits the exact hidden symbol set, emitted headers and Wasm32 stack policy, then
-;;; compares the load checks with a C11 oracle of the am_vm.c checks they replaced. The oracle, fixtures, sweeps and
-;;; fuzz run natively, under ASan/UBSan and Valgrind, on freestanding AArch64 (qemu) and in Node Wasm32. The VM runs
-;;; the Alien-S cases in helpers/vm_run_cases.als against their own reference on the same three architectures.
-;;; llvm-objdump and llvm-readobj audit all 16 objects, and resealed AMBC fixtures drive the am_vm.c loader bounds
-;;; under ASan and guard pages. Each one-site source mutant (leaf or loader) must exit with the id of its own fixture.
-;;; The driver, parity, VM and loader definitions live by topic under vm_cases/; this file keeps the object
-;;; audit, the host gates and the entry point.
-
+;;; Audit both optimization tiers, then compare the compiled VM leaves with Typed Alien-S references.
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
-(import vm_cases.support :only (find-root-up ok skip fail leaf-path check-tier check-all wasm-audit check-abi check-a64-regs))
-(import vm_cases.parity_mutants :only (hosted-parity a64-parity wasm-parity check-mutants host-target))
-(import vm_cases.loader :only (check-loader))
-(import vm_cases.run_cases :only (check-vm))
+(import san_probe :as sp)
+(import helpers.vm_mutants :as mut)
 
-;; Expected llvm-readobj architecture name for triple `tgt`.
-(def- target-arch ((tgt str)) -> str
-  (cond ((s/starts-with tgt "x86-64") "x86_64") ((s/starts-with tgt "aarch64") "aarch64") (t "wasm32")))
+;; Map command and fixture rows in order, preserving the callback's statically checked effects.
+(def- (each a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+  (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
 
-;; Run llvm-readobj and llvm-objdump directly on one object; both must exit 0 and show the three leaves. Wasm uses the
-;; section and symbol tables because llvm-objdump builds without the WebAssembly disassembler.
-(def- audit-object ((od str) (ro str) (obj str) (arch str)) -> i64 (!io !exec)
-  (let ((h (sh/exec-cmd (list ro "--file-headers" "--symbols" obj) ""))
-        (d (sh/exec-cmd (cons od (append (if (equal arch "wasm32") (list "-h" "-t") (list "-d")) (list obj))) "")))
+;; Exact strong hidden leaves, in every production object.
+(def- names () -> (list str) (list "am_vm_s_verify" "am_vm_s_consts" "am_vm_s_run"))
+
+;; Each tier starts in an independent directory.
+(def- tier ((wd str) (opt str)) -> str (cat wd "/" (sub opt 1 (len opt))))
+
+;; Object or emitted header for a target.
+(def- leaf ((dir str) (tgt str) (suffix str)) -> str (cat dir "/am_vm_leaf_s_" tgt suffix))
+
+;; Source paths are relative to the repository root (as required by the Touch suite).
+(def- core ((name str)) -> str (cat "ext/touch/core/" name))
+
+;; Check a child status before inspecting its output.
+(def- run ((args (list str)) (status i64)) -> str (!exec !io)
+  (let ((r (sh/exec-cmd args "")))
+    (if (and (= (at r 0) status) (or (= status 139) (not (s/contains (at r 2) "Sanitizer")))) (at r 1)
+      (error (cat (string-join args " ") ": expected " (str status) ", exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Require the final banner or the exact named first failing fixture.
+(def- expect ((args (list str)) (status i64) (line str)) -> i64 (!exec !io)
+  (if (equal (run args status) (cat line "\n")) 0 (error (cat "expected output: " line))))
+
+;; Missing tools count as skips, never as successful legs.
+(def- skip ((leg str)) -> i64 !io (print (cat "[SKIP] test_vm_leaf_s " leg)) 1)
+
+;; Run external object inspection in addition to the shared exact symbol audits.
+(def- inspect ((ro str) (od str) (dir str) (spec (tuple str (list str) i64 i64))) -> i64 (!exec !io !dyn)
+  (let* ((tgt (at spec 0)) (p (leaf dir tgt ".o"))
+         (arch (cond ((s/starts-with tgt "wasm") "wasm32") ((s/starts-with tgt "aarch64") "aarch64") (t "x86_64")))
+         (h (run (list ro "--file-headers" "--symbols" p) 0))
+         (d (run (append (cons od (if (equal arch "wasm32") (list "-h" "-t") (list "-d"))) (list p)) 0)))
+    (if (not (s/contains h (cat "Arch: " arch "\n"))) (error (cat "llvm audit architecture: " p)))
+    (each (lambda ((nm str)) (if (not (and (s/contains h nm) (s/contains d nm)))
+                              (error (cat "llvm audit missing " nm ": " p)))) (names)) 0))
+
+;; Eight targets, exact hidden headers, Wasm32 zero shadow stack and the AArch64 reserved register policy.
+(def- audit ((dir str) (opt str)) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let* ((src (core "am_vm.c")) (specs (oa/target-specs)) (want (oa/c-protos "am_vm_s_" src))
+         (job (vec (core "am_vm_leaf_s.als") "am_vm_leaf_s" (vec "am_vm_s_" (names)) (list opt))))
+    (sh/mkdir-p dir)
+    (if (or (not (= (len specs) 8)) (not (= (len want) 3)) (not (= (len (names)) 3))
+            (not (= (oa/run-targets "build/alien" job dir specs 0) 0))
+            (oa/header-drift job dir specs want)) (error (cat "object/header audit: " opt)))
+    (run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+               "--verify-wasm-fs" (leaf dir "wasm32-none" ".o")) 0)
+    (let ((ro (oa/find-tool "llvm-readobj")) (od (oa/find-tool "llvm-objdump"))
+          (regs (oa/check-a64-regs dir "am_vm_leaf_s")))
+      (if (< regs 0) (error "AArch64 reserved register audit failed"))
+      (+ regs (if (or (null ro) (null od)) (skip "llvm-readobj/llvm-objdump not found")
+        (progn
+          (each (lambda (spec) (inspect ro od dir spec)) specs)
+          (print (cat "[PASS] VM " opt ": 8 targets, exact hidden headers, Wasm32 zero shadow stack and LLVM object audits"))
+          0))))))
+
+;; Check the emitted header with both native compilers; Clang also checks the actual cross-ABI C caller.
+(def- abi ((cc str) (hdr str) (platforms (list (list str)))) -> i64 (!exec !io !dyn)
+  (let ((flags (list cc "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only")))
+    (each (lambda ((std str)) (run (append flags (list std "-x" "c" hdr)) 0)) (list "-std=c99" "-std=c11"))
+    (each (lambda ((target (list str)))
+            (run (append flags (append target (list "-std=c11" "-Iext/touch/core" "-include" hdr (core "am_vm.c")))) 0)) platforms)
+    (print (cat "[PASS] VM C99/C11 header and caller ABI: " (sh/basename cc))) 0))
+
+;; Compile an Alien object (only audited production leaves require strict IR validation).
+(def- build ((src str) (obj str) (tgt str) (flags (list str))) -> str (!exec !io)
+  (run (append (list "build/alien" "--target" tgt "--file" src "--out-obj" obj) flags) 0))
+
+;; Link the exact audited object. The aliases are signature companions only; they add no leaf code.
+(def- sigs () -> (list str)
+  (list "--defsym=xa_leafsig_am_vm_s_run_24fb0a4234aed990=am_vm_s_run"
+        "--defsym=xa_leafsig_am_vm_s_consts_a808666a0c264f18=am_vm_s_consts"
+        "--defsym=xa_leafsig_am_vm_s_verify_71c8ecd99d2ea5f7=am_vm_s_verify"))
+
+;; Shared Typed Alien-S case module. Wasm has no extern-leaf, so its link uses fail-closed placeholder bodies.
+(def- build-cases ((path str) (tgt str) (wasm bool)) -> str (!fs !fs-ro !exec !io)
+  (let* ((pre (read-file "tests/touch/leaf_s/helpers/vm_imports.als"))
+         (imports (if wasm (s/replace-all (s/replace-all pre "(extern-leaf " "(def ") "-> i64)" "-> i64 (return 251))") pre)))
+    (write-file (cat path ".als") (cat imports "\n" (read-file "tests/touch/leaf_s/helpers/vm_case_tables.als") "\n"
+                                       (read-file "tests/touch/leaf_s/helpers/vm_cases.als")))
+    (build (cat path ".als") (cat path ".o") tgt (list "-O2"))
+    (cat path ".o")))
+
+;; Build the hosted driver with the smallest capabilities needed by its FFI and result line.
+(def- build-host ((kind str) (obj str) (tgt str) (caps str)) -> str (!exec !io)
+  (build (cat "tests/touch/leaf_s/helpers/vm_" kind ".aln") obj tgt (list "--no-macro-cache" "-O2" "--strict-types" "--caps" caps))
+  obj)
+
+;; Link the native hosted driver to the selected tier or one freshly compiled mutant.
+(def- link-host ((cc str) (driver (list str)) (obj str) (exe str) (flags (list str))) -> str (!exec !io)
+  (run (append (list cc "-o" exe) (append flags (append driver (cons obj (each (lambda ((x str)) -> str (cat "-Wl," x)) (sigs)))))) 0)
+  exe)
+
+;; Run one clean comparison and require the driver's finish line.
+(def- parity ((label str) (cmd (list str))) -> i64 (!exec !io)
+  (expect cmd 0 "[PASS] vm_leaf_s parity") (print (cat "[PASS] VM " label)) 0)
+
+;; ASan/UBSan runs the checked Alien driver with its runtime; the C loader below is instrumented separately.
+(def- hosted ((dir str) (tgt str) (opt str) (cc str) (driver (list str)) (san (pair sym str))) -> i64 (!exec !io !fs-ro)
+  (let* ((obj (leaf dir tgt ".o")) (vg (sh/which "valgrind")) (exe (link-host cc driver obj (cat dir "/vm") nil)))
+    (parity (cat "native " opt) (list exe "200000" "1"))
+    (+ (if (null vg) (skip "Valgrind not found")
+         (parity (cat "Valgrind " opt) (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99" "--leak-check=full" exe "5000" "7"))))
+       (if (eq (car san) 'ok)
+         (let ((bin (link-host (cdr san) driver obj (cat dir "/vm-san") (sp/sanitizer-flags 'asan-ubsan))))
+           (parity (cat "ASan/UBSan " opt) (list bin "50000" "1")))
+         (skip (cat "ASan/UBSan: " (cdr san)))))))
+
+;; Use the same guarded Alien host under QEMU, with raw Linux mappings and no target libc.
+(def- arm ((wd str)) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let ((qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")) (tgt "aarch64-linux"))
+    (if (or (null qemu) (null ld)) (skip "AArch64 parity: needs qemu-aarch64 and ld.lld")
+      (let* ((case (build-cases (cat wd "/arm-cases") tgt nil)) (host (build-host "host" (cat wd "/arm-host.o") tgt "ffi,io"))
+             (sys (cat wd "/sys.o")) (guard (cat wd "/guard.o")))
+        (build "tests/touch/leaf_s/pure_drivers/native/a64_process.als" sys tgt (list "--allow-syscall"))
+        (build "tests/touch/leaf_s/helpers/vm_a64.als" guard tgt (list "--allow-syscall"))
+        (each (lambda ((opt str))
+                (let* ((dir (tier wd opt)) (exe (cat dir "/arm")))
+                  (run (append (list ld "-static" "-e" "main" case host sys guard (leaf dir tgt ".o") "-o" exe) (sigs)) 0)
+                  (parity (cat "AArch64 QEMU " opt) (list qemu exe)))) (list "-O2" "-Os")) 0))))
+
+;; Node only provides linear memory and the raw Wasm ABI calls for malformed pointer/length pairs.
+(def- wasm-host () -> str
+  (cat "const x = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;\n"
+       "const n = 4194304, p = x.__heap_base.value, b = p + 48, lo = -(1n << 63n); x.memory.grow(193);\n"
+       "const v = x.am_vm_s_verify, c = x.am_vm_s_consts, r = x.am_vm_s_run; x.vm_base_module(p,148n);\n"
+       "const bad = [v(0,48n,b,100n),v(p,48n,0,100n),v(p,47n,b,100n),v(p,49n,b,100n),v(p,48n,b,101n),\n"
+       "  v(p,48n,b,96n),v(p,lo,b,100n),v(p,48n,b,lo),c(0,0n,0n),c(p,lo,0n),c(p,-12n,0n)];\n"
+       "const st = p + 64, wk = p + 128; new Uint8Array(x.memory.buffer, p, 256).fill(0);\n"
+       "const runBad = [r(p,16n,1n,p,0n,b,8n,st,48n,wk,8n) !== -5n, r(0,16n,1n,p,0n,b,8n,st,48n,wk,8n) !== -1n,\n"
+       "  r(p,16n,1n,0,8n,b,8n,st,48n,wk,8n) !== -1n, r(p,16n,1n,p,0n,0,8n,st,48n,wk,8n) !== -1n,\n"
+       "  r(p,16n,1n,p,0n,b,8n,0,48n,wk,8n) !== -1n, r(p,16n,1n,p,0n,b,8n,st,48n,0,8n) !== -1n];\n"
+       "if (bad.some(q => q !== -22n) || runBad.some(Boolean)) throw Error('VM raw ABI');\n"
+       "const rc = x.vm_cases(p,BigInt(n),p+n,BigInt(n),p+2*n,BigInt(n),100000n,1n);\n"
+       "if (rc !== 0n) throw Error(`VM case ${rc}`); console.log('[PASS] vm_leaf_s parity');"))
+
+;; Place the audited object first, so wasm-ld resolves all three global calls to production, not the failing placeholders.
+(def- wasm ((wd str)) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let ((node (oa/find-tool "node")) (ld (oa/find-tool "wasm-ld")) (tgt "wasm32-none"))
+    (if (or (null node) (null ld)) (skip "Wasm32 parity: needs node and wasm-ld")
+      (let ((drv (build-cases (cat wd "/wasm-cases") tgt t)))
+        (each (lambda ((opt str))
+                (let* ((dir (tier wd opt)) (exe (cat dir "/vm.wasm")))
+                  (run (append (list ld "--no-entry" "--allow-multiple-definition" "--export=__heap_base"
+                                     "--export=vm_cases" "--export=vm_base_module" "-o" exe (leaf dir tgt ".o") drv)
+                               (each (lambda ((x str)) -> str (cat "--export=" x)) (names))) 0)
+                  (parity (cat "Node Wasm32 " opt) (list node "-e" (wasm-host) exe)))) (list "-O2" "-Os")) 0))))
+
+;; Mutate exactly one site in the shipped source; a missing/duplicate needle is not a kill.
+(def- replace-one ((src str) (old str) (new str)) -> str
+  (let ((i (string-find src old 0)))
+    (if (or (< i 0) (>= (string-find src old (+ i 1)) 0)) (error (cat "nonunique fault site: " old))
+      (cat (sub src 0 i) new (sub src (+ i (len old)) (len src))))))
+
+;; Source of the VM cases as a freestanding `arch` program: the leaf, its cases and an entry that exits with the result.
+(def- run-text ((leaf-src str) (arch str)) -> str !fs-ro
+  (cat leaf-src "\n" (read-file "tests/touch/leaf_s/helpers/vm_run_cases.als")
+       "\n(def vm_run_entry () -> i64 (return "
+       (if (equal arch "aarch64-none") "(a64-svc0 93 (call-leaf vm_run_cases 200000) 0 0 0)"
+         "(x64-syscall0 60 (call-leaf vm_run_cases 200000))") "))\n"))
+
+;; Build the VM cases for `arch` at tier `o` and run them behind `pre`: (exit-status log).
+(def- run-vm-elf ((wd str) (leaf-src str) (arch str) (opt str) (pre (list str))) -> (tuple i64 str) (!fs !fs-ro !exec)
+  (let* ((src (cat wd "/vm_run.als")) (exe (cat wd "/vm_run.elf"))
+         (_ (write-file src (run-text leaf-src arch)))
+         (b (sh/exec-cmd (list "build/alien" "--target" arch "--allow-syscall" opt "--file" src
+                               "--entry" "vm_run_entry" "--out-elf" exe) "")))
+    (if (or (oa/not= (at b 0) 0) (not (sh/chmod "u+x" exe))) (vec -1 (cat (at b 1) (at b 2)))
+      (let ((r (sys-exec (append (list "timeout" "60") (append pre (list exe))) "")))
+        (vec (car r) (cat (cadr r) (nth 2 r)))))))
+
+;; The VM cases on this host, then on AArch64 under qemu when the host is not AArch64; returns the skip count or -1.
+(def- vm-elf-parity ((wd str) (arch str) (leaf-src str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((r (run-vm-elf wd leaf-src arch opt nil)) (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((oa/not= (at h 0) 0) (fail (cat "llvm-readobj exit " (str (at h 0)) " on " obj ":\n" (at h 2))))
-      ((oa/not= (at d 0) 0) (fail (cat "llvm-objdump exit " (str (at d 0)) " on " obj ":\n" (at d 2))))
-      ((not (and (s/contains (at h 1) (cat "Arch: " arch "\n")) (s/contains (at h 1) "am_vm_s_consts")
-                 (s/contains (at h 1) "am_vm_s_verify") (s/contains (at h 1) "am_vm_s_run")
-                 (s/contains (at d 1) "am_vm_s_consts") (s/contains (at d 1) "am_vm_s_verify")
-                 (s/contains (at d 1) "am_vm_s_run")))
-       (fail (cat "llvm audit of " obj ": wrong arch or missing leaf:\n" (at h 1))))
-      (t 0))))
+      ((oa/not= (at r 0) 0) (error (cat "VM cases " arch " " opt " exit " (str (at r 0)) ": " (at r 1))))
+      ((equal arch "aarch64-none") (progn (print (cat "[PASS] VM cases " arch " " opt)) 0))
+      ((null qemu) (progn (print (cat "[PASS] VM cases " arch " " opt)) (skip "VM cases aarch64-none: qemu-aarch64 not found")))
+      (t (let ((q (run-vm-elf wd leaf-src "aarch64-none" opt (list qemu))))
+           (if (= (at q 0) 0) (progn (print (cat "[PASS] VM cases " arch " and aarch64-none (qemu) " opt)) 0)
+             (error (cat "VM cases aarch64-none " opt " exit " (str (at q 0)) ": " (at q 1)))))))))
 
-;; Audit tier `o` of every target in `specs`; returns the failure count.
-(def- audit-objects ((od str) (ro str) (wd str) (o str) (specs (list (tuple str (list str) i64 i64))) (bad i64))
-  -> i64 (!io !exec)
-  (if (null specs) bad
-    (let ((tgt (at (car specs) 0)))
-      (audit-objects od ro wd o (cdr specs)
-                     (if (< (audit-object od ro (leaf-path wd tgt o ".o") (target-arch tgt)) 0) (+ bad 1) bad)))))
+;; The VM cases in Node Wasm32 at tier `o`, linked without a C driver; returns the skip count.
+(def- vm-wasm-parity ((wd str) (leaf-src str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
+    (if (or (null wld) (null node)) (skip "VM cases Wasm32: wasm-ld/node not found")
+      (let* ((src (cat wd "/vm_run_w.als")) (obj (cat wd "/vm_run" opt ".o")) (wasm (cat wd "/vm_run" opt ".wasm")))
+        (write-file src (cat leaf-src "\n" (read-file "tests/touch/leaf_s/helpers/vm_run_cases.als")))
+        (run (list "build/alien" "--alien-s" "--target" "wasm32-none" opt "--verify-ir" "--file" src "--out-obj" obj) 0)
+        (run (list wld "--no-entry" "--export=vm_run_cases" "-z" "stack-size=262144" "-o" wasm obj) 0)
+        (run (list node "-e" (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                                  "process.exitCode = Number(new WebAssembly.Instance(m).exports.vm_run_cases(100000n));")
+                   wasm) 0)
+        (print (cat "[PASS] VM cases Node Wasm32 " opt)) 0))))
 
-;; Direct llvm-objdump/llvm-readobj pass over all 8 targets at both -O2 and -Os (16 objects, no shell pipes).
-(def- check-objects ((wd str)) -> i64 (!io !exec !fs-ro)
-  (let ((od (oa/find-tool "llvm-objdump"))
-        (ro (oa/find-tool "llvm-readobj")))
-    (cond
-      ((or (null od) (null ro))
-       (skip "object audit: llvm-objdump/llvm-readobj not found"))
-      ((> (+ (audit-objects od ro wd "-O2" (oa/target-specs) 0) (audit-objects od ro wd "-Os" (oa/target-specs) 0)) 0)
-       -1)
-      (t
-       (ok "llvm-readobj + llvm-objdump exit 0 on 16 objects (8 targets at -O2/-Os)")))))
+;; Run each VM mutant natively; it must match one source site and exit with the ID of its own case, or stop on
+;; SIGILL (-4) or SIGTRAP (-5) for "trap", a read past the registers.
+(def- vm-mutant-loop ((wd str) (arch str) (src str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms) 0
+    (let* ((m (car ms)) (r (run-vm-elf wd (replace-one src (at m 2) (at m 3)) arch "-O2" nil))
+           (hit (if (equal (at m 1) "trap") (or (= (at r 0) -4) (= (at r 0) -5)) (equal (str (at r 0)) (at m 1)))))
+      (if (not hit) (error (cat "VM mutant '" (at m 0) "' wants exit " (at m 1) ", got " (str (at r 0)) ": " (at r 1))))
+      (vm-mutant-loop wd arch src (cdr ms)))))
 
-;; Run both tiers of every execution gate, stopping at the first failure; returns the skip count or -1.
-(def- host-gates ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((htgt (host-target)) (cc (oa/find-tool "clang")))
-    (if (or (equal htgt "") (null cc)) (skip "hosted gates: Linux host and clang required")
-      (let* ((r0 (check-abi root wd cc))
-             (ra (if (< r0 0) -1 (check-objects wd)))
-             (r1 (if (< ra 0) -1 (check-a64-regs wd)))
-             (r2 (if (< r1 0) -1 (hosted-parity wd cc htgt "-O2")))
-             (r3 (if (< r2 0) -1 (hosted-parity wd cc htgt "-Os")))
-             (r4 (if (< r3 0) -1 (a64-parity wd "-O2")))
-             (r5 (if (< r4 0) -1 (a64-parity wd "-Os")))
-             (r6 (if (< r5 0) -1 (wasm-parity wd "-O2")))
-             (r7 (if (< r6 0) -1 (wasm-parity wd "-Os")))
-             (r8 (if (< r7 0) -1 (check-mutants root wd cc htgt)))
-             (r9 (if (< r8 0) -1 (check-loader root wd cc htgt)))
-             (rv (if (< r9 0) -1 (check-vm root wd htgt))))
-        (if (< rv 0) -1 (+ ra (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r9 rv))))))))))))))
+;; VM parity at both tiers on every architecture (including Wasm32 -O1/-O2), then the 77 VM source mutants.
+(def- check-vm ((wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (core "am_vm_leaf_s.als"))) (ms (mut/run-mutants))
+         (sk (+ (vm-elf-parity wd arch src "-O2") (vm-elf-parity wd arch src "-Os")
+                (vm-wasm-parity wd src "-O1") (vm-wasm-parity wd src "-O2"))))
+    (if (not (= (len ms) 77)) (error "missing VM run mutants"))
+    (vm-mutant-loop wd arch src ms)
+    (print (cat "[PASS] VM " (str (len ms)) " register-loop source mutants killed at exact case exits"))
+    sk))
 
-;; Entry point: object, header and Wasm32 policy audits, then the execution gates.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root-up (or (sh/realpath ".") "."))))
-    (if (not (sh/file-p (sh/path-join root "build/alien"))) (progn (fail "build/alien not found") 1)
-      (sh/with-temp-dir "am-vm-leaf-s"
-        (lambda ((wd str)) -> i64
-          (if (> (+ (check-tier root wd "-O2") (check-tier root wd "-Os")) 0) 1
-            (progn
-              (ok "8 targets at -O2/-Os: only 3 strong hidden leaves, headers equal the am_vm.c prototypes")
-              (let ((r (if (< (check-all "Wasm32 strict audit at -O2/-Os, 0-byte shadow stack"
-                                         (list (wasm-audit root wd "-O2") (wasm-audit root wd "-Os"))) 0)
-                         -1
-                         (host-gates root wd))))
-                (cond
-                  ((< r 0) 1)
-                  ((> r 0) (progn (print "[PASSED-WITH-SKIPS] test_vm_leaf_s") 0))
-                  (t (progn (print "[PASS] test_vm_leaf_s") 0)))))))))))
+;; Exact baseline and per-mutant witness; timeout, trap and build failure never count as leaf kills.
+(def- leaf-mutants ((wd str) (tgt str) (cc str) (driver (list str))) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let* ((src (read-file (core "am_vm_leaf_s.als"))) (ms (mut/leaf-mutants))
+         (p (cat wd "/mutant")) (file (cat p ".als")) (obj (cat p ".o")))
+    (if (not (= (len ms) 66)) (error "missing VM leaf mutants"))
+    (parity "leaf mutation baseline" (list (link-host cc driver (leaf (tier wd "-O2") tgt ".o") p nil) "0" "0"))
+    (each (lambda ((m (vec str)))
+            (let ((id (at m 1)))
+              (write-file file (replace-one src (at m 2) (at m 3)))
+              (build file obj tgt (list "--hidden" "-O2"))
+              (expect (list "timeout" "20" (link-host cc driver obj p nil) "0" "0") (string-to-number id) (cat "VM LEAF FAIL " id)))) ms)
+    (print (cat "[PASS] VM " (str (len ms)) " leaf source mutants killed at exact fixture exits")) 0))
+
+;; Link only the reachable loader and codec functions, keeping the actual parser instrumentable.
+(def- link-loader ((cc str) (vm str) (bin str) (objs (list str)) (flags (list str))) -> str (!exec !io)
+  (run (append (list cc "-std=c11" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" "-Iext/touch/core"
+                     "-o" bin vm (core "am_codec.c")) (append objs flags)) 0) bin)
+
+;; The first two removed guards fault at PROT_NONE; the pool cap mutant returns the wrong verdict instead.
+(def- loader-mutants ((cc str) (wd str) (ambc str) (objs (list str))) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let ((src (read-file (core "am_vm.c"))) (vm (cat wd "/mutant_vm.c")))
+    (each (lambda ((m (tuple str str i64)))
+            (let ((id (at m 1)) (rc (at m 2)))
+              (write-file vm (replace-one src (cat "    if (" (at m 0) ") return AM_ERR_VERIFY;\n") ""))
+              (expect (list "sh" "-c" "ulimit -c 0; exec timeout 20 \"$@\"" "sh"
+                            (link-loader cc vm (cat wd "/mutant-load") objs (list "-O2")) ambc id)
+                      rc (cat "VM LOAD CASE " id (if (= rc 139) "" (cat "\nVM LOAD FAIL " id))))))
+          (list (vec "fixed > end" "41" 139) (vec "padded > end - fixed" "50" 139) (vec "bytes > AM_BC_MAX_STR_POOL" "54" 54)))
+    (print "[PASS] VM 3 loader guard mutants killed at their own fixtures") 0))
+
+;; Skip ASCII whitespace in a C preprocessor expression.
+(def- c-ws ((t str) (i i64)) -> i64
+  (if (and (< i (len t)) (let ((c (byte t i))) (or (= c 32) (= c 9) (= c 13) (= c 10)))) (c-ws t (+ i 1)) i))
+
+;; End of a C identifier starting at `i`.
+(def- c-ident-end ((t str) (i i64)) -> i64
+  (if (and (< i (len t))
+           (let ((c (byte t i)))
+             (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 95))))
+    (c-ident-end t (+ i 1)) i))
+
+;; Collect object-like `#define NAME VALUE` entries from compiler `-dM -E` output.
+(def- c-parse-defs ((ls (list str)) (m (map str str))) -> (map str str)
+  (if (null ls) m
+    (let ((ln (car ls)))
+      (if (not (s/starts-with ln "#define ")) (c-parse-defs (cdr ls) m)
+        (let* ((j (c-ident-end ln 8)))
+          (if (or (= j 8) (>= j (len ln)) (not (or (= (byte ln j) 32) (= (byte ln j) 9))))
+            (c-parse-defs (cdr ls) m)
+            (let ((val (s/trim (sub ln j (len ln)))))
+              (c-parse-defs (cdr ls) (if (equal val "") m (put m (sub ln 8 j) val))))))))))
+
+;; Skip valid C integer literal suffixes (`U`/`u`/`L`/`l`, up to 3 bytes).
+(def- c-int-suffix ((t str) (i i64) (n i64)) -> i64
+  (if (and (< i (len t)) (< n 3)
+           (let ((c (byte t i))) (or (= c 85) (= c 117) (= c 76) (= c 108))))
+    (c-int-suffix t (+ i 1) (+ n 1)) i))
+
+;; Parse a decimal or 0x/0X hex integer literal into `(value next-pos)`.
+(def- c-num-acc ((t str) (i i64) (base i64) (acc i64)) -> (tuple i64 i64)
+  (if (>= i (len t)) (vec acc i)
+    (let* ((c (byte t i))
+           (d (cond ((and (>= c 48) (<= c 57)) (- c 48))
+                    ((and (= base 16) (>= c 65) (<= c 70)) (- c 55))
+                    ((and (= base 16) (>= c 97) (<= c 102)) (- c 87))
+                    (t -1))))
+      (if (or (< d 0) (>= d base)) (vec acc i)
+        (c-num-acc t (+ i 1) base (+ (* acc base) d))))))
+
+;; Parse a C integer constant (decimal or hex; reject leading-zero octal) with optional integer suffix.
+(def- c-num ((t str) (i i64)) -> (tuple i64 i64)
+  (let* ((z (and (= (byte t i) 48) (< (+ i 1) (len t))))
+         (hex (and z (or (= (byte t (+ i 1)) 120) (= (byte t (+ i 1)) 88))))
+         (oct (and z (let ((c (byte t (+ i 1)))) (and (>= c 48) (<= c 57))))))
+    (if oct (error (cat "unsupported C octal integer literal: " (sub t i (len t))))
+      (let* ((r (if hex (c-num-acc t (+ i 2) 16 0) (c-num-acc t i 10 0)))
+             (start (if hex (+ i 2) i)))
+        (if (= (at r 1) start) (error (cat "bad C integer literal: " (sub t i (len t))))
+          (vec (at r 0) (c-int-suffix t (at r 1) 0)))))))
+
+;; Evaluate a C preprocessor atom: parenthesized expr, unary +/-, integer literal or object-like macro.
+(def- c-atom ((defs (map str str)) (t str) (i0 i64) (d i64)) -> (tuple i64 i64)
+  (let ((i (c-ws t i0)))
+    (cond ((> d 16) (error "macro recursion limit exceeded"))
+          ((>= i (len t)) (error (cat "unexpected end of C expr: " t)))
+          ((= (byte t i) 40)
+           (let* ((r (c-shift defs t (+ i 1) d)) (j (c-ws t (at r 1))))
+             (if (and (< j (len t)) (= (byte t j) 41)) (vec (at r 0) (+ j 1))
+               (error (cat "unclosed '(' in C expr: " t)))))
+          ((= (byte t i) 43) (c-atom defs t (+ i 1) d))
+          ((= (byte t i) 45) (let ((r (c-atom defs t (+ i 1) d))) (vec (- 0 (at r 0)) (at r 1))))
+          ((and (>= (byte t i) 48) (<= (byte t i) 57)) (c-num t i))
+          (t (let* ((j (c-ident-end t i)) (nm (sub t i j)))
+               (if (= j i) (error (cat "unexpected token in C expr: " (sub t i (len t))))
+                 (vec (c-eval-macro defs nm (+ d 1)) j)))))))
+
+;; Left-associative `*`, `/`, `%` over C integer atoms, failing closed on division by zero.
+(def- c-mul-tail ((defs (map str str)) (t str) (lhs i64) (i0 i64) (d i64)) -> (tuple i64 i64)
+  (let ((i (c-ws t i0)))
+    (if (and (< i (len t)) (let ((c (byte t i))) (or (= c 42) (= c 47) (= c 37))))
+      (let* ((op (byte t i)) (r (c-atom defs t (+ i 1) d)) (rhs (at r 0)))
+        (if (and (or (= op 47) (= op 37)) (= rhs 0)) (error "division by zero in C macro expr")
+          (c-mul-tail defs t (cond ((= op 42) (* lhs rhs)) ((= op 47) (/ lhs rhs)) (t (mod lhs rhs))) (at r 1) d)))
+      (vec lhs i))))
+
+;; Multiplicative precedence layer for C macro expressions.
+(def- c-mul ((defs (map str str)) (t str) (i i64) (d i64)) -> (tuple i64 i64)
+  (let ((r (c-atom defs t i d))) (c-mul-tail defs t (at r 0) (at r 1) d)))
+
+;; Left-associative `+` and `-` over multiplicative terms.
+(def- c-add-tail ((defs (map str str)) (t str) (lhs i64) (i0 i64) (d i64)) -> (tuple i64 i64)
+  (let ((i (c-ws t i0)))
+    (if (and (< i (len t)) (or (= (byte t i) 43) (= (byte t i) 45)))
+      (let* ((op (byte t i)) (r (c-mul defs t (+ i 1) d)))
+        (c-add-tail defs t (if (= op 43) (+ lhs (at r 0)) (- lhs (at r 0))) (at r 1) d))
+      (vec lhs i))))
+
+;; Additive precedence layer for C macro expressions.
+(def- c-add ((defs (map str str)) (t str) (i i64) (d i64)) -> (tuple i64 i64)
+  (let ((r (c-mul defs t i d))) (c-add-tail defs t (at r 0) (at r 1) d)))
+
+;; Left-associative `<<` and `>>` over additive terms with bounded shift counts.
+(def- c-shift-tail ((defs (map str str)) (t str) (lhs i64) (i0 i64) (d i64)) -> (tuple i64 i64)
+  (let ((i (c-ws t i0)))
+    (if (and (< (+ i 1) (len t))
+             (or (and (= (byte t i) 60) (= (byte t (+ i 1)) 60))
+                 (and (= (byte t i) 62) (= (byte t (+ i 1)) 62))))
+      (let* ((op (byte t i)) (r (c-add defs t (+ i 2) d)) (sh (at r 0)))
+        (if (or (< sh 0) (>= sh 63)) (error "shift count out of range in C macro expr")
+          (c-shift-tail defs t (if (= op 60) (fxshl lhs sh) (fxshr lhs sh)) (at r 1) d)))
+      (vec lhs i))))
+
+;; Shift precedence layer for C macro expressions.
+(def- c-shift ((defs (map str str)) (t str) (i i64) (d i64)) -> (tuple i64 i64)
+  (let ((r (c-add defs t i d))) (c-shift-tail defs t (at r 0) (at r 1) d)))
+
+;; Resolve and evaluate an object-like C macro to an exact integer, rejecting trailing junk.
+(def- c-eval-macro ((defs (map str str)) (name str) (d i64)) -> i64
+  (if (not (has defs name)) (error (cat "missing C macro definition: " name))
+    (let* ((expr (get defs name)) (r (c-shift defs expr 0 d)) (end (c-ws expr (at r 1))))
+      (if (= end (len expr)) (at r 0) (error (cat "trailing tokens in C macro " name ": " expr))))))
+
+;; Extract `[sizeof=N,` for an exact top-level record from Clang `-fdump-record-layouts`.
+(def- layout-sizeof ((ls (list str)) (type str) (in bool)) -> i64
+  (if (null ls) (error (cat "missing record layout for " type))
+    (let ((ln (s/trim (car ls))))
+      (cond ((and in (s/contains ln "[sizeof="))
+             (let* ((p (+ (string-find ln "[sizeof=" 0) 8)) (q (string-find ln "," p)))
+               (if (< q p) (error (cat "malformed sizeof line: " ln))
+                 (at (c-num ln p) 0))))
+            ((equal ln (cat "0 | " type)) (layout-sizeof (cdr ls) type t))
+            (t (layout-sizeof (cdr ls) type in))))))
+
+;; Extract `DW_AT_type` DIE offset of a typedef regardless of Clang/GCC attribute order.
+(def- dwarf-type-die ((ls (list str)) (type str) (st i64) (ty str)) -> str
+  (if (null ls) (error (cat "missing DWARF typedef for " type))
+    (let ((ln (car ls)))
+      (cond ((s/contains ln "DW_TAG_") (dwarf-type-die (cdr ls) type (if (s/contains ln "DW_TAG_typedef") 1 0) ""))
+            ((and (= st 1) (s/contains ln (cat "DW_AT_name\t(\"" type "\")")))
+             (if (not (equal ty "")) ty (dwarf-type-die (cdr ls) type 2 ty)))
+            ((and (> st 0) (s/contains ln "DW_AT_type\t(0x"))
+             (let* ((p (+ (string-find ln "DW_AT_type\t(0x" 0) 12)) (q (string-find ln " " p))
+                    (d (if (> q p) (sub ln p q) "")))
+               (if (and (= st 2) (not (equal d ""))) d (dwarf-type-die (cdr ls) type st d))))
+            (t (dwarf-type-die (cdr ls) type st ty))))))
+
+;; Read `DW_AT_byte_size` inside the exact DIE offset returned by `dwarf-type-die`.
+(def- dwarf-die-size ((ls (list str)) (die str) (in bool)) -> i64
+  (if (null ls) (error (cat "missing DWARF byte_size for DIE " die))
+    (let ((ln (car ls)))
+      (cond ((and in (s/contains ln "DW_AT_byte_size\t("))
+             (at (c-num ln (+ (string-find ln "DW_AT_byte_size\t(" 0) 17)) 0))
+            ((and in (s/contains ln "DW_TAG_")) (error (cat "DWARF DIE " die " has no byte_size")))
+            ((s/starts-with (s/trim ln) (cat die ":")) (dwarf-die-size (cdr ls) die t))
+            (t (dwarf-die-size (cdr ls) die in))))))
+
+;; Pin AmBcView and AM_BC_VERIFY_SCRATCH directly against the production C headers with zero temp C files.
+(def- check-loader-abi ((wd str) (cc str) (clang (? str))) -> i64 (!fs-ro !exec !io !dyn)
+  (let* ((defs (c-parse-defs (s/split-lines (run (list cc "-std=c11" "-Iext/touch/core" "-dM" "-E" (core "am_runtime.h")) 0)) (map)))
+         (scratch (c-eval-macro defs "AM_BC_VERIFY_SCRATCH" 0)))
+    (if (not (= scratch 262144))
+      (error (cat "AM_BC_VERIFY_SCRATCH drifted: expected 262144, got " (str scratch))))
+    (cond ((not (null clang))
+           (let ((sz (layout-sizeof (s/split-lines (run (list clang "-std=c11" "-Iext/touch/core" "-Xclang"
+                                                              "-fdump-record-layouts" "-fsyntax-only" (core "am_vm.c")) 0))
+                                    "AmBcView" nil)))
+             (if (not (= sz 112)) (error (cat "sizeof(AmBcView) drifted: expected 112, got " (str sz)))) 0))
+          (t (let ((dd (oa/find-tool "llvm-dwarfdump")) (obj (cat wd "/vm_abi.o")))
+               (if (null dd) (skip "AmBcView layout check: needs clang or llvm-dwarfdump")
+                 (progn
+                   (run (list cc "-std=c11" "-Iext/touch/core" "-g" "-c" "-o" obj (core "am_vm.c")) 0)
+                   (let* ((ls (s/split-lines (run (list dd "--debug-info" obj) 0)))
+                          (sz (dwarf-die-size ls (dwarf-type-die ls "AmBcView" 0 "") nil)))
+                     (if (not (= sz 112)) (error (cat "sizeof(AmBcView) drifted: expected 112, got " (str sz)))) 0))))))))
+
+;; Resealed live module fixtures at a protected edge and in exact-size ASan heap allocations.
+(def- loader ((wd str) (tgt str) (cc str) (clang (? str)) (san (pair sym str))) -> i64 (!fs !fs-ro !io !exec !dyn)
+  (let* ((ambc (cat wd "/counter.ambc")) (extra (cat wd "/core.o")) (codec (cat wd "/codec.o")) (bin (cat wd "/loader"))
+         (drv (build-host "loader" (cat wd "/loader.o") tgt "io,fs-ro,ffi"))
+         (objs (list drv extra codec (leaf (tier wd "-O2") tgt ".o"))))
+    (build "lib/touch/am_core_leaf_s.aln" extra tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
+    (build "ext/touch/core/am_codec_leaf_s.als" codec tgt (list "--alien-s" "--hidden" "--verify-ir" "-Os"))
+    (run (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" "examples/touch/counter.aln" ambc) 0)
+    ;; Pin AmBcView and AM_BC_VERIFY_SCRATCH against the production headers: the Alien driver allocates
+    ;; exact-size buffers, so growth would cause a write past the end under ASan rather than a silent clamp.
+    (let ((abi-skips (check-loader-abi wd cc clang)))
+      (expect (list (link-loader cc (core "am_vm.c") bin objs (list "-O2")) ambc "0") 0 "[PASS] am_vm loader bounds")
+      (print "[PASS] VM loader: resealed count, truncation and pool cases against guard pages")
+      (loader-mutants cc wd ambc objs)
+      (+ abi-skips
+         (if (eq (car san) 'ok)
+           (progn
+             (expect (list (link-loader (cdr san) (core "am_vm.c") (cat bin "-san") objs
+                                        (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan))) ambc "heap")
+                     0 "[PASS] am_vm loader bounds")
+             (print "[PASS] VM loader: ASan/UBSan on exact heap blocks") 0)
+           (skip (cat "loader ASan/UBSan: " (cdr san))))))))
+
+;; Host gates run with either compiler; the cross-header checks require Clang.
+(def- native ((wd str)) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let* ((arch (s/trim (run (list "uname" "-sm") 0)))
+         (tgt (cond ((equal arch "Linux x86_64") "x86-64-linux") ((equal arch "Linux aarch64") "aarch64-linux") (t "")))
+         (varch (if (equal tgt "aarch64-linux") "aarch64-none" "x86-64-none"))
+         (clang (oa/find-tool "clang")) (gcc (oa/find-tool "gcc")) (cc (or clang gcc)))
+    (if (or (null cc) (equal tgt "")) (skip "native parity: needs Linux and clang or gcc")
+      (let* ((hdr (leaf (tier wd "-O2") tgt ".h")) (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+             (drv (list (build-host "host" (cat wd "/host.o") tgt "ffi,io") (build-cases (cat wd "/cases") tgt nil))))
+        (+ (if (null gcc) (skip "GCC ABI: gcc not found") (abi gcc hdr (list nil)))
+           (if (null clang) (skip "Clang cross-ABI: clang not found")
+             (abi clang hdr (list nil (list "--target=wasm32" "-ffreestanding") (list "--target=aarch64-linux-gnu" "-ffreestanding"))))
+           (hosted (tier wd "-O2") tgt "-O2" cc drv san) (hosted (tier wd "-Os") tgt "-Os" cc drv san)
+           (leaf-mutants wd tgt cc drv) (loader wd tgt cc clang san) (check-vm wd varch))))))
+
+;; The object audits are mandatory; runtime legs account for missing tools independently.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (sh/with-temp-dir "am-vm-leaf-s"
+    (lambda ((tmp str)) -> i64
+      (let* ((wd (sh/abs-path tmp))
+             (n (+ (audit (tier wd "-O2") "-O2") (audit (tier wd "-Os") "-Os") (native wd) (arm wd) (wasm wd))))
+        (print (if (= n 0) "[PASS] test_vm_leaf_s" "[PASSED-WITH-SKIPS] test_vm_leaf_s")) 0))))
