@@ -100,7 +100,7 @@
     (checked! timer "120" (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_shaders_cli.aln"
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))
     (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                                "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln"
                                 "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                 "--out" (sh/path-join gen-dir "vulkan_spirv_leaves.o")
                                 "--alien" al "--verifier" vf))
@@ -311,7 +311,7 @@
                                                                "vulkan-symbols")))))
             (checked! timer "120"
               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                    "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                     "--target" "aarch64-none" "--format" "elf64"
                     "--out" a64-o "--alien" al "--verifier" vf))
             (checked! timer "120"
@@ -547,7 +547,7 @@
           (let* ((vk-mac (sh/path-join sub "vk_a64_mac.o"))
                  (rvk (checked! timer "60"
                         (list arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                              "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                              "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln"
                               "--quoted-def" "xa-vulkan-spirv-leaves-src"
                               "--target" "aarch64-none" "--format" "macho64"
                               "--platform" "macos" "--minos" "14.0" "--out" vk-mac)))

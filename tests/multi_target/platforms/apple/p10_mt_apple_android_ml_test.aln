@@ -258,7 +258,7 @@
          (neon-o (cat gen-dir "/rt_neon_leaves.o"))
          (lr (if (fx= (nth 0 gr) 0)
                (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                              "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                              "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                               "--out" spv-o "--alien" al "--verifier" vf))
                gr))
          (vkr (if (fx= (nth 0 lr) 0)

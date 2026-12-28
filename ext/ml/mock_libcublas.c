@@ -1,6 +1,6 @@
 /* Thin C-ABI / POSIX logging boundary shim for mock_libcublas.so; all pure GEMM / GemmEx /
  * StridedBatched / IEEE-754 F16-BF16-F32-F64 / validation logic lives in zero-UND
- * --lib --freestanding --hidden ext/ml/kernels/mock_libcublas_fs.aln. */
+ * --lib --freestanding --hidden mock_libcublas_fs.aln. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stddef.h>

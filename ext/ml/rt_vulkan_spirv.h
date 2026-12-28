@@ -4,7 +4,7 @@
 /* Zero-dependency SPIR-V 1.0 compute shader registry and structural verifier for rt_vulkan_ops.c.
  * All 15 compute shaders (add, swiglu, rmsnorm, softmax, rope, gemm, gemv, q8_0_gemv, embed,
  * q4_g32, sdpa, cast_f16, cast_f32, copy3d, q4_gemm) are emitted in Pure Alien
- * (ext/ml/kernels/emit_vulkan_spirv.aln; zero glslang/shaderc/offline .spv blobs). */
+ * (emit_vulkan_spirv.aln; zero glslang/shaderc/offline .spv blobs). */
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -70,7 +70,7 @@ static inline const RtSpvKernelInfo *rt_spv_kernel_info(int k) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Pure-Alien SPIR-V 1.0 kernel overlay (ext/ml/kernels/emit_vulkan_spirv.aln)*/
+/* Pure-Alien SPIR-V 1.0 kernel overlay (emit_vulkan_spirv.aln)              */
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -145,7 +145,7 @@ static inline void rt_spv_op_shape(uint32_t op, bool *has_type, bool *has_result
 }
 
 #ifdef RT_SPV_HAVE_GENERATED
-/* Freestanding Typed Alien-S SPIR-V 1.0 verifier leaves (ext/ml/kernels/vulkan_spirv_leaves.aln). */
+/* Freestanding Typed Alien-S SPIR-V 1.0 verifier leaves (vulkan_spirv_leaves.aln). */
 extern int64_t spv_as_verify_layout(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,
                                     const uint8_t *lut, int64_t lbytes);
 extern int64_t spv_as_verify_flow(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,

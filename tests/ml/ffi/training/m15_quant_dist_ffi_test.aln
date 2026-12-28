@@ -164,7 +164,7 @@
          (target (ch/host-target))
          (ok3a (run-step! "build mock_libnccl_fs.o"
                           (list alien-bin "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-                                "--lib-dir" "lib" "--out-obj" mock-nc-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln")
+                                "--lib-dir" "lib" "--out-obj" mock-nc-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln")
                           nil nil))
          (ok3 (and ok3a
                    (run-step! "build mock_libnccl.so"

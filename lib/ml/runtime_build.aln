@@ -460,7 +460,7 @@
                           (t
                            (let* ((lo (if (null spv-o) (cons 'ok nil)
                                         (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
-                                          (list "--src" (sh/path-join repo-root "ext/ml/kernels/vulkan_spirv_leaves.aln")
+                                          (list "--src" (sh/path-join repo-root "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln")
                                                 "--quoted-def" "xa-vulkan-spirv-leaves-src" "--out" (str spv-o))
                                           "vulkan_spirv_leaves.o")))
                                   ;; Only a generated-MSL overlay on Darwin links the C1 leaves of ext/ml/rt_metal_ops.m.

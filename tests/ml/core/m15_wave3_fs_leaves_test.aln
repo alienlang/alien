@@ -881,6 +881,56 @@
 (def- relay-probe-skips! ((out str)) -> i64 !io
   (relay-probe-skips-loop! (s/split-lines out)))
 
+;; Writes src to every path of files under dir.
+(def- write-copies! ((dir str) (files (list str)) (src str)) -> i64 !fs
+  (if (null files) 0
+    (progn (write-file (sh/path-join dir (car files)) src) (write-copies! dir (cdr files) src))))
+
+;; Runs build_rt_lib_leaves.aln for one leaf on a scratch repo dir whose kernel directory holds files (all with body src).
+(def- build-scratch-leaf! ((ar str) (al str) (dir str) (src str) (leaf str) (files (list str)))
+    -> (tuple i64 str str) (!io !fs !fs-ro !exec)
+  (let* ((kdir (sh/path-join dir "ext/ml/kernels"))
+         (_l (sh/mkdir-p (sh/path-join dir "lib")))
+         (_m (sh/mkdir-p (sh/path-join kdir "a_mods")))
+         (_t (write-file (sh/path-join kdir "TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+         (_w (write-copies! kdir files src)))
+    (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" dir "--alien" al
+                       "--out-dir" (sh/path-join dir "out") "--leaf" leaf) "")))
+
+;; Checks that the leaf builder refuses each `(leaf direct-file topic-file)` case and names both paths.
+(def- leaf-pairs-refused! ((ar str) (al str) (tmp str) (src str) (cases (list (list str))) (i i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (dir (sh/path-join tmp (cat "leaf_pair_" (str i))))
+           (r (build-scratch-leaf! ar al dir src (car c) (cdr c)))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (not (fx= (at r 0) 0))
+               (s/contains out "two files hold the same module")
+               (s/contains out (cat "/ext/ml/kernels/" (nth 1 c)))
+               (s/contains out (cat "/ext/ml/kernels/" (nth 2 c))))
+        (leaf-pairs-refused! ar al tmp src (cdr cases) (fx+ i 1))
+        (progn
+          (print-err (cat "[FAIL] leaf builder accepted " (nth 1 c) " beside " (nth 2 c) " (rc=" (str (at r 0)) "): " out))
+          nil)))))
+
+;; A leaf in a topic folder builds alone, but not beside a direct file with its name, for the leaf and for its import.
+(def- run-leaf-pair-checks! ((ar str) (al str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "ext/ml/kernels/emit_vision_mods/mock_libcublas_fs.aln"))
+         (r (build-scratch-leaf! ar al (sh/path-join tmp "leaf_alone") src "mock_libcublas_fs" (list "a_mods/mock_libcublas_fs.aln"))))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (print-err (cat "[FAIL] leaf builder refused a leaf that is only in a topic folder: " (at r 2))) nil)
+      ((leaf-pairs-refused! ar al tmp src
+                            (list (list "mock_libcublas_fs" "mock_libcublas_fs.aln" "a_mods/mock_libcublas_fs.aln")
+                                  (list "mock_libcublas_fs" "mock_libcublas_fs.als" "a_mods/mock_libcublas_fs.als")
+                                  (list "mock_libcublas_fs" "mock_libcublas_fs.aln" "a_mods/mock_libcublas_fs.als")
+                                  (list "mock_libcublas_fs" "mock_libcublas_fs.als" "a_mods/mock_libcublas_fs.aln")
+                                  (list "mock_libcuda_fs" "mock_libcuda_drv_fs.aln" "a_mods/mock_libcuda_drv_fs.aln"))
+                            0)
+       (print "[PASS] build_rt_lib_leaves.aln refuses a direct leaf file beside a topic file") t)
+      (t nil))))
+
 ;; Builds mock_libcublas.so + mock_libcublas_fs.o, checks build_rt_lib_leaves.aln CLI fail-closed
 ;; flags, and runs the mock cuBLAS parity/edge-case probe natively and under Valgrind Memcheck.
 (def- run-mock-cublas-fs-probe! ((ar str) (al str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
@@ -1280,7 +1330,7 @@
                  (drv-o (sh/path-join tmp "drv.o"))
                  (drv-exe (sh/path-join tmp "drv"))
                  (r1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                        "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                                        "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln"
                                         "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                         "--out" vk-o "--alien" al "--verifier" vf) ""))
                  (r1b (if (fx= (at r1 0) 0)
@@ -1313,6 +1363,7 @@
               (if (and (run-vk-nospv-probe! (str cc) tmp vkops-o)
                        (run-vk-chk-probe! (str cc) tmp vk-o vkops-o)
                        (run-m13-skip-tally-probe! ar)
+                       (run-leaf-pair-checks! ar al tmp)
                        (run-mock-cublas-fs-probe! ar al (str cc) tmp)
                        (run-mock-cuda-fs-probe! ar al (str cc) tmp))
                 (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)

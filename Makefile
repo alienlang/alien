@@ -1047,7 +1047,7 @@ ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 # Full import closure of emit_shaders_cli.aln, which writes both shader headers.
 ML_SHADER_CLI_ALN_SRCS := lib/sh.aln lib/str.aln $(addprefix $(ML_RT_DIR)/kernels/,emit_shaders_cli.aln emit_llm_mods/emit_ml_ptx_path.aln \
-	emit_vulkan_spirv_core.aln emit_vulkan_spirv.aln emit_llm_mods/emit_metal_msl.aln)
+	emit_vision_mods/emit_vulkan_spirv_core.aln emit_vision_mods/emit_vulkan_spirv.aln emit_llm_mods/emit_metal_msl.aln)
 ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
 ML_SPV_LEAVES_O := $(ML_RT_BUILD)/vulkan_spirv_leaves.o
 ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o
@@ -1630,13 +1630,13 @@ $(ML_RT_PACK_MODE):
 	fi
 
 # Freestanding Typed Alien-S SPIR-V 1.0 structural & semantic verifier leaves for ext/ml/rt_vulkan_spirv.h.
-$(ML_SPV_LEAVES_O): $(ML_RT_DIR)/kernels/vulkan_spirv_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_SPV_LEAVES_O): $(ML_RT_DIR)/kernels/emit_vision_mods/vulkan_spirv_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $(ML_RT_DIR)/kernels/vulkan_spirv_leaves.aln --quoted-def xa-vulkan-spirv-leaves-src \
+		--src $(ML_RT_DIR)/kernels/emit_vision_mods/vulkan_spirv_leaves.aln --quoted-def xa-vulkan-spirv-leaves-src \
 		--out $@ --alien build/alien --verifier build/alien-ir-verify
 
 # Freestanding Typed Alien-S CRC-32 + LZMA-Alone leaves for ext/ml/rt_ptx_codec.h.

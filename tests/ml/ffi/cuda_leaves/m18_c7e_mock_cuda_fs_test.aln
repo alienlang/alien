@@ -2,9 +2,9 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_c7e_mock_cuda_fs_test.aln
 ;;; Wave C7E Pure-Alien C-ABI differential + trapping-UBSan + GCC/Clang NCCL regression suite
 ;;; for freestanding zero-UND Typed Alien-S mock driver leaves:
-;;;   - ext/ml/kernels/mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln) <-> ext/ml/mock_libcuda.c
-;;;   - ext/ml/kernels/mock_libcublas_fs.aln <-> ext/ml/mock_libcublas.c
-;;;   - ext/ml/kernels/mock_libnccl_fs.aln <-> ext/ml/mock_libnccl.c
+;;;   - ext/ml/kernels/emit_vision_mods/mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln) <-> ext/ml/mock_libcuda.c
+;;;   - ext/ml/kernels/emit_vision_mods/mock_libcublas_fs.aln <-> ext/ml/mock_libcublas.c
+;;;   - ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln <-> ext/ml/mock_libnccl.c
 ;;; Audits (all Pure-Alien binary parsers, zero external nm/readelf dependency, fail-closed):
 ;;;   1. Cross-target 0-UND + 100% STV_HIDDEN/N_PEXT audit across x86-64 ELF64,
 ;;;      AArch64 ELF64, and AArch64 Mach-O 64.
@@ -695,7 +695,7 @@
 ;; Cross-compiles one freestanding leaf across x86-64 ELF64, AArch64 ELF64, and AArch64 Mach-O 64.
 ;; Returns the host-matching .o via explicit 3-way target dispatch.
 (def- audit-leaf-xtargets! ((alien str) (tmp str) (leaf str)) -> str (!io !fs !fs-ro !exec)
-  (let* ((src (cat "ext/ml/kernels/" leaf ".aln"))
+  (let* ((src (cat "ext/ml/kernels/emit_vision_mods/" leaf ".aln"))
          (x64-o (sh/path-join tmp (cat leaf "_x64.o")))
          (a64-o (sh/path-join tmp (cat leaf "_a64.o")))
          (mac-o (sh/path-join tmp (cat leaf "_mac.o")))

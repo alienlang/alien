@@ -3,7 +3,7 @@
  * fault-injection counters, device/context/function attribute & SMEM validation,
  * capture/graph state-machine validation, event elapsed time, and TMA tensor-map
  * validation live in zero-UND --lib --freestanding --hidden
- * ext/ml/kernels/mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln).
+ * mock_libcuda_fs.aln (+ mock_libcuda_drv_fs.aln).
  * Bulk memcpy/memmove/memset stay in C for native SIMD throughput and ASan overrun checks. */
 #define _GNU_SOURCE
 #include <fcntl.h>
