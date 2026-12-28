@@ -1763,7 +1763,7 @@
                ((null ea) nil)
                ((eq (xa-air-v-op-tag b) 'imm-i)
                 (let ((m (xa-air-v-op-arg1 b)))
-                  (if (and (numberp m) (= (fxmod m (car ea)) 0) (xa-air-lin-ok-p (fx/ m (car ea)))) (cons (car ea) (cons (fx/ m (car ea)) nil)) nil)))
+                  (if (and (xa-air-s3-fixnum-p m) (= (fxmod m (car ea)) 0) (xa-air-lin-ok-p (fx/ m (car ea)))) (cons (car ea) (cons (fx/ m (car ea)) nil)) nil)))
                (t (xa-air-wproof-l-ieval fi b (fx- fuel 1)))))
          (s (if (equal o "l.sub.ovf") -1 1))
          (sum (if (or (null eb) (not (= (car ea) (car eb)))) nil (xa-air-wproof-nf-add (cdr ea) (cdr eb) s))))

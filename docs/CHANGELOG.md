@@ -70,9 +70,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `1.0200x`, observed `1410 MHz` on all 4 fused shards; cross-capture 31-cell geomeans H100 `1.143x->1.146x`,
   A100 `1.203x->1.215x`).
 - The compiler no longer crashes with `Expected integer` when a BigInt shift count or raw f32 constant reaches
-  the x86-64 scaled-offset fold, the `-O2` equality bitmask fold, the Wasm32 leaf multiply fold, or the AArch64
-  f32 quieting scan. Each scan now checks the fixnum range first and declines its optimization, or leaves the
-  constant unknown, so ordinary immediates keep the code they had before.
+  the x86-64 scaled-offset fold, the `-O2` equality bitmask fold, the Wasm32 leaf multiply fold, the AArch64
+  f32 quieting scan, or the `-O2` i32 loop vectorizer, where a 32-bit vector loop shifting by 2^62 + 4 crashed
+  every target. Each scan now checks the fixnum range first and declines its optimization or leaves the constant
+  unknown, a direct f32 bitcast keeps its exact low 32 bits, and the verifier reports a BigInt external-call
+  arg count instead of crashing on it. Ordinary immediates keep the code they had before, and the regression
+  suite now compiles AArch64 with `--verify-ir` even when qemu is absent.
 
 - **Apple `ld-prime` works with `--opt-notes` again ([#57](https://github.com/alienlang/alien/issues/57)):**
   The probe validates the linker's `-Xlinker -v` banner and exit-1 no-objects message, because `ld-prime`

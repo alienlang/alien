@@ -2377,8 +2377,8 @@
   (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
     (if (and (equal (str (xa-air-inst-op ins)) "l.alloc")
              (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
-             (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 0 as)) 16)
-             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 1 as)) 4312))
+             (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 0 as))) (fx= (xa-air-v-op-arg1 (nth 0 as)) 16)
+             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as))) (fx= (xa-air-v-op-arg1 (nth 1 as)) 4312))
       (xa-air-v-dst-name (car ds))
       nil)))
 
@@ -2389,7 +2389,8 @@
              (pairp (nth 0 as)) (or (eq (car (nth 0 as)) 'type) (eq (car (nth 0 as)) 'imm-type))
              (equal (str (nth 1 (nth 0 as))) "f64")
              (eq (xa-air-v-op-tag (nth 1 as)) 'var) (equal (xa-air-v-op-arg1 (nth 1 as)) p)
-             (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 2 as)) 8))
+             (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 2 as)))
+             (fx= (xa-air-v-op-arg1 (nth 2 as)) 8))
       (nth 3 as)
       nil)))
 
@@ -2399,7 +2400,8 @@
     (if (and (equal (str (xa-air-inst-op ins)) "l.tag")
              (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
              (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (xa-air-v-op-arg1 (nth 0 as)) p)
-             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (fx= (xa-air-v-op-arg1 (nth 1 as)) 5))
+             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
+             (fx= (xa-air-v-op-arg1 (nth 1 as)) 5))
       (xa-air-v-dst-name (car ds))
       nil)))
 

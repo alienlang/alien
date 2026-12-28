@@ -2466,7 +2466,8 @@
     (cond
       ((and (equal dty "f32") (or (eq (xa-air-v-op-tag src-op) 'imm-f) (eq (xa-air-v-op-tag src-op) 'imm-i)))
        (let* ((dx (xa-be-a64-op-fpr-id d0-xloc)) (tx (if (fx>= dx 0) dx 30)) (a1 (xa-air-v-op-arg1 src-op))
-              (b32 (if (eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits a1)) (fxand a1 4294967295))))
+              (b32 (cond ((eq (xa-air-v-op-tag src-op) 'imm-f) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits a1)))
+                         ((xa-air-s3-fixnum-p a1) (fxand a1 4294967295)) ((and (numberp a1) (not (f64p a1))) (mod a1 4294967296)) (t 0))))
          (->> st (xa-be-a64-emit-f32-bits-fpr b32 tx 16) (xa-be-a64-store-fpr d0-xloc tx fr))))
       ((and (equal dty "f32") (not (equal sty "f32")))
        (let* ((dx (xa-be-a64-op-fpr-id d0-xloc))
