@@ -71,21 +71,26 @@
       ((fx= op (sl/ADM-CMD-CLOSE)) (if (not h-ok) (cons tbl (sl/ADM-ABI-ERR-RANGE)) (sl/ffi-table-close tbl h)))
       (t (cons tbl (sl/ADM-ABI-ERR-RANGE)))))
 
-  ;; Tail-recursive command dispatch loop keeping tbl live on the DB thread across every command and GC cycle.
+  ;; Decode directly into the dispatcher, keeping shutdown and malformed opcodes distinct.
+  (defmacro with-command (ctx scratch read-raw op h h-ok n n-ok body)
+    `(if (fx= (host-wait-cmd ,ctx ,scratch) 0)
+       (progn (host-post-reply ,ctx 0) 0)
+       (let ((raw# ,read-raw))
+         (bind (op# op-ok#) (sl/ffi-read-i61 raw# 0)
+           (bind (,h ,h-ok) (sl/ffi-read-i61 raw# 8)
+             (bind (,n ,n-ok) (sl/ffi-read-i61 raw# 16)
+               (if (and op-ok# (fx= op# (sl/ADM-CMD-SHUTDOWN)))
+                 (progn (host-post-reply ,ctx 0) 0)
+                 (let ((,op (if op-ok# op# -1)))
+                   ,body))))))))
+
+  ;; Tail-recursive command dispatch loop keeping tbl live on the DB thread.
   (def- (serve-loop s) ((ctx int) (scratch int) (tbl (sl/FfiSlotTable s)) (init-fn (fn () s))
                         (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
-    (if (fx= (host-wait-cmd ctx scratch) 0)
-      (progn (host-post-reply ctx 0) 0)
-      (let ((cmd-raw (ffi-read-str scratch 24)))
-        (bind (op op-ok) (sl/ffi-read-i61 cmd-raw 0)
-          (bind (h h-ok) (sl/ffi-read-i61 cmd-raw 8)
-            (bind (n n-ok) (sl/ffi-read-i61 cmd-raw 16)
-              (if (and op-ok (fx= op (sl/ADM-CMD-SHUTDOWN)))
-                (progn (host-post-reply ctx 0) 0)
-                (let ((pr0 (if op-ok (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)
-                             (cons tbl (sl/ADM-ABI-ERR-RANGE)))))
-                  (host-post-reply ctx (cdr pr0))
-                  (serve-loop ctx scratch (car pr0) init-fn step-fn)))))))))
+    (with-command ctx scratch (ffi-read-str scratch 24) op h h-ok n n-ok
+      (let ((reply (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)))
+          (host-post-reply ctx (cdr reply))
+          (serve-loop ctx scratch (car reply) init-fn step-fn))))
 
   ;; Entrypoint called once by the native DB thread; blocks until ADM-CMD-SHUTDOWN and returns 0 cleanly.
   (def (native-adm-serve-loop s) ((ctx int) (init-fn (fn () s))
@@ -194,26 +199,18 @@
                             (rebuild-fn (fn (s i64) (pair s (pair str bool))))
                             (drop-fn (fn (s i64) (pair s (pair str bool))))
                             (export-fn (fn (s i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
-    (if (fx= (host-wait-cmd ctx scratch) 0)
-      (progn (host-post-reply ctx 0) 0)
-      (let ((cmd-raw (ffi-read-str scratch 24)))
-        (bind (op op-ok) (sl/ffi-read-i61 cmd-raw 0)
-          (bind (h h-ok) (sl/ffi-read-i61 cmd-raw 8)
-            (bind (n n-ok) (sl/ffi-read-i61 cmd-raw 16)
-              (if (and op-ok (fx= op (sl/ADM-CMD-SHUTDOWN)))
-                (progn (host-post-reply ctx 0) 0)
-                (let ((pr0 (cond
-                             ((not op-ok) (cons tbl (sl/ADM-ABI-ERR-RANGE)))
-                             ((fx= op 22) (run-vec-bind tbl h h-ok n n-ok bind-fn))
-                             ((fx= op 23)
-                              (run-vec-reopen-heap tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok owner-fn reopen-fn))
-                             ((fx= op 24) (run-vec-op tbl h h-ok n n-ok rebuild-fn))
-                             ((fx= op 25) (run-vec-op tbl h h-ok n n-ok drop-fn))
-                             ((fx= op 26) (run-vec-export tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok export-fn))
-                             (t (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)))))
-                  (host-post-reply ctx (cdr pr0))
-                  (serve-loop-vec ctx scratch (car pr0) init-fn step-fn
-                                  bind-fn owner-fn reopen-fn rebuild-fn drop-fn export-fn)))))))))
+    (with-command ctx scratch (ffi-read-str scratch 24) op h h-ok n n-ok
+      (let ((reply (cond
+                       ((fx= op 22) (run-vec-bind tbl h h-ok n n-ok bind-fn))
+                       ((fx= op 23)
+                        (run-vec-reopen-heap tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok owner-fn reopen-fn))
+                       ((fx= op 24) (run-vec-op tbl h h-ok n n-ok rebuild-fn))
+                       ((fx= op 25) (run-vec-op tbl h h-ok n n-ok drop-fn))
+                       ((fx= op 26) (run-vec-export tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok export-fn))
+                       (t (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)))))
+          (host-post-reply ctx (cdr reply))
+          (serve-loop-vec ctx scratch (car reply) init-fn step-fn bind-fn owner-fn reopen-fn rebuild-fn
+                          drop-fn export-fn))))
 
   ;; Full-profile serve-loop entrypoint supporting standard ops plus native vector heap fallback opcodes 22..26.
   (def (native-adm-serve-loop-vec s) ((ctx int) (init-fn (fn () s))
