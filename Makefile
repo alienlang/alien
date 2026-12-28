@@ -1736,27 +1736,29 @@ $(ML_W2G_FFI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_ffi_leaves.aln $(ML_FS_PRELU
 		--quoted-def xa-w2gf-layout-src,xa-w2gf-codec-src,xa-w2gf-common-src,xa-w2gf-shampoo-a-src,xa-w2gf-shampoo-b-src,xa-w2gf-wgmma-a-src,xa-w2gf-wgmma-b-src,xa-w2gf-swish-a-src,xa-w2gf-swish-b-src \
 		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_W2G_MOE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_moe_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_MOE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w2g_moe_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$$(dirname "$<")" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
 	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $(ML_RT_DIR)/kernels/rt_w2g_moe_leaves.aln \
+		--src "$<" \
 		--quoted-def xa-w2gm-layout-src,xa-w2gm-core-a-src,xa-w2gm-core-b-src,xa-w2gm-batch-src,xa-w2gm-ep-src \
-		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
+		--visibility hidden --out "$@" --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_W2G_PT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w2g_pretrain_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
+$(ML_W2G_PT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w2g_pretrain_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$$(dirname "$<")" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
 	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $(ML_RT_DIR)/kernels/rt_w2g_pretrain_leaves.aln \
+		--src "$<" \
 		--quoted-def xa-w2gp-layout-src,xa-w2gp-core-src,xa-w2gp-gemm-src,xa-w2gp-norm-src,xa-w2gp-misc-src,xa-w2gp-rope-src,xa-w2gp-emb-src \
-		--visibility hidden --out $@ --alien build/alien --verifier build/alien-ir-verify
+		--visibility hidden --out "$@" --alien build/alien --verifier build/alien-ir-verify
 
 $(ML_W2G_AWQ_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln $(ML_FS_PRELUDE) $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
@@ -1861,9 +1863,9 @@ define ML_BUILD_FS_LEAF_CMD
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache $(2) \
+		--src "$<" --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
-		--out $@ --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
+		--out "$@" --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
 	touch -c -h -- "$@"
 endef
 
@@ -1882,11 +1884,11 @@ $(ML_CE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_ckpt_e2e_leaves.aln $(ML
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 7-DLPack-FeatPrep leaves (DLPack, FeatPrep, Interact).
-$(ML_W7_DL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_dlpack_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_DL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_dlpack_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_FP_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_featprep_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W7_IN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_interact_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_IN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_interact_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S W2E leaves (Video DiT, Jagged Attention, DeltaNet).
@@ -1962,26 +1964,26 @@ $(ML_W4B_ANN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_ann_leaves.aln $(ML
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4b-ann-leaves-src)
 $(ML_W4B_WH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_whisper_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4b-whisper-leaves-src)
-$(ML_W4B_W8A8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a8_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4B_W8A8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8a8_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4b-w8a8-leaves-src)
 $(ML_W4B_L3_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_llama3_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4b-llama3-leaves-src)
 $(ML_W4B_HSTU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_hstu_prefix_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4b-hstu-prefix-leaves-src)
-$(ML_W4C_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_mla_serve_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4C_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4c_mla_serve_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-mla-serve-leaves-src)
 $(ML_W4C_OMNI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w4c_omni_mamba2_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-omni-mamba2-leaves-src xa-w4c-om-frame-src)
 $(ML_W4C_MIG_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w4c_mig_recsysv2_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-mig-recsysv2-leaves-src)
-$(ML_W4C_Q3_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4c_qwen3_dcn_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4C_Q3_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4c-qwen3-dcn-leaves-src)
 
 # Freestanding Typed Alien-S Wave 3 (W3A/W3B/W3C/W3D) hidden-visibility leaf modules.
 ML_W3_LEAF_DEPS = $(ML_FS_LEAF_DEPS)
 define ML_BUILD_W3_LEAF_CMD
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
-	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$(<D)" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$$(dirname "$<")" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
 	if [ -L "$(ML_FS_PRELUDE)" ] || [ ! -f "$(ML_FS_PRELUDE)" ]; then echo "ERROR: symlinked or missing prelude refused" >&2; exit 1; fi; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
@@ -1989,8 +1991,8 @@ define ML_BUILD_W3_LEAF_CMD
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
 		--prelude $(ML_FS_PRELUDE) \
-		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) \
-		--out $@ --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
+		--src "$<" --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) \
+		--out "$@" --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
 	touch -c -h -- "$@"
 endef
 
@@ -2057,28 +2059,28 @@ $(ML_W6_PLAN_VALID_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_leaves_valid.aln $(ML
 $(ML_W6_PLAN_EXEC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_leaves_exec.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w6e-layout-src xa-w6e-exec-src xa-w6e-ops-src xa-w6e-plan-src)
 # Freestanding Typed Alien-S Wave 8A leaves (rt_cublas.h, rt_cublaslt.h, rt_cublaslt_fp8.h, rt_cublaslt_fp4.h).
-$(ML_W8A_CUBLAS_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_a.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8A_CUBLAS_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8a_cublas_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-a-layout-src xa-w8a-a-cb-src xa-w8a-a-lease-util-src xa-w8a-a-lease-reap-src xa-w8a-a-lease-claim-src xa-w8a-a-lease-misc-src)
-$(ML_W8A_CUBLAS_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_b.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8A_CUBLAS_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8a_cublas_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-b-layout-src xa-w8a-b-heur-a-src xa-w8a-b-heur-b-src xa-w8a-b-heur-c-src xa-w8a-b-fam-src xa-w8a-b-verb-src)
-$(ML_W8A_CUBLAS_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_c.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8A_CUBLAS_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8a_cublas_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-c-layout-src xa-w8a-c-fp8-util-src xa-w8a-c-fp8-pool-src xa-w8a-c-fp8-ws-src xa-w8a-c-fp8-desc-a-src xa-w8a-c-fp8-desc-b-src xa-w8a-c-fp4-a-src xa-w8a-c-fp4-b-src)
 # Multi-tensor Muon plan leaves (validation, blob/table sizing, launch list, CPU step; --allow-fp-simd).
 $(ML_W6_PLAN_MULTI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_multi_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-pml-muon-src xa-pml-port-src,--allow-fp-simd)
 
 # Freestanding Typed Alien-S Wave 7-CPU-Fused leaves (ext/ml/rt_cpu_fused_{ops,verbs}.h, 53 hidden globals, --strict-unpriv, 0 UND).
-$(ML_W7_CF_CORE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_core_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_CF_CORE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_cpufused_core_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W7_CF_WPACK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_wpack_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_CF_WPACK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_cpufused_wpack_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W7_CF_LLAMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_llama_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_CF_LLAMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W7_CF_VERBS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_verbs_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_CF_VERBS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 7-PostPTX-CUDA leaves (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops, 66 hidden globals, --strict-unpriv, 0 UND).
-$(ML_W7_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_OPTIM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_optim_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
@@ -2098,9 +2100,9 @@ $(ML_W7_RT_RPC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_daemon_leaves_rpc.aln $(ML_FS_
 # Freestanding Typed Alien-S Wave 7-TBE-ANN leaves (rt_tbe_ops.h, rt_ann_ops.h; hidden globals, --strict-unpriv, 0 UND).
 $(ML_TBE_CPU_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_tbe_cpu_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto,--allow-fp-simd)
-$(ML_W7_TBE_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_tbe_leaves_a.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_TBE_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W7_TBE_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_tbe_leaves_b.aln $(ML_FS_LEAF_DEPS)
+$(ML_W7_TBE_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_ANN_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
@@ -2114,19 +2116,19 @@ $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_cuda_r
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 8B leaves (rt_cuda_kernels.h / rt_cuda_streams.h / rt_cuda_graph.h, 38 hidden globals, --strict-unpriv, 0 UND).
-$(ML_W8B_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_a.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8B_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8b_cuda_core_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-ck-layout-src xa-w8b-ck-prim-src xa-w8b-ck-hwcaps-src xa-w8b-ck-path-a-src xa-w8b-ck-path-b-src xa-w8b-ck-dir-a-src xa-w8b-ck-dir-b-src xa-w8b-ck-life-src xa-w8b-ck-life-b-src xa-w8b-ck-pool-a-src xa-w8b-ck-pool-b-src xa-w8b-ck-cache-src xa-w8b-ck-kslot-a-src xa-w8b-ck-kslot-b-src xa-w8b-ck-launch-a-src xa-w8b-ck-launch-b-src)
-$(ML_W8B_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_b.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8B_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8b_cuda_core_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-stm-layout-src xa-w8b-stm-prim-src xa-w8b-stm-pool-src xa-w8b-stm-shut-src xa-w8b-stm-coll-src xa-w8b-stm-disp-src)
-$(ML_W8B_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_c.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8B_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8b_cuda_core_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-cg-layout-src xa-w8b-cg-table-src xa-w8b-cg-life-src)
 
 # Freestanding Typed Alien-S Wave 8C distributed-suite leaves (44 hidden globals, --strict-unpriv, 0 UND, 0 relocs).
-$(ML_W8C_DIST_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_a.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8C_DIST_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8c_dist_leaves_a.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 $(ML_W8C_DIST_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w8c_dist_leaves_b.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
-$(ML_W8C_DIST_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_c.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8C_DIST_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8c_dist_leaves_c.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 # Freestanding Typed Alien-S Wave 9D leaves (rt_dist_fast.h + rt_nccl_opt.h + rt_cuda_grammar.h + rt_cuda_llama3_pp.h).
 $(ML_DIST_LLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_core_mods/rt_dist_llm_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -2159,19 +2161,19 @@ $(ML_W10B_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_w10b_path_cluster_le
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 8F leaves (Shampoo/SwishLN/Skinny-GEMM/Pretrain/AWQ-GPTQ, 42 hidden globals).
-$(ML_W8F_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_a.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8F_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W8F_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8F_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W8F_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8F_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 8E leaves (safetensors, bulk_io, async_ckpt, xform_ops, moe; 37 hidden globals, --strict-unpriv, 0 UND).
-$(ML_W8E_IO_CKPT_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8e_io_ckpt_leaves_a.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8E_IO_CKPT_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8e_io_ckpt_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8ea-layout-src xa-w8ea-util-src xa-w8ea-st1-src xa-w8ea-st1b-src xa-w8ea-st2-src xa-w8ea-st3-src xa-w8ea-st4-src xa-w8ea-st5-src xa-w8ea-ck1-src xa-w8ea-ck2-src xa-w8ea-ck2b-src xa-w8ea-ck3-src)
-$(ML_W8E_IO_CKPT_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8e_io_ckpt_leaves_b.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8E_IO_CKPT_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8e_io_ckpt_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8eb-layout-src xa-w8eb-pool1-src xa-w8eb-pool2-src xa-w8eb-sched1-src xa-w8eb-sched2-src)
-$(ML_W8E_IO_CKPT_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8e_io_ckpt_leaves_c.aln $(ML_FS_LEAF_DEPS)
+$(ML_W8E_IO_CKPT_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8e_io_ckpt_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8ec-layout1-src xa-w8ec-layout2-src xa-w8ec-xf1-src xa-w8ec-xf2-src xa-w8ec-xf3-src xa-w8ec-xf3b-src xa-w8ec-xf4-src xa-w8ec-xf5-src xa-w8ec-xf6-src xa-w8ec-moe1-src xa-w8ec-moe2-src xa-w8ec-moe3-src)
 
 # Freestanding Typed Alien-S Wave C7A leaves (alien_ml_rt_lib.c FFI helpers, 16 hidden globals).
@@ -2189,16 +2191,16 @@ $(ML_W10_PAGED_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_w10_paged_mla
 # Freestanding Typed Alien-S Wave 8D leaves (NCCL P2P, Llama-3 TP4, EP8 Train, 8-GPU Scale; 48 hidden globals, 0 UND).
 $(ML_W8D_NCCL_TP_EP_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w8d_nccl_tp_ep_leaves_a.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
-$(ML_W8D_NCCL_TP_EP_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8D_NCCL_TP_EP_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8d_nccl_tp_ep_leaves_b.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
-$(ML_W8D_NCCL_TP_EP_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8D_NCCL_TP_EP_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w8d_nccl_tp_ep_leaves_c.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 # Freestanding Typed Alien-S Wave 11-Hopper-CUDA-Dist-Graph leaves (Optim/ETBE, Dist Graph/One-Shot, FP8/KV-Xfer/CUDA Graph).
-$(ML_W11_OPTIM_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_optim_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W11_OPTIM_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w11_optim_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W11_DIST_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_w11_dist_graph_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
-$(ML_W11_FP8_KV_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_fp8_kv_graph_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W11_FP8_KV_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w11_fp8_kv_graph_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding zero-UND Typed Alien-S W1C CPU plans, validators and ordering for ext/ml/rt_ops.h. The object
@@ -2394,13 +2396,13 @@ $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(if $(filter $(ML_RT_BUILD)/rt_recsys_e2
 endif
 
 # Freestanding Typed Alien-S Wave 4D + Wave 4E leaves (VLM/ViT/RL, Quant/FP8, FA4/SHM/RQ, Metal/FFI, CUDA ops).
-$(ML_W4D_VLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_vlm_vit_rl_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4D_VLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4d_vlm_vit_rl_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-vlm-vit-rl-leaves-src,--allow-fp-simd)
-$(ML_W4D_QFP8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_quant_fp8_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4D_QFP8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4d_quant_fp8_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-quant-fp8-leaves-src,--allow-fp-simd)
-$(ML_W4D_FA4_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_fa4_shm_rq_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4D_FA4_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4d_fa4_shm_rq_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-fa4-shm-rq-leaves-src)
-$(ML_W4E_MTL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4e_metal_ffi_leaves.aln $(ML_FS_LEAF_DEPS)
+$(ML_W4E_MTL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4e-metal-ffi-leaves-src)
 $(ML_W4E_CUDA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w4e-cuda-ops-leaves-src)

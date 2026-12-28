@@ -1,10 +1,10 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_cpu_fused_fs_test.aln
 ;;; Comprehensive 4-gate certification suite for Wave 7-CPU-Fused freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_w7_cpufused_core_leaves.aln  (15 exports)
-;;;   - ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln (11 exports)
-;;;   - ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln (17 exports)
-;;;   - ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln (9 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_core_leaves.aln  (15 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_wpack_leaves.aln (11 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln (17 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln (9 exports)
 ;;;   Total: 52 exported global leaves (0 dead exports, 100% live C callers).
 ;;;
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -> #error on both target headers.
@@ -1078,14 +1078,14 @@
                         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                         (_cc (chk! "C11 compiler required" (stringp cc)))
                         (_g1 (gate1-fail-closed! tmp (str cc)))
-                        (x1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_x64" "x86-64-none" "elf64" 15))
-                        (x2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_x64" "x86-64-none" "elf64" 11))
-                        (x3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_x64" "x86-64-none" "elf64" 17))
-                        (x4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_x64" "x86-64-none" "elf64" 9))
-                        (a1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_a64" "aarch64-none" "macho64" 15))
-                        (a2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_a64" "aarch64-none" "macho64" 11))
-                        (a3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_a64" "aarch64-none" "macho64" 17))
-                        (a4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_a64" "aarch64-none" "macho64" 9))
+                        (x1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_core_leaves.aln" "core_x64" "x86-64-none" "elf64" 15))
+                        (x2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_wpack_leaves.aln" "wpack_x64" "x86-64-none" "elf64" 11))
+                        (x3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln" "llama_x64" "x86-64-none" "elf64" 17))
+                        (x4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln" "verbs_x64" "x86-64-none" "elf64" 9))
+                        (a1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_core_leaves.aln" "core_a64" "aarch64-none" "macho64" 15))
+                        (a2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_wpack_leaves.aln" "wpack_a64" "aarch64-none" "macho64" 11))
+                        (a3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln" "llama_a64" "aarch64-none" "macho64" 17))
+                        (a4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln" "verbs_a64" "aarch64-none" "macho64" 9))
                         (_g2n (audit-parsers-fail-closed! x1 a1))
                         (is-arm (or (equal ar "arm64") (equal ar "aarch64")))
                         (host-objs (cond
@@ -1093,10 +1093,10 @@
                                      ((and (not (equal os "Darwin")) (not is-arm)) (list x1 x2 x3 x4))
                                      (t (let ((ht (if is-arm "aarch64-none" "x86-64-none"))
                                               (hf (if (equal os "Darwin") "macho64" "elf64")))
-                                          (list (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_host" ht hf 15)
-                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_host" ht hf 11)
-                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_host" ht hf 17)
-                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_host" ht hf 9))))))
+                                          (list (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_core_leaves.aln" "core_host" ht hf 15)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_wpack_leaves.aln" "wpack_host" ht hf 11)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln" "llama_host" ht hf 17)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln" "verbs_host" ht hf 9))))))
                         (_g2 (audit-so-no-leaks! os host-objs))
                         (_g3 (gate3-cabi-fuzz-ubsan! tmp (str cc) host-objs))
                         (_g4 (gate4-live-daemon!)))

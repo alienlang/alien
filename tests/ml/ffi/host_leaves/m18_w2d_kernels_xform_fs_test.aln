@@ -1036,7 +1036,7 @@
                                     "printf() { echo PWNED; }; export -f printf; PATH=/usr/bin:/bin exec \"$@\""
                                     "--" (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                     "--repo-root" frep "--alien" (sh/path-join fbld "alien")
-                                    "--src" "ext/ml/kernels/rt_w2g_pretrain_leaves.aln"
+                                    "--src" "ext/ml/kernels/rt_wave_mods/rt_w2g_pretrain_leaves.aln"
                                     "--quoted-def" "xa-w2gp-layout-src" "--out" (sh/path-join tmp "nc.o")) "")))
         (chk! "symlinked alien sibling compiler change invalidates compute-rt-src-hash" (not (equal h1 h2)))
         (chk! "symlinked alien sibling verifier change invalidates compute-rt-src-hash" (not (equal h2 h3)))

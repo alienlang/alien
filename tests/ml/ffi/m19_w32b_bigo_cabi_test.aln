@@ -290,7 +290,7 @@
 (def- alloc! ((n int) (sz int) (what str)) -> int (!io !ffi)
   (let ((p (c-calloc n sz))) (check! (not (= p 0)) (cat "calloc " what)) p))
 
-;; DLPack interval and overlap planner leaves of ext/ml/kernels/rt_w7_dlpack_leaves.aln; slices are (address, bytes) pairs.
+;; DLPack interval and overlap planner leaves of ext/ml/kernels/rt_wave_mods/rt_w7_dlpack_leaves.aln; slices are (address, bytes) pairs.
 (def-externs! "w7dl_"
   (dlp-ranges-ov "ranges_overlap" (u64 u64 u64 u64) i64) (dlp-sort-merge "iv_sort_merge" (p i64 i64) i64)
   (dlp-plan-cand "plan_candidates" (p i64 p i64 p i64 p i64) i64) (dlp-filter-refs "filter_refs" (p i64 p i64 p i64 p i64) i64))

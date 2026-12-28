@@ -2,7 +2,7 @@
 ;;; helpers and general hash-table CUDA TBE backward SR kernel (alien_pr_tbe_adagrad_sr).
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Matches CPU Philox-4x32-10
-;;; (ext/ml/rt_tbe_ops.h / ext/ml/kernels/rt_w7_tbe_leaves_a.aln) bit-for-bit across all normal,
+;;; (ext/ml/rt_tbe_ops.h / ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln) bit-for-bit across all normal,
 ;;; subnormal, overflow, Inf, and canonicalized NaN (0x7FC0 BF16 / 0x7E00 FP16) inputs.
 ;;; Note on general fallback path (alien_pr_tbe_adagrad_sr, used when D % 4 != 0, D > 256, or
 ;;; R >= 2^31): gradient accumulation uses red.global.add.f32 (same semantics as existing RNE

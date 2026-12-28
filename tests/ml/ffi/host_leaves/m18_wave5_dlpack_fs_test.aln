@@ -534,7 +534,7 @@
                     (error (cat "FAIL: rt_dlpack_leaves.o has undefined symbols: " (at rn 1)))))))
          (w7-o (sh/path-join tmp "rt_w7_dlpack_leaves.o"))
          (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_w7_dlpack_leaves.aln" "--quoted-def" "auto" "--out" w7-o
+                                "--src" "ext/ml/kernels/rt_wave_mods/rt_w7_dlpack_leaves.aln" "--quoted-def" "auto" "--out" w7-o
                                 "--alien" alien "--verifier" "build/alien-ir-verify") ""))
          (_c5 (if (fx= (at r5 0) 0) t (error (cat "build rt_w7_dlpack_leaves.o failed: " (at r5 1) (at r5 2)))))
          (drv-aln (sh/path-join tmp "dlpack_fs_drv.aln"))

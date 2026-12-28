@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_tbe_ann_fs_test.aln
 ;;; Comprehensive verification gate for Wave 7-TBE-ANN freestanding Typed Alien-S leaves (R3):
-;;;   - ext/ml/kernels/rt_w7_tbe_leaves_a.aln (18 exports)
-;;;   - ext/ml/kernels/rt_w7_tbe_leaves_b.aln (9 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln (18 exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln (9 exports)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln (31 exports)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_b.aln (23 exports)
 ;;;   Total: 83 live exported leaves. The loader leaves added after the first 74 have their parent
@@ -182,10 +182,10 @@
 ;; Gate 2: Dual-target x86-64 ELF64 + aarch64 Mach-O 64, determinism, Mach-O LC_SEGMENT_64/LC_SYMTAB audit,
 ;; exact 81 exports, 0 .so/.dylib leaks, returning the native host object list for Gate 3.
 (def- gate2-dual-target-and-so! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
-  (let* ((ta1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_1.o" "x86-64-none" "elf64"))
-         (ta2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_2.o" "x86-64-none" "elf64"))
-         (tb1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_1.o" "x86-64-none" "elf64"))
-         (tb2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_2.o" "x86-64-none" "elf64"))
+  (let* ((ta1 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_1.o" "x86-64-none" "elf64"))
+         (ta2 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_2.o" "x86-64-none" "elf64"))
+         (tb1 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_1.o" "x86-64-none" "elf64"))
+         (tb2 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_2.o" "x86-64-none" "elf64"))
          (aa1 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_1.o" "x86-64-none" "elf64"))
          (aa2 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_2.o" "x86-64-none" "elf64"))
          (ab1 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_b.aln" "w7_ann_b_1.o" "x86-64-none" "elf64"))
@@ -194,10 +194,10 @@
          (_d2 (chk! "deterministic x64 rt_w7_tbe_leaves_b.o" (equal (read-file tb1) (read-file tb2))))
          (_d3 (chk! "deterministic x64 rt_w7_ann_leaves_a.o" (equal (read-file aa1) (read-file aa2))))
          (_d4 (chk! "deterministic x64 rt_w7_ann_leaves_b.o" (equal (read-file ab1) (read-file ab2))))
-         (ma1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_1.o" "aarch64-none" "macho64"))
-         (ma2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_2.o" "aarch64-none" "macho64"))
-         (mb1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_1.o" "aarch64-none" "macho64"))
-         (mb2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_2.o" "aarch64-none" "macho64"))
+         (ma1 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_1.o" "aarch64-none" "macho64"))
+         (ma2 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_2.o" "aarch64-none" "macho64"))
+         (mb1 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_1.o" "aarch64-none" "macho64"))
+         (mb2 (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_2.o" "aarch64-none" "macho64"))
          (mc1 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64_1.o" "aarch64-none" "macho64"))
          (mc2 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64_2.o" "aarch64-none" "macho64"))
          (md1 (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_b.aln" "w7_ann_b_a64_1.o" "aarch64-none" "macho64"))
@@ -219,13 +219,13 @@
            (cond
              ((and is-mac is-arm) a64-mobjs)
              (is-mac
-              (list (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_x64m.o" "x86-64-none" "macho64")
-                    (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_x64m.o" "x86-64-none" "macho64")
+              (list (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_x64m.o" "x86-64-none" "macho64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_x64m.o" "x86-64-none" "macho64")
                     (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_x64m.o" "x86-64-none" "macho64")
                     (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_b.aln" "w7_ann_b_x64m.o" "x86-64-none" "macho64")))
              (is-arm
-              (list (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64e.o" "aarch64-none" "elf64")
-                    (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64e.o" "aarch64-none" "elf64")
+              (list (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64e.o" "aarch64-none" "elf64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64e.o" "aarch64-none" "elf64")
                     (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64e.o" "aarch64-none" "elf64")
                     (build-leaf! tmp "ext/ml/kernels/rt_tail_mods/rt_w7_ann_leaves_b.aln" "w7_ann_b_a64e.o" "aarch64-none" "elf64")))
              (t x64-objs)))

@@ -1614,7 +1614,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - New workspace and stateless regressions cover match lengths and distances 63, 64 and 65, and depth-9 four-stream lanes.
 - `alien-link --prebuild-stdlib`: include `internal_util.aln` so `sjson` stdlib caches prebuild with zero misses on first strict build.
 - DLPack tensor and argument validation and output overlap planning in the ML runtime now run on native 64-bit words in
-  Typed Alien-S (`ext/ml/kernels/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
+  Typed Alien-S (`ext/ml/kernels/rt_wave_mods/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
   disjoint buffers takes 0.20x to 0.40x the time, and checking two or more plan arguments 0.56x to 0.73x.
 - **Parallel builtins on stock Windows x64:** `pmap`, `pmap-vec`, `pfold`, `par-let` and `future` raised
   `Thread spawn/pool error`, which also broke the parallel paths of compression, linear algebra and other libraries.

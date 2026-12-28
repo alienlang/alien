@@ -1192,9 +1192,9 @@
 (def- gate5-caps-and-hygiene! () -> bool (!io !fs-ro)
   (check! "Gate 5 balanced scanner tracks nested (def ...) & string parens"
           (fx= (scan-max-def-loc (list "(def outer ()" "  '((def inner () 1)" "    (def inner2 () \")\")" "    ))" "")) 4))
-  (let ((mods (list "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_a.aln"
-                    "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln"
-                    "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln"))
+  (let ((mods (list "ext/ml/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_a.aln"
+                    "ext/ml/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_b.aln"
+                    "ext/ml/kernels/rt_wave_mods/rt_w8f_shampoo_pretrain_leaves_c.aln"))
         (suites (list "tests/ml/runtime_leaves/m18_w8f_shampoo_pretrain_fs_test.aln"
                       "tests/ml/ffi/m14_shampoo_ffi_test.aln")))
     (gate5-check-files! mods t)

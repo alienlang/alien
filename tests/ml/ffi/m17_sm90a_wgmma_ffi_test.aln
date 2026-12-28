@@ -1193,7 +1193,7 @@
          (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
          (w10-o (sh/path-join ptx-dir "rt_w10_wgmma_leaves.o"))
          (ok-w4e (build-fs-leaf! root "build W4E metal/ffi leaf for dense_bshd probe"
-                                 "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln"
+                                 "ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln"
                                  "xa-w4e-metal-ffi-leaves-src" w4e-o nil))
          (ok-w10 (build-fs-leaf! root "build W10 wgmma leaf for dense_bshd probe"
                                  "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" w10-o

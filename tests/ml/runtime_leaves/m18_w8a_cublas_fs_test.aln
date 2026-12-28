@@ -694,16 +694,16 @@
 
 ;; Runs Gate 2: dual-target parsers, 32 negative self-tests, 52/52 live callers (4 configs), 0 .so leaks.
 (def- gate2-binary-and-liveness! ((ar str) (alien str) (comp str) (vf str) (cc str) (tmp str)) -> (vec any) (!io !fs !fs-ro !exec !actors !try)
-  (check-leaf-loc-caps! (list "ext/ml/kernels/rt_w8a_cublas_leaves_a.aln"
-                              "ext/ml/kernels/rt_w8a_cublas_leaves_b.aln"
-                              "ext/ml/kernels/rt_w8a_cublas_leaves_c.aln"))
-  (let* ((va (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_w8a_cublas_leaves_a.aln"
+  (check-leaf-loc-caps! (list "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_a.aln"
+                              "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_b.aln"
+                              "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_c.aln"))
+  (let* ((va (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_a.aln"
                                    "xa-w8a-a-layout-src,xa-w8a-a-cb-src,xa-w8a-a-lease-util-src,xa-w8a-a-lease-reap-src,xa-w8a-a-lease-claim-src,xa-w8a-a-lease-misc-src"
                                    "w8a_a" (w8a-syms-a)))
-         (vb (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_w8a_cublas_leaves_b.aln"
+         (vb (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_b.aln"
                                    "xa-w8a-b-layout-src,xa-w8a-b-heur-a-src,xa-w8a-b-heur-b-src,xa-w8a-b-heur-c-src,xa-w8a-b-fam-src,xa-w8a-b-verb-src"
                                    "w8a_b" (w8a-syms-b)))
-         (vc (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_w8a_cublas_leaves_c.aln"
+         (vc (build-and-audit-one! ar alien comp vf tmp "ext/ml/kernels/rt_wave_mods/rt_w8a_cublas_leaves_c.aln"
                                    "xa-w8a-c-layout-src,xa-w8a-c-fp8-util-src,xa-w8a-c-fp8-pool-src,xa-w8a-c-fp8-ws-src,xa-w8a-c-fp8-desc-a-src,xa-w8a-c-fp8-desc-b-src,xa-w8a-c-fp4-a-src,xa-w8a-c-fp4-b-src"
                                    "w8a_c" (w8a-syms-c)))
          (all-syms (w8a-all-syms))
