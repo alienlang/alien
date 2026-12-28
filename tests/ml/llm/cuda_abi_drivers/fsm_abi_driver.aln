@@ -1,0 +1,77 @@
+;;; Calls the four exports of libalien_fsm_cuda.so on the stand-in: argument guards, grids and parameters of every kernel,
+;;; one library load for all calls, and the status of a driver call that fails.
+;;; m33_fsm_cuda_pure_aln_test.aln builds it, runs it and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_abi_drivers.standin :as g)
+
+(extern-c c-fp32 "alien_fsm_cuda_apply_mask_fp32" ((logits c-ptr) (mask c-ptr) (batch i32) (vocab i32) (s c-ptr)) -> i32)
+(extern-c c-fp16 "alien_fsm_cuda_apply_mask_fp16" ((logits c-ptr) (mask c-ptr) (batch i32) (vocab i32) (s c-ptr)) -> i32)
+(extern-c c-bf16 "alien_fsm_cuda_apply_mask_bf16" ((logits c-ptr) (mask c-ptr) (batch i32) (vocab i32) (s c-ptr)) -> i32)
+(extern-c c-argmax "alien_fsm_cuda_argmax_fp16" ((logits c-ptr) (vocab i32) (out c-ptr) (s c-ptr)) -> i32)
+
+;; Status of the mask export for a data type.
+(def- mask ((type str) (logits int) (bits int) (batch i64) (vocab i64) (s int)) -> i64 !ffi
+  (cond ((equal type "fp32") (c-fp32 logits bits batch vocab s))
+        ((equal type "fp16") (c-fp16 logits bits batch vocab s))
+        (t (c-bf16 logits bits batch vocab s))))
+
+;; Every bad argument gives 1 without a launch: a null or misaligned address, and a batch or vocabulary out of range.
+(def- check-guards ((logits int) (bits int) (out int) (s int)) -> bool !ffi
+  (k/each (r (list (vec "fp32" 0 bits 1 128) (vec "fp16" logits 0 1 128) (vec "bf16" logits (+ bits 4) 1 128)
+                   (vec "fp32" (+ logits 2) bits 1 128) (vec "fp16" (+ logits 1) bits 1 128) (vec "bf16" (+ logits 1) bits 1 128)
+                   (vec "fp16" logits bits 0 128) (vec "fp16" logits bits 65536 128)
+                   (vec "fp16" logits bits 1 0) (vec "fp16" logits bits 1 262145)))
+    (k/chk! (cat "refuses " (str r)) (fx= (mask (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) s) 1)))
+  (k/chk! "argmax refuses null logits" (fx= (c-argmax 0 128 out s) 1))
+  (k/chk! "argmax refuses misaligned logits" (fx= (c-argmax (+ logits 1) 128 out s) 1))
+  (k/chk! "argmax refuses a misaligned result" (fx= (c-argmax logits 128 (+ out 2) s) 1))
+  (k/chk! "no launch after a refusal" (fx= (g/seen (g/LAUNCHES)) 0)))
+
+;; A mask call that must launch its kernel on gx blocks of 256 threads for each row of the batch, with words mask words a row.
+(def- check-mask ((type str) (logits int) (bits int) (batch i64) (vocab i64) (s int) (gx i64) (words i64)) -> bool !ffi
+  (k/chk! (cat type " mask") (fx= (mask type logits bits batch vocab s) 0))
+  (k/chk! (cat type " launch")
+    (g/launched? (cat "alien_fsm_apply_mask_" type "_kernel") (list gx batch 1 256 1 1 0) (list logits bits batch vocab words))))
+
+;; A library that cannot be loaded gives the driver's status, and the next call loads it. The FP32 and BF16 rows start on
+;; an element but not on 16 bytes, and BF16 runs on the default stream.
+(def- check-launches ((logits int) (bits int) (out int) (s int)) -> bool !ffi
+  (g/fail! (g/LOAD) 0 (g/forever) 2)
+  (k/chk! "out of memory while loading" (fx= (mask "fp32" logits bits 1 128 s) 2))
+  (g/heal! (g/LOAD))
+  (check-mask "fp32" (+ logits 4) bits 8 50257 s 50 786)
+  (check-mask "fp16" logits bits 8 151936 s 75 2374)
+  (check-mask "bf16" (+ logits 2) bits 1 262144 0 128 4096)
+  (k/chk! "argmax" (fx= (c-argmax logits 151936 out s) 0))
+  (k/chk! "argmax launch" (g/launched? "alien_fsm_argmax_fp16_kernel" (list 1 1 1 256 1 1 0) (list logits 151936 out)))
+  (k/times (i 0 50) (k/chk! "repeated call" (fx= (mask "fp16" logits bits 1 151936 s) 0)))
+  (k/chk! "one library load for 54 launches" (and (fx= (g/seen (g/LOADS)) 1) (fx= (g/seen (g/LAUNCHES)) 54))))
+
+;; A failed launch and a failed pop give the driver's status, and the caller's context is current again.
+(def- check-failures ((logits int) (bits int) (s int)) -> bool !ffi
+  (g/fail! (g/LAUNCH) 0 (g/forever) 700)
+  (k/chk! "failed launch" (fx= (mask "fp16" logits bits 1 128 s) 700))
+  (g/heal! (g/LAUNCH))
+  (g/fail! (g/LATE-POP) 0 (g/forever) 201)
+  (k/chk! "failed pop" (fx= (mask "fp16" logits bits 1 128 s) 201))
+  (g/heal! (g/LATE-POP))
+  (k/chk! "context stack" (and (fx= (g/depth) 0) (= (g/current) (g/primary 1)) (fx= (g/seen (g/PUSHES)) (g/seen (g/POPS))))))
+
+;; The stream belongs to device 0 while the caller is on device 1, so each call on it must switch the context and back.
+(def main () -> i64 (!io !ffi)
+  (g/require-names!)
+  (g/bind! (g/primary 0))
+  (let ((logits (g/alloc! 2431040)) (bits (g/alloc! 32768)) (out (g/alloc! 4)) (s (g/stream!)))
+    (k/chk! "the first address is 0xb400000000010000" (= logits 12970366926827094016))
+    (g/bind! (g/primary 1))
+    (check-guards logits bits out s)
+    (check-launches logits bits out s)
+    (check-failures logits bits s)
+    (g/bind! (g/primary 0))
+    (g/end-stream! s)
+    (k/each (p (list logits bits out)) (g/free! p)))
+  (k/chk! "nothing refused or left" (g/clean?))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "FSM_ABI_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,401 @@
+;;; Calls libalien_diffusion_cuda.so on the stand-in: plans and schedules, graph and eager runs, replays without a host
+;;; allocation, engines shared by threads, canceled threads, failed driver calls, and all 256 handles.
+;;; m36_diffusion_cuda_pure_aln_test.aln builds it, runs it and pins the number of checks.
+;;; Usage: diffusion_abi_driver <layout file> <model directory> full|unguarded|brief
+;;; unguarded leaves out the replays, which need the preloaded allocation guard, and brief also leaves out the 256 handles,
+;;; which take too long under Memcheck.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+(import cuda_abi_drivers.standin :as g)
+
+(extern-c c-create "ad_ffi_create" ((dir c-ptr) (arch i32) (quant i32) (text i32) (budget i64) (out c-ptr)) -> i32)
+(extern-c c-destroy "ad_ffi_destroy" ((h i64)) -> i32)
+(extern-c c-config "ad_ffi_get_model_config" ((h i64) (out c-ptr)) -> i32)
+(extern-c c-prepare "ad_ffi_prepare_run" ((h i64) (run c-ptr) (schedule c-ptr) (plan c-ptr)) -> i32)
+(extern-c c-latents "ad_ffi_set_latents_host" ((h i64) (z c-ptr) (n i64)) -> i32)
+(extern-c c-classes "ad_ffi_set_class_ids" ((h i64) (ids c-ptr) (batch i32)) -> i32)
+(extern-c c-e2e "ad_ffi_run_e2e" ((h i64)) -> i32)
+(extern-c c-step "ad_ffi_run_step" ((h i64) (step i32) (update i32)) -> i32)
+(extern-c c-vae "ad_ffi_run_vae" ((h i64)) -> i32)
+(extern-c c-stat "ad_ffi_get_stat_i64" ((h i64) (id i32) (out c-ptr)) -> i32)
+(extern-c c-error "ad_ffi_last_error" ((h i64) (out c-ptr) (n i64)) -> i32)
+(extern-c c-check-plan "ad_validate_slab_plan" ((mc c-ptr) (run c-ptr) (plan c-ptr) (budget i64) (err c-ptr) (n i64)) -> i32)
+(extern-c c-check-schedule "ad_validate_schedule" ((mc c-ptr) (run c-ptr) (schedule c-ptr) (err c-ptr) (n i64)) -> i32)
+(extern-c c-plan "ad_build_canonical_slab_plan_gate" ((mc c-ptr) (run c-ptr) (out c-ptr)) -> i32)
+
+(extern-c t-arg "dt_arg" ((i i64) (v u64)) -> i64)
+(extern-c t-start "dt_start" ((body i64) (h i64)) -> i64)
+(extern-c t-started "dt_started" ((body i64)) -> i64)
+(extern-c t-cancel "dt_cancel" ((body i64)) -> i64)
+(extern-c t-join "dt_join" ((body i64)) -> i64)
+(extern-c t-result "dt_result" ((body i64)) -> u64)
+(extern-c t-gate "dt_gate" ((on i64)) -> i64)
+(extern-c t-held "dt_held" () -> i64)
+
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-opendir "opendir" ((path c-str)) -> c-ptr)
+(extern-c c-readdir "readdir" ((d c-ptr)) -> c-ptr)
+(extern-c c-closedir "closedir" ((d c-ptr)) -> i32)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; What most checks share: the layout of the header, the model directory, and the inputs of a run.
+(struct Rig (rows (map str (pair i64 i64))) (dir int) (mc int) (run int) (schedule int) (plan int) (z0 int) (classes int))
+
+;; Threads of diffusion_threads.als.
+(def- HANDOFF () -> i64 0)
+(def- RACE () -> i64 1)
+(def- HOLD () -> i64 2)
+(def- DESTROY () -> i64 3)
+(def- READ () -> i64 4)
+(def- PENDING () -> i64 5)
+
+;; The caller's context on device 0, and another one on device 1.
+(def- caller () -> int !ffi (g/context 51966))
+(def- caller-1 () -> int !ffi (g/context 51967))
+(def- context? ((want int)) -> bool !ffi (and (= (g/current) want) (fx= (g/depth) 0)))
+(def- BUDGET () -> i64 68719476736)
+
+;; ---- Statuses and structs ----
+
+(def- const ((x Rig) (name str)) -> i64 (c/const (Rig-rows x) name))
+;; Checks a status against the one called want.
+(def- call! ((x Rig) (what str) (want str) (rc i64)) -> bool !ffi
+  (k/chk! (cat what ": want " want ", got " (str rc)) (fx= rc (const x want))))
+(def- blank ((x Rig) (type str)) -> int !ffi (k/dirty (const x (cat "sizeof " type)) 90))
+(def- float! ((x Rig) (p int) (member str) (v f64)) -> i64 !ffi (ffi-write-f32 p (const x member) v) 0)
+
+;; Length of the C string at p, or -1 when its n bytes hold no terminator.
+(def- length-at ((p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx= i n) -1) ((fx= (ffi-read-u8 p i) 0) i) (t (length-at p (fx+ i 1) n))))
+;; The last error that no engine owns, read into blank memory. It must be terminated and not empty.
+(def- last-error! ((x Rig)) -> str !ffi
+  (k/scope
+    (let ((p (k/dirty 256 90)))
+      (call! x "last error" "AD_OK" (c-error 0 p 256))
+      (k/chk! "error text" (fx> (length-at p 0 256) 0))
+      (k/cstr-at p 256))))
+;; Checks the error buffer of a validator that found nothing: untouched or terminated.
+(def- valid! ((x Rig) (what str) (f (fn (int) i64 !ffi))) -> bool !ffi
+  (k/scope
+    (let ((p (k/dirty 256 90)))
+      (call! x what "AD_OK" (f p))
+      (k/chk! (cat what ": error text") (or (k/filled? p 90 0 256) (fx>= (length-at p 0 256) 0))))))
+
+;; 256 by 256 pixels in two DDIM steps.
+(def- run-config ((rows (map str (pair i64 i64)))) -> int !ffi
+  (let ((p (c/fill! rows (c/new rows "AdRunConfig")
+             (list (cons "AdRunConfig.abi_version" 1) (cons "AdRunConfig.height" 256) (cons "AdRunConfig.width" 256)
+                   (cons "AdRunConfig.batch_size" 1) (cons "AdRunConfig.num_steps" 2)
+                   (cons "AdRunConfig.sched_kind" (c/const rows "AD_SCHED_DDIM")) (cons "AdRunConfig.state_dtype" (c/const rows "AD_STATE_BF16"))
+                   (cons "AdRunConfig.use_cuda_graph" 1)))))
+    (ffi-write-f32 p (c/const rows "AdRunConfig.cfg_scale") 4.0)
+    p))
+(def- schedule ((rows (map str (pair i64 i64)))) -> int !ffi
+  (let ((p (c/fill! rows (c/new rows "AdScheduleTables")
+             (list (cons "AdScheduleTables.abi_version" 1) (cons "AdScheduleTables.num_steps" 2)
+                   (cons "AdScheduleTables.sched_kind" (c/const rows "AD_SCHED_DDIM")) (cons "AdScheduleTables.step_order[0]" 1)
+                   (cons "AdScheduleTables.step_order[1]" 1)))))
+    (k/each (v (list (cons "timesteps[0]" 900.0) (cons "timesteps[1]" 450.0) (cons "alpha_t[0]" 0.5) (cons "alpha_t[1]" 0.8)))
+      (ffi-write-f32 p (c/const rows (cat "AdScheduleTables." (car v))) (cdr v)))
+    p))
+
+;; ---- The plan ----
+
+(def- up-256 ((n i64)) -> i64 (fxand (fx+ n 255) -256))
+;; Writes region i and those after it, one for each size, all with that phase mask and each on the next 256 bytes from
+;; offset on. Empty regions of an overlay without contents keep the offset. Returns the end of the last one.
+(def- regions! ((rows (map str (pair i64 i64))) (plan int) (i i64) (phase i64) (offset i64) (sizes (list i64))) -> i64 !ffi
+  (if (null sizes) offset
+    (let ((p (+ plan (fx+ (c/const rows "AdSlabPlan.regions[0]") (fx* i (c/const rows "sizeof AdSlabRegion")))))
+          (at-byte (up-256 offset)))
+      (c/fill! rows p
+        (list (cons "AdSlabRegion.region_id" i) (cons "AdSlabRegion.phase_mask" phase) (cons "AdSlabRegion.offset" at-byte)
+              (cons "AdSlabRegion.size" (car sizes))))
+      (regions! rows plan (fx+ i 1) phase (fx+ at-byte (up-256 (car sizes))) (cdr sizes)))))
+;; A plan for that run: 17 regions for all phases, then three overlays that share the memory after them: 7 empty text
+;; regions, 12 of the transformer for 2 by 256 tokens of 1152 BF16 values, and 7 of the VAE.
+(def- slab-plan ((rows (map str (pair i64 i64)))) -> int !ffi
+  (let* ((p (c/new rows "AdSlabPlan")) (row 1179648)
+         (base (regions! rows p 0 7 0
+                 (list 16384 16384 8192 0 0 8 0 0 589824 (c/const rows "sizeof AdScheduleTables") 256 33554432 16777216 196608 65536 16384 0)))
+         (_t (regions! rows p 17 1 base (list 0 0 0 0 0 0 0)))
+         (a (regions! rows p 24 2 base (list 0 row row row (fx* 3 row) row row row row (fx* 4 row) 27648 4608)))
+         (b (regions! rows p 36 4 base (list 33554432 16777216 16777216 50331648 1572864 4194304 393216))))
+    (c/fill! rows p
+      (list (cons "AdSlabPlan.abi_version" 1) (cons "AdSlabPlan.num_regions" (c/const rows "AD_REG_COUNT"))
+            (cons "AdSlabPlan.total_work_bytes" (up-256 (if (fx> a b) a b)))))))
+
+;; ---- Engines ----
+
+;; Status of create for the DiT model, which stores the handle in cell.
+(def- create ((x Rig) (cell int)) -> i64 !ffi (c-create (Rig-dir x) (const x "AD_ARCH_DIT") (const x "AD_QUANT_BF16") 0 (BUDGET) cell))
+;; A new engine. Handles below 256 are never valid.
+(def- engine! ((x Rig) (what str)) -> int !ffi
+  (k/scope
+    (let ((cell (k/i64s (list 0))))
+      (call! x what "AD_OK" (create x cell))
+      (k/chk! (cat what ": handle") (>= (ffi-read-u64 cell 0) 256))
+      (ffi-read-u64 cell 0))))
+(def- prepare ((x Rig) (h int)) -> i64 !ffi (c-prepare h (Rig-run x) (Rig-schedule x) (Rig-plan x)))
+(def- inputs! ((x Rig) (h int)) -> bool !ffi
+  (call! x "latents" "AD_OK" (c-latents h (Rig-z0 x) 4096))
+  (call! x "class" "AD_OK" (c-classes h (Rig-classes x) 1)))
+;; An engine that is ready to run.
+(def- ready! ((x Rig) (what str)) -> int !ffi
+  (let ((h (engine! x what))) (call! x (cat what ": prepare") "AD_OK" (prepare x h)) (inputs! x h) h))
+(def- destroy! ((x Rig) (what str) (want str) (h int)) -> bool !ffi (call! x what want (c-destroy h)))
+;; An integer statistic, read over a cell that holds -7.
+(def- statistic! ((x Rig) (h int) (id str)) -> i64 !ffi
+  (k/scope (let ((cell (k/i64s (list -7)))) (call! x id "AD_OK" (c-stat h (const x id) cell)) (k/wfx cell 0))))
+
+;; ---- Threads ----
+
+;; Polls until ready is true, for at most a minute.
+(def- await! ((what str) (ready (fn () bool !ffi))) -> bool !ffi (k/chk! what (polled? ready 120000)))
+(def- polled? ((ready (fn () bool !ffi)) (left i64)) -> bool !ffi
+  (cond ((ready) t) ((fx= left 0) nil) (t (c-usleep 500) (polled? ready (fx- left 1)))))
+(def- start! ((what str) (body i64) (h int)) -> bool !ffi (k/chk! (cat "start: " what) (fx= (t-start body h) 0)))
+(def- join! ((what str) (body i64)) -> bool !ffi
+  (let ((step (t-join body))) (k/chk! (cat what ": failed at " (str step)) (fx= step 0))))
+;; Gives the threads fresh memory for what they read. room is for the file, got for its size.
+(def- lend! ((x Rig) (file int) (got int) (mc int) (image int) (err int)) -> bool !ffi
+  (k/each (a (list (cons 0 (Rig-dir x)) (cons 1 (k/cstr "tokenizer")) (cons 2 (k/cstr "vocab.json")) (cons 3 file) (cons 4 256) (cons 5 got)
+                   (cons 6 mc) (cons 7 image) (cons 8 196608) (cons 9 err) (cons 10 128)))
+    (t-arg (car a) (cdr a))))
+;; Whether the thread read the whole vocabulary of the model directory.
+(def- vocabulary? ((file int) (got int)) -> bool !ffi
+  (and (= (ffi-read-u64 got 0) 21) (k/same-bytes? file (k/cstr "{\"hello\":1,\"world\":2}") 21)))
+
+;; Open files of the process.
+(def- open-files () -> i64 !ffi
+  (let* ((d (c-opendir "/proc/self/fd")) (n (if (= d 0) -1 (entries d 0)))) (if (= d 0) nil (c-closedir d)) n))
+(def- entries ((d int) (n i64)) -> i64 !ffi (if (= (c-readdir d) 0) n (entries d (fx+ n 1))))
+
+;; ---- Checks ----
+
+(def- check-arguments ((x Rig)) -> bool !ffi
+  (let ((cell (k/i64s (list 0))) (dit (const x "AD_ARCH_DIT")))
+    (call! x "no model directory" "AD_ERR_INVALID_ARG" (c-create 0 dit (const x "AD_QUANT_BF16") 0 17179869184 cell))
+    (last-error! x)
+    (call! x "W4A16" "AD_ERR_UNSUPPORTED" (c-create (Rig-dir x) dit (const x "AD_QUANT_W4A16") 0 17179869184 cell))
+    (k/chk! "no handle" (= (ffi-read-u64 cell 0) 0))
+    (destroy! x "unknown handle" "AD_ERR_INVALID_ARG" 99999)))
+
+;; The configuration of the synthetic model, into the memory that later checks pass on.
+(def- check-config ((x Rig) (h int)) -> bool !ffi
+  (call! x "model configuration" "AD_OK" (c-config h (Rig-mc x)))
+  (k/chk! "one DiT layer"
+    (and (= (c/get-field (Rig-rows x) (Rig-mc x) "AdModelConfig.arch") (const x "AD_ARCH_DIT"))
+         (= (c/get-field (Rig-rows x) (Rig-mc x) "AdModelConfig.num_layers") 1))))
+
+;; Both validators accept the inputs. Only a prepare that need not be deterministic times algorithms.
+(def- check-prepare ((x Rig) (h int)) -> bool !ffi
+  (valid! x "schedule" (lambda ((err int)) -> i64 (c-check-schedule (Rig-mc x) (Rig-run x) (Rig-schedule x) err 256)))
+  (valid! x "plan" (lambda ((err int)) -> i64 (c-check-plan (Rig-mc x) (Rig-run x) (Rig-plan x) (BUDGET) err 256)))
+  (call! x "prepare" "AD_OK" (prepare x h))
+  (k/chk! "two graph nodes" (fx= (statistic! x h "AD_STAT_GRAPH_NODES") 2))
+  (k/chk! "algorithms timed" (fx> (statistic! x h "AD_STAT_AUTOTUNE_SHAPES") 0))
+  (c/set-field! (Rig-rows x) (Rig-run x) "AdRunConfig.deterministic_plan" 1)
+  (call! x "deterministic prepare" "AD_OK" (prepare x h))
+  (k/chk! "no algorithm timed" (fx= (statistic! x h "AD_STAT_AUTOTUNE_SHAPES") 0)))
+
+(def- check-runs ((x Rig) (h int)) -> bool !ffi
+  (inputs! x h)
+  (call! x "run" "AD_OK" (c-e2e h))
+  (call! x "step" "AD_OK" (c-step h 0 1))
+  (call! x "VAE" "AD_OK" (c-vae h)))
+
+;; Ten replays allocate nothing on the host. libad_malloc_interpose.so, which the suite preloads, counts the calls of
+;; seven families while it is armed. A calloc of our own shows that it does.
+(def- check-replays ((x Rig) (h int)) -> bool !ffi
+  (let ((arm (c-dlsym 0 "ad_host_alloc_guard_reset_and_arm")) (disarm (c-dlsym 0 "ad_host_alloc_guard_disarm"))
+        (hits (c-dlsym 0 "ad_host_alloc_guard_hits")))
+    (k/chk! "the allocation guard is loaded" (not (or (= arm 0) (= disarm 0) (= hits 0))))
+    (call-c-fn (c-fn () -> void) arm)
+    (let ((p (c-calloc 1 16)))
+      (call-c-fn (c-fn () -> void) disarm)
+      (k/chk! "the guard sees a calloc" (and (not (= p 0)) (> (call-c-fn (c-fn (i32) -> u64) hits 1) 0)))
+      (c-free p))
+    (call-c-fn (c-fn () -> void) arm)
+    (let ((failed (replays h 10)))
+      (call-c-fn (c-fn () -> void) disarm)
+      (k/chk! "ten replays run" (fx= failed 0)))
+    (k/times (family 0 7)
+      (k/chk! (cat "no allocation of family " (str family)) (= (call-c-fn (c-fn (i32) -> u64) hits family) 0)))))
+;; How many of 2n runs fail.
+(def- replays ((h int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0 (let* ((a (c-e2e h)) (b (c-vae h))) (fx+ (if (and (fx= a 0) (fx= b 0)) 0 1) (replays h (fx- n 1))))))
+
+;; Another thread uses the engine, and then one runs it while it is destroyed.
+(def- check-sharing ((x Rig) (h int)) -> bool !ffi
+  (let ((mc (blank x "AdModelConfig")) (image (k/dirty 196608 90)) (err (k/dirty 128 90)))
+    (lend! x (k/dirty 256 90) (k/i64s (list 0)) mc image err)
+    (start! "other thread" (HANDOFF) h)
+    (join! "other thread" (HANDOFF))
+    (k/chk! "what the other thread read"
+      (and (= (c/get-field (Rig-rows x) mc "AdModelConfig.num_layers") 1) (fx> (length-at err 0 128) 0)
+           (k/filled? image 0 0 196608)))
+    (start! "running thread" (RACE) h)
+    (await! "the thread runs" (lambda () -> bool (fx= (t-started (RACE)) 1)))
+    (destroy! x "destroy while it runs" "AD_OK" h)
+    (destroy! x "second destroy" "AD_ERR_INVALID_ARG" h)
+    (join! "running thread" (RACE))))
+
+;; An engine lives on the device of the caller's context.
+(def- check-second-device ((x Rig)) -> bool !ffi
+  (g/bind! (caller-1))
+  (let ((h (engine! x "engine on device 1")))
+    (k/chk! "device 1" (and (fx= (g/last-device) 1) (context? (caller-1))))
+    (destroy! x "destroy on device 1" "AD_OK" h))
+  (g/bind! (caller))
+  t)
+
+;; A thread inside a run and one that waits to destroy the engine are both canceled. Both calls still complete.
+(def- check-canceled-calls ((x Rig)) -> bool !ffi
+  (let ((h (ready! x "engine for canceled calls")))
+    (g/gate! 1)
+    (start! "held run" (HOLD) h)
+    (await! "the run waits for the device" (lambda () -> bool (g/held?)))
+    (k/chk! "cancel the run" (fx= (t-cancel (HOLD)) 0))
+    (start! "waiting destroy" (DESTROY) h)
+    (await! "the destroy starts" (lambda () -> bool (fx= (t-started (DESTROY)) 1)))
+    (c-usleep 3000)
+    (k/chk! "cancel the destroy" (fx= (t-cancel (DESTROY)) 0))
+    (c-usleep 3000)
+    (g/gate! 0)
+    (join! "canceled run" (HOLD))
+    (join! "canceled destroy" (DESTROY))))
+
+;; An eager step finds no algorithm for its product and then no second descriptor for the FP32 one. Nothing is destroyed
+;; twice. Destroy reports a stream that fails on the way out.
+(def- check-failed-step ((x Rig)) -> bool !ffi
+  (c/set-field! (Rig-rows x) (Rig-run x) "AdRunConfig.use_cuda_graph" 0)
+  (let ((h (ready! x "engine for a failed step")))
+    (g/no-heuristic! 1)
+    (g/fail! (g/DESC) 1 1 13)
+    (call! x "step without a descriptor" "AD_ERR_CUDA" (c-step h 0 1))
+    (k/chk! "no descriptor destroyed twice" (fx= (g/seen (g/DEAD-DESCS)) 0))
+    (g/no-heuristic! 0)
+    (g/heal! (g/DESC))
+    (g/fail! (g/STREAM-DEL) 0 1 700)
+    (destroy! x "destroy with a failed stream" "AD_ERR_CUDA" h))
+  (c/set-field! (Rig-rows x) (Rig-run x) "AdRunConfig.use_cuda_graph" 1)
+  t)
+
+(def- live-graphs () -> i64 !ffi (fx+ (g/seen (g/LIVE-GRAPHS)) (g/seen (g/LIVE-EXECS))))
+;; A prepare that fails leaves an engine that does not run.
+(def- unready! ((x Rig) (what str) (want str) (h int)) -> bool !ffi
+  (call! x what want (prepare x h))
+  (call! x (cat what ": run") "AD_ERR_STATE" (c-e2e h)))
+
+;; A graph may not allocate or free device memory. Whatever the driver fails to destroy stays with the engine, and the
+;; next prepare or the destroy tries again.
+(def- check-prepare-again ((x Rig)) -> bool !ffi
+  (let* ((h (engine! x "engine for more prepares")) (own (c/new (Rig-rows x) "AdSlabPlan")) (total "AdSlabPlan.total_work_bytes")
+         (last "AdSlabPlan.regions[42].size") (n (const x "sizeof AdSlabPlan")) (more (k/copy! (k/buf n) (Rig-plan x) n)))
+    (k/chk! "plan of diff_slab.aln" (fx= (c-plan (Rig-mc x) (Rig-run x) own) 1))
+    (valid! x "that plan" (lambda ((err int)) -> i64 (c-check-plan (Rig-mc x) (Rig-run x) own (BUDGET) err 256)))
+    (g/node-type! 10)
+    (g/fail! (g/GRAPH-DEL) 0 2 1)
+    (unready! x "graph that allocates" "AD_ERR_GRAPH" h)
+    (k/chk! "the graph that could not be destroyed is kept" (fx> (live-graphs) 0))
+    (g/node-type! 11)
+    (unready! x "graph that frees" "AD_ERR_GRAPH" h)
+    (k/chk! "no graph left" (fx= (live-graphs) 0))
+    (g/node-type! 0)
+    (call! x "prepare" "AD_OK" (prepare x h))
+    (g/fail! (g/EXEC-DEL) 0 1 1)
+    (unready! x "graph that cannot be replaced" "AD_ERR_CUDA" h)
+    (call! x "prepare once more" "AD_OK" (prepare x h))
+    (k/each (member (list last total)) (c/set-field! (Rig-rows x) more member (+ (c/get-field (Rig-rows x) more member) 4096)))
+    (g/fail! (g/MEM-FREE) 0 1 1)
+    (call! x "slab that cannot be replaced" "AD_ERR_CUDA" (c-prepare h (Rig-run x) (Rig-schedule x) more))
+    (g/no-heuristic! 2)
+    (call! x "prepare with FP32 products" "AD_OK" (prepare x h))
+    (k/chk! "FP32 algorithms found" (fx> (g/seen (g/STRIPS)) 0))
+    (g/no-heuristic! 0)
+    (destroy! x "destroy" "AD_OK" h)
+    (k/chk! "no memory or graph left" (and (fx= (g/seen (g/LIVE-DEV)) 0) (fx= (live-graphs) 0)))))
+
+;; A thread calls the library while its cancellation is pending. The calls complete and the thread ends as canceled, so
+;; every lock is free afterwards.
+(def- check-pending-cancel ((x Rig)) -> bool !ffi
+  (let ((h (engine! x "engine for a pending cancellation")) (mc (blank x "AdModelConfig")) (file (k/dirty 256 90))
+        (got (k/i64s (list 0))) (err (k/dirty 128 90)))
+    (lend! x file got mc 0 err)
+    (start! "canceled thread" (PENDING) h)
+    (join! "canceled thread" (PENDING))
+    (k/chk! "ended as canceled" (= (t-result (PENDING)) (k/u64max)))
+    (k/chk! "what it read"
+      (and (vocabulary? file got) (fx>= (length-at err 0 128) 0) (= (c/get-field (Rig-rows x) mc "AdModelConfig.num_layers") 1)))
+    (last-error! x)
+    (check-config x h)
+    (destroy! x "destroy after the cancellation" "AD_OK" h)))
+
+;; Create reports the pop that fails after its work is done.
+(def- check-failed-pop ((x Rig)) -> bool !ffi
+  (g/fail! (g/LATE-POP) 1 1 201)
+  (call! x "create without a second pop" "AD_ERR_CUDA" (create x (k/i64s (list 0))))
+  (k/chk! "the error names the pop" (fx>= (string-find (last-error! x) "cuCtxPopCurrent" 0) 0))
+  (g/heal! (g/LATE-POP))
+  t)
+
+;; A thread that is canceled inside pread still closes its files.
+(def- check-canceled-read ((x Rig)) -> bool !ffi
+  (let ((before (open-files)) (file (k/dirty 256 90)) (got (k/i64s (list 0))))
+    (k/chk! "files can be counted" (fx> before 0))
+    (lend! x file got 0 0 0)
+    (t-gate 1)
+    (start! "reading thread" (READ) 0)
+    (await! "the thread reads" (lambda () -> bool (fx= (t-held) 1)))
+    (k/chk! "cancel it" (fx= (t-cancel (READ)) 0))
+    (c-usleep 3000)
+    (t-gate 0)
+    (join! "reading thread" (READ))
+    (k/chk! "whole file, and no file left open" (and (vocabulary? file got) (fx= (open-files) before)))))
+
+;; There are 256 engines at most. The last one works like the first, and its slot can be used again.
+(def- check-all-handles ((x Rig)) -> bool !ffi
+  (g/thin! 1)
+  (let* ((hs (k/listing (lambda ((i i64)) -> any (engine! x (cat "engine " (str i)))) 256)) (last (nth 255 hs)))
+    (check-config x last)
+    (call! x "engine 257" "AD_ERR_OOM" (create x (k/i64s (list 0))))
+    (destroy! x "destroy engine 256" "AD_OK" last)
+    (let ((again (engine! x "engine 256 again")))
+      (k/each (h (cons again (reverse (cdr (reverse hs))))) (destroy! x "destroy every engine" "AD_OK" h))))
+  (g/thin! 0)
+  t)
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (rows (c/load (nth 1 av))) (mode (nth 3 av)))
+    (g/require-names!)
+    (g/bind! (caller))
+    (k/scope
+      (let ((x (make-Rig rows (k/cstr (nth 2 av)) (k/dirty (c/const rows "sizeof AdModelConfig") 90) (run-config rows) (schedule rows)
+                         (slab-plan rows) (k/zbuf 16384) (k/i32s (list 42)))))
+        (check-arguments x)
+        (let ((h (engine! x "engine")))
+          (k/chk! "create restores the caller's context" (context? (caller)))
+          (check-config x h)
+          (check-prepare x h)
+          (check-runs x h)
+          (if (equal mode "full") (check-replays x h) nil)
+          (check-sharing x h))
+        (check-second-device x)
+        (check-canceled-calls x)
+        (check-failed-step x)
+        (check-prepare-again x)
+        (check-pending-cancel x)
+        (check-failed-pop x)
+        (check-canceled-read x)
+        (if (equal mode "brief") nil (check-all-handles x))))
+    (k/chk! "launches, products and captures"
+      (and (fx> (g/seen (g/LAUNCHES)) 50) (fx> (g/seen (g/GEMMS)) 30) (fx>= (g/seen (g/CAPTURES)) 3)))
+    (k/chk! "the caller's context is current" (context? (caller)))
+    (k/chk! "nothing refused or left" (g/clean?))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "DIFFUSION_ABI_OK checks=" (str (k/checks))))
+    0))

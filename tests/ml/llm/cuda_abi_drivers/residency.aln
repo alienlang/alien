@@ -1,0 +1,31 @@
+;;; Thread body of dlclose_driver.aln. It is a library of its own, because only a library takes calls from a thread that
+;;; it did not start.
+
+(extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-thread "pthread_create" ((th c-ptr) (attr c-ptr) (body (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+
+;; Whether f returns the right 32-bit result for each of n (argument, result) pairs at p. Its other arguments are null.
+(def- results? ((f int) (p int) (n i64)) -> bool !ffi
+  (or (fx= n 0)
+      (and (fx= (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr) -> i32) f (ffi-read-i64-fx p 0) 0 0 0 0) (ffi-read-i64-fx p 8))
+           (results? f (+ p 16) (fx- n 1)))))
+
+;; The block a holds the path of a library, the name of a function, the number of pairs and the pairs. The thread loads
+;; the library, makes the calls and closes it. It returns 1 if all is well, 2 for no library, 3 for no function, 4 for a
+;; wrong result or 5 when the library does not close. An error in here gives 0.
+(def visit ((a int)) -> int !ffi
+  (let* ((lib (c-dlopen (ffi-read-ptr a 0) 2)) (f (if (= lib 0) 0 (c-dlsym lib (ffi-read-ptr a 8)))))
+    (cond ((= lib 0) 2)
+          ((= f 0) 3)
+          ((not (results? f (+ a 24) (ffi-read-i64-fx a 16))) 4)
+          ((fx= (c-dlclose lib) 0) 1)
+          (t 5))))
+
+;; Runs visit in a new thread and stores what it returned in the last word of the block, which is at byte end.
+(export-c "residency_check" check ((a c-ptr) (end u32)) -> i32 :on-error -1)
+(def check ((a int) (end i64)) -> i64 !ffi
+  (let ((started (c-thread (+ a end) 0 (ffi-callback visit ((a c-ptr)) -> c-ptr) a)))
+    (if (fx= started 0) (c-join (ffi-read-u64 a end) (+ a end)) started)))

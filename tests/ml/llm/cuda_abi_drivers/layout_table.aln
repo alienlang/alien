@@ -1,0 +1,25 @@
+;;; Writes the offsets, sizes and constants of a C header that a driver asks for, as lines "query|value|size" for
+;;; w36_pure_drivers/c_layout.aln. A query is "Type.member", "sizeof Type", an enumerator or an integer macro.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers layout_table.aln <debug image> <macros> <out> <query>...
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+
+;; The line that answers query q. A name that the header does not define is an error.
+(def- answer ((dw d/Dwarf) (macros (map str str)) (q str)) -> str
+  (let* ((dot (s/index-of q ".")) (type? (s/starts-with q "sizeof "))
+         (r (cond (type? (let ((n (d/size-of dw (sub q 7 (len q))))) (if (null n) nil (cons n 0))))
+                  ((fx> dot 0) (d/field-of dw (sub q 0 dot) (sub q (fx+ dot 1) (len q))))
+                  (t (let ((v (m/macro-int macros (lambda ((n str)) -> (? int) (d/const-of dw n)) q)))
+                       (if (null v) nil (cons v 0)))))))
+    (if (null r) (error (cat "layout table: the header does not define " q)) (cat q "|" (str (car r)) "|" (str (cdr r))))))
+
+(def- answers ((dw d/Dwarf) (macros (map str str)) (qs (list str))) -> (list str)
+  (if (null qs) nil (cons (answer dw macros (car qs)) (answers dw macros (cdr qs)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (cdr (sys-argv))) (dw (d/dwarf-new (d/load-image (nth 0 av))))
+         (macros (m/read-macros (s/split-lines (read-file (nth 1 av))) (map))))
+    (write-file (nth 2 av) (string-join (answers dw macros (cdr (cdr (cdr av)))) "\n"))
+    0))

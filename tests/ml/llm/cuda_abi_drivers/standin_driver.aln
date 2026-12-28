@@ -1,0 +1,145 @@
+;;; Calls the stand-in itself with everything that it must refuse, since the engines should never do so: a handle with one
+;;; wrong bit in its tag, a dead or foreign one, memory outside a block, a kernel with over 64 parameters, and a launch that
+;;; passes a value where the address of its cell belongs.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_abi_drivers.standin :as g)
+
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c cu-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c cu-to-device "cuMemcpyHtoD_v2" ((d u64) (from c-ptr) (n u64)) -> i32)
+(extern-c cu-to-host "cuMemcpyDtoH_v2" ((d c-ptr) (from u64) (n u64)) -> i32)
+(extern-c cu-end-stream "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+(extern-c cu-sync "cuStreamSynchronize" ((s c-ptr)) -> i32)
+(extern-c cu-event-sync "cuEventSynchronize" ((e c-ptr)) -> i32)
+(extern-c cu-push "cuCtxPushCurrent_v2" ((c c-ptr)) -> i32)
+(extern-c cu-pop "cuCtxPopCurrent_v2" ((out c-ptr)) -> i32)
+(extern-c cu-release "cuDevicePrimaryCtxRelease_v2" ((d i32)) -> i32)
+(extern-c cu-load "cuLibraryLoadData"
+  ((out c-ptr) (code c-ptr) (jo c-ptr) (jv c-ptr) (jn u32) (lo c-ptr) (lv c-ptr) (ln u32)) -> i32)
+(extern-c cu-kernel "cuLibraryGetKernel" ((out c-ptr) (lib c-ptr) (name c-str)) -> i32)
+(extern-c cu-launch "cuLaunchKernel"
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+(extern-c lt-desc "cublasLtMatmulDescCreate" ((out c-ptr) (compute i32) (scale i32)) -> i32)
+(extern-c lt-end-desc "cublasLtMatmulDescDestroy" ((d c-ptr)) -> i32)
+(extern-c lt-create "cublasLtCreate" ((out c-ptr)) -> i32)
+(extern-c lt-destroy "cublasLtDestroy" ((h c-ptr)) -> i32)
+
+;; Runs call, which must return status want and count as exactly one refusal, or as none if it is no refusal.
+(defmacro probe! (what want refusals call)
+  `(let* ((was# (g/seen (g/REFUSED))) (rc# ,call))
+     (k/chk! (cat ,what ": status " (str rc#) ", refusals " (str (fx- (g/seen (g/REFUSED)) was#)))
+       (and (fx= rc# ,want) (fx= (fx- (g/seen (g/REFUSED)) was#) ,refusals)))))
+
+;; h with another top byte.
+(def- retagged ((h int) (tag i64)) -> int (+ (mod h 72057594037927936) (* tag 72057594037927936)))
+
+;; Every bit of a handle counts, also after its object is gone.
+(def- check-handles! () -> bool !ffi
+  (let ((s (g/stream!)))
+    (k/each (tag (list 0 179 181 255)) (probe! (cat "stream with top byte " (str tag)) 400 1 (cu-sync (retagged s tag))))
+    (probe! "stream as event" 400 1 (cu-event-sync s))
+    (probe! "stream with a low bit" 400 1 (cu-sync (+ s 1)))
+    (probe! "stream" 0 0 (cu-sync s))
+    (g/bind! (g/primary 1))
+    (probe! "stream of another context" 400 1 (cu-sync s))
+    (g/bind! (g/context 4))
+    (probe! "no primary context" 201 1 (cu-sync 0))
+    (g/bind! (g/primary 0))
+    (g/end-stream! s)
+    (probe! "dead stream" 400 1 (cu-end-stream s))))
+
+;; Copies must stay inside one live block, and bring back what they took there.
+(def- check-memory! () -> bool !ffi
+  (let ((p (g/alloc! 64)) (from (k/cstr "tagged memory")) (to (k/dirty 14 90)))
+    (probe! "to the end of the block" 0 0 (cu-to-device (+ p 50) from 14))
+    (probe! "from the end of the block" 0 0 (cu-to-host to (+ p 50) 14))
+    (k/chk! "round trip" (k/same-bytes? from to 14))
+    (probe! "one byte past the block" 400 1 (cu-to-device (+ p 51) from 14))
+    (probe! "one byte before the block" 400 1 (cu-to-device (- p 1) from 14))
+    (probe! "address with top byte 0xb5" 400 1 (cu-to-device (retagged p 181) from 14))
+    (probe! "address without a tag" 400 1 (cu-to-device (retagged p 0) from 14))
+    (probe! "free inside a block" 400 1 (cu-free (+ p 16)))
+    (g/free! p)
+    (probe! "second free" 400 1 (cu-free p))
+    (probe! "copy from a freed block" 400 1 (cu-to-host to p 14))
+    (probe! "no bytes" 400 1 (cu-alloc to 0))))
+
+;; PTX for one kernel of n .s32 parameters after an address and a 64-bit number, for blocks of 128 threads.
+(def- ptx ((target str) (n i64)) -> str !ffi
+  (cat ".version 7.0\n.target " target "\n.address_size 64\n.visible .entry probe(\n.param .u64 a,\n.param .s64 b"
+       (string-join (k/listing (lambda ((i i64)) -> any (cat ",\n.param .s32 p" (str i))) n) "")
+       "\n)\n.reqntid 128, 1, 1 {\nret;\n}\n"))
+;; Status of a library load, over the cell out.
+(def- load ((out int) (text str)) -> i64 !ffi (cu-load out (k/cstr text) 0 0 0 0 0 0))
+
+(def- check-libraries! ((cell int)) -> bool !ffi
+  (probe! "no PTX" 200 1 (load cell "no ptx"))
+  (probe! "code for sm_90a" 209 1 (load cell (ptx "sm_90a" 1)))
+  (probe! "65 parameters" 218 1 (load cell (ptx "sm_80" 63)))
+  (probe! "64 parameters" 0 0 (load cell (ptx "sm_80" 62)))
+  (probe! "one kernel twice" 218 1 (load cell (cat (ptx "sm_80" 1) (ptx "sm_80" 1)))))
+
+;; A launch reads each value through the address of its cell. A cell must be on the host, and an address on the device.
+(def- check-launches! ((cell int)) -> bool !ffi
+  (probe! "library" 0 0 (load cell (ptx "sm_80" 1)))
+  (let ((lib (ffi-read-ptr cell 0)) (p (g/alloc! 64)) (s (g/stream!)))
+    (probe! "name without its last letter" 500 1 (cu-kernel cell lib "prob"))
+    (probe! "name in another library" 400 1 (cu-kernel cell s "probe"))
+    (probe! "kernel" 0 0 (cu-kernel cell lib "probe"))
+    (let* ((f (ffi-read-ptr cell 0)) (values (k/i64s (list (+ p 8) -2 -1)))
+           (cells (k/i64s (list values (+ values 8) (+ values 16)))))
+      (probe! "launch" 0 0 (cu-launch f 2 3 4 128 1 1 512 s cells 0))
+      (k/chk! "values of the launch" (g/launched? "probe" (list 2 3 4 128 1 1 512) (list (+ p 8) 18446744073709551614 4294967295)))
+      (k/each (r (list (vec "zero grid" 0 1 128 0) (vec "grid over 65535 rows" 1 65536 128 0) (vec "block unlike .reqntid" 1 1 64 0)
+                       (vec "over 48 KiB of shared memory" 1 1 128 49153)))
+        (probe! (at r 0) 1 1 (cu-launch f (at r 1) (at r 2) 1 (at r 3) 1 1 (at r 4) s cells 0)))
+      (probe! "no parameters" 1 1 (cu-launch f 1 1 1 128 1 1 0 s 0 0))
+      (probe! "values in place of their cells" 1 1 (cu-launch f 1 1 1 128 1 1 0 s values 0))
+      (k/w! values 0 cells)
+      (probe! "host address as address" 1 1 (cu-launch f 1 1 1 128 1 1 0 s cells 0))
+      (k/w! values 0 (+ p 64))
+      (probe! "address past its block" 1 1 (cu-launch f 1 1 1 128 1 1 0 s cells 0))
+      (k/w! values 0 0)
+      (probe! "null address" 0 0 (cu-launch f 1 1 1 128 1 1 0 s cells 0))
+      (probe! "library as kernel" 400 1 (cu-launch lib 1 1 1 128 1 1 0 s cells 0)))
+    (g/end-stream! s)
+    (g/free! p)))
+
+;; A stack takes 15 pushes, and pops give back the contexts in order. Releases need a retain.
+(def- check-contexts! ((cell int)) -> bool !ffi
+  (k/times (i 0 15) (probe! "push" 0 0 (cu-push (g/context (fx+ i 2)))))
+  (probe! "16th push" 201 1 (cu-push (g/context 2)))
+  (k/times (i 0 15)
+    (probe! "pop" 0 0 (cu-pop cell))
+    (k/chk! "popped context" (= (ffi-read-ptr cell 0) (g/context (fx- 16 i)))))
+  (probe! "pop of the last context" 201 1 (cu-pop cell))
+  (probe! "push of a host address" 201 1 (cu-push cell))
+  (probe! "release without a retain" 201 1 (cu-release 0)))
+
+;; An injected failure lets calls through, fails some and then ends. A descriptor destroyed twice is counted.
+(def- check-failures! ((cell int)) -> bool !ffi
+  (g/fail! (g/STREAM-SYNC) 1 2 700)
+  (k/each (want (list 0 700 700 0)) (probe! "synchronize" want 0 (cu-sync 0)))
+  (probe! "descriptor" 0 0 (lt-desc cell 1 1))
+  (probe! "destroy it" 0 0 (lt-end-desc (ffi-read-ptr cell 0)))
+  (probe! "destroy it again" 0 0 (lt-end-desc (ffi-read-ptr cell 0)))
+  (k/chk! "second destruction" (fx= (g/seen (g/DEAD-DESCS)) 1))
+  (probe! "cuBLASLt" 0 0 (lt-create cell))
+  (probe! "cuBLASLt handle as descriptor" 400 1 (lt-end-desc (ffi-read-ptr cell 0)))
+  (probe! "end cuBLASLt" 0 0 (lt-destroy (ffi-read-ptr cell 0))))
+
+(def main () -> i64 (!io !ffi)
+  (g/require-names!)
+  (g/bind! (g/primary 0))
+  (k/scope
+    (let ((cell (k/dirty 8 90)))
+      (check-handles!)
+      (check-memory!)
+      (check-libraries! cell)
+      (check-launches! cell)
+      (check-contexts! cell)
+      (check-failures! cell)))
+  (k/chk! "all memory freed" (and (fx= (g/seen (g/LIVE-DEV)) 0) (fx= (k/live-blocks) 0)))
+  (print (cat "STANDIN_OK checks=" (str (k/checks))))
+  0)
