@@ -827,6 +827,12 @@
                      "}"))))
           (vec 0 "" "")))))
 
+  ;; Compile one generated JNI C file to a PIC object, so that each leaf mutant only links it.
+  (def- compile-jni-c ((cc str) (wd str) (root str) (jh str) (c str) (o str)) !exec
+    (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-fPIC"
+                       (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
+                       (cat "-I" wd) (cat "-I" (sh/path-join root "ext/touch/core")) "-c" c "-o" o) ""))
+
   ;; Build and audit the instrumented JNI shared object; return `(vec rc so link-prefix)`.
   (def- build-jni-so ((root str) (wd str) (host-obj str) (cc str) (jh str)) (!io !fs !fs-ro !exec)
     (let* ((jni-dir (sh/path-join wd "jni"))
@@ -839,9 +845,9 @@
            (and-c (sh/path-join wd "am_android_leaf_jni.c"))
            (lib-dir (sh/path-join root "lib"))
            (arun (sh/path-join root "build/alien-run"))
-           (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-fPIC" "-shared"
-                       (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
-                       (cat "-I" wd) (cat "-I" (sh/path-join root "ext/touch/core")) jni-c and-c and-obj))
+           (jni-o (sh/path-join wd "am_sdk_jni.o"))
+           (and-o (sh/path-join wd "am_android_leaf_jni.o"))
+           (link (list cc "-shared" jni-o and-o and-obj))
            (r-so (chain-rc!
                    (sh/exec-cmd
                      (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target"
@@ -852,6 +858,8 @@
                    (sh/exec-cmd (list arun "--lib-dir" lib-dir (sh/path-join sdk-dir "gen_sdk_jni.aln") jni-c) "")
                    (check-jni-hardening jni-c)
                    (count-jni-crossings jni-c)
+                   (compile-jni-c cc wd root jh jni-c jni-o)
+                   (compile-jni-c cc wd root jh and-c and-o)
                    (sh/exec-cmd (append link (list host-obj "-o" so)) ""))))
       (if (not (fx= (at r-so 0) 0))
         (progn (print-err (cat "[FAIL] JNI .so compile:\n" (at r-so 1) (at r-so 2))) (vec -1 so link))

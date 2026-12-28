@@ -5,6 +5,7 @@
   (import str :as s)
   (import android_sdk_leaf_s_fixtures_c :as deco)
   (import android_sdk_leaf_s_style_c11_fixtures :only (src-lines mutant-specs))
+  (import helpers.jvm_startup :as jdk)
   (export c11-unit-src-13 jvm-runner-part-26 jvm-runner-part-27 jvm-runner-part-28 jvm-runner-part-29
           jvm-runner-part-30 jvm-runner-part-31 check-style-mutants check-draw-mutants)
 
@@ -197,13 +198,15 @@
     (let* ((_ (sh/mkdir-p dir))
            (mj (sh/path-join dir name))
            (_ (write-file mj src))
-           (r (sh/exec-cmd (list javac "-cp" cls "-d" dir mj) "")))
+           (r (sh/exec-cmd (cons javac (append (jdk/fast-javac-flags) (list "-cp" cls "-d" dir mj))) "")))
       (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK host build: " (at r 1) (at r 2))) -1))))
 
   ;; Require the raw exit (negative signals never match), exact probe marker and no stderr diagnostics.
   (def- jvm-probe-run ((java str) (cls str) (so str) (mode str) (code str)) -> bool (!io !exec)
-    (let* ((r (sys-exec (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls
-                              "com.alien.touch.sdk.SdkLeafJvmRunner" mode) ""))
+    (let* ((r (sys-exec (cons java
+                              (append (jdk/fast-java-flags)
+                                      (list "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls
+                                            "com.alien.touch.sdk.SdkLeafJvmRunner" mode))) ""))
            (want (cat (if (equal mode "draw") "DRAW " "STYLE ") code "\n"))
            ;; JDK 8's launcher can emit this exact line before main, even for a no-op class.
            (jdk8 (cat "WARNING in native method: JNI call made without checking exceptions when required to from "

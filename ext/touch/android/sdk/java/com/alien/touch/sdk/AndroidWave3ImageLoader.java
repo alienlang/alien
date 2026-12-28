@@ -72,7 +72,7 @@ final class AndroidWave3ImageLoader {
     private final AlienImageLruCache cache = new AlienImageLruCache();
     private final Map<AlienImageLruCache.Key, List<PendingRequest>> waiters =
         new HashMap<AlienImageLruCache.Key, List<PendingRequest>>();
-    private final ExecutorService executor;
+    final ExecutorService executor;
     private final long instanceGen;
     private volatile long policyGen = 1L;
     private volatile Set<String> allowedHosts = Collections.emptySet();
