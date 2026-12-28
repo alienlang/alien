@@ -1,0 +1,86 @@
+;;; tests/tooling/pkg_alone_test.aln -- timing files of tests/run_pkg_test.aln run alone, and none gets lost.
+;;; Usage: build/alien-run --lib-dir lib tests/tooling/pkg_alone_test.aln
+;;; Each case starts a copy of the runner whose pool returns prepared worker output, so no suite is built. The queued
+;;; programs are small shell scripts that log when they start and end.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replaces the only occurrence of from in src, or raises: a plant that misses must not pass as a case.
+(def- swap ((src str) (from str) (to str)) -> str
+  (let ((i (s/index-of src from)))
+    (if (or (fx< i 0) (fx>= (s/index-of (sub src (fx+ i 1) (len src)) from) 0))
+      (error (cat "pkg_alone_test: not exactly one occurrence of " from))
+      (cat (sub src 0 i) to (sub src (fx+ i (len from)) (len src))))))
+
+;; The runner source with a pool that returns the text of out-file as the output of the suite cidr, beside datetime.
+(def- fake-pool ((src str) (cidr-out str) (datetime-out str)) -> str
+  (swap src "(results (sh/run-parallel jobs job-list))"
+    (cat "(results (list (vec (vec \"cidr\" \"\") 0 (read-file \"" cidr-out "\") \"\" 1)"
+         " (vec (vec \"datetime\" \"\") 0 (read-file \"" datetime-out "\") \"\" 1)))")))
+
+;; A worker's output: an own summary, a stray line of a test, plus one [QUEUED] line in mode per binary in bins.
+(def- worker-out ((file str) (label str) (mode str) (bins (list str)) (acc str)) -> str
+  (if (null bins)
+    (cat acc "[QUEUED]\tby a test\n=== Test Summary: 3 passed, 0 failed ===\n")
+    (worker-out file label mode (cdr bins)
+      (cat acc (string-join (list "[QUEUED]" file (car bins) "" "TIMING_OK" label mode) "\t") "\n"))))
+
+;; Writes an executable script that logs its start and end around body.
+(def- script ((dir str) (name str) (body str)) -> str (!fs !exec)
+  (let ((path (sh/path-join dir name)))
+    (if (and (write-file path (cat "#!/bin/sh\necho start-" name " >> " dir "/log\n/bin/sleep 0.1\n" body "\necho end-" name " >> " dir "/log\n"))
+             (sh/chmod "0755" path))
+      path
+      (error (cat "pkg_alone_test: cannot write " path)))))
+
+;; Runs one copy of the runner with bins queued for cidr in mode and for datetime in o2. Returns (exit-code output log).
+(def- run-case-in ((dir str) (src str) (mode str) (cidr (list str)) (datetime (list str))) -> (tuple i64 str str) (!io !fs !fs-ro !exec)
+  (let* ((c (sh/path-join dir "cidr.out")) (d (sh/path-join dir "datetime.out")) (copy (sh/path-join dir "runner.aln"))
+         (_ (write-file (sh/path-join dir "log") ""))
+         (_ (write-file c (worker-out "tests/stdlib/net/cidr_scale_test.aln" "cidr timing" mode cidr "")))
+         (_ (write-file d (worker-out "tests/stdlib/text/datetime_cron_time.aln" "datetime timing" "o2" datetime "")))
+         (_ (write-file copy (fake-pool src c d)))
+         (r (sh/exec-timeout 120 nil (list "build/alien-run" "--lib-dir" "lib" copy "--jobs" "2" "cidr" "datetime") "")))
+    (vec (at r 0) (cat (at r 1) (at r 2)) (read-file (sh/path-join dir "log")))))
+
+;; run-case-in with the listed mode of cidr.
+(def- run-case ((dir str) (src str) (cidr (list str)) (datetime (list str))) -> (tuple i64 str str) (!io !fs !fs-ro !exec)
+  (run-case-in dir src "o2" cidr datetime))
+
+;; Prints one check and returns its failure count: the exit code and every text of wants must match.
+(def- chk ((label str) (rc i64) (wants (list str)) (seen (tuple i64 str str))) -> i64 !io
+  (cond
+    ((not (fx= (at seen 0) rc)) (print (cat "[FAIL] " label ": exit " (str (at seen 0)) "\n" (at seen 1))) 1)
+    ((null wants) (print (cat "[PASS] " label)) 0)
+    ((s/contains (at seen 1) (car wants)) (chk label rc (cdr wants) seen))
+    (t (print (cat "[FAIL] " label ": no \"" (car wants) "\" in\n" (at seen 1))) 1)))
+
+;; All cases in the private directory dir. Returns the number of failures.
+(def- cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "tests/run_pkg_test.aln"))
+         (a (script dir "a" "echo TIMING_OK")) (b (script dir "b" "echo TIMING_OK"))
+         (slow (script dir "slow" "echo 'FAIL: took 11 ms (limit 10)'")) (dead (script dir "dead" "echo TIMING_OK; exit 3"))
+         (skip (script dir "skip" "echo 'SKIP: no tool'"))
+         (good (run-case dir src (list a) (list b)))
+         (lost (swap src "(sh/run-parallel 1 (alone-jobs queue cwd secs))" "nil"))
+         (serial (equal (at good 2) "start-a\nend-a\nstart-b\nend-b\n")))
+    (fx+ (chk "two queued runs pass and count" 0 (list "[PASS] cidr timing" "=== Alone: 2 passed, 0 failed" "Parallel Summary: 8 passed, 0 failed") good)
+    (fx+ (if serial (progn (print "[PASS] the second run starts after the first one ended") 0)
+           (progn (print (cat "[FAIL] the runs overlapped or are missing:\n" (at good 2))) 1))
+    (fx+ (chk "a run over its limit fails the suite" 1 (list "[FAIL] datetime timing: missing TIMING_OK" "took 11 ms" "1 passed, 1 failed") (run-case dir src (list a) (list slow)))
+    (fx+ (chk "a run that exits non-zero fails" 1 (list "[FAIL] cidr timing: execution exited non-zero (3)") (run-case dir src (list dead) (list b)))
+    (fx+ (chk "a missing program fails" 1 (list "[FAIL] cidr timing") (run-case dir src (list (sh/path-join dir "absent")) (list b)))
+    (fx+ (chk "a run that only skips fails" 1 (list "[FAIL] cidr timing") (run-case dir src (list skip) (list b)))
+    (fx+ (chk "a listed file that nobody queued fails" 1
+              (list "[FAIL] tests/stdlib/text/datetime_cron_time.aln: the modes o2 must be queued to run alone, but got: ") (run-case dir src (list a) nil))
+    (fx+ (chk "the right number of runs in another mode fails" 1 (list "cidr_scale_test.aln: the modes o2 must be queued to run alone, but got: o1")
+              (run-case-in dir src "o1" (list a) (list b)))
+    (fx+ (chk "a file queued twice fails" 1 (list "but got: o2 o2") (run-case dir src (list a b) (list b)))
+         (chk "a queued run that never ran fails" 1 (list "never ran" "0 passed, 2 failed") (run-case dir lost (list a) (list b))))))))))))))
+
+;; Entry point: 0 when every case holds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (sh/with-temp-dir "pkg_alone_test" cases)))
+    (print (if (fx= fails 0) "PKG_ALONE_OK" (cat "[FAIL] pkg_alone_test: " (str fails) " check(s)")))
+    (if (fx= fails 0) 0 1)))

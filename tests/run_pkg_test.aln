@@ -1008,7 +1008,72 @@
 ;; Compiles and runs file's main in every mode of modes (extra CLI flags such as --caps none), requiring marker.
 ;; The plain and GC64K runs of one optimization level share a single binary; see mode-exec.
 (def run-modes (repo-dir alien label file extra marker modes tally) (!io !fs-ro !exec !try)
-  (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))
+  (let ((dir (alone-dir)))
+    (if (and (fx> (len dir) 0) (alone-file-p file (alone-files)))
+      (alone-queue-modes repo-dir alien label file extra marker modes dir tally)
+      (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))))
+
+;; Timing files that run alone. The pool runs more compiler threads than a CI runner has CPUs, so inside it these files
+;; fail without any slowdown in the code. A file belongs here when a native CI run took it over its limit or a clock
+;; five times as fast fails it. One that fails by a tenfold clock belongs here too while its runs take under 5 s in all.
+;; A parallel run builds them in the pool, then runs them one at a time after it. Limits and tests stay as they are.
+;; Each entry is (section file modes-in-full modes-in-fast): a change to the row or its modes must change the entry too.
+(def- alone-files () -> (list (tuple str str str str))
+  (list (vec "pdf" "tests/stdlib/formats/pdf_hostile_test.aln" "o1 o2 o1gc o2gc" "o2 o2gc")
+        (vec "pdf" "tests/stdlib/formats/pdf_r68_regress_test.aln" "o1 o2 o1gc o2gc" "o2 o2gc")
+        (vec "audio" "tests/stdlib/media/audio_hostile_test.aln" "o1 o2 o2gc" "o1 o2 o2gc")
+        (vec "cbor" "tests/stdlib/codec/cbor_scale_test.aln" "o1 o2" "o1 o2")
+        (vec "jsonpath" "tests/stdlib/formats/jsonpath_dos_time.aln" "o1 o2" "o1 o2")
+        (vec "yaml" "tests/stdlib/formats/yaml_bomb_time.aln" "o1 o2" "o1 o2")
+        (vec "graphql" "tests/stdlib/formats/graphql_dos_time.aln" "o1 o2" "o1 o2")
+        (vec "markdown" "tests/stdlib/formats/markdown_redos_test.aln" "o1 o2" "o1 o2")
+        (vec "protobuf" "tests/stdlib/codec/protobuf_bomb_time.aln" "o1 o2" "o1 o2")
+        (vec "protobuf" "tests/stdlib/codec/protobuf_dos_time.aln" "o1 o2" "o1 o2")
+        (vec "uri" "tests/stdlib/net/uri_scale_test.aln" "o2" "o2")
+        (vec "cidr" "tests/stdlib/net/cidr_scale_test.aln" "o2" "o2")
+        (vec "asn1" "tests/asn1_scale_test.aln" "o2" "o2")
+        (vec "cron" "tests/stdlib/text/cron_scale_test.aln" "o2" "o2")
+        (vec "datetime" "tests/stdlib/text/datetime_cron_time.aln" "o2" "o2")))
+
+;; The directory for binaries that wait for the end of the pool, or "" in a worker that has no pool around it.
+(def- alone-dir () -> str !exec
+  (or (sh/getenv "ALIEN_PKG_ALONE_DIR") ""))
+
+;; True when file is one of the timing files.
+(def- alone-file-p ((file str) (entries (list (tuple str str str str)))) -> bool
+  (cond ((null entries) nil) ((equal (at (car entries) 1) file) t) (t (alone-file-p file (cdr entries)))))
+
+;; "" when every timing file belongs to a section that `all` dispatches, else the problem. A renamed or split section
+;; would otherwise leave its files out of the check in alone-missing.
+(def- alone-list-problem ((entries (list (tuple str str str str))) (sections (list str))) -> str
+  (cond ((null entries) "")
+        ((not (member (at (car entries) 0) sections))
+         (cat (at (car entries) 1) " is listed under " (at (car entries) 0) ", which `all` does not dispatch"))
+        (t (alone-list-problem (cdr entries) sections))))
+
+;; Builds file once per optimization level into dir and prints one [QUEUED] line per mode for the parent, which reads
+;; the lines after the pool. A build that fails counts as a failure of its mode here. A successful one adds nothing to
+;; the tally, because the parent counts the run. A row with runtime flags isn't queued, so alone-missing reports it.
+(def- alone-queue-modes (repo-dir alien label file extra marker modes dir tally) (!io !fs-ro !exec !try)
+  (cond
+    ((null modes) tally)
+    ((not (and (mode-safe-flags-p extra t) (null (mode-runtime-flags extra nil))))
+     (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))
+    (t
+     (let* ((flags (mode-flags (car modes)))
+            (desc (cat label " " (mode-label (car modes))))
+            (bin (sh/path-join dir (cat (sh/basename file) (car flags))))
+            (res (if (sh/file-p bin)
+                   (vec 0 "" "")
+                   (sh/exec-in-dir repo-dir nil
+                     (append (list alien (car flags)) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin))) "")))
+            (built (and (fx= (at res 0) 0) (sh/file-p bin)))
+            (gc (if (null (cdr flags)) "" "65536")))
+       (if built
+         (print (string-join (list "[QUEUED]" file bin gc marker desc (str (car modes))) "\t"))
+         (print (cat "[FAIL] " desc ": build failed (" (str (at res 0)) ")\n" (s/rstrip-nl (cat (at res 1) (at res 2))))))
+       (alone-queue-modes repo-dir alien label file extra marker (cdr modes) dir
+         (if built tally (cons (car tally) (fx+ (cdr tally) 1))))))))
 
 ;; The four standard test modes.
 ;; True when fast tier (--fast / ALIEN_PKG_FAST=1) is active (-O2 + -O2 GC64K; omits -O1 & QEMU aarch64).
@@ -4665,6 +4730,7 @@
       "JSON_MEM_OK" (mem 100663296 536870912 0)
       (o1gc o2gc))
     (rt run-startup-faults)
+    (r run-alone-test)
     (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
       ("ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines") "SSE_MEM_OK" (mem 100663296 1073741824 0)
       (o1 o2)))))
@@ -7095,17 +7161,22 @@
         (if (fx> (len media) 0)
           (cat "media section mapping: " media)
           (let ((split (split-mapping-problem)))
-            (if (fx> (len split) 0) (cat "suite split mapping: " split) "")))))))
+            (if (fx> (len split) 0)
+              (cat "suite split mapping: " split)
+              (let ((alone (alone-list-problem (alone-files) (expand-sections-loop (list "all") (map) nil))))
+                (if (fx> (len alone) 0) (cat "timing files: " alone) "")))))))))
 
 ;; Faults planted in a copy of this file, (text replacement error): an umbrella inside `all`, which would expand forever,
-;; a row that names its suite twice, and a row that both halves of its suite would run.
+;; a row that names its suite twice, a row that both halves of its suite would run, and a timing file under an unknown suite.
 (def- startup-faults () -> (list (list str))
   '(("\"xlsx\" \"raster\" \"x509\" \"gif\")" "\"xlsx\" \"raster\" \"x509\" \"gif\" \"all\")"
      "suite split mapping: all-individual-sections names the umbrella all")
     ("(sec (list \"zstd\" \"zstd_b\")" "(sec (list \"zstd\" \"zstd\" \"zstd_b\")"
      "suite split mapping: the row zstd|zstd|zstd_b names zstd more than once")
     ("(sec (list \"zstd\" \"zstd_b\")" "(sec (list \"zstd\" \"zstd_a\" \"zstd_b\")"
-     "suite split mapping: a row of zstd|zstd_a|zstd_b runs 2 times in the parts of all")))
+     "suite split mapping: a row of zstd|zstd_a|zstd_b runs 2 times in the parts of all")
+    ("(vec \"cidr\" \"tests/" "(vec \"cidr_old\" \"tests/"
+     "timing files: tests/stdlib/net/cidr_scale_test.aln is listed under cidr_old, which `all` does not dispatch")))
 
 ;; Runs cmd, which starts a faulty copy of this file, with each argument list of modes. Requires exit 1 and the
 ;; [FAIL] line alone on stderr.
@@ -7138,6 +7209,11 @@
 ;; Checks that a fault in the suite tables stops every way to start this runner.
 (def run-startup-faults (repo-dir tmp-dir tally) (!io !fs !exec)
   (run-startup-fault-list repo-dir tmp-dir (startup-faults) tally))
+
+;; Checks with prepared worker output that no timing file that has to run alone gets lost.
+(def run-alone-test (repo-dir tally) (!io !exec)
+  (run-marker-check repo-dir "timing files run alone and none gets lost"
+    (list "build/alien-run" "--lib-dir" "lib" "tests/tooling/pkg_alone_test.aln") nil "PKG_ALONE_OK" tally))
 
 ;; Select every section whose 0-based index satisfies `idx mod n == k` (deterministic round-robin sharding).
 (def- shard-sections-loop ((xs (list str)) (idx i64) (k i64) (n i64) (acc (list str))) -> (list str)
@@ -7366,12 +7442,79 @@
             (report-par-results (cdr results) step-dir checks (fx+ pass (if (fx> sp 0) sp 0))
                                 (fx+ fail (if (fx> sf 0) sf 1)) (fx+ bad-secs 1) (car sk) (cdr sk))))))))
 
+;; The fields of every [QUEUED] line that the section workers printed, in the order of the results. A line with another
+;; number of fields is output of a test, not a run.
+(def- alone-queued ((lines (list str)) (results (list (tuple (tuple str str) i64 str str i64))) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((pairp lines)
+     (let ((fields (s/split-char (car lines) 9)))
+       (alone-queued (cdr lines) results
+         (if (and (fx= (len fields) 7) (equal (car fields) "[QUEUED]")) (cons (cdr fields) acc) acc))))
+    ((null results) (reverse acc))
+    (t (alone-queued (s/split-lines (at (car results) 2)) (cdr results) acc))))
+
+;; One job per queued run, for a pool of one worker. A run gets secs seconds.
+(def- alone-jobs ((queue (list (list str))) (cwd str) (secs i64)) -> (list any)
+  (if (null queue)
+    nil
+    (let* ((q (car queue)) (gc (nth 2 q)))
+      (cons (vec (nth 0 q) (append (list (nth 1 q) "--call" "main") (if (equal gc "") nil (list "--gc-size" gc))) nil cwd secs)
+            (alone-jobs (cdr queue) cwd secs)))))
+
+;; Judges each result like a run in the pool, as (passed failed skip-lines). Every queued run needs a result and a
+;; verdict of its own: one that is absent, or that only skipped, is a failure.
+(def- alone-judge ((queue (list (list str))) (results (list (tuple str i64 str str i64))) (acc (tuple i64 i64 i64))) -> (tuple i64 i64 i64) !io
+  (if (null queue)
+    acc
+    (let* ((desc (nth 4 (car queue)))
+           (r (if (null results) (vec "" 127 "" "never ran" 0) (car results)))
+           (v (check-exec-result desc (vec (at r 1) (at r 2) (at r 3)) (nth 3 (car queue)) nil (cons 0 0)))
+           (none (fx= (fx+ (car v) (cdr v)) 0)))
+      (if none (print (cat "[FAIL] " desc ": skipped, but a timing run must pass or fail")) nil)
+      (alone-judge (cdr queue) (if (null results) nil (cdr results))
+        (vec (fx+ (at acc 0) (car v)) (fx+ (at acc 1) (if none 1 (cdr v)))
+             (fx+ (at acc 2) (len (skip-lines (cat (at r 2) (at r 3))))))))))
+
+;; The names of the modes in which runs of file are queued, in order.
+(def- alone-modes ((file str) (queue (list (list str)))) -> (list str)
+  (cond ((null queue) nil)
+        ((equal (nth 0 (car queue)) file) (cons (nth 5 (car queue)) (alone-modes file (cdr queue))))
+        (t (alone-modes file (cdr queue)))))
+
+;; Fails each timing file of a dispatched section whose queued modes are not the listed ones, so a removed or renamed
+;; row, a lost or exchanged mode or a worker that did not queue can't pass unnoticed. Returns the number of failures.
+(def- alone-missing ((entries (list (tuple str str str str))) (sections (list str)) (fast bool) (queue (list (list str))) (fails i64)) -> i64 !io
+  (if (null entries)
+    fails
+    (let* ((e (car entries))
+           (want (at e (if fast 3 2)))
+           (got (string-join (alone-modes (at e 1) queue) " "))
+           (bad (and (member (at e 0) sections) (not (equal got want)))))
+      (if bad (print (cat "[FAIL] " (at e 1) ": the modes " want " must be queued to run alone, but got: " got)) nil)
+      (alone-missing (cdr entries) sections fast queue (if bad (fx+ fails 1) fails)))))
+
+;; Runs the queued timing binaries one at a time now that the pool is empty, each under 300 s or the section limit if
+;; that is shorter. Returns (passed failed skip-lines).
+(def- run-alone ((results (list (tuple (tuple str str) i64 str str i64))) (sections (list str)) (fast bool) (cwd str))
+    -> (tuple i64 i64 i64) (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns)) (limit (section-timeout-s)) (secs (if (fx< limit 300) limit 300))
+         (queue (alone-queued nil results nil))
+         (missing (alone-missing (alone-files) sections fast queue 0))
+         (_ (if (pairp queue) (print (cat "=== Running " (str (len queue)) " timing checks alone ===")) nil))
+         (sums (alone-judge queue (sh/run-parallel 1 (alone-jobs queue cwd secs)) (vec 0 missing 0))))
+    (if (pairp queue)
+      (print (cat "=== Alone: " (str (at sums 0)) " passed, " (str (at sums 1)) " failed ("
+                  (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms) ==="))
+      nil)
+    sums))
+
 ;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
 ;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed.
 (def- run-parallel-sections ((sections (list str)) (excl (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (expanded (expand-sections-loop sections (map) nil))
-         (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0"))))
+         (alone (or (sh/mktemp-dir "pkg_alone") ""))
+         (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0")) (cons "ALIEN_PKG_ALONE_DIR" alone)))
          (cwd (or (sh/cwd) "."))
          (step-dir (or (sh/mktemp-dir "pkg_steps") ""))
          (job-list (build-par-jobs (car (sys-argv)) env cwd step-dir (section-timeout-s) expanded excl cmap nil))
@@ -7379,9 +7522,12 @@
                         (str jobs) (if fast ", --fast: -O2 + GC64K" ", --full") ") ===")))
          (results (sh/run-parallel jobs job-list))
          (checks (equal (or (sh/getenv "PKG_TEST_LIST_CHECKS") "") "1"))
-         (agg (report-par-results results step-dir checks 0 0 0 (map) 0))
+         (pool (report-par-results results step-dir checks 0 0 0 (map) 0))
          (_ (if (fx> (len step-dir) 0) (sh/rm-rf step-dir) nil))
-         (skips (at agg 3))
+         (timed (run-alone results expanded fast cwd))
+         (_ (if (fx> (len alone) 0) (sh/rm-rf alone) nil))
+         (agg (vec (fx+ (at pool 0) (at timed 0)) (fx+ (at pool 1) (at timed 1)) (at pool 2)))
+         (skips (fx+ (at pool 3) (at timed 2)))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
     (print (cat "=== Parallel Summary: " (str (at agg 0)) " passed, " (str (at agg 1))
                 " failed, " (str skips) " skipped across " (str (len expanded)) " suites (" (str ms) " ms) ==="))
@@ -7404,7 +7550,7 @@
          (inner-args (if (fx> cid 0)
                        (cons "--inner-chunk" (cons (str cid) tail))
                        (cons "--inner" tail)))
-         (h (proc-spawn (cons env-bin (cons flag-env (cons (car (sys-argv)) inner-args)))))
+         (h (proc-spawn (cons env-bin (cons flag-env (cons "ALIEN_PKG_ALONE_DIR=" (cons (car (sys-argv)) inner-args))))))
          (res (stream-inner h (map) -1 0))
          (rc (proc-wait h)))
     (cond
