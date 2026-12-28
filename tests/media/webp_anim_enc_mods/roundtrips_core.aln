@@ -9,7 +9,7 @@
   (import webp_anim_enc_mods.fixtures :only (chk mk-solid-rgba mk-solid-rgb decode-fold-frames))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Core round-trip tests (1x1 VP8L, 1080p preset-0, 1x1 VP8, mixed orders)
+  ;; 2. Core round-trip tests (1x1 VP8L, 1x1 VP8, mixed orders)
   ;; ---------------------------------------------------------------------------
 
   ;; Tests default-options 1x1 VP8L, 1x1 lossy VP8, and mixed [VP8L, VP8] / [VP8, VP8L].
