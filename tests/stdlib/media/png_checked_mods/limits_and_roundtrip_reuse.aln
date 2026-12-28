@@ -1,0 +1,49 @@
+;;; tests/stdlib/media/png_checked_mods/limits_and_roundtrip_reuse.aln -- Zero-alloc spin, non-zero offset roundtrip, metadata reuse and Result API.
+
+(module png_checked_mods.limits_and_roundtrip_reuse
+  (import result :as res)
+  (import png_checked :as png)
+  (import png_checked_mods.helpers :only (u8-str u8-zeros make-ihdr-data build-png))
+  (export spin-zero-alloc test-roundtrip-and-meta-reuse)
+
+  ;; Spin zero-alloc validate-into + encode-into for `n` iterations reusing `buf` and `meta`.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      meta
+      (let* (((b1 !u8-vec) (png/png-encode-1x1-rgba-into (fxand i 255) 128 64 255 buf 0))
+             ((m1 !i64-vec) (png/png-validate-into b1 0 73 0 16 256 1024 16 1024 1024 meta)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+  ;; Test encode-validate roundtrip at zero and non-zero offsets, meta reuse/clear, and Result API.
+  (def test-roundtrip-and-meta-reuse () -> bool
+    (let* ((dst (png/png-encode-1x1-rgba-into 255 128 64 200 (u8-vec-make 80 170) 7))
+           ((m0 !i64-vec) (png/png-validate-into dst 7 80 0 16 256 1024 16 1024 1024 (png/png-meta-new)))
+           (rc0 (png/png-meta-rc m0))
+           (w0 (i64-vec-ref m0 1)) (h0 (i64-vec-ref m0 2)) (bd0 (i64-vec-ref m0 3))
+           (ct0 (i64-vec-ref m0 4)) (im0 (i64-vec-ref m0 5)) (dec0 (i64-vec-ref m0 6))
+           (ch0 (i64-vec-ref m0 7)) (id0 (i64-vec-ref m0 8)) (pt0 (i64-vec-ref m0 9))
+           ;; Error overwrites all 10 slots of reused meta cleanly
+           ((m1 !i64-vec) (png/png-validate-into (u8-str "not-a-png") 0 9 0 16 256 1024 16 1024 1024 m0))
+           (rc1 (png/png-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s6 (i64-vec-ref m1 6)) (s9 (i64-vec-ref m1 9))
+           ;; Reused meta succeeds again with PLTE+tRNS metadata packed in meta[9]
+           (idx-png (build-png (list (cons 1229472850 (make-ihdr-data 4 3 4 3 0 0 0))
+                                     (cons 1347179589 (u8-zeros 15))
+                                     (cons 1951551059 (u8-zeros 3))
+                                     (cons 1229209940 (u8-zeros 12))
+                                     (cons 1229278788 (u8-zeros 0)))))
+           ((m2 !i64-vec) (png/png-validate-into idx-png 0 (u8-vec-len idx-png) 0 16 256 1024 16 1024 1024 m1))
+           (rc2 (png/png-meta-rc m2)) (ch2 (i64-vec-ref m2 7)) (id2 (i64-vec-ref m2 8)) (pt2 (i64-vec-ref m2 9))
+           ;; 500-iteration zero-alloc encode+validate spin into 0xAA-filled buffer
+           ((m3 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 73 170) m2))
+           (rc3 (png/png-meta-rc m3)))
+      (and
+        (fx= (u8-vec-ref dst 0) 170) (fx= (u8-vec-ref dst 6) 170)
+        (fx= rc0 80) (fx= w0 1) (fx= h0 1) (fx= bd0 8) (fx= ct0 6) (fx= im0 0)
+        (fx= dec0 5) (fx= ch0 3) (fx= id0 16) (fx= pt0 0)
+        (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
+        (fx= rc2 (u8-vec-len idx-png)) (fx= ch2 5) (fx= id2 12) (fx= pt2 1029)
+        (fx= rc3 73)
+        (png/png-valid? dst 7 80 0 16 256 1024 16 1024 1024)
+        (res/ok-p (png/png-validate-checked dst 7 80 0 16 256 1024 16 1024 1024))
+        (res/err-p (png/png-validate-checked (u8-str "bad") 0 3 0 16 256 1024 16 1024 1024))
+        (res/err-p (png/png-encode-1x1-rgba-checked 300 0 0 255))))))

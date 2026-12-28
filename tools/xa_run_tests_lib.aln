@@ -1353,7 +1353,17 @@
       "tests/media/jni_fault_mods/sdk_records.aln"
       "tests/media/jpeg_thumb/fixtures_mods/pixels.aln"
       "tests/media/jpeg_thumb/fixtures_mods/segments.aln"
-      "tests/media/jpeg_thumb/fixtures_mods/syntax.aln"))
+      "tests/media/jpeg_thumb/fixtures_mods/syntax.aln"
+      "tests/media/w5_camera/cases_c_mods/stream_fusion_ledger.aln"
+      "tests/media/w5_camera/cases_c_mods/stream_fusion_strips.aln"
+      "tests/media/w5_camera/cases_c_mods/stream_fusion_wasm_stack.aln"
+      "tests/stdlib/media/bmp_checked_mods/header_errors_codes.aln"
+      "tests/stdlib/media/bmp_checked_mods/header_errors_primitives.aln"
+      "tests/stdlib/media/png_checked_mods/limits_and_roundtrip_boundaries.aln"
+      "tests/stdlib/media/png_checked_mods/limits_and_roundtrip_errors.aln"
+      "tests/stdlib/media/png_checked_mods/limits_and_roundtrip_reuse.aln"
+      "tests/stdlib/media/raster_hostile/fuzz_mods/mutators.aln"
+      "tests/stdlib/media/raster_hostile/fuzz_mods/runner.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

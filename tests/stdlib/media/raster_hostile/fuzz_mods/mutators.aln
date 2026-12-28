@@ -1,0 +1,89 @@
+;;; tests/stdlib/media/raster_hostile/fuzz_mods/mutators.aln -- Deterministic 48-bit LCG and byte/slice mutators for SVG and TTF inputs.
+
+(module raster_hostile.fuzz_mods.mutators
+  (export mutate-bytes mutate-slice)
+
+  ;; Fast deterministic 53-bit PRNG step (LCG mod 2^48).
+  (def- rng-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+  ;; Extracts a bounded non-negative index in [0, bound).
+  (def- rng-mod ((st i64) (bound i64)) -> i64
+    (if (fx<= bound 1) 0 (fxmod (fxshr st 16) bound)))
+
+  ;; Mutates a byte string by flipping bits, overwriting bytes, truncating, or splicing slices.
+  (def mutate-bytes ((src str) (rng i64)) -> (values str i64)
+    (let* ((n (len src))
+           (r1 (rng-next rng))
+           (op (rng-mod r1 6))
+           (r2 (rng-next r1))
+           (p (rng-mod r2 n))
+           (r3 (rng-next r2)))
+      (cond
+        ((fx= n 0) (values (bytes-byte (rng-mod r3 256)) r3))
+        ((fx= op 0)
+         (let ((nb (fxxor (byte src p) (fxshl 1 (rng-mod r3 8)))))
+           (values (cat (sub src 0 p) (cat (bytes-byte nb) (sub src (fx+ p 1) n))) r3)))
+        ((fx= op 1)
+         (let ((nb (rng-mod r3 256)))
+           (values (cat (sub src 0 p) (cat (bytes-byte nb) (sub src (fx+ p 1) n))) r3)))
+        ((fx= op 2)
+         (values (sub src 0 (fx+ p 1)) r3))
+        ((fx= op 3)
+         (let* ((q (rng-mod r3 n))
+                (lo (if (fx< p q) p q)) (hi (if (fx< p q) q p)))
+           (values (cat (sub src 0 lo) (sub src hi n)) r3)))
+        ((fx= op 4)
+         (let* ((q (rng-mod r3 n))
+                (lo (if (fx< p q) p q)) (hi (if (fx< p q) q p))
+                (seg (sub src lo hi)))
+           (if (fx> (fx+ n (len seg)) 4096)
+             (values src r3)
+             (values (cat (sub src 0 lo) (cat seg (sub src lo n))) r3))))
+        (t
+         (let* ((b1 (if (fx= (rng-mod r3 2) 0) 255 0))
+                (e (if (fx< (fx+ p 2) n) (fx+ p 2) n)))
+           (values (cat (sub src 0 p) (cat (bytes-byte b1) (cat (bytes-byte b1) (sub src e n)))) r3))))))
+
+  ;; Mutates bytes strictly inside [lo, hi) of src, preserving valid outer wrappers/headers for deep parser fuzzing.
+  (def mutate-slice ((src str) (lo i64) (hi i64) (rng i64)) -> (values str i64)
+    (let* ((n (len src))
+           (lo1
+             (cond
+               ((fx< lo 0) 0)
+               ((fx> lo n) n)
+               (t lo)))
+           (hi1
+             (cond
+               ((fx< hi lo1) lo1)
+               ((fx> hi n) n)
+               (t hi)))
+           (span (fx- hi1 lo1)))
+      (if (fx<= span 0)
+        (mutate-bytes src rng)
+        (let* ((r1 (rng-next rng))
+               (op (rng-mod r1 4))
+               (r2 (rng-next r1))
+               (p (fx+ lo1 (rng-mod r2 span)))
+               (r3 (rng-next r2)))
+          (cond
+            ((fx= op 0)
+             (let ((nb (fxxor (byte src p) (fxshl 1 (rng-mod r3 8)))))
+               (values (cat (sub src 0 p) (cat (bytes-byte nb) (sub src (fx+ p 1) n))) r3)))
+            ((fx= op 1)
+             (let ((nb (rng-mod r3 256)))
+               (values (cat (sub src 0 p) (cat (bytes-byte nb) (sub src (fx+ p 1) n))) r3)))
+            ((fx= op 2)
+             (let ((nb (if (fx= (rng-mod r3 2) 0) 255 0)))
+               (values (cat (sub src 0 p) (cat (bytes-byte nb) (sub src (fx+ p 1) n))) r3)))
+            (t
+             (let* ((q (fx+ lo1 (rng-mod r3 span)))
+                    (b1 (byte src p)) (b2 (byte src q)))
+               (if (fx= p q)
+                 (values src r3)
+                 (let ((a (if (fx< p q) p q)) (b (if (fx< p q) q p)))
+                   (values (cat (sub src 0 a)
+                                (cat (bytes-byte (if (fx< p q) b2 b1))
+                                     (cat (sub src (fx+ a 1) b)
+                                          (cat (bytes-byte (if (fx< p q) b1 b2)) (sub src (fx+ b 1) n)))))
+                           r3)))))))))))
