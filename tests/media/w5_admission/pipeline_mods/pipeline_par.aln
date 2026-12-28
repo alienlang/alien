@@ -1,0 +1,72 @@
+;;; tests/media/w5_admission/pipeline_mods/pipeline_par.aln -- Parallel small-leaf exact bounds and par-default-bands overflow checks.
+
+(module w5_admission.pipeline_mods.pipeline_par
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+  (import w5_admission.common :only (chk err-eq? ind-cap-align))
+  (export par-admission-steps test-par-default-bands-overflow)
+
+  ;; Parallel small-leaf exact bound steps; callers pass errs, frame limits, and pipeline limits.
+  (def par-admission-steps ((errs (list str)) (fl mf/FrameLimits) (pl-big mf/PipelineLimits)) -> (list str)
+    (let* (
+           ;; 1) Tiny 1x4 RGBA media_par B=4 direct-pool small-leaf transfer: exact bound-1 vs bound
+           (e0
+            (match (mf/frame-make-packed 1 4 'rgba8 (u8-vec-make 16 80) fl)
+              ((res/Err _) (chk nil "par-1x4-src" errs))
+              ((res/Ok f14)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None) (list (mfilt/FilterBrightness 5)) (mp/NoResize))))
+                 (match (mp/pipeline-admit f14 sp 4 t fl pl-big)
+                   ((res/Err msg) (chk nil (cat "par-1x4-admit:" msg) errs))
+                   ((res/Ok plan)
+                    (let* ((wb (mp/pipeplan-working-bytes plan))
+                           (wk (mp/pipeplan-work plan))
+                           ;; Independent W6 reconciled formula check for 1x4 RGBA media_par B=4 Brightness:
+                           ;; B_shared = B_filt_luts(1) = 320; B_band_work = B_filt_row(1, 4) = 2*128 + 128 + 320 = 704
+                           ;; B_band_out = cap_align(4) = 128; B_band_meta = cap_align(32)+224*4 = 128+896 = 1024
+                           ;; B_final = cap_align(16)+1024 = 1152
+                           ;; B_pipe_par = 320 + 4*(704 + 2*128 + 4194304) + 1024 + 1152 = 16783552
+                           ;; W_pipe = 16 + 8*4 + 16*1 + 256*1 + 16 + 3*4 + (64*4 + 16) + (64*4 + 32) = 908
+                           (ind-wb (fx+ 320
+                                     (fx+ (fx* 4 (fx+ 704 (fx+ (fx* 2 (ind-cap-align 4)) 4194304)))
+                                          (fx+ (fx+ (ind-cap-align 32) (fx* 224 4)) (fx+ (ind-cap-align 16) 1024)))))
+                           (ind-wk (fx+ 16 (fx+ 32 (fx+ 16 (fx+ 256 (fx+ 16 (fx+ 12 (fx+ (fx+ 256 16) (fx+ 256 32)))))))))
+                           (pl-ok (mf/pipeline-limits wb wk))
+                           (pl-wb1 (mf/pipeline-limits (fx- wb 1) wk))
+                           (pl-wk1 (mf/pipeline-limits wb (fx- wk 1))))
+                      (chk (and (fx= wb ind-wb) (fx= wk ind-wk)
+                                (res/ok-p (mpar/par-run-bands f14 sp 4 fl pl-ok))
+                                (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wb1)
+                                         "media: pipeline working bytes exceed limit")
+                                (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wk1)
+                                         "media: pipeline work exceeds limit"))
+                           "par-1x4-exact-bounds-and-independent-formula" errs))))))))
+           ;; 2) 128x576 RGBA media_par B=4 transfer-work boundary (exact bound-1 vs bound)
+           (e1
+            (match (mf/frame-make-packed 128 576 'rgba8 (u8-vec-make (fx* 128 (fx* 576 4)) 40) fl)
+              ((res/Err _) (chk nil "par-128x576-src" e0))
+              ((res/Ok f576)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None) nil (mp/NoResize))))
+                 (match (mp/pipeline-admit f576 sp 4 t fl pl-big)
+                   ((res/Err msg) (chk nil (cat "par-576-admit:" msg) e0))
+                   ((res/Ok plan)
+                    (let* ((wb (mp/pipeplan-working-bytes plan))
+                           (wk (mp/pipeplan-work plan)))
+                      (chk (and (res/ok-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb wk)))
+                                (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits (fx- wb 1) wk)))
+                                (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb (fx- wk 1)))))
+                           "par-128x576-exact-bounds" e0)))))))))
+      e1))
+
+  ;; Verifies par-default-bands ceiling division stays overflow-free for 61-bit heights near MAX_FIXNUM.
+  (def test-par-default-bands-overflow ((errs (list str))) -> (list str)
+    (chk (and (fx= (mpar/par-default-bands 1 1152921504606846975 4) 126)
+              (fx= (mpar/par-default-bands 0 1152921504606846975 4) 16)
+              (fx= (mpar/par-default-bands 1 1 4) 1)
+              (fx= (mpar/par-default-bands 1 100 4) 16))
+         "par-default-bands-61bit-wrap" errs)))

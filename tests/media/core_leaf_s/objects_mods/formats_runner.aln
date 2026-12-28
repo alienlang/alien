@@ -1,0 +1,36 @@
+;;; tests/media/core_leaf_s/objects_mods/formats_runner.aln -- Host binary probe and target spec compile audit runner.
+
+(module core_leaf_s.objects_mods.formats_runner
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects_mods.formats_elf :only (verify-elf-obj))
+  (import core_leaf_s.objects_mods.formats_macho :only (verify-macho-obj))
+  (export find-tool run-target-specs)
+
+  ;; Probe a host binary on PATH.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
+  (def run-target-specs ((alien str) (src str) (wd str) (hdr str) (opt str) (nm (? str)) (lnm (? str))
+                          (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+    (if (null xs)
+      skips
+      (let* ((sp (car xs))
+             (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+             (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
+             (hargs (if emit-h (list "--emit-header" hdr) nil))
+             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--caps" "none")
+                          (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+             (rc (sh/exec-cmd cmd ""))
+             (vr (if (fx= (at rc 0) 0)
+                   (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
+                   -1)))
+        (if (fx< vr 0)
+          (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+          (progn
+            (print (cat "[OK] core_leaf_s_test target " tgt " " opt " (" (str (len (read-file obj))) " B)"))
+            (run-target-specs alien src wd hdr opt nm lnm (cdr xs) nil (fx+ skips vr))))))))

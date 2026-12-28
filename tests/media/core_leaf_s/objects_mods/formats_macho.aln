@@ -1,0 +1,51 @@
+;;; tests/media/core_leaf_s/objects_mods/formats_macho.aln -- Mach-O64 load command walk and object audit.
+
+(module core_leaf_s.objects_mods.formats_macho
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32))
+  (export verify-macho-obj)
+
+  ;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund)`.
+  (def- scan-macho-lcs ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)
+                        (bok bool) (symoff i64) (nsyms i64) (iext i64) (next i64) (nund i64)) -> (vec any)
+    (cond
+      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) (vec bok symoff nsyms iext next nund))
+      (t (let ((cmd (rd-u32 bs off)) (sz (rd-u32 bs (fx+ off 4))))
+           (cond
+             ((fx< sz 8) (vec nil 0 0 0 0 0))
+             ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (let ((ok (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos))))
+                (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos ok symoff nsyms iext next nund)))
+             ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+              (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok
+                              (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) iext next nund))
+             ((and (fx= cmd 11) (fx>= sz 32) (fx<= (fx+ off 32) (len bs)))
+              (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms
+                              (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20)) (rd-u32 bs (fx+ off 28))))
+             (t (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms iext next nund)))))))
+
+  ;; Verify every Mach-O64 extdef nlist_64 has exact n_type == 0x1f (N_SECT|N_EXT|N_PEXT).
+  (def- check-macho-pext ((bs str) (symoff i64) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len bs)) nil)
+      ((not (fx= (byte bs (fx+ symoff (fx+ (fx* i 16) 4))) 31)) nil)
+      (t (check-macho-pext bs symoff (fx+ i 1) end))))
+
+  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, N_PEXT (0x1f) on all extdefs, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+  (def verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (if (or (fx< (len bs) 32)
+              (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1))))
+        -1
+        (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1))
+               (bok (at lc 0)) (symoff (at lc 1)) (nsyms (at lc 2))
+               (iext (at lc 3)) (next (at lc 4)) (nund (at lc 5)))
+          (cond
+            ((not (and bok (fx>= next 25) (fx= nund 0) (fx<= (fx+ iext next) nsyms)
+                       (check-macho-pext bs symoff iext (fx+ iext next))))
+             -1)
+            ((null lnm) 1)
+            (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+                 (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))))
