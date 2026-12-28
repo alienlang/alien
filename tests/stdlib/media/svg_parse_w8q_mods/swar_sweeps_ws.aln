@@ -1,0 +1,50 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps_ws.aln -- Forward and reverse whitespace SWAR lane sweeps over all 256 bytes.
+
+(module svg_parse_w8q_mods.swar_sweeps_ws
+  (export sweep-ws-256)
+  (import svg_parse :as sp)
+  (import svg_parse_w8q_mods.serialize :only (sb-finish rep-str push-int push-lstr))
+
+  ;; Builds a 24-byte forward ws sweep string: k=0..8 uses '\t' prefix to force skip-ws-swar across word-1 lanes 0..7
+  ;; and word-2 lane 0 (15B rem); k=9 places byte b at index 0 to sweep the scalar skip-ws entry.
+  (def- make-fwd-ws-case ((k i64) (b i64)) -> str
+    (let (((sb !strbuf) (strbuf-new 24)))
+      (if (fx= k 9)
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb b))
+               ((s2 !strbuf) (strbuf-push-str! s1 (rep-str " " 22))))
+          (strbuf-to-str (strbuf-push-byte! s2 88)))
+        (let* (((s0 !strbuf) (strbuf-push-byte! sb 9))
+               ((s1 !strbuf) (strbuf-push-str! s0 (rep-str " " k)))
+               ((s2 !strbuf) (strbuf-push-byte! s1 b))
+               ((s3 !strbuf) (strbuf-push-str! s2 (rep-str " " (fx- 21 k)))))
+          (strbuf-to-str (strbuf-push-byte! s3 88))))))
+
+  ;; Builds a 24-byte reverse ws sweep string: k=0..8 uses '\t' suffix to force rskip-ws-swar across word-1 lanes 7..0
+  ;; and word-2 lane 7 (15B rem); k=9 places byte b at index 23 to sweep the scalar rskip-ws entry.
+  (def- make-rev-ws-case ((k i64) (b i64)) -> str
+    (let (((sb !strbuf) (strbuf-new 24)))
+      (if (fx= k 9)
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb 88))
+               ((s2 !strbuf) (strbuf-push-str! s1 (rep-str " " 22))))
+          (strbuf-to-str (strbuf-push-byte! s2 b)))
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb 88))
+               ((s2 !strbuf) (strbuf-push-str! s1 (rep-str " " (fx- 21 k))))
+               ((s3 !strbuf) (strbuf-push-byte! s2 b))
+               ((s4 !strbuf) (strbuf-push-str! s3 (rep-str " " k))))
+          (strbuf-to-str (strbuf-push-byte! s4 9))))))
+
+  ;; Sweeps all 256 bytes across k=0..9 (all 8 SWAR lanes 0..7, 2nd-word lane 0, and scalar entry) for fwd/rev ws.
+  (def sweep-ws-256 ((k i64) (b i64) (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (cond
+      ((fx> k 9) (values (sb-finish out chunks) cnt))
+      ((fx>= b 256) (sweep-ws-256 (fx+ k 1) 0 out chunks cnt))
+      (t (let* ((sf (make-fwd-ws-case k b))
+                (sr (make-rev-ws-case k b))
+                (tf (sp/trim-ws sf))
+                (tr (sp/trim-ws sr))
+                (pc (sp/skip-ws-comma sf 0 (len sf)))
+                ((o1 !strbuf) (push-int (push-lstr (push-lstr (strbuf-push-str! out "W:") tf) tr) pc)))
+           (if (fx>= (strbuf-len o1) 3072)
+             (sweep-ws-256 k (fx+ b 1) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+             (sweep-ws-256 k (fx+ b 1) o1 chunks (fx+ cnt 1)))))))
+)

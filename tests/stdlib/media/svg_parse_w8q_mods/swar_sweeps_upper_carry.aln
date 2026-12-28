@@ -1,0 +1,97 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps_upper_carry.aln -- Uppercase lane sweeps and SWAR carry traps for style keys and whitespace.
+
+(module svg_parse_w8q_mods.swar_sweeps_upper_carry
+  (export sweep-upper-256 carry-trap-pairs sweep-carry-traps)
+  (import svg_parse :as sp)
+  (import svg_parse_w8q_mods.serialize :only (sb-finish rep-str push-int push-lstr))
+
+  ;; Sweeps all 249 non-delimiter/non-ws bytes across lanes k..kmax of a klen-byte style key for has-upper?.
+  (def- sweep-upper-lanes ((klen i64) (k i64) (kmax i64) (b i64) (out !strbuf) (chunks (list str)) (cnt i64))
+    -> (values str i64)
+    (cond
+      ((fx> k kmax) (values (sb-finish out chunks) cnt))
+      ((fx>= b 256) (sweep-upper-lanes klen (fx+ k 1) kmax 0 out chunks cnt))
+      ((or (fx= b 58) (fx= b 59) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))
+       (sweep-upper-lanes klen k kmax (fx+ b 1) out chunks cnt))
+      (t (let* (((kb !strbuf) (strbuf-new klen))
+                ((k1 !strbuf) (strbuf-push-str! kb (rep-str "a" k)))
+                ((k2 !strbuf) (strbuf-push-byte! k1 b))
+                ((k3 !strbuf) (strbuf-push-str! k2 (rep-str "a" (fx- (fx- klen 1) k))))
+                (kraw (strbuf-to-str k3))
+                (klow (bytes-ascii-downcase kraw))
+                (m (sp/svg-parse-style-attr (cat kraw ":1")))
+                (v (get m klow))
+                (vr (get m kraw))
+                ((o1 !strbuf) (push-int (push-int (strbuf-push-str! out "U:") (if (null v) 0 1)) (if (null vr) 0 1))))
+           (if (fx>= (strbuf-len o1) 3072)
+             (sweep-upper-lanes klen k kmax (fx+ b 1) (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+             (sweep-upper-lanes klen k kmax (fx+ b 1) o1 chunks (fx+ cnt 1)))))))
+
+  ;; Sweeps all 249 bytes across BOTH klen=24 k=0..8 (8B u64 lanes 0..7 + word-2 lane 0) and klen=6 k=0..4 (4B u32 + tail).
+  (def sweep-upper-256 ((cnt i64)) -> (values str i64)
+    (bind (s8 c1) (sweep-upper-lanes 24 0 8 0 (strbuf-new 4096) nil cnt)
+      (bind (s4 c2) (sweep-upper-lanes 6 0 4 0 (strbuf-new 4096) nil c1)
+        (values (cat s8 s4) c2))))
+
+  ;; Adjacent carry-trap byte pairs targeting SWAR lane additions at offsets 0/1..6/7, word boundary 7/8, and word-2 0/1.
+  (def carry-trap-pairs () -> (list (pair i64 i64))
+    (list (cons 0 32) (cons 8 9) (cons 9 10) (cons 10 11) (cons 11 12) (cons 12 13) (cons 13 14)
+          (cons 31 32) (cons 32 33) (cons 64 65) (cons 65 90) (cons 90 91) (cons 127 128)
+          (cons 128 32) (cons 137 138) (cons 160 32) (cons 193 218) (cons 255 0) (cons 255 65) (cons 255 32)))
+
+  ;; Runs carry-trap pairs across offsets 1..9 on 24-byte '\t'-anchored fwd/rev ws strings (SWAR 0/1..6/7, 7/8, word-2 0/1).
+  (def- sweep-ws-carry-traps ((off i64) (ps (list (pair i64 i64))) (all (list (pair i64 i64)))
+                              (out !strbuf) (chunks (list str)) (cnt i64)) -> (values str i64)
+    (cond
+      ((fx> off 9) (values (sb-finish out chunks) cnt))
+      ((null ps) (sweep-ws-carry-traps (fx+ off 1) all all out chunks cnt))
+      (t (let* ((pr (car ps)) (b0 (car pr)) (b1 (cdr pr))
+                ((fb !strbuf) (strbuf-new 24))
+                ((f0 !strbuf) (strbuf-push-byte! fb 9))
+                ((f1 !strbuf) (strbuf-push-str! f0 (rep-str " " (fx- off 1))))
+                ((f2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! f1 b0) b1))
+                ((f3 !strbuf) (strbuf-push-str! f2 (rep-str " " (fx- 21 off))))
+                (sf (strbuf-to-str (strbuf-push-byte! f3 88)))
+                ((rb !strbuf) (strbuf-new 24))
+                ((r1 !strbuf) (strbuf-push-byte! rb 88))
+                ((r2 !strbuf) (strbuf-push-str! r1 (rep-str " " (fx- 21 off))))
+                ((r3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! r2 b0) b1))
+                ((r4 !strbuf) (strbuf-push-str! r3 (rep-str " " (fx- off 1))))
+                (sr (strbuf-to-str (strbuf-push-byte! r4 9)))
+                ((o1 !strbuf) (push-int (push-lstr (push-lstr (strbuf-push-str! out "T:") (sp/trim-ws sf)) (sp/trim-ws sr))
+                                        (sp/skip-ws-comma sf 0 (len sf)))))
+           (if (fx>= (strbuf-len o1) 3072)
+             (sweep-ws-carry-traps off (cdr ps) all (strbuf-new 4096) (cons (strbuf-to-str o1) chunks) (fx+ cnt 1))
+             (sweep-ws-carry-traps off (cdr ps) all o1 chunks (fx+ cnt 1)))))))
+
+  ;; Runs carry-trap pairs through svg-parse-style-attr (has-upper?) across offsets off..omax for klen-byte keys.
+  (def- sweep-style-carry-traps ((klen i64) (off i64) (omax i64) (ps (list (pair i64 i64)))
+                                 (all (list (pair i64 i64))) (out !strbuf) (chunks (list str)) (cnt i64))
+    -> (values str i64)
+    (cond
+      ((fx> off omax) (values (sb-finish out chunks) cnt))
+      ((null ps) (sweep-style-carry-traps klen (fx+ off 1) omax all all out chunks cnt))
+      (t (let* ((pr (car ps)) (b0 (car pr)) (b1 (cdr pr))
+                ((kb !strbuf) (strbuf-new klen))
+                ((k1 !strbuf) (strbuf-push-str! kb (rep-str "a" off)))
+                ((k2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! k1 b0) b1))
+                ((k3 !strbuf) (strbuf-push-str! k2 (rep-str "a" (fx- (fx- klen 2) off))))
+                (kraw (strbuf-to-str k3))
+                (ktr (sp/trim-ws kraw))
+                (klow (bytes-ascii-downcase ktr))
+                (m (sp/svg-parse-style-attr (cat kraw ":1")))
+                (v (get m klow))
+                (vr (get m ktr))
+                ((o1 !strbuf) (push-int (push-int (strbuf-push-str! out "TS:") (if (null v) 0 1)) (if (null vr) 0 1))))
+           (if (fx>= (strbuf-len o1) 3072)
+             (sweep-style-carry-traps klen off omax (cdr ps) all (strbuf-new 4096) (cons (strbuf-to-str o1) chunks)
+                                      (fx+ cnt 1))
+             (sweep-style-carry-traps klen off omax (cdr ps) all o1 chunks (fx+ cnt 1)))))))
+
+  ;; Runs all carry-trap sweeps: 24B fwd/rev ws offsets 1..9, 24B style keys (0/1..7/8 + word-2 8/9), and 6B (0/1..2/3).
+  (def sweep-carry-traps ((all (list (pair i64 i64))) (cnt i64)) -> (values str i64)
+    (bind (sw c1) (sweep-ws-carry-traps 1 all all (strbuf-new 4096) nil cnt)
+      (bind (s8 c2) (sweep-style-carry-traps 24 0 8 all all (strbuf-new 4096) nil c1)
+        (bind (s4 c3) (sweep-style-carry-traps 6 0 2 all all (strbuf-new 2048) nil c2)
+          (values (cat sw s8 s4) c3)))))
+)

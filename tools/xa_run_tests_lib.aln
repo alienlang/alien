@@ -1284,6 +1284,14 @@
       "tests/game/wasm_ops_b_mods/host_edges_reentry_fill.aln"
       "tests/game/web_kernels_mods/canvas_parts_order.aln"
       "tests/game/web_kernels_mods/canvas_shapes_sprites.aln"
+      "tests/stdlib/media/dsp/par64_pins_mods/geometry_and_caps_caps.aln"
+      "tests/stdlib/media/dsp/par64_pins_mods/geometry_and_caps_geometry.aln"
+      "tests/stdlib/media/raster_hostile/ttf_cmap_advance_cmap.aln"
+      "tests/stdlib/media/raster_hostile/ttf_cmap_advance_parity.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps_upper_carry.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps_ws.aln"
+      "tests/stdlib/media/vision_oracle_mods/dumps_outputs.aln"
+      "tests/stdlib/media/vision_oracle_mods/dumps_primitives.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
