@@ -200,6 +200,122 @@
       (let ((t ptr (i64->ptr (sym-addr "rt_pal_futex_table")))) (xadd i64 t 1592 1)
         (while (!= (load-acq i64 t 1600) 0) (call-void "rt_pal_sched_yield")) (ret))))))
 
+;; Classify a trailing separator for Win64 opens: roots and dot tails stay generic, ordinary names do not.
+(def- xa-air-rt-pal-win-trail ()
+  (xa-air-rt-packed '(    ;; 1 when UTF-8 `path` asks for a directory with a trailing separator after an ordinary name, 0 otherwise.
+    ;; Mirrors rt_win_tail on UTF-16: a root, `.` or `..` tail keeps 0, so an exclusive create stays -17 there
+    ;; and is -21 only after an ordinary name. The resolver strips trailing separators before the open, so
+    ;; the original string alone tells what the caller asked for. Every root form counts as a root: a plain
+    ;; drive (`C:\`), an extended or device prefix (`\\?\C:\`, `\\.\C:\`, `\\?\Volume{...}\`), a UNC share
+    ;; root (`\\server\share\`, `\\?\UNC\server\share\`), and the NT object manager prefix (`\??\C:\` as
+    ;; `C:\`), with either separator in any position; a component past the root (for example `dir` in
+    ;; `\\?\C:\dir\`) is an ordinary name again. A UNC server with no share (`\\server\`, `//a/`, `///a/`)
+    ;; names no share and is a root, not an ordinary directory, so all of them keep 0; extra leading
+    ;; separators are part of the UNC prefix and the share is the next component. `n` is the length to
+    ;; the NUL: the walk reads 0..n and stops at the NUL, then every read is at `i < n`, so zero bytes
+    ;; past the NUL are read and the result depends only on the bytes up to the NUL. A string that ends
+    ;; at a guard page is safe.
+    (routine "rt_win_trail_skip" (($x7 path n i)) -> (i64) (attrs noguard no-tc)
+      (while (< i n)
+        (let ((c i64 (zext i64 (load i8 (i64->ptr path) i))))
+          (if (or (== c 47) (== c 92)) (break))
+          (set! i (+ i 1))))
+      (ret i))
+    (routine "rt_win_trail" (($x7 path)) -> (i64) (attrs noguard no-tc)
+      (let ((n i64 0) (i i64 0) (k i64 0) (named i64 0) (ext i64 0) (nt i64 0))
+        (while (!= (zext i64 (load i8 (i64->ptr path) n)) 0) (set! n (+ n 1)))
+        (if (== n 0) (ret 0))
+        (if (>= n 2)
+          (if (== (zext i64 (load i8 (i64->ptr path) 1)) 58) (set! i 2)))
+        (if (>= n 4)
+          (let ((b0 i64 (zext i64 (load i8 (i64->ptr path) 0))) (b1 i64 (zext i64 (load i8 (i64->ptr path) 1)))
+                (b2 i64 (zext i64 (load i8 (i64->ptr path) 2))) (b3 i64 (zext i64 (load i8 (i64->ptr path) 3))))
+            (if (and (or (== b0 47) (== b0 92)) (or (== b1 47) (== b1 92)) (or (== b2 63) (== b2 46))
+                     (or (== b3 47) (== b3 92))) (set! ext 1))
+            (if (and (or (== b0 47) (== b0 92)) (== b1 63) (== b2 63) (or (== b3 47) (== b3 92))) (set! nt 1))))
+        (if (or (== ext 1) (== nt 1))
+          (progn
+            (if (>= n 7)
+              (let ((b5 i64 (zext i64 (load i8 (i64->ptr path) 5))) (b6 i64 (zext i64 (load i8 (i64->ptr path) 6))))
+                (if (and (== b5 58) (or (== b6 47) (== b6 92))) (set! i 7))))
+            (if (>= n 8)
+              (let ((b4 i64 (zext i64 (load i8 (i64->ptr path) 4))) (b5 i64 (zext i64 (load i8 (i64->ptr path) 5)))
+                    (b6 i64 (zext i64 (load i8 (i64->ptr path) 6))) (b7 i64 (zext i64 (load i8 (i64->ptr path) 7))))
+                (if (and (or (== b4 85) (== b4 117)) (or (== b5 78) (== b5 110)) (or (== b6 67) (== b6 99))
+                         (or (== b7 47) (== b7 92)))
+                  (let ((a i64 (call "rt_win_trail_skip" path n 8)))
+                    (if (== a n) (set! i n)
+                      (let ((b i64 (+ a 1)) (c i64 0))
+                        (set! c (call "rt_win_trail_skip" path n b))
+                        (if (== c b) (set! i n)
+                          (if (== c n) (set! i n) (set! i (+ c 1))))))))))
+            (if (>= n 11)
+              (let ((b4 i64 (zext i64 (load i8 (i64->ptr path) 4))) (b5 i64 (zext i64 (load i8 (i64->ptr path) 5)))
+                    (b6 i64 (zext i64 (load i8 (i64->ptr path) 6))) (b7 i64 (zext i64 (load i8 (i64->ptr path) 7)))
+                    (b8 i64 (zext i64 (load i8 (i64->ptr path) 8))) (b9 i64 (zext i64 (load i8 (i64->ptr path) 9)))
+                    (b10 i64 (zext i64 (load i8 (i64->ptr path) 10))))
+                (if (and (or (== b4 86) (== b4 118)) (or (== b5 79) (== b5 111)) (or (== b6 76) (== b6 108))
+                         (or (== b7 85) (== b7 117)) (or (== b8 77) (== b8 109)) (or (== b9 69) (== b9 101)) (== b10 123))
+                  (let ((j i64 11))
+                    (while (< j n)
+                      (let ((c i64 (zext i64 (load i8 (i64->ptr path) j))))
+                        (if (== c 125) (break))
+                        (set! j (+ j 1))))
+                    (if (< j n)
+                      (if (< (+ j 1) n)
+                        (let ((c i64 (zext i64 (load i8 (i64->ptr path) (+ j 1)))))
+                          (if (or (== c 47) (== c 92)) (set! i (+ j 2))))
+                        (set! i (+ j 1))))))))
+            (if (== i 0) (set! i 4)))
+          (if (>= n 2)
+            (let ((b0 i64 (zext i64 (load i8 (i64->ptr path) 0))) (b1 i64 (zext i64 (load i8 (i64->ptr path) 1))))
+              (if (and (or (== b0 47) (== b0 92)) (or (== b1 47) (== b1 92)))
+                (let ((a i64 (call "rt_win_trail_skip" path n 2)))
+                  (if (== a n) (set! i n)
+                    (let ((b i64 (+ a 1)) (c i64 0))
+                      (set! c (call "rt_win_trail_skip" path n b))
+                      (if (== c b) (set! i n)
+                        (if (== c n) (set! i n) (set! i (+ c 1)))))))))))
+        (while (< i n)
+          (let ((c i64 (zext i64 (load i8 (i64->ptr path) i))))
+            (if (or (== c 47) (== c 92))
+              (progn (if (== k 0) (set! k named)) (set! i (+ i 1)))
+              (let ((d i64 0))
+                (if (== c 46)
+                  (if (< (+ i 1) n)
+                    (let ((e1 i64 (zext i64 (load i8 (i64->ptr path) (+ i 1)))))
+                      (if (or (== e1 47) (== e1 92)) (set! d 1)
+                        (if (== e1 46)
+                          (if (< (+ i 2) n)
+                            (let ((e2 i64 (zext i64 (load i8 (i64->ptr path) (+ i 2)))))
+                              (if (or (== e2 47) (== e2 92)) (set! d 2)))
+                            (set! d 2)))))
+                    (set! d 1)))
+                (set! k d) (if (!= k 0) (set! k (+ k 1))) (set! named 1)
+                (set! i (call "rt_win_trail_skip" path n i))))))
+        (ret (if (== k 1) 1 0))))
+    ;; Open `path` as a directory, which only permits reading: Win32 needs its own flag for that. `other` is the error
+    ;; for a file: -20 when the caller asked for a directory, or -13, the error of the file open that this retries.
+    ;; CREATE_NEW on a directory says the file exists under Wine but access denied on NTFS, so the denied open lands
+    ;; here: the stat has just proved the name exists, and an exclusive create (36) of it is -17, as on Linux, except
+    ;; with a trailing separator after an ordinary name, where it is -21, where every other write, create or truncation is too.
+    (routine "rt_win_open_dir" (($x7 path pal_flags other)) i64
+      (if (and (== other -20) (!= (and pal_flags 4) 0)) (ret -22))
+      (let* ((st ptr (alloca 48)) (sp i64 (ptr->i64 st)) (link i64 (and pal_flags 64)) (rc i64 (call "rt_pal_stat" path link sp)))
+        (if (< rc 0) (ret (if (== other -20) rc other)))
+        (if (== (load i32 st 0) (trunc i32 41471)) (ret (if (== other -20) other -40)))
+        (if (!= (load i32 st 0) (trunc i32 16877)) (ret other))
+        (if (== (and pal_flags 36) 36) (ret (if (!= (call "rt_win_trail" path) 0) -21 -17)))
+        (if (!= (and pal_flags 15) 0) (ret -21))
+        (let ((h i64 (call "rt_win_create_file" path 2147483648 3 (if (!= link 0) 35651584 33554432))))
+          (if (and (< h 0) (> h -4096)) (ret h))
+          ;; The name may lead elsewhere by now, also to a link, which gets the same errors as above.
+          (set! rc (call "rt_win_stat_handle" h 1 sp))
+          (if (== rc 0) (if (!= (load i32 st 0) (trunc i32 16877))
+              (set! rc (if (and (== (load i32 st 0) (trunc i32 41471)) (!= other -20)) -40 -20))))
+          (if (!= rc 0) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
+          (tailcall "rt_win_fd_new" h 4)))))))
+
 ;; Open files, streams and directories as descriptors.
 (def- xa-air-rt-pal-win-open ()
   (xa-air-rt-packed '((routine "rt_pal_open" (($x7 path pal_flags mode)) i64
@@ -240,6 +356,9 @@
               (progn (set! only 1) (set! access app) (set! h (call "rt_win_create_file" path access disp flags))))
             ;; Win32 denies a directory (5) here, whatever the access.
             (if (== h -13) (tailcall "rt_win_open_dir" path pal_flags -13))
+            ;; CREATE_NEW under Wine already says -17 for an existing directory. With a trailing separator after an
+            ;; ordinary name Linux asks for the directory itself and says -21, so the stripped name cannot tell them apart here.
+            (if (and (== h -17) (== (and pal_flags 36) 36) (!= (call "rt_win_trail" path) 0)) (ret -21))
             (if (!= link 0) (if (or (>= h 0) (<= h -4096)) (set! h (call "rt_win_no_link" path h access))))
             ($x14 (and (< h 0) (> h -4096)) h)
             ;; OPEN_ALWAYS says ERROR_ALREADY_EXISTS (183) for a file that was there. One that this call made is empty,
@@ -327,23 +446,7 @@
                       (if (== (trunc i32 (call-ext-raw "CloseHandle" 0 h)) 0) (set! rc (call "rt_pal_neg_errno")))
                       (set! h g))))))))
         (if (== rc 0) (ret h)) (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
-    ;; Open `path` as a directory, which only permits reading: Win32 needs its own flag for that. `other` is the error
-    ;; for a file: -20 when the caller asked for a directory, or -13, the error of the file open that this retries.
-    (routine "rt_win_open_dir" (($x7 path pal_flags other)) i64
-      (if (and (== other -20) (!= (and pal_flags 4) 0)) (ret -22))
-      (let* ((st ptr (alloca 48)) (sp i64 (ptr->i64 st)) (link i64 (and pal_flags 64)) (rc i64 (call "rt_pal_stat" path link sp)))
-        (if (< rc 0) (ret (if (== other -20) rc other)))
-        (if (== (load i32 st 0) (trunc i32 41471)) (ret (if (== other -20) other -40)))
-        (if (!= (load i32 st 0) (trunc i32 16877)) (ret other))
-        (if (!= (and pal_flags 15) 0) (ret -21))
-        (let ((h i64 (call "rt_win_create_file" path 2147483648 3 (if (!= link 0) 35651584 33554432))))
-          (if (and (< h 0) (> h -4096)) (ret h))
-          ;; The name may lead elsewhere by now, also to a link, which gets the same errors as above.
-          (set! rc (call "rt_win_stat_handle" h 1 sp))
-          (if (== rc 0) (if (!= (load i32 st 0) (trunc i32 16877))
-              (set! rc (if (and (== (load i32 st 0) (trunc i32 41471)) (!= other -20)) -40 -20))))
-          (if (!= rc 0) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
-          (tailcall "rt_win_fd_new" h 4)))))))
+)))
 
 ;; Close, read and write files and console handles.
 (def- xa-air-rt-pal-win-fd-io ()
@@ -834,8 +937,10 @@
     ;; last HANDLE or map of the file is gone. So then, and for the rest, one no-follow HANDLE deletes, and a swapped name
     ;; cannot redirect it. Without FILE_FLAG_BACKUP_SEMANTICS it cannot be a directory; if that is denied, one with it is
     ;; classified first. As for sys-lstat, a junction is a link. FileDispositionInfoEx (21) frees the name at once
-    ;; and may ignore the read-only attribute; older systems only have FileDispositionInfo (4). Both refuse a mapped
-    ;; file (-13), which then keeps its name and contents.
+    ;; and may ignore the read-only attribute; older systems only have FileDispositionInfo (4). A mapped file is the
+    ;; one place systems part ways: current NTFS honors the POSIX disposition (19) and frees the name while the map
+    ;; keeps the contents, as Linux does, while Wine refuses it (-13) and the file keeps its name and contents. Either
+    ;; answer is whole, so it reaches the caller as it stands instead of this process inventing one of them.
     (routine "rt_win_delete" (($x7 w dir tail)) i64
       (let ((st ptr (alloca 48)) (ip ptr (alloca 8)) (rc i64 0) (t ptr (i64->ptr (sym-addr "rt_pal_futex_table")))
             (look i64 (or dir tail)) (h i64 -1))
@@ -1957,6 +2062,7 @@
     (xa-append-fast (xa-air-rt-pal-win-stat))
     (xa-append-fast (xa-air-rt-pal-win-resolve))
     (xa-append-fast (xa-air-rt-pal-win-wide-paths))
+    (xa-append-fast (xa-air-rt-pal-win-trail))
     (xa-append-fast (xa-air-rt-pal-win-open))
     (xa-append-fast (xa-air-rt-pal-win-fd-io))
     (xa-append-fast (xa-air-rt-pal-win-fd-table))

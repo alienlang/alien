@@ -864,9 +864,11 @@ not a second scheduler. Require negative controls to fail. Any later proof must
    stale delivery, timer starvation, leaked registration or hang.
    - `win64_port_sharing.aln` publishes a loopback and a wildcard listener, and
      the runner tries to take both ports with `SO_REUSEADDR`. A control first
-     checks that this can take over a plain listener, which sets no option.
-     Wine 11.22 refuses even that, so on Wine alone the case may report a skip
-     for the takeover. The hosted workflow passes `--require-takeover`, which
+     checks that this can take over a listener that set `SO_REUSEADDR` too.
+     Enhanced socket security doesn't share the exact address of a plain
+     listener, so a plain victim would fail on real Windows as well and prove
+     nothing. Wine 11.22 refuses even the reuse pair, so on Wine alone the
+     case may report a skip for the takeover. The hosted workflow passes `--require-takeover`, which
      turns that skip into a failure.
    - Wine 11.22 has two defects that can hang the 140-client case, or another
      program that uses `WSAEventSelect` for `accept` or thread-pool waits with

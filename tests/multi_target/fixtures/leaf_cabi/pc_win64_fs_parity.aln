@@ -294,17 +294,27 @@
     (same bad "a map outlives its descriptor" (list (fd-close fd) (mapped a 153598) (fd-munmap b) (fd-munmap c) (fd-munmap b) (mapped a 1) (fd-munmap a)) (list 0 254 0 0 -22 1 0))
     (same bad "map cleanup" (sys-unlink p) t)))
 
-;; Unlink a mapped file. Linux frees the name at once and the map keeps the old contents. Windows refuses, which changes
-;; nothing, and the unlink works after the unmap. Either way nothing else shows up in the directory.
+;; The unlink freed the name: a new file of that name is independent, and the map keeps the old contents throughout.
+(def- mapped-unlink-freed ((bad int) (p str) (h i64) (rc i64)) -> bool (!io !fs !ffi)
+  (let ((new (fd-open p 13 420)))
+    (same bad "unlink of a mapped file" (list rc (fx>= new 0) (fd-write-append new "new") (fd-close new) (read-file p) (mapped h 0) (mapped h 3)) (list 0 t 3 0 "new" 111 33))
+    (same bad "the name of a mapped file" (list (sys-unlink p) (sys-stat p) (mapped h 1) (fd-munmap h)) (list t nil 108 0))))
+
+;; The unlink was refused: it changed nothing, and it works after the unmap.
+(def- mapped-unlink-refused ((bad int) (d str) (p str) (h i64) (rc i64)) -> bool (!io !fs !ffi)
+  (progn
+    (same bad "unlink of a mapped file" (list rc (sys-unlink p) (opens p 13) (read-file p) (sys-readdir-result d) (mapped h 0) (mapped h 3)) (list -13 nil -17 "old!" (list "busy") 111 33))
+    (same bad "the name of a mapped file" (list (fd-munmap h) (fd-unlinkat -100 p 0) (sys-stat p)) (list 0 0 nil))))
+
+;; Unlink a mapped file. Linux frees the name at once, and so does current NTFS, which honors the POSIX disposition
+;; the runtime asks for. Wine refuses instead. Windows may therefore give either answer, but only whole: success
+;; with the name still reserved, a refusal other than -13, or contents that changed either way all fail here. Linux
+;; gets no such choice, so a refusal there still fails.
 (def- check-mapped-unlink ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
   (let* ((p (cat d "/busy")) (_w (write-file p "old!")) (fd (fd-open p 0 0)) (h (fd-mmap-ro fd 4 0)) (_c (fd-close fd)) (rc (fd-unlinkat -100 p 0)))
-    (if (fx= (at (sys-getcwd) 1) 58)
-      (progn
-        (same bad "unlink of a mapped file" (list rc (sys-unlink p) (opens p 13) (read-file p) (sys-readdir-result d) (mapped h 0) (mapped h 3)) (list -13 nil -17 "old!" (list "busy") 111 33))
-        (same bad "the name of a mapped file" (list (fd-munmap h) (fd-unlinkat -100 p 0) (sys-stat p)) (list 0 0 nil)))
-      (let ((new (fd-open p 13 420)))
-        (same bad "unlink of a mapped file" (list rc (fx>= new 0) (fd-write-append new "new") (fd-close new) (read-file p) (mapped h 0) (mapped h 3)) (list 0 t 3 0 "new" 111 33))
-        (same bad "the name of a mapped file" (list (sys-unlink p) (sys-stat p) (mapped h 1) (fd-munmap h)) (list t nil 108 0))))
+    (if (and (fx= (at (sys-getcwd) 1) 58) (not (fx= rc 0)))
+      (mapped-unlink-refused bad d p h rc)
+      (mapped-unlink-freed bad p h rc))
     (same bad "nothing left of a mapped file" (sys-readdir-result d) nil)))
 
 ;; True when p itself is a link.
@@ -459,6 +469,46 @@
       (same bad "end of the lengths" (fd-unlinkat -100 sub 512) 0))
     (note bad was "long paths: full lengths 240 to 270 and past 300 characters")))
 
+;; A string of `n` copies of `c` after `acc`.
+(def- trail-fill ((c str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (trail-fill c (fx- n 1) (cat acc c))))
+
+;; One Alien heap string built by `(sub src 0 cut)` with a second heap string `q`
+;; allocated directly after it in heap memory and held live across the open.
+;; The open must see only bytes up to the NUL, never heap bytes after it.
+(def- trail-iter ((src str) (cut i64) (want i64) (i i64) (n i64) (bad i64)) -> i64 !fs
+  (if (fx>= i n) bad
+    (let* ((p (sub src 0 cut))
+           (q (trail-fill (if (fx= (fxand i 1) 0) "}" "x\\y") (fx+ 1 (fxand i 127)) ""))
+           (h (fd-open p 13 420)))
+      (trail-iter src cut want (fx+ i 1) n (if (fx= h want) bad (fx+ bad 1))))))
+
+;; Short trailing-separator paths must not depend on heap bytes after the NUL:
+;; 3000 heap copies of "dd/" and 100 copies of each 1 to 11 byte ordinary name
+;; with a separator, plus the root, all with a live heap tail behind them.
+;; Relative names are used because an absolute prefix is longer than the old
+;; short-name scan window and would not expose a past-NUL read.
+(def- check-trail-heap ((bad int)) -> bool (!io !fs !ffi)
+  (let* ((dd (progn (sys-mkdir "dd") (trail-iter "dd/zzzz" 3 -21 0 3000 0)))
+         (a (progn (sys-mkdir "a") (trail-iter "a/zzzz" 2 -21 0 100 0)))
+         (ab (progn (sys-mkdir "ab") (trail-iter "ab/zzzz" 3 -21 0 100 0)))
+         (abc (progn (sys-mkdir "abc") (trail-iter "abc/zzzz" 4 -21 0 100 0)))
+         (abcd (progn (sys-mkdir "abcd") (trail-iter "abcd/zzzz" 5 -21 0 100 0)))
+         (abcde (progn (sys-mkdir "abcde") (trail-iter "abcde/zzzz" 6 -21 0 100 0)))
+         (abcdef (progn (sys-mkdir "abcdef") (trail-iter "abcdef/zzzz" 7 -21 0 100 0)))
+         (abcdefg (progn (sys-mkdir "abcdefg") (trail-iter "abcdefg/zzzz" 8 -21 0 100 0)))
+         (abcdefgh (progn (sys-mkdir "abcdefgh") (trail-iter "abcdefgh/zzzz" 9 -21 0 100 0)))
+         (abcdefghi (progn (sys-mkdir "abcdefghi") (trail-iter "abcdefghi/zzzz" 10 -21 0 100 0)))
+         (abcdefghij (progn (sys-mkdir "abcdefghij") (trail-iter "abcdefghij/zzzz" 11 -21 0 100 0)))
+         (abcdefghijk (progn (sys-mkdir "abcdefghijk") (trail-iter "abcdefghijk/zzzz" 12 -21 0 100 0)))
+         (root (trail-iter "/zzzz" 1 -17 0 100 0))
+         (n (fx+ dd (fx+ a (fx+ ab (fx+ abc (fx+ abcd (fx+ abcde (fx+ abcdef (fx+ abcdefg (fx+ abcdefgh (fx+ abcdefghi (fx+ abcdefghij (fx+ abcdefghijk root)))))))))))))
+         (_rm (list (fd-unlinkat -100 "dd" 512) (fd-unlinkat -100 "a" 512) (fd-unlinkat -100 "ab" 512)
+                    (fd-unlinkat -100 "abc" 512) (fd-unlinkat -100 "abcd" 512) (fd-unlinkat -100 "abcde" 512)
+                    (fd-unlinkat -100 "abcdef" 512) (fd-unlinkat -100 "abcdefg" 512) (fd-unlinkat -100 "abcdefgh" 512)
+                    (fd-unlinkat -100 "abcdefghi" 512) (fd-unlinkat -100 "abcdefghij" 512) (fd-unlinkat -100 "abcdefghijk" 512))))
+    (same bad "heap strings ending in a trailing separator give -21 for ordinary names and -17 for the root" n 0)))
+
 ;; Clocks agree with file times, and the working directory is absolute.
 (def- check-clock ((bad int) (d str)) -> bool (!io !fs !ffi)
   (let* ((p (cat d "/t")) (cwd (sys-getcwd)) (t0 (sys-time-ns)) (_w (write-file p "")) (w (sys-wall-seconds)) (m (nth 1 (sys-stat p))))
@@ -490,6 +540,7 @@
          (group bad "long paths" (lambda () (check-long bad d)))
          (group bad "clock" (lambda () (check-clock bad d)))
          (group bad "links" (lambda () (check-links bad (nth 2 av))))
+         (group bad "trail heap strings" (lambda () (check-trail-heap bad)))
          (finish bad "files")))
       ((and (fx= (len av) 2) (equal (car av) "fd"))
        (let ((d (nth 1 av)))
