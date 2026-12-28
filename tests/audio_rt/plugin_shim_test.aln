@@ -287,6 +287,16 @@
       0
       (progn (print-err (cat "[FAIL] compile AUv3 render leaf:\n" (at r 1) (at r 2))) 1))))
 
+;; Build the Typed Alien-S leaves behind the WASAPI shim, with the header its C file includes.
+(def- compile-wasapi-leaf ((root str) (tmp str) (target str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--hidden" "-O2" "--verify-ir" "--target" target
+                             "--file" (sh/path-join root "ext/audio_rt/windows/adsp_wasapi_leaf_s.als")
+                             "--out-obj" (sh/path-join tmp "adsp_wasapi_leaf_s.o")
+                             "--emit-header" (sh/path-join tmp "adsp_wasapi_leaf_s.h")) "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn (print-err (cat "[FAIL] compile WASAPI leaf:\n" (at r 1) (at r 2))) 1))))
+
 ;; Compile `adsp_auv3_render_c.c` to `.o` and audit its undefined symbols (`nm -u`).
 (def- audit-auv3-render-symbols ((clang str) (root str) (tmp str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
@@ -842,11 +852,6 @@
     "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
     "#error \"plg_leaf_unit requires a little-endian target\"\n#endif\n\n"
     "static uint64_t f2b(double v) { uint64_t b = 0; memcpy(&b, &v, 8); return b; }\n"
-    "extern int64_t w32_call_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf);\n"
-    "extern int64_t w32_call_fifo_cap(int64_t bf);\n"
-    "extern int64_t w32_call_avail(int64_t sm, int64_t bf, int64_t pad);\n"
-    "extern int64_t w32_call_pack_cap(uint8_t *d, int64_t dl, const uint8_t *r, int64_t rl, int64_t m, int64_t oc);\n"
-    "extern int64_t w32_call_chunk_fixup(uint8_t *b, int64_t bl, int64_t cf, int64_t pop, int64_t ch);\n"
     "extern int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol);\n"
     (plugin-leaf-fp-source)
     "static void mk_ev(uint8_t *e, uint32_t sz, uint16_t sp, uint16_t ty, uint32_t a16, uint32_t a20, uint16_t c22,\n"
@@ -889,22 +894,18 @@
     "    }\n"
     "  return 0;\n"
     "}\n\n"
-    "static int diff_wasapi_leaves(void) {\n"
-    "  /* 1. Independent expected-value checks + Alien-S vs _WIN32 byte-for-byte differential parity. */\n"
+    "static int check_wasapi_leaves(void) {\n"
+    "  /* Expected values. The WASAPI shim's own leaves are covered by windows/wasapi_leaf_s_test.aln. */\n"
     "  if (adsp_s_plg_wasapi_fifo_cap(0) != 0 || adsp_s_plg_wasapi_fifo_cap(-1) != 0) return 20;\n"
     "  if (adsp_s_plg_wasapi_fifo_cap(1) != 256 || adsp_s_plg_wasapi_fifo_cap(64) != 256) return 21;\n"
     "  if (adsp_s_plg_wasapi_fifo_cap(65) != 512 || adsp_s_plg_wasapi_fifo_cap(16384) != 65536 || adsp_s_plg_wasapi_fifo_cap(16385) != 0) return 22;\n"
     "  if (adsp_s_plg_wasapi_avail(0, 256, 64) != 192 || adsp_s_plg_wasapi_avail(0, 256, 300) != 0 || adsp_s_plg_wasapi_avail(1, 256, 300) != 256) return 23;\n"
     "  int64_t sms[] = {0, 1, 2}, hvs[] = {0, 1}, cis[] = {-1, 0, 1, 3, 32, 33}, cos[] = {0, 2, 32, 33}, pfs[] = {0, 1, 5, 7, 15, 31};\n"
+    "  int64_t accepted = 0;\n"
     "  for (size_t a = 0; a < 3; ++a) for (size_t b = 0; b < 2; ++b) for (size_t c = 0; c < 6; ++c)\n"
     "    for (size_t d = 0; d < 4; ++d) for (size_t e = 0; e < 6; ++e)\n"
-    "      if (adsp_s_plg_wasapi_init_ok(sms[a], hvs[b], cis[c], cos[d], pfs[e]) != w32_call_init_ok(sms[a], hvs[b], cis[c], cos[d], pfs[e])) return 71;\n"
-    "  int64_t bfs[] = {-5, 0, 1, 2, 63, 64, 65, 128, 1024, 16384, 16385, 100000};\n"
-    "  for (size_t i = 0; i < sizeof(bfs)/sizeof(bfs[0]); ++i)\n"
-    "    if (adsp_s_plg_wasapi_fifo_cap(bfs[i]) != w32_call_fifo_cap(bfs[i])) return 72;\n"
-    "  int64_t pads[] = {0, 1, 128, 256, 300};\n"
-    "  for (size_t a = 0; a < 2; ++a) for (size_t b = 0; b < 5; ++b)\n"
-    "    if (adsp_s_plg_wasapi_avail(a, 256, pads[b]) != w32_call_avail(a, 256, pads[b])) return 73;\n"
+    "      accepted += adsp_s_plg_wasapi_init_ok(sms[a], hvs[b], cis[c], cos[d], pfs[e]);\n"
+    "  if (accepted != 70) return 71;\n"
     "  float raw[8] = {0.25f, -0.5f, 0.75f, 0.5f, -0.125f, 0.875f, 0.0f, -1.0f};\n"
     "  struct { int64_t dl; int64_t rl; int64_t meta; int64_t oc; int64_t want_rc; } pcases[] = {\n"
     "    {24, 16, (3ll<<8)|(1ll<<16), (2ll<<32), 0}, {24, 32, (3ll<<8)|(1ll<<16), 1ll|(2ll<<32), 0},\n"
@@ -914,11 +915,10 @@
     "    {24, 16, (33ll<<8)|(1ll<<16), (2ll<<32), -1}, {24, 16, (3ll<<8)|(1ll<<16), (16385ll<<32), -1}\n"
     "  };\n"
     "  for (size_t i = 0; i < sizeof(pcases)/sizeof(pcases[0]); ++i) {\n"
-    "    uint8_t da[32], dw[32]; memset(da, 0xA5, sizeof(da)); memset(dw, 0xA5, sizeof(dw));\n"
+    "    uint8_t da[32]; memset(da, 0xA5, sizeof(da));\n"
     "    const uint8_t *rp = (pcases[i].rl > 0) ? (const uint8_t *)raw : NULL;\n"
     "    int64_t ra = adsp_s_plg_wasapi_pack_cap(da, pcases[i].dl, rp, pcases[i].rl, pcases[i].meta, pcases[i].oc);\n"
-    "    int64_t rw = w32_call_pack_cap(dw, pcases[i].dl, rp, pcases[i].rl, pcases[i].meta, pcases[i].oc);\n"
-    "    if (ra != pcases[i].want_rc || rw != ra || memcmp(da, dw, sizeof(da)) != 0) return 74;\n"
+    "    if (ra != pcases[i].want_rc) return 74;\n"
     "    float df[6]; memcpy(df, da, sizeof(df));\n"
     "    if (i == 0 && (df[0] != 0.25f || df[1] != -0.5f || df[2] != 1.0f || df[3] != 0.75f || df[4] != 0.5f || df[5] != 1.0f)) return 76;\n"
     "    if (i == 1 && (df[0] != 0.75f || df[1] != 0.5f || df[2] != 1.0f || df[3] != -0.125f || df[4] != 0.875f || df[5] != 1.0f)) return 77;\n"
@@ -930,11 +930,10 @@
     "    {48, 3, 1, 4, 0}, {48, 33|(1<<8), 0, 4, 0}, {48, 3|(1<<8), 0, 16385, 0}, {8, 3|(1<<8), 0, 4, 0}\n"
     "  };\n"
     "  for (size_t i = 0; i < sizeof(fcases)/sizeof(fcases[0]); ++i) {\n"
-    "    uint8_t ba[48], bw[48]; float initf[12]; for (int k = 0; k < 12; ++k) initf[k] = 1.0f;\n"
-    "    if (i < 4) { memcpy(ba, initf, 48); memcpy(bw, initf, 48); } else { memset(ba, 0x5A, 48); memset(bw, 0x5A, 48); }\n"
+    "    uint8_t ba[48]; float initf[12]; for (int k = 0; k < 12; ++k) initf[k] = 1.0f;\n"
+    "    if (i < 4) memcpy(ba, initf, 48); else memset(ba, 0x5A, 48);\n"
     "    int64_t ra = adsp_s_plg_wasapi_chunk_fixup(ba, fcases[i].bl, fcases[i].cf, fcases[i].pop, fcases[i].ch);\n"
-    "    int64_t rw = w32_call_chunk_fixup(bw, fcases[i].bl, fcases[i].cf, fcases[i].pop, fcases[i].ch);\n"
-    "    if (ra != fcases[i].want_rc || rw != ra || memcmp(ba, bw, 48) != 0) return 75;\n"
+    "    if (ra != fcases[i].want_rc) return 75;\n"
     "    float bf[12]; memcpy(bf, ba, 48);\n"
     "    if (i == 0 && (bf[0] != 1.0f || bf[2] != 0.0f || bf[5] != 1.0f)) return 80;\n"
     "    if (i == 1 && (bf[5] != 1.0f || bf[6] != 0.0f || bf[11] != 0.0f)) return 81;\n"
@@ -1021,26 +1020,16 @@
     "  memcpy(&got_v, &out_bits, 8); if (got_v != 0.5) return 82;\n"
     "  if (adsp_s_plg_au_param_get(ad_buf, 696, (const uint8_t *)pm, (int64_t)sizeof(pm), 2, 777, (uint8_t *)&out_bits, 8) != 0) return 83;\n"
     "  int rc = diff_clap_decode();\n"
-    "  return rc != 0 ? rc : diff_wasapi_leaves();\n"
+    "  return rc != 0 ? rc : check_wasapi_leaves();\n"
     "}\n"))
 
-;; Generate a separate TU compiled with -D_WIN32 exporting wrappers for all 7 _WIN32 inline WASAPI/CLAP fallbacks.
+;; Generate a separate TU compiled with -D_WIN32 exporting wrappers for both _WIN32 inline CLAP fallbacks.
 (def- plugin-leaf-win32-source () -> str
   (cat
     "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n"
-    "#define adsp_s_plg_wasapi_init_ok w32_wasapi_init_ok\n"
-    "#define adsp_s_plg_wasapi_fifo_cap w32_wasapi_fifo_cap\n"
-    "#define adsp_s_plg_wasapi_avail w32_wasapi_avail\n"
-    "#define adsp_s_plg_wasapi_pack_cap w32_wasapi_pack_cap\n"
-    "#define adsp_s_plg_wasapi_chunk_fixup w32_wasapi_chunk_fixup\n"
     "#define adsp_s_plg_clap_ev_decode w32_clap_ev_decode\n"
     "#define adsp_s_plg_clap_sr w32_clap_sr\n"
-    "#include \"windows/adsp_wasapi.h\"\n#include \"clap/adsp_clap_adapter.h\"\n"
-    "int64_t w32_call_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf) { return w32_wasapi_init_ok(sm, hv, ci, co, pf); }\n"
-    "int64_t w32_call_fifo_cap(int64_t bf) { return w32_wasapi_fifo_cap(bf); }\n"
-    "int64_t w32_call_avail(int64_t sm, int64_t bf, int64_t pad) { return w32_wasapi_avail(sm, bf, pad); }\n"
-    "int64_t w32_call_pack_cap(uint8_t *d, int64_t dl, const uint8_t *r, int64_t rl, int64_t m, int64_t oc) { return w32_wasapi_pack_cap(d, dl, r, rl, m, oc); }\n"
-    "int64_t w32_call_chunk_fixup(uint8_t *b, int64_t bl, int64_t cf, int64_t pop, int64_t ch) { return w32_wasapi_chunk_fixup(b, bl, cf, pop, ch); }\n"
+    "#include \"clap/adsp_clap_adapter.h\"\n"
     "int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol) { return w32_clap_ev_decode(e, el, o, ol); }\n"
     "int64_t w32_call_clap_sr(double sr) { return w32_clap_sr(sr); }\n"))
 
@@ -2061,7 +2050,7 @@
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                               (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                               (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
-                              (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")
+                              (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join tmp "adsp_wasapi_leaf_s.o")
                               (at xtra 2)
                               k1 k3 k5))
               (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
@@ -2148,7 +2137,7 @@
                                 (leaf-obj (compile-leaf-s-obj root abs-tmp))
                                 (plg-obj (compile-plugin-leaf-s-obj root abs-tmp))
                                 (clap-obj (compile-clap-leaf-s-obj root abs-tmp))
-                                (r-au (compile-auv3-render-leaf root abs-tmp tgt))
+                                (r-au (fx+ (compile-auv3-render-leaf root abs-tmp tgt) (compile-wasapi-leaf root abs-tmp tgt)))
                                 (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (xtra (compile-bridge-objs root abs-tmp))
                                 (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1

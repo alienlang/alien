@@ -1,0 +1,284 @@
+;;; Seeded trace of the public `adsp_wasapi.h` C ABI over mock COM objects and a mock kernel.
+;;; Every call the shim makes, every sample it hands over and every public field it leaves behind folds into one
+;;; 32-bit FNV-1a hash per section. `tests/audio_rt/windows/wasapi_leaf_s_test.aln` links this object with the real C
+;;; shim and compares the output with hashes recorded from the C-only shim that the Typed Alien-S leaves replaced.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-init "adsp_wasapi_init"
+          ((sh c-ptr) (vt c-ptr) (rc c-ptr) (rr c-ptr) (cc c-ptr) (cr c-ptr) (mode u32) (hv u32) (q u64)) -> i32)
+(extern-c c-start "adsp_wasapi_start" ((sh c-ptr) (sr u32)) -> i32)
+(extern-c c-pump "adsp_wasapi_pump_once" ((sh c-ptr)) -> i32)
+(extern-c c-stop "adsp_wasapi_stop" ((sh c-ptr)) -> i32)
+(extern-c c-destroy "adsp_wasapi_destroy" ((sh c-ptr)) -> void)
+
+;; Environment offsets. Each COM mock starts with its vtable pointer and a pointer back to the environment.
+;; Header: hash @0, rng @4, kernel failure countdown @8, reenter flag @12, ci @16, co @20.
+(defmacro rctl () 64)     ; {vtbl, env, buffer frames @16, padding @20, size hr @24, padding hr @28, start hr @32, stop hr @36}
+(defmacro cctl () 128)
+(defmacro rcli () 192)    ; {vtbl, env, mode @16: 0 ok, 1 get fails, 2 NULL buffer, 3 release fails}
+(defmacro ccli () 256)    ; {vtbl, env, packet index @16, packet count @20, next-size hr @24}
+(defmacro avtbl () 320)
+(defmacro rvtbl () 360)
+(defmacro cvtbl () 376)
+(defmacro kvtbl () 512)
+(defmacro packets () 704) ; 20 bytes each: announced frames, frames, flags, NULL data, get hr
+(defmacro shim () 2048)
+(defmacro raw-data () 4096)
+(defmacro render-buf () 135168)
+(defmacro env-bytes () 400000)
+(defmacro e-fail () -2147467259)
+
+;; One FNV-1a step over a 32-bit word.
+(def- mix ((h i64) (v i64)) -> i64
+  (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295))
+
+;; Hash `n` words at `p`.
+(def- hash-words ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n) h (hash-words p (fx+ i 1) n (mix h (ffi-read-u32 p (fx* 4 i))))))
+
+;; Fold one value, or a block of words, into the running hash.
+(def- fold ((e int) (v i64)) -> i64 !ffi (ffi-write-i32 e 0 (mix (ffi-read-u32 e 0) v)) 0)
+(def- fold-words ((e int) (p int) (n i64)) -> i64 !ffi (ffi-write-i32 e 0 (hash-words p 0 n (ffi-read-u32 e 0))) 0)
+
+;; Deterministic draw in [0, n).
+(def- rnd ((e int) (n i64)) -> i64 !ffi
+  (let ((s (fxand (fx+ (fx* (ffi-read-u32 e 4) 1103515245) 12345) 2147483647)))
+    (ffi-write-i32 e 4 s)
+    (fxmod (fxshr s 8) n)))
+
+;; Environment behind a mock object.
+(def- env-of ((self int)) -> int !ffi (ffi-read-ptr self 8))
+
+;; Log a method call by tag, then return the scripted HRESULT at `at`.
+(def- scripted ((self int) (tag i64) (at i64)) -> i64 !ffi (fold (env-of self) tag) (ffi-read-i32 self at))
+(def- cb-size ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 16)) (scripted s 101 24))
+(def- cb-pad ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 20)) (scripted s 102 28))
+(def- cb-start ((s int)) -> i64 !ffi (scripted s 103 32))
+(def- cb-stop ((s int)) -> i64 !ffi (scripted s 104 36))
+(def- cb-reset ((s int)) -> i64 !ffi (scripted s 105 24))
+
+;; Render client: log the request, and on release hash what the shim wrote.
+(def- cb-rget ((s int) (n i64) (o int)) -> i64 !ffi
+  (let ((e (env-of s)) (mode (ffi-read-u32 s 16)))
+    (fold e 201) (fold e n)
+    (ffi-write-ptr o 0 (if (fx= mode 2) (ffi-null-ptr) (ffi-ptr-add e (render-buf))))
+    (if (fx= mode 1) (e-fail) 0)))
+(def- cb-rrel ((s int) (n i64) (fl i64)) -> i64 !ffi
+  (let ((e (env-of s)))
+    (fold e 202) (fold e n) (fold e fl)
+    (fold-words e (ffi-ptr-add e (render-buf)) (fx* n (ffi-read-u32 e 20)))
+    (if (fx= (ffi-read-u32 s 16) 3) (e-fail) 0)))
+
+;; Capture client: replay the packet script.
+(def- packet-at ((s int)) -> int !ffi (ffi-ptr-add (env-of s) (fx+ (packets) (fx* 20 (ffi-read-u32 s 16)))))
+(def- cb-cnext ((s int) (o int)) -> i64 !ffi
+  (ffi-write-i32 o 0 (if (fx< (ffi-read-u32 s 16) (ffi-read-u32 s 20)) (ffi-read-u32 (packet-at s) 0) 0))
+  (scripted s 301 24))
+(def- cb-cget ((s int) (o int) (nf int) (fl int) (d int) (q int)) -> i64 !ffi
+  (let ((e (env-of s)) (p (packet-at s)))
+    (fold e 302)
+    (ffi-write-ptr o 0 (if (fx= (ffi-read-u32 p 12) 0) (ffi-ptr-add e (raw-data)) (ffi-null-ptr)))
+    (ffi-write-i32 nf 0 (ffi-read-u32 p 4)) (ffi-write-i32 fl 0 (ffi-read-u32 p 8))
+    (ffi-write-u64 d 0 7) (ffi-write-u64 q 0 9)
+    (ffi-read-i32 p 16)))
+(def- cb-crel ((s int) (n i64)) -> i64 !ffi
+  (fold (env-of s) 303) (fold (env-of s) n)
+  (ffi-write-i32 s 16 (fx+ (ffi-read-u32 s 16) 1)) 0)
+
+;; Constant kernel metadata, one callback per value.
+(def- k0 () -> i64 0) (def- k1 () -> i64 1) (def- k2 () -> i64 2) (def- k3 () -> i64 3) (def- k32 () -> i64 32) (def- k33 () -> i64 33)
+(def- k64 () -> i64 64) (def- k128 () -> i64 128) (def- k256 () -> i64 256)
+(def- konst ((v i64)) -> int !ffi
+  (cond ((fx= v 0) (ffi-callback k0 () -> u32)) ((fx= v 1) (ffi-callback k1 () -> u32)) ((fx= v 2) (ffi-callback k2 () -> u32))
+        ((fx= v 3) (ffi-callback k3 () -> u32)) ((fx= v 32) (ffi-callback k32 () -> u32)) ((fx= v 33) (ffi-callback k33 () -> u32))
+        ((fx= v 64) (ffi-callback k64 () -> u32)) ((fx= v 128) (ffi-callback k128 () -> u32)) (t (ffi-callback k256 () -> u32))))
+
+;; Kernel lifecycle: sample rates 7 and 9 make init and prefault fail. Setters are never called.
+(def- cb-kinit ((sl int) (sr i64)) -> i64 !ffi (ffi-write-i32 sl 16 sr) (if (fx= sr 7) -1 0))
+(def- cb-kfault ((sl int)) -> i64 !ffi (if (fx= (ffi-read-u32 sl 16) 9) -1 0))
+(def- cb-unused ((sl int)) -> i64 -99)
+(def- unused-fn () -> int !ffi (ffi-callback cb-unused ((sl c-ptr)) -> i32))
+
+;; Fill `n` output words from a seed, so each chunk of each period renders different samples.
+(def- fill-out ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* 4 i) (mix h i)) (fill-out p (fx+ i 1) n h))))
+
+;; Hash the input samples, render from that hash, and fail or reenter the pump when asked to.
+(def- cb-kproc ((sl int) (in int) (out int) (n i64)) -> i64 !ffi
+  (let* ((e (ffi-read-ptr sl 0)) (left (ffi-read-i32 e 8)))
+    (fold e 401) (fold e n)
+    (if (= in 0) (fold e 402) (fold-words e in (fx* n (ffi-read-u32 e 16))))
+    (fill-out out 0 (fx* n (ffi-read-u32 e 20)) (ffi-read-u32 e 0))
+    (if (fx= (ffi-read-u32 e 12) 0) 0
+      (progn (ffi-write-i32 e 12 0) (fold e (c-pump (ffi-ptr-add e (shim))))))
+    (if (fx> left 0) (ffi-write-i32 e 8 (fx- left 1)) nil)
+    (if (fx= left 1) -1 0)))
+
+;; Install every COM method, then the kernel for `ci` inputs, `co` outputs and `mf` frames per chunk.
+(def- install ((e int) (ci i64) (co i64) (mf i64)) -> i64 !ffi
+  (let ((a (ffi-ptr-add e (avtbl))) (r (ffi-ptr-add e (rvtbl))) (c (ffi-ptr-add e (cvtbl))) (k (ffi-ptr-add e (kvtbl))) (un (unused-fn)))
+    (ffi-write-ptr a 0 (ffi-callback cb-size ((s c-ptr) (o c-ptr)) -> i32))
+    (ffi-write-ptr a 8 (ffi-callback cb-pad ((s c-ptr) (o c-ptr)) -> i32))
+    (ffi-write-ptr a 16 (ffi-callback cb-start ((s c-ptr)) -> i32))
+    (ffi-write-ptr a 24 (ffi-callback cb-stop ((s c-ptr)) -> i32))
+    (ffi-write-ptr a 32 (ffi-callback cb-reset ((s c-ptr)) -> i32))
+    (ffi-write-ptr r 0 (ffi-callback cb-rget ((s c-ptr) (n u32) (o c-ptr)) -> i32))
+    (ffi-write-ptr r 8 (ffi-callback cb-rrel ((s c-ptr) (n u32) (fl u32)) -> i32))
+    (ffi-write-ptr c 0 (ffi-callback cb-cnext ((s c-ptr) (o c-ptr)) -> i32))
+    (ffi-write-ptr c 8 (ffi-callback cb-cget ((s c-ptr) (o c-ptr) (nf c-ptr) (fl c-ptr) (d c-ptr) (q c-ptr)) -> i32))
+    (ffi-write-ptr c 16 (ffi-callback cb-crel ((s c-ptr) (n u32)) -> i32))
+    (tie e (rctl) (avtbl)) (tie e (cctl) (avtbl)) (tie e (rcli) (rvtbl)) (tie e (ccli) (cvtbl))
+    (ffi-write-ptr k 0 (konst 1)) (ffi-write-ptr k 8 (konst 3)) (ffi-write-ptr k 16 (konst 256)) (ffi-write-ptr k 24 (konst 128))
+    (ffi-write-ptr k 32 (konst mf)) (ffi-write-ptr k 40 (konst ci)) (ffi-write-ptr k 48 (konst co))
+    (ffi-write-ptr k 56 (konst 0)) (ffi-write-ptr k 64 (konst 0))
+    (ffi-write-ptr k 72 (ffi-callback cb-kinit ((sl c-ptr) (sr u32)) -> i32))
+    (ffi-write-ptr k 80 un) (ffi-write-ptr k 88 un) (ffi-write-ptr k 96 un)
+    (ffi-write-ptr k 104 (ffi-callback cb-kfault ((sl c-ptr)) -> i32))
+    (ffi-write-ptr k 112 un) (ffi-write-ptr k 120 un) (ffi-write-ptr k 128 un)
+    (ffi-write-ptr k 136 (ffi-callback cb-kproc ((sl c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (ffi-write-i32 e 16 ci) (ffi-write-i32 e 20 co)
+    0))
+(def- tie ((e int) (obj i64) (vt i64)) -> i64 !ffi (ffi-write-ptr e obj (ffi-ptr-add e vt)) (ffi-write-ptr e (fx+ obj 8) e) 0)
+
+;; Call init on the installed objects. `cap` adds the capture side.
+(def- init ((e int) (cap bool) (mode i64) (hv i64) (q i64)) -> i64 !ffi
+  (c-init (ffi-ptr-add e (shim)) (ffi-ptr-add e (kvtbl)) (ffi-ptr-add e (rctl)) (ffi-ptr-add e (rcli))
+          (if cap (ffi-ptr-add e (cctl)) (ffi-null-ptr)) (if cap (ffi-ptr-add e (ccli)) (ffi-null-ptr)) mode hv q))
+
+;; 1 for a present pointer: addresses differ between runs, so only presence folds in.
+(def- fold-ptr ((e int) (p int) (at i64)) -> i64 !ffi (fold e (if (= (ffi-read-ptr p at) 0) 0 1)))
+
+;; Fold every public shim field, then the active context when there is one. The context offsets are the public
+;; layout: gate @0, slab @16, dimensions @24..60, FIFO @128, buffers @512..544, period counters @544, retired @552.
+(def- snapshot ((e int)) -> i64 !ffi
+  (let* ((sh (ffi-ptr-add e (shim))) (ctx (ffi-read-ptr sh 288)))
+    (fold-ptr e sh 144) (fold-ptr e sh 152) (fold-ptr e sh 160) (fold-ptr e sh 168)
+    (fold-words e (ffi-ptr-add sh 176) 28) (fold-ptr e sh 288) (fold-ptr e sh 296)
+    (if (= ctx 0) (fold e 501)
+      (progn
+        (fold-words e ctx 3) (fold-ptr e ctx 16) (fold e (ffi-read-u32 ctx 24)) (fold-words e (ffi-ptr-add ctx 32) 7)
+        (fold-words e (ffi-ptr-add ctx 136) 3) (fold e (ffi-read-u32 ctx 256)) (fold e (ffi-read-u32 ctx 384))
+        (fold-ptr e ctx 512) (fold-ptr e ctx 520) (fold-ptr e ctx 528) (fold-ptr e ctx 536)
+        (fold-words e (ffi-ptr-add ctx 544) 2) (fold-ptr e ctx 552)))))
+
+;; Start at `sr`, fold the result, and point the kernel slab at the environment.
+(def- start ((e int) (sr i64)) -> i64 !ffi
+  (let* ((sh (ffi-ptr-add e (shim))) (rc (c-start sh sr)) (ctx (ffi-read-ptr sh 288)))
+    (if (= ctx 0) nil (ffi-write-ptr (ffi-read-ptr ctx 16) 0 e))
+    (fold e rc) (snapshot e) rc))
+
+;; Print one section's hash and restart it.
+(def- report ((e int) (name str)) -> i64 (!io !ffi)
+  (print (cat name " " (str (ffi-read-u32 e 0)))) (ffi-write-i32 e 0 2166136261) 0)
+
+;; Clear the pointer at `at` when bit `b` of `m` is set.
+(def- drop-if ((e int) (m i64) (b i64) (at i64)) -> i64 !ffi
+  (if (fx= (fxand (fxshr m b) 1) 1) (ffi-write-ptr e at (ffi-null-ptr)) nil) 0)
+(def- obj-if ((e int) (m i64) (b i64) (at i64)) -> int !ffi (if (fx= (fxand (fxshr m b) 1) 1) (ffi-null-ptr) (ffi-ptr-add e at)))
+
+;; Offer init every subset of missing objects, vtables and methods. The render and capture controls need their own
+;; vtables here, so capture's is a private copy. A refused init must leave the caller's shim bytes alone.
+(def- init-subsets ((e int) (m i64)) -> i64 !ffi
+  (if (fx>= m 32768) 0
+    (let ((sh (ffi-ptr-add e (shim))) (av (ffi-ptr-add e (avtbl))))
+      (install e 2 2 64)
+      (ffi-write-ptr e 440 (ffi-read-ptr av 0)) (ffi-write-ptr e (cctl) (ffi-ptr-add e 440))
+      (drop-if e m 0 (rctl)) (drop-if e m 1 (avtbl)) (drop-if e m 2 (fx+ (avtbl) 8))
+      (drop-if e m 3 (rcli)) (drop-if e m 4 (rvtbl)) (drop-if e m 5 (fx+ (rvtbl) 8))
+      (drop-if e m 6 (cctl)) (drop-if e m 7 (ccli)) (drop-if e m 8 (cvtbl)) (drop-if e m 9 (fx+ (cvtbl) 8)) (drop-if e m 10 (fx+ (cvtbl) 16))
+      (ffi-write-u64 sh 176 2863311530)
+      (let ((rc (c-init sh (ffi-ptr-add e (kvtbl)) (obj-if e m 11 (rctl)) (obj-if e m 12 (rcli)) (obj-if e m 13 (cctl)) (obj-if e m 14 (ccli))
+                        (fxand m 1) 0 0)))
+        (fold e rc)
+        (if (fx= rc 0) (fold e (if (= (ffi-read-u64 sh 176) 2863311530) 601 602)) (snapshot e)))
+      (init-subsets e (fx+ m 1)))))
+
+;; Every mode, validity, channel and timeout combination over complete clients.
+(def- init-dims ((e int) (i i64)) -> i64 !ffi
+  (if (fx>= i 900) 0
+    (let ((chans (vec 0 1 3 32 33)))
+      (install e (at chans (fxmod i 5)) (at chans (fxmod (fx/ i 5) 5)) 64)
+      (ffi-write-u64 (ffi-ptr-add e (shim)) 176 2863311530)
+      (fold e (init e (fx= (fxmod (fx/ i 225) 2) 0) (fxmod (fx/ i 25) 3) (at (vec 0 1 5) (fxmod (fx/ i 75) 3)) (fx* 77 (fx/ i 450))))
+      (snapshot e)
+      (init-dims e (fx+ i 1)))))
+
+;; Render sizes around each FIFO rounding step and both limits.
+(def- start-sizes ((e int) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i32 e (fx+ (rctl) 16) (car xs)) (start e 48000) (fold e (c-stop (ffi-ptr-add e (shim)))) (snapshot e)
+           (start-sizes e (cdr xs)))))
+
+;; Set one scripted HRESULT, start at `sr`, snapshot, then clear it.
+(def- start-with ((e int) (at i64) (sr i64)) -> i64 !ffi
+  (if (fx> at 0) (ffi-write-i32 e at (e-fail)) nil) (start e sr) (if (fx> at 0) (ffi-write-i32 e at 0) nil) 0)
+
+;; Lifecycle: failures at each step of start, optional start/stop methods, restart, and repeated teardown.
+(def- lifecycle ((e int)) -> i64 !ffi
+  (let ((sh (ffi-ptr-add e (shim))))
+    (fold e (c-init (ffi-null-ptr) (ffi-ptr-add e (kvtbl)) (ffi-ptr-add e (rctl)) (ffi-ptr-add e (rcli)) (ffi-null-ptr) (ffi-null-ptr) 0 0 0))
+    (fold e (c-init sh (ffi-null-ptr) (ffi-ptr-add e (rctl)) (ffi-ptr-add e (rcli)) (ffi-null-ptr) (ffi-null-ptr) 0 0 0))
+    (fold e (c-start (ffi-null-ptr) 48000)) (fold e (c-stop (ffi-null-ptr))) (fold e (c-pump (ffi-null-ptr))) (c-destroy (ffi-null-ptr))
+    (install e 2 2 64) (fold e (init e t 0 0 0)) (fold e (c-pump sh)) (snapshot e)
+    (start-with e 0 0) (start-with e (fx+ (rctl) 24) 48000) (start-with e (fx+ (cctl) 32) 48000) (start-with e (fx+ (rctl) 32) 48000)
+    (start-with e 0 7) (start-with e 0 9) (start-with e 0 48000) (start-with e 0 44100)
+    (ffi-write-i32 e (fx+ (rctl) 36) (e-fail)) (fold e (c-stop sh)) (fold e (c-stop sh)) (ffi-write-i32 e (fx+ (rctl) 36) 0)
+    (ffi-write-ptr e (fx+ (avtbl) 16) (ffi-null-ptr)) (ffi-write-ptr e (fx+ (avtbl) 24) (ffi-null-ptr))
+    (start-with e 0 48000) (c-destroy sh) (snapshot e) (c-destroy sh) (snapshot e)))
+
+;; Script up to 20 packets, past the 16 the shim takes per period. Flags cover every AUDCLNT bit and one unknown bit.
+(def- script-packets ((e int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((p (ffi-ptr-add e (fx+ (packets) (fx* 20 i)))) (got (at (vec 0 1 31 64 100 128 129 480 700) (rnd e 9))))
+      (ffi-write-i32 p 0 (if (fx= (rnd e 12) 0) 0 (fx+ got 1))) (ffi-write-i32 p 4 got)
+      (ffi-write-i32 p 8 (at (vec 0 0 0 0 1 2 4 7 8 0) (rnd e 10)))
+      (ffi-write-i32 p 12 (if (fx= (rnd e 9) 0) 1 0)) (ffi-write-i32 p 16 (if (fx= (rnd e 25) 0) (e-fail) 0))
+      (script-packets e (fx+ i 1) n))))
+
+;; Draw one period: packets, padding, COM failures, a kernel failure and a gate word another thread could have left.
+(def- pumps ((e int) (i i64) (n i64) (buf i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((sh (ffi-ptr-add e (shim))) (ctx (ffi-read-ptr sh 288)) (np (if (fx= (rnd e 6) 0) 20 (rnd e 4))) (g (rnd e 14)))
+      (script-packets e 0 np)
+      (ffi-write-i32 e (fx+ (ccli) 16) 0) (ffi-write-i32 e (fx+ (ccli) 20) np)
+      (ffi-write-i32 e (fx+ (ccli) 24) (if (fx= (rnd e 20) 0) (e-fail) 0))
+      (ffi-write-i32 e (fx+ (rctl) 20) (at (vec 0 1 (fx/ buf 2) (fx- buf 1) buf (fx+ buf 9) 0 0) (rnd e 8)))
+      (ffi-write-i32 e (fx+ (rctl) 28) (if (fx= (rnd e 15) 0) (e-fail) 0))
+      (ffi-write-i32 e (fx+ (rcli) 16) (at (vec 1 2 3 0 0 0 0 0 0 0 0 0) (rnd e 12)))
+      (ffi-write-i32 e 8 (if (fx= (rnd e 8) 0) (fx+ (rnd e 3) 1) 0)) (ffi-write-i32 e 12 (if (fx= (rnd e 10) 0) 1 0))
+      (if (fx< g 6) (ffi-write-i32 ctx 0 (at (vec 1 5 2 3 6 7) g)) nil)
+      (if (fx= g 6) (ffi-write-i32 ctx 4 0) nil)
+      (fold e (c-pump sh)) (snapshot e)
+      (if (fx< g 6) (ffi-write-i32 ctx 0 (if (fx= (fxmod i 2) 0) 4 0)) nil) (ffi-write-i32 ctx 4 1)
+      (pumps e (fx+ i 1) n buf))))
+
+;; Fill the capture source with words that differ everywhere.
+(def- fill-raw ((e int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32768) 0 (progn (ffi-write-i32 e (fx+ (raw-data) (fx* 4 i)) (mix 99 i)) (fill-raw e (fx+ i 1)))))
+
+;; One stream: ci, co, frames per chunk, share mode, validity channel, buffer frames, with or without capture.
+(def- stream ((e int) (cfg (vec i64)) (cap bool)) -> i64 (!io !ffi)
+  (let ((sh (ffi-ptr-add e (shim))))
+    (install e (at cfg 0) (at cfg 1) (at cfg 2))
+    (ffi-write-i32 e (fx+ (rctl) 16) (at cfg 5))
+    (fold e (init e cap (at cfg 3) (at cfg 4) 1000000))
+    (if (fx= (start e 48000) 1) (pumps e 0 150 (at cfg 5)) nil)
+    (fold e (c-stop sh)) (snapshot e) (fold e (c-pump sh)) (c-destroy sh) (snapshot e)
+    (report e (cat "stream " (str cfg) (if cap " capture" " render")))))
+
+;; Run every section, printing its hash.
+(def main () -> i64 (!io !ffi)
+  (let ((e (c-calloc 1 (env-bytes))))
+    (if (= e 0) (error "wasapi driver: out of memory") nil)
+    (ffi-write-i32 e 0 2166136261) (ffi-write-i32 e 4 20261228) (fill-raw e 0)
+    (init-subsets e 0) (report e "init subsets")
+    (init-dims e 0) (report e "init dims")
+    (install e 2 2 64) (init e t 0 0 0)
+    (start-sizes e (list 0 1 63 64 65 128 129 300 4096 4097 16383 16384 16385)) (c-destroy (ffi-ptr-add e (shim))) (report e "start sizes")
+    (install e 2 2 64) (ffi-write-i32 e (fx+ (rctl) 16) 300) (lifecycle e) (report e "lifecycle")
+    (stream e (vec 2 2 128 0 0 300) t) (stream e (vec 3 2 64 0 1 480) t) (stream e (vec 1 1 32 0 1 100) t)
+    (stream e (vec 32 3 256 0 1 1024) t) (stream e (vec 1 2 256 1 0 256) t) (stream e (vec 3 1 64 1 1 441) t)
+    (stream e (vec 0 2 128 0 0 300) nil) (stream e (vec 0 1 256 1 0 16384) nil) (stream e (vec 2 2 64 0 1 200) nil)
+    (stream e (vec 0 2 128 0 0 300) t)
+    (c-free e) 0))

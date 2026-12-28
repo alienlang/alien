@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
-;;; Verify both native objects and run parity and real-source mutation checks on the host.
+;;; Verify both native objects, check that the C++ adapter pins the leaf's layout, and run parity and
+;;; real-source mutation checks on the host.
 (import sh :as sh)
 (import str :as s)
+(import audio_rt_host_helpers :only (find-tool))
 
 ;; Run one tool and print both diagnostics on failure.
 (def- run-ok ((cmd (list str))) -> bool (!exec !io)
@@ -21,18 +23,72 @@
 (def- mutations () -> (list (list str))
   (list (list "exclusive frame cap" "(<= h_max 65536)" "(< h_max 65536)")
         (list "exclusive channel cap" "(<= chans 32)" "(< chans 32)")
-        (list "oversized counted as a bad buffer" "(if (= validation 1) 32 64)" "(if (= validation 1) 64 64)")
-        (list "held continues" "(if (= gate 1) (return (+ error 1)))" "(if (= gate 1) (return error))")
-        (list "closed ignores invalid buffers" "(if (= gate 2) 1 7)" "(if (= gate 2) 0 7)")
-        (list "closed clears frames instead of samples" "(shl (* frames chans) 7)" "(shl frames 7)")
-        (list "invalid callback loses GAP" "(if (= gate 2) 1 7)" "(if (= gate 2) 1 3)")
+        (list "admitted not counted" "((= gate 0) (offsetof adsp_shim_stats callbacks_admitted))"
+              "((= gate 0) (offsetof adsp_shim_stats callbacks_rejected_held))")
+        (list "held counted as unready" "((= gate 1) (offsetof" "((= gate 4) (offsetof")
+        (list "closed counted as unready" "((= gate 2) (offsetof" "((= gate 4) (offsetof")
+        (list "unready counted as closed" "(t (offsetof adsp_shim_stats callbacks_rejected_unready))"
+              "(t (offsetof adsp_shim_stats callbacks_rejected_closed))")
+        (list "unready continues" "(if (= gate 3) (return 1))" "(if (= gate 3) (return 0))")
+        (list "oversized counted as a bad buffer" "(if (= validation 1)" "(if (= validation 3)")
+        (list "held continues" "(if (= gate 1) (return 1))" "(if (= gate 1) (return 0))")
+        (list "closed ignores invalid buffers" "(if (= gate 0) 7 1)" "(if (= gate 0) 7 0)")
+        (list "closed clears frames instead of samples" "(return (shl (* frames chans) 4))" "(return (shl frames 4))")
+        (list "invalid callback loses GAP" "(if (= gate 0) 7 1)" "(if (= gate 0) 3 1)")
         (list "zero-frame callback loses GAP" "(if (= gap 0) 2 6)" "(if (= gap 0) 2 2)")
-        (list "render does not count GAP" "(if (= gap 0) 10 26)" "(if (= gap 0) 10 10)")
-        (list "positive render status counts as success" "(if (= status 0) 0 (* frames chans))"
-              "(if (>= status 0) 0 (* frames chans))")
+        (list "render does not count GAP" "(if (!= gap 0)" "(if (= gap 2)")
+        (list "positive render status counts as success" "(if (= status 0)\n    (progn" "(if (>= status 0)\n    (progn")
+        (list "rendered callbacks counted instead of frames" "frames_rendered) frames)" "frames_rendered) 1)")
+        (list "failed render keeps its output" "(+ 6 (shl (* frames chans) 4))" "(+ 6 (shl (* frames 0) 4))")
+        (list "failed render loses GAP" "(+ 6 (shl (* frames chans) 4))" "(+ 2 (shl (* frames chans) 4))")
+        (list "failed render not counted" "(offsetof adsp_shim_stats chunk_errors) 1)" "(offsetof adsp_shim_stats chunk_errors) 0)")
+        (list "layout swaps two counters" "(callbacks_oversized u64) (callbacks_bad_buffers u64)"
+              "(callbacks_bad_buffers u64) (callbacks_oversized u64)")
         (list "stop bypasses quiescence" "(if (= quiesced 0) (return -1))" "(if (= quiesced 0) (return 0))")
         (list "stop rejects disconnect" "(= status disconnected)" "(= status 1)")
         (list "close rejects an already closed stream" "(= status closed)) 0 -3)" "(= status 1)) 0 -3)")))
+
+;; Neighboring counters to swap in the leaf's layout: every field moves at least once.
+(def- layout-swaps () -> (list (list str))
+  (list (list "callbacks_admitted u64" "callbacks_rejected_unready u64")
+        (list "callbacks_rejected_closed u64" "callbacks_rejected_held u64")
+        (list "callbacks_oversized u64" "callbacks_bad_buffers u64")
+        (list "chunk_errors u64" "ts_discontinuities u64")
+        (list "gap_frames_marked u64" "frames_rendered u64")
+        (list "restarts u64" "min_callback_frames u32")
+        (list "min_callback_frames u32" "max_callback_frames u32")))
+
+;; Syntax-check the C++ adapter against the header generated from `source`: exit status and diagnostics.
+(def- check-adapter ((root str) (build str) (dir str) (cxx str) (source str)) -> (tuple i64 str str) (!exec !io !fs)
+  (let ((src (sh/path-join dir "layout.aln")))
+    (write-file src source)
+    (if (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" "x86-64-linux"
+                      "--file" src "--out-obj" (sh/path-join dir "layout.o")
+                      "--emit-header" (sh/path-join dir "adsp_oboe_host_leaf_s.h")))
+      (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-I" dir
+                         "-I" (sh/path-join root "ext/audio_rt")
+                         (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "")
+      (vec -1 "" "leaf build failed"))))
+
+;; Each swap must stop the adapter from compiling, with the layout diagnostic.
+(def- reject-swaps ((root str) (build str) (dir str) (cxx str) (source str) (rows (list (list str)))) -> bool (!exec !io !fs)
+  (if (null rows) t
+    (let* ((a (nth 0 (car rows))) (b (nth 1 (car rows)))
+           (swapped (s/replace-all (s/replace-all (s/replace-all source a "\t") b a) "\t" b))
+           (r (check-adapter root build dir cxx swapped)))
+      (if (and (not (equal swapped source)) (> (at r 0) 0) (s/contains (at r 2) "adsp_oboe_host_leaf_s.aln layout mismatch"))
+        (reject-swaps root build dir cxx source (cdr rows))
+        (progn (print-err (cat "[FAIL] swapped layout went unnoticed: " a ", " b "\n" (at r 2))) nil)))))
+
+;; The adapter compiles against the live layout and against no swapped one.
+(def- check-layout-pins ((root str) (build str) (dir str) (source str)) -> bool (!exec !io !fs)
+  (if-some (cxx (find-tool "c++"))
+    (let ((r (check-adapter root build dir cxx source)))
+      (if (= (at r 0) 0)
+        (if (reject-swaps root build dir cxx source (layout-swaps))
+          (progn (print (cat "[OK] Oboe layout pins: " (str (len (layout-swaps))) " field swaps stop the C++ build")) t))
+        (progn (print-err (cat "[FAIL] adapter does not compile:\n" (at r 2))) nil)))
+    (progn (print "[SKIP] Oboe layout pins: c++ not found") t)))
 
 ;; Require test failure with the parity diagnostic, never a build failure or crash.
 (def- run-parity ((dir str) (leaf str) (mutant bool)) -> bool (!exec !io)
@@ -42,7 +98,7 @@
                 (out (s/trim (at r 1)))
                 (ok (if mutant
                         (and (= (at r 0) 1) (s/starts-with out "[FAIL] oboe leaf"))
-                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 12859 cases")))))
+                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 15739 cases")))))
            (if ok (progn (if (not mutant) (print out)) t)
              (progn (print-err (cat "[FAIL] parity process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))))
 
@@ -79,7 +135,8 @@
          (host (cond ((equal target "x86-64-linux") x64) ((equal target "aarch64-linux") a64)
                      (t (sh/path-join dir "darwin.o")))))
     (if (and (compile-checked build "x86-64-linux" src x64)
-             (compile-checked build "aarch64-linux" src a64))
+             (compile-checked build "aarch64-linux" src a64)
+             (check-layout-pins root build dir (read-file src)))
       (progn
         (print "[OK] Oboe objects: x86-64 and AArch64 strict unprivileged verification")
         (cond ((equal target "") (print "[SKIP] Oboe parity and mutants: unsupported host target") 0)

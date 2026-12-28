@@ -355,7 +355,19 @@ compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap 
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
-`--target x86-64-windows` and without `--hidden`, which COFF doesn't have. The Linux interposer has the same
+`--target x86-64-windows` and without `--hidden`, which COFF doesn't have. For WASAPI, build this leaf next to the native and core leaves, then compile
+`adsp_wasapi.c` with `-DADSP_USE_WIN64_COFF_OBJ -I<out>` and link all three objects:
+
+```bash
+build/alien --alien-s -O2 --verify-ir --target x86-64-windows \
+  --file ext/audio_rt/windows/adsp_wasapi_leaf_s.als \
+  --out-obj <out>/adsp_wasapi_leaf_s.o --emit-header <out>/adsp_wasapi_leaf_s.h
+```
+
+The C file compares each layout offset the leaf uses with that header, so a moved field stops the build. A
+Linux build of the shim always needs the leaf: use a Linux target and add `--hidden`.
+
+The Linux interposer has the same
 shape in miniature: a build with `ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` and
 `adsp_rt_interpose_leaf_s.h` from the arena and dispatch leaf modules (the full command is at the top of `adsp_rt_interpose.c`). The standalone build uses
 inline copies below the C file's `_FORTIFY_SOURCE` undef. Keeping the copies out of the public header lets
@@ -462,7 +474,8 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
     [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), with live verification of the
     SDK-facing adapter on macOS 26.6 / Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock
     symbols on the audio thread. The Windows WASAPI exclusive/shared shim is in
-    `ext/audio_rt/windows/adsp_wasapi.{h,c}`.
+    `ext/audio_rt/windows/adsp_wasapi.{h,c}`, with its state and decisions in
+    [`adsp_wasapi_leaf_s.als`](../ext/audio_rt/windows/adsp_wasapi_leaf_s.als).
     Chunk zero fetches prefix headers in host order and dispatches its events inline. Single-chunk
     calls skip the timestamp cache. For split blocks, the adapter stores clamped times in a 1 KiB
     stack array. The second chunk builds a bounded 2 KiB queue of deferred indices, ordered by

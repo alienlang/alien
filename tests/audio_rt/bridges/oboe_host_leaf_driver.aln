@@ -3,9 +3,11 @@
 
 (extern-c config-ok "adsp_s_oboe_config_ok" ((cap i64) (ch i64)) -> i64)
 (extern-c validate "adsp_s_sh_aa_validate_cb" ((n i64) (cap i64) (addr i64)) -> i64)
-(extern-c callback-plan "adsp_s_oboe_callback_plan"
-  ((gate i64) (validation i64) (n i64) (ch i64) (gap i64)) -> i64)
-(extern-c render-silence "adsp_s_oboe_render_silence" ((rc i64) (n i64) (ch i64)) -> i64)
+(extern-c admit "adsp_s_oboe_admit"
+  ((st c-ptr) (st-len i64) (gate i64) (validation i64) (n i64) (ch i64) (gap i64)) -> i64)
+(extern-c render-done "adsp_s_oboe_render_done" ((st c-ptr) (st-len i64) (rc i64) (n i64) (ch i64)) -> i64)
+(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
 (extern-c close-begin "adsp_s_oboe_close_begin" ((quiet i64) (stream i64)) -> i64)
 (extern-c stop-result "adsp_s_oboe_stop_result" ((rc i64) (disconnected i64) (closed i64)) -> i64)
 (extern-c close-result "adsp_s_oboe_close_result" ((rc i64) (closed i64)) -> i64)
@@ -16,49 +18,68 @@
         ((or (= n 0) (and (not (= addr 0)) (= (mod addr 4) 0))) 0)
         (t 2)))
 
-;; Compare each effect with its own predicate from the original dispatch.
-(def- callback-ok? ((n i64) (cap i64) (addr i64) (ch i64) (gate i64) (gap i64)) -> bool !ffi
+;; Give every 64-bit word of the 96-byte stats struct its own nonzero value.
+(def- seed-stats ((st c-ptr) (i i64)) -> i64 !ffi
+  (if (= i 12) 0 (progn (ffi-write-u64 st (* i 8) (+ 1000 i)) (seed-stats st (+ i 1)))))
+
+;; Every word must have grown by exactly its expected count. Words with no entry must not change.
+(def- stats-grew? ((st c-ptr) (i i64) (want (list i64))) -> bool !ffi
+  (cond ((= i 12) t)
+        ((= (ffi-read-u64 st (* i 8)) (+ (+ 1000 i) (if (null want) 0 (car want))))
+         (stats-grew? st (+ i 1) (if (null want) nil (cdr want))))
+        (t nil)))
+
+;; One when the condition holds.
+(def- bit ((on bool)) -> i64 (if on 1 0))
+
+;; Compare each effect and counter with its own predicate from the original dispatch. Absent stats
+;; must give the same plan.
+(def- callback-ok? ((st c-ptr) (n i64) (cap i64) (addr i64) (ch i64) (gate i64) (gap i64)) -> bool !ffi
   (let* ((ve (old-validation n cap addr))
          (actual (validate n cap addr))
-         (plan (callback-plan gate actual n ch gap))
+         (_seed (seed-stats st 0))
+         (plan (admit st 96 gate actual n ch gap))
          (admitted (= gate 0))
+         (ready? (not (= gate 3)))
          (render? (and admitted (= ve 0) (> n 0))))
     (and (= actual ve)
-         (equal (not (= (fxand plan 1) 0)) (or (= gate 1) (not (= ve 0))))
+         (= plan (admit st 0 gate actual n ch gap))
+         (equal (not (= (fxand plan 1) 0)) (or (= gate 1) (= gate 3) (not (= ve 0))))
          (equal (not (= (fxand plan 2) 0)) admitted)
          (equal (not (= (fxand plan 4) 0)) (and admitted (or (not (= ve 0)) (and (= n 0) (= gap 1)))))
          (equal (not (= (fxand plan 8) 0)) render?)
-         (equal (not (= (fxand plan 16) 0)) (and render? (= gap 1)))
-         (equal (not (= (fxand plan 32) 0)) (= ve 1))
-         (equal (not (= (fxand plan 64) 0)) (= ve 2))
-         (= (fxshr plan 7) (if (and (= gate 2) (= ve 0)) (* n ch) 0)))))
+         (= (fxshr plan 4) (if (and (= gate 2) (= ve 0)) (* n ch) 0))
+         (stats-grew? st 0
+           (list (bit admitted) (bit (= gate 3)) (bit (= gate 2)) (bit (= gate 1))
+                 (bit (and ready? (= ve 1))) (bit (and ready? (= ve 2))) 0 0
+                 (bit (and render? (= gap 1))))))))
 
 ;; Exhaust frame and pointer boundaries for six caps, five channel counts and all gate/GAP states.
-(def- boundary-case? ((i i64)) -> bool !ffi
+(def- boundary-case? ((st c-ptr) (i i64)) -> bool !ffi
   (let* ((cap (at (vec 1 3 511 512 65535 65536) (mod i 6)))
          (index (fx/ i 6))
          (n (at (vec -2147483648 -1 0 1 (- cap 1) cap (+ cap 1) 2147483647) (mod index 8)))
          (ch (at (vec 1 2 3 31 32) (mod (fx/ index 8) 5)))
          (addr (at (vec 0 4294967296 5 6 7 -4) (mod (fx/ index 40) 6)))
-         (gate (mod (fx/ index 240) 3))
-         (gap (fx/ index 720)))
-    (callback-ok? n cap addr ch gate gap)))
+         (gate (mod (fx/ index 240) 4))
+         (gap (fx/ index 960)))
+    (callback-ok? st n cap addr ch gate gap)))
 
 ;; Advance the deterministic 31-bit Park-Miller generator without fixed-width overflow.
 (def- next ((seed i64)) -> i64 (mod (* seed 48271) 2147483647))
 
 ;; Mix signed and oversized frames with in-range counts and all address alignments.
-(def- fuzz-case? ((seed i64)) -> bool !ffi
+(def- fuzz-case? ((st c-ptr) (seed i64)) -> bool !ffi
   (let* ((b (next seed)) (c (next b)) (d (next c))
          (cap (+ 1 (mod seed 65536)))
          (n (- (mod b (+ cap 8)) 3)))
-    (callback-ok? n cap (* (mod d 11) (mod c 8)) (+ 1 (mod c 32)) (mod d 3) (mod seed 2))))
+    (callback-ok? st n cap (* (mod d 11) (mod c 8)) (+ 1 (mod c 32)) (mod d 4) (mod seed 2))))
 
-;; Exactly 8,640 mixed-radix boundary cases and 4,096 deterministic fuzz cases.
-(def- callbacks ((i i64) (seed i64)) -> bool (!ffi !io)
-  (cond ((= i 12736) t)
-        ((if (< i 8640) (boundary-case? i) (fuzz-case? seed))
-         (callbacks (+ i 1) (next seed)))
+;; Exactly 11,520 mixed-radix boundary cases and 4,096 deterministic fuzz cases.
+(def- callbacks ((st c-ptr) (i i64) (seed i64)) -> bool (!ffi !io)
+  (cond ((= i 15616) t)
+        ((if (< i 11520) (boundary-case? st i) (fuzz-case? st seed))
+         (callbacks st (+ i 1) (next seed)))
         (t (print (cat "[FAIL] oboe leaf callback " (str i) " seed " (str seed))) nil)))
 
 ;; Compare all 8 x 8 dimension boundaries, including inputs from a uint32_t caller.
@@ -71,15 +92,19 @@
         (configs (+ i 1))
         (progn (print (cat "[FAIL] oboe leaf configuration " (str i))) nil)))))
 
-;; Cover the success path, positive errors and negative errors at the maximum sample span.
-(def- renders ((i i64)) -> bool (!ffi !io)
+;; Cover success, positive errors and negative errors up to the maximum sample span, with the
+;; exact plan and every counter.
+(def- renders ((st c-ptr) (i i64)) -> bool (!ffi !io)
   (if (= i 45)
     t
     (let* ((rc (at (vec 0 1 -1 2147483647 -2147483648) (mod i 5)))
            (n (at (vec 1 512 65536) (mod (fx/ i 5) 3)))
-           (ch (at (vec 1 3 32) (fx/ i 15))))
-      (if (= (render-silence rc n ch) (if (= rc 0) 0 (* n ch)))
-        (renders (+ i 1))
+           (ch (at (vec 1 3 32) (fx/ i 15)))
+           (_seed (seed-stats st 0))
+           (want (if (= rc 0) 2 (+ 6 (* 16 (* n ch))))))
+      (if (and (= (render-done st 96 rc n ch) want) (= (render-done st 0 rc n ch) want)
+               (stats-grew? st 0 (list 0 0 0 0 0 0 (bit (not (= rc 0))) 0 0 (if (= rc 0) n 0))))
+        (renders st (+ i 1))
         (progn (print (cat "[FAIL] oboe leaf render " (str i))) nil)))))
 
 ;; Four preflight states and a result table. Use distinct SDK codes for disconnect and closed.
@@ -96,6 +121,7 @@
 
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
-  (if (and (configs 0) (callbacks 0 20261227) (renders 0) (lifecycle))
-    (progn (print "[OK] oboe leaf parity: 12859 cases") 0)
-    1))
+  (let* ((st (alloc 12 8))
+         (ok (and (configs 0) (callbacks st 0 20261227) (renders st 0) (lifecycle))))
+    (free st)
+    (if ok (progn (print "[OK] oboe leaf parity: 15739 cases") 0) 1)))
