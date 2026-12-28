@@ -175,7 +175,7 @@
 ;;;   dw_regress Wave 5B R62 HLL/CBO/dict, round-87 multimodal, and round-60/64/67/69/71 M2a/M1c regressions (+ AArch64).
 ;;;   dw_lake  Wave 6D R56/R58 Iceberg/REST + spill, Wave 8B Parquet footer-trust, Wave 8D/9D wasm32 OLAP, and HashStr2/HAVING.
 ;;;   dw_gpu   Round-78 dw.gpu_plan compile/route/CPU-driver/bounds, PTX i61 bounds, GPU/ML bridge guards, and dw.dist_net RPC.
-;;;   dw_codec Nimble jagged-CSR codec + 500-mutant fuzz, radix_sort @opt-hot/suite/error checks, and Gate S PTX structure/ptxas.
+;;;   dw_codec dw.format_core wire/error/heap-cap suite, Nimble jagged-CSR codec + 500-mutant fuzz, radix_sort @opt-hot/suite/error checks, and Gate S PTX structure/ptxas.
 ;;;   png      png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), bomb/fixture scale gate,
 ;;;            and png_checked RFC 2083 anti-CVE conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   jpeg     jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), bomb/fixture scale gate,
@@ -5531,7 +5531,29 @@
         "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_gpu_exec_ml_bounds" "tests/dw/dw_gpu_exec_ml_bounds_test.aln" "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED")
       (ra run-modes "dw.dist_net loopback RPC & Iceberg dir round-trip" "tests/dw/dw_dist_net_test.aln" ("--acr") "DW_DIST_NET_OK ALL_TESTS_PASSED" (o2))))
-    (sec (list "dw" "dw_codec") '((ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
+    (sec (list "dw" "dw_codec") '((ra run-modes "dw_format_core wire digests, round trips & exact errors --strict-types --caps io" "tests/dw/dw_format_core_test.aln"
+        ("--strict-types" "--caps" "io") "DW_FORMAT_CORE_OK ALL_TESTS_PASSED" all)
+      (r run-marker-check "dw_format_core delete vectors of 4,096-byte keys and of 300,000 entries in a 48 MiB heap"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "50331648" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+          "--file" "tests/dw/dw_format_core_test.aln" "--run" "heap-cap-dels") nil "DW_FORMAT_CORE_CAP_OK")
+      (r run-marker-check "dw_format_core bad delete key, bad manifest name and oversized manifest errors in a 32 MiB heap"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "33554432" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+          "--file" "tests/dw/dw_format_core_test.aln" "--run" "heap-cap-refs") nil "DW_FORMAT_CORE_CAP_OK")
+      (r run-marker-check "dw_format_core manifest with a 40 MB schema or column name in a 48 MiB heap"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "50331648" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+          "--file" "tests/dw/dw_format_core_test.aln" "--run" "heap-cap-name") nil "DW_FORMAT_CORE_CAP_OK")
+      (r run-marker-check "dw_format_core empty file and bad first key of 1,000,000 key columns in a 16 MiB heap"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "16777216" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+          "--file" "tests/dw/dw_format_core_test.aln" "--run" "heap-cap-keys") nil "DW_FORMAT_CORE_CAP_OK")
+      (r run-marker-check "dw_format_core early refusals do not read the input behind them"
+        (alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" "tests/dw/dw_format_core_test.aln" "--run" "quick-refusals")
+        nil "DW_FORMAT_CORE_QUICK_OK")
+      (r run-marker-check "dw_format_core 32 MiB manifest limit"
+        (alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" "tests/dw/dw_format_core_test.aln" "--run" "manifest-cap")
+        nil "DW_FORMAT_CORE_CAP_OK")
+      (rat run-caps-a64 "dw_format_core" "tests/dw/dw_format_core_test.aln" "io")
+      (rat run-wasm32-compact-marker "dw_format_core" "tests/dw/dw_format_core_test.aln" ("--strict-types" "--caps" "io") "DW_FORMAT_CORE_OK ALL_TESTS_PASSED")
+      (ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
         "DW_NIMBLE_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
       (r run-marker-check "radix_sort x86-64 -O2 --fail-on-opt-fallback (34 @opt-hot)"
