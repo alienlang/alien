@@ -224,47 +224,17 @@
   ;; 4. RFC 9110 / 9112 Token, Header, MIME & Number Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Lowercase ASCII A..Z bytes into a single !strbuf without locale sensitivity.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
-
-  ;; Offset of the first ASCII uppercase byte of s at or after i (n when none).
-  ;; Return index of first ASCII uppercase byte (65..90) in s[i..n), scanning 7 bytes at a time via SWAR.
-  (def- first-upper ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 7) n)
-       (let* ((w (bytes-u56-at s i))
-              (lo (fxand w 35887507618889599))
-              (hi (fxand (fxand (fxxor w 72057594037927935) (fx+ lo 17802464409370431))
-                         (fxand (fxxor (fx+ lo 10455415605503269) 72057594037927935) 36170086419038336))))
-         (if (fx= hi 0)
-           (first-upper s (fx+ i 7) n)
-           (let ((b (byte s i)))
-             (if (and (fx>= b 65) (fx<= b 90)) i (first-upper s (fx+ i 1) n))))))
-      ((fx>= i n) n)
-      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) i)
-      (t (first-upper s (fx+ i 1) n))))
-
-  ;; Convert ASCII uppercase letters in s to lowercase (s itself, zero copy, when it has none).
+  ;; Convert ASCII uppercase letters in s to lowercase (s itself, zero copy, when it has none) with the
+  ;; locale-free built-in case map.
   (def ascii-lower ((s str)) -> str
-    (let* ((n (len s)) (i (first-upper s 0 n)))
-      (cond
-        ((fx>= i n) s)
-        ((fx= i 0) (ascii-lower-loop s 0 n (strbuf-new n)))
-        (t (ascii-lower-loop s i n (strbuf-push-slice! (strbuf-new n) s 0 i))))))
+    (bytes-ascii-downcase s))
 
-  ;; True iff byte b is an RFC 9110 tchar (valid HTTP token character).
+  ;; True iff byte b is an RFC 9110 tchar: a-z | ~ first, then ^ _ `, then bit b-33 of one fixnum mask for
+  ;; 33..93 (! # $ % & ' * + - . 0-9 A-Z).
   (def ascii-tchar-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
-        (fx= b 96) (fx= b 124) (fx= b 126)))
+    (cond ((fx>= b 97) (or (fx<= b 122) (fx= b 124) (fx= b 126)))
+          ((fx>= b 94) t)
+          (t (and (fx> b 32) (fx= (fxand (fxshr 288230371890280061 (fx- b 33)) 1) 1)))))
 
   ;; Verify every byte in s[i..n) satisfies ascii-tchar-p.
   (def- header-name-loop ((s str) (i i64) (n i64)) -> bool
@@ -319,9 +289,9 @@
 
   ;; Trim leading and trailing ASCII OWS (SP 32 / HTAB 9) from s.
   (def- trim-ows-l ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-ows-l s (fx+ i 1) n) i))
+    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9)))) (trim-ows-l s (fx+ i 1) n) i))
   (def- trim-ows-r ((s str) (j i64) (l i64)) -> i64
-    (if (and (fx> j l) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (trim-ows-r s (fx- j 1) l) j))
+    (if (and (fx> j l) (let ((c (byte s (fx- j 1)))) (or (fx= c 32) (fx= c 9)))) (trim-ows-r s (fx- j 1) l) j))
   (def trim-ows ((s str)) -> str
     (let* ((n (len s))
            (l (trim-ows-l s 0 n))
@@ -518,10 +488,8 @@
 
   ;; Collect all header values matching key (case-insensitive) in wire order.
   (def- hdr-find-all ((hs (list (pair str str))) (lk str) (lkn i64) (acc (list str))) -> (list str)
-    (cond
-      ((null hs) (reverse acc))
-      ((hdr-eq-lk (car (car hs)) lk lkn) (hdr-find-all (cdr hs) lk lkn (cons (cdr (car hs)) acc)))
-      (t (hdr-find-all (cdr hs) lk lkn acc))))
+    (if (null hs) (reverse acc)
+      (let ((kv (car hs))) (hdr-find-all (cdr hs) lk lkn (if (hdr-eq-lk (car kv) lk lkn) (cons (cdr kv) acc) acc)))))
 
   ;; Return all values for a repeated request header (case-insensitive) in wire order.
   (def req-headers-all ((req WebReq) (key str)) -> (list str)
