@@ -1,77 +1,12 @@
 ;;; tests/game/core_mods/draw_and_site_core.aln -- Draw bounds, web core and hub/studio site checks.
 
 (module core_mods.draw_and_site_core
-  (import game.draw :as gdraw)
-  (import game.web_core :as gwc)
-  (import game.site_gen :as gsgen)
-  (import game.site_gen_studio :as gsst)
+  (import core_mods.draw_and_site_core_draw :as draw)
+  (import core_mods.draw_and_site_core_web :as web)
   (export check-draw-linear-and-bounds check-web-core-and-site-gen)
 
-  ;; Verify linear O(n) draw-list encoding order, 1,600-circle fidelity, 4,096-cmd cap, and persistent branching.
-  (def- push-n-circles ((db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
-    (if (fx>= i n) db
-      (push-n-circles (gdraw/agdl-circle db (fxand i 1) (f64 i) (f64 (fx* i 2)) 4.5 (fx+ 1000 i) 255) (fx+ i 1) n)))
+  ;; Forward the draw-list order, command cap and branching checks.
+  (def check-draw-linear-and-bounds () -> i64 (draw/check-draw-linear-and-bounds))
 
-  ;; Append n clear records to exercise the draw-list command cap.
-  (def- push-n-clears ((db gdraw/AgDrawBuf) (i i64) (n i64)) -> gdraw/AgDrawBuf
-    (if (fx>= i n) db
-      (push-n-clears (gdraw/agdl-clear db i) (fx+ i 1) n)))
-
-  ;; Check encoded draw order, command limits and independent persistent branches.
-  (def check-draw-linear-and-bounds () -> i64
-    (let* ((db1600 (push-n-circles (gdraw/agdl-begin 360 640 32768 42 7 3 1024) 0 1600))
-           (raw1600 (gdraw/agdl-finish db1600))
-           (db4096 (push-n-clears (gdraw/agdl-begin 360 640 0 1 1 0 1024) 0 4096))
-           (raw4096 (gdraw/agdl-finish db4096))
-           (raw4097 (gdraw/agdl-finish (gdraw/agdl-clear db4096 9999)))
-           ;; Persistent branching from shared mid-buffer must stay independent
-           (db-mid (gdraw/agdl-clear (gdraw/agdl-begin 360 640 0 1 1 0 1024) 111))
-           (raw-a (gdraw/agdl-finish (gdraw/agdl-clear db-mid 222)))
-           (raw-b (gdraw/agdl-finish (gdraw/agdl-clear db-mid 333))))
-      (cond
-        ((not (fx= (len raw1600) 38440)) 840)
-        ((not (fx= (bytes-u32-at raw1600 8) 1600)) 841)
-        ((not (fx= (bytes-u32-at raw1600 12) 38440)) 842)
-        ;; First circle (i=0) at offset 40 has rgba=1000 at offset 56; last circle (i=1599) at 40+1599*24=38416 has rgba=2599 at 38432
-        ((not (fx= (bytes-u32-at raw1600 56) 1000)) 843)
-        ((not (fx= (bytes-u32-at raw1600 38432) 2599)) 844)
-        ;; 4,096 commands allowed; 4,097th overflows cleanly to ""
-        ((not (fx= (len raw4096) (fx+ 40 (fx* 4096 8)))) 845)
-        ((not (fx= (len raw4097) 0)) 846)
-        ;; Branched buffers preserve independent records
-        ((or (not (fx= (len raw-a) 56)) (not (fx= (len raw-b) 56))) 847)
-        ((or (not (fx= (bytes-u32-at raw-a 52) 222)) (not (fx= (bytes-u32-at raw-b 52) 333))) 848)
-        (t 0))))
-
-  ;; Verify Pure-Alien web_core (rollback, FNV-1a, AGDL validator, cues) and site_gen/site_gen_studio.
-  (def check-web-core-and-site-gen () -> i64
-    (let* ((db0 (gdraw/agdl-begin 360 640 0 1 1 0 256))
-           (db1 (gdraw/agdl-rect (gdraw/agdl-clear db0 255) 0 0 10.0 20.0 30.0 40.0 4294967295 0))
-           (raw (gdraw/agdl-finish db1))
-           (bad (cat "XXXX" (sub raw 4 (len raw))))
-           (hub (gsgen/gen-hub-html))
-           (man (gsgen/gen-manifest-webmanifest))
-           (sw (gsgen/gen-sw-js))
-           (rb (gsgen/gen-rollback-lab-html))
-           (ad (gsgen/gen-aether-drift-html))
-           (vs (gsgen/gen-void-sentinel-html))
-           (st (gsst/gen-studio-html)))
-      (cond
-        ((not (fx= (gwc/wc-rb-slot 19) 3)) 850)
-        ((not (fx= (gwc/wc-rb-target 10 30 5) 14)) 851)
-        ((not (fx= (gwc/wc-fnv1a-32 "") 0)) 852)
-        ((not (fx= (gwc/wc-fnv1a-32 "AGDL") 1127353593)) 853)
-        ((not (fx= (gwc/wc-agdl-rec-bytes 5) 32)) 854)
-        ((not (fx= (gwc/wc-agdl-rec-bytes (fxor 6 (fxshl 129 16))) 0)) 855)
-        ((not (fx= (gwc/wc-validate-agdl raw) 1)) 856)
-        ((not (fx= (gwc/wc-validate-agdl bad) 0)) 857)
-        ((gwc/wc-agdl-hdr-ok? 40 1279543105 1 0 -1 40 360 640 0) 862)
-        ((gwc/wc-agdl-hdr-ok? 40 1279543105 1 0 0 40 360 640 -1) 863)
-        ((not (f64= (gwc/wc-cue-freq 14) 440.0)) 858)
-        ((not (f64= (gwc/wc-cue-gain 19) 0.60)) 859)
-        ((or (fx< (string-find hub "ALIEN GAMES" 0) 0) (fx< (string-find man "\"standalone\"" 0) 0)
-             (fx< (string-find sw "alien_games_web_core.wasm" 0) 0)) 860)
-        ((or (fx< (string-find rb "ALLOWED_GAMES" 0) 0) (fx< (string-find ad "Aether Drift 3D" 0) 0)
-             (fx< (string-find vs "Void Sentinel 3D" 0) 0) (fx< (string-find st "Chaos Director" 0) 0)) 861)
-        (t 0))))
-)
+  ;; Forward the web core kernel and generated site page checks.
+  (def check-web-core-and-site-gen () -> i64 (web/check-web-core-and-site-gen)))

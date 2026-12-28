@@ -1,0 +1,29 @@
+;;; tests/game/agmp_mods/exact_fuel_and_seq_fuel_costs.aln -- Reference fuel cost of guarded AGMP ASTs.
+
+(module agmp_mods.exact_fuel_and_seq_fuel_costs
+  (import game.agmp_ast :as gast)
+  (export ref-cost)
+
+  ;; Reference fuel cost of a guarded AGMP AST: one unit per evaluated node plus two per repeat iteration. If tests
+  ;; only nonzero literal conditions here, so the then branch is the one evaluated.
+  (def ref-cost ((e gast/AgmpExpr)) -> i64
+    (match e
+      ((gast/AgmpNum _) 1)
+      ((gast/AgmpVar _) 1)
+      ((gast/AgmpTel _) 1)
+      ((gast/AgmpParam _) 1)
+      ((gast/AgmpLet _ v b) (fx+ 1 (fx+ (ref-cost v) (ref-cost b))))
+      ((gast/AgmpIf c t0 _) (fx+ 1 (fx+ (ref-cost c) (ref-cost t0))))
+      ((gast/AgmpSeq es) (fx+ 1 (ref-cost-list es 0)))
+      ((gast/AgmpUnOp _ a) (fx+ 1 (ref-cost a)))
+      ((gast/AgmpBinOp _ a b) (fx+ 1 (fx+ (ref-cost a) (ref-cost b))))
+      ((gast/AgmpClamp x lo hi) (fx+ 1 (fx+ (ref-cost x) (fx+ (ref-cost lo) (ref-cost hi)))))
+      ((gast/AgmpSetParam _ v) (fx+ 1 (ref-cost v)))
+      ((gast/AgmpSpawn _ _ x y vx vy aux)
+       (fx+ 1 (fx+ (fx+ (ref-cost x) (ref-cost y)) (fx+ (fx+ (ref-cost vx) (ref-cost vy)) (ref-cost aux)))))
+      ((gast/AgmpFx _ _ x y sz) (fx+ 1 (fx+ (ref-cost x) (fx+ (ref-cost y) (ref-cost sz)))))
+      ((gast/AgmpRepeat k b) (fx+ 1 (fx* (if (fx< k 0) 0 k) (fx+ 2 (ref-cost b)))))))
+
+  ;; Sum of ref-cost over a sequence.
+  (def- ref-cost-list ((es (list gast/AgmpExpr)) (acc i64)) -> i64
+    (if (null es) acc (ref-cost-list (cdr es) (fx+ acc (ref-cost (car es)))))))

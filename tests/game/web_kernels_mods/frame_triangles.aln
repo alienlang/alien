@@ -1,0 +1,27 @@
+;;; tests/game/web_kernels_mods/frame_triangles.aln -- Depth-tagged triangle records and their sorted reference order.
+
+(module web_kernels_mods.frame_triangles
+  (import web_kernels_mods.frame_display :only (op-word))
+  (export tri tri-tags sorted-tags depth-tris)
+
+  ;; Triangle record with x0 = tag, depth z and color rgba.
+  (def tri ((a i64) (z i64) (tag f64) (rgba i64)) -> (list any)
+    (list (op-word 5 a z) tag 0.0 1.0 2.0 3.0 4.0 rgba))
+
+  ;; First point of every triangle entry (op 25), in order.
+  (def tri-tags ((xs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null xs) (reverse acc))
+      ((f64= (car xs) 406.0) (tri-tags (cdr xs) (cons (car (cdr xs)) acc)))
+      (t (tri-tags (cdr xs) acc))))
+
+  ;; Depth-sorted reference order of n triangles whose depth grows with 7i mod 19: far first, stable.
+  (def sorted-tags ((d i64) (i i64) (n i64) (acc (list any))) -> (list any)
+    (cond
+      ((fx< d 0) (reverse acc))
+      ((fx>= i n) (sorted-tags (fx- d 1) 0 n acc))
+      (t (sorted-tags d (fx+ i 1) n (if (fx= (fxmod (fx* i 7) 19) d) (cons (f64 i) acc) acc)))))
+
+  ;; Triangles i to n with depths of a scrambled cycle.
+  (def depth-tris ((i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil (cons (tri 0 (fx+ (fx* (fxmod (fx* i 7) 19) 255) 1) (f64 i) 4294967295) (depth-tris (fx+ i 1) n)))))

@@ -1,0 +1,42 @@
+;;; tests/game/web_kernels_mods/frame_display.aln -- Canvas2D record staging, planned display lists and entry headers.
+
+(module web_kernels_mods.frame_display
+  (import game.web_canvas :as cv)
+  (import game.web_mem :as m)
+  (import web_kernels_mods.frame_values :only (slots-rev))
+  (export op-word draw h ink)
+
+  ;; -- Canvas2D display lists --
+  ;; Header word of a record.
+  (def op-word ((op i64) (a i64) (b i64)) -> i64
+    (fxor op (fxor (fxshl a 8) (fxshl b 16))))
+
+  ;; Write the words (i64) and binary32 floats (f64) of xs at p + o and return the end offset.
+  (def- put-words ((p int) (o i64) (xs (list any))) -> i64 !ffi
+    (if (null xs)
+      o
+      (progn (if (fixnump (car xs)) (m/wi p o (car xs)) (m/wf p o (car xs)))
+             (put-words p (fx+ o 4) (cdr xs)))))
+
+  ;; Write records from offset 40 on and return the frame length.
+  (def- put-recs ((p int) (o i64) (recs (list any))) -> i64 !ffi
+    (if (null recs) o (put-recs p (put-words p o (car recs)) (cdr recs))))
+
+  ;; All parts of the planned display list, reversed.
+  (def- list-rev ((p int) (sc int) (mode i64) (vw i64) (vh i64) (acc (list any))) -> (list any) !ffi
+    (let ((n (cv/cv-next p sc mode vw vh)))
+      (if (fx= n 0) acc (list-rev p sc mode vw vh (slots-rev sc 263232 0 n acc)))))
+
+  ;; Display list of recs in mode on a 100 x 50 view, planning at most cc records.
+  (def draw ((p int) (sc int) (mode i64) (cc i64) (recs (list any))) -> (list any) !ffi
+    (let ((n (put-recs p 40 recs)))
+      (cv/cv-plan p n cc mode sc)
+      (reverse (list-rev p sc mode 100 50 nil))))
+
+  ;; Entry header slot.
+  (def h ((op i64) (n i64)) -> f64
+    (f64 (fx+ (fx* 16 op) n)))
+
+  ;; Opaque color entry; stroke? picks the outline style.
+  (def ink ((stroke f64) (rgba f64)) -> (list any)
+    (list (h 15 4) stroke rgba 1.0 3.0)))

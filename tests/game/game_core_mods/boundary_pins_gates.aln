@@ -1,0 +1,61 @@
+;;; tests/game/game_core_mods/boundary_pins_gates.aln -- SoA chase gate and circle-AABB tangency threshold pins.
+
+(module game_core_mods.boundary_pins_gates
+  (import game.collide :as gcol)
+  (import game.core :as gcore)
+  (import game.soa :as gsoa)
+  (export check-gate-boundary-pins)
+
+  ;; Pin exact gate boundaries for SoA dot/scalar thresholds and circle-AABB tangency and underflow thresholds.
+  (def check-gate-boundary-pins () -> i64
+    (let* ((nan (f64/ 0.0 0.0))
+           ((ex-x150 !f64-vec) (f64-vec-set (f64-vec-make 2 1.0e150) 0 1.0e-4))
+           ((ey-x150 !f64-vec) (f64-vec-make 2 0.0))
+           (cm-x150 (gsoa/soa-chase-move! ex-x150 ey-x150 0.0 0.0 1.0 1.0 2))
+           ((ex-nx150 !f64-vec) (f64-vec-set (f64-vec-make 2 -1.0e150) 0 1.0e-4))
+           ((ey-nx150 !f64-vec) (f64-vec-make 2 0.0))
+           (cm-nx150 (gsoa/soa-chase-move! ex-nx150 ey-nx150 0.0 0.0 1.0 1.0 2))
+           ((ex-y150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+           ((ey-y150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 1.0e150))
+           (cm-y150 (gsoa/soa-chase-move! ex-y150 ey-y150 0.0 0.0 1.0 1.0 2))
+           ((ex-ny150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+           ((ey-ny150 !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 -1.0e150))
+           (cm-ny150 (gsoa/soa-chase-move! ex-ny150 ey-ny150 0.0 0.0 1.0 1.0 2))
+           ((ex-sub150 !f64-vec) (f64-vec-set (f64-vec-make 2 9.999999999999998e149) 0 1.0e-4))
+           ((ey-sub150 !f64-vec) (f64-vec-make 2 0.0))
+           (cm-sub150 (gsoa/soa-chase-move! ex-sub150 ey-sub150 0.0 0.0 1.0 1.0 2))
+           ((ex-nan !f64-vec) (f64-vec-set (f64-vec-make 2 nan) 0 1.0e-4))
+           ((ey-nan !f64-vec) (f64-vec-make 2 0.0))
+           (cm-nan (gsoa/soa-chase-move! ex-nan ey-nan 0.0 0.0 1.0 1.0 2))
+           (nan1 (f64-vec-ref (at cm-nan 0) 1))
+           ((ex-ynan !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 0 1.0e-4))
+           ((ey-ynan !f64-vec) (f64-vec-set (f64-vec-make 2 0.0) 1 nan))
+           (cm-ynan (gsoa/soa-chase-move! ex-ynan ey-ynan 0.0 0.0 1.0 1.0 2))
+           (ynan1 (f64-vec-ref (at cm-ynan 1) 1))
+           (h-tan (gcol/circle-aabb-test 13.0 14.0 5.0 0.0 0.0 10.0 10.0))
+           (dnx (gcore/ag-f64-abs (f64- (gcol/circleaabbhit-nx h-tan) 0.6)))
+           (dny (gcore/ag-f64-abs (f64- (gcol/circleaabbhit-ny h-tan) 0.8))))
+      (cond
+        ;; 823: entity x at exact +/-1.0e150 routes batch to safe path (unit step < -0.5)
+        ((or (not (f64< (f64-vec-ref (at cm-x150 0) 0) -0.5))
+             (not (f64< (f64-vec-ref (at cm-nx150 0) 0) -0.5))) 823)
+        ;; 824: entity y at exact +/-1.0e150 routes batch to safe path (unit step < -0.5)
+        ((or (not (f64< (f64-vec-ref (at cm-y150 0) 0) -0.5))
+             (not (f64< (f64-vec-ref (at cm-ny150 0) 0) -0.5))) 824)
+        ;; 825: 9.999999999999998e149 stays below 1e150 scalar gate (fast path) even though its square exceeds 9.9e299
+        ((or (not (f64> (f64-vec-ref (at cm-sub150 0) 0) -0.2))
+             (not (f64< (f64-vec-ref (at cm-sub150 0) 0) 0.0))) 825)
+        ;; 826: entity x or y = NaN routes batch to safe path (< -0.5) and preserves NaN
+        ((or (not (f64< (f64-vec-ref (at cm-nan 0) 0) -0.5))
+             (f64= nan1 nan1)
+             (not (f64< (f64-vec-ref (at cm-ynan 0) 0) -0.5))
+             (f64= ynan1 ynan1)) 826)
+        ;; 827: exact 3-4-5 circle-AABB tangency (d2 == r2) hits with unit normal (0.6, 0.8) within 1e-12
+        ((or (not (gcol/circleaabbhit-hit h-tan))
+             (not (f64< dnx 1.0e-12))
+             (not (f64< dny 1.0e-12))) 827)
+        ;; 828: disjoint circle with r^2 in [1e-310, 1e-300) must miss
+        ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 1.0e-153 0.0 3.0e-155 0.0 0.0 0.0 0.0)) 828)
+        ;; 829: disjoint circle with r^2 in [1e-300, 1e-290) must miss
+        ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 1.0e-146 0.0 3.0e-148 0.0 0.0 0.0 0.0)) 829)
+        (t 0)))))

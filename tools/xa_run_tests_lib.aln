@@ -1413,6 +1413,16 @@
       "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/result_checks.aln"
       "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/segments.aln"
       "tests/media/runner/sdk_mods/native_reach.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_fuel_boundary.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_fuel_costs.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_fuel_programs.aln"
+      "tests/game/core_mods/draw_and_site_core_draw.aln"
+      "tests/game/core_mods/draw_and_site_core_web.aln"
+      "tests/game/game_core_mods/boundary_pins_gates.aln"
+      "tests/game/game_core_mods/boundary_pins_underflow.aln"
+      "tests/game/web_kernels_mods/frame_display.aln"
+      "tests/game/web_kernels_mods/frame_triangles.aln"
+      "tests/game/web_kernels_mods/frame_values.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

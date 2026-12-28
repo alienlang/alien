@@ -1,0 +1,34 @@
+;;; tests/game/web_kernels_mods/frame_values.aln -- Equality check, native buffer and slot-list helpers.
+
+(module web_kernels_mods.frame_values
+  (import game.web_mem :as m)
+  (export chk-eq buf slots-rev take count-of repeat nan)
+
+  ;; Fail with what was got and what was expected.
+  (def chk-eq ((what str) (got any) (want any)) -> i64 !try
+    (if (equal got want) 0 (error (cat "FAIL " what ": got " (str got) " want " (str want)))))
+
+  ;; Zeroed native buffer of n bytes.
+  (def buf ((n i64)) -> int !ffi
+    (let ((p (ffi-alloc-buf n)))
+      (m/zero-words p 0 n)
+      p))
+
+  ;; The k-th f64 slots from i to n of a list at p + base, reversed onto acc.
+  (def slots-rev ((p int) (base i64) (i i64) (n i64) (acc (list any))) -> (list any) !ffi
+    (if (fx>= i n) acc (slots-rev p base (fx+ i 1) n (cons (m/rd p (fx+ base (fxshl i 3))) acc))))
+
+  ;; The first n elements of xs.
+  (def take ((xs (list any)) (n i64)) -> (list any)
+    (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+  ;; Number of slots equal to v.
+  (def count-of ((v f64) (xs (list any)) (n i64)) -> i64
+    (if (null xs) n (count-of v (cdr xs) (if (f64= (car xs) v) (fx+ n 1) n))))
+
+  ;; n copies of x.
+  (def repeat ((x any) (n i64)) -> (list any)
+    (if (fx= n 0) nil (cons x (repeat x (fx- n 1)))))
+
+  ;; Quiet NaN.
+  (def nan () -> f64 (f32-bits->f64 2143289344)))
