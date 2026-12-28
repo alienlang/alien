@@ -11,7 +11,7 @@
   (import ml_mobile.ampk_check :as ac)
   (import ml_mobile.ampk_plan_check :as pc)
   (import mlm_test_common :as tc)
-  (export format-rule-ids plan-rule-ids all-rule-ids rule
+  (export plan-rule-ids all-rule-ids rule
           Planned make-planned planned-fields planned-region planned-plan planned-memplan
           Fixture make-fixture fixture-mode fixture-wasm fixture-observed fixture-prefix fixture-tensors fixture-plan fixture-memplan
           Case make-case case-fx case-want case-label case-where
@@ -27,20 +27,6 @@
           validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
           run-c-mutations run-hdr-mutations leaf-companions ops-companions)
 
-  ;; Container validation rule names and ids (ext/ml_mobile/include/ampk_format.h).
-  (def format-rule-ids () -> (list (pair str i64))
-    (list (cons "OK" 0) (cons "MAGIC" 1) (cons "VERSION" 2) (cons "HEADER_SIZE" 3) (cons "SECTION_COUNT" 4)
-          (cons "FILE_SIZE" 5) (cons "FILE_LIMIT" 6) (cons "HEADER_FLAGS" 7) (cons "PACKER_ID" 8)
-          (cons "HEADER_RESERVED" 9) (cons "SLOT_UNUSED" 20) (cons "SLOT_RESERVED" 21) (cons "SLOT_FLAGS" 22)
-          (cons "SLOT_ALIGN" 23) (cons "KIND_UNKNOWN" 24) (cons "KIND_DUPLICATE" 25) (cons "KIND_MISSING" 26)
-          (cons "META_FIRST" 27) (cons "PLACEMENT" 28) (cons "WEIGHTS_LAST" 29) (cons "SPAN" 30) (cons "FILE_END" 31)
-          (cons "UNKNOWN_OPTIONAL_CAP" 32) (cons "SECTION_CAP" 33) (cons "PLAN_LENGTH" 34) (cons "MEMPLAN_LENGTH" 35)
-          (cons "WEIGHTS_SIZE" 36) (cons "META_KIND" 40) (cons "META_ARCH" 41) (cons "META_COUNTS" 42)
-          (cons "META_FIELD" 43) (cons "META_UNUSED" 44) (cons "META_RESERVED" 45) (cons "TENSORS_LENGTH" 60)
-          (cons "TENSOR_ID" 61) (cons "TENSOR_TYPE" 62) (cons "TENSOR_DIMS" 63) (cons "TENSOR_SIZE" 64)
-          (cons "TENSOR_ALIGN" 65) (cons "TENSOR_SPAN" 66) (cons "SPAN_TABLE" 67) (cons "TENSOR_RESERVED" 68)
-          (cons "TENSOR_OVERLAP" 69)))
-
   ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/include/ampk_plan.h).
   (def plan-rule-ids () -> (list (pair str i64))
     (list (cons "PLAN_HEADER" 80) (cons "PROGRAM" 81) (cons "PROGRAM_COVER" 82) (cons "PROGRAM_SET" 83)
@@ -53,7 +39,7 @@
 
   ;; Every container and plan validation rule.
   (def all-rule-ids () -> (list (pair str i64))
-    (append (format-rule-ids) (plan-rule-ids)))
+    (append (ad/container-rule-ids) (plan-rule-ids)))
 
   ;; The numeric id of a rule name; an unknown name is an error.
   (def rule ((name str)) -> i64

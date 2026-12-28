@@ -1,13 +1,12 @@
 ;;; lib/ml_mobile/ampk_format.aln -- the AMPK v1 container writer.
 ;;;
-;;; Pure (--caps none). Mirrors the byte layout of ext/ml_mobile/include/ampk_format.h (docs/ALIEN-ML-MOBILE-DESIGN.md,
-;;; Section 4 and Appendix A) and lays out a package as one byte string: the 128-byte header, 16 section
+;;; Pure (--caps none). Lays out the AMPK v1 package (Section 4 and Appendix A of the design) as
+;;; one byte string: the 128-byte header, 16 section
 ;;; descriptors, META at offset 640, every later section at align_up(previous end, 2^align) with zero gaps,
 ;;; WEIGHTS last among the known sections, weight spans on 16 KiB boundaries holding 64-byte aligned arrays,
 ;;; and the XXH64 of the whole file in the header. pack-ampk fails closed: a specification the format cannot
 ;;; represent is refused with a reason before any field is narrowed or any payload is laid out, and a package the
-;;; structural checker (lib/ml_mobile/ampk_check.aln) rejects is refused too. The format suite checks the
-;;; constants here against the C header.
+;;; structural checker (lib/ml_mobile/ampk_check.aln) rejects is refused too.
 
 (module ml_mobile.ampk_format
   (import compress_xxh :as xx)
@@ -160,11 +159,11 @@
 
   ;; Validate META variable tail (Appendix A.7): <= 64 records, keys 1..16 unique, valid UTF-8/u32 payloads, or nil.
   (def meta-tail-error ((meta str)) -> (? str)
-    (let ((tl (fx- (len meta) 512)))
+    (let ((tl (fx- (len meta) (ad/meta-prefix-bytes))))
       (cond
         ((fx<= tl 0) nil)
         ((fx< tl 4) "META variable tail truncated")
-        (t (let ((cnt (ad/u32 meta 512)))
+        (t (let ((cnt (ad/u32 meta (ad/meta-prefix-bytes))))
              (if (or (fx> cnt 64) (fx> (fx+ 4 (fx* 12 cnt)) tl))
                "META variable tail count exceeds section"
                (tail-recs-error meta tl cnt 0 nil)))))))
@@ -174,7 +173,7 @@
     (if (fx>= i cnt)
       nil
       (let* ((r (fx+ 516 (fx* 12 i))) (key (ad/u32 meta r)) (off (ad/u32 meta (fx+ r 4))) (ln (ad/u32 meta (fx+ r 8)))
-             (vocab (ad/u32 meta 64)) (p (fx+ 512 off)))
+             (vocab (ad/u32 meta 64)) (p (fx+ (ad/meta-prefix-bytes) off)))
         (cond
           ((or (fx< key 1) (fx> key 16)) "unknown META tail key")
           ((and (fx>= key 5) (not (fx= (ad/u32 meta 0) 2))) "Whisper META tail key in a non-Whisper package")
@@ -332,7 +331,7 @@
   (def build-stream-prefix ((packer-id str) (label str) (has-tok bool) (meta str) (tok str)
                             (ten str) (plan str) (mp str) (wsize i64))
     -> (pair bool (pair str (pair str (pair i64 (pair i64 i64)))))
-    (let* ((nsec (if has-tok 6 5)) (off-meta 640)
+    (let* ((nsec (if has-tok 6 5)) (off-meta (ad/meta-offset))
            (off-tok (align-up (fx+ off-meta (len meta)) 64))
            (off-ten (if has-tok (align-up (fx+ off-tok (len tok)) 64) off-tok))
            (off-plan (align-up (fx+ off-ten (len ten)) 64))
@@ -349,7 +348,7 @@
          (cons nil (cons (if (equal label "") "output AMPK file size reaches 2^40 bytes"
                            "the file reaches 2^40 bytes") z-res)))
         (t
-         (let* ((hdr (bytes-concat (list (le32 1263553857) (le16 1) (le16 0) (le32 128) (le32 nsec)
+         (let* ((hdr (bytes-concat (list (le32 (ad/magic)) (le16 (ad/major-version)) (le16 (ad/minor-version)) (le32 (ad/header-bytes)) (le32 nsec)
                                          (le64 fsize) (le32 0) (le32 0)
                                          (cat packer-id (zeros (fx- 24 (len packer-id))))
                                          (le64 0) (zeros 64))))
@@ -357,14 +356,14 @@
                 (tbl (bytes-concat (list (sec-slot 1 0 off-meta (len meta) 6) tok-slot
                                          (sec-slot 2 0 off-ten (len ten) 6) (sec-slot 4 0 off-plan (len plan) 6)
                                          (sec-slot 5 0 off-mp (len mp) 6) (sec-slot 3 0 off-w wsize 16)
-                                         (zeros (fx* 32 (fx- 16 nsec))))))
+                                         (zeros (fx* (ad/slot-bytes) (fx- (ad/slots) nsec))))))
                 (tok-body (if has-tok (cat (zeros (fx- off-tok (fx+ off-meta (len meta)))) tok) ""))
                 (ten-pad (if has-tok (fx- off-ten (fx+ off-tok (len tok))) (fx- off-ten (fx+ off-meta (len meta)))))
                 (body (bytes-concat (list meta tok-body (zeros ten-pad) ten
                                           (zeros (fx- off-plan (fx+ off-ten (len ten)))) plan
                                           (zeros (fx- off-mp (fx+ off-plan (len plan)))) mp
                                           (zeros (fx- off-w (fx+ off-mp (len mp)))))))
-                (pref (cat hdr (cat tbl body))) (p1152 (sub pref 0 1152))
+                (pref (cat hdr (cat tbl body))) (p1152 (sub pref 0 (ad/prefix-bytes)))
                 (v1 (ac/check-prefix p1152 fsize nil))
                 (v2 (if (ac/v-ok-p v1) (ac/check-tensors ten (len ten) wsize) v1))
                 (v3 (if (ac/v-ok-p v2) (pc/check-plan-full p1152 ten plan mp) v2)))
@@ -395,15 +394,15 @@
     (if (null secs)
       (reverse acc)
       (let* ((s0 (car secs))
-             (off (if (null acc) 640 (align-up prev-end (fxshl 1 (sec-align s0))))))
+             (off (if (null acc) (ad/meta-offset) (align-up prev-end (fxshl 1 (sec-align s0))))))
         (place-sections (cdr secs) (fx+ off (len (sec-bytes s0)))
                         (cons (make-sec (sec-kind s0) (sec-flags s0) (sec-align s0) (sec-bytes s0) off) acc)))))
 
   ;; The 16 descriptor slots of the placed sections.
   (def- table-bytes ((placed (list Sec)) (n i64) (acc (list str))) -> str
     (cond
-      ((fx>= n 16) (bytes-concat (reverse acc)))
-      ((null placed) (table-bytes nil (fx+ n 1) (cons (zeros 32) acc)))
+      ((fx>= n (ad/slots)) (bytes-concat (reverse acc)))
+      ((null placed) (table-bytes nil (fx+ n 1) (cons (zeros (ad/slot-bytes)) acc)))
       (t (let ((s0 (car placed)))
            (table-bytes (cdr placed) (fx+ n 1)
                         (cons (bytes-concat (list (le32 (sec-kind s0)) (le32 (sec-flags s0)) (le64 (sec-off s0))
@@ -641,12 +640,12 @@
            (tok (len (ampkspec-tokenizer spec))) (meta (len (ampkspec-meta spec))) (xs (ampkspec-extras spec)))
       (cond
         ((or (fx> (len (ampkspec-packer spec)) 24) (not (ascii-id-p (ampkspec-packer spec) 0))) "packer id: at most 24 non-NUL ASCII bytes")
-        ((or (fx< nt 1) (fx> nt 16384)) "a package holds 1 to 16384 tensors")
+        ((or (fx< nt 1) (fx> nt (ad/tensor-count-max))) "a package holds 1 to 16384 tensors")
         ((not (null te)) te)
-        ((fx> ns 1024) "at most 1024 spans")
+        ((fx> ns (ad/span-count-max)) "at most 1024 spans")
         ((not (spans-dense-p ts 0 ns)) "every span below the span count holds a tensor")
         ((span-too-big-p (car (layout-spans ts 0 ns 0 nil nil))) "a span holds at most 1 GiB")
-        ((or (fx< meta 512) (fx> meta 65536)) "META is 512 to 65536 bytes")
+        ((or (fx< meta (ad/meta-prefix-bytes)) (fx> meta 65536)) "META is 512 to 65536 bytes")
         ((and (not (fx= tok 0)) (or (fx< tok 32) (fx> tok 50331648))) "TOKENIZER is 32 bytes to 48 MiB")
         ((not (null (extras-error xs nil 0))) (extras-error xs nil 0))
         ((fx> (fx+ (fx+ 5 (if (fx= tok 0) 0 1)) (count-extras xs 0)) 16) "at most 16 sections")
@@ -663,8 +662,8 @@
         (t (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil))
                   (v (if (ac/v-ok-p v0)
                        (if full
-                         (pc/check-plan-full (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5))
-                         (pc/check-plan (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
+                         (pc/check-plan-full (sub b 0 (ad/prefix-bytes)) (section-of b 2) (section-of b 4) (section-of b 5))
+                         (pc/check-plan (sub b 0 (ad/prefix-bytes)) (section-of b 2) (section-of b 4) (section-of b 5)))
                        v0)))
              (if (ac/v-ok-p v)
                (cons t b)
@@ -696,9 +695,9 @@
            (placed (place-sections (section-list spec (tensors-section ts offs spans) weights) 0 nil))
            (last (car (reverse placed)))
            (fsize (fx+ (sec-off last) (len (sec-bytes last))))
-           (header (bytes-concat (list (le32 1263553857) (le16 1) (le16 0) (le32 128) (le32 (len placed)) (le64 fsize)
+           (header (bytes-concat (list (le32 (ad/magic)) (le16 (ad/major-version)) (le16 (ad/minor-version)) (le32 (ad/header-bytes)) (le32 (len placed)) (le64 fsize)
                                        (le32 0) (le32 0) (packer-bytes (ampkspec-packer spec)) (le64 0) (zeros 64))))
-           (file (bytes-concat (list header (table-bytes placed 0 nil) (body-bytes placed 640 nil))))
+           (file (bytes-concat (list header (table-bytes placed 0 nil) (body-bytes placed (ad/meta-offset) nil))))
            (h (xx/xxh64 file))
            (lo (mod h 4294967296)))
       (bytes-patch-u32 (bytes-patch-u32 file 56 lo) 60 (/ (- h lo) 4294967296)))))

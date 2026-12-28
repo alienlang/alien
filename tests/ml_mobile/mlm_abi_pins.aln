@@ -5,6 +5,7 @@
 
 (module mlm_abi_pins
   (import str :as s)
+  (import ml_mobile.ampk_defs :as ad)
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count)
 
   ;; One compiled probe. target is "host", "a64" or "wasm32" and lang "c" or "c++". Two headers define the status codes
@@ -14,7 +15,7 @@
 
   ;; A constant's value; a type's size; a field's offset and width; fields that share an exact C type; upper bounds on a type's size and alignment; a
   ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
-  ;; (entry bytes . entry count constant) for each table.
+  ;; (entry bytes . entry count term) for each table.
   (data Row
     (Const (name str) (value i64))
     (Size (ty str) (bytes i64))
@@ -36,24 +37,36 @@
   (def- format-consts () -> (list str)
     (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q8_0_BYTES 34 AMPK_Q4_0_BYTES 18"
           "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
-          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192 AMPK_DT_F32 0 AMPK_DT_F16 1 AMPK_DT_Q4_0 2 AMPK_DT_Q8_0 8"
-          "AMPK_PREFIX_BYTES 1152 AMPK_META_OFFSET 640 AMPK_META_PREFIX_BYTES 512 AMPK_TENSORS_HEADER 16"
+          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192 AMPK_TENSORS_HEADER 16"
           "AMPK_TENSOR_ENTRY 64 AMPK_SPAN_ENTRY 16 AMPK_PLAN_HEADER 16 AMPK_PROGRAM_ENTRY 16 AMPK_VIEW_ENTRY 32"
           "AMPK_OP_ENTRY 64 AMPK_MEMPLAN_HEADER 16 AMPK_BUFFER_ENTRY 32 AMPK_OP_SLOTS 6 AMPK_OP_MAX 34"
           "AMPK_P_PROGRAMS 0 AMPK_P_OPS 4 AMPK_P_VIEWS 8 AMPK_B_OFFSET 8 AMPK_B_SIZE 16 AMPK_V_TARGET 0 AMPK_V_MODE 4"
           "AMPK_V_OFFSET 8 AMPK_V_STRIDE 16 AMPK_V_ROW_BYTES 20 AMPK_V_ROWS 24 AMPK_O_OPCODE 0 AMPK_O_FLAGS 2"
           "AMPK_O_OPERANDS 4 AMPK_O_VIEWS 8 AMPK_O_INTS 32 AMPK_O_F32 56 AMPK_VIEW_TENSOR 2147483648 AMPK_ROWS_CONST 0"
-          "AMPK_ROWS_ONE 2 AMPK_SEC_META 1 AMPK_SEC_TENSORS 2 AMPK_SEC_WEIGHTS 3 AMPK_SEC_PLAN 4 AMPK_SEC_MEMPLAN 5"
-          "AMPK_SEC_TOKENIZER 6"))
+          "AMPK_ROWS_ONE 2"))
+
+  ;; Compare the surviving C wire constants to the values used by Alien.
+  (def- wire-rows () -> (list Row)
+    (list (Const "AMPK_PREFIX_BYTES" (ad/prefix-bytes)) (Const "AMPK_META_OFFSET" (ad/meta-offset))
+          (Const "AMPK_META_PREFIX_BYTES" (ad/meta-prefix-bytes)) (Const "AMPK_TABLE_OFFSET" (ad/header-bytes))
+          (Const "AMPK_SLOTS" (ad/slots)) (Const "AMPK_SLOT_BYTES" (ad/slot-bytes))
+          (Const "AMPK_SEC_META" (ad/sec-meta)) (Const "AMPK_SEC_TENSORS" (ad/sec-tensors))
+          (Const "AMPK_SEC_WEIGHTS" (ad/sec-weights)) (Const "AMPK_SEC_PLAN" (ad/sec-plan))
+          (Const "AMPK_SEC_MEMPLAN" (ad/sec-memplan)) (Const "AMPK_SEC_TOKENIZER" (ad/sec-tokenizer))
+          (Const "AMPK_DT_F32" (ad/dt-f32)) (Const "AMPK_DT_F16" (ad/dt-f16))
+          (Const "AMPK_DT_Q4_0" (ad/dt-q4-0)) (Const "AMPK_DT_Q8_0" (ad/dt-q8-0))
+          (Const "AMPK_DT_Q4_K" (ad/dt-q4-k)) (Const "AMPK_DT_Q6_K" (ad/dt-q6-k))
+          (Const "AMPK_KIND_VISION" (ad/kind-vision))
+          (Const "AMPK_BUFFER_COUNT_MAX" 1024) (Const "AMPK_OP_COUNT_MAX" 65536)
+          (Const "AMPK_VIEW_COUNT_MAX" 65536)))
 
   ;; META offsets, model kinds, roles, opcodes and limits of the runtime.
   (def- runtime-consts () -> (list str)
-    (list "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_PROGRAM_COUNT 24 AMPK_M_VIEW_COUNT 32"
+    (list "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_VIEW_COUNT 32"
           "AMPK_M_EMBED 44 AMPK_M_HEADS 52 AMPK_M_KV_HEADS 56 AMPK_M_HEAD_DIM 60 AMPK_M_VOCAB 64 AMPK_M_KV_FORMAT 76"
           "AMPK_M_T_SRC 88 AMPK_M_AUDIO_WINDOW 92 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100 AMPK_M_MEL_BINS 148"
           "AMPK_M_FFT_BINS 152 AMPK_M_PATCH_SIZE 156 AMPK_M_MERGES 164 AMPK_M_SPECIAL_BYTES 168 AMPK_KIND_TEXT 1"
-          "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_KIND_VISION 4 AMPK_ARCH_LLAMA 1 AMPK_ARCH_QWEN2 2"
-          "AMPK_ARCH_SMOLLM2 4 AMPK_ARCH_WHISPER 5 AMPK_ARCH_SIGLIP 7 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
+          "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_ARCH_LLAMA 1 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
           "AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7 AMPK_ROLE_ENCODER_KV 8"
           "AMPK_ROLE_VAD_STATE 9 AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13 AMPK_ROLE_MAX 13"
           "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_ENC_NONE 0"
@@ -178,10 +191,10 @@
   (def- bound-rows () -> (list Row)
     (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
           (MaxAlign "ampk_model" 8) (Nonzero "AMPK_METAL_MSL_LEN") (LittleEndian)
-          (Capacity 1064976 16 (list (cons 64 "AMPK_TENSOR_COUNT_MAX") (cons 16 "AMPK_SPAN_COUNT_MAX")))
-          (Capacity 6291600 16 (list (cons 16 "AMPK_PROGRAM_COUNT_MAX") (cons 32 "AMPK_VIEW_COUNT_MAX")
+          (Capacity 1064976 16 (list (cons 64 (str (ad/tensor-count-max))) (cons 16 (str (ad/span-count-max)))))
+          (Capacity 6291600 16 (list (cons 16 (str (ad/program-count-max))) (cons 32 "AMPK_VIEW_COUNT_MAX")
                                      (cons 64 "AMPK_OP_COUNT_MAX")))
-          (Capacity 33040 16 (list (cons 32 "AMPK_BUFFER_COUNT_MAX") (cons 8 "AMPK_ROLE_COUNT_MAX")))))
+          (Capacity 33040 16 (list (cons 32 "AMPK_BUFFER_COUNT_MAX") (cons 8 (str (ad/role-count-max)))))))
 
   ;; A decimal word of the tables; a malformed one is an error, never a different row.
   (def- num ((w str)) -> i64
@@ -214,7 +227,7 @@
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
-                                   (append (type-rows) (append (bound-rows) status))))
+                                   (append (wire-rows) (append (type-rows) (append (bound-rows) status)))))
                (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -225,7 +238,7 @@
   ;; How many rows a probe states.
   (def row-count ((p Probe)) -> i64 (len (rows p)))
 
-  ;; The tables of a capacity as C terms.
+  ;; The table sizes as C expressions, with counts from Alien or the runtime headers.
   (def- table-terms ((ts (list (pair i64 str)))) -> str
     (if (null ts) "" (cat " + " (str (car (car ts))) " * " (cdr (car ts)) (table-terms (cdr ts)))))
 
