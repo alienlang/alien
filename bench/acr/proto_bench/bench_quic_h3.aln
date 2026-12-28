@@ -1,4 +1,4 @@
-;;; Live HTTP/3 over UDP loopback and a separate QUIC ACK SentTree microbenchmark.
+;;; Live HTTP/3 over UDP loopback, a separate QUIC ACK SentTree microbenchmark and decoding of short PADDING.
 (import acr_quic :as q)
 (import acr_h3 :as h3)
 (import str :as strings)
@@ -110,7 +110,24 @@
         t)
       (error (cat "quic ACK: unexpected SentTree state at depth " (str n))))))
 
-;; Separate network results from the in-memory debug-hook timings at four tree depths.
+;; Length of the PADDING frame that ends fs, or 0 when fs ends in another frame.
+(def- last-padding ((fs (list q/QFrame))) -> i64
+  (cond ((null fs) 0) ((null (cdr fs)) (match (car fs) ((q/FPadding k) k) (_ 0))) (t (last-padding (cdr fs)))))
+
+;; Decode payload i times and add up i, i-1, .. 1 for every result that ends in six PADDING bytes.
+(def- decode-loop ((payload str) (i i64) (sum i64)) -> i64
+  (if (fx= i 0) sum
+    (let ((k (last-padding (need "PADDING payload" (q/quic-decode-frames payload)))))
+      (decode-loop payload (fx- i 1) (if (fx= k 6) (fx+ sum i) sum)))))
+
+;; Time n decodes of a payload that ends in six PADDING bytes, which are too few for a load of seven.
+(def- run-padding ((name str) (payload str) (n i64)) -> bool !io
+  (let* ((t0 (sys-time-ns)) (sum (decode-loop payload n 0)) (elapsed (fx- (sys-time-ns) t0)))
+    (if (fx= sum (fx/ (fx* n (fx+ n 1)) 2))
+      (progn (print (cat "RESULT workload=" name " n=" (str n) " elapsed_ns=" (str elapsed) " checksum=" (str sum))) t)
+      (error (cat name ": wrong frames")))))
+
+;; Separate network results from the in-memory debug-hook timings at four tree depths and the two PADDING payloads.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
   (run-h3 "h3_get" 400 nil)
   (run-h3 "h3_echo_8k" 100 t)
@@ -118,4 +135,6 @@
   (run-ack 512)
   (run-ack 2048)
   (run-ack 8192)
+  (run-padding "quic_decode_padding" (sub (bytes-u64 0) 0 6) 200000)
+  (run-padding "quic_decode_ping_padding" (cat (bytes-byte 1) (sub (bytes-u64 0) 0 6)) 200000)
   0)

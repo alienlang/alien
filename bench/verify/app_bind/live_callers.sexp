@@ -194,9 +194,9 @@
       (if _ -1 (w/fx-sat-add ls (w/fx-sat-mul-pos (w/pto-period cc i) (fxshl 1 (w/imin 10 (w/imax 0 (w/qcong-pto-count cc))))))))
     (call "lib/acr_quic_cc.aln" cubic-ca-ack (cubic-w-cubic _ _ (w/fx-sat-add t-ms rtt-ms)))
     (call "lib/acr_quic_cc.aln" cubic-ca-ack
-      (west (w/fx-sat-add (w/qcong-w-est cc1) (w/imax 1 (cubic-west-inc ap cw-safe)))))
+      (west (w/fx-sat-add (if live (w/imax 0 (w/qcong-w-est cc)) cw) (w/imax 1 (cubic-west-inc ap cw-safe)))))
     (call "lib/acr_quic_cc.aln" cubic-ca-ack (cap15 (w/fx-sat-add cw (fx/ cw 2))))
-    (call "lib/acr_quic_cc.aln" cubic-ca-ack (w/qcong-with-cwnd cc1 (w/fx-sat-add cw inc)))
+    (call "lib/acr_quic_cc.aln" cubic-ca-ack (w/make-qcong (w/fx-sat-add cw inc) _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _))
     (call "lib/acr_quic_cc.aln" cubic-scale-div
       ((fx>= acked cw-safe) (w/fx-sat-add (w/fx-sat-mul-pos (fx/ acked cw-safe) diff) (fx/ (w/fx-sat-mul-pos (fxmod acked cw-safe) (fxshr diff 30)) (w/imax 1 (fxshr cw-safe 30))))))
     (call "lib/acr_quic_cc.aln" cubic-rtt-update (fx>= cm (w/fx-sat-add mr thresh)))
@@ -214,7 +214,7 @@
     (call "lib/acr_quic_wire.aln" flow-consume-credit (fx< (fx-sat-sub (qflow-rx-max-data fl) tot) _))
     (call "lib/acr_quic_wire.aln" cc-on-ack (imax 0 (fx-sat-sub (qcong-bif cc) sz)))
     (call "lib/acr_quic_cc.aln" cubic-burst-cap (w/imax 0 (w/fx-sat-sub (w/qcong-cwnd cc) (w/qcong-bif cc))))
-    (call "lib/acr_quic_cc.aln" cubic-ca-ack (fx/ (w/fx-sat-sub now (w/qcong-epoch-start cc1)) 1000000))
+    (call "lib/acr_quic_cc.aln" cubic-ca-ack (fx/ (w/fx-sat-sub now epoch) 1000000))
     (call "lib/acr_quic_cc.aln" cubic-w-cubic (raw (w/fx-sat-sub t-ms k-ms))))
   (root "fx-sat-mul-pos"
     (call "lib/acr_quic_wire.aln" deadline-after (fx-sat-add now (fx-sat-mul-pos (imax 0 tmo) 1000000)))
@@ -241,7 +241,7 @@
     (call "lib/acr_quic.aln" discard-space (qcong-with-bif _ (bif-release (qcong-bif cc) freed)))
     (call "lib/acr_quic.aln" declare-lost (qcong-with-bif _ (bif-release (qcong-bif cc) (qsent-size p))))
     (call "lib/acr_quic.aln" probe-space (qcong-with-bif _ (bif-release (qcong-bif cc) (qsent-size p))))
-    (call "lib/acr_quic_cc.aln" cubic-on-ack (w/qcong-with-bif _ (w/bif-release (w/qcong-bif cc) sz))))
+    (call "lib/acr_quic_cc.aln" cubic-on-ack (bif (w/bif-release (w/qcong-bif cc) sz))))
   (root "can-send-p"
     (call "lib/acr_quic.aln" next-packet (can (can-send-p (qcong-probes cc) (qcong-bif cc) (qcong-cwnd cc)))))
   (root "amp-ok-p"

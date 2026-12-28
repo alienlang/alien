@@ -88,19 +88,13 @@
   (def rd24 ((s str) (i i64)) -> i64
     (if (or (fx< i 0) (fx> i (fx- (len s) 3)))
       0
-      (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2))))))
-
-  ;; Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
-  (def- rd32-raw ((s str) (i i64)) -> i64
-    (fxor (fxshl (byte s i) 24)
-      (fxor (fxshl (byte s (fx+ i 1)) 16)
-        (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+      (fxor (fxshl (byte s i) 16) (bytes-u16be-at s (fx+ i 1)))))
 
   ;; Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
   (def rd32 ((s str) (i i64)) -> i64
     (if (or (fx< i 0) (fx> i (fx- (len s) 4)))
       0
-      (rd32-raw s i)))
+      (bytes-u32be-at s i)))
 
   ;; Inner loop folding validated big-endian byte span s[i..end) into acc.
   (def- be-int-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -235,12 +229,19 @@
 
   ;; Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
   (def- vlq-read ((s str) (off i64) (b0 i64)) -> i64
-    (let ((tag (fxshr b0 6)))
-      (cond
-        ((fx= tag 0) (fxand b0 63))
-        ((fx= tag 1) (fxor (fxshl (fxand b0 63) 8) (byte s (fx+ off 1))))
-        ((fx= tag 2) (fxand (rd32-raw s off) 1073741823))
-        (t (fxor (fxshl (fxand (rd32-raw s off) 268435455) 32) (rd32-raw s (fx+ off 4)))))))
+    (cond
+      ((fx< b0 64) b0)
+      ((fx< b0 128) (fxand (bytes-u16be-at s off) 16383))
+      ((fx< b0 192) (fxand (bytes-u32be-at s off) 1073741823))
+      (t (fxor (fxshl (fxand (bytes-u32be-at s off) 268435455) 32) (bytes-u32be-at s (fx+ off 4))))))
+
+  ;; Offset after the varint at off, or -1 when off is negative, the varint does not end by lim (lim <= len s) or its
+  ;; value passes the 2^60 ceiling (first byte 0xd0 and up). A chain of calls needs only one check at its end.
+  (def- vlq-end ((s str) (off i64) (lim i64)) -> i64
+    (if (or (fx< off 0) (fx>= off lim)) -1
+      (let* ((b0 (byte s off))
+             (q (fx+ off (fxshl 1 (fxshr b0 6)))))
+        (if (and (fx<= q lim) (fx< b0 208)) q -1))))
 
   ;; True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
   (def vlq-ok ((s str) (off i64) (end i64)) -> bool
@@ -300,65 +301,96 @@
   ;; 4. Frame field codecs (RFC 9000 Section 19)
   ;; ==========================================================================
 
-  ;; Encode the additional ACK ranges as gap/length varint pairs after the first range.
-  (def- enc-ack-ranges ((prev-lo i64) (rs (list (pair i64 i64))) (acc (list str))) -> str
-    (if (null rs) (bytes-concat (reverse acc))
-      (let ((hi (car (car rs)))
-            (lo (cdr (car rs))))
-        (enc-ack-ranges lo (cdr rs) (cons (cat (vlq (fx- (fx- prev-lo hi) 2)) (vlq (fx- hi lo))) acc)))))
+  ;; Append the minimal varint encoding of v to sb with one store of 1, 2, 4 or 8 bytes; an out-of-range value is a bug.
+  ;; Stores are little-endian, so bytes are swapped first; the size bits go into the byte that is written first.
+  (def- vlq-push! ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 64) (if (fx< v 0) (error "acr_quic: varint out of range") (strbuf-push-byte! sb v)))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor (fxor (fxshr v 8) 64) (fxshl (fxand v 255) 8))))
+      ((fx< v 1073741824) (strbuf-push-u32! sb (swap32 (fxor v 2147483648))))
+      (t (strbuf-push-u64! sb (u64-or (u64-bswap (u64 v)) 192)))))
+
+  ;; Append the additional ACK ranges as gap/length varint pairs after the first range and finish the frame.
+  (def- enc-ack-ranges ((sb !strbuf) (prev-lo i64) (rs (list (pair i64 i64)))) -> str
+    (if (null rs) (strbuf-to-str sb)
+      (let* ((hi (car (car rs)))
+             (lo (cdr (car rs)))
+             ((sb !strbuf) (vlq-push! sb (fx- (fx- prev-lo hi) 2))))
+        (enc-ack-ranges (vlq-push! sb (fx- hi lo)) lo (cdr rs)))))
 
   ;; Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty).
   (def enc-ack ((delay i64) (rs (list (pair i64 i64)))) -> str
     (if (null rs)
       ""
-      (let ((hi (car (car rs)))
-            (lo (cdr (car rs))))
-        (cat (b1 2) (vlq hi) (vlq delay) (vlq (fx- (len rs) 1)) (vlq (fx- hi lo))
-             (enc-ack-ranges lo (cdr rs) nil)))))
+      (let* ((hi (car (car rs)))
+             (lo (cdr (car rs)))
+             (n (fx- (len rs) 1))
+             ((sb !strbuf) (strbuf-push-byte! (strbuf-new (fx+ 24 (fx* 4 n))) 2))
+             ((sb !strbuf) (vlq-push! sb hi))
+             ((sb !strbuf) (vlq-push! sb delay))
+             ((sb !strbuf) (vlq-push! sb n)))
+        (enc-ack-ranges (vlq-push! sb (fx- hi lo)) lo (cdr rs)))))
 
   ;; Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
   ;; received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
   (def max-stream-count () -> i64 288230376151711744)
 
-  ;; Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s).
-  (def- zero-run-loop ((s str) (i i64) (lim i64)) -> i64
-    (if (and (fx< i lim) (fx= (byte s i) 0)) (zero-run-loop s (fx+ i 1) lim) i))
-
-  ;; Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)).
+  ;; Offset of the first nonzero byte at or after i, or min(end, len s) if there is none; i comes back unchanged when it is
+  ;; out of range. With seven or more bytes left, a zero word advances by seven and otherwise ctz / 8 is the count of zeros
+  ;; before the stop. A shorter tail skips four zeros if one u32 load shows them, else one, and then tests at most two more.
   (def zero-run ((s str) (i i64) (end i64)) -> i64
-    (if (fx< i 0) i (zero-run-loop s i (imin end (len s)))))
+    (let* ((lim (imin end (len s)))
+           (n (fx- lim i)))
+      (cond
+        ((or (fx< i 0) (fx>= i lim) (not (fx= (byte s i) 0))) i)
+        ((fx< n 7)
+         (let ((k (if (and (fx>= n 4) (fx= (bytes-u32-at s i) 0)) (fx+ i 4) (fx+ i 1))))
+           (cond
+             ((or (fx>= k lim) (not (fx= (byte s k) 0))) k)
+             ((or (fx>= (fx+ k 1) lim) (not (fx= (byte s (fx+ k 1)) 0))) (fx+ k 1))
+             (t (fx+ k 2)))))
+        (t
+         (match (bytes-u56-at s i)
+           (0 (zero-run s (fx+ i 7) end))
+           (word (fx+ i (fxshr (i64-ctz word) 3))))))))
 
   ;; Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
   ;; 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
   (def stream-count-at ((s str) (off i64) (end i64)) -> (? (pair i64 i64))
-    (let ((lim (imin end (len s))))
+    (let* ((lim (imin end (len s)))
+           (q (vlq-end s off lim)))
       (cond
-        ((vlq-ok s off lim) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))))
+        ((fx>= q 0) (cons (vlq-read s off (byte s off)) q))
         ((and (fx>= off 0) (fx< off lim) (fx<= 8 (fx- lim off))
-              (fx= (byte s off) 208) (fx= (zero-run s (fx+ off 1) (fx+ off 8)) (fx+ off 8)))
+              (fx= (byte s off) 208) (fx= (bytes-u56-at s (fx+ off 1)) 0))
          (cons (vlq-ceiling) (fx+ off 8)))
         (t nil))))
+
+  ;; dec-ack-ranges before lim <= len s. Each range is a gap and a length, which must keep its numbers at zero or above: a
+  ;; gap that goes below zero makes hi negative, so any length exceeds it (prev-lo >= 2 keeps hi inside 61 bits).
+  (def- ack-ranges-loop ((s str) (p i64) (lim i64) (n i64) (prev-lo i64) (acc (list (pair i64 i64))))
+    -> (? (pair (list (pair i64 i64)) i64))
+    (if (fx<= n 0) (cons (reverse acc) p)
+      (let* ((q (vlq-end s p lim))
+             (next (vlq-end s q lim)))
+        (if (or (fx< next 0) (fx< prev-lo 2)) nil
+          (let ((hi (fx- (fx- prev-lo (vlq-read s p (byte s p))) 2))
+                (rl (vlq-read s q (byte s q))))
+            (if (fx> rl hi) nil
+              (ack-ranges-loop s next lim (fx- n 1) (fx- hi rl) (cons (cons hi (fx- hi rl)) acc))))))))
 
   ;; Decode additional ACK ranges, rejecting any that would go below packet number zero.
   (def dec-ack-ranges ((s str) (p i64) (end i64) (n i64) (prev-lo i64) (acc (list (pair i64 i64))))
     -> (? (pair (list (pair i64 i64)) i64))
-    (if (fx<= n 0) (cons (reverse acc) p)
-      (let ((r (vlqs s p end 2 nil)))
-        (if (null r) nil
-          (let ((gap (nth 0 (car r)))
-                (rl (nth 1 (car r))))
-            (if (or (fx< gap 0) (fx< prev-lo 2) (fx> gap (fx- prev-lo 2))) nil
-              (let ((hi (fx- (fx- prev-lo gap) 2)))
-                (if (or (fx< rl 0) (fx> rl hi)) nil
-                  (dec-ack-ranges s (cdr r) end (fx- n 1) (fx- hi rl) (cons (cons hi (fx- hi rl)) acc))))))))))
+    (ack-ranges-loop s p (imin end (len s)) n prev-lo acc))
 
   ;; Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil.
   (def dec-lenbytes ((s str) (p i64) (end i64)) -> (? (pair str i64))
-    (let ((lim (imin end (len s))))
-      (if (not (vlq-ok s p lim)) nil
-        (let* ((n (vlq-at s p))
-               (q (fx+ p (vlq-size-at s p))))
-          (if (or (fx< n 0) (fx> n (fx- lim q))) nil (cons (sub s q (fx+ q n)) (fx+ q n)))))))
+    (let* ((lim (imin end (len s)))
+           (q (vlq-end s p lim)))
+      (if (fx< q 0) nil
+        (let ((n (vlq-read s p (byte s p))))
+          (if (fx> n (fx- lim q)) nil (cons (sub s q (fx+ q n)) (fx+ q n)))))))
 
   ;; ==========================================================================
   ;; 5. Packet protection helpers (RFC 9001 Section 5)
@@ -790,13 +822,11 @@
 
   ;; Decode transport parameters into id -> raw value, rejecting duplicates and truncation.
   (def decode-tp ((s str) (off i64) (acc (map i64 str))) -> (? (map i64 str))
-    (cond
-      ((fx>= off (len s)) acc)
-      ((not (vlq-ok s off (len s))) nil)
-      (t
-       (let* ((id (vlq-at s off))
-              (rs (dec-lenbytes s (fx+ off (vlq-size-at s off)) (len s))))
-         (if (or (null rs) (has acc id)) nil (decode-tp s (cdr rs) (put acc id (car rs))))))))
+    (if (fx>= off (len s)) acc
+      (let ((rs (dec-lenbytes s (vlq-end s off (len s)) (len s))))
+        (if (null rs) nil
+          (let ((id (vlq-read s off (byte s off))))
+            (if (has acc id) nil (decode-tp s (cdr rs) (put acc id (car rs)))))))))
 
   ;; Integer transport parameter id, dflt when absent, or -1 when malformed.
   (def- tp-get ((m (map i64 str)) (id i64) (dflt i64)) -> i64
@@ -1260,7 +1290,8 @@
   (def pn-window-add ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> (pair (list (pair i64 i64)) i64)
     (let* ((all (ranges-add-loop rs pn nil))
            (gone (drop-ranges all 32)))
-      (cons (take-ranges all 32 nil) (if (null gone) floor (imax floor (fx-sat-add (car (car gone)) 1))))))
+      (if (null gone) (cons all floor)
+        (cons (take-ranges all 32 nil) (imax floor (fx-sat-add (car (car gone)) 1))))))
 
   ;; True when pn was already received or lies below the replay floor.
   (def pn-window-dup ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> bool
@@ -1387,62 +1418,61 @@
 
   ;; Decode an ACK frame body into ((delay . ranges) . next-offset), or nil.
   (def dec-ack-raw ((s str) (p i64) (end i64) (ecn bool)) -> (? (pair (pair i64 (list (pair i64 i64))) i64))
-    (let ((r (vlqs s p end 4 nil)))
-      (if (null r) nil
-        (let* ((vs (car r))
-               (largest (nth 0 vs))
-               (delay (nth 1 vs))
-               (cnt (nth 2 vs))
-               (first (nth 3 vs)))
+    (let* ((lim (imin end (len s)))
+           (p1 (vlq-end s p lim))
+           (p2 (vlq-end s p1 lim))
+           (p3 (vlq-end s p2 lim))
+           (p4 (vlq-end s p3 lim)))
+      (if (fx< p4 0) nil
+        (let* ((largest (vlq-read s p (byte s p)))
+               (cnt (vlq-read s p2 (byte s p2)))
+               (first (vlq-read s p3 (byte s p3))))
           (if (or (fx> first largest) (fx> cnt 256)) nil
-            (let ((rr (dec-ack-ranges s (cdr r) end cnt (fx- largest first) nil)))
+            (let ((rr (ack-ranges-loop s p4 lim cnt (fx- largest first) nil)))
               (if (null rr) nil
-                (let ((after (if ecn (vlqs s (cdr rr) end 3 nil) (cons nil (cdr rr)))))
-                  (if (null after) nil
-                    (cons (cons delay (cons (cons largest (fx- largest first)) (car rr))) (cdr after)))))))))))
+                (let* ((q (cdr rr))
+                       (after (if ecn (vlq-end s (vlq-end s (vlq-end s q lim) lim) lim) q)))
+                  (if (fx< after 0) nil
+                    (cons (cons (vlq-read s p1 (byte s p1)) (cons (cons largest (fx- largest first)) (car rr))) after))))))))))
 
   ;; Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
   (def dec-stream-raw ((s str) (p i64) (end i64) (ft i64))
     -> (? (pair (pair (pair i64 i64) (pair str bool)) i64))
-    (let ((lim (imin end (len s))))
-      (if (not (vlq-ok s p lim)) nil
-        (let* ((sid (vlq-at s p))
-               (p1 (fx+ p (vlq-size-at s p)))
-               (has-off (fx= (fxand ft 4) 4))
-               (has-len (fx= (fxand ft 2) 2)))
-          (if (and has-off (not (vlq-ok s p1 lim))) nil
-            (let* ((off (if has-off (vlq-at s p1) 0))
-                   (p2 (if has-off (fx+ p1 (vlq-size-at s p1)) p1)))
-              (if (and has-len (not (vlq-ok s p2 lim))) nil
-                (let* ((n (if has-len (vlq-at s p2) (fx- lim p2)))
-                       (p3 (if has-len (fx+ p2 (vlq-size-at s p2)) p2)))
-                  (if (or (fx< n 0) (fx> n (fx- lim p3)) (fx> off (fx- (vlq-ceiling) n))) nil
-                    (cons (cons (cons sid off) (cons (sub s p3 (fx+ p3 n)) (fx= (fxand ft 1) 1))) (fx+ p3 n)))))))))))
+    (let* ((lim (imin end (len s)))
+           (has-off (fx= (fxand ft 4) 4))
+           (has-len (fx= (fxand ft 2) 2))
+           (p1 (vlq-end s p lim))
+           (p2 (if has-off (vlq-end s p1 lim) p1))
+           (p3 (if has-len (vlq-end s p2 lim) p2)))
+      (if (fx< p3 0) nil
+        (let ((off (if has-off (vlq-read s p1 (byte s p1)) 0))
+              (n (if has-len (vlq-read s p2 (byte s p2)) (fx- lim p3))))
+          (if (or (fx> n (fx- lim p3)) (fx> off (fx- (vlq-ceiling) n))) nil
+            (cons (cons (cons (vlq-read s p (byte s p)) off) (cons (sub s p3 (fx+ p3 n)) (fx= (fxand ft 1) 1))) (fx+ p3 n)))))))
 
   ;; Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
   (def dec-close-raw ((s str) (p i64) (end i64) (app bool)) -> (? (pair (pair (pair i64 i64) str) i64))
     (let* ((lim (imin end (len s)))
-           (r (vlqs s p lim (if app 1 2) nil)))
-      (if (null r) nil
-        (let ((rs (dec-lenbytes s (cdr r) lim)))
-          (if (null rs) nil
-            (cons (cons (cons (nth 0 (car r)) (if app 0 (nth 1 (car r)))) (car rs)) (cdr rs)))))))
+           (p1 (vlq-end s p lim))
+           (rs (dec-lenbytes s (if app p1 (vlq-end s p1 lim)) lim)))
+      (if (null rs) nil
+        (cons (cons (cons (vlq-read s p (byte s p)) (if app 0 (vlq-read s p1 (byte s p1)))) (car rs)) (cdr rs)))))
 
   ;; Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
   ;; Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
   (def dec-new-cid-raw ((s str) (p i64) (end i64))
     -> (? (pair (pair i64 i64) (pair (pair str str) i64)))
     (let* ((lim (imin end (len s)))
-           (r (vlqs s p lim 2 nil)))
-      (if (or (null r) (fx>= (cdr r) lim)) nil
-        (let* ((seq (nth 0 (car r)))
-               (ret (nth 1 (car r)))
-               (q (cdr r))
+           (p1 (vlq-end s p lim))
+           (q (vlq-end s p1 lim)))
+      (if (or (fx< q 0) (fx>= q lim)) nil
+        (let* ((seq (vlq-read s p (byte s p)))
+               (ret (vlq-read s p1 (byte s p1)))
                (cl (byte s q))
                (c0 (fx+ q 1))
                (c1 (fx+ c0 cl))
                (nxt (fx+ c1 16)))
-          (if (or (fx< seq 1) (fx< ret 0) (fx> ret seq) (fx< cl 1) (fx> cl 20) (fx> nxt lim)) nil
+          (if (or (fx< seq 1) (fx> ret seq) (fx< cl 1) (fx> cl 20) (fx> nxt lim)) nil
             (cons (cons seq ret) (cons (cons (sub s c0 c1) (sub s c1 nxt)) nxt)))))))
 
   ;; Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates).
@@ -1574,9 +1604,11 @@
            (smax (window-end read w))
            (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx-sat-sub (qstream-rx-max st) read) (imax 1 (fx/ (imax 0 w) 2)))
                       (fx> smax (qstream-rx-max st))))
-           (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump smax (qstream-rx-max st))))
+           (st1 (qstream-with-rx-read st read))
+           (st2 (if bump (qstream-with-rx-max st1 smax) st1))
            (tot (fx-sat-add (imax 0 (qflow-rx-read fl)) dn))
            (cmax (window-end tot cw))
            (cbump (and (fx< (fx-sat-sub (qflow-rx-max-data fl) tot) (imax 1 (fx/ (imax 0 cw) 2))) (fx> cmax (qflow-rx-max-data fl))))
-           (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump cmax (qflow-rx-max-data fl)))))
+           (fl1 (qflow-with-rx-read fl tot))
+           (fl2 (if cbump (qflow-with-rx-max-data fl1 cmax) fl1)))
       (make-creditres st2 fl2 (if bump smax 0) (if cbump cmax 0)))))
