@@ -1,23 +1,12 @@
-;;; Search test search cases b.
+;;; Incremental, batch and streamed indexing parity.
 
 (module search_cases_b
   (import result :as res)
-  (import common_util :as _cu)
   (import db.types :as dbt)
-  (import db_mobile.search_norm :as sn)
-  (import db_mobile.search_util :as su)
   (import db_mobile.search :as sr)
-  (import db_mobile.search_merge :as smg)
-  (import db_mobile.search_measure :as sme)
   (import db_mobile.search_seg :as sseg)
-  (import db_mobile.search_view :as sv)
-  (import db_mobile.search_attach :as sa)
   (import search_common :as h)
-  (export g-bulk-taat-and-isect-parity g-c1-fast2-overflow g-nf3-neg-pk-parity g-h1-10k-put-and-merge g-stream-bulk-and-lazy-dttids g-stream-parity-edge-cases mk-repeat-a repeat-str-loop)
-
-  ;; Build a repeated-ASCII string of length n (for 64 KiB cache-budget boundary check).
-  (def mk-repeat-a ((n i64) (sb !strbuf)) -> str
-    (h/rep-str "a" n sb))
+  (export g-bulk-taat-and-isect-parity g-c1-fast2-overflow g-nf3-neg-pk-parity g-h1-10k-put-and-merge g-stream-bulk-and-lazy-dttids g-stream-parity-edge-cases stream-rows)
 
   ;; Match parity for one query on either the original indexes or both after deletion.
   (struct MatchCase (deleted bool) (query str) (k i64))
@@ -39,8 +28,7 @@
            (inc1 (h/put-rows (h/make-stepres t inc0 (map)) rows))
            (inc-flushed (sr/search-flush-delta (h/stepres-idx inc1))))
       (h/with-ok ((bulk (sr/search-bulk-load sd rows)))
-        (let* ((bulk-del (sr/search-delete bulk 20))
-               (inc-del (sr/search-delete inc-flushed 20))
+        (let* ((bulk-del (sr/search-delete bulk 20)) (inc-del (sr/search-delete inc-flushed 20))
                (opts (sr/make-searchopts 5 nil 1)))
           (and (h/stepres-ok inc1)
                ;; Single- and two-token match parity, with bounded k, deletes, and rarer-side intersection.
@@ -50,13 +38,11 @@
                        (make-MatchCase t "common al" 3))
                  (lambda ((row MatchCase)) -> bool
                    (let ((a (if (MatchCase-deleted row) bulk-del bulk))
-                         (b (if (MatchCase-deleted row) inc-del inc-flushed))
-                         (q (MatchCase-query row)) (k (MatchCase-k row)))
-                     (equal (sr/search-matches a q k nil) (sr/search-matches b q k nil)))))
+                         (b (if (MatchCase-deleted row) inc-del inc-flushed)) (q (MatchCase-query row)) (k (MatchCase-k row)))
+                     (h/same-matches-p a b q k nil))))
                ;; TAAT and CompactSeg versus SegMat scored parity for exact, short-prefix and long-prefix queries.
                (h/all-cases-p
-                 (list (cons nil "alp") (cons nil "common alp") (cons t "common alp")
-                       (cons nil "common ") (cons nil "common al") (cons t "al"))
+                 (list (cons nil "alp") (cons nil "common alp") (cons t "common alp") (cons nil "common ") (cons nil "common al") (cons t "al"))
                  (lambda ((row (pair bool str))) -> bool
                    (if (car row)
                      (h/same-hits-p bulk-del inc-del (cdr row) opts)
@@ -70,179 +56,133 @@
                                (fx= (len (sr/searchqueryresult-hits qa2)) 1)
                                (fx= (sr/searchhit-pk (car (sr/searchqueryresult-hits qa2))) 30))))))
                ;; 4. Duplicate PKs in search-bulk-load: last occurrence wins (matching sequential search-put)!
-               (let ((dup-rows (list (h/fixture-row 10 "stale oldterm" nil 1)
-                                     (h/fixture-row 20 "second keep" nil 2)
+               (let ((dup-rows (list (h/fixture-row 10 "stale oldterm" nil 1) (h/fixture-row 20 "second keep" nil 2)
                                      (h/fixture-row 10 "fresh newterm" nil 5))))
                  (h/with-ok ((d-idx (sr/search-bulk-load sd dup-rows)))
                    (and (fx= (sr/search-index-live-n d-idx) 2)
-                        (equal (sr/search-matches d-idx "stale" 5 nil) (res/Ok nil))
-                        (equal (sr/search-matches d-idx "fresh" 5 nil) (res/Ok (list 10)))
+                        (h/text-match-p d-idx "stale" 5 nil) (h/text-match-p d-idx "fresh" 5 (list 10))
                         (sr/search-seg-pref12-ok-p (car (sr/search-index-segs d-idx)) (sr/searchdef-rank sd))
                         (fx= (sr/search-index-live-n (sr/search-delete d-idx 10)) 1))))
                ;; 5. Single-segment prefix TAAT must enforce 64 KiB SEARCH-CACHE-MAX-BYTES cap (70 KB token -> nil cache)!
-               (h/with-ok ((qbig (sr/search-query bulk (mk-repeat-a 70000 (strbuf-new 70000)) opts nil)))
+               (h/with-ok ((qbig (sr/search-query bulk (h/repeat-a 70000) opts nil)))
                  (null (sr/searchqueryresult-next-cache qbig))))))))
 
-  ;; Insert rows with the same unchecked path used in the incremental fixtures.
-  (def- put-unchecked-rows ((idx sr/SearchIndex) (rows (list (pair i64 (vec dbt/DbVal))))) -> sr/SearchIndex
-    (if (null rows)
-      idx
+  ;; Build an incremental segment with limit checks disabled, failing closed on every put.
+  (def- incremental ((idx sr/SearchIndex) (rows (list (pair i64 (vec dbt/DbVal))))) -> (? sr/SearchIndex)
+    (if (null rows) (sr/search-flush-delta idx)
       (let ((row (car rows)))
-        (match (sr/search-put idx (car row) (cdr row) nil)
-          ((res/Ok next) (put-unchecked-rows next (cdr rows)))
-          ((res/Err _) (error "incremental fixture put failed"))))))
+        (h/with-ok ((next (sr/search-put idx (car row) (cdr row) nil))) (incremental next (cdr rows))))))
 
   ;; C1 regression: `nf=1`, doc 1 `"x"`, doc 2 `"a"` repeated 16,384 times (`fast2 -> gen` transition) + ADMF parity.
   (def g-c1-fast2-overflow () -> bool
-    (let* ((sd1 (sr/make-searchdef 7 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 nil)))
-           (big-a (h/rep-str "a " 16384 (strbuf-new 32768)))
-           (r1 (vec (dbt/DbInt 1) (dbt/DbText "x")))
-           (r2 (vec (dbt/DbInt 2) (dbt/DbText big-a)))
-           (r3 (vec (dbt/DbInt 3) (dbt/DbText "x a")))
-           (rows (list (cons 1 r1) (cons 2 r2) (cons 3 r3)))
-           (base (match (sr/search-index-new sd1) ((res/Ok idx) idx) ((res/Err _) (error "c1 index"))))
-           (inc3 (sr/search-flush-delta (put-unchecked-rows base rows)))
+    (let* ((sd1 (h/one-field 7 1 1.0)) (big-a (h/repeat-text "a " 16384))
+           (rows (list (h/text-row 1 "x" t) (h/text-row 2 big-a t) (h/text-row 3 "x a" t)))
            (opts (sr/make-searchopts 5 nil 1)))
-      (h/with-ok ((bulk (sr/search-bulk-load sd1 rows)))
-        (let ((sg-b (car (sr/search-index-segs bulk)))
-              (sg-i (car (sr/search-index-segs inc3))))
-          (and (equal (sr/search-matches bulk "x" 5 nil) (sr/search-matches inc3 "x" 5 nil))
-               (equal (sr/search-matches bulk "a" 5 nil) (sr/search-matches inc3 "a" 5 nil))
-               (h/same-hits-p bulk inc3 "a " opts)
-               (h/same-hits-p bulk inc3 "x " opts)
-               (h/with-ok ((raw-b (sseg/search-seg-encode sd1 sg-b))
-                           (raw-i (sseg/search-seg-encode sd1 sg-i)))
-                 (and (equal raw-b raw-i)
-                      (res/ok-p (sseg/search-seg-open raw-b)))))))))
+      (h/with-ok ((base (sr/search-index-new sd1)) (bulk (sr/search-bulk-load sd1 rows)))
+        (let ((inc3 (incremental base rows)))
+          (and (not (null inc3))
+               (let ((sg-b (car (sr/search-index-segs bulk))) (sg-i (car (sr/search-index-segs inc3))))
+                 (and (h/same-matches-p bulk inc3 "x" 5 nil) (h/same-matches-p bulk inc3 "a" 5 nil)
+                      (h/same-hits-p bulk inc3 "a " opts) (h/same-hits-p bulk inc3 "x " opts)
+                      (h/with-ok ((raw-b (sseg/search-seg-encode sd1 sg-b)) (raw-i (sseg/search-seg-encode sd1 sg-i)))
+                        (and (equal raw-b raw-i)
+                             (res/ok-p (sseg/search-seg-open raw-b)))))))))))
+  ;; Four payload columns follow the explicit PK column.
+  (def- row3 ((pk i64) (a str) (b str) (c str) (rank i64)) -> (pair i64 (vec dbt/DbVal))
+    (cons pk (vec (dbt/DbInt pk) (dbt/DbText a) (dbt/DbText b) (dbt/DbText c) (dbt/DbInt rank))))
 
   ;; L2 regression: `nf=3`, negative PKs, unsorted & duplicate PKs parity between `search-bulk-load` and incremental.
   (def g-nf3-neg-pk-parity () -> bool
     (let* ((sd3 (sr/make-searchdef 9 1
-                  (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.5) (sr/make-fieldspec 3 1.0))
-                  (sr/make-staticrankspec t 4 t)))
-           (r-a (vec (dbt/DbInt -50) (dbt/DbText "alpha delta") (dbt/DbText "common") (dbt/DbText "note") (dbt/DbInt 30)))
-           (r-b (vec (dbt/DbInt 10) (dbt/DbText "alpha stale") (dbt/DbText "old") (dbt/DbText "drop") (dbt/DbInt 10)))
-           (r-c (vec (dbt/DbInt -10) (dbt/DbText "alpine beta") (dbt/DbText "common") (dbt/DbText "extra") (dbt/DbInt 90)))
-           (r-d (vec (dbt/DbInt 10) (dbt/DbText "alpha fresh") (dbt/DbText "common") (dbt/DbText "keep") (dbt/DbInt 50)))
-           (rows (list (cons 10 r-b) (cons -10 r-c) (cons -50 r-a) (cons 10 r-d)))
-           (base (match (sr/search-index-new sd3) ((res/Ok idx) idx) ((res/Err _) (error "nf3 index"))))
-           (inc4 (sr/search-flush-delta (put-unchecked-rows base rows)))
+                                   (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.5) (sr/make-fieldspec 3 1.0))
+                                   (sr/make-staticrankspec t 4 t)))
+           (rows (list (row3 10 "alpha stale" "old" "drop" 10) (row3 -10 "alpine beta" "common" "extra" 90)
+                       (row3 -50 "alpha delta" "common" "note" 30) (row3 10 "alpha fresh" "common" "keep" 50)))
            (opts (sr/make-searchopts 5 nil 1)))
-      (h/with-ok ((bulk (sr/search-bulk-load sd3 rows)))
-        (and (equal (sr/search-matches bulk "alp" 5 nil) (sr/search-matches inc4 "alp" 5 nil))
-             (equal (sr/search-matches bulk "stale" 5 nil) (res/Ok nil))
-             (h/same-hits-p bulk inc4 "common alp" opts)))))
-
-  ;; Generate `n` deterministic rows for 10k-doc H1/M4 post-put + merge test (100% tail-recursive).
+      (h/with-ok ((base (sr/search-index-new sd3)) (bulk (sr/search-bulk-load sd3 rows)))
+        (let ((inc4 (incremental base rows)))
+          (and (not (null inc4))
+               (and (h/same-matches-p bulk inc4 "alp" 5 nil)
+                    (h/text-match-p bulk "stale" 5 nil)
+                    (h/same-hits-p bulk inc4 "common alp" opts)))))))
+  ;; Generate `n` deterministic rows for 10k-doc H1/M4 post-put + merge test.
   (def- mk-10k-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
-      -> (list (pair i64 (vec dbt/DbVal)))
+    -> (list (pair i64 (vec dbt/DbVal)))
     (if (fx> i n)
       (reverse acc)
       (let* ((t1 (cond ((fx= (fxmod i 10) 0) "common alpha note")
-                       ((fx= (fxmod i 5) 0) "common alpine memo")
-                       (t "common filler word")))
+                   ((fx= (fxmod i 5) 0) "common alpine memo")
+                   (t "common filler word")))
              (t2 (if (fx= (fxmod i 25) 0) "special zebra" "body text"))
              (row (h/mk-doc i (dbt/DbText t1) (dbt/DbText t2) (dbt/DbInt (fxmod (fx* i 37) 1000)))))
         (mk-10k-rows (fx+ i 1) n (cons (cons i row) acc)))))
 
-  ;; H1 + M4 regression: 10,000-doc `search-bulk-load` -> `search-put` (O(doc_terms) delete + non-empty delta) ->
-  ;; 1/2/3-tok & `all-prefix=t` queries -> `search-merge-all` parity (zero O(N^2) materialization!).
+  ;; Check indexed updates and token/prefix queries before and after merging 10,000 documents.
   (def g-h1-10k-put-and-merge () -> bool
-    (let* ((sd (h/mk-sdef t t))
-           (rows (mk-10k-rows 1 10000 nil))
-           (opts (sr/make-searchopts 10 nil 1))
+    (let* ((sd (h/mk-sdef t t)) (rows (mk-10k-rows 1 10000 nil)) (opts (sr/make-searchopts 10 nil 1))
            (opts-ap (sr/make-searchopts 10 t 1)))
       (h/with-ok ((idx0 (sr/search-bulk-load sd rows)))
         (let* ((upd-row (h/mk-doc 50 (dbt/DbText "common alpha note") (dbt/DbText "special zebra") (dbt/DbInt 9999)))
                (new-row (h/mk-doc 10001 (dbt/DbText "common alpha note") (dbt/DbText "special zebra") (dbt/DbInt 9998))))
-          (h/with-ok ((idx1 (sr/search-put idx0 50 upd-row t))
-                      (idx2 (sr/search-put idx1 10001 new-row t)))
-            (let* ((flushed (sr/search-flush-delta idx2))
-                   (merged (sr/search-merge-all flushed)))
-              (and (fx= (sr/search-index-live-n idx2) 10001)
-                   (fx= (sr/search-index-live-n merged) 10001)
+          (h/with-ok ((idx1 (sr/search-put idx0 50 upd-row t)) (idx2 (sr/search-put idx1 10001 new-row t)))
+            (let* ((flushed (sr/search-flush-delta idx2)) (merged (sr/search-merge-all flushed)))
+              (and (fx= (sr/search-index-live-n idx2) 10001) (fx= (sr/search-index-live-n merged) 10001)
                    (fx= (sr/search-index-seg-count merged) 1)
-                   (equal (sr/search-matches idx2 "common alpha note" 10 nil)
-                          (sr/search-matches merged "common alpha note" 10 nil))
-                   (equal (sr/search-matches idx2 "com alp" 10 t)
-                          (sr/search-matches merged "com alp" 10 t))
-                   (h/same-hits-p idx2 merged "al" opts)
-                   (h/same-hits-p idx2 merged "common alpha note" opts)
+                   (h/same-matches-p idx2 merged "common alpha note" 10 nil)
+                   (h/same-matches-p idx2 merged "com alp" 10 t)
+                   (h/same-hits-p idx2 merged "al" opts) (h/same-hits-p idx2 merged "common alpha note" opts)
                    (h/same-hits-p idx2 merged "com alp" opts-ap))))))))
 
   ;; Stream the same small fixture as the batch path, using the ordinal and threaded state.
-  (def- stream-rows ((sd sr/SearchDef) (rows (list (pair i64 (vec dbt/DbVal)))))
-      -> (res/Result sr/SearchIndex sr/SearchErr)
+  (def stream-rows ((sd sr/SearchDef) (rows (list (pair i64 (vec dbt/DbVal)))))
+    -> (res/Result sr/SearchIndex sr/SearchErr)
     (sr/search-bulk-load-stream sd (len rows) 0
-      (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-        (cons (fx+ st 1) (nth ord rows)))))
+                                (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                                  (cons (fx+ st 1) (nth ord rows)))))
 
   ;; Group 9: `search-bulk-load-stream` parity with `search-bulk-load` + delete on zero-dttids CompactSeg.
   (def g-stream-bulk-and-lazy-dttids () -> bool
     (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0))
-                 (sr/make-staticrankspec t 3 t)))
-           (r0 (vec (dbt/DbInt 10) (dbt/DbText "alpha beta") (dbt/DbText "gamma common") (dbt/DbInt 100)))
-           (r1 (vec (dbt/DbInt 20) (dbt/DbText "beta delta") (dbt/DbText "common alpha") (dbt/DbInt 200)))
-           (r2 (vec (dbt/DbInt 30) (dbt/DbText "epsilon") (dbt/DbText "common gamma") (dbt/DbInt 150)))
-           (batch (list (cons 10 r0) (cons 20 r1) (cons 30 r2)))
+                                  (sr/make-staticrankspec t 3 t)))
+           (batch (list (h/fixture-row 10 "alpha beta" "gamma common" 100)
+                        (h/fixture-row 20 "beta delta" "common alpha" 200)
+                        (h/fixture-row 30 "epsilon" "common gamma" 150)))
            (opts (sr/make-searchopts 10 nil 1)))
-      (h/with-ok ((idx-b (sr/search-bulk-load sd batch))
-                  (idx-s (stream-rows sd batch)))
-        (let* ((del-b (sr/search-delete idx-b 20))
-               (del-s (sr/search-delete idx-s 20)))
-          (and (equal (sr/search-matches idx-b "al" 10 nil) (sr/search-matches idx-s "al" 10 nil))
-               (equal (sr/search-matches idx-b "common" 10 nil) (sr/search-matches idx-s "common" 10 nil))
-               (equal (sr/search-matches del-b "beta" 10 nil) (sr/search-matches del-s "beta" 10 nil))
+      (h/with-ok ((idx-b (sr/search-bulk-load sd batch)) (idx-s (stream-rows sd batch)))
+        (let* ((del-b (sr/search-delete idx-b 20)) (del-s (sr/search-delete idx-s 20)))
+          (and (h/same-matches-p idx-b idx-s "al" 10 nil) (h/same-matches-p idx-b idx-s "common" 10 nil)
+               (h/same-matches-p del-b del-s "beta" 10 nil)
                (fx= (sr/search-index-live-n del-s) 2)
                (h/same-hits-p idx-b idx-s "alpha" opts))))))
-
-  ;; Repeat string s n times using strbuf (100% tail-recursive).
-  (def repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
-    (h/rep-str s n sb))
+  ;; Require both bulk loaders to agree on matching PKs and scored hits.
+  (def- stream-parity-p ((sd sr/SearchDef) (rows (list (pair i64 (vec dbt/DbVal)))) (match-q str) (score-q str) (opts sr/SearchOpts)) -> bool
+    (h/with-ok ((batch (sr/search-bulk-load sd rows)) (stream (stream-rows sd rows)))
+      (and (h/same-matches-p batch stream match-q 10 nil) (h/same-hits-p batch stream score-q opts))))
 
   ;; Group 10: `search-bulk-load-stream` parity vs `search-bulk-load` on (a) nf=3, (b) tf=16384, (c) duplicate PKs.
   (def g-stream-parity-edge-cases () -> bool
     (let* ((opts (sr/make-searchopts 10 nil 1))
            ;; (a) 3-field SearchDef (nf=3):
            (sd3 (sr/make-searchdef 1 1
-                  (vec (sr/make-fieldspec 1 3.0) (sr/make-fieldspec 2 2.0) (sr/make-fieldspec 3 1.0))
-                  (sr/make-staticrankspec t 4 t)))
-           (d0 (vec (dbt/DbInt 10) (dbt/DbText "alpha") (dbt/DbText "beta") (dbt/DbText "gamma common") (dbt/DbInt 100)))
-           (d1 (vec (dbt/DbInt 20) (dbt/DbText "gamma") (dbt/DbText "alpha") (dbt/DbText "delta common") (dbt/DbInt 200)))
-           (d2 (vec (dbt/DbInt 30) (dbt/DbText "delta") (dbt/DbText "gamma") (dbt/DbText "alpha common") (dbt/DbInt 150)))
-           (b3 (list (cons 10 d0) (cons 20 d1) (cons 30 d2)))
-           (nf3-ok
-             (h/with-ok ((ib (sr/search-bulk-load sd3 b3))
-                         (is (stream-rows sd3 b3)))
-               (and (equal (sr/search-matches ib "gamma" 10 nil) (sr/search-matches is "gamma" 10 nil))
-                    (h/same-hits-p ib is "gamma" opts))))
+                                   (vec (sr/make-fieldspec 1 3.0) (sr/make-fieldspec 2 2.0) (sr/make-fieldspec 3 1.0))
+                                   (sr/make-staticrankspec t 4 t)))
+           (b3 (list (row3 10 "alpha" "beta" "gamma common" 100) (row3 20 "gamma" "alpha" "delta common" 200)
+                     (row3 30 "delta" "gamma" "alpha common" 150)))
+           (nf3-ok (stream-parity-p sd3 b3 "gamma" "gamma" opts))
            ;; (b) tf=16384 single-term overflow doc:
-           (sd1 (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 nil)))
-           (big-txt (repeat-str-loop "a " 16384 (strbuf-new 32768)))
-           (t0 (vec (dbt/DbInt 1) (dbt/DbText big-txt)))
-           (t1 (vec (dbt/DbInt 2) (dbt/DbText "a b")))
-           (btf (list (cons 1 t0) (cons 2 t1)))
-           (tf-ok
-             (h/with-ok ((ib (sr/search-bulk-load sd1 btf))
-                         (is (stream-rows sd1 btf)))
-               (and (equal (sr/search-matches ib "a" 10 nil) (sr/search-matches is "a" 10 nil))
-                    (h/same-hits-p ib is "a " opts))))
+           (sd1 (h/one-field 1 1 1.0)) (big-txt (h/repeat-text "a " 16384))
+           (btf (list (h/text-row 1 big-txt t) (h/text-row 2 "a b" t)))
+           (tf-ok (stream-parity-p sd1 btf "a" "a " opts))
            ;; (c) duplicate PKs 10(old), 20(old), 20(new) -> last-PK-wins parity:
            (sd2 (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 2.0) (sr/make-fieldspec 2 1.0))
-                  (sr/make-staticrankspec t 3 t)))
-           (p0 (vec (dbt/DbInt 10) (dbt/DbText "oldten") (dbt/DbText "keep") (dbt/DbInt 10)))
-           (p1 (vec (dbt/DbInt 20) (dbt/DbText "staleword") (dbt/DbText "old") (dbt/DbInt 20)))
-           (p2 (vec (dbt/DbInt 20) (dbt/DbText "freshword") (dbt/DbText "keep") (dbt/DbInt 99)))
-           (bdup (list (cons 10 p0) (cons 20 p1) (cons 20 p2)))
+                                   (sr/make-staticrankspec t 3 t)))
+           (bdup (list (h/fixture-row 10 "oldten" "keep" 10) (h/fixture-row 20 "staleword" "old" 20)
+                       (h/fixture-row 20 "freshword" "keep" 99)))
            (dup-ok
-             (h/with-ok ((ib (sr/search-bulk-load sd2 bdup))
-                         (is (stream-rows sd2 bdup)))
-               (and (fx= (sr/search-index-live-n ib) 2)
-                    (fx= (sr/search-index-live-n is) 2)
-                    (h/with-ok ((xs (sr/search-matches is "staleword" 10 nil)))
-                      (null xs))
-                    (equal (sr/search-matches ib "freshword" 10 nil) (sr/search-matches is "freshword" 10 nil))
-                    (equal (sr/search-matches ib "keep" 10 nil) (sr/search-matches is "keep" 10 nil))
+             (h/with-ok ((ib (sr/search-bulk-load sd2 bdup)) (is (stream-rows sd2 bdup)))
+               (and (fx= (sr/search-index-live-n ib) 2) (fx= (sr/search-index-live-n is) 2)
+                    (h/text-match-p is "staleword" 10 nil)
+                    (h/same-matches-p ib is "freshword" 10 nil) (h/same-matches-p ib is "keep" 10 nil)
                     (h/same-hits-p ib is "keep" opts)))))
       (and nf3-ok tf-ok dup-ok)))
 )

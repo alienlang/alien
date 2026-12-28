@@ -80,6 +80,8 @@
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
+    ;; Exercise the large rewrite on a fresh heap for Wasm32.
+    ((not (d/g-dead-overlong-rewrite)) 22)
     ((not (g-term-pack-limit)) 28)
     ;; A 25-byte term can differ outside both the first and the last comparison word.
     ((not (term-boundary-p "abcde0000000a000000000000" "abcde0000000b000000000000")) 30)
@@ -106,7 +108,6 @@
     ((not (d/g-merge-sweep)) 19)
     ((not (d/g-measure-merges 40 11)) 20)
     ((not (d/g-torn-entries)) 21)
-    ((not (d/g-dead-overlong-rewrite)) 22)
     ((not (d/g-rank-cap)) 23)
     ((not (search-util-regressions)) 24)
     ((not (sort-str-counts-p (vec "" "a" "aa" "ab" "abc" "abd" "b" "ba" "c" "ca"
