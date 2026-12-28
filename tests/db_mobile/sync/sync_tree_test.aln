@@ -2,7 +2,8 @@
 ;;; digit: masking and child arithmetic at every depth 0..16 (also where digit 7 spans both halves of the key and where
 ;;; digit 15 has one bit), all queries on every prefix of a key, splits and merges at one and at several levels with exact
 ;;; node counts, older trees that stay unchanged, cursors before, inside and after a compressed subtree, and invalid
-;;; arguments of every API. Pure (--caps none --strict-types).
+;;; arguments of every API, and fast-path regressions at every differing bit, in uneven split runs, and for absent
+;;; deletes and collapses. Pure (--caps none --strict-types).
 ;;; Prints 0 when every group passes; a failed check stops with its name.
 
 (import result :as res)
@@ -13,9 +14,10 @@
 ;; Error code of a call, 0 when it succeeds.
 (def- (code a) ((r (res/Result a ft/FptErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (ft/fpt-err-code e))))
 
-;; Mixed key and key 0.
+;; Mixed key, key 0 and the largest key.
 (def- mk ((hi i64) (lo i64)) -> rg/MixedKey (rg/make-mixedkey hi lo))
 (def- mk0 () -> rg/MixedKey (mk 0 0))
+(def- mk-max () -> rg/MixedKey (mk 2147483647 1073741823))
 
 ;; A tree and the digests that it must hold.
 (struct Both (tree ft/FpTree) (want (map i64 rg/RowDigest)))
@@ -68,10 +70,13 @@
                   (rg/digest-eq (get (both-want b) pk) (ft/leafentry-digest e))))
       (entries-sum b q (cdr es) t k (counted s (ft/leafentry-digest e))))))
 
-;; Summary of everything under q behind a cursor, read in pages of pg entries.
-(def- pages-sum ((b Both) (q ft/Prefix) (pg i64) (has-a bool) (after rg/MixedKey) (s ft/FpSummary)) -> ft/FpSummary
+;; Summary of the n rows under q behind a cursor, read in pages: each holds pg entries, the last one what is left, and
+;; one more page is empty.
+(def- pages-sum ((b Both) (q ft/Prefix) (n i64) (pg i64) (has-a bool) (after rg/MixedKey) (s ft/FpSummary)) -> ft/FpSummary
   (let ((es (f/must "page" (ft/fpt-range-after (both-tree b) q has-a after pg))))
-    (if (null es) s (pages-sum b q pg t (ft/leafentry-mk (f/last es)) (entries-sum b q es has-a after s)))))
+    (f/want "page size" (if (fx< n pg) n pg) (len es))
+    (if (null es) s
+      (pages-sum b q (fx- n (len es)) pg t (ft/leafentry-mk (f/last es)) (entries-sum b q es has-a after s)))))
 
 ;; The children of q are those of the oracle, from number i on.
 (def- children-ok ((b Both) (q ft/Prefix) (i i64) (cs (list ft/FpSummary))) -> bool
@@ -83,16 +88,19 @@
 (def- depths-ok ((b Both) (k rg/MixedKey) (d i64)) -> bool
   (or (fx> d 16)
       (let* ((q (f/must "prefix" (ft/prefix-canonicalize d k))) (tr (both-tree b)) (want (oracle b q))
-             (keys (f/must "keys" (ft/fpt-keys tr q))) (at (cat "depth " (str d) ": ")))
+             (n (ft/fpsummary-count want)) (keys (f/must "keys" (ft/fpt-keys tr q))) (at (cat "depth " (str d) ": "))
+             ;; Without a cursor the key is unused, so the pages may not depend on it.
+             (pages (lambda ((pg i64) (unused rg/MixedKey)) -> bool
+                      (f/chk (cat at "pages") (ft/fpsummary-eq (pages-sum b q n pg nil unused (ft/fpsummary-empty)) want)))))
         (and (f/chk (cat at "prefix") (and (ft/prefix-valid-p q) (holds-p q k)))
              (f/chk (cat at "summary") (ft/fpsummary-eq (f/must "summary" (ft/fpt-prefix-summary tr q)) want))
              (if (fx= d 16) (f/want (cat at "children") 1 (code (ft/fpt-children tr q)))
                (let ((cs (f/must "children" (ft/fpt-children tr q))))
                  (and (f/want (cat at "children") (if (fx= d 15) 2 16) (len cs)) (children-ok b q 0 cs))))
              (f/chk (cat at "keys")
-                    (if (fx> (ft/fpsummary-count want) 64) (and (car keys) (null (cdr keys)))
+                    (if (fx> n 64) (and (car keys) (null (cdr keys)))
                       (and (not (car keys)) (ft/fpsummary-eq (entries-sum b q (cdr keys) nil (mk0) (ft/fpsummary-empty)) want))))
-             (f/chk (cat at "pages") (ft/fpsummary-eq (pages-sum b q 7 nil (mk0) (ft/fpsummary-empty)) want))
+             (pages 7 (mk0)) (pages 7 (mk-max)) (pages 1 (mk-max))
              (depths-ok b k (fx+ d 1))))))
 
 ;; The digits of k from lvl on are all ones above depth d and zero below.
@@ -102,7 +110,7 @@
 ;; Prefixes of the key of all ones, and their last children, at depths d..16.
 (def- masks-ok ((d i64)) -> bool
   (or (fx> d 16)
-      (let ((p (f/must "prefix" (ft/prefix-canonicalize d (mk 2147483647 1073741823)))))
+      (let ((p (f/must "prefix" (ft/prefix-canonicalize d (mk-max)))))
         (and (f/chk (cat "mask at depth " (str d)) (masked-p (ft/prefix-key p) 0 d))
              (f/chk (cat "last child at depth " (str d))
                     (or (fx= d 16) (masked-p (ft/prefix-key (f/must "child" (ft/prefix-child p (if (fx= d 15) 1 15)))) 0
@@ -131,6 +139,7 @@
          (f/chk "depth 17" (not (ft/prefix-valid-p (ft/make-prefix 17 (mk0)))))
          (bad-key "high half -1" 16 (mk -1 0)) (bad-key "high half 2^31" 8 (mk 2147483648 0))
          (bad-key "low half -1" 16 (mk 0 -1)) (bad-key "low half 2^30" 16 (mk 0 1073741824))
+         (bad-key "both halves -1" 16 (mk -1 -1)) (bad-key "both halves 1 too large" 16 (mk 2147483648 1073741824))
          (f/chk "depth -1 holds nothing" (not (ft/prefix-contains-p (ft/make-prefix -1 (mk0)) k)))
          (f/chk "the root holds no invalid key" (not (ft/prefix-contains-p root (mk -1 0))))
          (f/want "canonical depth -1" 1 (code (ft/prefix-canonicalize -1 k)))
@@ -174,7 +183,9 @@
 
 ;; Group 3: rows at (100, 0..63), (100, 2^20) and (0, 5) put a compressed inner node below the root. More rows split it
 ;; again and deletes collapse it, while older trees stay as they were. Rows at (0, 0..39) and (1, 0..39) part in digit 7,
-;; which spans both halves of the key. Pages start before, inside and behind the compressed node.
+;; which spans both halves of the key. Pages start before, inside and behind the compressed node. The node sits at depth
+;; 10 with children 0 and 8, and digit 10 of the cursor (0, 15 * 2^17) is 15, so its children may only be skipped for a
+;; cursor inside the node.
 (def- g-nested () -> bool
   (let* ((mid (change (change (none) (pks-at 100 0 63) 1) (append (pks-at 100 1048576 1048576) (pks-at 0 5 5)) 1))
          (split (change mid (pks-at 100 64 99) 2)) (merged (change split (pks-at 100 32 99) -1))
@@ -183,13 +194,136 @@
                  (and (f/want (cat name ": rows") n (ft/fpsummary-count (ft/fpt-root-summary (both-tree b)))) (root-ok name b)
                       (f/chk (cat name ": invariants") (ft/fpt-check-invariants (both-tree b))))))
          (from (lambda ((name str) (pg i64) (after rg/MixedKey) (n i64)) -> bool
-                 (let ((s (pages-sum split root pg t after (ft/fpsummary-empty))) (m (both-want split)))
+                 (let ((s (pages-sum split root n pg t after (ft/fpsummary-empty))) (m (both-want split)))
                    (and (f/want (cat name ": rows") n (ft/fpsummary-count s))
                         (f/chk name (ft/fpsummary-eq s (oracle-from (map-keys m) m root t after (ft/fpsummary-empty)))))))))
     (and (tree "nested" 66 mid) (tree "split" 102 split) (tree "merged" 34 merged) (tree "digit 7" 80 straddle)
          (depths-ok split (mk 100 1) 0) (depths-ok straddle (mk 1 15) 0)
          (from "cursor before the node" 11 (mk 0 5) 101) (from "cursor inside the node" 9 (mk 100 50) 50)
+         (from "cursor before the node, digit 10 is 15" 11 (mk 0 1966080) 101) (from "pages of one row" 1 (mk 100 90) 10)
          (from "cursor behind the node" 9 (mk 500 0) 0))))
 
+;; MixedKey holding only bit b of the 61-bit key (bits 30..60 in hi31, bits 0..29 in lo30).
+(def- bit-key ((b i64)) -> rg/MixedKey
+  (if (fx>= b 30) (rg/make-mixedkey (fxshl 1 (fx- b 30)) 0) (rg/make-mixedkey 0 (fxshl 1 b))))
+
+;; Depth of the root leaf prefix, or -1 when the root is not a leaf.
+(def- root-leaf-depth ((tr ft/FpTree)) -> i64
+  (match (ft/fptree-root tr) ((ft/FpLeaf p _ _ _) (ft/prefix-depth p)) (_ -1)))
+
+;; One two-entry tree from explicit mixed keys a then b.
+(def- two-key-tree ((a rg/MixedKey) (b rg/MixedKey)) -> ft/FpTree
+  (ft/fpt-put (ft/fpt-put (ft/fpt-empty) (rg/unmix-pk a) (rg/make-rowdigest 11 22))
+              (rg/unmix-pk b) (rg/make-rowdigest 33 44)))
+
+;; Every single differing bit must place the leaf prefix at exactly its own digit level, in either insert order
+;; and against both the zero key and the all-ones key. This pins each boundary of the arithmetic prefix depth,
+;; including the hi31/lo30 seam and the final one-bit level. The bit also makes the key too long for a prefix of that
+;; depth, and fits one level deeper.
+(def- check-bit-lcp ((b i64)) -> bool
+  (if (fx> b 60)
+    t
+    (let* ((k (bit-key b)) (z (rg/make-mixedkey 0 0)) (ones (rg/make-mixedkey 2147483647 1073741823))
+           (cleared (rg/make-mixedkey (fxxor 2147483647 (rg/mixedkey-hi31 k))
+                                      (fxxor 1073741823 (rg/mixedkey-lo30 k))))
+           (want (fxshr (fx- 60 b) 2)))
+      (and (fx= (root-leaf-depth (two-key-tree z k)) want)
+           (fx= (root-leaf-depth (two-key-tree k z)) want)
+           (fx= (root-leaf-depth (two-key-tree ones cleared)) want)
+           (ft/fpt-check-invariants (two-key-tree z k))
+           (not (ft/prefix-valid-p (ft/make-prefix want k)))
+           (ft/prefix-valid-p (ft/make-prefix (fx+ want 1) k))
+           (check-bit-lcp (fx+ b 1))))))
+
+;; Spaced mixed keys hi, i * step for i in [0..n), built back to front so inserts land at the head of the leaf.
+(def- mk-spaced ((hi i64) (i i64) (n i64) (step i64) (acc (list rg/MixedKey))) -> (list rg/MixedKey)
+  (if (fx>= i n) acc (mk-spaced hi (fx+ i 1) n step (cons (rg/make-mixedkey hi (fx* i step)) acc))))
+
+;; Sequential mixed keys (hi, lo) for lo in [i..n], and change (gen -1 deletes) at explicit mixed keys in order.
+(def- mk-seq-lo ((hi i64) (i i64) (n i64) (acc (list rg/MixedKey))) -> (list rg/MixedKey)
+  (if (fx> i n) (reverse acc) (mk-seq-lo hi (fx+ i 1) n (cons (rg/make-mixedkey hi i) acc))))
+(def- change-mks ((b Both) (mks (list rg/MixedKey)) (gen i64)) -> Both
+  (change b (f/map-list (lambda ((k rg/MixedKey)) -> i64 (rg/unmix-pk k)) mks) gen))
+
+;; Entry count of a leaf node, or -1 for any other node.
+(def- leaf-count ((nd ft/FpNode)) -> i64 (match nd ((ft/FpLeaf _ c _ _) c) (_ -1)))
+
+;; Group 4: arithmetic prefix depth at every bit, contiguous split runs with singleton children, leaf scans that
+;; stop past a sub-prefix, absent deletes before/inside/after nodes, and head/middle/tail replaces.
+(def- g-fast-path-regressions () -> bool
+  (let* ((leaf-mks (mk-spaced 5 0 48 16777216 nil))
+         (s-leaf (change-mks (none) leaf-mks 3))
+         (tr-leaf (both-tree s-leaf))
+         ;; Absent keys just before the leaf, between its entries, inside its prefix but past its last entry
+         ;; (5, 800000000), and well past it.
+         (s-miss (change-mks s-leaf (list (rg/make-mixedkey 0 0) (rg/make-mixedkey 5 8388608)
+                                          (rg/make-mixedkey 5 402653185) (rg/make-mixedkey 5 800000000)
+                                          (rg/make-mixedkey 2000000000 0)) -1))
+         ;; Replace the head, a middle entry, and the tail of the same leaf.
+         (s-repl (change-mks s-miss (list (rg/make-mixedkey 5 0) (rg/make-mixedkey 5 402653184)
+                                          (rg/make-mixedkey 5 788529152)) 9))
+         ;; 65+ entries in uneven digit runs: two dense clusters plus singleton runs at both extremes.
+         (run-mks (append (mk-seq-lo 0 0 29 nil)
+                          (append (mk-seq-lo 268435456 0 29 nil)
+                                  (list (rg/make-mixedkey 134217728 7) (rg/make-mixedkey 1073741824 0)
+                                        (rg/make-mixedkey 2147483647 1073741823) (rg/make-mixedkey 0 1073741823)
+                                        (rg/make-mixedkey 536870912 12345) (rg/make-mixedkey 805306368 1)))))
+         (s-runs (change-mks (none) run-mks 5))
+         (s-runs-miss (change-mks s-runs (list (rg/make-mixedkey 134217728 8) (rg/make-mixedkey 67108864 0)
+                                               (rg/make-mixedkey 2147483647 0)) -1))
+         ;; Deleting a whole cluster collapses the interior node again.
+         (s-coll (change-mks s-runs-miss (mk-seq-lo 268435456 0 29 nil) -1))
+         ;; 70 entries in two clusters, then one cluster deleted whole: the interior node is left with a single
+         ;; 40-entry child, which is above the merge cap and so must collapse to that child rather than linger.
+         (s-two (change-mks (none) (append (mk-seq-lo 0 0 39 nil) (mk-seq-lo 1073741824 0 29 nil)) 6))
+         (s-one (change-mks s-two (mk-seq-lo 1073741824 0 29 nil) -1))
+         ;; 65 keys (5, i * 16000000) share exactly seven digits, so the leaf splits at depth 7, where the
+         ;; digit straddles hi31 and lo30: slots 10 and 11, holding 34 and 31 entries.
+         (s-d7 (change-mks (none) (mk-spaced 5 0 65 16000000 nil) 7)))
+    (and (f/chk "every differing bit 0..60 gives the exact leaf prefix level; an update keeps depth 16"
+                (and (check-bit-lcp 0)
+                     (fx= (root-leaf-depth (two-key-tree (bit-key 41) (bit-key 41))) 16)))
+         (f/chk "sub-leaf prefixes early, in the middle, late and in a gap all match the oracle at every depth"
+                (and (ft/fpt-check-invariants tr-leaf)
+                     (depths-ok s-leaf (rg/make-mixedkey 5 0) 0)
+                     (depths-ok s-leaf (rg/make-mixedkey 5 402653184) 0)
+                     (depths-ok s-leaf (rg/make-mixedkey 5 788529152) 0)
+                     (depths-ok s-leaf (rg/make-mixedkey 5 8388608) 0)
+                     (depths-ok s-leaf (rg/make-mixedkey 5 1000000000) 0)))
+         (f/chk "absent deletes change neither root, count nor summary, and head/middle/tail replaces stay exact"
+                (and (ft/fpt-check-invariants (both-tree s-miss))
+                     (eq (ft/fptree-root tr-leaf) (ft/fptree-root (both-tree s-miss)))
+                     (fx= (ft/fptree-node-count tr-leaf) (ft/fptree-node-count (both-tree s-miss)))
+                     (ft/fpt-check-invariants (both-tree s-repl))
+                     (root-ok "head/middle/tail replaces" s-repl)
+                     (depths-ok s-repl (rg/make-mixedkey 5 402653184) 0)))
+         (f/chk "uneven split runs with singletons, absent deletes inside an interior node, then collapse"
+                (and (ft/fpt-check-invariants (both-tree s-runs))
+                     (ft/fpt-check-invariants (both-tree s-runs-miss))
+                     (ft/fpt-check-invariants (both-tree s-coll))
+                     (eq (ft/fptree-root (both-tree s-runs)) (ft/fptree-root (both-tree s-runs-miss)))
+                     (root-ok "uneven split runs" s-runs)
+                     (depths-ok s-runs (rg/make-mixedkey 134217728 7) 0)
+                     (depths-ok s-runs (rg/make-mixedkey 2147483647 1073741823) 0)
+                     (root-ok "collapsed cluster" s-coll)
+                     (depths-ok s-coll (rg/make-mixedkey 0 15) 0)))
+         (f/chk "deleting one of two clusters collapses to the single 40-entry child above the merge cap"
+                (and (ft/fpt-check-invariants (both-tree s-two))
+                     (ft/fpt-check-invariants (both-tree s-one))
+                     (fx= (ft/fpsummary-count (ft/fpt-root-summary (both-tree s-one))) 40)
+                     (fx= (ft/fptree-node-count (both-tree s-one)) 1)
+                     (root-ok "single child above the merge cap" s-one)))
+         (f/chk "65 keys (5, i * 16000000) split at depth 7 into slots 10/11 of 34/31"
+                (and (ft/fpt-check-invariants (both-tree s-d7))
+                     (fx= (ft/fptree-node-count (both-tree s-d7)) 3)
+                     (match (ft/fptree-root (both-tree s-d7))
+                       ((ft/FpInner p c _ ch)
+                        (and (fx= (ft/prefix-depth p) 7) (fx= c 65) (fx= (map-len ch) 2)
+                             (fx= (leaf-count (get ch 10)) 34) (fx= (leaf-count (get ch 11)) 31)))
+                       (_ nil))
+                     (root-ok "depth 7 split" s-d7)
+                     (depths-ok s-d7 (rg/make-mixedkey 5 0) 0)
+                     (depths-ok s-d7 (rg/make-mixedkey 5 1024000000) 0))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
-(def main () -> i64 (if (and (g-prefixes) (g-split-merge) (g-nested)) 0 1))
+(def main () -> i64 (if (and (g-prefixes) (g-split-merge) (g-nested) (g-fast-path-regressions)) 0 1))
