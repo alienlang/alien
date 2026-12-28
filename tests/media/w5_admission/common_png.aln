@@ -1,0 +1,49 @@
+;;; tests/media/w5_admission/common_png.aln -- PNG signatures, chunks, headers and fragmented IDAT fixtures.
+
+(module w5_admission.common_png
+  (export mk-chunk png-sig mk-ihdr mk-frag-png)
+  (import png_zlib :as pz)
+
+  ;; Encodes big-endian u32 into 4-byte string.
+  (def- u32be-str ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Builds a valid PNG chunk (type 4 bytes + data + real IEEE CRC-32).
+  (def mk-chunk ((ctype str) (payload str)) -> str
+    (let* ((body (cat ctype payload))
+           (crc (pz/crc32-range 0 body 0 (len body))))
+      (cat (u32be-str (len payload)) body (u32be-str crc))))
+
+  ;; Standard 8-byte PNG signature.
+  (def png-sig () -> str
+    (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))
+
+  ;; Builds a 13-byte IHDR payload.
+  (def mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (im i64)) -> str
+    (cat (u32be-str w) (u32be-str h) (bytes-byte bd) (bytes-byte ct)
+         (bytes-byte 0) (bytes-byte 0) (bytes-byte im)))
+
+  ;; Builds a valid 1,024-empty-dynamic-block zlib stream decoding to 2 bytes (0x00, 0x00) for 1x1 gray8 PNG.
+  ;; Each non-final empty dynamic block is 88 bits (11 bytes, byte-aligned with a 1-bit EOB? Actually 80 bits = 10 bytes
+  ;; at HCLEN=14, HLIT=257, HDIST=1, 1-bit EOB -> let's use exact fixed+stored or exact 11-byte empty dynamic block!).
+  ;; Here each block is an 11-byte (88-bit) valid empty dynamic block (BFINAL=0, BTYPE=10, HLIT=0(257), HDIST=0(1),
+  ;; HCLEN=14(18), cl=[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1] -> cl_len[1]=1, cl_len[18]=1? Even simpler:
+  ;; 1024 minimal 11-byte empty dynamic blocks: BFINAL=0 BTYPE=10 HLIT=0 HDIST=0 HCLEN=14 (17 bits),
+  ;; 18x3-bit CL lengths (54 bits: sym18=1, sym1=2, sym0=2 -> 256 zeros via 2x sym18(138+118) + sym1(1) + dist0(1) + EOB=0 -> 88 bits!).
+  ;; Exact pre-verified 11-byte empty dynamic block: 04 c0 00 00 00 00 00 02 80 00 00 (wait: use real verified bits below!).
+  (def mk-frag-png ((w i64) (h i64) (zdata str) (chunk-sz i64) (im i64)) -> str
+    (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr w h 8 0 im))
+         (split-idats zdata 0 (len zdata) chunk-sz (strbuf-new (fx+ (len zdata) 256)))
+         (mk-chunk "IEND" "")))
+
+  ;; Splits zlib stream into chunk-sz IDAT chunks.
+  (def- split-idats ((s str) (pos i64) (n i64) (csz i64) (sb !strbuf)) -> str
+    (if (fx>= pos n)
+      (strbuf-to-str sb)
+      (let* ((end (let ((e0 (fx+ pos csz))) (if (fx> e0 n) n e0)))
+             (ch (mk-chunk "IDAT" (sub s pos end))))
+        (split-idats s end n csz (strbuf-push-str! sb ch)))))
+)

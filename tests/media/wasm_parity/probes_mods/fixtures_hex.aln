@@ -1,0 +1,50 @@
+;;; tests/media/wasm_parity/probes_mods/fixtures_hex.aln -- Hex preludes, fixture reads and SHA-256 digest encoding.
+
+(module wasm_parity.probes_mods.fixtures_hex
+  (export probe-hex-prelude read-hex-fixture read-hex-expr sha256-hex)
+
+  ;; Shared pure SHA-256 lowercase hex + u8-vec freezing helper injected into every probe source.
+  (def probe-hex-prelude () -> str
+    (cat "(def- phex-go ((bs str) (i i64) (n i64) (dig str) (sb !strbuf)) -> str\n"
+         "  (if (fx>= i n) (strbuf-to-str sb)\n"
+         "    (let* ((b (byte bs i))\n"
+         "           ((s1 !strbuf) (strbuf-push-byte! sb (byte dig (fxshr b 4))))\n"
+         "           ((s2 !strbuf) (strbuf-push-byte! s1 (byte dig (fxand b 15)))))\n"
+         "      (phex-go bs (fx+ i 1) n dig s2))))\n"
+         "(def- psha ((s str)) -> str\n"
+         "  (let ((d (sha256 s))) (phex-go d 0 (len d) \"0123456789abcdef\" (strbuf-new 64))))\n"
+         "(def- pu8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))\n"))
+
+  ;; Hex-encodes raw bytes s[i..n) into lowercase ASCII hex for embedding golden fixtures in Wasm probes.
+  (def- bytes-to-hex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (hi (fxshr b 4))
+             (lo (fxand b 15))
+             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+             ((s1 !strbuf) (strbuf-push-byte! sb hc)))
+        (bytes-to-hex-go s (fx+ i 1) n (strbuf-push-byte! s1 lc)))))
+
+  ;; Encodes a file's raw bytes as lowercase hex for self-contained wasm32-web/wasi probes.
+  (def read-hex-fixture ((path str)) -> str !fs-ro
+    (let ((raw (read-file path)))
+      (bytes-to-hex-go raw 0 (len raw) (strbuf-new (fxshl (len raw) 1)))))
+
+  ;; Splits a long lowercase hex string into a multiline (cat "..." ...) Alien expression with <= 512 B literals.
+  (def- split-hex-lit ((hx str) (pos i64) (n i64) (acc (list str))) -> str
+    (if (fx>= pos n)
+      (cat "(cat\n" (string-join (reverse acc) "\n") ")")
+      (let ((end (if (fx< (fx+ pos 512) n) (fx+ pos 512) n)))
+        (split-hex-lit hx end n (cons (cat "  \"" (sub hx pos end) "\"") acc)))))
+
+  ;; Reads a binary fixture and returns an Alien string expression of its lowercase hex.
+  (def read-hex-expr ((path str)) -> str !fs-ro
+    (let ((hx (read-hex-fixture path)))
+      (if (fx<= (len hx) 512) (cat "\"" hx "\"") (split-hex-lit hx 0 (len hx) nil))))
+
+  ;; Returns the 64-character lowercase SHA-256 hex digest of s.
+  (def sha256-hex ((s str)) -> str
+    (bytes-to-hex-go (sha256 s) 0 32 (strbuf-new 64)))
+)

@@ -1,0 +1,45 @@
+;;; tests/media/w5_admission/common_util.aln -- Assertions, byte freezing, hex decoding and independent alignment.
+
+(module w5_admission.common_util
+  (export chk err-eq? rep-str unhex ind-cap-align)
+  (import result :as res)
+
+  ;; Helper asserting a boolean condition, appending error label on failure.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; Helper asserting Result is Err with exact message.
+  (def err-eq? ((r (res/Result a str)) (want str)) -> bool
+    (and (res/err-p r) (equal (res/err-err r) want)))
+
+  ;; Freezes 1 or 2 u8-vec buffers into (vec u8-vec).
+  (def- u8v1 ((a u8-vec)) -> (vec u8-vec) (vec a))
+
+  ;; Freezes two u8-vec buffers.
+  (def- u8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))
+
+  ;; Repeats string s k times.
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0)
+      (strbuf-to-str sb)
+      (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Decodes lowercase hex string into raw bytes.
+  (def- hex-val ((b i64)) -> i64
+    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+  ;; Unhex loop.
+  (def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
+        (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+  ;; Unhexes a hex string.
+  (def unhex ((s str)) -> str
+    (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+  ;; Independent cap-align helper for formula verification (Addendum Section 5.1).
+  (def ind-cap-align ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ (fxand (fx+ n 63) -64) 64)))
+)

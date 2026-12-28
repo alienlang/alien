@@ -1,0 +1,39 @@
+;;; tests/media/w5_admission/common_jpeg.aln -- EXIF orientation and CMYK baseline JPEG fixture builders.
+
+(module w5_admission.common_jpeg
+  (export mk-exif6-jpeg mk-cmyk-jpeg)
+  (import w5_admission.common_util :only (rep-str unhex))
+
+  ;; Encodes big-endian u16 into 2-byte string.
+  (def- u16be-str ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Builds a valid 1-component baseline JPEG with EXIF APP1 orientation=6 and arbitrary (w, h).
+  ;; All 8x8 blocks have DC=0 (1-bit code 0) and AC=EOB (1-bit code 0), so each MCU is 2 zero bits!
+  (def mk-exif6-jpeg ((w i64) (h i64)) -> str
+    (let* ((app1 (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000"))
+           (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (sof (cat (unhex "ffc0000b08") (u16be-str h) (u16be-str w) (unhex "01011100")))
+           (sos (unhex "ffda0008010100003f00"))
+           (bx (fxshr (fx+ w 7) 3))
+           (by (fxshr (fx+ h 7) 3))
+           (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
+           (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
+      (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+  ;; Builds a valid 4-component CMYK baseline JPEG of dimensions (w, h) with zero blocks (2 bits/block = 1 byte/MCU).
+  (def mk-cmyk-jpeg ((w i64) (h i64)) -> str
+    (let* ((app14 (unhex "ffee000e41646f626500640000000000"))
+           (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (sof (cat (unhex "ffc0001408") (u16be-str h) (u16be-str w) (unhex "04011100021100031100041100")))
+           (sos (unhex "ffda000e040100020003000400003f00"))
+           (bx (fxshr (fx+ w 7) 3))
+           (by (fxshr (fx+ h 7) 3))
+           (nbytes (fx* bx by))
+           (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
+      (cat (unhex "ffd8") app14 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+)

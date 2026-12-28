@@ -1,0 +1,43 @@
+;;; tests/media/wasm_parity/host_mods/camera_js_guards.aln -- Camera argument, budget, diagnostics and linear-memory OOB checks.
+
+(module wasm_parity.host_mods.camera_js_guards
+  (export h4-demo-guards-js)
+
+  ;; Emits the guards segment in the original JavaScript order.
+  (def h4-demo-guards-js () -> str
+    (cat
+      "  // 3) invalid arg (-1), wide 64-bit BigInt out-of-range (-1), stride/cap OOB (-2), Phase 1 composed budget (-3 before read/alloc)\n"
+      "  const bigPos = 1n << 62n, bigNeg = -(1n << 62n);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(0, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 9n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, bigPos, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, bigNeg, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, bigPos, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, bigPos, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 2n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -2) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, bigPos, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -2) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, bigNeg, 4n, 4n)) !== -2) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 63n, 4n, 4n)) !== -2) process.exit(1);\n"
+      "  const rB = Number(ex.media_wasm_process_nv21_rgba(yPtr, 33554431n, uvPtr, 67108862n, 2n, 3n, 0n, 0n, dstPtr, 64n, 2n, 3n));\n"
+      "  if (rB !== -3) { console.error('expected Phase 1 -3, got:', rB); process.exit(1); }\n"
+      "  // 4) media_wasm_last_error: null (-1), out-of-range 64-bit diag_cap (-1), too small (-65536 - needed), valid read\n"
+      "  if (Number(ex.media_wasm_last_error(0, 64n)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_last_error(errPtr, bigPos)) !== -1) process.exit(1);\n"
+      "  if (Number(ex.media_wasm_last_error(errPtr, bigNeg)) !== -1) process.exit(1);\n"
+      "  const rSmall = Number(ex.media_wasm_last_error(errPtr, 2n));\n"
+      "  if (rSmall >= -65536) { console.error('expected -65536-needed, got:', rSmall); process.exit(1); }\n"
+      "  const eInfo = readErr(errPtr, 256);\n"
+      "  if (eInfo.n <= 0 || -65536 - eInfo.n !== rSmall) { console.error('last_error mismatch:', eInfo, rSmall); process.exit(1); }\n"
+      "  // 5) linear-memory OOB (p = top - 1, span = 16): zero Wasm trap, exact -2, zero partial writes\n"
+      "  new Uint8Array(mem.buffer, dstPtr, 64).fill(0xaa);\n"
+      "  const top = mem.buffer.byteLength;\n"
+      "  const rOob = Number(ex.media_wasm_process_nv21_rgba(top - 1, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n));\n"
+      "  if (rOob !== -2) { console.error('expected OOB -2, got:', rOob); process.exit(1); }\n"
+      "  if (new Uint8Array(mem.buffer, dstPtr, 64).some(b => b !== 0xaa)) { console.error('OOB partial write'); process.exit(1); }\n"
+      "  const oobErr = readErr(errPtr, 256);\n"
+      "  if (oobErr.n <= 0 || !oobErr.s.includes('OOB')) { console.error('expected OOB diagnostic, got:', oobErr); process.exit(1); }\n"
+      "  const rLastOob = Number(ex.media_wasm_last_error(top - 1, 64n));\n"
+      "  if (rLastOob !== -2) { console.error('expected last_error OOB -2, got:', rLastOob); process.exit(1); }\n"
+      "  const oobErr2 = readErr(errPtr, 256);\n"
+      "  if (oobErr2.s !== oobErr.s) { console.error('last_error OOB clobbered diagnostic:', oobErr2); process.exit(1); }\n"))
+)

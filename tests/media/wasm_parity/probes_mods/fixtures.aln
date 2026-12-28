@@ -3,99 +3,38 @@
 (module wasm_parity.probes_mods.fixtures
   (export probe-hex-prelude read-hex-fixture read-hex-expr sha256-hex png-1x1-hex vp8-3x3-hex vp8l-synth-expr
           img-rt-probe-expr webp-w7-soak-expr w4-sec43-hex)
+  (import wasm_parity.probes_mods.fixtures_hex :as hex)
+  (import wasm_parity.probes_mods.fixtures_images :as images)
+  (import wasm_parity.probes_mods.fixtures_deflate :as deflate)
 
   ;; Shared pure SHA-256 lowercase hex + u8-vec freezing helper injected into every probe source.
-  (def probe-hex-prelude () -> str
-    (cat "(def- phex-go ((bs str) (i i64) (n i64) (dig str) (sb !strbuf)) -> str\n"
-         "  (if (fx>= i n) (strbuf-to-str sb)\n"
-         "    (let* ((b (byte bs i))\n"
-         "           ((s1 !strbuf) (strbuf-push-byte! sb (byte dig (fxshr b 4))))\n"
-         "           ((s2 !strbuf) (strbuf-push-byte! s1 (byte dig (fxand b 15)))))\n"
-         "      (phex-go bs (fx+ i 1) n dig s2))))\n"
-         "(def- psha ((s str)) -> str\n"
-         "  (let ((d (sha256 s))) (phex-go d 0 (len d) \"0123456789abcdef\" (strbuf-new 64))))\n"
-         "(def- pu8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))\n"))
-
-  ;; Hex-encodes raw bytes s[i..n) into lowercase ASCII hex for embedding golden fixtures in Wasm probes.
-  (def- bytes-to-hex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             (hi (fxshr b 4))
-             (lo (fxand b 15))
-             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
-             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
-             ((s1 !strbuf) (strbuf-push-byte! sb hc)))
-        (bytes-to-hex-go s (fx+ i 1) n (strbuf-push-byte! s1 lc)))))
+  (def probe-hex-prelude () -> str (hex/probe-hex-prelude))
 
   ;; Encodes a file's raw bytes as lowercase hex for self-contained wasm32-web/wasi probes.
-  (def read-hex-fixture ((path str)) -> str !fs-ro
-    (let ((raw (read-file path)))
-      (bytes-to-hex-go raw 0 (len raw) (strbuf-new (fxshl (len raw) 1)))))
-
-  ;; Splits a long lowercase hex string into a multiline (cat "..." ...) Alien expression with <= 512 B literals.
-  (def- split-hex-lit ((hx str) (pos i64) (n i64) (acc (list str))) -> str
-    (if (fx>= pos n)
-      (cat "(cat\n" (string-join (reverse acc) "\n") ")")
-      (let ((end (if (fx< (fx+ pos 512) n) (fx+ pos 512) n)))
-        (split-hex-lit hx end n (cons (cat "  \"" (sub hx pos end) "\"") acc)))))
+  (def read-hex-fixture ((path str)) -> str !fs-ro (hex/read-hex-fixture path))
 
   ;; Reads a binary fixture and returns an Alien string expression of its lowercase hex.
-  (def read-hex-expr ((path str)) -> str !fs-ro
-    (let ((hx (read-hex-fixture path)))
-      (if (fx<= (len hx) 512) (cat "\"" hx "\"") (split-hex-lit hx 0 (len hx) nil))))
+  (def read-hex-expr ((path str)) -> str !fs-ro (hex/read-hex-expr path))
 
   ;; Returns the 64-character lowercase SHA-256 hex digest of s.
-  (def sha256-hex ((s str)) -> str
-    (bytes-to-hex-go (sha256 s) 0 32 (strbuf-new 64)))
+  (def sha256-hex ((s str)) -> str (hex/sha256-hex s))
 
   ;; Minimal 1x1 RGBA8 PNG fixture hex shared across W11 decode probes.
-  (def png-1x1-hex () -> str
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+  (def png-1x1-hex () -> str (images/png-1x1-hex))
 
   ;; Minimal 3x3 VP8 lossy WebP fixture hex shared across W8 and W14 VP8 decode probes.
-  (def vp8-3x3-hex () -> str
-    "52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000")
+  (def vp8-3x3-hex () -> str (images/vp8-3x3-hex))
 
   ;; Synthesizes a compact VP8L predictor+subtract-green RIFF container expression for packed dimension word wh-expr.
-  (def vp8l-synth-expr ((wh-expr str)) -> str
-    (cat "(cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
-         "(bytes-byte 47) (bytes-u32 " wh-expr ") "
-         "(bytes-u32 1145309881) (bytes-byte 20) (sub (bytes-u32 70033) 0 3) (bytes-byte 0))"))
+  (def vp8l-synth-expr ((wh-expr str)) -> str (images/vp8l-synth-expr wh-expr))
 
   ;; Builds a 2x2 RGBA8 invalid-input + encode/decode roundtrip probe expression for PNG or WebP lossless.
-  (def img-rt-probe-expr ((fill str) (p0 str) (ix str) (px str) (enc-fn str) (dec-fn str)) -> str
-    (cat "(let* ((buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 " fill ") 0 " p0 ") " ix " " px ") 15 255)) "
-         "(e0 (match (" dec-fn " \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
-         "(rt (match (img/image-make 2 2 4 8 buf) ((res/Err e) e) "
-         "((res/Ok im) (match (" enc-fn " im) ((res/Err e) e) "
-         "((res/Ok enc) (match (" dec-fn " enc) ((res/Err e) e) "
-         "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
-         "(bytes-from-tvec (img/image-bytes dec) 0 16)))))))))) "
-         "(cat e0 \"|\" rt))"))
+  (def img-rt-probe-expr ((fill str) (p0 str) (ix str) (px str) (enc-fn str) (dec-fn str)) -> str (images/img-rt-probe-expr fill p0 ix px enc-fn dec-fn))
 
   ;; Builds a compact 2048x1536 (3x repeated) + 4032x3024 (1x) VP8L predictor+subtract-green soak expression for Wasm32.
-  (def webp-w7-soak-expr () -> str
-    (cat "(let* ((fx-3m " (vp8l-synth-expr "(fxor 2047 (fxor (fxshl 1535 14) (fxshl 1 28)))") ") "
-         "(fx-12m " (vp8l-synth-expr "317968319") ") "
-         "(dec3 (lambda ((acc str)) (match (m/webp-lossless-decode fx-3m) ((res/Err e) (error e)) "
-         "((res/Ok im) (psha (cat acc (str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 12582908)))))))) "
-         "(r3 (dec3 (dec3 (dec3 \"w7soak\")))) "
-         "(r12 (match (m/webp-lossless-decode-opts fx-12m (m/webp-16mp-limits)) ((res/Err e) (error e)) "
-         "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
-         "(str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 48771068))))))) "
-         "(cat r3 \"|\" r12))"))
+  (def webp-w7-soak-expr () -> str (images/webp-w7-soak-expr))
 
   ;; Hex of a 446-byte raw DEFLATE dynamic block containing 15-bit secondary literals and a 43-bit primary-len +
   ;; secondary-distance match (decodes to 33,034 bytes) for cross-target Wasm32 W4-D parity.
-  (def w4-sec43-hex () -> str
-    (cat "edfd0190244992244902b1a87924f4ec01000000000000000000000000000000000000000000000000c03f0000000000"
-         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000000000000000000"
-         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000020000000000000"
-         "000000000000001420b1a87964f5ec01000000000000fcfffffefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
-         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
-         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
-         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
-         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
-         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefffffdffffffffff"
-         "ffffffffffffffffffffffffff07")))
+  (def w4-sec43-hex () -> str (deflate/w4-sec43-hex))
+)

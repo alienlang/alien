@@ -1,103 +1,43 @@
 ;;; tests/media/w5_admission/common.aln -- Shared assertions and PNG/JPEG fixture builders for the admission tests.
 
 (module w5_admission.common
-  (import result :as res)
-  (import png_zlib :as pz)
   (export chk err-eq? mk-chunk png-sig mk-ihdr rep-str unhex ind-cap-align mk-exif6-jpeg mk-cmyk-jpeg
             mk-frag-png)
+  (import result :as res)
+  (import w5_admission.common_util :as util)
+  (import w5_admission.common_png :as png)
+  (import w5_admission.common_jpeg :as jpeg)
 
   ;; Helper asserting a boolean condition, appending error label on failure.
-  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
-    (if ok errs (cons msg errs)))
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str) (util/chk ok msg errs))
 
   ;; Helper asserting Result is Err with exact message.
-  (def err-eq? ((r (res/Result a str)) (want str)) -> bool
-    (and (res/err-p r) (equal (res/err-err r) want)))
-
-  ;; Freezes 1 or 2 u8-vec buffers into (vec u8-vec).
-  (def- u8v1 ((a u8-vec)) -> (vec u8-vec) (vec a))
-
-  (def- u8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))
-
-  ;; Encodes big-endian u32 into 4-byte string.
-  (def- u32be-str ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
-
-  ;; Encodes big-endian u16 into 2-byte string.
-  (def- u16be-str ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  (def err-eq? ((r (res/Result a str)) (want str)) -> bool (util/err-eq? r want))
 
   ;; Builds a valid PNG chunk (type 4 bytes + data + real IEEE CRC-32).
-  (def mk-chunk ((ctype str) (payload str)) -> str
-    (let* ((body (cat ctype payload))
-           (crc (pz/crc32-range 0 body 0 (len body))))
-      (cat (u32be-str (len payload)) body (u32be-str crc))))
+  (def mk-chunk ((ctype str) (payload str)) -> str (png/mk-chunk ctype payload))
 
   ;; Standard 8-byte PNG signature.
-  (def png-sig () -> str
-    (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))
+  (def png-sig () -> str (png/png-sig))
 
   ;; Builds a 13-byte IHDR payload.
-  (def mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (im i64)) -> str
-    (cat (u32be-str w) (u32be-str h) (bytes-byte bd) (bytes-byte ct)
-         (bytes-byte 0) (bytes-byte 0) (bytes-byte im)))
+  (def mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (im i64)) -> str (png/mk-ihdr w h bd ct im))
 
   ;; Repeats string s k times.
-  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
-    (if (fx<= k 0)
-      (strbuf-to-str sb)
-      (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
-
-  ;; Decodes lowercase hex string into raw bytes.
-  (def- hex-val ((b i64)) -> i64
-    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
-
-  ;; Unhex loop.
-  (def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
-        (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str (util/rep-str s k sb))
 
   ;; Unhexes a hex string.
-  (def unhex ((s str)) -> str
-    (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+  (def unhex ((s str)) -> str (util/unhex s))
 
   ;; Independent cap-align helper for formula verification (Addendum Section 5.1).
-  (def ind-cap-align ((n i64)) -> i64
-    (if (fx<= n 0) 0 (fx+ (fxand (fx+ n 63) -64) 64)))
+  (def ind-cap-align ((n i64)) -> i64 (util/ind-cap-align n))
 
   ;; Builds a valid 1-component baseline JPEG with EXIF APP1 orientation=6 and arbitrary (w, h).
   ;; All 8x8 blocks have DC=0 (1-bit code 0) and AC=EOB (1-bit code 0), so each MCU is 2 zero bits!
-  (def mk-exif6-jpeg ((w i64) (h i64)) -> str
-    (let* ((app1 (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000"))
-           (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
-           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
-           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc0000b08") (u16be-str h) (u16be-str w) (unhex "01011100")))
-           (sos (unhex "ffda0008010100003f00"))
-           (bx (fxshr (fx+ w 7) 3))
-           (by (fxshr (fx+ h 7) 3))
-           (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
-           (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
-      (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+  (def mk-exif6-jpeg ((w i64) (h i64)) -> str (jpeg/mk-exif6-jpeg w h))
 
   ;; Builds a valid 4-component CMYK baseline JPEG of dimensions (w, h) with zero blocks (2 bits/block = 1 byte/MCU).
-  (def mk-cmyk-jpeg ((w i64) (h i64)) -> str
-    (let* ((app14 (unhex "ffee000e41646f626500640000000000"))
-           (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
-           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
-           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
-           (sof (cat (unhex "ffc0001408") (u16be-str h) (u16be-str w) (unhex "04011100021100031100041100")))
-           (sos (unhex "ffda000e040100020003000400003f00"))
-           (bx (fxshr (fx+ w 7) 3))
-           (by (fxshr (fx+ h 7) 3))
-           (nbytes (fx* bx by))
-           (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
-      (cat (unhex "ffd8") app14 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+  (def mk-cmyk-jpeg ((w i64) (h i64)) -> str (jpeg/mk-cmyk-jpeg w h))
 
   ;; Builds a valid 1,024-empty-dynamic-block zlib stream decoding to 2 bytes (0x00, 0x00) for 1x1 gray8 PNG.
   ;; Each non-final empty dynamic block is 88 bits (11 bytes, byte-aligned with a 1-bit EOB? Actually 80 bits = 10 bytes
@@ -107,15 +47,5 @@
   ;; 1024 minimal 11-byte empty dynamic blocks: BFINAL=0 BTYPE=10 HLIT=0 HDIST=0 HCLEN=14 (17 bits),
   ;; 18x3-bit CL lengths (54 bits: sym18=1, sym1=2, sym0=2 -> 256 zeros via 2x sym18(138+118) + sym1(1) + dist0(1) + EOB=0 -> 88 bits!).
   ;; Exact pre-verified 11-byte empty dynamic block: 04 c0 00 00 00 00 00 02 80 00 00 (wait: use real verified bits below!).
-  (def mk-frag-png ((w i64) (h i64) (zdata str) (chunk-sz i64) (im i64)) -> str
-    (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr w h 8 0 im))
-         (split-idats zdata 0 (len zdata) chunk-sz (strbuf-new (fx+ (len zdata) 256)))
-         (mk-chunk "IEND" "")))
-
-  ;; Splits zlib stream into chunk-sz IDAT chunks.
-  (def- split-idats ((s str) (pos i64) (n i64) (csz i64) (sb !strbuf)) -> str
-    (if (fx>= pos n)
-      (strbuf-to-str sb)
-      (let* ((end (let ((e0 (fx+ pos csz))) (if (fx> e0 n) n e0)))
-             (ch (mk-chunk "IDAT" (sub s pos end))))
-        (split-idats s end n csz (strbuf-push-str! sb ch))))))
+  (def mk-frag-png ((w i64) (h i64) (zdata str) (chunk-sz i64) (im i64)) -> str (png/mk-frag-png w h zdata chunk-sz im))
+)

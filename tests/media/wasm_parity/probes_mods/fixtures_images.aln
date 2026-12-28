@@ -1,0 +1,42 @@
+;;; tests/media/wasm_parity/probes_mods/fixtures_images.aln -- PNG and WebP fixtures, roundtrip and soak expressions.
+
+(module wasm_parity.probes_mods.fixtures_images
+  (export png-1x1-hex vp8-3x3-hex vp8l-synth-expr img-rt-probe-expr webp-w7-soak-expr)
+
+  ;; Minimal 1x1 RGBA8 PNG fixture hex shared across W11 decode probes.
+  (def png-1x1-hex () -> str
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+
+  ;; Minimal 3x3 VP8 lossy WebP fixture hex shared across W8 and W14 VP8 decode probes.
+  (def vp8-3x3-hex () -> str
+    "52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000")
+
+  ;; Synthesizes a compact VP8L predictor+subtract-green RIFF container expression for packed dimension word wh-expr.
+  (def vp8l-synth-expr ((wh-expr str)) -> str
+    (cat "(cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
+         "(bytes-byte 47) (bytes-u32 " wh-expr ") "
+         "(bytes-u32 1145309881) (bytes-byte 20) (sub (bytes-u32 70033) 0 3) (bytes-byte 0))"))
+
+  ;; Builds a 2x2 RGBA8 invalid-input + encode/decode roundtrip probe expression for PNG or WebP lossless.
+  (def img-rt-probe-expr ((fill str) (p0 str) (ix str) (px str) (enc-fn str) (dec-fn str)) -> str
+    (cat "(let* ((buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 " fill ") 0 " p0 ") " ix " " px ") 15 255)) "
+         "(e0 (match (" dec-fn " \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+         "(rt (match (img/image-make 2 2 4 8 buf) ((res/Err e) e) "
+         "((res/Ok im) (match (" enc-fn " im) ((res/Err e) e) "
+         "((res/Ok enc) (match (" dec-fn " enc) ((res/Err e) e) "
+         "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
+         "(bytes-from-tvec (img/image-bytes dec) 0 16)))))))))) "
+         "(cat e0 \"|\" rt))"))
+
+  ;; Builds a compact 2048x1536 (3x repeated) + 4032x3024 (1x) VP8L predictor+subtract-green soak expression for Wasm32.
+  (def webp-w7-soak-expr () -> str
+    (cat "(let* ((fx-3m " (vp8l-synth-expr "(fxor 2047 (fxor (fxshl 1535 14) (fxshl 1 28)))") ") "
+         "(fx-12m " (vp8l-synth-expr "317968319") ") "
+         "(dec3 (lambda ((acc str)) (match (m/webp-lossless-decode fx-3m) ((res/Err e) (error e)) "
+         "((res/Ok im) (psha (cat acc (str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 12582908)))))))) "
+         "(r3 (dec3 (dec3 (dec3 \"w7soak\")))) "
+         "(r12 (match (m/webp-lossless-decode-opts fx-12m (m/webp-16mp-limits)) ((res/Err e) (error e)) "
+         "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+         "(str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 48771068))))))) "
+         "(cat r3 \"|\" r12))"))
+)

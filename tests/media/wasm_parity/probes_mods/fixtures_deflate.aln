@@ -1,0 +1,19 @@
+;;; tests/media/wasm_parity/probes_mods/fixtures_deflate.aln -- Secondary-literal and distance DEFLATE parity fixture.
+
+(module wasm_parity.probes_mods.fixtures_deflate
+  (export w4-sec43-hex)
+
+  ;; Hex of a 446-byte raw DEFLATE dynamic block containing 15-bit secondary literals and a 43-bit primary-len +
+  ;; secondary-distance match (decodes to 33,034 bytes) for cross-target Wasm32 W4-D parity.
+  (def w4-sec43-hex () -> str
+    (cat "edfd0190244992244902b1a87924f4ec01000000000000000000000000000000000000000000000000c03f0000000000"
+         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000000000000000000"
+         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000020000000000000"
+         "000000000000001420b1a87964f5ec01000000000000fcfffffefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefffffdffffffffff"
+         "ffffffffffffffffffffffffff07"))
+)

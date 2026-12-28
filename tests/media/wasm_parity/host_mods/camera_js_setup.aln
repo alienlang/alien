@@ -1,0 +1,51 @@
+;;; tests/media/wasm_parity/host_mods/camera_js_setup.aln -- Camera Wasm setup, lazy initialization and preset determinism.
+
+(module wasm_parity.host_mods.camera_js_setup
+  (export h4-demo-setup-js)
+
+  ;; Emits the setup segment in the original JavaScript order.
+  (def h4-demo-setup-js () -> str
+    (cat
+      "const fs = require('fs');\n"
+      "const crypto = require('crypto');\n"
+      "const [wasmPath, g5WantHex, soakFramesArg] = process.argv.slice(2);\n"
+      "const soakFrames = Number(soakFramesArg || '20');\n"
+      "const bytes = fs.readFileSync(wasmPath);\n"
+      "if (bytes.length > 524288) { console.error('stripped wasm > 512 KiB:', bytes.length); process.exit(1); }\n"
+      "(async () => {\n"
+      "  const mod = await WebAssembly.compile(bytes);\n"
+      "  const imps = WebAssembly.Module.imports(mod);\n"
+      "  if (imps.length !== 0) { console.error('expected 0 host imports, got:', imps.length); process.exit(1); }\n"
+      "  const inst = await WebAssembly.instantiate(mod, {});\n"
+      "  const ex = inst.exports;\n"
+      "  const mem = ex.memory;\n"
+      "  const alloc = (n) => ex.alien_wasm_alloc(n);\n"
+      "  const free = (p, n) => ex.alien_wasm_free(p, n);\n"
+      "  const readErr = (buf, cap) => {\n"
+      "    const n = Number(ex.media_wasm_last_error(buf, BigInt(cap)));\n"
+      "    if (n < 0) return { n, s: '' };\n"
+      "    return { n, s: Buffer.from(mem.buffer, buf, n).toString('utf8') };\n"
+      "  };\n"
+      "  const yPtr = alloc(16), uvPtr = alloc(8), dstPtr = alloc(64), errPtr = alloc(256);\n"
+      "  new Uint8Array(mem.buffer, yPtr, 16).fill(140);\n"
+      "  new Uint8Array(mem.buffer, uvPtr, 8).fill(128);\n"
+      "  // 1) process-before-init succeeds lazily, then init-before-process matches bit-for-bit\n"
+      "  const rPre = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 5n, 7n, dstPtr, 64n, 4n, 4n));\n"
+      "  if (rPre !== 64) { console.error('process-before-init failed:', rPre); process.exit(1); }\n"
+      "  const preBytes = Buffer.from(new Uint8Array(mem.buffer, dstPtr, 64));\n"
+      "  if (Number(ex.media_wasm_init()) !== 0) { console.error('init failed'); process.exit(1); }\n"
+      "  const rPost = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 5n, 7n, dstPtr, 64n, 4n, 4n));\n"
+      "  if (rPost !== 64 || !preBytes.equals(Buffer.from(new Uint8Array(mem.buffer, dstPtr, 64)))) {\n"
+      "    console.error('init-before-process mismatch'); process.exit(1);\n"
+      "  }\n"
+      "  // 2) presets 0..5 + frame-seed determinism + arbitrary dst-w/dst-h\n"
+      "  for (let p = 0; p <= 5; p++) {\n"
+      "    const r1 = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, BigInt(p), 42n, dstPtr, 64n, 3n, 2n));\n"
+      "    if (r1 !== 24) { console.error('preset failed:', p, r1); process.exit(1); }\n"
+      "    const b1 = Buffer.from(new Uint8Array(mem.buffer, dstPtr, 24));\n"
+      "    const r2 = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, BigInt(p), 42n, dstPtr, 64n, 3n, 2n));\n"
+      "    if (r2 !== 24 || !b1.equals(Buffer.from(new Uint8Array(mem.buffer, dstPtr, 24)))) {\n"
+      "      console.error('preset nondeterminism:', p); process.exit(1);\n"
+      "    }\n"
+      "  }\n"))
+)
