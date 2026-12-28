@@ -1,0 +1,258 @@
+;;; Parity fixture for web.live (lib/web/live.aln).
+;;; Covers ALL 31 exports of web.live, both sides of every limit, and single-rule refusals.
+;;; Expected values come independently from web.live spec and Python verification.
+
+(import result :as res)
+(import web.html :as html)
+(import web.live :as wl)
+(import row_check :as rc)
+
+;; Repeat string s n times.
+(def- rep ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep s (fx- n 1) (strbuf-push-str! sb s))))
+
+(def- rep-s ((s str) (n i64)) -> str (rep s n (strbuf-new (fx+ 1 (fx* n (len s))))))
+
+;; Build n valid (key, val) event parameters.
+(def- mk-params ((n i64) (klen i64) (vlen i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc
+    (mk-params (fx- n 1) klen vlen (cons (cons (rep-s "k" klen) (rep-s "v" vlen)) acc))))
+
+;; Base valid attach grant.
+(def- base-grant () -> wl/AttachGrant
+  (wl/make-attachgrant "g-1" "alice" "sess-abc" "view-home" "https://app.example" 1000))
+
+;; Format Result str str explicitly (never prints "ok").
+(def- fmt-res-str ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok s) (cat "Ok:" s))
+    ((res/Err e) (cat "Err:" e))))
+
+;; Format Result LivePatch str explicitly.
+(def- fmt-res-patch ((r (res/Result wl/LivePatch str))) -> str
+  (match r
+    ((res/Ok p) (cat "Ok:" (str (wl/livepatch-expected-rev p)) "->" (str (wl/livepatch-next-rev p))
+                     "#" (str (len (wl/livepatch-ops p)))))
+    ((res/Err e) (cat "Err:" e))))
+
+;; Format AttachGrant fields explicitly.
+(def- fmt-grant ((g wl/AttachGrant)) -> str
+  (cat (wl/attachgrant-id g) "|" (wl/attachgrant-principal g) "|" (wl/attachgrant-session-id g)
+       "|" (wl/attachgrant-view-id g) "|" (wl/attachgrant-origin g) "|" (str (wl/attachgrant-exp-unix g))))
+
+;; Format LiveEvent parameter list explicitly.
+(def- fmt-params ((ps (list (pair str str))) (acc (list str))) -> str
+  (if (null ps)
+    (string-join (reverse acc) ",")
+    (fmt-params (cdr ps) (cons (cat (car (car ps)) "=" (cdr (car ps))) acc))))
+
+;; Format LiveEvent fields explicitly.
+(def- fmt-event ((ev wl/LiveEvent)) -> str
+  (cat (str (wl/liveevent-seq ev)) "|" (wl/liveevent-name ev) "|" (fmt-params (wl/liveevent-params ev) nil)))
+
+;; Independent expected rows.
+(def- expected-rows () -> (list (pair str str))
+  (list
+    ;; Struct round-trips
+    (cons "grant-fields" "g-1|alice|sess-abc|view-home|https://app.example|1000")
+    (cons "event-fields" "5|click|a=1,b=2")
+    ;; live-grant-valid-p limits & single-rule refusals
+    (cons "grant-exp-last-ok" "true")
+    (cons "grant-exp-first-refused" "false")
+    (cons "grant-now-min-ok" "true")
+    (cons "grant-now-zero-refused" "false")
+    (cons "grant-empty-id-refused" "false")
+    (cons "grant-empty-principal-refused" "false")
+    (cons "grant-empty-session-refused" "false")
+    (cons "grant-empty-view-refused" "false")
+    (cons "grant-empty-origin-refused" "false")
+    (cons "grant-null-origin-refused" "false")
+    (cons "grant-bad-principal-refused" "false")
+    (cons "grant-bad-session-same-len-refused" "false")
+    (cons "grant-bad-session-diff-len-refused" "false")
+    (cons "grant-bad-view-refused" "false")
+    (cons "grant-bad-origin-refused" "false")
+    ;; live-event-allowed-p
+    (cons "ev-allow-empty" "false")
+    (cons "ev-allow-first" "true")
+    (cons "ev-allow-later" "true")
+    (cons "ev-allow-miss" "false")
+    ;; live-event-valid-p limits & single-rule refusals
+    (cons "ev-seq-next-ok" "true")
+    (cons "ev-seq-eq-refused" "false")
+    (cons "ev-name-disallowed-refused" "false")
+    (cons "ev-cnt-32-ok" "true")
+    (cons "ev-cnt-33-refused" "false")
+    (cons "ev-klen-1-ok" "true")
+    (cons "ev-klen-0-refused" "false")
+    (cons "ev-klen-64-ok" "true")
+    (cons "ev-klen-65-refused" "false")
+    (cons "ev-vlen-0-ok" "true")
+    (cons "ev-vlen-1024-ok" "true")
+    (cons "ev-vlen-1025-refused" "false")
+    (cons "ev-tot-16384-ok" "true")
+    (cons "ev-tot-16385-refused" "false")
+    ;; live-patch-op-safe-p target-id bounds & char classes
+    (cons "tid-len-1-ok" "true")
+    (cons "tid-len-64-ok" "true")
+    (cons "tid-len-0-refused" "false")
+    (cons "tid-len-65-refused" "false")
+    (cons "tid-all-classes-ok" "true")
+    (cons "tid-chr-44-refused" "false")
+    (cons "tid-chr-46-refused" "false")
+    (cons "tid-chr-94-refused" "false")
+    (cons "tid-chr-96-refused" "false")
+    (cons "tid-chr-123-refused" "false")
+    (cons "tid-chr-64-refused" "false")
+    (cons "tid-chr-91-refused" "false")
+    (cons "tid-chr-47-refused" "false")
+    (cons "tid-chr-58-refused" "false")
+    ;; live-patch-op-safe-p per variant
+    (cons "op-attr-class-ok" "true")
+    (cons "op-attr-onclick-refused" "false")
+    (cons "op-attr-id-prefixed-ok" "true")
+    (cons "op-attr-id-unprefixed-refused" "false")
+    (cons "op-attr-href-ok" "true")
+    (cons "op-attr-href-js-refused" "false")
+    (cons "op-attr-bad-tag-refused" "false")
+    (cons "op-attr-bad-tid-refused" "false")
+    (cons "op-html-ok" "true")
+    (cons "op-html-bad-tid-refused" "false")
+    (cons "op-rm-ok" "true")
+    (cons "op-rm-bad-tid-refused" "false")
+    (cons "op-reload-ok" "true")
+    ;; live-patch-validate
+    (cons "patch-empty-ops-ok" "Ok:0->1#0")
+    (cons "patch-rev-step-ok" "Ok:2->3#2")
+    (cons "patch-rev-eq-refused" "Err:live: patch next_rev must exceed expected_rev")
+    (cons "patch-rev-lt-refused" "Err:live: patch next_rev must exceed expected_rev")
+    (cons "patch-second-op-unsafe-refused" "Err:live: patch contains unsafe DOM operation")
+    ;; live-patch-encode-json
+    (cons "json-all-ops"
+      "Ok:{\"exp\":2,\"rev\":3,\"ops\":[{\"op\":\"text\",\"id\":\"u-title\",\"v\":\"plain\"},{\"op\":\"text\",\"id\":\"u-esc\",\"v\":\"a\\\"b\\\\c\\nd\"},{\"op\":\"attr\",\"id\":\"u-btn\",\"tag\":\"a\",\"k\":\"href\",\"v\":\"/ok\"},{\"op\":\"html\",\"id\":\"u-box\",\"h\":\"<span>hi &amp; &quot;x&quot;</span>\"},{\"op\":\"rm\",\"id\":\"u-old\"},{\"op\":\"reload\",\"r\":\"stale\\nnow\"}]}")
+    (cons "json-bad-rev-err" "Err:live: patch next_rev must exceed expected_rev")
+    (cons "json-unsafe-op-err" "Err:live: patch contains unsafe DOM operation")
+    ;; live-client-bootstrap-js (exact bytes + independent Python len=1456 fnv1a64=ba7acb5c6f488a3a)
+    (cons "bootstrap-js-len" "1456")
+    (cons "bootstrap-js-exact"
+      "(function(){'use strict';var el=document.getElementById('aw-live-cfg'),root=document.getElementById('aw-live-root');if(!el||!root)return;var cfg=JSON.parse(el.textContent),rev=cfg.rev||0,seq=0,bad=/^(SCRIPT|STYLE|IFRAME|OBJECT|EMBED|SVG|MATH|BASE|META|LINK)$/i,bools=/^(disabled|checked|selected|readonly|required|hidden|open|multiple|autofocus)$/i,urls=/^(href|src|action|formaction|cite|poster|srcset)$/i,ws=new WebSocket(cfg.ws);ws.onopen=function(){ws.send(JSON.stringify({type:'attach',grant:cfg.grant}));};ws.onmessage=function(e){var p=JSON.parse(e.data);if(p.exp!==rev){location.reload();return;}rev=p.rev;(p.ops||[]).forEach(function(o){var t=o.id?document.getElementById(o.id):null;if(t&&(!root.contains(t)||bad.test(t.tagName)))t=null;if(o.op==='reload'){location.reload();}else if(o.op==='text'&&t){t.textContent=o.v;}else if(o.op==='attr'&&t&&(!o.tag||t.tagName.toLowerCase()===o.tag)&&!/^(on|style|srcdoc)/i.test(o.k)&&!urls.test(o.k)){if(/^(id|name)$/i.test(o.k)&&!/^u-/.test(o.v))return;if(bools.test(o.k)){if(o.v===''||o.v==='false')t.removeAttribute(o.k);else t.setAttribute(o.k,'');}else{t.setAttribute(o.k,o.v);}}else if(o.op==='rm'&&t&&t!==root){t.remove();}else if(o.op==='html'&&t){t.innerHTML=o.h;}});};root.addEventListener('click',function(e){var b=e.target.closest('[data-aln-click]');if(b&&ws.readyState===1){ws.send(JSON.stringify({seq:++seq,ev:b.getAttribute('data-aln-click'),p:{id:b.getAttribute('data-id')||''}}));}});})();")))
+
+(def- actual-rows () -> (list (pair str str))
+  (let* ((g (base-grant))
+         (allowed (list "click" "submit"))
+         (ev2 (wl/make-liveevent 5 "click" (list (cons "a" "1") (cons "b" "2"))))
+         (tot16 (mk-params 16 1 1023 nil))
+         (tot16-over (cons (cons "z" "") tot16))
+         (tid64 (rep-s "A" 64))
+         (tid65 (rep-s "A" 65))
+         (ops-all (list
+                    (wl/PatchSetText "u-title" "plain")
+                    (wl/PatchSetText "u-esc" "a\"b\\c\nd")
+                    (wl/PatchSetAttr "u-btn" 'a "href" "/ok")
+                    (wl/PatchReplaceHtml "u-box" (html/h-el 'span nil (list (html/h-text "hi & \"x\""))))
+                    (wl/PatchRemoveNode "u-old")
+                    (wl/PatchLiveReload "stale\nnow")))
+         (js (wl/live-client-bootstrap-js)))
+    (list
+      (cons "grant-fields" (fmt-grant g))
+      (cons "event-fields" (fmt-event ev2))
+      ;; Grant checks (each refusal breaks exactly one rule)
+      (cons "grant-exp-last-ok" (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-home" "https://app.example" 1000)))
+      (cons "grant-exp-first-refused" (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-home" "https://app.example" 1001)))
+      (cons "grant-now-min-ok" (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-home" "https://app.example" 1)))
+      (cons "grant-now-zero-refused" (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-home" "https://app.example" 0)))
+      (cons "grant-empty-id-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "" "alice" "sess-abc" "view-home" "https://app.example" 1000)
+                  "alice" "sess-abc" "view-home" "https://app.example" 500)))
+      (cons "grant-empty-principal-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "g-1" "" "sess-abc" "view-home" "https://app.example" 1000)
+                  "" "sess-abc" "view-home" "https://app.example" 500)))
+      (cons "grant-empty-session-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "g-1" "alice" "" "view-home" "https://app.example" 1000)
+                  "alice" "" "view-home" "https://app.example" 500)))
+      (cons "grant-empty-view-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "g-1" "alice" "sess-abc" "" "https://app.example" 1000)
+                  "alice" "sess-abc" "" "https://app.example" 500)))
+      (cons "grant-empty-origin-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "g-1" "alice" "sess-abc" "view-home" "" 1000)
+                  "alice" "sess-abc" "view-home" "" 500)))
+      (cons "grant-null-origin-refused"
+        (rc/b2s (wl/live-grant-valid-p (wl/make-attachgrant "g-1" "alice" "sess-abc" "view-home" "null" 1000)
+                  "alice" "sess-abc" "view-home" "null" 500)))
+      (cons "grant-bad-principal-refused"
+        (rc/b2s (wl/live-grant-valid-p g "bob" "sess-abc" "view-home" "https://app.example" 500)))
+      (cons "grant-bad-session-same-len-refused"
+        (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abd" "view-home" "https://app.example" 500)))
+      (cons "grant-bad-session-diff-len-refused"
+        (rc/b2s (wl/live-grant-valid-p g "alice" "sess-ab" "view-home" "https://app.example" 500)))
+      (cons "grant-bad-view-refused"
+        (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-other" "https://app.example" 500)))
+      (cons "grant-bad-origin-refused"
+        (rc/b2s (wl/live-grant-valid-p g "alice" "sess-abc" "view-home" "https://evil.example" 500)))
+      ;; Event allowlist
+      (cons "ev-allow-empty" (rc/b2s (wl/live-event-allowed-p "click" nil)))
+      (cons "ev-allow-first" (rc/b2s (wl/live-event-allowed-p "click" allowed)))
+      (cons "ev-allow-later" (rc/b2s (wl/live-event-allowed-p "submit" allowed)))
+      (cons "ev-allow-miss" (rc/b2s (wl/live-event-allowed-p "delete" allowed)))
+      ;; Event validation limits
+      (cons "ev-seq-next-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" nil) allowed 5)))
+      (cons "ev-seq-eq-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 5 "click" nil) allowed 5)))
+      (cons "ev-name-disallowed-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "delete" nil) allowed 5)))
+      (cons "ev-cnt-32-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (mk-params 32 1 1 nil)) allowed 5)))
+      (cons "ev-cnt-33-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (mk-params 33 1 1 nil)) allowed 5)))
+      (cons "ev-klen-1-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons "a" "x"))) allowed 5)))
+      (cons "ev-klen-0-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons "" "x"))) allowed 5)))
+      (cons "ev-klen-64-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons (rep-s "k" 64) "x"))) allowed 5)))
+      (cons "ev-klen-65-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons (rep-s "k" 65) "x"))) allowed 5)))
+      (cons "ev-vlen-0-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons "k" ""))) allowed 5)))
+      (cons "ev-vlen-1024-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons "k" (rep-s "v" 1024)))) allowed 5)))
+      (cons "ev-vlen-1025-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" (list (cons "k" (rep-s "v" 1025)))) allowed 5)))
+      (cons "ev-tot-16384-ok" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" tot16) allowed 5)))
+      (cons "ev-tot-16385-refused" (rc/b2s (wl/live-event-valid-p (wl/make-liveevent 6 "click" tot16-over) allowed 5)))
+      ;; Target ID limits & ASCII byte boundary checks
+      (cons "tid-len-1-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText "a" "x"))))
+      (cons "tid-len-64-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText tid64 "x"))))
+      (cons "tid-len-0-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText "" "x"))))
+      (cons "tid-len-65-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText tid65 "x"))))
+      (cons "tid-all-classes-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText "azAZ09-_" "x"))))
+      (cons "tid-chr-44-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 44) "x"))))
+      (cons "tid-chr-46-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 46) "x"))))
+      (cons "tid-chr-94-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 94) "x"))))
+      (cons "tid-chr-96-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 96) "x"))))
+      (cons "tid-chr-123-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 123) "x"))))
+      (cons "tid-chr-64-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 64) "x"))))
+      (cons "tid-chr-91-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 91) "x"))))
+      (cons "tid-chr-47-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 47) "x"))))
+      (cons "tid-chr-58-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetText (bytes-byte 58) "x"))))
+      ;; Patch op variants
+      (cons "op-attr-class-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'div "class" "btn"))))
+      (cons "op-attr-onclick-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'div "onclick" "x()"))))
+      (cons "op-attr-id-prefixed-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'div "id" "u-ok"))))
+      (cons "op-attr-id-unprefixed-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'div "id" "bad"))))
+      (cons "op-attr-href-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'a "href" "/ok"))))
+      (cons "op-attr-href-js-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'a "href" "javascript:alert(1)"))))
+      (cons "op-attr-bad-tag-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "u-1" 'script "class" "x"))))
+      (cons "op-attr-bad-tid-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchSetAttr "bad id" 'div "class" "x"))))
+      (cons "op-html-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchReplaceHtml "u-1" (html/h-text "ok")))))
+      (cons "op-html-bad-tid-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchReplaceHtml "" (html/h-text "ok")))))
+      (cons "op-rm-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchRemoveNode "u-1"))))
+      (cons "op-rm-bad-tid-refused" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchRemoveNode "bad!"))))
+      (cons "op-reload-ok" (rc/b2s (wl/live-patch-op-safe-p (wl/PatchLiveReload "reason"))))
+      ;; Patch validation
+      (cons "patch-empty-ops-ok" (fmt-res-patch (wl/live-patch-validate (wl/make-livepatch 0 1 nil))))
+      (cons "patch-rev-step-ok"
+        (fmt-res-patch (wl/live-patch-validate (wl/make-livepatch 2 3 (list (wl/PatchSetText "u-a" "1") (wl/PatchRemoveNode "u-b"))))))
+      (cons "patch-rev-eq-refused" (fmt-res-patch (wl/live-patch-validate (wl/make-livepatch 2 2 nil))))
+      (cons "patch-rev-lt-refused" (fmt-res-patch (wl/live-patch-validate (wl/make-livepatch 3 2 nil))))
+      (cons "patch-second-op-unsafe-refused"
+        (fmt-res-patch (wl/live-patch-validate (wl/make-livepatch 2 3 (list (wl/PatchSetText "u-a" "1") (wl/PatchRemoveNode ""))))))
+      ;; JSON encoding
+      (cons "json-all-ops" (fmt-res-str (wl/live-patch-encode-json (wl/make-livepatch 2 3 ops-all))))
+      (cons "json-bad-rev-err" (fmt-res-str (wl/live-patch-encode-json (wl/make-livepatch 2 2 ops-all))))
+      (cons "json-unsafe-op-err" (fmt-res-str (wl/live-patch-encode-json (wl/make-livepatch 2 3 (list (wl/PatchRemoveNode ""))))))
+      ;; Bootstrap JS
+      (cons "bootstrap-js-len" (str (len js)))
+      (cons "bootstrap-js-exact" js))))
+
+(def xa-cli-main () -> i64 !io
+  (rc/verify-rows "web_live_fx" (expected-rows) (actual-rows)))

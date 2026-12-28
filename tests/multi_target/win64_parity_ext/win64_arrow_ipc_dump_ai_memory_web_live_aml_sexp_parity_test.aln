@@ -1,0 +1,147 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; win64_arrow_ipc_dump_ai_memory_web_live_aml_sexp_parity_test.aln -- byte-for-byte Linux vs Win64 parity
+;;; for data.arrow_ipc_dump, db.ai_memory, web.live and browser.aml_sexp (lib/browser/aml_mods/aml_sexp.aln).
+;;; Each fixture runs the module directly with independent expected values derived outside the library.
+;;;
+;;; Independent expected values:
+;;;   - data.arrow_ipc_dump: Apache Arrow IPC dump spec & Python struct/hex calculations.
+;;;   - db.ai_memory: Python IEEE-754 f32 dot, cosine, Okapi BM25 (k1=1.2, b=0.75), exp recency, and graph hops.
+;;;     Library-chosen error tags/messages ("Constraint:...", "Range:...", "Conflict:...") are pinned verbatim.
+;;;   - web.live: web.live spec, Python JSON validation, and independent length/byte check on bootstrap JS.
+;;;     Library-chosen error strings are pinned verbatim.
+;;;   - browser.aml_sexp: S-expression grammar, 58-bit integer bounds, and Python UTF-8 \u{...} encodings.
+;;;     Library-chosen ERR_SYNTAX / ERR_LIMIT / ERR_UTF8 messages are pinned verbatim.
+;;;
+;;; Coverage by export (83/83 total):
+;;;   - data.arrow_ipc_dump (5/5): hex, dump-schema, dump-batch, dump-table, dump-value.
+;;;   - db.ai_memory (34/34): MemItem, make-memitem, memitem-id, memitem-namespace, memitem-text, memitem-embedding,
+;;;     memitem-timestamp-ms, memitem-importance, memitem-entity-ids, memitem-metadata, MemQuery, make-memquery,
+;;;     MemHit, memhit-item, memhit-score, memhit-hops, MemSpace, MemView, memview-snap, mem-table-id, mem-new,
+;;;     mem-head, mem-as-of, mem-get, mem-put, mem-put-batch, mem-delete, mem-recall, mem-fork-episode,
+;;;     mem-diff-episode, MemCommit, MemCommitted, MemConflicted, mem-commit-episode.
+;;;   - web.live (31/31): LivePatchOp, PatchSetText, PatchSetAttr, PatchReplaceHtml, PatchRemoveNode,
+;;;     PatchLiveReload, LivePatch, make-livepatch, livepatch-expected-rev, livepatch-next-rev, livepatch-ops,
+;;;     AttachGrant, make-attachgrant, attachgrant-id, attachgrant-principal, attachgrant-session-id,
+;;;     attachgrant-view-id, attachgrant-origin, attachgrant-exp-unix, LiveEvent, make-liveevent, liveevent-seq,
+;;;     liveevent-name, liveevent-params, live-grant-valid-p, live-event-allowed-p, live-event-valid-p,
+;;;     live-patch-op-safe-p, live-patch-validate, live-patch-encode-json, live-client-bootstrap-js.
+;;;   - browser.aml_sexp (13/13): SxVal, SxAtom, SxStr, SxInt, SxList, sx-parse, sx-is-atom?, sx-atom-str,
+;;;     sx-is-str?, sx-str-val, sx-is-int?, sx-int-val, sx-list-vals.
+;;;
+;;; Not covered / unisolatable rules:
+;;;   - data.arrow_ipc_dump: `TDate`/`TTime`/`TTimestamp`/`TDuration`/`TInt 16` values are not passed to `dump-value`
+;;;     (their type names are covered by `dump-schema`; `emit-leaf!` routes them through its fallback `a/int-at` arm).
+;;;   - db.ai_memory: `u60-max + 1` wraps in signed 61-bit fixnum arithmetic to `-2^60` inside `i64`; no positive
+;;;     `i64` exceeds `DB-U60-MAX`. The wraparound value is still rejected as out-of-range. `mem-put` with
+;;;     `embedding` norm `> 1e37` is not separately exercised (f32 overflow ceiling). The `(f64= lam 0.0)` branch
+;;;     in `score-val` is a fast path mathematically equal to `exp(-0.0) = 1.0`. `pool with filter`
+;;;     (`dense-search` adaptive filtered HNSW path when `pool > 0` and namespace/metadata filter is set) and
+;;;     multi-item `batches` (`mem-put-batch` with length > 1 on a non-empty root taking `upsert-rows`) are not covered.
+;;;   - web.live: `web.html` internal attr/tag/url rules are exercised via `PatchSetAttr` representative accept/refuse
+;;;     pairs rather than exhaustively re-testing `web.html`. `sequence jumps` (`live-event-valid-p` with non-adjacent
+;;;     `seq > last-seq + 1` or `seq < last-seq`) and `JSON escaping` beyond `\"`, `\\`, and `\n` (e.g. `\r`, `\t`,
+;;;     and control bytes `< 0x20` delegated to `json/quote-str`) are not covered.
+;;;   - browser.aml_sexp: `browser.limits` clamps `max-doc-bytes` and `max-string-bytes` to min 1024, `max-depth` to
+;;;     min 1, and `max-nodes` to min 1 (16 tokens); fixtures request limits below those minimums so clamping is tested.
+;;;     `depth after closed list` (closing a nested list and opening a sibling nested list at the same depth) is not
+;;;     covered. In `parse-u-escape`, `(fx= cnt 0)` is unisolatable because `acc` starts at `0` and `(fx= acc 0)` also
+;;;     rejects `\u{}`. In `parse-digits`, `(fx> acc 28823037615171174)` guards against 61-bit fixnum wraparound on
+;;;     18+ digit decimals (`int-acc-overflow-atom` uses `2305843009213693960`, which wraps to `8` without it).
+;;;
+;;; Each fixture uses strict row checking (row_check.aln) which rejects duplicate labels (in got or want),
+;;; unknown labels, missing labels, and wrong values, and prints actual values (never "ok").
+;;; Run at the repo root with WINEPREFIX unset; --no-skip requires Wine and the Win64 linker.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One fixture program per module.
+(def- programs () -> (list str)
+  (list "arrow_ipc_dump_fx" "ai_memory_fx" "web_live_fx" "aml_sexp_fx"))
+
+;; Suite name and fixture directory.
+(def- suite-name () -> str
+  "win64_arrow_ipc_dump_ai_memory_web_live_aml_sexp_parity")
+
+;; Imported DLL names in lowercase, sorted, with duplicates preserved.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Exact DLL allowlist: kernel32.dll and ws2_32.dll only (no C runtime).
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (import-names (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+         (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Verify DLL allowlist on every linked Win64 executable before running Wine.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Build one bounded run job per executable.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Require exit 0, empty stderr, complete trailer, and tampering sensitivity on every build.
+(def- accept ((st (list i64)) (b h/Build) (r h/Run)) -> (list i64) !io
+  (let ((st1 (h/check-run st (cat (h/label b) " gives complete known answers") r)))
+    (tally3-check
+      (tally3-check st1 (cat (h/label b) " has empty stderr") (equal (at r 2) ""))
+      (cat (h/label b) " refuses all transcript tampering") (h/tampering-refused? (at r 1)))))
+
+;; Collect accepted Linux -O1 transcripts as reference outputs by program title.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (st1 (accept st b (car rs))))
+      (references st1 (cdr bs) (cdr rs) (if (fx= (nth 1 st1) (nth 1 st)) (put out (h/title b) (at (car rs) 1)) out)))))
+
+;; Compare every other build byte-for-byte against its Linux -O1 reference transcript.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)))
+      (compare (tally3-check (accept st b r) (cat (h/label b) " gives byte-identical complete output")
+                 (h/same? (get-or refs (h/title b) "") (at r 1)))
+        (cdr bs) (cdr rs) refs))))
+
+;; Link, verify DLL allowlist, and run Win64 executables (first alone to initialize private prefix).
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (not (equal (h/tools-no-linker tools) "")) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (let* ((js (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+               (rs (append (h/run-files env 1 (list (car js))) (h/run-files env (h/compilers) (cdr js)))))
+          (compare linked bs rs refs))))))
+
+;; Main suite body: compile all 16 builds, run Linux -O1 & -O2, then link & run Win64 -O1 & -O2.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (l1 (h/builds names "-O1" nil))
+         (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins))
+         (fix (cat "tests/multi_target/fixtures/" (suite-name)))
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map)))
+             (native (compare (car ref) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Require WINEPREFIX unset so win64_parity_harness manages a private prefix and cleans it up.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main (suite-name) (cdr (sys-argv)) 520 suite)
+    (progn (print-err (cat "[FAIL] " (suite-name) ": unset WINEPREFIX for private Wine cleanup")) 1)))

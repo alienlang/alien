@@ -1,0 +1,369 @@
+;;; Parity fixture for db.ai_memory (lib/db/ai_memory.aln).
+;;; Covers ALL exports of db.ai_memory, both sides of every limit, and single-rule refusals.
+;;; Scores are printed with exact IEEE-754 f64 hex bits derived independently in Python.
+
+(import result :as r)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.branch :as br)
+(import db.vector :as vx)
+(import db.ai_memory :as mem)
+(import row_check :as rc)
+
+;; Construct a 2D f32-vec.
+(def- f2 ((a f64) (b f64)) -> f32-vec
+  (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 a) 1 b))
+
+;; Construct an n-length f32-vec filled with v.
+(def- fn-vec ((n i64) (v f64)) -> f32-vec (f32-vec-make n v))
+
+;; Build list [0, 1, ..., n-1].
+(def- iota-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (iota-list (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Standard 16-byte DB UUIDs.
+(def- uuid16 () -> str "0123456789abcdef")
+(def- uuid16-other () -> str "fedcba9876543210")
+
+;; Format DbErr explicitly.
+(def- fmt-err ((e dt/DbErr)) -> str
+  (match e
+    ((dt/DbErrConstraint msg) (cat "Constraint:" msg))
+    ((dt/DbErrRange msg) (cat "Range:" msg))
+    ((dt/DbErrConflict msg) (cat "Conflict:" msg))
+    ((dt/DbErrNotFound msg) (cat "NotFound:" msg))
+    (_ "OtherErr")))
+
+;; Format (? MemItem) explicitly.
+(def- fmt-opt-item ((oi (? mem/MemItem))) -> str
+  (if (null oi)
+    "<nil>"
+    (cat (str (mem/memitem-id oi)) "|" (mem/memitem-namespace oi) "|" (mem/memitem-text oi)
+         "|" (rc/hex-u64 (at (mem/memitem-embedding oi) 0)) "," (rc/hex-u64 (at (mem/memitem-embedding oi) 1))
+         "|" (str (mem/memitem-timestamp-ms oi)) "|" (rc/hex-u64 (mem/memitem-importance oi))
+         "|" (string-join (map-list (lambda ((x i64)) -> str (str x)) (mem/memitem-entity-ids oi)) ",")
+         "|" (mem/memitem-metadata oi))))
+
+;; Helper: map over (list i64) to (list str).
+(def- map-list ((f (fn (i64) str)) (xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Format (list MemHit) as id:hops:score_hex,...
+(def- fmt-hits ((hs (list mem/MemHit))) -> str
+  (if (null hs)
+    "<empty>"
+    (string-join (fmt-hits-loop hs nil) ",")))
+
+(def- fmt-hits-loop ((hs (list mem/MemHit)) (acc (list str))) -> (list str)
+  (if (null hs)
+    (reverse acc)
+    (let ((h (car hs)))
+      (fmt-hits-loop (cdr hs)
+        (cons (cat (str (mem/memitem-id (mem/memhit-item h))) ":" (str (mem/memhit-hops h))
+                   ":" (rc/hex-u64 (mem/memhit-score h))) acc)))))
+
+;; Format Result (list MemHit) DbErr.
+(def- fmt-recall ((res (r/Result (list mem/MemHit) dt/DbErr))) -> str
+  (match res
+    ((r/Ok hs) (cat "Ok:" (fmt-hits hs)))
+    ((r/Err e) (cat "Err:" (fmt-err e)))))
+
+;; Format Result MemSpace DbErr as LSN or error.
+(def- fmt-space-res ((res (r/Result mem/MemSpace dt/DbErr))) -> str
+  (match res
+    ((r/Ok s) (cat "Ok:lsn=" (str (st/dbsnap-lsn (mem/memview-snap (mem/mem-head s))))))
+    ((r/Err e) (cat "Err:" (fmt-err e)))))
+
+;; Format RowChange list explicitly.
+(def- fmt-diff ((cs (list br/RowChange))) -> str
+  (if (null cs)
+    "<empty>"
+    (string-join (fmt-diff-loop cs nil) ",")))
+
+(def- fmt-diff-loop ((cs (list br/RowChange)) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((lbl (match (car cs)
+                 ((br/Inserted tid row) (cat "Ins:" (str tid) ":" (str (dt/dbrow-pk row))))
+                 ((br/Updated tid _old row) (cat "Upd:" (str tid) ":" (str (dt/dbrow-pk row))))
+                 ((br/Deleted tid row) (cat "Del:" (str tid) ":" (str (dt/dbrow-pk row)))))))
+      (fmt-diff-loop (cdr cs) (cons lbl acc)))))
+
+;; Format MemCommit result explicitly.
+(def- fmt-commit ((res (r/Result mem/MemCommit dt/DbErr))) -> str
+  (match res
+    ((r/Err e) (cat "Err:" (fmt-err e)))
+    ((r/Ok mc)
+     (match mc
+       ((mem/MemCommitted s) (cat "Committed:lsn=" (str (st/dbsnap-lsn (mem/memview-snap (mem/mem-head s))))))
+       ((mem/MemConflicted cs)
+        (cat "Conflicted:" (string-join (fmt-conflicts cs nil) ",")))))))
+
+(def- fmt-conflicts ((cs (list br/MergeConflict)) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs)))
+      (fmt-conflicts (cdr cs)
+        (cons (cat (str (br/mergeconflict-table c)) ":" (str (br/mergeconflict-key c))) acc)))))
+
+;; Unwrap Ok MemSpace or abort loudly.
+(def- must-space ((res (r/Result mem/MemSpace dt/DbErr)) (ctx str)) -> mem/MemSpace
+  (match res
+    ((r/Ok s) s)
+    ((r/Err e) (error (cat "ai_memory_fx setup failed at " ctx ": " (fmt-err e))))))
+
+;; Extract slot 1's first lane from the HNSW flat slab (stride rw) to observe dense-input rescaling at 1e-14.
+(def- hnsw-slot1-x ((d vx/HnswIndex)) -> f64
+  (match d
+    ((vx/HnswIndex _ _ _ _ _ _ _ _ _ _ _ _ fl _ _ _ _ _ _ _ _ rw _ _ _ _ _ _ _ _) (at fl rw))))
+
+;; Check that two MemViews share the underlying table root and all five index slabs.
+(def- shares-view-indexes? ((a mem/MemView) (b mem/MemView)) -> bool
+  (match a
+    ((mem/MemView sa _ ia na da la ga)
+     (match b
+       ((mem/MemView sb _ ib nb db lb gb)
+        (and (eq (st/dbsnap-tables sa) (st/dbsnap-tables sb))
+             (eq ia ib) (eq na nb) (eq da db) (eq la lb) (eq ga gb)))))))
+
+;; Build the 4-item canonical corpus used for recall, branch, and history checks.
+(def- corpus () -> (vec mem/MemItem)
+  (vec
+    (mem/make-memitem 10 "a" "alpha beta" (f2 1.0 0.0) 1000 0.5 (list 1 2) "m1")
+    (mem/make-memitem 20 "a" "alpha" (f2 0.0 1.0) 2000 0.25 (list 2 3) "m1")
+    (mem/make-memitem 30 "a" "gamma" (f2 1.0 0.0) 3000 0.75 (list 3 4) "m2")
+    (mem/make-memitem 40 "b" "alpha" (f2 1.0 0.0) 1500 0.5 (list 1) "m1")))
+
+;; Independent expected rows (derived in Python).
+(def- expected-rows () -> (list (pair str str))
+  (list
+    (cons "table-id" "1")
+    ;; mem-new limits & single-rule refusals
+    (cons "new-dim-1-ok" "Ok:lsn=0")
+    (cons "new-dim-4096-ok" "Ok:lsn=0")
+    (cons "new-dim-0-err" "Err:Constraint:expected a 16-byte database id and dimension in [1,4096]")
+    (cons "new-dim-4097-err" "Err:Constraint:expected a 16-byte database id and dimension in [1,4096]")
+    (cons "new-uuid-15-err" "Err:Constraint:expected a 16-byte database id and dimension in [1,4096]")
+    (cons "new-uuid-17-err" "Err:Constraint:expected a 16-byte database id and dimension in [1,4096]")
+    ;; mem-get & round-trip of all 8 MemItem fields (incl. entity list order)
+    (cons "get-present" "10|a|alpha beta|3ff0000000000000,0000000000000000|1000|3fe0000000000000|1,2|m1")
+    (cons "get-absent" "<nil>")
+    ;; mem-as-of across history
+    (cons "asof-neg-nil" "true")
+    (cons "asof-0-empty" "view:0:<nil>")
+    (cons "asof-1-has10" "10")
+    (cons "asof-2-from-1" "10")
+    (cons "asof-3-eq-head" "true")
+    ;; mem-put single-rule refusals & boundary accepts
+    (cons "put-id-0-ok" "Ok:lsn=1")
+    (cons "put-id-neg-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-ts-0-ok" "Ok:lsn=1")
+    (cons "put-ts-neg-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-imp-0-ok" "Ok:lsn=1")
+    (cons "put-imp-1-ok" "Ok:lsn=1")
+    (cons "put-imp-neg-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-imp-gt1-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-imp-nan-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-emb-wrong-dim-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-emb-too-long-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-emb-zero-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-emb-nan-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-emb-inf-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-ent-64-ok" "Ok:lsn=1")
+    (cons "put-ent-65-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-ent-neg-err" "Err:Constraint:invalid memory id, timestamp, importance, embedding or entities")
+    (cons "put-dup-batch-err" "Err:Constraint:duplicate memory ID in batch")
+    (cons "put-lsn-neg-err" "Err:Range:memory LSN outside u60")
+    (cons "put-lsn-max-ok" "Ok:lsn=1152921504606846975")
+    (cons "put-lsn-over-err" "Err:Range:memory LSN outside u60")
+    (cons "put-lsn-same-err" "Err:Conflict:invalid branch identity, revision or timestamp")
+    ;; Near-threshold norm (9.9e-15 < 1e-14) rescaling branch & duplicate entity dedup
+    (cons "put-tiny-norm-ok" "Ok:lsn=1")
+    (cons "put-tiny-norm-flat" "3ff0000000000000")
+    (cons "put-tiny-norm-recall" "Ok:99:1:4008000000000000")
+    (cons "put-tiny-norm-pool" "Ok:99:0:4004000000000000")
+    ;; mem-delete present (rebuilds index) and absent (reuses head)
+    (cons "del-absent-reuses" "true")
+    (cons "del-present-gone" "<nil>")
+    (cons "del-present-asof-kept" "10")
+    ;; mem-recall exact hybrid scores (Python IEEE-754 bits)
+    (cons "recall-empty-db" "Ok:<empty>")
+    (cons "recall-k-zero" "Ok:<empty>")
+    (cons "recall-full-exhaustive" "Ok:40:1:4007f5bc8a7764a0,30:0:4006000000000000,10:1:40053bed13d10316,20:2:3ffe371f96b6fe3a")
+    (cons "recall-approx-pool" "Ok:40:1:4007f5bc8a7764a0,30:0:4006000000000000")
+    (cons "recall-tiebreak" "Ok:30:0:3ffc000000000000,10:0:3ff8000000000000,40:0:3ff8000000000000,20:0:3ff4000000000000")
+    (cons "recall-tiebreak-k2" "Ok:30:0:3ffc000000000000,10:0:3ff8000000000000")
+    (cons "recall-filtered" "Ok:10:1:4000000000000000,20:2:3ff8000000000000")
+    (cons "recall-2hop-seed4" "Ok:30:1:4002000000000000,10:0:3ff8000000000000,20:2:3ff8000000000000")
+    (cons "recall-age-1" "Ok:40:0:3ff8000000000000,20:0:3ff4000000000000,10:0:3ff1b4597e37cb05")
+    (cons "recall-now-0-ok" "Ok:30:0:3ffc000000000000,10:0:3ff8000000000000,40:0:3ff8000000000000,20:0:3ff4000000000000")
+    (cons "recall-ent-64-ok" "Ok:30:1:4002000000000000,10:1:4000000000000000,40:1:4000000000000000,20:1:3ffc000000000000")
+    ;; mem-recall single-rule refusals
+    (cons "recall-k-neg-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-pool-neg-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-now-neg-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-lam-neg-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-lam-nan-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-lam-inf-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-ent-65-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-ent-neg-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-emb-dim-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-emb-too-long-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-emb-zero-err" "Err:Constraint:invalid recall parameters")
+    (cons "recall-emb-inf-err" "Err:Constraint:invalid recall parameters")
+    ;; Episode fork, diff, clean commit, concurrent merge, conflict, and invalid commits
+    (cons "diff-main-empty" "<empty>")
+    (cons "diff-episode-empty" "<empty>")
+    (cons "commit-noop-ok" "Committed:lsn=2")
+    (cons "diff-episode-ops" "Upd:1:10,Del:1:20,Ins:1:50")
+    (cons "commit-merge-ok" "Committed:lsn=3")
+    (cons "commit-merge-has-both" "50|60")
+    (cons "commit-conflict" "Conflicted:1:10")
+    (cons "commit-main-self-err" "Err:Conflict:episode fork point is not in parent history")
+    (cons "commit-grandchild-err" "Err:Conflict:episode fork point is not in parent history")
+    (cons "commit-wrong-parent-err" "Err:Conflict:episode fork point is not in parent history")
+    (cons "commit-late-fork-err" "Err:Conflict:episode fork point is not in parent history")))
+
+(def- actual-rows () -> (list (pair str str))
+  (let* ((empty (must-space (mem/mem-new (uuid16) 2) "empty"))
+         (other (must-space (mem/mem-new (uuid16-other) 2) "other"))
+         (s1 (must-space (mem/mem-put-batch empty (corpus) 1 100) "s1"))
+         (s3 (must-space (mem/mem-put s1 (mem/make-memitem 50 "a" "delta" (f2 0.0 1.0) 4000 0.5 nil "m1") 3 300) "s3"))
+         (nan-v (bits->f64 9221120237041090560))
+         (inf-v (bits->f64 9218868437227405312))
+         (valid-it (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 0.5 (list 1) "m"))
+         (tiny-it (mem/make-memitem 99 "a" "tiny" (f2 9.9e-15 0.0) 100 0.5 (list 7 7) "m"))
+         (tiny-other (mem/make-memitem 98 "a" "orth" (f2 0.5 0.5) 100 0.5 nil "m"))
+         (s-tiny (must-space (mem/mem-put-batch empty (vec tiny-it tiny-other) 1 10) "tiny"))
+         (tiny-flat0 (match (mem/mem-head s-tiny)
+                       ((mem/MemView _ _ _ _ dd _ _) (rc/hex-u64 (hnsw-slot1-x dd)))))
+         (s-del-abs (must-space (mem/mem-delete s1 999 2 200) "del-abs"))
+         (s-del-10 (must-space (mem/mem-delete s1 10 2 200) "del-10"))
+         (asof-1 (mem/mem-as-of s3 1))
+         (asof-2 (mem/mem-as-of s3 2))
+         (asof-3 (mem/mem-as-of s3 3))
+         ;; Recall queries
+         (q-full (mem/make-memquery (f2 1.0 0.0) "alpha" (list 1) nil nil 2000 0.001 4 0))
+         (q-approx (mem/make-memquery (f2 1.0 0.0) "alpha" (list 1) nil nil 2000 0.001 2 2))
+         (q-tie (mem/make-memquery nil "" nil nil nil 2000 0.0 4 0))
+         (q-tie-k2 (mem/make-memquery nil "" nil nil nil 2000 0.0 2 0))
+         (q-filt (mem/make-memquery nil "" (list 1) "a" "m1" 2000 0.0 4 0))
+         (q-2hop (mem/make-memquery nil "" (list 4) "a" nil 2000 0.0 4 0))
+         (q-age-1 (mem/make-memquery nil "" nil nil "m1" 1001 0.5 4 0))
+         (q-now-0 (mem/make-memquery nil "" nil nil nil 0 0.001 4 0))
+         (q-ent-64 (mem/make-memquery nil "" (iota-list 64 nil) nil nil 2000 0.0 4 0))
+         (q-tiny (mem/make-memquery (f2 1.0 0.0) "" (list 7) nil nil 100 0.0 1 0))
+         (q-tiny-pool (mem/make-memquery (f2 1.0 0.0) "" nil nil nil 100 0.0 1 1))
+         ;; Episodes
+         (ep-noop (mem/mem-fork-episode s1 "noop"))
+         (ep-grand (mem/mem-fork-episode ep-noop "grand"))
+         (ep-late (mem/mem-fork-episode s3 "late"))
+         (ep-ops0 (mem/mem-fork-episode s1 "ops"))
+         (ep-ops1 (must-space (mem/mem-put ep-ops0 (mem/make-memitem 50 "a" "new" (f2 1.0 0.0) 1000 0.5 nil "m1") 2 200) "ep50"))
+         (ep-ops2 (must-space (mem/mem-put ep-ops1 (mem/make-memitem 10 "a" "upd" (f2 1.0 0.0) 1000 0.5 nil "m1") 3 300) "ep10"))
+         (ep-ops3 (must-space (mem/mem-delete ep-ops2 20 4 400) "ep20"))
+         (parent-60 (must-space (mem/mem-put s1 (mem/make-memitem 60 "a" "par" (f2 1.0 0.0) 1000 0.5 nil "m1") 2 200) "p60"))
+         (ep-50 (must-space (mem/mem-put (mem/mem-fork-episode s1 "m") (mem/make-memitem 50 "a" "ep" (f2 1.0 0.0) 1000 0.5 nil "m1") 2 200) "m50"))
+         (merged-res (mem/mem-commit-episode parent-60 ep-50 3 300))
+         (merged-ids (match merged-res
+                       ((r/Ok (mem/MemCommitted ms))
+                        (let ((a (mem/mem-get (mem/mem-head ms) 50)) (b (mem/mem-get (mem/mem-head ms) 60)))
+                          (cat (if (null a) "-" (str (mem/memitem-id a))) "|" (if (null b) "-" (str (mem/memitem-id b))))))
+                       (_ "bad")))
+         (parent-c (must-space (mem/mem-put s1 (mem/make-memitem 10 "a" "p-clash" (f2 1.0 0.0) 1000 0.5 nil "m1") 2 200) "pc"))
+         (ep-c (must-space (mem/mem-put (mem/mem-fork-episode s1 "c") (mem/make-memitem 10 "a" "e-clash" (f2 1.0 0.0) 1000 0.5 nil "m1") 2 200) "ec")))
+    (list
+      (cons "table-id" (str (mem/mem-table-id)))
+      ;; mem-new
+      (cons "new-dim-1-ok" (fmt-space-res (mem/mem-new (uuid16) 1)))
+      (cons "new-dim-4096-ok" (fmt-space-res (mem/mem-new (uuid16) 4096)))
+      (cons "new-dim-0-err" (fmt-space-res (mem/mem-new (uuid16) 0)))
+      (cons "new-dim-4097-err" (fmt-space-res (mem/mem-new (uuid16) 4097)))
+      (cons "new-uuid-15-err" (fmt-space-res (mem/mem-new "0123456789abcde" 2)))
+      (cons "new-uuid-17-err" (fmt-space-res (mem/mem-new "0123456789abcdef0" 2)))
+      ;; mem-get
+      (cons "get-present" (fmt-opt-item (mem/mem-get (mem/mem-head s1) 10)))
+      (cons "get-absent" (fmt-opt-item (mem/mem-get (mem/mem-head s1) 999)))
+      ;; mem-as-of
+      (cons "asof-neg-nil" (rc/b2s (null (mem/mem-as-of s3 -1))))
+      (cons "asof-0-empty"
+        (let ((v (mem/mem-as-of s3 0)))
+          (if (null v) "nil-view"
+            (cat "view:" (str (st/dbsnap-lsn (mem/memview-snap v))) ":" (fmt-opt-item (mem/mem-get v 10))))))
+      (cons "asof-1-has10" (if (null asof-1) "nil" (let ((it (mem/mem-get asof-1 10))) (if (null it) "miss" (str (mem/memitem-id it))))))
+      (cons "asof-2-from-1" (if (null asof-2) "nil" (let ((it (mem/mem-get asof-2 10))) (if (null it) "miss" (str (mem/memitem-id it))))))
+      (cons "asof-3-eq-head" (rc/b2s (and (not (null asof-3)) (eq asof-3 (mem/mem-head s3)))))
+      ;; mem-put boundaries & single-rule refusals
+      (cons "put-id-0-ok" (fmt-space-res (mem/mem-put empty (mem/make-memitem 0 "a" "t" (f2 1.0 0.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-id-neg-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem -1 "a" "t" (f2 1.0 0.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-ts-0-ok" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 0 0.5 (list 1) "m") 1 1)))
+      (cons "put-ts-neg-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) -1 0.5 (list 1) "m") 1 1)))
+      (cons "put-imp-0-ok" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 0.0 (list 1) "m") 1 1)))
+      (cons "put-imp-1-ok" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 1.0 (list 1) "m") 1 1)))
+      (cons "put-imp-neg-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 (bits->f64 9223372036854775809) (list 1) "m") 1 1)))
+      (cons "put-imp-gt1-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 (bits->f64 4607182418800017409) (list 1) "m") 1 1)))
+      (cons "put-imp-nan-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 nan-v (list 1) "m") 1 1)))
+      (cons "put-emb-wrong-dim-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (fn-vec 1 1.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-emb-too-long-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (fn-vec 3 1.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-emb-zero-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 0.0 0.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-emb-nan-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 nan-v 0.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-emb-inf-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 inf-v 0.0) 10 0.5 (list 1) "m") 1 1)))
+      (cons "put-ent-64-ok" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 0.5 (iota-list 64 nil) "m") 1 1)))
+      (cons "put-ent-65-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 0.5 (iota-list 65 nil) "m") 1 1)))
+      (cons "put-ent-neg-err" (fmt-space-res (mem/mem-put empty (mem/make-memitem 1 "a" "t" (f2 1.0 0.0) 10 0.5 (list -1) "m") 1 1)))
+      (cons "put-dup-batch-err" (fmt-space-res (mem/mem-put-batch empty (vec valid-it valid-it) 1 1)))
+      (cons "put-lsn-neg-err" (fmt-space-res (mem/mem-put empty valid-it -1 1)))
+      (cons "put-lsn-max-ok" (fmt-space-res (mem/mem-put empty valid-it (dt/DB-U60-MAX) 1)))
+      (cons "put-lsn-over-err" (fmt-space-res (mem/mem-put empty valid-it (fx+ (dt/DB-U60-MAX) 1) 1)))
+      (cons "put-lsn-same-err" (fmt-space-res (mem/mem-put s1 valid-it 1 100)))
+      ;; Tiny norm rescaling & dedup
+      (cons "put-tiny-norm-ok" (fmt-space-res (mem/mem-put empty tiny-it 1 10)))
+      (cons "put-tiny-norm-flat" tiny-flat0)
+      (cons "put-tiny-norm-recall" (fmt-recall (mem/mem-recall (mem/mem-head s-tiny) q-tiny)))
+      (cons "put-tiny-norm-pool" (fmt-recall (mem/mem-recall (mem/mem-head s-tiny) q-tiny-pool)))
+      ;; mem-delete
+      (cons "del-absent-reuses" (rc/b2s (shares-view-indexes? (mem/mem-head s-del-abs) (mem/mem-head s1))))
+      (cons "del-present-gone" (fmt-opt-item (mem/mem-get (mem/mem-head s-del-10) 10)))
+      (cons "del-present-asof-kept"
+        (let ((v (mem/mem-as-of s-del-10 1)))
+          (if (null v) "nil" (let ((it (mem/mem-get v 10))) (if (null it) "miss" (str (mem/memitem-id it)))))))
+      ;; mem-recall
+      (cons "recall-empty-db" (fmt-recall (mem/mem-recall (mem/mem-head empty) q-full)))
+      (cons "recall-k-zero" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 0.0 0 0))))
+      (cons "recall-full-exhaustive" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-full)))
+      (cons "recall-approx-pool" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-approx)))
+      (cons "recall-tiebreak" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-tie)))
+      (cons "recall-tiebreak-k2" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-tie-k2)))
+      (cons "recall-filtered" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-filt)))
+      (cons "recall-2hop-seed4" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-2hop)))
+      (cons "recall-age-1" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-age-1)))
+      (cons "recall-now-0-ok" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-now-0)))
+      (cons "recall-ent-64-ok" (fmt-recall (mem/mem-recall (mem/mem-head s1) q-ent-64)))
+      ;; mem-recall single-rule refusals
+      (cons "recall-k-neg-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 0.0 -1 0))))
+      (cons "recall-pool-neg-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 0.0 1 -1))))
+      (cons "recall-now-neg-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil -1 0.0 1 0))))
+      (cons "recall-lam-neg-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 (bits->f64 9223372036854775809) 1 0))))
+      (cons "recall-lam-nan-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 nan-v 1 0))))
+      (cons "recall-lam-inf-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" nil nil nil 2000 inf-v 1 0))))
+      (cons "recall-ent-65-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" (iota-list 65 nil) nil nil 2000 0.0 1 0))))
+      (cons "recall-ent-neg-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery nil "" (list -1) nil nil 2000 0.0 1 0))))
+      (cons "recall-emb-dim-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery (fn-vec 1 1.0) "" nil nil nil 2000 0.0 1 0))))
+      (cons "recall-emb-too-long-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery (fn-vec 3 1.0) "" nil nil nil 2000 0.0 1 0))))
+      (cons "recall-emb-zero-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery (f2 0.0 0.0) "" nil nil nil 2000 0.0 1 0))))
+      (cons "recall-emb-inf-err" (fmt-recall (mem/mem-recall (mem/mem-head s1) (mem/make-memquery (f2 inf-v 0.0) "" nil nil nil 2000 0.0 1 0))))
+      ;; Episodes
+      (cons "diff-main-empty" (fmt-diff (mem/mem-diff-episode s1)))
+      (cons "diff-episode-empty" (fmt-diff (mem/mem-diff-episode ep-noop)))
+      (cons "commit-noop-ok" (fmt-commit (mem/mem-commit-episode s1 ep-noop 2 200)))
+      (cons "diff-episode-ops" (fmt-diff (mem/mem-diff-episode ep-ops3)))
+      (cons "commit-merge-ok" (fmt-commit merged-res))
+      (cons "commit-merge-has-both" merged-ids)
+      (cons "commit-conflict" (fmt-commit (mem/mem-commit-episode parent-c ep-c 3 300)))
+      (cons "commit-main-self-err" (fmt-commit (mem/mem-commit-episode s1 s1 2 200)))
+      (cons "commit-grandchild-err" (fmt-commit (mem/mem-commit-episode s1 ep-grand 2 200)))
+      (cons "commit-wrong-parent-err" (fmt-commit (mem/mem-commit-episode other ep-noop 2 200)))
+      (cons "commit-late-fork-err" (fmt-commit (mem/mem-commit-episode s1 ep-late 4 400))))))
+
+(def xa-cli-main () -> i64 !io
+  (rc/verify-rows "ai_memory_fx" (expected-rows) (actual-rows)))
