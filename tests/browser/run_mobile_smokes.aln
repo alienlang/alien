@@ -23,12 +23,18 @@
   (let ((out (run argv)))
     (if (fx< (string-find out marker 0) 0) (error (cat "missing " marker ": " out)) (print (s/trim out)))))
 
-;; Generate the release app in both modes once, prior to the native optimization matrix.
+;; Locate the release app in both modes prior to the native optimization matrix, building it into dir unless the
+;; browser runner names a directory it already filled for gate 17. A standalone run still builds its own, so this
+;; file keeps working on its own; what changes is only that the full suite no longer builds the same app twice.
 (def- build-app ((dir str)) -> str (!io !exec)
-  (let ((cmd (list "./build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
-                   "examples/alien_browser/mobile/alien_browser_mobile.aln" "--release" "--a11y-strict")))
-    (run (append cmd (list "--target" "aot-c11" "--out" (cat dir "/aot") "--aot-only")))
-    (run (append cmd (list "--target" "ambc" "--out" (cat dir "/vm"))))))
+  (let ((shared (sh/getenv "ALIEN_BROWSER_TOUCH_APP")))
+    (if (and (not (null shared)) (fx> (len shared) 0))
+      shared
+      (let ((cmd (list "./build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                       "examples/alien_browser/mobile/alien_browser_mobile.aln" "--release" "--a11y-strict")))
+        (run (append cmd (list "--target" "aot-c11" "--out" (cat dir "/aot") "--aot-only")))
+        (run (append cmd (list "--target" "ambc" "--out" (cat dir "/vm"))))
+        dir))))
 
 ;; Compile the same verified host leaves as the Touch app, with VM and reload leaves only linked into AMBC.
 (def- leaf ((dir str) (target str) (opt str) (name str)) -> str (!io !exec)
@@ -43,14 +49,14 @@
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
-(def- run-v17 ((dir str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec)
+(def- run-v17 ((dir str) (app str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec)
   (let* ((aot (cat dir "/smoke_v17_aot_only")) (vm (cat dir "/smoke_v17_ambc"))
          (abi (cat dir "/abi.o")) (bridge "tests/touch/touch_test_abi.c")
          (flags (append cc (list "-std=c11" "-DAM_TEST_WITH_IOS" "-DAM_COUNTER_AOT" "-Dcounter_vtable=am_aot_vtable"
                                  "-Iext/touch/core" "-Iext/touch/ios")))
          (only (list "-DALIEN_TOUCH_AOT_ONLY" "-DAM_AOT_ONLY=1"))
          (common (append flags objects
-                   (list (cat dir "/aot/app.c")
+                   (list (cat app "/aot/app.c")
                          "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                          "ext/touch/core/am_reconcile.c"
                          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/am_ios_reconciler.c"
@@ -72,10 +78,10 @@
     (run (append common (list bridge "ext/touch/core/am_reload.c" (leaf dir target opt "am_core_reload_leaf_s")
                               (leaf dir target "-Os" "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
                               "-lm" "-lpthread" "-o" vm)))
-    (expect (list vm (cat dir "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
+    (expect (list vm (cat app "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
 
 ;; Preserve the separate capability-free --lib engine and call its exported C symbols via FFI.
-(def- smoke ((dir str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec)
+(def- smoke ((dir str) (app str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec)
   (let* ((base "examples/alien_browser/mobile/") (v17 (equal version "v17"))
          (engine (cat dir "/engine.o")) (driver (cat dir "/driver.o")) (bin (cat dir "/smoke_v18"))
          (compiler (list "./build/alien" "--target" target opt "--strict-types"))
@@ -85,7 +91,7 @@
                                 (cat base "mobile_" version "_engine.aln") "--out-obj" engine)))
     (run (append compiler (list "--caps" (if v17 "ffi,io,fs-ro" "ffi,io") "--lib-dir" "tests/touch/c11"
                                 "--file" (cat base "smoke_" version ".aln") "--out-obj" driver)))
-    (if v17 (run-v17 dir target opt nm flags objects)
+    (if v17 (run-v17 dir app target opt nm flags objects)
       (progn (run (append flags objects (list "-lm" "-lpthread" "-ldl" "-o" bin)))
              (expect (list bin) "smoke_v18 PASS (16/16 checks)")))))
 
@@ -96,9 +102,9 @@
     ((and (equal version "v17") (null nm)) (print "[SKIP] smoke_v17: nm not found") 0)
     (t (let ((target (host-target)) (audit (if (null nm) "" nm)))
          (sh/with-temp-dir "browser-mobile" (lambda ((dir str)) -> i64
-           (if (equal version "v17") (build-app dir) nil)
-           (smoke dir target version "-O1" cc audit)
-           (smoke dir target version "-O2" cc audit)
+           (let ((app (if (equal version "v17") (build-app dir) dir)))
+             (smoke dir app target version "-O1" cc audit)
+             (smoke dir app target version "-O2" cc audit))
            0))))))
 
 ;; Invoked by the browser suite with v17 or v18, or directly without arguments for both.
