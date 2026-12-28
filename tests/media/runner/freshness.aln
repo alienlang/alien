@@ -1,10 +1,14 @@
 ;;; Media artifact freshness, Lean checks, and offline oracle and benchmark checks.
+;;; The chart, validator, availability, and self-test bodies live by topic under tests/media/runner/freshness_mods/; this facade keeps the entry phases.
 
 (module runner.freshness
   (import sh :as sh)
   (import runner.hygiene :only (size-caps golden-inventory))
   (import runner.suites :only (schema-bad))
   (import runner.support :only (media-step! timeout-path alien-run last-byte terminal-record lines-of show pass-skips child-skips count-skips native-quiet add-results))
+  (import runner.freshness_mods.charts_and_validator :only (charts-fresh results-negatives))
+  (import runner.freshness_mods.availability :only (availability-checks))
+  (import runner.freshness_mods.self_tests_and_extraction :only (classify-self-test bench-self-test extraction-fresh w4-prod-check showcase-gif-check))
   (export run-oracles run-fresh-phase)
 
   ;; Runs the Wave A Package 17 live Lean 4 semantic-mutation gate for MediaExtracted under a 600-second
@@ -16,169 +20,6 @@
       (if (and (= (at r 0) 0) (or (equal rec "MEDIA_LEAN_MUTANTS_OK") (fx= (string-find rec "[SKIP] MEDIA lean mutants: " 0) 0)))
         (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
         (progn (print "[FAIL] tests/media/media_lean_mutants_test.aln") (list 1 0)))))
-
-  ;; Chart freshness (Section 7.5, active from W1): gen_charts.aln --check against the checked-in results.json.
-  (def- charts-fresh () -> (list i64) (!io !exec)
-    (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--check") ""))
-           (rec (terminal-record (at r 1))))
-      (if (and (= (at r 0) 0) (fx= (len (schema-bad rec "MEDIA_CHARTS_OK" nil "")) 0))
-        (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
-        (progn (print "[FAIL] media charts are stale or invalid (run bench/media/gen_charts.aln)") (show (at r 1) (at r 2)) (list 1 0)))))
-
-  ;; text with the first occurrence of a replaced by b, or "" when a does not occur.
-  (def- replace-first ((text str) (a str) (b str)) -> str
-    (let ((i (string-find text a 0))) (if (fx< i 0) "" (cat (sub text 0 i) b (sub text (fx+ i (len a)) (len text))))))
-
-  ;; Tampered copies of the checked-in results that the results validator must reject: (label reason from to [from2
-  ;; to2]), where reason is a substring the validator's "[FAIL] invalid <path>: <reason>" line must contain (so each case
-  ;; fails the check it is named after) and from2/to2 is an alternative when from does not occur; a label starting with
-  ;; "&" applies both replacements (a coordinated edit, such as a record together with its group's tally), and each must
-  ;; occur.
-  (def- tamperings () -> (list (list str))
-    (list (list "a flipped publishable flag" "the publishable flag contradicts" "\"publishable\":false" "\"publishable\":true" "\"publishable\":true" "\"publishable\":false")
-          (list "a failed sanitized parity" "scored parity records are missing or not identical" "\"identical (sanitized)\"" "\"different (sanitized)\"")
-          (list "a failing oracle group" "or one failed" "\"failures\":[]" "\"failures\":[\"x\"]")
-          (list "a sample count that disagrees with the samples" "do not recompute from its samples" "\"samples\":" "\"samples\":9")
-          (list "a missing round load" "does not record one load per round" "\"loads_1min\":[\"" "\"loads_1min\":[],\"x\":[\"")
-          (list "a median that its samples contradict" "do not recompute from its samples" "\"median_ns\":" "\"median_ns\":1")
-          (list "a CV that its samples contradict" "do not recompute from its samples" "\"cv\":0." "\"cv\":9.")
-          (list "a record with an invented class" "records or class tally do not account" "\"both-reject\",\"png:" "\"invented-class\",\"png:")
-          (list "a repeated telemetry input" "the memory telemetry is not one complete record" "\"input\":\"scored/photo1080_rgb8_adam7.png\"" "\"input\":\"scored/photo1080_rgb8.png\"")
-          (list "a source that is not the pinned one" "not exactly the pinned sources" "\"name\":\"zlib 1.3.1\"" "\"name\":\"zlib 9\"")
-          (list "a phase with an extra sample" "lacks its phase samples" "\"crc_whole_file_ns\":[" "\"crc_whole_file_ns\":[1,")
-          (list "a renamed artifact" "artifact names are not exactly" "\"alien_arm\":\"" "\"other_arm\":\"")
-          (list "&a scored record and its tally moved to an invented class" "class that is not declared for webp" "[\"39edc3c04012fd33\",\"acc\",\"acc\",\"-\",\"both-accept\"" "[\"39edc3c04012fd33\",\"acc\",\"acc\",\"-\",\"invented-class\"" "\"classes\":{\"both-accept\":3}" "\"classes\":{\"both-accept\":2,\"invented-class\":1}")
-          (list "&a scored record and its tally moved to both-limit" "outcomes are not rej/lim" "[\"39edc3c04012fd33\",\"acc\",\"acc\",\"-\",\"both-accept\"" "[\"39edc3c04012fd33\",\"acc\",\"acc\",\"-\",\"both-limit\"" "\"classes\":{\"both-accept\":3}" "\"classes\":{\"both-accept\":2,\"both-limit\":1}")
-          (list "a blank toolchain field" "toolchain has a blank field" "\"c_flags\":\"-O3 -std=c11\"" "\"c_flags\":\"\"")
-          (list "a harness outcome on a libpng track" "outside its track's values" "\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"-\",\"both-reject\"" "\"rej\",\"rej\",\"harness\",\"rej\",\"rej\",\"rej\",\"-\",\"both-reject\"")
-          (list "a scored record for an input outside the scored set" "input digests are not exactly the group's inputs" "[\"447c2637b982e200\"" "[\"0000000000000000\"")
-          (list "a fixture whose outcomes contradict its class and manifest row" "record's outcomes are not rej/acc" "[\"d2dac9d5c9858944\",\"rej\",\"acc\"" "[\"d2dac9d5c9858944\",\"acc\",\"rej\"")
-          (list "a recorded libwebp cap that is not the stamps' cap" "not the plain and sanitized stamps' cap" "\"webp_max_allocable_memory\":1320000000" "\"webp_max_allocable_memory\":1400000000")
-          (list "a patch digest that is not the stamps'" "built from a different utils.c patch" "\"libwebp_utils_patch_sha256\":\"a4fa" "\"libwebp_utils_patch_sha256\":\"b4fa")
-          (list "a fault-test line that is not the job's output" "the fault-test lines are not the job's exact outputs" "\"FAULT_OK warnheavy gama_warnings=4096" "\"FAULT_OK warnheavy gama_warnings=1")
-          (list "a telemetry record with no control measurement" "the memory telemetry is not one complete record" "\"control_vmhwm_kb\":" "\"control_vmhwm_kb\":0,\"x\":")
-          (list "a recorded scratch path" "records a scratch or home directory path" "\"allocator_audit\":\"nm audit:" "\"allocator_audit\":\"/tmp/x nm audit:")
-          (list "a recorded macOS home path" "records a scratch or home directory path" "\"allocator_audit\":\"nm audit:" (cat "\"allocator_audit\":\"/Users/" "0/x nm audit:"))
-          (list "&a Wuffs comparison that contradicts both rejections" "Wuffs comparison contradicts" "\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"-\",\"both-reject\"" "\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"rej\",\"compared\",\"both-reject\"" "\"wuffs\":{\"compared\":11,\"excluded-trns\":4,\"split\":6}" "\"wuffs\":{\"compared\":12,\"excluded-trns\":4,\"split\":6}")
-          (list "warning counts that do not sum" "warning counts do not sum" "\"0,0,0,0\"" "\"0,88,10,12\"")
-          (list "an oracle run from a different source tree" "ran from different source trees" "\"source\":{\"bench_media_tree\":\"" "\"source\":{\"bench_media_tree\":\"0")
-          (list "a libyuv source tree that is not the pinned one" "not exactly the pinned sources" "\"tree_sha256\":\"4808a48c" "\"tree_sha256\":\"5808a48c")
-          (list "uneven rounds with the right total" "samples in each round" "\"samples_per_round\":[3,3," "\"samples_per_round\":[2,4,")
-          (list "a refreshed group with no lib_tree" "png-mutants: the refreshed records name no lib_tree"
-                "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\"," "")
-          (list "a non-hex group lib_tree" "png-mutants: lib_tree is not a nonzero 40-digit lowercase hex"
-                "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\"" "\"lib_tree\":\"not-an-oid\"")
-          (list "an all-zero group lib_tree" "png-mutants: lib_tree is not a nonzero 40-digit lowercase hex"
-                "\"lib_tree\":\"0d7a577f1d965831db0c9734e9f0f0f79119cb80\""
-                "\"lib_tree\":\"0000000000000000000000000000000000000000\"")
-          (list "a scored PNG rejected by the strict libpng track" "rejected by a libpng track" "[\"447c2637b982e200\",\"acc\",\"acc\",\"acc\"" "[\"447c2637b982e200\",\"acc\",\"acc\",\"rej\"")))
-
-  ;; Runs the results validator on the checked-in results (which must print MEDIA_RESULTS_VALID) and on each tampered
-  ;; copy (each must exit 1 with the validator's "[FAIL] invalid <path>: <reason>" line, so a crash or a build failure is
-  ;; not a rejection); returns (failures skips), forwarding every child's [SKIP] lines.
-  (def- results-negatives ((tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-    (let* ((_ (sh/mkdir-p tmp)) (txt (read-file "bench/media/results.json"))
-           (base (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--validate" "bench/media/results.json") ""))
-           (k0 (child-skips base)))
-      (if (not (and (= (at base 0) 0) (equal (terminal-record (at base 1)) "MEDIA_RESULTS_VALID")))
-        (progn (print "[FAIL] results validator negatives: the checked-in results.json does not validate (exit 0 and MEDIA_RESULTS_VALID), so a rejection proves nothing")
-               (list 1 k0))
-        (let ((res (tamper-loop tmp txt (tamperings) 0 0 0)))
-          (if (= (nth 0 res) 0)
-            (progn (print (cat "[PASS] results validator rejects " (str (length (tamperings))) " tampered copies of results.json")) (list 0 (+ k0 (nth 1 res))))
-            (progn (print (cat "[FAIL] results validator: " (str (nth 0 res)) " tampered copies were not rejected as invalid")) (list 1 (+ k0 (nth 1 res)))))))))
-
-  ;; Checks each tampering in turn.
-  (def- tamper-loop ((tmp str) (txt str) (ts (list (list str))) (k i64) (bad i64) (skips i64)) -> (list i64) (!io !fs !exec)
-    (if (null ts)
-      (list bad skips)
-      (let* ((t1 (car ts))
-             (d1 (replace-first txt (nth 2 t1) (nth 3 t1)))
-             (both (string-eq-at (nth 0 t1) 0 "&"))
-             (doc (cond (both (if (fx= (len d1) 0) "" (replace-first d1 (nth 4 t1) (nth 5 t1))))
-                        ((and (fx= (len d1) 0) (fx> (length t1) 4)) (replace-first txt (nth 4 t1) (nth 5 t1)))
-                        (t d1)))
-             (path (sh/path-join tmp (cat "tampered_" (str k) ".json"))))
-        (if (fx= (len doc) 0)
-          (progn (print (cat "[FAIL] results tampering not applicable: " (nth 0 t1))) (tamper-loop tmp txt (cdr ts) (fx+ k 1) (+ bad 1) skips))
-          (let* ((_ (write-file path doc))
-                 (r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/media/gen_charts.aln" "--validate" path) ""))
-                 (sk (child-skips r)))
-            (if (and (= (at r 0) 1) (string-eq-at (terminal-record (at r 1)) 0 (cat "[FAIL] invalid " path ": "))
-                     (fx>= (string-find (terminal-record (at r 1)) (nth 1 t1) 0) 0))
-              (tamper-loop tmp txt (cdr ts) (fx+ k 1) bad (+ skips sk))
-              (progn (print (cat "[FAIL] results validator did not reject " (nth 0 t1) " for its reason (" (nth 1 t1) "; rc=" (str (at r 0)) ")")) (show (at r 1) (at r 2))
-                     (tamper-loop tmp txt (cdr ts) (fx+ k 1) (+ bad 1) (+ skips sk)))))))))
-
-  ;; The prebuilt oracle entry point on placeholder mirrors of a prebuilt cache (empty files at every fixed path that
-  ;; `run.aln --prebuilt-inventory` prints). Unavailable (exit 3, a skip for this runner, naming the file): a mirror
-  ;; without prefix/lib/libwebpdecoder.a, and a mirror whose install manifest lists a header it lacks. Failing (exit 1,
-  ;; never a skip): a mirror with placeholder archives, and one whose zlib archive is a readable tarball with the wrong
-  ;; digest that lists a file the tree lacks (the digest is checked before any listing). Returns (failures skips).
-  (def- availability-checks ((tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-    (let* ((inv (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--prebuilt-inventory") ""))
-           (paths (lines-of (at inv 1)))
-           (gap (mirror tmp "avail-gap" paths)) (man (mirror tmp "avail-manifest" paths)) (full (mirror tmp "avail-full" paths))
-           (tarred (mirror tmp "avail-tar" paths))
-           (_ (progn (sh/rm-rf (sh/path-join gap "prefix/lib/libwebpdecoder.a"))
-                     (write-file (sh/path-join man "plain-b-webp/install_manifest.txt") "/old/cache/prefix/include/webp/encode.h\n")
-                     (sh/mkdir-p (sh/path-join tarred "zlib-1.3.1")) (write-file (sh/path-join tarred "zlib-1.3.1/absent.c") "")
-                     (sh/exec-cmd (list "tar" "czf" (sh/path-join tarred "zlib-1.3.1.tar.gz") "-C" tarred "zlib-1.3.1/absent.c") "")
-                     (sh/rm-rf (sh/path-join tarred "zlib-1.3.1/absent.c"))))
-           (r1 (prebuilt-run tmp gap)) (r2 (prebuilt-run tmp full)) (r3 (prebuilt-run tmp man)) (r4 (prebuilt-run tmp tarred))
-           (want1 "MEDIA_ORACLES_UNAVAILABLE the prebuilt artifact prefix/lib/libwebpdecoder.a is missing")
-           (want3 "MEDIA_ORACLES_UNAVAILABLE the prebuilt artifact prefix/include/webp/encode.h is missing"))
-      (cond ((not (and (= (at inv 0) 0) (fx> (length paths) 10))) (progn (print "[FAIL] oracle availability: run.aln --prebuilt-inventory failed") (list 1 0)))
-            ((not (and (= (at r1 0) 3) (equal (terminal-record (at r1 1)) want1)))
-             (progn (print (cat "[FAIL] oracle availability: a cache without one archive did not exit 3 with \"" want1 "\"")) (show (at r1 1) (at r1 2)) (list 1 0)))
-            ((not (and (= (at r3 0) 3) (equal (terminal-record (at r3 1)) want3)))
-             (progn (print (cat "[FAIL] oracle availability: a cache missing an installed header did not exit 3 with \"" want3 "\"")) (show (at r3 1) (at r3 2)) (list 1 0)))
-            ((not (and (= (at r2 0) 1) (fx>= (string-find (cat (at r2 1) (at r2 2)) "wrong digest" 0) 0)))
-             (progn (print "[FAIL] oracle availability: a complete cache with corrupt contents did not fail the prebuilt job") (show (at r2 1) (at r2 2)) (list 1 0)))
-            ((not (and (= (at r4 0) 1) (fx>= (string-find (cat (at r4 1) (at r4 2)) "wrong digest" 0) 0)))
-             (progn (print "[FAIL] oracle availability: a readable wrong-digest archive listing an absent file did not fail the prebuilt job")
-                    (show (at r4 1) (at r4 2)) (list 1 0)))
-            (t (progn (print "[PASS] oracle availability: a missing archive or installed header is unavailable (exit 3); corrupt archives fail (exit 1)")
-                      (list 0 0))))))
-
-  ;; A placeholder mirror named name under tmp (recreated), returned as its path.
-  (def- mirror ((tmp str) (name str) (paths (list str))) -> str (!fs !fs-ro !exec)
-    (let ((d (sh/path-join tmp name))) (progn (sh/rm-rf d) (placeholders d paths) d)))
-
-  ;; The prebuilt oracle entry point with ALIEN_MEDIA_DEPS_DIR at deps.
-  (def- prebuilt-run ((tmp str) (deps str)) -> any (!exec)
-    (sh/exec-in-dir "." (list (cons "ALIEN_MEDIA_DEPS_DIR" deps)) (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--oracles" "--prebuilt-only" (cat deps "-scratch")) ""))
-
-  ;; Creates an empty file at dir/<p> for each relative path (a directory for paths ending in .git).
-  (def- placeholders ((dir str) (ps (list str))) -> i64 (!fs !fs-ro !exec)
-    (if (null ps)
-      0
-      (let ((p (sh/path-join dir (car ps))))
-        (progn (if (string-eq-at p (fx- (len p) 4) ".git") (sh/mkdir-p p) (progn (sh/mkdir-p (dir-of p)) (write-file p "")))
-               (placeholders dir (cdr ps))))))
-
-  ;; The directory part of a path.
-  (def- dir-of ((p str)) -> str
-    (let ((i (last-byte p 47 (fx- (len p) 1)))) (if (fx< i 0) "." (sub p 0 i))))
-
-  ;; The oracle classifier's offline self-test (malformed records, harness tracks, the Wuffs manifest schema, the fixture
-  ;; digest rule, and the VP8L limit predicate).
-  (def- classify-self-test ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-    (let* ((bin (sh/path-join tmp "classify_selftest"))
-           (b (native-quiet (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/classify.aln" "--bin" bin) bin))
-           (r (if (fx= (len (nth 0 b)) 0) (sh/exec-cmd (list bin "--call" "self-test") "") (vec 1 "" (nth 0 b))))
-           (rec (terminal-record (at r 1))))
-      (if (and (fx= (len (nth 0 b)) 0) (= (at r 0) 0) (equal rec "MEDIA_CLASSIFY_SELFTEST_OK cases=20"))
-        (let ((k (+ (pass-skips (lines-of (nth 1 b))) (+ (pass-skips (lines-of (nth 2 b))) (child-skips r))))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
-        (progn (print "[FAIL] bench/media/classify.aln self-test") (show (at r 1) (at r 2)) (list 1 0)))))
-
-  ;; The bench harness's offline parser self-test (nm listings of GNU, BSD, and LLVM archives).
-  (def- bench-self-test () -> (list i64) (!io !exec)
-    (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--self-test") ""))
-           (rec (terminal-record (at r 1))))
-      (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1"))
-        (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
-        (progn (print "[FAIL] bench/media/run.aln --self-test") (show (at r 1) (at r 2)) (list 1 0)))))
 
   ;; True when ALIEN_MEDIA_DEPS_DIR names a directory.
   (def- deps-set-p () -> bool (!fs-ro !exec)
@@ -201,56 +42,6 @@
                (list 0 (let ((k (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))) (if (> k 0) k 1))))
               (t (progn (print "[FAIL] media oracles") (list 1 0)))))))
 
-  ;; True iff an extraction check/self-test command exited 0 with exact terminal record want.
-  (def- extraction-step-ok? ((rc i64) (out str) (want str)) -> bool
-    (and (= rc 0) (equal (terminal-record out) want)))
-
-  ;; Media Lean extraction freshness, static contract/import gate, and automated negative self-tests (Section 8.1).
-  (def- extraction-fresh () -> (list i64) (!io !fs-ro !exec)
-    (if (not (sh/exec-p "build/alien-lean"))
-      (progn (print "[SKIP] media extraction: build/alien-lean not found (built by make test / make check / make test-media)")
-             (list 0 1))
-      (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--check") ""))
-             (rec (terminal-record (at r 1)))
-             (st (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--self-test") ""))
-             (st-rec (terminal-record (at st 1))))
-        (cond
-          ((not (and (extraction-step-ok? 0 "x\nMEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319")
-                     (not (extraction-step-ok? 0 "MEDIA_EXTRACTION_SELFTEST_OK cases=318\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
-                     (not (extraction-step-ok? 1 "MEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
-                     (not (extraction-step-ok? -1 "MEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))))
-           (progn (print "[FAIL] media extraction: extraction-step-ok? self-check") (list 1 0)))
-          ((not (extraction-step-ok? (at r 0) (at r 1) "MEDIA_EXTRACTION_OK theorems=128"))
-           (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
-          ((not (extraction-step-ok? (at st 0) (at st 1) "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
-           (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
-          (t (let ((k (+ (child-skips r) (child-skips st))))
-               (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))
-
-  ;; Runs the Wave 4A production-extracted rev15 (65,535 pairs) and builder-request hint assertions on lib/compressors_mods/deflate.aln.
-  ;; Compiles w4_deflate_bench.aln directly with alien so custom ALIEN_BIN names work without build/ on PATH.
-  (def- w4-prod-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-    (let* ((wdir (sh/path-join tmp "w4prod"))
-           (_ (sh/mkdir-p wdir))
-           (drv (sh/path-join wdir "w4_prod_drv"))
-           (b (sh/exec-cmd (list (timeout-path) "120" alien "-O2" "--lib-dir" "lib"
-                                 "--file" "bench/media/w4_deflate_bench.aln" "--bin" drv) ""))
-           (r (if (= (at b 0) 0)
-                (sh/exec-cmd (list (timeout-path) "120" drv "--check-prod" wdir alien) "")
-                (vec 1 "" (at b 2))))
-           (rec (terminal-record (at r 1))))
-      (if (and (= (at b 0) 0) (= (at r 0) 0) (equal rec "W4_DEFLATE_PROD_OK rev15=65535 hints=7"))
-        (progn (print (cat "[PASS] " rec)) (list 0 0))
-        (progn (print "[FAIL] bench/media/w4_deflate_bench.aln --check-prod") (show (at r 1) (at r 2)) (list 1 0)))))
-
-  ;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
-  (def- showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
-    (let ((r (sh/exec-cmd (list (timeout-path) "120" (alien-run) "--lib-dir" "lib"
-                                "examples/media/render_showcase_gif.aln" "--check") "")))
-      (if (= (at r 0) 0)
-        (progn (print "[PASS] examples/media/render_showcase_gif.aln --check") (list 0 0))
-        (progn (print "[FAIL] examples/media/render_showcase_gif.aln --check") (show (at r 1) (at r 2)) (list 1 0)))))
-
   ;; Chart and extraction freshness, the Lean mutants, bench and classifier self-tests, the showcase GIF, the
   ;; W4 production check, results-validator negatives, oracle availability, and the inventory and size caps.
   (def run-fresh-phase ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !try)
@@ -268,4 +59,5 @@
            (_ (media-step! "main" "media freshness: golden inventory and size caps"))
            (caps (list (+ (golden-inventory) (size-caps)) 0)))
       (add-results cf (add-results ef (add-results lm (add-results bt (add-results ct
-        (add-results sgc (add-results w4p (add-results rn (add-results av caps))))))))))))
+        (add-results sgc (add-results w4p (add-results rn (add-results av caps)))))))))))
+)

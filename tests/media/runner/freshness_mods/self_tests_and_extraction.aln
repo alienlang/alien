@@ -1,0 +1,76 @@
+;;; Classifier and bench self-tests, extraction freshness, W4 production check, and showcase GIF for the media freshness phase.
+
+(module runner.freshness_mods.self_tests_and_extraction
+  (export classify-self-test bench-self-test extraction-fresh w4-prod-check showcase-gif-check)
+  (import sh :as sh)
+  (import runner.support :only (timeout-path alien-run terminal-record lines-of show pass-skips child-skips native-quiet))
+
+  ;; The oracle classifier's offline self-test (malformed records, harness tracks, the Wuffs manifest schema, the fixture
+  ;; digest rule, and the VP8L limit predicate).
+  (def classify-self-test ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((bin (sh/path-join tmp "classify_selftest"))
+           (b (native-quiet (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/classify.aln" "--bin" bin) bin))
+           (r (if (fx= (len (nth 0 b)) 0) (sh/exec-cmd (list bin "--call" "self-test") "") (vec 1 "" (nth 0 b))))
+           (rec (terminal-record (at r 1))))
+      (if (and (fx= (len (nth 0 b)) 0) (= (at r 0) 0) (equal rec "MEDIA_CLASSIFY_SELFTEST_OK cases=20"))
+        (let ((k (+ (pass-skips (lines-of (nth 1 b))) (+ (pass-skips (lines-of (nth 2 b))) (child-skips r))))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
+        (progn (print "[FAIL] bench/media/classify.aln self-test") (show (at r 1) (at r 2)) (list 1 0)))))
+
+  ;; The bench harness's offline parser self-test (nm listings of GNU, BSD, and LLVM archives).
+  (def bench-self-test () -> (list i64) (!io !exec)
+    (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--self-test") ""))
+           (rec (terminal-record (at r 1))))
+      (if (and (= (at r 0) 0) (equal rec "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1"))
+        (let ((k (child-skips r))) (progn (print (cat "[PASS] " rec)) (list 0 k)))
+        (progn (print "[FAIL] bench/media/run.aln --self-test") (show (at r 1) (at r 2)) (list 1 0)))))
+
+  ;; True iff an extraction check/self-test command exited 0 with exact terminal record want.
+  (def- extraction-step-ok? ((rc i64) (out str) (want str)) -> bool
+    (and (= rc 0) (equal (terminal-record out) want)))
+
+  ;; Media Lean extraction freshness, static contract/import gate, and automated negative self-tests (Section 8.1).
+  (def extraction-fresh () -> (list i64) (!io !fs-ro !exec)
+    (if (not (sh/exec-p "build/alien-lean"))
+      (progn (print "[SKIP] media extraction: build/alien-lean not found (built by make test / make check / make test-media)")
+             (list 0 1))
+      (let* ((r (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--check") ""))
+             (rec (terminal-record (at r 1)))
+             (st (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--self-test") ""))
+             (st-rec (terminal-record (at st 1))))
+        (cond
+          ((not (and (extraction-step-ok? 0 "x\nMEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319")
+                     (not (extraction-step-ok? 0 "MEDIA_EXTRACTION_SELFTEST_OK cases=318\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
+                     (not (extraction-step-ok? 1 "MEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
+                     (not (extraction-step-ok? -1 "MEDIA_EXTRACTION_SELFTEST_OK cases=319\n" "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))))
+           (progn (print "[FAIL] media extraction: extraction-step-ok? self-check") (list 1 0)))
+          ((not (extraction-step-ok? (at r 0) (at r 1) "MEDIA_EXTRACTION_OK theorems=128"))
+           (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
+          ((not (extraction-step-ok? (at st 0) (at st 1) "MEDIA_EXTRACTION_SELFTEST_OK cases=319"))
+           (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
+          (t (let ((k (+ (child-skips r) (child-skips st))))
+               (progn (print (cat "[PASS] " rec " (" st-rec ")")) (list 0 k))))))))
+
+  ;; Runs the Wave 4A production-extracted rev15 (65,535 pairs) and builder-request hint assertions on lib/compressors_mods/deflate.aln.
+  ;; Compiles w4_deflate_bench.aln directly with alien so custom ALIEN_BIN names work without build/ on PATH.
+  (def w4-prod-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((wdir (sh/path-join tmp "w4prod"))
+           (_ (sh/mkdir-p wdir))
+           (drv (sh/path-join wdir "w4_prod_drv"))
+           (b (sh/exec-cmd (list (timeout-path) "120" alien "-O2" "--lib-dir" "lib"
+                                 "--file" "bench/media/w4_deflate_bench.aln" "--bin" drv) ""))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list (timeout-path) "120" drv "--check-prod" wdir alien) "")
+                (vec 1 "" (at b 2))))
+           (rec (terminal-record (at r 1))))
+      (if (and (= (at b 0) 0) (= (at r 0) 0) (equal rec "W4_DEFLATE_PROD_OK rev15=65535 hints=7"))
+        (progn (print (cat "[PASS] " rec)) (list 0 0))
+        (progn (print "[FAIL] bench/media/w4_deflate_bench.aln --check-prod") (show (at r 1) (at r 2)) (list 1 0)))))
+
+  ;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
+  (def showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list (timeout-path) "120" (alien-run) "--lib-dir" "lib"
+                                "examples/media/render_showcase_gif.aln" "--check") "")))
+      (if (= (at r 0) 0)
+        (progn (print "[PASS] examples/media/render_showcase_gif.aln --check") (list 0 0))
+        (progn (print "[FAIL] examples/media/render_showcase_gif.aln --check") (show (at r 1) (at r 2)) (list 1 0)))))
+)
