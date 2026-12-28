@@ -14,15 +14,22 @@
 ;;;          Writes the portable-C NV21 frame and RGBA raster the camera bench pins by digest, then prints the
 ;;;          digests of both and of libyuv's own conversion back.
 ;;;
-;;; Nothing timed runs here. The camera stages and their input frame stay in bench/media/c/yuv_arm.c, because that
-;;; loop is the rival the benchmark measures. This file parses the arguments, makes the golden data, dumps and
-;;; hashes the frame, and reports the samples.
+;;; Nothing timed runs here. The camera stages stay in bench/media/c/yuv_arm.c, because that loop is the rival the
+;;; benchmark measures, and it still owns the warm-up, the samples allocation and every repetition in the order the
+;;; C program had. This file parses the arguments, loads and converts the input frame the stages share, makes the
+;;; golden data, dumps and hashes the frame, and reports the samples. The frame's buffers are allocated in the
+;;; order and sizes the C program allocated them, and the timed loop frees them.
+
+(import arm_args :as aa)
 
 ;; libc and libyuv's public conversions. The name of a pointer parameter stands for its C type in golden_build.aln,
 ;; which compiles a prototype for each declaration below against the headers.
 (extern-c c-exit "exit" ((code i32)) -> void)
 (extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
 (extern-c c-free "free" ((block c-ptr)) -> void)
+(extern-c c-fopen "fopen" ((path c-ptr) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((stream c-ptr)) -> i32)
+(extern-c c-fread "fread" ((block c-ptr) (size u64) (count u64) (stream c-ptr)) -> u64)
 (extern-c c-mask-cpu-flags "MaskCpuFlags" ((flags i32)) -> i32)
 (extern-c c-i444-to-abgr "I444ToABGR"
           ((plane-y c-ptr) (sy i32) (plane-u c-ptr) (su i32) (plane-v c-ptr) (sv i32) (plane-mut c-ptr) (sd i32) (w i32)
@@ -30,18 +37,20 @@
           -> i32)
 (extern-c c-nv21-to-abgr "NV21ToABGR"
           ((plane-y c-ptr) (sy i32) (plane-vu c-ptr) (svu i32) (plane-mut c-ptr) (sd i32) (w i32) (h i32)) -> i32)
+(extern-c c-raw-to-argb "RAWToARGB" ((rgb c-ptr) (sr i32) (argb-mut c-ptr) (sd i32) (w i32) (h i32)) -> i32)
+(extern-c c-argb-to-abgr "ARGBToABGR" ((argb c-ptr) (sr i32) (plane-mut c-ptr) (sd i32) (w i32) (h i32)) -> i32)
+(extern-c c-abgr-to-i420 "ABGRToI420"
+          ((rgba c-ptr) (sr i32) (dst-y c-ptr) (sy i32) (dst-u c-ptr) (su i32) (dst-v c-ptr) (sv i32) (w i32) (h i32))
+          -> i32)
+(extern-c c-i420-to-nv21 "I420ToNV21"
+          ((plane-y c-ptr) (sy i32) (plane-u c-ptr) (su i32) (plane-v c-ptr) (sv i32) (dst-y c-ptr) (sdy i32)
+           (dst-vu c-ptr) (sdvu i32) (w i32) (h i32))
+          -> i32)
 
-;; bench/media/c/yuv_arm.c: the timed stages and the input frame they share.
-(extern-c m-yuv-time "media_yuv_time" ((stage c-ptr) (path c-ptr) (reps i32) (fresh i32)) -> c-ptr)
-(extern-c m-yuv-bytes "media_yuv_bytes" () -> i64)
-(extern-c m-yuv-width "media_yuv_width" () -> i64)
-(extern-c m-yuv-height "media_yuv_height" () -> i64)
-(extern-c m-yuv-channels "media_yuv_channels" () -> i64)
+;; bench/media/c/yuv_arm.c: the timed stages, which take the frame and free it.
+(extern-c m-yuv-time "media_yuv_time"
+          ((stage c-ptr) (rgba c-ptr) (plane-y c-ptr) (plane-vu c-ptr) (bytes i64) (reps i32) (fresh i32)) -> c-ptr)
 (extern-c m-yuv-sink "media_yuv_sink" () -> i64)
-(extern-c m-yuv-rgba "media_yuv_rgba" () -> c-ptr)
-(extern-c m-yuv-y "media_yuv_y" () -> c-ptr)
-(extern-c m-yuv-vu "media_yuv_vu" () -> c-ptr)
-(extern-c m-yuv-load-frame "media_yuv_load_frame" ((path c-ptr)) -> void)
 
 ;; The photo raster every stage and the dump start from.
 (def- width () -> i64 1920)
@@ -101,26 +110,44 @@
       nil
       (let* ((ok (write-windows fd p 0 n)) (closed (fx= (fd-close fd) 0))) (and ok closed)))))
 
-;; True for the whitespace atoi skips before a number.
-(def- space-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
-;; The first index at or after i that is not whitespace.
-(def- skip-space ((s str) (i i64)) -> i64
-  (if (and (fx< i (len s)) (space-p (byte s i))) (skip-space s (fx+ i 1)) i))
-;; The digits from i on as a magnitude, held above any repetition count a run could survive once it passes it.
-;; Holding it is what keeps a hundred-digit argument a huge one instead of the overflow atoi left undefined.
-(def- digits ((s str) (i i64) (acc i64)) -> i64
-  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-    (digits s (fx+ i 1) (if (fx> acc 100000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
-    acc))
+;; The photo raster in libyuv's naming: RGB bytes are "RAW" and RGBA bytes are "ABGR", so the RGBA raster and the
+;; NV21 planes below are what every stage and the dump start from.
+(struct Frame (rgba int) (y int) (vu int))
 
-;; One repetition count, read the way atoi read it: leading whitespace, an optional sign, then digits until the
-;; first byte that isn't one. The C loop refuses a count below 1.
-(def- atoi ((s str)) -> i64
-  (let* ((i0 (skip-space s 0))
-         (sign (cond ((and (fx< i0 (len s)) (fx= (byte s i0) 45)) -1)
-                     ((and (fx< i0 (len s)) (fx= (byte s i0) 43)) 1)
-                     (t 0))))
-    (fx* (if (fx< sign 0) -1 1) (digits s (if (fx= sign 0) i0 (fx+ i0 1)) 0))))
+;; Loads the RGB raster and derives the RGBA and NV21 inputs, both conversions outside the timed region. The
+;; stream and the buffers come in exactly the order the C program opened and allocated them, fopen buffer
+;; included, because a different sequence shifted the alignment of the first timed destination. A file that
+;; won't open or won't give the whole raster ends the run with its message.
+(def- load-frame ((path int)) -> Frame (!io !ffi)
+  (let* ((w (width)) (h (height)) (f (c-fopen path "rb"))
+         (rgb (mem-zero (fx* (fx* w h) 3))) (argb (mem-zero (fx* (fx* w h) 4))))
+    (need (and (not (= f 0)) (= (c-fread rgb 1 (fx* (fx* w h) 3) f) (fx* (fx* w h) 3)))
+          "cannot read the 1920x1080 RGB raster")
+    (c-fclose f)
+    (let* ((rgba (mem-zero (fx* (fx* w h) 4))) (y (mem-zero (fx* w h))) (vu (mem-zero (fx/ (fx* w h) 2)))
+           (u (mem-zero (fx/ (fx* w h) 4))) (v (mem-zero (fx/ (fx* w h) 4))))
+      (need (and (fx= (c-raw-to-argb rgb (fx* w 3) argb (fx* w 4) w h) 0)
+                 (fx= (c-argb-to-abgr argb (fx* w 4) rgba (fx* w 4) w h) 0)
+                 (fx= (c-abgr-to-i420 rgba (fx* w 4) y w u (fx/ w 2) v (fx/ w 2) w h) 0)
+                 (fx= (c-i420-to-nv21 y w u (fx/ w 2) v (fx/ w 2) y w vu w w h) 0))
+            "libyuv input conversion failed")
+      (c-free rgb)
+      (c-free argb)
+      (c-free u)
+      (c-free v)
+      (make-frame rgba y vu))))
+
+;; What one stage writes: its bytes and the geometry the sample line reports.
+(struct Shape (bytes i64) (ow i64) (oh i64) (ch i64))
+
+;; The shape of a stage, or the run ends. The C loop still chooses the call by name inside the timer, exactly as
+;; it did when the whole arm was C.
+(def- shape-of ((stage str)) -> Shape (!io !ffi)
+  (cond ((equal stage "nv21-rgba") (make-shape (fx* (fx* (width) (height)) 4) (width) (height) 4))
+        ((equal stage "bilinear-720p") (make-shape (fx* (fx* 1280 720) 4) 1280 720 4))
+        ((equal stage "box-480x270") (make-shape (fx* (fx* 480 270) 4) 480 270 4))
+        ((equal stage "rgba-gray") (make-shape (fx* (width) (height)) (width) (height) 1))
+        (t (progn (die "unknown stage") (make-shape 0 0 0 0)))))
 
 ;; Samples i..reps-1 appended to sb, comma separated.
 (def- samples-go ((sb !strbuf) (t int) (i i64) (reps i64)) -> !strbuf !ffi
@@ -129,16 +156,19 @@
     (samples-go (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") (str (word t (fx* i 8))))) t (fx+ i 1) reps)))
 
 ;; One timed stage: the C loop does the work, and the line it prints is assembled here.
-(def- time-mode ((args (list str))) -> i64 (!io !ffi)
-  (let* ((reps (atoi (nth 3 args))) (stage (to-cstr (nth 1 args))) (path (to-cstr (nth 2 args)))
-         (t (m-yuv-time stage path reps (if (equal (nth 4 args) "fresh") 1 0))))
-    (print (cat "ns=" (strbuf-to-str (samples-go (strbuf-new (fx* reps 12)) t 0 reps)) " bytes=" (str (m-yuv-bytes))
-                " meta=" (str (m-yuv-width)) "x" (str (m-yuv-height)) "x" (str (m-yuv-channels)) "x8 sink="
-                (str (m-yuv-sink))))
-    (c-free t)
-    (c-free stage)
-    (c-free path)
-    0))
+(def- time-mode ((args (list str))) -> i64 (!io !fs !ffi)
+  (let* ((reps (aa/atoi (nth 3 args))) (stage (to-cstr (nth 1 args))) (path (to-cstr (nth 2 args))))
+    (need (fx>= reps 1) "reps must be positive")
+    (let* ((fr (load-frame path)) (sh (shape-of (nth 1 args)))
+           (t (m-yuv-time stage (frame-rgba fr) (frame-y fr) (frame-vu fr) (shape-bytes sh) reps
+                          (if (equal (nth 4 args) "fresh") 1 0))))
+      (print (cat "ns=" (strbuf-to-str (samples-go (strbuf-new (fx* reps 12)) t 0 reps)) " bytes=" (str (shape-bytes sh))
+                  " meta=" (str (shape-ow sh)) "x" (str (shape-oh sh)) "x" (str (shape-ch sh)) "x8 sink="
+                  (str (m-yuv-sink))))
+      (c-free t)
+      (c-free stage)
+      (c-free path)
+      0)))
 
 ;; ------------------------------------------------------------------------------------------------ golden data
 ;; The Section 9.5 grid value k of 65: every 4th value, then 255.
@@ -199,8 +229,8 @@
 ;; frees the frame and the copies before the run ends.
 (def- dump-nv21-mode ((args (list str))) -> i64 (!io !fs !ffi)
   (c-mask-cpu-flags 1)
-  (let* ((path (to-cstr (nth 1 args))) (_1 (progn (m-yuv-load-frame path) 0))
-         (rgba (m-yuv-rgba)) (y (m-yuv-y)) (vu (m-yuv-vu))
+  (let* ((path (to-cstr (nth 1 args))) (fr (load-frame path))
+         (rgba (frame-rgba fr)) (y (frame-y fr)) (vu (frame-vu fr))
          (y-n (fx* (width) (height))) (vu-n (fx/ y-n 2)) (rgba-n (fx* y-n 4)) (nv (mem-zero (fx+ y-n vu-n)))
          (_2 (progn (ffi-memcpy nv y y-n) (ffi-memcpy (+ nv y-n) vu vu-n) 0))
          (nv-ok (write-blob-ok (nth 2 args) nv (fx+ y-n vu-n)))

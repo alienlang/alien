@@ -1,0 +1,42 @@
+;;; bench/media/arm_args.aln -- Decimal arguments for the media benchmark drivers, read the way the C programs read
+;;; them. media_arms.aln, yuv_arm.aln, wuffs_arm.aln and fault_tests.aln share this one scanner.
+
+(module arm_args
+  (export Scan scan-value scan-digits-at scan-end scan-int atoi)
+
+  ;; One scanned number: its signed value, where its digits start, and where they end.
+  (struct Scan (value i64) (digits-at i64) (end i64))
+
+  ;; True for the whitespace atoi and strtol skip before a number.
+  (def- space-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+  ;; The first index at or after i that is not whitespace.
+  (def- skip-space ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (space-p (byte s i))) (skip-space s (fx+ i 1)) i))
+
+  ;; The digits from i on as a magnitude, with the index they end at. The magnitude saturates at 2147483648, one
+  ;; past the largest signed 32-bit value, so every count the C programs could carry in an int reads back exactly
+  ;; (2000000000 included) and a hundred-digit argument stays a huge one instead of overflowing.
+  (def- digits ((s str) (i i64) (acc i64)) -> (pair i64 i64)
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (let ((next (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (digits s (fx+ i 1) (if (fx> next 2147483648) 2147483648 next)))
+      (cons acc i)))
+
+  ;; One decimal number scanned the way strtol scans it: leading whitespace, an optional sign, then digits. The
+  ;; value clamps to the signed 32-bit range the C int it replaces had, and callers that care can still see where
+  ;; the digits started and ended.
+  (def scan-int ((s str)) -> Scan
+    (let* ((i0 (skip-space s 0))
+           (sign (cond ((and (fx< i0 (len s)) (fx= (byte s i0) 45)) -1)
+                       ((and (fx< i0 (len s)) (fx= (byte s i0) 43)) 1)
+                       (t 0)))
+           (i1 (if (fx= sign 0) i0 (fx+ i0 1)))
+           (got (digits s i1 0))
+           (mag (car got)))
+      (make-scan (cond ((fx< sign 0) (fx- 0 mag))
+                       ((fx> mag 2147483647) 2147483647)
+                       (t mag))
+                 i1 (cdr got))))
+
+  ;; The value alone, which is what atoi gave the C programs.
+  (def atoi ((s str)) -> i64 (scan-value (scan-int s))))

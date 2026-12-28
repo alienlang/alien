@@ -538,7 +538,7 @@
            (d1 (cat durs (if first "" ",") (str (webp8/webpframe-duration-ms fr)))))
       (w8-anim-collect (cdr fs) (strbuf-push-str! sb (bytes-from-tvec b 0 (u8-vec-len b))) d1 nil))))
 
-;; Wave 8 differential oracle producer matching bench/media/c/vp8_portable_oracle.c stdout verbatim.
+;; Wave 8 differential oracle producer matching bench/media/vp8_portable_oracle.aln stdout verbatim.
 (def- run-w8-oracle ((file str) (submode str)) -> str (!fs-ro)
   (let ((raw (read-file file)) (lim (c/codec-default-limits)))
     (cond

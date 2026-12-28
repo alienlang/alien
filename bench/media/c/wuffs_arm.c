@@ -1,8 +1,9 @@
-// bench/media/c/wuffs_arm.c -- pinned Wuffs PNG decode arm of the mobile media benchmark (design Section 9).
+// bench/media/c/wuffs_arm.c -- what the pinned Wuffs PNG decode arm (bench/media/wuffs_arm.aln) still needs a C
+// compiler for (design Section 9): the header-only decoder and the loop that times it. Build with
+// -DWUFFS_SOURCE='"<path>/wuffs-v0.4.c"' (the pinned release/c file).
 //
-// Usage: wuffs_arm <file.png> <reps> [out]
-// Prints "ns=<sample,...> bytes=<decoded bytes> meta=WxHxCHANNELSx8" after one untimed warm-up (which also writes [out]).
-// Build with -DWUFFS_SOURCE='"<path>/wuffs-v0.4.c"' (the pinned release/c file).
+// wuffs_arm.aln reads the input and reports the samples. The warm-up, its output write, the samples allocation and
+// the repetitions stay here in the order the C program had, because that loop is the rival being measured.
 //
 // The decode boundary of Section 9.3 is timed: decoder allocation, the configuration decode, the limit checks,
 // the work and pixel buffer allocations, the frame decode, and the decoder and work buffer release. Wuffs itself
@@ -22,7 +23,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <time.h>
 
 #define MAX_DIM 16384u
@@ -106,22 +106,21 @@ static uint8_t *decode(const uint8_t *d, size_t n, size_t *outlen, const char **
   return pix;
 }
 
-int main(int argc, char **argv) {
-  if (argc != 3 && argc != 4) die("usage: wuffs_arm <file.png> <reps> [out]");
-  FILE *f = fopen(argv[1], "rb");
-  if (!f || fseek(f, 0, SEEK_END)) die("cannot open input");
-  long sz = ftell(f);
-  if (sz < 0 || fseek(f, 0, SEEK_SET)) die("cannot size input");
-  uint8_t *d = malloc((size_t)sz ? (size_t)sz : 1);
-  if (!d || fread(d, 1, (size_t)sz, f) != (size_t)sz) die("cannot read input");
-  fclose(f);
-  int reps = atoi(argv[2]);
+// One timed invocation: the untimed warm-up, which also writes the optional output, then the samples allocation
+// and the repetitions. The decoded bytes and geometry stay in globals with typed getters, so the driver allocates
+// no result record before the first clock call.
+static int64_t wuffs_bytes;
+
+int64_t media_wuffs_bytes(void) { return wuffs_bytes; }
+const char *media_wuffs_meta(void) { return meta; }
+
+uint64_t *media_wuffs_time(const uint8_t *d, int64_t n, int reps, const char *out) {
   size_t ol = 0;
   const char *why = "";
-  uint8_t *px = decode(d, (size_t)sz, &ol, &why);
+  uint8_t *px = decode(d, (size_t)n, &ol, &why);
   if (!px) die(why);
-  if (argc == 4) {
-    FILE *o = fopen(argv[3], "wb");
+  if (out) {
+    FILE *o = fopen(out, "wb");
     if (!o || fwrite(px, 1, ol, o) != ol || fclose(o)) die("cannot write output");
   }
   free(px);
@@ -129,13 +128,11 @@ int main(int argc, char **argv) {
   if (!t) die("harness allocation failed");
   for (int r = 0; r < reps; r++) {
     uint64_t a = now_ns();
-    px = decode(d, (size_t)sz, &ol, &why);
+    px = decode(d, (size_t)n, &ol, &why);
     t[r] = now_ns() - a;
     if (!px) die(why);
     free(px);
   }
-  printf("ns=");
-  for (int i = 0; i < reps; i++) printf(i ? ",%llu" : "%llu", (unsigned long long)t[i]);
-  printf(" bytes=%zu meta=%s\n", ol, meta);
-  return 0;
+  wuffs_bytes = (int64_t)ol;
+  return t;
 }

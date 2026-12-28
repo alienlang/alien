@@ -1,0 +1,11 @@
+;;; bench/media/jpeg_scalar/jpeg_simd_probe.aln -- The SIMD answer for a build without SIMD.
+;;;
+;;; arms_build.aln puts this directory on the library path when the caller built libjpeg-turbo scalar, as the
+;;; sanitized flavor always does. Nothing here names a probe symbol, so a scalar archive that lacks them still
+;;; links and no other library in the process can make the answer look like SIMD.
+
+(module jpeg_simd_probe
+  (export jpeg-simd)
+
+  ;; A scalar build has no usable SIMD paths.
+  (def jpeg-simd () -> bool !ffi nil))

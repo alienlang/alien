@@ -1,0 +1,87 @@
+;;; bench/media/wuffs_arm.aln -- the pinned Wuffs PNG decode arm of the mobile media benchmark (design Section 9).
+;;; bench/media/run.aln builds it through bench/media/arms_build.aln, which checks every C declaration below against
+;;; the pinned headers and the boundary file.
+;;;
+;;; Usage: wuffs_arm <file.png> <reps> [out]
+;;; Prints "ns=<sample,...> bytes=<decoded bytes> meta=WxHxCHANNELSx8" after one untimed warm-up (which also writes
+;;; [out]).
+;;;
+;;; Nothing timed runs here. Wuffs is header-only, so bench/media/c/wuffs_arm.c keeps the decoder together with the
+;;; warm-up, the output write, the samples allocation and the repetitions, in exactly the order the C program had,
+;;; because that loop is the rival the benchmark measures. This file reads the input and reports the samples.
+
+(import arm_args :as aa)
+
+;; libc. The name of a pointer parameter stands for its C type in golden_build.aln, which compiles a prototype for
+;; each declaration below against the headers.
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-malloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((block c-ptr)) -> void)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((stream c-ptr)) -> i32)
+(extern-c c-fseek "fseek" ((stream c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-ftell "ftell" ((stream c-ptr)) -> i64)
+(extern-c c-fread "fread" ((block c-ptr) (size u64) (count u64) (stream c-ptr)) -> u64)
+
+;; bench/media/c/wuffs_arm.c: the timed decode. A failure there ends the process with the message the C program had.
+(extern-c m-wuffs-time "media_wuffs_time" ((png-bytes c-ptr) (n i64) (reps i32) (out-path c-ptr)) -> c-ptr)
+(extern-c m-wuffs-bytes "media_wuffs_bytes" () -> i64)
+(extern-c m-wuffs-meta "media_wuffs_meta" () -> c-ptr)
+
+;; End the process the way the C program did: a prefixed message on stderr and exit code 2.
+(def- die ((m str)) -> i64 (!io !ffi)
+  (print-err (cat "wuffs_arm: " m))
+  (c-exit 2)
+  0)
+
+;; Die with msg unless ok. msg is evaluated only then.
+(defmacro need (ok msg)
+  `(if ,ok 0 (die ,msg)))
+
+;; An i64 word of foreign memory.
+(def- word ((p int) (off i64)) -> i64 !ffi (int (ffi-read-i64 p off)))
+
+;; Bytes in foreign memory, with their length.
+(struct Blob (d int) (n i64))
+
+;; A whole input in foreign memory, sized by seeking to its end as the C program did, so a pipe still reads as a
+;; seek failure and a directory as a short read. Zero bytes still get a block.
+(def- read-blob ((path str)) -> Blob (!io !ffi)
+  (let ((f (c-fopen path "rb")))
+    (need (and (not (= f 0)) (fx= (c-fseek f 0 2) 0)) "cannot open input")
+    (let ((n (c-ftell f)))
+      (need (and (fx>= n 0) (fx= (c-fseek f 0 0) 0)) "cannot size input")
+      (let ((d (c-malloc (if (fx= n 0) 1 n))))
+        (need (and (not (= d 0)) (= (c-fread d 1 n f) n)) "cannot read input")
+        (c-fclose f)
+        (make-blob d n)))))
+
+;; Samples i..reps-1 appended to sb, comma separated. A count below one prints none, as it did in C.
+(def- samples-go ((sb !strbuf) (t int) (i i64) (reps i64)) -> !strbuf !ffi
+  (if (fx>= i reps)
+    sb
+    (samples-go (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") (str (word t (fx* i 8))))) t (fx+ i 1) reps)))
+
+;; s as a NUL-terminated copy in foreign memory, or 0 when there is no output path.
+(def- out-cstr ((args (list str))) -> int (!io !ffi)
+  (if (fx< (len args) 3)
+    0
+    (let* ((s (nth 2 args)) (p (c-malloc (fx+ (len s) 1))))
+      (need (not (= p 0)) "harness allocation failed")
+      (ffi-write-bytes p (len s) s)
+      (ffi-write-u8 p (len s) 0)
+      p)))
+
+;; Entry: one input, one repetition count, and an optional output the warm-up writes.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (not (or (fx= (len args) 2) (fx= (len args) 3)))
+      (die "usage: wuffs_arm <file.png> <reps> [out]")
+      (let* ((b (read-blob (nth 0 args))) (reps (aa/atoi (nth 1 args))) (out (out-cstr args))
+             (t (m-wuffs-time (blob-d b) (blob-n b) reps out)))
+        (print (cat "ns=" (strbuf-to-str (samples-go (strbuf-new 64) t 0 reps)) " bytes=" (str (m-wuffs-bytes))
+                    " meta=" (or (ffi-read-cstr (m-wuffs-meta) 64) "")))
+        (c-free t)
+        (c-free out)
+        (c-free (blob-d b))
+        0))))

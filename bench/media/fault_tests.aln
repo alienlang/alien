@@ -22,6 +22,7 @@
 ;;; production track, so no test has to reach into a global the oracle itself could then inherit.
 
 (import oracle_core :as o)
+(import arm_args :as aa)
 
 (extern-c c-fail-arm "media_fail_arm" ((countdown i64) (kind i64)) -> void)
 (extern-c c-fail-disarm "media_fail_disarm" () -> void)
@@ -357,33 +358,11 @@
            (o/put-u8 px (fx+ (fx* 4 i) 3) (if (fx= (fxmod i 3) 0) 128 255))
            (raw-pixels px w pixels (fx+ i 1)))))
 
-;; A decimal integer the way atoi read it: leading blanks, an optional sign, then digits until something else.
-(def- atoi-of ((text str)) -> i64
-  (atoi-sign text (atoi-blanks text 0)))
-
-;; The index after any leading blanks.
-(def- atoi-blanks ((text str) (i i64)) -> i64
-  (if (and (fx< i (len text)) (or (fx= (byte text i) 32) (and (fx>= (byte text i) 9) (fx<= (byte text i) 13))))
-    (atoi-blanks text (fx+ i 1))
-    i))
-
-;; The signed digits from i on.
-(def- atoi-sign ((text str) (i i64)) -> i64
-  (cond ((and (fx< i (len text)) (fx= (byte text i) 45)) (fx- 0 (atoi-digits text (fx+ i 1) 0)))
-        ((and (fx< i (len text)) (fx= (byte text i) 43)) (atoi-digits text (fx+ i 1) 0))
-        (t (atoi-digits text i 0))))
-
-;; The digits from i on, folded into acc.
-(def- atoi-digits ((text str) (i i64) (acc i64)) -> i64
-  (if (and (fx< i (len text)) (fx>= (byte text i) 48) (fx<= (byte text i) 57))
-    (atoi-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48)))
-    acc))
-
 ;; One fault test, named exactly as run.aln calls it.
 (def main () -> i64 (!io !ffi)
   (let* ((args (cdr (sys-argv))) (n (len args)) (name (if (fx= n 0) "" (car args))))
     (cond ((and (fx= n 1) (equal name "precedence")) (t-precedence))
-          ((and (fx= n 4) (equal name "mkraw")) (mkraw (nth 1 args) (atoi-of (nth 2 args)) (atoi-of (nth 3 args))))
+          ((and (fx= n 4) (equal name "mkraw")) (mkraw (nth 1 args) (aa/atoi (nth 2 args)) (aa/atoi (nth 3 args))))
           ((and (fx= n 3) (equal name "mkztxt"))
            (let* ((in (slurp (nth 1 args))) (z (with-ztxt (o/Buf-p in) (o/Buf-n in) 4096))
                   (wrote (o/write-bytes-file (nth 2 args) (o/Buf-p z) (o/Buf-n z))))

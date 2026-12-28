@@ -6,10 +6,13 @@
 ;;;
 ;;; It links libwebp 1.6.0 compiled with -DWEBP_DISABLE_SIMD, clears VP8GetCPUInfo before any libwebp call and turns
 ;;; alpha dithering off, so the reference is the portable path rather than whichever SIMD this host happens to have.
-;;; bench/media/c/vp8_portable_oracle.c keeps only that global and the layout assertions for the public structs this
-;;; file addresses through typed FFI. Nothing here calls an Alien decoder.
+;;; Typed FFI names functions, not globals, so w8_oracle.aln exports that one symbol from the static archive and this
+;;; file finds it with dlsym, refusing to run when it can't. vp8_abi.aln holds the layout of every public struct
+;;; addressed here, and the build asserts those tables against the pinned headers. Nothing here calls an Alien decoder.
 
-(extern-c c-disable-cpu-info "media_vp8_disable_cpu_info" () -> void)
+(import vp8_abi :as a)
+
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -32,6 +35,20 @@
 (extern-c anim-next "WebPAnimDecoderGetNext" ((dec c-ptr) (buf c-ptr) (timestamp c-ptr)) -> i32)
 (extern-c c-exit "exit" ((code i32)) -> void)
 (extern-c anim-delete "WebPAnimDecoderDelete" ((dec c-ptr)) -> void)
+
+;; Clears libwebp's VP8GetCPUInfo before any libwebp call, so the decoder takes its portable path on every host. A
+;; missing symbol ends the run, because a reference that quietly kept this host's SIMD wouldn't be one.
+(def- disable-cpu-info () -> i64 (!io !ffi)
+  (let ((p (c-dlsym 0 "VP8GetCPUInfo")))
+    (if (= p 0)
+      (progn (print-err "vp8_portable_oracle: VP8GetCPUInfo isn't exported by this binary, so the portable path can't be forced")
+             (c-exit 2) 0)
+      (progn (ffi-write-ptr p 0 0) 0))))
+
+;; A field of the output buffer nested in a WebPDecoderConfig, and one of its options.
+(defmacro cfg-out (name) `(fx+ (a/off-of "WebPDecoderConfig" "output") (a/off-of "WebPDecBuffer" ,name)))
+;; A field of the options nested in a WebPDecoderConfig.
+(defmacro cfg-opt (name) `(fx+ (a/off-of "WebPDecoderConfig" "options") (a/off-of "WebPDecoderOptions" ,name)))
 
 ;; A small scratch block the C arm kept on its stack, or the run's allocation-failure status.
 (def- need ((p int)) -> int !ffi (if (= p 0) (progn (c-exit 2) p) p))
@@ -135,21 +152,22 @@
 
 ;; Stage 2: the portable RGBA decode, with fancy upsampling on and both dithering strengths at zero.
 (def- mode-rgba ((data int) (n i64) (out-path str)) -> i64 (!io !ffi)
-  (let ((cfg (need (c-calloc 1 240))))
-    (if (fx= (webp-init-config cfg 528) 0)
+  (let ((cfg (need (c-calloc 1 (a/size-of "WebPDecoderConfig")))))
+    (if (fx= (webp-init-config cfg (a/const-of "WEBP_DECODER_ABI_VERSION")) 0)
       (progn (c-free data) (c-free cfg) 2)
-      (progn (ffi-write-i32 cfg 40 1)
-             (ffi-write-i32 cfg 164 0)
-             (ffi-write-i32 cfg 204 0)
-             (ffi-write-i32 cfg 212 0)
+      (progn (ffi-write-i32 cfg (cfg-out "colorspace") (a/const-of "MODE_RGBA"))
+             (ffi-write-i32 cfg (cfg-opt "no_fancy_upsampling") 0)
+             (ffi-write-i32 cfg (cfg-opt "dithering_strength") 0)
+             (ffi-write-i32 cfg (cfg-opt "alpha_dithering_strength") 0)
              (let ((st (webp-decode data n cfg)))
                (c-free data)
-               (if (not (fx= st 0))
+               (if (not (fx= st (a/const-of "VP8_STATUS_OK")))
                  (progn (print-err (cat "WebPDecode failed (" (str st) ")")) (c-free cfg) 1)
-                 (let* ((w (word cfg 44)) (h (word cfg 48)) (tot (fx* w (fx* h 4)))
-                        (hex (sha-hex (ffi-read-ptr cfg 56) tot))
-                        (ok (write-all out-path (ffi-read-ptr cfg 56) tot)))
-                   (webp-free-buffer (ffi-ptr-add cfg 40))
+                 (let* ((w (word cfg (cfg-out "width"))) (h (word cfg (cfg-out "height"))) (tot (fx* w (fx* h 4)))
+                        (rgba (ffi-read-ptr cfg (fx+ (cfg-out "u") (a/off-of "WebPRGBABuffer" "rgba"))))
+                        (hex (sha-hex rgba tot))
+                        (ok (write-all out-path rgba tot)))
+                   (webp-free-buffer (ffi-ptr-add cfg (a/off-of "WebPDecoderConfig" "output")))
                    (c-free cfg)
                    (if (fx= ok 0)
                      2
@@ -189,15 +207,15 @@
 
 ;; An animation's frames on disk, with its loop count, durations and digest on stdout.
 (def- mode-anim ((data int) (n i64) (out-path str)) -> i64 (!io !ffi)
-  (let ((opt (need (c-calloc 1 36))))
-    (if (fx= (anim-options-init opt 263) 0)
+  (let ((opt (need (c-calloc 1 (a/size-of "WebPAnimDecoderOptions")))))
+    (if (fx= (anim-options-init opt (a/const-of "WEBP_DEMUX_ABI_VERSION")) 0)
       (progn (c-free data) (c-free opt) 2)
-      (progn (ffi-write-i32 opt 0 1)
-             (ffi-write-i32 opt 4 0)
-             (let ((wd (need (c-calloc 1 16))))
-               (ffi-write-ptr wd 0 data)
-               (ffi-write-i64 wd 8 n)
-               (let ((dec (anim-new wd opt 263)))
+      (progn (ffi-write-i32 opt (a/off-of "WebPAnimDecoderOptions" "color_mode") (a/const-of "MODE_RGBA"))
+             (ffi-write-i32 opt (a/off-of "WebPAnimDecoderOptions" "use_threads") 0)
+             (let ((wd (need (c-calloc 1 (a/size-of "WebPData")))))
+               (ffi-write-ptr wd (a/off-of "WebPData" "bytes") data)
+               (ffi-write-i64 wd (a/off-of "WebPData" "size") n)
+               (let ((dec (anim-new wd opt (a/const-of "WEBP_DEMUX_ABI_VERSION"))))
                  (if (= dec 0)
                    (progn (c-free wd) (c-free opt) (c-free data) (print-err "WebPAnimDecoderNew failed") 1)
                    (anim-run data opt wd out-path dec))))))))
@@ -208,13 +226,14 @@
 
 ;; The animation once libwebp has a decoder for it.
 (def- anim-run ((data int) (opt int) (wd int) (out-path str) (dec int)) -> i64 (!io !ffi)
-  (let ((info (need (c-calloc 1 36))))
+  (let ((info (need (c-calloc 1 (a/size-of "WebPAnimInfo")))))
     (if (fx= (anim-info dec info) 0)
       (anim-done data opt wd info dec 1)
       (let ((f (c-fopen out-path "wb")))
         (if (= f 0)
           (anim-done data opt wd info dec 2)
-          (let* ((w (word info 0)) (h (word info 4)) (loops (word info 8)) (frames (word info 16))
+          (let* ((w (word info (a/off-of "WebPAnimInfo" "canvas_width"))) (h (word info (a/off-of "WebPAnimInfo" "canvas_height")))
+                 (loops (word info (a/off-of "WebPAnimInfo" "loop_count"))) (frames (word info (a/off-of "WebPAnimInfo" "frame_count")))
                  (fbytes (fx* w (fx* h 4))) (slots (if (fx> frames 0) frames 1))
                  (all (c-malloc (if (fx> (fx* fbytes slots) 0) (fx* fbytes slots) 1)))
                  (durs (c-malloc (fx* 4 slots))))
@@ -232,7 +251,7 @@
                            (anim-done data opt wd info dec 0))))))))))))
 
 (def main () -> i64 (!io !ffi)
-  (c-disable-cpu-info)
+  (disable-cpu-info)
   (let ((args (sys-argv)))
     (if (not (fx= (len args) 4))
       (progn (print-err (cat "usage: " (car args) " <yuv|rgba|anim> <in.webp> <out>")) 2)

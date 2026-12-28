@@ -40,8 +40,11 @@
                                ("out-warns" . "int64_t *") ("fmt-buf" . "char *")
                                ("out-webp" . "uint8_t **") ("plane-y" . "const uint8_t *") ("plane-u" . "const uint8_t *")
                                ("plane-v" . "const uint8_t *") ("plane-vu" . "const uint8_t *")
-                               ("plane-mut" . "uint8_t *")
-                               ("stage" . "const char *") ("path" . "const char *")))
+                               ("plane-mut" . "uint8_t *") ("rgb" . "const uint8_t *") ("argb" . "const uint8_t *")
+                               ("argb-mut" . "uint8_t *") ("dst-y" . "uint8_t *") ("dst-u" . "uint8_t *")
+                               ("dst-v" . "uint8_t *") ("dst-vu" . "uint8_t *")
+                               ("stage" . "const char *") ("path" . "const char *") ("stream" . "FILE *")
+                               ("png-bytes" . "const uint8_t *")))
                  '(nil . nil)))
         (error (cat "golden_build: no C type for pointer parameter " name))))
 
@@ -58,7 +61,7 @@
       ((eq ty 'i64) "int64_t")
       ((eq ty 'f32) "float")
       ((eq ty 'f64) "double")
-      ((and (eq ty 'u64) (member sym (list "malloc" "calloc" "realloc" "WebPDecodeRGBA" "WebPEncodeRGBA"))) "size_t")
+      ((and (eq ty 'u64) (member sym (list "malloc" "calloc" "realloc" "fread" "WebPDecodeRGBA" "WebPEncodeRGBA"))) "size_t")
       ((and (eq ty 'u64) (member sym (list "crc32" "adler32" "deflateBound"))) "uLong")
       ((and (eq ty 'u32) (member sym (list "crc32" "adler32"))) "uInt")
       ((eq ty 'u64) "uint64_t")
@@ -70,12 +73,12 @@
   (def- return-type ((sym str) (ty any)) -> str
     (cond
       ((not (eq ty 'c-ptr)) (c-type sym "" ty))
-      ((member sym (list "zlibVersion" "media_png_version" "media_arms_meta" "media_arms_jpeg_error" "media_arms_png_write_warning")) "const char *")
+      ((member sym (list "zlibVersion" "media_png_version" "media_arms_meta" "media_arms_jpeg_error" "media_arms_png_write_warning" "media_wuffs_meta")) "const char *")
+      ((equal sym "fopen") "FILE *")
       ((equal sym "WebPDecodeRGBA") "uint8_t *")
       ((equal sym "media_jpeg_decode") "unsigned char *")
-      ((member sym (list "media_yuv_rgba" "media_yuv_y" "media_yuv_vu")) "uint8_t *")
       ((member sym (list "media_time_dec_png" "media_time_enc_png" "media_time_dec_webp" "media_time_enc_webp"
-                         "media_time_dec_jpeg" "media_time_enc_jpeg" "media_yuv_time")) "uint64_t *")
+                         "media_time_dec_jpeg" "media_time_enc_jpeg" "media_yuv_time" "media_wuffs_time")) "uint64_t *")
       ((member sym (list "media_webp_memory_write" "media_arms_webp_memory_write")) "WebPWriterFunction")
       (t "void *")))
 
@@ -132,19 +135,27 @@
           r
           (error (cat "bench/media: the build exited 0 without writing " out))))))
 
+  ;; The --lib-dir flags for dirs, in order.
+  (def- lib-dir-flags ((dirs (list str))) -> (list str)
+    (if (null dirs) nil (append (list "--lib-dir" (car dirs)) (lib-dir-flags (cdr dirs)))))
+
   ;; Checks what the Alien program at src assumes about C, compiling boundary with the caller's defines and include
-  ;; flags so the check sees the configuration that will really be built. The declarations come from --expand-macros.
-  (def check-boundary ((root str) (cc str) (alien str) (defines (list str)) (inc (list str)) (boundary str) (src str))
+  ;; flags so the check sees the configuration that will really be built. The declarations come from --expand-macros,
+  ;; which takes the same library directories the driver build does, so a module the caller selected there is the
+  ;; one whose declarations get checked here.
+  (def check-boundary ((root str) (cc str) (alien str) (defines (list str)) (inc (list str)) (dirs (list str))
+                       (boundary str) (src str))
       -> str (!exec !try)
     (step root (append (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wno-unused-function" "-fsyntax-only") defines)
                        (append inc (list "-x" "c" "-")))
-          (check-text boundary (step root (list alien "--expand-macros" "--lib-dir" "lib" "--file" src) ""))))
+          (check-text boundary
+                      (step root (append (append (list alien "--expand-macros") (lib-dir-flags dirs)) (list "--file" src)) ""))))
 
   ;; Checks the generator against the headers, compiles it, and links it into out against libs, which are the static
   ;; libraries and allocation hooks every encode-capable arm links.
   (def build-golden-gen ((root str) (cc str) (alien str) (deps str) (prefix str) (libs (list str)) (out str)) -> str
       (!fs !fs-ro !exec !try)
-    (check-boundary root cc alien nil (includes deps prefix) "golden_gen.c" "bench/media/golden_gen.aln")
+    (check-boundary root cc alien nil (includes deps prefix) (list "lib") "golden_gen.c" "bench/media/golden_gen.aln")
     (build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
                            "bench/media/golden_gen.aln" "--out-obj" (cat out ".o"))
                 (cat out ".o"))
