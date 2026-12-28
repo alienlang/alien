@@ -327,10 +327,11 @@
       (u8-vec-copy-str (u8-vec-set-u32 b0 (fx+ tail (fx+ 512 (fxshl (byte alpha 0) 2))) 4294967295) tail alpha)))
 
   ;; Zero-alloc-reuse block parser: writes n (tail+1536), orig (1544), rand (1552), end (1560), status (1576: 0=ok, 1..9=err).
+  ;; Rejects a missing randomization bit even when later header fields fall inside the source.
   (def parse-block-reuse ((s str) (p i64) (bwt-cap i64) (reuse !u8-vec)) -> !u8-vec
     (let ((rand (bits/read-bits s p 1)) (orig (bits/read-bits s (fx+ p 1) 24))
           (mask (bits/read-bits s (fx+ p 25) 16)))
-      (if (or (fx< mask 0) (fx>= orig bwt-cap)) (mark-sym-err reuse 4)
+      (if (or (fx< rand 0) (fx< mask 0) (fx>= orig bwt-cap)) (mark-sym-err reuse 4)
         (match (bitmap s (fx+ p 41) mask (strbuf-new 0))
           ((out/Invalid _) (mark-sym-err reuse 5))
           ((out/Decoded alpha q)

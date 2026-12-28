@@ -16,6 +16,11 @@
 ;;;
 ;;; Runs with --strict-types --caps none.
 (import compress.bzip2 :as bz)
+(import compress.bzip2_decode :as dec)
+(import compress.bzip2_huffman :as huff)
+(import compress.bzip2_bits :as bb)
+(import compress.bzip2_rle :as rle)
+(import compress_output :as co)
 (import compress.codec_limits :as lim)
 (import compress_bytes :as b)
 (import result :as res)
@@ -482,6 +487,115 @@
          (reject "level 10 encode" (bz/bzip2-encode-opts text 10 (lim/default-limits))
                  "bzip2: invalid block level"))))
 
+;; Invalid direct Huffman calls return a completely empty model, never an indexed-read exception.
+(def- empty-model ((syms i32-vec) (n i64) (alpha i64)) -> bool
+  (let ((m (huff/fit syms n alpha)))
+    (and (fx= (huff/model-groups m) 0) (fx= (i32-vec-len (huff/model-codes m)) 0)
+         (equal (huff/model-selectors m) ""))))
+
+;; Sweeps sentinel-prefixed vector lengths and counts on both sides of the last readable symbol.
+(def- huffman-counts ((size i64) (n i64)) -> bool
+  (cond ((fx= size 6) t)
+        ((fx= n 8) (huffman-counts (fx+ size 1) -2))
+        (t (and (if (or (fx< n 0) (fx>= n size)) (empty-model (i32-vec-make size 0) n 2)
+                    (let ((m (huff/fit (i32-vec-make size 0) n 2)))
+                      (and (fx= (huff/model-groups m) 2) (fx= (i32-vec-len (huff/model-codes m)) 4)
+                           (fx= (len (huff/model-selectors m)) (fx/ (fx+ n 49) 50)))))
+                (huffman-counts size (fx+ n 1))))))
+
+;; Pins fixnum extrema, alphabet limits, ignored sentinel, and the last symbol's checked index.
+(def- direct-huffman () -> bool
+  (let ((mx 1152921504606846975) (mn -1152921504606846976)
+        (s (i32-vec-from-list (list -99 0 257))))
+    (and (huffman-counts 0 -2)
+         (empty-model (i32-vec-make 0 0) mx 2)
+         (empty-model (i32-vec-make 1 0) mx 2)
+         (empty-model s mx 258) (empty-model s (fx- mx 1) 258)
+         (empty-model s mn 258) (empty-model s -1 258)
+         (empty-model s 2 mn) (empty-model s 2 mx)
+         (empty-model s 2 1) (empty-model s 2 259)
+         (empty-model s 3 258) (empty-model s 2 257)
+         (empty-model (i32-vec-from-list (list 0 0 -1)) 2 258)
+         (fx= (huff/model-groups (huff/fit s 2 258)) 2)
+         (fx= (huff/model-groups (huff/fit (i32-vec-from-list (list 99 1)) 1 2)) 2))))
+
+;; All parser adapters must preserve the exact header diagnostic, including the raw reusable-buffer status.
+(def- bad-direct-header ((s str) (p i64) (cap i64)) -> bool
+  (let* ((msg "bzip2: invalid block header")
+         ((buf !u8-vec) (dec/parse-block-reuse s p cap (u8-vec-make 3200 165))))
+    (and (equal (dec/parse-block s p cap) (dec/ParsedErr msg))
+         (equal (dec/parse-block-u8 s p cap) (dec/ParsedU8Err msg))
+         (equal (dec/block s p cap 1024) (co/Invalid msg))
+         (fx= (u8-vec-len buf) 3200) (fx= (u8-vec-ref buf 0) 165)
+         (fx= (u8-vec-ref buf 3176) 4))))
+
+;; A missing flag at p=-1 must not turn into rand=-1 on an otherwise valid shifted block.
+(def- negative-headers ((s str) (p i64)) -> bool
+  (or (fx= p -42) (and (bad-direct-header s p 900000) (negative-headers s (fx- p 1)))))
+
+;; A valid block at zero and at a shifted bit offset still returns exact bytes, histogram and cursor.
+(def- good-direct-block ((s str) (p i64) (end i64)) -> bool
+  (and (match (dec/parse-block s p 1)
+         ((dec/ParsedOk data orig rand q cnt)
+          (and (equal data "A") (fx= orig 0) (fx= rand 0) (fx= q end) (fx= (i32-vec-ref cnt 65) 1)))
+         ((dec/ParsedErr _) nil))
+       (equal (dec/block s p 1 1) (co/Decoded "A" end))))
+
+;; Dirty scratch of every meta-boundary size rejects a missing flag, then safely accepts a valid block.
+(def- reused-headers ((good str) (shifted str) (sizes (list i64))) -> bool
+  (if (null sizes) t
+    (let* (((bad !u8-vec) (dec/parse-block-reuse shifted -1 900000 (u8-vec-make (car sizes) 165)))
+           (st (u8-vec-ref bad (fx- (u8-vec-len bad) 24)))
+           ((ok !u8-vec) (dec/parse-block-reuse good 0 1 bad))
+           (tail (fx- (u8-vec-len ok) 1600)))
+      (and (fx= st 4) (fx= (u8-vec-ref ok (fx+ tail 1576)) 0)
+           (fx= (u8-vec-u56-at ok (fx+ tail 1536)) 1) (fx= (u8-vec-ref ok 0) 65)
+           (reused-headers good shifted (cdr sizes))))))
+
+;; Checks negative, wrapped and truncated header offsets plus exact and invalid BWT budgets.
+(def- direct-headers () -> bool
+  (let* ((raw (sub (blk-a "0010") 80 (len (blk-a "0010"))))
+         (good (pack raw)) (shifted (pack (sub raw 1 (len raw))))
+         (mx 1152921504606846975) (mn -1152921504606846976))
+    (and (negative-headers shifted -1)
+         (bad-direct-header good mn 1) (bad-direct-header good mx 1)
+         (bad-direct-header good (fx- mx 24) 1) (bad-direct-header good (fx- mx 40) 1)
+         (bad-direct-header good (fxshl (len good) 3) 1)
+         (bad-direct-header good 0 0) (bad-direct-header good 0 -1) (bad-direct-header good 0 mn)
+         (bad-direct-header "" 0 1) (bad-direct-header (sub good 0 5) 0 1)
+         (good-direct-block good 0 (len raw))
+         (good-direct-block (pack (cat "101" raw)) 3 (fx+ 3 (len raw)))
+         (good-direct-block (cat "X" good) 8 (fx+ 8 (len raw)))
+         (reused-headers good shifted (list 0 1 1615 1616 3200 4096)))))
+
+;; Existing bit/CRC and RLE entry guards must also tolerate fixnum extrema without wrapping or raising.
+(def- direct-bits-rle () -> bool
+  (let* ((mx 1152921504606846975) (mn -1152921504606846976)
+         (u (u8-vec-make 9 49)) (tab (bb/crc-table 9)) (lut (bb/make-rev-lut)))
+    (and (fx= (bb/read-bits "abcdefgh" mx 1) -1)
+         (fx= (bb/read-bits "abcdefgh" mn 1) -1)
+         (fx= (bb/read-bits "abcdefgh" 1 60) 877160056530717933)
+         (fx= (bb/read-bits "abcdefgh" 0 61) -1)
+         (fx= (bb/read-bits "abcdefgh" 0 mn) -1)
+         (fx= (bb/read-bits "abcdefgh" 0 mx) -1)
+         (fx= (bb/read-bits "abcdefgh" mx 0) 0)
+         (fx= (bb/crc32 "abcdefghi" mn mx tab) 0)
+         (fx= (bb/crc32-u8vec u 0 mx tab) 0)
+         (fx= (bb/crc32-u8vec-nibble u mn 9) 0)
+         (fx= (bb/crc32-hw-u8vec u 0 mx lut) 0)
+         (fx= (bb/crc32-hw-u8vec u 0 9 (u8-vec-make 255 0)) 0)
+         (equal (rle/encode "abc" mn mx) "abc")
+         (equal (rle/encode "abc" mx mn) "")
+         (equal (rle/encode-bounded "abcdefgh" mn mx mx) (cons "abcdefgh" 8))
+         (equal (rle/encode-bounded "abcdefgh" mx mn mx) (cons "" 8))
+         (equal (rle/decode "" nil mn) (res/Err "bzip2: output exceeds limit"))
+         (equal (rle/decode "AAAA" nil mx) (res/Err "bzip2: truncated RLE count"))
+         (equal (rle/decode (cat "AAAA" (bytes-byte 255)) nil 258) (res/Err "bzip2: output exceeds limit"))
+         (equal (rle/decode (cat "AAAA" (bytes-byte 255)) nil mx) (res/Ok (b/repeat-byte 65 259))))))
+
+;; Direct-entry boundaries share this execution runner with the wire matrix and reference fixtures.
+(def direct-apis () -> bool (and (direct-huffman) (direct-headers) (direct-bits-rle)))
+
 ;; Appends one oracle record (wire length, content digest, wire) to a batch.
 (def- oracle-one ((wire str) (plain str) (out !strbuf)) -> !strbuf
   (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out (bytes-u32 (len wire))) (sha256 plain)) wire))
@@ -530,5 +644,5 @@
 
 (def main () -> str
   (if (and (headers) (markers) (block-headers) (selectors) (huffman) (payloads)
-           (checksums) (sweeps) (valid))
+           (checksums) (sweeps) (valid) (direct-apis))
     "BZIP2_MALFORMED_MATRIX_OK 106_NAMED_CASES ALL_TESTS_PASSED" "FAIL bzip2_malformed_matrix"))
