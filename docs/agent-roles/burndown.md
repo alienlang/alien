@@ -10,6 +10,12 @@ Apply the [root rules](../../AGENTS.md) everywhere. The goal is **only bootstrap
 - Preserve only the four root exceptions. Thin boundaries include cold bootstrap, `tools/scripts/setup-deps.sh`, `install.sh`, `install.ps1`, `packaging/npm/cli/bin/alien.js`, `Makefile`, `tests/node_auth_check.sh`, native iOS/Android shells, DOM/Canvas glue, driver FFI under 1,500 lines and ticketed temporary ISA fallbacks with a retirement plan. No application logic in glue.
 - No net convertible non-`.aln` growth in lines or bytes. `make check-perf-guard-quick` enforces literal `+0` for `size.{tools,tests,examples}_non_aln.loc`. The one-line numerical allowance for `size.ext_ml_{h,cu,c}.loc` is not permission to grow. Ratchet `size.ext_ml.tu_bytes` and `size.ext_{touch,db_mobile,ml_mobile,other}.loc` down too. `size.tests.loc` growth from pure tests is `INFO` only.
 
+## Review Tier of a Burn-Down Batch
+
+- A commit takes the highest tier of all its paths. A batch that touches only files on the Tier 1 burn-down list needs one review from another family. One unlisted `ext/`, `tests/`, `lib/` or `tools/` file raises it to two reviews, and one Tier 3 path to three. The [review protocol](../agents/review.md) has all tiers.
+- **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../../tools/scripts/pre_push/tier1_burndown_allowlist.txt) is the only list of the leaf files that one review can land, by exact path. It is Tier 3 itself and is read from `--trusted-ref`, so a new wave first lands one Tier 3 commit that adds its paths. The [review protocol](../agents/review.md) has the rules.
+- **Tier 3 paths outside `lib/` and `src/` (any letter case):** `tests/crypto*`, `tests/security*`, `tests/ci/` and every `ext/` path that contains `crypt` or `security`.
+
 ## Reuse Before Rewriting
 
 - Use [verified codecs](../agents/verification.md) across all `lib/**/*_checked.aln`, including new ones. Prefer reusable `-into` buffers at untrusted boundaries and [shared emitters](../../lib/codec_emit.aln). For new critical codecs, require extracted proofs of exact errors and round trips plus production mutation tests.

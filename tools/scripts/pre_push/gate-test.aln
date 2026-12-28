@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2, doc-link, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -13,7 +13,7 @@
        "ci() { g add -A; m=\"$1\"; shift; for x in \"$@\"; do m=\"$m\n\n$x\"; done; printf '%b\\n' \"$m\" | g commit -q -F -; }; "
        "new() { rm -f .git/shallow .git/info/grafts; cp .git/config.clean .git/config; for r in $(g replace -l); do g replace -d $r > /dev/null; done; g checkout -q -f -B work \"$1\"; g clean -fdq; }; "
        "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)'; two='Reviewed-By: gemini-4-neon, muse (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "
-       "M=bench/verify/os/flash_journal_d2_manifest.json; R=tests/run_alienfs_hw_storage_test.aln; D=docs/designs/os/alien-fs-hw-storage-design.md; "
+       "L=tools/scripts/pre_push/tier1_burndown_allowlist.txt; M=bench/verify/os/flash_journal_d2_manifest.json; R=tests/run_alienfs_hw_storage_test.aln; D=docs/designs/os/alien-fs-hw-storage-design.md; "
        "F=docs/designs/os/alien-os-hw-hal-flash-journal-design.md; K=docs/designs/os/alien-os-boot-pkg-keystore-design.md; W=bench/alien_os/alienfs_hw_storage_ram.aln; h() { sha256sum \"$1\" | cut -d' ' -f1; }; "
        "regen() { n=$(sed -E 's/\"[0-9a-f]{64}\"/\"<PINNED_D2_MANIFEST_SHA256>\"/' $R | sha256sum | cut -d' ' -f1); d=$(tail -n +5 $D | sha256sum | cut -d' ' -f1); "
        "e=; c=6; if [ -n \"${X:-}\" ]; then e=\"\\\"$X\\\":\\\"$(h $X)\\\",\"; c=7; fi; "
@@ -34,6 +34,7 @@
 ;; `("hook" BASE REV)` one that pushes REV while another commit is checked out,
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
 ;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
+;; `("quiet" ARG...)` exits with 97 when the gate warns about the Tier 1 list of the trusted ref.
 ;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
 ;; line feeds and printable ASCII, and with 98 when a line about a co-author has more than 120 characters.
 (def- case-argv ((td str) (gate (list str)) (args (list str))) -> (list str)
@@ -44,6 +45,8 @@
     ((equal (car args) "same")
      (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
              (append gate (cdr args))))
+    ((equal (car args) "quiet")
+     (append (list "/bin/sh" "-c" "r=0; o=$(\"$@\" 2>&1) || r=$?; echo \"$o\"; case $o in *'[WARN] trusted'*) r=97;; esac; exit $r" "sh") (append gate (cdr args))))
     ((equal (car args) "env") (cons "/usr/bin/env" (cons (cadr args) (append gate (cddr args)))))
     ((equal (car args) "plain")
      (append (list "/bin/sh" "-c" (cat "f=.git/plain; r=0; \"$@\" > $f 2>&1 || r=$?; sed \"s/$(git rev-parse HEAD^)/PARENT-ID/\" $f; "
@@ -398,6 +401,103 @@
     (vec "the same branch passes as a topic" "true" (topic "m49") 0 "0 violations")
     (vec "no variable turns a topic push into a pull request" "new m0; echo x > full/x; ci a" (topic "m49") 1 "full has 51 files, limit 50")))
 
+;; Exact paths of the checked-in Tier 1 list.
+(def- tier1-list () -> str "tools/scripts/pre_push/tier1_burndown_allowlist.txt")
+;; The lines of the Tier 1 list `text` that name a file.
+(def- listed-paths ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) (reverse acc)) ((or (equal (car ls) "") (s/starts-with (car ls) "#")) (listed-paths (cdr ls) acc)) (t (listed-paths (cdr ls) (cons (car ls) acc)))))
+;; Unlisted files that two reviews must land: siblings of listed files, new directories, runtime, file access, generator, build and ABI files.
+(def- leaf-tier2-paths () -> (list str)
+  (list "ext/ml_mobile/ampk_new.c" "ext/touch/core/am_layout_v3.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.aln" "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_val.h"
+        "ext/touch/web/am_wasm_memory_s.als" "ext/db_mobile/core/adm_store_posix.c" "ext/ml/alien_ml_rt.c" "ext/ml/rt_shm.h" "ext/ml_mobile/ampk_open.c" "ext/media_mobile/core/amm_core.c"
+        "ext/audio_rt/linux/adsp_rt_interpose.c" "ext/ml/moe/moe_deps.aln" "ext/touch/android/gen_android_leaf_jni.aln" "ext/ml/CMakeLists.txt" "ext/touch/ios/Package.swift"
+        "ext/new_runtime/foo.c" "tests/new_suite/foo_test.aln" "tests/foo_test.aln" "tests/db/embed_c_abi_test.aln" "tests/audio_rt/native_shim_test.aln" "tests/ml/run_ml_tests.aln"
+        "tests/mvc/mvc_core_test.aln" "tests/game/native_host/native_host_test.aln"))
+;; Crypto, security and CI paths outside lib/ and src/ that need three reviews.
+(def- leaf-tier3-paths () -> (list str)
+  (list "tests/crypto/a.aln" "tests/crypto_test.aln" "tests/security/a.aln" "tests/security_test.aln" "tests/ci/a.aln" "ext/crypto_shim/a.c" "ext/ml/security_a.c"))
+;; One case for each path: `tier - 1` reviews do not land an edit of it, and the message names the path.
+(def- leaf-held-cases ((ps (list str)) (tier i64) (acc (list any))) -> (list any)
+  (if (null ps)
+    (reverse acc)
+    (leaf-held-cases (cdr ps) tier
+      (cons (vec (cat "too few reviews for " (car ps)) (cat "new lb; sed -i 1d " (car ps) "; ci a \"" (if (fx= tier 3) "$two" "$one") "\"") (to-pr "lb" nil) 1
+                 (cat "Tier " (str tier) " (trigger: " (car ps) ")")) acc))))
+;; Files on the Tier 1 list land with one review, and nothing next to them does. `lb` writes a small fixed Tier 1
+;; fixture list (decoupled from the live repo manifest) and passes paths as data via stdin.
+(def- leaf-cases ((root str)) -> (list any) !fs-ro
+  (let* ((t2 (leaf-tier2-paths)) (t3 (leaf-tier3-paths))
+         (c1 "ext/ml_mobile/ampk_cpu.c")
+         (c2 "ext/ml_mobile/ampk_cpu_leaf_s.aln")
+         (c3 "ext/ml_mobile/ampk_fenv.c")
+         (t1-test "tests/ml_mobile/harness/rt_kernels_wasm.aln")
+         (l1 (list c1 c3 t1-test))
+         (u (cat "put() { mkdir -p \"$(dirname \"$1\")\"; case \"$1\" in *.al[ns]) printf '(def a () -> i64 1)\\n(def b () -> i64 2)\\n';; *) printf 'x\\ny\\n';; esac > \"$1\"; }; "
+                 "put_all() { while IFS= read -r f; do [ -n \"$f\" ] && put \"$f\"; done; }; "
+                 "cut_all() { while IFS= read -r f; do [ -n \"$f\" ] && sed -i 1d \"$f\"; done; }; "))
+         (cut (lambda ((ps (list str))) -> str (cat u "new lb; cut_all <<'EOF'\n" (string-join ps "\n") "\nEOF\n")))
+         (setup-list (cat "printf '%s\\n' '" c1 "' '" c2 "' '" c3 "' '" t1-test "' > \"$L\"; ")))
+    (append
+      (list
+        (vec "one review lands an edit of every listed file"
+             (cat u "new m0; " setup-list "put_all <<'EOF'\n" (string-join (append l1 (append t2 (append t3 (list "Makefile" "lib/leaf_mix.aln")))) "\n")
+                  "\nEOF\nci lb; g tag -f lb; cut_all <<'EOF'\n" (string-join l1 "\n") "\nEOF\nci a \"$one\"")
+             (to-pr "lb" nil) 0 "0 violations")
+        (vec "no review does not" "g reset -q --soft HEAD^; ci a" (to-pr "lb" nil) 1 (cat "Tier 1 (trigger: " (car l1) ")"))
+        (vec "one review deletes a listed C file and adds its listed replacement" (cat u "new lb; g rm -q '" c1 "'; put '" c2 "'; ci a \"$one\"") (to-pr "lb" nil) 0 "0 violations")
+        (vec "a replacement with an unlisted name needs two" (cat u "new lb; g rm -q '" c1 "'; put ext/ml_mobile/ampk_cpu_s.aln; ci a \"$one\"") (to-pr "lb" nil) 1 "Tier 2 (trigger: ext/ml_mobile/ampk_cpu_s.aln)")
+        (vec "so does a listed test that becomes executable" (cat "new lb; chmod +x '" t1-test "'; ci a \"$one\"") (to-pr "lb" nil) 1 (cat "Tier 2 (trigger: " t1-test ")"))
+        (vec "a listed file with a lib/ edit needs two reviews" (cat (cut (list c1 "lib/leaf_mix.aln")) "ci a \"$one\"") (to-pr "lb" nil) 1 "Tier 2 (trigger: lib/leaf_mix.aln)")
+        (vec "and lands with two" "g reset -q --soft HEAD^; ci a \"$two\"" (to-pr "lb" nil) 0 "0 violations")
+        (vec "a listed file with a Makefile edit needs three" (cat (cut (list c1 "Makefile")) "ci a \"$two\"") (to-pr "lb" nil) 1 "Tier 3 (trigger: Makefile)")
+        (vec "and lands with three" "g reset -q --soft HEAD^; ci a \"$three\"" (to-pr "lb" nil) 0 "0 violations")
+        (vec "an unlisted file cannot move to a listed name with one review" (cat "new lb; g rm -q --cached '" c3 "'; g mv -f ext/ml_mobile/ampk_open.c '" c3 "'; ci a \"$one\"") (to-pr "lb" nil) 1
+             "Tier 2 (trigger: ext/ml_mobile/ampk_open.c)")
+        (vec "two reviews land the unlisted files next to the listed ones" (cat (cut t2) "ci a \"$two\"") (to-pr "lb" nil) 0 "0 violations")
+        (vec "three reviews land the crypto, security and CI paths" (cat (cut t3) "ci a \"$three\"") (to-pr "lb" nil) 0 "0 violations"))
+      (append (leaf-held-cases t2 2 nil) (append (leaf-held-cases t3 3 nil) (tier1-list-cases))))))
+;; One pair of cases for each bad line: three reviews do not land a list with it, and it cannot be staged. `at` is where the line goes.
+(def- bad-list-cases ((cs (list any)) (acc (list any))) -> (list any)
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs)) (l (tier1-list)))
+      (bad-list-cases (cdr cs)
+        (cons (vec (cat "nor staged with " (at c 0)) "g reset -q --soft HEAD^" (staged "lb") 1 (at c 2))
+          (cons (vec (cat "the list cannot land with " (at c 0)) (cat "new lb; printf '" (at c 1) "\\n' >> $L; ci a \"$three\"") (to-pr "lb" nil) 1 (cat "invalid " l ": line ")) acc))))))
+;; Changes of the Tier 1 list. The list of the trusted ref decides, so a push never profits from its own list.
+(def- tier1-list-cases () -> (list any)
+  (let* ((l (tier1-list)) (add "printf 'tests/zz_new.aln\\n' >> $L; ") (t3 (cat "Tier 3 (trigger: " l ")")))
+      (append
+        (list
+          (vec "two reviews do not land an edit of the list" (cat "new lb; " add "ci a \"$two\"") (to-pr "lb" nil) 1 t3)
+          (vec "three do" "g reset -q --soft HEAD^; ci a \"$three\"" (to-pr "lb" nil) 0 "0 violations")
+          (vec "a file that its own push lists still needs two" "echo '(def n () -> i64 1)' > tests/zz_new.aln; ci b \"$one\"" (to-pr "lb" nil) 1 "Tier 2 (trigger: tests/zz_new.aln)")
+          (vec "also when pushed to main" "true" (to-main "lb") 1 "Tier 2 (trigger: tests/zz_new.aln)")
+          (vec "one review lands it when the list is on the trusted ref" "g tag -f ll HEAD^" (to-pr "ll" nil) 0 "0 violations")
+          (vec "one commit with the list and the file needs three" (cat "new lb; " add "echo '(def n () -> i64 1)' > tests/zz_new.aln; ci a \"$one\"") (to-pr "lb" nil) 1 t3)
+          (vec "the list cannot be deleted" "new lb; g rm -q $L; ci a \"$three\"" (to-pr "lb" nil) 1 (cat "forbidden deletion of " l))
+          (vec "nor when staged" "g reset -q --soft HEAD^" (staged "lb") 1 (cat "forbidden deletion of " l))
+          (vec "nor by a topic push" "ci a" (topic "lb") 1 (cat "forbidden deletion of " l))
+          (vec "nor renamed" "new lb; g mv $L tools/scripts/pre_push/list.txt; ci a \"$three\"" (to-pr "lb" nil) 1 (cat "forbidden deletion of " l))
+          (vec "the list cannot become executable" "new lb; chmod +x $L; ci a \"$three\"" (to-pr "lb" nil) 1 "cannot be read as a regular file with mode 100644")
+          (vec "nor a link" "new lb; rm $L; ln -s ../../../note $L; ci a \"$three\"" (to-pr "lb" nil) 1 "cannot be read as a regular file with mode 100644")
+          (vec "an empty list may land" "new lb; echo '# none' > $L; ci a \"$three\"" (to-pr "lb" nil) 0 "0 violations")
+          (vec "and then one review lands no listed file" "g tag -f le; sed -i 1d ext/ml_mobile/ampk_cpu.c; ci b \"$one\"" (to-pr "le" nil) 1 "Tier 2 (trigger: ext/ml_mobile/ampk_cpu.c)")
+          (vec "a trusted ref without the list has no such files" "new lb; g rm -q $L; ci n; g tag -f ln; sed -i 1d ext/ml_mobile/ampk_cpu.c; ci b \"$one\"" (to-pr "ln" nil) 1 "Tier 2 (trigger: ext/ml_mobile/ampk_cpu.c)")
+          (vec "and other changes pass there without a warning" "g reset -q --soft HEAD^; ci b \"$two\"" (cons "quiet" (to-pr "ln" nil)) 0 "0 violations")
+          (vec "a push that brings the first list does not profit from it" "g checkout -q lb -- $L; ci c \"$three\"; sed -i 1d ext/ml_mobile/ampk_fenv.c; ci d \"$one\"" (to-pr "ln" nil) 1 "Tier 2 (trigger: ext/ml_mobile/ampk_fenv.c)")
+          (vec "a bad list on the trusted ref lists nothing" "new lb; echo 'ext/*' >> $L; ci n; g tag -f lx; sed -i 1d ext/ml_mobile/ampk_cpu.c; ci b \"$one\"" (to-pr "lx" nil) 1 "Tier 2 (trigger: ext/ml_mobile/ampk_cpu.c)")
+          (vec "and three reviews repair it" "new lx; g checkout -q lb -- $L; ci c \"$three\"" (to-pr "lx" nil) 0 "[WARN] trusted "))
+        (bad-list-cases
+          (list (vec "a parent directory" "tests/zz/../a.aln" "is not an exact path below the repository root") (vec "an absolute path" "/tests/zz.aln" "is not an exact path below the repository root")
+                (vec "a directory" "tests/zz/" "is not an exact path below the repository root") (vec "a wildcard" "tests/zz*.aln" "has a wildcard or a backslash")
+                (vec "a backslash" "tests\\\\zz.aln" "has a wildcard or a backslash") (vec "a space" "tests/zz.aln " "has a space or a byte outside printable ASCII")
+                (vec "a control byte" "tests/zz.aln\\r" "has a space or a byte outside printable ASCII") (vec "a letter outside ASCII" "tests/z\\303\\251.aln" "has a space or a byte outside printable ASCII")
+                (vec "a duplicate" "tests/zz.aln\\ntests/zz.aln" "is listed twice") (vec "a wrong order" "tests/zz.aln\\ntests/zy.aln" "is not in byte order")
+                (vec "a compiler path" "tests/zz.aln\\ntools/scripts/perf_guard_tradeoff.aln" "needs three reviews, so it cannot be listed")
+                (vec "its own path" (cat "tests/zz.aln\\n" l) "needs three reviews, so it cannot be listed"))
+          nil))))
+
 ;; The `Co-authored-by:` footer check. Topic pushes skip the review check, so these cases show that this one stands alone.
 ;; `co FORMAT` commits exactly the message that printf makes from FORMAT. `raw HEADERS FORMAT` writes the commit object itself,
 ;; with extra headers, because `git commit` recodes invalid UTF-8 and refuses NUL bytes.
@@ -674,7 +774,7 @@
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
              (fallbacks (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (leaf-cases root) (append (docs-cases) (coauthor-cases)))))))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))
