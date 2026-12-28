@@ -1,0 +1,197 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd10_kit.aln -- What the parts of the BD10 driver share: checks, blocks of exact size,
+;;; records of the C runtime by member name, tensor slots and requests.
+
+(module pure_drivers.bd10_kit
+  (import str :as s)
+  (import pure_drivers.bd10_mocks :as m)
+  (export Kit kit-st kit-ec kit-eb kit-pay kit-open kit-close! ck! checks-made with-session raw zeros f32-bits
+          off size const get put! st-get st-put! init-session! hook! slot! reg-slot! ec=? eb-has? clear-errors! request pay-text text!
+          pinned? tmaps? grid? launch? launch-args? setenv! unsetenv! self-library close-library exported hx)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-setenv "setenv" ((name c-str) (v c-str) (overwrite i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c pa-dispatch "bd10_pa_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (paysz u64) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+
+  ;; The runtime state, the buffers for error code, error text and payload, a table of 512 blocks that the session frees, a counter
+  ;; of checks, and offset and size of each C record member by name.
+  (struct Kit (st int) (ec int) (eb int) (pay int) (blocks int) (checks int) (rows (map str (pair i64 i64))))
+
+  ;; ---- Checks and blocks ----
+
+  ;; Count one check and stop the driver when it fails.
+  (def ck! ((k Kit) (what str) (ok bool)) -> bool !ffi
+    (let ((n (+ (ffi-read-u64 (kit-checks k) 0) 1)))
+      (ffi-write-u64 (kit-checks k) 0 n)
+      (cond
+        ((not (m/mocks-ok?)) (error (cat "check " (str n) ": a fake driver function failed before: " what)))
+        (ok t)
+        (t (error (cat "check " (str n) " failed: " what))))))
+  (def checks-made ((k Kit)) -> int !ffi (ffi-read-u64 (kit-checks k) 0))
+
+  (def- keep! ((k Kit) (p int)) -> int !ffi
+    (let* ((b (kit-blocks k)) (n (ffi-read-u64 b 0)))
+      (if (or (= p 0) (>= n 512)) (error "bd10 kit: out of memory or blocks") nil)
+      (ffi-write-ptr b (* 8 (+ n 1)) p)
+      (ffi-write-u64 b 0 (+ n 1))
+      p))
+  ;; A block of n bytes that the session frees: with undefined contents, and with zeros.
+  (def raw ((k Kit) (n i64)) -> int !ffi (keep! k (c-malloc n)))
+  (def zeros ((k Kit) (n i64)) -> int !ffi (keep! k (c-calloc 1 n)))
+  (def- drop! ((b int) (i int)) -> bool !ffi
+    (if (= i 0) (progn (ffi-write-u64 b 0 0) t) (progn (c-free (ffi-read-ptr b (* 8 i))) (drop! b (- i 1)))))
+
+  ;; x with its terminator, in a block of its own.
+  (def text! ((k Kit) (x str)) -> int !ffi
+    (let ((p (raw k (fx+ (len x) 1))))
+      (if (fx> (len x) 0) (ffi-write-bytes p (len x) x) nil)
+      (ffi-write-u8 p (len x) 0)
+      p))
+
+  ;; (hx "1F"): a number in hexadecimal.
+  (def- hex-value ((x str) (i i64) (acc int)) -> int
+    (if (fx= i (len x)) acc
+      (let ((c (byte x i))) (hex-value x (fx+ i 1) (+ (* acc 16) (if (fx< c 58) (fx- c 48) (fx- c 55)))))))
+  (defmacro hx (x) (hex-value x 0 0))
+
+  ;; Bits of x as a C float.
+  (def f32-bits ((x f64)) -> int (f64->f32-bits x))
+
+  ;; ---- C records ----
+
+  (def- row ((k Kit) (q str)) -> (pair i64 i64)
+    (let ((r (map-get-or (kit-rows k) q nil))) (if (null r) (error (cat "bd10 kit: no layout for " q)) r)))
+  ;; Offset of "Type.member", bytes of "Type" or of a member, and value of a constant.
+  (def off ((k Kit) (q str)) -> i64 (car (row k q)))
+  (def size ((k Kit) (q str)) -> i64 (cdr (row k q)))
+  (def const ((k Kit) (q str)) -> i64 (car (row k q)))
+
+  ;; Read and write the member q of the record at p. Numbers are unsigned, and -1 stands for all bits set.
+  (def get ((k Kit) (p int) (q str)) -> int !ffi
+    (let* ((r (row k q)) (o (car r)))
+      (case (cdr r) ((1) (ffi-read-u8 p o)) ((4) (ffi-read-u32 p o)) ((8) (ffi-read-u64 p o)) (else (error (cat "bd10 kit: size of " q))))))
+  (def put! ((k Kit) (p int) (q str) (v int)) -> bool !ffi
+    (let* ((r (row k q)) (o (car r)))
+      (case (cdr r)
+        ((1) (ffi-write-u8 p o v))
+        ((4) (ffi-write-i32 p o v))
+        ((8) (ffi-write-u64 p o v))
+        (else (error (cat "bd10 kit: size of " q))))
+      t))
+  (def st-get ((k Kit) (q str)) -> int !ffi (get k (kit-st k) (cat "RtState." q)))
+  (def st-put! ((k Kit) (q str) (v int)) -> bool !ffi (put! k (kit-st k) (cat "RtState." q) v))
+  ;; Install mock i as a function of the CUDA table.
+  (def hook! ((k Kit) (name str) (i i64)) -> bool !ffi (st-put! k (cat "cu." name) (m/mock i)))
+
+  ;; ---- Sessions ----
+
+  ;; A zeroed session on the fake driver.
+  (def init-session! ((k Kit)) -> bool !ffi
+    (ffi-memset (kit-st k) 0 (size k "RtState"))
+    (st-put! k "is_cuda" 1)
+    (st-put! k "cu.loaded" 1)
+    (st-put! k "cu.is_mock" 0)
+    (st-put! k "cu.stream" 43521)
+    (st-put! k "cu.max_smem_per_block_optin" 232448)
+    (hook! k "cuDeviceGetAttribute" (m/F-DEV-ATTR))
+    (hook! k "cuModuleLoadDataEx" (m/F-LOAD))
+    (hook! k "cuModuleUnload" (m/F-UNLOAD))
+    (hook! k "cuModuleGetFunction" (m/F-GET-FN))
+    (hook! k "cuFuncSetAttribute" (m/F-SET-ATTR))
+    (hook! k "cuMemAlloc_v2" (m/F-ALLOC))
+    (hook! k "cuMemFree_v2" (m/F-FREE))
+    (hook! k "cuStreamSynchronize" (m/F-SYNC))
+    (hook! k "cuLaunchKernel" (m/F-LAUNCH-PA)))
+
+  ;; Run one part of the suite on a new session with empty error texts, and free its blocks.
+  (def with-session ((k Kit) (body (fn (Kit) bool !ffi))) -> bool !ffi
+    (clear-errors! k)
+    (ffi-memset (kit-pay k) 0 128)
+    (init-session! k)
+    (m/reset-mocks!)
+    (body k)
+    (drop! (kit-blocks k) (ffi-read-u64 (kit-blocks k) 0)))
+
+  ;; "NAME OFFSET SIZE" lines.
+  (def- parse-rows ((lines (list str)) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (null lines) acc
+      (let ((w (s/split-ws (car lines))))
+        (parse-rows (cdr lines)
+          (if (null w) acc (put acc (car w) (cons (or (s/parse-uint (nth 1 w)) 0) (or (s/parse-uint (nth 2 w)) 0))))))))
+  (def kit-open ((layout str)) -> Kit !ffi
+    (let* ((rows (parse-rows (s/split-lines layout) (map))) (bytes (cdr (map-get-or rows "RtState" (cons 0 0)))))
+      (if (fx= bytes 0) (error "bd10 kit: no layout for RtState") nil)
+      (make-Kit (c-calloc 1 bytes) (c-calloc 1 64) (c-calloc 1 256) (c-calloc 1 128) (c-calloc 513 8) (c-calloc 1 8) rows)))
+  (def kit-close! ((k Kit)) -> bool !ffi
+    (c-free (kit-st k)) (c-free (kit-ec k)) (c-free (kit-eb k)) (c-free (kit-pay k)) (c-free (kit-blocks k)) (c-free (kit-checks k))
+    t)
+
+  ;; ---- Tensors ----
+
+  (def- fill-slot! ((k Kit) (p int) (dtype str) (numel int) (dev int)) -> int !ffi
+    (put! k p "RtSlot.is_cuda" 1)
+    (put! k p "RtSlot.dtype" (const k dtype))
+    (put! k p "RtSlot.numel" numel)
+    (put! k p "RtSlot.dev_ptr" dev)
+    p)
+  ;; A tensor outside the slot table.
+  (def slot! ((k Kit) (dtype str) (numel int) (dev int)) -> int !ffi (fill-slot! k (zeros k (size k "RtSlot")) dtype numel dev))
+  ;; Fill slot i of the table with a tensor of generation 7, and return its handle as text.
+  (def reg-slot! ((k Kit) (i i64) (dtype str) (numel int) (dev int)) -> str !ffi
+    (let ((p (+ (kit-st k) (+ (off k "RtState.slots") (* i (size k "RtSlot"))))))
+      (ffi-memset p 0 (size k "RtSlot"))
+      (fill-slot! k p dtype numel dev)
+      (put! k p "RtSlot.in_use" 1)
+      (put! k p "RtSlot.gen" 7)
+      (str (+ (* 7 32768) i))))
+
+  ;; ---- Requests and replies ----
+
+  (def ec=? ((k Kit) (code str)) -> bool !ffi (equal (str (or (ffi-read-cstr (kit-ec k) 64) "")) code))
+  (def eb-has? ((k Kit) (x str)) -> bool !ffi (s/contains (str (or (ffi-read-cstr (kit-eb k) 256) "")) x))
+  (def clear-errors! ((k Kit)) -> bool !ffi (ffi-memset (kit-ec k) 0 64) (ffi-memset (kit-eb k) 0 256) t)
+  (def pay-text ((k Kit)) -> str !ffi (str (or (ffi-read-cstr (kit-pay k) 128) "")))
+
+  (def- store-words! ((k Kit) (p int) (i i64) (ws (list str))) -> bool !ffi
+    (if (null ws) t (progn (ffi-write-ptr p (fx* i 8) (text! k (car ws))) (store-words! k p (fx+ i 1) (cdr ws)))))
+  ;; Send request number id, "VERB WORD ...", to the paged attention dispatcher. The array of words has no spare entry.
+  (def request ((k Kit) (id str) (words (list str))) -> i64 !ffi
+    (let* ((n (fx+ (length words) 2)) (toks (raw k (fx* n 8))))
+      (store-words! k toks 0 (cons "V1" (cons id words)))
+      (pa-dispatch (kit-st k) (ffi-read-ptr toks 16) toks n (kit-pay k) 128 (kit-ec k) (kit-eb k) 256)))
+
+  ;; ---- Recorded launches ----
+
+  (def- same? ((f (fn (i64) int !ffi)) (from i64) (vals (list int))) -> bool !ffi
+    (or (null vals) (and (= (f from) (car vals)) (same? f (fx+ from 1) (cdr vals)))))
+  ;; Whether the values of the pinned launch start with vals, and whether its tensor maps are exactly these addresses.
+  (def pinned? ((vals (list int))) -> bool !ffi
+    (and (fx<= (length vals) 18) (same? (lambda ((i i64)) -> int (m/seen-num i)) (m/S-ARGS) vals)))
+  (def tmaps? ((vals (list int))) -> bool !ffi
+    (and (= (m/seen-num (m/S-TMAPS)) (length vals)) (same? (lambda ((i i64)) -> int (m/seen-num i)) (m/S-TMAP) vals)))
+  ;; Whether the pinned launch has this grid and block.
+  (def grid? ((x int) (y int) (z int) (b int)) -> bool !ffi
+    (same? (lambda ((i i64)) -> int (m/seen-num i)) (m/S-GRID) (list x y z b)))
+  ;; Whether word i of recorded launch n is v, and whether its parameters from number i on are vals.
+  (def launch? ((n i64) (i i64) (v int)) -> bool !ffi (= (m/launch-num n i) v))
+  (def launch-args? ((n i64) (i i64) (vals (list int))) -> bool !ffi
+    (same? (lambda ((j i64)) -> int (m/launch-num n j)) (fx+ (m/L-ARGS) i) vals))
+
+  ;; ---- Environment ----
+
+  (def setenv! ((name str) (v str)) -> bool !ffi (if (fx= (c-setenv name v 1) 0) t (error "setenv")))
+  (def unsetenv! ((name str)) -> bool !ffi (if (fx= (c-unsetenv name) 0) t (error "unsetenv")))
+  ;; dlopen(NULL, RTLD_LAZY), whose symbols don't include the CUDA functions.
+  (def self-library () -> int !ffi (c-dlopen 0 1))
+  (def close-library ((lib int)) -> bool !ffi (fx= (c-dlclose lib) 0))
+  ;; Address of a symbol of this program.
+  (def exported ((k Kit) (name str)) -> int !ffi
+    (let* ((lib (self-library)) (p (c-dlsym lib (text! k name))))
+      (close-library lib)
+      (if (= p 0) (error (cat "bd10 kit: no symbol " name)) p))))

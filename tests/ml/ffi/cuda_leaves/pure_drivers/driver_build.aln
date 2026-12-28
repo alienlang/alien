@@ -1,0 +1,158 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/driver_build.aln -- Builds the pure Alien drivers of the ETBE and the paged
+;;; attention suites, and links them with ext/ml/alien_ml_rt.c (see c_object.aln).
+
+(module pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import pure_drivers.c_object :as co)
+  (export host-target build-runtime! runtime-info compile-leaves! compile-driver! link-driver! alias-flag macros!
+          runtime-macros! macro macro-number)
+
+  (def- root () -> str "tests/ml/ffi/cuda_leaves/pure_drivers")
+
+  ;; The compiler target of this host, or nil for a host that the drivers don't support.
+  (def host-target () -> (? str) !exec
+    (let* ((r (sh/exec-cmd (list "uname" "-sm") "")) (w (s/split-ws (at r 1)))
+           (os (if (fx= (length w) 2) (str (car w)) "")) (cpu (if (fx= (length w) 2) (str (nth 1 w)) ""))
+           (arch (cond ((or (equal cpu "x86_64") (equal cpu "amd64")) "x86-64") ((or (equal cpu "arm64") (equal cpu "aarch64")) "aarch64") (t ""))))
+      (cond
+        ((equal arch "") nil)
+        ((equal os "Linux") (cat arch "-linux"))
+        ((equal os "Darwin") (cat arch "-apple-darwin"))
+        (t nil))))
+  ;; The same, where a missing one is an error.
+  (def- target () -> str !exec (let ((h (host-target))) (if (stringp h) (str h) (error "unsupported host"))))
+
+  ;; The tool built in this tree, or the installed one.
+  (def- tool ((name str)) -> str (!fs-ro !exec)
+    (let ((local (sh/path-join "build" name))) (if (sh/exec-p local) local (str (or (sh/which name) name)))))
+
+  ;; Run a command that must succeed.
+  (def- run! ((what str) (argv (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) t (error (cat what ": " (at r 1) (at r 2))))))
+
+  ;; ---- The C runtime ----
+
+  ;; Elements of xs for which starting with prefix is want.
+  (def- having ((xs (list str)) (prefix str) (want bool)) -> (list str)
+    (cond ((null xs) nil)
+          ((eq (s/starts-with (car xs) prefix) want) (cons (car xs) (having (cdr xs) prefix want)))
+          (t (having (cdr xs) prefix want))))
+
+  ;; Compile the unmodified ext/ml/alien_ml_rt.c to dir/stem.o. ov are the flags and leaf objects of the PTX overlays. renames
+  ;; are compiler flags that point calls of the runtime at the driver. Each alias "NEW=OLD" is a global name for a static one.
+  (def build-runtime! ((cc str) (dir str) (stem str) (flags (list str)) (renames (list str)) (ov (list str)) (aliases (list str)))
+      -> str (!fs !exec)
+    (co/c-object! dir stem cc
+      (append (append (list "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" "-D_GNU_SOURCE=" "-Dmain=rt_daemon_main" "-I." "-Iext/ml") flags)
+              (append renames (having ov "-" t)))
+      "ext/ml/alien_ml_rt.c" aliases))
+
+  ;; Debug information of that object.
+  (def runtime-info ((obj str)) -> str (!fs-ro !exec) (co/debug-info! obj))
+
+  ;; Macros that cc defines after the headers that flags include, one definition per line.
+  (def macros! ((cc str) (flags (list str))) -> (list str) !exec
+    (let ((r (sh/exec-cmd (cons cc (append flags (list "-E" "-dM" "-x" "c" "/dev/null"))) "")))
+      (if (fx= (at r 0) 0) (s/split-lines (at r 1)) (error (cat "list macros: " (at r 2))))))
+  ;; The same after ext/ml/rt_common.h, with the flags of the PTX overlays ov.
+  (def runtime-macros! ((cc str) (ov (list str))) -> (list str) !exec
+    (macros! cc (append (list "-I." "-Iext/ml" "-include" "rt_common.h") (having ov "-" t))))
+  ;; Text of a macro, or "".
+  (def macro ((lines (list str)) (name str)) -> str
+    (let ((pre (cat "#define " name " ")))
+      (cond ((null lines) "")
+            ((s/starts-with (car lines) pre) (s/trim (sub (car lines) (len pre) (len (car lines)))))
+            (t (macro (cdr lines) name)))))
+  ;; Number of a macro that is a decimal or hexadecimal literal.
+  (def macro-number ((lines (list str)) (name str)) -> i64
+    (let* ((v (macro lines name)) (hex (s/starts-with v "0x")) (n (digits v (if hex 2 0) (if hex 16 10) 0)))
+      (if (or (equal v "") (fx< n 0)) (error (cat "macro " name " is no number: " v)) n)))
+  (def- digits ((v str) (i i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i (len v)) acc
+      (let* ((c (byte v i)) (d (cond ((fx< c 58) (fx- c 48)) ((fx< c 91) (fx- c 55)) (t (fx- c 87)))))
+        (if (and (fx>= d 0) (fx< d base)) (digits v (fx+ i 1) base (fx+ (fx* acc base) d)) -1))))
+
+  ;; ---- Typed Alien-S modules ----
+
+  ;; First position at or after i that isn't part of a C name.
+  (def- name-end ((o str) (i i64)) -> i64
+    (if (fx>= i (len o)) i
+      (let ((c (byte o i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+          (name-end o (fx+ i 1))
+          i))))
+  ;; Occurrences of pat in txt.
+  (def- count ((txt str) (pat str) (i i64)) -> i64
+    (let ((k (string-find txt pat i))) (if (fx< k 0) 0 (fx+ 1 (count txt pat (fx+ k 1))))))
+
+  ;; What the IR verifier may assume of the imported C functions, as "SYMBOL:WORDS": one for each
+  ;; (extern-leaf local "symbol" ((name i64) ...) -> i64) of txt from position i on.
+  (def- imports ((txt str) (i i64) (acc (list str))) -> (list str)
+    (let ((k (string-find txt "\n(extern-leaf " i)))
+      (if (fx< k 0) (reverse acc)
+        (let* ((q (fx+ (string-find txt "\"" k) 1)) (e (name-end txt q)) (r (string-find txt " -> " e)))
+          (imports txt r (cons (cat (sub txt q e) ":" (str (count (sub txt e r) " i64)" 0))) acc))))))
+
+  ;; Text of the named parts, each on lines of its own.
+  (def- join-parts ((parts (list str))) -> str !fs-ro
+    (if (null parts) "" (cat (read-file (sh/path-join (root) (cat (car parts) ".als"))) "\n" (join-parts (cdr parts)))))
+
+  ;; Compile generated text and the named .als parts as one module to dir/stem.o with IR verification, and return that path.
+  (def compile-leaves! ((dir str) (stem str) (generated str) (parts (list str))) -> str (!fs !fs-ro !exec)
+    (let* ((txt (cat "\n" generated (join-parts parts))) (src (sh/path-join dir (cat stem ".als"))) (obj (sh/path-join dir (cat stem ".o")))
+           (_w (write-file src txt)) (cs (imports txt 0 nil)))
+      (run! (cat "compile " stem ".als")
+            (append (list (tool "alien") "--file" src "--target" (target) "-O2" "--verify-ir" "--allow-static-mut" "--out-obj" obj)
+                    (if (null cs) nil (list "--allow-extern-leaf" (string-join cs ",")))))
+      obj))
+
+  ;; Compile the hosted driver name.aln to dir/name.o, and return that path.
+  (def compile-driver! ((dir str) (name str)) -> str (!fs-ro !exec)
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (run! (cat "compile " name ".aln")
+            (list (tool "alien") "--file" (sh/path-join (root) (cat name ".aln")) "--target" (target) "-O2" "--verify-ir" "--lib-dir" "lib"
+                  "--lib-dir" "tests/ml/ffi/cuda_leaves" "--out-obj" obj))
+      obj))
+
+  ;; ---- Linking ----
+
+  ;; The signature symbols that object bytes o name, from position i, as keys of m.
+  (def- signatures ((o str) (i i64) (m (map str bool))) -> (map str bool)
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) m
+        (let ((e (name-end o k))) (signatures o e (put m (sub o k e) t))))))
+  (def- all-signatures ((objs (list str)) (m (map str bool))) -> (map str bool) !fs-ro
+    (if (null objs) m (all-signatures (cdr objs) (signatures (read-file (car objs)) 0 m))))
+
+  ;; Weak labels for these symbols, which give way to a real definition.
+  (def- weak-labels ((ks list) (mac bool)) -> str
+    (if (null ks) ""
+      (let ((k (str (car ks))))
+        (cat (if mac (cat ".globl _" k "\n.weak_definition _" k "\n_" k ":\n") (cat ".weak " k "\n" k ":\n"))
+             (weak-labels (cdr ks) mac)))))
+
+  ;; Assembler lines for a function that only jumps to another one.
+  (def- jump ((from str) (to str) (mac bool)) -> str !exec
+    (let ((us (if mac "_" "")) (x86 (s/starts-with (target) "x86-64")))
+      (cat ".globl " us from "\n" us from ":\n  " (if x86 "jmp " "b ") us to (if (and x86 (not mac)) "@PLT" "") "\n")))
+
+  ;; Linker flag that gives the function OLD the exported name NEW as well.
+  (def alias-flag ((new str) (old str)) -> str !exec
+    (if (co/darwin-p) (cat "-Wl,-alias,_" old ",_" new) (cat "-Wl,--defsym=" new "=" old)))
+
+  ;; Link the driver modules objs with the runtime object and the leaf objects of ov to dir/name, and return that path.
+  ;; An imported leaf refers to a signature symbol. Only an Alien-S module defines it, so an assembly file defines one for each C
+  ;; function. Nothing reads or calls these symbols. The file also gives __errno_location, whose name an Alien-S module can't
+  ;; import, the name etbe_errno_at. entry names the leaf that is the main function of the program, or is "".
+  (def link-driver! ((cc str) (dir str) (name str) (flags (list str)) (entry str) (objs (list str)) (rt str) (ov (list str)))
+      -> str (!fs !fs-ro !exec)
+    (let* ((mac (co/darwin-p)) (stub (sh/path-join dir (cat name ".link.s"))) (exe (sh/path-join dir name)))
+      (write-file stub
+        (cat ".text\n" (weak-labels (map-keys (all-signatures objs (map))) mac)
+             (if (equal entry "") "" (cat (jump "main" entry mac) (jump "etbe_errno_at" (if mac "__error" "__errno_location") mac)))
+             (if mac "" ".section .note.GNU-stack,\"\",%progbits\n")))
+      (run! (cat "link " name)
+            (append (append (list cc) flags)
+                    (append (append objs (list stub rt)) (append (having ov "-" nil) (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" exe)))))
+      exe)))
