@@ -4,24 +4,57 @@
 (import result :as res)
 (import db_mobile.segment :as sg)
 
-;; Fail-closed assertion helper.
-(def- chk ((_name str) (ok bool)) -> bool ok)
-
 ;; Extract SegErr code (0 when Ok).
-(def- (err-code a) ((r (res/Result a sg/SegErr))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+(def- (err-code a) ((r (res/Result a sg/SegErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; True iff check passes for every row of a test table, in order.
+(def- (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+  (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+;; True iff a result failed with exactly the given error code (0 means it succeeded).
+(def- (err= a) ((r (res/Result a sg/SegErr)) (code i64)) -> bool (fx= (err-code r) code))
+
+;; True iff a result succeeded with exactly the expected value.
+(def- (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
+
+;; Check a successful result's value, or nil when it failed.
+(def- (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+  (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+
+;; The standard genesis segment and log entries most manifest fixtures share.
+(def- genesis-entry () -> sg/SegEntry (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
+
+;; A conventionally named log entry: log-<seq>.adml with salt SALT000<seq>.
+(def- log-at ((seq i64) (first i64) (end i64)) -> sg/LogEntry
+  (sg/make-logentry seq (cat "log-" (str seq) ".adml") (cat "SALT000" (str seq)) first end))
+
+;; An otherwise-standard generation-1 full/power manifest over the given cut, frontier, active log and entries.
+(def- std-manifest
+  ((cut i64) (frontier i64) (active i64) (structs (list sg/StructEntry)) (segs (list sg/SegEntry))
+   (logs (list sg/LogEntry))) -> sg/Manifest
+  (sg/make-manifest 1 2 2 1000 (fp32) 1 cut frontier active structs segs logs))
+
+;; The encoded 64 KiB ADMN slot for a manifest.
+(def- admn ((m sg/Manifest)) -> str (ok-str (sg/admn-encode m)))
+
+;; True iff admn-select picks exactly this slot at exactly this generation.
+(def- picks ((a str) (b str) (slot i64) (gen i64)) -> bool
+  (ok-with (sg/admn-select a b)
+    (lambda (p) (and (fx= (sg/slotpick-slot p) slot) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) gen)))))
 
 ;; Unwrap Ok string or "".
-(def- ok-str ((r (res/Result str sg/SegErr))) -> str
-  (match r ((res/Ok s) s) ((res/Err _) "")))
+(def- ok-str ((r (res/Result str sg/SegErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
 
 ;; Flip bit 0 of byte i in raw.
 (def- flip ((raw str) (i i64)) -> str
   (cat (sub raw 0 i) (bytes-byte (fxxor (at raw i) 1)) (sub raw (fx+ i 1) (len raw))))
 
 ;; Replace byte i of raw with b.
-(def- set-byte ((raw str) (i i64) (b i64)) -> str
-  (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
+(def- set-byte ((raw str) (i i64) (b i64)) -> str (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
 
 ;; Replace 8 bytes starting at off with 8 zero bytes.
 (def- zero8 ((raw str) (off i64)) -> str
@@ -29,18 +62,15 @@
 
 ;; Recompute trailing CRC32C of raw[0..n-4).
 (def- reseal ((raw str)) -> str
-  (let ((n (len raw)))
-    (cat (sub raw 0 (fx- n 4)) (bytes-u32 (bytes-crc32c raw 0 (fx- n 4))))))
+  (let ((n (len raw))) (cat (sub raw 0 (fx- n 4)) (bytes-u32 (bytes-crc32c raw 0 (fx- n 4))))))
 
 ;; 32-byte deterministic schema fingerprint fixture.
 (def- fp32 () -> str "0123456789abcdef0123456789abcdef")
 
 ;; Minimal valid genesis Manifest.
 (def- base-manifest ((gen i64) (mode i64) (cls i64)) -> sg/Manifest
-  (sg/make-manifest gen mode cls 16777216 (fp32) 1 0 0 1
-    nil
-    (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
-    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+  (sg/make-manifest gen mode cls 16777216 (fp32) 1 0 0 1 nil
+    (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0)) (list (log-at 1 1 0))))
 
 ;; Independent literal error table pinning all 17 SegErr codes.
 (def- err-table () -> (list (pair sg/SegErr i64))
@@ -50,50 +80,35 @@
         (cons (sg/SegNoGenesis) 12) (cons (sg/SegActiveLogMissing) 13) (cons (sg/SegDupEntry) 14)
         (cons (sg/SegNoValidSlot) 15) (cons (sg/SegSlotConflict) 16) (cons (sg/SegPayloadTooLarge) 17)))
 
-;; Check every SegErr maps to its literal code and a non-empty message.
-(def- err-table-ok ((rows (list (pair sg/SegErr i64)))) -> bool
-  (or (null rows)
-      (and (fx= (sg/seg-err-code (car (car rows))) (cdr (car rows)))
-           (fx> (len (sg/seg-err-msg (car (car rows)))) 5)
-           (err-table-ok (cdr rows)))))
-
 ;; Group 1: error table, durability mode/class matrix, and S1 segment/log filename validators.
 (def- g-errors-names () -> bool
-  (and (chk "error table" (err-table-ok (err-table)))
-       (chk "durability valid pairs"
-            (and (sg/durability-valid-p 0 0) (sg/durability-valid-p 1 1) (sg/durability-valid-p 1 2)
-                 (sg/durability-valid-p 2 1) (sg/durability-valid-p 2 2)))
-       (chk "durability invalid pairs"
-            (and (not (sg/durability-valid-p 0 1)) (not (sg/durability-valid-p 0 2))
-                 (not (sg/durability-valid-p 1 0)) (not (sg/durability-valid-p 2 0))
-                 (not (sg/durability-valid-p 3 1)) (not (sg/durability-valid-p 2 3))))
-       (chk "segment filenames valid (incl. u60 max & 32-byte limit)"
-            (and (sg/seg-filename-valid-p (sg/SEG-KIND-GENESIS) "genesis.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-0.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-SEARCH) "seg-42-100.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1099999999999999999-0.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846975-0.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-1152921504606846975.adms")
-                 (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846975-123.adms")))
-       (chk "segment filenames invalid (incl. 2^60, 20-digit, & >32 bytes)"
-            (and (not (sg/seg-filename-valid-p (sg/SEG-KIND-GENESIS) "seg-1-0.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "genesis.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-0-1.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-01-0.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-00.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "../seg-1-0.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-2-3.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846976-0.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-1152921504606846976.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-10000000000000000000-0.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1-10000000000000000000.adms"))
-                 (not (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) "seg-1152921504606846975-1234.adms"))))
-       (chk "log filenames (incl. u60 max & 30-byte limit)"
-            (and (sg/log-filename-valid-p 1 "log-1.adml") (sg/log-filename-valid-p 999 "log-999.adml")
-                 (sg/log-filename-valid-p 1152921504606846975 "log-1152921504606846975.adml")
-                 (not (sg/log-filename-valid-p 0 "log-0.adml")) (not (sg/log-filename-valid-p 1 "log-01.adml"))
-                 (not (sg/log-filename-valid-p 1 "log-2.adml"))))))
+  (and (all-of (err-table)
+         (lambda (row) (and (fx= (sg/seg-err-code (car row)) (cdr row)) (fx> (len (sg/seg-err-msg (car row))) 5))))
+       (sg/durability-valid-p 0 0) (sg/durability-valid-p 1 1) (sg/durability-valid-p 1 2) (sg/durability-valid-p 2 1)
+       (sg/durability-valid-p 2 2)
+       (all-of (list (vec 0 1) (vec 0 2) (vec 1 0) (vec 2 0) (vec 3 1) (vec 2 3))
+         (lambda (row) (not (sg/durability-valid-p (at row 0) (at row 1)))))
+       (all-of (list (cons (sg/SEG-KIND-GENESIS) "genesis.adms") (cons (sg/SEG-KIND-ROWS) "seg-1-0.adms")
+                     (cons (sg/SEG-KIND-SEARCH) "seg-42-100.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1099999999999999999-0.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1152921504606846975-0.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1-1152921504606846975.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1152921504606846975-123.adms"))
+         (lambda (row) (sg/seg-filename-valid-p (car row) (cdr row))))
+       (all-of (list (cons (sg/SEG-KIND-GENESIS) "seg-1-0.adms") (cons (sg/SEG-KIND-ROWS) "genesis.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-0-1.adms") (cons (sg/SEG-KIND-ROWS) "seg-01-0.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1-00.adms") (cons (sg/SEG-KIND-ROWS) "seg-1-.adms")
+                     (cons (sg/SEG-KIND-ROWS) "../seg-1-0.adms") (cons (sg/SEG-KIND-ROWS) "seg-1-2-3.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1152921504606846976-0.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1-1152921504606846976.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-10000000000000000000-0.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1-10000000000000000000.adms")
+                     (cons (sg/SEG-KIND-ROWS) "seg-1152921504606846975-1234.adms"))
+         (lambda (row) (not (sg/seg-filename-valid-p (car row) (cdr row))))) (sg/log-filename-valid-p 1 "log-1.adml")
+       (sg/log-filename-valid-p 999 "log-999.adml")
+       (sg/log-filename-valid-p 1152921504606846975 "log-1152921504606846975.adml")
+       (not (sg/log-filename-valid-p 0 "log-0.adml")) (not (sg/log-filename-valid-p 1 "log-01.adml"))
+       (not (sg/log-filename-valid-p 1 "log-2.adml"))))
 
 ;; Build n StructEntry records with IDs 1..n.
 (def- mk-structs ((i i64) (n i64) (acc (list sg/StructEntry))) -> (list sg/StructEntry)
@@ -103,8 +118,7 @@
 ;; Build n SegEntry records (1 genesis + n-1 data/search segs).
 (def- mk-segs ((i i64) (n i64) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
   (if (fx>= i n) (reverse acc)
-    (let ((e (if (fx= i 0)
-               (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 111 0 0 0)
+    (let ((e (if (fx= i 0) (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 111 0 0 0)
                (sg/make-segentry (sg/SEG-KIND-ROWS) (cat "seg-1-" (str i) ".adms") 256 (fx+ 1000 i) 10 0 0))))
       (mk-segs (fx+ i 1) n (cons e acc)))))
 
@@ -113,8 +127,7 @@
   (if (fx> i n) (reverse acc)
     (mk-logs (fx+ i 1) n
              (cons (sg/make-logentry i (cat "log-" (str i) ".adml") "SALT1234" (fx+ 1 (fx* (fx- i 1) 10))
-                                     (if (fx= i n) 0 (fx* i 10)))
-                   acc))))
+                     (if (fx= i n) 0 (fx* i 10))) acc))))
 
 ;; Group 2: ADMN v1 encode/decode round trips, fixed header offsets, and max capacity (64 structs, 448 segs, 16 logs).
 (def- g-admn-roundtrip () -> bool
@@ -123,293 +136,151 @@
          (mmax (sg/make-manifest 42 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 33554432 (fp32) 5 100 150 16
                  (mk-structs 1 64 nil) (mk-segs 0 448 nil) (mk-logs 1 16 nil)))
          ;; u60 max & u32 max round trip (kills read-u60 high-word shift mutations):
-         (u60m 1152921504606846975)
-         (u32m 4294967295)
+         (u60m 1152921504606846975) (u32m 4294967295)
          (mext (sg/make-manifest u60m (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) u60m (fp32) u32m u60m u60m u60m
                  (list (sg/make-structentry u32m u32m 2 t))
                  (list (sg/make-segentry 1 "genesis.adms" 67108948 u32m u60m 0 0))
-                 (list (sg/make-logentry u60m "log-1152921504606846975.adml" "SALT_MAX" u60m 0))))
-         (s0 (ok-str (sg/admn-encode m0)))
-         (s1 (ok-str (sg/admn-encode m1)))
-         (smax (ok-str (sg/admn-encode mmax)))
-         (sext (ok-str (sg/admn-encode mext))))
-    (and (chk "exact 64 KiB slot size" (and (fx= (len s0) 65536) (fx= (len s1) 65536) (fx= (len smax) 65536)))
-         (chk "fixed header offsets (magic, version, gen, mode=16, class=17)"
-              (and (string-eq-at s1 0 "ADMN") (fx= (bytes-u32-at s1 4) 1) (fx= (bytes-u32-at s1 8) 7)
-                   (fx= (at s1 16) (sg/DUR-MODE-FULL)) (fx= (at s1 17) (sg/DUR-CLASS-POWER))))
-         (chk "none manifest round trip" (match (sg/admn-decode s0) ((res/Ok d) (equal d m0)) ((res/Err _) nil)))
-         (chk "full/power manifest round trip" (match (sg/admn-decode s1) ((res/Ok d) (equal d m1)) ((res/Err _) nil)))
-         (chk "max-capacity (64/448/16) round trip"
-              (match (sg/admn-decode smax) ((res/Ok d) (equal d mmax)) ((res/Err _) nil)))
-         (chk "u60-max and u32-max round trip"
-              (match (sg/admn-decode sext) ((res/Ok d) (equal d mext)) ((res/Err _) nil))))))
+                 (list (sg/make-logentry u60m "log-1152921504606846975.adml" "SALT_MAX" u60m 0)))) (s0 (admn m0))
+         (s1 (admn m1)) (smax (admn mmax)) (sext (admn mext)))
+    (and (fx= (len s0) 65536) (fx= (len s1) 65536) (fx= (len smax) 65536) (string-eq-at s1 0 "ADMN")
+         (fx= (bytes-u32-at s1 4) 1) (fx= (bytes-u32-at s1 8) 7) (fx= (at s1 16) (sg/DUR-MODE-FULL))
+         (fx= (at s1 17) (sg/DUR-CLASS-POWER)) (ok= (sg/admn-decode s0) m0) (ok= (sg/admn-decode s1) m1)
+         (ok= (sg/admn-decode smax) mmax) (ok= (sg/admn-decode sext) mext))))
 
 ;; Group 3: shared structural validity predicate, engine-free header info parity, and admn-select precedence.
 (def- g-admn-select () -> bool
-  (let* ((s1 (ok-str (sg/admn-encode (base-manifest 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))))
-         (s2 (ok-str (sg/admn-encode (base-manifest 2 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))))
-         (s2b (ok-str (sg/admn-encode (base-manifest 2 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM)))))
-         (bad-crc (flip s1 100))
-         (bad-len (sub s1 0 65535))
-         (bad-magic (reseal (flip s1 0)))
-         (bad-ver (reseal (flip s1 4)))
-         (bad-gen0 (reseal (zero8 s1 8)))
-         (bad-gen60 (reseal (set-byte s1 15 16)))
+  (let* ((s1 (admn (base-manifest 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER))))
+         (s2 (admn (base-manifest 2 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER))))
+         (s2b (admn (base-manifest 2 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM)))) (bad-crc (flip s1 100))
+         (bad-len (sub s1 0 65535)) (bad-magic (reseal (flip s1 0))) (bad-ver (reseal (flip s1 4)))
+         (bad-gen0 (reseal (zero8 s1 8))) (bad-gen60 (reseal (set-byte s1 15 16)))
          (bad-dur (reseal (set-byte s1 17 0)))
          ;; Structurally valid (CRC + mode/class OK) with corrupt zero budget or top-4-bit budget:
-         (s2-bud0 (reseal (zero8 s2 20)))
-         (s2-bud60 (reseal (set-byte s2 27 16)))
+         (s2-bud0 (reseal (zero8 s2 20))) (s2-bud60 (reseal (set-byte s2 27 16)))
          ;; Structurally valid (valid header+CRC) at gen 3, but corrupt non-zero padding byte at offset 60000:
-         (s3-badpad (reseal (flip (ok-str (sg/admn-encode (base-manifest 3 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER))))
-                                  60000))))
-    (and (chk "structurally valid predicate pins every header guard"
-              (and (sg/admn-structurally-valid-p s1) (sg/admn-structurally-valid-p s2)
-                   (sg/admn-structurally-valid-p s2-bud0) (sg/admn-structurally-valid-p s2-bud60)
-                   (sg/admn-structurally-valid-p s3-badpad)
-                   (not (sg/admn-structurally-valid-p bad-crc)) (not (sg/admn-structurally-valid-p bad-len))
-                   (not (sg/admn-structurally-valid-p bad-magic)) (not (sg/admn-structurally-valid-p bad-ver))
-                   (not (sg/admn-structurally-valid-p bad-gen0)) (not (sg/admn-structurally-valid-p bad-gen60))
-                   (not (sg/admn-structurally-valid-p bad-dur)) (not (sg/admn-structurally-valid-p ""))))
-         (chk "admn-slot-header agrees with admn-structurally-valid-p even on bad budget, while admn-decode fails"
-              (and (match (sg/admn-slot-header s2-bud0)
-                     ((res/Ok h) (and (fx= (sg/slotheader-dur-mode h) 2) (fx= (sg/slotheader-dur-class h) 2)
-                                      (fx= (sg/slotheader-heap-budget h) 0)))
-                     ((res/Err _) nil))
-                   (match (sg/admn-slot-header s2-bud60)
-                     ((res/Ok h) (and (fx= (sg/slotheader-dur-mode h) 2) (fx= (sg/slotheader-heap-budget h) -1)))
-                     ((res/Err _) nil))
-                   (fx= (err-code (sg/admn-decode s2-bud0)) 5)
-                   (fx= (err-code (sg/admn-decode s2-bud60)) 5)
-                   (fx= (err-code (sg/admn-slot-header bad-magic)) 2)
-                   (fx= (err-code (sg/admn-slot-header bad-ver)) 3)
-                   (fx= (err-code (sg/admn-slot-header bad-crc)) 4)
-                   (fx= (err-code (sg/admn-slot-header bad-gen0)) 5)
-                   (fx= (err-code (sg/admn-slot-header bad-gen60)) 5)
-                   (fx= (err-code (sg/admn-slot-header bad-dur)) 6)))
-         (chk "select slot 0 when slot 1 invalid"
-              (match (sg/admn-select s1 bad-crc)
-                ((res/Ok p)
-                 (and (fx= (sg/slotpick-slot p) 0) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) 1)))
-                ((res/Err _) nil)))
-         (chk "select slot 1 when slot 0 invalid"
-              (match (sg/admn-select bad-len s2)
-                ((res/Ok p)
-                 (and (fx= (sg/slotpick-slot p) 1) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) 2)))
-                ((res/Err _) nil)))
-         (chk "select higher generation (slot 1 > slot 0)"
-              (match (sg/admn-select s1 s2)
-                ((res/Ok p)
-                 (and (fx= (sg/slotpick-slot p) 1) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) 2)))
-                ((res/Err _) nil)))
-         (chk "select higher generation (slot 0 > slot 1)"
-              (match (sg/admn-select s2 s1)
-                ((res/Ok p)
-                 (and (fx= (sg/slotpick-slot p) 0) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) 2)))
-                ((res/Err _) nil)))
-         (chk "neither slot valid -> SegNoValidSlot" (fx= (err-code (sg/admn-select bad-crc bad-len)) 15))
-         (chk "equal generation different bytes -> SegSlotConflict" (fx= (err-code (sg/admn-select s2 s2b)) 16))
-         (chk "equal generation identical bytes -> slot 0"
-              (match (sg/admn-select s2 s2) ((res/Ok p) (fx= (sg/slotpick-slot p) 0)) ((res/Err _) nil)))
-         (chk "higher-gen structurally valid slot with bad body fails closed (no rollback)"
-              (fx= (err-code (sg/admn-select s1 s3-badpad)) 8)))))
+         (s3-badpad (reseal (flip (admn (base-manifest 3 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER))) 60000))))
+    (and (all-of (list s1 s2 s2-bud0 s2-bud60 s3-badpad) (lambda (row) (sg/admn-structurally-valid-p row)))
+         (all-of (list bad-crc bad-len bad-magic bad-ver bad-gen0 bad-gen60 bad-dur "")
+           (lambda (row) (not (sg/admn-structurally-valid-p row))))
+         (ok-with (sg/admn-slot-header s2-bud0)
+           (lambda (h) (and (fx= (sg/slotheader-dur-mode h) 2) (fx= (sg/slotheader-dur-class h) 2)
+                            (fx= (sg/slotheader-heap-budget h) 0))))
+         (ok-with (sg/admn-slot-header s2-bud60)
+           (lambda (h) (and (fx= (sg/slotheader-dur-mode h) 2) (fx= (sg/slotheader-heap-budget h) -1))))
+         (err= (sg/admn-decode s2-bud0) 5) (err= (sg/admn-decode s2-bud60) 5)
+         (all-of (list (cons bad-magic 2) (cons bad-ver 3) (cons bad-crc 4) (cons bad-gen0 5) (cons bad-gen60 5)
+                       (cons bad-dur 6)) (lambda (row) (err= (sg/admn-slot-header (car row)) (cdr row))))
+         (picks s1 bad-crc 0 1) (picks bad-len s2 1 2) (picks s1 s2 1 2) (picks s2 s1 0 2)
+         (err= (sg/admn-select bad-crc bad-len) 15) (err= (sg/admn-select s2 s2b) 16)
+         (ok-with (sg/admn-select s2 s2) (lambda (p) (fx= (sg/slotpick-slot p) 0)))
+         (err= (sg/admn-select s1 s3-badpad) 8))))
 
 ;; Group 4: ADMN encode and resealed decode rejections (active-log rules, padding fields, duplicates, bounds).
 (def- g-admn-reject () -> bool
   (let* ((m-rich (sg/make-manifest 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1000 (fp32) 1 0 0 1
-                   (list (sg/make-structentry 1 1 1 t))
-                   (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                   (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+                   (list (sg/make-structentry 1 1 1 t)) (list (genesis-entry)) (list (log-at 1 1 0))))
          ;; Offsets in m-rich: struct @ 96..108, seg @ 108..180, log @ 180..244
-         (ok-s (ok-str (sg/admn-encode m-rich)))
-         (m-gen0 (base-manifest 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))
+         (ok-s (admn m-rich)) (m-gen0 (base-manifest 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER)))
          (m-baddur (base-manifest 1 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-POWER)))
-         (m-front (sg/make-manifest 1 2 2 1000 (fp32) 1 10 9 1 nil
-                    (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-nogen (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                    (list (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-noact (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 2 nil
-                    (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-nonlast-act (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                          (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                          (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
-                                (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0))))
-         (m-closed-act (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                         (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                         (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 5))))
-         (m-duplog (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                     (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                     (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0)
-                           (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-dupst (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                    (list (sg/make-structentry 1 1 1 t) (sg/make-structentry 1 2 1 t))
-                    (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-dupseg (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                     (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)
-                           (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-badown (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                     (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)
-                           (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 1 0 0 0))
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-unown (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                    (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)
-                          (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-1.adms" 100 1 0 7 1))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-seglen-lo (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                        (list (sg/make-segentry 1 "genesis.adms" 83 1 0 0 0))
-                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-seglen-hi (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                        (list (sg/make-segentry 1 "genesis.adms" 67108949 1 0 0 0))
-                        (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-badsalt (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                      (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
+         (m-front (std-manifest 10 9 1 nil (list (genesis-entry)) (list (log-at 1 1 0))))
+         (m-nogen (std-manifest 0 0 1 nil (list (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0)) (list (log-at 1 1 0))))
+         (m-noact (std-manifest 0 0 2 nil (list (genesis-entry)) (list (log-at 1 1 0))))
+         (m-nonlast-act (std-manifest 0 0 1 nil (list (genesis-entry)) (list (log-at 1 1 0) (log-at 2 10 0))))
+         (m-closed-act (std-manifest 0 0 1 nil (list (genesis-entry)) (list (log-at 1 1 5))))
+         (m-duplog (std-manifest 0 0 1 nil (list (genesis-entry)) (list (log-at 2 10 0) (log-at 1 1 0))))
+         (m-dupst (std-manifest 0 0 1 (list (sg/make-structentry 1 1 1 t) (sg/make-structentry 1 2 1 t))
+                    (list (genesis-entry)) (list (log-at 1 1 0))))
+         (m-dupseg (std-manifest 0 0 1 nil (list (genesis-entry) (genesis-entry)) (list (log-at 1 1 0))))
+         (m-badown (std-manifest 0 0 1 nil
+                     (list (genesis-entry) (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 1 0 0 0))
+                     (list (log-at 1 1 0))))
+         (m-unown (std-manifest 0 0 1 nil
+                    (list (genesis-entry) (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-1.adms" 100 1 0 7 1))
+                    (list (log-at 1 1 0))))
+         (m-seglen-lo
+           (std-manifest 0 0 1 nil (list (sg/make-segentry 1 "genesis.adms" 83 1 0 0 0)) (list (log-at 1 1 0))))
+         (m-seglen-hi
+           (std-manifest 0 0 1 nil (list (sg/make-segentry 1 "genesis.adms" 67108949 1 0 0 0)) (list (log-at 1 1 0))))
+         (m-badsalt (std-manifest 0 0 1 nil (list (genesis-entry))
                       (list (sg/make-logentry 1 "log-1.adml" "SHORT" 1 0))))
-         (m-badre (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 2 nil
-                    (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 10 8)
-                          (sg/make-logentry 2 "log-2.adml" "SALT0002" 11 0))))
-         (m-65st (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 (mk-structs 1 65 nil)
-                   (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
-                   (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-449sg (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil (mk-segs 0 449 nil)
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-         (m-17lg (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                   (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)) (mk-logs 1 17 nil))))
-    (and (chk "gen 0 rejected" (fx= (err-code (sg/admn-encode m-gen0)) 5))
-         (chk "bad durability rejected" (fx= (err-code (sg/admn-encode m-baddur)) 6))
-         (chk "frontier < cut rejected" (fx= (err-code (sg/admn-encode m-front)) 5))
-         (chk "bad fp / sv (0 & 2^32) / budget 0 / aseq 0 rejected"
-              (and (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 "short" 1 0 0 1 nil nil nil))) 5)
-                   (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 0 (fp32) 1 0 0 1 nil nil nil))) 5)
-                   (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 0 0 0 1 nil nil nil))) 5)
-                   (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 4294967296 0 0 1 nil nil nil))) 5)
-                   (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 0 nil nil nil))) 5)))
-         (chk "struct id/def/kind & seg crc/cut & log first-lsn bounds on encode"
-              (let ((g1 (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)))
-                    (l1 (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
-                (and (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 0 1 1 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 4294967296 1 1 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 1 0 1 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 1 4294967296 1 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 1 1 0 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1
-                                                      (list (sg/make-structentry 1 1 4 t)) g1 l1))) 9)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                                                      (list (sg/make-segentry 1 "genesis.adms" 100 -1 0 0 0)) l1))) 10)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                                                      (list (sg/make-segentry 1 "genesis.adms" 100 4294967296 0 0 0))
-                                                      l1))) 10)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                                                      (list (sg/make-segentry 1 "genesis.adms" 100 1 -1 0 0)) l1))) 10)
-                     (fx= (err-code (sg/admn-encode (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil g1
-                                                      (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 0 0))))) 11))))
-         (chk "missing genesis rejected" (fx= (err-code (sg/admn-encode m-nogen)) 12))
-         (chk "missing active log rejected" (fx= (err-code (sg/admn-encode m-noact)) 13))
-         (chk "non-last active log rejected" (fx= (err-code (sg/admn-encode m-nonlast-act)) 13))
-         (chk "closed active log rejected" (fx= (err-code (sg/admn-encode m-closed-act)) 11))
-         (chk "non-increasing log seq rejected" (fx= (err-code (sg/admn-encode m-duplog)) 14))
-         (chk "duplicate struct id rejected" (fx= (err-code (sg/admn-encode m-dupst)) 14))
-         (chk "duplicate segment name rejected" (fx= (err-code (sg/admn-encode m-dupseg)) 14))
-         (chk "search seg without owner & rows with owner rejected"
-              (and (fx= (err-code (sg/admn-encode m-badown)) 10) (fx= (err-code (sg/admn-encode m-unown)) 10)))
-         (chk "seg length below 84 or above ADMS max rejected"
-              (and (fx= (err-code (sg/admn-encode m-seglen-lo)) 10) (fx= (err-code (sg/admn-encode m-seglen-hi)) 10)))
-         (chk "bad log salt & bad replay-end rejected"
-              (and (fx= (err-code (sg/admn-encode m-badsalt)) 11) (fx= (err-code (sg/admn-encode m-badre)) 11)))
-         (chk "65 structs / 449 segs / 17 logs rejected"
-              (and (fx= (err-code (sg/admn-encode m-65st)) 7) (fx= (err-code (sg/admn-encode m-449sg)) 7)
-                   (fx= (err-code (sg/admn-encode m-17lg)) 7)))
-         (chk "resealed decode: magic, version, CRC, header r1/r2, counts"
-              (and (fx= (err-code (sg/admn-decode (reseal (flip ok-s 0)))) 2)
-                   (fx= (err-code (sg/admn-decode (reseal (flip ok-s 4)))) 3)
-                   (fx= (err-code (sg/admn-decode (flip ok-s 10))) 4)
-                   (fx= (err-code (sg/admn-decode (reseal (flip ok-s 18)))) 8)
-                   (fx= (err-code (sg/admn-decode (reseal (flip ok-s 94)))) 8)
-                   (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 88 65)))) 7)))
-         (chk "resealed decode: struct kind/av/pad, seg kind/pad1/pad2/pad3/name-tail/nlen, log name-tail/nlen"
-              (let ((s-row (ok-str (sg/admn-encode
-                                     (sg/make-manifest 1 2 2 1000 (fp32) 1 0 0 1 nil
-                                       (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)
-                                             (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0))
-                                       (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))))))
-                ;; In s-row: genesis seg @ 96..168, row seg @ 168..240
-                (and (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 104 0)))) 9)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 104 4)))) 9)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 105 2)))) 9)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 106)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte s-row 168 0)))) 10)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte s-row 168 7)))) 10)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 109)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 146)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 160)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 140)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 112 33)))) 10)
-                     (fx= (err-code (sg/admn-decode (reseal (flip ok-s 240)))) 8)
-                     (fx= (err-code (sg/admn-decode (reseal (set-byte ok-s 212 31)))) 11)))))))
+         (m-badre (std-manifest 0 0 2 nil (list (genesis-entry)) (list (log-at 1 10 8) (log-at 2 11 0))))
+         (m-65st (std-manifest 0 0 1 (mk-structs 1 65 nil) (list (genesis-entry)) (list (log-at 1 1 0))))
+         (m-449sg (std-manifest 0 0 1 nil (mk-segs 0 449 nil) (list (log-at 1 1 0))))
+         (m-17lg (std-manifest 0 0 1 nil (list (genesis-entry)) (mk-logs 1 17 nil))))
+    (and (all-of (list (cons m-gen0 5) (cons m-baddur 6) (cons m-front 5) (cons m-nogen 12) (cons m-noact 13)
+                       (cons m-nonlast-act 13) (cons m-closed-act 11) (cons m-duplog 14) (cons m-dupst 14)
+                       (cons m-dupseg 14) (cons m-badown 10) (cons m-unown 10) (cons m-seglen-lo 10)
+                       (cons m-seglen-hi 10) (cons m-badsalt 11) (cons m-badre 11) (cons m-65st 7) (cons m-449sg 7)
+                       (cons m-17lg 7)) (lambda (row) (err= (sg/admn-encode (car row)) (cdr row))))
+         (all-of (list (cons 1000 (cons "short" 1)) (cons 0 (cons (fp32) 1)) (cons 1000 (cons (fp32) 0))
+                       (cons 1000 (cons (fp32) 4294967296)))
+           (lambda (row)
+             (err= (sg/admn-encode
+                     (sg/make-manifest 1 2 2 (car row) (car (cdr row)) (cdr (cdr row)) 0 0 1 nil nil nil)) 5)))
+         (err= (sg/admn-encode (std-manifest 0 0 0 nil nil nil)) 5)
+         (let ((g1 (list (genesis-entry))) (l1 (list (log-at 1 1 0))))
+           (and (all-of
+                  (list (vec 0 1 1) (vec 4294967296 1 1) (vec 1 0 1) (vec 1 4294967296 1) (vec 1 1 0) (vec 1 1 4))
+                  (lambda (row)
+                    (err= (sg/admn-encode
+                            (std-manifest 0 0 1 (list (sg/make-structentry (at row 0) (at row 1) (at row 2) t)) g1 l1))
+                          9)))
+                (all-of (list (vec -1 0) (vec 4294967296 0) (vec 1 -1))
+                  (lambda (row)
+                    (err= (sg/admn-encode
+                            (std-manifest 0 0 1 nil
+                              (list (sg/make-segentry 1 "genesis.adms" 100 (at row 0) (at row 1) 0 0)) l1)) 10)))
+                (err= (sg/admn-encode (std-manifest 0 0 1 nil g1 (list (log-at 1 0 0)))) 11)))
+         (all-of (list (vec 0 2) (vec 4 3) (vec 18 8) (vec 94 8))
+           (lambda (row) (err= (sg/admn-decode (reseal (flip ok-s (at row 0)))) (at row 1))))
+         (err= (sg/admn-decode (flip ok-s 10)) 4) (err= (sg/admn-decode (reseal (set-byte ok-s 88 65))) 7)
+         (let ((s-row (admn (std-manifest 0 0 1 nil
+                              (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 100 1 0 0 0))
+                              (list (log-at 1 1 0))))))
+           ;; In s-row: genesis seg @ 96..168, row seg @ 168..240
+           (and (err= (sg/admn-decode (reseal (set-byte ok-s 104 0))) 9)
+                (err= (sg/admn-decode (reseal (set-byte ok-s 104 4))) 9)
+                (err= (sg/admn-decode (reseal (set-byte ok-s 105 2))) 9)
+                (all-of (list 106 109 146 160 140 240)
+                  (lambda (row) (err= (sg/admn-decode (reseal (flip ok-s row))) 8)))
+                (err= (sg/admn-decode (reseal (set-byte s-row 168 0))) 10)
+                (err= (sg/admn-decode (reseal (set-byte s-row 168 7))) 10)
+                (err= (sg/admn-decode (reseal (set-byte ok-s 112 33))) 10)
+                (err= (sg/admn-decode (reseal (set-byte ok-s 212 31))) 11))))))
 
 ;; Check every single-byte flip of an ADMS segment fails adms-decode.
 (def- all-flips-fail ((raw str) (i i64)) -> bool
-  (or (fx>= i (len raw))
-      (and (not (fx= (err-code (sg/adms-decode (flip raw i))) 0)) (all-flips-fail raw (fx+ i 1)))))
+  (or (fx>= i (len raw)) (and (not (err= (sg/adms-decode (flip raw i)) 0)) (all-flips-fail raw (fx+ i 1)))))
 
 ;; Group 5: ADMS v1 segment envelope round trips, header-only decode, flip matrix, and resealed rejections.
 (def- g-adms () -> bool
-  (let* ((u60m 1152921504606846975)
-         (u32m 4294967295)
+  (let* ((u60m 1152921504606846975) (u32m 4294967295)
          (h-gen (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32) 1 0 0 0 11 0))
          (h-row (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 2 0 0 50 0 3))
          (h-srch (sg/make-segheader (sg/SEG-KIND-SEARCH) (fp32) u32m u32m u32m u60m 5 u60m))
-         (b-gen (ok-str (sg/adms-encode h-gen "hello-world")))
-         (b-row (ok-str (sg/adms-encode h-row "")))
+         (b-gen (ok-str (sg/adms-encode h-gen "hello-world"))) (b-row (ok-str (sg/adms-encode h-row "")))
          (b-srch (ok-str (sg/adms-encode h-srch "terms"))))
-    (and (chk "segment lengths exact" (and (fx= (len b-gen) 95) (fx= (len b-row) 84) (fx= (len b-srch) 89)))
-         (chk "genesis round trip"
-              (match (sg/adms-decode b-gen)
-                ((res/Ok s) (and (equal (sg/segment-header s) h-gen) (equal (sg/segment-payload s) "hello-world")))
-                ((res/Err _) nil)))
-         (chk "empty-payload rows round trip"
-              (match (sg/adms-decode b-row)
-                ((res/Ok s) (and (equal (sg/segment-header s) h-row) (equal (sg/segment-payload s) "")))
-                ((res/Err _) nil)))
-         (chk "owned search segment with u60-max & u32-max round trip"
-              (match (sg/adms-decode b-srch)
-                ((res/Ok s) (and (equal (sg/segment-header s) h-srch) (equal (sg/segment-payload s) "terms")))
-                ((res/Err _) nil)))
-         (chk "streaming 80-byte header-only decode and short header reject"
-              (and (match (sg/adms-header-decode (sub b-srch 0 80)) ((res/Ok h) (equal h h-srch)) ((res/Err _) nil))
-                   (fx= (err-code (sg/adms-header-decode (sub b-srch 0 79))) 1)))
-         (chk "every single-byte flip fails adms-decode" (all-flips-fail b-gen 0))
-         (chk "resealed ADMS header rejections (magic, ver, reserved 9..11, non-genesis kind 0/7, sv 0, u60 top nibble)"
-              (and (fx= (err-code (sg/adms-decode (reseal (flip b-gen 0)))) 2)
-                   (fx= (err-code (sg/adms-decode (reseal (flip b-gen 4)))) 3)
-                   (fx= (err-code (sg/adms-decode (reseal (flip b-gen 9)))) 8)
-                   (fx= (err-code (sg/adms-decode (reseal (flip b-gen 10)))) 8)
-                   (fx= (err-code (sg/adms-decode (reseal (flip b-gen 11)))) 8)
-                   (fx= (err-code (sg/adms-decode (reseal (set-byte b-row 8 0)))) 5)
-                   (fx= (err-code (sg/adms-decode (reseal (set-byte b-row 8 7)))) 5)
-                   (fx= (err-code (sg/adms-decode (reseal (set-byte b-row 44 0)))) 5)
-                   (fx= (err-code (sg/adms-decode (reseal (set-byte b-gen 71 16)))) 5)
-                   (fx= (err-code (sg/adms-decode (reseal (set-byte b-gen 63 16)))) 5)))
-         (chk "genesis with checkpoint-id != 0 & rows with cid == 0 rejected"
-              (and (fx= (err-code (sg/adms-encode (sg/make-segheader 1 (fp32) 1 0 0 0 0 1) "")) 5)
-                   (fx= (err-code (sg/adms-encode (sg/make-segheader 2 (fp32) 1 0 0 0 0 0) "")) 5)))
-         (chk "search with owner-id == 0 & rows with owner-id != 0 rejected"
-              (and (fx= (err-code (sg/adms-encode (sg/make-segheader 4 (fp32) 1 0 1 0 0 1) "")) 5)
-                   (fx= (err-code (sg/adms-encode (sg/make-segheader 2 (fp32) 1 1 1 0 0 1) "")) 5)))
-         (chk "payload len mismatch, trailing byte, truncated, >64 MiB rejected"
-              (and (fx= (err-code (sg/adms-encode h-gen "short")) 1)
-                   (fx= (err-code (sg/adms-decode (cat b-gen "x"))) 1)
-                   (fx= (err-code (sg/adms-decode (sub b-gen 0 83))) 1)
-                   (fx= (err-code (sg/adms-encode (sg/make-segheader 2 (fp32) 1 0 0 0 67108865 1) "")) 17))))))
+    (and (fx= (len b-gen) 95) (fx= (len b-row) 84) (fx= (len b-srch) 89)
+         (ok-with (sg/adms-decode b-gen)
+           (lambda (s) (and (equal (sg/segment-header s) h-gen) (equal (sg/segment-payload s) "hello-world"))))
+         (ok-with (sg/adms-decode b-row)
+           (lambda (s) (and (equal (sg/segment-header s) h-row) (equal (sg/segment-payload s) ""))))
+         (ok-with (sg/adms-decode b-srch)
+           (lambda (s) (and (equal (sg/segment-header s) h-srch) (equal (sg/segment-payload s) "terms"))))
+         (ok= (sg/adms-header-decode (sub b-srch 0 80)) h-srch) (err= (sg/adms-header-decode (sub b-srch 0 79)) 1)
+         (all-flips-fail b-gen 0)
+         (all-of (list (vec 0 2) (vec 4 3) (vec 9 8) (vec 10 8) (vec 11 8))
+           (lambda (row) (err= (sg/adms-decode (reseal (flip b-gen (at row 0)))) (at row 1))))
+         (all-of (list (cons b-row (cons 8 0)) (cons b-row (cons 8 7)) (cons b-row (cons 44 0))
+                       (cons b-gen (cons 71 16)) (cons b-gen (cons 63 16)))
+           (lambda (row) (err= (sg/adms-decode (reseal (set-byte (car row) (car (cdr row)) (cdr (cdr row))))) 5)))
+         (all-of
+           (list (vec 1 0 0 0 1 5) (vec 2 0 0 0 0 5) (vec 4 0 1 0 1 5) (vec 2 1 1 0 1 5) (vec 2 0 0 67108865 1 17))
+           (lambda (row)
+             (err= (sg/adms-encode
+                     (sg/make-segheader (at row 0) (fp32) 1 (at row 1) (at row 2) 0 (at row 3) (at row 4)) "")
+                   (at row 5)))) (err= (sg/adms-encode h-gen "short") 1) (err= (sg/adms-decode (cat b-gen "x")) 1)
+         (err= (sg/adms-decode (sub b-gen 0 83)) 1))))
 
 ;; Replace 8 bytes starting at off with little-endian u64 v.
 (def- put-u64 ((raw str) (off i64) (v i64)) -> str
@@ -417,138 +288,69 @@
 
 ;; Verify every high-nibble bit pattern (0x10, 0x20, 0x40, 0x80, 0xF0) at off fails admn-decode.
 (def- admn-top4-all-fail ((slot str) (off i64)) -> bool
-  (and (fx> (err-code (sg/admn-decode (reseal (set-byte slot off 16)))) 0)
-       (fx> (err-code (sg/admn-decode (reseal (set-byte slot off 32)))) 0)
-       (fx> (err-code (sg/admn-decode (reseal (set-byte slot off 64)))) 0)
-       (fx> (err-code (sg/admn-decode (reseal (set-byte slot off 128)))) 0)
-       (fx> (err-code (sg/admn-decode (reseal (set-byte slot off 240)))) 0)))
+  (all-of (list 16 32 64 128 240) (lambda (row) (fx> (err-code (sg/admn-decode (reseal (set-byte slot off row)))) 0))))
 
 ;; Verify admn-select picks higher generation across 2^31, 2^32, 2^53, and 2^60-1 boundaries.
 (def- select-boundary-ok ((hi i64)) -> bool
-  (let ((s-lo (ok-str (sg/admn-encode (base-manifest (fx- hi 1) 2 2))))
-        (s-hi (ok-str (sg/admn-encode (base-manifest hi 2 2)))))
-    (and (match (sg/admn-select s-lo s-hi)
-           ((res/Ok p)
-            (and (fx= (sg/slotpick-slot p) 1) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) hi)))
-           ((res/Err _) nil))
-         (match (sg/admn-select s-hi s-lo)
-           ((res/Ok p)
-            (and (fx= (sg/slotpick-slot p) 0) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) hi)))
-           ((res/Err _) nil)))))
+  (let ((s-lo (admn (base-manifest (fx- hi 1) 2 2))) (s-hi (admn (base-manifest hi 2 2))))
+    (and (picks s-lo s-hi 1 hi) (picks s-hi s-lo 0 hi))))
 
 ;; Group 6: hardening regressions (zero-alloc log filenames, log/seg LSN continuity, boundary tie-breaking, DoS bounds).
 (def- g-hardening () -> bool
-  (let* ((g1 (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)))
-         (l1 (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))
+  (let* ((g1 (list (genesis-entry))) (l1 (list (log-at 1 1 0)))
          ;; Valid boundary manifests (exact cut+1 start, empty closed log, none-mode rotation past frontier):
-         (m-cutp1 (sg/make-manifest 1 2 2 1000 (fp32) 1 10 10 1 nil g1
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 11 0))))
-         (m-empcl (sg/make-manifest 1 2 2 1000 (fp32) 1 10 10 2 nil g1
-                    (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 10 9)
-                          (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0))))
-         (m-none-rot (sg/make-manifest 1 0 0 1000 (fp32) 1 0 0 2 nil g1
-                       (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)
-                             (sg/make-logentry 2 "log-2.adml" "SALT0002" 100 0))))
+         (m-cutp1 (std-manifest 10 10 1 nil g1 (list (log-at 1 11 0))))
+         (m-empcl (std-manifest 10 10 2 nil g1 (list (log-at 1 10 9) (log-at 2 10 0))))
+         (m-none-rot (sg/make-manifest 1 0 0 1000 (fp32) 1 0 0 2 nil g1 (list (log-at 1 1 0) (log-at 2 100 0))))
          ;; Invalid cross-entry manifests:
-         (m-futseg (sg/make-manifest 1 2 2 1000 (fp32) 1 10 20 1 nil
-                     (list (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0)
-                           (sg/make-segentry 2 "seg-1-0.adms" 100 1 11 0 0))
-                     l1))
-         (m-logrev (sg/make-manifest 1 2 2 1000 (fp32) 1 100 100 2 nil g1
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 100 0)
-                           (sg/make-logentry 2 "log-2.adml" "SALT0002" 50 0))))
-         (m-logovl (sg/make-manifest 1 2 2 1000 (fp32) 1 0 50 2 nil g1
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 50)
-                           (sg/make-logentry 2 "log-2.adml" "SALT0002" 20 0))))
-         (m-loggap (sg/make-manifest 1 2 2 1000 (fp32) 1 0 50 2 nil g1
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 10)
-                           (sg/make-logentry 2 "log-2.adml" "SALT0002" 50 0))))
-         (m-cutgap (sg/make-manifest 1 2 2 1000 (fp32) 1 10 100 1 nil g1
-                     (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 12 0))))
+         (m-futseg (std-manifest 10 20 1 nil (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 100 1 11 0 0))
+                     l1)) (m-logrev (std-manifest 100 100 2 nil g1 (list (log-at 1 100 0) (log-at 2 50 0))))
+         (m-logovl (std-manifest 0 50 2 nil g1 (list (log-at 1 1 50) (log-at 2 20 0))))
+         (m-loggap (std-manifest 0 50 2 nil g1 (list (log-at 1 1 10) (log-at 2 50 0))))
+         (m-cutgap (std-manifest 10 100 1 nil g1 (list (log-at 1 12 0))))
          ;; Wire-resealed variants of valid slots:
-         (s-base (ok-str (sg/admn-encode (base-manifest 5 2 2))))
-         (s-two (ok-str (sg/admn-encode m-none-rot)))
-         (s-badpad (reseal (flip s-base 60000)))
+         (s-base (admn (base-manifest 5 2 2))) (s-two (admn m-none-rot)) (s-badpad (reseal (flip s-base 60000)))
          ;; Wire-resealed ADMS 84-byte buffer claiming 64 MiB and 64 MiB + 1 payloads (must not allocate):
          (b-min (ok-str (sg/adms-encode (sg/make-segheader 2 (fp32) 1 0 0 1 0 1) "")))
-         (b-64m (reseal (put-u64 b-min 64 67108864)))
-         (b-64m1 (reseal (put-u64 b-min 64 67108865))))
-    (and (chk "zero-alloc log-filename-valid-p boundaries and rejections"
-              (and (sg/log-filename-valid-p 2147483647 "log-2147483647.adml")
-                   (sg/log-filename-valid-p 2147483648 "log-2147483648.adml")
-                   (sg/log-filename-valid-p 4294967295 "log-4294967295.adml")
-                   (sg/log-filename-valid-p 4294967296 "log-4294967296.adml")
-                   (not (sg/log-filename-valid-p -1 "log--1.adml"))
-                   (not (sg/log-filename-valid-p 1 "log-.adml"))
-                   (not (sg/log-filename-valid-p 1 "log-1152921504606846976.adml"))
-                   (not (sg/log-filename-valid-p 1 "log-9999999999999999999.adml"))
-                   (not (sg/log-filename-valid-p 1 "../log-1.adml"))
-                   (not (sg/log-filename-valid-p 1 "/../1.adml")) (not (sg/log-filename-valid-p 1 "LOG-1.adml"))
-                   (not (sg/log-filename-valid-p 7 "seg-7.adml")) (not (sg/log-filename-valid-p 1 "log-1.adms"))
-                   (not (sg/log-filename-valid-p 1 "log-1/../x"))
-                   (not (sg/log-filename-valid-p 1 (cat "log-1" (bytes-byte 0) ".adml")))))
-         (chk "valid log/cut boundary manifests round trip"
-              (and (fx= (err-code (sg/admn-decode (ok-str (sg/admn-encode m-cutp1)))) 0)
-                   (fx= (err-code (sg/admn-decode (ok-str (sg/admn-encode m-empcl)))) 0)
-                   (fx= (err-code (sg/admn-decode (ok-str (sg/admn-encode m-none-rot)))) 0)))
-         (chk "future-cut seg, reversed/overlapping/gapped logs, and cut-to-log hole rejected on encode"
-              (and (fx= (err-code (sg/admn-encode m-futseg)) 10)
-                   (fx= (err-code (sg/admn-encode m-logrev)) 11)
-                   (fx= (err-code (sg/admn-encode m-logovl)) 11)
-                   (fx= (err-code (sg/admn-encode m-loggap)) 11)
-                   (fx= (err-code (sg/admn-encode m-cutgap)) 11)))
-         (chk "wire-resealed future-cut seg, log LSN hole/overlap/gap, and early sv==0/fr<cut rejected on decode"
-              (and (fx= (err-code (sg/admn-decode (reseal (put-u64 s-base 152 1)))) 10)
-                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-base 184 2)))) 11)
-                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-two 192 50)))) 11)
-                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-two 192 150)))) 11)
-                   (fx= (err-code (sg/admn-decode (reseal (set-byte s-base 60 0)))) 5)
-                   (fx= (err-code (sg/admn-decode (reseal (put-u64 s-base 64 5)))) 5)
-                   (fx= (err-code (sg/admn-decode (reseal (set-byte (set-byte s-base 60 0) 60000 1)))) 5)
-                   (fx= (err-code (sg/admn-decode (reseal (set-byte (put-u64 s-base 64 5) 60000 1)))) 5)))
-         (chk "admn-select generation boundaries (2^31, 2^32, 2^53, u60-max) and equal-gen bad-body fail-closed"
-              (and (select-boundary-ok 2147483648)
-                   (select-boundary-ok 4294967296)
-                   (select-boundary-ok 9007199254740992)
-                   (select-boundary-ok 1152921504606846975)
-                   (fx= (err-code (sg/admn-select s-badpad s-badpad)) 8)
-                   (fx= (err-code (sg/admn-select s-base s-badpad)) 16)
-                   (fx= (err-code (sg/admn-select (cat s-base "x") s-base)) 0)))
-         (chk "top-4-bit nonzero rejected across all ADMN u60 fields"
-              (and (admn-top4-all-fail s-base 15) (admn-top4-all-fail s-base 27)
-                   (admn-top4-all-fail s-base 71) (admn-top4-all-fail s-base 79)
-                   (admn-top4-all-fail s-base 87) (admn-top4-all-fail s-base 143)
-                   (admn-top4-all-fail s-base 159) (admn-top4-all-fail s-base 175)
-                   (admn-top4-all-fail s-base 191) (admn-top4-all-fail s-base 199)))
-         (chk "ADMS 64 MiB / 64 MiB+1 header-claimed lengths fail closed without huge allocation"
-              (and (fx= (err-code (sg/adms-header-decode b-64m)) 0)
-                   (fx= (err-code (sg/adms-decode b-64m)) 1)
-                   (fx= (err-code (sg/adms-header-decode b-64m1)) 17)
-                   (fx= (err-code (sg/adms-decode b-64m1)) 17)))
-         (chk "admn-decode-at matches admn-decode at non-zero offset and rejects out-of-bounds"
-              (let ((wrapped (cat "PREFIX_26_BYTES_PADDING!!!" (cat s-base "TAIL9"))))
-                (and (equal (sg/admn-decode-at wrapped 26) (sg/admn-decode s-base))
-                     (fx= (err-code (sg/admn-decode-at wrapped -1)) 1)
-                     (fx= (err-code (sg/admn-decode-at wrapped 32)) 1)
-                     (fx= (err-code (sg/admn-decode-at "short" 1152921504606846975)) 1)
-                     (fx= (err-code (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26)) 8))))
-         (chk "admn-select rejects mixed sealed+plaintext slot pairs even when plaintext slot has higher gen"
-              (let* ((s-hi (ok-str (sg/admn-encode (base-manifest 9 1 2))))
-                     (s-sealed (reseal (set-byte s-base 18 3))))
-                (and (fx= (err-code (sg/admn-select s-sealed s-hi)) 8)
-                     (fx= (err-code (sg/admn-select s-hi s-sealed)) 8)
-                     (fx= (err-code (sg/admn-select s-sealed (flip s-base 100))) 8))))
-         (chk "adms-v2 block-count, file-len, and verify-footer-ext guard 61-bit overflow and plen bounds"
-              (let* ((bad-hdr (sg/make-segheader 2 (fp32) 1 0 0 1 1152921504606846975 0))
-                     (raw-ext (ext-bytes-from-str (cat "ADMS" (bytes-from-tvec (u8-vec-make 120 0) 0 120)))))
-                (and (fx> (sg/adms-v2-block-count 1152921504606846975) 0)
-                     (fx= (sg/adms-v2-block-count 0) 0)
-                     (fx= (sg/adms-v2-block-count 65536) 1)
-                     (fx= (sg/adms-v2-block-count 65537) 2)
-                     (fx= (sg/adms-v2-file-len -1) -1)
-                     (fx= (sg/adms-v2-file-len (fx+ (sg/ADMS-MAX-PAYLOAD-BYTES) 1)) -1)
-                     (fx= (sg/adms-v2-file-len 1152921504606846975) -1)
-                     (fx= (err-code (sg/adms-v2-verify-footer-ext raw-ext bad-hdr)) 1)))))))
+         (b-64m (reseal (put-u64 b-min 64 67108864))) (b-64m1 (reseal (put-u64 b-min 64 67108865))))
+    (and (sg/log-filename-valid-p 2147483647 "log-2147483647.adml")
+         (sg/log-filename-valid-p 2147483648 "log-2147483648.adml")
+         (sg/log-filename-valid-p 4294967295 "log-4294967295.adml")
+         (sg/log-filename-valid-p 4294967296 "log-4294967296.adml")
+         (all-of (list (cons -1 "log--1.adml") (cons 1 "log-.adml") (cons 1 "log-1152921504606846976.adml")
+                       (cons 1 "log-9999999999999999999.adml") (cons 1 "../log-1.adml") (cons 1 "/../1.adml")
+                       (cons 1 "LOG-1.adml") (cons 7 "seg-7.adml") (cons 1 "log-1.adms") (cons 1 "log-1/../x"))
+           (lambda (row) (not (sg/log-filename-valid-p (car row) (cdr row)))))
+         (not (sg/log-filename-valid-p 1 (cat "log-1" (bytes-byte 0) ".adml")))
+         (all-of (list m-cutp1 m-empcl m-none-rot) (lambda (row) (err= (sg/admn-decode (admn row)) 0)))
+         (err= (sg/admn-encode m-futseg) 10) (err= (sg/admn-encode m-logrev) 11) (err= (sg/admn-encode m-logovl) 11)
+         (err= (sg/admn-encode m-loggap) 11) (err= (sg/admn-encode m-cutgap) 11)
+         (err= (sg/admn-decode (reseal (put-u64 s-base 152 1))) 10)
+         (err= (sg/admn-decode (reseal (put-u64 s-base 184 2))) 11)
+         (err= (sg/admn-decode (reseal (put-u64 s-two 192 50))) 11)
+         (err= (sg/admn-decode (reseal (put-u64 s-two 192 150))) 11)
+         (all-of (list (set-byte s-base 60 0) (put-u64 s-base 64 5) (set-byte (set-byte s-base 60 0) 60000 1)
+                       (set-byte (put-u64 s-base 64 5) 60000 1)) (lambda (row) (err= (sg/admn-decode (reseal row)) 5)))
+         (all-of (list 2147483648 4294967296 9007199254740992 1152921504606846975)
+           (lambda (row) (select-boundary-ok row))) (err= (sg/admn-select s-badpad s-badpad) 8)
+         (err= (sg/admn-select s-base s-badpad) 16) (err= (sg/admn-select (cat s-base "x") s-base) 0)
+         (all-of (list 15 27 71 79 87 143 159 175 191 199) (lambda (row) (admn-top4-all-fail s-base row)))
+         (err= (sg/adms-header-decode b-64m) 0) (err= (sg/adms-decode b-64m) 1)
+         (err= (sg/adms-header-decode b-64m1) 17) (err= (sg/adms-decode b-64m1) 17)
+         (let ((wrapped (cat "PREFIX_26_BYTES_PADDING!!!" (cat s-base "TAIL9"))))
+           (and (equal (sg/admn-decode-at wrapped 26) (sg/admn-decode s-base)) (err= (sg/admn-decode-at wrapped -1) 1)
+                (err= (sg/admn-decode-at wrapped 32) 1) (err= (sg/admn-decode-at "short" 1152921504606846975) 1)
+                (err= (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26) 8)))
+         (let* ((s-hi (admn (base-manifest 9 1 2))) (s-sealed (reseal (set-byte s-base 18 3))))
+           (and (err= (sg/admn-select s-sealed s-hi) 8) (err= (sg/admn-select s-hi s-sealed) 8)
+                (err= (sg/admn-select s-sealed (flip s-base 100)) 8)))
+         (let* ((bad-hdr (sg/make-segheader 2 (fp32) 1 0 0 1 1152921504606846975 0))
+                (raw-ext (ext-bytes-from-str (cat "ADMS" (bytes-from-tvec (u8-vec-make 120 0) 0 120)))))
+           (and (fx> (sg/adms-v2-block-count 1152921504606846975) 0) (fx= (sg/adms-v2-block-count 0) 0)
+                (fx= (sg/adms-v2-block-count 65536) 1) (fx= (sg/adms-v2-block-count 65537) 2)
+                (fx= (sg/adms-v2-file-len -1) -1) (fx= (sg/adms-v2-file-len (fx+ (sg/ADMS-MAX-PAYLOAD-BYTES) 1)) -1)
+                (fx= (sg/adms-v2-file-len 1152921504606846975) -1)
+                (err= (sg/adms-v2-verify-footer-ext raw-ext bad-hdr) 1))))))
 
 ;; True iff every byte of raw[i..end) is zero, checked one byte at a time (independent of sg/all-zero-p).
 (def- zeros-bytewise ((raw str) (i i64) (end i64)) -> bool
@@ -557,31 +359,16 @@
 ;; One ADMN padding case: exact slot size, padding residue mod the 2 KiB chunk, zero fill, CRC and round trip.
 (def- admn-pad-ok ((ns i64) (ng i64) (nl i64) (residue i64)) -> bool
   (let* ((m (sg/make-manifest 42 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 33554432 (fp32) 5 100 150 nl
-              (mk-structs 1 ns nil) (mk-segs 0 ng nil) (mk-logs 1 nl nil)))
-         (s (ok-str (sg/admn-encode m)))
+              (mk-structs 1 ns nil) (mk-segs 0 ng nil) (mk-logs 1 nl nil))) (s (admn m))
          (used (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64))))))
-    (and (fx= (len s) 65536)
-         (fx= (fxmod (fx- 65532 used) 2048) residue)
-         (zeros-bytewise s used 65532)
-         (fx= (bytes-u32-at s 65532) (bytes-crc32c s 0 65532))
-         (match (sg/admn-decode s) ((res/Ok d) (equal d m)) ((res/Err _) nil)))))
+    (and (fx= (len s) 65536) (fx= (fxmod (fx- 65532 used) 2048) residue) (zeros-bytewise s used 65532)
+         (fx= (bytes-u32-at s 65532) (bytes-crc32c s 0 65532)) (ok= (sg/admn-decode s) m))))
 
 ;; Group 7: manifest padding at chunk boundaries (empty, just over and just under a chunk, smallest and largest pad).
 (def- g-admn-padding () -> bool
-  (and (chk "tail 0: padding is a whole number of chunks" (admn-pad-ok 1 26 1 0))
-       (chk "tail 4: one word past a chunk" (admn-pad-ok 2 24 3 4))
-       (chk "tail 2044: longest word-filled tail" (admn-pad-ok 2 25 2 2044))
-       (chk "smallest padding (max counts)" (admn-pad-ok 64 448 16 668))
-       (chk "largest padding (no structs, genesis only, one log)" (admn-pad-ok 0 1 1 1812))))
+  (and (admn-pad-ok 1 26 1 0) (admn-pad-ok 2 24 3 4) (admn-pad-ok 2 25 2 2044) (admn-pad-ok 64 448 16 668)
+       (admn-pad-ok 0 1 1 1812)))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (cond
-    ((not (g-errors-names)) 1)
-    ((not (g-admn-roundtrip)) 2)
-    ((not (g-admn-select)) 3)
-    ((not (g-admn-reject)) 4)
-    ((not (g-adms)) 5)
-    ((not (g-hardening)) 6)
-    ((not (g-admn-padding)) 7)
-    (t 0)))
+  (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening g-admn-padding) 1))
