@@ -3,143 +3,74 @@
 (module png_rows_mods.support
   (import result :as res)
   (import image :as img)
-  (import png_zlib :as pz)
-  (import png_geom :as pg)
-  (import png_rows :as pr)
   (import media_frame :as mf)
-  (import media_resize :as mres)
   (import media_tile :as mt)
   (import media_decode_core :as mdc)
-  (import media_mutant_helpers :as mh)
-  (export check unwrap-ok err-text each u32be u16le chunk idats png-of exif raw-of fill-str rep plte trns stored-block stored wide-fl wide-ml wide-il full rows same all-turns imax lim-of least budget)
+  (import png_rows_mods.support_checks :as checks)
+  (import png_rows_mods.support_png :as png)
+  (import png_rows_mods.support_compare :as compare)
+  (import png_rows_mods.support_limits :as limits)
+  (export check unwrap-ok err-text each u32be u16le chunk idats png-of exif raw-of fill-str rep plte trns stored-block stored
+          wide-fl wide-ml wide-il full rows same all-turns imax lim-of least budget)
 
   ;; Fails the test with msg when ok is false.
-  (def check ((ok bool) (msg str)) -> i64 (!io)
-    (if ok 0 (progn (print (cat "FAIL png_rows_test: " msg)) (error (cat "FAIL: " msg)))))
-
+  (def check ((ok bool) (msg str)) -> i64 (!io) (checks/check ok msg))
   ;; The value of r, or a failed test with msg and the error text.
-  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
-    (match r ((res/Ok v) v) ((res/Err e) (progn (print (cat "FAIL png_rows_test: " msg ": " e)) (error (cat "FAIL: " msg))))))
-
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io) (checks/unwrap-ok r msg))
   ;; The error text of r, or "" when it is Ok.
-  (def (err-text a) ((r (res/Result a str))) -> str
-    (match r ((res/Err e) e) ((res/Ok _) "")))
-
+  (def (err-text a) ((r (res/Result a str))) -> str (checks/err-text r))
   ;; Runs f on every element of xs.
-  (def (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
-    (if (null xs) 0 (progn (funcall f (car xs)) (each (cdr xs) f))))
+  (def (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e (checks/each xs f))
 
-  ;; ---------------------------------------------------------------------------
-  ;; PNG construction
-  ;; ---------------------------------------------------------------------------
-
-  ;; Big-endian 32-bit and little-endian 16-bit encodings.
-  (def u32be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
-  (def u16le ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8))))
-
+  ;; Big-endian 32-bit encoding.
+  (def u32be ((v i64)) -> str (png/u32be v))
+  ;; Little-endian 16-bit encoding.
+  (def u16le ((v i64)) -> str (png/u16le v))
   ;; One PNG chunk with its CRC-32.
-  (def chunk ((ty str) (body str)) -> str
-    (let ((b (cat ty body))) (cat (u32be (len body)) b (u32be (pz/crc32-range 0 b 0 (len b))))))
-
+  (def chunk ((ty str) (body str)) -> str (png/chunk ty body))
   ;; Splits z into IDAT chunks of cut bytes (cut 0 = one chunk).
-  (def idats ((z str) (i i64) (cut i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len z)) (reverse acc)
-      (let ((e (if (or (fx<= cut 0) (fx> (fx+ i cut) (len z))) (len z) (fx+ i cut)))) (idats z e cut (cons (chunk "IDAT" (sub z i e)) acc)))))
-
+  (def idats ((z str) (i i64) (cut i64) (acc (list str))) -> (list str) (png/idats z i cut acc))
   ;; A non-interlaced PNG with pre before and post behind its image data.
   (def png-of ((w i64) (h i64) (bd i64) (ct i64) (pre (list str)) (z str) (cut i64) (post (list str))) -> str
-    (bytes-concat (cons (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10))
-                        (cons (chunk "IHDR" (cat (u32be w) (u32be h) (bytes-byte bd) (bytes-byte ct) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-                              (append pre (append (idats z 0 cut nil) (append post (list (chunk "IEND" "")))))))))
-
+    (png/png-of w h bd ct pre z cut post))
   ;; An eXIf chunk with the given orientation.
-  (def exif ((ori i64)) -> str
-    (chunk "eXIf" (cat "II" (u16le 42) (u16le 8) (u16le 0) (u16le 1) (u16le 274) (u16le 3) (u16le 1) (u16le 0) (u16le ori) (u16le 0) (u16le 0) (u16le 0))))
-
-  ;; Scanlines of rb bytes: the filter types take turns from f0 on (or stay f0 when fixed), and noise of changing strength follows,
-  ;; so that the compressor emits literals, short and long matches.
-  (def- scan-bytes ((v !u8-vec) (i i64) (rb i64) (f0 i64) (fixed bool) (m i64) (x i64)) -> u8-vec
-    (if (fx>= i (u8-vec-len v)) v
-      (let* ((x1 (mh/lcg x)) (row (fx/ i (fx+ rb 1))) (z (fxand (fxshr i 9) 7))
-             (mask (cond ((fx< z 3) 255) ((fx= z 3) 0) ((fx= z 4) 1) (t 31))))
-        (scan-bytes (u8-vec-set v i (if (fx= (fxmod i (fx+ rb 1)) 0) (if fixed f0 (fxmod (fx+ f0 row) 5)) (fxand (fxand (fxshr x1 16) mask) m)))
-                    (fx+ i 1) rb f0 fixed m x1))))
-
+  (def exif ((ori i64)) -> str (png/exif ori))
   ;; The scanline bytes of a w x h image; values are masked by m.
-  (def raw-of ((w i64) (h i64) (bd i64) (ct i64) (f0 i64) (fixed bool) (m i64)) -> str
-    (let* ((rb (pg/raw-row-bytes w ct bd)) (n (fx* h (fx+ rb 1)))) (bytes-from-tvec (scan-bytes (u8-vec-make n 0) 0 rb f0 fixed m (fx+ (fx* 31 w) h)) 0 n)))
-
+  (def raw-of ((w i64) (h i64) (bd i64) (ct i64) (f0 i64) (fixed bool) (m i64)) -> str (png/raw-of w h bd ct f0 fixed m))
   ;; n bytes b.
-  (def fill-str ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
-
+  (def fill-str ((n i64) (b i64)) -> str (png/fill-str n b))
   ;; s repeated k times.
-  (def rep ((s str) (k i64) (acc (list str))) -> str (if (fx<= k 0) (bytes-concat acc) (rep s (fx- k 1) (cons s acc))))
-
-  ;; A PLTE chunk of n colours, and a tRNS chunk of n alphas.
-  (def plte ((n i64)) -> str (chunk "PLTE" (sub (raw-of (fx* 3 n) 1 8 0 0 t 255) 1 (fx+ (fx* 3 n) 1))))
-  (def trns ((n i64)) -> str (chunk "tRNS" (sub (raw-of n 2 8 0 1 t 255) (fx+ n 2) (fx+ (fx* 2 n) 2))))
-
+  (def rep ((s str) (k i64) (acc (list str))) -> str (png/rep s k acc))
+  ;; A PLTE chunk of n colours.
+  (def plte ((n i64)) -> str (png/plte n))
+  ;; A tRNS chunk of n alphas.
+  (def trns ((n i64)) -> str (png/trns n))
   ;; One stored block.
-  (def stored-block ((body str) (fin bool)) -> str
-    (cat (bytes-byte (if fin 1 0)) (u16le (len body)) (u16le (fx- 65535 (len body))) body))
-
-  ;; Stored blocks of at most k bytes for raw[i..], the last one final.
-  (def- stored-go ((raw str) (i i64) (k i64) (acc (list str))) -> str
-    (let* ((n (len raw)) (e (if (fx< (fx+ i k) n) (fx+ i k) n)) (m (fx- e i))
-           (a1 (cons (cat (bytes-byte (if (fx= e n) 1 0)) (u16le m) (u16le (fx- 65535 m)) (sub raw i e)) acc)))
-      (if (fx= e n) (bytes-concat (reverse a1)) (stored-go raw e k a1))))
-
+  (def stored-block ((body str) (fin bool)) -> str (png/stored-block body fin))
   ;; raw as stored blocks of at most k bytes in a zlib stream with header hd.
-  (def stored ((raw str) (k i64) (hd str)) -> str
-    (cat hd (stored-go raw 0 k nil) (u32be (adler32-update 1 raw 0 (len raw)))))
+  (def stored ((raw str) (k i64) (hd str)) -> str (png/stored raw k hd))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Equal pixels
-  ;; ---------------------------------------------------------------------------
-
-  ;; Limits that never matter here, for both paths.
-  (def wide-fl () -> mf/FrameLimits (mf/frame-limits 32768 32768 67108864 268435456))
-  (def wide-ml () -> mdc/MediaLimits
-    (mdc/media-limits 67108864 (wide-fl) (mf/pipeline-limits 1073741824 1099511627776)))
-  (def wide-il () -> img/ImageLimits (img/image-limits-i64 32768 32768 67108864 268435456))
-
+  ;; Frame limits that never matter here.
+  (def wide-fl () -> mf/FrameLimits (compare/wide-fl))
+  ;; Media limits that never matter here.
+  (def wide-ml () -> mdc/MediaLimits (compare/wide-ml))
+  ;; Image limits that never matter here.
+  (def wide-il () -> img/ImageLimits (compare/wide-il))
   ;; The whole image of p.
-  (def full ((p str) (tag str)) -> mf/Frame (!io)
-    (unwrap-ok (mdc/decode-image-raster-limits-only p (wide-ml)) (cat tag " full decode")))
-
+  (def full ((p str) (tag str)) -> mf/Frame (!io) (compare/full p tag))
   ;; The rows thumbnail with all the work it wants.
-  (def rows ((p str) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str)
-    (pr/png-rows-thumb p (wide-il) tw th ori 1152921504606846975))
-
+  (def rows ((p str) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str) (compare/rows p tw th ori))
   ;; The rows thumbnail of p must equal f turned by ori and resized to tw x th (both cut to the turned size).
-  (def same ((p str) (f mf/Frame) (tw0 i64) (th0 i64) (ori i64) (tag str)) -> i64 (!io)
-    (let* ((fl (wide-fl)) (pl (mf/pipeline-default-limits)) (g (if (fx= ori 1) f (unwrap-ok (mf/frame-orient f ori fl pl) (cat tag " turn"))))
-           (tw (if (fx< tw0 (mf/frame-width g)) tw0 (mf/frame-width g))) (th (if (fx< th0 (mf/frame-height g)) th0 (mf/frame-height g)))
-           (want (unwrap-ok (mres/resize-frame g tw th (mres/ResizeBilinear) fl pl) (cat tag " resize")))
-           (label (cat tag " to " (str tw) "x" (str th) " orientation " (str ori))) (got (unwrap-ok (rows p tw th ori) label)))
-      (check (fx= (u8-vec-len got) (fx* (fx* tw th) (mf/format-packed-channels (mf/frame-format f)))) (cat label " length"))
-      (check (equal (bytes-from-tvec got 0 (u8-vec-len got)) (bytes-from-tvec (mf/frame-buffer want 0) 0 (u8-vec-len got))) label)))
-
+  (def same ((p str) (f mf/Frame) (tw0 i64) (th0 i64) (ori i64) (tag str)) -> i64 (!io) (compare/same p f tw0 th0 ori tag))
   ;; Orientations ori..8 of p, at three sizes each.
-  (def all-turns ((p str) (f mf/Frame) (ori i64) (tag str)) -> i64 (!io)
-    (if (fx> ori 8) 0
-      (progn (same p f 40 23 ori tag) (same p f 1 1 ori tag) (same p f 9 4096 ori tag) (all-turns p f (fx+ ori 1) tag))))
+  (def all-turns ((p str) (f mf/Frame) (ori i64) (tag str)) -> i64 (!io) (compare/all-turns p f ori tag))
+
   ;; Larger of two fixnums.
-  (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Limits
-  ;; ---------------------------------------------------------------------------
-
+  (def imax ((a i64) (b i64)) -> i64 (limits/imax a b))
   ;; Tile limits with the given working memory and work.
-  (def lim-of ((mem i64) (work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mem work nil))
-
+  (def lim-of ((mem i64) (work i64)) -> mt/TileLimits (limits/lim-of mem work))
   ;; Smallest n in (lo, hi] for which ok holds, for an ok that stays true above it.
-  (def least ((ok (fn (i64) bool)) (lo i64) (hi i64)) -> i64
-    (if (fx<= (fx- hi lo) 1) hi (let ((m (fx/ (fx+ lo hi) 2))) (if (funcall ok m) (least ok lo m) (least ok m hi)))))
-
+  (def least ((ok (fn (i64) bool)) (lo i64) (hi i64)) -> i64 (limits/least ok lo hi))
   ;; The admission summary of p.
-  (def budget ((p str)) -> mdc/PngBudget (!io)
-    (unwrap-ok (mdc/png-admit-budget-with p (wide-ml) 16 nil) "budget"))
+  (def budget ((p str)) -> mdc/PngBudget (!io) (limits/budget p))
 )

@@ -1,0 +1,39 @@
+;;; tests/media/golden_mods/manifest_fields.aln -- Manifest line splitting, decimal fields and key=value details.
+
+(module golden_mods.manifest_fields
+  (export split-on prefix? drop-n field-int detail)
+
+  ;; Splits s on byte b into its fields, dropping empty fields (so runs of separators act as one).
+  (def split-on ((s str) (b i64) (pos i64) (acc (list str))) -> (list str)
+    (let ((hit (bytes-find-byte s pos b)))
+      (if (fx< hit 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (split-on s b (fx+ hit 1) (if (fx> hit pos) (cons (sub s pos hit) acc) acc)))))
+
+  ;; True when s starts with prefix p.
+  (def prefix? ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
+
+  ;; Drops the first k elements of xs.
+  (def drop-n ((xs (list str)) (k i64)) -> (list str)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Parses an unsigned decimal field, returning -1 for anything else.
+  (def- parse-dec ((x str) (i i64) (acc i64)) -> i64
+    (cond
+      ((fx= (len x) 0) -1)
+      ((fx>= i (len x)) acc)
+      ((fx> i 12) -1)
+      ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (parse-dec x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))
+      (t -1)))
+
+  ;; Parses a decimal manifest field, mapping anything else to -1 so a malformed row fails its comparison.
+  (def field-int ((x str)) -> i64
+    (parse-dec x 0 0))
+
+  ;; Returns the value of key=value in a details list, or "" when the key is absent.
+  (def detail ((ds (list str)) (key str)) -> str
+    (cond
+      ((null ds) "")
+      ((prefix? (car ds) (cat key "=")) (sub (car ds) (fx+ (len key) 1) (len (car ds))))
+      (t (detail (cdr ds) key)))))

@@ -1,0 +1,38 @@
+;;; tests/game/web_kernels_mods/codecs_packets.aln -- AGIN, AGOV and AGPC packet layouts and field bounds.
+
+(module web_kernels_mods.codecs_packets
+  (import game.web_codec :as cd)
+  (import game.web_mem :as m)
+  (import game_test_helpers :as gh)
+  (import web_kernels_mods.frame :only (chk-eq nan))
+  (import web_kernels_mods.codecs_text :only (bytes-at))
+  (export test-packets)
+
+  ;; Verdict on a contract whose last slot is (lo, hi, start).
+  (def- last-slot ((p int) (lo f64) (hi f64) (start f64)) -> i64 !ffi
+    (m/wd p 1520 lo) (m/wd p 1528 hi) (m/wd p 1536 start)
+    (cd/cd-agpc p))
+
+  ;; AGIN, AGOV and AGPC packets.
+  (def test-packets ((p int)) -> i64 (!ffi !try)
+    (chk-eq "AGIN" (list (cd/cd-agin p 0 5 6 7.5 -8.0 2 360 640 65536 0) (bytes-at p 0 64)) (list 64 (gh/agin 5 6 7.5 -8.0 2)))
+    (cd/cd-agin p 0 1 2 3.0 4.0 1 360 640 0 1)
+    (cd/cd-agin-touch p 0 1 6 9.0 (nan))
+    (chk-eq "AGIN touch" (bytes-at p 0 80) (gh/agin-touch 1 2 3.0 4.0 1 6 9.0 0.0))
+    (chk-eq "AGIN fields" (list (cd/cd-agin p 7 -1 0 (nan) 0.0 15 -1 0 -2 4) (m/ru p 4) (m/ru p 8) (m/ru p 16) (m/ru p 24) (m/ru p 28) (m/ru p 36))
+            (list 128 196609 4294967295 0 7 4294967295 4294967294))
+    (chk-eq "AGIN scale floor" (list (cd/cd-agin p 0 0 0 0.0 0.0 0 1 1 65535 0) (m/ru p 36)) (list 64 65536))
+    (m/zero-words p 0 4096)
+    (m/wd p 0 (nan)) (m/wd p 8 -0.0) (m/wd p 504 2.5)
+    (chk-eq "AGOV" (list (cd/cd-agov p 9 (+ p 1024)) (m/ru p 1024) (m/ru p 1028) (m/ru p 1032) (m/rd p 1040) (m/ru p 1052) (m/rd p 1544))
+            (list 528 1448036161 65537 9 0.0 0 2.5))
+    (m/zero-words p 0 1544)
+    (m/wi p 0 1129334593) (m/wi p 4 1)
+    (m/wd p 8 -1.0) (m/wd p 16 2.0) (m/wd p 24 -0.0)
+    (chk-eq "AGPC" (list (cd/cd-agpc p) (m/ru p 28)) (list 1 0))
+    (chk-eq "AGPC bounds"
+            (list (last-slot p 1.0 2.0 1.0) (last-slot p 1.0 2.0 2.0) (last-slot p 1.0 2.0 0.5) (last-slot p 1.0 2.0 2.5) (last-slot p 2.0 1.0 1.5)
+                  (last-slot p (nan) 1.0 0.5) (last-slot p 0.0 (nan) 0.5) (last-slot p 0.0 1.0 (nan)))
+            (list 1 1 0 0 0 0 0 0))
+    (m/wi p 4 2)
+    (chk-eq "AGPC version" (cd/cd-agpc p) 0)))

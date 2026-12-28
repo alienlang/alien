@@ -1,0 +1,27 @@
+;;; tests/media/png_rows_mods/support_limits.aln -- Tile limits, least passing limit search and PNG admission budgets.
+
+(module png_rows_mods.support_limits
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import png_rows_mods.support_checks :only (unwrap-ok))
+  (import png_rows_mods.support_compare :only (wide-ml))
+  (export imax lim-of least budget)
+
+  ;; Larger of two fixnums.
+  (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tile limits with the given working memory and work.
+  (def lim-of ((mem i64) (work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mem work nil))
+
+  ;; Smallest n in (lo, hi] for which ok holds, for an ok that stays true above it.
+  (def least ((ok (fn (i64) bool)) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) hi (let ((m (fx/ (fx+ lo hi) 2))) (if (funcall ok m) (least ok lo m) (least ok m hi)))))
+
+  ;; The admission summary of p.
+  (def budget ((p str)) -> mdc/PngBudget (!io)
+    (unwrap-ok (mdc/png-admit-budget-with p (wide-ml) 16 nil) "budget"))
+)

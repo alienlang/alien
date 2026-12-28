@@ -1,0 +1,43 @@
+;;; tests/media/png_rows_mods/support_compare.aln -- Row thumbnails compared with the turned and resized full decode.
+
+(module png_rows_mods.support_compare
+  (import result :as res)
+  (import image :as img)
+  (import png_rows :as pr)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import media_decode_core :as mdc)
+  (import png_rows_mods.support_checks :only (check unwrap-ok))
+  (export wide-fl wide-ml wide-il full rows same all-turns)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Equal pixels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Limits that never matter here, for both paths.
+  (def wide-fl () -> mf/FrameLimits (mf/frame-limits 32768 32768 67108864 268435456))
+  (def wide-ml () -> mdc/MediaLimits
+    (mdc/media-limits 67108864 (wide-fl) (mf/pipeline-limits 1073741824 1099511627776)))
+  (def wide-il () -> img/ImageLimits (img/image-limits-i64 32768 32768 67108864 268435456))
+
+  ;; The whole image of p.
+  (def full ((p str) (tag str)) -> mf/Frame (!io)
+    (unwrap-ok (mdc/decode-image-raster-limits-only p (wide-ml)) (cat tag " full decode")))
+
+  ;; The rows thumbnail with all the work it wants.
+  (def rows ((p str) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str)
+    (pr/png-rows-thumb p (wide-il) tw th ori 1152921504606846975))
+
+  ;; The rows thumbnail of p must equal f turned by ori and resized to tw x th (both cut to the turned size).
+  (def same ((p str) (f mf/Frame) (tw0 i64) (th0 i64) (ori i64) (tag str)) -> i64 (!io)
+    (let* ((fl (wide-fl)) (pl (mf/pipeline-default-limits)) (g (if (fx= ori 1) f (unwrap-ok (mf/frame-orient f ori fl pl) (cat tag " turn"))))
+           (tw (if (fx< tw0 (mf/frame-width g)) tw0 (mf/frame-width g))) (th (if (fx< th0 (mf/frame-height g)) th0 (mf/frame-height g)))
+           (want (unwrap-ok (mres/resize-frame g tw th (mres/ResizeBilinear) fl pl) (cat tag " resize")))
+           (label (cat tag " to " (str tw) "x" (str th) " orientation " (str ori))) (got (unwrap-ok (rows p tw th ori) label)))
+      (check (fx= (u8-vec-len got) (fx* (fx* tw th) (mf/format-packed-channels (mf/frame-format f)))) (cat label " length"))
+      (check (equal (bytes-from-tvec got 0 (u8-vec-len got)) (bytes-from-tvec (mf/frame-buffer want 0) 0 (u8-vec-len got))) label)))
+
+  ;; Orientations ori..8 of p, at three sizes each.
+  (def all-turns ((p str) (f mf/Frame) (ori i64) (tag str)) -> i64 (!io)
+    (if (fx> ori 8) 0
+      (progn (same p f 40 23 ori tag) (same p f 1 1 ori tag) (same p f 9 4096 ori tag) (all-turns p f (fx+ ori 1) tag)))))

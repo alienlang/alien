@@ -9,44 +9,18 @@
   (import image_codec :as c)
   (import png :as png)
   (import webp_lossless :as webp)
+  (import golden_mods.manifest_fields :as fields)
+  (import golden_mods.manifest_fields :only (prefix? drop-n))
+  (import golden_mods.manifest_bytes :as bytes)
 
   ;; The golden vector directory.
   (def golden-dir () -> str "tests/data/media/")
 
   ;; Splits s on byte b into its fields, dropping empty fields (so runs of separators act as one).
-  (def split-on ((s str) (b i64) (pos i64) (acc (list str))) -> (list str)
-    (let ((hit (bytes-find-byte s pos b)))
-      (if (fx< hit 0)
-        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
-        (split-on s b (fx+ hit 1) (if (fx> hit pos) (cons (sub s pos hit) acc) acc)))))
-
-  ;; True when s starts with prefix p.
-  (def- prefix? ((s str) (p str)) -> bool
-    (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
-
-  ;; Drops the first k elements of xs.
-  (def- drop-n ((xs (list str)) (k i64)) -> (list str)
-    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
-
-  ;; Parses an unsigned decimal field, returning -1 for anything else.
-  (def- parse-dec ((x str) (i i64) (acc i64)) -> i64
-    (cond
-      ((fx= (len x) 0) -1)
-      ((fx>= i (len x)) acc)
-      ((fx> i 12) -1)
-      ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (parse-dec x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))
-      (t -1)))
-
-  ;; Lowercase hex of the bytes s[i..], prepended by acc (digests are 32 bytes, so plain concatenation is fine).
-  (def- hex-loop ((s str) (i i64) (acc str)) -> str
-    (if (fx>= i (len s))
-      acc
-      (hex-loop s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte s i) 4) (fx+ (fxshr (byte s i) 4) 1))
-                                 (sub "0123456789abcdef" (fxand (byte s i) 15) (fx+ (fxand (byte s i) 15) 1))))))
+  (def split-on ((s str) (b i64) (pos i64) (acc (list str))) -> (list str) (fields/split-on s b pos acc))
 
   ;; Lowercase hex of the bytes of s.
-  (def hex-of ((s str)) -> str
-    (hex-loop s 0 ""))
+  (def hex-of ((s str)) -> str (bytes/hex-of s))
 
   ;; Expected oracle facts for one golden file.
   (struct Golden
@@ -60,15 +34,10 @@
     (details (list str)))
 
   ;; Parses a decimal manifest field, mapping anything else to -1 so a malformed row fails its comparison.
-  (def field-int ((x str)) -> i64
-    (parse-dec x 0 0))
+  (def field-int ((x str)) -> i64 (fields/field-int x))
 
   ;; Returns the value of key=value in a details list, or "" when the key is absent.
-  (def detail ((ds (list str)) (key str)) -> str
-    (cond
-      ((null ds) "")
-      ((prefix? (car ds) (cat key "=")) (sub (car ds) (fx+ (len key) 1) (len (car ds))))
-      (t (detail (cdr ds) key))))
+  (def detail ((ds (list str)) (key str)) -> str (fields/detail ds key))
 
   ;; Collects every non-comment manifest row; a short row becomes a Golden that cannot match.
   (def parse-rows ((lines (list str)) (acc (list Golden))) -> (list Golden)
@@ -127,15 +96,10 @@
           (cat (golden-file g) ": manifest labels disagree with the IHDR")))))
 
   ;; Big-endian u32 at i.
-  (def be32 ((s str) (i i64)) -> i64
-    (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+  (def be32 ((s str) (i i64)) -> i64 (bytes/be32 s i))
 
   ;; Concatenated IDAT payloads from chunk offset pos.
-  (def idat-bytes ((s str) (pos i64) (acc str)) -> str
-    (if (fx> (fx+ pos 12) (len s))
-      acc
-      (let ((n (be32 s pos)))
-        (idat-bytes s (fx+ pos (fx+ 12 n)) (if (string-eq-at s (fx+ pos 4) "IDAT") (cat acc (sub s (fx+ pos 8) (fx+ pos (fx+ 8 n)))) acc)))))
+  (def idat-bytes ((s str) (pos i64) (acc str)) -> str (bytes/idat-bytes s pos acc))
 
   ;; Checks every row, returning the first failure reason or "".
   (def check-all ((gs (list Golden))) -> str (!io !fs-ro)

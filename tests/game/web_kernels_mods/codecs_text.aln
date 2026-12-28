@@ -1,0 +1,14 @@
+;;; tests/game/web_kernels_mods/codecs_text.aln -- Text staged in and read from kernel memory.
+
+(module web_kernels_mods.codecs_text
+  (export bytes-at put-str)
+
+  ;; -- Codecs --
+  ;; Bytes p[o..o+n) as a string.
+  (def bytes-at ((p int) (o i64) (n i64)) -> str !ffi
+    (ffi-read-str (+ p o) n))
+
+  ;; Stage text at p.
+  (def put-str ((p int) (s str)) -> i64 !ffi
+    (ffi-write-bytes p 65536 s)
+    (len s)))

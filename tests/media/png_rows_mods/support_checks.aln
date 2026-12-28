@@ -1,0 +1,21 @@
+;;; tests/media/png_rows_mods/support_checks.aln -- Test failures, Result unwrapping and list iteration.
+
+(module png_rows_mods.support_checks
+  (import result :as res)
+  (export check unwrap-ok err-text each)
+
+  ;; Fails the test with msg when ok is false.
+  (def check ((ok bool) (msg str)) -> i64 (!io)
+    (if ok 0 (progn (print (cat "FAIL png_rows_test: " msg)) (error (cat "FAIL: " msg)))))
+
+  ;; The value of r, or a failed test with msg and the error text.
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r ((res/Ok v) v) ((res/Err e) (progn (print (cat "FAIL png_rows_test: " msg ": " e)) (error (cat "FAIL: " msg))))))
+
+  ;; The error text of r, or "" when it is Ok.
+  (def (err-text a) ((r (res/Result a str))) -> str
+    (match r ((res/Err e) e) ((res/Ok _) "")))
+
+  ;; Runs f on every element of xs.
+  (def (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+    (if (null xs) 0 (progn (funcall f (car xs)) (each (cdr xs) f)))))

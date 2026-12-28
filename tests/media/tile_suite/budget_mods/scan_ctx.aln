@@ -1,0 +1,20 @@
+;;; tests/media/tile_suite/budget_mods/scan_ctx.aln -- JPEG scan contexts built from parsed headers for direct MCU-row decoding.
+
+(module tile_suite.budget_mods.scan_ctx
+  (export mk-scan-ctx)
+  (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
+
+  ;; JPEG streaming work budgets
+
+  ;; Builds a ScanCtx from encoded JPEG data and parsed JpegHeader for direct MCU-row budget-clamp tests.
+  (def mk-scan-ctx ((data str) (hdr jpg/JpegHeader)) -> jscan/ScanCtx
+    (let* ((nf (jpg/jpegheader-ncomp hdr))
+           (bw (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr))))
+      (jscan/make-scanctx
+        data (len data) nf (jpg/jpegheader-ns hdr)
+        (jpg/jpegheader-sc-idx hdr) (jpg/jpegheader-sc-td hdr) (jpg/jpegheader-sc-ta hdr)
+        (jpg/jpegheader-comp-h hdr) (jpg/jpegheader-comp-v hdr) (jpg/jpegheader-comp-qt hdr)
+        bw (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-cbh hdr)
+        (jpg/jpegheader-mcu-cols hdr) (jpg/jpegheader-mcu-rows hdr) (jpg/jpegheader-dri hdr)
+        0 63 0 0 (jpg/jpegheader-qts hdr) (jpg/jpegheader-dc-tabs hdr) (jpg/jpegheader-ac-tabs hdr)))))
