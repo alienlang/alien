@@ -2538,7 +2538,14 @@
       (sh/exec-cmd (if head-sha (append args (list head-sha "--")) (append args (list "--"))) "")))
 
   ;; Accepted SHA-256 digests of the whole trusted-comparison CI step, first line through the line before the next step.
-  ;; The gate always runs from the trusted base, so rotate in two commits: add the new digest here, then edit the step.
+  ;; The gate always runs from the trusted base, so rotate in two un-squashed commits:
+  ;;   - Initial workflow split: land Commit 1 alone on `main`, wait for a green run of the pre-split layout, then land
+  ;;     Commit 2 separately as a fast-forward (never a two-parent merge commit and never squashed).
+  ;;   - Post-split two-step rotations: land Step 1 (new digest) alone, wait for a green `main` `lean-provenance-gate`
+  ;;     run containing Step 1, then land Step 2 (workflow edit) separately. If Step 1 and Step 2 land between two green
+  ;;     runs and the gate step itself is intact, recover by reverting Step 2, letting a green `lean-provenance-gate`
+  ;;     finish on Step 1, and re-landing Step 2. If `main` exceeds 50 commits past the split without a green gate,
+  ;;     re-run Multi-Target CI on a good `main` commit within 50 commits of the split to establish the first green anchor.
   (def- ci-step-digests () -> (list str)
     (list "ba2a890d134c8d315e44dd37fb0e5f8b1b1a1b1a8db506b1003bd22ae890dda2"))
 
@@ -2662,6 +2669,13 @@
       ((s/starts-with (car lines) want) (cons (reverse acc) lines))
       (t (split-lines-at (cdr lines) want (cons (car lines) acc)))))
 
+  ;; Drop blank lines only, keeping `#`-prefixed lines intact (needed for YAML block scalars like `group: >-`).
+  (def- nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((fx< (indent-of (car lines) 0 (len (car lines))) 0) (nonempty-lines (cdr lines) acc))
+      (t (nonempty-lines (cdr lines) (cons (car lines) acc)))))
+
   ;; Accepted SHA-256 digests of every line after the comparison step, up to the last one with content. That is the step
   ;; which checks extraction drift and runs all Lean suites, split into as many shards as the matrix has, so a skipped,
   ;; shortened or extended suite run is rejected. Rotate like `ci-step-digests`.
@@ -2674,17 +2688,20 @@
       ((or (null lines) (s/starts-with (car lines) "      - ")) lines)
       (t (after-step (cdr lines)))))
 
-  ;; Judge the body of `lean-verify:`: the exact header, one `steps:` key, the pinned step prefix, the pinned comparison
-  ;; step, the pinned suite run, and nothing after the steps.
-  (def- ci-job-ok-p ((body (list str))) -> bool
+  ;; Judge the body of `lean-verify:` against `want-hdr` and `want-step-digests`: exact header, one `steps:` key,
+  ;; pinned step prefix, pinned comparison step, pinned suite run, and nothing after the steps.
+  (def- ci-lean-job-ok-p ((body (list str)) (want-hdr (list str)) (want-step-digests (list str))) -> bool
     (let ((sp (split-lines-at body "    steps:" nil)))
-      (and sp (equal (cadr sp) "    steps:") (lines-match-p (content-lines (car sp) nil) (ci-job-header))
+      (and sp (equal (cadr sp) "    steps:") (lines-match-p (content-lines (car sp) nil) want-hdr)
            (let* ((blk (take-block (cddr sp) 4 nil))
                   (cs (split-lines-at (car blk) (ci-step-head) nil)))
              (and cs (null (content-lines (cdr blk) nil))
                   (not (null (member (crypto/sha256-hex (string-join (car cs) "\n")) (ci-prefix-digests))))
-                  (not (null (member (crypto/sha256-hex (take-step (cddr cs) (list (cadr cs)))) (ci-step-digests))))
+                  (not (null (member (crypto/sha256-hex (take-step (cddr cs) (list (cadr cs)))) want-step-digests)))
                   (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse (after-step (cddr cs)))) "\n")) (ci-suite-digests)))))))))
+
+  ;; Judge the pre-split `lean-verify:` body inside `multi-target.yml`.
+  (def- ci-job-ok-p ((body (list str))) -> bool (ci-lean-job-ok-p body (ci-job-header) (ci-step-digests)))
 
   ;; ---- Jobs outside the pins ----
   ;; Any other job may read the packed tools but never replace them between the two pinned jobs, nor save a cache that a
@@ -2782,6 +2799,64 @@
              (or (not (equal k "key")) (and (fx> n 0) (cache-key-free-p (sub v 0 n) v (fx< n (len v)) (ci-pinned-caches))))
              (cache-ok-p (cdr es) (or keyed (equal k "key")))))))
 
+  ;; True iff every byte in `x[i..n)` is an ASCII digit, space, or comma, with at least one digit.
+  (def- numeric-list-inner-p ((x str) (i i64) (n i64) (has-dig bool)) -> bool
+    (if (fx>= i n)
+      has-dig
+      (let ((c (byte x i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (numeric-list-inner-p x (fx+ i 1) n t))
+          ((or (fx= c 32) (fx= c 44)) (numeric-list-inner-p x (fx+ i 1) n has-dig))
+          (t nil)))))
+
+  ;; True iff `v` is a bracketed flat list of non-negative integers (e.g. `[0, 1, 2]`).
+  (def- numeric-shard-list-p ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx>= n 3) (fx= (byte v 0) 91) (fx= (byte v (fx- n 1)) 93) (numeric-list-inner-p v 1 (fx- n 1) nil))))
+
+  ;; True iff `es` contains exactly one `matrix:` block whose sole child key is exact lowercase `shard:` holding a
+  ;; literal non-negative integer list (`[0, 1, ...]`), rejecting `Shard:`, `include:`, `exclude:`, or flow mappings.
+  (def- foreign-job-matrix-exact-p ((es (list any)) (seen bool)) -> bool
+    (if (null es)
+      seen
+      (let* ((e (car es)) (kl (lower (at e 2) 0 nil)) (col (at e 0)))
+        (if (not (equal kl "matrix"))
+          (foreign-job-matrix-exact-p (cdr es) seen)
+          (and (not seen) (equal (at e 3) "") (pairp (cdr es))
+               (let* ((nx (car (cdr es))) (rest (cdr (cdr es))))
+                 (and (fx> (at nx 0) col) (equal (at nx 2) "shard") (numeric-shard-list-p (at nx 3))
+                      (or (null rest) (fx<= (at (car rest) 0) col))
+                      (foreign-job-matrix-exact-p rest t))))))))
+
+  ;; Exact known sharded foreign jobs in `multi-target.yml` allowed to interpolate literal `${{ matrix.shard }}` in job `name:`.
+  (def- ci-known-sharded-jobs () -> (list str)
+    (list "  linux-domain-suites:" "  linux-acr:" "  linux-acr-a64:"))
+
+  ;; True iff a foreign job-level `name:` cannot forge `Lean Provenance Ratchet & Extraction Gate` in either layout:
+  ;; forbids block scalars, `provenance ratchet`, arbitrary `${{ ... }}`, and restricts `${{ matrix.shard }}` strictly
+  ;; to the 3 known sharded jobs with an exact single-key numeric `matrix.shard` block.
+  (def- foreign-job-name-ok-p ((ln str) (v str) (job-es (list any))) -> bool
+    (and (not (s/starts-with v "|")) (not (s/starts-with v ">"))
+         (not (s/contains (lower v 0 nil) "provenance ratchet"))
+         (if (not (s/contains v "${{"))
+           t
+           (and (not (null (member ln (ci-known-sharded-jobs))))
+                (not (s/contains (s/replace-all v "${{ matrix.shard }}" "") "${{"))
+                (foreign-job-matrix-exact-p job-es nil)))))
+
+  ;; True iff every job-level `name:` passes `foreign-job-name-ok-p` and `permissions:` appears at no indent.
+  ;; Entries nested strictly inside `env:` or `steps:` (indent > skip-col) are ignored for `name:`, while `permissions:`
+  ;; is rejected everywhere and any `name:` outside `env:`/`steps:` (before or after `steps:`) is checked.
+  (def- foreign-job-names-ok-p ((ln str) (es (list any)) (job-es (list any)) (skip-col i64)) -> bool
+    (if (null es)
+      t
+      (let* ((e (car es)) (col (at e 0)) (kl (lower (at e 2) 0 nil))
+             (sc (if (and (fx>= skip-col 0) (fx> col skip-col)) skip-col -1))
+             (next-sc (if (and (fx< sc 0) (or (equal kl "env") (equal kl "steps"))) col sc)))
+        (and (not (equal kl "permissions"))
+             (or (fx>= sc 0) (not (equal kl "name")) (foreign-job-name-ok-p ln (at e 3) job-es))
+             (foreign-job-names-ok-p ln (cdr es) job-es next-sc)))))
+
   ;; True iff the step or job header es runs known actions only, uploads nothing in place of the packed tools and saves no
   ;; cache the pinned jobs restore. `uses:` belongs at the column of a step, where the checks of its inputs expect it.
   (def- step-ok-p ((es (list any)) (all (list any))) -> bool
@@ -2789,7 +2864,7 @@
         (let* ((e (car es)) (a (if (equal (at e 2) "uses") (action-name (at e 3)) "")))
           (and (or (equal a "") (and (fx= (at e 0) 8) (not (null (member a (ci-known-actions))))))
                (or (not (or (equal a "actions/cache") (equal a "actions/cache/save"))) (cache-ok-p all nil))
-               (not (and (equal (at e 2) "permissions") (fx<= (at e 0) 4)))
+               (not (equal (lower (at e 2) 0 nil) "permissions"))
                (or (not (equal a "actions/upload-artifact")) (upload-ok-p all))
                (step-ok-p (cdr es) all)))))
 
@@ -2824,16 +2899,66 @@
         (let ((sp (split-lines-at body save nil))) (append (car sp) (after-step (cddr sp))))
         body)))
 
-  ;; True iff the job with key line ln, which is outside the pins, cannot touch the packed tools or the caches of the pinned jobs.
+  ;; True iff the job with key line ln, which is outside the pins, starts at exact column 4 and cannot touch the packed tools, poison pinned caches, or forge a pinned job name.
   (def- ci-foreign-job-ok-p ((ln str) (body (list str))) -> bool
-    (let ((es (yaml-entries (if (equal ln "  cold-bootstrap-x64:") (drop-cold-save body) body) -1 nil))) (and (not (eq es 'odd)) (steps-ok-p es nil))))
+    (let ((es (yaml-entries (if (equal ln "  cold-bootstrap-x64:") (drop-cold-save body) body) -1 nil)))
+      (and (not (eq es 'odd)) (pairp es) (fx= (at (car es) 0) 4)
+           (steps-ok-p es nil) (foreign-job-names-ok-p ln es es -1))))
 
-  ;; Weight of the job key ln when its body is acceptable: 1 for the trusted job, 10 for the tool build and 100 for the
-  ;; path filter in front of both. -1 rejects the workflow and 0 marks a job the comparison does not depend on.
-  (def- ci-job-weight ((ln str) (body (list str))) -> i64
+  ;; Expected header of the digest-pinned `lean-provenance-gate:` job in post-split `multi-target.yml`.
+  (def- ci-prov-gate-header () -> (list str)
+    (list "    name: Lean Provenance Ratchet & Extraction Gate" "    runs-on: ubuntu-24.04"
+          "    needs: [bootstrap-and-crossbuild]" "    timeout-minutes: 15"
+          "    permissions:" "      contents: read" "      actions: read"))
+
+  ;; First line of the newest-green-ancestor & provenance-ratchet step in `lean-provenance-gate`.
+  (def- ci-prov-gate-head () -> str "      - name: Pin newest green main ancestor & run provenance ratchet + extraction gate")
+
+  ;; Accepted SHA-256 digests of the prefix steps of `lean-provenance-gate` (checkout, host tools, download, unpack).
+  (def- ci-prov-gate-prefix-digests () -> (list str)
+    (list "502338b299d0c00bfd671685a67b1e020d8fb23e8ae6d7589ae6b9dcd19ab952"))
+
+  ;; Accepted SHA-256 digests of the direct newest-green-ancestor + provenance ratchet + extraction-drift step of `lean-provenance-gate`.
+  (def- ci-prov-gate-tail-digests () -> (list str)
+    (list "6f47f1c26169ca4dd12427a44f7f721a09ea4d5a1619e4618a329b5b18a756a0"))
+
+  ;; Judge the body of `lean-provenance-gate:` strictly via exact header + pinned prefix/tail SHA-256 digests.
+  (def- ci-prov-gate-ok-p ((body (list str))) -> bool
+    (let ((sp (split-lines-at body "    steps:" nil)))
+      (and sp (equal (cadr sp) "    steps:") (lines-match-p (content-lines (car sp) nil) (ci-prov-gate-header))
+           (let* ((blk (take-block (cddr sp) 4 nil))
+                  (cs (split-lines-at (car blk) (ci-prov-gate-head) nil)))
+             (and cs (null (content-lines (cdr blk) nil))
+                  (not (null (member (crypto/sha256-hex (string-join (car cs) "\n")) (ci-prov-gate-prefix-digests))))
+                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse (cdr cs))) "\n"))
+                                     (ci-prov-gate-tail-digests)))))))))
+
+  ;; Accepted SHA-256 digests of the entire post-split `ci-summary:` job body (full fail-closed pin; zero substring matching).
+  (def- ci-summary-digests () -> (list str)
+    (list "650d6de813b34834a53731a2a7fa084135cefc96c18bfbfb4e35536fdd1ed691"))
+
+  ;; Post-split `multi-target.yml` trigger block (`main` pushes, `v*` release tags, PRs, and manual dispatch).
+  (def- ci-split-mt-triggers () -> (list str)
+    (list "on:" "  push:" "    branches: [main]" "    tags: ['v*']" "  pull_request:" "    branches: [main]" "  workflow_dispatch:"))
+
+  ;; Exact concurrency block of post-split `multi-target.yml`: unique group per `workflow_dispatch`, pull_request-only cancel.
+  (def- ci-split-mt-concurrency () -> (list str)
+    (list "concurrency:" "  group: >-" "    multi-target-${{"
+          "      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||"
+          "      github.ref" "    }}"
+          "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"))
+
+  ;; Allowed top-level blocks (other than `on:` and `jobs:`) in post-split `multi-target.yml` (never cancels `main`, `v*` tags, or dispatch).
+  (def- ci-split-mt-top-block-ok-p ((lines (list str))) -> bool
+    (or (equal lines (list "name: Multi-Target CI"))
+        (equal lines (list "permissions:" "  contents: read"))
+        (equal lines (ci-split-mt-concurrency))))
+
+  ;; Weight of job key `ln` in `multi-target.yml` (pre-split requires `lean-verify`, post-split forbids it and requires pinned `lean-provenance-gate` + pinned `ci-summary`).
+  (def- ci-job-weight ((ln str) (body (list str)) (split bool)) -> i64
     (let ((lines (content-lines body nil)))
       (cond
-        ((s/contains ln "lean-verify") (if (and (equal ln "  lean-verify:") (ci-job-ok-p body)) 1 -1))
+        ((s/contains ln "lean-verify") (if (and (not split) (equal ln "  lean-verify:") (ci-job-ok-p body)) 1 -1))
         ((s/contains ln "bootstrap-and-crossbuild")
          (if (and (equal ln "  bootstrap-and-crossbuild:") (lines-match-p (job-keys lines nil) (ci-bootstrap-header))
                   (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-bootstrap-digests)))))
@@ -2841,57 +2966,191 @@
            -1))
         ((equal ln "  changes:")
          (if (null (member (crypto/sha256-hex (string-join lines "\n")) (ci-changes-digests))) -1 100))
+        ((and split (s/contains ln "lean-provenance-gate"))
+         (if (and (equal ln "  lean-provenance-gate:") (ci-prov-gate-ok-p body)) 1 -1))
+        ((and split (equal ln "  ci-summary:"))
+         (if (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-summary-digests)))) 1000 -1))
         ((ci-foreign-job-ok-p ln body) 0)
         (t -1))))
 
-  ;; Walk the top level of the workflow once. seen lists the top-level keys so far: a repeated one is rejected, because
-  ;; YAML readers keep only one of them. Jobs count only inside the single `jobs:` block. Returns the sum of the job
-  ;; weights, or -1 as soon as a trigger, a top-level key or a weighted job deviates.
-  (def- ci-scan ((lines (list str)) (seen (list str)) (good i64)) -> i64
+  ;; Walk the top level of `multi-target.yml` once; reject repeated or unknown keys and sum job weights inside `jobs:`.
+  (def- ci-scan ((lines (list str)) (seen (list str)) (good i64) (split bool)) -> i64
     (if (null lines)
-      (if (and (member "on" seen) (member "jobs" seen)) good -1)
+      (if (and (member "on" seen) (member "jobs" seen) (or (not split) (and (member "name" seen) (member "concurrency" seen) (member "permissions" seen)))) good -1)
       (let* ((ln (car lines)) (key (car (s/split-char ln 58))))
         (cond
-          ((ci-blank-p ln) (ci-scan (cdr lines) seen good))
+          ((ci-blank-p ln) (ci-scan (cdr lines) seen good split))
           ((or (not (fx= (indent-of ln 0 (len ln)) 0)) (member key seen)) -1)
           ((equal ln "jobs:")
-           (let* ((b (take-block (cdr lines) 0 nil)) (w (ci-jobs-weight (car b) 0))) (if (fx< w 0) -1 (ci-scan (cdr b) (cons key seen) (fx+ good w)))))
+           (let* ((b (take-block (cdr lines) 0 nil)) (w (ci-jobs-weight (car b) (map) 0 split)))
+             (if (fx< w 0) -1 (ci-scan (cdr b) (cons key seen) (fx+ good w) split))))
           (t
-           (let* ((b (take-block (cdr lines) 0 nil)) (all (cons ln (content-lines (car b) nil))))
-             (if (or (equal all (ci-triggers)) (ci-top-block-ok-p all)) (ci-scan (cdr b) (cons key seen) good) -1)))))))
+           (let* ((b (take-block (cdr lines) 0 nil))
+                  (inner (if (equal key "concurrency") (nonempty-lines (car b) nil) (content-lines (car b) nil)))
+                  (all (cons ln inner))
+                  (ok (if split (or (equal all (ci-split-mt-triggers)) (ci-split-mt-top-block-ok-p all))
+                        (or (equal all (ci-triggers)) (ci-top-block-ok-p all)))))
+             (if ok (ci-scan (cdr b) (cons key seen) good split) -1)))))))
 
-  ;; Sum of the weights of the jobs in a `jobs:` block, or -1.
-  (def- ci-jobs-weight ((lines (list str)) (good i64)) -> i64
+  ;; Sum of the weights of the jobs in a `multi-target.yml` `jobs:` block, rejecting duplicate job keys in O(N).
+  (def- ci-jobs-weight ((lines (list str)) (seen (map str bool)) (good i64) (split bool)) -> i64
     (cond
       ((null lines) good)
-      ((ci-blank-p (car lines)) (ci-jobs-weight (cdr lines) good))
-      ((not (ci-job-key-p (car lines))) -1)
+      ((ci-blank-p (car lines)) (ci-jobs-weight (cdr lines) seen good split))
+      ((or (not (ci-job-key-p (car lines))) (has seen (car lines))) -1)
       (t
-       (let* ((b (take-block (cdr lines) 2 nil)) (w (ci-job-weight (car lines) (car b))))
+       (let* ((b (take-block (cdr lines) 2 nil)) (w (ci-job-weight (car lines) (car b) split)))
          (cond
            ((fx< w 0) -1)
-           ((and (fx= w 0) (not (null (split-lines-at (car b) (ci-step-head) nil)))) -1)
-           (t (ci-jobs-weight (cdr b) (fx+ good w))))))))
+           ((and (or split (fx= w 0)) (not (null (split-lines-at (car b) (ci-step-head) nil)))) -1)
+           (t (ci-jobs-weight (cdr b) (put seen (car lines) t) (fx+ good w) split)))))))
 
-  ;; True iff workflow text runs exactly one unmodified trusted comparison that nothing in front of it can skip.
+  ;; True iff pre-split `multi-target.yml` runs exactly one unmodified trusted comparison that nothing in front can skip.
   (def- ci-accepts-p ((raw str)) -> bool
-    (and (ci-lines-plain-p raw) (fx= (ci-scan (s/split-char raw 10) nil 0) 111)))
+    (and (ci-lines-plain-p raw) (fx= (ci-scan (s/split-char raw 10) nil 0 nil) 111)))
 
-  ;; Verify both CI workflow files exist (non-symlink), are byte-identical, and run exactly one unmodified
-  ;; trusted-comparison step in a job that cannot skip or soften it.
-  (def- ci-workflows-wired-p ((snap str)) -> bool !fs-ro
-    (let ((gh-rel ".github/workflows/multi-target.yml")
-          (ci-rel "tools/ci/multi-target.yml"))
-      (if (not (and (pv/regular-no-symlink-p snap gh-rel)
-                    (pv/regular-no-symlink-p snap ci-rel)))
+  ;; True iff post-split `multi-target.yml` preserves triggers, bootstrap, pinned `lean-provenance-gate`, pinned `ci-summary`, and cache isolation.
+  (def- ci-split-mt-accepts-p ((raw str)) -> bool
+    (and (ci-lines-plain-p raw) (fx= (ci-scan (s/split-char raw 10) nil 0 t) 1111)))
+
+  ;; ---- Dedicated `lean-verify.yml` workflow validator (post-split 4-job layout) ----
+
+  ;; Accepted SHA-256 digests of `bootstrap-lean-tools` body in `lean-verify.yml`, comments included.
+  (def- ci-lv-bootstrap-digests () -> (list str)
+    (list "dfe8c8a71cb004993d4b73ac6d2820845a583fefd9ebae15c282e5f1a78f937b"))
+
+  ;; Header keys of `bootstrap-lean-tools` in `lean-verify.yml` (includes `outputs.base_sha`).
+  (def- ci-lv-bootstrap-header () -> (list str)
+    (list "    name: Linux x86-64 bootstrap (Stage-2 == Stage-3) & tools" "    runs-on: ubuntu-24.04"
+          "    timeout-minutes: 45" "    outputs:" "    steps:"))
+
+  ;; Accepted SHA-256 digests of `cold-bootstrap-lean` body in `lean-verify.yml`.
+  (def- ci-lv-cold-digests () -> (list str)
+    (list "f37d1e39086487e5340f6eb7f4c759836eb417eb333bbe2d886dbb196bc4e2d0"))
+
+  ;; Header keys of `cold-bootstrap-lean` in `lean-verify.yml`.
+  (def- ci-lv-cold-header () -> (list str)
+    (list "    name: Linux x86-64 true cold Stage-0 bootstrap (C VM -> Stage-2 == Stage-3)"
+          "    runs-on: ubuntu-24.04" "    timeout-minutes: 45" "    steps:"))
+
+  ;; Exact header of `lean-verify` in `lean-verify.yml` (includes `max-parallel: 6` and all 30 shards).
+  (def- ci-lv-job-header () -> (list str)
+    (list "    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/30)" "    runs-on: ubuntu-24.04"
+          "    needs: [bootstrap-lean-tools]" "    timeout-minutes: 240" "    strategy:" "      fail-fast: false"
+          "      max-parallel: 6" "      matrix:"
+          "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]"))
+
+  ;; Accepted SHA-256 digests of the deterministic 40-hex base-pin comparison step in `lean-verify.yml`.
+  (def- ci-lv-step-digests () -> (list str)
+    (list "2ecbba4788dcdab7c9e7762acdd6707797de0c925343db4dd42c39727d34c50a"))
+
+  ;; Accepted SHA-256 digests of the fail-closed `lean-summary` body (full build/ executables warm == cold provenance).
+  (def- ci-lv-summary-digests () -> (list str)
+    (list "dc6192d8c2c183066bbf5669b41b015876bdfac9bbe0d7b3f127e9aab3257732"))
+
+  ;; Exact triggers of `lean-verify.yml` (`main` push, `v*` tags, narrow proof-path PRs, 8h schedule, manual dispatch).
+  (def- ci-lv-triggers () -> (list str)
+    (list "on:" "  push:" "    branches: [main]" "    tags: ['v*']"
+          "  pull_request:" "    branches: [main]" "    paths:"
+          "      - '**/*.lean'" "      - 'bench/verify/**'" "      - 'tools/lean/**'"
+          "      - 'tools/xa_lean.aln'" "      - '.github/workflows/lean-verify.yml'" "      - 'tools/ci/lean-verify.yml'"
+          "  schedule:" "    - cron: '17 */8 * * *'" "  workflow_dispatch:"))
+
+  ;; Exact concurrency block of `lean-verify.yml`: cancels superseded PRs/non-main branches; in-progress `main`, tag,
+  ;; schedule, and dispatch runs are never cancelled (pending `main` runs coalesce under GitHub Actions queue-depth-1).
+  (def- ci-lv-concurrency () -> (list str)
+    (list "concurrency:" "  group: >-" "    lean-verify-${{"
+          "      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||"
+          "      github.event_name == 'schedule' && 'schedule' ||" "      github.ref" "    }}"
+          "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}"))
+
+  ;; Allowed top-level blocks (other than `jobs:`) in `lean-verify.yml`.
+  (def- ci-lv-top-block-ok-p ((lines (list str))) -> bool
+    (or (equal lines (list "name: Lean Verification"))
+        (equal lines (ci-lv-triggers))
+        (equal lines (ci-lv-concurrency))
+        (equal lines (list "permissions:" "  contents: read"))))
+
+  ;; Weight of a job in `lean-verify.yml`: strictly only `bootstrap-lean-tools` (10), `cold-bootstrap-lean` (1000), `lean-verify` (1), and `lean-summary` (100).
+  (def- ci-lv-job-weight ((ln str) (body (list str))) -> i64
+    (let ((lines (content-lines body nil)))
+      (cond
+        ((equal ln "  bootstrap-lean-tools:")
+         (if (and (lines-match-p (job-keys lines nil) (ci-lv-bootstrap-header))
+                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-bootstrap-digests)))))
+           10
+           -1))
+        ((equal ln "  cold-bootstrap-lean:")
+         (if (and (lines-match-p (job-keys lines nil) (ci-lv-cold-header))
+                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-cold-digests)))))
+           1000
+           -1))
+        ((equal ln "  lean-verify:") (if (ci-lean-job-ok-p body (ci-lv-job-header) (ci-lv-step-digests)) 1 -1))
+        ((equal ln "  lean-summary:")
+         (if (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-summary-digests)))) 100 -1))
+        (t -1))))
+
+  ;; Sum of weights of all jobs in `lean-verify.yml` `jobs:`, rejecting duplicate, unknown, or unpinned jobs in O(N).
+  (def- ci-lv-jobs-weight ((lines (list str)) (seen (map str bool)) (good i64)) -> i64
+    (cond
+      ((null lines) good)
+      ((ci-blank-p (car lines)) (ci-lv-jobs-weight (cdr lines) seen good))
+      ((or (not (ci-job-key-p (car lines))) (has seen (car lines))) -1)
+      (t
+       (let* ((b (take-block (cdr lines) 2 nil)) (w (ci-lv-job-weight (car lines) (car b))))
+         (if (fx< w 0) -1 (ci-lv-jobs-weight (cdr b) (put seen (car lines) t) (fx+ good w)))))))
+
+  ;; Walk top-level keys of `lean-verify.yml` once; compare `concurrency:` via `nonempty-lines` so `#` lines inside `group: >-` are never stripped.
+  (def- ci-lv-scan ((lines (list str)) (seen (list str)) (good i64)) -> i64
+    (if (null lines)
+      (if (and (member "name" seen) (member "on" seen) (member "concurrency" seen) (member "permissions" seen) (member "jobs" seen)) good -1)
+      (let* ((ln (car lines)) (key (car (s/split-char ln 58))))
+        (cond
+          ((ci-blank-p ln) (ci-lv-scan (cdr lines) seen good))
+          ((or (not (fx= (indent-of ln 0 (len ln)) 0)) (member key seen)) -1)
+          ((equal ln "jobs:")
+           (let* ((b (take-block (cdr lines) 0 nil)) (w (ci-lv-jobs-weight (car b) (map) 0)))
+             (if (fx< w 0) -1 (ci-lv-scan (cdr b) (cons key seen) (fx+ good w)))))
+          (t
+           (let* ((b (take-block (cdr lines) 0 nil))
+                  (inner (if (equal key "concurrency") (nonempty-lines (car b) nil) (content-lines (car b) nil)))
+                  (all (cons ln inner)))
+             (if (ci-lv-top-block-ok-p all) (ci-lv-scan (cdr b) (cons key seen) good) -1)))))))
+
+  ;; True iff `lean-verify.yml` passes the strict fail-closed 4-job pinned validator.
+  (def- ci-split-lv-accepts-p ((raw str)) -> bool
+    (and (ci-lines-plain-p raw) (fx= (ci-lv-scan (s/split-char raw 10) nil 0) 1111)))
+
+  ;; Verify CI workflow mirrors exist (non-symlink), are byte-identical, and satisfy either the pre-split
+  ;; `multi-target.yml` layout (only when `require-split` is false) or the post-split `multi-target.yml` + `lean-verify.yml`
+  ;; layout fail-closed. Once the trusted base is post-split (`require-split` is true), downgrading to pre-split is rejected.
+  (def- ci-workflows-wired-p ((snap str) (require-split bool)) -> bool !fs-ro
+    (let ((gh-mt ".github/workflows/multi-target.yml")
+          (ci-mt "tools/ci/multi-target.yml")
+          (gh-lv ".github/workflows/lean-verify.yml")
+          (ci-lv "tools/ci/lean-verify.yml"))
+      (if (not (and (pv/regular-no-symlink-p snap gh-mt)
+                    (pv/regular-no-symlink-p snap ci-mt)))
         nil
-        (let ((gh-raw (read-file (sh/path-join snap gh-rel)))
-              (ci-raw (read-file (sh/path-join snap ci-rel))))
-          (and (equal gh-raw ci-raw)
-               (ci-accepts-p gh-raw))))))
+        (let ((mt-gh (read-file (sh/path-join snap gh-mt)))
+              (mt-ci (read-file (sh/path-join snap ci-mt)))
+              (has-lv (or (not (null (sys-lstat (sh/path-join snap gh-lv))))
+                          (not (null (sys-lstat (sh/path-join snap ci-lv)))))))
+          (cond
+            ((not (equal mt-gh mt-ci)) nil)
+            ((not has-lv) (and (not require-split) (ci-accepts-p mt-gh)))
+            ((not (and (pv/regular-no-symlink-p snap gh-lv)
+                       (pv/regular-no-symlink-p snap ci-lv)))
+             nil)
+            (t
+             (let ((lv-gh (read-file (sh/path-join snap gh-lv)))
+                   (lv-ci (read-file (sh/path-join snap ci-lv))))
+               (and (equal lv-gh lv-ci)
+                    (ci-split-mt-accepts-p mt-gh)
+                    (ci-split-lv-accepts-p lv-gh)))))))))
 
   ;; Only unconditional, verify-reachable commands from the strict parser plus synced CI workflows count.
-  (def- gate-wired-p ((snap str) (lines (list str))) -> bool !fs-ro
+  (def- gate-wired-p ((snap str) (lines (list str)) (require-split bool)) -> bool !fs-ro
     (and (pv/regular-no-symlink-p snap "bench/verify/rv_proof_value.aln")
          (pv/regular-no-symlink-p snap "bench/verify/audit_proof_value.aln")
          (not (null (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln" lines)))
@@ -2902,7 +3161,7 @@
          (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links unverified" lines)))
          (not (null (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test" lines)))
          (not (null (member "build/alien-run --lib-dir lib tests/lean_provenance_test.aln" lines)))
-         (ci-workflows-wired-p snap)))
+         (ci-workflows-wired-p snap require-split)))
 
   ;; Count entries in a lockfile map whose role starts with "debt:".
   (def- count-debt-entries ((ks (list str)) (reg (map str any)) (acc i64)) -> i64
@@ -3684,6 +3943,7 @@
            (old (at a-tree 0))
            (new (at b-tree 0))
            (base-has-lock (not (null (member (pv/lock-path) old))))
+           (base-split (not (null (member ".github/workflows/lean-verify.yml" old))))
            (head-has-lock (or (not (null (member (pv/lock-path) new)))
                               (sh/file-p (sh/path-join snap (pv/lock-path)))))
            (lines (at ctx 5)))
@@ -3695,7 +3955,7 @@
            (cond
              ((not (fx= (at bl-r 0) 0))
               (progn (print-err "[FAIL] cannot read trusted base proof_value.lock") 1))
-             ((not (gate-wired-p snap lines))
+             ((not (gate-wired-p snap lines base-split))
               (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
              ((not (fx= (pv/audit snap nil) 0)) 1)
              (t
@@ -3716,7 +3976,7 @@
            ((or (not (equal (filter-paths old 'lean (map) nil) (filter-paths new 'lean (map) nil)))
                 (pairp modded))
             (progn (print-err "[FAIL] bootstrap commit installing proof_value.lock may not change .lean files") 1))
-           ((not (gate-wired-p snap lines))
+           ((not (gate-wired-p snap lines base-split))
             (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
            ((not (fx= (pv/audit snap nil) 0)) 1)
            (t
@@ -5152,7 +5412,605 @@
             (cons "bench/verify/db_mobile/check-db-mobile-vectors.als" "--check --lean \"$$LEAN_BIN\"")
             (cons "tests/run_os_formal_test.als" "--require-lean"))))
 
-  ;; Test mandatory enforcement wiring in gate-wired-p (positive + removing each entry point independently and all together).
+  ;; Slice text from marker `start-m` up to `end-m` (or EOF when `end-m` is empty).
+  (def- slice-between ((txt str) (start-m str) (end-m str)) -> str
+    (let ((s (string-find txt start-m 0)))
+      (if (fx< s 0)
+        ""
+        (let ((e (if (equal end-m "") (len txt) (string-find txt end-m (fx+ s (len start-m))))))
+          (if (fx< e 0) "" (sub txt s e))))))
+
+  ;; Canonical `lean-provenance-gate` job block for post-split `multi-target.yml` self-tests.
+  (def- st-prov-gate-job () -> str
+    (cat "  lean-provenance-gate:\n"
+         "    name: Lean Provenance Ratchet & Extraction Gate\n"
+         "    runs-on: ubuntu-24.04\n"
+         "    needs: [bootstrap-and-crossbuild]\n"
+         "    timeout-minutes: 15\n"
+         "    permissions:\n"
+         "      contents: read\n"
+         "      actions: read\n"
+         "    steps:\n"
+         "      - name: Checkout\n"
+         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+         "        with:\n"
+         "          fetch-depth: 1\n"
+         "          persist-credentials: false\n"
+         "\n"
+         "      - name: Install host tools\n"
+         "        run: |\n"
+         "          sudo apt-get update -qq\n"
+         "          sudo apt-get install -y -qq build-essential zstd\n"
+         "\n"
+         "      - name: Download Linux x86-64 toolchain\n"
+         "        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2\n"
+         "        with:\n"
+         "          name: linux-x64-build\n"
+         "\n"
+         "      - name: Unpack toolchain with strict prerequisite mtime ordering\n"
+         "        shell: bash\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          shopt -s nullglob\n"
+         "          tar --zstd -m -xf linux-x64-build.tar.zst\n"
+         "          rm -f linux-x64-build.tar.zst\n"
+         "          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify build/alien-ir-verify build/alien-opt; do\n"
+         "            test -x \"$req\" || { echo \"Missing required executable in artifact: $req\" >&2; exit 1; }\n"
+         "          done\n"
+         "          gen_srcs=(build/xa_*_all.aln)\n"
+         "          test \"${#gen_srcs[@]}\" -gt 0 && test -f build/xa_compiler_all.aln || { echo \"Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact\" >&2; exit 1; }\n"
+         "          touch -c \"${gen_srcs[@]}\"\n"
+         "          sleep 1\n"
+         "          touch -c build/alien-compiler build/alien-compiler-selftest\n"
+         "          sleep 1\n"
+         "          for tool in build/alien build/alien-*; do\n"
+         "            case \"$tool\" in\n"
+         "              build/alien-compiler|build/alien-compiler-selftest) ;;\n"
+         "              *) touch -c \"$tool\" ;;\n"
+         "            esac\n"
+         "          done\n"
+         "\n"
+         "      - name: Pin newest green main ancestor & run provenance ratchet + extraction gate\n"
+         "        shell: bash\n"
+         "        env:\n"
+         "          GH_TOKEN: ${{ github.token }}\n"
+         "          EVENT_NAME: ${{ github.event_name }}\n"
+         "          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          head=$(git rev-parse --verify HEAD)\n"
+         "          run_ratchet() {\n"
+         "            local base=\"$1\"\n"
+         "            echo \"[ratchet] comparing $base .. $head\"\n"
+         "            if git cat-file -e \"$base:bench/verify/rv_proof_value.aln\"; then\n"
+         "              local trusted\n"
+         "              trusted=$(mktemp -d)\n"
+         "              git archive \"$base\" -- lib bench/verify | tar -x -C \"$trusted\"\n"
+         "              ln -s \"$PWD/build\" \"$trusted/build\"\n"
+         "              local rc=0\n"
+         "              ALIEN_TRUSTED_TOOL_ROOT=\"$trusted\" build/alien-run --lib-dir \"$trusted/lib\" \\\n"
+         "                \"$trusted/bench/verify/run_verify.aln\" --provenance-ratchet \"$base\" --head \"$head\" || rc=$?\n"
+         "              rm -rf -- \"$trusted\"\n"
+         "              [ \"$rc\" -eq 0 ] || exit \"$rc\"\n"
+         "            else\n"
+         "              git diff --exit-code \"$base\" \"$head\" -- ':(icase)*.lean'\n"
+         "              echo '::warning::Pending trusted proof auditor bootstrap; not publication approval'\n"
+         "            fi\n"
+         "            build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$base\" --head \"$head\"\n"
+         "          }\n"
+         "          git_is_commit() {\n"
+         "            local rev=\"$1\" rc=0 typ=\"\"\n"
+         "            git cat-file -e \"$rev\" >/dev/null 2>&1 || rc=$?\n"
+         "            case \"$rc\" in\n"
+         "              0)\n"
+         "                typ=$(git cat-file -t \"$rev\") || { echo \"[FAIL] git cat-file -t failed while inspecting $rev\" >&2; exit 1; }\n"
+         "                [ \"$typ\" = \"commit\" ]\n"
+         "                return $?\n"
+         "                ;;\n"
+         "              1) return 1 ;;\n"
+         "              *) echo \"[FAIL] git cat-file failed with exit $rc while inspecting $rev\" >&2; exit 1 ;;\n"
+         "            esac\n"
+         "          }\n"
+         "          git_is_ancestor() {\n"
+         "            local anc=\"$1\" desc=\"$2\" rc=0\n"
+         "            git merge-base --is-ancestor \"$anc\" \"$desc\" >/dev/null 2>&1 || rc=$?\n"
+         "            case \"$rc\" in\n"
+         "              0) return 0 ;;\n"
+         "              1) return 1 ;;\n"
+         "              *) echo \"[FAIL] git merge-base failed with exit $rc while comparing $anc .. $desc\" >&2; exit 1 ;;\n"
+         "            esac\n"
+         "          }\n"
+         "          has_gate_job() {\n"
+         "            local rev=\"$1\" rc=0\n"
+         "            git grep -qE '^  lean-provenance-gate:$' \"$rev\" -- .github/workflows/multi-target.yml >/dev/null 2>&1 || rc=$?\n"
+         "            case \"$rc\" in\n"
+         "              0) return 0 ;;\n"
+         "              1) return 1 ;;\n"
+         "              *) echo \"[FAIL] git grep failed with exit $rc while inspecting $rev\" >&2; exit 1 ;;\n"
+         "            esac\n"
+         "          }\n"
+         "\n"
+         "          if [ \"$EVENT_NAME\" = \"pull_request\" ]; then\n"
+         "            test -n \"$PR_BASE\"\n"
+         "            git fetch --no-tags --depth=1 origin \"$PR_BASE\"\n"
+         "            base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')\n"
+         "            echo \"PRE_PUSH_BASE=$base\" >> \"$GITHUB_ENV\"\n"
+         "            run_ratchet \"$base\"\n"
+         "          else\n"
+         "            is_shallow=$(git rev-parse --is-shallow-repository)\n"
+         "            if [ \"$is_shallow\" = \"true\" ]; then\n"
+         "              git fetch --no-tags --unshallow origin \"$GITHUB_SHA\"\n"
+         "            fi\n"
+         "\n"
+         "            stable=no\n"
+         "            for _ in 1 2 3 4 5; do\n"
+         "              runs_json=$(gh api --paginate --slurp \\\n"
+         "                \"repos/${GITHUB_REPOSITORY}/actions/workflows/multi-target.yml/runs?branch=main&per_page=100\")\n"
+         "              api_total_count=$(printf '%s\\n' \"$runs_json\" | jq -er '\n"
+         "                if (type != \"array\") or (length == 0)\n"
+         "                   or (any(.[]; (type != \"object\")\n"
+         "                                or ((.workflow_runs | type) != \"array\")\n"
+         "                                or ((.total_count | (type != \"number\" or . < 0 or floor != .))))) then\n"
+         "                  error(\"invalid workflow_runs response\")\n"
+         "                elif any(.[].workflow_runs[];\n"
+         "                         (type != \"object\")\n"
+         "                         or ((.id | (type != \"number\" or . < 1 or floor != .)))\n"
+         "                         or (((.run_number // 0) | type) != \"number\")\n"
+         "                         or ((.event | (type != \"string\" or length == 0)))\n"
+         "                         or ((.head_sha | (type != \"string\" or (test(\"^[0-9a-fA-F]{40}$\") | not))))\n"
+         "                         or ((.repository.full_name | (type != \"string\" or length == 0)))\n"
+         "                         or ((.event == \"push\" or .event == \"schedule\" or .event == \"workflow_dispatch\")\n"
+         "                             and (((.head_repository.full_name? | (type != \"string\" or length == 0)))\n"
+         "                                  or ((.head_branch? | (type != \"string\" or length == 0)))))) then\n"
+         "                  error(\"malformed workflow_run item\")\n"
+         "                else\n"
+         "                  .[0].total_count\n"
+         "                end\n"
+         "              ')\n"
+         "              stable=$(printf '%s\\n' \"$runs_json\" | jq -r '\n"
+         "                .[0].total_count as $n\n"
+         "                | if ([.[] | select((.workflow_runs | length) > 0) | .total_count] | unique | length) <= 1\n"
+         "                     and ([.[].workflow_runs[].id] | length == (unique | length) and (length >= 1000 or length >= $n))\n"
+         "                  then \"yes\" else \"no\" end')\n"
+         "              [ \"$stable\" = \"no\" ] || break\n"
+         "            done\n"
+         "            if [ \"$stable\" = \"no\" ]; then\n"
+         "              echo \"[FAIL] the run list changed or was incomplete during each of 5 reads; re-run this job\" >&2\n"
+         "              exit 1\n"
+         "            fi\n"
+         "            runs_total=$(printf '%s\\n' \"$runs_json\" | jq -er '[.[].workflow_runs[]] | unique_by(.id) | length')\n"
+         "            if [ \"$runs_total\" -lt 1000 ] && [ \"$runs_total\" -lt \"$api_total_count\" ]; then\n"
+         "              echo \"[FAIL] incomplete GitHub Actions runs response (${runs_total} unique runs returned < total_count ${api_total_count})\" >&2\n"
+         "              exit 1\n"
+         "            fi\n"
+         "            oldest_main_sha=$(printf '%s\\n' \"$runs_json\" | jq -er --arg repo \"$GITHUB_REPOSITORY\" '\n"
+         "              [.[].workflow_runs[]\n"
+         "               | select(.repository.full_name == $repo\n"
+         "                        and .head_repository.full_name == $repo\n"
+         "                        and .head_branch == \"main\"\n"
+         "                        and (.event == \"push\" or .event == \"schedule\" or .event == \"workflow_dispatch\"))]\n"
+         "              | unique_by(.id)\n"
+         "              | if length == 0 then \"\"\n"
+         "                else (sort_by([(.run_number // 0), .id]) | .[0].head_sha // \"\")\n"
+         "                end\n"
+         "            ')\n"
+         "            cands_out=$(printf '%s\\n' \"$runs_json\" | jq -er --arg repo \"$GITHUB_REPOSITORY\" --arg head \"$head\" '\n"
+         "              [.[].workflow_runs[]\n"
+         "               | select(.repository.full_name == $repo\n"
+         "                        and .head_repository.full_name == $repo\n"
+         "                        and .head_branch == \"main\"\n"
+         "                        and (.event == \"push\" or .event == \"schedule\" or .event == \"workflow_dispatch\")\n"
+         "                        and .head_sha != $head\n"
+         "                        and (((.conclusion == \"skipped\") and ((.run_attempt // 1) == 1)) | not))]\n"
+         "              | unique_by(.id)\n"
+         "              | sort_by(-(.run_number // 0), -.id)\n"
+         "              | map(\"\\(.id)\\t\\(.head_sha)\") | join(\"\\n\")\n"
+         "            ')\n"
+         "\n"
+         "            declare -A runs_by_sha=()\n"
+         "            while IFS=$'\\t' read -r rid sha; do\n"
+         "              [ -n \"$rid\" ] || continue\n"
+         "              git_is_commit \"$sha\" || continue\n"
+         "              git_is_ancestor \"$sha\" \"$head\" || continue\n"
+         "              has_gate_job \"$sha\" || continue\n"
+         "              runs_by_sha[\"$sha\"]=\"${runs_by_sha[$sha]:-}${runs_by_sha[$sha]:+ }${rid}\"\n"
+         "            done <<< \"$cands_out\"\n"
+         "\n"
+         "            ordered_cands=()\n"
+         "            if [ \"${#runs_by_sha[@]}\" -gt 0 ]; then\n"
+         "              topo_tmp=$(mktemp)\n"
+         "              git rev-list --topo-order \"$head\" > \"$topo_tmp\"\n"
+         "              while IFS= read -r rev; do\n"
+         "                if [ -n \"${runs_by_sha[$rev]:-}\" ]; then\n"
+         "                  ordered_cands+=(\"$rev\")\n"
+         "                fi\n"
+         "              done < \"$topo_tmp\"\n"
+         "              rm -f -- \"$topo_tmp\"\n"
+         "            fi\n"
+         "\n"
+         "            GREEN_SHAS=()\n"
+         "            failed_lookups=0\n"
+         "            non_skipped_lookups=0\n"
+         "            skipped_lookups=0\n"
+         "            total_lookups=0\n"
+         "            for cand in \"${ordered_cands[@]}\"; do\n"
+         "              pruned=0\n"
+         "              for g in \"${GREEN_SHAS[@]}\"; do\n"
+         "                if git_is_ancestor \"$cand\" \"$g\"; then\n"
+         "                  pruned=1\n"
+         "                  break\n"
+         "                fi\n"
+         "              done\n"
+         "              [ \"$pruned\" -eq 0 ] || continue\n"
+         "\n"
+         "              for rid in ${runs_by_sha[$cand]}; do\n"
+         "                if [ \"$total_lookups\" -ge 700 ]; then\n"
+         "                  echo \"[FAIL] exceeded 700 total post-split job lookups without finding a green Lean Provenance Ratchet & Extraction Gate anchor; delete redundant docs-only, cancelled, or failed runs via gh run delete (do not delete the first Commit 2 workflow run on main) (re-running a docs-only run does not help), or re-run an existing non-docs Multi-Target CI run (gh run rerun) on an intermediate good main commit\" >&2\n"
+         "                  exit 1\n"
+         "                fi\n"
+         "                if [ \"$non_skipped_lookups\" -ge 400 ]; then\n"
+         "                  echo \"[FAIL] exceeded 400 non-skipped post-split job lookups without finding a green Lean Provenance Ratchet & Extraction Gate anchor; delete redundant cancelled/unstarted or failed runs via gh run delete (do not delete the first Commit 2 workflow run on main), or re-run an existing Multi-Target CI run (gh run rerun) on an intermediate good main commit within range of the last green anchor\" >&2\n"
+         "                  exit 1\n"
+         "                fi\n"
+         "                total_lookups=$((total_lookups + 1))\n"
+         "                jobs_json=$(gh api --paginate --slurp \"repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs?filter=all&per_page=100\")\n"
+         "                gate_res=$(printf '%s\\n' \"$jobs_json\" | jq -er '\n"
+         "                  if (type != \"array\") or (length == 0)\n"
+         "                     or (any(.[]; (type != \"object\")\n"
+         "                                  or ((.jobs | type) != \"array\")\n"
+         "                                  or ((.total_count | (type != \"number\" or . < 0 or floor != .))))) then\n"
+         "                    error(\"invalid jobs response\")\n"
+         "                  elif ([.[].jobs[]] | length) != .[0].total_count then\n"
+         "                    error(\"incomplete jobs response\")\n"
+         "                  elif any(.[].jobs[];\n"
+         "                           (type != \"object\")\n"
+         "                           or ((.name | (type != \"string\" or length == 0)))\n"
+         "                           or ((.run_attempt // 1) | (type != \"number\" or . < 1 or floor != .))\n"
+         "                           or (.name == \"Lean Provenance Ratchet & Extraction Gate\"\n"
+         "                               and .status == \"completed\"\n"
+         "                               and (.conclusion | (type != \"string\" or length == 0)))) then\n"
+         "                    error(\"malformed job item\")\n"
+         "                  else\n"
+         "                    [.[].jobs[] | select(.name == \"Lean Provenance Ratchet & Extraction Gate\")] as $all |\n"
+         "                    ($all | group_by(.run_attempt // 1)) as $grps |\n"
+         "                    if any($grps[]; length == 1 and .[0].conclusion == \"success\") then \"pass\"\n"
+         "                    elif any($all[]; .conclusion == \"failure\" or .conclusion == \"timed_out\" or .conclusion == \"action_required\" or .conclusion == \"startup_failure\") then \"fail\"\n"
+         "                    elif ($all | length == 0) or all($all[]; .conclusion == \"skipped\") then \"docskip\"\n"
+         "                    else \"other\"\n"
+         "                    end\n"
+         "                  end\n"
+         "                ')\n"
+         "                if [ \"$gate_res\" = \"pass\" ]; then\n"
+         "                  GREEN_SHAS+=(\"$cand\")\n"
+         "                  break\n"
+         "                elif [ \"$gate_res\" = \"fail\" ]; then\n"
+         "                  non_skipped_lookups=$((non_skipped_lookups + 1))\n"
+         "                  failed_lookups=$((failed_lookups + 1))\n"
+         "                  if [ \"$failed_lookups\" -gt 200 ]; then\n"
+         "                    echo \"[FAIL] exceeded 200 post-split job lookups on finished non-green Lean Provenance Ratchet & Extraction Gate runs; delete redundant failed runs via gh run delete (do not delete the first Commit 2 workflow run on main), or re-run an existing Multi-Target CI run (gh run rerun) on an intermediate good main commit within <= 200 non-cancelled runs of the last green anchor (stepping forward)\" >&2\n"
+         "                    exit 1\n"
+         "                  fi\n"
+         "                elif [ \"$gate_res\" = \"docskip\" ]; then\n"
+         "                  skipped_lookups=$((skipped_lookups + 1))\n"
+         "                  if [ \"$skipped_lookups\" -gt 650 ]; then\n"
+         "                    echo \"[FAIL] exceeded 650 post-split job lookups on docs-only runs or runs cancelled before any job started without finding a green Lean Provenance Ratchet & Extraction Gate anchor; delete redundant docs-only or cancelled runs via gh run delete (do not delete the first Commit 2 workflow run on main) (re-running a docs-only run does not help)\" >&2\n"
+         "                    exit 1\n"
+         "                  fi\n"
+         "                else\n"
+         "                  non_skipped_lookups=$((non_skipped_lookups + 1))\n"
+         "                fi\n"
+         "              done\n"
+         "            done\n"
+         "\n"
+         "            ANCHORS=()\n"
+         "            if [ \"${#GREEN_SHAS[@]}\" -gt 0 ]; then\n"
+         "              # GitHub lists newest runs first, so on linear main a green commit outside a 1,000-run window is\n"
+         "              # strictly older than GREEN_SHAS[0]. Hiding an unrelated green main ancestor requires two green\n"
+         "              # main commits of which neither contains the other, which cannot happen while main moves only by fast-forward.\n"
+         "              for a in \"${GREEN_SHAS[@]}\"; do\n"
+         "                dominated=0\n"
+         "                for b in \"${GREEN_SHAS[@]}\"; do\n"
+         "                  if [ \"$a\" != \"$b\" ] && git_is_ancestor \"$a\" \"$b\"; then\n"
+         "                    dominated=1\n"
+         "                    break\n"
+         "                  fi\n"
+         "                done\n"
+         "                if [ \"$dominated\" -eq 0 ]; then\n"
+         "                  ANCHORS+=(\"$a\")\n"
+         "                fi\n"
+         "              done\n"
+         "            else\n"
+         "              truncated=0\n"
+         "              if [ \"$runs_total\" -lt \"$api_total_count\" ] || [ \"$runs_total\" -ge 1000 ]; then\n"
+         "                if [ -z \"$oldest_main_sha\" ] || ! git_is_commit \"$oldest_main_sha\" || ! git_is_ancestor \"$oldest_main_sha\" \"$head\" || has_gate_job \"$oldest_main_sha\"; then\n"
+         "                  truncated=1\n"
+         "                else\n"
+         "                  oldest_prior=$(git log --full-history -m -n 1 --format=%H -S \"lean-provenance-gate:\" \"$oldest_main_sha\" -- .github/workflows/multi-target.yml)\n"
+         "                  if [ -n \"$oldest_prior\" ]; then\n"
+         "                    truncated=1\n"
+         "                  fi\n"
+         "                fi\n"
+         "              fi\n"
+         "              if [ \"$truncated\" -ne 0 ]; then\n"
+         "                echo \"[FAIL] GitHub Actions returned truncated runs (${runs_total}/${api_total_count}) without reaching a strictly pre-split main ancestor or finding a green Lean Provenance Ratchet & Extraction Gate run on main; re-run the first Commit 2 workflow run on main (gh run rerun)\" >&2\n"
+         "                exit 1\n"
+         "              fi\n"
+         "              # Commit 2 lands once via fast-forward on main (never introduced separately on two branches).\n"
+         "              all_intros=$(git log --full-history -m --topo-order --reverse --format=%H -S \"lean-provenance-gate:\" \"$head\" -- .github/workflows/multi-target.yml)\n"
+         "              first_intro=${all_intros%%$'\\n'*}\n"
+         "              if [ -z \"$first_intro\" ]; then\n"
+         "                echo \"[FAIL] cannot locate lean-provenance-gate introduction commit in git history; re-run the first Commit 2 workflow run on main\" >&2\n"
+         "                exit 1\n"
+         "              fi\n"
+         "              commits_since=$(git rev-list --count \"${first_intro}..${head}\")\n"
+         "              if [ \"$commits_since\" -gt 50 ]; then\n"
+         "                echo \"[FAIL] no green Lean Provenance Ratchet & Extraction Gate run found on main (HEAD is ${commits_since} commits past split > 50); re-run the first Commit 2 workflow run on main (or an existing run within <= 50 commits of the split)\" >&2\n"
+         "                exit 1\n"
+         "              fi\n"
+         "              anc_tmp=$(mktemp)\n"
+         "              git rev-list --ancestry-path \"${first_intro}..${head}\" > \"$anc_tmp\"\n"
+         "              while IFS= read -r desc; do\n"
+         "                if ! has_gate_job \"$desc\"; then\n"
+         "                  rm -f -- \"$anc_tmp\"\n"
+         "                  echo \"[FAIL] lean-provenance-gate was removed after ${first_intro} at ${desc}; no safe bootstrap fallback (re-run the first Commit 2 workflow run on main)\" >&2\n"
+         "                  exit 1\n"
+         "                fi\n"
+         "              done < \"$anc_tmp\"\n"
+         "              rm -f -- \"$anc_tmp\"\n"
+         "              parents_line=$(git rev-list --parents -n 1 \"$first_intro\")\n"
+         "              read -r -a intro_parents <<< \"$parents_line\"\n"
+         "              if [ \"${#intro_parents[@]}\" -lt 2 ]; then\n"
+         "                echo \"[FAIL] introduction commit ${first_intro} has no parent; no safe bootstrap fallback (re-run the first Commit 2 workflow run on main)\" >&2\n"
+         "                exit 1\n"
+         "              fi\n"
+         "              for first_parent in \"${intro_parents[@]:1}\"; do\n"
+         "                if has_gate_job \"$first_parent\"; then\n"
+         "                  echo \"[FAIL] parent ${first_parent} of ${first_intro} already has lean-provenance-gate; no safe bootstrap fallback (re-run the first Commit 2 workflow run on main)\" >&2\n"
+         "                  exit 1\n"
+         "                fi\n"
+         "                prior=$(git log --full-history -m -n 1 --format=%H -S \"lean-provenance-gate:\" \"$first_parent\" -- .github/workflows/multi-target.yml)\n"
+         "                if [ -n \"$prior\" ]; then\n"
+         "                  echo \"[FAIL] lean-provenance-gate existed before ${first_parent}; no safe bootstrap fallback (re-run the first Commit 2 workflow run on main)\" >&2\n"
+         "                  exit 1\n"
+         "                fi\n"
+         "                ANCHORS+=(\"$first_parent\")\n"
+         "              done\n"
+         "            fi\n"
+         "\n"
+         "            echo \"PRE_PUSH_BASE=${ANCHORS[0]}\" >> \"$GITHUB_ENV\"\n"
+         "            for anchor in \"${ANCHORS[@]}\"; do\n"
+         "              run_ratchet \"$anchor\"\n"
+         "            done\n"
+         "          fi\n"
+         "          make check-lean-extraction"))
+
+  ;; Canonical `cold-bootstrap-lean` block for `lean-verify.yml` self-tests.
+  (def- st-lv-cold-job () -> str
+    (cat "  cold-bootstrap-lean:\n"
+         "    name: Linux x86-64 true cold Stage-0 bootstrap (C VM -> Stage-2 == Stage-3)\n"
+         "    runs-on: ubuntu-24.04\n"
+         "    timeout-minutes: 45\n"
+         "    steps:\n"
+         "      - name: Checkout\n"
+         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+         "        with:\n"
+         "          persist-credentials: false\n\n"
+         "      - name: Install C compiler\n"
+         "        run: |\n"
+         "          sudo apt-get update -qq\n"
+         "          sudo apt-get install -y -qq build-essential\n\n"
+         "      - name: Cold Stage-0 C VM bootstrap, Stage-2 == Stage-3 & full build/ executables digest\n"
+         "        shell: bash\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          NPROC=$(nproc)\n"
+         "          mkdir -p build cold-sha\n"
+         "          make assemble\n"
+         "          s0d=$(mktemp -d build/.stage0.XXXXXX)\n"
+         "          trap 'rm -rf -- \"$s0d\"' EXIT\n"
+         "          cc -O2 -std=c11 -Wall -Wextra -o \"$s0d/stage0_vm\" tools/bootstrap/stage0_vm.c -lm\n"
+         "          \"$s0d/stage0_vm\" --bootstrap build/xa_compiler_all.aln build/alien-compiler\n"
+         "          rm -rf -- \"$s0d\"\n"
+         "          make -j\"$NPROC\" NO_CACHE=1 COMPILER=build/alien-compiler tools build/alien-compiler-selftest\n"
+         "          make templates-check\n"
+         "          mapfile -t bins < <(find build -maxdepth 1 -type f -executable -printf 'build/%f\\n' | LC_ALL=C sort)\n"
+         "          test \"${#bins[@]}\" -ge 20 || { echo \"FAIL: unexpectedly few executables in build/ (${#bins[@]})\" >&2; exit 1; }\n"
+         "          for req in build/alien build/alien-compiler build/alien-run build/alien-fmt build/alien-lean \\\n"
+         "                     build/alien-test build/alien-ir-verify build/alien-verify build/alien-opt \\\n"
+         "                     build/alien-runner build/alien-pkg build/alien-compiler-selftest; do\n"
+         "            test -x \"$req\" || { echo \"FAIL: missing required executable in build/: $req\" >&2; exit 1; }\n"
+         "          done\n"
+         "          sha256sum \"${bins[@]}\" | tee cold-sha/cold-lean-x64.sha256\n\n"
+         "      - name: Upload cold bootstrap Lean toolchain SHA-256 for independent provenance cross-check\n"
+         "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n"
+         "        with:\n"
+         "          name: cold-lean-x64-sha256\n"
+         "          path: cold-sha/cold-lean-x64.sha256\n"
+         "          retention-days: 3"))
+
+  ;; Canonical `lean-summary` block for `lean-verify.yml` self-tests.
+  (def- st-lv-summary-job () -> str
+    (cat "  lean-summary:\n"
+         "    name: Lean 4.36.0 Verification Summary (30/30 shards)\n"
+         "    runs-on: ubuntu-24.04\n"
+         "    needs: [bootstrap-lean-tools, cold-bootstrap-lean, lean-verify]\n"
+         "    if: always()\n"
+         "    timeout-minutes: 5\n"
+         "    steps:\n"
+         "      - name: Download tested Linux x86-64 toolchain archive\n"
+         "        if: needs.bootstrap-lean-tools.result == 'success'\n"
+         "        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2\n"
+         "        with:\n"
+         "          name: linux-x64-build\n"
+         "          path: warm-build/\n\n"
+         "      - name: Download cold bootstrap Lean toolchain SHA-256\n"
+         "        if: needs.cold-bootstrap-lean.result == 'success'\n"
+         "        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2\n"
+         "        with:\n"
+         "          name: cold-lean-x64-sha256\n"
+         "          path: cold-sha/\n\n"
+         "      - name: Verify bootstrap, all 30 Lean 4.36.0 shards & warm == cold SHA-256 provenance\n"
+         "        shell: bash\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          for pair in \\\n"
+         "            \"bootstrap-lean-tools:${{ needs.bootstrap-lean-tools.result }}\" \\\n"
+         "            \"cold-bootstrap-lean:${{ needs.cold-bootstrap-lean.result }}\" \\\n"
+         "            \"lean-verify:${{ needs.lean-verify.result }}\"; do\n"
+         "            echo \"$pair\"\n"
+         "            res=\"${pair##*:}\"\n"
+         "            if [ \"$res\" != \"success\" ]; then\n"
+         "              echo \"FAIL: required job $pair\" >&2\n"
+         "              exit 1\n"
+         "            fi\n"
+         "          done\n\n"
+         "          # Independently extract EVERY executable in build/ from linux-x64-build.tar.zst, assert\n"
+         "          # exact inventory match against cold-bootstrap-lean, and verify every SHA-256 digest.\n"
+         "          sudo apt-get update -qq && sudo apt-get install -y -qq zstd\n"
+         "          tar --zstd -xf warm-build/linux-x64-build.tar.zst -C warm-build build/\n"
+         "          (cd warm-build && find build -maxdepth 1 -type f -executable -printf 'build/%f\\n' | LC_ALL=C sort) > warm-bins.txt\n"
+         "          awk '{print $2}' cold-sha/cold-lean-x64.sha256 | LC_ALL=C sort > cold-bins.txt\n"
+         "          test -s warm-bins.txt && test -s cold-bins.txt\n"
+         "          diff -u cold-bins.txt warm-bins.txt\n"
+         "          (cd warm-build && sha256sum -c \"$OLDPWD/cold-sha/cold-lean-x64.sha256\")\n"
+         "          echo \"[PASS] Independent warm artifact == cold Stage-0 full build/ executables byte match & ALL 30/30 LEAN 4.36.0 VERIFICATION SHARDS GREEN\"\n"))
+
+  ;; Deterministic base-pin comparison step replacement for `lean-verify.yml` self-tests.
+  (def- st-lv-pin-step-new () -> str
+    (cat "      - name: Pin proof comparison to the event base on every shard\n"
+         "        shell: bash\n"
+         "        env:\n"
+         "          BASE: ${{ needs.bootstrap-lean-tools.outputs.base_sha }}\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          if [[ ! \"$BASE\" =~ ^[0-9a-f]{40}$ ]]; then\n"
+         "            echo \"FAIL: invalid pinned base_sha from bootstrap-lean-tools: '$BASE'\" >&2\n"
+         "            exit 1\n"
+         "          fi\n"
+         "          git fetch --no-tags --depth=1 origin \"$BASE\"\n"
+         "          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')\n"
+         "          if [ \"$base\" != \"$BASE\" ]; then\n"
+         "            echo \"FAIL: fetched base '$base' != expected '$BASE'\" >&2\n"
+         "            exit 1\n"
+         "          fi\n"))
+
+  ;; Pre-split comparison step header replaced when synthesizing between pre-split and post-split layouts.
+  (def- st-lv-pin-step-old () -> str
+    (cat "      - name: Pin proof comparison to the event base on every shard\n"
+         "        env:\n"
+         "          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'main' }}\n"
+         "        run: |\n"
+         "          set -euo pipefail\n"
+         "          if [ -z \"$BASE\" ] || [ \"$BASE\" = \"0000000000000000000000000000000000000000\" ]; then\n"
+         "            BASE=\"main\"\n"
+         "          fi\n"
+         "          git fetch --no-tags --depth=1 origin \"$BASE\"\n"
+         "          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')\n"))
+
+  ;; Synthesize the canonical post-split `(split-mt . split-lv)` pair from a pre-split `multi-target.yml`.
+  (def- synth-split-workflows ((pre-mt str)) -> (pair str str)
+    (let* ((lv-raw (slice-between pre-mt "  lean-verify:\n" "\n  ci-summary:\n"))
+           (mt-conc-old "concurrency:\n  group: multi-target-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")
+           (mt-conc-new (cat "concurrency:\n  group: >-\n    multi-target-${{\n"
+                             "      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||\n"
+                             "      github.ref\n    }}\n"
+                             "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"))
+           (split-mt (s/replace-all
+                       (s/replace-all
+                         (s/replace-all
+                           (s/replace-all
+                             (s/replace-all pre-mt "on:\n  push:\n    branches: [main]\n  pull_request:\n"
+                                            "on:\n  push:\n    branches: [main]\n    tags: ['v*']\n  pull_request:\n")
+                             mt-conc-old mt-conc-new)
+                           lv-raw (st-prov-gate-job))
+                         "      - lean-verify\n" "      - lean-provenance-gate\n")
+                       "            \"lean-verify:${{ needs.lean-verify.result }}\" \\\n"
+                       "            \"lean-provenance-gate:${{ needs.lean-provenance-gate.result }}\" \\\n"))
+           (boot-raw (slice-between pre-mt "  bootstrap-and-crossbuild:\n" "\n  cold-bootstrap-x64:\n"))
+           (boot-hdr-old (cat "  bootstrap-and-crossbuild:\n"
+                              "    name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts\n"
+                              "    runs-on: ubuntu-24.04\n    needs: [changes]\n"
+                              "    if: needs.changes.outputs.code == 'true'\n    timeout-minutes: 45\n    steps:\n"
+                              "      - name: Checkout\n"
+                              "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                              "        with:\n          persist-credentials: false\n"))
+           (boot-hdr-new (cat "  bootstrap-lean-tools:\n"
+                              "    name: Linux x86-64 bootstrap (Stage-2 == Stage-3) & tools\n"
+                              "    runs-on: ubuntu-24.04\n    timeout-minutes: 45\n    outputs:\n"
+                              "      base_sha: ${{ steps.pin_base.outputs.base_sha }}\n    steps:\n"
+                              "      - name: Checkout\n"
+                              "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                              "        with:\n          fetch-depth: 1\n          persist-credentials: false\n\n"
+                              "      - name: Resolve deterministic base SHA for all 30 shards\n"
+                              "        id: pin_base\n        shell: bash\n        env:\n"
+                              "          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}\n"
+                              "        run: |\n          set -euo pipefail\n"
+                              "          if [ -n \"$BASE\" ] && [ \"$BASE\" != \"0000000000000000000000000000000000000000\" ]; then\n"
+                              "            git fetch --no-tags --depth=1 origin \"$BASE\"\n"
+                              "            base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')\n          else\n"
+                              "            git fetch --no-tags --depth=2 origin \"$GITHUB_SHA\"\n"
+                              "            base=$(git rev-parse --verify 'HEAD~1^{commit}')\n          fi\n"
+                              "          echo \"base_sha=$base\" >> \"$GITHUB_OUTPUT\"\n"
+                              "          echo \"Pinned immutable base SHA for run: $base\"\n"))
+           (xbuild (slice-between boot-raw "\n      - name: Cross-build AArch64 Linux and Apple artifacts\n"
+                                  "\n      - name: Pack Linux x86-64 build toolchain archive\n"))
+           (xup (slice-between boot-raw "\n      - name: Upload cross-target artifacts\n" ""))
+           (boot-lv (s/replace-all
+                      (s/replace-all (s/replace-all (s/replace-all boot-raw boot-hdr-old boot-hdr-new) xbuild "") xup "")
+                      "          retention-days: 1" "          retention-days: 3"))
+           (lv-job (s/replace-all
+                     (s/replace-all
+                       (s/replace-all lv-raw "    needs: [bootstrap-and-crossbuild]\n" "    needs: [bootstrap-lean-tools]\n")
+                       "      fail-fast: false\n      matrix:\n" "      fail-fast: false\n      max-parallel: 6\n      matrix:\n")
+                     (st-lv-pin-step-old) (st-lv-pin-step-new)))
+           (lv-top (cat "name: Lean Verification\n\non:\n  push:\n    branches: [main]\n    tags: ['v*']\n"
+                        "  pull_request:\n    branches: [main]\n    paths:\n"
+                        "      - '**/*.lean'\n      - 'bench/verify/**'\n      - 'tools/lean/**'\n"
+                        "      - 'tools/xa_lean.aln'\n      - '.github/workflows/lean-verify.yml'\n      - 'tools/ci/lean-verify.yml'\n"
+                        "  schedule:\n    - cron: '17 */8 * * *'\n  workflow_dispatch:\n\nconcurrency:\n  group: >-\n"
+                        "    lean-verify-${{\n"
+                        "      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||\n"
+                        "      github.event_name == 'schedule' && 'schedule' ||\n"
+                        "      github.ref\n    }}\n"
+                        "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}\n\n"
+                        "permissions:\n  contents: read\n\njobs:\n")))
+      (cons split-mt (cat lv-top boot-lv "\n\n" (st-lv-cold-job) "\n\n" lv-job "\n\n" (st-lv-summary-job)))))
+
+  ;; Synthesize a pre-split `multi-target.yml` from a post-split `(split-mt, split-lv)` pair for dual-layout self-tests.
+  (def- synth-pre-workflow ((split-mt str) (split-lv str)) -> str
+    (let* ((lv-raw (slice-between split-lv "  lean-verify:\n" "\n  lean-summary:\n"))
+           (pg-raw (slice-between split-mt "  lean-provenance-gate:\n" "\n  ci-summary:\n"))
+           (mt-conc-new (cat "concurrency:\n  group: >-\n    multi-target-${{\n"
+                             "      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||\n"
+                             "      github.ref\n    }}\n"
+                             "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"))
+           (mt-conc-old "concurrency:\n  group: multi-target-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")
+           (lv-pre (s/replace-all
+                     (s/replace-all
+                       (s/replace-all lv-raw "    needs: [bootstrap-lean-tools]\n" "    needs: [bootstrap-and-crossbuild]\n")
+                       "      max-parallel: 6\n" "")
+                     (st-lv-pin-step-new) (st-lv-pin-step-old))))
+      (s/replace-all
+        (s/replace-all
+          (s/replace-all
+            (s/replace-all
+              (s/replace-all split-mt "on:\n  push:\n    branches: [main]\n    tags: ['v*']\n  pull_request:\n"
+                             "on:\n  push:\n    branches: [main]\n  pull_request:\n")
+              mt-conc-new mt-conc-old)
+            pg-raw lv-pre)
+          "      - lean-provenance-gate\n" "      - lean-verify\n")
+        "            \"lean-provenance-gate:${{ needs.lean-provenance-gate.result }}\" \\\n"
+        "            \"lean-verify:${{ needs.lean-verify.result }}\" \\\n")))
+
+  ;; Load `#(pre-mt split-mt split-lv has-live-lv)` from `root` so all pre-split and post-split self-tests run on either tree.
+  (def- load-ci-pair ((root str)) -> (vec any) !fs-ro
+    (let ((mt (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+          (lv-p (sh/path-join root ".github/workflows/lean-verify.yml")))
+      (if (sh/file-p lv-p)
+        (let ((lv (read-file lv-p))) (vec (synth-pre-workflow mt lv) mt lv t))
+        (let ((sp (synth-split-workflows mt))) (vec mt (car sp) (cdr sp) nil)))))
+
+  ;; Test mandatory enforcement wiring in gate-wired-p (positive + negative for both pre-split and post-split layouts).
   (def- gate-wiring-controls ((root str)) -> i64 (!io !fs !exec)
     (let ((tmp (sh/mktemp-dir "rv_gate_wiring_st")))
       (if (null tmp)
@@ -5162,11 +6020,17 @@
                (_d3 (sh/mkdir-p (sh/path-join tmp "tools/ci")))
                (_w1 (write-file (sh/path-join tmp "bench/verify/rv_proof_value.aln") "; pv\n"))
                (_w2 (write-file (sh/path-join tmp "bench/verify/audit_proof_value.aln") "; apv\n"))
-               (good-yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+               (ci-pair (load-ci-pair root))
+               (pre-mt (at ci-pair 0)) (split-mt (at ci-pair 1)) (split-lv (at ci-pair 2)) (live-split (at ci-pair 3))
+               (good-yml (if live-split split-mt pre-mt))
                (gh-p (sh/path-join tmp ".github/workflows/multi-target.yml"))
                (ci-p (sh/path-join tmp "tools/ci/multi-target.yml"))
+               (gh-lv (sh/path-join tmp ".github/workflows/lean-verify.yml"))
+               (ci-lv (sh/path-join tmp "tools/ci/lean-verify.yml"))
                (_y1 (write-file gh-p good-yml))
                (_y2 (write-file ci-p good-yml))
+               (_yl1 (if live-split (write-file gh-lv split-lv) nil))
+               (_yl2 (if live-split (write-file ci-lv split-lv) nil))
                (all-lines (list "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln"
                                 "build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean"
                                 "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit"
@@ -5181,7 +6045,7 @@
                                           (self self (cdr xs) (if (equal (car xs) target) acc (cons (car xs) acc)))))))
                               (lp lp all-lines nil))))
                (chk (lambda ((lbl str) (ls (list str)) (want bool)) -> i64
-                      (assert-st lbl (if (gate-wired-p tmp ls) (cons 'ok "wired") (cons 'err "unwired")) want)))
+                      (assert-st lbl (if (gate-wired-p tmp ls nil) (cons 'ok "wired") (cons 'err "unwired")) want)))
                (f0 (chk "gate-wired-p positive: all Make + synced CI workflow entry points present" all-lines t))
                (f1 (fx+ f0 (chk "gate-wired-p negative: removing standalone audit_proof_value.aln fails" (drop-line (nth 0 all-lines)) nil)))
                (f2 (fx+ f1 (chk "gate-wired-p negative: removing check-lean-pins fails" (drop-line (nth 1 all-lines)) nil)))
@@ -5200,9 +6064,29 @@
                (f10 (fx+ f9 (chk "gate-wired-p negative: desynced or unwired CI workflow fails" all-lines nil)))
                (_r3 (sh/rm-rf gh-p))
                (_r4 (sh/rm-rf ci-p))
+               (_r5 (sh/rm-rf gh-lv))
+               (_r6 (sh/rm-rf ci-lv))
                (f11 (fx+ f10 (chk "gate-wired-p negative: removing all Make and CI wiring together fails" nil nil)))
+               (_s1 (write-file gh-p split-mt)) (_s2 (write-file ci-p split-mt))
+               (f12 (fx+ f11 (chk "gate-wired-p negative: split multi-target.yml without lean-verify.yml fails" all-lines nil)))
+               (_s3 (write-file gh-lv split-lv)) (_s4 (write-file ci-lv split-lv))
+               (f13 (fx+ f12 (chk "gate-wired-p positive: synced split multi-target.yml + lean-verify.yml accepted" all-lines t)))
+               (_s5 (sh/rm-rf ci-lv))
+               (f14 (fx+ f13 (chk "gate-wired-p negative: missing tools/ci/lean-verify.yml mirror fails" all-lines nil)))
+               (_s6 (write-file ci-lv "name: tampered\n"))
+               (f15 (fx+ f14 (chk "gate-wired-p negative: desynced tools/ci/lean-verify.yml mirror fails" all-lines nil)))
+               (_s7 (sh/rm-rf gh-lv)) (_s8 (write-file ci-lv split-lv))
+               (f16 (fx+ f15 (chk "gate-wired-p negative: missing .github/workflows/lean-verify.yml mirror fails" all-lines nil)))
+               (_s9 (sh/exec-cmd (list "ln" "-s" "../../tools/ci/lean-verify.yml" gh-lv) ""))
+               (f17 (fx+ f16 (chk "gate-wired-p negative: symlinked .github/workflows/lean-verify.yml fails" all-lines nil)))
+               (_s10 (sh/rm-rf gh-lv)) (_s11 (write-file gh-lv split-lv))
+               (_s12 (write-file gh-p pre-mt)) (_s13 (write-file ci-p pre-mt))
+               (f18 (fx+ f17 (chk "gate-wired-p negative: ambiguous dual lean-verify in both workflows fails" all-lines nil)))
+               (_s14 (sh/rm-rf gh-lv)) (_s15 (sh/rm-rf ci-lv))
+               (f19 (fx+ f18 (assert-st "gate-wired-p negative: post-split base rejects downgrade back to pre-split layout"
+                               (if (gate-wired-p tmp all-lines t) (cons 'ok "wired") (cons 'err "unwired")) nil)))
                (_rm (sh/rm-rf tmp)))
-          f11))))
+          f19))))
 
   ;; Assert a boolean self-test case.
   (def- assert-bool ((label str) (got bool) (want bool)) -> i64 !io
@@ -5290,16 +6174,138 @@
       ((not (extraction-p (car ks) (at ctx 4))) (unsourced (cdr ks) ctx acc))
       (t (let ((s0 (names-at (at ctx 14) (car ks)))) (unsourced (cdr ks) ctx (if (or (null s0) (broken-source s0)) (cons (cat (car ks) " " (string-join s0 ", ")) acc) acc))))))
 
-  ;; Judge yml after replacing every a with b; a no-op replacement is itself a failure.
-  (def- ci-case ((label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
+  ;; Judge `yml` under `pred` after replacing `a` with `b`; a no-op negative replacement is itself a failure.
+  (def- ci-pred-case ((pred any) (label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
     (let ((y2 (s/replace-all yml a b)))
       (if (and (not want) (equal y2 yml))
         (progn (print-err (cat "  [FAIL] " label ": mutation did not apply")) 1)
-        (assert-bool label (ci-accepts-p y2) want))))
+        (assert-bool label (funcall pred y2) want))))
+
+  ;; Judge pre-split `multi-target.yml` after replacing every `a` with `b`.
+  (def- ci-case ((label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
+    (ci-pred-case ci-accepts-p label yml a b want))
+
+  ;; Positive and negative mutant controls for the 4-job `lean-verify.yml` workflow.
+  (def- ci-split-lv-controls ((split-lv str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) split-lv a b nil)))
+           (rat "--provenance-ratchet \"$base\" --head \"$head\"")
+           (canc "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}\n")
+           (cold-blk (slice-between split-lv "  cold-bootstrap-lean:\n" "\n  lean-verify:\n"))
+           (lv-blk (slice-between split-lv "  lean-verify:\n" "\n  lean-summary:\n"))
+           (f0 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv positive: canonical lean-verify.yml accepted" split-lv "" "" t))
+           (f1 (fx+ f0 (assert-bool "ci-split-lv positive: trailing comment accepted" (ci-split-lv-accepts-p (cat split-lv "\n# end\n")) t)))
+           (f2 (fx+ f1 (neg "cancel-in-progress: true" canc "  cancel-in-progress: true\n")))
+           (f3 (fx+ f2 (neg "cancel-in-progress cancels main push" canc "  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}\n")))
+           (f4 (fx+ f3 (neg "cancel-in-progress weakened to ref check" canc "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")))
+           (f5 (fx+ f4 (neg "concurrency group collides workflow_dispatch" "format('dispatch-{0}', github.run_id)" "'dispatch'")))
+           (f6 (fx+ f5 (neg "hash line injected inside group: >-" "      github.ref\n" "      github.ref\n      # injected\n")))
+           (f7 (fx+ f6 (neg "concurrency block removed" (slice-between split-lv "concurrency:\n" "\npermissions:\n") "")))
+           (f8 (fx+ f7 (neg "permissions widened to write" "  contents: read\n" "  contents: write\n")))
+           (f9 (fx+ f8 (neg "schedule trigger dropped" "  schedule:\n    - cron: '17 */8 * * *'\n" "")))
+           (f10 (fx+ f9 (neg "push trigger dropped" "  push:\n    branches: [main]\n    tags: ['v*']\n" "")))
+           (f11 (fx+ f10 (neg "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f12 (fx+ f11 (neg "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
+           (f13 (fx+ f12 (neg "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
+           (f14 (fx+ f13 (neg "max-parallel mutated to 12" "      max-parallel: 6\n" "      max-parallel: 12\n")))
+           (f15 (fx+ f14 (neg "max-parallel removed" "      max-parallel: 6\n" "")))
+           (f16 (fx+ f15 (neg "bootstrap-lean-tools body tampered" "          tar --zstd -cf linux-x64-build.tar.zst build/\n"
+                                "          cp /bin/true build/alien-run; tar --zstd -cf linux-x64-build.tar.zst build/\n")))
+           (f17 (fx+ f16 (neg "bootstrap-lean-tools moving main fallback" "          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}\n"
+                                "          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'main' }}\n")))
+           (f18 (fx+ f17 (neg "bootstrap-lean-tools if: false" "  bootstrap-lean-tools:\n" "  bootstrap-lean-tools:\n    if: false\n")))
+           (f19 (fx+ f18 (neg "cold-bootstrap-lean missing" (cat "\n" cold-blk "\n") "\n")))
+           (f20 (fx+ f19 (neg "cold-bootstrap-lean body tampered" "          make templates-check\n          mapfile" "          true\n          mapfile")))
+           (f21 (fx+ f20 (neg "lean-verify moving main fallback in BASE" "          BASE: ${{ needs.bootstrap-lean-tools.outputs.base_sha }}\n"
+                                "          BASE: ${{ github.event.before || 'main' }}\n")))
+           (f22 (fx+ f21 (neg "lean-verify comparison step || true" rat (cat rat " || true"))))
+           (f23 (fx+ f22 (neg "lean-verify suite step NUM_SHARDS=40" "          NUM_SHARDS=30\n" "          NUM_SHARDS=40\n")))
+           (f24 (fx+ f23 (neg "lean-verify unpack step tampered" "          rm -f linux-x64-build.tar.zst\n          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify"
+                                "          rm -f linux-x64-build.tar.zst; cp /bin/true build/alien-run\n          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify")))
+           (f25 (fx+ f24 (neg "lean-verify shard 0 dropped" "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " "        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ")))
+           (f26 (fx+ f25 (neg "lean-summary inventory diff weakened" "          diff -u cold-bins.txt warm-bins.txt\n" "          true\n")))
+           (f27 (fx+ f26 (neg "lean-summary sha256sum -c weakened" "          (cd warm-build && sha256sum -c \"$OLDPWD/cold-sha/cold-lean-x64.sha256\")\n" "          true\n")))
+           (f28 (fx+ f27 (neg "lean-summary exit 1 weakened" "              exit 1\n" "              exit 0\n")))
+           (f29 (fx+ f28 (neg "duplicate lean-verify job key" "\n  lean-summary:\n" (cat "\n" lv-blk "\n\n  lean-summary:\n"))))
+           (f30 (fx+ f29 (neg "extra unpinned job injected" "\n  lean-summary:\n" "\n  rogue:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  lean-summary:\n")))
+           (f31 (fx+ f30 (neg "workflow env injected" "\njobs:\n" "\nenv:\n  BASH_ENV: /tmp/x\njobs:\n")))
+           (f32 (fx+ f31 (neg "carriage return injected" "  lean-summary:\n" "  # note\r  lean-summary:\n"))))
+      f32))
+
+  ;; Positive and negative mutant controls for post-split `multi-target.yml` (`lean-provenance-gate`, anti-forgery, dispatch concurrency & pinned `ci-summary`).
+  (def- ci-split-mt-controls ((pre-mt str) (split-mt str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-mt-accepts-p (cat "ci-split-mt negative: " label) split-mt a b nil)))
+           (pg-blk (slice-between split-mt "  lean-provenance-gate:\n" "\n  ci-summary:\n"))
+           (pg-step "      - name: Pin newest green main ancestor & run provenance ratchet + extraction gate\n")
+           (v-step "      - name: Verify routing, required job conclusions & independent compiler byte match\n")
+           (f0 (ci-pred-case ci-split-mt-accepts-p "ci-split-mt positive: canonical post-split multi-target.yml accepted" split-mt "" "" t))
+           (f1 (fx+ f0 (neg "pull_request trigger dropped" "  pull_request:\n    branches: [main]\n" "")))
+           (f2 (fx+ f1 (neg "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f3 (fx+ f2 (neg "cancel-in-progress cancels v* tags" "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+                              "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")))
+           (f4 (fx+ f3 (neg "workflow_dispatch unique concurrency group dropped" "format('dispatch-{0}', github.run_id)" "'dispatch'")))
+           (f5 (fx+ f4 (neg "lean-provenance-gate removed" (cat "\n" pg-blk "\n") "\n")))
+           (f6 (fx+ f5 (neg "lean-provenance-gate job if: false" "  lean-provenance-gate:\n" "  lean-provenance-gate:\n    if: false\n")))
+           (f7 (fx+ f6 (neg "lean-provenance-gate actions permission widened" "      actions: read\n" "      actions: write\n")))
+           (f8 (fx+ f7 (neg "lean-provenance-gate step - if: false" pg-step (cat "      - if: false\n" (s/replace-all pg-step "      - " "        ")))))
+           (f9 (fx+ f8 (neg "lean-provenance-gate env MAKEFLAGS bypass" pg-step (cat pg-step "        env:\n          MAKEFLAGS: -n\n"))))
+           (f10 (fx+ f9 (neg "lean-provenance-gate shell make() shadow" "          make check-lean-extraction\n" "          make() { :; }\n          make check-lean-extraction\n")))
+           (f11 (fx+ f10 (neg "lean-provenance-gate unpinned earlier prefix step" pg-step (cat "      - name: Poison\n        run: cp /bin/true build/alien-run\n\n" pg-step))))
+           (f12 (fx+ f11 (neg "lean-provenance-gate incomplete total_count guard weakened" "            if [ \"$runs_total\" -lt 1000 ] && [ \"$runs_total\" -lt \"$api_total_count\" ]; then\n" "            if false; then\n")))
+           (f13 (fx+ f12 (neg "ci-summary drops lean-provenance-gate from needs" "      - lean-provenance-gate\n" "")))
+           (f14 (fx+ f13 (neg "ci-summary drops lean-provenance-gate from loop" "            \"lean-provenance-gate:${{ needs.lean-provenance-gate.result }}\" \\\n" "")))
+           (f15 (fx+ f14 (neg "ci-summary verify step if: false" v-step (cat v-step "        if: false\n"))))
+           (f16 (fx+ f15 (neg "ci-summary early exit 0" "          set -euo pipefail\n          if [ \"${{ needs.changes.result }}\"" "          set -euo pipefail\n          exit 0\n          if [ \"${{ needs.changes.result }}\"")))
+           (f17 (fx+ f16 (neg "ci-summary shell: true {0}" (cat v-step "        shell: bash\n") (cat v-step "        shell: 'true {0}'\n"))))
+           (f18 (fx+ f17 (neg "ci-summary continue-on-error expr" "  ci-summary:\n" "  ci-summary:\n    continue-on-error: ${{ true }}\n")))
+           (f19 (fx+ f18 (neg "ci-summary trailing if: false after steps" "          echo \"[PASS] Independent warm artifact" "          echo \"[PASS] Independent warm artifact\n    if: false\n# ")))
+           (f20 (fx+ f19 (neg "ci-summary res=success spoof" "            res=\"${pair##*:}\"\n" "            res=\"success\"\n")))
+           (f21 (fx+ f20 (neg "ci-summary BASH_ENV poison" v-step (cat v-step "        env:\n          BASH_ENV: /tmp/x\n"))))
+           (f22 (fx+ f21 (neg "duplicate lean-provenance-gate job key" "\n  ci-summary:\n" (cat "\n" pg-blk "\n\n  ci-summary:\n"))))
+           (f23 (fx+ f22 (neg "hash line injected inside concurrency group: >-" "      github.ref\n    }}\n" "      github.ref\n      # injected\n    }}\n")))
+           (f24 (fx+ f23 (assert-bool "ci-split-mt negative: foreign job forges Lean Provenance Ratchet name"
+                           (ci-split-mt-accepts-p (with-job split-mt "    name: Lean Provenance Ratchet & Extraction Gate\n    steps:\n      - run: 'true'\n")) nil)))
+           (f25 (fx+ f24 (assert-bool "ci-split-mt negative: foreign job uses expression-computed name"
+                           (ci-split-mt-accepts-p (with-job split-mt "    name: ${{ format('Lean Provenance {0}', 'Ratchet') }}\n    steps:\n      - run: 'true'\n")) nil)))
+           (f26 (fx+ f25 (assert-bool "ci-split-mt negative: foreign job uses folded block-scalar name"
+                           (ci-split-mt-accepts-p (with-job split-mt "    name: >-\n      Lean Provenance Ratchet & Extraction Gate\n    steps:\n      - run: 'true'\n")) nil)))
+           (f26a (fx+ f26 (assert-bool "ci-split-mt negative: unknown foreign job uses matrix.shard name"
+                            (ci-split-mt-accepts-p (with-job split-mt "    name: ${{ matrix.shard }}\n    strategy:\n      matrix:\n        shard: [0, 1]\n    steps:\n      - run: 'true'\n")) nil)))
+           (f26b (fx+ f26a (neg "known sharded job uses unquoted non-numeric matrix.shard value"
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        shard: [development]\n")))
+           (f26c (fx+ f26b (neg "known sharded job adds matrix.include"
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        shard: [0, 1]\n        include:\n          - shard: Lean\n")))
+           (f26d (fx+ f26c (ci-case "ci-key negative: pre-split known sharded job uses unquoted non-numeric matrix.shard value" pre-mt
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        shard: [development]\n" nil)))
+           (f26e (fx+ f26d (ci-case "ci-key negative: pre-split known sharded job adds matrix.include" pre-mt
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        shard: [0, 1]\n        include:\n          - shard: Lean\n" nil)))
+           (f26f (fx+ f26e (assert-bool "ci-split-mt negative: foreign job uses column-5 name"
+                             (ci-split-mt-accepts-p (with-job split-mt "     name: Lean Provenance Ratchet & Extraction Gate\n     steps:\n       - run: 'true'\n")) nil)))
+           (f26g (fx+ f26f (assert-bool "ci-split-mt negative: foreign job uses column-6 name"
+                             (ci-split-mt-accepts-p (with-job split-mt "      name: Lean Provenance Ratchet & Extraction Gate\n      steps:\n        - run: 'true'\n")) nil)))
+           (f26h (fx+ f26g (assert-bool "ci-key negative: pre-split foreign job uses column-6 name"
+                             (ci-accepts-p (with-job pre-mt "      name: Lean Provenance Ratchet & Extraction Gate\n      steps:\n        - run: 'true'\n")) nil)))
+           (f26i (fx+ f26h (assert-bool "ci-split-mt negative: foreign job uses column-6 permissions"
+                             (ci-split-mt-accepts-p (with-job split-mt "      permissions: write-all\n      steps:\n        - run: 'true'\n")) nil)))
+           (f26ia (fx+ f26i (assert-bool "ci-split-mt negative: foreign job uses column-4 permissions"
+                              (ci-split-mt-accepts-p (with-job split-mt "    name: Benign\n    permissions: write-all\n    steps:\n      - run: 'true'\n")) nil)))
+           (f26ib (fx+ f26ia (assert-bool "ci-split-mt positive: foreign job allows env NAME and step run then name"
+                               (ci-split-mt-accepts-p (with-job split-mt "    name: Benign\n    env:\n      NAME: Lean Provenance Ratchet & Extraction Gate\n    steps:\n      - run: 'true'\n        name: Lean Provenance Ratchet & Extraction Gate\n")) t)))
+           (f26j (fx+ f26ib (neg "known sharded job uses capitalized Shard key in matrix"
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        Shard: [0, 1, 2, 3, 4, 5]\n")))
+           (f26k (fx+ f26j (neg "known sharded job adds exclude in matrix"
+                             "        shard: [0, 1, 2, 3, 4, 5]\n" "        shard: [0, 1]\n        exclude:\n          - shard: 1\n")))
+           (f27 (fx+ f26k (assert-bool "ci-split-mt negative: foreign job saves Lean cache"
+                           (ci-split-mt-accepts-p (with-job split-mt "    steps:\n      - uses: actions/cache/save@v6\n        with:\n          path: ~/.elan\n          key: lean-4.36.0-x64-poison\n")) nil)))
+           (f28 (fx+ f27 (assert-bool "ci-split-mt negative: foreign job saves seed compiler cache"
+                           (ci-split-mt-accepts-p (with-job split-mt "    steps:\n      - uses: actions/cache@v6\n        with:\n          path: .ci-seed-cache\n          key: alien-seed-linux-x64-0\n")) nil)))
+           (f29 (fx+ f28 (ci-case "ci-key negative: duplicate job key in pre-split multi-target.yml" pre-mt
+                           "  core-and-mt:\n" "  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  core-and-mt:\n" nil))))
+      f29))
 
   ;; Every way to skip, soften or redirect the trusted CI comparison must be rejected.
   (def- ci-step-controls ((root str)) -> i64 (!io !fs-ro)
-    (let* ((yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+    (let* ((ci-pair (load-ci-pair root))
+           (yml (at ci-pair 0)) (split-mt (at ci-pair 1)) (split-lv (at ci-pair 2))
            (nm "      - name: Pin proof comparison to the event base on every shard\n")
            (rat "--provenance-ratchet \"$base\" --head \"$head\"")
            (jb "  lean-verify:\n")
@@ -5320,7 +6326,7 @@
            (f13 (fx+ f12 (ci-case "ci-step negative: shard 0 dropped from the matrix" yml "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " "        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " nil)))
            (f14 (fx+ f13 (ci-case "ci-step negative: workflow default shell" yml "\njobs:\n" "\ndefaults:\n  run:\n    shell: true {0}\njobs:\n" nil)))
            (f15 (fx+ f14 (ci-case "ci-step negative: step commented out" yml nm (cat "#" nm) nil))))
-      (fx+ f15 (ci-route-controls yml))))
+      (fx+ f15 (fx+ (ci-route-controls yml) (fx+ (ci-split-lv-controls split-lv) (ci-split-mt-controls yml split-mt))))))
 
   ;; Attacks on what surrounds the comparison step: keys after `steps:`, triggers, job dependencies and earlier steps.
   (def- ci-route-controls ((yml str)) -> i64 !io
@@ -6005,5 +7011,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 722/722 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 806/806 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

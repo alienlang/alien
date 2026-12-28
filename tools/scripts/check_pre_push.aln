@@ -2739,8 +2739,8 @@
                                    (cat "mkdir -p \"$2/.github/workflows\" \"$2/tools/ci\" && "
                                         "cp \"$1/bench/verify/\"*.aln \"$2/bench/verify/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
-                                        "cp \"$1/.github/workflows/multi-target.yml\" \"$2/.github/workflows/multi-target.yml\" && "
-                                        "cp \"$1/tools/ci/multi-target.yml\" \"$2/tools/ci/multi-target.yml\"")
+                                        "for p in .github/workflows/multi-target.yml tools/ci/multi-target.yml .github/workflows/lean-verify.yml tools/ci/lean-verify.yml; do "
+                                        "if [ -e \"$1/$p\" ] || [ -L \"$1/$p\" ]; then cp -P \"$1/$p\" \"$2/$p\" || exit 1; fi; done")
                                    "_" repo-cwd td) ""))
            (_tc2 (sh/write-atomic (cat td "/lean-toolchain") "leanprover/lean4:v4.36.0\n" nil))
            (_mk2 (sh/write-atomic (cat td "/Makefile")
