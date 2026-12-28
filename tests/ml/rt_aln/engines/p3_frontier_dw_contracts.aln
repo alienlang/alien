@@ -1,0 +1,247 @@
+;;; GPU host contracts for frontier LLM and DW-GPU.
+;;; Legacy step/attention and DW ABI tests also check device numerics, actual
+;;; driver/context lifetime and model integration. The callbacks here do not
+;;; execute PTX or replace silicon tests, graph replay, distributed KV commit,
+;;; checkpoint device conversion, or end-to-end serving.
+
+(import cuda_frontier_llms :as fl)
+(import cuda_frontier_llms_core :as fc)
+(import cuda_frontier_llms_engine :as fe)
+(import cuda_frontier_llms_loaders :as loader)
+(import engine_dw_gpu :as gpu)
+(import engine_dw_gpu_plan :as dp)
+(import engine_dw_gpu_ops :as dw)
+
+;; Compares a result with a fixture, naming the first differing assertion.
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Checks the exact wire code and message of a frontier refusal.
+(def- fl-error ((code str) (msg str) (r any)) -> bool
+  (if (and (pairp r) (eq (car r) 'err))
+    (same msg (list code msg) (list (fc/rterr-code (cdr r)) (fc/rterr-msg (cdr r))))
+    (error (cat msg ": expected frontier error, got " (format-sexp r)))))
+
+;; A driver that handles only session and tensor queries plus the allowed operations.
+(def- frontier ((session fc/FlSession) (slots (vec fc/TensorSlot)) (other (fc/FlDrv !pure))) -> (fc/FlDrv !pure)
+  (lambda ((op sym) (args (list any))) -> any
+    (case op (session session) (tensor (vec-get-or slots (- (car args) 1) nil)) (t (funcall other op args)))))
+
+;; A healthy session fixture without a real driver or device.
+(def- session () -> fc/FlSession (fc/make-flsession t t nil "sm_80" nil nil nil 108 77))
+
+;; Fails on any driver operation the request should not reach.
+(def- forbidden ((op sym) (args (list any))) -> any
+  (error (cat "unexpected CUDA call: " (str op) " " (format-sexp args))))
+
+;; Fabricates disjoint aligned device views without allocating device memory.
+(def- gpu-slot ((h i64) (dt i64) (n i64) (width i64)) -> fc/TensorSlot
+  (fc/make-tensorslot h dt n (* n width) (list n) t 0 (* h 65536) nil))
+
+;; Checks verb ownership and rejection precedence without loading a module.
+(def- test-frontier-dispatch () -> bool
+  (let ((drv (frontier (session) (vec) forbidden))
+        (poisoned (frontier (fc/make-flsession t t nil "sm_80" nil nil t 108 77) (vec) forbidden))
+        (old (frontier (fc/make-flsession t t nil "sm_75" nil nil nil 108 77) (vec) forbidden)))
+    (same "unknown verb does not query the driver" nil (fl/cuda-frontier-llms-try-dispatch forbidden "LLAMA3_SPEC" nil))
+    (fl-error "ERR_SESSION_POISONED" "session is poisoned" (fl/cuda-frontier-llms-try-dispatch poisoned "L3_PLAN" nil))
+    (fl-error "ERR_PARSE" "L3_PLAN expects 3 arguments" (fl/cuda-frontier-llms-try-dispatch old "L3_PLAN" nil))
+    (fl-error "ERR_UNSUPPORTED" "L3_PLAN requires a real NVIDIA CUDA device with sm_80 or newer"
+              (fl/cuda-frontier-llms-try-dispatch old "L3_PLAN" '("1" "128" "128")))
+    (same "one K tile needs no split workspace" '(ok . "1 0 2")
+          (fl/cuda-frontier-llms-try-dispatch drv "L3_PLAN" '("1" "136" "128")))
+    (fl-error "ERR_INVALID_ARG" "L3_PLAN expects M N K"
+              (fl/cuda-frontier-llms-try-dispatch drv "L3_PLAN" '("1" "136" "129")))))
+
+;; Checks a launch packet and injects a nonfatal driver error to prove the launch was reached.
+(def- launch-op ((key str) (kernel str) (packet (list any)) (op sym) (args (list any))) -> any
+  (case op
+    (state-get (same "module state key" (list (cat "frontier-ptx/" key)) args) nil)
+    (state-put! nil)
+    (has-op? nil)
+    (cu-module-load (same "kernel module" (list key) args) '(0 . 500))
+    (cu-module-get-fn (cons 0 (if (equal args (list 500 kernel)) 501 502)))
+    (cu-launch (same kernel packet args) 701)
+    (t (forbidden op args))))
+
+;; Exercises accepted KV geometry and rejection of a truncated page before module load.
+(def- test-kv () -> bool
+  (let* ((ss (vec (gpu-slot 1 8 256 2) (gpu-slot 2 0 32 4) (gpu-slot 3 0 32 4) (gpu-slot 4 2 1 4)
+                  (gpu-slot 5 8 128 2) (gpu-slot 6 8 1024 2) (gpu-slot 7 8 1024 2)))
+         (args '("1" "2" "3" "4" "5" "6" "7" "1" "2" "1" "64" "16"))
+         (bad-ss (put (put ss 5 (gpu-slot 6 8 1023 2)) 6 (gpu-slot 7 8 1023 2)))
+         ;; One CTA, two query heads and one KV head, writing into a 16-token page.
+         (packet '(501 1 1 1 128 1 1 0 77
+                       ((ptr 65536) (ptr 131072) (ptr 196608) (ptr 262144) (ptr 327680) (ptr 393216) (ptr 458752)
+                        (u32 1) (u32 2) (u32 1) (u32 64) (u32 16) (u32 16))))
+         (drv (frontier (session) ss (lambda ((op sym) (argv (list any))) -> any
+                                      (launch-op "llama3" "l3_rope_kv_write_bf16" packet op argv)))))
+    (fl-error "ERR_INVALID_ARG" "L3_ROPE_KV_WRITE_BF16: invalid shape, dtype, or aliasing"
+              (fl/cuda-frontier-llms-try-dispatch (frontier (session) bad-ss forbidden) "L3_ROPE_KV_WRITE_BF16" args))
+    (fl-error "ERR_CUDA" "l3_rope_kv_write_bf16 launch failed: 701"
+              (fl/cuda-frontier-llms-try-dispatch drv "L3_ROPE_KV_WRITE_BF16" args))))
+
+;; Checks Llama-4 grouped-query launch geometry and rejects a partial KV page or Q/output overlap.
+(def- test-attention () -> bool
+  (let* ((ss (vec (gpu-slot 1 8 256 2) (gpu-slot 2 8 2048 2) (gpu-slot 3 8 2048 2)
+                  (gpu-slot 4 2 1 4) (gpu-slot 5 2 1 4) (gpu-slot 6 2 1 4) (gpu-slot 7 8 256 2)))
+         (partial (put (put ss 1 (gpu-slot 2 8 2047 2)) 2 (gpu-slot 3 8 2047 2)))
+         (msg "L4_ATTN: invalid dims, slot dtype/size/alignment, or output aliasing")
+         (args '("1" "2" "3" "4" "5" "6" "7" "1" "2" "1" "1" "1" "0" "0.5"))
+         ;; Two warps serve two query heads. The final word is binary32(0.5 * log2(e)).
+         (packet '(501 1 1 1 64 1 1 0 77
+                       ((ptr 65536) (ptr 131072) (ptr 196608) (ptr 262144) (ptr 327680) (ptr 393216) (ptr 458752)
+                        (u32 1) (u32 2) (u32 1) (u32 1) (u32 1) (u32 1) (u32 0) (f32bits 1060678203))))
+         (drv (frontier (session) ss (lambda ((op sym) (argv (list any))) -> any
+                                      (launch-op "llama4" "l4_attn" packet op argv)))))
+    (fl-error "ERR_INVALID_ARG" msg
+              (fl/cuda-frontier-llms-try-dispatch (frontier (session) partial forbidden) "L4_ATTN" args))
+    (fl-error "ERR_INVALID_ARG" msg
+              (fl/cuda-frontier-llms-try-dispatch (frontier (session) ss forbidden) "L4_ATTN"
+                '("1" "2" "3" "4" "5" "6" "1" "1" "2" "1" "1" "1" "0" "0.5")))
+    (fl-error "ERR_CUDA" "l4_attn launch failed: 701" (fl/cuda-frontier-llms-try-dispatch drv "L4_ATTN" args))))
+
+;; Observes the actual uploaded table bytes and returns a retryable join timeout.
+(def- table-driver ((op sym) (args (list any))) -> any
+  (case op
+    (has-op? (same "table needs host-to-device copies" '(cu-memcpy-htod-async) args))
+    (cu-memcpy-htod-async
+     (let ((p (nth 0 args)) (bs (nth 1 args)))
+       (same "table upload size and stream" '(8 77) (list (len bs) (nth 2 args)))
+       ;; With one frequency the angles are exactly 0 and 1 radians, regardless of theta.
+       (same "RoPE table [p=0, p=1] IEEE f32 words"
+             (case p (65536 '(1065353216 1057640768)) (131072 '(0 1062693540)) (t (error "bad table pointer")))
+             (list (bytes-u32-at bs 0) (bytes-u32-at bs 4)))
+       0))
+    (cu-sync 2147421463)
+    (t (forbidden op args))))
+
+;; Checks byte geometry of a two-row BF16 checkpoint window cut out of a wider matrix.
+(def- window-driver ((op sym) (args (list any))) -> any
+  (case op
+    (st-open? (same "open checkpoint by handle" '("5") args))
+    (state-get nil)
+    (state-put! nil)
+    (cu-module-load (cons 0 (if (equal args '("safetensors")) 500 600)))
+    (cu-module-get-fn '(0 . 501))
+    (st-find
+     (same "percent escapes are decoded before lookup" '("5" "layer.weight") args)
+     (fc/make-sttensor "layer.weight" "BF16" '(4 8) 3 256))
+    (st-upload-strided
+     ;; File row 1 starts at 272, with column 2 four bytes in. Destination starts at element 2.
+     (same "strided window copy packet" '("5" 3 272 2 16 4 6 65540) args)
+     (fc/err "ERR_IO" "fixture checkpoint read failed"))
+    (t (forbidden op args))))
+
+;; Checks table construction, alias rejection and loader validation / error propagation.
+(def- test-tables-and-loader () -> bool
+  (let* ((ss (vec (gpu-slot 1 0 2 4) (gpu-slot 2 0 2 4)))
+         (drv (frontier (session) ss table-driver))
+         (capture (frontier (fc/make-flsession t t nil "sm_80" t nil nil 108 77) ss forbidden)))
+    (fl-error "ERR_DIST_TIMEOUT" "L3_ROPE_TABLE upload failed"
+              (fl/cuda-frontier-llms-try-dispatch drv "L3_ROPE_TABLE" '("1" "2" "2" "1" "10000")))
+    (fl-error "ERR_INVALID_ARG" "L3_ROPE_TABLE expects cos sin f32[P*half] P half theta>1"
+              (fl/cuda-frontier-llms-try-dispatch (frontier (session) ss forbidden) "L3_ROPE_TABLE"
+                '("1" "1" "2" "1" "10000")))
+    (same "last @ starts an exact checkpoint window" '("layer@q" 1 2 3 4) (loader/window-token "layer@q@1:2:3:4"))
+    (same "malformed window remains part of the tensor name" '("layer@q@1:2:3:x") (loader/window-token "layer@q@1:2:3:x"))
+    (fl-error "ERR_CAPTURE" "DS_LOAD_WINDOW is not allowed during CUDA Graph capture"
+              (fl/cuda-frontier-llms-try-dispatch capture "DS_LOAD_WINDOW" '("5" "layer@1:2:3:4" "1" "0")))
+    (fl-error "ERR_STALE_HANDLE" "DS_LOAD_WINDOW: invalid safetensors handle"
+              (fl/cuda-frontier-llms-try-dispatch
+                (frontier (session) ss (lambda ((op sym) (args (list any))) -> any
+                                         (if (eq op 'st-open?)
+                                           (progn (same "checkpoint handle" '("5") args) nil)
+                                           (forbidden op args))))
+                "DS_LOAD_WINDOW" '("5" "layer@1:2:3:4" "1" "0")))
+    (let ((window (frontier (session) (vec (gpu-slot 1 8 8 2)) window-driver)))
+      (fl-error "ERR_INVALID_ARG" "DS_LOAD_WINDOW: 2-D float tensor window must fit the float slot"
+                (fl/cuda-frontier-llms-try-dispatch window "DS_LOAD_WINDOW" '("5" "layer%2Eweight@1:2:2:3" "1" "3")))
+      (fl-error "ERR_IO" "fixture checkpoint read failed"
+                (fl/cuda-frontier-llms-try-dispatch window "DS_LOAD_WINDOW" '("5" "layer%2Eweight@1:2:2:3" "1" "2"))))))
+
+;; Checks speculative decode capacity, exact token bounds and the one-sequence quantized KV pool.
+(def- test-decode () -> bool
+  (let* ((r (fe/turbo-parse-opts "spec=4,kv=int8" 4 32))
+         (o (if (eq (car r) 'ok) (cdr r) (error "valid speculative decode options refused")))
+         (p (or (fe/turbo-cache-plan o 4 2 8 4 64) (error "valid KV pool refused"))))
+    ;; Two pages of 16 tokens, two local heads and 64 lanes. Both K/V have a two-byte scale per row/head.
+    (same "speculative KV uses one sequence, not four" '(4096 64 8448)
+          (list (fe/cacheplan-elems p) (fe/cacheplan-scales p) (fe/cacheplan-bytes p)))
+    (same "local KV heads must divide across ranks" nil (fe/turbo-cache-plan o 4 2 7 4 64))
+    (fl-error "ERR_INVALID_ARG" "Llama-3 spec=R requires capacity >= R" (fe/turbo-parse-opts "spec=4" 4 3))
+    (same "last valid verify position and vocabulary id" t (fe/turbo-record-ok '(28.0 0.0 7.0 2.0 6.0) 4 32 8))
+    (same "verify would overrun cache" nil (fe/turbo-record-ok '(29.0 0.0 7.0 2.0 6.0) 4 32 8))
+    (same "verify token outside the vocabulary" nil (fe/turbo-record-ok '(28.0 0.0 8.0 2.0 6.0) 4 32 8))))
+
+;; Driver transcript for selected commands; kernels themselves are not run.
+(struct Trace (steps (list any)))
+
+(impl (dw/DwDriver Trace)
+  (def dw-exec ((x Trace) (cmd dw/DwCmd)) -> (pair dw/DwRep Trace)
+    (let ((step (match cmd
+                  ((dw/CuCtxPush ctx) (list 'push ctx))
+                  ((dw/CuCtxPop) '(pop))
+                  ((dw/CuStreamWait st ev) (list 'wait st ev))
+                  ((dw/CuEventRec ev st) (list 'record ev st))
+                  ((dw/CuStreamSync st) (list 'sync st))
+                  ((dw/CuLaunch f gx gy bx smem st args) (list 'launch f gx gy bx smem st args))
+                  (_ (error "unexpected DW driver command")))))
+      (cons (dw/make-dwrep 0 nil) (make-trace (cons step (trace-steps x)))))))
+
+;; Published column metadata with a distinct fence for each column.
+(def- column ((dt i64) (n i64) (ev i64)) -> dw/DwCol
+  (dw/make-dwcol 2 dt n 0 0 0 0 1 0 0 0 0 0 0 0 (dw/make-dwfence ev (fx+ ev 1) (fx+ ev 2))))
+
+;; Checks alignment, budget and Q6 dispatch from a small fixed relational capacity.
+(def- test-dw () -> bool
+  (let* ((cfg (dp/dw-cfg-rel 0 5 65 8 2 4 1 '(3 0)))
+         (r (gpu/dw-compute-plan cfg)) (p (or (cdr r) (error "valid DW plan refused"))) (base 4294967296)
+         (cols (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (column 1 65 10))
+                                                  (column 6 65 20)) (column 6 65 30)) (column 6 65 40)) (column 6 0 50)))
+         (regions (vec base (+ base 5120) (+ base 6656) (+ base 6656) (+ base 8704)))
+         (e (dw/make-dweng cfg p 0 8 0 3 0 nil nil 7 (vec) 0 0 0 0 base nil regions (vec) 8 9 10 0 0 cols
+                           (vec) (dw/dw-vec-empty) (vec) (put (put (vec-make 38 0) 28 128) 29 129) 0))
+         (c (dw/dw-cx (make-trace nil) e (dp/dw-gate-new))))
+    ;; 65 * 8 data bytes plus 64 guard bytes round to 768; the guarded bitmap rounds to 256.
+    ;; Five slots and six aligned hash arrays precede the 2 KiB control region.
+    (same "DW slab layout" '(0 768 256 5120 1536 6656 0 6656 8704 109076992)
+          (list (car r) (dp/dwplan-slot-data p) (dp/dwplan-slot-valid p) (dp/dwplan-off-r1 p) (dp/dwplan-sz-r1 p)
+                (dp/dwplan-off-r2 p) (dp/dwplan-sz-r2 p) (dp/dwplan-off-r3 p) (dp/dwplan-off-r4 p) (dp/dwplan-total p)))
+    (same "DW final slot address" '(4294971392 4294972160) (list (dw/data-at e 4) (dw/valid-at e 4)))
+    (let* ((q (dp/make-dwquery 1 '(0 1 2 3) '(4) 65 1))
+           (missing (gpu/dw-gpu-query (gpu/dw-gpu-rt (make-trace nil)) 256 q nil)))
+      (same "DW empty runtime rejects dispatch without touching the driver" (list (dp/DW_ERR_INVALID_ARG) nil nil)
+            (list (gpu/dwrt-rc missing) (gpu/dwrt-out missing) (trace-steps (gpu/dwrt-world missing)))))
+    (same "DW exact VRAM budget succeeds" 0 (car (dp/dw-compute-plan (dp/dwcfg-with-budget cfg 109076992))))
+    (same "DW VRAM budget one byte short" (cons (dp/DW_ERR_VRAM_BUDGET) nil)
+          (dp/dw-compute-plan (dp/dwcfg-with-budget cfg 109076991)))
+    (same "DW rejects non-power-of-two partitions" (cons (dp/DW_ERR_PLAN_INVALID) nil)
+          (dp/dw-compute-plan (dp/dwcfg-with-parts cfg 3)))
+    (dw-reject c (dp/make-dwquery 2 '(0 1 2 3) '(4) 65 1) (dp/DW_ERR_UNSUPPORTED))
+    (dw-reject c (dp/make-dwquery 1 '(0 1 2 3) '(4) 66 1) (dp/DW_ERR_INVALID_ARG))
+    (dw-reject c (dp/make-dwquery 1 '(0 1 2 3) '(5) 65 1) (dp/DW_ERR_INVALID_ARG))
+    (dw-reject c (dp/make-dwquery 1 '(0 1 2 3) '(4) 65 0) (dp/DW_ERR_OUT_CAPACITY))
+    (let* ((x (dw/op-query (dp/make-dwquery 1 '(0 1 2 3) '(4) 65 1) nil c)) (out (dw/col (dw/dwcx-eng x) 4)))
+      (same "DW publishes exactly one f64 Q6 row" '(0 1 6 1 2)
+            (list (dw/dwcx-rc x) (dw/dwcx-out x) (dw/dwcol-dtype out) (dw/dwcol-n out) (dw/dwcol-gen out)))
+      (same "DW Q6 dispatch, fences and slab pointers"
+            (list '(push 7) '(wait 8 10) '(wait 8 20) '(wait 8 30) '(wait 8 40)
+                  '(wait 8 50) '(wait 8 51) '(wait 8 52)
+                  (list 'launch 128 6 1 256 0 8
+                        (list (dp/A64 4294967296) (dp/A64 0) (dp/A64 4294968320) (dp/A64 0)
+                              (dp/A64 4294969344) (dp/A64 0) (dp/A64 4294970368) (dp/A64 0)
+                              (dp/A64 65) (dp/A64 4294976000) (dp/A32 0)))
+                  (list 'launch 129 1 1 256 0 8 (list (dp/A64 4294976000) (dp/A32 6) (dp/A64 4294971392) (dp/A32 0)))
+                  '(record 11 8) '(record 21 8) '(record 31 8) '(record 41 8) '(record 50 8) '(sync 8) '(pop))
+            (reverse (trace-steps (dw/dwcx-world x)))))))
+
+;; Invalid queries must neither touch the driver nor publish a result.
+(def- dw-reject ((c (dw/DwCx Trace)) (q dp/DwQuery) (rc i64)) -> bool
+  (let ((x (dw/op-query q nil c)))
+    (same "DW rejected query without side effects" (list rc nil nil)
+          (list (dw/dwcx-rc x) (dw/dwcx-out x) (trace-steps (dw/dwcx-world x))))))
+
+;; All six GPU host contract groups must succeed without opening a device.
+(def main () -> bool
+  (and (test-frontier-dispatch) (test-kv) (test-attention) (test-tables-and-loader) (test-decode) (test-dw)))

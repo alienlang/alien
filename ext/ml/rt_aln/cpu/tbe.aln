@@ -21,8 +21,9 @@
   (import common_util :as cu)
   (import str :as s)
   (import ml.philox :as ph)
+  ;; Typed host handlers are called only after the caller checks session poison.
   (export register-tbe-verbs! f32->bf16-bits f32->bf16-sr f32->f16-sr verb-tag tag-name dispatch-tag
-          tbe-fwd tbe-quant-pack tbe-quant-fwd tbe-bwd-adagrad)
+          tbe-validate-csr tbe-fwd tbe-quant-pack tbe-quant-fwd tbe-bwd-adagrad)
 
   ;; Typed view of an i32 or i64 index tensor.
   (struct IndexView
@@ -844,7 +845,7 @@
   ;; ---- Verb handlers ----
 
   ;; Checks a batch without running it, so a trainer can reject bad input before queueing work.
-  (def- tbe-validate-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def tbe-validate-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let-ok ((_ (expect-arity "TBE_VALIDATE_CSR" args 6))
              (_ (expect-cpu st "TBE_VALIDATE_CSR"))
              (c (arg-csr st args 0)))
