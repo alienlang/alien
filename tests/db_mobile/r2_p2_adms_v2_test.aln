@@ -241,6 +241,31 @@
          (xown-vr (vv/vv-ensure-range vv-good (vv/vv-cache-new 99) 0 16))
          (xown-rej (and (null (vv/vblkresult-corrupt-id xown-vr))
                         (payload-error-p (vv/vblkresult-val xown-vr))))
+         ;; Cross-owner rejection with POPULATED foreign cache: same backing object, same seg-key, same gen under owner 99.
+         (open-xpop (must-ok "open-xpop" (vv/vv-open-lazy raw-good "seg-1-0.adms" mcrc (vv/vv-cache-new 99))))
+         (vv-xpop (car (cdr open-xpop)))
+         (vc-xpop (cdr (cdr open-xpop)))
+         (xpop-ready (and (fx= (vv/vv-cache-entry-count vc-xpop) 1)
+                          (vv/vv-cache-has-seg-key-p vc-xpop "seg-1-0.adms")
+                          (res/ok-p (vv/vblkresult-val (vv/vv-ensure-range vv-xpop vc-xpop 0 16)))))
+         ;; Foreign cache holding same raw, seg-key and gen under a different owner must still fail closed cleanly.
+         (xpop-vr (vv/vv-ensure-range vv-good vc-xpop 0 16))
+         (xpop-rej (and xpop-ready
+                        (null (vv/vblkresult-corrupt-id xpop-vr))
+                        (not (vv/vblkresult-dirty xpop-vr))
+                        (payload-error-p (vv/vblkresult-val xpop-vr))
+                        (eq (vv/vblkresult-vcache xpop-vr) vc-xpop)))
+         ;; Forked cache with the same owner, raw and gen-tag: only the seg-key in the id tells the two views apart.
+         (open-key (must-ok "open-key" (vv/vv-open-lazy raw-good "seg-2-0.adms" mcrc vc0)))
+         (vv-key (car (cdr open-key)))
+         (key-ready (and (not (equal (vv/vv-id vv-key) (vv/vv-id vv-good)))
+                         (res/ok-p (vv/vblkresult-val (vv/vv-ensure-range vv-key (cdr (cdr open-key)) 70000 16)))))
+         (key-vr (vv/vv-ensure-range vv-key vc-good1 70000 16))
+         (key-rej (and key-ready
+                       (null (vv/vblkresult-corrupt-id key-vr))
+                       (not (vv/vblkresult-dirty key-vr))
+                       (payload-error-p (vv/vblkresult-val key-vr))
+                       (not (vv/vv-cache-block-verified-p vv-key vc-good1 1))))
          ;; Sequential vv-open-lazy calls on linear cache mint distinct gen-tags and never alias!
          (open-seq (must-ok "open-seq" (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc-good1)))
          (vv-bad2 (car (cdr open-seq)))
@@ -272,7 +297,7 @@
          (evict-ok (and (fx= (vv/vv-cache-entry-count vc-ev) 0)
                         (not (vv/vv-cache-has-seg-key-p vc-ev "seg-1-0.adms"))
                         (fx= (vv/vv-cache-entry-count vc-cl) 0))))
-    (and good-v1-ok fork-rej xown-rej seq-no-alias part-ok spans-ok evict-ok)))
+    (and good-v1-ok fork-rej xown-rej xpop-rej key-rej seq-no-alias part-ok spans-ok evict-ok)))
 
 ;; Build a valid >64 KiB ADSC schema (many tables with long names/columns) and verify block-1 open verification.
 (def- mk-big-schema-tables ((i i64) (n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)

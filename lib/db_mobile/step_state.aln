@@ -133,19 +133,13 @@
                  (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
                  (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
-  ;; Update verified-blocks while preserving all other fields.
+  ;; Update verified-blocks while preserving all other fields (r2 itself when vc is the cache it already holds).
   (def r2-with-vcache ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
-    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
-                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 vc (r2extstate-corrupt-segs r2)
-                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
-
-  ;; Latch a corrupt VerifiedSegId into corrupt-segs (entering degraded read-only quarantine).
-  (def- r2-mark-corrupt ((r2 R2ExtState) (cid vv/VerifiedSegId)) -> R2ExtState
-    (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
-                 (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
-                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
+    (if (eq vc (r2extstate-verified-blocks r2)) r2
+      (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
+                   (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
+                   vc (r2extstate-corrupt-segs r2)
+                   (r2extstate-log-stream r2) (r2extstate-sync-frs r2))))
 
   ;; Enter active checkpoint state preserving owner-id, open-verify, seg-format, verified-blocks, and corrupt-segs.
   (def r2-start-ckpt ((r2 R2ExtState) (outs (map str str)) (vc vv/VerifiedCache)) -> R2ExtState
@@ -208,7 +202,7 @@
       (make-corestate profile 0 (PHASE-UNINIT) nil lv0 init-rep init-rep init-mgr 0 0 -1 nil nil nil nil 0 0 0 0
                       nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil (r2-ext-empty))))
 
-  ;; Consolidated non-acyclic CoreState updater for non-open fields (1 38-field ctor shared across 8 helpers).
+  ;; Consolidated non-acyclic CoreState updater for non-open fields (1 38-field ctor shared across 3 helpers).
   (def- (cs-upd-state r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry) (rep r) (srep r) (mgr m)
                             (structs (list sg/StructEntry)) (act (? sg/SegEntry)) (pend (? sg/SegEntry))
                             (specs (map i64 pr/Mv)) (last-lsn i64) (ops (list cd/WriteOp))
@@ -226,26 +220,20 @@
                       structs act pend (corestate-staged-tids st) specs (corestate-decode-budget st)
                       last-lsn ops drops r2)))
 
-  ;; Return a copy of st with updated Engine.
+  ;; Return a copy of st with updated Engine. This and the next two helpers replace one to three fields through the
+  ;; generated updaters; the never-taken self call keeps each one out of line, as in cs-upd-state.
   (def (core-state-with-eng r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
-    (cs-upd-state st eng (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
-                  (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
-                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (if (fx< (len (corestate-sub-specs st)) 0) (core-state-with-eng st eng) (corestate-with-eng st eng)))
 
   ;; Return a copy of st with updated LiveRegistry and sub-specs map.
   (def (core-state-with-live r m) ((st (CoreState r m)) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> (CoreState r m)
-    (cs-upd-state st (corestate-eng st) reg (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
-                  (corestate-pending-reg-seg st) specs (corestate-last-staged-lsn st)
-                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (if (fx< (len specs) 0) (core-state-with-live st reg specs)
+      (corestate-with-sub-specs (corestate-with-live st reg) specs)))
 
   ;; Return a copy of st with updated sync-rep, staged-sync-rep, and sync-mgr.
   (def (core-state-with-sync r m) ((st (CoreState r m)) (rep r) (srep r) (mgr m)) -> (CoreState r m)
-    (cs-upd-state st (corestate-eng st) (corestate-live st) rep srep mgr (corestate-active-structs st)
-                  (corestate-active-reg-seg st) (corestate-pending-reg-seg st) (corestate-sub-specs st)
-                  (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                  (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (if (fx< (len (corestate-sub-specs st)) 0) (core-state-with-sync st rep srep mgr)
+      (corestate-with-sync-mgr (corestate-with-staged-sync-rep (corestate-with-sync-rep st rep) srep) mgr)))
 
   ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg.
   (def (core-state-with-reg-segs r m) ((st (CoreState r m)) (eng (? en/Engine)) (act (? sg/SegEntry))
@@ -255,19 +243,18 @@
                   (corestate-last-staged-lsn st) (corestate-last-published-ops st)
                   (corestate-last-dropped-pks st) (corestate-r2 st)))
 
-  ;; Return a copy of st with updated R2ExtState.
+  ;; Copy of st with updated R2ExtState, kept out of line so that only the eq test below is inlined into callers.
+  (def- (cs-put-r2 r m) ((st (CoreState r m)) (r2 R2ExtState)) -> (CoreState r m)
+    (if (fx< (len (r2extstate-chunk-name r2)) 0) (cs-put-r2 st r2) (corestate-with-r2 st r2)))
+
+  ;; Return a copy of st with updated R2ExtState (st itself when it already holds r2, as after a write that read no cold
+  ;; block).
   (def (core-state-with-r2 r m) ((st (CoreState r m)) (r2 R2ExtState)) -> (CoreState r m)
-    (cs-upd-state st (corestate-eng st) (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                  (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
-                  (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
-                  (corestate-last-published-ops st) (corestate-last-dropped-pks st) r2))
+    (if (eq r2 (corestate-r2 st)) st (cs-put-r2 st r2)))
 
   ;; Return a copy of st with updated active-structs list.
   (def- (core-state-with-structs r m) ((st (CoreState r m)) (structs (list sg/StructEntry))) -> (CoreState r m)
-    (cs-upd-state st (corestate-eng st) (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                  (corestate-sync-mgr st) structs (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
-                  (corestate-sub-specs st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                  (corestate-last-dropped-pks st) (corestate-r2 st)))
+    (corestate-with-active-structs st structs))
 
   ;; Update READY-phase engine, live registry, sync state, flush/group LSNs, staged map, and ephemeral step metadata.
   (def (core-state-with-ready-step r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry)
@@ -317,27 +304,34 @@
                   (corestate-active-structs st) (corestate-active-reg-seg st) subs
                   (r2-finish-open-clear (corestate-r2 st) (en/engine-vcache eng))))
 
+  ;; CoreState builder of the transitions that keep the handle, selected manifest, sync state, limits and structures.
+  (def- (cs-rephase r m) ((st (CoreState r m)) (ph i64) (eng (? en/Engine)) (ro bool) (deg bool) (mseq i64) (mcid i64)
+                          (hmo bool) (obs (list str)) (rem (list (pair i64 str))) (smap (map str ext-bytes))
+                          (lmap (map str str)) (lbytes i64) (verif bool) (cut-tbls (map i64 en/TableSnap))
+                          (subs (map i64 pr/Mv)) (r2 R2ExtState)) -> (CoreState r m)
+    (if (fx< (len (r2extstate-chunk-name r2)) 0)
+      (cs-rephase st ph eng ro deg mseq mcid hmo obs rem smap lmap lbytes verif cut-tbls subs r2)
+      (make-corestate (corestate-profile st) (corestate-handle-id st) ph eng (corestate-live st) (corestate-sync-rep st)
+                      (corestate-staged-sync-rep st) (corestate-sync-mgr st) 0 0 (corestate-sel-slot st)
+                      (corestate-sel-manifest st) (corestate-require-writable st) ro deg (corestate-open-free-bytes st)
+                      (corestate-gc-headroom st) mseq mcid hmo obs rem smap lmap lbytes verif cut-tbls 0
+                      (corestate-active-structs st) (corestate-active-reg-seg st) nil (map) subs
+                      (corestate-decode-budget st) 0 nil nil r2)))
+
   ;; Consolidated OP-INSPECT CoreState transition.
   (def (core-state-with-inspect r m) ((st (CoreState r m)) (ph i64) (mseq i64) (mcid i64) (hmo bool)
                                       (obs (list str)) (rem (list (pair i64 str)))) -> (CoreState r m)
-    (cs-make-open st (fx+ (corestate-handle-id st) 0) (fx+ ph 0) nil (corestate-sync-rep st)
-                  (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
-                  (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
-                  (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
-                  (fx+ mseq 0) (fx+ mcid 0) hmo obs rem (map) (map) 0 nil (map) 0
-                  (corestate-active-structs st) (corestate-active-reg-seg st) (map) (corestate-r2 st)))
+    (cs-rephase st (fx+ ph 0) nil (corestate-read-only-req st) (corestate-dur-degraded st) (fx+ mseq 0) (fx+ mcid 0)
+                hmo obs rem (map) (map) 0 nil (map) (map) (corestate-r2 st)))
 
   ;; Consolidated OP-LOAD / OP-LOAD-CHUNK / load-ext / finalize-load CoreState transition.
   (def (core-state-with-load r m) ((st (CoreState r m)) (eng (? en/Engine)) (smap (map str ext-bytes))
                                    (lmap (map str str)) (lbytes i64) (verif bool)
                                    (cut-tbls (map i64 en/TableSnap)) (r2 R2ExtState)) -> (CoreState r m)
-    (cs-make-open st (fx+ (corestate-handle-id st) 0) (PHASE-OPEN-LOADING) eng (corestate-sync-rep st)
-                  (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
-                  (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
-                  (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
-                  (fx+ (corestate-max-seen-log-seq st) 0) (fx+ (corestate-max-seen-ckpt-id st) 0)
-                  (corestate-has-more-obsolete st) (corestate-obsolete-files st) nil smap lmap (fx+ lbytes 0)
-                  verif cut-tbls 0 (corestate-active-structs st) (corestate-active-reg-seg st) (map) r2))
+    (cs-rephase st (PHASE-OPEN-LOADING) eng (corestate-read-only-req st) (corestate-dur-degraded st)
+                (fx+ (corestate-max-seen-log-seq st) 0) (fx+ (corestate-max-seen-ckpt-id st) 0)
+                (corestate-has-more-obsolete st) (corestate-obsolete-files st) nil smap lmap (fx+ lbytes 0)
+                verif cut-tbls (map) r2))
 
   ;; Update held pending-flush-lsn on a READY CoreState via core-state-with-ready-step (resets ephemeral open/step fields).
   (def (core-state-with-pending-flush r m) ((st (CoreState r m)) (npfl i64)) -> (CoreState r m)
@@ -366,17 +360,15 @@
   (def (core-state-quarantined-p r m) ((st (CoreState r m))) -> bool
     (fx> (len (r2extstate-corrupt-segs (corestate-r2 st))) 0))
 
-  ;; True iff opaque VerifiedSegId id is in the quarantined corrupt-segs set.
-  (def- (core-state-seg-corrupt-p r m) ((st (CoreState r m)) (id (? vv/VerifiedSegId))) -> bool
-    (and (not (null id)) (has (r2extstate-corrupt-segs (corestate-r2 st)) id)))
-
-  ;; True iff table tid in published snapshot uses a quarantined RowSegView.
+  ;; True iff table tid in published snapshot uses a quarantined RowSegView (no table lookup while nothing is corrupt).
   (def (core-state-table-quarantined-p r m) ((st (CoreState r m)) (tid i64)) -> bool
-    (let ((eng (corestate-eng st)))
-      (if (null eng) nil
+    (let ((bad (r2extstate-corrupt-segs (corestate-r2 st))) (eng (corestate-eng st)))
+      (if (or (fx= (len bad) 0) (null eng)) nil
         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
-          (and (not (null ts)) (let ((sv (en/tablesnap-seg-view ts)))
-                                 (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
+          (if (null ts) nil
+            (let ((sv (en/tablesnap-seg-view ts)))
+              (if (null sv) nil
+                (let ((id (rsv/rowsegview-id sv))) (and (not (null id)) (has bad id))))))))))
 
   ;; Non-acyclic slow path for core-state-commit-vcache (keeps fast path inline at 0 call cost on warm hits).
   (def- (cvc-slow r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
@@ -384,8 +376,9 @@
     (if (fx< (len (r2extstate-chunk-name (corestate-r2 st))) 0)
       (cvc-slow st vc dirty cid)
       (let* ((r20 (corestate-r2 st))
-             (r21 (if dirty (r2-with-vcache r20 vc) r20))
-             (r22 (if (null cid) r21 (r2-mark-corrupt r21 cid)))
+             (r2v (if dirty (r2extstate-with-verified-blocks r20 vc) r20))
+             ;; A corrupt VerifiedSegId latches the handle into degraded read-only quarantine.
+             (r21 (if (null cid) r2v (r2extstate-with-corrupt-segs r2v (put (r2extstate-corrupt-segs r20) cid t))))
              (eng0 (corestate-eng st))
              (eng1 (if (and dirty (not (null eng0)) (not (en/engine-read-only eng0)))
                      (en/eng-with-vcache eng0 vc)
@@ -393,7 +386,7 @@
         (cs-upd-state st eng1 (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
                       (corestate-sync-mgr st) (corestate-active-structs st) (corestate-active-reg-seg st)
                       (corestate-pending-reg-seg st) (corestate-sub-specs st) (corestate-last-staged-lsn st)
-                      (corestate-last-published-ops st) (corestate-last-dropped-pks st) r22))))
+                      (corestate-last-published-ops st) (corestate-last-dropped-pks st) r21))))
 
   ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState (& writable Engine).
   (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
@@ -404,49 +397,46 @@
   (def (core-commit-vr r m a) ((st (CoreState r m)) (vr (vv/VblkResult a))) -> (CoreState r m)
     (core-state-commit-vcache st (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr)))
 
-  ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
-  (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))
-      -> (map vv/VerifiedSegId bool)
-    (if (null tids)
-      acc
-      (let* ((sv (en/tablesnap-seg-view (get tbls (car tids))))
-             (id (if (null sv) nil (rsv/rowsegview-id sv))))
-        (collect-tbls-seg-ids (cdr tids) tbls (if (null id) acc (put acc id t))))))
+  ;; Add the VerifiedSegId of a table snapshot's lazy RowSegView, if it has one, to acc (map-fold step over tables).
+  (def- add-tbl-seg-id ((acc (map vv/VerifiedSegId bool)) (tid i64) (ts en/TableSnap)) -> (map vv/VerifiedSegId bool)
+    (let ((sv (en/tablesnap-seg-view ts)))
+      (if (null sv) acc
+        (let ((id (rsv/rowsegview-id sv))) (if (null id) acc (put acc id t))))))
 
-  ;; Collect all lazy RowSegView VerifiedSegIds present in a DbSnap.
-  (def- collect-snap-seg-ids ((snap en/DbSnap) (acc (map vv/VerifiedSegId bool))) -> (map vv/VerifiedSegId bool)
-    (let ((tbls (en/dbsnap-tables snap))) (collect-tbls-seg-ids (map-keys tbls) tbls acc)))
+  ;; Collect all lazy RowSegView VerifiedSegIds present in a table map. The result is a set, so fold order is free.
+  (def- collect-tbls-seg-ids ((tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (map-fold add-tbl-seg-id acc tbls))
 
   ;; Collect all lazy RowSegView VerifiedSegIds across staged entries (100% tail-recursive).
   (def- collect-staged-seg-ids ((xs (list en/StagedEntry)) (acc (map vv/VerifiedSegId bool)))
       -> (map vv/VerifiedSegId bool)
-    (if (null xs) acc (collect-staged-seg-ids (cdr xs) (collect-snap-seg-ids (en/stagedentry-snap (car xs)) acc))))
+    (if (null xs) acc
+      (collect-staged-seg-ids (cdr xs) (collect-tbls-seg-ids (en/dbsnap-tables (en/stagedentry-snap (car xs))) acc))))
 
   ;; Collect all lazy RowSegView VerifiedSegIds across pub-unflushed entries (100% tail-recursive).
   (def- collect-unfl-seg-ids ((xs (list en/PubUnflushed)) (acc (map vv/VerifiedSegId bool)))
       -> (map vv/VerifiedSegId bool)
-    (if (null xs) acc (collect-unfl-seg-ids (cdr xs) (collect-snap-seg-ids (en/pubunflushed-snap (car xs)) acc))))
+    (if (null xs) acc
+      (collect-unfl-seg-ids (cdr xs) (collect-tbls-seg-ids (en/dbsnap-tables (en/pubunflushed-snap (car xs))) acc))))
 
-  ;; Collect exact set of VerifiedSegIds referenced by ANY live snapshot of eng or cut-tbls.
+  ;; Collect exact set of VerifiedSegIds referenced by ANY live snapshot of eng or cut-tbls. When nothing is staged or
+  ;; unflushed, the published, durable and staged-head snapshots are one value (`eq`), which is then walked once.
   (def core-state-live-seg-ids ((eng en/Engine) (cut-tbls (map i64 en/TableSnap))) -> (map vv/VerifiedSegId bool)
-    (let* ((a0 (collect-snap-seg-ids (en/engine-pub-snap eng) (map)))
-           (a1 (collect-snap-seg-ids (en/engine-dur-snap eng) a0))
-           (a2 (collect-snap-seg-ids (en/engine-staged-head-snap eng) a1))
-           (a3 (collect-staged-seg-ids (en/engine-staged eng) a2))
-           (a4 (collect-unfl-seg-ids (en/engine-pub-unflushed eng) a3)))
-      (collect-tbls-seg-ids (map-keys cut-tbls) cut-tbls a4)))
+    (let* ((pub (en/engine-pub-snap eng)) (dur (en/engine-dur-snap eng)) (head (en/engine-staged-head-snap eng))
+           (a0 (collect-tbls-seg-ids (en/dbsnap-tables pub) (map)))
+           (a1 (if (eq dur pub) a0 (collect-tbls-seg-ids (en/dbsnap-tables dur) a0)))
+           (a2 (if (eq head pub) a1 (collect-tbls-seg-ids (en/dbsnap-tables head) a1))))
+      (collect-tbls-seg-ids cut-tbls
+        (collect-unfl-seg-ids (en/engine-pub-unflushed eng) (collect-staged-seg-ids (en/engine-staged eng) a2)))))
 
   ;; Return a copy of st transitioned into PHASE-POISONED (clears verified-blocks to drop all entry-raw roots).
   (def (core-state-poison r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
     (let* ((r2-clr (r2-clear-all-cache (corestate-r2 st)))
            (eng1 (if (null eng) nil (en/eng-with-vcache eng (r2extstate-verified-blocks r2-clr)))))
-      (cs-make-open st (fx+ (corestate-handle-id st) 0) (PHASE-POISONED) eng1 (corestate-sync-rep st)
-                    (corestate-staged-sync-rep st) (fx+ (corestate-sel-slot st) 0) (corestate-sel-manifest st)
-                    (corestate-require-writable st) t t (fx+ (corestate-open-free-bytes st) 0)
-                    (fx+ (corestate-gc-headroom st) 0) (fx+ (corestate-max-seen-log-seq st) 0)
-                    (fx+ (corestate-max-seen-ckpt-id st) 0) nil (corestate-obsolete-files st) nil (map) (map) 0 nil
-                    (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-sub-specs st)
-                    r2-clr)))
+      (cs-rephase st (PHASE-POISONED) eng1 t t (fx+ (corestate-max-seen-log-seq st) 0)
+                  (fx+ (corestate-max-seen-ckpt-id st) 0) nil (corestate-obsolete-files st) nil (map) (map) 0 nil
+                  (map) (corestate-sub-specs st) r2-clr)))
 
   ;; True iff handle is READY, writable, has no staged transactions, no active checkpoint, and durable == published.
   (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
@@ -471,32 +461,47 @@
          (and (not (null act)) (fx>= act 3) (fx<= act 5))))
       (t nil)))
 
-  ;; True iff xs contains a StructEntry with matching id and DIFFERENT kind (prevents cross-kind ID collision!).
-  (def- struct-id-other-kind-p ((xs (list sg/StructEntry)) (id i64) (kind i64)) -> bool
-    (and (not (null xs))
-         (or (and (fx= (sg/structentry-id (car xs)) id) (not (fx= (sg/structentry-kind (car xs)) kind)))
-             (struct-id-other-kind-p (cdr xs) id kind))))
+  ;; How xs uses struct id: 0 not at all, 1 only with this kind, 2 with another kind (an ID collision).
+  (def- struct-id-use ((xs (list sg/StructEntry)) (kind i64) (id i64) (seen i64)) -> i64
+    (cond
+      ((null xs) seen)
+      ((not (fx= (sg/structentry-id (car xs)) id)) (struct-id-use (cdr xs) kind id seen))
+      ((fx= (sg/structentry-kind (car xs)) kind) (struct-id-use (cdr xs) kind id 1))
+      (t 2)))
 
   ;; Remove StructEntry matching BOTH kind and id from xs (100% tail-recursive).
   (def- remove-struct-kind-id ((xs (list sg/StructEntry)) (kind i64) (id i64) (acc (list sg/StructEntry)))
       -> (list sg/StructEntry)
     (cond
       ((null xs) (reverse acc))
-      ((and (fx= (sg/structentry-kind (car xs)) kind) (fx= (sg/structentry-id (car xs)) id))
+      ((and (fx= (sg/structentry-id (car xs)) id) (fx= (sg/structentry-kind (car xs)) kind))
        (remove-struct-kind-id (cdr xs) kind id acc))
       (t (remove-struct-kind-id (cdr xs) kind id (cons (car xs) acc)))))
 
+  ;; Drop StructEntry matching BOTH kind and id in one pass; returns orig (eq) when nothing matched. Ids are unique, so
+  ;; testing the id first settles every other entry with one compare (100% tail-recursive).
+  (def- drop-struct-kind-id ((orig (list sg/StructEntry)) (xs (list sg/StructEntry)) (kind i64) (id i64)
+                            (acc (list sg/StructEntry)) (found bool)) -> (list sg/StructEntry)
+    (cond
+      ((null xs) (if found (reverse acc) orig))
+      ((and (fx= (sg/structentry-id (car xs)) id) (fx= (sg/structentry-kind (car xs)) kind))
+       (drop-struct-kind-id orig (cdr xs) kind id acc t))
+      (t (drop-struct-kind-id orig (cdr xs) kind id (cons (car xs) acc) found))))
+
   ;; Upsert one StructEntry into CoreState.active-structs (rejects cross-kind ID collision & enforces max 64).
   (def (core-state-register-struct r m) ((st (CoreState r m)) (se sg/StructEntry)) -> (res/Result (CoreState r m) i64)
-    (let ((cur (corestate-active-structs st)) (id (sg/structentry-id se)) (k (sg/structentry-kind se)))
-      (if (struct-id-other-kind-p cur id k) (res/Err (sc/STATUS-BAD-REQUEST))
-        (let ((rest (remove-struct-kind-id cur k id nil)))
+    (let* ((cur (corestate-active-structs st)) (id (sg/structentry-id se)) (k (sg/structentry-kind se))
+           (use (struct-id-use cur k id 0)))
+      (if (fx= use 2) (res/Err (sc/STATUS-BAD-REQUEST))
+        (let ((rest (if (fx= use 0) cur (remove-struct-kind-id cur k id nil))))
           (if (fx>= (len rest) (sg/ADMN-MAX-STRUCTS)) (res/Err (sc/STATUS-BAD-REQUEST))
             (res/Ok (core-state-with-structs st (cons se rest))))))))
 
-  ;; Remove a StructEntry matching exact (kind, id) from CoreState.active-structs.
+  ;; Remove a StructEntry matching exact (kind, id) from CoreState.active-structs (st itself when the id is not used).
   (def (core-state-drop-struct r m) ((st (CoreState r m)) (kind i64) (id i64)) -> (CoreState r m)
-    (core-state-with-structs st (remove-struct-kind-id (corestate-active-structs st) kind id nil)))
+    (let* ((cur (corestate-active-structs st)) (rest (drop-struct-kind-id cur cur kind id nil nil)))
+      (if (eq rest cur) st
+        (core-state-with-structs st rest))))
 
   ;; True iff profile supports manifest local structure kind (1=index, 2=search, 3=vector).
   (def core-profile-allows-struct-p ((profile i64) (kind i64)) -> bool
