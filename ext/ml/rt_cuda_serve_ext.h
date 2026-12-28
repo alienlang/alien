@@ -5,8 +5,8 @@
  * Production serving runtime kernels (Wave 4/5): thin C11 CUDA driver wrappers.
  * Pure-CPU validation, shape/overflow/aliasing/alignment checks and split/chunk/
  * grid planning live in ext/ml/kernels/rt_w4c_mla_serve_leaves.aln (w4c_sv_*).
- * Pure-Alien PTX overlay (rt_cuda_serve_ext_ptx.h) is emitted at build time
- * from ext/ml/kernels/emit_serve_ext.aln (0 .local, 0 spills, 0 B stack).
+ * Pure-Alien PTX overlay (rt_cuda_serve_ext_ptx.h) is built
+ * from ext/ml/kernels/emit_train_mods/emit_serve_ext.aln (0 .local, 0 spills, 0 B stack).
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"

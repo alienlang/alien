@@ -447,8 +447,8 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (self-test-ptxas-scanner!)
   (check-emitters-hygiene!
-    '("ext/ml/kernels/emit_recsys_v2.aln"
-      "ext/ml/kernels/emit_recsys_v2_tbe.aln"
+    '("ext/ml/kernels/emit_train_mods/emit_recsys_v2.aln"
+      "ext/ml/kernels/emit_train_mods/emit_recsys_v2_tbe.aln"
       "ext/ml/kernels/emit_swish_ln.aln"
       "ext/ml/kernels/emit_swish_ln_fast.aln"
       "ext/ml/kernels/emit_swish_ln_util.aln"))

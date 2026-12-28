@@ -50,8 +50,8 @@ _Static_assert(sizeof(RcfRsPlan) == 96 && offsetof(RcfRsPlan, v0) == 0 && offset
  *   7. SLICE_2D_TO_3D / SLICE_3D_TO_2D: Dense embedding insert/extract into [B, F, D]
  * ------------------------------------------------------------------------- */
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_recsys_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_recsys*.aln). */
+/* Pure-Alien PTX built into overlay rt_cuda_recsys_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_recsys*.aln. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_recsys_ptx.h"
 #endif

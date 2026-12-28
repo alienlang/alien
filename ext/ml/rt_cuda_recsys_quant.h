@@ -22,8 +22,8 @@
  *   8. RQ_BCE_KL_GRAD: fused sigmoid BCE + teacher KL distillation gradient
  *      for on-GPU ranker training & 50-step Sparse-LoRA recovery.
  *
- * Pure-Alien PTX overlay (rt_cuda_recsys_quant_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys_quant*.aln
+ * Pure-Alien PTX overlay (rt_cuda_recsys_quant_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_recsys_quant*.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame on sm_80..sm_103a).
  * ------------------------------------------------------------------------- */
 

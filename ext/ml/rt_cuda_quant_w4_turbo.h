@@ -1,8 +1,8 @@
 #ifndef ALIEN_ML_RT_CUDA_QUANT_W4_TURBO_H
 #define ALIEN_ML_RT_CUDA_QUANT_W4_TURBO_H
 
-/* Pure-Alien PTX overlay (rt_cuda_quant_w4_turbo_ptx.h) is emitted at build time
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_quant_w4_turbo.aln;
+/* Pure-Alien PTX overlay (rt_cuda_quant_w4_turbo_ptx.h) is built
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_train_mods/emit_quant_w4_turbo.aln;
  * 6 entry kernels, PTX 7.4 sm_80, 0 .local). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_quant_w4_turbo_ptx.h"

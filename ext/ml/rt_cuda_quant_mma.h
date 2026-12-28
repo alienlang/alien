@@ -2,9 +2,9 @@
 #define ALIEN_ML_RT_CUDA_QUANT_MMA_H
 
 /* Tensor-core W8A16 / W4A16 GEMM/QMMV host launch geometry.
- * Pure-Alien PTX for all 22 qmma_* / qmmv_* entries is emitted into build-time
+ * Pure-Alien PTX for 22 qmma_* / qmmv_* entries is built into
  * overlay rt_cuda_quant_ptx.h by ext/ml/kernels/emit_ml_ptx.aln
- * (source: ext/ml/kernels/emit_quant_mma.aln; PTX 7.0 sm_80, 0 .local). */
+ * (source: ext/ml/kernels/emit_train_mods/emit_quant_mma.aln; PTX 7.0 sm_80, 0 .local). */
 
 #define RQM_SXN(KS) (64 * (KS) + ((KS) > 1 ? 64 : 0))
 #define RQM_SWN_W8(KS) (32 * (KS) + ((KS) > 1 ? 32 : 0))

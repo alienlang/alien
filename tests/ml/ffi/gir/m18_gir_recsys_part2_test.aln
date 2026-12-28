@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_gir_recsys_part2_test.aln -- Parity, Oracle-2 ISA, C-ABI, and PTX interpreter
 ;;; verification suite for the Pure-Alien GIR recsys part-2 and D=64 TBE emitters
-;;; (ext/ml/kernels/emit_recsys_part2.aln + ext/ml/kernels/emit_recsys_part2_ops.aln).
+;;; (ext/ml/kernels/emit_train_mods/emit_recsys_part2.aln + ext/ml/kernels/emit_train_mods/emit_recsys_part2_ops.aln).
 
 (import ptx_emit_cabi :as cg)
 (import ml.ptx_verify_o2 :as o2)
@@ -194,9 +194,9 @@
 (def- test-gate1-isa-and-purity! ((main-ptx str) (d64-ptx str) (main-ents (list str)) (d64-ents (list str))
                                   (mmap any) (dmap any)) -> bool (!io !exec)
   (let ((c1 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                               "--file" "ext/ml/kernels/emit_recsys_part2_ops.aln") ""))
+                               "--file" "ext/ml/kernels/emit_train_mods/emit_recsys_part2_ops.aln") ""))
         (c2 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                               "--file" "ext/ml/kernels/emit_recsys_part2.aln") "")))
+                               "--file" "ext/ml/kernels/emit_train_mods/emit_recsys_part2.aln") "")))
     (check! (cat "emit_recsys_part2_ops --caps none check: " (at c1 2)) (fx= (at c1 0) 0))
     (check! (cat "emit_recsys_part2 --caps none check: " (at c2 2)) (fx= (at c2 0) 0)))
   (let* ((preamble ".version 7.0\n.target sm_80\n.address_size 64\n")
@@ -750,8 +750,8 @@
         (let ((ran (run-ptxas-opt-arches! ptxas td combined d64-ptx '("sm_90a" "sm_103") '("sm_80"))))
           (print (cat "  [PASS] Gate 4: ptxas (" ptxas ") " (string-join ran "/")
                       " 25/25 kernels 0 errors, 0 warnings, 0 spills, 0 stack"))))))
-  (let* ((ops-src (read-file "ext/ml/kernels/emit_recsys_part2_ops.aln"))
-         (p2-src (read-file "ext/ml/kernels/emit_recsys_part2.aln"))
+  (let* ((ops-src (read-file "ext/ml/kernels/emit_train_mods/emit_recsys_part2_ops.aln"))
+         (p2-src (read-file "ext/ml/kernels/emit_train_mods/emit_recsys_part2.aln"))
          (mf-src (read-file "tools/scripts/ptx_retirement_manifest.sexp")))
     (check! "emit_recsys_part2_ops.aln <= 1000 LOC" (fx<= (length (s/split-lines ops-src)) 1000))
     (check! "emit_recsys_part2.aln <= 1000 LOC" (fx<= (length (s/split-lines p2-src)) 1000))

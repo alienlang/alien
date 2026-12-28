@@ -24,8 +24,8 @@
  *   RL_LORA_A_BF16 x a16 h16 M R K
  *   RL_LORA_B_ADD_BF16 h16 b16 y M N R scale
  *
- * Pure-Alien PTX overlay (rt_cuda_rl_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_rl.aln
+ * Pure-Alien PTX overlay (rt_cuda_rl_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_rl.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame across
  * sm_80/sm_89/sm_90a/sm_100a/sm_103a).
  * ------------------------------------------------------------------------- */

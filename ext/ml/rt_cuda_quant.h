@@ -4,8 +4,8 @@
 #include "rt_common.h"
 #include "rt_cuda_quant_mma.h"
 
-/* Pure-Alien PTX overlay (rt_cuda_quant_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_quant.aln;
+/* Pure-Alien PTX overlay (rt_cuda_quant_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_train_mods/emit_quant.aln;
  * 30 entry kernels, PTX 7.0 sm_80, 0 .local).
  *
  * Verb classification, dimension/group/slot/overlap validation, tensor-core

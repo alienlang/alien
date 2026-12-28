@@ -15,8 +15,8 @@
  *   Q3_EP_PREPARE
  *   Q3_EP_LOCALIZE ids out dtmp|0 T K e0 El D
  *
- * Pure-Alien PTX overlay (rt_cuda_qwen3_tp8_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_qwen3_tp8.aln
+ * Pure-Alien PTX overlay (rt_cuda_qwen3_tp8_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_qwen3_tp8.aln
  * (PTX 7.0, sm_80+; 0 .local).
  * ------------------------------------------------------------------------- */
 
