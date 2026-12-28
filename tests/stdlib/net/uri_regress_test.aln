@@ -309,7 +309,7 @@
          (res (strbuf-to-str (u/uri-query-reencode-form-into! wrap 2 (fx+ 2 (len q)) tb (strbuf-push-str! (strbuf-new 64) pfx)))))
     (if (string-eq-at res 0 pfx) (sub res (len pfx) (len res)) "CORRUPTED")))
 
-;; Verifies SWAR8 normalize path/dot/port/qf, scan-qf-only paired-%XX & blsr-jump, and form-query 2-bit b2/b3 edges.
+;; Verifies SWAR8 normalize path/dot/port/qf, scan-pqf paired-%XX & blsr-jump, and form-query 2-bit b2/b3 edges.
 (def- swar8-norm-form-regress-tests () -> bool
   (and
     ;; 0..5 segments and lengths 1..9 in dot-flush-loop + inline /./ and /../ folding + port normalization.
@@ -332,7 +332,7 @@
     (err? (u/uri-normalize "https://example.com/bad<seg/../ok"))
     (err? (u/uri-normalize "https://example.com/bad%00/../ok"))
     (err? (u/uri-normalize "https://example.com/bad%2g/../ok"))
-    ;; Paired %XX%XX chaining, %00, truncated escape, and second '#' after blsr-jump in qf-norm-scan & scan-qf-only.
+    ;; Paired %XX%XX chaining, %00, truncated escape, and second '#' after blsr-jump in qf-norm-scan & scan-pqf.
     (text? (u/uri-normalize "https://example.com/p?a=%C3%A9%C3%A9&b=%7e#f%2f") "https://example.com/p?a=%C3%A9%C3%A9&b=~#f%2F")
     (err? (u/uri-normalize "https://example.com/p?a=%C3%00&b=1"))
     (err? (u/uri-normalize "https://example.com/p?a=%C3%2"))
@@ -357,7 +357,7 @@
     (equal (form-reenc "a=%C3%00&b=1" 10) "")
     (equal (form-reenc "a=%C3%2" 10) "")
     (equal (form-reenc "a=1&b=2=3&c<d" 10) "")
-    ;; 8-byte SWAR blsr/b2/b3 boundary & non-zero offset mutant killers across qf-norm-scan, scan-qf-only, fast-base-path,
+    ;; 8-byte SWAR blsr/b2/b3 boundary & non-zero offset mutant killers across qf-norm-scan, scan-pqf, fast-base-path,
     ;; q-form-scan-unchanged, normalize-str-fast, and resolve-rooted-dots (d==3).
     (err? (u/uri-normalize "https://host.test/a?abc#abc#Z"))
     (err? (u/uri-normalize "https://example.com/p?a=1#b#c12345"))
@@ -511,7 +511,7 @@
          (got-e (strbuf-to-str (u/uri-query-reencode-form-into! q 0 (len q) 10 (strbuf-push-str! (strbuf-new 64) "P:")))))
     (and (equal got-w want) (equal got-e want))))
 
-;; Exercise w-register %XX/%XX%YY at every 8B alignment (sh=0..56), masked partial-tail scan-rel-qf, single-/../, v6, :443/.
+;; Exercise w-register %XX/%XX%YY at every 8B alignment (sh=0..56), masked partial-tail scan-pqf, single-/../, v6, :443/.
 (def- wave12-fastpath-tests () -> bool
   (and
     ;; 1. swar8 kind=2 (w^1) host punctuation ('-', '.', '/', ':') across 8B offsets + fast :443/ vs :443 vs :0443 vs :4430.
@@ -550,7 +550,7 @@
             (cons "/a/b/../../c" "https://example.com/c")
             (cons "/a/b/../c/../d" "https://example.com/a/d")
             (cons "/a/./b/../c" "https://example.com/a/c")))
-    ;; 4. Masked partial-tail SWAR scan-rel-qf (rem=1..7) isolated from hostile bytes after hi.
+    ;; 4. Masked partial-tail SWAR scan-pqf (rem=1..7) isolated from hostile bytes after hi.
     (span-resolve-cases? "https://example.com/a/b"
       (list (cons "?a" "https://example.com/a/b?a")
             (cons "?ab" "https://example.com/a/b?ab")
@@ -570,7 +570,7 @@
     (span-rel-tail-bad? "? ") (span-rel-tail-bad? "?a ") (span-rel-tail-bad? "?ab ") (span-rel-tail-bad? "?abc ")
     (span-rel-tail-bad? "?abcd ") (span-rel-tail-bad? "?abcde ") (span-rel-tail-bad? "?abcdef ")
     (span-rel-tail-bad? "?a#b#") (span-rel-tail-bad? "?a=%00") (span-rel-tail-bad? "?a=%2")
-    ;; 5. w-register %XX/%XX%YY & swar-skip-next! across every byte alignment sh=0..56 in qf-norm-scan, scan-base-qf, q-form.
+    ;; 5. w-register %XX/%XX%YY & swar-skip-next! across every byte alignment sh=0..56 in qf-norm-scan, scan-pqf, q-form.
     (text? (u/uri-normalize "https://example.com/p?%C3%A9+a&z=1") "https://example.com/p?%C3%A9+a&z=1")
     (text? (u/uri-normalize "https://example.com/p?a%C3%A9+z=1") "https://example.com/p?a%C3%A9+z=1")
     (text? (u/uri-normalize "https://example.com/p?ab%C3%A9+z=1") "https://example.com/p?ab%C3%A9+z=1")
@@ -683,7 +683,7 @@
     (span-rel-tail-bad? "?%2G123456")
     (span-rel-tail-bad? "?a=%2G")
     (err? (u/uri-resolve "https://example.com/a" "?%2G12345678"))
-    ;; Overlapping backward 8B SWAR tail in scan-rel-qf on standalone & EOF spans (hi >= 8).
+    ;; Overlapping backward 8B SWAR tail in scan-pqf on standalone & EOF spans (hi >= 8).
     (span-resolve-cases? "https://example.com/a/b/c"
       (list (cons "../result?lang=en" "https://example.com/a/result?lang=en")
             (cons "../settings?tab=1" "https://example.com/a/settings?tab=1")
@@ -841,6 +841,160 @@
          (err? (u/uri-decode-component (cat (sub big64k 0 65535) (bytes-byte 31))))
          (err? (u/uri-decode-component (cat (sub big64k 0 65535) (bytes-byte 127)))))))
 
+;; RFC 3986 punctuation allowed unescaped in a path, a query or fragment, and a registered name, written out independently
+;; of the scanner tables.
+(def- wave13-legal? ((b i64) (part i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+    (fx>= (bytes-find-byte (at #("!$&'()*+,-./:;=@_~" "!$&'()*+,-./:;=@_~?" "!$&'()*+,-.;=_~") part) 0 b) 0)))
+
+;; Every byte value at every offset inside an 8-byte scan window must be accepted or rejected exactly as the grammar says.
+(def- wave13-byte-table? ((b i64) (off i64)) -> bool
+  (cond
+    ((fx= b 256) t) ((fx= off 9) (wave13-byte-table? (fx+ b 1) 0))
+    (t (let* ((x (cat (sub "abcdefgh" 0 off) (bytes-byte b))) (delim (or (fx= b 63) (fx= b 35))) (origin "http://example.org/"))
+         (and (eq (r/ok-p (u/uri-parse (cat origin x "/z"))) (or delim (wave13-legal? b 0)))
+           (eq (r/ok-p (u/uri-parse (cat origin "?" x "z"))) (or (fx= b 35) (wave13-legal? b 1)))
+           (eq (r/ok-p (u/uri-parse (cat origin "#" x "z"))) (wave13-legal? b 1))
+           (or delim (fx= b 47) (fx= b 58) (fx= b 64) (eq (r/ok-p (u/uri-parse (cat "http://" x "z.org/"))) (wave13-legal? b 2)))
+           (eq (r/ok-p (u/uri-resolve origin (cat "d/" x))) (or delim (wave13-legal? b 0)))
+           (eq (r/ok-p (u/uri-resolve (cat origin x "/y") "d")) (or delim (wave13-legal? b 0)))
+           (wave13-byte-table? b (fx+ off 1)))))))
+
+;; Byte-at-a-time reference encoder for RFC 3986 components (form nil) and HTML form fields (form t).
+(def- wave13-encode ((s str) (i i64) (form bool) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (let* ((b (byte s i)) (hex "0123456789ABCDEF") (alnum (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))))
+      (wave13-encode s (fx+ i 1) form
+        (cond ((or alnum (fx>= (bytes-find-byte (if form "*-._" "-._~") 0 b) 0)) (strbuf-push-byte! out b))
+              ((and form (fx= b 32)) (strbuf-push-byte! out 43))
+              (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 37) (byte hex (fxshr b 4))) (byte hex (fxand b 15)))))))))
+
+;; Mix literal runs of 0..step bytes with single and adjacent escapes, for every length up to 40.
+(def- wave13-mix ((n i64) (step i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((d (fxmod (fx+ i step) 6)))
+      (wave13-mix n step (fx+ i 1)
+        (strbuf-push-byte! out (cond ((fx< (fxmod i (fx+ step 2)) step) (byte "aZ9-._" (fxmod i 6))) ((fx= d 5) 195) (t (byte " ~*/%" d))))))))
+
+;; The word-at-a-time encoders must match the reference for components, form fields and reserved template expansion.
+(def- wave13-encoders? ((n i64) (step i64)) -> bool
+  (cond
+    ((fx= n 41) t) ((fx= step 20) (wave13-encoders? (fx+ n 1) 0))
+    (t (let ((s (wave13-mix n step 0 (strbuf-new 64))))
+         (and (text? (u/uri-encode-component s) (wave13-encode s 0 nil (strbuf-new 64)))
+           (text? (u/uri-query-encode (list (cons s s)) 'form)
+             (cat (wave13-encode s 0 t (strbuf-new 64)) "=" (wave13-encode s 0 t (strbuf-new 64))))
+           (text? (expand "{x}" (map "x" s)) (wave13-encode s 0 nil (strbuf-new 64)))
+           (err? (u/uri-encode-component (cat s " " (bytes-byte 0)))) (err? (u/uri-encode-component (cat s (bytes-byte 0) "a")))
+           (wave13-encoders? n (fx+ step 1)))))))
+
+;; Output limits after the last write, including an empty pair that starts beyond a full query.
+(def- wave13-caps? () -> bool
+  (let ((spaces (w7p-pad 21845 32 (strbuf-new 21845))) (a3 (w7p-pad 30000 97 (strbuf-new 30000))) (a5 (w7p-pad 35535 97 (strbuf-new 35535))))
+    (and (r/ok-p (u/uri-encode-component spaces)) (r/ok-p (u/uri-encode-component (cat spaces "a")))
+      (err? (u/uri-encode-component (cat spaces "aa"))) (err? (u/uri-encode-component (cat spaces " ")))
+      (r/ok-p (u/uri-query-encode (list (cons a3 a5)) 'form)) (r/ok-p (u/uri-query-encode (list (cons a3 a5)) 'rfc3986))
+      (err? (u/uri-query-encode (list (cons a3 a5) (cons "" "")) 'form)) (err? (u/uri-query-encode (list (cons a3 a5) (cons "" "")) 'rfc3986))
+      (err? (u/uri-query-encode (list (cons a3 a5) (cons "" nil)) 'form)) (err? (u/uri-query-encode (list (cons a3 (cat a5 "a"))) 'form))
+      (text? (u/uri-query-encode (list (cons "" "") (cons "" "a b")) 'form) "=&=a+b") (text? (u/uri-query-encode nil 'form) "")
+      (err? (u/uri-query-encode (list (cons "" (bytes-byte 0))) 'form)) (err? (u/uri-query-encode (list (cons "k" nil) (cons (bytes-byte 0) nil)) 'rfc3986))
+      (r/ok-p (u/uri-query-encode (list (cons (cat a3 a5 "a") nil)) 'rfc3986)) (err? (u/uri-query-encode (list (cons (cat a3 a5 "a") nil)) 'form))
+      (r/ok-p (u/uri-resolve "http://e.org/a/b" (cat a3 (sub a5 0 35521)))) (err? (u/uri-resolve "http://e.org/a/b" (cat a3 (sub a5 0 35522))))
+      (r/ok-p (expand "{+x}" (map "x" (cat spaces "a")))) (err? (expand "{+x}" (map "x" (cat spaces "aa")))))))
+
+;; Resolve against an already parsed base, which takes a different path from a text base.
+(def- parsed-resolve? ((base str) (ref str) (want str)) -> bool
+  (match (u/uri-parse base) ((r/Ok p) (text? (u/uri-resolve p ref) want)) ((r/Err _) nil)))
+
+;; Bases with dotted names, escapes, userinfo, numeric hosts or odd ports, and references that climb, replace the authority or
+;; carry a scheme, resolve in the span path; dot segments in either part must still take the general path.
+(def- wave13-resolve? () -> bool
+  (and
+    (span-resolve-cases? "https://docs.example.com/v1.2/a%20b/index.html?q#f"
+      (list (cons "x.html" "https://docs.example.com/v1.2/a%20b/x.html") (cons "../x" "https://docs.example.com/v1.2/x")
+            (cons "../../x" "https://docs.example.com/x") (cons "../../../../x" "https://docs.example.com/x")
+            (cons "./../x" "https://docs.example.com/v1.2/x") (cons ".././../x/./y" "https://docs.example.com/x/y")
+            (cons "../" "https://docs.example.com/v1.2/") (cons "./" "https://docs.example.com/v1.2/a%20b/")
+            (cons "." "https://docs.example.com/v1.2/a%20b/") (cons ".." "https://docs.example.com/v1.2/")
+            (cons "../.." "https://docs.example.com/") (cons "..a/b" "https://docs.example.com/v1.2/a%20b/..a/b")
+            (cons ".a" "https://docs.example.com/v1.2/a%20b/.a") (cons "./?p" "https://docs.example.com/v1.2/a%20b/?p")
+            (cons "a/b:c" "https://docs.example.com/v1.2/a%20b/a/b:c") (cons "/wiki/A:B" "https://docs.example.com/wiki/A:B")
+            (cons "/.well-known/x" "https://docs.example.com/.well-known/x") (cons "?" "https://docs.example.com/v1.2/a%20b/index.html?")
+            (cons "" "https://docs.example.com/v1.2/a%20b/index.html?q")
+            (cons "HTTP://Other.DE/a.b" "HTTP://Other.DE/a.b") (cons "http://o.org/a/../b" "http://o.org/b")
+            (cons "//cdn.org:80/a.b?c" "https://cdn.org:80/a.b?c") (cons "//cdn.org/a/./b" "https://cdn.org/a/b")
+            (cons "//127.0.0.1" "https://127.0.0.1") (cons "http://[::1]/x" "http://[::1]/x")))
+    (span-resolve-cases? "http://e.org/a/../b/c" (list (cons "../x" "http://e.org/x") (cons "x" "http://e.org/b/x") (cons "/y" "http://e.org/y")))
+    (span-resolve-cases? "http://e.org/a/b/../c" (list (cons "../x" "http://e.org/x") (cons "../../x" "http://e.org/x")))
+    (span-resolve-cases? "http://u:p@127.0.0.1:80/a.b/c" (list (cons "../x" "http://u:p@127.0.0.1:80/x") (cons "x" "http://u:p@127.0.0.1:80/a.b/x")))
+    (span-resolve-cases? "http://e.cafe:00443" (list (cons "x" "http://e.cafe:00443/x") (cons "../x" "http://e.cafe:00443/x")))
+    (parsed-resolve? "http://e.org/a/b" "/c/d/.." "http://e.org/c/") (parsed-resolve? "http://e.org/a/b" "/c/." "http://e.org/c/")
+    (parsed-resolve? "http://e.org/a.b/c" "/.d/e" "http://e.org/.d/e") (parsed-resolve? "http://e.org/a.b/c" "../d" "http://e.org/d")
+    (parsed-resolve? "http://e.org/a/../b/c" "../d" "http://e.org/d") (parsed-resolve? "ws://e.org/a" "http://o.org/b/../c" "http://o.org/c")
+    (parsed-resolve? "ws://e.org/a" "mailto:x@y" "mailto:x@y") (parsed-resolve? "ws://e.org/a" "x:./y" "x:y")
+    (bad-base-resolve? "http://a.0x/a" "x") (bad-base-resolve? "http://:80/a" "x") (bad-base-resolve? "http://0x1/a" "x")
+    (bad-base-resolve? "http://0x7f.1/a" "x") (bad-base-resolve? "http://a.0xfe/a" "x") (bad-base-resolve? "http://1.2.3/a" "x")
+    (bad-base-resolve? "http://e.org:65536/a" "x") (bad-base-resolve? "http://e.org:/a" "x") (bad-base-resolve? "http://e.org/%zz/" "x")
+    (text? (u/uri-resolve "http://e.org/a/b" "a:b") "a:b") (err? (u/uri-resolve "http://e.org/a/b" "a_b:c")) (err? (u/uri-resolve "http://e.org/a/b" "http://0x7f.1/")) (err? (u/uri-resolve "http://e.org/a/b" "//e.org:1x/"))))
+
+;; Dot segments behind spans longer than four bytes, decoded escapes after a longer span, and hosts whose last label is short
+;; hexadecimal or an IPv4 address.
+(def- wave13-normalize? () -> bool
+  (and (text? (u/uri-normalize "https://e.org/aaaaaa/bbbbbbbbbb/../cc") "https://e.org/aaaaaa/cc")
+    (text? (u/uri-normalize "https://e.org/aaaaaa/bbbbbbbbbb/..") "https://e.org/aaaaaa/")
+    (text? (u/uri-normalize "https://e.org/aaaaaaaaaaaa/../b/ccccccccc/../dd?q") "https://e.org/b/dd?q")
+    (text? (u/uri-normalize "https://e.org/aaaaaaaa/bb/../../../c") "https://e.org/c")
+    (text? (u/uri-normalize "https://e.org/long/path%7ex/y") "https://e.org/long/path~x/y")
+    (text? (u/uri-normalize "https://e.org/a/./long%41b/../c%7E/d%2e") "https://e.org/a/c~/d.")
+    (text? (u/uri-normalize "https://e.org/ab%61cd%62ef%63gh%64ij") "https://e.org/abacdbefcghdij")
+    (text? (u/uri-normalize "https://e.org/a/./b/./c%61/d%62/e") "https://e.org/a/b/ca/db/e")
+    (text? (u/uri-normalize "https://e.org/a/./bcd%61e/f") "https://e.org/a/bcdae/f")
+    (text? (u/uri-normalize "https://e.org/a/./b/./de%61") "https://e.org/a/b/dea")
+    (text? (u/uri-normalize "https://e.org/a/./b/./de%61?q=1") "https://e.org/a/b/dea?q=1")
+    (text? (u/uri-normalize "https://e.org/a/./b/./c/./de%61f") "https://e.org/a/b/c/deaf")
+    (text? (u/uri-normalize "https://e.org/a/./b/./c/./de%61") "https://e.org/a/b/c/dea")
+    (err? (u/uri-normalize "http://0x1/")) (err? (u/uri-normalize "http://12/")) (err? (u/uri-normalize "https://a.0x/"))
+    (text? (u/uri-normalize "HTTPS://WWW.E.DE:443/x") "https://www.e.de/x") (text? (u/uri-normalize "http://127.0.0.1:80/x") "http://127.0.0.1/x")
+    (text? (u/uri-normalize "http://e.cafe:8080") "http://e.cafe:8080/")
+    (err? (u/uri-normalize "http://0x7F.1/")) (err? (u/uri-normalize "http://a.0xfe/")) (err? (u/uri-normalize "http://e.org.1/")) (err? (u/uri-normalize "http://a.12:80/"))))
+
+;; Compare every parsed component and the serialized port text, which resolution copies verbatim.
+(def- wave13-fields? ((s str) (user (? str)) (host (? str)) (port (? i64)) (path str) (query (? str)) (fragment (? str))) -> bool
+  (match (u/uri-parse s)
+    ((r/Ok p) (and (equal (u/uri-userinfo p) user) (equal (u/uri-host p) host) (equal (u/uri-port p) port) (equal (u/uri-path p) path)
+                (equal (u/uri-query p) query) (equal (u/uri-fragment p) fragment)
+                (or (null (u/uri-scheme p)) (string-eq-at path 0 "/..") (fx= (len path) 0) (text? (u/uri-resolve p s) s))))
+    ((r/Err _) nil)))
+
+;; Component boundaries from the shared path, query and fragment scan, for every authority shape and for inputs under 8 bytes.
+(def- wave13-parse? () -> bool
+  (and (wave13-fields? "http://e.org" nil "e.org" nil "" nil nil) (wave13-fields? "http://1.2.3.4:0080?#" nil "1.2.3.4" 80 "" "" "")
+    (wave13-fields? "https://e.org:65535/a?b?/c#d?e" nil "e.org" 65535 "/a" "b?/c" "d?e") (wave13-fields? "HTTPS://e.de:1#x" nil "e.de" 1 "" nil "x")
+    (wave13-fields? "http://1.2.3.4/a:5" nil "1.2.3.4" nil "/a:5" nil nil) (wave13-fields? "http://u:1@e.org/x" "u:1" "e.org" nil "/x" nil nil)
+    (wave13-fields? "ws://a%41@[::1]:9/x" "a%41" "[::1]" 9 "/x" nil nil) (wave13-fields? "http://[v1.a:b]/" nil "[v1.a:b]" nil "/" nil nil)
+    (wave13-fields? "a:b" nil nil nil "b" nil nil) (wave13-fields? "a:?b#" nil nil nil "" "b" "") (wave13-fields? "x/a:b" nil nil nil "x/a:b" nil nil)
+    (wave13-fields? "#a?b" nil nil nil "" nil "a?b") (wave13-fields? "file:///a" nil "" nil "/a" nil nil) (wave13-fields? "//h" nil "h" nil "" nil nil)
+    (wave13-fields? "a#b:c" nil nil nil "a" nil "b:c") (wave13-fields? "a?b:c" nil nil nil "a" "b:c" nil)
+    (wave13-fields? "a_long_relative_path_past_32_bytes_/x?b:c" nil nil nil "a_long_relative_path_past_32_bytes_/x" "b:c" nil)
+    (wave13-fields? "a_long_relative_path_past_32_bytes_?b:c" nil nil nil "a_long_relative_path_past_32_bytes_" "b:c" nil)
+    (wave13-fields? "a_long_relative_path_past_32_bytes_#b:c" nil nil nil "a_long_relative_path_past_32_bytes_" nil "b:c")
+    (wave13-fields? "ws://a%41long-escaped-host-past-32-bytes?b/c" nil "a%41long-escaped-host-past-32-bytes" nil "" "b/c" nil)
+    (match (u/uri-parse "httpS://e.org") ((r/Ok p) (equal (u/uri-scheme p) "httpS")) ((r/Err _) nil))
+    (match (u/uri-parse "https://e.org") ((r/Ok p) (equal (u/uri-scheme p) "https")) ((r/Err _) nil))
+    (err? (u/uri-parse "a_long_relative_path_past_32_bytes_:b"))
+    (err? (u/uri-parse "a#b#c")) (err? (u/uri-parse "1a:b")) (err? (u/uri-parse ":a")) (err? (u/uri-parse "a_b:c")) (err? (u/uri-parse "http://e.org:/"))
+    (err? (u/uri-parse "http://e.org/?a#b#c")) (err? (u/uri-parse "http://e.org/%4")) (err? (u/uri-parse "http://e.org/%0")) (err? (u/uri-parse "http://@@/"))))
+
+;; Collect labeled failures for the shared scanner, resolver, normalizer and encoder paths.
+(def- wave13-tests ((failures (list str))) -> (list str)
+  (->> failures
+    (th/append-failure "Wave 13 byte table at every scan-window offset" (wave13-byte-table? 0 0))
+    (th/append-failure "Wave 13 component boundaries" (wave13-parse?))
+    (th/append-failure "Wave 13 word-at-a-time encoders match a byte-wise reference" (wave13-encoders? 0 0))
+    (th/append-failure "Wave 13 encoder output limits" (wave13-caps?))
+    (th/append-failure "Wave 13 span resolution for dotted, escaped and climbing paths" (wave13-resolve?))
+    (th/append-failure "Wave 13 normalization of long spans and short labels" (wave13-normalize?))))
+
 ;; One marker only when every regression check passed.
 (def main () -> str
   (let ((failures (->> (tests)
@@ -855,5 +1009,6 @@
                     (th/append-failure "Wave 12 R2/R3 audit mutant-kill regressions" (wave12-audit-mutant-tests))
                     (th/append-failure "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri))
                     (th/append-failure "RFC 3492 leading-delimiter Punycode decoding" (punycode-leading-delimiter-tests))
-                    (th/append-failure "Wave-7P carry-free SWAR, zero-sentinel template, and IDNA fast-path regressions" (wave7p-swar-template-idna-tests)))))
+                    (th/append-failure "Wave-7P carry-free SWAR, zero-sentinel template, and IDNA fast-path regressions" (wave7p-swar-template-idna-tests))
+                    wave13-tests)))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))
