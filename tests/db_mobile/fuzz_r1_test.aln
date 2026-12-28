@@ -214,6 +214,13 @@
          (chk "r1db-h2-live" (and (fx> s2 20) (fx= r2 s2)))
          (chk "r1db-oob" (fx= r-oob (sl/ADM-ABI-ERR-RANGE)))
          (chk "r1db-close" (and (fx= c1 0) (fx= c1-dup (sl/ADM-ABI-ERR-BAD-HANDLE)) (fx= c2 0))))))
+;; A response one byte short of the minimum ADMR envelope must poison the handle in the returned table.
+(def- test-slot-commit-short-response () -> bool
+  (let* ((opened (sl/ffi-table-open (sl/ffi-table-empty 1) 0)) (h (cdr opened))
+         (commit (sl/ffi-table-commit-exec (car opened) h 0 "01234567890123456789" nil))
+         (after (sl/ffi-table-get-for-exec (car commit) h)))
+    (and (chk "ffi-slot-commit-short-response" (fx= (cdr commit) (sl/ADM-ABI-ERR-POISONED)))
+         (chk "ffi-slot-short-response-poisoned-handle" (fx= (car after) (sl/ADM-ABI-ERR-POISONED))))))
 ;; Encode an ADMQ request, failing on encode error.
 (def- enc-req ((op i64) (body pr/Mv)) -> str
   (match (pr/admq-encode op body) ((res/Ok b) b) ((res/Err _) (error "enc-req failed"))))
@@ -317,11 +324,25 @@
   (let ((o (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
     (if (null o) nil (core-out o))))
 
+;; Use the production core fast entry point with the supplied request length.
+(def- core-exec-into-fast ((h i64) (qbuf int) (n i64) (rbuf int)) -> i64 !ffi
+  (flib/r1-adm-exec-into-fast h qbuf n rbuf 4096 core-step-cb core-select-cb
+    core/core-fast-stage-write sc/emit-write-ok-spec))
+
+;; The fast entry point must report poisoned and closed handles before rejecting a short request.
+(def- test-fast-handle-error-priority () -> bool !ffi
+  (let* ((qbuf (ffi-alloc-buf 4096)) (rbuf (ffi-alloc-buf 4096))
+         (h (flib/r1-adm-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))))
+         (poisoned (ffi-handle-poison h)) (fast-pois (core-exec-into-fast h qbuf 20 rbuf))
+         (closed (flib/r1-adm-close h)) (fast-closed (core-exec-into-fast h qbuf 20 rbuf))
+         (_f1 (ffi-free-buf qbuf 4096)) (_f2 (ffi-free-buf rbuf 4096)))
+    (and (chk "r1db-fast-poison-setup" (and (fx> h 0) (fx= poisoned 1) (fx= closed 0)))
+         (chk "r1db-fast-poisoned-bad-length" (fx= fast-pois (sl/ADM-ABI-ERR-POISONED)))
+         (chk "r1db-fast-closed-bad-length" (fx= fast-closed (sl/ADM-ABI-ERR-BAD-HANDLE))))))
+
 ;; Reply to req on core handle h through the entry point behind adm_exec_into_r1, or nil for an ABI error.
 (def- core-select-reply ((h i64) (qbuf int) (rbuf int) (req str)) -> (? pr/Msg) !ffi
-  (let* ((_w (ffi-write-bytes qbuf (len req) req))
-         (n (flib/r1-adm-exec-into-fast h qbuf (len req) rbuf 4096 core-step-cb core-select-cb
-              core/core-fast-stage-write sc/emit-write-ok-spec)))
+  (let* ((_w (ffi-write-bytes qbuf (len req) req)) (n (core-exec-into-fast h qbuf (len req) rbuf)))
     (if (fx< n 20) nil (dec-resp (ffi-read-str rbuf n)))))
 
 ;; Status of req, or -1 for an ABI error.
@@ -521,6 +542,7 @@
 ;; Entrypoint executing all section 13.1 fuzz, R1 handle isolation, profile-downgrade, and UTF-8 linearity suites.
 (def main () -> i64 (!io !ffi)
   (if (and (test-wire-fuzz-suite) (test-r1-handle-primitives) (test-r1-db-shell-isolation) (test-open-select-crc)
+           (test-fast-handle-error-priority) (test-slot-commit-short-response)
            (test-open-select-refusals) (test-profile-downgrade) (test-utf8-range-linearity)) 0 1))
 ;; alien-run script entrypoint for run_db_mobile_tests.aln.
 (def xa-cli-main () -> i64 (!io !ffi) (let ((rc (main))) (print rc) rc))

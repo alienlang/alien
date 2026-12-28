@@ -364,10 +364,26 @@
     (and (fx= (len s) 65536) (fx= (fxmod (fx- 65532 used) 2048) residue) (zeros-bytewise s used 65532)
          (fx= (bytes-u32-at s 65532) (bytes-crc32c s 0 65532)) (ok= (sg/admn-decode s) m))))
 
-;; Group 7: manifest padding at chunk boundaries (empty, just over and just under a chunk, smallest and largest pad).
+;; A valid slot must reject each single padding byte flip even after the CRC is recomputed.
+(def- admn-pad-flips-rejected ((m sg/Manifest) (offsets (list i64))) -> bool
+  (let ((s (admn m)))
+    (and (ok= (sg/admn-decode s) m)
+         (all-of offsets (lambda (i) (err= (sg/admn-decode (reseal (flip s i))) 8))))))
+
+;; Base padding has 255 full 256-byte blocks in [232,65512), then two 7-byte chunks and six single bytes.
+;; Adding 18 structures leaves a 60-byte tail at 65472; probe both 28-byte iterations and their 7-byte loads.
+(def- admn-pad-bytes-checked () -> bool
+  (let ((long-tail (sg/make-manifest 5 2 2 16777216 (fp32) 5 100 150 1
+                     (mk-structs 1 18 nil) (mk-segs 0 1 nil) (mk-logs 1 1 nil))))
+    (and (admn-pad-flips-rejected (base-manifest 5 2 2) (list 232 487 488 65511 65512 65518 65519 65525 65526 65531))
+         (admn-pad-flips-rejected long-tail
+           (list 65472 65478 65479 65485 65486 65492 65493 65499 65500 65506 65507 65513 65514 65520 65521 65527)))))
+
+;; Group 7: manifest padding at chunk boundaries (empty, just over and just under a chunk, smallest and largest pad)
+;; and single nonzero bytes at the edges of the scanned blocks.
 (def- g-admn-padding () -> bool
   (and (admn-pad-ok 1 26 1 0) (admn-pad-ok 2 24 3 4) (admn-pad-ok 2 25 2 2044) (admn-pad-ok 64 448 16 668)
-       (admn-pad-ok 0 1 1 1812)))
+       (admn-pad-ok 0 1 1 1812) (admn-pad-bytes-checked)))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64

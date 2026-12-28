@@ -149,6 +149,9 @@
          (all-of (list (cat "BADW" (sub enc 4 (len enc))) (set-b enc 4 2) (set-b enc 8 0) (set-b enc 8 99)
                        (cat enc "X") (sub enc 0 (fx- (len enc) 1)) (set-b enc-f 25 0) (set-b (set-b enc-f 25 1) 26 1))
            (lambda (row) (err= (cd/admw-decode row) 3)))
+         ;; enc-b's column values start at 27: a row with no values, and one whose only value has an unknown tag.
+         (all-of (list (sub enc-b 0 27) (cat (sub enc-b 0 27) (bytes-byte 9)))
+           (lambda (row) (err= (cd/admw-decode row) 3)))
          (all-of (list u-ov2 u-ov3 u-sur u-3c3 u-ov4 u-hi4 u-4c4)
            (lambda (row) (err= (cd/admw-decode (raw-text-admw row)) 3))))))
 
@@ -188,6 +191,10 @@
            (lambda (row) (err= (cd/adrs-encode adsc row) 1)))
          (all-of (list adrs-duppk adrs-descpk adrs-duptid adrs-desctid adrs-unktid)
            (lambda (row) (err= (cd/adrs-decode row) 3))) (err= (cd/adrs-decode (cat adrs "X")) 3)
+         ;; Row 1's values start at rows-off + 10, its text column at rows-off + 19: no values, no text column, bad tag.
+         (all-of (list (sub adrs-1r 0 (fx+ rows-off 10)) (sub adrs-1r 0 (fx+ rows-off 19))
+                       (cat (sub adrs-1r 0 (fx+ rows-off 19)) (bytes-byte 9)))
+           (lambda (row) (err= (cd/adrs-decode row) 3)))
          (err= (cd/adrs-decode (cat "BADR" (sub adrs 4 (len adrs)))) 3))))
 
 ;; Group 4: fast-validate-row-enc-bytes equivalence (+0.0/-0.0/UTF-8) & PackedChunk density/64 KiB bounds.
@@ -288,13 +295,33 @@
                    (fx= n (if valid (fx+ lo (fx* (if (fx< hi 16) hi (fx- hi 256)) 72057594037927936)) 0))
                    (i61-high-bytes-ok (fx+ hi 1) lo tail))))))
 
+;; Decode a whole row payload: a little-endian u16 column count, then raw value bytes.
+(def- dec-row ((nc i64) (vals str)) -> (res/Result (vec dbt/DbVal) cd/CodecErr)
+  (let ((raw (cat (sub (bytes-u32 nc) 0 2) vals))) (cd/dec-row-vals raw 0 (len raw))))
+
+;; Invalid counts must be rejected even when the payload contains exactly that many valid null values.
+(def- row-count-bounds-ok () -> bool
+  (let* ((max-cols (val/MAX-COLS)) (over (fx+ max-cols 1)) (vals (bytes-from-tvec (u8-vec-make over 0) 0 over)))
+    (and (err= (dec-row 0 "") 3)
+         (ok-with (dec-row max-cols (sub vals 0 max-cols)) (lambda (vs) (fx= (vec-len vs) max-cols)))
+         (err= (dec-row over vals) 3))))
+
+;; A row payload must hold exactly its columns: valid rows decode; missing values, trailing bytes and a bad last value fail.
+(def- row-ends-ok () -> bool
+  (let* ((b0 (bytes-byte 0)) (tru (cat (bytes-byte 3) (bytes-byte 1))) (bad-bool (cat (bytes-byte 3) (bytes-byte 2))))
+    (and (row-count-bounds-ok) (ok-with (dec-row 1 b0) (lambda (vs) (equal vs (vec (dbt/DbNull)))))
+         (ok-with (dec-row 2 (cat b0 tru)) (lambda (vs) (equal vs (vec (dbt/DbNull) (dbt/DbBool t)))))
+         (all-of (list (cons 1 "") (cons 2 b0) (cons 1 (cat b0 b0)) (cons 2 (cat b0 tru b0))
+                       (cons 2 (cat b0 (bytes-byte 9))) (cons 2 (cat b0 bad-bool)))
+           (lambda (row) (err= (dec-row (car row) (cdr row)) 3))))))
+
 ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
 (def- g-bounds-wrap-guards () -> bool
   (let ((fxmax 1152921504606846975))
     (and (not (cd/adsm-v2-chunks-valid-p "abcdefgh" (fx- fxmax 3) 8 1))
          (not (cd/adsm-v2-chunks-valid-p "abcdefgh" -4 8 1)) (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 100 1))
          (res/err-p (cd/dec-row-vals "abcdefgh" (fx- fxmax 1) 8)) (res/err-p (cd/dec-row-vals "abcdefgh" -2 8))
-         (res/err-p (cd/dec-row-vals "abcdefgh" 0 100)) (not (sc/dbm-utf8-range-p "abcd" -1 4))
+         (res/err-p (cd/dec-row-vals "abcdefgh" 0 100)) (row-ends-ok) (not (sc/dbm-utf8-range-p "abcd" -1 4))
          (not (sc/dbm-utf8-range-p "abcd" 0 100)) (not (sc/dbm-utf8-range-p "abcd" 3 1))
          (sc/dbm-utf8-range-p "abcd" 0 4) (ascii-spans-ok 0) (long-ascii-spans-ok) (sc/dbm-ascii-span-p "" 0 0)
          (i61-high-bytes-ok 0 12345678901234567 (sub (bytes-u64 12345678901234567) 0 7))

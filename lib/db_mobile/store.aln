@@ -616,6 +616,7 @@
   (def- hcache-poison ((hc HandleCache)) -> HandleCache (handlecache-with-poisoned hc t))
 
   ;; Move fname to the front of the LRU. Evicting a dirty handle in durable mode requires an early flush.
+  ;; A failed early flush poisons the cache; the shell must also quarantine the edition (section 3.3).
   (def hcache-open ((hc HandleCache) (fname str) (flush-fails bool))
       -> (res/Result (pair HandleCache bool) (pair HandleCache StoreErr))
     (let ((lru (handlecache-lru hc)))
@@ -1060,7 +1061,9 @@
   (def- classify-name ((fs SimFs) (nm str)) -> (pair (list (pair str EdState)) (list str))
     (partition-name-eds fs nm (sim-editions-for-name fs nm) nil nil))
 
-  ;; Check whether any non-garbage edition is EdUnreadableMeta or blocking creation (stable/unstable/corrupt).
+  ;; Return StoreExists if ng (the non-garbage editions, with EdUnreadableMeta already excluded by the caller) holds a
+  ;; stable, unstable or corrupt edition. Destroying editions still go to cleanup, where durability or quarantine
+  ;; can still block creation later.
   (def- create-check-existing ((ng (list (pair str EdState)))) -> (? StoreErr)
     (if (null ng)
       nil
