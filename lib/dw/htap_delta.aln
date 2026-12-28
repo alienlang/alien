@@ -39,16 +39,19 @@
                          (c/dwtable-total-rows base)
                          th)))
 
-  ;; True when offset vector `offs[0..rows]` starts at 0, is non-decreasing, stays within `bound`, and obeys `max-span`.
-  (def- offs-valid-p ((offs i64-vec) (i i64) (rows i64) (prev i64) (bound i64) (max-span i64)) -> bool
+  ;; True when offsets `offs[i..rows]` never decrease from `prev`, stay within `bound`, and step by at most `max-span`.
+  ;; @opt-hot
+  (def- offs-step-p ((offs i64-vec) (i i64) (rows i64) (prev i64) (bound i64) (max-span i64)) -> bool
     (if (fx> i rows)
       t
-      (let ((cur (i64-vec-ref offs i)))
-        (cond
-          ((and (fx= i 0) (not (fx= cur 0))) nil)
-          ((or (fx< cur prev) (fx> cur bound)) nil)
-          ((and (fx> i 0) (fx> (fx- cur prev) max-span)) nil)
-          (t (offs-valid-p offs (fx+ i 1) rows cur bound max-span))))))
+      (let* ((cur (i64-vec-ref offs i)) (d (fx- cur prev)))
+        (if (or (fx< d 0) (fx> d max-span) (fx> cur bound))
+          nil
+          (offs-step-p offs (fx+ i 1) rows cur bound max-span)))))
+
+  ;; True when offset vector `offs[0..rows]` starts at 0, is non-decreasing, stays within `bound`, and obeys `max-span`.
+  (def- offs-valid-p ((offs i64-vec) (rows i64) (bound i64) (max-span i64)) -> bool
+    (and (fx= (i64-vec-ref offs 0) 0) (offs-step-p offs 1 rows 0 bound max-span)))
 
   ;; True when every dictionary entry in `d[i..n)` fits within `DW-MAX-CELL-BYTES`.
   (def- dict-lens-valid-p ((d (pvec str)) (i i64) (n i64)) -> bool
@@ -57,19 +60,21 @@
       ((fx> (len (pvec-ref d i)) (s/DW-MAX-CELL-BYTES)) nil)
       (t (dict-lens-valid-p d (fx+ i 1) n))))
 
-  ;; True when every non-null dictionary code in `codes[0..rows)` is within `[0..dlen)`.
+  ;; True when every non-null dictionary code in `codes[i..rows)` is within `[0..dlen)`; only a bad code reads the bitmap.
+  ;; @opt-hot
   (def- dict-codes-valid-p ((codes i32-vec) (bm (? i64-vec)) (i i64) (rows i64) (dlen i64)) -> bool
-    (cond
-      ((fx>= i rows) t)
-      ((not (c/dw-valid-get bm i)) (dict-codes-valid-p codes bm (fx+ i 1) rows dlen))
-      ((let ((code (i32-vec-ref codes i))) (or (fx< code 0) (fx>= code dlen))) nil)
-      (t (dict-codes-valid-p codes bm (fx+ i 1) rows dlen))))
+    (if (fx>= i rows)
+      t
+      (let ((code (i32-vec-ref codes i)))
+        (if (and (or (fx< code 0) (fx>= code dlen)) (c/dw-valid-get bm i))
+          nil
+          (dict-codes-valid-p codes bm (fx+ i 1) rows dlen)))))
 
   ;; Schema compatibility, nullability, bitmap/offset/dict/cell-cap bounds, and row-length check for one chunk (fail-closed!).
-  (def- stripe-cols-match-p ((sc s/DwSchema) (ch c/DwChunk) (i i64) (nc i64)) -> bool
+  (def- stripe-cols-match-p ((cols (pvec s/DwColDef)) (ch c/DwChunk) (i i64) (nc i64)) -> bool
     (if (fx>= i nc)
       t
-      (let* ((cd (pvec-ref (s/dwschema-cols sc) i))
+      (let* ((cd (pvec-ref cols i))
              (ty (s/dwcoldef-type cd))
              (cc (pvec-ref (c/dwchunk-cols ch) i))
              (rows (c/dwchunk-rows ch))
@@ -89,10 +94,10 @@
                         ((c/ChunkStrView offs bs pfx _)
                          (and (match ty (s/DwStrView t) (_ nil))
                               (fx= (i64-vec-len pfx) rows)
-                              (offs-valid-p offs 0 rows 0 (len bs) (s/DW-MAX-CELL-BYTES))))
+                              (offs-valid-p offs rows (len bs) (s/DW-MAX-CELL-BYTES))))
                         ((c/ChunkBytes offs bs _)
                          (and (match ty (s/DwBytes t) (_ nil))
-                              (offs-valid-p offs 0 rows 0 (len bs) (s/DW-MAX-CELL-BYTES))))
+                              (offs-valid-p offs rows (len bs) (s/DW-MAX-CELL-BYTES))))
                         ((c/ChunkFixedF32 d data _)
                          (match ty
                            ((s/DwFixedF32 dim)
@@ -101,248 +106,274 @@
                            (_ nil)))
                         ((c/ChunkListI64 offs vals _)
                          (and (match ty (s/DwListI64 t) (_ nil))
-                              (offs-valid-p offs 0 rows 0 (i64-vec-len vals) 524288)))))))
-        (if ok (stripe-cols-match-p sc ch (fx+ i 1) nc) nil))))
+                              (offs-valid-p offs rows (i64-vec-len vals) 524288)))))))
+        (if ok (stripe-cols-match-p cols ch (fx+ i 1) nc) nil))))
 
   ;; Verify every chunk in a stripe matches schema column count/types/lengths and sums to stripe row count.
-  (def- chunks-compat-lp ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (nch i64) (nc i64)
+  (def- chunks-compat-lp ((cols (pvec s/DwColDef)) (chs (pvec c/DwChunk)) (ci i64) (nch i64) (nc i64)
                           (sum-rows i64) (expected-rows i64)) -> bool
     (if (fx>= ci nch) (fx= sum-rows expected-rows)
       (let* ((c0 (pvec-ref chs ci)) (cr (c/dwchunk-rows c0)))
         (if (and (fx>= cr 0) (fx<= cr (fx- expected-rows sum-rows))
                  (fx= (pvec-len (c/dwchunk-cols c0)) nc)
-                 (stripe-cols-match-p sc c0 0 nc))
-          (chunks-compat-lp sc chs (fx+ ci 1) nch nc (fx+ sum-rows cr) expected-rows)
+                 (stripe-cols-match-p cols c0 0 nc))
+          (chunks-compat-lp cols chs (fx+ ci 1) nch nc (fx+ sum-rows cr) expected-rows)
           nil))))
 
   ;; Fail-closed check that an incoming stripe has non-negative row count and all chunks match schema and row sum.
   (def- stripe-compat-p ((sc s/DwSchema) (st c/DwStripe)) -> bool
-    (let ((chs (c/dwstripe-chunks st)) (nc (s/dw-schema-col-count sc)) (sr (c/dwstripe-rows st)))
+    (let ((chs (c/dwstripe-chunks st)) (cols (s/dwschema-cols sc)) (sr (c/dwstripe-rows st)))
       (and (fx>= sr 0)
-           (chunks-compat-lp sc chs 0 (pvec-len chs) nc 0 sr))))
+           (chunks-compat-lp cols chs 0 (pvec-len chs) (pvec-len cols) 0 sr))))
 
   ;; Append all stripes from src[i..n) onto dst.
   (def- append-stripes-pv ((src (pvec c/DwStripe)) (i i64) (n i64) (dst (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx>= i n) dst (append-stripes-pv src (fx+ i 1) n (pvec-push dst (pvec-ref src i)))))
 
-  ;; Walk stripes and their chunks in order, skipping empty chunks.
-  (def- collect-delta-chunks ((sts (pvec c/DwStripe)) (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64)
-                              (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  ;; Walk stripes and their chunks backwards, consing non-empty chunks in row order.
+  (def- collect-chunks ((sts (pvec c/DwStripe)) (si i64) (chs (pvec c/DwChunk)) (ci i64)
+                        (acc (list c/DwChunk))) -> (list c/DwChunk)
     (cond
-      ((fx< ci (pvec-len chs))
+      ((fx>= ci 0)
        (let ((ch (pvec-ref chs ci)))
-         (collect-delta-chunks sts si ns chs (fx+ ci 1) (if (fx> (c/dwchunk-rows ch) 0) (pvec-push acc ch) acc))))
-      ((fx>= si ns) acc)
-      (t (collect-delta-chunks sts (fx+ si 1) ns (c/dwstripe-chunks (pvec-ref sts si)) 0 acc))))
+         (collect-chunks sts si chs (fx- ci 1) (if (fx> (c/dwchunk-rows ch) 0) (cons ch acc) acc))))
+      ((fx<= si 0) acc)
+      (t (let ((c1 (c/dwstripe-chunks (pvec-ref sts (fx- si 1)))))
+           (collect-chunks sts (fx- si 1) c1 (fx- (pvec-len c1) 1) acc)))))
 
-  ;; Sum total rows across non-empty chunks[i..n).
-  (def- sum-chunk-rows ((chs (pvec c/DwChunk)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (sum-chunk-rows chs (fx+ i 1) n (fx+ acc (c/dwchunk-rows (pvec-ref chs i))))))
+  ;; Sum the rows of the listed chunks.
+  (def- sum-chunk-rows ((chs (list c/DwChunk)) (acc i64)) -> i64
+    (if (null chs) acc (sum-chunk-rows (cdr chs) (fx+ acc (c/dwchunk-rows (car chs))))))
 
-  ;; Advance chunk cursor (ci, off) forward by `skip` rows across non-empty chunks `chs`.
-  (def- advance-cursor ((chs (pvec c/DwChunk)) (ci i64) (off i64) (skip i64)) -> (pair i64 i64)
+  ;; Column `col-idx` of the first listed chunk.
+  (def- head-col ((chs (list c/DwChunk)) (col-idx i64)) -> c/DwColChunk
+    (pvec-ref (c/dwchunk-cols (car chs)) col-idx))
+
+  ;; Rows to take from the first listed chunk past row `off` when `rem` rows are wanted.
+  (def- head-take ((chs (list c/DwChunk)) (off i64) (rem i64)) -> i64
+    (let ((avail (fx- (c/dwchunk-rows (car chs)) off)))
+      (if (fx< rem avail) rem avail)))
+
+  ;; Advance the cursor (first chunk of `chs`, row `off`) forward by `skip` rows across non-empty chunks.
+  (def- advance-cursor ((chs (list c/DwChunk)) (off i64) (skip i64)) -> (pair (list c/DwChunk) i64)
     (if (fx<= skip 0)
-      (cons ci off)
-      (let ((rem-ch (fx- (c/dwchunk-rows (pvec-ref chs ci)) off)))
+      (cons chs off)
+      (let ((rem-ch (fx- (c/dwchunk-rows (car chs)) off)))
         (if (fx< skip rem-ch)
-          (cons ci (fx+ off skip))
-          (advance-cursor chs (fx+ ci 1) 0 (fx- skip rem-ch))))))
+          (cons chs (fx+ off skip))
+          (advance-cursor (cdr chs) 0 (fx- skip rem-ch))))))
 
-  ;; True when any bit in bitmap `bm[s..end)` is false (NULL).
-  (def- slice-has-null-p ((bm i64-vec) (s i64) (end i64)) -> bool
+  ;; True when any column chunk in the range carries a validity bitmap.
+  (def- range-has-bitmap-p ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)) -> bool
     (cond
-      ((fx>= s end) nil)
-      ((not (c/dw-valid-get bm s)) t)
-      (t (slice-has-null-p bm (fx+ s 1) end))))
+      ((fx<= rem 0) nil)
+      ((not (null (c/dw-col-valid (head-col chs col-idx)))) t)
+      (t (range-has-bitmap-p (cdr chs) col-idx 0 (fx- rem (head-take chs off rem))))))
 
-  ;; Sizing needs any bitmap in the range. Rechunking needs at least one actual NULL.
-  (def- range-has-null-p ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64) (check-bits bool)) -> bool
-    (if (fx<= rem 0)
-      nil
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (bm (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) col-idx))))
-        (if (and (not (null bm)) (or (not check-bits) (slice-has-null-p bm off (fx+ off take))))
-          t
-          (range-has-null-p chs col-idx (fx+ ci 1) 0 (fx- rem take) check-bits)))))
-
-  ;; Set validity bits `[d..end)` to true in affine bitmap `out`.
+  ;; OR validity bits `bm[s..s+(end-d))` (all ones when bm is nil) into the zeroed bits `out[d..end)`, up to one word a step.
   ;; @opt-hot
-  (def- fill-valid-true ((out !i64-vec) (d i64) (end i64)) -> !i64-vec
-    (if (fx>= d end) out (fill-valid-true (c/dw-valid-set out d t) (fx+ d 1) end)))
-
-  ;; Copy validity bits from `bm[s..s+(end-d))` into affine bitmap `out[d..end)`.
-  ;; @opt-hot
-  (def- copy-valid-slice ((bm i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
+  (def- or-valid-bits ((bm (? i64-vec)) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= d end)
       out
-      (copy-valid-slice bm (fx+ s 1) (fx+ d 1) end (c/dw-valid-set out d (c/dw-valid-get bm s)))))
+      (let* ((db (fxmod d 56)) (sb (if (null bm) 0 (fxmod s 56)))
+             (room (fx- 56 (if (fx< db sb) sb db)))
+             (k (if (fx< (fx- end d) room) (fx- end d) room))
+             (bits (fxand (if (null bm) -1 (fxshr (i64-vec-ref bm (fx/ s 56)) sb)) (fx- (fxshl 1 k) 1)))
+             (di (fx/ d 56))
+             (w (fxor (i64-vec-ref out di) (fxshl bits db))))
+        (or-valid-bits bm (fx+ s k) (fx+ d k) end
+                       (put-i64 out di w)))))
 
-  ;; Re-chunk validity bits for column `col-idx` covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-valid-loop ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
-                            (d i64) (rem i64) (out !i64-vec)) -> i64-vec
-    (if (fx<= rem 0)
-      out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (bm (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) col-idx)))
-             ((out1 !i64-vec) (if (null bm)
-                                (fill-valid-true out d (fx+ d take))
-                                (copy-valid-slice bm off d (fx+ d take) out))))
-        (rechunk-valid-loop chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+  ;; Bitmap `bm` over `n` rows, or nil when it holds no NULL.
+  (def- drop-full-bitmap ((bm i64-vec) (n i64)) -> (? i64-vec)
+    (if (c/dw-valid-all-set-p bm n) nil bm))
+
+  ;; Re-chunk validity bits for column `col-idx` over rows `[d..n)`; nil when no row is NULL.
+  (def- rechunk-valid ((chs (list c/DwChunk)) (col-idx i64) (off i64)
+                       (d i64) (n i64) (out !i64-vec)) -> (? i64-vec)
+    (if (fx>= d n)
+      (drop-full-bitmap out n)
+      (let ((end (fx+ d (head-take chs off (fx- n d)))))
+        (rechunk-valid (cdr chs) col-idx 0 end n
+                       (or-valid-bits (c/dw-col-valid (head-col chs col-idx)) off d end out)))))
 
   ;; Copy i64 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   ;; @opt-hot
   (def- copy-i64-slice ((src i64-vec) (s i64) (d i64) (end i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= d end) out (copy-i64-slice src (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (i64-vec-ref src s)))))
 
-  ;; Re-chunk ChunkI64 lanes covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-i64 ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+  ;; Re-chunk ChunkI64 lanes covering `rem` rows starting at `(chs, off)`.
+  (def- rechunk-i64 ((chs (list c/DwChunk)) (col-idx i64) (off i64)
                      (d i64) (rem i64) (out !i64-vec)) -> i64-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !i64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             ((out1 !i64-vec) (match (head-col chs col-idx)
                                 ((c/ChunkI64 src _) (copy-i64-slice src off d (fx+ d take) out))
                                 (_ out))))
-        (rechunk-i64 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+        (rechunk-i64 (cdr chs) col-idx 0 (fx+ d take) (fx- rem take) out1))))
 
   ;; Copy i32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   ;; @opt-hot
   (def- copy-i32-slice ((src i32-vec) (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
     (if (fx>= d end) out (copy-i32-slice src (fx+ s 1) (fx+ d 1) end (i32-vec-set out d (i32-vec-ref src s)))))
 
-  ;; Re-chunk ChunkI32 lanes covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-i32 ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+  ;; Re-chunk ChunkI32 lanes covering `rem` rows starting at `(chs, off)`.
+  (def- rechunk-i32 ((chs (list c/DwChunk)) (col-idx i64) (off i64)
                      (d i64) (rem i64) (out !i32-vec)) -> i32-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             ((out1 !i32-vec) (match (head-col chs col-idx)
                                 ((c/ChunkI32 src _) (copy-i32-slice src off d (fx+ d take) out))
                                 (_ out))))
-        (rechunk-i32 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+        (rechunk-i32 (cdr chs) col-idx 0 (fx+ d take) (fx- rem take) out1))))
 
   ;; Copy f64 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   ;; @opt-hot
   (def- copy-f64-slice ((src f64-vec) (s i64) (d i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= d end) out (copy-f64-slice src (fx+ s 1) (fx+ d 1) end (f64-vec-set out d (f64-vec-ref src s)))))
 
-  ;; Re-chunk ChunkF64 lanes covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-f64 ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+  ;; Re-chunk ChunkF64 lanes covering `rem` rows starting at `(chs, off)`.
+  (def- rechunk-f64 ((chs (list c/DwChunk)) (col-idx i64) (off i64)
                      (d i64) (rem i64) (out !f64-vec)) -> f64-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !f64-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             ((out1 !f64-vec) (match (head-col chs col-idx)
                                 ((c/ChunkF64 src _) (copy-f64-slice src off d (fx+ d take) out))
                                 (_ out))))
-        (rechunk-f64 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+        (rechunk-f64 (cdr chs) col-idx 0 (fx+ d take) (fx- rem take) out1))))
 
   ;; Copy f32 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   ;; @opt-hot
   (def- copy-f32-slice ((src f32-vec) (s i64) (d i64) (end i64) (out !f32-vec)) -> !f32-vec
     (if (fx>= d end) out (copy-f32-slice src (fx+ s 1) (fx+ d 1) end (f32-vec-set out d (f32-vec-ref src s)))))
 
-  ;; Re-chunk ChunkF32 (dim=1) or ChunkFixedF32 (`dim`-element vectors) covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-fixed-f32 ((chs (pvec c/DwChunk)) (col-idx i64) (dim i64) (ci i64) (off i64)
+  ;; Re-chunk ChunkF32 (dim=1) or ChunkFixedF32 (`dim`-element vectors) covering `rem` rows starting at `(chs, off)`.
+  (def- rechunk-fixed-f32 ((chs (list c/DwChunk)) (col-idx i64) (dim i64) (off i64)
                            (d i64) (rem i64) (out !f32-vec)) -> f32-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !f32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             ((out1 !f32-vec) (match (head-col chs col-idx)
                                 ((c/ChunkF32 src _) (copy-f32-slice src off d (fx+ d take) out))
                                 ((c/ChunkFixedF32 _ src _)
                                  (copy-f32-slice src (fx* off dim) (fx* d dim) (fx* (fx+ d take) dim) out))
                                 (_ out))))
-        (rechunk-fixed-f32 chs col-idx dim (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+        (rechunk-fixed-f32 (cdr chs) col-idx dim 0 (fx+ d take) (fx- rem take) out1))))
 
   ;; Copy u8 lanes from `src[s..s+(end-d))` into affine `out[d..end)`.
   ;; @opt-hot
   (def- copy-u8-slice ((src u8-vec) (s i64) (d i64) (end i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= d end) out (copy-u8-slice src (fx+ s 1) (fx+ d 1) end (u8-vec-set out d (u8-vec-ref src s)))))
 
-  ;; Re-chunk ChunkBool lanes covering `rem` rows starting at `(ci, off)`.
-  (def- rechunk-bool ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+  ;; Re-chunk ChunkBool lanes covering `rem` rows starting at `(chs, off)`.
+  (def- rechunk-bool ((chs (list c/DwChunk)) (col-idx i64) (off i64)
                       (d i64) (rem i64) (out !u8-vec)) -> u8-vec
     (if (fx<= rem 0)
       out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !u8-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             ((out1 !u8-vec) (match (head-col chs col-idx)
                                ((c/ChunkBool src _) (copy-u8-slice src off d (fx+ d take) out))
                                (_ out))))
-        (rechunk-bool chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+        (rechunk-bool (cdr chs) col-idx 0 (fx+ d take) (fx- rem take) out1))))
 
-  ;; Collect distinct non-null strings from ChunkStrDict slice `[s..end)` into `(dict . seen)` map.
-  (def- scan-dict-slice ((codes i32-vec) (src-dict (pvec str)) (bm (? i64-vec)) (s i64) (end i64)
-                         (dict (pvec str)) (seen (map str i64))) -> (pair (pvec str) (map str i64))
+  ;; Keep the stores out of the row lookups: a pvec-ref between the loop entry
+  ;; and an inlined store invalidates the proven-writable ownership proof.
+  ;; The self-call only blocks inlining: a negative index stays negative and still traps.
+  ;; Write v into affine !i64-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-i64 ((out !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (fx< i -1) (put-i64 out -1 v) (i64-vec-set out i v)))
+
+  ;; Write v into affine !i32-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-i32 ((out !i32-vec) (i i64) (v i64)) -> !i32-vec
+    (if (fx< i -1) (put-i32 out -1 v) (i32-vec-set out i v)))
+
+  ;; Write v into affine !u8-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-u8 ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (fx< i -1) (put-u8 out -1 v) (u8-vec-set out i v)))
+
+  ;; Write v into affine !f64-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-f64 ((out !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i -1) (put-f64 out -1 v) (f64-vec-set out i v)))
+
+  ;; Write v into affine !f32-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-f32 ((out !f32-vec) (i i64) (v f64)) -> !f32-vec
+    (if (fx< i -1) (put-f32 out -1 v) (f32-vec-set out i v)))
+
+  ;; Clear the bit of NULL row i in a bitmap over n rows. A zero-length bm means all valid: the words are allocated at the
+  ;; first NULL only, with zero padding.
+  (def- clear-null ((bm !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx> (i64-vec-len bm) 0)
+      (c/dw-valid-set bm i nil)
+      (let* ((w (c/dw-valid-words n)) (r (fxmod n 56))
+             ((v !i64-vec) (i64-vec-make w 72057594037927935)))
+        (clear-null (if (fx= r 0) v (i64-vec-set v (fx- w 1) (fx- (fxshl 1 r) 1))) i n))))
+
+  ;; Validity column of a lazily allocated bitmap: nil while no NULL was seen.
+  (defmacro validity (bm)
+    `(if (fx> (i64-vec-len ,bm) 0) ,bm nil))
+
+  ;; Unify the ChunkStrDict codes of rows `[d..n)` onto one first-seen-order dictionary; returns a ChunkStrDict, NULL = code -1.
+  ;; `codes[s..end)` is the current source slice and `rm` maps its codes onto unified ones (-1 = not looked up yet), so each
+  ;; code in use costs one map lookup per source chunk (two if its string is new to the stripe) instead of two per row.
+  ;; A chunk that shares the dictionary object of the chunk before it keeps `rm`.
+  (def- unify-dict ((chs (list c/DwChunk)) (col-idx i64) (codes i32-vec) (sd (pvec str)) (bm (? i64-vec)) (s i64) (end i64)
+                    (d i64) (n i64) (rm !i32-vec) (out !i32-vec) (dict (pvec str)) (seen (map str i64)))
+                   -> c/DwColChunk
     (cond
-      ((fx>= s end) (cons dict seen))
-      ((not (c/dw-valid-get bm s)) (scan-dict-slice codes src-dict bm (fx+ s 1) end dict seen))
+      ((fx< s end)
+       (if (not (c/dw-valid-get bm s))
+         (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n rm out dict seen)
+         (let* ((code (i32-vec-ref codes s)) (u (i32-vec-ref rm code)))
+           (if (fx>= u 0)
+             (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n rm (put-i32 out d u) dict seen)
+             (let* ((st (pvec-ref sd code)) (k (map-get-or seen st -1)))
+               (if (fx>= k 0)
+                 (unify-dict chs col-idx codes sd bm s end d n (put-i32 rm code k) out dict seen)
+                 (unify-dict chs col-idx codes sd bm s end d n rm out
+                             (pvec-push dict st) (map-put seen st (pvec-len dict)))))))))
+      ((fx>= d n) (c/ChunkStrDict out dict nil))
       (t
-       (let ((st (pvec-ref src-dict (i32-vec-ref codes s))))
-         (if (map-has seen st)
-           (scan-dict-slice codes src-dict bm (fx+ s 1) end dict seen)
-           (scan-dict-slice codes src-dict bm (fx+ s 1) end (pvec-push dict st) (map-put seen st (pvec-len dict))))))))
+       (let* ((off (fx- s end)) (e (fx+ off (head-take chs off (fx- n d)))))
+         (match (head-col chs col-idx)
+           ((c/ChunkStrDict c1 d1 b1)
+            (unify-dict (cdr chs) col-idx c1 d1 b1 off e d n (if (eq d1 sd) rm (i32-vec-make (pvec-len d1) -1)) out dict seen))
+           (_ (unify-dict (cdr chs) col-idx codes sd bm 0 0 (fx+ d (fx- e off)) n rm out dict seen)))))))
 
-  ;; Build a deduplicated per-stripe dictionary `(dict . seen)` for one ChunkStrDict column over `rem` rows.
-  (def- build-col-stripe-dict ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)
-                               (dict (pvec str)) (seen (map str i64))) -> (pair (pvec str) (map str i64))
-    (if (fx<= rem 0)
-      (cons dict seen)
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (pr (match (pvec-ref (c/dwchunk-cols ch) col-idx)
-                   ((c/ChunkStrDict codes sd bm) (scan-dict-slice codes sd bm off (fx+ off take) dict seen))
-                   (_ (cons dict seen)))))
-        (build-col-stripe-dict chs col-idx (fx+ ci 1) 0 (fx- rem take) (car pr) (cdr pr)))))
+  ;; Build the unified stripe-wide ChunkStrDict of one DwStrDict column over `n` rows starting at `(chs, off)`.
+  (def- build-dict ((chs (list c/DwChunk)) (col-idx i64) (off i64) (n i64)) -> c/DwColChunk
+    (unify-dict chs col-idx (i32-vec-make 0 0) (pvec-empty) nil off 0 0 n (i32-vec-make 0 0) (i32-vec-make n -1)
+                (pvec-empty) (make-map)))
 
-  ;; Build per-stripe unified `(dict . seen)` tables for every DwStrDict column in `sc` covering `srows` rows.
-  (def- build-stripe-dicts ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64) (srows i64)
-                            (col-idx i64) (ncols i64) (acc (pvec (? (pair (pvec str) (map str i64))))))
-                           -> (pvec (? (pair (pvec str) (map str i64))))
-    (if (fx>= col-idx ncols)
+  ;; Build unified stripe-wide dictionary columns in column order for the DwStrDict columns `cols[0..c]` over `n` rows.
+  (def- build-dicts ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64) (n i64) (c i64)
+                     (acc (list c/DwColChunk))) -> (list c/DwColChunk)
+    (if (fx< c 0)
       acc
-      (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) col-idx)))
-             (entry (match ty
-                      (s/DwStrDict (build-col-stripe-dict chs col-idx ci off srows (pvec-empty) (make-map)))
-                      (_ nil))))
-        (build-stripe-dicts sc chs ci off srows (fx+ col-idx 1) ncols (pvec-push acc entry)))))
+      (build-dicts cols chs off n (fx- c 1)
+        (match (s/dwcoldef-type (pvec-ref cols c)) (s/DwStrDict (cons (build-dict chs c off n) acc)) (_ acc)))))
 
-  ;; Re-encode ChunkStrDict codes from `src[s..s+(end-d))` into affine `out[d..end)` using unified `seen`.
-  (def- copy-dict-seen-slice ((src i32-vec) (src-dict (pvec str)) (bm (? i64-vec)) (seen (map str i64))
-                              (s i64) (d i64) (end i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= d end)
-      out
-      (let ((nc (if (c/dw-valid-get bm s) (map-get-or seen (pvec-ref src-dict (i32-vec-ref src s)) 0) 0)))
-        (copy-dict-seen-slice src src-dict bm seen (fx+ s 1) (fx+ d 1) end (i32-vec-set out d nc)))))
+  ;; Copy rows `pos + [i..n)` of stripe-wide unified codes `src`, turning -1 into a NULL bit over code 0.
+  (def- cut-codes ((dict (pvec str)) (src i32-vec) (pos i64) (i i64) (n i64) (out !i32-vec) (bm !i64-vec)) -> c/DwColChunk
+    (if (fx>= i n)
+      (c/ChunkStrDict out dict (validity bm))
+      (let ((k (i32-vec-ref src (fx+ pos i))))
+        (if (fx>= k 0)
+          (cut-codes dict src pos (fx+ i 1) n (i32-vec-set out i k) bm)
+          (cut-codes dict src pos (fx+ i 1) n out (clear-null bm i n))))))
 
-  ;; Re-chunk ChunkStrDict codes covering `rem` rows against the stripe's unified dictionary map `seen`.
-  (def- rechunk-str-dict ((chs (pvec c/DwChunk)) (col-idx i64) (seen (map str i64))
-                          (ci i64) (off i64) (d i64) (rem i64) (out !i32-vec)) -> i32-vec
-    (if (fx<= rem 0)
-      out
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             ((out1 !i32-vec) (match (pvec-ref (c/dwchunk-cols ch) col-idx)
-                                ((c/ChunkStrDict src sd bm)
-                                 (copy-dict-seen-slice src sd bm seen off d (fx+ d take) out))
-                                (_ out))))
-        (rechunk-str-dict chs col-idx seen (fx+ ci 1) 0 (fx+ d take) (fx- rem take) out1))))
+  ;; Cut the canonical `n`-row chunk at stripe row `pos` out of the first stripe-wide dictionary column.
+  (def- cut-dict ((dicts (list c/DwColChunk)) (pos i64) (n i64)) -> c/DwColChunk
+    (match (car dicts)
+      ((c/ChunkStrDict codes dict _) (cut-codes dict codes pos 0 n (i32-vec-make n 0) (i64-vec-make 0 0)))
+      (col col)))
 
   ;; Copy shifted offsets `(src[s] + delta)` into affine `out[d..end]` inclusive (including trailing sentinel).
   ;; @opt-hot
@@ -352,16 +383,14 @@
       (copy-offs-slice src delta (fx+ s 1) (fx+ d 1) end (i64-vec-set out d (fx+ (i64-vec-ref src s) delta)))))
 
   ;; Re-chunk ChunkStrView (is-bytes=nil) or ChunkBytes (is-bytes=t) by bulk-slicing byte buffers and shifting offsets.
-  (def- rechunk-str-view ((chs (pvec c/DwChunk)) (col-idx i64) (is-bytes bool) (ci i64) (off i64)
+  (def- rechunk-str-view ((chs (list c/DwChunk)) (col-idx i64) (is-bytes bool) (off i64)
                           (d i64) (rem i64) (bbase i64) (offs !i64-vec) (pfx !i64-vec)
                           (parts (list str)) (bm (? i64-vec))) -> c/DwColChunk
     (if (fx<= rem 0)
       (let ((bs (bytes-concat (reverse parts))))
         (if is-bytes (c/ChunkBytes offs bs bm) (c/ChunkStrView offs bs pfx bm)))
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (cc (pvec-ref (c/dwchunk-cols ch) col-idx))
+      (let* ((take (head-take chs off rem))
+             (cc (head-col chs col-idx))
              (s-offs (match cc ((c/ChunkStrView o _ _ _) o) ((c/ChunkBytes o _ _) o) (_ nil))))
         (if (null s-offs)
           (let ((bs (bytes-concat (reverse parts))))
@@ -375,91 +404,94 @@
                   (if is-bytes pfx
                     (match cc ((c/ChunkStrView _ _ sp _) (copy-i64-slice sp off d (fx+ d take) pfx)) (_ pfx))))
                  (parts1 (if (fx> blen 0) (cons (sub s-bs b0 b1) parts) parts)))
-            (rechunk-str-view chs col-idx is-bytes (fx+ ci 1) 0 (fx+ d take) (fx- rem take)
+            (rechunk-str-view (cdr chs) col-idx is-bytes 0 (fx+ d take) (fx- rem take)
                                   (fx+ bbase blen) offs1 pfx1 parts1 bm))))))
 
   ;; Count total flattened i64 list elements across ChunkListI64 slices covering `rem` rows.
-  (def- count-list-i64-vals ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64) (acc i64)) -> i64
+  (def- count-list-i64-vals ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (add (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem))
+             (add (match (head-col chs col-idx)
                     ((c/ChunkListI64 s-offs _ _) (fx- (i64-vec-ref s-offs (fx+ off take)) (i64-vec-ref s-offs off)))
                     (_ 0))))
-        (count-list-i64-vals chs col-idx (fx+ ci 1) 0 (fx- rem take) (fx+ acc add)))))
+        (count-list-i64-vals (cdr chs) col-idx 0 (fx- rem take) (fx+ acc add)))))
 
   ;; Re-chunk ChunkListI64 by packing flattened i64 values and shifted offsets into canonical chunk vectors.
-  (def- rechunk-list-i64 ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64)
+  (def- rechunk-list-i64 ((chs (list c/DwChunk)) (col-idx i64) (off i64)
                           (d i64) (rem i64) (vbase i64) (offs !i64-vec) (vals !i64-vec)
                           (bm (? i64-vec))) -> c/DwColChunk
     (if (fx<= rem 0)
       (c/ChunkListI64 offs vals bm)
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail)))
-        (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+      (let* ((take (head-take chs off rem)))
+        (match (head-col chs col-idx)
           ((c/ChunkListI64 s-offs s-vals _)
            (let* ((v0 (i64-vec-ref s-offs off))
                   (v1 (i64-vec-ref s-offs (fx+ off take)))
                   (vlen (fx- v1 v0))
                   ((offs1 !i64-vec) (copy-offs-slice s-offs (fx- vbase v0) off d (fx+ d take) offs))
                   ((vals1 !i64-vec) (copy-i64-slice s-vals v0 vbase (fx+ vbase vlen) vals)))
-             (rechunk-list-i64 chs col-idx (fx+ ci 1) 0 (fx+ d take) (fx- rem take)
+             (rechunk-list-i64 (cdr chs) col-idx 0 (fx+ d take) (fx- rem take)
                                (fx+ vbase vlen) offs1 vals1 bm)))
           (_ (c/ChunkListI64 offs vals bm))))))
 
-  ;; Re-chunk one column `col-idx` of length `out-n` from raw chunks starting at `(ci, off)`.
-  (def- rechunk-one-col ((chs (pvec c/DwChunk)) (col-idx i64) (dinfo (? (pair (pvec str) (map str i64))))
-                         (ci i64) (off i64) (out-n i64)) -> c/DwColChunk
-    (let* ((sample (pvec-ref (c/dwchunk-cols (pvec-ref chs ci)) col-idx))
-           (bm (if (range-has-null-p chs col-idx ci off out-n t)
-                 (rechunk-valid-loop chs col-idx ci off 0 out-n (i64-vec-make (c/dw-valid-words out-n) 0))
-                 nil)))
-      (match sample
-        ((c/ChunkI64 _ _) (c/ChunkI64 (rechunk-i64 chs col-idx ci off 0 out-n (i64-vec-make out-n 0)) bm))
-        ((c/ChunkI32 _ _) (c/ChunkI32 (rechunk-i32 chs col-idx ci off 0 out-n (i32-vec-make out-n 0)) bm))
-        ((c/ChunkF64 _ _) (c/ChunkF64 (rechunk-f64 chs col-idx ci off 0 out-n (f64-vec-make out-n 0.0)) bm))
-        ((c/ChunkF32 _ _) (c/ChunkF32 (rechunk-fixed-f32 chs col-idx 1 ci off 0 out-n (f32-vec-make out-n 0.0)) bm))
-        ((c/ChunkBool _ _) (c/ChunkBool (rechunk-bool chs col-idx ci off 0 out-n (u8-vec-make out-n 0)) bm))
-        ((c/ChunkStrDict _ d0 _)
-         (if (null dinfo)
-           (c/ChunkStrDict (i32-vec-make out-n 0) d0 bm)
-           (c/ChunkStrDict (rechunk-str-dict chs col-idx (cdr dinfo) ci off 0 out-n (i32-vec-make out-n 0))
-                           (car dinfo) bm)))
-        ((c/ChunkStrView _ _ _ _)
-         (rechunk-str-view chs col-idx nil ci off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
-                               (i64-vec-make out-n 0) nil bm))
-        ((c/ChunkBytes _ _ _)
-         (rechunk-str-view chs col-idx t ci off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
-                               (i64-vec-make 0 0) nil bm))
-        ((c/ChunkFixedF32 dim _ _)
-         (c/ChunkFixedF32 dim (rechunk-fixed-f32 chs col-idx dim ci off 0 out-n (f32-vec-make (fx* out-n dim) 0.0)) bm))
-        ((c/ChunkListI64 _ _ _)
-         (let ((nvals (count-list-i64-vals chs col-idx ci off out-n 0)))
-           (rechunk-list-i64 chs col-idx ci off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
-                             (i64-vec-make nvals 0) bm))))))
+  ;; Copy column `col-idx` (shaped like its first source chunk `sample`) with final validity bitmap `bm`.
+  ;; Dictionary columns never get here: `rechunk-cols-loop` cuts them from the unified codes.
+  (def- copy-one-col ((chs (list c/DwChunk)) (col-idx i64) (off i64) (out-n i64) (sample c/DwColChunk) (bm (? i64-vec)))
+                     -> c/DwColChunk
+    (match sample
+      ((c/ChunkI64 _ _) (c/ChunkI64 (rechunk-i64 chs col-idx off 0 out-n (i64-vec-make out-n 0)) bm))
+      ((c/ChunkI32 _ _) (c/ChunkI32 (rechunk-i32 chs col-idx off 0 out-n (i32-vec-make out-n 0)) bm))
+      ((c/ChunkF64 _ _) (c/ChunkF64 (rechunk-f64 chs col-idx off 0 out-n (f64-vec-make out-n 0.0)) bm))
+      ((c/ChunkF32 _ _) (c/ChunkF32 (rechunk-fixed-f32 chs col-idx 1 off 0 out-n (f32-vec-make out-n 0.0)) bm))
+      ((c/ChunkBool _ _) (c/ChunkBool (rechunk-bool chs col-idx off 0 out-n (u8-vec-make out-n 0)) bm))
+      ((c/ChunkStrDict _ _ _) sample)
+      ((c/ChunkStrView _ _ _ _)
+       (rechunk-str-view chs col-idx nil off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
+                             (i64-vec-make out-n 0) nil bm))
+      ((c/ChunkBytes _ _ _)
+       (rechunk-str-view chs col-idx t off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
+                             (i64-vec-make 0 0) nil bm))
+      ((c/ChunkFixedF32 dim _ _)
+       (c/ChunkFixedF32 dim (rechunk-fixed-f32 chs col-idx dim off 0 out-n (f32-vec-make (fx* out-n dim) 0.0)) bm))
+      ((c/ChunkListI64 _ _ _)
+       (let ((nvals (count-list-i64-vals chs col-idx off out-n 0)))
+         (rechunk-list-i64 chs col-idx off 0 out-n 0 (i64-vec-make (fx+ out-n 1) 0)
+                           (i64-vec-make nvals 0) bm)))))
 
-  ;; Re-chunk all columns `[col-idx..ncols)` into one canonical DwChunk of `out-n` rows starting at `(ci, off)`.
-  (def- rechunk-cols-loop ((chs (pvec c/DwChunk)) (dicts (pvec (? (pair (pvec str) (map str i64)))))
-                           (ci i64) (off i64) (out-n i64) (col-idx i64) (ncols i64)
+  ;; Re-chunk one non-dictionary column `col-idx` of length `out-n` from raw chunks starting at `(chs, off)`.
+  ;; A fixed-width column that already is that canonical chunk is shared, not copied.
+  (def- rechunk-one-col ((chs (list c/DwChunk)) (col-idx i64) (off i64) (out-n i64)) -> c/DwColChunk
+    (let ((sample (head-col chs col-idx)))
+      (if (and (fx= off 0) (fx= (c/dw-col-len sample) out-n) (null (c/dw-col-valid sample))
+               (match sample ((c/ChunkStrView _ _ _ _) nil) ((c/ChunkBytes _ _ _) nil) ((c/ChunkListI64 _ _ _) nil) (_ t)))
+        sample
+        (copy-one-col chs col-idx off out-n sample
+                      (rechunk-valid chs col-idx off 0 out-n (i64-vec-make (c/dw-valid-words out-n) 0))))))
+
+  ;; Re-chunk all columns `[col-idx..ncols)` into one canonical DwChunk of `out-n` rows starting at `(chs, off)`, stripe row `pos`.
+  (def- rechunk-cols-loop ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (dicts (list c/DwColChunk))
+                           (off i64) (pos i64) (out-n i64) (col-idx i64) (ncols i64)
                            (acc (pvec c/DwColChunk))) -> c/DwChunk
-    (if (fx>= col-idx ncols)
-      (c/make-dwchunk out-n acc)
-      (let ((col (rechunk-one-col chs col-idx (pvec-ref dicts col-idx) ci off out-n)))
-        (rechunk-cols-loop chs dicts ci off out-n (fx+ col-idx 1) ncols (pvec-push acc col)))))
+    (cond
+      ((fx>= col-idx ncols) (c/make-dwchunk out-n acc))
+      ((match (s/dwcoldef-type (pvec-ref cols col-idx)) (s/DwStrDict t) (_ nil))
+       (rechunk-cols-loop cols chs (cdr dicts) off pos out-n (fx+ col-idx 1) ncols
+         (pvec-push acc (cut-dict dicts pos out-n))))
+      (t
+       (rechunk-cols-loop cols chs dicts off pos out-n (fx+ col-idx 1) ncols
+         (pvec-push acc (rechunk-one-col chs col-idx off out-n))))))
 
-  ;; Emit canonical <= 2,048-row chunks covering `rem` rows of one stripe starting at `(ci, off)`.
-  (def- rechunk-stripe-chunks ((chs (pvec c/DwChunk)) (dicts (pvec (? (pair (pvec str) (map str i64)))))
-                               (ncols i64) (ci i64) (off i64) (rem i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx<= rem 0)
+  ;; Emit canonical <= 2,048-row chunks covering rows `[pos..srows)` of one stripe starting at `(chs, off)`.
+  (def- rechunk-stripe-chunks ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (dicts (list c/DwColChunk))
+                               (off i64) (pos i64) (srows i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= pos srows)
       acc
-      (let* ((vlen (s/DW-VEC-LEN))
+      (let* ((vlen (s/DW-VEC-LEN)) (rem (fx- srows pos))
              (out-n (if (fx> rem vlen) vlen rem))
-             (ch (rechunk-cols-loop chs dicts ci off out-n 0 ncols (pvec-empty)))
-             (nxt (advance-cursor chs ci off out-n)))
-        (rechunk-stripe-chunks chs dicts ncols (car nxt) (cdr nxt) (fx- rem out-n) (pvec-push acc ch)))))
+             (ch (rechunk-cols-loop cols chs dicts off pos out-n 0 (pvec-len cols) (pvec-empty)))
+             (nxt (advance-cursor chs off out-n)))
+        (rechunk-stripe-chunks cols (car nxt) dicts (cdr nxt) (fx+ pos out-n) srows (pvec-push acc ch)))))
 
   ;; Upper bound on ALNDW1 validity bitmap bytes across canonical 2,048-row chunks covering `r` rows.
   (def- bm-bytes-bound ((r i64)) -> i64
@@ -523,14 +555,12 @@
           (fit-var-in-chunk offs scale (fx+ s 1) end r1 pay1 has-bm cap-bytes)))))
 
   ;; Largest row count in `1..rem` keeping an offset-indexed column within `cap-bytes`.
-  (def- fit-var-col ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)
+  (def- fit-var-col ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
                      (r-acc i64) (pay-acc i64) (has-bm bool) (cap-bytes i64)) -> i64
     (if (fx<= rem 0)
       r-acc
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (col (pvec-ref (c/dwchunk-cols ch) col-idx))
+      (let* ((take (head-take chs off rem))
+             (col (head-col chs col-idx))
              (offs (var-col-offs col))
              (scale (match col ((c/ChunkListI64 _ _ _) 8) (_ 1)))
              (bm1 (or has-bm (not (null (c/dw-col-valid col)))))
@@ -538,7 +568,7 @@
              (r1 (fx+ r-acc take))
              (pay1 (fx+ pay-acc slice-pay)))
         (if (fx<= (var-col-bytes r1 pay1 bm1) cap-bytes)
-          (fit-var-col chs col-idx (fx+ ci 1) 0 (fx- rem take) r1 pay1 bm1 cap-bytes)
+          (fit-var-col (cdr chs) col-idx 0 (fx- rem take) r1 pay1 bm1 cap-bytes)
           (fit-var-in-chunk offs scale off (fx+ off take) r-acc pay-acc bm1 cap-bytes)))))
 
   ;; Sum serialized ALNDW1 dictionary entry bytes `(4 + len(s))` over `dict[i..n)`, stopping once `acc > limit`.
@@ -548,21 +578,19 @@
       (dict-entries-bytes dict (fx+ i 1) n (fx+ acc (fx+ 4 (len (pvec-ref dict i)))) limit)))
 
   ;; Fast chunk-level upper bound on DwStrDict uncompressed bytes (returns > limit early if exact scan needed).
-  (def- dict-col-ub-loop ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)
-                          (r-tot i64) (dbytes i64) (has-bm bool) (limit i64)) -> i64
+  ;; Chunks sharing the dictionary object `prev` are counted once; a missed identity only loosens the bound.
+  (def- dict-col-ub-loop ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
+                          (prev (pvec str)) (r-tot i64) (dbytes i64) (has-bm bool) (limit i64)) -> i64
     (if (fx<= rem 0)
       (fx+ dbytes (fx+ (fxshl r-tot 2) (if has-bm (bm-bytes-bound r-tot) 0)))
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (col (pvec-ref (c/dwchunk-cols ch) col-idx))
+      (let* ((take (head-take chs off rem))
+             (col (head-col chs col-idx))
              (bm1 (or has-bm (not (null (c/dw-col-valid col)))))
-             (d1 (match col
-                   ((c/ChunkStrDict _ sd _) (dict-entries-bytes sd 0 (pvec-len sd) dbytes limit))
-                   (_ dbytes))))
+             (sd (match col ((c/ChunkStrDict _ d _) d) (_ prev)))
+             (d1 (if (eq sd prev) dbytes (dict-entries-bytes sd 0 (pvec-len sd) dbytes limit))))
         (if (fx> d1 limit)
           (fx+ limit 1)
-          (dict-col-ub-loop chs col-idx (fx+ ci 1) 0 (fx- rem take) r-tot d1 bm1 limit)))))
+          (dict-col-ub-loop (cdr chs) col-idx 0 (fx- rem take) sd r-tot d1 bm1 limit)))))
 
   ;; Exact row-by-row DwStrDict scan inside one chunk `[s..end)` tracking deduplicated dictionary bytes.
   (def- fit-dict-in-chunk ((codes i32-vec) (sd (pvec str)) (vbm (? i64-vec)) (s i64) (end i64)
@@ -581,15 +609,13 @@
           (fit-dict-in-chunk codes sd vbm (fx+ s 1) end r1 d1
                              (if is-new (map-put seen st t) seen) has-bm cap-bytes)))))
 
-  ;; Exact deduplicated DwStrDict row cap across chunks starting at `(ci, off)` up to `rem` rows.
-  (def- fit-dict-exact ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)
+  ;; Exact deduplicated DwStrDict row cap across chunks starting at `(chs, off)` up to `rem` rows.
+  (def- fit-dict-exact ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
                         (r-acc i64) (dbytes i64) (seen (map str bool)) (has-bm bool) (cap-bytes i64)) -> i64
     (if (fx<= rem 0)
       r-acc
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (col (pvec-ref (c/dwchunk-cols ch) col-idx))
+      (let* ((take (head-take chs off rem))
+             (col (head-col chs col-idx))
              (bm1 (or has-bm (not (null (c/dw-col-valid col))))))
         (match col
           ((c/ChunkStrDict codes sd vbm)
@@ -597,109 +623,125 @@
                  (fit-dict-in-chunk codes sd vbm off (fx+ off take) r-acc dbytes seen bm1 cap-bytes)
              (if stopped
                r1
-               (fit-dict-exact chs col-idx (fx+ ci 1) 0 (fx- rem take) r1 d1 seen1 bm1 cap-bytes))))
+               (fit-dict-exact (cdr chs) col-idx 0 (fx- rem take) r1 d1 seen1 bm1 cap-bytes))))
           (_ r-acc)))))
 
   ;; Tighten `max-r` across all columns so every column stays within ALNDW1's 16 MiB per-column cap.
-  (def- cap-cols-rows ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64)
+  (def- cap-cols-rows ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64)
                        (col-idx i64) (ncols i64) (max-r i64) (col-cap i64)) -> i64
     (if (or (fx>= col-idx ncols) (fx<= max-r 1))
       (if (fx< max-r 1) 1 max-r)
-      (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) col-idx)))
+      (let* ((ty (s/dwcoldef-type (pvec-ref cols col-idx)))
              (fsz (fixed-col-row-bytes ty))
              (r1 (cond
                    ((fx> fsz 0)
                     (let* ((q (fx/ col-cap fsz))
                            (r0 (cond ((fx< q 1) 1) ((fx< q max-r) q) (t max-r))))
-                      (if (range-has-null-p chs col-idx ci off max-r nil) (shrink-fixed-rows r0 fsz col-cap) r0)))
+                      (if (range-has-bitmap-p chs col-idx off max-r) (shrink-fixed-rows r0 fsz col-cap) r0)))
                    ((match ty (s/DwStrDict t) (_ nil))
-                    (if (fx<= (dict-col-ub-loop chs col-idx ci off max-r max-r 4 nil col-cap) col-cap)
+                    (if (fx<= (dict-col-ub-loop chs col-idx off max-r (pvec-empty) max-r 4 nil col-cap) col-cap)
                       max-r
-                      (fit-dict-exact chs col-idx ci off max-r 0 4 (make-map) nil col-cap)))
+                      (fit-dict-exact chs col-idx off max-r 0 4 (make-map) nil col-cap)))
                    (t
-                    (fit-var-col chs col-idx ci off max-r 0 0 nil col-cap)))))
-        (cap-cols-rows sc chs ci off (fx+ col-idx 1) ncols (if (fx< r1 max-r) r1 max-r) col-cap))))
+                    (fit-var-col chs col-idx off max-r 0 0 nil col-cap)))))
+        (cap-cols-rows cols chs off (fx+ col-idx 1) ncols (if (fx< r1 max-r) r1 max-r) col-cap))))
 
   ;; Measure offset-indexed column ALNDW1 byte bound over `rem` rows in O(chunks).
-  (def- var-col-measure ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64)
+  (def- var-col-measure ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
                          (r-tot i64) (pay-acc i64) (has-bm bool)) -> i64
     (if (fx<= rem 0)
       (var-col-bytes r-tot pay-acc has-bm)
-      (let* ((ch (pvec-ref chs ci))
-             (avail (fx- (c/dwchunk-rows ch) off))
-             (take (if (fx< rem avail) rem avail))
-             (col (pvec-ref (c/dwchunk-cols ch) col-idx))
+      (let* ((take (head-take chs off rem))
+             (col (head-col chs col-idx))
              (offs (var-col-offs col))
              (scale (match col ((c/ChunkListI64 _ _ _) 8) (_ 1)))
              (bm1 (or has-bm (not (null (c/dw-col-valid col)))))
              (add (fx* (fx- (i64-vec-ref offs (fx+ off take)) (i64-vec-ref offs off)) scale)))
-        (var-col-measure chs col-idx (fx+ ci 1) 0 (fx- rem take) r-tot (fx+ pay-acc add) bm1))))
+        (var-col-measure (cdr chs) col-idx 0 (fx- rem take) r-tot (fx+ pay-acc add) bm1))))
+
+  ;; Serialized ALNDW1 bytes of the entry table of dictionary column `col` (0 for any other column).
+  ;; The self-call never runs: it blocks inlining, which would clone the whole of `unify-dict` for this one reader.
+  (def- dict-table-bytes ((col c/DwColChunk)) -> i64
+    (match col
+      ((c/ChunkStrDict _ d _)
+       (if (fx< (pvec-len d) 0)
+         (dict-table-bytes col)
+         (dict-entries-bytes d 0 (pvec-len d) 4 (s/DW-MAX-STRIPE-UNCOMP))))
+      (_ 0)))
 
   ;; Measure deduplicated DwStrDict ALNDW1 byte bound over `rem` rows (used only when fast upper bound > 32 MiB).
-  (def- dict-col-exact-bytes ((chs (pvec c/DwChunk)) (col-idx i64) (ci i64) (off i64) (rem i64) (r-tot i64)) -> i64
-    (let* ((pr (build-col-stripe-dict chs col-idx ci off rem (pvec-empty) (make-map)))
-           (d (car pr))
-           (dbytes (dict-entries-bytes d 0 (pvec-len d) 4 (s/DW-MAX-STRIPE-UNCOMP)))
-           (has-bm (range-has-null-p chs col-idx ci off rem nil)))
-      (fx+ dbytes (fx+ (fxshl r-tot 2) (if has-bm (bm-bytes-bound r-tot) 0)))))
+  (def- dict-col-exact-bytes ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64) (r-tot i64)) -> i64
+    (fx+ (dict-table-bytes (build-dict chs col-idx off rem))
+         (fx+ (fxshl r-tot 2) (if (range-has-bitmap-p chs col-idx off rem) (bm-bytes-bound r-tot) 0))))
 
   ;; Sum uncompressed ALNDW1 byte bounds across columns `[col-idx..ncols)` for `rows` rows.
-  (def- stripe-uncomp-bytes ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64) (rows i64)
-                             (col-idx i64) (ncols i64) (exact-dict bool) (acc i64) (limit i64)) -> i64
-    (if (or (fx>= col-idx ncols) (fx> acc limit))
+  ;; `exact` nil is one quick sound upper bound: every nullable column is charged a bitmap, dictionaries are not
+  ;; deduplicated across chunks, and a column above the 16 MiB cap reports `limit + 1`.
+  (def- stripe-uncomp-bytes ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64) (rows i64)
+                             (col-idx i64) (exact bool) (acc i64) (limit i64)) -> i64
+    (if (or (fx>= col-idx (pvec-len cols)) (fx> acc limit))
       acc
-      (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) col-idx)))
+      (let* ((cd (pvec-ref cols col-idx))
+             (ty (s/dwcoldef-type cd))
              (fsz (fixed-col-row-bytes ty))
+             (nl (and (not exact) (s/dwcoldef-nullable cd)))
              (cb (cond
                    ((fx> fsz 0)
-                    (fx+ (fx* rows fsz) (if (range-has-null-p chs col-idx ci off rows nil) (bm-bytes-bound rows) 0)))
+                    (fx+ (fx* rows fsz)
+                         (if (if exact (range-has-bitmap-p chs col-idx off rows) nl) (bm-bytes-bound rows) 0)))
                    ((match ty (s/DwStrDict t) (_ nil))
-                    (if exact-dict
-                      (dict-col-exact-bytes chs col-idx ci off rows rows)
-                      (dict-col-ub-loop chs col-idx ci off rows rows 4 nil limit)))
+                    (if exact
+                      (dict-col-exact-bytes chs col-idx off rows rows)
+                      (dict-col-ub-loop chs col-idx off rows (pvec-empty) rows 4 nl limit)))
                    (t
-                    (var-col-measure chs col-idx ci off rows rows 0 nil)))))
-        (stripe-uncomp-bytes sc chs ci off rows (fx+ col-idx 1) ncols exact-dict (fx+ acc cb) limit))))
+                    (var-col-measure chs col-idx off rows rows 0 nl)))))
+        (if (and (not exact) (fx> cb (s/DW-MAX-COL-UNCOMP)))
+          (fx+ limit 1)
+          (stripe-uncomp-bytes cols chs off rows (fx+ col-idx 1) exact (fx+ acc cb) limit)))))
 
   ;; Binary search the largest row count in `lo..hi` whose aggregate stripe uncompressed bytes <= `stripe-cap`.
-  (def- bsearch-stripe-rows ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64) (ncols i64)
+  (def- bsearch-stripe-rows ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64)
                              (lo i64) (hi i64) (stripe-cap i64)) -> i64
     (if (fx>= lo hi)
       lo
       (let* ((mid (fx+ lo (fx/ (fx+ (fx- hi lo) 1) 2)))
-             (tot (stripe-uncomp-bytes sc chs ci off mid 0 ncols t 0 stripe-cap)))
+             (tot (stripe-uncomp-bytes cols chs off mid 0 t 0 stripe-cap)))
         (if (fx<= tot stripe-cap)
-          (bsearch-stripe-rows sc chs ci off ncols mid hi stripe-cap)
-          (bsearch-stripe-rows sc chs ci off ncols lo (fx- mid 1) stripe-cap)))))
+          (bsearch-stripe-rows cols chs off mid hi stripe-cap)
+          (bsearch-stripe-rows cols chs off lo (fx- mid 1) stripe-cap)))))
+
+  ;; True when `rows` rows starting at `(chs, off)` fit every ALNDW1 byte cap by the quick upper bound.
+  (def- quick-fit-p ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64) (rows i64)) -> bool
+    (let ((cap (s/DW-MAX-STRIPE-UNCOMP)))
+      (fx<= (stripe-uncomp-bytes cols chs off rows 0 nil 0 cap) cap)))
 
   ;; Choose the largest stripe row count in `1..min(rem-tot, 65536)` satisfying 16 MiB/col and 32 MiB/stripe ALNDW1 caps.
-  (def- choose-stripe-rows ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64) (rem-tot i64)) -> i64
+  (def- choose-stripe-rows ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64) (rem-tot i64)) -> i64
     (let* ((smax (s/DW-STRIPE-ROWS))
-           (r0 (if (fx> rem-tot smax) smax rem-tot))
-           (ncols (s/dw-schema-col-count sc))
-           (col-cap (s/DW-MAX-COL-UNCOMP))
-           (stripe-cap (s/DW-MAX-STRIPE-UNCOMP))
-           (r1 (cap-cols-rows sc chs ci off 0 ncols r0 col-cap)))
-      (cond
-        ((fx<= r1 1) 1)
-        ((fx<= (stripe-uncomp-bytes sc chs ci off r1 0 ncols nil 0 stripe-cap) stripe-cap)
-         r1)
-        ((fx<= (stripe-uncomp-bytes sc chs ci off r1 0 ncols t 0 stripe-cap) stripe-cap)
-         r1)
-        (t (bsearch-stripe-rows sc chs ci off ncols 1 (fx- r1 1) stripe-cap)))))
+           (r0 (if (fx> rem-tot smax) smax rem-tot)))
+      (if (quick-fit-p cols chs off r0)
+        r0
+        (let ((stripe-cap (s/DW-MAX-STRIPE-UNCOMP))
+              (r1 (cap-cols-rows cols chs off 0 (pvec-len cols) r0 (s/DW-MAX-COL-UNCOMP))))
+          (cond
+            ((fx<= r1 1) 1)
+            ((or (quick-fit-p cols chs off r1)
+                 (fx<= (stripe-uncomp-bytes cols chs off r1 0 t 0 stripe-cap) stripe-cap))
+             r1)
+            (t (bsearch-stripe-rows cols chs off 1 (fx- r1 1) stripe-cap)))))))
 
   ;; Pack raw column chunks onto canonical 2,048-row chunks and ALNDW1-bounded (<= 65,536 rows, <= 16 MiB/col,
   ;; <= 32 MiB/stripe) stripes with per-stripe reconciled StrDict dictionaries and refreshed zone maps.
-  (def- pack-chunks->stripes ((tbl i64-vec) (sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (off i64)
+  (def- pack-chunks->stripes ((tbl i64-vec) (sc s/DwSchema) (chs (list c/DwChunk)) (off i64)
                               (rem-tot i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
     (if (fx<= rem-tot 0)
       acc
-      (let* ((srows (choose-stripe-rows sc chs ci off rem-tot))
-             (ncols (s/dw-schema-col-count sc))
-             (dicts (build-stripe-dicts sc chs ci off srows 0 ncols (pvec-empty)))
-             (schs (rechunk-stripe-chunks chs dicts ncols ci off srows (pvec-empty)))
-             (nxt (advance-cursor chs ci off srows)))
-        (pack-chunks->stripes tbl sc chs (car nxt) (cdr nxt) (fx- rem-tot srows)
+      (let* ((cols (s/dwschema-cols sc))
+             (srows (choose-stripe-rows cols chs off rem-tot))
+             (dicts (build-dicts cols chs off srows (fx- (pvec-len cols) 1) nil))
+             (schs (rechunk-stripe-chunks cols chs dicts off 0 srows (pvec-empty)))
+             (nxt (advance-cursor chs off srows)))
+        (pack-chunks->stripes tbl sc (car nxt) (cdr nxt) (fx- rem-tot srows)
                               (pvec-push acc (c/dw-stripe-from-chunks tbl sc schs 0))))))
 
   ;; Compact all pending delta stripes into canonical packed 2,048-row base stripes bounded by ALNDW1 row and
@@ -708,50 +750,12 @@
     (let ((ds (dwdeltatable-delta-stripes dt)))
       (if (fx= (pvec-len ds) 0) dt
         (let* ((sc (dwdeltatable-schema dt))
-               (chs (collect-delta-chunks ds 1 (pvec-len ds) (c/dwstripe-chunks (pvec-ref ds 0)) 0 (pvec-empty)))
-               (tot (sum-chunk-rows chs 0 (pvec-len chs) 0))
-               (merged (pack-chunks->stripes (i64-vec-make 0 0) sc chs 0 0 tot (dwdeltatable-base-stripes dt))))
+               (chs (collect-chunks ds (pvec-len ds) (pvec-empty) -1 nil))
+               (merged (pack-chunks->stripes (i64-vec-make 0 0) sc chs 0 (sum-chunk-rows chs 0) (dwdeltatable-base-stripes dt))))
           (make-dwdeltatable sc merged (pvec-empty)
                              (dwdeltatable-watermark-lsn dt)
                              (dwdeltatable-total-rows dt)
                              (dwdeltatable-compact-thresh dt))))))
-
-  ;; Keep the stores out of the row lookups: a pvec-ref between the loop entry
-  ;; and an inlined store invalidates the proven-writable ownership proof.
-  ;; The self-call only blocks inlining: a negative index stays negative and still traps.
-  ;; Write v into affine !i64-vec out[i] without copying the output.
-  ;; @opt-hot
-  (def- put-i64 ((out !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (fx< i -1) (put-i64 out -1 v) (i64-vec-set out i v)))
-
-  ;; Write v into affine !i32-vec out[i] without copying the output.
-  ;; @opt-hot
-  (def- put-i32 ((out !i32-vec) (i i64) (v i64)) -> !i32-vec
-    (if (fx< i -1) (put-i32 out -1 v) (i32-vec-set out i v)))
-
-  ;; Write v into affine !u8-vec out[i] without copying the output.
-  ;; @opt-hot
-  (def- put-u8 ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
-    (if (fx< i -1) (put-u8 out -1 v) (u8-vec-set out i v)))
-
-  ;; Write v into affine !f64-vec out[i] without copying the output.
-  ;; @opt-hot
-  (def- put-f64 ((out !f64-vec) (i i64) (v f64)) -> !f64-vec
-    (if (fx< i -1) (put-f64 out -1 v) (f64-vec-set out i v)))
-
-  ;; Write v into affine !f32-vec out[i] without copying the output.
-  ;; @opt-hot
-  (def- put-f32 ((out !f32-vec) (i i64) (v f64)) -> !f32-vec
-    (if (fx< i -1) (put-f32 out -1 v) (f32-vec-set out i v)))
-
-  ;; Clear the bit of NULL row i in a bitmap over n rows. A zero-length bm means all valid: the words are allocated at the
-  ;; first NULL only, with zero padding.
-  (def- clear-null ((bm !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx> (i64-vec-len bm) 0)
-      (c/dw-valid-set bm i nil)
-      (let* ((w (c/dw-valid-words n)) (r (fxmod n 56))
-             ((v !i64-vec) (i64-vec-make w 72057594037927935)))
-        (clear-null (if (fx= r 0) v (i64-vec-set v (fx- w 1) (fx- (fxshl 1 r) 1))) i n))))
 
   ;; Advance row list `rs` by `n` rows in O(n) with zero heap allocation.
   (def- drop-rows ((rs (list (pvec s/DwVal))) (n i64)) -> (list (pvec s/DwVal))
@@ -776,102 +780,91 @@
       (s/DwErrTypeError
         (cat "htap_delta: " (if (null kind) "NULL in non-nullable column: " (cat kind " type mismatch for column: ")) cname))))
 
-  ;; Fused 1-pass validate + stripe dictionary builder for DwStrDict; returns (dict, seen, dict-bytes, has-null).
-  (def- build-sdict-checked ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (rem i64)
-                             (dict (pvec str)) (seen (map str i64)) (dbytes i64) (has-null bool))
-                            -> (res/Result (tuple (pvec str) (map str i64) i64 bool) s/DwErr)
-    (if (or (fx<= rem 0) (null rs))
-      (res/Ok (vec dict seen dbytes has-null))
-      (let ((v (pvec-ref (car rs) c)))
-        (match v
-          (s/DwValNull
-           (if nullable
-             (build-sdict-checked (cdr rs) c nullable cname (fx- rem 1) dict seen dbytes t)
-             (res/Err (cell-type-err v cname))))
-          (_
-           (let ((st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ nil))))
-             (if (null st)
-               (res/Err (cell-type-err v cname))
-               (let ((sl (len st)))
-                 (cond
-                   ((fx> sl (s/DW-MAX-CELL-BYTES))
-                    (res/Err (s/DwErrValueTooLarge
-                               (match v ((s/DwValBytes _) "htap_delta: bytes exceeds 4 MiB cell cap")
-                                        (_ "htap_delta: string exceeds 4 MiB cell cap")))))
-                   ((map-has seen st)
-                    (build-sdict-checked (cdr rs) c nullable cname (fx- rem 1) dict seen dbytes has-null))
-                   (t
-                    (build-sdict-checked (cdr rs) c nullable cname (fx- rem 1) (pvec-push dict st)
-                      (map-put seen st (pvec-len dict)) (fx+ dbytes (fx+ 4 sl)) has-null)))))))))))
+  ;; Over-long string or bytes cell error.
+  (def- cell-size-err ((v s/DwVal)) -> s/DwErr
+    (s/DwErrValueTooLarge
+      (cat "htap_delta: " (match v ((s/DwValBytes _) "bytes") (_ "string")) " exceeds 4 MiB cell cap")))
 
-  ;; Precompute validated stripe-level dictionaries for all DwStrDict columns in the first `sn` rows of `rs`.
-  (def- build-sdicts-checked ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal))) (sn i64)
-                              (c i64) (ncols i64) (acc (pvec (? (tuple (pvec str) (map str i64) i64 bool)))))
-                             -> (res/Result (pvec (? (tuple (pvec str) (map str i64) i64 bool))) s/DwErr)
-    (if (fx>= c ncols)
-      (res/Ok acc)
+  ;; Fused 1-pass validate + stripe dictionary builder for DwStrDict rows `[i..n)`; returns a ChunkStrDict, NULL = code -1.
+  (def- fill-sdict ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (i i64) (n i64)
+                    (codes !i32-vec) (dict (pvec str)) (seen (map str i64)))
+                   -> (res/Result c/DwColChunk s/DwErr)
+    (if (fx>= i n)
+      (res/Ok (c/ChunkStrDict codes dict nil))
+      (let* ((v (pvec-ref (car rs) c))
+             (st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ nil))))
+        (cond
+          ((null st)
+           (if (and nullable (s/dw-val-null-p v))
+             (fill-sdict (cdr rs) c nullable cname (fx+ i 1) n codes dict seen)
+             (res/Err (cell-type-err v cname))))
+          ((fx> (len st) (s/DW-MAX-CELL-BYTES)) (res/Err (cell-size-err v)))
+          (t
+           (let ((k (map-get-or seen st -1)))
+             (if (fx>= k 0)
+               (fill-sdict (cdr rs) c nullable cname (fx+ i 1) n (put-i32 codes i k) dict seen)
+               (let ((k1 (pvec-len dict)))
+                 (fill-sdict (cdr rs) c nullable cname (fx+ i 1) n (put-i32 codes i k1)
+                             (pvec-push dict st) (map-put seen st k1))))))))))
+
+  ;; Precompute validated stripe-wide dictionary columns, in column order, over `sn` rows of `rs`.
+  (def- build-sdicts ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal))) (sn i64) (c i64)
+                      (acc (list c/DwColChunk))) -> (res/Result (list c/DwColChunk) s/DwErr)
+    (if (fx>= c (pvec-len cols))
+      (res/Ok (reverse acc))
       (let ((cd (pvec-ref cols c)))
         (match (s/dwcoldef-type cd)
           (s/DwStrDict
-           (match (build-sdict-checked rs c (s/dwcoldef-nullable cd) (s/dwcoldef-name cd)
-                    sn (pvec-empty) (make-map) 4 nil)
+           (match (fill-sdict rs c (s/dwcoldef-nullable cd) (s/dwcoldef-name cd) 0 sn (i32-vec-make sn -1)
+                              (pvec-empty) (make-map))
              ((res/Err e) (res/Err e))
-             ((res/Ok sd) (build-sdicts-checked cols rs sn (fx+ c 1) ncols (pvec-push acc sd)))))
-          (_ (build-sdicts-checked cols rs sn (fx+ c 1) ncols (pvec-push acc nil)))))))
+             ((res/Ok sd) (build-sdicts cols rs sn (fx+ c 1) (cons sd acc)))))
+          (_ (build-sdicts cols rs sn (fx+ c 1) acc))))))
 
   ;; Fused 1-pass validate + direct affine encode for DwI64 / DwTsUs / DwDec64 with lazy validity words.
   ;; @opt-hot
   (def- build-col-i64-checked ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (is-dec bool) (tsc i64)
-                               (i i64) (n i64) (out !i64-vec) (bm !i64-vec))
-                              -> (res/Result c/DwColChunk s/DwErr)
+                               (i i64) (n i64) (out !i64-vec) (bm !i64-vec)) -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (c/ChunkI64 out (if (fx> (i64-vec-len bm) 0) bm nil)))
-      (let ((v (pvec-ref (car rs) c)))
-        (match v
-          (s/DwValNull
-           (if nullable
+      (res/Ok (c/ChunkI64 out (validity bm)))
+      (let* ((v (pvec-ref (car rs) c))
+             (x (match v
+                  ((s/DwValI64 y) (if is-dec nil y)) ((s/DwValI32 y) (if is-dec nil y))
+                  ((s/DwValDec64 y _) (if is-dec y nil)) (_ nil))))
+        (cond
+          ((null x)
+           (if (and nullable (s/dw-val-null-p v))
              (build-col-i64-checked (cdr rs) c nullable cname is-dec tsc (fx+ i 1) n out (clear-null bm i n))
              (res/Err (cell-type-err v cname))))
-          (_
-           (if is-dec
-             (match v
-               ((s/DwValDec64 x vsc)
-                (cond
-                  ((not (fx= vsc tsc)) (res/Err (s/DwErrTypeError "htap_delta: Dec64 scale mismatch")))
-                  ((not (s/dw-dec-valid-p x)) (res/Err (s/DwErrOverflow "htap_delta: Dec64 outside domain")))
-                  (t (build-col-i64-checked (cdr rs) c nullable cname is-dec tsc (fx+ i 1) n (put-i64 out i x) bm))))
-               (_ (res/Err (cell-type-err v cname))))
-             (let ((x (match v ((s/DwValI64 y) y) ((s/DwValI32 y) y) (_ nil))))
-               (if (null x)
-                 (res/Err (cell-type-err v cname))
-                 (build-col-i64-checked (cdr rs) c nullable cname is-dec tsc (fx+ i 1) n (put-i64 out i x) bm)))))))))
+          ((and is-dec (not (fx= (match v ((s/DwValDec64 _ vsc) vsc) (_ tsc)) tsc)))
+           (res/Err (s/DwErrTypeError "htap_delta: Dec64 scale mismatch")))
+          ((and is-dec (not (s/dw-dec-valid-p x)))
+           (res/Err (s/DwErrOverflow "htap_delta: Dec64 outside domain")))
+          (t
+           (build-col-i64-checked (cdr rs) c nullable cname is-dec tsc (fx+ i 1) n (put-i64 out i x) bm))))))
 
   ;; Fused 1-pass validate + direct affine encode for DwI32 / DwDate32 with lazy validity words.
   (def- fill-i32 ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (is-date bool)
-                  (i i64) (n i64) (out !i32-vec) (bm !i64-vec))
-                 -> (res/Result c/DwColChunk s/DwErr)
+                  (i i64) (n i64) (out !i32-vec) (bm !i64-vec)) -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (c/ChunkI32 out (if (fx> (i64-vec-len bm) 0) bm nil)))
-      (let ((v (pvec-ref (car rs) c)))
-        (match v
-          (s/DwValNull
-           (if nullable
+      (res/Ok (c/ChunkI32 out (validity bm)))
+      (let* ((v (pvec-ref (car rs) c))
+             (x (match v ((s/DwValI32 y) y) ((s/DwValI64 y) y) (_ nil))))
+        (cond
+          ((null x)
+           (if (and nullable (s/dw-val-null-p v))
              (fill-i32 (cdr rs) c nullable cname is-date (fx+ i 1) n out (clear-null bm i n))
              (res/Err (cell-type-err v cname))))
-          (_
-           (let ((x (match v ((s/DwValI32 y) y) ((s/DwValI64 y) y) (_ nil))))
-             (cond
-               ((null x) (res/Err (cell-type-err v cname)))
-               ((and (fx>= x -2147483648) (fx<= x 2147483647))
-                (fill-i32 (cdr rs) c nullable cname is-date (fx+ i 1) n (put-i32 out i x) bm))
-               (t (res/Err (s/DwErrOverflow (if is-date "htap_delta: date32 out of range" "htap_delta: i32 out of range")))))))))))
+          ((and (fx>= x -2147483648) (fx<= x 2147483647))
+           (fill-i32 (cdr rs) c nullable cname is-date (fx+ i 1) n (put-i32 out i x) bm))
+          (t (res/Err (s/DwErrOverflow (if is-date "htap_delta: date32 out of range" "htap_delta: i32 out of range"))))))))
 
   ;; Fused 1-pass validate + direct affine encode for DwBool with lazy validity words.
   (def- fill-bool ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str)
                    (i i64) (n i64) (out !u8-vec) (bm !i64-vec))
                   -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (c/ChunkBool out (if (fx> (i64-vec-len bm) 0) bm nil)))
+      (res/Ok (c/ChunkBool out (validity bm)))
       (let ((v (pvec-ref (car rs) c)))
         (match v
           ((s/DwValBool b)
@@ -887,77 +880,51 @@
                   (i i64) (n i64) (out !f64-vec) (bm !i64-vec))
                  -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (c/ChunkF64 out (if (fx> (i64-vec-len bm) 0) bm nil)))
+      (res/Ok (c/ChunkF64 out (validity bm)))
       (let ((v (pvec-ref (car rs) c)))
-        (if (s/dw-val-null-p v)
-          (if nullable
-            (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n out (clear-null bm i n))
-            (res/Err (cell-type-err v cname)))
-          (let ((ok (match v ((s/DwValF64 _) t) ((s/DwValF32 _) t) (_ (match v ((s/DwValI64 _) t) ((s/DwValI32 _) t) (_ nil))))))
-            (if (not ok)
-              (res/Err (cell-type-err v cname))
-              (let ((x (match v ((s/DwValF64 y) y) ((s/DwValF32 y) y) (_ (f64 (match v ((s/DwValI64 y) y) ((s/DwValI32 y) y) (_ 0)))))))
-                (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n (put-f64 out i x) bm))))))))
+        (match v
+          ((s/DwValF64 x) (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n (put-f64 out i x) bm))
+          ((s/DwValF32 x) (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n (put-f64 out i x) bm))
+          ((s/DwValI64 x) (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n (put-f64 out i (f64 x)) bm))
+          ((s/DwValI32 x) (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n (put-f64 out i (f64 x)) bm))
+          (_
+           (if (and nullable (s/dw-val-null-p v))
+             (fill-f64 (cdr rs) c nullable cname (fx+ i 1) n out (clear-null bm i n))
+             (res/Err (cell-type-err v cname))))))))
 
   ;; Fused 1-pass validate + direct affine encode for DwF32 with lazy validity words.
   (def- fill-f32 ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str)
                   (i i64) (n i64) (out !f32-vec) (bm !i64-vec))
                  -> (res/Result c/DwColChunk s/DwErr)
     (if (fx>= i n)
-      (res/Ok (c/ChunkF32 out (if (fx> (i64-vec-len bm) 0) bm nil)))
-      (let ((v (pvec-ref (car rs) c)))
-        (if (s/dw-val-null-p v)
-          (if nullable
-            (fill-f32 (cdr rs) c nullable cname (fx+ i 1) n out (clear-null bm i n))
-            (res/Err (cell-type-err v cname)))
-          (let ((ok (match v ((s/DwValF32 _) t) ((s/DwValF64 _) t) (_ nil))))
-            (if (not ok)
-              (res/Err (cell-type-err v cname))
-              (let ((x (match v ((s/DwValF32 y) y) ((s/DwValF64 y) y) (_ 0.0))))
-                (fill-f32 (cdr rs) c nullable cname (fx+ i 1) n (put-f32 out i x) bm))))))))
-
-  ;; Encode already-validated DwStrDict chunk rows directly into affine !i32-vec with lazy validity words.
-  (def- fill-sdict ((rs (list (pvec s/DwVal))) (c i64) (i i64) (n i64)
-                    (dict (pvec str)) (seen (map str i64)) (codes !i32-vec)
-                    (bm !i64-vec)) -> c/DwColChunk
-    (if (fx>= i n)
-      (c/ChunkStrDict codes dict (if (fx> (i64-vec-len bm) 0) bm nil))
-      (let* ((v (pvec-ref (car rs) c))
-             (st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ nil))))
-        (if (null st)
-          (fill-sdict (cdr rs) c (fx+ i 1) n dict seen codes (clear-null bm i n))
-          (fill-sdict (cdr rs) c (fx+ i 1) n dict seen
-                      (put-i32 codes i (map-get-or seen st 0)) bm)))))
-
-  ;; Fused 1-pass validate + collect + payload-byte-count for DwStrView / DwBytes with lazy validity words.
-  (def- fill-str ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (is-bytes bool)
-                  (i i64) (n i64) (acc (pvec str)) (bm !i64-vec) (pbytes i64))
-                 -> (res/Result (pair c/DwColChunk i64) s/DwErr)
-    (if (fx>= i n)
-      (let* ((vbm (if (fx> (i64-vec-len bm) 0) bm nil))
-             (sv (c/dw-col-make-str-view acc vbm))
-             (col (if is-bytes
-                    (match sv ((c/ChunkStrView offs bs _ _) (c/ChunkBytes offs bs vbm)) (_ sv))
-                    sv)))
-        (res/Ok (cons col pbytes)))
+      (res/Ok (c/ChunkF32 out (validity bm)))
       (let ((v (pvec-ref (car rs) c)))
         (match v
-          (s/DwValNull
-           (if nullable
-             (fill-str (cdr rs) c nullable cname is-bytes (fx+ i 1) n
-               (pvec-push acc "") (clear-null bm i n) pbytes)
-             (res/Err (cell-type-err v cname))))
+          ((s/DwValF32 x) (fill-f32 (cdr rs) c nullable cname (fx+ i 1) n (put-f32 out i x) bm))
+          ((s/DwValF64 x) (fill-f32 (cdr rs) c nullable cname (fx+ i 1) n (put-f32 out i x) bm))
           (_
-           (let ((st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ nil))))
-             (if (null st)
-               (res/Err (cell-type-err v cname))
-               (let ((sl (len st)))
-                 (if (fx> sl (s/DW-MAX-CELL-BYTES))
-                   (res/Err (s/DwErrValueTooLarge
-                              (match v ((s/DwValBytes _) "htap_delta: bytes exceeds 4 MiB cell cap")
-                                       (_ "htap_delta: string exceeds 4 MiB cell cap"))))
-                   (fill-str (cdr rs) c nullable cname is-bytes (fx+ i 1) n
-                     (pvec-push acc st) bm (fx+ pbytes sl)))))))))))
+           (if (and nullable (s/dw-val-null-p v))
+             (fill-f32 (cdr rs) c nullable cname (fx+ i 1) n out (clear-null bm i n))
+             (res/Err (cell-type-err v cname))))))))
+
+  ;; Fused 1-pass validate + direct offset/prefix encode for DwStrView / DwBytes with lazy validity words.
+  (def- fill-str ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (is-bytes bool) (i i64) (n i64)
+                  (off i64) (offs !i64-vec) (pfx !i64-vec) (parts (list str)) (bm !i64-vec))
+                 -> (res/Result c/DwColChunk s/DwErr)
+    (if (fx>= i n)
+      (let ((os (put-i64 offs n off)) (bs (bytes-concat (reverse parts))) (vbm (validity bm)))
+        (res/Ok (if is-bytes (c/ChunkBytes os bs vbm) (c/ChunkStrView os bs pfx vbm))))
+      (let* ((v (pvec-ref (car rs) c))
+             (st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ nil))))
+        (cond
+          ((null st)
+           (if (and nullable (s/dw-val-null-p v))
+             (fill-str (cdr rs) c nullable cname is-bytes (fx+ i 1) n off (put-i64 offs i off) pfx parts (clear-null bm i n))
+             (res/Err (cell-type-err v cname))))
+          ((fx> (len st) (s/DW-MAX-CELL-BYTES)) (res/Err (cell-size-err v)))
+          (t
+           (fill-str (cdr rs) c nullable cname is-bytes (fx+ i 1) n (fx+ off (len st)) (put-i64 offs i off)
+                     (if is-bytes pfx (put-i64 pfx i (s/dw-str-prefix7 st))) (cons st parts) bm))))))
 
   ;; Reject unsupported row-ingest column types (DwFixedF32 / DwListI64) with exact cell/schema errors.
   (def- reject-unsupported-col ((rs (list (pvec s/DwVal))) (c i64) (nullable bool) (cname str) (i i64) (n i64))
@@ -969,101 +936,63 @@
           (reject-unsupported-col (cdr rs) c nullable cname (fx+ i 1) n)
           (cell-type-err v cname)))))
 
-  ;; The first chunk populates one payload counter per column; later chunks update it.
-  ;; Validate and build all columns `[c..ncols)` for one chunk of `n` rows starting at `rs` while accumulating payload bytes.
-  (def- build-chunk-cols-checked ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal)))
-                                  (sdicts (pvec (? (tuple (pvec str) (map str i64) i64 bool))))
-                                  (n i64) (c i64) (ncols i64)
-                                  (acc (pvec c/DwColChunk)) (col-pay (pvec i64)))
-                                 -> (res/Result (pair c/DwChunk (pvec i64)) s/DwErr)
-    (if (fx>= c ncols)
-      (res/Ok (cons (c/make-dwchunk n acc) col-pay))
+  ;; Validate and build all columns `[c..)` for one chunk of `n` rows starting at `rs`, stripe row `pos`.
+  (def- build-chunk-cols ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal))) (sdicts (list c/DwColChunk))
+                          (pos i64) (n i64) (c i64) (acc (pvec c/DwColChunk))) -> (res/Result c/DwChunk s/DwErr)
+    (if (fx>= c (pvec-len cols))
+      (res/Ok (c/make-dwchunk n acc))
       (let* ((cd (pvec-ref cols c))
              (ty (s/dwcoldef-type cd))
              (nl (s/dwcoldef-nullable cd))
              (nm (s/dwcoldef-name cd))
              ((ebm !i64-vec) (i64-vec-make 0 0))
-             (is-var (match ty (s/DwStrView t) (s/DwBytes t) (_ nil))))
-        (if is-var
-          (match (fill-str rs c nl nm (match ty (s/DwBytes t) (_ nil)) 0 n (pvec-empty) ebm 0)
-            ((res/Err e) (res/Err e))
-            ((res/Ok pr)
-             (let ((cp1 (if (fx= c (pvec-len col-pay)) (pvec-push col-pay (cdr pr)) (pvec-set col-pay c (fx+ (pvec-ref col-pay c) (cdr pr))))))
-               (build-chunk-cols-checked cols rs sdicts n (fx+ c 1) ncols (pvec-push acc (car pr)) cp1))))
-          (let ((r (match ty
-                     (s/DwI64 (build-col-i64-checked rs c nl nm nil 0 0 n (i64-vec-make n 0) ebm))
-                     (s/DwTsUs (build-col-i64-checked rs c nl nm nil 0 0 n (i64-vec-make n 0) ebm))
-                     ((s/DwDec64 tsc) (build-col-i64-checked rs c nl nm t tsc 0 n (i64-vec-make n 0) ebm))
-                     (s/DwI32 (fill-i32 rs c nl nm nil 0 n (i32-vec-make n 0) ebm))
-                     (s/DwDate32 (fill-i32 rs c nl nm t 0 n (i32-vec-make n 0) ebm))
-                     (s/DwBool (fill-bool rs c nl nm 0 n (u8-vec-make n 0) ebm))
-                     (s/DwF64 (fill-f64 rs c nl nm 0 n (f64-vec-make n 0.0) ebm))
-                     (s/DwF32 (fill-f32 rs c nl nm 0 n (f32-vec-make n 0.0) ebm))
-                     (s/DwStrDict
-                      (let ((sd (pvec-ref sdicts c)))
-                        (res/Ok (if (null sd)
-                                  (c/ChunkStrDict (i32-vec-make n 0) (pvec-empty) nil)
-                                  (fill-sdict rs c 0 n (at sd 0) (at sd 1) (i32-vec-make n 0) ebm)))))
-                     (_ (res/Err (reject-unsupported-col rs c nl nm 0 n))))))
-            (match r
-              ((res/Err e) (res/Err e))
-              ((res/Ok col)
-               (build-chunk-cols-checked cols rs sdicts n (fx+ c 1) ncols (pvec-push acc col) (if (fx= c (pvec-len col-pay)) (pvec-push col-pay 0) col-pay)))))))))
-
-  ;; Build all 2,048-row validated chunks for one stripe covering `rem` rows starting at `rs`.
-  (def- build-stripe-chunks-checked ((cols (pvec s/DwColDef)) (ncols i64) (rs (list (pvec s/DwVal)))
-                                     (sdicts (pvec (? (tuple (pvec str) (map str i64) i64 bool))))
-                                     (rem i64) (acc (pvec c/DwChunk)) (col-pay (pvec i64)))
-                                    -> (res/Result (pair (pvec c/DwChunk) (pvec i64)) s/DwErr)
-    (if (fx<= rem 0)
-      (res/Ok (cons acc col-pay))
-      (let ((n (if (fx> rem 2048) 2048 rem)))
-        (match (build-chunk-cols-checked cols rs sdicts n 0 ncols (pvec-empty) col-pay)
+             (is-dict (match ty (s/DwStrDict t) (_ nil)))
+             (r (match ty
+                  (s/DwI64 (build-col-i64-checked rs c nl nm nil 0 0 n (i64-vec-make n 0) ebm))
+                  (s/DwTsUs (build-col-i64-checked rs c nl nm nil 0 0 n (i64-vec-make n 0) ebm))
+                  ((s/DwDec64 tsc) (build-col-i64-checked rs c nl nm t tsc 0 n (i64-vec-make n 0) ebm))
+                  (s/DwI32 (fill-i32 rs c nl nm nil 0 n (i32-vec-make n 0) ebm))
+                  (s/DwDate32 (fill-i32 rs c nl nm t 0 n (i32-vec-make n 0) ebm))
+                  (s/DwBool (fill-bool rs c nl nm 0 n (u8-vec-make n 0) ebm))
+                  (s/DwF64 (fill-f64 rs c nl nm 0 n (f64-vec-make n 0.0) ebm))
+                  (s/DwF32 (fill-f32 rs c nl nm 0 n (f32-vec-make n 0.0) ebm))
+                  (s/DwStrDict (res/Ok (cut-dict sdicts pos n)))
+                  (s/DwStrView (fill-str rs c nl nm nil 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil ebm))
+                  (s/DwBytes (fill-str rs c nl nm t 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make 0 0) nil ebm))
+                  (_ (res/Err (reject-unsupported-col rs c nl nm 0 n))))))
+        (match r
           ((res/Err e) (res/Err e))
-          ((res/Ok pr)
-           (build-stripe-chunks-checked cols ncols (drop-rows rs n) sdicts (fx- rem n)
-             (pvec-push acc (car pr)) (cdr pr)))))))
+          ((res/Ok col)
+           (build-chunk-cols cols rs (if is-dict (cdr sdicts) sdicts) pos n (fx+ c 1) (pvec-push acc col)))))))
 
-  ;; O(ncols) upper-bound check whether a freshly built stripe fits ALNDW1 16 MiB/col and 32 MiB/stripe byte caps.
-  (def- stripe-fits-bytecaps-p ((cols (pvec s/DwColDef)) (sdicts (pvec (? (tuple (pvec str) (map str i64) i64 bool))))
-                                (col-pay (pvec i64)) (sn i64) (c i64) (ncols i64) (tot i64)) -> bool
-    (cond
-      ((fx> tot (s/DW-MAX-STRIPE-UNCOMP)) nil)
-      ((fx>= c ncols) t)
-      (t
-       (let* ((cd (pvec-ref cols c))
-              (ty (s/dwcoldef-type cd))
-              (bm-ub (if (s/dwcoldef-nullable cd) (bm-bytes-bound sn) 0))
-              (fsz (fixed-col-row-bytes ty))
-              (cb (cond
-                    ((fx> fsz 0) (fx+ (fx* sn fsz) bm-ub))
-                    ((match ty (s/DwStrDict t) (_ nil))
-                     (let ((sd (pvec-ref sdicts c)))
-                       (fx+ (if (null sd) 4 (at sd 2)) (fx+ (fxshl sn 2) bm-ub))))
-                    (t (var-col-bytes sn (pvec-ref col-pay c) (s/dwcoldef-nullable cd))))))
-         (if (fx> cb (s/DW-MAX-COL-UNCOMP))
-           nil
-           (stripe-fits-bytecaps-p cols sdicts col-pay sn (fx+ c 1) ncols (fx+ tot cb)))))))
+  ;; Build all 2,048-row validated chunks covering rows `[pos..sn)` of one stripe starting at `rs`.
+  (def- build-stripe-chunks ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal))) (sdicts (list c/DwColChunk))
+                             (pos i64) (sn i64) (acc (pvec c/DwChunk))) -> (res/Result (pvec c/DwChunk) s/DwErr)
+    (if (fx>= pos sn)
+      (res/Ok acc)
+      (let ((n (if (fx> (fx- sn pos) 2048) 2048 (fx- sn pos))))
+        (match (build-chunk-cols cols rs sdicts pos n 0 (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ch)
+           (build-stripe-chunks cols (drop-rows rs n) sdicts (fx+ pos n) sn (pvec-push acc ch)))))))
 
   ;; Build validated, ALNDW1 byte-cap-compliant stripes from `rem` rows starting at `rs` and append directly to `ds`.
-  (def- build-ingest-stripes ((tbl i64-vec) (sc s/DwSchema) (cols (pvec s/DwColDef)) (ncols i64)
-                              (rs (list (pvec s/DwVal))) (rem i64) (ds (pvec c/DwStripe)))
+  (def- build-ingest-stripes ((tbl i64-vec) (sc s/DwSchema) (rs (list (pvec s/DwVal))) (rem i64) (ds (pvec c/DwStripe)))
                              -> (res/Result (pvec c/DwStripe) s/DwErr)
     (if (fx<= rem 0)
       (res/Ok ds)
-      (let ((sn (if (fx> rem 65536) 65536 rem)))
-        (match (build-sdicts-checked cols rs sn 0 ncols (pvec-empty))
+      (let ((sn (if (fx> rem 65536) 65536 rem)) (cols (s/dwschema-cols sc)))
+        (match (build-sdicts cols rs sn 0 nil)
           ((res/Err e) (res/Err e))
           ((res/Ok sdicts)
-           (match (build-stripe-chunks-checked cols ncols rs sdicts sn (pvec-empty) (pvec-empty))
+           (match (build-stripe-chunks cols rs sdicts 0 sn (pvec-empty))
              ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (let ((chs (car pr)) (col-pay (cdr pr)) (rs-nxt (drop-rows rs sn)))
-                (if (stripe-fits-bytecaps-p cols sdicts col-pay sn 0 ncols 0)
-                  (build-ingest-stripes tbl sc cols ncols rs-nxt (fx- rem sn)
-                    (pvec-push ds (c/dw-stripe-from-chunks tbl sc chs 0)))
-                  (build-ingest-stripes tbl sc cols ncols rs-nxt (fx- rem sn)
-                          (pack-chunks->stripes tbl sc chs 0 0 sn ds)))))))))))
+             ((res/Ok chs)
+              (let ((lst (collect-chunks (pvec-empty) 0 chs (fx- (pvec-len chs) 1) nil)))
+                (build-ingest-stripes tbl sc (drop-rows rs sn) (fx- rem sn)
+                  (if (quick-fit-p cols lst 0 sn)
+                    (pvec-push ds (c/dw-stripe-from-chunks tbl sc chs 0))
+                    (pack-chunks->stripes tbl sc lst 0 sn ds)))))))))))
 
   ;; Finalize an ingest update onto `dt`, optionally auto-compacting when pending deltas hit `compact-thresh`.
   (def- finish-ingest ((dt DwDeltaTable) (ds1 (pvec c/DwStripe)) (new-lsn i64) (add-rows i64) (auto-c bool)) -> DwDeltaTable
@@ -1096,14 +1025,13 @@
        (res/Ok (finish-ingest dt (dwdeltatable-delta-stripes dt) new-lsn 0 nil)))
       (t
        (let* ((sc (dwdeltatable-schema dt))
-              (cols (s/dwschema-cols sc))
               (ncols (s/dw-schema-col-count sc)))
          (match (count-rows-list-checked rows ncols 0)
            ((res/Err e) (res/Err e))
            ((res/Ok nrows)
             (if (fx> nrows (fx- (s/DW-I61-MAX) (dwdeltatable-total-rows dt)))
               (res/Err (s/DwErrOverflow "htap_delta: total row count exceeds 61-bit limit"))
-              (match (build-ingest-stripes (i64-vec-make 0 0) sc cols ncols rows nrows (dwdeltatable-delta-stripes dt))
+              (match (build-ingest-stripes (i64-vec-make 0 0) sc rows nrows (dwdeltatable-delta-stripes dt))
                 ((res/Err e) (res/Err e))
                 ((res/Ok ds1) (res/Ok (finish-ingest dt ds1 new-lsn nrows t)))))))))))
 
