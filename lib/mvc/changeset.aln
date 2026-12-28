@@ -56,10 +56,12 @@
           (t (has-error-loop (cdr es) field code))))
   (def (cs-has-error-p a) ((cs (core/Changeset a)) (field str) (code str)) -> bool (has-error-loop (core/changeset-errors cs) field code))
   ;; == 2. Validators ==
-  ;; True iff s[i..n) is all ASCII whitespace (1-compare fast reject for >32).
+  ;; A byte is whitespace if it is space or one of the five ASCII spacing controls.
   (def- blank-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((b (byte s i))) (if (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))) (blank-loop s (fx+ i 1) n) nil))))
+      (let ((b (byte s i)))
+        (and (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (blank-loop s (fx+ i 1) n)))))
+
   ;; Error "required" when v is empty or only whitespace (fast 2-insn reject when first byte > 32).
   (def (validate-required a) ((cs (core/Changeset a)) (field str) (v str)) -> (core/Changeset a)
     (let ((n (len v)))
@@ -73,23 +75,31 @@
   ;; Byte length lo <= len(v) <= hi (fast inline bounds check skips check-length call when valid).
   (def (validate-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
     (let ((n (len v))) (if (and (fx>= n lo) (fx<= n hi)) cs (check-length cs field n lo hi " bytes"))))
-  ;; Byte length of the well-formed UTF-8 sequence at i (RFC 3629: no overlongs, surrogates or > U+10FFFF; inline cont check), or 0.
-  (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (byte s i)) (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
-      (cond
-        ((fx< b0 128) 1)
-        ((and (fx>= b0 194) (fx<= b0 223) (fx= (fxand b1 192) 128)) 2)
-        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n) (fx= (fxand b1 192) 128) (fx= (fxand (byte s (fx+ i 2)) 192) 128)
-              (not (and (fx= b0 224) (fx< b1 160))) (not (and (fx= b0 237) (fx> b1 159)))) 3)
-        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n) (fx= (fxand b1 192) 128) (fx= (fxand (byte s (fx+ i 2)) 192) 128)
-              (fx= (fxand (byte s (fx+ i 3)) 192) 128) (not (and (fx= b0 240) (fx< b1 144))) (not (and (fx= b0 244) (fx> b1 143)))) 4)
-        (t 0))))
-  ;; Code point count of s[i..n) added to acc, or -1 at the first ill-formed sequence (direct non-ASCII check + SIMD ASCII skip).
+  ;; Width of one non-ASCII scalar, or zero for a malformed or truncated sequence.
+  (def- utf8-seq-len ((s str) (i i64) (n i64) (b i64)) -> i64
+    (cond
+      ((fx< b 224)
+       (if (and (fx>= b 194) (fx< (fx+ i 1) n) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) 2 0))
+      ((fx< b 240)
+       (if (fx>= (fx+ i 2) n) 0
+         (let* ((w (bytes-u16-at s (fx+ i 1))) (b1 (fxand w 255)))
+           (if (and (fx= (fxand w 49344) 32896)
+                    (not (or (and (fx= b 224) (fx< b1 160)) (and (fx= b 237) (fx> b1 159))))) 3 0))))
+      ((and (fx<= b 244) (fx< (fx+ i 3) n))
+       (let* ((w (bytes-u32-at s i)) (b1 (fxand (fxshr w 8) 255)))
+         (if (and (fx= (fxand (fxshr w 8) 12632256) 8421504)
+                  (not (or (and (fx= b 240) (fx< b1 144)) (and (fx= b 244) (fx> b1 143))))) 4 0)))
+      (t 0)))
+
+  ;; Count ASCII runs and well-formed multibyte scalars in one traversal.
   (def- utf8-count-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
-      (let ((k (if (fx>= (byte s i) 128) i (bytes-find-non-ascii s i))))
-        (if (fx>= k n) (fx+ acc (fx- n i))
-          (let ((m (utf8-seq-len s k n))) (if (fx= m 0) -1 (utf8-count-loop s (fx+ k m) n (fx+ (fx+ acc (fx- k i)) 1))))))))
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (let ((j (bytes-find-non-ascii s i))) (utf8-count-loop s j n (fx+ acc (fx- j i))))
+          (let ((k (utf8-seq-len s i n b)))
+            (if (fx= k 0) -1 (utf8-count-loop s (fx+ i k) n (fx+ acc 1))))))))
+
   ;; Number of Unicode scalar values in s, or -1 if s is not well-formed UTF-8 (1..32B SWAR short-ASCII fast path + SIMD).
   (def utf8-length ((s str)) -> i64
     (let ((n (len s)))

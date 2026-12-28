@@ -557,21 +557,9 @@
              ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
              ((res/Ok ids) (res/Ok ids)))))))
 
-  ;; Compare the fixed-size fields of a wrapper attribute without a generic structural comparison.
-  (def- same-attr-p ((a LiveAttr) (b LiveAttr)) -> bool
-    (or (eq a b)
-        (match a
-          ((LAttr n v) (match b ((LAttr m w) (and (eq n m) (equal v w))) (_ nil)))
-          ((LUrl n v) (match b ((LUrl m w) (and (eq n m) (equal v w))) (_ nil)))
-          ((LData n v) (match b ((LData m w) (and (equal n m) (equal v w))) (_ nil)))
-          ((LAria n v) (match b ((LAria m w) (and (equal n m) (equal v w))) (_ nil)))
-          ((LFlag n v) (match b ((LFlag m w) (and (eq n m) (eq v w))) (_ nil)))
-          ((LOn n v) (match b ((LOn m w) (and (eq n m) (equal v w))) (_ nil)))
-          ((LField n v) (match b ((LField m w) (and (equal n m) (equal v w))) (_ nil))))))
-
-  ;; Walk the attribute list explicitly so even very long lists of non-emitting attributes are safe to compare.
+  ;; Compare one flat attribute at a time so long lists still use a tail loop.
   (def- same-attrs-p ((as (list LiveAttr)) (bs (list LiveAttr))) -> bool
-    (or (eq as bs) (and (not (null as)) (not (null bs)) (same-attr-p (car as) (car bs)) (same-attrs-p (cdr as) (cdr bs)))))
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (equal (car as) (car bs)) (same-attrs-p (cdr as) (cdr bs)))))
 
   ;; Match a key from the same schema only if its render and validation inputs still agree.
   (def- reuse-slot-p ((o SnapSlot) (f LiveFragment) (parent sym)) -> bool
@@ -637,6 +625,21 @@
               ((res/Err e) (res/Err e))
               ((res/Ok r) (snap-slots (cdr fs) parent s prior (if aligned (cdr os) nil) (cdr r) (cons (car r) out)))))))))
 
+  ;; Render a changed region and its shell, preserving the cumulative cap check before the shell cap.
+  (def- new-region ((k str) (tag sym) (attrs (list LiveAttr)) (slots (list SnapSlot)) (acc VAcc) (lim i64))
+      -> (res/Result (pair SnapRegion VAcc) LiveErr)
+    (let ((b (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) tag k attrs)))
+      (match (region-doc b tag k slots)
+        ((res/Err e) (res/Err e))
+        ((res/Ok d)
+         (let ((nb (fx+ (vacc-bytes acc) (html/safehtml-byte-len d))))
+           (if (fx> nb lim) (res/Err (LiveErrTree "render larger than the mount's cap"))
+             ;; Closing the shell cannot overflow after the complete region finished.
+             (let ((sh (html/html-sb-finish b)) (updated (vacc-with-bytes acc nb)))
+               (if (fx<= (html/safehtml-byte-len sh) 65536)
+                 (res/Ok (cons (make-snapregion k tag attrs (html/safehtml-bytes sh) slots d) updated))
+                 (res/Err (LiveErrTree (cat "shell " k ": html-builder: byte limit exceeded")))))))))))
+
   ;; Validate and render one region, failing early if the cumulative render exceeds lim.
   (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc))
       -> (res/Result (pair SnapRegion VAcc) LiveErr)
@@ -649,21 +652,12 @@
         (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s prior (if (null old) nil (snapregion-slots old)) acc1 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok sr)
-              (let ((b (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) tag k attrs)))
-                ;; The same slots in an equal wrapper render the same bytes.
-                (match (if (and (not (null old)) (same-slots-p (car sr) (snapregion-slots old)) (same-attrs-p attrs (snapregion-attrs old))
-                                (eq tag (snapregion-tag old)))
-                         (res/Ok (snapregion-doc old)) (region-doc b tag k (car sr)))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok d)
-                   (let* ((acc2 (cdr sr)) (nb (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))
-                     (if (fx> nb lim) (res/Err (LiveErrTree "render larger than the mount's cap"))
-                       ;; The finished region proves b did not overflow. The closed shell has its own smaller cap.
-                       (let ((sh (html/html-sb-finish b)))
-                         (if (fx> (html/safehtml-byte-len sh) 65536)
-                           (res/Err (LiveErrTree (cat "shell " k ": html-builder: byte limit exceeded")))
-                           (res/Ok (cons (make-snapregion k tag attrs (html/safehtml-bytes sh) (car sr) d)
-                                     (vacc-with-bytes acc2 nb))))))))))))))))
+              (if (and (not (null old)) (eq tag (snapregion-tag old)) (same-slots-p (car sr) (snapregion-slots old))
+                       (same-attrs-p attrs (snapregion-attrs old)))
+                (let ((nb (fx+ (vacc-bytes (cdr sr)) (html/safehtml-byte-len (snapregion-doc old)))))
+                  (if (fx> nb lim) (res/Err (LiveErrTree "render larger than the mount's cap"))
+                    (res/Ok (cons old (vacc-with-bytes (cdr sr) nb)))))
+                (new-region k tag attrs (car sr) (cdr sr) lim))))))))
 
   ;; Validate and render regions in order.
   (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc) (out (list SnapRegion)))

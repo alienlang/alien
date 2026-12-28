@@ -482,6 +482,10 @@
          (chk "tail append with edit" (equal (funcall k "app-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c") (slot "d" 'li "d")))
                                                                                           (region "side" 'div (divs (list "s") nil))))) "replace:b append:l"))
          (chk "head remove" (equal (funcall k "head-rem" (tr2 (list "b" "c") (list "s") nil)) "remove:a"))
+         (chk "head removes stay ahead of survivor edits"
+           (equal (funcall k "head-rem-many"
+                    (lc/make-livetree (list (region "l" 'ul (list (slot "c" 'li "C!"))) (region "side" 'div (divs (list "s") nil)))))
+             "remove:a remove:b replace:c"))
          (chk "head remove with edit" (equal (funcall k "head-rem-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "b" 'li "B!") (slot "c" 'li "c")))
                                                                                                 (region "side" 'div (divs (list "s") nil))))) "remove:a replace:b"))
          (chk "head prepend with edit" (equal (funcall k "head-pre-edit" (lc/make-livetree (list (region "l" 'ul (list (slot "z" 'li "z") (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c")))
