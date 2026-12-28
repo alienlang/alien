@@ -1,0 +1,588 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/wal_perf_test.aln -- db.wal encoders, decoders and recovery against slow reference models
+;;; Run with: build/alien --lib-dir lib --file tests/db/storage/wal_perf_test.aln --run main
+;;; 1. Transactions of 0 to 6 ops and checkpoints are byte-identical to frames built here one field at a time from
+;;;    dbt/enc-dbrow, for text with a non-ASCII, NUL or damaged byte at every place around the vector widths.
+;;; 2. Refused transactions report the first error in op order, and the row limit before or after a later bad value.
+;;; 3. A row payload decodes exactly when dbt/dec-dbrow accepts it: every number text of up to 4 characters, and every
+;;;    single damaged byte of a row that has all value kinds.
+;;; 4. Replay and ckpt-decode give the same rows as puts one at a time, with a balanced and complete PK index, for
+;;;    ascending, descending, repeated, interleaved and extreme keys, around the 256-row batches and on tables that
+;;;    already have rows, with deletes, table switches and indexed tables in between.
+;;; 5. A row of exactly 4 MiB, a frame payload of exactly 16 MiB and a transaction or checkpoint of exactly 64 MiB pass,
+;;;    one byte more does not.
+;;; 6. An op the store refuses, a damaged frame or a torn tail stops at the same transaction with the same error.
+;;; 7. The log file of single puts through WalDb, in each sync mode, is the reference frames one after another.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.btree :as bt)
+(import db.wal :as wal)
+(import sh :as sh)
+
+;; Print a labelled failure; returns ok so checks chain with `and`.
+(def- chk ((label str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] wal_perf: " label)) nil)))
+
+(def- uuid () -> str "0123456789abcdef")
+(def- i61-min () -> i64 -1152921504606846976)
+(def- u60-max () -> i64 1152921504606846975)
+
+;; The Ok value of r, or stop the run.
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (cat "unexpected " (dbt/db-err-msg e))))))
+
+;; The error text of r, or "ok".
+(def- (err-of a) ((r (res/Result a dbt/DbErr))) -> str
+  (match r ((res/Ok _) "ok") ((res/Err e) (str e))))
+
+;; Column definitions c0..c(n-1).
+(def- cols ((i i64) (n i64) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+  (if (fx>= i n)
+    (reverse acc)
+    (cols (fx+ i 1) n (cons (dbt/make-coldef (cat "c" (str i)) 'i64 (fx= (fxand i 1) 1) (if (fx= i 2) "(> x 0)" "")) acc))))
+
+;; Table tid with n columns; idx adds an ordered index on c1.
+(def- schema ((tid i64) (ver i64) (n i64) (idx bool)) -> dbt/TableSchema
+  (dbt/make-tableschema tid (cat "t" (str tid)) ver "c0" (cols 0 n nil)
+    (if idx (list (dbt/make-indexdef "ix" "c1" t)) nil) 'local))
+
+;; Tables 1 and 2 have two columns, 3 has two and an index, 4 has one; versions differ.
+(def- base-snap () -> st/DbSnap
+  (let* ((a (must (st/db-create-table (st/make-dbsnap (uuid) 5 40 (map) (map)) (schema 1 7 2 nil))))
+         (b (must (st/db-create-table a (schema 2 4294967295 2 nil)))) (c (must (st/db-create-table b (schema 3 1 2 t)))))
+    (must (st/db-create-table c (schema 4 2 1 nil)))))
+
+;; == Reference encoder ==
+
+;; One frame: header, header CRC, payload and the CRC of all of it before the CRC, from the table-driven dbt/crc32c.
+(def- ref-frame ((op i64) (lsn i64) (tx i64) (payload str)) -> str
+  (let* ((h (bytes-concat (list "ADBF" (bytes-u32 op) (bytes-u64 lsn) (bytes-u64 tx) (bytes-u32 (len payload)))))
+         (body (bytes-concat (list h (bytes-u32 (dbt/crc32c h)) payload))))
+    (cat body (bytes-u32 (dbt/crc32c body)))))
+
+;; (opcode . payload) of a valid op whose row has schema version ver.
+(def- ref-op ((op st/TxnOp) (ver i64)) -> (pair i64 str)
+  (match op
+    ((st/TxnPut tid pk row)
+     (let ((r (must (dbt/enc-dbrow ver row))))
+       (cons 2 (bytes-concat (list (bytes-u32 tid) (bytes-u32 8) (bytes-u64 pk) (bytes-u32 (len r)) r)))))
+    ((st/TxnDel tid pk) (cons 3 (bytes-concat (list (bytes-u32 tid) (bytes-u32 8) (bytes-u64 pk)))))
+    ((st/TxnSchemaReg sc) (cons 5 (must (wal/enc-schema sc))))))
+
+;; Schema version of table tid of base-snap.
+(def- ver-of ((tid i64)) -> i64 (cond ((fx= tid 1) 7) ((fx= tid 2) 4294967295) ((fx= tid 4) 2) (t 1)))
+(def- op-tid ((op st/TxnOp)) -> i64
+  (match op ((st/TxnPut tid _ _) tid) ((st/TxnDel tid _) tid) ((st/TxnSchemaReg _) 0)))
+
+;; Frames of ops at lsn and up; vers holds the versions registered by the transaction itself.
+(def- ref-ops ((ops (list st/TxnOp)) (lsn i64) (tx i64) (vers (map i64 i64)) (acc (list str))) -> (list str)
+  (if (null ops)
+    acc
+    (let* ((tid (op-tid (car ops))) (v0 (get vers tid)) (p (ref-op (car ops) (if (null v0) (ver-of tid) v0))))
+      (ref-ops (cdr ops) (fx+ lsn 1) tx
+               (match (car ops)
+                 ((st/TxnSchemaReg sc) (put vers (dbt/tableschema-id sc) (dbt/tableschema-version sc)))
+                 (_ vers))
+               (cons (ref-frame (car p) lsn tx (cdr p)) acc)))))
+
+;; The whole transaction.
+(def- ref-txn ((ops (list st/TxnOp)) (lsn i64) (tx i64)) -> str
+  (let ((n (len ops)))
+    (if (fx= n 1)
+      (let ((p (ref-op (car ops) (ver-of (op-tid (car ops)))))) (ref-frame 6 lsn tx (cat (bytes-byte (car p)) (cdr p))))
+      (bytes-concat
+        (cons (ref-frame 1 lsn tx "")
+              (reverse (cons (ref-frame 4 (fx+ lsn (fx+ n 1)) tx (cat (bytes-u64 lsn) (bytes-u32 n)))
+                             (ref-ops ops (fx+ lsn 1) tx (map) nil))))))))
+
+;; True when all three encoders give the reference bytes for ops.
+(def- txn-same-p ((s st/DbSnap) (ops (list st/TxnOp)) (lsn i64) (tx i64)) -> bool
+  (let ((r (ref-txn ops lsn tx)))
+    (and (equal (must (wal/wal-encode-txn s lsn tx ops)) r)
+         (equal (must (wal/wal-encode-txn-with-table (i64-vec-make 1 0) s lsn tx ops)) r)
+         (let ((v (must (wal/wal-encode-txn-u8 (i64-vec-make 1 0) s lsn tx ops)))) (equal (bytes-from-tvec v 0 (len v)) r)))))
+
+;; n bytes "abc..." with the bytes of ins in place of what is at i.
+(def- text-with ((n i64) (i i64) (ins str)) -> str
+  (let ((base (sub "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" 0 n)))
+    (cat (sub base 0 i) ins (sub base i n))))
+
+(def- row1 ((pk i64) (v dbt/DbVal)) -> dbt/DbRow (dbt/make-dbrow pk (vec v (dbt/DbInt pk))))
+(def- put1 ((pk i64) (v dbt/DbVal)) -> st/TxnOp (st/TxnPut 1 pk (row1 pk v)))
+
+;; Text of every length up to 70 with ins at every place: encoded as the reference does, or refused as dbt/enc-dbrow is,
+;; alone and in a longer transaction.
+(def- texts-ok-p ((s st/DbSnap) (n i64) (i i64) (ins str)) -> bool
+  (cond
+    ((fx> n 70) t)
+    ((fx> i n) (texts-ok-p s (fx+ n (if (fx< n 34) 1 5)) 0 ins))
+    (t
+     (let* ((x (text-with n i ins)) (one (put1 n (dbt/DbText x))) (two (list (put1 1 (dbt/DbNull)) one))
+            (want (err-of (dbt/enc-dbrow 7 (row1 n (dbt/DbText x))))))
+       (if (if (equal want "ok")
+             (and (txn-same-p s (list one) 41 6) (txn-same-p s two 41 6))
+             (and (equal want (err-of (wal/wal-encode-txn s 41 6 (list one)))) (equal want (err-of (wal/wal-encode-txn s 41 6 two)))))
+         (texts-ok-p s n (fx+ i 1) ins)
+         nil)))))
+
+(def- all-kinds () -> (vec dbt/DbVal)
+  (vec (dbt/DbInt (i61-min)) (dbt/DbInt (u60-max)) (dbt/DbInt -1) (dbt/DbInt 255) (dbt/DbNull) (dbt/DbBool t) (dbt/DbBool nil)
+       (dbt/DbReal 1.5) (dbt/DbReal -0.0) (dbt/DbReal 1.0e300) (dbt/DbText "") (dbt/DbText "plain ascii text, longer")
+       (dbt/DbText (cat "caf" (bytes-byte 195) (bytes-byte 169))) (dbt/DbBytes "") (dbt/DbBytes (cat "x" (bytes-byte 0) (bytes-byte 255)))))
+
+;; Text and bytes of each length in ns, alone and in a longer transaction.
+(def- long-ok-p ((s st/DbSnap) (ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((x (sub (dbl "0123456789abcdef" 13) 0 (car ns))) (a (put1 1 (dbt/DbText x))) (b (put1 2 (dbt/DbBytes x))))
+        (and (txn-same-p s (list a) 41 6) (txn-same-p s (list b) 41 6) (txn-same-p s (list a b) 41 6) (long-ok-p s (cdr ns))))))
+
+;; Group 1: encoders against the reference.
+(def- test-encode () -> bool !io
+  (let* ((s (base-snap)) (two-byte (cat (bytes-byte 195) (bytes-byte 169))) (kinds (st/TxnPut 1 -9 (dbt/make-dbrow -9 (all-kinds))))
+         (reg (st/TxnSchemaReg (schema 9 3 3 t))) (reg1 (st/TxnSchemaReg (schema 1 99 2 nil)))
+         (p1 (put1 3 (dbt/DbInt 5))) (p2 (st/TxnPut 2 4 (row1 4 (dbt/DbText "zz")))) (p0 (st/TxnPut 4 6 (dbt/make-dbrow 6 (vec)))) (d (st/TxnDel 2 (i61-min))))
+    (and (chk "text around the vector widths" (and (texts-ok-p s 0 0 two-byte) (texts-ok-p s 0 0 "")))
+         (chk "text with a NUL, a bad lead byte or a cut sequence"
+              (and (texts-ok-p s 0 0 (bytes-byte 0)) (texts-ok-p s 0 0 (bytes-byte 255)) (texts-ok-p s 0 0 (bytes-byte 195))))
+         (chk "long values and the largest table id"
+              (and (long-ok-p s (list 255 256 257 65535 65536 70001)) (txn-same-p s (list (st/TxnPut 4294967295 5 (row1 5 (dbt/DbNull)))) 41 6)
+                   (txn-same-p s (list (st/TxnPut 4294967295 5 (row1 5 (dbt/DbNull))) (st/TxnDel 4294967295 5)) 41 6)))
+         (chk "every op kind alone" (and (txn-same-p s (list kinds) 41 6) (txn-same-p s (list d) 41 6) (txn-same-p s (list reg) 41 6)
+                                         (txn-same-p s (list p0) 41 6)))
+         (chk "longer transactions" (and (txn-same-p s nil 41 6) (txn-same-p s (list p1 p2 d kinds p1 p2) 41 6) (txn-same-p s (list p0 p0 d) 0 0)))
+         (chk "a schema registered in the transaction sets the version of later rows"
+              (txn-same-p s (list p1 reg1 p1 p2 reg p1) 41 6))
+         (chk "largest lsn and tx_id" (and (txn-same-p s (list p1) (u60-max) (u60-max)) (txn-same-p s (list p1 p2) (fx- (u60-max) 3) (u60-max)))))))
+
+;; The reference checkpoint of s at epoch 3: header, then per table the schema, a row count and length-prefixed rows.
+(def- ref-ck-rows ((ver i64) (rows (list dbt/DbRow)) (acc (list str))) -> str
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (let ((r (must (dbt/enc-dbrow ver (car rows))))) (ref-ck-rows ver (cdr rows) (cons r (cons (bytes-u32 (len r)) acc))))))
+(def- ref-ck-tabs ((s st/DbSnap) (tids (list i64)) (acc (list str))) -> str
+  (if (null tids)
+    (bytes-concat (reverse acc))
+    (let* ((sc (st/tabledata-schema (get (st/dbsnap-tables s) (car tids)))) (rows (st/db-snap-all-rows s (car tids))))
+      (ref-ck-tabs s (cdr tids)
+                   (cons (bytes-concat (list (must (wal/enc-schema sc)) (bytes-u32 (len rows)) (ref-ck-rows (dbt/tableschema-version sc) rows nil)))
+                         acc)))))
+(def- ref-ck ((s st/DbSnap)) -> str
+  (let* ((tids (map-keys (st/dbsnap-tables s)))
+         (b (bytes-concat (list "ADBC" (bytes-u32 1) (uuid) (bytes-u64 3) (bytes-u64 (st/dbsnap-lsn s)) (bytes-u64 (st/dbsnap-tx-id s))
+                                (bytes-u32 (len tids)) (ref-ck-tabs s tids nil)))))
+    (cat b (bytes-u32 (dbt/crc32c b)))))
+
+;; Group 2: which error a refused transaction reports.
+(def- test-errors () -> bool !io
+  (let* ((s (base-snap)) (m1 (dbl "0123456789abcdef" 16)) (m3 (cat m1 m1 m1)) (bad (dbt/DbText (bytes-byte 255))) (big (dbt/DbBytes m3)) (good (put1 1 (dbt/DbInt 1)))
+         (over (st/TxnPut 1 2 (dbt/make-dbrow 2 (vec big big)))) (over-bad (st/TxnPut 1 2 (dbt/make-dbrow 2 (vec big big bad))))
+         (bad-over (st/TxnPut 1 2 (dbt/make-dbrow 2 (vec bad big big))))
+         (e (lambda ((lsn i64) (ops (list st/TxnOp))) -> str (err-of (wal/wal-encode-txn s lsn 6 ops))))
+         (utf (err-of (dbt/enc-dbrow 1 (row1 1 bad)))) (lim (err-of (dbt/enc-dbrow 1 (dbt/make-dbrow 2 (vec big big)))))
+         (tid (e 41 (list good (st/TxnDel -1 5)))) (pk (e 41 (list good (st/TxnPut 1 5 (row1 6 (dbt/DbNull))))))
+         (rng (e -1 (list good good))) (mx (u60-max)))
+    (and (chk "error texts are distinct" (fx= (len (map-keys (put (put (put (put (put (map) utf 1) lim 1) tid 1) pk 1) rng 1))) 5))
+         (chk "row limit" (and (equal (e 41 (list over)) lim) (equal (e 41 (list good over)) lim)))
+         (chk "one op: the row limit comes before a later bad value" (equal (e 41 (list over-bad)) lim))
+         (chk "more ops: a bad value comes before the row limit" (equal (e 41 (list good over-bad)) utf))
+         (chk "a bad value before the row limit" (and (equal (e 41 (list bad-over)) utf) (equal (e 41 (list good bad-over)) utf)))
+         (chk "the first refused op wins"
+              (and (equal (e 41 (list good (st/TxnDel -1 5) (put1 1 bad))) tid) (equal (e 41 (list good (put1 1 bad) (st/TxnDel -1 5))) utf)
+                   (equal (e 41 (list (st/TxnPut -1 5 (row1 6 bad)))) tid) (equal (e 41 (list (st/TxnPut 1 5 (row1 6 bad)))) pk)))
+         (chk "lsn range is checked op by op, after the op itself"
+              (and (equal (e mx (list good good)) rng) (equal (e (fx- mx 1) (list good (put1 1 bad))) utf) (equal (e (fx- mx 1) (list good good (put1 1 bad))) rng)
+                   (equal (e (fx- mx 2) (list good good)) rng) (equal (e (fx- mx 3) (list good good)) "ok") (equal (e -1 (list (put1 1 bad))) rng))))))
+
+;; s doubled n times.
+(def- dbl ((s str) (n i64)) -> str (if (fx<= n 0) s (dbl (cat s s) (fx- n 1))))
+
+;; == Row decoding ==
+
+(def- wal-hdr () -> str (must (wal/wal-header-encode (uuid) 1)))
+
+;; A log holding one PUT of the raw row bytes r under key pk.
+(def- raw-put-log ((pk i64) (r str)) -> str
+  (cat (wal-hdr) (ref-frame 6 41 6 (bytes-concat (list (bytes-byte 2) (bytes-u32 4) (bytes-u32 8) (bytes-u64 pk) (bytes-u32 (len r)) r)))))
+
+;; True when replay of row bytes r accepts them exactly when dbt/dec-dbrow does, with the same row.
+(def- row-same-p ((s st/DbSnap) (pk i64) (r str)) -> bool
+  (let ((got (wal/wal-replay s 1 (raw-put-log pk r))))
+    (match (dbt/dec-dbrow r)
+      ((res/Err _) (equal (err-of got) (str (dbt/DbErrCorruptWal 36 "PUT corrupt row payload"))))
+      ((res/Ok p)
+       (let ((row (cdr p)))
+         (cond
+           ((not (fx= (dbt/dbrow-pk row) pk)) (equal (err-of got) (str (dbt/DbErrCorruptWal 36 "PUT row pk mismatch"))))
+           ((fx= (len (dbt/dbrow-vals row)) 1)
+            (match got
+              ((res/Ok w) (equal (str (st/db-snap-all-rows (wal/walrecovery-snap w) 4)) (str (list row))))
+              (_ nil)))
+           (t (equal (err-of got) (err-of (st/db-snap-put s 4 row))))))))))
+
+;; Number texts of up to k characters over the alphabet, each as the only value of a row.
+(def- reals-ok-p ((s st/DbSnap) (pre str) (k i64) (i i64)) -> bool
+  (let ((alpha "019+-.eEx"))
+    (cond
+      ((fx>= i 9) t)
+      (t
+       (let ((x (cat pre (sub alpha i (fx+ i 1)))))
+         (and (row-same-p s 8 (real-row x)) (if (fx> k 1) (reals-ok-p s x (fx- k 1) 0) t) (reals-ok-p s pre k (fx+ i 1))))))))
+(def- real-row ((x str)) -> str
+  (bytes-concat (list (bytes-u32 2) (bytes-u64 8) (bytes-byte 1) (bytes-byte 0) (bytes-byte 3) (bytes-u32 (len x)) x)))
+(def- all-row-same-p ((s st/DbSnap) (xs (list str))) -> bool (or (null xs) (and (row-same-p s 8 (real-row (car xs))) (all-row-same-p s (cdr xs)))))
+
+;; Row bytes r with byte i changed four ways, every i from i on, and r cut before i.
+(def- damage-ok-p ((s st/DbSnap) (r str) (i i64)) -> bool
+  (if (fx>= i (len r))
+    t
+    (let* ((c (at r i)) (w (lambda ((b i64)) -> str (cat (sub r 0 i) (bytes-byte (fxand b 255)) (sub r (fx+ i 1) (len r))))))
+      (and (row-same-p s -9 (w (fx+ c 1))) (row-same-p s -9 (w (fxxor c 128))) (row-same-p s -9 (w 0)) (row-same-p s -9 (w 255))
+           (row-same-p s -9 (sub r 0 i)) (damage-ok-p s r (fx+ i 1))))))
+
+;; Group 3: the row decoder accepts what dbt/dec-dbrow accepts.
+(def- test-decode () -> bool !io
+  (let* ((s (base-snap)) (d64 (dbl "1" 6)) (r (must (dbt/enc-dbrow 2 (dbt/make-dbrow -9 (all-kinds)))))
+         (one (lambda ((v dbt/DbVal)) -> bool (row-same-p s -9 (must (dbt/enc-dbrow 2 (dbt/make-dbrow -9 (vec v))))))))
+    (and (chk "every number text of up to 4 characters" (reals-ok-p s "" 4 0))
+         (chk "longer numbers, infinities and the 64-byte limit"
+              (all-row-same-p s (list "" "-0" "-0.0" "-000" "1.5e300" "1e999" "-1e999" "+1.5" "+1e5" "+15" "12.5e-10" "12.5e-1x" d64 (cat d64 "1") (cat d64 ".5") "1e+" "4.9e-324")))
+         (chk "every value kind" (and (one (dbt/DbInt (i61-min))) (one (dbt/DbInt (u60-max))) (one (dbt/DbText "abcdefghijkl")) (one (dbt/DbBytes "abc")) (one (dbt/DbNull)) (one (dbt/DbBool t))))
+         (chk "every damaged byte and every cut of a row" (and (row-same-p s -9 r) (damage-ok-p s r 0) (row-same-p s -9 (cat r "x")))))))
+
+;; == Recovery ==
+
+;; Height and size of tr when it is a balanced tree with right stored heights and sizes, else (-1 . 0).
+(def- tree-shape ((tr bt/OrdTree)) -> (pair i64 i64)
+  (match tr
+    (bt/OrdEmpty (cons 0 0))
+    ((bt/OrdNode h sz _ l r)
+     (let* ((a (tree-shape l)) (b (tree-shape r)) (ha (car a)) (hb (car b)) (top (fx+ 1 (if (fx> ha hb) ha hb))) (n (fx+ 1 (fx+ (cdr a) (cdr b)))))
+       (if (and (fx>= ha 0) (fx>= hb 0) (fx<= (fx- ha hb) 1) (fx<= (fx- hb ha) 1) (fx= h top) (fx= sz n)) (cons h n) (cons -1 0))))))
+
+;; Keys of tr ascend and are the keys of rows.
+(def- keys-match-p ((ks (list bt/OrdKey)) (rows (map i64 dbt/DbRow)) (prev i64) (first bool)) -> bool
+  (or (null ks)
+      (let ((pk (bt/ordkey-pk (car ks))))
+        (and (or first (fx> pk prev)) (equal (dbt/dbval-key-str (bt/ordkey-val (car ks))) (dbt/dbval-key-str (dbt/DbInt pk))) (has rows pk)
+             (keys-match-p (cdr ks) rows pk nil)))))
+
+;; got and want hold the same tables, rows, stamps and index answers, and the PK index of got is sound.
+(def- tables-same-p ((got st/DbSnap) (want st/DbSnap) (tids (list i64))) -> bool
+  (or (null tids)
+      (let* ((tid (car tids)) (a (get (st/dbsnap-tables got) tid)) (b (get (st/dbsnap-tables want) tid)))
+        (and (not (null a)) (not (null b))
+             (fx= (cdr (tree-shape (st/tabledata-pk-ord a))) (len (st/tabledata-rows a)))
+             (keys-match-p (bt/ord-to-list (st/tabledata-pk-ord a)) (st/tabledata-rows a) 0 t)
+             (equal (str (st/tabledata-schema a)) (str (st/tabledata-schema b)))
+             (equal (str (st/db-snap-all-rows got tid)) (str (st/db-snap-all-rows want tid)))
+             (equal (str (st/db-index-range got tid "ix" (dbt/DbNull) (dbt/DbText "zz") 5000)) (str (st/db-index-range want tid "ix" (dbt/DbNull) (dbt/DbText "zz") 5000)))
+             (tables-same-p got want (cdr tids))))))
+(def- snap-same-p ((got st/DbSnap) (want st/DbSnap)) -> bool
+  (and (fx= (st/dbsnap-tx-id got) (st/dbsnap-tx-id want)) (fx= (st/dbsnap-lsn got) (st/dbsnap-lsn want))
+       (equal (st/dbsnap-db-uuid got) (st/dbsnap-db-uuid want))
+       (equal (map-keys (st/dbsnap-tables got)) (map-keys (st/dbsnap-tables want)))
+       (equal (map-keys (st/dbsnap-name-to-id got)) (map-keys (st/dbsnap-name-to-id want)))
+       (tables-same-p got want (map-keys (st/dbsnap-tables want)))))
+
+;; ops applied to s one at a time, then stamped.
+(def- apply-ref ((s st/DbSnap) (ops (list st/TxnOp))) -> st/DbSnap
+  (if (null ops)
+    s
+    (apply-ref (must (match (car ops)
+                       ((st/TxnPut tid _ row) (st/db-snap-put s tid row))
+                       ((st/TxnDel tid pk) (st/db-snap-del s tid pk))
+                       ((st/TxnSchemaReg sc) (st/db-create-table s sc))))
+               (cdr ops))))
+(def- stamp ((s st/DbSnap) (tx i64) (lsn i64)) -> st/DbSnap
+  (st/make-dbsnap (st/dbsnap-db-uuid s) tx lsn (st/dbsnap-tables s) (st/dbsnap-name-to-id s)))
+
+(def- take ((n i64) (xs (list st/TxnOp)) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take (fx- n 1) (cdr xs) (cons (car xs) acc))))
+(def- drop ((n i64) (xs (list st/TxnOp))) -> (list st/TxnOp) (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+(def- lsns ((n i64)) -> i64 (if (fx= n 1) 1 (fx+ n 2)))
+
+;; Log chunks of ops in transactions of m, continuing s; returns (chunks . final stamps as tx, lsn).
+(def- log-of ((s st/DbSnap) (ops (list st/TxnOp)) (m i64) (tx i64) (lsn i64) (acc (list str))) -> (tuple str i64 i64)
+  (if (null ops)
+    (vec (bytes-concat (reverse acc)) tx lsn)
+    (let ((g (take m ops nil)))
+      (log-of s (drop m ops) m (fx+ tx 1) (fx+ lsn (lsns (len g))) (cons (must (wal/wal-encode-txn s (fx+ lsn 1) (fx+ tx 1) g)) acc)))))
+
+;; Replay of ops over s in transactions of m equals ops applied one at a time; so does the checkpoint of the result.
+(def- replay-ok-p ((s st/DbSnap) (ops (list st/TxnOp)) (m i64)) -> bool
+  (let* ((l (log-of s ops m (st/dbsnap-tx-id s) (st/dbsnap-lsn s) nil)) (b (cat (wal-hdr) (vec-ref l 0)))
+         (want (stamp (apply-ref s ops) (vec-ref l 1) (vec-ref l 2))) (ck (must (wal/ckpt-encode want 3))) (w (must (wal/wal-replay s 1 b))))
+    (and (snap-same-p (wal/walrecovery-snap w) want) (fx= (wal/walrecovery-last-valid-off w) (len b)) (not (wal/walrecovery-needs-rollover w))
+         (equal ck (ref-ck want)) (snap-same-p (must (wal/ckpt-decode ck (wal/make-manifest (uuid) 3 (vec-ref l 2) (vec-ref l 1)))) want))))
+
+;; Key number i of a pattern: 0 ascending, 1 descending, 2 pseudo-random with repeats, 3 ascending with some old keys,
+;; 4 ascending but the last lower, 5 alternately from both ends, 6 two ascending runs.
+(def- key-of ((pat i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx= pat 0) (fx+ 1000 i))
+    ((fx= pat 1) (fx- 5000 i))
+    ((fx= pat 2) (fxmod (fx* (fx+ i 1) 7919) 611))
+    ((fx= pat 3) (if (fx= (fxmod i 7) 3) (fxmod i 40) (fx+ 1000 i)))
+    ((fx= pat 4) (if (fx= i (fx- n 1)) 2 (fx+ 1000 i)))
+    ((fx= pat 5) (if (fx= (fxand i 1) 0) (fx- 0 i) (fx+ 1000 i)))
+    (t (if (fx< i (fx/ n 2)) (fx+ 3000 i) (fx+ 1000 i)))))
+(def- keyed ((tid i64) (pat i64) (i i64) (n i64) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((pk (key-of pat i n))) (keyed tid pat (fx+ i 1) n (cons (st/TxnPut tid pk (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt (fxmod i 5))))) acc)))))
+
+;; ops with every k-th one followed by one from extra.
+(def- weave ((ops (list st/TxnOp)) (extra (list st/TxnOp)) (k i64) (i i64) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (cond
+    ((null ops) (reverse acc))
+    ((and (fx= (fxmod i k) 0) (not (null extra))) (weave (cdr ops) (cdr extra) k (fx+ i 1) (cons (car extra) (cons (car ops) acc))))
+    (t (weave (cdr ops) extra k (fx+ i 1) (cons (car ops) acc)))))
+(def- dels ((ops (list st/TxnOp)) (acc (list st/TxnOp))) -> (list st/TxnOp)
+  (if (null ops) (reverse acc) (dels (cdr ops) (match (car ops) ((st/TxnPut tid pk _) (cons (st/TxnDel tid pk) acc)) (_ acc)))))
+
+;; Every pattern at n rows over a table that already has old rows (from pattern 0 below the new keys).
+(def- patterns-ok-p ((s st/DbSnap) (pat i64) (n i64) (m i64)) -> bool
+  (or (fx> pat 6) (and (replay-ok-p s (keyed 1 pat 0 n nil) m) (patterns-ok-p s (fx+ pat 1) n m))))
+(def- sizes-ok-p ((s st/DbSnap) (ns (list i64)) (m i64)) -> bool (or (null ns) (and (patterns-ok-p s 0 (car ns) m) (sizes-ok-p s (cdr ns) m))))
+
+;; Table 1 of s after n old rows with keys 0..n-1, put in ascending order, then every third deleted when thin.
+(def- old-rows ((s st/DbSnap) (i i64) (n i64) (thin bool)) -> st/DbSnap
+  (if (fx>= i n)
+    s
+    (let ((s1 (must (st/db-snap-put s 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbNull)))))))
+      (old-rows (if (and thin (fx= (fxmod i 3) 0)) (must (st/db-snap-del s1 1 (fx/ (fx* i 2) 3))) s1) (fx+ i 1) n thin))))
+
+;; Appending k ascending rows to n old ones keeps the index sound, for every n up to nmax and a spread of k.
+(def- appends-ok-p ((base st/DbSnap) (s st/DbSnap) (n i64) (nmax i64) (thin bool)) -> bool
+  (if (fx> n nmax)
+    t
+    (let* ((k (fx+ 1 (fxmod (fx* n 37) 90))) (ops (keyed 1 0 0 k nil)) (l (log-of s ops k 5 40 nil))
+           (w (must (wal/wal-replay s 1 (cat (wal-hdr) (vec-ref l 0))))))
+      (and (snap-same-p (wal/walrecovery-snap w) (stamp (apply-ref s ops) (vec-ref l 1) (vec-ref l 2)))
+           (appends-ok-p base (old-rows s n (fx+ n 1) thin) (fx+ n 1) nmax thin)))))
+
+;; Group 4: replay and checkpoints against one put at a time.
+(def- test-recover () -> bool !io
+  (let* ((s (base-snap)) (s9 (old-rows s 0 9 nil)) (s300 (old-rows s 0 300 t)) (a (keyed 1 0 0 600 nil)) (b (keyed 2 2 0 300 nil))
+         (x (keyed 3 3 0 200 nil)) (ends (list (put1 (i61-min) (dbt/DbNull)) (put1 (u60-max) (dbt/DbNull)) (put1 (i61-min) (dbt/DbInt 4)) (put1 0 (dbt/DbNull)))))
+    (and (chk "no ops" (replay-ok-p s nil 1))
+         (chk "key patterns on an empty table, one op each" (sizes-ok-p s (list 1 2 3 4 7 8 9 255 256 257) 1))
+         (chk "key patterns on an empty table, 5 and 600 ops each" (and (sizes-ok-p s (list 30 512 513) 5) (sizes-ok-p s (list 600) 600)))
+         (chk "key patterns over old rows" (and (sizes-ok-p s9 (list 1 2 10 300) 3) (sizes-ok-p s300 (list 1 5 257) 1)))
+         (chk "index balance after every append" (and (appends-ok-p s s 0 140 nil) (appends-ok-p s s 0 140 t)))
+         (chk "extreme keys" (and (replay-ok-p s ends 1) (replay-ok-p s ends 4)))
+         (chk "alternating tables" (replay-ok-p s (weave a b 1 0 nil) 1))
+         (chk "rare table switches" (replay-ok-p s (weave a b 97 0 nil) 4))
+         (chk "deletes between puts" (and (replay-ok-p s (weave a (dels a nil) 3 0 nil) 1) (replay-ok-p s300 (weave a (dels a nil) 100 0 nil) 7)))
+         (chk "an indexed table in between" (replay-ok-p s (weave (weave a x 4 0 nil) b 5 0 nil) 6))
+         (chk "tables registered on the way"
+              (replay-ok-p s (append a (append (list (st/TxnSchemaReg (schema 9 3 2 nil)) (st/TxnSchemaReg (schema 8 3 2 t))) (append (keyed 9 0 0 300 nil) (keyed 8 1 0 9 nil)))) 3)))))
+
+;; Replay and salvage of log b over s: the error or the end offset, the stamps and the rows of table 1.
+(def- outcome ((r (res/Result wal/WalRecovery dbt/DbErr))) -> str
+  (match r
+    ((res/Err e) (str e))
+    ((res/Ok w)
+     (let ((s (wal/walrecovery-snap w)))
+       (cat "end " (str (wal/walrecovery-last-valid-off w)) " lost " (str (wal/walrecovery-truncated-bytes w)) (if (wal/walrecovery-needs-rollover w) " roll" "")
+            " tx " (str (st/dbsnap-tx-id s)) " lsn " (str (st/dbsnap-lsn s)) " rows " (str (st/db-snap-count s 1)))))))
+
+;; n good one-op transactions, then the op bad, then 300 more; strict replay must give msg, salvage stop after n.
+(def- refused-ok-p ((s st/DbSnap) (n i64) (bad st/TxnOp) (msg str)) -> bool
+  (let* ((a (log-of s (keyed 1 0 0 n nil) 1 5 40 nil)) (pre (cat (wal-hdr) (vec-ref a 0)))
+         (b (log-of s (cons bad (keyed 1 1 0 300 nil)) 1 (vec-ref a 1) (vec-ref a 2) nil)) (all (cat pre (vec-ref b 0))))
+    (and (equal (outcome (wal/wal-replay s 1 all)) msg)
+         (equal (outcome (wal/wal-salvage s 1 all))
+                (cat "end " (str (len pre)) " lost " (str (fx- (len all) (len pre))) " roll tx " (str (fx+ 5 n)) " lsn " (str (fx+ 40 n)) " rows " (str n))))))
+(def- refusals-ok-p ((s st/DbSnap) (ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((n (car ns)) (short (dbt/make-dbrow 7 (vec (dbt/DbInt 7)))) (r2 (row1 7 (dbt/DbNull))))
+        (and (refused-ok-p s n (st/TxnPut 1 7 short) (err-of (st/db-snap-put s 1 short)))
+             (refused-ok-p s n (st/TxnPut 77 7 r2) (err-of (st/db-snap-put s 77 r2)))
+             (refused-ok-p s n (st/TxnDel 77 7) (err-of (st/db-snap-del s 77 7)))
+             (refused-ok-p s n (st/TxnSchemaReg (schema 1 1 1 nil)) (err-of (st/db-create-table s (schema 1 1 1 nil))))
+             (refusals-ok-p s (cdr ns))))))
+
+;; A log of 300 rows in transactions of three, cut or damaged at byte c: the end is a transaction boundary, and strict
+;; replay fails exactly when a whole frame after it is damaged. ends holds the boundaries, newest first.
+(def- bounds ((s st/DbSnap) (ops (list st/TxnOp)) (tx i64) (lsn i64) (off i64) (acc (list i64))) -> (list i64)
+  (if (null ops)
+    (cons off acc)
+    (bounds s (drop 3 ops) (fx+ tx 1) (fx+ lsn 5) (fx+ off (len (must (wal/wal-encode-txn s (fx+ lsn 1) (fx+ tx 1) (take 3 ops nil))))) (cons off acc))))
+(def- below ((xs (list i64)) (c i64)) -> i64 (if (or (null (cdr xs)) (fx<= (car xs) c)) (car xs) (below (cdr xs) c)))
+(def- count-below ((xs (list i64)) (c i64) (k i64)) -> i64 (if (null xs) k (count-below (cdr xs) c (if (fx<= (car xs) c) (fx+ k 1) k))))
+(def- cuts-ok-p ((s st/DbSnap) (b str) (ends (list i64)) (c i64)) -> bool
+  (if (fx>= c (len b))
+    t
+    (let* ((e (below ends c)) (k (fx- (count-below ends c 0) 1)) (cut (sub b 0 c)) (hit (cat cut (bytes-byte (fxxor (at b c) 64)) (sub b (fx+ c 1) (len b))))
+           (want (lambda ((n i64)) -> str
+                   (cat "end " (str e) " lost " (str (fx- n e)) (if (fx> n e) " roll" "") " tx " (str (fx+ 5 k)) " lsn " (str (fx+ 40 (fx* 5 k))) " rows " (str (fx* 3 k))))))
+      (and (equal (outcome (wal/wal-replay s 1 cut)) (want c)) (equal (outcome (wal/wal-salvage s 1 cut)) (want c))
+           (equal (outcome (wal/wal-salvage s 1 hit)) (want (len b))) (not (equal (err-of (wal/wal-replay s 1 hit)) "ok"))
+           (cuts-ok-p s b ends (fx+ c 1))))))
+
+;; True when replay of the first n bytes of b over s gives s itself.
+(def- same-snap-p ((s st/DbSnap) (n i64) (b str)) -> bool (eq (wal/walrecovery-snap (must (wal/wal-replay s 1 (sub b 0 n)))) s))
+
+;; Texts of the errors inside compact and longer transactions.
+(def- frame-err ((s st/DbSnap) (frames str)) -> str (err-of (wal/wal-replay s 1 (cat (wal-hdr) frames))))
+(def- corrupt ((off i64) (msg str)) -> str (str (dbt/DbErrCorruptWal off msg)))
+(def- frames-ok-p ((s st/DbSnap)) -> bool
+  (let* ((sc (must (wal/enc-schema (schema 9 1 1 nil)))) (one (lambda ((p str)) -> str (frame-err s (ref-frame 6 41 6 p))))
+         (two (lambda ((op i64) (p str)) -> str (frame-err s (cat (ref-frame 1 41 6 "") (ref-frame op 42 6 p))))) (key (cat (bytes-u32 1) (bytes-u32 8) (bytes-u64 5))))
+    (and (equal (one "123456789") (corrupt 36 "SINGLE_OP unknown inner opcode"))
+         (equal (one (cat (bytes-byte 2) "12345678901")) (corrupt 36 "SINGLE_OP PUT payload too short"))
+         (equal (one (cat (bytes-byte 5) "1234567890123")) (corrupt 36 "SINGLE_OP SCHEMA_REG payload too short"))
+         (equal (one (cat (bytes-byte 5) "12345678901234")) (corrupt 36 "SINGLE_OP SCHEMA_REG corrupt payload"))
+         (equal (one (cat (bytes-byte 5) sc "x")) (corrupt 36 "SINGLE_OP SCHEMA_REG trailing bytes"))
+         (equal (one (cat (bytes-byte 3) (sub key 0 8))) (corrupt 36 "DEL payload length mismatch"))
+         (equal (one (cat (bytes-byte 3) key "x")) (corrupt 36 "DEL payload length mismatch"))
+         (equal (one (cat (bytes-byte 3) (sub key 0 15) (bytes-byte 32))) (corrupt 36 "DEL invalid pk"))
+         (equal (one (cat (bytes-byte 2) (sub key 0 15) (bytes-byte 32) (bytes-u32 0))) (corrupt 36 "PUT invalid pk"))
+         (equal (two 5 "12345678901234") (corrupt 72 "SCHEMA_REG corrupt payload"))
+         (equal (two 5 (cat sc "x")) (corrupt 72 "SCHEMA_REG trailing bytes"))
+         (equal (two 4 (cat (bytes-u64 41) (bytes-u32 1))) (corrupt 72 "TXN_COMMIT range/op_count mismatch"))
+         (equal (two 1 "") (corrupt 72 "nested TXN_BEGIN forbidden")))))
+
+;; Checkpoint bodies cut or damaged at every byte, with a new checksum: an error or the same bytes when encoded again.
+(def- seal ((b str)) -> str (cat b (bytes-u32 (dbt/crc32c b))))
+(def- ck-damage-ok-p ((b str) (m wal/Manifest) (i i64)) -> bool
+  (if (fx>= i (len b))
+    t
+    (let* ((d (cat (sub b 0 i) (bytes-byte (fxxor (at b i) 1)) (sub b (fx+ i 1) (len b)))))
+      (and (match (wal/ckpt-decode (seal d) m) ((res/Err _) t) ((res/Ok s) (snap-same-p s (must (wal/ckpt-decode (ref-ck s) m)))))
+           (not (equal (err-of (wal/ckpt-decode (seal (sub b 0 i)) m)) "ok")) (ck-damage-ok-p b m (fx+ i 1))))))
+
+;; Bytes b with bit 7 of byte i flipped.
+(def- flip7 ((b str) (i i64)) -> str (cat (sub b 0 i) (bytes-byte (fxxor (at b i) 128)) (sub b (fx+ i 1) (len b))))
+
+;; Checkpoint body b with bit 7 set in the last byte of the epoch (31), lsn (39) and tx_id (47) named by each mask from
+;; mask to 7, so in every one, two and all three of them, is refused for those bits under a good checksum.
+(def- ck-top-bits-ok-p ((b str) (m wal/Manifest) (mask i64)) -> bool
+  (or (fx> mask 7)
+      (let* ((b1 (if (fx= (fxand mask 1) 0) b (flip7 b 31))) (b2 (if (fx= (fxand mask 2) 0) b1 (flip7 b1 39))) (b3 (if (fx= (fxand mask 4) 0) b2 (flip7 b2 47))))
+        (and (equal (err-of (wal/ckpt-decode (seal b3) m)) (str (dbt/DbErrRange "u60 top 4 bits nonzero"))) (ck-top-bits-ok-p b m (fx+ mask 1))))))
+
+;; Registration of a table 9 whose schema encodes to n bytes, a little over 12 MiB to a little over 16: four columns with
+;; long checks, three of them the 4 MiB text m4.
+(def- wide-reg ((m4 str) (n i64)) -> st/TxnOp
+  (let* ((c (lambda ((nm str) (x str)) -> dbt/ColDef (dbt/make-coldef nm 'i64 nil x)))
+         (sc (lambda ((x str)) -> dbt/TableSchema (dbt/make-tableschema 9 "t9" 3 "c0" (list (c "c0" m4) (c "c1" m4) (c "c2" m4) (c "c3" x)) nil 'local))))
+    (st/TxnSchemaReg (sc (sub m4 0 (fx- n (len (must (wal/enc-schema (sc ""))))))))))
+
+;; The compact frame of op that wal-write-single-into writes for a payload of n bytes, or the text it raises.
+(def- write-out ((s st/DbSnap) (op st/TxnOp) (n i64)) -> str !try
+  (match (res/from-try (xa-try (lambda () -> str (bytes-from-tvec (wal/wal-write-single-into (i64-vec-make 1 0) (u8-vec-make (fx+ n 36) 0) 0 s 41 6 op (fx+ n 36)) 0 (fx+ n 36)))))
+    ((res/Ok b) b)
+    ((res/Err m) (cat "raise " m))))
+
+;; A frame payload of n bytes, alone and in a longer transaction. When ok all encoders give the reference frames and
+;; replay registers the table; otherwise all encoders refuse it, and so does replay of the reference frames.
+(def- payload-ok-p ((s st/DbSnap) (m4 str) (n i64) (ok bool)) -> bool !try
+  (let* ((op (wide-reg m4 (fx- n 1))) (one (list op)) (two (list (wide-reg m4 n) (st/TxnDel 1 5))) (lim (str (dbt/DbErrRange "WAL frame payload exceeds 16 MiB")))
+         (rep (lambda ((ops (list st/TxnOp))) -> str
+                (match (wal/wal-replay s 1 (cat (wal-hdr) (ref-txn ops 41 6)))
+                  ((res/Ok w) (if (has (st/dbsnap-tables (wal/walrecovery-snap w)) 9) "ok" "no table"))
+                  ((res/Err e) (str e)))))
+         (no (lambda ((ops (list st/TxnOp))) -> bool
+               (and (equal (err-of (wal/wal-encode-txn s 41 6 ops)) lim) (equal (err-of (wal/wal-encode-txn-with-table (i64-vec-make 1 0) s 41 6 ops)) lim)
+                    (equal (err-of (wal/wal-encode-txn-u8 (i64-vec-make 1 0) s 41 6 ops)) lim)))))
+    (if ok
+      (and (txn-same-p s one 41 6) (txn-same-p s two 41 6) (equal (write-out s op n) (ref-txn one 41 6)) (equal (rep one) "ok") (equal (rep two) "ok"))
+      (and (no one) (no two) (equal (write-out s op n) "raise wal-write-single-into: WAL frame payload exceeds 16 MiB")
+           (equal (rep one) (corrupt 36 "frame payload exceeds 16 MiB")) (equal (rep two) (corrupt 72 "frame payload exceeds 16 MiB"))))))
+
+;; Rows i..n-1 of table tid, each of the one value v.
+(def- fill1 ((s st/DbSnap) (tid i64) (i i64) (n i64) (v dbt/DbVal)) -> st/DbSnap
+  (if (fx>= i n) s (fill1 (must (st/db-snap-put s tid (dbt/make-dbrow i (vec v)))) tid (fx+ i 1) n v)))
+(def- repeat ((op st/TxnOp) (n i64) (acc (list st/TxnOp))) -> (list st/TxnOp) (if (fx<= n 0) acc (repeat op (fx- n 1) (cons op acc))))
+
+;; "ok" and the length of the checkpoint of s, its error, or the text it raises.
+(def- ck-out ((s st/DbSnap)) -> str !try
+  (match (res/from-try (xa-try (lambda () -> (res/Result str dbt/DbErr) (wal/ckpt-encode s 1))))
+    ((res/Ok r) (match r ((res/Ok b) (cat "ok " (str (len b)))) ((res/Err e) (str e))))
+    ((res/Err m) (cat "raise " m))))
+
+;; Group 5: size limits. A 4 MiB string is shared by all rows, so only the encoders hold large results.
+(def- test-limits () -> bool (!io !try)
+  (let* ((s (base-snap)) (m4 (dbl "0123456789abcdef" 18)) (cut (lambda ((n i64)) -> dbt/DbVal (dbt/DbBytes (sub m4 0 n)))) (rmax (fx- 4194304 19))
+         (one (lambda ((v dbt/DbVal)) -> st/TxnOp (st/TxnPut 4 3 (dbt/make-dbrow 3 (vec v))))) (full (one (cut rmax)))
+         (size (lambda ((ops (list st/TxnOp))) -> str (match (wal/wal-encode-txn s 41 6 ops) ((res/Ok b) (cat "ok " (str (len b)))) ((res/Err e) (str e)))))
+         (range (lambda ((m str)) -> str (str (dbt/DbErrRange m)))) (row-lim (range "encoded row exceeds DB-MAX-ROW-BYTES"))
+         (left (fx- 67108864 (fx+ (fx+ 84 (fx* 15 4194360)) 75))) (bad (dbt/DbText (bytes-byte 255))) (e2 (must (st/db-create-table (st/db-empty-snap (uuid)) (schema 4 2 1 nil))))
+         (c15 (fill1 e2 4 0 15 (cut rmax))) (room (fx- 67108864 (fx+ (len (must (wal/ckpt-encode c15 1))) 23)))
+         (late (must (st/db-create-table (fill1 e2 4 0 16 (cut rmax)) (schema 5 1 1 nil)))) (too-long "raise String length limit exceeded (limit 67108864 bytes)\n"))
+    (and (chk "row of exactly 4 MiB" (and (equal (size (list full)) "ok 4194361") (equal (size (list full full)) "ok 8388804")
+                                         (equal (size (list (one (cut (fx+ rmax 1))))) row-lim) (equal (size (list full (one (cut (fx+ rmax 1))))) row-lim)))
+         (chk "text and bytes over 4 MiB"
+              (and (equal (size (list (one (dbt/DbText (cat m4 "x"))))) (range "string exceeds max bytes")) (equal (size (list full (one (dbt/DbText (cat m4 "x"))))) (range "string exceeds max bytes"))
+                   (equal (size (list (one (dbt/DbBytes (cat m4 "x"))))) (range "bytes exceeds max bytes")) (equal (size (list full (one (dbt/DbBytes (cat m4 "x"))))) (range "bytes exceeds max bytes"))))
+         (chk "frame payload one byte under 16 MiB" (payload-ok-p s m4 16777215 t))
+         (chk "frame payload of exactly 16 MiB" (payload-ok-p s m4 16777216 t))
+         (chk "frame payload one byte over 16 MiB" (payload-ok-p s m4 16777217 nil))
+         (chk "transaction of exactly 64 MiB"
+              (and (equal (size (cons (one (cut left)) (repeat full 15 nil))) "ok 67108864")
+                   (equal (size (cons (one (cut (fx+ left 1))) (repeat full 15 nil))) (range "transaction exceeds 64 MiB WAL pending budget"))))
+         (chk "checkpoint of exactly 64 MiB"
+              (and (equal (ck-out (fill1 c15 4 99 100 (cut room))) "ok 67108864") (equal (ck-out (fill1 c15 4 99 100 (cut (fx+ room 1)))) too-long)))
+         (chk "a table over 64 MiB raises before a later table is looked at, but after its own rows"
+              (and (equal (ck-out (fill1 late 5 1 2 bad)) too-long) (equal (ck-out (fill1 late 4 99 100 bad)) (str (dbt/DbErrConstraint "invalid UTF-8 in str"))))))))
+
+;; Group 6: where recovery stops, and with which error.
+(def- test-stops () -> bool !io
+  (let* ((s (base-snap)) (ops (keyed 1 0 0 30 nil)) (b (cat (wal-hdr) (vec-ref (log-of s ops 3 5 40 nil) 0))) (small (apply-ref s (keyed 1 0 0 3 nil)))
+         (ck (must (wal/ckpt-encode small 3))) (body (sub ck 0 (fx- (len ck) 4))) (m (wal/make-manifest (uuid) 3 40 5))
+         (cd (lambda ((x str) (mm wal/Manifest)) -> str (err-of (wal/ckpt-decode x mm)))))
+    (and (chk "a log with no whole transaction gives back the base snapshot itself, others do not"
+              (and (same-snap-p s 36 b) (same-snap-p s 60 b) (same-snap-p s 200 b) (not (same-snap-p s (len b) b))))
+         (chk "an op the store refuses" (refusals-ok-p s (list 0 1 5 255 256 257 300)))
+         (chk "a log cut or damaged at every byte" (cuts-ok-p s b (bounds s ops 5 40 36 nil) 36))
+         (chk "payload error texts" (frames-ok-p s))
+         (chk "a checkpoint cut or damaged at every byte" (ck-damage-ok-p body m 0))
+         (chk "a checkpoint with a top bit set in one or more of epoch, lsn and tx_id" (ck-top-bits-ok-p body m 1))
+         (chk "manifest mismatches"
+              (and (equal (cd ck m) "ok") (equal (cd ck (wal/make-manifest "" 3 40 5)) (cd ck (wal/make-manifest "0123456789abcdeX" 3 40 5)))
+                   (not (equal (cd ck (wal/make-manifest "" 3 40 5)) "ok")) (not (equal (cd ck (wal/make-manifest (uuid) 4 40 5)) "ok"))
+                   (not (equal (cd ck (wal/make-manifest (uuid) 3 41 5)) "ok")) (not (equal (cd ck (wal/make-manifest (uuid) 3 40 6)) "ok"))))
+         (chk "trailing bytes after the last table" (not (equal (cd (seal (cat body "x")) m) "ok"))))))
+
+;; Rows 1..n with four different reals among other kinds, so that a value written in the wrong place shows.
+(def- real-rows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx> i n)
+    (reverse acc)
+    (real-rows (fx+ i 1) n
+               (cons (dbt/make-dbrow i (vec (dbt/DbReal 1.5) (dbt/DbInt i) (dbt/DbReal -2.25e100) (dbt/DbText "abcdefghij")
+                                            (dbt/DbReal (at (vec 0.1 3.0 1.0e-7 -12345.678) (fxand i 3))) (dbt/DbBool t) (dbt/DbNull) (dbt/DbReal 0.0)))
+                     acc))))
+
+;; db with rows put one by one, the last one forced to disk.
+(def- put-all ((db wal/WalDb) (rows (list dbt/DbRow))) -> wal/WalDb (!fs)
+  (if (null rows) db (put-all (must (wal/wal-db-put-row db 9 (car rows) (null (cdr rows)))) (cdr rows))))
+
+;; Reference frames of puts of rows into table 9, each its own transaction, from lsn and tx k on.
+(def- ref-singles ((rows (list dbt/DbRow)) (k i64) (acc (list str))) -> str
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (let ((r (car rows)))
+      (ref-singles (cdr rows) (fx+ k 1) (cons (ref-txn (list (st/TxnPut 9 (dbt/dbrow-pk r) r)) k k) acc)))))
+
+;; Group 7: the log file in dir after a table and single puts in sync mode.
+(def- db-file-ok-p ((dir str) (mode wal/WalSyncMode)) -> bool (!io !fs !fs-ro !try)
+  (let* ((sc (schema 9 1 8 nil)) (rows (real-rows 1 40 nil))
+         (db (put-all (must (wal/wal-db-create-table (must (wal/wal-db-create dir (uuid) mode 1000)) sc)) rows))
+         (closed (must (wal/wal-db-close db)))
+         (want (cat (wal-hdr) (ref-txn (list (st/TxnSchemaReg sc)) 1 1) (ref-singles rows 2 nil)))
+         (got (read-file (cat dir "/wal.1.adbw"))))
+    (and closed (chk "log file of single puts" (and (fx>= (len got) (len want)) (equal (sub got 0 (len want)) want))))))
+(def- test-db () -> bool (!io !fs !fs-ro !exec !try)
+  (and (sh/with-temp-dir "wal_perf_a" (lambda ((d str)) (db-file-ok-p d (wal/WalSyncUnbuffered))))
+       (sh/with-temp-dir "wal_perf_b" (lambda ((d str)) (db-file-ok-p d (wal/WalSyncBuffered))))
+       (sh/with-temp-dir "wal_perf_c" (lambda ((d str)) (db-file-ok-p d (wal/WalSyncAlways))))))
+
+;; Run every group and print one summary line.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((ok (and (test-encode) (test-errors) (test-decode) (test-recover) (test-limits) (test-stops) (test-db))))
+    (print (if ok "[PASS] wal_perf_test: encoders, row decoder and recovery match the reference models" "[FAIL] wal_perf_test"))
+    (if ok 0 1)))
