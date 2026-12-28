@@ -2,7 +2,8 @@
 (module num.autodiff_rules
   (export AdLimits make-adlimits adlimits-max-vars adlimits-max-outputs adlimits-max-elems
           adlimits-max-nodes ad-limits ad-limits-valid? ad-shape? ad-finite? ad-finite-vec?
-          abs-f64 product bad-f64 atan-val atan2-val Rule rule-v rule-x rule-y rule-xx rule-xy rule-yy unary binary)
+          abs-f64 product bad-f64 atan-val atan2-val Rule rule-v rule-x rule-y rule-xx rule-xy rule-yy unary binary binary-base
+          unary3 tan3 tanh3 sigmoid3 softplus3 pow1 powc1 power-rule power-fixed-rule)
   (import ml.math_pure :as math)
   (import raster_math :as rm)
 
@@ -70,25 +71,32 @@
   ;; Packs a unary rule without needing a separate rule representation.
   (def- one ((v f64) (x f64) (xx f64)) -> Rule (make-rule v x 0.0 xx 0.0 0.0))
 
+  ;; Unboxed (value, first, second derivative) form of the domain failure.
+  (defmacro invalid3 () `(values (bits->f64 9221120237041090560) 0.0 0.0))
+
   ;; Log1p of a positive number no greater than one, with the rounding of 1+x corrected.
   (def- log1p-small ((x f64)) -> f64
     (let* ((u (f64+ 1.0 x)) (delta (f64- u 1.0)))
       (if (f64= delta 0.0) x (f64* (math/log u) (f64/ x delta)))))
 
-  ;; Computes sigmoid and softplus without cancellation even in the tails.
-  (def- logistic ((op sym) (x f64)) -> Rule
-    (let* ((e (math/exp (f64- 0.0 (abs-i x)))) (den (f64+ 1.0 e))
-           (s (if (f64< x 0.0) (f64/ e den) (f64/ 1.0 den)))
-           (d (f64/ (f64/ e den) den)))
-      (if (eq op 'sigmoid)
-        (one s d (f64* d (f64- 1.0 (f64* 2.0 s))))
-        (one (f64+ (if (f64> x 0.0) x 0.0) (log1p-small e)) s d))))
+  ;; Shared logistic kernel: (exp(-|x|), sigmoid x, its derivative) without cancellation even in the tails.
+  (def- logistic ((x f64)) -> (values f64 f64 f64)
+    (let* ((e (math/exp (f64- 0.0 (abs-i x)))) (den (f64+ 1.0 e)))
+      (values e (if (f64< x 0.0) (f64/ e den) (f64/ 1.0 den)) (f64/ (f64/ e den) den))))
 
-  ;; Uses a stable sech squared expression instead of 1-tanh(x)^2.
-  (def- tanh-rule ((x f64)) -> Rule
+  ;; Value and first two derivatives of the sigmoid for finite x.
+  (def sigmoid3 ((x f64)) -> (values f64 f64 f64)
+    (bind ((_e f64) (s f64) (d f64)) (logistic x) (values s d (f64* d (f64- 1.0 (f64* 2.0 s))))))
+
+  ;; Value and first two derivatives of softplus for finite x.
+  (def softplus3 ((x f64)) -> (values f64 f64 f64)
+    (bind ((e f64) (s f64) (d f64)) (logistic x) (values (f64+ (if (f64> x 0.0) x 0.0) (log1p-small e)) s d)))
+
+  ;; Value and first two derivatives of tanh for finite x: a stable sech squared instead of 1-tanh(x)^2.
+  (def tanh3 ((x f64)) -> (values f64 f64 f64)
     (let* ((v (math/tanh x)) (e (math/exp (f64* -2.0 (abs-i x))))
            (q (f64+ 1.0 e)) (d (f64/ (f64/ (f64* 4.0 e) q) q)))
-      (one v d (f64* (f64* -2.0 v) d))))
+      (values v d (f64* (f64* -2.0 v) d))))
 
   ;; Horner evaluation of the alternating atan series on |x| <= tan(pi/8).
   (def- atan-series ((x2 f64) (k i64) (p f64)) -> f64
@@ -125,77 +133,91 @@
   (def atan2-val ((y f64) (x f64)) -> f64 (atan2-value y x))
 
   ;; The large-argument branch avoids squaring an unscaled input to atan.
-  (def- atan-rule ((x f64)) -> Rule
+  (def- atan3 ((x f64)) -> (values f64 f64 f64)
     (let ((v (atan-value x)))
       (if (f64> (abs-i x) 1.0)
         (let* ((r (f64/ 1.0 x)) (q (f64+ 1.0 (f64* r r))) (z (f64/ r q)) (d (f64* r z)))
-          (one v d (f64* -2.0 (f64* d z))))
+          (values v d (f64* -2.0 (f64* d z))))
         (let* ((q (f64+ 1.0 (f64* x x))) (d (f64/ 1.0 q)))
-          (one v d (f64* (f64* -2.0 x) (f64* d d)))))))
+          (values v d (f64* (f64* -2.0 x) (f64* d d)))))))
 
   ;; Supplies the chosen zero subgradient at sqrt(0), but rejects negative inputs.
-  (def- sqrt-rule ((x f64)) -> Rule
-    (cond ((f64< x 0.0) (invalid)) ((f64= x 0.0) (one 0.0 0.0 0.0))
-          (t (let* ((v (f64sqrt x)) (d (f64/ 0.5 v))) (one v d (f64/ (f64* -0.5 d) x))))))
+  (def- sqrt3 ((x f64)) -> (values f64 f64 f64)
+    (cond ((f64< x 0.0) (invalid3)) ((f64= x 0.0) (values 0.0 0.0 0.0))
+          (t (let* ((v (f64sqrt x)) (d (f64/ 0.5 v))) (values v d (f64/ (f64* -0.5 d) x))))))
 
-  ;; Angle reduction accuracy is inherited from the zero-alloc pure math library.
-  (def- trig ((op sym) (x f64)) -> Rule
-    (let ((s (math/sin x)) (c (math/cos x)))
-      (case op
-        ((sin) (one s c (f64- 0.0 s)))
-        ((cos) (one c (f64- 0.0 s) (f64- 0.0 c)))
-        (else (if (f64= c 0.0) (invalid)
-                (let* ((v (f64/ s c)) (d (f64+ 1.0 (f64* v v))))
-                  (one v d (f64* (f64* 2.0 v) d))))))))
+  ;; Value and first two derivatives of the tangent for finite x (NaN at a zero cosine).
+  (def tan3 ((x f64)) -> (values f64 f64 f64)
+    (let ((c (math/cos x)))
+      (if (f64= c 0.0) (invalid3)
+        (let* ((v (f64/ (math/sin x) c)) (d (f64+ 1.0 (f64* v v)))) (values v d (f64* (f64* 2.0 v) d))))))
 
-  ;; Private unboxed unary elementary rule evaluator.
-  (def- unary-i ((op sym) (x f64)) -> Rule
-    (if (not (finite-i x)) (invalid)
+  ;; Evaluates a unary elementary rule as unboxed (value, first, second derivative); a domain failure has a NaN value.
+  (def unary3 ((op sym) (x f64)) -> (values f64 f64 f64)
+    (if (not (finite-i x)) (invalid3)
       (case op
-        ((neg) (one (f64- 0.0 x) -1.0 0.0))
-        ((exp) (let ((v (math/exp x))) (one v v v)))
+        ((neg) (values (f64- 0.0 x) -1.0 0.0))
+        ((exp) (let ((v (math/exp x))) (values v v v)))
         ((log) (if (f64> x 0.0)
-                 (let ((d (f64/ 1.0 x))) (one (math/log x) d (f64* (f64- 0.0 d) d))) (invalid)))
-        ((sqrt) (sqrt-rule x))
-        ((sin cos tan) (trig op x))
-        ((tanh) (tanh-rule x))
-        ((sigmoid softplus) (logistic op x))
-        ((atan) (atan-rule x))
-        ((abs) (one (abs-i x) (cond ((f64< x 0.0) -1.0) ((f64> x 0.0) 1.0) (t 0.0)) 0.0))
-        (else (invalid)))))
+                 (let ((d (f64/ 1.0 x))) (values (math/log x) d (f64* (f64- 0.0 d) d))) (invalid3)))
+        ((sqrt) (sqrt3 x))
+        ((sin) (let ((s (math/sin x))) (values s (math/cos x) (f64- 0.0 s))))
+        ((cos) (let ((c (math/cos x))) (values c (f64- 0.0 (math/sin x)) (f64- 0.0 c))))
+        ((tan) (tan3 x))
+        ((tanh) (tanh3 x))
+        ((sigmoid) (sigmoid3 x))
+        ((softplus) (softplus3 x))
+        ((atan) (atan3 x))
+        ((abs) (values (abs-i x) (cond ((f64< x 0.0) -1.0) ((f64> x 0.0) 1.0) (t 0.0)) 0.0))
+        (else (invalid3)))))
 
   ;; Evaluates unary elementary rules and validates their real-valued domains.
-  (def unary ((op sym) (x f64)) -> Rule (unary-i op x))
+  (def unary ((op sym) (x f64)) -> Rule
+    (bind ((v f64) (d f64) (dd f64)) (unary3 op x) (one v d dd)))
+
+  ;; First-order variable power x^y with its partials, x^(y-1) and log x; NaN and zeros unless x > 0 and both are finite.
+  (def pow1 ((x f64) (y f64)) -> (values f64 f64 f64 f64 f64)
+    (if (not (and (f64> x 0.0) (finite-i x) (finite-i y))) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0 0.0)
+      (let ((v (math/pow x y)) (lx (math/log x)) (p (math/pow x (f64- y 1.0))))
+        (values v (prod-i p y) (f64* v lx) p lx))))
 
   ;; A variable exponent needs a strictly positive base for real partial derivatives. When dx = y x^(y-1) is subnormal
   ;; or zero, dxx is formed directly as y ((y-1) x^(y-2)), which can still be a normal number (that order keeps an
   ;; overflowing y (y-1) from meeting an underflowed power).
   (def- power ((x f64) (y f64)) -> Rule
-    (if (not (f64> x 0.0)) (invalid)
-      (let* ((v (math/pow x y)) (lx (math/log x)) (dy (f64* v lx))
-             (dx (prod-i (math/pow x (f64- y 1.0)) y))
-             (dxx (cond ((or (f64= y 0.0) (f64= y 1.0)) 0.0)
-                        ((and (f64< dx 2.2250738585072014e-308) (f64> dx -2.2250738585072014e-308))
-                         (f64* y (f64* (f64- y 1.0) (math/pow x (f64- y 2.0)))))
-                        (t (f64/ (f64* dx (f64- y 1.0)) x))))
-             (dxy (f64+ (math/pow x (f64- y 1.0)) (f64* dx lx))))
-        (make-rule v dx dy dxx dxy (f64* dy lx)))))
+    (bind ((v f64) (dx f64) (dy f64) (p f64) (lx f64)) (pow1 x y)
+      (if (not (f64> x 0.0)) (invalid)
+        (make-rule v dx dy
+          (cond ((or (f64= y 0.0) (f64= y 1.0)) 0.0)
+                ((and (f64< dx 2.2250738585072014e-308) (f64> dx -2.2250738585072014e-308))
+                 (f64* y (f64* (f64- y 1.0) (math/pow x (f64- y 2.0)))))
+                (t (f64/ (f64* dx (f64- y 1.0)) x)))
+          (f64+ p (f64* dx lx)) (f64* dy lx)))))
+
+  ;; First-order fixed power (value, derivative): integer powers of negative bases and finite derivatives at zero, NaN
+  ;; for a nonfinite argument or a singular derivative at zero.
+  (def powc1 ((x f64) (y f64)) -> (values f64 f64)
+    (cond
+      ((not (and (finite-i x) (finite-i y))) (values (bits->f64 9221120237041090560) 0.0))
+      ((f64= y 0.0) (values 1.0 0.0))
+      ((f64= y 1.0) (values x 1.0))
+      ((f64= y 2.0) (values (f64* x x) (f64* 2.0 x)))
+      ((f64= x 0.0) (values (if (f64> y 1.0) 0.0 (bits->f64 9221120237041090560)) 0.0))
+      (t (values (math/pow x y) (f64* y (math/pow x (f64- y 1.0)))))))
 
   ;; A fixed exponent permits integer powers on negative bases and finite derivatives at zero. The second partial scales
   ;; x^(y-2) by y (y-1), which is exact for the usual integer and half-integer exponents; once that product overflows
   ;; (|y| > 1.3e154, so x^(y-2) is 0, 1 or infinite) it is formed as y ((y-1) x^(y-2)), the order power uses, so an
   ;; underflowed power gives 0 instead of inf * 0 = NaN.
   (def- power-fixed ((x f64) (y f64)) -> Rule
-    (cond
-      ((f64= y 0.0) (one 1.0 0.0 0.0))
-      ((f64= y 1.0) (one x 1.0 0.0))
-      ((f64= y 2.0) (one (f64* x x) (f64* 2.0 x) 2.0))
-      ((f64= x 0.0)
-       (cond ((f64> y 2.0) (one 0.0 0.0 0.0))
-             ((f64> y 1.0) (one 0.0 0.0 (bits->f64 9218868437227405312)))
-             (t (invalid))))
-      (t (let* ((d (f64* y (math/pow x (f64- y 1.0)))) (v (math/pow x y)) (p (math/pow x (f64- y 2.0))) (c (f64* y (f64- y 1.0))))
-           (one v d (if (finite-i c) (f64* c p) (f64* y (f64* (f64- y 1.0) p))))))))
+    (bind ((v f64) (d f64)) (powc1 x y)
+      (one v d
+        (cond
+          ((or (f64= y 0.0) (f64= y 1.0)) 0.0)
+          ((f64= y 2.0) 2.0)
+          ((f64= x 0.0) (if (and (f64> y 1.0) (f64< y 2.0)) (bits->f64 9218868437227405312) 0.0))
+          (t (let ((p (math/pow x (f64- y 2.0))) (c (f64* y (f64- y 1.0))))
+               (if (finite-i c) (f64* c p) (f64* y (f64* (f64- y 1.0) p)))))))))
 
   ;; Scaled angle partials avoid overflow from x*x+y*y. Arguments are (y,x).
   (def- angle ((y f64) (x f64)) -> Rule
@@ -232,8 +254,8 @@
     (if (if (eq op 'max) (f64< x y) (f64> x y))
       (make-rule y 0.0 1.0 0.0 0.0 0.0) (one x 1.0 0.0)))
 
-  ;; Private unboxed binary rule evaluator.
-  (def- binary-i ((op sym) (x f64) (y f64)) -> Rule
+  ;; Evaluates the binary rules other than powers, guarding zero denominators before IEEE arithmetic.
+  (def binary-base ((op sym) (x f64) (y f64)) -> Rule
     (if (not (and (finite-i x) (finite-i y))) (invalid)
       (case op
         ((add) (make-rule (f64+ x y) 1.0 1.0 0.0 0.0 0.0))
@@ -242,12 +264,22 @@
         ((div) (if (f64= y 0.0) (invalid)
                  (let* ((v (f64/ x y)) (a (f64/ 1.0 y)) (b (f64/ (f64- 0.0 v) y)))
                    (make-rule v a b 0.0 (f64/ (f64- 0.0 a) y) (f64* -2.0 (f64/ b y))))))
-        ((pow) (power x y))
-        ((pow-const) (power-fixed x y))
         ((atan2) (angle x y))
         ((hypot) (norm2 x y))
         ((min max) (extreme op x y))
         (else (invalid)))))
 
-  ;; Evaluates local partials, guarding zero denominators before IEEE arithmetic.
-  (def binary ((op sym) (x f64) (y f64)) -> Rule (binary-i op x y)))
+  ;; Evaluates the local partials of a variable power.
+  (def power-rule ((x f64) (y f64)) -> Rule
+    (if (and (finite-i x) (finite-i y)) (power x y) (invalid)))
+
+  ;; Evaluates the local partials of a fixed power.
+  (def power-fixed-rule ((x f64) (y f64)) -> Rule
+    (if (and (finite-i x) (finite-i y)) (power-fixed x y) (invalid)))
+
+  ;; Evaluates local partials of any binary operator.
+  (def binary ((op sym) (x f64) (y f64)) -> Rule
+    (case op
+      ((pow) (power-rule x y))
+      ((pow-const) (power-fixed-rule x y))
+      (else (binary-base op x y)))))

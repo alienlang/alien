@@ -43,6 +43,9 @@
   ;; Narrows an int already proven to lie in the fixnum range (0 for anything wider).
   (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
 
+  ;; Narrows a u64 below 2^60 to a fixnum. The mask lets the compiler drop the conversion's overflow check.
+  (defmacro u64-fx60 (u) `(ix (u64->i64 (u64-and ,u 1152921504606846975))))
+
   ;; |n|.
   (def- iabs ((n int)) -> int (if (< n 0) (- 0 n) n))
 
@@ -137,10 +140,10 @@
            (s6 (u64+ c6 (u64-and l33 m56)))
            (d7 (u64+ (u64-shr s6 s56) (u64+ (u64-shl h33 s8) (u64-shr l33 s56))))
            (d6 (u64-and s6 m56)))
-      (values (ix (u64->i64 (u64-or (u64-shl (u64-and d7 m52) (u64 4)) (u64-shr d6 (u64 52)))))
-              (ix (u64->i64 (u64-or (u64-shl (u64-and d6 m52) (u64 4)) (u64-shr d5 (u64 52)))))
-              (ix (u64->i64 (u64-or (u64-shl (u64-and d5 m52) (u64 4)) (u64-shr d4 (u64 52)))))
-              (ix (u64->i64 (u64-or (u64-shl (u64-and d4 m52) (u64 4)) t3))))))
+      (values (u64-fx60 (u64-or (u64-shl (u64-and d7 m52) (u64 4)) (u64-shr d6 (u64 52))))
+              (u64-fx60 (u64-or (u64-shl (u64-and d6 m52) (u64 4)) (u64-shr d5 (u64 52))))
+              (u64-fx60 (u64-or (u64-shl (u64-and d5 m52) (u64 4)) (u64-shr d4 (u64 52))))
+              (u64-fx60 (u64-or (u64-shl (u64-and d4 m52) (u64 4)) t3)))))
 
   ;; Multiplies Q4.220 (a3,a2,a1,a0) by small fixnum m in 0..10 (requires m * a3 < 2^60).
   (def- qmul-k ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (m i64)) -> (values i64 i64 i64 i64)
@@ -206,7 +209,7 @@
            (l3 (u64* (u64 f3) t18)) (h3 (u64-mulhi (u64 f3) t18))
            (dlo (u64+ (u64-and l3 m52) c3)) (r3 (u64-and dlo m52))
            (dig (u64+ (u64-shl h3 s12) (u64+ (u64-shr l3 s52) (u64-shr dlo s52)))))
-      (values (ix (u64->i64 dig)) (ix (u64->i64 r3)) (ix (u64->i64 r2)) (ix (u64->i64 r1)) (ix (u64->i64 r0)))))
+      (values (u64-fx60 dig) (u64-fx60 r3) (u64-fx60 r2) (u64-fx60 r1) (u64-fx60 r0))))
 
   ;; Single Horner step ((a >> 60) + d / 2^60) * (2^60 / 10^18) in Q4.220.
   (def- dec3-step ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (d i64)) -> (values i64 i64 i64 i64)
@@ -588,8 +591,7 @@
       (if (and (= (* n n) cc) (or (fx>= shift 0) (= (* cc p) cc0)))
         (let* ((p1 (c/pow10 k)) (n2 (if (fx>= shift 0) (/ n p1) (* n p1))))
           (c/dec-fix hc 0 n2 e0 (c/ndigits n2)))
-        (let ((n2 (if (= (mod n 5) 0) (+ n 1) n)))
-          (c/dec-fix hc 0 n2 (- e0 shift) (c/ndigits n2))))))
+        (c/dec-fix hc 0 (if (= (mod n 5) 0) (+ n 1) n) (- e0 shift) prec))))
 
   ;; ---------------------------------------------------------------------------
   ;; exp
@@ -1006,7 +1008,9 @@
 
   ;; x^y (Python's ** under the C decimal module): 0^0 and negative bases with non-integral exponents are
   ;; invalid, 0^-n is Infinity (Err), integral exponents use binary exponentiation, others exp(y ln x).
-  (def dec-pow ((ctx c/DecCtx) (x c/Dec) (y c/Dec)) -> (r/Result c/Dec str)
+  (def dec-pow ((ctx c/DecCtx) (x c/Dec) (y c/Dec)) -> (r/Result c/Dec str) (pow-w ctx x y))
+  ;; Worker behind dec-pow.
+  (def- pow-w ((ctx c/DecCtx) (x c/Dec) (y c/Dec)) -> (r/Result c/Dec str)
     (if (not (c/ctx-ok-p ctx)) (r/Err "decimal: invalid context")
       (let* ((intexp (c/dec-is-integer y)) (rs (if (and intexp (c/dec-neg-p x) (odd-int-p y)) 1 0)))
         (cond

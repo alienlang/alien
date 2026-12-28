@@ -861,13 +861,17 @@
            d0
            (vt-powc-deriv-log x e))))))
 
+  ;; Whether d(x^e)/dx is finite, for y = x^e. Away from the ends of the f64 range the estimate e (y / x) settles it.
+  (def- vt-powc-dfin? ((x f64) (y f64) (e f64)) -> bool
+    (let* ((r (f64/ y x)) (g (f64* e r)))
+      (or (and (f64< (f64* r r) 1.0e300) (f64> (f64* r r) 1.0e-300) (f64< (f64* g g) 1.0e300)) (vt-fin? (vt-powc-deriv x y e)))))
+
   ;; Elementwise fixed power x^e with zero heap allocation (plain -> f64 helpers) and finite derivative checks.
   (def- vt-pow-c! ((v !f64-vec) (doff i64) (aoff i64) (e f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
       (let* ((x (f64-vec-ref v (fx+ aoff i)))
-             (pv (vt-powc-val x e))
-             (pd (vt-powc-deriv x pv e)))
-        (if (and (vt-fin? pv) (vt-fin? pd))
+             (pv (vt-powc-val x e)))
+        (if (and (vt-fin? pv) (vt-powc-dfin? x pv e))
           (vt-pow-c! (f64-vec-set v (fx+ doff i) pv) doff aoff e (fx+ i 1) n)
           (vt-val-fail v)))))
 

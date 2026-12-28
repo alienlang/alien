@@ -143,7 +143,19 @@
     "exp|200|ROUND_HALF_EVEN|1|0|0|2.7182818284590452353602874713526624977572470936999595749669676277240766303535475945713821785251664274274663919320030599218174135966290435729003342952605956307381323286279434907632338298807531952510190"
     "pow|28|ROUND_HALF_EVEN|123.456|2.5|0|169348.1684832596518281316303"
     "pow|28|ROUND_HALF_EVEN|0.00123|-1.5|0|23181.54262244719666444241851"
-    "pow|28|ROUND_HALF_EVEN|9876.5|0.75|0|990.7231269201426783143685375"))
+    "pow|28|ROUND_HALF_EVEN|9876.5|0.75|0|990.7231269201426783143685375"
+    "rem|28|ROUND_HALF_EVEN|-19.99|0.075|0|-0.040"
+    "rem|28|ROUND_HALF_EVEN|98765432109876543|1E-1|0|0.0"
+    "rem|28|ROUND_HALF_EVEN|1234567890.123456789012345678|-0.0009876543210987654321|0|0.0003703705233827150511"
+    "rem|3|ROUND_HALF_EVEN|99999|7|0|ERR"
+    "rem|28|ROUND_HALF_EVEN|1|1E+30|0|1"
+    "divint|28|ROUND_HALF_EVEN|-19.99|0.075|0|-266"
+    "divint|5|ROUND_HALF_EVEN|99999|1|0|99999"
+    "divint|5|ROUND_HALF_EVEN|100000|1|0|ERR"
+    "divint|28|ROUND_HALF_EVEN|99999999999999999999999.99999|0.0000000007|0|ERR"
+    "divint|28|ROUND_HALF_EVEN|0|3|0|0"
+    "fma|28|ROUND_HALF_EVEN|123456789012.34567|9876543210987.6543|-0.00000001|1219326311370217861743636.654"
+    "fma|20|ROUND_UP|999999999999999999|999999999999999999|0.5|9.9999999999999999801E+35"))
 
 ;; Evaluates one KAT row.
 (def- kat-eval ((f (list str))) -> str
@@ -685,7 +697,145 @@
                   (= (rat-f64-bits (qx "1/3")) (f64->bits 0.3333333333333333)))
              "f64 conversion around 2^53"))))
 
+;; Plain and engineering text of two-limb and signed-zero values, from Python: literal|format 'f'|to_eng_string.
+(def- text-kat () -> (list str)
+  (list
+    "1234567890.123456789012345678|1234567890.123456789012345678|1234567890.123456789012345678"
+    "-0.00000123456789012345678901234567|-0.00000123456789012345678901234567|-0.00000123456789012345678901234567"
+    "0.000001000000000000000000000000000001|0.000001000000000000000000000000000001|0.000001000000000000000000000000000001"
+    "-123456789012345678901234567890|-123456789012345678901234567890|-123456789012345678901234567890"
+    "1.00000000000000000000E+7|10000000.0000000000000|10000000.0000000000000"
+    "-1.23456789012345678901E-9|-0.00000000123456789012345678901|-1.23456789012345678901E-9"
+    "0E+4|0|0.00E+6"
+    "-0E-9|-0.000000000|-0E-9"
+    "999999999999999999.000000000000000001|999999999999999999.000000000000000001|999999999999999999.000000000000000001"))
+
+;; Checks the text rows.
+(def- text-loop ((xs (list str)) (fails (list str))) -> (list str)
+  (if (null xs) fails
+    (let* ((f (split-bar (car xs) 0 0 nil)) (a (dx (nth 0 f)))
+           (ok (and (equal (d/dec-to-eng a) (nth 2 f)) (match (d/dec-to-plain (d/dec-limits-default) a) ((r/Ok s) (equal s (nth 1 f))) ((r/Err _e) nil)))))
+      (text-loop (cdr xs) (check ok (cat "decimal text " (car xs)) fails)))))
+
+;; The eight rounding mode names, in the order round-ref numbers them.
+(def- mode-names () -> (vec str)
+  #("ROUND_HALF_EVEN" "ROUND_HALF_UP" "ROUND_HALF_DOWN" "ROUND_CEILING" "ROUND_FLOOR" "ROUND_UP" "ROUND_DOWN" "ROUND_05UP"))
+
+;; Reference rounding of num/den > 0 to an integer for mode m and sign bit s, by plain integer comparison.
+(def- round-ref ((num int) (den int) (m i64) (s i64)) -> int
+  (let* ((q (/ num den)) (rem (- num (* q den))) (h (- (* 2 rem) den))
+         (up (and (not (= rem 0))
+                  (case m
+                    (0 (or (> h 0) (and (= h 0) (= (mod q 2) 1)))) (1 (>= h 0)) (2 (> h 0)) (3 (fx= s 0)) (4 (fx= s 1))
+                    (5 t) (6 nil) (else (= (mod q 5) 0))))))
+    (if up (+ q 1) q)))
+
+;; 10^k by repeated squaring, independent of the module's own table.
+(def- ten ((k i64)) -> int
+  (if (fx<= k 0) 1 (let ((h (ten (fxshr k 1)))) (if (fx= (fxand k 1) 1) (* 10 (* h h)) (* h h)))))
+
+;; The number of digits of n > 0, counted from its text.
+(def- digits-ref ((n int)) -> i64 (len (str n)))
+
+;; True when x is num/den * 10^e rounded to p digits in mode m, compared as exact integers.
+(def- fits-p ((x (r/Result d/Dec str)) (num int) (den int) (e int) (p i64) (m i64) (s i64)) -> bool
+  (let* ((shift (fx- (fx+ p 2) (fx- (digits-ref num) (digits-ref den)))) (n1 (if (fx> shift 0) (* num (ten shift)) num))
+         (d1 (if (fx< shift 0) (* den (ten (fx- 0 shift))) den)) (drop (fx- (digits-ref (/ n1 d1)) p))
+         (q (round-ref n1 (* d1 (ten drop)) m s)))
+    (match x
+      ((r/Err _e) nil)
+      ;; The quotient or product may be stored with fewer digits, so compare values.
+      ((r/Ok v) (let ((ex (- (+ e drop) shift)))
+                  (and (fx= (d/dec-sign v) s) (fx<= (d/dec-nd v) p) (fx= (d/dec-nd v) (digits-ref (d/dec-coef v)))
+                       (if (>= (d/dec-ex v) ex) (= (* (d/dec-coef v) (ten (fxi (- (d/dec-ex v) ex)))) q)
+                         (= (d/dec-coef v) (* q (ten (fxi (- ex (d/dec-ex v)))))))))))))
+
+;; Narrows a small int.
+(def- fxi ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; An n-digit coefficient of texture t: random, all nines, 1 then zeros, or 5 then zeros.
+(def- wide-coef ((x i64) (n i64) (t0 i64)) -> int
+  (case t0
+    (0 (int (cat "7" (cdr (rand-digits x (fx- n 1) nil))))) (1 (- (ten n) 1)) (2 (ten (fx- n 1))) (else (* 5 (ten (fx- n 1))))))
+
+;; Products, quotients, rounding and normalization of 37 to 1,400 digit coefficients in every mode against round-ref.
+(def- wide-loop ((x i64) (i i64) (n i64) (fails (list str))) -> (list str)
+  (if (fx>= i n) fails
+    (let* ((x1 (lcg x)) (x2 (lcg x1)) (x3 (lcg x2)) (x4 (lcg x3)) (m (fxand i 7)) (cx (ctx (fx+ (if (fx= (fxmod i 3) 0) 28 320) (pick x1 400)) (at (mode-names) m)))
+           (p (d/dec-ctx-prec cx)) (na (fx+ 37 (pick x2 700))) (nb (fx+ 1 (pick x3 700))) (ca (wide-coef x2 na (pick x4 4))) (cb (wide-coef x3 nb (pick x1 4)))
+           (s (fxand x4 1)) (a (mk s ca -5)) (b (mk 0 cb 3)) (z (pick x1 (fx+ p 1))) (a10 (mk s (* cb (ten z)) 0)))
+      (wide-loop x4 (fx+ i 1) n
+        (->> fails
+          (check (fits-p (d/dec-mul cx a b) (* ca cb) 1 -2 p m s) (cat "wide mul " (str i)))
+          (check (fits-p (d/dec-div cx a b) ca cb -8 p m s) (cat "wide div " (str i)))
+          (check (fits-p (d/dec-plus cx a) ca 1 -5 p m s) (cat "wide plus " (str i)))
+          (check (match (d/dec-normalize cx a10)
+                   ((r/Ok v) (and (not (= (mod (d/dec-coef v) 10) 0)) (fits-p (r/Ok v) (* cb (ten z)) 1 0 p m s))) ((r/Err _e) nil))
+            (cat "wide normalize " (str i))))))))
+
+;; An exact Dec.
+(def- mk ((s i64) (c int) (e int)) -> d/Dec
+  (match (d/dec-from-triple (d/dec-ctx-default) s c e) ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+
+;; Digit counts at 10^k - 1 and 10^k across the power table and its multiples.
+(def- nd-loop ((k i64) (n i64) (p int)) -> bool
+  (or (fx> k n) (and (fx= (d/dec-nd (mk 0 p 0)) (fx+ k 1)) (fx= (d/dec-nd (mk 0 (- p 1) 0)) k) (nd-loop (fx+ k 1) n (* p 10)))))
+
+;; dec-to-f64 against the string conversion for a double, the midpoint above it, and both cut to p digits.
+(def- f64-loop ((x i64) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let* ((x1 (lcg x)) (x2 (lcg x1)) (x3 (lcg x2)) (bits (+ (* (fx+ 960 (pick x1 130)) 4503599627370496) (+ (* (fxshr x2 10) 2147483648) x3)))
+             (c0 (ctx 1200 "ROUND_HALF_EVEN")) (cp (ctx (fx+ 15 (pick x3 23)) (at (mode-names) (pick x2 8)))) (a (f64-dec (bits->f64 bits))) (b (f64-dec (bits->f64 (+ bits 1))))
+             (mid (okd (d/dec-mul c0 (okd (d/dec-add c0 a b)) (mk (fxand i 1) 5 -1)))))
+        (and (same-f64 a) (same-f64 mid) (same-f64 (okd (d/dec-plus cp a))) (same-f64 (okd (d/dec-plus cp mid)))
+             (= (f64->bits (d/dec-to-f64 a)) bits) (f64-loop x3 (fx+ i 1) n)))))
+
+;; The exact Dec of a finite double.
+(def- f64-dec ((v f64)) -> d/Dec (okd (d/dec-from-f64 v)))
+
+;; The payload, or zero for an unexpected Err.
+(def- okd ((x (r/Result d/Dec str))) -> d/Dec (match x ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+
+;; dec-to-f64 agrees bit for bit with parsing the scientific text.
+(def- same-f64 ((v d/Dec)) -> bool (= (f64->bits (d/dec-to-f64 v)) (f64->bits (f64 (d/dec-to-sci v)))))
+
+;; Wide-coefficient arithmetic, digit counts, long literals, text rows and f64 conversion.
+(def- dec-wide-checks ((fails (list str))) -> (list str)
+  (let ((d40 (dx "-1234567890123456789012345678901234567890.5")))
+    (->> (text-loop (text-kat) fails)
+      (wide-loop 77 0 96)
+      (check (nd-loop 1 1400 10) "digit counts at powers of ten")
+      (check (f64-loop 5 0 400) "dec-to-f64 against text")
+      (check (and (= (d/dec-coef d40) 12345678901234567890123456789012345678905) (= (d/dec-ex d40) -1) (fx= (d/dec-nd d40) 41)) "literal with an inner point")
+      (check (= (d/dec-coef (dx "0.00012345678901234567890123456789012345678901_2E5")) 123456789012345678901234567890123456789012) "literal with a leading point")
+      (check (= (d/dec-coef (dx "1234567890123456789012345678901234567890.")) 1234567890123456789012345678901234567890) "literal with a trailing point")
+      (check (fx= (d/dec-nd (okd (d/dec-fma (d/dec-ctx-default) (dx "200000000") (dx "1000000001") (dx "0")))) 18) "digit count of an 18-digit exact product")
+      (check (and (d/dec-is-integer (dx "12345678901234567890.0000000000")) (not (d/dec-is-integer (dx "12345678901234567890.0000000001")))
+                  (d/dec-is-integer (dx "1.200000000000000000000E+1")) (not (d/dec-is-integer (dx "0.10"))) (d/dec-is-integer (dx "0E-50")) (d/dec-is-integer (dx "12.00000000000000000")) (not (d/dec-is-integer (dx "12.00000000000000001")))
+                  (not (d/dec-is-integer (mk 0 (+ (ten 50) 1) -50))) (d/dec-is-integer (mk 0 (ten 50) -50))) "dec-is-integer"))))
+
+;; Checks exact long ties, integer conversion, and the minimum fixnum exponent.
+(def- dec-integer-checks ((fails (list str))) -> (list str)
+  (let* ((cx (ctx 1 "ROUND_HALF_EVEN")) (rnd (d/dec-ctx-rounding cx)) (lim (d/dec-limits-default))
+         (tiny (mk 0 1 -1152921504606846976)) (p (ten 101))
+         (even-tie (+ (* 2 p) (* 5 (ten 100)))) (odd-tie (+ even-tie p)))
+    (->> fails
+      (check (and (= (d/dec-ex tiny) -1152921504606846976) (not (d/dec-zero-p tiny))
+                  (not (d/dec-is-integer tiny))) "dec-is-integer at the minimum fixnum exponent")
+      (check (match (d/dec-pow cx (dx "-2") tiny)
+               ((r/Err e) (equal e "decimal: InvalidOperation: negative base with a non-integral exponent"))
+               ((r/Ok _v) nil)) "dec-pow rejects the minimum fixnum exponent on a negative base")
+      (check (and (equal (dshow (d/dec-plus cx (mk 0 even-tie -101))) "2")
+                  (equal (dshow (d/dec-plus cx (mk 0 odd-tie -101))) "4")
+                  (equal (dshow (d/dec-plus cx (mk 0 (+ even-tie 1) -101))) "3"))
+             "half-even rounding with 101 dropped digits")
+      (check (and (match (d/dec-to-int lim (dx "-2.5") rnd) ((r/Ok v) (= v -2)) ((r/Err _e) nil))
+                  (match (d/dec-to-int lim (dx "1234567890123456789012345678901234567890.6") rnd)
+                    ((r/Ok v) (= v 1234567890123456789012345678901234567891)) ((r/Err _e) nil))
+                  (match (d/dec-to-int lim (dx "12E+3") rnd) ((r/Ok v) (= v 12000)) ((r/Err _e) nil)))
+             "dec-to-int rounds signed and wide values and scales positive exponents"))))
+
 ;; Runs every deterministic + hostile check; returns DECIMAL_RATIONAL_OK or failure list.
 (def main () -> str
-  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks) (rat-elim-and-f64-checks))))
-    (if (null fails) "DECIMAL_RATIONAL_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_FAIL: " (car fails)))))
+  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-wide-checks) (dec-integer-checks) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks) (rat-elim-and-f64-checks))))
+    (if (null fails) "DECIMAL_RATIONAL_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_FAIL: " (string-join fails ", ")))))

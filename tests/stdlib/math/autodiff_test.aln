@@ -2,6 +2,8 @@
 (import result :as res)
 (import num.autodiff :as ad)
 (import num.autodiff_rev :as rev)
+(import num.autodiff_rules :as rules)
+(import num.autodiff_vec :as vt)
 (import num.nlsq :as lm)
 (import ml.math_pure :as math)
 (import raster_math :as rm)
@@ -458,8 +460,135 @@
     (near gr gf 1.0e-12 "chunked 1200-node reverse tape")
     (transcript "chunk-1200-rev" gr)))
 
+;; Arguments at domain edges, cusps, ties, saturation, subnormals and nonfinite values.
+(def- edge-args () -> (vec f64)
+  (vec 0.0 -0.0 1.0 -1.0 2.0 0.5 -0.75 3.0 5.0e-324 -1.0e-310 1.0e-160 1.0e155 -1.7e308 40.0 -40.0 750.0 -750.0 0.7853981633974483
+       (bits->f64 9218868437227405312) (bits->f64 9221120237041090560)))
+
+;; Bitwise equality with every NaN alike.
+(def- same ((a f64) (b f64)) -> bool (or (u64= (f64->bits a) (f64->bits b)) (and (not (f64= a a)) (not (f64= b b)))))
+
+;; Bitwise equality of duals.
+(def- same-d ((a ad/Dual) (b ad/Dual)) -> bool
+  (and (same (ad/dual-val a) (ad/dual-val b)) (same (ad/dual-dot a) (ad/dual-dot b))))
+
+;; Bitwise equality of hyper-duals.
+(def- same-h ((a ad/HyperDual) (b ad/HyperDual)) -> bool
+  (and (same (ad/hyperdual-v a) (ad/hyperdual-v b)) (same (ad/hyperdual-d1 a) (ad/hyperdual-d1 b))
+       (same (ad/hyperdual-d2 a) (ad/hyperdual-d2 b)) (same (ad/hyperdual-d12 a) (ad/hyperdual-d12 b))))
+
+;; An inactive seed contributes nothing.
+(def- seed* ((c f64) (s f64)) -> f64 (if (f64= s 0.0) 0.0 (f64* c s)))
+
+;; The textbook unary chain rule from the exported local partials, for finite operands.
+(def- unary-ref ((op sym) (x ad/Dual)) -> ad/Dual
+  (let ((p (rules/unary op (ad/dual-val x)))) (ad/make-dual (rules/rule-v p) (seed* (rules/rule-x p) (ad/dual-dot x)))))
+
+;; The named operators agree with their rule and with the operator-symbol entry points on every pair of edge arguments.
+(def- named-rule-loop ((i i64) (n i64)) -> bool
+  (or (fx= i (fx* n n))
+      (let* ((av (at (edge-args) (fx/ i n))) (bv (at (edge-args) (fxmod i n))) (x (ad/make-dual av bv)) (y (ad/make-dual bv av))
+             (h (ad/make-hyperdual av bv -2.0 0.5)) (g (ad/make-hyperdual bv -0.0 av -0.0)) (fin (and (f64= (f64- av av) 0.0) (f64= (f64- bv bv) 0.0))))
+        (and (same-d (ad/dual-tanh x) (ad/dual-unary 'tanh x)) (same-d (ad/dual-sigmoid x) (ad/dual-unary 'sigmoid x))
+             (same-d (ad/dual-softplus x) (ad/dual-unary 'softplus x)) (same-d (ad/dual-tan x) (ad/dual-unary 'tan x))
+             (same-d (ad/dual-abs x) (ad/dual-unary 'abs x)) (same-d (ad/dual-max x y) (ad/dual-binary 'max x y)) (same-d (ad/dual-min x y) (ad/dual-binary 'min x y))
+             (or (not fin) (and (same-d (ad/dual-tanh x) (unary-ref 'tanh x)) (same-d (ad/dual-sigmoid x) (unary-ref 'sigmoid x))
+                                (same-d (ad/dual-softplus x) (unary-ref 'softplus x)) (same-d (ad/dual-tan x) (unary-ref 'tan x)) (same-d (ad/dual-abs x) (unary-ref 'abs x))))
+             (same-h (ad/hyper-tanh h) (ad/hyper-unary 'tanh h)) (same-h (ad/hyper-sigmoid h) (ad/hyper-unary 'sigmoid h))
+             (same-h (ad/hyper-softplus h) (ad/hyper-unary 'softplus h)) (same-h (ad/hyper-tan h) (ad/hyper-unary 'tan h))
+             (same-h (ad/hyper-abs h) (ad/hyper-unary 'abs h)) (same-h (ad/hyper-max h g) (ad/hyper-binary 'max h g)) (same-h (ad/hyper-min h g) (ad/hyper-binary 'min h g))
+             (named-rule-loop (fx+ i 1) n)))))
+
+;; The first-order power partials used by the tape agree with the full rules.
+(def- power-rule-loop ((i i64) (n i64)) -> bool
+  (or (fx= i (fx* n n))
+      (let* ((x (at (edge-args) (fx/ i n))) (y (at (edge-args) (fxmod i n))) (p (rules/binary 'pow x y)) (q (rules/binary 'pow-const x y)))
+        (bind ((v f64) (dx f64) (dy f64) (_p f64) (_lx f64)) (rules/pow1 x y)
+          (bind ((cv f64) (cd f64)) (rules/powc1 x y)
+            (and (same v (rules/rule-v p)) (same dx (rules/rule-x p)) (same dy (rules/rule-y p)) (same cv (rules/rule-v q)) (same cd (rules/rule-x q))
+                 (power-rule-loop (fx+ i 1) n)))))))
+
+;; Records steps nodes over n inputs, mixing near, input and distant operands.
+(def- mesh ((tp rev/Tape) (n i64) (i i64) (steps i64)) -> rev/Tape
+  (if (fx= i steps) tp
+    (let* ((l (rev/ad-tape-last tp)) (far (fxmod (fx* 37 i) (fx+ l 1))))
+      (mesh (case (fxmod i 6)
+              (0 (rev/ad-tape-mul tp l (fxmod i n))) (1 (rev/ad-tape-sin tp l)) (2 (rev/ad-tape-add tp l (if (fx= (fxmod i 90) 2) far (fxmod (fx* 5 i) n))))
+              (3 (rev/ad-tape-tanh tp l)) (4 (rev/ad-tape-sub tp (fxmod (fx+ i 1) n) l)) (else (rev/ad-tape-const tp 0.5)))
+        n (fx+ i 1) steps))))
+
+;; Output ids spread over inputs, constants, interior nodes and the last node.
+(def- mesh-ids ((i i64) (m i64) (nn i64) (o !i32-vec)) -> !i32-vec
+  (if (fx= i m) o (mesh-ids (fx+ i 1) m nn (i32-vec-set o i (case i (0 (fx- nn 1)) (1 2) (else (fxmod (fx* 101 i) nn)))))))
+
+;; Copies row i of a dense Jacobian.
+(def- row-of ((j f64-vec) (i i64) (n i64) (k i64) (o !f64-vec)) -> !f64-vec
+  (if (fx= k n) o (row-of j i n (fx+ k 1) (f64-vec-set o k (f64-vec-ref j (fx+ (fx* i n) k))))))
+
+;; Bitwise equality of vectors.
+(def- same-v ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (or (fx= i (len a)) (and (same (at a i) (at b i)) (same-v a b (fx+ i 1)))))
+
+;; Each Jacobian row equals the one-hot VJP, which sweeps the whole recording.
+(def- rows-agree ((f rev/RevVecFn) (x f64-vec) (jac f64-vec) (i i64) (m i64)) -> bool
+  (or (fx= i m)
+      (and (same-v (ok (rev/ad-rev-vjp f x (f64-vec-set (f64-vec-make m 0.0) i 1.0) (ad/ad-limits))) (row-of jac i (len x) 0 (f64-vec-make (len x) 0.0)) 0)
+           (rows-agree f x jac (fx+ i 1) m))))
+
+;; Rows below and above the packing threshold, for a short tail, whole chunks and a partial last chunk.
+(def- mesh-jacobian ((n i64) (steps i64) (m i64)) -> bool
+  (let* ((x (f64-vec-from-list (list 0.3 -0.7 0.45 1.1 -0.2)))
+         (f (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs (rev/make-tapeoutputs (mesh tp n 0 steps) (mesh-ids 0 m (fx+ n steps) (i32-vec-make m 0)))))
+         (j (ok (rev/ad-rev-jacobian f x m (ad/ad-limits)))) (e (ok (rev/ad-rev-eval f x m (ad/ad-limits)))))
+    (and (same-v (ad/adjacobian-values j) e 0) (rows-agree f x (ad/adjacobian-jacobian j) 0 m))))
+
+;; A raw sweep from an interior id gives the adjoints of the recording cut there, then zeros.
+(def- inner-sweep ((id i64)) -> bool
+  (let* ((l (ad/ad-limits)) (t0 (rev/ad-tape-const (rev/ad-tape-const (rev/ad-tape-new l) 0.3) -0.8)) (whole (mesh t0 2 0 900))
+         (g (ok (rev/ad-tape-backward whole id))) (c (ok (rev/ad-tape-backward (mesh t0 2 0 (fx- id 1)) id))))
+    (and (fx= (len g) 902) (fx= (len c) (fx+ id 1)) (same-v c g 0) (f64= (f64-vec-sum g) (f64-vec-sum c)))))
+
+;; An overflowing adjoint is still an error when a row starts below the end of the recording.
+(def- overflow-row ((pad i64)) -> bool
+  (match (rev/ad-rev-jacobian
+           (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+             (let* ((big (rev/ad-tape-const tp 1.0e200)) (a (rev/ad-tape-mul big 0 1)) (b (rev/ad-tape-mul a 2 1)))
+               (rev/make-tapeoutputs (mesh b 1 0 pad) (i32-vec-make 8 3))))
+           (f64-vec-make 1 1.0e-150) 8 (ad/ad-limits))
+    ((res/Ok _j) nil) ((res/Err e) (equal e "autodiff: nonfinite adjoint"))))
+
+;; The last of 17 input adjoints overflows when two finite branches accumulate into it.
+(def- overflow-last-input () -> bool
+  (match (rev/ad-rev-grad
+           (lambda ((tp rev/Tape) (n i64)) -> rev/Tape
+             (let* ((last (fx- n 1)) (c (rev/ad-tape-const tp 1.0e308))
+                    (a (rev/ad-tape-mul c last n)) (b (rev/ad-tape-mul a last n)))
+               (rev/ad-tape-add b (fx+ n 1) (fx+ n 2))))
+           (f64-vec-make 17 0.5) (ad/ad-limits))
+    ((res/Ok _g) nil) ((res/Err e) (equal e "autodiff: nonfinite adjoint"))))
+
+;; Fixed powers whose value is finite but whose derivative may not be, on the vector tape.
+(def- vt-power ((x f64) (e f64)) -> f64
+  (let* ((l (ad/ad-limits)) ((m vt/VtapeMeta) (vt/ad-vtape-rec-sum (vt/ad-vtape-rec-pow-const (vt/ad-vtape-rec-input (vt/ad-vtape-new-meta 4 64 l) 1) 0) 1))
+         ((v vt/VtapeVal) (vt/ad-vtape-val-sum (vt/ad-vtape-val-pow-const (vt/ad-vtape-val-input (vt/ad-vtape-new-val 64 l) m 0 (f64-vec-make 1 x)) m 1 e) m 2)))
+    (if (vt/ad-vtape-val-ok? v) (vt/ad-vtape-val-at v m 2 0) (bits->f64 9221120237041090560))))
+
+;; Direct operators, first-order powers, packed Jacobians, interior sweeps and power range checks.
+(def- direct-tests () -> str
+  (progn
+    (check (named-rule-loop 0 (len (edge-args))) "named operators against rules")
+    (check (power-rule-loop 0 (len (edge-args))) "first-order powers against rules")
+    (check (bind ((v f64) (d f64)) (rules/powc1 0.0 0.5) (and (not (f64= v v)) (f64= d 0.0))) "singular fixed power at zero")
+    (check (and (mesh-jacobian 5 12 3) (mesh-jacobian 5 200 40) (mesh-jacobian 5 251 9) (mesh-jacobian 5 512 12) (mesh-jacobian 5 1000 64)) "Jacobian rows against VJPs")
+    (check (and (inner-sweep 5) (inner-sweep 256) (inner-sweep 511) (inner-sweep 700) (inner-sweep 901)) "interior reverse sweeps")
+    (check (and (overflow-row 1) (overflow-row 600)) "overflowing row")
+    (check (overflow-last-input) "nonfinite adjoint at the last input of 17")
+    (check (and (f64= (vt-power 4.0 2.5) 32.0) (f64= (vt-power 1.0e-300 0.9) (math/pow 1.0e-300 0.9)) (f64= (vt-power 1.0e-310 0.001) (math/pow 1.0e-310 0.001)) (not (f64= (vt-power 5.0e-324 0.001) (vt-power 5.0e-324 0.001)))
+                (f64= (vt-power 1.0e150 2.0) (f64* 1.0e150 1.0e150))) "vector power derivative range")
+    "direct-rules-ok"))
+
 ;; Emits unrounded observables for byte-level parity and a stable runner marker.
 (def main () -> str
   (cat (string-join (rule-tests) "\n") "\n" (vector-tests) "\n" (rosen-20) "\n" (named-objectives) "\n"
-       (solver-tests) "\n" (more-fits) "\n" (chunk-tape-pin) "\n"
+       (solver-tests) "\n" (more-fits) "\n" (chunk-tape-pin) "\n" (direct-tests) "\n"
        "autodiff: 49 scalar compositions, 1 vector Jacobian/VJP, 9 fits ALL_TESTS_PASSED"))
