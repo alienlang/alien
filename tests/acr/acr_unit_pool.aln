@@ -9,8 +9,8 @@
 (module acr_unit_pool
   (import sh :as sh)
   (import str :as s)
-  (export quota-cpus cgroup-path cpu-count env-problem start-watcher remove-scratch counts-text read-counts child-problem
-          name-set name-problem Child run-pool replay)
+  (export quota-cpus cgroup-path cpu-count child-mark mark-entry env-problem start-watcher remove-scratch counts-text
+          read-counts child-problem name-set name-problem Child run-pool replay)
 
   ;;; ---- How many CPUs ----
 
@@ -55,41 +55,50 @@
 
   ;;; ---- The watcher ----
 
-  ;; Environment variable with the marks of the runs that a process belongs to, outermost first: "<pid>x<start time>/" for a
-  ;; run and "<number>/" after it for its child.
-  (def- mark-name () -> str "ALIEN_TEST_RUN")
+  ;; Mark of child number i of the run with mark, which is "<pid>x<start time>" for a run.
+  (def child-mark ((mark str) (i i64)) -> str (cat mark "_" (str i)))
 
-  ;; What is wrong with the environment, or "". The scratch folder is below TMPDIR, and its path and the marks come back from
-  ;; the shell as one line each, so a newline in there would name another folder, which the run would then remove.
+  ;; Environment variable of the processes of the run or child with mark. The mark is a part of the name, so a process of a
+  ;; run that a unit starts keeps the variables of the outer run beside those of its own.
+  (def- mark-name ((mark str)) -> str (cat "ALIEN_ACR_POOL_MARK_" mark))
+
+  ;; That variable as it stands in the environment. Only a process with exactly this entry has the mark, not one whose
+  ;; environment holds the same text within a longer entry.
+  (def mark-entry ((mark str)) -> str (cat (mark-name mark) "=1"))
+
+  ;; What is wrong with the environment, or "". The scratch folder is below TMPDIR, and its path comes back from the shell as
+  ;; one line, so a newline in there would name another folder, which the run would then remove.
   (def env-problem () -> str !exec
-    (cond
-      ((control-char-p (sh/getenv-or "TMPDIR" "") 0) "TMPDIR holds a control character")
-      ((control-char-p (sh/getenv-or (mark-name) "") 0) (cat (mark-name) " holds a control character"))
-      (t "")))
+    (if (control-char-p (sh/getenv-or "TMPDIR" "") 0) "TMPDIR holds a control character" ""))
 
   ;; True when a byte of s from i on is a control character, such as a newline.
   (def- control-char-p ((s str) (i i64)) -> bool
     (if (fx>= i (len s)) nil (or (fx< (at s i) 32) (fx= (at s i) 127) (control-char-p s (fx+ i 1)))))
 
-  ;; Shell functions. `look` reads the parent and the start time of process $1 and fails when it has ended. `reap` ends all
-  ;; processes whose marks begin with $1, with signal $2 and after a second with SIGKILL, until two looks in a row find none.
-  ;; It fails when some are left. `wipe` removes $1 when it is a folder $5.XXXXXX that holds the mark of this run, and no link.
+  ;; Shell functions. `look` reads the parent and the start time of process $1 and fails when it has ended. `spare` adds that
+  ;; process and all above it to those that `reap` leaves alone, each as "<pid>:<start time>". `reap` ends all other processes
+  ;; with the mark $1, with signal $2 and after a second with SIGKILL, until two looks in a row find none. Each gets its signal
+  ;; as soon as it is found, because a shell takes seconds to collect thousands of them in one string. It spares its own shell
+  ;; and all above that, and fails when some are left. `wipe` removes $1 when it is a folder $prefix.XXXXXX that holds the mark
+  ;; of this run, and no link.
   (def- shell-functions () -> str
-    (cat "unset IFS\n"
+    (cat "unset IFS; spared=' '\n"
          "look() { read -r s <\"/proc/$1/stat\" || return 1; set -- ${s##*) }; up=$2 born=${20}; [ \"$1\" != Z ]; } 2>/dev/null\n"
-         "reap() { [ -n \"$1\" ] || return 1; n=0 none=0 sig=$2; while [ $none -lt 2 ] && [ $n -lt 100 ]; do\n"
-         "    p=$(grep -lszF \"" (mark-name) "=$1\" /proc/[0-9]*/environ | sed 's/[^0-9]//g'); n=$((n+1)) none=$((none+1))\n"
-         "    if [ -z \"$p\" ]; then sleep 0.1; else none=0; kill -s \"$sig\" $p; [ $n -lt 5 ] || sig=KILL; sleep 0.2; fi\n"
+         "spare() { p=$1; while look \"$p\"; do spared=\"$spared$p:$born \" p=$up; done; }\n"
+         "reap() { [ -n \"$1\" ] || return 1; spare $$; n=0 none=0 sig=$2; while [ $none -lt 2 ] && [ $n -lt 100 ]; do\n"
+         "    found=; for p in $(grep -lszxF -- \"" (mark-entry "$1") "\" /proc/[0-9]*/environ | sed 's/[^0-9]//g'); do\n"
+         "      look \"$p\" || continue; case $spared in *\" $p:$born \"*) ;; *) found=1; kill -s \"$sig\" \"$p\" ;; esac; done; n=$((n+1)) none=$((none+1))\n"
+         "    if [ -z \"$found\" ]; then sleep 0.1; else none=0; [ $n -lt 5 ] || sig=KILL; sleep 0.2; fi\n"
          "  done; [ $none -ge 2 ]; } 2>/dev/null\n"
          "wipe() { case ${1##*/} in \"$prefix\".??????) [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(cat \"$1/run\")\" = \"$mark\" ] && rm -rf -- \"$1\" ;; esac; } 2>/dev/null\n"))
 
   ;; Shell program of the watcher: the run and its start time, the alien-run that started it or "", its mark, the first part
-  ;; of the name of the scratch folder or "", and "keep" to leave that behind. It makes the folder itself, so no signal can
-  ;; come in between, and leaves the mark in its file "run". The run is killed when alien-run is gone, because it would go on
-  ;; and start more. Without /proc it only makes the folder.
+  ;; of the name of the scratch folder or "", "keep" to leave that behind, and the processes above the run, which it spares.
+  ;; It makes the folder itself, so no signal can come in between, and leaves the mark in its file "run". The run is killed
+  ;; when alien-run is gone, because it would go on and start more. Without /proc it only makes the folder.
   (def- watcher-script () -> str
     (cat (shell-functions)
-         "trap '' HUP INT TERM PIPE; run=$1 since=$2 caller=$3 mark=$4 prefix=$5 dir=\n"
+         "trap '' HUP INT TERM PIPE; run=$1 since=$2 caller=$3 mark=$4 prefix=$5 spared=$7 dir=\n"
          "[ -z \"$prefix\" ] || { dir=$(mktemp -d -- \"${TMPDIR:-/tmp}/$prefix.XXXXXX\") && printf '%s\\n' \"$mark\" >\"$dir/run\"; } || { echo; exit 1; }\n"
          "printf '%s\\n' \"$dir\"; [ -n \"$since\" ] || exit; exec >/dev/null\n"
          "while look \"$run\" && [ \"$born\" = \"$since\" ]; do\n"
@@ -97,14 +106,15 @@
          "reap \"$mark\" TERM; [ -z \"$dir\" ] || [ \"$6\" = keep ] || wipe \"$dir\"\n"))
 
   ;; Start the watcher of this process, and return its mark and a scratch folder whose name begins with prefix ("" for none).
-  ;; `setsid` keeps the signals of the terminal away from the watcher, which carries no mark itself.
+  ;; `setsid` keeps the signals of the terminal away from the watcher. The processes above this one are noted at the start,
+  ;; because nothing leads to them once this one is gone.
   (def start-watcher ((prefix str) (keep bool)) -> (tuple str str) (!fs-ro !exec !try)
     (let* ((r (sh/exec-cmd (list "/bin/sh" "-c"
                              (cat (shell-functions)
-                                  "run=$PPID born= up=; look \"$run\"; since=$born caller=$up mark=$" (mark-name) "${run}x$born/\n"
+                                  "run=$PPID born= up=; look \"$run\"; since=$born caller=$up mark=${run}x$born; spare \"$caller\"\n"
                                   "read -r name <\"/proc/$caller/comm\" && [ \"$name\" = alien-run ] || caller=\n"
-                                  "unset " (mark-name) "; own=setsid; command -v setsid >/dev/null || own=\n"
-                                  "{ $own /bin/sh -c \"$1\" watcher \"$run\" \"$since\" \"$caller\" \"$mark\" \"$2\" \"$3\" </dev/null 2>/dev/null & } |\n"
+                                  "own=setsid; command -v setsid >/dev/null || own=\n"
+                                  "{ $own /bin/sh -c \"$1\" watcher \"$run\" \"$since\" \"$caller\" \"$mark\" \"$2\" \"$3\" \"$spared\" </dev/null 2>/dev/null & } |\n"
                                   "  { IFS= read -r dir; printf '%s\\n%s\\n' \"$mark\" \"$dir\"; }\n")
                              "sh" (watcher-script) prefix (if keep "keep" "")) ""))
            (lines (s/split-lines (at r 1)))
@@ -124,7 +134,7 @@
   (def remove-scratch ((dir str) (prefix str) (mark str)) -> bool (!fs !fs-ro !exec !try)
     (if (scratch-p dir prefix mark) (sh/rm-rf dir) nil))
 
-  ;; Kill every process whose marks begin with mark. False when some are left.
+  ;; Kill every process with that mark, but not this one or one above it. False when some are left.
   (def- reap ((mark str)) -> bool !exec
     (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" (cat (shell-functions) "reap \"$1\" KILL") "sh" mark) "") 0) 0))
 
@@ -180,14 +190,14 @@
   ;; <files>.counts, which an earlier run in the same folder may have left too.
   (type Child (tuple str str (list str)))
 
-  ;; Run child c with the mark, for at most limit seconds, and report to boss: #(child pid exit-status milliseconds note).
-  ;; Before that, kill whatever the child has left running, also after a normal end, so that it cannot disturb other units or
-  ;; write to the counts of this one before the boss reads them. TMPDIR is <files>/tmp, so the temporary files there go with
-  ;; the scratch folder.
-  (def- run-child ((boss any) (c Child) (mark str) (limit i64)) -> bool (!io !fs-ro !exec !actors !try)
+  ;; Run child c with its mark and that of the run, for at most limit seconds, and report to boss: #(child pid exit-status
+  ;; milliseconds note). Before that, kill whatever the child has left running, also after a normal end, so that it cannot
+  ;; disturb other units or write to the counts of this one before the boss reads them. TMPDIR is <files>/tmp, so the
+  ;; temporary files there go with the scratch folder.
+  (def- run-child ((boss any) (c Child) (run str) (mark str) (limit i64)) -> bool (!io !fs-ro !exec !actors !try)
     (let* ((t0 (sys-time-ns))
            (r (xa-try (lambda ()
-                (sh/exec-timeout limit (list (cons (mark-name) mark) (cons "TMPDIR" (cat (at c 1) "/tmp")))
+                (sh/exec-timeout limit (list (cons (mark-name run) "1") (cons (mark-name mark) "1") (cons "TMPDIR" (cat (at c 1) "/tmp")))
                   (append (list "/bin/sh" "-c" "mkdir -p -- \"$TMPDIR\" && rm -f -- \"$0.counts\" && exec \"$@\" >\"$0.out\" 2>\"$0.err\""
                                 (at c 1))
                           (at c 2))
@@ -212,7 +222,7 @@
                        (done (fn (a Child i64 i64 str) a (!io !fs !fs-ro !try))) (acc a)) -> a (!io !fs !fs-ro !exec !actors !try)
     (cond
       ((and (pairp todo) (fx< (map-len running) jobs))
-       (let ((p (spawn run-child (list (self) (car todo) (cat mark (str i) "/") limit))))
+       (let ((p (spawn run-child (list (self) (car todo) mark (child-mark mark i) limit))))
          (monitor p)
          (pool-loop jobs (cdr todo) (put running p (car todo)) (fx+ i 1) mark limit done acc)))
       ((fx= (map-len running) 0) acc)

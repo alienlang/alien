@@ -864,27 +864,50 @@
     (if (equal bad "") (record-pass tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas")
       (record-fail tly "unit children: crashes, time limits, forged counts, unit names and CPU quotas" bad))))
 
-;; How many of the processes pids, names in the folder /proc, carry the marks mark.
-(def- marked-processes ((pids StrList) (mark str)) -> i64 (!fs-ro !try)
+;; How many of the processes pids, names in the folder /proc, have exactly that entry in their environment.
+(def- processes-with ((pids StrList) (entry str)) -> i64 (!fs-ro !try)
   (if (null pids) 0
-    (let ((env (sh/read-file-or (cat "/proc/" (car pids) "/environ") "")))
-      (fx+ (if (fx< (string-find env (cat "ALIEN_TEST_RUN=" mark) 0) 0) 0 1) (marked-processes (cdr pids) mark)))))
+    (let ((env (s/split-str (sh/read-file-or (cat "/proc/" (car pids) "/environ") "") (bytes-byte 0))))
+      (fx+ (if (null (member entry env)) 0 1) (processes-with (cdr pids) entry)))))
+
+;; Start five processes whose environment holds the text of entry, but not as an entry: within another value, on a line of its
+;; own in there, at the end of a longer name, and with a longer value or a longer mark. Return their process ids.
+(def- start-bystanders ((entry str)) -> StrList (!fs-ro !exec)
+  (s/split-ws
+    (at (sh/exec-timeout 60 nil
+          (list "/bin/sh" "-c"
+            (cat "for v in \"NOTE=seen $1\" \"NOTE=a\n$1\" \"NOT_$1\" \"${1}0\" \"${1%=*}0=1\"; do\n"
+                 "  env \"$v\" sleep 90 </dev/null >/dev/null 2>&1 & echo $!\n"
+                 "  until grep -qsF -- \"${1%=*}\" \"/proc/$!/environ\"; do sleep 0.01; done; done")
+            "sh" entry) "") 1)))
+
+;; End the processes pids of start-bystanders, and return how many of them still ran.
+(def- end-bystanders ((pids StrList) (entry str)) -> i64 (!fs-ro !exec)
+  (len (s/split-ws
+         (at (sh/exec-timeout 60 nil
+               (append (list "/bin/sh" "-c"
+                         "e=${1%=*}; shift; for p; do ! grep -qsF -- \"$e\" \"/proc/$p/environ\" || echo \"$p\"; kill -s KILL \"$p\"; done 2>/dev/null"
+                         "sh" entry) pids) "") 1))))
 
 ;; Run a child that comes to a normal end but leaves a process behind, one that ignores SIGTERM and soon writes other counts.
-;; That process must be gone before the pool reports the child, and the counts must stay those of the child.
+;; That process must be gone before the pool reports the child, and the counts must stay those of the child. Processes that
+;; only have the text of the mark somewhere in their environment must go on.
 (def- test-unit-leftover ((tly Tally) (work-dir str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
   (let* ((files (sh/path-join work-dir "left"))
          (counts-file (cat files ".counts"))
-         (mark (cat (sh/getenv-or "ALIEN_TEST_RUN" "") "left/"))
+         (mark (cat "0x" (str (sys-time-ns)))) ; no run has this one, because no process has the id 0
+         (entry (up/mark-entry (up/child-mark mark 0)))
+         (others (start-bystanders entry))
          (child (vec "a/b" files
                   (list "/bin/sh" "-c"
                     "printf 'a/b\\n3 0 1 2\\n' >\"$1\"; (trap '' TERM; sleep 0.5; printf 'a/b\\n9 0 0 0\\n' >\"$1\"; sleep 60) & exit 0" "sh" counts-file)))
          (got (up/run-pool 1 (list child) mark 60
-                (lambda (acc c rc ms note) (list rc (marked-processes (sys-readdir "/proc") mark) (up/read-counts "a/b" (sh/read-file-or counts-file "")))) nil))
+                (lambda (acc c rc ms note) (list rc (processes-with (sys-readdir "/proc") entry) (up/read-counts "a/b" (sh/read-file-or counts-file "")))) nil))
          (_ (sh/exec-cmd (list "sleep" "1") ""))
          (bad (unequal (list (cons got (list 0 0 (list 3 0 1 2)))
-                             (cons (up/read-counts "a/b" (sh/read-file-or counts-file "")) (list 3 0 1 2)))))
-         (label "unit children: a process that a unit leaves behind ends before its counts are read"))
+                             (cons (up/read-counts "a/b" (sh/read-file-or counts-file "")) (list 3 0 1 2))
+                             (cons (list (end-bystanders others entry) (len others)) (list 5 5)))))
+         (label "unit children: only the process that a unit leaves behind ends, before its counts are read"))
     (if (equal bad "") (record-pass tly label) (record-fail tly label bad))))
 
 ;; Exit status of this program, started with env and args for one short unit.
@@ -905,24 +928,47 @@
          (label "unit children: a newline in TMPDIR and a too large --jobs are refused"))
     (if (equal bad "") (record-pass tly label) (record-fail tly label bad))))
 
+;; Start this program in a process that has the marks of that run and of its first unit in its own environment. The run kills
+;; all processes with the mark of the unit at the end of that, but it must spare itself, and so come to a normal end.
+(def- test-unit-spared ((tly Tally)) -> Tally (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil
+              (list "/bin/sh" "-c"
+                (cat "read -r s <\"/proc/$$/stat\"; m=$$x$(echo \"${s##*) }\" | cut -d' ' -f20)\n"
+                     "exec env \"" (up/mark-entry "$m") "\" \"" (up/mark-entry (up/child-mark "${m}" 0)) "\" \"$@\"\n")
+                "sh" (car (sys-argv)) "--unit" "step/cli")
+              ""))
+         (label "unit children: a run with the marks of its unit in its own environment spares itself"))
+    (if (fx= (at r 0) 0) (record-pass tly label)
+      (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))
+
 ;; Start this program with two units and its temporary files in a folder of its own, send it SIGTERM while the programs of both
 ;; run, and check that after some 10 s none of its processes is left, and no scratch folder. Alone, the first program would
-;; run for 25 s.
+;; run for 25 s. Process a, two levels above the run, has the mark of the run by then, and b names it in another variable.
+;; Both must go on. Process c has the mark too, is not above the run and ignores SIGTERM. It must be gone as well.
 (def- test-unit-stop ((tly Tally) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (let* ((r (sh/exec-timeout 240 nil
               (list "/bin/sh" "-c"
-                (cat "t=$1; shift; mkdir -p \"$t\" || exit 1; TMPDIR=$t \"$@\" >\"$t.log\" 2>&1 & p=$!\n"
+                (cat "t=$1; shift; mkdir -p \"$t\" || exit 1\n"
+                     "( (TMPDIR=$t \"$@\" >\"$t.log\" 2>&1 & echo $! >\"$t.pid\"; wait $!; echo $? >\"$t.rc\") &\n"
+                     "  until [ -s \"$t.entry\" ]; do sleep 0.1; done; read -r e <\"$t.entry\"; exec env \"$e\" sleep 90) >/dev/null 2>&1 & a=$!\n"
                      "runs() { ls -l /proc/[0-9]*/exe 2>/dev/null | grep -q \"$t/acr-tests.*/$1\"; }\n"
                      "left() { grep -lszF \"TMPDIR=$t\" /proc/[0-9]*/environ | wc -l; }\n"
+                     "has() { grep -qszxF -- \"$2\" \"/proc/$1/environ\"; }\n"
                      "n=0; until runs t_quic_fc_waiting_read && runs t31_acr_slab_sim; do\n"
-                     "  n=$((n+1)); [ $n -lt 1200 ] || { echo 'the units did not start'; kill $p; exit 1; }; sleep 0.1; done\n"
-                     "kill -s TERM $p; wait $p; rc=$?; n=0; while [ \"$(left)\" -gt 0 ] || ls -d \"$t\"/acr-tests.* >/dev/null; do\n"
+                     "  n=$((n+1)); [ $n -lt 1200 ] || { echo 'the units did not start'; exit 1; }; sleep 0.1; done\n"
+                     "m=$(cat \"$t\"/acr-tests.*/run); e=\"" (up/mark-entry "$m") "\"; env \"NOTE=seen $e\" sleep 90 >/dev/null 2>&1 & b=$!\n"
+                     "(trap '' TERM; exec env \"$e\" \"TMPDIR=$t\" sleep 90) >/dev/null 2>&1 & c=$!\n"
+                     "echo \"$e\" >\"$t.entry\"; until has $a \"$e\" && has $b \"NOTE=seen $e\" && has $c \"$e\"; do sleep 0.1; done\n"
+                     "read -r p <\"$t.pid\"; kill -s TERM $p; n=0\n"
+                     "while [ ! -s \"$t.rc\" ] || [ \"$(left)\" -gt 0 ] || ls -d \"$t\"/acr-tests.* >/dev/null; do\n"
                      "  n=$((n+1)); [ $n -lt 100 ] || { echo \"left after SIGTERM: $(left) processes, files: $(ls \"$t\")\"; exit 1; }; sleep 0.1; done 2>/dev/null\n"
-                     "[ $rc -eq 143 ] || { echo \"exit status $rc\"; exit 1; }\n")
+                     "has $a \"$e\" || { echo 'a process above the run was ended'; exit 1; }\n"
+                     "has $b \"NOTE=seen $e\" || { echo 'a process that only names the mark was ended'; exit 1; }\n"
+                     "kill -s KILL $a $b; read -r rc <\"$t.rc\"; [ $rc -eq 143 ] || { echo \"exit status $rc\"; exit 1; }\n")
                 "sh" (sh/path-join work-dir "stop") (car (sys-argv)) "--jobs" "2" "--unit" "strict/t_quic_fc_waiting_read"
                 "--unit" "lib/t31_acr_slab_sim")
               ""))
-         (label "unit children: SIGTERM leaves no process and no scratch folder"))
+         (label "unit children: SIGTERM leaves no process and no scratch folder, and ends nothing else"))
     (if (fx= (at r 0) 0) (record-pass tly label)
       (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))
 
@@ -977,7 +1023,7 @@
       ((equal step "pool-coord") (run-module-copy-case tly "t106_acr_pool_coord" runner cli comp))
       ((equal step "bench-cleanup") (test-bench-cleanup tly runner comp cli))
       ((equal step "unit-pool")
-       (test-unit-stop (test-unit-refusals (test-unit-leftover (test-unit-pool tly) work-dir) work-dir) work-dir))
+       (test-unit-stop (test-unit-spared (test-unit-refusals (test-unit-leftover (test-unit-pool tly) work-dir) work-dir)) work-dir))
       (t (record-fail tly (cat "unknown step: " step) "")))))
 
 ;; Run one unit in this process.
