@@ -634,7 +634,7 @@
                       "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
-                        "e960c6f799feb3d2e4bf476f8ed2b53bd03e17671a52e03f06bb298eed4ff785")))
+                        "6cdf3147c74b039e8e7f41e78ef2b2a3831a5d9892e66e59df1d693321feaa82")))
          (acr-link (first-problem
                      (list acr-matrix
                            (pin-problem acr

@@ -504,12 +504,15 @@
   ;; Tier 2 WAL extent growth after a write ending at end: once fewer than 4 KiB remain below alloc-end, reserve blocks
   ;; through the next WAL-PREALLOC-CHUNK boundary with fd-fallocate-keep-size, so later commits write into allocated
   ;; blocks while EOF stays at the logical WAL end (recovery, O_APPEND writes and torn-tail checks are unchanged).
-  ;; Returns the new alloc-end; a failed fallocate (ENOSYS, EOPNOTSUPP) returns -1, disabling it for the handle.
+  ;; Returns the new alloc-end. Keep the current extent on EAGAIN so the next write can retry.
   (def- wal-maybe-prealloc ((wfd i64) (end i64) (alloc-end i64) (chunk i64)) -> i64 (!fs)
     (if (or (fx< alloc-end 0) (fx<= (fx+ end 4096) alloc-end))
       alloc-end
-      (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))
-        (if (fx< (fd-fallocate-keep-size wfd end (fx- new-end end)) 0) -1 new-end))))
+      (let* ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk))
+             (rc (fd-fallocate-keep-size wfd end (fx- new-end end))))
+        (cond ((fx= rc -11) alloc-end)
+              ((fx< rc 0) -1)
+              (t new-end)))))
 
   ;; Make a WAL write ending at end durable per tier: Tier 1 returns aend untouched; Tier 2 grows the preallocation
   ;; (wal-maybe-prealloc) and then issues the commit's one real fdatasync. Returns the new alloc-end, or -2 when the

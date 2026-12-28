@@ -1,0 +1,154 @@
+;;; Exercise keep-size allocation and Windows byte-range locks through live handles.
+
+(import str :as s)
+(import acr_net :as net)
+
+;; Report the first failed assertion with its actual result.
+(def- expect (name actual want) !try
+  (if (equal actual want) t (error (cat name ": got " (str actual) ", expected " (str want)))))
+
+;; Read the logical size from a separate handle while the writer stays open.
+(def- size-of (path) !fs-ro (car (sys-stat path)))
+
+;; Check EOF and the write position across reservations above and below EOF.
+(def- check-file (path reserve-rc) (!io !fs !try)
+  (let ((fd (fd-open path 22 420)))
+    (expect "open writer" (fx>= fd 3) t)
+    (expect "reserve on empty file" (fd-fallocate-keep-size fd 65536 262144) reserve-rc)
+    (expect "empty EOF" (size-of path) 0)
+    (expect "write prefix" (sys-fd-write-bytes fd "prefix" 0 6) 6)
+    (expect "reserve beyond existing data" (fd-fallocate-keep-size fd 6 524288) reserve-rc)
+    (expect "nonempty EOF" (size-of path) 6)
+    (expect "reserve below EOF" (fd-fallocate-keep-size fd 1 2) 0)
+    (expect "preserve prefix" (read-file path) "prefix")
+    (expect "write into reserved range" (sys-fd-write-bytes fd "-tail" 0 5) 5)
+    (expect "new EOF" (size-of path) 11)
+    (expect "file contents" (read-file path) "prefix-tail")
+    (expect "negative offset" (fd-fallocate-keep-size fd -1 1) -22)
+    (expect "negative length" (fd-fallocate-keep-size fd 0 -1) -22)
+    (expect "zero length" (fd-fallocate-keep-size fd 0 0) -22)
+    (expect "non-integer argument raises" (at (xa-try (lambda () (fd-fallocate-keep-size fd "bad" 1))) 0) 'err)
+    (expect "close writer" (fd-close fd) 0)
+    (expect "closed descriptor" (fd-fallocate-keep-size fd 0 1) -9)))
+
+;; Check writable append and read-only descriptors through the same public builtin.
+(def- check-access (path reserve-rc) (!io !fs !try)
+  (let ((fd (fd-open path 0 0)))
+    (expect "open reader" (fx>= fd 3) t)
+    (expect "read-only descriptor" (fd-fallocate-keep-size fd 0 1) -9)
+    (expect "close reader" (fd-close fd) 0))
+  (let ((fd (fd-open path 33 0)))
+    (expect "open appender" (fx>= fd 3) t)
+    (expect "reserve on append descriptor" (fd-fallocate-keep-size fd 1048576 262144) reserve-rc)
+    (expect "EOF on append descriptor" (size-of path) 11)
+    (expect "append" (sys-fd-write-bytes fd "!" 0 1) 1)
+    (expect "close appender" (fd-close fd) 0)
+    (expect "appended data" (read-file path) "prefix-tail!")))
+
+
+;; Descriptor validation precedes range validation on both targets.
+(def- check-invalid () (!io !fs !try)
+  (expect "invalid descriptor" (fd-fallocate-keep-size 2147483647 0 1) -9)
+  (expect "invalid descriptor takes precedence" (fd-fallocate-keep-size -1 -1 0) -9))
+
+;; Ask the stock helper process to inspect or lock its own native handle.
+(def- ask-host (host (cmd str)) (!exec !try)
+  (expect "send native file command" (proc-write host (cat cmd "\n")) t)
+  (let ((rc (s/parse-int-strict (proc-read-line host))))
+    (expect "native file command returned an integer" (fixnump rc) t)
+    rc))
+
+;; Keep the foreign process alive until the ACR lock tests are over.
+(def- (with-foreign-byte a !e) (host (cmd str) (run (fn () a !e))) -> a (!exec !try !e)
+  (expect "foreign byte lock" (ask-host host cmd) 1)
+  (unwind-protect (run) (expect "foreign byte unlock" (ask-host host "unlock") 1)))
+
+;; Exercise the reserved flock byte, an overlapping lock, and progress while contention persists.
+(def- check-foreign-locks ((path str) host (fd i64) (reserve-rc i64)) (!io !fs !exec !try)
+  (let ((end (+ (ask-host host "allocation") 262144)))
+    (with-foreign-byte host "flock"
+      (lambda () (expect "foreign fd-flock byte" (fd-fallocate-keep-size fd 0 end) reserve-rc)))
+    (if (= reserve-rc 0) (expect "flock-byte reservation readback" (>= (ask-host host "allocation") end) t))
+    (with-foreign-byte host "tail"
+      (lambda ()
+        (let* ((start (sys-time-ns)) (rc (fd-fallocate-keep-size fd 0 (+ end 262144))))
+          (expect "contended reservation" (if (member rc '(-11 -16)) t nil) t)
+          (expect "prompt contention return" (< (- (sys-time-ns) start) 1000000000) t)
+          (expect "covered reservation ignores lock" (fd-fallocate-keep-size fd 0 1) 0)
+          (expect "reader below EOF with a foreign tail lock" (read-file path) "prefix-tail!"))))))
+
+;; Wait for the Wine allocation adapter to reach FileAllocationInfo under the production lock.
+(def- wait-for-reservation ((deadline i64)) (!io !fs !actors !try)
+  (cond ((sys-stat "reservation.entered") t)
+        ((>= (sys-time-ns) deadline) (error "allocation adapter did not enter the reservation"))
+        (t (recv-timeout 2) (wait-for-reservation deadline))))
+
+;; Retry an append that overlaps a live reservation, with a bounded wait.
+(def- append-tail ((fd i64) (left i64)) (!io !fs !actors !try)
+  (let ((rc (sys-fd-write-bytes fd "+" 0 1)))
+    (if (and (= rc -13) (> left 0))
+      (progn (recv-timeout 2) (append-tail fd (- left 1)))
+      (expect "append after reservation" rc 1))))
+
+;; Use separate ACR descriptors so the actor and appender reach different dirty workers.
+(def- check-concurrent ((path str) host (fd i64) (reserve-rc i64) (instrumented bool))
+  (!io !fs !exec !actors !try)
+  (let* ((writer (fd-open path 33 0)) (end (+ (ask-host host "allocation") 524288)) (parent (self)))
+    (expect "open concurrent appender" (>= writer 3) t)
+    (unwind-protect
+      (progn
+        (if instrumented (write-file "reservation.check" ""))
+        (spawn (lambda () (send parent (fd-fallocate-keep-size fd 0 end))) nil)
+        (let ((appended
+                (if instrumented
+                  (progn
+                    (wait-for-reservation (+ (sys-time-ns) 5000000000))
+                    (expect "foreign tail lock collides during reservation" (ask-host host "tail") 0)
+                    (expect "read inside EOF during reservation" (read-file path) "prefix-tail!")
+                    (let ((rc (sys-fd-write-bytes writer "+" 0 1)))
+                      (expect "append during reservation" (or (= rc -13) (= rc 1)) t)
+                      (write-file "reservation.release" "")
+                      (= rc 1)))
+                  (progn (append-tail writer 100) t))))
+          (let ((done (recv-timeout 5000)))
+            (expect "reservation actor replied" (pairp done) t)
+            (expect "reservation actor result" (cdr done) reserve-rc))
+          (if (= reserve-rc 0) (expect "concurrent reservation allocation readback" (>= (ask-host host "allocation") end) t))
+          (if (not appended) (append-tail writer 100))
+          (expect "append and EOF after reservation" (read-file path) "prefix-tail!+")))
+      (expect "close concurrent appender" (fd-close writer) 0))))
+
+;; A reactor socket has a live descriptor ID and returns ENODEV on both targets.
+(def- check-socket () (!io !fs !actors !try)
+  (let ((socket (net/acr-tcp-listen 0)))
+    (expect "open socket" (pairp socket) t)
+    (unwind-protect
+      (expect "allocation on socket" (fd-fallocate-keep-size (car socket) 0 1) -19)
+      (net/acr-tcp-close (car socket)))))
+
+;; Run the common parity checks, then launch a foreign Windows handle for the lock cases.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((raw (cdr (sys-argv))) (args (if (equal (nth 0 raw) "--") (cdr raw) raw))
+         (mode (nth 0 args)) (reserve-rc (if (equal mode "enosys") -38 0))
+         (captured (equal mode "captured")) (instrumented (equal mode "instrumented"))
+         (path (if captured (cat (nth 1 args) "/reserve.tmp") "reserve.tmp"))
+         (native-host (if captured nil (nth 1 args))))
+    (check-invalid)
+    (let ((rc (fd-fallocate-keep-size 1 0 1)))
+      ;; Wine may classify a pipe inherited from the Unix launcher as a non-pipe device.
+      (if native-host
+        (expect "inherited Wine stdout" (or (= rc -29) (= rc -19)) t)
+        (expect "inherited stdout" rc (if captured 0 -29))))
+    (check-file path reserve-rc)
+    (check-access path reserve-rc)
+    (if native-host
+      (let ((host (proc-spawn (list native-host))) (fd (fd-open path 2 0)))
+        (expect "open reservation descriptor" (>= fd 3) t)
+        (unwind-protect
+          (progn
+            (check-socket)
+            (check-foreign-locks path host fd reserve-rc)
+            (check-concurrent path host fd reserve-rc instrumented))
+          (fd-close fd) (proc-write host nil) (expect "native file host exit" (proc-wait host) 0))))
+    (write-stdout "fallocate-keep-size OK\n")
+    0))

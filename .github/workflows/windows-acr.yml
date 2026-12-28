@@ -66,6 +66,7 @@ jobs:
             tests/acr/win64/win64_udp_batch.aln
             tests/acr/win64/win64_winsock_reactor.aln
             tests/acr/win64/win64_port_sharing.aln
+            tests/acr/win64/fallocate_keep_size.aln
             tests/acr/t01_basic_ping_pong.aln
             tests/acr/t02_cpu_hog_fairness.aln
             tests/acr/t03_forced_budget1_stress.aln

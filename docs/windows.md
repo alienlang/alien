@@ -257,6 +257,18 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
 - **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fallocate` and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
 - **You can't delete a file mapped by the same process.** On Linux you can unlink a file while `fd-mmap-ro` maps it, and the map keeps the contents. On Windows stock, while the same process maps the file, `sys-unlink` returns `nil` and `fd-unlinkat` returns `-13`. The file keeps its name and contents, so call `fd-munmap` first. That holds when two threads in the same process map and unlink at the same time. When another process maps the file and closes its descriptor, this process's counter does not see that map: under Wine an unlink returns success, the path stays reserved until the other process's map ends, and then the file disappears (real Windows behavior may differ and is untested). While the program has any file open for reading, each unlink takes an extra system call or two. We test this under Wine.
+- **ACR supports `fd-fallocate-keep-size` on writable disk files.** It reserves space from the start of the file
+  through the requested end without moving EOF. A small request near the end of a large sparse file can
+  fail with `-ENOSPC`. Existing sparse holes remain unallocated. Windows releases unused space beyond EOF
+  when the last handle closes. A reservation already covered by the allocation takes no byte-range lock. For
+  standard descriptors 0, 1, and 2, ACR reopens the file while holding a gate shared with ACR standard
+  disk writes. If reopening fails, the reservation returns the mapped error. To grow the allocation,
+  ACR locks the tail from EOF through the byte before `2^62`, leaving the `fd-flock` byte available.
+  The lock allows reads and writes wholly below EOF. Writers outside the gate, including writers in
+  other processes, can still get Windows error 33 (`ERROR_LOCK_VIOLATION`) when a write or append
+  overlaps the tail during reservation. Reads that reach the locked tail can encounter the same error.
+  ACR rechecks EOF under the lock and returns `-EAGAIN` if contention or a shrinking EOF exhausts its retries. Windows
+  byte-range locks do not block `SetEndOfFile` or memory-mapped writes from other processes.
 - **Stock can't tell where a link leads.** `sys-lstat` reports a symbolic link or junction as a link in both runtimes, but `sys-readlink` returns `nil` for it in stock. ACR reads the target.
 - **Don't rely on `fs_safe` to confine paths on Windows, in either runtime.** The library builds in both, but it only understands paths that start with `/` and separate their parts with `/`.
   - `realpath-m` canonicalizes a path such as `/data/../a.txt`. A relative path or one with a drive letter fails with `current directory is not reachable`.
