@@ -67,7 +67,7 @@
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
-  (make-Probe "identity" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "(fx+ 8388608 0) 68719476736"
+  (make-Probe "identity" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_msg" "8388608 68719476736" "(fx+ 8388608 0) 68719476736"
     "tls_record_limit_spec" "" "tls_record_limit_typed 16 false = 8388608"
     "exact (tls_record_limit_spec 16 false (And.intro (by decide) (by decide))).trans (by decide)"))
 
@@ -511,9 +511,9 @@
       "root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|compress-d\nroot-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|mlkem-q"
       "probed symbol mismatch")
     (manifest-neg-case repo dir ps "demote-exported-helper"
-      "export-group|lib/acr_quic_wire.aln|probed|ranges-has|wave-a-live-semantic-mutant|ranges-has"
-      "export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
-      "exported probed helper not marked probed: lib/acr_quic_wire.aln|ranges-has")
+      "export-group|lib/acr_tls_mods/acr_quic_wire.aln|probed|ranges-has|wave-a-live-semantic-mutant|ranges-has"
+      "export-group|lib/acr_tls_mods/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
+      "exported probed helper not marked probed: lib/acr_tls_mods/acr_quic_wire.aln|ranges-has")
     (manifest-neg-case repo dir ps "missing-ref-file"
       "tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,use-hint"
       "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,use-hint"

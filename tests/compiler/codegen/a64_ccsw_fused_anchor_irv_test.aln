@@ -462,7 +462,7 @@
                       "lib/os/net_radio_mods/net_wpan.aln"
                       "lib/asn1.aln"
                       ;; Merged MV epilogue ownership, shared select arms, reload naming, and scheduled constant anchors.
-                      "lib/acr_quic_pqc.aln"
+                      "lib/acr_tls_mods/acr_quic_pqc.aln"
                       ;; A tag test split by an in-place exact and -8 before its compare and select.
                       "lib/image.aln"
                       ;; jc-vm-capped: `tst-bm depth` split from its `bcond` by a rematerialized constant.

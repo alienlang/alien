@@ -20,7 +20,7 @@
              " originst-h2-slots originst-h2-connecting originst-h2-waiters PoolSt make-poolst poolst-origins"
              " poolst-leases coord-checkout coord-release-h1 coord-h2-register coord-h2-done coord-cancel-wait"
              " coord-holder-down coord-begin-close origins-drained-p\n"))
-      (mc/make-edit "acr_h2.aln" "    H2Client\n" "    H2Client H2ClientCmd make-h2client\n"))
+      (mc/make-edit "acr_tls_mods/acr_h2.aln" "    H2Client\n" "    H2Client H2ClientCmd make-h2client\n"))
     "acr_pool_coord_program"
     (list (mc/make-run "(1000 400)" "grants, killed callers, failed connects = " (list 50001 8001 1001))))
   (print "PASS t106_acr_pool_coord")

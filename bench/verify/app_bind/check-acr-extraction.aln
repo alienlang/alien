@@ -4,7 +4,8 @@
 ;;;   --update           rewrite the checked-in extractions
 ;;;   --mutants [NAME]   plant every fault of acr_mutants.sexp, or of one suite
 ;;;   options: --jobs N (default 4), --lean PATH
-;;; acr_roots.txt holds one `Module|Output|Source|Roots` line per suite and is the only root list. A source written
+;;; acr_roots.txt holds one `Module|Output|Source|Roots` line per suite and is the only root list. Like live_callers.sexp, it
+;;; names library files without their topic folders, so a trusted copy of this gate can check a move. A source written
 ;;; `path#a b c` means just those declarations of that module, for modules whose imports the extractor cannot parse. The
 ;;; declarations are cut out of the expansion of the whole module, each must occur exactly once, and they may not use
 ;;; anything else that the module declares.
@@ -34,12 +35,15 @@
 ;; Text of the handwritten proofs, or "" when the file is missing.
 (def- proof-text ((su Suite)) -> str (!fs-ro !try) (sh/read-file-or (cat (acr-dir) (proof-module su) ".lean") ""))
 
+;; Source field with its file where this checkout stores it. The table names files without their topic folders.
+(def- stored-source ((src str)) -> str !fs-ro
+  (let ((p (nth 0 (s/split-str src "#")))) (cat (lc/stored p) (sub src (len p) (len src)))))
 ;; Parse the root table, dropping blank lines. Any other malformed line leaves out a suite, which the output list catches.
-(def- parse-suites ((lines (list str)) (acc (list Suite))) -> (list Suite)
+(def- parse-suites ((lines (list str)) (acc (list Suite))) -> (list Suite) !fs-ro
   (if (null lines) (reverse acc)
     (let ((f (s/split-str (s/trim (car lines)) "|")))
       (parse-suites (cdr lines)
-        (if (fx= (len f) 4) (cons (make-Suite (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f)) acc) acc)))))
+        (if (fx= (len f) 4) (cons (make-Suite (nth 0 f) (nth 1 f) (stored-source (nth 2 f)) (nth 3 f)) acc) acc)))))
 ;; Checked-in paths of the parsed suites.
 (def- suite-outputs ((sus (list Suite)) (acc (list str))) -> (list str)
   (if (null sus) (reverse acc) (suite-outputs (cdr sus) (cons (Suite-out (car sus)) acc))))

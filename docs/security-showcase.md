@@ -21,9 +21,9 @@ Most real-world cryptographic compromises come from caller misuse (reused nonces
   `MADV_WIPEONFORK`) with opaque generation-checked fixnum handles, CAS spinlock, DSE-immune
   `store-rel + fence` wipe, and zero `!ffi`. Integrated into `lib/crypto_safe.aln` (`Aead256SlotKey`,
   `GcmSiv256SlotKey`, `SecretSlot`-backed affine `AeadStream`/`AeadOpenStream` wiped on close/final), live
-  TLS 1.3 ([`lib/acr_tls_pqc.aln`](../lib/acr_tls_pqc.aln), [`lib/acr_tls.aln`](../lib/acr_tls.aln)),
-  gRPC-TLS ([`lib/acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln)), and QUIC
-  ([`lib/acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln)), verified with a live `/proc/self/mem`
+  TLS 1.3 ([`lib/acr_tls_mods/acr_tls_pqc.aln`](../lib/acr_tls_mods/acr_tls_pqc.aln), [`lib/acr_tls_mods/acr_tls.aln`](../lib/acr_tls_mods/acr_tls.aln)),
+  gRPC-TLS ([`lib/acr_tls_mods/acr_grpc_tls.aln`](../lib/acr_tls_mods/acr_grpc_tls.aln)), and QUIC
+  ([`lib/acr_tls_mods/acr_quic_crypto.aln`](../lib/acr_tls_mods/acr_quic_crypto.aln)), verified with a live `/proc/self/mem`
   zero-residue test
   ([`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln)).
 - **Domain-separated nominal keys:** opaque nominal key types prevent passing a signing key where an AEAD key is expected or reusing raw key material across distinct protocols without HKDF domain separation.

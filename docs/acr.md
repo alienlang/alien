@@ -23,7 +23,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
     - [`lib/acr_web_mods/acr_http.aln`](../lib/acr_web_mods/acr_http.aln) (+ `acr_http_client`, `acr_http_parse`, `acr_http_pool`, `acr_http_tls_buf`): HTTP/1.1 client/server, HTTP/HTTPS routing, keep-alive, chunked output, SSE, RFC 9112 Section 9.6 linger-on-close, and `:tls-owner` enforcement.
       - Includes DNS-rebind-safe pinned dialing (`http-pool-request-pinned` dials an IPv4 `dial-ip` while sending real authority as `Host`/`:authority`/SNI, requires TLS pin or CA trust, and keys connections by `partition-key`, authority, and TLS scope).
     - [`lib/acr_web_mods/acr_ws.aln`](../lib/acr_web_mods/acr_ws.aln) (+ `acr_ws_wire`): RFC 6455 WS/WSS client/server, bounded Pong queues, 65,536-frame cap, single handshake deadline.
-    - [`lib/acr_tls.aln`](../lib/acr_tls.aln) (+ `acr_tls_asn1`, `acr_tls_crypto`, `acr_tls_msg`, `acr_tls_poly1305`, `acr_tls_psk`, `acr_tls_pqc`, `acr_tls_sansio`, `acr_tls_sansio_core`, `acr_tls_vault`): zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, AES-128-GCM, `TLS_AES_256_GCM_SHA384`, X25519 + hybrid `X25519MLKEM768`, ML-DSA-44/65/87 certs, PSK, KeyUpdate, HRR, X.509 v3 + SPKI pinning, OpenSSL 3.x interop).
+    - [`lib/acr_tls_mods/acr_tls.aln`](../lib/acr_tls_mods/acr_tls.aln) (+ `acr_tls_asn1`, `acr_tls_crypto`, `acr_tls_msg`, `acr_tls_poly1305`, `acr_tls_psk`, `acr_tls_pqc`, `acr_tls_sansio`, `acr_tls_sansio_core`, `acr_tls_vault`): zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, AES-128-GCM, `TLS_AES_256_GCM_SHA384`, X25519 + hybrid `X25519MLKEM768`, ML-DSA-44/65/87 certs, PSK, KeyUpdate, HRR, X.509 v3 + SPKI pinning, OpenSSL 3.x interop).
   - **HTTP/2, HTTP/3, QUIC & gRPC (21):**
     - `acr_h2`, `acr_h2_conn`, `acr_h2_hpack`, `acr_huff`, `http.huff_rfc`: RFC 9113 HTTP/2 + HPACK Huffman.
     - `acr_h3` & `acr_h3_qpack`: multiplexed `H3Client`, streaming response cap (`acr-h3-request-cap` cancels over-cap streams with `STOP_SENDING` `H3_REQUEST_CANCELLED` / `RESET_STREAM` via `quic-stream-abort`), and RFC 9204 QPACK static/dynamic codec (`qpack-table-new-encoder`, `qpack-encode-section-stream`, `qpack-table-blocked-count`).
@@ -138,7 +138,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
     count, stack/TC region, capture, argument message) and only then raises out of memory, so no child
     exists. It installs both link halves under the two mailbox locks before publishing the child.
     Neither side can exit in a spawn-to-link window, so a crashing parent always reaches every child it
-    started. `lib/acr_supervisor.aln` starts every child with it (the old spawn, `link`, `'start` handshake
+    started. `lib/acr_tls_mods/acr_supervisor.aln` starts every child with it (the old spawn, `link`, `'start` handshake
     is gone).
   - **Dead-watcher cleanup:** a local monitor registration names its watcher by the watcher's descriptor,
     pinned for as long as the registration exists, so it can never alias a later actor that reuses the
@@ -221,7 +221,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - A forced exit costs the same however many other actors are parked on I/O: the killer reads the target's wait hint (`TC + 122976`) and walks only the waiters parked on the same fd, in that fd's home shard, or nothing when the target is not in a reactor wait. Shutdown-signal waits (`acr-signal-wait`) share one chain of their own. The exception is an fd of 1,048,576 or above, which is not indexed: killing its waiter scans every shard. An actor blocked in `force`, `pmap`, or `pfold` wakes at once, unlinks its waiter node from the future's cell, and exits; the future itself keeps running. This exit does not unwind: an enclosing `xa-try` cannot catch it and pending `defer` cleanups do not run. A `'kill` noticed at a `recv` or a preemption check instead raises `actor exited by signal`, so an `xa-try` around that point can still run code before the next check ends the actor ([`t77_acr_kill_blocking_waits`](../tests/acr/lifecycle/t77_acr_kill_blocking_waits.aln)).
   - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
-- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/acr/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
+- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/acr/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_tls_mods/acr_supervisor.aln`](../lib/acr_tls_mods/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
 - **Linear packed-vector moves (`t44_acr_linear_send`):**
   - Sending a unique `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local PID lowers to `rt_acr_send_move`: on x86-64, `rt_acr_mv_detach` remaps whole 4 KiB data pages via `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)` (old-gen moves freely; reused nursery/ring regions draw on a 4,096-move `acr_mv_pin_budget`), shrinking the sender's vector to empty.
   - When the budget is spent, across VMAs, on non-4 KiB page sizes, or on AArch64 (qemu-user compatibility), it copies once and drops source pages with `MADV_DONTNEED`.
@@ -274,7 +274,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 **HTTP/1.1 client/server details (`lib/acr_web_mods/acr_http.aln`):**
 
 - `acr-http-request` skips informational `1xx` responses (such as `103 Early Hints`), lowercases header names, returns single or wire-ordered list `set-cookie` values without comma-splitting, drops caller/handler `Content-Length`/`Transfer-Encoding` (except `Content-Length` on `HEAD`/`304`), and closes on handler `1xx` responses.
-- On keep-alive connections, standalone `GET`/`HEAD` heads `<= 256` B reuse their last parse directly when byte-identical, or derive via `repeat-http-request` ([`lib/acr_http_parse.aln`](../lib/acr_http_parse.aln)) when only one non-framing single-occurrence header value changes (`t_w12b_http_varied_rss`). All other heads take the strict parser.
+- On keep-alive connections, standalone `GET`/`HEAD` heads `<= 256` B reuse their last parse directly when byte-identical, or derive via `repeat-http-request` ([`lib/acr_tls_mods/acr_http_parse.aln`](../lib/acr_tls_mods/acr_http_parse.aln)) when only one non-framing single-occurrence header value changes (`t_w12b_http_varied_rss`). All other heads take the strict parser.
 
 ## 3. Compiler Preemption Pass and Post-RA CFG Verifier
 
@@ -296,7 +296,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default).
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
-- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_qos.aln`](../lib/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
+- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_tls_mods/acr_qos.aln`](../lib/acr_tls_mods/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
 - **`--target <x86-64-linux|aarch64-linux|x86-64-pc-windows-msvc|...>`:** Select x86-64 Linux (default), AArch64 Linux, Windows x64 COFF (`win64` / `x86-64-pc-windows-msvc`), or Apple / Android ACR object targets.
 
@@ -451,7 +451,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **`ALIEN_ACR_RT_QOS`:**
   - **Range:** `0..1`
   - **Default:** `0`
-  - **Purpose:** Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`)
+  - **Purpose:** Opt-in runtime enable for soft-real-time QoS (`lib/acr_tls_mods/acr_qos.aln`, alternative to `--acr-rt-qos`)
 - **`ALIEN_ACR_PIN_WORKERS`:**
   - **Range:** `0..1`
   - **Default:** `0`

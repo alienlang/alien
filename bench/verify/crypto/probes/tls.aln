@@ -21,7 +21,7 @@
 
   ;; HelloRetryRequest guard: each mutant lets the guard accept a stage that already used or passed its only retry.
   (def- probes-hrr () -> (list Probe)
-    (let ((tls "acr_tls_sansio_core") (once "hrr_forbidden_after_hrr_sent") (post "hrr_forbidden_in_all_post_ch_stages")
+    (let ((tls "acr_tls_mods/acr_tls_sansio_core") (once "hrr_forbidden_after_hrr_sent") (post "hrr_forbidden_in_all_post_ch_stages")
           (second-hrr "sansio_hrr_stage_ok_p_typed sansio_stage_hrr_sent_typed = false"))
       (list
         (const-probe "sansio-stage-ch-sent" tls "def SANSIO-STAGE-CH-SENT" "1" "7" once second-hrr (cat "exact " once))
@@ -33,7 +33,7 @@
 
   ;; Handshake order: each mutant merges two stages, so dispatch accepts Finished before the messages it must follow.
   (def- probes-stages () -> (list Probe)
-    (let ((tls "acr_tls_sansio_core") (st "eight_stages_distinct"))
+    (let ((tls "acr_tls_mods/acr_tls_sansio_core") (st "eight_stages_distinct"))
       (list
         (const-probe "sansio-stage-ee-done" tls "def SANSIO-STAGE-EE-DONE" "3" "5" st
           "Not (sansio_stage_ee_done_typed = sansio_stage_cv_done_typed)" (apart st ".2.2.1" ".2.2.2.2.1"))
@@ -46,7 +46,7 @@
 
   ;; Negotiation: wrong or merged cipher suite code points, AEAD suite ids and key exchange group.
   (def- probes-negotiation () -> (list Probe)
-    (let ((tls "acr_tls_sansio_core") (apart-claim "supported_ciphers_distinct") (sid "cipher_suite_id_exact")
+    (let ((tls "acr_tls_mods/acr_tls_sansio_core") (apart-claim "supported_ciphers_distinct") (sid "cipher_suite_id_exact")
           (suites-apart "Not (sansio_suite_gcm_typed = sansio_suite_chacha_typed)"))
       (list
         (const-probe "sansio-cs-aes128-gcm" tls "def SANSIO-CS-AES128-GCM" "4865" "4868" "supported_cipher_codepoints"
@@ -63,7 +63,7 @@
   ;; Resource caps and QUIC packet number spaces. The claim bounds the two certificate counts only against each other,
   ;; so the classical mutant lowers its cap: a raised classical cap satisfies every claim.
   (def- probes-caps-spaces () -> (list Probe)
-    (let ((tls "acr_tls_sansio_core") (quic "acr_quic_sansio_core") (caps "cert_chain_caps_sound")
+    (let ((tls "acr_tls_mods/acr_tls_sansio_core") (quic "acr_tls_mods/acr_quic_sansio_core") (caps "cert_chain_caps_sound")
           (sp "quic_spaces_distinct_0_1_2") (count-order "max_pqc_certs_typed <= max_classical_certs_typed"))
       (list
         (const-probe "max-cert-chain-bytes" tls "def- MAX-CERT-CHAIN-BYTES" "12288" "12289" caps
@@ -93,13 +93,13 @@
     (let ((last-a "1, 2, 3, 4, 5") (last-b "1, 2, 3, 4, 6")
           (fold-a "1, 0, 0, 0, 1, 0, 0, 0") (fold-b "0, 0, 0, 0, 0, 0, 0, 0"))
       (list
-        (make-Probe "bytes-ct-eq" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        (make-Probe "bytes-ct-eq" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
           (ct-call) "        (or (bytes-ct-eq-loop a b 0 na 0) t))))"
           "tls_bytes_ct_eq_exact" "" (ct-nil-clause last-a last-b) (ct-nil-bind last-a last-b))
-        (make-Probe "bytes-ct-eq__last-byte" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        (make-Probe "bytes-ct-eq__last-byte" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
           (ct-call) "        (bytes-ct-eq-loop a b 0 (fx- na 1) 0))))"
           "tls_bytes_ct_eq_exact" "" (ct-nil-clause last-a last-b) (ct-nil-bind last-a last-b))
-        (make-Probe "bytes-ct-eq__xor-fold" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        (make-Probe "bytes-ct-eq__xor-fold" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
           "(fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))"
           "(fxxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))"
           "tls_bytes_ct_eq_exact" "ct_loop_exact" (ct-nil-clause fold-a fold-b) (ct-nil-bind fold-a fold-b)))))
@@ -107,23 +107,23 @@
   ;; One probe for each big-endian codec root and each field of the packed QUIC preference word.
   (def- codec-and-pref-probes () -> (list Probe)
     (list
-      (make-Probe "bytes-u24-be" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      (make-Probe "bytes-u24-be" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
         "(cat (bytes-byte (fxand (fxshr v 16) 255))" "(cat (bytes-byte (fxand (fxshr v 15) 255))"
         "tls_u24_be_encode_exact" "" "bytes_u24_be (AVal.int 66051) = AVal.str [1, 2, 3]"
         "exact (tls_u24_be_encode_exact 66051 (by decide)).trans (by decide)")
-      (make-Probe "bytes-u32-be" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      (make-Probe "bytes-u32-be" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
         "(cat (bytes-byte (fxshr v 24))" "(cat (bytes-byte (fxshr v 23))"
         "tls_u32_be_encode_exact" "" "bytes_u32_be (AVal.int 16909060) = AVal.str [1, 2, 3, 4]"
         "exact (tls_u32_be_encode_exact 16909060 (by decide)).trans (by decide)")
-      (make-Probe "u24-be-at" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      (make-Probe "u24-be-at" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_tls_crypto"
         "(fxor (fxshl (byte s i) 16)" "(fxor (fxshl (byte s i) 15)"
         "tls_u24_be_at_exact" "" "u24_be_at (AVal.str [1, 2, 3]) (AVal.int 0) = AVal.int 66051"
         "exact (tls_u24_be_at_exact [1, 2, 3] 0 (by decide) (by decide)).trans (by decide)")
-      (make-Probe "pref-cipher" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      (make-Probe "pref-cipher" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_quic_crypto"
         "(fxand pref 65535))" "(fxand pref 131071))"
         "quic_pref_cipher_exact" "" "pref_cipher_typed 70401 = 4865"
         "exact (quic_pref_cipher_exact 70401).1.trans (by decide)")
-      (make-Probe "pref-classic" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      (make-Probe "pref-classic" "TlsQuicKeyScheduleExtracted" "acr_tls_mods/acr_quic_crypto"
         "(fx= (fxand pref 131072) 131072)" "(fx= (fxand pref 65536) 65536)"
         "quic_pref_classic_exact" "" "pref_classic_typed 131072 = true"
         "exact (quic_pref_classic_exact 131072).1.trans (by decide)")))

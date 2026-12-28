@@ -3625,32 +3625,32 @@
   (append (rv-crypto-modules-core)
     (append
       (list
-      (vec "AcrRaftExtracted" 'extracted-typed "bench/verify/acr/AcrRaftExtracted.lean" "lib/acr_raft_wire.aln"
+      (vec "AcrRaftExtracted" 'extracted-typed "bench/verify/acr/AcrRaftExtracted.lean" "lib/acr_tls_mods/acr_raft_wire.aln"
            "@manifest:bench/verify/acr/acr_roots.txt")
-      (vec "AcrH2FlowExtracted" 'extracted-typed "bench/verify/acr/AcrH2FlowExtracted.lean" "lib/acr_h2_hpack.aln"
+      (vec "AcrH2FlowExtracted" 'extracted-typed "bench/verify/acr/AcrH2FlowExtracted.lean" "lib/acr_tls_mods/acr_h2_hpack.aln"
            "@manifest:bench/verify/acr/acr_roots.txt")
-      (vec "AcrCrdtExtracted" 'extracted-typed "bench/verify/acr/AcrCrdtExtracted.lean" "lib/acr_crdt.aln"
+      (vec "AcrCrdtExtracted" 'extracted-typed "bench/verify/acr/AcrCrdtExtracted.lean" "lib/acr_tls_mods/acr_crdt.aln"
            "@manifest:bench/verify/acr/acr_roots.txt")
-      (vec "AcrSessionExtracted" 'extracted-typed "bench/verify/acr/AcrSessionExtracted.lean" "lib/acr_session.aln"
+      (vec "AcrSessionExtracted" 'extracted-typed "bench/verify/acr/AcrSessionExtracted.lean" "lib/acr_tls_mods/acr_session.aln"
            "@manifest:bench/verify/acr/acr_roots.txt"
            (cons 'parsed
-                 (list (list "lib/acr_session.aln" "acr_session"
+                 (list (list "lib/acr_tls_mods/acr_session.aln" "acr_session"
                              (list "protocolstep" "protocol" "dual-step" "dual-nodes" "protocol-dual" "credit-batch")))))
       (vec "AcrSupervisorExtracted" 'extracted-typed "bench/verify/acr/AcrSupervisorExtracted.lean"
-           "lib/acr_supervisor.aln" "@manifest:bench/verify/acr/acr_roots.txt"
+           "lib/acr_tls_mods/acr_supervisor.aln" "@manifest:bench/verify/acr/acr_roots.txt"
            (cons 'parsed
-                 (list (list "lib/acr_supervisor.aln" "acr_supervisor"
+                 (list (list "lib/acr_tls_mods/acr_supervisor.aln" "acr_supervisor"
                              (list "sup-prune-ts" "sup-give-up-p" "sup-window-ns")))))
-      (vec "AcrH3FrameExtracted" 'extracted-typed "bench/verify/acr/AcrH3FrameExtracted.lean" "lib/acr_h3.aln"
+      (vec "AcrH3FrameExtracted" 'extracted-typed "bench/verify/acr/AcrH3FrameExtracted.lean" "lib/acr_tls_mods/acr_h3.aln"
            "@manifest:bench/verify/acr/acr_roots.txt"
-           (cons 'parsed (list (list "lib/acr_h3.aln" "acr_h3" (list "message-frame-error" "req-forbidden")))))
-      (vec "AcrHttpLineExtracted" 'extracted-typed "bench/verify/acr/AcrHttpLineExtracted.lean" "lib/acr_http_parse.aln"
+           (cons 'parsed (list (list "lib/acr_tls_mods/acr_h3.aln" "acr_h3" (list "message-frame-error" "req-forbidden")))))
+      (vec "AcrHttpLineExtracted" 'extracted-typed "bench/verify/acr/AcrHttpLineExtracted.lean" "lib/acr_tls_mods/acr_http_parse.aln"
            "@manifest:bench/verify/acr/acr_roots.txt"
-           (cons 'parsed (list (list "lib/acr_http_parse.aln" "acr_http_parse" (list "atom-loop" "wire-atom-p")))))
-      (vec "AcrQuicRulesExtracted" 'extracted-typed "bench/verify/acr/AcrQuicRulesExtracted.lean" "lib/acr_quic_wire.aln"
+           (cons 'parsed (list (list "lib/acr_tls_mods/acr_http_parse.aln" "acr_http_parse" (list "atom-loop" "wire-atom-p")))))
+      (vec "AcrQuicRulesExtracted" 'extracted-typed "bench/verify/acr/AcrQuicRulesExtracted.lean" "lib/acr_tls_mods/acr_quic_wire.aln"
            "@manifest:bench/verify/acr/acr_roots.txt"
            (cons 'parsed
-                 (list (list "lib/acr_quic_wire.aln" "acr_quic_wire"
+                 (list (list "lib/acr_tls_mods/acr_quic_wire.aln" "acr_quic_wire"
                              (list "imin" "imax" "fx-sat-add" "fx-sat-sub" "fx-sat-mul-pos" "vlq-ceiling" "mul-ratio"
                                    "loss-cwnd" "in-recovery-p" "bif-release" "can-send-p" "amp-ok-p" "pkt-lost-p"
                                    "loss-delay-ns" "pto-ns" "srtt-next" "rttvar-next" "pn-encode-len" "pn-decode"
@@ -3743,9 +3743,9 @@
                (list (list "lib/asn1.aln" "asn1"
                            (list "between?" "integer-ok?" "bit-string-ok?")))))
     (vec "QuicKeyUpdateExtracted" 'extracted-typed "bench/verify/crypto/QuicKeyUpdateExtracted.lean"
-         "lib/acr_quic_tx.aln" "sku-can-initiate-phase-ok"
+         "lib/acr_tls_mods/acr_quic_tx.aln" "sku-can-initiate-phase-ok"
          (cons 'parsed
-               (list (list "lib/acr_quic_tx.aln" "acr_quic_tx"
+               (list (list "lib/acr_tls_mods/acr_quic_tx.aln" "acr_quic_tx"
                            (list "sku-can-initiate-phase-ok")))))
     (rv-db-extraction)
     (rv-db-typed-extraction)
@@ -4714,8 +4714,9 @@
 ;; Extract the supported TLS/QUIC suite parameters, sequence and nonce guards, and pure state updates.
 (def rv-tls-quic-extraction ()
   (vec "TlsQuicKeyScheduleExtracted" 'extracted-typed "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
-       (cat "lib/acr_tls_crypto.aln,lib/acr_tls_msg.aln,lib/acr_tls_pqc.aln,lib/acr_tls.aln,lib/acr_tls_mods/acr_tls_poly1305.aln,"
-            "lib/acr_quic_crypto.aln,lib/acr_quic_wire.aln,lib/acr_quic_tx.aln")
+       (cat "lib/acr_tls_mods/acr_tls_crypto.aln,lib/acr_tls_mods/acr_tls_msg.aln,lib/acr_tls_mods/acr_tls_pqc.aln,"
+            "lib/acr_tls_mods/acr_tls.aln,lib/acr_tls_mods/acr_tls_poly1305.aln,"
+            "lib/acr_tls_mods/acr_quic_crypto.aln,lib/acr_tls_mods/acr_quic_wire.aln,lib/acr_tls_mods/acr_quic_tx.aln")
        (cat "tls-cipher-key-len,tls-cipher-hash-len,tls-key-cipher,tls-seq-ok,tls-seq-next,tls-seq-zero,"
             "tls-seq-count,tls-record-limit,tls-hs-type-ok,bytes-u16-be,bytes-u24-be,bytes-u32-be,"
             "u16-be-at,u24-be-at,bytes-ct-eq,record-inputs-ok,tls-rx-budget-ok,"
@@ -4741,10 +4742,10 @@
              "  (def close-space-idx ")))
 
 ;; Extract pure sans-I/O TLS 1.3 (HRR/mTLS/record/suite/limit) and sans-I/O QUIC constants and guards
-;; directly from lib/acr_tls_sansio_core.aln and lib/acr_quic_sansio_core.aln.
+;; directly from lib/acr_tls_mods/acr_tls_sansio_core.aln and lib/acr_tls_mods/acr_quic_sansio_core.aln.
 (def rv-tls-sansio-extraction ()
   (vec "TlsSansIoExtracted" 'extracted-typed "bench/verify/crypto/TlsSansIoExtracted.lean"
-       "lib/acr_tls_sansio_core.aln,lib/acr_quic_sansio_core.aln"
+       "lib/acr_tls_mods/acr_tls_sansio_core.aln,lib/acr_tls_mods/acr_quic_sansio_core.aln"
        (cat "sansio-cs-aes128-gcm,sansio-cs-aes256-gcm,sansio-cs-chacha20,"
             "sansio-suite-gcm,sansio-suite-chacha,sansio-limit-gcm,sansio-limit-chacha,"
             "sansio-stage-ch-sent,sansio-stage-sh-done,sansio-stage-ee-done,"

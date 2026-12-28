@@ -103,7 +103,7 @@
 
 ;; Source of the positive fixture: real library CT functions plus a driver that calls each of them.
 (def- real-fixture ((repo str)) -> str (!fs-ro)
-  (let ((tls (read-file (cat repo "/lib/acr_tls_crypto.aln")))
+  (let ((tls (read-file (cat repo "/lib/acr_tls_mods/acr_tls_crypto.aln")))
         (ct (read-file (cat repo "/lib/ct.aln")))
         (kem (read-file (cat repo "/lib/crypto_mlkem.aln")))
         (sc (read-file (cat repo "/lib/crypto_scalar25519.aln"))))
@@ -2369,8 +2369,8 @@
 (def- newb-fixture ((repo str)) -> str (!fs-ro)
   (let ((a2 (read-file (cat repo "/lib/argon2.aln")))
         (cs (read-file (cat repo "/lib/crypto_safe.aln")))
-        (tls (read-file (cat repo "/lib/acr_tls_sansio_core.aln")))
-        (qc (read-file (cat repo "/lib/acr_quic_sansio_core.aln")))
+        (tls (read-file (cat repo "/lib/acr_tls_mods/acr_tls_sansio_core.aln")))
+        (qc (read-file (cat repo "/lib/acr_tls_mods/acr_quic_sansio_core.aln")))
         (hp (read-file (cat repo "/lib/crypto_hpke.aln")))
         (ns (read-file (cat repo "/lib/secret_mods/noise.aln")))
         (cst (read-file (cat repo "/lib/secret_mods/crypto_stream.aln"))))
