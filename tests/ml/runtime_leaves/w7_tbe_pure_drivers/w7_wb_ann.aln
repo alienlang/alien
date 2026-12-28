@@ -1,0 +1,695 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_wb_ann.aln -- White-box ANN checks against the
+;;; production translation unit: truncated mappings, mutation between validation and materialization,
+;;; a concurrent mutator, and incremental HNSW growth.
+;;;
+;;; Every fixture is built by the production code itself, then damaged the way a backing file can be
+;;; damaged underneath a mapping. Page sizes come from the system, so the truncation points land on
+;;; real page boundaries wherever this runs.
+
+(module w7_wb_ann
+  (import str :as s)
+  (import w7_drv_common)
+  (import w7_wb_api)
+  (import w7_wb_support)
+  (import w7_leaf_api)
+  (export wb-sigbus! wb-toctou!)
+
+  (extern-c th-create "pthread_create"
+            ((th c-ptr) (attr c-ptr) (fn (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+
+  ;; A mapping, which must exist. MAP_FAILED is -1, and no real mapping sits near either end of the
+  ;; address space.
+  (def- map! ((lay (map str (list i64))) (n i64) (prot i64) (flags i64) (fd i64)) -> int !ffi
+    (let ((p (c-mmap n prot flags fd)))
+      (chk! "mmap" (and (> p 0) (< p 18446744073709547520)))
+      p))
+  (def- map-file! ((lay (map str (list i64))) (n i64) (fd i64)) -> int !ffi
+    (map! lay n 1 (lay-const lay "MAP_PRIVATE") fd))
+
+  ;; Saves an index to a path, freeing the path block either way.
+  (def- save! ((lay (map str (list i64))) (st int) (ix int) (path str) (sb int) (ec int) (eb int)) -> bool !ffi
+    (let* ((p (cstr path))
+           (r (rt-ann-save st ix p sb ec eb)))
+      (free! p)
+      r))
+
+  ;; Sets the HNSW fields a fixture chooses, on an index that is already trained by construction.
+  (def- hnsw-shape! ((lay (map str (list i64))) (ix int) (seed i64) (m i64) (m0 i64) (efc i64)) -> bool !ffi
+    (let ((g (faddr lay ix "RtAnnIndex.hnsw")))
+      (fld! lay ix "RtAnnIndex.seed" seed)
+      (fld! lay ix "RtAnnIndex.trained" 1)
+      (fld! lay g "RtAnnHnsw.M" m)
+      (fld! lay g "RtAnnHnsw.M0" m0)
+      (fld! lay g "RtAnnHnsw.efc" efc)
+      (fld! lay g "RtAnnHnsw.entry" -1)))
+
+  ;; One binary32 multiplication or addition. Fixtures were built with float arithmetic, and a
+  ;; double here would give a different index at exactly the places these checks pin.
+  (def- fm ((a f64) (b f64)) -> f64 (f32r (* (f32r a) (f32r b))))
+  (def- fa ((a f64) (b f64)) -> f64 (f32r (+ (f32r a) (f32r b))))
+
+  ;; A float block filled by f, which sees the element index.
+  (def- floats! ((n i64) (f (fn (i64) f64 (!io !ffi)))) -> int (!io !ffi)
+    (let ((p (zalloc! (fx* n 4))))
+      (each 0 n (lambda ((i i64)) (pf! p i (f i))))
+      p))
+
+  ;; Builds the multi-page HNSW file the truncation cases share, then releases the index. The
+  ;; dimension pushes the level and link sections well past the first page.
+  (def- hnsw-file! ((lay (map str (list i64))) (st int) (path str) (hd i64) (ec int) (eb int) (sb int)) -> bool (!io !fs !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_HNSW") hd)) (ix (nth 1 made))
+           (vx (floats! (fx* 64 hd)
+                        (lambda ((i i64)) (fm (f64 (fxmod (fx* i 13) 29)) 0.05)))))
+      (hnsw-shape! lay ix 1234 16 32 16)
+      (chk! "hnsw add" (rt-ann-add st ix vx 64 0 ec eb))
+      (free! vx)
+      (chk! "hnsw save" (save! lay st ix path sb ec eb))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)))
+
+  ;; A guarded CRC or validation probe over a mapping.
+  (def- probe! ((lay (map str (list i64))) (b int) (fsz i64)) -> int !ffi
+    (let ((p (zalloc! (lay-size lay "RtAnnCrcProbe"))))
+      (fld! lay p "RtAnnCrcProbe.b" b)
+      (fld! lay p "RtAnnCrcProbe.fsz" fsz)
+      p))
+
+  ;; Materializes a truncated mapping into a fresh index and requires the clean input error, which
+  ;; also proves the partial allocations were freed.
+  (def- truncated-materialize! ((lay (map str (list i64))) (mp int) (fsz i64) (pr int) (vp int) (what str)) -> bool !ffi
+    (let ((tx (zero-index lay)) (why (cell 0)))
+      (fld! lay tx "RtAnnIndex.map_base" mp)
+      (fld! lay tx "RtAnnIndex.map_len" fsz)
+      (chk! (cat what " SIGBUS caught")
+            (not (rt-ann-load-materialize tx mp fsz (faddr lay pr "RtAnnCrcProbe.h")
+                                          (faddr lay vp "RtAnnCrcProbe.pl") t why)))
+      (chk! (cat what " input error") (= (get why) 52))
+      (rt-ann-release tx)
+      (frees! (list tx why))))
+
+  ;; Truncation after the CRC, after validation of an HNSW file, and after validation of an IVF file
+  ;; whose list sizes sit past the page that survives.
+  (def wb-sigbus! ((lay (map str (list i64))) (st int) (tmp str)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((pg (page-size)) (ec (zalloc! 64)) (eb (zalloc! 256)) (sb (cell 0))
+           (hd (fx+ (fx/ pg 64) 16)) (hpath (cat tmp "/h2_hnsw.ann")))
+      (hnsw-file! lay st hpath hd ec eb sb)
+      (let* ((fd (fd-open hpath 2 0)) (_ (chk! "open hnsw file" (fx>= fd 0)))
+             (fsz (fd-size fd))
+             (_f (chk! "hnsw file spans pages" (fx> fsz (fx* 2 pg))))
+             (mp (map-file! lay fsz fd)) (pr (probe! lay mp fsz)))
+        (chk! "crc before truncation"
+              (and (rt-ann-read-crc-guarded pr) (= (fld lay pr "RtAnnCrcProbe.hrc") 0)))
+        (chk! "truncate to one page" (fx= (fd-ftruncate fd pg) 0))
+        (fd-close fd)
+        (let ((vp (probe! lay mp fsz)))
+          (memcpy! (faddr lay vp "RtAnnCrcProbe.h") (faddr lay pr "RtAnnCrcProbe.h")
+                   (lay-size lay "RtAnnFileHdr"))
+          (chk! "post-CRC SIGBUS caught" (not (rt-ann-validate-guarded vp)))
+          (free! vp))
+        (c-munmap mp fsz)
+        (free! pr))
+      (sys-unlink hpath)
+      (hnsw-file! lay st hpath hd ec eb sb)
+      (let* ((fd (fd-open hpath 2 0)) (_ (chk! "reopen hnsw file" (fx>= fd 0)))
+             (fsz (fd-size fd)) (mp (map-file! lay fsz fd)) (pr (probe! lay mp fsz))
+             (vp (probe! lay mp fsz)))
+        (chk! "crc again" (and (rt-ann-read-crc-guarded pr) (= (fld lay pr "RtAnnCrcProbe.hrc") 0)))
+        (memcpy! (faddr lay vp "RtAnnCrcProbe.h") (faddr lay pr "RtAnnCrcProbe.h")
+                 (lay-size lay "RtAnnFileHdr"))
+        (chk! "validate before truncation"
+              (and (rt-ann-validate-guarded vp) (= (fld lay vp "RtAnnCrcProbe.vrc") 0)))
+        (let* ((lev-end (+ (fld lay (faddr lay vp "RtAnnCrcProbe.pl") "W7AnnLoadPlan.off_lev")
+                           (* (fld lay (faddr lay pr "RtAnnCrcProbe.h") "RtAnnFileHdr.ntotal") 4)))
+               (rounded (fx* (fx/ (fx+ (sm lev-end) (fx- pg 1)) pg) pg))
+               (trunc (if (fx>= rounded fsz) pg rounded)))
+          (chk! "truncate past levels" (fx= (fd-ftruncate fd trunc) 0)))
+        (fd-close fd)
+        (truncated-materialize! lay mp fsz pr vp "post-validation HNSW")
+        (frees! (list pr vp)))
+      (sys-unlink hpath)
+      (sigbus-ivf! lay st tmp pg ec eb sb)
+      (frees! (list ec eb sb))))
+
+  ;; The IVF half of the truncation cases, sized so the list sizes land past the first page, plus the
+  ;; ordinary load of a truncated file.
+  (def- sigbus-ivf! ((lay (map str (list i64))) (st int) (tmp str) (pg i64) (ec int) (eb int) (sb int)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((idim (fx/ (fx- pg 192) 8))
+           (made (new-index! lay st (lay-const lay "RT_ANN_IVF_FLAT") idim)) (ix (nth 1 made))
+           (ipath (cat tmp "/h2_ivf.ann")))
+      (fld! lay ix "RtAnnIndex.nlist" 2)
+      (fld! lay ix "RtAnnIndex.iters" 2)
+      (fld! lay ix "RtAnnIndex.lists" (zalloc! (fx* 2 (lay-size lay "RtAnnList"))))
+      (let ((tr (zalloc! (fx* 16 idim))))
+        (pf! tr (fx* 2 idim) 100.0)
+        (pf! tr (fx* 3 idim) 100.0)
+        (chk! "ivf train" (rt-ann-train st ix tr 4 ec eb))
+        (chk! "ivf add" (rt-ann-add st ix tr 4 0 ec eb))
+        (free! tr))
+      (chk! "ivf save" (save! lay st ix ipath sb ec eb))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)
+      (let* ((fd (fd-open ipath 2 0)) (_ (chk! "open ivf file" (fx>= fd 0)))
+             (fsz (fd-size fd)) (mp (map-file! lay fsz fd)) (pr (probe! lay mp fsz))
+             (vp (probe! lay mp fsz)))
+        (chk! "ivf crc" (and (rt-ann-read-crc-guarded pr) (= (fld lay pr "RtAnnCrcProbe.hrc") 0)))
+        (memcpy! (faddr lay vp "RtAnnCrcProbe.h") (faddr lay pr "RtAnnCrcProbe.h")
+                 (lay-size lay "RtAnnFileHdr"))
+        (chk! "ivf validate"
+              (and (rt-ann-validate-guarded vp) (= (fld lay vp "RtAnnCrcProbe.vrc") 0)
+                   (>= (fld lay (faddr lay vp "RtAnnCrcProbe.pl") "W7AnnLoadPlan.off_lsiz") pg)))
+        (chk! "truncate ivf" (fx= (fd-ftruncate fd pg) 0))
+        (fd-close fd)
+        (truncated-materialize! lay mp fsz pr vp "post-validation IVF list sizes")
+        (frees! (list pr vp)))
+      (let ((lh (cell 0)) (p (cstr ipath)))
+        (ffi-write-u8 ec 0 0)
+        (chk! "load of truncated file"
+              (and (not (rt-ann-load st p t lh ec eb)) (equal (err-code ec) "ERR_IO")))
+        (frees! (list lh p)))
+      (sys-unlink ipath)
+      t))
+
+  ;; Header and plan for a file image, through the same leaves a load uses.
+  (def- image-plan! ((lay (map str (list i64))) (buf int) (sz i64) (what str)) -> (list int) !ffi
+    (let ((h (zalloc! (lay-size lay "RtAnnFileHdr"))) (pl (zalloc! (lay-size lay "W7AnnLoadPlan")))
+          (crc (u64-xor (rt-ann-crc-update 4294967295 buf (fx- sz (lay-const lay "RT_ANN_TRAILER")))
+                        4294967295)))
+      (chk! (cat what " header")
+            (= (w7-ann-load-check-hdr buf sz crc h (lay-size lay "RtAnnFileHdr")) 0))
+      (chk! (cat what " validate")
+            (= (w7-ann-load-validate buf sz h (lay-size lay "RtAnnFileHdr") pl
+                                     (lay-size lay "W7AnnLoadPlan"))
+               0))
+      (list h pl)))
+
+  ;; Materializes an image into a fresh index, requires the stated outcome, and releases it either way.
+  (def- materialize! ((lay (map str (list i64))) (buf int) (sz i64) (h int) (pl int) (mm bool)
+                      (want bool) (what str)) -> bool !ffi
+    (let ((tx (zero-index lay)) (why (cell 0)))
+      (chk! what (equal (rt-ann-load-materialize tx buf sz h pl mm why) want))
+      (rt-ann-release tx)
+      (frees! (list tx why))))
+
+  ;; An IVF index trained on two far-apart points, with every added vector in one list, saved and read
+  ;; back as an image. Returns the image, its size, header and plan.
+  (def- ivf-image! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int) (sb int)) -> (list int) (!io !fs !fs-ro !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_IVF_FLAT") 4)) (ix (nth 1 made))
+           (path (cat tmp "/c1_ivf.ann")))
+      (fld! lay ix "RtAnnIndex.nlist" 2)
+      (fld! lay ix "RtAnnIndex.iters" 2)
+      (fld! lay ix "RtAnnIndex.lists" (zalloc! (fx* 2 (lay-size lay "RtAnnList"))))
+      (let ((tr (zalloc! 64)) (vx (zalloc! 256)))
+        (pf! tr 8 100.0)
+        (pf! tr 12 100.0)
+        (chk! "ivf train" (rt-ann-train st ix tr 4 ec eb))
+        (each 0 16 (lambda ((i i64)) (pf! vx (fx+ (fx* i 4) 3) (fm (f64 i) 0.01))))
+        (chk! "ivf add" (rt-ann-add st ix vx 16 0 ec eb))
+        (frees! (list tr vx)))
+      (let ((lists (fld lay ix "RtAnnIndex.lists")))
+        (chk! "ivf vectors share one list"
+              (or (and (= (fld lay lists "RtAnnList.n") 16)
+                       (= (fld lay (+ lists (lay-size lay "RtAnnList")) "RtAnnList.n") 0))
+                  (and (= (fld lay lists "RtAnnList.n") 0)
+                       (= (fld lay (+ lists (lay-size lay "RtAnnList")) "RtAnnList.n") 16)))))
+      (chk! "ivf save" (save! lay st ix path sb ec eb))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)
+      (let* ((img (read-whole! path)) (_ (sys-unlink path))
+             (hp (image-plan! lay (nth 0 img) (sm (nth 1 img)) "ivf")))
+        (list (nth 0 img) (nth 1 img) (nth 0 hp) (nth 1 hp)))))
+
+  ;; List sizes and a centroid changed after validation. Materialization rereads what it addresses
+  ;; through, so each mutation has to be refused on its own.
+  (def- toctou-ivf! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int) (sb int)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((img (ivf-image! lay st tmp ec eb sb)) (buf (nth 0 img)) (sz (sm (nth 1 img)))
+           (h (nth 2 img)) (pl (nth 3 img)) (orig (alloc! sz))
+           (cases (list (list 15 0) (list -1 17) (list 8 8))))
+      (chk! "ivf one block" (= (fld lay pl "W7AnnLoadPlan.total_blocks") 1))
+      (memcpy! orig buf sz)
+      (each 0 3
+            (lambda ((tc i64))
+              (memcpy! buf orig sz)
+              (let ((at (+ buf (fld lay pl "W7AnnLoadPlan.off_lsiz"))))
+                (ffi-write-i64 at 0 (nth 0 (nth tc cases)))
+                (ffi-write-i64 at 8 (nth 1 (nth tc cases))))
+              (materialize! lay buf sz h pl t nil "mutated list sizes rejected")))
+      (memcpy! buf orig sz)
+      (p32! (+ buf (fld lay pl "W7AnnLoadPlan.off_cent")) 0 2143289344)
+      (materialize! lay buf sz h pl t nil "mutated centroid NaN rejected")
+      (memcpy! buf orig sz)
+      (materialize! lay buf sz h pl nil t "valid IVF materializes")
+      (frees! (list orig buf h pl))))
+
+  ;; A 32-node HNSW index saved and read back as an image, with its header and plan.
+  (def- hnsw-image! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int) (sb int)) -> (list int) (!io !fs !fs-ro !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_HNSW") 4)) (ix (nth 1 made))
+           (path (cat tmp "/c1_hnsw.ann"))
+           (vx (floats! 128 (lambda ((i i64)) (fm (f64 (fxmod (fx* i 7) 19)) 0.1)))))
+      (hnsw-shape! lay ix 1234 4 8 8)
+      (chk! "hnsw add 32" (rt-ann-add st ix vx 32 0 ec eb))
+      (free! vx)
+      (chk! "hnsw save" (save! lay st ix path sb ec eb))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)
+      (let* ((img (read-whole! path)) (_ (sys-unlink path))
+             (hp (image-plan! lay (nth 0 img) (sm (nth 1 img)) "hnsw")))
+        (list (nth 0 img) (nth 1 img) (nth 0 hp) (nth 1 hp)))))
+
+  ;; One word of an image section, by plan field and byte offset within the section.
+  (def- section ((lay (map str (list i64))) (buf int) (pl int) (key str)) -> int !ffi
+    (+ buf (fld lay pl key)))
+
+  ;; Revalidates a mutated image into a spare plan and returns the leaf's answer.
+  (def- revalidate ((lay (map str (list i64))) (buf int) (sz i64) (h int)) -> int !ffi
+    (let* ((vpl (zalloc! (lay-size lay "W7AnnLoadPlan")))
+           (r (w7-ann-load-validate buf sz h (lay-size lay "RtAnnFileHdr") vpl
+                                    (lay-size lay "W7AnnLoadPlan"))))
+      (free! vpl)
+      r))
+
+  ;; The first node that lives only on level zero.
+  (def- level-zero-node ((buf int) (off int) (n i64) (i i64)) -> i64 !ffi
+    (cond ((fx>= i n) -1)
+          ((fx= (ffi-read-i32 (+ buf off) (fx* i 4)) 0) i)
+          (t (level-zero-node buf off n (fx+ i 1)))))
+
+  ;; Levels, level-zero links and upper links changed after validation, each refused on its own, plus
+  ;; the inconsistent levels that validation itself must catch.
+  (def- toctou-hnsw-mutations! ((lay (map str (list i64))) (img (list int)) (orig int)) -> i64 (!io !ffi)
+    (let ((buf (nth 0 img)) (sz (sm (nth 1 img))) (h (nth 2 img)) (pl (nth 3 img)))
+      (chk! "hnsw has upper links" (> (fld lay pl "W7AnnLoadPlan.up_bytes") 0))
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_lev") 0 99)
+      (materialize! lay buf sz h pl t nil "mutated HNSW level rejected")
+      (memcpy! buf orig sz)
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_l0") 0 999)
+      (materialize! lay buf sz h pl t nil "mutated HNSW link count rejected")
+      (memcpy! buf orig sz)
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_l0") 0 1)
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_l0") 1 999)
+      (materialize! lay buf sz h pl t nil "mutated HNSW link target rejected")
+      (memcpy! buf orig sz)
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_lu") 0 1)
+      (p32! (section lay buf pl "W7AnnLoadPlan.off_lu") 1 999)
+      (materialize! lay buf sz h pl t nil "mutated HNSW upper target rejected")
+      (let ((lv0 (level-zero-node orig (fld lay pl "W7AnnLoadPlan.off_lev")
+                                  (sm (fld lay h "RtAnnFileHdr.ntotal")) 0)))
+        (chk! "a level-zero node exists" (fx>= lv0 0))
+        (memcpy! buf orig sz)
+        (p32! (section lay buf pl "W7AnnLoadPlan.off_lu") 0 1)
+        (p32! (section lay buf pl "W7AnnLoadPlan.off_lu") 1 lv0)
+        (chk! "validate refuses an upper link to level zero" (= (revalidate lay buf sz h) 20))
+        (materialize! lay buf sz h pl t nil "materialize refuses an upper link to level zero")
+        (memcpy! buf orig sz)
+        (p32! (section lay buf pl "W7AnnLoadPlan.off_lev") lv0 1)
+        (chk! "validate refuses inconsistent levels" (not (= (revalidate lay buf sz h) 0)))
+        (materialize! lay buf sz h pl t nil "materialize refuses inconsistent levels")
+        (memcpy! buf orig sz)
+        (p32! (section lay buf pl "W7AnnLoadPlan.off_lev") lv0 -1)
+        (chk! "validate refuses a negative level" (= (revalidate lay buf sz h) 14))
+        (materialize! lay buf sz h pl t nil "materialize refuses a negative level")
+        lv0)))
+
+  ;; The mutator thread. It cycles one mapped level through valid, invalid and absurd values until the
+  ;; main thread stops it, then puts the original back. Each mapped store is an atomic foreign store,
+  ;; so validation can only see one whole value or another; what is under test is whether it reads the
+  ;; level more than once. The started and stop flags use the same atomics rather than relying on a
+  ;; plain foreign access being visible to another thread.
+  (def- mutate-loop ((ctx int) (idx int)) -> int !ffi
+    (if (not (fx= (ffi-atomic-load-acq-u32 ctx 24) 0))
+      (progn
+        (ffi-atomic-store-rel-u32! (ffi-read-ptr ctx 0) 0 (u64-and (ffi-read-i32 ctx 8) 4294967295))
+        0)
+      (progn
+        (ffi-atomic-store-rel-u32!
+          (ffi-read-ptr ctx 0) 0
+          (u64-and (nth (sm (u64-rem idx 6)) (list 1 2 24 -1 1000000 -7)) 4294967295))
+        (if (= (u64-and (+ idx 1) 63) 0) (c-sched-yield) 0)
+        (mutate-loop ctx (+ idx 1)))))
+  (def lv-mutator ((ctx int)) -> int !ffi
+    (ffi-atomic-store-rel-u32! (ffi-read-ptr ctx 0) 0 1)
+    (ffi-atomic-store-rel-u32! ctx 16 1)
+    (mutate-loop ctx 0))
+  (def- wait-started ((ctx int)) -> bool !ffi
+    (or (not (fx= (ffi-atomic-load-acq-u32 ctx 16) 0))
+        (progn (c-sched-yield) (wait-started ctx))))
+
+  ;; Two thousand validations of a shared mapping while the mutator runs. Every answer must be a clean
+  ;; code, and at least one must be a refusal, which is what proves the race actually happened.
+  (def- toctou-race! ((lay (map str (list i64))) (tmp str) (img (list int)) (orig int) (lv0 i64)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((sz (sm (nth 1 img))) (h (nth 2 img)) (pl (nth 3 img))
+           (path (cat tmp "/h1_race_hnsw.ann"))
+           (fd (fd-open path (+ 2 4 16) 384)))
+      (chk! "race file" (fx>= fd 0))
+      (chk! "race write" (rt-write-file-all fd orig sz))
+      (let* ((rw (map! lay sz 3 (lay-const lay "MAP_SHARED") fd))
+             (ro (map! lay sz 1 (lay-const lay "MAP_SHARED") fd))
+             (_ (fd-close fd))
+             (ctx (zalloc! 32)) (th (alloc! 8)) (rejected (cell 0))
+             (rpl (alloc! (lay-size lay "W7AnnLoadPlan"))))
+        (ffi-write-ptr ctx 0 (+ rw (fld lay pl "W7AnnLoadPlan.off_lev") (fx* lv0 4)))
+        (ffi-write-i32 ctx 8 0)
+        (chk! "mutator thread"
+              (fx= (th-create th 0 (ffi-callback lv-mutator ((a c-ptr)) -> c-ptr) ctx) 0))
+        (wait-started ctx)
+        (each 0 2000
+              (lambda ((it i64))
+                (memset! rpl 0 (lay-size lay "W7AnnLoadPlan"))
+                (let ((rc (w7-ann-load-validate ro sz h (lay-size lay "RtAnnFileHdr") rpl
+                                                (lay-size lay "W7AnnLoadPlan"))))
+                  (chk! "race answers stay clean" (>= rc 0))
+                  (if (not (= rc 0)) (bump! rejected 1) t))
+                (if (fx= (fxand it 63) 0) (c-sched-yield) 0)))
+        (ffi-atomic-store-rel-u32! ctx 24 1)
+        (c-pthread-join (ffi-read-u64 th 0))
+        (chk! "race saw refusals" (> (get rejected) 0))
+        (c-munmap ro sz)
+        (c-munmap rw sz)
+        (frees! (list ctx th rejected rpl)))
+      (sys-unlink path)
+      t))
+
+  ;; Edge collection with the upper links ending flush against a guard page, so reading one word too
+  ;; many faults instead of finding something plausible.
+  (def- guard-edges! ((lay (map str (list i64)))) -> bool (!io !ffi)
+    (let* ((pg (page-size))
+           (gmap (map! lay (fx* 2 pg) 3 (+ (lay-const lay "MAP_PRIVATE") (lay-const lay "MAP_ANON")) -1))
+           (geo (alloc! 8)) (gel (alloc! 12)) (gl0 (alloc! 60)) (geoff (alloc! 32)))
+      (chk! "guard page" (fx= (c-mprotect (+ gmap pg) pg 0) 0))
+      (let ((gup (- (+ gmap pg) 36)))
+        (set32s! gup (list 1 2 0 1 1 0 2 0 1))
+        (set32s! geo (list 2 0))
+        (set32s! gel (list 0 1 2))
+        (set32s! gl0 (list 2 1 2 0 0 1 0 0 0 0 3 0 1 0 0))
+        (set64s! geoff (list 0 0 1 3))
+        (chk! "guard edges valid"
+              (= (w7-ann-hnsw-collect-edges geo gel gl0 gup geoff 3 0 2 2 2 0 0) 8))
+        (chk! "guard edges missing upper links"
+              (= (w7-ann-hnsw-collect-edges geo gel gl0 0 geoff 3 0 2 2 2 0 0) -1))
+        (each 0 3
+              (lambda ((i i64))
+                (p64! geoff 2 (nth i (list -1 2 3)))
+                (chk! "guard edges bad upper offset"
+                      (= (w7-ann-hnsw-collect-edges geo gel gl0 gup geoff 3 0 2 2 2 0 0) -1)))))
+      (c-munmap gmap (fx* 2 pg))
+      (frees! (list geo gel gl0 geoff))))
+
+  ;; One HNSW field of an index.
+  (def- hg ((lay (map str (list i64))) (ix int) (key str)) -> int !ffi
+    (fld lay (faddr lay ix "RtAnnIndex.hnsw") key))
+  (def- hg! ((lay (map str (list i64))) (ix int) (key str) (v int)) -> bool !ffi
+    (fld! lay (faddr lay ix "RtAnnIndex.hnsw") key v))
+
+  ;; The first node at a level, and the first node high enough to hold a level-two row with links.
+  (def- find-nodes ((lay (map str (list i64))) (ix int) (i i64) (hi i64) (lv1 i64)) -> (list i64) !ffi
+    (if (fx>= i 128)
+      (list hi lv1)
+      (let ((level (ffi-read-i32 (hg lay ix "RtAnnHnsw.levels") (fx* i 4))))
+        (find-nodes lay ix (fx+ i 1)
+                    (if (and (fx>= level 2) (fx< hi 0)
+                             (fx> (ffi-read-i32 (rt-ann-hnsw-links (faddr lay ix "RtAnnIndex.hnsw") i 2) 0) 0))
+                      i hi)
+                    (if (and (fx= level 1) (fx< lv1 0)) i lv1)))))
+
+  ;; A loaded index that keeps growing: both reallocations, an add after the load that must match an
+  ;; index that never went through a file, and the byte count the dispatcher reports.
+  (def- loaded-growth! ((lay (map str (list i64))) (st int) (x (list int)) (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((ix (nth 0 x)) (slot (sm (nth 1 x))) (vec (nth 2 x)) (buf (nth 3 x)) (sz (sm (nth 4 x)))
+           (h (nth 5 x)) (pl (nth 6 x)) (hi (sm (nth 7 x)))
+           (tx (zero-index lay)) (why (cell 0)))
+      (chk! "level-two materializes" (rt-ann-load-materialize tx buf sz h pl nil why))
+      (fld! lay tx "RtAnnIndex.ntotal" (fld lay h "RtAnnFileHdr.ntotal"))
+      (chk! "loaded upper capacity matches its offsets"
+            (and (= (hg lay tx "RtAnnHnsw.up_cap")
+                    (g64 (hg lay tx "RtAnnHnsw.up_off") (sm (fld lay tx "RtAnnIndex.ntotal"))))
+                 (> (hg lay tx "RtAnnHnsw.up_cap") 0)))
+      (let ((qd (alloc! 16)) (ql (alloc! 32)))
+        (let ((qs (search-ctx! lay tx (+ vec (fx* hi 16)) 1 1 16 qd ql)))
+          (chk! "level-two search"
+                (and (rt-ann-search st tx qs ec eb) (= (g64 ql 0) hi)))
+          (free! qs))
+        (frees! (list qd ql)))
+      (let* ((old-rows (hg lay tx "RtAnnHnsw.up_cap")) (old-off (alloc! 1032)))
+        (memcpy! old-off (hg lay tx "RtAnnHnsw.up_off") 1032)
+        (chk! "grow node storage"
+              (and (rt-ann-hnsw-reserve tx 144) (> (hg lay tx "RtAnnHnsw.cap") 128)))
+        (chk! "growth keeps every offset" (memeq? (hg lay tx "RtAnnHnsw.up_off") old-off 1032))
+        (ffi-write-i32 (hg lay tx "RtAnnHnsw.levels") 512 1)
+        (chk! "grow upper-link storage"
+              (and (rt-ann-hnsw-up-reserve (faddr lay tx "RtAnnIndex.hnsw") 128 129)
+                   (> (hg lay tx "RtAnnHnsw.up_cap") old-rows)))
+        (chk! "growth keeps upper links"
+              (memeq? (hg lay tx "RtAnnHnsw.up") (+ buf (fld lay pl "W7AnnLoadPlan.off_lu"))
+                      (fld lay pl "W7AnnLoadPlan.up_bytes")))
+        (chk! "growth starts at the old end"
+              (= (g64 (hg lay tx "RtAnnHnsw.up_off") 129) (+ old-rows 1)))
+        (fld! lay tx "RtAnnIndex.seed" (fld lay h "RtAnnFileHdr.seed"))
+        (chk! "add after load" (rt-ann-add st tx vec 16 0 ec eb))
+        (chk! "add without a load" (rt-ann-add st ix vec 16 0 ec eb))
+        (let ((rows (g64 (hg lay ix "RtAnnHnsw.up_off") 144)))
+          (chk! "load-then-add offsets exact"
+                (memeq? (hg lay tx "RtAnnHnsw.up_off") (hg lay ix "RtAnnHnsw.up_off") 1160))
+          (chk! "load-then-add links exact"
+                (memeq? (hg lay tx "RtAnnHnsw.up") (hg lay ix "RtAnnHnsw.up") (* rows 20)))
+          (chk! "fixture leaves spare upper rows"
+                (and (> rows old-rows) (< rows (* 2 old-rows)))))
+        (free! old-off))
+      (let* ((handle (str (rt-ann-make-handle slot (fld lay ix "RtAnnIndex.gen"))))
+             (want (cat " bytes=" (str (+ (* 1024 72) 8 (* (fld lay pl "W7AnnLoadPlan.up_bytes") 2)))))
+             (pay (zalloc! 256)) (verb (cstr "ANN_INFO"))
+             (toks (tokens! (list "V1" "1" "ANN_INFO" handle))))
+        (chk! "ANN_INFO dispatch"
+              (fx= (rt-ann-dispatch-impl st verb (car toks) 4 pay 256 ec eb) 1))
+        (let* ((text (rstr pay 256)) (sp (s/last-index-of text " ")))
+          (chk! "ANN_INFO after incremental append"
+                (and (fx>= sp 0) (equal (sub text sp (len text)) want))))
+        (free-tokens! toks)
+        (frees! (list pay verb)))
+      (rt-ann-release tx)
+      (frees! (list tx why))))
+
+  ;; An index deep enough to hold level-two rows: traversal, collection, growth after a load, and a
+  ;; level-two row mutated to point at a node that never reaches it.
+  (def- level-two! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int) (sb int)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_HNSW") 4)) (slot (sm (nth 0 made)))
+           (ix (nth 1 made)) (path (cat tmp "/xl1_hnsw_l2.ann"))
+           (vec (floats! 512 (lambda ((i i64)) (fm (f64 (fxmod (fx+ (fx* i 11) 3) 37)) 0.07)))))
+      (hnsw-shape! lay ix 1234 4 8 16)
+      (chk! "add 128" (rt-ann-add st ix vec 128 0 ec eb))
+      (chk! "the graph reaches level two" (>= (hg lay ix "RtAnnHnsw.max_level") 2))
+      (let* ((found (find-nodes lay ix 0 -1 -1)) (hi (nth 0 found)) (lv1 (nth 1 found)))
+        (chk! "a high node and a level-one node" (and (fx>= hi 0) (fx>= lv1 0)))
+        (let ((row (rt-ann-hnsw-links (faddr lay ix "RtAnnIndex.hnsw") hi 2)))
+          (each 1 (fx+ (ffi-read-i32 row 0) 1)
+                (lambda ((j i64))
+                  (chk! "level-two neighbours reach level two"
+                        (fx>= (ffi-read-i32 (hg lay ix "RtAnnHnsw.levels")
+                                            (fx* (ffi-read-i32 row (fx* j 4)) 4))
+                              2))))
+          (let ((ord (alloc! 4)) (edges (alloc! 512)) (got (cell 0)))
+            (p32! ord 0 hi)
+            (let ((ne (w7-ann-hnsw-collect-edges ord (hg lay ix "RtAnnHnsw.levels")
+                                                 (hg lay ix "RtAnnHnsw.link0") (hg lay ix "RtAnnHnsw.up")
+                                                 (hg lay ix "RtAnnHnsw.up_off") (hg lay ix "RtAnnHnsw.up_cap")
+                                                 0 1 (hg lay ix "RtAnnHnsw.M") 2 edges 512)))
+              (each 0 (sm ne)
+                    (lambda ((e i64))
+                      (if (fx= (ffi-read-i32 edges (fx* e 16)) 2)
+                        (progn
+                          (chk! "collected level-two target"
+                                (fx= (ffi-read-i32 edges (fx+ (fx* e 16) 4))
+                                     (ffi-read-i32 row (fx* (fx+ 1 (sm (get got))) 4))))
+                          (bump! got 1))
+                        t)))
+              (chk! "every level-two link collected"
+                    (and (= (get got) (ffi-read-i32 row 0)) (> (get got) 0))))
+            (frees! (list ord edges got))))
+        (let ((hi-row (+ (g64 (hg lay ix "RtAnnHnsw.up_off") hi) 1)))
+          (chk! "level-two save" (save! lay st ix path sb ec eb))
+          (let* ((img (read-whole! path)) (_ (sys-unlink path)) (buf (nth 0 img)) (sz (sm (nth 1 img)))
+                 (hp (image-plan! lay buf sz "level-two")) (h (nth 0 hp)) (pl (nth 1 hp)))
+            (loaded-growth! lay st (list ix slot vec buf sz h pl hi) ec eb)
+            (rt-ann-release ix)
+            (let ((row-off (+ (fld lay pl "W7AnnLoadPlan.off_lu")
+                              (* hi-row (+ (fld lay h "RtAnnFileHdr.hnsw_m") 1) 4))))
+              (p32! (+ buf row-off) 0 1)
+              (p32! (+ buf row-off) 1 lv1)
+              (chk! "validate refuses a level-two link to level one" (= (revalidate lay buf sz h) 20))
+              (materialize! lay buf sz h pl t nil
+                            "materialize refuses a level-two link to level one"))
+            (frees! (list buf h pl)))))
+      (free! vec)))
+
+  ;; Frees the visited rows a search allocated on a hand-built index.
+  (def- free-visited! ((lay (map str (list i64))) (ix int)) -> bool (!io !ffi)
+    (each 0 (lay-const lay "RT_POOL_MAX_THREADS")
+          (lambda ((i i64)) (free! (ffi-read-ptr (faddr lay ix "RtAnnIndex.visited") (fx* i 8))))))
+
+  ;; A three-node graph written by hand, where two nodes score alike. Greedy search has to prefer the
+  ;; smaller position, because only that node leads anywhere.
+  (def- greedy-tie! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let ((ix (zalloc! (lay-size lay "RtAnnIndex"))) (vec (alloc! 24)) (ids (alloc! 24))
+          (lev (alloc! 12)) (l0 (alloc! 60)) (up (alloc! 24)) (uo (alloc! 32))
+          (q (alloc! 8)) (cur (cell32 1)) (score (alloc! 4)))
+      (setfs! vec (list 0.0 0.0 0.0 0.0 0.0 1.0))
+      (set64s! ids (list 0 1 2))
+      (set32s! lev (list 1 1 0))
+      (set32s! l0 (list 1 2 0 0 0 0 0 0 0 0 1 0 0 0 0))
+      (set32s! up (list 0 0 0 1 0 0))
+      (set64s! uo (list 0 1 2 2))
+      (fld! lay ix "RtAnnIndex.type" (lay-const lay "RT_ANN_HNSW"))
+      (fld! lay ix "RtAnnIndex.metric" (lay-const lay "RT_ANN_L2"))
+      (fld! lay ix "RtAnnIndex.d" 2)
+      (fld! lay ix "RtAnnIndex.trained" 1)
+      (fld! lay ix "RtAnnIndex.ntotal" 3)
+      (hg! lay ix "RtAnnHnsw.M" 2) (hg! lay ix "RtAnnHnsw.M0" 4) (hg! lay ix "RtAnnHnsw.efc" 8)
+      (hg! lay ix "RtAnnHnsw.max_level" 1) (hg! lay ix "RtAnnHnsw.entry" 1)
+      (hg! lay ix "RtAnnHnsw.cap" 3) (hg! lay ix "RtAnnHnsw.vec" vec)
+      (hg! lay ix "RtAnnHnsw.ids" ids) (hg! lay ix "RtAnnHnsw.levels" lev)
+      (hg! lay ix "RtAnnHnsw.link0" l0) (hg! lay ix "RtAnnHnsw.up" up)
+      (hg! lay ix "RtAnnHnsw.up_off" uo) (hg! lay ix "RtAnnHnsw.up_cap" 2)
+      (setfs! q (list 0.0 1.0))
+      (pf! score 0 1.0)
+      (rt-ann-hnsw-greedy ix q 1 cur score)
+      (chk! "greedy tie prefers the smaller position"
+            (and (fx= (ffi-read-i32 cur 0) 0) (f64= (gf score 0) 1.0)))
+      (let ((od (zalloc! 4)) (ol (cell -1)))
+        (let ((sc (search-ctx! lay ix q 1 1 1 od ol)))
+          (chk! "search reaches node 2"
+                (and (rt-ann-search st ix sc ec eb) (= (get ol) 2) (f64= (gf od 0) 0.0)))
+          (free! sc))
+        (frees! (list od ol)))
+      (free-visited! lay ix)
+      (frees! (list ix vec ids lev l0 up uo q cur score))))
+
+  ;; Unsorted identifiers across a save and a load. Two vectors sit at the query, so the tie has to
+  ;; resolve to the smaller identifier even at the largest effort.
+  (def- unsorted-ids! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int) (sb int)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_HNSW") 4)) (ix (nth 1 made))
+           (path (cat tmp "/l2b_unsorted.ann")) (vec (zalloc! 64)) (ids (alloc! 32)))
+      (hnsw-shape! lay ix 11 4 8 16)
+      (pf! vec 0 1.0) (pf! vec 4 1.0) (pf! vec 8 10.0) (pf! vec 12 20.0)
+      (set64s! ids (list 200 100 300 400))
+      (chk! "add unsorted ids"
+            (and (rt-ann-add st ix vec 4 ids ec eb) (= (hg lay ix "RtAnnHnsw.ids_unsorted") 1)))
+      (chk! "save unsorted ids" (save! lay st ix path sb ec eb))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)
+      (frees! (list vec ids))
+      (let* ((img (read-whole! path)) (_ (sys-unlink path)) (buf (nth 0 img)) (sz (sm (nth 1 img)))
+             (hp (image-plan! lay buf sz "unsorted")) (h (nth 0 hp)) (pl (nth 1 hp))
+             (tx (zero-index lay)) (why (cell 0)))
+        (chk! "unsorted materializes"
+              (and (rt-ann-load-materialize tx buf sz h pl nil why)
+                   (= (hg lay tx "RtAnnHnsw.ids_unsorted") 1)))
+        (fld! lay tx "RtAnnIndex.ntotal" (fld lay h "RtAnnFileHdr.ntotal"))
+        (let ((q (zalloc! 16)) (od (zalloc! 4)) (ol (cell -1)))
+          (pf! q 0 1.0)
+          (let ((sc (search-ctx! lay tx q 1 1 65536 od ol)))
+            (chk! "largest effort tie prefers id 100 at distance zero"
+                  (and (rt-ann-search st tx sc ec eb) (= (get ol) 100) (fx= (fbits od 0) 0)))
+            (free! sc))
+          (frees! (list q od ol)))
+        (rt-ann-release tx)
+        (frees! (list tx why buf h pl)))))
+
+  ;; Incremental single-vector appends around two large ones, exact self-query recall, and a bounded
+  ;; ranking that must be the prefix of the full one.
+  (def- incremental! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((made (new-index! lay st (lay-const lay "RT_ANN_HNSW") 8)) (ix (nth 1 made))
+           (total 3328) (pts (alloc! (fx* total 32))) (rs (cell 0)))
+      (hnsw-shape! lay ix 42 8 16 16)
+      (ffi-write-u64 rs 0 1507023011538825)
+      (each 0 (fx* total 8)
+            (lambda ((i i64))
+              (ffi-write-u64 rs 0 (u64+ (u64* (gu64 rs 0) 6364136223846793005) 1))
+              (pf! pts i (fm (f64 (- (u64-shr (gu64 rs 0) 48) 32768)) (/ 1.0 32768.0)))))
+      (free! rs)
+      (chk! "initial 1024" (rt-ann-add st ix pts 1024 0 ec eb))
+      (each 0 128
+            (lambda ((i i64))
+              (chk! "incremental append, first run"
+                    (rt-ann-add st ix (+ pts (fx* (fx+ 1024 i) 32)) 1 0 ec eb))))
+      (chk! "middle 2048" (rt-ann-add st ix (+ pts (fx* 1152 32)) 2048 0 ec eb))
+      (each 0 128
+            (lambda ((i i64))
+              (chk! "incremental append, second run"
+                    (rt-ann-add st ix (+ pts (fx* (fx+ 3200 i) 32)) 1 0 ec eb))))
+      (chk! "incremental total" (= (fld lay ix "RtAnnIndex.ntotal") total))
+      (let ((od (alloc! 64)) (ol (alloc! 128)))
+        (let ((sc (search-ctx! lay ix (+ pts (fx* 3200 32)) 16 1 32 od ol)))
+          (chk! "incremental search" (rt-ann-search st ix sc ec eb))
+          (each 0 16 (lambda ((i i64)) (chk! "self query is top" (= (g64 ol i) (fx+ 3200 i)))))
+          (let ((sd (alloc! 260)) (fd (alloc! (fx* total 4))) (sl (alloc! 520))
+                (fl (alloc! (fx* total 8))))
+            (fld! lay sc "RtAnnSearchCtx.nq" 1)
+            (fld! lay sc "RtAnnSearchCtx.ef" 65536)
+            (fld! lay sc "RtAnnSearchCtx.k" (fld lay ix "RtAnnIndex.ntotal"))
+            (fld! lay sc "RtAnnSearchCtx.out_d" fd)
+            (fld! lay sc "RtAnnSearchCtx.out_l" fl)
+            (chk! "full ranking at the largest effort"
+                  (and (rt-ann-search st ix sc ec eb) (>= (g64 fl 64) 0)))
+            (fld! lay sc "RtAnnSearchCtx.k" 65)
+            (fld! lay sc "RtAnnSearchCtx.out_d" sd)
+            (fld! lay sc "RtAnnSearchCtx.out_l" sl)
+            (chk! "bounded ranking is the full prefix"
+                  (and (rt-ann-search st ix sc ec eb) (memeq? sd fd 260) (memeq? sl fl 520)))
+            (frees! (list sd fd sl fl)))
+          (free! sc))
+        (frees! (list od ol)))
+      (fld! lay ix "RtAnnIndex.in_use" 0)
+      (rt-ann-release ix)
+      (free! pts)))
+
+  ;; The selector's single slots, on a graph where skipping one slot changes the answer.
+  (def- selector-slots! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let ((ix (zalloc! (lay-size lay "RtAnnIndex"))) (vec (alloc! 24)) (ids (alloc! 24))
+          (lev (zalloc! 12)) (l0 (alloc! 60)))
+      (setfs! vec (list 3.0 0.0 2.0 0.0 1.0 0.0))
+      (set64s! ids (list 11 22 33))
+      (set32s! l0 (list 2 1 2 0 0 2 0 2 0 0 2 0 1 0 0))
+      (fld! lay ix "RtAnnIndex.type" (lay-const lay "RT_ANN_HNSW"))
+      (fld! lay ix "RtAnnIndex.metric" (lay-const lay "RT_ANN_L2"))
+      (fld! lay ix "RtAnnIndex.d" 2)
+      (fld! lay ix "RtAnnIndex.trained" 1)
+      (fld! lay ix "RtAnnIndex.ntotal" 3)
+      (hg! lay ix "RtAnnHnsw.M" 2) (hg! lay ix "RtAnnHnsw.M0" 4) (hg! lay ix "RtAnnHnsw.efc" 8)
+      (hg! lay ix "RtAnnHnsw.max_level" 0) (hg! lay ix "RtAnnHnsw.entry" 0)
+      (hg! lay ix "RtAnnHnsw.cap" 3) (hg! lay ix "RtAnnHnsw.vec" vec)
+      (hg! lay ix "RtAnnHnsw.ids" ids) (hg! lay ix "RtAnnHnsw.levels" lev)
+      (hg! lay ix "RtAnnHnsw.link0" l0)
+      (let ((q (zalloc! 8)) (od (zalloc! 8)) (ol (alloc! 16)))
+        (set64s! ol (list -1 -1))
+        (let ((sc (search-ctx! lay ix q 1 2 3 od ol)))
+          (chk! "selector reads slot k when k is 2"
+                (and (rt-ann-search st ix sc ec eb) (= (g64 ol 0) 33) (= (g64 ol 1) 22)
+                     (f64= (gf od 0) 1.0) (f64= (gf od 1) 4.0)))
+          (pf! q 0 2.0)
+          (pf! od 0 -1.0)
+          (p64! ol 0 -1)
+          (fld! lay sc "RtAnnSearchCtx.k" 1)
+          (chk! "selector reads slot 1 when k is 1"
+                (and (rt-ann-search st ix sc ec eb) (= (g64 ol 0) 22) (f64= (gf od 0) 0.0)))
+          (free! sc))
+        (frees! (list q od ol)))
+      (free-visited! lay ix)
+      (frees! (list ix vec ids lev l0))))
+
+  ;; Mutation, concurrency and growth, in the order the fixtures expect a shared index table.
+  (def wb-toctou! ((lay (map str (list i64))) (st int) (tmp str)) -> bool (!io !fs !fs-ro !ffi)
+    (let ((ec (zalloc! 64)) (eb (zalloc! 256)) (sb (cell 0)))
+      (toctou-ivf! lay st tmp ec eb sb)
+      (let* ((img (hnsw-image! lay st tmp ec eb sb)) (orig (alloc! (sm (nth 1 img)))))
+        (memcpy! orig (nth 0 img) (nth 1 img))
+        (let ((lv0 (toctou-hnsw-mutations! lay img orig)))
+          (toctou-race! lay tmp img orig lv0))
+        (memcpy! (nth 0 img) orig (nth 1 img))
+        (materialize! lay (nth 0 img) (sm (nth 1 img)) (nth 2 img) (nth 3 img) nil t
+                      "valid HNSW materializes")
+        (frees! (list orig (nth 0 img) (nth 2 img) (nth 3 img))))
+      (guard-edges! lay)
+      (level-two! lay st tmp ec eb sb)
+      (greedy-tie! lay st ec eb)
+      (unsorted-ids! lay st tmp ec eb sb)
+      (incremental! lay st ec eb)
+      (selector-slots! lay st ec eb)
+      (frees! (list ec eb sb)))))

@@ -1,0 +1,419 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_wb_tbe.aln -- White-box embedding checks against the
+;;; production translation unit.
+;;;
+;;; Slots come from the production allocator, so its slot recycling and generations are part of what
+;;; runs, but each buffer is then replaced with an exact-size block. The pool rounds buffers up to size
+;;; classes, and that slack would hide a one-element access past bag_offsets or row_acc from Memcheck. The fixtures pin narrow-weight updates, every index width combination,
+;;; thread counts that are and are not powers of two, in-place aliasing, truncated mapped weights, and
+;;; the rollback when a second allocation fails.
+
+(module w7_wb_tbe
+  (import w7_drv_common)
+  (import w7_wb_api)
+  (import w7_wb_support)
+  (import w7_leaf_api)
+  (export wb-tbe! alloc-slot! alloc-slot-h! free-slots!)
+
+  ;; One binary32 operation, as the fixtures were built.
+  (def- fm ((a f64) (b f64)) -> f64 (f32r (* (f32r a) (f32r b))))
+  (def- fa ((a f64) (b f64)) -> f64 (f32r (+ (f32r a) (f32r b))))
+
+  ;; A production slot and its handle, then the same without the handle most fixtures don't need.
+  (def alloc-slot-h! ((lay (map str (list i64))) (st int) (dt str) (n i64) (eb int)) -> (list int) !ffi
+    (let* ((h (cell 0))
+           (slot (rt-alloc-slot st (lay-const lay dt) n h eb)))
+      (chk! "production slot allocation" (fx> slot 0))
+      (let* ((s (slot-at lay st slot))
+             (nb (sm (fld lay s "RtSlot.nbytes")))
+             (exact (zalloc! nb)))
+        (free! (fld lay s "RtSlot.host_ptr"))
+        (fld! lay s "RtSlot.host_ptr" exact)
+        (fld! lay s "RtSlot.alloc_bytes" nb))
+      (let ((v (gu64 h 0))) (free! h) (list slot v))))
+  (def alloc-slot! ((lay (map str (list i64))) (st int) (dt str) (n i64) (eb int)) -> i64 !ffi
+    (sm (nth 0 (alloc-slot-h! lay st dt n eb))))
+
+  ;; Releases slots through the production free, which recycles both the slot and its buffer.
+  (def free-slots! ((st int) (slots (list i64))) -> bool !ffi
+    (or (null slots) (progn (rt-free-slot-idx st (car slots)) (free-slots! st (cdr slots)))))
+
+  ;; The addresses of slots, for a production call that takes them in a row. A negative entry is NULL.
+  (def- addrs ((lay (map str (list i64))) (st int) (slots (list i64))) -> (list int)
+    (if (null slots)
+      nil
+      (cons (if (fx< (car slots) 0) 0 (slot-at lay st (car slots))) (addrs lay st (cdr slots)))))
+
+  ;; Fills a float slot buffer by index.
+  (def- fill-f! ((p int) (n i64) (f (fn (i64) f64 (!io !ffi)))) -> bool (!io !ffi)
+    (each 0 n (lambda ((i i64)) (pf! p i (f i)))))
+
+  ;; Zero narrow weights under a gradient of one: every weight becomes exactly the negative learning
+  ;; rate and every accumulator one, in both narrow formats. Scratch accounting has to cover the arena
+  ;; the worker actually used.
+  (def- narrow-weights! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (each 0 2
+          (lambda ((use-f16 i64))
+            (let* ((sw (alloc-slot! lay st (if (fx= use-f16 1) "DT_F16" "DT_BF16") 1200 eb))
+                   (sa (alloc-slot! lay st "DT_F32" 4 eb))
+                   (sd (alloc-slot! lay st "DT_F32" 1200 eb))
+                   (sro (alloc-slot! lay st "DT_I64" 2 eb))
+                   (si (alloc-slot! lay st "DT_I64" 4 eb))
+                   (sbo (alloc-slot! lay st "DT_I64" 5 eb))
+                   (ow (cell 0)) (oa (cell 0)) (nact (cell -1)))
+              (fill-f! (slot-ptr lay st sd) 1200 (lambda ((i i64)) 1.0))
+              (set64s! (slot-ptr lay st sro) (list 0 4))
+              (each 0 4 (lambda ((i i64)) (p64! (slot-ptr lay st si) i i)
+                                        (p64! (slot-ptr lay st sbo) i i)))
+              (p64! (slot-ptr lay st sbo) 4 4)
+              (chk! "narrow backward"
+                    (rt-bwd-core st (addrs lay st (list sw sa sd sro si sbo -1)) 4 1 300 0.25 1.0e-8
+                                 0.0 0 nil (list ow oa nact) ec eb))
+              (chk! "narrow active rows" (= (get nact) 4))
+              (let ((want (if (fx= use-f16 1) 46080 48768))
+                    (wo (slot-ptr lay st (rt-handle-slot (gu64 ow 0))))
+                    (ao (slot-ptr lay st (rt-handle-slot (gu64 oa 0)))))
+                (each 0 1200 (lambda ((i i64)) (chk! "weight is the negative learning rate"
+                                                     (fx= (g16 wo i) want))))
+                (each 0 4 (lambda ((i i64)) (chk! "accumulator is one" (f64= (gf ao i) 1.0)))))
+              (let ((min-a (w7-tbe-plan-arena-grow 0 16 4 1200 300)))
+                (chk! "scratch bytes cover the arena"
+                      (>= (rt-tbe-scratch-bytes st) (+ (lay-size lay "RtTbeScratch") min-a))))
+              (free-slots! st (list (rt-handle-slot (gu64 ow 0)) (rt-handle-slot (gu64 oa 0))
+                                    sw sa sd sro si sbo))
+              (frees! (list ow oa nact))))))
+
+  ;; One backward run over slots, returning its output handles and active count as cells the caller
+  ;; frees. Every run here uses the same rates unless it says otherwise.
+  (def- bwd! ((lay (map str (list i64))) (st int) (slots (list i64)) (bb i64) (tb i64) (dd i64)
+              (ec int) (eb int) (what str)) -> (list int) !ffi
+    (let ((ow (cell 0)) (oa (cell 0)) (nact (cell -1)))
+      (chk! what (rt-bwd-core st (addrs lay st slots) bb tb dd 0.1 0.000001 0.0 0 nil
+                              (list ow oa nact) ec eb))
+      (list ow oa nact)))
+
+  ;; Whether two runs produced the same weights and accumulators, byte for byte.
+  (def- same-output? ((lay (map str (list i64))) (st int) (a (list int)) (b (list int))
+                      (wb i64) (ab i64)) -> bool !ffi
+    (and (memeq? (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 a) 0)))
+                 (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 b) 0))) wb)
+         (memeq? (slot-ptr lay st (rt-handle-slot (gu64 (nth 1 a) 0)))
+                 (slot-ptr lay st (rt-handle-slot (gu64 (nth 1 b) 0))) ab)))
+  (def- free-run! ((st int) (r (list int))) -> bool !ffi
+    (free-slots! st (list (rt-handle-slot (gu64 (nth 0 r) 0)) (rt-handle-slot (gu64 (nth 1 r) 0))))
+    (frees! r))
+
+  ;; The pool's own thread count, after the production code has sized it for this machine.
+  (def- pool-threads ((lay (map str (list i64))) (st int)) -> i64 !ffi
+    (let ((pool (faddr lay st "RtState.pool")))
+      (rt-pool-init pool)
+      (sm (fld lay pool "RtPool.nthreads"))))
+
+  ;; Runs the pool at want threads when the machine has that many, and at its own count otherwise.
+  (def- threads! ((lay (map str (list i64))) (st int) (saved i64) (want i64)) -> bool !ffi
+    (fld! lay (faddr lay st "RtState.pool") "RtPool.nthreads" (if (fx>= saved want) want saved)))
+
+  ;; Eight tables whose last one is empty, in both index widths at once.
+  (def- mixed-fixture! ((lay (map str (list i64))) (st int) (eb int)) -> (list i64) (!io !ffi)
+    (let* ((sw (alloc-slot! lay st "DT_F32" 8192 eb)) (sa (alloc-slot! lay st "DT_F32" 256 eb))
+           (sd (alloc-slot! lay st "DT_F32" 65536 eb)) (sro64 (alloc-slot! lay st "DT_I64" 9 eb))
+           (sro32 (alloc-slot! lay st "DT_I32" 9 eb)) (si64 (alloc-slot! lay st "DT_I64" 1792 eb))
+           (si32 (alloc-slot! lay st "DT_I32" 1792 eb)) (sbo64 (alloc-slot! lay st "DT_I64" 2049 eb))
+           (sbo32 (alloc-slot! lay st "DT_I32" 2049 eb)) (k (cell 0)))
+      (fill-f! (slot-ptr lay st sw) 8192
+               (lambda ((i i64)) (fm (f64 (fx- (fxmod i 19) 9)) 0.1)))
+      (fill-f! (slot-ptr lay st sa) 256
+               (lambda ((i i64)) (fa 0.25 (fm (f64 (fxmod i 7)) 0.05))))
+      (fill-f! (slot-ptr lay st sd) 65536
+               (lambda ((i i64)) (fm (f64 (fx- (fxmod i 11) 5)) 0.2)))
+      (each 0 9 (lambda ((tb i64)) (p64! (slot-ptr lay st sro64) tb (fx* tb 32))
+                                   (p32! (slot-ptr lay st sro32) tb (fx* tb 32))))
+      (each 0 8
+            (lambda ((tb i64))
+              (each 0 256
+                    (lambda ((b i64))
+                      (p64! (slot-ptr lay st sbo64) (fx+ (fx* tb 256) b) (get k))
+                      (p32! (slot-ptr lay st sbo32) (fx+ (fx* tb 256) b) (get k))
+                      (if (fx< tb 7)
+                        (let ((idx (fxmod (fx+ (fx* tb 7) (fx* b 3)) 32)))
+                          (p64! (slot-ptr lay st si64) (sm (get k)) idx)
+                          (p32! (slot-ptr lay st si32) (sm (get k)) idx)
+                          (bump! k 1))
+                        t)))))
+      (p64! (slot-ptr lay st sbo64) 2048 (get k))
+      (p32! (slot-ptr lay st sbo32) 2048 (get k))
+      (chk! "fixture entry count" (= (get k) 1792))
+      (free! k)
+      (list sw sa sd sro64 sro32 si64 si32 sbo64 sbo32)))
+
+  ;; Scratch accounting has to be the structure, the table arena and every thread arena.
+  (def- scratch-total ((lay (map str (list i64))) (sc int) (i i64) (acc int)) -> int !ffi
+    (if (fx>= i (lay-const lay "RT_POOL_MAX_THREADS"))
+      acc
+      (scratch-total lay sc (fx+ i 1)
+                     (+ acc (fld lay (+ (faddr lay sc "RtTbeScratch.thr")
+                                        (* i (lay-size lay "RtTbeThreadArena"))
+                                        (lay-off lay "RtTbeThreadArena.arena"))
+                                 "RtTbeArena.bytes")))))
+
+  ;; One table whose rows are skewed into the first blocks, at one, two, three and eight threads, plus
+  ;; the narrow dimension that takes the production deduplication rather than a leaf.
+  (def- single-table! ((lay (map str (list i64))) (st int) (f (list i64)) (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((sro1 (alloc-slot! lay st "DT_I64" 2 eb))
+           (sbo1 (alloc-slot! lay st "DT_I64" 257 eb))
+           (si (alloc-slot! lay st "DT_I32" 1792 eb))
+           (saved (pool-threads lay st)))
+      (p64! (slot-ptr lay st sro1) 1 256)
+      (each 0 257 (lambda ((b i64)) (p64! (slot-ptr lay st sbo1) b (fx* b 7))))
+      (each 0 1792
+            (lambda ((j i64))
+              (p32! (slot-ptr lay st si) j (if (fx< j 1776) (fxmod j 16) (fx+ 16 (fxmod j 16))))))
+      (let* ((slots (list (nth 0 f) (nth 1 f) (nth 2 f) sro1 si sbo1 -1))
+             (_1 (threads! lay st saved 1))
+             (r1 (bwd! lay st slots 256 1 32 ec eb "one thread"))
+             (_2 (threads! lay st saved 2))
+             (r2 (bwd! lay st slots 256 1 32 ec eb "two threads"))
+             (_3 (threads! lay st saved 3))
+             (r3 (bwd! lay st slots 256 1 32 ec eb "three threads"))
+             (_8 (threads! lay st saved 8))
+             (r8 (bwd! lay st slots 256 1 32 ec eb "eight threads"))
+             (_r (threads! lay st saved saved)))
+        (chk! "thread counts agree"
+              (and (= (get (nth 2 r1)) 32) (= (get (nth 2 r1)) (get (nth 2 r2)))
+                   (= (get (nth 2 r1)) (get (nth 2 r3))) (= (get (nth 2 r1)) (get (nth 2 r8)))
+                   (memeq? (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r2) 0)))
+                           (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r1) 0))) 32768)
+                   (memeq? (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r3) 0)))
+                           (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r1) 0))) 32768)
+                   (memeq? (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r8) 0)))
+                           (slot-ptr lay st (rt-handle-slot (gu64 (nth 0 r1) 0))) 32768)))
+        (threads! lay st saved 1)
+        (let ((d1 (bwd! lay st slots 256 1 16 ec eb "dimension 16, one thread")))
+          (threads! lay st saved 2)
+          (let ((d2 (bwd! lay st slots 256 1 16 ec eb "dimension 16, two threads")))
+            (threads! lay st saved saved)
+            (chk! "dimension 16 thread parity"
+                  (and (= (get (nth 2 d1)) 32) (= (get (nth 2 d2)) 32)
+                       (same-output? lay st d2 d1 16384 1024)))
+            (free-run! st d1)
+            (free-run! st d2)))
+        (free-run! st r1)
+        (free-run! st r2)
+        (free-run! st r3)
+        (free-run! st r8))
+      (free-slots! st (list sro1 sbo1 si))))
+
+  ;; Two tables whose rows land on the same residues, in one index width, at every thread count.
+  ;; Returns the one-thread run so the widths can be compared with each other.
+  (def- skewed-width! ((lay (map str (list i64))) (st int) (slots (list i64)) (saved i64)
+                       (ec int) (eb int)) -> (list int) (!io !ffi)
+    (threads! lay st saved 1)
+    (let ((r1 (bwd! lay st slots 64 2 32 ec eb "skewed tables, one thread")))
+      (threads! lay st saved 2)
+      (let ((r2 (bwd! lay st slots 64 2 32 ec eb "skewed tables, two threads")))
+        (threads! lay st saved 3)
+        (let ((r3 (bwd! lay st slots 64 2 32 ec eb "skewed tables, three threads")))
+          (threads! lay st saved 8)
+          (let ((r8 (bwd! lay st slots 64 2 32 ec eb "skewed tables, eight threads")))
+            (threads! lay st saved saved)
+            (chk! "skewed tables agree at every thread count"
+                  (and (= (get (nth 2 r1)) 15) (= (get (nth 2 r2)) 15)
+                       (= (get (nth 2 r3)) 15) (= (get (nth 2 r8)) 15)
+                       (same-output? lay st r2 r1 65536 2048)
+                       (same-output? lay st r3 r1 65536 2048)
+                       (same-output? lay st r8 r1 65536 2048)))
+            (free-run! st r2) (free-run! st r3) (free-run! st r8)
+            r1)))))
+
+  ;; Residue-skewed tables in both index widths. The widths have to agree with each other as well as
+  ;; across thread counts, which is what a mask or shift mistake in one loop would break.
+  (def- skewed-tables! ((lay (map str (list i64))) (st int) (saved i64) (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((sw (alloc-slot! lay st "DT_F32" 16384 eb)) (sa (alloc-slot! lay st "DT_F32" 512 eb))
+           (sd (alloc-slot! lay st "DT_F32" 4096 eb)) (sro (alloc-slot! lay st "DT_I64" 3 eb))
+           (sbo (alloc-slot! lay st "DT_I64" 129 eb)) (si32 (alloc-slot! lay st "DT_I32" 519 eb))
+           (si64 (alloc-slot! lay st "DT_I64" 519 eb)))
+      (fill-f! (slot-ptr lay st sw) 16384
+               (lambda ((i i64)) (fm (f64 (fx- (fxmod i 13) 6)) 0.1)))
+      (fill-f! (slot-ptr lay st sa) 512
+               (lambda ((i i64)) (fa 0.5 (fm (f64 (fxmod i 5)) 0.05))))
+      (fill-f! (slot-ptr lay st sd) 4096
+               (lambda ((i i64)) (fm (f64 (fx- (fxmod i 7) 3)) 0.25)))
+      (set64s! (slot-ptr lay st sro) (list 0 112 512))
+      (each 0 64 (lambda ((b i64)) (p64! (slot-ptr lay st sbo) b (if (fx< b 7) b 7))))
+      (each 0 65 (lambda ((b i64)) (p64! (slot-ptr lay st sbo) (fx+ 64 b) (fx+ 7 (fx* b 8)))))
+      (let ((t0 (list 32 33 35 36 37 38 39)))
+        (each 0 7 (lambda ((j i64)) (p32! (slot-ptr lay st si32) j (nth j t0))
+                                    (p64! (slot-ptr lay st si64) j (nth j t0)))))
+      (each 0 512
+            (lambda ((j i64))
+              (let ((v (fx+ 32 (fx* (fxand j 7) 2))))
+                (p32! (slot-ptr lay st si32) (fx+ 7 j) v)
+                (p64! (slot-ptr lay st si64) (fx+ 7 j) v))))
+      (let ((r32 (skewed-width! lay st (list sw sa sd sro si32 sbo -1) saved ec eb)))
+        (let ((r64 (skewed-width! lay st (list sw sa sd sro si64 sbo -1) saved ec eb)))
+          (chk! "skewed widths agree" (same-output? lay st r64 r32 65536 2048))
+          (free-run! st r64))
+        (free-run! st r32))
+      (free-slots! st (list sw sa sd sro sbo si32 si64))))
+
+  ;; Mixed index widths against all-64-bit, then the thread-count cases that reuse the fixture.
+  (def- mixed-widths! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let ((f (mixed-fixture! lay st eb)))
+      (let* ((r0 (bwd! lay st (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 5 f) (nth 7 f) -1)
+                       256 8 32 ec eb "all 64-bit"))
+             (r1 (bwd! lay st (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 4 f) (nth 5 f) (nth 7 f) -1)
+                       256 8 32 ec eb "32-bit row offsets"))
+             (r2 (bwd! lay st (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 6 f) (nth 8 f) -1)
+                       256 8 32 ec eb "32-bit bag offsets")))
+        (chk! "mixed widths active rows"
+              (and (= (get (nth 2 r0)) 224) (= (get (nth 2 r1)) (get (nth 2 r0)))
+                   (= (get (nth 2 r2)) (get (nth 2 r0)))))
+        (chk! "32-bit row offsets match" (same-output? lay st r1 r0 32768 1024))
+        (chk! "32-bit bag offsets match" (same-output? lay st r2 r0 32768 1024))
+        (let* ((sc (fld lay st "RtState.tbe_scratch"))
+               (tables (fld lay (faddr lay sc "RtTbeScratch.tables") "RtTbeArena.bytes")))
+          (chk! "scratch bytes account for everything"
+                (and (>= tables 1152)
+                     (= (rt-tbe-scratch-bytes st)
+                        (scratch-total lay sc 0 (+ (lay-size lay "RtTbeScratch") tables))))))
+        (let ((saved (pool-threads lay st)))
+          (single-table! lay st f ec eb)
+          (skewed-tables! lay st saved ec eb))
+        (free-run! st r0)
+        (free-run! st r1)
+        (free-run! st r2))
+      (free-slots! st f)))
+
+  ;; Per-sample weights that alias the accumulators, updated in place by a worker that owns two tables
+  ;; in turn. The second table reads what the first one wrote, so the order is the whole test.
+  (def- aliasing! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((sw (alloc-slot! lay st "DT_F32" 65536 eb)) (sa (alloc-slot! lay st "DT_F32" 2048 eb))
+           (sd (alloc-slot! lay st "DT_F32" 8192 eb)) (sro (alloc-slot! lay st "DT_I64" 5 eb))
+           (si (alloc-slot! lay st "DT_I64" 512 eb)) (sbo (alloc-slot! lay st "DT_I64" 257 eb))
+           (sp (alloc-slot! lay st "DT_F32" 2048 eb)) (saved (pool-threads lay st)))
+      (fill-f! (slot-ptr lay st sw) 65536 (lambda ((i i64)) 1.0))
+      (each 0 2048
+            (lambda ((i i64))
+              (pf! (slot-ptr lay st sa) i (fa 0.5 (fm 0.01 (f64 (fxmod i 64)))))
+              (pf! (slot-ptr lay st sp) i (gf (slot-ptr lay st sa) i))))
+      (fill-f! (slot-ptr lay st sd) 8192 (lambda ((i i64)) 2.0))
+      (each 0 5 (lambda ((i i64)) (p64! (slot-ptr lay st sro) i (fx* i 512))))
+      (each 0 257 (lambda ((i i64)) (p64! (slot-ptr lay st sbo) i (fx* i 2))))
+      (each 0 128 (lambda ((k i64)) (p64! (slot-ptr lay st si) k (fx+ 256 k))))
+      (each 128 512 (lambda ((k i64)) (p64! (slot-ptr lay st si) k (fxmod k 128))))
+      (threads! lay st saved 2)
+      (let ((ow (cell 0)) (oa (cell 0)) (ref (cell -1)) (ip (cell -1)))
+        (chk! "aliasing reference"
+              (rt-bwd-core st (addrs lay st (list sw sa sd sro si sbo sp)) 64 4 32 0.2 0.000001 0.0
+                           0 nil (list ow oa ref) ec eb))
+        (chk! "aliasing in place"
+              (rt-bwd-core st (addrs lay st (list sw sa sd sro si sbo sa)) 64 4 32 0.2 0.000001 0.0
+                           0 t (list 0 0 ip) ec eb))
+        (threads! lay st saved saved)
+        (chk! "aliasing parity"
+              (and (= (get ip) (get ref))
+                   (memeq? (slot-ptr lay st sw) (slot-ptr lay st (rt-handle-slot (gu64 ow 0))) 262144)
+                   (memeq? (slot-ptr lay st sa) (slot-ptr lay st (rt-handle-slot (gu64 oa 0))) 8192)))
+        (free-slots! st (list (rt-handle-slot (gu64 ow 0)) (rt-handle-slot (gu64 oa 0))))
+        (frees! (list ow oa ref ip)))
+      (free-slots! st (list sw sa sd sro si sbo sp))))
+
+  ;; One truncated-weights run. The outputs have to stay zero, because a caller that saw a handle
+  ;; would free or read a slot the production code already rolled back.
+  (def- truncated-run! ((lay (map str (list i64))) (st int) (psw i64) (nnz i64) (parallel i64)
+                        (ec int) (eb int)) -> bool (!io !ffi)
+    (let* ((tb (if (fx= parallel 1) 2 1)) (dd (if (fx= parallel 1) 32 4)) (bb (fx/ nnz tb))
+           (sw (alloc-slot! lay st "DT_F32" (fx* tb (fx* 64 dd)) eb))
+           (sa (alloc-slot! lay st "DT_F32" (fx* tb 64) eb))
+           (sd (alloc-slot! lay st "DT_F32" (fx* bb (fx* tb dd)) eb))
+           (sro (alloc-slot! lay st "DT_I64" (fx+ tb 1) eb))
+           (si (alloc-slot! lay st "DT_I64" (fx* tb bb) eb))
+           (sbo (alloc-slot! lay st "DT_I64" (fx+ (fx* tb bb) 1) eb))
+           (ow (cell 0)) (oa (cell 0)) (nact (cell -1)))
+      (each 0 (fx+ tb 1) (lambda ((i i64)) (p64! (slot-ptr lay st sro) i (fx* i 64))))
+      (each 0 (fx* tb bb) (lambda ((i i64)) (p64! (slot-ptr lay st si) i (fxmod i 64))))
+      (each 0 (fx+ (fx* tb bb) 1) (lambda ((i i64)) (p64! (slot-ptr lay st sbo) i i)))
+      (ffi-write-u8 ec 0 0)
+      (chk! "truncated mapped weights"
+            (and (not (rt-bwd-core st (addrs lay st (list sw sa sd sro si sbo psw)) bb tb dd 0.1
+                                   0.000001 0.0 0 nil (list ow oa nact) ec eb))
+                 (equal (err-code ec) "ERR_IO") (= (gu64 ow 0) 0) (= (gu64 oa 0) 0)))
+      (free-slots! st (list sw sa sd sro si sbo))
+      (frees! (list ow oa nact))))
+
+  ;; Mapped per-sample weights truncated to one page, in the backward pass at one and several threads
+  ;; and in the quantized forward pass. The slot is written by hand because no production call hands
+  ;; out a mapping whose file has already shrunk.
+  (def- truncated-weights! ((lay (map str (list i64))) (st int) (tmp str) (ec int) (eb int)) -> bool (!io !fs !fs-ro !ffi)
+    (let* ((pg (page-size)) (fsz (fx* 2 pg)) (n (fx/ fsz 4)) (path (cat tmp "/t06_psw.bin"))
+           (fd (fd-open path (+ 2 4 16) 384)))
+      (chk! "truncated weights file" (fx>= fd 0))
+      (let ((buf (alloc! fsz)))
+        (fill-f! buf n (lambda ((i i64)) 1.0))
+        (chk! "truncated weights write" (rt-write-file-all fd buf fsz))
+        (free! buf))
+      (let ((mp (c-mmap fsz 1 (lay-const lay "MAP_SHARED") fd)))
+        (chk! "truncated weights mapping" (and (> mp 0) (< mp 18446744073709547520)))
+        (chk! "truncate weights" (fx= (fd-ftruncate fd pg) 0))
+        (fd-close fd)
+        ;; Claim a slot the allocator has not used. Its free list holds released slots, so the next
+        ;; untouched one is the only index this fixture can take without stepping on a live slot.
+        (let* ((psw (fx+ (sm (fld lay st "RtState.last_new_slot")) 1))
+               (_ (fld! lay st "RtState.last_new_slot" psw))
+               (s (slot-at lay st psw)) (nnz (fx+ (fx/ pg 4) 16)))
+          (fld! lay s "RtSlot.in_use" 1)
+          (fld! lay s "RtSlot.gen" 1)
+          (fld! lay s "RtSlot.dtype" (lay-const lay "DT_F32"))
+          (fld! lay s "RtSlot.numel" n)
+          (fld! lay s "RtSlot.nbytes" fsz)
+          (fld! lay s "RtSlot.host_ptr" mp)
+          (fld! lay s "RtSlot.is_mmap" 1)
+          (truncated-run! lay st psw nnz 0 ec eb)
+          (truncated-run! lay st psw nnz 1 ec eb)
+          (let* ((sqd (alloc-slot! lay st "DT_U8" 512 eb)) (sqp (alloc-slot! lay st "DT_F32" 128 eb))
+                 (sqro (alloc-slot! lay st "DT_I64" 2 eb)) (sqi (alloc-slot! lay st "DT_I64" nnz eb))
+                 (sqbo (alloc-slot! lay st "DT_I64" (fx+ nnz 1) eb)) (oq (cell 0)))
+            (p64! (slot-ptr lay st sqro) 1 64)
+            (each 0 nnz (lambda ((i i64)) (p64! (slot-ptr lay st sqi) i (fxmod i 64))))
+            (each 0 (fx+ nnz 1) (lambda ((i i64)) (p64! (slot-ptr lay st sqbo) i i)))
+            (ffi-write-u8 ec 0 0)
+            (chk! "quantized forward over truncated weights"
+                  (and (not (rt-quant-fwd st (addrs lay st (list sqd sqp sqro sqi sqbo psw)) nnz 1 8
+                                          8 0 oq ec eb))
+                       (equal (err-code ec) "ERR_IO") (= (gu64 oq 0) 0)))
+            (free-slots! st (list sqd sqp sqro sqi sqbo))
+            (free! oq))
+          (c-munmap mp fsz)
+          (memset! s 0 (lay-size lay "RtSlot"))))
+      (sys-unlink path)
+      t))
+
+  ;; The second allocation of a quantized pack fails, so the first slot has to go back and its handle
+  ;; has to be cleared. Draining the host pool first is what makes the production allocator ask the
+  ;; system at all; with a pooled buffer waiting, there would be no call to fail.
+  (def- quant-pack-rollback! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> bool (!io !ffi)
+    (let ((spw (alloc-slot! lay st "DT_F32" 32 eb)) (pqh (cell 999)) (pph (cell 999)))
+      (fill-f! (slot-ptr lay st spw) 32 (lambda ((i i64)) (fm (f64 i) 0.25)))
+      (rt-host-pool-drain st)
+      (let ((expect (let ((head (fld lay st "RtState.free_slot_head")))
+                      (if (not (= head 0)) (sm head)
+                        (fx+ (sm (fld lay st "RtState.last_new_slot")) 1)))))
+        (ffi-write-u8 ec 0 0)
+        (w7-word-set 0 2)
+        (let ((ok (rt-quant-pack st (slot-at lay st spw) 4 8 8 pqh pph ec eb)))
+          (w7-word-set 0 0)
+          (chk! "quantized pack rolls back"
+                (and (not ok) (equal (err-code ec) "ERR_OOM") (= (gu64 pqh 0) 0)
+                     (= (fld lay (slot-at lay st expect) "RtSlot.in_use") 0)
+                     (= (fld lay (slot-at lay st expect) "RtSlot.host_ptr") 0)))))
+      (free-slots! st (list spw))
+      (frees! (list pqh pph))))
+
+  ;; Every embedding fixture, in the order they expect a shared state and pool.
+  (def wb-tbe! ((lay (map str (list i64))) (st int) (tmp str)) -> bool (!io !fs !fs-ro !ffi)
+    (let ((ec (zalloc! 64)) (eb (zalloc! 256)))
+      (narrow-weights! lay st ec eb)
+      (mixed-widths! lay st ec eb)
+      (aliasing! lay st ec eb)
+      (truncated-weights! lay st tmp ec eb)
+      (quant-pack-rollback! lay st ec eb)
+      (frees! (list ec eb)))))

@@ -1,0 +1,146 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_drv_common.aln -- Shared foreign-memory helpers for
+;;; the Pure-Alien TBE and ANN leaf and white-box drivers.
+;;;
+;;; Every buffer a leaf or a production function receives is its own exact-size malloc or calloc block.
+;;; That is deliberate: Memcheck can then report a one-byte access past any one buffer, which packing
+;;; several buffers into one mapping or arena would hide. A mutable scalar is an eight-byte cell of its
+;;; own, so an output parameter also has exactly the room its C type claims.
+
+(module w7_drv_common
+  (export chk! alloc! zalloc! free! frees! cell cell32 get put! bump! g64 p64! gu64 g32 p32! gu32 pu32!
+          g16 p16! g8 p8! gf pf! fbits pbits! set64s! set32s! setfs! set8s! memset! memcpy! memeq?
+          bstr cstr rstr each sm s64 u32-of f32r nxt hlen sort! now-ms)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+  ;; Raises unless ok holds; the driver entry point reports the message and exits nonzero.
+  (def chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " msg))))
+
+  ;; Exact-size malloc and calloc blocks; either fails the run rather than returning NULL to a check
+  ;; that would then test something other than what it names. A zero size still gets one byte.
+  (def alloc! ((n i64)) -> int !ffi
+    (let ((p (c-malloc (if (fx> n 0) n 1)))) (chk! "malloc" (not (= p 0))) p))
+  (def zalloc! ((n i64)) -> int !ffi
+    (let ((p (c-calloc 1 (if (fx> n 0) n 1)))) (chk! "calloc" (not (= p 0))) p))
+
+  ;; Frees one block, or every block in a list. free(NULL) is fine, so a block a check never made may
+  ;; stay in the list.
+  (def free! ((p int)) -> bool !ffi (c-free p) t)
+  (def frees! ((ps (list int))) -> bool !ffi
+    (or (null ps) (progn (c-free (car ps)) (frees! (cdr ps)))))
+
+  ;; An eight-byte cell holding v, and a four-byte one. These serve both as mutable locals and as the
+  ;; output parameters of production functions.
+  (def cell ((v int)) -> int !ffi (let ((p (alloc! 8))) (ffi-write-i64 p 0 v) p))
+  (def cell32 ((v int)) -> int !ffi (let ((p (alloc! 4))) (p32! p 0 v) p))
+  (def get ((c int)) -> int !ffi (ffi-read-i64 c 0))
+  (def put! ((c int) (v int)) -> bool !ffi (ffi-write-i64 c 0 v) t)
+  (def bump! ((c int) (d int)) -> bool !ffi (put! c (+ (get c) d)))
+
+  ;; Element i of a buffer of 64-bit, 32-bit, 16-bit or 8-bit integers, or of floats. Stores wrap a
+  ;; value to the element width, as a C store through that type does.
+  (def g64 ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+  (def p64! ((p int) (i i64) (v int)) -> bool !ffi (ffi-write-i64 p (fx* i 8) v) t)
+  (def gu64 ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* i 8)))
+  (def g32 ((p int) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* i 4)))
+  (def p32! ((p int) (i i64) (v int)) -> bool !ffi
+    (let ((w (u64-and v 4294967295)))
+      (ffi-write-i32 p (fx* i 4) (if (>= w 2147483648) (- w 4294967296) w)) t))
+  (def gu32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+  (def pu32! ((p int) (i i64) (v int)) -> bool !ffi (p32! p i v))
+  (def g16 ((p int) (i i64)) -> i64 !ffi (ffi-read-u16 p (fx* i 2)))
+  (def p16! ((p int) (i i64) (v int)) -> bool !ffi (ffi-write-u16 p (fx* i 2) (u64-and v 65535)) t)
+  (def g8 ((p int) (i i64)) -> i64 !ffi (ffi-read-u8 p i))
+  (def p8! ((p int) (i i64) (v int)) -> bool !ffi (ffi-write-u8 p i (u64-and v 255)) t)
+  (def gf ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+  (def pf! ((p int) (i i64) (x f64)) -> bool !ffi (ffi-write-f32 p (fx* i 4) x) t)
+  (def fbits ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+  (def pbits! ((p int) (i i64) (v int)) -> bool !ffi (p32! p i v))
+
+  ;; Stores a list of literals from element i on. The caller sized the block for the whole list.
+  (def set64s-from! ((p int) (i i64) (xs (list int))) -> bool !ffi
+    (or (null xs) (progn (p64! p i (car xs)) (set64s-from! p (fx+ i 1) (cdr xs)))))
+  (def set64s! ((p int) (xs (list int))) -> bool !ffi (set64s-from! p 0 xs))
+  (def set32s-from! ((p int) (i i64) (xs (list int))) -> bool !ffi
+    (or (null xs) (progn (p32! p i (car xs)) (set32s-from! p (fx+ i 1) (cdr xs)))))
+  (def set32s! ((p int) (xs (list int))) -> bool !ffi (set32s-from! p 0 xs))
+  (def setfs-from! ((p int) (i i64) (xs (list f64))) -> bool !ffi
+    (or (null xs) (progn (pf! p i (car xs)) (setfs-from! p (fx+ i 1) (cdr xs)))))
+  (def setfs! ((p int) (xs (list f64))) -> bool !ffi (setfs-from! p 0 xs))
+  (def set8s-from! ((p int) (i i64) (xs (list int))) -> bool !ffi
+    (or (null xs) (progn (p8! p i (car xs)) (set8s-from! p (fx+ i 1) (cdr xs)))))
+  (def set8s! ((p int) (xs (list int))) -> bool !ffi (set8s-from! p 0 xs))
+
+  ;; Byte fills, copies and equality over exact extents.
+  (def memset! ((p int) (v i64) (n i64)) -> bool !ffi (ffi-memset p v n) t)
+  (def memcpy! ((dst int) (src int) (n int)) -> bool !ffi (c-memcpy dst src n) t)
+  (def memeq? ((a int) (b int) (n int)) -> bool !ffi (fx= (c-memcmp a b n) 0))
+
+  ;; A block holding exactly the bytes of s, with no terminator, for a leaf that takes a length: a
+  ;; leaf reading past that length reads past the block. cstr adds the terminator a C path needs.
+  (def bstr ((s str)) -> int !ffi
+    (let ((p (alloc! (len s)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) 0) p))
+  (def cstr ((s str)) -> int !ffi
+    (let ((p (zalloc! (fx+ (len s) 1)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) 0) p))
+  (def rstr ((p int) (cap i64)) -> str !ffi (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
+
+  ;; Calls f on i = lo .. hi-1, in order. Draws from a seeded generator therefore happen in the order
+  ;; the source writes them.
+  (def each ((lo i64) (hi i64) (f (fn (i64) any (!io !ffi)))) -> bool (!io !ffi)
+    (if (fx>= lo hi) t (progn (f lo) (each (fx+ lo 1) hi f))))
+
+  ;; A word the caller knows is a small count or index, as a fixnum. Anything else is a bug in the
+  ;; driver rather than a case to paper over, so it fails the run.
+  (def sm ((x int)) -> i64 (if (fixnump x) (fx+ x 0) (error "FAIL: driver value is not small")))
+
+  ;; A 64-bit word read as signed, the low 32 bits of a word, and a double rounded to binary32.
+  (def s64 ((x int)) -> int (u64->i64 x))
+  (def u32-of ((x int)) -> int (u64-and x 4294967295))
+  (def f32r ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; The next splitmix64 word of the generator in cell rng. The seed and the number of draws match
+  ;; the driver this replaces. C left the order of draws inside one call unspecified, so Alien fixes
+  ;; that part in source order instead of inheriting a compiler's choice.
+  (def nxt ((rng int)) -> int !ffi
+    (let* ((z0 (u64+ (gu64 rng 0) 11400714819323198485))
+           (_s (ffi-write-u64 rng 0 z0))
+           (z1 (u64* (u64-xor z0 (u64-shr z0 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+      (u64-xor z2 (u64-shr z2 31))))
+
+  ;; One hostile length: negative, zero, short, or the largest value a signed 64-bit word holds.
+  (def hlen ((rng int)) -> int !ffi
+    (nth (sm (u64-rem (nxt rng) 10))
+         (list -1 -9223372036854775808 -100 0 1 7 15 64 1024 9223372036854775807)))
+
+  ;; Insertion sort of n elements of es bytes at p, by a comparator that is negative when its first
+  ;; element belongs first. The reference orders here hold at most a few hundred elements, and an
+  ;; obvious sort makes the expected order easy to trust.
+  (def sort-shift! ((p int) (es i64) (tmp int) (cmp (fn (int int) i64 (!io !ffi))) (j i64)) -> i64 (!io !ffi)
+    (if (or (fx<= j 0) (fx<= (cmp (+ p (fx* (fx- j 1) es)) tmp) 0))
+      j
+      (progn (memcpy! (+ p (fx* j es)) (+ p (fx* (fx- j 1) es)) es)
+             (sort-shift! p es tmp cmp (fx- j 1)))))
+  (def sort! ((p int) (n i64) (es i64) (cmp (fn (int int) i64 (!io !ffi)))) -> bool (!io !ffi)
+    (let ((tmp (alloc! es)))
+      (each 1 n
+            (lambda ((i i64))
+              (memcpy! tmp (+ p (fx* i es)) es)
+              (memcpy! (+ p (fx* (sort-shift! p es tmp cmp i) es)) tmp es)))
+      (free! tmp)))
+
+  ;; Monotonic milliseconds. clk is the host's CLOCK_MONOTONIC, which the runner names because its
+  ;; value differs between Linux and macOS.
+  (def now-ms ((clk i64)) -> f64 !ffi
+    (let ((ts (zalloc! 16)))
+      (c-clock clk ts)
+      (let ((ms (+ (* (f64 (ffi-read-i64 ts 0)) 1000.0)
+                   (* (f64 (ffi-read-i64 ts 8)) 0.000001))))
+        (free! ts)
+        ms))))

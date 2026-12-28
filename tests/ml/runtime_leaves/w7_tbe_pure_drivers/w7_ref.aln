@@ -1,0 +1,70 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_ref.aln -- Independent references the leaf driver
+;;; checks the freestanding leaves against: a bit-at-a-time CRC32C, Philox 4x32-10, and stochastic
+;;; rounding to binary16.
+;;;
+;;; These share no code with the leaves. The CRC reference shifts one bit at a time where the leaf uses
+;;; four precomputed tables, and the other two follow their published definitions directly, so a leaf
+;;; that drifts from its definition fails here rather than agreeing with itself.
+
+(module w7_ref
+  (import w7_drv_common)
+  (export ref-crc32c ref-philox! ref-f16-sr)
+
+  ;; Eight shifts of the reflected Castagnoli polynomial.
+  (def- crc-bits ((crc int) (b i64)) -> int
+    (if (fx= b 8)
+      crc
+      (crc-bits (u64-xor (u64-shr crc 1)
+                         (u64-and 2197175160 (if (= (u64-and crc 1) 0) 0 4294967295)))
+                (fx+ b 1))))
+
+  ;; CRC32C of the n bytes at p, continuing from crc.
+  (def- crc-from ((crc int) (p int) (i i64) (n i64)) -> int !ffi
+    (if (fx>= i n) crc (crc-from (crc-bits (u64-xor crc (g8 p i)) 0) p (fx+ i 1) n)))
+  (def ref-crc32c ((crc int) (p int) (n i64)) -> int !ffi (crc-from crc p 0 n))
+
+  ;; One Philox round over the four words at c, under key (k0, k1), then the remaining rounds with the
+  ;; key advanced by its two Weyl constants.
+  (def- philox-rounds! ((c int) (k0 int) (k1 int) (i i64)) -> bool !ffi
+    (if (fx= i 10)
+      t
+      (let* ((a (* 3528531795 (gu32 c 0)))
+             (b (* 3449720151 (gu32 c 2)))
+             (n0 (u32-of (u64-xor (u64-xor (u64-shr b 32) (gu32 c 1)) k0)))
+             (n2 (u32-of (u64-xor (u64-xor (u64-shr a 32) (gu32 c 3)) k1))))
+        (pu32! c 1 b)
+        (pu32! c 3 a)
+        (pu32! c 0 n0)
+        (pu32! c 2 n2)
+        (philox-rounds! c (u32-of (+ k0 2654435769)) (u32-of (+ k1 3144134277)) (fx+ i 1)))))
+
+  ;; Philox 4x32-10 of counter (c0..c3) under key (k0, k1), into the four words at c.
+  (def ref-philox! ((c int) (c0 int) (c1 int) (c2 int) (c3 int) (k0 int) (k1 int)) -> bool !ffi
+    (set32s! c (list c0 c1 c2 c3))
+    (philox-rounds! c (u32-of k0) (u32-of k1) 0))
+
+  ;; The subnormal and tiny end of stochastic rounding, where the reference scales the value up and
+  ;; compares the fraction it loses with the random word. Every step rounds to binary32, because the
+  ;; value the leaf sees is a binary32 and a double here would disagree at the boundaries.
+  (def- f16-sr-tiny ((s16 int) (au int) (r int)) -> int
+    (let* ((sc (f32r (* (f32-bits->f64 au) 16777216.0)))
+           (q (f64->int sc))
+           (fr (f32r (- sc (f32r (f64 q)))))
+           (ur (f32r (* (f32r (f64 (u64-shr r 8))) (f32r (/ 1.0 16777216.0))))))
+      (u64-or s16 (u64-and (if (f64< ur fr) (+ q 1) q) 65535))))
+
+  ;; Binary16 bits for the binary32 bits u, rounded stochastically by random word r. Infinities and
+  ;; NaNs keep their kind, values past the binary16 range become infinity, and a normal value adds the
+  ;; low bits of r before it drops thirteen mantissa bits.
+  (def ref-f16-sr ((u int) (r int)) -> int
+    (let ((s16 (u64-and (u64-shr u 16) 32768)) (au (u64-and u 2147483647)))
+      (cond
+        ((>= au 2139095040) (if (= au 2139095040) (u64-or s16 31744) 32256))
+        ((= au 0) s16)
+        ((>= au 1199570944) (u64-or s16 31744))
+        ((>= au 947912704)
+         (let* ((rd (+ au (u64-and r 8191))) (e (u64-and (u64-shr rd 23) 255)))
+           (if (>= e 143)
+             (u64-or s16 31744)
+             (u64-or (u64-or s16 (u64-shl (- e 112) 10)) (u64-and (u64-shr rd 13) 1023)))))
+        (t (f16-sr-tiny s16 au r))))))

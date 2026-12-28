@@ -1,0 +1,208 @@
+;;; tests/ml/runtime_leaves/w7_tbe_pure_drivers/w7_wb_driver.aln -- Program that runs the white-box
+;;; TBE and ANN checks against the production translation unit.
+;;;
+;;;   w7_wb_driver <tmpdir> <layout> [sigaltstack]
+;;;
+;;; The layout comes from the DWARF of the object the runner just compiled. This file also holds the
+;;; allocation stand-in the production object calls, which is how one fixture fails a chosen
+;;; allocation without a test version of the allocator.
+
+(import str :as s)
+(import w7_drv_common)
+(import w7_wb_api)
+(import w7_wb_support)
+(import w7_wb_ann)
+(import w7_wb_tbe)
+
+;; posix_memalign for the production object, which the runner renamed to this name when it compiled
+;; ext/ml/alien_ml_rt.c. Ordinarily this is the real call. When the driver has armed the countdown in
+;; w7_host_state.als, the allocation it reaches fails with ENOMEM, which is the only way to reach a
+;; rollback that a pooled buffer would otherwise hide.
+(def memalign-hook ((out int) (align int) (n int)) -> i64 !ffi
+  (let ((left (w7-word 0)))
+    (if (> left 0)
+      (progn (w7-word-set 0 (- left 1))
+             (if (= left 1) 12 (c-posix-memalign out align n)))
+      (c-posix-memalign out align n))))
+(export-c "w7_test_posix_memalign" memalign-hook ((out c-ptr) (align u64) (n u64)) -> i32 :on-error 12)
+
+;; The exact-size Memcheck build routes production malloc here, so the same countdown can fail the
+;; second slot allocation of the rollback fixture. ASan poison calls are no-ops because Memcheck,
+;; not ASan, is watching the exact blocks.
+(def malloc-hook ((n int)) -> int !ffi
+  (let ((left (w7-word 0)))
+    (if (> left 0)
+      (progn (w7-word-set 0 (- left 1)) (if (= left 1) 0 (c-malloc-real n)))
+      (c-malloc-real n))))
+(export-c "w7_test_malloc" malloc-hook ((n u64)) -> c-ptr :on-error 0)
+(def asan-noop ((a int) (n int)) -> bool t)
+(export-c "w7_asan_poison" asan-noop ((a c-ptr) (n u64)) -> void)
+(export-c "w7_asan_unpoison" asan-noop ((a c-ptr) (n u64)) -> void)
+
+;; The i-th argument, or the empty string.
+(def- arg ((argc i64) (argv int) (i i64)) -> str !ffi
+  (if (fx< i argc) (rstr (ffi-read-ptr argv (fx* i 8)) 4096) ""))
+
+;; A string of n copies of one byte, for the overlong tokens.
+(def- repeat-loop ((sb !strbuf) (b i64) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+(def- repeat-byte ((b i64) (n i64)) -> str (repeat-loop (strbuf-new n) b n))
+
+;; The alternate signal stack, when the runner asks for one. The SIGBUS guard requests SA_ONSTACK; a
+;; kernel delivers on the normal stack when the host installed none, and the native runs keep covering
+;; that fallback. Valgrind instead reports that it cannot extend the main stack during signal delivery
+;; at many argument and environment sizes, then kills the process before the handler runs, so its run
+;; supplies the stack the guard asked for.
+(def- sigalt! ((lay (map str (list i64))) (want bool)) -> (list int) !ffi
+  (if (not want)
+    (list 0 0)
+    (let ((stack (alloc! 131072)) (ss (zalloc! (lay-size lay "stack_t"))))
+      (fld! lay ss "stack_t.ss_sp" stack)
+      (fld! lay ss "stack_t.ss_size" 131072)
+      (chk! "sigaltstack" (fx= (c-sigaltstack ss) 0))
+      (list stack ss))))
+
+;; A file of one page plus sixteen bytes, mapped and then truncated to the page. The guarded CRC has
+;; to catch the fault cleanly.
+(def- truncated-probe! ((lay (map str (list i64))) (tmp str)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((pg (page-size)) (fsz (fx+ pg 16)) (path (cat tmp "/c1_trunc.ann"))
+         (fd (fd-open path (+ 2 4 16) 384)))
+    (chk! "truncation fixture" (fx>= fd 0))
+    (let ((buf (alloc! fsz)))
+      (memset! buf 90 fsz)
+      (chk! "write one page plus sixteen" (rt-write-file-all fd buf fsz))
+      (let ((mp (c-mmap fsz 1 (lay-const lay "MAP_PRIVATE") fd)))
+        (chk! "map one page plus sixteen" (and (> mp 0) (< mp 18446744073709547520)))
+        (chk! "truncate to the page" (fx= (fd-ftruncate fd pg) 0))
+        (fd-close fd)
+        (let ((pr (zalloc! (lay-size lay "RtAnnCrcProbe"))))
+          (fld! lay pr "RtAnnCrcProbe.b" mp)
+          (fld! lay pr "RtAnnCrcProbe.fsz" fsz)
+          (chk! "SIGBUS caught cleanly" (not (rt-ann-read-crc-guarded pr)))
+          (free! pr))
+        (c-munmap mp fsz))
+      (free! buf))
+    (sys-unlink path)
+    t))
+
+;; Enables or disables floating-point traps where the C library offers it. macOS does not, and the
+;; checks below still have to refuse the same values there.
+(def- fp-traps! ((lay (map str (list i64))) (name str)) -> bool !ffi
+  (let ((f (c-dlsym (lay-const lay "RTLD_DEFAULT") name)))
+    (if (= f 0)
+      nil
+      (progn (call-c-fn (c-fn (i32) -> i32) f (lay-const lay "FE_TRAPS")) t))))
+
+;; A learning rate, a decay and an epsilon that must all be refused before any arithmetic can trap.
+;; Returns the handle of the gradient slot, which the dispatch checks reuse.
+(def- fp-boundaries! ((lay (map str (list i64))) (st int) (ec int) (eb int)) -> int (!io !ffi)
+  (let* ((sw (alloc-slot! lay st "DT_F32" 16 eb)) (sa (alloc-slot! lay st "DT_F32" 4 eb))
+         (made (alloc-slot-h! lay st "DT_F32" 4 eb)) (sd (sm (nth 0 made)))
+         (sro (alloc-slot! lay st "DT_I64" 2 eb)) (si (alloc-slot! lay st "DT_I64" 1 eb))
+         (sbo (alloc-slot! lay st "DT_I64" 2 eb))
+         (slots (list (slot-at lay st sw) (slot-at lay st sa) (slot-at lay st sd)
+                      (slot-at lay st sro) (slot-at lay st si) (slot-at lay st sbo) 0)))
+    (p64! (slot-ptr lay st sro) 1 4)
+    (p64! (slot-ptr lay st sbo) 1 1)
+    (let ((armed (not (= (c-dlsym (lay-const lay "RTLD_DEFAULT") "feenableexcept") 0))))
+      (if armed
+        (progn (c-feclearexcept (lay-const lay "FE_ALL_EXCEPT")) (fp-traps! lay "feenableexcept"))
+        nil)
+      (chk! "huge learning rate"
+            (and (not (rt-bwd-ex st slots 1 1 4 1.0e300 0.000001 0.0 ec eb))
+                 (equal (err-code ec) "ERR_INVALID_ARG")))
+      (chk! "huge decay"
+            (and (not (rt-bwd-ex st slots 1 1 4 0.01 0.000001 1.0e300 ec eb))
+                 (equal (err-code ec) "ERR_INVALID_ARG")))
+      (chk! "epsilon at the boundary"
+            (and (not (rt-bwd-ex st slots 1 1 4 0.01 (bits->f64 3931642474694443008) 0.0 ec eb))
+                 (equal (err-code ec) "ERR_INVALID_ARG")))
+      (if armed
+        (progn (fp-traps! lay "fedisableexcept") (c-feclearexcept (lay-const lay "FE_ALL_EXCEPT")))
+        0))
+    (nth 1 made)))
+
+;; One dispatcher call over fresh token blocks.
+(def- dispatch! ((st int) (verb str) (words (list str)) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((v (cstr verb)) (toks (tokens! words)))
+    (let ((r (rt-ann-dispatch-impl st v (car toks) (length words) pay 256 ec eb)))
+      (free-tokens! toks)
+      (free! v)
+      r)))
+
+;; Request parsing through the production dispatcher: a dimension that used to wrap into range,
+;; tokens past two kibibytes, negative zero, and empty option values.
+(def- dispatch-checks! ((lay (map str (list i64))) (st int) (grad int) (ec int) (eb int)) -> bool (!io !ffi)
+  (let ((pay (zalloc! 256)))
+    (chk! "dispatch overflow"
+          (and (fx= (dispatch! st "ANN_CREATE"
+                               (list "1" "0" "ANN_CREATE" "flat" "l2" "922337203685477580816")
+                               pay ec eb)
+                    -1)
+               (equal (err-code ec) "ERR_INVALID_ARG")))
+    (chk! "overlong type is a parse error"
+          (and (fx= (dispatch! st "ANN_CREATE"
+                               (list "1" "0" "ANN_CREATE" (repeat-byte 120 3000) "l2" "4")
+                               pay ec eb)
+                    -1)
+               (equal (err-code ec) "ERR_PARSE")))
+    (chk! "long options and negative zero"
+          (fx= (dispatch! st "ANN_CREATE"
+                          (list "1" "0" "ANN_CREATE" "flat" "l2" "4" "seed=-0" "iters=-0"
+                                (cat "seed=" (repeat-byte 48 2490)))
+                          pay ec eb)
+               1))
+    (let ((ihs (rstr pay 256)) (qhs (cat "h:" (str grad))))
+      (chk! "add one through the dispatcher"
+            (fx= (dispatch! st "ANN_ADD" (list "1" "0" "ANN_ADD" ihs qhs "1" "none") pay ec eb) 1))
+      (chk! "empty filter is stale"
+            (and (fx= (dispatch! st "ANN_SEARCH"
+                                 (list "1" "0" "ANN_SEARCH" ihs qhs "1" "1" "filter=") pay ec eb)
+                      -1)
+                 (equal (err-code ec) "ERR_STALE_HANDLE")))
+      (chk! "empty rerank source is stale"
+            (and (fx= (dispatch! st "ANN_SEARCH"
+                                 (list "1" "0" "ANN_SEARCH" ihs qhs "1" "1" "rerank_src=") pay ec eb)
+                      -1)
+                 (equal (err-code ec) "ERR_STALE_HANDLE")))
+      (chk! "rerank negative zero"
+            (fx= (dispatch! st "ANN_SEARCH"
+                            (list "1" "0" "ANN_SEARCH" ihs qhs "1" "1" "rerank=-0") pay ec eb)
+                 1)))
+    (free! pay)))
+
+;; Runs every fixture against one production state, then tears it down the way a daemon would. The
+;; host pool is drained as part of that, because the real allocator keeps released buffers for reuse.
+(def- run-all! ((argc i64) (argv int)) -> bool (!io !fs !fs-ro !ffi)
+  (chk! "tmp and layout arguments" (fx>= argc 3))
+  (let* ((tmp (arg argc argv 1)) (lay (lay-read (arg argc argv 2)))
+         (want-alt (fx>= argc 4))
+         (_ (if want-alt (chk! "sigaltstack argument"
+                               (and (fx= argc 4) (equal (arg argc argv 3) "sigaltstack"))) t))
+         (alt (sigalt! lay want-alt)))
+    (truncated-probe! lay tmp)
+    (let ((st (zalloc! (lay-size lay "RtState"))) (ec (zalloc! 64)) (eb (zalloc! 256)))
+      (fld! lay st "RtState.handle_seed" 7)
+      (let ((grad (fp-boundaries! lay st ec eb)))
+        (wb-sigbus! lay st tmp)
+        (wb-toctou! lay st tmp)
+        (wb-tbe! lay st tmp)
+        (dispatch-checks! lay st grad ec eb))
+      (rt-ann-release-all)
+      (rt-tbe-scratch-free st)
+      (rt-pool-destroy (faddr lay st "RtState.pool"))
+      (each 1 (fx+ (sm (fld lay st "RtState.last_new_slot")) 1)
+            (lambda ((i i64)) (rt-free-slot-idx st i)))
+      (rt-host-pool-drain st)
+      (frees! (list st ec eb)))
+    (rt-sigbus-fini)
+    (frees! alt)))
+
+;; 0 after the marker, else 1 with the failed check on stderr.
+(def drv-main ((argc i64) (argv int)) -> i64 (!io !fs !fs-ro !ffi !try)
+  (let ((r (xa-try (lambda () (run-all! argc argv)))))
+    (if (eq (at r 0) 'ok)
+      (progn (print "W7_TBE_ANN_GATE3C_OK") 0)
+      (progn (print-err (cat "FAIL 3c: " (str (at r 1)))) 1))))
+
+(export-c "w7_wb_driver_main" drv-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
