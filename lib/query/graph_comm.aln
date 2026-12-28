@@ -1193,7 +1193,7 @@
             (t (let* ((d (strengths-of g)) (total (sum-strengths d 0 n 0.0)))
                  (modularity-with-strengths g d total labels))))))
 
-  ;; Splits disconnected label groups with a reusable FIFO, assigning labels in vertex order.
+  ;; Splits label groups with a reusable FIFO; queued rows stop once every vertex belongs to the component.
   (def- connect-loop ((off i32-vec) (a i32-vec) (old i32-vec) (scan i64) (n i64) (id i64)
                       (c i64) (head i64) (tail i64) (p i64) (end i64) (out !i32-vec) (queue !i32-vec))
     -> (values i32-vec i64)
@@ -1203,7 +1203,7 @@
          (if (and (fx= c (i32-vec-ref old v)) (fx< (i32-vec-ref out v) 0))
            (connect-loop off a old scan n id c head (fx+ tail 1) (fx+ p 1) end (put out v (fx- id 1)) (put queue tail v))
            (connect-loop off a old scan n id c head tail (fx+ p 1) end out queue))))
-      ((fx< head tail)
+      ((and (fx< head tail) (fx< tail n))
        (let ((u (i32-vec-ref queue head)))
          (connect-loop off a old scan n id c (fx+ head 1) tail (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) out queue)))
       ((fx= scan n) (values out id))
