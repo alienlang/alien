@@ -1,0 +1,89 @@
+;;; Independent pinned values for uncovered geometry/UI/render entry points.
+;;; Blend/gradient pins retain integer rounding; circles, lines, strokes, shadows, and vertical gradients are not covered here.
+;;; Width zero is a size refusal, not a single-rule isolation: the pixel-budget check also refuses it.
+(import result :as res)
+(import browser.render_rich :as r)
+(import browser.paint :as p)
+(import browser.layout :as lay)
+(import browser.limits :as lim)
+(import gu_show :as w)
+(import gu_vectors :as v)
+
+
+;; Construct a small exact pixel budget, preserving valid unrelated limits.
+(def- limits () -> lim/BrowserLimits
+  (let (((v !i64-vec) (i64-vec-from-list (list 4194304 16777216 50 5 64 50000 2048 8 32768 4194304 64 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8 500000 1000000 20000000 16384 8388608 10000 32 256 200000 4 4 67108864)))) v))
+;; Keep ownership, dimensions, and every computed channel.
+(def- bitmap-values ((b (res/Result p/BitmapAsset str))) -> (list any)
+  (let ((a (w/must b)))
+    (list (p/bitmapasset-asset-id a) (p/bitmapasset-owner-dom a) (p/bitmapasset-owner-gen a)
+      (p/bitmapasset-w a) (p/bitmapasset-h a) (w/ints (p/bitmapasset-rgba a)))))
+;; Keep each display command's tag and all geometry/value fields.
+(def- cmd-value ((c p/DisplayCmd)) -> (list any)
+  (match c
+    ((p/DFillRect q rgba) (list 1 (lay/rectq4-x q) (lay/rectq4-y q) (lay/rectq4-w q) (lay/rectq4-h q) rgba))
+    ((p/DStrokeRect q bw rgba) (list 2 (lay/rectq4-x q) (lay/rectq4-y q) (lay/rectq4-w q) (lay/rectq4-h q) bw rgba))
+    ((p/DDrawText x y sz rgba text) (list 3 x y sz rgba text))
+    ((p/DHitRegion q id kind target) (list 4 (lay/rectq4-x q) (lay/rectq4-y q) (lay/rectq4-w q) (lay/rectq4-h q) id kind target))
+    (_ (error "unexpected display command"))))
+;; Small layouts print every command, not merely a length or checksum.
+(def- cmd-values ((cs (list p/DisplayCmd))) -> (list any)
+  (if (null cs) nil (cons (cmd-value (car cs)) (cmd-values (cdr cs)))))
+;; Cap-edge layouts print actual count and last retained command.
+(def- cmd-tail ((cs (list p/DisplayCmd))) -> (list any)
+  (list (len cs) (if (null cs) nil (cmd-value (nth (fx- (len cs) 1) cs)))))
+;; Cheap no-op commands keep the cumulative work limit independent of command count.
+(def- commands ((n i64)) -> (list r/Canvas2DCmd)
+  (if (fx<= n 1) (list (r/C2FillRect 0 0 1 1 287454207))
+    (cons (r/C2FillRect -2 -2 1 1 255) (commands (fx- n 1)))))
+;; Empty spans expose count and cursor advancement without expensive glyph work.
+(def- spans ((n i64)) -> (list r/InlineSpan)
+  (if (fx<= n 0) nil (cons (r/make-inlinespan "" 255 0 224 nil -1) (spans (fx- n 1)))))
+;; Bounded table inputs are generated separately for column and row edges.
+(def- texts ((n i64)) -> (list str)
+  (if (fx<= n 0) nil (cons "" (texts (fx- n 1)))))
+;; Every row has exactly one valid cell.
+(def- rows ((n i64)) -> (list (list str))
+  (if (fx<= n 0) nil (cons (list "") (rows (fx- n 1)))))
+;; Color is a distinctive command identity for stable sorting and truncation.
+(def- layer ((z i64) (id i64)) -> r/ZLayer
+  (r/make-zlayer z (list (p/DDrawText 0 0 160 id ""))))
+;; An N+1 layer has a low z-index: if admitted it changes both ends after sorting.
+(def- layers ((n i64) (i i64)) -> (list r/ZLayer)
+  (if (fx>= i n) nil (cons (layer (if (fx= i 256) -1000 0) i) (layers n (fx+ i 1)))))
+;; Distinct identities catch retaining the wrong command at the flattening cap.
+(def- draws ((n i64) (i i64)) -> (list p/DisplayCmd)
+  (if (fx>= i n) nil (cons (p/DDrawText 0 0 160 i "") (draws n (fx+ i 1)))))
+
+;; Check computed values in this bounded group.
+(def- cases-0 () -> str
+  (cat
+    (w/check "canvas clear" (bitmap-values (r/canvas2d-render-to-bitmap (list (r/C2Clear 16909056)) 4 4 17 "page" 9 (limits))) (v/want "canvas clear"))
+    (w/check "canvas clipped rect" (bitmap-values (r/canvas2d-render-to-bitmap (list (r/C2Clear 508600575) (r/C2FillRect -1 1 3 2 3524553344)) 4 4 17 "page" 9 (limits))) (v/want "canvas clipped rect"))
+    (w/check "canvas gradient" (bitmap-values (r/canvas2d-render-to-bitmap (list (r/C2Clear 508600575) (r/C2LinearGrad -1 0 5 4 4278190335 65535 t)) 4 4 17 "page" 9 (limits))) (v/want "canvas gradient"))
+    (w/check "canvas pixels N" (bitmap-values (r/canvas2d-render-to-bitmap nil 8 8 17 "page" 9 (limits))) (v/want "canvas pixels N"))
+    (w/check "canvas pixels N+1" (w/err (r/canvas2d-render-to-bitmap nil 65 1 17 "page" 9 (limits))) (v/want "canvas pixels N+1"))
+    (w/check "canvas width zero" (w/err (r/canvas2d-render-to-bitmap nil 0 1 17 "page" 9 (limits))) (v/want "canvas width zero"))
+    (w/check "canvas commands N" (bitmap-values (r/canvas2d-render-to-bitmap (commands 2048) 33 16 17 "page" 9 (lim/browser-default-limits))) (v/want "canvas commands N"))
+    (w/check "canvas commands N+1" (w/err (r/canvas2d-render-to-bitmap (commands 2049) 33 16 17 "page" 9 (lim/browser-default-limits))) (v/want "canvas commands N+1"))
+    (w/check "inline wrapping and annotations" (cmd-values (r/layout-inline-runs (list (r/make-inlinespan "AB" 255 511 160 t 3) (r/make-inlinespan "C" 767 0 160 nil -1)) 16 32 256 320 nil nil)) (v/want "inline wrapping and annotations"))
+    (w/check "inline spans N" (cmd-tail (r/layout-inline-runs (spans 2048) 0 0 1000000000 320 nil nil)) (v/want "inline spans N"))
+    (w/check "inline spans N+1" (cmd-tail (r/layout-inline-runs (spans 2049) 0 0 1000000000 320 nil nil)) (v/want "inline spans N+1"))
+    (w/check "table geometry and alternating rows" (cmd-values (r/layout-table-cmds (r/make-tablespec (list "A" "B") (list (list "c" "d") (list "e" "f")) 11 22 33 44 55) 16 32 960 384)) (v/want "table geometry and alternating rows"))
+    (w/check "table columns N" (cmd-tail (r/layout-table-cmds (r/make-tablespec (texts 32) nil 11 22 33 44 55) 16 32 960 384)) (v/want "table columns N"))
+    (w/check "table columns N+1" (cmd-tail (r/layout-table-cmds (r/make-tablespec (texts 33) nil 11 22 33 44 55) 16 32 960 384)) (v/want "table columns N+1"))
+    (w/check "table rows N" (cmd-tail (r/layout-table-cmds (r/make-tablespec (list "") (rows 256) 11 22 33 44 55) 16 32 960 384)) (v/want "table rows N"))
+    (w/check "table rows N+1" (cmd-tail (r/layout-table-cmds (r/make-tablespec (list "") (rows 257) 11 22 33 44 55) 16 32 960 384)) (v/want "table rows N+1"))
+    (w/check "z stable clamped sort" (cmd-values (r/compose-z-layers (list (layer 2000 1) (layer 1001 2) (layer -1001 5) (layer -2000 3) (layer 0 4)))) (v/want "z stable clamped sort"))
+    (w/check "z layers N" (cmd-tail (r/compose-z-layers (layers 256 0))) (v/want "z layers N"))))
+
+;; Check computed values in this bounded group.
+(def- cases-1 () -> str
+  (cat
+    (w/check "z layers N+1" (cmd-tail (r/compose-z-layers (layers 257 0))) (v/want "z layers N+1"))
+    (w/check "z commands N" (cmd-tail (r/compose-z-layers (list (r/make-zlayer 0 (draws 16384 0))))) (v/want "z commands N"))
+    (w/check "z commands N+1" (cmd-tail (r/compose-z-layers (list (r/make-zlayer 0 (draws 16385 0))))) (v/want "z commands N+1"))))
+
+;; Print only after every named production assertion has succeeded.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cases-0) (cases-1))))
