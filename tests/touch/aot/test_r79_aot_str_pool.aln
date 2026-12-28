@@ -16,7 +16,7 @@
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
   (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; case arms mapping n = i to the distinct literal "lit-<i>" for i in [i, n).
@@ -129,7 +129,7 @@
                                  "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
                          (+ (run "am_reconcile_leaf_s compile"
                               (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
-                                    "-O2" "--verify-ir" "--file" "ext/touch/core/am_reconcile_leaf_s.aln"
+                                    "-O2" "--verify-ir" "--file" "ext/touch/core/am_reconcile_leaf_s.als"
                                     "--out-obj" rec-o))
                             (run "am_layout_leaf_s compile"
                            (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)

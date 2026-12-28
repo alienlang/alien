@@ -1,18 +1,19 @@
 #!/usr/bin/env alien-run
-;;; Differential C11 oracle, production mutants and object audits for Touch reconciliation.
-;;; All reference code is embedded: no parent revision, git history or generated fixture is needed.
+;;; Test the reconcile leaf: against an oracle on random trees, its AMBS reader against a C11 reference, its records
+;;; against those of the runtime in C, all of it under production mutants or faults, and its objects. Other targets replay
+;;; cases that the oracle records.
 ;;; A missing optional tool prints [SKIP] and ends PASSED-WITH-SKIPS; `--strict` (certification) fails instead.
-;;; The checks live in tests/touch/leaf_s/reconcile_cases/: support.aln (exact-status runs and build
-;;; flags), oracles.aln (the embedded C11 reference and its cases), checks.aln (object audits, cross runs
-;;; and the native suite) and mutants.aln (audit fixtures and exact-exit production mutants).
-;;; This file only picks the tools and runs the suite.
+;;; The checks live in tests/touch/leaf_s/reconcile_cases/: support.aln (exact-status runs and build flags),
+;;; run_cases.aln (the oracle, a program of its own), replay.als and replay_a64.als (the replay), oracles.aln (C11
+;;; reference and records), checks.aln (object audits, cross runs and the native suite), mutant_table.aln and mutants.aln (audit
+;;; fixtures and exact-exit production mutants). This file only picks the tools and runs the suite.
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import reconcile_cases.support :only (run))
 (import reconcile_cases.checks :only (suite))
-(import reconcile_cases.mutants :only (fixtures mutants))
+(import reconcile_cases.mutants :only (fixtures mutants faults))
 
 ;; The only accepted argument is `--strict`.
 (def- strict-arg ((args (list str))) -> bool
@@ -28,7 +29,7 @@
         (t "")))
 
 ;; Optional checks may skip; `--strict` turns any skip into a failure.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((strict (strict-arg (cdr (sys-argv))))
          (cc (ch/cc-command))
          (san-override (ch/compiler-command "ALIEN_ML_SAN_CC" nil))
@@ -44,7 +45,7 @@
                    (lambda (dir) -> i64
                      (let ((o2 (suite cc san-cc clang "-O2" (cat dir "/o2") target))
                            (os (suite cc san-cc clang "-Os" (cat dir "/os") target)))
-                       (+ o2 os (mutants cc target (cat dir "/o2"))))))))
+                       (+ o2 os (faults clang (cat dir "/o2")) (mutants cc target (cat dir "/o2"))))))))
       (cond
         ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
         (strict (error (cat "--strict: " (str skips) " optional checks skipped")))

@@ -1,0 +1,909 @@
+;;; Run the reconcile leaf over random pairs of trees and compare its patches, the state of every node, the epochs, the
+;;; work and the errors with those of an oracle that works on lists, by definition rather than by table or tree.
+;;; test_reconcile_leaf_s.aln builds, links and mutates it. Exits with the number of the first failing check: 1 result,
+;;; 2 patch, 3 nodes, 4 epochs and work, 5 memory outside the patch or past the scratch, 6 least scratch, 7 least work,
+;;; 8 a plan of moves, 9 the window of a list, then cases by hand: 10 several edits of a field, 11 an empty tree, 12 a
+;;; title that outgrows the scratch, 13 the most ops, 14 the last revisions, 15 lists with 64-bit offsets, 16 damaged
+;;; trees.
+;;; With the argument `short` it runs few cases, for Valgrind. With `corpus` it prints some as a word table, which
+;;; replay.als runs on other targets.
+
+(extern-c c-run "am_rec_s_run" ((m c-ptr) (n i64) (r c-ptr)) -> i64)
+(extern-c c-moves "am_rec_s_moves" ((m c-ptr) (n i64) (row i64) (count i64)) -> i64)
+(extern-c c-window "am_rec_s_window" ((m c-ptr) (n i64) (q i64) (p i64) (y i64) (gen i64)) -> i64)
+(extern-c c-malloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+
+;; A property: its id, whether it's a string, its integer and its bytes.
+(struct Prop (id i64) (text bool) (value i64) (bytes str))
+;; A node. `parent` and `link` are numbers from 1, or 0. `window` holds the total, the item height, the first and the
+;; last row, the generation and the scroll sample of a list, `offset` the scroll offset, the offset and sequence of a
+;; requested jump and the content height, and `revs` the revisions of the app and the host.
+(struct Node (kind i64) (key i64) (field i64) (list i64) (parent i64) (first i64) (count i64) (depth i64) (flags i64)
+  (frame (vec i64)) (props (list Prop)) (binds (list (tuple i64 i64))) (id i64) (link i64) (revs (vec i64))
+  (window (vec i64))
+  (jump i64) (offset (vec i64)))
+;; A screen: its id, its root's number, its kind and title.
+(struct Screen (id i64) (root i64) (kind i64) (title str))
+(struct Tree (nodes (vec Node)) (main i64) (screens (list Screen)) (next i64))
+;; Staged events: list scrolls (list, offset, sample), view scrolls (id, offset) and edits (field, id, revision, text).
+(struct Staged (scrolls (list (tuple i64 i64 i64))) (views (list (tuple i64 i64)))
+        (edits (list (tuple i64 i64 i64 str))))
+;; What a turn ends with: a length or an error, the patch, the nodes, the epoch, the next epoch, the sequence and the
+;; work.
+(struct Out (code i64) (patch str) (nodes (vec Node)) (epoch i64) (next i64) (seq i64) (work i64))
+
+(def- limit () -> i64 4294967040)
+(def- most ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+;; ---- Random trees ----
+
+;; Next number below n, from a multiplicative generator whose state starts the slab, where the app lies in production.
+(def- rnd ((m int) (n i64)) -> i64 !ffi
+  (let ((x (mod (* (ffi-read-i64 m 0) 48271) 2147483647)))
+    (ffi-write-i64 m 0 x)
+    (mod (fxshr x 4) n)))
+(def- take ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (- n 1)))))
+(def- place ((x i64) (xs (list i64)) (pos i64)) -> (list i64)
+  (if (= pos 0) (cons x xs) (cons (car xs) (place x (cdr xs) (- pos 1)))))
+;; Keys 0..n-1 in some order, or mostly ascending.
+(def- shuffled ((m int) (i i64) (n i64) (wild bool) (acc (list i64))) -> (list i64) !ffi
+  (if (= i n) (if wild acc (reverse acc))
+    (shuffled m (+ i 1) n wild (place i acc (if (or wild (= (rnd m 6) 0)) (rnd m (+ i 1)) 0)))))
+(def- word ((m int) (n i64)) -> str !ffi (if (= n 0) "" (cat (at (vec "a" "b") (rnd m 2)) (word m (- n 1)))))
+(def- some-text ((m int)) -> str !ffi (word m (if (= (rnd m 9) 0) (rnd m 40) (rnd m 3))))
+
+;; Up to n properties with ascending ids from `id` on. Ids from 100 on are strings.
+(def- some-props ((m int) (id i64) (n i64)) -> (list Prop) !ffi
+  (if (= n 0) nil
+    (cons (if (>= id 101) (make-Prop id t 0 (some-text m)) (make-Prop id nil (- (rnd m 5) 2) ""))
+          (some-props m (+ id (+ 1 (* (rnd m 3) 50))) (- n 1)))))
+;; Properties by kind: a text field always has its revision, and a native view mostly its native kind.
+(def- props-for ((m int) (kind i64)) -> (list Prop) !ffi
+  (cond ((= kind 6) (append (if (= (rnd m 2) 0) (list (make-Prop 5 nil (rnd m 3) "")) nil)
+                            (list (make-Prop 13 nil 0 "") (make-Prop 100 t 0 (some-text m)))))
+        ((= kind 12) (cons (make-Prop 7 nil (rnd m 2) "")
+                           (if (= (rnd m 4) 0) nil (list (make-Prop 108 t 0 (word m (rnd m 2)))))))
+        (t (some-props m (at (vec 1 2 101 102) (rnd m 4)) (rnd m 4)))))
+(def- binds-for ((m int)) -> (list (tuple i64 i64)) !ffi
+  (let ((a (vec (+ 2 (rnd m 2)) (+ 1 (rnd m 2)))))
+    (at (vec nil nil (list a) (list a (vec (+ 5 (rnd m 2)) 3))) (rnd m 4))))
+
+;; A node of a family. The key decides the kind and most ids, and so the identity. `odd` lets some nodes break that, or
+;; take the key of a sibling. A quiet node has the content that its place gives it.
+(def- node ((m int) (key0 i64) (parent i64) (depth i64) (odd bool)) -> Node !ffi
+  (let* ((key (if (and odd (= (rnd m 30) 0)) (rnd m 4) key0))
+         (kind (if (and odd (= (rnd m 5) 0)) (at (vec 1 6 9 8 12 0) (rnd m 6)) (at (vec 1 6 9 2 8 12 0 1) (mod key 8))))
+         (id (if (and odd (= (rnd m 12) 0)) (+ 1 (rnd m 3)) (+ 9 (+ key (* parent 128))))) (r (rnd m 4)))
+    (make-Node kind key (if (= kind 6) id 0) (if (= kind 9) id 0) parent 0 0 depth
+      (if (= (rnd m 4) 0) (at (vec 1 2 4 6) (rnd m 4)) 0)
+      (vec (- (* 16 key) (if (= r 3) 41 40)) (if (= r 0) 7 5) 160 (at (vec 40 41 42 40) r)) (props-for m kind)
+      (binds-for m) 0 0 (vec 0 0) (vec (+ 5 (rnd m 2)) 16 (rnd m 2) (+ 3 (rnd m 2)) 0 0) 0
+      (vec (* 8 (rnd m 3)) (- (rnd m 200) 50) (if (= (rnd m 4) 0) (rnd m 4) 0) (* 60 (rnd m 4))))))
+(def- family ((m int) (keys (list i64)) (parent i64) (depth i64) (odd bool)) -> (list Node) !ffi
+  (if (null keys) nil (cons (node m (car keys) parent depth odd) (family m (cdr keys) parent depth odd))))
+(def- box? ((n Node)) -> bool (member (Node-kind n) (list 1 2 8 9)))
+;; Give each box of `queue` up to `width` children while there's room, appending them in order as layout does.
+(def- grow ((m int) (queue (list Node)) (done (list Node)) (pos i64) (size i64) (cap i64) (width i64)
+             (odd bool)) -> (vec Node) !ffi
+  (if (null queue)
+    (apply vec (reverse done))
+    (let* ((n (car queue))
+           (want
+             (cond
+               ((or (not (box? n)) (> (Node-depth n) 9)) 0)
+               ((= size 1) width)
+               (t (rnd m (+ width 1)))))
+           (c (if (> (+ size want) cap) (most 0 (- cap size)) want))
+           (kids (family m (take (shuffled m 0 (+ c (rnd m 3)) (= (rnd m 3) 0) nil) c) (+ pos 1) (+ (Node-depth n) 1)
+                         odd)))
+      (grow m (append (cdr queue) kids) (cons (Node-with-first (Node-with-count n c) (if (= c 0) 0 size)) done)
+            (+ pos 1) (+ size c) cap width odd))))
+(def- member ((x i64) (xs (list i64))) -> bool (and (not (null xs)) (or (= x (car xs)) (member x (cdr xs)))))
+
+;; A tree of up to `cap` nodes. One root in three belongs to a screen, and the main one can be missing.
+(def- titles ((m int) (i i64) (n i64) (main i64)) -> (list Screen) !ffi
+  (if (= i n) nil
+    (cons (make-Screen (+ (* 2 i) (+ 1 (rnd m 2))) (+ (+ i 1) main) (+ 1 (rnd m 2))
+                       (if (= (rnd m 3) 0) "" (word m (rnd m 9))))
+          (titles m (+ i 1) n main))))
+(def- roots ((m int) (n i64) (odd bool)) -> (list Node) !ffi
+  (if (= n 0) nil (cons (Node-with-kind (Node-with-field (Node-with-list (node m 0 0 1 odd) 0) 0) 1)
+                        (roots m (- n 1) odd))))
+(def- tree ((m int) (cap i64) (odd bool)) -> Tree !ffi
+  (let* ((screens (if (= (rnd m 3) 0) (+ 1 (rnd m 3)) 0)) (main (if (and (> screens 0) (= (rnd m 4) 0)) 0 1))
+         (n (+ screens main))
+         (nodes (grow m (roots m n odd) nil 0 n (most n cap) (if (> cap 99) (+ 70 (rnd m 21)) (+ 1 (rnd m 11))) odd)))
+    (make-Tree nodes main (titles m 0 screens main) 0)))
+
+;; Set the revision among the properties.
+(def- dated ((ps (list Prop)) (rev i64)) -> (list Prop)
+  (cond ((null ps) nil) ((= (Prop-id (car ps)) 13) (cons (Prop-with-value (car ps) rev) (cdr ps)))
+        (t (cons (car ps) (dated (cdr ps) rev)))))
+;; Give an old tree unique ids and the state that turns leave behind. Rarely it is close to a rollover.
+(def- aged ((m int) (n Node) (id i64)) -> Node !ffi
+  (let* ((last (= (rnd m 50) 0)) (rev (if last (- (limit) 2) (+ 1 (rnd m 5)))))
+    (Node-with-id
+      (Node-with-revs (Node-with-window (Node-with-jump (Node-with-props n
+                                                                         (if (= (rnd m 3) 0) (Node-props n)
+                                                                             (dated (Node-props n) rev))) (rnd m 3))
+                        (put (put (Node-window n) 4 (if last (- (limit) 1) (rnd m 3))) 5 (rnd m 9)))
+                      (vec rev (* 2 (rnd m 4)))) id)))
+(def- age ((m int) (t Tree)) -> Tree !ffi
+  (let* ((ns (Tree-nodes t)) (n (len ns)) (gap (at (vec 1 3 300) (rnd m 3)))
+         (order (shuffled m 0 n (= (rnd m 2) 0) nil))
+         (base (if (= (rnd m 12) 0) (- (limit) (* gap (+ n (rnd m 2)))) 1)))
+    (make-Tree (apply vec (aged-all m ns order base gap 0)) (Tree-main t) (Tree-screens t) (+ base (* gap n)))))
+(def- aged-all ((m int) (ns (vec Node)) (order (list i64)) (base i64) (gap i64) (i i64)) -> (list Node) !ffi
+  (if (null order) nil
+    (cons (aged m (at ns i) (+ base (* gap (car order)))) (aged-all m ns (cdr order) base gap (+ i 1)))))
+
+;; Change one thing about a tree: a number, the frame or the native kind of a node, or the id of the last screen.
+(def- nudged ((m int) (tree Tree)) -> Tree !ffi
+  (let* ((ns (Tree-nodes tree)) (i (rnd m (len ns))) (n (at ns i)) (k (rnd m 4)))
+    (cond ((= (Node-kind n) 12) (Tree-with-nodes tree (put ns i (Node-with-props n (list (make-Prop 108 t 0 "c"))))))
+          ((= (rnd m 3) 0) (Tree-with-screens tree (renamed (Tree-screens tree))))
+          ((= (rnd m 3) 0) (Tree-with-nodes tree
+                                            (put ns i (Node-with-frame n
+                                                                       (put (Node-frame n) k
+                                                                            (+ (at (Node-frame n) k) 1))))))
+          (t (Tree-with-nodes tree
+                              (put ns i (Node-with-window n (put (Node-window n) k (+ (at (Node-window n) k) 1)))))))))
+(def- renamed ((ss (list Screen))) -> (list Screen)
+  (cond ((null ss) nil) ((null (cdr ss)) (list (Screen-with-id (car ss) 90))) (t (cons (car ss) (renamed (cdr ss))))))
+
+;; Put `left` edits of a text field, of which the last one in the list counts, before others.
+(def- edits-of ((m int) (n Node) (left i64) (more (list (tuple i64 i64 i64 str)))) ->
+      (list (tuple i64 i64 i64 str)) !ffi
+  (if (= left 0) more
+    (cons (vec (if (= (rnd m 9) 0) 3 (Node-field n)) (Node-id n)
+               (if (= (rnd m 30) 0) (- (limit) 2) (* 2 (+ 1 (rnd m 4)))) (some-text m))
+          (edits-of m n (- left 1) more))))
+;; Events for some old nodes.
+(def- staged ((m int) (ns (vec Node)) (i i64) (s Staged)) -> Staged !ffi
+  (if (= i (len ns)) s
+    (let ((n (at ns i)))
+      (staged m ns (+ i 1)
+        (cond ((not (= (rnd m 3) 0)) s)
+              ((= (Node-kind n) 9)
+               (Staged-with-scrolls s (cons (vec (Node-list n) 5 (+ 10 (rnd m 5))) (Staged-scrolls s))))
+              ((= (Node-kind n) 8) (Staged-with-views s (cons (vec (Node-id n) (- (rnd m 300) 40)) (Staged-views s))))
+              ((= (Node-kind n) 6) (Staged-with-edits s (edits-of m n (+ 1 (rnd m 3)) (Staged-edits s))))
+              (t s))))))
+
+;; ---- The oracle ----
+
+(def- same-id? ((a Node) (b Node)) -> bool
+  (and (= (Node-kind a) (Node-kind b)) (= (Node-key a) (Node-key b)) (= (Node-field a) (Node-field b))
+       (= (Node-list a) (Node-list b))))
+;; True if two siblings are the same or two nodes have the same field or list id.
+(def- clash? ((a Node) (b Node)) -> bool
+  (or (and (= (Node-parent a) (Node-parent b)) (not (= (Node-parent a) 0)) (same-id? a b))
+      (and (> (+ (Node-field a) (Node-list a)) 0) (= (Node-kind a) (Node-kind b)) (= (Node-field a) (Node-field b))
+           (= (Node-list a) (Node-list b)))))
+(def- clash-with? ((ns (vec Node)) (i i64) (j i64)) -> bool
+  (and (< j i) (or (clash? (at ns i) (at ns j)) (clash-with? ns i (+ j 1)))))
+(def- any-clash? ((ns (vec Node)) (i i64)) -> bool
+  (and (< i (len ns)) (or (clash-with? ns i 0) (any-clash? ns (+ i 1)))))
+
+(def- prop-of ((ps (list Prop)) (id i64)) -> (? Prop)
+  (cond ((null ps) nil) ((= (Prop-id (car ps)) id) (car ps)) (t (prop-of (cdr ps) id))))
+(def- same-prop? ((a (? Prop)) (b (? Prop))) -> bool
+  (if (and a b) (equal (Prop-bytes a) (Prop-bytes b)) (and (not a) (not b))))
+(def- text-of ((ps (list Prop)) (id i64)) -> str (let ((p (prop-of ps id))) (if p (Prop-bytes p) "")))
+
+;; The number of the root of the old screen `id`, or 0, and the old number that root number r of the new tree may take.
+(def- root-of ((ss (list Screen)) (id i64)) -> i64
+  (cond ((null ss) 0) ((= (Screen-id (car ss)) id) (Screen-root (car ss))) (t (root-of (cdr ss) id))))
+(def- rival ((new Tree) (old Tree) (ss (list Screen)) (r i64)) -> i64
+  (cond ((= r (Tree-main new)) (Tree-main old)) ((null ss) 0)
+        ((= (Screen-root (car ss)) r) (root-of (Tree-screens old) (Screen-id (car ss))))
+        (t (rival new old (cdr ss) r))))
+;; The number of the child of the old node with number o that has the identity of n, or 0.
+(def- twin ((os (vec Node)) (n Node) (i i64) (left i64)) -> i64
+  (cond ((= left 0) 0) ((same-id? n (at os i)) (+ i 1)) (t (twin os n (+ i 1) (- left 1)))))
+(def- link-of ((new Tree) (old Tree) (done (vec Node)) (i i64)) -> i64
+  (let* ((n (at (Tree-nodes new) i)) (os (Tree-nodes old)) (up (Node-parent n))
+         (l (if (= up 0) (rival new old (Tree-screens new) (+ i 1))
+              (let ((o (Node-link (at done (- up 1)))))
+                (if (= o 0) 0 (twin os n (Node-first (at os (- o 1))) (Node-count (at os (- o 1)))))))))
+    (cond ((= l 0) 0) ((not (same-id? n (at os (- l 1)))) 0)
+          ((and (= (Node-kind n) 12)
+                (not (same-prop? (prop-of (Node-props n) 108) (prop-of (Node-props (at os (- l 1))) 108)))) 0)
+          (t l))))
+(def- linked ((new Tree) (old Tree) (done (vec Node)) (i i64)) -> (vec Node)
+  (if (= i (len (Tree-nodes new))) done
+    (linked new old (vec-push done (Node-with-link (at (Tree-nodes new) i) (link-of new old done i))) (+ i 1))))
+
+;; Children visited below matched nodes, those of both trees, when the old one has any.
+(def- visits ((ns (vec Node)) (os (vec Node)) (i i64)) -> i64
+  (if (= i (len ns)) 0
+    (let* ((n (at ns i)) (oc (if (= (Node-link n) 0) 0 (Node-count (at os (- (Node-link n) 1))))))
+      (+ (if (or (= oc 0) (= (Node-count n) 0)) 0 (+ oc (Node-count n))) (visits ns os (+ i 1))))))
+
+;; Node indices below i, or below every root, in pre-order or post-order.
+(def- visit ((ns (vec Node)) (i i64) (post bool)) -> (list i64)
+  (let* ((n (at ns i)) (below (visit-all ns (Node-first n) (Node-count n) post)))
+    (if post (append below (list i)) (cons i below))))
+(def- visit-all ((ns (vec Node)) (i i64) (left i64) (post bool)) -> (list i64)
+  (if (= left 0) nil (append (visit ns i post) (visit-all ns (+ i 1) (- left 1) post))))
+(def- walk ((t Tree) (post bool)) -> (list i64)
+  (visit-all (Tree-nodes t) 0 (+ (Tree-main t) (len (Tree-screens t))) post))
+
+(def- old-list ((os (vec Node)) (id i64) (i i64)) -> (? Node)
+  (cond ((= i (len os)) nil) ((= (Node-list (at os i)) id) (at os i)) (t (old-list os id (+ i 1)))))
+(def- scroll-of ((xs (list (tuple i64 i64 i64))) (id i64)) -> (? (tuple i64 i64 i64))
+  (cond ((null xs) nil) ((= (at (car xs) 0) id) (car xs)) (t (scroll-of (cdr xs) id))))
+(def- view-of ((xs (list (tuple i64 i64))) (id i64)) -> (? (tuple i64 i64))
+  (cond ((null xs) nil) ((= (at (car xs) 0) id) (car xs)) (t (view-of (cdr xs) id))))
+;; The last edit of the node `id`, or else `found`.
+(def- edit-of ((xs (list (tuple i64 i64 i64 str))) (id i64) (found (? (tuple i64 i64 i64 str)))) ->
+      (? (tuple i64 i64 i64 str))
+  (if (null xs) found (edit-of (cdr xs) id (if (= (at (car xs) 1) id) (car xs) found))))
+(def- clamp ((x i64) (lo i64) (hi i64)) -> i64 (cond ((< x lo) lo) ((> x hi) hi) (t x)))
+(def- without ((flags i64) (bit i64)) -> i64 (- flags (fxand flags bit)))
+
+;; The state that n takes over: `o` is its old node if any, and `full` starts all but the offset of a view anew. Text
+;; that goes out has flag 1, and a new jump flag 4. A revision at the limit means that it ran out.
+(def- settled ((n Node) (o (? Node)) (os (vec Node)) (s Staged) (full bool)) -> Node
+  (let ((kind (Node-kind n)) (f (Node-flags n)) (from (if full nil o)))
+    (cond
+      ((= kind 6)
+       (let* ((e0 (if from (edit-of (Staged-edits s) (Node-id from) nil) nil))
+              (e (if (and e0 (= (at e0 0) (Node-field n))) e0 nil))
+              (shown (cond (e (at e 3)) (from (text-of (Node-props from) 100)) (t "")))
+              (host (cond (e (at e 2)) (from (at (Node-revs from) 1)) (t 0)))
+              (same (and from (equal shown (text-of (Node-props n) 100)))))
+         (Node-with-flags
+           (Node-with-revs n
+                           (vec (cond ((not from) 1) (same (at (Node-revs from) 0))
+                                      (t (fxor (+ (most host (at (Node-revs from) 0)) 1) 1))) host))
+           (+ (without f 1) (if same 0 1)))))
+      ((= kind 9)
+       (let* ((l (if full nil (old-list os (Node-list n) 0)))
+              (e (if full nil (scroll-of (Staged-scrolls s) (Node-list n))))
+              (new (and (not full) (or (not (= (fxand f 2) 0)) (and l (not o))))))
+         (Node-with-window n (put (put (Node-window n) 4 (+ (if l (at (Node-window l) 4) 0) (if new 1 0)))
+                                  5 (cond (new 0) (e (at e 2)) (l (at (Node-window l) 5)) (t 0))))))
+      ((= kind 8)
+       (let* ((e (if o (view-of (Staged-views s) (Node-id o)) nil))
+              (y (cond (e (at e 1)) (o (at (Node-offset o) 0)) (t 0)))
+              (was (if o (Node-jump o) 0)) (v (Node-offset n)) (jump (> (at v 2) was))
+              (room (most 0 (- (at v 3) (at (Node-frame n) 3)))))
+         (Node-with-flags
+           (Node-with-jump (Node-with-offset n (put v 0 (clamp (if jump (at v 1) y) 0 room))) (if jump (at v 2) was))
+           (+ (without f 4) (if jump 4 0)))))
+      (t n))))
+(def- spent? ((n Node)) -> bool
+  (or (and (= (Node-kind n) 6) (>= (at (Node-revs n) 0) (limit)))
+      (and (= (Node-kind n) 9) (>= (at (Node-window n) 4) (limit)))))
+
+;; Number the nodes in the order given and settle them. Returns them and the next id.
+(def- number ((ns (vec Node)) (os (vec Node)) (s Staged) (full bool) (order (list i64)) (next i64)) ->
+      (tuple (vec Node) i64)
+  (if (null order) (vec ns next)
+    (let* ((i (car order)) (n (at ns i)) (o (if (= (Node-link n) 0) nil (at os (- (Node-link n) 1))))
+           (new (or full (not o)))
+           (r (settled (Node-with-id n (if (or full (not o)) next (Node-id o))) o os s full)))
+      (number (put ns i r) os s full (cdr order) (if new (+ next 1) next)))))
+
+;; The numbers of a vec from i on.
+(def- spread ((xs (vec i64)) (i i64)) -> (list i64) (if (= i (len xs)) nil (cons (at xs i) (spread xs (+ i 1)))))
+
+;; Little-endian integers of n bytes, also negative ones.
+(def- le ((x i64) (n i64)) -> str (if (= n 0) "" (cat (bytes-byte (fxand x 255)) (le (fxshr x 8) (- n 1)))))
+(def- op ((tag i64) (id i64) (rest str)) -> str (cat (le tag 1) (le id 4) rest))
+(def- words ((xs (list i64)) (n i64)) -> str (if (null xs) "" (cat (le (car xs) n) (words (cdr xs) n))))
+(def- join ((xs (list str))) -> str (string-join xs ""))
+
+(def- id-at ((ns (vec Node)) (number i64)) -> i64 (if (= number 0) 0 (Node-id (at ns (- number 1)))))
+(def- entries ((ns (vec Node)) (ss (list Screen))) -> str
+  (if (null ss) ""
+    (let ((x (car ss)))
+      (cat (le (Screen-id x) 4) (le (id-at ns (Screen-root x)) 4) (le (Screen-kind x) 1) (le (len (Screen-title x)) 2)
+           (Screen-title x)
+           (entries ns (cdr ss))))))
+(def- stack ((t Tree) (ns (vec Node))) -> str
+  (cat (le 3 1) (le (len (Tree-screens t)) 1) (entries ns (Tree-screens t))))
+
+(def- index-of ((x i64) (xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) i) ((= x (car xs)) i) (t (index-of x (cdr xs) (+ i 1)))))
+(def- remove ((x i64) (xs (list i64))) -> (list i64) (if (= x (car xs)) (cdr xs) (cons (car xs) (remove x (cdr xs)))))
+;; The longest ascending run that ends at element k, with the latest one before it: try all, the last longest wins.
+(def- run-to ((xs (vec i64)) (k i64) (j i64) (best (list i64)) (runs (vec (list i64)))) -> (list i64)
+  (if (= j k) (cons k best)
+    (run-to xs k (+ j 1) (if (and (< (at xs j) (at xs k)) (>= (len (at runs j)) (len best))) (at runs j) best) runs)))
+(def- runs-of ((xs (vec i64)) (k i64) (runs (vec (list i64)))) -> (vec (list i64))
+  (if (= k (len xs)) runs (runs-of xs (+ k 1) (vec-push runs (run-to xs k 0 nil runs)))))
+(def- longest ((runs (vec (list i64))) (k i64) (best (list i64))) -> (list i64)
+  (if (= k (len runs)) best (longest runs (+ k 1) (if (>= (len (at runs k)) (len best)) (at runs k) best))))
+;; Move the elements outside the longest run, from the last on, each in front of the one after it. `now` is the order so
+;; far.
+(def- moves ((ids (vec i64)) (keep (list i64)) (k i64) (now (list i64)) (up i64)) -> str
+  (cond ((< k 0) "")
+        ((member k keep) (moves ids keep (- k 1) now up))
+        (t (let* ((x (at ids k)) (rest (remove x now))
+                  (i (if (= (+ k 1) (len ids)) (len rest) (index-of (at ids (+ k 1)) rest 0))))
+             (cat (op 6 up (words (list x i) 4)) (moves ids keep (- k 1) (place x rest i) up))))))
+(def- old-order ((ids (list i64)) (os (vec Node)) (i i64) (left i64)) -> (list i64)
+  (cond ((= left 0) nil)
+        ((member (Node-id (at os i)) ids) (cons (Node-id (at os i)) (old-order ids os (+ i 1) (- left 1))))
+        (t (old-order ids os (+ i 1) (- left 1)))))
+(def- ranks ((ids (list i64)) (order (list i64))) -> (list i64)
+  (if (null ids) nil (cons (index-of (car ids) order 0) (ranks (cdr ids) order))))
+(def- kids ((ns (vec Node)) (i i64) (left i64)) -> (list Node)
+  (if (= left 0) nil (cons (at ns i) (kids ns (+ i 1) (- left 1)))))
+(def- kept-ids ((xs (list Node))) -> (list i64)
+  (cond ((null xs) nil) ((= (Node-link (car xs)) 0) (kept-ids (cdr xs)))
+        (t (cons (Node-id (car xs)) (kept-ids (cdr xs))))))
+(def- inserts ((xs (list Node)) (i i64) (up i64) (full bool)) -> str
+  (cond ((null xs) "")
+        ((or full (= (Node-link (car xs)) 0))
+         (cat (op 7 up (words (list (Node-id (car xs)) i) 4)) (inserts (cdr xs) (+ i 1) up full)))
+        (t (inserts (cdr xs) (+ i 1) up full))))
+(def- family-ops ((n Node) (ns (vec Node)) (os (vec Node)) (full bool)) -> str
+  (let ((xs (kids ns (Node-first n) (Node-count n))))
+    (cat (if (or full (= (Node-link n) 0)) ""
+           (let* ((o (at os (- (Node-link n) 1))) (ids (kept-ids xs))
+                  (order (old-order ids os (Node-first o) (Node-count o))))
+             (moves (apply vec ids) (longest (runs-of (apply vec (ranks ids order)) 0 (vec)) 0 nil) (- (len ids) 1)
+                    order (Node-id n))))
+         (inserts xs 0 (Node-id n) full))))
+
+;; Insert into a list in order of the first numbers.
+(def- ordered ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((= x (car xs)) xs) ((< x (car xs)) (cons x xs)) (t (cons (car xs) (ordered x (cdr xs))))))
+(def- prop-ids ((ps (list Prop)) (acc (list i64))) -> (list i64)
+  (if (null ps) acc (prop-ids (cdr ps) (ordered (Prop-id (car ps)) acc))))
+(def- bind-ids ((bs (list (tuple i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null bs) acc (bind-ids (cdr bs) (ordered (at (car bs) 0) acc))))
+(def- handler-of ((bs (list (tuple i64 i64))) (k i64)) -> i64
+  (cond ((null bs) 0) ((= (at (car bs) 0) k) (at (car bs) 1)) (t (handler-of (cdr bs) k))))
+(def- value-of ((n Node) (p Prop)) -> i64
+  (if (and (= (Node-kind n) 6) (= (Prop-id p) 13)) (at (Node-revs n) 0) (Prop-value p)))
+(def- prop-op ((n Node) (o (? Node)) (id i64)) -> str
+  (let ((p (prop-of (Node-props n) id)) (q (if o (prop-of (Node-props o) id) nil)))
+    (cond
+      ((and (= (Node-kind n) 6) (or (= id 13) (= id 100)) (= (fxand (Node-flags n) 1) 0)) "")
+      ((not p) (op 10 (Node-id n) (le id 2)))
+      ((and q (not (and (= (Node-kind n) 6) (or (= id 13) (= id 100)))) (equal (Prop-text p) (Prop-text q))
+            (= (Prop-value p) (Prop-value q))
+            (equal (Prop-bytes p) (Prop-bytes q))) "")
+      ((Prop-text p) (op 9 (Node-id n) (cat (le id 2) (le (len (Prop-bytes p)) 2) (Prop-bytes p))))
+      (t (op 8 (Node-id n) (cat (le id 2) (le (value-of n p) 4)))))))
+(def- prop-ops ((n Node) (o (? Node)) (ids (list i64))) -> str
+  (if (null ids) "" (cat (prop-op n o (car ids)) (prop-ops n o (cdr ids)))))
+(def- bind-ops ((n Node) (o (? Node)) (ks (list i64))) -> str
+  (if (null ks) ""
+    (let ((h (handler-of (Node-binds n) (car ks))))
+      (cat (if (= h (if o (handler-of (Node-binds o) (car ks)) 0)) ""
+               (op 11 (Node-id n) (cat (le (car ks) 1) (le h 4))))
+           (bind-ops n o (cdr ks))))))
+(def- content-ops ((n Node) (o (? Node))) -> str
+  (cat (prop-ops n o (prop-ids (Node-props n) (if o (prop-ids (Node-props o) nil) nil)))
+       (bind-ops n o (bind-ids (Node-binds n) (if o (bind-ids (Node-binds o) nil) nil)))))
+(def- frame-ops ((n Node) (o (? Node))) -> str
+  (if (and o (equal (Node-frame n) (Node-frame o))) "" (op 12 (Node-id n) (words (spread (Node-frame n) 0) 4))))
+(def- window-of ((n Node)) -> str
+  (let ((w (Node-window n)))
+    (cat (words (list (Node-list n) (at w 0) (at w 2) (at w 3) (at w 1)) 4)
+         (words (list (at (Node-offset n) 3) (* (at w 2) (at w 1)) (at (Node-offset n) 0)) 8)
+         (words (list (at w 4) (Node-jump n)) 4))))
+(def- scroll-ops ((n Node) (o (? Node)) (full bool)) -> str
+  (let ((to (cat (le (at (Node-offset n) 0) 8) (le (Node-jump n) 4))) (jump (not (= (fxand (Node-flags n) 4) 0))))
+    (cond ((= (Node-kind n) 9)
+           (cat (if (and o (equal (window-of n) (window-of o)) (= (at (Node-frame n) 3) (at (Node-frame o) 3))) ""
+                    (op 13 (Node-id n) (window-of n)))
+                (if (and jump (not full)) (op 14 (Node-id n) to) "")))
+          ((= (Node-kind n) 8) (cond (full (op 15 (Node-id n) to)) (jump (op 14 (Node-id n) to)) (t "")))
+          (t ""))))
+
+(def- creates ((ns (vec Node)) (order (list i64)) (full bool)) -> str
+  (if (null order) ""
+    (let ((n (at ns (car order))))
+      (cat (if (or full (= (Node-link n) 0)) (op 1 (Node-id n) (le (Node-kind n) 1)) "")
+           (creates ns (cdr order) full)))))
+(def- links ((ns (vec Node)) (i i64) (acc (list i64))) -> (list i64)
+  (if (= i (len ns)) acc (links ns (+ i 1) (cons (Node-link (at ns i)) acc))))
+(def- gone ((order (list i64)) (kept (list i64))) -> (list i64)
+  (cond ((null order) nil) ((member (+ (car order) 1) kept) (gone (cdr order) kept))
+        (t (cons (car order) (gone (cdr order) kept)))))
+(def- removals ((os (vec Node)) (xs (list i64)) (destroy bool)) -> str
+  (if (null xs) ""
+    (let ((o (at os (car xs))))
+      (cat (cond (destroy (op 5 (Node-id o) "")) ((= (Node-parent o) 0) "")
+                 (t (op 4 (id-at os (Node-parent o)) (le (Node-id o) 4))))
+           (removals os (cdr xs) destroy)))))
+(def- families ((ns (vec Node)) (os (vec Node)) (order (list i64)) (full bool)) -> str
+  (if (null order) "" (cat (family-ops (at ns (car order)) ns os full) (families ns os (cdr order) full))))
+(def- sorted-ids ((ns (vec Node)) (i i64) (acc (list i64))) -> (list i64)
+  (if (= i (len ns)) acc (sorted-ids ns (+ i 1) (ordered (Node-id (at ns i)) acc))))
+(def- node-of ((ns (vec Node)) (id i64) (i i64)) -> Node
+  (if (= (Node-id (at ns i)) id) (at ns i) (node-of ns id (+ i 1))))
+(def- pass ((ns (vec Node)) (os (vec Node)) (ids (list i64)) (kind i64) (full bool)) -> str
+  (if (null ids) ""
+    (let* ((n (node-of ns (car ids) 0)) (o (if (or full (= (Node-link n) 0)) nil (at os (- (Node-link n) 1)))))
+      (cat (cond ((= kind 0) (content-ops n o)) ((= kind 1) (frame-ops n o)) (t (scroll-ops n o full)))
+           (pass ns os (cdr ids) kind full)))))
+;; The ops of a patch.
+(def- body ((new Tree) (ns (vec Node)) (old Tree) (full bool)) -> str
+  (let* ((os (Tree-nodes old)) (order (walk new nil)) (ids (sorted-ids ns 0 nil)) (root (id-at ns (Tree-main new)))
+         (was (if full 0 (id-at os (Tree-main old)))) (out (if full nil (gone (walk old t) (links ns 0 nil)))))
+    (join (list (creates ns order full) (if (= root was) "" (op 2 root ""))
+                (if (and (not full) (equal (stack new ns) (stack old os))) "" (stack new ns)) (removals os out nil)
+                (removals os out t)
+                (families ns os order full) (pass ns os ids 0 full) (pass ns os ids 1 full) (pass ns os ids 2 full)))))
+;; Count ops by reading them back.
+(def- op-size ((s str) (i i64)) -> i64
+  (let ((tag (byte s i)))
+    (cond ((= tag 3) (stack-size s (+ i 2) (byte s (+ i 1)) 2))
+          ((= tag 9) (+ 9 (+ (byte s (+ i 7)) (* 256 (byte s (+ i 8))))))
+          (t (at (vec 0 6 5 0 9 5 13 13 11 0 7 10 21 57 17 17) tag)))))
+(def- stack-size ((s str) (i i64) (left i64) (n i64)) -> i64
+  (if (= left 0) n
+    (let ((k (+ 11 (+ (byte s (+ i 9)) (* 256 (byte s (+ i 10))))))) (stack-size s (+ i k) (- left 1) (+ n k)))))
+(def- count-ops ((s str) (i i64) (n i64)) -> i64 (if (>= i (len s)) n (count-ops s (+ i (op-size s i)) (+ n 1))))
+(def- patch ((body str) (full bool) (epoch i64) (seq i64)) -> str
+  (cat "AMBP" (le 1 2) (le (if full 1 0) 2) (words (list epoch seq (count-ops body 0 0)) 4) body))
+
+;; The case: whether a full reset is wanted (1) or a recovery (2), the room for the patch, the profile, the epochs, the
+;; sequence and the size of a tree.
+(struct Case (new Tree) (old Tree) (staged Staged) (full i64) (cap i64) (ui bool) (epoch i64) (next i64) (seq i64)
+  (room i64))
+(def- fail ((c Case) (code i64)) -> Out (make-Out code "" (vec) (Case-epoch c) (Case-next c) (Case-seq c) 0))
+(def- any-spent? ((ns (vec Node)) (i i64)) -> bool (and (< i (len ns)) (or (spent? (at ns i)) (any-spent? ns (+ i 1)))))
+;; Finish a full reset.
+(def- reset ((c Case) (ns (vec Node)) (work i64)) -> Out
+  (let* ((os (Tree-nodes (Case-old c))) (r (number ns os (Case-staged c) t (walk (Case-new c) nil) 1))
+         (b (body (Case-new c) (at r 0) (Case-old c) t))
+         (e (Case-next c)))
+    (cond ((>= e (limit)) (fail c -18)) ((> (+ 20 (len b)) (Case-cap c)) (fail c -8))
+          (t (make-Out (+ 20 (len b)) (patch b t e 1) (at r 0) e (+ e 1) 1 work)))))
+(def- expected ((c Case)) -> Out
+  (let* ((new (Case-new c)) (old (Case-old c)) (os (Tree-nodes old)) (n (len (Tree-nodes new))) (blank (= (len os) 0))
+         (roots (+ (Tree-main new) (len (Tree-screens new)))) (pass-work (- (* 4 n) roots)))
+    (if (any-clash? (Tree-nodes new) 0) (fail c -13)
+      (let* ((ns (if blank (Tree-nodes new) (linked new old (vec) 0))) (work (+ (* 5 n) (- (visits ns os 0) roots)))
+             (whole (body new (at (number ns os (Case-staged c) t (walk new nil) 1) 0) old t)))
+        (cond
+          ((> (+ 20 (len whole)) (Case-cap c)) (fail c (if (Case-ui c) -7 -8)))
+          ((or blank (= (Case-full c) 1) (>= (Case-seq c) (- (limit) 1))) (reset c ns (+ work pass-work)))
+          (t
+           (let* ((r (number ns os (Case-staged c) nil (walk new nil) (Tree-next old))) (b (body new (at r 0) old nil)))
+             (cond
+               ((or (>= (at r 1) (limit)) (any-spent? (at r 0) 0)) (reset c ns (+ work pass-work)))
+               ((> (+ 20 (len b)) (Case-cap c)) (reset c ns (+ work (* 2 pass-work))))
+               (t (make-Out (+ 20 (len b)) (patch b nil (Case-epoch c) (+ (Case-seq c) 1)) (at r 0) (Case-epoch c)
+                            (Case-next c)
+                            (+ (Case-seq c) 1) (+ work pass-work)))))))))))
+;; A recovery drops links and pending jumps, starts text and lists anew and keeps the offsets of scroll views.
+(def- bare ((ns (vec Node)) (i i64)) -> (vec Node)
+  (if (= i (len ns)) ns
+    (bare (put ns i (Node-with-flags (Node-with-link (at ns i) 0) (without (Node-flags (at ns i)) 6))) (+ i 1))))
+(def- renumber ((ns (vec Node)) (order (list i64)) (next i64)) -> (vec Node)
+  (if (null order) ns
+    (let ((n (Node-with-id (at ns (car order)) next)))
+      (renumber (put ns (car order) (if (= (Node-kind n) 8) n (settled n nil (vec) (make-Staged nil nil nil) t)))
+                (cdr order) (+ next 1)))))
+(def- recovered ((c Case)) -> Out
+  (let* ((old (Case-old c)) (ns (renumber (bare (Tree-nodes old) 0) (walk old nil) 1)) (b (body old ns old t))
+         (e (Case-next c)))
+    (cond ((>= e (limit)) (fail c -18)) ((> (+ 20 (len b)) (Case-cap c)) (fail c -8))
+          (t (make-Out (+ 20 (len b)) (patch b t e 1) ns e (+ e 1) 1 0)))))
+
+;; ---- Memory ----
+
+;; The slab: the generator, the staged events and their texts, both trees, the patch, then scratch up to the end. A tree
+;; has this much room, or less in some cases, and its strings and records grow down from the end of it.
+(def- size () -> i64 786432)
+(def- texts () -> i64 90112)
+(def- old-at () -> i64 131072)
+(def- new-at () -> i64 262144)
+(def- tree-room () -> i64 131072)
+(def- patch-at () -> i64 393216)
+;; Most room for a patch. Bytes that nothing writes follow it.
+(def- patch-room () -> i64 262080)
+(def- scratch-at () -> i64 655360)
+(def- scratch () -> i64 65536)
+(def- put32! ((m int) (pos i64) (x i64)) -> i64 !ffi (progn (ffi-write-i32 m pos x) 0))
+(def- get32 ((m int) (pos i64)) -> i64 !ffi (ffi-read-u32 m pos))
+(def- put-str! ((m int) (pos i64) (s str) (i i64)) -> i64 !ffi
+  (if (= i (len s)) 0 (progn (ffi-write-u8 m (+ pos i) (byte s i)) (put-str! m pos s (+ i 1)))))
+(def- get-str ((m int) (pos i64) (n i64)) -> str !ffi
+  (if (= n 0) "" (cat (bytes-byte (ffi-read-u8 m pos)) (get-str m (+ pos 1) (- n 1)))))
+(def- round8 ((n i64)) -> i64 (* 8 (fxshr (+ n 7) 3)))
+
+;; Store a node's properties at `at` and their strings below `back`. Returns the new end of the free room.
+(def- put-props! ((m int) (tree i64) (pos i64) (ps (list Prop)) (back i64)) -> i64 !ffi
+  (if (null ps) back
+    (let* ((p (car ps)) (n (len (Prop-bytes p))) (to (if (Prop-text p) (- back (round8 n)) back)))
+      (put32! m pos (+ (Prop-id p) (if (Prop-text p) 65536 0)))
+      (put32! m (+ pos 4) (Prop-value p))
+      (put32! m (+ pos 8) to)
+      (put32! m (+ pos 12) n)
+      (put-str! m (+ tree to) (Prop-bytes p) 0)
+      (put-props! m tree (+ pos 16) (cdr ps) to))))
+(def- put-binds! ((m int) (pos i64) (bs (list (tuple i64 i64)))) -> i64 !ffi
+  (if (null bs) 0
+    (progn (put32! m pos (at (car bs) 0)) (put32! m (+ pos 4) (at (car bs) 1)) (put-binds! m (+ pos 8) (cdr bs)))))
+(def- put-words! ((m int) (pos i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (put32! m pos (car xs)) (put-words! m (+ pos 4) (cdr xs)))))
+(def- put-node! ((m int) (tree i64) (i i64) (n Node) (back i64)) -> i64 !ffi
+  (let* ((pos (+ tree (+ 64 (* 144 i)))) (extra (- back (+ (* 16 (len (Node-props n))) (* 8 (len (Node-binds n))))))
+         (w (Node-window n)) (v (Node-offset n)))
+    (ffi-write-i64 m pos (Node-key n))
+    (put-words! m (+ pos 8)
+                (list (Node-id n) (Node-parent n) (Node-first n) (Node-count n) extra
+                      (+ (len (Node-props n)) (* 65536 (len (Node-binds n))))
+                                 (+ (Node-kind n) (+ (* 256 (Node-flags n)) (* 65536 (Node-depth n)))) (Node-field n)
+                                 (Node-list n)))
+    (put-words! m (+ pos 44) (append (spread (Node-frame n) 0)
+      (list (at (Node-revs n) 0) (at (Node-revs n) 1) (at w 0) (at w 1) 0 (at w 2) (at w 3) (at w 4) (at w 5)
+            (Node-jump n) 0)))
+    (ffi-write-i64 m (+ pos 104) (at v 0))
+    (ffi-write-i64 m (+ pos 112) 0)
+    (ffi-write-i64 m (+ pos 120) (at v 3))
+    (ffi-write-i64 m (+ pos 128) (at v 1))
+    (put32! m (+ pos 136) (at v 2))
+    (put32! m (+ pos 140) 0)
+    (put-binds! m (+ (+ tree extra) (* 16 (len (Node-props n)))) (Node-binds n))
+    (put-props! m tree (+ tree extra) (Node-props n) extra)))
+(def- put-nodes! ((m int) (tree i64) (ns (vec Node)) (i i64) (back i64)) -> i64 !ffi
+  (if (= i (len ns)) back (put-nodes! m tree ns (+ i 1) (put-node! m tree i (at ns i) back))))
+(def- put-screens! ((m int) (tree i64) (pos i64) (ss (list Screen)) (back i64)) -> i64 !ffi
+  (if (null ss) back
+    (let* ((x (car ss)) (to (- back (round8 (len (Screen-title x))))))
+      (put-words! m pos (list (Screen-id x) (Screen-root x) (+ (Screen-kind x) (* 65536 (len (Screen-title x)))) to))
+      (put-str! m (+ tree to) (Screen-title x) 0)
+      (put-screens! m tree (+ pos 16) (cdr ss) to))))
+(def- put-tree! ((m int) (tree i64) (t Tree) (room i64)) -> i64 !ffi
+  (let* ((n (len (Tree-screens t))) (pos (- room (* 16 n)))
+         (back (put-screens! m tree (+ tree pos) (Tree-screens t) pos))
+         (end (put-nodes! m tree (Tree-nodes t) 0 back)))
+    (put-words! m tree (list 1 (len (Tree-nodes t)) (Tree-next t) (Tree-main t) n pos (- room end) room))))
+
+(def- put-scrolls! ((m int) (pos i64) (xs (list (tuple i64 i64 i64)))) -> i64 !ffi
+  (if (null xs) pos
+    (progn (put32! m pos (at (car xs) 0)) (put32! m (+ pos 20) (at (car xs) 2)) (put-scrolls! m (+ pos 32) (cdr xs)))))
+(def- put-views! ((m int) (pos i64) (xs (list (tuple i64 i64)))) -> i64 !ffi
+  (if (null xs) pos
+    (progn (put32! m pos (at (car xs) 0)) (ffi-write-i64 m (+ pos 8) (at (car xs) 1))
+           (put-views! m (+ pos 16) (cdr xs)))))
+;; The text of an edit is the tagged address of its header, whose second word is the length. The top byte of an address
+;; doesn't count: Android puts 0xb4 there.
+(def- put-edits! ((m int) (pos i64) (xs (list (tuple i64 i64 i64 str))) (text i64)) -> i64 !ffi
+  (if (null xs) pos
+    (let ((x (car xs)))
+      (put-words! m pos (list (at x 0) (at x 1) (at x 2)))
+      (ffi-write-ptr m (+ pos 16) (ffi-ptr-add m (+ text 2)))
+      (ffi-write-u8 m (+ pos 23) 180)
+      (put32! m (+ text 4) (len (at x 3)))
+      (put-str! m (+ text 8) (at x 3) 0)
+      (put-edits! m (+ pos 24) (cdr xs) (+ text (+ 8 (round8 (len (at x 3)))))))))
+
+;; Link the new boxes from i on that have no children to number 1, which means nothing without an old tree.
+(def- stale-links! ((m int) (ns (vec Node)) (i i64)) -> i64 !ffi
+  (if (= i (len ns)) 0
+    (progn (if (and (= (Node-count (at ns i)) 0) (= (Node-kind (at ns i)) 1)) (put32! m (+ (new-at) (+ 204 (* 144 i))) 1) 0)
+           (stale-links! m ns (+ i 1)))))
+
+;; Lay out a case with this much scratch and work. All that the leaf shouldn't read holds 165.
+(def- lay! ((m int) (r int) (c Case) (room i64) (work i64)) -> i64 !ffi
+  (c-memset (ffi-ptr-add m 16) 165 (- (size) 16))
+  (let* ((s (Case-staged c)) (sc (put-scrolls! m 1024 (Staged-scrolls s))) (vi (put-views! m 33792 (Staged-views s)))
+         (ed (put-edits! m 65536 (Staged-edits s) (texts))) (blank (= (len (Tree-nodes (Case-old c))) 0)))
+    (put-tree! m (old-at) (Case-old c) (Case-room c))
+    (if (= (Case-full c) 2) 0 (put-tree! m (new-at) (Case-new c) (Case-room c)))
+    (if (and blank (< (Case-full c) 2)) (stale-links! m (Tree-nodes (Case-new c)) 0) 0)
+    (put-words! r 0 (list (low-word m) (if blank 0 (old-at)) (new-at) (scratch-at) (+ (scratch-at) room) (patch-at)
+                          (Case-cap c) 1024 sc 33792 vi
+                          65536 ed (+ (len (Staged-scrolls s)) (+ (len (Staged-views s)) (len (Staged-edits s))))
+                          (if (Case-ui c) 1 0)
+                          work (Case-epoch c) (Case-next c) (Case-seq c) (Case-full c)))))
+;; Lay it out and run the leaf. Returns the result.
+(def- run! ((m int) (r int) (c Case) (room i64) (work i64)) -> i64 !ffi
+  (progn (lay! m r c room work) (c-run m (size) r)))
+;; The low word of an address, as C stores it.
+(def- low-word ((m int)) -> i64 !ffi (progn (ffi-write-ptr m 8 m) (ffi-read-i32 m 8)))
+
+;; Compare each node of the new tree with the expected one.
+(def- node-ok? ((m int) (pos i64) (n Node)) -> bool !ffi
+  (let ((w (Node-window n)) (v (Node-offset n)) (kind (Node-kind n)))
+    (and (= (get32 m (+ pos 8)) (Node-id n)) (= (get32 m (+ pos 140)) (Node-link n))
+         (= (get32 m (+ pos 32)) (+ kind (+ (* 256 (Node-flags n)) (* 65536 (Node-depth n)))))
+         (or (not (= kind 6))
+             (and (= (get32 m (+ pos 60)) (at (Node-revs n) 0)) (= (get32 m (+ pos 64)) (at (Node-revs n) 1))))
+         (or (not (= kind 9)) (and (= (get32 m (+ pos 88)) (at w 4)) (= (get32 m (+ pos 92)) (at w 5))))
+         (or (not (= kind 8))
+             (and (= (ffi-read-i64 m (+ pos 104)) (at v 0)) (= (get32 m (+ pos 96)) (Node-jump n))
+                  (or (= (Node-link n) 0)
+                      (= (ffi-read-i64 m (+ pos 112)) (most 0 (- (at v 3) (at (Node-frame n) 3))))))))))
+(def- nodes-ok? ((m int) (pos i64) (ns (vec Node)) (i i64)) -> bool !ffi
+  (or (= i (len ns)) (and (node-ok? m pos (at ns i)) (nodes-ok? m (+ pos 144) ns (+ i 1)))))
+(def- filled? ((m int) (pos i64) (n i64)) -> bool !ffi
+  (or (= n 0) (and (= (ffi-read-u8 m pos) 165) (filled? m (+ pos 1) (- n 1)))))
+
+;; True if a run with this much scratch wrote nothing past the patch or past the scratch.
+(def- inside? ((m int) (c Case) (room i64)) -> bool !ffi
+  (and (filled? m (+ (patch-at) (Case-cap c)) 64) (filled? m (+ (scratch-at) room) 64)))
+
+;; The least scratch that suffices, between lo, which doesn't, and hi, which does. Everything that fails says so with
+;; -7, and nothing writes past the end.
+(def- least ((m int) (r int) (c Case) (want Out) (lo i64) (hi i64)) -> i64 !ffi
+  (if (<= (- hi lo) 8) hi
+    (let* ((mid (* 8 (fxshr (+ lo hi) 4))) (code (run! m r c mid 1000000)))
+      (cond ((not (inside? m c mid)) 0) ((= code (Out-code want)) (least m r c want lo mid)) ((= code -7) (least m r c want mid hi)) (t 0)))))
+
+;; Run one case and return the number of the check that fails, or 0.
+(def- check ((m int) (r int) (c Case) (deep bool)) -> i64 !ffi
+  (let* ((want (if (= (Case-full c) 2) (recovered c) (expected c))) (code (run! m r c (scratch) 1000000))
+         (n (Out-code want)))
+    (cond
+      ((not (= code n)) 1)
+      ((< n 0) (if (inside? m c (scratch)) 0 5))
+      ((not (equal (get-str m (patch-at) n) (Out-patch want))) 2)
+      ((not (nodes-ok? m (+ (new-at) 64) (Out-nodes want) 0)) 3)
+      ((not (and (or (= (Case-full c) 2) (= (get32 r 60) (- 1000000 (Out-work want)))) (= (get32 r 64) (Out-epoch want))
+                 (= (get32 r 68) (Out-next want))
+                 (= (get32 r 72) (Out-seq want)))) 4)
+      ((not (inside? m c (scratch))) 5)
+      ((not deep) 0)
+      ((= (least m r c want 0 (scratch)) 0) 6)
+      ((= (Case-full c) 2) 0)
+      ((or (not (= (run! m r c (scratch) (Out-work want)) n)) (not (= (get32 r 60) 0))
+           (and (> (Out-work want) 0)
+                (not (and (= (run! m r c (scratch) (- (Out-work want) 1)) -5) (= (get32 r 60) 0))))) 7)
+      (t 0))))
+
+;; A random case with up to about `cap` nodes. Two new trees in three come from the same draws as the old one, so that
+;; much stays the same, and half of those then differ in one thing.
+(def- draw ((m int) (cap i64)) -> Case !ffi
+  (let* ((seed (ffi-read-i64 m 0)) (first (tree m cap nil))
+         (old (if (= (rnd m 9) 0) (make-Tree (vec) 0 nil 0) (age m first))) (how (rnd m 3)) (then (ffi-read-i64 m 0))
+         (_ (if (< how 2) (ffi-write-i64 m 0 seed) nil))
+         (new (if (= how 0) (tree m cap nil) (tree m (if (= (rnd m 3) 0) (+ cap 3) cap) (= (rnd m 4) 0))))
+         (_ (ffi-write-i64 m 0 (+ then 7)))
+         (full (if (= (len (Tree-nodes old)) 0) 0 (at (vec 0 0 0 0 0 0 0 1 2) (rnd m 9)))))
+    (make-Case (if (= how 0) (nudged m new) new) old (staged m (Tree-nodes old) 0 (make-Staged nil nil nil)) full
+      (if (= (rnd m 4) 0) (+ 20 (rnd m 1200)) (patch-room)) (= (rnd m 2) 0)
+      7 (if (= (rnd m 60) 0) (limit) 9) (if (= (rnd m 40) 0) (- (limit) 1) 41) (tree-room))))
+;; One case in 100 has families of up to 90 and lists enough nodes for a sort by whole bytes.
+(def- cases ((m int) (r int) (i i64) (n i64)) -> i64 (!ffi !io)
+  (if (= i n) 0
+    (let ((bad (check m r (draw m (if (= (mod i 100) 99) 150 (at (vec 4 12 40) (rnd m 3)))) (= (mod i 8) 0))))
+      (if (= bad 0) (cases m r (+ i 1) n) (progn (print (cat "case " (str i) ": check " (str bad))) bad)))))
+
+;; ---- Plans of moves ----
+
+;; Swap two elements, and make the permutation of a number, or a random one.
+(def- swapped ((xs (vec i64)) (i i64) (j i64)) -> (vec i64) (let ((x (at xs i))) (put (put xs i (at xs j)) j x)))
+(def- arranged ((xs (vec i64)) (i i64) (code i64)) -> (vec i64)
+  (if (= i (len xs)) xs (arranged (swapped xs i (mod code (+ i 1))) (+ i 1) (/ code (+ i 1)))))
+(def- count-up ((i i64) (n i64)) -> (list i64) (if (= i n) nil (cons i (count-up (+ i 1) n))))
+(def- some-order ((m int) (xs (vec i64)) (i i64)) -> (vec i64) !ffi
+  (if (= i (len xs)) xs (some-order m (swapped xs i (rnd m (+ i 1))) (+ i 1))))
+(def- planned ((m int) (row i64) (xs (vec i64)) (i i64) (n i64)) -> (list str) !ffi
+  (if (= i n) nil
+    (cons (op 6 0
+              (words (list (at xs (get32 m (+ row (* 4 (+ (* 2 (len xs)) i)))))
+                           (get32 m (+ row (* 4 (+ (* 3 (len xs)) i))))) 4))
+          (planned m row xs (+ i 1) n))))
+;; True if the leaf plans the moves that make xs out of 0, 1, 2..., and leaves row 1 and what follows its room alone.
+(def- plan-ok? ((m int) (xs (vec i64))) -> bool !ffi
+  (let* ((n (len xs)) (row 1024) (_ (c-memset (ffi-ptr-add m row) 165 (+ 128 (* 24 n))))
+         (_ (put-words! m row (spread xs 0)))
+         (count (c-moves m (size) row n)))
+    (and (equal (join (planned m row xs 0 count))
+                (moves xs (longest (runs-of xs 0 (vec)) 0 nil) (- n 1) (count-up 0 n) 0))
+         (filled? m (+ row (* 4 n)) (* 4 n)) (filled? m (+ row (+ 16 (* 24 n))) 64))))
+(def- numbered-ok? ((m int) (n i64) (code i64)) -> bool !ffi
+  (or (< code 0) (and (plan-ok? m (arranged (apply vec (count-up 0 n)) 0 code)) (numbered-ok? m n (- code 1)))))
+(def- random-ok? ((m int) (left i64)) -> bool !ffi
+  (or (= left 0) (and (plan-ok? m (some-order m (apply vec (count-up 0 (rnd m 129))) 0)) (random-ok? m (- left 1)))))
+;; Every order of up to n elements, where `all` counts those of n, then `left` random orders of up to 128.
+(def- plans-ok? ((m int) (n i64) (all i64) (left i64)) -> bool !ffi
+  (if (= n 0) (and (plan-ok? m (vec)) (random-ok? m left))
+      (and (numbered-ok? m n (- all 1)) (plans-ok? m (- n 1) (/ all n) left))))
+
+;; True if the window of a list whose numbers need all 64 bits is right. The leaf leaves the tag of the op to others.
+(def- window-ok? ((m int)) -> bool !ffi
+  (let ((id 70001) (list-id 70002) (total 90000) (from 40000) (to 40009) (height -1048576) (content 12884901893)
+        (y 25769803783) (gen 70003) (jump 70004))
+    (c-memset (ffi-ptr-add m 1024) 165 512)
+    (put-words! m 1032 (list id))
+    (put-words! m 1064 (list list-id))
+    (put-words! m 1092 (list total height))
+    (put-words! m 1104 (list from to))
+    (put-words! m 1120 (list jump))
+    (ffi-write-i64 m 1144 content)
+    (c-window m (size) 1280 1024 y gen)
+    (and (equal (get-str m 1281 56)
+                (cat (words (list id list-id total from to height) 4) (words (list content (* from height) y) 8)
+                     (words (list gen jump) 4)))
+         (filled? m 1280 1) (filled? m 1337 64))))
+
+;; ---- Replays ----
+
+;; The words before the patch that don't hold 165, each with its position.
+(def- used ((m int) (pos i64) (acc (list i64))) -> (list i64) !ffi
+  (cond ((= pos (patch-at)) (reverse acc))
+        ((= (get32 m pos) 2779096485) (used m (+ pos 4) acc))
+        (t (used m (+ pos 4) (cons (get32 m pos) (cons pos acc))))))
+(def- digest ((m int) (pos i64) (n i64) (x i64)) -> i64 !ffi
+  (if (= n 0) x (digest m (+ pos 1) (- n 1) (mod (+ (* x 257) (ffi-read-u8 m pos)) 2147483647))))
+;; A case for replay.als: how many words it sets, the words of the record, each set word, the result, and a digest of the
+;; patch and the new nodes.
+(def- recorded ((m int) (r int) (c Case)) -> (list i64) !ffi
+  (let* ((_ (lay! m r c (scratch) 1000000)) (ws (used m 16 nil))
+         (head (cons (/ (len ws) 2) (read-words r 0 20)))
+         (code (c-run m (size) r)) (n (most code 0)))
+    (append head ws
+      (list (fxand code 4294967295)
+            (digest m (new-at) (if (> n 0) (+ 64 (* 144 (get32 m (+ (new-at) 4)))) 0) (digest m (patch-at) n 1))))))
+(def- read-words ((m int) (i i64) (n i64)) -> (list i64) !ffi
+  (if (= i n) nil (cons (get32 m (* 4 i)) (read-words m (+ i 1) n))))
+(def- texts-of ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (texts-of (cdr xs) (cons (str (car xs)) acc))))
+(def- corpus ((m int) (r int) (left i64) (acc (list (list i64)))) -> i64 (!ffi !io)
+  (if (= left 0)
+    (let ((ws (apply append (reverse acc))))
+      (print (cat "(static-data corpus (array u32 " (str (len ws)) ") (" (string-join (texts-of ws nil) " ") "))"))
+      0)
+    (corpus m r (- left 1) (cons (recorded m r (draw m (at (vec 4 12 40) (rnd m 3)))) acc))))
+
+;; ---- Cases by hand ----
+
+(def- plain ((kind i64) (key i64) (props (list Prop))) -> Node
+  (make-Node kind key 0 0 0 0 0 0 0 (vec 0 0 160 40) props nil 0 0 (vec 0 0) (vec 0 16 0 0 0 0) 0 (vec 0 0 0 0)))
+;; A box with one child, with the ids 1 and 2.
+(def- boxed ((n Node)) -> Tree
+  (make-Tree (vec (Node-with-id (Node-with-first (Node-with-count (plain 1 0 nil) 1) 1) 1)
+                  (Node-with-id (Node-with-parent n 1) 2)) 1 nil 3))
+(def- nothing () -> Tree (make-Tree (vec) 0 nil 0))
+(def- turn ((old Tree) (new Tree)) -> Case
+  (make-Case new old (make-Staged nil nil nil) 0 (patch-room) nil 7 9 41 (tree-room)))
+;; True if the case passes all checks and its result is n.
+(def- gives? ((m int) (r int) (c Case) (n i64)) -> bool !ffi
+  (and (= (check m r c t) 0) (= (run! m r c (scratch) 1000000) n)))
+
+;; A text field whose text changes from "a" at revision `rev` to `text` after some edits: true if the patch has n bytes
+;; and the field ends with revision `want`.
+(def- typed ((text str) (rev i64)) -> Node
+  (Node-with-revs (Node-with-field (plain 6 1 (list (make-Prop 13 nil rev "") (make-Prop 100 t 0 text))) 9) (vec rev 0)))
+(def- typed? ((m int) (r int) (rev i64) (text str) (edits (list (tuple i64 i64 i64 str))) (n i64) (want i64)) -> bool
+      !ffi
+  (and (gives? m r (Case-with-staged (turn (boxed (typed "a" rev)) (boxed (typed text 0))) (make-Staged nil nil edits)) n)
+       (= (get32 m (+ (new-at) 268)) want)))
+;; The last edit counts, also if it's of another field.
+(def- edits-ok? ((m int) (r int)) -> bool !ffi
+  (let ((two (list (vec 9 2 4 "b") (vec 9 2 6 "c"))))
+    (and (typed? m r 3 "c" two 20 3) (typed? m r 3 "b" two 41 7)
+         (typed? m r 3 "b" (list (vec 9 2 4 "c") (vec 9 2 6 "b") (vec 9 2 8 "d")) 41 9)
+         (typed? m r 3 "a" (list (vec 9 2 4 "b") (vec 3 2 6 "c")) 20 3))))
+;; A revision that runs out turns the patch into a full reset, where revisions start over.
+(def- revisions-ok? ((m int) (r int)) -> bool !ffi
+  (and (typed? m r (- (limit) 3) "b" nil 41 (- (limit) 1)) (typed? m r (- (limit) 1) "b" nil 115 1)
+       (typed? m r 3 "b" (list (vec 9 2 (- (limit) 2) "c")) 41 (- (limit) 1))
+       (typed? m r 3 "b" (list (vec 9 2 (limit) "c")) 115 1)))
+
+;; An empty tree takes a header and an empty stack, 22 bytes, whether it comes first or follows one with a screen. That
+;; needs 5 more to destroy the screen, or else is a full reset.
+(def- empty-ok? ((m int) (r int) (cap i64)) -> bool !ffi
+  (let* ((screen (make-Tree (vec (Node-with-id (plain 1 0 nil) 1)) 0 (list (make-Screen 4 1 1 "ab")) 2))
+         (first (Case-with-cap (turn (nothing) (nothing)) cap)) (next (Case-with-cap (turn screen (nothing)) cap)))
+    (or (> cap 28)
+        (and (gives? m r (Case-with-ui first t) (if (< cap 22) -7 22)) (gives? m r first (if (< cap 22) -8 22))
+             (or (< cap 22) (equal (get-str m (+ (patch-at) 16) 6) (cat (le 1 4) (le 3 1) (le 0 1))))
+             (gives? m r next (cond ((< cap 22) -8) ((< cap 27) 22) (t 27)))
+             (empty-ok? m r (+ cap 1))))))
+
+;; A title of 64000 bytes in trees of 68000, with 28000 bytes of scratch. A stack also changes with the id of a root.
+(def- doubled ((s str) (n i64)) -> str (if (>= (len s) n) (sub s 0 n) (doubled (cat s s) n)))
+(def- titled ((title str)) -> Tree
+  (make-Tree (vec (Node-with-id (plain 1 0 nil) 1)) 0 (list (make-Screen 4 1 1 title)) 2))
+(def- title-ok? ((m int) (r int)) -> bool !ffi
+  (let* ((title (doubled "title" 64000))
+         (same (Case-with-room (turn (titled title) (titled title)) 68000))
+         (other (Case-with-new same (titled (cat (sub title 0 63999) "!"))))
+         (root (Tree-with-nodes (titled "ab") (vec (plain 1 7 nil)))))
+    (and (gives? m r (turn (titled "ab") root) 67) (= (check m r same nil) 0) (= (run! m r same 28000 1000000) 20) (inside? m same 28000)
+         (= (run! m r other 28000 1000000) 64033) (inside? m other 28000))))
+
+;; The result for one node with n bindings, whose full reset takes n + 4 ops, in a slab of its own. The old tree is at
+;; `old`, if that's not 0, and has the same node.
+(def- bindings! ((b int) (tree i64) (n i64)) -> i64 !ffi
+  (let ((room 786432))
+    (put-words! b tree (list 1 1 2 1 0 0 (* 8 n) room))
+    (c-memset (ffi-ptr-add b (+ tree 64)) 0 144)
+    (put32! b (+ tree 72) 1)
+    (put-words! b (+ tree 88) (list (- room (* 8 n)) (* 65536 n) 1))))
+(def- bound ((b int) (r int) (old i64) (n i64) (cap i64) (ui i64)) -> i64 !ffi
+  (let ((tree 1048576) (patch 2097152))
+    (c-memset b 165 4194304)
+    (bindings! b tree n)
+    (if (= old 0) 0 (bindings! b old n))
+    (put-words! r 0 (list 0 old tree 3145728 3211264 patch cap 0 0 0 0 0 0 0 ui 1000000 7 9 41 0))
+    (let ((rc (c-run b 4194304 r)))
+      (if (and (filled? b (+ patch cap) 64) (filled? b 3211264 64)) rc 1))))
+;; 65536 ops fit either profile, and one more is too many for both, however much room there is and however short the
+;; patch could be.
+(def- ops-ok? ((b int) (r int) (ui i64)) -> bool !ffi
+  (and (= (bound b r 0 65532 700000 ui) 655374) (= (bound b r 0 65532 655374 ui) 655374)
+       (= (bound b r 0 65532 655373 ui) (if (= ui 1) -7 -8)) (= (bound b r 0 65533 700000 ui) -8)
+       (= (bound b r 0 65533 1000 ui) -8) (= (bound b r 131072 65532 700000 ui) 20)
+       (= (bound b r 131072 65533 700000 ui) -8)))
+
+;; A list whose offset, content height or neither differs in the high word only.
+(def- listed ((y i64) (content i64)) -> Tree
+  (boxed (Node-with-offset (Node-with-window (Node-with-list (plain 9 1 nil) 5) (vec 90 16 1 4 0 0)) (vec y 0 0 content))))
+(def- lists-ok? ((m int) (r int)) -> bool !ffi
+  (let ((old (listed 8589934597 12884901893)))
+    (and (gives? m r (turn old (listed 8589934597 12884901893)) 20)
+         (gives? m r (turn old (listed 4294967301 12884901893)) 77)
+         (gives? m r (turn old (listed 8589934597 17179869189)) 77))))
+
+;; Trees that layout never makes. Five screens share a root, which costs no less than nothing. The last node isn't
+;; anyone's child, and what follows it looks like a root, as does scratch that nothing filled. Four strings claim so much that the patch would end 11 bytes
+;; past 4 GiB.
+(def- shared ((i i64)) -> (list Screen) (if (= i 0) nil (cons (make-Screen i 1 1 "") (shared (- i 1)))))
+(def- claim! ((m int) (i i64)) -> i64 !ffi
+  (if (= i 4) 0
+    (progn (put32! m (+ (new-at) (+ (get32 m (+ (new-at) 88)) (+ 12 (* 16 i)))) (if (= i 3) 1073348529 1073741824))
+           (claim! m (+ i 1)))))
+(def- damaged-ok? ((m int) (r int)) -> bool !ffi
+  (let* ((texts (list (make-Prop 101 t 0 "a") (make-Prop 102 t 0 "b") (make-Prop 103 t 0 "c") (make-Prop 104 t 0 "d")))
+         (five (turn (nothing) (make-Tree (vec (plain 1 0 nil)) 0 (shared 5) 0)))
+         (lost (turn (nothing) (make-Tree (vec (plain 1 0 nil) (Node-with-parent (plain 1 1 nil) 1)) 1 nil 0)))
+         (long (turn (nothing) (make-Tree (vec (plain 1 0 texts)) 1 nil 0))))
+    (and (= (run! m r five (scratch) 100) 104) (= (get32 r 60) 96)
+         (= (progn (lay! m r lost (scratch) 100) (c-memset (ffi-ptr-add m (+ (new-at) 352)) 0 144)
+                  (c-memset (ffi-ptr-add m (scratch-at)) 0 1024) (c-run m (size) r)) -1)
+         (= (progn (lay! m r long (scratch) 100) (claim! m 0) (c-run m (size) r)) -8) (inside? m long (scratch)))))
+
+;; Trees that a walk could follow forever: a root that is its own child, a node that is its own parent, one that is its
+;; own child, and two that are each other's. In another a node names its sibling as its parent. All fail with -1, whether
+;; the tree comes first, after another or before one, or is recovered. So do trees whose nodes claim children past the
+;; end, or more in all than there are nodes, before that costs any work, and a root that is its own parent.
+(def- knot ((key i64) (up i64) (first i64) (count i64)) -> Node
+  (Node-with-parent (Node-with-first (Node-with-count (plain 1 key nil) count) first) up))
+(def- crowd ((i i64)) -> (list Node) (if (= i 40) nil (cons (knot i (if (= i 0) 0 1) 1 39) (crowd (+ i 1)))))
+(def- invalid? ((m int) (r int) (c Case) (work i64)) -> bool !ffi
+  (and (= (run! m r c (scratch) work) -1) (inside? m c (scratch))))
+(def- knots-ok? ((m int) (r int) (ts (list Tree))) -> bool !ffi
+  (or (null ts)
+      (let ((good (make-Tree (vec (knot 0 0 1 2) (knot 1 1 0 0) (knot 2 1 0 0)) 1 nil 4)) (bad (car ts))
+            (root (make-Tree (vec (knot 0 0 0 0)) 1 nil 2)))
+        (and (invalid? m r (turn (nothing) bad) 100) (invalid? m r (turn good bad) 100)
+             (invalid? m r (turn bad root) 100)
+             (invalid? m r (Case-with-full (turn bad bad) 2) 100) (knots-ok? m r (cdr ts))))))
+(def- cycles-ok? ((m int) (r int)) -> bool !ffi
+  (let ((past (make-Tree (vec (knot 0 0 1 1)) 1 nil 4)) (far (make-Tree (vec (knot 0 0 268435455 1)) 1 nil 4))
+        (own (make-Tree (vec (knot 0 1 0 0)) 1 nil 4)) (twice (make-Tree (vec (knot 0 0 0 2) (knot 1 1 0 2)) 1 nil 4))
+        (three (make-Tree (vec (knot 0 0 1 3) (knot 1 1 0 0)) 1 nil 4)))
+    (and (knots-ok? m r (list (make-Tree (vec (knot 0 0 0 1) (knot 1 1 0 0)) 1 nil 4)
+                              (make-Tree (vec (knot 0 0 1 2) (knot 1 2 0 0) (knot 2 1 0 0)) 1 nil 4)
+                              (make-Tree (vec (knot 0 0 1 2) (knot 1 1 0 0) (knot 2 2 0 0)) 1 nil 4)
+                              (make-Tree (vec (knot 0 0 1 1) (knot 1 1 1 1)) 1 nil 4)
+                              (make-Tree (vec (knot 0 0 1 1) (knot 1 3 2 1) (knot 2 2 1 1)) 1 nil 4)))
+         (invalid? m r (turn (nothing) past) 3) (invalid? m r (Case-with-full (turn past past) 2) 100)
+         (invalid? m r (turn (nothing) far) 100) (invalid? m r (Case-with-full (turn far far) 2) 100)
+         (invalid? m r (turn (make-Tree (vec (knot 0 0 0 0)) 1 nil 2) own) 100)
+         (invalid? m r (Case-with-full (turn three three) 2) 100)
+         (invalid? m r (turn (nothing) three) 100) (invalid? m r (turn (nothing) twice) 4)
+         (invalid? m r (turn (nothing) (make-Tree (apply vec (crowd 0)) 1 nil 4)) 1000000))))
+
+;; The number of the first check by hand that fails, or 0.
+(def- by-hand ((m int) (r int)) -> i64 !ffi
+  (cond ((not (edits-ok? m r)) 10) ((not (empty-ok? m r 19)) 11) ((not (title-ok? m r)) 12)
+        ((not (let ((b (c-malloc 1 4194304))) (and (ops-ok? b r 0) (ops-ok? b r 1)))) 13)
+        ((not (revisions-ok? m r)) 14) ((not (lists-ok? m r)) 15) ((not (damaged-ok? m r)) 16)
+        ((not (cycles-ok? m r)) 17) (t 0)))
+
+(def main () -> i64 (!ffi !io)
+  (let ((m (c-malloc 1 (size))) (r (c-malloc 1 256)) (how (if (null (cdr (sys-argv))) "" (nth 1 (sys-argv)))))
+    (ffi-write-i64 m 0 24635342)
+    (cond ((equal how "corpus") (corpus m r 90 nil))
+          ((not (if (equal how "short") (plans-ok? m 4 24 9) (plans-ok? m 7 5040 300))) 8)
+          (t (let ((bad (cases m r 0 (if (equal how "short") 60 12000))))
+               (cond ((not (= bad 0)) bad) ((window-ok? m) (by-hand m r)) (t 9)))))))

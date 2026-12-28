@@ -315,7 +315,7 @@
     (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
 
 ;; A FULL_RESET over the 4 MiB patch buffer within AM_MAX_PATCH_OPS (70 boxes x 60,000 B TEST_ID, ~283 ops) is
-;; AM_ERR_OOM under UI_V1 (am_reconcile.c section 3.1 guard 2), on mount and when an incremental frame outgrows it;
+;; AM_ERR_OOM under UI_V1 (the trial reset of am_reconcile_leaf_s.als), on mount and when an incremental frame outgrows it;
 ;; LEGACY_V1 keeps AM_ERR_FRAME_LIMIT.
 (def- check-reset-over-patch-buf () -> i64
   (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))

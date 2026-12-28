@@ -95,6 +95,27 @@
        "turns a874e2653e2daf29\n"
        "measured 2334 patched 2023 in-place 286 completed 70\n"))
 
+;; The paths other than one.
+(def- without ((paths (list str)) (path str)) -> (list str)
+  (cond ((null paths) nil)
+        ((equal (car paths) path) (without (cdr paths) path))
+        (t (cons (car paths) (without (cdr paths) path)))))
+
+;; The historical runtime calls the reconciler in am_reconcile.c, which am_runtime.c now contains. Return the common
+;; objects with that file and its leaf in place of the current leaf. The header no longer has its scratch macro.
+(def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (common (list str))) -> (list str) (!fs !exec)
+  (let ((src (cat dir "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
+        (leaf-src (cat dir "/original_reconcile_leaf.aln")) (leaf (cat dir "/original_reconcile_leaf.o"))
+        (current (cat dir "/am_reconcile_leaf_s.o")))
+    (write-file src (run-ok "read historical reconciler" (list "git" "show" (cat base ":ext/touch/core/am_reconcile.c"))))
+    (write-file leaf-src
+      (run-ok "read historical reconcile leaf" (list "git" "show" (cat base ":ext/touch/core/am_reconcile_leaf_s.aln"))))
+    (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
+    (run-ok "compile the historical reconciler"
+      (append (list cc "-O2" "-std=c11" "-Iext/touch/core" "-DAM_LIS_SCRATCH(m)=(10U*(uint32_t)(m)+8U)") defs
+              (list "-c" src "-o" obj)))
+    (cons obj (cons leaf (without common current)))))
+
 ;; Recompile the exact historical C runtime and its core leaf when Git history is available. The fixed trace lets
 ;; downstream source archives run the suite.
 (def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> str (!fs !exec !io)
@@ -104,7 +125,8 @@
       (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o")))
         (write-file src (run-ok "read historical core leaves" (list "git" "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
         (build-leaf (native/dbm-host-alien-target) "-O2" src obj nil)
-        (run-ok "historical C runtime" (build-probe cc "-O2" dir defs common (at r 1) obj nil)))
+        (run-ok "historical C runtime"
+          (build-probe cc "-O2" dir defs (historical-reconciler cc dir defs base common) (at r 1) obj nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 
@@ -118,7 +140,7 @@
     (vec "leave a replaced code slot loaded" nil 0 "app->code[old_slot].loaded = false;" "app->code[old_slot].loaded = true;")
     (vec "allow a code slot change in an AOT-only commit" t 0 "const int aot_only = 1;" "const int aot_only = 0;")
     (vec "pass an incorrect measurement request extent" nil 2 "(size_t)count * sizeof(AmMReq), ammr, len" "(size_t)count * sizeof(AmMReq) + 1U, ammr, len")
-    (vec "use a different list ID in the patch" nil 3 "am_pw_list_window(&w, o->node_id, o->list_id" "am_pw_list_window(&w, o->node_id, o->list_id ^ 1U")
+    (vec "put a different scroll generation in the patch" nil 3 "clamped, next_gen);" "clamped, next_gen ^ 1U);")
     (vec "stage the generation as the sample" nil 3 "ss->sample_seq = (uint32_t)scroll[2];" "ss->sample_seq = (uint32_t)scroll[1];")
     (vec "bypass paired resize dispatch" nil 5 "if (route & PAIR)" "if (route & (PAIR << 6))")
     (vec "ignore a requested reset" nil 6 "if (route & RESET) t->want_full_reset = true;" "")

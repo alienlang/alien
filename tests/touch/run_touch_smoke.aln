@@ -15,7 +15,7 @@
 ;; Explicit source list avoids linking any incidental files added under core/.
 (def- core-srcs () -> (list str)
   (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; Echo each stage's diagnostic; carry the first failure back to the caller.
@@ -87,7 +87,7 @@
                      (leaf-build "lib/touch/am_core_aot_leaf_s.aln" aot-o)
                      (leaf-build "lib/touch/am_core_reload_leaf_s.aln" rl-o)
                      (leaf-build "ext/touch/core/am_layout_leaf_s.aln" lay-o)
-                     (leaf-build "ext/touch/core/am_reconcile_leaf_s.aln" rec-o)
+                     (leaf-build "ext/touch/core/am_reconcile_leaf_s.als" rec-o)
                      (leaf-build "ext/touch/core/am_reload_leaf_s.als" delta-o)
                      (leaf-build "ext/touch/core/am_vm_leaf_s.als" vm-o)
                      (leaf-build "ext/touch/core/am_codec_leaf_s.als" codec-o)

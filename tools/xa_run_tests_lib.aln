@@ -831,6 +831,8 @@
       "tests/touch/leaf_s/reconcile_cases/oracles.aln"
       "tests/touch/leaf_s/reconcile_cases/checks.aln"
       "tests/touch/leaf_s/reconcile_cases/mutants.aln"
+      "tests/touch/leaf_s/reconcile_cases/mutant_table.aln"
+      "tests/touch/leaf_s/reconcile_cases/run_cases.aln"
       "tests/touch/leaf_s/android_cases/reconciler_probe.als"
       "tests/touch/leaf_s/ios_publish/ios_publish_host_cases.aln"
       "tests/touch/leaf_s/ios_scalar/host_driver.aln"

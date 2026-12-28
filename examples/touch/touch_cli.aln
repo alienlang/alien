@@ -69,7 +69,7 @@
 ;; Share the exact freestanding runtime source list between the host and APK.
 (def- core () -> (list str)
   (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Keep warning and release settings identical across native targets.
@@ -1714,7 +1714,7 @@
         (vec "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s" nil)
         (vec "ext/touch/core/am_anim_abi.als" "am_anim_abi" t)
         (vec "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s" nil)
-        (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" nil)
+        (vec "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s" nil)
         (vec "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s" nil)))
 
 ;; Name the generated module after its target and point it at the headers beside it. The repository map in

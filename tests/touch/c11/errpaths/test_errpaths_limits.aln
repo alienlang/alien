@@ -3,9 +3,8 @@
 ;;; The animation engine takes doubles from gesture code, and coverage showed that
 ;;; almost none of its nonfinite or out-of-range admission runs in the suites. Layout
 ;;; and reconcile take their scratch from a slab tier, and the branches where that
-;;; scratch runs out, including the reconcile fallback that walks the tree instead
-;;; of using a cached order, don't run either. A small scratch cap reaches them
-;;; directly, which is the same state a widget tier reaches with a bigger tree.
+;;; scratch runs out don't run either. A small scratch cap reaches them directly,
+;;; which is the same state a widget tier reaches with a bigger tree.
 ;;;
 ;;; A refused animation has to leave the engine without a slot and the next tick
 ;;; without a record, so those are checked behind every refusal.
@@ -481,14 +480,14 @@
       (abi-set "AmApp" "scratch.cap" app real)
       rc)))
 
-;; Reconcile scratch failures and the fallback walk. With room for the match links
-;; and the sort order but not the cached preorder plus its move reserve, creation
-;; has to walk the tree, and the patch still has to describe the new node.
+;; Reconcile without room for its first and for its last block. With 168 bytes for the sink of an op, two match links,
+;; 16 hash slots and two words, two blocks for the new node and one for the old, the patch describes the new node.
 (def- check-reconcile () -> i64 (!io !ffi)
   (let* ((app (committed-app)) (next (fc/c-app-get app 15)) (cap (fc/c-app-get app 4)) (patch (fc/c-app-ptr app 2)))
-    (ec/eq! (reconcile-with app 4 1) -7 "reconcile match links past the scratch")
-    (ec/eq! (reconcile-with app 64 99) 57 "reconcile fallback walk emits the full patch")
-    (ec/eq! (fc/c-app-get app 34) 4 "reconcile fallback walk creates the new node")
+    (ec/eq! (reconcile-with app 4 1) -7 "reconcile sink past the scratch")
+    (ec/eq! (reconcile-with app 160 99) -7 "reconcile removals past the scratch")
+    (ec/eq! (reconcile-with app 168 99) 57 "reconcile in just enough scratch emits the full patch")
+    (ec/eq! (fc/c-app-get app 34) 4 "reconcile in just enough scratch creates the new node")
     (abi-set "AmApp" "next_view_epoch" app 4294967040)
     (ec/eq! (c-recovery app) -18 "reconcile recovery with the epoch exhausted")
     (abi-set "AmApp" "next_view_epoch" app next)

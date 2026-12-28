@@ -770,7 +770,7 @@ struct AmApp {
 #define AM_APP_MAGIC 0x50414D41U /* "AMAP" */
 
 /* ========================================================================= */
-/* Kernel entrypoints (am_layout.c / am_reconcile.c)                         */
+/* Kernel entrypoints (am_layout.c, am_runtime.c for reconcile)              */
 /* ========================================================================= */
 
 typedef struct {
@@ -825,12 +825,7 @@ void am_mcache_flush(AmApp *app, uint32_t env_gen);
  * slab tier's cache (the restarted layout would only evict and re-request its own entries). */
 int  am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h);
 
-/* LIS move planner (TOUCH 4.2). old_pos[k] = old relative index of
- * target[k]. Emits moves as (k, target_index). scratch >= AM_LIS_SCRATCH(m). */
-#define AM_LIS_SCRATCH(m) (10U * (uint32_t)(m) + 8U)
-uint32_t am_lis_moves(const uint32_t *old_pos, uint32_t m, uint32_t *out_k,
-                      uint32_t *out_target_index, uint32_t *scratch);
-
+/* Reconcile in am_reconcile_leaf_s.als (TOUCH 3.1, 4.2, 4.3). Both return the patch length or an error. */
 int am_reconcile_emit(AmApp *app);
 int am_reconcile_recovery(AmApp *app);
 

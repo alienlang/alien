@@ -1,7 +1,7 @@
 /*
  * ext/touch/core/am_ambp_stream.c -- C ABI of the fail-closed multi-chunk AMBP streaming envelope
  * (AMBS v2, CONTINUES) and the host monotonic admission gate. Header validation, reassembly state
- * and frame ordering live in am_reconcile_leaf_s.aln; payload copies and the AMBP parse stay here.
+ * and frame ordering live in am_reconcile_leaf_s.als; payload copies and the AMBP parse stay here.
  *
  * Strictly freestanding C11: 0 malloc, 0 libc, 0 static mutable globals.
  */

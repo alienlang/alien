@@ -213,7 +213,7 @@
 ;; Build the iOS adapter's dependencies with their original optimization levels.
 (def- build-ios-leaves ((alien str) (tgt str) (dir str) (rows (list (list str)))) -> bool (!io !exec)
   (if (null rows) t
-    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_reload" "am_codec" "am_vm")) ".als" ".aln"))))
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_reload" "am_codec" "am_reconcile" "am_vm")) ".als" ".aln"))))
       (and (sc-anim-build src (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
                                    "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o")))
            (build-ios-leaves alien tgt dir (cdr rows))))))
@@ -233,7 +233,6 @@
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
-        "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"

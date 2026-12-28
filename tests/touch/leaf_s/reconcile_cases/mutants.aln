@@ -1,11 +1,12 @@
-;;; Synthetic ELF64, Mach-O64 and Wasm32 audit fixtures, and the production substitutions whose
-;;; exact first differential witness the reconciliation suite requires.
+;;; Synthetic ELF64, Mach-O64 and Wasm32 audit fixtures, and the run of all production mutants and record faults of
+;;; mutant_table.aln.
 (module reconcile_cases.mutants
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (import reconcile_cases.support :only (source run engine gc-flag object-paths skip))
-  (export fixtures mutants)
+  (import reconcile_cases.mutant_table :as mt)
+  (import reconcile_cases.support :only (source records engine gc-flag object-paths skip))
+  (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
   (def- le ((x i64) (n i64)) -> str
@@ -56,218 +57,83 @@
     (print "[PASS] reconcile audit fixtures: ELF STT_OBJECT, Mach-O weak def/ref and Wasm memory64 rejected")
     0)
 
-  ;; Production substitutions carry the exact first differential witness, not just an arbitrary nonzero exit.
-  (def- mu ((code i64) (before str) (after str)) -> (tuple i64 str str) (vec code before after))
+  ;; One job for sh/run-parallel: compile a mutant into its own fresh directory, link it with the run that covers it and
+  ;; exit with that run's status. A failed build exits with 90 to 92, which no case does.
+  (def- job ((cc str) (target str) (dir str) (src str) (m (tuple i64 str str)) (idx i64) (objs str))
+    -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro)
+    (let* ((old (at m 1)) (d (cat dir "/mutant-" (str idx))))
+      (if (not (and (sh/mkdir-p d) (= (len (s/split-str src old)) 2) (not (equal old (at m 2)))))
+        (error (cat "mutant path or non-unique anchor: " old)))
+      (write-file (cat d "/leaf.als") (s/replace-all src old (at m 2)))
+      (vec (str (at m 0))
+           (list "sh" "-c" (cat "build/alien --alien-s --hidden --target " target " -O2 --verify-ir --file " d
+                                "/leaf.als --out-obj " d "/leaf.o || exit 90; " cc " " objs " " d
+                                "/leaf.o -lm -lpthread -o " d
+                                "/test || exit 91; test -x " d "/test || exit 92; exec " d "/test"))
+           nil (or (sh/cwd) ".") 30)))
 
-  ;; Guard boundaries, lower-bound tie policy, chain reconstruction and exclusive-prefix moves.
-  (def- move-mutants () -> (list (tuple i64 str str))
-    (list (mu 13 "(< m 2)" "(<= m 2)")
-          (mu 13 "(if (= k m) (return 0))" "(if (>= k (- m 1)) (return 0))")
-          (mu 13 "(k i64 1)" "(k i64 2)")
-          (mu 13 "(> (ptr-load-u32 pos k)" "(< (ptr-load-u32 pos k)")
-          (mu 14 "(if (= k m) (return 0))" "(if (> k m) (return 0))")
-          (mu 15 "(>= x m)" "(> x m)")
-          (mu 16 "(!= (ptr-load-u32 buf (+ tree x)) 0)" "(> (ptr-load-u32 buf (+ tree x)) 1)")
-          (mu 16 "(ptr-put-u32! buf (+ tree x) 1)" "(ptr-put-u32! buf (+ tree x) 0)")
-          (mu 13 "(ptr-put-u32! buf (+ tree k) 0)" "(ptr-put-u32! buf (+ tree k) 1)")
-          (mu 13 "(< (ptr-load-u32 pos (ptr-load-u32 buf mid)) x)" "(> (ptr-load-u32 pos (ptr-load-u32 buf mid)) x)")
-          (mu 13 "(ptr-put-u32! buf lo k)" "(ptr-put-u32! buf lo 0)")
-          (mu 13 "(if (= lo 0) m" "(if (= lo 0) 0")
-          (mu 17 "(if (= lo 0) m" "(if (<= lo 1) m")
-          (mu 17 "(bit-and k (- 0 k))" "1")
-          (mu 17 "(anchor i64 m)" "(anchor i64 0)")
-          (mu 13 "(set! anchor x)" "(set! anchor m)")
-          (mu 24 "(while (<= i m)" "(while (< i m)")
-          (mu 17 "(- (ptr-load-u32 buf (+ tree i)) 1)" "(ptr-load-u32 buf (+ tree i))")
-          (mu 13 "(rank i64 0)" "(rank i64 1)")
-          (mu 17 "(set! i anchor)" "(set! i (- anchor 1))")
-          (mu 13 "(ptr-put-u32! keys moves k)" "(ptr-put-u32! keys moves x)")
-          (mu 13 "(ptr-put-u32! targets moves rank)" "(ptr-put-u32! targets moves x)")
-          (mu 13 "(return moves)" "(return (+ moves 1))")))
+  (def- jobs ((cc str) (target str) (dir str) (src str) (ms (list (tuple i64 str str))) (idx i64) (objs str))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (if (null ms) nil (cons (job cc target dir src (car ms) idx objs) (jobs cc target dir src (cdr ms) (+ idx 1) objs))))
 
-  ;; Independently vary wire widths, empty and nonempty counts, neighboring fields and upper bits.
-  (def- metric-mutants () -> (list (tuple i64 str str))
-    (list (mu 40 "(+ 20 (* n 27))" "(+ 19 (* n 27))")
-          (mu 40 "(+ (* n 2) 1)" "(* n 2)")
-          (mu 40 "(+ 8 (+ (* screens 12)" "(+ 7 (+ (* screens 12)")
-          (mu 40 "(+ 2 (* root 5))" "(+ 1 (* root 5))")
-          (mu 41 "(* n 27)" "(* n 26)")
-          (mu 41 "(* n 13)" "(* n 12)")
-          (mu 41 "(* n 3)" "(* n 2)")
-          (mu 41 "(* n 2)" "(* n 1)")
-          (mu 41 "(* root 5)" "(* root 4)")
-          (mu 41 "(= (ptr-load-u32 tb 3) 0)" "(<= (ptr-load-u32 tb 3) 1)")
-          (mu 42 "(= kind 8)" "(= kind 7)")
-          (mu 43 "(or (= kind 8) (= kind 9))" "(= kind 8)")
-          (mu 42 "57 17" "57 16")
-          (mu 43 "57 17" "56 17")
-          (mu 44 "(+ i 8)) 255" "(+ i 8)) 65535")
-          (mu 44 "(* children 13)" "(* children 12)")
-          (mu 44 "(* binds 10)" "(* binds 9)")
-          (mu 44 "(shr counts 16)" "(shr counts 17)")
-          (mu 44 "(* props 11)" "(* props 10)")
-          (mu 44 "(* props 4)" "(* props 2)")
-          (mu 44 "tb p) 0xff0000" "tb p) 0xffff0000")
-          (mu 44 "(+ p 3)) 2" "(+ p 3)) 1")
-          (mu 45 "tb p) 0xff0000" "tb p) 0x10000")
-          (mu 45 "(ptr-load-u32 tb (+ p 3))" "(ptr-load-u32 tb (+ p 2))")
-          (mu 46 "(* screens 11)" "(* screens 10)")
-          (mu 46 "(* screens 12)" "(* screens 11)")
-          (mu 46 "(* screens 4)" "(* screens 2)")
-          (mu 46 "(+ i 2)) 16" "(+ i 2)) 17")))
+  ;; Every mutant must end with the exact status of its table entry.
+  (def- killed ((rs (list (tuple str i64 str str i64))) (ms (list (tuple i64 str str))) (n i64)) -> i64
+    (cond ((null rs) n)
+          ((= (at (car rs) 1) (at (car ms) 0)) (killed (cdr rs) (cdr ms) (+ n 1)))
+          (t (error (cat "mutant " (at (car ms) 1) " => " (at (car ms) 2) ": expected " (str (at (car ms) 0)) ", got "
+                         (str (at (car rs) 1)) "\n" (at (car rs) 2) (at (car rs) 3))))))
 
-  ;; Header, admission, reader and abort rules of am_rec_s_ambs_feed.
-  (def- ambs-feed-mutants () -> (list (tuple i64 str str))
-    (list (mu 50 "(if (slice-null? s) (return -1))" "(if (slice-null? s) (return 0))")
-          (mu 51 "(>= (len c) 28)" "(>= (len c) 29)")
-          (mu 51 "0x000253424d410000" "0x000253424d400000")
-          (mu 51 "0x000253424d410000" "0x000353424d410000")
-          (mu 51 "(shl head 16)" "(shl (shr head 1) 17)")
-          (mu 56 "(shl head 16) 0x000253424d410000" "(shl head 32) 0x53424d4100000000")
-          (mu 58 "(< idx total)" "(<= idx total)")
-          (mu 60 "(<= total 64)" "(<= total 65)")
-          (mu 52 "(<= total 64)" "(< total 64)")
-          (mu 51 "(shr head 48) (if (< (+ idx 1) total) 2 0)" "(shr head 48) (if (< idx total) 2 0)")
-          (mu 61 "(shr head 48) (if (< (+ idx 1) total) 2 0)" "(shr head 48) (bit-and (shr head 48) 2)")
-          (mu 63 "(shr head 48) (if (< (+ idx 1) total) 2 0)"
-            "(bit-and (shr head 48) 3) (if (< (+ idx 1) total) 2 0)")
-          (mu 78 "(if (= idx 0) 1 0))" "1)")
-          (mu 52 "(if (= idx 0) 1 0))" "0)")
-          (mu 88 "(<= (load-u32 c 20) 65536)" "(<= (load-u32 c 20) 65537)")
-          (mu 52 "(<= (load-u32 c 20) 65536)" "(< (load-u32 c 20) 65536)")
-          (mu 66 "(= (load-u32 c 24) (- (len c) 28))" "(<= (load-u32 c 24) (- (len c) 28))")
-          (mu 67 "(= (load-u32 c 24) (- (len c) 28))" "(>= (load-u32 c 24) (- (len c) 28))")
-          (mu 87 "(if (u> order 1) (return -29))" "(if (u> order 2) (return -29))")
-          (mu 85 "(if (u> order 1) (return -29))" "(if (> order 1) (return -29))")
-          (mu 86 "(if (u> order 1) (return -29))" "(if (!= order 0) (return -29))")
-          (mu 84 "(or (<= order 0)" "(or (< order 0)")
-          (mu 90 "(at s (offsetof AmbsGate has_applied))) 0))" "(at s (offsetof AmbsGate has_applied))) -1))")
-          (mu 82 "(bit-or 1 (shl (bit-and (at c 6) 1) 8))" "(shl (bit-and (at c 6) 1) 8)")
-          (mu 84 "(bit-or 1 (shl (bit-and (at c 6) 1) 8))" "1")
-          (mu 89 "(put-u64! s (offsetof AmbsReader dst_used) 0)" "(put-u32! s (offsetof AmbsReader view_epoch) 0)")
-          (mu 88 "(put-u64! s (offsetof AmbsReader frame_seq) 0)" "(put-u32! s (offsetof AmbsReader frame_seq) 0)")
-          (mu 88 "(put-u64! s (offsetof AmbsReader expected_idx) 0)"
-            "(put-u32! s (offsetof AmbsReader expected_idx) 0)")
-          (mu 80 "(bit-and state 0xff0000)" "(bit-and state 0xff00)")
-          (mu 108 "(bit-and state 0xff0000)" "(bit-and state 0xffff0000)")
-          (mu 77 "(<= ops 65536)" "(<= ops 65537)")
-          (mu 52 "(<= ops 65536)" "(< ops 65536)")
-          (mu 79 "(if (= (bit-and state 1) 0) (= idx 0)" "(if (= (bit-and state 1) 0) (>= idx 0)")
-          (mu 75 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
-            "(= idx (load-u16 s (offsetof AmbsReader expected_idx)))")
-          (mu 71 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
-            "(= total (load-u16 s (offsetof AmbsReader total_chunks)))")
-          (mu 74 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
-            "(= (load-u32 c 8) (load-u32 s (offsetof AmbsReader view_epoch)))")
-          (mu 73 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
-            "(= (load-u32 c 12) (load-u32 s (offsetof AmbsReader frame_seq)))")
-          (mu 51 "(<= end (load-u32 s (offsetof AmbsReader dst_cap)))"
-            "(< end (load-u32 s (offsetof AmbsReader dst_cap)))")
-          (mu 80 "(<= end (load-u32 s (offsetof AmbsReader dst_cap)))"
-            "(<= end (+ (load-u32 s (offsetof AmbsReader dst_cap)) 1))")
-          (mu 70 "(bit-and end 0xffffffff)" "(load-u32 c 24)")
-          (mu 51 "(put-u64! s (offsetof AmbsReader view_epoch) id)"
-            "(put-u32! s (offsetof AmbsReader view_epoch) (load-u32 c 8))")
-          (mu 51 "(shl (+ (load-u32 c 16) 1) 32)" "(shl (load-u32 c 16) 32)")
-          (mu 70 "(bit-or ops (shl" "(bit-or (load-u32 c 20) (shl")
-          (mu 51 "(put! s (offsetof AmbsReader started) 1)" "(put! s (offsetof AmbsReader started) 0)")
-          (mu 108 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "(bit-and (at c 6) 1)")
-          (mu 52 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "0")
-          (mu 51 "(= (bit-and (at c 6) 2) 0)" "(= (bit-and (at c 6) 2) 2)")
-          (mu 109 "(field-put! AmbsReader dst s 0 (field-get AmbsGate dst s 0))"
-            "(field-put! AmbsReader dst s 0 (field-get AmbsReader dst s 0))")
-          (mu 110 "(field-put! AmbsReader dst_cap s 0 (field-get AmbsGate dst_cap s 0))"
-            "(field-put! AmbsReader dst_cap s 0 (field-get AmbsReader dst_cap s 0))")
-          (mu 84 "(put-u64! s (offsetof AmbsGate inflight_epoch) id)"
-            "(put-u32! s (offsetof AmbsGate inflight_epoch) (load-u32 c 8))")
-          (mu 70 "(return used)" "(return 0)")
-          (mu 80 "(set! rc -7)" "(set! rc -1)")
-          (mu 73 "(put-u32! s (offsetof AmbsReader total_ops) 0)))))"
-            "(put-u32! s (offsetof AmbsReader aborted) 0)))))")
-          (mu 78 "      (put-u32! s (offsetof AmbsReader total_ops) 0)\n      (progn"
-            "      (put! s (offsetof AmbsReader aborted) 0)\n      (progn")
-          (mu 106 "(if (= (at s (offsetof AmbsGate has_inflight)) 0) (return rc))"
-            "(if (= (at s (offsetof AmbsGate has_inflight)) 2) (return rc))")
-          (mu 86 "(put-u16! s (offsetof AmbsGate has_inflight) 0)" "(put! s (offsetof AmbsGate has_inflight) 0)")
-          (mu 86 "(put-u16! s (offsetof AmbsGate has_inflight) 0)" "(put! s (offsetof AmbsGate chunk0_full_reset) 0)")
-          (mu 71 "(put-u32! s (offsetof AmbsReader dst_used) 0)" "(put! s (offsetof AmbsReader aborted) 1)")
-          (mu 71 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader aborted) 1)")
-          (mu 54 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader complete) 0)")))
+  ;; Kill every mutant with the -O2 objects left in `dir`: those of the reconciler with run_cases, the rest with the C
+  ;; test.
+  (def mutants ((cc (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+    (cond
+      ((null cc) (skip "reconcile mutants" "host C compiler"))
+      ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
+      (t
+       (let* ((runs (mt/run-mutants)) (ambs (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)))
+              (src (read-file (source))) (c (s/join-nonempty cc " "))
+              (a (jobs c target (cat dir "/run") src runs 0 (cat dir "/run_cases.o")))
+              (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs") src ambs 0
+                       (s/join-nonempty (object-paths dir (cons "native.c" (engine))) " ")))
+              (n (killed (sh/run-parallel 8 (append a b)) (append runs ambs) 0)))
+         (if (not (= n 289)) (error (cat "mutant count: " (str n))))
+         (print "[PASS] reconcile exact-exit mutants: 289/289 (194 reconciler + 95 AMBS)")
+         0))))
 
-  ;; Frame ordering, then the five operations of am_rec_s_ambs_gate.
-  (def- ambs-gate-mutants () -> (list (tuple i64 str str))
-    (list (mu 83 "(if (= set 0) (return 2))" "(if (= set 0) (return 1))")
-          (mu 81 "(if (= set 0) (return 2))" "(if (= set 0) (return 0))")
-          (mu 83 "(u> a b)" "(> a b)")
-          (mu 82 "(u> a b)" "(u>= a b)")
-          (mu 83 "(b i64 (bit-or (shl mark 32) (shr mark 32)))" "(b i64 mark)")
-          (mu 82 "((= a b) 0)" "((= a b) -1)")
-          (mu 85 "(t -1)))))" "(t 0)))))")
-          (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset 0)))"
-            "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset -1)))")
-          (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and"
-            "(or (slice-null? g) (<= (len g) (sizeof AmbsGate)) (and")
-          (mu 83 "(bit-or epoch (shl seq 32))" "(bit-or seq (shl epoch 32))")
-          (mu 82 "(at g (offsetof AmbsGate has_applied))) 0) -29 0)"
-            "(at g (offsetof AmbsGate has_applied))) -1) -29 0)")
-          (mu 106 "(or (!= order 0) (!= reset" "(or (> order 0) (!= reset")
-          (mu 94 "(or (!= order 0) (!= reset" "(or (< order 0) (!= reset")
-          (mu 92 "(!= reset (at g (offsetof AmbsGate chunk0_full_reset)))"
-            "(> reset (at g (offsetof AmbsGate chunk0_full_reset)))")
-          (mu 93 "(!= reset (at g (offsetof AmbsGate chunk0_full_reset)))"
-            "(< reset (at g (offsetof AmbsGate chunk0_full_reset)))")
-          (mu 92 "(set! rc -1))\n             (if (= rc 0) (return 0))"
-            "(set! rc -1))\n             (if (<= rc 0) (return rc))")
-          (mu 92 "(if (< op 3)" "(if (<= op 3)")
-          (mu 92 "(if (< op 3)" "(if (< op 5)")
-          (mu 82 "(or (!= rc 0) (and (= op 0) (<= order 0))" "(or (and (= op 0) (<= order 0))")
-          (mu 84 "(and (= op 0) (<= order 0))" "(and (= op 0) (< order 0))")
-          (mu 82 "(and (= op 0) (<= order 0))" "(<= order 0)")
-          (mu 90 "(and (= op 2) (or (!= order 0)" "(and (= op 2) (or (< order 0)")
-          (mu 90 "(and (= op 2) (or (!= order 0)" "(and (= op 2) (or (u> order 1)")
-          (mu 84 "(= (at g (offsetof AmbsReader complete)) 0)" "(= (at g (offsetof AmbsReader started)) 0)")
-          (mu 82 "(= (at g (offsetof AmbsReader complete)) 0)" "(= (at g (offsetof AmbsReader complete)) 1)")
-          (mu 81 "(if (= op 0) (return 0))" "(if (= op 9) (return 0))")
-          (mu 83 "(put-u64! g (offsetof AmbsGate applied_epoch) id)"
-            "(put-u32! g (offsetof AmbsGate applied_epoch) (bit-and epoch 0xffffffff))")
-          (mu 82 "(put! g (offsetof AmbsGate has_applied) 1)" "(put! g (offsetof AmbsGate has_applied) 0)")
-          (mu 98 "(if (u> order 1) (return 0))" "(if (> order 1) (return 0))")
-          (mu 99 "(if (u> order 1) (return 0))" "(if (u> order 0) (return 0))")
-          (mu 92 "(put-u16! g (offsetof AmbsGate has_inflight) 0)" "(put! g (offsetof AmbsGate has_inflight) 0)")
-          (mu 82 "(put-u16! g (offsetof AmbsGate has_inflight) 0)" "(put! g (offsetof AmbsGate chunk0_full_reset) 0)")
-          (mu 82 "(put-u32! g (offsetof AmbsReader dst_used) 0)" "(put! g (offsetof AmbsReader complete) 0)")
-          (mu 82 "(if (= op 2) 0 256)" "256")
-          (mu 92 "(if (= op 2) 0 256)" "0")))
+  ;; One job for sh/run-parallel: plant a fault in a copy of the leaf or of the C core, and exit with 0 only if the
+  ;; comparison with the other side, as it is, names the field.
+  (def- fault-job ((clang (list str)) (dir str) (tgt str) (f (tuple str str str str)) (idx i64))
+    -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro !exec)
+    (let* ((file (at f 0)) (core "ext/touch/core/") (src (read-file (cat core file))) (d (cat dir "/fault-" tgt "-" (str idx)))
+           (leaf (equal (cat core file) (source))) (h (if leaf (cat d "/leaf.h") (cat dir "/am_reconcile_leaf_s_" tgt ".h"))))
+      (if (not (and (sh/mkdir-p d) (= (len (s/split-str src (at f 1))) 2))) (error (cat "fault anchor: " (at f 1))))
+      (if leaf 0 (progn (sh/exec-cmd (list "sh" "-c" (cat "cp " core "*.[ch] " d)) "") 0))
+      (write-file (cat d "/" file) (s/replace-all src (at f 1) (at f 2)))
+      (vec (at f 3)
+           (list "sh" "-c"
+                 (cat (if (not leaf) ""
+                        (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
+                             " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
+                      (s/join-nonempty (records clang tgt (if leaf core d) h (cat dir "/layout.c")) " ")
+                      " > " d "/log 2>&1; test $? = 1 || exit 91; grep -q 'static assertion failed.*" (at f 3) "$' " d
+                      "/log || { cat " d "/log; exit 92; }"))
+           nil (or (sh/cwd) ".") 30)))
 
-  ;; Compile into a fresh directory for each mutant. Never accept stale objects, hangs or linker failures.
-  (def- kill ((cc (list str)) (target str) (dir str) (src str) (cases (list (tuple i64 str str))) (idx i64)
-              (timeout-bin str) (objs (list str))) -> i64 (!exec !fs !fs-ro)
-    (if (null cases) idx
-      (let* ((m (car cases)) (old (at m 1)) (d (cat dir "/mutant-" (str idx)))
-             (bad (cat d "/leaf.aln")) (obj (cat d "/leaf.o")) (bin (cat d "/test")))
-        (if (not (and (sh/mkdir-p d) (= (len (s/split-str src old)) 2) (not (equal old (at m 2)))))
-          (error (cat "mutant path or non-unique anchor: " old)))
-        (write-file bad (s/replace-all src old (at m 2)))
-        (oa/need-absent (list obj bin))
-        (run (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
-                   "--file" bad "--out-obj" obj) 0)
-        (run (append (append cc (list (gc-flag target))) objs (list obj "-o" bin)) 0)
-        (if (not (oa/outputs-written (list obj bin))) (error (cat "mutant output missing: " old)))
-        (run (list timeout-bin "10" bin) (at m 0))
-        (kill cc target dir src (cdr cases) (+ idx 1) timeout-bin objs))))
+  (def- fault-jobs ((clang (list str)) (dir str) (tgt str) (fs (list (tuple str str str str))) (idx i64))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro !exec)
+    (if (null fs) nil (cons (fault-job clang dir tgt (car fs) idx) (fault-jobs clang dir tgt (cdr fs) (+ idx 1)))))
 
-  ;; Kill exactly 23 move, 28 metric, 60 feed and 35 gate mutants against the -O2 native oracle left in `dir`.
-  (def mutants ((cc (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
-    (let ((moves (move-mutants)) (metrics (metric-mutants)) (feed (ambs-feed-mutants)) (gate (ambs-gate-mutants)))
-      (if (not (and (= (len moves) 23) (= (len metrics) 28) (= (len feed) 60) (= (len gate) 35)))
-        (error "mutant table drift: want 23 move + 28 metric + 60 feed + 35 gate"))
-      (cond
-        ((null cc) (skip "reconcile mutants" "host C compiler"))
-        ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
-        (t
-         (let* ((timeout-bin (or (oa/find-tool "timeout") (oa/find-tool "gtimeout") (error "missing timeout")))
-                (n (kill cc target dir (read-file (source)) (append moves metrics feed gate) 0 timeout-bin
-                     (object-paths dir (cons "native.c" (engine))))))
-           (if (not (= n 146)) (error (cat "mutant count: expected 146, got " (str n))))
-           (print "[PASS] reconcile exact-exit mutants: 146/146 (23 move + 28 metric + 60 feed + 35 gate)")
-           0))))))
+  (def- all-found ((rs (list (tuple str i64 str str i64)))) -> bool
+    (cond ((null rs) t) ((= (at (car rs) 1) 0) (all-found (cdr rs)))
+          (t (error (cat "record fault missed (" (str (at (car rs) 1)) "): " (at (car rs) 0) "\n" (at (car rs) 2)
+                         (at (car rs) 3))))))
+
+  ;; Move or resize fields of each record on one side only, for a 64-bit and a 32-bit target, with the headers and
+  ;; layout.c left in `dir`.
+  (def faults ((clang (list str)) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+    (if (null clang) (skip "reconcile record faults" "clang")
+      (let ((fs (mt/record-faults)))
+        (all-found (sh/run-parallel 8 (append (fault-jobs clang dir "x86-64-linux" fs 0)
+                                              (fault-jobs clang dir "wasm32-none" fs 0))))
+        (print (cat "[PASS] reconcile record faults: " (str (len fs)) " in the leaf or in C only, each found on x86-64 and Wasm32"))
+        0))))

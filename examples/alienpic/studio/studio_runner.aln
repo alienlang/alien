@@ -47,7 +47,7 @@
 ;; Return explicit C11 AlienTouch core source files.
 (def- touch-core-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
@@ -90,7 +90,7 @@
     (if (sh/file-p rec) nil
       (run "Compile reconcile Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
-              "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)))
+              "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec)))
     (if (sh/file-p vo)
       nil
       (run "Compile core VM Typed Alien-S leaf"

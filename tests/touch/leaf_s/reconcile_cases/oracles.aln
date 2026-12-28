@@ -1,184 +1,79 @@
-;;; The embedded C11 reference for the reconciliation leaves: move planning, metrics and the AMBS
-;;; stream reader, gate and cases the differential runs compare the production leaves against.
+;;; C11 test code for the reconciliation leaf: its records against those of the runtime, the reference for its AMBS reader and gate, and the cases that compare both.
 (module reconcile_cases.oracles
-  (export move-oracle metric-oracle ambs-reference ambs-steps ambs-cases)
+  (export layout-pins ambs-reference ambs-steps ambs-cases)
 
-  ;; Use a literal remove/insert sequence instead of Fenwick arithmetic. Quadratic simulation
-  ;; is confined to the small test arrays; independently check the final permutation too.
-  (def move-oracle () -> str
-    "#include \"am_runtime.h\"
-#define CAP 129U
-static uint32_t pos[CAP], keys[CAP+1], targets[CAP+1], scratch[AM_LIS_SCRATCH(CAP)+1];
-static uint32_t tails[CAP], prev[CAP], kept[CAP], live[CAP];
-static uint32_t seed = 0x78ef23U;
-static uint32_t draw(void) { seed = seed * 1664525U + 1013904223U; return seed; }
-static int same(uint32_t m) {
-    uint32_t len = 0, moves = 0;
-    for (uint32_t k = 0; k < m; ++k) {
-        uint32_t j = 0;
-        while (j < len && pos[tails[j]] < pos[k]) ++j;
-        prev[k] = j ? tails[j-1] : m;
-        tails[j] = k;
-        if (j == len) ++len;
-        kept[k] = 0; live[k] = k;
-        keys[k] = targets[k] = UINT32_MAX;
-    }
-    for (uint32_t k = tails[len-1]; k != m; k = prev[k]) kept[k] = 1;
-    for (uint32_t k = 0; k <= AM_LIS_SCRATCH(m); ++k) scratch[k] = 0xa57eU;
-    keys[m] = targets[m] = 0xfedcba98U;
-    int64_t count = am_rec_s_moves(pos, m, keys, targets, scratch);
-    if (count != m-len || keys[m] != 0xfedcba98U || targets[m] != 0xfedcba98U ||
-        scratch[AM_LIS_SCRATCH(m)] != 0xa57eU) return 0;
-    for (uint32_t k = m; k-- > 0;) {
-        if (kept[k]) continue;
-        uint32_t j = 0;
-        while (j < m && live[j] != pos[k]) ++j;
-        if (j == m) return 0;
-        for (; j+1 < m; ++j) live[j] = live[j+1];
-        j = 0;
-        if (k+1 == m) j = m-1;
-        else while (j+1 < m && live[j] != pos[k+1]) ++j;
-        if (keys[moves] != k || targets[moves] != j) return 0;
-        ++moves;
-        for (uint32_t i = m-1; i > j; --i) live[i] = live[i-1];
-        live[j] = pos[k];
-    }
-    for (uint32_t k = 0; k < m; ++k) if (live[k] != pos[k]) return 0;
-    for (uint32_t k = moves; k < m; ++k)
-        if (keys[k] != UINT32_MAX || targets[k] != UINT32_MAX) return 0;
-    return moves == m-len;
-}
-static int check_moves(void) {
-    pos[0] = 1; pos[1] = 0;
-    if (am_rec_s_moves(pos, 0, keys, targets, scratch) || am_rec_s_moves(pos, 1, keys, targets, scratch)) return 10;
-    if (am_rec_s_moves(pos, 429496729, keys, targets, scratch)) return 11;
-    if (am_rec_s_moves(NULL, 2, keys, targets, scratch) || am_rec_s_moves(pos, 2, NULL, targets, scratch) ||
-        am_rec_s_moves(pos, 2, keys, NULL, scratch) || am_rec_s_moves(pos, 2, keys, targets, NULL)) return 12;
-    if (!same(2)) return 13;
-    pos[0] = 0; pos[1] = 1; scratch[0] = 123;
-    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || scratch[0] != 123) return 14;
-    pos[0] = 2; pos[1] = 0; scratch[6] = 0; keys[0] = targets[0] = 321;
-    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 15;
-    pos[0] = 1; pos[1] = 1;
-    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 16;
-    pos[0] = 1; pos[1] = 2; pos[2] = 0;
-    if (!same(3)) return 17;
-    pos[0] = 2; pos[1] = 1; pos[2] = 0;
-    if (!same(3)) return 18;
-    /* Factoradic enumeration of every permutation through length eight. */
-    for (uint32_t m = 2, fact = 1; m <= 8; ++m) {
-        fact *= m;
-        for (uint32_t n = 0; n < fact; ++n) {
-            uint32_t r = n;
-            for (uint32_t i = 0; i < m; ++i) {
-                uint32_t j = r % (i+1); r /= i+1;
-                pos[i] = pos[j]; pos[j] = i;
-            }
-            if (!same(m)) return (int)(20+m);
-        }
-    }
-    for (uint32_t n = 0; n < 1024; ++n) {
-        uint32_t m = 2 + n % (CAP-1);
-        for (uint32_t i = 0; i < m; ++i) {
-            uint32_t j = draw() % (i+1);
-            pos[i] = pos[j]; pos[j] = i;
-        }
-        if (!same(m)) return 30;
-    }
-    return 0;
-}
-")
-
-  ;; Independently count wire categories using named C fields rather than packed word offsets.
-  (def metric-oracle () -> str
-    "typedef struct {
-    AmTreeHdr h;
-    AmTNode n[9];
-    AmTPresent screen[8];
-    AmTProp p[9][7];
-} Snapshot;
-static Snapshot snap;
-static int metrics(void) {
-    const AmTreeHdr *h = &snap.h;
-    uint64_t children = 0, ints = 0, strings = 0, payload = 0, binds = 0, lists = 0, scroll = 0, titles = 0;
-    for (unsigned i = 0; i < h->node_count; ++i) {
-        const AmTNode *n = &snap.n[i];
-        children += n->child_count;
-        lists += n->kind == AM_VIEW_LAZY_LIST;
-        scroll += n->kind == AM_VIEW_SCROLL_VIEW;
-        binds += n->bind_count;
-        for (unsigned j = 0; j < n->prop_count; ++j) {
-            if (snap.p[i][j].is_str) { ++strings; payload += snap.p[i][j].str_len; }
-            else ++ints;
-        }
-    }
-    for (unsigned i = 0; i < h->present_count; ++i) titles += snap.screen[i].title_len;
-    uint64_t root = h->main_root != 0, n = h->node_count, screens = h->present_count;
-    uint64_t ops = n+root+1+children+ints+strings+binds+n+lists+scroll;
-    uint64_t bytes = AM_AMBP_HDR_SIZE+n*(6+21)+root*5+2+screens*11+titles+children*13+
-                     ints*11+strings*9+payload+binds*10+lists*57+scroll*17;
-    uint64_t bound = AM_AMBP_HDR_SIZE+8+n*(6+13+21)+ints*11+strings*9+payload+binds*10+
-                     lists*57+scroll*17+screens*12+titles;
-    uint64_t out[4];
-    out[0] = out[1] = out[2] = out[3] = UINT64_MAX;
-    int64_t work = am_rec_s_metrics((const uint32_t *)(const void *)&snap, out);
-    return work == (int64_t)(children+3*n) && out[0] == ops && out[1] == bytes && out[2] == bound &&
-           out[3] == UINT64_MAX;
-}
-static int check_metrics(void) {
-    if (!metrics()) return 40;
-    snap.h.main_root = 1; snap.h.node_count = 1;
-    if (!metrics()) return 41;
-    snap.n[0].kind = AM_VIEW_SCROLL_VIEW;
-    if (!metrics()) return 42;
-    snap.n[0].kind = AM_VIEW_LAZY_LIST;
-    if (!metrics()) return 43;
-    snap.n[0].flags = 255; snap.n[0].child_count = 1; snap.h.node_count = 2;
-    snap.n[0].bind_count = UINT16_MAX; snap.n[0].extra_off = offsetof(Snapshot,p);
-    snap.n[0].prop_count = 2; snap.p[0][0].prop_id = UINT16_MAX; snap.p[0][0]._pad = 255;
-    snap.p[0][1].is_str = 1;
-    if (!metrics()) return 44;
-    snap.p[0][1].str_len = UINT32_MAX; snap.p[0][1].is_str = 128;
-    if (!metrics()) return 45;
-    snap.h.present_count = 2; snap.h.present_off = offsetof(Snapshot,screen);
-    snap.screen[0].title_len = UINT16_MAX; snap.screen[1].title_len = 7; snap.screen[1].pres_kind = 2;
-    if (!metrics()) return 46;
-    for (uint32_t k = 0; k < 2048; ++k) {
-        snap.h.node_count = draw()%10; snap.h.main_root = draw()%3; snap.h.present_count = draw()%9;
-        for (unsigned i = 0; i < snap.h.present_count; ++i) snap.screen[i].title_len = (uint16_t)draw();
-        for (unsigned i = 0; i < snap.h.node_count; ++i) {
-            AmTNode *n = &snap.n[i];
-            n->extra_off = offsetof(Snapshot,p) + i*sizeof(snap.p[0]);
-            n->kind = (uint8_t)(draw()%12); n->flags = (uint8_t)draw(); n->child_count = draw()%120;
-            n->prop_count = (uint16_t)((draw() >> 8)%8); n->bind_count = (uint16_t)draw();
-            for (unsigned j = 0; j < n->prop_count; ++j) {
-                snap.p[i][j].is_str = (uint8_t)(draw() >> 31); snap.p[i][j].str_len = draw();
-            }
-        }
-        if (!metrics()) return 47;
-    }
-    return 0;
-}
+  ;; Every field of every struct-layout of the leaf, as the compiler emits it, against the declaration of the runtime: its
+  ;; offset and type, and the size and alignment of the whole. The sizes of the fields listed must add up to that, so
+  ;; neither side can have another one.
+  (def layout-pins () -> str
+    "#include \"am_runtime.c\"
+#include \"am_ambp_stream.h\"
+#define OF(t, f) (((t *)0)->f)
+#define IS(t, f, type) __builtin_types_compatible_p(__typeof__(OF(t, f)), type)
+#define PIN_(t, s, c, f, size, at, cond) \\
+    _Static_assert(offsetof(t, c) == size * s##_OFF_##f + (at) && (cond), #t \".\" #c \" is not \" #s \".\" #f);
+#define PIN(t, s, c, f, size, at, cond) PIN_(t, s, c, f, size, at, cond)
+/* A field of the runtime that is one of the leaf, part of a word of it, a pointer or record, or a word it counts. */
+#define ONE(c, f) PIN(T, S, c, f, 1, 0, IS(T, c, __typeof__(OF(S, f))))
+#define PART(c, f, type, at) PIN(T, S, c, f, 1, at, IS(T, c, type) && IS(S, f, uint32_t))
+#define SAME(f) ONE(f, f)
+#define HELD(f) PIN(T, S, f, f, 1, 0, sizeof OF(T, f) == sizeof OF(S, f))
+#define WORD(f) PIN(T, S, f, f, 4, 0, IS(T, f, uint32_t) && IS(S, f, uint8_t))
+#define FIRST(c, ...) c
+#define ADD(...) + sizeof OF(T, FIRST(__VA_ARGS__, 0))
+#define WHOLE_(t, s, size, sum) _Static_assert(sizeof(t) == size * s##_SIZEOF && sizeof(s) == s##_SIZEOF && \\
+    _Alignof(t) == size * _Alignof(s) && (sum + _Alignof(t) - 1) / _Alignof(t) * _Alignof(t) == sizeof(t), #t);
+#define WHOLE(t, s, size, sum) WHOLE_(t, s, size, sum)
+#define TREE(X) X(magic, magic) X(node_count, count) X(next_node_id, next_id) X(main_root, main) \\
+    X(present_count, screens) X(present_off, screens_at) X(back_bytes, back) X(cap, cap) X(measure_env_gen, env_gen) \\
+    X(vp_w, w) X(vp_h, h) X(vp_safe_top, safe_top) X(vp_safe_bot, safe_bot) X(display_scale, scale) \\
+    X(env_off, env_at) X(_pad, pad)
+#define NODE(X, P) X(key, key) X(node_id, id) X(parent, parent) X(first_child, first) X(child_count, count) \\
+    X(extra_off, extra) P(prop_count, counts, uint16_t, 0) P(bind_count, counts, uint16_t, 2) \\
+    P(kind, look, uint8_t, 0) P(flags, look, uint8_t, 1) P(depth, look, uint16_t, 2) X(field_id, field) \\
+    X(list_id, list) X(x, x) X(y, y) X(w, w) X(h, h) X(text_rev, text_rev) X(last_host_rev, host_rev) \\
+    X(total_items, total) X(item_h, item_h) P(base_ov, over, uint16_t, 0) P(max_ov, over, uint16_t, 2) \\
+    X(first_idx, from) X(end_idx, to) X(scroll_gen, gen) X(last_sample_seq, sample) X(jump_seq, jump) \\
+    X(velocity, speed) X(eff_scroll, scroll) X(max_scroll, max_scroll) X(content_h, content) \\
+    X(req_jump_target, jump_to) X(req_jump_seq, jump_seq) X(match, link)
+#define REC(X) X(base) X(old) X(fresh) X(mem) X(mem_end) X(patch) X(cap) X(scrolls) X(scrolls_end) X(views) \\
+    X(views_end) X(edits) X(edits_end) X(staged) X(ui) X(work) X(epoch) X(next_epoch) X(seq) X(full) X(ops) \\
+    X(inverse) X(table) X(mask) X(matched) X(moved) X(scrolling) X(order) X(list) X(listed) X(at) X(end) X(sink)
+#define READER(X, H) H(dst) X(dst_cap) X(dst_used) X(view_epoch) X(frame_seq) X(total_ops) X(expected_idx) \\
+    X(total_chunks) X(started) X(complete) X(aborted) X(full_reset)
+#define GATE(X, H) H(reader) H(dst) X(dst_cap) X(applied_epoch) X(applied_seq) X(inflight_epoch) X(inflight_seq) \\
+    X(has_applied) X(has_inflight) X(chunk0_full_reset)
+#define T AmTreeHdr
+#define S tree
+TREE(ONE) WHOLE(T, S, 1, TREE(ADD))
+#undef T
+#undef S
+#define T AmTNode
+#define S node
+NODE(ONE, PART) WHOLE(T, S, 1, NODE(ADD, ADD))
+#undef T
+#undef S
+#define T AmRec
+#define S rec
+REC(WORD) WHOLE(T, S, 4, REC(ADD))
+#undef T
+#undef S
+#define T AmAmbpStreamReader
+#define S ambsreader
+READER(SAME, HELD) WHOLE(T, S, 1, READER(ADD, ADD))
+#undef T
+#undef S
+#define T AmAmbsHostGate
+#define S ambsgate
+GATE(SAME, HELD) ONE(_pad, pad) WHOLE(T, S, 1, GATE(ADD, ADD) ADD(_pad))
 ")
 
   ;; Embedded C11 reference for AMBS v2 admission: a field-by-field parse and explicit state updates,
   ;; independent of the leaf's packed words. Only the AMBP header parse is shared with production.
   (def ambs-reference () -> str
     "#include \"am_ambp_stream.h\"
-#define SAME(S, p, f) _Static_assert(p##_OFF_##f == offsetof(S, f), #S \".\" #f)
-_Static_assert(ambsreader_SIZEOF == sizeof(AmAmbpStreamReader) && ambsgate_SIZEOF == sizeof(AmAmbsHostGate), \"sizes\");
-SAME(AmAmbpStreamReader, ambsreader, dst); SAME(AmAmbpStreamReader, ambsreader, dst_cap);
-SAME(AmAmbpStreamReader, ambsreader, dst_used); SAME(AmAmbpStreamReader, ambsreader, view_epoch);
-SAME(AmAmbpStreamReader, ambsreader, frame_seq); SAME(AmAmbpStreamReader, ambsreader, total_ops);
-SAME(AmAmbpStreamReader, ambsreader, expected_idx); SAME(AmAmbpStreamReader, ambsreader, total_chunks);
-SAME(AmAmbpStreamReader, ambsreader, started); SAME(AmAmbpStreamReader, ambsreader, complete);
-SAME(AmAmbpStreamReader, ambsreader, aborted); SAME(AmAmbpStreamReader, ambsreader, full_reset);
-SAME(AmAmbsHostGate, ambsgate, reader); SAME(AmAmbsHostGate, ambsgate, dst);
-SAME(AmAmbsHostGate, ambsgate, dst_cap); SAME(AmAmbsHostGate, ambsgate, applied_epoch);
-SAME(AmAmbsHostGate, ambsgate, applied_seq); SAME(AmAmbsHostGate, ambsgate, inflight_epoch);
-SAME(AmAmbsHostGate, ambsgate, inflight_seq); SAME(AmAmbsHostGate, ambsgate, has_applied);
-SAME(AmAmbsHostGate, ambsgate, has_inflight); SAME(AmAmbsHostGate, ambsgate, chunk0_full_reset);
-_Static_assert(ambsgate_OFF_pad == offsetof(AmAmbsHostGate, _pad), \"AmAmbsHostGate._pad\");
+static uint32_t seed = 0xca07654aU;
+static uint32_t draw(void) { seed = seed * 1664525U + 1013904223U; return seed; }
 typedef struct { uint32_t flags, epoch, seq, idx, total, ops, size; } RefHeader;
 static int ref_header(const uint8_t *b, uint32_t len, RefHeader *h) {
     if (!b || len < 28 || b[0] != 'A' || b[1] != 'M' || b[2] != 'B' || b[3] != 'S' || am_rd_u16(b+4) != 2)
@@ -452,9 +347,5 @@ static int check_ambs(void) {
     }
     return rc;
 }
-int run(void) {
-    int rc = check_metrics();
-    if (!rc) rc = check_moves();
-    return rc ? rc : check_ambs();
-}
+int run(void) { return check_ambs(); }
 "))

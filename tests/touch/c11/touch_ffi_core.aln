@@ -197,7 +197,7 @@
   (extern-c r-am-flex-positions "am_flex_positions"
     ((sz c-ptr) (n u32) (inn i64) (gap i64) (just u32) (out c-ptr)) -> i32)
   (extern-c r-am-lazy-window "am_lazy_compute_window" ((in c-ptr) (out c-ptr)) -> i32)
-  (extern-c r-am-lis-moves "am_lis_moves" ((op c-ptr) (m u32) (ok c-ptr) (ot c-ptr) (sc c-ptr)) -> u32)
+  (extern-c r-am-rec-moves "am_rec_s_moves" ((m c-ptr) (len i64) (row i64) (n i64)) -> i64)
   (extern-c r-am-mcache-lookup "am_mcache_lookup" ((app c-ptr) (k c-ptr) (w c-ptr) (h c-ptr)) -> u32)
   (extern-c r-am-mcache-insert "am_mcache_insert" ((app c-ptr) (k c-ptr) (w i32) (h i32)) -> i32)
   (extern-c r-am-mcache-flush "am_mcache_flush" ((app c-ptr) (gen u32)) -> void)
@@ -507,7 +507,15 @@
   (def c-am-flex-positions ((sz int) (n i64) (inn i64) (gap i64) (just i64) (out int)) -> i64 !ffi
     (r-am-flex-positions sz n inn gap just out))
   (def c-am-lazy-window ((in int) (out int)) -> i64 !ffi (r-am-lazy-window in out))
-  (def c-am-lis-moves ((op int) (m i64) (ok int) (ot int) (sc int)) -> i64 !ffi (r-am-lis-moves op m ok ot sc))
+  ;; Plan moves in sc, which holds 6 m + 4 words, and copy which elements go where to ok and ot.
+  (def- copy-u32s! ((from int) (i i64) (to int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (progn (wr-u32! to (fx* 4 (fx- n 1)) (rd-u32 from (fx* 4 (fx+ i (fx- n 1))))) (copy-u32s! from i to (fx- n 1)))))
+  (def c-am-lis-moves ((op int) (m i64) (ok int) (ot int) (sc int)) -> i64 !ffi
+    (copy-u32s! op 0 sc m)
+    (let ((n (r-am-rec-moves sc (fx* 4 (fx+ 4 (fx* 6 m))) 0 m)))
+      (copy-u32s! sc (fx* 2 m) ok n)
+      (copy-u32s! sc (fx* 3 m) ot n)
+      n))
   (def c-am-mcache-lookup ((app int) (k int) (w int) (h int)) -> i64 !ffi (r-am-mcache-lookup app k w h))
   (def c-am-mcache-insert ((app int) (k int) (w i64) (h i64)) -> i64 !ffi (r-am-mcache-insert app k w h))
   (def c-am-mcache-flush ((app int) (gen i64)) -> i64 !ffi (progn (r-am-mcache-flush app gen) 0))

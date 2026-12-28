@@ -8,7 +8,7 @@
 
   ;; Core sources linked into the reference peer and the AMDV push harness.
   (def core-sources () -> (list str)
-    (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+    (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_reload.c"))
 
   ;; Resolve the Alien --target triple for the current host OS and architecture.

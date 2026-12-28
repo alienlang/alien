@@ -104,7 +104,6 @@ ext/touch/core/am_layout_v2.h
 ext/touch/core/am_primitives.c
 ext/touch/core/am_primitives.h
 ext/touch/core/am_primitives_leaf_s.aln
-ext/touch/core/am_reconcile.c
 ext/touch/ios/AMUIKitHostAnim.h
 ext/touch/ios/AMUIKitHostPresent.h
 ext/touch/ios/sdk/SimProjectionChecks.m

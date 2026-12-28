@@ -26,7 +26,7 @@
 
   ;; Explicit freestanding C11 core sources linked by the touch_kit Pure-Alien drivers.
   (def- core-srcs () -> (list str)
-    (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+    (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
           "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Compile one Typed Alien-S hidden leaf object, failing fast on nonzero exit status.
@@ -55,7 +55,7 @@
           (list (vec "-O2" "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s.o")
                 (vec "-O2" "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s.o")
                 (vec "-O2" "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s.o")
-                (vec "-O2" "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s.o")
+                (vec "-O2" "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s.o")
                 (vec "-O2" "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s.o")
                 (vec "-O2" "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s.o")
