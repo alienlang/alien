@@ -54,12 +54,13 @@
     (if (fx= i 15) o
       (let ((b (fxand (fxshr w i) 1)))
         (format (u8-vec-set (u8-vec-set o (q/qr-format-index n 0 i) b) (q/qr-format-index n 1 i) b) n w (fx+ i 1)))))
-  ;; Builds a 0/1 writable bitmap from route (XORs on duplicate slots to match sequential apply-mask on hostile routes).
-  (def- build-writable! ((wr !u8-vec) (route i32-vec) (i i64) (end i64) (sz i64)) -> !u8-vec
-    (if (fx>= i end) wr
+  ;; Marks the modules on route as writable (0) in a template that starts out fixed (2). A repeated slot flips back, to
+  ;; match a mask that is applied once per slot.
+  (def- route-template! ((tpl !u8-vec) (route i32-vec) (i i64) (sz i64)) -> !u8-vec
+    (if (fx>= i (len route)) tpl
       (let ((p (i32-vec-ref route i)))
-        (build-writable! (if (or (fx< p 0) (fx>= p sz)) wr (u8-vec-set wr p (fxxor (u8-vec-ref wr p) 1)))
-          route (fx+ i 1) end sz))))
+        (route-template! (if (or (fx< p 0) (fx>= p sz)) tpl (u8-vec-set tpl p (fxxor (u8-vec-ref tpl p) 2)))
+          route (fx+ i 1) sz))))
   ;; Precomputes all 96 6-bit horizontal period-6 row masks (96B .rodata) via macro.
   (defmacro qr-row-p6-bits96 ()
     (let* ((mbit (qr-mbit-fn))
@@ -77,54 +78,26 @@
                    (let ((v (col12 col12 (fx/ idx 6) (fxmod idx 6) 0 0)))
                      (self self (+ idx 1) (cons (bytes-byte (fxshr v 8)) (cons (bytes-byte (fxand v 255)) acc))))))))
       (go go 0 nil)))
-  ;; Inline 8-byte u64 SWAR mask step supporting both 0/1 wr (tpl?=0) and 0/1/2/3 tpl (tpl?=1: only 0 writable!) with zero call overhead.
-  (defmacro mask8-step! (o base wr p w8 tpl?)
-    `(let* ((v# (u8-vec-u64-at ,wr ,p))
-            (wb# (if (fx= ,tpl? 0) v# (u64-not (u64-or v# (u64-shr v# 1))))))
-       (u8-vec-set-u64 ,o ,p (u64-xor (u8-vec-u64-at ,base ,p) (u64-and wb# ,w8)))))
-  ;; Hoisted 24-byte (3x u64, period-6 aligned -> zero per-chunk shifts, PWF-hoisted!) inner row loop taking precomputed w8a/w8b/w8c.
-  (def- mask-row24! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (lim24 i64) (w8a i64) (w8b i64) (w8c i64) (tpl? i64)) -> !u8-vec
-    (if (fx> p lim24) o
-      (let* (((o1 !u8-vec) (mask8-step! o base wr p w8a tpl?))
-             ((o2 !u8-vec) (mask8-step! o1 base wr (fx+ p 8) w8b tpl?)))
-        (mask-row24! (mask8-step! o2 base wr (fx+ p 16) w8c tpl?) base wr (fx+ p 24) lim24 w8a w8b w8c tpl?))))
-  ;; 6-param zero-TLS matrix masker: expands 6-bit row pattern via SWAR multiply, hoists w8a/w8b/w8c once per row into mask-row24!.
-  ;; rmeta packs: (row-end << 30) | (total << 15) | (m << 12) | (n << 4) | (y12 + 1); p6 bit 58 = tpl? flag.
-  (def- mask-mat-v! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (rmeta i64) (p6f i64)) -> !u8-vec
-    (let* ((row-end (fxshr rmeta 30))
-           (tpl? (fxshr p6f 58))
-           (p6 (fxand p6f 281474976710655)))
-      (cond
-        ((fx<= (fx+ p 24) row-end)
-         (let* ((lo2 (fxand p6 65535)) (w8a (fxor p6 (fxshl lo2 48)))
-                (p6b (fxor (fxshr p6 16) (fxshl lo2 32))) (lo2b (fxand p6b 65535))
-                (w8b (fxor p6b (fxshl lo2b 48)))
-                (p6c (fxor (fxshr p6b 16) (fxshl lo2b 32)))
-                (w8c (fxor p6c (fxshl (fxand p6c 65535) 48)))
-                (lim24 (fx- row-end 24))
-                (cnt24 (fxshr (fx* (fx- row-end p) 2731) 16))
-                ((o1 !u8-vec) (mask-row24! o base wr p lim24 w8a w8b w8c tpl?)))
-           (mask-mat-v! o1 base wr (fx+ p (fx* cnt24 24)) rmeta p6f)))
-        ((fx<= (fx+ p 8) row-end)
-         (let* ((lo2 (fxand p6 65535)) (w8 (fxor p6 (fxshl lo2 48))))
-           (mask-mat-v! (mask8-step! o base wr p w8 tpl?) base wr (fx+ p 8) rmeta (fxor (fxshl tpl? 58) (fxor (fxshr p6 16) (fxshl lo2 32))))))
-        ((fx< p row-end)
-         (let* ((rv (u8-vec-ref wr p))
-                (wb
-                  (cond
-                    ((fx= tpl? 0) rv)
-                    ((fx= rv 0) 1)
-                    (t 0))))
-           (mask-mat-v! (u8-vec-set o p (fxxor (u8-vec-ref base p) (fxand wb (fxand p6 1))))
-             base wr (fx+ p 1) rmeta (fxor (fxshl tpl? 58) (fxor (fxshr p6 8) (fxshl (fxand p6 255) 40))))))
-        ((fx>= p (fxand (fxshr rmeta 15) 32767)) o)
-        (t
-         (let* ((n (fxand (fxshr rmeta 4) 255)) (m (fxand (fxshr rmeta 12) 7))
-                (y1 (fxand rmeta 15)) (ny (if (or (fx= y1 0) (fx= y1 12)) 0 y1))
-                (nrm (fxor (fxshl (fx+ p n) 30) (fxor (fxand rmeta 1073741808) (fx+ ny 1))))
-                (b6 (byte (qr-row-p6-bits96) (fx+ (fx* m 12) ny)))
-                (np6 (fxand (fx* b6 34630287489) 1103823438081)))
-           (mask-mat-v! o base wr p nrm (fxor (fxshl tpl? 58) np6)))))))
+  ;; Spreads the low eight bits of w over the bytes of a word. Byte k of the product keeps bit k alone, which the addition
+  ;; then carries into the top bit.
+  (def- spread-bits ((w i64)) -> int
+    (u64-and (u64-shr (u64+ (u64-and (u64* (fxand w 255) 72340172838076673) -9205322385119247871) 9187201950435737471) 7)
+             72340172838076673))
+  ;; Copies the modules [q, end) of a row from base to o, whole eights at a time, and flips the writable ones that the 0/1
+  ;; bytes of w select. Only 0 in tpl is writable, as for the scorer: the top bit of each byte of fixed is set for every
+  ;; other value. A row mask has period 6, so the bytes of its next word are the last six of w and then its third and fourth.
+  (def- mask-row! ((o !u8-vec) (base &u8-vec) (tpl &u8-vec) (q i64) (end i64) (w int)) -> !u8-vec
+    (if (fx> (fx+ q 8) end) o
+      (let* ((v (u8-vec-u64-at tpl q)) (fixed (u64-or v (u64+ (u64-and v 9187201950435737471) 9187201950435737471))))
+        (mask-row! (u8-vec-set-u64 o q (u64-xor (u8-vec-u64-at base q) (u64-and w (u64-not (u64-shr fixed 7)))))
+          base tpl (fx+ q 8) end (u64-or (u64-shr w 16) (u64-shl w 32))))))
+  ;; Writes base with mask m applied to every row from y on. The last eight modules of a row, which its whole eights do not
+  ;; reach, go first. bits holds the six mask bits of the row three times.
+  (def- mask-rows! ((o !u8-vec) (base &u8-vec) (tpl &u8-vec) (y i64) (n i64) (m i64)) -> !u8-vec
+    (if (fx>= y n) o
+      (let* ((bits (fx* (byte (qr-row-p6-bits96) (fx+ (fx* m 12) (fxmod y 12))) 4161)) (p (fx* y n)) (end (fx+ p n))
+             ((o1 !u8-vec) (mask-row! o base tpl (fx- end 8) end (spread-bits (fxshr bits (fxmod (fx- n 8) 6))))))
+        (mask-rows! (mask-row! o1 base tpl p end (spread-bits bits)) base tpl (fx+ y 1) n m))))
   ;; Produces a complete candidate matrix from an unmasked row-major byte string (empty on invalid geometry).
   (def qr-masked ((base str) (n i64) (level i64) (mask i64) (route i32-vec)) -> u8-vec
     (let ((sz (len base)))
@@ -132,10 +105,8 @@
               (fx< level 0) (fx> level 3) (fx< mask 0) (fx> mask 7))
         (u8-vec-make 0 0)
         (let* ((bv (u8-vec-copy-str (u8-vec-make sz 0) 0 base))
-               (wr (build-writable! (u8-vec-make sz 0) route 0 (len route) sz))
-               (rm0 (fxor (fxshl sz 15) (fxor (fxshl mask 12) (fxshl n 4))))
-               ((o1 !u8-vec) (mask-mat-v! (u8-vec-make sz 0) bv wr 0 rm0 0)))
-          (format o1 n (q/qr-format-word level mask) 0)))))
+               (tpl (route-template! (u8-vec-make sz 2) route 0 sz)))
+          (format (mask-rows! (u8-vec-make sz 0) bv tpl 0 n mask) n (q/qr-format-word level mask) 0)))))
   ;; Keeps up to six preceding runs in nine-bit lanes (including the virtual light border).
   (def- push-run ((h i64) (run i64)) -> i64
     (fxxor (fxshl (fxand h 35184372088831) 9) run))
@@ -216,6 +187,10 @@
              ((o2 !u8-vec) (if (fx> n 64) (pack-word64! o1 (fx+ dp 8) m (fx+ p 64) re total tgt) o1))
              ((o3 !u8-vec) (if (fx> n 128) (pack-word64! o2 (fx+ dp 16) m (fx+ p 128) re total tgt) o2)))
         (pack-bits-tail! o3 m re (fx+ dp 24) total n tgt))))
+  ;; Bytes of a bit matrix: 24 per row, for n rounded up to whole 8x8 blocks, and room for a word load at the end.
+  (def- bits-size ((n i64)) -> i64 (fx+ (fx* (fxand (fx+ n 7) -8) 24) 8))
+  ;; Unused high bits in the last word of an n-bit row.
+  (def- word-gap ((n i64)) -> i64 (fxand (fx- 0 n) 63))
   ;; Dispatches interior rows to zero-call PWF SIMD packer, then finishes trailing 1..3 rows safely.
   (def- pack-bits-mat! ((dst !u8-vec) (m &u8-vec) (total i64) (n i64) (tsh i64) (tgt i64)) -> !u8-vec
     (let* ((span (cond ((fx> n 128) 192) ((fx> n 64) 128) (t 64)))
@@ -245,18 +220,25 @@
   (def- mask-bits-t1! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t1! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 1 0 0 5))
   (def- mask-bits-t2! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t2! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 2 0 0 5))
   (def- mask-bits-t3! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t3! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 3 8 48 5))
-  ;; Stamps all 30 format bits directly into bit-matrix cb (or transposed tb) with zero calls, zero idiv, and PWF hoisted!
-  (def- format-bits! ((cb !u8-vec) (n i64) (w i64) (i i64) (tr? bool)) -> !u8-vec
-    (if (fx>= i 15) cb
-      (let* ((b (fxand (fxshr w i) 1)) (x0 (cond ((fx< i 8) 8) ((fx= i 8) 7) (t (fx- 14 i))))
-             (y0 (cond ((fx< i 6) i) ((fx< i 8) (fx+ i 1)) (t 8)))
-             (r0 (if tr? x0 y0)) (c0 (if tr? y0 x0)) (off0 (fx+ (fx* r0 24) (fxshr c0 3))) (bit0 (fxshl 1 (fxand c0 7)))
-             (old0 (u8-vec-ref cb off0))
-             ((o1 !u8-vec) (u8-vec-set cb off0 (if (fx= b 1) (fxor old0 bit0) (fxand old0 (fxxor bit0 255)))))
-             (x1 (if (fx< i 8) (fx- (fx- n 1) i) 8)) (y1 (if (fx< i 8) 8 (fx+ (fx- n 15) i)))
-             (r1 (if tr? x1 y1)) (c1 (if tr? y1 x1)) (off1 (fx+ (fx* r1 24) (fxshr c1 3))) (bit1 (fxshl 1 (fxand c1 7)))
-             (old1 (u8-vec-ref o1 off1)))
-        (format-bits! (u8-vec-set o1 off1 (if (fx= b 1) (fxor old1 bit1) (fxand old1 (fxxor bit1 255)))) n w (fx+ i 1) tr?))))
+  ;; Swaps the groups of k bits of x that m selects with their upper neighbours.
+  (defmacro swap-bits (x k m) `(fxor (fxand (fxshr ,x ,k) ,m) (fxshl (fxand ,x ,m) ,k)))
+  ;; Reverses the order of sixteen bits.
+  (def- reverse16 ((x i64)) -> i64
+    (let* ((a (swap-bits x 1 21845)) (b (swap-bits a 2 13107)) (c (swap-bits b 4 3855))) (swap-bits c 8 255)))
+  ;; Writes bits i..7 of w down column 8 from row byte p, skipping the timing row 6, and bits i+8..15 down it from row byte q.
+  (def- format-column! ((cb !u8-vec) (p i64) (q i64) (w i64) (i i64)) -> !u8-vec
+    (if (fx= i 8) cb
+      (let (((o1 !u8-vec) (u8-vec-set cb p (fxor (fxand (u8-vec-ref cb p) 254) (fxand w 1)))))
+        (format-column! (u8-vec-set o1 q (fxor (fxand (u8-vec-ref o1 q) 254) (fxand (fxshr w 8) 1)))
+          (fx+ p (if (fx= i 5) 48 24)) (fx+ q 24) (fxshr w 1) (fx+ i 1)))))
+  ;; Stamps both format copies into a bit matrix. row and col hold the sixteen modules of row 8 and of column 8 around the
+  ;; finders: bits 0..7 are positions 0..5, 7 and 8, and bits 8..15 are positions n-8..n-1.
+  (def- format-bits! ((cb !u8-vec) (n i64) (row i64) (col i64)) -> !u8-vec
+    (let* ((h (fx+ 192 (fxshr (fx- n 8) 3))) (sh (fxand (fx- n 8) 7))
+           (lo (fxor (fxand (u8-vec-u16-at cb 192) 65088) (fxor (fxand row 63) (fxshl (fxand row 192) 1))))
+           ((o1 !u8-vec) (u8-vec-set-u16 cb 192 lo))
+           ((o2 !u8-vec) (u8-vec-set-u16 o1 h (fxor (fxand (u8-vec-u16-at o1 h) (fxxor (fxshl 255 sh) 65535)) (fxshl (fxshr row 8) sh)))))
+      (format-column! o2 1 (fx+ (fx* (fx- n 8) 24) 1) col 0)))
   ;; Cold outlined scaled-finder (u >= 2) detector reloading w from L1D (sound z4 quiet-zone filter kills >90% u=2 false positives!).
   (def- has-scaled-finder? ((bm &u8-vec) (dp i64) (off i64)) -> bool
     (let* ((w (if (fx= off 0) (u64-shl (u8-vec-u64-at bm dp) 5) (u8-vec-u64-at bm (fx+ dp off))))
@@ -366,7 +348,7 @@
                          (fx+ (eq2x2-cnt c1 (u64-or (u64-shl c1 1) (u64-shr c0 63)) u1 (u64-or (u64-shl u1 1) (u64-shr u0 63)) (u64-not 0))
                               (eq2x2-cnt c2 (u64-or (u64-shl c2 1) (u64-shr c1 63)) u2 (u64-or (u64-shl u2 1) (u64-shr u1 63)) (u64-shr (u64-not 0) tsh)))))))))
   (def- score-cells-bits ((cb &u8-vec) (n i64) (end-dp i64)) -> i64
-    (let* ((r64 (fxand n 63)) (tsh (if (fx= r64 0) 0 (fx- 64 r64))))
+    (let ((tsh (word-gap n)))
       (cells-fin n
         (cond ((fx<= n 64) (score-cells-1 cb 24 end-dp tsh (i64-popcnt (u8-vec-u64-at cb 0)) 0))
               ((fx<= n 128) (score-cells-2 cb 24 end-dp tsh (fx+ (i64-popcnt (u8-vec-u64-at cb 0)) (i64-popcnt (u8-vec-u64-at cb 8))) 0))
@@ -403,10 +385,13 @@
   (def- choose-bits ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (bbt &u8-vec) (wbt &u8-vec) (n i64) (e i64) (i i64) (best i64) (bi i64)) -> i64
     (if (fx= i 8) bi
       (let* ((end-dp (fx* n 24)) (fw (q/qr-format-word e i)) (hm (fxshl (fx* i 12) 4))
+             (both (fxor (fxand fw 255) (fxshl (fxshr fw 7) 8))) (row (reverse16 both))
              ((c0 !u8-vec) (cond ((fx<= n 64) (mask-bits-1! cb bb wb 0 n hm))
                                  ((fx<= n 128) (mask-bits-2! cb bb wb 0 n hm))
                                  (t (mask-bits-3! cb bb wb 0 n hm))))
-             ((c1 !u8-vec) (format-bits! c0 n fw 0 nil))
+             ;; The dark module sits above the lower copy, where column 8 has no format bit, and keeps its value.
+             (col (fxor (fxand both 65279) (fxshl (fxand (u8-vec-ref c0 (fx+ (fx* (fx- n 8) 24) 1)) 1) 8)))
+             ((c1 !u8-vec) (format-bits! c0 n row col))
              (sc0 (score-cells-bits c1 n end-dp)))
         (if (fx>= sc0 best)
           (choose-bits c1 bb wb bbt wbt n e (fx+ i 1) best bi)
@@ -417,23 +402,20 @@
                      ((t0 !u8-vec) (cond ((fx<= n 64) (mask-bits-t1! c1 bbt wbt 0 n vm))
                                          ((fx<= n 128) (mask-bits-t2! c1 bbt wbt 0 n vm))
                                          (t (mask-bits-t3! c1 bbt wbt 0 n vm))))
-                     ((t1 !u8-vec) (format-bits! t0 n fw 0 t))
+                     ((t1 !u8-vec) (format-bits! t0 n col row))
                      (score (score-bitrows t1 end-dp n sc1 best)))
                 (if (fx< score best)
                   (choose-bits t1 bb wb bbt wbt n e (fx+ i 1) score i)
                   (choose-bits t1 bb wb bbt wbt n e (fx+ i 1) best bi)))))))))
-  ;; Scores all 8 masks in bit-space directly from base + wr/tpl (5 buffers vs 6 -> zero tb alloc!), then materializes winner once.
-  (def- choose ((base &u8-vec) (n i64) (e i64) (wr &u8-vec) (tpl? bool)) -> QrMask
-    (let* ((total (len base)) (rows8 (fxand (fx+ n 7) -8)) (bsize (fx+ (fx* rows8 24) 8))
-           (nb (fxshr (fx+ n 7) 3)) (r64 (fxand n 63)) (tsh (if (fx= r64 0) 0 (fx- 64 r64)))
+  ;; Scores all 8 masks in bit-space, then writes out the winner once. A module is writable where tpl is 0.
+  (def- choose ((base &u8-vec) (n i64) (e i64) (tpl &u8-vec)) -> QrMask
+    (let* ((total (len base)) (bsize (bits-size n)) (nb (fxshr (fx+ n 7) 3)) (tsh (word-gap n))
            (bb (pack-bits-mat! (u8-vec-make bsize 0) base total n tsh 1))
-           (wb (pack-bits-mat! (u8-vec-make bsize 0) wr total n tsh (if tpl? 0 1)))
+           (wb (pack-bits-mat! (u8-vec-make bsize 0) tpl total n tsh 0))
            (bbt (transpose-bits! (u8-vec-make bsize 0) bb n nb 0 0))
            (wbt (transpose-bits! (u8-vec-make bsize 0) wb n nb 0 0))
-           (bi (choose-bits (u8-vec-make bsize 0) bb wb bbt wbt n e 0 2147483647 0))
-           (rm0 (fxor (fxshl total 15) (fxor (fxshl bi 12) (fxshl n 4))))
-           ((o1 !u8-vec) (mask-mat-v! (u8-vec-make total 0) base wr 0 rm0 (if tpl? 288230376151711744 0))))
-      (make-qrmask bi (format o1 n (q/qr-format-word e bi) 0))))
+           (bi (choose-bits (u8-vec-make bsize 0) bb wb bbt wbt n e 0 2147483647 0)))
+      (make-qrmask bi (format (mask-rows! (u8-vec-make total 0) base tpl 0 n bi) n (q/qr-format-word e bi) 0))))
   ;; Looks up doubled 48-bit interleaved column-pair mask with division-free magic rx mod 6 (exact for 0..184).
   (def- col-mask48 ((m i64) (rx i64) (up bool)) -> i64
     (let ((w (pair-mask24-at (fx+ (fx+ (if up 48 0) (fx* m 6)) (fx- rx (fx* (fxshr (fx* rx 5462) 15) 6))))))
@@ -797,12 +779,12 @@
     (let ((sz (len base)))
       (if (or (fx< n 21) (fx> n 177) (not (fx= sz (fx* n n))) (not (fx= (len tpl) sz)) (fx< e 0) (fx> e 3))
         (make-qrmask 0 (u8-vec-make 0 0))
-        (choose base n e tpl t))))
+        (choose base n e tpl))))
   ;; Chooses the minimum standard mask penalty over all eight complete symbols (empty on invalid geometry).
   (def qr-best-mask ((base str) (n i64) (e i64) (route i32-vec)) -> QrMask
     (let ((sz (len base)))
       (if (or (fx< n 21) (fx> n 177) (not (fx= sz (fx* n n))) (fx< e 0) (fx> e 3))
         (make-qrmask 0 (u8-vec-make 0 0))
         (let ((bv (u8-vec-copy-str (u8-vec-make sz 0) 0 base))
-              (wr (build-writable! (u8-vec-make sz 0) route 0 (len route) sz)))
-          (choose bv n e wr nil))))))
+              (tpl (route-template! (u8-vec-make sz 2) route 0 sz)))
+          (choose bv n e tpl))))))

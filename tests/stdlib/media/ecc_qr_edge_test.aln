@@ -13,6 +13,8 @@
 (import ecc_qr_edge_mods.v40_layout :only (layout-and-mask-edges? v40-many-segments?))
 (import ecc_qr_edge_mods.fastpaths :only (fastpaths? png-row-edges?))
 (import ecc_qr_edge_mods.turned :only (decode-turns? full-damage-turns? wire-turns?))
+(import ecc_qr_edge_mods.limits :only (binary-modules? block-damage? capacities? finder-limits? stepwise-words? truncations? version-limits?))
+(import ecc_qr_edge_mods.mask_ref :only (any-side-match? best-masks-match? fixed-values? loose-routes? masks-match?))
 
 ;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
 (def main () -> str
@@ -28,6 +30,17 @@
       ((not (wire-turns? '(1 2 6 7 14 21 40))) "FAIL QR codewords of turned symbols")
       ((not (decode-turns? '(1 2 6 7 14 21 40))) "FAIL QR decode of turned symbols")
       ((not (full-damage-turns? '(2 3))) "FAIL QR decode of turned symbols at full damage")
+      ((not (stepwise-words? '(1 2 7 10 30 32 33 64 65 254))) "FAIL RS decoding by remainder")
+      ((not (capacities? 0 0)) "FAIL QR capacity table")
+      ((not (block-damage? 0)) "FAIL QR block correction limits")
+      ((not (truncations?)) "FAIL QR truncated streams")
+      ((not (and (finder-limits? 1) (finder-limits? 7) (finder-limits? 40))) "FAIL QR finder damage limits")
+      ((not (version-limits? '(7 24 40) 0)) "FAIL QR version damage limits")
+      ((not (binary-modules? '(1 2 3 4))) "FAIL QR module value check")
+      ((not (and (masks-match? 1 0) (loose-routes?))) "FAIL QR masks against reference")
+      ((not (and (best-masks-match? '(1 2 3) 128 0) (best-masks-match? '(9 10 11 20 21 32 33 40) 8 0))) "FAIL QR mask choice against reference")
+      ((not (any-side-match? 21 28 0)) "FAIL QR mask choice at other sides")
+      ((not (fixed-values?)) "FAIL QR template values")
       ((not (v40-many-segments?)) "FAIL v40 many-segments O(1) stack")
       ((not (m1-format)) "FAIL dual-copy QR format recovery")
       ((not (format-fallback?)) "FAIL QR format candidate fallback")

@@ -1,0 +1,198 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.limits -- capacity, damage and truncation limits.
+
+(module ecc_qr_edge_mods.limits
+  (export capacities? block-damage? truncations? finder-limits? binary-modules? stepwise-words? version-limits?)
+  (import result :as r)
+  (import reed_solomon :as rs)
+  (import qr.qr :as qr)
+  (import qr.qr_layout :as q)
+  (import qr.qr_segments :as seg)
+  (import qr.qr_decode :as d)
+  (import ecc_qr_edge_mods.hostile :only (next noise))
+
+  ;; Fills out with characters of the mode: 0 digits, 1 the base-45 alphabet, 2 arbitrary bytes.
+  (def- text ((mode i64) (x i64) (i i64) (out !u8-vec)) -> str
+    (if (fx= i (len out)) (bytes-from-tvec out 0 i)
+      (text mode (next x) (fx+ i 1)
+        (u8-vec-set out i (case mode ((0) (fx+ 48 (fxmod x 10))) ((1) (byte (q/qr-alphabet) (fxmod x 45))) (else (fxand x 255)))))))
+
+  ;; Encodes s with the byte mode's mask 3, or the given mode, at one version and level column.
+  (def- symbol ((s str) (v i64) (e i64) (mode i64)) -> (r/Result qr/QrCode str)
+    (match (qr/qr-options v (at (vec 'L 'M 'Q 'H) e) (at (vec 'numeric 'alphanumeric 'byte) mode) 3 (qr/qr-default-limits))
+      ((r/Ok o) (qr/qr-encode-opts s o)) ((r/Err x) (r/Err x))))
+
+  ;; The decoder returns exactly want for the matrix.
+  (def- reads? ((n i64) (m u8-vec) (want str)) -> bool
+    (match (d/qr-decode-matrix n m) ((r/Ok p) (equal p want)) ((r/Err _) nil)))
+
+  ;; The most characters whose bits fit in room, by trying counts from n on rather than by the encoder's formula.
+  (def- most ((mode i64) (room i64) (n i64)) -> i64
+    (let* ((k (fx+ n 1))
+           (bits (case mode ((0) (fx/ (fx+ (fx* k 10) 2) 3)) ((1) (fx/ (fx+ (fx* k 11) 1) 2)) (else (fx* k 8)))))
+      (if (fx> bits room) n (most mode room k))))
+
+  ;; At every version, level and mode the capacity round-trips and one more character is refused. i counts all 480 cases,
+  ;; and sum the capacities, which is pinned to the total of the ISO/IEC 18004 capacity table.
+  (def capacities? ((i i64) (sum i64)) -> bool
+    (if (fx= i 480) (fx= sum 591915)
+      (let* ((mode (fxmod i 3)) (e (fxand (fx/ i 3) 3)) (v (fx+ 1 (fx/ i 12))) (lay (q/qr-layout v e))
+             (band (cond ((fx< v 10) 0) ((fx< v 27) 1) (t 2)))
+             (w (case mode ((0) (fx+ 10 (fx* 2 band))) ((1) (fx+ 9 (fx* 2 band))) (else (if (fx= band 0) 8 16))))
+             (cap (most mode (fx- (fx* 8 (q/qrlayout-data lay)) (fx+ 4 w)) 0))
+             (s (text mode (fx+ i 1) 0 (u8-vec-make cap 0))))
+        (and (match (symbol s v e mode) ((r/Ok c) (reads? (qr/qrcode-size c) (qr/qrcode-modules c) s)) ((r/Err _) nil))
+             (match (symbol (cat s "7") v e mode)
+               ((r/Err x) (equal x (if (fx= cap 7089) "qr: payload exceeds limit" "qr: payload exceeds requested symbol capacity")))
+               (_ nil))
+             (capacities? (fx+ i 1) (fx+ sum cap))))))
+
+  ;; Flips one module in each of the codewords [j, end) of block b, data first and then parity.
+  (def- hurt-block ((lay q/QrLayout) (route i32-vec) (b i64) (j i64) (end i64) (m !u8-vec)) -> !u8-vec
+    (if (fx= j end) m
+      (let* ((k (q/qr-block-data lay b)) (slot (if (fx< j k) (q/qr-data-slot lay b j) (q/qr-ecc-slot lay b (fx- j k))))
+             (p (i32-vec-ref route (fx+ (fx* slot 8) (fxand (fx+ b j) 7)))))
+        (hurt-block lay route b (fx+ j 1) end (u8-vec-set m p (fxxor 1 (u8-vec-ref m p)))))))
+
+  ;; Damages count codewords in every step-th block from b on.
+  (def- hurt-every ((lay q/QrLayout) (route i32-vec) (b i64) (step i64) (count i64) (m !u8-vec)) -> u8-vec
+    (if (fx>= b (q/qrlayout-blocks lay)) m
+      (hurt-every lay route (fx+ b step) step count (hurt-block lay route b 0 count m))))
+
+  ;; For all 160 layouts, blocks at their correction limit decode, whether all of them are damaged, only every third one,
+  ;; or only the last. One more error in the last block must not give the payload back.
+  (def block-damage? ((i i64)) -> bool
+    (or (fx= i 160)
+        (let* ((v (fx+ 1 (fxshr i 2))) (e (fxand i 3)) (lay (q/qr-layout v e)) (n (q/qrlayout-size lay)) (sz (fx* n n))
+               (route (q/qr-route lay (q/qr-template v n))) (most (fxshr (q/qrlayout-ecc lay) 1)) (last (fx- (q/qrlayout-blocks lay) 1))
+               (s (text 2 (fx+ i 7) 0 (u8-vec-make (fx- (q/qrlayout-data lay) 3) 0))))
+          (match (symbol s v e 2)
+            ((r/Err _) nil)
+            ((r/Ok c)
+             (let ((m (qr/qrcode-modules c)))
+               (and (reads? n (hurt-every lay route 0 1 most (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz)) s)
+                    (reads? n (hurt-every lay route (fxmod i 3) 3 most (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz)) s)
+                    (reads? n (hurt-every lay route last 1 most (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz)) s)
+                    (not (reads? n (hurt-every lay route last 1 (fx+ most 1) (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz)) s))
+                    (block-damage? (fx+ i 1)))))))))
+
+  ;; Every proper prefix of a stream fails, up to the byte where only terminator bits are missing.
+  (def- prefixes? ((s str) (n i64) (enough i64) (want str)) -> bool
+    (or (fx> n (len s))
+        (and (match (seg/qr-segments (sub s 0 n) 1 64)
+               ((r/Ok p) (and (fx>= n enough) (equal p want))) ((r/Err _) (fx< n enough)))
+             (prefixes? s (fx+ n 1) enough want))))
+
+  ;; Cuts numeric, alphanumeric, byte and ECI streams at every byte: "8675309", "86753090", whose fifth byte ends one bit
+  ;; short, "QR-CODE", "bytes!" and "e" under ECI 26. The empty stream is an empty payload, so the walk starts at one byte.
+  (def truncations? () -> bool
+    (and (prefixes? (bytes-from-tvec (u8-vec-from-list '(16 31 99 132 164 0)) 0 6) 1 5 "8675309")
+         (prefixes? (bytes-from-tvec (u8-vec-from-list '(16 35 99 132 173 0)) 0 6) 1 6 "86753090")
+         (prefixes? (bytes-from-tvec (u8-vec-from-list '(32 60 173 232 49 20 224)) 0 7) 1 7 "QR-CODE")
+         (prefixes? (bytes-from-tvec (u8-vec-from-list '(64 102 39 151 70 87 50 16)) 0 8) 1 8 "bytes!")
+         (prefixes? (bytes-from-tvec (u8-vec-from-list '(113 164 1 101 0)) 0 5) 1 4 "e")))
+
+  ;; Flips the first k modules, row by row, of the finder whose top left module is p.
+  (def- hurt-finder ((m !u8-vec) (n i64) (p i64) (k i64)) -> u8-vec
+    (if (fx= k 0) m
+      (let ((a (fx+ p (fx+ (fx* n (fx/ (fx- k 1) 7)) (fxmod (fx- k 1) 7)))))
+        (hurt-finder (u8-vec-set m a (fxxor 1 (u8-vec-ref m a))) n p (fx- k 1)))))
+
+  ;; Turns m clockwise by a quarter.
+  (def- turn ((m u8-vec) (n i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len m)) out
+      (turn m n (fx+ i 1) (u8-vec-set out (fx+ (fx* (fxmod i n) n) (fx- (fx- n 1) (fx/ i n))) (u8-vec-ref m i)))))
+
+  ;; Whether the four orientations of m, from turn t on, all decode to want (ok) or all lack a finder pattern.
+  (def- all-turns? ((m u8-vec) (n i64) (t1 i64) (ok bool) (want str)) -> bool
+    (or (fx= t1 4)
+        (and (match (d/qr-decode-matrix n m)
+               ((r/Ok p) (and ok (equal p want))) ((r/Err x) (and (not ok) (equal x "qr: finder patterns not detected"))))
+             (all-turns? (turn m n 0 (u8-vec-make (len m) 0)) n (fx+ t1 1) ok want))))
+
+  ;; Ten wrong modules in any finder are tolerated and eleven are not, however the symbol is turned.
+  (def finder-limits? ((v i64)) -> bool
+    (let* ((n (fx+ 17 (fx* 4 v))) (sz (fx* n n)))
+      (match (symbol "FINDER" v 1 2)
+        ((r/Err _) nil)
+        ((r/Ok c)
+         (let* ((m (qr/qrcode-modules c))
+                (corner? (lambda ((p i64))
+                           (and (all-turns? (hurt-finder (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz) n p 10) n 0 t "FINDER")
+                                (all-turns? (hurt-finder (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz) n p 11) n 0 nil "")))))
+           (and (corner? 0) (corner? (fx- n 7)) (corner? (fx* n (fx- n 7)))))))))
+
+  ;; A value other than 0 or 1 is refused at every position, from p on, of an otherwise valid matrix.
+  (def- rejects-from? ((m u8-vec) (n i64) (p i64)) -> bool
+    (or (fx= p (len m))
+        (and (match (d/qr-decode-matrix n
+                      (u8-vec-set (u8-vec-copy (u8-vec-make (len m) 0) 0 m 0 (len m)) p (at (vec 2 128 255) (fxmod p 3))))
+               ((r/Err x) (equal x "qr: invalid matrix dimensions, limit, or module value")) (_ nil))
+             (rejects-from? m n (fx+ p 1)))))
+
+  ;; Covers sides whose module counts leave different remainders after whole 32-byte steps.
+  (def binary-modules? ((vs (list i64))) -> bool
+    (or (null vs)
+        (match (symbol "BIN" (car vs) 0 2)
+          ((r/Ok c) (and (rejects-from? (qr/qrcode-modules c) (qr/qrcode-size c) 0) (binary-modules? (cdr vs)))) ((r/Err _) nil))))
+
+  ;; Decodes a word with s parity bytes by way of its remainder.
+  (def- stepwise ((c rs/RsCodec) (s i64) (w str)) -> (r/Result str str)
+    (let ((rem (rs/rs-remainder c w)))
+      (if (rs/rs-intact? c rem) (r/Ok (sub w 0 (fx- (len w) s))) (rs/rs-repair (rs/rs-repair-codec c) w rem))))
+
+  ;; Decoding by way of the remainder agrees with rs-decode-with on intact, damaged, short and long words, with and without
+  ;; repair tables. Remainders of the wrong length are never intact, and an intact word has nothing to repair.
+  (def stepwise-words? ((widths (list i64))) -> bool
+    (or (null widths)
+        (let* ((s (car widths)) (k (if (fx> s 200) 1 40)) (none (i64-vec-make 0 0)) (nothing (u8-vec-make 0 0))
+               (msg (bytes-from-tvec (noise (fx+ s 5) 255 0 (u8-vec-make k 0)) 0 k)))
+          (match (rs/rs-qr-codec s 1)
+            ((r/Err _) nil)
+            ((r/Ok c)
+             (match (rs/rs-encode-with c msg)
+               ((r/Err _) nil)
+               ((r/Ok w)
+                (let* ((n (len w)) (warm (rs/rs-repair-codec (rs/rs-repair-codec c))) (cut (sub w 0 s)) (long (cat w w w w w w w))
+                       (zeros (lambda ((k i64)) (bytes-from-tvec (u8-vec-make k 0) 0 k))) ; a codeword at any valid length
+                       (lone (cat (zeros (fx- s 1)) (bytes-byte 1) (zeros (fx- 255 s)))) ; only the last remainder byte is not 0
+                       (bad (cat (sub w 0 (fx- n 1)) (bytes-byte (fxxor 1 (byte w (fx- n 1))))))
+                       (same? (lambda ((x str))
+                                (let ((want (rs/rs-decode-with c x none)))
+                                  (and (equal (stepwise c s x) want) (equal (stepwise warm s x) want))))))
+                  (and (same? w) (same? bad) (same? cut) (same? long) (same? "") (same? lone) (same? (zeros s)) (same? (zeros 255)) (same? (zeros 256))
+                       (rs/rs-intact? c (rs/rs-remainder c w)) (not (rs/rs-intact? c (rs/rs-remainder c bad)))
+                       (not (rs/rs-intact? c nothing)) (not (rs/rs-intact? c (u8-vec-make (fx+ s 7) 0)))
+                       (r/err-p (rs/rs-repair c bad nothing)) (r/err-p (rs/rs-repair c w (rs/rs-remainder c w)))
+                       (or (fx= s 1) (match (stepwise warm s bad) ((r/Ok p) (equal p msg)) (_ nil)))
+                       (stepwise-words? (cdr widths)))))))))))
+
+  ;; Flips the version bits set in bits of one copy.
+  (def- hurt-version ((m !u8-vec) (n i64) (copy i64) (bits i64) (i i64)) -> !u8-vec
+    (if (fx= i 18) m
+      (let ((p (q/qr-version-index n copy i)))
+        (hurt-version (if (fx= (q/qr-bit bits i) 0) m (u8-vec-set m p (fxxor 1 (u8-vec-ref m p)))) n copy bits (fx+ i 1)))))
+
+  ;; Whether the four orientations of m, from turn t1 on, all give the version error.
+  (def- all-bad-version? ((m u8-vec) (n i64) (t1 i64)) -> bool
+    (or (fx= t1 4)
+        (and (match (d/qr-decode-matrix n m) ((r/Err x) (equal x "qr: uncorrectable version metadata")) (_ nil))
+             (all-bad-version? (turn m n 0 (u8-vec-make (len m) 0)) n (fx+ t1 1)))))
+
+  ;; With one version copy unusable, three wrong bits in the other are tolerated and four are not, however the symbol is
+  ;; turned. The positions move with k, so that every bit is wrong once.
+  (def version-limits? ((vs (list i64)) (k i64)) -> bool
+    (cond
+      ((null vs) t)
+      ((fx= k 12) (version-limits? (cdr vs) 0))
+      (t (let* ((v (car vs)) (n (fx+ 17 (fx* 4 v))) (sz (fx* n n)) (copy (fxand k 1)) (three (fxshl 4161 (fxshr k 1))))
+           (match (symbol "VERSION" v 0 2)
+             ((r/Err _) nil)
+             ((r/Ok c)
+              (let* ((m (qr/qrcode-modules c))
+                     (four (fxxor three (fxshl 1 (fxmod (fx+ (fxshr k 1) 1) 6))))
+                     (with (lambda ((bits i64))
+                             (hurt-version (hurt-version (u8-vec-copy (u8-vec-make sz 0) 0 m 0 sz) n copy bits 0)
+                               n (fxxor copy 1) 262143 0))))
+                (and (all-turns? (with three) n 0 t "VERSION") (all-bad-version? (with four) n 0)
+                     (version-limits? vs (fx+ k 1))))))))))
+)

@@ -1,11 +1,11 @@
 ;;; Shortened systematic Reed-Solomon codes over GF(2^8). Wire order is high coefficient first.
 (module reed_solomon
-  (export RsCodec rs-codec rs-default-codec rs-qr-codec rs-encode rs-encode-with rs-decode rs-decode-with rs-decode-exact-with)
+  (export RsCodec rs-codec rs-default-codec rs-qr-codec rs-encode rs-encode-with rs-decode rs-decode-with rs-remainder rs-intact? rs-repair-codec rs-repair rs-decode-exact-with)
   (import result :as res)
   (import gf256 :as g)
 
   ;; Stores branchless GF(2^8) tables, the periodic power table, one 8 KiB nibble table per 32 parity bytes, and the
-  ;; tables of alpha^(k*j) that evaluate polynomials (nil in a QR codec, where the first damaged block builds them).
+  ;; tables of alpha^(k*j) that evaluate polynomials (nil in a QR codec, where rs-repair-codec or a damaged word builds them).
   (struct RsCodec
     (fcr i64)
     (nsym i64)
@@ -129,18 +129,18 @@
         (let* ((s (rscodec-nsym c)) (lim (fxand (fx+ (fxshl s 3) 255) -256)))
           (nibble-tables (power-units (rscodec-ex-wrap c) 1 s (u8-vec-make lim 0)) 0 lim 256 32 (rscodec-red c)))))
 
-  ;; Adds the evaluation tables, which pay off once a codec decodes more than one damaged block.
-  (def- with-powers ((c RsCodec)) -> RsCodec (rscodec-with-pow c (power-tables c)))
+  ;; Adds the evaluation tables, unless the codec has them. They pay off once it decodes more than one damaged block.
+  (def rs-repair-codec ((c RsCodec)) -> RsCodec (rscodec-with-pow c (power-tables c)))
 
   ;; Prepares a reusable codec for a validated field and first root in 0..254.
   (def rs-codec ((f g/GfField) (nsym int) (fcr int)) -> (res/Result RsCodec str)
     (if (and (fixnump nsym) (fx>= nsym 1) (fx<= nsym 254) (fixnump fcr) (fx>= fcr 0) (fx<= fcr 254))
-      (res/Ok (with-powers (build-codec (fxor 256 (g/gf-alpha f 8)) nsym fcr)))
+      (res/Ok (rs-repair-codec (build-codec (fxor 256 (g/gf-alpha f 8)) nsym fcr)))
       (res/Err "reed-solomon: expected 1..254 parity symbols and first root in 0..254")))
 
   ;; Builds the IEEE/QR polynomial-basis codec with first root alpha^0.
   (def rs-default-codec ((nsym int)) -> (res/Result RsCodec str)
-    (match (rs-qr-codec nsym 0) ((res/Ok c) (res/Ok (with-powers c))) ((res/Err e) (res/Err e))))
+    (match (rs-qr-codec nsym 0) ((res/Ok c) (res/Ok (rs-repair-codec c))) ((res/Err e) (res/Err e))))
 
   ;; Builds the QR codec, without evaluation tables. The rest is cheap enough for a single block, so blocks is ignored.
   (def rs-qr-codec ((nsym int) (blocks int)) -> (res/Result RsCodec str)
@@ -409,6 +409,20 @@
         (t (let ((rem (parity c word)))
              (if (all-zero? rem 0 s) (res/Ok (sub word 0 (fx- n s)))
                (let ((tbs (power-tables c))) (recover-ip c tbs (syndromes c tbs rem) word es))))))))
+
+  ;; Returns the remainder that rs-intact? and rs-repair read, or an empty vector for a word of invalid length.
+  (def rs-remainder ((c RsCodec) (word str)) -> u8-vec
+    (if (or (fx<= (len word) (rscodec-nsym c)) (fx> (len word) 255)) (u8-vec-make 0 0) (parity c word)))
+
+  ;; True when a word with this rs-remainder has no errors, so that its data bytes are the payload.
+  (def rs-intact? ((c RsCodec) (rem u8-vec)) -> bool
+    (and (fx>= (len rem) (fx+ (rscodec-nsym c) 8)) (all-zero? rem 0 (rscodec-nsym c))))
+
+  ;; Decodes a damaged word without known erasures from its rs-remainder. An intact word is an error here.
+  (def rs-repair ((c RsCodec) (word str) (rem u8-vec)) -> (res/Result str str)
+    (let ((s (rscodec-nsym c)) (n (len word)))
+      (if (or (fx<= n s) (fx> n 255) (fx< (len rem) (fx+ s 8))) (res/Err "reed-solomon: invalid codeword length")
+        (let ((tbs (power-tables c))) (recover-ip c tbs (syndromes c tbs rem) word (i64-vec-make 0 0))))))
 
   ;; Rejects truncation against an out-of-band block length before interpreting a shortened word.
   (def rs-decode-exact-with ((c RsCodec) (word str) (expected int) (es i64-vec)) -> (res/Result str str)
