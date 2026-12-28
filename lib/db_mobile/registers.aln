@@ -30,6 +30,7 @@
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
+  (import db_mobile.codec :as cd)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
 
@@ -244,19 +245,11 @@
   ;; Bottom (absent) cell register (`null` at bottom version).
   (def cellreg-bottom () -> CellReg (make-cellreg (regver-bottom) (CellValVal (dbt/DbNull))))
 
-  ;; Push canonical LE signed 61-bit integer into sb.
-  (def- push-i61! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
-
   ;; Push canonical DbVal bytes into sb (shared by merge tie-breaking and 120-bit row digests, sections 9.5-9.6).
   (def- push-canon-val! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
     (match v
       ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbInt n) (push-i61! (strbuf-push-byte! sb 1) n))
+      ((dbt/DbInt n) (cd/push-i61! (strbuf-push-byte! sb 1) n))
       ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) (val/canonicalize-f64 r)))
       ((dbt/DbBool b) (strbuf-push-byte! (strbuf-push-byte! sb 3) (if b 1 0)))
       ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
@@ -523,12 +516,14 @@
   (def- push-canon-vals! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end) sb (push-canon-vals! (push-canon-val! sb (vec-ref vs i)) vs (fx+ i 1) end)))
 
-  ;; Canonical encoding of a RowRegAlive non-key tuple (drops trailing DbNulls so column additions preserve digests).
+  ;; Push the non-key tuple after trimming trailing nulls to preserve digests when columns are added.
+  (def- push-row-tuple! ((sb !strbuf) (vs (vec dbt/DbVal))) -> !strbuf
+    (let ((tl (trimmed-len vs (vec-len vs))))
+      (push-canon-vals! (strbuf-push-u32! sb tl) vs 0 tl)))
+
+  ;; Encode the non-key tuple for the equal-version tie breaker.
   (def- canon-row-tuple-bytes ((vs (vec dbt/DbVal))) -> str
-    (let* ((tl (trimmed-len vs (vec-len vs)))
-           ((s0 !strbuf) (strbuf-push-u32! (strbuf-new 32) tl))
-           ((s1 !strbuf) (push-canon-vals! s0 vs 0 tl)))
-      (strbuf-to-str s1)))
+    (strbuf-to-str (push-row-tuple! (strbuf-new 32) vs)))
 
   ;; Commutative, associative, idempotent join of two RowGranRows sharing pk (Proof P1/P2). Always returns
   ;; canonicalized DbReal (+0.0, never -0.0) so equal-version signed-zero ties are strictly commutative.
@@ -677,7 +672,7 @@
     (let* ((lr (cellrow-live cr))
            (lv (livereg-ver lr))
            (cids (map-keys (cellrow-cols cr)))
-           ((s0 !strbuf) (push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) (cellrow-pk cr)))
+           ((s0 !strbuf) (cd/push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) (cellrow-pk cr)))
            ((s1 !strbuf) (if (regver-bottom-p lv)
                            (strbuf-push-byte! s0 0)
                            (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! s0 1)
@@ -690,7 +685,7 @@
   ;; Canonical 120-bit row digest for a RowGranRow (trailing DbNulls dropped; explicit 0x00/0x01 presence tag).
   (def row-gran-digest ((tid i64) (rr RowGranRow)) -> RowDigest
     (let* ((rv (rowgranrow-ver rr))
-           ((s0 !strbuf) (push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGR") tid)
+           ((s0 !strbuf) (cd/push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGR") tid)
                                     (rowgranrow-pk rr)))
            ((s1 !strbuf) (if (regver-bottom-p rv)
                            (strbuf-push-byte! s0 0)
@@ -699,10 +694,7 @@
                                                                   (regver-replica rv))))
                              (match (rowgranrow-val rr)
                                ((RowRegDeleted) (strbuf-push-byte! sa 1))
-                               ((RowRegAlive vs)
-                                (let* ((tl (trimmed-len vs (vec-len vs)))
-                                       ((sb !strbuf) (strbuf-push-u32! (strbuf-push-byte! sa 0) tl)))
-                                  (push-canon-vals! sb vs 0 tl))))))))
+                               ((RowRegAlive vs) (push-row-tuple! (strbuf-push-byte! sa 0) vs)))))))
       (sha256-120 (strbuf-to-str s1))))
 
   ;; Unsigned 61-bit mixed key represented without sign-bit traps as `(hi31, lo30)` (`u = (hi31 << 30) | lo30`).
