@@ -1,0 +1,127 @@
+#!/usr/bin/env alien-run
+;;; Inspect the live public header, never a synthesized C client or a copied helper implementation.
+(import sh :as sh)
+(import str :as s)
+
+;; Fail closed on compiler errors; label identifies the inspected header or stdin source.
+(def- inspect ((cc str) (label str) (flags (list str)) (input str)) -> str !exec
+  (let ((r (sh/exec-timeout 300 nil (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-Iext/touch/core") flags) input)))
+    (if (= (at r 0) 0) (at r 1) (error (cat "public header inspection (" label "): " (at r 1) (at r 2))))))
+
+;; Parse one expanded C11 unsigned integer constant (0x/0X hex, leading-0 octal, or decimal).
+(def- integer ((text str)) -> i64
+  (let* ((x (s/trim text))
+         (x (if (and (s/starts-with x "(") (s/ends-with x ")")) (sub x 1 (- (len x) 1)) x))
+         (x (s/trim x))
+         (cut (suffix-end x (len x)))
+         (body (sub x 0 cut))
+         (suf (sub x cut (len x))))
+    (cond
+      ((not (valid-int-suffix? suf)) (error (cat "invalid public integer suffix: " text)))
+      ((= (len body) 0) (error (cat "empty public constant: " text)))
+      ((or (s/starts-with body "0x") (s/starts-with body "0X"))
+       (if (> (len body) 2) (parse-radix body 2 16 0 text) (error (cat "empty public hex constant: " text))))
+      ((s/starts-with body "0") (parse-radix body 0 8 0 text))
+      (t (parse-radix body 0 10 0 text)))))
+
+;; Return the index where trailing C11 integer suffix bytes (U/u/L/l) begin.
+(def- suffix-end ((x str) (n i64)) -> i64
+  (if (and (> n 0) (member (byte x (- n 1)) '(85 117 76 108)))
+    (suffix-end x (- n 1)) n))
+
+;; Accept only valid C11 6.4.4.1 integer suffixes (rejecting e.g. 1UUL, 1lUlU, 0x1UUL, 1lL).
+(def- valid-int-suffix? ((suf str)) -> bool
+  (not (null (member suf (list "" "u" "U" "l" "L" "ll" "LL"
+                               "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU"
+                               "ull" "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU")))))
+
+;; Convert one ASCII byte to a digit in base 8, 10, or 16, or -1 if out of range.
+(def- digit-val ((b i64) (base i64)) -> i64
+  (let ((d (cond ((and (>= b 48) (<= b 57)) (- b 48))
+                 ((and (>= b 97) (<= b 102)) (- b 87))
+                 ((and (>= b 65) (<= b 70)) (- b 55))
+                 (t -1))))
+    (if (and (>= d 0) (< d base)) d -1)))
+
+;; Parse digits in base 8, 10, or 16; reject invalid digits (e.g. 08/018) and overflow.
+(def- parse-radix ((x str) (i i64) (base i64) (n i64) (orig str)) -> i64
+  (if (= i (len x)) n
+    (let ((d (digit-val (byte x i) base)))
+      (if (or (< d 0) (> n 72057594037927935))
+        (error (cat "invalid public constant: " orig))
+        (parse-radix x (+ i 1) base (+ (* n base) d) orig)))))
+
+;; Keep exactly the requested leading rows, preserving order.
+(def- first ((xs (list str)) (n i64)) -> (list str)
+  (if (or (= n 0) (null xs)) nil (cons (car xs) (first (cdr xs) (- n 1)))))
+
+;; Select the tiny compiler fact lists with a pure predicate.
+(def- filter ((f (fn (str) bool)) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((funcall f (car xs)) (cons (car xs) (filter f (cdr xs))))
+    (t (filter f (cdr xs)))))
+
+;; Require exactly one declaration with the original u8 return and parameter types.
+(def- signature ((ast str) (name str) (sig str)) -> bool
+  (let ((lines (filter (lambda ((l str)) -> bool (and (s/contains l "FunctionDecl ") (s/contains l (cat " " name " '"))))
+                       (s/split-lines ast))))
+    (and (= (len lines) 1) (s/contains (car lines) (cat " " name " '" sig "'")))))
+
+;; Locate the anonymous record through its live source location, not a pinned header line number.
+(def- layout-block ((src str) (dump str)) -> str
+  (let* ((end (string-find src "} AmLayoutStyle;" 0))
+         (start (if (< end 0) -1 (s/last-index-of (sub src 0 end) "typedef struct")))
+         (line (if (< start 0) 0 (+ 1 (len (s/split-lines (sub src 0 start))))))
+         (key (cat "struct (unnamed at ext/touch/core/am_aot_rt.h:" (str line) ":"))
+         (a (string-find dump key 0)) (b (if (< a 0) -1 (string-find dump "*** Dumping AST Record Layout" a))))
+    (if (< a 0) (error "missing AmLayoutStyle layout") (sub dump a (if (< b 0) (len dump) b)))))
+
+;; Read the compiler's size and unsigned-byte field offset; no hand-written layout is trusted.
+(def- layout-facts ((src str) (dump str) (ast str)) -> (list str)
+  (let* ((b (layout-block src dump)) (a (string-find b "[sizeof=" 0))
+         (e (if (< a 0) -1 (string-find b "," a)))
+         (fields (filter (lambda ((l str)) -> bool (s/ends-with (s/trim l) " |   uint8_t layout_flags")) (s/split-lines b)))
+         (types (filter (lambda ((l str)) -> bool (and (s/contains l "FieldDecl ") (s/contains l " layout_flags '"))) (s/split-lines ast))))
+    (if (not (and (>= a 0) (> e a) (= (len fields) 1) (= (len types) 1)
+                  (s/contains (car types) " layout_flags 'uint8_t':'unsigned char'")))
+      (error "public layout_flags is not one unsigned byte")
+      (list (str (integer (sub b (+ a 8) e)))
+            (str (integer (car (s/split-char (s/trim (car fields)) "|")))) "1"))))
+
+;; Normalize compiler constant rows without widening the list element type.
+(def- constants ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (str (integer (car xs))) (constants (cdr xs)))))
+
+;; The original client's five macro values, struct size, field offset and field width, in order.
+(def header-facts ((cc str)) -> (list str) (!exec !fs-ro)
+  (let* ((hdr "ext/touch/core/am_aot_rt.h") (src (read-file hdr))
+         (ast (inspect cc "am_aot_rt.h AST dump" (list "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" hdr) ""))
+         (dump (inspect cc "am_aot_rt.h record layout" (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" hdr) ""))
+         (macros (s/split-lines (s/trim (inspect cc "am_aot_rt.h macro expansion" (list "-E" "-P" "-include" hdr "-x" "c" "-")
+                                            "AM_TAG_MASK\nAM_NIL\nAM_FALSE\nAM_TRUE\nAM_OBJ_FLAG_FROZEN\n")))))
+    (if (not (and (signature ast "am_layout_flags_wrap" "uint8_t (uint8_t)")
+                  (signature ast "am_layout_flags_align_content" "uint8_t (uint8_t)")
+                  (signature ast "am_layout_flags_rtl" "uint8_t (uint8_t)")
+                  (signature ast "am_layout_flags_pack" "uint8_t (uint8_t, uint8_t, uint8_t)")))
+      (error "public layout flag helper signature changed"))
+    ;; Preprocessed declarations precede the five expanded names, so only the final five lines are facts.
+    (let ((tail (reverse (first (reverse macros) 5))))
+      (if (not (= (len tail) 5)) (error "missing public constants"))
+      (append (constants tail) (layout-facts src dump ast)))))
+
+;; Compile the production header itself to expose its real inline helpers, not reimplemented ones.
+(def header-object ((cc str) (obj str)) -> bool !exec
+  (let ((r (sh/exec-timeout 300 nil
+             (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                   "-Dstatic=" "-Dinline=" "-ffunction-sections" "-x" "c" "-c" "ext/touch/core/am_aot_rt.h" "-o" obj) "")))
+    (if (= (at r 0) 0) t (error (cat "public header object: " (at r 1) (at r 2))))))
+
+;; Emit the inspected facts only after the real helper object builds successfully.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 2)) (error "usage: str_prefix_header.aln CLANG OBJECT"))
+    (let ((facts (header-facts (car args))))
+      (header-object (car args) (cadr args))
+      (print (string-join facts " "))
+      0)))

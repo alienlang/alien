@@ -35,7 +35,7 @@
         (if (= (car r) 0) (all-ok what (cdr cmds))
           (progn (print (cat "[FAIL] " what ": " (string-join (car cmds) " ") "\n" (cdr r))) nil)))))
 
-;; Write the app for every engine under dir with symbol stem adv: app.ambc, app.c (C11) and app.o (ARM64 ELF).
+;; Write the bytecode and direct ARM64 object; C11 compiler output is compiled from memory later.
 (def- emit-app ((dir str) (call str) (slice str)) -> bool (!io !fs !exec)
   (let ((src (app-src call slice)))
     (sh/mkdir-p dir)
@@ -47,9 +47,15 @@
          ((a64/AotArm64Err _ m) (= 0 (fail m)))
          ((a64/AotArm64Ok o)
           (write-file (cat dir "/app.o") o)
-          (let ((c (c11/aot-compile-src src "adv_c11")))
-            (if (c11/aot-err? c) (= 0 (fail (c11/aot-err-msg c)))
-              (progn (write-file (cat dir "/app.c") (c11/aot-ok-c c)) t)))))))))
+          t))))))
+
+;; C11 is a tested compiler backend, not a hand-written harness: compile its output without a temp .c file.
+(def- emit-c11 ((clang str) (flags (list str)) (dir str) (call str) (slice str) (obj str)) -> bool (!io !exec)
+  (let ((c (c11/aot-compile-src (app-src call slice) "adv_c11")))
+    (if (c11/aot-err? c) (= 0 (fail (c11/aot-err-msg c)))
+      (let ((r (sh/exec-timeout 300 nil
+                 (append (cc-base clang) flags (list "-x" "c" "-c" "-" "-o" (cat dir "/" obj))) (c11/aot-ok-c c))))
+        (if (= (at r 0) 0) t (= 0 (fail (cat "C11 app object [" dir "/" obj "]: " (at r 1) (at r 2)))))))))
 
 ;; Typed Alien-S leaves of the core: (name source tier).
 (def- leaves () -> (list (vec str))
@@ -118,65 +124,31 @@
 ;; Build and run each fault against the hosted driver.
 (def- run-faults ((clang str) (dir str) (text str) (fs (list (vec str))) (objs (list str))) -> i64 (!io !fs !exec !try)
   (if (null fs) 0
-    (let* ((f (car fs)) (src (cat dir "/fault.c")) (obj (cat dir "/fault.o")) (bin (cat dir "/fault")))
-      (write-file src (swap text (at f 1) (at f 2)))
-      (+ (if (all-ok (at f 0)
-               (list (append (cc-base clang) (list "-O2" "-c" src "-o" obj))
-                     (link-host clang (list "-O2") dir (cat dir "/app.c") obj (paths (cat dir "/") (core-names) ".o") objs bin)))
+    (let* ((f (car fs)) (obj (cat dir "/fault.o")) (bin (cat dir "/fault"))
+           (built (sh/exec-timeout 300 nil (append (cc-base clang) (list "-O2" "-x" "c" "-c" "-" "-o" obj))
+                                  (swap text (at f 1) (at f 2)))))
+      (+ (if (and (or (= (at built 0) 0) (= 0 (fail (cat "am_vm.c mutant [" (at f 0) "]: " (at built 1) (at built 2)))))
+                  (all-ok (at f 0)
+                    (list (link-host clang (list "-O2") dir (cat dir "/app_c11.o") obj (paths (cat dir "/") (core-names) ".o") objs bin))))
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
          (run-faults clang dir text (cdr fs) objs)))))
 
-;; Call the public header's inline layout helpers and read raw ABI constants/field layout.
-(def- public-helpers-c () -> str
-  (cat "#include \"am_aot_rt.h\"\n"
-       "uint32_t sp_layout_wrap(uint32_t f) {\n"
-       "    uint8_t (*fn)(uint8_t) = am_layout_flags_wrap;\n"
-       "    (void)fn;\n"
-       "    return am_layout_flags_wrap(f);\n"
-       "}\n"
-       "uint32_t sp_layout_align_content(uint32_t f) {\n"
-       "    uint8_t (*fn)(uint8_t) = am_layout_flags_align_content;\n"
-       "    (void)fn;\n"
-       "    return am_layout_flags_align_content(f);\n"
-       "}\n"
-       "uint32_t sp_layout_rtl(uint32_t f) {\n"
-       "    uint8_t (*fn)(uint8_t) = am_layout_flags_rtl;\n"
-       "    (void)fn;\n"
-       "    return am_layout_flags_rtl(f);\n"
-       "}\n"
-       "uint32_t sp_layout_pack(uint32_t w, uint32_t c, uint32_t r) {\n"
-       "    uint8_t (*fn)(uint8_t, uint8_t, uint8_t) = am_layout_flags_pack;\n"
-       "    (void)fn;\n"
-       "    return am_layout_flags_pack(w, c, r);\n"
-       "}\n"
-       "void sp_public_facts(uint32_t fill, uint64_t *out) {\n"
-       "    AmLayoutStyle s;\n"
-       "    uint8_t *fp = &s.layout_flags;\n"
-       "    *fp = fill;\n"
-       "    out[0] = AM_TAG_MASK;\n"
-       "    out[1] = AM_NIL;\n"
-       "    out[2] = AM_FALSE;\n"
-       "    out[3] = AM_TRUE;\n"
-       "    out[4] = AM_OBJ_FLAG_FROZEN;\n"
-       "    out[5] = sizeof(AmLayoutStyle);\n"
-       "    out[6] = offsetof(AmLayoutStyle, layout_flags);\n"
-       "    out[7] = sizeof(s.layout_flags);\n"
-       "    out[8] = s.layout_flags;\n"
-       "}\n"))
-
-;; Build the header client from stdin; the exhaustive oracle stays in Alien.
-(def- check-public-helpers ((clang str) (dir str) (tgt str)) -> i64 (!io !exec)
-  (let* ((obj (cat dir "/public.o")) (driver (cat dir "/public_driver.o")) (bin (cat dir "/public"))
-         (built (sh/exec-cmd (append (cc-base clang) (list "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                          "-x" "c" "-c" "-" "-o" obj)) (public-helpers-c))))
-    (cond
-      ((not (= (at built 0) 0)) (fail (cat "helpers of the public header:\n" (at built 2))))
-      ((not (all-ok "helpers of the public header"
-              (list (driver-cmd tgt "str_prefix_public_helpers" driver) (list clang driver obj "-o" bin)))) 1)
-      (t (let ((r (sh/exec-cmd (list bin) "")))
-           (if (and (= (at r 0) 0) (equal (at r 1) "[PASS] public layout flag helpers: all 256 bytes\n"))
-             (ok "public layout flag helpers: all 256 bytes")
-             (fail (cat "helpers of the public header:\n" (at r 1) (at r 2)))))))))
+;; Inspect live header macros/AST/layout via Clang, compile public.o, and run the Alien helper check.
+(def- check-public-helpers ((clang str) (dir str) (tgt str)) -> i64 (!io !exec !fs-ro)
+  (let* ((obj (cat dir "/public.o")) (driver (cat dir "/public_driver.o")) (symbols (cat dir "/public_symbols.o")) (bin (cat dir "/public"))
+         (inspected (sh/exec-timeout 300 nil
+                      (list "build/alien-run" "--no-cache" "tests/touch/str_prefix/str_prefix_header.aln" clang obj) ""))
+         (facts (s/split-ws (s/trim (at inspected 1)))))
+    (if (not (and (or (= (at inspected 0) 0) (= 0 (fail (cat (at inspected 1) (at inspected 2)))))
+                  (= (len facts) 8)
+                  (all-ok "helpers of the public header"
+                    (list (driver-cmd tgt "str_prefix_public_helpers" driver)
+                          (list "build/alien" "--target" tgt "--allow-extern-c" "--file" "tests/touch/str_prefix/str_prefix_symbols.als" "--out-obj" symbols)
+                          (list clang "-Wl,--gc-sections" driver symbols obj "-o" bin))))) 1
+      (let ((r (sh/exec-cmd (cons bin facts) "")))
+        (if (and (= (at r 0) 0) (equal (at r 1) "[PASS] public layout flag helpers: all 256 bytes\n"))
+          (ok "public layout flag helpers: all 256 bytes")
+          (fail (cat "helpers of the public header:\n" (at r 1) (at r 2))))))))
 
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
@@ -185,7 +157,7 @@
     (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.als")))
     (if (all-ok "older verifier"
           (list (leaf-cmd htgt "-O2" src obj)
-                (link-host clang (list "-O2") dir (cat dir "/app.c") (cat dir "/am_vm.o") (paths (cat dir "/") (core-names) ".o")
+                (link-host clang (list "-O2") dir (cat dir "/app_c11.o") (cat dir "/am_vm.o") (paths (cat dir "/") (core-names) ".o")
                            (cons (car objs) (cons (cadr objs) (cons obj (cddr (cdr objs))))) bin)))
       (+ (must-pass "older VM refuses the app" (list bin (cat dir "/app.ambc") "refuse"))
          (must-fail "current VM does not refuse the app" "load of" (list (cat dir "/host") (cat dir "/app.ambc") "refuse")))
@@ -193,17 +165,21 @@
 
 ;; VM and C11 AOT on the host.
 (def- check-host ((clang str) (dir str) (htgt str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((objs (leaf-objs dir (leaves))) (app (cat dir "/app.c")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
+  (let* ((objs (leaf-objs dir (leaves))) (app (cat dir "/app_c11.o")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
          (rest (paths (cat dir "/") (core-names) ".o")) (srcs (paths "ext/touch/core/" (core-names) ".c"))
          (compile (lambda ((n str)) -> (list str) (append (cc-base clang) (list "-O2" "-c" (cat "ext/touch/core/" n ".c") "-o" (cat dir "/" n ".o")))))
          (san (cat dir "/host_ubsan")) (vg (sh/which "valgrind")))
-    (if (not (all-ok "hosted build"
+    (if (not (and (emit-c11 clang (list "-O2") dir "text prefix" "(str-slice-floor text start end)" "app_c11.o")
+                  (emit-c11 clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir "text prefix" "(str-slice-floor text start end)" "app_san.o")
+                  (emit-c11 clang (list "-O2") (cat dir "/swapped") "prefix text" "(str-slice-floor text start end)" "app_c11.o")
+                  (emit-c11 clang (list "-O2") (cat dir "/strict") "text prefix" "(str-slice-bytes text start end)" "app_c11.o")
+                  (all-ok "hosted build"
                (append (cons (driver-cmd htgt "str_prefix_host" (cat dir "/drv.o")) (leaf-cmds dir htgt (leaves)))
                  (append (map-list compile (cons "am_vm" (core-names)))
                    (list (link-host clang (list "-O2") dir app (cat dir "/am_vm.o") rest objs bin)
-                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir app "ext/touch/core/am_vm.c" srcs objs san)
-                         (link-host clang (list "-O2") dir (cat dir "/swapped/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_swapped"))
-                         (link-host clang (list "-O2") dir (cat dir "/strict/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_strict")))))))
+                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir (cat dir "/app_san.o") "ext/touch/core/am_vm.c" srcs objs san)
+                         (link-host clang (list "-O2") dir (cat dir "/swapped/app_c11.o") (cat dir "/am_vm.o") rest objs (cat bin "_swapped"))
+                         (link-host clang (list "-O2") dir (cat dir "/strict/app_c11.o") (cat dir "/am_vm.o") rest objs (cat bin "_strict"))))))))
       1
       (+ (must-pass "-O2" (list bin bc "200000"))
          (must-pass "trapping UBSan" (list san bc "50000"))
@@ -227,7 +203,7 @@
                (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
                      "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
                      "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
-         (srcs (list "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c" (cat dir "/app.c")))
+         (srcs (list "ext/touch/core/am_vm.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))
          (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                              "tests/touch/c11/touch_abi_check.aln" clang)
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
@@ -235,13 +211,16 @@
                        (list "build/alien" "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-extern-c"
                              "--file" "tests/touch/a64_parity_kernel.als" "--out-obj" (cat d "/kernel.o"))))
          (cc-cmds (map-list cc srcs)) (cmds (append kernel cc-cmds))
-         (objs (append (list (cat d "/drv.o") (cat d "/entry.o") (cat d "/kernel.o"))
+         (objs (append (list (cat d "/drv.o") (cat d "/entry.o") (cat d "/kernel.o") (cat d "/app_c11.o"))
                        (append (last-args cc-cmds) (leaf-objs d three))))
          (link (lambda ((app str)) -> (list str)
                  (append (list lld "-static" "--gc-sections" "-e" "_start" app) (append objs (list "-o" (cat d "/run")))))))
     (sh/mkdir-p d)
-    (if (not (all-ok "AArch64 build"
-               (cons (driver-cmd tgt "str_prefix_a64" (cat d "/drv.o")) (append (leaf-cmds d tgt three) (append cmds (list (funcall link (cat dir "/app.o"))))))))
+    (if (not (and (emit-c11 clang (list "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
+                                       "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY")
+                           d "text prefix" "(str-slice-floor text start end)" "app_c11.o")
+                  (all-ok "AArch64 build"
+                    (cons (driver-cmd tgt "str_prefix_a64" (cat d "/drv.o")) (append (leaf-cmds d tgt three) (append cmds (list (funcall link (cat dir "/app.o")))))))))
       1
       (+ (must-pass "qemu-aarch64" (list qemu (cat d "/run")))
          (if (all-ok "AArch64 control" (list (funcall link (cat dir "/swapped/app.o"))))
