@@ -1805,7 +1805,7 @@
            (w10b-a (sh/path-join tmp "rt_w10b_path_cluster_leaves_a.o"))
            (rw10b (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib"
                                      "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln"
+                                     "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_a.aln"
                                      "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
                                      "--quoted-def" "auto" "--visibility" "hidden"
                                      "--out" w10b-a "--alien" (find-tool "alien")

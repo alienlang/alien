@@ -182,7 +182,7 @@
                                "--out" obj "--alien" alien "--verifier" ver) ""))
          (_c1 (check! (cat "build rt_ptx_codec_leaves.o: " (at r 1) (at r 2)) (fx= (at r 0) 0)))
          (r2 (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln"
+                                "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10b_path_cluster_leaves_a.aln"
                                 "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln" "--quoted-def" "auto"
                                 "--visibility" "hidden" "--out" w10b "--alien" alien
                                 "--verifier" ver) ""))

@@ -127,7 +127,7 @@
              (lib-dir (sh/path-join root "lib"))
              (inc-ml (if in-ext "-I." "-Iext/ml"))
              (hsoc-c (if in-ext "rt_cuda_hopper_soc.c" "ext/ml/rt_cuda_hopper_soc.c"))
-             (hsoc-leaf-aln (sh/path-join root "ext/ml/kernels/rt_hopper_soc_leaves.aln"))
+             (hsoc-leaf-aln (sh/path-join root "ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln"))
              (cabi-aln (sh/path-join root "tests/ml/ffi/m30_hopper_soc_cabi_test.aln"))
              (emit-hsoc (sh/path-join root "ext/ml/hopper/emit_hopper_soc_ptx.aln"))
              (emit-ml (sh/path-join root "ext/ml/kernels/emit_ml_ptx.aln"))

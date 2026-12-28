@@ -183,7 +183,7 @@
             (ok2 (ch/run-step! "build rt_recsys_math_leaves.o (--freestanding --hidden)"
                                (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
                                      "--verify-ir" "--lib-dir" "lib" "--out-obj" math-o
-                                     "--file" "ext/ml/kernels/rt_recsys_math_leaves.aln")))
+                                     "--file" "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln")))
             (ok3 (ch/run-step! "build rt_ckpt_e2e_leaves.o (--strict-unpriv)"
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                      "--src" "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"

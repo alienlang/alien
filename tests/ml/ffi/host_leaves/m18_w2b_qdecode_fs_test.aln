@@ -4,8 +4,8 @@
 ;;; nm -u / portable .so/.dylib symbol-leak, negative #error, and Clang UBSan
 ;;; host-integration suite for Wave 2B freestanding Typed Alien-S leaves (including the BF16 decode LM probe merge,
 ;;; chunk schedule, QKV split, projection table and fast-dims leaves):
-;;;   - ext/ml/kernels/rt_qdecode_leaves.aln (qd_as_*)
-;;;   - ext/ml/kernels/rt_qdecode_loop_leaves.aln (qdl_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln (qd_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_loop_leaves.aln (qdl_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -475,9 +475,9 @@
   (let* ((tmp (sh/mktemp-dir "m18_w2b_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (let* ((qd-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_qdecode_leaves.aln"
+                       (let* ((qd-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln"
                                                            "rt_qdecode_leaves.o"))
-                              (qdl-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_qdecode_loop_leaves.aln"
+                              (qdl-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_qdecode_loop_leaves.aln"
                                                             "rt_qdecode_loop_leaves.o"))
                               (_so (audit-so-no-leaks! (list qd-o qdl-o)))
                               (drv-src (sh/path-join tmp "w2b_drv.aln"))

@@ -782,7 +782,7 @@
                                      "--emit-c" (sh/path-join dir "rt_cuda_hopper_soc_ptx.c")))
                  (ch/run-step! "compile Hopper leaves"
                                (list (find-tool "alien") "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
-                                     "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" "ext/ml/kernels/rt_hopper_soc_leaves.aln"))))
+                                     "--verify-ir" "--lib-dir" "lib" "--out-obj" obj "--file" "ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln"))))
     (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX" "ext/ml/rt_cuda_hopper_soc.c" obj)))
 
 ;; The C raises one FP flag less or more depending on the optimization level, so the host build keeps the -O2 of the digests.

@@ -26,7 +26,7 @@ AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_
 AT_ENG_SRCS := at_cuda_ffi.aln at_state.aln at_gemm.aln at_step_setup.aln \
                at_step.aln train_planner_core.aln at_ops.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa2_sm80_opt.aln at_engine.aln
 
-LEAF_LIB_DEPS := $(ALIEN_LIB_DIR)/sh.aln $(ALIEN_LIB_DIR)/str.aln
+LEAF_LIB_DEPS := $(ALIEN_LIB_DIR)/sh.aln $(ALIEN_LIB_DIR)/str.aln $(ALIEN_LIB_DIR)/devtools/mod_path.aln
 
 HEADERS := alien_train_cuda.h
 

@@ -970,7 +970,7 @@
 ;; Audit the regular object independently of the host linker, including Apple private externs.
 (def- audit-math! ((tmp str) (target str) (machine i64)) -> bool (!fs-ro !exec)
   (let* ((obj (sh/path-join tmp (cat target ".o")))
-         (cmd (list (find-tool "alien") "--target" target "--file" "ext/ml/kernels/rt_recsys_math_leaves.aln"
+         (cmd (list (find-tool "alien") "--target" target "--file" "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"
                     "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir" "--out-obj" obj))
          (first (sh/exec-cmd cmd ""))
          (_a (chk! (cat target " compile: " (at first 2)) (fx= (at first 0) 0)))

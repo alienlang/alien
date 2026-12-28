@@ -4,7 +4,7 @@
 ;;; cross-target aarch64-none, nm -u / portable .so/.dylib symbol-leak, negative #error,
 ;;; and Clang UBSan host-integration suite for Wave 2A freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_gemm_leaves.aln (gemm_as_*)
-;;;   - ext/ml/kernels/rt_neon_leaves.aln (neon_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln (neon_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -413,11 +413,11 @@
          (tr (xa-try (lambda () -> i64
                        (let* ((gm-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_gemm_leaves.aln"
                                                            "rt_gemm_leaves.o" ""))
-                              (nn-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_neon_leaves.aln"
+                              (nn-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln"
                                                            "rt_neon_leaves.o" ""))
                               (_g64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_gemm_leaves.aln"
                                                            "rt_gemm_leaves_a64.o" "aarch64-none"))
-                              (_n64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_neon_leaves.aln"
+                              (_n64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln"
                                                            "rt_neon_leaves_a64.o" "aarch64-none"))
                               (_so (audit-so-no-leaks! (list gm-o nn-o)))
                               (drv-src (sh/path-join tmp "w2a_drv.aln"))

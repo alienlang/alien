@@ -3,10 +3,10 @@
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial edge-case, nm -u,
 ;;; required libalien_ml_rt.{so,dylib} defined-leaf-global leak audit, fail-closed #error check,
 ;;; and trapping UBSan host-integration suite for Wave 3A freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_safetensors_parse_leaves.aln (stp_as_*)
-;;;   - ext/ml/kernels/rt_safetensors_leaves.aln       (st_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_safetensors_parse_leaves.aln (stp_as_*)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_safetensors_leaves.aln       (st_as_*)
 ;;;   - ext/ml/kernels/rt_bulk_io_leaves.aln           (bio_as_*)
-;;;   - ext/ml/kernels/rt_st_bulkio_leaves.aln         (stio_* adapters, same hidden object)
+;;;   - ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln         (stio_* adapters, same hidden object)
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
@@ -715,7 +715,7 @@
          (tmp (sh/mktemp-dir "m18_w3a_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
-                       (let* ((r (build-and-audit-leaf! tmp "ext/ml/kernels/rt_st_bulkio_leaves.aln" "w3a"
+                       (let* ((r (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln" "w3a"
                                                         "rt_st_bulkio_leaves.o" darwin))
                               (stio-o (car r))
                               (all-syms (cdr r))

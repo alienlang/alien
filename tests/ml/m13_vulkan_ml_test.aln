@@ -105,7 +105,7 @@
                                 "--out" (sh/path-join gen-dir "vulkan_spirv_leaves.o")
                                 "--alien" al "--verifier" vf))
     (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln"
+                                "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln"
                                 "--quoted-def" "auto" "--visibility" "hidden"
                                 "--out" (sh/path-join gen-dir "rt_vulkan_ops_leaves.o")
                                 "--alien" al "--verifier" vf))
@@ -316,7 +316,7 @@
                     "--out" a64-o "--alien" al "--verifier" vf))
             (checked! timer "120"
               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                    "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
                     "--target" "aarch64-none" "--format" "elf64"
                     "--out" a64-vko "--alien" al "--verifier" vf))
             (let ((exe (sh/path-join dir "m13-vulkan-android")))

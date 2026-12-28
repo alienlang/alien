@@ -145,7 +145,7 @@
                 (vec 1 "" (at r1b 2))))
          (r1d (if (fx= (at r1c 0) 0)
                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                   "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+                                   "--src" "ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln" "--quoted-def" "auto"
                                    "--visibility" "hidden" "--out" nobj
                                    "--alien" "build/alien" "--verifier" "build/alien-ir-verify") "")
                 (vec 1 "" (at r1c 2))))

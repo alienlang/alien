@@ -3,7 +3,7 @@
 ;;; Production C11 caller, differential oracle parity, hostile-input totality, GCC SSP,
 ;;; Valgrind Memcheck (0 errors, 0 leaks), Clang trapping UBSan (incl. float-divide-by-zero),
 ;;; and 50-mutant kill suite for Burn-Down Wave BD11:
-;;;   - ext/ml/rt_cuda_quant.h     <-> ext/ml/kernels/rt_quant_suite_leaves.aln
+;;;   - ext/ml/rt_cuda_quant.h     <-> ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln
 ;;;   - ext/ml/rt_cuda_hstu_fast.h <-> ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln
 ;;;   - ext/ml/rt_cuda_tbe_fast.h  <-> ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln
 ;;;   - ext/ml/rt_cuda_deltanet.h  <-> ext/ml/kernels/rt_deltanet_leaves.aln
@@ -2330,16 +2330,16 @@
 (def- mutants-core ((qs str) (dn str)) -> (list (list str))
   (list
       ;; Original 24 mutants (m01..m24)
-      (list "m01_qs_verb_w4_gemm" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m01_qs_verb_w4_gemm" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(if (= w1 5570184486969553217) (return 5))"
             "(if (= w1 5570184486969553217) (return 4))")
-      (list "m02_qs_tc_w4_wide_n" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m02_qs_tc_w4_wide_n" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(if (and (>= m 256) (>= n 5120) (<= k 4096)) 4 5)"
             "(if (and (>= m 256) (>= n 5121) (<= k 4096)) 4 5)")
-      (list "m03_qs_tc_decode_swap" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m03_qs_tc_decode_swap" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(set! gx gy)\n                (set! gy tmp)"
             "(set! gx gx)\n                (set! gy gy)")
-      (list "m04_qs_res_inplace" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m04_qs_res_inplace" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(and (!= p6 p4) (!= (call-leaf qs_q_ptr_ov p4 ob p6 ob) 0))"
             "(!= (call-leaf qs_q_ptr_ov p4 ob p6 ob) 0)")
       (list "m05_rcf_cache_ctx" "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto"
@@ -2462,16 +2462,16 @@
                  "              (put-u64! out 80 (bit-and p2 m32)) (put-u64! out 88 (bit-and p3 m32))")
             (cat "(put-u64! out 64 (bit-and p0 m32)) (put-u64! out 72 (bit-and p2 m32))\n"
                  "              (put-u64! out 80 (bit-and p1 m32)) (put-u64! out 88 (bit-and p3 m32))"))
-      (list "m40_qs_pack_w4_sym" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m40_qs_pack_w4_sym" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(if (and (!= is_pack 0) (u> sym 1)) (return -1))"
             "(if (and (!= is_pack 0) (u> sym 2)) (return -1))")
-      (list "m41_qs_pack_w4_grid32" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m41_qs_pack_w4_grid32" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(let ((gx i64 (if (= w4 0) n (shr (+ meta 3) 2))))"
             "(let ((gx i64 (if (= w4 0) n (bit-and (shr (+ meta 3) 2) 4294967295))))")
-      (list "m42_qs_bias_overlap" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m42_qs_bias_overlap" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             "(!= (call-leaf qs_q_ptr_ov p4 ob p5 (shl n 2)) 0)))"
             "(= 1 0)))")
-      (list "m43_qs_p5_presence" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m43_qs_p5_presence" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             (cat "(p5 i64 (if (!= (bit-and (field-get QsQuantSlot flags slots 160) 1) 0)\n"
                  "                      (field-get QsQuantSlot dev_ptr slots 160) 0))")
             "(p5 i64 (field-get QsQuantSlot dev_ptr slots 160))")
@@ -2488,7 +2488,7 @@
       (list "m47_hdr_dn_readback_sync" "ext/ml/rt_cuda_deltanet.h" ""
             "CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;"
             "CUresult sr = CUDA_SUCCESS;")
-      (list "m48_qs_pack_w4_i32_max" "ext/ml/kernels/rt_quant_suite_leaves.aln" qs
+      (list "m48_qs_pack_w4_i32_max" "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" qs
             (cat "(let ((gx i64 (if (= w4 0) n (shr (+ meta 3) 2))))\n"
                  "                  (if (or (= gx 0) (u> gx 2147483647)) (return -3))")
             (cat "(let ((gx i64 (if (= w4 0) n (shr (+ meta 3) 2))))\n"

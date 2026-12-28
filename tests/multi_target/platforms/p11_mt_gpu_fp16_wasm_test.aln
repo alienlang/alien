@@ -721,7 +721,7 @@
            (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))
            (ev (if (fx= (nth 0 el) 0)
                  (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
+                                "--src" "ext/ml/kernels/rt_cuda_mods/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
                                 "--visibility" "hidden" "--out" vkops-o "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
                  el))
            (s-em (p11-check st "Emit Pure-Alien SPIR-V overlay (rt_vulkan_spirv_gen.h + vulkan_spirv_leaves.o + rt_vulkan_ops_leaves.o)"

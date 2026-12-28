@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_bd15_wgmma_fp8lt_vlm_mlafp8_test.aln
 ;;; Comprehensive certification test for Burn-Down Wave BD15:
-;;;   - ext/ml/rt_ffi_sm90a_wgmma.h + ext/ml/kernels/rt_w10_wgmma_leaves.aln
+;;;   - ext/ml/rt_ffi_sm90a_wgmma.h + ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln
 ;;;   - ext/ml/rt_ffi_fp8_lt.h      + ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln
 ;;;   - ext/ml/rt_cuda_vlm.h        + ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln
 ;;;   - ext/ml/rt_cuda_mla_fp8.h    + ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln
@@ -40,7 +40,7 @@
 
 ;; Leaf module descriptors: (src qdef tag fp-flag).
 (def- bd15-leaf-specs () -> (list (list str))
-  (list (list "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "w10_wg" "1")
+  (list (list "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" "w10_wg" "1")
         (list "ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qfp8" "1")
         (list "ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr" "1")
         (list "ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" "w4e_cuda" "0")))
@@ -99,13 +99,13 @@
                         (not (s/contains h1 ".tmp.")))))
          (_cl0 (chk! "successful --emit-header must clean staging dir"
                      (not (has-tmp-entry-p (sys-readdir tmp)))))
-         (_r2 (build-leaf! ar al comp vf "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "1"
+         (_r2 (build-leaf! ar al comp vf "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" "1"
                            "x86-64-none" "elf64" o0 h0))
          (h2 (read-file h0))
          (_eq (chk! "--emit-header must be byte-identical across runs" (equal h1 h2)))
          (_rmh (sys-unlink h0))
          (_gone (chk! "deleted header before cache-hit check" (not (sh/file-p h0))))
-         (_r3 (build-leaf! ar al comp vf "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "1"
+         (_r3 (build-leaf! ar al comp vf "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" "1"
                            "x86-64-none" "elf64" o0 h0))
          (_reg (chk! "--emit-header must regenerate deleted header on warm cache"
                      (and (sh/file-p h0) (equal (read-file h0) h1))))
@@ -116,22 +116,22 @@
                                "--alien" al "--compiler" comp "--verifier" vf)))
          (_ns (run-fail! "--emit-header matching --out must fail closed"
                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0 "--emit-header" o0
                                "--alien" al "--compiler" comp "--verifier" vf)))
          (_sc (run-fail! "--emit-header matching sidecar must fail closed"
                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
                                "--emit-header" (cat o0 ".sha256")
                                "--alien" al "--compiler" comp "--verifier" vf)))
          (_lk (run-fail! "--emit-header matching lock file must fail closed"
                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
                                "--visibility" "hidden" "--allow-fp-simd" "--out" o0
                                "--emit-header" (cat o0 ".lock")
                                "--alien" al "--compiler" comp "--verifier" vf)))
-         (src-bytes (read-file "ext/ml/kernels/rt_w10_wgmma_leaves.aln"))
+         (src-bytes (read-file "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln"))
          (src-cp (sh/path-join tmp "src_copy.aln"))
          (_wcp (write-file src-cp src-bytes))
          (_ms1 (run-fail! "--emit-header matching --src directly must fail closed"
@@ -152,7 +152,7 @@
          (pre-bytes (read-file pre-path))
          (_mp1 (run-fail! "--emit-header matching auto prelude must fail closed"
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
+                                "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "--quoted-def" "auto"
                                 "--visibility" "hidden" "--allow-fp-simd" "--out" o0
                                 "--emit-header" pre-path
                                 "--alien" al "--compiler" comp "--verifier" vf)))
@@ -171,7 +171,7 @@
          (fail-hdr (sh/path-join tmp "fail_stage.h"))
          (_fc (run-fail! "failed compile with --emit-header must fail closed"
                          (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" "ext/ml/kernels/rt_w10_wgmma_leaves.aln"
+                               "--src" "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln"
                                "--quoted-def" "xa-nonexistent-src" "--no-cache"
                                "--visibility" "hidden" "--allow-fp-simd"
                                "--out" (sh/path-join tmp "fail_stage.o")
@@ -235,7 +235,7 @@
                         " --target x86-64-none --format elf64"))
            (tail (cat " --out \"$5\" --emit-header \"$6\""
                       " --alien \"$2\" --compiler \"$3\" --verifier \"$4\""))
-           (script (cat "\"$1\"" common " --src ext/ml/kernels/rt_w10_wgmma_leaves.aln"
+           (script (cat "\"$1\"" common " --src ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln"
                         " --quoted-def auto --allow-fp-simd" tail " & p1=$!; "
                         "\"$1\"" common " --src ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln"
                         " --quoted-def xa-w4e-cuda-ops-leaves-src" tail " & p2=$!; "

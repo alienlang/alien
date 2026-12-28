@@ -440,7 +440,7 @@
                    (cond
                      ((not (eq (car cpu) 'ok)) cpu)
                      ((and (member "-DALIEN_ML_HAVE_W3A_LEAVES" lflags)
-                           (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_st_bulkio_leaves.aln"))
+                           (sh/file-p (sh/path-join repo-root "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln"))
                            (null (member (sh/path-join ptx-dir "rt_st_bulkio_leaves.o") lflags)))
                       (cons 'err "ML leaves: missing SafeTensors/BulkIO object"))
                      (leaf-only-p (cons 'ok lflags))
@@ -628,7 +628,7 @@
 
   ;; True iff every C1 leaf input under kdir is a regular non-symlink file reached through no symlinked directory.
   (def- c1-leaf-sources-safe-p ((kdir str)) -> bool !fs-ro
-    (let ((src (sh/path-join kdir "rt_vk_metal_leaves.aln")))
+    (let ((src (sh/path-join kdir "rt_cuda_mods/rt_vk_metal_leaves.aln")))
       (and (real-ancestors-p src 256) (regular-file-p src) (regular-file-p (sh/path-join kdir "build_fs_leaf_obj.aln")))))
 
   ;; Builds the C1 Metal leaf object into out-dir: (ok . ("-DALIEN_ML_HAVE_C1_METAL_LEAVES" rt_vk_metal_leaves.o)).
@@ -648,7 +648,7 @@
          (cons 'err "build-c1-leaf-objs: alien-run, alien, alien-compiler and alien-ir-verify required for the C1 Metal leaves"))
         (t
          (let ((r (exec-leaf-builder repo-root (sh/path-join repo-root "lib") (str ptx-dir)
-                    (list "--src" (sh/path-join kdir "rt_vk_metal_leaves.aln") "--quoted-def" "auto" "--out" vk-o "--compiler" (str (at tc 3)))
+                    (list "--src" (sh/path-join kdir "rt_cuda_mods/rt_vk_metal_leaves.aln") "--quoted-def" "auto" "--out" vk-o "--compiler" (str (at tc 3)))
                     "build-c1-leaf-objs: C1 Metal leaf" (str (at tc 0)) (str (at tc 1)) (str (at tc 2)))))
            (if (eq (car r) 'ok) (cons 'ok (list "-DALIEN_ML_HAVE_C1_METAL_LEAVES" vk-o)) r))))))
 
@@ -663,7 +663,7 @@
   ;; runs), and the host OS/arch of the object.
   (def- c1-leaf-cache-key ((kdir str) (tc any)) -> str (!fs-ro !exec)
     (let ((parts (append (list "c1-metal-leaf-cache-v2" (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
-                         (hash-rt-sources-loop kdir "" (list "build_fs_leaf_obj.aln" "rt_vk_metal_leaves.aln") nil) (leaf-tool-entries tc))))
+                         (hash-rt-sources-loop kdir "" (list "build_fs_leaf_obj.aln" "rt_cuda_mods/rt_vk_metal_leaves.aln") nil) (leaf-tool-entries tc))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Polls for the exclusive flock of open file fd, at most tries times 0.1 s apart; nil when it stays held or is unsupported.
@@ -702,7 +702,7 @@
   (def- c1-leaf-flags-in ((repo-root str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let ((kdir (sh/path-join repo-root "ext/ml/kernels")) (root (sh/path-join repo-root "ext/ml/build")))
       (cond
-        ((null (sys-lstat (sh/path-join kdir "rt_vk_metal_leaves.aln"))) (cons 'ok nil))
+        ((null (sys-lstat (sh/path-join kdir "rt_cuda_mods/rt_vk_metal_leaves.aln"))) (cons 'ok nil))
         ((not (c1-leaf-sources-safe-p kdir)) (cons 'err "c1-leaf-flags: symlinked or non-regular C1 leaf source under ext/ml/kernels"))
         ((not (and (sh/mkdir-p root) (real-dir-p root)))
          (cons 'err "c1-leaf-flags: ext/ml/build cannot be created, is symlinked, or is not a directory"))
