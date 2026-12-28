@@ -55,7 +55,16 @@
   (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
 
 ;; Build a string of 2^k copies of pat by repeated doubling (fast 16 MiB buffer builder, 100% tail-recursive).
-(def- pow2-str ((s str) (k i64)) -> str (if (fx<= k 0) s (pow2-str (cat s s) (fx- k 1))))
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Fill a preallocated strbuf with 2^k copies of pat and return it as a string.
+(def- pow2-str ((s str) (k i64)) -> str
+  (if (fx<= k 0)
+    s
+    (let ((n (fxshl 1 k))) (repeat-str s n (strbuf-new (fx* (len s) n))))))
 
 ;; Unwrap str Result or "".
 (def- ok-str ((r (res/Result str rc/RecErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
