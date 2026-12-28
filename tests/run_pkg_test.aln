@@ -5655,6 +5655,9 @@
       (ra run-modes "dw_w2q opt-notes regressions --strict-types --caps none" "tests/dw/dw_w2q_optnotes_regress_test.aln" strict
         "DW_W2Q_OPTNOTES_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_w2q_optnotes" "tests/dw/dw_w2q_optnotes_regress_test.aln")
+      (ra run-modes "dw_w13 fused-join combined read regressions --strict-types --caps none" "tests/dw/dw_w13_fused_join_rd_test.aln" strict
+        "DW_W13_FJRD_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "dw_w13_fused_join_rd" "tests/dw/dw_w13_fused_join_rd_test.aln")
       (ra run-modes "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln" strict "DW_R56_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
     (sec (list "dw" "dw_regress") '((ra run-modes "dw_w5b_r62 regressions --strict-types --caps try" "tests/dw/dw_w5b_r62_regress_test.aln" ("--strict-types" "--caps" "try")
