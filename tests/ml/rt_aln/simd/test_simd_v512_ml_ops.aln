@@ -1,0 +1,1276 @@
+;;; tests/ml/rt_aln/simd/test_simd_v512_ml_ops.aln -- Accuracy, safety and speed of cpu/simd/simd_v512_ml_ops.als
+;;;
+;;; Compiles the Typed Alien-S kernels with --verify-ir at -O1 and -O2, links each object into a shared library with -z
+;;; defs, and runs every check on both dispatch paths of each: AVX-512, and the scalar and SSE2 fallback in a second
+;;; copy of the library that first runs under ALIEN_NO_AVX512=1.
+;;;   - LayerNorm, SwiGLU, GELU and RoPE against cpu/simd_kernels.aln: every length from 1 to 67 plus block edges, NaN,
+;;;     infinities, subnormals, huge, tiny, constant and offset inputs, unaligned and in place. GELU and SiLU also run
+;;;     on 2^18 patterns spread over all f32 values, against libm.
+;;;   - Written-out SwiGLU and RoPE results where f32 steps would underflow or overflow but the result does not, and
+;;;     LayerNorm with eps up to the largest f64 and with results on both sides of FLT_MAX.
+;;;   - Inputs with normal or zero results raise no invalid, overflow, divide-by-zero or underflow flag. If the libc has
+;;;     feenableexcept and fedisableexcept and both work, they also raise no SIGFPE with these four exceptions unmasked;
+;;;     the output says so if not. This includes LayerNorm and SwiGLU results of 0 or next to 2^-126, the smallest
+;;;     normal value, where a rounding error could take a step below it.
+;;;   - Values one step inside and outside each range limit, at every position of every source, also show which path
+;;;     ran: only the fallback has the bits of the f64 reference. A value outside a limit changes no result outside its
+;;;     vector of 16 elements, and neither does one tiny value per 8,192 elements in any source. Zeros stay on the
+;;;     AVX-512 path.
+;;;   - BF16 bit for bit against cpu/bf16.aln: all 65,536 halfwords widen, and each one with 8 low halves around the tie
+;;;     narrows, through the 16-lane, SSE2 and scalar loops. ALIEN_V512_ML_EXHAUSTIVE=1 narrows all 2^32 words.
+;;;   - Operands that start or end at an unmapped page, every rejected argument, also for empty work, and every
+;;;     destination overlap one byte either side of the limit. Rejected calls must not write.
+;;;
+;;; The benchmark then times both paths with 1 and 8 threads, best of five interleaved rounds, and checks that 8 threads
+;;; give the bytes of 1. It also times one tiny value per 8,192 elements in each source against data without them. Speed
+;;; never fails the test. ALIEN_V512_ML_BENCH=0 skips it, for example under Valgrind.
+
+(import cpu.bf16 :as bf)
+(import cpu.simd_kernels :as sk)
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+(extern-c c-erfc "erfc" ((x f64)) -> f64)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+
+;; ---- Kernels under test ----
+
+;; Entry points of one loaded library: lap is the overlap check, ln LayerNorm, wide BF16 to f32 and narrow the reverse.
+;; traps holds the result of traps-work?, which decides both what runs and what the report says.
+(struct Api (lib i64) (name str) (active i64) (lap i64) (ln i64) (swiglu i64) (gelu i64) (rope i64) (wide i64)
+  (narrow i64) (traps bool))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_ml_ops: " what))))
+
+;; Calls f on each integer in [i, n).
+(def- (each! !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (each! (fx+ i 1) n f))))
+
+;; (times (i n) body..) runs body for i = 0 to n - 1 and returns 0.
+(defmacro times (var &rest body)
+  `(each! 0 ,(car (cdr var)) (lambda ((,(car var) i64)) -> i64 (progn ,@body 0))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Calls feenableexcept or fedisableexcept on the four exceptions of run-flags!. Returns the exceptions that were
+;; unmasked before, or -1 if the libc lacks the function or cannot do it.
+(def- set-traps! ((name str)) -> i64 !ffi
+  (let ((f (c-dlsym 0 name)))
+    (if (= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f 29))))
+
+;; Returns true if no-flags! can run with traps: the libc has both functions, no call returns -1, and the second call of
+;; each finds the four exceptions as the first one left them.
+(def- traps-work? () -> bool !ffi
+  (if (or (= (c-dlsym 0 "feenableexcept") 0) (= (c-dlsym 0 "fedisableexcept") 0)) nil
+    (progn
+      (c-feclearexcept 29)
+      (let* ((on1 (set-traps! "feenableexcept")) (on2 (set-traps! "feenableexcept"))
+             (off1 (set-traps! "fedisableexcept")) (off2 (set-traps! "fedisableexcept")))
+        (and (fx>= on1 0) (fx>= on2 0) (fx>= off1 0) (fx>= off2 0)
+             (fx= (fxand on2 29) 29) (fx= (fxand off1 29) 29) (fx= (fxand off2 29) 0))))))
+
+;; Loads a library. The kernels read ALIEN_NO_AVX512 once, on the first call, which is made here.
+(def- load-api ((so str) (name str)) -> Api !ffi
+  (let ((lib (c-dlopen so 2)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (make-api lib name (call-c-fn (c-fn () -> i64) (entry lib "v512_ml_has_avx512"))
+              (entry lib "v512_ml_check_overlap") (entry lib "v512_layernorm_f32") (entry lib "v512_swiglu_f32")
+              (entry lib "v512_gelu_f32") (entry lib "v512_rope_f32") (entry lib "v512_bf16_to_f32")
+              (entry lib "v512_f32_to_bf16_rne") (traps-work?))))
+
+;; The six kernels as operation numbers: 0 LayerNorm, 1 SwiGLU, 2 GELU, 3 RoPE, 4 BF16 to f32, 5 f32 to BF16. Sources
+;; are a (x or gate), b (gamma, up or cosines) and c (beta or sines).
+(def- op-name ((op i64)) -> str (at #("LayerNorm" "SwiGLU" "GELU" "RoPE" "BF16 to f32" "f32 to BF16") op))
+
+;; Address of the kernel for operation op.
+(def- op-fn ((p Api) (op i64)) -> i64
+  (at (vec (api-ln p) (api-swiglu p) (api-gelu p) (api-rope p) (api-wide p) (api-narrow p)) op))
+
+;; Calls the kernel at f, of operation op, on rows x n elements; operations 1, 2, 4 and 5 take rows * n as one count.
+(def- call! ((f i64) (op i64) (rows i64) (n i64) (dst i64) (a i64) (b i64) (c i64) (eps f64)) -> i64 !ffi
+  (let ((total (fx* rows n)))
+    (cond
+      ((fx= op 0) (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr f64) -> i64) f rows n dst a b c eps))
+      ((fx= op 1) (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr) -> i64) f total dst a b))
+      ((fx= op 3) (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f rows n dst a b c))
+      (t (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) f total dst a)))))
+
+;; Runs operation op of one library.
+(def- run! ((p Api) (op i64) (rows i64) (n i64) (dst i64) (a i64) (b i64) (c i64) (eps f64)) -> i64 !ffi
+  (call! (op-fn p op) op rows n dst a b c eps))
+
+;; Bytes of operand k: 0 is dst, 1 to 3 are the sources a, b and c, and an unused one is empty.
+(def- op-bytes ((op i64) (k i64) (rows i64) (n i64)) -> i64
+  (let ((total (fx* rows n)))
+    (cond
+      ((fx= k 0) (fx* total (if (fx= op 5) 2 4)))
+      ((fx= k 1) (fx* total (if (fx= op 4) 2 4)))
+      ((fx= op 0) (fx* n 4))
+      ((fx= op 3) (fx* n 2))
+      ((and (fx= op 1) (fx= k 2)) (fx* total 4))
+      (t 0))))
+
+;; Runs the matching kernel of cpu/simd_kernels.aln on rows [r, rows).
+(def- ref! ((op i64) (r i64) (rows i64) (n i64) (dst i64) (a i64) (b i64) (c i64) (eps f64)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let* ((o (fx* (fx* r n) 4)) (d (fx+ dst o)) (x (fx+ a o)))
+      (cond
+        ((fx= op 0) (sk/simd-layernorm-f32 d x b c n eps))
+        ((fx= op 1) (sk/simd-swiglu-f32 d x (fx+ b o) n))
+        ((fx= op 2) (sk/simd-gelu-f32 d x n))
+        (t (sk/simd-rope-f32 d x b c n)))
+      (ref! op (fx+ r 1) rows n dst a b c eps))))
+
+;; ---- Buffers and fixtures ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Positive infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+;; Absolute value. -0.0 gives 0.0, so that a division by it cannot give a negative infinity.
+(def- absf ((x f64)) -> f64 (if (f64> x 0.0) x (f64- 0.0 x)))
+;; Larger of two values.
+(def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Smaller of two integers.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Allocates exactly n bytes, or one byte for an empty buffer.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "out of memory")
+    p))
+
+;; Frees every buffer in ps.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Fills f32 elements [i, n) with multiples of scale / 2^19 in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (fxand (mix32 (fx+ i seed)) 1048575)) 524288.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Fills n elements of x, three equal rows, for input kind 0 to 14. Kinds 5 to 8 put one special value at element `mid`.
+;; In kinds 12 and 13 the spacing of f32 values is as large as the spread, and lane sums of the constant 15,733,812
+;; round. In kind 14 the first element of each row is far from the others.
+(def- fill-kind! ((x i64) (n i64) (mid i64) (kind i64)) -> i64 (!ffi !dyn)
+  (cond
+    ((fx= kind 0) (fill! x 0 n 5 -8.0 8.0))
+    ((fx= kind 1) (fill! x 0 n 6 -200.0 200.0))
+    ((fx= kind 2) (fill! x 0 n 7 -1.0e25 1.0e25))
+    ((fx= kind 3) (fill! x 0 n 8 -1.0e-25 1.0e-25))
+    ((fx= kind 4) (fill! x 0 n 9 -1.0e-40 1.0e-40))
+    ((fx= kind 9) (fill! x 0 n 10 999.0 1.0))
+    ((fx= kind 10) (fill! x 0 n 11 0.0 0.0))
+    ((fx= kind 11) (fill! x 0 n 12 3.7 0.0))
+    ((fx= kind 12) (fill! x 0 n 13 14454648.5 1.0))
+    ((fx= kind 13) (fill! x 0 n 14 15733812.0 0.0))
+    ((fx= kind 14) (fill! x 0 n 15 -1.0 1.0) (times (r 3) (f32! x (fx* r (fx/ n 3)) 4000.0)))
+    (t
+     (fill! x 0 n 13 -8.0 8.0)
+     (f32! x mid (cond ((fx= kind 5) (f64/ 0.0 0.0)) ((fx= kind 6) (inf)) ((fx= kind 7) (f64- 0.0 (inf))) (t -0.0))))))
+
+;; ---- Errors ----
+
+;; Error of got against want as a multiple of scale. A NaN or infinity that the other side lacks is an infinite error,
+;; so it never passes a limit, and so is a scale that is NaN. Differences up to tiny count as exact.
+(def- gap ((got f64) (want f64) (scale f64) (tiny f64)) -> f64
+  (let* ((d (absf (f64- got want))) (e (f64/ d scale)))
+    (cond
+      ((or (f64= got want) (and (not (f64= got got)) (not (f64= want want)))) 0.0)
+      ((or (f64< d tiny) (f64= d tiny)) 0.0)
+      ((f64< e (inf)) e)
+      (t (inf)))))
+
+;; Root mean square of elements [o, o + n), without NaN handling.
+(def- rms ((p i64) (o i64) (n i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) (f64sqrt (f64/ acc (f64 n)))
+    (let ((v (f32@ p (fx+ o i)))) (rms p o n (fx+ i 1) (f64+ acc (f64* v v))))))
+
+;; Largest error over elements [i, rows * n) of operation op. The scale of an element is:
+;;   - LayerNorm: its own size or the root mean square of its row, as x - mean cancels near the mean
+;;   - RoPE: |x0| + |x1| of its pair, which bounds both products
+;;   - SwiGLU and GELU: its own size. Up to four subnormal steps count as exact
+(def- worst-gap ((op i64) (rows i64) (n i64) (got i64) (want i64) (a i64) (i i64) (row-rms f64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* rows n)) err
+    (let* ((j (fxmod i n)) (o (fx- i j)) (w (f32@ want i)) (h (fxshr n 1))
+           (rr (if (and (fx= op 0) (fx= j 0)) (rms want o n 0 0.0) row-rms))
+           (scale (cond ((fx= op 0) (maxf (absf w) rr))
+                        ((fx= op 3) (f64+ (absf (f32@ a i)) (absf (f32@ a (fx+ o (fxmod (fx+ j h) n))))))
+                        (t (absf w))))
+           (e (gap (f32@ got i) w scale (if (or (fx= op 1) (fx= op 2)) 6.0e-45 3.0e-45))))
+      (worst-gap op rows n got want a (fx+ i 1) rr (if (f64> e err) e err)))))
+
+;; Checks that gap reports a NaN or infinity in either cell and cannot be fooled by a bad scale.
+(def- gap-checks! () -> i64
+  (let ((nan (f64/ 0.0 0.0)) (big (inf)))
+    (must! (and (f64= (gap nan 1.0 1.0 0.0) big) (f64= (gap 1.0 nan nan 0.0) big) (f64= (gap big 1.0 1.0 0.0) big)
+                (f64= (gap 1.0 big big 0.0) big) (f64= (gap 1.0 2.0 nan 0.0) big) (f64= (gap 1.0 2.0 0.0 0.0) big)
+                (f64= (gap nan nan nan 0.0) 0.0) (f64= (gap big big big 0.0) 0.0)
+                (f64= (gap big (f64- 0.0 big) big 0.0) big)
+                (f64= (gap 1.0 -0.0 (absf -0.0) 0.0) big) (f64= (gap 1.5 1.0 1.0 0.0) 0.5))
+           "gap must fail on a NaN or infinity in any one cell")))
+
+;; ---- Accuracy ----
+
+;; Error of one call on three rows of n elements against cpu/simd_kernels.aln. Buffers have the exact size, start four
+;; bytes past the allocation, and the in-place call must give the same bytes. Bit 0 of `drop` passes NULL for b and
+;; bit 1 for c.
+(def- case-err ((p Api) (op i64) (n i64) (kind i64) (drop i64) (eps f64)) -> f64 (!ffi !dyn)
+  (let* ((total (fx* 3 n)) (bytes (fx* total 4)) (what (cat (api-name p) " " (op-name op) " n=" (str n) " "))
+         (a0 (buf (fx+ bytes 4))) (d0 (buf (fx+ bytes 4))) (want (buf bytes)) (a (fx+ a0 4)) (d (fx+ d0 4))
+         (b0 (buf (op-bytes op 2 3 n))) (c0 (buf (op-bytes op 3 3 n)))
+         (b (if (fx= (fxand drop 1) 1) 0 b0)) (c (if (fx= (fxand drop 2) 2) 0 c0)))
+    (fill-kind! a total (fx+ n (fx/ n 2)) kind)
+    (fill! b0 0 (fxshr (op-bytes op 2 3 n) 2) 77 (if (fx= op 0) 0.5 -1.0) (if (fx= op 0) 0.5 1.0))
+    (fill! c0 0 (fxshr (op-bytes op 3 3 n) 2) 78 -1.0 1.0)
+    (must! (fx= (run! p op 3 n d a b c eps) 0) (cat what "rejected a valid call"))
+    (ref! op 0 3 n want a b c eps)
+    (let ((err (worst-gap op 3 n d want a 0 0.0 0.0)))
+      (must! (fx= (run! p op 3 n a a b c eps) 0) (cat what "rejected an in-place call"))
+      (must! (ffi-memeq a 0 d 0 bytes) (cat what "in-place result differs"))
+      (free-all! (list a0 d0 want b0 c0))
+      err)))
+
+;; Largest error of LayerNorm with every combination of missing gamma and beta, for eps = 1e-5 and 0. eps = 0 with a
+;; constant row divides one rounding error by another, so kind 11 leaves it out.
+(def- ln-err ((p Api) (n i64) (kind i64) (drop i64) (err f64)) -> f64 (!ffi !dyn)
+  (if (fx= drop 4) err
+    (ln-err p n kind (fx+ drop 1)
+            (maxf err (maxf (case-err p 0 n kind drop 1.0e-5) (if (fx= kind 11) 0.0 (case-err p 0 n kind drop 0.0)))))))
+
+;; Largest error over input kinds [kind, 15).
+(def- kinds-err ((p Api) (op i64) (n i64) (kind i64) (err f64)) -> f64 (!ffi !dyn)
+  (if (fx= kind 15) err
+    (kinds-err p op n (fx+ kind 1)
+               (maxf err (if (fx= op 0) (ln-err p n kind 0 0.0) (case-err p op n kind 0 0.0))))))
+
+;; Largest error over lengths [n, 67] and then `more`; RoPE takes only the even ones.
+(def- sweep ((p Api) (op i64) (n i64) (more (list i64)) (err f64)) -> f64 (!ffi !dyn)
+  (cond
+    ((and (fx> n 67) (null more)) err)
+    ((fx> n 67) (sweep p op (fx+ n 1) (cdr more) (maxf err (kinds-err p op (car more) 0 0.0))))
+    ((and (fx= op 3) (fx= (fxand n 1) 1)) (sweep p op (fx+ n 1) more err))
+    (t (sweep p op (fx+ n 1) more (maxf err (kinds-err p op n 0 0.0))))))
+
+;; Writes words [i, n) with f32 patterns 16,381 apart, a step that is coprime to 2^32.
+(def- fill-spread! ((x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-i32 x (fx* i 4) (fxand (fx* i 16381) 4294967295))
+      (fill-spread! x (fx+ i 1) n))))
+
+;; Reference values from libm for elements [i, n): x * erfc(-x / sqrt 2) / 2, or x / (1 + e^-x) for SiLU.
+(def- libm-ref! ((op i64) (d i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((v (f32@ x i)) (z (if (f64< v -700.0) -700.0 v)))
+      (f32! d i (if (fx= op 2)
+                  (f64* z (f64* 0.5 (c-erfc (f64* z -0.7071067811865476))))
+                  (f64/ z (f64+ 1.0 (c-exp (f64- 0.0 z))))))
+      (libm-ref! op d x (fx+ i 1) n))))
+
+;; Error of GELU or SiLU (SwiGLU with up = 1) against libm on 2^18 patterns from the whole f32 range.
+(def- spread-err ((p Api) (op i64)) -> f64 !ffi
+  (let* ((n 262144) (x (buf (fx* n 4))) (d (buf (fx* n 4))) (want (buf (fx* n 4))) (one (buf (fx* n 4))))
+    (fill-spread! x 0 n)
+    (fill! one 0 n 0 1.0 0.0)
+    (must! (fx= (run! p op 1 n d x one 0 0.0) 0) "spread call rejected")
+    (libm-ref! op want x 0 n)
+    (let ((err (worst-gap op 1 n d want x 0 0.0 0.0)))
+      (free-all! (list x d want one))
+      err)))
+
+;; Runs SwiGLU or RoPE on every pair of special values and returns the error. RoPE turns each pair by cos = 0.6 and
+;; sin = -0.8.
+(def- specials-err ((p Api) (op i64)) -> f64 (!ffi !dyn)
+  (let* ((vs (vec 0.0 -0.0 1.0 -1.0 88.5 -88.5 -104.0 -120.0 1.0e-42 3.0e38 -3.0e38
+                  (inf) (f64- 0.0 (inf)) (f64/ 0.0 0.0)))
+         (n 196) (bytes (fx* n 8)) (x (buf bytes)) (up (buf bytes)) (si (buf bytes)) (d (buf bytes)) (want (buf bytes))
+         (rows (if (fx= op 3) n 1)) (w (if (fx= op 3) 2 n)))
+    (times (i n)
+      (f32! x (if (fx= op 3) (fx* i 2) i) (at vs (fx/ i 14)))
+      (f32! (if (fx= op 3) x up) (if (fx= op 3) (fx+ (fx* i 2) 1) i) (at vs (fxmod i 14))))
+    (if (fx= op 3) (progn (f32! up 0 0.6) (f32! si 0 -0.8)) 0)
+    (must! (fx= (run! p op rows w d x up si 0.0) 0) "special values rejected")
+    (ref! op 0 rows w want x up si 0.0)
+    (let ((err (worst-gap op rows w d want x 0 0.0 0.0)))
+      (free-all! (list x up si d want))
+      err)))
+
+;; ---- Range edges ----
+
+;; Runs one SwiGLU case of bit patterns (gate up want) at each of n positions, with ones around it. The error is
+;; relative to the result, whatever up is.
+(def- swiglu-edge! ((p Api) (n i64) (c (list i64))) -> i64 (!ffi !dyn)
+  (let ((g (buf (fx* n 4))) (u (buf (fx* n 4))) (d (buf (fx* n 4))))
+    (times (j n)
+      (times (i n) (f32! g i 1.0) (f32! u i 1.0))
+      (ffi-write-i32 g (fx* j 4) (nth 0 c))
+      (ffi-write-i32 u (fx* j 4) (nth 1 c))
+      (must! (fx= (run! p 1 1 n d g u 0 0.0) 0) "SwiGLU edge case rejected")
+      (ffi-write-i32 u (fx* j 4) (nth 2 c))
+      (let ((got (f32@ d j)) (want (f32@ u j)))
+        (must! (f64< (gap got want (absf want) 3.0e-45) 1.0e-6)
+               (cat (api-name p) " SwiGLU of " (str c) " gives " (str got) ", not " (str want)))))
+    (free-all! (list g u d))))
+
+;; Runs one RoPE case of bit patterns (x0 x1 cos sin want0 want1) at each of h pairs, with ones around it.
+(def- rope-edge! ((p Api) (h i64) (c (list i64))) -> i64 (!ffi !dyn)
+  (let ((x (buf (fx* h 8))) (co (buf (fx* h 4))) (si (buf (fx* h 4))) (d (buf (fx* h 8))))
+    (times (j h)
+      (times (i h) (f32! x i 1.0) (f32! x (fx+ i h) 1.0) (f32! co i 1.0) (f32! si i 1.0))
+      (ffi-write-i32 x (fx* j 4) (nth 0 c))
+      (ffi-write-i32 x (fx* (fx+ j h) 4) (nth 1 c))
+      (ffi-write-i32 co (fx* j 4) (nth 2 c))
+      (ffi-write-i32 si (fx* j 4) (nth 3 c))
+      (must! (fx= (run! p 3 1 (fx* 2 h) d x co si 0.0) 0) "RoPE edge case rejected")
+      (must! (and (fx= (ffi-read-u32 d (fx* j 4)) (nth 4 c)) (fx= (ffi-read-u32 d (fx* (fx+ j h) 4)) (nth 5 c)))
+             (cat (api-name p) " RoPE of " (str c) " gives " (str (ffi-read-u32 d (fx* j 4))) " and "
+                  (str (ffi-read-u32 d (fx* (fx+ j h) 4))))))
+    (free-all! (list x co si d))))
+
+;; LayerNorm of n elements with a huge eps must succeed. The scaled part vanishes, so the row is beta, or 0 without it.
+(def- eps-edge! ((p Api) (n i64) (eps f64)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* n 4)) (x (buf bytes)) (g (buf bytes)) (b (buf bytes)) (d (buf bytes))
+         (what (cat (api-name p) " LayerNorm with eps=" (str eps) " n=" (str n))))
+    (fill! x 0 n 21 -3.0e38 3.0e38)
+    (fill! g 0 n 22 1.0e38 1.0e38)
+    (fill! b 0 n 23 -2.0 2.0)
+    (must! (and (fx= (run! p 0 1 n d x g b eps) 0) (ffi-memeq d 0 b 0 bytes)) (cat what " must give beta"))
+    (must! (fx= (run! p 0 1 n d x g 0 eps) 0) (cat what " must succeed without beta"))
+    (times (i n) (must! (f64= (f32@ d i) 0.0) (cat what " must give 0 without beta")))
+    (free-all! (list x g b d))))
+
+;; LayerNorm of n elements with gamma set to put each result within 5e-7 of FLT_MAX, relative, on either side. Both
+;; kernels must then agree on which results are infinite.
+(def- ln-max-edge! ((p Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* n 4)) (x (buf bytes)) (z (buf bytes)) (g (buf bytes)) (d (buf bytes)) (want (buf bytes)))
+    (fill! x 0 n 24 -8.0 8.0)
+    (ref! 0 0 1 n z x 0 0 1.0e-5)
+    (times (i n)
+      (let ((a (absf (f32@ z i))))
+        (f32! g i (if (f64< a 1.01) 1.0
+                    (f64/ (f64* 3.4028234663852886e38 (f64+ 0.9999995 (f64/ (f64 (fxmod (mix32 i) 1000)) 1.0e9))) a)))))
+    (ref! 0 0 1 n want x g 0 1.0e-5)
+    (must! (fx= (run! p 0 1 n d x g 0 1.0e-5) 0) "LayerNorm edge case rejected")
+    (times (i n)
+      (must! (f64= (gap (f32@ d i) (f32@ want i) (inf) 0.0) 0.0)
+             (cat (api-name p) " LayerNorm near FLT_MAX gives " (str (f32@ d i)) ", not " (str (f32@ want i)))))
+    (free-all! (list x z g d want))))
+
+;; Runs operation op on rows x n elements and returns the exceptions it raised: 1 invalid, 4 divide by zero, 8
+;; overflow and 16 underflow, the x86 values of FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW and FE_UNDERFLOW.
+(def- run-flags! ((p Api) (op i64) (rows i64) (n i64) (d i64) (a i64) (b i64) (c i64) (eps f64)) -> i64 !ffi
+  (must! (fx= (c-feclearexcept 29) 0) "feclearexcept failed")
+  (let* ((rc (run! p op rows n d a b c eps)) (flags (c-fetestexcept 29)))
+    (must! (fx= rc 0) "flag case rejected")
+    flags))
+
+;; Says for a report whether no-flags! also ran with traps.
+(def- trap-note ((p Api)) -> str
+  (if (api-traps p) "also with traps" "traps skipped (feenableexcept or fedisableexcept unavailable)"))
+
+;; Stops unless the call raises no exception, first by the flags and then, if traps work, with them, where one ends the
+;; suite with SIGFPE.
+(def- no-flags! ((p Api) (op i64) (rows i64) (n i64) (d i64) (a i64) (b i64) (c i64) (eps f64) (what str)) -> i64 !ffi
+  (let ((flags (run-flags! p op rows n d a b c eps)))
+    (must! (fx= flags 0) (cat what " raises FP exceptions " (str flags))))
+  (c-feclearexcept 29)
+  (if (api-traps p)
+    (let* ((on (set-traps! "feenableexcept")) (rc (run! p op rows n d a b c eps)) (off (set-traps! "fedisableexcept")))
+      (must! (and (fx>= on 0) (fx>= off 0)) "feenableexcept or fedisableexcept failed")
+      (must! (fx= rc 0) (cat what " rejected under traps")))
+    0))
+
+;; Puts v at each of n positions, then at all of them, in gamma (op 0), up (op 1) or the rotary input (op 3, with
+;; cos = sin = 0.5). The results are finite, so no call may raise an exception. Errors are relative to v.
+(def- flag-case! ((p Api) (op i64) (n i64) (v f64)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* n 4)) (x (buf bytes)) (b (buf bytes)) (c (buf bytes)) (d (buf bytes)) (want (buf bytes))
+         (what (cat (api-name p) " " (op-name op) " with " (str v) " n=" (str n))))
+    (fill! c 0 n 0 0.5 0.0)
+    (times (j (fx+ n 1))
+      (fill! x 0 n 31 -2.0 2.0)
+      (fill! b 0 n 0 0.5 0.0)
+      (if (fx= j n) (fill! (if (fx= op 3) x b) 0 n 0 v 0.0) (f32! (if (fx= op 3) x b) j v))
+      (no-flags! p op 1 n d x b c 1.0e-5 what)
+      (ref! op 0 1 n want x b c 1.0e-5)
+      (times (i n)
+        (must! (f64< (gap (f32@ d i) (f32@ want i) (absf v) 0.0) 1.0e-6) (cat what " is not accurate"))))
+    (free-all! (list x b c d want))))
+
+;; Returns true if a RoPE sum that overflows raises the overflow flag alone, and false if no flag is recorded at all, as
+;; under Valgrind.
+(def- flags-live? ((p Api)) -> bool !ffi
+  (let ((x (buf 128)) (one (buf 64)) (d (buf 128)))
+    (fill! x 0 32 0 3.0e38 0.0)
+    (fill! one 0 16 0 1.0 0.0)
+    (let ((flags (run-flags! p 3 1 32 d x one one 0.0)))
+      (must! (or (fx= flags 8) (fx= flags 0)) (cat "a RoPE overflow raises FP exceptions " (str flags)))
+      (free-all! (list x one d))
+      (fx= flags 8))))
+
+;; True if word i of d and base differ for some i in [i, n) other than j.
+(def- any-diff? ((d i64) (base i64) (i i64) (n i64) (j i64)) -> bool !ffi
+  (cond ((fx>= i n) nil)
+        ((and (not (fx= i j)) (not (fx= (ffi-read-u32 d (fx* i 4)) (ffi-read-u32 base (fx* i 4))))) t)
+        (t (any-diff? d base (fx+ i 1) n j))))
+
+;; Checks which of `total` results in rows of n came from the AVX-512 path. d holds the results for sources with special
+;; values, base those without, and want the f64 results. A result may differ from base only if near holds for its index.
+;; Each block of 512 must differ from want in some bit, so that no larger unit took the f64 path.
+(def- fast-path! ((total i64) (d i64) (base i64) (want i64) (near (fn (i64) bool)) (what str)) -> i64 (!ffi !dyn)
+  (times (i total)
+    (must! (or (fx= (ffi-read-u32 d (fx* i 4)) (ffi-read-u32 base (fx* i 4))) (near i))
+           (cat what " changes result " (str i))))
+  (times (k (fx/ (fx+ total 511) 512))
+    (let ((o (fx* k 2048)))
+      (must! (not (ffi-memeq d o want o (imin 2048 (fx- (fx* total 4) o)))) (cat what " must take the AVX-512 path")))))
+
+;; Index of result i of operation op within its row of n, as an element of the sources: RoPE has n / 2 pairs.
+(def- lane-of ((op i64) (n i64) (i i64)) -> i64
+  (let ((c (fxmod i n))) (if (fx= op 3) (fxmod c (fxshr n 1)) c)))
+
+;; Magnitude bits next to the range limits of source k of operation op, with the path of their element: fast for
+;; AVX-512, lane for f64 in its vector alone, and row for f64 in the whole row. gamma has a low limit only without a
+;; beta.
+(def- limits ((op i64) (k i64) (beta bool)) -> (list (pair i64 sym))
+  (cond
+    ((and (fx= op 0) (fx= k 1)) '((0 . fast) (1 . fast) (746586111 . fast) (1325400063 . fast) (1325400064 . row)))
+    ((and (fx= op 0) (fx= k 3))
+     '((0 . fast) (1 . lane) (419430399 . lane) (419430400 . fast) (1593835519 . fast) (1593835520 . lane)))
+    ((and (fx= op 0) beta) '((0 . fast) (1 . fast) (1593835519 . fast) (1593835520 . lane)))
+    ((fx= op 0) '((0 . fast) (562036735 . lane) (562036736 . fast) (1593835519 . fast) (1593835520 . lane)))
+    ((fx= op 1) '((0 . fast) (1 . lane) (8388607 . lane) (8388608 . fast) (1325400063 . fast) (1325400064 . lane)))
+    (t '((0 . fast) (1 . lane) (595591167 . lane) (595591168 . fast) (1593835519 . fast) (1593835520 . lane)))))
+
+;; Puts the word w at element j of source k, or in its first third if j is negative, with ordinary values around it.
+;; The call must be accurate, raise no exception, and take the given path if the library has AVX-512. The f64 path gives
+;; the reference bit for bit, and the f32 path does not on these rows. Two SwiGLU cases may raise underflow, as their
+;; exact results are not 0 but below the f32 range: a gate near -2^31, and a gate or up next to 2^-126.
+(def- limit-case! ((p Api) (op i64) (k i64) (n i64) (j i64) (w i64) (path sym) (beta bool)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* n 4)) (a (buf bytes)) (b (buf bytes)) (c0 (buf bytes)) (d (buf bytes)) (want (buf bytes))
+         (base (buf bytes)) (c (if beta c0 0)) (src (nth (fx- k 1) (list a b c0))) (mag (fxand w 2147483647))
+         (what (cat (api-name p) " " (op-name op) " source " (str k) " word " (str w) " at " (str j)
+                    (if beta "" " without beta"))))
+    (fill! a 0 n 41 -2.0 2.0)
+    (fill! b 0 n 42 0.5 0.5)
+    (fill! c0 0 n 43 0.5 0.5)
+    (must! (fx= (run! p op 1 n base a b c 1.0e-5) 0) (cat what " rejected"))
+    (if (fx< j 0) (times (i (fx/ (op-bytes op k 1 n) 12)) (ffi-write-i32 src (fx* i 4) w))
+      (ffi-write-i32 src (fx* j 4) w))
+    (if (and (fx= op 1) (or (and (fx= k 1) (fx> w 3400000000)) (and (fx> mag 0) (fx< mag 33554432))))
+      (must! (fx= (run! p op 1 n d a b c 0.0) 0) (cat what " rejected"))
+      (no-flags! p op 1 n d a b c 1.0e-5 what))
+    (ref! op 0 1 n want a b c 1.0e-5)
+    (let ((err (worst-gap op 1 n d want a 0 0.0 0.0)) (near0 (fx- j (fxmod j 16)))
+          (big (if (fx= op 3) (maxf 1.0 (absf (f32@ src (if (fx< j 0) 0 j)))) 1.0))
+          (at-j (lane-of op n j)) (width (if (or (eq path 'fast) (fx= op 1)) 1 16)))
+      (must! (f64< (f64/ err big) 1.0e-6) (cat what " has error " (str err)))
+      (cond
+        ((or (eq path 'row) (not (fx= (api-active p) 1)))
+         (must! (ffi-memeq d 0 want 0 bytes) (cat what " must take the f64 path")))
+        ((fx< j 0) 0)
+        ((and (fx= op 0) (fx= k 1))
+         (must! (not (ffi-memeq d 0 want 0 bytes)) (cat what " must take the AVX-512 path")))
+        (t
+         (fast-path! n d base want
+           (lambda ((i i64)) -> bool
+             (and (fx= (fx/ (lane-of op n i) width) (fx/ at-j width))
+                  (or (eq path 'fast) (fx= op 0) (fx= (ffi-read-u32 d (fx* i 4)) (ffi-read-u32 want (fx* i 4))))))
+           what)
+         ;; The f64 results of a wild gamma or beta vector differ from f32 ones in some other lane.
+         (if (and (eq path 'lane) (fx= op 0))
+           (must! (any-diff? d base near0 (imin n (fx+ near0 16)) j) (cat what " must take the f64 path in its vector"))
+           0))))
+    (free-all! (list a b c0 d want base))))
+
+;; Checks the range limits of source k of operation op at each position in js, for both signs.
+(def- limit-checks! ((p Api) (op i64) (k i64) (n i64) (js (list i64)) (beta bool)) -> i64 (!ffi !dyn)
+  (if (null js) 0
+    (let ((ws (limits op k beta)))
+      (times (i (length ws))
+        (times (s 2)
+          (limit-case! p op k n (car js) (fx+ (car (nth i ws)) (fx* s 2147483648)) (cdr (nth i ws)) beta)))
+      (limit-checks! p op k n (cdr js) beta))))
+
+;; Number of blocks of `every` elements in len elements, the last of which may be shorter.
+(def- sparse-count ((every i64) (len i64)) -> i64 (fx/ (fx+ len (fx- every 1)) every))
+;; A hashed place in block i of len elements.
+(def- sparse-at ((every i64) (i i64) (len i64)) -> i64
+  (let ((o (fx* i every))) (fx+ o (fxmod (mix32 (fx+ i 7)) (imin every (fx- len o))))))
+
+;; Puts v once in each `every` elements of source k, at a hashed place. The call must be accurate, raise no exception,
+;; and change nothing but the vectors with a v. For x of LayerNorm, all results must come from the AVX-512 path.
+(def- sparse-case! ((p Api) (op i64) (k i64) (rows i64) (n i64) (v f64) (beta bool) (every i64)) -> i64 (!ffi !dyn)
+  (let* ((total (fx* rows n)) (bytes (fx* total 4)) (a (buf bytes)) (b (buf bytes)) (c0 (buf bytes)) (d (buf bytes))
+         (want (buf bytes)) (base (buf bytes)) (near (buf total)) (c (if beta c0 0)) (src (nth (fx- k 1) (list a b c0)))
+         (count (fx/ (op-bytes op k rows n) 4)) (whole (or (fx= op 1) (fx= k 1)))
+         (what (cat (api-name p) " " (op-name op) " " (str rows) " x " (str n) " with one " (str v)
+                    " per " (str every) " in source " (str k) (if beta "" " without beta"))))
+    (fill! a 0 total 61 -8.0 8.0)
+    (fill! b 0 total 62 0.5 0.5)
+    (fill! c0 0 total 63 0.5 0.5)
+    (must! (fx= (run! p op rows n base a b c 1.0e-5) 0) (cat what " rejected"))
+    (ffi-memset near (if (and (fx= op 0) (fx= k 1)) 1 0) total)
+    (times (i (sparse-count every count))
+      (let* ((e (sparse-at every i count)) (lane (if whole (lane-of op n e) e)) (v0 (fx- lane (fxmod lane 16))))
+        (f32! src e v)
+        ;; A v in a cosine, sine, gamma or beta reaches every row.
+        (times (r (if whole 1 rows))
+          (times (l 16)
+            (let ((q (fx+ (fx* (if whole (fx/ e n) r) n) (fx+ v0 l))))
+              (if (fx< q total) (ffi-write-u8 near q 1) 0)
+              (if (and (fx= op 3) (fx< (fx+ q (fxshr n 1)) total)) (ffi-write-u8 near (fx+ q (fxshr n 1)) 1) 0))))))
+    (no-flags! p op rows n d a b c 1.0e-5 what)
+    (ref! op 0 rows n want a b c 1.0e-5)
+    (must! (f64< (worst-gap op rows n d want a 0 0.0 0.0) 1.0e-6) (cat what " is not accurate"))
+    (if (fx= (api-active p) 1)
+      (fast-path! total d base want
+        ;; Two wild vectors in a row take the vector after them to the f64 path as well.
+        (lambda ((i i64)) -> bool
+          (or (fx= (ffi-read-u8 near i) 1)
+              (and (fx>= i 32) (fx= (ffi-read-u8 near (fx- i 16)) 1) (fx= (ffi-read-u8 near (fx- i 32)) 1))))
+        what)
+      (must! (ffi-memeq d 0 want 0 bytes) (cat what " must take the f64 path")))
+    (free-all! (list a b c0 d want base near))))
+
+;; Runs sparse-case! on every source of LayerNorm, with and without beta, SwiGLU and RoPE.
+(def- sparse-sources! ((p Api) (rows i64) (n i64) (v f64) (every i64)) -> i64 (!ffi !dyn)
+  (times (i 3)
+    (let ((k (fx+ i 1)))
+      (sparse-case! p 0 k rows n v t every)
+      (sparse-case! p 3 k rows n v t every)
+      (if (fx= k 3) 0
+        (progn (sparse-case! p 0 k rows n v nil every) (sparse-case! p 1 k rows n v t every))))))
+
+;; Checks one value of 1e-15, which is below 2^-38, and of three smaller sizes per 8,192 elements in each source, and
+;; one per 300 elements, so that a cosine, sine, gamma or beta row has many.
+(def- sparse-checks! ((p Api)) -> i64 (!io !ffi !dyn)
+  (times (i 4)
+    (let ((v (nth i '(1.0e-15 -1.0e-18 1.0e-20 1.0e-30))))
+      (times (m 4) (sparse-sources! p (nth m '(1 3 16 5)) (nth m '(8192 8192 1024 5002)) v 8192))
+      (sparse-sources! p 2 8192 v 300)
+      (sparse-sources! p 3 1000 v 300)))
+  (print (cat "[PASS] " (api-name p) " one tiny value per 8192 elements in each source: accurate, "
+              (if (flags-live? p) (cat "no exception, " (trap-note p)) "exception flags are not recorded here")
+              (if (fx= (api-active p) 1) ", all other vectors stay on the AVX-512 path" "")))
+  0)
+
+;; Calls with exact results of 0 where an f32 or an inexact mean leaves a small rest, which a small factor can take
+;; below the f32 range:
+;;   - RoPE of equal pairs (v, v) with cos = sin = t, for v and t from 2^-1 down to 2^-70
+;;   - LayerNorm of +v, -v, 0, 0 in turn, whose mean is 0, with small gammas and a beta that is missing, 0 or partly 0.
+;;     eps = 2^51 makes the scaled row small as well
+(def- zero-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 320)) (g (buf 320)) (b (buf 320)) (d (buf 320)) (want (buf 320))
+        (es '(0.5 1.9e-6 4.7e-7 7.2e-12 1.8e-12 2.7e-17 6.9e-18 2.1e-19 8.4e-22)))
+    (times (i 81)
+      (let ((v (nth (fx/ i 9) es)) (s (nth (fxmod i 9) es)))
+        (if (f64< (f64* v s) 1.0e-36) 0
+          (progn
+            (times (l 40)
+              (let ((e (f64* v (f64+ 1.0 (f64/ (f64 (fxand (mix32 (fx+ l i)) 1048575)) 1048576.0)))))
+                (f32! x l e)
+                (f32! x (fx+ l 40) e)
+                (f32! g l (f64* s (f64+ 1.0 (f64/ (f64 (fxand (mix32 (fx+ l (fx+ i 99))) 1048575)) 1048576.0))))))
+            (no-flags! p 3 1 80 d x g g 0.0 (cat (api-name p) " RoPE of equal pairs of " (str v) " with " (str s)))))))
+    ;; The first 200 rows also run with a beta. In the others only a rare rest is small enough to underflow.
+    (times (seed 4000)
+      (let* ((big (or (fx>= seed 200) (fx= (fxand seed 1) 1)))
+             (gamma (nth (if (fx< seed 200) (fxmod seed 5) 0)
+                         (list (if big 8.7e-19 7.9e-31) 1.8e-18 7.3e-12 1.0e-15 8.0e-19)))
+             (eps (if big 2.251799813685248e15 1.0e-5))
+             (what (cat (api-name p) " LayerNorm with zeros, gamma=" (str gamma) " eps=" (str eps))))
+        (times (l 20)
+          (let* ((m (f64/ (f64 (fxand (mix32 (fx+ l (fx* seed 20))) 1048575)) 1048576.0))
+                 (v (f64* (if big 0.0625 1.0) (f64+ 1.0 m))))
+            (f32! x (fx* l 4) v)
+            (f32! x (fx+ (fx* l 4) 1) (f64- 0.0 v))
+            (f32! x (fx+ (fx* l 4) 2) 0.0)
+            (f32! x (fx+ (fx* l 4) 3) 0.0)))
+        (fill! g 0 80 0 gamma 0.0)
+        (times (m (if (fx< seed 200) 3 1))
+          (fill! b 0 80 0 (if (fx= m 1) 0.0 0.5) 0.0)
+          (f32! b 7 0.0)
+          (let ((beta (if (fx= m 0) 0 b)))
+            (no-flags! p 0 1 80 d x g beta eps what)
+            (ref! 0 0 1 80 want x g beta eps)
+            (must! (f64< (worst-gap 0 1 80 d want x 0 0.0 0.0) 1.0e-6) (cat what " is not accurate"))))))
+    (free-all! (list x g b d want))))
+
+;; RoPE on 78 elements with magnitudes from 2^-38 up to 2^63 in every source, and many pairs that cancel to the last
+;; bits. No result is then nonzero and below 2^-126, so there must be no exception at all.
+(def- rope-window! ((p Api) (seed i64)) -> i64 (!ffi !dyn)
+  (let* ((x (buf 312)) (co (buf 156)) (si (buf 156)) (d (buf 312)) (want (buf 312))
+         (what (cat (api-name p) " RoPE window " (str seed)))
+         (word (lambda ((i i64)) -> i64
+                 (let ((h (mix32 (fx+ i (fx* seed 1000)))))
+                   (fx+ (fx* 8388608 (fx+ 89 (fxmod (fxshr h 3) (if (fx< (fxmod seed 3) 2) 2 101))))
+                        (fx+ (fx* 2147483648 (fxand h 1))
+                             (if (fx= (fxand h 6) 0) (fxshr h 9) (fxand (fxshr h 9) 3))))))))
+    (times (i 39)
+      (ffi-write-i32 x (fx* i 4) (word i))
+      (ffi-write-i32 co (fx* i 4) (word (fx+ i 100)))
+      (ffi-write-i32 x (fx* (fx+ i 39) 4)
+                     (if (fx= (fxand i 1) 0) (word (fx+ i 200)) (fxxor (ffi-read-u32 co (fx* i 4)) 1)))
+      (ffi-write-i32 si (fx* i 4) (if (fx= (fxand i 1) 0) (word (fx+ i 300)) (ffi-read-u32 x (fx* i 4)))))
+    (no-flags! p 3 1 78 d x co si 0.0 what)
+    (ref! 3 0 1 78 want x co si 0.0)
+    (times (i 39)
+      (let ((big (f64* (maxf (absf (f32@ x i)) (absf (f32@ x (fx+ i 39))))
+                       (maxf (absf (f32@ co i)) (absf (f32@ si i))))))
+        (must! (and (f64< (gap (f32@ d i) (f32@ want i) big 0.0) 1.0e-6)
+                    (f64< (gap (f32@ d (fx+ i 39)) (f32@ want (fx+ i 39)) big 0.0) 1.0e-6))
+               (cat what " is not accurate"))))
+    (free-all! (list x co si d want))))
+
+;; Calls whose results are normal or 0 while an f32 step would leave the range:
+;;   - LayerNorm of 1e20 and -1e20 in turn with gamma 2^62, where the variance overflows
+;;   - RoPE of (1, 2^-126) among pairs of 2^62 with cos = sin = 0.70710677, where 2^-126 * sin underflows
+(def- step-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let ((x (buf 1024)) (g (buf 1024)) (d (buf 1024)) (want (buf 1024)))
+    (times (m 6)
+      (let ((n (nth m '(12 16 18 64 78 256))))
+        (times (i n) (f32! x i (if (fx= (fxand i 1) 0) 1.0e20 -1.0e20)) (f32! g i 4.611686018427387904e18))
+        (no-flags! p 0 1 n d x g 0 1.0e-5 (cat (api-name p) " LayerNorm of +-1e20 n=" (str n)))
+        (times (i n)
+          (must! (fx= (ffi-read-u32 d (fx* i 4)) (if (fx= (fxand i 1) 0) 1585446912 3732930560))
+                 "LayerNorm of +-1e20 must give +-2^62"))))
+    (times (m 4)
+      (let* ((h (nth m '(4 16 21 128))) (n (fx* 2 h)))
+        (fill! g 0 h 0 0.70710677 0.0)
+        (times (j h)
+          (fill! x 0 n 0 4.611686018427387904e18 0.0)
+          (f32! x j 1.0)
+          (ffi-write-i32 x (fx* (fx+ j h) 4) 8388608)
+          (no-flags! p 3 1 n d x g g 0.0 (cat (api-name p) " RoPE with 2^-126, d=" (str n)))
+          (ref! 3 0 1 n want x g g 0.0)
+          (must! (and (f64= (f32@ d j) (f32@ g j)) (f64= (f32@ d (fx+ j h)) (f32@ g j))
+                      (f64< (worst-gap 3 1 n d want x 0 0.0 0.0) 1.0e-6))
+                 "RoPE with 2^-126 is not accurate"))))
+    (free-all! (list x g d want))))
+
+;; LayerNorm of 64 elements: +-s, +-9s/8 .. +-15s/8 in turn, or zeros if s is 0, after which the last two become
+;; e0 and e1. All sums before the division are exact. The call must be accurate, raise no exception and take the
+;; AVX-512 path exactly if `fast` holds and the library has one.
+(def- ln-row-case! ((p Api) (s f64) (e0 f64) (e1 f64) (eps f64) (fast bool)) -> i64 (!ffi !dyn)
+  (let ((x (buf 256)) (g (buf 256)) (b (buf 256)) (d (buf 256)) (want (buf 256))
+        (what (cat (api-name p) " LayerNorm row " (str s) " " (str e0) " " (str e1) " eps=" (str eps))))
+    (times (i 64)
+      (let ((v (f64* s (f64+ 1.0 (f64/ (f64 (fxand (fxshr i 1) 7)) 8.0)))))
+        (f32! x i (if (fx= (fxand i 1) 0) v (f64- 0.0 v)))))
+    (f32! x 62 e0)
+    (f32! x 63 e1)
+    (fill! g 0 64 51 0.5 0.25)
+    (fill! b 0 64 52 0.5 0.25)
+    (times (k 2)
+      (let ((beta (if (fx= k 0) b 0)))
+        ;; Without beta a huge eps gives results that are really below the f32 range.
+        (if (and (fx= k 1) (f64> eps 1.0e20)) 0
+          (progn
+            (no-flags! p 0 1 64 d x g beta eps what)
+            (ref! 0 0 1 64 want x g beta eps)
+            (must! (f64< (worst-gap 0 1 64 d want x 0 0.0 0.0) 1.0e-6) (cat what " is not accurate"))
+            (if (fx= k 0) 0
+              (if (and fast (fx= (api-active p) 1))
+                (must! (not (ffi-memeq d 0 want 0 256)) (cat what " must take the AVX-512 path"))
+                (must! (ffi-memeq d 0 want 0 256) (cat what " must take the f64 path"))))))))
+    (free-all! (list x g b d want))))
+
+;; Checks the row limits of LayerNorm from both sides: r = 1 / sqrt(variance + eps) in [2^-26, 2^26], an offset u of the
+;; mean, about 2^-10 * r standard deviations, of 0 or at least 2^-40, and for rows next to 0 no x in (0, 2^-38) and a
+;; mean of 0 or at least 2^-62.
+(def- ln-row-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let ((tiny 3.637978807091713e-12))
+    (ln-row-case! p 1.0 1.0 -1.0 2.251799813685248e15 t)
+    (ln-row-case! p 1.0 1.0 -1.0 9.007199254740992e15 nil)
+    (ln-row-case! p 1.4901161193847656e-8 1.4901161193847656e-8 -1.4901161193847656e-8 0.0 t)
+    (ln-row-case! p 7.450580596923828e-9 7.450580596923828e-9 -7.450580596923828e-9 0.0 nil)
+    ;; e0 + e1 is -2^-55 and then -2^-59, so the mean is -2^-61 and then -2^-65, whose square underflows.
+    (ln-row-case! p 0.0 tiny (f64- 0.0 (f64+ tiny 2.7755575615628914e-17)) 1.0e-5 t)
+    (ln-row-case! p 0.0 tiny (f64- 0.0 (f64+ tiny 1.734723475976807e-18)) 1.0e-5 nil)
+    ;; Small x with a mean of 0, for standard deviations of about 1500, 2^-26 and 2^-30.
+    (ln-row-case! p 1000.0 1.0e-15 -1.0e-15 1.0e-5 t)
+    (ln-row-case! p 1.4901161193847656e-8 1.0e-15 -1.0e-15 1.0e-5 t)
+    (ln-row-case! p 9.313225746154785e-10 1.0e-15 -1.0e-15 1.0e-5 nil)
+    (ln-row-case! p 9.313225746154785e-10 tiny (f64- 0.0 tiny) 1.0e-5 t)
+    ;; The mean, 2^-6 * 4 / 3, is not an f32 value. A larger eps makes r small, and small x make u small as well.
+    (ln-row-case! p 1.0 1.3333333730697632 0.0 1.0e-5 t)
+    (ln-row-case! p 1.0 1.3333333730697632 0.0 1.0e12 t)
+    (ln-row-case! p 1.52587890625e-5 1.52587890625e-5 0.0 1.0e12 nil)
+    ;; Here r or a product with r is far outside the f32 range, but the result is beta.
+    (ln-row-case! p 0.0 0.0 0.0 1.0e-300 nil)
+    (ln-row-case! p tiny tiny (f64- 0.0 tiny) 1.0e50 nil)
+    (ln-row-case! p 1.0 1.0 -1.0 1.0e300 nil)))
+
+;; 2^-k.
+(def- half-pow ((k i64)) -> f64 (if (fx= k 0) 1.0 (f64* 0.5 (half-pow (fx- k 1)))))
+
+;; LayerNorm of 1, -1, 3/256 and -3/256 from element j on, cyclically, and 12 zeros. The mean is 0 and variance + eps is
+;; 1, so each result is x * gamma + beta. gamma and beta are g and b at element j and 0 elsewhere, and beta is missing
+;; if `beta` is false. The call must raise no exception and give the word `want` at element j and zeros elsewhere.
+(def- ln-cancel-case! ((p Api) (j i64) (g f64) (b f64) (beta bool) (want i64)) -> i64 (!ffi !dyn)
+  (let ((x (buf 64)) (gs (buf 64)) (bs (buf 64)) (d (buf 64)) (eps (f64- 0.875 (f64/ 9.0 524288.0)))
+        (what (cat (api-name p) " LayerNorm at " (str j) " with gamma=" (str g) " beta=" (str b))))
+    (times (i 16) (f32! x i 0.0) (f32! gs i 0.0) (f32! bs i 0.0))
+    (times (i 4) (f32! x (fxmod (fx+ j i) 16) (nth i '(1.0 -1.0 0.01171875 -0.01171875))))
+    (f32! gs j g)
+    (f32! bs j b)
+    (no-flags! p 0 1 16 d x gs (if beta bs 0) eps what)
+    (times (i 16)
+      (let ((w (ffi-read-u32 d (fx* i 4))))
+        (must! (if (fx= i j) (fx= w want) (fx= (fxand w 2147483647) 0))
+               (cat what " gives word " (str w) " at " (str i)))))
+    (free-all! (list x gs bs d))))
+
+;; One SwiGLU case of bit patterns at element j of n, with ones around it. The call must raise no exception and give
+;; exactly the word `want`.
+(def- swiglu-near-case! ((p Api) (n i64) (j i64) (gate i64) (up i64) (want i64)) -> i64 (!ffi !dyn)
+  (let* ((bytes (fx* n 4)) (g (buf bytes)) (u (buf bytes)) (d (buf bytes))
+         (what (cat (api-name p) " SwiGLU next to 2^-126")))
+    (times (i n) (f32! g i 1.0) (f32! u i 1.0))
+    (ffi-write-i32 g (fx* j 4) gate)
+    (ffi-write-i32 u (fx* j 4) up)
+    (no-flags! p 1 1 n d g u 0 0.0 what)
+    (must! (fx= (ffi-read-u32 d (fx* j 4)) want) (cat what " gives word " (str (ffi-read-u32 d (fx* j 4)))))
+    (free-all! (list g u d))))
+
+;; SwiGLU on 600 elements with results from 2^-126 * (1 + 1.5e-7) to 2^-126 * (1 + 1e-5) in every element, or in every
+;; third one if the seed is odd, among ordinary ones. Gates are in [-110, 6), or -2^-1 to -2^-50 in one of four. All
+;; results are normal, so the call must raise no exception. In-place calls must give the same bytes.
+(def- swiglu-near-row! ((p Api) (seed i64)) -> i64 (!ffi !dyn)
+  (let ((g (buf 2400)) (u (buf 2400)) (d (buf 2400)) (want (buf 2400)) (old (buf 2400))
+        (what (cat (api-name p) " SwiGLU row next to 2^-126, seed " (str seed))))
+    (times (i 600)
+      (let* ((h (mix32 (fx+ i (fx* seed 1000)))) (part (f64/ (f64 (fxand h 1048575)) 1048576.0)))
+        (f32! g i (if (fx= (fxand (fxshr h 20) 3) 0) (f64- 0.0 (half-pow (fx+ 1 (fxmod h 50))))
+                    (f64- (f64* 116.0 part) 110.0)))
+        (if (and (fx= (fxand seed 1) 1) (not (fx= (fxmod i 3) 0))) (progn (f32! g i (f64- part 0.5)) (f32! u i 0.75))
+          (let* ((z (f32@ g i)) (silu (f64/ z (f64+ 1.0 (c-exp (f64- 0.0 z)))))
+                 (rest (f64/ (f64 (fxand (mix32 h) 1048575)) 1048576.0))
+                 (v (f64* (half-pow 126) (f64+ 1.00000015 (f64* 1.0e-5 (f64* rest rest))))))
+            ;; For a larger silu, up would be subnormal, so those results are ordinary.
+            (f32! u i (if (f64< (absf silu) 0.5) (f64/ v silu) 0.75))))))
+    (no-flags! p 1 1 600 d g u 0 0.0 what)
+    (ref! 1 0 1 600 want g u 0 0.0)
+    (must! (f64< (worst-gap 1 1 600 d want g 0 0.0 0.0) 1.0e-6) (cat what " is not accurate"))
+    (ffi-memcpy old u 2400)
+    (must! (and (fx= (run! p 1 1 600 u g u 0 0.0) 0) (ffi-memeq u 0 d 0 2400)) (cat what " differs in place of up"))
+    (must! (and (fx= (run! p 1 1 600 g g old 0 0.0) 0) (ffi-memeq g 0 d 0 2400)) (cat what " differs in place of gate"))
+    (free-all! (list g u d want old))))
+
+;; Checks results that are exactly 0 or next to 2^-126, where a rounding error must not cause an underflow:
+;;   - LayerNorm with gamma = 2^-k and beta = m * 2^-126 - gamma for m = -1, 0 and 1, so that the result is m * 2^-126,
+;;     and with gamma = 2^-126 and no beta. The first two cases, for k = 115, give 0 and 2^-126.
+;;   - SwiGLU of the gate -49.5 with an up for which the result is one step above 2^-126, and rows of such results.
+(def- near-checks! ((p Api)) -> i64 (!io !ffi !dyn)
+  (let ((g (half-pow 115)) (low (half-pow 126)) (cell (buf 4)))
+    (times (j 16)
+      (ln-cancel-case! p j g (f64- 0.0 g) t 0)
+      (ln-cancel-case! p j g (f64- low g) t 8388608)
+      (ln-cancel-case! p j low 0.0 nil 8388608)
+      (ln-cancel-case! p j (f64- 0.0 low) 0.0 t 2155872256))
+    (times (i 23)
+      (times (m 3)
+        (let* ((g (half-pow (fx+ i 103))) (v (f64* low (f64 (fx- m 1)))))
+          (f32! cell 0 v)
+          (ln-cancel-case! p (fxmod (fx+ i m) 16) g (f64- v g) t (ffi-read-u32 cell 0))
+          (f32! cell 0 (f64- 0.0 v))
+          (if (fx= m 1) 0 (ln-cancel-case! p (fxmod i 16) (f64- 0.0 g) (f64- g v) t (ffi-read-u32 cell 0))))))
+    (free-all! (list cell)))
+  (times (j 77) (swiglu-near-case! p 77 j 3259367424 559704331 2155872257))
+  (swiglu-near-case! p 1 0 3259367424 559704331 2155872257)
+  (swiglu-near-case! p 16 0 3259367424 559704331 2155872257)
+  (times (seed 200) (swiglu-near-row! p seed))
+  (print (cat (if (flags-live? p) "[PASS] " "[SKIP] ") (api-name p) " LayerNorm words 0x00000000 and 0x00800000, "
+              "SwiGLU word 0x80800001 and others next to 2^-126: "
+              (if (flags-live? p) (cat "no exception, " (trap-note p)) "exception flags are not recorded here")))
+  0)
+
+;; Runs the checks above on every source. x in LayerNorm uses 4,109 elements, as one value near 2^31 in a short row
+;; makes 1 / sqrt(variance) too small for the AVX-512 path.
+(def- edge-checks! ((p Api)) -> i64 (!io !ffi !dyn)
+  (step-checks! p)
+  (ln-row-checks! p)
+  (times (seed 300) (rope-window! p seed))
+  (limit-checks! p 0 1 4109 '(-1 0 15 63 4095 4096 4108) t)
+  (limit-checks! p 0 2 78 (upto -1 78 nil) t)
+  (limit-checks! p 0 2 78 (upto -1 78 nil) nil)
+  (limit-checks! p 0 3 78 (upto -1 78 nil) t)
+  (limit-checks! p 1 1 78 (upto -1 78 nil) t)
+  (limit-checks! p 1 2 78 (upto -1 78 nil) t)
+  (limit-checks! p 3 1 78 (upto -1 78 nil) t)
+  (limit-checks! p 3 2 78 (upto -1 39 nil) t)
+  (limit-checks! p 3 3 78 (upto -1 39 nil) t)
+  (sparse-checks! p)
+  (zero-checks! p)
+  (near-checks! p)
+  (let ((live (flags-live? p)))
+    (print (cat (if live "[PASS] " "[SKIP] ") (api-name p) " range limits, zeros and unsafe f32 steps: "
+                (if live (cat "no exception, " (trap-note p)) "exception flags are not recorded here")))
+    0))
+
+;; Checks results and exception flags for 1e20, whose square overflows f32, and for values on both sides of the limits
+;; 2^31 and 2^63 of the range tests.
+(def- flag-checks! ((p Api)) -> i64 (!io !ffi !dyn)
+  (let ((live (flags-live? p)))
+    (times (i 3)
+      (let ((op (nth i '(0 1 3))))
+        (times (k 6)
+          (let ((v (nth k '(1.0e20 -1.0e20 2147483520.0 2147483648.0 9.223371487098962e18 9.223372036854775808e18))))
+            (times (j 4) (flag-case! p op (nth j '(2 16 32 78)) v))))
+        (print (cat (if live "[PASS] " "[SKIP] ") (api-name p) " " (op-name op) " with 1e20: "
+                    (if live (cat "fetestexcept = 0, " (trap-note p)) "exception flags are not recorded here")))))
+    0))
+
+;; Checks results next to the ends of the f32 range. The wanted bits come from 60-digit arithmetic for SwiGLU and from
+;; exact products and one f32 rounding for RoPE. The first case of each list is silu(-120) * 3e38 = -2.760353e-12 and
+;; a sum that rounds to FLT_MAX.
+(def- range-checks! ((p Api)) -> i64 (!io !ffi !dyn)
+  (let ((swiglu '((3270508544 2137108966 2890022427) (3268411392 2137108966 3081917401)
+                    (3274964992 2137108966 2168809041)
+                    (3269197824 1315859240 2189221629) (3270508544 1315859240 2147490214)
+                    (3266969600 3379831808 161323166)
+                    (3272343552 1324247848 2147483648) (3296329728 1324247848 2147483648)
+                    (3296329728 1482907561 2147483648)
+                    (1075723832 2128644972 2139095039)
+                    (1075233890 2129523571 2139095040)))
+        (rope '((2133852189 2134510025 1060439283 1060439283 4242743561 2139095039)
+                (4250155867 2139072503 3176414043 3212814328 2139095040 1901345627)
+                (2134058609 2134302353 1060316785 3208044177 2139095039 0)
+                (2119600579 2114694414 1079413188 3221990671 2139095040 4069898602)
+                (2137108966 2137108966 1073741824 1073741824 0 2139095040)
+                (1585446912 1585446912 1585446912 1619001344 4285530112 2139095040)
+                (1585446912 1585446912 1619001344 3732930560 2139095040 2138046464))))
+    (times (k (length swiglu)) (swiglu-edge! p 1 (nth k swiglu)) (swiglu-edge! p 77 (nth k swiglu)))
+    (times (k (length rope)) (rope-edge! p 1 (nth k rope)) (rope-edge! p 37 (nth k rope))))
+  (times (k 4)
+    (let ((eps (nth k '(1.0e300 1.0e301 1.0e308 1.7976931348623157e308))))
+      (times (i 5) (eps-edge! p (nth i '(1 2 15 16 40)) eps))))
+  (ln-max-edge! p 4096)
+  (print (cat "[PASS] " (api-name p) " results at the ends of the f32 range and eps up to the largest f64"))
+  0)
+
+;; ---- BF16 ----
+
+;; Index in [i, n) of the first f32 word at x whose halfword at h is not its BF16 rounding, or n.
+(def- narrow-bad ((h i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i n) n)
+        ((fx= (ffi-read-u16 h (fx* i 2)) (bf/f32-bits-to-bf16 (ffi-read-u32 x (fx* i 4)))) (narrow-bad h x (fx+ i 1) n))
+        (t i)))
+
+;; Index in [i, n) of the first BF16 value at h that is not the top half of the word at x, or n.
+(def- wide-bad ((x i64) (h i64) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i n) n)
+        ((fx= (ffi-read-u32 x (fx* i 4)) (bf/bf16-to-f32-bits (ffi-read-u16 h (fx* i 2)))) (wide-bad x h (fx+ i 1) n))
+        (t i)))
+
+;; Converts elements [i, 65536) in calls of `step` elements.
+(def- convert! ((p Api) (op i64) (d i64) (x i64) (i i64) (step i64)) -> i64 !ffi
+  (if (fx>= i 65536) 0
+    (let ((m (if (fx< (fx- 65536 i) step) (fx- 65536 i) step)) (dw (if (fx= op 5) 2 4)) (sw (if (fx= op 5) 4 2)))
+      (must! (fx= (run! p op 1 m (fx+ d (fx* i dw)) (fx+ x (fx* i sw)) 0 0 0.0) 0) "BF16 call rejected")
+      (convert! p op d x (fx+ i m) step))))
+
+;; Narrows every word whose low half is in `lows`, in calls of `step` elements, and returns how many it checked.
+(def- narrow-all! ((p Api) (x i64) (h i64) (lows (list i64)) (step i64) (count i64)) -> i64 (!ffi !dyn)
+  (if (null lows) count
+    (progn
+      (times (hi 65536) (ffi-write-i32 x (fx* hi 4) (fxor (fxshl hi 16) (car lows))))
+      (ffi-memset h 165 131072)
+      (convert! p 5 h x 0 step)
+      (let ((bad (narrow-bad h x 0 65536)))
+        (must! (fx= bad 65536)
+               (cat (api-name p) " f32 word " (str (fxor (fxshl bad 16) (car lows)))
+                    " narrows to " (str (ffi-read-u16 h (fx* (fxand bad 65535) 2))))))
+      (narrow-all! p x h (cdr lows) step (fx+ count 65536)))))
+
+;; The integers in [i, n).
+(def- upto ((i i64) (n i64) (acc (list i64))) -> (list i64) (if (fx>= i n) acc (upto (fx+ i 1) n (cons i acc))))
+
+;; Checks each (f32 word, BF16 halfword) pair against the kernel. The answers are written out, so they do not depend on
+;; cpu/bf16.aln: ties to even both ways, overflow to infinity, subnormals, signed zeros and quieted NaNs.
+(def- bf16-literals! ((p Api) (n i64)) -> i64 (!ffi !dyn)
+  (let* ((cases '((1065385984 . 16256) (1065451520 . 16258) (1065385985 . 16257) (1065385983 . 16256)
+                  (2139095039 . 32640) (4286578687 . 65408) (2139062271 . 32639) (32768 . 0) (98304 . 2) (32769 . 1)
+                  (2147516417 . 32769) (2147483648 . 32768) (8388607 . 128) (2139095040 . 32640) (4286578688 . 65408)
+                  (2139095041 . 32704) (4286578689 . 65472) (2147483647 . 32767) (4294967295 . 65535)
+                  (2141224961 . 32736)))
+         (k (length cases)) (x (buf (fx* n 4))) (h (buf (fx* n 2))))
+    (times (i n) (ffi-write-i32 x (fx* i 4) (car (nth (fxmod i k) cases))))
+    (must! (fx= (run! p 5 1 n h x 0 0 0.0) 0) "BF16 literals rejected")
+    (times (i n)
+      (must! (fx= (ffi-read-u16 h (fx* i 2)) (cdr (nth (fxmod i k) cases)))
+             (cat (api-name p) " narrows word " (str (car (nth (fxmod i k) cases))) " to "
+                  (str (ffi-read-u16 h (fx* i 2))))))
+    (free-all! (list x h))))
+
+;; Checks both conversions on every BF16 pattern. Steps of 65,536, 24 and 7 elements send each value through the
+;; 16-lane, SSE2 and scalar loops. Returns the number of narrowed words.
+(def- bf16-checks! ((p Api) (lows (list i64))) -> i64 (!ffi !dyn)
+  (let ((x (buf 262144)) (h (buf 131072)) (steps (list 65536 24 7)))
+    (times (i 3)
+      (times (v 65536) (ffi-write-u16 h (fx* v 2) v))
+      (ffi-memset x 165 262144)
+      (convert! p 4 x h 0 (nth i steps))
+      (must! (fx= (wide-bad x h 0 65536) 65536) (cat (api-name p) " BF16 "
+        (str (wide-bad x h 0 65536)) " widens wrongly")))
+    (bf16-literals! p 80)
+    (bf16-literals! p 29)
+    (let ((n (fx+ (narrow-all! p x h lows 65536 0) (fx+ (narrow-all! p x h '(0 32767 32768 32769) 24 0)
+                                                         (narrow-all! p x h '(0 32767 32768 32769) 7 0)))))
+      (free-all! (list x h))
+      n)))
+
+;; ---- Memory safety ----
+
+;; Bytes of one page. 30 is the Linux value of _SC_PAGESIZE.
+(def- page-size () -> i64 !ffi
+  (let ((n (c-sysconf 30)))
+    (must! (fx>= n 4096) "sysconf(_SC_PAGESIZE) failed")
+    n))
+
+;; Maps a readable and writable page between two pages that fault, and returns the address of the first one.
+(def- guard-map ((page i64)) -> i64 !ffi
+  (let ((m (c-mmap 0 (fx* 3 page) 3 34 -1 0)))
+    (must! (and (not (= m -1)) (not (= m 18446744073709551615))) "mmap failed")
+    (must! (and (fx= (c-mprotect m page 0) 0) (fx= (c-mprotect (fx+ m (fx* 2 page)) page 0) 0)) "mprotect failed")
+    m))
+
+;; Fills operand k of operation op at q with ordinary values.
+(def- fill-operand! ((op i64) (k i64) (q i64) (bytes i64)) -> i64 (!ffi !dyn)
+  (if (and (fx= op 4) (fx= k 1))
+    (progn (times (i (fx/ bytes 2)) (ffi-write-u16 q (fx* i 2) (fxand (mix32 i) 65535))) 0)
+    (fill! q 0 (fx/ bytes 4) (fx* k 1000) -2.0 2.0)))
+
+;; Runs operation op on one row of n elements with every operand at the start (side 0) or the end (side 1) of its page.
+;; An access outside an operand faults. The result must equal that of a run on ordinary buffers.
+(def- guard-case! ((p Api) (op i64) (n i64) (side i64) (ms (vec i64)) (page i64)) -> i64 (!ffi !dyn)
+  (let* ((size (lambda ((k i64)) -> i64 (op-bytes op k 1 n)))
+         (place (lambda ((k i64)) -> i64
+                  (fx+ (at ms k) (if (fx= side 0) page (fx- (fx* 2 page) (size k))))))
+         (hs (vec (buf (size 0)) (buf (size 1)) (buf (size 2)) (buf (size 3)))))
+    (times (j 3)
+      (let ((k (fx+ j 1)))
+        (fill-operand! op k (at hs k) (size k))
+        (ffi-memcpy (place k) (at hs k) (size k))))
+    (must! (and (fx= (run! p op 1 n (at hs 0) (at hs 1) (at hs 2) (at hs 3) 1.0e-5) 0)
+                (fx= (run! p op 1 n (place 0) (place 1) (place 2) (place 3) 1.0e-5) 0)
+                (ffi-memeq (place 0) 0 (at hs 0) 0 (size 0)))
+           (cat (api-name p) " " (op-name op) " differs at a page edge, n=" (str n)))
+    (free-all! (list (at hs 0) (at hs 1) (at hs 2) (at hs 3)))))
+
+;; Checks page edges for lengths 1 to 67 and three longer ones.
+(def- guard-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((page (page-size)) (ms (vec (guard-map page) (guard-map page) (guard-map page) (guard-map page))))
+    (times (op 6)
+      (times (i 70)
+        (let ((n (cond ((fx= i 67) 254) ((fx= i 68) 1022) ((fx= i 69) 1024) (t (fx+ i 1)))))
+          (if (and (fx= op 3) (fx= (fxand n 1) 1)) 0
+            (progn (guard-case! p op n 0 ms page) (guard-case! p op n 1 ms page))))))
+    (times (k 4) (must! (fx= (c-munmap (at ms k) (fx* 3 page)) 0) "munmap failed"))
+    0))
+
+;; Calls the overlap check.
+(def- lap ((p Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-lap p) a an b bn))
+
+;; Checks v512_ml_check_overlap on ranges that touch, cross and contain each other, that lie above 2^63, and that run
+;; past the end of the address space.
+(def- lap-checks! ((p Api)) -> i64 !ffi
+  (let ((top 18446744073709551615) (mid 9223372036854775808))
+    (must! (and (fx= (lap p 100 10 110 10) 0) (fx= (lap p 110 10 100 10) 0) (fx= (lap p 100 10 109 10) 1)
+                (fx= (lap p 109 10 100 10) 1) (fx= (lap p 100 10 100 10) 1) (fx= (lap p 100 100 150 1) 1)
+                (fx= (lap p 150 1 100 100) 1) (fx= (lap p 100 0 100 10) 0) (fx= (lap p 100 10 105 0) 0)
+                (fx= (lap p 0 0 0 0) 0))
+           "overlap check is wrong for ordinary ranges")
+    (must! (and (fx= (lap p mid 16 (+ mid 16) 16) 0) (fx= (lap p mid 17 (+ mid 16) 16) 1)
+                (fx= (lap p (- mid 8) 16 mid 8) 1)
+                (fx= (lap p 16 16 mid 16) 0) (fx= (lap p mid 16 16 16) 0) (fx= (lap p 0 mid mid 1) 0)
+                (fx= (lap p 0 (+ mid 1) mid 1) 1) (fx= (lap p (- top 15) 16 0 16) 0) (fx= (lap p (- top 15) 17 64 16) 1)
+                (fx= (lap p 64 16 (- top 15) 17) 1) (fx= (lap p 4096 top 0 16) 1))
+           "overlap check is wrong for high or wrapping ranges")))
+
+;; True when operand k of operation op may be the destination itself.
+(def- alias-ok? ((op i64) (k i64)) -> bool
+  (or (and (fx= k 1) (fx< op 4)) (and (fx= op 1) (fx= k 2))))
+
+;; Runs operation op on 2 x 18 elements with dst at byte 512 of a 1,536-byte arena and source k `delta` bytes from it.
+;; A valid call must match a run on separate buffers; a rejected one must leave the arena alone.
+(def- overlap-case! ((p Api) (op i64) (k i64) (delta i64) (ok bool)) -> i64 (!ffi !dyn)
+  (let* ((size (lambda ((j i64)) -> i64 (op-bytes op j 2 18))) (arena (buf 1536)) (old (buf 1536)) (want (buf (size 0)))
+         (hs (vec (fx+ arena 512) (buf (size 1)) (buf (size 2)) (buf (size 3))))
+         (s0 (at hs k)) (q (fx+ arena (fx+ 512 delta)))
+         (what (cat (api-name p) " " (op-name op) " source " (str k) " at offset " (str delta))))
+    (ffi-memset arena 0 1536)
+    (times (j 3) (fill-operand! op (fx+ j 1) (at hs (fx+ j 1)) (size (fx+ j 1))))
+    (ffi-memcpy q s0 (size k))
+    (ffi-memcpy old arena 1536)
+    (must! (fx= (run! p op 2 18 want (at hs 1) (at hs 2) (at hs 3) 1.0e-5) 0) (cat what ": plain call rejected"))
+    (let* ((g (vec-set hs k q)) (rc (run! p op 2 18 (at g 0) (at g 1) (at g 2) (at g 3) 1.0e-5)))
+      (if ok
+        (must! (and (fx= rc 0) (ffi-memeq arena 512 want 0 (size 0))) (cat what " must be accepted"))
+        (must! (and (fx= rc -1) (ffi-memeq arena 0 old 0 1536)) (cat what " must be rejected without a write")))
+      (free-all! (list arena old want (if (fx= k 1) s0 (at g 1)) (if (fx= k 2) s0 (at g 2))
+                        (if (fx= k 3) s0 (at g 3)))))))
+
+;; Checks every source of every operation against dst: adjacent on both sides, one byte into it on both sides, four
+;; bytes off, and equal.
+(def- overlap-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (times (op 6)
+    (times (j 3)
+      (let* ((k (fx+ j 1)) (sz (op-bytes op k 2 18)) (dz (op-bytes op 0 2 18)))
+        (if (fx= sz 0) 0
+          (progn
+            (overlap-case! p op k dz t)
+            (overlap-case! p op k (fx- 0 sz) t)
+            (overlap-case! p op k (fx- dz 1) nil)
+            (overlap-case! p op k (fx- 1 sz) nil)
+            (overlap-case! p op k 4 nil)
+            (overlap-case! p op k -4 nil)
+            (overlap-case! p op k 0 (alias-ok? op k)))))))
+  0)
+
+;; Checks NULL operands and bad dimensions for full and empty shapes. Nothing may be written.
+(def- arg-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((d (buf 256)) (a (buf 256)) (b (buf 256)) (c (buf 256)) (old (buf 256)) (over 1073741825) (top 1073741824)
+         (nan (f64/ 0.0 0.0)))
+    (times (i 4) (fill! (nth i (list d a b c)) 0 64 i -1.0 1.0))
+    (ffi-memcpy old d 256)
+    (times (op 6)
+      (let* ((two (or (fx= op 0) (fx= op 3)))
+             (dim? (lambda ((rows i64) (n i64)) -> bool (fx= (run! p op rows n d a b c 1.0e-5) -1)))
+             (none? (lambda ((rows i64) (n i64)) -> bool (fx= (run! p op rows n d a b c 1.0e-5) 0)))
+             (bad? (lambda ((rows i64) (n i64)) -> bool
+                     (and (fx= (run! p op rows n 0 a b c 1.0e-5) -1) (fx= (run! p op rows n d 0 b c 1.0e-5) -1)
+                          (or (not (or (fx= op 1) (fx= op 3))) (fx= (run! p op rows n d a 0 c 1.0e-5) -1))
+                          (or (not (fx= op 3)) (fx= (run! p op rows n d a b 0 1.0e-5) -1))))))
+        (must! (and (bad? 1 8) (bad? 1 0) (dim? 1 -2) (dim? 1 over) (dim? 1 (fx* 2 top)) (dim? 1 1152921504606846974)
+                    (none? 1 0))
+               (cat (api-name p) " " (op-name op) " must reject NULL and bad counts, also for empty work"))
+        (must! (or (not two)
+                   (and (bad? 0 8) (bad? 0 0) (dim? -1 8) (dim? -1 0) (dim? 0 -2) (dim? over 0)
+                        (dim? 0 (fx+ over 1)) (dim? over 2)
+                        (none? 0 8) (none? 8 0) (none? top 0) (none? 0 top)))
+               (cat (api-name p) " " (op-name op) " must check rows and columns apart"))))
+    (must! (and (fx= (run! p 3 1 7 d a b c 0.0) -1) (fx= (run! p 3 0 7 d a b c 0.0) -1))
+           "RoPE must reject an odd width")
+    (must! (and (fx= (run! p 0 1 8 d a b c -1.0e-9) -1) (fx= (run! p 0 1 8 d a b c nan) -1)
+                (fx= (run! p 0 1 8 d a b c (inf)) -1)
+                (fx= (run! p 0 0 8 d a b c nan) -1))
+           "LayerNorm must reject a negative, infinite or NaN eps")
+    (must! (ffi-memeq d 0 old 0 256) "rejected and empty calls must not write")
+    (free-all! (list d a b c old))))
+
+;; ---- Benchmark ----
+
+;; Pool kernel: runs rows [lo, hi) of the job at ctx, six words that hold the kernel, its operation number, dst and
+;; the sources a, b and c. Returns 1 on success, as the pool expects.
+(def- job-chunk ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx ctx (fx* i 8)))) (op (w 1))
+         (off (lambda ((k i64)) -> i64 (fx* lo (op-bytes op k 1 4096)))) (b (fx+ (w 4) (if (fx= op 1) (off 2) 0))))
+    (if (fx= (call! (w 0) op (fx- hi lo) 4096 (fx+ (w 2) (off 0)) (fx+ (w 3) (off 1)) b (w 5) 1.0e-5) 0) 1 0)))
+
+;; Runs operation op on rows x 4,096 elements, split by rows over the parked workers of the pool.
+(def- pool-run! ((pool tp/CpuPool) (p Api) (op i64) (rows i64) (d i64) (a i64) (b i64) (c i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (let ((job (buf 48)))
+    (times (i 6) (ffi-write-i64 job (fx* i 8) (at (vec (op-fn p op) op d a b c) i)))
+    (let ((r (tp/cpu-parallel-for-c! pool rows 1 (ffi-callback job-chunk ((lo i64) (hi i64) (ctx c-ptr)) -> i64) job)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) (cat "dispatch failed: " (str r)))
+      (free-all! (list job)))))
+
+;; Best times in nanoseconds of the four arms (library i / 2 on pool i mod 2) over rounds [k, 5). The arm that goes
+;; first changes every round.
+(def- best-times ((ps (vec Api)) (pools (vec tp/CpuPool)) (op i64) (rows i64) (ds (vec i64)) (a i64) (b i64)
+                  (c i64) (k i64)
+                  (best (vec i64))) -> (vec i64) (!io !actors !ffi !try !dyn)
+  (if (fx= k 20) best
+    (let* ((i (fxand (fx+ k (fxshr k 2)) 3)) (t0 (sys-time-ns)))
+      (pool-run! (at pools (fxand i 1)) (at ps (fxshr i 1)) op rows (at ds i) a b c)
+      (let ((ns (fx- (sys-time-ns) t0)))
+        (best-times ps pools op rows ds a b c (fx+ k 1) (if (fx< ns (at best i)) (vec-set best i ns) best))))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Times one operation. Bytes count each element of dst and of the full-size sources once.
+(def- bench-op! ((ps (vec Api)) (pools (vec tp/CpuPool)) (op i64) (rows i64) (ds (vec i64)) (a i64) (b i64) (c i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1000000000000) (ts (best-times ps pools op rows ds a b c 0 (vec huge huge huge huge)))
+         (size (op-bytes op 0 rows 4096))
+         (work (fx+ (fx+ size (op-bytes op 1 rows 4096)) (if (fx= op 1) (op-bytes op 2 rows 4096) 0)))
+         (rate (lambda ((i i64)) -> str (dec2 (f64/ (f64 work) (f64 (at ts i))))))
+         (gain (lambda ((i i64)) -> str (dec2 (f64/ (f64 (at ts (fx+ i 2))) (f64 (at ts i)))))))
+    (must! (and (ffi-memeq (at ds 0) 0 (at ds 1) 0 size) (ffi-memeq (at ds 2) 0 (at ds 3) 0 size))
+           (cat (op-name op) ": 8 threads differ from 1"))
+    (print (cat "[BENCH] " (op-name op) ": 1T " (rate 0) " vs " (rate 2) " GB/s, " (gain 0)
+                "x; 8T " (rate 1) " vs " (rate 3)
+                " GB/s, " (gain 1) "x"))
+    0))
+
+;; Times every operation on 1,024 x 4,096 elements, AVX-512 against the fallback.
+(def- bench! ((wide Api) (narrow Api)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((rows 1024) (n (fx* rows 4096)) (bytes (fx* n 4)) (ds (vec (buf bytes) (buf bytes) (buf bytes) (buf bytes)))
+         (x (buf bytes)) (up (buf bytes)) (h (buf (fx* n 2))) (g (buf 16384)) (c (buf 16384))
+         (pools (vec (tp/cpu-pool-create 1) (tp/cpu-pool-create 8))))
+    (print "AVX-512 vs ALIEN_NO_AVX512=1, 1024 x 4096 elements, best of 5; 1x = the fallback in this .als file")
+    (fill! x 0 n 1 -8.0 8.0)
+    (fill! up 0 n 2 -1.0 1.0)
+    (fill! g 0 4096 3 0.5 0.5)
+    (fill! c 0 4096 4 -1.0 1.0)
+    (times (i 4) (ffi-memset (at ds i) 1 bytes))
+    (run! narrow 5 1 n h x 0 0 0.0)
+    (times (op 6) (bench-op! (vec wide narrow) pools op rows ds (if (fx= op 4) h x) (if (fx= op 1) up g) c))
+    (print "One 1e-15 per 8192 elements, 8 x 8192 elements, 1 thread, time relative to data without it")
+    (bench-sparse! wide narrow 0 8192 '("x" "gamma" "beta"))
+    (bench-sparse! wide narrow 1 65536 '("gate" "up"))
+    (bench-sparse! wide narrow 3 4096 '("x" "cos" "sin"))
+    (tp/cpu-pool-destroy! (at pools 0))
+    (tp/cpu-pool-destroy! (at pools 1))
+    (free-all! (list (at ds 0) (at ds 1) (at ds 2) (at ds 3) x up h g c))))
+
+;; Best times in nanoseconds of five arms over rounds [k, 200): the AVX-512 library on plain data, then with one 1e-15
+;; per 8,192 elements in source a, b or c, and the fallback on plain data. A round makes 16 calls on 8 x 8,192 elements.
+;; All arms use the same buffers, so their layout does not matter. lens holds the lengths of the sources.
+(def- best-arms ((wide Api) (narrow Api) (op i64) (srcs (vec i64)) (lens (vec i64)) (d i64) (k i64) (best (vec i64)))
+    -> (vec i64) (!io !ffi !dyn)
+  (if (fx= k 200) best
+    (let* ((i (fxmod (fx+ k (fx/ k 5)) 5)) (j (if (fx= i 4) 0 i)) (p (at srcs j)) (len (at lens j)) (old (buf 262144)))
+      (ffi-memcpy old p (fx* len 4))
+      (if (fx= j 0) 0 (times (b (sparse-count 8192 len)) (f32! p (sparse-at 8192 b len) 1.0e-15)))
+      (let ((t0 (sys-time-ns)))
+        (times (_r 16) (run! (if (fx= i 4) narrow wide) op 8 8192 d (at srcs 1) (at srcs 2) (at srcs 3) 1.0e-5))
+        (let ((ns (fx- (sys-time-ns) t0)))
+          (ffi-memcpy p old (fx* len 4))
+          (free-all! (list old))
+          (best-arms wide narrow op srcs lens d (fx+ k 1) (if (fx< ns (at best i)) (vec-set best i ns) best)))))))
+
+;; Prints the times of best-arms for operation op relative to plain data. n is the length of the sources b and c.
+(def- bench-sparse! ((wide Api) (narrow Api) (op i64) (n i64) (names (list str))) -> i64 (!io !ffi !dyn)
+  (let ((a (buf 262144)) (b (buf 262144)) (c (buf 262144)) (d (buf 262144)) (huge 1000000000000))
+    (fill! a 0 65536 1 -8.0 8.0)
+    (fill! b 0 n 2 0.5 0.5)
+    (fill! c 0 n 3 0.5 0.5)
+    (let* ((ts (best-arms wide narrow op (vec a a b c) (vec 0 65536 n n) d 0 (vec huge huge huge huge huge)))
+           (ratio (lambda ((i i64)) -> str (cat (dec2 (f64/ (f64 (at ts i)) (f64 (at ts 0)))) "x"))))
+      (print (cat "[BENCH] " (op-name op) ": " (dec2 (f64/ (f64 (at ts 0)) 128000.0))
+                  " us per 8192 elements; with a 1e-15 in " (nth 0 names) " " (ratio 1) ", in " (nth 1 names) " "
+                  (ratio 2) (if (fx= op 1) "" (cat ", in " (nth 2 names) " " (ratio 3))) "; fallback " (ratio 4)))
+      (free-all! (list a b c d)))))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured error, or stops if it is not below 1e-6.
+(def- pass! ((p Api) (label str) (err f64)) -> i64 !io
+  (must! (f64< err 1.0e-6) (cat (api-name p) " " label " error " (str err) " is not below 1e-6"))
+  (print (cat "[PASS] " (api-name p) " " label ": worst error " (str err)))
+  0)
+
+;; Runs every check on one library.
+(def- check-all! ((p Api) (lows (list i64))) -> i64 (!io !ffi !dyn)
+  (times (op 4) (pass! p (op-name op) (sweep p op 1 (list 128 254 256 1022 1024 1026 2050 4098) 0.0)))
+  (pass! p "SiLU over all f32 exponents" (spread-err p 1))
+  (pass! p "GELU over all f32 exponents" (spread-err p 2))
+  (pass! p "SwiGLU special pairs" (specials-err p 1))
+  (pass! p "RoPE special pairs" (specials-err p 3))
+  (range-checks! p)
+  (flag-checks! p)
+  (edge-checks! p)
+  (let ((n (bf16-checks! p lows)))
+    (print (cat "[PASS] " (api-name p) " BF16: 65536 patterns widen and " (str n) " words narrow bit for bit")))
+  (guard-checks! p)
+  (lap-checks! p)
+  (overlap-checks! p)
+  (arg-checks! p)
+  (print (cat "[PASS] " (api-name p) " page edges, overlap and rejected calls"))
+  0)
+
+;; Runs a build step and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Compiles, verifies and links the kernels at one optimization level. Returns the library for AVX-512 and a copy that
+;; has latched ALIEN_NO_AVX512=1; the loader treats the copy as another library, with its own CPU flags.
+(def- build! ((alien str) (cc (list str)) (dir str) (opt str)) -> (pair Api Api) (!io !exec !ffi)
+  (let* ((obj (cat dir "/k" opt ".o")) (so (cat dir "/libk" opt ".so")) (so2 (cat dir "/libk" opt "-off.so")))
+    (step! (cat "compile at " opt)
+           (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_ml_ops.als" "--target" "x86-64-linux" opt
+                 "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (step! "copy" (list "cp" so so2))
+    (print (cat "[PASS] " opt " compiles and alien-ir-verify accepts it"))
+    (let ((on (load-api so (cat opt " AVX-512"))))
+      (c-setenv "ALIEN_NO_AVX512" "1" 1)
+      (let ((off (load-api so2 (cat opt " fallback"))))
+        (must! (fx= (api-active off) 0) "ALIEN_NO_AVX512=1 must select the fallback")
+        (cons on off)))))
+
+;; Builds and checks both optimization levels, then runs the benchmark on -O2.
+(def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !try !dyn)
+  (let* ((forced (equal (sh/getenv "ALIEN_NO_AVX512") "1"))
+         (lows (if (equal (sh/getenv "ALIEN_V512_ML_EXHAUSTIVE") "1") (upto 0 65536 nil)
+                 (list 0 1 16384 32767 32768 32769 49152 65535)))
+         (o1 (build! alien cc dir "-O1"))
+         (_env (if forced 0 (c-unsetenv "ALIEN_NO_AVX512")))
+         (o2 (build! alien cc dir "-O2"))
+         (wide (fx= (api-active (car o2)) 1)))
+    (gap-checks!)
+    (must! (fx= (api-active (car o1)) (api-active (car o2))) "-O1 and -O2 disagree on the CPU")
+    (cond (wide (check-all! (car o1) lows) (check-all! (car o2) lows))
+          (forced (print "AVX-512 path off (ALIEN_NO_AVX512=1)"))
+          (t (print "[SKIP] AVX-512 path: this CPU or OS has no AVX-512")))
+    (check-all! (cdr o1) lows)
+    (check-all! (cdr o2) lows)
+    (cond ((equal (sh/getenv "ALIEN_V512_ML_BENCH") "0") (print "benchmark off (ALIEN_V512_ML_BENCH=0)"))
+          (wide (bench! (car o2) (cdr o2)))
+          (t (print "benchmark off: there is no AVX-512 path to compare")))
+    (times (i 4)
+      (must! (fx= (c-dlclose (api-lib (at (vec (car o1) (cdr o1) (car o2) (cdr o2)) i))) 0) "dlclose failed"))
+    (print "[PASS] simd_v512_ml_ops")
+    0))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !actors !ffi !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (s/starts-with (ch/host-target) "x86-64-linux"))
+       (print "[SKIP-SUITE] simd_v512_ml_ops: x86-64 Linux only")
+       0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v512_ml_ops: " alien " not found")) 0)
+      ((null cc) (print "[SKIP-SUITE] simd_v512_ml_ops: C linker not found") 0)
+      (t (sh/with-temp-dir "v512ml" (lambda ((dir str)) -> i64 (run-suite alien cc dir)))))))
