@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import fs_safe :as fs)
 (import sjson :as j)
+(import crypto :as cr)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
@@ -3074,7 +3075,33 @@
              (t nil))
            (hyg-copy root repo (cdr names) mode)))))
 
-;; Only the listed files and five input trees are needed by the wiring audit. Never reuse a partial seed.
+;; Build matching fixture arms and sh-names stems from the private shard copies.
+(def- hyg-tv-scan ((dir str) (names (list str)) (arms (list str)) (stems (list str))) -> (pair (list str) (list str)) !fs-ro
+  (if (null names) (cons arms stems)
+    (let ((name (car names)))
+      (if (and (s/starts-with name "xa_air_rt_x64_tmpl_") (s/ends-with name ".aln"))
+        (let ((stem (sub name 19 (fx- (len name) 4))))
+          (hyg-tv-scan dir (cdr names)
+            (cons (cat "((equal nm \"" stem "\") \""
+                       (cr/sha256-hex (read-file (sh/path-join dir name))) "\")\n") arms)
+            (cons (cat "\"" stem "\"") stems)))
+        (hyg-tv-scan dir (cdr names) arms stems)))))
+
+;; Seed a matching TV fixture in scratch. This tests wiring faults, not the checkout's review pins.
+(def- hyg-tv-fixture ((repo str)) -> bool !fs
+  (let* ((dir (sh/path-join repo "src/air/rt/x64_tmpl"))
+         (sc (hyg-tv-scan dir (sys-readdir dir) nil nil))
+         (p (sh/path-join repo "tools/tv/tv_elf_obj_arch.aln")))
+    (and (sh/mkdir-p (sh/dirname p))
+         (progn
+           (write-file p (cat "(module tv_elf_obj_arch\n"
+                              "(def- tmpl-shard-sha-pin ((nm str)) -> str (cond\n"
+                              (string-join (car sc) "") "(t \"\")))\n"
+                              "(def verify-x64-tmpl-rt-tail ((r str)) -> any (!fs !try)\n"
+                              "(let* ((sh-names (list " (string-join (cdr sc) " ") "))\n"
+                              "(idx (load-tmpl-shards-loop r sh-names 0 nil nil nil nil))) idx)))\n")) t))))
+
+;; Only the listed files and input trees are needed by the wiring audit. Never reuse a partial seed.
 (def- hyg-seed-tree ((root str) (repo str)) -> bool (!fs !try)
   (let ((files (list "Makefile" "tools/xa_run_tests.aln" "bench/verify/run_verify.aln" "tests/crypto/run_verify_crypto.aln"
                      ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml" ".github/workflows/windows-acr.yml"
@@ -3093,7 +3120,8 @@
                      "tests/os/run_os_unified_extract_test.aln" "tests/surface/run_surface_tests.aln")))
     (and (hyg-safe-p repo) (null (sys-lstat repo)) (hyg-inputs-ok root) (sys-mkdir repo)
          (hyg-copy root repo files 'files)
-         (hyg-copy root repo (list "tests/touch" "tests/ml_mobile" "lib/ml_mobile" "tests/acr" "tests/multicore") 'dirs)
+         (hyg-copy root repo (list "tests/touch" "tests/ml_mobile" "lib/ml_mobile" "tests/acr" "tests/multicore" "src/air/rt/x64_tmpl") 'dirs)
+         (hyg-tv-fixture repo)
          (sh/mkdir-p (sh/path-join repo "tests/compiler")) (sh/mkdir-p (sh/path-join repo "bench/verify/db"))
          (hyg-inputs-ok repo))))
 
@@ -3109,6 +3137,7 @@
                         ((equal name "hyg_paths") (run-hygiene-path-checks repo cmd env-base fail))
                         ((equal name "hyg_acr") (run-hygiene-acr-vec-checks repo cmd env-base fail))
                         ((equal name "hyg_acr_tbl") (run-hygiene-acr-table-checks repo cmd env-base fail))
+                        ((equal name "hyg_tv") (run-hygiene-tv-checks repo cmd env-base fail))
                         (t (error "unknown hygiene probe")))))))
     (if (eq (at r 0) 'ok) (at r 1) (chk nil (cat name ": " (str (at r 1))) fail))))
 
@@ -3119,6 +3148,111 @@
          (_w (hyg-replace path orig edited)) (r (sh/exec-in-dir repo env-base cmd ""))
          (_restore (hyg-replace path edited orig)))
     r))
+
+;; Run cmd with path temporarily chmodded to mode, then restore orig-mode.
+(def- hyg-tv-mode (repo cmd env-base path mode orig-mode) -> (vec any) (!io !fs !exec !try)
+  (let* ((_c (sh/chmod mode path)) (r (sh/exec-in-dir repo env-base cmd "")) (_r (sh/chmod orig-mode path))) r))
+
+;; Run cmd while path is moved aside to path.bak and replaced by script "$1"=path "$2"=bak, then restored.
+(def- hyg-tv-swap (repo cmd env-base path script) -> (vec any) (!io !fs !exec !try)
+  (let* ((bak (cat path ".bak")) (_m (sys-rename path bak))
+         (_s (sh/exec-cmd (list "/bin/sh" "-c" script "sh" path bak) ""))
+         (r (sh/exec-in-dir repo env-base cmd ""))
+         (_c (sh/exec-cmd (list "/bin/sh" "-c" "rm -rf -- \"$1\"" "sh" path) ""))
+         (_b (sys-rename bak path)))
+    r))
+
+;; Run a scratch copy of check-test-hygiene.aln with tv-self-check forced false, proving check-all calls it.
+(def- hyg-tv-sc-call (repo cmd env-base) -> (vec any) (!io !fs !exec !try)
+  (let* ((src (nth 5 cmd)) (orig (read-file src))
+         (needle "(null (tv-drift good files))")
+         (_ok (if (s/contains orig needle) t (error "missing tv-self-check mutation anchor")))
+         (tmp (sh/path-join repo "tmp_hyg_sc.aln"))
+         (_w (write-file tmp (s/replace-all orig needle "nil")))
+         (r (sh/exec-in-dir repo env-base
+              (list (nth 0 cmd) (nth 1 cmd) (nth 2 cmd) (nth 3 cmd) (nth 4 cmd)
+                    "--lib-dir" (sh/dirname src) tmp) ""))
+         (_d (sys-unlink tmp)))
+    r))
+
+;; The real hygiene runner must catch each pin, module, three-way, kind and wiring fault; matching tree passes.
+(def- run-hygiene-tv-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((rel "tools/tv/tv_elf_obj_arch.aln")
+         (dir-rel "src/air/rt/x64_tmpl")
+         (core (cat dir-rel "/xa_air_rt_x64_tmpl_core.aln"))
+         (core2 (cat dir-rel "/xa_air_rt_x64_tmpl_core2.aln"))
+         (p (sh/path-join repo core)) (p2 (sh/path-join repo core2))
+         (pd (sh/path-join repo dir-rel)) (pr (sh/path-join repo rel))
+         (raw (read-file p)) (hash (cr/sha256-hex raw))
+         (arm (cat "((equal nm \"core\") \"" hash "\")"))
+         (vtail "(def verify-x64-tmpl-rt-tail ((r str)) -> any (!fs !try)\n(let* ((sh-names (list \"core\")) (idx (load-tmpl-shards-loop r sh-names 0 nil nil nil nil))) idx))")
+         (dup-pin (cat "(def- tmpl-shard-sha-pin ((nm str)) -> str (cond " arm " (t \"\")))"))
+         (orig (read-file pr))
+         (r-bad (hyg-acr-edit repo cmd env-base rel hash (cr/sha256-hex "changed")))
+         (r-unpin (hyg-acr-edit repo cmd env-base rel arm ""))
+         (r-gone (hyg-acr-edit repo cmd env-base rel "\"core\") \"" "\"gone\") \""))
+         (r-empty (hyg-acr-edit repo cmd env-base rel orig
+                    (cat "(module tv_elf_obj_arch (def- tmpl-shard-sha-pin ((nm str)) -> str (cond (t \"\"))) " vtail ")")))
+         (r-none (hyg-acr-edit repo cmd env-base rel orig (cat "(module tv_elf_obj_arch " vtail ")")))
+         (r-dup (hyg-acr-edit repo cmd env-base rel arm (cat arm " " arm)))
+         (r-quoted (hyg-acr-edit repo cmd env-base rel orig (cat "'" orig)))
+         (r-def2 (hyg-acr-edit repo cmd env-base rel "(t \"\")))"
+                   (cat "(t \"\")))\n(def tmpl-shard-sha-pin ((nm str)) -> str (cond " arm " (t \"\")))")))
+         (r-defun2 (hyg-acr-edit repo cmd env-base rel "(t \"\")))"
+                     (cat "(t \"\")))\n(defun tmpl-shard-sha-pin ((nm str)) -> str (cond " arm " (t \"\")))")))
+         (r-mod2 (hyg-acr-edit repo cmd env-base rel orig (cat orig "\n(module other " dup-pin ")\n")))
+         (r-pair-rm (progn (sys-unlink p)
+                           (let* ((r (hyg-acr-edit repo cmd env-base rel arm "")) (_b (write-file p raw))) r)))
+         (r-pair-rn (progn (sys-rename p p2)
+                           (let* ((r (hyg-acr-edit repo cmd env-base rel "\"core\") \"" "\"core2\") \""))
+                                  (_b (sys-rename p2 p))) r)))
+         (_w (write-file p (cat raw ";; planted template change\n")))
+         (r-source (sh/exec-in-dir repo env-base cmd "")) (_restore (write-file p raw))
+         (extra (sh/path-join repo (cat dir-rel "/xa_air_rt_x64_tmpl_extra.aln")))
+         (_extra (write-file extra "new shard"))
+         (r-extra (sh/exec-in-dir repo env-base cmd "")) (_drop (sys-unlink extra))
+         (_remove (sys-unlink p))
+         (r-missing (sh/exec-in-dir repo env-base cmd "")) (_back (write-file p raw))
+         (r-sym-shard (hyg-tv-swap repo cmd env-base p "ln -s \"$2\" \"$1\""))
+         (r-fifo-shard (hyg-tv-swap repo cmd env-base p "mkfifo \"$1\""))
+         (r-sym-pin (hyg-tv-swap repo cmd env-base pr "ln -s \"$2\" \"$1\""))
+         (r-sym-dir (hyg-tv-swap repo cmd env-base pd "ln -s \"$2\" \"$1\""))
+         (r-unr-pin (hyg-tv-mode repo cmd env-base pr "000" "644"))
+         (r-unr-shard (hyg-tv-mode repo cmd env-base p "000" "644"))
+         (r-unr-dir (hyg-tv-mode repo cmd env-base pd "000" "755"))
+         (r-sc (hyg-tv-sc-call repo cmd env-base))
+         (r-clean (sh/exec-in-dir repo env-base cmd ""))
+         (bad-err (at r-bad 2))
+         (fault-pos (string-find bad-err (cat "got=" hash) 0))
+         (note-pos (string-find bad-err "needs the review that the TV pins stand for, not only a new hash" 0)))
+    (chk (and (fx= (at r-clean 0) 0)
+              (fx= (at r-extra 0) 1) (s/contains (at r-extra 2) "tmpl_extra.aln: shard has no pin")
+              (fx= (at r-missing 0) 1) (s/contains (at r-missing 2) "tmpl_core.aln: pin names no file")
+              (fx= (at r-bad 0) 1) (s/contains bad-err core) (s/contains bad-err "1 violation(s)")
+              (fx>= fault-pos 0) (fx> note-pos fault-pos)
+              (fx= (at r-unpin 0) 1) (s/contains (at r-unpin 2) "shard has no pin")
+              (fx= (at r-gone 0) 1) (s/contains (at r-gone 2) "pin names no file")
+              (fx= (at r-empty 0) 1) (s/contains (at r-empty 2) "no TV template pins found")
+              (fx= (at r-none 0) 1) (s/contains (at r-none 2) "expected one tmpl-shard-sha-pin")
+              (fx= (at r-dup 0) 1) (s/contains (at r-dup 2) "duplicate TV pin")
+              (fx= (at r-quoted 0) 1) (s/contains (at r-quoted 2) "expected one tmpl-shard-sha-pin")
+              (fx= (at r-def2 0) 1) (s/contains (at r-def2 2) "expected one tmpl-shard-sha-pin")
+              (fx= (at r-defun2 0) 1) (s/contains (at r-defun2 2) "expected one tmpl-shard-sha-pin")
+              (fx= (at r-mod2 0) 1) (s/contains (at r-mod2 2) "expected one tmpl-shard-sha-pin")
+              (fx= (at r-pair-rm 0) 1) (s/contains (at r-pair-rm 2) "verifier shard list entry has no pin")
+              (s/contains (at r-pair-rm 2) "verifier shard list entry names no file")
+              (fx= (at r-pair-rn 0) 1) (s/contains (at r-pair-rn 2) "pin is not in verifier shard list")
+              (s/contains (at r-pair-rn 2) "verifier shard list entry has no pin")
+              (fx= (at r-source 0) 1) (s/contains (at r-source 2) core)
+              (fx= (at r-sym-shard 0) 1) (s/contains (at r-sym-shard 2) "symlink") (s/contains (at r-sym-shard 2) core)
+              (fx= (at r-fifo-shard 0) 1) (s/contains (at r-fifo-shard 2) "FIFO") (s/contains (at r-fifo-shard 2) core)
+              (fx= (at r-sym-pin 0) 1) (s/contains (at r-sym-pin 2) "symlink") (s/contains (at r-sym-pin 2) rel)
+              (fx= (at r-sym-dir 0) 1) (s/contains (at r-sym-dir 2) "symlink") (s/contains (at r-sym-dir 2) dir-rel)
+              (fx= (at r-unr-pin 0) 1) (s/contains (at r-unr-pin 2) rel)
+              (fx= (at r-unr-shard 0) 1) (s/contains (at r-unr-shard 2) core)
+              (fx= (at r-unr-dir 0) 1) (s/contains (at r-unr-dir 2) dir-rel)
+              (fx= (at r-sc 0) 1) (s/contains (at r-sc 2) "internal fault controls failed"))
+         "TV hygiene catches pin, def, module, three-way, kind, unreadable and self-check faults; matching tree passes" fail)))
 
 ;; Bind a template in the AArch64 runner's make-ctx let*, where idx is in scope.
 (def- hyg-acr-probe (repo cmd env-base tmpl) -> (vec any) (!io !fs !exec !try)
@@ -4708,7 +4842,8 @@
              (f50p (hyg-group alien-run tdir "hyg_paths" env-base f50a))
              (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50p))
              (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
-             (f50c (run-a64-pool-group alien alien-run tdir env-base f50))
+             (f50tv (hyg-group alien-run tdir "hyg_tv" env-base f50))
+             (f50c (run-a64-pool-group alien alien-run tdir env-base f50tv))
              (f50m (run-mt-ci-selection-checks alien-run tdir env-base f50c))
              (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50m))
              (f51w (run-win64-compare-checks alien-run tdir env-base f51))

@@ -11,6 +11,7 @@
 ;;; tests/acr/acr_fixture_registry.aln.
 
 (import acr_fixture_registry :only (layout-problems any-aln-p entry-why parent-dir))
+(import crypto :as cr)
 (import sh :as sh)
 (import str :as s)
 (import test_tree :as tt)
@@ -2692,6 +2693,235 @@
                                                   "bench/win64/caps_win_acr/bench_caps.aln")
                                             nil))))))))))
 
+;; Name of a live definition form (def/def-/defun/defun-local/defvar/defmacro, case-insensitive), or nil.
+(def- tv-def-name ((f any)) -> (? str)
+  (let ((nm (def-form-name f)))
+    (cond
+      ((not (null nm)) nm)
+      ((and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f))
+            (equal-any-str (acr-sym (car f)) (list "defvar" "defmacro")))
+       (str (nth 1 f)))
+      (t nil))))
+
+;; Collect (module-path . form) for every live definition matching target (bare or qualified) across all scopes.
+(def- tv-collect-defs ((xs any) (target str) (mod-nm str) (acc (list any))) -> (list any)
+  (if (not (pairp xs)) acc
+    (let* ((f (car xs)) (hd (if (pairp f) (acr-sym (car f)) "")))
+      (tv-collect-defs (cdr xs) target mod-nm
+        (cond
+          ((equal hd "module")
+           (if (and (pairp (cdr f)) (symbolp (nth 1 f)))
+             (tv-collect-defs (cdr (cdr f)) target
+               (if (equal mod-nm "") (str (nth 1 f)) (cat mod-nm "." (str (nth 1 f)))) acc)
+             (tv-collect-defs (cdr f) target "<invalid>" acc)))
+          ((equal-any-str hd (list "progn" "begin")) (tv-collect-defs (cdr f) target mod-nm acc))
+          (t (let ((nm (tv-def-name f)))
+               (if (and (not (null nm))
+                        (let ((lo (string-downcase nm)))
+                          (or (equal lo target) (s/ends-with lo (cat "/" target)))))
+                 (cons (cons mod-nm f) acc) acc))))))))
+
+;; Return the single live definition of target in module tv_elf_obj_arch; fail on 0, >1, or any other scope.
+(def- tv-one-owner-def ((forms any) (target str)) -> any
+  (let ((defs (tv-collect-defs forms target "" nil)))
+    (cond
+      ((not (fx= (length defs) 1)) (error (cat "expected one " target " definition in module tv_elf_obj_arch")))
+      ((not (equal (car (car defs)) "tv_elf_obj_arch"))
+       (error (cat "expected " target " in module tv_elf_obj_arch, got "
+                   (if (equal (car (car defs)) "") "top level" (car (car defs))))))
+      (t (cdr (car defs))))))
+
+;; Decode every cond arm of tmpl-shard-sha-pin, rejecting duplicates and malformed names/hashes/arms.
+(def- tv-pin-rows ((xs any) (pins (map str str))) -> (map str str)
+  (if (not (pairp xs)) (error "missing TV pin fallback")
+    (let ((row (car xs)))
+      (cond
+        ((equal xs '((t ""))) pins)
+        ((and (pairp row) (fx= (length row) 2) (pairp (car row)) (fx= (length (car row)) 3)
+              (eq (nth 0 (car row)) 'equal) (eq (nth 1 (car row)) 'nm)
+              (stringp (nth 2 (car row))) (stringp (nth 1 row)))
+         (let ((name (nth 2 (car row))) (hash (nth 1 row)))
+           (cond
+             ((not (mc-name-p name 0)) (error (cat "unsafe TV pin name: " name)))
+             ((or (not (fx= (len hash) 64)) (not (yml-hex-p hash 0))) (error (cat "malformed TV pin: " name)))
+             ((has pins name) (error (cat "duplicate TV pin: " name)))
+             (t (tv-pin-rows (cdr xs) (put pins name hash))))))
+        (t (error "malformed TV pin arm"))))))
+
+;; Read the single authoritative tmpl-shard-sha-pin definition as syntax.
+(def- tv-parse-pins ((forms any)) -> (map str str)
+  (let ((f (tv-one-owner-def forms "tmpl-shard-sha-pin")))
+    (if (not (and (fx= (length f) 6) (symbolp (car f)) (def-keyword-p (str (car f)))
+                  (equal (str (nth 1 f)) "tmpl-shard-sha-pin") (equal (nth 2 f) '((nm str)))
+                  (eq (nth 3 f) '->) (eq (nth 4 f) 'str) (pairp (nth 5 f)) (eq (car (nth 5 f)) 'cond)))
+      (error "malformed tmpl-shard-sha-pin definition")
+      (tv-pin-rows (cdr (nth 5 f)) (map)))))
+
+;; True when x is a capability symbol like !fs or a non-empty list of them.
+(def- tv-cap-spec-p ((x any)) -> bool
+  (if (symbolp x) (s/starts-with (str x) "!")
+    (and (pairp x) (symbolp (car x)) (s/starts-with (str (car x)) "!") (or (null (cdr x)) (tv-cap-spec-p (cdr x))))))
+
+;; Decode a (list "a" "b" ...) literal into a set of safe shard stems, rejecting duplicates and non-strings.
+(def- tv-name-set ((xs any) (seen (map str bool))) -> (map str bool)
+  (if (not (pairp xs))
+    (if (fx= (map-len seen) 0) (error "no TV verifier shard names found") seen)
+    (let ((nm (car xs)))
+      (cond ((not (stringp nm)) (error "malformed TV verifier shard list"))
+            ((not (mc-name-p nm 0)) (error (cat "unsafe TV verifier shard name: " nm)))
+            ((has seen nm) (error (cat "duplicate TV verifier shard name: " nm)))
+            (t (tv-name-set (cdr xs) (put seen nm t)))))))
+
+;; Return the single body form after an optional -> ret and capability annotation.
+(def- tv-def-body ((xs any)) -> any
+  (let* ((r (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cdr (cdr xs)) xs))
+         (r2 (if (and (pairp r) (tv-cap-spec-p (car r))) (cdr r) r)))
+    (if (and (pairp r2) (null (cdr r2))) (car r2) nil)))
+
+;; Require one sh-names binding before load-tmpl-shards-loop receives sh-names.
+(def- tv-check-loaded-binds ((bs any) (names (? (map str bool))) (called bool)) -> (map str bool)
+  (if (not (pairp bs))
+    (cond
+      ((null names) (error "missing sh-names in verify-x64-tmpl-rt-tail"))
+      ((not called) (error "verify-x64-tmpl-rt-tail does not pass sh-names to load-tmpl-shards-loop"))
+      (t names))
+    (let ((b (car bs)))
+      (cond
+        ((and (pairp b) (fx= (length b) 2) (eq (car b) 'sh-names))
+         (if (not (null names)) (error "duplicate sh-names in verify-x64-tmpl-rt-tail")
+           (let ((expr (nth 1 b)))
+             (if (and (pairp expr) (eq (car expr) 'list))
+               (tv-check-loaded-binds (cdr bs) (tv-name-set (cdr expr) (map)) called)
+               (error "malformed sh-names in verify-x64-tmpl-rt-tail")))))
+        ((and (pairp b) (fx= (length b) 2) (pairp (nth 1 b)) (eq (car (nth 1 b)) 'load-tmpl-shards-loop))
+         (let ((call (nth 1 b)))
+           (if (and (not (null names)) (fx>= (length call) 3) (eq (nth 2 call) 'sh-names) (not called))
+             (tv-check-loaded-binds (cdr bs) names t)
+             (error "malformed load-tmpl-shards-loop call in verify-x64-tmpl-rt-tail"))))
+        (t (tv-check-loaded-binds (cdr bs) names called))))))
+
+;; Read the sh-names list passed to load-tmpl-shards-loop inside verify-x64-tmpl-rt-tail.
+(def- tv-parse-loaded ((forms any)) -> (map str bool)
+  (let* ((f (tv-one-owner-def forms "verify-x64-tmpl-rt-tail"))
+         (body (if (and (pairp f) (fx>= (length f) 4) (symbolp (car f)) (def-keyword-p (str (car f))))
+                 (tv-def-body (cdr (cdr (cdr f)))) nil)))
+    (if (not (and (pairp body) (eq (car body) 'let*) (pairp (cdr body)) (pairp (nth 1 body))))
+      (error "malformed verify-x64-tmpl-rt-tail shard list")
+      (tv-check-loaded-binds (nth 1 body) nil nil))))
+
+;; Diagnostic file path for a short template shard stem.
+(def- tv-shard-path ((name str)) -> str (cat "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_" name ".aln"))
+
+;; Insert every key of ks into seen to form a deduplicated set.
+(def- tv-union-map ((ks (list str)) (seen (map str bool))) -> (map str bool)
+  (if (null ks) seen (tv-union-map (cdr ks) (put seen (car ks) t))))
+
+;; Compare the three sets: pins, shard files on disk, and verifier sh-names.
+(def- tv-compare-all ((names (list str)) (pins (map str str)) (files (map str str))
+                      (loaded (map str bool)) (errs (list str))) -> (list str)
+  (if (null names) errs
+    (let* ((nm (car names)) (p (tv-shard-path nm))
+           (hp (has pins nm)) (hf (has files nm)) (hl (has loaded nm))
+           (e1 (cond
+                 ((and hp (not hf)) (cons (cat p ": pin names no file; pinned=" (get pins nm) " got=<missing>") errs))
+                 ((and hf (not hp)) (cons (cat p ": shard has no pin; pinned=<missing> got=" (get files nm)) errs))
+                 ((and hp hf (not (equal (get pins nm) (get files nm))))
+                  (cons (cat p ": SHA-256 mismatch; pinned=" (get pins nm) " got=" (get files nm)) errs))
+                 (t errs)))
+           (e2 (if (and hp (not hl)) (cons (cat p ": pin is not in verifier shard list") e1) e1))
+           (e3 (if (and hf (not hl)) (cons (cat p ": shard is not in verifier shard list") e2) e2))
+           (e4 (if (and hl (not hp)) (cons (cat p ": verifier shard list entry has no pin") e3) e3))
+           (e5 (if (and hl (not hf)) (cons (cat p ": verifier shard list entry names no file") e4) e4)))
+      (tv-compare-all (cdr names) pins files loaded e5))))
+
+;; Pure three-way comparison used by the live repo check and tv-self-check.
+(def- tv-drift ((text str) (files (map str str))) -> (list str) !try
+  (let ((r (xa-try (lambda ()
+                     (let ((pr (try-parse-lisp (mlm-strip-shebang text))))
+                       (if (not (eq (at pr 0) 'ok)) (error (cat "parse error: " (str (at pr 1))))
+                         (let* ((forms (at pr 1)) (pins (tv-parse-pins forms)) (loaded (tv-parse-loaded forms)))
+                           (if (fx= (map-len pins) 0) (error "no TV template pins found")
+                             (tv-compare-all (map-keys (tv-union-map (map-keys loaded)
+                                                         (tv-union-map (map-keys files) (tv-union-map (map-keys pins) (map)))))
+                                             pins files loaded nil)))))))))
+    (if (eq (at r 0) 'ok) (at r 1) (list (str (at r 1))))))
+
+;; Verify p is a regular file (no-follow lstat) and read it, always naming p on failure.
+(def- tv-read-regular ((p str) (label str)) -> str (!fs-ro !try)
+  (let ((k (entry-kind p)))
+    (if (not (equal k "file")) (error (cat "not a real regular file (" k "): " p))
+      (let ((rr (try-read p))) (if (car rr) (cdr rr) (error (cat "unreadable " label " " p ": " (cdr rr))))))))
+
+;; Hash every shard file in dir, rejecting symlinks, special files and unreadable shards with their exact path.
+(def- tv-read-shards ((dir str) (names (list str)) (files (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null names) files
+    (let ((name (car names)))
+      (tv-read-shards dir (cdr names)
+        (if (and (s/starts-with name "xa_air_rt_x64_tmpl_") (s/ends-with name ".aln"))
+          (put files (sub name 19 (fx- (len name) 4)) (cr/sha256-hex (tv-read-regular (sh/path-join dir name) "TV template shard")))
+          files)))))
+
+;; Check the live tree and return only fault diagnostics (never the review reminder).
+(def- tv-check-pins ((root str)) -> (list str) (!fs-ro !try)
+  (let* ((pin-path (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))
+         (dir (sh/path-join root "src/air/rt/x64_tmpl"))
+         (r (xa-try (lambda ()
+                      (let* ((text (tv-read-regular pin-path "TV pin file")) (dk (entry-kind dir))
+                             (_d (if (equal dk "dir") t (error (cat "not a real directory (" dk "): " dir))))
+                             (ls (sys-readdir-result dir))
+                             (_l (if (or (null ls) (pairp ls)) t
+                                   (error (cat "unreadable TV template directory " dir " (errno " (str ls) ")"))))
+                             (errs (tv-drift text (tv-read-shards dir ls (map)))))
+                        (if (and (pairp errs) (s/starts-with (car errs) "parse error: "))
+                          (list (cat pin-path ": " (car errs))) errs))))))
+    (if (eq (at r 0) 'ok) (at r 1) (list (str (at r 1))))))
+
+;; True when tv-drift rejects (tx, files); keeps tv-self-check free of !dyn closures.
+(def- tv-bad-p ((tx str) (files (map str str))) -> bool !try
+  (not (null (tv-drift tx files))))
+
+;; Pure in-memory fault controls covering parser, module scoping, signature, hash, name and three-way checks.
+(def- tv-self-check () -> bool !try
+  (let* ((h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (hu "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+         (files (put (map) "core" h))
+         (phead "(module tv_elf_obj_arch (def- tmpl-shard-sha-pin ((nm str)) -> str (cond ")
+         (arm (cat "((equal nm \"core\") \"" h "\") "))
+         (ptail "(t \"\"))) ")
+         (vtail "(def verify-x64-tmpl-rt-tail ((r str)) -> any (!fs !try) (let* ((sh-names (list \"core\")) (idx (load-tmpl-shards-loop r sh-names 0 nil nil nil nil))) idx)))")
+         (good (cat phead arm ptail vtail))
+         (dup-pin (cat "(def- tmpl-shard-sha-pin ((nm str)) -> str (cond " arm "(t \"\")))")))
+    (and (null (tv-drift good files)) (null (tv-drift (cat ";; ignored\n" (s/replace-all good " " "\n")) files))
+         (tv-bad-p good (put files "core" (cr/sha256-hex "changed"))) (tv-bad-p good (put files "extra" h)) (tv-bad-p good (map))
+         (tv-bad-p (cat phead ptail vtail) files) (tv-bad-p "" files) (tv-bad-p (cat "'" good) files)
+         (tv-bad-p (cat phead arm arm ptail vtail) files) (tv-bad-p (cat phead arm ptail ")") files)
+         (tv-bad-p (cat phead arm ptail "(def tmpl-shard-sha-pin ((nm str)) -> str \"\") " vtail) files)
+         (tv-bad-p (cat phead arm ptail "(defun tmpl-shard-sha-pin ((nm str)) -> str \"\") " vtail) files)
+         (tv-bad-p (cat phead arm ptail "(def- tmpl-shard-sha-pin ((nm str)) -> str \"\") " vtail) files)
+         (tv-bad-p (cat phead arm ptail "(defun-local tmpl-shard-sha-pin ((nm str)) -> str \"\") " vtail) files)
+         (tv-bad-p (cat phead arm ptail "(defvar tmpl-shard-sha-pin \"\") " vtail) files)
+         (tv-bad-p (cat phead arm ptail "(defmacro tmpl-shard-sha-pin (x) x) " vtail) files)
+         (tv-bad-p (cat good " (module other " dup-pin ")") files)
+         (tv-bad-p (s/replace-all good "(module tv_elf_obj_arch " "(module other ") files)
+         (tv-bad-p (cat dup-pin " (module tv_elf_obj_arch " vtail) files) (tv-bad-p (cat "(module outer " good ")") files)
+         (tv-bad-p (cat phead ptail vtail) (map))
+         (tv-bad-p (s/replace-all good "\"core\") \"" "\"core2\") \"") (put (map) "core2" h))
+         (tv-bad-p (s/replace-all good "(list \"core\")" "(list \"extra\")") files)
+         (tv-bad-p (s/replace-all good "(list \"core\")" "(list \"core\" \"extra\")") files)
+         (tv-bad-p (s/replace-all good "(list \"core\")" "(list \"core\" \"core\")") files)
+         (tv-bad-p (s/replace-all good "r sh-names" "r nil") files)
+         (tv-bad-p (cat phead arm ptail "(def verify-x64-tmpl-rt-tail ((r str)) r) " vtail) files)
+         (tv-bad-p (s/replace-all good "(cond " "(progn ") files)
+         (tv-bad-p (s/replace-all good "\"core\"" "\"../core\"") files)
+         (tv-bad-p (s/replace-all good "\"core\"" "\"Core\"") files)
+         (tv-bad-p (s/replace-all good h "bad") files) (tv-bad-p (s/replace-all good h hu) files)
+         (tv-bad-p (s/replace-all good h (sub h 0 63)) files)
+         (tv-bad-p (s/replace-all good h (cat "g" (sub h 1 64))) files)
+         (tv-bad-p (s/replace-all good "((nm str))" "((x str))") files)
+         (tv-bad-p (s/replace-all good "-> str" "-> i64") files)
+         (tv-bad-p (s/replace-all good "(t \"\")" "(t \"x\")") files)
+         (tv-bad-p (s/replace-all good "(def- tmpl-shard-sha-pin" "(def- tv_elf_obj_arch/tmpl-shard-sha-pin") files))))
+
 ;; Run all v2 test & formal-verification hygiene gates (or, with --only-ml-mobile, just the ml_mobile manifest
 ;; audit) and exit 0 iff zero violations, failing closed with exit 2 on unknown arguments.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
@@ -2726,7 +2956,13 @@
              (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/toolchain/compiler_concat_test.aln"))
                         (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/apple/phase2b_apple_test.aln"))
                              (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
-             (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
+             (ftv-n (report-diags "TV template pins" (tv-check-pins root)))
+             (_ftv-note (if (fx> ftv-n 0)
+                          (print-err (cat "[NOTE] TV template pins: A template change needs the review "
+                                          "that the TV pins stand for, not only a new hash."))
+                          nil))
+             (ftv (fx+ ftv-n (if (tv-self-check) 0 (report-diags "TV template pins" (list "internal fault controls failed")))))
+             (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" ftv)))
              (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
              (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
@@ -2750,7 +2986,7 @@
         (if (fx= f9 0)
           (progn
             (print (cat "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, "
-                        "complete verify: prerequisites, multi-target CI copies identical, Windows benchmark wired"))
+                        "complete verify: prerequisites, multi-target CI copies identical, Windows benchmark wired, TV template pins match"))
             0)
           (progn
             (print-err (cat "[FAIL] check-test-hygiene: " (str f9) " violation(s)"))
