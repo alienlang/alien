@@ -1595,7 +1595,16 @@
       "tests/media/png_rows_mods/support_png.aln"
       "tests/media/tile_suite/budget_mods/scan_ctx.aln"
       "tests/media/tile_suite/budget_mods/step_clamp.aln"
-      "tests/media/tile_suite/budget_mods/step_huff.aln"))
+      "tests/media/tile_suite/budget_mods/step_huff.aln"
+      "tests/media/r5_simd/primitives_mods/idct_cases.aln"
+      "tests/media/r5_simd/primitives_mods/idct_reference.aln"
+      "tests/media/tile_suite/hardening_mods/region_decode_cases.aln"
+      "tests/media/tile_suite/hardening_mods/region_decode_fixtures.aln"
+      "tests/media/w5_camera/cases_a_mods/frame_limits.aln"
+      "tests/media/w5_camera/cases_a_mods/frame_premul.aln"
+      "tests/media/w5_camera/cases_a_mods/frame_strip.aln"
+      "tests/media/webp_anim_enc_mods/boundaries_hardening.aln"
+      "tests/media/webp_anim_enc_mods/boundaries_refusals.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

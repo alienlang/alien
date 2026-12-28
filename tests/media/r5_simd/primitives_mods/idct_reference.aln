@@ -1,0 +1,84 @@
+;;; tests/media/r5_simd/primitives_mods/idct_reference.aln -- Scalar Loeffler two-pass JPEG inverse transform reference and block comparator.
+(module r5_simd.primitives_mods.idct_reference
+  (export chk-idct-block)
+  (import r5_simd.common :only (i32->str chk clamp255))
+  (import r5_simd.primitives_mods.vp8l_reference :only (pack-argb))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. i32-vec-jpeg-idct8x8 tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fill st[16..79] with 64 coefficients from a generator function.
+  (def- fill-idct-st ((st !i64-vec) (i i64) (f (fn (i64) i64))) -> !i64-vec
+    (if (fx>= i 64) st (fill-idct-st (i64-vec-set st (fx+ 16 i) (funcall f i)) (fx+ i 1) f)))
+
+  ;; Independent pure-Alien IJG Loeffler Pass 1 (cols 0..7) from st[16..79] -> st[80..143].
+  (def- ref-idct-p1 ((st !i64-vec) (c i64)) -> !i64-vec
+    (if (fx>= c 8) st
+      (let* ((sc (fx+ 16 c)) (wb (fx+ 80 c))
+             (d0 (i64-vec-ref st sc)) (d1 (i64-vec-ref st (fx+ sc 8)))
+             (d2 (i64-vec-ref st (fx+ sc 16))) (d3 (i64-vec-ref st (fx+ sc 24)))
+             (d4 (i64-vec-ref st (fx+ sc 32))) (d5 (i64-vec-ref st (fx+ sc 40)))
+             (d6 (i64-vec-ref st (fx+ sc 48))) (d7 (i64-vec-ref st (fx+ sc 56)))
+             (z1 (fx* (fx+ d2 d6) 4433))
+             (tmp2 (fx+ z1 (fx* d6 -15137))) (tmp3 (fx+ z1 (fx* d2 6270)))
+             (tmp0 (fxshl (fx+ d0 d4) 13)) (tmp1 (fxshl (fx- d0 d4) 13))
+             (t10 (fx+ tmp0 tmp3)) (t13 (fx- tmp0 tmp3))
+             (t11 (fx+ tmp1 tmp2)) (t12 (fx- tmp1 tmp2))
+             (oz1 (fx+ d7 d1)) (oz2 (fx+ d5 d3)) (oz3 (fx+ d7 d3)) (oz4 (fx+ d5 d1))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             (s0 (fx+ (fx* d7 2446) (fx+ mz1 mz3))) (s1 (fx+ (fx* d5 16819) (fx+ mz2 mz4)))
+             (s2 (fx+ (fx* d3 25172) (fx+ mz2 mz3))) (s3 (fx+ (fx* d1 12299) (fx+ mz1 mz4)))
+             ((w1 !i64-vec) (i64-vec-set st wb (fxshr (fx+ (fx+ t10 s3) 1024) 11)))
+             ((w2 !i64-vec) (i64-vec-set w1 (fx+ wb 8) (fxshr (fx+ (fx+ t11 s2) 1024) 11)))
+             ((w3 !i64-vec) (i64-vec-set w2 (fx+ wb 16) (fxshr (fx+ (fx+ t12 s1) 1024) 11)))
+             ((w4 !i64-vec) (i64-vec-set w3 (fx+ wb 24) (fxshr (fx+ (fx+ t13 s0) 1024) 11)))
+             ((w5 !i64-vec) (i64-vec-set w4 (fx+ wb 32) (fxshr (fx+ (fx- t13 s0) 1024) 11)))
+             ((w6 !i64-vec) (i64-vec-set w5 (fx+ wb 40) (fxshr (fx+ (fx- t12 s1) 1024) 11)))
+             ((w7 !i64-vec) (i64-vec-set w6 (fx+ wb 48) (fxshr (fx+ (fx- t11 s2) 1024) 11))))
+        (ref-idct-p1 (i64-vec-set w7 (fx+ wb 56) (fxshr (fx+ (fx- t10 s3) 1024) 11)) (fx+ c 1)))))
+
+  ;; Independent pure-Alien IJG Loeffler Pass 2 (rows 0..7) from st[80..143] -> packed i32-vec dst.
+  (def- ref-idct-p2 ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64) (r i64)) -> !i32-vec
+    (if (fx>= r 8) dst
+      (let* ((rb (fx+ 80 (fxshl r 3)))
+             (w0 (i64-vec-ref st rb)) (w1 (i64-vec-ref st (fx+ rb 1)))
+             (w2 (i64-vec-ref st (fx+ rb 2))) (w3 (i64-vec-ref st (fx+ rb 3)))
+             (w4 (i64-vec-ref st (fx+ rb 4))) (w5 (i64-vec-ref st (fx+ rb 5)))
+             (w6 (i64-vec-ref st (fx+ rb 6))) (w7 (i64-vec-ref st (fx+ rb 7)))
+             (z1 (fx* (fx+ w2 w6) 4433))
+             (tmp2 (fx+ z1 (fx* w6 -15137))) (tmp3 (fx+ z1 (fx* w2 6270)))
+             (tmp0 (fxshl (fx+ w0 w4) 13)) (tmp1 (fxshl (fx- w0 w4) 13))
+             (t10 (fx+ tmp0 tmp3)) (t13 (fx- tmp0 tmp3))
+             (t11 (fx+ tmp1 tmp2)) (t12 (fx- tmp1 tmp2))
+             (oz1 (fx+ w7 w1)) (oz2 (fx+ w5 w3)) (oz3 (fx+ w7 w3)) (oz4 (fx+ w5 w1))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             (s0 (fx+ (fx* w7 2446) (fx+ mz1 mz3))) (s1 (fx+ (fx* w5 16819) (fx+ mz2 mz4)))
+             (s2 (fx+ (fx* w3 25172) (fx+ mz2 mz3))) (s3 (fx+ (fx* w1 12299) (fx+ mz1 mz4)))
+             (p0 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ t10 s3) 131072) 18))))
+             (p1 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ t11 s2) 131072) 18))))
+             (p2 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ t12 s1) 131072) 18))))
+             (p3 (clamp255 (fx+ 128 (fxshr (fx+ (fx+ t13 s0) 131072) 18))))
+             (p4 (clamp255 (fx+ 128 (fxshr (fx+ (fx- t13 s0) 131072) 18))))
+             (p5 (clamp255 (fx+ 128 (fxshr (fx+ (fx- t12 s1) 131072) 18))))
+             (p6 (clamp255 (fx+ 128 (fxshr (fx+ (fx- t11 s2) 131072) 18))))
+             (p7 (clamp255 (fx+ 128 (fxshr (fx+ (fx- t10 s3) 131072) 18))))
+             ((d1 !i32-vec) (i32-vec-set dst off4 (pack-argb p0 p1 p2 p3))))
+        (ref-idct-p2 st (i32-vec-set d1 (fx+ off4 1) (pack-argb p4 p5 p6 p7))
+                     (fx+ off4 stride4) stride4 (fx+ r 1)))))
+
+  ;; Compare i32-vec-jpeg-idct8x8 against independent scalar Loeffler reference for a 64-coeff block.
+  (def chk-idct-block ((f (fn (i64) i64)) (tag str)) -> str
+    (let* (((st0 !i64-vec) (fill-idct-st (i64-vec-make 144 0) 0 f))
+           (d0 (i32-vec-make 40 123456))
+           (out (i32-vec-jpeg-idct8x8 d0 3 4 st0 16))
+           ((st1 !i64-vec) (ref-idct-p1 st0 0))
+           ((dref !i32-vec) (ref-idct-p2 st1 (i32-vec-make 40 123456) 3 4 0)))
+      (chk (fx= (i32-vec-ref d0 3) 123456) "idct shared dst mutated!")
+      (chk (equal (i32->str out) (i32->str dref)) (cat "idct mismatch: " tag))
+      (sha256 (i32->str out))))
+)

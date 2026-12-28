@@ -1,0 +1,63 @@
+;;; tests/media/tile_suite/hardening_mods/region_decode_fixtures.aln -- SOF2 progressive JPEG and singleton-group VP8L fixture builders.
+
+(module tile_suite.hardening_mods.region_decode_fixtures
+  (export make-sof2-420 make-vp8l-ngroups)
+  (import tile.helpers :only (pack-lsb-bits repeat-byte u32le))
+  (import tile_suite.fixtures :only (u16be jpg-seg))
+
+  ;; Builds a minimal valid SOF2 progressive JPEG with DC scan (Ss=0, Se=0) of (w x h) 4:2:0.
+  (def make-sof2-420 ((w i64) (h i64)) -> str
+    (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (repeat-byte 16 64))))
+           (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (repeat-byte 0 15) (bytes-byte 0))))
+           (sof2 (jpg-seg 194 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                   (bytes-byte 1) (bytes-byte 34) (bytes-byte 0)
+                                   (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                   (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+           (sos (jpg-seg 218 (cat (bytes-byte 3) (bytes-byte 1) (bytes-byte 0)
+                                  (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0)
+                                  (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+           (mcols (fx/ (fx+ w 15) 16))
+           (mrows (fx/ (fx+ h 15) 16))
+           (nbytes (fx+ (fx/ (fx+ (fx* (fx* mcols mrows) 6) 7) 8) 2)))
+      (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc sof2 sos
+           (repeat-byte 0 nbytes) (bytes-byte 255) (bytes-byte 217))))
+
+  ;; Appends val (nbits LSB-first) onto bit-list accumulator (reversed at end).
+  (def- push-bits ((v i64) (nb i64) (acc (list i64))) -> (list i64)
+    (if (fx<= nb 0) acc (push-bits (fxshr v 1) (fx- nb 1) (cons (fxand v 1) acc))))
+
+  ;; Appends a 1-symbol simple VP8L prefix tree (is_simple=1, nsym-1=0, is8, sym).
+  (def- push-vp8l-sym1 ((sym i64) (acc (list i64))) -> (list i64)
+    (if (fx<= sym 1)
+      (push-bits sym 1 (push-bits 0 1 (push-bits 0 1 (push-bits 1 1 acc))))
+      (push-bits sym 8 (push-bits 1 1 (push-bits 0 1 (push-bits 1 1 acc))))))
+
+  ;; Appends k trivial 5-tree singleton VP8L Huffman groups (20 bits each).
+  (def- push-vp8l-groups ((k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0)
+      acc
+      (->> acc
+        (push-vp8l-sym1 0)
+        (push-vp8l-sym1 0)
+        (push-vp8l-sym1 0)
+        (push-vp8l-sym1 0)
+        (push-vp8l-sym1 0)
+        (push-vp8l-groups (fx- k 1)))))
+
+  ;; Builds a valid 4x4 VP8L WebP with exactly ngroups singleton Huffman groups via a 1x1 meta-prefix image.
+  (def make-vp8l-ngroups ((ngroups i64)) -> str
+    (let* ((max-id (fx- ngroups 1))
+           (g (fxand max-id 255))
+           (r (fxand (fxshr max-id 8) 255))
+           ;; has_transforms=0 (1b), color_cache=0 (1b), use_meta=1 (1b), meta_bits-2=0 (3b), sub_cc=0 (1b)
+           (b0 (push-bits 0 1 (push-bits 0 3 (push-bits 1 1 (push-bits 0 1 (push-bits 0 1 nil))))))
+           ;; 1x1 meta-prefix sub-image: 5 singleton trees emitting (G=g, R=r, B=0, A=255, D=0)
+           (b1 (push-vp8l-sym1 0 (push-vp8l-sym1 255 (push-vp8l-sym1 0 (push-vp8l-sym1 r (push-vp8l-sym1 g b0))))))
+           ;; ngroups singleton Huffman groups for main 4x4 image (0 pixel bits needed)
+           (b2 (push-vp8l-groups ngroups b1))
+           (bits-raw (pack-lsb-bits (reverse b2) 0 0 (strbuf-new 2048)))
+           ;; 4x4 VP8L header: (4-1) | ((4-1)<<14) = 3 | (3<<14) = 49155
+           (vp8l (cat (bytes-byte 47) (u32le 49155) bits-raw))
+           (pad (if (fx= (fxand (len vp8l) 1) 1) (bytes-byte 0) "")))
+      (cat "RIFF" (u32le (fx+ 12 (fx+ (len vp8l) (len pad)))) "WEBPVP8L" (u32le (len vp8l)) vp8l pad)))
+)
