@@ -3192,6 +3192,8 @@
         (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R70_OK ALL_TESTS_PASSED" (all-modes))
       (run-peak-live-cases-rt repo-dir alien tmp-dir "pdf_r68 1M q operators and 500k shown strings" "tests/stdlib/formats/pdf_r68_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-qstack" "mem-chunks") "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0) (all-modes))
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "pdf_r68 text string output buffers" "tests/stdlib/formats/pdf_r68_regress_test.aln"
+        (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-strings") "PDF_R68_MEM_OK" (mem-limits 16777216 34603008 0) (all-modes))
       (run-pdf-r68-a64 repo-dir alien tmp-dir)
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_r70 aarch64 -O2: qemu-aarch64 not found" "pdf_r70_a64" "pdf_r70 build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_r70_regress_test.aln" "pdf_r70 aarch64 -O2 (qemu-aarch64)" "main-emulated" "PDF_R70_OK ALL_TESTS_PASSED")
       (run-modes repo-dir alien "pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"

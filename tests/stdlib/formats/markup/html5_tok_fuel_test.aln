@@ -80,7 +80,7 @@
         "class-end" "gt-end" "bogus" "comment-data" "comment-scan" "markup-decl" "tok-lt"
         "tok-fix-nul" "nul-loop"
         "tag-delim?" "raw-ci-eq?" "tok-raw-end-pos-w" "tok-raw-end-pos" "tok-raw-end"
-        "script-word?" "alpha-end" "script-scan" "tok-script-end-pos" "tok-script-end"
+        "script-word?" "alpha-end" "esc-run" "script-scan" "tok-script-end-pos" "tok-script-end"
         "count-lt-swar" "sample-lt-mid" "tok-arena-estimate"))
 
 ;; Extracts push-utf8 and html-push-utf8 from html5_ent.aln and binds ent/html-push-utf8 for nul-loop.

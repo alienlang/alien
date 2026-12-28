@@ -5,10 +5,12 @@
 ;;; /XRefStm decoded once per section, page contents, form XObjects and ToUnicode streams decoded again for every
 ;;; page, invocation or font, image samples copied on every Do, and writer assembly quadratic in pages and
 ;;; bookmarks. mem-qstack and mem-chunks run in their own processes under the runner's PEAK_LIVE bound (one saved
-;;; graphics state per q and one list cell per shown string grew the heap per operator). The rest are exact checks:
+;;; graphics state per q and one list cell per shown string grew the heap per operator), and mem-strings under its
+;;; ALLOC_BYTES bound (output buffers of text strings). The rest are exact checks:
 ;;; text strings starting with U+00FE U+00FF round trip, the writer's effective output cap stops at the 64 MiB
 ;;; string limit, and indirect references must complete within 64 bytes of their object number.
 ;;; Usage: build/alien -O2 --strict-types --caps io,try,fs-ro --lib-dir lib --file tests/stdlib/formats/pdf_r68_regress_test.aln --run main
+(import pdf_enc :as pe)
 (import pdf_obj :as po)
 (import pdf_read :as rd)
 (import pdf_text :as tx)
@@ -201,6 +203,28 @@
 
 ;; The text-chunk case for the runner's PEAK_LIVE bound.
 (def mem-chunks () -> str (if (equal (text-pass (chunks-doc) (po/default-limits)) "OK 1") "PDF_R68_MEM_OK chunks" "FAIL chunks"))
+
+;; Length of a decoded PDF text string, or -1 when it comes back undecoded as the same string.
+(def- dts-len ((s str)) -> i64 (bind (u ok) (pe/decode-text-string s) (cond (ok (len u)) ((eq u s) -1) (t -2))))
+
+;; True when k runs of f all give want.
+(def- runs-ok? ((f (fn () i64)) (want i64) (k i64)) -> bool (cond ((fx<= k 0) t) ((fx= (f) want) (runs-ok? f want (fx- k 1))) (t nil)))
+
+;; Text string buffers, for the runner's ALLOC_BYTES bound, which counts a buffer when it is reserved even if it is never written: 8
+;; runs each on 1 MiB of text (512 KiB for UTF-16). Plain text and text that does not decode (an undefined byte first or after 256
+;; bytes) take no buffer; a conversion takes one. One more buffer of the input's size in any of them adds at least 4 MiB, twice the slack.
+(def mem-strings () -> str
+  (let* ((a (th/rep "Chapter " 131072)) (e8 (cat a (bytes-byte 195) (bytes-byte 169))) (e1 (cat a (bytes-byte 233))) (n (len a))
+         (wide (cat (sub a 0 524288) (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))
+         (bad0 (cat (bytes-byte 127) a)) (bad256 (cat (sub a 0 256) (bytes-byte 127) a)))
+    (cond ((not (runs-ok? (lambda () -> i64 (dts-len a)) n 8)) "FAIL strings: decode plain")
+          ((not (runs-ok? (lambda () -> i64 (len (pe/encode-text-string a))) n 8)) "FAIL strings: encode plain")
+          ((not (runs-ok? (lambda () -> i64 (dts-len bad0)) -1 8)) "FAIL strings: reject the first byte")
+          ((not (runs-ok? (lambda () -> i64 (dts-len bad256)) -1 8)) "FAIL strings: reject byte 256")
+          ((not (runs-ok? (lambda () -> i64 (dts-len e1)) (fx+ n 2) 8)) "FAIL strings: decode")
+          ((not (runs-ok? (lambda () -> i64 (len (pe/encode-text-string e8))) (fx+ n 1) 8)) "FAIL strings: encode")
+          ((not (runs-ok? (lambda () -> i64 (len (pe/encode-text-string wide))) 1048580 8)) "FAIL strings: encode UTF-16")
+          (t "PDF_R68_MEM_OK strings"))))
 
 ;; Peak resident set (VmHWM, kB) from /proc/self/status, or -1.
 (def- vm-hwm () -> i64 !fs-ro

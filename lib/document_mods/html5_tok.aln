@@ -2,7 +2,7 @@
 ;;; DOCTYPE, CDATA, RCDATA/RAWTEXT and script-data end detection. Every scanner is pure, allocation-free unless it
 ;;; returns a string, and linear: no position is rescanned, so unclosed tags, comments and scripts cost O(N).
 (module html5_tok
-  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-normalize-noc2 tok-lt tok-attr-fast class-lut skip-ws-l attr-name-end tok-data-end tok-lt-or-nul-end tok-raw-end tok-raw-end-pos-w tok-script-end tok-script-end-pos tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
+  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next tok-normalize tok-normalize-noc2 tok-lt tok-attr-fast class-lut skip-ws-l attr-name-end tok-data-end tok-lt-or-nul-end tok-raw-end tok-raw-end-pos-w tok-script-end tok-script-end-pos esc-run tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string tok-ws? tok-ci-at? tok-arena-estimate tok-ws-only? tok-table-flush-at?)
   (import html5_ent :as ent)
 
   ;; Expands to the literal code of a token or attribute-scan kind.
@@ -365,15 +365,7 @@
 
   ;; Returns the attribute or tag name s[a..b) lowercased with NUL replaced by U+FFFD.
   (def- tok-name-string ((s str) (a i64) (b i64)) -> str
-    (strbuf-to-str (lower-loop s a b (strbuf-new (fx+ (fx- b a) 4)))))
-
-  ;; Copies a name range byte by byte, folding ASCII upper case and repairing NUL.
-  (def- lower-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i b) sb
-      (let ((c (b-at s i)))
-        (cond ((fx= c 0) (lower-loop s (fx+ i 1) b (ent/html-push-utf8 sb 65533)))
-              ((and (fx>= c 65) (fx<= c 90)) (lower-loop s (fx+ i 1) b (strbuf-push-byte! sb (fx+ c 32))))
-              (t (lower-loop s (fx+ i 1) b (strbuf-push-byte! sb c)))))))
+    (bytes-ascii-downcase (if (fx< (bytes-find-byte-in s a b 0) 0) (sub s a b) (tok-fix-nul s a b))))
 
   ;; Returns s[a..b) with every NUL replaced by U+FFFD (RAWTEXT, script data, comments and CDATA in foreign content).
   (def- tok-fix-nul ((s str) (a i64) (b i64)) -> str
@@ -429,6 +421,12 @@
   (def- alpha-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (fxand (b-at (class-lut) (b-at s i)) 32) 32)) (alpha-end s (fx+ i 1) n) i))
 
+  ;; First `-` or `<` in s[i..i+256), or the end of that window (so rescans stay linear).
+  (def- esc-run ((s str) (i i64) (n i64)) -> i64
+    (let* ((e (let ((w (fx+ i 256))) (if (fx< w n) w n))) (d (bytes-find-byte-in s i e 45)) (e1 (if (fx< d 0) e d))
+           (l (bytes-find-byte-in s i e1 60)))
+      (if (fx< l 0) e1 l)))
+
   ;; Runs the script-data escape automaton (13.2.5.15-31) from i in state st (0 data, 1 escaped, 2 escaped dash,
   ;; 3 escaped dash dash, 4 double escaped, 5 double escaped dash, 6 double escaped dash dash), returning
   ;; Returns text-end offset for the closing `</script`, or -1 at EOF (zero pair allocation -> ro-fns!).
@@ -453,7 +451,9 @@
                 ((and (not dbl) (script-word? s (fx+ i 1) n)) (script-scan s (fx+ i 8) n 4))
                 ((or (not dbl) sl) (script-scan s (alpha-end s (fx+ i (if sl 2 1)) n) n base))
                 (t (script-scan s (fx+ i 1) n 4)))))
-           (t (script-scan s (fx+ i 1) n base)))))))
+           ;; Only `-` and `<` leave the base state (`>` keeps it), so a run is skipped from its first multiple
+           ;; of 8 on, which bounds the lookups on input dense in either.
+           (t (script-scan s (if (and (fx= st base) (fx= (fxand i 7) 0)) (esc-run s (fx+ i 1) n) (fx+ i 1)) n base)))))))
 
   ;; Finds text-end offset k of closing `</script`, or -1 if absent (single i64 -> ro-fns!).
   (def- tok-script-end-pos ((s str) (i i64) (n i64)) -> i64

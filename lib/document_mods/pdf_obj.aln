@@ -21,7 +21,7 @@
           scan-regular number-token parse-number err?
           dict-get dict-get-or-null dict-has? dict-int dict-name dict-num obj-num obj-int obj-name obj-str obj-kind
           serialize serialize-into fmt-real fmt-real-into! fmt-real-sp! fmt-num escape-name escape-literal escape-literal-into!
-          escape-literal-body-into! literal-len literal-len-cap literal-byte-len hex-encode hex-val
+          escape-literal-body-into! literal-len literal-len-cap literal-byte-len hex-encode hex-run hex-val
           kv-put kv-del)
 
   (import result :as r)
@@ -156,6 +156,18 @@
   (def number-token ((s str) (i i64) (j i64)) -> bool
     (and (fx>= i 0) (fx< i j) (fx<= j (len s))
          (let ((c (byte s i))) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46)))))
+  ;; Zero-spill 6-param cold parser for malformed or > 15-byte number bodies (saturates ints at 10^18 - 1; delegates reals to long-real).
+  ;; ds is twice the decimal points seen, plus 1 for a negative number.
+  (def- parse-num-long ((s str) (k i64) (i i64) (j i64) (ds i64) (val i64)) -> Obj
+    (let ((c (if (fx< i j) (byte s i) -1)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-num-long s k (fx+ i 1) j ds
+           (if (fx> val 99999999999999999) 999999999999999999 (fx+ (fx* val 10) (fx- c 48)))))
+        ((fx= c 46) (parse-num-long s k (fx+ i 1) j (fx+ ds 2) val))
+        ((fx< ds 2) (PInt (cond ((fx>= c 0) 0) ((fx= ds 1) (fx- val)) (t val))))
+        ((or (fx>= c 0) (fx> ds 3)) (PReal 0.0))
+        (t (let ((v (long-real s k j))) (PReal (if (fx= ds 3) (f64- 0.0 v) v)))))))
   ;; Zero-spill 6-param fractional tail for short (<= 15-byte) decimal tokens (scale < 0 encodes neg).
   (def- parse-frac-fast ((s str) (i i64) (j i64) (val i64) (scale i64) (has-dig bool)) -> Obj
     (if (fx>= i j)
@@ -176,34 +188,11 @@
           ((and (fx>= d 0) (fx<= d 9)) (parse-num-fast s k (fx+ i 1) j neg (fx+ (fx* val 10) d)))
           ((fx= c 46) (parse-frac-fast s (fx+ i 1) j val (if neg -1 1) (fx> i k)))
           (t (PInt 0))))))
-  ;; Zero-spill 6-param cold parser for > 15-byte number bodies (saturates ints at 10^18 - 1; delegates reals to long-real).
-  (def- parse-num-long ((s str) (k i64) (i i64) (j i64) (dots i64) (val i64)) -> Obj
-    (if (fx>= i j)
-      (cond
-        ((or (fx= (fx- j k) dots) (fx> dots 1)) (if (fx= dots 0) (PInt 0) (PReal 0.0)))
-        ((fx= dots 0) (PInt val))
-        (t (PReal (long-real s k j))))
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57))
-           (let ((nv
-                   (cond
-                     ((fx> dots 0) val)
-                     ((fx> val 99999999999999999) 999999999999999999)
-                     (t (fx+ (fx* val 10) (fx- c 48))))))
-             (parse-num-long s k (fx+ i 1) j dots nv)))
-          ((fx= c 46) (parse-num-long s k (fx+ i 1) j (fx+ dots 1) val))
-          (t (if (fx= dots 0) (PInt 0) (PReal 0.0)))))))
-  ;; Unchecked number parser for validated 0 <= i < j <= (len s).
-  (def- parse-num-raw ((s str) (i i64) (j i64)) -> Obj
-    (let* ((c (byte s i)) (neg (fx= c 45)) (k (if (or (fx= c 43) (fx= c 45)) (fx+ i 1) i)))
-      (if (fx<= (fx- j k) 15)
-        (parse-num-fast s k k j neg 0)
-        (let ((o (parse-num-long s k k j 0 0)))
-          (if neg (match o ((PInt v) (PInt (fx- v))) ((PReal v) (PReal (f64- 0.0 v))) (_ o)) o)))))
   ;; Parses a number token [i, j): PInt for integers, PReal for decimals. Malformed/OOB tokens yield 0 (pypdf parity).
   (def parse-number ((s str) (i i64) (j i64)) -> Obj
-    (if (or (fx< i 0) (fx>= i j) (fx> j (len s))) (PInt 0) (parse-num-raw s i j)))
+    (if (or (fx< i 0) (fx>= i j) (fx> j (len s))) (PInt 0)
+      (let* ((c (byte s i)) (k (if (or (fx= c 43) (fx= c 45)) (fx+ i 1) i)))
+        (if (fx<= (fx- j k) 15) (parse-num-fast s k k j (fx= c 45) 0) (parse-num-long s k k j (if (fx= c 45) 1 0) 0)))))
   ;; Scans a validated long decimal token s[i, j) (exact 1 dot, >= 1 digit) into up to 24 significant digits in sb (6 params: dsig packs (dot<<5)|sig).
   (def- long-real-scan ((sb !strbuf) (s str) (i i64) (j i64) (dsig i64) (exp i64)) -> (values str i64 i64)
     (if (fx>= i j)
@@ -245,7 +234,8 @@
       ((13) 10000000000000.0) ((14) 100000000000000.0) (else 1000000000000000.0)))
   ;; Cold fallback for >15-digit or malformed number tokens starting at i.
   (def- parse-num-fallback ((s str) (i i64) (n i64)) -> (values Obj i64)
-    (let ((j (scan-reg-raw s i n))) (values (parse-num-raw s i j) j)))
+    (let* ((j (scan-reg-raw s i n)) (c (byte s i)) (k (if (or (fx= c 43) (fx= c 45)) (fx+ i 1) i)))
+      (values (parse-num-long s k k j (if (fx= c 45) 1 0) 0) j)))
   ;; Zero-spill 6-arg single-pass fractional tail starting right after '.': meta packs fdigs(0..4)|neg(5)|has-dig(6)|signed(7).
   (def- parse-frac-scan ((s str) (i i64) (p i64) (n i64) (val i64) (meta i64)) -> (values Obj i64)
     (let* ((c (if (fx>= p n) 32 (byte s p))) (d (fx- c 48)))
@@ -363,23 +353,41 @@
   (def parse-literal-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (fx< i 0) (values (PErr "pdf: unterminated literal string") 0) (parse-lit-raw s i lim-n))))
-  ;; Hex string body: whitespace skipped, an odd final digit padded with 0, any other byte is an error.
+  ;; Decodes 8 hex digits at a time from s[i..) while i <= lim; the first group holding any other byte ends the run.
+  (def- hex-run ((s str) (i i64) (lim i64) (sb !strbuf)) -> !strbuf
+    (if (fx> i lim) sb
+      (let* ((w (bytes-u64-at s i)) (l (u64-and w (scan/swar8-u64 127))) (c (u64-or l (scan/swar8-u64 32)))
+             (ok (u64-or (u64-xor (u64+ l (scan/swar8-u64 80)) (u64+ l (scan/swar8-u64 70)))
+                         (u64-xor (u64+ c (scan/swar8-u64 31)) (u64+ c (scan/swar8-u64 25)))))
+             (h (u64-and (u64-shr w 6) (scan/swar8-u64 1)))
+             (d (u64+ (u64-and w (scan/swar8-u64 15)) (u64+ (u64-shl h 3) h)))
+             (p (u64-and (u64-or (u64-shl d 4) (u64-shr d 8)) 71777214294589695))
+             (q (u64-or p (u64-shr p 8))) (r (u64-and (u64-or (u64-and q 65535) (u64-shr (u64-and q 281470681743360) 16)) 4294967295)))
+        (if (and (u64= (u64-and (u64-and ok (u64-not w)) (scan/swar8-u64 128)) (scan/swar8-u64 128)) (fixnump r))
+          (hex-run s (fx+ i 8) lim (strbuf-push-u32! sb r))
+          sb))))
+  ;; Hex string body: whitespace skipped, an odd final digit padded with 0, any other byte is an error. hi is the pending
+  ;; digit or -1; whole groups decode again after each line feed (2 digits per byte).
   (def- hex-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf)) -> (values Obj i64)
     (if (fx>= i n) (values (PErr "pdf: unterminated hex string") n)
       (let* ((c (byte s i)) (v (hex-val c)))
         (cond
+          ((fx>= v 0) (if (fx< hi 0) (hex-loop s (fx+ i 1) n v sb) (hex-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v)))))
+          ((fx= c 32) (hex-loop s (fx+ i 1) n hi sb))
           ((fx= c 62) (values (PStr (strbuf-to-str (if (fx>= hi 0) (strbuf-push-byte! sb (fx* hi 16)) sb))) (fx+ i 1)))
-          ((ws? c) (hex-loop s (fx+ i 1) n hi sb))
-          ((fx< v 0) (values (PErr "pdf: invalid hex string digit") i))
-          ((fx< hi 0) (hex-loop s (fx+ i 1) n v sb))
-          (t (hex-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v))))))))
+          ((not (and (fx<= c 13) (fx= (fxand (fxshr 13825 c) 1) 1))) (values (PErr "pdf: invalid hex string digit") i))
+          ((and (fx= c 10) (fx< hi 0))
+           (let* ((k (strbuf-len sb)) ((sb1 !strbuf) (hex-run s (fx+ i 1) (fx- n 8) sb)))
+             (hex-loop s (fx+ (fx+ i 1) (fx* 2 (fx- (strbuf-len sb1) k))) n -1 sb1)))
+          (t (hex-loop s (fx+ i 1) n hi sb))))))
   ;; Parses a hex string whose body starts at i (just after '<'). The buffer is presized from a '>' found within the next 256 bytes only, so a parse that fails at its first bad digit never searches the rest of the input.
   (def parse-hex-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
       (if (or (fx< i 0) (fx>= i lim-n))
         (values (PErr "pdf: unterminated hex string") (if (fx< i 0) 0 lim-n))
-        (let ((close (bytes-find-byte-in s i (if (fx< (fx- lim-n i) 256) lim-n (fx+ i 256)) 62)))
-          (hex-loop s i lim-n -1 (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))))
+        (let* ((close (bytes-find-byte-in s i (if (fx< (fx- lim-n i) 256) lim-n (fx+ i 256)) 62))
+               ((sb !strbuf) (hex-run s i (fx- (if (fx< close 0) lim-n close) 8) (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))
+          (hex-loop s (fx+ i (fx* 2 (strbuf-len sb))) lim-n -1 sb)))))
   ;; Values
   ;; Reads an unsigned integer token of at most 10 digits at i (after whitespace); returns its value and end, or -1.
   (def- uint-at ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -547,14 +555,6 @@
                      (cond ((or (fx= c3 32) (fx= c3 10)) (values (PInt v3) p3))
                            ((fx= c3 46) (parse-cfrac-fast s p (fx+ p3 1) n v3)) (t (parse-num-scan s p p3 n v3 0)))))))
               (t (parse-num-scan s p p2 n v2 0))))))
-  ;; Fast content-stream non-negative number scanner (allow-ref=nil): inline 1..3-digit ints & 1..4-decimal reals.
-  (def- parse-cnum-fast ((s str) (p i64) (n i64) (d0 i64)) -> (values Obj i64)
-    (let ((p1 (fx+ p 1)))
-      (if (fx>= p1 n) (values (PInt d0) p1)
-        (let ((c1 (byte s p1)))
-          (cond ((or (fx= c1 32) (fx= c1 10)) (values (PInt d0) p1)) ((fx= c1 46) (parse-cfrac-fast s p (fx+ p 2) n d0))
-                ((and (fx>= c1 48) (fx<= c1 57)) (parse-cnum2-fast s p (fx+ p 2) n (fx+ (fx* d0 10) (fx- c1 48))))
-                (t (parse-num-scan s p p1 n d0 0)))))))
   ;; Shared top-level value parser parameterized by allow-ref (guards negative i, clamps n, avoids double byte load).
   (def- parse-value-mode ((s str) (i i64) (n i64) (depth i64) (lim Limits) (allow-ref bool)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
@@ -563,7 +563,7 @@
           (if (fx>= p lim-n) (values (PErr "pdf: unexpected end of data") lim-n)
             (let ((b (byte s p)))
               (cond
-                ((and (fx>= b 48) (fx<= b 57)) (if allow-ref (parse-num-scan s p (fx+ p 1) lim-n (fx- b 48) 4) (parse-cnum-fast s p lim-n (fx- b 48))))
+                ((and (fx>= b 48) (fx<= b 57)) (parse-num-scan s p (fx+ p 1) lim-n (fx- b 48) (if allow-ref 4 0)))
                 ((or (fx= b 45) (fx= b 43) (fx= b 46)) (parse-num-at s p lim-n b allow-ref))
                 ((fx= b 47) (parse-name-raw s (fx+ p 1) lim-n))
                 ((fx= b 40) (parse-lit-raw s (fx+ p 1) lim-n))
