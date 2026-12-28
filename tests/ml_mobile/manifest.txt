@@ -206,6 +206,7 @@ tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_host_probe.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_waits.aln runtime,fmt,size
 tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,fmt,size
+tests/ml_mobile/common/mlm_parallel.aln runtime,speech,vision,fmt,size
 # source-checks: tests/ml_mobile/runtime/alloc_interpose.als fmt,size
 tests/ml_mobile/runtime/alloc_interpose.als runtime,tokenizer,speech,vision
 tests/ml_mobile/runtime/rt_interpose.aln runtime,tokenizer,speech,vision,fmt,size
