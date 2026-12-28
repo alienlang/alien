@@ -1,0 +1,23 @@
+;;; Shared checks for the WebP geometry and GraphQL limit parity fixtures.
+;;; Every check prints the value the library gave under its own label, so a
+;;; wrong value names its case and the rest of the program still runs.
+(module w
+  (export check total finish)
+  (import str :as s)
+
+  ;; Value of f, or `raised: ` and the message when the library stops with an error.
+  (def- value-of ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (s/trim-right (str (at r 1)))))))
+
+  ;; Print the value of f under its label. Returns 0 when it is the wanted one, else 1 after naming both values.
+  (def check ((name str) (want str) (f (fn () str))) -> i64 (!io !try)
+    (let* ((got (value-of f)) (ok (equal got want)))
+      (print (if ok (cat name " = " got) (cat "WRONG " name ": got " got " but expected " want)))
+      (if ok 0 1)))
+
+  ;; Number of wrong values of several checks.
+  (def total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+  ;; Exit code for the number of wrong values. Only a program without any prints the line that the harness requires.
+  (def finish ((wrong i64)) -> i64 !io
+    (if (fx= wrong 0) (progn (print "complete") 0) (progn (print (cat (str wrong) " wrong values")) 1))))

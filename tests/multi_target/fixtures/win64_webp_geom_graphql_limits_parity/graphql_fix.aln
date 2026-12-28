@@ -1,0 +1,77 @@
+;;; Saturating GraphQL limits of query.graphql_limits: saturation ceiling, saturating add and multiply, min and
+;;; max, clamping of exact integers, and saturating decimal parsing. Each expected value comes from Python
+;;; (2^53-1 arithmetic), which shares no code with this module.
+(import query.graphql_limits :as g)
+(import w :as w)
+
+;; Saturation ceiling and saturating addition at and around the ceiling.
+(def- sums () -> i64 (!io !try)
+  (w/total (list
+    (w/check "sat-cap.value" "9007199254740991" (lambda () -> str (str (g/sat-cap))))
+    (w/check "splus.small-exact" "12" (lambda () -> str (str (g/s+ 5 7))))
+    (w/check "splus.at-cap-exact" "9007199254740991" (lambda () -> str (str (g/s+ 9007199254740990 1))))
+    (w/check "splus.one-over-cap" "9007199254740991" (lambda () -> str (str (g/s+ 9007199254740990 2))))
+    (w/check "splus.below-cap-exact" "9007199254740941" (lambda () -> str (str (g/s+ 9007199254740891 50))))
+    (w/check "splus.over-cap-saturates" "9007199254740991" (lambda () -> str (str (g/s+ 9007199254740891 200))))
+    (w/check "splus.zero" "0" (lambda () -> str (str (g/s+ 0 0))))
+    (w/check "splus.cap-plus-zero" "9007199254740991" (lambda () -> str (str (g/s+ 9007199254740991 0))))
+    (w/check "splus.exact-0990" "9007199254740990" (lambda () -> str (str (g/s+ 4503599627370495 4503599627370495)))))))
+
+;; Saturating multiplication at the exact product boundary and around zero.
+(def- products () -> i64 (!io !try)
+  (w/total (list
+    (w/check "smul.small-exact" "1000000" (lambda () -> str (str (g/s* 1000 1000))))
+    (w/check "smul.exact-capminus1" "9007199254740990" (lambda () -> str (str (g/s* 4503599627370495 2))))
+    (w/check "smul.one-over-saturates" "9007199254740991" (lambda () -> str (str (g/s* 4503599627370496 2))))
+    (w/check "smul.zero-left" "0" (lambda () -> str (str (g/s* 0 5))))
+    (w/check "smul.zero-right" "0" (lambda () -> str (str (g/s* 5 0))))
+    (w/check "smul.zero-both" "0" (lambda () -> str (str (g/s* 0 0))))
+    (w/check "smul.cap-times-1" "9007199254740991" (lambda () -> str (str (g/s* 9007199254740991 1))))
+    (w/check "smul.one-times-cap" "9007199254740991" (lambda () -> str (str (g/s* 1 9007199254740991))))
+    (w/check "smul.cap-times-2" "9007199254740991" (lambda () -> str (str (g/s* 9007199254740991 2))))
+    (w/check "smul.cap-plus-2" "9007199254740991" (lambda () -> str (str (g/s* 3002399751580331 3)))))))
+
+;; Smaller and larger of two integers, each order and with equal and negative operands.
+(def- minmax () -> i64 (!io !try)
+  (w/total (list
+    (w/check "imin.less" "3" (lambda () -> str (str (g/imin 3 7))))
+    (w/check "imin.greater" "3" (lambda () -> str (str (g/imin 7 3))))
+    (w/check "imin.equal" "5" (lambda () -> str (str (g/imin 5 5))))
+    (w/check "imin.negative" "-5" (lambda () -> str (str (g/imin -5 -2))))
+    (w/check "imax.less" "7" (lambda () -> str (str (g/imax 3 7))))
+    (w/check "imax.greater" "7" (lambda () -> str (str (g/imax 7 3))))
+    (w/check "imax.equal" "5" (lambda () -> str (str (g/imax 5 5))))
+    (w/check "imax.negative" "-2" (lambda () -> str (str (g/imax -5 -2)))))))
+
+;; Clamping of exact integers to 0..ceiling, with floats giving zero rather than truncating.
+(def- clamps () -> i64 (!io !try)
+  (w/total (list
+    (w/check "clamp.zero" "0" (lambda () -> str (str (g/clamp-limit 0 100))))
+    (w/check "clamp.one" "1" (lambda () -> str (str (g/clamp-limit 1 100))))
+    (w/check "clamp.below-ceiling" "99" (lambda () -> str (str (g/clamp-limit 99 100))))
+    (w/check "clamp.at-ceiling" "100" (lambda () -> str (str (g/clamp-limit 100 100))))
+    (w/check "clamp.one-over-ceiling" "100" (lambda () -> str (str (g/clamp-limit 101 100))))
+    (w/check "clamp.negative" "0" (lambda () -> str (str (g/clamp-limit -5 100))))
+    (w/check "clamp.at-cap" "9007199254740991" (lambda () -> str (str (g/clamp-limit 9007199254740991 9007199254740991))))
+    (w/check "clamp.f64-fraction" "0" (lambda () -> str (str (g/clamp-limit 3.7 100))))
+    (w/check "clamp.f64-whole" "0" (lambda () -> str (str (g/clamp-limit 5.0 100))))
+    (w/check "clamp.str" "0" (lambda () -> str (str (g/clamp-limit "hello" 100))))
+    (w/check "clamp.bigint-over" "100" (lambda () -> str (str (g/clamp-limit 123456789012345678901234567890 100))))
+    (w/check "clamp.bigint-negative" "0" (lambda () -> str (str (g/clamp-limit -123456789012345678901234567890 100)))))))
+
+;; Decimal digits from an offset, saturating at the ceiling, with the last exact values beside them.
+(def- ints () -> i64 (!io !try)
+  (w/total (list
+    (w/check "intsat.zero" "0" (lambda () -> str (str (g/int-sat "0" 0 0))))
+    (w/check "intsat.small" "12345" (lambda () -> str (str (g/int-sat "12345" 0 0))))
+    (w/check "intsat.below-cap" "900719925474099" (lambda () -> str (str (g/int-sat "900719925474099" 0 0))))
+    (w/check "intsat.at-cap-exact" "9007199254740991" (lambda () -> str (str (g/int-sat "9007199254740991" 0 0))))
+    (w/check "intsat.one-over-saturates" "9007199254740991" (lambda () -> str (str (g/int-sat "9007199254740992" 0 0))))
+    (w/check "intsat.over-long-saturates" "9007199254740991" (lambda () -> str (str (g/int-sat "99999999999999999" 0 0))))
+    (w/check "intsat.mid-start" "345" (lambda () -> str (str (g/int-sat "12345" 2 0))))
+    (w/check "intsat.at-end" "9" (lambda () -> str (str (g/int-sat "77" 2 9))))
+    (w/check "intsat.empty" "7" (lambda () -> str (str (g/int-sat "" 0 7))))
+    (w/check "intsat.past-end" "9" (lambda () -> str (str (g/int-sat "77" 5 9)))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (sums) (products) (minmax) (clamps) (ints)))))

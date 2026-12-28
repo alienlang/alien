@@ -1,0 +1,92 @@
+;;; Animated WebP geometry budgets of webp_anim_enc_geom: canvas, sub-frame rectangle, duration, cumulative
+;;; duration, frame budget and padded chunk size. Expected values come from a Python model of the limits.
+(import webp_anim_enc_geom :as a)
+(import w :as w)
+
+;; Canvas inside its dimension and pixel ceilings, each refusal breaking one rule only.
+(def- dims () -> i64 (!io !try)
+  (w/total (list
+    (w/check "dims.valid" "t" (lambda () -> str (str (a/anim-dims-ok? 100 100 16383 16383 10000))))
+    (w/check "dims.pixels-over" "nil" (lambda () -> str (str (a/anim-dims-ok? 100 101 16383 16383 10000))))
+    (w/check "dims.mw-at" "t" (lambda () -> str (str (a/anim-dims-ok? 100 100 100 100 10000))))
+    (w/check "dims.mw-under" "nil" (lambda () -> str (str (a/anim-dims-ok? 100 100 99 100 10000))))
+    (w/check "dims.mw-over-limit" "nil" (lambda () -> str (str (a/anim-dims-ok? 100 100 16384 100 10000))))
+    (w/check "dims.cw-over-mw" "nil" (lambda () -> str (str (a/anim-dims-ok? 101 100 100 16383 20000))))
+    (w/check "dims.ch-over-mh" "nil" (lambda () -> str (str (a/anim-dims-ok? 100 101 16383 100 20000))))
+    (w/check "dims.mpx-over-limit" "nil" (lambda () -> str (str (a/anim-dims-ok? 100 100 16383 16383 268435457))))
+    (w/check "dims.mh-over-limit" "nil" (lambda () -> str (str (a/anim-dims-ok? 1 1 1 16384 100))))
+    (w/check "dims.cw-zero" "nil" (lambda () -> str (str (a/anim-dims-ok? 0 1 10 10 100))))
+    (w/check "dims.ch-zero" "nil" (lambda () -> str (str (a/anim-dims-ok? 1 0 10 10 100))))
+    (w/check "dims.at-limit" "t" (lambda () -> str (str (a/anim-dims-ok? 1 1 1 1 268435456))))
+    (w/check "dims.unequal-pixels-over" "nil" (lambda () -> str (str (a/anim-dims-ok? 200 50 16383 16383 5000)))))))
+
+;; Sub-frame rectangle with even origin inside the canvas, one rule broken per refusal.
+(def- rects () -> i64 (!io !try)
+  (w/total (list
+    (w/check "rect.full-canvas" "t" (lambda () -> str (str (a/anim-rect-ok? 100 50 0 0 100 50))))
+    (w/check "rect.x-odd" "nil" (lambda () -> str (str (a/anim-rect-ok? 100 50 1 0 99 50))))
+    (w/check "rect.y-odd" "nil" (lambda () -> str (str (a/anim-rect-ok? 100 50 0 1 100 49))))
+    (w/check "rect.x-at-end" "t" (lambda () -> str (str (a/anim-rect-ok? 100 50 98 0 2 50))))
+    (w/check "rect.w-over" "nil" (lambda () -> str (str (a/anim-rect-ok? 100 50 98 0 3 50))))
+    (w/check "rect.h-over" "nil" (lambda () -> str (str (a/anim-rect-ok? 100 50 0 48 100 3))))
+    (w/check "rect.cw-over-limit" "nil" (lambda () -> str (str (a/anim-rect-ok? 16384 50 0 0 100 50))))
+    (w/check "rect.x-negative" "nil" (lambda () -> str (str (a/anim-rect-ok? 100 50 -2 0 100 50))))
+    (w/check "rect.ch-over-limit" "nil" (lambda () -> str (str (a/anim-rect-ok? 1 16384 0 0 1 1))))
+    (w/check "rect.y-negative" "nil" (lambda () -> str (str (a/anim-rect-ok? 10 10 0 -2 1 1))))
+    (w/check "rect.w-zero" "nil" (lambda () -> str (str (a/anim-rect-ok? 10 10 0 0 0 1))))
+    (w/check "rect.h-zero" "nil" (lambda () -> str (str (a/anim-rect-ok? 10 10 0 0 1 0))))
+    (w/check "rect.at-limit" "t" (lambda () -> str (str (a/anim-rect-ok? 16383 1 0 0 1 1))))
+    (w/check "rect.w-over-canvas" "nil" (lambda () -> str (str (a/anim-rect-ok? 10 10 0 0 11 1))))
+    (w/check "rect.h-over-canvas" "nil" (lambda () -> str (str (a/anim-rect-ok? 10 10 0 0 1 11)))))))
+
+;; Frame duration in the 24-bit field and cumulative timestamps in signed 32 bits.
+(def- durations () -> i64 (!io !try)
+  (w/total (list
+    (w/check "dur.zero" "t" (lambda () -> str (str (a/anim-duration-ok? 0))))
+    (w/check "dur.at" "t" (lambda () -> str (str (a/anim-duration-ok? 16777215))))
+    (w/check "dur.over" "nil" (lambda () -> str (str (a/anim-duration-ok? 16777216))))
+    (w/check "dur.negative" "nil" (lambda () -> str (str (a/anim-duration-ok? -1))))
+    (w/check "cum.exact" "t" (lambda () -> str (str (a/anim-cum-dur-ok? 2147483642 5))))
+    (w/check "cum.over-by-1" "nil" (lambda () -> str (str (a/anim-cum-dur-ok? 2147483642 6))))
+    (w/check "cum.at-max-zero" "t" (lambda () -> str (str (a/anim-cum-dur-ok? 2147483647 0))))
+    (w/check "cum.over-max" "nil" (lambda () -> str (str (a/anim-cum-dur-ok? 2147483648 0))))
+    (w/check "cum.dur-max" "t" (lambda () -> str (str (a/anim-cum-dur-ok? 0 16777215))))
+    (w/check "cum.dur-over" "nil" (lambda () -> str (str (a/anim-cum-dur-ok? 0 16777216))))
+    (w/check "cum.negative" "nil" (lambda () -> str (str (a/anim-cum-dur-ok? -1 0))))
+    (w/check "cum.dur-negative" "nil" (lambda () -> str (str (a/anim-cum-dur-ok? 5 -1)))))))
+
+;; Frame index, pixel and output byte budgets at each ceiling and one past it.
+(def- budgets () -> i64 (!io !try)
+  (w/total (list
+    (w/check "budget.valid" "t" (lambda () -> str (str (a/anim-frame-budget-ok? 9 10 10000 1000 1000000 5000 500 67108864))))
+    (w/check "budget.idx-at" "t" (lambda () -> str (str (a/anim-frame-budget-ok? 9 10 0 500 1000000 0 0 67108864))))
+    (w/check "budget.idx-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 10 10 10000 1000 1000000 5000 500 67108864))))
+    (w/check "budget.fpx-at" "t" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 10000 990000 1000000 0 0 67108864))))
+    (w/check "budget.fpx-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 10000 990001 1000000 0 0 67108864))))
+    (w/check "budget.fbytes-at" "t" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1000 1000000 67107864 1000 67108864))))
+    (w/check "budget.fbytes-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1000 1000000 67107864 1001 67108864))))
+    (w/check "budget.mf-zero" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 0 0 1000 1000000 0 0 67108864))))
+    (w/check "budget.mf-at" "t" (lambda () -> str (str (a/anim-frame-budget-ok? 65535 65536 0 1000 1000000 0 0 67108864))))
+    (w/check "budget.mf-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 65537 0 1000 1000000 0 0 67108864))))
+    (w/check "budget.mob-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1000 1000000 0 0 67108865))))
+    (w/check "budget.idx-negative" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? -1 10 0 1 100 0 0 100))))
+    (w/check "budget.mcpx-over" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1 268435457 0 0 100))))
+    (w/check "budget.cpx-negative" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 -1 1 100 0 0 100))))
+    (w/check "budget.fpx-zero" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 0 100 0 0 100))))
+    (w/check "budget.mob-zero" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1 100 0 0 0))))
+    (w/check "budget.cbytes-negative" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1 100 -1 0 100))))
+    (w/check "budget.fbytes-negative" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1 100 0 -1 100))))
+    (w/check "budget.fpx-over-small" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 200 100 0 0 100))))
+    (w/check "budget.fbytes-over-small" "nil" (lambda () -> str (str (a/anim-frame-budget-ok? 0 10 0 1 100 0 200 100)))))))
+
+;; Padded RIFF chunk size for empty, odd and even payloads.
+(def- sizes () -> i64 (!io !try)
+  (w/total (list
+    (w/check "size.empty" "8" (lambda () -> str (str (a/anim-riff-chunk-size 0))))
+    (w/check "size.odd-1" "10" (lambda () -> str (str (a/anim-riff-chunk-size 1))))
+    (w/check "size.even-2" "10" (lambda () -> str (str (a/anim-riff-chunk-size 2))))
+    (w/check "size.odd-5" "14" (lambda () -> str (str (a/anim-riff-chunk-size 5))))
+    (w/check "size.even-6" "14" (lambda () -> str (str (a/anim-riff-chunk-size 6)))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (dims) (rects) (durations) (budgets) (sizes)))))
