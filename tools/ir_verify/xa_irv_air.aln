@@ -962,7 +962,7 @@
     ("l.mul" 2 2 nil) ("l.mul.ovf" 2 2 nil) ("l.mulh" 2 2 nil) ("l.ne" 2 2 nil) ("l.neg" 1 1 nil)
     ("l.not" 1 1 nil) ("l.or" 2 2 nil) ("l.popcnt" 1 1 nil) ("l.ptr.to.i64" 1 1 t) ("l.ptr.add" 2 2 t)
     ("l.rotr32" 2 2 nil) ("l.sar" 2 2 nil) ("l.sdiv" 2 2 nil) ("l.select" 3 3 nil) ("l.sext" 1 2 nil)
-    ("l.shl" 2 2 nil) ("l.shr" 2 2 nil) ("l.spin-hint" 0 0 nil) ("l.srem" 2 2 nil) ("l.store" 4 4 nil)
+    ("l.shl" 2 2 nil) ("l.shr" 2 2 nil) ("l.spin-hint" 0 0 nil) ("l.prefetch" 2 2 nil) ("l.srem" 2 2 nil) ("l.store" 4 4 nil)
     ("l.storex" 5 6 nil) ("l.store.wb" 3 4 nil) ("l.store.rel" 4 4 nil) ("l.store.sc" 4 4 nil)
     ("l.store.vol" 4 4 nil) ("l.sub" 2 2 nil)
     ("l.sub.ovf" 2 2 nil) ("l.sub.c" 2 2 nil) ("l.sym.addr" 1 1 t) ("l.sys" 1 7 nil) ("l.tag" 2 2 nil)
@@ -1622,7 +1622,7 @@
            (xav-air-opnd-in-err a0 "ptr" val-ty "l.memset destination")
            (xav-air-opnd-in-err a1 "i64-or-i8" val-ty "l.memset byte")
            (xav-air-opnd-in-err a2 "i64" val-ty "l.memset size")))
-      ((or (equal op "l.fence") (equal op "l.spin-hint")) (xav-air-no-dst-err dsts op))
+      ((equal op "l.prefetch") (xav-air-prefetch-typing-err dsts args val-ty)) ((or (equal op "l.fence") (equal op "l.spin-hint")) (xav-air-no-dst-err dsts op))
       (t nil))))
 
 ;; Typing of the AIR-L integer ops (xa-air-v-check-inst-typing): raw-integer ALU ops, (i64 b1) overflow and carry ops
@@ -1974,7 +1974,7 @@
 (def xav-air-ptr-opnd-pos-ok-p ((op str) args (i i64)) -> bool
   (cond
     ((xav-air-mem-base-op-p op) (fx= i (if (null (xav-air-lead-ty args)) 0 1)))
-    ((or (equal op "l.tag") (equal op "l.memset") (equal op "h.refine") (equal op "l.ptr.to.i64") (equal op "l.ptr.add")) (fx= i 0))
+    ((or (equal op "l.tag") (equal op "l.memset") (equal op "h.refine") (equal op "l.ptr.to.i64") (equal op "l.ptr.add") (equal op "l.prefetch")) (fx= i 0))
     ((equal op "l.memcpy") (fx< i 2))
     ((xav-air-int-cmp-op-p op) t)
     ((equal op "l.select") (fx> i 0))

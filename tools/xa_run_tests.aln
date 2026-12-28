@@ -1829,6 +1829,7 @@
       (xrt-cmd-job "alien-s-v256-simd" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_v256_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-native-f32" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_native_f32_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-neon-ml" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_neon_bf16_simd_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-neon-v2" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_neon_v2_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-v128-licm" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_v128_licm_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-v512" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-v512-bf16" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_bf16_test.aln" nil) env wd 180)
@@ -2190,8 +2191,7 @@
       (xrt-aln-script repo "tests/multi_target/runtime/i32_vec_simd_pin_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "awfy_opt_soundness_test" ""
       (xrt-aln-script repo "tests/multi_target/optimizer/awfy_opt_soundness_test.aln" nil) env-s wd 180)
-    (xrt-cmd-job "otel-wave3-sdk" ""
-      (xrt-aln-script repo "tests/otel/otel_wave3_sdk_test.aln" nil) env-s wd 180)
+    (xrt-cmd-job "otel-wave3-sdk" "" (xrt-aln-script repo "tests/otel/otel_wave3_sdk_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "otel-wave4-grpc" ""
       (xrt-aln-script repo "tests/otel/otlp_grpc_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "otel-w6-loadgen" "" (xrt-aln-script repo "tests/otel/w6_loadgen_test.aln" nil) env-s wd 600)

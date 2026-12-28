@@ -27,7 +27,7 @@
       ((424 427 439) 3)
       ((428 429 433) (fx+ 3 (xa-reg-hi (xa-chk-reg16 (nth 1 ins) "p3-priv"))))
       (434 (fx+ 3 (xa-reg-hi (xa-chk-reg16 (nth 2 ins) "mov-crr"))))
-      ((430 431 432 476 477)
+      ((430 431 432 476 477 478)
        (let ((b (xa-chk-reg16 (nth 1 ins) "p3 memory operand")))
          (fx+ (fx+ 2 (xa-reg-hi b)) (xa-mem-tail-len b (if (fx>= op 476) (nth 2 ins) 0)))))
       ((435 436 437 438)
@@ -76,6 +76,11 @@
               (ext (if (fx= op 476) 3 2))
               (a1 (if (fx= (xa-reg-hi b) 1) (cons (xa-pk3 65 15 174) acc) (cons (xa-pk2 15 174) acc))))
          (xa-enc-mem-tail-raw ext (xa-reg-lo b) (nth 2 ins) a1)))
+      ;; `prefetcht0 [base + disp]`: `0F 18 /1`.
+      (478
+       (let ((b (xa-chk-reg16 (nth 1 ins) "prefetcht0-m")))
+         (xa-enc-mem-tail-raw 1 (xa-reg-lo b) (nth 2 ins)
+           (if (fx= (xa-reg-hi b) 1) (cons (xa-pk3 65 15 24) acc) (cons (xa-pk2 15 24) acc)))))
       (else (xa-x64-mir-unknown-err op)))))
 
 ;; Render Intel-syntax GAS assembly line for x86-64 privileged opcodes `421..439`.
@@ -102,13 +107,14 @@
     (438 (xa-cat3 "  xrstor64 [" (xa-reg-name (nth 1 ins)) "]\n"))
     ((476 477) (xa-cat3 (if (fx= op 476) "  stmxcsr dword ptr " "  ldmxcsr dword ptr ")
                         (xa-gas-mem (nth 1 ins) (nth 2 ins)) "\n"))
+    (478 (xa-cat3 "  prefetcht0 byte ptr " (xa-gas-mem (nth 1 ins) (nth 2 ins)) "\n"))
     (else (xa-x64-mir-unknown-err op))))
 
-;; Register operand positions for `xa-gcd-regpos` on x86-64 privileged/MXCSR opcodes `421..439`, `476..477`.
+;; Register operand positions for `xa-gcd-regpos` on x86-64 privileged, MXCSR and prefetch opcodes `421..439`, `476..478`.
 (def xa-gcd-regpos-p3 (op)
   (case op
     ((421 422 423 424 425 426 427 439) nil)
-    ((428 429 430 431 432 433 435 436 437 438 476 477) '(1))
+    ((428 429 430 431 432 433 435 436 437 438 476 477 478) '(1))
     (434 '(2))
     (else 'unk)))
 

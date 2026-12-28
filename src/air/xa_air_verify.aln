@@ -1713,6 +1713,7 @@
     ((equal op "h.fuel")
      (and (null dsts) (or (null args) (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) "i64"))))
     ((or (equal op "h.arena.enter") (equal op "l.spin-hint")) (and (null dsts) (null args)))
+    ((equal op "l.prefetch") (and (null dsts) (xa-s3-prefetch-args-ok-p args valtbl)))
     ((equal op "l.cycles")
      (and (null args) (pairp dsts) (null (cdr dsts)) (xa-air-v-uniform-dsts-p dsts "i64")))
     ((equal op "l.cpu.has")
@@ -1723,7 +1724,7 @@
 
 ;; Identify the boxed control and machine operations checked by the extra typing rules.
 (def- xa-air-v-extra-typing-op-p (op)
-  (xa-air-v-tok-in-p op "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|"))
+  (xa-air-v-tok-in-p op "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.prefetch|l.cycles|l.cpu.has|"))
 
 ;; Dispatch operand, result and call-signature checks by leading opcode byte, rejecting ops without a typing rule.
 (def- xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p allow-raw-sys fn-name blk-name errs)

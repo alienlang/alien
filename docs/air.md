@@ -441,7 +441,8 @@ Memory:
 Atomics (Section 8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd`,
 `l.xbor`, `l.xband` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`; `l.xbor` and `l.xband` are
 strictly restricted to `(type i32)` or `(type i64)`, carry effect mask `read|write|sync`, and require an
-explicit valid `(ord ...)` clause), `l.fence`, `l.spin-hint`. `l.fence` also accepts `io-acq`, `io-rel`, and
+explicit valid `(ord ...)` clause), `l.fence`, `l.spin-hint`, `l.prefetch addr disp` (a read hint that never traps, with a literal displacement that is a
+multiple of 8 in `0..32760`). `l.fence` also accepts `io-acq`, `io-rel`, and
 `io-seq` for the native hardware barriers documented in
 [Typed Alien-S](alien-s.md#checked-mmio-and-hardware-fences).
 
@@ -463,8 +464,9 @@ SIMD over `(vec T N)`: `v.load`, `v.store`, `v.add`, `v.sub`, `v.mul`, `v.div` a
 8-byte absolute-difference sums into `(vec i64 2|4|8)`), `v.and`, `v.or`, `v.xor`, `v.fma`
 (`(vec f64 2|4|8)` and `(vec f32 4|8|16)` exact single-rounding fused multiply-add plus wrapping integer
 lanes), `v.sdot` (accumulates signed `(vec i16 8)` or `(vec i8 16)` dot products into `(vec i32 4)`),
-`v.neon` (AArch64-only Typed Alien-S unsigned byte dot product, horizontal reduction, or integer widening,
-selected by its leading symbolic operand),
+`v.neon` (Typed Alien-S 128-bit lane operation selected by its leading symbolic operand: integer lane arithmetic,
+comparisons and immediate shifts, `i32x4`/`f32x4` conversions, dot and matrix products, horizontal reductions, and
+widening; each backend accepts only the kinds that it has as one short instruction sequence),
 `v.f16.widen` (half-index `0` or `1` of `(vec i16 8)` to `(vec f32 4)`), `v.f16.narrow` (two `(vec f32 4)`
 halves to `(vec i16 8)`), `v.broadcast`, `v.cmpeq` and `v.cmpgt` (ordered IEEE-754 equality / greater-than
 on `f32`/`f64` where NaN yields `0`, signed comparison on integer lanes, producing canonical all-1s / all-0s
@@ -712,10 +714,11 @@ The register allocator and frame builder implement R1-R4; the front end never th
   frame, any of which may hold a caller's `r12`/`r13`), so no function may read stack bytes it has not
   written since `sub rsp` allocated them, by any load, `pop` or `lock xadd`/`xchg`/`cmpxchg` and on any
   path, load through a SIB or unknown-offset frame address, or load its caller's frame above the return
-  address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is the
-  integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2490), whose
-  8-byte load of a high lane runs past the end of the staged 16-byte vector: its next instruction must be a
-  `shl` that discards every such byte, and an ALU instruction must rewrite the flags (whose `CF`, and the
+  address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is an
+  8-byte load of a high integer lane that runs past the end of a staged 16-byte vector
+  ([`xa-be-x64-emit-v-extract-mem`](../src/be/x64/xa_be_x64_isel_b.aln#L2495) loads the 8-byte half that holds the
+  lane, so it does not need it): its next instruction must be a `shl` that discards every such byte,
+  and an ALU instruction must rewrite the flags (whose `CF`, and the
   `OF` a multi-bit shift leaves undefined, may hold such a bit) before anything reads them or control leaves
   the block. Its no-heap-regs callee proof accepts a header prologue wherever the function pushes it (behind
   the entry stack and fuel guards that guard sinking leaves in front of the frame push, after a

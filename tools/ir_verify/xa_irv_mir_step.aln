@@ -2441,8 +2441,8 @@
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
          ((not (and (fx> alen 0) (fixnump (car ins)) (fx>= (car ins) 0)
-                    (or (fx<= (car ins) 454) (fx= (car ins) 476) (fx= (car ins) 477))))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..454, 476..477): "
+                    (or (fx<= (car ins) 454) (and (fx>= (car ins) 476) (fx<= (car ins) 478)))))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..454, 464..471 (Alien-S only), 476..478): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

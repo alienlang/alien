@@ -254,9 +254,9 @@
                               "--allow-static-mut" "--allow-bounded-recursion") allow))))
     (list (funcall argv "x86-64-linux" (list "--allow-crc32" "--allow-syscall" "--allow-tls"))
           (funcall argv "x86-64-none" (list "--allow-crc32" "--allow-syscall" "--allow-priv-isa"))
-          (funcall argv "aarch64-linux" (list "--allow-crc32" "--allow-syscall" "--allow-tls"))
-          (funcall argv "aarch64-none" (list "--allow-crc32" "--allow-syscall" "--allow-priv-isa"))
-          (funcall argv "wasm32-none" (list "--allow-wasm-grow" "--allow-wasm-atomics")))))
+          (funcall argv "aarch64-linux" (list "--allow-crc32" "--allow-syscall" "--allow-tls" "--a64-i8mm"))
+          (funcall argv "aarch64-none" (list "--allow-crc32" "--allow-syscall" "--allow-priv-isa" "--a64-i8mm"))
+          (funcall argv "wasm32-none" (list "--allow-wasm-grow" "--allow-wasm-atomics" "--wasm-relaxed-simd")))))
 
 ;; Result of the first command that succeeds, else of the first command (first is nil until one has run).
 (def- first-ok ((cmds (list (list str))) (first any)) -> any !exec

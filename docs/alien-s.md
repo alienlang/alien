@@ -1088,6 +1088,26 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         runtime dispatch, the host can select that object using the Linux `AT_HWCAP`
         `ASIMDDP` bit. The default `--no-a64-dotprod` keeps the object baseline-compatible.
         The compiler rejects combining the two DotProd flags.
+      - Pairwise int8 dot products: `(v128-sdot-pairs-i8->i32 acc a b)` and
+        `(v128-udot-pairs-u8->i32 acc a b)` add byte products `2k`, `2k+1`, `2k+8` and `2k+9` to lane `k`,
+        modulo 2^32. Baseline AArch64 needs four instructions (`SMULL`, `SADALP`, `SMULL2`, `SADALP`) instead of
+        the six of `v128-sdot-i8->i32`, whose lanes hold products `4k` to `4k+3`. The sum over all lanes is the
+        same as long as no lane overflows, so prefer this form when only `v128-reduce-add-i32` reads the
+        accumulator. With `--a64-dotprod`, `v128-sdot-i8->i32` is one instruction and is the better choice.
+      - Int8 matrix product: `(v128-smmla-i8->i32 acc a b)` treats `a` and `b` as two rows of eight signed bytes and
+        adds the four row dots to `acc` in the order `a0*b0`, `a0*b1`, `a1*b0`, `a1*b1`, modulo 2^32. It works on
+        every target. `--a64-i8mm` selects the ARMv8.6-A `SMMLA` instruction, and the host must then check the Linux
+        `AT_HWCAP2` `I8MM` bit before calling the object. A leaf with `(attrs i8mm)` does not compile without the flag.
+      - Relaxed dot products, on `wasm32-none` with `--wasm-relaxed-simd` only:
+        `(v128-relaxed-dot-i8-i7->i16 a b)` and `(v128-relaxed-dot-add-i8-i7->i32 acc a b)`. The result is
+        engine-dependent when a byte of `b` has its top bit set. The object records the `relaxed-simd` feature, and a
+        leaf with `(attrs wasm-relaxed-simd)` does not compile without the flag.
+      - Integer lanes: `v128-<i8x16|i16x8|i32x4>-<add|sub|min|max|eq|gt|lt>`,
+        `v128-<i16x8|i32x4>-<mul|shl|ashr|lshr>`, `v128-i32x4-addp`, unsigned `v128-<u8x16|u16x8|u32x4>-<gt|lt>` and
+        `v128-<u16x8|u32x4>-<min|max>`. Arithmetic wraps, comparisons give all-ones or all-zeros lanes, and a shift
+        count is a literal from 0 to the lane width minus 1.
+      - Integer and float lanes: `v128-i32x4->f32x4` rounds to nearest, ties to even. `v128-f32x4->i32x4` rounds the same way,
+        saturates out-of-range lanes, and gives 0 for NaN.
       - Reductions: `v128-reduce-add-f32` sums adjacent pairs before adding the two results,
         `v128-reduce-{min,max}-f32` propagate NaN, and `v128-reduce-add-i32` returns
         the exact signed sum as `i64` using AArch64 `SADDLV`. The sign and payload of a
@@ -1103,6 +1123,14 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         (`--verify-wasm-fs`). On `wasm32-none`, `f64->i64` / `f32->i64` use guarded total truncation
         returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without trapping (matching x86-64
         and AArch64 bit-for-bit).
+    - `(prefetch-read buf idx)` hints that element `idx` of a slice or pointer will be read soon. It never traps and is not
+      bounds-checked, so `idx` may lie past the end. It is `PRFM PLDL1KEEP` on AArch64, `PREFETCHT0` on x86-64, and nothing on
+      `wasm32-none`.
+    - At `-O2`, small private `def-` helpers are inlined into their callers in the same module. A helper with vector code may
+      have up to 96 instructions before optimization, any other helper up to 24, and a caller without vector code takes only
+      vector helpers. Functions that use a `local-buf`, take part in recursion, or have their address taken are left alone.
+      On x86-64, so is a caller that would still make a call afterwards, because a call loses every vector register.
+      The CPU checks for AVX2 and AVX-512 code run on the module before any helper is inlined.
     - At `-O2` (excluding `-Os`), general-purpose loop check hoisting (LICM) lifts loop-invariant pointer-NULL
       and slice-length guards plus range-proven monotonic affine bounds and index-overflow checks
       (`c0 + k * stride`, including strided `v128` loops) once into a pure, side-effect-free loop preheader

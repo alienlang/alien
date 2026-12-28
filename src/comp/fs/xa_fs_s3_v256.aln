@@ -1119,10 +1119,10 @@
 ;; `v512` callee with vectors either.
 (def xa-s3-v256-inline-ok-p (c e)
   (cond ((not (xa-s3-v512-fn-p c)) (not (xa-s3-v512-fn-p e)))
-        ((xa-y-avx2-p e) (and (xa-s3-v512-fn-p e) (xa-y-avx2-p c)))
-        (t (or (not (xa-s3-v512-fn-p e)) (not (xa-y-avx2-p c))))))
+        ((xa-s3-v256-avx2-p e) (and (xa-s3-v512-fn-p e) (xa-s3-v256-avx2-p c)))
+        (t (or (not (xa-s3-v512-fn-p e)) (not (xa-s3-v256-avx2-p c))))))
 ;; True when `fn` uses the AVX2 surface: a contract, a flag read, or 256-bit values outside a `v512` function.
-(def- xa-y-avx2-p (fn)
+(def xa-s3-v256-avx2-p (fn)
   (or (xa-s3-v256-pre-p fn) (fx> (map-len (xa-y-wide-map fn)) 0) (xa-y-flag-blks-p (xa-air-fn-blocks fn) 0 0)))
 ;; True when some instruction from `bs[b]`'s `i`-th on reads the AVX2 flag, or probes the CPU for it.
 (def- xa-y-flag-blks-p (bs b i)

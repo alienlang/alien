@@ -429,7 +429,7 @@
            180 181 182 183 184 185 186 191 192 193 194 195 198 199 200 201 202 203 204 205
            206 207 208 209 217 218 219 220 221 222 224 233 235 236 238 239 240 241 242 249
            250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 267 279 280 281
-           282 283 284 285 286 287 288 384 385 386 387 392 410 413 414 415 416 417 418 447 448 449 450 451 452 453 454)
+           282 283 284 285 286 287 288 384 385 386 387 392 410 413 414 415 416 417 418 447 448 449 450 451 452 453 454 478)
           t)
          (else nil))))))
 
@@ -474,7 +474,7 @@
       fmov-dd fmov-ss fmov-dx fmov-xd fmov-sx fmov-xs fmov-di fmov-si scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs
       fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s
-      dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex
+      dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex prfm
       b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret brk)
      t)
     (else nil)))
@@ -500,7 +500,7 @@
                  stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
                  ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
                 (xav-fs-p3-a64-rbit (xav-i3 ins)))
-               ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau
+               ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl msr-sysreg prfm dc-cvac dc-civac dc-ivac ic-ivau
                  tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr wfi align32
                  b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret brk br)
                 0)
@@ -2300,7 +2300,7 @@
         fmov-dd fmov-ss fmov-dx fmov-xd fmov-sx fmov-xs fmov-di fmov-si scvtf-dx fcvtzs-xd fcvt-ds fcvt-sd fcvt-sh fcvt-hs
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s cnt-8b addv-8b
-        dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex svc
+        dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb yield clrex svc prfm
         mrs-sysreg msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr)
        nil)
       ((add-ext sub-ext and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0)

@@ -1752,8 +1752,8 @@
 
 ;; Lower `v.*` SIMD freestanding AIR-L instruction onto `acc`.
 (def- xa-fs-wasm-emit-inst-v (op args d0 dt fx acc)
-  (if (xa-s3-v128-air-op-p op)
-    (xa-s3-v128-wasm-emit op args d0 dt fx acc)
+  (if (or (xa-s3-v128-air-op-p op) (equal op "v.neon"))
+    (if (equal op "v.neon") (xa-s3-neon-wasm-emit args d0 fx acc) (xa-s3-v128-wasm-emit op args d0 dt fx acc))
     (case (if (fx> (len op) 2) (char-code-at op 2) 0)
       (108 (if (equal op "v.load") (xa-fs-wasm-emit-vmem op args d0 fx acc) (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
       (98 (if (equal op "v.broadcast") (xa-fs-wasm-emit-vbcast args d0 dt fx acc) (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
@@ -2348,7 +2348,7 @@
 (def- xa-fs-wasm-vts-fflags (vts ff)
   (if (null vts) ff (xa-fs-wasm-vts-fflags (cdr vts) (fxor ff (xa-fs-wasm-vt-fflag (car vts))))))
 
-;; Update FP/SIMD feature bits and mark signed-dot scratch use with bit 8.
+;; Update FP/SIMD feature bits, marking signed-dot scratch use with bit 8 and a relaxed dot with bit 16.
 (def- xa-fs-wasm-op-fflags (op args dt amap ff)
   (cond
     ((equal op "l.cvt.i64.f64") (fxor ff 1))
@@ -2360,7 +2360,7 @@
                       (and (eq (xa-air-v-op-tag b) 'var) (equal (get amap (xa-air-v-op-arg1 b)) "f32")))))
        (fxor ff (if f32p 2 1))))
     ((equal op "v.reduce") (fxor ff 5))
-    ((equal op "v.sdot") (fxor ff 12))
+    ((equal op "v.sdot") (fxor ff 12)) ((and (equal op "v.neon") (string-eq-at (xa-air-v-op-arg1 (car args)) 0 "rdot.")) (fxor ff 20))
     ((and (fx> (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)) (fxor ff 4))
     (t ff)))
 
@@ -2493,7 +2493,7 @@
                (xa-fs-wasm-vts-fflags pvts (xa-fs-wasm-vts-fflags rvts 0))))
          (n0 (nth 0 sr))
          (commit-sp (and (fx> fsz 0) (nth 9 sr)))
-         (has-simd (not (fx= (fxand (nth 10 sr) 4) 0)))
+         (has-simd (cond ((not (fx= (fxand (nth 10 sr) 16) 0)) 'relaxed) (t (not (fx= (fxand (nth 10 sr) 4) 0)))))
          (bidx0 (nth 6 sr)) (bparams0 (nth 7 sr))
          (preds0 (xa-fs-wasm-preds blks0 0 nb bidx0 (map)))
          (opt-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))

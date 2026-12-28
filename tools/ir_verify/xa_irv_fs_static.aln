@@ -1326,6 +1326,7 @@
                       (xav-sd-mem st (nth 0 sib) (nth 1 sib) (xav-sd-pow2 (nth 2 sib)) (nth 3 sib) (nth 4 sib) sk
                         (if (or load-p xmm-p) nil (list vr)) (if (and load-p (not xmm-p)) (list (nth 1 ins)) nil)
                         (xav-sd-x64-load-v op) xmm-p nil ctx)))
+                   ((equal op 478) (cons st ""))
                    ((and (equal op 477) (fixnump d)) (xav-sd-desc st b d w ctx))
                    ((and (fx>= k 1) (fx<= k 5))
                     ;; `kr` may keep its old value: `or r32, [m]`, `rax` after a successful `cmpxchg`, or the upper bits of an
@@ -1516,7 +1517,8 @@
       (ldp-post (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 0 t ctx))
       (stp-off (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 1 nil ctx))
       (ldp-off (xav-sd-a64-pair st i1 i2 i3 (fx* 8 i4) 0 nil ctx))
-      ((lbl nop align32 dmb-ish dmb-ishld dsb-ish isb) (cons st ""))
+      ;; A prefetch only reads its address, transfers no data and cannot fault, so a tracked pointer may be prefetched.
+      ((lbl nop align32 dmb-ish dmb-ishld dsb-ish isb prfm) (cons st ""))
       (else (xav-sd-a64-mem st ins rows ctx)))))
 
 ;; Modeled AArch64 integer ALU results (register 31 reads as XZR).

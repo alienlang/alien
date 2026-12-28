@@ -168,7 +168,7 @@
          (if (null rest) (error "freestanding: missing value for --allow-extern-object")
            (xa-fs-parse-cli (cdr rest) (put opts "allow-extern-object-rev"
              (cons (car rest) (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil))))))
-        ((or (equal a "--allow-static-mut") (equal a "--allow-tls") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics") (equal a "--tsan-atomics") (equal a "--emit-leaf-sigs") (equal a "--allow-extern-c"))
+        ((or (equal a "--allow-static-mut") (equal a "--allow-tls") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics") (equal a "--tsan-atomics") (equal a "--emit-leaf-sigs") (equal a "--allow-extern-c") (equal a "--a64-i8mm") (equal a "--wasm-relaxed-simd"))
          (xa-fs-parse-cli rest (put opts (sub a 2 (len a)) t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
         ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
@@ -424,7 +424,7 @@
 
 ;; True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence/alloca/div allowlist.
 (def- xa-fs-air-op-base-p (op)
-  (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.sdiv l.srem l.udiv l.urem l.alloca l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd l.xbor l.xband l.fence "))
+  (xa-set-has op " l.add l.sub l.mul l.umulh l.mulh l.sdiv l.srem l.udiv l.urem l.alloca l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd l.xbor l.xband l.fence l.prefetch "))
 
 ;; Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, Apple EL1 exclusion, and AArch64 sysreg/imm4 rules.
 (def- xa-fs-audit-lisa (ins fn-nm isa allow-priv-p apple-p)
@@ -580,7 +580,7 @@
   (case op
     ((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
       38 39 40 41 42 43 44 45 51 52 56 57 58 61 62 63 64 65 66 67 72 73 74 75 76 77 78 120 135 136 137 138
-      139 140 141 142 143 144 145 146 147 148 163 183 186 187 188 189 190 191 207 238 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391 440 441 442 443 444 445 446) t)
+      139 140 141 142 143 144 145 146 147 148 163 183 186 187 188 189 190 191 207 238 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 388 389 390 391 440 441 442 443 444 445 446 478) t)
     (else nil)))
 
 ;; True when x86-64 opcode `op` is in the opt-in `--allow-priv-isa` lowering matrix (`68`, `103`, `104`, `227..237`, `421..439`).
@@ -791,7 +791,7 @@
       ldar-h stlr-h ldaxr-h stlxr-h ldar-b stlr-b ldaxr-b stlxr-b clrex
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-      dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk
+      dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy brk prfm
       b b-far bl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret) t)
     (else (xa-fs-a64-ord-atomic-p op))))
 ;; True when AArch64 opcode `op` is in the opt-in `--allow-fp-simd` ARMv8 FP/NEON/popcnt matrix.
@@ -809,7 +809,7 @@
       (svc '(0 1 2 3 4 5 8))
       ((cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cset movz movk movn adr-lbl
         cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0
-        dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is mrs-sysreg msr-sysreg fmov-xd)
+        prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is mrs-sysreg msr-sysreg fmov-xd)
        (list (nth 1 ins)))
       (fmov-dx (list (nth 2 ins)))
       ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32
@@ -846,7 +846,7 @@
         stur-x stur-w stur-h stur-b str-x str-w str-h str-b str-rx str-rw str-rh str-rb
         stp-pre stp-off stlr-x stlr-w stlr-h stlr-b
         dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy dsb-ish dsb-ishst isb wfi wfe tlbi-vmalle1 tlbi-vmalle1is tlbi-vae1 tlbi-vae1is msr-daifset msr-daifclr clrex brk msr-sysreg
-        dc-cvac dc-civac dc-ivac ic-ivau fmov-dx cnt-8b addv-8b) nil)
+        prfm dc-cvac dc-civac dc-ivac ic-ivau fmov-dx cnt-8b addv-8b) nil)
       ((hvc smc) '(0 1 2 3))
       (svc '(0))
       ((ldp-post ldp-off) (list (nth 1 ins) (nth 2 ins)))
@@ -2516,7 +2516,7 @@
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
          (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
-         (lmod1 (if (and o2-p (not opt-size)) (car (xa-fs-s3-licm-mod lmod0)) lmod0)))
+         (lmod1 (if (and o2-p (not opt-size)) (xa-fs-s3-loop-mod lmod0 (not (or is-x64 is-wasm)) is-wasm) lmod0)))
     (if (and o2-p (not is-wasm))
       (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
       lmod1)))
@@ -2538,16 +2538,14 @@
 (def xa-fs-compile-cli (av) (!io !fs !try)
   (let* ((opts (xa-fs-parse-cli av (map)))
          (cfg (xa-fs-validate-opts opts))
-         (td (vec-ref cfg 0))
-         (isa (vec-ref cfg 1))
-         (is-x64 (vec-ref cfg 2))
+         (td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2))
          (is-wasm (equal isa "wasm32"))
          (fpath (vec-ref cfg 3))
          (sym-pfx (vec-ref cfg 11)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
-         (forms (xa-s3-v512-gate-forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)) isa td allow-fp))
+         (forms (xa-s3-neon-gate (xa-s3-v512-gate-forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)) isa td allow-fp) (xa-s3-neon-feats opts isa) is-wasm))
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (vec-ref cfg 48) (map) nil nil))
          (structs (car meta))
          (leaves (cdr meta))
@@ -2575,7 +2573,8 @@
          (routines (xa-s3-v512-add-probe (car exp-r) pmode)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
-         (lmodr (xa-fs-opt-lmod-raw m0 o2-p opt-size is-x64 is-wasm)) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
+         (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 m0 leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves) (cons m0 leaves)))
+         (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 is-wasm)) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
          (priv-m (xa-fs-audit-lmod lmod0 isa (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves (map))) (vec-ref cfg 42)) (nth 3 ro-pack)

@@ -554,15 +554,15 @@
     (xav-nhr-entry fname
       (xav-nhr-exp (append '(nhr23 (2 12 5 -16) (2 13 5 -24) (1 4 5)) tail) nil))))
 
-;; Framed no-heap-regs fixture shaped like xa-be-x64-emit-v-extract-mem: xmm15 saved at [rsp], zeroed and staged at
-;; [rbp-48] (`mid` starts at index 9; the bytes [rbp-32, rbp-24) above the vector were never written), then `mid`, the
-;; xmm15 restore, `add rsp, 16` (which rewrites the flags) and the epilogue.
+;; Framed no-heap-regs fixture for a lowering that borrows an XMM temporary: xmm14 saved in its frame slot [rbp-80], zeroed
+;; and staged at [rbp-48] (`mid` starts at index 9; the bytes [rbp-32, rbp-24) above the vector were never written), then
+;; `mid`, the xmm14 restore, a `test` that rewrites the flags and the epilogue.
 (def- xav-pol-nhr-lane-dump ((fname str) (mid list)) -> list
   (xav-pol-dump fname 0
     (xav-nhr-entry fname
       (xav-nhr-exp
-        (append '(pro0 (12 4 40) (12 4 16) (98 4 0 15) (168 15 15) (98 5 -48 15))
-                (append mid '((97 15 4 0) (11 4 16) (1 0 11) epi)))
+        (append '(pro0 (12 4 72) (168 14 14) (98 5 -80 14) (168 14 14) (98 5 -48 14))
+                (append mid '((97 14 5 -80) (28 11 11) (1 0 11) epi)))
         nil))))
 
 ;; S1 no-heap-regs dead stack bytes (R170 HIGH-1): pop, add rsp and `mov rsp, rbp` free stack bytes that still hold a
@@ -644,7 +644,11 @@
       ("jo-after-sar" "xfn_s1n102" ((2 11 5 -36) (34 11 32) (36 11 32) (5 "o" 99) (0 99)) (12 "o" b59))
       ("cmov-after-shl" "xfn_s1n103" ((2 11 5 -36) (34 11 32) (76 "e" 0 11) (36 11 32)) (9 dead))
       ("jcc-before-cmp" "xfn_s1n104" ((2 11 5 -36) (34 11 32) (5 "e" 99) (10 11 0) (0 99) (36 11 32)) (9 dead))
-      ("adc-before-cmp" "xfn_s1n105" ((2 11 5 -36) (34 11 32) (29 0 0) (10 11 0) (36 11 32)) (9 dead)))))
+      ("adc-before-cmp" "xfn_s1n105" ((2 11 5 -36) (34 11 32) (29 0 0) (10 11 0) (36 11 32)) (9 dead)))
+    ;; S1-N125 / S1-N126: the load of i16 lane 7 or i8 lane 15 at its own offset, with no flag rewrite before the return
+    (xav-nhr-rows "s1-neg-nhr-lane-" neg-s
+      ("i16-flags-live-at-ret" "xfn_s1n125" (pro0 (12 4 24) (168 15 15) (98 5 -32 15) (2 11 5 -18) (34 11 48) (36 11 48) (1 0 11) epi) (7 dead))
+      ("i8-flags-live-at-ret" "xfn_s1n126" (pro0 (12 4 24) (168 15 15) (98 5 -32 15) (2 11 5 -17) (34 11 56) (36 11 56) (1 0 11) epi) (7 dead)))))
 
 ;; Positive twins of S1-N75..S1-N97: a no-heap-regs function may read stack bytes it rewrote since allocating them (a
 ;; qword imm, both arms of a join, two dwords, the byte it stored, a 16-byte XMM store) or its own push, and the x64
@@ -675,7 +679,13 @@
       ("i32" "xfn_s1p20" ((2 11 5 -36) (34 11 32) (36 11 32)))
       ("i16" "xfn_s1p21" ((2 11 5 -34) (34 11 48) (36 11 48)))
       ("u8" "xfn_s1p22" ((2 11 5 -33) (34 11 56) (35 11 56)))
-      ("cmp-rewrites-flags" "xfn_s1p23" ((2 11 5 -36) (34 11 32) (1 9 11) (10 9 0) (36 11 32))))))
+      ("cmp-rewrites-flags" "xfn_s1p23" ((2 11 5 -36) (34 11 32) (1 9 11) (10 9 0) (36 11 32))))
+    ;; S1-P29 / S1-P30 / S1-P31: what xa-be-x64-emit-v-extract-mem emits for i16 lanes 7 and 5 and i8 lane 15, a load of the
+    ;; high half of the vector, which needs no flag rewrite
+    (xav-nhr-rows "s1-pos-nhr-lane-half-" pos-s
+      ("i16-7" "xfn_s1p29" (pro0 (12 4 24) (168 15 15) (98 5 -32 15) (2 11 5 -24) (36 11 48) (1 0 11) epi))
+      ("i16-5" "xfn_s1p30" (pro0 (12 4 24) (168 15 15) (98 5 -32 15) (2 11 5 -24) (34 11 32) (36 11 48) (1 0 11) epi))
+      ("i8-15" "xfn_s1p31" (pro0 (12 4 24) (168 15 15) (98 5 -32 15) (2 11 5 -24) (36 11 56) (1 0 11) epi)))))
 
 ;; Neon-Rev R189 scope seals: a framed `0x5A5A5A__` push-i binds r12/r13 to its frame only in a mir-nhr function (a
 ;; header elsewhere, or an invalid sentinel, is refused, never a slot count), and EVERY function may load only stack

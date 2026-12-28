@@ -801,7 +801,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
   fails closed on FPU state transfer and FP-control instructions (`stmxcsr`, `ldmxcsr`, `fxsave64`, `xsave64`, and
   AArch64 FPCR/FPSR `mrs`/`msr`). Boot code must still enable the relevant CPU state before using the transfer
   primitives.
-- **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..477` (with `455..475` reserved, excluding COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
+- **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..478` (with `455..475` reserved, excluding COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
 
 ### Bounded Core Model Comparisons
 

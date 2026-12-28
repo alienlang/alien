@@ -666,8 +666,8 @@
                    "(\"xfn:fpe_leave_only\" 0 0 t\n(\n(0 \"xfn:fpe_leave_only\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n")
       xf "ldmxcsr missing dominating validated MXCSR")
     (s8d-forge irv td "d2_x64_forge_isr_mode" (s8d-rep1 xm "(\"xfn:fpe_enter_only\" 0 0 t\n" "(\"xfn:fpe_enter_only\" 0 0 isr\n") xf "stmxcsr/ldmxcsr forbidden inside (attrs isr)")
-    (s8d-forge irv td "d2_x64_forge_reserved_455" (s8d-rep1 xm "(476 1 0)" "(455 1 0)\n(476 1 0)") xf "0..454, 476..477")
-    (s8d-forge irv td "d2_x64_forge_reserved_475" (s8d-rep1 xm "(476 1 0)" "(475 1 0)\n(476 1 0)") xf "0..454, 476..477")
+    (s8d-forge irv td "d2_x64_forge_reserved_455" (s8d-rep1 xm "(476 1 0)" "(455 1 0)\n(476 1 0)") xf "0..454, 464..471")
+    (s8d-forge irv td "d2_x64_forge_reserved_475" (s8d-rep1 xm "(476 1 0)" "(475 1 0)\n(476 1 0)") xf "0..454, 464..471")
     (s8d-forge irv td "d2_a64_forge_fpe_fpcr" (s/replace-all am "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)") af "MSR FPCR missing dominating guarded-buffer reserved-bit")
     (s8d-forge irv td "d2_a64_forge_fpe_fpsr_off24" (s8d-rep1 am "(str-x 17 16 8)" "(str-x 17 16 24)") af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
     (s8d-forge irv td "d2_a64_forge_fpe_enter_noguard"

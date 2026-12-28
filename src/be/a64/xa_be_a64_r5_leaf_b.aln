@@ -2190,7 +2190,7 @@
              (case op ((stp-pre ldp-post stp-d-pre ldp-d-post stp-q-pre ldp-q-post
                         dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb
                         ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
-                        ldxr-x ldxr-w ldxr-h ldxr-b clrex msr-tpidr msr-sysreg dc-cvau dc-cvac dc-civac dc-ivac ic-ivau) t)
+                        ldxr-x ldxr-w ldxr-h ldxr-b clrex msr-tpidr msr-sysreg dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau) t)
                (else nil)))
          (xa-be-a64-peep-opt-fwd-stack-loop rest nil (cons ins acc) chg))
         ;; 64-bit GPR load from [x29|sp, #off]

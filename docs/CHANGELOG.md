@@ -422,6 +422,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AArch64 uses baseline NEON by default and emits `SDOT` and `UDOT` with `--a64-dotprod`.
   x86-64 and Wasm32 use packed SIMD for dot products, widening, and widening conversions.
 
+- Typed Alien-S `v128` gains integer lane arithmetic, comparisons, min/max, immediate shifts, `i32x4`/`f32x4`
+  conversions, an int8 matrix product, a pairwise int8 dot product, and `prefetch-read` on x86-64, AArch64, and Wasm32.
+  `--a64-i8mm` selects `SMMLA`, and `--wasm-relaxed-simd` permits the Wasm relaxed dot products.
+  The pairwise dot takes 4 AArch64 instructions per 16 bytes, where `v128-sdot-i8->i32` takes 6.
+- Typed Alien-S `-O2` now inlines small private helpers and hoists checks out of loops with a look-ahead test such as
+  `(<= (+ i 8) n)`. A 1,024-element `v128` FP32 dot runs 2.2x fewer AArch64 instructions (3,730 to 1,712).
+- On x86-64, vector reductions, lane operations, and `v.sdot` now save borrowed XMM registers in the frame. `--verify-ir`
+  therefore accepts them in a function whose calls pass arguments on the stack. Inlining on x86-64 skips a caller that
+  would still make a call. An unguarded call to an `(attrs avx2-fma)` or `(attrs avx512)` leaf is refused before it can
+  be inlined.
 - **Windows ACR reads across many sockets:** A new parity suite,
   [`win64_multi_socket_parity_test.aln`](../tests/multi_target/win64_parity_core/win64_multi_socket_parity_test.aln), checks one
   actor that holds up to 80 sockets while data and stream ends arrive on those it is not waiting on. Reads that timed out

@@ -1289,7 +1289,9 @@
                (xa-be-x64-simd-lane-step opstr ety off tmp0 tmp1 tmp2 tx t2 st))))
       (xa-be-x64-simd-lane-loop opstr ety (fx+ idx 1) lanes eb tmp0 tmp1 tmp2 tx t2 st1))))
 
-;; Spill vector inputs into tmp0..tmp2, run scalar lane-by-lane emulation, and reload the 128-bit result.
+;; Spill vector inputs into tmp0..tmp2, run scalar lane-by-lane emulation, and reload the 128-bit result. A borrowed XMM
+;; register is saved in a free frame slot, never at rsp, where a function with stack arguments for its calls keeps them. Integer
+;; lanes never use t2, and float lanes have no third operand, so tmp2 is free for it.
 (def- xa-be-x64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info vty))
          (ety (nth 0 vi))
@@ -1297,7 +1299,7 @@
          (eb (nth 2 vi))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
-         (tmp2 (xa-be-x64-fr-tmp2 fr))
+         (tmp2 (xa-be-x64-fr-tmp2 fr)) (tmp3 (xa-be-x64-fr-tmp3 fr))
          (bx (if (and (not (null op-b)) (eq (xa-air-v-op-tag op-b) 'var))
                (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr))
                -1))
@@ -1307,9 +1309,9 @@
          (tx (xa-be-x64-pick-xmm-temp fr (list bx cx)))
          (t2 (xa-be-x64-pick-xmm-temp fr (list tx bx cx)))
          (is-fl (or (equal ety "f64") (equal ety "f32")))
-         ;; Save tx, t2 (if float) and rax (if int) on stack cleanly before staging into tmp0/1/2
-         (s0 (xa-be-x64-emit-seq (list (list 12 4 32) (list 98 4 0 tx) (list 98 4 16 t2)) st))
-         (s1 (if is-fl s0 (xa-be-x64-emit (list 18 0) s0)))
+         ;; Save tx, then t2 (if float) or rax (if int), before staging into tmp0/1/2
+         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp3 tx st))
+         (s1 (if is-fl (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 t2 s0) (xa-be-x64-emit (list 18 0) s0)))
          (s2 (->> s1
                (xa-be-x64-load-op-xmm op-a tx loc-map vmap fr data-map)
                (xa-be-x64-emit (list 98 5 tmp0 tx))
@@ -1319,8 +1321,8 @@
                (xa-be-x64-emit (list 98 5 tmp2 tx)
                  (xa-be-x64-load-op-xmm op-c tx loc-map vmap fr data-map s2))))
          (s4 (xa-be-x64-simd-lane-loop opstr ety 0 lanes eb tmp0 tmp1 tmp2 tx t2 s3))
-         (s5 (if is-fl s4 (xa-be-x64-emit (list 19 0) s4)))
-         (s6 (xa-be-x64-emit-seq (list (list 97 t2 4 16) (list 97 tx 4 0) (list 11 4 32)) s5))
+         (s5 (if is-fl (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp2 s4) (xa-be-x64-emit (list 19 0) s4)))
+         (s6 (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp3 s5))
          ;; Note: result sits in [rbp+tmp0]; load via tx unless dst is xmm
          (dx (xa-be-x64-op-xmm-id d0-xloc)))
     (if (fx>= dx 0)
@@ -1331,14 +1333,14 @@
 ;; operands or destination are spilled on the stack or when `ALIEN_NO_AVX2=1`).
 (def xa-be-x64-emit-v-select (d0-xloc args loc-map vmap fr data-map st)
   (let* ((op-m (nth 0 args)) (op-t (nth 1 args)) (op-f (nth 2 args))
-         (tmp0 (xa-be-x64-fr-tmp0 fr)) (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (tmp0 (xa-be-x64-fr-tmp0 fr)) (tmp1 (xa-be-x64-fr-tmp1 fr)) (tmp2 (xa-be-x64-fr-tmp2 fr)) (tmp3 (xa-be-x64-fr-tmp3 fr))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
          (mx (xa-be-x64-op-xmm-reg op-m loc-map vmap fr))
          (tx-op (xa-be-x64-op-xmm-reg op-t loc-map vmap fr))
          (fx-op (xa-be-x64-op-xmm-reg op-f loc-map vmap fr))
          (tx (xa-be-x64-pick-xmm-temp fr (list dx mx tx-op fx-op)))
          (t2 (xa-be-x64-pick-xmm-temp fr (list dx tx mx tx-op fx-op)))
-         (s0 (xa-be-x64-emit-seq (list (list 12 4 32) (list 98 4 0 tx) (list 98 4 16 t2)) st))
+         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp3 t2 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx st)))
          (s1 (->> s0
                (xa-be-x64-load-op-xmm op-m tx loc-map vmap fr data-map)
                (xa-be-x64-emit (list 98 5 tmp0 tx))
@@ -1351,7 +1353,7 @@
                (xa-be-x64-emit (list 97 t2 5 tmp1))
                (xa-be-x64-emit (list 83 tx t2))
                (xa-be-x64-emit (list 98 5 tmp0 tx))))
-         (s2 (xa-be-x64-emit-seq (list (list 97 t2 4 16) (list 97 tx 4 0) (list 11 4 32)) s1)))
+         (s2 (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2 (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp3 s1))))
     (if (fx>= dx 0)
       (xa-be-x64-emit (list 97 dx 5 tmp0) s2)
       (xa-be-x64-mov-xloc d0-xloc (cons 'mem-simd tmp0) fr s2))))
@@ -1615,6 +1617,7 @@
          (is-fl (or (equal ety "f64") (equal ety "f32")))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (tmp2 (xa-be-x64-fr-tmp2 fr))
          (tx (if (fx>= (xa-be-x64-op-xmm-id d0-xloc) 0)
                (xa-be-x64-op-xmm-id d0-xloc)
                (xa-be-x64-pick-xmm-temp fr nil))))
@@ -1622,16 +1625,16 @@
       (is-fl
        (let* ((dx (xa-be-x64-op-xmm-id d0-xloc))
               (t2 (xa-be-x64-pick-xmm-temp fr (list tx)))
-              (s0 (if (fx< dx 0) (xa-be-x64-emit (list 98 5 tmp1 tx) st) st))
+              (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 tx st) st))
               (s1 (->> s0
-                    (xa-be-x64-emit-seq (list (list 12 4 16) (list 98 4 0 t2)))
+                    (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 t2)
                     (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
                     (xa-be-x64-emit (list 98 5 tmp0 tx))))
               (s2 (if (equal ety "f32") (xa-be-x64-emit (list 116 tx tx) s1) s1))
               (s3 (xa-be-x64-simd-red-float-loop rop ety 1 lanes eb tmp0 tx t2 s2))
               (s4 (if (equal ety "f32") (xa-be-x64-emit (list 117 tx tx) s3) s3))
-              (s5 (xa-be-x64-store-xmm d0-xloc tx fr (xa-be-x64-emit-seq (list (list 97 t2 4 0) (list 11 4 16)) s4))))
-         (if (fx< dx 0) (xa-be-x64-emit (list 97 tx 5 tmp1) s5) s5)))
+              (s5 (xa-be-x64-store-xmm d0-xloc tx fr (xa-be-x64-emit-xmm-tmp-rest fr t2 5 tmp2 s4))))
+         (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp1 s5) s5)))
       ;; SSE2 register horizontal sum for `(v.reduce add (vec i32 4) src)` when `src` is in XMM and `xmm15` is free.
       ((and (equal rop "add") (equal ety "i32") (fx= lanes 4) (xa-be-x64-xmm-free-p fr 15)
             (eq (xa-air-v-op-tag src-op) 'var)
@@ -1655,9 +1658,10 @@
               (rd (if (fx>= dg 0) dg (xa-be-x64-pick-gpr-temp-fr nil fr)))
               (s0 (if (fx< dg 0) (xa-be-x64-emit (list 3 5 tmp1 rd) st) st))
               (s1 (->> s0
-                    (xa-be-x64-emit-seq (list (list 12 4 16) (list 98 4 0 tx)))
+                    (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx)
                     (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
-                    (xa-be-x64-emit-seq (list (list 98 5 tmp0 tx) (list 97 tx 4 0) (list 11 4 16)))))
+                    (xa-be-x64-emit (list 98 5 tmp0 tx))
+                    (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2)))
               (s2 (cond
                     ((equal ety "i8") (xa-be-x64-emit (list 38 rd 5 tmp0) s1))
                     ((equal ety "i16")
@@ -2485,8 +2489,9 @@
 
 ;; Memory-staged `v.extract` from a source of at most 16 bytes in any location (spilled vector, integer lane, 16-byte
 ;; sub-vector): the source is staged into tmp0 through a saved XMM temp; a float lane or a 4/8/16-byte sub-vector is
-;; loaded from tmp0 into the destination through that temp, an integer lane loads 8 bytes into r11 and is
-;; sign-extended from its width (the AArch64 lowering's convention). 256-bit sources never get here (fail closed).
+;; loaded from tmp0 into the destination through that temp, an integer lane loads the 8-byte half that holds it into r11,
+;; which never reads past the staged vector, and is sign-extended from its width (the AArch64 lowering's convention).
+;; 256-bit sources never get here (fail closed).
 (def xa-be-x64-emit-v-extract-mem (src-op k d0-xloc d0-ty valtbl loc-map vmap fr data-map st)
   (let* ((sty (xa-air-v-op-type src-op valtbl))
          (svi (xa-be-x64-vec-info sty))
@@ -2497,21 +2502,21 @@
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (off (fx+ tmp0 (fx* k db)))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
-         (tx (xa-be-x64-pick-xmm-temp fr (if (fx>= dx 0) (list dx) nil)))
+         (tx (xa-be-x64-pick-xmm-temp fr (if (fx>= dx 0) (list dx) nil))) (tmp2 (xa-be-x64-fr-tmp2 fr))
          (s0 (->> st
-               (xa-be-x64-emit (list 12 4 16))
-               (xa-be-x64-emit (list 98 4 0 tx))
+               (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx)
                (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
                (xa-be-x64-emit (list 98 5 tmp0 tx))))
          (s1 (if (or vec-p (xa-be-x64-v-float-p ety))
                (let ((ld (cond ((fx= db 16) 97) ((fx= db 8) 95) ((fx= db 4) 114)
                                (t (error (cat "x64 SIMD: v.extract of a " (cat (str db) "-byte part is unsupported")))))))
                  (->> s0 (xa-be-x64-emit (list ld tx 5 off)) (xa-be-x64-store-xmm d0-xloc tx fr)))
-               (let* ((sh (fx- 64 (fx* 8 eb)))
-                      (s2 (xa-be-x64-emit (list 2 11 5 off) s0))
-                      (s3 (if (fx> sh 0) (->> s2 (xa-be-x64-emit (list 34 11 sh)) (xa-be-x64-emit (list 36 11 sh))) s2)))
+               (let* ((sh (fx- 64 (fx* 8 eb))) (pos (fxand (fx* k eb) 7)) (up (fx- sh (fx* 8 pos)))
+                      (s1a (xa-be-x64-emit (list 2 11 5 (fx- off pos)) s0))
+                      (s2 (if (fx> up 0) (xa-be-x64-emit (list 34 11 up) s1a) s1a))
+                      (s3 (if (fx> sh 0) (xa-be-x64-emit (list 36 11 sh) s2) s2)))
                  (xa-be-x64-store-gpr d0-xloc 11 s3)))))
-    (->> s1 (xa-be-x64-emit (list 97 tx 4 0)) (xa-be-x64-emit (list 11 4 16)))))
+    (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2 s1)))
 
 ;; Memory-staged `v.widen` into a destination of at most 16 bytes (f32 lanes to f64, i32 lanes to i64, sign-extended)
 ;; for operands in any location: the source is staged into tmp0 through a saved XMM temp, each low lane is
@@ -2522,19 +2527,18 @@
          (fl-p (equal (nth 0 vi) "f64"))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (tmp2 (xa-be-x64-fr-tmp2 fr))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
          (tx (xa-be-x64-pick-xmm-temp fr (if (fx>= dx 0) (list dx) nil))))
     (->>
       (->> st
-        (xa-be-x64-emit (list 12 4 16))
-        (xa-be-x64-emit (list 98 4 0 tx))
+        (xa-be-x64-emit-xmm-tmp-save fr 5 tmp2 tx)
         (xa-be-x64-load-op-xmm src-op tx loc-map vmap fr data-map)
         (xa-be-x64-emit (list 98 5 tmp0 tx)))
       (xa-be-x64-emit-v-widen-lanes 0 lanes fl-p tmp0 tmp1 tx)
       (xa-be-x64-emit (list 97 tx 5 tmp1))
       (xa-be-x64-store-xmm d0-xloc tx fr)
-      (xa-be-x64-emit (list 97 tx 4 0))
-      (xa-be-x64-emit (list 11 4 16)))))
+      (xa-be-x64-emit-xmm-tmp-rest fr tx 5 tmp2))))
 
 ;; Converts staged lanes k..lanes-1 of `xa-be-x64-emit-v-widen-mem` (4-byte sources in tmp0, 8-byte results in tmp1).
 (def- xa-be-x64-emit-v-widen-lanes (k lanes fl-p tmp0 tmp1 tx st)

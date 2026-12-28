@@ -471,6 +471,7 @@
               ((or (fx= op 435) (fx= op 436) (fx= op 437) (fx= op 438))
                (xas-mem e w st i (xad-get st (nth 1 ins)) nil 1 0 (if (fx< op 437) 512 576) (if (or (fx= op 435) (fx= op 437)) 1 0) nil nil 0 0 (not (fx= xw 0)) 0 wh))
               ((or (fx= op 430) (fx= op 431)) (xas-desc e w st i (xad-get st (nth 1 ins)) 0 10 wh))
+              ((fx= op 478) (xas-ok st w))
               ((and (fx= op 477) (fixnump d)) (xas-desc e w st i (xad-get st b) d 4 wh))
               ;; `cmp r, [b + d]` compares with the loaded word, held in temporary register 40.
               ((fx= op 388)
@@ -683,7 +684,7 @@
   (let* ((st (case (car ins) ((subs-i subs-i12 adds-i adds-i12 adds-r subs-r) (xas-prep st0 i (nth 1 ins) nil)) (else st0))) (op (car ins)) (n (xav-list-len ins)) (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil)) (i4 (if (fx>= n 5) (nth 4 ins) nil))
          (zr (equal i1 31)) (lin (lambda (va vb m k) -> vec (xas-ok (xas-put st e i1 (xas-lin va vb m k)) w))) (g (lambda (r) -> any (xas-z st e r))) (ok (lambda ((s vec)) -> vec (xas-ok s w))))
     (case op
-      ((lbl nop align align32 dmb dmb-ish dmb-ishld dmb-osh dmb-oshld dsb dsb-ish dsb-ishst dsb-sy isb yield wfi wfe clrex) (xas-ok st w))
+      ((lbl nop align align32 dmb dmb-ish dmb-ishld dmb-osh dmb-oshld dsb dsb-ish dsb-ishst dsb-sy isb yield wfi wfe clrex prfm) (xas-ok st w))
       ((svc hvc smc) (xas-syscall e w st i (not (eq op 'svc)) wh))
       (mov-rr (xas-ok (xad-set st i1 (xad-get st i2)) w))
       ((movz movn) (let ((k (* i2 (xav-sd-pow2-pub (fx* i3 16))))) (xas-ok (xas-put st e i1 (xad-k (if (eq op 'movz) k (- -1 k)))) w)))
