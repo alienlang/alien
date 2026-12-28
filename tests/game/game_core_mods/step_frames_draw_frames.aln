@@ -1,0 +1,49 @@
+;;; tests/game/game_core_mods/step_frames_draw_frames.aln -- Core step timing and frame size checks for step_frames_draw.aln.
+
+(module game_core_mods.step_frames_draw_frames
+  (import game.core_step :as gstep)
+  (import game.agin_frame :as gagin)
+  (import game.agdl_frame :as gagdl)
+  (import game.agst_frame :as gagst)
+  (import game.agmp_guard :as gguard)
+  (export check-core-step check-frames)
+
+  ;; Verify dt clamping, fixed-step counts, accumulator carry, return codes, and checkpoint cadence.
+  (def check-core-step () -> i64
+    (cond
+      ((not (fx= (gstep/ag-clamp-dt -50) 0)) 101)
+      ((not (fx= (gstep/ag-clamp-dt 16667) 16667)) 102)
+      ((not (fx= (gstep/ag-clamp-dt 999999) 100000)) 103)
+      ((not (fx= (gstep/ag-step-count 0 16667 16667 4) 1)) 104)
+      ((not (fx= (gstep/ag-step-count 0 100000 16667 4) 4)) 105)
+      ((not (fx= (gstep/ag-next-accum 0 16667 16667 4) 0)) 106)
+      ((not (fx= (gstep/ag-next-accum 0 100000 16667 4) 16666)) 107)
+      ((not (fx= (gstep/ag-step-return-code 2 0 16667 1) -2)) 108)
+      ((not (fx= (gstep/ag-u32-delta 44 4294967280) 60)) 109)
+      ((not (gstep/ag-checkpoint-due? 44 4294967280 60)) 110)
+      (t 0)))
+
+  ;; Verify AGIN, AGDL, and AGST frame sizes and the AGMP fuel, depth, and canonical f64 guards.
+  (def check-frames () -> i64
+    (cond
+      ((not (fx= (gagin/agin-expected-bytes 0) 64)) 201)
+      ((not (fx= (gagin/agin-expected-bytes 4) 128)) 202)
+      ((not (fx= (gagin/agin-expected-bytes 5) -2)) 203)
+      ((not (fx= (gagin/agin-continuation-phase 0) 1)) 204)
+      ((not (fx= (gagin/agin-continuation-phase 2) -1)) 205)
+      ((not (fx= (gagin/agin-continuation-phase 3) -1)) 206)
+      ((not (fx= (gagdl/agdl-op-fixed-bytes 1) 8)) 207)
+      ((not (fx= (gagdl/agdl-op-fixed-bytes 9) 36)) 208)
+      ((not (fx= (gagdl/agdl-text-record-bytes 0) 24)) 209)
+      ((not (fx= (gagdl/agdl-text-record-bytes 5) 32)) 210)
+      ((not (fx= (gagst/agst-expected-bytes 0 1128) 1200)) 211)
+      ((not (fx= (gagst/agst-expected-bytes 1 1128) 1728)) 212)
+      ((not (fx= (gagst/agst-expected-bytes 0 262076) -4)) 213)
+      ((not (fx= (gguard/agmp-fuel-step 100 100) -10)) 214)
+      ((not (fx= (gguard/agmp-fuel-step 100 30) 70)) 215)
+      ((not (fx= (gguard/agmp-depth-enter 32) -11)) 216)
+      ((not (fx= (gguard/agmp-total-ops-bound 250000) 250038)) 217)
+      ((gguard/agmp-sanitize-f64-unchanged? 2147483648 0) 218)
+      ((not (fx= (gguard/agmp-f64-canon-hi 2147483648 0) 0)) 219)
+      (t 0)))
+)

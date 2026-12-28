@@ -1,0 +1,38 @@
+;;; tests/game/agmp_fuzz_mods/valid_v1.aln -- Bounded AGMP v1 program synthesis for valid.aln.
+
+(module agmp_fuzz_mods.valid_v1
+  (import game.core :as gcore)
+  (export synth-expr)
+
+  ;; Generates a bounded v1 expression and returns the next RNG state.
+  (def synth-expr ((rng i64) (depth i64)) -> (pair str i64)
+    (let* ((r1 (gcore/ag-rng-next rng))
+           (k (fxmod (fxand r1 65535) (if (fx<= depth 0) 4 9))))
+      (cond
+        ((fx= k 0) (cons (cat (str (fxmod (fxand r1 255) 90)) ".5") r1))
+        ((fx= k 1) (cons (cat "(tel " (str (fxmod (fxand r1 15) 8)) ")") r1))
+        ((fx= k 2) (cons (cat "(param " (str (fxmod (fxand r1 15) 16)) ")") r1))
+        ((fx= k 3) (cons (cat "(sin " (str (fxmod (fxand r1 31) 12)) ".0)") r1))
+        ((fx= k 4)
+         (let* ((a (synth-expr r1 (fx- depth 1)))
+                (b (synth-expr (cdr a) (fx- depth 1)))
+                (op (let ((m (fxmod (fxand (cdr b) 3) 4)))
+                      (cond ((fx= m 0) "+") ((fx= m 1) "-") ((fx= m 2) "*") (t "min")))))
+           (cons (cat "(" op " " (car a) " " (car b) ")") (cdr b))))
+        ((fx= k 5)
+         (let* ((a (synth-expr r1 (fx- depth 1)))
+                (pid (fxmod (fxand (cdr a) 15) 16)))
+           (cons (cat "(set-param " (str pid) " " (car a) ")") (cdr a))))
+        ((fx= k 6)
+         (let* ((a (synth-expr r1 (fx- depth 1)))
+                (b (synth-expr (cdr a) (fx- depth 1))))
+           (cons (cat "(progn " (car a) " " (car b) ")") (cdr b))))
+        ((fx= k 7)
+         (let* ((a (synth-expr r1 (fx- depth 1)))
+                (b (synth-expr (cdr a) (fx- depth 1)))
+                (c (synth-expr (cdr b) (fx- depth 1))))
+           (cons (cat "(if (> " (car a) " 10.0) " (car b) " " (car c) ")") (cdr c))))
+        (t
+         (let* ((a (synth-expr r1 (fx- depth 1))))
+           (cons (cat "(let ((x " (car a) ")) (+ x 1.0))") (cdr a)))))))
+)

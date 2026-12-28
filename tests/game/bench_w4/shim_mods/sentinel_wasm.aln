@@ -1,0 +1,33 @@
+;;; tests/game/bench_w4/shim_mods/sentinel_wasm.aln -- Sentinel Wasm module bytes for the worker-mutant killers.
+
+(module bench_w4.shim_mods.sentinel_wasm
+  (export sentinel-wasm-bytes)
+
+  ;; ---- Sentinel Wasm and worker mutants ----
+
+  ;; Decodes one ASCII hex nibble to 0..15.
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t (fx- b 55))))
+
+  ;; Decodes a lowercase hex string into raw bytes.
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+        (hex-decode-loop s (fx+ i 2) n (strbuf-push-byte! out v)))))
+
+  ;; 285-byte zero-import Wasm32 sentinel module exporting alien_lib_init(), bench_g1_swarm(t), bench_g2_collide(t):
+  ;; records first call's ticks argument (killing skipped-warmup mutants), runs a non-DCEable ticks*500k spin loop
+  ;; (~20 ms at ticks=40, killing out-of-timed-region mutants), and returns distinct tags 1000000+first*1000+t vs
+  ;; 2000000+first*1000+t (killing JS-arm-calling-Alien and G1/G2-swap mutants).
+  (def sentinel-wasm-bytes () -> str
+    (let ((h (cat "0061736d0100000001090260000060017f017c030403000101061a057f0141000b7f0141000b7f0141000b7f0141000b"
+                  "7f0141000b0736030e616c69656e5f6c69625f696e697400000e62656e63685f67315f737761726d00011062656e6368"
+                  "5f67325f636f6c6c69646500020aad01030600410124000b5101027f230145044041012401200024020b200041a0c21e6c"
+                  "21010340200241036c20016a41dab401732102200141016b220141004a0d000b230041c0843d6c230241e8076c6a20006a"
+                  "20024101716ab70b5201027f230345044041012403200024040b200041a0c21e6c21010340200241036c20016a41dab4"
+                  "01732102200141016b220141004a0d000b2300418089fa006c230441e8076c6a20006a20024101716ab70b")))
+      (hex-decode-loop h 0 (len h) (strbuf-new (fx/ (len h) 2)))))
+)

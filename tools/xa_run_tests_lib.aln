@@ -1300,6 +1300,17 @@
       "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_oracle_tensor.aln"
       "tests/stdlib/media/vision_regress_mods/gradients_planes.aln"
       "tests/stdlib/media/vision_regress_mods/gradients_polar.aln"
+      "tests/game/agmp_fuzz_mods/valid_v1.aln"
+      "tests/game/agmp_fuzz_mods/valid_v2.aln"
+      "tests/game/agmp_mods/support_bytecode.aln"
+      "tests/game/agmp_mods/support_fixtures.aln"
+      "tests/game/agmp_mods/support_wasm.aln"
+      "tests/game/bench_w4/shim_mods/sentinel_mutants.aln"
+      "tests/game/bench_w4/shim_mods/sentinel_signed_zero.aln"
+      "tests/game/bench_w4/shim_mods/sentinel_wasm.aln"
+      "tests/game/game_core_mods/step_frames_draw_frames.aln"
+      "tests/game/game_core_mods/step_frames_draw_guards.aln"
+      "tests/game/game_core_mods/step_frames_draw_worlds.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

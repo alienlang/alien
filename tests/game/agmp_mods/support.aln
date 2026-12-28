@@ -2,91 +2,33 @@
 
 (module agmp_mods.support
   (import game.agmp_ast :as gast)
+  (import agmp_mods.support_bytecode :as bc)
+  (import agmp_mods.support_fixtures :as fixtures)
+  (import agmp_mods.support_wasm :as wasm)
   (export make-test-tel make-test-params w-sleb mk-adv-wasm mk-deep-add push-rep-str mk-fc1-bytes mk-deep-agmp)
 
-  ;; Builds a deterministic telemetry vector for AGMP tests.
-  (def make-test-tel () -> f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 10.0) 1 1200.0) 4 4.0))
+  ;; Telemetry vector fixture; see support_fixtures.
+  (def make-test-tel () -> f64-vec (fixtures/make-test-tel))
 
-  ;; Builds a deterministic param vector for AGMP tests.
-  (def make-test-params () -> f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 265.0) 1 86.0))
+  ;; Param vector fixture; see support_fixtures.
+  (def make-test-params () -> f64-vec (fixtures/make-test-params))
 
-  ;; Encodes unsigned LEB128 into affine strbuf for adversarial Wasm fixtures.
-  (def- w-uleb ((sb !strbuf) (v i64)) -> !strbuf
-    (let ((b (fxand v 127)) (rest (fxshr v 7)))
-      (if (fx= rest 0) (strbuf-push-byte! sb b) (w-uleb (strbuf-push-byte! sb (fxor b 128)) rest))))
+  ;; Signed LEB128 encoder; see support_wasm.
+  (def w-sleb ((sb !strbuf) (v i64)) -> !strbuf (wasm/w-sleb sb v))
 
-  ;; Encodes signed LEB128 into affine strbuf for adversarial Wasm fixtures.
-  (def w-sleb ((sb !strbuf) (v i64)) -> !strbuf
-    (let* ((b (fxand v 127)) (v1 (fxshr v 7)) (sign-bit (fxand b 64)))
-      (if (or (and (fx= v1 0) (fx= sign-bit 0)) (and (fx= v1 -1) (not (fx= sign-bit 0))))
-        (strbuf-push-byte! sb b)
-        (w-sleb (strbuf-push-byte! sb (fxor b 128)) v1))))
-
-  ;; Appends a raw Wasm section with ULEB length prefix.
-  (def- w-sec ((sb !strbuf) (id i64) (p str)) -> !strbuf
-    (strbuf-push-str! (w-uleb (strbuf-push-byte! sb id) (len p)) p))
-
-  ;; Builds a minimal 8-function Wasm module with custom global inits, type sig, exports, and f7 body.
+  ;; Adversarial 8-function Wasm module; see support_wasm.
   (def mk-adv-wasm ((g0 i64) (g2 i64) (bad-sig bool) (dup-exp bool) (f7-body str)) -> str
-    (let* (((st !strbuf) (strbuf-new 16))
-           ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st 1) 96) 1))
-           ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st (if bad-sig 124 127)) 1) (if bad-sig 124 127)))
-           ((sf !strbuf) (strbuf-new 16))
-           ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 8) 0) 0) 0))
-           ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 0) 0) 0) 0))
-           ((sf !strbuf) (strbuf-push-byte! sf 0))
-           ((sm !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 1) 1) 1) 16))
-           ((sg !strbuf) (strbuf-new 64))
-           ((sg !strbuf) (strbuf-push-byte! sg 4))
-           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g0) 11))
-           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
-           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g2) 11))
-           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
-           ((se !strbuf) (strbuf-new 64))
-           ((se !strbuf) (strbuf-push-byte! se (if dup-exp 3 2)))
-           ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0))
-           ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 11) "agmp_mutate") 0) 7))
-           ((se !strbuf) (if dup-exp
-                           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0)
-                           se))
-           ((hb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 4) 0) 65) 0) 11))
-           (hstr (strbuf-to-str hb))
-           ((f7w !strbuf) (strbuf-push-str! (w-uleb (strbuf-new 64) (len f7-body)) f7-body))
-           ((sc !strbuf) (strbuf-new 256))
-           ((sc !strbuf) (strbuf-push-byte! sc 8))
-           ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) hstr))
-           ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) (strbuf-to-str f7w)))
-           ((m !strbuf) (strbuf-new 512))
-           ((m !strbuf) (strbuf-push-u32! (strbuf-push-u32! m 1836278016) 1))
-           ((m !strbuf) (w-sec m 1 (strbuf-to-str st)))
-           ((m !strbuf) (w-sec m 3 (strbuf-to-str sf)))
-           ((m !strbuf) (w-sec m 5 (strbuf-to-str sm)))
-           ((m !strbuf) (w-sec m 6 (strbuf-to-str sg)))
-           ((m !strbuf) (w-sec m 7 (strbuf-to-str se)))
-           ((m !strbuf) (w-sec m 10 (strbuf-to-str sc))))
-      (strbuf-to-str m)))
+    (wasm/mk-adv-wasm g0 g2 bad-sig dup-exp f7-body))
 
-  ;; Builds a left-nested addition AST of (2*n + 1) nodes to test the 512-node cap.
-  (def mk-deep-add ((n i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr
-    (if (fx<= n 0) acc (mk-deep-add (fx- n 1) (gast/AgmpBinOp 1 acc (gast/AgmpNum 1.0)))))
+  ;; Left-nested addition AST; see support_fixtures.
+  (def mk-deep-add ((n i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr (fixtures/mk-deep-add n acc))
 
-  ;; Appends n copies of byte sequence s into strbuf sb.
-  (def push-rep-str ((sb !strbuf) (n i64) (s str)) -> !strbuf
-    (if (fx<= n 0) sb (push-rep-str (strbuf-push-str! sb s) (fx- n 1) s)))
+  ;; Repeated byte sequence; see support_bytecode.
+  (def push-rep-str ((sb !strbuf) (n i64) (s str)) -> !strbuf (bc/push-rep-str sb n s))
 
-  ;; Builds canonical w=1 fuel-check bytecode sequence (18 bytes).
-  (def mk-fc1-bytes () -> str
-    (let* (((sb !strbuf) (strbuf-new 24))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 35) 0) 65) 1))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 107) 36) 0) 35))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 65) 0) 76))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 4) 64) 65) 118))
-           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 15) 11)))
-      (strbuf-to-str sb)))
+  ;; Canonical w=1 fuel check; see support_bytecode.
+  (def mk-fc1-bytes () -> str (bc/mk-fc1-bytes))
 
-  ;; Build a k-deep nested AgmpUnOp chain around leaf for O(1)-stack AST traversal tests.
-  (def mk-deep-agmp ((k i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr
-    (if (fx<= k 0) acc (mk-deep-agmp (fx- k 1) (gast/AgmpUnOp 1 acc))))
+  ;; Nested unary AST chain; see support_fixtures.
+  (def mk-deep-agmp ((k i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr (fixtures/mk-deep-agmp k acc))
 )

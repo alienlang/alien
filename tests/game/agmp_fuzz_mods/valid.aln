@@ -3,79 +3,11 @@
 (module agmp_fuzz_mods.valid
   (export fuzz-valid-loop)
   (import result :as r)
-  (import game.core :as gcore)
   (import game.agmp_eval :as geval)
   (import game.agmp_compile :as gcomp)
   (import game.agmp_audit :as gaud)
-
-  ;; Selects a symbolic telemetry name for a v2 program.
-  (def- synth-tel-alias ((k i64)) -> str
-    (cond
-      ((fx= k 0) "tick") ((fx= k 1) "score") ((fx= k 2) "combo")
-      ((fx= k 3) "lives") ((fx= k 4) "wave") ((fx= k 5) "rings")
-      ((fx= k 6) "x") ((fx= k 7) "y") (t "gen")))
-
-  ;; Generates a bounded v1 expression and returns the next RNG state.
-  (def- synth-expr ((rng i64) (depth i64)) -> (pair str i64)
-    (let* ((r1 (gcore/ag-rng-next rng))
-           (k (fxmod (fxand r1 65535) (if (fx<= depth 0) 4 9))))
-      (cond
-        ((fx= k 0) (cons (cat (str (fxmod (fxand r1 255) 90)) ".5") r1))
-        ((fx= k 1) (cons (cat "(tel " (str (fxmod (fxand r1 15) 8)) ")") r1))
-        ((fx= k 2) (cons (cat "(param " (str (fxmod (fxand r1 15) 16)) ")") r1))
-        ((fx= k 3) (cons (cat "(sin " (str (fxmod (fxand r1 31) 12)) ".0)") r1))
-        ((fx= k 4)
-         (let* ((a (synth-expr r1 (fx- depth 1)))
-                (b (synth-expr (cdr a) (fx- depth 1)))
-                (op (let ((m (fxmod (fxand (cdr b) 3) 4)))
-                      (cond ((fx= m 0) "+") ((fx= m 1) "-") ((fx= m 2) "*") (t "min")))))
-           (cons (cat "(" op " " (car a) " " (car b) ")") (cdr b))))
-        ((fx= k 5)
-         (let* ((a (synth-expr r1 (fx- depth 1)))
-                (pid (fxmod (fxand (cdr a) 15) 16)))
-           (cons (cat "(set-param " (str pid) " " (car a) ")") (cdr a))))
-        ((fx= k 6)
-         (let* ((a (synth-expr r1 (fx- depth 1)))
-                (b (synth-expr (cdr a) (fx- depth 1))))
-           (cons (cat "(progn " (car a) " " (car b) ")") (cdr b))))
-        ((fx= k 7)
-         (let* ((a (synth-expr r1 (fx- depth 1)))
-                (b (synth-expr (cdr a) (fx- depth 1)))
-                (c (synth-expr (cdr b) (fx- depth 1))))
-           (cons (cat "(if (> " (car a) " 10.0) " (car b) " " (car c) ")") (cdr c))))
-        (t
-         (let* ((a (synth-expr r1 (fx- depth 1))))
-           (cons (cat "(let ((x " (car a) ")) (+ x 1.0))") (cdr a)))))))
-
-  ;; Generates a bounded v2 expression with reactive forms and returns the next RNG state.
-  (def- synth-v2-expr ((rng i64) (depth i64)) -> (pair str i64)
-    (let* ((r1 (gcore/ag-rng-next rng))
-           (k (fxmod (fxand r1 65535) (if (fx<= depth 0) 4 9))))
-      (cond
-        ((fx= k 0) (cons (cat "(tel " (synth-tel-alias (fxmod (fxand r1 31) 9)) ")") r1))
-        ((fx= k 1) (cons (cat "(pulse 0.0" (str (fx+ 1 (fxmod (fxand r1 7) 8))) " 0.5 2.5)") r1))
-        ((fx= k 2) (cons (cat "(lerp 0.5 3.0 0." (str (fxmod (fxand r1 7) 9)) ")") r1))
-        ((fx= k 3) (cons (cat "(param " (str (fxmod (fxand r1 15) 16)) ")") r1))
-        ((fx= k 4)
-         (let* ((a (synth-v2-expr r1 (fx- depth 1)))
-                (pid (fxmod (fxand (cdr a) 15) 16)))
-           (cons (cat "(when (>= (tel score) 5.0) (set-param " (str pid) " " (car a) "))") (cdr a))))
-        ((fx= k 5)
-         (let* ((a (synth-v2-expr r1 (fx- depth 1)))
-                (pid (fxmod (fxand (cdr a) 15) 16)))
-           (cons (cat "(unless (< (tel combo) 2.0) (set-param " (str pid) " " (car a) "))") (cdr a))))
-        ((fx= k 6)
-         (let* ((a (synth-v2-expr r1 (fx- depth 1)))
-                (b (synth-v2-expr (cdr a) (fx- depth 1))))
-           (cons (cat "(cond ((> (tel wave) 2.0) " (car a) ") ((<= (tel rings) 5.0) " (car b) ") (else 1.25))") (cdr b))))
-        ((fx= k 7)
-         (let* ((a (synth-v2-expr r1 (fx- depth 1)))
-                (b (synth-v2-expr (cdr a) (fx- depth 1))))
-           (cons (cat "(if (and (not (< (tel tick) 0.0)) (or (> (tel score) 1.0) (>= (tel combo) 0.0))) " (car a) " " (car b) ")") (cdr b))))
-        (t
-         (let* ((a (synth-v2-expr r1 (fx- depth 1)))
-                (b (synth-v2-expr (cdr a) (fx- depth 1))))
-           (cons (cat "(begin (set-param 0 " (car a) ") (set-param 1 " (car b) "))") (cdr b)))))))
+  (import agmp_fuzz_mods.valid_v1 :only (synth-expr))
+  (import agmp_fuzz_mods.valid_v2 :only (synth-v2-expr))
 
   ;; Evaluates each generated program and periodically checks its compiled Wasm.
   (def fuzz-valid-loop ((i i64) (n i64) (rng i64) (tel f64-vec) (prm f64-vec) (v2 bool)) -> i64
@@ -95,5 +27,4 @@
                   (fuzz-valid-loop (fx+ i 1) n nrng tel prm v2)
                   (fx+ (if v2 160000 60000) i))))
              (fuzz-valid-loop (fx+ i 1) n nrng tel prm v2)))))))
-
 )

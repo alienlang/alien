@@ -1,0 +1,18 @@
+;;; tests/game/game_core_mods/step_frames_draw_guards.aln -- Audio and net frame guard overflow checks for step_frames_draw.aln.
+
+(module game_core_mods.step_frames_draw_guards
+  (import game.audio_guard :as gaudio)
+  (import game.net_frame_guard :as gnet)
+  (export check-audio-and-net-guards)
+
+  ;; Verify 61-bit fixnum boundary overflow safety in audio_guard & net_frame_guard (G-P7 / G-P8).
+  (def check-audio-and-net-guards () -> i64
+    (cond
+      ((gaudio/au-wasm-out-valid? 1152921504606846972 512) 501)
+      ((gaudio/au-wasm-out-valid? 1152921504606846972 1152921504606846975) 502)
+      ((not (gaudio/au-wasm-out-valid? 0 512)) 503)
+      ((not (gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846975)) 504)
+      ((not (gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846959)) 505)
+      ((gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846958) 506)
+      (t 0)))
+)
