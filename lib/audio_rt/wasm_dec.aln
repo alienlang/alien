@@ -1,10 +1,6 @@
-;;; audio_rt.wasm_dec -- WebAssembly 2.0 + SIMD128 + Threads binary decoder for audio_rt.wasm_audit
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5 and 6.6). Pure.
-;;; Reuses canonical LEB128/UTF-8 readers from `lib/binary_mods/wasm_bin.aln` to decode `.wasm` binaries into structured
-;;; sections, memory limits (shared/unshared), active data segments, exports, and exact instruction streams.
-;;; Fails closed early on malformed binaries, multi-memory memarg flags (`al >= 64`), disallowed SIMD lane/splat
-;;; memory or relaxed-SIMD opcodes, oversized bodies (> 7 MB) or excess function/local counts, trailing bytes,
-;;; duplicate or out-of-order sections, or unknown opcodes.
+;;; audio_rt.wasm_dec -- Wasm 2.0, SIMD128 and Threads decoder for audio_rt.wasm_audit (audio DSP design sections 6.5-6.6).
+;;; Uses binary_mods.wasm_bin canonical readers; rejects malformed section order, unsupported memory flags,
+;;; SIMD lane/splat memory or relaxed SIMD, excess body/function/local counts, and trailing bytes.
 (module audio_rt.wasm_dec
   (export
     WInsn WiUnreachable WiNop WiBlock WiLoop WiIf WiElse WiEnd WiBr WiBrIf WiBrTable WiReturn
@@ -83,13 +79,8 @@
   ;; Convert unsigned 32-bit pattern `u` to exact signed 32-bit `int`.
   (def- u32-to-s32 ((u i64)) -> int (if (fx>= u 2147483648) (- u 4294967296) u))
 
-  ;; Convert two unsigned 32-bit halves `(lo, hi)` to exact signed 64-bit `int`.
-  (def- u64-halves-to-s64 ((lo i64) (hi i64)) -> int
-    (let ((u (+ lo (* hi 4294967296))))
-      (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
-
-  ;; Convert two unsigned 32-bit halves `(lo, hi)` to exact unsigned 64-bit `int`.
-  (def- u64-halves-to-u64 ((lo i64) (hi i64)) -> int (+ lo (* hi 4294967296)))
+  ;; Convert two 32-bit halves to an exact integer, sign-extending the high half for i64.
+  (def- halves-to-int ((lo i64) (hi int)) -> int (+ lo (* hi 4294967296)))
 
   ;; Read a single-memory memarg `(align, offset)` starting at `p`.
   ;; Fails closed on multi-memory bit 6 (`al >= 64`) so engines and decoder can never desync.
@@ -111,13 +102,10 @@
           (values b (fx+ p 1))
           (values 0 -5)))))
 
-  ;; Decode one `0xFC` prefixed instruction (only non-trapping saturating truncations 0..7 recognized).
+  ;; Only the eight saturating truncations use the 0xFC prefix in this decoder.
   (def- dec-fc ((s str) (p i64) (end i64)) -> (values WInsn i64)
     (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
-      (cond
-        ((fx< p1 0) (values (WiUnknown 252) p1))
-        ((and (fx>= sub 0) (fx<= sub 7)) (values (WiTruncSat sub) p1))
-        (t (values (WiUnknown 252) p1)))))
+      (values (if (and (fx>= p1 0) (fx>= sub 0) (fx<= sub 7)) (WiTruncSat sub) (WiUnknown 252)) p1)))
 
   ;; Decode one `0xFD` SIMD128 instruction.
   ;; Disallowed memory-accessing SIMD sub-opcodes (`1..10`, `84..93`), shuffle (`13`), and relaxed-SIMD (`>= 256`)
@@ -131,19 +119,18 @@
          (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
            (if (fx< p2 0) (values (WiUnknown 253) p2)
              (values (if (fx= sub 0) (WiSimdLoad al off) (WiSimdStore al off)) p2))))
-        ;; v128.const (12) + 16 raw bytes
-        ((fx= sub 12)
-         (if (fx> (fx+ p1 16) end) (values (WiUnknown 253) -1) (values (WiSimdConst) (fx+ p1 16))))
-        ;; Disallowed i8x16.shuffle (13) + 16 lane bytes -> WiUnknown
-        ((fx= sub 13)
-         (if (fx> (fx+ p1 16) end) (values (WiUnknown 253) -1) (values (WiUnknown 253) (fx+ p1 16))))
+        ;; Both v128.const and disallowed i8x16.shuffle carry 16 raw immediate bytes.
+        ((or (fx= sub 12) (fx= sub 13))
+         (let ((p2 (fx+ p1 16)))
+           (if (fx> p2 end) (values (WiUnknown 253) -1)
+             (values (if (fx= sub 12) (WiSimdConst) (WiUnknown 253)) p2))))
         ;; extract_lane / replace_lane (21..34) + 1 lane byte
         ((and (fx>= sub 21) (fx<= sub 34))
          (if (fx>= p1 end) (values (WiUnknown 253) -1) (values (WiSimdLane sub (byte s p1)) (fx+ p1 1))))
         ;; Disallowed SIMD splat/ext/zero loads (1..10, 92, 93) -> fail memarg check & emit WiUnknown
         ((or (and (fx>= sub 1) (fx<= sub 10)) (fx= sub 92) (fx= sub 93))
          (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
-           (if (fx< p2 0) (values (WiUnknown 253) p2) (values (WiUnknown 253) p2))))
+           (values (WiUnknown 253) p2)))
         ;; Disallowed SIMD load/store lane ops (84..91) -> fail memarg check & emit WiUnknown
         ((and (fx>= sub 84) (fx<= sub 91))
          (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
@@ -159,13 +146,11 @@
         ((fx< p1 0) (values (WiUnknown 254) p1))
         ((fx= sub 3)
          (if (fx>= p1 end) (values (WiUnknown 254) -1) (values (WiAtomicOther sub) (fx+ p1 1))))
-        ((or (fx= sub 16) (fx= sub 23))
-         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
-           (if (fx< p2 0) (values (WiUnknown 254) p2)
-             (values (if (fx= sub 16) (WiAtomicLoad al off) (WiAtomicStore al off)) p2))))
-        (t
-         (bind ((_al i64) (_off i64) (p2 i64)) (rd-memarg s p1 end)
-           (if (fx< p2 0) (values (WiUnknown 254) p2) (values (WiAtomicOther sub) p2)))))))
+        (t (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
+             (values (cond ((fx< p2 0) (WiUnknown 254))
+                           ((fx= sub 16) (WiAtomicLoad al off))
+                           ((fx= sub 23) (WiAtomicStore al off))
+                           (t (WiAtomicOther sub))) p2))))))
 
   ;; Byte access width for core scalar load/store opcodes `0x28..0x3E`.
   (def- mem-op-width ((op i64)) -> i64
@@ -208,7 +193,7 @@
         ((fx= b 16)
          (bind ((idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiCall idx) p2)))
         ((fx= b 17)
-         (let ((p2 (skip-u32s s p1 end 2))) (values (WiCallIndirect) p2)))
+         (values (WiCallIndirect) (skip-u32s s p1 end 2)))
         ((fx= b 26) (values (WiDrop) p1))
         ((fx= b 27) (values (WiSelect) p1))
         ((fx= b 28)
@@ -218,12 +203,11 @@
            (values (cond ((fx= b 32) (WiLocalGet idx)) ((fx= b 33) (WiLocalSet idx)) (t (WiLocalTee idx))) p2)))
         ((or (fx= b 35) (fx= b 36))
          (bind ((_idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiGlobalOp b) p2)))
-        ((and (fx>= b 40) (fx<= b 53))
+        ((and (fx>= b 40) (fx<= b 62))
          (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
-           (if (fx< p2 0) (values (WiUnknown b) p2) (values (WiMemLoad b al off (mem-op-width b)) p2))))
-        ((and (fx>= b 54) (fx<= b 62))
-         (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
-           (if (fx< p2 0) (values (WiUnknown b) p2) (values (WiMemStore b al off (mem-op-width b)) p2))))
+           (if (fx< p2 0) (values (WiUnknown b) p2)
+             (let ((width (mem-op-width b)))
+               (values (if (fx< b 54) (WiMemLoad b al off width) (WiMemStore b al off width)) p2)))))
         ((or (fx= b 63) (fx= b 64))
          (cond
            ((fx>= p1 end) (values (WiUnknown b) -1))
@@ -233,14 +217,14 @@
          (bind ((u i64) (p2 i64)) (wb/rd-s32 s p1 end) (values (WiI32Const (u32-to-s32 u) u) p2)))
         ((fx= b 66)
          (bind ((lo i64) (hi i64) (p2 i64)) (wb/rd-s64 s p1 end)
-           (values (WiI64Const (u64-halves-to-s64 lo hi)) p2)))
+           (values (WiI64Const (halves-to-int lo (u32-to-s32 hi))) p2)))
         ((fx= b 67)
          (bind ((bits i64) (p2 i64)) (wb/rd-u32le s p1 end) (values (WiF32Const bits) p2)))
         ((fx= b 68)
          (bind ((lo i64) (p2 i64)) (wb/rd-u32le s p1 end)
            (if (fx< p2 0) (values (WiUnknown b) p2)
              (bind ((hi i64) (p3 i64)) (wb/rd-u32le s p2 end)
-               (values (WiF64Const (u64-halves-to-u64 lo hi)) p3)))))
+               (values (WiF64Const (halves-to-int lo hi)) p3)))))
         ((and (fx>= b 69) (fx<= b 196)) (values (WiOp b) p1))
         ((fx= b 252) (dec-fc s p1 end))
         ((fx= b 253) (dec-fd s p1 end))
@@ -279,10 +263,19 @@
                (res/Err (wb/rd-err p2 "local type" p1))
                (dec-local-groups s p2 end (fx- k 1) (fx+ tot cnt) cap (rep-vt cnt vt acc)))))))))
 
+  ;; Read a bounded section count, then tail-call its entry decoder with the original refusal label.
+  (defmacro counted-section (s p end cap label decoder &rest args)
+    `(bind ((n# i64) (p1# i64)) (wb/sec-count ,s ,p ,end ,cap)
+       (if (fx< p1# 0) (res/Err (wb/rd-err p1# ,label ,p)) (,decoder ,s p1# ,end n# ,@args))))
+
   ;; Decode Type section (1) entries (capped at 64 types).
   (def- dec-type-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmType) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "type count" p)) (dec-types-loop s p1 end n nil))))
+    (counted-section s p end 64 "type count" dec-types-loop nil))
+
+  ;; Bind a checked multi-value reader, keeping its error label and input position at the call site.
+  (defmacro read-field (value pos reader label start next)
+    `(bind (,value (,pos i64)) ,reader
+       (if (fx< ,pos 0) (res/Err (wb/rd-err ,pos ,label ,start)) ,next)))
 
   ;; Read `n` function type entries `0x60 <params> <results>`.
   (def- dec-types-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmType)))
@@ -291,30 +284,24 @@
       ((fx<= n 0) (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Type section")))
       ((or (fx>= p end) (not (fx= (byte s p) 96))) (res/Err "wasm_dec: expected 0x60 functype tag"))
       (t
-       (bind ((ps (list i64)) (p1 i64)) (wb/rd-valtypes s (fx+ p 1) end 64)
-         (if (fx< p1 0)
-           (res/Err (wb/rd-err p1 "type params" p))
-           (bind ((rs (list i64)) (p2 i64)) (wb/rd-valtypes s p1 end 64)
-             (if (fx< p2 0)
-               (res/Err (wb/rd-err p2 "type results" p1))
-               (dec-types-loop s p2 end (fx- n 1) (cons (we/make-wasmtype ps rs) acc)))))))))
+       (read-field (ps (list i64)) p1 (wb/rd-valtypes s (fx+ p 1) end 64) "type params" p
+         (read-field (rs (list i64)) p2 (wb/rd-valtypes s p1 end 64) "type results" p1
+           (dec-types-loop s p2 end (fx- n 1) (cons (we/make-wasmtype ps rs) acc)))))))
 
   ;; Decode Function section (3): vector of type indices (capped at 64 entries before decoding code).
   (def- dec-func-sec ((s str) (p i64) (end i64)) -> (res/Result (list i64) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "func count" p)) (dec-u32-vec s p1 end n nil))))
+    (counted-section s p end 64 "func count" dec-u32-vec nil))
 
   ;; Read `n` u32s consuming exact section `[p, end)`.
   (def- dec-u32-vec ((s str) (p i64) (end i64) (n i64) (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx<= n 0)
       (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Function section"))
-      (bind ((v i64) (p1 i64)) (wb/rd-u32 s p end)
-        (if (fx< p1 0) (res/Err (wb/rd-err p1 "func type idx" p)) (dec-u32-vec s p1 end (fx- n 1) (cons v acc))))))
+      (read-field (v i64) p1 (wb/rd-u32 s p end) "func type idx" p
+        (dec-u32-vec s p1 end (fx- n 1) (cons v acc)))))
 
   ;; Decode Memory section (5) supporting unshared (`0x00`, `0x01`) and shared (`0x03`) memory limits.
   (def- dec-mem-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecMem) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 16)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "mem count" p)) (dec-mems-loop s p1 end n nil))))
+    (counted-section s p end 16 "mem count" dec-mems-loop nil))
 
   ;; Read `n` memory limit entries.
   (def- dec-mems-loop ((s str) (p i64) (end i64) (n i64) (acc (list DecMem))) -> (res/Result (list DecMem) str)
@@ -325,41 +312,29 @@
        (let ((fl (byte s p)))
          (if (not (or (fx= fl 0) (fx= fl 1) (fx= fl 3)))
            (res/Err (cat "wasm_dec: unsupported memory limits flag " (str fl)))
-           (bind ((mn i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
-             (cond
-               ((fx< p1 0) (res/Err (wb/rd-err p1 "mem min" p)))
-               ((fx= fl 0) (dec-mems-loop s p1 end (fx- n 1) (cons (make-decmem fl mn -1) acc)))
-               (t
-                (bind ((mx i64) (p2 i64)) (wb/rd-u32 s p1 end)
-                  (if (fx< p2 0)
-                    (res/Err (wb/rd-err p2 "mem max" p1))
-                    (dec-mems-loop s p2 end (fx- n 1) (cons (make-decmem fl mn mx) acc))))))))))))
+           (read-field (mn i64) p1 (wb/rd-u32 s (fx+ p 1) end) "mem min" p
+             (if (fx= fl 0) (dec-mems-loop s p1 end (fx- n 1) (cons (make-decmem fl mn -1) acc))
+               (read-field (mx i64) p2 (wb/rd-u32 s p1 end) "mem max" p1
+                 (dec-mems-loop s p2 end (fx- n 1) (cons (make-decmem fl mn mx) acc))))))))))
 
   ;; Decode Export section (7) (capped at 64 entries).
   (def- dec-export-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmExport) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "export count" p)) (dec-exports-loop s p1 end n nil))))
+    (counted-section s p end 64 "export count" dec-exports-loop nil))
 
   ;; Read `n` export entries `(name, kind, idx)`.
   (def- dec-exports-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmExport)))
       -> (res/Result (list we/WasmExport) str)
     (if (fx<= n 0)
       (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Export section"))
-      (bind ((nm str) (p1 i64)) (wb/rd-name s p end)
-        (cond
-          ((fx< p1 0) (res/Err (wb/rd-err p1 "export name" p)))
-          ((fx>= p1 end) (res/Err "wasm_dec: unexpected end in export descriptor"))
-          (t
-           (let ((kd (byte s p1)))
-             (bind ((idx i64) (p2 i64)) (wb/rd-u32 s (fx+ p1 1) end)
-               (if (fx< p2 0)
-                 (res/Err (wb/rd-err p2 "export idx" p1))
-                 (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc))))))))))
+      (read-field (nm str) p1 (wb/rd-name s p end) "export name" p
+        (if (fx>= p1 end) (res/Err "wasm_dec: unexpected end in export descriptor")
+          (let ((kd (byte s p1)))
+            (read-field (idx i64) p2 (wb/rd-u32 s (fx+ p1 1) end) "export idx" p1
+              (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc))))))))
 
   ;; Decode Code section (10): vector of function bodies (capped at 64 bodies, 7 MB per body, and 50000 total locals).
   (def- dec-code-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecFunc) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 64)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "code count" p)) (dec-codes-loop s p1 end n 50000 nil))))
+    (counted-section s p end 64 "code count" dec-codes-loop 50000 nil))
 
   ;; Read `n` length-prefixed function bodies enforcing the 7000000-byte and cumulative 50000-local ceilings before decode.
   (def- dec-codes-loop ((s str) (p i64) (end i64) (n i64) (rem-locals i64) (acc (list DecFunc)))
@@ -387,31 +362,26 @@
 
   ;; Decode Data section (11): only active memory-0 segments with `i32.const offset; end`.
   (def- dec-data-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmData) str)
-    (bind ((n i64) (p1 i64)) (wb/sec-count s p end 4096)
-      (if (fx< p1 0) (res/Err (wb/rd-err p1 "data count" p)) (dec-datas-loop s p1 end n nil))))
+    (counted-section s p end 4096 "data count" dec-datas-loop nil))
 
   ;; Read `n` active memory-0 data segments.
   (def- dec-datas-loop ((s str) (p i64) (end i64) (n i64) (acc (list we/WasmData)))
       -> (res/Result (list we/WasmData) str)
     (if (fx<= n 0)
       (if (fx= p end) (res/Ok (reverse acc)) (res/Err "wasm_dec: trailing bytes in Data section"))
-      (bind ((fl i64) (p1 i64)) (wb/rd-u32 s p end)
-        (cond
-          ((fx< p1 0) (res/Err (wb/rd-err p1 "data flag" p)))
-          ((not (fx= fl 0)) (res/Err (cat "wasm_dec: non-active or non-mem0 data segment flag " (str fl))))
-          ((or (fx>= p1 end) (not (fx= (byte s p1) 65))) (res/Err "wasm_dec: data offset must start with i32.const"))
-          (t
-           (bind ((off-u i64) (p2 i64)) (wb/rd-s32 s (fx+ p1 1) end)
-             (cond
-               ((fx< p2 0) (res/Err (wb/rd-err p2 "data offset" p1)))
-               ((or (fx>= p2 end) (not (fx= (byte s p2) 11))) (res/Err "wasm_dec: data offset must end with 0x0B"))
-               (t
-                (bind ((blen i64) (p3 i64)) (wb/rd-u32 s (fx+ p2 1) end)
-                  (cond
-                    ((fx< p3 0) (res/Err (wb/rd-err p3 "data bytes len" p2)))
-                    ((fx> blen (fx- end p3)) (res/Err "wasm_dec: data segment exceeds section bounds"))
-                    (t (dec-datas-loop s (fx+ p3 blen) end (fx- n 1)
-                                       (cons (we/make-wasmdata off-u (sub s p3 (fx+ p3 blen))) acc)))))))))))))
+      (read-field (fl i64) p1 (wb/rd-u32 s p end) "data flag" p
+        (cond ((not (fx= fl 0)) (res/Err (cat "wasm_dec: non-active or non-mem0 data segment flag " (str fl))))
+              ((or (fx>= p1 end) (not (fx= (byte s p1) 65))) (res/Err "wasm_dec: data offset must start with i32.const"))
+              (t (read-field (off-u i64) p2 (wb/rd-s32 s (fx+ p1 1) end) "data offset" p1
+                   (if (or (fx>= p2 end) (not (fx= (byte s p2) 11))) (res/Err "wasm_dec: data offset must end with 0x0B")
+                     (read-field (blen i64) p3 (wb/rd-u32 s (fx+ p2 1) end) "data bytes len" p2
+                       (if (fx> blen (fx- end p3)) (res/Err "wasm_dec: data segment exceeds section bounds")
+                         (let ((next (fx+ p3 blen)))
+                           (dec-datas-loop s next end (fx- n 1) (cons (we/make-wasmdata off-u (sub s p3 next)) acc))))))))))))
+
+  ;; Dispatch a counted section to its decoder, preserving its first refusal and the tail call on success.
+  (defmacro decoded-section (call value next)
+    `(match ,call ((res/Err err#) (res/Err err#)) ((res/Ok ,value) ,next)))
 
   ;; Walk top-level WebAssembly sections enforcing canonical ordering and uniqueness.
   (def- dec-sections ((s str) (p i64) (end i64) (last-rank i64)
@@ -432,30 +402,12 @@
                  ((fx< rk 0) (res/Err (cat "wasm_dec: unknown section id " (str sid))))
                  ((and (not (fx= sid 0)) (fx<= rk last-rank))
                   (res/Err (cat "wasm_dec: out-of-order or duplicate section id " (str sid))))
-                 ((fx= sid 1)
-                  (match (dec-type-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk v ft ms es fs ds forb))))
-                 ((fx= sid 3)
-                  (match (dec-func-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk ts v ms es fs ds forb))))
-                 ((fx= sid 5)
-                  (match (dec-mem-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk ts ft v es fs ds forb))))
-                 ((fx= sid 7)
-                  (match (dec-export-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk ts ft ms v fs ds forb))))
-                 ((fx= sid 10)
-                  (match (dec-code-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk ts ft ms es v ds forb))))
-                 ((fx= sid 11)
-                  (match (dec-data-sec s p1 send)
-                    ((res/Err m) (res/Err m))
-                    ((res/Ok v) (dec-sections s send end rk ts ft ms es fs v forb))))
+                 ((fx= sid 1) (decoded-section (dec-type-sec s p1 send) v (dec-sections s send end rk v ft ms es fs ds forb)))
+                 ((fx= sid 3) (decoded-section (dec-func-sec s p1 send) v (dec-sections s send end rk ts v ms es fs ds forb)))
+                 ((fx= sid 5) (decoded-section (dec-mem-sec s p1 send) v (dec-sections s send end rk ts ft v es fs ds forb)))
+                 ((fx= sid 7) (decoded-section (dec-export-sec s p1 send) v (dec-sections s send end rk ts ft ms v fs ds forb)))
+                 ((fx= sid 10) (decoded-section (dec-code-sec s p1 send) v (dec-sections s send end rk ts ft ms es v ds forb)))
+                 ((fx= sid 11) (decoded-section (dec-data-sec s p1 send) v (dec-sections s send end rk ts ft ms es fs v forb)))
                  (t
                   (let ((nrk (if (fx= sid 0) last-rank rk)))
                     (dec-sections s send end nrk ts ft ms es fs ds (cons sid forb))))))))))))

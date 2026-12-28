@@ -1,9 +1,5 @@
-;;; audio_rt.manifest -- validated kernel artifact bundle builder and SHA-256 manifest encoder
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 4.1, 5.6, 6.4, and 11). Pure (--caps none --strict-types).
-;;; Validates a lowered `audio_rt.sched` Program and the shared Lean model source, emits its C11 translation
-;;; unit, C header, and standalone self-contained Lean 4 certificate (rendered via `audio_rt.cert/cert-render`
-;;; with full `#print axioms` audit block), verifies all certificate source rules, and computes a deterministic
-;;; JSON manifest binding all three artifacts by key, filename, and SHA-256.
+;;; audio_rt.manifest -- Validated kernel artifact bundles and deterministic SHA-256 manifests (audio DSP design sections 4.1, 5.6, 6.4, 11).
+;;; Binds target output, header and standalone Lean certificate by key, filename and digest.
 (module audio_rt.manifest
   (export
     ArtBundle make-ArtBundle bundle-prefix bundle-stem bundle-profile bundle-target bundle-source bundle-header
@@ -64,37 +60,18 @@
     (header-sha str)
     (cert-sha str))
 
-  ;; Return the C ABI symbol prefix of the bundle.
+  ;; C11 bundle fields: symbol prefix, filename stem, profile, target, source, header, Lean certificate and JSON manifest.
+  ;; The -sha accessors return lowercase SHA-256 hex strings.
   (def bundle-prefix ((b ArtBundle)) -> str (ArtBundle-prefix b))
-
-  ;; Return the output filename stem (includes `_unfused` for unfused profiles so bundles never collide).
   (def bundle-stem ((b ArtBundle)) -> str (ArtBundle-stem b))
-
-  ;; Return the floating-point contraction profile (`"fused"` or `"unfused"`).
   (def bundle-profile ((b ArtBundle)) -> str (ArtBundle-profile b))
-
-  ;; Return the emission target name (e.g. `"c11"`).
   (def bundle-target ((b ArtBundle)) -> str (ArtBundle-target b))
-
-  ;; Return the emitted C11 source bytes.
   (def bundle-source ((b ArtBundle)) -> str (ArtBundle-source b))
-
-  ;; Return the emitted C11 header bytes.
   (def bundle-header ((b ArtBundle)) -> str (ArtBundle-header b))
-
-  ;; Return the standalone verifiable Lean 4 certificate bytes.
   (def bundle-cert ((b ArtBundle)) -> str (ArtBundle-cert b))
-
-  ;; Return the deterministic JSON manifest bytes.
   (def bundle-manifest ((b ArtBundle)) -> str (ArtBundle-manifest b))
-
-  ;; Return the lowercase SHA-256 hex digest of the source artifact.
   (def bundle-source-sha ((b ArtBundle)) -> str (ArtBundle-source-sha b))
-
-  ;; Return the lowercase SHA-256 hex digest of the header artifact.
   (def bundle-header-sha ((b ArtBundle)) -> str (ArtBundle-header-sha b))
-
-  ;; Return the lowercase SHA-256 hex digest of the standalone certificate artifact.
   (def bundle-cert-sha ((b ArtBundle)) -> str (ArtBundle-cert-sha b))
 
   ;; Lowercase hex ASCII code for nibble 0..15.
@@ -154,14 +131,59 @@
       (cat "[" acc "]")
       (json-ints (cdr xs) nil (cat acc (if first "" ", ") (str (car xs))))))
 
-  ;; Canonical fused base names of all built-in core, W4/W5, voice, spatial/studio, and modular synth/FX kernels.
-  (def- base-kernel-names () -> (list str)
-    (list "gain_mix" "biquad8" "svf16" "delay" "synth64" "comp_lim"
-          "conv_reverb_dyn" "conv_reverb_short" "freeverb" "stft_ola" "logmel" "w10a_music_chain"
-          "w7_vad" "w8_ns" "w9_aec" "w9_aec_48k" "agc2" "w10b_voice"
-          "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"
-          "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"
-          "w8b_neural_ns" "w10c_neural_voice"))
+  ;; Compile the single ordered registry into either a name list or direct builder calls.
+  (def- kernel-clauses (rows key fused)
+    (if (null rows) nil
+      (let ((row (car rows)))
+        (cons `((equal ,key ,(car row)) (res/Ok (,@(cdr row) ,fused)))
+              (kernel-clauses (cdr rows) key fused)))))
+
+  ;; Extract registry names in their public enumeration order.
+  (def- registry-names (rows)
+    (if (null rows) nil (cons (caar rows) (registry-names (cdr rows)))))
+
+  ;; Keep the public kernel enumeration and dispatch in lockstep without runtime registration.
+  (defmacro kernel-registry (key fused orig)
+    (let ((rows `(
+        ("gain_mix" kw1/w1-gain-mix)
+        ("biquad8" kw1/w1-biquad8)
+        ("svf16" kw1/w2-svf16)
+        ("delay" kw1/w1-delay)
+        ("synth64" kw2/w3-synth64)
+        ("comp_lim" kw2/w6-comp-lim)
+        ("conv_reverb_dyn" kw4/w4-conv-reverb-dynamic)
+        ("conv_reverb_short" kw4/w4-conv-reverb-short)
+        ("freeverb" kw4/w5-freeverb)
+        ("stft_ola" kw4/w4-stft-ola)
+        ("logmel" kw4/w4-logmel)
+        ("w10a_music_chain" kw4/w10a-music-chain)
+        ("w7_vad" nvad/w7-vad-program 48000 2)
+        ("w8_ns" nns/w8-ns-program 48000 2)
+        ("w9_aec" kw5/w9-aec 16000)
+        ("w9_aec_48k" kw5/w9-aec 48000)
+        ("agc2" kw5/agc2-standalone 48000)
+        ("w10b_voice" kw5/w10b-voice-chain 48000)
+        ("w7_rnn_vad" nrv/w7-rnn-vad-program 48000)
+        ("w10b_full" nrv/w10b-full-program 48000)
+        ("binaural_hrtf" nsp/binaural-hrtf-program 48000 24 1)
+        ("pitch_shift" nsp/pitch-shift-program 48000 2)
+        ("multiband_comp3" nst/multiband-comp3-program 48000)
+        ("chorus" nst/chorus-program 48000)
+        ("flanger" nst/flanger-program 48000)
+        ("fm4_synth" nsp3/fm4-synth-program)
+        ("wt_synth" nsp3/wt-synth-program)
+        ("granular" nsp3/granular-program)
+        ("zdf_ladder" nfp3/zdf-ladder-program)
+        ("tape_sat" nfp3/tape-sat-program)
+        ("shimmer_delay" nfp3/shimmer-delay-program)
+        ("w8b_neural_ns" nrnn/w8b-neural-ns-program)
+        ("w10c_neural_voice" nrnn/w10c-neural-voice-program))))
+      (if key
+        `(cond ,@(kernel-clauses rows key fused) (t (res/Err (cat "unknown kernel: " ,orig))))
+        (cons 'list (registry-names rows)))))
+
+  ;; Enumerate the canonical fused names in registry order.
+  (def- base-kernel-names () -> (list str) (kernel-registry nil nil nil))
 
   ;; Append `_unfused` suffix to each name in `xs`.
   (def- map-unfused-names ((xs (list str)) (acc (list str))) -> (list str)
@@ -176,7 +198,7 @@
   ;; True when `s` ends with `sfx`.
   (def- ends-with-p ((s str) (sfx str)) -> bool
     (let ((ns (len s)) (nf (len sfx)))
-      (and (fx>= ns nf) (equal (sub s (fx- ns nf) ns) sfx))))
+      (and (fx>= ns nf) (string-eq-at s (fx- ns nf) sfx))))
 
   ;; Normalize documented aliases (e.g. `w1_biquad8`, `w3_synth64`, `w6_comp_lim`, `convolver_1s`) to base names.
   (def- canonical-kernel-base ((base str)) -> str
@@ -199,41 +221,7 @@
   ;; Build a canonical built-in kernel Program by base name and `fused` profile.
   (def- kernel-program-base ((base str) (fused bool) (orig str)) -> (res/Result sc/Program str)
     (let ((cb (canonical-kernel-base base)))
-      (cond
-        ((equal cb "gain_mix") (res/Ok (kw1/w1-gain-mix fused)))
-        ((equal cb "biquad8") (res/Ok (kw1/w1-biquad8 fused)))
-        ((equal cb "svf16") (res/Ok (kw1/w2-svf16 fused)))
-        ((equal cb "delay") (res/Ok (kw1/w1-delay fused)))
-        ((equal cb "synth64") (res/Ok (kw2/w3-synth64 fused)))
-        ((equal cb "comp_lim") (res/Ok (kw2/w6-comp-lim fused)))
-        ((equal cb "conv_reverb_dyn") (res/Ok (kw4/w4-conv-reverb-dynamic fused)))
-        ((equal cb "conv_reverb_short") (res/Ok (kw4/w4-conv-reverb-short fused)))
-        ((equal cb "freeverb") (res/Ok (kw4/w5-freeverb fused)))
-        ((equal cb "stft_ola") (res/Ok (kw4/w4-stft-ola fused)))
-        ((equal cb "logmel") (res/Ok (kw4/w4-logmel fused)))
-        ((equal cb "w10a_music_chain") (res/Ok (kw4/w10a-music-chain fused)))
-        ((equal cb "w7_vad") (res/Ok (nvad/w7-vad-program 48000 2 fused)))
-        ((equal cb "w8_ns") (res/Ok (nns/w8-ns-program 48000 2 fused)))
-        ((equal cb "w9_aec") (res/Ok (kw5/w9-aec 16000 fused)))
-        ((equal cb "w9_aec_48k") (res/Ok (kw5/w9-aec 48000 fused)))
-        ((equal cb "agc2") (res/Ok (kw5/agc2-standalone 48000 fused)))
-        ((equal cb "w10b_voice") (res/Ok (kw5/w10b-voice-chain 48000 fused)))
-        ((equal cb "w7_rnn_vad") (res/Ok (nrv/w7-rnn-vad-program 48000 fused)))
-        ((equal cb "w10b_full") (res/Ok (nrv/w10b-full-program 48000 fused)))
-        ((equal cb "binaural_hrtf") (res/Ok (nsp/binaural-hrtf-program 48000 24 1 fused)))
-        ((equal cb "pitch_shift") (res/Ok (nsp/pitch-shift-program 48000 2 fused)))
-        ((equal cb "multiband_comp3") (res/Ok (nst/multiband-comp3-program 48000 fused)))
-        ((equal cb "chorus") (res/Ok (nst/chorus-program 48000 fused)))
-        ((equal cb "flanger") (res/Ok (nst/flanger-program 48000 fused)))
-        ((equal cb "fm4_synth") (res/Ok (nsp3/fm4-synth-program fused)))
-        ((equal cb "wt_synth") (res/Ok (nsp3/wt-synth-program fused)))
-        ((equal cb "granular") (res/Ok (nsp3/granular-program fused)))
-        ((equal cb "zdf_ladder") (res/Ok (nfp3/zdf-ladder-program fused)))
-        ((equal cb "tape_sat") (res/Ok (nfp3/tape-sat-program fused)))
-        ((equal cb "shimmer_delay") (res/Ok (nfp3/shimmer-delay-program fused)))
-        ((equal cb "w8b_neural_ns") (res/Ok (nrnn/w8b-neural-ns-program fused)))
-        ((equal cb "w10c_neural_voice") (res/Ok (nrnn/w10c-neural-voice-program fused)))
-        (t (res/Err (cat "unknown kernel: " orig))))))
+      (kernel-registry cb fused orig)))
 
   ;; Resolve a built-in kernel name (including `_unfused` suffix and documented aliases) into its lowered Program.
   (def kernel-program ((name str)) -> (res/Result sc/Program str)
@@ -266,8 +254,7 @@
                                 (mid-pre str) (mid-post str) (mid-buses str) (extra str)
                                 (arts (list (list str)))) -> str
     (let* ((k (sc/program-kernel p))
-           (l (sc/program-layout p))
-           (lhash (lay/layout-hash l)))
+           (l (sc/program-layout p)) (lhash (lay/layout-hash l)))
       (cat "{\n"
            "  \"schema\": " (json-str schema) ",\n"
            "  \"prefix\": " (json-str (ir/kernel-name k)) ",\n"
@@ -317,14 +304,21 @@
            (res/Err (cat "certificate source violation: " (car cvs)))
            (res/Ok (cert/cert-render model-text (list cert-sec))))))))
 
+  ;; Stage artifact production in order, preserving the original label and allocation on the first failure.
+  (def- artifact-binds (bindings body msg)
+    (if (null bindings) body
+      (let* ((b (car bindings)) (label (nth 2 b)))
+        `(match ,(cadr b)
+           ((res/Err ,msg) (res/Err ,(if label `(cat ,label ,msg) msg)))
+           ((res/Ok ,(car b)) ,(artifact-binds (cdr bindings) body msg))))))
+
+  ;; Bind successful artifacts before moving to the next emission stage.
+  (defmacro with-artifacts (bindings body) (artifact-binds bindings body `msg#))
+
   ;; Emit C11 header and standalone Lean 4 certificate for `p`, returning `(hdr . full-cert)`.
   (def- build-hdr-and-cert ((p sc/Program) (model-text str)) -> (res/Result (pair str str) str)
-    (match (c11/emit-c11-header p)
-      ((res/Err m) (res/Err (cat "emit-c11-header failed: " m)))
-      ((res/Ok hdr)
-       (match (build-full-cert p model-text)
-         ((res/Err m) (res/Err m))
-         ((res/Ok fc) (res/Ok (cons hdr fc)))))))
+    (with-artifacts ((hdr (c11/emit-c11-header p) "emit-c11-header failed: ") (fc (build-full-cert p model-text)))
+      (res/Ok (cons hdr fc))))
 
   ;; Verify every `(key fname bytes want-sha)` entry matches its SHA-256 and appears in `m`.
   (def- verify-artifacts ((m str) (xs (list (list str)))) -> bool
@@ -334,31 +328,28 @@
              (contains-p m (artifact-entry (nth 0 a) (nth 1 a) s))
              (verify-artifacts m (cdr xs))))))
 
+  ;; Shared input policy: refuse the first program error before running the source checker.
+  (def- bundle-error ((p sc/Program) (model str)) -> (? str)
+    (let ((vs (sc/program-violations p)))
+      (if (not (null vs)) (cat "invalid program: " (car vs))
+        (let ((ms (cert/cert-source-violations model)))
+          (if (null ms) nil (cat "invalid shared Lean model: " (car ms)))))))
+
   ;; Validate `p` and `model-text`, emit C11 source, C11 header, and a standalone self-contained Lean 4
   ;; certificate file (shared model + kernel section + `#print axioms`), verify certificate source rules,
   ;; and package everything with a deterministic SHA-256 manifest.
   (def build-c11-bundle ((p sc/Program) (model-text str)) -> (res/Result ArtBundle str)
-    (let ((vs (sc/program-violations p))
-          (mvs (cert/cert-source-violations model-text)))
-      (cond
-        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
-        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
-        (t
-         (match (c11/emit-c11 p)
-           ((res/Err m) (res/Err (cat "emit-c11 failed: " m)))
-           ((res/Ok src)
-            (match (build-hdr-and-cert p model-text)
-              ((res/Err m) (res/Err m))
-              ((res/Ok hc)
-               (let* ((k (sc/program-kernel p)) (pfx (ir/kernel-name k)) (fused (ir/kernel-fused k))
-                      (prof (if fused "fused" "unfused")) (stem (if fused pfx (cat pfx "_unfused")))
-                      (hdr (car hc)) (full-cert (cdr hc))
-                      (s1 (sha256-hex src)) (s2 (sha256-hex hdr)) (s3 (sha256-hex full-cert))
-                      (m-txt (render-std-manifest p "adsp-c11-bundle-v1" stem prof "c11"
-                                                  (list (list "source" (cat stem ".c") s1)
-                                                        (list "header" (cat stem ".h") s2)
-                                                        (list "certificate" (cat stem ".cert.lean") s3)))))
-                 (res/Ok (make-ArtBundle pfx stem prof "c11" src hdr full-cert m-txt s1 s2 s3)))))))))))
+    (let ((err (bundle-error p model-text)))
+      (if (not (null err)) (res/Err err)
+         (with-artifacts ((src (c11/emit-c11 p) "emit-c11 failed: ") (hc (build-hdr-and-cert p model-text)))
+           (let* ((k (sc/program-kernel p)) (pfx (ir/kernel-name k)) (fused (ir/kernel-fused k))
+                  (prof (if fused "fused" "unfused")) (stem (if fused pfx (cat pfx "_unfused")))
+                  (hdr (car hc)) (full-cert (cdr hc))
+                  (s1 (sha256-hex src)) (s2 (sha256-hex hdr)) (s3 (sha256-hex full-cert))
+                  (m-txt (render-std-manifest p "adsp-c11-bundle-v1" stem prof "c11"
+                           (list (list "source" (cat stem ".c") s1) (list "header" (cat stem ".h") s2)
+                                 (list "certificate" (cat stem ".cert.lean") s3)))))
+             (res/Ok (make-ArtBundle pfx stem prof "c11" src hdr full-cert m-txt s1 s2 s3)))))))
 
   ;; True iff `needle` occurs as a substring of `hay`.
   (def- contains-p ((hay str) (needle str)) -> bool
@@ -378,31 +369,16 @@
     (unshared str) (shared str) (cert str) (manifest str)
     (unshared-sha str) (shared-sha str) (cert-sha str))
 
-  ;; Return the C/Wasm kernel prefix of a `WasmBundle`.
+  ;; Wasm bundle fields: prefix and stem, unshared and shared modules, Lean certificate and JSON manifest.
+  ;; The -sha accessors return lowercase SHA-256 hex strings.
   (def wbundle-prefix ((b WasmBundle)) -> str (WasmBundle-prefix b))
-
-  ;; Return the filename stem of a `WasmBundle`.
   (def wbundle-stem ((b WasmBundle)) -> str (WasmBundle-stem b))
-
-  ;; Return the audited unshared `.wasm` binary bytes.
   (def wbundle-unshared ((b WasmBundle)) -> str (WasmBundle-unshared b))
-
-  ;; Return the audited shared (Threads/SAB) `.wasm` binary bytes.
   (def wbundle-shared ((b WasmBundle)) -> str (WasmBundle-shared b))
-
-  ;; Return the standalone verifiable Lean 4 certificate bytes.
   (def wbundle-cert ((b WasmBundle)) -> str (WasmBundle-cert b))
-
-  ;; Return the deterministic JSON manifest bytes (`adsp-wasm32-bundle-v1`).
   (def wbundle-manifest ((b WasmBundle)) -> str (WasmBundle-manifest b))
-
-  ;; Return the SHA-256 hex digest of the unshared `.wasm` binary.
   (def wbundle-unshared-sha ((b WasmBundle)) -> str (WasmBundle-unshared-sha b))
-
-  ;; Return the SHA-256 hex digest of the shared `.wasm` binary.
   (def wbundle-shared-sha ((b WasmBundle)) -> str (WasmBundle-shared-sha b))
-
-  ;; Return the SHA-256 hex digest of the standalone certificate.
   (def wbundle-cert-sha ((b WasmBundle)) -> str (WasmBundle-cert-sha b))
 
   ;; Collect wasm `io_in` or `io_out` byte offsets for channels `i .. n - 1`.
@@ -450,37 +426,21 @@
   (def- default-buses ((chans i64)) -> (list BusSpec)
     (if (fx<= chans 0) nil (list (make-busspec "audio" chans))))
 
-  ;; Validate input bus descriptors against total `chans_in` (returns "" if valid, else error message).
-  (def- check-in-buses ((bs (list BusSpec)) (chans i64) (tot i64) (ncap i64) (nval i64)) -> str
+  ;; Validate buses in declaration order. Input capture and validity must be an optional matched pair.
+  (def- check-buses ((bs (list BusSpec)) (chans i64) (in bool) (tot i64) (cap bool) (val bool)) -> str
     (if (null bs)
-      (cond
-        ((not (fx= tot chans)) "input bus widths do not sum to channels_in")
-        ((not (fx= ncap nval)) "capture and validity buses must appear as a matched pair")
-        (t ""))
-      (let* ((b (car bs))
-             (kd (busspec-kind b))
-             (w (busspec-width b)))
-        (cond
-          ((fx<= w 0) "bus width must be positive")
-          ((equal kd "audio") (check-in-buses (cdr bs) chans (fx+ tot w) ncap nval))
-          ((equal kd "capture")
-           (if (fx> ncap 0) "duplicate capture bus" (check-in-buses (cdr bs) chans (fx+ tot w) (fx+ ncap 1) nval)))
-          ((equal kd "validity")
-           (cond
-             ((not (fx= w 1)) "validity bus width must be 1")
-             ((fx> nval 0) "duplicate validity bus")
-             (t (check-in-buses (cdr bs) chans (fx+ tot 1) ncap (fx+ nval 1)))))
-          (t (cat "invalid input bus kind: " kd))))))
-
-  ;; Validate output bus descriptors against total `chans_out`.
-  (def- check-out-buses ((bs (list BusSpec)) (chans i64) (tot i64)) -> str
-    (if (null bs)
-      (if (fx= tot chans) "" "output bus widths do not sum to channels_out")
-      (let ((b (car bs)))
-        (cond
-          ((not (equal (busspec-kind b) "audio")) (cat "invalid output bus kind: " (busspec-kind b)))
-          ((fx<= (busspec-width b) 0) "output bus width must be positive")
-          (t (check-out-buses (cdr bs) chans (fx+ tot (busspec-width b))))))))
+      (cond ((not (fx= tot chans)) (if in "input bus widths do not sum to channels_in" "output bus widths do not sum to channels_out"))
+            ((not (equal cap val)) "capture and validity buses must appear as a matched pair")
+            (t ""))
+      (let* ((b (car bs)) (kd (busspec-kind b)) (w (busspec-width b)) (next (fx+ tot w)))
+        (cond ((and (not in) (not (equal kd "audio"))) (cat "invalid output bus kind: " kd))
+              ((fx<= w 0) (if in "bus width must be positive" "output bus width must be positive"))
+              ((equal kd "audio") (check-buses (cdr bs) chans in next cap val))
+              ((equal kd "capture") (if cap "duplicate capture bus" (check-buses (cdr bs) chans in next t val)))
+              ((equal kd "validity")
+               (cond ((not (fx= w 1)) "validity bus width must be 1") (val "duplicate validity bus")
+                     (t (check-buses (cdr bs) chans in next cap t))))
+              (t (cat "invalid input bus kind: " kd))))))
 
   ;; Render ordered bus descriptors as a JSON array with explicit channel offsets.
   (def- json-bus-list ((bs (list BusSpec)) (off i64) (first bool) (acc str)) -> str
@@ -529,36 +489,25 @@
                                 (in-buses (list BusSpec)) (out-buses (list BusSpec)))
       -> (res/Result WasmBundle str)
     (let* ((k (sc/program-kernel p))
-           (vs (sc/program-violations p))
-           (mvs (cert/cert-source-violations model-text))
-           (ibe (check-in-buses in-buses (ir/kernel-chans-in k) 0 0 0))
-           (obe (check-out-buses out-buses (ir/kernel-chans-out k) 0)))
+           (err (bundle-error p model-text))
+           (ibe (check-buses in-buses (ir/kernel-chans-in k) t 0 nil nil))
+           (obe (check-buses out-buses (ir/kernel-chans-out k) nil 0 nil nil)))
       (cond
-        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
-        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
+        ((not (null err)) (res/Err err))
         ((not (equal ibe "")) (res/Err (cat "invalid input buses: " ibe)))
         ((not (equal obe "")) (res/Err (cat "invalid output buses: " obe)))
         ((ir/kernel-fused k) (res/Err "wasm32 bundle requires the unfused floating-point profile"))
         (t
-         (match (ew/emit-wasm p nil)
-           ((res/Err m) (res/Err (cat "emit-wasm (unshared) failed: " m)))
-           ((res/Ok bu)
-            (match (ew/emit-wasm p t)
-              ((res/Err m) (res/Err (cat "emit-wasm (shared) failed: " m)))
-              ((res/Ok bs)
-               (let ((au (wa/audit-wasm p nil bu)) (as (wa/audit-wasm p t bs)))
-                 (cond
-                   ((not (null au)) (res/Err (cat "wasm_audit (unshared) failed: " (car au))))
+         (with-artifacts ((bu (ew/emit-wasm p nil) "emit-wasm (unshared) failed: ")
+                          (bs (ew/emit-wasm p t) "emit-wasm (shared) failed: "))
+           (let ((au (wa/audit-wasm p nil bu)) (as (wa/audit-wasm p t bs)))
+             (cond ((not (null au)) (res/Err (cat "wasm_audit (unshared) failed: " (car au))))
                    ((not (null as)) (res/Err (cat "wasm_audit (shared) failed: " (car as))))
-                   (t
-                    (match (build-full-cert p model-text)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok full-cert)
-                       (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused"))
-                              (wml (wl/wasm-layout-of p))
-                              (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
-                              (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
-                         (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))))))
+                   (t (with-artifacts ((full-cert (build-full-cert p model-text)))
+                        (let* ((pfx (ir/kernel-name k)) (stem (cat pfx "_unfused")) (wml (wl/wasm-layout-of p))
+                               (u-sha (sha256-hex bu)) (s-sha (sha256-hex bs)) (c-sha (sha256-hex full-cert))
+                               (m-txt (render-wasm-manifest p wml stem in-buses out-buses u-sha s-sha c-sha)))
+                          (res/Ok (make-WasmBundle pfx stem bu bs full-cert m-txt u-sha s-sha c-sha))))))))))))
 
   ;; Validate `p` (must be unfused) and `model-text`, emit and audit both unshared and shared wasm32 binaries with default single-bus descriptors derived from `channels_in`/`channels_out`.
   (def build-wasm-bundle ((p sc/Program) (model-text str)) -> (res/Result WasmBundle str)
@@ -581,73 +530,50 @@
     (elf str) (macos str) (ios str) (iossim str) (header str) (cert str) (manifest str)
     (elf-sha str) (macos-sha str) (ios-sha str) (iossim-sha str) (header-sha str) (cert-sha str))
 
-  ;; Return the C ABI symbol prefix of an `A64Bundle`.
+  ;; AArch64 bundle fields: Android API 29+ ELF, macOS 14+ / iOS 17+ / Simulator Mach-O, C header, Lean certificate and manifest.
+  ;; The -sha accessors return lowercase SHA-256 hex strings.
   (def abundle-prefix ((b A64Bundle)) -> str (A64Bundle-prefix b))
-  ;; Return the filename stem of an `A64Bundle`.
   (def abundle-stem ((b A64Bundle)) -> str (A64Bundle-stem b))
-  ;; Return the audited AArch64 ELF64 object bytes (Android API 29+).
   (def abundle-elf ((b A64Bundle)) -> str (A64Bundle-elf b))
-  ;; Return the audited arm64 Mach-O object bytes (macOS 14+).
   (def abundle-macos ((b A64Bundle)) -> str (A64Bundle-macos b))
-  ;; Return the audited arm64 Mach-O object bytes (iOS 17+).
   (def abundle-ios ((b A64Bundle)) -> str (A64Bundle-ios b))
-  ;; Return the audited arm64 Mach-O object bytes (iOS 17+ Simulator).
   (def abundle-iossim ((b A64Bundle)) -> str (A64Bundle-iossim b))
-  ;; Return the C ABI header bytes.
   (def abundle-header ((b A64Bundle)) -> str (A64Bundle-header b))
-  ;; Return the standalone verifiable Lean 4 certificate bytes.
   (def abundle-cert ((b A64Bundle)) -> str (A64Bundle-cert b))
-  ;; Return the deterministic `adsp-a64-bundle-v1` JSON manifest bytes.
   (def abundle-manifest ((b A64Bundle)) -> str (A64Bundle-manifest b))
-  ;; Return the SHA-256 hex digest of the ELF64 Android object.
   (def abundle-elf-sha ((b A64Bundle)) -> str (A64Bundle-elf-sha b))
-  ;; Return the SHA-256 hex digest of the Mach-O macOS object.
   (def abundle-macos-sha ((b A64Bundle)) -> str (A64Bundle-macos-sha b))
-  ;; Return the SHA-256 hex digest of the Mach-O iOS object.
   (def abundle-ios-sha ((b A64Bundle)) -> str (A64Bundle-ios-sha b))
-  ;; Return the SHA-256 hex digest of the Mach-O iOS Simulator object.
   (def abundle-iossim-sha ((b A64Bundle)) -> str (A64Bundle-iossim-sha b))
-  ;; Return the SHA-256 hex digest of the C ABI header.
   (def abundle-header-sha ((b A64Bundle)) -> str (A64Bundle-header-sha b))
-  ;; Return the SHA-256 hex digest of the standalone Lean 4 certificate.
   (def abundle-cert-sha ((b A64Bundle)) -> str (A64Bundle-cert-sha b))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects (Android ELF64 + macOS/iOS/iOS-Sim Mach-O with optional per-platform `minos` overrides), header, and Lean 4 cert.
   (def build-a64-bundle-minos ((p sc/Program) (model-text str)
                                (minos-mac (? i64)) (minos-ios (? i64)) (minos-sim (? i64))) -> (res/Result A64Bundle str)
     (let* ((k (sc/program-kernel p))
-           (vs (sc/program-violations p))
-           (mvs (cert/cert-source-violations model-text))
+           (err (bundle-error p model-text))
            (m-mac (if (null minos-mac) (om/default-minos (om/PLAT-MACOS)) minos-mac))
            (m-ios (if (null minos-ios) (om/default-minos (om/PLAT-IOS)) minos-ios))
            (m-sim (if (null minos-sim) (om/default-minos (om/PLAT-IOSSIM)) minos-sim)))
       (cond
-        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
-        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
+        ((not (null err)) (res/Err err))
         ((not (ir/kernel-fused k)) (res/Err "a64 bundle requires the fused floating-point profile"))
         (t
-         (match (ea/emit-a64-elf p)
-           ((res/Err m) (res/Err (cat "emit-a64-elf failed: " m)))
-           ((res/Ok b-elf)
-            (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m-mac)
-              ((res/Err m) (res/Err (cat "emit-a64-macho (macos) failed: " m)))
-              ((res/Ok b-mac)
-               (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) m-ios)
-                 ((res/Err m) (res/Err (cat "emit-a64-macho (ios) failed: " m)))
-                 ((res/Ok b-ios)
-                  (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m-sim)
-                    ((res/Err m) (res/Err (cat "emit-a64-macho (iossim) failed: " m)))
-                    ((res/Ok b-sim)
-                     (let ((ae (aa/audit-a64-elf p b-elf))
-                           (am (aa/audit-a64-macho p (om/PLAT-MACOS) b-mac))
-                           (ai (aa/audit-a64-macho p (om/PLAT-IOS) b-ios))
-                           (as (aa/audit-a64-macho p (om/PLAT-IOSSIM) b-sim)))
-                       (cond
-                         ((not (null ae)) (res/Err (cat "a64_audit (elf) failed: " (car ae))))
-                         ((not (null am)) (res/Err (cat "a64_audit (macos) failed: " (car am))))
-                         ((not (null ai)) (res/Err (cat "a64_audit (ios) failed: " (car ai))))
-                         ((not (null as)) (res/Err (cat "a64_audit (iossim) failed: " (car as))))
-                         (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim))))))))))))))))
+         (with-artifacts ((b-elf (ea/emit-a64-elf p) "emit-a64-elf failed: ")
+                          (b-mac (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m-mac) "emit-a64-macho (macos) failed: ")
+                          (b-ios (ea/emit-a64-macho-minos p (om/PLAT-IOS) m-ios) "emit-a64-macho (ios) failed: ")
+                          (b-sim (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m-sim) "emit-a64-macho (iossim) failed: "))
+           (let ((ae (aa/audit-a64-elf p b-elf))
+                 (am (aa/audit-a64-macho p (om/PLAT-MACOS) b-mac))
+                 (ai (aa/audit-a64-macho p (om/PLAT-IOS) b-ios))
+                 (as (aa/audit-a64-macho p (om/PLAT-IOSSIM) b-sim)))
+             (cond
+               ((not (null ae)) (res/Err (cat "a64_audit (elf) failed: " (car ae))))
+               ((not (null am)) (res/Err (cat "a64_audit (macos) failed: " (car am))))
+               ((not (null ai)) (res/Err (cat "a64_audit (ios) failed: " (car ai))))
+               ((not (null as)) (res/Err (cat "a64_audit (iossim) failed: " (car as))))
+               (t (finish-a64-bundle p model-text b-elf b-mac b-ios b-sim)))))))))
 
   ;; Validate `p` (must be fused) and `model-text`, emit and audit all 4 direct AArch64 NEON objects using freestanding Mach-O deployment-target defaults (`macOS 11.0`, `iOS 12.0`, `iOS-Sim 14.0`).
   (def build-a64-bundle ((p sc/Program) (model-text str)) -> (res/Result A64Bundle str)
@@ -656,10 +582,8 @@
   ;; Emit header, certificate, and SHA-256 manifest for already-audited direct AArch64 objects.
   (def- finish-a64-bundle ((p sc/Program) (model-text str) (b-elf str) (b-mac str)
                            (b-ios str) (b-sim str)) -> (res/Result A64Bundle str)
-    (match (build-hdr-and-cert p model-text)
-      ((res/Err m) (res/Err m))
-      ((res/Ok hc)
-       (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+    (with-artifacts ((hc (build-hdr-and-cert p model-text)))
+      (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
               (hdr (car hc)) (full-cert (cdr hc))
               (e-sha (sha256-hex b-elf)) (m-sha (sha256-hex b-mac))
               (i-sha (sha256-hex b-ios)) (s-sha (sha256-hex b-sim))
@@ -672,7 +596,7 @@
                              (list "header" (cat pfx ".h") h-sha)
                              (list "certificate" (cat pfx ".cert.lean") c-sha)))))
          (res/Ok (make-A64Bundle pfx pfx b-elf b-mac b-ios b-sim hdr full-cert m-txt
-                                 e-sha m-sha i-sha s-sha h-sha c-sha))))))
+                                 e-sha m-sha i-sha s-sha h-sha c-sha)))))
 
   ;; Verify that an `A64Bundle`'s recorded hashes match all 6 artifact byte payloads and manifest entries.
   (def verify-a64-bundle ((b A64Bundle)) -> bool
@@ -691,46 +615,34 @@
     (elf str) (header str) (cert str) (manifest str)
     (elf-sha str) (header-sha str) (cert-sha str))
 
-  ;; Return the C ABI symbol prefix of an `X64Bundle`.
+  ;; x86-64 bundle fields: ELF (or COFF for Win64), C header, Lean certificate and deterministic manifest.
+  ;; The -sha accessors return lowercase SHA-256 hex strings.
   (def xbundle-prefix ((b X64Bundle)) -> str (X64Bundle-prefix b))
-  ;; Return the filename stem of an `X64Bundle`.
   (def xbundle-stem ((b X64Bundle)) -> str (X64Bundle-stem b))
-  ;; Return the audited x86-64 AVX2/FMA ELF64 object bytes.
   (def xbundle-elf ((b X64Bundle)) -> str (X64Bundle-elf b))
-  ;; Return the C ABI header bytes.
   (def xbundle-header ((b X64Bundle)) -> str (X64Bundle-header b))
-  ;; Return the standalone verifiable Lean 4 certificate bytes.
   (def xbundle-cert ((b X64Bundle)) -> str (X64Bundle-cert b))
-  ;; Return the deterministic `adsp-x64-bundle-v1` JSON manifest bytes.
   (def xbundle-manifest ((b X64Bundle)) -> str (X64Bundle-manifest b))
-  ;; Return the SHA-256 hex digest of the x86-64 ELF64 object.
   (def xbundle-elf-sha ((b X64Bundle)) -> str (X64Bundle-elf-sha b))
-  ;; Return the SHA-256 hex digest of the C ABI header.
   (def xbundle-header-sha ((b X64Bundle)) -> str (X64Bundle-header-sha b))
-  ;; Return the SHA-256 hex digest of the standalone Lean 4 certificate.
   (def xbundle-cert-sha ((b X64Bundle)) -> str (X64Bundle-cert-sha b))
 
   ;; Shared builder for direct x86-64 ELF64 (`is-coff = nil`) and Win64 COFF (`is-coff = t`) bundles.
   (def- build-x64-one-bundle ((p sc/Program) (model-text str) (is-coff bool)) -> (res/Result X64Bundle str)
     (let* ((k (sc/program-kernel p))
-           (vs (sc/program-violations p))
-           (mvs (cert/cert-source-violations model-text)))
+           (err (bundle-error p model-text)))
       (cond
-        ((not (null vs)) (res/Err (cat "invalid program: " (car vs))))
-        ((not (null mvs)) (res/Err (cat "invalid shared Lean model: " (car mvs))))
+        ((not (null err)) (res/Err err))
         ((not (ir/kernel-fused k))
          (res/Err (if is-coff "x64 COFF bundle requires the fused floating-point profile"
                     "x64 bundle requires the fused floating-point profile")))
         (t
-         (match (if is-coff (ex64/emit-x64-coff p) (ex64/emit-x64-elf p))
-           ((res/Err m) (res/Err (cat (if is-coff "emit-x64-coff failed: " "emit-x64-elf failed: ") m)))
-           ((res/Ok b-obj)
+         (with-artifacts ((b-obj (if is-coff (ex64/emit-x64-coff p) (ex64/emit-x64-elf p))
+                                 (if is-coff "emit-x64-coff failed: " "emit-x64-elf failed: ")))
             (let ((ae (if is-coff (ax64/audit-x64-coff p b-obj) (ax64/audit-x64-elf p b-obj))))
               (if (not (null ae))
                 (res/Err (cat (if is-coff "audit-x64-coff failed: " "x64_audit failed: ") (car ae)))
-                (match (build-hdr-and-cert p model-text)
-                  ((res/Err m) (res/Err m))
-                  ((res/Ok hc)
+                (with-artifacts ((hc (build-hdr-and-cert p model-text)))
                    (let* ((pfx (ir/kernel-name k)) (hdr (car hc)) (full-cert (cdr hc))
                           (e-sha (sha256-hex b-obj)) (h-sha (sha256-hex hdr)) (c-sha (sha256-hex full-cert))
                           (schema (if is-coff "adsp-x64-coff-bundle-v1" "adsp-x64-bundle-v1"))
@@ -741,7 +653,7 @@
                                    (list (list ak (cat pfx ext) e-sha)
                                          (list "header" (cat pfx ".h") h-sha)
                                          (list "certificate" (cat pfx ".cert.lean") c-sha)))))
-                     (res/Ok (make-X64Bundle pfx pfx b-obj hdr full-cert m-txt e-sha h-sha c-sha)))))))))))))
+                     (res/Ok (make-X64Bundle pfx pfx b-obj hdr full-cert m-txt e-sha h-sha c-sha)))))))))))
 
   ;; Verify that an `X64Bundle`'s recorded hashes match all 3 artifact payloads and manifest entries.
   (def- verify-x64-one ((b X64Bundle) (ak str) (ext str)) -> bool

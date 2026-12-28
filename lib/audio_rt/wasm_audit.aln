@@ -1,21 +1,7 @@
-;;; audio_rt.wasm_audit -- decoded-object section 6.5 and structural/access section 6.6 auditor for wasm32
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 6.1, 6.5, and 6.6). Pure.
-;;; Decodes a raw `.wasm` binary via `audio_rt.wasm_dec` and statically verifies:
-;;; - Section 6.5 object rules: zero forbidden sections (imports, tables, globals, start, elements, tags, custom),
-;;;   exact fixed memory pages (`min == max`) and shared flag, exact active data segments inside `[16, slab_base)`,
-;;;   strict closed allowlist of scalar/SIMD128/Threads opcodes (excluding relaxed SIMD, SIMD lane/splat memory
-;;;   ops, trapping float-to-int truncations, `unreachable`, `call`, `call_indirect`, `br_table`, `memory.grow`),
-;;;   exact 22-export entry binding with exact getter body verification and distinct stateful entry role checks,
-;;;   local index bounds, and engine local/body ceilings.
-;;; - Decoded section 6.6 invariants: control-flow-sound abstract-stack address provenance, unsigned interval
-;;;   overlap checks for static/pointer/base accesses, per-entry read/write base permissions across all 21 exports,
-;;;   exclusive header-only natural-aligned atomics in `shared` mode, unconditional top-level release publication
-;;;   ordering, exact dominating total-form guards on both dividend and divisor of every `i32.div_s`/`i32.rem_s`
-;;;   and non-zero guard on every `i32.rem_u`, and structured CFG with loop-exit termination and zero trailing
-;;;   instructions past function `end`.
-;;; Note: full IR-to-object per-site emission tagging, dynamic index-grammar bound recomputation and loop-bound
-;;; matching, release-store source-operand checks, and `event_stage`-before-`cons` ordering from section 6.6
-;;; remain tracked as follow-up hardening beyond this decoded-object auditor.
+;;; audio_rt.wasm_audit -- Decoded wasm32 object and control-flow audit (audio DSP design sections 5.6, 6.1, 6.5-6.6).
+;;; Checks fixed memory & disjoint data, exact entry roles, bounded locals/bodies and closed opcodes/sections.
+;;; Flow checks cover address provenance, per-entry access, shared header atomics, unconditional releases and loop exit;
+;;; div/rem guards must dominate use. Per-site IR tagging, release operands and event_stage/cons order are outside this audit.
 (module audio_rt.wasm_audit
   (export audit-wasm)
 
@@ -69,10 +55,8 @@
     (let* ((forb (wd/decmod-forbidden-secs m))
            (ms (wd/decmod-mems m))
            (want-fl (if shared 3 1))
-           (want-pgs (wl/wasmmemlayout-pages wml))
-           (want-ds (wl/wasm-const-datas p wml))
-           (got-ds (wd/decmod-datas m))
-           (fts (wd/decmod-func-types m))
+           (want-pgs (wl/wasmmemlayout-pages wml)) (want-ds (wl/wasm-const-datas p wml))
+           (got-ds (wd/decmod-datas m)) (fts (wd/decmod-func-types m))
            (fns (wd/decmod-funcs m)))
       (append
         (if (null forb) nil
@@ -92,7 +76,7 @@
               (list "wasm_audit: function section and code section must define exactly the 21 ABI entries")))))))
 
   ;; Verify export set, unique function bindings, and exact function signatures.
-  (def- audit-exports ((m wd/DecMod)) -> (list str)
+  (def- audit-exports ((m wd/DecMod) (expected (list (pair str (pair (list i64) (list i64)))))) -> (list str)
     (let ((es (wd/decmod-exports m))
           (mem-e (find-export (wd/decmod-exports m) "memory")))
       (append
@@ -101,7 +85,7 @@
         (append
           (if (and (not (null mem-e)) (fx= (we/wasmexport-kind mem-e) (we/EXP-MEM)) (fx= (we/wasmexport-idx mem-e) 0))
             nil (list "wasm_audit: missing or invalid 'memory' export"))
-          (audit-fn-exports m (expected-fn-exports) nil)))))
+          (audit-fn-exports m expected nil)))))
 
   ;; Check each expected function export exists with exact signature and distinct function index.
   (def- audit-fn-exports ((m wd/DecMod) (want (list (pair str (pair (list i64) (list i64)))))
@@ -110,8 +94,7 @@
       (let* ((nm (car (car want)))
              (sig (cdr (car want)))
              (ex (find-export (wd/decmod-exports m) nm))
-             (ts (wd/decmod-types m))
-             (fts (wd/decmod-func-types m)))
+             (ts (wd/decmod-types m)) (fts (wd/decmod-func-types m)))
         (cond
           ((null ex)
            (cons (cat "wasm_audit: missing required export '" nm "'")
@@ -133,9 +116,6 @@
                  (if sig-ok nil (list (cat "wasm_audit: export '" nm "' has wrong WebAssembly type signature")))
                  (audit-fn-exports m (cdr want) (cons fidx used-idxs))))))))))
 
-  ;; Exact instruction equality helper for binding getter bodies against certified layout.
-  (def- insns-eq ((a (list wd/WInsn)) (b (list wd/WInsn))) -> bool (equal a b))
-
   ;; Expected exact instruction list for `io_in_offset` / `io_out_offset`.
   (def- want-io-getter ((base i64) (chans i64) (mf i64)) -> (list wd/WInsn)
     (if (fx<= chans 0)
@@ -147,39 +127,39 @@
               (wd/WiI32Const base base) (wd/WiOp (we/OP-I32-ADD))
               (wd/WiElse) (wd/WiI32Const -1 4294967295) (wd/WiEnd) (wd/WiEnd)))))
 
-  ;; Expected exact instruction list for `table_stage_offset` / `bank_stage_offset`.
-  (def- want-stage-chain ((xs (list (pair i64 i64)))) -> (list wd/WInsn)
+  ;; Match exactly one end per nested if plus the function end, without constructing expected instructions.
+  (def- getter-ends-p ((ins (list wd/WInsn)) (left i64)) -> bool
+    (if (fx= left 0) (null ins)
+      (match ins ((cons (wd/WiEnd) rest) (getter-ends-p rest (fx- left 1))) (_ nil))))
+
+  ;; Compare each stage's id and offset, then its absent sentinel and exact number of end markers.
+  (def- stage-getter-p ((ins (list wd/WInsn)) (xs (list (pair i64 i64))) (depth i64)) -> bool
     (if (null xs)
-      (list (wd/WiI32Const -1 4294967295))
-      (let ((id (car (car xs)))
-            (off (cdr (car xs))))
-        (append (list (wd/WiLocalGet 0) (wd/WiI32Const id id) (wd/WiOp (we/OP-I32-EQ))
-                      (wd/WiIf (we/WT-I32)) (wd/WiI32Const off off) (wd/WiElse))
-                (append (want-stage-chain (cdr xs)) (list (wd/WiEnd)))))))
+      (match ins ((cons (wd/WiI32Const -1 4294967295) rest) (getter-ends-p rest depth)) (_ nil))
+      (match ins
+        ((cons (wd/WiLocalGet 0) (cons (wd/WiI32Const id u-id) (cons (wd/WiOp 70)
+          (cons (wd/WiIf 127) (cons (wd/WiI32Const off u-off) (cons (wd/WiElse) rest))))))
+         (and (= id (car (car xs))) (fx= u-id (car (car xs)))
+              (= off (cdr (car xs))) (fx= u-off (cdr (car xs)))
+              (stage-getter-p rest (cdr xs) (fx+ depth 1))))
+        (_ nil))))
 
-  ;; Expected full instruction list for `table_stage_offset` / `bank_stage_offset` (including closing `end`).
-  (def- want-stage-getter ((xs (list (pair i64 i64)))) -> (list wd/WInsn)
-    (append (want-stage-chain xs) (list (wd/WiEnd))))
+  ;; Constant getters must contain exactly the typed constant and one end marker.
+  (def- const-getter-p ((ins (list wd/WInsn)) (want int) (wide bool)) -> bool
+    (match ins
+      ((list (wd/WiI32Const v _) (wd/WiEnd)) (and (not wide) (= v want)))
+      ((list (wd/WiI64Const v) (wd/WiEnd)) (and wide (= v want)))
+      (_ nil)))
 
-  ;; Verify a constant i32 getter body is strictly `(i32.const want; end)`.
-  (def- check-const-i32-body ((nm str) (ins (list wd/WInsn)) (want int)) -> (list str)
-    (if (and (fx= (len ins) 2)
-             (match (nth 0 ins) ((wd/WiI32Const v _) (= v want)) (_ nil))
-             (match (nth 1 ins) ((wd/WiEnd) t) (_ nil)))
-      nil
-      (list (cat "wasm_audit: entry '" nm "' body does not match constant i32 getter (" (str want) ")"))))
+  ;; Preserve the public diagnostic: only i32 mismatches include the expected value.
+  (def- const-getter-error ((nm str) (ins (list wd/WInsn)) (want int) (wide bool)) -> (list str)
+    (if (const-getter-p ins want wide) nil
+      (list (cat "wasm_audit: entry '" nm "' body does not match constant "
+                 (if wide "i64 getter" (cat "i32 getter (" (str want) ")"))))))
 
-  ;; Verify a constant i64 getter body is strictly `(i64.const want; end)`.
-  (def- check-const-i64-body ((nm str) (ins (list wd/WInsn)) (want int)) -> (list str)
-    (if (and (fx= (len ins) 2)
-             (match (nth 0 ins) ((wd/WiI64Const v) (= v want)) (_ nil))
-             (match (nth 1 ins) ((wd/WiEnd) t) (_ nil)))
-      nil
-      (list (cat "wasm_audit: entry '" nm "' body does not match constant i64 getter"))))
-
-  ;; True when instruction `v[i]` is `WiLocalGet(idx)`.
-  (def- is-lget ((v (vec wd/WInsn)) (i i64) (idx i64)) -> bool
-    (match (at v i) ((wd/WiLocalGet k) (fx= k idx)) (_ nil)))
+  ;; Local index, or -1 for a different instruction.
+  (def- lget-index ((v (vec wd/WInsn)) (i i64)) -> i64
+    (match (at v i) ((wd/WiLocalGet k) k) (_ -1)))
 
   ;; True when instruction `v[i]` is `WiI32Const(val)`.
   (def- is-i32c ((v (vec wd/WInsn)) (i i64) (val int)) -> bool
@@ -193,8 +173,8 @@
   ;; verifying both divisor `tb != 0` and `!(ta == INT32_MIN && tb == -1)` on the exact same locals `(ta, tb)`.
   (def- divrem-guarded-p ((v (vec wd/WInsn)) (i i64) (is-rem bool)) -> bool
     (if (fx< i 17) nil
-      (let ((ta (match (at v (fx- i 2)) ((wd/WiLocalGet k) k) (_ -1)))
-            (tb (match (at v (fx- i 1)) ((wd/WiLocalGet k) k) (_ -1)))
+      (let ((ta (lget-index v (fx- i 2)))
+            (tb (lget-index v (fx- i 1)))
             (ovf (if is-rem 0 -2147483648)))
         (and (fx>= ta 0) (fx>= tb 0) (not (fx= ta tb))
              (match (at v (fx- i 3)) ((wd/WiElse) t) (_ nil))
@@ -203,27 +183,27 @@
              (is-op v (fx- i 6) (we/OP-I32-AND))
              (is-op v (fx- i 7) (we/OP-I32-EQ))
              (is-i32c v (fx- i 8) -1)
-             (is-lget v (fx- i 9) tb)
+             (fx= (lget-index v (fx- i 9)) tb)
              (is-op v (fx- i 10) (we/OP-I32-EQ))
              (is-i32c v (fx- i 11) -2147483648)
-             (is-lget v (fx- i 12) ta)
+             (fx= (lget-index v (fx- i 12)) ta)
              (match (at v (fx- i 13)) ((wd/WiElse) t) (_ nil))
              (is-i32c v (fx- i 14) 0)
              (match (at v (fx- i 15)) ((wd/WiIf bt) (fx= bt (we/WT-I32))) (_ nil))
              (is-op v (fx- i 16) (we/OP-I32-EQZ))
-             (is-lget v (fx- i 17) tb)))))
+             (fx= (lget-index v (fx- i 17)) tb)))))
 
   ;; True when `i32.rem_u` at `v[i]` is dominated within the same straight-line block by `(local.get d; i32.eqz; br_if)`.
   (def- remu-guarded-p ((v (vec wd/WInsn)) (i i64)) -> bool
     (if (fx< i 4) nil
-      (let ((d (match (at v (fx- i 1)) ((wd/WiLocalGet k) k) (_ -1))))
-        (if (fx< d 0) nil (scan-remu-guard v (fx- i 2) d 12)))))
+      (let ((d (lget-index v (fx- i 1))))
+        (and (fx>= d 0) (scan-remu-guard v (fx- i 2) d 12)))))
 
   ;; Scan backwards at most `lim` straight-line instructions for `(local.get d; i32.eqz; br_if)` with no write to `d`.
   (def- scan-remu-guard ((v (vec wd/WInsn)) (j i64) (d i64) (lim i64)) -> bool
     (cond
       ((or (fx< j 2) (fx<= lim 0)) nil)
-      ((and (is-lget v (fx- j 2) d) (is-op v (fx- j 1) (we/OP-I32-EQZ))
+      ((and (fx= (lget-index v (fx- j 2)) d) (is-op v (fx- j 1) (we/OP-I32-EQZ))
             (match (at v j) ((wd/WiBrIf _) t) (_ nil)))
        t)
       (t
@@ -259,73 +239,70 @@
   (def- insns-to-vec ((xs (list wd/WInsn))) -> (vec wd/WInsn)
     (fill-insns xs (vec-make (len xs) (wd/WiNop)) 0))
 
+  ;; Successful role checks allocate no diagnostics.
+  (def- entry-check ((ok bool) (msg str)) -> (list str) (if ok nil (list msg)))
+
   ;; Audit exact entry-role binding for all 21 exports (exact getter instructions + stateful role invariants).
   (def- audit-entry-role ((nm str) (df wd/DecFunc) (fr waf/FlowRes) (p sc/Program)
                           (wml wl/WasmMemLayout)) -> (list str)
     (let* ((ins (wd/decfunc-insns df))
-           (k (sc/program-kernel p))
-           (l (sc/program-layout p))
-           (mf (ir/kernel-max-frames k))
-           (ci (ir/kernel-chans-in k))
+           (k (sc/program-kernel p)) (l (sc/program-layout p))
+           (mf (ir/kernel-max-frames k)) (ci (ir/kernel-chans-in k))
            (co (ir/kernel-chans-out k))
            (io-in (if (fx> ci 0) (wl/wasm-region-addr p wml (sc/program-io-in p)) 0))
            (io-out (if (fx> co 0) (wl/wasm-region-addr p wml (sc/program-io-out p)) 0)))
       (cond
-        ((equal nm "abi_version") (check-const-i32-body nm ins (sc/ABI-VERSION)))
-        ((equal nm "layout_hash") (check-const-i64-body nm ins (lay/layout-hash l)))
-        ((equal nm "slab_offset") (check-const-i32-body nm ins (wl/wasmmemlayout-slab-base wml)))
-        ((equal nm "slab_bytes") (check-const-i32-body nm ins (wl/wasmmemlayout-slab-bytes wml)))
-        ((equal nm "max_frames") (check-const-i32-body nm ins mf))
-        ((equal nm "channels_in") (check-const-i32-body nm ins ci))
-        ((equal nm "channels_out") (check-const-i32-body nm ins co))
-        ((equal nm "latency_frames") (check-const-i32-body nm ins (sc/program-latency p)))
-        ((equal nm "ring_capacity") (check-const-i32-body nm ins (fxshl 1 (ir/kernel-ring-log2 k))))
-        ((equal nm "mailbox_offset") (check-const-i32-body nm ins (wl/wasmmemlayout-mailbox-off wml)))
+        ((equal nm "abi_version") (const-getter-error nm ins (sc/ABI-VERSION) nil))
+        ((equal nm "layout_hash") (const-getter-error nm ins (lay/layout-hash l) t))
+        ((equal nm "slab_offset") (const-getter-error nm ins (wl/wasmmemlayout-slab-base wml) nil))
+        ((equal nm "slab_bytes") (const-getter-error nm ins (wl/wasmmemlayout-slab-bytes wml) nil))
+        ((equal nm "max_frames") (const-getter-error nm ins mf nil))
+        ((equal nm "channels_in") (const-getter-error nm ins ci nil))
+        ((equal nm "channels_out") (const-getter-error nm ins co nil))
+        ((equal nm "latency_frames") (const-getter-error nm ins (sc/program-latency p) nil))
+        ((equal nm "ring_capacity") (const-getter-error nm ins (fxshl 1 (ir/kernel-ring-log2 k)) nil))
+        ((equal nm "mailbox_offset") (const-getter-error nm ins (wl/wasmmemlayout-mailbox-off wml) nil))
         ((equal nm "io_in_offset")
-         (if (insns-eq ins (want-io-getter io-in ci mf)) nil
-           (list "wasm_audit: io_in_offset body does not match certified input-channel offset getter")))
+         (entry-check (equal ins (want-io-getter io-in ci mf))
+           "wasm_audit: io_in_offset body does not match certified input-channel offset getter"))
         ((equal nm "io_out_offset")
-         (if (insns-eq ins (want-io-getter io-out co mf)) nil
-           (list "wasm_audit: io_out_offset body does not match certified output-channel offset getter")))
+         (entry-check (equal ins (want-io-getter io-out co mf))
+           "wasm_audit: io_out_offset body does not match certified output-channel offset getter"))
         ((equal nm "table_stage_offset")
-         (if (insns-eq ins (want-stage-getter (wl/wasmmemlayout-table-stages wml))) nil
-           (list "wasm_audit: table_stage_offset body does not match certified table stage getter")))
+         (entry-check (stage-getter-p ins (wl/wasmmemlayout-table-stages wml) 1)
+           "wasm_audit: table_stage_offset body does not match certified table stage getter"))
         ((equal nm "bank_stage_offset")
-         (if (insns-eq ins (want-stage-getter (wl/wasmmemlayout-bank-stages wml))) nil
-           (list "wasm_audit: bank_stage_offset body does not match certified bank stage getter")))
+         (entry-check (stage-getter-p ins (wl/wasmmemlayout-bank-stages wml) 1)
+           "wasm_audit: bank_stage_offset body does not match certified bank stage getter"))
         ((equal nm "position")
-         (if (and (waf/flowres-saw-hdr-check fr) (waf/flowres-pos-ld fr)) nil
-           (list "wasm_audit: position must verify slab header and read HDR-POS-OFF")))
+         (entry-check (and (waf/flowres-saw-hdr-check fr) (waf/flowres-pos-ld fr))
+           "wasm_audit: position must verify slab header and read HDR-POS-OFF"))
         ((equal nm "init")
-         (if (and (waf/flowres-saw-magic fr) (waf/flowres-saw-init fr)
+         (entry-check (and (waf/flowres-saw-magic fr) (waf/flowres-saw-init fr)
                   (waf/flowres-prod-st fr) (waf/flowres-cons-st fr) (waf/flowres-pos-st fr))
-           nil
-           (list "wasm_audit: init must write magic, prod/cons/pos, and final HDR-INIT-OFF")))
+           "wasm_audit: init must write magic, prod/cons/pos, and final HDR-INIT-OFF"))
         ((equal nm "param_set")
          (let ((need-pm (fx> (len (sc/program-params p)) 0)))
-           (if (and (waf/flowres-saw-hdr-check fr) (or (not need-pm) (waf/flowres-saw-pm fr))) nil
-             (list "wasm_audit: param_set must verify slab header and read param_meta"))))
+           (entry-check (and (waf/flowres-saw-hdr-check fr) (or (not need-pm) (waf/flowres-saw-pm fr)))
+           "wasm_audit: param_set must verify slab header and read param_meta")))
         ((equal nm "table_commit")
          (let ((need-ts (fx> (len (sc/program-tables p)) 0)))
-           (if (and (waf/flowres-saw-hdr-check fr) (or (not need-ts) (waf/flowres-saw-ts fr))
+           (entry-check (and (waf/flowres-saw-hdr-check fr) (or (not need-ts) (waf/flowres-saw-ts fr))
                     (not (waf/flowres-saw-bs fr)))
-             nil
-             (list "wasm_audit: table_commit body does not match table_stage commit role"))))
+           "wasm_audit: table_commit body does not match table_stage commit role")))
         ((equal nm "bank_commit")
          (let ((need-bs (fx> (len (sc/program-banks p)) 0)))
-           (if (and (waf/flowres-saw-hdr-check fr)
+           (entry-check (and (waf/flowres-saw-hdr-check fr)
                     (or (not need-bs) (and (waf/flowres-saw-bs fr) (waf/flowres-saw-l2p fr)))
                     (not (waf/flowres-saw-ts fr)))
-             nil
-             (list "wasm_audit: bank_commit body does not match bank_stage commit role"))))
+           "wasm_audit: bank_commit body does not match bank_stage commit role")))
         ((equal nm "ring_push_n")
-         (if (and (waf/flowres-saw-hdr-check fr) (waf/flowres-cons-ld fr) (waf/flowres-prod-st fr)) nil
-           (list "wasm_audit: ring_push_n must check header, read cons, and publish prod")))
+         (entry-check (and (waf/flowres-saw-hdr-check fr) (waf/flowres-cons-ld fr) (waf/flowres-prod-st fr))
+           "wasm_audit: ring_push_n must check header, read cons, and publish prod"))
         ((equal nm "process")
-         (if (and (waf/flowres-saw-hdr-check fr) (waf/flowres-prod-ld fr)
+         (entry-check (and (waf/flowres-saw-hdr-check fr) (waf/flowres-prod-ld fr)
                   (waf/flowres-cons-st fr) (waf/flowres-pos-st fr))
-           nil
-           (list "wasm_audit: process must check header, read prod, and publish cons and pos")))
+           "wasm_audit: process must check header, read prod, and publish cons and pos"))
         (t nil))))
 
   ;; Audit all 21 exported functions (flow/access/allowlist/CFG, division guards, and exact entry binding).
@@ -340,8 +317,7 @@
                 (fx< (we/wasmexport-idx ex) 0) (fx>= (we/wasmexport-idx ex) (len fns)))
           (audit-all-fns m (cdr es) p wml shared)
           (let* ((df (nth (we/wasmexport-idx ex) fns))
-                 (ins (wd/decfunc-insns df))
-                 (v (insns-to-vec ins))
+                 (ins (wd/decfunc-insns df)) (v (insns-to-vec ins))
                  (n (len ins))
                  (tot-locs (fx+ (len (car sig)) (len (wd/decfunc-locals df))))
                  (fr (waf/audit-fn-flow nm v n tot-locs p wml shared)))
@@ -362,13 +338,12 @@
         ((not (null pvs)) (list (cat "wasm_audit: invalid program: " (car pvs))))
         ((ir/kernel-fused k) (list "wasm_audit: wasm32 requires the unfused floating-point profile"))
         (t
-         (let* ((wml (wl/wasm-layout-of p))
-                (wvs (wl/wasm-layout-violations p wml)))
+         (let* ((wml (wl/wasm-layout-of p)) (wvs (wl/wasm-layout-violations p wml)))
            (if (not (null wvs))
              (list (cat "wasm_audit: invalid wasm layout: " (car wvs)))
              (match (wd/decode-module bytes)
                ((res/Err m) (list (cat "wasm_audit: decode failed: " m)))
                ((res/Ok dm)
-                (append (audit-module-shell p wml shared dm)
-                        (append (audit-exports dm)
-                                (audit-all-fns dm (expected-fn-exports) p wml shared))))))))))))
+                (let ((expected (expected-fn-exports)))
+                  (append (audit-module-shell p wml shared dm) (audit-exports dm expected)
+                          (audit-all-fns dm expected p wml shared))))))))))))

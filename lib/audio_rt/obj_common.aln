@@ -35,7 +35,9 @@
 
   ;; Push `n` zero bytes.
   (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+    (cond ((fx>= n 8) (push-zeros! (strbuf-push-u64! sb 0) (fx- n 8)))
+          ((fx> n 0) (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1)))
+          (t sb)))
 
   ;; Pad `sb` with zero bytes until its length reaches `target`.
   (def pad-to! ((sb !strbuf) (target i64)) -> !strbuf
@@ -50,10 +52,8 @@
 
   ;; Read 32-bit LE word at offset `off` in `bs`.
   (def read-u32-le ((bs str) (off i64)) -> i64
-    (let ((b0 (byte bs off))
-          (b1 (byte bs (fx+ off 1)))
-          (b2 (byte bs (fx+ off 2)))
-          (b3 (byte bs (fx+ off 3))))
+    (let ((b0 (byte bs off)) (b1 (byte bs (fx+ off 1)))
+          (b2 (byte bs (fx+ off 2))) (b3 (byte bs (fx+ off 3))))
       (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
 
   ;; ---- Symbol name & interval overlap helpers ----
@@ -77,10 +77,9 @@
   (def- span-le-p ((a SymSpan) (b SymSpan)) -> bool
     (let ((sa (symspan-sec a)) (sb (symspan-sec b))
           (oa (symspan-off a)) (ob (symspan-off b)))
-      (or (fx< sa sb)
-          (and (fx= sa sb)
-               (or (fx< oa ob)
-                   (and (fx= oa ob) (fx<= (symspan-idx a) (symspan-idx b))))))))
+      (cond ((not (fx= sa sb)) (fx< sa sb))
+            ((not (fx= oa ob)) (fx< oa ob))
+            (t (fx<= (symspan-idx a) (symspan-idx b))))))
 
   ;; Tail-recursive reverse-append of `rev` onto `tail`.
   (def- rev-app-spans ((rev (list SymSpan)) (tail (list SymSpan))) -> (list SymSpan)
@@ -118,8 +117,7 @@
   (def- min-overlap-idx ((xs (list SymSpan)) (prev-sec i64) (max-end i64) (best i64)) -> i64
     (if (null xs) best
       (let* ((cur (car xs))
-             (rest (cdr xs))
-             (csec (symspan-sec cur))
+             (rest (cdr xs)) (csec (symspan-sec cur))
              (coff (symspan-off cur))
              (cend (fx+ coff (symspan-sz cur)))
              (cidx (symspan-idx cur))
@@ -149,12 +147,16 @@
           (first-overlap-with s (cdr xs))
           (find-overlap-pair-at (cdr xs) target)))))
 
+  ;; Already sorted spans can go straight to the sweep without allocating merge runs.
+  (def- sorted-spans-p ((a SymSpan) (rest (list SymSpan))) -> bool
+    (or (null rest) (and (span-le-p a (car rest)) (sorted-spans-p (car rest) (cdr rest)))))
+
   ;; Return `(cons nm_i nm_j)` for the earliest overlapping pair in declaration order (`spans` indexed `0..n-1`),
   ;; or `nil` if disjoint. Strictly O(n log n) worst-case (including late-only overlaps).
   (def first-overlap-names ((spans (list SymSpan))) -> (? (pair str str))
     (if (or (null spans) (null (cdr spans)))
       nil
-      (let* ((sorted (sort-span-runs (wrap-span-runs spans nil)))
+      (let* ((sorted (if (sorted-spans-p (car spans) (cdr spans)) spans (sort-span-runs (wrap-span-runs spans nil))))
              (best-i (min-overlap-idx sorted -1 0 -1)))
         (if (fx< best-i 0) nil (find-overlap-pair-at spans best-i)))))
 

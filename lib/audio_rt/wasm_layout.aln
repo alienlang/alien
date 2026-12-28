@@ -1,11 +1,6 @@
-;;; audio_rt.wasm_layout -- fixed wasm32 linear-memory layout for audio_rt kernels
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.2, 5.6, 6.2, 6.5, and 7.3). Pure.
-;;; Places constant tables, immutable parameter/bank metadata tables, and bank logical-to-physical tables in
-;;; [16, slab_base) as pairwise disjoint active data segments strictly outside the slab, places the certified
-;;; slab layout at `slab_base` aligned to `slab_align` (>= 128, <= 4096), and places the wasm32-only host
-;;; staging regions (`mailbox`, `table_stage`, `bank_stage`) after the slab. Fixed memory pages equal
-;;; `max(1, ceil(total_bytes / 65536))` with `min == max` (no `memory.grow`) and total bytes strictly below
-;;; 2^27 (128 MiB).
+;;; audio_rt.wasm_layout -- Fixed wasm32 memory map (audio DSP design sections 5.2, 5.6, 6.2, 6.5 and 7.3).
+;;; Disjoint active tables precede the aligned slab; mailbox/table/bank staging follows it.
+;;; Memory is fixed, at least one 64 KiB page and below the 128 MiB address ceiling.
 (module audio_rt.wasm_layout
   (export
     WASM-PAGE-BYTES WASM-GUARD-BYTES WASM-MAX-ADDR WASM-MAX-PAGES WASM-MAX-ALIGN
@@ -21,6 +16,7 @@
     wasm-const-datas)
 
   (import audio_rt.ir :as ir)
+  (import macros :only (->))
   (import common_util :as _cu)
   (import audio_rt.layout :as lay)
   (import audio_rt.eval :as ev)
@@ -60,15 +56,15 @@
   (def- clamp-align ((a i64) (lo i64)) -> i64
     (if (and (_cu/pow2-p a) (fx>= a lo) (fx<= a (WASM-MAX-ALIGN))) a lo))
 
-  ;; Place read-only `u32[size]` logical-to-physical lookup tables for banks starting at `off`.
-  (def- place-bank-l2p ((bs (list sc/BankSpec)) (off i64) (acc (list (pair i64 i64))))
+  ;; Place bank arrays: `u32` logical-to-physical indices or `f64` host staging values.
+  (def- place-bank-arrays ((bs (list sc/BankSpec)) (off i64) (width i64) (acc (list (pair i64 i64))))
       -> (pair (list (pair i64 i64)) i64)
     (if (null bs)
       (cons (reverse acc) off)
       (let* ((b (car bs))
              (o (round-up off 16))
-             (sz (fx* (sc/bankspec-size b) 4)))
-        (place-bank-l2p (cdr bs) (fx+ o sz) (cons (cons (sc/bankspec-id b) o) acc)))))
+             (sz (fx* (sc/bankspec-size b) width)))
+        (place-bank-arrays (cdr bs) (fx+ o sz) width (cons (cons (sc/bankspec-id b) o) acc)))))
 
   ;; Place `f32[length]` host table staging areas starting at `off`.
   (def- place-table-stages ((ts (list sc/TableSpec)) (off i64) (acc (list (pair i64 i64))))
@@ -80,16 +76,6 @@
              (sz (fx* (sc/tablespec-length tb) 4)))
         (place-table-stages (cdr ts) (fx+ o sz) (cons (cons (sc/tablespec-id tb) o) acc)))))
 
-  ;; Place `f64[size]` host bank staging areas starting at `off`.
-  (def- place-bank-stages ((bs (list sc/BankSpec)) (off i64) (acc (list (pair i64 i64))))
-      -> (pair (list (pair i64 i64)) i64)
-    (if (null bs)
-      (cons (reverse acc) off)
-      (let* ((b (car bs))
-             (o (round-up off 16))
-             (sz (fx* (sc/bankspec-size b) 8)))
-        (place-bank-stages (cdr bs) (fx+ o sz) (cons (cons (sc/bankspec-id b) o) acc)))))
-
   ;; Compute the fixed wasm32 linear-memory map for `p`. Call `wasm-layout-violations` before emitting bytecode.
   (def wasm-layout-of ((p sc/Program)) -> WasmMemLayout
     (let* ((k (sc/program-kernel p))
@@ -98,7 +84,7 @@
            (calign (clamp-align (lay/layout-const-align l) (WASM-GUARD-BYTES)))
            (cbase (if (fx> cbytes 0) calign (WASM-GUARD-BYTES)))
            (cend (fx+ cbase cbytes))
-           (l2p-pr (place-bank-l2p (sc/program-banks p) cend nil))
+           (l2p-pr (place-bank-arrays (sc/program-banks p) cend 4 nil))
            (np (len (sc/program-params p)))
            (nb (len (sc/program-banks p)))
            (pm-off (if (fx> np 0) (round-up (cdr l2p-pr) 16) -1))
@@ -111,25 +97,18 @@
            (mb-off (round-up (fx+ sbase sbytes) 16))
            (mb-bytes (fx* (_cu/imax 1 (ir/kernel-group-g k)) 24))
            (ts-pr (place-table-stages (sc/program-tables p) (fx+ mb-off mb-bytes) nil))
-           (bs-pr (place-bank-stages (sc/program-banks p) (cdr ts-pr) nil))
+           (bs-pr (place-bank-arrays (sc/program-banks p) (cdr ts-pr) 8 nil))
            (tot (round-up (cdr bs-pr) 16))
            (pgs (_cu/imax 1 (fx/ (fx+ tot (fx- (WASM-PAGE-BYTES) 1)) (WASM-PAGE-BYTES)))))
       (make-wasmmemlayout cbase cbytes aux-end pm-off bm-off sbase sbytes mb-off mb-bytes
                           (car ts-pr) (car bs-pr) (car l2p-pr) tot pgs)))
 
-  ;; True when two half-open intervals `[a0, a1)` and `[b0, b1)` are disjoint.
-  (def- disjoint-iv ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool (or (fx<= a1 b0) (fx<= b1 a0)))
-
-  ;; True when active data segment `d` does not overlap any segment in `rest`.
-  (def- seg-disjoint-all ((d we/WasmData) (rest (list we/WasmData))) -> bool
-    (if (null rest)
-      t
-      (let* ((a0 (we/wasmdata-offset d))
-             (a1 (fx+ a0 (len (we/wasmdata-bytes d))))
-             (b (car rest))
-             (b0 (we/wasmdata-offset b))
-             (b1 (fx+ b0 (len (we/wasmdata-bytes b)))))
-        (and (disjoint-iv a0 a1 b0 b1) (seg-disjoint-all d (cdr rest))))))
+  ;; Verify one half-open span against the other segments; do not recompute its endpoints in the loop.
+  (def- seg-disjoint-all ((lo i64) (hi i64) (rest (list we/WasmData))) -> bool
+    (or (null rest)
+        (let* ((b (car rest)) (b0 (we/wasmdata-offset b)))
+          (and (or (fx<= hi b0) (fx<= (fx+ b0 (len (we/wasmdata-bytes b))) lo))
+               (seg-disjoint-all lo hi (cdr rest))))))
 
   ;; True when all active data segments lie inside `[16, sbase)` with positive length and pairwise disjointness.
   (def- datas-valid ((ds (list we/WasmData)) (sbase i64)) -> bool
@@ -139,57 +118,51 @@
              (o (we/wasmdata-offset d))
              (n (len (we/wasmdata-bytes d))))
         (and (fx>= o (WASM-GUARD-BYTES)) (fx> n 0) (fx<= (fx+ o n) sbase)
-             (seg-disjoint-all d (cdr ds))
+             (seg-disjoint-all o (fx+ o n) (cdr ds))
              (datas-valid (cdr ds) sbase)))))
+
+  ;; Expand ordered checks without introducing a list of predicates or allocating on success.
+  (def- layout-checks (checks)
+    (if (null checks) nil
+      (let ((c (car checks)) (tail (cdr checks)))
+        (if (null tail) `(if ,(car c) nil (list ,(cadr c)))
+          `(append (if ,(car c) nil (list ,(cadr c))) ,(layout-checks tail))))))
+
+  ;; Keep each layout condition next to its stable diagnostic.
+  (defmacro layout-errs (&rest checks) (layout-checks checks))
 
   ;; Validate `wml` against `p`'s layout and wasm32 section 6.2/6.5 limits before emitting bytecode.
   (def wasm-layout-violations ((p sc/Program) (wml WasmMemLayout)) -> (list str)
     (let* ((l (sc/program-layout p))
-           (ca (lay/layout-const-align l))
-           (sa (lay/layout-slab-align l))
-           (cbase (wasmmemlayout-const-base wml))
-           (cbytes (wasmmemlayout-const-bytes wml))
-           (aux-end (wasmmemlayout-aux-end wml))
-           (sb (wasmmemlayout-slab-base wml))
-           (sbytes (wasmmemlayout-slab-bytes wml))
-           (mb (wasmmemlayout-mailbox-off wml))
-           (mbytes (wasmmemlayout-mailbox-bytes wml))
-           (tot (wasmmemlayout-total-bytes wml))
-           (pgs (wasmmemlayout-pages wml))
-           (ds (wasm-const-datas p wml)))
-      (append
-        (if (and (_cu/pow2-p ca) (fx>= ca (WASM-GUARD-BYTES)) (fx<= ca (WASM-MAX-ALIGN))) nil
-          (list "wasm32 const_align must be a power of two in 16 .. 4096"))
-        (append
-          (if (and (fx>= (lay/layout-const-bytes l) 0) (fx>= cbytes 0)
-                   (fx>= cbase (WASM-GUARD-BYTES))
-                   (or (fx= cbytes 0) (not (_cu/pow2-p ca)) (fx= (fxmod cbase ca) 0))
-                   (fx>= aux-end (fx+ cbase cbytes)))
-            nil
-            (list "wasm32 const_base/const_bytes/aux_end invalid or misaligned"))
-          (append
-            (if (and (_cu/pow2-p sa) (fx>= sa (lay/SLAB-MIN-ALIGN)) (fx<= sa (WASM-MAX-ALIGN))) nil
-              (list "wasm32 slab_align must be a power of two in 128 .. 4096"))
-            (append
-              (if (and (fx>= (lay/layout-slab-bytes l) 0) (fx>= sbytes 0)) nil
-                (list "wasm32 slab_bytes must be non-negative"))
-              (append
-                (if (and (fx>= sb (lay/SLAB-MIN-ALIGN)) (or (not (_cu/pow2-p sa)) (fx= (fxmod sb sa) 0))
-                         (fx>= sb aux-end))
-                  nil
-                  (list "wasm32 slab_base misaligned or overlaps constant/metadata area"))
-                (append
-                  (if (and (fx>= mb (fx+ sb sbytes)) (fx= (fxmod mb 16) 0) (fx>= mbytes 0)
-                           (fx>= tot (fx+ mb mbytes)))
-                    nil
-                    (list "wasm32 mailbox or total_bytes layout inconsistent"))
-                  (append
-                    (if (and (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
-                             (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
-                      nil
-                      (list "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit"))
-                    (if (datas-valid ds sb) nil
-                      (list "wasm32 active data segments overlap or extend outside [16, slab_base)")))))))))))
+           (ca (lay/layout-const-align l)) (sa (lay/layout-slab-align l))
+           (cbase (wasmmemlayout-const-base wml)) (cbytes (wasmmemlayout-const-bytes wml))
+           (aux-end (wasmmemlayout-aux-end wml)) (sb (wasmmemlayout-slab-base wml))
+           (sbytes (wasmmemlayout-slab-bytes wml)) (mb (wasmmemlayout-mailbox-off wml))
+           (mbytes (wasmmemlayout-mailbox-bytes wml)) (tot (wasmmemlayout-total-bytes wml))
+           (pgs (wasmmemlayout-pages wml)) (ds (wasm-const-datas p wml)))
+      (layout-errs
+        ((and (_cu/pow2-p ca) (fx>= ca (WASM-GUARD-BYTES)) (fx<= ca (WASM-MAX-ALIGN)))
+         "wasm32 const_align must be a power of two in 16 .. 4096")
+        ((and (fx>= (lay/layout-const-bytes l) 0) (fx>= cbytes 0)
+               (fx>= cbase (WASM-GUARD-BYTES))
+               (or (fx= cbytes 0) (not (_cu/pow2-p ca)) (fx= (fxmod cbase ca) 0))
+               (fx>= aux-end (fx+ cbase cbytes)))
+         "wasm32 const_base/const_bytes/aux_end invalid or misaligned")
+        ((and (_cu/pow2-p sa) (fx>= sa (lay/SLAB-MIN-ALIGN)) (fx<= sa (WASM-MAX-ALIGN)))
+         "wasm32 slab_align must be a power of two in 128 .. 4096")
+        ((and (fx>= (lay/layout-slab-bytes l) 0) (fx>= sbytes 0))
+         "wasm32 slab_bytes must be non-negative")
+        ((and (fx>= sb (lay/SLAB-MIN-ALIGN)) (or (not (_cu/pow2-p sa)) (fx= (fxmod sb sa) 0))
+               (fx>= sb aux-end))
+         "wasm32 slab_base misaligned or overlaps constant/metadata area")
+        ((and (fx>= mb (fx+ sb sbytes)) (fx= (fxmod mb 16) 0) (fx>= mbytes 0)
+               (fx>= tot (fx+ mb mbytes)))
+         "wasm32 mailbox or total_bytes layout inconsistent")
+        ((and (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
+               (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
+         "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit")
+        ((datas-valid ds sb)
+         "wasm32 active data segments overlap or extend outside [16, slab_base)"))))
 
   ;; Lookup an id -> byte-offset association list, returning -1 when absent.
   (def- assoc-off ((xs (list (pair i64 i64))) (id i64)) -> i64
@@ -202,23 +175,18 @@
            (lay/placed-offset pl))
       -1))
 
-  ;; Absolute byte offset of input channel `ch` in `_adsp_io_in`, or -1 when out of range.
-  (def wasm-io-in-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64
-    (let* ((k (sc/program-kernel p))
-           (ci (ir/kernel-chans-in k)))
-      (if (or (fx< ch 0) (fx>= ch ci))
-        -1
-        (fx+ (wasm-region-addr p wl (sc/program-io-in p))
+  ;; Address one planar channel after checking the appropriate channel count.
+  (def- wasm-io-addr ((p sc/Program) (wl WasmMemLayout) (ch i64) (in bool)) -> i64
+    (let* ((k (sc/program-kernel p)) (chans (if in (ir/kernel-chans-in k) (ir/kernel-chans-out k))))
+      (if (or (fx< ch 0) (fx>= ch chans)) -1
+        (fx+ (wasm-region-addr p wl (if in (sc/program-io-in p) (sc/program-io-out p)))
              (fx* (fx* ch (ir/kernel-max-frames k)) 4)))))
 
-  ;; Absolute byte offset of output channel `ch` in `_adsp_io_out`, or -1 when out of range.
-  (def wasm-io-out-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64
-    (let* ((k (sc/program-kernel p))
-           (co (ir/kernel-chans-out k)))
-      (if (or (fx< ch 0) (fx>= ch co))
-        -1
-        (fx+ (wasm-region-addr p wl (sc/program-io-out p))
-             (fx* (fx* ch (ir/kernel-max-frames k)) 4)))))
+  ;; Address one input channel, or -1 when out of range.
+  (def wasm-io-in-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64 (wasm-io-addr p wl ch t))
+
+  ;; Address one output channel, or -1 when out of range.
+  (def wasm-io-out-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64 (wasm-io-addr p wl ch nil))
 
   ;; Absolute byte offset of `table_stage[tid]`, or -1 when `tid` is invalid.
   (def wasm-table-stage-addr ((wl WasmMemLayout) (tid i64)) -> i64
@@ -280,38 +248,30 @@
       (let* ((pr (car ps))
              (eb (if (sc/paramspec-f32-p pr) 4 8))
              (dst (fx+ (wasm-region-addr p wl (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
-             ((s1 !strbuf) (we/sb-u32-le! sb dst))
-             ((s2 !strbuf) (we/sb-u32-le! s1 (if (sc/paramspec-f32-p pr) 1 0)))
-             ((s3 !strbuf) (strbuf-push-f64! s2 (sc/paramspec-lo pr)))
-             ((s4 !strbuf) (strbuf-push-f64! s3 (sc/paramspec-hi pr)))
-             ((s5 !strbuf) (strbuf-push-f64! s4 (sc/paramspec-def pr))))
-        (enc-param-meta! s5 p wl (cdr ps)))))
+             (is-f32 (if (sc/paramspec-f32-p pr) 1 0)))
+        (enc-param-meta! (-> sb (we/sb-u32-le! dst) (we/sb-u32-le! is-f32)
+                             (strbuf-push-f64! (sc/paramspec-lo pr)) (strbuf-push-f64! (sc/paramspec-hi pr))
+                             (strbuf-push-f64! (sc/paramspec-def pr))) p wl (cdr ps)))))
 
-  ;; Build active Data segment for parameter metadata table (empty when kernel has no parameters).
+  ;; Count and serialize a metadata section only when its layout reserves an address.
+  (defmacro metadata-datas (off entries width write &rest args)
+    `(if (or (null ,entries) (fx< ,off 0)) nil
+       (list (we/make-wasmdata ,off (strbuf-to-str (,write (strbuf-new (fx* (len ,entries) ,width)) ,@args ,entries))))))
+
+  ;; Single active parameter metadata Data segment, omitted on empty layouts.
   (def- param-meta-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
-    (let ((off (wasmmemlayout-param-meta-off wl))
-          (ps (sc/program-params p)))
-      (if (or (null ps) (fx< off 0))
-        nil
-        (list (we/make-wasmdata off (strbuf-to-str (enc-param-meta! (strbuf-new (fx* (len ps) 32)) p wl ps)))))))
+    (metadata-datas (wasmmemlayout-param-meta-off wl) (sc/program-params p) 32 enc-param-meta! p wl))
 
   ;; Encode 16-byte bank metadata records `(size:u32, unit_size:u32, partial_p:u32, pad:u32)`.
   (def- enc-bank-meta! ((sb !strbuf) (bs (list sc/BankSpec))) -> !strbuf
     (if (null bs) sb
-      (let* ((b (car bs))
-             ((s1 !strbuf) (we/sb-u32-le! sb (sc/bankspec-size b)))
-             ((s2 !strbuf) (we/sb-u32-le! s1 (sc/bankspec-unit-size b)))
-             ((s3 !strbuf) (we/sb-u32-le! s2 (if (sc/bankspec-partial-p b) 1 0)))
-             ((s4 !strbuf) (we/sb-u32-le! s3 0)))
-        (enc-bank-meta! s4 (cdr bs)))))
+      (let ((b (car bs)))
+        (enc-bank-meta! (-> sb (we/sb-u32-le! (sc/bankspec-size b)) (we/sb-u32-le! (sc/bankspec-unit-size b))
+                            (we/sb-u32-le! (if (sc/bankspec-partial-p b) 1 0)) (we/sb-u32-le! 0)) (cdr bs)))))
 
-  ;; Build active Data segment for bank metadata table (empty when kernel has no banks).
+  ;; Single active bank metadata Data segment, omitted on empty layouts.
   (def- bank-meta-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
-    (let ((off (wasmmemlayout-bank-meta-off wl))
-          (bs (sc/program-banks p)))
-      (if (or (null bs) (fx< off 0))
-        nil
-        (list (we/make-wasmdata off (strbuf-to-str (enc-bank-meta! (strbuf-new (fx* (len bs) 16)) bs)))))))
+    (metadata-datas (wasmmemlayout-bank-meta-off wl) (sc/program-banks p) 16 enc-bank-meta!))
 
   ;; All active Data segments for `p` (all strictly inside `[16, slab_base)` and pairwise disjoint).
   (def wasm-const-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
