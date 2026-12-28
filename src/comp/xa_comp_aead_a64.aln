@@ -1544,7 +1544,7 @@
 (def- xa-a64lad-enter (lbl fsz)
   (xa-a64-c4 'sub-i 31 31 fsz (xa-a64lad-saved (xa-cl4 'sub-i 31 31 80 (list (list 'lbl lbl))) 'stp-off 19 27)))
 
-;; Zero x1..x17 and the flags, then set the result to 1.
+;; Zero x1..x17, set the flags to a fixed public pattern with `cmp xzr, xzr`, and set the result to 1.
 (def- xa-a64lad-scrub (acc)
   (->> (xa-a64ae-zero-gprs '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17) acc) (xa-a64-c3 'cmp-r 31 31) (xa-a64-c4 'movz 0 1 0)))
 
@@ -1586,8 +1586,9 @@
 ;;;   rt_fe25519_ed_add_hw(x0 = P, x1 = Q, x2 = neg, x3 = flags): flag bit 0 = want_t, bit 1 = cached (else Niels) Q
 ;;;   rt_ecc_lookup_hw(x0 = d, x1 = table, x2 = c, x3 = e, x4 = k): c = 2 or 3 slots of entry k of e, zeros if k >= e
 ;;; They use the field arithmetic and registers of section 8b. Lengths, counts, flags and pointers are public; limbs,
-;;; `neg` (bit 0 counts) and `k` (all 64 bits count) are not, and select data through masks only. Scratch registers,
-;;; flags and stack slots are zeroed before `ret`. d, P and Q may overlap: every input word is read before it is written.
+;;; `neg` (bit 0 counts) and `k` (all 64 bits count) are not, and select data through masks only. Before `ret`, scratch
+;;; registers and stack slots are zeroed and `cmp xzr, xzr` sets the flags to a fixed public pattern. d, P and Q may
+;;; overlap: every input word is read before it is written.
 
 ;; Emit `lbl` = one product, or x2 squarings when `sq-p`. x23 = d, x24 = squarings left.
 (def- xa-a64fe-mul-ir (lbl sq-p)

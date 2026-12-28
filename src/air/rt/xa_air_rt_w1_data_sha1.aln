@@ -625,8 +625,10 @@
 (call-void \"rt_w1d_ecc_sqr\" i0 i0 2 1 tp) (call-void \"rt_w1d_ecc_mul\" i1 i0 ai 1 tp)
 (memcpy (i64->ptr dp) (i64->ptr i1) 32)
 (call-void \"rt_w1d_aead_zero_buf\" t 192)))")
-    ;; X25519 ladder. The flags are read before the first store through sb. Mask 4 selects the leaf; `hw` (mask 2, the
-    ;; field and point leaves) plays no part here, because a target may have only the ladder. Both paths give the same bits.
+    ;; X25519 ladder. The flags are read before the first store through sb. Mask 4 of `rt_w1d_ecc_hw_flags` selects
+    ;; `rt_x25519_ladder_hw`; `hw` carries masks 2 (full field/point/lookup leaves, incl. P-256 and P-384) and 8
+    ;; (AArch64 fe25519, Edwards and lookup comb leaves) and plays no part here, because a target may implement only
+    ;; the ladder leaf. Both paths give the same bits.
     ("rt_w1d_ecc_x25519_ladder" ((sb i64) (kp i64) (hw i64) (tp i64)) () (attrs noguard)
      "(routine \"rt_w1d_ecc_x25519_ladder\" ((sb i64) (kp i64) (hw i64) (tp i64)) -> () (attrs noguard)
 (let* ((fl i64 (call \"rt_w1d_ecc_hw_flags\")) (k ptr (alloca 32)) (ki i64 (ptr->i64 k)) (kp0 ptr (i64->ptr kp)) (swap i64 0) (i i64 254))

@@ -918,8 +918,13 @@
          (cs (if (not (null csr)) (car csr) cs-init)))
     (if (or (not (car dec)) (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts a64)))
       nil
-      (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))
-        (xa-dwc-sweep-fix pts evs (map) fnlen seed 8 a64 cs rk)))))
+      (let ((sp-ops (if (and a64 (null csr) (null cs-init) (fx= seed (xa-dwc-st-entry-a64)))
+                      (xa-dwa-sp-cs-rows s off fnlen evs0 tgts rk)
+                      nil)))
+        (if (not (null sp-ops))
+          sp-ops
+          (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))
+            (xa-dwc-sweep-fix pts evs (map) fnlen seed 8 a64 cs rk)))))))
 
 (def- xa-dwc-fn-rows-rel (s off fnlen seed a64 rel-m) (xa-dwc-fn-rows-cs-rel s off fnlen seed a64 rel-m nil))
 
@@ -1430,3 +1435,465 @@
 (def xa-dwc-debug-frame (s base funcs a64)
   (let* ((cie (xa-dwc-cie a64)) (r (xa-dwc-frames-loop s base funcs (string-length cie) nil nil 0 0 a64)))
     (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))
+
+;; ---------------------------------------------------------------------------
+;; SP-framed AArch64 leaf CFI (x19..x28 and d8..d15 saved at [sp, #imm])
+;; ---------------------------------------------------------------------------
+;; Call-free SP-framed leaves keep `x29` and `x30` untouched, allocate stack space with `sub sp, sp, #imm`, save a
+;; subset of `x19..x28` (indices 0..9, DWARF 19..28) and/or `d8..d15` (indices 10..17, DWARF 72..79) to fixed
+;; CFA-relative `[sp, #off]` slots, and may adjust `sp` again for scratch space or branch to out-of-line blocks after
+;; `ret`. A forward CFG dataflow over packed states `sp + (cm << 18)` fails closed (`nil`, falling back to CFA-only
+;; rows) on any instruction not positively allowlisted as safe: unsaved callee-saved writes, `x29`/`x30` writes,
+;; register-adjusted `sp`, `sp` escaping to a GPR (`mov xN, sp` / `add xN, sp, #imm`), unmodeled `[sp]` stores
+;; (`stnp`, `sttr`, `[sp, xN]`, atomics), active save-slot overwrites, or non-zero `(sp, cm)` at exit.
+
+;; Little-endian 32-bit AArch64 instruction word at byte offset `i` of `s` (kept self-contained in `xa_dwarf_cfi.aln`).
+(def- xa-dwa-spcs-word (s i)
+  (fxor (char-code-at s i)
+        (fxor (fxshl (char-code-at s (fx+ i 1)) 8)
+              (fxor (fxshl (char-code-at s (fx+ i 2)) 16) (fxshl (char-code-at s (fx+ i 3)) 24)))))
+
+;; Sign-extend the low `n` bits of `v`.
+(def- xa-dwa-spcs-sext (v n)
+  (let ((m (fxshl 1 (fx- n 1))))
+    (if (fx= (fxand v m) 0) v (fx- v (fxshl m 1)))))
+
+;; Map `(is-fpr, reg)` to its 0..17 leaf callee-saved index (`0..9` for `x19..x28`, `10..17` for `d8..d15`), or `-1`.
+(def- xa-dwa-spcs-idx (is-fpr r)
+  (cond
+    (is-fpr (if (and (fx>= r 8) (fx<= r 15)) (fx+ 2 r) -1))
+    ((and (fx>= r 19) (fx<= r 28)) (fx- r 19))
+    (t -1)))
+
+;; DWARF register number for leaf callee-saved index `idx` (`0..9` -> `19..28`, `10..17` -> `72..79`).
+(def- xa-dwa-spcs-dwreg (idx) (if (fx< idx 10) (fx+ 19 idx) (fx+ 62 idx)))
+
+;; 18-bit write mask for GPR `r`, or `'bad` if `r` is `x29` or `x30` (both must stay `same_value` in an SP-framed leaf).
+(def- xa-dwa-spcs-gpr-bit (r)
+  (cond ((or (fx= r 29) (fx= r 30)) 'bad) ((and (fx>= r 19) (fx<= r 28)) (fxshl 1 (fx- r 19))) (t 0)))
+
+;; 18-bit write mask for GPR (`v == nil`) or V/FP (`v == t`) register `r`, or `'bad` on `x29`/`x30`.
+(def- xa-dwa-spcs-reg-bit (v r)
+  (if v (if (and (fx>= r 8) (fx<= r 15)) (fxshl 1 (fx+ 2 r)) 0) (xa-dwa-spcs-gpr-bit r)))
+
+;; Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
+(def- xa-dwa-spcs-emit-off (r slot ops)
+  (let ((f (fx/ slot 8)))
+    (if (fx< r 64)
+      (xa-dwc-uleb f (cons (fxor 128 r) ops))
+      (xa-dwc-uleb f (xa-dwc-uleb r (cons 5 ops))))))
+
+;; Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
+(def- xa-dwa-spcs-emit-res (r ops)
+  (if (fx< r 64)
+    (cons (fxor 192 r) ops)
+    (xa-dwc-uleb r (cons 6 ops))))
+
+;; True when FP/SIMD data-processing word `w` writes a GPR (`fmov`/FP-to-int/`fjcvtzs`/`smov`/`umov`).
+(def- xa-dwa-spcs-fp-to-gpr-p (w)
+  (let ((opc (fxand (fxshr w 16) 7)))
+    (cond
+      ((fx= (fxand w 1595997184) 505413632) (or (fx< opc 2) (fx= opc 4) (fx= opc 5) (fx= opc 6)))
+      ((fx= (fxand w 1595932672) 503316480) (fx< opc 2))
+      (t (or (fx= (fxand w 3219192832) 234892288) (fx= (fxand w 3219192832) 234896384))))))
+
+;; True when `evs` contains at least one `sub sp` (kind 3) and only SP-leaf events (`sub/add sp`, `ret`, `b`, `b.cond`).
+(def- xa-dwa-spcs-evs-ok-p (evs saw-sub)
+  (if (null evs)
+    saw-sub
+    (let ((k (xa-dwc-pk-kind (cdr (car evs)))))
+      (cond
+        ((fx= k 3) (xa-dwa-spcs-evs-ok-p (cdr evs) t))
+        ((or (fx= k 4) (fx= k 8) (fx= k 9) (fx= k 10)) (xa-dwa-spcs-evs-ok-p (cdr evs) saw-sub))
+        (t nil)))))
+
+;; Largest branch target offset in `tgts`, or `-1` when empty (`O(|tgts|)`).
+(def- xa-dwa-spcs-max-tgt (tgts acc)
+  (if (null tgts) acc (xa-dwa-spcs-max-tgt (cdr tgts) (if (fx> (car tgts) acc) (car tgts) acc))))
+
+;; Trim unbranched trailing alignment `NOP` words (`0xD503201F`) after `max-tgt` in `O(N)`.
+(def- xa-dwa-spcs-trim-end (s off end max-tgt)
+  (let ((p (fx- end 4)))
+    (if (and (fx>= end 16) (fx> p max-tgt) (fx= (xa-dwa-spcs-word s (fx+ off p)) 3573751839))
+      (xa-dwa-spcs-trim-end s off p max-tgt)
+      end)))
+
+;; True when `[0, end)` contains at least one 64-bit non-writeback `[sp, #imm]` store of `x19..x28` or `d8..d15`.
+(def- xa-dwa-spcs-has-cand-p (s off p end)
+  (if (fx>= p end)
+    nil
+    (let* ((w (xa-dwa-spcs-word s (fx+ off p)))
+           (hi (fxand w 4290773984))
+           (rt (fxand w 31))
+           (rt2 (fxand (fxshr w 10) 31)))
+      (if (or (and (fx= hi 2835350496) (or (fx>= (xa-dwa-spcs-idx nil rt) 0) (fx>= (xa-dwa-spcs-idx nil rt2) 0)))
+              (and (fx= hi 1828717536) (or (fx>= (xa-dwa-spcs-idx t rt) 0) (fx>= (xa-dwa-spcs-idx t rt2) 0)))
+              (and (fx= hi 4177527776) (fx>= (xa-dwa-spcs-idx nil rt) 0))
+              (and (fx= hi 4244636640) (fx>= (xa-dwa-spcs-idx t rt) 0)))
+        t
+        (xa-dwa-spcs-has-cand-p s off (fx+ p 4) end)))))
+
+;; True when any index `j != idx` in `slots` already claims CFA slot `slot`.
+(def- xa-dwa-spcs-slot-taken-p (slots j idx slot)
+  (cond
+    ((fx>= j 18) nil)
+    ((and (not (fx= j idx)) (fx= (i64-vec-ref slots j) slot)) t)
+    (t (xa-dwa-spcs-slot-taken-p slots (fx+ j 1) idx slot))))
+
+;; Record CFA slot `slot` (`> 0`, 8-aligned) for `idx` in `slots`, returning updated `slots` or `nil` on conflict.
+(def- xa-dwa-spcs-claim-slot (slots idx slot)
+  (if (or (fx<= slot 0) (not (fx= (fxand slot 7) 0)))
+    nil
+    (let ((cur (i64-vec-ref slots idx)))
+      (cond
+        ((fx= cur slot) slots)
+        ((and (fx= cur 0) (not (xa-dwa-spcs-slot-taken-p slots 0 idx slot))) (i64-vec-set slots idx slot))
+        (t nil)))))
+
+;; True when any active register in `cm` has its CFA save slot strictly below the new stack pointer (`slot > sp`).
+(def- xa-dwa-spcs-slots-above-p (slots cm sp j)
+  (cond
+    ((or (fx= cm 0) (fx>= j 18)) nil)
+    ((and (not (fx= (fxand cm (fxshl 1 j)) 0)) (fx> (i64-vec-ref slots j) sp)) t)
+    (t (xa-dwa-spcs-slots-above-p slots cm sp (fx+ j 1)))))
+
+;; True when `[sp + so, sp + so + width)` overlaps any active 8-byte save slot `[sp + (sp - slot), +8)` in `cm`.
+(def- xa-dwa-spcs-rng-hits-cm-p (slots cm sp so width j)
+  (cond
+    ((or (fx= cm 0) (fx>= j 18)) nil)
+    ((not (fx= (fxand cm (fxshl 1 j)) 0))
+     (let ((lo (fx- sp (i64-vec-ref slots j))))
+       (if (and (fx< so (fx+ lo 8)) (fx> (fx+ so width) lo))
+         t
+         (xa-dwa-spcs-rng-hits-cm-p slots cm sp so width (fx+ j 1)))))
+    (t (xa-dwa-spcs-rng-hits-cm-p slots cm sp so width (fx+ j 1)))))
+
+;; Modeled immediate-offset `[sp, #so]` store byte range `(so . width)` (`Rn == 31`: signed-offset `STP`, unsigned `STR`,
+;; or unscaled `STUR`), or `nil` for any other instruction.
+(def- xa-dwa-spcs-sp-store-rng (w)
+  (let ((v (not (fx= (fxand w 67108864) 0)))
+        (sz (fxand (fxshr w 30) 3))
+        (opc (fxand (fxshr w 22) 3)))
+    (cond
+      ((and (fx= (fxand w 1002439648) 687866848) (if v (fx<= sz 2) (or (fx= sz 0) (fx= sz 2))))
+       (let ((sc (cond (v (fxshl 4 sz)) ((fx= sz 2) 8) (t 4))))
+         (cons (fx* sc (xa-dwa-spcs-sext (fxand (fxshr w 15) 127) 7)) (fx* 2 sc))))
+      ((and (fx= (fxand w 989856736) 956302304) (if v (or (fx= opc 0) (and (fx= sz 0) (fx= opc 2))) (fx= opc 0)))
+       (let ((sc (if (and v (fx= opc 2)) 16 (fxshl 1 sz))))
+         (cons (fx* sc (fxand (fxshr w 10) 4095)) sc)))
+      ((and (fx= (fxand w 991956960) 939525088) (if v (or (fx= opc 0) (and (fx= sz 0) (fx= opc 2))) (fx= opc 0)))
+       (let ((sc (if (and v (fx= opc 2)) 16 (fxshl 1 sz))))
+         (cons (xa-dwa-spcs-sext (fxand (fxshr w 12) 511) 9) sc)))
+      (t nil))))
+
+;; Step one 8-byte `[sp, #so]` store half `(is-fpr, r, so)` on `(cm . slots)`: rejects `x29`/`x30` saves (`nil`),
+;; claims a fresh callee-save slot when `r` is an unsaved tracked reg, or checks `[so, so + 8)` against active `cm`.
+(def- xa-dwa-spcs-step-save1 (sp cm slots is-fpr r so)
+  (if (and (not is-fpr) (or (fx= r 29) (fx= r 30)))
+    nil
+    (let* ((idx (xa-dwa-spcs-idx is-fpr r))
+           (bit (if (fx>= idx 0) (fxshl 1 idx) 0)))
+      (cond
+        ((and (fx>= idx 0) (fx= (fxand cm bit) 0))
+         (if (fx< so 0)
+           nil
+           (let ((sl1 (xa-dwa-spcs-claim-slot slots idx (fx- sp so))))
+             (if (null sl1) nil (cons (fxor cm bit) sl1)))))
+        ((xa-dwa-spcs-rng-hits-cm-p slots cm sp so 8 0) nil)
+        (t (cons cm slots))))))
+
+;; Step one 8-byte `[sp, #so]` load half `(is-fpr, r, so)` on `cm`: restores `idx` when loading from `slots[idx]`,
+;; keeps `cm` on a local spill reload while `idx` is saved, and fails (`-1`) if `x29`/`x30` or unsaved reg is written.
+(def- xa-dwa-spcs-step-load1 (sp cm slots is-fpr r so)
+  (if (and (not is-fpr) (or (fx= r 29) (fx= r 30)))
+    -1
+    (let ((idx (xa-dwa-spcs-idx is-fpr r)))
+      (if (fx< idx 0)
+        cm
+        (let ((bit (fxshl 1 idx)))
+          (cond
+            ((fx= (fxand cm bit) 0) -1)
+            ((fx= (fx- sp so) (i64-vec-ref slots idx)) (fxand cm (fxxor bit 262143)))
+            (t cm)))))))
+
+;; Strict fail-closed DP-immediate (`op0 & 14 == 8`) write mask, rejecting MTE `ADDG`/`SUBG`, unallocated opcodes,
+;; `sp` writes (`k == 0`), and any `ADD`/`ADDS`/`SUB`/`SUBS` copying `sp` (`Rn == 31`) into a GPR.
+(def- xa-dwa-spcs-dp-imm-wmask (w rd)
+  (let ((grp (fxand (fxshr w 23) 7))
+        (opc (fxand (fxshr w 29) 3))
+        (rn (fxand (fxshr w 5) 31)))
+    (cond
+      ((fx<= grp 1) (xa-dwa-spcs-gpr-bit rd))
+      ((fx= grp 2)
+       (let ((s-bit (fxand opc 1)))
+         (if (or (and (fx= s-bit 0) (fx= rd 31))
+                 (and (fx= rn 31) (or (fx= s-bit 0) (fx< rd 31))))
+           'bad
+           (xa-dwa-spcs-gpr-bit rd))))
+      ((fx= grp 4) (if (and (not (fx= opc 3)) (fx= rd 31)) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      ((fx= grp 5) (if (fx= opc 1) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      ((fx= grp 6) (if (fx= opc 3) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      ((fx= grp 7) (if (not (fx= opc 0)) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      (t 'bad))))
+
+;; Strict fail-closed DP-register (`op0 & 7 == 5`) write mask, rejecting `add/sub sp` (`Rd == 31` on extended-reg),
+;; any extended-reg op copying `sp` (`Rn == 31`) into a GPR, PAC/MTE ops, and unallocated encodings.
+(def- xa-dwa-spcs-dp-reg-wmask (w rd)
+  (let ((b28 (fxand (fxshr w 28) 1))
+        (b24 (fxand (fxshr w 24) 1))
+        (sub4 (fxand (fxshr w 21) 15))
+        (s-bit (fxand (fxshr w 29) 1))
+        (rn (fxand (fxshr w 5) 31)))
+    (cond
+      ((fx= b28 0)
+       (cond
+         ((fx= b24 0) (xa-dwa-spcs-gpr-bit rd))
+         ((fx= (fxand sub4 1) 0) (if (fx= (fxshr sub4 1) 7) 'bad (xa-dwa-spcs-gpr-bit rd)))
+         ((not (fx= (fxand sub4 6) 0)) 'bad)
+         ((or (and (fx= s-bit 0) (fx= rd 31))
+              (and (fx= rn 31) (or (fx= s-bit 0) (fx< rd 31))))
+          'bad)
+         (t (xa-dwa-spcs-gpr-bit rd))))
+      ((fx= sub4 0) (if (fx= (fxand (fxshr w 10) 63) 0) (xa-dwa-spcs-gpr-bit rd) 'bad))
+      ((fx= sub4 2) (if (and (fx= s-bit 1) (fx= (fxand w 16) 0)) 0 'bad))
+      ((fx= sub4 4) (if (fx= s-bit 0) (xa-dwa-spcs-gpr-bit rd) 'bad))
+      ((fx= sub4 6)
+       (if (not (fx= s-bit 0))
+         'bad
+         (let ((op2 (fxand (fxshr w 10) 63)))
+           (cond
+             ((fx= (fxand (fxshr w 30) 1) 0)
+              (if (or (fx= op2 2) (fx= op2 3) (and (fx>= op2 8) (fx<= op2 11)) (and (fx>= op2 16) (fx<= op2 23)))
+                (xa-dwa-spcs-gpr-bit rd)
+                'bad))
+             ((and (fx= (fxand (fxshr w 16) 31) 0) (fx<= op2 5))
+              (xa-dwa-spcs-gpr-bit rd))
+             (t 'bad)))))
+      ((and (fx>= sub4 8) (fx= s-bit 0)) (xa-dwa-spcs-gpr-bit rd))
+      (t 'bad))))
+
+;; True when single-register Load/Store `(v, sz, opc)` is a valid allocated AArch64 encoding (`'st`, `'prfm`, `'ld`, or `nil`).
+(def- xa-dwa-spcs-single-kind (v sz opc)
+  (cond
+    (v
+     (cond
+       ((or (fx= opc 0) (and (fx= sz 0) (fx= opc 2))) 'st)
+       ((or (fx= opc 1) (and (fx= sz 0) (fx= opc 3))) 'ld)
+       (t nil)))
+    ((fx= opc 0) 'st)
+    ((and (fx= sz 3) (fx= opc 2)) 'prfm)
+    ((and (fx>= sz 2) (fx= opc 3)) nil)
+    (t 'ld)))
+
+;; Strict fail-closed Load/Store (`op0 & 5 == 4`) write mask: rejects `stnp`/`sttr`/`[sp, xN]`/atomics/unmodeled `[sp]` stores.
+(def- xa-dwa-spcs-ldst-wmask (w rd)
+  (let ((v (not (fx= (fxand w 67108864) 0)))
+        (sz (fxand (fxshr w 30) 3))
+        (opc (fxand (fxshr w 22) 3))
+        (rn (fxand (fxshr w 5) 31))
+        (rt2 (fxand (fxshr w 10) 31)))
+    (cond
+      ((fx= (fxand w 973078528) 671088640)
+       (let* ((idx (fxand (fxshr w 23) 3))
+              (ld (not (fx= (fxand w 4194304) 0)))
+              (ok-sz (if v (fx<= sz 2) (or (fx= sz 0) (fx= sz 2) (and ld (fx= sz 1)))))
+              (wb (or (fx= idx 1) (fx= idx 3))))
+         (cond
+           ((or (not ok-sz) (and (fx= rn 31) (not (fx= idx 2)))) 'bad)
+           ((and wb ld (not v) (or (fx= rn rd) (fx= rn rt2)) (fx< rn 31)) 'bad)
+           ((not ld) (if wb (xa-dwa-spcs-gpr-bit rn) 0))
+           ((and (fx= rd rt2) (or v (fx< rd 31))) 'bad)
+           (t (let ((mb (if wb (xa-dwa-spcs-gpr-bit rn) 0))
+                    (m1 (xa-dwa-spcs-reg-bit v rd))
+                    (m2 (xa-dwa-spcs-reg-bit v rt2)))
+                (if (or (eq mb 'bad) (eq m1 'bad) (eq m2 'bad)) 'bad (fxor mb (fxor m1 m2))))))))
+      ((fx= (fxand w 989855744) 956301312)
+       (let ((sk (xa-dwa-spcs-single-kind v sz opc)))
+         (cond ((null sk) 'bad) ((eq sk 'ld) (xa-dwa-spcs-reg-bit v rd)) (t 0))))
+      ((fx= (fxand w 989855744) 939524096)
+       (let ((sk (xa-dwa-spcs-single-kind v sz opc))
+             (b21 (fxand (fxshr w 21) 1))
+             (m2 (fxand (fxshr w 10) 3)))
+         (cond
+           ((null sk) 'bad)
+           ((and (fx= b21 0) (fx= m2 0)) (if (eq sk 'ld) (xa-dwa-spcs-reg-bit v rd) 0))
+           ((and (fx= b21 0) (or (fx= m2 1) (fx= m2 3)))
+            (if (or (fx= rn 31) (eq sk 'prfm) (and (eq sk 'ld) (not v) (fx= rn rd) (fx< rd 31)))
+              'bad
+              (let ((mb (xa-dwa-spcs-gpr-bit rn))
+                    (mr (if (eq sk 'ld) (xa-dwa-spcs-reg-bit v rd) 0)))
+                (if (or (eq mb 'bad) (eq mr 'bad)) 'bad (fxor mb mr)))))
+           ((and (fx= b21 1) (fx= m2 2))
+            (let ((opt (fxand (fxshr w 13) 7)))
+              (cond
+                ((not (or (fx= opt 2) (fx= opt 3) (fx= opt 6) (fx= opt 7))) 'bad)
+                ((and (eq sk 'st) (fx= rn 31)) 'bad)
+                ((eq sk 'ld) (xa-dwa-spcs-reg-bit v rd))
+                (t 0))))
+           (t 'bad))))
+      ((fx= (fxand w 989855744) 402653184)
+       (cond ((and v (fx= sz 3)) 'bad) ((and (not v) (fx= sz 3)) 0) (t (xa-dwa-spcs-reg-bit v rd))))
+      (t 'bad))))
+
+;; 18-bit callee-saved write mask of a plain (`pk-kind == 0`) instruction `w`, or `'bad` on any unallowlisted op.
+(def- xa-dwa-spcs-plain-wmask (w)
+  (let ((op0 (fxand (fxshr w 25) 15))
+        (rd (fxand w 31)))
+    (cond
+      ((fx= (fxand op0 14) 10)
+       (cond
+         ((or (and (fx= (fxand w 4294967071) 3573751839) (fx<= w 3573751999))
+              (fx= (fxand w 4294967103) 3573752863)
+              (and (fx= (fxand w 4294963231) 3573755935)
+                   (let ((op2 (fxand (fxshr w 5) 7))) (or (fx= op2 2) (fx= op2 4) (fx= op2 5) (fx= op2 6))))
+              (fx= (fxand w 4294967264) 3575333376))
+          0)
+         ((fx= (fxand w 4294967264) 3577430528) (xa-dwa-spcs-gpr-bit rd))
+         (t 'bad)))
+      ((fx= (fxand op0 14) 8) (xa-dwa-spcs-dp-imm-wmask w rd))
+      ((fx= (fxand op0 7) 5) (xa-dwa-spcs-dp-reg-wmask w rd))
+      ((fx= (fxand op0 7) 7)
+       (cond
+         ((xa-dwa-spcs-fp-to-gpr-p w) (xa-dwa-spcs-gpr-bit rd))
+         ((or (fx= (fxand w 4280351751) 505421824) (fx= (fxand w 4280290304) 505414656)) 0)
+         ((and (fx= (fxand (fxshr w 28) 1) 1) (not (fx= (fxand w 536870912) 0))) 'bad)
+         (t (xa-dwa-spcs-reg-bit t rd))))
+      ((fx= (fxand op0 5) 4) (xa-dwa-spcs-ldst-wmask w rd))
+      (t 'bad))))
+
+;; Step one instruction word `w` (`pk` if non-plain, else 0) from packed state `st = sp + (cm << 18)`:
+;; returns `(out-st . slots1)`, or `nil` on any frame/callee-save violation.
+(def- xa-dwa-spcs-step (w pk st slots)
+  (let ((sp (fxand st 262143))
+        (cm (fxshr st 18))
+        (k (if (fx= pk 0) 0 (xa-dwc-pk-kind pk)))
+        (a (if (fx= pk 0) 0 (xa-dwc-pk-arg pk))))
+    (cond
+      ((fx= k 3)
+       (let ((sp1 (fx+ sp a)))
+         (if (or (fx< sp1 0) (fx> sp1 262142)) nil (cons (fx+ sp1 (fxshl cm 18)) slots))))
+      ((fx= k 4)
+       (let ((sp1 (fx- sp a)))
+         (if (or (fx< sp1 0) (xa-dwa-spcs-slots-above-p slots cm sp1 0)) nil (cons (fx+ sp1 (fxshl cm 18)) slots))))
+      ((fx= k 8) (if (and (fx= sp 0) (fx= cm 0)) (cons 0 slots) nil))
+      ((or (fx= k 9) (fx= k 10)) (cons st slots))
+      ((not (fx= k 0)) nil)
+      (t
+       (let ((hi (fxand w 4290773984))
+             (rt (fxand w 31))
+             (rt2 (fxand (fxshr w 10) 31)))
+         (cond
+           ((or (fx= hi 2835350496) (fx= hi 1828717536))
+            (let* ((fp-p (fx= hi 1828717536))
+                   (so (fx* 8 (xa-dwa-spcs-sext (fxand (fxshr w 15) 127) 7)))
+                   (r1 (xa-dwa-spcs-step-save1 sp cm slots fp-p rt so))
+                   (r2 (if (null r1) nil (xa-dwa-spcs-step-save1 sp (car r1) (cdr r1) fp-p rt2 (fx+ so 8)))))
+              (if (null r2) nil (cons (fx+ sp (fxshl (car r2) 18)) (cdr r2)))))
+           ((or (fx= hi 4177527776) (fx= hi 4244636640))
+            (let ((r1 (xa-dwa-spcs-step-save1 sp cm slots (fx= hi 4244636640) rt (fx* 8 (fxand (fxshr w 10) 4095)))))
+              (if (null r1) nil (cons (fx+ sp (fxshl (car r1) 18)) (cdr r1)))))
+           ((or (fx= hi 2839544800) (fx= hi 1832911840))
+            (let ((fp-p (fx= hi 1832911840)))
+              (if (and (fx= rt rt2) (or fp-p (fx< rt 31)))
+                nil
+                (let* ((so (fx* 8 (xa-dwa-spcs-sext (fxand (fxshr w 15) 127) 7)))
+                       (c1 (xa-dwa-spcs-step-load1 sp cm slots fp-p rt so))
+                       (c2 (if (fx< c1 0) -1 (xa-dwa-spcs-step-load1 sp c1 slots fp-p rt2 (fx+ so 8)))))
+                  (if (fx< c2 0) nil (cons (fx+ sp (fxshl c2 18)) slots))))))
+           ((or (fx= hi 4181722080) (fx= hi 4248830944))
+            (let ((c1 (xa-dwa-spcs-step-load1 sp cm slots (fx= hi 4248830944) rt (fx* 8 (fxand (fxshr w 10) 4095)))))
+              (if (fx< c1 0) nil (cons (fx+ sp (fxshl c1 18)) slots))))
+           (t
+            (let ((rng (if (fx= cm 0) nil (xa-dwa-spcs-sp-store-rng w))))
+              (if (and (not (null rng)) (xa-dwa-spcs-rng-hits-cm-p slots cm sp (car rng) (cdr rng) 0))
+                nil
+                (let ((wm (xa-dwa-spcs-plain-wmask w)))
+                  (if (or (eq wm 'bad) (not (fx= (fxand wm (fxxor cm 262143)) 0)))
+                    nil
+                    (cons st slots))))))))))))
+
+;; Emit per-register `DW_CFA_offset[_extended]` / `DW_CFA_restore[_extended]` transitions from `cm0` to `cm1`.
+(def- xa-dwa-spcs-emit-cm (slots cm0 cm1 idx ops)
+  (if (fx>= idx 18)
+    ops
+    (let* ((bit (fxshl 1 idx))
+           (was (not (fx= (fxand cm0 bit) 0)))
+           (now (not (fx= (fxand cm1 bit) 0))))
+      (xa-dwa-spcs-emit-cm slots cm0 cm1 (fx+ idx 1)
+        (cond
+          ((eq was now) ops)
+          (now (xa-dwa-spcs-emit-off (xa-dwa-spcs-dwreg idx) (i64-vec-ref slots idx) ops))
+          (t (xa-dwa-spcs-emit-res (xa-dwa-spcs-dwreg idx) ops)))))))
+
+;; Emit CFI state change from packed `prev` to `cur` at offset `p` (advancing from `loc` in 4-byte units).
+(def- xa-dwa-spcs-emit-rule (slots prev cur p loc ops)
+  (let* ((sp0 (fxand prev 262143)) (cm0 (fxshr prev 18))
+         (sp1 (fxand cur 262143)) (cm1 (fxshr cur 18))
+         (o1 (xa-dwc-emit-advance (fxshr (fx- p loc) 2) ops))
+         (o2 (if (fx= sp0 sp1) o1 (xa-dwc-uleb sp1 (cons 31 (cons 12 o1))))))
+    (xa-dwa-spcs-emit-cm slots cm0 cm1 0 o2)))
+
+;; Record branch edge from `ev` at `p` with state `out` into `pending`: returns `(pending1 . changed-p)` or `'bad`.
+(def- xa-dwa-spcs-edge (pending ev end fnlen p out rk)
+  (let ((tg (xa-dwc-ev-target-ex ev fnlen t rk)))
+    (cond
+      ((fx< tg 0) (if (fx= out 0) (cons pending nil) 'bad))
+      ((fx>= tg end) 'bad)
+      (t
+       (let ((old (get pending tg)))
+         (cond
+           ((null old) (cons (put pending tg out) (fx<= tg p)))
+           ((fx= old out) (cons pending nil))
+           (t 'bad)))))))
+
+;; One forward sweep over `[0, end)`: returns `#(ops pending slots changed used-cm saw-ret)` or `nil` on violation.
+(def- xa-dwa-spcs-sweep (s off p end fnlen evs pending slots cur prev loc chg ucm sret ops rk)
+  (if (fx>= p end)
+    (if (fx>= cur 0) nil (vec ops pending slots chg ucm sret))
+    (let* ((ev (if (and (pairp evs) (fx= (car (car evs)) p)) (car evs) nil))
+           (evs1 (if (null ev) evs (cdr evs)))
+           (pd (get pending p))
+           (in (cond ((and (fx< cur 0) (null pd)) -1)
+                     ((fx< cur 0) pd)
+                     ((null pd) cur)
+                     ((fx= cur pd) cur)
+                     (t -2))))
+      (cond
+        ((fx= in -2) nil)
+        ((fx< in 0) (xa-dwa-spcs-sweep s off (fx+ p 4) end fnlen evs1 pending slots -1 prev loc chg ucm sret ops rk))
+        (t
+         (let* ((moved (not (fx= in prev)))
+                (ops1 (if moved (xa-dwa-spcs-emit-rule slots prev in p loc ops) ops))
+                (loc1 (if moved p loc))
+                (pk (if (null ev) 0 (cdr ev)))
+                (k (if (fx= pk 0) 0 (xa-dwc-pk-kind pk)))
+                (sr (xa-dwa-spcs-step (xa-dwa-spcs-word s (fx+ off p)) pk in slots)))
+           (if (null sr)
+             nil
+             (let* ((out (car sr))
+                    (slots1 (cdr sr))
+                    (ucm1 (fxor ucm (fxor (fxshr in 18) (fxshr out 18))))
+                    (er (if (or (fx= k 9) (fx= k 10)) (xa-dwa-spcs-edge pending ev end fnlen p out rk) (cons pending nil))))
+               (if (eq er 'bad)
+                 nil
+                 (xa-dwa-spcs-sweep s off (fx+ p 4) end fnlen evs1 (car er) slots1
+                   (if (or (fx= k 8) (fx= k 9)) -1 out) in loc1 (or chg (cdr er)) ucm1 (or sret (fx= k 8)) ops1 rk))))))))))
+
+;; Run `xa-dwa-spcs-sweep` to a fixed point (up to `left` sweeps), returning reversed CFI ops when at least one
+;; callee-saved register is saved and restored cleanly across all paths, else `nil`.
+(def- xa-dwa-spcs-fix (s off end fnlen evs pending slots left rk)
+  (let ((r (xa-dwa-spcs-sweep s off 0 end fnlen evs pending slots 0 0 0 nil 0 nil nil rk)))
+    (cond
+      ((null r) nil)
+      ((not (at r 3)) (if (and (not (fx= (at r 4) 0)) (at r 5) (pairp (at r 0))) (at r 0) nil))
+      ((fx<= left 0) nil)
+      (t (xa-dwa-spcs-fix s off end fnlen evs (at r 1) (at r 2) (fx- left 1) rk)))))
+
+;; Reversed CFI instructions for an SP-framed AArch64 leaf `[off, off + fnlen)` saving `x19..x28` and/or `d8..d15`, or `nil`.
+(def xa-dwa-sp-cs-rows (s off fnlen evs0 tgts rk)
+  (if (or (fx< fnlen 16) (not (fx= (fxand fnlen 3) 0)) (not (xa-dwa-spcs-evs-ok-p evs0 nil)))
+    nil
+    (let ((end (xa-dwa-spcs-trim-end s off fnlen (xa-dwa-spcs-max-tgt tgts -1))))
+      (if (not (xa-dwa-spcs-has-cand-p s off 0 end))
+        nil
+        (xa-dwa-spcs-fix s off end fnlen evs0 (map) (i64-vec-make 18 0) 8 rk)))))
