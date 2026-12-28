@@ -7799,6 +7799,59 @@
          (ok (rv-st-check-good-ir-logs tdir (list "ir_ok" "ir_skip_ok") ok)))
     ok))
 
+;; Each of xs between pre and post, joined.
+(def- rv-st-wrap-each ((xs (list str)) (pre str) (post str)) -> str
+  (if (null xs) "" (cat pre (car xs) post (rv-st-wrap-each (cdr xs) pre post))))
+
+;; One call in the log of the stand-in Lean of rv-st-lean-argv: argument count and LEAN_PATH, then each whole argument.
+(def- rv-st-argv-call ((snap str) (args (list str))) -> str
+  (cat (str (len args)) " " snap "\n" (rv-st-wrap-each args "<" ">\n")))
+
+;; Expected log of the modules mods compiled as imports, in this order: only TvMutantsNeg gets -DElab.async=false.
+(def- rv-st-argv-imports ((snap str) (mods (list str))) -> str
+  (if (null mods)
+    ""
+    (let ((stem (cat snap "/" (car mods))))
+      (cat (rv-st-argv-call snap (append (if (equal (car mods) "TvMutantsNeg") (list "-DElab.async=false") nil)
+                                         (list "-DwarningAsError=true" "-R" snap "-o" (cat stem ".olean") (cat stem ".lean"))))
+           (rv-st-argv-imports snap (cdr mods))))))
+
+;; Runs --verify-acr-file with a stand-in Lean on a file called name that holds raw. The log of the stand-in must be
+;; exactly one call per module of mods, then one for the file itself with opts first. Only the random snapshot folder
+;; is taken from the log: it is the LEAN_PATH of the first call. The stand-in answers the audits of the AlienTV modules.
+(def- rv-st-argv-check (self-exe tdir ok name raw mods opts msg) (!io !fs !exec !try)
+  (let* ((p (sh/path-join tdir name))
+         (lean (cat p "-argv-lean"))
+         (_ (rv-try-write-file p raw))
+         (_ (sh/write-atomic lean
+              (cat "#!/bin/sh\n{ echo \"$# $LEAN_PATH\"; printf '<%s>\\n' \"$@\"; } >> \"$0.log\"\nfor src; do :; done\n"
+                   "sed -n \"s/^#print axioms \\(.*\\)/'AlienTV.\\1' does not depend on any axioms/p\" \"$src\"\n")
+              493))
+         (r (sh/exec-cmd (list self-exe "--verify-acr-file" p "--lean" lean) ""))
+         (rd (rv-try-read-file (cat lean ".log")))
+         (log (if (car rd) (cdr rd) ""))
+         (a (string-find log " " 0))
+         (b (string-find log "\n" 0))
+         (snap (if (and (fx>= a 0) (fx> b a)) (sub log (fx+ a 1) b) ""))
+         (want (cat (rv-st-argv-imports snap mods)
+                    (rv-st-argv-call snap (append opts (list "-DwarningAsError=true" (cat snap "/snapshot.lean")))))))
+    (rv-st-check ok (equal log want) (cat msg "; Lean calls:\n" log (at r 1) (at r 2)))))
+
+;; Both compile paths give Lean exactly these arguments: TvMutantsNeg.lean gets -DElab.async=false, other files do not.
+;; The last case goes through a proof that imports TvMutantsNeg, so the gate itself names and compiles the real modules.
+(def rv-st-lean-argv (self-exe tdir ok) (!io !fs !exec !try)
+  (let* ((ok (rv-st-argv-check self-exe tdir ok "TvMutantsNeg.lean"
+               (rv-st-wrap-each (rv-required-theorems "TvMutantsNeg.lean") "theorem " " : True := trivial\n")
+               nil (list "-DElab.async=false")
+               "--verify-acr-file must compile TvMutantsNeg.lean with -DElab.async=false"))
+         (ok (rv-st-argv-check self-exe tdir ok "ArgvPlain.lean" "theorem ArgvPlain.t : True := trivial\n" nil nil
+               "--verify-acr-file must not add Lean options for an ordinary file"))
+         (ok (rv-st-argv-check self-exe tdir ok "ArgvImport.lean"
+               "import TvMutantsNeg\ntheorem ArgvImport.t : True := trivial\n"
+               (append (cdr (rv-tv-allowed-imports "TvMutantsNeg.lean")) (list "TvMutantsNeg")) nil
+               "of the imported modules, exactly TvMutantsNeg must be compiled with -DElab.async=false")))
+    ok))
+
 ;; Bad CLI options exit 2, and --verify-acr-file runs exactly the --lean binary it is given.
 (def rv-st-cli-options (self-exe tdir ok) (!io !fs !exec !try)
   (let* ((f-none (sh/path-join tdir "none"))
@@ -9265,6 +9318,7 @@
       (let* ((ok (rv-st-headlines tdir))
              (ok (rv-st-log-validators tdir ok))
              (ok (rv-st-cli-options self-exe tdir ok))
+             (ok (rv-st-lean-argv self-exe tdir ok))
              (ok (rv-st-strip-and-live-ir tdir ok))
              (ok (rv-st-scope-scan ok))
              (ok (rv-st-token-scan ok))
@@ -15213,6 +15267,13 @@
 (def rv-infra-rc-p (rc)
   (or (fx= rc 124) (fx= rc 126) (fx= rc 127) (fx> rc 128) (fx< rc 0)))
 
+;; Extra Lean options for a proof file named label, used by both compile paths: the --verify-acr-file target and a module
+;; that another proof imports. TvMutantsNeg.lean holds many large kernel checks, and running them in parallel peaks at
+;; about 19 GiB. `Elab.async=false` runs them one after another: every theorem is still checked. Only the file name counts,
+;; not the folder, as for the allowed imports and required theorems; the option cannot make Lean accept more.
+(def- rv-lean-sched-opts ((label str)) -> (list str)
+  (if (equal label "TvMutantsNeg.lean") (list "-DElab.async=false") nil))
+
 ;; Compiles one audited bridge module snapshot to <Module>.olean under the isolated LEAN_PATH; its output may hold
 ;; only its own axiom reports. raw already carries a synthetic `#print axioms` per public theorem when the file
 ;; has no audit commands of its own (an extracted module), so every public theorem of every module is audited.
@@ -15224,7 +15285,8 @@
       (cons 'infra-err (cat label ": failed to write snapshot: " (cdr wr)))
       (let* ((lcmd (if (rv-alien-s-mod-p mod)
                      (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
-                     (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src)))
+                     (cons lean-bin (append (rv-lean-sched-opts label)
+                                            (list "-DwarningAsError=true" "-R" snap-dir "-o" olean src)))))
              (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
              (out (cat (at res 1) (at res 2)))
              (chk (rv-check-acr-lean-output out (at res 0) label audited)))
@@ -15432,7 +15494,7 @@
                                           ((and (null olean-path) as-p)
                                            (list lean-bin "--tstack=8192" "-DwarningAsError=true" snap-path))
                                           ((null olean-path)
-                                           (list lean-bin "-DwarningAsError=true" snap-path))
+                                           (cons lean-bin (append (rv-lean-sched-opts label) (list "-DwarningAsError=true" snap-path))))
                                           (as-p
                                            (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path))
                                           (t
