@@ -1,0 +1,115 @@
+;;; Parity fixture for data.parquet_delta (DELTA_BINARY_PACKED INT32/INT64 scan, fill, fill-in, delta).
+(import data.parquet_delta :as pd)
+(import pq_check :as c)
+
+(def- sum-vec ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) acc (sum-vec v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+(def- check-positive () -> str
+  (let* ((d32 (c/raw (cat "80010408d00f3f1f0000001b0000801800000008000000000000c0c4ffffff00000050000000"
+                          "0000000000000000000000000000000000000000000000000000000000000000000000000000"
+                          "0000000000000000000000000000000000000000000000000000000000000000000000000000"
+                          "000000000000000000000000000000000000000000")))
+         (d32-off1 (cat (c/raw "ff") d32))
+         (dc (c/raw "80010428220a00000000"))
+         (dm (c/raw (cat "8001048701e807000205070be4e4e4e4e4e4e4e420884c8a01410c520c086290624010831403"
+                         "821880806040201b0e88840210100c0805c301915000028201a1603820120008800006408002"
+                         "1880bb0848800216c0800638e001100040000430000214c0000740400214b0000634c0011403"
+                         "00000088c602000000000000000000")))
+         (d64w (cat (c/raw "8001040414ed80808080013400000040030000140000000000000000942d0000f8ff03")
+                    (c/zeros-bytes 188)))
+         (d64n (cat (c/raw "80010405ff9ff1c2b134b7170d000000d007006842ee02") (c/zeros-bytes 45)))
+         (d64m (c/raw (cat "80010424808080809080808080018080808012040a0000c53210321032103210321032103210"
+                           "32010a7000000000000000000000000000000000000000000000000000000000000000000000"
+                           "0000000000")))
+         (d64neg (c/raw (cat "800104038f878080808080808001d704090000009001000000000000000000000000000000"
+                             "00000000000000000000000000000000000000")))
+         (d32-res (c/accepted "d32" (pd/delta d32-off1 1 (len d32-off1) 8 32)))
+         (dc-res (c/accepted "d32-const" (pd/delta dc 0 (len dc) 40 32)))
+         (dm-res (c/accepted "d32-multi" (pd/delta dm 0 (len dm) 135 32)))
+         (dm-v (cdr dm-res))
+         (d64w-res (c/accepted "d64-wide" (pd/delta d64w 0 (len d64w) 4 64)))
+         (d64n-res (c/accepted "d64-nar" (pd/delta d64n 0 (len d64n) 5 64)))
+         (d64m-res (c/accepted "d64-multi-carry" (pd/delta d64m 0 (len d64m) 36 64)))
+         (d64m-v (cdr d64m-res))
+         (d64neg-res (c/accepted "d64-neg-oof" (pd/delta d64neg 0 (len d64neg) 3 64)))
+         (filled (pd/fill d32 0 8 32 (i64-vec-make 11 77) 2))
+         (fillin (pd/fill-in d64n 0 5 64 (i64-vec-make 7 -9) 1))
+         (bmax-ok (cat (c/raw "808004801003140e03") (c/zeros-bytes 2047) (c/raw "28") (c/zeros-bytes 11)))
+         (d32-fmax (c/raw "80010401feffffff0f"))
+         (d32-fmin (c/raw "80010401ffffffff0f")))
+    (cat
+      (c/check "max-block" (str (pd/max-block)) "65536")
+      (c/check "d32-p1-end" (str (car d32-res)) (str (len d32-off1)))
+      (c/check "d32-vals" (c/fmt-i64-vec (cdr d32-res))
+        "[1000,995,1012,1012,980,-2147483648,2147483647,2147483635]")
+      (c/check "d32-const-len" (str (i64-vec-len (cdr dc-res))) "40")
+      (c/check "d32-const-pick"
+        (cat (str (i64-vec-ref (cdr dc-res) 0)) "," (str (i64-vec-ref (cdr dc-res) 1)) ","
+             (str (i64-vec-ref (cdr dc-res) 31)) "," (str (i64-vec-ref (cdr dc-res) 32)) ","
+             (str (i64-vec-ref (cdr dc-res) 39)))
+        "17,22,172,177,212")
+      (c/check "d32-multi-pick"
+        (cat (str (i64-vec-ref dm-v 0)) "," (str (i64-vec-ref dm-v 64)) ","
+             (str (i64-vec-ref dm-v 127)) "," (str (i64-vec-ref dm-v 128)) ","
+             (str (i64-vec-ref dm-v 134)))
+        "500,660,2630,2644,2719")
+      (c/check "d32-multi-sum" (str (sum-vec dm-v 0 0)) "148843")
+      (c/check "d64-wide-vals" (c/fmt-i64-vec (cdr d64w-res))
+        "[10,68719477523,51539608284,1125899906854969]")
+      (c/check "d64-nar-vals" (c/fmt-i64-vec (cdr d64n-res))
+        "[-900000000000,-899999999500,-900000001000,-899999998250,-899999998250]")
+      (c/check "d64-multi-carry-pick"
+        (cat (str (i64-vec-ref d64m-v 0)) "," (str (i64-vec-ref d64m-v 1)) ","
+             (str (i64-vec-ref d64m-v 32)) "," (str (i64-vec-ref d64m-v 33)) ","
+             (str (i64-vec-ref d64m-v 34)) "," (str (i64-vec-ref d64m-v 35)))
+        "4611686020574871552,4611686022990790661,4611686097884282944,4611686100300202561,4611686102716121667,4611686105132040778")
+      (c/check "d64-neg-oof-vals" (c/fmt-i64-vec (cdr d64neg-res))
+        "[-4611686018427388360,-4611686018427388260,-4611686018427388560]")
+      (c/check "fill-off2" (c/fmt-i64-vec filled)
+        "[77,77,1000,995,1012,1012,980,-2147483648,2147483647,2147483635,77]")
+      (c/check "fill-in-off1" (c/fmt-i64-vec fillin)
+        "[-9,-900000000000,-899999999500,-900000001000,-899999998250,-899999998250,-9]")
+      (c/check "bmax-ok-end" (str (pd/scan bmax-ok 0 (len bmax-ok) 3 32)) (str (len bmax-ok)))
+      (c/check "d32-first-bounds"
+        (cat (c/fmt-i64-vec (cdr (c/accepted "d32-fmax" (pd/delta d32-fmax 0 (len d32-fmax) 1 32)))) ","
+             (c/fmt-i64-vec (cdr (c/accepted "d32-fmin" (pd/delta d32-fmin 0 (len d32-fmin) 1 32)))))
+        "[2147483647],[-2147483648]")
+      (c/check "bmax-ok-vals" (c/fmt-i64-vec (cdr (c/accepted "bmax" (pd/delta bmax-ok 0 (len bmax-ok) 3 32))))
+        "[10,17,29]"))))
+
+(def- check-refusals () -> str
+  (let ((bmax-bad (cat (c/raw "808104841003140e03") (c/zeros-bytes 2051) (c/raw "28") (c/zeros-bytes 11)))
+        (bmax-trunc (cat (c/raw "808004801003140e03") (c/zeros-bytes 2047) (c/raw "28") (c/zeros-bytes 10)))
+        (bad-bsize-mod (c/raw "c00106010e"))
+        (bad-nm-div (c/raw "800a27010e"))
+        (bad-per-mod (c/raw "800108010e"))
+        (bad-total-gt (c/raw "800104090e"))
+        (bad-total-lt (c/raw "800104010e0600000000"))
+        (total-eq (c/raw "800104020e0600000000"))
+        (bad-wd (cat (c/raw "800104030e0221000000") (c/zeros-bytes 132)))
+        (bad-first32-hi (c/raw "800104018080808010"))
+        (bad-first32-len (c/raw "80010401808080808000"))
+        (bad-md32-hi (c/raw "800104020e808080801000000000"))
+        (bad-md32-len (c/raw "800104020e80808080800000000000")))
+    (cat
+      (c/check "bmax-bad-scan" (str (pd/scan bmax-bad 0 (len bmax-bad) 3 32)) "-1")
+      (c/check "fill-scans-bad" (c/fmt-i64-vec (pd/fill bmax-bad 0 3 32 (i64-vec-make 3 77) 0)) "[77,77,77]")
+      (c/refused "bmax-bad-delta" (pd/delta bmax-bad 0 (len bmax-bad) 3 32)
+        "parquet: malformed DELTA_BINARY_PACKED stream")
+      (c/check "bmax-trunc-scan" (str (pd/scan bmax-trunc 0 (len bmax-trunc) 3 32)) "-1")
+      (c/check "bad-bsize-mod" (str (pd/scan bad-bsize-mod 0 (len bad-bsize-mod) 1 32)) "-1")
+      (c/check "bad-nm-div" (str (pd/scan bad-nm-div 0 (len bad-nm-div) 1 32)) "-1")
+      (c/check "bad-per-mod" (str (pd/scan bad-per-mod 0 (len bad-per-mod) 1 32)) "-1")
+      (c/check "bad-total-gt" (str (pd/scan bad-total-gt 0 (len bad-total-gt) 1 32)) "-1")
+      (c/check "bad-total-lt" (str (pd/scan bad-total-lt 0 (len bad-total-lt) 2 32)) "-1")
+      (c/check "total-eq" (str (pd/scan total-eq 0 (len total-eq) 2 32)) "10")
+      (c/check "bad-wd" (str (pd/scan bad-wd 0 (len bad-wd) 3 32)) "-1")
+      (c/check "bad-first32-hi" (str (pd/scan bad-first32-hi 0 (len bad-first32-hi) 1 32)) "-1")
+      (c/check "bad-first32-len" (str (pd/scan bad-first32-len 0 (len bad-first32-len) 1 32)) "-1")
+      (c/check "bad-md32-hi" (str (pd/scan bad-md32-hi 0 (len bad-md32-hi) 2 32)) "-1")
+      (c/check "bad-md32-len" (str (pd/scan bad-md32-len 0 (len bad-md32-len) 2 32)) "-1")
+      (c/check "bad-bits" (str (pd/scan bad-first32-hi 0 (len bad-first32-hi) 1 16)) "-1"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (c/finish (cat (check-positive) (check-refusals))))

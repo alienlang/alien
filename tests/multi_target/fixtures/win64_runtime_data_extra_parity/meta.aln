@@ -1,0 +1,301 @@
+;;; Parity fixture for data.parquet_meta (PAR1 footer parsing, schema levels, logical types, stats, pow2-table).
+(import data.parquet_meta :as pm)
+(import data.thrift_compact :as tc)
+(import pq_check :as c)
+
+(def- wrap-par1 ((hmagic str) (tmagic str) (footer str)) -> str
+  (cat hmagic (c/zeros-bytes 128) footer (bytes-u32 (len footer)) tmagic))
+
+(def- patch-byte ((bs str) (off i64) (val i64)) -> str
+  (cat (sub bs 0 off) (bytes-byte val) (sub bs (fx+ off 1) (len bs))))
+
+(def- insert-bytes ((bs str) (off i64) (ins str)) -> str
+  (cat (sub bs 0 off) ins (sub bs off (len bs))))
+
+(def- fmt-logical ((lg pm/Logical)) -> str
+  (match lg
+    ((pm/NoLogical) "NoLogical")
+    ((pm/Utf8) "Utf8")
+    ((pm/Decimal p sc) (cat "Decimal(" (str p) "," (str sc) ")"))
+    ((pm/Time u utc) (cat "Time(" (str u) "," (str utc) ")"))
+    ((pm/Timestamp u utc) (cat "Timestamp(" (str u) "," (str utc) ")"))
+    (_ "Other")))
+
+(def- fmt-path ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "." (fmt-path (cdr xs))))))
+
+(def- fmt-opt-i64 ((x (? int))) -> str
+  (if (null x) "none" (str x)))
+
+(def- fmt-opt-str ((x (? str))) -> str
+  (if (null x) "none" x))
+
+(def- fmt-i64-list ((xs (list i64))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (str (car xs)))
+    (t (cat (str (car xs)) "," (fmt-i64-list (cdr xs))))))
+
+(def- fmt-kv ((xs (list (pair str (? str))))) -> str
+  (if (null xs)
+    ""
+    (let* ((p (car xs))
+           (cur (cat (car p) "=" (fmt-opt-str (cdr p)))))
+      (if (null (cdr xs)) cur (cat cur "," (fmt-kv (cdr xs)))))))
+
+(def- rich-footer () -> str
+  (c/raw
+    (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c193c26081c150e192504061918036465631502160a1654163c262026081c18074f4c445f4d4158"
+         "18074f4c445f4d494e1604160a18074e45575f4d415818074e45575f4d494e00193c150415001502"
+         "001500150415060015061510150400000026601c15041925000a19180274731504160a1664165026"
+         "603c18074c45475f4d415818074c45475f4d494e160000191c15001500150200000026b4011c150c"
+         "19250006192803677270056974656d7315001612169a01162826b401491c15041500150200000016"
+         "d202160a00193c26d8011c150e192504061918036465631502160e1670161826e00126d801292c15"
+         "00150415020015001500150200000026f0011c150419150019180274731500160e1670161426f001"
+         "00002686021c150c191500192803677270056974656d731500161616b00116022686020000169003"
+         "160e00192c180677726974657218057079726566001805656d707479001822706172717565742d6d"
+         "722076657273696f6e20312e322e3820286275696c6420782900")))
+
+(def- mixed-footer () -> str
+  (c/raw
+    (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c193c26081c150e192504061918036465631502160a1654163c262026081c18074f4c445f4d4158"
+         "18074f4c445f4d494e1604160a18074e45575f4d415818074e45575f4d494e00192c150015041502"
+         "0015001500150200000026601c15041925000a19180274731504160a1664165026603c18074c4547"
+         "5f4d415818074c45475f4d494e160000191c15001500150200000026b4011c150c19250006192803"
+         "677270056974656d7315001612169a01162826b401491c15041500150200000016d202160a00193c"
+         "26d8011c150e192504061918036465631502160e1670161826e00126d801292c1500150415020015"
+         "001500150200000026f0011c150419150019180274731500160e1670161426f00100002686021c15"
+         "0c191500192803677270056974656d731500161616b00116022686020000169003160e00192c1806"
+         "77726974657218057079726566001805656d707479001822706172717565742d6d72207665727369"
+         "6f6e20312e322e3920286275696c6420792900")))
+
+(def- extra-footer () -> str
+  (c/raw
+    (cat "1504194c4804726f6f74150645c801001504250218036374392512352a00150225021803746d7355"
+         "2c1c7c121c1c000000000015042502180474736e73552e1c8c111c3c00000000001616191c193c26"
+         "201c15041915001918036374391502160c1658163c26202628000026601c1502191500191803746d"
+         "731504160c1642162826600000268c011c150419150019180474736e731500160c163a1624268c01"
+         "000016f601160c002811637573746f6d2d77726974657220312e3000")))
+
+(def- check-rich () -> str
+  (let* ((fbytes (rich-footer))
+         (par1 (wrap-par1 "PAR1" "PAR1" fbytes))
+         (mf (c/accepted "open-rich" (pm/open par1)))
+         (mf-exact (c/accepted "open-lim-exact" (pm/open-limited par1 (len fbytes) 4000)))
+         (mf-oob (c/accepted "open-footer-bytes" (pm/open-footer-bytes fbytes 132 4000)))
+         (mf-uncl (c/accepted "open-unclamped" (pm/open-footer-bytes fbytes 200 4000)))
+         (ls (pm/file-leaves mf))
+         (l0 (at ls 0)) (l1 (at ls 1)) (l2 (at ls 2))
+         (kids (pm/node-children (pm/file-root mf)))
+         (g0 (at (pm/file-groups mf) 0))
+         (g1 (at (pm/file-groups mf) 1))
+         (c0 (at (pm/group-chunks g0) 0))
+         (c1 (at (pm/group-chunks g0) 1))
+         (c2 (at (pm/group-chunks g0) 2))
+         (g1c2 (at (pm/group-chunks g1) 2))
+         (uc0 (at (pm/group-chunks (at (pm/file-groups mf-uncl) 0)) 0))
+         (s0 (pm/chunk-stats c0))
+         (s1 (pm/chunk-stats c1))
+         (mixed-par1 (wrap-par1 "PAR1" "PAR1" (mixed-footer)))
+         (mm (c/accepted "open-mixed" (pm/open mixed-par1)))
+         (mc0 (at (pm/group-chunks (at (pm/file-groups mm) 0)) 0))
+         (ef (c/accepted "open-extra" (pm/open (wrap-par1 "PAR1" "PAR1" (extra-footer)))))
+         (efu (c/accepted "open-micros" (pm/open (wrap-par1 "PAR1" "PAR1" (patch-byte (extra-footer) 45 44)))))
+         (els (pm/file-leaves ef))
+         (ekids (pm/node-children (pm/file-root ef)))
+         (eg0 (at (pm/file-groups ef) 0))
+         (ec0 (at (pm/group-chunks eg0) 0)))
+    (cat
+      (c/check "version" (str (pm/file-version mf)) "2")
+      (c/check "total-rows-from-groups" (str (pm/file-count mf)) "12")
+      (c/check "lim-exact-rows" (str (pm/file-count mf-exact)) "12")
+      (c/check "oob-rows" (str (pm/file-count mf-oob)) "12")
+      (c/check "created-by" (fmt-opt-str (pm/file-created-by mf)) "parquet-mr version 1.2.8 (build x)")
+      (c/check "kv" (fmt-kv (pm/file-kv mf)) "writer=pyref,empty=none")
+      (c/check "leaf-indices"
+        (cat (str (pm/leaf-index l0)) "," (str (pm/leaf-index l1)) "," (str (pm/leaf-index l2)))
+        "0,1,2")
+      (c/check "schema-field-ids"
+        (cat (str (pm/node-field-id (pm/file-root ef))) ","
+             (str (pm/node-field-id (nth 0 kids))) "," (str (pm/node-field-id (nth 1 kids))) ","
+             (str (pm/node-field-id (car (pm/node-children (nth 2 kids))))) ","
+             (str (pm/node-field-id (nth 0 ekids))) "," (str (pm/node-field-id (nth 1 ekids))) ","
+             (str (pm/node-field-id (nth 2 ekids))))
+        "100,11,12,13,21,22,23")
+      (c/check "group-fields"
+        (cat (str (pm/group-count g0)) ":" (str (pm/group-raw-size g0)) "|"
+             (str (pm/group-count g1)) ":" (str (pm/group-raw-size g1)) "|"
+             (str (pm/group-count eg0)) ":" (str (pm/group-raw-size eg0)))
+        "5:169|7:200|6:123")
+      (c/check "chunk-fields"
+        (cat (str (pm/chunk-codec c0)) ":" (str (pm/chunk-raw-size c0)) ":" (str (pm/chunk-count c0)) "|"
+             (str (pm/chunk-codec c1)) ":" (str (pm/chunk-raw-size c1)) ":" (str (pm/chunk-count c1)) "|"
+             (str (pm/chunk-codec c2)) ":" (str (pm/chunk-raw-size c2)) ":" (str (pm/chunk-count c2)))
+        "1:42:5|2:50:5|0:77:9")
+      (c/check "leaf0"
+        (cat (fmt-path (pm/leaf-path l0)) ":" (str (pm/leaf-type l0)) ":" (str (pm/leaf-width l0))
+             ":" (str (pm/leaf-def l0)) ":" (str (pm/leaf-rep l0)) ":" (str (pm/leaf-empty-def l0))
+             ":" (fmt-logical (pm/leaf-logical l0)))
+        "dec:7:7:0:0:-1:Decimal(14,3)")
+      (c/check "leaf1"
+        (cat (fmt-path (pm/leaf-path l1)) ":" (str (pm/leaf-type l1)) ":" (str (pm/leaf-def l1))
+             ":" (str (pm/leaf-rep l1)) ":" (fmt-logical (pm/leaf-logical l1)))
+        "ts:2:1:0:Timestamp(2,t)")
+      (c/check "leaf2"
+        (cat (fmt-path (pm/leaf-path l2)) ":" (str (pm/leaf-type l2)) ":" (str (pm/leaf-def l2))
+             ":" (str (pm/leaf-rep l2)) ":" (str (pm/leaf-empty-def l2))
+             ":" (fmt-logical (pm/leaf-logical l2)))
+        "grp.items:6:2:1:1:Utf8")
+      (c/check "extra-logicals"
+        (cat (fmt-logical (pm/leaf-logical (at els 0))) "|"
+             (fmt-logical (pm/leaf-logical (at els 1))) "|"
+             (fmt-logical (pm/leaf-logical (at els 2))))
+        "Timestamp(1,t)|Time(1,nil)|Timestamp(3,t)")
+      (c/check "logical-micros" (fmt-logical (pm/leaf-logical (at (pm/file-leaves efu) 1))) "Time(2,nil)")
+      (c/check "extra-non-mr-plain-before-dict"
+        (cat (str (pm/chunk-start ec0)) ":" (str (pm/chunk-end ec0)) ":" (str (pm/chunk-dict ec0)))
+        "16:46:-1")
+      (c/check "c0-extents-pad100"
+        (cat (str (pm/chunk-start c0)) ":" (str (pm/chunk-end c0)) ":" (str (pm/chunk-data c0))
+             ":" (str (pm/chunk-dict c0)) ":" (str (pm/chunk-dict-only c0)) ":" (fmt-i64-list (pm/chunk-encodings c0)))
+        "4:132:16:4:1:2,3")
+      (c/check "c0-unclamped-pad100" (str (pm/chunk-end uc0)) "134")
+      (c/check "c0-stats-new"
+        (cat (fmt-opt-i64 (pm/stats-null-count s0)) ":" (fmt-opt-i64 (pm/stats-distinct s0))
+             ":" (fmt-opt-str (pm/stats-min s0)) ":" (fmt-opt-str (pm/stats-max s0))
+             ":" (str (pm/stats-legacy s0)))
+        "2:5:NEW_MIN:NEW_MAX:nil")
+      (c/check "c1-stats-legacy"
+        (cat (fmt-opt-i64 (pm/stats-null-count s1)) ":" (fmt-opt-i64 (pm/stats-distinct s1))
+             ":" (fmt-opt-str (pm/stats-min s1)) ":" (fmt-opt-str (pm/stats-max s1))
+             ":" (str (pm/stats-legacy s1)))
+        "0:none:LEG_MIN:LEG_MAX:t")
+      (c/check "g1-c2-edge132"
+        (cat (str (pm/chunk-start g1c2)) ":" (str (pm/chunk-end g1c2)))
+        "131:132")
+      (c/check "mixed-pad0-dictonly0"
+        (cat (str (pm/chunk-end mc0)) ":" (str (pm/chunk-dict-only mc0)))
+        "34:0"))))
+
+(def- check-helpers () -> str
+  (let* ((tb (pm/pow2-table))
+         (v0 (f64-vec-ref tb 0))
+         (v1 (f64-vec-ref tb 1))
+         (v1075 (f64-vec-ref tb 1075))
+         (v2046 (f64-vec-ref tb 2046))
+         (vinf (f64-vec-ref tb 2047))
+         (vnan (f64-vec-ref tb 2048))
+         (m (put (put (map) 5 (tc/Number 5 42)) 6 (tc/Number 6 9007199254740993)))
+         (st (tc/Fields m))
+         (sm (put (put (map) 2 (tc/Binary "LMIN")) 3 (tc/Number 6 7)))
+         (ps (pm/parse-stats (tc/Fields sm))))
+    (cat
+      (c/check "pow2-len" (str (f64-vec-len tb)) "2049")
+      (c/check "pow2-sub0-bits" (str (f64->bits v0)) "1")
+      (c/check "pow2-sub1-eq" (str (f64= v0 v1)) "t")
+      (c/check "pow2-1075-bits" (str (f64->bits v1075)) "4607182418800017408")
+      (c/check "pow2-2046-bits" (str (f64->bits v2046)) "8980177656976769024")
+      (c/check "pow2-inf-bits" (str (f64->bits vinf)) "9218868437227405312")
+      (c/check "pow2-nan-is-nan" (str (not (f64= vnan vnan))) "t")
+      (c/check "i32-field-ok" (str (pm/i32-field st 5)) "42")
+      (c/check "i32-field-wrong-kind" (str (pm/i32-field st 6)) "-1")
+      (c/check "i64-field-ok" (str (pm/i64-field st 6)) "9007199254740993")
+      (c/check "i64-field-missing" (str (pm/i64-field st 9)) "-1")
+      (c/check "parse-stats-legacy"
+        (cat (fmt-opt-i64 (pm/stats-null-count ps)) ":" (fmt-opt-str (pm/stats-min ps)) ":" (str (pm/stats-legacy ps)))
+        "7:LMIN:t"))))
+
+(def- check-refusals () -> str
+  (let* ((fbytes (rich-footer))
+         (par1 (wrap-par1 "PAR1" "PAR1" fbytes))
+         (fdup (patch-byte (patch-byte (patch-byte fbytes 52 100) 53 101) 54 99))
+         (fbadcnt-ne (patch-byte fbytes 101 16))
+         (fbadcnt-lt (patch-byte fbytes 259 8))
+         (fbadpath (patch-byte fbytes 97 120))
+         (fbadtype (patch-byte fbytes 87 2))
+         (fenc8 (insert-bytes fbytes 176 (c/raw "580165")))
+         (fenc9 (insert-bytes fbytes 176 (c/raw "6c00")))
+         (fbadend (patch-byte (patch-byte fbytes 363 136) 393 136))
+         (fext (c/raw (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c193c181065787465726e616c2e7061727175657416081c150e192504061918036465631502160a"
+         "1654163c262026081c18074f4c445f4d415818074f4c445f4d494e1604160a18074e45575f4d4158"
+         "18074e45575f4d494e00193c150415001502001500150415060015061510150400000026601c1504"
+         "1925000a19180274731504160a1664165026603c18074c45475f4d415818074c45475f4d494e1600"
+         "00191c15001500150200000026b4011c150c19250006192803677270056974656d7315001612169a"
+         "01162826b401491c15041500150200000016d202160a00193c26d8011c150e192504061918036465"
+         "631502160e1670161826e00126d801292c1500150415020015001500150200000026f0011c150419"
+         "150019180274731500160e1670161426f00100002686021c150c191500192803677270056974656d"
+         "731500161616b00116022686020000169003160e00192c1806777269746572180570797265660018"
+         "05656d707479001822706172717565742d6d722076657273696f6e20312e322e3820286275696c64"
+         "20782900")))
+         (fenc (c/raw (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c193c26081c150e192504061918036465631502160a1654163c262026081c18074f4c445f4d4158"
+         "18074f4c445f4d494e1604160a18074e45575f4d415818074e45575f4d494e00193c150415001502"
+         "001500150415060015061510150400000026601c15041925000a19180274731504160a1664165026"
+         "603c18074c45475f4d415818074c45475f4d494e160000191c15001500150200000026b4011c150c"
+         "19250006192803677270056974656d7315001612169a01162826b401491c15041500150200000016"
+         "d202160a00193c26d8011c150e192504061918036465631502160e1670161826e00126d801292c15"
+         "00150415020015001500150200000026f0011c150419150019180274731500160e1670161426f001"
+         "00002686021c150c191500192803677270056974656d731500161616b00116022686020000169003"
+         "160e00192c180677726974657218057079726566001805656d707479001822706172717565742d6d"
+         "722076657273696f6e20312e322e3820286275696c64207829280b63727970746f2d616c676f00")))
+         (fmiss (c/raw (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c192c26081c150e192504061918036465631502160a1654163c262026081c18074f4c445f4d4158"
+         "18074f4c445f4d494e1604160a18074e45575f4d415818074e45575f4d494e00193c150415001502"
+         "001500150415060015061510150400000026601c15041925000a19180274731504160a1664165026"
+         "603c18074c45475f4d415818074c45475f4d494e160000191c15001500150200000016d202160a00"
+         "193c26d8011c150e192504061918036465631502160e1670161826e00126d801292c150015041502"
+         "0015001500150200000026f0011c150419150019180274731500160e1670161426f0010000268602"
+         "1c150c191500192803677270056974656d731500161616b00116022686020000169003160e00192c"
+         "180677726974657218057079726566001805656d707479001822706172717565742d6d7220766572"
+         "73696f6e20312e322e3820286275696c6420782900")))
+         (fextra (c/raw (cat "1504195c4804726f6f74150600150e150e1500180364656355161c5c1506151c0000001504250218"
+         "027473251435180035021803677270150200150c250418056974656d73551a1c1c00000016ce0f19"
+         "2c194c26081c150e192504061918036465631502160a1654163c262026081c18074f4c445f4d4158"
+         "18074f4c445f4d494e1604160a18074e45575f4d415818074e45575f4d494e00193c150415001502"
+         "001500150415060015061510150400000026601c15041925000a19180274731504160a1664165026"
+         "603c18074c45475f4d415818074c45475f4d494e160000191c15001500150200000026b4011c150c"
+         "19250006192803677270056974656d7315001612169a01162826b401491c15041500150200000026"
+         "dc011c150c19150019180565787472611500160a1614161426dc01000016d202160a00193c26d801"
+         "1c150e192504061918036465631502160e1670161826e00126d801292c1500150415020015001500"
+         "150200000026f0011c150419150019180274731500160e1670161426f00100002686021c150c1915"
+         "00192803677270056974656d731500161616b00116022686020000169003160e00192c1806777269"
+         "74657218057079726566001805656d707479001822706172717565742d6d722076657273696f6e20"
+         "312e322e3820286275696c6420782900"))))
+    (cat
+      (c/refused "too-short-11" (pm/open "PAR1abcPAR1") "parquet: file too short")
+      (c/refused "pare-footer" (pm/open (wrap-par1 "PAR1" "PARE" fbytes)) "parquet: encrypted footers are not supported")
+      (c/refused "bad-head-magic" (pm/open (wrap-par1 "PAR0" "PAR1" fbytes)) "parquet: missing PAR1 magic")
+      (c/refused "bad-tail-magic" (pm/open (wrap-par1 "PAR1" "PAR0" fbytes)) "parquet: missing PAR1 magic")
+      (c/refused "footer-gt-file"
+        (pm/open (cat "PAR1" (c/zeros-bytes 10) fbytes (bytes-u32 (fx+ 11 (len fbytes))) "PAR1"))
+        "parquet: invalid footer extent")
+      (c/refused "lim-n-plus-1" (pm/open-limited par1 (fx- (len fbytes) 1) 4000) "parquet: footer exceeds size limit")
+      (c/refused "bad-ext-zero" (pm/open (cat "PAR1" (c/zeros-bytes 128) fbytes (bytes-u32 0) "PAR1")) "parquet: invalid footer extent")
+      (c/refused "dup-sibling" (pm/open (wrap-par1 "PAR1" "PAR1" fdup)) "parquet: malformed schema")
+      (c/refused "ext-path" (pm/open (wrap-par1 "PAR1" "PAR1" fext)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "enc-chunk-f8" (pm/open (wrap-par1 "PAR1" "PAR1" fenc8)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "enc-chunk-f9" (pm/open (wrap-par1 "PAR1" "PAR1" fenc9)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "enc-meta" (pm/open (wrap-par1 "PAR1" "PAR1" fenc)) "parquet: encrypted files are not supported")
+      (c/refused "miss-col" (pm/open (wrap-par1 "PAR1" "PAR1" fmiss)) "parquet: missing column chunk")
+      (c/refused "extra-col" (pm/open (wrap-par1 "PAR1" "PAR1" fextra)) "parquet: extra column chunk")
+      (c/refused "bad-col-path" (pm/open (wrap-par1 "PAR1" "PAR1" fbadpath)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "bad-col-type" (pm/open (wrap-par1 "PAR1" "PAR1" fbadtype)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "bad-chunk-end-133" (pm/open (wrap-par1 "PAR1" "PAR1" fbadend)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "bad-col-count-ne" (pm/open (wrap-par1 "PAR1" "PAR1" fbadcnt-ne)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "bad-col-count-lt" (pm/open (wrap-par1 "PAR1" "PAR1" fbadcnt-lt)) "parquet: malformed, external, or encrypted column chunk")
+      (c/refused "oob-bad-off" (pm/open-footer-bytes fbytes 3 4000) "parquet: invalid footer slice")
+      (c/refused "oob-trailing" (pm/open-footer-bytes (cat fbytes "X") 132 4000) "parquet: trailing footer bytes"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (c/finish (cat (check-rich) (check-helpers) (check-refusals))))
