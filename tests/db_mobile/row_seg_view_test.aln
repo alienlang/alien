@@ -19,177 +19,118 @@
 (defmacro expect (pattern value body)
   `(match ,value (,pattern ,body) (_ nil)))
 
-;; Check that fixture rows end in nil before splicing their bindings into let or let*.
-(def- check-step-list-p (xs)
-  (cond
-    ((null xs) t)
-    ((pairp xs) (check-step-list-p (cdr xs)))
-    (t nil)))
+;; Reject a :let row that swallowed the rows after it: a binder is never a keyword.
+(def- check-binders-p (rows)
+  (or (null rows)
+      (and (pairp rows) (pairp (car rows)) (not (equal (sub (str (car (car rows))) 0 1) ":"))
+           (check-binders-p (cdr rows)))))
 
-;; Check each fixture binding row before handing it to let or let*.
-(def- check-step-bindings-p (rows)
-  (cond
-    ((null rows) t)
-    ((not (pairp rows)) nil)
-    (t
-     (let ((row (car rows)))
-       (and (pairp row) (pairp (cdr row)) (null (cddr row))
-            (let ((binder (car row)))
-              (not (and (symbolp binder) (equal (sub (str binder) 0 1) ":"))))
-            (check-step-bindings-p (cdr rows)))))))
-
-;; Sequence :let, :let*, :check and result pattern rows, rejecting malformed rows during expansion.
+;; Chain (:let bindings), (:check predicate) and (pattern result) rows before body, rejecting any other row.
 (defmacro check-steps (steps body)
-  (cond
-    ((null steps) (error "check-steps: expected a step, got ()"))
-    ((not (pairp steps)) (error "check-steps: improper steps list"))
-    (t
-     (let ((step (car steps)))
-       (if (not (pairp step))
-         (error "check-steps: expected a step list")
-         (let ((head (car step))
-               (args (cdr step))
-               (tail (if (null (cdr steps)) body `(check-steps ,(cdr steps) ,body))))
-           (cond
-             ((or (equal head ':let) (equal head ':let*))
-              (if (not (and (pairp args) (check-step-bindings-p args)))
-                (error (cat "check-steps: invalid fixture bindings for " (str head)))
-                (if (equal head ':let) `(let ,args ,tail) `(let* ,args ,tail))))
-             ((equal head ':check)
-              (if (and (pairp args) (null (cddr step)))
-                `(and ,(car args) ,tail)
-                (error "check-steps: expected (:check predicate)")))
-             ((and (symbolp head) (equal (sub (str head) 0 1) ":"))
-              (error (cat "check-steps: unknown tag " (str head))))
-             ((not (and (pairp head) (check-step-list-p head)))
-              (error "check-steps: expected a result pattern list"))
-             ((and (pairp args) (null (cddr step))) `(expect ,head ,(car args) ,tail))
-             (t (error "check-steps: expected (pattern value)")))))))))
+  (if (not (and (pairp steps) (pairp (car steps)) (pairp (cdr (car steps))) (null (cddr (car steps)))))
+    (error "check-steps: expected a nonempty list of two-item steps")
+    (let* ((head (car (car steps))) (arg (nth 1 (car steps)))
+           (tail (if (null (cdr steps)) body `(check-steps ,(cdr steps) ,body))))
+      (cond ((and (equal head ':let) (pairp arg) (check-binders-p arg)) `(let* ,arg ,tail))
+            ((equal head ':check) `(and ,arg ,tail))
+            ((pairp head) `(expect ,head ,arg ,tail))
+            (t (error (cat "check-steps: invalid step " (str head))))))))
 
-;; Read-write recovery handle for the files of eng, whose log scan ended at LSN end.
-(def- open-rw ((gen str) (eng en/Engine) (end i64)) -> (res/Result en/Engine en/EngErr)
-  (let* ((s (en/engine-pub-snap eng)) (logs (en/engine-listed-logs eng))
-         (m (sg/make-manifest 1 (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
-                              (en/dbsnap-schema-version s) 0 0 (en/engine-active-log-seq eng) nil (en/engine-listed-segs eng) logs)))
-    (en/eng-open-for-recovery m (rc/make-replayresult nil end (list (rc/make-closedlog (car logs) end)) nil) gen 0
-                              (en/engine-log-sizes eng) 0 0 (en/engine-active-log-seq eng) nil)))
+;; Number the first failing group from n, or return 0 when all pass.
+(defmacro first-failure (n group &rest groups)
+  (if (not (and (numberp n) (> n 0)))
+    (error "first-failure: expected a positive starting group")
+    `(if ,group ,(if (null groups) 0 `(first-failure ,(+ n 1) ,@groups)) ,n)))
 
-;; Open the listed files for recovery and load the supplied row segment.
-(def- load-segment ((gen str) (eng en/Engine) (end i64) (segment str)) -> (res/Result en/Engine en/EngErr)
-  (match (open-rw gen eng end)
-    ((res/Ok ro) (en/eng-load-row-segment ro segment))
-    ((res/Err e) (res/Err e))))
+;; True iff check passes for every row of a nonempty table.
+(def- (all-of a) ((rows (list a)) (check (fn (a) bool))) -> bool
+  (cond ((null rows) nil) ((not (check (car rows))) nil) ((null (cdr rows)) t) (t (all-of (cdr rows) check))))
 
-;; Extract ok bytes or empty string.
-(def- ok-str ((r (res/Result str cd/CodecErr))) -> str (match r ((res/Ok s) s) (_ "")))
+;; True iff a result succeeded with exactly the expected value.
+(def- (ok= a e) ((r (res/Result a e)) (want a)) -> bool (expect (res/Ok x) r (equal x want)))
 
-;; Extract CodecErr integer code, or 0 on Ok.
-(def- (cd-err-code a) ((r (res/Result a cd/CodecErr))) -> i64 (match r ((res/Err e) (cd/codec-err-code e)) (_ 0)))
+;; True iff the codec rejected its input as an invalid record (code 3).
+(def- (bad-record-p a) ((r (res/Result a cd/CodecErr))) -> bool
+  (expect (res/Err e) r (fx= (cd/codec-err-code e) 3)))
 
-;; Replace 4 little-endian bytes at off in s with u32 value v.
-(def- patch-u32 ((s str) (off i64) (v i64)) -> str
-  (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new 4) v))
-         (b4 (strbuf-to-str sb)))
-    (cat (sub s 0 off) (cat b4 (sub s (fx+ off 4) (len s))))))
+;; True iff a query stopped at its budget.
+(def- (over-p a) ((r (res/Result a qr/QryErr))) -> bool (expect (res/Err (qr/QryWorkLimit)) r t))
 
-;; Replace 8 little-endian bytes at off in s with canonical i61 value v.
-(def- patch-i61 ((s str) (off i64) (v i64)) -> str
-  (let* (((sb !strbuf) (cd/push-i61! (strbuf-new 8) v))
-         (b8 (strbuf-to-str sb)))
-    (cat (sub s 0 off) (cat b8 (sub s (fx+ off 8) (len s))))))
+;; Encoded bytes, or "" when the encoder refused.
+(def- (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok s) s) (_ "")))
 
-;; Build test MobileTable 1 (id:i64, score:f64, flag:bool, name:str nullable, blob:bytes nullable).
+;; Prepend f(lo)..f(hi) to acc.
+(def- (gen a) ((lo i64) (hi i64) (f (fn (i64) a)) (acc (list a))) -> (list a)
+  (if (fx> lo hi) acc (gen lo (fx- hi 1) f (cons (f hi) acc))))
+
+;; Repeat s exactly n times via O(log n) doubling.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat acc s) acc))))
+
+;; Little-endian u32 words. A small nonnegative i61 is its value followed by a zero word.
+(def- u32s ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-u32 (car ns)) (u32s (cdr ns)))))
+
+;; Overwrite the bytes of s at off with b.
+(def- patch ((s str) (off i64) (b str)) -> str (cat (sub s 0 off) b (sub s (fx+ off (len b)) (len s))))
+
+;; A column without a CHECK clause.
+(def- col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef (dbt/make-coldef name ty nullable ""))
+
+;; A local table keyed by its first column.
+(def- table ((id i64) (name str) (cols (list dbt/ColDef)) (ids (vec i64)) (lims (vec val/ColLimit))) -> val/MobileTable
+  (val/make-mobiletable (dbt/make-tableschema id name 1 "id" (cons (col "id" 'i64 nil) cols) nil 'local)
+                        ids lims (val/SyncLocal) nil 0))
+
+;; Table 1 (id:i64, score:f64, flag:bool, name:str nullable, blob:bytes nullable).
 (def- mk-tbl1 () -> val/MobileTable
-  (let ((ts (dbt/make-tableschema 1 "items" 1 "id"
-              (list (dbt/make-coldef "id" 'i64 nil "")
-                    (dbt/make-coldef "score" 'f64 nil "")
-                    (dbt/make-coldef "flag" 'bool nil "")
-                    (dbt/make-coldef "name" 'str t "")
-                    (dbt/make-coldef "blob" 'bytes t ""))
-              nil 'local)))
-    (val/make-mobiletable ts (vec 1 2 3 4 5)
-      (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)
-           (val/col-limit-bytes 256) (val/col-limit-bytes 256))
-      (val/SyncLocal) nil 0)))
+  (let ((u (val/col-limit-none)) (b (val/col-limit-bytes 256)))
+    (table 1 "items" (list (col "score" 'f64 nil) (col "flag" 'bool nil) (col "name" 'str t) (col "blob" 'bytes t))
+           (vec 1 2 3 4 5) (vec u u u b b))))
 
-;; Build test MobileTable 2 (id:i64, tag:str).
+;; Table 2 (id:i64, tag:str of at most width bytes).
 (def- mk-tbl2 ((width i64)) -> val/MobileTable
-  (let ((ts (dbt/make-tableschema 2 "tags" 1 "id"
-              (list (dbt/make-coldef "id" 'i64 nil "")
-                    (dbt/make-coldef "tag" 'str nil ""))
-              nil 'local)))
-    (val/make-mobiletable ts (vec 1 2)
-      (vec (val/col-limit-none) (val/col-limit-bytes width))
-      (val/SyncLocal) nil 0)))
+  (table 2 "tags" (list (col "tag" 'str nil)) (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes width))))
 
-;; Build a sample row for table 1.
+;; A sample row for table 1.
 (def- mk-row1 ((pk i64) (sc f64) (fl bool) (nm (? str)) (bl (? str))) -> dbt/DbRow
   (dbt/make-dbrow pk
     (vec (dbt/DbInt pk) (dbt/DbReal sc) (dbt/DbBool fl)
-         (if (null nm) (dbt/DbNull) (dbt/DbText nm))
-         (if (null bl) (dbt/DbNull) (dbt/DbBytes bl)))))
+         (if (null nm) (dbt/DbNull) (dbt/DbText nm)) (if (null bl) (dbt/DbNull) (dbt/DbBytes bl)))))
 
-;; Build a sample row for table 2.
-(def- mk-row2 ((pk i64) (tag str)) -> dbt/DbRow
-  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText tag))))
+;; A sample row for table 2.
+(def- mk-row2 ((pk i64) (tag str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText tag))))
 
-;; Extract PKs from a list of DbRows (100% tail-recursive).
-(def- rows-pks ((rs (list dbt/DbRow)) (acc (list i64))) -> (list i64)
-  (if (null rs) (reverse acc) (rows-pks (cdr rs) (cons (dbt/dbrow-pk (car rs)) acc))))
+;; True iff the rows hold exactly the wanted keys in order.
+(def- pks-p ((rs (list dbt/DbRow)) (want (list i64))) -> bool
+  (cond ((null rs) (null want)) ((null want) nil)
+        (t (and (fx= (dbt/dbrow-pk (car rs)) (car want)) (pks-p (cdr rs) (cdr want))))))
 
-;; True iff two i64 lists are element-for-element equal (100% tail-recursive).
-(def- i64-list-eq ((a (list i64)) (b (list i64))) -> bool
-  (cond
-    ((and (null a) (null b)) t)
-    ((or (null a) (null b)) nil)
-    ((fx= (car a) (car b)) (i64-list-eq (cdr a) (cdr b)))
-    (t nil)))
+;; ADSC schema bytes of one table.
+(def- adsc-of ((mt val/MobileTable)) -> str (ok-str (cd/adsc-encode 1 (list mt))))
 
-;; Verify a segment range's key sequence, failing on any codec error.
-(def- range-p ((vw rsv/RowSegView) (tid i64) (lo i64) (hi i64) (cap i64) (expected (list i64))) -> bool
-  (expect (res/Ok rs) (rsv/row-seg-range vw tid lo hi cap) (i64-list-eq (rows-pks rs nil) expected)))
+;; ADRS v2 payload of one table's rows, or "" when the encoder refused.
+(def- v2-of ((adsc str) (tid i64) (rows (list dbt/DbRow))) -> str
+  (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows tid rows)))))
 
-;; Verify that a read succeeds, a row exists and the selected column has the expected text.
-(def- (row-text-p e) ((r (res/Result (? dbt/DbRow) e)) (col i64) (want str)) -> bool
-  (expect (res/Ok row) r
-    (and (not (null row))
-         (expect (dbt/DbText text) (vec-ref (dbt/dbrow-vals row) col) (equal text want)))))
+;; Row segment header of an n-byte payload cut at LSN cut.
+(def- rows-hdr ((fp str) (cut i64) (n i64)) -> sg/SegHeader (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 cut n 1))
 
-;; Group 1: ADRS v2 multi-table round-trip, O(log N) lookup, range scan, and materialize.
-(def- g-v2-roundtrip-lookup () -> bool
-  (check-steps
-    ((:let* (t1 (mk-tbl1))
-           (t2 (mk-tbl2 64))
-           (adsc (ok-str (cd/adsc-encode 1 (list t1 t2))))
-           (r-neg (mk-row1 -500 -3.5 nil nil nil))
-           (r1 (mk-row1 10 1.25 t "alpha" "raw1"))
-           (r2 (mk-row1 20 0.0 nil "beta" nil))
-           (r3 (mk-row1 30 9.75 t nil "raw3"))
-           (t2r1 (mk-row2 100 "t100"))
-           (trs (list (cd/make-adrstablerows 1 (list r-neg r1 r2 r3))
-                      (cd/make-adrstablerows 2 (list t2r1))))
-           (v2 (ok-str (rsv/row-seg-encode-v2 adsc trs))))
-     (:check (rsv/adrs-v2-payload-p v2))
-     (:check (not (rsv/adrs-v2-payload-p (ok-str (cd/adrs-encode adsc trs)))))
-     ((res/Ok vw) (rsv/row-seg-open-view v2))
-     (:check (equal (rsv/rowsegview-schema-bytes vw) adsc))
-     (:check (match (rsv/row-seg-has vw 1 20) ((res/Ok b) b) (_ nil)))
-     (:check (match (rsv/row-seg-has vw 1 25) ((res/Ok b) (not b)) (_ nil)))
-     (:check (match (rsv/row-seg-has vw 99 1) ((res/Ok b) (not b)) (_ nil)))
-     (:check (expect (res/Ok r) (rsv/row-seg-get vw 1 -500) (and (not (null r)) (fx= (dbt/dbrow-pk r) -500))))
-     (:check (row-text-p (rsv/row-seg-get vw 1 20) 3 "beta"))
-     (:check (row-text-p (rsv/row-seg-get vw 2 100) 1 "t100"))
-     (:check (match (rsv/row-seg-get vw 1 999) ((res/Ok r) (null r)) (_ nil)))
-     (:check (range-p vw 1 5 30 2 (list 10 20)))
-     (:check (range-p vw 1 -1000 1000 10 (list -500 10 20 30)))
-     (:check (expect (res/Ok m) (rsv/row-seg-materialize-table vw 1)
-               (and (fx= (len (map-keys m)) 4) (has m -500) (has m 30))))
-     ;; ADMS envelope round-trip via row-seg-open-adms:
-     (:let* (sc (rsv/rowsegview-schema vw))
-           (sh (sg/make-segheader (sg/SEG-KIND-ROWS) (cd/adscpayload-schema-fp sc) 1 0 0 7 (len v2) 1)))
-     ((res/Ok adms) (sg/adms-encode sh v2))
-     ((res/Ok pr) (rsv/row-seg-open-adms adms)))
-    (fx= (sg/segheader-cut-lsn (car pr)) 7)))
+;; Seal a payload in an ADMS v1 row segment cut at LSN 1.
+(def- rows-adms ((fp str) (pay str)) -> str (ok-str (sg/adms-encode (rows-hdr fp 1 (len pay)) pay)))
+
+;; Create an engine with a heap budget.
+(def- create ((mt val/MobileTable) (heap i64)) -> (res/Result en/CreateResult en/EngErr)
+  (en/eng-create (list mt) 1 2 2 heap 524288 1 "SALT0001"))
+
+;; Open the files of eng for recovery, its log scan ending at LSN end, and load the supplied row segment.
+(def- load-segment ((gen-bytes str) (eng en/Engine) (end i64) (segment str)) -> (res/Result en/Engine en/EngErr)
+  (let* ((s (en/engine-pub-snap eng)) (logs (en/engine-listed-logs eng)) (seq (en/engine-active-log-seq eng))
+         (m (sg/make-manifest 1 (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
+                              (en/dbsnap-schema-version s) 0 0 seq nil (en/engine-listed-segs eng) logs)))
+    (match (en/eng-open-for-recovery m (rc/make-replayresult nil end (list (rc/make-closedlog (car logs) end)) nil)
+                                     gen-bytes 0 (en/engine-log-sizes eng) 0 0 seq nil)
+      ((res/Ok ro) (en/eng-load-row-segment ro segment))
+      ((res/Err e) (res/Err e)))))
 
 ;; Commit one write batch in full durability mode on eng.
 (def- commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
@@ -201,193 +142,120 @@
          ((res/Err e) (res/Err e))
          ((res/Ok e1) (en/eng-on-flush-ok e1 lsn)))))))
 
+;; Group 1: ADRS v2 multi-table round-trip, O(log N) lookup, range scan, and materialize.
+(def- g-v2-roundtrip-lookup () -> bool
+  (check-steps
+    ((:let ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl1) (mk-tbl2 64)))))
+            (r-neg (mk-row1 -500 -3.5 nil nil nil)) (r1 (mk-row1 10 1.25 t "alpha" "raw1"))
+            (r2 (mk-row1 20 0.0 nil "beta" nil)) (r3 (mk-row1 30 9.75 t nil "raw3")) (t2r1 (mk-row2 100 "t100"))
+            (trs (list (cd/make-adrstablerows 1 (list r-neg r1 r2 r3)) (cd/make-adrstablerows 2 (list t2r1))))
+            (v2 (ok-str (rsv/row-seg-encode-v2 adsc trs)))))
+     (:check (rsv/adrs-v2-payload-p v2))
+     (:check (not (rsv/adrs-v2-payload-p (ok-str (cd/adrs-encode adsc trs)))))
+     ((res/Ok vw) (rsv/row-seg-open-view v2))
+     (:check (equal (rsv/rowsegview-schema-bytes vw) adsc))
+     (:check (ok= (rsv/row-seg-has vw 1 20) t))
+     (:check (ok= (rsv/row-seg-has vw 1 25) nil))
+     (:check (ok= (rsv/row-seg-has vw 99 1) nil))
+     (:check (ok= (rsv/row-seg-get vw 1 -500) r-neg))
+     (:check (ok= (rsv/row-seg-get vw 1 20) r2))
+     (:check (ok= (rsv/row-seg-get vw 2 100) t2r1))
+     (:check (ok= (rsv/row-seg-get vw 1 999) nil))
+     (:check (ok= (rsv/row-seg-range vw 1 5 30 2) (list r1 r2)))
+     (:check (ok= (rsv/row-seg-range vw 1 -1000 1000 10) (list r-neg r1 r2 r3)))
+     ((res/Ok m) (rsv/row-seg-materialize-table vw 1))
+     (:check (and (fx= (map-len m) 4) (equal (get m -500) r-neg) (equal (get m 30) r3)))
+     ;; ADMS envelope round-trip via row-seg-open-adms:
+     ((res/Ok adms) (sg/adms-encode (rows-hdr (cd/adscpayload-schema-fp (rsv/rowsegview-schema vw)) 7 (len v2)) v2))
+     ((res/Ok pr) (rsv/row-seg-open-adms adms)))
+    (fx= (sg/segheader-cut-lsn (car pr)) 7)))
+
 ;; Group 2: ADRS v1 backward compatibility + ADRS v2 lazy engine load + overlay mutations + query + re-checkpoint.
 (def- g-v1-compat-and-engine () -> bool
   (check-steps
-    ((:let* (t1 (mk-tbl1))
-           (t2 (mk-tbl2 64))
-           (r1 (mk-row1 10 1.0 t "ten" nil))
-           (r2 (mk-row1 20 2.0 nil "twenty" nil))
-           (r3 (mk-row1 30 3.0 t "thirty" nil))
-           (r2-upd (mk-row1 20 2.5 t "twenty-v2" nil))
-           (r4 (mk-row1 25 4.0 t "twentyfive" nil)))
-     ((res/Ok cr) (en/eng-create (list t1 t2) 1 2 2 1000000 0 7 "SALT0001"))
-     (:let (gen-b (en/createresult-genesis-bytes cr)))
+    ((:let ((r1 (mk-row1 10 1.0 t "ten" nil)) (r2 (mk-row1 20 2.0 nil "twenty" nil))
+            (r3 (mk-row1 30 3.0 t "thirty" nil)) (r2-upd (mk-row1 20 2.5 t "twenty-v2" nil))
+            (r4 (mk-row1 25 4.0 t "twentyfive" nil))))
+     ((res/Ok cr) (en/eng-create (list (mk-tbl1) (mk-tbl2 64)) 1 2 2 1000000 0 7 "SALT0001"))
+     (:let ((gen-b (en/createresult-genesis-bytes cr))))
      ((res/Ok e1) (commit-ops (en/createresult-engine cr) (list (cd/OpPut 1 r1) (cd/OpPut 1 r2) (cd/OpPut 1 r3))))
      ;; 1. Verify ADRS v1 backward compatibility via eng-load-row-segment:
-     (:let* (snap (en/engine-pub-snap e1))
-           (v1-pay (ok-str (cd/adrs-encode (en/dbsnap-schema-bytes snap)
-                                           (list (cd/make-adrstablerows 1 (list r1 r2 r3))))))
-           (sh1 (sg/make-segheader (sg/SEG-KIND-ROWS) (en/dbsnap-schema-fp snap) 1 0 0 1 (len v1-pay) 1))
-           (v1-ok
-             (check-steps
-               (((res/Ok seg-v1) (sg/adms-encode sh1 v1-pay))
-                ((res/Ok rv1) (load-segment gen-b e1 1 seg-v1))
-                (:check (match (en/eng-table-row-count rv1 1) ((res/Ok c) (fx= c 3)) (_ nil)))
-                ((res/Ok r) (en/eng-get-row rv1 1 20)))
-               (and (not (null r)) (fx= (dbt/dbrow-pk r) 20)))))
+     (:let ((snap (en/engine-pub-snap e1))
+            (v1 (ok-str (cd/adrs-encode (en/dbsnap-schema-bytes snap)
+                                        (list (cd/make-adrstablerows 1 (list r1 r2 r3))))))))
+     ((res/Ok rv1) (load-segment gen-b e1 1 (rows-adms (en/dbsnap-schema-fp snap) v1)))
+     (:check (ok= (en/eng-table-row-count rv1 1) 3))
+     (:check (ok= (en/eng-get-row rv1 1 20) r2))
      ;; 2. Verify ADRS v2 checkpoint -> lazy open -> overlay update/insert/delete -> query -> re-ckpt!
-     (:check v1-ok)
      ((res/Ok ck1) (en/eng-ckpt-start e1 1 4000000))
-     (:let (seg-v2 (en/ckptstartresult-seg-bytes ck1)))
-     ((res/Ok rv2) (load-segment gen-b e1 1 seg-v2))
+     ((res/Ok rv2) (load-segment gen-b e1 1 (en/ckptstartresult-seg-bytes ck1)))
      ((res/Ok live0) (en/eng-finish-open-phase rv2))
      ;; Confirm TableSnap is lazily backed by RowSegView with empty delta-rows!
-     (:let* (ts0 (get (en/dbsnap-tables (en/engine-pub-snap live0)) 1))
-           (lazy-ok (and (not (null (en/tablesnap-seg-view ts0)))
-                         (fx= (len (map-keys (en/tablesnap-delta-rows ts0))) 0)
-                         (fx= (en/tablesnap-row-count ts0) 3))))
+     (:let ((ts0 (get (en/dbsnap-tables (en/engine-pub-snap live0)) 1))))
+     (:check (not (null (en/tablesnap-seg-view ts0))))
+     (:check (and (fx= (map-len (en/tablesnap-delta-rows ts0)) 0) (fx= (en/tablesnap-row-count ts0) 3)))
      ;; Apply delta update (pk=20), insert (pk=25), delete/tombstone (pk=10):
      ((res/Ok live1) (commit-ops live0 (list (cd/OpPut 1 r2-upd) (cd/OpPut 1 r4) (cd/OpDel 1 10))))
-     (:let* (snap1 (en/engine-pub-snap live1))
-           (sid (qr/make-snapid 1 (en/engine-published-lsn live1)))
-           (bud (qr/qry-default-budget)))
-     (:check lazy-ok)
-     (:check (match (en/eng-table-row-count live1 1) ((res/Ok c) (fx= c 3)) (_ nil)))
-     (:check (match (en/eng-get-row live1 1 10) ((res/Ok r) (null r)) (_ nil)))
-     (:check (row-text-p (en/eng-get-row live1 1 20) 3 "twenty-v2"))
-     (:check (expect (res/Ok r) (en/eng-get-row live1 1 30) (and (not (null r)) (fx= (dbt/dbrow-pk r) 30))))
+     (:check (ok= (en/eng-table-row-count live1 1) 3))
+     (:check (ok= (en/eng-get-row live1 1 10) nil))
+     (:check (ok= (en/eng-get-row live1 1 20) r2-upd))
+     (:check (ok= (en/eng-get-row live1 1 30) r3))
      ;; AccPkRange merges RowSegView + delta + tombstones in ascending PK order!
-     (:check (expect (res/Ok qres) (qr/qry-exec snap1 sid 1 (qr/AccPkRange 5 35) (qr/QPredTrue)
-                                               nil nil (qr/PageAll 10) bud)
-               (i64-list-eq (rows-pks (qr/qryresult-rows qres) nil) (list 20 25 30))))
+     ((res/Ok q) (qr/qry-exec (en/engine-pub-snap live1) (qr/make-snapid 1 (en/engine-published-lsn live1)) 1
+                              (qr/AccPkRange 5 35) (qr/QPredTrue) nil nil (qr/PageAll 10) (qr/qry-default-budget)))
+     (:check (equal (qr/qryresult-rows q) (list r2-upd r4 r3)))
      ;; Re-checkpoint merges RowSegView + delta + tombstones into fresh ADRS v2!
      ((res/Ok ck2) (en/eng-ckpt-start live1 2 4000000))
      ((res/Ok pr2) (rsv/row-seg-open-adms (en/ckptstartresult-seg-bytes ck2))))
-    (range-p (cdr pr2) 1 0 100 10 (list 20 25 30))))
+    (ok= (rsv/row-seg-range (cdr pr2) 1 0 100 10) (list r2-upd r4 r3))))
 
 ;; Group 3: Direct `row-seg-range-overlay` with limit early-stop, tombstones, inserts, updates, and merged encode.
 (def- g-overlay-range-merge () -> bool
   (check-steps
-    ((:let* (t1 (mk-tbl1))
-           (adsc (ok-str (cd/adsc-encode 1 (list t1))))
-           (base-rs (list (mk-row1 10 1.0 t "a" nil) (mk-row1 20 2.0 t "b" nil)
-                          (mk-row1 30 3.0 t "c" nil) (mk-row1 40 4.0 t "d" nil)))
-           (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 base-rs))))))
-     ((res/Ok vw) (rsv/row-seg-open-view v2))
-     (:let* (delta (put (put (put (map) 5 (mk-row1 5 0.5 t "d5" nil))
-                            20 (mk-row1 20 2.5 t "b2" nil))
-                       35 (mk-row1 35 3.5 t "d35" nil)))
-           (tombs (put (map) 30 t)))
-     ;; Full range [0..50] with limit 10 -> [5, 10, 20(updated), 35, 40] (30 tombstoned!)
-     (:check (check-steps
-              (((res/Ok rs) (rsv/row-seg-range-overlay vw 1 delta tombs 0 50 10))
-               (:check (i64-list-eq (rows-pks rs nil) (list 5 10 20 35 40)))
-               ((dbt/DbText s) (vec-ref (dbt/dbrow-vals (nth 2 rs)) 3)))
-              (equal s "b2")))
-     ;; Limit early-stop = 3 -> [5, 10, 20]
-     (:check (expect (res/Ok rs) (rsv/row-seg-range-overlay vw 1 delta tombs 0 50 3)
-               (i64-list-eq (rows-pks rs nil) (list 5 10 20))))
+    ((:let ((adsc (adsc-of (mk-tbl1))) (r10 (mk-row1 10 1.0 t "a" nil)) (r40 (mk-row1 40 4.0 t "d" nil))
+            (d5 (mk-row1 5 0.5 t "d5" nil)) (d20 (mk-row1 20 2.5 t "b2" nil)) (d35 (mk-row1 35 3.5 t "d35" nil))
+            (delta (put (put (put (map) 5 d5) 20 d20) 35 d35)) (tombs (put (map) 30 t))
+            (all (list d5 r10 d20 d35 r40))))
+     ((res/Ok vw) (rsv/row-seg-open-view
+                    (v2-of adsc 1 (list r10 (mk-row1 20 2.0 t "b" nil) (mk-row1 30 3.0 t "c" nil) r40))))
+     ;; Row 20 is updated and row 30 is tombstoned. A limit of 3 stops early.
+     (:check (ok= (rsv/row-seg-range-overlay vw 1 delta tombs 0 50 10) all))
+     (:check (ok= (rsv/row-seg-range-overlay vw 1 delta tombs 0 50 3) (list d5 r10 d20)))
      ;; Streaming merged encode round-trip:
      ((res/Ok v2m) (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 1 vw delta tombs))))
      ((res/Ok vwm) (rsv/row-seg-open-view v2m)))
-    (range-p vwm 1 0 50 10 (list 5 10 20 35 40))))
-
-;; Every forged payload must fail with the exact invalid-record code.
-(def- reject-views-p ((payloads (list str))) -> bool
-  (or (null payloads)
-      (and (fx= (cd-err-code (rsv/row-seg-open-view (car payloads))) 3)
-           (reject-views-p (cdr payloads)))))
+    (ok= (rsv/row-seg-range vwm 1 0 50 10) all)))
 
 ;; Group 4: Hostile CRC-valid forged ADRS v2 buffers -> fail closed with 0 traps.
 (def- g-hostile-forged () -> bool
-  (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl1)))))
-         (rs (list (mk-row1 10 1.0 t "a" nil) (mk-row1 20 2.0 t "b" nil) (mk-row1 30 3.0 t "c" nil)))
-         (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rs)))))
-         (n (len v2)))
-    (match (rsv/row-seg-open-view v2)
-      ((res/Err _) nil)
-      ((res/Ok vw)
-       (let* ((td (rsv/row-seg-find-table vw 1))
-              (pk-off (if (null td) 0 (rsv/rowsegtabledir-pk-off td)))
-              (offs-off (if (null td) 0 (rsv/rowsegtabledir-row-offs-off td)))
-              (dstart (if (null td) 0 (rsv/rowsegtabledir-data-start td)))
-              (dend (if (null td) 0 (rsv/rowsegtabledir-data-end td)))
-              (dir-off (fx+ (rsv/ADRS-V2-HEADER-BYTES) (len adsc))))
-         (reject-views-p
-           (list
-             ;; Truncation in the header, schema/directory, or row body.
-             "" (sub v2 0 20) (sub v2 0 dir-off) (sub v2 0 (fx- n 1))
-             ;; Wrong directory offset, out-of-bounds data end, and wrong PK offset.
-             (patch-u32 v2 12 (fx+ dir-off 4))
-             (patch-u32 v2 (fx+ dir-off 20) (fx+ n 100))
-             (patch-u32 v2 (fx+ dir-off 12) 0)
-             ;; A non-monotonic interior offset and one before the data start.
-             (patch-u32 v2 (fx+ offs-off 4) (fx+ dend 5))
-             (patch-u32 v2 (fx+ offs-off 4) (fx- dstart 1))
-             ;; Unsorted keys, duplicate keys and a trailing byte.
-             (patch-i61 (patch-i61 v2 (fx+ pk-off 8) 30) (fx+ pk-off 16) 20)
-             (patch-i61 (patch-i61 v2 pk-off 5) (fx+ pk-off 8) 5)
-             (cat v2 "X"))))))))
-
-;; Reject a CRC-valid directory entry for table 1 when the schema contains only table 2.
-(def- g-unknown-directory-table () -> bool
   (check-steps
-    ((:let (tables (list (mk-tbl2 64))))
-     ((res/Ok adsc) (cd/adsc-encode 1 tables))
-     ((res/Ok fp) (val/schema-fingerprint tables))
-     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 4 "a"))))))
-     (:let* (forged (patch-u32 v2 (bytes-u32-at v2 12) 1))
-            (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged) 1)))
-     ((res/Ok seg) (sg/adms-encode-v2 hdr forged)))
-    (fx= (cd-err-code (rsv/row-seg-open-adms seg)) 3)))
-
-;; Lazy open accepts the CRC-valid segment. Every full scan must reject its duplicate key.
-(def- g-lazy-duplicate-keys () -> bool
-  (check-steps
-    ((:let (tables (list (mk-tbl2 64)))
-           (rows (list (mk-row2 4 "a") (mk-row2 5 "b") (mk-row2 6 "c"))))
-     ((res/Ok adsc) (cd/adsc-encode 1 tables))
-     ((res/Ok fp) (val/schema-fingerprint tables))
-     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rows))))
-     (:let* (dir-off (bytes-u32-at v2 12))
-            (pk-off (bytes-u32-at v2 (fx+ dir-off 12)))
-            (offs-off (bytes-u32-at v2 (fx+ dir-off 16)))
-            (last-row (bytes-u32-at v2 (fx+ offs-off 8)))
-            ;; Skip the u16 column count and the integer tag to patch the row's key column.
-            (forged (patch-i61 (patch-i61 v2 (fx+ pk-off 16) 5) (fx+ last-row 3) 5))
-            (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged) 1)))
-     ((res/Ok seg) (sg/adms-encode-v2 hdr forged))
-     (:let* (crc (bytes-u32-at seg (fx- (len seg) 4)))
-            (opened (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-0-0.adms" crc nil
-                                                    (vv/vv-cache-new 1))))
-     ((res/Ok pr) (vv/vblkresult-val opened))
-     (:let (view (cdr pr))
-           (vc (vv/vblkresult-vcache opened))
-           (delta (put (map) 7 (mk-row2 7 "delta"))))
-     (:check (rsv/rowsegview-is-lazy-p view))
-     (:check (fx= (cd-err-code (vv/vblkresult-val (rsv/row-seg-range-vcache view 2 4 7 10 vc))) 3))
-     (:check (fx= (cd-err-code (vv/vblkresult-val
-                               (rsv/row-seg-range-metered-vcache view 2 delta (map) 4 7 10 10 1024 vc))) 3))
-     (:check (fx= (cd-err-code (vv/vblkresult-val
-                               (rsv/row-seg-materialize-overlay-vcache view 2 delta (map) vc))) 3)))
-    (fx= (cd-err-code (vv/vblkresult-val
-                       (rsv/row-seg-encode-adms-merged-vcache
-                         adsc (list (rsv/make-rowsegsrc 2 view delta (map))) fp 1 2 2 1 vc))) 3)))
-
-;; Build a valid single-table ADRS v2 payload with 1 forged row (bypassing engine validation via row-seg-encode-v2).
-(def- forge-single-row-v2 ((adsc str) (pk i64) (vals (vec dbt/DbVal))) -> str
-  (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list (dbt/make-dbrow pk vals)))))))
-
-;; Build a list of n ascending OpPut writes for table 1 (100% tail-recursive).
-(def- mk-puts-loop ((i i64) (n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-  (if (fx> i n)
-    (reverse acc)
-    (mk-puts-loop (fx+ i 1) n (cons (cd/OpPut 1 (mk-row1 i 1.5 t "item-payload-text" nil)) acc))))
-
-;; Build a list of OpDel writes for PKs [lo..hi] on table 1 (100% tail-recursive).
-(def- mk-dels-loop ((i i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-  (if (fx> i hi) (reverse acc) (mk-dels-loop (fx+ i 1) hi (cons (cd/OpDel 1 i) acc))))
-
-;; Stage + append + flush a write batch on eng, returning nil on error.
-(def- commit-ops-opt ((eng en/Engine) (ops (list cd/WriteOp))) -> (? en/Engine)
-  (match (commit-ops eng ops) ((res/Ok e) e) (_ nil)))
+    ((:let ((adsc (adsc-of (mk-tbl1))) (dir-off (fx+ (rsv/ADRS-V2-HEADER-BYTES) (len adsc)))
+            (v2 (v2-of adsc 1 (list (mk-row1 10 1.0 t "a" nil) (mk-row1 20 2.0 t "b" nil) (mk-row1 30 3.0 t "c" nil))))
+            (n (len v2))))
+     ((res/Ok vw) (rsv/row-seg-open-view v2))
+     (:let ((td (rsv/row-seg-find-table vw 1)))))
+    (if (null td)
+      nil
+      (let ((pk-off (rsv/rowsegtabledir-pk-off td)) (off1 (fx+ (rsv/rowsegtabledir-row-offs-off td) 4))
+            (dstart (rsv/rowsegtabledir-data-start td)) (dend (rsv/rowsegtabledir-data-end td)))
+        (all-of
+          (list
+            ;; Truncation in the header, schema/directory, or row body.
+            "" (sub v2 0 20) (sub v2 0 dir-off) (sub v2 0 (fx- n 1))
+            ;; Wrong directory offset, out-of-bounds data end, and wrong PK offset.
+            (patch v2 12 (bytes-u32 (fx+ dir-off 4))) (patch v2 (fx+ dir-off 20) (bytes-u32 (fx+ n 100)))
+            (patch v2 (fx+ dir-off 12) (bytes-u32 0))
+            ;; A non-monotonic interior offset and one before the data start.
+            (patch v2 off1 (bytes-u32 (fx+ dend 5))) (patch v2 off1 (bytes-u32 (fx- dstart 1)))
+            ;; Unsorted keys, duplicate keys and a trailing byte.
+            (patch v2 (fx+ pk-off 8) (u32s (list 30 0 20 0))) (patch v2 pk-off (u32s (list 5 0 5 0))) (cat v2 "X"))
+          (lambda (payload) (bad-record-p (rsv/row-seg-open-view payload))))))))
 
 ;; The segment has live keys 96..100. Check the page and continuation, not just successful admission.
 (def- segment-page-p ((snap en/DbSnap) (sid qr/SnapId) (page qr/PageSpec) (pred qr/QPred) (sorts (list qr/SortKey))
                       (heap i64) (pk i64) (more bool)) -> bool
   (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccPkRange 1 100) pred sorts nil page (qr/make-qrybudget 5000 heap 10))
-    (and (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list pk)) (fx= (qr/qryresult-next-pk r) pk)
+    (and (pks-p (qr/qryresult-rows r) (list pk)) (fx= (qr/qryresult-next-pk r) pk)
          (equal (qr/qryresult-has-more r) more) (fx= (qr/qryresult-heap-charged r) heap))))
 
 ;; Charge one decoded lookahead for a plain prefix, offset plus prefix for offsets, all candidates for sort/filter.
@@ -400,9 +268,6 @@
          (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccPkRange 99 100) all nil nil (qr/PagePkCursor t 95 1)
                                          (qr/qry-default-budget))
            (and (fx= (qr/qryresult-next-pk r) 99) (qr/qryresult-has-more r)))
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 1 acc all nil nil (qr/PagePkCursor t 99 1) (qr/make-qrybudget 5000 5000 2))
-           t)
          (expect (res/Ok r) (qr/qry-exec-agg snap sid 1 acc all (list (qr/AggCountStar)) (qr/qry-default-budget))
            (equal (qr/aggresult-values r) (list (dbt/DbInt 5))))
          (segment-page-p snap sid (qr/PageOffset sid 2 1) all nil 1332 98 t)
@@ -411,416 +276,256 @@
          ;; A scan still materializes the 95 hidden rows: 128 + 5 keys * 96 + 100 * (256 + 45).
          (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30708 10))
            (and (fx= (qr/qryresult-heap-charged r) 30708) (fx= (qr/qryresult-next-pk r) 96)))
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30707 10))
-           t)
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 729 10))
-           t)
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 5000 2))
-           t))))
+         (over-p (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30707 10)))
+         (over-p (qr/qry-exec snap sid 1 acc all nil nil (qr/PagePkCursor t 99 1) (qr/make-qrybudget 5000 5000 2)))
+         (over-p (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 729 10)))
+         (over-p (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 5000 2))))))
+
+;; Puts of table 1 rows lo..hi, whose encoded values take 45 B each.
+(def- put-items ((lo i64) (hi i64)) -> (list cd/WriteOp)
+  (gen lo hi (lambda (k) (cd/OpPut 1 (mk-row1 k 1.5 t "item-payload-text" nil))) nil))
 
 ;; The cap allows two probes, but both resident and overlay paths sort all 2,048 materialized delta keys.
 (def- dense-keys-ok ((eng en/Engine) (overlay bool)) -> bool
-  (let ((e (commit-ops-opt eng (mk-puts-loop 128 2175 nil))))
-    (if (null e) nil
-      (let* ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 1))
-             (sid (qr/make-snapid 1 (en/engine-published-lsn e))) (acc (qr/AccPkRange 2175 5000))
-             ;; Two probes, one 45 B row and five 16 B projected cells.
-             (heap (fx+ (fx* 2048 96) (fx+ 128 (fx+ (fx* 2 256) (fx+ 45 80)))))
-             (page (qr/PageAll 0)) (cols (list 0 1 2 3 4)))
-        (and (equal overlay (not (null (en/tablesnap-seg-view ts))))
-             (fx= (map-len (en/tablesnap-delta-chunks ts)) 32)
-             (expect (res/Ok r)
-               (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil cols page (qr/make-qrybudget 1000000 heap 1))
-               (and (fx= (qr/qryresult-heap-charged r) heap)
-                    (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list 2175))))
-             (expect (res/Err (qr/QryWorkLimit)) (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil cols page
-                                                              (qr/make-qrybudget 1000000 (fx- heap 1) 1))
-               t))))))
+  (check-steps
+    (((res/Ok e) (commit-ops eng (put-items 128 2175)))
+     (:let ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 1))
+            (sid (qr/make-snapid 1 (en/engine-published-lsn e))) (acc (qr/AccPkRange 2175 5000)) (all (qr/QPredTrue))
+            ;; Two probes, one 45 B row and five 16 B projected cells.
+            (heap (fx+ (fx* 2048 96) (fx+ 128 (fx+ (fx* 2 256) (fx+ 45 80)))))
+            (page (qr/PageAll 0)) (cols (list 0 1 2 3 4))))
+     (:check (equal overlay (not (null (en/tablesnap-seg-view ts)))))
+     (:check (fx= (map-len (en/tablesnap-delta-chunks ts)) 32))
+     ((res/Ok r) (qr/qry-exec snap sid 1 acc all nil cols page (qr/make-qrybudget 1000000 heap 1))))
+    (and (fx= (qr/qryresult-heap-charged r) heap) (pks-p (qr/qryresult-rows r) (list 2175))
+         (over-p (qr/qry-exec snap sid 1 acc all nil cols page (qr/make-qrybudget 1000000 (fx- heap 1) 1))))))
 
-;; Each access path must propagate the corrupted segment row instead of returning a partial result.
-(def- reject-query-paths-p ((snap en/DbSnap) (sid qr/SnapId) (budget qr/QryBudget)
-                            (paths (list qr/AccessPath))) -> bool
-  (or (null paths)
-      (and (expect (res/Err (qr/QryBadPayload))
-             (qr/qry-exec snap sid 1 (car paths) (qr/QPredTrue) nil nil (qr/PageAll 100) budget)
-             t)
-           (reject-query-paths-p snap sid budget (cdr paths)))))
+;; Group 5, part 1: reads and merges reject CRC-valid rows with a wrong column count, column type or PK column.
+(def- hostile-schema-ok ((adsc str) (bad-pk str)) -> bool
+  (check-steps
+    (((res/Ok vnc) (rsv/row-seg-open-view (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 10)))))))
+     ((res/Ok vty) (rsv/row-seg-open-view
+                     (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "oops") (dbt/DbBool t)
+                                                                 (dbt/DbNull) (dbt/DbNull)))))))
+     ((res/Ok vpk) (rsv/row-seg-open-view bad-pk)))
+    (and (all-of (list vnc vty vpk) (lambda (vw) (bad-record-p (rsv/row-seg-get vw 1 10))))
+         (bad-record-p (rsv/row-seg-range vnc 1 0 20 10))
+         (bad-record-p (rsv/row-seg-materialize-table vnc 1))
+         (all-of (list vnc vpk)
+           (lambda (vw)
+             (bad-record-p (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 1 vw (map) (map))))))))))
 
-;; Group 5: Schema validation on forged CRC-valid ADRS v2 rows, error propagation in query/migration,
-;; tombstone work-budget charging in run-seg-pk-range, and pinned segment heap accounting.
+;; Group 5, part 2: queries and migrations report a corrupt segment row instead of a partial result.
+(def- hostile-query-ok ((bad-pk str)) -> bool
+  (check-steps
+    (((res/Ok cr) (create (mk-tbl1) 8388608))
+     (:let ((e0 (en/createresult-engine cr))))
+     ((res/Ok ebad) (load-segment (en/createresult-genesis-bytes cr) e0 1
+                                  (rows-adms (en/dbsnap-schema-fp (en/engine-pub-snap e0)) bad-pk)))
+     (:let ((snap (en/engine-pub-snap ebad))))
+     ((res/Err (en/EngBadPayload)) (en/tablesnap-rows-checked (get (en/dbsnap-tables snap) 1)))
+     ((res/Err (en/EngBadPayload)) (en/eng-migrate-add-nullable-col ebad 1 (col "extra" 'i64 t) 6 (val/col-limit-none)
+                                                                    4000000)))
+    (all-of (list (qr/AccScan) (qr/AccPk 10) (qr/AccPkRange 1 20))
+      (lambda (path)
+        (expect (res/Err (qr/QryBadPayload)) (qr/qry-exec snap (qr/make-snapid 1 1) 1 path (qr/QPredTrue) nil nil
+                                                          (qr/PageAll 100) (qr/qry-default-budget)) t)))))
+
+;; Group 5, part 3: tombstones charge work and deleted segment rows stay pinned in the heap ledger.
+(def- tombstone-budgets-ok () -> bool
+  (check-steps
+    (((res/Ok cr) (create (mk-tbl1) 8388608))
+     ((res/Ok e1) (commit-ops (en/createresult-engine cr) (put-items 1 100)))
+     ((res/Ok ck) (en/eng-ckpt-start e1 1 4000000))
+     ((res/Ok er0) (load-segment (en/createresult-genesis-bytes cr) e1 1 (en/ckptstartresult-seg-bytes ck)))
+     ((res/Ok er1) (en/eng-finish-open-phase er0))
+     ((res/Ok er2) (commit-ops er1 (gen 1 95 (lambda (k) (cd/OpDel 1 k)) nil)))
+     (:let ((snap (en/engine-pub-snap er2)) (sid (qr/make-snapid 1 (en/engine-published-lsn er2)))
+            (acc (qr/AccPkRange 1 100)) (all (qr/QPredTrue)) (page (qr/PageAll 100))))
+     ;; Pinned segment heap MUST NOT drop when segment rows are deleted!
+     (:check (fx>= (ad/heapledger-live-bytes (en/engine-heap-ledger er2))
+                   (ad/heapledger-live-bytes (en/engine-heap-ledger er1))))
+     (:check (segment-pages-ok snap sid))
+     (:check (dense-keys-ok (en/createresult-engine cr) nil))
+     (:check (dense-keys-ok er1 t))
+     ;; Only 5 live rows remain, but 95 tombstones must be skipped (95*16=1520 work)!
+     (:check (over-p (qr/qry-exec snap sid 1 acc all nil nil page (qr/make-qrybudget 500 1000000 10))))
+     ((res/Ok q) (qr/qry-exec snap sid 1 acc all nil nil page (qr/make-qrybudget 5000 1000000 10))))
+    (and (pks-p (qr/qryresult-rows q) (list 96 97 98 99 100)) (fx> (qr/qryresult-work-charged q) 1500))))
+
+;; Group 5: forged CRC-valid rows, their errors in queries and migrations, and tombstone and pinned-heap budgets.
 (def- g-hostile-schema-and-budgets () -> bool
-  (let* ((t1 (mk-tbl1))
-         (adsc (ok-str (cd/adsc-encode 1 (list t1))))
-         ;; 1. Forged CRC-valid ADRS v2 rows: (a) wrong col count, (b) wrong col type, (c) mismatched PK col.
-         (bad-nc (forge-single-row-v2 adsc 10 (vec (dbt/DbInt 10))))
-         (bad-ty (forge-single-row-v2 adsc 10
-                   (vec (dbt/DbInt 10) (dbt/DbText "oops") (dbt/DbBool t) (dbt/DbNull) (dbt/DbNull))))
-         (bad-pk (forge-single-row-v2 adsc 10
-                   (vec (dbt/DbInt 999) (dbt/DbReal 1.0) (dbt/DbBool t) (dbt/DbNull) (dbt/DbNull))))
-         (schema-reject-ok
-           (check-steps
-             (((res/Ok vnc) (rsv/row-seg-open-view bad-nc))
-              ((res/Ok vty) (rsv/row-seg-open-view bad-ty))
-              ((res/Ok vpk) (rsv/row-seg-open-view bad-pk)))
-             (and (fx= (cd-err-code (rsv/row-seg-get vnc 1 10)) 3)
-                  (fx= (cd-err-code (rsv/row-seg-range vnc 1 0 20 10)) 3)
-                  (fx= (cd-err-code (rsv/row-seg-materialize-table vnc 1)) 3)
-                  (fx= (cd-err-code (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 1 vnc (map) (map))))) 3)
-                  (fx= (cd-err-code (rsv/row-seg-get vty 1 10)) 3)
-                  (fx= (cd-err-code (rsv/row-seg-get vpk 1 10)) 3)
-                  (fx= (cd-err-code (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 1 vpk (map) (map))))) 3))))
-         ;; 2. Engine + Query error propagation (never swallow RowSegView errors into delta-only rows!):
-         (prop-ok
-           (check-steps
-             (((res/Ok cr) (en/eng-create (list t1) 1 2 2 8388608 524288 1 "SALT0001"))
-              (:let* (e0 (en/createresult-engine cr))
-                    (fp (en/dbsnap-schema-fp (en/engine-pub-snap e0)))
-                    (sh (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len bad-pk) 1)))
-              ((res/Ok adms-bad) (sg/adms-encode sh bad-pk))
-              ((res/Ok ebad) (load-segment (en/createresult-genesis-bytes cr) e0 1 adms-bad))
-              (:let* (snap (en/engine-pub-snap ebad))
-                    (ts (get (en/dbsnap-tables snap) 1))
-                    (sid (qr/make-snapid 1 1))
-                    (big (qr/qry-default-budget))
-                    (c-new (dbt/make-coldef "extra" 'i64 t "")))
-              (:check (match (en/tablesnap-rows-checked ts) ((res/Err (en/EngBadPayload)) t) (_ nil)))
-              (:check (reject-query-paths-p snap sid big (list (qr/AccScan) (qr/AccPk 10) (qr/AccPkRange 1 20))))
-              ((res/Err (en/EngBadPayload)) (en/eng-migrate-add-nullable-col ebad 1 c-new 6 (val/col-limit-none) 4000000)))
-             t))
-         ;; 3. Tombstone work-budget charging in run-seg-pk-range + pinned segment heap accounting:
-         (budget-and-pin-ok
-           (match (en/eng-create (list t1) 1 2 2 8388608 524288 1 "SALT0001")
-             ((res/Err _) nil)
-             ((res/Ok cr)
-              (let ((e1 (commit-ops-opt (en/createresult-engine cr) (mk-puts-loop 1 100 nil))))
-                (if (null e1)
-                  nil
-                  (check-steps
-                    (((res/Ok ck) (en/eng-ckpt-start e1 1 4000000))
-                     ((res/Ok er0) (load-segment (en/createresult-genesis-bytes cr) e1 1 (en/ckptstartresult-seg-bytes ck)))
-                     ((res/Ok er1) (en/eng-finish-open-phase er0)))
-                    (let* ((heap-before (ad/heapledger-live-bytes (en/engine-heap-ledger er1)))
-                           (er2 (commit-ops-opt er1 (mk-dels-loop 1 95 nil))))
-                      (if (null er2)
-                        nil
-                        (let* ((heap-after (ad/heapledger-live-bytes (en/engine-heap-ledger er2)))
-                               (snap2 (en/engine-pub-snap er2))
-                               (sid (qr/make-snapid 1 (en/engine-published-lsn er2)))
-                               ;; Only 5 live rows remain, but 95 tombstones must be skipped (95*16=1520 work)!
-                               (tight (qr/make-qrybudget 500 1000000 10))
-                               (loose (qr/make-qrybudget 5000 1000000 10)))
-                          (and ;; Pinned segment heap MUST NOT drop when segment rows are deleted!
-                               (fx>= heap-after heap-before)
-                               (segment-pages-ok snap2 sid)
-                               (dense-keys-ok (en/createresult-engine cr) nil)
-                               (dense-keys-ok er1 t)
-                               ;; Heavy tombstones + tight work budget -> QryWorkLimit!
-                               (expect (res/Err (qr/QryWorkLimit))
-                                 (qr/qry-exec snap2 sid 1 (qr/AccPkRange 1 100) (qr/QPredTrue)
-                                                                                nil nil (qr/PageAll 100) tight)
-                                 t)
-                               ;; Sufficient budget succeeds and returns the 5 live rows [96..100]:
-                               (expect (res/Ok qres) (qr/qry-exec snap2 sid 1 (qr/AccPkRange 1 100) (qr/QPredTrue)
-                                                                  nil nil (qr/PageAll 100) loose)
-                                 (and (fx= (len (qr/qryresult-rows qres)) 5)
-                                      (fx> (qr/qryresult-work-charged qres) 1500))))))))))))))
-    (and schema-reject-ok prop-ok budget-and-pin-ok)))
+  (let* ((adsc (adsc-of (mk-tbl1)))
+         (bad-pk (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 999) (dbt/DbReal 1.0) (dbt/DbBool t)
+                                                             (dbt/DbNull) (dbt/DbNull)))))))
+    (and (hostile-schema-ok adsc bad-pk) (hostile-query-ok bad-pk) (tombstone-budgets-ok))))
 
-;; Repeat ASCII string s exactly n times via O(log n) doubling (100% tail-recursive).
-(def- rep-str-loop ((s str) (n i64) (acc str)) -> str
-  (if (fx<= n 0)
-    acc
-    (rep-str-loop (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat acc s) acc))))
+;; Encode a fused ADMS+ADRS checkpoint of table 1.
+(def- ckpt ((adsc str) (fp str) (src rsv/CkptTableSrc) (cut i64) (id i64) (fmt i64) (vc vv/VerifiedCache))
+    -> (res/Result str cd/CodecErr)
+  (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache adsc (list src) fp 1 cut id fmt vc)))
+
+;; A CRC-valid ADRS v2 payload whose one row holds 600 KiB of text and of bytes: each fits, but their sum exceeds
+;; MAX-ROW-BYTES.
+(def- forge-wide-row ((adsc str)) -> str
+  (let* ((big (rep-str "a" 600000 ""))
+         (row (strbuf-to-str
+                (cd/push-row-vals! (strbuf-new 1200064)
+                  (vec (dbt/DbInt 1) (dbt/DbReal 1.0) (dbt/DbBool t) (dbt/DbText big) (dbt/DbBytes big)))))
+         (dir-off (fx+ 24 (len adsc))) (pk-off (fx+ dir-off 24)) (dstart (fx+ pk-off 16)) (dend (fx+ dstart (len row))))
+    (cat "ADRS" (u32s (list 2 1 dir-off pk-off (len adsc))) adsc
+         (u32s (list 1 0 1 pk-off (fx+ pk-off 8) dend 1 0 dstart dend)) row)))
 
 ;; Group 6: Wave M5 fused ADMS+ADRS checkpoint (delta-chunks, negative-PK sparse fallback, UTF-8 unchanged base,
 ;; forged-row rejection) AND fused adml-write-frame-encode bit-exact parity with lg/adml-frame-encode(admw-encode).
 (def- g-m5-fused-ckpt-and-wal-parity () -> bool
-  (let* ((t1 (mk-tbl1))
-         (adsc (ok-str (cd/adsc-encode 1 (list t1))))
-         (fp (match (val/schema-fingerprint (list t1)) ((res/Ok f) f) (_ "")))
-         (r-neg (mk-row1 -7 1.5 t "café-日本語" nil))
-         (r-p1 (mk-row1 1 2.0 nil "hello" nil))
-         (r-p2 (mk-row1 2 3.0 t "world" nil))
-         (ops (list (cd/OpPut 1 r-neg) (cd/OpPut 1 r-p1) (cd/OpPut 1 r-p2)))
-         (salt "SALT0001")
-         (ref-admw (ok-str (cd/admw-encode ops)))
-         (ref-frame (match (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 42 ref-admw) ((res/Ok f) f) (_ "")))
-         (fused-frame (ok-str (cd/adml-write-frame-encode salt 42 ops (lg/ADML-MAX-FRAME-BYTES))))
-         (wal-eq (and (fx> (len ref-frame) 24) (equal ref-frame fused-frame)))
-         (delta (put (put (put (map) -7 r-neg) 1 r-p1) 2 r-p2))
-         (vc0 (vv/vv-cache-new 1))
-         (c1 (vv/vblkresult-val
-               (rsv/row-seg-encode-adms-ckpt-vcache adsc (list (rsv/make-ckpttablesrc 1 nil delta (map) (map)))
-                                                    fp 1 1 1 2 vc0)))
-         (base-ok
-           (check-steps
-             (((res/Ok seg1) c1)
-              ((res/Ok pr1) (rsv/row-seg-open-adms seg1))
-              (:let* (vw1 (cdr pr1))
-                    (c2 (vv/vblkresult-val
-                          (rsv/row-seg-encode-adms-ckpt-vcache
-                            adsc (list (rsv/make-ckpttablesrc 1 vw1 (map) (map) (map))) fp 1 2 2 1 vc0))))
-              ;; Re-checkpoint unchanged base (triggers enc-unchanged-base-vc + UTF-8 non-ASCII fallback!).
-              ((res/Ok seg2) c2)
-              ((res/Ok pr2) (rsv/row-seg-open-adms seg2)))
-             (range-p (cdr pr2) 1 -10 10 10 (list -7 1 2))))
-         ;; Codex #3 regression: forged CRC-valid ADRS v2 row with 600 KiB str + 600 KiB bytes (each <= 1 MiB,
-         ;; aggregate > MAX-ROW-BYTES) MUST be rejected by unchanged-base enc-unchanged-base-vc!
-         (big-ok
-           (let* ((big600 (rep-str-loop "a" 600000 ""))
-                  (row-bytes
-                    (strbuf-to-str
-                      (cd/push-row-vals! (strbuf-new 1200064)
-                        (vec (dbt/DbInt 1) (dbt/DbReal 1.0) (dbt/DbBool t)
-                             (dbt/DbText big600) (dbt/DbBytes big600)))))
-                  (slen (len adsc))
-                  (dir-off (fx+ 24 slen))
-                  (rows-off (fx+ dir-off 24))
-                  (pk-off rows-off)
-                  (offs-off (fx+ pk-off 8))
-                  (dstart (fx+ offs-off 8))
-                  (dend (fx+ dstart (len row-bytes)))
-                  ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
-                                  (strbuf-push-u32! (strbuf-push-str! (strbuf-new dend) "ADRS") 2) 1)
-                                  dir-off) rows-off) slen))
-                  ((s1 !strbuf) (strbuf-push-str! s0 adsc))
-                  ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
-                                  (strbuf-push-u32! (strbuf-push-u32! s1 1) 0) 1) pk-off) offs-off) dend))
-                  ((s3 !strbuf) (cd/push-i61! s2 1))
-                  ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 dstart) dend))
-                  (forged-adrs (strbuf-to-str (strbuf-push-str! s4 row-bytes)))
-                  (forged-seg
-                    (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged-adrs) 1)
-                                           forged-adrs)
-                      ((res/Ok b) b) (_ ""))))
-             (match (rsv/row-seg-open-adms forged-seg)
-               ((res/Err _) nil)
-               ((res/Ok prb)
-                (and
-                  (res/err-p
-                    (vv/vblkresult-val
-                      (rsv/row-seg-encode-adms-ckpt-vcache
-                        adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (map) (map) (map))) fp 1 2 2 1 vc0)))
-                  ;; Merged path with 1 delta row MUST ALSO reject > MAX-ROW-BYTES base row!
-                  (res/err-p
-                    (vv/vblkresult-val
-                      (rsv/row-seg-encode-adms-ckpt-vcache
-                        adsc (list (rsv/make-ckpttablesrc 1 (cdr prb) (put (map) 2 r-p2) (map) (map)))
-                        fp 1 2 2 1 vc0))))))))
-         ;; Delta-chunks fast path MUST reject invalid DbVal (NaN) and misaligned slot PK!
-         (nan-f (f64/ 0.0 0.0))
-         (bad-r (mk-row1 1 nan-f nil "x" nil))
-         (bad-cv (vec-set (vec-make 64 nil) 1 bad-r))
-         (bad-chunk-nan
-           (res/err-p
-             (vv/vblkresult-val
-               (rsv/row-seg-encode-adms-ckpt-vcache
-                 adsc (list (rsv/make-ckpttablesrc 1 nil (put (map) 1 bad-r) (put (map) 0 bad-cv) (map)))
-                 fp 1 1 1 2 vc0))))
-         (bad-fp-hdr
-           (and
-             (res/err-p
-               (vv/vblkresult-val
-                 (rsv/row-seg-encode-adms-merged-vcache
-                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) "shortfp" 1 1 1 2 vc0)))
-             (res/err-p
-               (vv/vblkresult-val
-                 (rsv/row-seg-encode-adms-merged-vcache
-                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) fp 1 1 1 99 vc0)))
-             (res/err-p
-               (vv/vblkresult-val
-                 (rsv/row-seg-encode-adms-merged-vcache
-                   adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r-p1) (map))) fp 0 1 1 2 vc0))))))
-    (and wal-eq base-ok big-ok bad-chunk-nan bad-fp-hdr)))
+  (check-steps
+    ((:let ((adsc (adsc-of (mk-tbl1))) (fp (ok-str (val/schema-fingerprint (list (mk-tbl1))))) (vc (vv/vv-cache-new 1))
+            (r-neg (mk-row1 -7 1.5 t (cat "caf" (bytes-byte 195) (bytes-byte 169) "-" (bytes-byte 230) (bytes-byte 151)
+                                          (bytes-byte 165) (bytes-byte 230) (bytes-byte 156) (bytes-byte 172)
+                                          (bytes-byte 232) (bytes-byte 170) (bytes-byte 158)) nil))
+            (r1 (mk-row1 1 2.0 nil "hello" nil)) (r2 (mk-row1 2 3.0 t "world" nil))
+            (ops (list (cd/OpPut 1 r-neg) (cd/OpPut 1 r1) (cd/OpPut 1 r2)))
+            (frame (ok-str (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 42 (ok-str (cd/admw-encode ops)))))
+            (delta (put (put (put (map) -7 r-neg) 1 r1) 2 r2))))
+     (:check (fx> (len frame) 24))
+     (:check (ok= (cd/adml-write-frame-encode "SALT0001" 42 ops (lg/ADML-MAX-FRAME-BYTES)) frame))
+     ((res/Ok seg1) (ckpt adsc fp (rsv/make-ckpttablesrc 1 nil delta (map) (map)) 1 1 2 vc))
+     ((res/Ok pr1) (rsv/row-seg-open-adms seg1))
+     ;; Re-checkpoint unchanged base (triggers enc-unchanged-base-vc + UTF-8 non-ASCII fallback!).
+     ((res/Ok seg2) (ckpt adsc fp (rsv/make-ckpttablesrc 1 (cdr pr1) (map) (map) (map)) 2 2 1 vc))
+     ((res/Ok pr2) (rsv/row-seg-open-adms seg2))
+     (:check (ok= (rsv/row-seg-range (cdr pr2) 1 -10 10 10) (list r-neg r1 r2)))
+     ;; Both the unchanged-base path and the merge with one delta row reject a base row over MAX-ROW-BYTES.
+     ((res/Ok big) (rsv/row-seg-open-adms (rows-adms fp (forge-wide-row adsc))))
+     (:check (all-of (list (map) (put (map) 2 r2))
+               (lambda (d) (res/err-p (ckpt adsc fp (rsv/make-ckpttablesrc 1 (cdr big) d (map) (map)) 2 2 1 vc)))))
+     ;; Delta-chunks fast path MUST reject invalid DbVal (NaN) and misaligned slot PK!
+     (:let ((nan-row (mk-row1 1 (f64/ 0.0 0.0) nil "x" nil))
+            (chunks (put (map) 0 (vec-set (vec-make 64 nil) 1 nan-row)))
+            (src (list (rsv/make-rowsegsrc 1 nil (put (map) 1 r1) (map))))))
+     (:check (res/err-p (ckpt adsc fp (rsv/make-ckpttablesrc 1 nil (put (map) 1 nan-row) chunks (map)) 1 1 2 vc))))
+    ;; A short fingerprint, an unknown format and schema version 0 are refused.
+    (all-of (list (cons "shortfp" (cons 1 2)) (cons fp (cons 1 99)) (cons fp (cons 0 2)))
+      (lambda (h) (res/err-p (vv/vblkresult-val
+                               (rsv/row-seg-encode-adms-merged-vcache adsc src (car h) (car (cdr h)) 1 1 (cdr (cdr h))
+                                                                      vc)))))))
 
-;; Build n 64-slot delta chunks (one row per chunk at PK 64*i) for Wasm32 --wasm-no-tail-call stack-safety regression.
-(def- mk-many-delta-chunks ((i i64) (n i64) (m (map i64 (vec (? dbt/DbRow))))) -> (map i64 (vec (? dbt/DbRow)))
-  (if (fx>= i n)
-    m
-    (let* ((pk (fxshl i 6))
-           (row (mk-row1 pk 1.0 t "a" nil))
-           (cv (vec-set (vec-make 64 nil) 0 row)))
-      (mk-many-delta-chunks (fx+ i 1) n (put m i cv)))))
+;; n 64-slot delta chunks (one row per chunk at PK 64*i) for the Wasm32 --wasm-no-tail-call stack-safety regression.
+(def- mk-chunks ((i i64) (n i64) (m (map i64 (vec (? dbt/DbRow))))) -> (map i64 (vec (? dbt/DbRow)))
+  (if (fx>= i n) m
+    (mk-chunks (fx+ i 1) n (put m i (vec-set (vec-make 64 nil) 0 (mk-row1 (fxshl i 6) 1.0 t "a" nil))))))
 
 ;; Group 7: 4,500-chunk delta checkpoint encode runs in O(1) stack on Wasm32 --wasm-no-tail-call.
 (def- g-multi-chunk-ckpt-stack () -> bool
-  (let* ((t1 (mk-tbl1))
-         (adsc (match (cd/adsc-encode 1 (list t1)) ((res/Ok b) b) ((res/Err _) "")))
-         (fp (match (val/schema-fingerprint (list t1)) ((res/Ok f) f) (_ "")))
-         (chunks (mk-many-delta-chunks 0 4500 (map)))
-         (src (rsv/make-ckpttablesrc 1 nil (map) chunks (map)))
-         (vc0 (vv/vv-cache-new 1)))
-    (expect (res/Ok raw) (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache adsc (list src) fp 1 1 1 1 vc0))
-      (fx> (len raw) 0))))
+  (expect (res/Ok raw)
+    (ckpt (adsc-of (mk-tbl1)) (ok-str (val/schema-fingerprint (list (mk-tbl1))))
+          (rsv/make-ckpttablesrc 1 nil (map) (mk-chunks 0 4500 (map)) (map)) 1 1 1 (vv/vv-cache-new 1))
+    (fx> (len raw) 0)))
 
-;; Build an ADRS v2 payload with an embedded 0-table ADSC, declared nt, and optional trailing/dir bytes.
-(def- mk-zero-table-adrs-v2 ((nt i64) (extra str)) -> str
-  (let* ((adsc (match (cd/adsc-encode 1 nil) ((res/Ok b) b) ((res/Err _) "")))
-         (slen (len adsc))
-         (dir-off (fx+ 24 slen))
-         (rows-off (fx+ dir-off (fx* nt 24)))
-         ((sb !strbuf) (strbuf-push-str!
-                         (strbuf-push-str!
-                           (strbuf-push-u32!
-                             (strbuf-push-u32!
-                               (strbuf-push-u32!
-                                 (strbuf-push-u32!
-                                   (strbuf-push-u32!
-                                     (strbuf-push-str! (strbuf-new (fx+ (fx+ 24 slen) (len extra))) "ADRS")
-                                     2)
-                                   nt)
-                                 dir-off)
-                               rows-off)
-                             slen)
-                           adsc)
-                         extra)))
-    (strbuf-to-str sb)))
+;; An ADRS v2 payload with an embedded 0-table ADSC, declared nt, and optional trailing/dir bytes.
+(def- zero-table-v2 ((nt i64) (extra str)) -> str
+  (let* ((adsc (ok-str (cd/adsc-encode 1 nil))) (dir-off (fx+ 24 (len adsc))))
+    (cat "ADRS" (u32s (list 2 nt dir-off (fx+ dir-off (fx* nt 24)) (len adsc))) adsc extra)))
 
 ;; Group 8: 0-table ADRS v2 open succeeds cleanly (zero car-nil trap) and rejects nt>0 or trailing bytes fail-closed.
 (def- g-zero-table-adrs-v2 () -> bool
-  (let* ((fp (match (val/schema-fingerprint nil) ((res/Ok f) f) (_ "")))
-         (pay0 (mk-zero-table-adrs-v2 0 ""))
-         (seg0 (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay0) 1) pay0)
-                 ((res/Ok b) b) ((res/Err _) "")))
-         (seg0-v2 (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay0) 1) pay0)
-                    ((res/Ok b) b) ((res/Err _) "")))
-         (mcrc0 (bytes-u32-at seg0-v2 (fx- (len seg0-v2) 4)))
-         (ok-eager (expect (res/Ok pr) (rsv/row-seg-open-adms-ext (ext-bytes-from-str seg0) nil)
-                     (fx= (vec-len (rsv/rowsegview-tables (cdr pr))) 0)))
-         (ok-lazy (expect (res/Ok pr) (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg0-v2)
-                                                           "seg-0-0.adms" mcrc0 nil (vv/vv-cache-new 1)))
-                    (fx= (vec-len (rsv/rowsegview-tables (cdr pr))) 0)))
-         (pay-trail (mk-zero-table-adrs-v2 0 "X"))
-         (seg-trail (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay-trail) 1) pay-trail)
-                      ((res/Ok b) b) ((res/Err _) "")))
-         (rej-trail (expect (res/Err _) (rsv/row-seg-open-adms-ext (ext-bytes-from-str seg-trail) nil) t))
-         (pay-badnt (mk-zero-table-adrs-v2 1 "012345678901234567890123"))
-         (seg-badnt (match (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay-badnt) 1) pay-badnt)
-                      ((res/Ok b) b) ((res/Err _) "")))
-         (rej-badnt (expect (res/Err _) (rsv/row-seg-open-adms-ext (ext-bytes-from-str seg-badnt) nil) t)))
-    (and ok-eager ok-lazy rej-trail rej-badnt)))
-
-;; Rows pk = 1..18 of table 2 whose tag is k-1 ASCII bytes, then (on even k) a two-byte UTF-8 character.
-(def- text-rows ((k i64) (pre str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-  (if (fx> k 18)
-    (reverse acc)
-    (let ((tag (if (fx= (fxand k 1) 0) (cat pre (bytes-byte 195) (bytes-byte 169)) pre)))
-      (text-rows (fx+ k 1) (cat pre "a") (cons (mk-row2 k tag) acc)))))
-
-;; Every listed row reads back unchanged through a point lookup.
-(def- text-rows-get ((vw rsv/RowSegView) (rs (list dbt/DbRow))) -> bool
-  (or (null rs)
-      (and (match (rsv/row-seg-get vw 2 (dbt/dbrow-pk (car rs))) ((res/Ok r) (equal r (car rs))) (_ nil))
-           (text-rows-get vw (cdr rs)))))
-
-;; Every listed row is present unchanged in the materialized pk map.
-(def- text-rows-in ((m (map i64 dbt/DbRow)) (rs (list dbt/DbRow))) -> bool
-  (or (null rs) (and (equal (get m (dbt/dbrow-pk (car rs))) (car rs)) (text-rows-in m (cdr rs)))))
+  (check-steps
+    ((:let ((fp (ok-str (val/schema-fingerprint nil))) (pay (zero-table-v2 0 ""))
+            (seg-v2 (ok-str (sg/adms-encode-v2 (rows-hdr fp 1 (len pay)) pay)))))
+     ((res/Ok eager) (rsv/row-seg-open-adms-ext (ext-bytes-from-str (rows-adms fp pay)) nil))
+     ((res/Ok lazy) (vv/vblkresult-val
+                      (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-v2) "seg-0-0.adms"
+                        (bytes-u32-at seg-v2 (fx- (len seg-v2) 4)) nil (vv/vv-cache-new 1))))
+     (:check (all-of (list eager lazy) (lambda (pr) (fx= (vec-len (rsv/rowsegview-tables (cdr pr))) 0)))))
+    (all-of (list (zero-table-v2 0 "X") (zero-table-v2 1 "012345678901234567890123"))
+      (lambda (bad) (res/err-p (rsv/row-seg-open-adms-ext (ext-bytes-from-str (rows-adms fp bad)) nil))))))
 
 ;; Group 9: empty, word-boundary ASCII and multibyte text survive the v2 row validator; invalid UTF-8 fails.
 (def- g-v2-text-boundaries () -> bool
   (check-steps
-    ((:let* (adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl2 64)))))
-           (rs (text-rows 1 "" nil))
-           (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rs)))))
-           (bad (list (mk-row2 1 (cat "abcdefgh" (bytes-byte 255))))))
-     (:check (fx> (len v2) 0))
-     (:check (res/err-p (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 bad)))))
-     ((res/Ok vw) (rsv/row-seg-open-view v2))
-     (:check (text-rows-get vw rs))
-     (:check (match (rsv/row-seg-range vw 2 1 18 18) ((res/Ok got) (equal got rs)) (_ nil)))
+    ;; Key k holds k-1 ASCII bytes, then (on even k) a two-byte UTF-8 character.
+    ((:let ((adsc (adsc-of (mk-tbl2 64))) (utf8 (cat (bytes-byte 195) (bytes-byte 169)))
+            (tag (lambda ((k i64)) -> str (cat (rep-str "a" (fx- k 1) "") (if (fx= (fxand k 1) 0) utf8 ""))))
+            (rs (gen 1 18 (lambda (k) (mk-row2 k (tag k))) nil))))
+     (:check (res/err-p
+               (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 1 (cat "abcdefgh" (bytes-byte 255)))))))))
+     ((res/Ok vw) (rsv/row-seg-open-view (v2-of adsc 2 rs)))
+     (:check (ok= (rsv/row-seg-range vw 2 1 18 18) rs))
      ((res/Ok got) (rsv/row-seg-materialize-table vw 2)))
-    (and (fx= (map-len got) 18) (text-rows-in got rs))))
+    (and (fx= (map-len got) 18)
+         (all-of rs (lambda (r) (and (ok= (rsv/row-seg-get vw 2 (dbt/dbrow-pk r)) r)
+                                     (equal (get got (dbt/dbrow-pk r)) r)))))))
 
-;; Fill a segment with real text payloads, ending at the signed database maximum.
-(def- wide-rows ((pk i64) (text str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-  (if (fx= pk 0) acc (wide-rows (fx- pk 1) text (cons (mk-row2 pk text) acc))))
+;; Query table 2 at LSN 1.
+(def- query2 ((snap en/DbSnap) (acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey)) (cols (list i64))
+              (page qr/PageSpec) (bud qr/QryBudget)) -> (res/Result qr/QryResult qr/QryErr)
+  (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc pred sorts cols page bud))
 
 ;; A PK-only projection pays full decode width for the prefix and lookahead, or every filtered candidate.
 (def- wide-pages-ok ((snap en/DbSnap) (width i64)) -> bool
-  (let* ((sid (qr/make-snapid 1 1)) (max-pk (dbt/DB-I61-MAX)) (acc (qr/AccPkRange 1 max-pk))
-         (all (qr/QPredTrue)) (one (qr/PageAll 1)) (pk (list 0)) (bud (qr/qry-default-budget))
-         (row (fx+ 272 width)) (heap (fx+ 128 (fx* 2 row))) (projected (fx+ heap 16))
-         (repeat-h (fx+ (fx+ 140 row) (fx* 2 width))))
+  (let* ((max-pk (dbt/DB-I61-MAX)) (acc (qr/AccPkRange 1 max-pk)) (probe (qr/AccPk 1)) (pk (list 0)) (twice (list 1 1))
+         (all (qr/QPredTrue)) (one (qr/PageAll 1)) (bud (qr/qry-default-budget)) (row (fx+ 272 width))
+         (heap (fx+ 128 (fx* 2 row))) (projected (fx+ heap 16)) (repeat-h (fx+ (fx+ 140 row) (fx* 2 width))))
     (and (check-steps
-           (((res/Ok r) (qr/qry-exec snap sid 2 acc all nil nil one bud))
-            (:check (fx= (qr/qryresult-heap-charged r) heap))
-            (:check (qr/qryresult-has-more r))
+           (((res/Ok r) (query2 snap acc all nil nil one bud))
+            (:check (and (fx= (qr/qryresult-heap-charged r) heap) (qr/qryresult-has-more r)))
             ((dbt/DbText s) (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1)))
            (fx= (len s) width))
-         (expect (res/Ok r) (qr/qry-exec snap sid 2 acc all nil pk one (qr/make-qrybudget 1000000 projected 64))
+         (expect (res/Ok r) (query2 snap acc all nil pk one (qr/make-qrybudget 1000000 projected 64))
            (and (fx= (qr/qryresult-heap-charged r) projected) (fx= (qr/qryresult-next-pk r) 1)
                 (fx= (vec-len (dbt/dbrow-vals (car (qr/qryresult-rows r)))) 1)))
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 2 acc all nil pk one (qr/make-qrybudget 1000000 (fx- projected 1) 64))
-           t)
+         (over-p (query2 snap acc all nil pk one (qr/make-qrybudget 1000000 (fx- projected 1) 64)))
          ;; A point probe also meters the span. Repeating the text column costs a second encoded row of both cells.
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil pk one (qr/make-qrybudget 10000 (fx+ 143 row) 1))
-           t)
-         (expect (res/Ok r)
-           (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil (list 1 1) one (qr/make-qrybudget 10000 repeat-h 1))
+         (over-p (query2 snap probe all nil pk one (qr/make-qrybudget 10000 (fx+ 143 row) 1)))
+         (expect (res/Ok r) (query2 snap probe all nil twice one (qr/make-qrybudget 10000 repeat-h 1))
            (fx= (qr/qryresult-heap-charged r) repeat-h))
-         (expect (res/Err (qr/QryWorkLimit)) (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil (list 1 1) one
-                                                          (qr/make-qrybudget 10000 (fx- repeat-h 1) 1))
-           t)
-         (match (qr/qry-exec snap sid 2 acc (qr/QPredGt 0 (dbt/DbInt 63)) nil pk one bud)
+         (over-p (query2 snap probe all nil twice one (qr/make-qrybudget 10000 (fx- repeat-h 1) 1)))
+         (match (query2 snap acc (qr/QPredGt 0 (dbt/DbInt 63)) nil pk one bud)
            ((res/Err (qr/QryWorkLimit)) (fx> width 65535))
            ((res/Ok r) (and (fx= (qr/qryresult-next-pk r) max-pk) (fx< width 65536))) (_ nil))
          ;; after + 1 would wrap and require two probes instead of just the final key.
-         (expect (res/Ok r) (qr/qry-exec snap sid 2 acc all nil pk (qr/PagePkCursor t max-pk 1)
-                                         (qr/make-qrybudget 1000000 (fx+ 144 row) 64))
+         (expect (res/Ok r) (query2 snap acc all nil pk (qr/PagePkCursor t max-pk 1)
+                                    (qr/make-qrybudget 1000000 (fx+ 144 row) 64))
            (and (null (qr/qryresult-rows r)) (not (qr/qryresult-has-more r)))))))
 
-;; Open ADRS v2 directly to exercise lazy reads without crossing the write log's frame limit.
+;; Open ADRS v2 directly to exercise lazy reads without crossing the write log's frame limit. The last row has the
+;; signed database maximum as its key.
 (def- wide-segment-ok ((width i64)) -> bool
   (check-steps
-    (((res/Ok cr) (en/eng-create (list (mk-tbl2 width)) 1 2 2 33554432 524288 1 "SALT0001"))
-     (:let* (e (en/createresult-engine cr))
-           (s (en/engine-pub-snap e))
-           (text (rep-str-loop "x" width ""))
-           (rs (wide-rows (if (fx= width 4900) 2999 63) text (list (mk-row2 (dbt/DB-I61-MAX) text))))
-           (pay (ok-str (rsv/row-seg-encode-v2 (en/dbsnap-schema-bytes s) (list (cd/make-adrstablerows 2 rs)))))
-           (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (en/dbsnap-schema-fp s) 1 0 0 1 (len pay) 1)))
-     ((res/Ok bytes) (sg/adms-encode hdr pay))
-     ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) e 1 bytes)))
-    (let ((snap (en/engine-pub-snap loaded)))
-      (if (fx= width 4900)
-        ;; Only the last row qualifies, but all 3,000 payloads would have to be decoded.
-        (expect (res/Err (qr/QryWorkLimit))
-          (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccScan) (qr/QPredGt 0 (dbt/DbInt 2999))
-                                                         nil (list 0) (qr/PageAll 1) (qr/qry-default-budget))
-          t)
-        (wide-pages-ok snap width)))))
+    (((res/Ok cr) (create (mk-tbl2 width) 33554432))
+     (:let ((e (en/createresult-engine cr)) (s (en/engine-pub-snap e)) (text (rep-str "x" width ""))
+            (last (list (mk-row2 (dbt/DB-I61-MAX) text)))
+            (rs (gen 1 (if (fx= width 4900) 2999 63) (lambda (k) (mk-row2 k text)) last))
+            (pay (v2-of (en/dbsnap-schema-bytes s) 2 rs))))
+     ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) e 1 (rows-adms (en/dbsnap-schema-fp s) pay)))
+     (:let ((snap (en/engine-pub-snap loaded)))))
+    (if (fx= width 4900)
+      ;; Only the last row qualifies, but all 3,000 payloads would have to be decoded.
+      (over-p (query2 snap (qr/AccScan) (qr/QPredGt 0 (dbt/DbInt 2999)) nil (list 0) (qr/PageAll 1)
+                      (qr/qry-default-budget)))
+      (wide-pages-ok snap width))))
 
 ;; Three local schemas: a 64 KiB title, notes with unbounded bodies, and four unbounded text fields.
 (def- tiny-table ((n i64)) -> val/MobileTable
-  (let* ((id (dbt/make-coldef "id" 'i64 nil "")) (title (dbt/make-coldef "title" 'str nil ""))
-         (body (dbt/make-coldef "body" 'str nil "")) (u (val/col-limit-none)) (bound (val/col-limit-bytes 65536))
-         (cols (cond ((fx= n 2) (list id title)) ((fx= n 3) (list id title body))
-                     (t (list id title body (dbt/make-coldef "a" 'str nil "") (dbt/make-coldef "b" 'str nil "")))))
-         (ids (cond ((fx= n 2) (vec 1 2)) ((fx= n 3) (vec 1 2 3)) (t (vec 1 2 3 4 5))))
-         (lims (cond ((fx= n 2) (vec u bound)) ((fx= n 3) (vec u bound u)) (t (vec u u u u u)))))
-    (val/make-mobiletable (dbt/make-tableschema 2 "notes" 1 "id" cols nil 'local) ids lims (val/SyncLocal) nil 0)))
+  (let ((u (val/col-limit-none)) (title (col "title" 'str nil)) (body (col "body" 'str nil))
+        (a (col "a" 'str nil)) (b (col "b" 'str nil)))
+    (cond ((fx= n 2) (table 2 "notes" (list title) (vec 1 2) (vec u (val/col-limit-bytes 65536))))
+          ((fx= n 3) (table 2 "notes" (list title body) (vec 1 2 3) (vec u (val/col-limit-bytes 65536) u)))
+          (t (table 2 "notes" (list title body a b) (vec 1 2 3 4 5) (vec u u u u u))))))
 
 ;; Use the normal write path so both the resident delta and checkpoint have identical tiny rows.
-(def- tiny-ops ((n i64) (pk i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-  (if (fx= pk 0) acc
-    (let* ((id (dbt/DbInt pk)) (x (dbt/DbText "x"))
-           (vs (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))
-      (tiny-ops n (fx- pk 1) (cons (cd/OpPut 2 (dbt/make-dbrow pk vs)) acc)))))
+(def- tiny-put ((n i64) (pk i64)) -> cd/WriteOp
+  (let ((id (dbt/DbInt pk)) (x (dbt/DbText "x")))
+    (cd/OpPut 2 (dbt/make-dbrow pk (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))))
 
 ;; Check page contents and continuation under the default budget, not just status 0.
 (def- tiny-page ((snap en/DbSnap) (acc qr/AccessPath) (cols (list i64)) (lim i64) (more bool)) -> bool
-  (expect (res/Ok r)
-    (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc (qr/QPredTrue) nil cols (qr/PageAll lim) (qr/qry-default-budget))
+  (expect (res/Ok r) (query2 snap acc (qr/QPredTrue) nil cols (qr/PageAll lim) (qr/qry-default-budget))
     (let ((rows (qr/qryresult-rows r)))
       (and (fx= (len rows) lim) (fx= (qr/qryresult-next-pk r) lim) (equal (qr/qryresult-has-more r) more)
-           (equal (dbt/dbrow-vals (car rows)) (if (cdr cols) (vec (dbt/DbInt 1) (dbt/DbText "x"))
-                                                 (vec (dbt/DbInt 1))))))))
+           (equal (dbt/dbrow-vals (car rows))
+                  (if (cdr cols) (vec (dbt/DbInt 1) (dbt/DbText "x")) (vec (dbt/DbInt 1))))))))
 
 ;; Four unbounded columns still cost only the 35 stored bytes of the row.
 (def- tiny-queries ((snap en/DbSnap) (n i64)) -> bool
@@ -829,51 +534,46 @@
           ((fx= n 3) (tiny-page snap range (list 0 1) 20 t))
           (t (and (tiny-page snap (qr/AccPk 1) id 1 nil) (tiny-page snap (qr/AccPkRange 1 1) id 1 nil)
                   (tiny-page snap (qr/AccScan) id 50 nil)
-                  (expect (res/Ok r) (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccPk 1) (qr/QPredTrue) nil nil
-                                                  (qr/PageAll 1) (qr/make-qrybudget 10000 419 1))
+                  (expect (res/Ok r) (query2 snap (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 1)
+                                             (qr/make-qrybudget 10000 419 1))
                     (fx= (len (qr/qryresult-rows r)) 1)))))))
 
-;; Commit n rows of table 2 with a width-byte text in batches that fit one log frame.
-(def- fill-rows ((eng en/Engine) (n i64) (text str) (batch i64) (acc (list cd/WriteOp))) -> (? en/Engine)
-  (if (fx= n 0) (if (null acc) eng (commit-ops-opt eng acc))
-    (let ((ops (cons (cd/OpPut 2 (mk-row2 n text)) acc)))
-      (if (fx< (len ops) batch) (fill-rows eng (fx- n 1) text batch ops)
-        (let ((e (commit-ops-opt eng ops))) (if (null e) nil (fill-rows e (fx- n 1) text batch nil)))))))
+;; Commit rows lo + 1..n of table 2 with the given text from the top down, batch writes at a time after those in acc.
+(def- fill ((e en/Engine) (n i64) (lo i64) (text str) (batch i64) (acc (list cd/WriteOp)))
+    -> (res/Result en/Engine en/EngErr)
+  (cond ((fx= n lo) (commit-ops e acc))
+        ((fx< (len acc) batch) (fill e (fx- n 1) lo text batch (cons (cd/OpPut 2 (mk-row2 n text)) acc)))
+        (t (match (commit-ops e acc) ((res/Ok e1) (fill e1 n lo text batch nil)) ((res/Err err) (res/Err err))))))
 
 ;; Return the same rows as three engines: in memory, after a published checkpoint, and reopened from its segment.
-(def- lifecycle ((cr en/CreateResult) (live (? en/Engine))) -> (list en/Engine)
-  (if (null live) nil
-    (check-steps
-      (((res/Ok ck) (en/eng-ckpt-start live 1 268435456))
-       ((res/Ok written) (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck)))
-       ((res/Ok mp) (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)))
-       ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) live 1 (en/ckptstartresult-seg-bytes ck)))
-       ((res/Ok ready) (en/eng-finish-open-phase loaded)))
-      (list live (en/manifestpubresult-engine mp) ready))))
-
-;; Run the tiny-page queries on every engine of one lifecycle.
-(def- tiny-all ((es (list en/Engine)) (n i64)) -> bool
-  (or (null es) (and (tiny-queries (en/engine-pub-snap (car es)) n) (tiny-all (cdr es) n))))
+;; Any failure returns no engine, which every caller rejects.
+(def- lifecycle ((cr en/CreateResult) (filled (res/Result en/Engine en/EngErr))) -> (list en/Engine)
+  (check-steps
+    (((res/Ok live) filled)
+     ((res/Ok ck) (en/eng-ckpt-start live 1 268435456))
+     ((res/Ok written) (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck)))
+     ((res/Ok mp) (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)))
+     ((res/Ok loaded) (load-segment (en/createresult-genesis-bytes cr) live 1 (en/ckptstartresult-seg-bytes ck)))
+     ((res/Ok ready) (en/eng-finish-open-phase loaded)))
+    (list live (en/manifestpubresult-engine mp) ready)))
 
 ;; Checkpoint the committed rows, recover the segment into a fresh engine, then repeat the same queries.
 (def- tiny-reopen-ok ((n i64)) -> bool
-  (expect (res/Ok cr) (en/eng-create (list (tiny-table n)) 1 2 2 8388608 524288 1 "SALT0001")
-    (let ((es (lifecycle cr (commit-ops-opt (en/createresult-engine cr) (tiny-ops n (if (fx= n 2) 200 50) nil)))))
-      (and (fx= (len es) 3) (tiny-all es n)))))
+  (expect (res/Ok cr) (create (tiny-table n) 8388608)
+    (let* ((ops (gen 1 (if (fx= n 2) 200 50) (lambda (pk) (tiny-put n pk)) nil))
+           (es (lifecycle cr (commit-ops (en/createresult-engine cr) ops))))
+      (and (fx= (len es) 3) (all-of es (lambda (e) (tiny-queries (en/engine-pub-snap e) n)))))))
 
 ;; The query succeeds with exactly heap bytes and n rows ending at key last, and fails with one byte less.
 (def- exact-p ((snap en/DbSnap) (acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey)) (cols (list i64))
                (page qr/PageSpec) (heap i64) (n i64) (last i64)) -> bool
-  (let ((sid (qr/make-snapid 1 1)))
-    (and (expect (res/Ok r) (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 heap 3000))
-           (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (len (qr/qryresult-rows r)) n)
-                (fx= (qr/qryresult-next-pk r) last)))
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 (fx- heap 1) 3000))
-           t)
-         ;; Under the default 4 MiB, tiny rows always pass and genuinely wide tables always fail.
-         (match (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 4194304 3000))
-           ((res/Err (qr/QryWorkLimit)) (fx> heap 4194304)) ((res/Ok _) (fx<= heap 4194304)) (_ nil)))))
+  (and (expect (res/Ok r) (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 heap 3000))
+         (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (len (qr/qryresult-rows r)) n)
+              (fx= (qr/qryresult-next-pk r) last)))
+       (over-p (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 (fx- heap 1) 3000)))
+       ;; Under the default 4 MiB, tiny rows always pass and genuinely wide tables always fail.
+       (match (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 4194304 3000))
+         ((res/Err (qr/QryWorkLimit)) (fx> heap 4194304)) ((res/Ok _) (fx<= heap 4194304)) (_ nil))))
 
 ;; Ceiling of log2(n), counting up from k.
 (def- clog2 ((n i64) (k i64)) -> i64 (if (fx>= (fxshl 1 k) n) k (clog2 n (fx+ k 1))))
@@ -881,65 +581,59 @@
 ;; The plain query charges exactly heap bytes and work units for these keys, and fails with one less of either.
 (def- cost-p ((snap en/DbSnap) (acc qr/AccessPath) (page qr/PageSpec) (heap i64) (work i64) (pks (list i64))
               (more bool)) -> bool
-  (let ((sid (qr/make-snapid 1 1)) (all (qr/QPredTrue)))
-    (and (expect (res/Ok r) (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget work heap 10000))
+  (let ((all (qr/QPredTrue)))
+    (and (expect (res/Ok r) (query2 snap acc all nil nil page (qr/make-qrybudget work heap 10000))
            (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (qr/qryresult-work-charged r) work)
-                (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) pks)
-                (equal (qr/qryresult-has-more r) more)))
-         (expect (res/Err (qr/QryWorkLimit))
-           (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget work (fx- heap 1) 10000))
-           t)
-         (or (fx= work 1)
-             (expect (res/Err (qr/QryWorkLimit))
-               (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget (fx- work 1) heap 10000))
-               t)))))
+                (pks-p (qr/qryresult-rows r) pks) (equal (qr/qryresult-has-more r) more)))
+         (over-p (query2 snap acc all nil nil page (qr/make-qrybudget work (fx- heap 1) 10000)))
+         (over-p (query2 snap acc all nil nil page (qr/make-qrybudget (fx- work 1) heap 10000))))))
 
 ;; An unpaged query over every row charges exactly this work.
 (def- work-p ((snap en/DbSnap) (acc qr/AccessPath) (work i64)) -> bool
-  (expect (res/Ok r) (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc (qr/QPredTrue) nil nil (qr/PageAll 0)
-                                  (qr/make-qrybudget 10000000 134217728 10000))
+  (expect (res/Ok r)
+    (query2 snap acc (qr/QPredTrue) nil nil (qr/PageAll 0) (qr/make-qrybudget 10000000 134217728 10000))
     (fx= (qr/qryresult-work-charged r) work)))
 
 ;; Pages over keys 1..n of rows costing 256 + row bytes reserve and visit only the page and its lookahead: 17 work each.
 (def- page-costs-ok ((snap en/DbSnap) (n i64) (row i64)) -> bool
-  (let ((range (qr/AccPkRange 1 n)) (sid (qr/make-snapid 1 1)) (unit (fx+ 256 row)))
+  (let ((range (qr/AccPkRange 1 n)) (unit (fx+ 256 row)))
     (and (cost-p snap range (qr/PageAll 1) (fx+ 128 (fx* 2 unit)) 34 (list 1) t)
          (cost-p snap range (qr/PagePkCursor t 5 5) (fx+ 128 (fx* 6 unit)) 102 (list 6 7 8 9 10) t)
          ;; A cursor on the first key of the range must seek past it, or the page loses its lookahead.
          (cost-p snap range (qr/PagePkCursor t 1 1) (fx+ 128 (fx* 2 unit)) 34 (list 2) t)
          (cost-p snap range (qr/PagePkCursor t (fx- n 1) 1) (fx+ 128 unit) 17 (list n) nil)
-         (cost-p snap range (qr/PageOffset sid 3 2) (fx+ 128 (fx* 6 unit)) 102 (list 4 5) t))))
+         (cost-p snap range (qr/PageOffset (qr/make-snapid 1 1) 3 2) (fx+ 128 (fx* 6 unit)) 102 (list 4 5) t))))
 
 ;; Every lifecycle state must charge n rows of 16 + width encoded bytes identically on every access path.
 (def- stored-width-ok ((snap en/DbSnap) (n i64) (width i64)) -> bool
-  (let* ((range (qr/AccPkRange 1 n)) (all (qr/QPredTrue)) (page (qr/PageAll 0)) (row (fx+ 16 width))
-         (pair-h (fx+ 12 (fx* 2 width))) (rows-h (fx+ 128 (fx* n (fx+ 256 row)))) (scan-h (fx+ rows-h (fx* n 96)))
-         (sid (qr/make-snapid 1 1)) (count (list (qr/AggCountStar))) (tail (qr/QPredGt 0 (dbt/DbInt (fx- n 1))))
-         (low (qr/make-qrybudget 10000000 (fx+ rows-h 95) 3000)))
+  (let* ((range (qr/AccPkRange 1 n)) (scan (qr/AccScan)) (all (qr/QPredTrue)) (page (qr/PageAll 0)) (one (qr/PageAll 1))
+         (row (fx+ 16 width)) (pair-h (fx+ 12 (fx* 2 width))) (rows-h (fx+ 128 (fx* n (fx+ 256 row))))
+         (scan-h (fx+ rows-h (fx* n 96))) (tail (qr/QPredGt 0 (dbt/DbInt (fx- n 1))))
+         (count (lambda ((heap i64)) -> (res/Result qr/AggResult qr/QryErr)
+                  (qr/qry-exec-agg snap (qr/make-snapid 1 1) 2 range all (list (qr/AggCountStar))
+                                   (qr/make-qrybudget 10000000 heap 3000)))))
     (and (page-costs-ok snap n row)
          (exact-p snap range all nil nil page rows-h n n)
          ;; Unpaged ranges cost 17 work per row. Scans cost 1 to filter, 16 to materialize and the rest to sort keys.
          (work-p snap range (fx* n 17))
-         (work-p snap (qr/AccScan) (fx* n (fx+ 17 (fx* 16 (fx+ 2 (clog2 n 0))))))
-         (exact-p snap (qr/AccScan) all nil nil page scan-h n n)
+         (work-p snap scan (fx* n (fx+ 17 (fx* 16 (fx+ 2 (clog2 n 0))))))
+         (exact-p snap scan all nil nil page scan-h n n)
          ;; Filtered, sorted and one-row pages still pay for every visited row, plus 16 B for a projected key.
-         (exact-p snap (qr/AccScan) tail nil (list 0) (qr/PageAll 1) (fx+ scan-h 16) 1 n)
-         (exact-p snap range tail nil (list 0) (qr/PageAll 1) (fx+ rows-h 16) 1 n)
-         (exact-p snap range all (list (qr/make-sortkey 0 t nil)) nil (qr/PageAll 1) rows-h 1 n)
+         (exact-p snap scan tail nil (list 0) one (fx+ scan-h 16) 1 n)
+         (exact-p snap range tail nil (list 0) one (fx+ rows-h 16) 1 n)
+         (exact-p snap range all (list (qr/make-sortkey 0 t nil)) nil one rows-h 1 n)
          ;; Repeated cells charge their stored text twice. A point read charges one row.
          (exact-p snap range all nil (list 1 1) page (fx+ rows-h (fx* n (if (fx> pair-h 32) pair-h 32))) n n)
          (exact-p snap (qr/AccPk n) all nil nil page (fx+ 384 row) 1 n)
          (exact-p snap (qr/AccPk (fx+ n 1)) all nil nil page 384 0 0)
          ;; The aggregate result adds 96 B per operation.
-         (expect (res/Ok r)
-           (qr/qry-exec-agg snap sid 2 range all count (qr/make-qrybudget 10000000 (fx+ rows-h 96) 3000))
+         (expect (res/Ok r) (count (fx+ rows-h 96))
            (and (fx= (qr/aggresult-heap-charged r) (fx+ rows-h 96))
                 (equal (qr/aggresult-values r) (list (dbt/DbInt n)))))
-         (match (qr/qry-exec-agg snap sid 2 range all count low) ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (over-p (count (fx+ rows-h 95)))
          ;; One page still fits the default budget, whatever the table holds.
-         (expect (res/Ok r) (qr/qry-exec snap sid 2 range all nil nil (qr/PagePkCursor t 5 5) (qr/qry-default-budget))
-           (and (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list 6 7 8 9 10))
-                (qr/qryresult-has-more r))))))
+         (expect (res/Ok r) (query2 snap range all nil nil (qr/PagePkCursor t 5 5) (qr/qry-default-budget))
+           (and (pks-p (qr/qryresult-rows r) (list 6 7 8 9 10)) (qr/qryresult-has-more r))))))
 
 ;; Sum the encoded payload of rmap's rows.
 (def- payload-sum ((ks (list i64)) (rmap (map i64 dbt/DbRow)) (acc i64)) -> i64
@@ -947,168 +641,185 @@
 
 ;; The O(1) overlay row count, payload and live bytes of table 2 match a full enumeration.
 (def- ledger-ok ((e en/Engine)) -> bool
-  (let* ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 2)) (rows (en/tablesnap-all-delta-rows ts)))
+  (let* ((ts (get (en/dbsnap-tables (en/engine-pub-snap e)) 2)) (rows (en/tablesnap-all-delta-rows ts)))
     (and (fx= (en/tablesnap-delta-count ts) (map-len rows))
          (fx= (en/tablesnap-delta-payload ts) (payload-sum (map-keys rows) rows 0))
          (expect (res/Ok all) (en/tablesnap-rows-checked ts) (fx= (map-len all) (en/tablesnap-row-count ts))))))
 
-;; Commit each batch in turn and check the ledger after every one.
+;; Commit each batch in turn and check the ledger before the first and after every one.
 (def- ledger-steps ((e en/Engine) (steps (list (list cd/WriteOp)))) -> bool
-  (or (null steps)
-      (let ((e1 (commit-ops-opt e (car steps)))) (and e1 (ledger-ok e1) (ledger-steps e1 (cdr steps))))))
+  (and (ledger-ok e)
+       (or (null steps) (expect (res/Ok e1) (commit-ops e (car steps)) (ledger-steps e1 (cdr steps))))))
 
-;; Puts of keys lo..hi.
-(def- put-range ((lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-  (if (fx> lo hi) (reverse acc) (put-range (fx+ lo 1) hi (cons (cd/OpPut 2 (mk-row2 lo "overlay")) acc))))
+;; Puts of table 2 keys lo..hi.
+(def- put-range ((lo i64) (hi i64)) -> (list cd/WriteOp)
+  (gen lo hi (lambda (k) (cd/OpPut 2 (mk-row2 k "overlay"))) nil))
 
-;; Deletes of keys lo..hi.
-(def- del-range ((lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-  (if (fx> lo hi) (reverse acc) (del-range (fx+ lo 1) hi (cons (cd/OpDel 2 lo) acc))))
+;; Deletes of table 2 keys lo..hi.
+(def- del-range ((lo i64) (hi i64)) -> (list cd/WriteOp) (gen lo hi (lambda (k) (cd/OpDel 2 k)) nil))
 
 ;; Update and delete segment rows, insert dense and sparse overlay rows, delete both, then restore deleted keys.
 (def- overlay-ledger-ok ((e en/Engine)) -> bool
-  (and (ledger-ok e)
-       (ledger-steps e (list (put-range 1 70 nil) (del-range 60 130 nil) (put-range 1000 1100 nil)
-                             (list (cd/OpPut 2 (mk-row2 -9 "neg")) (cd/OpPut 2 (mk-row2 5000 "far")) (cd/OpDel 2 5000)
-                                   (cd/OpPut 2 (mk-row2 -9 "again")) (cd/OpDel 2 9999))
-                             (del-range 1000 1063 nil) (put-range 60 130 nil) (del-range -9 1100 nil)))))
+  (ledger-steps e (list (put-range 1 70) (del-range 60 130) (put-range 1000 1100)
+                        (list (cd/OpPut 2 (mk-row2 -9 "neg")) (cd/OpPut 2 (mk-row2 5000 "far")) (cd/OpDel 2 5000)
+                              (cd/OpPut 2 (mk-row2 -9 "again")) (cd/OpDel 2 9999))
+                        (del-range 1000 1063) (put-range 60 130) (del-range -9 1100))))
 
 ;; Reopened rows 1..200 hold 10 B. Grow row 7 to 20 B, delete 8 and insert 201 and 202 in the overlay.
 (def- overlay-width-ok ((reopened en/Engine)) -> bool
-  (let ((e (commit-ops-opt reopened
-             (list (cd/OpPut 2 (mk-row2 7 "twenty-byte-payload!")) (cd/OpDel 2 8)
-                   (cd/OpPut 2 (mk-row2 201 "0123456789")) (cd/OpPut 2 (mk-row2 202 "0123456789"))))))
-    (if (null e) nil
-      (let ((snap (en/engine-pub-snap e)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
-        (and (ledger-ok e)
-             (exact-p snap (qr/AccPk 7) all nil nil page (fx+ 384 36) 1 7)
-             (exact-p snap (qr/AccPk 8) all nil nil page 384 0 0)
-             ;; Three overlay keys, then 52 rows. The upper key excludes 202 after the segment is exhausted.
-             (exact-p snap (qr/AccPkRange 150 201) all nil nil page (fx+ 416 (fx* 52 (fx+ 256 26))) 52 201)
-             (exact-p snap (qr/AccPkRange 201 201) all nil nil page (fx+ 416 (fx+ 256 26)) 1 201)
-             (exact-p snap (qr/AccPkRange 6 9) all nil nil page (fx+ 416 (fx+ (fx* 4 256) (fx+ 36 (fx* 2 26)))) 3 9)
-             ;; A scan reserves all 200 physical rows and its three overlay rows, then 201 live rows.
-             (exact-p snap (qr/AccScan) all nil nil page
-                      (fx+ (fx+ 128 (fx* 201 (fx+ 96 256))) (fx+ (fx* 200 26) (fx+ 36 (fx* 2 26)))) 201 202))))))
-
-;; Check all three states. Only the reopened one has a segment to overlay.
-(def- stored-all ((es (list en/Engine)) (n i64) (width i64)) -> bool
-  (or (null es)
-      (and (stored-width-ok (en/engine-pub-snap (car es)) n width)
-           (or (cdr es) (not (fx= width 10)) (and (overlay-width-ok (car es)) (overlay-ledger-ok (car es))))
-           (stored-all (cdr es) n width))))
+  (expect (res/Ok e)
+    (commit-ops reopened (list (cd/OpPut 2 (mk-row2 7 "twenty-byte-payload!")) (cd/OpDel 2 8)
+                               (cd/OpPut 2 (mk-row2 201 "0123456789")) (cd/OpPut 2 (mk-row2 202 "0123456789"))))
+    (and (ledger-ok e)
+         (all-of
+           (list (cons (qr/AccPk 7) (vec (fx+ 384 36) 1 7)) (cons (qr/AccPk 8) (vec 384 0 0))
+                 ;; Three overlay keys, then 52 rows. The upper key excludes 202 after the segment is exhausted.
+                 (cons (qr/AccPkRange 150 201) (vec (fx+ 416 (fx* 52 (fx+ 256 26))) 52 201))
+                 (cons (qr/AccPkRange 201 201) (vec (fx+ 416 (fx+ 256 26)) 1 201))
+                 (cons (qr/AccPkRange 6 9) (vec (fx+ 416 (fx+ (fx* 4 256) (fx+ 36 (fx* 2 26)))) 3 9))
+                 ;; A scan reserves all 200 physical rows and its three overlay rows, then 201 live rows.
+                 (cons (qr/AccScan)
+                       (vec (fx+ (fx+ 128 (fx* 201 (fx+ 96 256))) (fx+ (fx* 200 26) (fx+ 36 (fx* 2 26)))) 201 202)))
+           (lambda (row)
+             (let ((want (cdr row)))
+               (and (fx= (vec-len want) 3)
+                    (exact-p (en/engine-pub-snap e) (car row) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                             (at want 0) (at want 1) (at want 2)))))))))
 
 ;; Declare bound bytes, store width bytes and compare the charges in memory, or also after a checkpoint and reopen.
+;; Only the reopened engine has a segment to overlay.
 (def- lifecycle-ok ((bound i64) (n i64) (width i64) (batch i64) (reopen bool)) -> bool
-  (expect (res/Ok cr) (en/eng-create (list (mk-tbl2 bound)) 1 2 2 134217728 524288 1 "SALT0001")
-    (let ((live (fill-rows (en/createresult-engine cr) n (rep-str-loop "x" width "") batch nil)))
-      (cond ((null live) nil)
-            (reopen (let ((es (lifecycle cr live))) (and (fx= (len es) 3) (stored-all es n width))))
-            (t (stored-width-ok (en/engine-pub-snap live) n width))))))
+  (expect (res/Ok cr) (create (mk-tbl2 bound) 134217728)
+    (let ((filled (fill (en/createresult-engine cr) n 0 (rep-str "x" width "") batch nil)))
+      (if (not reopen)
+        (expect (res/Ok live) filled (stored-width-ok (en/engine-pub-snap live) n width))
+        (let ((es (lifecycle cr filled)))
+          (and (fx= (len es) 3) (all-of es (lambda (e) (stored-width-ok (en/engine-pub-snap e) n width)))
+               (or (not (fx= width 10)) (and (overlay-width-ok (nth 2 es)) (overlay-ledger-ok (nth 2 es))))))))))
 
 ;; Two 900 kB rows and 9,998 ten-byte rows. Under the default budget, a one-row page visits only the first two.
-(def- wide-first-all ((es (list en/Engine))) -> bool
-  (or (null es)
-      (let ((snap (en/engine-pub-snap (car es))) (range (qr/AccPkRange 1 10000)))
-        (and (cost-p snap range (qr/PageAll 1) 1800672 34 (list 1) t)
-             (expect (res/Ok r) (qr/qry-exec snap (qr/make-snapid 1 1) 2 range (qr/QPredTrue) nil nil (qr/PageAll 1)
-                                             (qr/qry-default-budget))
-               (fx= (qr/qryresult-heap-charged r) 1800672))
-             (wide-first-all (cdr es))))))
+(def- wide-first-p ((snap en/DbSnap)) -> bool
+  (let ((range (qr/AccPkRange 1 10000)) (one (qr/PageAll 1)))
+    (and (cost-p snap range one 1800672 34 (list 1) t)
+         (expect (res/Ok r) (query2 snap range (qr/QPredTrue) nil nil one (qr/qry-default-budget))
+           (fx= (qr/qryresult-heap-charged r) 1800672)))))
 
 ;; With all 10,000 segment rows deleted, a scan still pays 16 work for each hidden row and each tombstone.
 (def- dead-scan-ok ((reopened en/Engine)) -> bool
-  (let ((e (commit-ops-opt reopened (del-range 1 10000 nil))))
-    (if (null e) nil
-      (let ((snap (en/engine-pub-snap e)) (sid (qr/make-snapid 1 1)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
-        (and (ledger-ok e)
-             (expect (res/Err (qr/QryWorkLimit))
-               (qr/qry-exec snap sid 2 (qr/AccScan) all nil nil page (qr/make-qrybudget 1 134217728 1))
-               t)
-             (expect (res/Err (qr/QryWorkLimit)) (qr/qry-exec-agg snap sid 2 (qr/AccScan) all (list (qr/AggCountStar))
-                                                                  (qr/make-qrybudget 319999 134217728 1))
-               t)
-             ;; 128 + 10,000 * 256 + 2 * 900,016 + 9,998 * 26 bytes of decoded segment rows.
-             (cost-p snap (qr/AccScan) page 4620108 320000 nil nil)
-             ;; Bad bounds are reported even when the budget could not pay for the table.
-             (expect (res/Err (qr/QryBadArg))
-               (qr/qry-exec snap sid 2 (qr/AccPkRange 2 1) all nil nil page (qr/make-qrybudget 1 1 1))
-               t))))))
+  (expect (res/Ok e) (commit-ops reopened (del-range 1 10000))
+    (let ((snap (en/engine-pub-snap e)) (scan (qr/AccScan)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
+      (and (ledger-ok e)
+           (over-p (query2 snap scan all nil nil page (qr/make-qrybudget 1 134217728 1)))
+           (over-p (qr/qry-exec-agg snap (qr/make-snapid 1 1) 2 scan all (list (qr/AggCountStar))
+                                    (qr/make-qrybudget 319999 134217728 1)))
+           ;; 128 + 10,000 * 256 + 2 * 900,016 + 9,998 * 26 bytes of decoded segment rows.
+           (cost-p snap scan page 4620108 320000 nil nil)
+           ;; Bad bounds are reported even when the budget could not pay for the table.
+           (expect (res/Err (qr/QryBadArg)) (query2 snap (qr/AccPkRange 2 1) all nil nil page (qr/make-qrybudget 1 1 1))
+             t)))))
 
 ;; Run both 10,000-row checks on one lifecycle.
 (def- wide-first-ok () -> bool
-  (expect (res/Ok cr) (en/eng-create (list (mk-tbl2 1000000)) 1 2 2 134217728 524288 1 "SALT0001")
-    (let* ((text (rep-str-loop "x" 900000 ""))
-           (e (commit-ops-opt (en/createresult-engine cr)
-                (list (cd/OpPut 2 (mk-row2 1 text)) (cd/OpPut 2 (mk-row2 2 text)))))
-           (es (if (null e) nil (lifecycle cr (fill-from e 10000 2 nil)))))
-      (and (fx= (len es) 3) (wide-first-all es) (dead-scan-ok (car (cdr (cdr es))))))))
-
-;; Commit ten-byte rows for keys n down to lo + 1 in batches of 1,000.
-(def- fill-from ((e en/Engine) (n i64) (lo i64) (acc (list cd/WriteOp))) -> (? en/Engine)
-  (cond ((fx= n lo) (commit-ops-opt e acc))
-        ((fx< (len acc) 1000) (fill-from e (fx- n 1) lo (cons (cd/OpPut 2 (mk-row2 n "0123456789")) acc)))
-        (t (let ((e1 (commit-ops-opt e acc))) (if (null e1) nil (fill-from e1 n lo nil))))))
+  (check-steps
+    (((res/Ok cr) (create (mk-tbl2 1000000) 134217728))
+     (:let ((text (rep-str "x" 900000 ""))))
+     ((res/Ok e) (commit-ops (en/createresult-engine cr)
+                             (list (cd/OpPut 2 (mk-row2 1 text)) (cd/OpPut 2 (mk-row2 2 text)))))
+     (:let ((es (lifecycle cr (fill e 10000 2 "0123456789" 1000 nil))))))
+    (and (fx= (len es) 3) (all-of es (lambda (e) (wide-first-p (en/engine-pub-snap e)))) (dead-scan-ok (nth 2 es)))))
 
 ;; Keys 1 and 201..400 leave a gap. In memory, a page pays 16 work for every absent key beyond its reserved rows.
 ;; A segment index skips the gap. An unpaged range reserves its whole span, so all states charge it alike.
-(def- sparse-all ((es (list en/Engine))) -> bool
-  (or (null es)
-      (let ((snap (en/engine-pub-snap (car es))) (one (qr/PageAll 1)) (gap (qr/AccPkRange 1 200)) (live (cdr es)))
-        (and (cost-p snap gap one 666 (if live 3202 34) (list 1) nil)
-             (cost-p snap (qr/AccPkRange 2 200) one 640 (if live 3186 34) nil nil)
-             (cost-p snap (qr/AccPkRange 150 300) one 692 (if live 850 34) (list 201) t)
-             (cost-p snap gap (qr/PageAll 0) 51354 3400 (list 1) nil)
-             (sparse-all live)))))
+(def- sparse-p ((snap en/DbSnap) (live bool)) -> bool
+  (let ((one (qr/PageAll 1)) (gap (qr/AccPkRange 1 200)))
+    (and (cost-p snap gap one 666 (if live 3202 34) (list 1) nil)
+         (cost-p snap (qr/AccPkRange 2 200) one 640 (if live 3186 34) nil nil)
+         (cost-p snap (qr/AccPkRange 150 300) one 692 (if live 850 34) (list 201) t)
+         (cost-p snap gap (qr/PageAll 0) 51354 3400 (list 1) nil))))
 
-;; Build the sparse table and check every state.
+;; Build the sparse table and check every state, of which only the reopened one reads a segment.
 (def- sparse-ok () -> bool
-  (expect (res/Ok cr) (en/eng-create (list (mk-tbl2 64)) 1 2 2 8388608 524288 1 "SALT0001")
-    (let ((es (lifecycle cr (fill-from (en/createresult-engine cr) 400 200
-                                       (list (cd/OpPut 2 (mk-row2 1 "0123456789")))))))
-      (and (fx= (len es) 3) (sparse-all es)))))
+  (check-steps
+    (((res/Ok cr) (create (mk-tbl2 64) 8388608))
+     (:let ((es (lifecycle cr (fill (en/createresult-engine cr) 400 200 "0123456789" 1000
+                                    (list (cd/OpPut 2 (mk-row2 1 "0123456789"))))))))
+     (:check (fx= (len es) 3)))
+    (and (all-of (list (car es) (nth 1 es)) (lambda (e) (sparse-p (en/engine-pub-snap e) t)))
+         (sparse-p (en/engine-pub-snap (nth 2 es)) nil))))
 
-;; One row (id i64, n i64 with limit lim, x f64) as an ADRS v2 payload.
-(def- bounds-row ((adsc str)) -> str
-  (ok-str (rsv/row-seg-encode-v2 adsc
-            (list (cd/make-adrstablerows 3 (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 0.0)))))))))
+;; Group 21: reject a CRC-valid directory entry for table 1 when the schema contains only table 2.
+(def- g-unknown-directory-table () -> bool
+  (check-steps
+    ((:let ((tables (list (mk-tbl2 64)))))
+     ((res/Ok adsc) (cd/adsc-encode 1 tables))
+     ((res/Ok fp) (val/schema-fingerprint tables))
+     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 4 "a"))))))
+     (:let ((forged (patch v2 (bytes-u32-at v2 12) (bytes-u32 1)))))
+     ((res/Ok seg) (sg/adms-encode-v2 (rows-hdr fp 1 (len forged)) forged)))
+    (bad-record-p (rsv/row-seg-open-adms seg))))
 
-;; Schema of bounds-row.
-(def- bounds-schema ((lim val/ColLimit)) -> str
-  (let ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 nil "") (dbt/make-coldef "x" 'f64 nil "")))
-        (none (val/col-limit-none)))
-    (ok-str (cd/adsc-encode 1 (list (val/make-mobiletable (dbt/make-tableschema 3 "bounds" 1 "id" cols nil 'local)
-                                                          (vec 1 2 3) (vec none lim none) (val/SyncLocal) nil 0))))))
+;; Group 22: lazy open accepts the CRC-valid segment. Every full scan must reject its duplicate key.
+(def- g-lazy-duplicate-keys () -> bool
+  (check-steps
+    ((:let ((tables (list (mk-tbl2 64)))
+            (rows (list (mk-row2 4 "a") (mk-row2 5 "b") (mk-row2 6 "c")))))
+     ((res/Ok adsc) (cd/adsc-encode 1 tables))
+     ((res/Ok fp) (val/schema-fingerprint tables))
+     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rows))))
+     (:let ((dir-off (bytes-u32-at v2 12))
+            (pk-off (bytes-u32-at v2 (fx+ dir-off 12)))
+            (offs-off (bytes-u32-at v2 (fx+ dir-off 16)))
+            (last-row (bytes-u32-at v2 (fx+ offs-off 8)))
+            (key5 (u32s (list 5 0)))
+            ;; Skip the u16 column count and the integer tag to patch the row's key column.
+            (forged (patch (patch v2 (fx+ pk-off 16) key5) (fx+ last-row 3) key5))))
+     ((res/Ok seg) (sg/adms-encode-v2 (rows-hdr fp 1 (len forged)) forged))
+     (:let ((crc (bytes-u32-at seg (fx- (len seg) 4)))
+            (opened (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-0-0.adms" crc nil
+                                                    (vv/vv-cache-new 1)))))
+     ((res/Ok pr) (vv/vblkresult-val opened))
+     (:let ((view (cdr pr))
+            (vc (vv/vblkresult-vcache opened))
+            (delta (put (map) 7 (mk-row2 7 "delta")))))
+     (:check (rsv/rowsegview-is-lazy-p view))
+     (:check (bad-record-p (vv/vblkresult-val (rsv/row-seg-range-vcache view 2 4 7 10 vc))))
+     (:check (bad-record-p (vv/vblkresult-val
+                             (rsv/row-seg-range-metered-vcache view 2 delta (map) 4 7 10 10 1024 vc))))
+     (:check (bad-record-p (vv/vblkresult-val (rsv/row-seg-materialize-overlay-vcache view 2 delta (map) vc)))))
+    (bad-record-p (vv/vblkresult-val
+                    (rsv/row-seg-encode-adms-merged-vcache
+                      adsc (list (rsv/make-rowsegsrc 2 view delta (map))) fp 1 2 2 1 vc)))))
 
-;; Put the 64-bit word hi:lo at offset off of the row (12 is n, 21 is x). The point read and both merges, with and without a
-;; delta row, must all keep it when valid, or all report a bad payload. The words are raw because some of them are no i61.
+;; Put the word hi:lo at offset off (12 is n, 21 is x) of a row (id i64, n i64 with limit lim, x f64). The point read and both
+;; merges, with and without a delta row, must all keep it when valid, or all report a bad payload. Some words are no i61.
 (def- bound-p ((lim val/ColLimit) (off i64) (hi i64) (lo i64) (valid bool)) -> bool
   (check-steps
-    ((:let* (adsc (bounds-schema lim)) (v2 (bounds-row adsc)))
+    ((:let ((none (val/col-limit-none))
+            (adsc (adsc-of (table 3 "bounds" (list (col "n" 'i64 nil) (col "x" 'f64 nil)) (vec 1 2 3) (vec none lim none))))
+            (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbReal 0.0))))
+            (row2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbReal 0.0))))
+            (v2 (v2-of adsc 3 (list row1))) (word (u32s (list lo hi)))))
      ((res/Ok vw0) (rsv/row-seg-open-view v2))
-     (:let* (td (rsv/row-seg-find-table vw0 3))
+     (:let ((td (rsv/row-seg-find-table vw0 3))
             (o0 (if (null td) 0 (rsv/rowsegtabledir-data-start td)))
             (o1 (if (null td) 0 (rsv/rowsegtabledir-data-end td)))
-            (raw (patch-u32 (patch-u32 v2 (fx+ o0 off) lo) (fx+ o0 (fx+ off 4)) hi)))
-     ((res/Ok vw) (rsv/row-seg-open-view raw)))
-    (let* ((row2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbReal 0.0))))
-           (got (rsv/row-seg-encode-get-at-span vw 3 1 o0 o1 (vv/vv-cache-new 1)))
-           (same (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (map) (map)))))
-           (more (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (put (map) 2 row2) (map)))))
-           (word (sub raw (fx+ o0 off) (fx+ o0 (fx+ off 8)))))
-      (if valid
-        ;; The reply has 25 bytes before the columns, where the stored row has 2. Reopen the streaming merge too.
-        (and (equal (sub (ok-str got) (fx+ off 23) (fx+ off 31)) word)
-             (equal (ok-str same) raw)
-             (check-steps
-               (((res/Ok mbytes) more)
-                ((res/Ok mvw) (rsv/row-seg-open-view mbytes))
-                (:let* (mtd (rsv/row-seg-find-table mvw 3))
-                       (mo0 (if (null mtd) 0 (rsv/rowsegtabledir-data-start mtd)))
-                       (mo1 (if (null mtd) 0 (rsv/rowsegtabledir-data-end mtd)))))
-               (and (equal (sub mbytes (fx+ mo0 off) (fx+ mo0 (fx+ off 8))) word)
-                    (match (rsv/row-seg-get mvw 3 2) ((res/Ok r) (equal r row2)) (_ nil)))))
-        (and (fx= (cd-err-code got) 3) (fx= (cd-err-code same) 3) (fx= (cd-err-code more) 3))))))
+            (raw (patch v2 (fx+ o0 off) word))))
+     ((res/Ok vw) (rsv/row-seg-open-view raw))
+     (:let ((got (rsv/row-seg-encode-get-at-span vw 3 1 o0 o1 (vv/vv-cache-new 1)))
+            (same (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (map) (map)))))
+            (more (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 3 vw (put (map) 2 row2) (map))))))))
+    (if (not valid)
+      (and (bad-record-p got) (bad-record-p same) (bad-record-p more))
+      ;; The reply has 25 bytes before the columns, where the stored row has 2. Reopen the streaming merge too.
+      (check-steps
+        ((:check (equal (sub (ok-str got) (fx+ off 23) (fx+ off 31)) word))
+         (:check (ok= same raw))
+         ((res/Ok mbytes) more)
+         ((res/Ok mvw) (rsv/row-seg-open-view mbytes))
+         (:let ((mtd (rsv/row-seg-find-table mvw 3))
+                (mo0 (if (null mtd) 0 (rsv/rowsegtabledir-data-start mtd)))))
+         (:check (equal (sub mbytes (fx+ mo0 off) (fx+ mo0 (fx+ off 8))) word)))
+        (ok= (rsv/row-seg-get mvw 3 2) row2)))))
 
 ;; Group 23: both raw-row encoders accept the ends of the i61 range and of the column range, refuse one step beyond, and refuse -0.0.
 (def- g-raw-bounds () -> bool
@@ -1126,28 +837,19 @@
 
 ;; Return 0 when all RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
-  (cond
-    ((not (g-v2-roundtrip-lookup)) 1)
-    ((not (g-v1-compat-and-engine)) 2)
-    ((not (g-overlay-range-merge)) 3)
-    ((not (g-hostile-forged)) 4)
-    ((not (g-hostile-schema-and-budgets)) 5)
-    ((not (g-m5-fused-ckpt-and-wal-parity)) 6)
-    ((not (g-multi-chunk-ckpt-stack)) 7)
-    ((not (g-zero-table-adrs-v2)) 8)
-    ((not (g-v2-text-boundaries)) 9)
-    ((not (wide-segment-ok 20635)) 10)
-    ((not (wide-segment-ok 66560)) 11)
-    ((not (wide-segment-ok 4900)) 12)
-    ((not (tiny-reopen-ok 2)) 13)
-    ((not (tiny-reopen-ok 3)) 14)
-    ((not (tiny-reopen-ok 5)) 15)
-    ((not (and (lifecycle-ok 100000 200 10 200 t) (lifecycle-ok 1000000 200 10 200 t))) 16)
-    ((not (and (lifecycle-ok 4900 3000 4900 500 nil) (lifecycle-ok 4900 900 4900 450 t))) 17)
-    ((not (lifecycle-ok 1000000 64 66560 16 t)) 18)
-    ((not (sparse-ok)) 19)
-    ((not (wide-first-ok)) 20)
-    ((not (g-unknown-directory-table)) 21)
-    ((not (g-lazy-duplicate-keys)) 22)
-    ((not (g-raw-bounds)) 23)
-    (t 0)))
+  (first-failure 1
+    (g-v2-roundtrip-lookup) (g-v1-compat-and-engine) (g-overlay-range-merge) (g-hostile-forged)
+    (g-hostile-schema-and-budgets) (g-m5-fused-ckpt-and-wal-parity) (g-multi-chunk-ckpt-stack) (g-zero-table-adrs-v2)
+    (g-v2-text-boundaries)
+    ;; 10 to 12: wide segments. 13 to 15: tiny rows of two, three and five columns.
+    (wide-segment-ok 20635) (wide-segment-ok 66560) (wide-segment-ok 4900)
+    (tiny-reopen-ok 2) (tiny-reopen-ok 3) (tiny-reopen-ok 5)
+    ;; 16 to 18: stored widths far below and at the declared bound.
+    (and (lifecycle-ok 100000 200 10 200 t) (lifecycle-ok 1000000 200 10 200 t))
+    (and (lifecycle-ok 4900 3000 4900 500 nil) (lifecycle-ok 4900 900 4900 450 t))
+    (lifecycle-ok 1000000 64 66560 16 t)
+    (sparse-ok) (wide-first-ok)
+    ;; 21 and 22: forged CRC-valid ADMS v2 segments.
+    (g-unknown-directory-table) (g-lazy-duplicate-keys)
+    ;; 23: raw row words at and one step beyond each bound.
+    (g-raw-bounds)))
