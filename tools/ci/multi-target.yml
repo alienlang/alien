@@ -1494,6 +1494,10 @@ jobs:
     runs-on: macos-15
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 60
+    env:
+      # One compile proves the native compiler when it gives the object and the binary that it came from, byte for byte. Tags
+      # run all three stages. Every step sees this, because the compiler cache keeps the two kinds of proof apart.
+      DARWIN_ONE_COMPILE: ${{ github.ref_type == 'branch' && '1' || '0' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1825,8 +1829,9 @@ jobs:
           lanes_wait
           exit "$lanes_rc"
 
-      # The Darwin gate's uncached bootstrap verified the Stage-2 == Stage-3 fixed point and stored that Stage-2 in
-      # .build_cache (COMPILER_CACHE_SEED), so the first real `make compiler NO_CACHE=0` must hit without a rebuild.
+      # The Darwin gate's uncached bootstrap proved the fixed point, by Stage-2 == Stage-3 or by one compile (see
+      # DARWIN_ONE_COMPILE above), and stored that compiler in .build_cache (COMPILER_CACHE_SEED), so the first real
+      # `make compiler NO_CACHE=0` must hit without a rebuild.
       - name: Native macOS compiler cache hit
         shell: bash
         run: |
