@@ -1,90 +1,20 @@
 ;;; tests/media/jpeg_enc/cases_wire_mods/restart_huffman.aln -- Huffman table expansion and exact restart interval bit counts.
 
 (module jpeg_enc.cases_wire_mods.restart_huffman
-  (import jpeg_enc.cases_wire_mods.restart_markers :only (be16))
+  (import jpeg_enc.cases_wire_mods.restart_huffman_tables :as tables)
+  (import jpeg_enc.cases_wire_mods.restart_huffman_bits :as bits)
   (export extract-dhts unstuff-loop skip-huff-blk)
-
-  ;; Fills [idx .. hi) of 65536-entry decode LUT with (sym-v << 5) | bl.
-  (def- fill-dec-range! ((idx i64) (hi i64) (ent i64) (lut !i64-vec)) -> !i64-vec
-    (if (fx>= idx hi) lut (fill-dec-range! (fx+ idx 1) hi ent (i64-vec-set lut idx ent))))
-
-  ;; Fills all symbols of length bl for a DHT segment into packed 65536-entry lut.
-  (def- fill-dec-len! ((s str) (off i64) (bl i64) (j i64) (cnt i64) (code i64) (vi i64) (lut !i64-vec))
-    -> !i64-vec
-    (if (fx>= j cnt)
-      lut
-      (let* ((sym-v (byte s (fx+ off (fx+ 21 vi))))
-             (sh (fx- 16 bl))
-             (lo (fxshl code sh))
-             (hi (fx+ lo (fxshl 1 sh)))
-             (ent (fxor (fxshl sym-v 5) bl)))
-        (fill-dec-len! s off bl (fx+ j 1) cnt (fx+ code 1) (fx+ vi 1) (fill-dec-range! lo hi ent lut)))))
-
-  ;; Builds a 65536-entry 16-bit Huffman decode LUT (entry = (sym << 5) | len) from a DHT segment at s[off..].
-  (def- build-dec-tab-loop ((s str) (off i64) (bl i64) (code i64) (vi i64) (lut !i64-vec)) -> i64-vec
-    (if (fx> bl 16)
-      lut
-      (let* ((cnt (byte s (fx+ off (fx+ 4 bl))))
-             ((l1 !i64-vec) (fill-dec-len! s off bl 0 cnt code vi lut)))
-        (build-dec-tab-loop s off (fx+ bl 1) (fxshl (fx+ code cnt) 1) (fx+ vi cnt) l1))))
 
   ;; Extracts the 4 DHT 16-bit decode LUTs (dc0, ac0, dc1, ac1) from a 3-component JPEG.
   (def extract-dhts ((s str) (p i64) (n i64) (d0 i64-vec) (a0 i64-vec) (d1 i64-vec) (a1 i64-vec))
     -> (vec i64-vec)
-    (let ((mk (byte s (fx+ p 1)))
-          (seg-len (be16 s (fx+ p 2))))
-      (cond
-        ((fx= mk 218) (vec d0 a0 d1 a1))
-        ((fx= mk 196)
-         (let ((id (byte s (fx+ p 4)))
-               (lut (build-dec-tab-loop s p 1 0 0 (i64-vec-make 65536 0)))
-               (np (fx+ p (fx+ 2 seg-len))))
-           (cond
-             ((fx= id 0) (extract-dhts s np n lut a0 d1 a1))
-             ((fx= id 16) (extract-dhts s np n d0 lut d1 a1))
-             ((fx= id 1) (extract-dhts s np n d0 a0 lut a1))
-             (t (extract-dhts s np n d0 a0 d1 lut)))))
-        (t (extract-dhts s (fx+ p (fx+ 2 seg-len)) n d0 a0 d1 a1)))))
+    (tables/extract-dhts s p n d0 a0 d1 a1))
 
   ;; Unstuffs entropy bytes s[p..end) into a u8-vec for exact interval-0 bit counting.
   (def unstuff-loop ((s str) (p i64) (end i64) (out !u8-vec) (oi i64)) -> (values u8-vec i64)
-    (if (fx>= p end)
-      (values out oi)
-      (let ((b (byte s p)))
-        (if (fx= b 255)
-          (unstuff-loop s (fx+ p 2) end (u8-vec-set out oi 255) (fx+ oi 1))
-          (unstuff-loop s (fx+ p 1) end (u8-vec-set out oi b) (fx+ oi 1))))))
-
-  ;; Peeks 16 bits MSB-first from unstuffed buffer u[0..n) at bit position bit-pos.
-  (def- peek16 ((u u8-vec) (n i64) (bit-pos i64)) -> i64
-    (let* ((bi (fxshr bit-pos 3))
-           (bo (fxand bit-pos 7))
-           (b0 (if (fx< bi n) (u8-vec-ref u bi) 255))
-           (b1 (if (fx< (fx+ bi 1) n) (u8-vec-ref u (fx+ bi 1)) 255))
-           (b2 (if (fx< (fx+ bi 2) n) (u8-vec-ref u (fx+ bi 2)) 255))
-           (w (fxor (fxor (fxshl b0 16) (fxshl b1 8)) b2)))
-      (fxand (fxshr w (fx- 8 bo)) 65535)))
-
-  ;; Advances bit-pos through AC symbols of one Huffman-coded 8x8 block.
-  (def- skip-huff-ac ((u u8-vec) (n i64) (k i64) (p i64) (ac-lut i64-vec)) -> i64
-    (if (fx>= k 64)
-      p
-      (let* ((ae (i64-vec-ref ac-lut (peek16 u n p)))
-             (sym-v (fxshr ae 5))
-             (al (fxand ae 31))
-             (p1 (fx+ p al)))
-        (cond
-          ((fx= sym-v 0) p1)
-          ((fx= sym-v 240) (skip-huff-ac u n (fx+ k 16) p1 ac-lut))
-          (t (let ((r (fxshr sym-v 4))
-                   (sz (fxand sym-v 15)))
-               (skip-huff-ac u n (fx+ k (fx+ r 1)) (fx+ p1 sz) ac-lut)))))))
+    (bits/unstuff-loop s p end out oi))
 
   ;; Advances bit-pos through one Huffman-coded 8x8 block (DC + AC) and returns new bit-pos.
   (def skip-huff-blk ((u u8-vec) (n i64) (bp i64) (dc-lut i64-vec) (ac-lut i64-vec)) -> i64
-    (let* ((de (i64-vec-ref dc-lut (peek16 u n bp)))
-           (dcat (fxshr de 5))
-           (dl (fxand de 31)))
-      (skip-huff-ac u n 1 (fx+ bp (fx+ dl dcat)) ac-lut)))
-
+    (bits/skip-huff-blk u n bp dc-lut ac-lut))
 )

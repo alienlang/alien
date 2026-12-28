@@ -1,0 +1,48 @@
+;;; tests/media/w5_camera/cases_b_mods/oracles_filter_run.aln -- Runs filter-frame on padded frames and compares every byte with the scalar reference.
+
+(module w5_camera.cases_b_mods.oracles_filter_run
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_filter :as mfilt)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_b_mods.oracles_filter_reference :only (ref-filter-px))
+  (export run-6stage-oracle)
+
+  ;; Verifies every output byte of 6-stage filter-frame against ref-filter-px (padded strided src with nonzero off).
+  (def- check-6stage-rows ((src u8-vec) (soff i64) (sstride i64) (out u8-vec) (w i64) (h i64)
+                          (ch i64) (seed i64) (y i64) (x i64)) -> bool
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x w) (check-6stage-rows src soff sstride out w h ch seed (fx+ y 1) 0))
+      (t (let* ((si (fx+ (fx+ soff (fx* y sstride)) (fx* x ch)))
+                (di (fx+ (fx* y (fx* w ch)) (fx* x ch)))
+                (r (u8-vec-ref src si))
+                (g (u8-vec-ref src (fx+ si 1)))
+                (b (u8-vec-ref src (fx+ si 2))))
+           (bind ((er i64) (eg i64) (eb i64)) (ref-filter-px r g b x y w h seed)
+             (if (and (fx= (u8-vec-ref out di) er)
+                      (fx= (u8-vec-ref out (fx+ di 1)) eg)
+                      (fx= (u8-vec-ref out (fx+ di 2)) eb)
+                      (or (fx= ch 3) (fx= (u8-vec-ref out (fx+ di 3)) (u8-vec-ref src (fx+ si 3)))))
+               (check-6stage-rows src soff sstride out w h ch seed y (fx+ x 1))
+               nil))))))
+
+  ;; Runs 6-stage byte-exact oracle on format fmt ('rgb8 or 'rgba8) at w x h with nonzero offset and padded stride.
+  (def run-6stage-oracle ((w i64) (h i64) (fmt sym) (off i64) (pad i64)
+                           (fl mf/FrameLimits) (pl mf/PipelineLimits)) -> bool
+    (let* ((ch (if (eq fmt 'rgb8) 3 4))
+           (stride (fx+ (fx* w ch) pad))
+           (buf (h/synth-u8 (fx+ off (fx* h stride)) (fx+ (fx* w 97) ch)))
+           (stages (list (mfilt/FilterBrightness 11)
+                         (mfilt/FilterContrast 300)
+                         (mfilt/FilterSaturation 200)
+                         (mfilt/color-matrix-stage 270 10 -4 128 -6 250 12 -256 8 -12 260 0)
+                         (mfilt/FilterVignette 160 48 256)
+                         (mfilt/FilterGrain 24 91))))
+      (match (mf/frame-make w h fmt (h/u8v1 buf) (vec (mf/plane-make 0 off stride ch w h ch)) fl)
+        ((res/Err _) nil)
+        ((res/Ok fr)
+         (match (mfilt/filter-frame fr stages fl pl)
+           ((res/Err _) nil)
+           ((res/Ok fo) (check-6stage-rows buf off stride (mf/frame-buffer fo 0) w h ch 91 0 0)))))))
+)
