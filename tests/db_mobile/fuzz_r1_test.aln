@@ -316,12 +316,18 @@
 (def- core-select-cb ((st core/CoreState) (sl i64) (prefix str)) -> (? (pair core/CoreState (pair str bool)))
   (let ((o (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
     (if (null o) nil (core-out o))))
-;; Status of req on core handle h through the entry point behind adm_exec_into_r1, or -1 for an ABI error.
-(def- core-select-code ((h i64) (qbuf int) (rbuf int) (req str)) -> i64 !ffi
+
+;; Reply to req on core handle h through the entry point behind adm_exec_into_r1, or nil for an ABI error.
+(def- core-select-reply ((h i64) (qbuf int) (rbuf int) (req str)) -> (? pr/Msg) !ffi
   (let* ((_w (ffi-write-bytes qbuf (len req) req))
          (n (flib/r1-adm-exec-into-fast h qbuf (len req) rbuf 4096 core-step-cb core-select-cb
               core/core-fast-stage-write sc/emit-write-ok-spec)))
-    (if (fx< n 20) -1 (pr/msg-code (dec-resp (ffi-read-str rbuf n))))))
+    (if (fx< n 20) nil (dec-resp (ffi-read-str rbuf n)))))
+
+;; Status of req, or -1 for an ABI error.
+(def- core-select-code ((h i64) (qbuf int) (rbuf int) (req str)) -> i64 !ffi
+  (let ((reply (core-select-reply h qbuf rbuf req))) (if (null reply) -1 (pr/msg-code reply))))
+
 ;; Reject each corrupted byte in a nonempty interval, including with the outer CRC recomputed.
 (def- select-refused-p ((h i64) (qbuf int) (rbuf int) (req str) (i i64) (end i64)) -> bool !ffi
   (and (fx< i end)
@@ -339,14 +345,75 @@
                   (fx= (core-select-code h qbuf rbuf req) (sc/STATUS-OK)))))
     (and (fx= (flib/r1-adm-close h) 0) ok)))
 
-;; Production OP-OPEN-SELECT refuses damaged slot-0 and slot-1 frames instead of only leaving the fast path.
+;; Encode a valid manifest with one genesis segment and one log, varying the fields used in slot selection.
+(def- select-manifest ((gen i64) (budget i64) (salt str)) -> pr/Mv
+  (let* ((segs (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (sg/ADMS-MIN-BYTES) 0 0 0 0)))
+         (logs (list (sg/make-logentry 1 "log-1.adml" salt 1 0)))
+         (man (sg/make-manifest gen (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) budget
+                "0123456789abcdef0123456789abcdef" 1 0 0 1 nil segs logs)))
+    (match (sg/admn-encode man)
+      ((res/Ok raw) (pr/MvBytes raw))
+      ((res/Err _) (error "FAIL: osel-manifest-encode")))))
+
+;; Reject each flipped frame header or CRC byte, including with the outer CRC recomputed for header damage.
+(def- select-damage-refused-p ((h i64) (qbuf int) (rbuf int) (req str) (i i64) (end i64)) -> bool !ffi
+  (or (fx>= i end)
+      (let ((bad (flip-byte req i 64)))
+        (and (fx> (core-select-code h qbuf rbuf bad) (sc/STATUS-OK))
+             (or (fx>= i 131103)
+                 (fx> (core-select-code h qbuf rbuf (seal-crc (sub bad 0 131103))) (sc/STATUS-OK)))
+             (select-damage-refused-p h qbuf rbuf req (fx+ i 1) end)))))
+
+;; Check the winning slot and generation in an OK OP-OPEN-SELECT reply.
+(def- select-picked-p ((reply (? pr/Msg)) (slot i64) (gen i64)) -> bool
+  (and (not (null reply)) (fx= (pr/msg-code reply) (sc/STATUS-OK))
+       (let ((xs (sc/mv-as-list (pr/msg-body reply))))
+         (and (not (null xs)) (fx> (vec-len xs) 0)
+              (let ((hdr (sc/mv-as-list (vec-ref xs 0))))
+                (and (not (null hdr)) (fx>= (vec-len hdr) 2)
+                     (equal (sc/mv-as-int (vec-ref hdr 0)) slot)
+                     (equal (sc/mv-as-int (vec-ref hdr 1)) gen)))))))
+
+;; A bad outer CRC rejects the frame. After resealing, an intact slot can still be selected.
+(def- select-manifest-damage-p ((st core/CoreState) (qbuf int) (rbuf int) (req str) (i i64)) -> bool !ffi
+  (or (fx>= i 31)
+      (let* ((bad (flip-byte req i 64)) (h (flib/r1-adm-open st))
+             (ok (and (fx> (core-select-code h qbuf rbuf bad) (sc/STATUS-OK))
+                      (select-picked-p (core-select-reply h qbuf rbuf (seal-crc (sub bad 0 131103))) 1 2))))
+        (and (fx= (flib/r1-adm-close h) 0) ok
+             (select-manifest-damage-p st qbuf rbuf req (fx+ i 1))))))
+
+;; Two full slots exercise frame validation, conflicting ties, and selection with the newer slot in either position.
+(def- select-two-slots-p ((qbuf int) (rbuf int) (st core/CoreState)) -> bool !ffi
+  (let* ((older (select-manifest 1 16777216 "salt0001"))
+         (other (select-manifest 1 33554432 "salt0002"))
+         (newer (select-manifest 2 33554432 "salt0002"))
+         (req (enc-req (pr/OP-OPEN-SELECT) (pr/MvList (vec older newer))))
+         (tie (enc-req (pr/OP-OPEN-SELECT) (pr/MvList (vec older other))))
+         (swapped (enc-req (pr/OP-OPEN-SELECT) (pr/MvList (vec newer older))))
+         (h (flib/r1-adm-open st))
+         (h2 (flib/r1-adm-open st)))
+    (and (chk "osel-two-slot-frame-size" (fx= (len req) 131107))
+         (chk "osel-two-slot-frame-header" (select-damage-refused-p h qbuf rbuf req 21 26))
+         (chk "osel-two-slot-manifest-prefix" (select-manifest-damage-p st qbuf rbuf req 26))
+         (chk "osel-two-slot-second-header" (select-damage-refused-p h qbuf rbuf req 65562 65567))
+         (chk "osel-two-slot-frame-crc" (select-damage-refused-p h qbuf rbuf req 131103 131107))
+         (chk "osel-two-slot-newer-slot1" (select-picked-p (core-select-reply h qbuf rbuf req) 1 2))
+         ;; 403 is the wire status for SegSlotConflict.
+         (chk "osel-two-slot-generation-tie" (fx= (core-select-code h2 qbuf rbuf tie) 403))
+         (chk "osel-two-slot-newer-slot0" (select-picked-p (core-select-reply h2 qbuf rbuf swapped) 0 2))
+         (chk "osel-two-slot-close-first" (fx= (flib/r1-adm-close h) 0))
+         (chk "osel-two-slot-close-second" (fx= (flib/r1-adm-close h2) 0)))))
+
+;; Production OP-OPEN-SELECT checks both single-slot positions and frames carrying two full slots.
 (def- test-open-select-refusals () -> bool !ffi
-  (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (none (pr/MvBytes ""))
+  (let* ((qbuf (ffi-alloc-buf 131107)) (rbuf (ffi-alloc-buf 4096)) (none (pr/MvBytes ""))
          (st0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
          (man (pr/MvBytes (list-bytes (cdr (c-call st0 (pr/OP-CREATE) (create-local-body))) 2)))
          (ok (and (chk "osel-refuse-slot0" (select-frame-ok-p qbuf rbuf (mv-list man none)))
-                  (chk "osel-refuse-slot1" (select-frame-ok-p qbuf rbuf (mv-list none man)))))
-         (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
+                  (chk "osel-refuse-slot1" (select-frame-ok-p qbuf rbuf (mv-list none man)))
+                  (select-two-slots-p qbuf rbuf st0)))
+         (_f1 (ffi-free-buf qbuf 131107)) (_f2 (ffi-free-buf rbuf 4096)))
     ok))
 ;; Encode and begin a checkpoint. Publishing is optional for the final downgrade probe.
 (def- downgrade-checkpoint ((st fstep/FullState) (id i64) (publish bool)) -> (pair fstep/FullState str)
