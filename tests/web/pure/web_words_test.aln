@@ -4,7 +4,7 @@
 ;;; each place of texts of all lengths here. The expected answers come from loops over single bytes.
 ;;;   1. HTML text, attributes, user ids, JSON in a script, and addresses with all allowed and some other beginnings.
 ;;;   2. Routes with names of 1 to 6 letters, numbers of up to 20 digits and texts, each with one other byte.
-;;;   3. CSRF tokens with one bit turned, origins of requests, PKCE verifiers, and weights of codings.
+;;;   3. CSRF tokens with one bit turned or of a wrong length, texts of bad cookies, origins of requests, PKCE verifiers, and weights of codings.
 
 (import result :as res)
 (import crypto :as crypto)
@@ -283,6 +283,40 @@
                                               (crypto/base64url-nopad-encode (cat (decoded t1) "x"))))))
     (all-bits secret (decoded t1) 0)))
 
+;; csrf-verify-mac gives nil for a token of any length but 86, also for one that decodes to more than the 64 MiB limit of
+;; a string. For that one it used to raise the error of the limit.
+(def- letters-a ((sb !strbuf) (n i64)) -> !strbuf (if (fx= n 0) sb (letters-a (strbuf-push-str! sb "AAAAAAAA") (fx- n 1))))
+(def- test-csrf-lengths () -> bool
+  (let* ((secret (letters 32)) (no (lambda ((s str)) -> bool (null (mw/csrf-verify-mac secret "session" s))))
+         (good (match (mw/csrf-make-token secret "session" (letters 32)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (long (strbuf-to-str (letters-a (strbuf-new 89478488) 11184811))))
+    (check "a token of 86 characters" (and (fx= (len good) 86) (not (no good))))
+    (check "a token of 85, 87 or 88 characters" (and (no (sub good 0 85)) (no (cat good "A")) (no (cat good "AA"))))
+    (check "a token past the limit" (and (no long) (not (mw/csrf-verify-token secret "session" long))
+                                         (null (mw/csrf-verify-and-remask secret "session" long (letters 32)))))))
+
+;; A cookie whose text is not Base64url gives the error of the general decoder of crypto; a short valid one is truncated.
+(def- cookie-text ((cfg mw/CookieCfg) (s str)) -> bool
+  (check (cat "a cookie with the text " s)
+    (match (mw/cookie-open cfg (cat "k1." s) 2000)
+      ((res/Ok _) nil)
+      ((res/Err e) (equal e (match (crypto/base64url-nopad-decode s) ((res/Err want) want) ((res/Ok _) "cookie: truncated AEAD frame")))))))
+
+;; cookie-text on s with each byte b..255 at every place i.. of s.
+(def- all-cookie-texts ((cfg mw/CookieCfg) (s str) (i i64) (b i64)) -> bool
+  (cond ((fx= i (len s)) t) ((fx= b 256) (all-cookie-texts cfg s (fx+ i 1) 0))
+        (t (cookie-text cfg (with-byte s i b)) (all-cookie-texts cfg s i (fx+ b 1)))))
+
+;; Texts with 0, 2, 3 and 1 characters after the last group of four, one with several errors, and the four errors by name.
+(def- test-cookie-texts () -> bool
+  (let* ((cfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (letters 32)) "a.test" t 3600 "Lax"))
+         (says (lambda ((s str) (want str)) -> bool (check want (equal (mw/cookie-open cfg (cat "k1." s) 2000) (res/Err want))))))
+    (all-cookie-texts cfg "Zm9vYmFy" 0 0) (all-cookie-texts cfg "Zm9vYmFyZg" 0 0) (all-cookie-texts cfg "Zm9vYmFyZm8" 0 0)
+    (all-cookie-texts cfg "Zm9vY" 0 0) (all-cookie-texts cfg "Zm9.Y.h" 0 0)
+    (says "Zm9vY" "crypto: invalid base64url length") (says "Zm9.Zh" "crypto: invalid base64 character")
+    (says "Zm9vZ." "crypto: invalid base64url character") (says "Zm9vZh" "crypto: non-canonical base64url padding")
+    (says (cat (letters 4001) ".") "crypto: invalid base64url character")))
+
 ;; Every byte at the first, a middle and the last place of a PKCE verifier: letters, digits and four signs (RFC 7636).
 (def- all-verifiers ((b i64)) -> bool
   (or (fx= b 256)
@@ -340,6 +374,8 @@
     (all-names rs 1 0)
     (test-odd-paths rs))
   (test-csrf)
+  (test-csrf-lengths)
+  (test-cookie-texts)
   (test-origin)
   (other-methods (list "HEAD" "POST" "DELETE") (list "." ".." "a"))
   (all-verifiers 0)

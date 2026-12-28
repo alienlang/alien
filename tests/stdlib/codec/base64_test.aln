@@ -182,13 +182,18 @@
        (b64/pem-secret-label? "PRIVATE KEY") (b64/pem-secret-label? "EC PRIVATE KEY")
        (not (b64/pem-secret-label? "PUBLIC KEY")) (not (b64/pem-secret-label? "CERTIFICATE")) (not (b64/pem-secret-label? ""))))
 
+;; The error of crypto/base64url-nopad-decode for a number that base64url-nopad-check-ct gives.
+(def- refusal ((why i64)) -> str
+  (cond ((fx= why 1) "crypto: invalid base64url length") ((fx= why 2) "crypto: invalid base64 character")
+        ((fx= why 3) "crypto: invalid base64url character") ((fx= why 4) "crypto: non-canonical base64url padding") (t "none")))
+
 ;; True when the Base64url decoder for secrets and the check of 16-byte IDs agree on s with the general decoders of
-;; base64 and crypto. The callers used the one of crypto before.
+;; base64 and crypto, and base64url-nopad-check-ct with the error of the one of crypto, which the callers used before.
 (def- url-same? ((s str)) -> bool
-  (let ((got (b64/base64url-nopad-decode-ct s)) (id (b64/base64url-id16-ct? s)))
+  (let ((got (b64/base64url-nopad-decode-ct s)) (id (b64/base64url-id16-ct? s)) (why (b64/base64url-nopad-check-ct s)))
     (match (b64/base64url-nopad-decode s)
-      ((res/Ok want) (and (not (null got)) (equal got want) (equal id (fx= (len want) 16)) (equal (cr/base64url-nopad-decode s) (res/Ok want))))
-      ((res/Err _) (and (null got) (not id) (res/err-p (cr/base64url-nopad-decode s)))))))
+      ((res/Ok want) (and (not (null got)) (equal got want) (equal id (fx= (len want) 16)) (fx= why 0) (equal (cr/base64url-nopad-decode s) (res/Ok want))))
+      ((res/Err _) (and (null got) (not id) (equal (cr/base64url-nopad-decode s) (res/Err (refusal why))))))))
 
 ;; url-same? on s with each byte value i..255 at every position p.. of s.
 (def- url-byte-sweep ((i i64) (p i64) (s str)) -> bool
@@ -206,12 +211,29 @@
         (and (equal e (b64/base64url-nopad-encode raw)) (equal e (cr/base64url-nopad-encode raw)) (url-same? e) (url-size-sweep (fx+ n 1) hi)))))
 
 ;; The Base64url codec for secrets against the general ones: every byte in every position of texts of 2 to 23 characters,
-;; every length up to 200 characters, and sizes around the buffer boundaries.
+;; every length up to 200 characters, texts with two or three errors at once, and sizes around the buffer boundaries.
 (def- ct-url-tests () -> bool
   (let ((text (b64/base64url-nopad-encode (make-bytes-loop 0 150 9 (strbuf-new 150)))))
     (and (url-byte-sweep 0 0 "Zg") (url-byte-sweep 0 0 "Zm8") (url-byte-sweep 0 0 "Zm9v") (url-byte-sweep 0 0 "Zm9vYmFy")
          (url-byte-sweep 0 0 "Zm9v_-Fy-w") (url-byte-sweep 0 0 "ABCDEFGHIJKLMNOPQRSTUQ") (url-byte-sweep 0 0 "abcdefghijklmnopqrstuvw")
+         (url-byte-sweep 0 0 "Zm9vY") (url-byte-sweep 0 0 "Zm9.Yh") (url-byte-sweep 0 0 "Zm9vYm.vZ.9") (url-byte-sweep 0 0 "Zm9vYmFyZm9vY.h")
          (url-prefix-sweep 0 text) (url-size-sweep 0 200) (url-size-sweep 1022 1026) (url-size-sweep 65534 65538))))
+
+;; n characters 'A' and then tail. Unlike the result of cat, a buffer may hold more than 64 MiB.
+(def- fill-a ((sb !strbuf) (n i64)) -> !strbuf
+  (cond ((fx>= n 8) (fill-a (strbuf-push-str! sb "AAAAAAAA") (fx- n 8))) ((fx> n 0) (fill-a (strbuf-push-byte! sb 65) (fx- n 1))) (t sb)))
+(def- as ((n i64) (tail str)) -> str (strbuf-to-str (strbuf-push-str! (fill-a (strbuf-new (fx+ n (len tail))) n) tail)))
+
+;; True when base64url-nopad-check-ct gives why for s, and the decoder refuses s.
+(def- refused? ((s str) (why i64)) -> bool
+  (and (fx= (b64/base64url-nopad-check-ct s) why) (null (b64/base64url-nopad-decode-ct s))))
+
+;; 89478486 characters decode to the limit of 64 MiB. Past it a bad text is still refused rather than reported as too
+;; long, whatever is wrong with it. crypto_builtin_guard_test checks the limit error, and that no output is stored.
+(def- ct-url-limit-tests () -> bool
+  (and (refused? (as 89478489 "") 1) (refused? (as 89478492 ".") 1) (refused? (as 89478479 ".AAAAAAAA") 2)
+       (refused? (as 89478487 ".") 2) (refused? (as 89478489 ".") 3) (refused? (as 89478489 "B") 4) (refused? (as 89478486 "B") 4)
+       (fx= (b64/base64url-nopad-check-ct (as 89478487 "")) 0) (fx= (b64/base64url-nopad-check-ct (as 89478488 "")) 0)))
 
 ;; Run all pure RFC 4648 Base64/Base64url conformance, corruption, boundary, and differential parity checks.
 (def main () -> str
@@ -229,4 +251,5 @@
     ((not (large-tests)) "FAIL: large 65 KiB round trip")
     ((not (ct-codec-tests)) "FAIL: constant-time codec differs from the table codec")
     ((not (ct-url-tests)) "FAIL: Base64url codec for secrets differs from the general codecs")
+    ((not (ct-url-limit-tests)) "FAIL: Base64url codec for secrets past its limit")
     (t "ALL_TESTS_PASSED")))
