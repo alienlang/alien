@@ -79,7 +79,7 @@
          (imp (read-file "ext/ml/rt_vulkan_ops.c"))
          (disp (read-file "ext/ml/rt_vulkan_dispatch.c"))
          (mdisp (read-file "ext/ml/rt_metal_dispatch.h"))
-         (mleaf (read-file "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln"))
+         (mleaf (read-file "ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln"))
          (mtl (read-file "ext/ml/rt_metal_ops.h"))
          (bad (p10-forbidden-hit (p10-vk-files)))
          (s0 (p10-check st "Vulkan sources: zero Vulkan SDK / NDK / shaderc / glslang headers, no -lvulkan"

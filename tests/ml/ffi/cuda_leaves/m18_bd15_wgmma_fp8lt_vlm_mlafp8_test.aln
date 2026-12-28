@@ -2,8 +2,8 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_bd15_wgmma_fp8lt_vlm_mlafp8_test.aln
 ;;; Comprehensive certification test for Burn-Down Wave BD15:
 ;;;   - ext/ml/rt_ffi_sm90a_wgmma.h + ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln
-;;;   - ext/ml/rt_ffi_fp8_lt.h      + ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln
-;;;   - ext/ml/rt_cuda_vlm.h        + ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln
+;;;   - ext/ml/rt_ffi_fp8_lt.h      + ext/ml/kernels/rt_wave_mods/rt_w4d_quant_fp8_leaves.aln
+;;;   - ext/ml/rt_cuda_vlm.h        + ext/ml/kernels/rt_wave_mods/rt_w4d_vlm_vit_rl_leaves.aln
 ;;;   - ext/ml/rt_cuda_mla_fp8.h    + ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
 ;;;
 ;;; Gate 1: Dual-target (x86-64-none ELF64 + aarch64-none ELF64 & Mach-O64) ABI audit,
@@ -41,8 +41,8 @@
 ;; Leaf module descriptors: (src qdef tag fp-flag).
 (def- bd15-leaf-specs () -> (list (list str))
   (list (list "ext/ml/kernels/rt_cuda_mods/rt_w10_wgmma_leaves.aln" "auto" "w10_wg" "1")
-        (list "ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qfp8" "1")
-        (list "ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr" "1")
+        (list "ext/ml/kernels/rt_wave_mods/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qfp8" "1")
+        (list "ext/ml/kernels/rt_wave_mods/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr" "1")
         (list "ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" "w4e_cuda" "0")))
 
 ;; Builds one leaf for target/format (optionally emitting C header via --emit-header).

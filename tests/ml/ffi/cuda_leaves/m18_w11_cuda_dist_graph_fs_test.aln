@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln
 ;;; Comprehensive 4-gate freestanding leaf certification test for Wave 11-Hopper-CUDA-Dist-Graph:
-;;;   - ext/ml/kernels/rt_w11_optim_etbe_leaves.aln    (20 GLOBAL HIDDEN w11_oe_* exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w11_optim_etbe_leaves.aln    (20 GLOBAL HIDDEN w11_oe_* exports)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_w11_dist_graph_leaves.aln    (27 GLOBAL HIDDEN w11_dg_* exports)
-;;;   - ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln  (17 GLOBAL HIDDEN w11_fk_* exports)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w11_fp8_kv_graph_leaves.aln  (17 GLOBAL HIDDEN w11_fk_* exports)
 ;;; Total: 64 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
 ;;;   Gate 1: Fail-closed #error guards on all 7 headers without W11 macro + prior-wave precedence.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) Pure-Alien binary
@@ -407,9 +407,9 @@
 
 ;; Gate 2: dual-target ELF64 + Mach-O64 audits, dead-export check, .so leak check, and host-matched objects.
 (def- gate2-audit-and-build! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
-  (let* ((soe "ext/ml/kernels/rt_w11_optim_etbe_leaves.aln")
+  (let* ((soe "ext/ml/kernels/rt_wave_mods/rt_w11_optim_etbe_leaves.aln")
          (sdg "ext/ml/kernels/rt_cuda_mods/rt_w11_dist_graph_leaves.aln")
-         (sfk "ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln")
+         (sfk "ext/ml/kernels/rt_wave_mods/rt_w11_fp8_kv_graph_leaves.aln")
          (o-oe (sh/path-join tmp "rt_w11_optim_etbe_leaves.o"))
          (o-dg (sh/path-join tmp "rt_w11_dist_graph_leaves.o"))
          (o-fk (sh/path-join tmp "rt_w11_fp8_kv_graph_leaves.o"))

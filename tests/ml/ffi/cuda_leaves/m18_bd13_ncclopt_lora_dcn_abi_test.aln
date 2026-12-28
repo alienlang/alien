@@ -3,7 +3,7 @@
 ;;; Clang trapping UBSan (incl. float-divide-by-zero), and 50-mutant campaign for Wave BD13:
 ;;;   - ext/ml/rt_nccl_opt.h      + ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln
 ;;;   - ext/ml/rt_cuda_lora.h     + ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
-;;;   - ext/ml/rt_cuda_dcn_prod.h + ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln
+;;;   - ext/ml/rt_cuda_dcn_prod.h + ext/ml/kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln
 ;;; Set ALIEN_ML_BD13_MUTANTS=1 to run the full 50-mutant GCC SSP + Valgrind + Clang UBSan gate.
 
 (import sh :as sh)
@@ -1439,31 +1439,31 @@
     (list "lora-hdr-sgmv-drop-base" "rt_cuda_lora.h"
           "rt_lora_pack_slot(&ds[4], (expand && base_id) ? rt_lookup_handle(st, base_id) : NULL);"
           "rt_lora_pack_slot(&ds[4], NULL);")
-    ;; 36..43: ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln
-    (list "dcn-leaf-schema-bwd-opt" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    ;; 36..43: ext/ml/kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln
+    (list "dcn-leaf-schema-bwd-opt" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(call-leaf w4c_dcn_put_tok out 5 2 0)"
           "(call-leaf w4c_dcn_put_tok out 5 1 0)")
-    (list "dcn-leaf-mt-cnt-offset" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-mt-cnt-offset" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(put-u64! out 96 (+ wcnt 16380))"
           "(put-u64! out 96 wcnt)")
-    (list "dcn-leaf-ws-grow-align" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-ws-grow-align" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(return (bit-and (+ nf 65535) -65536))"
           "(return nf)")
-    (list "dcn-leaf-ws-cap-allow" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-ws-cap-allow" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           (cat "(if (!= is_cap 0) (return -2))\n"
                "            (let ((nf i64 (call-leaf w4c_dcn_ws_grow_pf opf part_floats)))")
           (cat "(if (= is_cap 99) (return -2))\n"
                "            (let ((nf i64 (call-leaf w4c_dcn_ws_grow_pf opf part_floats)))"))
-    (list "dcn-leaf-ws-reuse-live-graph" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-ws-reuse-live-graph" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(if (= ulive 0)\n                  (progn (set! reuse j) (break))"
           "(if (= 0 0)\n                  (progn (set! reuse j) (break))")
-    (list "dcn-leaf-ws-33rd-slot" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-ws-33rd-slot" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(if (< n_ws 32)\n              (progn (put-u64! out 0 2) (put-u64! out 8 n_ws)"
           "(if (<= n_ws 32)\n              (progn (put-u64! out 0 2) (put-u64! out 8 n_ws)")
-    (list "dcn-leaf-ws-evict-wrong-act" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-ws-evict-wrong-act" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(if (>= dead 0)\n              (progn (put-u64! out 0 3) (put-u64! out 8 dead)"
           "(if (>= dead 0)\n              (progn (put-u64! out 0 1) (put-u64! out 8 dead)")
-    (list "dcn-leaf-attn-bwd-acc-drop" "kernels/rt_w4c_qwen3_dcn_leaves.aln"
+    (list "dcn-leaf-attn-bwd-acc-drop" "kernels/rt_wave_mods/rt_w4c_qwen3_dcn_leaves.aln"
           "(put-u64! out 224 (bit-and fl 4294967295))"
           "(put-u64! out 224 0)")
     ;; 44..50: ext/ml/rt_cuda_dcn_prod.h

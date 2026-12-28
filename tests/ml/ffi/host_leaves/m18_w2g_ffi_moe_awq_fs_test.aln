@@ -3,8 +3,8 @@
 ;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, nm -u / .so symbol-leak,
 ;;; and Clang UBSan host-integration suite for Wave 2 Lane D freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_w2g_ffi_leaves.aln (w2gf_as_*)
-;;;   - ext/ml/kernels/rt_w2g_moe_leaves.aln (w2gm_as_*)
-;;;   - ext/ml/kernels/rt_w2g_pretrain_leaves.aln (w2gp_as_*)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w2g_moe_leaves.aln (w2gm_as_*)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w2g_pretrain_leaves.aln (w2gp_as_*)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln (w2ga_as_*)
 
 (import sh :as sh)
@@ -2505,11 +2505,11 @@
                                        "xa-w2gf-layout-src,xa-w2gf-codec-src,xa-w2gf-common-src,xa-w2gf-shampoo-a-src,xa-w2gf-shampoo-b-src,xa-w2gf-wgmma-a-src,xa-w2gf-wgmma-b-src,xa-w2gf-swish-a-src,xa-w2gf-swish-b-src"
                                        "rt_w2g_ffi_leaves.o"))
                               (moe-o (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_w2g_moe_leaves.aln"
+                                       tmp "ext/ml/kernels/rt_wave_mods/rt_w2g_moe_leaves.aln"
                                        "xa-w2gm-layout-src,xa-w2gm-core-a-src,xa-w2gm-core-b-src,xa-w2gm-batch-src,xa-w2gm-ep-src"
                                        "rt_w2g_moe_leaves.o"))
                               (pt-o (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_w2g_pretrain_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_wave_mods/rt_w2g_pretrain_leaves.aln"
                                       "xa-w2gp-layout-src,xa-w2gp-core-src,xa-w2gp-gemm-src,xa-w2gp-norm-src,xa-w2gp-misc-src,xa-w2gp-rope-src,xa-w2gp-emb-src"
                                       "rt_w2g_pretrain_leaves.o"))
                               (awq-o (build-and-audit-leaf!

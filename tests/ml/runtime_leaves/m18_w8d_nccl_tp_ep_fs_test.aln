@@ -1350,8 +1350,8 @@
 
 (def- gate5-size-caps! () -> bool (!io !fs-ro)
   (check-file-caps! (list "ext/ml/kernels/rt_tail_mods/rt_w8d_nccl_tp_ep_leaves_a.aln"
-                          "ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln"
-                          "ext/ml/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln")
+                          "ext/ml/kernels/rt_wave_mods/rt_w8d_nccl_tp_ep_leaves_b.aln"
+                          "ext/ml/kernels/rt_wave_mods/rt_w8d_nccl_tp_ep_leaves_c.aln")
                     1500)
   (print "[PASS] Gate 5: all 3 Wave 8D leaf .aln modules are <= 1,500 LOC")
   t)

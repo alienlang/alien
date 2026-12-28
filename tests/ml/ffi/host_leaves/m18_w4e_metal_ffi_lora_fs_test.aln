@@ -2,7 +2,7 @@
 ;;; tests/ml/ffi/host_leaves/m18_w4e_metal_ffi_lora_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, parity, symbol-visibility, cross-target AArch64 Mach-O, and
 ;;; Clang trapping UBSan test suite for Wave 4 Lane E freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln (Metal dispatch, JBA FFI, SM90A WGMMA, FlashB128)
+;;;   - ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln (Metal dispatch, JBA FFI, SM90A WGMMA, FlashB128)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln (LoRA, MLA FP8, Llama-4, Omni Talker, Sparse24)
 ;;;   - ext/ml/rt_recsys_e2e_leaves.aln (rs_as_emb_name)
 
@@ -988,10 +988,10 @@
                  (drv-aln (sh/path-join tmp "w4e_drv.aln"))
                  (drv-o (sh/path-join tmp "w4e_drv.o"))
                  (drv-exe (sh/path-join tmp "w4e_drv"))
-                 (ok-b (and (build-leaf! ar al vf "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" o1 nil)
+                 (ok-b (and (build-leaf! ar al vf "ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" o1 nil)
                             (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" o2 nil)
                             (build-leaf! ar al vf "ext/ml/rt_recsys_e2e_leaves.aln" "xa-rs-e2e-leaves-src" ors nil)
-                            (build-leaf! ar al vf "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" a1 (list "--target" "aarch64-none" "--format" "macho64"))
+                            (build-leaf! ar al vf "ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" a1 (list "--target" "aarch64-none" "--format" "macho64"))
                             (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" a2 (list "--target" "aarch64-none" "--format" "macho64")))))
             (if (not ok-b)
               1

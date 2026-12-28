@@ -683,9 +683,9 @@
       (sh/with-temp-dir
         "m18_w4d_fs"
         (lambda (tmp)
-          (let* ((b1 (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr.o"))
-                 (b2 (if (car b1) (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qf.o") (cons nil "")))
-                 (b3 (if (car b2) (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_w4d_fa4_shm_rq_leaves.aln" "xa-w4d-fa4-shm-rq-leaves-src" "w4d_fsr.o") (cons nil ""))))
+          (let* ((b1 (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_wave_mods/rt_w4d_vlm_vit_rl_leaves.aln" "xa-w4d-vlm-vit-rl-leaves-src" "w4d_vvr.o"))
+                 (b2 (if (car b1) (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_wave_mods/rt_w4d_quant_fp8_leaves.aln" "xa-w4d-quant-fp8-leaves-src" "w4d_qf.o") (cons nil "")))
+                 (b3 (if (car b2) (build-one-leaf! ar al vf tmp "ext/ml/kernels/rt_wave_mods/rt_w4d_fa4_shm_rq_leaves.aln" "xa-w4d-fa4-shm-rq-leaves-src" "w4d_fsr.o") (cons nil ""))))
             (if (not (and (car b1) (car b2) (car b3)))
               1
               (let* ((objs (list (cdr b1) (cdr b2) (cdr b3)))

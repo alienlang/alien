@@ -708,6 +708,51 @@
     (check! (cat "unexpected W8C archive: " (at members 1) (at members 2))
             (and (fx= (at members 0) 0) (equal (s/split-lines (at members 1)) (w8c-members))))))
 
+;; A symlinked rt_wave_mods folder must fail closed in --batch-w2 and in both shared
+;; Makefile leaf recipes. The canonical temp base keeps host temp symlinks out of the check.
+(def- check-symlinked-wave-mods! ((ar str) (alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (or (sh/realpath-existing dir) dir))
+         (fake (sh/path-join base "wave-link-repo"))
+         (kern (sh/path-join fake "ext/ml/kernels"))
+         (link (sh/path-join kern "rt_wave_mods"))
+         (src (sh/path-join link "rt_w8c_dist_leaves_a.aln"))
+         (out (sh/path-join base "wave-link-out"))
+         (mk (sh/path-join base "wave-link.mk"))
+         (fs-o (sh/path-join out "probe-fs.o"))
+         (w3-o (sh/path-join out "probe-w3.o"))
+         (r-mk (sh/exec-cmd (list "mkdir" "-p" kern out) ""))
+         (r-ln (sh/exec-cmd (list "ln" "-s" (sh/abs-path "ext/ml/kernels/rt_wave_mods") link) ""))
+         (r-cp (sh/exec-cmd (list "cp" "ext/ml/kernels/rt_w3_common_leaves.aln" kern) ""))
+         (_setup (check! "symlinked rt_wave_mods setup"
+                         (and (fx= (at r-mk 0) 0) (fx= (at r-ln 0) 0) (fx= (at r-cp 0) 0))))
+         (rb (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--alien" alien "--batch-w2" "w8c-dist" "--repo-root" fake "--out-dir" out) ""))
+         (_wf (write-file mk (cat (s/replace-all fs-o " " "\\ ") ": " (s/replace-all src " " "\\ ")
+                                  "\n\t$(call ML_BUILD_FS_LEAF_CMD,auto)\n"
+                                  (s/replace-all w3-o " " "\\ ") ": " (s/replace-all src " " "\\ ")
+                                  "\n\t$(call ML_BUILD_W3_LEAF_CMD,auto)\n")))
+         (have-make (fx= (at (sh/exec-cmd (list "make" "--version") "") 0) 0))
+         (rf (if have-make (sh/exec-cmd (list "make" "--no-print-directory" "-f" "Makefile" "-f" mk fs-o) "")
+               (list 0 "" "")))
+         (rw (if have-make (sh/exec-cmd (list "make" "--no-print-directory" "-f" "Makefile" "-f" mk w3-o) "")
+               (list 0 "" "")))
+         (_rm (sys-unlink link)))
+    (check! (cat "--batch-w2 must refuse a symlinked rt_wave_mods folder: " (at rb 2))
+            (and (not (fx= (at rb 0) 0))
+                 (s/contains (at rb 2) "symlinked ancestor directory refused")
+                 (s/contains (at rb 2) "rt_wave_mods")
+                 (not (sh/file-p (sh/path-join out "rt_w8c_dist_leaves_a.o")))))
+    (if have-make
+      (progn
+        (check! (cat "ML_BUILD_FS_LEAF_CMD must refuse a symlinked rt_wave_mods folder: " (at rf 2))
+                (and (not (fx= (at rf 0) 0))
+                     (s/contains (at rf 2) "ERROR: symlinked or missing leaf source refused")))
+        (check! (cat "ML_BUILD_W3_LEAF_CMD must refuse a symlinked rt_wave_mods folder: " (at rw 2))
+                (and (not (fx= (at rw 0) 0))
+                     (s/contains (at rw 2) "ERROR: symlinked or missing leaf source refused"))))
+      (print "[SKIP] symlinked rt_wave_mods Makefile check: make not found"))
+    t))
+
 ;; Certify both targets, cache integrity, guarded archive publication, liveness and visibility.
 (def- gate2-verify! ((cc str) (dir str) (w2-defs (list str))) -> (pair str str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((ar (find-bin "build/alien-run" "alien-run"))
@@ -747,6 +792,7 @@
          (rdd (sh/exec-env cenv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                       "--batch" "w8c-dist" "--out-dir" d-warm "--archive" dd-a) ""))
          (_cdd (check! "refuse .. in --archive" (and (not (fx= (at rdd 0) 0)) (s/contains (at rdd 2) "refused symlinked"))))
+         (_wave (check-symlinked-wave-mods! ar alien dir))
          (rnc (sh/exec-env cenv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                       "--no-cache" "--batch" "w8c-dist" "--out-dir" d-noc) ""))
          (_cnc (check! (cat "--no-cache w8c-dist failed: " (at rnc 2)) (fx= (at rnc 0) 0)))
@@ -1323,9 +1369,9 @@
       (check-file-caps! (cdr fs) cap))))
 
 (def- gate5-caps! () -> bool (!io !fs-ro)
-  (check-file-caps! (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln"
+  (check-file-caps! (list "ext/ml/kernels/rt_wave_mods/rt_w8c_dist_leaves_a.aln"
                           "ext/ml/kernels/rt_tail_mods/rt_w8c_dist_leaves_b.aln"
-                          "ext/ml/kernels/rt_w8c_dist_leaves_c.aln")
+                          "ext/ml/kernels/rt_wave_mods/rt_w8c_dist_leaves_c.aln")
                     1500)
   (print "[PASS] Gate 5: all 3 rt_w8c_dist_leaves_{a,b,c}.aln modules are <= 1,500 LOC")
   t)
