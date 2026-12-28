@@ -1,0 +1,42 @@
+;;; The synthetic TrueType font with short or long loca offsets and kerning.
+
+(module raster.fonts_svg_mods.synthetic_ttf
+  (export make-synthetic-ttf)
+  (import media_stdlib_helpers :only (push-be16 push-be16s push-be32))
+  (import raster.fonts_svg_mods.sfnt_tables :only (mk-simple-glyf mk-compound-glyf mk-head mk-hhea
+          pack-sfnt-records pack-sfnt-bodies))
+
+  ;; Constructs a synthetic .ttf with the supplied cmap and short (0) or long (1) loca.
+  (def make-synthetic-ttf ((loca-fmt i64) (cmap str)) -> str
+    (let* ((g0 (mk-simple-glyf (list 1 1 1 1) (list 100 400 0 -400) (list 0 0 600 0)))
+           (g1 "")
+           (g2 (mk-simple-glyf (list 1 1 1) (list 50 500 -250) (list 0 0 700)))
+           (g3 (mk-simple-glyf (list 0 0 0 0) (list 100 400 0 -400) (list 100 0 500 0)))
+           (g4 (mk-compound-glyf 2 0 0 3 150 50))
+           (o0 0) (o1 (len g0)) (o2 (fx+ o1 (len g1))) (o3 (fx+ o2 (len g2)))
+           (o4 (fx+ o3 (len g3))) (o5 (fx+ o4 (len g4)))
+           (glyf (cat g0 (cat g1 (cat g2 (cat g3 g4)))))
+           ((lb !strbuf) (strbuf-new 24))
+           (loca (if (fx= loca-fmt 0)
+                   (strbuf-to-str (push-be16s lb (list (fxshr o0 1) (fxshr o1 1) (fxshr o2 1)
+                                                       (fxshr o3 1) (fxshr o4 1) (fxshr o5 1))))
+                   (strbuf-to-str (push-be32 (push-be32 (push-be32 (push-be32 (push-be32 (push-be32 lb o0) o1) o2) o3) o4) o5))))
+           ((mb !strbuf) (strbuf-new 8))
+           (maxp (strbuf-to-str (push-be16 (push-be32 mb 65536) 5)))
+           ((hb !strbuf) (strbuf-new 20))
+           (hmtx (strbuf-to-str (push-be16s hb (list 600 50 300 0 650 50 600 50 700 50))))
+           ((kb !strbuf) (strbuf-new 28))
+           (kern (strbuf-to-str
+                   (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 (push-be16 kb 0) 1) 0) 20) 1) 1) 6) 0) 0) 2) 3)))
+           (kern (cat kern (strbuf-to-str (push-be16 (strbuf-new 2) (fxand -80 65535)))))
+           (tabs (list (cons "cmap" cmap) (cons "glyf" glyf) (cons "head" (mk-head loca-fmt))
+                       (cons "hhea" (mk-hhea)) (cons "hmtx" hmtx) (cons "kern" kern)
+                       (cons "loca" loca) (cons "maxp" maxp)))
+           (nt (length tabs))
+           (data-off (fx+ 12 (fxshl nt 4)))
+           ((sb !strbuf) (strbuf-new 1024))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb nt))
+           ((sb !strbuf) (push-be16 sb 128)) ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (pack-sfnt-records tabs data-off sb)))
+      (pack-sfnt-bodies tabs sb))))

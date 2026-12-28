@@ -32,8 +32,10 @@
 (import bench_w4.support :only (EnvPairs make-ctx skip-check tool!))
 (import bench_w4.preflight :only (preflight-tools tools-node))
 (import bench_w4.shim :only (check-js-shim))
-(import bench_w4.cli :only (check-cli-and-parity check-discovery-and-env check-number-oracle check-tmpdir
-                            mock-expected-json mock-worker-source))
+(import bench_w4.cli :only (check-cli-and-parity))
+(import bench_w4.cli_mods.discovery :only (check-discovery-and-env check-tmpdir))
+(import bench_w4.cli_mods.mock_worker :only (mock-expected-json mock-worker-source))
+(import bench_w4.cli_mods.number_oracle :only (check-number-oracle))
 (import bench_w4.files :only (check-closed-stdio check-locked-cwd-loop check-ro-out-preflight
                               check-special-files-and-mode))
 (import bench_w4.signals :only (check-signal-cleanup))
