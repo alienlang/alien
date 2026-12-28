@@ -297,8 +297,8 @@
       (ptx-has sg "  add.u32 %r61, %r59, 0;\n  setp.lt.u32 %p9, %r61, %r2;\n  and.pred %p8, %p9, %p5;\n  mov.f32 %f33, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+0];\n  @%p8 cvt.f32.f16 %f33, %h33;\n  add.u32 %r61, %r59, 1;\n  setp.lt.u32 %p10, %r61, %r2;\n  and.pred %p8, %p10, %p5;\n  mov.f32 %f34, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+2];\n  @%p8 cvt.f32.f16 %f34, %h33;\n  add.u32 %r61, %r59, 8;\n  setp.lt.u32 %p11, %r61, %r2;\n  and.pred %p8, %p11, %p5;\n  mov.f32 %f35, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+16];\n  @%p8 cvt.f32.f16 %f35, %h33;\n  add.u32 %r61, %r59, 9;\n  setp.lt.u32 %p12, %r61, %r2;\n  and.pred %p8, %p12, %p5;\n  mov.f32 %f36, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+18];\n  @%p8 cvt.f32.f16 %f36, %h33;\n  add.u32 %r61, %r59, 16;\n  setp.lt.u32 %p13, %r61, %r2;\n  and.pred %p8, %p13, %p5;\n  mov.f32 %f37, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+32];\n  @%p8 cvt.f32.f16 %f37, %h33;\n  add.u32 %r61, %r59, 17;\n  setp.lt.u32 %p14, %r61, %r2;\n  and.pred %p8, %p14, %p5;\n  mov.f32 %f38, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+34];\n  @%p8 cvt.f32.f16 %f38, %h33;\n  add.u32 %r61, %r59, 24;\n  setp.lt.u32 %p15, %r61, %r2;\n  and.pred %p8, %p15, %p5;\n  mov.f32 %f39, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+48];\n  @%p8 cvt.f32.f16 %f39, %h33;\n  add.u32 %r61, %r59, 25;\n  setp.lt.u32 %p16, %r61, %r2;\n  and.pred %p8, %p16, %p5;\n  mov.f32 %f40, 0f00000000;\n  @%p8 ld.global.nc.u16 %h33, [%rd11+50];\n  @%p8 cvt.f32.f16 %f40, %h33;")
       (ptx-has sg "  add.u32 %r61, %r59, 0;\n  setp.lt.u32 %p9, %r61, %r2;\n  and.pred %p8, %p9, %p5;\n  mov.f32 %f33, 0f00000000;\n  @%p8 ld.global.nc.f32 %f33, [%rd11+0];\n  add.u32 %r61, %r59, 16;\n  setp.lt.u32 %p10, %r61, %r2;\n  and.pred %p8, %p10, %p5;\n  mov.f32 %f34, 0f00000000;\n  @%p8 ld.global.nc.f32 %f34, [%rd11+64];\n  add.u32 %r61, %r59, 32;\n  setp.lt.u32 %p11, %r61, %r2;\n  and.pred %p8, %p11, %p5;\n  mov.f32 %f35, 0f00000000;\n  @%p8 ld.global.nc.f32 %f35, [%rd11+128];\n  add.u32 %r61, %r59, 48;\n  setp.lt.u32 %p12, %r61, %r2;\n  and.pred %p8, %p12, %p5;\n  mov.f32 %f36, 0f00000000;\n  @%p8 ld.global.nc.f32 %f36, [%rd11+192];")))))
 
-;; Run all CPU checks and the standalone optimization gate.
-(def main () -> i64 (!io !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (ptx)
   (gemm)
   (fuse)
@@ -307,7 +307,22 @@
   (retrieval)
   (csr)
   (pool)
-  (mutants)
-  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (mutants))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs-ro !exec !actors !try)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M64_CPU_OPT_HOT_BATCH18_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m64 compiler checks: 8 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M64_CPU_OPT_HOT_BATCH18_IN_PROCESS_OK")
   0)

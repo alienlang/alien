@@ -455,14 +455,25 @@
                                'invalid-lds-access))
     (check "access arch" (bad (p/cdna4-lds-col-bank-conflicts 'gfx90a 40 0 16) 'unknown-arch))))
 
-;; The runner checks both this marker and the returned zero.
-(def main () -> i64 (!io !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool !io
   (fp8)
   (keys)
   (dedup)
   (streams)
   (mfma)
-  (lds)
+  (lds))
+
+;; The runner checks both this marker and the returned zero.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (in-process)
   (opt-gate)
   (print "M59_CDNA4_ROCM7_PLAN_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 !io
+  (print "[SKIP] m59 compiler checks: the @opt-hot gate not run by this entry, only by main")
+  (in-process)
+  (print "M59_CDNA4_ROCM7_PLAN_IN_PROCESS_OK")
   0)

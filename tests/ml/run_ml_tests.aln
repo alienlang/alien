@@ -463,7 +463,8 @@
 
 ;; M0 hot-kernel suites (file . marker): each must end with exactly its marker and a zero exit value.
 ;; m46 comes first so that it lands in the CI part that has already built the alien-ml-rt daemon. m43 has a wall-clock limit
-;; that two copies of it exceed together: in this place its two fast modes fall into the last and the first m0 part.
+;; that two copies of it exceed together: in this place its two fast modes fall into the last and the first m0 part. The
+;; suites after it share the first parts, which belong to the fullest cpu part, so they are the shortest ones.
 (def- m0-strict-suites () -> (list (pair str str))
   (ml-strict-suites
     ("cpu/hot_kernels" "m46_cpu_opt_hot_batch3_test" ok)
@@ -473,24 +474,24 @@
     ("cpu" "m49_bigo_fixes_test" ok)
     ("cpu/hot_kernels" "m51_cpu_opt_hot_batch7_test" ok)
     ("cpu/hot_kernels" "m48_cpu_opt_hot_batch5_test" ok)
-    ("cpu/hot_kernels" "m50_cpu_opt_hot_batch6_test" ok)
-    ("cpu/hot_kernels" "m52_cpu_opt_hot_batch8_test" ok)
     ("cpu/hot_kernels" "m53_cpu_opt_hot_batch9_test" ok)
-    ("cpu" "m43_deferred_ops_test" passed)
     ("cpu/hot_kernels" "m54_cpu_opt_hot_batch10_test" ok)
     ("cpu/hot_kernels" "m55_cpu_opt_hot_batch11_test" ok)
     ("cpu/hot_kernels" "m56_cpu_opt_hot_batch12_test" ok)
     ("cpu/hot_kernels" "m57_cpu_opt_hot_batch13_test" ok)
-    ("cpu" "m58_ocp_mxfp_cdna4_xattn_test" ok)
-    ("cpu" "m59_cdna4_rocm7_plan_test" ok)
     ("cpu/hot_kernels" "m60_cpu_opt_hot_batch14_test" ok)
     ("cpu/hot_kernels" "m61_cpu_opt_hot_batch15_test" ok)
     ("cpu/hot_kernels" "m62_cpu_opt_hot_batch16_test" ok)
-    ("cpu/hot_kernels" "m63_cpu_opt_hot_batch17_test" ok)
     ("cpu/hot_kernels" "m64_cpu_opt_hot_batch18_test" ok)
     ("cpu/hot_kernels" "m65_cpu_opt_hot_batch19_test" ok)
     ("cpu/hot_kernels" "m66_cpu_opt_hot_batch20_test" ok)
-    ("cpu/hot_kernels" "m67_cpu_opt_hot_batch21_test" ok)))
+    ("cpu/hot_kernels" "m67_cpu_opt_hot_batch21_test" ok)
+    ("cpu" "m43_deferred_ops_test" passed)
+    ("cpu/hot_kernels" "m50_cpu_opt_hot_batch6_test" ok)
+    ("cpu/hot_kernels" "m52_cpu_opt_hot_batch8_test" ok)
+    ("cpu" "m58_ocp_mxfp_cdna4_xattn_test" ok)
+    ("cpu" "m59_cdna4_rocm7_plan_test" ok)
+    ("cpu/hot_kernels" "m63_cpu_opt_hot_batch17_test" ok)))
 
 ;; The tally with its check counter set to ord.
 (def- tally-at-ord (tally ord)
@@ -511,6 +512,17 @@
     "m53_cpu_opt_hot_batch9_test"
     "m54_cpu_opt_hot_batch10_test"
     "m55_cpu_opt_hot_batch11_test"
+    "m56_cpu_opt_hot_batch12_test"
+    "m57_cpu_opt_hot_batch13_test"
+    "m58_ocp_mxfp_cdna4_xattn_test"
+    "m59_cdna4_rocm7_plan_test"
+    "m60_cpu_opt_hot_batch14_test"
+    "m61_cpu_opt_hot_batch15_test"
+    "m62_cpu_opt_hot_batch16_test"
+    "m63_cpu_opt_hot_batch17_test"
+    "m64_cpu_opt_hot_batch18_test"
+    "m65_cpu_opt_hot_batch19_test"
+    "m66_cpu_opt_hot_batch20_test"
     "m67_cpu_opt_hot_batch21_test"))
 
 ;; The name of a suite file: its base name without ".aln".
@@ -540,7 +552,7 @@
 ;; Runs one suite of m0-gate-suites in modes. A GC64K row that comes right after the -O2 row runs in the same part, directly
 ;; after it. It uses main-in-process only when this process has just seen that -O2 row pass, and main in every other case.
 ;; o2 says what came before: 'passed, 'not-passed (failed, or not in this part), or nil when it was not an -O2 row. Both rows
-;; keep their two places in the check count, so no other check changes part.
+;; share one place in the check count.
 (def- run-gate-rows ((repo-dir str) (alien str) (file str) (marker str) (modes (list any)) (o2 any) (tally (list i64)))
     -> (list i64) (!io !exec)
   (if (null modes) tally
@@ -553,7 +565,7 @@
                  (vec 'strict-tail last-line "0") (list m) t0)))
       (run-gate-rows repo-dir alien file marker (cdr modes)
         (if (eq m 'o2) (if (fx> (at t1 0) (at tally 0)) 'passed 'not-passed) nil)
-        (if pair-p (tally-at-ord t1 (fx+ (at t1 3) 1)) t1)))))
+        t1))))
 
 ;; Runs each (file . marker) suite in every mode with a strict final-lines check, labelled by its file name.
 (def- run-strict-suites (repo-dir alien rows tally) (!io !exec)

@@ -480,8 +480,8 @@
                                                 '((junk)))) 'err)
                 (eq (car (pat/recognize-rmsnorm "k" 'rmsnorm-silu nil nil nil)) 'err)))))
 
-;; Run all CPU checks and the standalone optimization gate.
-(def main () -> i64 (!io !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (ple-checks)
   (layers-checks)
   (bundle-checks)
@@ -489,7 +489,22 @@
   (jagged-checks)
   (pack-checks)
   (soak-checks)
-  (triton-checks)
-  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (triton-checks))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs-ro !exec !actors !try)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M62_CPU_OPT_HOT_BATCH16_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m62 compiler checks: 8 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M62_CPU_OPT_HOT_BATCH16_IN_PROCESS_OK")
   0)

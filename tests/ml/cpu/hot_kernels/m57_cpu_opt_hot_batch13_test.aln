@@ -359,15 +359,30 @@
                      "d_w_exp_t_1_0" "d_w_exp_t_1_1" "d_w_exp_s_1" "d_w_gate_1_0" "d_w_gate_1_1")
                     82 (25 29) ("out_0" "out_1"))))))
 
-;; Run all CPU checks and the standalone optimization gate.
-(def main () -> i64 (!io !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (keys)
   (dcn-plan)
   (guarded)
   (fused)
   (wire)
   (overlap)
-  (ple-plan)
-  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (ple-plan))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs-ro !exec !actors !try)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M57_CPU_OPT_HOT_BATCH13_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m57 compiler checks: 8 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M57_CPU_OPT_HOT_BATCH13_IN_PROCESS_OK")
   0)
