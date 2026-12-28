@@ -1,0 +1,165 @@
+;;; Host-reduction layouts and rank-ordered arithmetic. Buffer values are bytes,
+;;; including NaNs and signed zeros; they never pass through decimal text.
+(module dist_hostred_codec
+  (export u64-end i64-end word? handle? span? fd? smaller larger ceil-div width chunk-bytes shard
+    counter-offset slot-offset pf-offset shm-bytes numa-range shm-name? setup-record setup-vote setup-name
+    preflight preflight-match? read-le push-le reduce-bytes index vec-at)
+
+  ;; The exclusive bounds also work for the largest representable CUDA addresses.
+  (def u64-end () -> int 18446744073709551616)
+  (def i64-end () -> int 9223372036854775808)
+  (def word? ((x any)) -> bool (and (integerp x) (>= x 0) (< x (u64-end))))
+  (def handle? ((x any)) -> bool (and (word? x) (> x 0)))
+  (def span? ((x any) (n any)) -> bool (and (handle? x) (word? n) (<= (+ x n) (u64-end))))
+  ;; Descriptor zero is valid, unlike CUDA handles and pointers.
+  (def fd? ((x any)) -> bool (and (integerp x) (>= x 0) (< x 2147483648)))
+  (def smaller ((a int) (b int)) -> int (if (< a b) a b))
+  (def larger ((a int) (b int)) -> int (if (> a b) a b))
+  (def ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; RtDtype, not ncclDataType_t. Zero width means unsupported.
+  (def width ((dt int)) -> int (case dt ((0 2) 4) (4 8) ((7 8) 2) (else 0)))
+  ;; The implementation uses S/4 through 2 MiB, S/8 above (not the header overview).
+  (def chunk-bytes ((n int)) -> int
+    (let ((big (> n 2097152)))
+      (smaller 1048576 (larger (if big 131072 65536)
+        (* 65536 (ceil-div (/ n (if big 8 4)) 65536))))))
+  ;; Floor partitioning covers uneven sizes without a multiply-width limit.
+  (def shard ((n int) (r int) (w int)) -> int (/ (* n r) w))
+  ;; C SHM ABI: one rank per counter cache line, 16 one-MiB slots per lane.
+  (def counter-offset ((rank int) (q int)) -> int (+ (* rank 64) (* q 8)))
+  (def slot-offset ((lane int) (slot int)) -> int (+ 4096 (* (+ (* lane 16) slot) 1048576)))
+  (def pf-offset ((seq int) (rank int)) -> int (+ 512 (* (+ (* (mod seq 4) 8) rank) 64)))
+  (def shm-bytes ((w int)) -> int (slot-offset w 16))
+  ;; NUMA striping is contiguous and page aligned; the final rank gets the tail.
+  (def numa-range ((w int) (rank int)) -> (pair int int)
+    (let* ((share (* 4096 (/ 256 w))) (off (* share rank)))
+      (cons off (if (= (+ rank 1) w) (- 1048576 off) share))))
+
+  ;; Local byte-string indices are bounded by the native string limit. Keep
+  ;; this conversion at that boundary, never use it for CUDA addresses.
+  (def index ((x int)) -> i64 (if (fixnump x) x (error "hostred string index out of range")))
+  (def vec-at ((rows vec) (i int)) -> any (at rows (index i)))
+  ;; Read/write fixed little-endian words without narrowing a 64-bit payload.
+  (def read-le ((buf str) (off int) (n int)) -> int
+    (if (= n 0) 0 (+ (byte buf (index off)) (* 256 (read-le buf (+ off 1) (- n 1))))))
+  (def push-le ((out !strbuf) (x int) (n int)) -> !strbuf
+    (if (= n 0) out
+      (let ((b (mod x 256))) (push-le (strbuf-push-byte! out (index b)) (/ (- x b) 256) (- n 1)))))
+  ;; Zero-pad fixed C records including their reserved tail.
+  (def- pad ((buf !strbuf) (n int)) -> !strbuf
+    (if (<= n 0) buf (pad (strbuf-push-byte! buf 0) (- n 1))))
+  (def- push-bytes ((buf !strbuf) (s str) (i int)) -> !strbuf
+    (if (= i (len s)) buf (push-bytes (strbuf-push-byte! buf (byte s (index i))) s (+ i 1))))
+  ;; Reject nested paths and embedded NULs before asking POSIX to open a name.
+  (def- name-tail? ((s str) (i int)) -> bool
+    (or (= i (len s)) (and (not (= (byte s (index i)) 47)) (not (= (byte s (index i)) 0)) (name-tail? s (+ i 1)))))
+  (def shm-name? ((s any)) -> bool
+    (and (stringp s) (> (len s) 10) (< (len s) 64) (string-eq-at s 0 "/alien-hr-") (name-tail? s 10)))
+  ;; RtHrRec: HHR1, rank, ok, phase, NUL-terminated 64-byte field, zero tail.
+  (def setup-record ((rank int) (phase int) (ok bool) (name str)) -> str
+    (let* ((s (if (shm-name? name) name ""))
+           ((b !strbuf) (push-le (strbuf-new 256) 827476040 4)) ((b !strbuf) (push-le b rank 4))
+           ((b !strbuf) (push-le b (if ok 1 0) 4)) ((b !strbuf) (push-le b phase 4)))
+      (strbuf-to-str (pad (push-bytes b s 0) (- 240 (len s))))))
+  ;; -1 malformed, 0 peer fallback, 1 peer ready. A negative vote isn't a protocol error.
+  (def setup-vote ((bytes any) (rank int) (phase int)) -> int
+    (cond ((not (and (stringp bytes) (= (len bytes) 256) (= (read-le bytes 0 4) 827476040)
+                  (= (read-le bytes 4 4) rank) (= (read-le bytes 12 4) phase))) -1)
+      ((= (read-le bytes 8 4) 0) 0) (t 1)))
+  (def- nul-end ((s str) (i int)) -> int
+    (if (or (= i 80) (= (byte s (index i)) 0)) i (nul-end s (+ i 1))))
+  ;; Setup phase 1 reads only the bounded rank-zero name field.
+  (def setup-name ((bytes str)) -> (? str)
+    (if (not (= (len bytes) 256)) nil
+      (let ((end (nul-end bytes 16)))
+        (if (= end 80) nil (let ((s (sub bytes 16 (index end)))) (if (shm-name? s) s nil))))))
+  ;; DistPreflight, 32 bytes: i32 pg/op, i64 seq/count, i32 dtype/op-or-source.
+  (def preflight ((pg int) (op int) (seq int) (count int) (dt int) (red int)) -> str
+    (let* (((b !strbuf) (push-le (strbuf-new 32) pg 4)) ((b !strbuf) (push-le b op 4))
+           ((b !strbuf) (push-le b seq 8)) ((b !strbuf) (push-le b count 8)) ((b !strbuf) (push-le b dt 4)))
+      (strbuf-to-str (push-le b red 4))))
+  ;; Only allgather may negotiate unequal counts. Never ignore the other fields.
+  (def preflight-match? ((a str) (b any) (uneven bool)) -> bool
+    (and (stringp b) (= (len a) 32) (= (len b) 32)
+      (if uneven (and (equal (sub a 0 16) (sub b 0 16)) (equal (sub a 24 32) (sub b 24 32))
+                      (< (read-le b 16 8) (i64-end))) (equal a b))))
+
+  ;; The floating unit only manipulates binary32 encodings. The i64 annotations
+  ;; here cover at most 32 bits, never sizes or addresses.
+  (def- f32-mag ((u i64)) -> i64 (fxand u 2147483647))
+  (def- nan32? ((u i64)) -> bool (fx> (f32-mag u) 2139095040))
+  (def- quiet32 ((u i64)) -> i64 (fxor u 4194304))
+  (def- f32-add ((u i64) (v i64)) -> i64
+    (cond ((nan32? u) (quiet32 u)) ((nan32? v) (quiet32 v))
+      ((and (= (f32-mag u) 2139095040) (= (f32-mag v) 2139095040) (not (= u v))) 4290772992)
+      (t (f64->f32-bits (f64+ (f32-bits->f64 u) (f32-bits->f64 v))))))
+  ;; fmax/fmin semantics: a number beats a NaN; ties give +0 for max, -0 for min.
+  (def- f32-extreme ((u i64) (v i64) (maxp bool)) -> i64
+    (cond ((nan32? u) v) ((nan32? v) u)
+      ((and (= (f32-mag u) 0) (= (f32-mag v) 0)) (if maxp (fxand u v) (fxor u v)))
+      (t (let ((a (f32-bits->f64 u)) (b (f32-bits->f64 v)))
+        (if (if maxp (f64< a b) (f64< b a)) v u)))))
+  ;; FN conversion normally doesn't care about payload; this one must preserve it.
+  (def- widen ((u i64) (dt int)) -> i64
+    (case dt
+      (8 (fxshl u 16))
+      (7 (if (= (fxand u 31744) 31744)
+           (fxor (fxshl (fxand u 32768) 16)
+             (if (= (fxand u 1023) 0) 2139095040 (fxor 2143289344 (fxshl (fxand u 1023) 13))))
+           (f64->f32-bits (f16-bits->f32 u))))
+      (else u)))
+  ;; Round a bounded positive significand to nearest, ties to even.
+  (def- rne ((x i64) (shift i64)) -> i64
+    (let* ((q (fxshr x shift)) (half (fxshl 1 (fx- shift 1)))
+           (rem (fxand x (fx- (fxshl 1 shift) 1))))
+      (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+  (def- f32-to-half ((u i64)) -> i64
+    (let* ((sg (fxand (fxshr u 16) 32768)) (exp (fx- (fxand (fxshr u 23) 255) 127))
+           (mant (fxand u 8388607)) (sig (fxor 8388608 mant)))
+      (cond ((= exp 128) (fxor sg (if (= mant 0) 31744 (fxor 32256 (fxshr mant 13)))))
+        ((> exp 15) (fxor sg 31744)) ((< exp -25) sg)
+        ((>= exp -14) (fxor sg (fx+ (fxshl (fx+ exp 14) 10) (rne sig 13))))
+        (t (fxor sg (rne sig (fx- -1 exp)))))))
+  (def- narrow ((u i64) (dt int)) -> i64
+    (case dt
+      (8 (if (nan32? u) (fxor 64 (fxshr u 16)) (rne u 16)))
+      (7 (f32-to-half u)) (else u)))
+  (def- float-fold ((xs vec) (i int) (off int) (dt int) (op int) (es int) (acc i64)) -> i64
+    (if (= i (len xs)) acc
+      (let* ((b (widen (index (read-le (vec-at xs i) off es)) dt))
+             (value (if (>= op 2) (f32-extreme acc b (= op 2)) (f32-add acc b))))
+        (float-fold xs (+ i 1) off dt op es value))))
+  (def- signed ((x int) (base int)) -> int (if (>= x (/ base 2)) (- x base) x))
+  (def- int-fold ((xs vec) (i int) (off int) (op int) (es int) (base int) (acc int)) -> int
+    (if (= i (len xs)) acc
+      (let* ((b (signed (read-le (vec-at xs i) off es) base))
+             (next (case op (2 (larger acc b)) (3 (smaller acc b))
+                      (else (signed (mod (+ acc b) base) base)))))
+        (int-fold xs (+ i 1) off op es base next))))
+  ;; Integer mean divides the wrapped signed sum, truncating toward zero.
+  (def- reduce-word ((xs vec) (off int) (dt int) (op int) (es int) (scale f64)) -> int
+    (let ((x (read-le (at xs 0) off es)))
+      (if (or (= dt 2) (= dt 4))
+        (let* ((base (if (= dt 2) 4294967296 (u64-end)))
+               (a (int-fold xs 1 off op es base (signed x base))))
+          (if (= op 1) (if (< a 0) (- 0 (/ (- 0 a) (len xs))) (/ a (len xs))) a))
+        (let* ((a (float-fold xs 1 off dt op es (widen (index x) dt)))
+               (b (cond ((or (not (= op 1)) (= (len xs) 1)) a)
+                    ((nan32? a) (quiet32 a))
+                    (t (f64->f32-bits (f64* (f32-bits->f64 a) scale))))))
+          (narrow b dt)))))
+  (def- reduce-loop ((xs vec) (off int) (end int) (dt int) (op int) (es int) (scale f64) (out !strbuf)) -> str
+    (if (= off end) (strbuf-to-str out)
+      (reduce-loop xs (+ off es) end dt op es scale (push-le out (reduce-word xs off dt op es scale) es))))
+  (def- rows? ((xs vec) (i int) (n int)) -> bool
+    (or (= i (len xs)) (let ((x (vec-at xs i))) (and (stringp x) (= (len x) n) (rows? xs (+ i 1) n)))))
+  ;; Reduce per element in rank order, rounding after each FP32 add. AVG then
+  ;; multiplies by the FP32 reciprocal, as in the C host-reduce (not TCP pre-scale).
+  (def reduce-bytes ((xs vec) (dt int) (op int) (n int)) -> (? str)
+    (let ((es (width dt)))
+      (if (and (> es 0) (>= op 0) (<= op 3) (>= n 0) (<= n 1048576)
+            (= (mod n es) 0) (> (len xs) 0) (rows? xs 0 n))
+        (reduce-loop xs 0 n dt op es
+          (f32-bits->f64 (f64->f32-bits (f64/ 1.0 (f64 (len xs))))) (strbuf-new (index n))) nil)))
+)
