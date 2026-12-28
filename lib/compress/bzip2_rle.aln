@@ -20,7 +20,7 @@
   ;; Undo the count mask before RLE, since the count bytes were randomized too.
   (def- derandomize ((s str) (p i64) (left i64) (next i64) (tab i32-vec) (out !strbuf)) -> str
     (if (fx= p (len s)) (strbuf-to-str out)
-      (let* ((k (fx- (if (fx= left 0) (at tab next) left) 1))
+      (let* ((k (fx- (if (fx= left 0) (i32-vec-ref tab next) left) 1))
              (j (if (fx= left 0) (fxand (fx+ next 1) 511) next))
              (b (fxxor (byte s p) (if (fx= k 1) 1 0))))
         (derandomize s (fx+ p 1) k j tab (strbuf-push-byte! out b)))))
@@ -51,85 +51,81 @@
              (hint (if (fx> hint0 1048576) 1048576 hint0)))
         (expand data 0 lim -1 0 (strbuf-new hint)))))
 
-  ;; Finds a homogeneous span of at most 255 bytes, the writer's canonical maximum.
-  (def- run-end ((s str) (p i64) (end i64) (b i64)) -> i64
-    (if (or (fx= p end) (not (fx= (byte s p) b))) p (run-end s (fx+ p 1) end b)))
-
-  ;; Exact 8-byte u64 SWAR 4-run test: true iff b6 != b7 and no 4-byte run exists in b0..b6 (1 load for 7 bytes!).
-  (defmacro no-run4-u56? (w)
-    `(let* ((nr-d1 (u64-xor ,w (u64-shr ,w (u64 8))))
-            (nr-d2 (u64-or nr-d1 (u64-shr nr-d1 (u64 8))))
-            (nr-d3 (u64-or nr-d2 (u64-shr nr-d1 (u64 16))))
-            (nr-lo (u64->fx (u64-and nr-d3 (u64 4294967295))))
-            (nr-z (fxand (fxand (fx- nr-lo 16843009) (fxxor nr-lo -1)) 2155905152)))
-       (and (fx= nr-z 0) (not (fx= (fxand (u64->fx (u64-shr nr-d1 (u64 48))) 255) 0)))))
-
-  ;; Word-wide 7-byte u64 SWAR RLE1 packer: emits 7 bytes in one u56 store whenever no 4-run touches s[p..p+6].
-  (def- pack ((s str) (p i64) (end i64) (out !strbuf)) -> str
+  ;; Finds the first different byte within the writer's current run, seven bytes per full step.
+  (def- run-end ((s str) (p i64) (end i64) (b i64) (word i64)) -> i64
     (cond
-      ((fx= p end) (strbuf-to-str out))
-      ((fx<= (fx+ p 8) end)
-       (let ((w (bytes-u64-at s p)))
-         (if (no-run4-u56? w)
-           (pack s (fx+ p 7) end (strbuf-push-u56! out (u64->fx (u64-and w (u64 72057594037927935)))))
-           (let* ((b0 (fxand (u64->fx (u64-and w (u64 255))) 255))
-                  (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
-                  (q (run-end s (fx+ p 1) limit b0)) (n (fx- q p)))
-             (cond ((fx= n 1) (pack s q end (strbuf-push-byte! out b0)))
-                   ((fx= n 2) (pack s q end (strbuf-push-u16! out (fxor b0 (fxshl b0 8)))))
-                   ((fx= n 3) (pack s q end (strbuf-push-byte! (strbuf-push-u16! out (fxor b0 (fxshl b0 8))) b0)))
-                   (t (pack s q end (strbuf-push-byte! (strbuf-push-u32! out (fx* b0 16843009)) (fx- n 4)))))))))
-      (t
-       (let* ((b (byte s p)) (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
-              (q (run-end s (fx+ p 1) limit b)) (n (fx- q p)))
-         (cond ((fx= n 1) (pack s q end (strbuf-push-byte! out b)))
-               ((fx= n 2) (pack s q end (strbuf-push-u16! out (fxor b (fxshl b 8)))))
-               ((fx= n 3) (pack s q end (strbuf-push-byte! (strbuf-push-u16! out (fxor b (fxshl b 8))) b)))
-               (t (pack s q end (strbuf-push-byte! (strbuf-push-u32! out (fx* b 16843009)) (fx- n 4)))))))))
+      ((fx<= (fx+ p 7) end)
+       (let ((diff (fxxor (bytes-u56-at s p) word)))
+         (if (fx= diff 0) (run-end s (fx+ p 7) end b word)
+           (fx+ p (fxshr (i64-ctz diff) 3)))))
+      ((or (fx= p end) (not (fx= (byte s p) b))) p)
+      (t (run-end s (fx+ p 1) end b word))))
 
-  ;; Encodes a checked source slice without adding any framing (clamping out-of-range bounds safely).
+  ;; True when none of the first four positions can begin a four-byte run.
+  (defmacro four-literals? (diff)
+    `(let* ((nr-d2 (u64-or ,diff (u64-shr ,diff (u64 8))))
+            (nr-d3 (u64-or nr-d2 (u64-shr ,diff (u64 16))))
+            (nr-lo (u64->fx (u64-and nr-d3 (u64 4294967295)))))
+       (fx= (fxand (fxand (fx- nr-lo 16843009) (fxxor nr-lo -1)) 2155905152) 0)))
+
+  ;; Checks up to three more bytes before entering the long-run scanner on the scalar path.
+  (def- short-end ((s str) (p i64) (end i64) (b i64) (n i64)) -> i64
+    (cond
+      ((or (fx= p end) (not (fx= (byte s p) b))) p)
+      ((fx= n 3) (run-end s (fx+ p 1) (if (fx< (fx+ p 252) end) (fx+ p 252) end)
+                          b (fx* b 282578800148737)))
+      (t (short-end s (fx+ p 1) end b (fx+ n 1)))))
+
+  ;; Copy seven literals when offsets six and seven differ, or four if a run may cross that boundary.
+  ;; A run reaching the end of the lookahead needs a word scan only if the next byte still matches.
+  (def- pack ((s str) (p i64) (end i64) (room i64) (out !strbuf)) -> (pair str i64)
+    (cond
+      ((fx= p end) (cons (strbuf-to-str out) p))
+      ((and (fx<= (fx+ p 8) end) (fx>= room 7))
+       (let* ((w (bytes-u64-at s p))
+              (diff (u64-xor w (u64-shr w (u64 8)))))
+         (if (four-literals? diff)
+           (if (fx= (u64->fx (u64-and (u64-shr diff (u64 48)) (u64 255))) 0)
+             (pack s (fx+ p 4) end (fx- room 4) (strbuf-push-u32! out (u64->fx (u64-and w (u64 4294967295)))))
+             (pack s (fx+ p 7) end (fx- room 7) (strbuf-push-u56! out (u64->fx (u64-and w (u64 72057594037927935))))))
+           (let* ((lo (bytes-u56-at s p))
+                  (step (fxand (fxxor lo (fxshr lo 8)) 281474976710655))
+                  (b (fxand lo 255))
+                  (q (if (fx= step 0)
+                         (if (fx= (u64->fx (u64-and (u64-shr diff (u64 48)) (u64 255))) 0)
+                           (let ((next (fx+ p 8)))
+                             (if (and (fx< next end) (fx= (byte s next) b))
+                               (run-end s (fx+ next 1) (if (fx< (fx+ p 255) end) (fx+ p 255) end) b lo)
+                               next))
+                           (fx+ p 7))
+                         (fx+ (fx+ p 1) (fxshr (i64-ctz step) 3))))
+                  (n (fx- q p)))
+             (cond
+               ((fx>= n 4) (pack s q end (fx- room 5)
+                                (strbuf-push-byte! (strbuf-push-u32! out (fxand lo 4294967295)) (fx- n 4))))
+               ((fx= n 1) (pack s q end (fx- room 1) (strbuf-push-byte! out b)))
+               ((fx= n 2) (pack s q end (fx- room 2) (strbuf-push-u16! out (fxand lo 65535))))
+               (t (pack s q end (fx- room 3)
+                        (strbuf-push-byte! (strbuf-push-u16! out (fxand lo 65535)) b))))))))
+      (t
+       (let* ((b (byte s p))
+              (q (short-end s (fx+ p 1) end b 1))
+              (n (fx- q p))
+              (need (if (fx< n 4) n 5)))
+         (if (fx> need room) (cons (strbuf-to-str out) p)
+           (pack s q end (fx- room need)
+                 (cond ((fx= n 1) (strbuf-push-byte! out b))
+                       ((fx= n 2) (strbuf-push-u16! out (fx* b 257)))
+                       ((fx= n 3) (strbuf-push-byte! (strbuf-push-u16! out (fx* b 257)) b))
+                       (t (strbuf-push-byte! (strbuf-push-u32! out (fx* b 16843009)) (fx- n 4))))))))))
+
+  ;; Encodes a checked source slice without adding framing. Four raw bytes produce at most five encoded bytes.
   (def encode ((s str) (start i64) (end i64)) -> str
     (let* ((n (len s))
            (lo (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
-           (hi (cond ((fx< end lo) lo) ((fx> end n) n) (t end))))
-      (if (fx>= lo hi) "" (pack s lo hi (strbuf-new (fx- hi lo))))))
-
-  ;; Word-wide 7-byte u64 SWAR RLE1 packer bounded by rle-cap output bytes, returning (rle-str . next-raw-offset).
-  (def- pack-bounded ((s str) (p i64) (end i64) (olen i64) (rle-cap i64) (out !strbuf)) -> (pair str i64)
-    (cond
-      ((fx= p end) (cons (strbuf-to-str out) p))
-      ((and (fx<= (fx+ p 8) end) (fx<= (fx+ olen 7) rle-cap))
-       (let ((w (bytes-u64-at s p)))
-         (if (no-run4-u56? w)
-           (pack-bounded s (fx+ p 7) end (fx+ olen 7) rle-cap
-                         (strbuf-push-u56! out (u64->fx (u64-and w (u64 72057594037927935)))))
-           (let* ((b0 (fxand (u64->fx (u64-and w (u64 255))) 255))
-                  (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
-                  (q (run-end s (fx+ p 1) limit b0))
-                  (n (fx- q p))
-                  (need (if (fx< n 4) n 5)))
-             (cond
-               ((fx> (fx+ olen need) rle-cap) (cons (strbuf-to-str out) p))
-               ((fx= n 1) (pack-bounded s q end (fx+ olen 1) rle-cap (strbuf-push-byte! out b0)))
-               ((fx= n 2) (pack-bounded s q end (fx+ olen 2) rle-cap (strbuf-push-u16! out (fxor b0 (fxshl b0 8)))))
-               ((fx= n 3) (pack-bounded s q end (fx+ olen 3) rle-cap
-                                        (strbuf-push-byte! (strbuf-push-u16! out (fxor b0 (fxshl b0 8))) b0)))
-               (t (pack-bounded s q end (fx+ olen 5) rle-cap
-                                (strbuf-push-byte! (strbuf-push-u32! out (fx* b0 16843009)) (fx- n 4)))))))))
-      (t
-       (let* ((b (byte s p))
-              (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
-              (q (run-end s (fx+ p 1) limit b))
-              (n (fx- q p))
-              (need (if (fx< n 4) n 5)))
-         (cond
-           ((fx> (fx+ olen need) rle-cap) (cons (strbuf-to-str out) p))
-           ((fx= n 1) (pack-bounded s q end (fx+ olen 1) rle-cap (strbuf-push-byte! out b)))
-           ((fx= n 2) (pack-bounded s q end (fx+ olen 2) rle-cap (strbuf-push-u16! out (fxor b (fxshl b 8)))))
-           ((fx= n 3) (pack-bounded s q end (fx+ olen 3) rle-cap
-                                    (strbuf-push-byte! (strbuf-push-u16! out (fxor b (fxshl b 8))) b)))
-           (t (pack-bounded s q end (fx+ olen 5) rle-cap
-                            (strbuf-push-byte! (strbuf-push-u32! out (fx* b 16843009)) (fx- n 4)))))))))
+           (hi (cond ((fx< end lo) lo) ((fx> end n) n) (t end)))
+           (raw (fx- hi lo)))
+      (if (fx= raw 0) "" (car (pack s lo hi (fx+ raw (fxshr raw 2)) (strbuf-new raw))))))
 
   ;; RLE1-encodes s[start..raw-end) up to rle-cap output bytes, returning (rle-bytes . next-raw-offset).
   (def encode-bounded ((s str) (start i64) (raw-end i64) (rle-cap i64)) -> (pair str i64)
@@ -139,4 +135,4 @@
            (cap (if (fx< rle-cap 5) 5 rle-cap)))
       (if (fx>= lo hi) (cons "" lo)
         (let ((hint (let ((raw (fx- hi lo))) (if (fx< raw cap) raw cap))))
-          (pack-bounded s lo hi 0 cap (strbuf-new hint)))))))
+          (pack s lo hi cap (strbuf-new hint)))))))

@@ -131,10 +131,29 @@
                               (i32-vec-ref tab (fxshr w 24))))))
         (crc-loop8-u8 u (fx+ p 8) end tab (fxand (fxxor a c) 4294967295)))))
 
-  ;; Lightweight nibble-table CRC32 over a borrowed u8-vec slice for tiny blocks (< 256 B) without pulling slicing-by-8.
+  ;; Emits the fixed nibble CRC table as little-endian words at compile time.
+  (def- crc-nibble-bytes ((i i64) (s str)) -> str
+    (if (fx= i 16) s
+      (crc-nibble-bytes (fx+ i 1) (cat s (bytes-u32 (crc-entry (fxshl i 28) 4))))))
+
+  ;; Embeds the tiny-block CRC table so a decode need not allocate or fill it.
+  (defmacro crc-nibbles () (crc-nibble-bytes 0 ""))
+
+  ;; Consumes two nibbles per byte from a borrowed buffer and complements the final checksum.
+  (def- crc-nibble-loop ((u &u8-vec) (p i64) (end i64) (v i64)) -> i64
+    (if (fx= p end) (fxxor v 4294967295)
+      (let* ((b (u8-vec-ref u p))
+             (tab (crc-nibbles))
+             (high (fxxor (fxshr v 28) (fxshr b 4)))
+             (v1 (fxxor (fxand (fxshl v 4) 4294967295) (bytes-u32-at tab (fxshl high 2))))
+             (low (fxxor (fxshr v1 28) (fxand b 15)))
+             (v2 (fxxor (fxand (fxshl v1 4) 4294967295) (bytes-u32-at tab (fxshl low 2)))))
+        (crc-nibble-loop u (fx+ p 1) end v2))))
+
+  ;; Lightweight nibble-table CRC32 over a checked u8-vec slice for tiny blocks.
   (def crc32-u8vec-nibble ((u &u8-vec) (start i64) (end i64)) -> i64
     (if (or (fx< start 0) (fx< end start) (fx> end (u8-vec-len u))) 0
-      (crc-loop4-u8 u start end (crc-table 16) 4294967295)))
+      (crc-nibble-loop u start end 4294967295)))
 
   ;; Computes the block CRC directly over a borrowed u8-vec slice, dispatching on table tier.
   ;; Guards invalid slice bounds and undersized tables (< 16 entries) in O(1) at entry.
@@ -146,22 +165,33 @@
             ((fx>= tn 256) (crc-loop-u8 u start end tab 4294967295))
             (t (crc-loop4-u8 u start end tab 4294967295)))))
 
-  ;; Reverses the low n bits of x to convert between MSB-first and reflected IEEE CRC32 bit order.
+  ;; Reverses the low n bits while generating the byte table at compile time.
   (def- bitrev ((x i64) (n i64) (acc i64)) -> i64
     (if (fx= n 0) acc (bitrev (fxshr x 1) (fx- n 1) (fxor (fxshl acc 1) (fxand x 1)))))
 
-  ;; Populates the 256-byte bit-reversal lookup table for hardware-accelerated Bzip2 CRC32.
-  (def- fill-rev-lut ((i i64) (v !u8-vec)) -> u8-vec
-    (if (fx= i 256) v (fill-rev-lut (fx+ i 1) (u8-vec-set v i (bitrev i 8 0)))))
+  ;; Packs all byte reversals into one immutable constant for the vector lookup.
+  (def- rev-bytes ((i i64) (s str)) -> str
+    (if (fx= i 256) s (rev-bytes (fx+ i 1) (cat s (bytes-byte (bitrev i 8 0))))))
 
   ;; Returns a 256-byte bit-reversal table shared across blocks in a stream.
+  (defmacro rev-lut-bytes () (rev-bytes 0 ""))
+
+  ;; Copies the constant once into the representation used by the hardware CRC path.
   (def make-rev-lut () -> u8-vec
-    (fill-rev-lut 0 (u8-vec-make 256 0)))
+    (u8-vec-copy-str (u8-vec-make 256 0) 0 (rev-lut-bytes)))
+
+  ;; Converts a reflected CRC back to MSB-first byte order using the fixed permutation.
+  (def- reverse-crc ((x i64)) -> i64
+    (let ((lut (rev-lut-bytes)))
+      (fxor (fxor (fxshl (byte lut (fxand x 255)) 24)
+                  (fxshl (byte lut (fxand (fxshr x 8) 255)) 16))
+            (fxor (fxshl (byte lut (fxand (fxshr x 16) 255)) 8)
+                  (byte lut (fxshr x 24))))))
 
   ;; Streams 16 KiB L1-resident bit-reversed chunks through hardware PCLMULQDQ/PMULL crc32-ieee-u8-vec.
   (def- crc32-hw-loop ((u &u8-vec) (p i64) (end i64) (lut &u8-vec) (tmp !u8-vec) (seed i64)) -> i64
     (if (fx>= p end)
-      (bitrev seed 32 0)
+      (reverse-crc seed)
       (let* ((rem (fx- end p)) (take (if (fx< rem 16384) rem 16384))
              ((t1 !u8-vec) (u8-vec-lut256 tmp 0 u p lut take))
              (s1 (crc32-ieee-u8-vec seed t1 0 take)))
