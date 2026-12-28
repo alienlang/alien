@@ -1,0 +1,94 @@
+;;; tests/db_mobile/sync/schema_reopen_state.aln -- Complete logical state of an open database, and its comparison
+;;; with the register store and across every load order.
+
+(module schema_reopen_state
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev eng rep))
+  (import schema_reopen_steps :only (Step must load-name))
+  (export State make-state state-regs state-roots state-clock state-rows state-sver root-text bind-text state-of
+          same-content same-data coherent same-loads)
+
+  ;;; Complete logical state of an open database
+  ;; Every register (`regs`), group binding with row count and digest of every synced table (`roots`), packed clock, every
+  ;; row without trailing nulls (`rows`), and the schema version. A migration changes only the version.
+  (struct State (regs str) (roots str) (clock i64) (rows str) (sver i64))
+  ;; Number of leading values before the trailing nulls.
+  (def- filled ((vs (vec dbt/DbVal)) (n i64)) -> i64
+    (if (fx<= n 0) 0 (match (vec-ref vs (fx- n 1)) ((dbt/DbNull) (filled vs (fx- n 1))) (_ n))))
+  ;; Text of vs[i..n).
+  (def- vals-text ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc (vals-text vs (fx+ i 1) n (cat acc "," (dbt/dbval-key-str (vec-ref vs i))))))
+  ;; Text of all rows of one table.
+  (def- rows-text ((ks (list i64)) (m (map i64 dbt/DbRow)) (acc str)) -> str
+    (if (null ks) acc
+      (let ((vs (dbt/dbrow-vals (get m (car ks))))) (rows-text (cdr ks) m (cat acc (vals-text vs 0 (filled vs (vec-len vs)) ";"))))))
+  ;; Rows of one table snapshot.
+  (def- snap-rows ((ts en/TableSnap)) -> (map i64 dbt/DbRow)
+    (match (en/tablesnap-rows-checked ts) ((res/Ok m) m) ((res/Err _) (error "snap-rows"))))
+  ;; Text of all tables.
+  (def- tables-text ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc str)) -> str
+    (if (null tids) acc
+      (let ((m (snap-rows (get tbls (car tids)))))
+        (tables-text (cdr tids) tbls (rows-text (map-keys m) m (cat acc "|" (cd/u60-to-dec (car tids)) ":"))))))
+  ;; A row count and 120-bit digest are part of both the current and legacy root summaries.
+  (def root-text ((acc str) (count i64) (x rg/RowDigest)) -> str (fx/root-text acc count x t))
+  ;; Row count and digest of every synced table.
+  (def- roots-text ((r sy/SyncReplica) (tids (list i64)) (acc str)) -> str (fx/roots-digest r tids acc t))
+  ;; Text of the group binding.
+  (def bind-text ((r sy/SyncReplica)) -> str
+    (match (sy/syncreplica-bind r)
+      ((sy/BindUnbound) "unbound") ((sy/BindPending g) (cat "pending " (cd/u60-to-dec g)))
+      ((sy/BindConfirmed g) (cat "group " (cd/u60-to-dec g)))))
+  ;; Re-encode register rows at a fixed fingerprint so the schemas can be compared independently.
+  (def state-of ((d Dev)) -> State
+    (let* ((r (rep d)) (snap (en/engine-pub-snap (eng d))) (tbls (en/dbsnap-tables snap)) (bind (bind-text r))
+           (b (fx/need-ok (sp/adrg-encode r) "adrg")) (ck (fx/need-ok (sp/adrg-decode b) "adrg-decode"))
+           (regs (fx/need-ok (sp/adsm-encode 0 "" (sp/regckptpayload-rows ck) "00000000000000000000000000000000") "regs"))
+           (clock (fx/need-ok (rg/hlc-pack (sy/syncreplica-hlc r)) "clock")))
+      (make-state regs (roots-text r (sy/syncreplica-table-ids r) bind) clock (tables-text (map-keys tbls) tbls "")
+                  (en/dbsnap-schema-version snap))))
+  ;; True when both states have the same registers, binding, digests and rows, and b's schema is `migs` migrations newer. Two
+  ;; devices, and an open device and its reopened files, differ in the clock.
+  (def same-content ((a State) (b State) (migs i64)) -> bool
+    (and (equal (state-regs a) (state-regs b)) (equal (state-roots a) (state-roots b)) (equal (state-rows a) (state-rows b))
+         (fx= (fx+ (state-sver a) migs) (state-sver b))))
+  ;; The same with equal clocks.
+  (def same-data ((a State) (b State) (migs i64)) -> bool
+    (and (same-content a b migs) (fx= (state-clock a) (state-clock b))))
+  ;; Number of keys whose register row is visible, or -1 when one differs from the stored row.
+  (def- visible ((r sy/SyncReplica) (tid i64) (ks (list i64)) (m (map i64 dbt/DbRow)) (n i64)) -> i64
+    (if (null ks) n
+      (match (sy/sync-replica-read-row r tid (car ks))
+        ((res/Err _) -1)
+        ((res/Ok row)
+         (cond ((null row) (if (has m (car ks)) -1 (visible r tid (cdr ks) m n)))
+               ((and (has m (car ks)) (equal row (get m (car ks)))) (visible r tid (cdr ks) m (fx+ n 1)))
+               (t -1))))))
+  ;; True when every synced table has the engine's schema and its visible registers are exactly the stored rows.
+  (def- tables-agree ((r sy/SyncReplica) (tids (list i64)) (tbls (map i64 en/TableSnap))) -> bool
+    (if (null tids) t
+      (let* ((tid (car tids)) (ts (get tbls tid)) (sy1 (get (sy/syncreplica-tables r) tid)) (m (snap-rows ts))
+             (ks (map-keys (sy/synctable-cell-rows sy1))) (rs (map-keys (sy/synctable-row-rows sy1))))
+        (and (cd/mt-exact-eq-p (sy/synctable-mt sy1) (en/tablesnap-table ts))
+             (fx= (visible r tid (if (null ks) rs ks) m 0) (map-len m))
+             (tables-agree r (cdr tids) tbls)))))
+  ;; True when the register store and the stored rows of an open device describe the same database.
+  (def coherent ((d Dev)) -> bool
+    (let ((r (rep d)) (snap (en/engine-pub-snap (eng d))))
+      (and (equal (sy/syncreplica-schema-fp r) (en/dbsnap-schema-fp snap))
+           (fx= (len (sy/syncreplica-table-ids r)) 4)
+           (tables-agree r (sy/syncreplica-table-ids r) (en/dbsnap-tables snap)))))
+  ;; True when opening the closed device d in each of the ways gives exactly the state x, the clock included.
+  (def same-loads ((name str) (d Dev) (x State) (hows (list Step))) -> bool
+    (and (not (null hows))
+         (let* ((label (cat name (load-name (car hows)))) (e (must label d (list (car hows)))) (y (state-of e)))
+           (chk label (and (coherent e) (same-data x y 0))))
+         (or (null (cdr hows)) (same-loads name d x (cdr hows))))))

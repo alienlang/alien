@@ -1,0 +1,108 @@
+;;; tests/db_mobile/sync/sync_test_replicas.aln -- Shared replicas, local writes and stored rows of the sync suite,
+;;; and what a responder answers.
+
+(module sync_test_replicas
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (export TBLS peer strict-peer wide-peer far-pt row1 row2 put1 put2 del1 del2 put-range put-later put-wide table-of
+          cell gran err-code hdr ask status items clock clock-is retry-kind count-retries children pks64 tombs
+          replicas-roots-eq-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Replicas, local writes and stored rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Table 1 by cell (id, text <= 32, f64) and table 2 by row (id, text <= 32); wide table 3 by row (id, text <= 950,000).
+  (def TBLS () -> (list val/MobileTable)
+    (list (f/table 1 (val/SyncCell) (list 'str 'f64) 32) (f/table 2 (val/SyncRow) (list 'str) 32)))
+  (def- WIDE () -> (list val/MobileTable) (list (f/table 3 (val/SyncRow) (list 'str) 950000)))
+
+  ;; Confirmed replica of group 555 with tables 1 and 2, one that is strict about its clock, and one with table 3.
+  (def peer ((rid i64)) -> sy/SyncReplica (f/replica rid 555 (TBLS) nil))
+  (def strict-peer ((rid i64)) -> sy/SyncReplica (f/replica rid 555 (TBLS) t))
+  (def wide-peer ((rid i64)) -> sy/SyncReplica (f/replica rid 555 (WIDE) nil))
+
+  ;; Wall clock that is too far ahead of a peer at time pt.
+  (def far-pt ((pt i64)) -> i64 (fx+ pt (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100000)))
+
+  ;; Rows of table 1, and of tables 2 and 3.
+  (def row1 ((pk i64) (nm str) (score f64)) -> dbt/DbRow
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText nm) (dbt/DbReal score))))
+  (def row2 ((pk i64) (tag str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText tag))))
+
+  ;; Replica after one local write to table 1, or to table 2 or 3.
+  (def put1 ((r sy/SyncReplica) (pk i64) (nm str) (score f64) (pt i64)) -> sy/SyncReplica
+    (f/must "local cell write" (sy/sync-local-upsert-cell r 1 (row1 pk nm score) pt)))
+  (def put2 ((r sy/SyncReplica) (tid i64) (pk i64) (tag str) (pt i64)) -> sy/SyncReplica
+    (f/must "local row write" (sy/sync-local-upsert-row r tid (row2 pk tag) pt)))
+  (def del1 ((r sy/SyncReplica) (pk i64) (pt i64)) -> sy/SyncReplica (f/must "local delete" (sy/sync-local-delete-cell r 1 pk pt)))
+  (def del2 ((r sy/SyncReplica) (pk i64) (pt i64)) -> sy/SyncReplica (f/must "local row delete" (sy/sync-local-delete-row r 2 pk pt)))
+
+  ;; Rows i..n of table 1 named by prefix and key, at one time; and rows named "v", each a millisecond after the last.
+  (def put-range ((r sy/SyncReplica) (i i64) (n i64) (pref str) (pt i64)) -> sy/SyncReplica
+    (if (fx> i n) r (put-range (put1 r i (cat pref (cd/u60-to-dec i)) (f64 i) pt) (fx+ i 1) n pref pt)))
+  (def put-later ((r sy/SyncReplica) (i i64) (n i64)) -> sy/SyncReplica
+    (if (fx> i n) r (put-later (put1 r i "v" 1.0 (fx+ 5000 i)) (fx+ i 1) n)))
+
+  ;; Replica with rows 1..4 of 900 KB each in table 3: any three of them exceed the 2.5 MiB row limit of a message.
+  (def put-wide ((r sy/SyncReplica) (pk i64)) -> sy/SyncReplica
+    (if (fx> pk 4) r (put-wide (put2 r 3 pk (f/copies 65 900000) 5000) (fx+ pk 1))))
+
+  ;; Stored register table, and one stored row of table 1, or of a table by row.
+  (def table-of ((r sy/SyncReplica) (tid i64)) -> sy/SyncTable (get (sy/syncreplica-tables r) tid))
+  (def cell ((r sy/SyncReplica) (pk i64)) -> sy/SyncRow (sy/SyncRowCell (get (sy/synctable-cell-rows (table-of r 1)) pk)))
+  (def gran ((r sy/SyncReplica) (tid i64) (pk i64)) -> sy/SyncRow
+    (sy/SyncRowGran (get (sy/synctable-row-rows (table-of r tid)) pk)))
+
+  ;; Error code of a call, 0 when it succeeds.
+  (def (err-code a) ((r (res/Result a sy/SyncErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Responder: requests and what they answer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Header that replica r accepts, and its answer to a request with these items at time pt with at most `rows` rows.
+  (def hdr ((r sy/SyncReplica)) -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 555 (sy/syncreplica-schema-fp r) 1 1))
+  (def ask ((r sy/SyncReplica) (its (list sy/SyncReqItem)) (pt i64) (rows i64)) -> sy/RespondResult
+    (sy/sync-respond r (sy/make-syncreq (hdr r) its) pt rows))
+
+  ;; Status code of an answer (-1 when there is none), its items, and the clock of the replica after it.
+  (def status ((rr sy/RespondResult)) -> i64
+    (let ((r (sy/respondresult-resp rr))) (if (null r) -1 (sy/sync-resp-status-code (sy/syncresp-status r)))))
+  (def items ((rr sy/RespondResult)) -> (list sy/SyncRespItem)
+    (let ((r (sy/respondresult-resp rr))) (if (null r) nil (sy/syncresp-items r))))
+  (def clock ((rr sy/RespondResult)) -> rg/Hlc (sy/syncreplica-hlc (sy/respondresult-replica rr)))
+  (def clock-is ((name str) (rr sy/RespondResult) (ms i64) (counter i64)) -> bool
+    (and (f/want (cat name ": ms") ms (rg/hlc-ms (clock rr))) (f/want (cat name ": counter") counter (rg/hlc-counter (clock rr)))))
+
+  ;; Item kind of a retry answer, 0 for any other item.
+  (def retry-kind ((x sy/SyncRespItem)) -> i64 (match x ((sy/AnsRetry k _ _) k) (_ 0)))
+  (def count-retries ((xs (list sy/SyncRespItem)) (acc i64)) -> i64
+    (if (null xs) acc (count-retries (cdr xs) (if (fx= (retry-kind (car xs)) 0) acc (fx+ acc 1)))))
+
+  ;; n queries for the children of the root of table 1 (16 fingerprints each), and 64 keys in the order of a pass.
+  (def children ((n i64)) -> (list sy/SyncReqItem)
+    (f/tabulate 1 n (lambda ((_i i64)) -> sy/SyncReqItem (sy/ReqChildren 1 (ft/prefix-root)))))
+  (def pks64 () -> (list i64) (f/tabulate 1 64 (lambda ((i i64)) -> i64 (rg/unmix-pk (rg/make-mixedkey 0 i)))))
+
+  ;; n delete markers of table 2 from key `from` on.
+  (def tombs ((from i64) (n i64)) -> (list sy/SyncRow)
+    (f/tabulate from (fx+ from (fx- n 1)) (lambda ((pk i64)) -> sy/SyncRow (f/gran-dead pk (rg/make-regver (fxshl 1000 16) 7777)))))
+
+  ;; True iff all synced table root FpSummaries match between replicas a and b (tail-rec).
+  (def replicas-roots-eq-p ((a sy/SyncReplica) (b sy/SyncReplica) (tids (list i64))) -> bool
+    (if (null tids)
+      t
+      (let ((tid (car tids)))
+        (match (sy/sync-replica-root-summary a tid)
+          ((res/Err _) nil)
+          ((res/Ok sa)
+           (match (sy/sync-replica-root-summary b tid)
+             ((res/Err _) nil)
+             ((res/Ok sb) (if (ft/fpsummary-eq sa sb) (replicas-roots-eq-p a b (cdr tids)) nil)))))))))

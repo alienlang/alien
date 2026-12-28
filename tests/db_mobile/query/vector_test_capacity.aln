@@ -1,0 +1,118 @@
+;;; tests/db_mobile/query/vector_test_capacity.aln -- Group 6: full-capacity sidecars and partial promotion under
+;;; copying GC churn.
+
+(module vector_test_capacity
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar get-vec-ok put-initial
+                                      insert-range))
+  (export g-max-dim-partial-promote)
+
+  ;; Allocate separate 4 KiB objects to model co-resident data under copying GC.
+  (def- mk-small-ballast ((chunks i64) (acc (list (vec f64)))) -> (list (vec f64))
+    (if (fx<= chunks 0) acc (mk-small-ballast (fx- chunks 1) (cons (vec-make 512 1.0) acc))))
+
+  ;; Build a dense dim-dimensional vector with EVERY lane non-zero (lane 0 = pk, lane j = 0.25 + (j % 7) * 0.125).
+  (def- fill-dense-vec ((v (!vec f64)) (i i64) (dim i64)) -> (vec f64)
+    (if (fx>= i dim)
+      v
+      (fill-dense-vec (vec-set v i (f64+ 0.25 (f64* (f64 (fxmod i 7)) 0.125))) (fx+ i 1) dim)))
+
+  ;; Return dense vector keyed by `pk` (every lane filled; lane 0 distinguishes PKs cleanly for exact search).
+  (def- mk-dense-vec ((dim i64) (pk i64)) -> (vec f64)
+    (vec-set (fill-dense-vec (vec-make dim 0.25) 1 dim) 0 (f64 pk)))
+
+  ;; Check the width and edge lanes of each 4 KiB object, after asserting the complete ballast count.
+  (def- ballast-intact-p ((ballast (list (vec f64)))) -> bool
+    (and (fx= (len ballast) 4096)
+         (all-cases-p ballast
+           (lambda ((v (vec f64))) -> bool
+             (and (fx= (vec-len v) 512) (f64= (vec-ref v 0) 1.0) (f64= (vec-ref v 511) 1.0))))))
+
+  ;; Verify every lane of recovered canonical f32-vec `v` matches expected dense vector `exp` (tail-rec).
+  (def- dense-content-p ((v f32-vec) (exp (vec f64)) (i i64) (dim i64)) -> bool
+    (if (fx>= i dim)
+      t
+      (and (f64= (f32-vec-ref v i) (vec-ref exp i))
+           (dense-content-p v exp (fx+ i 1) dim))))
+
+  ;; Exhaust eligible rebuild/merge steps at full capacity (tail-rec).
+  (def- exhaust-rebuilds ((vs vc/VecSidecar)) -> vc/VecSidecar
+    (if (vc/vec-sidecar-shard-needs-rebuild-p vs)
+      (exhaust-rebuilds (vc/vec-rebuild-shards vs))
+      vs))
+
+  ;; Fill sidecar with dense (all-lanes-filled) vectors through puts + promotions until full, promote tail,
+  ;; and run eligible adjacent-shard merge/rebuilds when `do-merge` is true.
+  (def- run-dense-lifecycle ((pk i64) (dim i64) (do-merge bool) (vs vc/VecSidecar)) -> vc/VecSidecar
+    (let ((v (mk-dense-vec dim pk)))
+      (match (vc/vec-put vs pk v (vc/make-vectoken pk 1))
+        ((res/Err _)
+         (let ((sp (vc/vec-promote-delta vs)))
+           (if do-merge (exhaust-rebuilds sp) sp)))
+        ((res/Ok vs1)
+         (let ((vs2 (if (vc/vec-sidecar-needs-promote-p vs1) (vc/vec-promote-delta vs1) vs1)))
+           (run-dense-lifecycle (fx+ pk 1) dim do-merge vs2))))))
+
+  ;; Allocate `n` x 32 KiB garbage vectors to force multiple copying-GC cycles and verify semispace sustainability.
+  (def- force-gc-churn ((n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (force-gc-churn (fx- n 1) (fx+ acc (vec-len (vec-make 4096 0.0))))))
+
+  ;; Verify `vec-seg-encode`'s streaming CRC32C matches whole-buffer `bytes-crc32c` bit-for-bit.
+  (def- seg-crc-exact-p ((raw str)) -> bool
+    (let ((n (len raw)))
+      (and (fx>= n 16)
+           (fx= (bytes-u32-at raw (fx- n 4)) (bytes-crc32c raw 0 (fx- n 4))))))
+
+  ;; Expected full-capacity accounting and recovery probe for each dimension (one shard in every case).
+  (struct CapCase (dim i64) (live i64) (bytes i64) (probe i64) (merge bool))
+
+  ;; Check byte determinism and both CRCs across three checkpoints under the 4 MiB cap, then recover amid GC churn.
+  (def- check-wasm32-full-cap ((row CapCase) (ballast (list (vec f64)))) -> bool
+    (let ((dim (CapCase-dim row)) (cap (vc/VEC-DEFAULT-WASM32-CAP)) (pk (CapCase-probe row)))
+      (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) dim cap)))
+        (let* ((full (run-dense-lifecycle 1 dim (CapCase-merge row) s0))
+               (raw0 (vc/vec-seg-encode full)) (churn (force-gc-churn 2000 0))
+               (raw1 (vc/vec-seg-encode full)) (raw2 (vc/vec-seg-encode full)))
+          (and (fx= (vc/vec-sidecar-live-count full) (CapCase-live row))
+               (fx= (vc/vec-sidecar-est-bytes full) (CapCase-bytes row))
+               (code-is-p (put-initial full 999999 (mk-dense-vec dim 999999)) 5)
+               (equal raw0 raw1) (seg-crc-exact-p raw1) (fx> churn 0)
+               (seg-crc-exact-p raw2) (ballast-intact-p ballast)
+               (with-ok ((sr (restore-sidecar raw2 cap)))
+                 (let* ((recovery-churn (force-gc-churn 4000 0))
+                        (q (mk-dense-vec dim pk)) (got (get-vec-ok sr pk)))
+                   (and (fx> recovery-churn 0) (ballast-intact-p ballast)
+                        (fx= (vc/vec-sidecar-shard-count sr) 1)
+                        (fx= (vc/vec-sidecar-live-count sr) (CapCase-live row))
+                        (fx= (vc/vec-sidecar-est-bytes sr) (CapCase-bytes row))
+                        (not (null got)) (dense-content-p got q 0 dim)
+                        (with-ok ((hs (vc/vec-search sr q 1 64 t nil)))
+                          (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) pk)
+                               (f64= (vc/vechit-score (car hs)) 0.0)))))))))))
+
+  ;; At dim 4096 the first shard takes 63 vectors, and both tombstones disappear across the partial promotion.
+  (def- max-dim-partial-promote-p () -> bool
+    (let ((lanes (vec-make 4096 0.25)))
+      (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4096 4435200))
+                (s1 (insert-range 1 66 s0 (lambda ((i i64)) -> (vec f64) (vec-set lanes 0 (f64 i))))))
+        (let* ((sp (vc/vec-promote-delta (vc/vec-delete (vc/vec-delete s1 2) 65)))
+               (raw (vc/vec-seg-encode sp)))
+          (and (fx= (vc/vec-sidecar-shard-count sp) 1) (fx= (vc/vec-sidecar-delta-count sp) 1)
+               (fx= (vc/vec-sidecar-live-count sp) 64) (fx= (vc/vec-sidecar-est-bytes sp) 4300800)
+               (seg-crc-exact-p raw) (not (null (get-vec-ok sp 66)))
+               (null (get-vec-ok sp 2)) (null (get-vec-ok sp 65))
+               (with-ok ((sr (restore-sidecar raw 4300800)))
+                 (and (fx= (vc/vec-sidecar-shard-count sr) 2) (fx= (vc/vec-sidecar-live-count sr) 64))))))))
+
+  ;; Group 6: Keep the 16 MiB ballast and recovered sidecar live through repeated copying GC.
+  (def g-max-dim-partial-promote () -> bool
+    (and (max-dim-partial-promote-p)
+         (let ((ballast (mk-small-ballast 4096 nil)))
+           (and (all-cases-p (list (make-CapCase 31 2048 4194304 1777 nil)
+                                   (make-CapCase 384 537 4192896 537 nil)
+                                   (make-CapCase 768 300 4185600 300 t)
+                                   (make-CapCase 1792 138 4186368 138 nil)
+                                   (make-CapCase 2300 109 4185600 109 nil))
+                  (lambda ((row CapCase)) -> bool (check-wasm32-full-cap row ballast)))
+                (fx> (force-gc-churn 2000 0) 0) (ballast-intact-p ballast))))))

@@ -1,0 +1,106 @@
+;;; tests/db_mobile/sync/schema_reopen_extend.aln -- Group 8: schemas that sync-replica-extend accepts and refuses.
+
+(module schema_reopen_extend
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.sync :as sy)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Col col base-cols table-of))
+  (export extend-cases)
+
+  ;;; sync-replica-extend refuses every schema that is not an extension, and shares the registers
+  ;; Error code of moving r to the tables ts that a migration of table tid to database version ver made (0 when accepted).
+  (def- extend-to ((r sy/SyncReplica) (tid i64) (ver i64) (ts (list val/MobileTable))) -> i64
+    (match (sy/sync-replica-extend r tid ver ts)
+      ((res/Ok _) 0)
+      ((res/Err e) (let ((code (sy/sync-err-code e))) (if (fx> code 0) code (error "expected positive sync error"))))))
+  ;; The same for table 1 and version 2.
+  (def- extend-code ((r sy/SyncReplica) (ts (list val/MobileTable))) -> i64 (extend-to r 1 2 ts))
+  ;; Add a title index to a candidate table.
+  (def- with-index ((mt val/MobileTable)) -> val/MobileTable
+    (let* ((sc (val/mobiletable-schema mt)) (ix (dbt/make-indexdef "ix_t" "title" t)))
+      (val/make-mobiletable
+        (dbt/make-tableschema (dbt/tableschema-id sc) (dbt/tableschema-name sc) (dbt/tableschema-version sc) (dbt/tableschema-pk-col sc)
+                              (dbt/tableschema-cols sc) (list ix) (dbt/tableschema-sync-mode sc))
+        (val/mobiletable-col-ids mt) (val/mobiletable-limits mt) (val/mobiletable-sync-gran mt) (list (val/make-mobileindex ix nil 1)) 0)))
+  ;; Make the candidate table require additional local structures.
+  (def- with-structs ((mt val/MobileTable) (n i64)) -> val/MobileTable
+    (val/make-mobiletable (val/mobiletable-schema mt) (val/mobiletable-col-ids mt) (val/mobiletable-limits mt)
+                          (val/mobiletable-sync-gran mt) nil n))
+  ;; True when table 1 at version `from` takes a column at database version `to`.
+  (def- extends-from ((cs (list Col)) (k Col) (from i64) (to i64)) -> bool
+    (match (sy/sync-replica-new 5 (list (table-of 1 "a" from "id" (val/SyncCell) cs)) nil nil 1000)
+      ((res/Err _) nil)
+      ((res/Ok r) (fx= (extend-to r 1 to (list (table-of 1 "a" to "id" (val/SyncCell) (append cs (list k))))) 0))))
+  ;; Require a positive extension error code for each table paired with unchanged table b.
+  (def- all-refused ((r sy/SyncReplica) (b val/MobileTable) (ts (list val/MobileTable)) (i i64)) -> bool
+    (and (not (null ts))
+         (chk (cat "extend: bad schema " (cd/u60-to-dec i)) (fx= (extend-code r (list (car ts) b)) 9))
+         (or (null (cdr ts)) (all-refused r b (cdr ts) (fx+ i 1)))))
+  ;; Replica with registers in tables 1 (cells) and 2 (rows), extended by one column of table 1, and all refusals.
+  (def extend-cases () -> bool
+    (let* ((base (base-cols)) (id (car base)) (ti (cadr base)) (sc0 (car (cdr (cdr base)))) (k2 (col 4 "n" 'i64 t 0))
+           (cell (val/SyncCell)) (a (table-of 1 "a" 1 "id" cell base))
+           (b (table-of 2 "b" 1 "id" (val/SyncRow) base)) (a2 (table-of 1 "a" 2 "id" cell (append base (list k2))))
+           (row (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbText "x") (dbt/DbInt 1))))
+           (r0 (fx/need-ok (sy/sync-replica-new 5 (list a b) nil nil 1000) "replica"))
+           (r1 (fx/need-ok (sy/sync-create-group r0 3) "group"))
+           (r2 (fx/need-ok (sy/sync-local-upsert-cell r1 1 row 50) "cell"))
+           (r (fx/need-ok (sy/sync-local-upsert-row r2 2 row 60) "row"))
+           (x (fx/need-ok (sy/sync-replica-extend r 1 2 (list a2 b)) "FAIL: extend"))
+           (o1 (get (sy/syncreplica-tables r) 1)) (n1 (get (sy/syncreplica-tables x) 1)) (o2 (get (sy/syncreplica-tables r) 2))
+           (t1 (lambda ((cs (list Col))) -> val/MobileTable (table-of 1 "a" 2 "id" cell cs)))
+           (t2 (lambda ((cs (list Col))) -> val/MobileTable (table-of 2 "b" 2 "id" (val/SyncRow) cs)))
+           (n2 (get (sy/syncreplica-tables x) 2)))
+      (and (fx/chk-table
+             ("extend: registers and digests are shared"
+              (and (eq (sy/synctable-cell-rows o1) (sy/synctable-cell-rows n1)) (eq (sy/synctable-fp-tree o1) (sy/synctable-fp-tree n1))
+                   (eq (sy/synctable-row-rows o2) (sy/synctable-row-rows n2)) (eq (sy/synctable-fp-tree o2) (sy/synctable-fp-tree n2))))
+             ("extend: binding, clock and id are kept, schema is new"
+              (and (equal (sy/syncreplica-bind r) (sy/syncreplica-bind x)) (equal (sy/syncreplica-hlc r) (sy/syncreplica-hlc x))
+                   (fx= (sy/syncreplica-replica-id x) 5) (cd/mt-exact-eq-p (sy/synctable-mt n1) a2)
+                   (match (val/schema-fingerprint (list a2 b)) ((res/Ok fp) (equal fp (sy/syncreplica-schema-fp x))) (_ nil))))
+             ("extend: the added column reads as null"
+              (match (sy/sync-replica-read-row x 1 7)
+                ((res/Ok v) (and (not (null v)) (equal (vec-ref (dbt/dbrow-vals v) 3) (dbt/DbNull)))) (_ nil)))
+             ("extend: any version of the table before it" (and (extends-from base k2 1 2) (extends-from base k2 2 2) (extends-from base k2 4 2)))
+             ("extend: not the version of the database" (and (fx= (extend-to r 1 3 (list a2 b)) 9) (fx= (extend-to r 1 1 (list a2 b)) 9)))
+             ("extend: no column" (fx= (extend-code r (list a b)) 9))
+             ("extend: a local table migrated" (and (fx= (extend-to r 5 2 (list a b)) 0) (fx= (extend-to r 5 2 (list a2 b)) 9)))
+             ("extend: column in the other table" (fx= (extend-to r 2 2 (list a2 b)) 9))
+             ("extend: a column in both tables" (fx= (extend-code r (list a2 (t2 (append base (list k2))))) 9))
+             ("extend: other table changed"
+              (and (fx= (extend-code r (list a2 (t2 base))) 9)
+                   (fx= (extend-code r (list a2 (with-index b))) 9) (fx= (extend-code r (list a2 (with-structs b 1))) 9)))
+             ("extend: back to the older schema" (fx= (extend-code x (list a b)) 9))
+             ("extend: other key"
+              (let* ((cs (list id ti (col 3 "rank" 'i64 nil 0))) (old (table-of 1 "a" 1 "id" cell cs)))
+                (match (sy/sync-replica-new 5 (list old) nil nil 1000) ((res/Err _) nil)
+                  ((res/Ok k) (and (fx= (extend-code k (list (t1 (append cs (list k2))))) 0)
+                                   (fx= (extend-code k (list (table-of 1 "a" 2 "rank" cell (append cs (list k2))))) 9))))))
+             ("extend: a schema that is not valid in itself is a bad argument (1)"
+              (and (fx= (extend-code r (list (table-of 1 "a" 2 "none" cell (append base (list k2))) b)) 1)
+                   (fx= (extend-code r (list a2 a2 b)) 1)))
+             ("extend: dropped table" (fx= (extend-code r (list a2)) 9))
+             ("extend: added table" (fx= (extend-code r (list a2 b (table-of 3 "c" 1 "id" cell base))) 9)))
+           (all-refused r b
+             (list (t1 (list id ti))                                           ; 0 dropped column
+                   (t1 (list id ti k2))                                        ; 1 replaced column
+                   (t1 (list id ti (col 3 "score" 'f64 t 0) k2))               ; 2 other type
+                   (t1 (list id ti (col 3 "points" 'i64 t 0) k2))              ; 3 renamed column
+                   (t1 (list id ti (col 9 "score" 'i64 t 0) k2))               ; 4 other column id
+                   (t1 (list id ti (col 3 "score" 'i64 nil 0) k2))             ; 5 no longer nullable
+                   (t1 (list id (col 2 "title" 'str nil 8) sc0 k2))            ; 6 smaller limit
+                   (t1 (list id sc0 ti k2))                                    ; 7 other order
+                   (t1 (append base (list (col 4 "n" 'i64 nil 0))))            ; 8 required new column
+                   (t1 (append base (list k2 (col 5 "m" 'i64 t 0))))           ; 9 two columns at once
+                   (table-of 1 "a" 2 "id" (val/SyncRow) (append base (list k2)))   ; 10 other granularity
+                   (table-of 1 "z" 2 "id" cell (append base (list k2)))            ; 11 other table name
+                   (table-of 1 "a" 1 "id" cell (append base (list k2)))            ; 12 same version
+                   (table-of 1 "a" 2 "id" (val/SyncLocal) (append base (list k2))) ; 13 no longer synced
+                   (with-index a2)                                             ; 14 index beside the column
+                   (with-structs a2 1))                                        ; 15 other local structures
+             0)))))

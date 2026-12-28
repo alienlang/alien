@@ -1,0 +1,86 @@
+;;; tests/db_mobile/query/vector_test_segment.aln -- Group 4: ADMV segment round-trip, crafted malformed segments and
+;;; recovery error codes.
+
+(module vector_test_segment
+  (import db.types :as dbt)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar sidecar has-token-p))
+  (export with-crc g-segment-codec-and-recovery)
+
+  ;; Build a CRC-valid ADMV v1 segment from raw PK and f32 lane words.
+  (def- craft-admv-seg ((mtag i64) (dim i64) (entries (list (pair i64 (list i64))))) -> str
+    (let* ((count (len entries))
+           ((magic !strbuf) (strbuf-push-str! (strbuf-new (fx+ 20 (fx* count (fx+ 24 (fx* dim 4))))) "ADMV"))
+           ((tag !strbuf) (strbuf-push-byte! (strbuf-push-byte! magic 1) mtag))
+           ((header !strbuf) (strbuf-push-u32! (strbuf-push-u16! tag dim) count))
+           (body (strbuf-to-str (craft-admv-entries! entries header))))
+      (with-crc body)))
+
+  ;; Append the whole-buffer CRC so negative fixtures reach structural validation.
+  (def with-crc ((body str)) -> str
+    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body))))))
+
+  ;; Helper: push u32 lane list into sb (tail-rec).
+  (def- craft-push-u32s! ((us (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null us) sb (craft-push-u32s! (cdr us) (strbuf-push-u32! sb (car us)))))
+
+  ;; Helper: push `(pk . u32-lanes)` entries with token (1, 1) into sb (tail-rec).
+  (def- craft-admv-entries! ((es (list (pair i64 (list i64)))) (sb !strbuf)) -> !strbuf
+    (if (null es)
+      sb
+      (let* ((e (car es))
+             ((sb1 !strbuf) (strbuf-push-u64! sb (car e)))
+             ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb1 1) 1))
+             ((sb3 !strbuf) (craft-push-u32s! (cdr e) sb2)))
+        (craft-admv-entries! (cdr es) sb3))))
+
+  ;; The decoder must classify every malformed snapshot as VecBadSegment.
+  (def- rejects-segments-p ((rows (list str))) -> bool
+    (all-cases-p rows (lambda ((raw str)) -> bool (code-is-p (vc/vec-seg-decode raw) 6))))
+
+  ;; A canonical round-trip preserves signed i61 PKs and tokens and rejects stale CRC and truncation.
+  (def- segment-roundtrip-p () -> bool
+    (let ((lo (dbt/DB-I61-MIN)) (hi (dbt/DB-I61-MAX)))
+      (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+                (s1 (vc/vec-put s0 -1 (vec -1.0e-100 0.1 -3.5 1073741824.0) (vc/make-vectoken -7 lo)))
+                (s2 (vc/vec-put s1 lo (vec 1.0 2.0 3.0 4.0) (vc/make-vectoken hi -99)))
+                (s3 (vc/vec-put s2 hi (vec -1.0 -2.0 0.0 0.5) (vc/make-vectoken 0 0))))
+        (let* ((raw (vc/vec-seg-encode (vc/vec-promote-delta s3)))
+               (bad-crc (cat (sub raw 0 12) (bytes-byte 255) (sub raw 13 (len raw)))))
+          (and (rejects-segments-p (list bad-crc "short"))
+               (with-ok ((s (restore-sidecar raw 4194304)))
+                 (and (fx= (vc/vec-sidecar-live-count s) 3)
+                      (has-token-p s -1 -7 lo) (has-token-p s lo hi -99)
+                      (equal (vc/vec-seg-encode s) raw))))))))
+
+  ;; Reject unsorted or duplicate PKs, noncanonical lanes, bad cosine norm and an out-of-i61 PK despite valid CRC.
+  (def- rejects-crafted-segments-p () -> bool
+    (let* ((unit (list 1065353216 0))
+           (one (craft-admv-seg 1 1 (list (cons 1 (list 1065353216)))))
+           ;; Set the high PK word to 0x10000000 without using an out-of-range i61 literal.
+           (bad-i61 (with-crc (bytes-patch-u32 (sub one 0 (fx- (len one) 4)) 16 268435456))))
+      (and (rejects-segments-p
+             (list (craft-admv-seg 1 2 (list (cons 10 unit) (cons 5 unit)))
+                   (craft-admv-seg 1 2 (list (cons 5 unit) (cons 5 unit)))
+                   bad-i61
+                   (craft-admv-seg 3 1 (list (cons 1 (list 1065353300))))))
+           ;; L2 rejects negative zero, NaN and the first f32 greater than 2^30. Cosine rejects zero and 2.0.
+           (all-cases-p (list (cons 1 2147483648) (cons 1 2143289344) (cons 1 1317011457)
+                              (cons 3 0) (cons 3 1073741824))
+             (lambda ((row (pair i64 i64))) -> bool
+               (code-is-p (vc/vec-seg-decode (craft-admv-seg (car row) 2 (list (cons 1 (list (cdr row) 0))))) 6))))))
+
+  ;; Supply a fixed token to each hand-built canonical entry.
+  (def- entry ((pk i64) (v f32-vec)) -> (pair i64 (pair vc/VecToken f32-vec))
+    (cons pk (cons (vc/make-vectoken 1 1) v)))
+
+  ;; Group 4: ADMV round-trip and exact decoder and recovery error codes.
+  (def g-segment-codec-and-recovery () -> bool
+    (let ((unit (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
+      (and (segment-roundtrip-p) (rejects-crafted-segments-p)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 5 unit) (entry 5 unit))) 1)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 3 1.0)))) 2)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 2 -0.0)))) 3)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricCosine) 2 1048576 (list (entry 1 (f32-vec-set unit 0 2.0)))) 4)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricCosine) 1 1048576 (list (entry 1 (f32-vec-make 1 1.0000100135803223)))) 4)
+           (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 10 (list (entry 1 unit))) 5)))))

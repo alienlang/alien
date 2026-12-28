@@ -1,0 +1,148 @@
+;;; tests/db_mobile/sync/schema_reopen_steps.aln -- Scenario steps of the schema reopen suite: engine-level
+;;; migrations and writes, the step runner, and the step lists that the groups share.
+
+(module schema_reopen_steps
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import admq_device_fixtures :as fx)
+  (import schema_reopen_device :only (Dev dev-fs dev-cs dev-nseq dev-err DevR fail with-fs bump file put-flush
+                                      step-ok eng commit-frame write-item put-row ckpt rotate SEGS-FIRST LOGS-FIRST
+                                      NEWEST-FIRST open-in open))
+  (export Step SPut SDel SGroup SCkpt SRotate SOpen SOpenBare SLoad SMig SSkip SMigHere SEngine SEngineDel mig
+          add-col append-frame extra-vals run-step run must data more loads load-name)
+
+  ;; One operation of a scenario.
+  (data Step
+    (SPut (tid i64) (pk i64) (txt str))
+    (SDel (tid i64) (pk i64))
+    (SGroup (gid i64))
+    (SCkpt)
+    (SRotate)
+    (SOpen)
+    (SOpenBare)
+    (SLoad (size i64) (order i64))
+    (SMig (cols (list (pair i64 i64))))
+    (SSkip)
+    (SMigHere (tid i64) (cid i64))
+    (SEngine (tid i64) (pk i64) (txt str) (ckpt bool))
+    (SEngineDel (tid i64) (pk i64)))
+  ;; Add the given (table . column) pairs in one engine session, or one column to one table.
+  (defmacro mig (column &rest more) `(SMig (list ,column ,@more)))
+  (def add-col ((tid i64) (cid i64)) -> Step (mig (cons tid cid)))
+
+  ;;; Migration by an engine-level session, as the app's migration runner does
+  ;; Add the nullable text columns (table . column id) in one engine session.
+  (def- add-cols ((db sm/SimDb) (cols (list (pair i64 i64)))) -> (res/Result sm/SimDb sm/SimFail)
+    (if (null cols) (res/Ok db)
+      (let* ((col (car cols)) (cid (cdr col)))
+        (fx/try-ok db1 (sm/sim-db-migrate-add-col db (car col) (dbt/make-coldef (cat "c" (cd/u60-to-dec cid)) 'str t "") cid
+                                                  (val/col-limit-bytes 64))
+          (add-cols db1 (cdr cols))))))
+  ;; Reopen with the next log in an engine-level session.
+  (def- reopen-engine ((d Dev)) -> (res/Result sm/SimDb sm/SimFail)
+    (sm/sim-db-reopen (dev-fs d) (fx/DB) (fx/FREE) (dev-nseq d) (fx/salt (dev-nseq d)) 1048576 nil t))
+  ;; The engine session migrates in a newer log than every earlier frame.
+  (def- migrated ((d Dev) (cols (list (pair i64 i64)))) -> (res/Result sm/SimDb sm/SimFail)
+    (if (null cols) (error "expected migration columns")
+      (fx/try-ok db (reopen-engine d) (add-cols db cols))))
+  ;; Close, migrate in a later log, and close again.
+  (def- migrate ((d Dev) (cols (list (pair i64 i64)))) -> DevR
+    (match (migrated d cols)
+      ((res/Err e) (fail (bump (with-fs d (sm/simfail-fs e))) (cat "migrate " (cd/u60-to-dec (sm/sim-err-code (sm/simfail-err e))))))
+      ((res/Ok db) (res/Ok (bump (with-fs d (sm/simdb-fs db)))))))
+  ;; Close and append one more frame to the given engine's active log.
+  (def- append-to-log ((d Dev) (e en/Engine) (op i64) (pay str)) -> DevR
+    (match (lg/adml-frame-encode (en/engine-active-log-salt e) op (fx+ (en/engine-published-lsn e) 1) pay)
+      ((res/Err _) (fail d "frame"))
+      ((res/Ok fr)
+       (let ((nm (fx/log-name (en/engine-active-log-seq e)))) (put-flush (bump d) nm (cat (file d nm) fr))))))
+  ;; Append to the open device's active log.
+  (def append-frame ((d Dev) (op i64) (pay str)) -> DevR (append-to-log d (eng d) op pay))
+  ;; Close and append the same migration to the log that already holds the register data.
+  (def- migrate-here ((d Dev) (tid i64) (cid i64)) -> DevR
+    (match (migrated d (list (cons tid cid)))
+      ((res/Err _) (fail d "migrate-here"))
+      ((res/Ok db)
+       (let ((rows (match (en/eng-table-row-count (eng d) tid) ((res/Ok n) n) ((res/Err _) 0))))
+         (match (cd/admm-encode (fx> rows 0) tid (en/dbsnap-schema-bytes (en/engine-pub-snap (sm/simdb-engine db))))
+           ((res/Err _) (fail d "admm"))
+           ((res/Ok pay) (append-frame d (lg/ADML-OP-MIGRATE) pay)))))))
+  ;; Values for the columns a migration added, as engine values.
+  (def extra-vals ((i i64) (n i64) (txt str) (v (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i n) v (extra-vals (fx+ i 1) n txt (vec-set v i (dbt/DbText (cat txt "+" (cd/u60-to-dec i)))))))
+  ;; Reproduce the frame an older engine session wrote even when there was sync state.
+  (def- old-write ((d Dev) (e en/Engine) (op cd/WriteOp)) -> DevR
+    (match (cd/admw-encode (list op))
+      ((res/Err _) (fail d "admw")) ((res/Ok pay) (append-to-log d e (lg/ADML-OP-WRITE) pay))))
+  ;; Put a row, or delete it when txt is nil, in an engine-level session, which knows no registers; `ck` then checkpoints it
+  ;; without a register segment.
+  (def- engine-write ((d Dev) (tid i64) (pk i64) (txt (? str)) (ck bool)) -> DevR
+    (match (reopen-engine d)
+      ((res/Err _) (fail d "engine open"))
+      ((res/Ok db0)
+       (match (sm/sim-db-finish-open db0)
+         ((res/Err _) (fail d "engine finish"))
+         ((res/Ok db)
+          (let* ((snap (en/engine-pub-snap (sm/simdb-engine db)))
+                 (n (vec-len (val/mobiletable-col-ids (en/tablesnap-table (get (en/dbsnap-tables snap) tid)))))
+                 (op (if (null txt) (cd/OpDel tid pk)
+                       (cd/OpPut tid (dbt/make-dbrow pk (extra-vals 3 n txt (vec-set (vec-make n (dbt/DbInt pk)) 1 (dbt/DbText txt))))))))
+            (match (sm/sim-db-commit db (list op) t t -1)
+              ((res/Err e)
+               (match (sm/simfail-err e)
+                 ((sm/SimEngErr (en/EngProfileRequired)) (if ck (fail d "engine checkpoint") (old-write (with-fs d (sm/simdb-fs db)) (sm/simdb-engine db) op)))
+                 (_ (fail d "engine write"))))
+              ((res/Ok db1)
+               (match (if ck (sm/sim-db-checkpoint db1 (dev-nseq d) nil nil) (res/Ok db1))
+                 ((res/Err _) (fail d "engine checkpoint"))
+                 ((res/Ok db2) (res/Ok (bump (with-fs d (sm/simdb-fs db2))))))))))))))
+  ;; Run one step.
+  (def run-step ((d Dev) (s Step)) -> DevR
+    (match s
+      ((SPut tid pk txt) (put-row d tid pk txt))
+      ((SDel tid pk) (write-item d (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk))))
+      ((SGroup gid)
+       (step-ok g d (fx/call (dev-cs d) (pr/OP-SYNC-JOIN) (fx/join-args gid))
+         (commit-frame d g (fx/r-int g 1) (fx/r-str g 2))))
+      ((SCkpt) (ckpt d))
+      ((SRotate) (rotate d))
+      ((SOpen) (open d))
+      ((SOpenBare) (open-in d 0 (SEGS-FIRST) nil))
+      ((SLoad size order) (open-in d size order t))
+      ((SMig cols) (migrate d cols))
+      ((SSkip) (res/Ok (bump d)))
+      ((SMigHere tid cid) (migrate-here d tid cid))
+      ((SEngine tid pk txt ck) (engine-write d tid pk txt ck))
+      ((SEngineDel tid pk) (engine-write d tid pk nil nil))))
+  ;; Run the steps in order, stopping at the first failure.
+  (def run ((d Dev) (ss (list Step))) -> DevR
+    (if (null ss) (res/Ok d) (fx/try-ok d1 (run-step d (car ss)) (run d1 (cdr ss)))))
+  ;; Device after the steps, which must all succeed.
+  (def must ((name str) (d Dev) (ss (list Step))) -> Dev
+    (match (run d ss) ((res/Ok d1) d1) ((res/Err e) (error (cat "FAIL: " name ": " (dev-err e))))))
+  ;; Live rows, a tombstone and a group binding in tables 1 (cells) and 2 (rows), and one row in table 3.
+  (def data () -> (list Step)
+    (list (SOpen) (SGroup 5) (SPut 1 1 "a") (SPut 1 2 "b") (SDel 1 2) (SPut 2 1 "c") (SPut 2 2 "d") (SDel 2 2) (SPut 3 1 "e")))
+  ;; Writes to every table that fill the added columns, one delete, and a checkpoint that fixes the clock.
+  (def more () -> (list Step)
+    (list (SPut 1 7 "f") (SPut 2 7 "g") (SPut 3 7 "h") (SPut 4 7 "i") (SPut 5 7 "j") (SPut 1 1 "k") (SDel 3 7) (SCkpt)))
+  ;; Every way to load the files besides the one of a host with small files: in 90-byte pieces and in the other orders.
+  (def loads () -> (list Step)
+    (list (SLoad 90 (SEGS-FIRST)) (SLoad 0 (LOGS-FIRST)) (SLoad 90 (LOGS-FIRST)) (SLoad 0 (NEWEST-FIRST)) (SLoad 90 (NEWEST-FIRST))))
+  ;; Name of a way to load.
+  (def load-name ((s Step)) -> str
+    (match s
+      ((SLoad size order)
+        (cat
+          (cond
+            ((fx= order (LOGS-FIRST)) " logs first")
+            ((fx= order (NEWEST-FIRST)) " newest first")
+            (t ""))
+          (if (fx= size 0) "" " in pieces")))
+      (_ ""))))

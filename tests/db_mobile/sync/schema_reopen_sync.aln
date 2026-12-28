@@ -1,0 +1,67 @@
+;;; tests/db_mobile/sync/schema_reopen_sync.aln -- Sync passes between two open devices, and group 4: an upgraded
+;;; device with an upgraded and an older peer.
+
+(module schema_reopen_sync
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.step_codec :as sc)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev dev-cs dev-err with-cs new-dev commit-frame))
+  (import schema_reopen_steps :only (Step SPut SGroup SOpen mig add-col must data))
+  (import schema_reopen_state :only (state-of same-content same-data coherent))
+  (export synced-code synced-a synced-b sync sync-cases)
+
+  ;;; Sync between two open devices
+  ;; Outcome of a sync pass: 0 when it completed, else the status code that ended it, and both devices.
+  (struct Synced (code i64) (a Dev) (b Dev))
+  ;; Commit the frame an operation staged, if any (lsn and frame at reply fields 3 and 4).
+  (def- commit-step ((d Dev) (r fx/Reply)) -> Dev
+    (if (fx<= (fx/r-int r 3) 0) (with-cs d (fx/reply-cs r))
+      (match (commit-frame d r (fx/r-int r 3) (fx/r-str r 4)) ((res/Ok d1) d1) ((res/Err e) (error (cat "sync commit " (dev-err e)))))))
+  ;; Continue a pass with the requester's last reply r.
+  (def- sync-loop ((a Dev) (b Dev) (r fx/Reply) (n i64)) -> Synced
+    (if (not (fx= (fx/reply-code r) (sc/STATUS-OK))) (make-synced (fx/reply-code r) (with-cs a (fx/reply-cs r)) b)
+      (let ((a1 (commit-step a r)))
+        (cond
+          ((fx= (fx/r-int r 0) 2) (make-synced 0 a1 b))
+          ((fx<= n 0) (error "sync does not finish"))
+          (t
+           (let ((q (fx/call (dev-cs b) (pr/OP-SYNC-STEP) (fx/step-args 0 "a" (fx/r-str r 1) 9000 100))))
+             (if (not (fx= (fx/reply-code q) (sc/STATUS-OK))) (make-synced (fx+ 10000 (fx/reply-code q)) a1 (with-cs b (fx/reply-cs q)))
+               (sync-loop a1 (commit-step b q)
+                 (fx/call (dev-cs a1) (pr/OP-SYNC-STEP) (fx/step-args 1 "b" (fx/r-str q 0) 9000 100))
+                 (fx- n 1)))))))))
+  ;; One complete pass started by a.
+  (def sync ((a Dev) (b Dev)) -> Synced
+    (sync-loop a b (fx/call (dev-cs a) (pr/OP-SYNC-PASS) (fx/pass-args "b" 77 50)) 60))
+
+  ;;; Group 4: sync with an upgraded and an older peer
+  ;; Three devices of group 5: `a` was migrated after it had data; `b` has the same new schema and `c` the old one, each with
+  ;; own data. A pass between a and b must complete in both directions and leave equal registers and rows. A pass between
+  ;; a and c must end with a schema mismatch (status 509) in both directions and change nothing.
+  (def- sync-case ((name str) (migs (list Step))) -> bool
+    (let* ((a (must name (new-dev 11) (append (data) migs (list (SOpen)))))
+           (b (must name (new-dev 12) (append (list (SOpen) (SGroup 5)) migs
+                                              (list (SOpen) (SPut 1 1 "p") (SPut 1 5 "q") (SPut 2 1 "r") (SPut 2 5 "s") (SPut 4 5 "t")))))
+           (c (must name (new-dev 13) (list (SOpen) (SGroup 5) (SPut 1 6 "u") (SPut 2 6 "v") (SPut 3 6 "w"))))
+           (sa (state-of a)) (sc (state-of c))
+           (o1 (sync a c)) (o2 (sync (synced-b o1) (synced-a o1)))
+           (n1 (sync (synced-b o2) b)) (n2 (sync (synced-b n1) (synced-a n1)))
+           (x (state-of (synced-b n2))) (y (state-of (synced-a n2)))
+           (z (must name (synced-b n2) (list (SPut 1 8 "x") (SPut 2 8 "y") (SPut 4 8 "z")))) (n3 (sync z (synced-a n2))))
+      (and (chk (cat name ": older peer is refused") (and (fx= (synced-code o1) 509) (fx= (synced-code o2) 509)))
+           (chk (cat name ": refusal changes nothing")
+                (and (same-data sa (state-of (synced-b o2)) 0) (same-data sc (state-of (synced-a o2)) 0)))
+           (chk (cat name ": upgraded peer syncs") (and (fx= (synced-code n1) 0) (fx= (synced-code n2) 0)))
+           (chk (cat name ": both peers are equal") (and (same-content x y 0) (coherent (synced-a n2)) (coherent (synced-b n2))))
+           (chk (cat name ": new rows reach the peer")
+                (and (fx= (synced-code n3) 0) (coherent (synced-b n3))
+                     (same-content (state-of (synced-a n3)) (state-of (synced-b n3)) 0))))))
+  ;; Migrations of the cell table, the row table, and both, one after the other.
+  (def sync-cases () -> bool
+    (let ((c (mig (cons 4 4) (cons 1 4))) (r (mig (cons 4 4) (cons 2 4))))
+      (fx/cases sync-case 2
+        ("sync cells" (list c))
+        ("sync rows" (list r))
+        ("sync both" (list c (SOpen) (add-col 2 4)))))))

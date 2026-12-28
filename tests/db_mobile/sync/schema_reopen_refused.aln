@@ -1,0 +1,93 @@
+;;; tests/db_mobile/sync/schema_reopen_refused.aln -- Groups 7, 10 and 11: logs, frames and file sizes that every
+;;; load order must refuse.
+
+(module schema_reopen_refused
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev dev-cs dev-err file put-flush eng rep new-dev SEGS-FIRST open-load))
+  (import schema_reopen_steps :only (Step SPut SCkpt SOpen add-col append-frame extra-vals run must data loads
+                                     load-name))
+  (export refused-cases bad-frames bad-sizes)
+
+  ;;; Logs that must be refused, in every load order
+  ;; Open in each listed way and require the exact positive status.
+  (def- refused ((name str) (d Dev) (code i64) (hows (list Step))) -> bool
+    (and (not (null hows))
+         (let ((label (cat name (load-name (car hows)))))
+           (match (run d (list (car hows)))
+             ((res/Ok _) (error (cat "FAIL: " label " was accepted")))
+             ((res/Err e) (chk (cat label ": " (dev-err e)) (equal (dev-err e) (fx/status-label code))))))
+         (or (null (cdr hows)) (refused name d code (cdr hows)))))
+  ;; Encode a register frame whose row uses an added column.
+  (def- early-row ((tid i64)) -> str
+    (let* ((d (must "early row" (new-dev 12) (list (SOpen) (add-col tid 4) (SOpen) (SPut tid 9 "x"))))
+           (b (fx/need-ok (sp/adrg-encode (rep d)) "adrg")) (ck (fx/need-ok (sp/adrg-decode b) "adrg-decode")))
+      (fx/need-ok (sp/adsm-encode 2000 "" (sp/regckptpayload-rows ck) (sy/syncreplica-schema-fp (rep d))) "adsm")))
+  ;; A register frame that uses a column before the migration that adds it is refused as damage, also when the
+  ;; migration is in the same batch. As a control the same frame is accepted after the migration.
+  (def- early-column ((name str) (tid i64)) -> bool
+    (let* ((m (add-col tid 4)) (d (must name (new-dev 11) (data))) (pay (early-row tid))
+           (early (must name (must-append name d (lg/ADML-OP-SYNC-MERGE) pay) (list m)))
+           (late (must-append name (must name d (list m (SOpen))) (lg/ADML-OP-SYNC-MERGE) pay)))
+      (and (refused name early 914 (cons (SOpen) (loads)))
+           (chk (cat name ": accepted after the migration") (match (run late (list (SOpen))) ((res/Ok _) t) (_ nil))))))
+  ;; Append a frame and keep the scenario label if encoding or persistence fails.
+  (def- must-append ((name str) (d Dev) (op i64) (pay str)) -> Dev
+    (match (append-frame d op pay)
+      ((res/Ok x) x) ((res/Err _) (error name))))
+  ;; Closed device whose first log has the bytes at `off` replaced by `bs`.
+  (def- patched ((d Dev) (off i64) (bs str)) -> Dev
+    (let* ((nm (fx/log-name 2)) (raw (file d nm)))
+      (match (put-flush d nm (cat (sub raw 0 off) bs (sub raw (fx+ off (len bs)) (len raw))))
+        ((res/Ok x) x) ((res/Err _) (error "patched")))))
+  ;; A log of another database (other salt, 409) and a damaged frame before the migration (409) stay refused.
+  (def refused-cases () -> bool
+    (let* ((d (must "refused" (new-dev 11) (append (data) (list (add-col 1 4))))) (n (len (file d (fx/log-name 2)))))
+      (and (early-column "cells: value before its column" 1) (early-column "rows: value before its column" 2)
+           (refused "control: foreign log" (patched d 16 "FOREIGN!") 409 (cons (SOpen) (loads)))
+           (refused "control: damaged frame" (patched d (fx- n 20) "BAD!") 409 (cons (SOpen) (loads))))))
+  ;; Frames with a right checksum that no write of this database can have made: a row and a delete in a table that does not
+  ;; exist, a row with a value too many, an unknown operation, and group and merge frames that cannot be decoded. The host
+  ;; sends what it reads, so the open calls them damage (914) and not a bad argument, a bad schema or a missing row.
+  ;; `d` with the same frame of operation op in its log keeps its earlier rows, which open again without the frame.
+  (def bad-frames () -> bool
+    (let* ((d (must "bad frames" (new-dev 11) (data)))
+           (row (lambda ((n i64)) -> (vec dbt/DbVal) (vec-set (extra-vals 0 n "x" (vec-make n (dbt/DbNull))) 0 (dbt/DbInt 77))))
+           (wr (lambda ((op cd/WriteOp)) -> str (match (cd/admw-encode (list op)) ((res/Ok b) b) ((res/Err _) (error "admw")))))
+           (put (lambda ((tid i64) (n i64)) -> str (wr (cd/OpPut tid (dbt/make-dbrow 77 (row n))))))
+           (bad (lambda ((name str) (op i64) (pay str)) -> bool
+                  (match (append-frame d op pay)
+                    ((res/Ok x) (refused (cat "bad frames: " name) x 914 (cons (SOpen) (loads))))
+                    ((res/Err e) (error (cat name (dev-err e))))))))
+      (and (fx/cases bad 3
+             ("row of no table" (lg/ADML-OP-WRITE) (put 9 3))
+             ("delete in no table" (lg/ADML-OP-WRITE) (wr (cd/OpDel 9 1)))
+             ("row with 9 values" (lg/ADML-OP-WRITE) (put 1 9))
+             ("write" (lg/ADML-OP-WRITE) "ADMW")
+             ("group" (lg/ADML-OP-GROUP) "ADGP")
+             ("merge" (lg/ADML-OP-SYNC-MERGE) "ADSM"))
+           (chk "bad frames: the database without them" (match (run d (list (SOpen))) ((res/Ok _) t) (_ nil))))))
+  ;; Status of the first OP-LOAD-CHUNK of an open of d, for a file of tot bytes.
+  (def- chunk-code ((d Dev) (nm str) (tot i64)) -> i64
+    (match (open-load d -1 (SEGS-FIRST))
+      ((res/Err e) (error (cat "chunk-code: " (dev-err e))))
+      ((res/Ok l) (fx/reply-code (fx/call (dev-cs l) (pr/OP-LOAD-CHUNK)
+                                          (vec (pr/MvStr nm) (pr/MvInt 0) (pr/MvInt tot) (pr/MvBytes "12345678") (pr/MvBool nil)))))))
+  ;; The host streams a large file and names its size first. A segment that is shorter or longer than the manifest says, or
+  ;; a log above 16 MiB, is damage (914). A file that the manifest does not list is a mistake of the host (901).
+  (def bad-sizes () -> bool
+    (let* ((d (must "bad sizes" (new-dev 11) (append (data) (list (SCkpt))))) (nm "genesis.adms") (n (len (file d nm)))
+           (lg (fx/log-name (en/engine-active-log-seq (eng d))))
+           (want (lambda ((lbl str) (file-nm str) (tot i64) (code i64)) -> bool
+                   (chk (cat "bad sizes: " lbl) (fx= (chunk-code d file-nm tot) code)))))
+      (fx/cases want 4
+        ("right" nm n 0) ("short" nm (fx- n 1) 914) ("long" nm (fx+ n 1) 914)
+        ("log over the budget" lg 16777216 111) ("long log" lg 16777217 914) ("no such file" "genesis.admz" n 901)))))

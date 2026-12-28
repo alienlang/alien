@@ -1,0 +1,68 @@
+;;; tests/db_mobile/query/vector_test_metrics.aln -- Group 3: filtered search for every metric, the cosine floor of a
+;;; query, and RRF order and cap.
+
+(module vector_test_metrics
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p hits-bit-eq-p all-hits-live-and-exact-p hits-contains-pk-p
+                                      put-initial insert-range range-vec sidecar canon4 range-sidecar del-vec-range
+                                      mk-mod-filter filtered-hits-p))
+  (export g-filtered-hnsw-metrics-and-rrf)
+
+  ;; Build a list of consecutive PKs [i..n] (for RRF top-100 cap test, tail-rec).
+  (def- mk-pk-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx> i n) (reverse acc) (mk-pk-list (fx+ i 1) n (cons i acc))))
+
+  ;; Build a list repeating value x n times (for RRF duplicate-position cap test, tail-rec).
+  (def- mk-rep-pks ((x i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (mk-rep-pks x (fx- n 1) (cons x acc))))
+
+  ;; IP selects PK 2 despite PK 1 being the L2 nearest neighbor.
+  (def- ip-filtered-p () -> bool
+    (let ((q (vec 1.0 0.0 0.0 0.0)))
+      (with-ok ((s0 (sidecar (vc/MetricIP) 4))
+                (s1 (put-initial s0 1 q))
+                (s2 (put-initial s1 2 (vec 10.0 0.0 0.0 0.0)))
+                (qv (canon4 (vc/MetricIP) q)))
+        (let ((sh (vc/vec-promote-delta s2)))
+          (with-ok ((hs (vc/vec-search sh q 1 64 nil nil)))
+            (and (fx= (len hs) 1) (fx= (vc/vechit-pk (car hs)) 2)
+                 (all-hits-live-and-exact-p sh qv hs nil)))))))
+
+  ;; Query-time cosine validation rejects below the floor and accepts the exact boundary.
+  (def- cosine-floor-p () -> bool
+    (let ((floor-q (vec 8.881784197001252e-16 0.0 0.0 0.0)))
+      (with-ok ((s0 (sidecar (vc/MetricCosine) 4))
+                (s1 (put-initial s0 1 (vec 1.0 0.0 0.0 0.0))))
+        (let ((sh (vc/vec-promote-delta s1)))
+          (and (code-is-p (vc/vec-search sh (vec 8.88e-16 0.0 0.0 0.0) 1 64 nil nil) 4)
+               (with-ok ((qv (canon4 (vc/MetricCosine) floor-q))
+                         (hs (vc/vec-search sh floor-q 1 64 nil nil)))
+                 (and (fx= (len hs) 1) (all-hits-live-and-exact-p sh qv hs nil))))))))
+
+  ;; The L2 bitmap contains the deleted nearest PK, plus two other deleted rows.
+  (def- filtered-l2-p () -> bool
+    (with-ok ((vs1 (range-sidecar (vc/MetricL2) 60))
+              (vs (insert-range 61 70 (del-vec-range 2 6 (vc/vec-promote-delta vs1)) range-vec)))
+      (let ((q (range-vec 2)) (fm (mk-mod-filter 1 70 2 (map))))
+        (with-ok ((qv (canon4 (vc/MetricL2) q))
+                  (ann (vc/vec-search vs q 10 64 nil fm))
+                  (exact (vc/vec-search vs q 10 64 t fm))
+                  (empty (vc/vec-search vs q 10 64 nil (map))))
+          (and (null empty) (filtered-hits-p vs qv ann fm 10 (list 2 4 6)) (hits-bit-eq-p ann exact))))))
+
+  ;; RRF resolves equal scores by PK and applies its 100-position cap before deduplication.
+  (def- rrf-order-and-cap-p () -> bool
+    (and (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 0 60.0) 1)
+         (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 5 -1.0) 1)
+         (with-ok ((rh (vc/vec-hybrid-rrf (list 3 3 2 9) (list 2 3) 3 60.0)))
+           (and (fx= (len rh) 3) (fx= (vc/vechit-pk (car rh)) 2)
+                (fx= (vc/vechit-pk (nth 1 rh)) 3) (fx= (vc/vechit-pk (nth 2 rh)) 9)
+                (= (f64->bits (vc/vechit-score (car rh))) (f64->bits (vc/vechit-score (nth 1 rh))))))
+         (with-ok ((r100 (vc/vec-hybrid-rrf (mk-pk-list 1 105 nil) nil 105 60.0)))
+           (and (fx= (len r100) 100) (not (hits-contains-pk-p r100 101))
+                (with-ok ((rdup (vc/vec-hybrid-rrf (append (mk-rep-pks 1 100 nil) (list 2)) nil 5 60.0)))
+                  (and (fx= (len rdup) 1) (fx= (vc/vechit-pk (car rdup)) 1)))))))
+
+  ;; Group 3: Cross-metric filtered search, query-time cosine floor, and RRF ranking.
+  (def g-filtered-hnsw-metrics-and-rrf () -> bool
+    (and (filtered-l2-p) (ip-filtered-p) (cosine-floor-p) (rrf-order-and-cap-p))))

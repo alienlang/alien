@@ -1,0 +1,97 @@
+;;; tests/db_mobile/query/vector_test_bounds.aln -- Groups 7 and 8: huge ef and k, allow-all filter parity and bad
+;;; query positions, on random corpora.
+
+(module vector_test_bounds
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p hits-bit-eq-p same-hits-p put-initial sidecar
+                                      mk-mod-filter lcg-next))
+  (export g-huge-ef-k-and-edges g-unfiltered-allow-all-parity)
+
+  ;; The L2 and Cosine corpora retain their original 31-bit and 30-bit LCG sequences.
+  (def- random-lanes ((seed i64) (i i64) (dim i64) (mask i64) (v (!vec f64))) -> (pair (vec f64) i64)
+    (if (fx= i dim) (cons v seed)
+      (let* ((next (lcg-next seed mask))
+             (x (if (fx= dim 4) (f64 (fx- (fxmod next 2000) 1000))
+                  (f64- (f64/ (f64 (fxmod next 2001)) 1000.0) 1.0))))
+        (random-lanes next (fx+ i 1) dim mask (vec-set v i x)))))
+
+  ;; Construct rows from the fixture's seed and carry the final state into the next row.
+  (def- insert-random ((vs vc/VecSidecar) (i i64) (n i64) (seed i64) (dim i64) (mask i64))
+      -> (res/Result vc/VecSidecar vc/VecErr)
+    (if (fx> i n) (res/Ok vs)
+      (let ((row (random-lanes seed 0 dim mask (vec-make dim 0.0))))
+        (let-result (res/Ok res/Err) ((next (put-initial vs i (car row))))
+          (insert-random next (fx+ i 1) n (cdr row) dim mask)))))
+
+  ;; Build and promote a deterministic random corpus. The mask is selected by the fixture dimensions.
+  (def- random-shard ((metric vc/VecMetric) (dim i64) (n i64) (seed i64))
+      -> (res/Result vc/VecSidecar vc/VecErr)
+    (let-result (res/Ok res/Err) ((vs (sidecar metric dim))
+                                (loaded (insert-random vs 1 n seed dim (if (fx= dim 4) 2147483647 1073741823))))
+      (res/Ok (vc/vec-promote-delta loaded))))
+
+  ;; Offsets distinguish the exact top-1 oracle queries from the allow-all comparison queries.
+  (def- linear-query ((i i64) (a i64) (b i64) (c i64) (d i64)) -> (vec f64)
+    (vec (f64 (fx- (fx* i 37) a)) (f64 (fx- (fx* i 71) b)) (f64 (fx- (fx* i 113) c)) (f64 (fx- (fx* i 19) d))))
+
+  ;; Check every query, threading either the index or the random state through the generator.
+  (def- check-queries-p ((remaining i64) (seed i64) (query (fn (i64) (pair (vec f64) i64)))
+                         (check (fn ((vec f64)) bool))) -> bool
+    (or (fx= remaining 0)
+        (let ((row (query seed)))
+          (and (check (car row)) (check-queries-p (fx- remaining 1) (cdr row) query check)))))
+
+  ;; Every huge beam budget must match the exact top-1 result bit-for-bit.
+  (def- huge-ef-p ((sh vc/VecSidecar) (ef i64)) -> bool
+    (check-queries-p 50 1
+      (lambda ((i i64)) -> (pair (vec f64) i64) (cons (linear-query i 500 700 900 200) (fx+ i 1)))
+      (lambda ((q (vec f64))) -> bool
+        (same-hits-p (vc/vec-search sh q 1 64 t nil) (vc/vec-search sh q 1 ef nil nil)))))
+
+  ;; Group 7: Huge ef and k guard against i61 overflow, even on an empty sidecar.
+  (def g-huge-ef-k-and-edges () -> bool
+    (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (i61-max (dbt/DB-I61-MAX)))
+      (and (with-ok ((empty (vc/vec-sidecar-new (vc/MetricL2) 4 1048576)))
+             (and (code-is-p (vc/vec-search empty (vec nan 0.0 0.0 0.0) 5 64 nil nil) 3)
+                  (code-is-p (vc/vec-search empty (vec-make 3 1.0) 5 64 nil nil) 2)
+                  (with-ok ((hs (vc/vec-search empty (vec 1.0 2.0 3.0 4.0) i61-max i61-max nil nil))) (null hs))))
+           (all-cases-p (list nan inf (f64- 0.0 inf))
+             (lambda ((rrf-k f64)) -> bool (code-is-p (vc/vec-hybrid-rrf (list 1) (list 1) 5 rrf-k) 1)))
+           (with-ok ((hs (vc/vec-hybrid-rrf (list 10 20) (list 20 30) 3 0.0)))
+             (and (fx= (len hs) 3) (fx= (vc/vechit-pk (car hs)) 20) (f64= (vc/vechit-score (car hs)) 1.5)))
+           (with-ok ((sh (random-shard (vc/MetricL2) 4 500 12345)))
+             (and (all-cases-p (list 576460752303423488 1000000000000000000 i61-max)
+                    (lambda ((ef i64)) -> bool (huge-ef-p sh ef)))
+                  (with-ok ((hs (vc/vec-search sh (vec 0.0 0.0 0.0 0.0) i61-max 64 nil nil)))
+                    (fx= (len hs) 500)))))))
+
+  ;; Compare an unfiltered query with the same query and an explicit allow-all bitmap.
+  (def- allow-all-parity-p ((sh vc/VecSidecar) (all (map i64 bool)) (q (vec f64)) (k i64) (ef i64)) -> bool
+    (same-hits-p (vc/vec-search sh q k ef nil nil) (vc/vec-search sh q k ef nil all)))
+
+  ;; Group 8: Allow-all parity across exact scan, HNSW beam and k > 512.
+  (def g-unfiltered-allow-all-parity () -> bool
+    (and (with-ok ((sh (random-shard (vc/MetricCosine) 16 200 77777)))
+           (let ((all (mk-mod-filter 1 200 1 (map))))
+             (all-cases-p (list (vec 60 99991 10) (vec 20 88881 64))
+               (lambda ((row (vec i64))) -> bool
+                 (check-queries-p (at row 0) (at row 1)
+                   (lambda ((seed i64)) -> (pair (vec f64) i64) (random-lanes seed 0 16 1073741823 (vec-make 16 0.0)))
+                   (lambda ((q (vec f64))) -> bool (allow-all-parity-p sh all q 10 (at row 2))))))))
+         (with-ok ((sh (random-shard (vc/MetricL2) 4 600 54321)))
+           (let ((all (mk-mod-filter 1 600 1 (map))) (q (vec 0.0 0.0 0.0 0.0)))
+             (and (with-ok ((h0 (vc/vec-search sh q 600 64 nil nil)) (h1 (vc/vec-search sh q 600 64 nil all)))
+                    (and (fx= (len h0) 600) (hits-bit-eq-p h0 h1)))
+                  (check-queries-p 30 0
+                    (lambda ((i i64)) -> (pair (vec f64) i64) (cons (linear-query i 400 500 600 100) (fx+ i 1)))
+                    (lambda ((probe (vec f64))) -> bool (allow-all-parity-p sh all probe 10 16))))))
+         ;; Truncated, negative and FIXMAX query positions must produce VecBadArg.
+         (with-ok ((empty (sidecar (vc/MetricL2) 4)))
+           (let ((raw (cat (bytes-byte 4) "short")))
+             (all-cases-p (list 0 -1 1152921504606846975)
+               (lambda ((qpos i64)) -> bool
+                 (match (vc/vec-search-mv-reals empty raw qpos 4 5 16 t)
+                   ((res/Err (vc/VecBadArg)) t) (_ nil)))))))))

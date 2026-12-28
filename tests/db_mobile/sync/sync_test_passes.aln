@@ -1,0 +1,65 @@
+;;; tests/db_mobile/sync/sync_test_passes.aln -- Groups 2, 4 and 7b: whole and paused passes, the pass manager and
+;;; the final roots.
+
+(module sync_test_passes
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_test_replicas :only (peer put1 put2 del1 put-range err-code))
+  (import sync_test_requester :only (start asks make-end end-a end-b end-st drive drive-paused converged trips
+                                     mgr-start))
+  (export g-reconcile g-paused g-manager g-final-roots)
+
+  ;; Group 2: identical replicas in one round trip, a paged pull, slices with at most two rows per answer, a multi-level
+  ;; diff of 150 rows with a delete, and two replicas that share an id.
+  (def g-reconcile () -> bool
+    (let* ((a0 (peer 1001)) (b0 (peer 2002)) (same (drive a0 b0 (start a0 50) 5000 10 20))
+           (full (put2 (put-range b0 1 12 "b" 5000) 2 7 "tag7" 5000))
+           (a1 (put-range a0 1 6 "a" 5000)) (part (drive a1 (put-range b0 3 10 "b" 5100) (start a1 50) 5200 2 50))
+           (a2 (put2 (del1 (put-range a0 1 90 "a" 6000) 60 6500) 2 1 "a1" 6500))
+           (deep (drive a2 (put2 (put-range b0 50 150 "b" 6100) 2 1 "b1" 6600) (start a2 200) 7000 16 200))
+           (c1 (put1 a0 200 "aaa" 1.0 7000)))
+      (and (converged "empty replicas" same) (f/want "empty replicas: round trips" 1 (trips same))
+           (converged "paged pull" (drive a0 full (start a0 50) 5001 3 50))
+           (converged "two rows per answer" part) (f/chk "two rows per answer: several slices" (fx>= (trips part) 4))
+           (converged "150 rows" deep)
+           (f/chk "the delete wins" (null (f/must "read" (sy/sync-replica-read-row (end-b deep) 1 60))))
+           (converged "same replica id" (drive c1 (put1 (peer 1001) 200 "zzz" 2.0 7000) (start c1 50) 7001 10 50)))))
+
+  ;; Answer of b to the request of a managed pass.
+  (def- answer-to ((b sy/SyncReplica) (st sy/PassStep)) -> sy/SyncResp
+    (match st
+      ((sy/PassSendReq _ rq _ _)
+       (let ((resp (sy/respondresult-resp (sy/sync-respond b rq 9000 5)))) (if (null resp) (error "FAIL: no answer") resp)))
+      (_ (error "FAIL: no request"))))
+
+  ;; Group 4a: passes of one round trip per session finish, as a push of 80 rows and as a diff of 80 against 81.
+  (def g-paused () -> bool
+    (let* ((a (put-range (peer 4001) 1 80 "a" 8000)) (b (peer 4002)) (st (start a 1)))
+      (and (converged "push, one round trip at a time" (drive-paused (make-end a b st) 64 40))
+           (converged "diff, one round trip at a time" (drive-paused (make-end a (put-range b 40 120 "b" 8100) st) 32 80)))))
+
+  ;; Group 4b: a fifth peer is refused while four passes run; once p1 and then p2 pause, it replaces p1, also when a stray
+  ;; answer for p1 arrives in between.
+  (def g-manager () -> bool
+    (let* ((a (peer 4001)) (b (put-range (peer 4002) 1 5 "x" 8000))
+           (r1 (mgr-start (sy/sync-mgr-empty) a "p1" 1 1)) (r2 (mgr-start (car r1) a "p2" 2 1))
+           (m4 (car (mgr-start (car (mgr-start (car r2) a "p3" 3 5)) a "p4" 4 5)))
+           (d1 (sy/sync-mgr-on-resp m4 a "p1" (answer-to b (cdr r1)) 9000))
+           (d2 (sy/sync-mgr-on-resp (car d1) a "p2" (answer-to b (cdr r2)) 9000))
+           (stray (sy/sync-mgr-on-resp (car d2) a "p1" (answer-to b (cdr r1)) 9000))
+           (m5 (car (mgr-start (car stray) a "p5" 5 5))))
+      (and (f/want "a fifth running pass" 12 (err-code (sy/sync-mgr-start-or-resume m4 a "p5" 5 5)))
+           (f/chk "a stray answer is ignored" (null (cdr stray)))
+           (f/want "passes after the replacement" 4 (sy/sync-mgr-count m5))
+           (f/want "p2 goes on with its pass" 2
+                   (match (cdr (mgr-start m5 a "p2" 999 5)) ((sy/PassSendReq p _ _ _) (sy/syncpass-pass-id p)) (_ -1)))
+           (f/want "passes after an abort" 3 (sy/sync-mgr-count (sy/sync-mgr-abort m5 "p3"))))))
+
+  ;; Group 7b: a pass ends with fresh roots, so a write that reaches the responder just before them is still pulled.
+  (def g-final-roots () -> bool
+    (let* ((a (peer 8001)) (b (put1 (peer 8002) 1 "r1" 1.0 5000)) (e (drive a b (start a 10) 5100 100 2))
+           (b1 (put1 (end-b e) 2 "r2" 2.0 5300)))
+      (and (f/chk "roots are asked for again" (match (asks (end-st e)) ((cons (sy/ReqRoots) _) t) (_ nil)))
+           (let ((e1 (drive (end-a e) b1 (end-st e) 5400 100 1)))
+             (and (f/chk "the late write needs another round" (not (null (asks (end-st e1)))))
+                  (converged "late write" (drive (end-a e1) (end-b e1) (end-st e1) 5500 100 10))))))))

@@ -1,0 +1,105 @@
+;;; tests/db_mobile/sync/sync_test_answers.aln -- Groups 3b, 6b, 6c and 7a: malformed answers, child answers, slices
+;;; and leaves of depth 16.
+
+(module sync_test_answers
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_test_replicas :only (peer wide-peer put1 put2 put-later put-wide table-of cell gran))
+  (import sync_test_requester :only (start reply-status reply failed asks children-depth rejects sum empties roots
+                                     wide-roots leaf leaf-of child mgr-start))
+  (import sync_test_responder :only (key-in-nib))
+  (export g-malformed g-children g-slices g-depth-16)
+
+  ;; Group 3b: the requester refuses malformed root, key, slice and push answers, and descends when a leaf has too many keys.
+  (def g-malformed () -> bool
+    (let* ((r (put1 (peer 3002) 1 "c1" 1.0 5000)) (st0 (start r 20)) (root (ft/prefix-root))
+           (keys (reply r st0 (roots (sum 2 9 9)))) (e5 (leaf 5 1 2)) (e10 (leaf 10 1 1))
+           (slice (reply r keys (list (sy/AnsKeys 1 root nil (list e5)))))
+           (pk (match (nth 1 (asks slice)) ((sy/ReqRowsFor _ ps) (car ps)) (_ (error "FAIL: no slice"))))
+           (absent (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent pk)) t)))
+      (and (rejects "roots" r st0 (list (cons "digest without rows" (roots (sum 0 1 1)))))
+           (f/want "storage full" 15 (failed (reply-status r st0 (sy/RespStorageFull) nil)))
+           (f/want "capacity exceeded" 16 (failed (reply-status r st0 (sy/RespCapacityExceeded) nil)))
+           (rejects "keys" r keys
+             (list (cons "unsorted" (list (sy/AnsKeys 1 root nil (list e10 e5))))
+                   (cons "65 entries" (list (sy/AnsKeys 1 root nil
+                                                        (f/tabulate 1 65 (lambda ((i i64)) -> ft/LeafEntry (leaf i 1 i))))))
+                   (cons "too many, with entries" (list (sy/AnsKeys 1 root t (list e10))))))
+           (f/want "too many keys: ask for children" 0 (children-depth (reply r keys (list (sy/AnsKeys 1 root t nil)))))
+           (rejects "slice" r slice
+             (list (cons "no rows but more" (list (sy/AnsPushOk 1 1) (sy/AnsRowsFor 1 nil t)))
+                   (cons "push of another table" (list (sy/AnsPushOk 999 1) absent))
+                   (cons "extra item" (list (sy/AnsPushOk 1 1) absent (sy/AnsRoots nil))))))))
+
+  ;; Group 6b: child answers of the wrong size, retries, rows outside the prefix, and answers from another group.
+  (def g-children () -> bool
+    (let* ((a (peer 6001)) (r (put2 (put-later a 1 65) 2 1 "t2" 5000)) (root (ft/prefix-root)) (c0 (child root 0))
+           (c1 (child root 1))
+           (st0 (start r 10)) (h0 (match st0 ((sy/PassSendReq _ rq _ _) (sy/syncreq-hdr rq)) (_ (error "FAIL: no request"))))
+           (foreign (sy/make-syncmsghdr 1 999 (sy/syncmsghdr-schema-fp h0) (sy/syncmsghdr-pass-id h0) (sy/syncmsghdr-req-seq h0)))
+           (st1 (reply r st0 (roots (sum 65 1 1))))
+           ;; Two children differ, so the next request asks for both; the answer covers the first and defers the second.
+           (two (reply r st1 (list (sy/AnsChildren 1 root (cons (sum 65 3 3) (cons (sum 65 4 4) (empties 14)))))))
+           (own (f/must "children" (ft/fpt-children (sy/synctable-fp-tree (table-of r 1)) c0)))
+           (again (reply r two (list (sy/AnsChildren 1 c0 own) (sy/AnsRetry 2 1 c1))))
+           ;; One row under digit 1 only: the pass asks for the rows under digit 0 and gets that one.
+           (pk (key-in-nib 1 1)) (n1 (put1 a pk "in-nib1" 1.0 5000))
+           (s1 (f/must "summary" (ft/fpt-prefix-summary (sy/synctable-fp-tree (table-of n1 1)) c1)))
+           (pull (reply n1 (reply n1 (start n1 10) (roots (sum 65 9 9)))
+                        (list (sy/AnsChildren 1 root (cons (sum 1 7 7) (cons s1 (empties 14))))))))
+      (and (f/chk "an answer from another group is ignored"
+                  (null (cdr (sy/sync-mgr-on-resp (car (mgr-start (sy/sync-mgr-empty) r "p" 77 10)) r "p"
+                                                  (sy/make-syncresp foreign (sy/RespOk) (list (sy/AnsRoots nil))) 5000))))
+           (rejects "children" r st1 (list (cons "15 of 16" (list (sy/AnsChildren 1 root (empties 15))))
+                                           (cons "retry of the first item" (list (sy/AnsRetry 2 1 root)))))
+           (f/chk "the deferred child is asked for again"
+                  (match (asks again)
+                    ((cons (sy/ReqChildren 1 pr) _)
+                     (and (fx= (ft/prefix-depth pr) 1) (fx= (rg/mixedkey-cmp (ft/prefix-key pr) (ft/prefix-key c1)) 0)))
+                    (_ nil)))
+           (rejects "rows" n1 pull (list (cons "outside the prefix" (list (sy/AnsRows 1 c0 (list (cell n1 pk)) nil))))))))
+
+  ;; Group 6c: a rows-for answer must fit the byte limit, name the keys in order, say `more` exactly when keys are left, and
+  ;; match the push. A leaf that grew past 64 rows while its keys were on the way is asked for by children.
+  (def g-slices () -> bool
+    (let* ((w (put-wide (wide-peer 7001) 1)) (l (put2 (wide-peer 7002) 3 1 "small" 4000)) (ks (f/visit-order 1 4))
+           (root (ft/prefix-root))
+           (got (f/map-list (lambda ((pk i64)) -> sy/SyncRowOrAbsent (sy/SyncGotRow (gran w 3 pk))) ks))
+           (none (f/map-list (lambda ((pk i64)) -> sy/SyncRowOrAbsent (sy/SyncGotAbsent pk)) ks))
+           (st (reply l (reply l (start l 10) (wide-roots)) (list (sy/AnsKeys 3 root nil (f/map-list leaf-of ks)))))
+           (ans (lambda ((name str) (pushed i64) (its (list sy/SyncRowOrAbsent)) (more bool)) -> (pair str (list sy/SyncRespItem))
+                  (cons name (list (sy/AnsPushOk 3 pushed) (sy/AnsRowsFor 3 its more)))))
+           (a1 (put1 (peer 7003) 1 "a" 1.0 5000)))
+      (and (rejects "rows-for" l st
+             (list (ans "over 2.5 MiB" 1 got nil) (ans "absent row of another key" 1 (list (sy/SyncGotAbsent 99999)) t)
+                   (ans "row of another key" 1 (list (nth 1 got)) t) (ans "complete but more" 1 none t)
+                   (ans "none but more" 1 nil t)
+                   (ans "one of four, no more" 1 (list (car got)) nil) (ans "wrong push count" 99 (list (car got)) t)))
+           (f/want "a leaf that grew past 64 rows" 0
+                   (children-depth (reply (put-later a1 2 66) (reply a1 (start a1 10) (roots (sum 2 3 4)))
+                                          (list (sy/AnsKeys 1 root nil (list (leaf-of 1))))))))))
+
+  ;; Follow child queries down to depth 15 along digit 0, the only one that ever differs.
+  (def- descend ((r sy/SyncReplica) (st sy/PassStep) (d i64)) -> sy/PassStep
+    (match (asks st)
+      ((cons (sy/ReqChildren tid pr) _)
+       (f/want "table of the child query" 1 tid)
+       (f/want "depth of the child query" d (ft/prefix-depth pr))
+       (if (fx= d 15) st (descend r (reply r st (list (sy/AnsChildren 1 pr (cons (sum 65 5 5) (empties 15))))) (fx+ d 1))))
+      (_ (error "FAIL: no child query"))))
+
+  ;; Group 7a: a leaf of depth 16 holds one key, so it can't count two rows or have too many keys.
+  (def g-depth-16 () -> bool
+    (let* ((r (put1 (peer 8001) (rg/unmix-pk (rg/make-mixedkey 0 0)) "z0" 1.0 5000))
+           (st (descend r (reply r (start r 25) (roots (sum 65 5 5))) 0))
+           (pr (match (asks st) ((cons (sy/ReqChildren _ p) _) p) (_ (ft/prefix-root))))
+           (with (lambda ((s ft/FpSummary)) -> (list sy/SyncRespItem) (list (sy/AnsChildren 1 pr (list s (ft/fpsummary-empty))))))
+           (leaf16 (reply r st (with (sum 1 6 6)))))
+      (and (rejects "depth 16" r st (list (cons "two rows" (with (sum 2 6 6)))))
+           (match (asks leaf16)
+             ((cons (sy/ReqKeys 1 p16) _)
+              (and (f/want "depth of the key query" 16 (ft/prefix-depth p16))
+                   (rejects "depth 16" r leaf16 (list (cons "too many keys" (list (sy/AnsKeys 1 p16 t nil)))))))
+             (_ (error "FAIL: no key query at depth 16")))))))

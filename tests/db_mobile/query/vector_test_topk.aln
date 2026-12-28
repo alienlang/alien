@@ -1,0 +1,123 @@
+;;; tests/db_mobile/query/vector_test_topk.aln -- Group 9: exact and graph top-k on delta, heap and mapped shards,
+;;; and the error margins of exact search.
+
+(module vector_test_topk
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import db.vector :as dv)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (import vector_test_fixtures :only (with-ok all-cases-p put-initial insert-range))
+  (import vector_test_oracle :only (shape-vec shape-pk put-shape exact-topk-p ann-live-p))
+  (export exact-topk-status)
+
+  ;; Open the single shard as mapped, without silently substituting heap storage on failure.
+  (def- as-mapped ((vs vc/VecSidecar) (m vc/VecMetric) (dim i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (match (vseg/admv-encode-shard 1 1 m dim (car (vc/vec-sidecar-shards vs)) (vc/vec-sidecar-tokens vs))
+      ((res/Err _) (res/Err (vc/VecBadSegment)))
+      ((res/Ok raw)
+       (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil t "")
+         ((res/Err _) (res/Err (vc/VecBadSegment)))
+         ((res/Ok vw) (vc/vec-sidecar-from-mapped-view vw 1073741824))))))
+
+  ;; Check k values around the pool sizes on a delta, on a shard, and on a heap or mapped shard plus a delta, with
+  ;; deletions and a filter. Heap and mapped shards must also encode to the same segment.
+  (def- topk-shape-ok-p ((shape i64) (metric i64) (m vc/VecMetric) (dim i64)) -> bool
+    (let ((n 210))
+      (with-ok ((empty (vc/vec-sidecar-new m dim 1073741824)) (d (put-shape shape 0 n dim empty)))
+        (let* ((sh (vc/vec-promote-delta d))
+               (gone (vc/vec-delete (vc/vec-delete sh 1000) 300))
+               (q (shape-vec shape 500 dim))
+               (fm (put (put (put (put (put (map) 993 t) 986 t) 300 t) 5 t) 160 t)))
+          (with-ok ((mx (put-shape shape 10 70 dim gone)) (mapped (as-mapped sh m dim))
+                    (mp0 (put-shape shape 10 70 dim mapped)))
+            (let ((mp (vc/vec-delete (vc/vec-delete mp0 1000) 300)))
+              (and (all-cases-p (list 1 9 60 1000000000000000000)
+                     (lambda ((k i64)) -> bool (exact-topk-p d metric m dim n k q nil)))
+                   (exact-topk-p (vc/vec-delete (vc/vec-delete d 300) 1000) metric m dim n 60 q nil)
+                   (all-cases-p (list 1 9 104 105)
+                     (lambda ((k i64)) -> bool (exact-topk-p sh metric m dim n k q nil)))
+                   (exact-topk-p mx metric m dim n 9 q nil) (exact-topk-p mx metric m dim n 9 q fm)
+                   (exact-topk-p mx metric m dim n 209 q nil)
+                   (ann-live-p gone metric m dim 5 (shape-vec shape 0 dim)) (ann-live-p gone metric m dim 5 (shape-vec shape 100 dim))
+                   (vc/vec-sidecar-has-mapped-p mp)
+                   (with-ok ((raw (vc/vec-seg-encode-checked mp))) (equal raw (vc/vec-seg-encode mx)))
+                   (exact-topk-p mp metric m dim n 9 q nil) (exact-topk-p mp metric m dim n 9 q fm)
+                   (exact-topk-p mp metric m dim n 65 q nil))))))))
+
+  ;; All shapes and metrics for one dimension.
+  (def- topk-dim-ok-p ((dim i64) (shape i64)) -> bool
+    (or (fx> shape 4)
+        (and (topk-shape-ok-p shape 0 (vc/MetricL2) dim) (topk-shape-ok-p shape 1 (vc/MetricIP) dim)
+             (topk-shape-ok-p shape 2 (vc/MetricCosine) dim) (topk-dim-ok-p dim (fx+ shape 1)))))
+
+  ;; Canonical but unnormalized vectors 0..i-1 of shape 4, before acc.
+  (def- raw-rows ((i i64) (dim i64) (acc (list f32-vec))) -> (list f32-vec)
+    (if (fx<= i 0)
+      acc
+      (match (vc/vec-validate-and-canon (vc/MetricIP) dim (shape-vec 4 (fx- i 1) dim))
+        ((res/Err _) nil)
+        ((res/Ok v) (raw-rows (fx- i 1) dim (cons v acc))))))
+
+  ;; `put-shape` PKs of vectors 0..i-1, before acc.
+  (def- raw-pks ((i i64) (acc (list i64))) -> (list i64)
+    (if (fx<= i 0) acc (raw-pks (fx- i 1) (cons (shape-pk (fx- i 1)) acc))))
+
+  ;; A prebuilt cosine shard may hold rows that are not unit vectors, and exact search still ranks them exactly.
+  (def- unnormalized-shard-ok-p ((dim i64) (n i64)) -> bool
+    (let ((sh (vc/vec-shard-make 1 (dv/hnsw-build-batch (dv/VecDistIP) dim 16 100 (apply vec (raw-rows n dim nil)))
+                                 (apply vec (raw-pks n nil)) (map) n)))
+      (match (vc/vec-sidecar-from-shards (vc/MetricCosine) dim 1073741824 (list sh) (map))
+        ((res/Err _) nil)
+        ((res/Ok vs) (exact-topk-p vs 2 (vc/MetricCosine) dim n 9 (shape-vec 2 500 dim) nil)))))
+
+  ;; Graph search returns k hits for each k from `k` to 120.
+  (def- ann-counts-ok-p ((vs vc/VecSidecar) (dim i64) (k i64) (v (vec f64))) -> bool
+    (or (fx> k 120) (and (ann-live-p vs 0 (vc/MetricL2) dim k v) (ann-counts-ok-p vs dim (fx+ k 1) v))))
+
+  ;; Among many equal vectors the graph search alone can reach fewer than k, and then the bitmap search must fill in.
+  (def- equal-vectors-ok-p ((dim i64) (n i64)) -> bool
+    (let ((v (shape-vec 0 1 dim)))
+      (with-ok ((vs (vc/vec-sidecar-new (vc/MetricL2) dim 1073741824))
+                (d (insert-range 0 (fx- n 1) vs (lambda ((_ i64)) -> (vec f64) v))))
+        (ann-counts-ok-p (vc/vec-promote-delta d) dim 1 v))))
+
+  ;; Two decoys fill the k=1 pool before the winning row arrives. Check its PK and exact score against the reference.
+  (def- topk-margin-ok-p ((metric i64) (m vc/VecMetric) (q (vec f64)) (decoy (vec f64)) (best (vec f64))) -> bool
+    (let ((dim (vec-len q)))
+      (with-ok ((s0 (vc/vec-sidecar-new m dim 1073741824))
+                (s1 (put-initial s0 1000 decoy))
+                (s2 (put-initial s1 993 decoy))
+                (s3 (put-initial s2 986 best)))
+        (exact-topk-p s3 metric m dim 3 1 q nil))))
+
+  ;; Set the first 16 lanes large so the remaining products round near half an f32 step.
+  (def- margin-head ((i i64) (out (!vec f64))) -> (vec f64)
+    (if (fx>= i 16) out (margin-head (fx+ i 1) (vec-set out i 1.00005))))
+
+  ;; L2 dot cancellation can overestimate the best row's distance past a reduced relative margin.
+  (def- topk-relative-margin-ok-p () -> bool
+    (let ((q (margin-head 0 (vec-make 4096 0.00024414135)))
+          (best (margin-head 0 (vec-make 4096 -0.00024414135))))
+      (topk-margin-ok-p 0 (vc/MetricL2) q (vec-set best 16 (f64- (vec-ref best 16) 0.005)) best)))
+
+  ;; Subnormal products need an absolute error floor even when the row norms are tiny.
+  (def- topk-absolute-margin-ok-p () -> bool
+    (let* ((q (vec-make 64 8.78e-23))
+           (decoy (vec-set (vec-make 64 -8.78e-23) 0 8.78e-23)))
+      (topk-margin-ok-p 0 (vc/MetricL2) q decoy (vec-set decoy 1 8.78e-23))))
+
+  ;; IP still needs the query norm in the error bound when the rows are much smaller than the query.
+  (def- topk-query-norm-margin-ok-p () -> bool
+    (let ((q (vec-make 200 1000000.75)) (best (vec-make 200 -1.0)))
+      (topk-margin-ok-p 1 (vc/MetricIP) q (vec-set best 0 -1.0000001192092896) best)))
+
+  ;; Group 9: Identify each margin regression separately, then compare exact and ANN ranking with the oracle.
+  (def exact-topk-status () -> i64
+    (cond
+      ((not (topk-relative-margin-ok-p)) 91)
+      ((not (topk-absolute-margin-ok-p)) 92)
+      ((not (topk-query-norm-margin-ok-p)) 93)
+      ((and (all-cases-p (list 3 63 64 77 200) (lambda ((dim i64)) -> bool (topk-dim-ok-p dim 0)))
+            (unnormalized-shard-ok-p 200 210) (equal-vectors-ok-p 16 700)) 0)
+      (t 9))))

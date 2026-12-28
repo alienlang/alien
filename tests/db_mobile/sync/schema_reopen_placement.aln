@@ -1,0 +1,106 @@
+;;; tests/db_mobile/sync/schema_reopen_placement.aln -- Groups 1 to 3: where migrations lie around register data,
+;;; tables without rows, and controls.
+
+(module schema_reopen_placement
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (tables new-dev new-dev-of SEGS-FIRST LOGS-FIRST NEWEST-FIRST))
+  (import schema_reopen_steps :only (Step SPut SDel SCkpt SRotate SOpen SOpenBare SLoad SMig SSkip SMigHere SEngine
+                                     SEngineDel mig add-col must data more loads load-name))
+  (import schema_reopen_state :only (state-of same-data coherent same-loads))
+  (export place-cases other-cases)
+
+  ;;; Groups 1-3: migration placement and controls
+  ;; The steps with every migration replaced by a step that only uses up its sequence number.
+  (def- unmigrated ((ss (list Step))) -> (list Step)
+    (if (null ss) nil
+      (cons (match (car ss) ((SMig _) (SSkip)) ((SMigHere _ _) (SSkip)) (s s)) (unmigrated (cdr ss)))))
+  ;; Number of columns the steps add.
+  (def- migrations ((ss (list Step)) (n i64)) -> i64
+    (if (null ss) n
+      (migrations (cdr ss) (fx+ n (match (car ss) ((SMig cols) (len cols)) ((SMigHere _ _) 1) (_ 0))))))
+  ;; Open after `pre` with `how`: the state must be that of the same history without migrations, but for the schema.
+  ;; Writes to every table must then work (after the fence checkpoint, which `how` may have left to a second open), and a
+  ;; further close and open must return exactly the state before it.
+  (def- reopen-ok ((name str) (pre (list Step)) (how Step)) -> bool
+    (let* ((d (must name (new-dev 11) (append pre (list how))))
+           (plain (must name (new-dev 11) (append (unmigrated pre) (list (SOpen))))) (a (state-of plain)) (b (state-of d))
+           (w (must name d (match how ((SOpenBare) (cons (SOpen) (more))) (_ (more))))) (x (state-of w))
+           (z (must name w (list (SOpen)))) (y (state-of z)))
+      (and (chk name (and (coherent d) (same-data a b (migrations pre 0))))
+           (chk (cat name ", then written") (coherent w))
+           (chk (cat name ", then reopened") (and (coherent z) (same-data x y 0))))))
+  ;; Check the reference host order, a pre-fence open, and both batch-replay controls.
+  (def- reopen-all ((name str) (pre (list Step))) -> bool
+    (reopen-cases pre
+      (list (cons name (SOpen)) (cons (cat name " in pieces") (SLoad 90 (SEGS-FIRST)))
+            (cons (cat name " before the fence") (SOpenBare))
+            (cons (cat "control: logs first: " name) (SLoad 0 (LOGS-FIRST)))
+            (cons (cat "control: newest first: " name) (SLoad 90 (NEWEST-FIRST))))))
+  ;; Run a nonempty table of labelled load orders against the same history.
+  (def- reopen-cases ((pre (list Step)) (cases (list (pair str Step)))) -> bool
+    (and (not (null cases)) (reopen-ok (car (car cases)) pre (cdr (car cases)))
+         (or (null (cdr cases)) (reopen-cases pre (cdr cases)))))
+  ;; The same for a history with frames that mean something else under a later schema (a row, or the delete of cells): no
+  ;; order is a control.
+  (def- reopen-any ((name str) (pre (list Step)) (hows (list Step))) -> bool
+    (if (null hows) (and (reopen-ok name pre (SOpen)) (reopen-ok (cat name " before the fence") pre (SOpenBare)))
+      (and (reopen-ok (cat name (load-name (car hows))) pre (car hows)) (reopen-any name pre (cdr hows)))))
+  ;; Rows with a value in an added column lie between two migrations: however the logs are loaded, the state is the same.
+  (def- same-however-loaded ((name str) (tid i64)) -> bool
+    (let* ((pre (append (data) (list (add-col 4 4) (SOpen) (SPut 4 3 "l") (SPut tid 3 "l") (add-col tid 4))))
+           (d (must name (new-dev 11) pre)) (x (must name d (list (SOpen)))))
+      (and (chk name (coherent x)) (same-loads name d (state-of x) (loads)))))
+  ;; The same for writes, deletes and migrations of engine-level sessions only, so that the register store starts from rows
+  ;; and replays every one of them, without a checkpoint and with one (`ck`) between two migrations.
+  (def- engine-however-loaded ((name str) (tid i64) (ck bool)) -> bool
+    (let* ((m (lambda ((c i64)) -> Step (add-col 4 c)))
+           (pre (list (SEngine tid 1 "a" nil) (SEngine tid 2 "b" nil) (SEngineDel tid 2) (m 4)
+                      (SEngine 4 1 "c" nil) (SEngine 4 2 "d" ck) (SEngineDel 4 2) (m 5) (SEngine 4 3 "e" nil) (add-col tid 4)))
+           (d (must name (new-dev 11) pre)) (x (must name d (list (SOpen)))))
+      (and (chk name (coherent x)) (same-loads name d (state-of x) (loads)))))
+  ;; A migrated table gets the next version of the database, which can equal its own version or be lower: tables 1, 2 and 4
+  ;; start at versions 2, 4 and 9 of a database at version 1. The state is that of tables that start at version 1.
+  (def- own-versions () -> bool
+    (let* ((pre (append (data) (list (add-col 1 4) (SOpenBare) (SCkpt) (SPut 1 3 "l") (mig (cons 4 4) (cons 2 4)))))
+           (d (must "table versions" (new-dev-of 11 (tables 2 4 9)) pre)) (x (must "table versions" d (list (SOpen)))))
+      (and (chk "table versions" (and (coherent x) (coherent (must "table versions, then written" x (more)))))
+           (same-loads "table versions" d (state-of (must "table versions 1" (new-dev 11) (append pre (list (SOpen))))) (loads)))))
+  ;; Migrations of table tid (1 or 2) and of the empty table 4 around its register data.
+  (def place-cases ((g str) (tid i64)) -> bool
+    (let* ((m (add-col tid 4)) (m4 (add-col 4 4)) (d (data)) (w (SPut tid 3 "l"))
+           (all (lambda ((lbl str) (pre (list Step))) -> bool (reopen-all (cat g " " lbl) pre))))
+      (and (same-however-loaded (cat g " new values between two migrations") tid)
+           (engine-however-loaded (cat g " engine-level only") tid nil)
+           (engine-however-loaded (cat g " engine-level only, checkpoint between") tid t)
+           (reopen-any (cat g " engine-level row") (append d (list (SEngine tid 4 "n" nil) m)) (loads))
+           (if (fx= tid 1) (reopen-any (cat g " engine-level delete") (append d (list (SEngineDel tid 1) m)) (loads))
+             (all "engine-level delete" (append d (list (SEngineDel tid 1) m))))
+           (reopen-ok (cat "control: same log: " g) (append d (list (SMigHere tid 4))) (SOpen))
+           (reopen-ok (cat g " same log in pieces") (append d (list (SMigHere tid 4))) (SLoad 90 (SEGS-FIRST)))
+           (fx/cases all 2
+             ("later log" (append d (list m)))
+             ("after a rotation" (append d (list (SRotate) w m)))
+             ("after an empty rotation" (append d (list (SRotate) m)))
+             ("two in one log" (append d (list (mig (cons 4 4) (cons tid 4)))))
+             ("two in different logs" (append d (list m4 m)))
+             ("two with an open between" (append d (list m4 (SOpen) w m)))
+             ("checkpoint before" (append d (list (SCkpt) w m)))
+             ("checkpoint before two" (append d (list (SCkpt) w m4 m)))
+             ("checkpoint between" (append d (list m4 (SOpen) (SCkpt) w m)))
+             ("fence checkpoint between" (append d (list m (SOpenBare) (SCkpt) (SPut 3 3 "m") (add-col tid 5))))))))
+  ;; Migrations of tables without rows, after data that is not register data, and controls that have none to upgrade.
+  (def other-cases () -> bool
+    (let ((d (data)) (m4 (add-col 4 4)) (m1 (add-col 1 4)))
+      (and (own-versions)
+           (fx/cases reopen-all 2
+             ("empty table" (append d (list m4)))
+             ("empty table, two columns" (append d (list (mig (cons 4 4) (cons 4 5)))))
+             ("only tombstones" (list (SOpen) (SPut 1 1 "a") (SDel 1 1) (SPut 2 1 "b") (SDel 2 1) m1))
+             ("only local data" (list (SOpen) (SPut 5 1 "a") m1)))
+           (reopen-any "engine-level rows" (list (SEngine 1 1 "a" nil) (SEngine 2 1 "b" nil) m1) (loads))
+           (reopen-any "engine-level checkpoint" (list (SEngine 1 1 "a" nil) (SEngine 2 1 "b" t) m1) (loads))
+           (fx/cases reopen-all 2
+             ("control: no migration" d)
+             ("control: local table" (append d (list (add-col 5 4))))
+             ("control: checkpoint just before" (append d (list (SCkpt) m1))))))))

@@ -1,0 +1,94 @@
+;;; tests/db_mobile/query/vector_test_lifecycle.aln -- Groups 2 and 5: promotion, pruning, merge and rebuild, exact
+;;; rescore and the filtered graph regimes.
+
+(module vector_test_lifecycle
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar hits-bit-eq-p exact-parity-p
+                                      get-vec-ok put-initial insert-range range-vec sidecar canon4 range-sidecar
+                                      del-vec-range mk-mod-filter filtered-hits-p has-token-p))
+  (export g-delta-incarnation-promote-rebuild g-rescore-regimes-and-mutants)
+
+  ;; Perform n overwrites of PK 1 in sidecar vs (for allocated-slot promotion trigger test, tail-rec).
+  (def- overwrite-pk1-n ((i i64) (n i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (if (fx>= i n) (res/Ok vs)
+      (let-result (res/Ok res/Err) ((next (vc/vec-put vs 1 (vec (f64 i) 1.0 0.0 0.0) (vc/make-vectoken 1 i))))
+        (overwrite-pk1-n (fx+ i 1) n next))))
+
+  ;; Group 2: A multi-chunk delta keeps exact scores across promotion, pruning and adjacent-shard merge.
+  (def g-delta-incarnation-promote-rebuild () -> bool
+    (with-ok ((delta (range-sidecar (vc/MetricCosine) 80)))
+      (let* ((q (range-vec 20)) (sh (vc/vec-promote-delta delta))
+             (keep (vc/vec-on-row-incarnation sh 5 t nil (vc/make-vectoken 5 1)))
+             (drop5 (vc/vec-on-row-incarnation keep 5 t nil (vc/make-vectoken 5 2)))
+             (drop6 (vc/vec-on-row-incarnation drop5 6 t t (vc/make-vectoken 6 1)))
+             (drop7 (vc/vec-on-row-incarnation drop6 7 nil nil (vc/make-vectoken 7 1)))
+             ;; Exactly 20/80 (25%) leaves the shard alone. One more deletion triggers pruning.
+             (at25 (del-vec-range 8 24 drop7)) (over25 (vc/vec-delete at25 25))
+             (rebuilt (vc/vec-rebuild-shards over25)))
+        (and (fx= (vc/vec-sidecar-live-count delta) 80) (fx= (vc/vec-sidecar-shard-count sh) 1)
+             (fx= (vc/vec-sidecar-delta-count sh) 0) (exact-parity-p delta sh q)
+             (not (null (get-vec-ok keep 5))) (null (get-vec-ok drop5 5))
+             (null (get-vec-ok drop6 6)) (null (get-vec-ok drop7 7))
+             (not (vc/vec-sidecar-shard-needs-rebuild-p at25))
+             (fx= (vc/vec-sidecar-est-bytes (vc/vec-rebuild-shards at25)) (vc/vec-sidecar-est-bytes at25))
+             (vc/vec-sidecar-shard-needs-rebuild-p over25) (not (vc/vec-sidecar-shard-needs-rebuild-p rebuilt))
+             (fx= (vc/vec-sidecar-live-count rebuilt) 59) (exact-parity-p over25 rebuilt q)
+             ;; Replace shard-resident PK 40, then add and merge the adjacent second shard.
+             (with-ok ((rep (vc/vec-put rebuilt 40 (vec 0.0 0.0 0.0 1.0) (vc/make-vectoken 40 9)))
+                       (loaded (insert-range 81 95 rep range-vec)))
+               (let* ((two (vc/vec-promote-delta loaded)) (merged (vc/vec-rebuild-shards two)))
+                 (and (fx= (vc/vec-sidecar-shard-count two) 2) (vc/vec-sidecar-shard-needs-rebuild-p two)
+                      (fx= (vc/vec-sidecar-shard-count merged) 1) (fx= (vc/vec-sidecar-live-count merged) 74)
+                      (has-token-p merged 40 40 9) (exact-parity-p two merged q))))))))
+
+  ;; Force exact scalar rescoring where the approximate graph distance cancels to zero.
+  (def- cancellation-rescore-p () -> bool
+    (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+              (s1 (put-initial s0 1 (vec 1073741824.0 1.0 0.0 0.0)))
+              (s2 (put-initial s1 2 (vec 1073741824.0 5.0 0.0 0.0))))
+      (let ((q (vec 1073741824.0 2.0 0.0 0.0)) (sh (vc/vec-promote-delta s2)))
+        (and (code-is-p (vc/vec-search sh q 0 64 nil nil) 1)
+             (code-is-p (vc/vec-search sh q 1 0 nil nil) 1)
+             (with-ok ((hd (vc/vec-search s2 q 1 64 t nil))
+                       (hs (vc/vec-search sh q 1 64 nil nil))
+                       (sr (restore-sidecar (vc/vec-seg-encode sh) 4194304))
+                       (hr (vc/vec-search sr q 1 64 nil nil)))
+               (and (not (null hs)) (f64= (vc/vechit-score (car hs)) 1.0)
+                    (hits-bit-eq-p hd hs) (hits-bit-eq-p hs hr)))))))
+
+  ;; Compare live, scalar-exact filtered hits in HNSW regimes 2 (20%) and 3 (50%).
+  (def- filtered-regimes-p () -> bool
+    (with-ok ((s (range-sidecar (vc/MetricL2) 200)))
+      (let ((sh (vc/vec-delete (vc/vec-promote-delta s) 50)) (q (range-vec 50)))
+        (with-ok ((qv (canon4 (vc/MetricL2) q)))
+          (all-cases-p (list (cons 5 8) (cons 2 16))
+            (lambda ((row (pair i64 i64))) -> bool
+              (let ((fm (mk-mod-filter 1 200 (car row) (map))))
+                (with-ok ((hs (vc/vec-search sh q 5 (cdr row) nil fm)))
+                  (filtered-hits-p sh qv hs fm 5 (list 50))))))))))
+
+  ;; Drop an empty shard and repair two dirty shards one at a time.
+  (def- rebuild-steps-p () -> bool
+    (with-ok ((s (range-sidecar (vc/MetricL2) 4)))
+      (let* ((a (vc/vec-promote-delta s)) (empty (del-vec-range 1 4 a)) (dropped (vc/vec-rebuild-shards empty)))
+        (and (vc/vec-sidecar-shard-needs-rebuild-p empty) (fx= (vc/vec-sidecar-shard-count dropped) 0)
+             (fx= (vc/vec-sidecar-est-bytes dropped) 0)
+             (with-ok ((b (insert-range 10 13 a range-vec)))
+               (let* ((dirty (del-vec-range 10 11 (del-vec-range 1 2 (vc/vec-promote-delta b))))
+                      (first (vc/vec-rebuild-shards dirty)) (second (vc/vec-rebuild-shards first)))
+                 (and (fx= (vc/vec-sidecar-shard-count dirty) 2)
+                      (fx= (vc/vec-sidecar-est-bytes dirty) 13312)
+                      (fx= (vc/vec-sidecar-est-bytes first) 9984)
+                      (vc/vec-sidecar-shard-needs-rebuild-p first)
+                      (fx= (vc/vec-sidecar-est-bytes second) 6656))))))))
+
+  ;; Group 5: Exact rescore, graph filters, allocated-slot promotion boundary and bounded rebuild.
+  (def g-rescore-regimes-and-mutants () -> bool
+    (and (cancellation-rescore-p) (filtered-regimes-p)
+         (with-ok ((s0 (sidecar (vc/MetricL2) 4))
+                   (s4096 (overwrite-pk1-n 0 4096 s0))
+                   (s4097 (vc/vec-put s4096 1 (vec 4096.0 1.0 0.0 0.0) (vc/make-vectoken 1 4096))))
+           (and (not (vc/vec-sidecar-needs-promote-p s4096)) (vc/vec-sidecar-needs-promote-p s4097)))
+         (rebuild-steps-p))))

@@ -1,0 +1,163 @@
+;;; tests/db_mobile/sync/sync_test_merge.aln -- Group 9: merge stamps, joins, push acknowledgements and quarantine.
+
+(module sync_test_merge
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_test_replicas :only (TBLS row1 row2 status items tombs replicas-roots-eq-p))
+  (export g-merge-changed-stamps g-cell-insert-and-join g-row-version-ties g-push-ack-order
+          g-cell-quarantine-sources g-at-skew-limit g-zero-accepted-stamp g-skew-limit-overflow)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 9: merge stamps and joins
+  ;; ---------------------------------------------------------------------------
+
+  ;; Only changed column stamps may block a merge in normal mode, even beside an unchanged ceiling stamp.
+  (def g-merge-changed-stamps () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
+           (live (rg/make-livereg (rg/make-regver (fxshl 10 16) 5) (rg/LiveAlive)))
+           (high (rg/make-regver (fxshl (fx- (rg/HLC-CEILING-MS) 1) 16) 5))
+           (old-col (rg/make-cellreg high (rg/CellValVal (dbt/DbText "aaa"))))
+           (new-col (rg/make-cellreg high (rg/CellValVal (dbt/DbText "zzz"))))
+           (score (rg/make-cellreg (rg/make-regver (fxshl 20 16) 5) (rg/CellValVal (dbt/DbReal 2.0))))
+           (old (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 old-col))))
+           (benign (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 old-col 3 score))))
+           (bad (sy/SyncRowCell (rg/make-cellrow 1 live (map 2 new-col 3 score))))
+           (hdr (sy/make-syncmsghdr 1 33 (sy/syncreplica-schema-fp rep) 1 1)))
+      (match (sy/sync-replica-merge-rows rep 1 (list old) (fx- (rg/HLC-CEILING-MS) 1))
+        ((res/Err _) nil)
+        ((res/Ok mr)
+         (let* ((before (sy/sync-set-hlc (sy/syncmergeresult-replica mr) (rg/hlc-zero)))
+                (ok (sy/sync-respond before (sy/make-syncreq hdr (list (sy/ReqPush 1 (list benign)))) 10 10))
+                (refused (sy/sync-respond before (sy/make-syncreq hdr (list (sy/ReqPush 1 (list bad)))) 10 10))
+                (after (sy/respondresult-replica ok))
+                (clock (sy/syncreplica-hlc after)))
+           (and (fx= (status ok) 0) (sy/respondresult-changed ok)
+                (not (sy/respondresult-clock-skew-diag ok))
+                (fx= (rg/hlc-ms clock) 20) (fx= (rg/hlc-counter clock) 1)
+                (match (sy/sync-replica-read-row after 1 1)
+                  ((res/Ok row) (and (not (null row)) (equal row (row1 1 "aaa" 2.0))))
+                  (_ nil))
+                (fx= (status refused) 7) (not (sy/respondresult-changed refused))
+                (replicas-roots-eq-p before (sy/respondresult-replica refused) (list 1))))))))
+
+  ;; Send one message to a merge test replica in group 33.
+  (def- merge-test-request ((rep sy/SyncReplica) (items (list sy/SyncReqItem)) (pt i64)) -> sy/RespondResult
+    (let ((hdr (sy/make-syncmsghdr 1 33 (sy/syncreplica-schema-fp rep) 1 1)))
+      (sy/sync-respond rep (sy/make-syncreq hdr items) pt 10)))
+
+  ;; Build a version with a zero counter and a non-bottom replica id, including at millisecond zero.
+  (def- merge-test-ver ((ms i64)) -> rg/RegVer
+    (rg/make-regver (fxshl ms 16) 5))
+
+  ;; Build a cell row with explicitly named registers to exercise partial joins.
+  (def- merge-test-cell ((pk i64) (ms i64) (state rg/Liveness) (cols (map i64 rg/CellReg))) -> sy/SyncRow
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (merge-test-ver ms) state) cols)))
+
+  ;; Compare the materialized result, including successful absence for a tombstone.
+  (def- merge-test-visible-p ((rr sy/RespondResult) (tid i64) (pk i64) (want (? dbt/DbRow))) -> bool
+    (match (sy/sync-replica-read-row (sy/respondresult-replica rr) tid pk)
+      ((res/Ok got) (equal got want))
+      (_ nil)))
+
+  ;; Check successful publication, the quarantine diagnostic, and the exact receive fold.
+  (def- merge-test-clock-p ((rr sy/RespondResult) (skew bool) (ms i64) (counter i64)) -> bool
+    (let ((clock (sy/syncreplica-hlc (sy/respondresult-replica rr))))
+      (and (fx= (status rr) 0) (sy/respondresult-changed rr)
+           (equal (sy/respondresult-clock-skew-diag rr) skew)
+           (fx= (rg/hlc-ms clock) ms) (fx= (rg/hlc-counter clock) counter))))
+
+  ;; New rows keep their registers; an older partial row must still contribute its winning column, not its liveness.
+  (def g-cell-insert-and-join () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
+           (name (rg/make-cellreg (merge-test-ver 20) (rg/CellValVal (dbt/DbText "keep"))))
+           (score (rg/make-cellreg (merge-test-ver 30) (rg/CellValVal (dbt/DbReal 3.0))))
+           (first (merge-test-cell 1 20 (rg/LiveAlive) (map 2 name)))
+           (partial (merge-test-cell 1 10 (rg/LiveDeleted) (map 3 score)))
+           (insert (merge-test-request rep (list (sy/ReqPush 1 (list first))) 0))
+           (joined (merge-test-request (sy/respondresult-replica insert) (list (sy/ReqPush 1 (list partial))) 0))
+           (replay (merge-test-request (sy/respondresult-replica joined) (list (sy/ReqPush 1 (list first))) 0)))
+      (and (merge-test-clock-p insert nil 20 1)
+           (merge-test-visible-p insert 1 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "keep") (dbt/DbNull))))
+           (merge-test-clock-p joined nil 30 1)
+           (merge-test-visible-p joined 1 1 (row1 1 "keep" 3.0))
+           (fx= (status replay) 0) (not (sy/respondresult-changed replay))
+           (replicas-roots-eq-p (sy/respondresult-replica joined) (sy/respondresult-replica replay) (list 1)))))
+
+  ;; Equal whole-row versions must still join: the larger canonical value wins, then a tombstone wins over it.
+  (def g-row-version-ties () -> bool
+    (let* ((rep (f/replica 91 33 (list (nth 1 (TBLS))) nil))
+           (ver (merge-test-ver 20))
+           (a (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegAlive (vec (dbt/DbText "aaa"))))))
+           (z (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegAlive (vec (dbt/DbText "zzz"))))))
+           (del (sy/SyncRowGran (rg/make-rowgranrow 1 ver (rg/RowRegDeleted))))
+           (first (merge-test-request rep (list (sy/ReqPush 2 (list a))) 0))
+           (tie (merge-test-request (sy/respondresult-replica first) (list (sy/ReqPush 2 (list z))) 0))
+           (dead (merge-test-request (sy/respondresult-replica tie) (list (sy/ReqPush 2 (list del))) 0)))
+      (and (merge-test-visible-p first 2 1 (row2 1 "aaa"))
+           (merge-test-clock-p tie nil 20 2) (merge-test-visible-p tie 2 1 (row2 1 "zzz"))
+           (merge-test-clock-p dead nil 20 3) (merge-test-visible-p dead 2 1 nil))))
+
+  ;; Three pushes with distinct table/count pairs are acknowledged in input order, before any query answer.
+  (def g-push-ack-order () -> bool
+    (let* ((rep (f/replica 91 33 (TBLS) nil))
+           (a (merge-test-cell 1 20 (rg/LiveAlive) (map)))
+           (b (merge-test-cell 2 20 (rg/LiveAlive) (map)))
+           (its (list (sy/ReqPush 2 (tombs 100000 3)) (sy/ReqPush 1 (list a b))
+                      (sy/ReqPush 1 (list a)) (sy/ReqRoots)))
+           (reply (merge-test-request rep its 100)))
+      (and (fx= (status reply) 0)
+           (match (items reply)
+             ((cons (sy/AnsPushOk 2 3)
+                    (cons (sy/AnsPushOk 1 2) (cons (sy/AnsPushOk 1 1) (cons (sy/AnsRoots _) rest))))
+              (null rest))
+             (_ nil)))))
+
+  ;; In normal mode, each kind of far-stamped change is stored but quarantined from the receive fold.
+  (def g-cell-quarantine-sources () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
+           (far (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 100))
+           (col (rg/make-cellreg (merge-test-ver far) (rg/CellValVal (dbt/DbText "future"))))
+           (first (merge-test-cell 1 10 (rg/LiveAlive) (map)))
+           (stored (merge-test-request rep (list (sy/ReqPush 1 (list first))) 0))
+           (before (sy/respondresult-replica stored))
+           (live-only (merge-test-cell 1 far (rg/LiveDeleted) (map)))
+           (new-row (merge-test-cell 2 10 (rg/LiveAlive) (map 2 col)))
+           (add-col (merge-test-cell 1 10 (rg/LiveAlive) (map 2 col)))
+           (live-result (merge-test-request before (list (sy/ReqPush 1 (list live-only))) 0))
+           (insert-result (merge-test-request before (list (sy/ReqPush 1 (list new-row))) 0))
+           (column-result (merge-test-request before (list (sy/ReqPush 1 (list add-col))) 0)))
+      (and (merge-test-clock-p live-result t 10 1) (merge-test-visible-p live-result 1 1 nil)
+           (merge-test-clock-p insert-result t 10 2)
+           (merge-test-visible-p insert-result 1 2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "future") (dbt/DbNull))))
+           (merge-test-clock-p column-result t 10 2)
+           (merge-test-visible-p column-result 1 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "future") (dbt/DbNull)))))))
+
+  ;; One above the limit is quarantined; the stamp exactly at the limit still advances the clock.
+  (def g-at-skew-limit () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
+           (lim (fx+ 10 (rg/HLC-DEFAULT-MAX-SKEW-MS)))
+           (at (merge-test-cell 1 lim (rg/LiveAlive) (map)))
+           (above (merge-test-cell 2 (fx+ lim 1) (rg/LiveAlive) (map)))
+           (ok (merge-test-request rep (list (sy/ReqPush 1 (list at))) 10))
+           (mixed (merge-test-request rep (list (sy/ReqPush 1 (list above at))) 10)))
+      (and (merge-test-clock-p ok nil lim 1) (merge-test-clock-p mixed t lim 1))))
+
+  ;; Packed zero is an accepted stamp, not the sentinel for an all-quarantined message.
+  (def g-zero-accepted-stamp () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) nil))
+           (above (merge-test-cell 1 (fx+ (rg/HLC-DEFAULT-MAX-SKEW-MS) 1) (rg/LiveAlive) (map)))
+           (zero (merge-test-cell 2 0 (rg/LiveAlive) (map)))
+           (all-far (merge-test-request rep (list (sy/ReqPush 1 (list above))) 0))
+           (mixed (merge-test-request rep (list (sy/ReqPush 1 (list above zero))) 0)))
+      (and (merge-test-clock-p all-far t 0 0) (merge-test-clock-p mixed t 0 1))))
+
+  ;; A pt+skew limit outside u60 does not quarantine even a ceiling stamp; the receive clamp leaves the clock alone.
+  (def g-skew-limit-overflow () -> bool
+    (let* ((rep (f/replica 91 33 (list (car (TBLS))) t))
+           (pt (fx+ (fx- (dbt/DB-U60-MAX) (rg/HLC-DEFAULT-MAX-SKEW-MS)) 1))
+           (row (merge-test-cell 1 (fx- (rg/HLC-CEILING-MS) 1) (rg/LiveAlive) (map)))
+           (reply (merge-test-request rep (list (sy/ReqPush 1 (list row))) pt)))
+      (merge-test-clock-p reply nil 0 0))))

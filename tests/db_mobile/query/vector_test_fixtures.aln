@@ -1,0 +1,129 @@
+;;; tests/db_mobile/query/vector_test_fixtures.aln -- Shared sidecar loaders, checked bindings, hit comparisons and
+;;; generators of the vector suite.
+
+(module vector_test_fixtures
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.vector :as vc)
+  (export with-ok code-is-p all-cases-p restore-sidecar hits-bit-eq-p same-hits-p exact-parity-p get-vec-ok
+          all-hits-live-and-exact-p hits-contains-pk-p put-initial insert-rows insert-range range-vec sidecar canon4
+          range-sidecar del-vec-range mk-mod-filter filtered-hits-p has-token-p lcg-next last-hit)
+
+  ;; Bind successful results in order, failing the current check on the first error.
+  (defmacro with-ok (bindings body)
+    (if (null bindings) body
+      `(match ,(cadr (car bindings))
+         ((res/Ok ,(car (car bindings))) (with-ok ,(cdr bindings) ,body))
+         ((res/Err _) nil))))
+
+  ;; Match exact VecErr codes; successful results match only zero.
+  (def (code-is-p a) ((r (res/Result a vc/VecErr)) (want i64)) -> bool
+    (match r ((res/Ok _) (fx= want 0)) ((res/Err e) (fx= (vc/vec-err-code e) want))))
+
+  ;; Traverse each fixture in source order and stop at the first failed check.
+  (def (all-cases-p a) ((cases (list a)) (check (fn (a) bool))) -> bool
+    (and (not (null cases)) (check (car cases))
+         (or (null (cdr cases)) (all-cases-p (cdr cases) check))))
+
+  ;; Decode and restore a snapshot without substituting a sidecar on failure.
+  (def restore-sidecar ((raw str) (cap i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (let-result (res/Ok res/Err) ((dec (vc/vec-seg-decode raw)))
+      (vc/vec-sidecar-from-entries (car dec) (car (cdr dec)) cap (cdr (cdr dec)))))
+
+  ;; Compare all PKs and the bit pattern of every f64 score.
+  (def hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
+    (cond ((null a) (null b))
+          ((null b) nil)
+          (t (let ((ha (car a)) (hb (car b)))
+               (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
+                    (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb)))
+                    (hits-bit-eq-p (cdr a) (cdr b)))))))
+
+  ;; Require two successful searches before comparing their hits.
+  (def same-hits-p ((a (res/Result (list vc/VecHit) vc/VecErr))
+                     (b (res/Result (list vc/VecHit) vc/VecErr))) -> bool
+    (with-ok ((ha a) (hb b)) (hits-bit-eq-p ha hb)))
+
+  ;; Search a sidecar exactly before and after a layout change.
+  (def exact-parity-p ((before vc/VecSidecar) (after vc/VecSidecar) (q (vec f64))) -> bool
+    (same-hits-p (vc/vec-search before q 10 64 t nil) (vc/vec-search after q 10 64 t nil)))
+
+  ;; Helper unwrapping `vec-sidecar-get` for test assertions (returns nil on Err or absent).
+  (def get-vec-ok ((vs vc/VecSidecar) (pk i64)) -> (? f32-vec)
+    (res/result-unwrap-or (vc/vec-sidecar-get vs pk) nil))
+
+  ;; Compare every returned hit with its live row, optional filter and exact scalar score bits.
+  (def all-hits-live-and-exact-p ((vs vc/VecSidecar) (q f32-vec) (hs (list vc/VecHit))
+                                 (fm (? (map i64 bool)))) -> bool
+    (or (null hs)
+        (let* ((h (car hs)) (pk (vc/vechit-pk h)) (v (get-vec-ok vs pk)))
+          (and (not (null v)) (or (null fm) (has fm pk))
+               (= (f64->bits (vc/vechit-score h))
+                  (f64->bits (vc/vec-scalar-dist (vc/vec-sidecar-metric vs) (vc/vec-sidecar-dim vs) q v)))
+               (all-hits-live-and-exact-p vs q (cdr hs) fm)))))
+
+  ;; True iff pk appears anywhere in hs (100% tail-recursive).
+  (def hits-contains-pk-p ((hs (list vc/VecHit)) (pk i64)) -> bool
+    (cond ((null hs) nil) ((fx= (vc/vechit-pk (car hs)) pk) t) (t (hits-contains-pk-p (cdr hs) pk))))
+
+  ;; Give ordinary fixture vectors the initial row incarnation.
+  (def put-initial ((vs vc/VecSidecar) (pk i64) (v (vec f64))) -> (res/Result vc/VecSidecar vc/VecErr)
+    (vc/vec-put vs pk v (vc/make-vectoken pk 1)))
+
+  ;; Apply the fixture's checked row step in order across an inclusive range.
+  (def insert-rows ((i i64) (n i64) (vs vc/VecSidecar)
+                     (step (fn (vc/VecSidecar i64) (res/Result vc/VecSidecar vc/VecErr))))
+      -> (res/Result vc/VecSidecar vc/VecErr)
+    (if (fx> i n) (res/Ok vs)
+      (let-result (res/Ok res/Err) ((next (step vs i)))
+        (insert-rows (fx+ i 1) n next step))))
+
+  ;; Insert a generated vector for each PK in the inclusive range.
+  (def insert-range ((i i64) (n i64) (vs vc/VecSidecar) (row (fn (i64) (vec f64))))
+      -> (res/Result vc/VecSidecar vc/VecErr)
+    (insert-rows i n vs
+      (lambda ((s vc/VecSidecar) (j i64)) -> (res/Result vc/VecSidecar vc/VecErr) (put-initial s j (row j)))))
+
+  ;; Generate the 4D fixture used in both delta and promoted-sidecar tests.
+  (def range-vec ((i i64)) -> (vec f64)
+    (let ((x (f64 i))) (vec x (f64* x 0.5) (f64- 100.0 x) 1.0)))
+
+  ;; Construct a sidecar with the standard fixture budget.
+  (def sidecar ((metric vc/VecMetric) (dim i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (vc/vec-sidecar-new metric dim 4194304))
+
+  ;; Validate and canonicalize the standard four-lane query shape.
+  (def canon4 ((metric vc/VecMetric) (q (vec f64))) -> (res/Result f32-vec vc/VecErr)
+    (vc/vec-validate-and-canon metric 4 q))
+
+  ;; Populate a fresh 4D sidecar from the standard range fixture.
+  (def range-sidecar ((metric vc/VecMetric) (n i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (let-result (res/Ok res/Err) ((vs (sidecar metric 4))) (insert-range 1 n vs range-vec)))
+
+  ;; Delete PKs [i..n] from sidecar vs (100% tail-recursive).
+  (def del-vec-range ((i i64) (n i64) (vs vc/VecSidecar)) -> vc/VecSidecar
+    (if (fx> i n) vs (del-vec-range (fx+ i 1) n (vc/vec-delete vs i))))
+
+  ;; Build a filter keeping every step-th PK in [i..n] (for HNSW Regime 2 / Regime 3 selectivity tests).
+  (def mk-mod-filter ((i i64) (n i64) (step i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx> i n)
+      acc
+      (mk-mod-filter (fx+ i 1) n step (if (fx= (fxmod i step) 0) (put acc i t) acc))))
+
+  ;; Require filtered hits to be live, scalar-exact, and free of the specified deleted keys.
+  (def filtered-hits-p ((vs vc/VecSidecar) (q f32-vec) (hs (list vc/VecHit)) (fm (map i64 bool))
+                        (k i64) (deleted (list i64))) -> bool
+    (and (fx= (len hs) k)
+         (all-cases-p deleted (lambda ((pk i64)) -> bool (not (hits-contains-pk-p hs pk))))
+         (all-hits-live-and-exact-p vs q hs fm)))
+
+  ;; Verify a recovered token by PK, failing on a missing token.
+  (def has-token-p ((s vc/VecSidecar) (pk i64) (a i64) (b i64)) -> bool
+    (with-ok ((tok (vc/vec-sidecar-token s pk)))
+      (and (not (null tok)) (vc/vectoken-eq tok (vc/make-vectoken a b)))))
+
+  ;; Advance the deterministic 30- or 31-bit LCG used by the corpus fixtures.
+  (def lcg-next ((seed i64) (mask i64)) -> i64 (fxand (fx+ (fx* seed 1103515245) 12345) mask))
+
+  ;; Last hit of a non-empty list.
+  (def last-hit ((hs (list vc/VecHit))) -> vc/VecHit (if (null (cdr hs)) (car hs) (last-hit (cdr hs)))))
