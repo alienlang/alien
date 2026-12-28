@@ -78,32 +78,32 @@
         ((and (fx>= b0 194) (fx<= b0 223) (fx>= rem 2) (fx= (fxand (byte s (fx+ i 1)) 192) 128)) 2)
         ((and (fx>= b0 224) (fx<= b0 239) (fx>= rem 3))
          (let ((b1 (byte s (fx+ i 1))))
-           (if (and (fx= (fxor (fxand b1 192) (fxshl (fxand (byte s (fx+ i 2)) 192) 8)) 32896)
+           (if (and (fx= (fxand (fxor b1 (fxshl (byte s (fx+ i 2)) 8)) 49344) 32896)
                     (or (not (fx= b0 224)) (fx>= b1 160)) (or (not (fx= b0 237)) (fx<= b1 159))) 3 0)))
         ((and (fx>= b0 240) (fx<= b0 244) (fx>= rem 4))
          (let ((b1 (byte s (fx+ i 1))))
-           (if (and (fx= (fxor (fxand b1 192)
-                               (fxor (fxshl (fxand (byte s (fx+ i 2)) 192) 8)
-                                     (fxshl (fxand (byte s (fx+ i 3)) 192) 16))) 8421504)
+           (if (and (fx= (fxand (bytes-u32-at s i) 3233857536) 2155905024)
                     (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx<= b1 143))) 4 0)))
         (t 0))))
 
   ;; Bulk-copy s[i..end) onto affine !strbuf without allocating a temporary slice.
   (def- sb-push-run! ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf (strbuf-push-slice! sb s i end))
 
-  ;; Linear-time !strbuf JSON escaper enforcing NUL, 0x7F, control policies, and strict RFC 3629 UTF-8.
-  (def- esc-field-loop ((s str) (i i64) (n i64) (multi bool) (sb !strbuf)) -> (? str)
+  ;; Linear-time JSON escaper for strict UTF-8; at r0 a proved-long plain stretch takes one SWAR scan and slice.
+  (def- esc-field-loop ((s str) (i i64) (n i64) (multi bool) (sb !strbuf) (r0 i64)) -> (? str)
     (if (fx>= i n) (strbuf-to-str sb)
       (let ((b (byte s i)))
         (cond
           ((fx>= b 127)
            (let ((k (utf8-seq-len s i n)))
-             (if (fx= k 0) nil (esc-field-loop s (fx+ i k) n multi (sb-push-run! sb s i (fx+ i k))))))
+             (if (fx= k 0) nil (esc-field-loop s (fx+ i k) n multi (sb-push-run! sb s i (fx+ i k)) r0))))
           ((and (fx>= b 32) (not (fx= b 34)) (not (fx= b 92)))
-           (esc-field-loop s (fx+ i 1) n multi (strbuf-push-byte! sb b)))
+           (if (fx= i r0)
+             (let ((e (plain-end s i n))) (esc-field-loop s e n multi (strbuf-push-slice! sb s i e) r0))
+             (esc-field-loop s (fx+ i 1) n multi (strbuf-push-byte! sb b) r0)))
           ((or (fx>= b 32) (and multi (or (fx= b 9) (fx= b 10) (fx= b 13))))
            (esc-field-loop s (fx+ i 1) n multi
-             (strbuf-push-byte! (strbuf-push-byte! sb 92) (case b (9 116) (10 110) (13 114) (else b)))))
+             (strbuf-push-byte! (strbuf-push-byte! sb 92) (case b (9 116) (10 110) (13 114) (else b))) (fx+ i 13)))
           (t nil)))))
 
   ;; Return first index >= i holding control, DEL, quote, backslash, or non-ASCII (inline 4-byte SWAR).
@@ -121,7 +121,7 @@
     (let* ((n (len s)) (i (plain-end s 0 n)))
       (if (fx= i n) s
         (let (((sb !strbuf) (strbuf-new (fx+ n 16))))
-          (if (fx< i 16) (esc-field-loop s 0 n multi sb) (esc-field-loop s i n multi (sb-push-run! sb s 0 i)))))))
+          (if (fx< i 16) (esc-field-loop s 0 n multi sb 12) (esc-field-loop s i n multi (sb-push-run! sb s 0 i) 12))))))
 
   ;; Return true iff string s contains a NUL byte (0x00) using 4-byte SWAR scan.
   (def- has-nul? ((s str) (i i64) (n i64)) -> bool
