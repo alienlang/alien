@@ -101,7 +101,7 @@
   ;; Drop parameters, trim HTTP optional whitespace, and fold only ASCII capitals.
   (def oa-media-normalize ((m str)) -> str
     (let* ((semi (string-find m ";" 0)) (end (if (fx< semi 0) (len m) semi)) (start (_cu/md-left m 0 end)))
-      (wt/ascii-lower (sub m start (media-end m start end)))))
+      (bytes-ascii-downcase (sub m start (media-end m start end)))))
 
   ;; Validate a nonempty RFC token, used by cookie and media names.
   (def- token-tail-p ((s str) (i i64)) -> bool
@@ -127,7 +127,7 @@
       (and (fx>= status 200) (fx< status 300)
            (match shape
              ((ShapeNone) (equal m ""))
-             (_ (and (not (or (fx= status 204) (fx= status 205) (equal (wt/ascii-lower method) "head")))
+             (_ (and (not (or (fx= status 204) (fx= status 205) (equal (bytes-ascii-downcase method) "head")))
                      (match shape ((ShapeText) (equal m "text/plain")) ((ShapeHtml) (equal m "text/html"))
                        (_ (oa-media-json-p m)))))))))
 

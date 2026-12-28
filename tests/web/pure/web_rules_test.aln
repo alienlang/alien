@@ -344,6 +344,16 @@
                     (fx= (len plain) (fx- (len wire) 4))))
         (masks (cdr ns)))))
 
+;; A client frame that announces more than 4 GiB: both halves of the 64-bit length are read big-endian, and the frame
+;; waits for its whole payload unless the limit is smaller.
+(def- test-long-lengths () -> bool
+  (let* ((wire (cat (bytes-byte 130) (bytes-byte 255) (fill 2 0) (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3)
+                    (bytes-byte 4) (bytes-byte 5) "abcd" "xyz"))
+         (n (fx+ (fx* 258 4294967296) 197637)))
+    (check "a client frame of 258 * 2^32 + 197637 bytes"
+           (and (match (ws/ws-decode-frame wire t (fx* n 2)) ((ws/WsNeedMore k) (fx= k (fx+ n 14))) (_ nil))
+                (match (ws/ws-decode-frame wire t (fx- n 1)) ((ws/WsErr c _) (fx= c 1009)) (_ nil))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Outgoing requests
 ;; ---------------------------------------------------------------------------
@@ -398,6 +408,7 @@
   (test-hint-counts)
   (all-link-bytes 0)
   (masks (list 0 1 2 3 4 5 6 7 8 9 124 125 126 127 128 255 256 257 65534 65535 65536 65537))
+  (test-long-lengths)
   (test-urls)
   (match (cc/client-cfg-validate (cc/client-cfg-default)) ((res/Ok p) (all-statuses p 100) (test-reservation p))
     ((res/Err e) (error e)))

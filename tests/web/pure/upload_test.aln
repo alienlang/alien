@@ -590,6 +590,35 @@
   (match (stream-parse-step (up/multipart-default-cfg) "B" body 1)
     ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e))))
 
+;; Independent RFC 2046 bchar reference: DIGIT / ALPHA / one of '()+_,-./:=? or SPACE.
+(def- bchar-ref-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx< b 128) (fx>= (bytes-find-byte "'()+_,-./:=? " 0 b) 0))))
+
+;; Every byte from b through 255 inside a boundary is accepted exactly when it is a bchar.
+(def- bchar-bytes-ok-p ((b i64)) -> bool
+  (or (fx> b 255)
+      (and (eq (res/ok-p (up/multipart-stream-new (up/multipart-default-cfg) (cat "ab" (bytes-byte b) "cd"))) (bchar-ref-p b))
+           (bchar-bytes-ok-p (fx+ b 1)))))
+
+;; One part with header name hn, Content-Disposition value dv and Content-Type ct, parsed under allowlist allow.
+(def- case-part ((allow (list str)) (hn str) (dv str) (ct str)) -> i64
+  (match (up/multipart-parse (up/make-multipartcfg 8 1024 4096 1024 allow) "B"
+           (cat "--B\r\n" hn ": " dv "\r\nContent-Type: " ct "\r\n\r\nx\r\n--B--\r\n"))
+    ((res/Ok ps) (len ps)) ((res/Err e) (fx- 0 (up/multiparterr-status e)))))
+
+;; 11b. Header names, the form-data disposition, parameter names and media types compare case-insensitively, on both
+;; sides of a Content-Type allowlist; every byte keeps its RFC 2046 boundary verdict.
+(def- test-case-and-bchar () -> bool
+  (and
+    (chk "bchar-all-bytes" (bchar-bytes-ok-p 0))
+    (chk "case-disposition" (and (fx= (case-part nil "CONTENT-disposition" "Form-Data; NAME=\"a\"" "text/plain") 1)
+                                 (fx= (case-part nil "Content-Disposition" "FORM-DATA ; name=a" "text/plain") 1)
+                                 (fx= (case-part nil "Content-Disposition" "form-datum; name=a" "text/plain") -400)))
+    (chk "case-allowlist" (and (fx= (case-part (list "Image/PNG") "Content-Disposition" "form-data; name=a" "IMAGE/png; q=1") 1)
+                               (fx= (case-part (list "Image/PNG") "Content-Disposition" "form-data; name=a" "text/plain") -400)
+                               (fx= (case-part (list "image/png") "cOnTeNt-DiSpOsItIoN" "form-data; name=a" " image/PNG") 1)))))
+
 ;; 12. Strict RFC 2046 close-delimiter tail validation (single-shot and 1-byte split streaming).
 (def- test-close-delimiter-tail () -> bool
   (let ((part "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi")
@@ -742,6 +771,6 @@
   (if (and (test-extract-boundary) (test-sanitize-filename) (test-win-device-filenames)
            (test-streaming-parity) (test-limits-and-errors) (test-quoted-semicolons) (test-param-smuggling)
            (test-w4-header-ctl) (test-w4-framing) (test-w4-sanitize-fuzz) (test-linear-cursor-multipart)
-           (test-forged-64m-part-cap) (test-close-delimiter-tail) (test-linear-trickle-preamble-and-headers))
+           (test-forged-64m-part-cap) (test-case-and-bchar) (test-close-delimiter-tail) (test-linear-trickle-preamble-and-headers))
     0
     1))

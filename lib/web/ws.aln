@@ -41,9 +41,9 @@
   ;; 1. Big-Endian Wire Helpers & RFC 6455 Handshake SHA-1 (Legacy Compatibility)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
+  ;; Encode the low 32 bits of v as 4 big-endian bytes.
   (def- u32-be-bytes ((v i64)) -> str
-    (cat (u16-be-bytes (fxand (fxshr v 16) 65535)) (u16-be-bytes (fxand v 65535))))
+    (cat (u16-be-bytes (fxshr v 16)) (u16-be-bytes v)))
 
   ;; Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
   (def ws-sha1 ((msg str)) -> str (bytes-sha1 msg))
@@ -165,23 +165,29 @@
   ;; 3. RFC 6455 Frame Encoder & Strict Frame Decoder
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode an unsigned 16-bit big-endian integer as 2 bytes.
+  ;; Encode the low 16 bits of v as 2 big-endian bytes (bytes-byte keeps only the low 8 bits of its argument).
   (def- u16-be-bytes ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+    (cat (bytes-byte (fxshr v 8)) (bytes-byte v)))
 
   ;; Copy n bytes from s[off..off+n) into dst[0..n) without allocating an intermediate substring.
   (def- copy-str-u8 ((s str) (off i64) (n i64) (i i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst (copy-str-u8 s off n (fx+ i 1) (u8-vec-set dst i (byte s (fx+ off i))))))
 
-  ;; XOR-mask s[off..off+n) with 4-byte key bytes m0..m3 into a single !strbuf (zero double copy).
-  (def- xor-mask-loop ((s str) (off i64) (n i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64) (i i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let ((k (case (fxand i 3) (0 m0) (1 m1) (2 m2) (else m3))))
-        (xor-mask-loop s off n m0 m1 m2 m3 (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s (fx+ off i)) k))))))
+  ;; XOR-mask s[i..end) into sb with little-endian key word k (byte i at key phase 0): 32-bit words, then a tail of
+  ;; 0..3 bytes that shifts the next key byte down each step.
+  (def- xor-mask-loop ((s str) (end i64) (k i64) (i i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let ((w (fxxor (bytes-u32-at s i) k)))
+         (xor-mask-loop s end k (fx+ i 4)
+           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand w 255)) (fxand (fxshr w 8) 255))
+                                                 (fxand (fxshr w 16) 255)) (fxshr w 24)))))
+      ((fx< i end) (xor-mask-loop s end (fxshr k 8) (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s i) (fxand k 255)))))
+      (t (strbuf-to-str sb))))
 
   ;; Apply RFC 6455 4-byte XOR mask at ksrc[koff..koff+4) to s[off..off+n) in one O(n) pass.
   (def- xor-mask-str ((s str) (off i64) (n i64) (ksrc str) (koff i64)) -> str
-    (xor-mask-loop s off n (byte ksrc koff) (byte ksrc (fx+ koff 1)) (byte ksrc (fx+ koff 2)) (byte ksrc (fx+ koff 3)) 0 (strbuf-new n)))
+    (xor-mask-loop s (fx+ off n) (bytes-u32-at ksrc koff) off (strbuf-new n)))
 
   ;; Retreat cut past trailing UTF-8 continuation bytes so s[0..cut) ends on a code point boundary.
   (def- utf8-cut-loop ((s str) (cut i64)) -> i64
@@ -215,8 +221,7 @@
     (cond
       ((fx<= plen 125) (bytes-byte (fxor mbit plen)))
       ((fx<= plen 65535) (cat (bytes-byte (fxor mbit 126)) (u16-be-bytes plen)))
-      (t (cat (bytes-byte (fxor mbit 127)) (u32-be-bytes (fxand (fxshr plen 32) 4294967295))
-              (u32-be-bytes (fxand plen 4294967295))))))
+      (t (cat (bytes-byte (fxor mbit 127)) (u32-be-bytes (fxshr plen 32)) (u32-be-bytes plen)))))
 
   ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads
   ;; clamped by control-payload, so the frame is never one this module's own decoder rejects for its length).
