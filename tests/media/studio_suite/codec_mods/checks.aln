@@ -1,0 +1,41 @@
+;;; tests/media/studio_suite/codec_mods/checks.aln -- Crop, decoded frame, and encoder comparisons.
+
+(module studio_suite.codec_mods.checks
+  (export check-crops check-sized check-encoders)
+  (import sjson :as j)
+  (import str :as s)
+  (import studio_suite.support :only (chk canon eq-outs slice-vec))
+
+  ;; Check that every crop of the w x h source with key prefix k has the planned rectangle, stored orientation, pixels, mode
+  ;; text, and EXIF texts exif (JSON strings).
+  (def check-crops ((o any) (k str) (w i64) (h i64) (exif str)) -> bool
+    (let* ((hw (fx/ w 2)) (hh (fx/ h 2))
+           (want (lambda ((x i64) (y i64) (name str)) -> str
+                   (cat "[3," (str x) "," (str y) "," (str hw) "," (str hh) ",1,false,true,\"" name
+                        " (Stored orientation)\"," exif "]"))))
+      (eq-outs o
+        (list (cons (cat k "center50") (want (fx/ w 4) (fx/ h 4) "Center 50%")) (cons (cat k "tl50") (want 0 0 "Top-Left 50%"))
+              (cons (cat k "br50") (want hw hh "Bottom-Right 50%"))
+              (cons (cat k "all") (cat "[" (str w) "," (str h) ",1,false,true]"))))))
+
+  ;; Check decoded sizes, orientations, and texts of the lossy or image-dependent paths: output k starts with head (width,
+  ;; height, orientation, orientation applied, metadata refused), then three pixel bytes, and ends with texts.
+  (def check-sized ((o any) (ws (list (tuple str str str)))) -> bool
+    (if (null ws)
+      t
+      (let* ((c (car ws)) (v (if (has o (at c 0)) (get o (at c 0)) (vec))) (n (len v)))
+        (chk (and (fx>= n 8) (equal (j/encode (slice-vec v 0 5 (vec))) (at c 1))
+                  (equal (j/encode (slice-vec v 8 n (vec))) (canon (at c 2))))
+             (cat (at c 0) ": got " (j/encode v)))
+        (check-sized o (cdr ws)))))
+
+  ;; Check magic bytes and round-trip size of each encoder record from index i; returns "PNG=..B, ..." for the report.
+  (def check-encoders ((xs (vec any)) (i i64) (magics (list str)) (acc (list str))) -> str
+    (if (null magics)
+      (progn (chk (fx= i (len xs)) "encoder count") (string-join (reverse acc) ", "))
+      (let ((x (at xs i)))
+        (chk (and (s/starts-with (j/encode (at x 0)) (car magics)) (fx> (at x 1) 64) (equal (at x 2) 128) (equal (at x 3) 192)
+                  (or (fx= i 0) (fx= i 3) (s/ends-with (j/encode (at x 0)) "87,69,66,80]")))
+             (cat "encoder " (str (fx+ i 1)) ": got " (j/encode x)))
+        (check-encoders xs (fx+ i 1) (cdr magics)
+                        (cons (cat (at (vec "PNG" "WebP VP8L" "WebP VP8" "JPEG") i) "=" (str (at x 1)) "B") acc))))))

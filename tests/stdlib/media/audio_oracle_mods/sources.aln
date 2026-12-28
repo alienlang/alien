@@ -1,0 +1,98 @@
+;;; tests/stdlib/media/audio_oracle_mods/sources.aln -- Synthetic waveform sources of the audio oracle: integer PCM, WAV files and soundfile jobs.
+
+(module audio_oracle_mods.sources
+  (export sources src-pcm find-src gen-sources sf-jobs)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import flac_lpc :as m)
+  (import sh :as sh)
+  (import media_stdlib_helpers :only (clampb lcg))
+  (import audio_oracle_mods.lines :only (split-sp))
+
+  ;; Sample i of channel c of waveform kind at bits (st: noise state, pk: pink state).
+  (def- wave-at ((kind i64) (i i64) (c i64) (bits i64) (st i64) (pk i64)) -> i64
+    (let* ((amp (fx- (fxshl 1 (fx- bits 1)) 1)) (fa (f64 amp)) (lo (fx- (fx- amp) 1)))
+      (cond
+        ((fx= kind 0) 0)
+        ((fx= kind 1) (fx/ amp (fx+ 3 c)))
+        ((fx= kind 2) (m/f64-round-int (f64* (f64* 0.6 fa) (m/f64-sin (f64* (f64 i) (f64* 0.05 (f64 (fx+ c 1))))))))
+        ((fx= kind 3) (m/f64-round-int (f64* (f64* 0.7 fa) (m/f64-sin (f64* (f64 i) (f64* 0.000004 (f64 i)))))))
+        ((fx= kind 4) (fx- (fxand st (fx- (fxshl 1 (if (fx> bits 30) 30 bits)) 1)) (fxshl 1 (fx- (if (fx> bits 30) 30 bits) 1))))
+        ((fx= kind 5) (let ((v (fxshr pk 2))) (cond ((fx> v amp) amp) ((fx< v lo) lo) (t v))))
+        ((fx= kind 6) (cond ((fx= (fxmod i 97) 0) amp) ((fx= (fxmod i 89) 0) lo)
+                            (t (m/f64-round-int (f64* (f64* 0.3 fa) (m/f64-sin (f64* (f64 i) 0.01)))))))
+        (t (fx+ (m/f64-round-int (f64* (f64* 0.4 fa) (m/f64-sin (f64* (f64 i) 0.031))))
+                (fx/ (fx- (fxand st 4095) 2048) (if (fx> bits 12) 1 16)))))))
+
+  ;; Fills the interleaved samples of a waveform.
+  (def- fill-wave ((v !i64-vec) (kind i64) (i i64) (n i64) (ch i64) (c i64) (bits i64) (st i64) (pk i64)) -> !i64-vec
+    (cond
+      ((fx>= i n) v)
+      ((fx>= c ch) (fill-wave v kind (fx+ i 1) n ch 0 bits st pk))
+      (t (let* ((st2 (lcg st)) (w (fx- (fxand st2 65535) 32768)) (pk2 (fx+ (fx- pk (fxshr pk 5)) (fxshl w (if (fx> bits 16) (fx- bits 16) 0)))))
+           (fill-wave (i64-vec-set v (fx+ (fx* i ch) c) (clampb (wave-at kind i c bits st2 pk2) bits)) kind i n ch (fx+ c 1) bits st2 pk2)))))
+
+  ;; A source: name, waveform, frames, channels, bits (valid), container bits, wasted shift and rate.
+  (struct Src (name str) (kind i64) (frames i64) (ch i64) (bits i64) (cont i64) (shift i64) (rate i64))
+
+  ;; The source list.
+  (def sources () -> (list Src)
+    (list (make-src "silence16s" 0 9000 2 16 16 0 44100) (make-src "dc16m" 1 7000 1 16 16 0 48000)
+          (make-src "sine16s" 2 40000 2 16 16 0 44100) (make-src "chirp24s" 3 30000 2 24 24 0 96000)
+          (make-src "white16s" 4 20000 2 16 16 0 44100) (make-src "pink24m" 5 25000 1 24 24 0 48000)
+          (make-src "impulse16s" 6 20000 2 16 16 0 44100) (make-src "music8m" 7 15000 1 8 8 0 22050)
+          (make-src "music6ch24" 7 12000 6 24 24 0 48000) (make-src "music3ch16" 7 9000 3 16 16 0 32000)
+          (make-src "wasted16s" 7 20000 2 16 16 4 44100) (make-src "bits20s" 7 15000 2 20 24 0 96000)
+          (make-src "noise32s" 4 8000 2 32 32 0 192000) (make-src "music16s" 7 60000 2 16 16 0 44100)))
+
+  ;; Integer PCM of a source (samples shifted left by its wasted bits).
+  (def src-pcm ((s Src)) -> pcm/Pcm
+    (let* ((n (src-frames s)) (ch (src-ch s)) (vb (fx- (src-bits s) (src-shift s)))
+           (raw (fill-wave (i64-vec-make (fx* n ch) 0) (src-kind s) 0 n ch 0 vb (fx+ 11 (src-kind s)) 0))
+           (p0 (match (pcm/pcm-int (src-rate s) ch vb raw) ((res/Ok p) p) ((res/Err _) (pcm/make-pcm 8000 1 16 16 0 nil (pcm/empty-i64) (pcm/empty-f64) 0))))
+           (p1 (if (fx> (src-shift s) 0)
+                 (match (pcm/pcm-int (src-rate s) ch (src-bits s) (shift-all (pcm/pcm-samples p0) (i64-vec-make (fx* n ch) 0) 0 (fx* n ch) (src-shift s)))
+                   ((res/Ok p) p) ((res/Err _) p0))
+                 p0)))
+      (pcm/pcm-with-container p1 (src-cont s))))
+
+  ;; v << k for every lane.
+  (def- shift-all ((v i64-vec) (out !i64-vec) (i i64) (n i64) (k i64)) -> !i64-vec
+    (if (fx>= i n) out (shift-all v (i64-vec-set out i (fxshl (i64-vec-ref v i) k)) (fx+ i 1) n k)))
+
+  ;; The source named name.
+  (def find-src ((xs (list Src)) (name str)) -> Src
+    (cond ((null xs) (make-src name 0 0 1 16 16 0 8000)) ((equal (src-name (car xs)) name) (car xs)) (t (find-src (cdr xs) name))))
+
+  ;; Writes every source WAV; returns the manifest lines.
+  (def gen-sources ((dir str) (xs (list Src)) (acc (list str))) -> (list str) !fs
+    (if (null xs) acc
+      (let ((s (car xs)))
+        (match (wav/wav-encode (src-pcm s))
+          ((res/Ok w) (progn (bytes-write-file w (sh/path-join dir (cat "src_" (src-name s) ".wav")) 420)
+                             (gen-sources dir (cdr xs) (cons (cat "src " (src-name s)) acc))))
+          ((res/Err _) (gen-sources dir (cdr xs) acc))))))
+
+  ;; True for the depths libsndfile's FLAC codec implements: 8, 16 and 24 bits without padding (no 20 or 32 bits).
+  (def- sf-depth-p ((s Src)) -> bool
+    (let ((b (src-cont s))) (and (or (fx= b 8) (fx= b 16) (fx= b 24)) (fx= (src-bits s) b))))
+
+  ;; Soundfile jobs: encodes of the sources libsndfile supports at levels 0 and 8, and decodes of the Alien files of
+  ;; those sources.
+  (def sf-jobs ((dir str) (lines (list str)) (acc (list str)) (man (list str))) -> (pair (list str) (list str))
+    (if (null lines) (cons acc man)
+      (let* ((w (split-sp (car lines))) (k (car w)))
+        (cond
+          ((equal k "src")
+           (let* ((s (find-src (sources) (nth 1 w))) (b (src-cont s)) (src (sh/path-join dir (cat "src_" (src-name s) ".wav"))))
+             (if (sf-depth-p s)
+               (sf-jobs dir (cdr lines)
+                        (cons (cat "enc " src " " (sh/path-join dir (cat "sf0_" (src-name s) ".flac")) " 0 " (str b))
+                              (cons (cat "enc " src " " (sh/path-join dir (cat "sf8_" (src-name s) ".flac")) " 8 " (str b)) acc))
+                        (cons (cat "ref " (src-name s) " sf0_" (src-name s) ".flac soundfile_0") (cons (cat "ref " (src-name s) " sf8_" (src-name s) ".flac soundfile_8") man)))
+               (sf-jobs dir (cdr lines) acc man))))
+          ((and (equal k "alien") (sf-depth-p (find-src (sources) (nth 1 w))))
+           (sf-jobs dir (cdr lines) (cons (cat "dec " (sh/path-join dir (nth 2 w)) " " (sh/path-join dir (cat (nth 2 w) ".sf.raw"))) acc)
+                    (cons (cat "sfdec " (nth 1 w) " " (nth 2 w) ".sf.raw " (nth 2 w)) man)))
+          (t (sf-jobs dir (cdr lines) acc man)))))))

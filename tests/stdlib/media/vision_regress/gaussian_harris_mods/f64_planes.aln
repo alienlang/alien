@@ -1,0 +1,65 @@
+;;; Plane builders, lane checks and the non-finite rejection check of the extreme f64 Gaussian blur regression.
+
+(module vision_regress.gaussian_harris_mods.f64_planes
+  (export all-fin-f64? all-pos-zero? all-rel-close? all-exact-bits? f64v-bit-eq? fill-split-f64 fill-alt-1e308 check-nonfin-reject)
+  (import vision.vision_core :as vc0)
+  (import vision.vision_conv :as vc)
+  (import media_stdlib_helpers :only (is-err?))
+  (import vision_regress.common :only (assert!))
+
+  ;; Checks every lane in f64-vec[i..n) is finite.
+  (def all-fin-f64? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (vc0/f64-finite? (f64-vec-ref v i))) nil)
+      (t (all-fin-f64? v (fx+ i 1) n))))
+
+  ;; Checks every lane in f64-vec[i..n) is exact +0.0 (IEEE-754 bit pattern 0).
+  (def all-pos-zero? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((= (f64->bits (f64-vec-ref v i)) 0) (all-pos-zero? v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Checks every lane in f64-vec[i..n) is finite and within rel-tol of want.
+  (def all-rel-close? ((v f64-vec) (want f64) (rel-tol f64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      (t (let* ((x (f64-vec-ref v i))
+                (d (vc0/f64-abs (f64- x want)))
+                (lim (f64* rel-tol (vc0/f64-abs want))))
+           (if (and (vc0/f64-finite? x) (vc0/f64-le d lim))
+             (all-rel-close? v want rel-tol (fx+ i 1) n)
+             nil)))))
+
+  ;; Checks every lane in f64-vec[i..n) matches want bitwise (IEEE-754 bit equality).
+  (def all-exact-bits? ((v f64-vec) (want f64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((= (f64->bits (f64-vec-ref v i)) (f64->bits want)) (all-exact-bits? v want (fx+ i 1) n))
+      (t nil)))
+
+  ;; Checks two f64-vecs are bitwise identical across [i..n).
+  (def f64v-bit-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (f64v-bit-eq? a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fills v[0..split) with hi and v[split..n) with lo.
+  (def fill-split-f64 ((v !f64-vec) (i i64) (n i64) (split i64) (hi f64) (lo f64)) -> f64-vec
+    (if (fx>= i n) v
+      (fill-split-f64 (f64-vec-set v i (if (fx< i split) hi lo)) (fx+ i 1) n split hi lo)))
+
+  ;; Builds an alternating +1e308 / -1e308 checkerboard f64 plane of size w x h.
+  (def fill-alt-1e308 ((v !f64-vec) (w i64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) v
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+             (val (if (fx= (fxand (fx+ x y) 1) 0) 1.0e308 -1.0e308)))
+        (fill-alt-1e308 (f64-vec-set v i val) w (fx+ i 1) n))))
+
+  ;; Checks that placing non-finite val at lane idx of a w x h plane causes vision-gaussian-blur-f64-buf to return Err.
+  (def check-nonfin-reject ((w i64) (h i64) (idx i64) (val f64) (msg str)) -> bool
+    (let* ((n (fx* w h))
+           (buf (f64-vec-set (f64-vec-make n 1.0) idx val)))
+      (assert! (is-err? (vc/vision-gaussian-blur-f64-buf buf w h 1.0 'clamp)) msg))))

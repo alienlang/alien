@@ -1,0 +1,60 @@
+;;; tests/media/studio_suite/codec_mods/fallback_steps.aln -- decodeStudioSource against a fake codec with a fixed clock.
+
+(module studio_suite.codec_mods.fallback_steps
+  (export fallback-steps)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st ref bytes-x frame-x text-refs))
+
+  ;; Step: decode with fake codec fm whose thumbnail and region paths take 100 ms and throw a value with code code, then
+  ;; put [mode, decode ms, codec calls] or the thrown code into k.
+  (def- fallback ((k str) (code any) (opts (list any))) -> any
+    (b/s-sync
+      (list (b/s-set (list "clk") "code" code) (b/s-let "calls" (b/jvec))
+            (b/s-try "z" (list "st" "decodeStudioSource") (list (b/r "fm") (b/u8 4) (b/jmap opts)))
+            (b/s-out k (b/jcond (ref (list "z" "ok"))
+                         (b/jlist (list (b/ropt (list "z" "v" "q" "mode")) (b/ropt (list "z" "v" "q" "decMs")) (b/r "calls")))
+                         (b/jlist (list (b/ropt (list "z" "raw" "code")) (b/r "calls"))))))))
+
+  ;; decodeStudioSource against a fake codec with a clock that advances 1 ms per read: which call runs with which options,
+  ;; that only an unsupported format (code 2) falls back, and that the time of the failed attempt is not reported. Then the
+  ;; readout of metadata with an ICC profile, and the exact encoder and grade arguments of the samples and a preset.
+  (def fallback-steps () -> (list any)
+    (let ((slow (lambda ((nm str) (args any)) -> any
+                  (b/jfn (list "b" "p" "q" "w" "h") (list (b/s-push "calls" (b/jarray-cat (list (b/jlist (list nm)) args)))
+                                                          (b/s-ignore (b/jprop-inc (b/r "clk") "t" 100))
+                                                          (b/s-throw-val (b/jmap (list (cons "code" (ref (list "clk" "code"))))))) 0)))
+          (ao (cons "autoOrient" (b/jt))) (th (cons "thumbScale" 2)) (cr (cons "crop" "br50")))
+      (list (b/s-let "clk" (b/jmap (list (cons "t" 0) (cons "code" 2)))) (b/s-let "calls" (b/jvec))
+            (b/s-def-prop (list "performance") "now" (b/jfn nil nil (b/jprop-inc (b/r "clk") "t" 1)))
+            (b/s-let "fm" (b/jmap (list
+              (cons "probe" (b/jfn nil nil (b/jparse (cat "{\"format\":5,\"width\":8,\"height\":4,\"channels\":4,\"orientation\":6,"
+                                                          "\"progressive\":false,\"interlaced\":false}"))))
+              (cons "extractMeta" (b/jthrow-fn "no metadata" "Error"))
+              (cons "decode" (b/jfn (list "b" "l") (list (b/s-push "calls" (b/jlist (list "full" (ref (list "l" "autoOrient"))))))
+                               (frame-x (b/u8 4) 1 1 3)))
+              (cons "decodeThumbnail" (slow "thumb" (b/jlist (list (b/r "p") (b/r "q") (ref (list "w" "autoOrient"))))))
+              (cons "decodeRegion" (slow "region" (b/jlist (list (b/r "p") (b/r "q") (b/r "w") (b/r "h"))))))))
+            (fallback "fb-thumb" 2 (list ao th)) (fallback "fb-thumb-raw" 2 (list th)) (fallback "fb-crop" 2 (list ao cr))
+            (fallback "fb-full" 2 nil) (fallback "fb-full-ao" 2 (list ao)) (fallback "fb-corrupt" 3 (list ao th))
+            (fallback "fb-corrupt-crop" 3 (list cr)) (fallback "fb-no-code" (b/jn) (list th))
+            (b/s-let "calls" (b/jvec))
+            (b/s-let "em" (b/jmap (list
+              (cons "encode" (b/jfn (list "p" "w" "h" "pf" "f" "q" "l")
+                               (list (b/s-push "calls" (b/jlist (list (b/jlen (b/r "p")) (b/r "w") (b/r "h") (b/r "pf") (b/r "f")
+                                                                      (b/r "q")
+                                                                      (ref (list "l" "autoOrient"))))))
+                               (bytes-x (list 255 216 255 217))))
+              (cons "cameraGrade" (b/jfn (list "p") (list (b/s-push "calls" (b/jslice (b/r "$args") 1 9))
+                                                          (b/s-push "calls" (b/jlen (b/r "p"))))
+                                    (b/u8 60))))))
+            (st "s0" "generateBuiltinSamples" (list (b/r "em"))) (st "s1" "applyCameraPreset" (list (b/r "em") (b/u8 60) 3 5 2))
+            (b/s-out "sdk-args" (b/r "calls"))
+            (st "d" "decodeStudioSource" (list (b/r "media") (ref (list "sm" "sticker" "bytes"))))
+            (b/s-set (list "d") "meta" (b/jmap (list (cons "totalBytes" 60) (cons "icc" (b/u8 10)) (cons "exif" (b/u8 20))
+                                                     (cons "xmp" (b/u8 30))
+                                                     (cons "xmpText" " hi "))))
+            (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "n") (cons "bytes" (b/u8 2048)))) 3 7.25))
+            (b/s-out "icc-texts" (b/jlist (text-refs (list "meta-icc-bytes" "meta-exif-bytes" "meta-xmp-bytes"
+                                                           "meta-summary-badge"
+                                                           "meta-xmp-preview" "meta-source" "meta-grade" "latency-badge")
+                                                     nil)))))))

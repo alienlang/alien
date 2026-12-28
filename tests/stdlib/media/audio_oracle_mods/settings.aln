@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/audio_oracle_mods/settings.aln -- Reference flac CLI cases, Alien encoder settings and Alien cases.
+
+(module audio_oracle_mods.settings
+  (export ref-cases alien-opts alien-cases)
+  (import flac_enc :as fe)
+
+  ;; Reference flac CLI cases: (name source args) as a flat list of strings per case.
+  (def ref-cases () -> (list (list str))
+    (list (list "silence16s" "-5") (list "dc16m" "-0") (list "dc16m" "-8") (list "sine16s" "-0") (list "sine16s" "-5") (list "sine16s" "-8")
+          (list "sine16s" "-8" "-b" "192") (list "sine16s" "-5" "-b" "576") (list "sine16s" "-5" "-b" "4608")
+          (list "sine16s" "-5" "-b" "16384" "--lax") (list "chirp24s" "-5") (list "chirp24s" "-8" "-e" "-p")
+          (list "white16s" "-5") (list "white16s" "-8") (list "pink24m" "-8") (list "pink24m" "--lax" "-l" "32" "-r" "15" "-q" "15" "-b" "4096")
+          (list "impulse16s" "-5") (list "impulse16s" "-8" "--no-mid-side") (list "music8m" "-5") (list "music8m" "-8" "-b" "1152")
+          (list "music6ch24" "-5") (list "music6ch24" "-8") (list "music3ch16" "-5") (list "wasted16s" "-5") (list "wasted16s" "-8")
+          (list "bits20s" "-5") (list "noise32s" "-5") (list "music16s" "-0") (list "music16s" "-3") (list "music16s" "-5" "-m")
+          (list "music16s" "-8" "-M") (list "music16s" "-8" "--disable-constant-subframes" "--disable-fixed-subframes")
+          (list "music16s" "-5" "-l" "0" "--disable-constant-subframes" "--disable-fixed-subframes")
+          (list "music16s" "-8" "-r" "8" "--lax" "-l" "32" "-b" "8192")))
+
+  ;; Alien encoder settings by code.
+  (def alien-opts ((code i64)) -> fe/FlacEncOpts
+    (let ((l5 (fe/enc-level 5)))
+      (case code
+        ((0) (fe/enc-level 0)) ((1) l5) ((2) (fe/enc-level 8)) ((3) (fe/with-blocksize l5 192)) ((4) (fe/with-blocksize l5 4608))
+        ((5) (fe/with-blocksize l5 16384)) ((6) (fe/with-stereo l5 0)) ((7) (fe/with-stereo l5 1)) ((8) (fe/with-stereo l5 2))
+        ((9) (fe/with-stereo l5 3)) ((10) (fe/with-subframes l5 1)) ((11) (fe/with-subframes l5 2)) ((12) (fe/with-escape l5 nil))
+        ((13) (fe/with-blocksizes l5 (list 1152 4096 576 2000 777 16)))
+        ((14) (fe/with-porder (fe/with-lpc (fe/enc-level 8) 32 15) 15)) ((15) (fe/with-threads (fe/enc-level 8) 4))
+        ((16) (fe/with-metadata l5 128 (list "TITLE=oracle") 4096))
+        (else l5))))
+
+  ;; Alien cases: (source code).
+  (def alien-cases () -> (list (pair str i64))
+    (list (cons "silence16s" 1) (cons "dc16m" 0) (cons "sine16s" 0) (cons "sine16s" 1) (cons "sine16s" 2) (cons "sine16s" 3) (cons "sine16s" 4)
+          (cons "sine16s" 5) (cons "chirp24s" 1) (cons "chirp24s" 14) (cons "white16s" 1) (cons "white16s" 10) (cons "pink24m" 2)
+          (cons "impulse16s" 1) (cons "impulse16s" 12) (cons "music8m" 1) (cons "music6ch24" 1) (cons "music3ch16" 2) (cons "wasted16s" 1)
+          (cons "bits20s" 1) (cons "noise32s" 1) (cons "music16s" 6) (cons "music16s" 7) (cons "music16s" 8) (cons "music16s" 9)
+          (cons "music16s" 11) (cons "music16s" 13) (cons "music16s" 15) (cons "music16s" 16))))

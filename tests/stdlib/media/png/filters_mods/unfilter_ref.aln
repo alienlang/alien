@@ -1,0 +1,43 @@
+;;; Reference scalar unfilter and its comparison with png_unfilter across widths and filters.
+
+(module png.filters_mods.unfilter_ref
+  (export check-unfilt-widths)
+  (import result :as res)
+  (import png_geom :as pg)
+  (import png_unfilter :as pu)
+
+  ;; Reference scalar unfilter for differential checks across widths 1..17, bpp 1..8, filters 0..4.
+  (def- ref-unfilt-row ((raw str) (prev str) (hp bool) (rb i64) (bpp i64) (ft i64) (i i64) (out !u8-vec)) -> str
+    (if (fx>= i rb)
+      (bytes-from-tvec out 0 rb)
+      (let* ((a (if (fx>= i bpp) (u8-vec-ref out (fx- i bpp)) 0))
+             (b (if hp (byte prev i) 0))
+             (c (if (and hp (fx>= i bpp)) (byte prev (fx- i bpp)) 0))
+             (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+             (v (fxand (fx+ (byte raw (fx+ i 1)) pred) 255)))
+        (ref-unfilt-row raw prev hp rb bpp ft (fx+ i 1) (u8-vec-set out i v)))))
+
+  ;; Deterministic byte string of length n seeded by seed.
+  (def- det-bytes ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (det-bytes n seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* (fx+ i seed) 73) 19) 255)))))
+
+  ;; Verifies pu/unfilter-str-row matches scalar reference for width w, bpp, filter ft, and row0/row1.
+  (def- check-unfilt-case ((w i64) (bpp i64) (ft i64)) -> bool
+    (let* ((rb (fx* w bpp))
+           (raw (cat (bytes-byte ft) (det-bytes rb (fx+ (fx* w 31) (fx+ (fx* bpp 17) ft)) 0 (strbuf-new rb))))
+           (prev (det-bytes rb (fx+ (fx* w 53) (fx+ (fx* bpp 11) ft)) 0 (strbuf-new rb)))
+           (e0 (ref-unfilt-row raw prev nil rb bpp ft 0 (u8-vec-make rb 0)))
+           (e1 (ref-unfilt-row raw prev t rb bpp ft 0 (u8-vec-make rb 0)))
+           (ok0 (match (pu/unfilter-str-row raw 0 prev nil rb bpp) ((res/Ok g) (equal g e0)) ((res/Err _) nil)))
+           (ok1 (match (pu/unfilter-str-row raw 0 prev t rb bpp) ((res/Ok g) (equal g e1)) ((res/Err _) nil))))
+      (and ok0 ok1)))
+
+  ;; Loops filters 0..4 for a given (w, bpp).
+  (def- check-unfilt-fts ((w i64) (bpp i64) (ft i64)) -> bool
+    (cond ((fx> ft 4) t) ((not (check-unfilt-case w bpp ft)) nil) (t (check-unfilt-fts w bpp (fx+ ft 1)))))
+
+  ;; Loops widths 1..17 for a given bpp.
+  (def check-unfilt-widths ((w i64) (bpp i64)) -> bool
+    (cond ((fx> w 17) t) ((not (check-unfilt-fts w bpp 0)) nil) (t (check-unfilt-widths (fx+ w 1) bpp)))))

@@ -1,0 +1,49 @@
+;;; Wide-row filter checks where Paeth or Up must win the adaptive choice.
+
+(module png.filters_mods.wide_rows
+  (export check-wide-enc-oracle check-wide-up-oracle)
+  (import png.filters_mods.enc_oracle :only (ref-enc-pick check-enc-oracle-one))
+  (import png.filters_mods.predictors :only (rfc-paeth))
+
+  ;; Fills wide rows with a random first row and low-cost, nonzero Paeth residuals thereafter.
+  (def- mk-wide-paeth-u8 ((v !u8-vec) (rb i64) (bpp i64) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (x (if (fx< i rb)
+                  (fxand (fxshr ns 16) 255)
+                  (let* ((left? (fx>= (fxmod i rb) bpp))
+                         (up (fx- i rb))
+                         (a (if left? (u8-vec-ref v (fx- i bpp)) 0))
+                         (b (u8-vec-ref v up))
+                         (c (if left? (u8-vec-ref v (fx- up bpp)) 0)))
+                    (fxand (fx+ (rfc-paeth a b c) (fx+ 1 (fxand (fxshr ns 16) 3))) 255)))))
+        (mk-wide-paeth-u8 (u8-vec-set v i x) rb bpp (fx+ i 1) n ns))))
+
+  ;; Checks the adaptive winner and both encoders against the scalar oracle on three wide scanlines.
+  (def check-wide-enc-oracle ((w i64) (bpp i64) (cs sym)) -> bool
+    (let* ((rb (fx* w bpp))
+           (n (fx* rb 3))
+           (buf (mk-wide-paeth-u8 (u8-vec-make n 0) rb bpp 0 n 7243)))
+      (and (fx= (ref-enc-pick buf rb 1 bpp 0 0 922337203685477580) 4)
+           (check-enc-oracle-one w 3 bpp cs buf 'adaptive -1)
+           (check-enc-oracle-one w 3 bpp cs buf 'paeth 4))))
+
+  ;; Fills h rows of rb bytes where each row copies row 0 with tiny noise so Up beats Paeth on wide rows.
+  (def- mk-wide-up-u8 ((v !u8-vec) (rb i64) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (x (if (fx< i rb)
+                  (fxand (fxshr ns 16) 255)
+                  (fxand (fx+ (u8-vec-ref v (fx- i rb)) (fxand (fxshr ns 20) 1)) 255))))
+        (mk-wide-up-u8 (u8-vec-set v i x) rb (fx+ i 1) n ns))))
+
+  ;; Checks a multi-chunk wide image where Up beats Paeth so later predictors cannot overwrite the saved best row.
+  (def check-wide-up-oracle ((w i64) (bpp i64) (cs sym)) -> bool
+    (let* ((rb (fx* w bpp))
+           (n (fx* rb 3))
+           (buf (mk-wide-up-u8 (u8-vec-make n 0) rb 0 n 9187)))
+      (and (fx= (ref-enc-pick buf rb 1 bpp 0 0 922337203685477580) 2)
+           (check-enc-oracle-one w 3 bpp cs buf 'adaptive -1)
+           (check-enc-oracle-one w 3 bpp cs buf 'paeth 4)))))
