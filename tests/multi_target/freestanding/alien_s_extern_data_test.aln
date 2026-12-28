@@ -8,8 +8,8 @@
 ;;;   3. Live x86-64 Linux ELF64 `dlopen(RTLD_NOW)` execution (stateless, minimal zero-`.rodata`, bounds-check, `xextd_g`,
 ;;;      static-bearing `--allow-static-mut`, `-Os` inlining, and `--emit-header`).
 ;;;   4. AArch64 ELF64, Apple Mach-O64 (`darwin`/`ios`/`none`), and Win64 COFF stateless & static binary audits.
-;;;   5. Direct positive + negative mutant checks on `xa-fs-ec-x64-site-ok-p` and `xa-fs-ec-a64-site-ok-p`.
-;;;   6. 17 fail-closed negative controls asserting BOTH nonzero exit AND exact diagnostic text.
+;;;   5. Direct positive + negative mutant checks on `xa-fs-ec-x64/a64-site-ok-p` and production `xa-fs-x64/a64-verify-relocs-ext`.
+;;;   6. 24 fail-closed negative controls asserting BOTH nonzero exit AND exact diagnostic text.
 
 (import sh :as sh)
 (import str :as s)
@@ -280,7 +280,16 @@
          (r (sh/exec-cmd (list "build/alien-compiler" "--call" fn "--file-arg" path "--args" args) "")))
     (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))))
 
-;; Tests `xa-fs-ec-x64-site-ok-p` and `xa-fs-ec-a64-site-ok-p` with valid sites AND tampered negative mutants.
+;; Calls production relocation verifier via `xa-fs-ec-verify-relocs-for-extd`, asserting pass (`expect-ok` t) or site-opcode refusal.
+(def- relv-call ((raw str) (args str) (path str) (expect-ok bool)) -> bool (!fs !exec !try)
+  (let* ((_w (sh/write-atomic path raw nil))
+         (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-fs-ec-verify-relocs-for-extd" "--file-arg" path "--args" args) ""))
+         (msg (cat (at r 1) (at r 2))))
+    (if expect-ok
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "t"))
+      (and (not (fx= (at r 0) 0)) (s/contains msg "relocation site-opcode binding check failed")))))
+
+;; Tests `xa-fs-ec-x64/a64-site-ok-p` AND production `xa-fs-x64/a64-verify-relocs-ext` with valid + tampered mutants.
 (def- test-site-verifiers ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((p (sh/path-join tmp "site.bin"))
          (x-ok (bytes-concat (list (bytes-byte 72) (bytes-byte 139) (bytes-byte 5) (enc-u32 0))))
@@ -291,7 +300,9 @@
          (a-adrp-nz (enc-u32 (fxor 2415919104 32)))
          (a-ldr-ok (enc-u32 4181721088))
          (a-ldr-rn (enc-u32 (fxor 4181721088 32)))
-         (a-str-bad (enc-u32 4177526784)))
+         (a-str-bad (enc-u32 4177526784))
+         (a-pair-ok (cat a-adrp-ok a-ldr-ok))
+         (a-pair-str (cat a-adrp-ok a-str-bad)))
     (and (chk (site-call "xa-fs-ec-x64-site-ok-p" x-ok "(3)" p "t") "site-ok x64: accepts mov rax, [rip+0]")
          (chk (site-call "xa-fs-ec-x64-site-ok-p" x-lea "(3)" p "nil") "site-ok x64 neg: rejects lea opcode (141)")
          (chk (site-call "xa-fs-ec-x64-site-ok-p" x-nz "(3)" p "nil") "site-ok x64 neg: rejects nonzero disp32")
@@ -300,14 +311,37 @@
          (chk (site-call "xa-fs-ec-a64-site-ok-p" a-adrp-nz "(311 0)" p "nil") "site-ok a64 neg: rejects nonzero adrp imm")
          (chk (site-call "xa-fs-ec-a64-site-ok-p" a-ldr-ok "(312 0)" p "t") "site-ok a64: accepts ldr x0, [x0, #0]")
          (chk (site-call "xa-fs-ec-a64-site-ok-p" a-ldr-rn "(312 0)" p "nil") "site-ok a64 neg: rejects ldr rd != rn")
-         (chk (site-call "xa-fs-ec-a64-site-ok-p" a-str-bad "(312 0)" p "nil") "site-ok a64 neg: rejects str opcode"))))
+         (chk (site-call "xa-fs-ec-a64-site-ok-p" a-str-bad "(312 0)" p "nil") "site-ok a64 neg: rejects str opcode")
+         (chk (relv-call x-ok "(nil ((3 9 \"host_v\" -4)) \"host_v\")" p t) "prod reloc-verifier x64: accepts GOTPCREL on MOV")
+         (chk (relv-call x-lea "(nil ((3 9 \"host_v\" -4)) \"host_v\")" p nil) "prod reloc-verifier x64 neg: rejects GOTPCREL on LEA")
+         (chk (relv-call x-ok "(nil ((3 9 \"host_v\" 0)) \"host_v\")" p nil) "prod reloc-verifier x64 neg: rejects GOTPCREL bad addend")
+         (chk (relv-call a-pair-ok "(t ((0 311 \"host_v\" 0) (4 312 \"host_v\" 0)) \"host_v\")" p t) "prod reloc-verifier a64: accepts 311+312 on adrp+ldr")
+         (chk (relv-call a-pair-str "(t ((0 311 \"host_v\" 0) (4 312 \"host_v\" 0)) \"host_v\")" p nil) "prod reloc-verifier a64 neg: rejects 312 on str")
+         (chk (relv-call a-pair-ok "(t ((0 311 \"host_v\" 4)) \"host_v\")" p nil) "prod reloc-verifier a64 neg: rejects 311 nonzero addend")
+         (chk (not (relv-call x-ok "(nil ((3 bad_arg \"host_v\" -4)) \"host_v\")" p nil))
+              "prod reloc-verifier neg-control: bad argument error is not mistaken for site-opcode refusal"))))
 
 ;; Helper asserting one fail-closed negative case exits nonzero AND contains `want-err`.
 (def- neg-chk ((r (vec any)) (want-err str) (label str)) -> bool !io
   (let ((msg (cat (at r 1) (at r 2))))
     (chk (and (not (fx= (at r 0) 0)) (s/contains msg want-err)) label)))
 
-;; Tests 17 fail-closed negative controls asserting exact diagnostic substrings.
+;; Verifies `extern-object` colliding with a `const-*` form fails closed in both declaration orders.
+(def- eo-const-neg ((alien str) (tmp str) (tag str) (cdecl str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((p1 (sh/path-join tmp (cat "eo_" tag "_1.als")))
+         (p2 (sh/path-join tmp (cat "eo_" tag "_2.als")))
+         (o (sh/path-join tmp "neg.o"))
+         (eo "(extern-object dup \"host_d\" u8 :count 4 :linker)\n")
+         (fn "(def probe () -> i64 (return (+ (* (len dup) 1000) (at dup 0))))\n")
+         (_w1 (sh/write-atomic p1 (cat cdecl eo fn) nil))
+         (_w2 (sh/write-atomic p2 (cat eo cdecl fn) nil))
+         (fl (list "--allow-extern-object" "host_d:4:1:linker")))
+    (and (neg-chk (comp alien "x86-64-none" "-O2" fl p1 o) "extern-object collides with local symbol: dup"
+                  (cat "neg: " tag " before extern-object name collision rejected"))
+         (neg-chk (comp alien "x86-64-none" "-O2" fl p2 o) "extern-object collides with local symbol: dup"
+                  (cat "neg: extern-object before " tag " name collision rejected")))))
+
+;; Tests 24 fail-closed negative controls asserting exact diagnostic substrings.
 (def- test-negatives ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((sl-s (sh/path-join tmp "sl.als")) (o (sh/path-join tmp "neg.o"))
          (f-ln (sh/path-join tmp "n_ln.als")) (f-st (sh/path-join tmp "n_start.als"))
@@ -316,6 +350,7 @@
          (f-il (sh/path-join tmp "n_isrl.als")) (f-ia (sh/path-join tmp "n_isra.als"))
          (f-cs (sh/path-join tmp "n_cstatic.als")) (f-cl (sh/path-join tmp "n_cextl.als"))
          (f-cr (sh/path-join tmp "n_clraw.als")) (f-cd (sh/path-join tmp "n_cdraw.als"))
+         (f-sc (sh/path-join tmp "n_stcstr.als"))
          (_w1 (sh/write-atomic f-ln "(def f () -> i64 (attrs (link-name \"ExactSym\")) (return 1))\n" nil))
          (_w2 (sh/write-atomic f-st "(def f () -> i64 (attrs (link-name \"_start\")) (return 1))\n" nil))
          (_w3 (sh/write-atomic f-mn "(def f () -> i64 (attrs (link-name \"main\")) (return 1))\n" nil))
@@ -327,7 +362,8 @@
          (_w9 (sh/write-atomic f-cs "(static-i64 gb 0 :export)\n(extern-data d \"gb\")\n(def f () -> i64 (static-set! gb 1) (return (extern-addr d)))\n" nil))
          (_w10 (sh/write-atomic f-cl "(extern-leaf ef \"shared_fn\" ((x i64)) -> i64)\n(extern-data d \"shared_fn\")\n(def f ((x i64)) -> i64 (return (+ (call-leaf ef x) (extern-addr d))))\n" nil))
          (_w11 (sh/write-atomic f-cr "(def f () -> i64 (attrs (link-name \"g\")) (return 1))\n(def g () -> i64 (attrs (link-name \"OtherG\")) (return 2))\n" nil))
-         (_w12 (sh/write-atomic f-cd "(extern-data d \"g\")\n(def g () -> i64 (attrs (link-name \"OtherG\")) (return (extern-addr d)))\n" nil)))
+         (_w12 (sh/write-atomic f-cd "(extern-data d \"g\")\n(def g () -> i64 (attrs (link-name \"OtherG\")) (return (extern-addr d)))\n" nil))
+         (_w13 (sh/write-atomic f-sc "(const-cstr dup_nm \"hi\")\n(static-i64 dup_nm 0)\n(def f () -> i64 (return (+ (static-get dup_nm) (len dup_nm))))\n" nil)))
     (and (neg-chk (comp alien "x86-64-none" "-O2" nil sl-s o) "requires --allow-extern-c" "neg: extern-data rejected without --allow-extern-c")
          (neg-chk (comp alien "x86-64-none" "-O2" nil f-ln o) "requires --allow-extern-c" "neg: link-name rejected without --allow-extern-c")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c" "--verify-ir") sl-s o) "cannot be combined with --verify-ir" "neg: --allow-extern-c + --verify-ir rejected")
@@ -344,7 +380,60 @@
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f-cl o) "collides with extern-leaf" "neg: extern-data colliding with extern-leaf rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f-cr o) "collides with raw leaf name" "neg: link-name colliding with raw leaf name rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f-cd o) "collides with module leaf" "neg: extern-data colliding with renamed leaf raw name rejected")
+         (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-static-mut") f-sc o) "const-cstr" "neg: static colliding with const-cstr name rejected")
+         (eo-const-neg alien tmp "cstr" "(const-cstr dup \"hi\")\n")
+         (eo-const-neg alien tmp "cbytes" "(const-bytes dup \"abcd\")\n")
+         (eo-const-neg alien tmp "ctbl" "(const-table dup (array u64 2) (5 6))\n")
          (neg-chk (sh/exec-cmd (list alien "--lean" "--alien-s" "--file" sl-s "--out" (sh/path-join tmp "neg.lean")) "") "not supported in direct Lean 4 extraction" "neg: alien-lean --alien-s rejects extern-data"))))
+
+;; Proves `extern-object` with a distinct link symbol compiles and executes beside same-named `def`, `def-`, and `struct-layout`.
+(def- test-eo-namespace-compat ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((s1 (sh/path-join tmp "eo_def.als"))
+         (o1 (sh/path-join tmp "eo_def.o"))
+         (s2 (sh/path-join tmp "eo_defp.als"))
+         (o2 (sh/path-join tmp "eo_defp.o"))
+         (s3 (sh/path-join tmp "eo_sl.als"))
+         (o3 (sh/path-join tmp "eo_sl.o"))
+         (drv-c (sh/path-join tmp "eo_drv.c"))
+         (drv-b (sh/path-join tmp "eo_drv"))
+         (fl (list "--allow-extern-object" "host_eo_d:4:1:linker"))
+         (_w1 (sh/write-atomic s1
+                (cat "(extern-object dup \"host_eo_d\" u8 :count 4 :linker)\n"
+                     "(def dup () -> i64 (return 7000))\n"
+                     "(def probe_def () -> i64 (return (+ (at dup 0) (call-leaf dup))))\n") nil))
+         (_w2 (sh/write-atomic s2
+                (cat "(extern-object dup \"host_eo_d\" u8 :count 4 :linker)\n"
+                     "(def- dup () -> i64 (return 8000))\n"
+                     "(def probe_defp () -> i64 (return (+ (at dup 0) (call-leaf dup))))\n") nil))
+         (_w3 (sh/write-atomic s3
+                (cat "(struct-layout dup (a i64) (b i64))\n"
+                     "(extern-object dup \"host_eo_d\" u8 :count 4 :linker)\n"
+                     "(def probe_sl () -> i64 (return (+ (* (sizeof dup) 100) (at dup 0))))\n") nil))
+         (c1 (comp alien "x86-64-none" "-O2" fl s1 o1))
+         (c2 (comp alien "x86-64-none" "-O2" fl s2 o2))
+         (c3 (comp alien "x86-64-none" "-O2" fl s3 o3))
+         (ok-c (and (chk (fx= (at c1 0) 0) "eo-ns: extern-object beside same-named def compiles")
+                    (chk (fx= (at c2 0) 0) "eo-ns: extern-object beside same-named def- compiles")
+                    (chk (fx= (at c3 0) 0) "eo-ns: extern-object beside same-named struct-layout compiles")))
+         (un (sh/exec-cmd (list "uname" "-sm") ""))
+         (host-ok (and (fx= (at un 0) 0) (s/contains (at un 1) "Linux") (s/contains (at un 1) "x86_64")
+                       (not (null (sh/which "cc"))))))
+    (if (or (not ok-c) (not host-ok))
+      ok-c
+      (let* ((_wd (sh/write-atomic drv-c
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "uint8_t host_eo_d[4] = { 37, 1, 2, 3 };\n"
+                         "extern int64_t probe_def(void);\nextern int64_t probe_defp(void);\nextern int64_t probe_sl(void);\n"
+                         "int main(void) {\n"
+                         "  if (probe_def() != 7037) return 1;\n"
+                         "  if (probe_defp() != 8037) return 2;\n"
+                         "  if (probe_sl() != 1637) return 3;\n"
+                         "  puts(\"EO_NS_COMPAT_OK\"); return 0;\n"
+                         "}\n") nil))
+             (rl (sh/exec-cmd (list "cc" "-O2" drv-c o1 o2 o3 "-o" drv-b) ""))
+             (rr (if (fx= (at rl 0) 0) (sh/exec-cmd (list drv-b) "") (vec 1 "" "link failed"))))
+        (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "EO_NS_COMPAT_OK"))
+             "live x86-64 eo-ns: extern-object beside def (7037), def- (8037), and struct-layout (1637)")))))
 
 ;; Main test entrypoint for Wave S3-1c-pre (`const-cstr`, `extern-data`/`extern-addr`, `(attrs (link-name ...))`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -356,8 +445,9 @@
                        (c (test-live-x64 alien tmp))
                        (d (test-cross-targets alien tmp))
                        (e (test-site-verifiers tmp))
-                       (f (test-negatives alien tmp)))
-                   (and a b c d e f))))))
+                       (f (test-negatives alien tmp))
+                       (g (test-eo-namespace-compat alien tmp)))
+                   (and a b c d e f g))))))
     (if ok
       (progn (print "[PASS] alien_s_extern_data_test: all checks passed") 0)
       (progn (print "[FAIL] alien_s_extern_data_test: one or more checks failed") 1))))
