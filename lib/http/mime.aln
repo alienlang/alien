@@ -1250,13 +1250,13 @@
             ((and (fx< nx n) (fx= (byte s nx) 10)) (values 1 (fx+ nx 1)))
             (t (bind ((kind i64) (next i64)) (delim-line s nx n)
                  (if (or (fx= kind 1) (fx= kind 2)) (values kind next) (open-search s nlb nx n)))))))))
-  ;; Scalar tail / special-byte handler for line-end (CRLF, LF, HTAB, bare CR, control/DEL).
+  ;; Scans the last seven bytes or fewer. HTAB continues within the bounded scalar tail.
   (def- line-end-tail ((s str) (i i64) (lim i64)) -> i64
     (if (fx>= i lim) -1
       (let ((b (byte s i)))
-        (cond ((and (fx>= b 32) (not (fx= b 127))) (line-end-tail s (fx+ i 1) lim))
+        (cond ((vbyte? b) (line-end-tail s (fx+ i 1) lim))
               ((fx= b 13) (cond ((fx>= (fx+ i 1) lim) -1) ((fx= (byte s (fx+ i 1)) 10) (fx+ i 1)) (t -2)))
-              ((fx= b 10) i) ((fx= b 9) (line-end s (fx+ i 1) lim)) (t -2)))))
+              ((fx= b 10) i) (t -2)))))
   ;; Inline 8-byte bad-byte mask and hit dispatch for header lines (MSB set on bytes < 32 or DEL 127).
   (defmacro line-bad-u64 (w)
     `(let* ((lb--w ,w) (lb--w7 (u64-and lb--w 9187201950435737471)))
