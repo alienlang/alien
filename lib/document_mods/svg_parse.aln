@@ -582,36 +582,57 @@
         ((and (fx= fl 9) (ci-match-lower? raw fa "translate" 0 9)) 6)
         (t 0))))
 
-  ;; Evaluates one SVG transform function (matrix, translate, scale, rotate, skewX, skewY) with no argument list.
+  ;; Reads and decodes a subsequent transform number with optional wsp/comma-wsp; a failed scan stays failed.
+  ;; Returning only position/value shares decimal decoding instead of repeating it at every argument site.
+  (def- scan-xarg ((raw str) (pos i64) (end i64)) -> (values i64 f64)
+    (if (fx< pos 0) (values -1 0.0)
+      (bind (np ak dk fk) (scan-num raw (skip-ws-comma raw pos end) end 0)
+        (values np (num-val ak dk fk)))))
+
+  ;; Evaluates exactly 1/2 scale/translate, 1 skew, 1/3 rotate, or 6 matrix arguments without allocating a list.
+  ;; Malformed separators, missing arguments and trailing tokens make the whole function identity.
   (def- eval-xform-fn ((raw str) (fa i64) (fb i64) (as i64) (ae i64)) -> m/Matrix
     (let ((tk (xform-kind raw fa fb)))
-      (if (fx= tk 0) (m/mat-id)
-        (bind (p2 ak0 dk0 fk0 ak1 dk1 fk1) (scan-arg2 raw as ae 0)
-          (if (fx= p2 -1)
+      (if (fx= tk 0)
+        (m/mat-id)
+        (bind (p1 ak0 dk0 fk0) (scan-num raw (skip-ws raw as ae) ae 0)
+          (if (fx< p1 0)
             (m/mat-id)
-            (let* ((ok1 (fx>= p2 0))
-                   (a0 (num-val ak0 dk0 fk0))
-                   (a1 (if ok1 (num-val ak1 dk1 fk1) 0.0)))
+            (let ((a0 (num-val ak0 dk0 fk0))
+                  (one (fx= (skip-ws raw p1 ae) ae)))
               (cond
-                ((fx= tk 1) (m/mat-scale a0 (if ok1 a1 a0)))
-                ((fx= tk 6) (m/mat-translate a0 a1))
-                ((fx= tk 2) (m/mat-skew-x (m/deg-to-rad a0)))
-                ((fx= tk 3) (m/mat-skew-y (m/deg-to-rad a0)))
+                ((or (fx= tk 1) (fx= tk 6))
+                 (bind (p2 a1)
+                   (if one (values ae (if (fx= tk 1) a0 0.0)) (scan-xarg raw p1 ae))
+                   (cond
+                     ((or (fx< p2 0) (not (fx= (skip-ws raw p2 ae) ae)))
+                      (m/mat-id))
+                     ((fx= tk 1) (m/mat-scale a0 a1))
+                     (t (m/mat-translate a0 a1)))))
+                ((or (fx= tk 2) (fx= tk 3))
+                 (cond
+                   ((not one) (m/mat-id))
+                   ((fx= tk 2) (m/mat-skew-x (m/deg-to-rad a0)))
+                   (t (m/mat-skew-y (m/deg-to-rad a0)))))
+                ((and (fx= tk 4) one) (m/mat-rotate-deg a0))
                 (t
-                 (bind (p4 ak2 dk2 fk2 ak3 dk3 fk3) (scan-arg2 raw p2 ae 0)
-                   (if (fx= tk 4)
-                     (let ((r (m/mat-rotate-deg a0)))
-                       (if (fx= p4 -1) r
-                         (let ((cy (num-val ak2 dk2 fk2)))
-                           (m/mat-mul (m/mat-translate a1 cy)
-                                      (m/mat-mul r (m/mat-translate (f64- 0.0 a1) (f64- 0.0 cy)))))))
-                     (bind (p6 ak4 dk4 fk4 ak5 dk5 fk5) (scan-arg2 raw p4 ae 0)
-                       (if (fx< p6 0) (m/mat-id)
-                         (m/make-matrix a0 a1 (num-val ak2 dk2 fk2) (num-val ak3 dk3 fk3)
-                                        (num-val ak4 dk4 fk4) (num-val ak5 dk5 fk5))))))))))))))
+                 (bind (p2 a1) (scan-xarg raw p1 ae)
+                   (bind (p3 a2) (scan-xarg raw p2 ae)
+                     (cond
+                       ((fx< p3 0) (m/mat-id))
+                       ((fx= tk 4)
+                        (if (not (fx= (skip-ws raw p3 ae) ae)) (m/mat-id)
+                          (m/mat-mul (m/mat-translate a1 a2)
+                            (m/mat-mul (m/mat-rotate-deg a0) (m/mat-translate (f64- 0.0 a1) (f64- 0.0 a2))))))
+                       (t
+                        (bind (p4 a3) (scan-xarg raw p3 ae)
+                          (bind (p5 a4) (scan-xarg raw p4 ae)
+                            (bind (p6 a5) (scan-xarg raw p5 ae)
+                              (if (or (fx< p6 0) (not (fx= (skip-ws raw p6 ae) ae))) (m/mat-id)
+                                (m/make-matrix a0 a1 a2 a3 a4 a5)))))))))))))))))
 
   ;; Parses up to rem chained SVG transform functions from raw[pos..n) with no transform argument list (bounded by
-  ;; rem=64 and input length n; a closed unknown/arg-deficient function contributes identity and parsing continues,
+  ;; rem=64 and input length n; a closed unknown/malformed function contributes identity and parsing continues,
   ;; while a missing '(' or ')' or non-finite matrix returns the accumulated matrix). Every component of nxt feeds a sum
   ;; in prod, so a finite prod implies a finite nxt.
   (def- parse-xform-loop ((raw str) (pos i64) (n i64) (cur m/Matrix) (rem i64)) -> m/Matrix
@@ -635,7 +656,7 @@
                       cur))))))))))
 
   ;; Parses an SVG transform="..." attribute into a composed 3x2 affine Matrix (capped at 64 functions; a closed
-  ;; unknown/arg-deficient function contributes identity and parsing continues, while a missing '(' or ')' or
+  ;; unknown/malformed function contributes identity and parsing continues, while a missing '(' or ')' or
   ;; non-finite result returns the accumulated matrix).
   (def svg-parse-transform ((raw str)) -> m/Matrix
     (parse-xform-loop raw 0 (len raw) (m/mat-id) 64))
@@ -674,8 +695,11 @@
                  (let* ((hc (cond ((fx= u 83) (or (fx= pu 67) (fx= pu 83)))
                                   ((fx= u 84) (or (fx= pu 81) (fx= pu 84)))
                                   (t nil)))
-                        (rx (if hc (f64- (f64* 2.0 cx) lcx) cx))
-                        (ry (if hc (f64- (f64* 2.0 cy) lcy) cy))
+                        ;; Preserve 2*c-l rounding; only reassociate when its intermediate overflowed.
+                        (rx (if hc (let ((r (f64- (f64* 2.0 cx) lcx)))
+                                     (if (m/f64-finite? r) r (f64+ cx (f64- cx lcx)))) cx))
+                        (ry (if hc (let ((r (f64- (f64* 2.0 cy) lcy)))
+                                     (if (m/f64-finite? r) r (f64+ cy (f64- cy lcy)))) cy))
                         (x1 (if (fx= u 67) (num-at ak1 dk1 fk1 rel cx) rx))
                         (y1 (if (fx= u 67) (num-at ak2 dk2 fk2 rel cy) ry))
                         (x2 (if (fx= u 84) rx (num-at ak3 dk3 fk3 rel cx)))

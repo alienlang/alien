@@ -8,7 +8,8 @@
                                                color-corpus sweep-lengths length-corpus sweep-transforms
                                                transform-corpus sweep-points-lists sweep-paths path-corpus
                                                sweep-styles))
-(import svg_parse_w8q_mods.exact_checks :only (run-o1-stack-stress verify-signed-zero-bits verify-decimal-window))
+(import svg_parse_w8q_mods.exact_checks :only (run-o1-stack-stress verify-signed-zero-bits verify-decimal-window
+                                             verify-transform-grammar verify-path-boundaries))
 
 ;; Computes the canonical SHA-256 golden parity digest and real case count across all sweeps.
 (def- compute-golden () -> (values str i64)
@@ -30,8 +31,11 @@
   (bind (dig total) (compute-golden)
     (let* ((_z (verify-signed-zero-bits))
            (_w (verify-decimal-window))
+           (_t (verify-transform-grammar))
+           (_p (verify-path-boundaries))
            (_s (run-o1-stack-stress))
            (_c (assert-eq (fx= total 7160) (cat "case count mismatch: " (str total))))
-           (_d (assert-eq (equal dig "5a3678cafa113bfe4fb9fcc2d9c42c460bfe358d86d624963c1fd97b490e776f")
+           ;; Only translate(1,2,3) and rotate(45,100) changed: both malformed functions now contribute identity.
+           (_d (assert-eq (equal dig "9b76dbad159c4528f944a23bc8c6ecad856ac089b431ebc841b9e73988ad120a")
                           (cat "golden SHA-256 mismatch: got=" dig " cases=" (str total)))))
       (cat "ALL_TESTS_PASSED " (str total) " cases DIGEST=" dig))))

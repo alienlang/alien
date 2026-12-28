@@ -57,8 +57,9 @@
          (_20 (test-short-canvas))
          (_21 (assert! (equal (raster-scene-digest) "680913a04e88e121e29e070eb6b5a8066eb1a6962f2c0745cb2ffe09151e4fa6")
                        "direct strokes and filled outlines match base pixels"))
-         (_22 (assert! (equal (raster-damage-digest) "fec26b49c5909d1133eefac8d8f05b63abf0bbd1e99d2696b62c13da89dd2c76")
-                       "truncated and corrupted SVG pixels and errors match base"))
+         ;; Only damage offset 50 changed: skewX(2?) now rejects its malformed numeric prefix.
+         (_22 (assert! (equal (raster-damage-digest) "a7d6d8ab28dcc7eafda5a68a884404585738fb77bddec83a30e7ff2f23eeafa6")
+                       "truncated and corrupted SVG pixels and errors match corrected transform grammar"))
          (_23 (test-svg-resource-boundaries))
          (_24 (test-affine-buffer-edges))
          (_25 (test-affine-clear-alpha))

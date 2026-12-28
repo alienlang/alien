@@ -2,7 +2,7 @@
 ;;; O(1)-stack stress, signed-zero bits and the decimal window.
 
 (module svg_parse_w8q_mods.exact_checks
-  (export run-o1-stack-stress verify-signed-zero-bits verify-decimal-window)
+  (export run-o1-stack-stress verify-signed-zero-bits verify-decimal-window verify-transform-grammar verify-path-boundaries)
   (import svg_parse :as sp)
   (import raster_math :as rm)
   (import raster_path :as rp)
@@ -98,4 +98,102 @@
                                (len-is? "2e-0013" 0.0000000000002) (len-is? "6597343.13044697e2" 659734313.044697))
                           "2..4-digit exponents and the exact fold cap"))
            (nl (sp/svg-parse-number-list "1e1-2.5E1,.5.25 12345678901234567 7" 9)))
-      (assert-eq (equal nl (list 10.0 -25.0 0.5 0.25 12345678901234567.0 7.0)) "mixed fast and fallback list"))))
+      (assert-eq (equal nl (list 10.0 -25.0 0.5 0.25 12345678901234567.0 7.0)) "mixed fast and fallback list")))
+
+  ;; Compares all six affine components numerically, including translation and singular matrices.
+  (def- matrix-is? ((a rm/Matrix) (b rm/Matrix)) -> bool
+    (and (f64= (rm/matrix-a a) (rm/matrix-a b)) (f64= (rm/matrix-b a) (rm/matrix-b b))
+         (f64= (rm/matrix-c a) (rm/matrix-c b)) (f64= (rm/matrix-d a) (rm/matrix-d b))
+         (f64= (rm/matrix-e a) (rm/matrix-e b)) (f64= (rm/matrix-f a) (rm/matrix-f b))))
+
+  ;; Invalid closed functions contribute identity but do not discard valid functions before or after them.
+  (def- reject-transforms ((xs (list str))) -> i64
+    (if (null xs) 0
+      (let* ((s (car xs))
+             (_a (assert-eq (matrix-is? (sp/svg-parse-transform s) (rm/mat-id)) (cat "invalid transform: " s)))
+             (_b (assert-eq (matrix-is? (sp/svg-parse-transform (cat "translate(3,4) " s " translate(5,7)"))
+                                         (rm/mat-translate 8.0 11.0)) (cat "invalid transform chain: " s))))
+        (reject-transforms (cdr xs)))))
+
+  ;; Covers every transform arity, optional separators, trailing junk, exponent failure and finite-product fallback.
+  (def verify-transform-grammar () -> i64
+    (let* ((_a (reject-transforms
+                 (list "translate()" "translate(,1)" "translate(1,)" "translate(1,bad)" "translate(1 2 3)"
+                       "translate(1,,2)" "translate(1, ,2)" "translate(1px 2)" "translate(1 2px)"
+                       "scale()" "scale(2,)" "scale(2,bad)" "scale(2 3 4)" "scale(NaN)" "scale(Inf)" "scale(1e309)"
+                       "rotate()" "rotate(45,10)" "rotate(45 10 bad)" "rotate(45 10 20 30)" "rotate(45,)"
+                       "skewX()" "skewX(15,20)" "skewX(15junk)" "skewY(15 20)" "skewY(15e+)"
+                       "matrix(1 0 0 1 2)" "matrix(1 0 0 1 2 3 4)" "matrix(1 0 0 1 2 3junk)"
+                       "matrix(1 0 0 1 2 3,)" "matrix(1 0 0 1 2 1e309)" "unknown(1 2)")))
+           (_b (assert-eq (matrix-is? (sp/svg-parse-transform "translate(2)") (rm/mat-translate 2.0 0.0)) "one translate arg"))
+           (_c (assert-eq (matrix-is? (sp/svg-parse-transform " TRANSLATE ( +2e1 , -3.5 ) ")
+                                     (rm/mat-translate 20.0 -3.5)) "two translate args and exponents"))
+           (_d (assert-eq (matrix-is? (sp/svg-parse-transform "scale(2)") (rm/mat-scale 2.0 2.0)) "one scale arg"))
+           (_e (assert-eq (matrix-is? (sp/svg-parse-transform "scale(2,-3)") (rm/mat-scale 2.0 -3.0)) "two scale args"))
+           (_f (assert-eq (matrix-is? (sp/svg-parse-transform "rotate(45)") (rm/mat-rotate-deg 45.0)) "one rotate arg"))
+           (_g (assert-eq (matrix-is? (sp/svg-parse-transform "rotate(45 10 20)")
+                                     (rm/mat-mul (rm/mat-translate 10.0 20.0)
+                                       (rm/mat-mul (rm/mat-rotate-deg 45.0) (rm/mat-translate -10.0 -20.0)))) "three rotate args"))
+           (_h (assert-eq (matrix-is? (sp/svg-parse-transform "skewX(15)") (rm/mat-skew-x (rm/deg-to-rad 15.0))) "skewX arg"))
+           (_i (assert-eq (matrix-is? (sp/svg-parse-transform "skewY(-15)") (rm/mat-skew-y (rm/deg-to-rad -15.0))) "skewY arg"))
+           (_j (assert-eq (matrix-is? (sp/svg-parse-transform "matrix(1 .25 -.5 2 3 4)")
+                                     (rm/make-matrix 1.0 0.25 -0.5 2.0 3.0 4.0)) "six matrix args"))
+           (_k (assert-eq (null (rm/mat-invert (sp/svg-parse-transform "scale(0)"))) "singular scale stays singular"))
+           (_l (assert-eq (matrix-is? (sp/svg-parse-transform "scale(1e200) scale(1e200)")
+                                     (rm/mat-scale 1.0e200 1.0e200)) "overflow preserves finite prefix"))
+           (_m (assert-eq (matrix-is? (sp/svg-parse-transform "translate(3 4) scale(2")
+                                     (rm/mat-translate 3.0 4.0)) "unclosed transform preserves prefix"))
+           (_n (assert-eq (matrix-is? (sp/svg-parse-transform (rep-str "translate(1) " 65))
+                                     (rm/mat-translate 64.0 0.0)) "64 transform cap"))
+           (_o (assert-eq (matrix-is? (sp/svg-parse-transform "translate(1-2)")
+                                     (rm/mat-translate 1.0 -2.0)) "optional separator before sign"))
+           (_p (assert-eq (matrix-is? (sp/svg-parse-transform "translate(1.2.3)")
+                                     (rm/mat-translate 1.2 0.3)) "optional separator before decimal point"))
+           (_q (assert-eq (matrix-is? (sp/svg-parse-transform "translate(-1-1)")
+                                     (rm/mat-translate -1.0 -1.0)) "packed negative translate"))
+           (_r (assert-eq (matrix-is? (sp/svg-parse-transform "matrix(1 0 0-1 0 20)")
+                                     (rm/make-matrix 1.0 0.0 0.0 -1.0 0.0 20.0)) "packed matrix sign"))
+           (_s (assert-eq (matrix-is? (sp/svg-parse-transform "scale(1.5.5)")
+                                     (rm/mat-scale 1.5 0.5)) "packed scale decimal"))
+           (_t (assert-eq (matrix-is? (sp/svg-parse-transform "rotate(45 9-3)")
+                                     (rm/mat-mul (rm/mat-translate 9.0 -3.0)
+                                       (rm/mat-mul (rm/mat-rotate-deg 45.0) (rm/mat-translate -9.0 3.0)))) "packed rotate center"))
+           (_u (assert-eq (matrix-is? (sp/svg-parse-transform "scale(0.5)translate(-2-2.5)")
+                                     (rm/mat-mul (rm/mat-scale 0.5 0.5) (rm/mat-translate -2.0 -2.5))) "packed transform chain")))
+      0))
+
+  ;; Packed arc flags must not become numbers; malformed commands retain only the fully parsed path prefix.
+  (def verify-path-boundaries () -> i64
+    (let* ((packed (sp/svg-parse-path-d "M0 0a10,10 0 0110,10" 2))
+           (spaced (sp/svg-parse-path-d "M0 0a10 10 0 0 1 10 10" 2))
+           (_a (assert-eq (equal packed spaced) "packed arc flags and following coordinate"))
+           (_b (assert-eq (match packed ((res/Ok p) (fx= (rp/path-count p) 2)) (_ nil)) "packed arc at exact cap"))
+           (_c (assert-eq (match (sp/svg-parse-path-d "M0 0a10,10 0 0110,10" 1)
+                            ((res/Err e) (equal e "svg: path exceeds segment limit")) (_ nil)) "packed arc exceeds cap"))
+           (_d (assert-eq (equal (sp/svg-parse-path-d "M1 2 3 4 5 6" 3) (sp/svg-parse-path-d "M1 2L3 4L5 6" 3))
+                          "implicit lineto after moveto"))
+           (_e (assert-eq (equal (sp/svg-parse-path-d "M1 2L3 ?" 10) (sp/svg-parse-path-d "M1 2" 10)) "malformed line prefix"))
+           (_f (assert-eq (equal (sp/svg-parse-path-d "M1 2A10 10 0 2 1 3 4" 10) (sp/svg-parse-path-d "M1 2" 10))
+                          "invalid arc flag prefix"))
+           (_g (assert-eq (equal (sp/svg-parse-path-d "M1 2LNaN Inf" 10) (sp/svg-parse-path-d "M1 2" 10)) "non-number prefix"))
+           (_h (assert-eq (match (sp/svg-parse-path-d "M1e308 0l1e308 0" 10)
+                            ((res/Err e) (equal e "svg: path coordinate overflow")) (_ nil)) "relative coordinate overflow"))
+           (quad (sp/svg-parse-path-d "M1e308 -1e308Q1e308 -1e308 1e308 -1e308T1e308 -1e308" 3))
+           (cubic (sp/svg-parse-path-d "M1e308 -1e308C0 0 1e308 -1e308 1e308 -1e308S0 0 1e308 -1e308" 3))
+           (_i (assert-eq (match quad ((res/Ok p) (fx= (rp/path-count p) 3)) (_ nil))
+                          "huge finite quadratic reflection has no intermediate overflow"))
+           (_j (assert-eq (equal quad (sp/svg-parse-path-d "M1e308 -1e308Q1e308 -1e308 1e308 -1e308Q1e308 -1e308 1e308 -1e308" 3))
+                          "huge quadratic reflection matches explicit control"))
+           (_k (assert-eq (match cubic ((res/Ok p) (fx= (rp/path-count p) 3)) (_ nil))
+                          "huge finite cubic reflection has no intermediate overflow"))
+           (_l (assert-eq (equal cubic (sp/svg-parse-path-d "M1e308 -1e308C0 0 1e308 -1e308 1e308 -1e308C1e308 -1e308 0 0 1e308 -1e308" 3))
+                          "huge cubic reflection matches explicit control"))
+           (_m (assert-eq (match (sp/svg-parse-path-d "M0 0Q-1e308 0 1e308 0T0 0" 3)
+                            ((res/Err e) (equal e "svg: path coordinate overflow")) (_ nil)) "true reflection overflow still fails"))
+           (_n (assert-eq (equal (sp/svg-parse-path-d "M0 0Q.4 -.4 .1 -.1T1 1" 3)
+                                 (sp/svg-parse-path-d "M0 0Q.4 -.4 .1 -.1Q-.2 .2 1 1" 3))
+                          "ordinary quadratic reflection preserves 2*c-l rounding on both axes"))
+           (_o (assert-eq (equal (sp/svg-parse-path-d "M0 0C0 0 .4 -.4 .1 -.1S2 2 1 1" 3)
+                                 (sp/svg-parse-path-d "M0 0C0 0 .4 -.4 .1 -.1C-.2 .2 2 2 1 1" 3))
+                          "ordinary cubic reflection preserves 2*c-l rounding on both axes")))
+      0)))
