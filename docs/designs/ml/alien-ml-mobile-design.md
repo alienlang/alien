@@ -73,8 +73,8 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,sample,tok,whisper,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
-  - 12 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,sample,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+  - 11 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
       - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `ampk_open_{fits,proc}_s.als` and
@@ -89,7 +89,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       - `ampk_plan_s.o` from `ext/ml_mobile/ampk_plan_s.aln`: row ends and overlap (`ampk_view_end`,
         `ampk_view_hit`), workspace sizing (`ampk_plan_need`), and PLAN operation validation (`ampk_plan_ops`).
         The validator reuses the recent-write log for liveness, strided coverage and tight placement sweeps.
-    - 4 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
+    - 3 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):
       - `xxh64_native.o` from `ext/ml_mobile/ampk_xxh64_e11_s.als` (seed-zero streaming package and KV hashes).
@@ -102,9 +102,11 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       - `tok_native.o` from `lib/ml_mobile_mods/ml_mobile_tok_native.aln` (tokenizer validation, special-token trie, vocab index,
         and bounded indexed-heap BPE; paired with Lean-verified `ampk_view_piece` in `ampk_view_s.o` and wrapped by
         thin C11 `ext/ml_mobile/ampk_tok.c`).
-      - `whisper_native.o` from `lib/ml_mobile_mods/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
-        DFA, and integer `LOGIT_RULES` prep; wrapped by thin C11 `ext/ml_mobile/ampk_whisper.c`).
   - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
+    - `ampk_whisper_s.o` builds directly from `ext/ml_mobile/ampk_whisper_s.als` and implements META tail validation,
+      the prompt grammar, and the `LOGIT_RULES` mask and timestamp preference. The runtime headers pin the offsets
+      the leaf reads. `ampk_whisper_parse_meta` in `ampk_run.c` translates diagnostic indexes into the existing
+      error messages. The speech and full profiles link the object.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_tiers.c`.
@@ -112,7 +114,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     - `math_e10_native.o`, `vision_e10_native.o`, and
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.
-      - A bridge at the end of `ampk_whisper.c` stays in C because Typed Alien-S has neither `leaf-addr` nor
+      - A bridge in `ampk_run.c` stays in C because Typed Alien-S has neither `leaf-addr` nor
         `extern-fn`. It is the `ampk_run_par` callback, and it runs the shared GEMM, dot product and KV store that a
         leaf asks for in a tile record, plus the encoder ops shared with vision.
 - **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).

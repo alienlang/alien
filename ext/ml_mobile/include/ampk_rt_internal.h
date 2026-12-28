@@ -159,11 +159,22 @@ int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t
 int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v, uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n);
 int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base, uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride, uint64_t row_bytes, uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed);
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
-int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_len, ampk_err *e);
-uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int32_t tok, uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots);
-uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len, uint32_t *out_hdr_len, int *out_has_nots);
-int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len, const int32_t *add, uint32_t n_add);
+AMPK_INTERNAL int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_len, ampk_err *e);
+AMPK_INTERNAL uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int32_t tok, uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots);
+AMPK_INTERNAL uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len, uint32_t *out_hdr_len, int *out_has_nots);
+AMPK_INTERNAL int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len, const int32_t *add, uint32_t n_add);
 int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
+#if !defined(__cplusplus)
+#define AMPK_WH_AT(f, lp64, ilp32) (offsetof(ampk_model, f) == (sizeof(void *) == 8u ? (lp64) : (ilp32)))
+_Static_assert(AMPK_WH_AT(has_tok, 24u, 24u) && AMPK_WH_AT(pi.meta, 672u, 672u) && AMPK_WH_AT(tok.sec, 976u, 976u) &&
+               AMPK_WH_AT(tok.sec_size, 984u, 984u) && AMPK_WH_AT(tok.family, 992u, 992u) && AMPK_WH_AT(tok.vocab, 996u, 996u) &&
+               AMPK_WH_AT(tok.tok_tab_off, 1024u, 1024u) && AMPK_WH_AT(tok.blob_off, 1048u, 1048u) &&
+               AMPK_WH_AT(role_ptr, 2176u, 2136u) && AMPK_WH_AT(wm, 2476u, 2360u) && AMPK_WH_AT(wpg_tent, 3596u, 3480u) &&
+               offsetof(ampk_wpg_cache, len) == 0u && offsetof(ampk_wpg_cache, st) == 4u &&
+               offsetof(ampk_wpg_cache, hdr_len) == 8u && offsetof(ampk_wpg_cache, last_ts) == 12u &&
+               offsetof(ampk_wpg_cache, has_nots) == 16u && offsetof(ampk_wpg_cache, valid) == 20u, "ampk_whisper_s.als model layout");
+#undef AMPK_WH_AT
+#endif
 int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);

@@ -1,0 +1,10 @@
+;;; Wasm32 shared-memory entry points for the runtime differential bridge.
+(import wt_abi_bridge :as abi)
+(extern-c buffer "hx_wasm_buffer" () -> c-ptr)
+
+(def wt-request () -> int !ffi (abi/request (buffer)))
+(def wt-reply () -> int !ffi (abi/reply (buffer)))
+(def wt-invoke ((n i64)) -> i64 !ffi (abi/invoke (buffer) n 4))
+(export-c "request" wt-request () -> c-ptr)
+(export-c "reply" wt-reply () -> c-ptr)
+(export-c "invoke" wt-invoke ((n u32)) -> u32)

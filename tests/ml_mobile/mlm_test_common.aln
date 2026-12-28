@@ -15,7 +15,7 @@
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
-          plan-obj layout-obj wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
+          plan-obj layout-obj build-whisper wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
           counters-path wasm-mem-obj fenv-obj strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
@@ -171,6 +171,9 @@
 
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
     (native/layout-obj src tgt dir))
+
+  (def build-whisper ((src str) (tgt str) (obj str) (fp bool)) -> (vec any) (!io !fs-ro !exec)
+    (native/build-whisper src tgt obj fp))
 
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
     (native/wt-obj name tgt dir))

@@ -1,0 +1,177 @@
+;;; Marshal the differential stream through the actual runtime C ABI.
+(module wt_abi_bridge
+  (export invoke area-bytes request reply)
+
+  (extern-c validate "ampk_validate_tokenizer"
+    ((pi c-ptr) (sec c-ptr) (n u64) (rank c-ptr) (rn u64) (trie c-ptr) (tn u64) (tok c-ptr) (err c-ptr)) -> i32)
+  (extern-c index "ampk_tok_build_vocab_idx" ((tok c-ptr) (buf c-ptr) (n u64)) -> void)
+  (extern-c token-bytes "ampk_token_bytes" ((m c-ptr) (token i32) (ptr c-ptr) (len c-ptr)) -> i32)
+  (extern-c tokenize "ampk_tokenize"
+    ((m c-ptr) (p c-ptr) (n u64) (flags u32) (ids c-ptr) (cap i32) (count c-ptr) (err c-ptr)) -> i32)
+  (extern-c meta "ampk_whisper_parse_meta" ((m c-ptr) (p c-ptr) (n u64) (err c-ptr)) -> i32)
+  (extern-c step "ampk_whisper_grammar_step"
+    ((wm c-ptr) (st u32) (tok i32) (i u32) (hdr c-ptr) (nt c-ptr)) -> u32)
+  (extern-c state "ampk_whisper_grammar_state"
+    ((wm c-ptr) (hist c-ptr) (n u32) (hdr c-ptr) (nt c-ptr)) -> u32)
+  (extern-c accept "ampk_whisper_grammar_accept"
+    ((wm c-ptr) (hist c-ptr) (n u32) (add c-ptr) (a u32)) -> i32)
+  (extern-c logit "ampk_exec_logit_rules" ((m c-ptr) (n u32)) -> i32)
+
+  ;; Keep all ABI spans aligned and disjoint in one zero-initialized area.
+  (def area-bytes () -> i64 9437184)
+  (def request ((mem int)) -> int !ffi (ffi-ptr-add mem 4096))
+  (def reply ((mem int)) -> int !ffi (ffi-ptr-add mem 1052736))
+
+  (def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+  (def- put-word ((p int) (i i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 p (fx* i 4) v) 0)
+  (def- ptr ((p int) (off i64) (w i64)) -> int !ffi
+    (if (fx= w 4) (ffi-read-u32 p off) (ffi-read-ptr p off)))
+  (def- put-ptr ((p int) (off i64) (v int) (w i64)) -> i64 !ffi
+    (if (fx= w 4) (ffi-write-i32 p off v) (ffi-write-ptr p off v)) 0)
+
+  ;; Return the bytes following the response header, or -1 for an invalid request.
+  (def- model ((m int) (p int) (n i64) (trcap i64) (err int) (out int) (w i64)) -> i64 !ffi
+    (let* ((meta-p (ffi-ptr-add m 3172800)) (sec (ffi-ptr-add m 3173312))
+           (rank (ffi-ptr-add m 4221888)) (trie (ffi-ptr-add m 4287424))
+           (vidx (ffi-ptr-add m 5336000)) (scratch (ffi-ptr-add m 6384576))
+           (roles (if (fx= w 4) 2136 2176)) (sizes (if (fx= w 4) 2192 2288))
+           (tok (ffi-ptr-add m 976)))
+      (if (or (fx< n 512) (fx> trcap 1048576)) -1
+        (progn
+          (ffi-memset m 0 (if (fx= w 4) 3656 3792))
+          (put-ptr m 672 meta-p w)
+          (ffi-memcpy meta-p p 512)
+          (ffi-memcpy sec (ffi-ptr-add p 512) (fx- n 512))
+          (put-ptr m (fx+ roles (fx* 12 w)) scratch w)
+          (ffi-write-u64 m (fx+ sizes 96) 1572864)
+          (let ((rc (validate (ffi-ptr-add m 104) sec (fx- n 512) rank 65536 trie trcap tok err)))
+            (put-word out 1 rc)
+            (if (not (fx= rc 0)) 0
+              (progn
+                (ffi-write-i32 m 24 1)
+                (index tok vidx 1048576)
+                (let* ((off (if (fx= w 4) 1060 1064)) (nodes (ffi-read-u32 m off))
+                       (cnt (ffi-read-u32 m (fx+ off (if (fx= w 4) 12 16)))) (tr-bytes (fx* 16 nodes))
+                       (vi-bytes (fx* 4 cnt)) (tr-to (ffi-ptr-add out 1048))
+                       (vi-len (ffi-ptr-add tr-to tr-bytes)))
+                  (if (or (fx> nodes 65536) (fx> cnt 262144)) -1
+                    (progn
+                      (put-word out 4 (ffi-read-u32 m (fx+ off 4)))
+                      (ffi-memcpy (ffi-ptr-add out 20) (ffi-ptr-add m (fx+ off (if (fx= w 4) 16 20))) 1024)
+                      (put-word out 261 nodes)
+                      (ffi-memcpy tr-to trie tr-bytes)
+                      (put-word vi-len 0 cnt)
+                      (ffi-memcpy (ffi-ptr-add vi-len 4) vidx vi-bytes)
+                      (fx+ 1036 (fx+ tr-bytes vi-bytes))))))))))))
+
+  ;; Set only the selected 64-bit field for this request, then restore the validated tokenizer.
+  (def- parse ((m int) (p int) (n i64) (in int) (err int) (w i64)) -> i64 !ffi
+    (let* ((field (word in 4)) (off (cond ((or (fx= field 1) (fx= field 4)) 1024)
+                      ((or (fx= field 2) (fx= field 5)) 1048) (t 984)))
+           (old (ffi-read-u64 m off)) (lo (word in 5)) (hi (word in 6))
+           (tail-n (if (and (fx= lo 0) (fx= hi 0)) n (ffi-read-u64 in 20)))
+           (model-p (if (fx= (word in 2) 1) 0 m)) (tail-p (if (fx= (word in 2) 2) 0 p)))
+      (ffi-write-i32 m 992 (word in 1))
+      (if (fx= field 0) nil
+        (ffi-write-u64 m off (cond ((fx= field 3) (u64-or old 9223372036854775808))
+                                   ((fx>= field 4) 4294967296) (t (u64-or old 4294967296)))))
+      (let ((rc (meta model-p tail-p tail-n (if (fx= (word in 3) 0) err 0))))
+        (if (fx= field 0) nil (ffi-write-u64 m off old))
+        rc)))
+
+  ;; Use the same persistent logits row and cache fields as the C-ABI callers.
+  (def- logits ((m int) (wm int) (p int) (n i64) (in int) (out int) (w i64)) -> i64 !ffi
+    (let* ((vocab (word in 1)) (mode (word in 7)) (bytes (fxshr (fx+ vocab 7) 3))
+           (scores (ffi-ptr-add m 7957440)) (mask (ffi-ptr-add m 9006016))
+           (roles (if (fx= w 4) 2136 2176)) (tent (ffi-ptr-add m (if (fx= w 4) 3480 3596)))
+           (st (word in 5)) (count (fxshr n 2)))
+      (if (fx> vocab 262144) -1
+        (progn
+          (put-word (ffi-ptr-add m 3172800) 16 vocab)
+          (put-word wm 0 (if (fx= mode 3) 0 1))
+          (put-word wm 1 vocab)
+          (put-word wm 8 (word in 2))
+          (put-word wm 3 (word in 3))
+          (put-word wm 7 (word in 4))
+          (put-word wm 14 (if (fx= mode 1) 1 0))
+          (put-word tent 0 count)
+          (put-word tent 1 st)
+          (put-word tent 2 3)
+          (put-word tent 3 (word in 6))
+          (put-word tent 4 0)
+          (put-word tent 5 (if (fx= st 0) 0 1))
+          (put-ptr m (fx+ roles (fx* 4 w)) scores w)
+          (put-ptr m (fx+ roles (fx* 7 w)) p w)
+          (put-ptr m (fx+ roles (fx* 13 w)) (if (fx= mode 2) 0 mask) w)
+          (ffi-memset mask 204 bytes)
+          (put-word out 1 (logit m count))
+          (ffi-memcpy (ffi-ptr-add out 16) mask bytes)
+          bytes))))
+
+  ;; Compute the NUL-terminated diagnostic length.
+  (def- msg-size ((msg int) (n i64)) -> i64 !ffi
+    (if (fx= (ffi-read-u8 msg n) 0) n (msg-size msg (fx+ n 1))))
+
+  ;; Copy the output-only error sentinel, including its terminator, into ABI memory.
+  (def- sentinel ((p int) (s str) (i i64)) -> i64 !ffi
+    (if (fx= i (len s)) (progn (ffi-write-u8 p i 0) 0)
+      (progn (ffi-write-u8 p i (byte s i)) (sentinel p s (fx+ i 1)))))
+
+  ;; Apply one request and return the fully framed result size, or zero for invalid framing.
+  (def invoke ((m int) (size i64) (w i64)) -> i64 !ffi
+    (let* ((in (request m)) (out (reply m)) (p (ffi-ptr-add in 32)) (data (ffi-ptr-add out 16))
+           (err (ffi-ptr-add m 3840)) (tmp (ffi-ptr-add m 3872)) (wm (ffi-ptr-add m (if (fx= w 4) 2360 2476)))
+           (op (word in 0)) (a (word in 1)) (b (word in 2)) (c (word in 3)) (n (fx- size 32)))
+      (ffi-memset err 0 16)
+      (put-word out 1 0)
+      (let ((bytes
+              (cond
+                ((fx= op 1) (model m p n a err out w))
+                ((fx= op 2)
+                 (put-ptr tmp 0 0 w) (put-ptr tmp 8 999 w)
+                 (put-word out 1 (token-bytes m (ffi-read-i32 in 4) tmp (ffi-ptr-add tmp 8)))
+                 (let ((addr (ptr tmp 0 w)))
+                   (ffi-write-i32 data 0 (if (= addr 0) 4294967295 (- addr (ffi-ptr-add m 3173312)))))
+                 (put-word data 1 (word tmp 2)) 8)
+                ((fx= op 3)
+                 (let* ((cap (ffi-read-i32 in 8)) (ids (ffi-ptr-add m 9038784))
+                        (len (if (fx> cap 0) (fx* cap 4) 16)))
+                   (if (fx> cap 65536) -1
+                     (progn
+                       (ffi-memset ids 85 len) (put-word data 0 -777)
+                       (put-word out 1 (tokenize m (cond ((fx= c 1) 0) ((fx= c 2) ids) (t p))
+                                                 n a (if (fx> cap 0) ids 0) cap data err))
+                       (ffi-memcpy (ffi-ptr-add data 4) ids len)
+                       (fx+ 4 len)))))
+                ((fx= op 4)
+                 (let ((msg (ffi-ptr-add tmp 32)))
+                   (sentinel msg "error sentinel" 0)
+                   (put-word err 0 9) (put-ptr err w msg w)
+                   (put-word out 1 (parse m p n in err w))
+                   (ffi-memcpy data wm 1096)
+                   1096))
+                ((fx= op 5)
+                 (let ((nt (if (fx= (word in 5) 1) data (ffi-ptr-add data 4))))
+                   (put-word data 0 (word in 4)) (put-word data 1 (word in 6))
+                   (put-word out 1 (step wm a (ffi-read-i32 in 8) c data nt))
+                   (if (= nt data) (put-word data 1 (word data 0)) nil)
+                   8))
+                ((fx= op 6)
+                 (let ((count (fxshr n 2)))
+                   (if (fx> a count) -1
+                     (progn
+                       (put-word data 0 (word in 4)) (put-word data 1 0)
+                       (put-word out 1 (state wm p a data (ffi-ptr-add data 4)))
+                       (put-word data 2 (accept wm p a (ffi-ptr-add p (fx* a 4)) (fx- count a)))
+                       12))))
+                ((fx= op 7)
+                 (if (fx> a (fxshr (fx- 1048576 n) 2)) -1
+                   (progn (ffi-memcpy (ffi-ptr-add m (fx+ 7957440 (fx* 4 a))) p n) 0)))
+                ((fx= op 8) (logits m wm p n in out w))
+                (t -1))))
+        (if (fx< bytes 0) 0
+          (let* ((msg (ptr err w w)) (len (if (= msg 0) 0 (msg-size msg 0))) (end (fx+ 16 (fx+ bytes len))))
+            (put-word out 0 end) (put-word out 2 (word err 0)) (put-word out 3 (fx+ 16 bytes))
+            (if (fx= len 0) nil (ffi-memcpy (ffi-ptr-add data bytes) msg len))
+            end))))))

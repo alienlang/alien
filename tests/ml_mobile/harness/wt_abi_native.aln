@@ -1,0 +1,39 @@
+;;; Native file transport for the runtime differential bridge.
+(import wt_abi_bridge :as abi)
+(import rt_io :as io)
+
+(extern-c open-file "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c read-bytes "fread" ((ptr c-ptr) (size u64) (count u64) (fd c-ptr)) -> u64)
+(extern-c write-bytes "fwrite" ((ptr c-ptr) (size u64) (count u64) (fd c-ptr)) -> u64)
+(extern-c file-error "ferror" ((fd c-ptr)) -> i32)
+(extern-c close-file "fclose" ((fd c-ptr)) -> i32)
+
+;; Stream frames so native and Wasm run with the same persistent model and bounded working buffers.
+(def- run ((mem int) (input int) (output int)) -> i64 !ffi
+  (let* ((req (abi/request mem)) (nread (read-bytes req 1 4 input)))
+    (cond
+      ((fx= nread 0) (file-error input))
+      ((not (fx= nread 4)) 3)
+      (t (let ((n (ffi-read-u32 req 0)))
+           (if (or (fx< n 32) (fx> n 1048608) (not (fx= (read-bytes req 1 n input) n))) 3
+             (let ((k (abi/invoke mem n 8)))
+               (if (or (fx= k 0) (not (fx= (write-bytes (abi/reply mem) 1 k output) k))) 4
+                 (run mem input output)))))))))
+
+;; The collision probe also links the tokenizer's public entry point into this object.
+(def tok-emit ((x i64)) -> i64 (fx+ x 1))
+(export-c "tok_emit" tok-emit ((x i32)) -> i32)
+(extern-c token-probe "ampk_token_bytes" ((m c-ptr) (token i32) (ptr c-ptr) (len c-ptr)) -> i32)
+
+;; Two paths replay a stream. With no paths, probe the static archive's namespace.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (sys-argv)))
+    (cond
+      ((fx= (len args) 1) (if (and (fx= (tok-emit 41) 42) (fx= (token-probe 0 0 0 0) 1)) 0 1))
+      ((not (fx= (len args) 3)) 1)
+      (t (let* ((input (open-file (at args 1) "rb")) (output (open-file (at args 2) "wb"))
+                (mem (io/x-buf-alloc (abi/area-bytes))))
+           (if (or (= input 0) (= output 0) (= mem 0)) 2
+             (let* ((rc (run mem input output)) (ri (close-file input)) (ro (close-file output)))
+               (io/x-buf-free mem (abi/area-bytes))
+               (if (and (fx= rc 0) (fx= ri 0)) ro rc))))))))

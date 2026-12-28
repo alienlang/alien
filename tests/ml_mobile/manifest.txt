@@ -23,6 +23,7 @@
 # source-checks: ext/ml_mobile/ampk_sample_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_scalar_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_tier_scalar_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_whisper_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_xxh64_e11_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
@@ -61,6 +62,9 @@ tests/ml_mobile/test_kernel_asm.aln builds,fmt,size
 tests/ml_mobile/test_fp_symbols.aln builds,fmt,size
 tests/ml_mobile/mlm_wt.aln builds,fmt,size
 tests/ml_mobile/mlm_wt_cases.aln builds,fmt,size
+tests/ml_mobile/harness/wt_abi_bridge.aln builds,fmt,size
+tests/ml_mobile/harness/wt_abi_native.aln builds,fmt,size
+tests/ml_mobile/harness/wt_abi_wasm.aln builds,fmt,size
 tests/ml_mobile/harness/kernels_bridge.c kernels,size
 tests/ml_mobile/harness/rt_kernels_core.aln kernels,fmt,size
 tests/ml_mobile/harness/rt_tier_calls.aln kernels,builds,fmt,size

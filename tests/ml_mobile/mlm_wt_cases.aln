@@ -3,7 +3,7 @@
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ref_tok :as rt)
-  (export Probe cases encode compare-replies bridge)
+  (export Probe cases encode compare-replies duplicate-bytes duplicate-byte-id)
 
   ;; Keep the label and expected return code out of the transport. -1 means compare to the oracle only.
   (struct Probe (label str) (want i64) (wire str))
@@ -53,6 +53,16 @@
     (let ((meta (cat (ad/enc-u32s (list kind arch)) (zeros 56) (bytes-u32 v) (zeros 96)
                      (bytes-u32 m) (bytes-u32 sp) (zeros 340))))
       (probe label want (list 1 tr) (cat meta sec))))
+
+  ;; Both entries represent ASCII A; the byte fallback must keep the first token ID.
+  (def duplicate-bytes () -> (list Probe)
+    (let* ((vs (append (alphabet 0 nil) (alphabet 0 nil)))
+           (sec (car (rt/build-tok-section 4 vs nil "" 0))))
+      (list (model-raw "duplicate byte A" 0 2 5 512 0 0 sec 0))))
+
+  ;; Read the reply's byte-token map entry for ASCII A.
+  (def duplicate-byte-id ((b str)) -> i64
+    (if (and (fx>= (len b) 284) (fx= (ad/u32 b 4) 0)) (ad/u32 b 280) -1))
 
   ;; Standard model probe deriving kind and arch from tokenizer family (1..4).
   (def- model ((label str) (want i64) (fam i64) (v i64) (m i64) (sp i64) (sec str) (tr i64)) -> Probe
@@ -332,6 +342,30 @@
              (n (if (fx= (fxmod i 11) 0) (fxmod s3 (len mut)) (len b))))
         (mutations (fx+ i 1) s3 (cons (meta (cat "META mutation " (str i)) -1 (sub mut 0 n)) acc)))))
 
+  ;; Give the parser a raw length independently of how much fixture data is sent.
+  (def- meta-length ((label str) (rc i64) (lo i64) (hi i64) (b str)) -> Probe
+    (probe label rc (list 4 4 0 0 0 lo hi) b))
+
+  ;; The 16 MiB window limits known values only. The C oracle also checks exact diagnostics.
+  (def- meta-boundaries ((en (list (pair i64 str)))) -> (list Probe)
+    (let* ((b (tail-bytes en))
+           (known (patch b 8 16777213))
+           (extra-key (tail-bytes (cons (cons 1000 "") en)))
+           (unknown (patch extra-key 8 16777217))
+           ;; Keep the offset and stretch the span to the end of the raw tail.
+           (long (patch extra-key 12 (fx- 16777217 (ad/u32 extra-key 8)))))
+      (list (probe "token table offset 0x100000000" 2 '(4 4 0 0 4) b)
+            (probe "token blob offset 0x100000000" 2 '(4 4 0 0 5) b)
+            (probe "token table offset plus 0x100000000" 2 '(4 4 0 0 1) b)
+            (probe "token blob offset plus 0x100000000" 2 '(4 4 0 0 2) b)
+            (probe "token section size with bit 63 set" 2 '(4 4 0 0 3) b)
+            (meta-length "16 MiB + 1 with in-window values" 0 16777217 0 b)
+            (meta-length "16 MiB + 1 with a known value crossing the window" 2 16777217 0 known)
+            (meta-length "16 MiB + 1 with an unknown span past the window" 0 16777217 0 unknown)
+            (meta-length "16 MiB + 1 with an unknown span crossing the window" 0 16777217 0 long)
+            (meta-length "0x8000000000000000 with in-window values" 0 0 2147483648 b)
+            (meta-length "0x8000000000000000 with a known value crossing the window" 2 0 2147483648 known))))
+
   ;; Use the actual tokenizer lookup, not a stub: token 50 is a single ASCII space, token 51 is not.
   (def- metadata () -> (list Probe)
     (let* ((vs (append (alphabet 0 nil) (alphabet 0 nil))) (sec (car (rt/build-tok-section 4 vs nil "" 0)))
@@ -343,6 +377,7 @@
               (probe "null model" 1 '(4 4 1) b) (probe "wrong family" 2 '(4 1 0) b)
               (probe "missing tail" 2 '(4 4 2) "") (meta "short count" 2 (zeros 3))
               (meta "empty" 2 (zeros 4)) (meta "English" 0 (tail-bytes en))
+              (probe "null error output" 2 '(4 4 0 1) (zeros 4))
               (meta "duplicate META key" 2 (tail-bytes (cons (car en) en)))
               (meta "blank == eot" 2 (tail-bytes (records -1 -1 nil 100 '(1 0 20))))
               (meta "eot == first_ts" 2 (patch (tail-bytes en) 108 100))
@@ -367,6 +402,7 @@
               (meta "suppress nst" 2 (tail-bytes (records 4 2 nil 50 '(1 1 10))))
               (meta "suppress blank" 2 (tail-bytes (records 4 2 nil 50 '(2 0 10))))
               (meta "timestamp cap" 2 (tail-bytes (records 4 2 nil 50 '(1 0 112)))))
+        (meta-boundaries en)
         (mutations 0 179 nil)
         (list (meta "mono alias model" 0 (tail-bytes en))
               (probe "grammar step mono alias sot" -1 '(5 0 101 3 7 1 0) "")
@@ -471,58 +507,4 @@
                   (logits 0 (s/repeat (period 0) 406))) (tails 51864 -1 nil)))
 
   ;; Build the test program entirely in Alien. Neither C implementation sees the other's output.
-  (def cases ((b str)) -> (list Probe) (append (tokenizer b) (speech)))
-
-  ;; C boundary only: translate a single request into public structs/pointers and marshal its raw result.
-  ;; No fixture generation, traversal, oracle selection or comparisons here. Frames are from encode above.
-  (def bridge () -> str
-    (cat
-      "#include \"ampk_rt_internal.h\"\n"
-      "static ampk_model m; static uint8_t meta[512],sec[1048576],rb[65536],mask[32768];\n"
-      "static ampk_trie_node tr[65536]; static uint32_t vi[262144]; static float scores[262144];\n"
-      "static _Alignas(16) uint8_t scratch[AMPK_TOKENIZER_SCRATCH_BYTES]; static int32_t ids[65536];\n"
-      "static uint32_t in[262152],out[530000]; static uint32_t used;\n"
-      "uint32_t *request(void){return in;} uint32_t *reply(void){return out;}\n"
-      "static void emit(const void *p,uint32_t n){if(n)AMPK_MEMCPY((uint8_t*)out+used,p,n);used+=n;}\n"
-      "uint32_t invoke(uint32_t n){\n"
-      " uint8_t *p=(uint8_t*)(in+8); uint32_t a=in[1],b=in[2],c=in[3],h=in[4];\n"
-      " ampk_err e={0,0}; int nt=0; int32_t *hist=(int32_t*)(void*)p; used=16; n-=32; out[1]=0;\n"
-      " switch(in[0]){\n"
-      " case 1:{ampk_tok_info *t=&m.tok; AMPK_MEMSET(&m,0,sizeof m); m.pi.meta=meta;\n"
-      "  if(n<512||a>sizeof tr)return 0; AMPK_MEMCPY(meta,p,512); AMPK_MEMCPY(sec,p+512,n-512);\n"
-      "  m.role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH]=scratch; m.role_size[AMPK_ROLE_TOKENIZER_SCRATCH]=sizeof scratch;\n"
-      "  out[1]=ampk_validate_tokenizer(&m.pi,sec,n-512,rb,sizeof rb,(uint8_t*)tr,a,t,&e);\n"
-      "  if(!out[1]){m.has_tok=1; ampk_tok_build_vocab_idx(t,(uint8_t*)vi,sizeof vi);\n"
-      "   if(t->trie_nodes>65536||t->vocab_idx_len>262144)return 0;\n"
-      "   emit(&t->has_user_defined,4); emit(t->byte_tok,sizeof t->byte_tok); emit(&t->trie_nodes,4);\n"
-      "   emit(tr,16*t->trie_nodes); emit(&t->vocab_idx_len,4); emit(vi,4*t->vocab_idx_len);} break;}\n"
-      " case 2:{const uint8_t *ptr=0; size_t len=999; out[1]=ampk_token_bytes(&m,(int32_t)a,&ptr,&len);\n"
-      "  uint32_t span[]={ptr?(uint32_t)(ptr-sec):UINT32_MAX,(uint32_t)len}; emit(span,8); break;}\n"
-      " case 3:{int32_t count=-777,cap=(int32_t)b; uint32_t bytes=cap>0?4*b:16;\n"
-      "  if(cap>65536)return 0; AMPK_MEMSET(ids,0x55,bytes);\n"
-      "  out[1]=ampk_tokenize(&m,c==1?NULL:c==2?(uint8_t*)ids:p,n,a,cap>0?ids:NULL,cap,&count,&e);\n"
-      "  emit(&count,4); emit(ids,bytes); break;}\n"
-      " case 4:m.tok.family=a; out[1]=ampk_whisper_parse_meta(b==1?NULL:&m,b==2?NULL:p,n,&e);\n"
-      "  emit(&m.wm,sizeof m.wm); break;\n"
-      " case 5:{if(in[5]==1){union{uint32_t u;int i;}al={h};\n"
-      "   out[1]=ampk_whisper_grammar_step(&m.wm,a,(int32_t)b,c,&al.u,&al.i); emit(&al.u,4); emit(&al.i,4);}\n"
-      "  else{nt=(int)in[6]; out[1]=ampk_whisper_grammar_step(&m.wm,a,(int32_t)b,c,&h,&nt); emit(&h,4); emit(&nt,4);}\n"
-      "  break;}\n"
-      " case 6:{if(a>n/4)return 0; out[1]=ampk_whisper_grammar_state(&m.wm,hist,a,&h,&nt); emit(&h,4); emit(&nt,4);\n"
-      "  int r=ampk_whisper_grammar_accept(&m.wm,hist,a,hist+a,n/4-a); emit(&r,4); break;}\n"
-      " case 7:if(a>(sizeof scores-n)/4)return 0; AMPK_MEMCPY(scores+a,p,n); break;\n"
-      " case 8:{uint32_t mode=in[7],bytes=(a+7)/8; if(a>262144)return 0; AMPK_MEMCPY(meta+AMPK_M_VOCAB,&a,4);\n"
-      "  m.wm.vocab=a; m.wm.first_ts=b; m.wm.eot=c; m.wm.blank=h; m.wm.suppress_nst=mode==1; m.wm.valid=mode!=3;\n"
-      "  m.wpg_tent=(ampk_wpg_cache){n/4,in[5],3,in[6],0,in[5]!=0};\n"
-      "  m.role_ptr[AMPK_ROLE_TOKEN_HISTORY]=p; m.role_ptr[AMPK_ROLE_LOGITS_OUT]=(uint8_t*)scores;\n"
-      "  m.role_ptr[AMPK_ROLE_LOGIT_MASK]=mode==2?NULL:mask; AMPK_MEMSET(mask,0xcc,bytes);\n"
-      "  out[1]=ampk_exec_logit_rules(&m,n/4); emit(mask,bytes); break;}\n"
-      " default:return 0;}\n"
-      " out[2]=e.code; out[3]=used;\n"
-      " if(e.message){const char *s=e.message; while(*s)++s; emit(e.message,s-e.message);}\n"
-      " return out[0]=used;}\n"
-      "#ifndef __wasm__\n#include <stdio.h>\n"
-      "int main(int argc,char **argv){if(argc!=3)return 1; FILE *f=fopen(argv[1],\"rb\"),*g=fopen(argv[2],\"wb\");\n"
-      " if(!f||!g)return 2; uint32_t n; while(fread(&n,4,1,f)){\n"
-      "  if(n<32||n>sizeof in||fread(in,1,n,f)!=n)return 3; uint32_t k=invoke(n);\n"
-      "  if(!k||fwrite(out,1,k,g)!=k)return 4;} return ferror(f)||fclose(f)||fclose(g);}\n#endif\n")))
+  (def cases ((b str)) -> (list Probe) (append (tokenizer b) (speech))))

@@ -1061,7 +1061,7 @@
          (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 3 1 1 0) err) (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 2 0 1 0) err)
          (= (sp-gates gp 4 x 0 x 3 0 -1 0 1 2 1 1 big) err))))
 
-;; Internal speech ABI from ampk_whisper.c. next returns a status, task returns a negative status on error.
+;; Internal speech ABI shared by ampk_run.c and ampk_ops_speech_s.als. next returns a status, task returns a negative status on error.
 (extern-c sp-next "ampk_speech_next"
   ((op c-ptr) (op-n i64) (meta c-ptr) (plan c-ptr) (mem c-ptr) (ten c-ptr)
    (a c-ptr) (an i64) (w c-ptr) (wn i64) (index i64) (vad i64)) -> i64)

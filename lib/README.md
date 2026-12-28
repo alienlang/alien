@@ -1428,7 +1428,6 @@ floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!f
   [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
   [`ml_mobile_xxh64_native`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
   [`ml_mobile_tok_native`](ml_mobile_mods/ml_mobile_tok_native.aln) (`tok_native.o`: tokenizer validation, trie and BPE),
-  [`ml_mobile_whisper_native`](ml_mobile_mods/ml_mobile_whisper_native.aln) (`whisper_native.o`: META, grammar and timestamp masks),
   and [`ml_mobile_metal_native`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o` portable stats/footprint/argmax and
   `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, 33 probe packets, view resolvers,
   14-opcode STEP decoder, argmax/post-step/op-meta host helpers, and logits builder).

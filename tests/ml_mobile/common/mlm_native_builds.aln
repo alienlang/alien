@@ -5,7 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import common.mlm_toolchain :as tc)
-  (export build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
+  (export build-whisper build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
           wasm-mem-obj fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
@@ -27,18 +27,24 @@
        (list "aarch64-none" "macho64" "iossim" "15.0"))
       (t nil)))
 
-  ;; Build one freestanding Typed Alien-S open_native leaf object via build_fs_leaf_obj.aln.
-  (def build-open-leaf-one ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+  ;; Build a Typed Alien-S object, wrapping ELF for targets without a direct backend.
+  (def- build-open-leaf ((src str) (qdef str) (tgt str) (out str) (flags (list str)))
+    -> (vec any) (!io !fs-ro !exec)
     (let ((sp (open-leaf-spec tgt)))
       (if (null sp)
         (vec 1 "" (cat "unsupported freestanding target: " tgt))
         (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                           "--src" src "--target" (nth 0 sp) "--format" (nth 1 sp)
                           "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
-          (sh/exec-cmd (append (cond
-                         ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
-                              (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (append args (list "--optimize-size")))
-                         (t args)) (if (equal qdef "") nil (list "--quoted-def" qdef))) "")))))
+          (sh/exec-cmd (append
+            (cond ((equal (sh/basename src) "ampk_whisper_s.als") (append args (list "--optimize-size" "--allow-fp-simd")))
+                  ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+                       (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (append args (list "--optimize-size")))
+                  (t args)) (if (equal qdef "") nil (list "--quoted-def" qdef)) flags) "")))))
+
+  ;; Build one Typed Alien-S object with default flags.
+  (def build-open-leaf-one ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf src qdef tgt out nil))
 
   ;; Exercise the same size-optimized, IR-verified validator objects as the shipping Wasm open.
   (def- validator-obj ((tgt str) (dir str) (unit str) (root str)) -> str !exec
@@ -129,7 +135,7 @@
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o" "ampk_plan_s.o" "ampk_run_s.o"
-                  "tok_native.o" "whisper_native.o" "xxh64_native.o")
+                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -211,19 +217,36 @@
     (let ((all (append objs (e10-prof-objs e10 prof))))
       (sh/exec-cmd (append (append wbase exps) (cons "-o" (cons out all))) "")))
 
+  ;; Build a standalone Whisper source. Intel Mach-O uses the verified ELF container path.
+  (def build-whisper ((src str) (tgt str) (obj str) (fp bool)) -> (vec any) (!io !fs-ro !exec)
+    (if (equal tgt "x86-64-apple-darwin")
+      (build-open-leaf src "" tgt obj (if fp (list "--optimize-size" "--allow-fp-simd") (list "--optimize-size")))
+      (let* ((target (cond ((equal tgt "aarch64-linux") "aarch64-none")
+                           ((equal tgt "x86-64-linux") "x86-64-none") (t tgt)))
+             (flags (append (if fp (list "--allow-fp-simd") nil)
+                            (cond
+                              ((s/starts-with target "aarch64-apple-ios") (list "--minos" "15.0"))
+                              ((or (equal target "aarch64-apple-none") (equal target "aarch64-apple-darwin"))
+                               (list "--minos" "14.0"))
+                              (t nil)))))
+        (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+                                   "--file" src "--out-obj" obj) flags) ""))))
+
   ;; Match the archive flags, including the ELF wrapper for Intel macOS.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((src (cond ((equal name "run") "ext/ml_mobile/ampk_run_s.als")
-                      ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
-                      (t (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))))
-           (q (if (or (equal name "run") (equal name "xxh64")) "" (cat "xa-mlm-" name "-e9-src")))
+    (if (equal name "whisper")
+      (build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t)
+      (let* ((src (cond ((equal name "run") "ext/ml_mobile/ampk_run_s.als")
+                        ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
+                        (t (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))))
+             (q (if (or (equal name "run") (equal name "xxh64")) "" (cat "xa-mlm-" name "-e9-src")))
            (spec (open-leaf-spec tgt))
            (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
            (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
       (if (equal tgt "x86-64-apple-darwin")
         (build-open-leaf-one src q tgt obj)
         (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                                   "--file" src "--out-obj" obj) (if (equal q "") nil (list "--quoted-def" q)) flags) ""))))
+                                   "--file" src "--out-obj" obj) (if (equal q "") nil (list "--quoted-def" q)) flags) "")))))
 
   ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
@@ -236,9 +259,9 @@
                       (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
-  ;; Return the eleven core portable integer freestanding native object paths in dir (with Whisper last).
+  ;; Return the eleven core portable freestanding native object paths in dir (with Whisper last).
   (def fs-core-objs ((dir str)) -> (list str)
-    (append (text-native-objs dir) (list (cat dir "/whisper_native.o"))))
+    (append (text-native-objs dir) (list (cat dir "/ampk_whisper_s.o"))))
 
   ;; Text and vision omit the Whisper object even on linkers without dead stripping.
   (def text-native-objs ((dir str)) -> (list str)
@@ -283,9 +306,9 @@
            (r7 (if (fx= (at ops 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) ops))
            (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7))
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
-      (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r9)))
+      (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))
 
-  ;; Compile the core, FFI state, and FP/SIMD leaves used by the hosted runtime.
+  ;; Compile seventeen freestanding objects (10 core integer + FFI state + 6 FP/SIMD) into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((core (build-fs-core-pair src msrc tgt dir))
            (ffi (if (fx= (at core 0) 0)

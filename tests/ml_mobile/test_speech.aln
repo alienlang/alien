@@ -9,7 +9,7 @@
 ;;;      official convert-pt-to-ggml.py / convert-silero-vad-to-ggml.py layouts and their malformed variants,
 ;;;      and the af/meta-tail-error mirror of the C META tail validator.
 ;;;   1. ggml_stream.aln negatives: Q5_0 & Q5_1 rejected naming the offending tensor (Whisper + VAD).
-;;;   2. Bit-exact differential tests (ref_speech.aln vs ampk_ops_speech_s.als + ampk_whisper.c):
+;;;   2. Bit-exact differential tests (ref_speech.aln vs ampk_ops_speech_s.als + ampk_whisper_s.als):
 ;;;      REFLECT_PAD, STFT_POWER (n=3 static AND n=4 packed twiddles, verifying bit-exact parity),
 ;;;      MEL_LOG (incl. NaN mel filter -> NONFINITE), CONV1D (plain & bias), MAGNITUDE, CONCAT, COPY,
 ;;;      RELU (-0.0 -> +0.0, NaN -> NONFINITE), SIGMOID (NaN -> NONFINITE), LSTM (unbiased & biased,
@@ -66,7 +66,7 @@
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
-        (cons "whisper-c" (list "ext/ml_mobile/ampk_whisper.c"))
+        (cons "whisper-s" (list "ext/ml_mobile/ampk_whisper_s.als"))
         (cons "ops-speech" (list "ext/ml_mobile/ampk_ops_speech_s.als"))
         (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
         (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
@@ -145,7 +145,7 @@
                                (e-ub (cdr b-ub))
                                (e-gc (cdr b-gc))
                                (rc (shost/run-core-checks dir e-cl e-ub e-gc (car b-gc) is-linux cl (input-of "harness")
-                                   rt-obj (input-of "whisper-c") (input-of "ops-speech")))
+                                   rt-obj (input-of "whisper-s") (input-of "ops-speech")))
                                (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl (input-of "harness")
                                    rt-obj is-linux))
                                (ws (cdr rw))
