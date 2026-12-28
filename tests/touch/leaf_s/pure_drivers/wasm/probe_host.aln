@@ -4,9 +4,13 @@
 
   (extern-c c-take "probe_take" ((n i64)) -> i64)
 
-  ;; A fresh block of n bytes.
-  (def alloc ((n i64)) -> i64 !ffi (c-take n))
-  (def release ((p i64)) -> i64 (fx* p 0))
+  (extern-c c-drop "probe_drop" ((p i64) (n i64)) -> i64)
+
+  ;; Keep the allocation size before its aligned payload for the bump allocator.
+  (def alloc ((n i64)) -> i64 !ffi
+    (let ((p (c-take (fx+ n 16)))) (ffi-write-i32 p 0 n) (fx+ p 16)))
+  (def release ((p i64)) -> i64 !ffi
+    (if (fx= p 0) 0 (let ((b (fx- p 16))) (c-drop b (fx+ 16 (ffi-read-u32 b 0))))))
 
   ;; Bytes of a C pointer.
   (def pointer-bytes () -> i64 4)

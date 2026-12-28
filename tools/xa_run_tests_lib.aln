@@ -1447,7 +1447,14 @@
       "lib/db_mobile/engine_mods/engine_apply.aln"
       "lib/db_mobile/engine_mods/engine_publication.aln"
       "lib/db_mobile/engine_mods/engine_recovery.aln"
-      "lib/db_mobile/engine_mods/engine_migration.aln"))
+      "lib/db_mobile/engine_mods/engine_migration.aln"
+      "tests/touch/leaf_s/pure_drivers/harness.aln"
+      "tests/touch/leaf_s/pure_drivers/layout_driver.aln"
+      "tests/touch/leaf_s/pure_drivers/layout_entry.aln"
+      "tests/touch/leaf_s/pure_drivers/layout_probe.als"
+      "tests/touch/leaf_s/pure_drivers/native/layout_host.aln"
+      "tests/touch/leaf_s/pure_drivers/native/layout_main.aln"
+      "tests/touch/leaf_s/pure_drivers/wasm/layout_host.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

@@ -1,0 +1,6 @@
+;;; The freestanding entries of layout_driver.aln: main for the AArch64 process and `run` for Wasm32.
+(import layout_driver :only (run))
+(import probe_host :only (quit))
+
+(export-c "run" run () -> i32)
+(def main () -> i64 !ffi (quit (run)))

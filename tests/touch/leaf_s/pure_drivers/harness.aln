@@ -1,0 +1,96 @@
+;;; Build and run the native and cross-target test drivers without generating C.
+(module pure_drivers.harness
+  (import leaf_obj_audit :as oa)
+  (import layout_cases.support :as ls)
+  (import sh :as sh)
+  (import str :as s)
+  (export strict? summary driver leaf mutate mutations replay cross-target cross-run)
+
+  ;; Optional tools can be skipped only outside certification runs.
+  (def strict? ((args (list str))) -> bool
+    (cond ((null args) nil) ((equal args '("--strict")) t)
+          (t (error "expected no arguments or --strict"))))
+
+  ;; An optional leg cannot silently turn into a full pass.
+  (def summary ((name str) (skips i64) (strict bool)) -> i64 !io
+    (if (and strict (> skips 0)) (error (cat "--strict: " (str skips) " optional checks skipped")))
+    (print (if (= skips 0) (cat "[PASS] " name ": PASSED") (cat "[PASSED-WITH-SKIPS] " name ": " (str skips)))) 0)
+
+  ;; Use the same host modules for every driver and the same Wasm relocation profile.
+  (def driver ((file str) (target str) (obj str) (caps str)) -> str (!io !exec !fs-ro)
+    (let* ((wasm (equal target "wasm32-none")) (root "tests/touch/leaf_s/pure_drivers/")
+           (host (cat root (if wasm "wasm" "native"))))
+      (oa/need-absent (list obj))
+      (ls/need-run (append (list "build/alien" "-O2" "--strict-types" "--caps" caps "--lib-dir" host
+                                 "--lib-dir" root "--lib-dir" "tests/touch/leaf_s"
+                                 "--file" (cat root file ".aln") "--out-obj" obj)
+                          (if wasm '("--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc")
+                            (list "--target" target))) 0)
+      (ls/need-written (list obj)) obj))
+
+  ;; Verify a zero-GC test leaf and require fresh outputs, including its optional ABI header.
+  (def leaf ((src str) (target str) (opt str) (obj str) (hdr str) (extra (list str))) -> str (!io !exec !fs-ro)
+    (let ((paths (if (equal hdr "") (list obj) (list obj hdr))))
+      (oa/need-absent paths)
+      (ls/need-run (append (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "--target" target opt
+                                "--file" src "--out-obj" obj)
+                          (if (equal hdr "") nil (list "--emit-header" hdr)) extra) 0)
+      (ls/need-written paths) obj))
+
+  ;; Select the Alien target of a freestanding cross run.
+  (def cross-target ((wasm bool)) -> str (if wasm "wasm32-none" "aarch64-linux"))
+
+  ;; Link with the shared process or linear-memory fixture, then require a zero test exit.
+  (def cross-run ((dir str) (ld str) (runner str) (objs (list str)) (js str) (extra (list str))) -> i64
+    (!io !exec !fs-ro)
+    (let* ((wasm (not (equal js ""))) (root "tests/touch/leaf_s/pure_drivers/") (bin (cat dir "/cross-test"))
+           (start (leaf (cat root (if wasm "wasm/wasm_memory.als" "native/a64_process.als"))
+                        (cross-target wasm) "-Os" (cat dir "/cross-start.o") ""
+                        (if wasm '("--allow-static-mut") '("--allow-syscall")))))
+      (ls/build-output (append (list ld)
+                         (if wasm '("--no-entry" "--gc-sections" "--export=run" "--initial-memory=2097152")
+                           '("-static" "--gc-sections" "-e" "main"))
+                         extra (cons start objs)) bin)
+      (ls/need-run (if wasm (list runner "-e" js bin) (list runner bin)) 0) 0))
+
+  ;; A negative test must substitute exactly one occurrence and actually change it.
+  (def mutate ((src str) (old str) (new str)) -> str
+    (let ((parts (s/split-str src old)))
+      (if (and (not (equal old new)) (= (len parts) 2)) (cat (car parts) new (cadr parts))
+        (error (cat "unchanged or non-unique mutant anchor: " old)))))
+
+  ;; Rows use `prefix~edit~suffix` then exit/replacement pairs. Matching still uses the full anchor.
+  (def mutations ((rows (list vec))) -> (list (tuple i64 str str))
+    (reverse (expand-rows rows nil)))
+
+  ;; Carry the result backward so expansion is linear in the number of cases.
+  (def- expand-rows ((rows (list vec)) (acc (list (tuple i64 str str)))) -> (list (tuple i64 str str))
+    (if (null rows) acc
+      (let* ((r (car rows)) (p (s/split-str (at r 0) "~")))
+        (if (or (< (len r) 3) (= (fxand (len r) 1) 0) (not (or (= (len p) 1) (= (len p) 3))))
+          (error "bad mutation row"))
+        (expand-rows (cdr rows) (expand-row r 1 (s/join-nonempty p "")
+                                 (if (= (len p) 1) "" (car p)) (if (= (len p) 1) "" (car (cddr p))) acc)))))
+
+  ;; Apply each alternative in order; no fuzzy or first-match replacement.
+  (def- expand-row ((r vec) (i i64) (old str) (pre str) (post str) (acc (list (tuple i64 str str))))
+    -> (list (tuple i64 str str))
+    (if (= i (len r)) acc
+      (expand-row r (+ i 2) old pre post (cons (vec (at r i) old (cat pre (at r (+ i 1)) post)) acc))))
+
+  ;; Reuse the control's objects, but never the mutated object or its executable. Build failures cannot be kills.
+  (def replay ((cases (list (tuple i64 str str))) (src str) (stem str) (target str) (cc (list str))
+               (objs (list str)) (done i64)) -> i64 (!io !exec !fs !fs-ro)
+    (if (null cases) done
+      (let* ((m (car cases)) (p (cat stem (str done))) (obj (cat p ".o")) (bin (cat p ".bin"))
+             (bad (cat p ".aln")) (want (at m 0)))
+        (if (or (<= want 0) (> want 255)) (error (cat "invalid mutant exit: " (str want))))
+        (oa/need-absent (list bad))
+        (write-file bad (mutate src (at m 1) (at m 2)))
+        (leaf bad target "-O2" obj "" nil)
+        (ls/build-output (append cc objs (list obj)) bin)
+        (let ((r (sh/exec-cmd (list bin) "")))
+          (if (not (= want (at r 0)))
+            (error (cat "mutant " (at m 1) " => " (at m 2) ": expected exit " (str want)
+                        ", got " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+        (replay (cdr cases) src stem target cc objs (+ done 1))))))

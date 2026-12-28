@@ -1,0 +1,8 @@
+;;; The Wasm32 side of native/layout_host.aln. An Alien fixnum does not hold every i64, so JavaScript makes the calls
+;;; from the words at q as BigInts. It is the only import of the module.
+(module layout_host
+  (export lv-call)
+
+  (extern-c c-call "lv_call" ((fn i32) (q c-ptr)) -> i32)
+
+  (def lv-call ((fn i64) (q i64)) -> i64 !ffi (c-call fn q)))

@@ -1,9 +1,9 @@
 ;;; The C library functions that the AArch64 drivers import, over raw Linux system calls. These programs run under QEMU
 ;;; without a sysroot: main is the entry point, and it leaves through exit.
 
-;; Fresh zeroed pages for each block. The drivers allocate a few hundred, and the process never frees them.
+;; Fresh zeroed pages for each block, including zero-length spans.
 (def malloc ((n u64)) -> i64
-  (let ((p i64 (linux-syscall 222 0 n 3 34 -1 0)))
+  (let ((p i64 (linux-syscall 222 0 (if (= n 0) 1 n) 3 34 -1 0)))
     (return (if (and (< p 0) (> p -4096)) 0 p))))
 (def free ((p i64)) -> i64 (return (bit-and p 0)))
 

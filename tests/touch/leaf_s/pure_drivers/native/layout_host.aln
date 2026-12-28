@@ -1,0 +1,23 @@
+;;; The list calls with 64-bit arguments, for native processes: q holds them as words, and q[0] receives the result.
+(module layout_host
+  (export lv-call)
+
+  (extern-c c-find "am_varlist_find_offset" ((vl c-ptr) (y int)) -> u32)
+  (extern-c c-anchor "am_varlist_anchor_scroll" ((old int) (from int) (to int) (total int) (vh int)) -> int)
+  (extern-c c-window "am_varlist_window" ((vl c-ptr) (y int) (vh int) (ov u32) (out c-ptr)) -> i32)
+  (extern-c c-checked "am_varlist_window_checked" ((vl c-ptr) (y int) (vh int) (ov u32) (out c-ptr)) -> i32)
+  (extern-c c-anchored "am_varlist_set_height_anchored"
+    ((vl c-ptr) (idx u32) (h i32) (anchor u32) (old int) (vh int) (d c-ptr) (y c-ptr)) -> i32)
+
+  ;; Argument i as a pointer or small number, or as a 64-bit integer.
+  (def- p ((q i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx q (fx* 8 i)))
+  (def- w ((q i64) (i i64)) -> int !ffi (ffi-read-i64 q (fx* 8 i)))
+
+  (def lv-call ((fn i64) (q i64)) -> i64 !ffi
+    (ffi-write-i64 q 0
+      (cond ((fx= fn 0) (c-find (p q 0) (w q 1)))
+            ((fx= fn 1) (c-anchor (w q 0) (w q 1) (w q 2) (w q 3) (w q 4)))
+            ((fx= fn 2) (c-window (p q 0) (w q 1) (w q 2) (p q 3) (p q 4)))
+            ((fx= fn 3) (c-checked (p q 0) (w q 1) (w q 2) (p q 3) (p q 4)))
+            (t (c-anchored (p q 0) (p q 1) (p q 2) (p q 3) (w q 4) (w q 5) (p q 6) (p q 7)))))
+    0))
