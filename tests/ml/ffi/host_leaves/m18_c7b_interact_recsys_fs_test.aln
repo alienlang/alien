@@ -14,7 +14,7 @@
 ;;;           presence & target isolation, positive public-export evidence on shared images, and 0 dynamic leaks
 ;;;           across libalien_ml_rt.so (+ .dylib when present), alien-ml-rt, and alien-recsys-e2e.
 ;;;   Gate 3: Base-C differential oracles + unit/invariant checks + 512-iter hostile fuzz covering C7B and the shared Wave 7 planners
-;;;           under GCC -Werror, Clang trapping-UBSan (deliberate trap probe + leaf oracle + rt_interact_ops.h
+;;;           in Typed Alien-S (w20_pure_drivers/c7b_*.als), Clang trapping-UBSan (deliberate trap probe + rt_interact_ops.h
 ;;;           + alien_recsys_e2e.c callers), Valgrind Memcheck, and native/AVX2 SIGFPE FP-trap probes with
 ;;;           explicit [SKIP] notices whenever an optional toolchain or ISA leg is absent.
 ;;;   Gate 3C: the production rs_report in ext/ml/alien_recsys_e2e.c, called on fixed inputs and compared with complete
@@ -26,6 +26,8 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import w20_pure_drivers.als_build :as als)
+(import w20_pure_drivers.c_object :as co)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.tbe_rt :as tbe)
@@ -1011,12 +1013,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies fail-closed #error guards on all 3 C7B targets plus alien_ml_rt.c without -DALIEN_ML_HAVE_C7B_LEAVES.
-(def- gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((f1 (sh/path-join tmp "no_c7b_interact.c"))
-         (f2 (sh/path-join tmp "no_c7b_cuda.c"))
-         (_w1 (write-file f1 "#include \"rt_interact_ops.h\"\n"))
-         (_w2 (write-file f2 "#include \"rt_recsys_e2e_cuda.h\"\n"))
-         (defs (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+(def- gate1-fail-closed! ((cc str)) -> bool (!io !exec)
+  (let* ((defs (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
                      "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
                      "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                      "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
@@ -1032,8 +1030,8 @@
                      "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
                      "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
                      "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
-         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f1)) ""))
-         (r2 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f2)) ""))
+         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list "-include" "rt_interact_ops.h" "-x" "c" "/dev/null")) ""))
+         (r2 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list "-include" "rt_recsys_e2e_cuda.h" "-x" "c" "/dev/null")) ""))
          (r3 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list "ext/ml/alien_recsys_e2e.c")) ""))
          (r4 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list "ext/ml/alien_ml_rt.c")) "")))
     (chk! "rt_interact_ops.h must fail closed without -DALIEN_ML_HAVE_C7B_LEAVES"
@@ -1118,510 +1116,70 @@
 ;; Gate 3: Base-C differential oracles + unit/invariant checks + fuzz + UBSan + Valgrind + FP-trap
 ;; ---------------------------------------------------------------------------
 
-(def- gate3-c-part1 () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <fenv.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stdbool.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); exit(1); } } while (0)"
-      "typedef struct { uint64_t words[8]; } RsAlgo;"
-      "typedef struct { RsAlgo algo; size_t workspace; int state; float waves; int reserved[4]; } RsHeuristic;"
-      "extern int64_t w7in_compute_dims(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7in_choose_threads(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t c7b_interact_validate_op(int64_t, int64_t, int64_t, int64_t, int64_t,"
-      "                                       int64_t, int64_t, int64_t, const uint8_t *, int64_t);"
-      "extern int64_t c7b_interact_format_err(int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t c7b_rs_api_load_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t c7b_rs_gemm_layout_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t c7b_rs_gemm_select_heuristic(const uint8_t *, int64_t, int64_t, int64_t);"
-      "extern int64_t c7b_rs_run_validate(int64_t, int64_t, uint64_t, uint64_t, int64_t);"
-      "extern int64_t c7b_rs_same_path(int64_t, int64_t, uint64_t, uint64_t, uint64_t, uint64_t);"
-      "extern int64_t c7b_rs_report_format_json(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t c7b_rs_report_pack_meta(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t c7b_rs_report_pack_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "static uint64_t rng_s = 0xC7B202612230001ULL;"
-      "static uint64_t xnext(void) { uint64_t x = rng_s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; rng_s = x; return x; }"
-      "/* Base-C differential oracle matching pre-port rt_interact_ops.h validation + dims + need_pool */"
-      "static int64_t ref_interact_validate(const int64_t req[10], int64_t out[8]) {"
-      "  if (req[1] != 0) { out[7] = 1; return 1; }"
-      "  if (req[2] == 0) { out[7] = 2; return 2; }"
-      "  if (req[3] == 0) { out[7] = 3; return 3; }"
-      "  int64_t B = req[4], T = req[5], D = req[6];"
-      "  if (B < 0 || T < 0 || D < 0) { out[7] = 4; return 4; }"
-      "  int64_t M = 0; if (__builtin_add_overflow(T, 1, &M)) { out[7] = 4; return 4; }"
-      "  int64_t ha = (T & 1) ? T : (T >> 1), hb = (T & 1) ? (M >> 1) : M;"
-      "  int64_t P = 0, od = 0, dn = 0, bt = 0, sn = 0, fn = 0;"
-      "  if (__builtin_mul_overflow(ha, hb, &P) || __builtin_add_overflow(D, P, &od) ||"
-      "      __builtin_mul_overflow(B, D, &dn) || __builtin_mul_overflow(B, T, &bt) ||"
-      "      __builtin_mul_overflow(bt, D, &sn) || __builtin_mul_overflow(B, od, &fn)) { out[7] = 4; return 4; }"
-      "  int64_t work = 0;"
-      "  int64_t np = (B >= 4) && (__builtin_mul_overflow(B, od, &work) || (D > 0 && __builtin_mul_overflow(work, D, &work)) || work >= 8192);"
-      "  out[0] = P; out[1] = od; out[2] = dn; out[3] = sn; out[4] = fn; out[5] = fn; out[6] = np;"
-      "  if (req[0] != 0) {"
-      "    int64_t pk = 0; if (__builtin_add_overflow(dn, sn, &pk)) { out[7] = 4; return 4; }"
-      "    out[5] = pk;"
-      "    if (req[9] < fn || req[7] < dn || req[8] < sn) { out[7] = 5; return 5; }"
-      "  } else {"
-      "    if (req[7] < dn || req[8] < sn) { out[7] = 5; return 5; }"
-      "  }"
-      "  out[7] = 0; return 0;"
-      "}"
-      "static int64_t ref_choose_threads(int64_t B, int64_t pool_nt, int64_t max_nt) {"
-      "  if (B < 4 || pool_nt <= 1) return 1;"
-      "  int64_t nt = pool_nt;"
-      "  if (max_nt > 0 && nt > max_nt) nt = max_nt;"
-      "  if (nt > B) nt = B;"
-      "  return nt < 1 ? 1 : nt;"
-      "}"
-      "static int64_t validate(const int64_t req[10], int64_t pl[8]) {"
-      "  int64_t valid = w7in_compute_dims(req[4], req[5], req[6], req[0], (uint8_t *)pl, 48);"
-      "  pl[7] = c7b_interact_validate_op(req[0], req[1], req[2], req[3], valid, req[7], req[8], req[9],"
-      "                                    (const uint8_t *)pl, 48);"
-      "  if (!pl[7]) {"
-      "    if (!req[0]) pl[5] = pl[4];"
-      "    pl[6] = w7in_choose_threads(req[4], pl[1], req[6], 0, 64) == 0;"
-      "  }"
-      "  return pl[7];"
-      "}"
-      "static void test_interact(void) {"
-      "  int64_t req[10], pl[8] = {0}, rp[8];"
-      "  CHK(\"val null\", c7b_interact_validate_op(0, 0, 1, 1, 1, 0, 0, 0, NULL, 48) == -1);"
-      "  CHK(\"val short\", c7b_interact_validate_op(0, 0, 1, 1, 1, 0, 0, 0, (const uint8_t *)pl, 47) == -1);"
-      "  const int64_t edges[] = {-1, 0, 1, 2, 3, 4, 7, 16, 26, 64, 1024, 65536, 3037000500LL, 4294967296LL, INT64_MAX - 1, INT64_MAX};"
-      "  const int ne = (int)(sizeof(edges) / sizeof(edges[0]));"
-      "  for (int bwd = 0; bwd <= 1; ++bwd)"
-      "    for (int i = 0; i < ne; ++i) for (int j = 0; j < ne; ++j) for (int k = 0; k < ne; ++k) {"
-      "      req[0] = bwd; req[1] = 0; req[2] = 1; req[3] = 1;"
-      "      req[4] = edges[i]; req[5] = edges[j]; req[6] = edges[k];"
-      "      req[7] = INT64_MAX; req[8] = INT64_MAX; req[9] = INT64_MAX;"
-      "      memset(pl, 0xA5, sizeof(pl)); memset(rp, 0xA5, sizeof(rp));"
-      "      int64_t got = validate(req, pl);"
-      "      int64_t exp = ref_interact_validate(req, rp);"
-      "      CHK(\"val edge rc\", got == exp && pl[7] == rp[7]);"
-      "      if (exp == 0) { for (int f = 0; f < 8; ++f) CHK(\"val edge field\", pl[f] == rp[f]); }"
-      "    }"
-      "  for (int it = 0; it < 512; ++it) {"
-      "    req[0] = (int64_t)(xnext() & 1); req[1] = (int64_t)((xnext() % 11) == 0);"
-      "    req[2] = (int64_t)((xnext() % 11) != 0); req[3] = (int64_t)((xnext() % 11) != 0);"
-      "    req[4] = (int64_t)(xnext() % 130) - 2; req[5] = (int64_t)(xnext() % 66) - 2; req[6] = (int64_t)(xnext() % 130) - 2;"
-      "    req[7] = (int64_t)(xnext() % 4096); req[8] = (int64_t)(xnext() % 65536); req[9] = (int64_t)(xnext() % 65536);"
-      "    memset(pl, 0, sizeof(pl)); memset(rp, 0, sizeof(rp));"
-      "    int64_t got = validate(req, pl);"
-      "    int64_t exp = ref_interact_validate(req, rp);"
-      "    CHK(\"val fuzz rc\", got == exp && pl[7] == rp[7]);"
-      "    if (exp == 0) { for (int f = 0; f < 8; ++f) CHK(\"val fuzz f\", pl[f] == rp[f]); }"
-      "    int64_t B = (int64_t)(xnext() % 128) - 4, pnt = (int64_t)(xnext() % 64) - 2, mnt = (int64_t)(xnext() % 32) - 1;"
-      "    int64_t nt = w7in_choose_threads(B, 8192, 1, pnt, mnt);"
-      "    CHK(\"threads fuzz\", (nt > 1 ? nt : 1) == ref_choose_threads(B, pnt, mnt));"
-      "  }"
-      "  /* Unit/invariant checks for exact error code and message strings */"
-      "  const char *exp_codes[5] = {\"ERR_INVALID_ARG\", \"ERR_STALE_HANDLE\", \"ERR_INVALID_ARG\", \"ERR_INVALID_ARG\", \"ERR_RANGE\"};"
-      "  const char *exp_fwd[5] = {\"CPU INTERACT_DOT_FWD not supported on CUDA backend\", \"stale INTERACT_DOT_FWD handle\","
-      "    \"INTERACT_DOT_FWD requires f32 inputs\", \"INTERACT_DOT_FWD invalid or overflowing dims\", \"INTERACT_DOT_FWD input tensor too small\"};"
-      "  const char *exp_bwd[5] = {\"CPU INTERACT_DOT_BWD not supported on CUDA backend\", \"stale INTERACT_DOT_BWD handle\","
-      "    \"INTERACT_DOT_BWD requires f32 inputs\", \"INTERACT_DOT_BWD invalid or overflowing dims\", \"INTERACT_DOT_BWD input tensor too small\"};"
-      "  char ec[24], em[64];"
-      "  for (int bwd = 0; bwd <= 1; ++bwd) for (int ek = 1; ek <= 5; ++ek) {"
-      "    memset(ec, 0xCC, sizeof(ec)); memset(em, 0xCC, sizeof(em));"
-      "    CHK(\"fmt err\", c7b_interact_format_err(bwd, ek, (uint8_t *)ec, 24, (uint8_t *)em, 64) == 1);"
-      "    CHK(\"err code\", strcmp(ec, exp_codes[ek - 1]) == 0);"
-      "    CHK(\"err msg\", strcmp(em, bwd ? exp_bwd[ek - 1] : exp_fwd[ek - 1]) == 0);"
-      "  }"
-      "  CHK(\"fmt err bad\", c7b_interact_format_err(0, 0, (uint8_t *)ec, 24, (uint8_t *)em, 64) == 0 &&"
-      "      c7b_interact_format_err(1, 6, (uint8_t *)ec, 24, (uint8_t *)em, 64) == 0 &&"
-      "      c7b_interact_format_err(0, 1, (uint8_t *)ec, 23, (uint8_t *)em, 64) == 0);"
-      "}"
-      "") "\n"))
+;; Linker inputs of the leaf oracle: every edge and random case of w20_pure_drivers/c7b_{interact,report,recsys}.als, compared with
+;; the C code that the leaves replaced. A failed check prints "FAIL: " and its name, and exits with status 1.
+(def- parity-inputs! ((tmp str)) -> (list str) (!fs !fs-ro !exec)
+  (als/link-args (list (als/compile! tmp "c7b_parity" "" (list "base" "c7b_interact" "c7b_report" "c7b_recsys")) (state-obj! tmp))
+                 "c7b_parity_main"))
+(def- state-obj! ((tmp str)) -> str (!fs !fs-ro !exec) (als/compile! tmp "c7b_state" "" (list "state")))
 
-;; Report packing oracles for c7b_rs_report_pack_meta and c7b_rs_report_pack_slots: every counter edge, every wrong
-;; length, one nonfinite value per slot, and 2048 random f64 bit patterns (NaN payloads, subnormals, DBL_MAX, -0.0).
-(def- gate3-c-report () -> str
-  (string-join
-    (list
-      "/* Base-C oracle: the pre-port rs_report meta[7] initializer and its 3 x f64 memcpy. Rejections leave out untouched. */"
-      "static int64_t ref_pack_meta(const double *t, int64_t tl, int64_t st, int64_t ba, int64_t gp, int64_t by, uint64_t *out, int64_t ol) {"
-      "  if (!t || !out || tl != 24 || ol != 56) return 0;"
-      "  if (st < 0 || st > 4294967295LL || ba < 0 || ba > 4294967295LL || gp < 0 || gp > 4294967295LL || by < 0 || by >= (1LL << 59)) return 0;"
-      "  uint64_t meta[7] = {0, 0, 0, (uint64_t)st, (uint64_t)ba, (uint64_t)gp, (uint64_t)by};"
-      "  memcpy(meta, t, 24); memcpy(out, meta, 56); return 1;"
-      "}"
-      "/* Base-C oracle: the pre-port all[19] layout (7 stats, then RsValues[3] at all + 7) and its per-slot isfinite test. */"
-      "static int64_t ref_pack_slots(const double *st, int64_t sl, const double *va, int64_t vl, double *out, int64_t ol) {"
-      "  if (!st || !va || !out || sl != 56 || vl != 96 || ol != 152) return -1;"
-      "  int64_t mask = 0; memcpy(out, st, 56); memcpy(out + 7, va, 96);"
-      "  for (int i = 0; i < 19; ++i) if (isfinite(out[i])) mask |= (int64_t)1 << i;"
-      "  return mask;"
-      "}"
-      "static double from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }"
-      "static double rnd_f64(void) {"
-      "  static const uint64_t sp[] = {0, 1ULL << 63, 1, 0x000FFFFFFFFFFFFFULL, 0x0010000000000000ULL, 0x7FE0000000000000ULL,"
-      "    0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x7FF8000000000000ULL,"
-      "    0xFFF8000000000123ULL, 0x7FF0000000000001ULL, 0x7FFFFFFFFFFFFFFFULL, 0x3FF0000000000000ULL};"
-      "  uint64_t r = xnext(); return from_bits((r & 1) ? xnext() : sp[(r >> 8) % (sizeof(sp) / sizeof(sp[0]))]);"
-      "}"
-      "/* Heap blocks have exact sizes so Memcheck sees any access past an input or output. */"
-      "static double *dup_exact(const double *p, size_t n) { double *q = malloc(n ? n : 1); CHK(\"rep malloc\", q != NULL); memcpy(q, p, n); return q; }"
-      "static void meta_case(const double *t, int64_t tl, int64_t st, int64_t ba, int64_t gp, int64_t by, int64_t ol) {"
-      "  uint64_t want[8]; memset(want, 0xA5, sizeof(want));"
-      "  uint64_t *got = (uint64_t *)dup_exact((const double *)want, (size_t)ol);"
-      "  double *in = dup_exact(t, (size_t)tl);"
-      "  int64_t e = ref_pack_meta(in, tl, st, ba, gp, by, want, ol);"
-      "  CHK(\"rep meta rc\", c7b_rs_report_pack_meta((const uint8_t *)in, tl, st, ba, gp, by, (uint8_t *)got, ol) == e);"
-      "  CHK(\"rep meta bits\", memcmp(got, want, (size_t)ol) == 0 && memcmp(in, t, (size_t)tl) == 0);"
-      "  free(in); free(got);"
-      "}"
-      "static void slot_case(const double *v, int64_t sl, int64_t vl, int64_t ol) {"
-      "  double want[20]; memset(want, 0xA5, sizeof(want));"
-      "  double *got = dup_exact(want, (size_t)ol), *st = dup_exact(v, (size_t)sl), *va = dup_exact(v + 7, (size_t)vl);"
-      "  int64_t e = ref_pack_slots(st, sl, va, vl, want, ol);"
-      "  CHK(\"rep slots mask\", c7b_rs_report_pack_slots((const uint8_t *)st, sl, (const uint8_t *)va, vl, (uint8_t *)got, ol) == e);"
-      "  CHK(\"rep slots bits\", memcmp(got, want, (size_t)ol) == 0);"
-      "  free(va); free(st); free(got);"
-      "}"
-      "static void test_report_pack(void) {"
-      "  static const int64_t cnt[] = {INT64_MIN, -1, 0, 1, 7, 4294967294LL, 4294967295LL, 4294967296LL, INT64_MAX};"
-      "  static const int64_t byt[] = {INT64_MIN, -1, 0, 1, (1LL << 59) - 1, 1LL << 59, INT64_MAX};"
-      "  const int nc = (int)(sizeof(cnt) / sizeof(cnt[0])), nb = (int)(sizeof(byt) / sizeof(byt[0]));"
-      "  double v[20]; uint64_t m7[7]; double a19[19];"
-      "  for (int i = 0; i < 20; ++i) v[i] = (double)(i + 1) * 1.25;"
-      "  for (int i = 0; i < nc; ++i) for (int j = 0; j < nc; ++j) for (int k = 0; k < nc; ++k) for (int b = 0; b < nb; ++b)"
-      "    meta_case(v, 24, cnt[i], cnt[j], cnt[k], byt[b], 56);"
-      "  for (int64_t d = 0; d <= 32; ++d) meta_case(v, d, 3, 5, 2, 99, 56);"
-      "  for (int64_t d = 0; d <= 64; ++d) meta_case(v, 24, 3, 5, 2, 99, d);"
-      "  for (int64_t d = 0; d <= 64; ++d) slot_case(v, d, 96, 152);"
-      "  for (int64_t d = 0; d <= 104; ++d) slot_case(v, 56, d, 152);"
-      "  for (int64_t d = 0; d <= 160; ++d) slot_case(v, 56, 96, d);"
-      "  for (int i = 0; i < 19; ++i) for (int s = 0; s < 3; ++s) {"
-      "    double o = v[i]; v[i] = s == 0 ? NAN : s == 1 ? INFINITY : -INFINITY; slot_case(v, 56, 96, 152); v[i] = o;"
-      "  }"
-      "  for (int it = 0; it < 2048; ++it) {"
-      "    for (int i = 0; i < 20; ++i) v[i] = rnd_f64();"
-      "    meta_case(v, 24, (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 5), 56);"
-      "    slot_case(v, 56, 96, 152);"
-      "  }"
-      "  CHK(\"rep null times\", c7b_rs_report_pack_meta(NULL, 24, 1, 1, 1, 1, (uint8_t *)m7, 56) == 0);"
-      "  CHK(\"rep null meta\", c7b_rs_report_pack_meta((const uint8_t *)v, 24, 1, 1, 1, 1, NULL, 56) == 0);"
-      "  CHK(\"rep null stats\", c7b_rs_report_pack_slots(NULL, 56, (const uint8_t *)v, 96, (uint8_t *)a19, 152) == -1);"
-      "  CHK(\"rep null vals\", c7b_rs_report_pack_slots((const uint8_t *)v, 56, NULL, 96, (uint8_t *)a19, 152) == -1);"
-      "  CHK(\"rep null all\", c7b_rs_report_pack_slots((const uint8_t *)v, 56, (const uint8_t *)v, 96, NULL, 152) == -1);"
-      "}"
-      "") "\n"))
+;; Gate 3B: the static dispatch wrappers of ext/ml/rt_interact_ops.h (rt_op_interact_dot_fwd, rt_op_interact_dot_bwd,
+;; rt_interact_prep, rt_interact_choose_threads and the trap-safe worker), for w20_pure_drivers/c7b_wrappers.als. That driver
+;; is their allocator too. An attribute keeps the wrappers and the noinline workers in the object as C functions. The other
+;; spelling of it in RT_NOINLINE leaves the headers that come before this one alone.
+;; tag names the object. extra holds optimization and target flags.
+(def- wrapper-object! ((cc str) (extra (list str)) (tag str) (tmp str) (trapsafe bool)) -> str (!fs !fs-ro !exec)
+  (co/c-object! tmp (cat "c7b_interact_" tag) cc
+                (append (append (co/header-flags) (co/keep-flags (list "rt_op_interact_dot_fwd" "rt_op_interact_dot_bwd")))
+                        (list "-O2" "-fno-fast-math" "-ffunction-sections" "-Dnoinline=noinline,used"
+                              "-DRT_NOINLINE=__attribute__((__noinline__))"
+                              "-Drt_alloc_slot_ex=w_alloc" "-Drt_free_slot_idx=w_free_slot")
+                        extra)
+                "ext/ml/rt_interact_ops.h"
+                (append (list "c7w_fwd=rt_op_interact_dot_fwd" "c7w_bwd=rt_op_interact_dot_bwd")
+                        (if trapsafe (list "c7w_trapsafe=rt_interact_dot_fwd_worker_trapsafe") nil))))
 
-(def- gate3-c-part2 () -> str
-  (string-join
-    (list
-      "/* Base-C differential oracle matching pre-port alien_recsys_e2e.c rs_report JSON output */"
-      "static int ref_format_json(const double all[19], bool fp8, uint32_t world, char *buf, size_t bsz) {"
-      "  static const char *const keys[7] = {\"compile_startup_ms\", \"steady_step_ms\", \"p50_ms\", \"p95_ms\","
-      "    \"qps_global\", \"peak_hbm_gb\", \"cpu_util_cores\"};"
-      "  static const char *const mkeys[4] = {\"per_task_loss\", \"per_task_ne\", \"per_task_cal\", \"per_task_ctr\"};"
-      "  int p = snprintf(buf, bsz, \"{\\n\");"
-      "  for (int i = 0; i < 7; ++i) {"
-      "    p += snprintf(buf + p, bsz - (size_t)p, \"  \\\"%s\\\": \", keys[i]);"
-      "    p += isfinite(all[i]) ? snprintf(buf + p, bsz - (size_t)p, \"%.9g\", all[i]) : snprintf(buf + p, bsz - (size_t)p, \"null\");"
-      "    p += snprintf(buf + p, bsz - (size_t)p, \",\\n\");"
-      "  }"
-      "  for (int i = 0; i < 4; ++i) {"
-      "    p += snprintf(buf + p, bsz - (size_t)p, \"  \\\"%s\\\": [\", mkeys[i]);"
-      "    for (int j = 0; j < 3; ++j) {"
-      "      if (j) p += snprintf(buf + p, bsz - (size_t)p, \", \");"
-      "      double x = all[7 + j * 4 + i];"
-      "      p += isfinite(x) ? snprintf(buf + p, bsz - (size_t)p, \"%.9g\", x) : snprintf(buf + p, bsz - (size_t)p, \"null\");"
-      "    }"
-      "    p += snprintf(buf + p, bsz - (size_t)p, \"],\\n\");"
-      "  }"
-      "  p += snprintf(buf + p, bsz - (size_t)p, \"  \\\"fp8_active\\\": %s,\\n  \\\"world_size\\\": %u\\n}\\n\", fp8 ? \"true\" : \"false\", world);"
-      "  return p;"
-      "}"
-      "/* Base-C differential oracle matching pre-port alien_recsys_e2e.c rs_run validation precedence */"
-      "static int64_t ref_run_validate(int64_t graph, int64_t gpus, int64_t steps, int64_t warmup, int64_t endian) {"
-      "  if ((endian & 255) != 1) return 1;"
-      "  if (steps <= 0 || warmup < 0 || steps > 4294967295LL || warmup > 4294967295LL) return 3;"
-      "  int64_t tot = 0; if (__builtin_add_overflow(warmup, steps, &tot) || tot < 0) return 3;"
-      "  if (graph != 0 && gpus > 1) return 2;"
-      "  return 0;"
-      "}"
-      "extern int64_t rs_valid_steps(int64_t, int64_t), rs_preflight(int64_t, int64_t, int64_t);"
-      "extern int64_t rs_option(void *, int64_t, int64_t, const char *, int64_t, int64_t);"
-      "extern int64_t rs_as_synthetic(uint8_t *, int64_t, const uint64_t *, int64_t);"
-      "static void test_recsys(void) {"
-      "  uint64_t p[10] = {1, 1, UINT32_MAX, 1, 8, 63, 128, 2016, 3040, 3136};"
-      "  uint8_t a[3232], b[3232]; int mode = fegetround();"
-      "  CHK(\"nearest\", !fesetround(FE_TONEAREST) && rs_as_synthetic(a, sizeof a, p, 80) == 1);"
-      "  CHK(\"downward\", !fesetround(FE_DOWNWARD) && rs_as_synthetic(b, sizeof b, p, 80) == 1);"
-      "  CHK(\"bit-exact labels\", !fesetround(mode) && !memcmp(a, b, sizeof a));"
-      "  for (int k = 4; k < 10; ++k) { uint64_t prev = p[k]; p[k] = k == 5 ? 0 : k < 7 ? UINT64_MAX : sizeof a;"
-      "    CHK(\"reject before writing\", !rs_as_synthetic(a, sizeof a, p, 80) && !memcmp(a, b, sizeof a)); p[k] = prev; }"
-      "  CHK(\"full-width flags\", c7b_rs_run_validate(INT64_MIN, 2, 1, 0, INT64_MIN + 1) == 2);"
-      "  CHK(\"full-width equality\", c7b_rs_same_path(INT64_MIN, 0, 0, 0, 1, 1) == 1);"
-      "  CHK(\"counter bounds\", !rs_valid_steps(0,0) && !rs_valid_steps(-1,0) && !rs_valid_steps(1,-1) &&"
-      "      !rs_valid_steps(1LL<<30,0) && !rs_valid_steps(1,(1LL<<60)-1) && rs_valid_steps(1,UINT32_MAX-1));"
-      "  CHK(\"bad option mask\", rs_option(a,-2,0,\"x\",1,1) == -1 && !memcmp(a,b,sizeof a));"
-      "  CHK(\"bad validation\", rs_preflight(INT64_MAX,1,1) == 4);"
-      "  CHK(\"bad world\", c7b_rs_report_format_json(a,608,0,INT64_MAX,b,sizeof b) == -1);"
-      "  CHK(\"bad capacity\", c7b_rs_report_format_json(a,608,0,1,b,INT64_MIN) == -1);"
-      "  /* Unit/invariant checks for symbol-table slice planning, GEMM layout geometry, and heuristic selection */"
-      "  int64_t plan[4];"
-      "  uint8_t *buf = (uint8_t *)plan;"
-      "  for (int graph = 0; graph <= 1; ++graph) {"
-      "    for (int train = 0; train <= 1; ++train) {"
-      "      for (int gpus = 0; gpus <= 32; ++gpus) {"
-      "        int64_t cuda = graph ? 33 : 27;"
-      "        CHK(\"CUDA bindings\", c7b_rs_api_load_plan(0, graph, train, gpus, 51, buf, 32) == cuda);"
-      "        CHK(\"CUDA range\", plan[0] == 0 && plan[1] == cuda && plan[2] == 0 && plan[3] == 1);"
-      "        CHK(\"Lt bindings\", c7b_rs_api_load_plan(1, graph, train, gpus, 51, buf, 32) == 12);"
-      "        CHK(\"Lt range\", plan[0] == 33 && plan[1] == 12 && plan[2] == 1 && plan[3] == 3);"
-      "        int64_t nccl = c7b_rs_api_load_plan(2, graph, train, gpus, 51, buf, 32);"
-      "        if (gpus > 1 && train) {"
-      "          CHK(\"NCCL range\", nccl == 6 && plan[0] == 45 && plan[1] == 6 && plan[2] == 4 && plan[3] == 1);"
-      "        } else {"
-      "          CHK(\"NCCL omitted\", nccl == 0 && plan[0] == 33 && plan[1] == 12 && plan[2] == 1 && plan[3] == 3);"
-      "        }"
-      "      }"
-      "    }"
-      "  }"
-      "  CHK(\"bad kind\", c7b_rs_api_load_plan(3, 0, 1, 2, 51, buf, 32) == -1);"
-      "  CHK(\"bad table\", c7b_rs_api_load_plan(0, 0, 1, 2, 50, buf, 32) == -1);"
-      "  CHK(\"short plan\", c7b_rs_api_load_plan(0, 0, 1, 2, 51, buf, 31) == -1);"
-      "  CHK(\"null plan\", c7b_rs_api_load_plan(2, 0, 0, 1, 51, NULL, 32) == -1);"
-      "  int64_t gp[8];"
-      "  for (int it = 0; it < 512; ++it) {"
-      "    int64_t m = (int64_t)(xnext() % 1024), n = (int64_t)(xnext() % 1024), k = (int64_t)(xnext() % 1024), fl = (int64_t)(xnext() % 6) - 1;"
-      "    int64_t ok = c7b_rs_gemm_layout_plan(m, n, k, fl, (uint8_t *)gp, 64);"
-      "    bool eok = (m > 0 && n > 0 && k > 0 && fl >= 0 && fl <= 3);"
-      "    CHK(\"gemm fuzz\", ok == (eok ? 1 : 0));"
-      "    if (eok) {"
-      "      int64_t ta = fl & 1, tb = (fl >> 1) & 1;"
-      "      CHK(\"gemm fields\", gp[0] == ta && gp[1] == tb && gp[2] == (ta ? k : m) && gp[3] == (ta ? m : k) && gp[4] == (tb ? n : k) && gp[5] == (tb ? k : n) && gp[6] == m && gp[7] == n);"
-      "    }"
-      "  }"
-      "  CHK(\"gemm u32+1\", c7b_rs_gemm_layout_plan(4294967296LL, 1, 1, 0, (uint8_t *)gp, 64) == 0);"
-      "  for (int it = 0; it < 512; ++it) {"
-      "    RsHeuristic hs[8]; memset(hs, 0, sizeof(hs));"
-      "    int cnt = (int)(xnext() % 10);"
-      "    int64_t mws = 4194304;"
-      "    for (int i = 0; i < 8; ++i) {"
-      "      hs[i].state = (int)(xnext() % 3);"
-      "      hs[i].workspace = (xnext() % 4 == 0) ? ((size_t)1 << 63) : (size_t)(xnext() % 8388608);"
-      "    }"
-      "    int64_t exp = -1;"
-      "    if (cnt >= 0 && cnt <= 8) for (int i = 0; i < cnt; ++i) if (!hs[i].state && hs[i].workspace <= (size_t)mws) { exp = i; break; }"
-      "    CHK(\"heur fuzz\", c7b_rs_gemm_select_heuristic((const uint8_t *)hs, (int64_t)sizeof(hs), cnt, mws) == exp);"
-      "  }"
-      "  /* Differential oracle checks for run-config validation precedence (endian -> steps/warmup -> graph+gpus) */"
-      "  CHK(\"prec steps before graph\", c7b_rs_run_validate(1, 2, 0, 0, 1) == 3);"
-      "  CHK(\"prec endian first\", c7b_rs_run_validate(1, 2, 0, 0, 0) == 1);"
-      "  CHK(\"full-width counter\", c7b_rs_run_validate(1, 2, UINT64_MAX, 0, 1) == 3);"
-      "  CHK(\"full-width inode\", c7b_rs_same_path(0, 1, 7, UINT64_MAX, 7, INT64_MAX) == 0);"
-      "  for (int it = 0; it < 512; ++it) {"
-      "    int64_t g = (int64_t)(xnext() % 2), gc = (int64_t)(xnext() % 8), st = (int64_t)(xnext() % 10) - 2,"
-      "            wu = (int64_t)(xnext() % 10) - 2, en = (int64_t)(xnext() % 3);"
-      "    CHK(\"runval fuzz\", c7b_rs_run_validate(g, gc, st, wu, en) == ref_run_validate(g, gc, st, wu, en));"
-      "  }"
-      "  /* Unit/invariant checks for path/hardlink aliasing leaf (early strcmp shortcut + stat dev/ino pair) */"
-      "  CHK(\"same path eq shortcut\", c7b_rs_same_path(1, 0, 0, 0, 0, 0) == 1);"
-      "  CHK(\"diff path stat fail\", c7b_rs_same_path(0, 0, 42, 99, 42, 99) == 0);"
-      "  CHK(\"same ino\", c7b_rs_same_path(0, 1, 42, 99, 42, 99) == 1);"
-      "  CHK(\"diff ino\", c7b_rs_same_path(0, 1, 42, 99, 42, 100) == 0);"
-      "  CHK(\"diff dev\", c7b_rs_same_path(0, 1, 42, 99, 43, 99) == 0);"
-      "  /* Differential oracle fuzz on c7b_rs_report_format_json */"
-      "  for (int it = 0; it < 128; ++it) {"
-      "    double all[19]; char nums[19][32]; memset(nums, 0, sizeof(nums));"
-      "    for (int i = 0; i < 19; ++i) {"
-      "      uint64_t r = xnext();"
-      "      if (r % 7 == 0) all[i] = NAN;"
-      "      else if (r % 7 == 1) all[i] = (r & 8) ? INFINITY : -INFINITY;"
-      "      else all[i] = ((double)(r % 1000000) - 500000.0) / 137.0;"
-      "      if (isfinite(all[i])) snprintf(nums[i], 32, \"%.9g\", all[i]);"
-      "    }"
-      "    bool fp8 = (xnext() & 1) != 0;"
-      "    uint32_t world = (it == 0) ? 0u : (it == 1) ? 4294967295u : (uint32_t)(xnext() % 1024);"
-      "    char jgot[1536], jexp[1536];"
-      "    int64_t gl = c7b_rs_report_format_json((const uint8_t *)nums, 608, fp8 ? 1 : 0, (int64_t)world, (uint8_t *)jgot, 1536);"
-      "    int el = ref_format_json(all, fp8, world, jexp, sizeof(jexp));"
-      "    CHK(\"json oracle parity\", gl == el && strcmp(jgot, jexp) == 0);"
-      "  }"
-      "  char bad[19][32]; memset(bad, 0, sizeof(bad)); memcpy(bad[0], \"1,\\\"x\\\":2\", 8);"
-      "  char jb[1536];"
-      "  CHK(\"json inject\", c7b_rs_report_format_json((const uint8_t *)bad, 608, 0, 1, (uint8_t *)jb, 1536) == -1);"
-      "  memset(bad[0], '9', 32);"
-      "  CHK(\"json unterm\", c7b_rs_report_format_json((const uint8_t *)bad, 608, 0, 1, (uint8_t *)jb, 1536) == -1);"
-      "}"
-      "int main(void) { test_interact(); test_report_pack(); test_recsys(); printf(\"C7B_PARITY_FUZZ_OK\\n\"); return 0; }"
-      "") "\n"))
+;; Import of feenableexcept, and a leaf that says whether it is there.
+(def- trap-text ((there bool)) -> str
+  (if there
+    "\n(extern-leaf c_feenableexcept \"feenableexcept\" ((mask i64)) -> i64)\n(def- can_trap () -> i64 (return 1))\n"
+    "\n(def- c_feenableexcept ((mask i64)) -> i64 (return -1))\n(def- can_trap () -> i64 (return 0))\n"))
 
-;; Gate 3B C11 interact dispatch-wrapper + FP-trap probe exercising ext/ml/rt_interact_ops.h
-;; actual changed C dispatch wrappers (rt_op_interact_dot_fwd, rt_op_interact_dot_bwd, rt_interact_prep,
-;; rt_interact_choose_threads, plus trapsafe worker dispatch) across valid small/multi-thread/zero-dim shapes,
-;; trapsafe INFINITY mode, and all 6 invalid/OOB/OOM rejection paths.
-;; When -DALIEN_C7B_HAS_FEENABLEEXCEPT is enabled (after libc compile-probe), arms FE_INVALID | FE_OVERFLOW
-;; and verifies via a forked deliberate 0.0f/0.0f probe that SIGFPE is genuinely raised.
-(def- gate3-fptrap-c () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <fenv.h>"
-      "#include <math.h>"
-      "#include <signal.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/wait.h>"
-      "#include <unistd.h>"
-      "#include \"ext/ml/rt_common.h\""
-      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); exit(1); } } while (0)"
-      "static bool g_fail_alloc = false;"
-      "static int rt_alloc_slot_ex(RtState *s, RtDtype d, int64_t n, bool z, uint64_t *h, char *e, size_t z2) {"
-      "  (void)z;"
-      "  if (g_fail_alloc || n < 0) { if (e && z2 > 0) snprintf(e, z2, \"oom\"); return -1; }"
-      "  for (int i = 0; i < 64; ++i) {"
-      "    if (!s->slots[i].in_use) {"
-      "      void *p = calloc((size_t)(n > 0 ? n : 1), sizeof(float));"
-      "      if (!p) return -1;"
-      "      s->slots[i].in_use = true;"
-      "      s->slots[i].dtype = d;"
-      "      s->slots[i].numel = n;"
-      "      s->slots[i].host_ptr = p;"
-      "      s->slots[i].is_cuda = false;"
-      "      if (h) *h = (uint64_t)(i + 1);"
-      "      return i;"
-      "    }"
-      "  }"
-      "  return -1;"
-      "}"
-      "static int rt_alloc_slot(RtState *s, RtDtype d, int64_t n, uint64_t *h, char *e, size_t z2) { return rt_alloc_slot_ex(s, d, n, false, h, e, z2); }"
-      "static void rt_free_slot_idx(RtState *s, int i) {"
-      "  if (i >= 0 && i < 64 && s->slots[i].in_use) { free(s->slots[i].host_ptr); s->slots[i].host_ptr = NULL; s->slots[i].in_use = false; }"
-      "}"
-      "static bool resolve_ref(RtState *s, const char *t, bool b, const uint64_t *r, int c, uint64_t *h, char *ec, char *eb, size_t z) { (void)s;(void)t;(void)b;(void)r;(void)c;(void)h;(void)ec;(void)eb;(void)z; return false; }"
-      "static bool rt_op_err(char *ec, char *eb, size_t z, const char *c, const char *m) {"
-      "  if (ec && c) snprintf(ec, 32, \"%s\", c);"
-      "  if (eb && z > 0 && m) snprintf(eb, z, \"%s\", m);"
-      "  return false;"
-      "}"
-      "#include \"ext/ml/rt_interact_ops.h\""
-      "int main(void) {"
-      "#ifdef ALIEN_C7B_HAS_FEENABLEEXCEPT"
-      "  pid_t pid = fork();"
-      "  if (pid < 0) { perror(\"fork\"); return 2; }"
-      "  if (pid == 0) {"
-      "    feclearexcept(FE_ALL_EXCEPT);"
-      "    if (feenableexcept(FE_INVALID | FE_OVERFLOW) == -1) _exit(3);"
-      "    volatile float z = 0.0f; volatile float bad = z / z; (void)bad;"
-      "    _exit(4);"
-      "  }"
-      "  int wst = 0;"
-      "  if (waitpid(pid, &wst, 0) < 0 || !WIFSIGNALED(wst) || WTERMSIG(wst) != SIGFPE) {"
-      "    fprintf(stderr, \"deliberate FP-trap probe did not raise SIGFPE (status=%d)\\n\", wst);"
-      "    return 5;"
-      "  }"
-      "  feclearexcept(FE_ALL_EXCEPT);"
-      "  if (feenableexcept(FE_INVALID | FE_OVERFLOW) == -1) {"
-      "    fprintf(stderr, \"feenableexcept(FE_INVALID | FE_OVERFLOW) failed\\n\");"
-      "    return 6;"
-      "  }"
-      "#endif"
-      "  RtState *st = (RtState *)calloc(1, sizeof(RtState));"
-      "  CHK(\"calloc RtState\", st != NULL);"
-      "  char ec[32], eb[128]; uint64_t out_h = 0;"
-      "  /* 1. Small valid shape via actual C dispatch wrappers rt_op_interact_dot_fwd / bwd */"
-      "  float sd[8] = {1.0f, 2.0f, 3.0f, 4.0f, 2.0f, 0.0f, 1.0f, 1.0f};"
-      "  float ss[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f};"
-      "  RtSlot sl_d = {0}, sl_s = {0};"
-      "  sl_d.in_use = true; sl_d.dtype = DT_F32; sl_d.numel = 8; sl_d.host_ptr = sd;"
-      "  sl_s.in_use = true; sl_s.dtype = DT_F32; sl_s.numel = 16; sl_s.host_ptr = ss;"
-      "  CHK(\"wrapper small fwd\", rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 2, 2, 4, &out_h, ec, eb, sizeof(eb)));"
-      "  int fi = (int)out_h - 1;"
-      "  const float *fv = (const float *)st->slots[fi].host_ptr;"
-      "  CHK(\"wrapper small fwd vals\", st->slots[fi].numel == 14 && fv[0] == 1.0f && fv[4] == 1.0f && fv[5] == 2.0f && fv[6] == 0.0f && fv[7] == 2.0f && fv[11] == 2.0f && fv[12] == 2.0f && fv[13] == 0.0f);"
-      "  uint64_t bh = 0;"
-      "  CHK(\"wrapper small bwd\", rt_op_interact_dot_bwd(st, &st->slots[fi], &sl_d, &sl_s, 2, 2, 4, &bh, ec, eb, sizeof(eb)));"
-      "  int bi = (int)bh - 1;"
-      "  CHK(\"wrapper small bwd numel\", st->slots[bi].numel == 24);"
-      "  rt_free_slot_idx(st, bi); rt_free_slot_idx(st, fi);"
-      "  /* 2. Large multi-thread pool shape + INFINITY trapsafe path via actual C wrappers */"
-      "  int64_t B = 8, T = 17, D = 19, P = T * (T + 1) / 2, od = D + P, dn = B * D, sn = B * T * D, fn = B * od;"
-      "  float *de = (float *)malloc((size_t)dn * sizeof(float));"
-      "  float *sp = (float *)malloc((size_t)sn * sizeof(float));"
-      "  float *go = (float *)malloc((size_t)fn * sizeof(float));"
-      "  for (int64_t i = 0; i < dn; ++i) de[i] = (i % 19 == 0) ? INFINITY : (float)(i % 7) * 0.25f + 0.5f;"
-      "  for (int64_t i = 0; i < sn; ++i) sp[i] = (float)((i % 11) + 1) * 0.125f;"
-      "  for (int64_t i = 0; i < fn; ++i) go[i] = (i % od == 19) ? INFINITY : (float)((i % 5) + 1) * 0.25f;"
-      "  RtSlot sl_ld = {0}, sl_ls = {0}, sl_lg = {0};"
-      "  sl_ld.in_use = true; sl_ld.dtype = DT_F32; sl_ld.numel = dn; sl_ld.host_ptr = de;"
-      "  sl_ls.in_use = true; sl_ls.dtype = DT_F32; sl_ls.numel = sn; sl_ls.host_ptr = sp;"
-      "  sl_lg.in_use = true; sl_lg.dtype = DT_F32; sl_lg.numel = fn; sl_lg.host_ptr = go;"
-      "  CHK(\"wrapper large fwd trapsafe\", rt_op_interact_dot_fwd(st, &sl_ld, &sl_ls, B, T, D, &out_h, ec, eb, sizeof(eb)));"
-      "  fi = (int)out_h - 1;"
-      "  CHK(\"wrapper large fwd numel\", st->slots[fi].numel == fn);"
-      "  CHK(\"wrapper large bwd trapsafe\", rt_op_interact_dot_bwd(st, &sl_lg, &sl_ld, &sl_ls, B, T, D, &bh, ec, eb, sizeof(eb)));"
-      "  bi = (int)bh - 1;"
-      "  CHK(\"wrapper large bwd numel\", st->slots[bi].numel == dn + sn);"
-      "#if defined(__AVX512F__) || defined(__AVX2__)"
-      "  RtInteractFwdCtx tfc = {de, sp, (float *)st->slots[fi].host_ptr, B, T, D, P, od};"
-      "  for (int t = 0; t < 3; ++t) rt_interact_dot_fwd_worker_trapsafe(&tfc, t, 3);"
-      "#endif"
-      "  rt_free_slot_idx(st, bi); rt_free_slot_idx(st, fi);"
-      "  /* 3. Valid zero-dim fast paths */"
-      "  CHK(\"wrapper B=0 fwd\", rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 0, 2, 4, &out_h, ec, eb, sizeof(eb)));"
-      "  rt_free_slot_idx(st, (int)out_h - 1);"
-      "  CHK(\"wrapper T=0 D=0 bwd\", rt_op_interact_dot_bwd(st, &sl_d, &sl_d, &sl_s, 2, 0, 0, &bh, ec, eb, sizeof(eb)));"
-      "  rt_free_slot_idx(st, (int)bh - 1);"
-      "  /* 4. All 6 invalid/OOB/OOM rejection paths through rt_op_interact_dot_fwd & bwd */"
-      "  st->is_cuda = true;"
-      "  CHK(\"rej cuda fwd\", !rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 2, 2, 4, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  CHK(\"rej cuda bwd\", !rt_op_interact_dot_bwd(st, &sl_d, &sl_d, &sl_s, 2, 2, 4, &bh, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  st->is_cuda = false;"
-      "  CHK(\"rej stale fwd\", !rt_op_interact_dot_fwd(st, NULL, &sl_s, 2, 2, 4, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
-      "  CHK(\"rej stale bwd\", !rt_op_interact_dot_bwd(st, NULL, &sl_d, &sl_s, 2, 2, 4, &bh, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
-      "  sl_d.dtype = DT_BF16;"
-      "  CHK(\"rej dtype fwd\", !rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 2, 2, 4, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  sl_d.dtype = DT_F32;"
-      "  CHK(\"rej neg B fwd\", !rt_op_interact_dot_fwd(st, &sl_d, &sl_s, -1, 2, 4, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  CHK(\"rej ovf T bwd\", !rt_op_interact_dot_bwd(st, &sl_d, &sl_d, &sl_s, 2, 4294967296LL, 4, &bh, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  CHK(\"rej oob range fwd\", !rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 2, 2, 5, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_RANGE\") == 0);"
-      "  CHK(\"rej oob range bwd\", !rt_op_interact_dot_bwd(st, &sl_d, &sl_d, &sl_s, 2, 2, 4, &bh, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_RANGE\") == 0);"
-      "  g_fail_alloc = true;"
-      "  CHK(\"rej oom fwd\", !rt_op_interact_dot_fwd(st, &sl_d, &sl_s, 2, 2, 4, &out_h, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_OOM\") == 0);"
-      "  g_fail_alloc = false;"
-      "  if (st->pool.initialized) rt_pool_destroy(&st->pool);"
-      "  free(st); free(de); free(sp); free(go);"
-      "  printf(\"C7B_FP_TRAP_OK\\n\");"
-      "  return 0;"
-      "}"
-      "") "\n"))
+;; Linker inputs of the wrapper driver, with or without the trap-safe worker, which the C header has only for AVX2 and AVX-512.
+(def- wrapper-inputs! ((tmp str) (info str) (has-fe bool) (trapsafe bool)) -> (list str) (!fs !fs-ro !exec)
+  (als/link-args
+    (list (als/compile! tmp (if trapsafe "c7b_wrappers_simd" "c7b_wrappers")
+                        (cat (co/layout info "Slot" "RtSlot" (list "in_use" "dtype" "numel" "is_cuda" "host=host_ptr"))
+                             (co/layout info "State" "RtState" (list "is_cuda" "slots")) (co/number-leaf "state_size" (co/size-of info "RtState"))
+                             (trap-text has-fe)
+                             (if trapsafe
+                               "\n(extern-leaf trapsafe_worker \"c7w_trapsafe\" ((ctx i64) (tid i64) (n i64)) -> i64)\n"
+                               "\n(def- trapsafe_worker ((ctx i64) (tid i64) (n i64)) -> i64 (return 0))\n"))
+                        (list "base" "c7b_wrappers"))
+          (state-obj! tmp))
+    "c7w_main"))
 
-;; Compile-probes whether feenableexcept(0) compiles and links with -lm on this libc (glibc vs musl).
-(def- probe-feenableexcept-p ((cc str) (tmp str)) -> bool (!fs !exec)
-  (let* ((psrc (sh/path-join tmp "c7b_fe_probe.c"))
-         (pexe (sh/path-join tmp "c7b_fe_probe"))
-         (_w (write-file psrc "#define _GNU_SOURCE\n#include <fenv.h>\nint main(void){return feenableexcept(0)==-1;}\n"))
-         (rc (sh/exec-cmd (list cc "-std=c11" psrc "-o" pexe "-lm") "")))
-    (fx= (at rc 0) 0)))
+;; Whether a program with feenableexcept links with -lm on this libc (glibc has it, musl doesn't).
+(def- probe-feenableexcept-p ((cc str) (tmp str)) -> bool (!fs !fs-ro !exec)
+  (let ((o (als/compile! tmp "c7b_fe_probe"
+                         (cat (trap-text t) "(def c7w_probe_main () -> i64 (return (call-leaf c_feenableexcept (call-leaf can_trap))))\n") nil)))
+    (fx= (at (sh/exec-cmd (cons cc (append (als/link-args (list o) "c7w_probe_main") (list "-o" (sh/path-join tmp "c7b_fe_probe") "-lm")))
+                          "") 0) 0)))
 
-;; Compiles and executes one interact wrapper + FP-trap probe binary with optional extra flags.
-(def- run-fptrap-one! ((cc str) (extra (list str)) (tag str) (tmp str) (fsrc str)
+;; Whether the compiler targets AVX2 with these flags.
+(def- avx2-flags-p ((cc str) (extra (list str))) -> bool !exec
+  (s/contains (at (sh/exec-cmd (cons cc (append extra (list "-dM" "-E" "-x" "c" "/dev/null"))) "") 1) "#define __AVX2__ 1"))
+
+;; Compiles one build of the interact wrappers, links it with its driver and runs the checks and the FP-trap probe.
+(def- run-fptrap-one! ((cc str) (extra (list str)) (tag str) (tmp str) (info str)
                         (i-o str) (cmn-flags (list str)) (has-fptrap bool)) -> bool (!fs !fs-ro !exec)
   (let* ((fexe (sh/path-join tmp (cat "c7b_fptrap_" tag)))
-         (fe-flag (if has-fptrap (list "-DALIEN_C7B_HAS_FEENABLEEXCEPT") nil))
-         (argv (append (list cc "-std=c11" "-O2")
-                       (append extra
-                               (append fe-flag
-                                       (append (list "-ffp-contract=off" "-fno-fast-math"
-                                                     "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                                                     "-DALIEN_ML_HAVE_C7B_LEAVES" "-I." fsrc i-o)
-                                               (append cmn-flags (list "-o" fexe "-pthread" "-lm")))))))
+         (simd (avx2-flags-p cc extra))
+         (argv (append (list cc) extra (list (wrapper-object! cc extra tag tmp simd))
+                       (wrapper-inputs! tmp info has-fptrap simd)
+                       (cons i-o cmn-flags) (list (co/dead-strip) "-o" fexe "-pthread" "-ldl" "-lm")))
          (fc (sh/exec-cmd argv ""))
-         (_fc (chk! (cat "Gate 3B interact/FP-trap compile (" tag ") failed: " (at fc 2)) (fx= (at fc 0) 0)))
+         (_fc (chk! (cat "Gate 3B interact/FP-trap link (" tag ") failed: " (at fc 2)) (fx= (at fc 0) 0)))
          (fr (sh/exec-cmd (list fexe) "")))
     (chk! (cat "Gate 3B interact/FP-trap run (" tag ") failed: " (at fr 1) (at fr 2))
           (and (fx= (at fr 0) 0) (s/contains (at fr 1) "C7B_FP_TRAP_OK")))))
@@ -1632,31 +1190,35 @@
     (s/contains (read-file "/proc/cpuinfo") "avx2")
     nil))
 
-;; Runs Clang trapping-UBSan negative probe + leaf oracle + rt_interact_ops.h dispatch wrappers + alien_recsys_e2e.c callers.
-(def- run-clang-ubsan-legs! ((clang str) (tmp str) (ml-build str) (csrc str) (fsrc str) (i-o str) (r-o str)
+;; The only C text of this suite: a signed overflow, which has to be C to show that the sanitizer traps.
+(def- ub-probe () -> str "int main(void) {\n    volatile int x = 0x7fffffff;\n    return x + 1;\n}\n")
+
+;; The guard of C text must count lines inside one string and measure them, and must see two statements in a line.
+(def- check-c-guard! () -> bool
+  (chk! "C guard accepts the probe and 30 lines"
+        (and (equal (als/c-line-fault (ub-probe)) "") (equal (als/c-line-fault (s/repeat "x = 1;\n" 30)) "")
+             (equal (als/c-line-fault "for (i = 0; i < 9; ++i) f(i);\n") "")))
+  (chk! "C guard counts lines inside one string" (s/contains (als/c-line-fault (s/repeat "x = 1;\n" 31)) "31 lines"))
+  (chk! "C guard measures lines" (s/contains (als/c-line-fault (cat "x = 1;\n" (s/repeat "x" 101) "\n")) "101 characters"))
+  (chk! "C guard counts statements"
+        (and (s/contains (als/c-line-fault "x = 1; y = 2;\n") "more than one statement")
+             (s/contains (als/c-line-fault "for (;;) f(); g();\n") "more than one statement"))))
+
+;; Runs a deliberate Clang trapping-UBSan probe, then the C callers under it: the dispatch wrappers of rt_interact_ops.h and
+;; alien_recsys_e2e.c. The leaf oracle is not C and has nothing to instrument.
+(def- run-clang-ubsan-legs! ((clang str) (tmp str) (ml-build str) (info str) (i-o str) (r-o str)
                              (cmn-flags (list str)) (has-fptrap bool)) -> bool (!io !fs !fs-ro !exec)
   (let* ((ub-flags (list "-fsanitize=undefined" "-fno-sanitize-recover=all" "-fsanitize-trap=undefined"))
          ;; Deliberate UB probe verifying trapping-UBSan actually terminates non-zero on signed overflow.
-         (psrc (sh/path-join tmp "c7b_ub_probe.c"))
          (pexe (sh/path-join tmp "c7b_ub_probe"))
-         (_wp (write-file psrc "#include <limits.h>\nint main(void) { volatile int x = INT_MAX; return x + 1; }\n"))
+         (psrc (als/c-source! tmp "c7b_ub_probe.c" (ub-probe)))
          (prc (sh/exec-cmd (append (list clang "-std=c11" "-O1") ub-flags (list psrc "-o" pexe)) ""))
          (_pc (chk! (cat "Gate 3 Clang UBSan probe compile failed: " (at prc 2)) (fx= (at prc 0) 0)))
          (prr (sh/exec-cmd (list pexe) ""))
          (_pr (chk! "Gate 3 deliberate trapping-UBSan probe MUST trap (non-zero exit)" (not (fx= (at prr 0) 0))))
-         ;; 1. Leaf oracle + fuzz under Clang trapping-UBSan
-         (uexe (sh/path-join tmp "c7b_parity_ubsan"))
-         (urc (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g") ub-flags
-                                   (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                         csrc i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
-                                         (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" uexe "-lm")) ""))
-         (_uc (chk! (cat "Gate 3 Clang trapping-UBSan oracle compile failed: " (at urc 2)) (fx= (at urc 0) 0)))
-         (urr (sh/exec-cmd (list uexe) ""))
-         (_ur (chk! (cat "Gate 3 Clang trapping-UBSan oracle run failed: " (at urr 1) (at urr 2))
-                    (and (fx= (at urr 0) 0) (s/contains (at urr 1) "C7B_PARITY_FUZZ_OK"))))
-         ;; 2. C caller ext/ml/rt_interact_ops.h dispatch wrappers (rt_op_interact_dot_fwd/bwd + trapsafe + invalid dims)
-         (_uf (run-fptrap-one! clang (cons "-march=native" ub-flags) "clang_ubsan" tmp fsrc i-o cmn-flags has-fptrap))
-         ;; 3. C caller ext/ml/alien_recsys_e2e.c under Clang trapping-UBSan (--self-test-cpu + path-alias CLI)
+         ;; 1. C caller ext/ml/rt_interact_ops.h dispatch wrappers (rt_op_interact_dot_fwd/bwd + trapsafe + invalid dims)
+         (_uf (run-fptrap-one! clang (cons "-march=native" ub-flags) "clang_ubsan" tmp info i-o cmn-flags has-fptrap))
+         ;; 2. C caller ext/ml/alien_recsys_e2e.c under Clang trapping-UBSan (--self-test-cpu + path-alias CLI)
          (rexe (sh/path-join tmp "c7b_recsys_ubsan"))
          (rrc (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g") ub-flags
                                    (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
@@ -1679,22 +1241,19 @@
 (def- gate3-parity-ubsan-fptrap! ((cc str) (tmp str) (ml-build str) (host-objs (vec str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((i-o (at host-objs 0))
          (r-o (at host-objs 1))
-         (csrc (sh/path-join tmp "c7b_parity.c"))
          (exe (sh/path-join tmp "c7b_parity"))
-         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-report) "\n" (gate3-c-part2))))
-         (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                "-Wall" "-Wextra" "-Werror" csrc i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
-                                (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm") ""))
-         (_c (chk! (cat "Gate 3 compile failed: " (at rc 2)) (fx= (at rc 0) 0)))
+         (rc (sh/exec-cmd (append (cons cc (parity-inputs! tmp))
+                                  (list i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                        (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm")) ""))
+         (_c (chk! (cat "Gate 3 link failed: " (at rc 2)) (fx= (at rc 0) 0)))
          (rr (sh/exec-cmd (list exe) ""))
          (_r (chk! (cat "Gate 3 parity/fuzz failed: " (at rr 1) (at rr 2))
                    (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C7B_PARITY_FUZZ_OK"))))
          (common (rb/emit-ptx-overlays-into "." tmp "common"))
          (_cok (chk! (cat "emit common leaves failed: " (str (cdr common))) (eq (car common) 'ok)))
-         (host-flags (append (cdr common) (list "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
-                                               (sh/path-join ml-build "rt_w7_interact_leaves.o"))))
-         (fsrc (sh/path-join tmp "c7b_fptrap.c"))
-         (_wf (write-file fsrc (gate3-fptrap-c)))
+         (host-flags (append (cdr common) (list (sh/path-join ml-build "rt_w7_interact_leaves.o"))))
+         (info (co/debug-info! (wrapper-object! cc (list "-g") "layout" tmp nil)))
+         (_g (check-c-guard!))
          (un (sh/exec-cmd (list "uname" "-s") ""))
          (um (sh/exec-cmd (list "uname" "-m") ""))
          (is-linux (s/contains (at un 1) "Linux"))
@@ -1714,15 +1273,15 @@
     (let* ((legs1
              (if (stringp clang)
                (progn
-                 (run-clang-ubsan-legs! (str clang) tmp ml-build csrc fsrc i-o r-o host-flags has-fe)
-                 (append legs (list "Clang trapping-UBSan (probe+oracle+rt_interact_ops.h dispatch wrappers+alien_recsys_e2e.c)")))
+                 (run-clang-ubsan-legs! (str clang) tmp ml-build info i-o r-o host-flags has-fe)
+                 (append legs (list "Clang trapping-UBSan (probe+rt_interact_ops.h dispatch wrappers+alien_recsys_e2e.c)")))
                (progn
                  (print "[SKIP] Gate 3 Clang trapping-UBSan: clang not found on PATH")
                  legs)))
            (legs2
              (if (stringp vg)
                (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                        (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe)) "")))
+                                        (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe "memcheck")) "")))
                  (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
                        (and (fx= (at vr 0) 0) (s/contains (at vr 1) "C7B_PARITY_FUZZ_OK")))
                  (append legs1 (list "Valgrind Memcheck")))
@@ -1732,25 +1291,25 @@
            (legs3
              (if (stringp gcc)
                (progn
-                 (run-fptrap-one! (str gcc) (list "-march=native") "gcc_native" tmp fsrc i-o host-flags has-fe)
+                 (run-fptrap-one! (str gcc) (list "-march=native") "gcc_native" tmp info i-o host-flags has-fe)
                  (if has-avx2
                    (progn
-                     (run-fptrap-one! (str gcc) (list "-mavx2" "-mno-avx512f") "gcc_avx2" tmp fsrc i-o host-flags has-fe)
+                     (run-fptrap-one! (str gcc) (list "-mavx2" "-mno-avx512f") "gcc_avx2" tmp info i-o host-flags has-fe)
                      (append legs2 (list (if has-fe "GCC native+AVX2 SIGFPE FP-trap" "GCC native+AVX2 wrapper smoke"))))
                    (progn
                      (print "[SKIP] Gate 3 GCC AVX2 FP-trap: host CPU lacks x86-64 avx2")
                      (append legs2 (list (if has-fe "GCC native SIGFPE FP-trap" "GCC native wrapper smoke"))))))
                (progn
                  (print "[SKIP] Gate 3 GCC FP-trap: gcc not found on PATH (using fallback cc native)")
-                 (run-fptrap-one! cc (list "-march=native") "cc_native" tmp fsrc i-o host-flags has-fe)
+                 (run-fptrap-one! cc (list "-march=native") "cc_native" tmp info i-o host-flags has-fe)
                  (append legs2 (list (if has-fe "cc native SIGFPE FP-trap" "cc native wrapper smoke"))))))
            (legs4
              (if (stringp clang)
                (progn
-                 (run-fptrap-one! (str clang) (list "-march=native") "clang_native" tmp fsrc i-o host-flags has-fe)
+                 (run-fptrap-one! (str clang) (list "-march=native") "clang_native" tmp info i-o host-flags has-fe)
                  (if has-avx2
                    (progn
-                     (run-fptrap-one! (str clang) (list "-mavx2" "-mno-avx512f") "clang_avx2" tmp fsrc i-o host-flags has-fe)
+                     (run-fptrap-one! (str clang) (list "-mavx2" "-mno-avx512f") "clang_avx2" tmp info i-o host-flags has-fe)
                      (append legs3 (list (if has-fe "Clang native+AVX2 SIGFPE FP-trap" "Clang native+AVX2 wrapper smoke"))))
                    (progn
                      (print "[SKIP] Gate 3 Clang AVX2 FP-trap: host CPU lacks x86-64 avx2")
@@ -1765,55 +1324,17 @@
 ;; Gate 3C: production rs_report caller in ext/ml/alien_recsys_e2e.c
 ;; ---------------------------------------------------------------------------
 
-;; C probe that includes the production file, so it calls the static rs_report itself. Counters, times and byte counts differ,
-;; and samples and metrics are heap blocks of exact size, so Memcheck sees any access past them.
-(def- gate3-rs-report-c () -> str
-  (string-join
-    (list
-      "#define main rs_e2e_main"
-      "#include \"ext/ml/alien_recsys_e2e.c\""
-      "#undef main"
-      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL: rs_report %s\\n\", m); exit(1); } } while (0)"
-      "static RsEngine e;"
-      "static void *dup_exact(const void *p, size_t n) { void *q = malloc(n); CHK(\"malloc\", q != NULL); memcpy(q, p, n); return q; }"
-      "/* rs_report reorders samples in place, so every call gets its own copy. */"
-      "static bool report(const RsConfig *c, const double ms[3], const RsMetric *m, const double *samples, size_t n) {"
-      "  double *s = dup_exact(samples, n * sizeof(*samples));"
-      "  RsMetric *mc = dup_exact(m, RS_TASKS * sizeof(*m));"
-      "  bool ok = rs_report(&e, c, ms[0], ms[1], ms[2], mc, s);"
-      "  free(mc); free(s); return ok;"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  CHK(\"usage\", argc == 4);"
-      "  /* Case 1: distinct values. Task 1 has no positives, so its ne and cal are NaN; slot 18 is finite. */"
-      "  RsConfig c = {.steps = 4, .batch = 3, .gpu_count = 5, .out_json = argv[1]};"
-      "  const double t1[3] = {12.5, 1200, 360}, s1[4] = {8, 1, 4, 2};"
-      "  const RsMetric m1[RS_TASKS] = {"
-      "    {3, 4, 1.5, 1, {1, 3}}, {2.5, 8, 0.5, 0, {0, 8}}, {7.5, 28, 3, 1, {1, 2, 3, 4, 5, 6, 7}}};"
-      "  e.plan.bytes = 123456789; e.plan.batch_bytes = 7654321; e.fp8 = true;"
-      "  CHK(\"case 1\", report(&c, t1, m1, s1, 4));"
-      "  /* An existing output file is refused; the caller checks that its bytes did not change. */"
-      "  c.steps = 2;"
-      "  CHK(\"existing output accepted\", !report(&c, t1, m1, s1, 4));"
-      "  c.steps = 4; c.out_json = NULL;"
-      "  CHK(\"case 1 stdout\", report(&c, t1, m1, s1, 4));"
-      "  /* Case 2: NaN start, zero wall time, a NaN sample, an infinite loss and a task without samples (slot 18 is NaN). */"
-      "  c = (RsConfig){.steps = 5, .batch = 2, .gpu_count = 7, .out_json = argv[2]};"
-      "  const double t2[3] = {NAN, 0, 5}, s2[5] = {NAN, 6, 1, 5, 3};"
-      "  const RsMetric m2[RS_TASKS] = {"
-      "    {INFINITY, 8, 5, 2, {2, 6}}, {6.5, 16, 12, 7, {7, 1, 2, 1, 3, 1, 1}}, {0, 0, 0, 0, {0}}};"
-      "  e.plan.bytes = 2000000000; e.plan.batch_bytes = 3000000; e.fp8 = false;"
-      "  CHK(\"case 2\", report(&c, t2, m2, s2, 5));"
-      "  /* Rejected inputs return false before any output file exists. */"
-      "  c.out_json = argv[3]; c.steps = 0;"
-      "  CHK(\"zero steps accepted\", !report(&c, t2, m2, s2, 5));"
-      "  c.steps = 5; e.plan.bytes = (size_t)1 << 59;"
-      "  CHK(\"2^59 plan bytes accepted\", !report(&c, t2, m2, s2, 5));"
-      "  struct stat st;"
-      "  CHK(\"rejected input created a file\", stat(argv[3], &st) != 0 && errno == ENOENT);"
-      "  puts(\"C7B_RS_REPORT_OK\"); return 0;"
-      "}"
-      "") "\n"))
+;; Linker inputs of the driver w20_pure_drivers/c7b_report_caller.als. The debug information of the production object gives it the
+;; layouts of the engine and configuration records, and says that its metric records have the right size.
+(def- report-inputs! ((tmp str) (info str)) -> (list str) (!fs !fs-ro !exec)
+  (chk! "RsMetric layout" (and (fx= (co/size-of info "RsMetric") 88) (fx= (co/offset-of info "RsMetric" "classes") 32)))
+  (als/link-args
+    (list (als/compile! tmp "c7b_report_caller"
+                        (cat (co/layout info "Engine" "RsEngine" (list "bytes=plan.bytes" "batch_bytes=plan.batch_bytes" "fp8"))
+                             (co/layout info "Config" "RsConfig" (list "steps" "batch" "gpu_count" "out_json")))
+                        (list "base" "c7b_report_caller"))
+          (state-obj! tmp))
+    "rsr_main"))
 
 ;; Complete Case 1 document: hbm = 123456789 * 5 / 1e9, cpu = 360 / 1200, ne = losses / class entropy.
 (def- rs-report-want-1 () -> str
@@ -1835,7 +1356,8 @@
 (def- run-rs-report-probe! ((tag str) (pre (list str)) (exe str) (tmp str)) -> bool (!fs-ro !exec)
   (let* ((j1 (sh/path-join tmp (cat "rs_report_1_" tag ".json")))
          (j2 (sh/path-join tmp (cat "rs_report_2_" tag ".json")))
-         (r (sh/exec-cmd (append pre (list exe j1 j2 (sh/path-join tmp (cat "rs_report_3_" tag ".json")))) ""))
+         (r (sh/exec-cmd (append pre (cons exe (cons j1 (cons j2 (cons (sh/path-join tmp (cat "rs_report_3_" tag ".json"))
+                                                                        (if (null pre) nil (list "memcheck"))))))) ""))
          (_r (chk! (cat "Gate 3C rs_report probe (" tag ") rc=" (str (at r 0)) ": " (at r 2)) (fx= (at r 0) 0)))
          (g1 (read-file j1))
          (g2 (read-file j2)))
@@ -1844,21 +1366,25 @@
     (chk! (cat "Gate 3C rs_report stdout (" tag ") got: " (at r 1))
           (equal (at r 1) (cat (rs-report-want-1) "C7B_RS_REPORT_OK\n")))))
 
-;; Compiles the rs_report probe with the production defines and leaf objects plus extra flags; returns the binary path.
-(def- build-rs-report-probe! ((cc str) (tag str) (extra (list str)) (tmp str) (ml-build str) (r-o str)) -> str (!fs !exec)
-  (let* ((src (sh/path-join tmp "c7b_rs_report.c"))
-         (exe (sh/path-join tmp (cat "c7b_rs_report_" tag)))
-         (_w (write-file src (gate3-rs-report-c)))
+;; Compiles ext/ml/alien_recsys_e2e.c with the production defines and extra flags. rs_report is static and has one caller, so
+;; the flags must keep it.
+(def- rs-report-object! ((cc str) (tag str) (extra (list str)) (tmp str) (ml-build str)) -> str (!fs !exec)
+  (co/c-object! tmp (cat "c7b_rs_report_" tag) cc
+                (append (list "-std=c11" "-g" "-pedantic-errors" "-Wno-overlength-strings" "-Wall" "-Wextra" "-Werror"
+                              "-ffp-contract=off" "-fno-fast-math")
+                        (append (co/static-flags cc "-O2") extra)
+                        (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                              "-DALIEN_ML_HAVE_W4E_LEAVES" "-Dmain=rs_e2e_main" "-I." (cat "-I" ml-build)))
+                "ext/ml/alien_recsys_e2e.c" (list "rsr_report=rs_report")))
+
+;; Links such an object with the driver and the leaves; returns the binary path.
+(def- link-rs-report-probe! ((cc str) (tag str) (extra (list str)) (tmp str) (ml-build str) (obj str) (srcs (list str)) (r-o str)) -> str !exec
+  (let* ((exe (sh/path-join tmp (cat "c7b_rs_report_" tag)))
          (rc (sh/exec-cmd
-               (append (list cc "-std=c11" "-g" "-pedantic-errors" "-Wno-overlength-strings" "-Wall" "-Wextra" "-Werror"
-                             "-ffp-contract=off" "-fno-fast-math")
-                       (append extra
-                               (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                     "-DALIEN_ML_HAVE_W4E_LEAVES" "-pthread" "-I." (cat "-I" ml-build) src
-                                     (sh/path-join ml-build "rt_recsys_e2e_leaves.o")
-                                     (sh/path-join ml-build "rt_recsys_math_leaves.o")
-                                     (sh/path-join ml-build "rt_ckpt_e2e_leaves.o") r-o "-lm" "-ldl" "-o" exe))) "")))
-    (chk! (cat "Gate 3C rs_report probe compile (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
+               (append (cons cc extra) (cons obj srcs)
+                       (list (sh/path-join ml-build "rt_recsys_e2e_leaves.o") (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                             (sh/path-join ml-build "rt_ckpt_e2e_leaves.o") r-o "-pthread" "-lm" "-ldl" "-o" exe)) "")))
+    (chk! (cat "Gate 3C rs_report probe link (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
     exe))
 
 ;; Calls the production rs_report under GCC stack protector, Valgrind Memcheck and Clang trapping-UBSan.
@@ -1866,7 +1392,10 @@
   (let* ((gcc (sh/which "gcc"))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind"))
-         (ssp (build-rs-report-probe! (if (stringp gcc) (str gcc) cc) "ssp" (list "-O2" "-fstack-protector-all") tmp ml-build r-o)))
+         (cc1 (if (stringp gcc) (str gcc) cc))
+         (obj (rs-report-object! cc1 "ssp" (list "-fstack-protector-all") tmp ml-build))
+         (srcs (report-inputs! tmp (co/debug-info! obj)))
+         (ssp (link-rs-report-probe! cc1 "ssp" nil tmp ml-build obj srcs r-o)))
     (chk! "Gate 3C rs_report probe must call __stack_chk_fail" (s/contains (read-file ssp) "__stack_chk_fail"))
     (run-rs-report-probe! "ssp" nil ssp tmp)
     (if (stringp vg)
@@ -1875,10 +1404,9 @@
                                                "--show-leak-kinds=all" "--errors-for-leak-kinds=all")) ssp tmp)
       (print "[SKIP] Gate 3C Valgrind Memcheck: valgrind not found on PATH"))
     (if (stringp clang)
-      (run-rs-report-probe! "ubsan" nil
-                            (build-rs-report-probe! (str clang) "ubsan"
-                                                    (list "-O1" "-fsanitize=undefined" "-fno-sanitize-recover=all"
-                                                          "-fsanitize-trap=undefined") tmp ml-build r-o) tmp)
+      (let* ((ub (list "-fsanitize=undefined" "-fno-sanitize-recover=all" "-fsanitize-trap=undefined"))
+             (uo (rs-report-object! (str clang) "ubsan" ub tmp ml-build)))
+        (run-rs-report-probe! "ubsan" nil (link-rs-report-probe! (str clang) "ubsan" ub tmp ml-build uo srcs r-o) tmp))
       (print "[SKIP] Gate 3C Clang trapping-UBSan: clang not found on PATH"))
     (print (cat "[OK] Gate 3C: production rs_report exact JSON (2 cases + stdout) + 3 rejections under "
                 (if (stringp gcc) "GCC" "cc") " stack protector"
@@ -2013,7 +1541,7 @@
   (let ((hit (string-find txt pat pos)))
     (if (fx< hit 0) acc (count-occ txt pat (fx+ hit (len pat)) (fx+ acc 1)))))
 
-;; Builds each planted fault for the host, links it with the Gate 3 oracle object, and requires a failed report check.
+;; Builds each planted fault for the host, links it with the Gate 3 oracle, and requires a failed report check.
 ;; A mutant that does not build is an error, not a kill.
 (def- kill-mutants! ((ms (list (vec str))) (i i64) (cc str) (tmp str) (leaf str) (host (vec any))
                      (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -2034,7 +1562,7 @@
       (print (cat "  [KILLED] " nm " -> " (s/trim (at rr 2))))
       (kill-mutants! (cdr ms) (fx+ i 1) cc tmp leaf host objs))))
 
-;; Runs every planted fault against the c7b_parity.c oracle written by Gate 3.
+;; Runs every planted fault against the Gate 3 oracle.
 (def- gate5-report-mutants! ((cc str) (tmp str) (ml-build str) (i-o str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
          (um (sh/exec-cmd (list "uname" "-m") ""))
@@ -2047,11 +1575,10 @@
                (is-mac (if is-arm 16777228 16777223))
                (is-arm 183)
                (t 62))))
-         (po (sh/path-join tmp "c7b_parity.o"))
-         (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-c" (sh/path-join tmp "c7b_parity.c") "-o" po) ""))
-         (_c (chk! (cat "Gate 5 oracle compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
          (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln") host
-                           (list po i-o (sh/path-join ml-build "rt_recsys_math_leaves.o") (sh/path-join ml-build "rt_w7_interact_leaves.o")))))
+                           (append (parity-inputs! tmp)
+                                   (list i-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                         (sh/path-join ml-build "rt_w7_interact_leaves.o"))))))
     (print (cat "[OK] Gate 5: " (str n) "/" (str (len (report-mutants))) " planted report-packing faults killed"))
     t))
 
@@ -2070,7 +1597,7 @@
          (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
          (_cc (chk! "C11 compiler required" (stringp cc)))
          (tr (xa-try (lambda ()
-                       (gate1-fail-closed! (str cc) tmp)
+                       (gate1-fail-closed! (str cc))
                        (let ((host-objs (gate2-bootstrap-and-binary-audit! tmp ml-build)))
                          (gate3-parity-ubsan-fptrap! (str cc) tmp ml-build host-objs)
                          (gate3-rs-report-caller! (str cc) tmp ml-build (at host-objs 1))

@@ -1,13 +1,14 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/ffi/host_leaves/m18_parquet_programs_fs_test.aln -- Parquet and Arrow reader programs.
 ;;;
-;;; rt_parquet_ops.h carries out the operations of pqw_window, pqw_footer, pqa_open and pqa_batch. A test runtime hashes every
-;;; read, allocation, tensor, reply, errno and FP flag. The golden digests were captured from the C reader that these
+;;; rt_parquet_ops.h carries out the operations of pqw_window, pqw_footer, pqa_open and pqa_batch. A test runtime in Typed Alien-S
+;;; (w20_pure_drivers/pq_*.als) hashes every read, allocation, tensor, reply, errno and FP flag. The golden digests were captured from the C reader that these
 ;;; programs replaced.
 ;;;   Gate 1: random files and requests, with interrupted, short and failing calls and damaged bytes. Then every
 ;;;           read, allocation and tensor fails in turn, every byte changes after the open and files are cut at
 ;;;           every length. Files no writer makes follow: long page headers, false offsets, counts and totals.
-;;;   Gate 2: the same with every heap block ending at an unreadable page, under Clang ASan + UBSan and Valgrind
+;;;   Gate 2: the same with every heap block ending at an unreadable page, with Clang ASan + UBSan on the C reader, and under
+;;;           Valgrind
 ;;;   Gate 3: programs entered with empty records, without the step they asked for, or with changed records must refuse
 ;;;           or go on, never trap, hang or report success for work that was not done
 ;;;   Gate 4: planted faults in the leaves and in the C executor must all change the result
@@ -15,549 +16,48 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import w20_pure_drivers.als_build :as als)
+(import w20_pure_drivers.c_object :as co)
 
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_parquet_programs_fs_test FAIL: " label))))
 
 ;; ---------------------------------------------------------------------------
-;; C harness
+;; Harness
 ;; ---------------------------------------------------------------------------
 
-;; The runtime around the reader: an in-memory file, fault injection and a trace of every side effect.
-(def- c-env () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <assert.h>"
-      "#include <errno.h>"
-      "#include <fenv.h>"
-      "#include <float.h>"
-      "#include <inttypes.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <setjmp.h>"
-      "#include <signal.h>"
-      "#include <stdarg.h>"
-      "#include <stdbool.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/mman.h>"
-      "#include <sys/stat.h>"
-      "#include <sys/time.h>"
-      "#include <unistd.h>"
-      "#define RT_NOINLINE __attribute__((noinline))"
-      "#define ALIEN_ML_HAVE_W7A_LEAVES 1"
-      "typedef enum { DT_F32 = 0, DT_F64 = 1, DT_I32 = 2, DT_I64 = 4 } RtDtype;"
-      "typedef enum { FP_MUR32 = 0, FP_MUR128 = 1, FP_XXH64 = 2 } FpHash;"
-      "typedef struct { double fill, lo, hi, center, denom; bool log, norm; } FpDenseCol;"
-      "typedef struct { void *host_ptr; size_t bytes; } RtSlot;"
-      "typedef struct { bool is_cuda; RtSlot slots[256]; } RtState;"
-      "typedef struct { int unused; } RtPathRef;"
-      "static const void *g_rt_reg_owner;"
-      "/* The file under test and the faults to inject: every n-th read interrupted or short, or one failing call. */"
-      "static uint8_t *g_file; static size_t g_len; static off_t g_size;"
-      "static int g_eintr, g_short, g_eio_at, g_eof_at, g_oom_at, g_slot_at, g_reads, g_allocs;"
-      "static long g_live; static uint64_t g_trace; static char g_reply[20000];"
-      "static uint64_t mix(uint64_t h, uint64_t x) { h = (h ^ x) * UINT64_C(0x9E3779B97F4A7C15); return h ^ (h >> 29); }"
-      "static uint64_t mixb(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; h = mix(h, n); for (size_t i = 0; i < n; ++i) h = mix(h, b[i]); return h; }"
-      "static void ev(uint64_t k, uint64_t a, uint64_t b) { g_trace = mix(mix(mix(g_trace, k), a), b); }"
-      "static uint32_t fp_le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }"
-      "static uint64_t fp_le64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }"
-      "static float rt_f32_from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
-      "static double rt_f64_from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }"
-      "#ifdef GUARD"
-      "/* Every heap block ends at an unreadable page. A header page in front holds its sizes. */"
-      "static size_t g_page(void) { static size_t pg; if (!pg) { const long v = sysconf(_SC_PAGESIZE); assert(v > 0); pg = (size_t)v; } return pg; }"
-      "static size_t *g_head(void *p) { return (size_t *)(((uintptr_t)p & ~(uintptr_t)(g_page() - 1)) - g_page()); }"
-      "static void *g_realloc(void *p, size_t n) {"
-      "    const size_t pg = g_page(), room = ((n + pg - 1) & ~(pg - 1)) + 2 * pg;"
-      "    uint8_t *m = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *q = m + room - pg - n;"
-      "    assert(m != MAP_FAILED && !mprotect(m + room - pg, pg, PROT_NONE));"
-      "    memset(m + pg, 0xA5, room - 2 * pg); ((size_t *)(void *)m)[0] = n; ((size_t *)(void *)m)[1] = room;"
-      "    if (p) { size_t *o = g_head(p); memcpy(q, p, o[0] < n ? o[0] : n); munmap(o, o[1]); }"
-      "    return q;"
-      "}"
-      "static void g_free(void *p) { if (p) { size_t *o = g_head(p); munmap(o, o[1]); } }"
-      "#else"
-      "#define g_realloc realloc"
-      "#define g_free free"
-      "#endif"
-      "static void *h_realloc(void *p, size_t n) {"
-      "    ev(1, p != NULL, n);"
-      "    if (++g_allocs == g_oom_at) { errno = ENOMEM; return NULL; }"
-      "    void *q = g_realloc(p, n); assert(q); g_live += p == NULL; return q;"
-      "}"
-      "static void h_free(void *p) { g_live -= p != NULL; g_free(p); }"
-      "static ssize_t h_pread(int fd, void *b, size_t n, off_t at) {"
-      "    assert(fd == 77); ev(2, (uint64_t)at, n); ++g_reads;"
-      "    if (g_eintr && g_reads % g_eintr == 0) { errno = EINTR; return -1; }"
-      "    if (g_reads == g_eio_at) { errno = EIO; return -1; }"
-      "    if (g_reads == g_eof_at || (size_t)at >= g_len) return 0;"
-      "    if (n > g_len - (size_t)at) n = g_len - (size_t)at;"
-      "    if (g_short && n > 1) n = 1 + (n - 1) / (size_t)g_short;"
-      "    memcpy(b, g_file + at, n); return (ssize_t)n;"
-      "}"
-      "static int h_fstat(int fd, struct stat *sb) { (void)fd; memset(sb, 0, sizeof(*sb)); sb->st_mode = S_IFREG; sb->st_size = g_size; return 0; }"
-      "static int h_close(int fd) { ev(3, (uint64_t)fd, 0); return 0; }"
-      "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t n, bool cu, uint64_t *h, char *eb, size_t es) {"
-      "    (void)cu; (void)eb; (void)es; size_t w = dt == DT_F32 || dt == DT_I32 ? 4 : 8; int s = 0;"
-      "    ev(4, dt, (uint64_t)n);"
-      "    if (g_slot_at && --g_slot_at == 0) return -1;"
-      "    while (st->slots[s].host_ptr) ++s;"
-      "    st->slots[s].host_ptr = calloc((size_t)(n ? n : 1), w); st->slots[s].bytes = (size_t)n * w; *h = (uint64_t)s + 1; return s;"
-      "}"
-      "static void rt_free_slot_idx(RtState *st, int s) { ev(5, (uint64_t)s, 0); free(st->slots[s].host_ptr); st->slots[s] = (RtSlot){0}; }"
-      "static bool rt_pg_resolve(RtState *st, const char *p, bool wr, RtPathRef *r, const char **c, const char **m) {"
-      "    (void)st; (void)p; (void)wr; (void)r; (void)c; (void)m; return true;"
-      "}"
-      "static int rt_pg_open_read(const RtPathRef *r) { (void)r; return 77; }"
-      "static void rt_pg_release(RtPathRef *r) { (void)r; }"
-      "static void send_err(int fd, uint64_t r, int at, const char *c, const char *m) { (void)fd; (void)r; (void)at; snprintf(g_reply, sizeof(g_reply), \"ERR %s %s\", c, m); }"
-      "static void send_ok(int fd, uint64_t r, const char *p) { (void)fd; (void)r; snprintf(g_reply, sizeof(g_reply), \"OK %s\", p ? p : \"\"); }"
-      "static void send_ok_u64(int fd, uint64_t r, uint64_t v) { (void)fd; (void)r; snprintf(g_reply, sizeof(g_reply), \"OK %\" PRIu64, v); }"
-      "/* A stand-in without a math library: its digits differ between hosts. */"
-      "static double h_log1p(double x) { return x / (x + 2); }"
-      "#define pread h_pread"
-      "#define fstat h_fstat"
-      "#define close h_close"
-      "#define malloc(n) h_realloc(NULL, n)"
-      "#define realloc h_realloc"
-      "#define free h_free"
-      "#define log1p h_log1p"
-      "#ifdef PROBE"
-      "#define pqw_window h_window"
-      "#define pqw_footer h_footer"
-      "#define pqa_open h_open"
-      "#define pqa_batch h_batch"
-      "#endif"
-      "#include HDR"
-      "#undef pqw_window"
-      "#undef pqw_footer"
-      "#undef pqa_open"
-      "#undef pqa_batch"
-      "#undef pread"
-      "#undef fstat"
-      "#undef close"
-      "#undef malloc"
-      "#undef realloc"
-      "#undef free"
-      "#undef log1p")
-    "\n"))
+;; Typed Alien-S parts of the harness: a test runtime around the reader, a Parquet writer, requests with faults and files
+;; that no writer makes, and records that the C executor never produces.
+(def- harness-parts () -> (list str) (list "base" "symbols" "pq_env" "pq_gen" "pq_drive" "pq_probe"))
 
-;; Hostile and stale records for the programs, which the C executor never produces.
-(def- c-probe () -> str
-  (string-join
-    (list
-      "#ifdef PROBE"
-      "extern PqStep pqw_window, pqw_footer, pqa_open, pqa_batch;"
-      "/* Enter the programs again with copies of their live records after changing a few words or lengths. They must return:"
-      " * a trap, a read outside a buffer or an endless loop raises a signal. The copies leave the traced run unchanged. */"
-      "static sigjmp_buf g_jump; static uint64_t g_seed = 1; static int g_probe;"
-      "static uint64_t draw(uint64_t n) { g_seed = g_seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407); return (g_seed >> 33) % n; }"
-      "static void on_signal(int s) { siglongjmp(g_jump, s); }"
-      "static void changed(uint8_t *p, size_t n, uint64_t k) {"
-      "    static const uint64_t odd[] = {0, 1, 2, 3, 7, 8, 31, 63, 64, 65, 65536, 8388609, UINT64_C(1) << 31, UINT64_C(1) << 32, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX, UINT64_MAX - 4};"
-      "    while (k--) {"
-      "        uint64_t v; size_t at = draw(n / 8) * 8; memcpy(&v, p + at, 8); uint64_t how = draw(5);"
-      "        v = how == 0 ? v + draw(9) - 4 : how == 1 ? v ^ (UINT64_C(1) << draw(64)) : how == 2 ? draw(100) : odd[draw(sizeof(odd) / 8)]; memcpy(p + at, &v, 8);"
-      "    }"
-      "}"
-      "static uint8_t *copied(const uint8_t *p, int64_t n) { uint8_t *q = g_realloc(NULL, (size_t)n + 1); if (n) memcpy(q + 1, p, (size_t)n); return q; }"
-      "typedef struct { uint8_t *rd, *w, *g; const uint8_t *b[3]; int64_t rn, wn, n[4]; } Entry;"
-      "/* Returns the signal that ended the call, or 0. The timer counts CPU time. */"
-      "static int entered(PqStep *f, const Entry *e, int64_t *rc) {"
-      "    static const struct itimerval on = {{0, 0}, {2, 0}}, off = {{0, 0}, {0, 0}}; int sig = sigsetjmp(g_jump, 1);"
-      "    if (!sig) { setitimer(ITIMER_VIRTUAL, &on, NULL); *rc = f(e->rd, e->rn, e->w, e->wn, e->b[0], e->n[0], e->b[1], e->n[1], e->b[2], e->n[2], e->g, e->n[3]); }"
-      "    setitimer(ITIMER_VIRTUAL, &off, NULL); return sig;"
-      "}"
-      "static void probe(const char *name, PqStep *f, const Entry *live) {"
-      "    static const int64_t states[] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 29, 30, 31, 32, 33, 99, INT64_MIN, INT64_MAX};"
-      "    for (int i = 0; i < g_probe; ++i) {"
-      "        uint8_t *rd = copied(live->rd, live->rn), *w = copied(live->w, live->wn), *g = copied(live->g, live->n[3]); Entry e = *live; int64_t rc;"
-      "        e.rd = rd + 1; e.w = w + 1; e.g = g + 1; if (draw(3) == 0) memcpy(e.w, &states[draw(26)], 8);"
-      "        switch (draw(4)) {"
-      "        case 0: changed(e.w, 464, 1 + draw(3)); break;"
-      "        case 1: changed(e.w, 1300, 1 + draw(3)); break;"
-      "        case 2: changed(e.rd, 72, 1 + draw(2)); break;"
-      "        default: changed(e.rd + 6728 + draw(3) * 376, 376, 1 + draw(3));"
-      "        }"
-      "        if (draw(3) == 0) { uint64_t k = draw(4); int64_t n = draw(3) ? (int64_t)draw((uint64_t)e.n[k] + 1) : -(int64_t)draw(2); if (k < 3) e.b[k] += n < 0 ? 0 : e.n[k] - n; e.n[k] = n; }"
-      "        if (e.n[3] == 0) e.g = NULL;"
-      "        int sig = entered(f, &e, &rc); if (sig) { printf(\"PROBE signal %d in %s\\n\", sig, name); exit(3); }"
-      "        g_free(rd); g_free(w); g_free(g);"
-      "    }"
-      "}"
-      "/* Enter a program with one word of its live record set to v, at offset at in the work record. */"
-      "static int64_t spoiled(PqStep *f, const Entry *live, size_t at, uint64_t v) {"
-      "    uint8_t *rd = copied(live->rd, live->rn), *w = copied(live->w, live->wn), *g = copied(live->g, live->n[3]); Entry e = *live; int64_t rc = 0;"
-      "    e.rd = rd + 1; e.w = w + 1; e.g = e.n[3] ? g + 1 : NULL; memcpy(e.w + at, &v, 8); int sig = entered(f, &e, &rc); g_free(rd); g_free(w); g_free(g); return sig ? 1000 + sig : rc;"
-      "}"
-      "static void refused(const char *name, uint64_t state, const char *why, int64_t rc) { if (rc != -1) { printf(\"PROBE %s state %d, %s: %d\\n\", name, (int)state, why, (int)rc); exit(3); } }"
-      "/* Live records with a state that no program stores, without the address of a loaded buffer, or with another page size or"
-      " * message kind. */"
-      "static uint64_t g_states[4]; /* bit s: a program was entered in state s */"
-      "static void misplaced(const char *name, PqStep *f, const Entry *live) {"
-      "    static const uint64_t bad[] = {7, 9, 13, 14, 31, 33, 99, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX}; uint64_t q[62]; memcpy(q, live->w, sizeof(q)); const uint64_t s = q[0];"
-      "    g_states[f == pqa_open ? 0 : f == pqw_window ? 1 : f == pqw_footer ? 2 : 3] |= UINT64_C(1) << s;"
-      "    for (int i = 0; i < 10; ++i) refused(name, s, \"wrong state\", spoiled(f, live, 0, bad[i]));"
-      "    static const uint64_t others[2][5] = {{29, 30, 32, 28, 34}, {0, 1, 2, 3, 15}}; /* the states of the other Arrow program */"
-      "    if (f == pqa_open || f == pqa_batch) for (int i = 0; i < 5; ++i) refused(name, s, \"state of the other program\", spoiled(f, live, 0, others[f == pqa_batch][i]));"
-      "    if (f == pqa_batch) { uint8_t *rd = copied(live->rd, live->rn); Entry e = *live; e.rd = rd + 1; memset(e.rd, 0, 8); refused(name, s, \"no Arrow file\", spoiled(f, &e, 0, s)); g_free(rd); }"
-      "    if ((f == pqw_window && s == 2) || (f == pqa_open && (s == 3 || s == 12)) || (f == pqa_batch && (s == 12 || (s == 32 && q[13])))) refused(name, s, \"no buffer address\", spoiled(f, live, 17 * 8, 0));"
-      "    if (f == pqw_window && s == 2 && q[31]) refused(name, s, \"wrong page size\", spoiled(f, live, 31 * 8, q[31] - 1));"
-      "    if ((f == pqa_open && s == 15) || (f == pqa_batch && s == 32)) refused(name, s, \"wrong message\", spoiled(f, live, offsetof(PqWork, page) + 16, 1));"
-      "}"
-      "/* Enter a program again without doing what it asked for: it must not report success. After a read or a page that did not"
-      " * happen it must fail, even if an older buffer has the right length. A page that was not inflated leaves no trace in the record. */"
-      "static void skipped(const char *name, PqStep *f, const Entry *live, int64_t op) {"
-      "    PqWork q; memcpy(&q, live->w, offsetof(PqWork, page)); Entry e = *live; uint8_t *old = NULL;"
-      "    if (op == PQ_FILL && q.n) { size_t n = q.keep + q.n; old = g_realloc(NULL, n); memset(old, 0, n); e.b[q.buf] = old; e.n[q.buf] = (int64_t)n; }"
-      "    int64_t rc = spoiled(f, &e, 0, q.state); if (old) { g_free(old); refused(name, q.state, \"skipped read\", rc); }"
-      "    if (op == PQ_DECODE) refused(name, q.state, \"skipped page\", rc);"
-      "    if ((rc == 0 && op != PQ_INFLATE && !(op == PQ_FILL && !q.n)) || rc > 1000) refused(name, q.state, \"skipped operation\", rc);"
-      "}"
-      "#define PROBED(name, real) \\"
-      "    int64_t name(uint8_t *rd, int64_t rn, uint8_t *w, int64_t wn, const uint8_t *a, int64_t an, const uint8_t *b, int64_t bn, const uint8_t *c, int64_t cn, uint8_t *g, int64_t gn) { \\"
-      "        Entry e = {rd, w, g, {a, b, c}, rn, wn, {an, bn, cn, gn}}; if (g_probe) probe(#real, real, &e); if (g_probe == 1) misplaced(#real, real, &e); \\"
-      "        int64_t op = real(rd, rn, w, wn, a, an, b, bn, c, cn, g, gn); if (g_probe && op > 0) skipped(#real, real, &e, op); \\"
-      "        return op; \\"
-      "    }"
-      "PROBED(h_window, pqw_window)"
-      "PROBED(h_footer, pqw_footer)"
-      "PROBED(h_open, pqa_open)"
-      "PROBED(h_batch, pqa_batch)"
-      "/* Empty records with empty inputs are refused in every state. Each buffer ends at an unreadable page. */"
-      "static void empties(void) {"
-      "    size_t rn = offsetof(PqReader, buf); uint8_t *rd = g_realloc(NULL, rn), *meta = g_realloc(NULL, sizeof(PqMetaWork)), *page = g_realloc(NULL, sizeof(PqWork)), *none = g_realloc(NULL, 0);"
-      "    uint64_t arrow, cols, then; PqStep *const f[] = {pqa_open, pqw_footer, pqw_window, pqa_batch};"
-      "    for (int64_t s = -1; s < 40; ++s) for (int k = 0; k < 4; ++k) for (int v = 0; v < 32; ++v) {"
-      "        uint8_t *w = k == 2 ? page : meta; size_t wn = k == 2 ? sizeof(PqWork) : sizeof(PqMetaWork); memset(rd, 0, rn); memset(w, 0, wn);"
-      "        arrow = v & 1; cols = v >> 1 & 1; then = (const uint64_t[]){0, 13, 14, 31}[v >> 3]; memcpy(w, &s, 8); memcpy(w + 232, &then, 8);"
-      "        memcpy(rd, &arrow, 8); memcpy(rd + offsetof(PqReader, cols), &cols, 8); rd[offsetof(PqReader, decode) + offsetof(PqDecode, initialized)] = v >> 2 & 1;"
-      "        assert(f[k](rd, (int64_t)rn, w, (int64_t)wn, none, 0, none, 0, none, 0, NULL, 0) == -1); assert(!rd[offsetof(PqReader, decode) + offsetof(PqDecode, ready)]);"
-      "    }"
-      "    for (uint64_t phase = 1; phase < 4; ++phase) { PqPage *p = g_realloc(NULL, sizeof(*p)); memset(p, 0, sizeof(*p)); memcpy((uint8_t *)p + 96 + 18 * 8, &phase, 8); assert(pqw_decode_page((uint8_t *)p, sizeof(*p), none, 0, none, 0, none, 0, none, 0, none, 0, none, 0, none, 0) == 1); g_free(p); }"
-      "    g_free(rd); g_free(meta); g_free(page); g_free(none);"
-      "}"
-      "/* Unknown states, stale records and a short group table are refused, not run. */"
-      "static void refusals(void) {"
-      "    static uint8_t rd[sizeof(PqReader)], w[sizeof(PqMetaWork)]; static const int64_t bad[] = {-1, 4, 9, 16, 29, 33, 99, INT64_MIN, INT64_MAX};"
-      "    uint64_t *r = (uint64_t *)(void *)rd, *q = (uint64_t *)(void *)w; const uint8_t *none = (const uint8_t *)\"\"; uint8_t g[512];"
-      "    #define ENTER(f, gn) f(rd, offsetof(PqReader, buf), w, sizeof(w), none, 0, none, 0, none, 0, g, gn)"
-      "    for (size_t i = 0; i < sizeof(bad) / 8; ++i) { memset(w, 0, sizeof(w)); q[0] = (uint64_t)bad[i]; assert(ENTER(pqa_open, 0) == -1 && ENTER(pqa_batch, 0) == -1 && ENTER(pqw_footer, 0) == -1); if (bad[i] != 4 && bad[i] != 9) assert(ENTER(pqw_window, 0) == -1); }"
-      "    r[5] = 8; for (uint64_t s = 10; s < 13; ++s) { memset(w, 0, sizeof(w)); q[0] = s; q[29] = 99; assert(ENTER(pqa_open, 0) == -1); } /* an empty message for an unknown state */"
-      "    memset(w, 0, sizeof(w)); q[0] = 14; q[60] = 3; r[0] = 1; r[4] = 16; assert(ENTER(pqa_open, 0) == -1 && ENTER(pqa_open, 480) == -1); /* kind 3, 16 groups in 0 or 15 places */"
-      "    memset(w, 0, sizeof(w)); q[0] = 2; q[31] = 1; q[60] = (uint64_t)-5; assert(ENTER(pqw_window, 0) == -1); /* a page of -5 bytes */"
-      "    q[60] = 1; assert(ENTER(pqw_window, 0) == -1); q[0] = 2; q[31] = q[30] = 0; q[28] = 9; assert(ENTER(pqw_window, 0) == -1); /* past the input, then nothing wanted */"
-      "    memset(w, 0, sizeof(w)); r[5] = r[6] = 4; q[0] = 10; q[13] = 4; q[29] = 14; assert(ENTER(pqa_open, 0) == -1); /* an end mark before any schema */"
-      "    memset(w, 0, sizeof(w)); q[0] = 5; q[81] = UINT64_C(1) << 32; assert(ENTER(pqw_window, 0) == -1); /* in_list is a flag */"
-      "    #undef ENTER"
-      "}"
-      "#endif")
-    "\n"))
+;; Flags that turn calls of the reader into calls of the harness: libc, the four programs and the runtime. A path always opens
+;; file 77, because the path guard has suites of its own.
+(def- renames () -> (list str)
+  (list "-Dpread=h_pread" "-Dclose=h_close" "-Dmalloc=h_malloc" "-Drealloc=h_realloc" "-Dfree=h_free" "-Dlog1p(x)=h_log1p(x)"
+        "-D__errno_location=h_errno_at" "-D__error=h_errno_at"
+        "-Dpqw_window=h_window" "-Dpqw_footer=h_footer" "-Dpqa_open=h_open" "-Dpqa_batch=h_batch"
+        "-Drt_alloc_slot_ex=h_slot" "-Drt_free_slot_idx=h_free_slot"
+        "-Dsend_err=h_send_err" "-Dsend_ok=h_send_ok" "-Dsend_ok_u64=h_send_ok_u64"
+        "-DALIEN_ML_RT_PATH_GUARD_H" "-DRtPathRef=int" "-DRT_PG_MSG_OPEN=0" "-Drt_pg_resolve(st,path,wr,ref,code,msg)=1"
+        "-Drt_pg_open_read(ref)=77" "-Drt_pg_release(ref)=(void)(ref)"))
 
-;; A small Parquet writer: every encoding, level layout and codec that the reader accepts, from a seed.
-(def- c-gen () -> str
-  (string-join
-    (list
-      "/* A small Parquet writer: every encoding, level and codec the reader accepts, from a seed. */"
-      "typedef struct { uint8_t *p; size_t n, cap; } Out;"
-      "static uint64_t g_rng;"
-      "static uint64_t rnd(uint64_t n) { g_rng = g_rng * UINT64_C(6364136223846793005) + 1442695040888963407u; uint64_t x = g_rng ^ (g_rng >> 33); x *= UINT64_C(0xff51afd7ed558ccd); x ^= x >> 33; return n ? x % n : x; }"
-      "static void put(Out *o, const void *p, size_t n) { if (o->n + n > o->cap) { o->cap = (o->n + n) * 2 + 64; o->p = realloc(o->p, o->cap); } if (n) memcpy(o->p + o->n, p, n); o->n += n; }"
-      "static void byte(Out *o, unsigned b) { uint8_t c = (uint8_t)b; put(o, &c, 1); }"
-      "static void var(Out *o, uint64_t v) { while (v > 127) { byte(o, (unsigned)(v & 127) | 128); v >>= 7; } byte(o, (unsigned)v); }"
-      "static void zig(Out *o, int64_t v) { var(o, ((uint64_t)v << 1) ^ (uint64_t)(v >> 63)); }"
-      "static void fld(Out *o, int d, int t, int64_t v) { byte(o, (unsigned)(d << 4 | t)); if (t == 5 || t == 6) zig(o, v); }"
-      "static void name(Out *o, const char *s) { var(o, strlen(s)); put(o, s, strlen(s)); }"
-      "static uint32_t crc(const uint8_t *p, size_t n) { uint32_t c = ~0u; for (size_t i = 0; i < n; ++i) { c ^= p[i]; for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & -(c & 1u)); } return ~c; }"
-      "/* Hybrid runs: repeated runs where they are long enough, otherwise packed groups of eight. */"
-      "static void runs(Out *o, const uint32_t *v, size_t n, unsigned w, int packed) {"
-      "    for (size_t i = 0; i < n;) {"
-      "        size_t k = 1; while (i + k < n && v[i + k] == v[i]) ++k;"
-      "        if (!packed || (packed == 2 && k >= 8)) { var(o, k << 1); for (unsigned b = 0; b < (w + 7) / 8; ++b) byte(o, v[i] >> (8 * b) & 255); i += k; continue; }"
-      "        size_t g = packed == 1 ? (n - i + 7) / 8 : 1; var(o, g << 1 | 1);"
-      "        uint64_t acc = 0; unsigned have = 0;"
-      "        for (size_t j = 0; j < g * 8; ++j) { acc |= (uint64_t)(i + j < n ? v[i + j] : 0) << have; have += w; while (have >= 8) { byte(o, acc & 255); acc >>= 8; have -= 8; } }"
-      "        i = i + g * 8 < n ? i + g * 8 : n;"
-      "    }"
-      "}"
-      "static void snappy(Out *o, const uint8_t *p, size_t n) {"
-      "    var(o, n); size_t lit = 0;"
-      "    for (size_t i = 0; i <= n;) {"
-      "        size_t k = 0, off = i >= 8 ? 8 : 0;"
-      "        while (off && i + k < n && k < 60 && p[i + k] == p[i + k - off]) ++k;"
-      "        if (k >= 6 || i == n) {"
-      "            while (lit < i) { size_t m = i - lit < 300 ? i - lit : 300; if (m <= 60) byte(o, (unsigned)(m - 1) << 2); else if (m <= 256) { byte(o, 60 << 2); byte(o, (unsigned)m - 1); } else { byte(o, 61 << 2); byte(o, (m - 1) & 255); byte(o, (unsigned)(m - 1) >> 8); } put(o, p + lit, m); lit += m; }"
-      "            if (i == n) break;"
-      "            byte(o, (unsigned)(k - 1) << 2 | 2); byte(o, (unsigned)off); byte(o, 0); i += k; lit = i;"
-      "        } else ++i;"
-      "    }"
-      "}"
-      "/* rep: 0 required, 1 optional, 2 repeated, 3 list of required, 4 optional list of optional. */"
-      "typedef struct { int type, rep, dict, v2, codec, crc, page, len, nulls, packed, uniq, index; } Col;"
-      "static void value(Out *o, const Col *c, uint64_t k) {"
-      "    uint8_t b[9000]; uint64_t s = g_rng; g_rng = k * 77 + 5;"
-      "    if (c->type == 5) { uint32_t n = c->len ? (uint32_t)rnd((uint64_t)c->len) : 0; memset(b, 'a' + (int)(k % 26), sizeof(b)); for (unsigned i = 0; i < n; i += 7) b[i] = (uint8_t)rnd(256); put(o, &n, 4); put(o, b, n); }"
-      "    else if (c->type == 1) { int32_t x = (int32_t)rnd(0); put(o, &x, 4); } else if (c->type == 2) { int64_t x = (int64_t)rnd(0); put(o, &x, 8); }"
-      "    else if (c->type == 3) { float x = (float)rnd(2000) / 7 - 100; if (k % 97 == 5) x = NAN; put(o, &x, 4); } else { double x = (double)rnd(200000) / 7 - 100; put(o, &x, 8); }"
-      "    g_rng = s;"
-      "}"
-      "/* Files no writer makes: bytes of unknown page header fields, a dictionary offset, extra column chunks, wrong V2 totals. */"
-      "static struct { size_t pad; int64_t dict_at; int chunks, copies, rows, nulls; } g_odd = {.dict_at = -1};"
-      "static void page(Out *f, const Col *c, int kind, size_t n, int enc, const Out *lev, size_t rlen, const Out *val, size_t rows, size_t nulls) {"
-      "    Out body = {0}, z = {0}, h = {0}; int v2 = kind == 3;"
-      "    if (v2) put(&body, lev->p, lev->n); else put(&z, lev->p, lev->n);"
-      "    put(&z, val->p, val->n); size_t raw = (v2 ? lev->n : 0) + z.n; bool comp = c->codec && (!v2 || c->page % 2);"
-      "    if (comp) snappy(&body, z.p, z.n); else put(&body, z.p, z.n);"
-      "    fld(&h, 1, 5, kind); fld(&h, 1, 5, (int64_t)raw); fld(&h, 1, 5, (int64_t)body.n);"
-      "    if (c->crc) fld(&h, 1, 5, (int32_t)crc(body.p, body.n)); int at = c->crc ? 4 : 3, id = kind == 0 ? 5 : kind == 1 ? 6 : kind == 2 ? 7 : 8;"
-      "    fld(&h, id - at, 12, 0); fld(&h, 1, 5, (int64_t)n);"
-      "    if (kind == 0) { fld(&h, 1, 5, enc); fld(&h, 1, 5, 3); fld(&h, 1, 5, 3); } else if (kind == 2) fld(&h, 1, 5, enc);"
-      "    else if (v2) { fld(&h, 1, 5, (int64_t)nulls + g_odd.nulls); fld(&h, 1, 5, (int64_t)rows + g_odd.rows); fld(&h, 1, 5, enc); fld(&h, 1, 5, (int64_t)(lev->n - rlen)); fld(&h, 1, 5, (int64_t)rlen); if (c->codec && !comp) fld(&h, 1, 2, 0); }"
-      "    byte(&h, 0); if (g_odd.pad) { fld(&h, 7, 8, 0); var(&h, g_odd.pad); for (size_t i = 0; i < g_odd.pad; ++i) byte(&h, (unsigned)(i & 255)); }"
-      "    byte(&h, 0); put(f, h.p, h.n); put(f, body.p, body.n); free(body.p); free(z.p); free(h.p);"
-      "}"
-      "static void levels(Out *o, const uint32_t *v, size_t n, int max, const Col *c) {"
-      "    if (!max) return; Out t = {0}; runs(&t, v, n, max > 1 ? 2 : 1, c->packed); uint32_t k = (uint32_t)t.n; if (!c->v2) put(o, &k, 4); put(o, t.p, t.n); free(t.p);"
-      "}"
-      "static int def_max(const Col *c) { return c->rep == 0 ? 0 : c->rep == 4 ? 3 : 1; }"
-      "/* Write one chunk and return its first data page offset, dictionary offset and cell count. */"
-      "static void chunk(Out *f, const Col *c, size_t rows, uint64_t seed, int64_t out[3]) {"
-      "    static uint32_t rep[70000], def[70000], ids[70000]; uint64_t key = seed; int lists = c->rep >= 2, dm = def_max(c); out[1] = -1; out[2] = 0;"
-      "    if (c->dict) { Out v = {0}, none = {0}; for (int k = 0; k < c->uniq; ++k) value(&v, c, (uint64_t)k); out[1] = (int64_t)f->n; page(f, c, 2, (size_t)c->uniq, c->dict == 2 ? 2 : 0, &none, 0, &v, 0, 0); free(v.p); }"
-      "    if (c->index) { Out none = {0}, v = {0}; put(&v, \"indexpage\", 9); page(f, c, 1, 1, 0, &none, 0, &v, 0, 0); free(v.p); }"
-      "    out[0] = (int64_t)f->n;"
-      "    for (size_t row = 0; row < rows || !row;) {"
-      "        size_t n = 0, r = 0, vals = 0, some = 0; Out v = {0}, l = {0};"
-      "        while (row < rows && n + 40 < 70000 && r < (size_t)c->page) {"
-      "            size_t items = lists ? rnd(5) : 1; if (lists && rnd(40) == 0) items = 30;"
-      "            if (!items) { rep[n] = 0; def[n++] = dm == 3 && rnd(2) ? 0 : dm == 3 ? 1 : 0; ++some; }"
-      "            for (size_t i = 0; i < items; ++i, ++n) { rep[n] = i != 0; def[n] = (uint32_t)dm; if (c->nulls && dm && rnd(300) == 0) { def[n]--; ++some; } else { ids[vals++] = c->uniq > 1 && c->packed != 3 ? (uint32_t)rnd((uint64_t)c->uniq) : 0; if (!c->dict) value(&v, c, key++); } }"
-      "            ++row; ++r;"
-      "        }"
-      "        if (lists) levels(&l, rep, n, 1, c); size_t rlen = l.n; levels(&l, def, n, dm, c);"
-      "        if (c->dict) { unsigned w = 0; while ((1u << w) < (unsigned)c->uniq) ++w; byte(&v, w); runs(&v, ids, vals, w, c->packed == 3 ? 0 : c->packed ? c->packed : 2); }"
-      "        page(f, c, c->v2 ? 3 : 0, n, c->dict ? 8 : 0, &l, rlen, &v, r, some); out[2] += (int64_t)n; free(v.p); free(l.p);"
-      "        if (!rows) break;"
-      "    }"
-      "}"
-      "/* A lying footer is off by a few rows or cells, or by whole pages. */"
-      "static bool g_lie;"
-      "static int64_t claim(int64_t n) { if (!g_lie || rnd(3)) return n; int64_t d = (int64_t)rnd(rnd(2) ? 3 : 900) + 1; return rnd(3) && n >= d ? n - d : n + d; }"
-      "static Out parquet(const Col *c, int nc, const size_t *rows, int groups) {"
-      "    Out f = {0}, m = {0}, g = {0}; put(&f, \"PAR1\", 4); size_t total = 0; char nm[16]; static const int phys[] = {0, 1, 2, 4, 5, 6};"
-      "    for (int i = 0; i < groups; ++i) {"
-      "        Out cs = {0}; int64_t says = claim((int64_t)rows[i]); total += (size_t)says;"
-      "        for (int k = 0; k < nc; ++k) {"
-      "            int64_t at[3], start = (int64_t)f.n; chunk(&f, &c[k], rows[i], (uint64_t)(i * 1000 + k) * 100000, at); snprintf(nm, sizeof(nm), \"c%d\", k);"
-      "            fld(&cs, 2, 6, 0); fld(&cs, 1, 12, 0); fld(&cs, 1, 5, phys[c[k].type]); fld(&cs, 1, 9, 0); byte(&cs, 0x15); zig(&cs, 0); fld(&cs, 1, 9, 0);"
-      "            int depth = c[k].rep >= 3 ? 3 : 1; byte(&cs, (unsigned)depth << 4 | 8); name(&cs, nm); if (depth == 3) { name(&cs, \"list\"); name(&cs, \"element\"); }"
-      "            fld(&cs, 1, 5, c[k].codec); fld(&cs, 1, 6, claim(at[2])); fld(&cs, 1, 6, 1); fld(&cs, 1, 6, (int64_t)f.n - start); fld(&cs, 2, 6, at[0]); if (g_odd.dict_at >= 0) at[1] = g_odd.dict_at;"
-      "            if (at[1] >= 0) fld(&cs, 2, 6, at[1]); byte(&cs, 0); byte(&cs, 0);"
-      "        }"
-      "        int all = nc + g_odd.chunks; fld(&g, 1, 9, 0); if (all > 14) { byte(&g, 0xfc); var(&g, (uint64_t)all); } else byte(&g, (unsigned)all << 4 | 12);"
-      "        put(&g, cs.p, cs.n); if (g_odd.chunks && g_odd.copies) put(&g, cs.p, cs.n); fld(&g, 1, 6, 1); fld(&g, 1, 6, says); byte(&g, 0); free(cs.p);"
-      "    }"
-      "    int elems = 1; for (int k = 0; k < nc; ++k) elems += c[k].rep >= 3 ? 3 : 1;"
-      "    fld(&m, 1, 5, 1); fld(&m, 1, 9, 0); byte(&m, 0xfc); var(&m, (uint64_t)elems); fld(&m, 4, 8, 0); name(&m, \"r\"); fld(&m, 1, 5, nc); byte(&m, 0);"
-      "    for (int k = 0; k < nc; ++k) {"
-      "        snprintf(nm, sizeof(nm), \"c%d\", k);"
-      "        if (c[k].rep >= 3) { fld(&m, 3, 5, c[k].rep == 4); fld(&m, 1, 8, 0); name(&m, nm); fld(&m, 1, 5, 1); fld(&m, 1, 5, 3); byte(&m, 0); fld(&m, 3, 5, 2); fld(&m, 1, 8, 0); name(&m, \"list\"); fld(&m, 1, 5, 1); byte(&m, 0); }"
-      "        fld(&m, 1, 5, phys[c[k].type]); fld(&m, 2, 5, c[k].rep >= 3 ? c[k].rep == 4 : c[k].rep); fld(&m, 1, 8, 0); name(&m, c[k].rep >= 3 ? \"element\" : nm); byte(&m, 0);"
-      "    }"
-      "    fld(&m, 1, 6, (int64_t)total); fld(&m, 1, 9, 0); byte(&m, 0xfc); var(&m, (uint64_t)groups); put(&m, g.p, g.n); byte(&m, 0);"
-      "    uint32_t n = (uint32_t)m.n; put(&f, m.p, m.n); put(&f, &n, 4); put(&f, \"PAR1\", 4); free(m.p); free(g.p); return f;"
-      "}")
-    "\n"))
+;; Compiles the reader header at hdr to dir/stem.o. Its functions are static, so the object exports aliases of the entry points
+;; and of the reader table.
+(def- reader-object! ((cc str) (extra (list str)) (hdr str) (dir str) (stem str)) -> str (!fs !fs-ro !exec)
+  (co/c-object! dir stem cc
+    (append (co/header-flags) (list "-include" "ext/ml/rt_featprep_ops.h") (renames)
+            (co/keep-flags (list "pq_dispatch" "pq_cleanup" "pq_cleanup_owner")) extra)
+    hdr
+    (list "pqs_dispatch=pq_dispatch" "pqs_cleanup=pq_cleanup" "pqs_cleanup_owner=pq_cleanup_owner" "pqs_readers=pq_readers"
+          "pqs_next_id=pq_next_id")))
 
-;; Requests, random sessions over intact and damaged files, and one fault at every step.
-(def- c-drive () -> str
-  (string-join
-    (list
-      "static RtState g_st; static uint64_t g_all; static long g_ok, g_bad;"
-      "/* Valgrind does not keep FP exception flags, so a third argument leaves them out. */"
-      "static bool g_no_flags;"
-      "static uint64_t fp_flags(void) { return g_no_flags ? 0 : (fetestexcept(FE_INVALID) ? 1u : 0) + (fetestexcept(FE_DIVBYZERO) ? 2u : 0) + (fetestexcept(FE_OVERFLOW) ? 4u : 0) + (fetestexcept(FE_UNDERFLOW) ? 8u : 0); }"
-      "/* One request. The trace takes in its reads, allocations, tensors, reply, errno and FP flags. */"
-      "static void call(const char *verb, const char *fmt, ...) {"
-      "    char rest[4096]; va_list ap; va_start(ap, fmt); vsnprintf(rest, sizeof(rest), fmt, ap); va_end(ap);"
-      "    errno = 5555; feclearexcept(FE_ALL_EXCEPT); g_reads = g_allocs = 0; g_reply[0] = 0;"
-      "    assert(pq_dispatch(&g_st, 3, 9, verb, rest));"
-      "    ev(9, (uint64_t)errno, fp_flags());"
-      "    g_trace = mixb(g_trace, g_reply, strlen(g_reply)); if (g_reply[0] == 'O') ++g_ok; else ++g_bad;"
-      "    for (int i = 0; i < 256; ++i) if (g_st.slots[i].host_ptr) { g_trace = mixb(g_trace, g_st.slots[i].host_ptr, g_st.slots[i].bytes); rt_free_slot_idx(&g_st, i); }"
-      "}"
-      "/* A projection list that is usually valid for the open file. */"
-      "static void proj(char *b, size_t cap, int nc) {"
-      "    static const char *const modes[] = {\"raw\", \"dense\", \"prep\", \"ids\", \"mod\", \"murmur32\", \"murmur128\", \"xxh64\"}; size_t n = 0; b[0] = 0;"
-      "    int k = 1 + (int)rnd(4); if (rnd(6) == 0) k = nc;"
-      "    for (int i = 0; i < k; ++i) {"
-      "        int c = k == nc ? i : (int)rnd((uint64_t)nc), t = (int)pq_readers[0].col[c].type_id; bool ls = pq_readers[0].col[c].list_w;"
-      "        int m = t == 5 ? 5 + (int)rnd(3) : ls ? 3 + (int)rnd(5) : t >= 3 ? (int)rnd(3) : (int)rnd(8); if (rnd(200) == 0) m = (int)rnd(8);"
-      "        n += (size_t)snprintf(b + n, cap - n, \" %d,%s\", c, modes[m]); double a[8] = {0.5, -50, 50, rnd(2), rnd(3), 1, 2, 0.001};"
-      "        if (m == 2) for (int j = 0; j < 8; ++j) { uint64_t u; memcpy(&u, &a[j], 8); n += (size_t)snprintf(b + n, cap - n, \",%\" PRIu64, u); }"
-      "        if (m == 4) n += (size_t)snprintf(b + n, cap - n, \",%d\", rnd(2) ? 1024 : 1000003);"
-      "        if (m >= 5) n += (size_t)snprintf(b + n, cap - n, \",17,%d\", rnd(2) ? 1024 : 1000003);"
-      "    }"
-      "}"
-      "static void quiet(void) { g_eintr = g_short = g_eio_at = g_eof_at = g_oom_at = g_slot_at = 0; }"
-      "static void finish(void) { pq_cleanup_owner(&g_st); pq_cleanup(); quiet(); assert(g_live == 0); g_all = mix(g_all, g_trace); }"
-      "/* Read a file in an order drawn from the seed: scans, seeks, tiny and large batches, with faults. */"
-      "static void session(bool arrow, int reads, bool faults) {"
-      "    char pr[4000], open_v[32], schema_v[32], read_v[32], close_v[32]; const char *f = arrow ? \"ARROW\" : \"PARQUET\";"
-      "    snprintf(open_v, 32, \"%s_OPEN\", f); snprintf(schema_v, 32, \"%s_SCHEMA\", f); snprintf(read_v, 32, \"%s_READ_BATCH\", f); snprintf(close_v, 32, \"%s_CLOSE\", f);"
-      "    g_trace = 1; g_size = (off_t)g_len; quiet();"
-      "    if (faults) {"
-      "        g_eintr = rnd(3) == 0 ? 2 + (int)rnd(3) : 0; g_short = rnd(3) == 0 ? 1 + (int)rnd(3) : 0; g_eio_at = rnd(6) == 0 ? 1 + (int)rnd(8) : 0;"
-      "        g_eof_at = rnd(6) == 0 ? 1 + (int)rnd(8) : 0; g_oom_at = rnd(6) == 0 ? 1 + (int)rnd(8) : 0;"
-      "    }"
-      "    call(open_v, \"2f78\");"
-      "    if (g_reply[0] == 'O') {"
-      "        uint64_t id = strtoull(g_reply + 3, NULL, 10), rows = pq_readers[0].rows, row = 0; int nc = (int)pq_readers[0].cols;"
-      "        call(schema_v, \"%\" PRIu64, id);"
-      "        for (int i = 0; i < reads && nc; ++i) {"
-      "            if (faults) {"
-      "                g_eio_at = rnd(8) == 0 ? 1 + (int)rnd(4) : 0; g_eof_at = rnd(8) == 0 ? 1 + (int)rnd(4) : 0; g_oom_at = rnd(5) == 0 ? 1 + (int)rnd(12) : 0;"
-      "                g_slot_at = rnd(9) == 0 ? 1 + (int)rnd(4) : 0; g_size = (off_t)g_len - (rnd(40) == 0);"
-      "            }"
-      "            uint64_t want = rnd(3) == 0 ? 1 + rnd(4) : rnd(4) ? 1 + rnd(900) : 1 + rnd(1048576); if (rnd(4) == 0 || row > rows) row = rnd(rows + 2);"
-      "            if (rnd(3) == 0) pq_readers[0].dict_used = PQ_DICT_CACHE; /* no room to keep another dictionary */"
-      "            proj(pr, sizeof(pr), nc); call(read_v, \"%\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \"%s\", id, row, want, pr);"
-      "            if (g_reply[0] == 'O') row += strtoull(g_reply + 3, NULL, 10);"
-      "        }"
-      "        call(close_v, \"%\" PRIu64, id);"
-      "    }"
-      "    finish();"
-      "}"
-      "static void use(const Out *o) { free(g_file); g_file = malloc(o->n + 1); memcpy(g_file, o->p, o->n); g_len = o->n; g_size = (off_t)o->n; }"
-      "static void slurp(const char *path) {"
-      "    Out o = {0}; uint8_t b[4096]; size_t n; FILE *f = fopen(path, \"rb\"); if (!f) { perror(path); exit(2); }"
-      "    while ((n = fread(b, 1, sizeof(b), f)) > 0) put(&o, b, n);"
-      "    fclose(f); use(&o); free(o.p);"
-      "}"
-      "/* Flip or replace k bytes, half of the time near the footer. Sometimes cut the file short. */"
-      "static void mutate(uint64_t k) {"
-      "    size_t from = rnd(2) ? 0 : g_len > 600 ? g_len - 600 : 0;"
-      "    for (uint64_t i = 0; i < k; ++i) { size_t at = from + rnd(g_len - from); g_file[at] = rnd(3) ? (uint8_t)(g_file[at] ^ (1u << rnd(8))) : (uint8_t)rnd(256); }"
-      "    if (rnd(12) == 0) g_len = rnd(g_len + 1);"
-      "}"
-      "static Col rcol(void) {"
-      "    int t = 1 + (int)rnd(5);"
-      "    Col c = {.type = t}; c.rep = (int)rnd(t == 3 || t == 4 ? 2 : 5); c.dict = (int)rnd(3); c.v2 = (int)rnd(2); c.codec = (int)rnd(2); c.crc = (int)rnd(2);"
-      "    c.page = rnd(3) ? 1 + (int)rnd(400) : 5000; c.len = rnd(4) ? 12 : rnd(8) ? 300 : 3000; c.nulls = rnd(5) == 0; c.packed = (int)rnd(4); c.uniq = 1 + (int)rnd(300); c.index = rnd(8) == 0;"
-      "    return c;"
-      "}"
-      "static void files(uint64_t from, uint64_t to) {"
-      "    static const char *const arrows[] = {\"ints\", \"multi\", \"floats\", \"bools\", \"strings\", \"nulls\", \"lists\", \"temporal\", \"decimals\", \"empty\", \"structs\", \"v4\", \"meta\", \"big\", \"dicts\", \"deep\", \"ints_lz4\"};"
-      "    for (uint64_t s = from; s < to; ++s) {"
-      "        g_rng = s * 1000003 + 17;"
-      "        if (s % 4 == 3) {"
-      "            char p[128]; const char *a = arrows[rnd(17)]; bool file_only = !strcmp(a, \"multi\") || !strcmp(a, \"v4\") || !strcmp(a, \"ints_lz4\");"
-      "            snprintf(p, sizeof(p), \"tests/data/arrow/%s.arrow%s\", a, rnd(2) && !file_only ? \"s\" : \"\"); slurp(p);"
-      "            mutate(rnd(3)); session(true, 6, rnd(2)); continue;"
-      "        }"
-      "        Col c[16]; int nc = 1 + (int)rnd(rnd(4) ? 4 : 16), groups = 1 + (int)rnd(3); size_t rows[3]; for (int i = 0; i < nc; ++i) c[i] = rcol();"
-      "        for (int i = 0; i < groups; ++i) rows[i] = rnd(8) == 0 ? 0 : rnd(3) ? 1 + rnd(2000) : 1 + rnd(20);"
-      "        g_lie = s % 4 == 2; Out f = parquet(c, nc, rows, groups); g_lie = false; use(&f); free(f.p); if (s % 4 == 1) mutate(rnd(4));"
-      "        session(false, 14, s % 2);"
-      "    }"
-      "}"
-      "/* Open, scan and close with one fault at step k. Returns true once k is past the last step. */"
-      "static bool scan(bool arrow, const char *cols, int kind, int k, uint8_t *flip) {"
-      "    bool fired = false; const char *f = arrow ? \"ARROW\" : \"PARQUET\"; char v[32]; g_trace = 1; quiet();"
-      "    for (int op = 0; op < 4; ++op) {"
-      "        g_eio_at = kind == 0 ? k : 0; g_eof_at = kind == 1 ? k : 0; g_oom_at = kind == 2 ? k : 0; g_slot_at = kind == 3 ? k : 0;"
-      "        snprintf(v, 32, \"%s_%s\", f, op ? \"READ_BATCH\" : \"OPEN\"); if (op) call(v, \"%\" PRIu64 \" %d 7%s\", pq_readers[0].id, op * 7 - 7, cols); else call(v, \"2f78\");"
-      "        if (!op && flip) *flip ^= 1 << (k % 8); /* the file changes after it was indexed */"
-      "        fired |= kind < 2 ? g_reads >= k : kind == 2 ? g_allocs >= k : kind == 3 && g_slot_at == 0; if (!pq_readers[0].id) break;"
-      "    }"
-      "    finish(); return !fired;"
-      "}"
-      "/* Fail every read, end the file at every read, fail every allocation and tensor. Change every byte after the open."
-      " * Then cut the file at every length. */"
-      "static void sweep(bool arrow, const char *cols) {"
-      "    for (int kind = 0; kind < 4; ++kind) for (int k = 1; !scan(arrow, cols, kind, k, NULL); ++k) assert(k < 200);"
-      "    for (size_t i = 0; i < g_len; ++i) { uint8_t was = g_file[i]; scan(arrow, cols, 4, (int)(i % 8), g_file + i); g_file[i] = was; }"
-      "    for (size_t n = g_len; n > 0; --n) { g_len = n - 1; g_size = n % 2 ? (off_t)g_len : g_size; if (g_size) scan(arrow, cols, 0, 0, NULL); }"
-      "}")
-    "\n"))
-
-;; Files that no writer makes, and one fault at every step of ordinary ones.
-(def- c-rare () -> str
-  (string-join
-    (list
-      "/* Bytes after the end mark of a stream: zeros, another mark, garbage and a copy of its first message. */"
-      "static void trailers(void) {"
-      "    slurp(\"tests/data/arrow/ints.arrows\"); size_t n = g_len; uint8_t *f = g_file;"
-      "    for (size_t k = 1; k <= 400; k += k < 24 ? 1 : 47) for (int kind = 0; kind < 4; ++kind) {"
-      "        g_file = malloc(n + k); memcpy(g_file, f, n); for (size_t i = 0; i < k; ++i) g_file[n + i] = kind == 0 ? 0 : kind == 1 ? (i % 8 < 4 ? 255 : 0) : kind == 2 ? (uint8_t)(i * 37 + 1) : f[i];"
-      "        g_len = n + k; g_size = (off_t)g_len; scan(true, \" 0,ids\", 4, 0, NULL); free(g_file);"
-      "    }"
-      "    g_file = f; g_len = n;"
-      "}"
-      "/* Metadata of exactly 64 MiB is read and parsed. One byte more is rejected before it is read. */"
-      "static void limits(void) {"
-      "    static const char *const magic[3] = {\"PAR1\", \"ARROW1\", \"\"};"
-      "    for (int i = 0; i < 6; ++i) {"
-      "        const char *m = magic[i / 2]; size_t k = strlen(m); uint32_t n = (64u << 20) + (i & 1); Out o = {calloc(70000000, 1), 70000000, 0};"
-      "        memcpy(o.p, m, k); memcpy(o.p + o.n - k, m, k); memcpy(k ? o.p + o.n - k - 4 : o.p, &n, 4); use(&o); free(o.p); quiet(); g_trace = 1;"
-      "        call(i < 2 ? \"PARQUET_OPEN\" : \"ARROW_OPEN\", \"2f78\"); assert(g_reply[0] == 'E' && (strstr(g_reply, \"64 MiB\") != NULL) == (i & 1) && (g_reads > 2 || k == 0 || (i & 1))); finish();"
-      "    }"
-      "}"
-      "/* Write one single-column file with the current oddities and read it. Returns the accepted requests. */"
-      "static long odd_file(Col c, size_t rows, uint64_t want, const char *proj) {"
-      "    static const size_t at[] = {0, 1, 5}; long ok = g_ok; g_rng = 9; Out f = parquet(&c, 1, &rows, 1); use(&f); free(f.p); quiet(); g_trace = 1; call(\"PARQUET_OPEN\", \"2f78\");"
-      "    if (g_reply[0] == 'O') for (int i = 0; i < 3; ++i) call(\"PARQUET_READ_BATCH\", \"%\" PRIu64 \" %zu %\" PRIu64 \" %s\", pq_readers[0].id, at[i] * rows / 6, want, proj);"
-      "    finish(); return g_ok - ok;"
-      "}"
-      "static void unusual(void) {"
-      "    /* Page headers larger than the first 4 KiB that are read while more than 1 MiB is left. */"
-      "    static const size_t pads[] = {0, 3000, 4090, 5000, 9000, 70000}; const Col big = {.type = 2, .page = 90000}, str = {.type = 5, .page = 20000, .len = 60};"
-      "    for (int i = 0; i < 6; ++i) { g_odd.pad = pads[i]; assert(odd_file(big, 180000, 5000, \"0,ids\") == 4 && odd_file(str, 60000, 900, \"0,xxh64,1,97\") == 4); }"
-      "    g_odd.pad = 0; const Col small = {.type = 2, .page = 50}, text = {.type = 5, .page = 50, .len = 9};"
-      "    for (int d = 0; d < 5; ++d) { g_odd.dict_at = d; assert(odd_file(small, 200, 60, \"0,raw\") == (d == 0 ? 4 : 1)); } /* 0 means no dictionary */"
-      "    g_odd.dict_at = -1; /* a row group that lists one column more, with and without its chunk */"
-      "    g_odd.chunks = 1; for (g_odd.copies = 0; g_odd.copies < 2; ++g_odd.copies) assert(odd_file(small, 200, 60, \"0,raw\") == 0);"
-      "    g_odd.chunks = 0;"
-      "    for (int k = 0; k < 6; ++k) for (int rep = 0; rep < 2; ++rep) { /* V2 pages that claim nulls or other row counts */"
-      "        Col a = small, b = text; a.v2 = b.v2 = 1; a.rep = b.rep = rep; g_odd.nulls = k == 1 ? 1 : k == 2 ? -1 : 0; g_odd.rows = k == 3 ? 1 : k == 4 ? -1 : k == 5 ? 40 : 0;"
-      "        assert(odd_file(a, 200, 60, \"0,raw\") == (k ? 1 : 4) && odd_file(b, 200, 60, \"0,xxh64,1,97\") == (k ? 1 : 4));"
-      "    }"
-      "    g_odd.nulls = g_odd.rows = 0;"
-      "    /* With little read-ahead, pages past the buffered input show where a window resumes: go on, go back a little and start again. */"
-      "    const Col two[2] = {{.type = 5, .page = 700, .len = 60}, {.type = 2, .page = 900, .rep = 2}}; const size_t rows[1] = {70000}; g_rng = 4; Out f = parquet(two, 2, rows, 1); use(&f); free(f.p); quiet(); g_trace = 1; call(\"PARQUET_OPEN\", \"2f78\");"
-      "    uint64_t row = 0; for (int i = 0; i < 160; ++i) { uint64_t want = 1 + rnd(i % 3 ? 300 : 3000); if (i) pq_readers[0].prefetch_cap = 100000; call(\"PARQUET_READ_BATCH\", \"%\" PRIu64 \" %\" PRIu64 \" %\" PRIu64 \" %s\", pq_readers[0].id, row, want, i / 40 % 2 ? \"1,ids\" : \"0,xxh64,1,97\"); uint64_t how = rnd(5); row = how == 0 ? row - (row < want ? row : rnd(want)) : how == 1 ? row : row + want; if (row >= 69000 || rnd(40) == 0) row = rnd(60000); }"
-      "    finish();"
-      "}"
-      "#ifdef PROBE"
-      "/* A Parquet file with every kind of page, and Arrow files with many batches, enter each stored state at least once. */"
-      "static void directed(void) {"
-      "    static const Col c[5] = {{.type = 5, .page = 9, .len = 12, .codec = 1, .crc = 1}, {.type = 1, .rep = 4, .page = 5, .v2 = 1}, {.type = 4, .page = 30}, {.type = 5, .rep = 3, .dict = 2, .uniq = 3, .len = 9, .page = 8}, {.type = 2, .dict = 1, .uniq = 5, .page = 9, .codec = 1}};"
-      "    static const size_t rows[2] = {40, 9}; static const char *const arrow[][2] = {{\"multi.arrow\", \" 0,raw 2,xxh64,1,97 3,ids\"}, {\"ints.arrows\", \" 0,raw\"}, {\"floats.arrow\", \" 1,raw\"}}; g_probe = 1;"
-      "    g_rng = 5; Out f = parquet(c, 5, rows, 2); use(&f); free(f.p); scan(false, \" 0,xxh64,1,97 1,ids 2,dense 3,murmur32,1,97 4,ids\", 4, 0, NULL);"
-      "    static const Col big = {.type = 2, .page = 90000}; static const size_t many = 180000; f = parquet(&big, 1, &many, 1); use(&f); free(f.p); scan(false, \" 0,ids\", 4, 0, NULL); /* a page is read in two steps */"
-      "    for (int i = 0; i < 3; ++i) { char p[64]; snprintf(p, sizeof(p), \"tests/data/arrow/%s\", arrow[i][0]); slurp(p); scan(true, arrow[i][1], 4, 0, NULL); }"
-      "    /* states 0..3, 10..12 and 15, then 0..6 and 8, then 0 and 1, then 10..12, 30 and 32 */"
-      "    assert(g_states[0] == 0x9c0f && g_states[1] == 0x17f && g_states[2] == 3 && g_states[3] == UINT64_C(0x140001c00)); g_all = 0; g_ok = g_bad = 0; pq_next_id = 1;"
-      "}"
-      "#endif"
-      "static void sweeps(void) {"
-      "    static const Col c[4] = {{.type = 5, .page = 9, .len = 12, .codec = 1, .crc = 1}, {.type = 1, .rep = 4, .page = 5, .v2 = 1, .packed = 1, .uniq = 9, .dict = 1}, {.type = 4, .rep = 1, .page = 30}, {.type = 5, .rep = 3, .dict = 2, .uniq = 3, .len = 9, .page = 8}};"
-      "    static const size_t rows[2] = {17, 6}; g_rng = 5; Out f = parquet(c, 4, rows, 2); use(&f); free(f.p); sweep(false, \" 0,xxh64,1,97 1,ids 2,dense 3,murmur32,1,97\");"
-      "    slurp(\"tests/data/arrow/multi.arrow\"); sweep(true, \" 0,raw 2,xxh64,1,97 3,ids\"); slurp(\"tests/data/arrow/strings.arrows\"); sweep(true, \" 1,xxh64,1,97\"); limits(); trailers(); unusual();"
-      "}"
-      "int main(int argc, char **argv) {"
-      "    uint64_t from = argc > 1 ? strtoull(argv[1], NULL, 10) : 0, to = argc > 2 ? strtoull(argv[2], NULL, 10) : 0;"
-      "#ifdef PROBE"
-      "    static const int s[] = {SIGILL, SIGSEGV, SIGBUS, SIGFPE, SIGTRAP, SIGVTALRM}; for (int i = 0; i < 6; ++i) signal(s[i], on_signal);"
-      "    empties(); refusals(); directed(); g_probe = argc > 4 ? atoi(argv[4]) : 0;"
-      "#endif"
-      "    g_no_flags = argc > 3; if (to) files(from, to); else sweeps();"
-      "    printf(\"PQ ok=%ld bad=%ld digest=%016\" PRIx64 \"\\n\", g_ok, g_bad, g_all); free(g_file); return 0;"
-      "}")
-    "\n"))
+;; Layouts of the C records that the harness reads, from the debug information of the reader object.
+(def- record-text ((info str)) -> str
+  (check! "size of the reader record that the programs see" (fx= (co/offset-of info "PqReader" "buf") 35400))
+  (check! "size of the reader record" (fx= (co/size-of info "PqReader") 35536))
+  (cat (co/layout info "Slot" "RtSlot" (list "nbytes" "host=host_ptr")) (co/layout info "State" "RtState" (list "slots"))
+       (co/number-leaf "state_size" (co/size-of info "RtState"))
+       (co/layout info "Reader" "PqReader" (list "arrow" "rows" "cols" "id" "dict_used" "prefetch_cap"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Build and run helpers
@@ -573,12 +73,18 @@
 (def- find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
   (if (sh/exec-p local-path) local-path (or (sh/which name) name)))
 
-;; Compiles the harness against one copy of the reader header and one directory of leaf objects.
-(def- build-argv ((cc str) (extra (list str)) (hdr str) (src str) (odir str) (out str)) -> (list str)
-  (append (list cc "-std=c11" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-Wno-misleading-indentation" "-I."
-                (cat "-DHDR=\"" hdr "\""))
-          (append extra (list src (sh/path-join odir "rt_parquet_wire_leaves.o")
-                              (sh/path-join odir "rt_parquet_arrow_leaves.o") "-o" out "-lm"))))
+;; Links one reader object, the harness and one directory of leaf objects.
+(def- link-argv ((cc str) (extra (list str)) (reader str) (srcs (list str)) (odir str) (out str)) -> (list str)
+  (append (cons cc extra) (cons reader srcs)
+          (list (sh/path-join odir "rt_parquet_wire_leaves.o") (sh/path-join odir "rt_parquet_arrow_leaves.o")
+                "-rdynamic" "-o" out "-ldl" "-lm")))
+
+;; Compiles the harness to dir and returns its linker inputs. records is the text of the C layouts. Two parts are modules of
+;; their own (see their headers).
+(def- build-harness! ((dir str) (records str)) -> (list str) (!fs !fs-ro !exec)
+  (als/link-args (list (als/compile! dir "pq_harness" records (harness-parts)) (als/compile! dir "pq_enter" "" (list "pq_enter"))
+                       (als/compile! dir "pq_signal" "" (list "pq_signal")) (als/compile! dir "pq_state" "" (list "state")))
+                 "h_main"))
 
 ;; Builds one leaf module from src into odir.
 (def- build-leaf! ((label str) (src str) (defs str) (odir str) (obj str)) -> str (!io !fs-ro !exec)
@@ -751,7 +257,11 @@
           "if (s == PQ_ALLOC + 99 && w->dict)")
     (list (header) "list offset append retried with a stale count"
           "if (rc == -2 && !pq_append(r, c, 2, &p->total, 8)) return PQ_ALLOC;"
-          "if (rc == -2 && !pq_append(r, c, 2, &p->n[0], 8)) return PQ_ALLOC;")))
+          "if (rc == -2 && !pq_append(r, c, 2, &p->n[0], 8)) return PQ_ALLOC;")
+    ;; A skipped operation then ends in 1001, which is neither an operation nor an error. Only the probe of skipped steps sees it.
+    (list (wire-src) "impossible result without the group table"
+          "(!= (call-leaf pq_as_parse_footer_groups meta groups io) 0)) (return -1))"
+          "(!= (call-leaf pq_as_parse_footer_groups meta groups io) 0))\n          (return (if (!= (field-get PqrReader capgroups rd 0) ng) 1001 -1)))")))
 
 ;; Replaces the single occurrence of old in txt.
 (def- plant! ((label str) (txt str) (old str) (new str)) -> str !io
@@ -760,13 +270,13 @@
             (fx= (length parts) 2))
     (cat (car parts) new (nth 1 parts))))
 
-;; A fault counts as caught when a run fails, traps, times out or changes a digest.
+;; A fault counts as caught when a run with the directed probes fails, traps, times out or changes a digest.
 (def- caught-p ((exe str) (row (list str))) -> bool !exec
-  (let ((r (sh/exec-cmd (append (list "timeout" "30" exe) (run-args row)) "")))
+  (let ((r (sh/exec-cmd (append (list "timeout" "60" exe "p") (run-args row)) "")))
     (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) (nth 2 row))))))
 
 ;; Rebuilds whatever a fault touches, links the rest unchanged and runs the short digests and the probes.
-(def- run-faults! ((rows (list (list str))) (dir str) (cc str) (src str) (objs str) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-faults! ((rows (list (list str))) (dir str) (cc str) (reader str) (srcs (list str)) (objs str) (n i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (null rows) n
     (let* ((row (car rows)) (path (car row)) (name (nth 1 row)) (c (equal path (header)))
            (odir (sh/path-join dir "fault_o")) (exe (sh/path-join dir "fault"))
@@ -781,34 +291,36 @@
           (build-leaf! name bad (if wire (wire-defs) (arrow-defs)) odir
                        (if wire "rt_parquet_wire_leaves.o" "rt_parquet_arrow_leaves.o"))
           t))
-      (must-run! (cat "link fault " name) (build-argv cc (list "-O1" "-DPROBE") (if c bad (header)) src odir exe))
+      (must-run! (cat "link fault " name)
+        (link-argv cc nil (if c (reader-object! cc (list "-O1") bad dir "fault_reader") reader) srcs odir exe))
       (check! (cat "planted fault survived: " name)
               (or (caught-p exe (all-steps)) (caught-p exe (some-files)) (caught-p exe (probes))))
       (print (cat "  [KILLED] " name))
-      (run-faults! (cdr rows) dir cc src objs (fx+ n 1)))))
+      (run-faults! (cdr rows) dir cc reader srcs objs (fx+ n 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gates
 ;; ---------------------------------------------------------------------------
 
-;; Guard pages, sanitizers and Valgrind over the short digests.
-(def- gate2! ((dir str) (cc str) (src str) (objs str)) -> bool (!io !fs-ro !exec)
+;; Guard pages, sanitizers and Valgrind over the short digests. The sanitizers instrument the C reader and check the libc calls of
+;; every object. The harness and the leaves are Alien-S objects without instrumentation, which guard pages and Memcheck cover.
+(def- gate2! ((dir str) (cc str) (reader str) (srcs (list str)) (objs str)) -> bool (!io !fs !fs-ro !exec)
   (let ((clang (sh/which "clang")) (vg (sh/which "valgrind")) (exe (sh/path-join dir "checked")))
-    (must-run! "guard page build" (build-argv cc (list "-O2" "-DGUARD") (header) src objs exe))
-    (golden! "guard pages" (list exe) (all-steps))
-    (golden! "guard pages" (list exe) (some-files))
+    (must-run! "guard page build" (link-argv cc nil reader srcs objs exe))
+    (golden! "guard pages" (list exe "g") (all-steps))
+    (golden! "guard pages" (list exe "g") (some-files))
     (print "[PASS] Gate 2: heap blocks end at unreadable pages")
     (if (not (stringp clang)) (print "[SKIP] Clang ASan + UBSan: clang not found")
-      (progn
+      (let ((san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
         (must-run! "sanitizer build"
-          (build-argv (str clang) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all") (header) src objs exe))
-        (golden! "ASan + UBSan" (list exe) (all-steps))
-        (golden! "ASan + UBSan" (list exe) (some-files))
-        (print "[PASS] Gate 2: Clang ASan + UBSan")))
+          (link-argv (str clang) san (reader-object! (str clang) (append (list "-O1" "-g") san) (header) dir "pq_san") srcs objs exe))
+        (golden! "ASan + UBSan" (list exe "n") (all-steps))
+        (golden! "ASan + UBSan" (list exe "n") (some-files))
+        (print "[PASS] Gate 2: Clang ASan + UBSan of the C reader")))
     (if (not (stringp vg)) (print "[SKIP] Valgrind: valgrind not found")
       (let ((argv (vgs/valgrind-argv (str vg) dir (list "-q" "--error-exitcode=9" "--leak-check=full"
-                                                        "--errors-for-leak-kinds=all" exe))))
-        (must-run! "valgrind build" (build-argv cc (list "-O1" "-g") (header) src objs exe))
+                                                        "--errors-for-leak-kinds=all" exe "v"))))
+        (must-run! "valgrind build" (link-argv cc nil (reader-object! cc (list "-O1" "-g") (header) dir "pq_vg") srcs objs exe))
         (golden! "Valgrind" argv (all-steps))
         (golden! "Valgrind" argv (no-flags))
         (print "[PASS] Gate 2: Valgrind 0 errors, 0 leaks")))
@@ -821,21 +333,20 @@
       (progn (print "[SKIP-SUITE] m18_parquet_programs_fs_test: C compiler not found") 0)
       (sh/with-temp-dir "m18_pq_"
         (lambda (dir)
-          (let ((src (sh/path-join dir "pq.c")) (exe (sh/path-join dir "pq")))
-            (write-file src (cat (c-env) "\n" (c-probe) "\n" (c-gen) "\n" (c-drive) "\n" (c-rare) "\n"))
+          (let* ((reader (reader-object! (str cc) (list "-O2" "-g" "-fstack-protector-all") (header) dir "pq_reader"))
+                 (srcs (build-harness! dir (record-text (co/debug-info! reader)))) (exe (sh/path-join dir "pq")))
             (build-leaf! "wire" (wire-src) (wire-defs) dir "rt_parquet_wire_leaves.o")
             (build-leaf! "arrow" (arrow-src) (arrow-defs) dir "rt_parquet_arrow_leaves.o")
-            (must-run! "build" (build-argv (str cc) (list "-O2" "-fstack-protector-all") (header) src dir exe))
-            (golden! "every step" (list exe) (all-steps))
-            (golden! "files" (list exe) (some-files))
-            (golden! "files" (list exe) (more-files))
+            (must-run! "build" (link-argv (str cc) nil reader srcs dir exe))
+            (golden! "every step" (list exe "n") (all-steps))
+            (golden! "files" (list exe "n") (some-files))
+            (golden! "files" (list exe "n") (more-files))
             (print "[PASS] Gate 1: 75,000 requests match the C reader")
-            (gate2! dir (str cc) src dir)
-            (must-run! "probe build" (build-argv (str cc) (list "-O2" "-DPROBE" "-DGUARD") (header) src dir exe))
-            (golden! "changed records" (list exe) (probes))
+            (gate2! dir (str cc) reader srcs dir)
+            (golden! "changed records" (list exe "pg") (probes))
             (print "[PASS] Gate 3: empty records and skipped steps refused; 300,000 changed records without a trap, hang or stray read")
-            (let ((n (run-faults! (faults) dir (str cc) src dir 0)))
-              (check! "at least 8 planted faults" (fx>= n 8))
+            (let ((n (run-faults! (faults) dir (str cc) reader srcs dir 0)))
+              (check! "44 planted faults" (fx= n 44))
               (print (cat "[PASS] Gate 4: " (str n) " planted faults caught")))
             (print "M18_PARQUET_PROGRAMS_FS_OK")
             0))))))

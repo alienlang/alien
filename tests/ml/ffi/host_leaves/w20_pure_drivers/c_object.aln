@@ -1,0 +1,308 @@
+;;; tests/ml/ffi/host_leaves/w20_pure_drivers/c_object.aln -- Production C for the Typed Alien-S drivers without a line of C in
+;;; the tests: objects whose static functions and data also have global names, and struct-layouts read from debug information.
+
+(module w20_pure_drivers.c_object
+  (import binfmt_wire :as w)
+  (import elf :as elf)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export darwin-p clang-p keep-flags static-flags header-flags dead-strip c-object! debug-info! debug-info-from! offset-of size-of
+          enum-value layout number-leaf)
+
+  (def darwin-p () -> bool !exec (s/contains (at (sh/exec-cmd (list "uname" "-s") "") 1) "Darwin"))
+  (def clang-p ((cc str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list cc "--version") ""))) (or (s/contains (at r 1) "clang") (s/contains (at r 1) "Apple"))))
+
+  ;; ---- Objects ----
+
+  ;; Compiler flags that keep static functions which their file defines and never calls. An attribute goes in front of the name,
+  ;; so a name with a call in the same file can't be here. The attribute also keeps the C calling convention.
+  (def keep-flags ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-D" (car names) "=__attribute__((used)) " (car names)) (keep-flags (cdr names)))))
+
+  ;; Optimization flags under which static functions with callers also keep their code and the C calling convention. Clang has
+  ;; no flag for that, but doesn't touch them at -O0.
+  (def static-flags ((cc str) (opt str)) -> (list str) !exec
+    (if (clang-p cc) (list "-O0") (list opt "-fkeep-static-functions")))
+
+  ;; Includes of the lines of alien_ml_rt.c up to rt_ops.h.
+  (def- first-headers ((lines (list str))) -> (list str)
+    (let ((line (car lines)))
+      (if (s/starts-with line "#include \"")
+        (let ((h (sub line 10 (string-find line "\"" 10))))
+          (cons "-include" (cons (cat "ext/ml/" h) (if (equal h "rt_ops.h") nil (first-headers (cdr lines))))))
+        (first-headers (cdr lines)))))
+
+  ;; Flags to compile one header of the runtime by itself: the headers that come first in alien_ml_rt.c and the leaves that they
+  ;; insist on. Their static functions without a definition become imports of the object, which GCC always warns about.
+  (def header-flags () -> (list str) !fs-ro
+    (append (append (list "-std=c11" "-ffp-contract=off" "-w" "-I." "-DRT_COMMON_WANT_FWD_DECLS")
+                    (have-flags (list "C7B" "C9E" "CPU_BF16_FFI" "NEON_GEMM" "QDECODE" "W10B_PATH_CLUSTER" "W2C" "W2D" "W2H" "W3B"
+                                      "W5A" "W7A" "W7B" "W7_DLPACK_FEAT" "W8A_CUBLAS" "W8B_CUDA_CORE")))
+            (first-headers (s/split-lines (read-file "ext/ml/alien_ml_rt.c")))))
+  (def- have-flags ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-DALIEN_ML_HAVE_" (car names) "_LEAVES") (have-flags (cdr names)))))
+
+  ;; Linker flag that leaves out functions without callers, so that what only they import may be missing.
+  (def dead-strip () -> str !exec (if (darwin-p) "-Wl,-dead_strip" "-Wl,--gc-sections"))
+
+  ;; Assembler lines that give each alias "NEW=OLD" the address of the static function or variable OLD.
+  (def- alias-lines ((aliases (list str)) (us str)) -> str
+    (if (null aliases) ""
+      (let* ((a (car aliases)) (k (string-find a "=" 0)) (new (cat us (sub a 0 k))))
+        (cat ".globl " new "\n.set " new ", " us (sub a (fx+ k 1) (len a)) "\n" (alias-lines (cdr aliases) us)))))
+
+  ;; Run a command that must succeed.
+  (def- run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (at r 1) (error (cat what ": " (at r 1) (at r 2))))))
+
+  ;; Compile src with cc and flags to dir/stem.o with aliases, and return that path. The compiler writes assembly, and a second
+  ;; assembly file includes it and adds the aliases. A missing name fails when the program is linked.
+  (def c-object! ((dir str) (stem str) (cc str) (flags (list str)) (src str) (aliases (list str))) -> str (!fs !exec)
+    (let ((asm (sh/path-join dir (cat stem ".s"))) (top (sh/path-join dir (cat stem ".alias.s")))
+          (obj (sh/path-join dir (cat stem ".o"))))
+      (run! (cat "compile " src) (cons cc (append flags (list "-S" "-x" "c" src "-o" asm))))
+      (write-file top (cat ".include \"" asm "\"\n" (alias-lines aliases (if (darwin-p) "_" ""))))
+      (run! (cat "assemble " src) (list cc "-c" top "-o" obj))
+      (sh/rm-rf asm)
+      obj))
+
+  ;; ---- Debug information, as readelf or llvm-dwarfdump prints it ----
+
+  ;; The debug information of an object as text, which the functions below search.
+  (def debug-info! ((obj str)) -> str (!fs-ro !exec)
+    (debug-info-from! (list (list "readelf" "--debug-dump=info" "--dwarf-depth=3" "-W") (list "llvm-dwarfdump") (list "dwarfdump"))
+                      obj))
+
+  ;; The text of the first of these commands that is installed, accepts its options and prints one of the two formats. Without
+  ;; one, this module reads the object itself.
+  (def debug-info-from! ((readers (list (list str))) (obj str)) -> str (!fs-ro !exec)
+    (if (null readers) (elf-info (read-file obj))
+      (let* ((argv (car readers)) (tool (sh/which (car argv)))
+             (r (if (stringp tool) (sh/exec-cmd (cons (str tool) (append (cdr argv) (list obj))) "") (vec 127 "" "")))
+             (out (at r 1)))
+        (if (and (fx= (at r 0) 0) (or (s/contains out "(DW_TAG_compile_unit)") (s/contains out ": DW_TAG_compile_unit"))) out
+          (debug-info-from! (cdr readers) obj)))))
+
+  ;; ---- Debug information, read from an ELF object ----
+
+  ;; The sections of DWARF 4 or 5 and what the linker would add at an offset of .debug_info and of .debug_str_offsets.
+  (struct Dwarf (info str) (abbrev str) (strs str) (lines str) (offsets str) (info-fix (map i64 i64)) (offsets-fix (map i64 i64)))
+  ;; What the entries with one code have in common: the tag, whether children follow, and (attribute form constant) of each value.
+  (struct Shape (tag i64) (parent bool) (attrs (list (list i64))))
+
+  (def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error (cat "debug information: " e)))))
+  (def- section ((b str) (f elf/ElfFile) (name str)) -> str
+    (match (elf/elf-section-by-name f name)
+      ((r/None) "")
+      ((r/Some h) (if (elf/elf-section-compressed-p h) (error (cat "compressed section " name))
+                    (match (elf/elf-shdr-bytes b h) ((r/Some x) x) ((r/None) (error (cat "damaged section " name))))))))
+  (def- fixes ((f elf/ElfFile) (name str) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (let ((rs (elf/elffile-relas f)))
+      (if (fx>= i (len rs)) m
+        (let ((x (at rs i)))
+          (fixes f name (fx+ i 1)
+                 (if (not (equal (elf/elfrela-section x) name)) m
+                   (map-put m (fixnum (elf/elfrela-offset x))
+                            (fixnum (+ (elf/elfrela-addend x) (elf/elfsym-value (at (elf/elffile-symtab f) (elf/elfrela-sym-index x))))))))))))
+  (def- fixnum ((x int)) -> i64 (if (fixnump x) x (error "relocation out of range in debug information")))
+
+  ;; A LEB128 number and the position after it. One that doesn't fit is -1.
+  (def- uleb ((b str) (p i64)) -> (pair i64 i64)
+    (let* ((n (ok (w/read-uleb128 b p (len b)))) (v (car n))) (cons (if (fixnump v) v -1) (cdr n))))
+  (def- cstr ((b str) (k i64)) -> str (ok (w/read-cstr b 0 (len b) k 65536)))
+  (def- word ((b str) (fix (map i64 i64)) (p i64)) -> i64 (if (map-has fix p) (map-get fix p) (w/u32-at b p nil)))
+  ;; An unsigned little-endian number of n bytes. One of eight bytes that doesn't fit is -1.
+  (def- le ((b str) (p i64) (n i64)) -> i64
+    (cond ((fx= n 8) (w/u64-fit-at b p nil)) ((fx= n 0) 0) (t (fx+ (byte b p) (fx* 256 (le b (fx+ p 1) (fx- n 1)))))))
+
+  ;; Bytes of a value in a form of fixed size, or -1.
+  (def- form-size ((form i64)) -> i64
+    (case form
+      ((25 33) 0) ((11 12 17 37 41) 1) ((5 18 38 42) 2) ((39 43) 3) ((6 14 16 19 23 31 40 44) 4) ((1 7 20 32) 8) ((30) 16)
+      (else -1)))
+  ;; The position after a value: of fixed size, a string, a block with its length in front, or a LEB128 number.
+  (def- form-end ((b str) (p i64) (form i64)) -> i64
+    (cond
+      ((fx>= (form-size form) 0) (fx+ p (form-size form)))
+      ((fx= form 8) (fx+ (fx+ p (len (cstr b p))) 1))
+      ((fx= form 10) (fx+ (fx+ p 1) (byte b p)))
+      ((or (fx= form 9) (fx= form 24)) (let ((n (uleb b p))) (fx+ (cdr n) (car n))))
+      ((fx= form 13) (cdr (ok (w/read-sleb128 b p (len b)))))
+      ((or (fx= form 15) (fx= form 26) (fx= form 27) (fx= form 34) (fx= form 35)) (cdr (uleb b p)))
+      (t (error (cat "form " (str form) " in debug information")))))
+  ;; Its text: a name, a number or a reference. Other values, which no lookup needs, are a question mark.
+  (def- form-text ((o Dwarf) (p i64) (form i64) (constant i64)) -> str
+    (let ((b (dwarf-info o)))
+      (case form
+        ((8) (cstr b p))
+        ((14) (cstr (dwarf-strs o) (word b (dwarf-info-fix o) p)))
+        ((31) (cstr (dwarf-lines o) (word b (dwarf-info-fix o) p)))
+        ((26 37 38 39 40)
+         (let ((i (if (fx= form 26) (car (uleb b p)) (le b p (form-size form)))))
+           (cstr (dwarf-strs o) (word (dwarf-offsets o) (dwarf-offsets-fix o) (fx+ 8 (fx* 4 i))))))
+        ((17 18 19 20) (cat "<0x" (str (le b p (form-size form))) ">"))
+        ((5 6 7 11) (str (le b p (form-size form))))
+        ((13) (str (car (ok (w/read-sleb128 b p (len b))))))
+        ((15) (str (car (uleb b p))))
+        ((25) "1")
+        ((33) (str constant))
+        (else "?"))))
+
+  ;; Shapes by code, from position p of .debug_abbrev on.
+  (def- shapes ((b str) (p i64) (m (map i64 Shape))) -> (map i64 Shape)
+    (let ((code (uleb b p)))
+      (if (fx= (car code) 0) m
+        (let* ((tag (uleb b (cdr code))) (attrs (specs b (fx+ (cdr tag) 1) nil)))
+          (shapes b (cdr attrs) (map-put m (car code) (make-shape (car tag) (fx= (byte b (cdr tag)) 1) (car attrs))))))))
+  (def- specs ((b str) (p i64) (acc (list (list i64)))) -> (pair (list (list i64)) i64)
+    (let* ((name (uleb b p)) (form (uleb b (cdr name))) (k (cdr form)) (constant (if (fx= (car form) 33) (uleb b k) (cons 0 k))))
+      (if (fx= (car form) 0) (cons (reverse acc) k)
+        (specs b (cdr constant) (cons (list (car name) (car form) (car constant)) acc)))))
+
+  (def- tag-text ((tag i64)) -> str
+    (case tag ((13) "member") ((19) "structure_type") ((22) "typedef") ((40) "enumerator") ((52) "variable") (else (str tag))))
+  (def- attr-text ((name i64)) -> str
+    (case name ((3) "name") ((11) "byte_size") ((28) "const_value") ((56) "data_member_location") ((60) "declaration") ((73) "type")
+      (else "")))
+  ;; The lines of the values from position p on, last line first, and the position after them.
+  (def- values-text ((o Dwarf) (p i64) (attrs (list (list i64))) (acc (list str))) -> (pair (list str) i64)
+    (if (null attrs) (cons acc p)
+      (let* ((a (car attrs)) (name (attr-text (car a))) (form (nth 1 a)))
+        (values-text o (form-end (dwarf-info o) p form) (cdr attrs)
+                     (if (equal name "") acc (cons (cat "  DW_AT_" name " : " (form-text o p form (nth 2 a)) "\n") acc))))))
+  ;; The lines of the entries from position p on, as readelf writes them but with decimal offsets.
+  (def- entries-text ((o Dwarf) (m (map i64 Shape)) (p i64) (level i64) (acc (list str))) -> (list str)
+    (if (fx>= p (len (dwarf-info o))) acc
+      (let ((code (uleb (dwarf-info o) p)))
+        (if (fx= (car code) 0) (entries-text o m (cdr code) (fx- level 1) acc)
+          (let* ((shape (map-get m (car code)))
+                 (head (cat " <" (str level) "><" (str p) ">: (DW_TAG_" (tag-text (shape-tag shape)) ")\n"))
+                 (vals (values-text o (cdr code) (shape-attrs shape) (cons head acc))))
+            (entries-text o m (cdr vals) (if (shape-parent shape) (fx+ level 1) level) (car vals)))))))
+
+  ;; The text of the only compile unit of an object. Every other input is an error.
+  (def- elf-info ((b str)) -> str
+    (let* ((f (ok (elf/elf-parse-opts b (w/binfmt-limits 1024 65536 4194304 4194304 4096 0 65536 65536))))
+           (o (make-dwarf (section b f ".debug_info") (section b f ".debug_abbrev") (section b f ".debug_str")
+                          (section b f ".debug_line_str") (section b f ".debug_str_offsets")
+                          (fixes f ".rela.debug_info" 0 (make-map)) (fixes f ".rela.debug_str_offsets" 0 (make-map))))
+           (info (dwarf-info o)) (n (len info)) (v (if (fx< n 12) 0 (w/u16-at info 4 nil))))
+      (cond
+        ((not (fx= (elf/elfehdr-data (elf/elffile-ehdr f)) 1)) (error "debug information of a big-endian object"))
+        ((not (and (or (fx= v 4) (and (fx= v 5) (fx= (byte info 6) 1))) (fx= (fx+ (w/u32-at info 0 nil) 4) n)))
+         (error "record layouts need one compile unit with debug information in DWARF 4 or 5"))
+        (t (let ((at-abbrev (word info (dwarf-info-fix o) (if (fx= v 5) 8 6))))
+             (string-join (reverse (entries-text o (shapes (dwarf-abbrev o) at-abbrev (make-map)) (if (fx= v 5) 12 11) 0 nil)) ""))))))
+
+  ;; ---- Lookups ----
+
+  ;; An entry is the position of the line with its tag. readelf writes "<depth><offset>: ... (DW_TAG_x)", and dwarfdump writes
+  ;; "0xoffset:" and two spaces for each level in front of DW_TAG_x.
+  (def- elf-p ((x str)) -> bool (fx>= (string-find x "><" 0) 0))
+  (def- line-start ((x str) (k i64)) -> i64 (if (or (fx= k 0) (fx= (byte x (fx- k 1)) 10)) k (line-start x (fx- k 1))))
+  (def- line-end ((x str) (k i64)) -> i64 (let ((e (string-find x "\n" k))) (if (fx< e 0) (len x) e)))
+  ;; The entry after position k, or -1.
+  (def- next-entry ((x str) (k i64)) -> i64
+    (let ((g (string-find x "DW_TAG_" k))) (if (fx< g 0) g (line-start x g))))
+  (def- after-tag ((x str) (e i64)) -> i64 (fx+ (string-find x "DW_TAG_" e) 7))
+  (def- tag-p ((x str) (e i64) (name str)) -> bool
+    (let ((k (after-tag x e))) (s/starts-with (sub x k (line-end x k)) name)))
+  ;; Its level: 0 for the compile unit and 1 for what a file defines outside functions.
+  (def- depth ((x str) (e i64)) -> i64
+    (if (fx= (byte x e) 48) (fx/ (fx- (fx- (after-tag x e) e) 19) 2) (decimal (sub x (fx+ (string-find x "<" e) 1) (string-find x ">" e)))))
+
+  ;; The line of attribute DW_AT_name of entry e, or "".
+  (def- attr-line ((x str) (e i64) (name str)) -> str
+    (let* ((from (after-tag x e)) (end (next-entry x from)) (k (string-find x (cat "DW_AT_" name) from)))
+      (if (or (fx< k 0) (and (fx>= end 0) (fx> k end))) "" (sub x k (line-end x k)))))
+  ;; Its last word without parentheses and quotes, which is a name or a number.
+  (def- attr ((x str) (e i64) (name str)) -> str
+    (let ((w (s/split-ws (s/replace-all (s/replace-all (s/replace-all (attr-line x e name) "\"" " ") "(" " ") ")" " "))))
+      (if (null w) "" (str (nth (fx- (length w) 1) w)))))
+  (def- decimal ((v str)) -> i64
+    (let ((n (s/parse-uint v))) (if (null n) (error (cat "not a number in debug information: " v)) n)))
+  (def- number ((what str) (v str)) -> i64
+    (cond
+      ((equal v "") (error (cat "debug information has no " what)))
+      ((s/starts-with v "0x") (hex v 2 0))
+      (t (decimal v))))
+  (def- hex ((v str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len v)) acc
+      (let ((c (byte v i))) (hex v (fx+ i 1) (fx+ (fx* acc 16) (fx- c (if (fx< c 58) 48 87)))))))
+  ;; The entry that the type of e refers to, or -1.
+  (def- type-entry ((x str) (e i64)) -> i64
+    (let* ((line (attr-line x e "type")) (k (string-find line "0x" 0)))
+      (if (fx< k 0) k
+        (let ((h (sub line (fx+ k 2) (hex-end line (fx+ k 2)))))
+          (if (elf-p x) (found-line x (string-find x (cat "><" h ">: ") 0)) (found-line x (string-find x (cat "\n0x" h ": ") 0)))))))
+  (def- found-line ((x str) (k i64)) -> i64 (if (fx< k 0) k (line-start x (fx+ k 1))))
+  (def- hex-end ((l str) (i i64)) -> i64
+    (let ((c (if (fx< i (len l)) (byte l i) 0)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex-end l (fx+ i 1)) i)))
+
+  ;; The structure behind entry e: itself, or what its names, qualifiers and array types lead to.
+  (def- record ((x str) (e i64)) -> i64
+    (cond
+      ((fx< e 0) (error "debug information has no such structure"))
+      ((tag-p x e "structure_type") e)
+      (t (record x (type-entry x e)))))
+  ;; The definitions with this name at level d under one of these tags, from position k on. Declarations don't count.
+  (def- named ((x str) (tags (list str)) (d i64) (name str) (k i64)) -> (list i64)
+    (let ((hit (string-find x (cat (if (elf-p x) " " "\"") name (if (elf-p x) "\n" "\"")) k)))
+      (if (fx< hit 0) nil
+        (let ((e (enclosing x (line-start x hit))) (more (named x tags d name (fx+ hit 1))))
+          (if (and (equal (attr x e "name") name) (fx= (depth x e) d) (any-tag-p x e tags) (equal (attr-line x e "declaration") ""))
+            (cons e more)
+            more)))))
+  ;; The only one of these entries.
+  (def- only ((name str) (es (list i64))) -> i64
+    (cond
+      ((null es) (error (cat "debug information has no " name)))
+      ((null (cdr es)) (car es))
+      (t (error (cat "debug information has more than one " name)))))
+  (def- any-tag-p ((x str) (e i64) (tags (list str))) -> bool
+    (if (null tags) nil (or (tag-p x e (car tags)) (any-tag-p x e (cdr tags)))))
+  ;; The entry that the line at k belongs to.
+  (def- enclosing ((x str) (k i64)) -> i64
+    (if (or (fx= k 0) (s/contains (sub x k (line-end x k)) "DW_TAG_")) k (enclosing x (line-start x (fx- k 1)))))
+  ;; The structure that a name stands for at file level. A tag, a typedef and variables may share it if they mean the same one.
+  (def- root ((x str) (name str)) -> i64
+    (only name (records x (named x (list "structure_type" "typedef" "variable") 1 name 0) nil)))
+  (def- records ((x str) (es (list i64)) (acc (list i64))) -> (list i64)
+    (if (null es) acc
+      (let ((r (record x (car es)))) (records x (cdr es) (if (member r acc) acc (cons r acc))))))
+
+  ;; The members with this name of the structure entry at level d, from entry e on.
+  (def- members ((x str) (d i64) (e i64) (name str)) -> (list i64)
+    (if (or (fx< e 0) (fx<= (depth x e) d)) nil
+      (let ((more (members x d (next-entry x (after-tag x e)) name)))
+        (if (and (fx= (depth x e) (fx+ d 1)) (tag-p x e "member") (equal (attr x e "name") name)) (cons e more) more))))
+  (def- walk ((x str) (e i64) (path (list str)) (off i64)) -> i64
+    (if (null path) off
+      (let* ((r (record x e)) (m (only (cat "member " (car path)) (members x (depth x r) (next-entry x (after-tag x r)) (car path)))))
+        (walk x m (cdr path) (fx+ off (number (car path) (attr x m "data_member_location")))))))
+
+  ;; Offset of a member such as "cu.stream" in the structure that a type or variable names.
+  (def offset-of ((x str) (name str) (path str)) -> i64 (walk x (root x name) (s/split-str path ".") 0))
+  (def size-of ((x str) (name str)) -> i64 (number name (attr x (record x (root x name)) "byte_size")))
+  (def enum-value ((x str) (name str)) -> i64 (number name (attr x (only name (named x (list "enumerator") 2 name 0)) "const_value")))
+
+  ;; "(struct-layout NAME ...)" with a byte at the start of each member and the size of the C structure. A member is its path in
+  ;; C, or "FIELD=PATH" to give it another name. A struct-layout has at most 2^24 bytes, so that of a larger C structure ends after
+  ;; its last member here. number-leaf makes a leaf that returns a number, for its size and for members further back.
+  (def layout ((x str) (name str) (type str) (members (list str))) -> str
+    (cat "(struct-layout " name (fields (s/sort-strings (placed x type members)) 0 (size-of x type)) ")\n"))
+  (def number-leaf ((name str) (n i64)) -> str (cat "\n(def- " name " () -> i64 (return " (str n) "))\n"))
+  ;; "OFFSET FIELD" for each member, with ten digits.
+  (def- placed ((x str) (type str) (members (list str))) -> (list str)
+    (if (null members) nil
+      (let* ((m (car members)) (k (string-find m "=" 0)) (off (offset-of x type (sub m (fx+ k 1) (len m)))))
+        (cons (cat (s/pad-left (str off) 10 "0") " " (if (fx< k 0) m (sub m 0 k))) (placed x type (cdr members))))))
+  (def- gap ((from i64) (to i64)) -> str
+    (if (fx= from to) "" (cat "\n  (to_" (str to) " (array u8 " (str (fx- to from)) "))")))
+  (def- fields ((ms (list str)) (from i64) (size i64)) -> str
+    (if (null ms) (if (fx> size 16777216) "" (gap from size))
+      (let ((off (decimal (sub (car ms) 0 10))))
+        (cat (gap from off) " (" (sub (car ms) 11 (len (car ms))) " u8)" (fields (cdr ms) (fx+ off 1) size))))))
