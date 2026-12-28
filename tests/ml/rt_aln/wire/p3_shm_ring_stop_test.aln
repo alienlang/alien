@@ -1,0 +1,1357 @@
+;;; tests/ml/rt_aln/wire/p3_shm_ring_stop_test.aln -- A shared-memory stop wakes both ends at once.
+;;;
+;;; This suite proves the ring under ordinary traffic and the
+;;; stop a supervisor asks for through shm-ring-mark-closed!, where the interesting failure is a worker
+;;; that looks stopped only because its 50 ms futex slice happened to expire. The parent therefore waits
+;;; until the header says a forked worker is parked, gives it a millisecond to reach the futex, and asks
+;;; for the stop early in that slice. The worker stamps the monotonic clock as soon as its wait returns
+;;; and sends the stamp down a pipe, so the latency below comes from the parked process rather than from
+;;; how quickly the parent happened to reap it. A forked client gets the same treatment on resp_seq.
+;;;
+;;; The pure client call here is shm-ring-exchange!. The runtime builtin shm-ring-call returns reply bytes
+;;; or nil, so it has no way to carry ERR_STOPPED, but it is exactly the legacy client a stop must not hurt:
+;;; one test stops it in its tracks with SIGSTOP, publishes its reply, asks for the stop, and then lets it
+;;; finish. A simulated legacy C daemon gets the mirror test, because a request closed bit there would look
+;;; like new work. The rest of the suite covers the races and the housekeeping around those two: a pending
+;;; request does not start, 4 MiB copies racing a stop cannot erase it, a retired handle cannot stop the
+;;; ring that reused its slot, signals and lost peers beat traffic and timeouts, a parent can give up its
+;;; copy of the worker lock, bounds refuse cleanly, a failed mapping leaves no file or descriptor behind,
+;;; and the transport underneath does its ordinary socket, line, and blob work. Every forked child is
+;;; reaped or killed and reaped, and every temporary name is swept even when a check has already failed.
+;;; Linux glibc only.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/wire/p3_shm_ring_stop_test.aln --link-exe /tmp/p3_shm_ring_stop_test \
+;;;          --link-lib dl --link-lib pthread --link-lib m && /tmp/p3_shm_ring_stop_test
+
+(import wire.shm_ring :as ring)
+(import wire.transport :as tr)
+(import core.error :as e)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-ptrace "ptrace" ((req i32) (pid i32) (addr i64) (data i64)) -> i64)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout-ms i32)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((res i32) (rl c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((res i32) (rl c-ptr)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (proto i32) (fds c-ptr)) -> i32)
+
+;; Records one check. State packs the total under a million and the failures above it, in the same packed form.
+(def- chk ((st0 i64) (ok bool) (label str)) -> i64 !io
+  (if ok (fx+ st0 1) (progn (print (cat "[FAIL] " label)) (fx+ st0 1000001))))
+
+;; A C string the caller frees.
+(def- cstr ((s str)) -> i64 !ffi
+  (let ((p (c-malloc (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; True when a status is the stopped status and its wire spelling is the shared ERR_STOPPED tag.
+(def- stopped? ((status i64)) -> bool
+  (and (fx= status (ring/shm-stopped)) (equal (ring/shm-status-code status) (e/ERR-STOPPED))))
+
+;; One shared header word, read with acquire ordering because the peer may have written it a moment ago.
+(def- word ((r ring/ShmRing) (off i64)) -> i64 !ffi
+  (ffi-atomic-load-acq-u32 (ring/shm-ring-base r) off))
+
+;; True when a status is the stale handle status, spelling included.
+(def- stale-status? ((status i64)) -> bool
+  (and (fx= status (ring/shm-stale-handle)) (equal (ring/shm-status-code status) (e/ERR-STALE-HANDLE))))
+
+;; True when a close or another status call simply worked.
+(def- ok? ((status i64)) -> bool
+  (fx= status (ring/shm-ok)))
+
+;; Sleeps for whole milliseconds, which is the grain the race tests think in.
+(def- sleep-ms ((ms i64)) -> nil !ffi
+  (c-usleep (fx* ms 1000))
+  nil)
+
+;; True when the header holds exactly one negotiated stop: liveness, closed, stop, and both capability
+;; flags, with the closed bit set on both sequence words and their low halves left where traffic put them.
+(def- stop-header? ((r ring/ShmRing) (req i64) (resp i64)) -> bool !ffi
+  (and (fx= (word r 12) 31)
+       (fx= (word r 32) (fx+ 2147483648 req))
+       (fx= (word r 44) (fx+ 2147483648 resp))))
+
+;; A text request through the pure client, with the temporary buffer the checked ring copy needs.
+(def- push-text ((cli ring/ShmRing) (s str)) -> ring/ShmFrame !ffi
+  (let ((buf (c-malloc (len s))))
+    (ffi-write-bytes buf (len s) s)
+    (let ((frame (ring/shm-ring-push! cli buf (len s))))
+      (c-free buf)
+      frame)))
+
+;; One whole text exchange through the pure client.
+(def- exchange-text ((cli ring/ShmRing) (s str) (timeout-ms i64)) -> ring/ShmFrame !ffi
+  (let ((buf (c-malloc (len s))))
+    (ffi-write-bytes buf (len s) s)
+    (let ((frame (ring/shm-ring-exchange! cli buf (len s) timeout-ms)))
+      (c-free buf)
+      frame)))
+
+;; The bytes of a response frame, or "" when it carried none.
+(def- resp-text ((cli ring/ShmRing) (frame ring/ShmFrame)) -> str !ffi
+  (if (fx> (ring/ShmFrame-nbytes frame) 0)
+    (ffi-read-str (ring/shm-ring-resp-ptr cli) (ring/ShmFrame-nbytes frame))
+    ""))
+
+;; The request bytes a worker was handed.
+(def- req-text ((srv ring/ShmRing) (frame ring/ShmFrame)) -> str !ffi
+  (if (fx> (ring/ShmFrame-nbytes frame) 0)
+    (ffi-read-str (ring/shm-ring-req-ptr srv) (ring/ShmFrame-nbytes frame))
+    ""))
+
+;; What a forked peer sends its parent: the wait status, the clock as that wait returned, what a second
+;; call answered, and what asking for the stop again answered.
+(struct Report (status i64) (wake-ns i64) (second i64) (repeat i64))
+
+;; A pipe as its read and write descriptors, or -1 for both when pipe refused.
+(def- make-pipe () -> (pair i64 i64) !ffi
+  (let* ((fds (ffi-alloc-buf 8))
+         (made (c-pipe fds))
+         (rd (if (fx= made 0) (ffi-read-i32 fds 0) -1))
+         (wr (if (fx= made 0) (ffi-read-i32 fds 4) -1)))
+    (ffi-free-buf fds 8)
+    (cons rd wr)))
+
+;; One byte down a pipe, which is how the worker says its ring exists without anyone guessing at timing.
+(def- announce ((fd i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 8)))
+    (ffi-write-u8 buf 0 82)
+    (let ((n (tr/fd-write-exact fd buf 1)))
+      (ffi-free-buf buf 8)
+      (fx= n 1))))
+
+;; True when a pipe has something to say within a deadline, so a wedged child becomes a failed check that
+;; cleanup can kill instead of hanging the suite in a pipe read.
+(def- readable-within? ((fd i64) (timeout-ms i64)) -> bool !ffi
+  (let ((pfd (ffi-alloc-buf 8)))
+    (ffi-write-i32 pfd 0 fd)
+    (ffi-write-i32 pfd 4 1)
+    (let ((ready (c-poll pfd 1 timeout-ms)))
+      (ffi-free-buf pfd 8)
+      (fx> ready 0))))
+
+;; The announcement byte, checked rather than assumed.
+(def- announced? ((fd i64)) -> bool (!io !ffi)
+  (if (not (readable-within? fd 5000))
+    nil
+    (let* ((buf (ffi-alloc-buf 8))
+           (n (tr/fd-read-exact fd buf 1))
+           (got (fxand (ffi-read-u32 buf 0) 255)))
+      (ffi-free-buf buf 8)
+      (and (fx= n 1) (fx= got 82)))))
+
+;; Sends a whole report as four i64 words.
+(def- write-report ((fd i64) (rep Report)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 32)))
+    (ffi-write-i64 buf 0 (report-status rep))
+    (ffi-write-i64 buf 8 (report-wake-ns rep))
+    (ffi-write-i64 buf 16 (report-second rep))
+    (ffi-write-i64 buf 24 (report-repeat rep))
+    (let ((n (tr/fd-write-exact fd buf 32)))
+      (ffi-free-buf buf 32)
+      (fx= n 32))))
+
+;; Reads a whole report. A silent or short pipe becomes -1 statuses, so a dead or wedged child fails
+;; checks instead of hanging.
+(def- read-report ((fd i64)) -> Report !ffi
+  (let* ((buf (ffi-alloc-buf 32))
+         (n (if (readable-within? fd 7000) (tr/fd-read-exact fd buf 32) -1))
+         (rep (if (fx= n 32)
+                (make-report (ffi-read-i64-fx buf 0) (ffi-read-i64-fx buf 8)
+                             (ffi-read-i64-fx buf 16) (ffi-read-i64-fx buf 24))
+                (make-report -1 0 -1 -1))))
+    (ffi-free-buf buf 32)
+    rep))
+
+;; When the header first said this end was parked, or -1 at the deadline. Parking has to be observed,
+;; because stopping a spinning peer would be an easier test than the one this suite claims to run.
+(def- parked-at ((r ring/ShmRing) (off i64) (deadline i64)) -> i64 (!io !ffi)
+  (cond
+    ((not (fx= (word r off) 0)) (sys-time-ns))
+    ((fx> (sys-time-ns) deadline) -1)
+    (t (progn (c-usleep 100) (parked-at r off deadline)))))
+
+;; Reaps a child up to a deadline and returns whether it exited 0, with how long that took. A failed fork
+;; is refused here, because waitpid would read -1 as any child at all.
+(def- reap-within ((pid i64) (t0 i64) (deadline i64)) -> (pair bool i64) (!io !ffi)
+  (if (fx<= pid 0)
+    (cons nil 0)
+    (let* ((status (ffi-alloc-buf 8))
+         (rc (c-waitpid pid status 1))
+         (raw (ffi-read-i32 status 0))
+         (now (sys-time-ns)))
+    (ffi-free-buf status 8)
+    (cond
+      ((fx= rc pid) (cons (fx= raw 0) (fx- now t0)))
+      ((or (fx< rc 0) (fx> now deadline)) (cons nil (fx- now t0)))
+      (t (progn (c-usleep 100) (reap-within pid t0 deadline)))))))
+
+;; True once waitpid has no child left to report, which is what no zombie means.
+(def- no-zombie? ((pid i64)) -> bool !ffi
+  (let* ((status (ffi-alloc-buf 8)) (rc (c-waitpid pid status 1)))
+    (ffi-free-buf status 8)
+    (fx< rc 0)))
+
+;; Reaps a child whatever it decided to do: a graceful wait first, then SIGKILL and a blocking reap.
+;; SIGKILL also ends a SIGSTOPped child, so no failed check anywhere above can leave a process behind.
+;; True when the child had already finished on its own, which lets callers record that if it matters.
+(def- ensure-reaped ((pid i64) (deadline i64)) -> bool (!io !ffi)
+  (if (fx<= pid 0)
+    t
+    (let* ((status (ffi-alloc-buf 8))
+           (rc (c-waitpid pid status 1))
+           (now (sys-time-ns)))
+      (ffi-free-buf status 8)
+      (cond
+        ((or (fx= rc pid) (fx< rc 0)) t)
+        ((fx> now deadline)
+         (c-kill pid 9)
+         (let ((st (ffi-alloc-buf 8)))
+           (c-waitpid pid st 0)
+           (ffi-free-buf st 8)
+           nil))
+        (t (progn (c-usleep 200) (ensure-reaped pid deadline)))))))
+
+;; ensure-reaped with a second to finish gracefully, the usual allowance in this suite.
+(def- reap-child ((pid i64)) -> bool (!io !ffi)
+  (ensure-reaped pid (fx+ (sys-time-ns) 1000000000)))
+
+;; True when a shared header word reaches a value by a deadline. The legacy daemon publishes without a
+;; futex wake, so the parent polls the word the way its own loop polls the request.
+(def- word-reaches? ((r ring/ShmRing) (off i64) (want i64) (deadline i64)) -> bool (!io !ffi)
+  (cond
+    ((fx= (word r off) want) t)
+    ((fx> (sys-time-ns) deadline) nil)
+    (t (progn (c-usleep 100) (word-reaches? r off want deadline)))))
+
+;; True when a path is there.
+(def- exists? ((path str)) -> bool !ffi
+  (fx= (c-access path 0) 0))
+
+;; Closes a daemon ring and unlinks its name, in the cleanup order.
+(def- cleanup ((srv ring/ShmRing) (dir-fd i64) (name str)) -> bool !ffi
+  (let ((closed (ring/shm-ring-close! srv)))
+    (and (ok? closed) (tr/blob-unlink-safe dir-fd name))))
+
+;; Both ends of one ring in this process, for the races a fork cannot schedule on purpose.
+(struct EndPair (srv ring/ShmRing) (cli ring/ShmRing))
+
+;; Creates a ring and attaches its client while both sequences still agree, or nil.
+(def- open-ends ((dir str) (dir-fd i64) (name str)) -> any !ffi
+  (let ((made (ring/shm-ring-create dir-fd name 65536)))
+    (if (not (e/rt-ok? made))
+      nil
+      (let* ((srv (e/rt-val made)) (opened (ring/shm-ring-open (cat dir "/" name))))
+        (if (e/rt-ok? opened)
+          (make-endpair srv (e/rt-val opened))
+          (progn (cleanup srv dir-fd name) nil))))))
+
+;; Closes both ends and takes the ring file with them.
+(def- close-ends ((ends EndPair) (dir-fd i64) (name str)) -> bool !ffi
+  (let* ((cli (ring/shm-ring-close! (endpair-cli ends)))
+         (srv (cleanup (endpair-srv ends) dir-fd name)))
+    (and (ok? cli) srv)))
+
+;; Creates a ring with named buffers and attaches its client, or nil with nothing left behind.
+(def- open-ends-cap ((dir str) (dir-fd i64) (name str) (cap i64)) -> any !ffi
+  (let ((made (ring/shm-ring-create dir-fd name cap)))
+    (if (not (e/rt-ok? made))
+      nil
+      (let* ((srv (e/rt-val made)) (opened (ring/shm-ring-open (cat dir "/" name))))
+        (if (e/rt-ok? opened)
+          (make-endpair srv (e/rt-val opened))
+          (progn (cleanup srv dir-fd name) nil))))))
+
+;; One whole text exchange between ends in this process, serving the middle by hand.
+(def- serve-ping ((ends EndPair) (text str) (reply str)) -> bool !ffi
+  (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+         (sent (push-text cli text))
+         (got (ring/shm-ring-wait-request! srv 5000 -1))
+         (published (ring/shm-ring-publish-text! srv reply))
+         (back (ring/shm-ring-wait-response! cli 5000)))
+    (and (ok? (ring/ShmFrame-status sent)) (ok? (ring/ShmFrame-status got))
+         (equal (req-text srv got) text) (ok? published)
+         (ok? (ring/ShmFrame-status back)) (equal (resp-text cli back) reply))))
+
+;; Stores one shared header word directly, the way a legacy peer or a hostile one would.
+(def- set-word! ((r ring/ShmRing) (off i64) (val i64)) -> nil !ffi
+  (ffi-atomic-store-rel-u32! (ring/shm-ring-base r) off val)
+  nil)
+
+;; A socket pair as its two descriptors, or -1 for both. AF_UNIX stream pairs stand in for the paired
+;; daemon socket wherever a test only needs a peer that can vanish.
+(def- make-socketpair () -> (pair i64 i64) !ffi
+  (let* ((fds (ffi-alloc-buf 8))
+         (made (c-socketpair 1 1 0 fds))
+         (a (if (fx= made 0) (ffi-read-i32 fds 0) -1))
+         (b (if (fx= made 0) (ffi-read-i32 fds 4) -1)))
+    (ffi-free-buf fds 8)
+    (cons a b)))
+
+;; The error tag itself. A requested stop is neither a close nor a timeout, in status or in spelling.
+(def- test-tag ((st0 i64)) -> i64 !io
+  (let* ((st1 (chk st0 (equal (e/ERR-STOPPED) "ERR_STOPPED") "ERR_STOPPED keeps its wire spelling"))
+         (st2 (chk st1 (stopped? (ring/shm-stopped)) "the stopped status spells ERR_STOPPED"))
+         (st3 (chk st2 (and (equal (ring/shm-status-code (ring/shm-closed)) "ERR_CLOSED")
+                            (not (fx= (ring/shm-stopped) (ring/shm-closed))))
+                   "a stop is not a close"))
+         (st4 (chk st3 (and (equal (ring/shm-status-code (ring/shm-timeout)) "ERR_TIMEOUT")
+                            (not (fx= (ring/shm-stopped) (ring/shm-timeout))))
+                   "and a stop is not a timeout")))
+    (chk st4 (and (stale-status? (ring/shm-stale-handle))
+                  (fx= (fxor (ring/FLAG-STOP-AWARE-WORKER) (ring/FLAG-STOP-AWARE-CLIENT))
+                       (ring/FLAG-STOP-AWARE))
+                  (fx= (ring/shm-ring-clamp-cap 0) (ring/shm-ring-default-cap))
+                  (fx= (ring/shm-ring-clamp-cap 1) 65536)
+                  (fx= (ring/shm-ring-clamp-cap 999999999) 33554432))
+         "stale handles and the two stop capabilities keep their names and bounds")))
+
+;; A forked worker parked on req_seq
+
+;; The worker's whole life: its own ring, one real PING so the stop cannot be credited to a process that
+;; never served, then a five-second wait that only the stop should end quickly.
+(def- worker-main ((dir-fd i64) (name str) (wr i64)) -> i64 (!io !ffi)
+  (let ((made (ring/shm-ring-create dir-fd name 65536)))
+    (if (not (e/rt-ok? made))
+      (progn (c-close wr) 3)
+      (let* ((srv (e/rt-val made))
+             (ready (announce wr))
+             (first (ring/shm-ring-wait-request! srv 5000 -1))
+             (served (and ready (fx= (ring/ShmFrame-status first) (ring/shm-ok))
+                          (equal (req-text srv first) "PING")
+                          (fx= (ring/shm-ring-publish-text! srv "PONG") (ring/shm-ok)))))
+        (if (not served)
+          (progn (c-close wr) (cleanup srv dir-fd name) 4)
+          (let* ((frame (ring/shm-ring-wait-request! srv 5000 -1))
+                 (wake (sys-time-ns))
+                 (second (ring/shm-ring-wait-request! srv 5000 -1))
+                 (repeat (ring/shm-ring-mark-closed! srv))
+                 (sent (write-report wr (make-report (ring/ShmFrame-status frame) wake
+                                                     (ring/ShmFrame-status second) repeat))))
+            (c-close wr)
+            (if (and sent (cleanup srv dir-fd name)) 0 5)))))))
+
+;; What the parent does once the worker has been stopped and reaped: the client call that must not block,
+;; repeated stops, and the header they leave behind.
+(def- worker-after ((st0 i64) (dir str) (cli ring/ShmRing)) -> i64 (!io !ffi)
+  (let* ((t0 (sys-time-ns))
+         (call (exchange-text cli "PING" 5000))
+         (call-ns (fx- (sys-time-ns) t0))
+         (st1 (chk st0 (and (stopped? (ring/ShmFrame-status call))
+                            (fx= (ring/ShmFrame-nbytes call) 0))
+                   "a client call after the stop answers ERR_STOPPED"))
+         (st2 (chk st1 (fx<= call-ns 10000000)
+                   (cat "and it does so without blocking, in " (str (fx/ call-ns 1000)) " us")))
+         (again (list (ring/shm-ring-mark-closed! cli) (ring/shm-ring-mark-closed! cli)
+                      (ring/shm-ring-mark-closed! cli)))
+         (st3 (chk st2 (and (fx= (nth 0 again) (ring/shm-ok)) (fx= (nth 1 again) (ring/shm-ok))
+                            (fx= (nth 2 again) (ring/shm-ok)))
+                   "repeated stops all answer ok"))
+         (st4 (chk st3 (stopped? (ring/ShmFrame-status (exchange-text cli "PING" 5000)))
+                   "the client still hears ERR_STOPPED after them"))
+         (st5 (chk st4 (stop-header? cli 1 1)
+                   "the header holds one stop over sequence 1, not three stops or a reset")))
+    (chk st5 (and (ring/shm-ring-poisoned? cli) (ok? (ring/shm-ring-close! cli))
+                  (not (exists? (cat dir "/worker.shm"))))
+         "closing the client leaves no ring file, because the worker unlinked its own")))
+
+;; Checks a stopped child's report: the status, the wake latency against the parent's clock, and the calls
+;; the child made after waking. The label says which end was parked.
+(def- check-report ((st0 i64) (rep Report) (t0 i64) (label str)) -> i64 !io
+  (let* ((wake-ns (fx- (report-wake-ns rep) t0))
+         (st1 (chk st0 (stopped? (report-status rep)) (cat label " wakes with ERR_STOPPED")))
+         (st2 (chk st1 (and (fx>= wake-ns 0) (fx<= wake-ns 10000000))
+                   (cat label " wakes within 10 ms, and it took " (str (fx/ wake-ns 1000)) " us")))
+         (st3 (chk st2 (stopped? (report-second rep)) (cat label " hears ERR_STOPPED when it calls again"))))
+    (chk st3 (fx= (report-repeat rep) (ring/shm-ok)) (cat label " may safely ask for the stop it already got"))))
+
+;; The parked worker, stopped from the client end a supervisor attached after forking.
+(def- test-parked-worker ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((fds (make-pipe)) (rd (car fds)) (wr (cdr fds))
+         (pid (if (fx>= rd 0) (c-fork) -1)))
+    (if (fx= pid 0) (progn (c-close rd) (c-exit-now (worker-main dir-fd "worker.shm" wr))))
+    (c-close wr)
+    (if (or (fx< pid 0) (not (announced? rd)))
+      (progn (reap-child pid) (c-close rd) (tr/blob-unlink-safe dir-fd "worker.shm")
+             (chk st0 nil "the forked worker announces its ring"))
+      (let ((opened (ring/shm-ring-open (cat dir "/worker.shm"))))
+        (if (not (e/rt-ok? opened))
+          (progn (c-kill pid 9) (reap-child pid) (c-close rd) (tr/blob-unlink-safe dir-fd "worker.shm")
+                 (chk st0 nil "the parent attaches to the worker ring"))
+          (let* ((cli (e/rt-val opened))
+                 (ping (exchange-text cli "PING" 5000))
+                 (st1 (chk st0 (and (fx= (ring/ShmFrame-status ping) (ring/shm-ok))
+                                    (fx= (ring/ShmFrame-seq ping) 1) (equal (resp-text cli ping) "PONG"))
+                           "the worker serves a PING before anyone stops it"))
+                 (parked (parked-at cli 40 (fx+ (sys-time-ns) 1000000000)))
+                 (_slept (c-usleep 1000))
+                 (still (not (fx= (word cli 40) 0)))
+                 (t0 (sys-time-ns))
+                 (marked (ring/shm-ring-mark-closed! cli))
+                 (rep (read-report rd))
+                 (gone (reap-within pid t0 (fx+ t0 1000000000))))
+            (reap-child pid)
+            (c-close rd)
+            (print (cat "P3_SHM_RING_STOP_WORKER wake_ns=" (str (fx- (report-wake-ns rep) t0))
+                        " wake_ms=" (str (fx/ (fx- (report-wake-ns rep) t0) 1000000))
+                        " parked_ms_before_stop=" (str (fx/ (fx- t0 parked) 1000000))
+                        " exit_ns=" (str (cdr gone))))
+            (let* ((st2 (chk st1 (and (fx> parked 0) still (fx<= (fx- t0 parked) 20000000))
+                             "the header says the worker is parked, early in its 50 ms slice"))
+                   (st3 (chk st2 (fx= marked (ring/shm-ok)) "the parent asks for the stop from the client end"))
+                   (st4 (check-report st3 rep t0 "the parked worker"))
+                   (st5 (chk st4 (car gone) "the worker exits cleanly with status 0"))
+                   (st6 (chk st5 (no-zombie? pid) "waitpid has no worker left, so there is no zombie")))
+              (worker-after st6 dir cli))))))))
+
+;; A forked client parked on resp_seq
+
+;; The client's whole life: a real request nobody will serve, then a five-second response wait.
+(def- client-main ((cli ring/ShmRing) (wr i64)) -> i64 (!io !ffi)
+  (let ((sent (push-text cli "PING")))
+    (if (not (fx= (ring/ShmFrame-status sent) (ring/shm-ok)))
+      (progn (c-close wr) 4)
+      (let* ((frame (ring/shm-ring-wait-response! cli 5000))
+             (wake (sys-time-ns))
+             (second (exchange-text cli "PING" 5000))
+             (repeat (ring/shm-ring-mark-closed! cli))
+             (wrote (write-report wr (make-report (ring/ShmFrame-status frame) wake
+                                                  (ring/ShmFrame-status second) repeat))))
+        (c-close wr)
+        (if wrote 0 5)))))
+
+;; The parked client, stopped from the daemon end its supervisor created before forking.
+(def- test-parked-client ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "client.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the client ring opens")
+      (let* ((srv (endpair-srv ends)) (fds (make-pipe)) (rd (car fds)) (wr (cdr fds))
+             (pid (if (fx>= rd 0) (c-fork) -1)))
+        (if (fx= pid 0) (progn (c-close rd) (c-exit-now (client-main (endpair-cli ends) wr))))
+        (c-close wr)
+        (if (fx< pid 0)
+          (progn (c-close rd) (close-ends ends dir-fd "client.shm")
+                 (chk st0 nil "the forked client starts"))
+          (let* ((parked (parked-at srv 52 (fx+ (sys-time-ns) 1000000000)))
+                 (_slept (c-usleep 1000))
+                 (still (not (fx= (word srv 52) 0)))
+                 (t0 (sys-time-ns))
+                 (marked (ring/shm-ring-mark-closed! srv))
+                 (rep (read-report rd))
+                 (gone (reap-within pid t0 (fx+ t0 1000000000))))
+            (reap-child pid)
+            (c-close rd)
+            (print (cat "P3_SHM_RING_STOP_CLIENT wake_ns=" (str (fx- (report-wake-ns rep) t0))
+                        " wake_ms=" (str (fx/ (fx- (report-wake-ns rep) t0) 1000000))
+                        " parked_ms_before_stop=" (str (fx/ (fx- t0 parked) 1000000))
+                        " exit_ns=" (str (cdr gone))))
+            (let* ((st1 (chk st0 (and (fx> parked 0) still (fx<= (fx- t0 parked) 20000000))
+                             "the header says the client is parked, early in its 100 ms slice"))
+                   (st2 (chk st1 (fx= marked (ring/shm-ok)) "the parent asks for the stop from the daemon end"))
+                   (st3 (check-report st2 rep t0 "the parked client"))
+                   (st4 (chk st3 (and (car gone) (no-zombie? pid))
+                             "the client exits cleanly and leaves no zombie"))
+                   (st5 (chk st4 (stop-header? srv 1 0)
+                             "the stop keeps the unserved request sequence and invents no reply"))
+                   (st6 (chk st5 (stopped? (ring/ShmFrame-status
+                                            (ring/shm-ring-wait-request! srv 5000 -1)))
+                             "the daemon end hears ERR_STOPPED too, pending request and all")))
+              (chk st6 (close-ends ends dir-fd "client.shm") "both client-ring ends close and unlink"))))))))
+
+;; The races around a stop, scheduled on purpose
+
+;; A request that was already pending when the stop landed. No work may start after a stop, however the
+;; request word and the flags happened to interleave.
+(def- test-pending ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "pending.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the pending ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (sent (push-text cli "PING"))
+             (marked (ring/shm-ring-mark-closed! srv))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status sent) (ring/shm-ok)) (fx= marked (ring/shm-ok)))
+                       "a request is pending, and then the stop lands"))
+             (st2 (chk st1 (stopped? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 5000 -1)))
+                       "the worker does not start the pending request"))
+             (st3 (chk st2 (stopped? (ring/ShmFrame-status (ring/shm-ring-wait-response! cli 5000)))
+                       "and its client hears ERR_STOPPED instead of waiting for a reply that cannot come"))
+             (late (ring/shm-ring-open (cat dir "/pending.shm")))
+             (st4 (chk st3 (and (not (e/rt-ok? late)) (equal (e/rt-err-code late) (e/ERR-STOPPED))
+                                (stopped? (ring/shm-ring-validate-header (ring/shm-ring-base cli)
+                                                                          (ring/shm-ring-size cli))))
+                       "a client that arrives after the stop hears ERR_STOPPED as well")))
+        (chk st4 (close-ends ends dir-fd "pending.shm") "the pending ring closes and unlinks")))))
+
+;; Work that was computing when the stop landed, beside a reply that beat the stop. Publishing must not
+;; clear the stop's closed bit, and the finished reply must not become a protocol failure.
+(def- test-in-flight ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "computing.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the computing ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (sent (push-text cli "PING"))
+             (got (ring/shm-ring-wait-request! srv 5000 -1))
+             (marked (ring/shm-ring-mark-closed! cli))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status sent) (ring/shm-ok))
+                                (fx= (ring/ShmFrame-status got) (ring/shm-ok)) (fx= marked (ring/shm-ok)))
+                       "the worker holds a request when the stop lands"))
+             (st2 (chk st1 (stopped? (ring/shm-ring-publish-text! srv "PONG"))
+                       "its reply stays off the stopped ring"))
+             (st3 (chk st2 (stop-header? srv 1 0) "so the stop header survives the attempted publish"))
+             (st4 (chk st3 (close-ends ends dir-fd "computing.shm") "the computing ring closes")))
+        (test-published st4 dir dir-fd)))))
+
+;; The other side of that race: the reply reached the ring first, so the client still gets it whole.
+(def- test-published ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "published.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the published ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (sent (push-text cli "PING"))
+             (got (ring/shm-ring-wait-request! srv 5000 -1))
+             (published (ring/shm-ring-publish-text! srv "PONG"))
+             (marked (ring/shm-ring-mark-closed! srv))
+             (reply (ring/shm-ring-wait-response! cli 5000))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status sent) (ring/shm-ok))
+                                (fx= (ring/ShmFrame-status got) (ring/shm-ok))
+                                (fx= published (ring/shm-ok)) (fx= marked (ring/shm-ok)))
+                       "the reply is published, and then the stop lands"))
+             (st2 (chk st1 (and (fx= (ring/ShmFrame-status reply) (ring/shm-ok))
+                                (fx= (ring/ShmFrame-seq reply) 1) (equal (resp-text cli reply) "PONG"))
+                       "the client still receives that reply whole"))
+             (st3 (chk st2 (stopped? (ring/ShmFrame-status (exchange-text cli "PING" 5000)))
+                       "while its next call hears ERR_STOPPED")))
+        (chk st3 (close-ends ends dir-fd "published.shm") "the published ring closes")))))
+
+;; Ordinary cleanup and a hostile header. Neither may borrow the stop spelling: cleanup keeps the legacy
+;; ending the existing client expects, apart from the capability bits it ignores, and a closed bit with no
+;; flags behind it breaks protocol.
+(def- test-closed-and-hostile ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "closed.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the closed ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (timed (ring/shm-ring-wait-request! srv 15 -1))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status timed) (ring/shm-timeout))
+                                (equal (ring/shm-status-code (ring/ShmFrame-status timed)) "ERR_TIMEOUT"))
+                       "a quiet ring still times out as ERR_TIMEOUT"))
+             (closed (ring/shm-ring-close! srv))
+             (call (exchange-text cli "PING" 5000))
+             (st2 (chk st1 (and (ok? closed) (fx= (ring/ShmFrame-status call) (ring/shm-closed))
+                                (equal (ring/shm-status-code (ring/ShmFrame-status call)) "ERR_CLOSED"))
+                       "ordinary daemon cleanup still says ERR_CLOSED"))
+             (st3 (chk st2 (and (fx= (word cli 12) 27) (fx= (word cli 32) 0)
+                                (fx= (word cli 44) 2147483648))
+                       "and it keeps the legacy ending, with no stop bit and no request closed bit"))
+             (st4 (chk st3 (and (ok? (ring/shm-ring-close! cli)) (tr/blob-unlink-safe dir-fd "closed.shm"))
+                       "the closed ring unlinks")))
+        (test-hostile st4 dir-fd)))))
+
+;; The hostile half: a peer that sets the request closed bit by hand has not asked for a stop.
+(def- test-hostile ((st0 i64) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((made (ring/shm-ring-create dir-fd "hostile.shm" 65536)))
+    (if (not (e/rt-ok? made))
+      (chk st0 nil "the hostile ring opens")
+      (let ((srv (e/rt-val made)))
+        (ffi-atomic-store-rel-u32! (ring/shm-ring-base srv) 32 2147483649)
+        (let* ((frame (ring/shm-ring-wait-request! srv 5000 -1))
+               (st1 (chk st0 (fx= (ring/ShmFrame-status frame) (ring/shm-protocol))
+                         "a closed bit with no terminal flags is a protocol failure, not a stop")))
+          (chk st1 (cleanup srv dir-fd "hostile.shm") "the hostile ring closes and unlinks"))))))
+
+;; A retired handle, and the ring that reused its slot
+
+;; Closes one end twice, lets a new ring take the slot, and then tries every verb the stale handle had.
+;; The new ring serving a whole exchange afterwards is the real assertion, because a stop through freed
+;; memory would have landed on whatever the allocator put there.
+(def- test-stale-handle ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends-a (open-ends dir dir-fd "stale-a.shm")))
+    (if (not (endpair-p ends-a))
+      (chk st0 nil "the first stale-handle ring opens")
+      (let* ((srv-a (endpair-srv ends-a)) (cli-a (endpair-cli ends-a))
+             (st1 (chk st0 (serve-ping ends-a "PING" "PONG") "the first ring serves before its close"))
+             (token-a (ring/shm-ring-handle cli-a))
+             (first (ring/shm-ring-close! cli-a))
+             (second (ring/shm-ring-close! cli-a))
+             (st2 (chk st1 (and (ok? first) (stale-status? second) (fx= (word srv-a 12) 10))
+                       "a second close answers ERR_STALE_HANDLE, and the first withdrew the capability"))
+             (ends-b (open-ends dir dir-fd "stale-b.shm")))
+        (if (not (endpair-p ends-b))
+          (progn (cleanup srv-a dir-fd "stale-a.shm") (chk st2 nil "the replacement ring opens"))
+          (let* ((srv-b (endpair-srv ends-b))
+                 (token-b (ring/shm-ring-handle srv-b))
+                 (st3 (chk st2 (and (not (fx= token-a token-b))
+                                    (fx= (fxand token-a 255) (fxand token-b 255)))
+                           "the replacement reuses the slot with a new generation"))
+                 (st4 (chk st3 (and (stale-status? (ring/shm-ring-mark-closed! cli-a))
+                                    (stale-status? (ring/ShmFrame-status (push-text cli-a "PING")))
+                                    (stale-status? (ring/ShmFrame-status
+                                                    (ring/shm-ring-wait-response! cli-a 5000)))
+                                    (stale-status? (ring/ShmFrame-status
+                                                    (exchange-text cli-a "PING" 5000))))
+                           "every verb on the retired handle answers ERR_STALE_HANDLE"))
+                 (st5 (chk st4 (and (fx= (ring/shm-ring-base cli-a) 0) (fx= (ring/shm-ring-size cli-a) 0)
+                                    (fx= (ring/shm-ring-fd cli-a) -1) (fx= (ring/shm-ring-req-cap cli-a) 0)
+                                    (fx= (ring/shm-ring-req-ptr cli-a) 0) (ring/shm-ring-poisoned? cli-a))
+                           "and its accessors read no state at all"))
+                 (st6 (chk st5 (and (fx= (word srv-b 12) 26) (serve-ping ends-b "STILL" "ALIVE"))
+                           "the stale stop stopped nothing, because the new ring still serves"))
+                 (st7 (chk st6 (cleanup srv-a dir-fd "stale-a.shm") "the first ring unlinks"))
+                 (st8 (chk st7 (close-ends ends-b dir-fd "stale-b.shm") "the replacement closes")))
+            (chk st8 (and (stale-status? (ring/shm-ring-close! srv-b))
+                          (stale-status? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv-b 5000 -1)))
+                          (stale-status? (ring/shm-ring-publish-text! srv-b "PONG"))
+                          (stale-status? (ring/shm-ring-parent-release-lock! srv-b (cat dir "/stale-b.shm"))))
+                 "a retired daemon handle is just as inert")))))))
+
+;; Asks for a stop from a supervisor process holding its own copy of an end, and reaps that supervisor.
+;; The parent's copy keeps its outstanding frame, exactly as a separate client's would.
+(def- stop-from-supervisor ((r ring/ShmRing) (delay-ms i64)) -> bool (!io !ffi)
+  (let ((pid (c-fork)))
+    (if (fx= pid 0) (progn (sleep-ms delay-ms) (c-exit-now (if (ok? (ring/shm-ring-mark-closed! r)) 0 4))))
+    (let ((gone (if (fx> pid 0)
+                  (reap-within pid (sys-time-ns) (fx+ (sys-time-ns) 2000000000))
+                  (cons nil 0))))
+      (reap-child pid)
+      (car gone))))
+
+;; Peers that never advertised a stop
+
+;; The legacy C daemon loop, as rt_shm_serve_loop runs it: any change of req_seq is new work, the reply
+;; echoes the masked sequence, and the flags are never read. Reserved words hold the harness serve count
+;; and its done flag, because the parent has to count replays without a pipe to block on.
+(def- legacy-daemon-loop ((base i64) (resp i64) (last i64) (deadline i64)) -> i64 (!io !ffi)
+  (cond
+    ((or (not (fx= (ffi-atomic-load-acq-u32 base 60) 0)) (fx> (sys-time-ns) deadline)) 0)
+    (t (let ((cur (ffi-atomic-load-acq-u32 base 32)))
+         (if (fx= cur last)
+           (progn (c-usleep 100) (legacy-daemon-loop base resp last deadline))
+           (let* ((served (fx+ (ffi-atomic-load-acq-u32 base 56) 1))
+                  (reply (cat "OK " (str served))))
+             (ffi-atomic-store-rel-u32! base 56 served)
+             (ffi-write-bytes resp (len reply) reply)
+             (ffi-atomic-store-rel-u32! base 48 (len reply))
+             (ffi-atomic-store-rel-u32! base 44 (fxand cur 2147483647))
+             (legacy-daemon-loop base resp cur deadline)))))))
+
+;; A pure client stopping a ring whose worker never advertised the capability. The header is put back to
+;; the exact flags the C daemon writes, liveness alone, before the client attaches.
+(def- test-legacy-daemon ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((made (ring/shm-ring-create dir-fd "legacy-c.shm" 65536)))
+    (if (not (e/rt-ok? made))
+      (chk st0 nil "the legacy daemon ring opens")
+      (let* ((srv (e/rt-val made))
+             (_legacy (set-word! srv 12 2))
+             (pid (c-fork)))
+        (if (fx= pid 0)
+          (c-exit-now (legacy-daemon-loop (ring/shm-ring-base srv) (ring/shm-ring-resp-ptr srv)
+                                          0 (fx+ (sys-time-ns) 10000000000))))
+        (let ((opened (if (fx> pid 0) (ring/shm-ring-open (cat dir "/legacy-c.shm")) nil)))
+          (if (or (null opened) (not (e/rt-ok? opened)))
+            (progn (set-word! srv 60 1) (reap-child pid) (cleanup srv dir-fd "legacy-c.shm")
+                   (chk st0 nil "the pure client attaches to the legacy daemon"))
+            (let* ((cli (e/rt-val opened))
+                   (first (exchange-text cli "OPTIM_STEP" 5000))
+                   (st1 (chk st0 (and (ok? (ring/ShmFrame-status first))
+                                      (equal (resp-text cli first) "OK 1") (fx= (word cli 12) 18))
+                             "the legacy daemon serves once, with only the client capability added"))
+                   (sent (push-text cli "OPTIM_STEP"))
+                   (published (word-reaches? cli 44 2 (fx+ (sys-time-ns) 5000000000)))
+                   (marked (stop-from-supervisor cli 0))
+                   (_settle (sleep-ms 200))
+                   (st2 (chk st1 (and (ok? (ring/ShmFrame-status sent)) published marked
+                                      (fx= (word cli 32) 2) (fx= (word cli 56) 2))
+                             "the stop left req_seq untouched, so the daemon replayed nothing"))
+                   (reply (ring/shm-ring-wait-response! cli 5000))
+                   (st3 (chk st2 (and (ok? (ring/ShmFrame-status reply))
+                                      (equal (resp-text cli reply) "OK 2"))
+                             "and the final reply still arrives whole"))
+                   (st4 (chk st3 (and (stopped? (ring/ShmFrame-status (exchange-text cli "OPTIM_STEP" 5000)))
+                                      (fx= (word cli 56) 2))
+                             "while the pure client hears ERR_STOPPED and sends no third request"))
+                   (_done (set-word! srv 60 1))
+                   (reaped (reap-child pid)))
+              (chk st4 (and reaped (ok? (ring/shm-ring-close! cli)) (cleanup srv dir-fd "legacy-c.shm"))
+                   "the legacy daemon exits and its ring unlinks"))))))))
+
+;; The real runtime client's whole life, through the same builtin lib/ml calls.
+(def- runtime-client-main ((path str)) -> i64 (!io !ffi !net)
+  (let ((handle (shm-ring-attach path)))
+    (if (null handle)
+      3
+      (let* ((reply (shm-ring-call handle "PING" 5000))
+             (closed (shm-ring-close handle)))
+        (if (and (stringp reply) (equal reply "PONG") closed) 0 4)))))
+
+;; A pure worker stopping beside the runtime client. SIGSTOP holds that client between its request and
+;; its reply copy, which is the one interleaving where a request closed bit would lose the final reply:
+;; the client wants req_seq to equal its request exactly before it trusts the bytes.
+(def- test-runtime-client ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi !net)
+  (let ((made (ring/shm-ring-create dir-fd "runtime.shm" 65536)))
+    (if (not (e/rt-ok? made))
+      (chk st0 nil "the runtime client ring opens")
+      (let* ((srv (e/rt-val made))
+             (pid (c-fork)))
+        (if (fx= pid 0) (c-exit-now (runtime-client-main (cat dir "/runtime.shm"))))
+        (if (fx< pid 0)
+          (progn (cleanup srv dir-fd "runtime.shm") (chk st0 nil "the runtime client starts"))
+          (let* ((got (ring/shm-ring-wait-request! srv 5000 -1))
+                 (_stop (c-kill pid 19))
+                 (_settle (sleep-ms 20))
+                 (published (ring/shm-ring-publish-text! srv "PONG"))
+                 (marked (ring/shm-ring-mark-closed! srv))
+                 (st1 (chk st0 (and (ok? (ring/ShmFrame-status got)) (equal (req-text srv got) "PING")
+                                    (ok? published) (ok? marked) (fx= (word srv 12) 15))
+                           "only the worker advertised a stop, and the stop still lands"))
+                 (st2 (chk st1 (and (fx= (word srv 32) 1) (fx= (word srv 44) 2147483649))
+                           "req_seq still equals the request exactly"))
+                 (_cont (c-kill pid 18))
+                 (gone (reap-within pid (sys-time-ns) (fx+ (sys-time-ns) 2000000000))))
+            (reap-child pid)
+            (let ((st3 (chk st2 (car gone)
+                            "so the runtime client copies its final reply and exits cleanly")))
+              (chk st3 (and (stopped? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 5000 -1)))
+                            (cleanup srv dir-fd "runtime.shm"))
+                   "and the worker hears ERR_STOPPED from the flags alone"))))))))
+
+;; A stop racing whole-buffer copies
+
+;; A C buffer of one repeated byte, because the frames here are far too large for Alien strings under a
+;; 64 KiB heap.
+(def- big-buffer ((nbytes i64) (byte i64)) -> i64 !ffi
+  (let ((buf (c-malloc nbytes)))
+    (if (not (fx= buf 0)) (c-memset buf byte nbytes))
+    buf))
+
+;; The worker half of the stress: serve 4 MiB replies until the stop, however the stop finds it. A reply
+;; swap that loses to the stop reports stopped here, and so does the next wait when the reply won instead.
+(def- big-worker-loop ((srv ring/ShmRing) (buf i64)) -> i64 (!io !ffi)
+  (let* ((frame (ring/shm-ring-wait-request! srv 10000 -1))
+         (status (ring/ShmFrame-status frame)))
+    (cond
+      ((stopped? status) 0)
+      ((not (ok? status)) 4)
+      ((not (fx= (ring/ShmFrame-nbytes frame) 4194304)) 5)
+      (t (let ((published (ring/shm-ring-publish-bytes! srv buf 4194304)))
+           (cond ((ok? published) (big-worker-loop srv buf))
+                 ((stopped? published) 0)
+                 (t 6)))))))
+
+;; The client half: whole exchanges until the stop, counting the replies that arrived whole. A bad reply
+;; ends the loop as protocol so the check after it cannot mistake corruption for a clean stop.
+(def- big-client-loop ((cli ring/ShmRing) (buf i64) (count i64)) -> (pair i64 i64) !ffi
+  (if (fx>= count 1000)
+    (cons (ring/shm-timeout) count)
+    (let* ((frame (ring/shm-ring-exchange! cli buf 4194304 10000))
+           (status (ring/ShmFrame-status frame)))
+      (cond
+        ((not (ok? status)) (cons status count))
+        ((and (fx= (ring/ShmFrame-nbytes frame) 4194304)
+              (fx= (ffi-read-u8 (ring/shm-ring-resp-ptr cli) 0) 82)
+              (fx= (ffi-read-u8 (ring/shm-ring-resp-ptr cli) 4194303) 82))
+         (big-client-loop cli buf (fx+ count 1)))
+        (t (cons (ring/shm-protocol) count))))))
+
+;; One stress round: a worker and a client copying 4 MiB each way while a supervisor stops the ring after
+;; delay-ms from the first published reply. Wherever the stop lands, the closed bits have to survive
+;; both copies and the low sequences have to describe at most one unserved request.
+(def- test-big-round ((st0 i64) (dir str) (dir-fd i64) (name str) (delay-ms i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends-cap dir dir-fd name 4194304)))
+    (if (not (endpair-p ends))
+      (chk st0 nil (cat "the stress ring opens: " name))
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (buf (big-buffer 4194304 65))
+             (worker (c-fork)))
+        (if (fx= worker 0)
+          (let ((reply (big-buffer 4194304 82)))
+            (c-exit-now (if (fx= reply 0) 7 (big-worker-loop srv reply)))))
+        (let ((supervisor (if (fx> worker 0) (c-fork) -1)))
+          (if (fx= supervisor 0)
+            ;; Only a reply publication can make resp_seq nonzero before this supervisor stops the ring.
+            (if (fx< (parked-at cli 44 (fx+ (sys-time-ns) 8000000000)) 0)
+              (c-exit-now 5)
+              (progn (sleep-ms delay-ms)
+                     (c-exit-now (if (ok? (ring/shm-ring-mark-closed! cli)) 0 4)))))
+          (let* ((result (if (and (fx> worker 0) (fx> supervisor 0) (not (fx= buf 0)))
+                           (big-client-loop cli buf 0)
+                           (cons (ring/shm-io) 0)))
+                 (sup-gone (reap-within supervisor (sys-time-ns) (fx+ (sys-time-ns) 2000000000)))
+                 (work-gone (reap-within worker (sys-time-ns) (fx+ (sys-time-ns) 2000000000))))
+            (reap-child supervisor)
+            (reap-child worker)
+            (c-free buf)
+            (let* ((req (word cli 32)) (resp (word cli 44))
+                   (low-req (fxand req 2147483647)) (low-resp (fxand resp 2147483647))
+                   (st1 (chk st0 (and (stopped? (car result)) (fx> (cdr result) 0))
+                             (cat name " copies whole replies until the stop, and it got "
+                                  (str (cdr result)))))
+                   (st2 (chk st1 (and (fx= (word cli 12) 31)
+                                      (not (fx= (fxand req 2147483648) 0))
+                                      (not (fx= (fxand resp 2147483648) 0))
+                                      (or (fx= low-resp low-req)
+                                          (fx= low-resp (fxand (fx- low-req 1) 2147483647))))
+                             (cat name " keeps both closed bits over a coherent sequence pair")))
+                   (st3 (chk st2 (and (car sup-gone) (car work-gone))
+                             (cat name " leaves a clean supervisor and worker"))))
+              (chk st3 (close-ends ends dir-fd name) (cat name " closes and unlinks")))))))))
+
+;; Three delays, because one round could always find the stop in the same quiet moment, plus the swap
+;; losing on purpose: a closed response bit with no flags behind it is protocol, and it stays set.
+(def- test-big-copies ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((st1 (test-big-round st0 dir dir-fd "big-a.shm" 10))
+         (st2 (test-big-round st1 dir dir-fd "big-b.shm" 35))
+         (st3 (test-big-round st2 dir dir-fd "big-c.shm" 80))
+         (ends (open-ends dir dir-fd "big-cas.shm")))
+    (if (not (endpair-p ends))
+      (chk st3 nil "the deliberate swap ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (sent (push-text cli "PING"))
+             (got (ring/shm-ring-wait-request! srv 5000 -1))
+             (_tamper (set-word! srv 44 2147483648))
+             (published (ring/shm-ring-publish-text! srv "PONG"))
+             (st4 (chk st3 (and (ok? (ring/ShmFrame-status sent)) (ok? (ring/ShmFrame-status got))
+                                (fx= published (ring/shm-protocol)) (fx= (word srv 44) 2147483648))
+                       "a reply swap that loses reports protocol and clears no closed bit")))
+        (chk st4 (close-ends ends dir-fd "big-cas.shm") "the deliberate swap ring closes")))))
+
+;; Signals, lost peers, and the parent's copy of the lock
+
+;; A worker child that installs the daemon signals, announces itself, and then waits as long as it is told.
+;; It exits 0 only for a stopped wait, so a request or a timeout both fail the parent's check.
+(def- signal-worker ((srv ring/ShmRing) (timeout-ms i64) (wr i64)) -> i64 (!io !ffi)
+  (let* ((installed (tr/install-daemon-signals!))
+         (ready (if (fx>= wr 0) (announce wr) t))
+         (frame (ring/shm-ring-wait-request! srv timeout-ms -1)))
+    (if (fx>= wr 0) (c-close wr))
+    (if (and installed ready (stopped? (ring/ShmFrame-status frame))) 0 4)))
+
+;; A SIGTERM that is already pending beside a pending request and an expired deadline, the same signal
+;; arriving during a parked wait, and a socket peer that vanished before the wait. The first case is the
+;; loaded daemon: no futex slice would ever have run to notice the signal.
+(def- test-endings ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "signal.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the signal ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (sent (push-text cli "PING"))
+             (pid (c-fork)))
+        (if (fx= pid 0)
+          (let ((installed (tr/install-daemon-signals!)))
+            (c-kill (tr/daemon-pid) 15)
+            (c-exit-now (if (and installed (tr/daemon-stop-requested?)
+                                 (stopped? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 0 -1))))
+                          0 4))))
+        (let* ((gone (reap-within pid (sys-time-ns) (fx+ (sys-time-ns) 2000000000)))
+               (_reaped (reap-child pid))
+               (st1 (chk st0 (and (ok? (ring/ShmFrame-status sent)) (car gone))
+                         "a pending SIGTERM beats a pending request and an expired deadline"))
+               (st2 (chk st1 (close-ends ends dir-fd "signal.shm") "the signal ring closes"))
+               (ends2 (open-ends dir dir-fd "signal-park.shm")))
+          (if (not (endpair-p ends2))
+            (chk st2 nil "the parked signal ring opens")
+            (let* ((fds (make-pipe)) (rd (car fds)) (wr (cdr fds))
+                   (pid2 (if (fx>= rd 0) (c-fork) -1)))
+              (if (fx= pid2 0)
+                (progn (c-close rd) (c-exit-now (signal-worker (endpair-srv ends2) 5000 wr))))
+              (c-close wr)
+              (let* ((ready (and (fx> pid2 0) (announced? rd)))
+                     (_park (sleep-ms 30))
+                     (t0 (sys-time-ns))
+                     (_term (if ready (c-kill pid2 15) -1))
+                     (gone2 (reap-within pid2 t0 (fx+ t0 2000000000))))
+                (reap-child pid2)
+                (c-close rd)
+                (let ((st3 (chk st2 (and ready (car gone2) (fx< (cdr gone2) 500000000))
+                                "a SIGTERM during the park ends the wait, and no timeout gets to speak")))
+                  (test-gone-socket st3 dir dir-fd ends2))))))))))
+
+;; The socket half of an ending: the peer is already gone when the wait begins, with a request pending.
+(def- test-gone-socket ((st0 i64) (dir str) (dir-fd i64) (ends EndPair)) -> i64 (!io !ffi)
+  (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+         (pair (make-socketpair)) (ours (car pair)) (theirs (cdr pair))
+         (sent (push-text cli "PING"))
+         (_gone (c-close theirs))
+         (frame (ring/shm-ring-wait-request! srv 0 ours))
+         (_close (c-close ours))
+         (st1 (chk st0 (and (fx>= ours 0) (ok? (ring/ShmFrame-status sent))
+                            (fx= (ring/ShmFrame-status frame) (ring/shm-peer-dead)))
+                   "a lost socket peer beats a pending request and an expired deadline")))
+    (chk st1 (close-ends ends dir-fd "signal-park.shm") "the parked signal ring closes")))
+
+;; The parent created this ring before forking, so it holds a copy of the very descriptor whose lock says
+;; the worker lives. Giving that copy up must not drop the lock early, and it must make SIGKILL visible.
+(def- test-parent-lock ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((made (ring/shm-ring-create dir-fd "parent-lock.shm" 65536)))
+    (if (not (e/rt-ok? made))
+      (chk st0 nil "the parent lock ring opens")
+      (let* ((srv (e/rt-val made)) (pid (c-fork)))
+        (if (fx= pid 0)
+          (c-exit-now (if (stopped? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 10000 -1))) 0 4)))
+        (let* ((released (ring/shm-ring-parent-release-lock! srv (cat dir "/parent-lock.shm")))
+               (again (ring/shm-ring-parent-release-lock! srv (cat dir "/parent-lock.shm")))
+               (opened (if (fx> pid 0) (ring/shm-ring-open (cat dir "/parent-lock.shm")) nil)))
+          (if (or (null opened) (not (e/rt-ok? opened)))
+            (progn (c-kill pid 9) (reap-child pid) (cleanup srv dir-fd "parent-lock.shm")
+                   (chk st0 nil "the client attaches while the worker still holds the lock"))
+            (let* ((cli (e/rt-val opened))
+                   (st1 (chk st0 (and (ok? released) (ok? again) (fx= (ring/shm-ring-fd srv) -1)
+                                      (fx= (ring/shm-ring-parent-release-lock! cli (cat dir "/parent-lock.shm"))
+                                           (ring/shm-invalid)))
+                             "the parent gives up its copy once, and a client has no copy to give"))
+                   (_kill (c-kill pid 9))
+                   (_reaped (reap-child pid))
+                   (sent (push-text cli "PING"))
+                   (t0 (sys-time-ns))
+                   (frame (ring/shm-ring-wait-response! cli 5000))
+                   (elapsed (fx- (sys-time-ns) t0))
+                   (st2 (chk st1 (and (ok? (ring/ShmFrame-status sent))
+                                      (fx= (ring/ShmFrame-status frame) (ring/shm-peer-dead))
+                                      (fx< elapsed 500000000))
+                             (cat "a killed worker is seen at once, in " (str (fx/ elapsed 1000000)) " ms"))))
+              (chk st2 (and (ok? (ring/shm-ring-mark-closed! srv)) (fx= (word srv 32) 2147483649)
+                            (ok? (ring/shm-ring-close! cli)) (cleanup srv dir-fd "parent-lock.shm"))
+                   "and the parent mapping it kept can still ask for a stop"))))))))
+
+;; Wait for a traced stop without hanging the suite. -2 means no child remains, -1 means it timed out.
+(def- trace-stop ((pid i64) (buf i64) (deadline i64)) -> i64 (!io !ffi)
+  (let ((rc (c-waitpid pid buf 1)))
+    (cond
+      ((fx= rc pid) (let ((raw (ffi-read-i32 buf 0))) (if (fx= (fxand raw 255) 127) (fxshr raw 8) -2)))
+      ((fx< rc 0) -2)
+      ((fx>= (sys-time-ns) deadline) -1)
+      (t (progn (c-usleep 100) (trace-stop pid buf deadline))))))
+
+;; With TRACESYSGOOD enabled, GET_SYSCALL_INFO identifies entry to flock(fd, LOCK_SH | LOCK_NB).
+(def- flock-entry? ((pid i64) (fd i64) (buf i64)) -> bool !ffi
+  (and (fx>= (c-ptrace 16910 pid 88 buf) 48)
+       (fx= (ffi-read-u8 buf 0) 1)
+       (let ((arch (ffi-read-u32 buf 4)) (nr (ffi-read-i64-fx buf 24)))
+         (or (and (fx= arch 3221225534) (fx= nr 73))  ;; x86-64
+             (and (fx= arch 3221225655) (fx= nr 32))))  ;; AArch64
+       (fx= (ffi-read-i64-fx buf 32) fd)
+       (fx= (ffi-read-i64-fx buf 40) 5)))
+
+;; Stop at the client's first liveness probe, after resp_seq was read but before flock takes the lock.
+(def- trace-to-flock ((pid i64) (fd i64) (buf i64) (deadline i64)) -> i64 (!io !ffi)
+  (if (or (fx>= (sys-time-ns) deadline) (fx< (c-ptrace 24 pid 0 0) 0))  ;; PTRACE_SYSCALL
+    -1
+    (let ((sig (trace-stop pid buf deadline)))
+      (cond
+        ((fx< sig 0) sig)
+        ((not (fx= sig 133)) -1)  ;; SIGTRAP | 0x80
+        ((flock-entry? pid fd buf) 0)
+        (t (trace-to-flock pid fd buf deadline))))))
+
+;; The traced client drops the inherited worker lock, then waits for a reply already requested by the parent.
+(def- trace-final-client ((srv ring/ShmRing) (cli ring/ShmRing) (path str)) -> i64 !ffi
+  (if (and (ok? (ring/shm-ring-parent-release-lock! srv path))
+           (fx= (c-ptrace 0 0 0 0) 0)  ;; PTRACE_TRACEME
+           (fx= (c-kill (tr/daemon-pid) 19) 0))  ;; SIGSTOP
+    (let ((reply (ring/shm-ring-wait-response! cli 0)))
+      (if (and (ok? (ring/ShmFrame-status reply)) (equal (resp-text cli reply) "PONG")) 0 4))
+    5))
+
+;; Publish and close normally while the client is inside resp-now, stopped at the flock syscall entry.
+(def- test-final-reply ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((name "final-reply.shm") (ends (open-ends dir dir-fd name)))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the final reply ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+             (path (cat dir "/" name))
+             (sent (push-text cli "PING"))
+             (pid (if (ok? (ring/ShmFrame-status sent)) (c-fork) -1)))
+        (if (fx= pid 0) (c-exit-now (trace-final-client srv cli path)))
+        (let* ((buf (ffi-alloc-buf 88)) (deadline (fx+ (sys-time-ns) 5000000000))
+               (first (if (fx> pid 0) (trace-stop pid buf deadline) -2))
+               (probe (cond
+                        ((fx< first 0) first)
+                        ;; PTRACE_SETOPTIONS, PTRACE_O_TRACESYSGOOD.
+                        ((and (fx= first 19) (fx= (c-ptrace 16896 pid 0 1) 0))
+                         (trace-to-flock pid (ring/shm-ring-fd cli) buf deadline))
+                        (t -1)))
+               (published (and (fx= probe 0) (fx= (word cli 44) 0)
+                               (ok? (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 0 -1)))
+                               (ok? (ring/shm-ring-publish-text! srv "PONG"))))
+               (closed (cleanup srv dir-fd name))
+               (resumed (and (fx= probe 0) (fx= (c-ptrace 17 pid 0 0) 0)))  ;; PTRACE_DETACH
+               (st1 (chk st0 (and published closed resumed) "the worker publishes and closes before flock")))
+          (ffi-free-buf buf 88)
+          (if (and (not resumed) (not (fx= probe -2))) (c-kill pid 9))
+          (let* ((now (sys-time-ns)) (gone (reap-within pid now (fx+ now 5000000000)))
+                 (_reaped (reap-child pid))
+                 (st2 (chk st1 (and resumed (car gone)) "the published PONG wins over ERR_IO")))
+            (chk st2 (ok? (ring/shm-ring-close! cli)) "the final reply client closes")))))))
+
+;; A worker that died without any cleanup at all, which is what the liveness lock exists for.
+(def- test-dead-worker ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((fds (make-pipe)) (rd (car fds)) (wr (cdr fds))
+         (pid (if (fx>= rd 0) (c-fork) -1)))
+    (if (fx= pid 0)
+      (progn (c-close rd)
+             (let ((made (ring/shm-ring-create dir-fd "dead.shm" 65536)))
+               (c-exit-now (if (and (e/rt-ok? made) (announce wr)) 0 4)))))
+    (c-close wr)
+    (let* ((ready (and (fx> pid 0) (announced? rd)))
+           (gone (reap-within pid (sys-time-ns) (fx+ (sys-time-ns) 2000000000))))
+      (reap-child pid)
+      (c-close rd)
+      (let* ((opened (ring/shm-ring-open (cat dir "/dead.shm")))
+             (valid (if (e/rt-ok? opened)
+                      (progn (ring/shm-ring-close! (e/rt-val opened)) nil)
+                      (equal (e/rt-err-code opened) (e/ERR-IO))))
+             (st1 (chk st0 (and ready (car gone) valid)
+                       "attaching to a worker that died without cleanup refuses the ring")))
+        (chk st1 (tr/blob-unlink-safe dir-fd "dead.shm") "and the dead worker's file unlinks")))))
+
+;; Length bounds on both ends
+
+;; Frames that exactly fit, frames one byte past fitting in each direction and in each shared length word,
+;; an empty frame, a second frame for a slot that is taken, and arguments that name no bytes at all.
+(def- test-bounds ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends dir dir-fd "bounds.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the bounds ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends)) (buf (big-buffer 65536 67))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status (ring/shm-ring-push! cli buf 65537))
+                                     (ring/shm-too-large))
+                                (fx= (ring/ShmFrame-status (ring/shm-ring-push! cli buf -1)) (ring/shm-invalid))
+                                (fx= (ring/ShmFrame-status (ring/shm-ring-push! cli 0 1)) (ring/shm-invalid))
+                                (fx= (word cli 32) 0))
+                       "a frame past the capacity is refused before the ring is touched"))
+             (sent (ring/shm-ring-push! cli buf 65536))
+             (got (ring/shm-ring-wait-request! srv 5000 -1))
+             (snap (ring/shm-ring-snapshot-request srv got))
+             (st2 (chk st1 (and (ok? (ring/ShmFrame-status sent)) (ok? (ring/ShmFrame-status got))
+                                (fx= (ring/ShmFrame-nbytes got) 65536) (not (fx= snap 0))
+                                (fx= (ffi-read-u8 snap 0) 67) (fx= (ffi-read-u8 snap 65535) 67)
+                                (fx= (ring/shm-ring-snapshot-request srv (ring/make-shmframe 0 99 1)) 0))
+                       "a whole buffer arrives, and only its own frame may snapshot it"))
+             (_free (ring/shm-ring-free-snapshot! snap))
+             (st3 (chk st2 (and (fx= (ring/shm-ring-publish-bytes! srv buf 65537) (ring/shm-too-large))
+                                (fx= (ring/shm-ring-publish! srv 65537) (ring/shm-too-large))
+                                (fx= (ring/shm-ring-publish-bytes! srv buf -1) (ring/shm-invalid)))
+                       "an oversized reply is refused whole, leaving the request still owed"))
+             (published (ring/shm-ring-publish-bytes! srv buf 65536))
+             (back (ring/shm-ring-wait-response! cli 5000))
+             (st4 (chk st3 (and (ok? published) (ok? (ring/ShmFrame-status back))
+                                (fx= (ring/ShmFrame-nbytes back) 65536)
+                                (fx= (ffi-read-u8 (ring/shm-ring-resp-ptr cli) 65535) 67))
+                       "and a reply that exactly fits then arrives")))
+        (c-free buf)
+        (test-bounds-hostile st4 dir dir-fd ends)))))
+
+;; The shared-word half of the bounds, where the peer wrote the length rather than this module.
+(def- test-bounds-hostile ((st0 i64) (dir str) (dir-fd i64) (ends EndPair)) -> i64 (!io !ffi)
+  (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends))
+         (empty (ring/shm-ring-push! cli 0 0))
+         (got-empty (ring/shm-ring-wait-request! srv 5000 -1))
+         (pub-empty (ring/shm-ring-publish! srv 0))
+         (back-empty (ring/shm-ring-wait-response! cli 5000))
+         (st1 (chk st0 (and (ok? (ring/ShmFrame-status empty)) (ok? (ring/ShmFrame-status got-empty))
+                            (fx= (ring/ShmFrame-nbytes got-empty) 0) (ok? pub-empty)
+                            (ok? (ring/ShmFrame-status back-empty)) (fx= (ring/ShmFrame-nbytes back-empty) 0))
+                   "an empty frame is a frame, in both directions"))
+         (sent (push-text cli "PING"))
+         (again (push-text cli "AGAIN"))
+         (got (ring/shm-ring-wait-request! srv 5000 -1))
+         (owed (ring/shm-ring-wait-request! srv 5000 -1))
+         (st2 (chk st1 (and (ok? (ring/ShmFrame-status sent))
+                            (fx= (ring/ShmFrame-status again) (ring/shm-full))
+                            (ok? (ring/ShmFrame-status got)) (equal (req-text srv got) "PING")
+                            (fx= (ring/ShmFrame-status owed) (ring/shm-full)))
+                   "one slot takes one frame, whichever end asks for a second"))
+         (pub (ring/shm-ring-publish-text! srv "PONG"))
+         (back (ring/shm-ring-wait-response! cli 5000))
+         (sent2 (push-text cli "PING"))
+         (_long (set-word! cli 36 65537))
+         (got2 (ring/shm-ring-wait-request! srv 5000 -1))
+         (st3 (chk st2 (and (ok? pub) (ok? (ring/ShmFrame-status back)) (ok? (ring/ShmFrame-status sent2))
+                            (fx= (ring/ShmFrame-status got2) (ring/shm-too-large))
+                            (fx= (ring/ShmFrame-nbytes got2) 0))
+                   "a hostile request length counts as served, with no bytes to touch"))
+         (err (ring/shm-ring-publish-text! srv "ERR_TOO_LARGE"))
+         (back2 (ring/shm-ring-wait-response! cli 5000))
+         (st4 (chk st3 (and (ok? err) (ok? (ring/ShmFrame-status back2))
+                            (equal (resp-text cli back2) "ERR_TOO_LARGE"))
+                   "so its error reply goes out and the ring carries on"))
+         (sent3 (push-text cli "PING"))
+         (got3 (ring/shm-ring-wait-request! srv 5000 -1))
+         (pub3 (ring/shm-ring-publish-text! srv "PONG"))
+         (_long3 (set-word! srv 48 65537))
+         (back3 (ring/shm-ring-wait-response! cli 5000))
+         (st5 (chk st4 (and (ok? (ring/ShmFrame-status sent3)) (ok? (ring/ShmFrame-status got3)) (ok? pub3)
+                            (fx= (ring/ShmFrame-status back3) (ring/shm-protocol))
+                            (ring/shm-ring-poisoned? cli))
+                   "a hostile reply length breaks protocol before any byte is read")))
+    (chk st5 (close-ends ends dir-fd "bounds.shm") "the bounds ring closes")))
+
+;; A mapping the kernel refuses
+
+;; Caps this process's address space, which is how a test gets a real MAP_FAILED from an ordinary file.
+;; RLIMIT_AS is 9 on Linux, and the hard limit stays wherever the parent had it.
+(def- cap-address-space ((nbytes i64)) -> bool !ffi
+  (let* ((rl (ffi-alloc-buf 16))
+         (got (c-getrlimit 9 rl)))
+    (ffi-write-i64 rl 0 nbytes)
+    (let ((set (c-setrlimit 9 rl)))
+      (ffi-free-buf rl 16)
+      (and (fx= got 0) (fx= set 0)))))
+
+;; The failure child: it refuses itself the address space first, then asks both modules for mappings far
+;; past what is left. The descriptor it opens at the end has to be the one it opened at the start, because
+;; a leaked descriptor anywhere in the middle would take that number.
+(def- mapping-failure-main ((dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((probe (tr/dir-open-safe dir))
+         (_closed (tr/fd-close probe))
+         (capped (cap-address-space 125829120))
+         (shm (tr/shm-create-safe dir-fd "failed.shm" 268435456))
+         (blob (tr/blob-mmap-safe dir-fd "big.blob" 536870912))
+         (ring (ring/shm-ring-open (cat dir "/huge.shm")))
+         (probe2 (tr/dir-open-safe dir)))
+    (tr/fd-close probe2)
+    (cond
+      ((not capped) 3)
+      ((not (and (fx= (tr/WireShm-ptr shm) 0) (fx= (tr/WireShm-fd shm) -1))) 4)
+      ((not (and (fx= (tr/WireBlob-ptr blob) 0) (fx= (tr/WireBlob-nbytes blob) -1))) 5)
+      ((e/rt-ok? ring) 6)
+      ((not (fx= probe probe2)) 7)
+      (t 0))))
+
+;; MAP_FAILED is -1, so this also proves the declarations carry it as an i64: an unsigned pointer would
+;; have raised in the comparison that was supposed to unlink the file and close the descriptor.
+(def- test-mapping-failure ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((big (tr/shm-create-safe dir-fd "big.blob" 268435456))
+         (big-closed (tr/shm-close! big))
+         (made (ring/shm-ring-create dir-fd "huge.shm" 33554432)))
+    (if (or (fx= (tr/WireShm-ptr big) 0) (not (e/rt-ok? made)))
+      (progn (if (e/rt-ok? made) (cleanup (e/rt-val made) dir-fd "huge.shm"))
+             (tr/blob-unlink-safe dir-fd "big.blob")
+             (chk st0 nil "the mapping failure fixtures open"))
+      (let ((pid (c-fork)))
+        (if (fx= pid 0) (c-exit-now (mapping-failure-main dir dir-fd)))
+        (let* ((gone (reap-within pid (sys-time-ns) (fx+ (sys-time-ns) 5000000000)))
+               (_reaped (reap-child pid))
+               (st1 (chk st0 (and big-closed (car gone))
+                         "a refused mapping fails cleanly in both modules, descriptor included"))
+               (st2 (chk st1 (and (not (exists? (cat dir "/failed.shm")))
+                                  (exists? (cat dir "/big.blob")))
+                         "the file it created is gone, and the file it only read is not"))
+               (retry (tr/shm-create-safe dir-fd "failed.shm" 4096))
+               (st3 (chk st2 (not (fx= (tr/WireShm-ptr retry) 0))
+                         "so the same name can be created again at once"))
+               (_retry-close (tr/shm-close! retry)))
+          (chk st3 (and (tr/blob-unlink-safe dir-fd "failed.shm")
+                        (tr/blob-unlink-safe dir-fd "big.blob")
+                        (cleanup (e/rt-val made) dir-fd "huge.shm"))
+               "the mapping failure fixtures unlink"))))))
+
+;; The transport underneath
+
+;; Writes raw bytes that a string literal cannot carry, NUL included.
+(def- write-raw ((fd i64) (bytes (list i64))) -> bool !ffi
+  (let ((buf (c-malloc (len bytes))))
+    (write-raw-at buf bytes 0)
+    (let ((n (tr/fd-write-exact fd buf (len bytes))))
+      (c-free buf)
+      (fx= n (len bytes)))))
+
+;; write-raw's byte loop.
+(def- write-raw-at ((buf i64) (bytes (list i64)) (i i64)) -> nil !ffi
+  (if (null bytes)
+    nil
+    (progn (ffi-write-u8 buf i (car bytes)) (write-raw-at buf (cdr bytes) (fx+ i 1)))))
+
+;; True when a line frame has exactly this status and text.
+(def- line-is? ((line tr/WireLine) (status i64) (text str)) -> bool
+  (and (fx= (tr/WireLine-status line) status) (equal (tr/WireLine-text line) text)))
+
+;; Blobs, shared files, names, and the header checks that need no peer at all.
+(def- test-transport-files ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((buf (cstr "hello blob"))
+         (st1 (chk st0 (and (tr/valid-blob-name? "tensor.bin") (not (tr/valid-blob-name? ""))
+                            (not (tr/valid-blob-name? ".")) (not (tr/valid-blob-name? ".."))
+                            (not (tr/valid-blob-name? "a/b"))
+                            (fx= (tr/transport-max-line-bytes) 16777216)
+                            (fx= (tr/transport-max-blob-read-bytes) 268435456)
+                            (fx> (tr/daemon-pid) 0) (fx> (tr/daemon-ppid) 0)
+                            (fx= (tr/dir-open-safe (cat dir "/missing")) -1))
+                   "blob names stay inside the directory, and the caps keep the C values"))
+         (wrote (tr/blob-write-safe dir-fd "a.blob" buf 10))
+         (read (tr/blob-read-safe dir-fd "a.blob" 1024))
+         (mapped (tr/blob-mmap-safe dir-fd "a.blob" 1024))
+         (st2 (chk st1 (and wrote (fx= (tr/WireBlob-nbytes read) 10)
+                            (equal (ffi-read-str (tr/WireBlob-ptr read) 10) "hello blob")
+                            (fx= (ffi-read-u8 (tr/WireBlob-ptr read) 10) 0)
+                            (fx= (tr/WireBlob-nbytes mapped) 10)
+                            (equal (ffi-read-str (tr/WireBlob-ptr mapped) 10) "hello blob"))
+                   "a blob reads back whole, copied and mapped alike"))
+         (st3 (chk st2 (and (fx= (tr/WireBlob-nbytes (tr/blob-read-safe dir-fd "a.blob" 4)) -1)
+                            (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe dir-fd "a.blob" 4)) -1)
+                            (fx= (tr/WireBlob-nbytes (tr/blob-read-safe dir-fd "missing.blob" 4)) -1)
+                            (not (tr/blob-write-safe dir-fd "../evil" buf 10))
+                            (not (tr/blob-unlink-safe dir-fd "../evil")))
+                   "oversized, missing, and escaping blobs all refuse cleanly"))
+         (_free-read (tr/blob-free! read))
+         (unmapped (tr/blob-munmap! mapped))
+         (empty-wrote (tr/blob-write-safe dir-fd "empty.blob" 0 0))
+         (empty (tr/blob-mmap-safe dir-fd "empty.blob" 1024))
+         (shm (tr/shm-create-safe dir-fd "plain.shm" 4096))
+         (again (tr/shm-create-safe dir-fd "plain.shm" 4096))
+         (scratch (c-calloc 1 4096))
+         (st4 (chk st3 (and unmapped empty-wrote (fx= (tr/WireBlob-ptr empty) 0)
+                            (fx= (tr/WireBlob-nbytes empty) 0) (tr/blob-munmap! empty)
+                            (not (fx= (tr/WireShm-ptr shm) 0)) (fx= (tr/WireShm-ptr again) 0)
+                            (fx= (ring/shm-ring-validate-header 0 4096) (ring/shm-protocol))
+                            (fx= (ring/shm-ring-validate-header scratch 63) (ring/shm-protocol))
+                            (fx= (ring/shm-ring-validate-header scratch 4096) (ring/shm-protocol)))
+                   "empty blobs differ from failures, and a shared name is never reused"))
+         (_scratch (c-free scratch))
+         (_buf (c-free buf))
+         (closed (tr/shm-close! shm)))
+    (chk st4 (and closed (tr/blob-unlink-safe dir-fd "a.blob")
+                  (tr/blob-unlink-safe dir-fd "empty.blob") (tr/blob-unlink-safe dir-fd "plain.shm"))
+         "the transport files unlink")))
+
+;; One accepted connection doing exact I/O and then lines, including every line the reader refuses.
+(def- test-transport-lines ((st0 i64) (lfd i64) (path str)) -> i64 (!io !ffi)
+  (let* ((cli (tr/unix-connect path))
+         (srv (if (fx>= cli 0) (tr/unix-accept lfd) -1))
+         (buf (cstr "ABCD"))
+         (wrote (tr/fd-write-exact cli buf 4))
+         (in (c-calloc 1 16))
+         (got (tr/fd-read-exact srv in 4))
+         (st1 (chk st0 (and (fx>= cli 0) (fx>= srv 0) (fx= wrote 4) (fx= got 4)
+                            (equal (ffi-read-str in 4) "ABCD")
+                            (fx= (tr/fd-read-exact -1 in 4) -1) (fx= (tr/fd-write-exact srv 0 4) -1))
+                   "exact I/O moves whole blocks and refuses blocks that name nothing"))
+         (reader (tr/fd-reader-new srv))
+         (_lines (tr/fd-write-str cli "hello\nsecond\n"))
+         (one (tr/fd-read-line! reader 16))
+         (two (tr/fd-read-line! reader 16))
+         (_cr (tr/fd-write-str cli "bad\r\n"))
+         (cr (tr/fd-read-line! reader 16))
+         (_nul (write-raw cli (list 97 0 98 10)))
+         (nul (tr/fd-read-line! reader 16))
+         (st2 (chk st1 (and (line-is? one (tr/wire-line-ok) "hello")
+                            (line-is? two (tr/wire-line-ok) "second")
+                            (fx= (tr/WireLine-status cr) (tr/wire-line-cr))
+                            (fx= (tr/WireLine-status nul) (tr/wire-line-nul)))
+                   "pipelined lines stay in order, and CR and NUL lines are consumed and named"))
+         (_long (tr/fd-write-str cli "0123456789abcdefg\n"))
+         (long (tr/fd-read-line! reader 16))
+         (dead (tr/fd-read-line! reader 16))
+         (st3 (chk st2 (and (fx= (tr/WireLine-status long) (tr/wire-line-too-long))
+                            (fx= (tr/WireLine-status dead) (tr/wire-line-too-long))
+                            (fx= (tr/fd-reader-new -1) 0)
+                            (fx= (tr/WireLine-status (tr/fd-read-line! 0 16)) (tr/wire-line-io)))
+                   "a line past the cap ends the reader, because boundaries after it mean nothing")))
+    (tr/fd-reader-free! reader)
+    (tr/fd-reader-free! 0)
+    (c-free buf)
+    (c-free in)
+    (tr/fd-close cli)
+    (tr/fd-close srv)
+    st3))
+
+;; A Unix socket from listen to unlink, with a partial line left by a client that simply went away.
+(def- test-transport-sockets ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((path (cat dir "/t.sock"))
+         (lfd (tr/unix-listen path))
+         (st1 (chk st0 (and (fx>= lfd 0) (fx= (tr/unix-listen path) -1) (fx= (tr/unix-listen "") -1)
+                            (fx= (tr/unix-connect (cat dir "/missing.sock")) -1)
+                            (fx= (tr/unix-accept -1) -1) (not (tr/unix-unlink ""))
+                            (not (tr/fd-close -1)))
+                   "a socket listens once, and paths that cannot be bound never get further")))
+    (if (fx< lfd 0)
+      (progn (tr/blob-unlink-safe dir-fd "t.sock") st1)
+      (let* ((st2 (test-transport-lines st1 lfd path))
+             (cli (tr/unix-connect path))
+             (srv (if (fx>= cli 0) (tr/unix-accept lfd) -1))
+             (_partial (tr/fd-write-str cli "partial"))
+             (_cli-close (tr/fd-close cli))
+             (reader (tr/fd-reader-new srv))
+             (eof (tr/fd-read-line! reader 1024))
+             (eof2 (tr/fd-read-line! reader 1024))
+             (st3 (chk st2 (and (line-is? eof (tr/wire-line-eof) "partial")
+                                (line-is? eof2 (tr/wire-line-eof) ""))
+                       "a vanished client leaves its partial line once, then plain end of file")))
+        (tr/fd-reader-free! reader)
+        (tr/fd-close srv)
+        (tr/fd-close lfd)
+        (chk st3 (tr/unix-unlink path) "and the socket unlinks")))))
+
+;; Unlinks every name this suite can create. It runs only when the directory was not already empty, so a
+;; leak still fails its check while the temporary directory itself never survives a failure.
+(def- sweep-names ((dir-fd i64) (names (list str))) -> nil !ffi
+  (if (null names)
+    nil
+    (progn (tr/blob-unlink-safe dir-fd (car names)) (sweep-names dir-fd (cdr names)))))
+
+;; sweep-names over the whole suite.
+(def- sweep-dir ((dir-fd i64)) -> nil !ffi
+  (sweep-names dir-fd
+               (list "worker.shm" "client.shm" "pending.shm" "computing.shm" "published.shm" "closed.shm"
+                     "hostile.shm" "stale-a.shm" "stale-b.shm" "legacy-c.shm" "runtime.shm" "big-a.shm"
+                     "big-b.shm" "big-c.shm" "big-cas.shm" "signal.shm" "signal-park.shm"
+                     "parent-lock.shm" "final-reply.shm" "dead.shm" "bounds.shm" "big.blob" "huge.shm" "failed.shm"
+                     "a.blob" "empty.blob" "plain.shm" "t.sock")))
+
+;; Runs every ring in a fresh directory, then proves the directory leaves empty.
+(def- run ((dir str)) -> i64 (!io !ffi !net)
+  (let* ((dir-fd (tr/dir-open-safe dir))
+         (st0 (chk 0 (fx>= dir-fd 0) "the test directory opens")))
+    (if (fx< dir-fd 0)
+      st0
+      (let* ((st1 (test-tag st0))
+             (st2 (test-parked-worker st1 dir dir-fd))
+             (st3 (test-parked-client st2 dir dir-fd))
+             (st4 (test-pending st3 dir dir-fd))
+             (st5 (test-in-flight st4 dir dir-fd))
+             (st6 (test-closed-and-hostile st5 dir dir-fd))
+             (st7 (test-stale-handle st6 dir dir-fd))
+             (st8 (test-legacy-daemon st7 dir dir-fd))
+             (st9 (test-runtime-client st8 dir dir-fd))
+             (st10 (test-big-copies st9 dir dir-fd))
+             (st11 (test-endings st10 dir dir-fd))
+             (st12 (test-parent-lock st11 dir dir-fd))
+             (st-final (test-final-reply st12 dir dir-fd))
+             (st13 (test-dead-worker st-final dir dir-fd))
+             (st14 (test-bounds st13 dir dir-fd))
+             (st15 (test-mapping-failure st14 dir dir-fd))
+             (st16 (test-transport-files st15 dir dir-fd))
+             (st17 (test-transport-sockets st16 dir dir-fd))
+             (empty (fx= (c-rmdir dir) 0)))
+        (if (not empty)
+          (progn (sweep-dir dir-fd) (c-rmdir dir)))
+        (tr/fd-close dir-fd)
+        (chk st17 empty "the directory leaves empty, because every ring cleaned up")))))
+
+;; Makes a private directory and returns 0 only when every check passed.
+(def main () -> i64 (!io !ffi !net)
+  (let* ((tmpl (cstr "/tmp/alien-p1-shm-stop-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
+         (dir (if (stringp raw) raw "")))
+    (c-free tmpl)
+    (if (fx= (len dir) 0)
+      (progn (print "[FAIL] temporary directory") 1)
+      (let* ((st (run dir)) (fails (fx/ st 1000000)) (total (fxmod st 1000000)))
+        (print (if (fx= fails 0)
+                 (cat "P3_SHM_RING_STOP_PASSED " (str total) " checks")
+                 (cat "P3_SHM_RING_STOP failed " (str fails) " of " (str total) " checks")))
+        (if (fx= fails 0) 0 1)))))

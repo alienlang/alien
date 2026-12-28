@@ -1,0 +1,1036 @@
+;;; ext/ml/rt_aln/wire/shm_ring.aln -- POSIX shared-memory SPSC RPC ring, protocol v2, for the pure Alien ML runtime.
+;;;
+;;; This is the default fast path between lib/ml and the daemon, and it is byte-for-byte the protocol that the
+;;; C daemon (ext/ml/rt_shm.h) and the Alien runtime client (shm-ring-attach / shm-ring-call) already speak.
+;;; The name says ring and the layout is not one. There is no head, no tail and no wrap-around byte stream:
+;;; one request buffer and one response buffer carry at most one frame each, and sequence numbers in the
+;;; 64-byte header say whose turn it is. A generic wrap-around ring here would not interoperate with either
+;;; existing peer, so this module keeps the legacy frames and gives them safe push and wait calls instead.
+;;;
+;;; Layout, all little-endian, which both supported hosts are:
+;;;   0  magic u64 "XALNSHM1"      8  version u32 = 2        12 flags u32 atomic, see below
+;;;   16 req_off u32               20 req_cap u32            24 resp_off u32            28 resp_cap u32
+;;;   32 req_seq u32 atomic        36 req_len u32 atomic     40 daemon_sleeping u32 atomic
+;;;   44 resp_seq u32 atomic       48 resp_len u32 atomic    52 client_sleeping u32 atomic
+;;;   56 reserved u64              64 request buffer, then the response buffer
+;;; Flags are 1 closed, 2 liveness, 4 stop requested, 8 FLAG_STOP_AWARE for the worker, and 16
+;;; FLAG_STOP_AWARE for the client. Version 2 peers ignore flag bits they do not know, which is what lets
+;;; the capability live here without a version bump.
+;;; The daemon creates both buffers at one capacity, clamped to [64 KiB, 32 MiB] and aligned to 64 bytes,
+;;; with 4 MiB as the default. Capacities are not powers of two, and the attach checks must not demand that,
+;;; because a client can ask SHM_INIT for any size in range. Frames themselves are opaque here: text lines
+;;; and the 12-byte binary upload, download and bulk headers belong to the dispatcher that reads them.
+;;;
+;;; Memory ordering is the whole protocol, so every shared word goes through the atomic ffi ops. The client
+;;; copies its request, release-stores req_len, then publishes req_seq = (req_seq + 1) mod 2^31 with a
+;;; seq-cst compare-and-swap against the sequence it validated, and the fence before it reads
+;;; daemon_sleeping keeps the futex wake from being lost. The daemon acquire-loads req_seq, and that acquire
+;;; is what makes req_len and the request bytes safe to read. The reply runs the same way through resp_len
+;;; and a compare-and-swap of resp_seq from the previous sequence, except the daemon echoes the sequence it
+;;; served rather than counting, so a response can only ever answer the request that produced it. Swapping
+;;; both words, rather than storing them, is what makes a negotiated stop that lands during a 4 MiB copy win cleanly:
+;;; whichever side changes a sequence word first decides the race, and the loser cannot overwrite the
+;;; closed bit over a reply or a request. Geometry is different: attach reads each header field exactly
+;;; once, with acquire loads of the magic words first, validates that private snapshot, and never looks at
+;;; the shared copy again, because the peer can rewrite a MAP_SHARED header at any moment.
+;;;
+;;; A stop has to be negotiated, because the closed bit of req_seq means opposite things to new and old
+;;; peers. A pure Alien worker sets its FLAG_STOP_AWARE bit when it creates the ring, and the sole pure Alien
+;;; client sets its own bit when it attaches. Both bits matter. The legacy C daemon treats any change of
+;;; req_seq as a new request, so setting the top bit there would make it run the last request, an OPTIM_STEP
+;;; included, a second time. The lib/ml runtime client instead wants req_seq to equal its request exactly
+;;; before it copies a reply, so the same bit would throw a finished final reply away. shm-ring-mark-closed!
+;;; therefore sets the request closed bit only when the flags word it just updated carries both capability
+;;; bits. Against a legacy peer it leaves req_seq untouched, wakes both futex words anyway, and lets the
+;;; flags end a pure wait, at worst at the end of one short futex slice when the wake raced the park. A
+;;; legacy C daemon does not read the flags at all, so its supervisor still owes it the signal its own loop
+;;; understands; the header stop keeps the pure client honest and never invents work for that daemon.
+;;; Ordinary daemon cleanup keeps the legacy close: the closed flag first, then the closed bit of resp_seq,
+;;; which every peer has always masked, then a wake for the client. The low sequence bits survive either
+;;; ending, so a response published first still counts as a response.
+;;;
+;;; Liveness has no heartbeat. The daemon holds the exclusive flock from wire.transport for its whole life,
+;;; the kernel drops it even on SIGKILL, and the client's non-blocking shared-lock probe notices before it
+;;; parks, between wait slices, and before a timeout is allowed to be the answer. A daemon checks the flags,
+;;; a pending stop signal, and a lost socket peer at the same three moments, so a stream of requests cannot
+;;; starve a SIGTERM. A parent that creates the ring before forking a worker calls
+;;; shm-ring-parent-release-lock! once the worker exists, which remaps the file through a fresh open
+;;; before dropping the original descriptor and mapping. The worker inherited that original description,
+;;; so the lock stays held until the worker dies, and only until then. A client that times out, or sees
+;;; a dead or closed peer, is poisoned and never writes the ring again.
+;;;
+;;; A ShmRing holds no address. It holds a generation-tagged token into the runtime's per-thread FFI handle
+;;; table, and every call resolves that token before it touches private state. Closing retires the slot and
+;;; the runtime bumps its generation when the slot is reused, so a stale handle answers ERR_STALE_HANDLE and
+;;; can never reach freed memory or stop a newer ring that took its place. The table also confines an end to
+;;; the thread that created or opened it, which is the thread that owns it anyway; a forked child inherits a
+;;; private copy of the table and may use an end made before the fork. The caller still unlinks the name,
+;;; matching the C cleanup order. Linux glibc on x86-64 and aarch64, and at most 62 live FFI handles, ring
+;;; ends included, on one thread.
+
+(module wire.shm_ring
+  (export ShmRing shmring-p
+          ShmFrame make-shmframe shmframe-p ShmFrame-status ShmFrame-seq ShmFrame-nbytes
+          shm-ok shm-timeout shm-closed shm-peer-dead shm-protocol shm-full shm-too-large shm-stopped shm-invalid
+          shm-stale-handle shm-io shm-status-code ERR-PROTOCOL
+          FLAG-STOP-AWARE-WORKER FLAG-STOP-AWARE-CLIENT FLAG-STOP-AWARE
+          shm-ring-default-cap shm-ring-clamp-cap
+          shm-ring-validate-header shm-ring-create shm-ring-open
+          shm-ring-handle shm-ring-base shm-ring-size shm-ring-fd shm-ring-req-cap shm-ring-resp-cap
+          shm-ring-req-ptr shm-ring-resp-ptr shm-ring-poisoned?
+          shm-ring-push! shm-ring-wait-response! shm-ring-exchange!
+          shm-ring-wait-request! shm-ring-snapshot-request shm-ring-free-snapshot!
+          shm-ring-publish! shm-ring-publish-bytes! shm-ring-publish-text!
+          shm-ring-parent-release-lock! shm-ring-mark-closed! shm-ring-close!)
+  (import wire.transport :as tr)
+  (import core.error :only (rt-ok rt-err ERR-IO ERR-STALE-HANDLE ERR-STOPPED))
+
+  ;; One end of a ring: a generation-tagged token into the runtime FFI handle table, never an address.
+  ;; The token names one incarnation of one slot, so it cannot come back to life when the slot is reused.
+  (struct ShmRing (handle i64))
+
+  ;; Outcome of a push or a wait. A frame that carries bytes names their sequence and count; the bytes are
+  ;; in the request or response buffer, where the peer will not touch them until the next turn changes hands.
+  (struct ShmFrame (status i64) (seq i64) (nbytes i64))
+
+  ;; The call did what it says.
+  (def shm-ok () -> i64 0)
+
+  ;; Nothing arrived inside the timeout. A daemon may simply wait again; a client is poisoned, as above.
+  (def shm-timeout () -> i64 1)
+
+  ;; The daemon closed the ring for good.
+  (def shm-closed () -> i64 2)
+
+  ;; The peer is gone: its liveness lock dropped, or its paired socket hung up.
+  (def shm-peer-dead () -> i64 3)
+
+  ;; The shared header or sequence state broke the protocol. The ring refusing is the point; nothing was read
+  ;; out of bounds to find that out.
+  (def shm-protocol () -> i64 4)
+
+  ;; The one slot is taken. A client still awaits a response, or a daemon still owes one, so a second frame
+  ;; would overwrite bytes the peer may be reading.
+  (def shm-full () -> i64 5)
+
+  ;; A frame does not fit its buffer. On the daemon side the sequence still counts as served, so the caller
+  ;; publishes its error reply for that frame and the ring carries on, exactly as the C loop does.
+  (def shm-too-large () -> i64 6)
+
+  ;; A supervisor asked this ring to stop through shm-ring-mark-closed!, or SIGTERM or SIGINT is pending for
+  ;; a daemon that installed the transport signals.
+  (def shm-stopped () -> i64 7)
+
+  ;; The arguments, the role, or the ring state do not allow the call. Poisoned rings answer this too.
+  (def shm-invalid () -> i64 8)
+
+  ;; The handle was closed, or it never named a live end on this thread. Nothing was touched to find out.
+  (def shm-stale-handle () -> i64 9)
+
+  ;; The operating system refused a step cleanup needed, such as the unmap in shm-ring-close!.
+  (def shm-io () -> i64 10)
+
+  ;; Wire-style code of a status, for error replies and logs.
+  (def shm-status-code ((status i64)) -> str
+    (case status
+      (0 "OK")
+      (1 "ERR_TIMEOUT")
+      (2 "ERR_CLOSED")
+      (3 "ERR_IO")
+      (4 "ERR_PROTOCOL")
+      (5 "ERR_FULL")
+      (6 "ERR_TOO_LARGE")
+      (7 (ERR-STOPPED))
+      (9 (ERR-STALE-HANDLE))
+      (10 (ERR-IO))
+      (else "ERR_INVALID_ARG")))
+
+  ;; Code for a header or sequence state that broke the protocol.
+  (def ERR-PROTOCOL () -> str "ERR_PROTOCOL")
+
+  ;; The worker understands a header stop, closed request bit included. Creation sets this bit before the
+  ;; magic, so no client can attach to a pure worker that has not advertised it.
+  (def FLAG-STOP-AWARE-WORKER () -> i64 8)
+
+  ;; The sole client understands a header stop and masks both sequence words before it judges a reply.
+  ;; Attach sets this bit, and it must never be set for a legacy client that is still using the ring.
+  (def FLAG-STOP-AWARE-CLIENT () -> i64 16)
+
+  ;; Both ends have negotiated a header stop. Only this whole mask allows the request closed bit.
+  (def FLAG-STOP-AWARE () -> i64 24)
+
+  ;; The RT_SHM_DEFAULT_CAP a SHM_INIT without a size gets, for each of the two buffers.
+  (def shm-ring-default-cap () -> i64 4194304)
+
+  ;; Capacity clamp of the C daemon: 0 means the default, the rest lands in [64 KiB, 32 MiB] at 64-byte
+  ;; alignment. A negative request reads as the huge unsigned size the C cast would make of it.
+  (def shm-ring-clamp-cap ((cap-req i64)) -> i64
+    (let* ((want (if (fx= cap-req 0) (shm-ring-default-cap) cap-req))
+           (clamped (cond ((fx< want 0) 33554432) ((fx< want 65536) 65536) ((fx> want 33554432) 33554432) (t want)))
+           (aligned (fxand (fx+ clamped 63) -64)))
+      (if (fx> aligned 33554432) 33554432 aligned)))
+
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+  ;; mmap returns i64, not a pointer, because MAP_FAILED is -1 and an unsigned pointer would turn that
+  ;; small failure into a BigInt that fixnum comparisons refuse.
+  (extern-c c-mmap "mmap" ((addr i64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout-ms i32)) -> i32)
+  (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  ;; glibc syscall() with the six futex arguments spelled out. There is no libc futex wrapper to call.
+  (extern-c c-syscall "syscall" ((nr i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64)
+
+  ;; Private ring state
+  ;;
+  ;; 128 bytes of C memory, because sequences change under the caller: base at 0, mapping size at 8,
+  ;; descriptor at 16 (-1 when the ring advertises no liveness, or a parent released its copy), request
+  ;; offset and capacity at 24 and 32, response offset and capacity at 40 and 48, the private sequence at
+  ;; 56 (the last one served on the daemon side, the one awaited on the client side), local flags at 64
+  ;; (1 poisoned, 2 a frame is outstanding), role at 72 (0 daemon, 1 client), the futex syscall number at
+  ;; 80, then scratch for a timespec at 96 and a pollfd at 112. One thread owns an end, so the scratch
+  ;; needs no lock. Geometry lives here and only here after creation or attach.
+  ;;
+  ;; The state address never leaves a call. Public calls answer ERR_STALE_HANDLE for a retired token before
+  ;; they read anything, and the accessors below resolve the token again on every field, so even a caller
+  ;; that slipped past a check gets zeroes rather than a dereference of memory somebody else owns now.
+
+  ;; The private state a live token names, or 0 for a closed, forged, or other-thread token.
+  (def- state-of ((r ShmRing)) -> i64 !ffi
+    (let ((st (ffi-handle-get (ShmRing-handle r))))
+      (if (fixnump st) (fx+ st 0) 0)))
+
+  ;; True when a token no longer names a live end on this thread.
+  (def- stale? ((r ShmRing)) -> bool !ffi
+    (fx= (state-of r) 0))
+
+  ;; One i64 field of the private state, or 0 when the handle is stale.
+  (def- rget ((r ShmRing) (off i64)) -> i64 !ffi
+    (let ((st (state-of r)))
+      (if (fx= st 0) 0 (ffi-read-i64-fx st off))))
+
+  ;; Stores one i64 field of the private state. A stale handle has nowhere to store, and stores nothing.
+  (def- rset! ((r ShmRing) (off i64) (val i64)) -> nil !ffi
+    (let ((st (state-of r)))
+      (if (fx= st 0) nil (ffi-write-i64 st off val))))
+
+  ;; Sets or clears local flags without disturbing the rest.
+  (def- rflag! ((r ShmRing) (bits i64) (on bool)) -> nil !ffi
+    (rset! r 64 (if on (fxor (rget r 64) bits) (fxand (rget r 64) (fx- -1 bits)))))
+
+  ;; True when this end may still work: a live mapping, and no failure has poisoned it.
+  (def- live? ((r ShmRing)) -> bool !ffi
+    (and (not (fx= (rget r 0) 0)) (fx= (fxand (rget r 64) 1) 0)))
+
+  ;; Poisons the ring and hands back a frame with status. The mapping stays until close, so cleanup is simple.
+  (def- poison ((r ShmRing) (status i64)) -> ShmFrame !ffi
+    (rflag! r 1 t)
+    (rflag! r 2 nil)
+    (make-shmframe status -1 0))
+
+  ;; A frame for a call that carried nothing.
+  (def- bare ((status i64)) -> ShmFrame
+    (make-shmframe status -1 0))
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname. The transport keeps its own copy private,
+  ;; and open flags, st_mode and the futex number all differ between the two hosts.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+      (ffi-free-buf ub 1024)
+      (equal machine "aarch64")))
+
+  ;; Shared header words
+
+  ;; Acquire-load of a header word. This is the load that makes the peer's earlier bytes visible.
+  (def- hload ((r ShmRing) (off i64)) -> i64 !ffi
+    (ffi-atomic-load-acq-u32 (rget r 0) off))
+
+  ;; Release-store of a header word, publishing everything written before it.
+  (def- hstore! ((r ShmRing) (off i64) (val i64)) -> nil !ffi
+    (ffi-atomic-store-rel-u32! (rget r 0) off val))
+
+  ;; Compare-and-swap of a header word, true only when expected was still there. This is the publication
+  ;; step for both sequence words, so a closed bit a stop set during a long copy cannot be overwritten.
+  (def- hcas! ((r ShmRing) (off i64) (expected i64) (desired i64)) -> bool !ffi
+    (fx= (ffi-atomic-cas-u32! (rget r 0) off expected desired) expected))
+
+  ;; Seq-cst fetch-or of a header word, returning the word the winning swap left behind. That return value
+  ;; is the negotiation record: a capability bit set before the swap is in it, and one set after is not.
+  (def- hor-loop ((base i64) (off i64) (bits i64) (cur i64)) -> i64 !ffi
+    (let ((want (fxor cur bits)))
+      (if (fx= want cur)
+        cur
+        (let ((prev (ffi-atomic-cas-u32! base off cur want)))
+          (if (fx= prev cur) want (hor-loop base off bits prev))))))
+
+  ;; hor-loop from the current value.
+  (def- hor! ((base i64) (off i64) (bits i64)) -> i64 !ffi
+    (hor-loop base off bits (ffi-atomic-load-acq-u32 base off)))
+
+  ;; The clearing mirror of hor-loop, for a capability a closing client withdraws.
+  (def- hclear-loop ((base i64) (off i64) (bits i64) (cur i64)) -> i64 !ffi
+    (let ((want (fxand cur (fx- -1 bits))))
+      (if (fx= want cur)
+        cur
+        (let ((prev (ffi-atomic-cas-u32! base off cur want)))
+          (if (fx= prev cur) want (hclear-loop base off bits prev))))))
+
+  ;; hclear-loop from the current value.
+  (def- hclear! ((base i64) (off i64) (bits i64)) -> i64 !ffi
+    (hclear-loop base off bits (ffi-atomic-load-acq-u32 base off)))
+
+  ;; Terminal status named by a flags word, or -1 while the ring can still work. The stop bit wins over the
+  ;; closed bit it always travels with, while a legacy close keeps its ERR_CLOSED spelling.
+  (def- flags-status ((flags i64)) -> i64
+    (cond ((not (fx= (fxand flags 4) 0)) (shm-stopped))
+          ((not (fx= (fxand flags 1) 0)) (shm-closed))
+          (t -1)))
+
+  ;; flags-status of the shared header as it stands now.
+  (def- terminal-status ((r ShmRing)) -> i64 !ffi
+    (flags-status (hload r 12)))
+
+  ;; Wakes up to count futex waiters on a header word. Cross-process FUTEX_WAKE, never the private form.
+  (def- futex-wake ((r ShmRing) (off i64) (count i64)) -> nil !ffi
+    (c-syscall (rget r 80) (fx+ (rget r 0) off) 1 count 0 0 0)
+    nil)
+
+  ;; Parks on a header word while it still holds expected, for at most ns. Spurious and timed-out returns
+  ;; look the same on purpose, because every caller re-reads the word before believing anything.
+  (def- futex-wait ((r ShmRing) (off i64) (expected i64) (ns i64)) -> nil !ffi
+    (let ((ts (fx+ (state-of r) 96)))
+      (ffi-write-i64 ts 0 (fx/ ns 1000000000))
+      (ffi-write-i64 ts 8 (fxmod ns 1000000000))
+      (c-syscall (rget r 80) (fx+ (rget r 0) off) 0 expected ts 0 0)
+      nil))
+
+  ;; Monotonic nanoseconds, or -1 when the clock refuses. Deadlines never come from the wall clock.
+  (def- now-ns ((r ShmRing)) -> i64 !ffi
+    (let ((ts (fx+ (state-of r) 96)))
+      (if (fx= (c-clock-gettime 1 ts) 0)
+        (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8))
+        -1)))
+
+  ;; Deadline for a timeout: -1 when the caller asked to wait for good, else monotonic nanoseconds.
+  ;; A clock failure degrades to a timeout that has already passed, never to waiting forever by accident.
+  (def- deadline-of ((r ShmRing) (timeout-ms i64)) -> i64 !ffi
+    (if (fx< timeout-ms 0)
+      -1
+      (let ((now (now-ns r)))
+        (if (fx< now 0) 0 (fx+ now (fx* timeout-ms 1000000))))))
+
+  ;; True for a timeout the waits accept: negative for no deadline, otherwise at most an hour, as the
+  ;; runtime client bounds it. A daemon that wants longer simply passes a negative value.
+  (def- timeout-p ((timeout-ms i64)) -> bool
+    (fx<= timeout-ms 3600000))
+
+  ;; Header validation
+  ;;
+  ;; The checks are the runtime client's, field by field, because a header this module accepts must be one
+  ;; lib/ml accepts too. Unknown flag bits and a nonzero reserved word pass for the same reason: version 2
+  ;; peers may add meaning there, and refusing it here would break them first.
+
+  ;; One private copy of the header fields that matter, each read exactly once.
+  (struct Hdr (magic-lo i64) (magic-hi i64) (version i64) (flags i64) (req-off i64) (req-cap i64)
+               (resp-off i64) (resp-cap i64) (req-seq i64) (resp-seq i64))
+
+  ;; Snapshots the header at base. The caller has already established that 64 bytes are mapped there.
+  ;; Both magic words and the mutable words take acquire loads, the low magic word first, because creation
+  ;; release-stores that word last: on ARM64 a plain load could otherwise see the magic and still read
+  ;; geometry from before it. Let* keeps that order in the code rather than in an argument list.
+  (def- hdr-snapshot ((base i64)) -> Hdr !ffi
+    (let* ((magic-lo (ffi-atomic-load-acq-u32 base 0))
+           (magic-hi (ffi-atomic-load-acq-u32 base 4))
+           (version (ffi-read-u32 base 8))
+           (flags (ffi-atomic-load-acq-u32 base 12)))
+      (make-hdr magic-lo magic-hi version flags
+                (ffi-read-u32 base 16) (ffi-read-u32 base 20) (ffi-read-u32 base 24) (ffi-read-u32 base 28)
+                (ffi-atomic-load-acq-u32 base 32) (ffi-atomic-load-acq-u32 base 44))))
+
+  ;; True when one buffer sits inside the mapping: past the header, 64-byte aligned, at least 4 KiB, and
+  ;; wholly present. Offsets and capacities are u32 fields widened to i64, so their sum cannot wrap.
+  (def- buf-p ((off i64) (cap i64) (nbytes i64)) -> bool
+    (and (fx>= off 64) (fx= (fxand off 63) 0) (fx>= cap 4096) (fx<= (fx+ off cap) nbytes)))
+
+  ;; Status of a snapshot against a mapping of nbytes: ok, stopped, closed, or protocol. A ring mid-exchange also
+  ;; refuses, because attach only makes sense while both sequences agree and neither carries the closed bit.
+  (def- hdr-status ((h Hdr) (nbytes i64)) -> i64
+    (cond
+      ((or (not (fx= (Hdr-magic-lo h) 1313620312)) (not (fx= (Hdr-magic-hi h) 827148371))
+           (not (fx= (Hdr-version h) 2)))
+       (shm-protocol))
+      ((fx>= (flags-status (Hdr-flags h)) 0) (flags-status (Hdr-flags h)))
+      ((or (not (fx= (Hdr-resp-seq h) (Hdr-req-seq h))) (fx> (Hdr-req-seq h) 2147483647)
+           (not (buf-p (Hdr-req-off h) (Hdr-req-cap h) nbytes))
+           (not (buf-p (Hdr-resp-off h) (Hdr-resp-cap h) nbytes))
+           (and (fx> (fx+ (Hdr-req-off h) (Hdr-req-cap h)) (Hdr-resp-off h))
+                (fx> (fx+ (Hdr-resp-off h) (Hdr-resp-cap h)) (Hdr-req-off h))))
+       (shm-protocol))
+      (t (shm-ok))))
+
+  ;; Validates the shared header at base, a mapping nbytes long, returning shm-ok, shm-stopped, shm-closed or
+  ;; shm-protocol. It reads nothing when the mapping cannot even hold a header, and it judges one private
+  ;; snapshot rather than trusting fields between reads. What a caller does with geometry afterwards is its
+  ;; own problem; shm-ring-open keeps the snapshot it validated, which is the safe way around.
+  (def shm-ring-validate-header ((base i64) (nbytes i64)) -> i64 !ffi
+    (if (or (fx= base 0) (not (fx= (fxand base 3) 0)) (fx< nbytes 64)) (shm-protocol) (hdr-status (hdr-snapshot base) nbytes)))
+
+  ;; Creating and opening
+
+  ;; Private state for a mapped ring, or 0 when memory runs out.
+  (def- state-new ((base i64) (size i64) (fd i64) (h Hdr) (role i64) (a64 bool)) -> i64 !ffi
+    (let ((st (c-calloc 1 128)))
+      (if (fx= st 0)
+        0
+        (progn (ffi-write-i64 st 0 base)
+               (ffi-write-i64 st 8 size)
+               (ffi-write-i64 st 16 fd)
+               (ffi-write-i64 st 24 (Hdr-req-off h))
+               (ffi-write-i64 st 32 (Hdr-req-cap h))
+               (ffi-write-i64 st 40 (Hdr-resp-off h))
+               (ffi-write-i64 st 48 (Hdr-resp-cap h))
+               ;; The client re-reads sequences at push time; the daemon served nothing yet.
+               (ffi-write-i64 st 56 (if (fx= role 0) 0 (Hdr-req-seq h)))
+               (ffi-write-i64 st 72 role)
+               (ffi-write-i64 st 80 (if a64 98 202))
+               st))))
+
+  ;; Writes a fresh header for buffers of cap bytes. The magic goes in last, behind a fence, so nobody who
+  ;; races the announcement can see a valid magic over geometry that is not there yet.
+  (def- hdr-init! ((base i64) (cap i64)) -> Hdr !ffi
+    (ffi-atomic-store-rel-u32! base 8 2)
+    (ffi-atomic-store-rel-u32! base 16 64)
+    (ffi-atomic-store-rel-u32! base 20 cap)
+    (ffi-atomic-store-rel-u32! base 24 (fx+ 64 cap))
+    (ffi-atomic-store-rel-u32! base 28 cap)
+    (ffi-atomic-store-rel-u32! base 56 0)
+    (ffi-atomic-store-rel-u32! base 60 0)
+    (ffi-atomic-store-rel-u32! base 32 0)
+    (ffi-atomic-store-rel-u32! base 36 0)
+    (ffi-atomic-store-rel-u32! base 40 0)
+    (ffi-atomic-store-rel-u32! base 44 0)
+    (ffi-atomic-store-rel-u32! base 48 0)
+    (ffi-atomic-store-rel-u32! base 52 0)
+    ;; Liveness and the worker stop capability, because the flock already stays held and this worker does
+    ;; understand a header stop. No client bit yet: only the client itself may claim that one.
+    (ffi-atomic-store-rel-u32! base 12 (fxor 2 (FLAG-STOP-AWARE-WORKER)))
+    (ffi-atomic-fence!)
+    (ffi-atomic-store-rel-u32! base 4 827148371)
+    (ffi-atomic-fence!)
+    (ffi-atomic-store-rel-u32! base 0 1313620312)
+    (ffi-atomic-fence!)
+    (make-hdr 1313620312 827148371 2 10 64 cap (fx+ 64 cap) cap 0 0))
+
+  ;; Puts private state in the handle table, or nil when this thread already holds its 62 FFI handles.
+  ;; The caller still owns cleanup of the mapping, the descriptor, and the state when this refuses.
+  (def- register-ring ((st i64)) -> any !ffi
+    (let ((handle (ffi-handle-new st)))
+      (if (fx> handle 0) (make-shmring handle) nil)))
+
+  ;; Creates a ring at name under dir-fd with buffers of the clamped cap-req, and returns (ok . ShmRing)
+  ;; for the daemon end. The file comes from wire.transport, so it is an exclusive 0600 creation under a
+  ;; checked name, and its flock advertises liveness until close. A failure leaves no name behind.
+  (def shm-ring-create ((dir-fd i64) (name str) (cap-req i64)) -> (pair sym any) !ffi
+    (let* ((cap (shm-ring-clamp-cap cap-req))
+           (size (fx+ 64 (fx* 2 cap)))
+           (shm (tr/shm-create-safe dir-fd name size)))
+      (if (fx= (tr/WireShm-ptr shm) 0)
+        (rt-err (ERR-IO) "shared ring file could not be created")
+        (let* ((h (hdr-init! (tr/WireShm-ptr shm) cap))
+               (st (state-new (tr/WireShm-ptr shm) size (tr/WireShm-fd shm) h 0 (host-aarch64?)))
+               (ring (if (fx= st 0) nil (register-ring st))))
+          (if (shmring-p ring)
+            (rt-ok ring)
+            (progn (c-free st) (tr/shm-close! shm) (tr/blob-unlink-safe dir-fd name)
+                   (rt-err (ERR-IO) "shared ring state could not be allocated")))))))
+
+  ;; Opens path read-write without following links, retrying signals as the runtime client does.
+  (def- open-ring-file ((path str) (a64 bool)) -> i64 !ffi
+    (let ((fd (c-open path (if a64 557058 655362) 0)))
+      (if (and (fx< fd 0) (fx= (tr/transport-errno) 4)) (open-ring-file path a64) fd)))
+
+  ;; Size of fd when fstat sees a regular file the client would accept, else -1. The range is the runtime
+  ;; client's: at least 64 KiB, at most 256 MiB, whatever the header later claims.
+  (def- ring-file-size ((fd i64) (a64 bool)) -> i64 !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (mode (ffi-read-u32 st (if a64 16 24)))
+           (sz (ffi-read-i64-fx st 48)))
+      (ffi-free-buf st 256)
+      (if (and (fx= rc 0) (fx= (fxand mode 61440) 32768) (fx>= sz 65536) (fx<= sz 268435456)) sz -1)))
+
+  ;; True when two descriptors name the same file, by device and inode. Both hosts put those at 0 and 8.
+  (def- same-file? ((a i64) (b i64)) -> bool !ffi
+    (let* ((sa (ffi-alloc-buf 256)) (sb (ffi-alloc-buf 256))
+           (ok (and (fx= (c-fstat a sa) 0) (fx= (c-fstat b sb) 0)
+                    (fx= (ffi-read-i64-fx sa 0) (ffi-read-i64-fx sb 0))
+                    (fx= (ffi-read-i64-fx sa 8) (ffi-read-i64-fx sb 8)))))
+      (ffi-free-buf sa 256)
+      (ffi-free-buf sb 256)
+      ok))
+
+  ;; True when the liveness flock on fd is free, which means its daemon is gone. A ring that advertises no
+  ;; liveness keeps fd -1 and never probes.
+  (def- peer-dead-fd? ((fd i64)) -> bool !ffi
+    (cond
+      ((fx< fd 0) nil)
+      ((fx= (c-flock fd 5) 0) (progn (c-flock fd 8) t))
+      (t nil)))
+
+  ;; The error a refused header earns, keeping a requested stop distinct from a close and from protocol.
+  (def- header-err ((status i64)) -> (pair sym any)
+    (rt-err (cond ((fx= status (shm-stopped)) (ERR-STOPPED))
+                  ((fx= status (shm-closed)) (ERR-IO))
+                  (t (ERR-PROTOCOL)))
+            (cond ((fx= status (shm-stopped)) "shared ring worker was told to stop")
+                  ((fx= status (shm-closed)) "shared ring is closed")
+                  (t "shared ring header broke the protocol"))))
+
+  ;; Claims the client stop capability for a registered end, or closes that end when a stop or a close
+  ;; landed first. The two flag swaps decide the race: a stopper whose swap follows this one sees the
+  ;; capability in its own result, and a client whose swap follows the stop sees the terminal flags here.
+  (def- open-claim ((ring ShmRing)) -> (pair sym any) !ffi
+    (let* ((flags (hor! (rget ring 0) 12 (FLAG-STOP-AWARE-CLIENT)))
+           (term (flags-status flags)))
+      (if (fx< term 0)
+        (rt-ok ring)
+        (progn (shm-ring-close! ring) (header-err term)))))
+
+  ;; Finishes an open over a mapping: one snapshot, validated once and then kept, plus the liveness probe
+  ;; that keeps a client from attaching to a daemon that already died. Every refusal unmaps and closes.
+  (def- open-mapped ((fd i64) (base i64) (size i64) (a64 bool)) -> (pair sym any) !ffi
+    (let* ((h (hdr-snapshot base))
+           (status (hdr-status h size))
+           (keep-fd (if (fx= (fxand (Hdr-flags h) 2) 0) -1 fd)))
+      (cond
+        ((not (fx= status (shm-ok)))
+         (tr/shm-close! (tr/make-wireshm base size fd))
+         (header-err status))
+        ((peer-dead-fd? keep-fd)
+         (tr/shm-close! (tr/make-wireshm base size fd))
+         (rt-err (ERR-IO) "shared ring peer is dead"))
+        (t (if (fx< keep-fd 0) (c-close fd))
+           (let* ((st (state-new base size keep-fd h 1 a64))
+                  (ring (if (fx= st 0) nil (register-ring st))))
+             (if (shmring-p ring)
+               (open-claim ring)
+               (progn (c-free st) (tr/shm-close! (tr/make-wireshm base size keep-fd))
+                      (rt-err (ERR-IO) "shared ring state could not be allocated"))))))))
+
+  ;; Attaches to a quiescent ring at path and returns (ok . ShmRing) for the client end, following the
+  ;; runtime client's order: the file kind and size first, then the mapping, then one header snapshot,
+  ;; then liveness. Attach also claims the client stop capability, so the caller has to be the sole client
+  ;; it claims to be. A supervisor must not open a second client end beside a live lib/ml client just to
+  ;; stop the worker, because that would advertise a capability the real client never had.
+  (def shm-ring-open ((path str)) -> (pair sym any) !ffi
+    (if (or (fx= (len path) 0) (fx>= (bytes-find-byte path 0 0) 0))
+      (rt-err (ERR-IO) "shared ring path is empty or holds a NUL byte")
+      (let* ((a64 (host-aarch64?))
+             (fd (open-ring-file path a64)))
+        (if (fx< fd 0)
+          (rt-err (ERR-IO) "shared ring file could not be opened")
+          (let ((size (ring-file-size fd a64)))
+            (if (fx< size 0)
+              (progn (c-close fd) (rt-err (ERR-PROTOCOL) "shared ring file is not a plausible ring"))
+              (let ((base (c-mmap 0 size 3 1 fd 0)))
+                (if (fx<= base 0)
+                  (progn (c-close fd) (rt-err (ERR-IO) "shared ring file could not be mapped"))
+                  (open-mapped fd base size a64)))))))))
+
+  ;; Accessors. All of these answer from the private state, never from the shared header, and a stale
+  ;; handle gets 0, -1 for the descriptor, rather than a read of the state it used to name.
+
+  ;; The opaque generation-tagged token itself, for logs and for tests that prove a slot came back with a
+  ;; new generation. It is not an address and it means nothing in another process.
+  (def shm-ring-handle ((r ShmRing)) -> i64
+    (ShmRing-handle r))
+
+  ;; Address of the shared header. Callers have no honest reason to write there; tests tamper through it.
+  (def shm-ring-base ((r ShmRing)) -> i64 !ffi
+    (rget r 0))
+
+  ;; Bytes mapped: the header and both buffers.
+  (def shm-ring-size ((r ShmRing)) -> i64 !ffi
+    (rget r 8))
+
+  ;; Descriptor holding or probing the liveness lock, or -1 when there is none to hold any more.
+  (def shm-ring-fd ((r ShmRing)) -> i64 !ffi
+    (if (stale? r) -1 (rget r 16)))
+
+  ;; Largest request frame, in bytes.
+  (def shm-ring-req-cap ((r ShmRing)) -> i64 !ffi
+    (rget r 32))
+
+  ;; Largest response frame, in bytes.
+  (def shm-ring-resp-cap ((r ShmRing)) -> i64 !ffi
+    (rget r 48))
+
+  ;; Request buffer. A daemon snapshots a binary header out of here before trusting a single field of it.
+  (def shm-ring-req-ptr ((r ShmRing)) -> i64 !ffi
+    (fx+ (rget r 0) (rget r 24)))
+
+  ;; Response buffer, for a daemon composing a reply in place before it publishes.
+  (def shm-ring-resp-ptr ((r ShmRing)) -> i64 !ffi
+    (fx+ (rget r 0) (rget r 40)))
+
+  ;; True once a failure has poisoned this end, and true for a closed end as well.
+  (def shm-ring-poisoned? ((r ShmRing)) -> bool !ffi
+    (or (stale? r) (not (fx= (fxand (rget r 64) 1) 0))))
+
+  ;; Waiting
+  ;;
+  ;; Both ends spin first and park second, in the C loop's proportions: up to 4 ms of acquire loads, checked
+  ;; against the clock every 1024 turns, then futex slices that end often enough to notice a dead peer or a
+  ;; stop. Sub-millisecond RPC gaps never pay for a futex wake, and idle ones never burn a core for good.
+
+  ;; End of the spin phase: 4 ms out, or the deadline when that comes first.
+  (def- spin-end ((r ShmRing) (deadline i64)) -> i64 !ffi
+    (let ((now (now-ns r)))
+      (if (fx< now 0)
+        0
+        (let ((end (fx+ now 4000000)))
+          (if (and (fx>= deadline 0) (fx< deadline end)) deadline end)))))
+
+  ;; True when the spin phase has had its time, or the clock cannot say.
+  (def- spin-done? ((r ShmRing) (end i64)) -> bool !ffi
+    (let ((now (now-ns r)))
+      (or (fx< now 0) (fx>= now end))))
+
+  ;; Nanoseconds for the next futex slice: the caller's slice, cut down to the deadline. -1 when time is up.
+  (def- slice-ns ((r ShmRing) (deadline i64) (slice i64)) -> i64 !ffi
+    (if (fx< deadline 0)
+      slice
+      (let ((now (now-ns r)))
+        (if (fx< now 0)
+          -1
+          (let ((left (fx- deadline now)))
+            (cond ((fx<= left 0) -1) ((fx< left slice) left) (t slice)))))))
+
+  ;; Client end
+
+  ;; What resp_seq and the flags say about the awaited sequence: ok, stopped, closed, or -1 for nothing yet.
+  ;; A matching low half wins over both terminal bits, so a reply published just before a stop or a close
+  ;; still arrives, including one that landed between reading resp_seq and reading the flags.
+  (def- resp-classify ((r ShmRing) (rs i64)) -> i64 !ffi
+    (if (fx= (fxand rs 2147483647) (rget r 56))
+      (shm-ok)
+      (let ((term (terminal-status r)))
+        (cond
+          ((fx>= term 0)
+           (if (fx= (fxand (hload r 44) 2147483647) (rget r 56)) (shm-ok) term))
+          ((not (fx= (fxand rs 2147483648) 0)) (shm-closed))
+          (t -1)))))
+
+  ;; What a parked response wait should answer right now, or -1 while waiting is still right. A whole
+  ;; reply wins over a dead daemon, and a dead daemon wins over a timeout. Re-read after acquiring the
+  ;; liveness lock: the daemon can publish and release it after the first acquire load.
+  (def- resp-now ((r ShmRing)) -> i64 !ffi
+    (let ((s (resp-classify r (hload r 44))))
+      (cond
+        ((fx>= s 0) s)
+        ((peer-dead-fd? (rget r 16))
+         (if (fx= (fxand (hload r 44) 2147483647) (rget r 56)) (shm-ok) (shm-peer-dead)))
+        (t -1))))
+
+  ;; Why a request swap lost: the terminal status when the flags name one, a close when only the response
+  ;; closed bit is there, and protocol for anything else that moved a word this client owns.
+  (def- push-lost ((r ShmRing)) -> ShmFrame !ffi
+    (let ((term (terminal-status r)))
+      (cond
+        ((fx>= term 0) (poison r term))
+        ((not (fx= (fxand (hload r 44) 2147483648) 0)) (poison r (shm-closed)))
+        (t (poison r (shm-protocol))))))
+
+  ;; Publishes a request the quiet ring is ready for, and wakes a parked daemon. The copy can take as long
+  ;; as 4 MiB takes, so the flags are checked again after it and the sequence itself is swapped against
+  ;; cur. A negotiated stop that changed req_seq first makes the swap fail, which is exactly the point:
+  ;; this client then reports the stop instead of clearing its closed bit and inventing another request.
+  (def- push-quiet! ((r ShmRing) (ptr i64) (nbytes i64) (cur i64)) -> ShmFrame !ffi
+    (let ((want (fxand (fx+ cur 1) 2147483647)))
+      (if (fx> nbytes 0) (c-memmove (shm-ring-req-ptr r) ptr nbytes))
+      (let ((term (terminal-status r)))
+        (if (fx>= term 0)
+          (poison r term)
+          (progn (hstore! r 36 nbytes)
+                 (if (hcas! r 32 cur want)
+                   (progn (rset! r 56 want)
+                          (rflag! r 2 t)
+                          (ffi-atomic-fence!)
+                          (if (not (fx= (hload r 40) 0)) (futex-wake r 32 1))
+                          (make-shmframe (shm-ok) want nbytes))
+                   (push-lost r)))))))
+
+  ;; Sends one request frame of nbytes from ptr, without waiting for its answer. A frame past the capacity
+  ;; is refused before the ring is touched, and a second push while one is outstanding answers shm-full
+  ;; rather than overwriting bytes the daemon may be reading. Anything wrong with the shared sequence state
+  ;; poisons the client, because the ring no longer means what this end thinks it means. A stopped ring
+  ;; answers shm-stopped at once, before the slot or the capacity is even considered.
+  (def shm-ring-push! ((r ShmRing) (ptr i64) (nbytes i64)) -> ShmFrame !ffi
+    (cond
+      ((stale? r) (bare (shm-stale-handle)))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 1)) (fx< nbytes 0) (and (fx> nbytes 0) (fx= ptr 0)))
+       (bare (shm-invalid)))
+      (t (let ((term (terminal-status r)))
+           (cond
+             ((fx>= term 0) (poison r term))
+             ((not (live? r)) (bare (shm-invalid)))
+             ((not (fx= (fxand (rget r 64) 2) 0)) (bare (shm-full)))
+             ((fx> nbytes (rget r 32)) (bare (shm-too-large)))
+             (t (let* ((cur (hload r 32))
+                       (rs (hload r 44))
+                       (term2 (terminal-status r)))
+                  (cond
+                    ((fx>= term2 0) (poison r term2))
+                    ((not (fx= (fxand rs 2147483648) 0)) (poison r (shm-closed)))
+                    ((or (fx> cur 2147483647) (not (fx= rs cur))) (poison r (shm-protocol)))
+                    (t (push-quiet! r ptr nbytes cur))))))))))
+
+  ;; Spin phase of a response wait, returning what resp-classify last said.
+  (def- resp-spin ((r ShmRing) (end i64) (i i64)) -> i64 !ffi
+    (let ((s (resp-classify r (hload r 44))))
+      (cond
+        ((fx>= s 0) s)
+        ((and (fx= (fxand i 1023) 1023) (spin-done? r end)) (resp-classify r (hload r 44)))
+        (t (resp-spin r end (fx+ i 1))))))
+
+  ;; Futex phase of a response wait, in slices short enough that a dead daemon is noticed within 100 ms
+  ;; rather than at the end of a long timeout. The deadline asks resp-now before it may say timeout, so a
+  ;; daemon that died or stopped during the last slice is never reported as merely slow.
+  (def- resp-park ((r ShmRing) (deadline i64)) -> i64 !ffi
+    (let ((slice (slice-ns r deadline 100000000)))
+      (if (fx< slice 0)
+        (let ((s (resp-now r)))
+          (if (fx>= s 0) s (shm-timeout)))
+        (progn (hstore! r 52 1)
+               (ffi-atomic-fence!)
+               (let* ((rs (hload r 44))
+                      (s (resp-now r)))
+                 (if (fx>= s 0)
+                   (progn (hstore! r 52 0) s)
+                   (progn (futex-wait r 44 rs slice)
+                          (hstore! r 52 0)
+                          (let ((s2 (resp-now r)))
+                            (if (fx>= s2 0) s2 (resp-park r deadline))))))))))
+
+  ;; Finishes a response wait that produced status. Only a whole reply clears the outstanding frame.
+  (def- resp-finish ((r ShmRing) (status i64)) -> ShmFrame !ffi
+    (if (not (fx= status (shm-ok)))
+      (poison r status)
+      (let ((nbytes (hload r 48)))
+        ;; Both sequence words compare by their low halves: a stop that followed the reply set the closed
+        ;; bit of each one, and that must not turn a whole reply into a protocol failure.
+        (if (or (fx> nbytes (rget r 48)) (not (fx= (fxand (hload r 32) 2147483647) (rget r 56)))
+                (not (fx= (fxand (hload r 44) 2147483647) (rget r 56))))
+          (poison r (shm-protocol))
+          (progn (rflag! r 2 nil) (make-shmframe (shm-ok) (rget r 56) nbytes))))))
+
+  ;; Waits for the outstanding request's answer, at most timeout-ms (negative waits for good, still noticing
+  ;; a dead or closed daemon between slices). The reply bytes sit in the response buffer until the next push,
+  ;; because the daemon cannot write them again before it is asked something. Every failure poisons this end.
+  (def shm-ring-wait-response! ((r ShmRing) (timeout-ms i64)) -> ShmFrame !ffi
+    (cond
+      ((stale? r) (bare (shm-stale-handle)))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 1)) (not (timeout-p timeout-ms)))
+       (bare (shm-invalid)))
+      (t (let ((term (terminal-status r)))
+           (cond
+             ;; With nothing outstanding there is no reply a stop could lose to, so the stop itself is the
+             ;; answer. The header is judged before any waiting; the flock probe waits for the park, so a
+             ;; hot exchange does not pay a syscall for a daemon that is plainly still answering.
+             ((and (fx>= term 0) (fx= (fxand (rget r 64) 2) 0)) (poison r term))
+             ((or (not (live? r)) (fx= (fxand (rget r 64) 2) 0)) (bare (shm-invalid)))
+             (t (let ((now (resp-classify r (hload r 44))))
+                  (if (fx>= now 0)
+                    (resp-finish r now)
+                    (let* ((deadline (deadline-of r timeout-ms))
+                           (s (resp-spin r (spin-end r deadline) 0)))
+                      (resp-finish r (if (fx>= s 0) s (resp-park r deadline))))))))))))
+
+  ;; One whole exchange: push, then wait. The reply frame names bytes in the response buffer.
+  (def shm-ring-exchange! ((r ShmRing) (ptr i64) (nbytes i64) (timeout-ms i64)) -> ShmFrame !ffi
+    (cond
+      ((stale? r) (bare (shm-stale-handle)))
+      ((not (timeout-p timeout-ms)) (bare (shm-invalid)))
+      (t (let ((sent (shm-ring-push! r ptr nbytes)))
+           (if (fx= (ShmFrame-status sent) (shm-ok)) (shm-ring-wait-response! r timeout-ms) sent)))))
+
+  ;; Daemon end
+
+  ;; True when the paired socket has hung up or errored. A negative descriptor means there is no socket to
+  ;; watch, which the C loop never faces and a standalone caller may well prefer.
+  (def- client-gone? ((r ShmRing) (cli-fd i64)) -> bool !ffi
+    (if (fx< cli-fd 0)
+      nil
+      (let ((pfd (fx+ (state-of r) 112)))
+        (ffi-write-i32 pfd 0 cli-fd)
+        ;; events is a short at 4 and revents a short at 6: POLLIN | POLLERR | POLLHUP, revents cleared.
+        (ffi-write-i32 pfd 4 25)
+        (if (fx<= (c-poll pfd 1 0) 0)
+          nil
+          (let ((revents (fxshr (ffi-read-u32 pfd 4) 16)))
+            (cond
+              ((not (fx= (fxand revents 56) 0)) t)
+              ((not (fx= (fxand revents 1) 0)) (fx= (c-recv cli-fd pfd 1 66) 0))
+              (t nil)))))))
+
+  ;; Spin phase of a request wait: the new sequence, or -1 while req_seq still holds the last one served.
+  (def- req-spin ((r ShmRing) (end i64) (i i64)) -> i64 !ffi
+    (let ((seq (hload r 32)))
+      (cond
+        ((not (fx= seq (rget r 56))) seq)
+        ((and (fx= (fxand i 1023) 1023) (spin-done? r end))
+         (let ((again (hload r 32)))
+           (if (fx= again (rget r 56)) -1 again)))
+        (t (req-spin r end (fx+ i 1))))))
+
+  ;; A wait status packed as -(status + 2), which no sequence can look like.
+  (def- status-word ((status i64)) -> i64
+    (fx- 0 (fx+ status 2)))
+
+  ;; Why a request wait must not start, or must not go on: terminal flags first, then a pending SIGTERM or
+  ;; SIGINT, then a lost socket peer, and -1 while waiting is still right. This one question is asked
+  ;; before the spin, before and after every futex slice, in req-finish, and before a timeout, because a
+  ;; daemon under load may never reach a futex slice and a pending signal must not starve behind traffic.
+  (def- req-ending ((r ShmRing) (cli-fd i64)) -> i64 !ffi
+    (let ((term (terminal-status r)))
+      (cond
+        ((fx>= term 0) term)
+        ((tr/daemon-stop-requested?) (shm-stopped))
+        ((client-gone? r cli-fd) (shm-peer-dead))
+        (t -1))))
+
+  ;; Futex phase of a request wait. Returns the new sequence, or a status packed as -(status + 2) so the
+  ;; caller can tell a sequence of 0, which the 31-bit wrap really produces, from a timeout. A negotiated
+  ;; stop changes req_seq itself and wakes every waiter, so the futex ends that wait rather than the slice.
+  ;; A stop beside a legacy peer leaves the word alone but still wakes it, and the ending check after the
+  ;; futex does the rest. Slices run 50 ms, as in C, which bounds even a wake that raced the park.
+  (def- req-park ((r ShmRing) (deadline i64) (cli-fd i64)) -> i64 !ffi
+    (let ((slice (slice-ns r deadline 50000000)))
+      (if (fx< slice 0)
+        (let* ((seq (hload r 32)) (ending (req-ending r cli-fd)))
+          (cond ((fx>= ending 0) (status-word ending))
+                ((not (fx= seq (rget r 56))) seq)
+                (t (status-word (shm-timeout)))))
+        (progn (hstore! r 40 1)
+               (ffi-atomic-fence!)
+               (let* ((seq (hload r 32)) (ending (req-ending r cli-fd)))
+                 (cond
+                   ((fx>= ending 0) (progn (hstore! r 40 0) (status-word ending)))
+                   ((not (fx= seq (rget r 56))) (progn (hstore! r 40 0) seq))
+                   (t (progn (futex-wait r 32 (rget r 56) slice)
+                             (hstore! r 40 0)
+                             (let* ((seq2 (hload r 32)) (ending2 (req-ending r cli-fd)))
+                               (cond
+                                 ((fx>= ending2 0) (status-word ending2))
+                                 ((not (fx= seq2 (rget r 56))) seq2)
+                                 (t (req-park r deadline cli-fd))))))))))))
+
+  ;; Books a sequence the wait produced. An ending wins over a request that raced it, including one the
+  ;; spin found after a signal arrived, because no work may start once a supervisor has asked for a stop.
+  ;; A hostile closed bit with no terminal flags behind it still poisons the ring as a protocol failure,
+  ;; and a length past the private capacity still counts as served, with no bytes to touch.
+  (def- req-finish ((r ShmRing) (got i64) (cli-fd i64)) -> ShmFrame !ffi
+    (cond
+      ((fx< got 0)
+       (let ((status (fx- (fx* got -1) 2)))
+         (if (fx= status (shm-timeout)) (bare status) (poison r status))))
+      (t (let ((ending (req-ending r cli-fd)))
+           (cond
+             ((fx>= ending 0) (poison r ending))
+             ((fx> got 2147483647) (poison r (shm-protocol)))
+             (t (let ((nbytes (hload r 36)))
+                  (rset! r 56 got)
+                  (rflag! r 2 t)
+                  (if (fx> nbytes (rget r 32))
+                    (make-shmframe (shm-too-large) got 0)
+                    (make-shmframe (shm-ok) got nbytes)))))))))
+
+  ;; Waits for the next request, at most timeout-ms, where a negative value waits for good and cli-fd is the
+  ;; paired socket whose hangup ends the session (-1 watches none). A timeout here is harmless and the caller
+  ;; may wait again, unlike the client side. Owing a response answers shm-full at once, which is the
+  ;; backpressure that keeps one slot from pretending to be a queue. Snapshot a frame before validating it:
+  ;; the client owns those bytes again the moment its answer is published, and an honest one never writes
+  ;; early, but the daemon cannot tell an honest client from a hostile one by looking.
+  (def shm-ring-wait-request! ((r ShmRing) (timeout-ms i64) (cli-fd i64)) -> ShmFrame !ffi
+    (cond
+      ((stale? r) (bare (shm-stale-handle)))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 0)) (not (timeout-p timeout-ms))) (bare (shm-invalid)))
+      (t (let ((ending (req-ending r cli-fd)))
+           (cond
+             ((fx>= ending 0) (poison r ending))
+             ((not (live? r)) (bare (shm-invalid)))
+             ((not (fx= (fxand (rget r 64) 2) 0)) (bare (shm-full)))
+             (t (let* ((deadline (deadline-of r timeout-ms))
+                       (seq (req-spin r (spin-end r deadline) 0)))
+                  (req-finish r (if (fx>= seq 0) seq (req-park r deadline cli-fd)) cli-fd))))))))
+
+  ;; Copies an outstanding request frame into private memory the caller owns, going to
+  ;; shm-ring-free-snapshot! exactly once. An empty frame still gets a byte, so 0 only ever means failure.
+  ;; Binary payloads that go straight to the device can skip this, once their header snapshot has passed.
+  (def shm-ring-snapshot-request ((r ShmRing) (frame ShmFrame)) -> i64 !ffi
+    (if (or (not (live? r)) (not (fx= (rget r 72) 0)) (fx= (fxand (rget r 64) 2) 0)
+            (not (fx= (ShmFrame-status frame) (shm-ok))) (not (fx= (ShmFrame-seq frame) (rget r 56)))
+            (fx< (ShmFrame-nbytes frame) 0) (fx> (ShmFrame-nbytes frame) (rget r 32)))
+      0
+      (let ((p (c-malloc (if (fx= (ShmFrame-nbytes frame) 0) 1 (ShmFrame-nbytes frame)))))
+        (if (and (not (fx= p 0)) (fx> (ShmFrame-nbytes frame) 0))
+          (c-memmove p (shm-ring-req-ptr r) (ShmFrame-nbytes frame)))
+        p)))
+
+  ;; Frees a snapshot. A 0 snapshot is fine.
+  (def shm-ring-free-snapshot! ((p i64)) -> nil !ffi
+    (c-free p))
+
+  ;; Why this end may not publish, or -1 when it may. A stop that arrived while the worker was computing
+  ;; keeps the reply off the ring, so publishing cannot clear the closed bit the stop just set.
+  (def- publish-refusal ((r ShmRing)) -> i64 !ffi
+    (let ((term (terminal-status r)))
+      (cond
+        ((fx>= term 0) (progn (poison r term) term))
+        ((or (not (live? r)) (fx= (fxand (rget r 64) 2) 0)) (shm-invalid))
+        (t -1))))
+
+  ;; Why a reply swap lost. The flags name a stop or a close in every honest race, and anything else means
+  ;; another writer moved a word this daemon owns.
+  (def- publish-lost ((r ShmRing)) -> i64 !ffi
+    (let ((term (terminal-status r)))
+      (if (fx>= term 0)
+        (progn (poison r term) term)
+        (progn (poison r (shm-protocol)) (shm-protocol)))))
+
+  ;; Publishes the nbytes already composed in the response buffer, echoing the sequence that was served,
+  ;; and wakes a parked client. The length is release-stored first, and resp_seq is then swapped from the
+  ;; sequence before the one served, which is the only word an honest ring can hold here. A stop that set
+  ;; the closed bit while the reply was being copied therefore makes the swap fail instead of being erased
+  ;; by it, while a reply whose swap lands first keeps its low bits under that closed bit and still arrives.
+  (def shm-ring-publish! ((r ShmRing) (nbytes i64)) -> i64 !ffi
+    (cond
+      ((stale? r) (shm-stale-handle))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 0)) (fx< nbytes 0)) (shm-invalid))
+      (t (let ((refused (publish-refusal r)))
+           (cond
+             ((fx>= refused 0) refused)
+             ((fx> nbytes (rget r 48)) (shm-too-large))
+             (t (hstore! r 48 nbytes)
+                (if (hcas! r 44 (fxand (fx- (rget r 56) 1) 2147483647) (fxand (rget r 56) 2147483647))
+                  (progn (rflag! r 2 nil)
+                         (ffi-atomic-fence!)
+                         (if (not (fx= (hload r 52) 0)) (futex-wake r 44 1))
+                         (shm-ok))
+                  (publish-lost r))))))))
+
+  ;; Copies nbytes from ptr into the response buffer and publishes them. A frame that does not fit is
+  ;; refused whole, leaving the request still owed an answer the caller can compose smaller.
+  (def shm-ring-publish-bytes! ((r ShmRing) (ptr i64) (nbytes i64)) -> i64 !ffi
+    (cond
+      ((stale? r) (shm-stale-handle))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 0)) (fx< nbytes 0)
+           (and (fx> nbytes 0) (fx= ptr 0)))
+       (shm-invalid))
+      (t (let ((refused (publish-refusal r)))
+           (cond
+             ((fx>= refused 0) refused)
+             ((fx> nbytes (rget r 48)) (shm-too-large))
+             (t (if (fx> nbytes 0) (c-memmove (shm-ring-resp-ptr r) ptr nbytes))
+                (shm-ring-publish! r nbytes)))))))
+
+  ;; Publishes a text reply, clipped to the response capacity the way the C daemon clips its error lines.
+  ;; Clipping beats refusing here, because this is the path a framing error answers on.
+  (def shm-ring-publish-text! ((r ShmRing) (s str)) -> i64 !ffi
+    (cond
+      ((stale? r) (shm-stale-handle))
+      ((or (fx= (rget r 0) 0) (not (fx= (rget r 72) 0))) (shm-invalid))
+      (t (let ((refused (publish-refusal r)))
+           (if (fx>= refused 0)
+             refused
+             (let ((nbytes (if (fx> (len s) (rget r 48)) (rget r 48) (len s))))
+               (if (fx> nbytes 0) (ffi-write-bytes (shm-ring-resp-ptr r) nbytes s))
+               (shm-ring-publish! r nbytes)))))))
+
+  ;; Ends the ring in the header, then wakes the waiters the ending concerns. The flags swap goes first and
+  ;; its result decides what may follow, so the capability check and the stop cannot be pried apart by a
+  ;; client attaching between them. Only a stop over both capability bits touches req_seq. Every other
+  ;; ending leaves that word exactly where the traffic put it, which is what keeps a legacy daemon from
+  ;; replaying a request and a legacy client from losing its reply.
+  (def- mark-terminal! ((r ShmRing) (stop bool)) -> i64 !ffi
+    (cond
+      ((stale? r) (shm-stale-handle))
+      ((fx= (rget r 0) 0) (shm-invalid))
+      (t (let ((flags (hor! (rget r 0) 12 (if stop 5 1))))
+           (if (and stop (fx= (fxand flags (FLAG-STOP-AWARE)) (FLAG-STOP-AWARE)))
+             (hor! (rget r 0) 32 2147483648))
+           (hor! (rget r 0) 44 2147483648)
+           (rflag! r 1 t)
+           (rflag! r 2 nil)
+           ;; INT_MAX is FUTEX_WAKE_ALL. The request wake runs even when req_seq was left alone, because a
+           ;; parked pure worker re-reads the flags as soon as it wakes.
+           (if stop (futex-wake r 32 2147483647))
+           (futex-wake r 44 2147483647)
+           (shm-ok)))))
+
+  ;; Releases a parent's hold on the worker lock after the worker has been forked, while keeping a mapping
+  ;; this end can still ask for a stop through. Closing the descriptor alone would not do it, because the
+  ;; parent's mapping also keeps the locked open file description alive, and a killed worker would go on
+  ;; looking alive for as long as the parent lives. The parent therefore opens the same file again, checks
+  ;; the inode, maps that unlocked description, and only then unmaps and closes the original. The worker
+  ;; inherited the original description, so it becomes the last holder rather than losing the lock early.
+  ;; Any failure leaves the original end untouched. Calling this in the worker itself would give the lock
+  ;; away, so the name says whose copy it is. Idempotent, daemon end only, path names the ring file.
+  (def shm-ring-parent-release-lock! ((r ShmRing) (path str)) -> i64 !ffi
+    (cond
+      ((stale? r) (shm-stale-handle))
+      ((or (not (fx= (rget r 72) 0)) (fx= (len path) 0) (fx>= (bytes-find-byte path 0 0) 0))
+       (shm-invalid))
+      ((fx< (rget r 16) 0) (shm-ok))
+      (t (let* ((a64 (host-aarch64?))
+                (fd (open-ring-file path a64)))
+           (if (or (fx< fd 0) (not (fx= (ring-file-size fd a64) (rget r 8)))
+                   (not (same-file? (rget r 16) fd)))
+             (progn (if (fx>= fd 0) (c-close fd)) (shm-io))
+             (let ((base (c-mmap 0 (rget r 8) 3 1 fd 0)))
+               (c-close fd)
+               (if (fx<= base 0)
+                 (shm-io)
+                 (let* ((old-base (rget r 0)) (old-fd (rget r 16)))
+                   (rset! r 0 base)
+                   (rset! r 16 -1)
+                   (if (tr/shm-close! (tr/make-wireshm old-base (rget r 8) old-fd))
+                     (shm-ok)
+                     (shm-io))))))))))
+
+  ;; Marks the ring closed because its worker has been told to stop, and wakes every parked worker and
+  ;; client at once. Either end may ask, because a supervisor may hold the daemon ring it created before
+  ;; forking or the client ring it is itself using, and a poisoned end may still ask. Only close and
+  ;; another mark-closed make sense for this end afterwards. Repeated calls set bits that are already set
+  ;; and wake waiters who are already awake, so they are idempotent and safe, while a retired handle
+  ;; answers ERR_STALE_HANDLE and stops nothing at all.
+  (def shm-ring-mark-closed! ((r ShmRing)) -> i64 !ffi
+    (mark-terminal! r t))
+
+  ;; Closes this end, however many times it is asked. A daemon takes the legacy close first, as the C
+  ;; cleanup does, and a client withdraws its stop capability, so the same file can never claim that
+  ;; capability for a legacy client that attaches later. The handle slot is retired before the mapping and
+  ;; the state go, so the generation has already moved on by the time anything could reuse that memory, and
+  ;; a second close is a clean ERR_STALE_HANDLE. The descriptor closes behind the mapping, dropping a lock this process still holds.
+  ;; The name stays until the caller unlinks it. Answers shm-ok, or shm-io when the unmap itself refused.
+  (def shm-ring-close! ((r ShmRing)) -> i64 !ffi
+    (let ((st (state-of r)))
+      (if (fx= st 0)
+        (shm-stale-handle)
+        (progn (if (fx= (rget r 72) 0)
+                 (mark-terminal! r nil)
+                 (hclear! (rget r 0) 12 (FLAG-STOP-AWARE-CLIENT)))
+               (let* ((base (rget r 0)) (size (rget r 8)) (fd (rget r 16))
+                      (retired (ffi-handle-free (ShmRing-handle r)))
+                      (unmapped (tr/shm-close! (tr/make-wireshm base size fd))))
+                 (c-free st)
+                 (if (and (fx= retired 1) unmapped) (shm-ok) (shm-io))))))))
