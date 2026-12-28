@@ -21,11 +21,14 @@
 ;; FindClass(env, name); NULL when the class is unavailable.
 (def- find-class ((env int) (name str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (jni env 6) env name))
 
-;; GetStaticMethodID(env, c, name, sig); NULL when the method is unavailable.
-(def- static-method-id ((env int) (c int)) -> int !ffi
+;; GetStaticMethodID for SettleProbe.onStep()I only; NULL when the method is unavailable.
+(def- on-step-method-id ((env int) (c int)) -> int !ffi
   (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 113) env c "onStep" "()I"))
 (def- throw-oom ((env int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (jni env 14) env (find-class env "java/lang/OutOfMemoryError") "injected AMMQ OOM"))
+  (let ((c (find-class env "java/lang/OutOfMemoryError")))
+    (if (= c 0)
+      0
+      (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (jni env 14) env c "injected AMMQ OOM"))))
 
 ;; SettleProbe.onStep(), and the exception object that CommitProbe.commitBoom holds. JNI slot 131 is
 ;; CallStaticIntMethodA. Returns 0 when the class or method lookup fails.
@@ -33,14 +36,21 @@
   (let ((c (find-class env "com/alien/touch/SettleProbe")))
     (if (= c 0)
       0
-      (let ((m (static-method-id env c)))
+      (let ((m (on-step-method-id env c)))
         (if (= m 0)
           0
           (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (jni env 131) env c m 0))))))
 (def- commit-boom ((env int)) -> i64 !ffi
-  (let* ((c (find-class env "com/alien/touch/CommitProbe"))
-         (f (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 144) env c "commitBoom" "Ljava/lang/RuntimeException;")))
-    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni env 13) env (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) (jni env 145) env c f))))
+  (let ((c (find-class env "com/alien/touch/CommitProbe")))
+    (if (= c 0)
+      0
+      (let ((f (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 144) env c "commitBoom" "Ljava/lang/RuntimeException;")))
+        (if (= f 0)
+          0
+          (let ((o (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) (jni env 145) env c f)))
+            (if (= o 0)
+              0
+              (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni env 13) env o))))))))
 
 (export-c "jni_set_longs" set-longs ((env c-ptr) (a c-ptr) (i i32) (n i32) (p c-ptr)) -> i64)
 (export-c "jni_set_bytes" set-bytes ((env c-ptr) (a c-ptr) (n i32) (p c-ptr)) -> i64)
