@@ -1,0 +1,31 @@
+;;; tests/media/studio_suite/view_mods/frame_queries.aln -- Default frame query builder and bad/missing field sweeps.
+(module studio_suite.view_mods.frame_queries
+  (export frame-q bad-fields missing-fields)
+
+  (import str :as s)
+
+  ;; Frame query over probe, decoded-frame, and other raw JSON members (later members win over the defaults).
+  (def frame-q ((probe str) (dec str) (rest str)) -> str
+    (cat "{\"probe\":{\"format\":4,\"width\":192,\"height\":128,\"channels\":3,\"bitDepth\":8,\"orientation\":6,"
+         "\"progressive\":false,\"interlaced\":false" probe "},\"dec\":{\"width\":128,\"height\":192,\"orientation\":6,"
+         "\"orientationApplied\":true" dec "},\"mode\":0,\"x\":0,\"y\":0,\"scale\":1,\"crop\":\"full\",\"decMs\":1.25,"
+         "\"gradeMs\":0,\"preset\":0,\"src\":1536,\"total\":0,\"exif\":0,\"icc\":0,\"xmp\":0" rest "}"))
+
+  ;; The default frame query with each field of ks set to each raw JSON value of vs, in the probe (at 0), the decoded frame
+  ;; (at 1), or the query itself (at 2).
+  (def bad-fields ((where i64) (ks (list str)) (vs (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (bad-fields where (cdr ks) vs
+        (append (map-str (lambda ((v str)) -> str
+                           (let ((m (cat ",\"" (car ks) "\":" v)))
+                             (frame-q (if (fx= where 0) m "") (if (fx= where 1) m "") (if (fx= where 2) m "")))) vs nil)
+                acc))))
+
+  ;; The default frame query without each key of ks in turn.
+  (def missing-fields ((ks (list str)) (acc (list str))) -> (list str)
+    (map-str (lambda ((k str)) -> str (s/replace-all (frame-q "" "" "") (cat "\"" k "\":") (cat "\"no-" k "\":"))) ks acc))
+
+  ;; f of each string of xs, in front of acc.
+  (def- map-str ((f (fn (str) str)) (xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (map-str f (cdr xs) (cons (f (car xs)) acc)))))

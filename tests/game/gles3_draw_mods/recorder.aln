@@ -1,0 +1,49 @@
+;;; Recorder words, failure reporting, and transcript comparison for test_android_gles3_draw_driver.aln.
+
+(module gles3_draw_mods.recorder
+  (export wd wd! chk rec-push gl-ok? flag ptr-distance gl-record-matches)
+
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+
+  ;; Read one word from the recorder.
+  (def wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+  ;; Store a recorder word and return it.
+  (def wd! ((p int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p o v) v))
+
+  ;; Report a failed draw check and contribute one to the failure count.
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] test_android_gles3_draw: " msg)) 1)))
+
+  ;; Append words to the recorder from offset off.
+  (def- rec-write ((rec int) (off i64) (ws (list i64))) -> i64 !ffi
+    (if (null ws) 0 (progn (wd! rec off (car ws)) (rec-write rec (fx+ off 8) (cdr ws)))))
+
+  ;; Record one GL call when a recorder is active. Fixture state holds the recorder at +56. Its layout is used words
+  ;; +0, vertex base +8, 128 words of transcript at +16 and one scratch word at +1040.
+  (def rec-push ((ws (list i64))) -> i64 !ffi
+    (let ((rec (ffi-read-ptr (c-state) 56)))
+      (if (= rec 0)
+        0
+        (let* ((used (wd rec 0)) (next (fx+ used (len ws))))
+          (if (fx<= next 128) (rec-write rec (fx+ 16 (fx* used 8)) ws) 0)
+          (wd! rec 0 next)))))
+
+  ;; Fixture state +72 selects the setup call that fails: a shader or program id for its status query, or the negated
+  ;; shader type or program id for its creation.
+  (def gl-ok? ((call i64)) -> bool !ffi (not (fx= (wd (c-state) 72) call)))
+
+  ;; Encode a truth value for the transcript.
+  (def flag ((on bool)) -> i64 (if on 1 0))
+
+  ;; Distance between two addresses. A tagged heap pointer does not fit an i64, but the difference does.
+  (def ptr-distance ((p int) (base int)) -> i64 !ffi
+    (let ((rec (ffi-read-ptr (c-state) 56)))
+      (if (= rec 0) 0 (progn (ffi-write-i64 rec 1040 (- p base)) (wd rec 1040)))))
+
+  ;; Compare the mock GLES3 transcript word for word, including the end of the draw.
+  (def gl-record-matches ((tape int) (want (list i64)) (i i64) (n i64)) -> bool !ffi
+    (if (null want)
+      (fx= i n)
+      (and (fx< i n) (fx= (wd tape (fx* i 8)) (car want))
+           (gl-record-matches tape (cdr want) (fx+ i 1) n)))))

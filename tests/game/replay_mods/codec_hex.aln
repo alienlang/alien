@@ -1,0 +1,129 @@
+;;; tests/game/replay_mods/codec_hex.aln -- Binary/hex wire codec, budget limits, and exhaustive hex/field edge checks.
+(module replay_mods.codec_hex
+  (export test-codec test-limits test-hex-pairs test-hex-bytes test-field-edges)
+
+  (import result :as res)
+  (import game.replay :as rpl)
+
+  ;; Test 2: 6-byte binary & lowercase hex round-trip + corrupt input rejection.
+  (def test-codec () -> bool
+    (let* ((s0 (rpl/make-rlespan 12 1 1234 5678))
+           (s1 (rpl/make-rlespan 255 7 5760 10240))
+           (spans (vec s0 s1)))
+      (match (rpl/replay-encode-bytes spans)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (rpl/replay-decode-bytes raw)
+          ((res/Err _) nil)
+          ((res/Ok dec-b)
+           (match (rpl/replay-encode-hex spans)
+             ((res/Err _) nil)
+             ((res/Ok hx)
+              (match (rpl/replay-decode-hex hx)
+                ((res/Err _) nil)
+                ((res/Ok dec-h)
+                 (and (fx= (len raw) 12)
+                      (equal hx "0c01d2042e16ff0780160028")
+                      (equal dec-b spans)
+                      (equal dec-h spans)
+                      (res/ok-p (rpl/replay-decode-hex "0C01D2042E16"))
+                      (res/ok-p (rpl/replay-decode-hex ""))
+                      (res/err-p (rpl/replay-decode-bytes "12345"))
+                      (res/err-p (rpl/replay-decode-hex "000100000000"))
+                      (res/err-p (rpl/replay-decode-hex "zzzzzzzzzzzz"))
+                      (res/err-p (rpl/replay-decode-hex "01000000000g"))
+                      (res/err-p (rpl/replay-decode-hex "010000000000000000000000"))
+                      (res/err-p (rpl/replay-decode-hex "010203")))))))))))))
+
+  ;; Round-trip the full wire budget and reject one extra complete record before allocation.
+  (def test-limits () -> bool
+    (let* ((sp (rpl/make-rlespan 255 255 65535 65535))
+           (n (rpl/REPLAY-MAX-SPANS-DEFAULT))
+           (spans (vec-make n sp))
+           (too-many (vec-make (fx+ n 1) sp)))
+      (and (fx= (rpl/replayrecorder-max-spans (rpl/recorder-new-capped 1152921504606846975)) n)
+           (fx= (rpl/replay-total-ticks spans) (rpl/REPLAY-MAX-TICKS))
+           (fx= (rpl/replay-total-ticks too-many) -1)
+           (res/err-p (rpl/replay-encode-bytes too-many))
+           (match (rpl/replay-encode-bytes spans)
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (and (res/err-p (rpl/replay-decode-bytes (cat raw "123456")))
+                   (match (rpl/replay-decode-bytes raw)
+                     ((res/Err _) nil)
+                     ((res/Ok dec) (equal dec spans))))))
+           (match (rpl/replay-encode-hex spans)
+             ((res/Err _) nil)
+             ((res/Ok hx)
+              (and (res/err-p (rpl/replay-decode-hex (cat hx "ffffffffffff")))
+                   (match (rpl/replay-decode-hex hx)
+                     ((res/Err _) nil)
+                     ((res/Ok dec) (equal dec spans)))))))))
+
+  ;; Independent value of one hex digit byte, or -1.
+  (def- ref-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; A 12-digit record of ones with bytes a and b in place of the two digits at pos.
+  (def- hex-with-pair ((pos i64) (a i64) (b i64)) -> str
+    (let* ((ones "010101010101")
+           ((s0 !strbuf) (strbuf-push-slice! (strbuf-new 12) ones 0 pos))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 a) b)))
+      (strbuf-to-str (strbuf-push-slice! s1 ones (fx+ pos 2) 12))))
+
+  ;; Count byte pairs k..65535 at digit offset pos that decode differently from the per-digit reference.
+  (def- hex-pair-errors ((pos i64) (k i64) (bad i64)) -> i64
+    (if (fx>= k 65536)
+      bad
+      (let* ((hi (ref-nibble (fxshr k 8)))
+             (lo (ref-nibble (fxand k 255)))
+             (ok (match (rpl/replay-decode-hex (hex-with-pair pos (fxshr k 8) (fxand k 255)))
+                   ((res/Err _) (or (fx< hi 0) (fx< lo 0) (and (fx= pos 0) (fx= (fx+ hi lo) 0))))
+                   ((res/Ok spans)
+                    (and (fx>= hi 0) (fx>= lo 0)
+                         (match (rpl/replay-encode-bytes spans)
+                           ((res/Err _) nil)
+                           ((res/Ok raw) (fx= (byte raw (fxshr pos 1)) (fx+ (fx* hi 16) lo)))))))))
+        (hex-pair-errors pos (fx+ k 1) (if ok bad (fx+ bad 1))))))
+
+  ;; Every byte pair at every digit offset agrees with the reference decoder.
+  (def test-hex-pairs ((pos i64)) -> bool
+    (or (fx>= pos 12)
+        (and (fx= (hex-pair-errors pos 0 0) 0) (test-hex-pairs (fx+ pos 2)))))
+
+  ;; Every byte value encodes to its two lowercase digits in all six record positions and decodes back.
+  (def test-hex-bytes ((v i64)) -> bool
+    (if (fx>= v 256)
+      t
+      (let* ((digits "0123456789abcdef")
+             (hh (cat (sub digits (fxshr v 4) (fx+ (fxshr v 4) 1)) (sub digits (fxand v 15) (fx+ (fxand v 15) 1))))
+             (w (fxor v (fxshl (fxxor v 255) 8)))
+             (hn (cat (sub digits (fxshr (fxxor v 255) 4) (fx+ (fxshr (fxxor v 255) 4) 1))
+                      (sub digits (fxand (fxxor v 255) 15) (fx+ (fxand (fxxor v 255) 15) 1))))
+             (spans (vec (rpl/make-rlespan (if (fx= v 0) 1 v) (fxxor v 255) w w))))
+        (match (rpl/replay-encode-hex spans)
+          ((res/Err _) nil)
+          ((res/Ok hx)
+           (and (equal hx (cat (if (fx= v 0) "01" hh) hn hh hn hh hn))
+                (equal (rpl/replay-decode-hex hx) (res/Ok spans))
+                (test-hex-bytes (fx+ v 1))))))))
+
+  ;; True when ok? accepts 1 and hi but rejects every value past either end of [0, hi].
+  (def- field-edges? ((ok? (fn (i64) bool)) (hi i64)) -> bool
+    (and (ok? hi) (ok? 1) (not (ok? (fx+ hi 1))) (not (ok? -1)) (not (ok? 1152921504606846975))
+         (not (ok? -1152921504606846976)) (not (ok? (fx* (fx+ hi 1) 256)))))
+
+  ;; Range checks on every frame and span field, including the smallest and largest fixnums.
+  (def test-field-edges () -> bool
+    (and (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe x 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe 0 x 0))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/input-frame-valid? (rpl/make-inputframe 0 0 x))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan x 0 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 x 0 0))) 255)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 0 x 0))) 65535)
+         (field-edges? (lambda ((x i64)) -> bool (rpl/rle-span-valid? (rpl/make-rlespan 1 0 0 x))) 65535)
+         (not (rpl/rle-span-valid? (rpl/make-rlespan 0 1 1 1))))))

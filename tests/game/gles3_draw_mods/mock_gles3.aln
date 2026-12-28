@@ -1,0 +1,94 @@
+;;; Mock GLES3 setup, teardown, and draw callbacks with shader source verification.
+
+(module gles3_draw_mods.mock_gles3
+  (export gl-create-shader gl-shader-source gl-compile-shader gl-get-shader gl-delete-shader gl-create-program
+          gl-attach-shader gl-link-program gl-get-program gl-delete-program gl-uniform-location gl-gen-vaos
+          gl-gen-buffers gl-delete-vaos gl-delete-buffers gl-buffer-data gl-enable-attrib gl-attrib gl-viewport
+          gl-clear-color gl-clear-depth gl-clear gl-use-program gl-bind-vao gl-bind-buffer gl-enable gl-disable
+          gl-depth-mask gl-depth-func gl-blend-func gl-uniform-1 gl-uniform-2 gl-uniform-3 gl-draw-arrays
+          gl-buffer-sub-data)
+
+  (import gles3_draw_mods.recorder :only (rec-push gl-ok? flag ptr-distance))
+
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+
+  ;; Vertex shader of the retired C host.
+  (def- want-vertex-shader () -> str
+    (cat "#version 300 es\n"
+         "layout(location=0) in vec3 aPos; layout(location=1) in vec4 aCol;\n"
+         "out vec2 vNdc; out vec4 vCol;\n"
+         "void main(){ gl_Position=vec4(aPos,1.0); vNdc=aPos.xy; vCol=aCol; }\n"))
+
+  ;; Fragment shader of the retired C host.
+  (def- want-fragment-shader () -> str
+    (cat "#version 300 es\n"
+         "precision mediump float;\n"
+         "in vec2 vNdc; in vec4 vCol;\n"
+         "uniform vec2 uLightPos; uniform vec3 uLightCol; uniform float uLightEn;\n"
+         "out vec4 oCol;\n"
+         "void main(){ vec3 c=vCol.rgb; if(uLightEn>0.5){ vec2 d=vNdc-uLightPos;"
+         " c=min(vec3(1.0),c+uLightCol*(0.42/(1.0+3.2*dot(d,d)))); } oCol=vec4(c,vCol.a); }\n"))
+
+  ;; Report whether the NUL-terminated source matches the shader of that type.
+  (def- shader-matches? ((id i64) (src int)) -> bool !ffi
+    (let ((text (ffi-read-str src (c-strlen src))))
+      (equal text (if (fx= id 35633) (want-vertex-shader) (want-fragment-shader)))))
+
+  ;; Mock GLES3 setup and teardown calls. The names, buffers and arrays that they return are fixed.
+  (def gl-create-shader ((ty i64)) -> i64 !ffi (rec-push (list (byte "n" 0) ty)) (if (gl-ok? (fx- 0 ty)) ty 0))
+  (def gl-shader-source ((sh i64) (n i64) (src int) (lens int)) -> i64 !ffi
+    (rec-push (list (byte "S" 0) sh n (flag (not (= lens 0))) (flag (shader-matches? sh (ffi-read-ptr src 0))))))
+  (def gl-compile-shader ((sh i64)) -> i64 !ffi (rec-push (list (byte "k" 0) sh)))
+  (def gl-get-shader ((sh i64) (pname i64) (out int)) -> i64 !ffi
+    (rec-push (list (byte "s" 0) sh pname))
+    (ffi-write-i32 out 0 (flag (gl-ok? sh)))
+    0)
+  (def gl-delete-shader ((sh i64)) -> i64 !ffi (rec-push (list (byte "x" 0) sh)))
+  (def gl-create-program () -> i64 !ffi (rec-push (list (byte "N" 0))) (if (gl-ok? -7) 7 0))
+  (def gl-attach-shader ((prog i64) (sh i64)) -> i64 !ffi (rec-push (list (byte "a" 0) prog sh)))
+  (def gl-link-program ((prog i64)) -> i64 !ffi (rec-push (list (byte "l" 0) prog)))
+  (def gl-get-program ((prog i64) (pname i64) (out int)) -> i64 !ffi
+    (rec-push (list (byte "p" 0) prog pname))
+    (ffi-write-i32 out 0 (flag (gl-ok? prog)))
+    0)
+  (def gl-delete-program ((prog i64)) -> i64 !ffi (rec-push (list (byte "X" 0) prog)))
+  (def gl-uniform-location ((prog i64) (name str)) -> i64 !ffi
+    (let ((loc (cond ((equal name "uLightPos") 1) ((equal name "uLightCol") 2) ((equal name "uLightEn") 3) (t -1))))
+      (rec-push (list (byte "u" 0) prog loc))
+      loc))
+  (def gl-gen-vaos ((n i64) (out int)) -> i64 !ffi (rec-push (list (byte "G" 0) n)) (ffi-write-i32 out 0 8) 0)
+  (def gl-gen-buffers ((n i64) (out int)) -> i64 !ffi (rec-push (list (byte "g" 0) n)) (ffi-write-i32 out 0 9) 0)
+  (def gl-delete-vaos ((n i64) (ids int)) -> i64 !ffi (rec-push (list (byte "d" 0) n (ffi-read-u32 ids 0))))
+  (def gl-delete-buffers ((n i64) (ids int)) -> i64 !ffi (rec-push (list (byte "b" 0) n (ffi-read-u32 ids 0))))
+  (def gl-buffer-data ((target i64) (size i64) (data int) (usage i64)) -> i64 !ffi
+    (rec-push (list (byte "T" 0) target size (flag (not (= data 0))) usage)))
+  (def gl-enable-attrib ((id i64)) -> i64 !ffi (rec-push (list (byte "e" 0) id)))
+  (def gl-attrib ((id i64) (n i64) (kind i64) (norm i64) (stride i64) (offset int)) -> i64 !ffi
+    (rec-push (list (byte "v" 0) id n kind (fxand norm 255) stride (ptr-distance offset (ffi-null-ptr)))))
+
+  ;; Mock GLES3 draw calls. A GLboolean is one byte, and floats are recorded as binary32 bits.
+  (def gl-viewport ((x i64) (y i64) (w i64) (h i64)) -> i64 !ffi (rec-push (list (byte "V" 0) x y w h)))
+  (def gl-clear-color ((r f64) (g f64) (b f64) (a f64)) -> i64 !ffi
+    (rec-push (list (byte "C" 0) (f64->f32-bits r) (f64->f32-bits g) (f64->f32-bits b) (f64->f32-bits a))))
+  (def gl-clear-depth ((d f64)) -> i64 !ffi (rec-push (list (byte "Z" 0) (f64->f32-bits d))))
+  (def gl-clear ((mask i64)) -> i64 !ffi (rec-push (list (byte "c" 0) mask)))
+  (def gl-use-program ((prog i64)) -> i64 !ffi (rec-push (list (byte "P" 0) prog)))
+  (def gl-bind-vao ((id i64)) -> i64 !ffi (rec-push (list (byte "A" 0) id)))
+  (def gl-bind-buffer ((target i64) (id i64)) -> i64 !ffi (rec-push (list (byte "B" 0) target id)))
+  (def gl-enable ((cap i64)) -> i64 !ffi (rec-push (list (byte "+" 0) cap)))
+  (def gl-disable ((cap i64)) -> i64 !ffi (rec-push (list (byte "-" 0) cap)))
+  (def gl-depth-mask ((on i64)) -> i64 !ffi (rec-push (list (byte "M" 0) (fxand on 255))))
+  (def gl-depth-func ((func i64)) -> i64 !ffi (rec-push (list (byte "F" 0) func)))
+  (def gl-blend-func ((src i64) (dst i64)) -> i64 !ffi (rec-push (list (byte "f" 0) src dst)))
+  (def gl-uniform-1 ((loc i64) (x f64)) -> i64 !ffi (rec-push (list (byte "1" 0) loc (f64->f32-bits x))))
+  (def gl-uniform-2 ((loc i64) (x f64) (y f64)) -> i64 !ffi
+    (rec-push (list (byte "2" 0) loc (f64->f32-bits x) (f64->f32-bits y))))
+  (def gl-uniform-3 ((loc i64) (x f64) (y f64) (z f64)) -> i64 !ffi
+    (rec-push (list (byte "3" 0) loc (f64->f32-bits x) (f64->f32-bits y) (f64->f32-bits z))))
+  (def gl-draw-arrays ((mode i64) (first i64) (n i64)) -> i64 !ffi (rec-push (list (byte "D" 0) mode first n)))
+
+  ;; Record the source of an upload as an offset from the vertex base.
+  (def gl-buffer-sub-data ((target i64) (off i64) (size i64) (data int)) -> i64 !ffi
+    (let ((rec (ffi-read-ptr (c-state) 56)))
+      (if (= rec 0) 0 (rec-push (list (byte "U" 0) target off size (ptr-distance data (ffi-read-ptr rec 8))))))))

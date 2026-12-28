@@ -1,0 +1,107 @@
+;;; tests/media/studio_suite/view_mods/exact_tables.aln -- Exact byte, format, encode, and plan query tables.
+(module studio_suite.view_mods.exact_tables
+  (export ori-plans text-cases plan-cases)
+
+  (import str :as s)
+
+  ;; Plan query for a w x h probe with raw EXIF orientation ori.
+  (def- plan-o ((w str) (h str) (ori str) (rest str)) -> str
+    (cat "{\"probe\":{\"width\":" w ",\"height\":" h ",\"orientation\":" ori "},\"scale\":1,\"autoOrient\":true,"
+         "\"crop\":\"full\"" rest "}"))
+
+  ;; Plan query for a w x h probe with EXIF orientation 6.
+  (def- plan-q ((w str) (h str) (rest str)) -> str
+    (plan-o w h "6" rest))
+
+  ;; Half-size thumbnail plans of a 192x128 frame for orientations ori, ori+1, ...: auto-orienting gives the sizes ws, and
+  ;; not auto-orienting never swaps.
+  (def ori-plans ((ori i64) (ws (list str)) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+    (if (null ws)
+      (reverse acc)
+      (ori-plans (fx+ ori 1) (cdr ws)
+        (cons (vec "plan" (plan-o "192" "128" (str ori) ",\"scale\":2,\"autoOrient\":false") "{\"mode\":1,\"a\":[96,64]}")
+              (cons (vec "plan" (plan-o "192" "128" (str ori) ",\"scale\":2") (cat "{\"mode\":1,\"a\":[" (car ws) "]}")) acc)))))
+
+  ;; Byte count, output format, and encode queries with their exact reply, as (kind query reply); a reply of "" means the
+  ;; query must be refused.
+  (def text-cases () -> (list (tuple str str str))
+    (list
+      (vec "bytes" "{\"n\":0}" "{\"s\":\"0 B\"}") (vec "bytes" "{\"n\":0.5}" "{\"s\":\"0.5 B\"}")
+      (vec "bytes" "{\"n\":1023.6}" "{\"s\":\"1023.6 B\"}") (vec "bytes" "{\"n\":1536}" "{\"s\":\"1.5 KiB\"}")
+      (vec "bytes" "{\"n\":1048576}" "{\"s\":\"1.00 MiB\"}") (vec "bytes" "{\"n\":2621440}" "{\"s\":\"2.50 MiB\"}")
+      (vec "bytes" "{\"n\":0.000001}" "{\"s\":\"0.000001 B\"}") (vec "bytes" "{\"n\":1e-7}" "{\"s\":\"1e-7 B\"}")
+      (vec "bytes" "{\"n\":-1e21}" "{\"s\":\"-1e+21 B\"}") (vec "bytes" "{\"n\":null}" "{\"s\":\"0 B\"}")
+      (vec "bytes" "{\"n\":-123456789012.5}" "{\"s\":\"-123456789012.5 B\"}")
+      (vec "bytes" "{\"n\":4611686018427388000}" "{\"s\":\"4398046511104.00 MiB\"}")
+      (vec "bytes" "{\"n\":512}" "{\"s\":\"512 B\"}") (vec "bytes" "{\"n\":1023}" "{\"s\":\"1023 B\"}")
+      (vec "bytes" "{\"n\":1024}" "{\"s\":\"1.0 KiB\"}") (vec "bytes" "{\"n\":1048575}" "{\"s\":\"1024.0 KiB\"}")
+      (vec "bytes" "{\"n\":1100800}" "{\"s\":\"1.05 MiB\"}") (vec "bytes" "{\"n\":-12.5}" "{\"s\":\"-12.5 B\"}")
+      (vec "bytes" "{\"n\":1153434}" "{\"s\":\"1.10 MiB\"}") (vec "bytes" "{\"n\":1.5}" "{\"s\":\"1.5 B\"}")
+      (vec "bytes" "{\"n\":-4503599627370497}" "{\"s\":\"-4503599627370497 B\"}")
+      (vec "bytes" "{\"n\":-1e20}" "{\"s\":\"-100000000000000000000 B\"}")
+      (vec "bytes" "{\"n\":-1.5e20}" "{\"s\":\"-150000000000000000000 B\"}")
+      (vec "bytes" "{\"n\":0.0000015}" "{\"s\":\"0.0000015 B\"}") (vec "bytes" "{\"n\":1.5e-7}" "{\"s\":\"1.5e-7 B\"}")
+      (vec "bytes" "{}" "{\"s\":\"0 B\"}") (vec "bytes" "{\"n\":\"5\"}" "{\"s\":\"0 B\"}")
+      (vec "bytes" "{\"n\":40000000000000000000}" "{\"s\":\"38146972656250.00 MiB\"}")
+      (vec "bytes" "{\"n\":50000000000000000000}" "") (vec "bytes" "{\"n\":1e30}" "") (vec "bytes" "[]" "")
+      (vec "format" "{\"fmt\":4}" "{\"name\":\"JPEG\",\"ext\":\"jpg\",\"mime\":\"image/jpeg\",\"lossy\":true}")
+      (vec "format" "{\"fmt\":3}" "{\"name\":\"WebP VP8\",\"ext\":\"webp\",\"mime\":\"image/webp\",\"lossy\":true}")
+      (vec "format" "{\"fmt\":2}" "{\"name\":\"WebP VP8L\",\"ext\":\"webp\",\"mime\":\"image/webp\",\"lossy\":false}")
+      (vec "format" "{\"fmt\":1}" "{\"name\":\"PNG\",\"ext\":\"png\",\"mime\":\"image/png\",\"lossy\":false}")
+      (vec "format" "{\"fmt\":0}" "null") (vec "format" "{\"fmt\":5}" "null") (vec "format" "{\"fmt\":-1}" "null")
+      (vec "format" "{\"fmt\":\"4\"}" "null") (vec "format" "{\"fmt\":4.5}" "null") (vec "format" "{}" "null")
+      (vec "encode" "{\"raw\":98304,\"enc\":2963,\"ms\":1.25}"
+           "{\"enc-bytes\":\"2.9 KiB\",\"enc-ratio\":\"33.2x smaller\",\"enc-time\":\"1.3 ms\"}")
+      (vec "encode" "{\"raw\":1156,\"enc\":1000,\"ms\":0.35}"
+           "{\"enc-bytes\":\"1000 B\",\"enc-ratio\":\"1.2x smaller\",\"enc-time\":\"0.3 ms\"}")
+      (vec "encode" "{\"raw\":10,\"enc\":1,\"ms\":1.152}"
+           "{\"enc-bytes\":\"1 B\",\"enc-ratio\":\"10.0x smaller\",\"enc-time\":\"1.2 ms\"}")
+      (vec "encode" "{\"raw\":10,\"enc\":0,\"ms\":0}"
+           "{\"enc-bytes\":\"0 B\",\"enc-ratio\":\"10.0x smaller\",\"enc-time\":\"0.0 ms\"}")
+      (vec "encode" "{\"raw\":1e300,\"enc\":1,\"ms\":1}" "") (vec "encode" "{\"raw\":1,\"enc\":1,\"ms\":1e30}" "")
+      (vec "encode" "{\"raw\":1,\"enc\":1,\"ms\":-1}" "") (vec "encode" "{\"raw\":1,\"enc\":null,\"ms\":1}" "")
+      (vec "encode" "{\"raw\":-1,\"enc\":1,\"ms\":1}" "") (vec "encode" "{\"raw\":1,\"enc\":-1,\"ms\":1}" "")
+      (vec "encode" "{\"raw\":1,\"enc\":1e30,\"ms\":1}" "") (vec "encode" "{\"raw\":\"1\",\"enc\":1,\"ms\":1}" "")
+      (vec "encode" "{\"raw\":1,\"enc\":1}" "") (vec "encode" "{}" "")))
+
+  ;; Decode plan queries with their exact reply ("" when refused).
+  (def plan-cases () -> (list (tuple str str str))
+    (list
+      (vec "plan" (plan-q "192" "128" "") "{\"mode\":0,\"a\":[]}")
+      (vec "plan" (plan-q "0" "0" "") "{\"mode\":0,\"a\":[]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":4") "{\"mode\":1,\"a\":[32,48]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":4,\"autoOrient\":false") "{\"mode\":1,\"a\":[48,32]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":\"br50\"") "{\"mode\":1,\"a\":[64,96]}")
+      (vec "plan" (plan-q "3" "2" ",\"scale\":8") "{\"mode\":1,\"a\":[1,1]}")
+      (vec "plan" (plan-q "193" "3" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[48,1,96,1]}")
+      (vec "plan" (plan-q "193" "128" ",\"crop\":\"tl50\"") "{\"mode\":3,\"a\":[0,0,96,64]}")
+      (vec "plan" (plan-q "193" "128" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[97,64,96,64]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":3") "") (vec "plan" (plan-q "192" "128" ",\"scale\":4294967298") "")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":2.5") "") (vec "plan" (plan-q "192" "128" ",\"scale\":\"2\"") "")
+      (vec "plan" (plan-q "192" "128" ",\"crop\":\"unknown\"") "") (vec "plan" (plan-q "192" "128" ",\"crop\":null") "")
+      (vec "plan" (plan-q "192" "128" ",\"crop\":\"\"") "") (vec "plan" (plan-q "192" "128" ",\"autoOrient\":1") "")
+      (vec "plan" (plan-q "0" "128" ",\"scale\":2") "") (vec "plan" (plan-q "1000001" "128" ",\"crop\":\"tl50\"") "")
+      (vec "plan" "{\"scale\":2,\"autoOrient\":true,\"crop\":\"full\"}" "") (vec "plan" "{}" "")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":-2147483648") "{\"mode\":0,\"a\":[]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":0,\"crop\":\"tl50\"") "{\"mode\":3,\"a\":[0,0,96,64]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":-2147483649") "") (vec "plan" (plan-q "192" "128" ",\"scale\":2147483648") "")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":16") "") (vec "plan" (plan-q "192" "128" ",\"scale\":null") "")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":8") "{\"mode\":1,\"a\":[16,24]}")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":\"\"") "{\"mode\":1,\"a\":[64,96]}")
+      (vec "plan" (plan-q "192" "128" (cat ",\"scale\":2,\"crop\":\"" (s/repeat "x" 32) "\"")) "{\"mode\":1,\"a\":[64,96]}")
+      (vec "plan" (plan-q "192" "128" (cat ",\"scale\":2,\"crop\":\"" (s/repeat "x" 33) "\"")) "")
+      (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":null") "") (vec "plan" (plan-q "192" "128" ",\"crop\":7") "")
+      (vec "plan" (plan-q "1" "1" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[0,0,1,1]}")
+      (vec "plan" (plan-q "1" "2" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[0,1,1,1]}")
+      (vec "plan" (plan-q "3" "5" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[2,3,1,2]}")
+      (vec "plan" (plan-q "4" "4" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[1,1,2,2]}")
+      (vec "plan" (plan-q "1000000" "1000000" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[500000,500000,500000,500000]}")
+      (vec "plan" (plan-q "1000000" "1000000" ",\"scale\":2") "{\"mode\":1,\"a\":[500000,500000]}")
+      (vec "plan" (plan-q "0" "128" ",\"crop\":\"tl50\"") "") (vec "plan" (plan-q "128" "0" ",\"crop\":\"tl50\"") "")
+      (vec "plan" (plan-q "128" "0" ",\"scale\":2") "") (vec "plan" (plan-q "-1" "128" ",\"scale\":2") "")
+      (vec "plan" (plan-q "128" "1000001" ",\"scale\":2") "") (vec "plan" (plan-q "1.5" "128" ",\"scale\":2") "")
+      (vec "plan" (plan-q "128" "null" ",\"scale\":2") "") (vec "plan" (plan-q "128" "\"2\"" ",\"scale\":2") "")
+      (vec "plan" (plan-o "192" "128" "-1" ",\"scale\":2") "") (vec "plan" (plan-o "192" "128" "null" ",\"scale\":2") "")
+      (vec "plan" (plan-o "192" "128" "\"6\"" ",\"crop\":\"tl50\"") "")
+      (vec "plan" (plan-o "192" "128" "2147483648" ",\"crop\":\"tl50\"") "")
+      (vec "plan" (plan-o "192" "128" "2147483647" ",\"scale\":2") "{\"mode\":1,\"a\":[96,64]}"))))
