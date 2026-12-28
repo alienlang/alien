@@ -13,7 +13,7 @@
 ;;;
 ;;; Runner: alien-run
 ;;; A native -O2 build of this file needs more than 2 GiB of memory, because it links ten PTX emitters. From the root:
-;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/kernels \
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_frontier_llms --lib-dir ext/ml/kernels \
 ;;;     --lib-dir ext/ml/kernels/emit_core_mods --lib-dir ext/ml/kernels/emit_flash_mods \
 ;;;     --lib-dir ext/ml/kernels/emit_llm_mods --lib-dir ext/ml/kernels/emit_serve_mods \
 ;;;     --lib-dir ext/ml/kernels/emit_train_mods tests/ml/rt_aln/cuda/cuda_frontier_llms_test.aln

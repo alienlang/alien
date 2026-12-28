@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe
 ;;; tests/ml/rt_aln/cuda/cuda_moe_test.aln -- Mock-driver tests for the Pure-Alien
 ;;; CUDA MoE, expert-parallel training and 2:4 sparse runtime.
 ;;;
