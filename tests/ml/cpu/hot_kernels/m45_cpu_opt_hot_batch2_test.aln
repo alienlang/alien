@@ -3,6 +3,10 @@
 ;;; Locks in exact active target sets and 0 target fallbacks across 64 hot kernels in 11 modules.
 ;;; Includes bit-exact differential, edge-case, and fail-closed parity checks.
 ;;;
+;;; The 11 gates and the internal probe are separate `./build/alien` processes whose arguments are fixed (-O2 --check-only
+;;; and -O1), so they do the same work whichever mode built this file. main always runs them. main-in-process leaves them
+;;; out and ends with its own marker, so its output can never pass for a full run.
+;;;
 ;;; Run:
 ;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m45_cpu_opt_hot_batch2_test.aln --run main
 
@@ -736,18 +740,31 @@
     (print "  [PASS] ml.fuse_rt_cpu negative-ID, max-fixnum, and sparse-graph guard parity")
     t))
 
-;; Runs all 64 @opt-hot gates in parallel plus bit-exact differential & edge-case parity checks.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Runs all 64 @opt-hot gates, two compiler processes at a time, and requires the exact kernel count.
+(def- check-opt-gates! () -> bool (!io !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
-         (jobs (make-opt-jobs specs nil))
-         (res (sh/run-parallel 2 jobs))
-         (tot (check-opt-results specs res 0)))
-    (chk "exact 64 @opt-hot kernels verified" (fx= tot 64))
-    (check-kv-pager)
-    (check-recsys)
-    (check-fuse)
-    (check-fuse-rt-cpu)
-    (check-ops-ag-infer-trainer)
-    (check-tbe-and-prefill-probe!)
-    (print "M45_CPU_OPT_HOT_B2_OK")
-    0))
+         (tot (check-opt-results specs (sh/run-parallel 2 (make-opt-jobs specs nil)) 0)))
+    (chk "exact 64 @opt-hot kernels verified" (fx= tot 64))))
+
+;; The parity checks that execute inside this process, so the mode that built this file matters to them.
+(def- check-in-process! () -> bool (!io !fs !fs-ro !exec !try)
+  (check-kv-pager)
+  (check-recsys)
+  (check-fuse)
+  (check-fuse-rt-cpu)
+  (check-ops-ag-infer-trainer))
+
+;; Runs every check: the @opt-hot gates, the in-process parity checks and the internal probe.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (check-opt-gates!)
+  (check-in-process!)
+  (check-tbe-and-prefill-probe!)
+  (print "M45_CPU_OPT_HOT_B2_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs !fs-ro !exec !try)
+  (print "[SKIP] m45 compiler checks: 11 @opt-hot gates and the -O1 internal probe not run here; the -O2 row runs them")
+  (check-in-process!)
+  (print "M45_CPU_OPT_HOT_B2_IN_PROCESS_OK")
+  0)
