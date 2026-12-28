@@ -1,0 +1,167 @@
+;;; Pure-Alien RecSys CPU dense feature core, ready for Phase-3 router/native driver wiring.
+;;; Finite transforms, Welford/Chan summaries and exact rank boundaries mirror rt_featprep_ops.h.
+(module recprep_dense
+  (import recprep_buffer :as b)
+  (import recprep_driver :as r)
+  (export dense-column dense-transform dense-stats quantile-edges)
+
+  ;; Validated per-column configuration, with normalization scale already resolved.
+  (struct DenseColumn (values b/Buffer) (fill f64) (low f64) (high f64) (log bool) (norm bool) (center f64) (scale f64))
+
+  ;; Test the f64 exponent, without subtracting infinities or testing a signaling NaN arithmetically.
+  (def- finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+  ;; Every config cell must be finite, including the unused ones.
+  (def- config-finite? ((cfg b/Buffer) (i i64) (end i64)) -> bool
+    (or (= i end) (and (finite? (r/read-f64 cfg i)) (config-finite? cfg (+ i 1) end))))
+
+  ;; Load one validated eight-double config after its data slot has been validated.
+  (def dense-column ((cfg b/Buffer) (j i64) (src b/Buffer)) -> any
+    (let ((i (* j 8)))
+      (if (not (config-finite? cfg i (+ i 8))) nil
+        (let* ((lo (r/read-f64 cfg (+ i 1))) (hi (r/read-f64 cfg (+ i 2)))
+               (log (r/read-f64 cfg (+ i 3))) (mode (r/read-f64 cfg (+ i 4)))
+               (center (r/read-f64 cfg (+ i 5))) (v (r/read-f64 cfg (+ i 6))) (eps (r/read-f64 cfg (+ i 7)))
+               (is-minmax (f64= mode 2.0)))
+          (if (or (f64> lo hi) (not (or (f64= log 0.0) (f64= log 1.0)))
+                  (not (or (f64= mode 0.0) (f64= mode 1.0) is-minmax)) (not (f64> eps 0.0))
+                  (and (f64= mode 1.0) (f64< v 0.0)) (and is-minmax (f64< v center))) nil
+            (let ((scale (if is-minmax (f64- v center) v)))
+              (and (finite? scale)
+                   (make-densecolumn src (r/read-f64 cfg i) lo hi (f64= log 1.0) (not (f64= mode 0.0))
+                                     center (if (f64< scale eps) eps scale)))))))))
+
+  ;; Horner evaluation in native coefficient and rounding order.
+  (def- log-poly ((p f64) (s f64) (d i64)) -> f64
+    (if (< d 3) (f64+ (f64* p s) 1.0)
+      (log-poly (f64+ (f64* p s) (f64/ 1.0 (f64 d))) s (- d 2))))
+
+  ;; Compensated log1p for finite x >= 0; constants encode the C range reduction exactly.
+  (def- log1p-nonnegative ((x f64)) -> f64
+    (let ((u (f64+ 1.0 x)))
+      (if (f64= u 1.0) x
+        (let* ((c (if (f64< x 1.0) (f64- x (f64- u 1.0)) (f64- 1.0 (f64- u x))))
+               (ui (f64->bits u))
+               (k (- (u64-shr (u64+ ui 2638147582215219) 52) 1023))
+               (m (bits->f64 (u64- ui (u64-shl k 52)))) (kd (f64 k))
+               (v (f64/ (f64- m 1.0) (f64+ m 1.0)))
+               (p (log-poly (f64/ 1.0 17.0) (f64* v v) 15))
+               (lo (f64+ (f64+ (f64* kd (bits->f64 4408728642709317424)) (f64* (f64+ v v) p)) (f64/ c u))))
+          (f64+ (f64* kd (bits->f64 4604418534313441280)) lo)))))
+
+  ;; Missing fill, clip, log, normalize, then ensure the value is in finite f32 range.
+  (def- dense-cell ((column DenseColumn) (i i64)) -> any
+    (let* ((raw (r/read-f32 (densecolumn-values column) i))
+           (v (if (finite? raw) raw (densecolumn-fill column)))
+           (lo (densecolumn-low column)) (hi (densecolumn-high column))
+           (c (cond ((f64< v lo) lo) ((f64> v hi) hi) (t v)))
+           (z (if (densecolumn-log column) (log1p-nonnegative (if (f64> c 0.0) c 0.0)) c))
+           (f (if (densecolumn-norm column) (f64/ (f64- z (densecolumn-center column)) (densecolumn-scale column)) z)))
+      (and (u64<= (u64-and (f64->bits f) 9223372036854775807) 5183643170566569984) (f64->f32-bits f))))
+
+  ;; Write columns in row-major order, aborting the provisional output on a nonfinite value.
+  (def dense-transform ((cols (list any)) (pending (list any)) (row i64) (n i64) (pos i64) (out b/Buffer)) -> any
+    (cond
+      ((= row n) out)
+      ((null pending) (dense-transform cols cols (+ row 1) n pos out))
+      (t (let ((bits (dense-cell (car pending) row)))
+           (and bits (dense-transform cols (cdr pending) row n (+ pos 4) (b/write-u32 out pos bits)))))))
+
+  ;; Count and unnormalized second moment are carried through deterministic 4096-row chunks.
+  (struct Stats (n i64) (mean f64) (m2 f64) (low f64) (high f64))
+
+  ;; Welford update in ascending input order. Nonfinite elements do not alter the state.
+  (def- stats-chunk ((data b/Buffer) (i i64) (end i64) (n i64) (mean f64) (m2 f64) (lo f64) (hi f64)) -> Stats
+    (if (= i end) (make-stats n mean m2 lo hi)
+      (let ((x (r/read-f32 data i)))
+        (if (not (finite? x)) (stats-chunk data (+ i 1) end n mean m2 lo hi)
+          (let* ((n1 (+ n 1)) (delta (f64- x mean)) (mean1 (f64+ mean (f64/ delta (f64 n1)))))
+            (stats-chunk data (+ i 1) end n1 mean1 (f64+ m2 (f64* delta (f64- x mean1)))
+              (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))))
+
+  ;; Chan merge in ascending chunk order, with no contraction or reassociation.
+  (def- merge-stats ((a Stats) (b Stats)) -> Stats
+    (cond
+      ((= (stats-n b) 0) a)
+      ((= (stats-n a) 0) b)
+      (t (let* ((n (+ (stats-n a) (stats-n b))) (d (f64- (stats-mean b) (stats-mean a)))
+                (w (f64/ (f64 (stats-n b)) (f64 n))))
+           (make-stats n (f64+ (stats-mean a) (f64* d w))
+             (f64+ (stats-m2 a) (f64+ (stats-m2 b) (f64* (f64* (f64* d d) (f64 (stats-n a))) w)))
+             (if (f64< (stats-low b) (stats-low a)) (stats-low b) (stats-low a))
+             (if (f64> (stats-high b) (stats-high a)) (stats-high b) (stats-high a)))))))
+
+  ;; Chunk order and chunk size are independent of any future parallel driver.
+  (def- stats-chunks ((data b/Buffer) (i i64) (n i64) (s Stats)) -> Stats
+    (if (= i n) s
+      (let ((end (r/imin (+ i 4096) n)))
+        (stats-chunks data end n (merge-stats s (stats-chunk data i end 0 0.0 0.0
+           (bits->f64 9218868437227405312) (bits->f64 18442240474082181120)))))))
+
+  ;; Return count, mean, M2, min, max as little-endian doubles.
+  (def dense-stats ((data b/Buffer) (n i64)) -> b/Buffer
+    (let* ((nan (bits->f64 9221120237041090560)) (s (stats-chunks data 0 n (make-stats 0 0.0 0.0 nan nan))))
+      (b/write-u64
+        (b/write-u64 (b/write-u64 (b/write-u64
+          (b/write-u64 (b/buffer-zero 40) 0 (f64->bits (f64 (stats-n s)))) 8 (f64->bits (stats-mean s)))
+          16 (f64->bits (stats-m2 s))) 24 (f64->bits (stats-low s))) 32 (f64->bits (stats-high s)))))
+
+  ;; Sort keys are monotone in f32 order. Canonicalize both zeros and (under DAZ) the subnormals.
+  (def- key-of ((bits i64) (zlim i64)) -> i64
+    (let ((u (if (< (fxand bits 2147483647) zlim) 0 bits)))
+      (if (< u 2147483648) (fxxor u 2147483648) (fxxor u 4294967295))))
+
+  ;; Count finite samples before allocating their compact key buffer.
+  (def- finite-count ((data b/Buffer) (i i64) (n i64) (m i64)) -> i64
+    (if (= i n) m
+      (finite-count data (+ i 1) n (+ m (if (= (fxand (b/read-u32 data (* i 4)) 2139095040) 2139095040) 0 1)))))
+
+  ;; Filter sample bits to the shared 32-bit key layout.
+  (def- filter-keys ((data b/Buffer) (i i64) (n i64) (m i64) (zlim i64) (keys b/Buffer)) -> b/Buffer
+    (if (= i n) keys
+      (let ((u (b/read-u32 data (* i 4))))
+        (if (= (fxand u 2139095040) 2139095040) (filter-keys data (+ i 1) n m zlim keys)
+          (filter-keys data (+ i 1) n (+ m 1) zlim (b/write-u32 keys (* m 4) (key-of u zlim)))))))
+
+  ;; Histogram a single radix byte of the active prefix.
+  (def- histogram ((keys b/Buffer) (i i64) (n i64) (shift i64) (counts !i64-vec)) -> !i64-vec
+    (if (= i n) counts
+      (let* ((bucket (fxand (fxshr (b/read-u32 keys (* 4 i)) shift) 255)) (next (+ 1 (i64-vec-ref counts bucket))))
+        (histogram keys (+ i 1) n shift (i64-vec-set counts bucket next)))))
+
+  ;; Turn counts into exclusive starting offsets for stable scatter.
+  (def- prefix ((counts !i64-vec) (bucket i64) (off i64)) -> !i64-vec
+    (if (= bucket 256) counts
+      (let ((next (+ off (i64-vec-ref counts bucket))))
+        (prefix (i64-vec-set counts bucket off) (+ bucket 1) next))))
+
+  ;; Scatter one LSB digit in input order, updating only the current output and cursor buffers.
+  (def- scatter ((keys b/Buffer) (i i64) (n i64) (shift i64) (pos !i64-vec) (out b/Buffer)) -> b/Buffer
+    (if (= i n) out
+      (let* ((u (b/read-u32 keys (* i 4))) (b (fxand (fxshr u shift) 255)) (p (i64-vec-ref pos b)))
+        (scatter keys (+ i 1) n shift (i64-vec-set pos b (+ p 1)) (b/write-u32 out (* p 4) u)))))
+
+  ;; Four stable byte passes give linear work and exact signed-zero/subnormal ordering.
+  (def- radix ((src b/Buffer) (dst b/Buffer) (n i64) (shift i64)) -> b/Buffer
+    (if (= shift 32) src
+      (let* (((pos !i64-vec) (prefix (histogram src 0 n shift (i64-vec-make 256 0)) 0 0))
+             (out (scatter src 0 n shift pos dst)))
+        (radix out src n (+ shift 8)))))
+
+  ;; Emit unique interior ranks (or every distinct sample if k > n), in sorted order.
+  (def- edges ((src b/Buffer) (n i64) (k i64) (i i64) (m i64) (prev i64) (out b/Buffer)) -> any
+    (if (= i (r/imin n k)) (cons m out)
+      (let* ((rank (if (> k n) i (+ (* i (/ n k)) (r/small-count (/ (u64* i (mod n k)) k)))))
+             (key (b/read-u32 src (* 4 rank))))
+        (if (= key prev) (edges src n k (+ i 1) m prev out)
+          (edges src n k (+ i 1) (+ m 1) key
+            (b/write-u32 out (* m 4) (fxxor key (if (>= key 2147483648) 2147483648 4294967295))))))))
+
+  ;; Return (count . raw bytes); only the first count*4 bytes of scratch are live output.
+  (def quantile-edges ((data b/Buffer) (n i64) (k i64) (daz bool)) -> any
+    (if (or (= k 1) (= n 0)) (cons 0 (b/buffer-zero 0))
+      (let* ((m (finite-count data 0 n 0))
+             ((filtered b/Buffer) (filter-keys data 0 n 0 (if daz 8388608 1) (b/buffer-zero (* m 4))))
+             (keys (radix filtered (b/buffer-zero (* m 4)) m 0)))
+        (edges keys m k (if (> k m) 0 1) 0 -1 (b/buffer-zero (* 4 (r/imin m k)))))))
+)

@@ -1,0 +1,129 @@
+;;; Pure-Alien RecSys feature-prep and interaction runtime core, for Phase-3 router/native driver wiring.
+;;; The adapter owns slot generation, pooling and device context. No effectful callbacks are stored.
+(module recprep_driver
+  (import recprep_buffer :as b)
+  (export RecPrepDriver rec-state rec-slot rec-host-alloc rec-host-read rec-host-write rec-host-free
+          rec-cu-load rec-cu-alloc rec-cu-free rec-cu-copy rec-cu-launch rec-cu-stream-sync rec-cu-ctx-sync
+          rec-cu-capture-state rec-cu-abandon rec-host-daz?
+          Session make-session session-backend session-stream session-poison
+          Tensor make-tensor tensor-p tensor-handle tensor-dtype tensor-numel tensor-cuda tensor-pointer tensor-vocab tensor-mmap
+          Launch make-launch launch-name launch-grid launch-block launch-shared launch-stream launch-params
+          success failure succeeded? value failed poisoned? fatal? handle? pointer? device-span?
+          dtype-size slot-byte-limit read-slot host-output host-commit read-word read-offset read-f32 read-f64 checked-add checked-mul imin imax small-count)
+
+  ;; Read-only state snapshot. Poison stores the first fatal status (or failed fence).
+  (struct Session (backend sym) (stream int) (poison i64))
+
+  ;; Router-owned metadata. Device addresses use either full u64 integers or signed i64 bit patterns.
+  (struct Tensor (handle int) (dtype i64) (numel i64) (cuda bool) (pointer int) (vocab bool) (mmap bool))
+
+  ;; Each parameter is its own raw little-endian byte string, in CUDA kernelParams order.
+  (struct Launch (name str) (grid (vec i64)) (block (vec i64)) (shared i64) (stream int) (params (list str)))
+
+  ;; Host reads return immutable bytes under the slot's checked extent. CUDA calls return a status,
+  ;; except alloc, which returns (status . tensor-or-nil) and binds storage to the given stream.
+  ;; Abandon hides the failed result and records the first fatal/failed-fence poison atomically.
+  ;; It must not release storage or call CUDA, including on status 900 or a poisoned context.
+  (trait (RecPrepDriver d !e)
+    (rec-state ((driver d)) -> Session !e)
+    (rec-slot ((driver d) (handle int)) -> (? Tensor) !e)
+    (rec-host-alloc ((driver d) (dtype i64) (numel i64) (zero bool)) -> any !e)
+    (rec-host-read ((driver d) (slot Tensor)) -> b/Buffer !e)
+    (rec-host-daz? ((driver d)) -> bool !e)
+    (rec-host-write ((driver d) (handle int) (data b/Buffer) (vocab bool)) -> bool !e)
+    (rec-host-free ((driver d) (handle int)) -> bool !e)
+    (rec-cu-capture-state ((driver d) (stream int)) -> i64 !e)
+    (rec-cu-load ((driver d) (module-name sym)) -> i64 !e)
+    (rec-cu-alloc ((driver d) (dtype i64) (numel i64) (bytes i64) (stream int)) -> any !e)
+    (rec-cu-free ((driver d) (slot Tensor) (stream int)) -> i64 !e)
+    (rec-cu-copy ((driver d) (dst int) (src int) (bytes i64) (stream int)) -> i64 !e)
+    (rec-cu-launch ((driver d) (launch Launch)) -> i64 !e)
+    (rec-cu-stream-sync ((driver d) (stream int)) -> i64 !e)
+    (rec-cu-ctx-sync ((driver d)) -> i64 !e)
+    (rec-cu-abandon ((driver d) (slot any) (poison i64)) -> bool !e))
+
+  ;; Successful runtime result (the payload is usually an opaque handle).
+  (def success ((v any)) -> any (cons 'ok v))
+
+  ;; Wire error with a separate underlying driver status, zero for validation errors.
+  (def failure ((code str) (message str) (status i64)) -> any (cons 'err (vec code message status)))
+
+  ;; True for an operation that published a result.
+  (def succeeded? ((r any)) -> bool (eq (car r) 'ok))
+
+  ;; Value or diagnostic payload.
+  (def value ((r any)) -> any (cdr r))
+
+  ;; Wire error that did not consult the CUDA driver.
+  (def failed ((code str) (message str)) -> any (failure code message 0))
+
+  ;; Poisoned sessions fail closed before tensor resolution or any CUDA operation.
+  (def poisoned? ((s Session)) -> bool (not (= (session-poison s) 0)))
+
+  ;; CUDA statuses that invalidate use of the session, even for cleanup.
+  (def fatal? ((status i64)) -> bool
+    (case status ((3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) t) (else nil)))
+
+  ;; Generation-tagged handles are positive and distinct from the pointer representation.
+  (def handle? ((h any)) -> bool (and (integerp h) (> h 0) (< h 1152921504606846976)))
+
+  ;; Decode only genuine signed i64 encodings, leaving other invalid values out of range.
+  (def pointer? ((a int)) -> bool (or (and (> a 0) (< a 18446744073709551616)) (and (< a 0) (>= a -9223372036854775808))))
+
+  ;; The last byte may be at UINT64_MAX; the end itself is exclusive and may be 2^64.
+  (def device-span? ((a int) (n int)) -> bool
+    (and (pointer? a) (>= n 0) (<= (+ (if (< a 0) (+ a 18446744073709551616) a) n) 18446744073709551616)))
+
+  ;; Minimum and maximum for checked counts that fit in a fixnum.
+  (def imin ((a i64) (b i64)) -> i64 (if (< a b) a b))
+  (def imax ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+  ;; Narrow only after a native byte or launch limit has established a fixnum bound.
+  (def small-count ((x int)) -> i64
+    (if (fixnump x) x (error "RecSys count outside validated range")))
+
+  ;; Whole-slot upper bound, in bytes.
+  (def slot-byte-limit () -> i64 68719476736)
+
+  ;; Width of a native tensor dtype id.
+  (def dtype-size ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((6 9) 1) ((7 8) 2) (else 0)))
+
+  ;; Check both operands before multiplication so zero cannot hide an out-of-range dimension.
+  (def checked-mul ((a int) (b int)) -> int
+    (let ((limit 9223372036854775807))
+      (if (or (< a 0) (< b 0) (> a limit) (> b limit)) -1
+        (let ((p (* a b))) (if (> p limit) -1 p)))))
+
+  ;; Bound the checked sum to nonnegative signed i64.
+  (def checked-add ((a int) (b int)) -> int
+    (let ((s (+ a b))) (if (or (< a 0) (< b 0) (> s 9223372036854775807)) -1 s)))
+
+  ;; Never hand unrepresentable handles to a router's slot lookup.
+  (def (read-slot d !e :where (RecPrepDriver d !e)) ((driver d) (h int)) -> any !e
+    (if (handle? h) (rec-slot driver h) nil))
+
+  ;; Allocate a host output with the native per-op error code.
+  (def (host-output d !e :where (RecPrepDriver d !e)) ((driver d) (dt i64) (n int) (zero bool) (code str)) -> any !e
+    (if (or (< n 0) (> (* n (dtype-size dt)) (slot-byte-limit)))
+      (failed code "buffer byte size exceeds limit")
+      (let ((h (rec-host-alloc driver dt (small-count n) zero)))
+        (if (handle? h) (success h) (failed code "host allocation failed")))))
+
+  ;; Write then publish, or roll the provisional slot back on a write error.
+  (def (host-commit d !e :where (RecPrepDriver d !e)) ((driver d) (h int) (data b/Buffer) (vocab bool) (code str)) -> any !e
+    (if (rec-host-write driver h data vocab)
+      (success h)
+      (progn (rec-host-free driver h) (failed code "host tensor write failed"))))
+
+  ;; Load an unmodified 64-bit word (signed representation of its bits).
+  (def read-word ((data b/Buffer) (i i64)) -> int (u64->i64 (b/read-u64 data (* i 8))))
+
+  ;; Narrow a previously validated jagged offset to a byte-buffer index.
+  (def read-offset ((data b/Buffer) (i i64)) -> i64 (small-count (read-word data i)))
+
+  ;; Load one binary32 value as an exactly widened float.
+  (def read-f32 ((data b/Buffer) (i i64)) -> f64 (f32-bits->f64 (b/read-u32 data (* i 4))))
+
+  ;; Load one binary64 value without decimal conversion.
+  (def read-f64 ((data b/Buffer) (i i64)) -> f64 (bits->f64 (b/read-u64 data (* i 8)))))

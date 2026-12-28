@@ -1,0 +1,86 @@
+;;; Pure-Alien RecSys host tensor storage for Phase-3 router/native driver wiring.
+;;; Tensor slots may be 64 GiB, beyond the 256 MiB limit of a single packed vector.
+(module recprep_buffer
+  (export Buffer buffer-size buffer-zero buffer-from-vector buffer-prefix buffer-page buffer-contiguous
+          read-byte read-u32 read-u64 write-byte write-u32 write-u64)
+
+  ;; A native adapter can supply one contiguous read view, or publish/consume paged bytes.
+  ;; Fixed-size copy-on-write pages keep each random write bounded, including vocab and radix scatter.
+  (struct Buffer (size i64) (flat any) (pages (map i64 u8-vec)))
+
+  ;; Unmaterialized pages read as zero. No vector is allocated for the logical extent.
+  (def buffer-zero ((n i64)) -> Buffer (make-buffer n nil (map)))
+
+  ;; Adopt an immutable packed read view without copying it.
+  (def buffer-from-vector ((raw u8-vec)) -> Buffer (make-buffer (u8-vec-len raw) raw (map)))
+
+  ;; Trim the published extent independently of the backing storage (slice and quantiles).
+  (def buffer-prefix ((buf Buffer) (n i64)) -> Buffer
+    (if (and (>= n 0) (<= n (buffer-size buf))) (buffer-with-size buf n)
+      (error "RecSys host buffer prefix exceeds extent")))
+
+  ;; Obtain the unmodified packed read view when present; inspect size before exporting.
+  (def buffer-contiguous ((buf Buffer)) -> any (buffer-flat buf))
+
+  ;; Fetch exactly one indexed backing page. Callers exporting a prefix respect logical size.
+  (def buffer-page ((buf Buffer) (page i64)) -> u8-vec
+    (let ((raw (get-or (buffer-pages buf) page nil))) (if (u8-vecp raw) raw (u8-vec-make 256 0))))
+
+  ;; Validate the byte range before looking at a physical page (including shared trimmed prefixes).
+  (def- check-span ((buf Buffer) (off i64) (width i64)) -> bool
+    (if (and (>= off 0) (<= off (- (buffer-size buf) width))) t
+      (error "RecSys host buffer access exceeds extent")))
+
+  ;; Read a single byte from either representation.
+  (def read-byte ((buf Buffer) (off i64)) -> i64
+    (check-span buf off 1)
+    (let ((raw (buffer-flat buf)))
+      (if raw (u8-vec-ref raw off)
+        (u8-vec-ref (buffer-page buf (fxshr off 8)) (fxand off 255)))))
+
+  ;; Unaligned strings can straddle a page; aligned tensor words never do.
+  (def- straddling ((buf Buffer) (off i64) (width i64) (i i64) (out int)) -> int
+    (if (= i width) out
+      (straddling buf off width (+ i 1) (u64-or out (u64-shl (read-byte buf (+ off i)) (* i 8))))))
+
+  ;; Read a little-endian word, checking the logical extent once before addressing storage.
+  (def read-u32 ((buf Buffer) (off i64)) -> i64
+    (check-span buf off 4)
+    (let ((raw (buffer-flat buf)) (lo (fxand off 255)))
+      (cond (raw (u8-vec-u32-at raw off))
+            ((<= lo 252) (u8-vec-u32-at (buffer-page buf (fxshr off 8)) lo))
+            (t (let ((v (straddling buf off 4 0 0))) (if (fixnump v) v (error "invalid u32")))))))
+
+  ;; Read all 64 payload bits without signed extension or a tagged-word limit.
+  (def read-u64 ((buf Buffer) (off i64)) -> int
+    (check-span buf off 8)
+    (let ((raw (buffer-flat buf)) (lo (fxand off 255)))
+      (cond (raw (u8-vec-u64-at raw off))
+            ((<= lo 248) (u8-vec-u64-at (buffer-page buf (fxshr off 8)) lo))
+            (t (straddling buf off 8 0 0)))))
+
+  ;; Write private output/scratch; public host read views are not mutated.
+  (def- replace-page ((buf Buffer) (page i64) (raw u8-vec)) -> Buffer
+    (if (buffer-flat buf) (error "cannot write an immutable host read view")
+      (buffer-with-pages buf (put (buffer-pages buf) page raw))))
+
+  ;; Byte writes are used by LOAD_FEATURE's checked hexadecimal decoder.
+  (def write-byte ((buf Buffer) (off i64) (value i64)) -> Buffer
+    (check-span buf off 1)
+    (let ((page (fxshr off 8)))
+      (replace-page buf page (u8-vec-set (buffer-page buf page) (fxand off 255) value))))
+
+  ;; Tensor i32/f32 writes are aligned so they fit entirely in a page.
+  (def write-u32 ((buf Buffer) (off i64) (value i64)) -> Buffer
+    (check-span buf off 4)
+    (if (not (= (fxand off 3) 0)) (error "unaligned RecSys u32 write")
+      (let ((page (fxshr off 8)))
+        (replace-page buf page (u8-vec-set-u32 (buffer-page buf page) (fxand off 255) value)))))
+
+  ;; Tensor i64/f64 writes are aligned so they fit entirely in a page.
+  (def write-u64 ((buf Buffer) (off i64) (value int)) -> Buffer
+    (check-span buf off 8)
+    (if (not (= (fxand off 7) 0)) (error "unaligned RecSys u64 write")
+      (let ((page (fxshr off 8)))
+        (replace-page buf page (u8-vec-set-u64 (buffer-page buf page) (fxand off 255) value)))))
+)

@@ -1,0 +1,230 @@
+;;; Pure-Alien RecSys dot interaction runtime core for Phase-3 router/native driver wiring.
+;;; Implements the CPU and CUDA plan verbs. Shared-memory CUDA interaction uses no global scratch.
+;;; All interaction calls during CUDA stream capture are refused.
+(module recprep_interact
+  (import recprep_buffer :as b)
+  (import recprep_driver :as r)
+  (export interact-fwd interact-bwd interaction-plan)
+
+  ;; One checked CPU or CUDA plan, in native dimension order plus the launch geometry.
+  (struct DotPlan (row int) (dense int) (sparse int) (out int) (shared i64) (smem bool) (grid i64))
+
+  ;; Test metadata of a present slot. Only CPU dispatch rejects any CUDA operand before stale lookup.
+  (def- cuda-slot? ((s any)) -> bool (and (r/tensor-p s) (r/tensor-cuda s)))
+
+  ;; Only examine the mmap flag on a present tensor.
+  (def- mmap-slot? ((s any)) -> bool (and (r/tensor-p s) (r/tensor-mmap s)))
+
+  ;; Reject mapped inputs at resolution: a truncated mapping cannot safely be read.
+  (def- mmap-error ((back bool) (dense any) (sparse any) (grad any)) -> any
+    (and (or (mmap-slot? dense) (mmap-slot? sparse) (and back (mmap-slot? grad)))
+         (r/failed "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")))
+
+  ;; Direct planner callers must reject mapped inputs just like the handle-based verbs.
+  (def interaction-plan ((cuda bool) (back bool) (dense any) (sparse any) (grad any)
+                         (b int) (nt int) (d int)) -> any
+    (or (mmap-error back dense sparse grad) (unmapped-plan cuda back dense sparse grad b nt d)))
+
+  ;; Once unmapped, check CPU backend, presence, dtype/backend, signed sizes, then capacity.
+  (def- unmapped-plan ((cuda bool) (back bool) (dense any) (sparse any) (grad any)
+                       (b int) (nt int) (d int)) -> any
+    (let ((name (if back "INTERACT_DOT_BWD" "INTERACT_DOT_FWD")))
+      (cond
+        ((and (not cuda) (or (cuda-slot? dense) (cuda-slot? sparse) (cuda-slot? grad)))
+         (r/failed "ERR_INVALID_ARG" (cat "CPU " name " not supported on CUDA backend")))
+        ((not (and (r/tensor-p dense) (r/tensor-p sparse) (or (not back) (r/tensor-p grad))))
+         (r/failed "ERR_STALE_HANDLE" (cat "stale " name " handle")))
+        ((or (not (= (r/tensor-dtype dense) 0)) (not (= (r/tensor-dtype sparse) 0))
+             (and back (not (= (r/tensor-dtype grad) 0)))
+             (and cuda (not (and (cuda-slot? dense) (cuda-slot? sparse) (or (not back) (cuda-slot? grad))))))
+         (r/failed "ERR_INVALID_ARG" (cat name (if cuda " requires f32 CUDA inputs" " requires f32 inputs"))))
+        (t (dot-sizes back dense sparse grad b nt d name)))))
+
+  ;; Divide the even triangular factor first, and check B*T even when D is zero.
+  (def- dot-sizes ((back bool) (dense r/Tensor) (sparse r/Tensor) (grad any)
+                   (b int) (nt int) (d int) (name str)) -> any
+    (let* ((m (r/checked-add nt 1))
+           (pairs (if (= (mod nt 2) 0) (r/checked-mul (/ nt 2) m) (r/checked-mul nt (/ m 2))))
+           (row (r/checked-add d pairs))
+           (dn (r/checked-mul b d))
+           (sn (r/checked-mul (r/checked-mul b nt) d))
+           (fn (r/checked-mul b row))
+           (out (if back (r/checked-add dn sn) fn)))
+      (cond
+        ((or (< m 0) (< pairs 0) (< row 0) (< dn 0) (< sn 0) (< fn 0) (< out 0))
+         (r/failed "ERR_INVALID_ARG" (cat name " invalid or overflowing dims")))
+        ((or (< (r/tensor-numel dense) dn) (< (r/tensor-numel sparse) sn)
+             (and back (< (r/tensor-numel grad) fn)))
+         (r/failed "ERR_RANGE" (cat name " input tensor too small")))
+        (t (let* ((base (r/checked-mul m (r/checked-add d 1)))
+                  (sm (r/checked-mul 4 (if back (r/checked-add base pairs) base)))
+                  (shared (and (>= sm 0) (<= sm 49152) (<= b 2147483647))))
+             (r/success (make-dotplan row dn sn out (r/small-count (if shared sm 0)) shared
+                          (r/small-count (if shared b (let ((g (/ (+ out 255) 256))) (cond ((> g 2147483647) 2147483647) ((< g 1) 1) (t g))))))))))))
+
+  ;; Each multiply and add rounds separately to f32, as in the non-contracted native loop.
+  (def- mul-add32 ((sum f64) (a f64) (b f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits (f64+ sum (f32-bits->f64 (f64->f32-bits (f64* a b)))))))
+
+  ;; Load one dense (r=0) or sparse row coordinate of the concatenated feature matrix.
+  (def- feature ((x b/Buffer) (s b/Buffer) (b i64) (nt i64) (d i64) (r i64) (k i64)) -> f64
+    (if (= r 0) (r/read-f32 x (+ (* b d) k))
+      (r/read-f32 s (+ (* (+ (* b nt) (- r 1)) d) k))))
+
+  ;; Ascending-K dot; the zero-width result is positive zero.
+  (def- dot ((x b/Buffer) (s b/Buffer) (b i64) (nt i64) (d i64) (i i64) (j i64) (k i64) (sum f64)) -> i64
+    (if (= k d) (f64->f32-bits sum)
+      (dot x s b nt d i j (+ k 1) (mul-add32 sum (feature x s b nt d i k) (feature x s b nt d j k)))))
+
+  ;; Emit one batch in strict upper triangle order, copying the dense prefix bit-for-bit.
+  (def- fwd-row ((x b/Buffer) (s b/Buffer) (b i64) (nt i64) (d i64) (row i64)
+                 (i i64) (j i64) (p i64) (out b/Buffer)) -> b/Buffer
+    (cond
+      ((< p d) (fwd-row x s b nt d row i j (+ p 1)
+                 (b/write-u32 out (* 4 (+ (* b row) p)) (b/read-u32 x (* 4 (+ (* b d) p))))))
+      ((>= i nt) out)
+      ((> j nt) (fwd-row x s b nt d row (+ i 1) (+ i 2) p out))
+      (t (fwd-row x s b nt d row i (+ j 1) (+ p 1)
+           (b/write-u32 out (* 4 (+ (* b row) p)) (dot x s b nt d i j 0 0.0))))))
+
+  ;; Iterate batches without building an intermediate Gram matrix.
+  (def- fwd-rows ((x b/Buffer) (s b/Buffer) (b i64) (end i64) (nt i64) (d i64) (row i64) (out b/Buffer)) -> b/Buffer
+    (if (= b end) out (fwd-rows x s (+ b 1) end nt d row (fwd-row x s b nt d row 0 1 0 out))))
+
+  ;; Index the gradient of (i,j) in the strict upper triangle for 0 <= i < j <= T.
+  (def- pair-index ((nt i64) (i i64) (j i64)) -> i64
+    (+ (- (* nt i) (/ (* i (- i 1)) 2)) (- j i 1)))
+
+  ;; Accumulate partners in ascending order, matching each row's additions in the native pair loop.
+  (def- grad-sum ((g b/Buffer) (x b/Buffer) (s b/Buffer) (base i64) (nt i64) (d i64) (b i64)
+                  (i i64) (k i64) (j i64) (sum f64)) -> i64
+    (cond
+      ((> j nt) (f64->f32-bits sum))
+      ((= i j) (grad-sum g x s base nt d b i k (+ j 1) sum))
+      (t (grad-sum g x s base nt d b i k (+ j 1)
+           (mul-add32 sum (r/read-f32 g (+ base d (pair-index nt (r/imin i j) (r/imax i j)))) (feature x s b nt d j k))))))
+
+  ;; No arithmetic for T=0: preserve pass-through bits even for signaling NaNs and negative zero.
+  (def- grad-cell ((g b/Buffer) (x b/Buffer) (s b/Buffer) (p DotPlan) (nt i64) (d i64) (b i64) (i i64) (k i64)) -> i64
+    (let ((base (* b (r/small-count (dotplan-row p)))))
+      (if (= nt 0) (b/read-u32 g (* 4 (+ base k)))
+        (grad-sum g x s base nt d b i k 0 (if (= i 0) (r/read-f32 g (+ base k)) 0.0)))))
+
+  ;; Emit the packed [dense gradients | sparse gradients] tensor directly.
+  (def- bwd-cells ((g b/Buffer) (x b/Buffer) (s b/Buffer) (p DotPlan) (nt i64) (d i64) (at i64) (out b/Buffer)) -> b/Buffer
+    (if (= at (dotplan-out p)) out
+      (let* ((dense-n (r/small-count (dotplan-dense p))) (dense (< at dense-n))
+             (offset (if dense at (- at dense-n)))
+             (i (if dense 0 (+ 1 (mod (/ offset d) nt))))
+             (b (if dense (/ offset d) (/ offset (* nt d))))
+             (bits (grad-cell g x s p nt d b i (mod offset d))))
+        (bwd-cells g x s p nt d (+ at 1) (b/write-u32 out (* 4 at) bits)))))
+
+  ;; CPU output is allocated first. Zero output has no input reads and no writes.
+  (def- (cpu-dot d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (back bool) (ds r/Tensor) (ss r/Tensor) (gs any) (p DotPlan) (b int) (nt int) (width int)) -> any !e
+    (let* ((size (dotplan-out p)) (h (r/host-output driver 0 size nil "ERR_OOM")))
+      (if (or (not (r/succeeded? h)) (= size 0)) h
+        (let* ((n (r/small-count size)) (x (r/rec-host-read driver ds)) (s (r/rec-host-read driver ss)))
+          (r/host-commit driver (r/value h)
+            (if back (bwd-cells (r/rec-host-read driver gs) x s p (r/small-count nt) (r/small-count width) 0 (b/buffer-zero (* 4 n)))
+              (fwd-rows x s 0 (r/small-count b) (r/small-count nt) (r/small-count width) (r/small-count (dotplan-row p)) (b/buffer-zero (* 4 n)))) nil "ERR_OOM")))))
+
+  ;; Name the same global/shared entry as the RecSys PTX emitter.
+  (def- kernel-name ((back bool) (smem bool)) -> str
+    (cat "alien_pr_interact_" (if back "bwd" "fwd") (if smem "_smem" "")))
+
+  ;; Advance the power-of-two size class, bounded by the caller to 1 MiB.
+  (def- pow2-class ((n i64) (sz i64)) -> i64 (if (>= sz n) sz (pow2-class n (* sz 2))))
+
+  ;; The CUDA allocation pool uses 256 B minimum, power-of-two through 1 MiB, then 256 B rounding.
+  (def- device-alloc-bytes ((n i64)) -> i64
+    (if (> n 1048576) (* 256 (/ (+ n 255) 256)) (pow2-class n 256)))
+
+  ;; Abandon is host-side bookkeeping, not a CUDA call. Status 900 never triggers sync or free.
+  (def- (cuda-stop d !e :where (r/RecPrepDriver d !e)) ((driver d) (out any) (status i64)) -> bool !e
+    (r/rec-cu-abandon driver out (if (r/fatal? status) status 0)))
+
+  ;; Cleanup never frees a block that its launch stream might still use, and never overwrites the primary error.
+  (def- (discard-launch d !e :where (r/RecPrepDriver d !e)) ((driver d) (out r/Tensor) (stream int) (status i64)) -> bool !e
+    (cond
+      ((or (r/fatal? status) (= status 900)) (cuda-stop driver out status))
+      (t (let* ((rs (r/rec-cu-stream-sync driver stream))
+                (safe (if (or (= rs 0) (= rs 900) (r/fatal? rs)) rs (r/rec-cu-ctx-sync driver))))
+           (if (= safe 0)
+             (let ((rf (r/rec-cu-free driver out stream)))
+               (if (= rf 0) t (cuda-stop driver out rf)))
+             (r/rec-cu-abandon driver out (if (= safe 900) 0 safe)))))))
+
+  ;; Only valid unsigned spans may be serialized as CUDA device pointers.
+  (def- span? ((s r/Tensor)) -> bool
+    (r/device-span? (r/tensor-pointer s) (* 4 (r/tensor-numel s))))
+
+  ;; Pass exactly six or seven LE64 slots; grid and block are CUDA xyz, not just their x values.
+  (def- (launch-dot d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (stream int) (back bool) (ds r/Tensor) (ss r/Tensor) (gs any)
+     (out r/Tensor) (p DotPlan) (b int) (nt int) (width int)) -> any !e
+    (let* ((base (list (bytes-u64 (r/tensor-pointer ds)) (bytes-u64 (r/tensor-pointer ss))
+                       (bytes-u64 (r/tensor-pointer out)) (bytes-u64 b) (bytes-u64 nt) (bytes-u64 width)))
+           (args (if back (cons (bytes-u64 (r/tensor-pointer gs)) base) base))
+           (launch (r/make-launch (kernel-name back (dotplan-smem p)) (vec (dotplan-grid p) 1 1)
+                                  (vec 256 1 1) (dotplan-shared p) stream args))
+           (rc (r/rec-cu-launch driver launch)))
+      (if (= rc 0) (r/success (r/tensor-handle out))
+        (progn (discard-launch driver out stream rc)
+               (r/failure "ERR_CUDA" (cat (if back "INTERACT_DOT_BWD" "INTERACT_DOT_FWD") " launch failed: " (str rc)) rc)))))
+
+  ;; Slot and allocation checks distinguish wire handles from raw addresses, including the high half of u64.
+  (def- (cuda-output d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (stream int) (back bool) (ds r/Tensor) (ss r/Tensor) (gs any)
+     (p DotPlan) (b int) (nt int) (width int)) -> any !e
+    (let* ((n (r/small-count (dotplan-out p))) (bytes (device-alloc-bytes (* n 4)))
+           (a (r/rec-cu-alloc driver 0 n bytes stream)) (rc (car a)) (out (cdr a)))
+      (cond
+        ((not (= rc 0)) (cuda-stop driver nil rc) (r/failure "ERR_OOM" "cuda device allocation failed" rc))
+        ((not (and (r/tensor-p out) (r/handle? (r/tensor-handle out)) (r/tensor-cuda out)
+                   (= (r/tensor-dtype out) 0) (= (r/tensor-numel out) n)
+                   (r/device-span? (r/tensor-pointer out) bytes)))
+         (r/rec-cu-abandon driver out 0) (r/failed "ERR_OOM" "invalid cuda allocation"))
+        ((= n 0) (r/success (r/tensor-handle out)))
+        (t (launch-dot driver stream back ds ss gs out p b nt width)))))
+
+  ;; Validate addresses before CUDA effects; refuse capture before any load/alloc, and load before allocation.
+  (def- (cuda-dot d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (stream int) (back bool) (ds r/Tensor) (ss r/Tensor) (gs any)
+     (p DotPlan) (b int) (nt int) (width int)) -> any !e
+    (cond
+      ((not (and (span? ds) (span? ss) (or (not back) (span? gs))))
+       (r/failed "ERR_INVALID_ARG" "invalid CUDA tensor address range"))
+      (t (let ((capture (r/rec-cu-capture-state driver stream)))
+           (if (not (= capture 0))
+             (progn (if (r/fatal? capture) (cuda-stop driver nil capture) nil)
+                    (r/failure "ERR_CUDA" "interaction unavailable during CUDA capture" capture))
+             (let ((rc (r/rec-cu-load driver 'plan-recsys)))
+               (cond
+                 ((not (= rc 0)) (if (r/fatal? rc) (cuda-stop driver nil rc) nil) (r/failure "ERR_CUDA" "plan_recsys module load failed" rc))
+                 ((> (* 4 (dotplan-out p)) (r/slot-byte-limit)) (r/failed "ERR_OOM" "buffer byte size exceeds limit"))
+                 (t (cuda-output driver stream back ds ss gs p b nt width)))))))))
+
+  ;; Router boundary: resolve generation-tagged slots only after the sticky poison check.
+  (def- (run-dot d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (back bool) (gh int) (dh int) (sh int) (b int) (nt int) (width int)) -> any !e
+    (let ((st (r/rec-state driver)))
+      (if (r/poisoned? st) (r/failure "ERR_SESSION_POISONED" "CUDA session poisoned" (r/session-poison st))
+        (let* ((cuda (eq (r/session-backend st) 'cuda))
+               (ds (r/read-slot driver dh)) (ss (r/read-slot driver sh)) (gs (if back (r/read-slot driver gh) nil))
+               (plan (or (mmap-error back ds ss gs) (unmapped-plan cuda back ds ss gs b nt width))))
+          (cond
+            ((not (r/succeeded? plan)) plan)
+            (cuda (cuda-dot driver (r/session-stream st) back ds ss gs (r/value plan) b nt width))
+            (t (cpu-dot driver back ds ss gs (r/value plan) b nt width)))))))
+
+  ;; INTERACT_DOT_FWD: dense prefix followed by row-major strict upper triangle dots.
+  (def (interact-fwd d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (dense int) (sparse int) (b int) (nt int) (width int)) -> any !e
+    (run-dot driver nil 0 dense sparse b nt width))
+
+  ;; INTERACT_DOT_BWD: packed dense and sparse gradients.
+  (def (interact-bwd d !e :where (r/RecPrepDriver d !e))
+    ((driver d) (grad int) (dense int) (sparse int) (b int) (nt int) (width int)) -> any !e
+    (run-dot driver t grad dense sparse b nt width)))

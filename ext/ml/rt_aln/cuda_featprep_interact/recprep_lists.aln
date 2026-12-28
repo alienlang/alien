@@ -1,0 +1,131 @@
+;;; Pure-Alien RecSys vocabulary and jagged feature core for Phase-3 router/native driver wiring.
+;;; Vocabulary bytes are interoperable with the native slot format and list slicing keeps encounter order.
+(module recprep_lists
+  (import recprep_buffer :as b)
+  (import recprep_driver :as r)
+  (import recprep_hash :as h)
+  (export eligible-count table-capacity build-vocab vocab-capacity remap-vocab slice-plan slice-lists)
+
+  ;; Count eligible rows without allowing a later negative count to go unnoticed.
+  (def eligible-count ((counts b/Buffer) (i i64) (n i64) (minimum int) (eligible i64)) -> i64
+    (if (= i n) eligible
+      (let ((v (r/read-word counts i)))
+        (if (< v 0) -1 (eligible-count counts (+ i 1) n minimum (+ eligible (if (>= v minimum) 1 0)))))))
+
+  ;; Smallest power-of-two table with a maximum load factor of 1/2.
+  (def- table-size ((need i64) (cap i64)) -> i64
+    (cond ((> (* 16 cap) (- (r/slot-byte-limit) 16)) 0)
+          ((>= cap need) cap)
+          (t (table-size need (* 2 cap)))))
+
+  ;; Bound vocab or dedup scratch table bytes before allocating.
+  (def table-capacity ((n i64)) -> i64 (table-size (* n 2) 1))
+
+  ;; Starting slot uses the low bits of the native fmix64 hash.
+  (def- table-start ((key int) (cap i64)) -> i64 (r/small-count (u64-and (h/mix64 key) (- cap 1))))
+
+  ;; Find the existing vocab entry or the first unoccupied slot.
+  (def- vocab-insert-pos ((table b/Buffer) (key int) (p i64) (mask i64)) -> i64
+    (let ((k (+ 2 (* p 2))))
+      (if (or (= (r/read-word table (+ k 1)) 0) (= (r/read-word table k) key)) k
+        (vocab-insert-pos table key (fxand (+ p 1) mask) mask))))
+
+  ;; Assign indices to the first qualifying occurrence of each ID in input order.
+  (def- build-entries ((ids b/Buffer) (counts any) (min-count int) (i i64) (n i64) (cap i64) (count i64) (out b/Buffer)) -> b/Buffer
+    (cond
+      ((= i n) (b/write-u64 out 8 count))
+      ((< (if counts (r/read-word counts i) 1) min-count)
+       (build-entries ids counts min-count (+ i 1) n cap count out))
+      (t (let* ((key (r/read-word ids i)) (p (vocab-insert-pos out key (table-start key cap) (- cap 1))))
+           (if (= (r/read-word out (+ p 1)) 0)
+             (build-entries ids counts min-count (+ i 1) n cap (+ count 1)
+               (b/write-u64 (b/write-u64 out (* p 8) key) (* (+ p 1) 8) (+ count 1)))
+             (build-entries ids counts min-count (+ i 1) n cap count out))))))
+
+  ;; Build the byte-exact native [magic, count, (key, index+1)...] structure.
+  (def build-vocab ((ids b/Buffer) (counts any) (min-count int) (n i64) (cap i64)) -> b/Buffer
+    (build-entries ids counts min-count 0 n cap 0
+      (b/write-u64 (b/buffer-zero (+ 16 (* cap 16))) 0 5066644479222563377)))
+
+  ;; Check the immutable/native vocab header before making it available for probes.
+  (def vocab-capacity ((table b/Buffer) (n i64) (oov int)) -> i64
+    (if (or (< n 4) (not (= (mod n 2) 0)) (< (b/buffer-size table) (* n 8)) (<= oov 0)) 0
+      (let ((cap (/ (- n 2) 2)) (count (r/read-word table 1)))
+        (if (or (not (= (r/read-word table 0) 5066644479222563377))
+                (not (= (fxand cap (- cap 1)) 0)) (< count 0) (> count (/ cap 2))
+                (> oov (- 9223372036854775807 count))) 0 cap))))
+
+  ;; Probe at most cap times even if the table's bytes were corrupted after publication.
+  (def- lookup-vocab ((table b/Buffer) (key int) (count i64) (seed int) (oov int) (p i64) (left i64) (mask i64)) -> int
+    (if (= left 0) -1
+      (let* ((i (+ 2 (* p 2))) (y (r/read-word table (+ i 1))))
+        (cond
+          ((or (< y 0) (> y count)) -1)
+          ((= y 0) (+ count (u64-rem (h/hash-data 2 key seed) oov)))
+          ((= key (r/read-word table i)) (- y 1))
+          (t (lookup-vocab table key count seed oov (fxand (+ p 1) mask) (- left 1) mask))))))
+
+  ;; Convert categorical IDs to stable dense indices or deterministic OOV bucket indices.
+  (def remap-vocab ((ids b/Buffer) (table b/Buffer) (cap i64) (count i64) (seed int) (oov int)
+                    (i i64) (n i64) (out b/Buffer)) -> any
+    (if (= i n) out
+      (let* ((key (r/read-word ids i)) (result (lookup-vocab table key count seed oov (table-start key cap) cap (- cap 1))))
+        (and (>= result 0) (remap-vocab ids table cap count seed oov (+ i 1) n (b/write-u64 out (* i 8) result))))))
+
+  ;; Sum input row sizes after truncation, and remember the largest row for dedup table sizing.
+  (def- slice-size ((offsets b/Buffer) (limit int) (i i64) (rows i64) (start i64) (maxspan i64) (total i64)) -> any
+    (if (= i rows) (cons total maxspan)
+      (let* ((end (r/read-offset offsets (+ i 1))) (span (r/small-count (if (< limit (- end start)) limit (- end start)))))
+        (slice-size offsets limit (+ i 1) rows end (r/imax span maxspan) (+ total span)))))
+
+  ;; Native capacity admission uses the pre-dedup upper bound and the largest clipped row.
+  (def slice-plan ((offsets b/Buffer) (rows i64) (limit int) (unique bool)) -> any
+    (let* ((size (slice-size offsets limit 0 rows 0 0 0))
+           (maxspan (cdr size)) (cells (+ 1 rows (car size)))
+           (cap (if (and unique (> maxspan 16)) (table-capacity maxspan) 1)))
+      (and (> cap 0) (<= (* cells 8) (r/slot-byte-limit)) (vec cells cap maxspan))))
+
+  ;; Query a bounded (<=16 input elements) dedup row already emitted to its output slice.
+  (def- small-has? ((out b/Buffer) (start i64) (end i64) (key int)) -> bool
+    (and (< start end) (or (= (r/read-word out start) key) (small-has? out (+ start 1) end key))))
+
+  ;; Probe until an unused stamp or matching ID; one stamp defines one row's table lifetime.
+  (def- seen-pos ((seen b/Buffer) (key int) (stamp i64) (p i64) (mask i64)) -> i64
+    (let ((k (* p 2)))
+      (if (or (not (= (r/read-word seen (+ k 1)) stamp)) (= (r/read-word seen k) key)) k
+        (seen-pos seen key stamp (fxand (+ p 1) mask) mask))))
+
+  ;; Bound slicing metadata is shared by the outer and inner loops.
+  (struct SliceInput (vals b/Buffer) (offs b/Buffer) (rows i64) (limit int) (last bool) (unique bool) (cap i64))
+
+  ;; Copy one row, optionally deduplicating into its packed output range. Use one tail loop
+  ;; for both cursors; this avoids a separate result allocation per row.
+  (def- slice-run ((s SliceInput) (row i64) (i i64) (end i64) (first i64)
+                   (used i64) (mode sym) (out b/Buffer) (seen b/Buffer)) -> any
+    (cond
+      ((= i end)
+       (let ((rows (sliceinput-rows s)))
+         (if (= row rows) (cons used (b/write-u64 out (* row 8) (- used rows 1)))
+           (let* ((offs (sliceinput-offs s)) (a (r/read-offset offs row)) (b (r/read-offset offs (+ row 1)))
+                  (limit (sliceinput-limit s)) (n (r/small-count (if (< limit (- b a)) limit (- b a))))
+                  (lo (if (sliceinput-last s) (- b n) a))
+                  (next-mode (cond ((or (not (sliceinput-unique s)) (<= n 1)) 'copy) ((<= n 16) 'small) (t 'set))))
+             (slice-run s (+ row 1) lo (+ lo n) used used next-mode
+               (b/write-u64 out (* row 8) (- used rows 1)) seen)))))
+      (t (let* ((key (r/read-word (sliceinput-vals s) i)) (mask (- (sliceinput-cap s) 1))
+                (p (if (eq mode 'set) (seen-pos seen key row (table-start key (+ mask 1)) mask) -1))
+                (dup (cond ((eq mode 'copy) nil) ((eq mode 'small) (small-has? out first used key))
+                           (t (= (r/read-word seen (+ p 1)) row)))))
+           (if dup (slice-run s row (+ i 1) end first used mode out seen)
+             (slice-run s row (+ i 1) end first (+ used 1) mode
+                (b/write-u64 out (* used 8) key)
+                (if (< p 0) seen (b/write-u64 (b/write-u64 seen (* p 8) key) (* (+ p 1) 8) row))))))))
+
+  ;; Packed result is [rows+1 cumulative offsets | selected IDs], with optional stable dedup.
+  (def slice-lists ((vals b/Buffer) (offs b/Buffer) (rows i64) (limit int) (last bool) (unique bool) (plan any)) -> any
+    (let* ((cap (at plan 1)) (used (+ rows 1))
+           (s (make-sliceinput vals offs rows limit last unique cap))
+           ((out b/Buffer) (b/buffer-zero (* 8 (at plan 0))))
+           ((seen b/Buffer) (b/buffer-zero (if (> cap 1) (* 16 cap) 0))))
+      (slice-run s 0 0 0 used used 'copy out seen)))
+)

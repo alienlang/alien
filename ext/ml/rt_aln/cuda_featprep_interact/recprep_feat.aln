@@ -1,0 +1,293 @@
+;;; Pure-Alien RecSys feature-prep runtime core for Phase-3 router/native driver wiring.
+;;; This family is CPU-only in the native runtime. Batch references use the router's live register vector.
+(module recprep_feat
+  (import recprep_buffer :as b)
+  (import recprep_driver :as r)
+  (import recprep_hash :as h)
+  (import recprep_dense :as d)
+  (import recprep_lists :as l)
+  (export feature-verb? feature-exec)
+
+  ;; The supported verbs are precisely the native feature RPC family.
+  (def feature-verb? ((verb str)) -> bool
+    (case verb
+      (("HASH_IDS" "HASH_BYTES" "HASH_BUCKET" "HASHED_CROSS" "VOCAB_BUILD" "VOCAB_REMAP"
+        "DENSE_TRANSFORM" "DENSE_STATS" "QUANTILE_BOUNDARIES" "LIST_SLICE" "LOAD_FEATURE") t)
+      (else nil)))
+
+  ;; Default wire diagnostics for bad syntax, semantics and hash admission.
+  (def- bad-args () -> any (r/failed "ERR_PARSE" "invalid feature preprocessing arguments"))
+  (def- invalid () -> any (r/failed "ERR_INVALID_ARG" "invalid feature dtype, size, or parameter"))
+  (def- bad-hash () -> any (r/failed "ERR_PARSE" "invalid hash arguments or seed"))
+  (def- hash-invalid () -> any (r/failed "ERR_INVALID_ARG" "invalid hash dtype, offsets, shape or buckets"))
+
+  ;; Limit digit parsing before multiplication so arbitrary-length tokens cannot create huge integers.
+  (def- digits ((s str) (i i64) (n i64) (v int) (limit int)) -> any
+    (if (= i n) v
+      (let* ((digit (- (byte s i) 48)) (next (+ (* v 10) digit)))
+        (and (>= digit 0) (<= digit 9) (<= next limit) (digits s (+ i 1) n next limit)))))
+
+  ;; Strict wire u64, with no sign or whitespace.
+  (def- unsigned ((s str)) -> any
+    (and (> (len s) 0) (digits s 0 (len s) 0 18446744073709551615)))
+
+  ;; Strict signed i64, allowing only a leading minus before the unsigned digits.
+  (def- signed ((s str)) -> any
+    (let ((n (len s)))
+      (and (> n 0)
+           (if (= (byte s 0) 45)
+             (let ((v (and (> n 1) (digits s 1 n 0 9223372036854775808)))) (and v (- 0 v)))
+             (digits s 0 n 0 9223372036854775807)))))
+
+  ;; Standalone refs are plain decimal, batch refs are h:<decimal> or r:<index>.
+  (def- (ref d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (regs (vec int)) (tok str)) -> any !e
+    (let* ((n (len tok)) (reg (and batch (>= n 3) (equal (sub tok 0 2) "r:")))
+           (idx (cond (reg (unsigned (sub tok 2 n)))
+                      ((not batch) (unsigned tok))
+                      ((and (>= n 3) (equal (sub tok 0 2) "h:")) (unsigned (sub tok 2 n)))
+                      (t nil)))
+           (h (if reg (and idx (< idx (len regs)) (at regs idx)) idx)))
+      (cond
+        ((and reg (or (not h) (= h 0))) (r/failed "ERR_INVALID_ARG" "invalid batch register ref"))
+        ((not h) (r/failed "ERR_PARSE" (if batch "bad handle ref" "invalid handle integer")))
+        (t (let ((slot (r/read-slot drv h)))
+             (cond
+               ((not (r/tensor-p slot)) (r/failed "ERR_STALE_HANDLE" (if reg "stale feature buffer" "stale handle")))
+               ((r/tensor-mmap slot) (r/failed "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+               (t (r/success slot))))))))
+
+  ;; Only these dtypes have a wire payload in LOAD_FEATURE.
+  (def- feature-dtype ((s str)) -> i64
+    (case s (("f32") 0) (("f64") 1) (("i64") 4) (("u8") 9) (else -1)))
+
+  ;; Hex bytes admit both letter cases, not separators or a prefix.
+  (def- hex-digit ((b i64)) -> i64
+    (cond ((and (>= b 48) (<= b 57)) (- b 48)) ((and (>= b 65) (<= b 70)) (- b 55))
+          ((and (>= b 97) (<= b 102)) (- b 87)) (t -1)))
+
+  ;; Decode after allocation, to preserve allocation-before-invalid-byte error precedence.
+  (def- unhex ((s str) (i i64) (n i64) (out b/Buffer)) -> any
+    (if (= i n) out
+      (let ((a (hex-digit (byte s (* i 2)))) (b (hex-digit (byte s (+ (* i 2) 1)))))
+        (and (>= a 0) (>= b 0) (unhex s (+ i 1) n (b/write-byte out i (+ (* a 16) b)))))))
+
+  ;; LOAD_FEATURE is a batch-only checked 4 KiB little-endian payload.
+  (def- (load-feature d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (args (list str))) -> any !e
+    (let* ((nt (len args)) (dt (if (>= nt 2) (feature-dtype (car args)) -1))
+           (n (and (>= nt 2) (signed (cadr args)))) (width (r/dtype-size dt))
+           (bytes (and n (* n width)))
+           (hex (if (= nt 3) (nth 2 args) "")))
+      (cond
+        ((or (not batch) (> nt 3) (< dt 0) (not n) (< n 0) (> bytes 4096))
+         (r/failed "ERR_PARSE" "invalid batch feature payload header"))
+        ((not (if (= bytes 0) (= nt 2) (and (= nt 3) (= (len hex) (* 2 bytes)))))
+         (r/failed "ERR_PARSE" "invalid batch feature payload length"))
+        (t (let ((out (r/host-output drv dt n nil "ERR_ALLOC")))
+             (if (or (= n 0) (not (r/succeeded? out))) out
+               (let ((buf (unhex hex 0 bytes (b/buffer-zero bytes))) (slot (r/value out)))
+                 (if buf (r/host-commit drv slot buf nil "ERR_ALLOC")
+                   (progn (r/rec-host-free drv slot) (r/failed "ERR_PARSE" "invalid batch feature payload byte"))))))))))
+
+  ;; Hash ID and byte inputs have different layouts but share result allocation and bucketing.
+  (def- (hash-output d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (alg i64) (seed int) (buckets int) (mode sym) (cols any) (n i64)) -> any !e
+    (let ((out (r/host-output drv (if (= buckets 0) 5 4) n nil "ERR_ALLOC")))
+      (if (or (= n 0) (not (r/succeeded? out))) out
+        (let* (((buf b/Buffer) (b/buffer-zero (* n 8)))
+               (data (case mode ((ids) (h/hash-ids alg seed buckets cols 0 n buf))
+                                ((bytes) (h/hash-bytes alg seed buckets (car cols) (cdr cols) 0 n buf))
+                                (else (h/hash-cross seed buckets cols (len cols) 0 n buf)))))
+          (r/host-commit drv (r/value out) data nil "ERR_ALLOC")))))
+
+  ;; Resolve both byte-hash refs, then check the byte dtype before validating monotonic offsets.
+  (def- (hash-input d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (alg i64) (seed int) (buckets int) (args (list str)) (mode sym)) -> any !e
+    (let* ((a (ref drv batch regs (car args))) (slot (r/value a)))
+      (cond
+        ((not (r/succeeded? a)) a)
+        ((eq mode 'ids) (if (= (r/tensor-dtype slot) 4)
+                         (hash-output drv alg seed buckets mode (r/rec-host-read drv slot) (r/tensor-numel slot))
+                         (hash-invalid)))
+        (t (let* ((b (ref drv batch regs (cadr args))) (bytes (r/value b)))
+             (cond
+               ((not (r/succeeded? b)) b)
+               ((or (not (= (r/tensor-dtype bytes) 9)) (not (= (r/tensor-dtype slot) 4))) (hash-invalid))
+               (t (let* ((offs (r/rec-host-read drv slot)) (n (r/tensor-numel slot)))
+                    (if (h/valid-offsets? offs n (r/tensor-numel bytes))
+                      (hash-output drv alg seed buckets mode (cons offs (r/rec-host-read drv bytes)) (- n 1))
+                      (hash-invalid))))))))))
+
+  ;; Cross columns are resolved and validated left to right, stopping at the first error.
+  (def- (cross-cols d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (seed int) (buckets int) (args (list str)) (n i64) (acc (list b/Buffer))) -> any !e
+    (if (null args) (hash-output drv 2 seed buckets 'cross (reverse acc) n)
+      (let* ((x (ref drv batch regs (car args))) (slot (r/value x)))
+        (cond
+          ((not (r/succeeded? x)) x)
+          ((or (not (= (r/tensor-dtype slot) 4)) (and (>= n 0) (not (= (r/tensor-numel slot) n)))) (hash-invalid))
+          (t (cross-cols drv batch regs seed buckets (cdr args) (r/tensor-numel slot)
+                         (cons (r/rec-host-read drv slot) acc)))))))
+
+  ;; Parse arity, seed and signed-positive bucket count before touching any handles.
+  (def- (dispatch-hash d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (verb str) (args (list str))) -> any !e
+    (let ((nt (len args)))
+      (if (equal verb "HASHED_CROSS")
+        (let* ((seed (and (>= nt 4) (unsigned (car args)))) (b (and seed (unsigned (cadr args)))))
+          (cond ((or (not b) (> nt 5)) (bad-hash))
+                ((or (= b 0) (> b 9223372036854775807)) (hash-invalid))
+                (t (cross-cols drv batch regs seed b (cddr args) -1 nil))))
+        (let* ((bucket (equal verb "HASH_BUCKET"))
+               (mode (if (or (equal verb "HASH_BYTES") (and bucket (= nt 5))) 'bytes 'ids))
+               (seed (and (>= nt 3) (unsigned (cadr args))))
+               (alg (if seed (h/hash-algorithm (car args) seed) -1))
+               (b (if bucket (and (>= nt 4) (unsigned (nth 2 args))) 0)))
+          (cond
+            ((or (< alg 0) (not b) (not (= nt (+ 3 (if bucket 1 0) (if (eq mode 'bytes) 1 0))))) (bad-hash))
+            ((and bucket (or (= b 0) (> b 9223372036854775807))) (hash-invalid))
+            (t (hash-input drv batch regs alg seed b (if bucket (cdr (cddr args)) (cddr args)) mode)))))))
+
+  ;; Resolve each column and its config together; later invalid references do not hide an earlier bad config.
+  (def- (dense-cols d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (cfg b/Buffer) (args (list str)) (i i64) (rows i64) (acc (list any))) -> any !e
+    (if (null args) (r/success (cons rows (reverse acc)))
+      (let* ((got (ref drv batch regs (car args))) (slot (r/value got)))
+        (cond
+          ((not (r/succeeded? got)) got)
+          ((or (not (= (r/tensor-dtype slot) 0)) (and (>= rows 0) (not (= (r/tensor-numel slot) rows)))) (invalid))
+          (t (let ((col (d/dense-column cfg i (r/rec-host-read drv slot))))
+               (if col (dense-cols drv batch regs cfg (cdr args) (+ i 1) (r/tensor-numel slot) (cons col acc)) (invalid))))))))
+
+  ;; Allocate only once all input columns and the output size have passed native validation.
+  (def- (dense-emit d !e :where (r/RecPrepDriver d !e)) ((drv d) (cols (list any)) (n i64) (cells i64)) -> any !e
+    (if (> (* 4 cells) (r/slot-byte-limit)) (invalid)
+      (let* ((out (r/host-output drv 0 cells nil "ERR_ALLOC")) (slot (r/value out)))
+        (if (or (= cells 0) (not (r/succeeded? out))) out
+          (let ((data (d/dense-transform cols cols 0 n 0 (b/buffer-zero (* 4 cells)))))
+            (if data (r/host-commit drv slot data nil "ERR_ALLOC")
+              (progn (r/rec-host-free drv slot) (r/failed "ERR_INVALID_ARG" "dense output exceeds finite f32 range"))))))))
+
+  ;; DENSE_TRANSFORM accepts 1..60 f32 columns sharing the same row count.
+  (def- (dispatch-dense d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (regs (vec int)) (args (list str))) -> any !e
+    (let ((n (- (len args) 1)))
+      (if (or (< n 1) (> n 60)) (bad-args)
+        (let* ((got (ref drv batch regs (car args))) (cfg (r/value got)))
+          (cond
+            ((not (r/succeeded? got)) got)
+            ((or (not (= (r/tensor-dtype cfg) 1)) (not (= (r/tensor-numel cfg) (* n 8)))) (invalid))
+            (t (let* ((all (dense-cols drv batch regs (r/rec-host-read drv cfg) (cdr args) 0 -1 nil)) (data (r/value all)))
+                 (if (not (r/succeeded? all)) all (dense-emit drv (cdr data) (car data) (* n (car data)))))))))))
+
+  ;; Allocate after output count is known, writing only the initialized prefix of a scratch result.
+  (def- (sized-output d !e :where (r/RecPrepDriver d !e)) ((drv d) (dt i64) (n i64) (data b/Buffer)) -> any !e
+    (let* ((bytes (* n (r/dtype-size dt))) (out (r/host-output drv dt n nil "ERR_ALLOC")))
+      (if (or (= bytes 0) (not (r/succeeded? out))) out
+        (r/host-commit drv (r/value out)
+          (b/buffer-prefix data bytes) nil "ERR_ALLOC"))))
+
+  ;; Stats keeps five f64s; quantiles returns distinct interior f32 boundaries.
+  (def- (dispatch-stats d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (quant bool) (args (list str))) -> any !e
+    (let* ((arity (= (len args) (if quant 2 1))) (k (if (and arity quant) (unsigned (cadr args)) 1)))
+      (cond
+        ((or (not arity) (not k)) (bad-args))
+        ((or (< k 1) (> k 2147483647)) (invalid))
+        (t (let* ((got (ref drv batch regs (car args))) (slot (r/value got)))
+             (cond
+               ((not (r/succeeded? got)) got)
+               ((not (= (r/tensor-dtype slot) 0)) (invalid))
+               ((not quant) (sized-output drv 1 5 (d/dense-stats (r/rec-host-read drv slot) (r/tensor-numel slot))))
+               ((or (= k 1) (= (r/tensor-numel slot) 0)) (r/host-output drv 0 0 nil "ERR_ALLOC"))
+               (t (let ((edges (d/quantile-edges (r/rec-host-read drv slot) (r/tensor-numel slot) k (r/rec-host-daz? drv))))
+                    (sized-output drv 0 (car edges) (cdr edges))))))))))
+
+  ;; Check counts before allocation, then publish a tagged interoperable hash table.
+  (def- (build-vocab d !e :where (r/RecPrepDriver d !e)) ((drv d) (ids r/Tensor) (cnt any) (minimum int)) -> any !e
+    (let* ((n (r/tensor-numel ids))
+           (counts (and cnt (r/rec-host-read drv cnt)))
+           (eligible
+             (cond
+               (counts (l/eligible-count counts 0 n minimum 0))
+               ((<= minimum 1) n)
+               (t 0)))
+           (cap (if (< eligible 0) 0 (l/table-capacity eligible))))
+      (cond
+        ((< eligible 0) (r/failed "ERR_INVALID_ARG" "negative vocab count"))
+        ((= cap 0) (r/failed "ERR_INVALID_ARG" "vocab table exceeds slot limit"))
+        (t (let ((out (r/host-output drv 5 (+ 2 (* 2 cap)) t "ERR_ALLOC")))
+             (if (not (r/succeeded? out)) out
+               (r/host-commit drv (r/value out) (l/build-vocab (r/rec-host-read drv ids) counts minimum n cap) t "ERR_ALLOC")))))))
+
+  ;; VOCAB_BUILD resolves the optional counts reference before dtype or minimum validation.
+  (def- (dispatch-build d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (regs (vec int)) (args (list str))) -> any !e
+    (let ((minimum (and (= (len args) 3) (signed (nth 2 args)))))
+      (if (not minimum) (bad-args)
+        (let* ((a (ref drv batch regs (car args))) (ids (r/value a)))
+          (if (not (r/succeeded? a)) a
+            (let* ((b (if (equal (cadr args) "none") (r/success nil) (ref drv batch regs (cadr args)))) (cnt (r/value b)))
+              (cond ((not (r/succeeded? b)) b)
+                    ((or (not (= (r/tensor-dtype ids) 4)) (< minimum 0)
+                         (and cnt (or (not (= (r/tensor-dtype cnt) 4)) (not (= (r/tensor-numel cnt) (r/tensor-numel ids)))))) (invalid))
+                    (t (build-vocab drv ids cnt minimum)))))))))
+
+  ;; Validate the native table header before allocating. Drop an output if a probe discovers corrupt entries.
+  (def- (apply-vocab d !e :where (r/RecPrepDriver d !e)) ((drv d) (ids r/Tensor) (v r/Tensor) (seed int) (oov int)) -> any !e
+    (let* ((table (r/rec-host-read drv v)) (cap (l/vocab-capacity table (r/tensor-numel v) oov)) (n (r/tensor-numel ids)))
+      (if (= cap 0) (invalid)
+        (let ((out (r/host-output drv 4 n nil "ERR_ALLOC")))
+          (if (or (= n 0) (not (r/succeeded? out))) out
+            (let* ((slot (r/value out))
+                   (data (l/remap-vocab (r/rec-host-read drv ids) table cap (r/read-offset table 1) seed oov 0 n
+                                       (b/buffer-zero (* n 8)))))
+              (if data (r/host-commit drv slot data nil "ERR_ALLOC")
+                (progn (r/rec-host-free drv slot) (invalid)))))))))
+
+  ;; VOCAB_REMAP only accepts an explicitly tagged vocabulary from the current runtime.
+  (def- (dispatch-remap d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (regs (vec int)) (args (list str))) -> any !e
+    (let* ((oov (and (= (len args) 4) (unsigned (nth 2 args)))) (seed (and oov (unsigned (nth 3 args)))))
+      (if (not seed) (bad-args)
+        (let* ((a (ref drv batch regs (car args))) (ids (r/value a)))
+          (if (not (r/succeeded? a)) a
+            (let* ((b (ref drv batch regs (cadr args))) (v (r/value b)))
+              (cond ((not (r/succeeded? b)) b)
+                    ((or (not (= (r/tensor-dtype ids) 4)) (not (= (r/tensor-dtype v) 5)) (not (r/tensor-vocab v))) (invalid))
+                    (t (apply-vocab drv ids v seed oov)))))))))
+
+  ;; Validate monotonic offsets before interpreting the first/last and dedup flags.
+  (def- (apply-slice d !e :where (r/RecPrepDriver d !e)) ((drv d) (v r/Tensor) (o r/Tensor) (limit int) (last int) (dedup int)) -> any !e
+    (let* ((offsets (r/rec-host-read drv o)) (n (r/tensor-numel o)) (unique (= dedup 1)))
+      (if (or (not (h/valid-offsets? offsets n (r/tensor-numel v))) (> last 1) (> dedup 1)) (invalid)
+        (let ((plan (l/slice-plan offsets (- n 1) limit unique)))
+          (if (not plan) (r/failed "ERR_INVALID_ARG" "slice exceeds slot limit")
+            (let ((out (l/slice-lists (r/rec-host-read drv v) offsets (- n 1) limit (= last 1) unique plan)))
+              (sized-output drv 4 (car out) (cdr out))))))))
+
+  ;; LIST_SLICE packs offsets and selected IDs into one i64 result.
+  (def- (dispatch-slice d !e :where (r/RecPrepDriver d !e)) ((drv d) (batch bool) (regs (vec int)) (args (list str))) -> any !e
+    (let* ((limit (and (= (len args) 5) (unsigned (nth 2 args)))) (last (and limit (unsigned (nth 3 args))))
+           (dedup (and last (unsigned (nth 4 args)))))
+      (if (not dedup) (bad-args)
+        (let* ((a (ref drv batch regs (car args))) (v (r/value a)))
+          (if (not (r/succeeded? a)) a
+            (let* ((b (ref drv batch regs (cadr args))) (o (r/value b)))
+              (cond ((not (r/succeeded? b)) b)
+                    ((or (not (= (r/tensor-dtype v) 4)) (not (= (r/tensor-dtype o) 4))) (invalid))
+                    (t (apply-slice drv v o limit last dedup)))))))))
+
+  ;; Run one native feature verb. Check sticky poison and CPU-only admission before parsing tokens.
+  (def (feature-exec d !e :where (r/RecPrepDriver d !e))
+    ((drv d) (batch bool) (regs (vec int)) (verb str) (args (list str))) -> any !e
+    (let ((st (r/rec-state drv)))
+      (cond
+        ((r/poisoned? st) (r/failure "ERR_SESSION_POISONED" "CUDA session poisoned" (r/session-poison st)))
+        ((eq (r/session-backend st) 'cuda) (r/failed "ERR_INVALID_ARG" "feature preprocessing requires CPU backend"))
+        (t (case verb
+             (("HASH_IDS" "HASH_BYTES" "HASH_BUCKET" "HASHED_CROSS") (dispatch-hash drv batch regs verb args))
+             (("LOAD_FEATURE") (load-feature drv batch args))
+             (("DENSE_TRANSFORM") (dispatch-dense drv batch regs args))
+             (("DENSE_STATS") (dispatch-stats drv batch regs nil args))
+             (("QUANTILE_BOUNDARIES") (dispatch-stats drv batch regs t args))
+             (("VOCAB_BUILD") (dispatch-build drv batch regs args))
+             (("VOCAB_REMAP") (dispatch-remap drv batch regs args))
+             (("LIST_SLICE") (dispatch-slice drv batch regs args))
+             (else (bad-args))))))))

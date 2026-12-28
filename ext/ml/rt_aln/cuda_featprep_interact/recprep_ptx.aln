@@ -1,0 +1,16 @@
+;;; Pure-Alien RecSys interaction PTX catalog for Phase-3 router/native driver wiring.
+;;; The adapter resolves the 'plan-recsys request using these existing GIR kernels.
+(module recprep_ptx
+  (import emit_plan_ops_pr :as pr)
+  (import ptx_emit_cabi :as cg)
+  (export interaction-kernels interaction-ptx)
+
+  ;; Global forward/backward at positions 6 and 7 of the native RecSys prefix,
+  ;; followed by the matching shared-memory forward/backward entries.
+  (def interaction-kernels () -> (list any)
+    (let ((prefix (pr/pr-prefix-kernels)))
+      (cons (nth 6 prefix) (cons (nth 7 prefix) (pr/pr-interact-smem-kernels)))))
+
+  ;; Supply real verified sm_80 PTX to the native driver when it loads this family.
+  (def interaction-ptx () -> (pair sym any)
+    (cg/emit-cabi-module 'sm_80 (interaction-kernels))))
