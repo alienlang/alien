@@ -2,6 +2,7 @@
 (module core_cases.host_links
   (import sh :as sh)
   (import str :as s)
+  (import common_util :as cu)
   (import leaf_obj_audit :as oa)
   (export host-target probe-san join-paths layout-obj rec-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr check-primitive-header need-run build-output)
 
@@ -191,18 +192,35 @@
          (progn (print "[OK] test_core_leaf_s (Wasm AOT core linker map: am_core_s_vp_admit present, 0 gesture leaves)") 0))
         (t (progn (print-err (cat "[FAIL] Wasm AOT core build:\n" text)) -1)))))
 
-  ;; Only four declarations intentionally spell ABI slots differently (enum, bool, size_t or typed pointers).
-  ;; Rename those emitted declarations only; Clang compares every other declaration under its real name.
-  (def check-primitive-header ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs !fs-ro)
-    (let ((tu (cat hdr ".c")))
-      (oa/need-absent (list tu))
-      (write-file tu (cat "#include \"am_primitives.h\"\n"
-                          "#define am_prim_sticky_header emitted_sticky_header\n"
-                          "#define am_prim_pull_step emitted_pull_step\n"
-                          "#define am_prim_sheet_step emitted_sheet_step\n"
-                          "#define am_prim_swipe_step emitted_swipe_step\n"
-                          "#include \"" (sh/basename hdr) "\"\n"))
-      (need-run (append flags (list (cat "-I" root "/ext/touch/core") tu)))))
+  ;; Offsets of the whole identifier `name` in C text, from `pos` on.
+  (def- word-sites ((text str) (name str) (pos i64) (acc (list i64))) -> (list i64)
+    (let* ((i (string-find text name pos)) (e (+ i (len name))))
+      (cond ((< i 0) (reverse acc))
+            ((or (and (> i 0) (cu/ds-char-ok? (byte text (- i 1))))
+                 (and (< e (len text)) (cu/ds-char-ok? (byte text e))))
+             (word-sites text name e acc))
+            (t (word-sites text name e (cons i acc))))))
+
+  ;; Rename the one declaration of each am_prim_<stem> to emitted_<stem>. White space may stand on both
+  ;; sides of the name. A name that is missing, repeated or not followed by "(" is an error.
+  (def- rename-decls ((text str) (stems (list str))) -> str
+    (if (null stems) text
+      (let* ((name (cat "am_prim_" (car stems))) (sites (word-sites text name 0 nil)))
+        (if (not (= (len sites) 1))
+          (error (cat "emitted header: want one " name ", found " (str (len sites)))))
+        (let ((rest (sub text (+ (car sites) (len name)) (len text))))
+          (if (not (s/starts-with (s/trim-left rest) "("))
+            (error (cat "emitted header: " name " is not a function declaration")))
+          (rename-decls (cat (sub text 0 (car sites)) "emitted_" (car stems) rest) (cdr stems))))))
+
+  ;; Four emitted declarations intentionally spell enum/bool/pointer slots differently. Rename only
+  ;; those names in the compiler's header, never the production declarations or the other signatures.
+  (def check-primitive-header ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs-ro)
+    (let* ((renamed (rename-decls (read-file hdr) (list "sticky_header" "pull_step" "sheet_step" "swipe_step")))
+           (r (sh/exec-cmd (append flags (list "-include" (cat root "/ext/touch/core/am_primitives.h")
+                                              "-x" "c" "-")) renamed)))
+      (if (= (at r 0) 0) (at r 1)
+        (error (cat "primitive header mismatch: " (at r 2))))))
 
   ;; Compile the combined header alone and check it against the production C consumer.
   (def check-standalone-xcf-hdr ((cc str) (root str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str))

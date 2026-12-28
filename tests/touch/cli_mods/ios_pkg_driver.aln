@@ -1,5 +1,5 @@
 ;;; Verify public iOS package entry addresses from Pure Alien.
-(extern-c ios-pkg-refs "ios_pkg_refs" ((out c-ptr)) -> void)
+(extern-c ios-pkg-refs "ios_pkg_refs" ((out c-ptr) (n u64)) -> i64)
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 
@@ -11,7 +11,7 @@
     (if (= out 0) 2
       (progn
         (ffi-memset out 119 16)
-        (ios-pkg-refs out)
+        (ios-pkg-refs out 16)
         (let ((load (ffi-read-u64 out 0))
               (invoke (ffi-read-u64 out 8))
               (hi0 (ffi-read-u32 out 4))

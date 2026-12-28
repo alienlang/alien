@@ -580,6 +580,7 @@
     "tests/touch/cli_mods/alienpic.aln"
     "tests/touch/cli_mods/ios_package.aln"
     "tests/touch/cli_mods/ios_pkg_driver.aln"
+    "tests/touch/cli_mods/ios_pkg_refs.als"
     "tests/touch/unit/wave2a_vm_driver.aln"
     "tests/touch/str_prefix/str_prefix_public_helpers.aln"
     "tests/touch/unit/wave1a_mods/common.aln"
