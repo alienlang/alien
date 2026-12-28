@@ -2,98 +2,26 @@
 ;;; test_games_v10_wasm_simd.aln.
 
 (module v10_wasm_simd.runtime
-  (import sjson :as j)
-  (import sh :as sh)
-  (import v10_wasm_simd.support :only (chk chk-eq-i))
+  (import v10_wasm_simd.runtime_mods.results :as results)
+  (import v10_wasm_simd.runtime_mods.shim :as shim)
   (export call-spec find-bun-bin mod-spec run-wasm-shim verify-runtime-results)
-
-  ;; ---- Shim requests ----
 
   ;; Build one JSON shim call spec object.
   (def call-spec ((fn-name str) (args (vec i64))) -> str
-    (cat "{\"fn\":" (j/encode fn-name) ",\"args\":" (j/encode args) "}"))
+    (shim/call-spec fn-name args))
 
   ;; Build one JSON shim module entry object.
   (def mod-spec ((path str) (calls (list str))) -> str
-    (cat "{\"path\":" (j/encode path) ",\"calls\":[" (string-join calls ",") "]}"))
+    (shim/mod-spec path calls))
 
   ;; Run tests/web/desktop_e2e_shim.mjs under runtime-bin with optional flag and return parsed output vector.
   (def run-wasm-shim ((rt-bin str) (flag str) (specs (list str))) -> (pair str (vec any)) !exec
-    (let* ((argv (if (fx> (len flag) 0)
-                   (list rt-bin "tests/web/desktop_e2e_shim.mjs" flag)
-                   (list rt-bin "tests/web/desktop_e2e_shim.mjs")))
-           (steps (cat "{\"steps\":["
-                       "[\"let\",\"cases\",[" (string-join specs ",") "]],"
-                       "[\"let\",\"out\",[]],"
-                       "[\"each\",\"c\",{\"$r\":\"cases\"},["
-                       "[\"read\",\"wb\",{\"$r\":[\"c\",\"path\"]},\"bin\"],"
-                       "[\"wasm_mod\",\"mod\",{\"$r\":\"wb\"}],"
-                       "[\"call\",\"ia\",[\"WebAssembly\",\"Module\",\"imports\"],[{\"$r\":\"mod\"}]],"
-                       "[\"wasm_inst\",\"inst\",{\"$r\":\"mod\"},{}],"
-                       "[\"call\",\"\",[\"inst\",\"exports\",\"alien_lib_init\"],[]],"
-                       "[\"let\",\"vals\",[]],"
-                       "[\"each\",\"cl\",{\"$r\":[\"c\",\"calls\"]},["
-                       "[\"try\",\"r\",[\"inst\",\"exports\",{\"$r\":[\"cl\",\"fn\"]}],{\"$r\":[\"cl\",\"args\"]}],"
-                       "[\"if\",{\"$r\":[\"r\",\"ok\"]},"
-                       "[[\"push\",\"vals\",{\"ok\":true,\"v\":{\"$num\":{\"$r\":[\"r\",\"v\"]}}}]],"
-                       "[[\"push\",\"vals\",{\"ok\":false,\"trap\":{\"$instof\":[{\"$r\":[\"r\",\"raw\"]},{\"$r\":[\"WebAssembly\",\"RuntimeError\"]}]},\"err\":{\"$r\":[\"r\",\"err\"]}}]]]]],"
-                       "[\"push\",\"out\",{\"imps\":{\"$len\":{\"$r\":\"ia\"}},\"vals\":{\"$r\":\"vals\"}}]]],"
-                       "[\"out\",\"bun\",{\"$cond\":[{\"$r\":\"Bun\"},{\"$r\":[\"Bun\",\"version\"]},\"\"]}],"
-                       "[\"out\",\"out\",{\"$r\":\"out\"}]]}"))
-           (rr (sh/exec-cmd argv steps)))
-      (chk (fx= (at rr 0) 0) (cat "desktop_e2e_shim failed (" rt-bin "): " (at rr 2)))
-      (let ((dec (j/decode (at rr 1))))
-        (chk (eq (car dec) 'ok) "desktop_e2e_shim invalid JSON")
-        (cons (j/jget-str (cdr dec) "bun" "") (j/jget-vec (cdr dec) "out" (vec))))))
-
-  ;; ---- Results ----
-
-  ;; Assert one module's single call returned exact integer want with 0 imports.
-  (def- chk-call-val ((res-vec (vec any)) (mi i64) (ci i64) (want i64) (label str)) -> bool
-    (let* ((entry (at res-vec mi))
-           (vals (j/jget-vec entry "vals" (vec)))
-           (c (at vals ci)))
-      (chk-eq-i (j/jget-int entry "imps" -1) 0 (cat label " 0 imports"))
-      (chk (j/jget-bool c "ok" nil) (cat label " threw: " (j/jget-str c "err" "")))
-      (chk-eq-i (j/jget-int c "v" -999999) want label)))
-
-  ;; Assert one module's single call trapped with WebAssembly.RuntimeError.
-  (def- chk-call-trap ((res-vec (vec any)) (mi i64) (ci i64) (label str)) -> bool
-    (let* ((entry (at res-vec mi))
-           (c (at (j/jget-vec entry "vals" (vec)) ci)))
-      (chk (and (not (j/jget-bool c "ok" t)) (j/jget-bool c "trap" nil)) (cat label " expected RuntimeError trap"))))
+    (shim/run-wasm-shim rt-bin flag specs))
 
   ;; Discover bun binary via BUN_BIN, $HOME/bin/bun, /usr/local/bin/bun, or PATH.
   (def find-bun-bin () -> (? str) (!fs-ro !exec)
-    (let ((env-b (sh/getenv "BUN_BIN")))
-      (if (not (null env-b))
-        env-b
-        (let* ((home (sh/getenv "HOME"))
-               (hb (if (null home) nil (cat home "/bin/bun"))))
-          (cond
-            ((and (not (null hb)) (sh/exec-p hb)) hb)
-            ((sh/exec-p "/usr/local/bin/bun") "/usr/local/bin/bun")
-            (t (sh/which "bun")))))))
-
-  ;; Assert a list of (vec mi ci want name) runtime call-value specs.
-  (def- chk-call-vals ((res (vec any)) (label str) (specs (list (vec any)))) -> bool
-    (if (null specs) t
-      (let ((sp (car specs)))
-        (chk-call-val res (at sp 0) (at sp 1) (at sp 2) (cat label " " (str (at sp 3))))
-        (chk-call-vals res label (cdr specs)))))
+    (shim/find-bun-bin))
 
   ;; Assert all 23 Node/Bun execution results match expected values.
   (def verify-runtime-results ((res (vec any)) (label str) (include-ptw-muts bool)) -> bool
-    (chk-call-vals res label (list
-      (vec 0 0 3 "pos_simd(0)") (vec 0 1 103 "pos_simd(1)") (vec 1 0 9 "mut_lt(0)") (vec 1 1 9 "mut_lt(1)")
-      (vec 2 0 9 "mut_mask(0)") (vec 2 1 9 "mut_mask(1)") (vec 3 0 3 "dir_simd") (vec 4 0 0 "dir_mut_gt")
-      (vec 5 0 3 "cold_orig") (vec 5 1 410941 "cold_orig_loop") (vec 6 0 10 "cold_eq") (vec 7 0 0 "cold_gt")
-      (vec 7 1 100000 "cold_gt_loop") (vec 8 0 3 "framed_orig") (vec 8 1 565678 "framed_orig_loop")
-      (vec 9 0 109 "framed_eq") (vec 10 0 3 "framed_gt") (vec 10 1 565678 "framed_gt_loop")
-      (vec 11 0 3 "rec_orig") (vec 12 0 10 "rec_eq") (vec 13 0 3 "rec_gt_policy_pin") (vec 14 0 -4 "ptw2_simd")
-      (vec 15 0 3 "pos_scalar(0)") (vec 15 1 103 "pos_scalar(1)") (vec 16 0 9 "rej_simd(0)")
-      (vec 16 1 100 "rej_simd(1)") (vec 17 0 1 "full_simd") (vec 18 0 1 "full_scalar")))
-    (if include-ptw-muts
-      (progn (chk-call-trap res 19 0 (cat label " ptw2_trap_twin"))
-             (chk-call-vals res label (list (vec 20 0 2 "ptw2_alias_caller") (vec 21 0 0 "full_mut_eq"))))
-      t)))
+    (results/verify-runtime-results res label include-ptw-muts)))

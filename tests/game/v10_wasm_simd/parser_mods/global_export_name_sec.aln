@@ -1,0 +1,56 @@
+;;; tests/game/v10_wasm_simd/parser_mods/global_export_name_sec.aln -- Global, export, and name section parsers for v10_wasm_simd.parser.
+
+(module v10_wasm_simd.parser_mods.global_export_name_sec
+  (import v10_wasm_simd.parser_mods.leb :only (read-uleb skip-fixed skip-sleb skip-valtype))
+  (export parse-export-sec parse-global-sec parse-name-sec)
+
+  ;; Decode constant global init expression up to terminating 0x0b, returning (next-pos . saw-simd).
+  (def- parse-global-init ((sec str) (p i64) (end i64) (saw bool)) -> (pair i64 bool)
+    (if (fx>= p end) (error "truncated global init expr")
+      (let ((op (byte sec p)) (p1 (fx+ p 1)))
+        (cond
+          ((fx= op 11) (cons p1 saw))
+          ((fx= op 65) (parse-global-init sec (skip-sleb sec p1 end 32 nil) end saw))
+          ((fx= op 66) (parse-global-init sec (skip-sleb sec p1 end 64 nil) end saw))
+          ((fx= op 67) (parse-global-init sec (skip-fixed p1 end 4) end saw))
+          ((fx= op 68) (parse-global-init sec (skip-fixed p1 end 8) end saw))
+          ((or (fx= op 35) (fx= op 210)) (parse-global-init sec (cdr (read-uleb sec p1 end)) end saw))
+          ((fx= op 208) (parse-global-init sec (skip-fixed p1 end 1) end saw))
+          ((fx= op 253) (let ((rs (read-uleb sec p1 end)))
+                          (if (fx= (car rs) 12) (parse-global-init sec (skip-fixed (cdr rs) end 16) end t)
+                            (error (cat "Unsupported 0xfd global init sub-opcode " (str (car rs)))))))
+          (t (error (cat "Unsupported global init opcode " (str op))))))))
+
+  ;; Parse Wasm Global section (id 6), returning saw-simd flag.
+  (def parse-global-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
+    (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in global section"))
+      (let* ((v128 (and (fx< p end) (fx= (byte sec p) 123))) (p1 (skip-fixed (skip-valtype sec p end) end 1))
+             (r (parse-global-init sec p1 end (or saw v128))))
+        (parse-global-sec sec (car r) (fx- cnt 1) end (cdr r)))))
+
+  ;; Parse Wasm Export section (id 7), populating export-name -> fidx map for function exports.
+  (def parse-export-sec ((sec str) (p i64) (cnt i64) (end i64) (exps (map str i64))) -> (map str i64)
+    (if (fx<= cnt 0) (if (fx= p end) exps (error "trailing bytes in export section"))
+      (let* ((rn (read-uleb sec p end)) (p1 (cdr rn)) (p2 (skip-fixed p1 end (car rn)))
+             (_ (if (fx>= p2 end) (error "truncated export desc") 0))
+             (ri (read-uleb sec (fx+ p2 1) end))
+             (nexps (if (fx= (byte sec p2) 0) (put exps (sub sec p1 p2) (car ri)) exps)))
+        (parse-export-sec sec (cdr ri) (fx- cnt 1) end nexps))))
+
+  ;; Parse Wasm name subsection 1 (function names), preserving duplicate lists per name.
+  (def- parse-name-sub1 ((sub-s str) (p i64) (cnt i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
+    (if (fx<= cnt 0) (if (fx= p end) fnames (error "trailing bytes in function name subsection"))
+      (let* ((rf (read-uleb sub-s p end)) (rn (read-uleb sub-s (cdr rf) end)) (p2 (cdr rn))
+             (p3 (skip-fixed p2 end (car rn))) (fnm (sub sub-s p2 p3))
+             (prev (if (has fnames fnm) (get fnames fnm) nil)))
+        (parse-name-sub1 sub-s p3 (fx- cnt 1) end (put fnames fnm (cons (car rf) prev))))))
+
+  ;; Walk subsections inside the custom "name" section.
+  (def parse-name-sec ((sec str) (p i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
+    (if (fx>= p end) fnames
+      (let* ((rl (read-uleb sec (fx+ p 1) end)) (ss (cdr rl)) (se (fx+ ss (car rl)))
+             (_ (if (fx> se end) (error "truncated name subsection") 0))
+             (nf (if (fx= (byte sec p) 1)
+                   (let* ((s1 (sub sec ss se)) (rc (read-uleb s1 0 (len s1)))) (parse-name-sub1 s1 (cdr rc) (car rc) (len s1) fnames))
+                   fnames)))
+        (parse-name-sec sec se end nf)))))

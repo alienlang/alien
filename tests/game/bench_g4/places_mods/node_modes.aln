@@ -1,0 +1,35 @@
+;;; tests/game/bench_g4/places_mods/node_modes.aln -- NODE_BIN refusal and partial execute-mode checks for bench_g4.places.
+
+(module bench_g4.places_mods.node_modes
+  (import bench_g4.support :only (chk Ctx ctx-fake fake has-text Out shell StrList))
+  (import bench_g4.checkout :only (expect-early expect-pass run-elf run-unpriv-elf))
+  (export check-partial-modes node-refused nodes-refused run-named)
+
+  ;; Run with NODE_BIN set.
+  (def run-named ((c Ctx) (value str)) -> Out (!fs !exec)
+    (run-elf c (ctx-fake c) (list (cons "NODE_BIN" value)) nil))
+
+  ;; Refuse a NODE_BIN before any command.
+  (def node-refused ((c Ctx) (value str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c (cat "NODE_BIN=" value) (run-named c value) "NODE_BIN does not name an executable file: "))
+
+  ;; Refuse every name below a directory.
+  (def nodes-refused ((c Ctx) (base str) (names StrList)) -> bool (!io !fs !fs-ro !exec)
+    (or (null names) (and (node-refused c (cat base "/" (car names) "/node")) (nodes-refused c base (cdr names)))))
+
+  ;; Execute bits that are set for some users only. A node that others may run but we may not is passed over in PATH and
+  ;; refused as NODE_BIN, and one that only we may run works.
+  (def check-partial-modes ((c Ctx) (base str) (bin str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((others (cat base "/others")) (owner (cat base "/owner")))
+      (and (shell (cat "mkdir \"$1\" \"$2\" && printf '#!/bin/sh\\nexit 9\\n' >\"$1/node\" && chmod 0601 \"$1/node\" && "
+                       "cp \"$3/node\" \"$2/node\" && chmod 0700 \"$2/node\"")
+                  (list others owner bin))
+           (expect-pass c "PATH with a node that only others may run"
+                        (run-unpriv-elf c (ctx-fake c) (list (cons "PATH" (cat others ":" bin))) nil) t)
+           (chk (has-text (read-file (fake c "log")) (cat bin "/node bench/games")) "wrong node after one for others")
+           (expect-early c (cat "NODE_BIN=" others "/node")
+                         (run-unpriv-elf c (ctx-fake c) (list (cons "NODE_BIN" (cat others "/node"))) nil)
+                         "NODE_BIN does not name an executable file: ")
+           (expect-pass c "PATH with a node that only we may run"
+                        (run-unpriv-elf c (ctx-fake c) (list (cons "PATH" (cat owner ":" bin))) nil) t)
+           (chk (has-text (read-file (fake c "log")) (cat owner "/node bench/games")) "node of mode 700 not used")))))

@@ -1,0 +1,53 @@
+;;; tests/game/bench_runner/bridge_mods/javascript_replies.aln -- Go warmup/timing and gzip-9 reply checks for games_v8_bridge.mjs.
+
+(module bench_runner.bridge_mods.javascript_replies
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-dir ctx-node src))
+  (export check-bridge-replies)
+
+  ;; Stand-in for wasm_exec.js. Its clock advances 5 ms per kernel call and 1 s per array push, so a sample is 5 only when
+  ;; the clock was read before the push. A kernel returns its number, 100 or 200, plus the count of calls so far, and
+  ;; throws unless the first call of each kernel is the 20-tick warmup and all others have 300 ticks.
+  (def- fake-go () -> str
+    (string-join
+      (list "let clock = 0;"
+            "let calls = 0;"
+            "Object.defineProperty(globalThis, 'performance', { value: { now: () => clock } });"
+            "const push = Array.prototype.push;"
+            "Array.prototype.push = function (...items) { clock += 1000; return push.apply(this, items); };"
+            "const kernel = (base) => (ticks) => {"
+            "  calls++;"
+            "  if (ticks !== (calls <= 2 ? 20 : 300)) throw new Error(`call ${calls} got ${ticks} ticks`);"
+            "  clock += 5;"
+            "  return base + calls;"
+            "};"
+            "globalThis.Go = class {"
+            "  run() { globalThis.goBenchG1 = kernel(100); globalThis.goBenchG2 = kernel(200); }"
+            "};")
+      "\n"))
+
+  ;; Node program that prints the raw and gzip-9 size of a file, and fails when the default level gives the same size.
+  (def- gzip-source () -> str
+    (cat "const file = require('fs').readFileSync(process.argv[1]);"
+         "const size = (level) => require('zlib').gzipSync(file, { level }).byteLength;"
+         "if (size(9) === size(-1)) process.exit(1);"
+         "console.log(JSON.stringify([[file.byteLength, size(9)]]));"))
+
+  ;; The bridge warms up, times and reports the Go kernels in order, and packs files at gzip level 9.
+  (def check-bridge-replies ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (src ctx "bench/games/games_v8_bridge.mjs"))
+           (go-js (sh/path-join (ctx-dir ctx) "fake_go.js"))
+           (wasm (sh/path-join (ctx-dir ctx) "empty.wasm"))
+           (sample (src ctx "lib/sjson.aln"))
+           (_js (write-file go-js (fake-go)))
+           (made (sh/exec-timeout 60 nil (list "sh" "-c" "printf '\\000asm\\001\\000\\000\\000' >\"$1\"" "_" wasm) ""))
+           (go (sh/exec-timeout 60 nil (list (ctx-node ctx) path "go-wasm" go-js wasm "20" "300" "7") ""))
+           (sizes (sh/exec-timeout 60 nil (list (ctx-node ctx) path "sizes" sample) ""))
+           (want (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (gzip-source) sample) "")))
+      (and (chk (fx= (at made 0) 0) "write empty.wasm")
+           (chk (equal (at go 1)
+                       (cat "{\"g1\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[103,104,105,106,107,108,109]},"
+                            "\"g2\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[210,211,212,213,214,215,216]}}\n"))
+                (cat "bridge go-wasm: " (at go 1) (at go 2)))
+           (chk (and (fx= (at want 0) 0) (equal (at sizes 1) (at want 1)))
+                (cat "bridge sizes: " (at sizes 1) (at sizes 2) "want gzip-9: " (at want 1)))))))
