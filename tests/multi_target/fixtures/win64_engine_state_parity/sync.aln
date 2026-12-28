@@ -1,0 +1,242 @@
+;;; The client sync protocol (mvc.sync): the delta wire codec, the generation-qualified cursor and
+;;; the principal-bound outbox. Frames are checked whole, because a round trip alone would pass with
+;;; both ends spelling the protocol the same wrong way.
+
+(import result :as res)
+(import mvc.sync :as sy)
+(import es_show :as w)
+
+;; A delta the program builds through the smart constructor.
+(def- delta ((ch str) (seq i64) (gen i64)) -> sy/SyncDelta
+  (w/must (sy/sync-delta-make ch seq gen "post" 'put 42 9 "{\"title\":\"a b\",\"n\":2}")))
+
+;; A parsed event as plain data, naming its kind.
+(def- event-of ((e sy/SyncWireEvent)) -> any
+  (match e
+    ((sy/SyncWireDelta d) (list 'delta (sy/syncdelta-channel d) (sy/syncdelta-seq d) (sy/syncdelta-db-gen d)
+                                (sy/syncdelta-model d) (sy/syncdelta-op d) (sy/syncdelta-pk d)
+                                (sy/syncdelta-actor-id d) (sy/syncdelta-payload-json d)))
+    ((sy/SyncWireResync ch g q) (list 'resync ch g q))
+    ((sy/SyncWireRevoked r) (list 'revoked r))
+    ((sy/SyncWireKeepalive) (list 'keepalive))
+    ((sy/SyncWireInvalid r) (list 'invalid r))))
+
+;; A cursor as its channel, position and state.
+(def- cursor-of ((c sy/SyncCursor)) -> any
+  (list (sy/synccursor-channel c) (sy/synccursor-db-gen c) (sy/synccursor-last-seq c)
+        (match (sy/synccursor-state c)
+          ((sy/SyncLive) 'live) ((sy/SyncRevoked) 'revoked)
+          ((sy/SyncNeedsResync g q) (list 'resync g q)))))
+
+;; What advancing a cursor did: the cursor it left and whether the delta should be applied.
+(def- advanced ((c sy/SyncCursor) (e sy/SyncWireEvent)) -> any
+  (let ((r (sy/sync-cursor-advance c e))) (list (cursor-of (car r)) (cdr r))))
+
+;; Outcome of a snapshot or reauthorization.
+(def- settled ((r (res/Result sy/SyncCursor str))) -> any
+  (match r ((res/Ok c) (list 'ok (cursor-of c))) ((res/Err e) (list 'err e))))
+
+;; The wire frames whole, and the parser on frames this program spells itself.
+(def- wire () -> str
+  (let ((d (delta "orders" 7 3)))
+    (cat (w/check "sync wire: a delta frame whole"
+           (w/must (sy/sync-delta->sse d))
+           (cat "event: mvc-delta-v1\nid: 3-7\n"
+                "data: {\"channel\":\"orders\",\"gen\":3,\"seq\":7,\"model\":\"post\",\"op\":\"put\","
+                "\"pk\":42,\"actor\":9,\"payload\":{\"n\":2,\"title\":\"a b\"}}\n\n"))
+      (w/check "sync wire: control frames"
+        (list (w/must (sy/sync-resync->sse "orders" 3 7)) (w/must (sy/sync-revoked->sse "expired"))
+              (w/must (sy/sync-revoked->sse "something-else")) (sy/sync-keepalive->sse))
+        (list "event: mvc-resync-v1\ndata: {\"channel\":\"orders\",\"min_gen\":3,\"min_seq\":7}\n\n"
+              "event: mvc-revoked-v1\ndata: {\"reason\":\"expired\"}\n\n"
+              "event: mvc-revoked-v1\ndata: {\"reason\":\"revoked\"}\n\n"
+              ": keepalive\n\n"))
+      (w/check "sync wire: parsing frames spelled here"
+        (list (event-of (sy/sync-parse-sse-frame
+                          (cat "event: mvc-delta-v1\nid: 3-7\n"
+                               "data: {\"channel\":\"orders\",\"gen\":3,\"seq\":7,\"model\":\"post\",\"op\":\"put\","
+                               "\"pk\":42,\"actor\":9,\"payload\":{\"n\":2,\"title\":\"a b\"}}\n\n")))
+              (event-of (sy/sync-parse-sse-frame "event: mvc-resync-v1\ndata: {\"channel\":\"orders\",\"min_gen\":3,\"min_seq\":7}\n\n"))
+              (event-of (sy/sync-parse-sse-frame "event: mvc-revoked-v1\ndata: {\"reason\":\"expired\"}\n\n"))
+              (event-of (sy/sync-parse-sse-frame ": keepalive\n\n")))
+        (list (list 'delta "orders" 7 3 "post" 'put 42 9 "{\"n\":2,\"title\":\"a b\"}")
+              (list 'resync "orders" 3 7) (list 'revoked "expired") (list 'keepalive)))
+      (w/check "sync wire: CRLF frames parse the same way"
+        (event-of (sy/sync-parse-sse-frame "event: mvc-resync-v1\r\ndata: {\"channel\":\"orders\",\"min_gen\":3,\"min_seq\":7}\r\n\r\n"))
+        (list 'resync "orders" 3 7))
+      (w/check "sync wire: operation names"
+        (list (sy/sync-op-name 'put) (sy/sync-op-name 'delete) (sy/sync-op-name 'set-state)
+              (sy/sync-op-parse "put") (sy/sync-op-parse "delete") (sy/sync-op-parse "upsert"))
+        (list (res/Ok "put") (res/Ok "delete") (res/Ok "set-state")
+              (res/Ok 'put) (res/Ok 'delete) (res/Err "sync: unknown op")))
+      (w/check "sync wire: refusals name what was wrong"
+        ;; Each frame below is a legal resync with one thing changed, so no second rule can refuse it.
+        (list (event-of (sy/sync-parse-sse-frame "event: bogus\ndata: {\"channel\":\"orders\",\"min_gen\":3,\"min_seq\":7}\n\n"))
+              (event-of (sy/sync-parse-sse-frame "event: mvc-resync-v1\ndata: {\"channel\":\"orders\",\"min_gen\":3}\n\n"))
+              (event-of (sy/sync-parse-sse-frame
+                          (cat ": " (w/rep "x" 73653) "\nevent: mvc-resync-v1\ndata: {\"channel\":\"orders\",\"min_gen\":3,\"min_seq\":7}\n\n")))
+              (sy/sync-delta-make "Bad Channel" 7 3 "post" 'put 42 9 "{}")
+              (sy/sync-delta-make "orders" 0 3 "post" 'put 42 9 "{}")
+              (sy/sync-delta-make "orders" 7 3 "Post" 'put 42 9 "{}"))
+        (list (list 'invalid "unknown SSE event: bogus")
+              (list 'invalid "malformed mvc-resync-v1")
+              (list 'invalid "frame exceeds 72 KiB")
+              (res/Err "sync-delta: invalid channel")
+              (res/Err "sync-delta: seq out of [1, 2^52-1]")
+              (res/Err "sync-delta: invalid model name"))))))
+
+;; The cursor: the next delta applies, a covered one doesn't, and a gap, an older generation or
+;; corrupt input asks for a snapshot instead of guessing.
+(def- cursor () -> str
+  (let* ((live (w/must (sy/sync-cursor-init "orders" 3 7)))
+         (gap (car (sy/sync-cursor-advance live (sy/SyncWireDelta (delta "orders" 10 3)))))
+         (gone (car (sy/sync-cursor-advance live (sy/SyncWireRevoked "expired")))))
+    (cat (w/check "sync cursor: the next delta applies and moves it"
+           (advanced live (sy/SyncWireDelta (delta "orders" 8 3)))
+           (list (list "orders" 3 8 'live) t))
+      (w/check "sync cursor: a covered delta and another channel change nothing"
+        (list (advanced live (sy/SyncWireDelta (delta "orders" 7 3)))
+              (advanced live (sy/SyncWireDelta (delta "other" 8 3)))
+              (advanced live (sy/SyncWireKeepalive)))
+        (list (list (list "orders" 3 7 'live) nil) (list (list "orders" 3 7 'live) nil)
+              (list (list "orders" 3 7 'live) nil)))
+      (w/check "sync cursor: a gap asks for a snapshot at the delta"
+        (list (cursor-of gap) (advanced live (sy/SyncWireDelta (delta "orders" 8 4)))
+              (advanced live (sy/SyncWireDelta (delta "orders" 99 2))))
+        (list (list "orders" 3 7 (list 'resync 3 10))
+              (list (list "orders" 3 7 (list 'resync 4 8)) nil)
+              (list (list "orders" 3 7 (list 'resync 3 7)) nil)))
+      (w/check "sync cursor: corrupt input loses trust without moving"
+        (list (advanced live (sy/SyncWireInvalid "bad")) (advanced gap (sy/SyncWireInvalid "bad")))
+        (list (list (list "orders" 3 7 (list 'resync 3 7)) nil)
+              (list (list "orders" 3 7 (list 'resync 3 10)) nil)))
+      (w/check "sync cursor: a resync request only raises the target"
+        (list (advanced gap (sy/SyncWireResync "orders" 3 9))
+              (advanced gap (sy/SyncWireResync "orders" 3 12))
+              (advanced gap (sy/SyncWireResync "other" 9 99)))
+        (list (list (list "orders" 3 7 (list 'resync 3 10)) nil)
+              (list (list "orders" 3 7 (list 'resync 3 12)) nil)
+              (list (list "orders" 3 7 (list 'resync 3 10)) nil)))
+      (w/check "sync cursor: snapshots below the floor are stale"
+        (list (settled (sy/sync-cursor-apply-snapshot gap "orders" 3 9))
+              (settled (sy/sync-cursor-apply-snapshot gap "orders" 3 10))
+              (settled (sy/sync-cursor-apply-snapshot gap "other" 3 99))
+              (settled (sy/sync-cursor-apply-snapshot (sy/sync-cursor-unhydrated "orders") "orders" 1 0)))
+        (list (list 'err "sync-snapshot: stale sequence below floor")
+              (list 'ok (list "orders" 3 10 'live))
+              (list 'err "sync-snapshot: channel mismatch")
+              (list 'ok (list "orders" 1 0 'live))))
+      (w/check "sync cursor: revocation needs reauthorization"
+        (list (cursor-of gone)
+              (settled (sy/sync-cursor-apply-snapshot gone "orders" 3 99))
+              (settled (sy/sync-cursor-reauthorize gone "orders" 3 7))
+              (advanced gone (sy/SyncWireResync "orders" 9 99)))
+        (list (list "orders" 3 7 'revoked)
+              (list 'err "sync-snapshot: cursor revoked; explicit reauthorization required")
+              (list 'ok (list "orders" 3 7 'live))
+              (list (list "orders" 3 7 'revoked) nil))))))
+
+;; One pending mutation.
+(def- mutation ((principal i64) (gen i64) (key str) (hash str) (payload str)) -> sy/PendingMutation
+  (sy/make-pendingmutation principal gen key hash "post" 'put 42 1 payload 1000))
+
+;; Keys of the pending mutations, in order, with the accounting beside them.
+(def- outbox-of ((ob sy/SyncOutbox)) -> any
+  (list (keys-of (sy/syncoutbox-pending ob) nil) (sy/syncoutbox-cur-bytes ob)
+        (sy/syncoutbox-principal-id ob) (sy/syncoutbox-session-gen ob)
+        (rejected-of (sy/syncoutbox-rejected ob) nil)))
+
+;; Idempotency keys in order.
+(def- keys-of ((ms (list sy/PendingMutation)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (keys-of (cdr ms) (cons (sy/pendingmutation-idem-key (car ms)) acc))))
+
+;; Rejected mutations with their status and reason.
+(def- rejected-of ((rs (list sy/RejectedMutation)) (acc (list any))) -> (list any)
+  (if (null rs) (reverse acc)
+    (rejected-of (cdr rs)
+      (cons (list (sy/rejectedmutation-idem-key (car rs)) (sy/rejectedmutation-status (car rs))
+                  (sy/rejectedmutation-reason (car rs))) acc))))
+
+;; Enqueue generated mutations k0000000 and on, each with a three-byte payload.
+(def- fill ((ob sy/SyncOutbox) (i i64) (n i64)) -> sy/SyncOutbox
+  (if (fx>= i n) ob
+    (fill (w/must (sy/sync-outbox-enqueue ob
+                    (mutation 5 2 (cat "k" (sub "0000000" (len (str i)) 7) (str i)) (cat "h" (str i)) "{}x")))
+      (fx+ i 1) n)))
+
+;; Acknowledge every even generated key, so the queue keeps the odd ones in their original order.
+(def- ack-evens ((ob sy/SyncOutbox) (i i64) (n i64)) -> sy/SyncOutbox
+  (if (fx>= i n) ob
+    (ack-evens (sy/sync-outbox-ack ob 2 (cat "k" (sub "0000000" (len (str i)) 7) (str i))) (fx+ i 2) n)))
+
+;; Keys the generator says should survive, with their byte total.
+(def- expect-odd ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (expect-odd (fx+ i 2) n (cons (cat "k" (sub "0000000" (len (str i)) 7) (str i)) acc))))
+
+;; The outbox: idempotent enqueue, conflict refusal, acks fenced by session generation, quarantine,
+;; caps and the purge that a principal switch performs.
+(def- outbox () -> str
+  (let* ((a (mutation 5 2 "key-0001" "h1" "{\"n\":1}"))
+         (ob (w/must (sy/sync-outbox-enqueue
+                       (w/must (sy/sync-outbox-enqueue (sy/sync-outbox-new 5 2) a))
+                       (mutation 5 2 "key-0002" "h2" "{}"))))
+         (queued (w/must (sy/sync-outbox-enqueue
+                           (w/must (sy/sync-outbox-enqueue ob (mutation 5 2 "key-0003" "h3" "{}")))
+                           (mutation 5 2 "key-0004" "h4" "{}"))))
+         (big (ack-evens (fill (sy/sync-outbox-new 5 2) 0 200) 0 200))
+         (small (fill (sy/sync-outbox-new-os 5 2) 0 16)))
+    (cat (w/check "sync outbox: enqueue keeps order and counts bytes"
+           (outbox-of ob) (list (list "key-0001" "key-0002") 25 5 2 nil))
+      ;; Nothing here is acknowledged, so four entries pin the exact FIFO order across both halves
+      ;; of the queue. Two entries leave only one behind the front, and the generated case below
+      ;; acknowledges before it prints.
+      (w/check "sync outbox: four unacknowledged mutations stay in enqueue order"
+        (outbox-of queued) (list (list "key-0001" "key-0002" "key-0003" "key-0004") 45 5 2 nil))
+      (w/check "sync outbox: the same key and body is one mutation"
+        (outbox-of (w/must (sy/sync-outbox-enqueue ob a)))
+        (list (list "key-0001" "key-0002") 25 5 2 nil))
+      (w/check "sync outbox: refusals"
+        (list (sy/sync-outbox-enqueue ob (mutation 5 2 "key-0001" "other" "{}"))
+              (sy/sync-outbox-enqueue ob (mutation 6 2 "key-0003" "h" "{}"))
+              (sy/sync-outbox-enqueue ob (mutation 5 1 "key-0003" "h" "{}"))
+              (sy/sync-outbox-enqueue ob (mutation 5 2 "short" "h" "{}"))
+              (sy/sync-outbox-enqueue small (mutation 5 2 "key-9999" "h" "{}")))
+        (list (res/Err "sync-outbox: idem-key body-hash conflict")
+              (res/Err "sync-outbox: principal mismatch")
+              (res/Err "sync-outbox: stale session-gen")
+              (res/Err "sync-outbox: invalid idem-key")
+              (res/Err "sync-outbox: count cap exceeded")))
+      (w/check "sync outbox: a stale callback can't acknowledge"
+        (list (outbox-of (sy/sync-outbox-ack ob 1 "key-0001"))
+              (outbox-of (sy/sync-outbox-ack ob 2 "key-0001"))
+              (sy/sync-callback-valid-p ob 2) (sy/sync-callback-valid-p ob 1))
+        (list (list (list "key-0001" "key-0002") 25 5 2 nil)
+              (list (list "key-0002") 10 5 2 nil) t nil))
+      (w/check "sync outbox: quarantine moves one entry aside"
+        (outbox-of (sy/sync-outbox-quarantine ob 2 "key-0001" 422 "bad title"))
+        (list (list "key-0002") 10 5 2 (list (list "key-0001" 422 "bad title"))))
+      (w/check "sync outbox: 200 generated mutations, the even ones acknowledged"
+        (outbox-of big) (list (expect-odd 1 200 nil) 1100 5 2 nil))
+      (w/check "sync outbox: a purge empties it and bumps the generation"
+        (list (outbox-of (sy/sync-outbox-purge ob 9))
+              (sy/syncoutbox-max-count small) (sy/syncoutbox-max-bytes small)
+              (sy/sync-watermark-key "orders"))
+        (list (list nil 0 9 3 nil) 16 8192 "v1/sync/orders")))))
+
+;; Name grammars and JSON depth, at their boundaries.
+(def- limits () -> str
+  (cat (w/check "sync limits: name grammars"
+         (list (sy/sync-channel-valid-p "a") (sy/sync-channel-valid-p "") (sy/sync-channel-valid-p (w/rep "a" 64))
+               (sy/sync-channel-valid-p (w/rep "a" 65)) (sy/sync-channel-valid-p "A")
+               (sy/sync-model-valid-p "a-1_x") (sy/sync-model-valid-p "1a") (sy/sync-model-valid-p (w/rep "a" 33))
+               (sy/sync-idem-key-valid-p "12345678") (sy/sync-idem-key-valid-p "1234567")
+               (sy/sync-idem-key-valid-p "has space"))
+         (list t nil t nil nil t nil nil t nil nil))
+    (w/check "sync limits: declared caps"
+      (list (sy/SYNC-MAX-SEQ) (sy/SYNC-MAX-PAYLOAD-BYTES) (sy/SYNC-MAX-FRAME-BYTES) (sy/SYNC-MAX-JSON-DEPTH)
+            (sy/SYNC-OUTBOX-MAX-COUNT) (sy/SYNC-OUTBOX-MAX-BYTES) (sy/SYNC-REJECTED-MAX))
+      (list 4503599627370495 65536 73728 16 256 262144 32))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (wire) (cursor) (outbox) (limits))))

@@ -1,0 +1,227 @@
+;;; Rendered live trees and the keyed diff between them (mvc.live_core, mvc.live_diff). Markup is
+;;; checked whole rather than by length, because the browser applier has to accept exactly these
+;;; bytes, and a patch operation carries the fragment it would insert.
+
+(import result :as res)
+(import web.html :as html)
+(import mvc.live_core :as lc)
+(import mvc.live_diff :as ld)
+(import es_show :as w)
+
+;; Text body of a slot.
+(def- txt ((s str)) -> html/SafeHtml (html/html-sb-finish (html/html-sb-text (html/html-builder-new) s)))
+
+;; Slot and region of a key and tag.
+(def- slot ((k str) (tag sym) (s str)) -> lc/LiveFragment (lc/make-livefragment k tag nil (txt s)))
+(def- region ((k str) (tag sym) (ss (list lc/LiveFragment))) -> lc/LiveRegion (lc/make-liveregion k tag nil ss))
+
+;; Event schema: add a title, toggle an id, pick a color.
+(def- schema () -> lc/LiveSchema
+  (lc/make-liveschema
+    (list (lc/make-liveactionspec "add" (list (cons "title" (lc/LStr 200))))
+          (lc/make-liveactionspec "toggle" (list (cons "id" (lc/LInt 1 9007199254740991))))
+          (lc/make-liveactionspec "pick" (list (cons "color" (lc/LEnum (list "red" "blue")))
+                                               (cons "on" (lc/LBool)))))))
+
+;; Snapshot of a tree that must be legal.
+(def- snap ((t0 lc/LiveTree)) -> lc/LiveSnap
+  (match (lc/live-snapshot t0 (schema) 262144)
+    ((res/Ok x) x) ((res/Err e) (error (lc/live-err-msg e)))))
+
+;; Outcome of a tree, as its markup or its error with the status a host would answer.
+(def- outcome ((t0 lc/LiveTree)) -> any
+  (match (lc/live-snapshot t0 (schema) 262144)
+    ((res/Ok x) (list 'ok (lc/livesnap-html x)))
+    ((res/Err e) (list 'err (lc/live-err-status e) (lc/live-err-msg e)))))
+
+;; Slots keyed by their own text.
+(def- lis ((ks (list str)) (acc (list lc/LiveFragment))) -> (list lc/LiveFragment)
+  (if (null ks) (reverse acc) (lis (cdr ks) (cons (slot (car ks) 'li (car ks)) acc))))
+(def- divs ((ks (list str)) (acc (list lc/LiveFragment))) -> (list lc/LiveFragment)
+  (if (null ks) (reverse acc) (divs (cdr ks) (cons (slot (car ks) 'div (car ks)) acc))))
+
+;; Generated slots k0 and on.
+(def- slots-n ((p str) (i i64) (n i64) (tag sym) (acc (list lc/LiveFragment))) -> (list lc/LiveFragment)
+  (if (fx>= i n) (reverse acc)
+    (slots-n p (fx+ i 1) n tag (cons (slot (cat p (str i)) tag (cat "item " (str i))) acc))))
+
+;; Two-region tree the diff cases start from.
+(def- tree2 ((ks (list str)) (ss (list str)) (la (list lc/LiveAttr))) -> lc/LiveTree
+  (lc/make-livetree (list (lc/make-liveregion "l" 'ul la (lis ks nil)) (region "side" 'div (divs ss nil)))))
+
+;; One patch operation with the bytes it inserts.
+(def- op-of ((o lc/LiveOp)) -> any
+  (match o
+    ((lc/PatchRemove k) (list 'remove k))
+    ((lc/PatchReplace k f) (list 'replace k (html/safehtml-fragment-bytes f)))
+    ((lc/PatchAppend k f) (list 'append k (html/safehtml-fragment-bytes f)))
+    ((lc/PatchPrepend k f) (list 'prepend k (html/safehtml-fragment-bytes f)))
+    ((lc/PatchSetAttr k f) (list 'attrs k (html/safehtml-fragment-bytes f)))
+    ((lc/PatchRegion k f) (list 'update k (html/safehtml-fragment-bytes f)))))
+
+;; A patch whole, or the resync that replaces it.
+(def- patch-of ((p lc/LivePatch) (acc (list any))) -> any
+  (match p
+    ((lc/LivePatchResync) 'resync)
+    ((lc/LivePatchOps ops _) (ops-of ops acc))))
+
+;; Operations in the order the applier runs them.
+(def- ops-of ((ops (list lc/LiveOp)) (acc (list any))) -> (list any)
+  (if (null ops) (reverse acc) (ops-of (cdr ops) (cons (op-of (car ops)) acc))))
+
+;; Kinds of a patch, for the cases whose fragments are a whole region.
+(def- kinds ((p lc/LivePatch)) -> any
+  (match p ((lc/LivePatchResync) 'resync) ((lc/LivePatchOps ops _) (kinds-of ops nil))))
+(def- kinds-of ((ops (list lc/LiveOp)) (acc (list any))) -> (list any)
+  (if (null ops) (reverse acc)
+    (kinds-of (cdr ops)
+      (cons (match (car ops)
+              ((lc/PatchRemove k) (list 'remove k)) ((lc/PatchReplace k _) (list 'replace k))
+              ((lc/PatchAppend k _) (list 'append k)) ((lc/PatchPrepend k _) (list 'prepend k))
+              ((lc/PatchSetAttr k _) (list 'attrs k)) ((lc/PatchRegion k _) (list 'update k))) acc))))
+
+;; Markup of generated list slots, spelled the way the applier needs it.
+(def- expect-lis ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (expect-lis (fx+ i 1) n (cat acc "<li id=\"u-lv-b" (str i) "\">item " (str i) "</li>"))))
+
+;; Rendering and the grammar that refuses trees a browser couldn't apply.
+(def- renders () -> str
+  (let ((td (html/html-sb-finish (html/html-sb-close (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'td) "a")))))
+    (cat (w/check "live render: structural ids and escaping"
+           (outcome (tree2 (list "a" "b") (list "s") nil))
+           (list 'ok (cat "<ul id=\"u-lv-l\"><li id=\"u-lv-a\">a</li><li id=\"u-lv-b\">b</li></ul>"
+                          "<div id=\"u-lv-side\"><div id=\"u-lv-s\">s</div></div>")))
+      (w/check "live render: text can't break out of its slot"
+        (outcome (lc/make-livetree (list (region "a" 'ul (list (slot "x" 'li "<script>&\"'"))))))
+        (list 'ok "<ul id=\"u-lv-a\"><li id=\"u-lv-x\">&lt;script&gt;&amp;&quot;&#x27;</li></ul>"))
+      (w/check "live render: a table gets its content node"
+        (outcome (lc/make-livetree (list (region "rows" 'table (list (lc/make-livefragment "r1" 'tr nil td))))))
+        (list 'ok "<table id=\"u-lv-rows\"><tbody><tr id=\"u-lv-r1\"><td>a</td></tr></tbody></table>"))
+      (w/check "live render: illegal trees say why"
+        (list (outcome (lc/make-livetree (list (region "a" 'div (list (slot "x" 'li "x"))))))
+              (outcome (lc/make-livetree (list (region "a" 'div (list (slot "a" 'div "x"))))))
+              (outcome (lc/make-livetree (list (region "A" 'div nil))))
+              (outcome (lc/make-livetree (list (region "a" 'p nil))))
+              (outcome (lc/make-livetree
+                         (list (lc/make-liveregion "a" 'div (list (lc/LOn 'click "nope")) nil)))))
+        (list (list 'err 500 "slot tag li refused under div")
+              (list 'err 500 "invalid or duplicate key a")
+              (list 'err 500 "invalid or duplicate key A")
+              (list 'err 500 "region tag p refused")
+              (list 'err 500 "region a: attribute names an action or field outside the schema")))
+      (w/check "live render: 512 slots whole, and one more refused"
+        (list (lc/livesnap-html (snap (lc/make-livetree (list (region "l" 'ul (slots-n "b" 0 512 'li nil))))))
+              (outcome (lc/make-livetree (list (region "a" 'div (slots-n "s" 0 300 'div nil))
+                                               (region "b" 'div (slots-n "t" 0 213 'div nil))))))
+        (list (cat "<ul id=\"u-lv-l\">" (expect-lis 0 512 "") "</ul>") (list 'err 500 "more than 512 slots"))))))
+
+;; The keyed diff: each shape keeps the smallest operation that the applier can run in order.
+(def- diffs () -> str
+  (let* ((base (snap (tree2 (list "a" "b" "c") (list "s") nil)))
+         (d (lambda ((t0 lc/LiveTree)) -> any (patch-of (ld/live-diff-snaps base (snap t0)) nil)))
+         (k (lambda ((t0 lc/LiveTree)) -> any (kinds (ld/live-diff-snaps base (snap t0))))))
+    (cat (w/check "live diff: no change is no operation"
+           (d (tree2 (list "a" "b" "c") (list "s") nil)) nil)
+      (w/check "live diff: an edit replaces one slot"
+        (d (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "a") (slot "b" 'li "B!") (slot "c" 'li "c")))
+                                   (region "side" 'div (divs (list "s") nil)))))
+        (list (list 'replace "b" "<li id=\"u-lv-b\">B!</li>")))
+      (w/check "live diff: appends, prepends and removes"
+        (list (d (tree2 (list "a" "b" "c" "d") (list "s") nil))
+              (d (tree2 (list "z" "a" "b" "c") (list "s") nil))
+              (d (tree2 (list "a" "c") (list "s") nil)))
+        (list (list (list 'append "l" "<li id=\"u-lv-d\">d</li>"))
+              (list (list 'prepend "l" "<li id=\"u-lv-z\">z</li>"))
+              (list (list 'remove "b"))))
+      (w/check "live diff: an attribute change doesn't resend the body"
+        (list (d (lc/make-livetree
+                   (list (region "l" 'ul (list (slot "a" 'li "a")
+                                               (lc/make-livefragment "b" 'li (list (lc/LAttr 'class "done")) (txt "b"))
+                                               (slot "c" 'li "c")))
+                         (region "side" 'div (divs (list "s") nil)))))
+              (k (tree2 (list "a" "b" "c") (list "s") (list (lc/LAttr 'class "big")))))
+        (list (list (list 'attrs "b" "<li id=\"u-lv-b\" class=\"done\"></li>")) (list (list 'attrs "l"))))
+      (w/check "live diff: reorders and moves widen the operation"
+        (list (k (tree2 (list "c" "a" "b") (list "s") nil))
+              (k (tree2 (list "a" "m" "b" "c") (list "s") nil))
+              (k (tree2 (list "a" "b") (list "s" "c") nil))
+              (k (lc/make-livetree (list (region "l" 'ul (lis (list "a") nil)))))
+              (k (tree2 (list "b" "a" "c") (list "s") (list (lc/LAttr 'class "big")))))
+        (list (list (list 'update "l")) (list (list 'update "l")) (list (list 'update ""))
+              (list (list 'update "")) (list (list 'attrs "l") (list 'update "l"))))
+      (w/check "live diff: a mixed edit keeps applier order"
+        (k (lc/make-livetree (list (region "l" 'ul (list (slot "a" 'li "A") (slot "c" 'li "c") (slot "d" 'li "d")))
+                                   (region "side" 'div (divs (list "s") nil)))))
+        (list (list 'remove "b") (list 'replace "a") (list 'append "l"))))))
+
+;; Budgets: 64 edits stay a patch, 65 collapse, and a render that can't be framed resyncs.
+(def- budgets () -> str
+  (let* ((edit (lambda ((n i64)) -> lc/LivePatch
+                 (ld/live-diff-snaps (snap (lc/make-livetree (list (region "l" 'div (slots-n "k" 0 n 'div nil)))))
+                                    (snap (lc/make-livetree (list (region "l" 'div (slots-n "k" 0 n 'span nil))))))))
+         (big0 (snap (lc/make-livetree (list (region "l" 'ul (slots-n "b" 0 512 'li nil))))))
+         (big1 (snap (lc/make-livetree (list (region "l" 'ul (cons (slot "b0" 'li "edited") (slots-n "b" 1 512 'li nil)))))))
+         (big2 (snap (lc/make-livetree (list (region "l" 'ul (reverse (slots-n "b" 0 512 'li nil))))))))
+    (cat (w/check "live budget: 64 edits stay 64 operations"
+           (list (ld/live-patch-op-count (edit 64)) (car (kinds (edit 64))))
+           (list 64 (list 'replace "k0")))
+      (w/check "live budget: 65 edits collapse to one update"
+        (kinds (edit 65)) (list (list 'update "l")))
+      (w/check "live budget: 512 slots still diff by key"
+        (list (patch-of (ld/live-diff-snaps big0 big1) nil) (kinds (ld/live-diff-snaps big0 big2)))
+        (list (list (list 'replace "b0" "<li id=\"u-lv-b0\">edited</li>")) (list (list 'update "l"))))
+      (w/check "live budget: declared caps"
+        (list (lc/LIVE-MAX-REGIONS) (lc/LIVE-MAX-SLOTS) (lc/LIVE-MAX-PATCH-OPS) (lc/LIVE-MAX-PATCH-BYTES))
+        (list 16 512 64 262144)))))
+
+;; Event with an incarnation, action id and sequence.
+(def- ev ((inst str) (aid str) (sq i64)) -> lc/LiveEvent
+  (lc/make-liveevent inst aid sq "add" (list (cons "title" "x"))))
+
+;; Admission and schema checks as plain data.
+(def- admit-of ((a lc/LiveAdmit)) -> any
+  (match a ((lc/AdmitRun) 'run) ((lc/AdmitCached e s) (list 'cached e s))
+    ((lc/AdmitStale e) (list 'stale e)) ((lc/AdmitWrongInst) 'wrong-inst)))
+(def- checked ((e lc/LiveEvent)) -> any
+  (match (lc/live-event-check (schema) e)
+    ((res/Ok _) 'ok) ((res/Err x) (list 'err (lc/live-err-status x) (lc/live-err-msg x)))))
+
+;; State after committing n more actions.
+(def- commit-n ((st lc/LiveState) (e i64) (n i64)) -> lc/LiveState
+  (if (fx<= n 0) st
+    (commit-n (lc/live-state-commit st (lc/live-snap-empty) e e
+                (cat "c" (sub "000000000000000" (len (str e)) 15) (str e))) (fx+ e 1) (fx- n 1))))
+
+;; Events: the schema is checked before admission, and only the next sequence runs.
+(def- events () -> str
+  (let* ((inst "0123456789abcdef")
+         (st0 (lc/make-livestate 0 0 0 (lc/live-snap-empty) (lc/make-livebinding "t" 7 1 inst) nil))
+         (st1 (lc/live-state-commit st0 (lc/live-snap-empty) 2 1 "aaaaaaaaaaaaaaaa"))
+         (st17 (commit-n st1 2 17)))
+    (cat (w/check "live events: schema refusals carry their status"
+           (list (checked (ev inst "fedcba9876543210" 1))
+                 (checked (lc/make-liveevent inst "fedcba9876543210" 1 "nope" nil))
+                 (checked (lc/make-liveevent inst "fedcba9876543210" 1 "add"
+                                             (list (cons "title" "a") (cons "title" "b"))))
+                 (checked (lc/make-liveevent inst "fedcba9876543210" 1 "pick"
+                                             (list (cons "color" "green") (cons "on" "true"))))
+                 (checked (lc/make-liveevent inst "fedcba9876543210" 1 "toggle"
+                                             (list (cons "id" "9007199254740992")))))
+           (list 'ok (list 'err 422 "unknown action") (list 'err 422 "bad field title")
+                 (list 'err 422 "bad field color") (list 'err 422 "bad field id")))
+      (w/check "live events: admission order"
+        (list (admit-of (lc/live-event-admit st0 inst (ev inst "aaaaaaaaaaaaaaaa" 1)))
+              (admit-of (lc/live-event-admit st1 inst (ev "ffffffffffffffff" "aaaaaaaaaaaaaaaa" 2)))
+              (admit-of (lc/live-event-admit st1 inst (ev inst "aaaaaaaaaaaaaaaa" 99)))
+              (admit-of (lc/live-event-admit st1 inst (ev inst "bbbbbbbbbbbbbbbb" 1)))
+              (admit-of (lc/live-event-admit st1 inst (ev inst "bbbbbbbbbbbbbbbb" 3)))
+              (admit-of (lc/live-event-admit st1 inst (ev inst "bbbbbbbbbbbbbbbb" 2))))
+        (list 'run 'wrong-inst (list 'cached 1 2) (list 'stale 1) (list 'stale 1) 'run))
+      (w/check "live events: the replay cache keeps sixteen"
+        (list (len (lc/livestate-aids st17)) (lc/livestate-ev st17)
+              (admit-of (lc/live-event-admit st17 inst (ev inst "aaaaaaaaaaaaaaaa" 2))))
+        (list 16 18 (list 'stale 18))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (renders) (diffs) (budgets) (events))))

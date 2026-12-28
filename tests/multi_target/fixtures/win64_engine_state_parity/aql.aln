@@ -1,0 +1,184 @@
+;;; AlienQL over the columnar warehouse (dw.aql parsing, binding and executing dw.column tables).
+;;; A small table carries the rows whose answers fit in a line, and a generated table of 4000 rows
+;;; carries the aggregates this program folds from its own generator before it asks the engine.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import es_show :as w)
+
+;; Schema with no primary key, stopping the program when the warehouse refuses it.
+(def- schema ((n str) (cols (list s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema n (s/dw-pvec-from-list cols) (pvec-empty))
+    ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+
+;; Rows of values as the pvecs the column builder takes.
+(def- pvec-rows ((rs (list (list s/DwVal))) (acc (list (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (null rs) (s/dw-pvec-from-list (reverse acc)) (pvec-rows (cdr rs) (cons (s/dw-pvec-from-list (car rs)) acc))))
+
+;; Orders: four rows, one amount missing, one customer with no dimension row.
+(def- orders () -> (list (list s/DwVal))
+  (list (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 100) (s/DwValStr "vip"))
+        (list (s/DwValI64 2) (s/DwValI64 10) (s/DwValI64 30) (s/DwValNull))
+        (list (s/DwValI64 3) (s/DwValI64 20) (s/DwValNull) (s/DwValStr "x"))
+        (list (s/DwValI64 4) (s/DwValI64 30) (s/DwValI64 7) (s/DwValStr "vip"))))
+
+;; Generated row i: a key, one of ten customers, an amount that is missing every seventh row, and a
+;; double that stays exact in binary so a sum has one right answer.
+(def- big-row ((i i64)) -> (list s/DwVal)
+  (list (s/DwValI64 i) (s/DwValI64 (fxmod i 10))
+        (if (fx= (fxmod i 7) 0) (s/DwValNull) (s/DwValI64 (fxmod (fx* i 37) 500)))
+        (s/DwValF64 (* (f64 (fxmod i 16)) 0.5))))
+
+;; Generated rows below n.
+(def- big-rows ((i i64) (n i64) (acc (list (list s/DwVal)))) -> (list (list s/DwVal))
+  (if (fx>= i n) (reverse acc) (big-rows (fx+ i 1) n (cons (big-row i) acc))))
+
+;; What the generator says about rows below n: count, present amounts, their sum and extremes, and
+;; the sum of the doubles. This walks the generator, never the table.
+(def- expect ((i i64) (n i64) (present i64) (total i64) (lo i64) (hi i64) (dbl f64)) -> (list any)
+  (if (fx>= i n) (list n present total lo hi dbl)
+    (let* ((missing (fx= (fxmod i 7) 0)) (a (fxmod (fx* i 37) 500)) (d (+ dbl (* (f64 (fxmod i 16)) 0.5))))
+      (if missing (expect (fx+ i 1) n present total lo hi d)
+        (expect (fx+ i 1) n (fx+ present 1) (fx+ total a)
+          (if (or (fx= present 0) (fx< a lo)) a lo) (if (fx> a hi) a hi) d)))))
+
+;; Rows of one customer of the generated table, and their amount sum, from the generator.
+(def- expect-cust ((i i64) (n i64) (cust i64) (count i64) (total i64)) -> (list any)
+  (cond
+    ((fx>= i n) (list cust count total))
+    ((not (fx= (fxmod i 10) cust)) (expect-cust (fx+ i 1) n cust count total))
+    ((fx= (fxmod i 7) 0) (expect-cust (fx+ i 1) n cust (fx+ count 1) total))
+    (t (expect-cust (fx+ i 1) n cust (fx+ count 1) (fx+ total (fxmod (fx* i 37) 500))))))
+
+;; Every customer's expected group, in key order.
+(def- expect-groups ((cust i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= cust 10) (reverse acc) (expect-groups (fx+ cust 1) n (cons (expect-cust 0 n cust 0 0) acc))))
+
+;; The three tables.
+(def- tabs () -> (map str c/DwTable)
+  (let* ((sb (s/dw-sbbf-make-table))
+         (o (schema "orders" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "cust" (s/DwI64) nil)
+                                    (s/make-dwcoldef "amt" (s/DwI64) t) (s/make-dwcoldef "tag" (s/DwStrDict) t))))
+         (u (schema "cust" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "reg" (s/DwStrDict) nil))))
+         (b (schema "big" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "cust" (s/DwI64) nil)
+                                 (s/make-dwcoldef "amt" (s/DwI64) t) (s/make-dwcoldef "x" (s/DwF64) nil)))))
+    (map-put (map-put (map-put (make-map)
+                        "orders" (c/dw-build-table-from-rows sb o (pvec-rows (orders) nil) 0))
+               "cust" (c/dw-build-table-from-rows sb u
+                        (pvec-rows (list (list (s/DwValI64 10) (s/DwValStr "eu"))
+                                         (list (s/DwValI64 20) (s/DwValStr "us"))) nil) 0))
+      "big" (c/dw-build-table-from-rows sb b (pvec-rows (big-rows 0 4000 nil) nil) 0))))
+
+;; One warehouse value as a plain one, with a missing value named rather than dropped.
+(def- plain ((v s/DwVal)) -> any
+  (match v ((s/DwValNull) 'null) ((s/DwValI64 x) x) ((s/DwValF64 x) x) ((s/DwValStr x) x) ((s/DwValBool x) x)
+    (_ (s/dw-val-to-str v))))
+
+;; One result row.
+(def- row-of ((r (pvec s/DwVal)) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (pvec-len r)) (reverse acc) (row-of r (fx+ i 1) (cons (plain (pvec-ref r i)) acc))))
+
+;; Result rows in the order the engine gave them.
+(def- rows-of ((rs (list (pvec s/DwVal))) (acc (list any))) -> (list any)
+  (if (null rs) (reverse acc) (rows-of (cdr rs) (cons (row-of (car rs) 0 nil) acc))))
+
+;; Column names of a result.
+(def- names-of ((r aql/DwAqlResult) (i i64) (acc (list str))) -> (list str)
+  (let ((ns (aql/dwaqlresult-col-names r)))
+    (if (fx>= i (pvec-len ns)) (reverse acc) (names-of r (fx+ i 1) (cons (pvec-ref ns i) acc)))))
+
+;; Answer to a query as names beside rows, or the whole warehouse error.
+(def- q ((t (map str c/DwTable)) (x str)) -> any
+  (match (aql/dw-aql-query (s/dw-default-config) t x)
+    ((res/Ok r) (list 'ok (names-of r 0 nil) (rows-of (aql/dwaqlresult-rows r) nil)))
+    ((res/Err e) (list 'err (s/dw-err-msg e)))))
+
+;; Rows only, for the generated table where the names are checked once.
+(def- q-rows ((t (map str c/DwTable)) (x str)) -> any
+  (match (aql/dw-aql-query (s/dw-default-config) t x)
+    ((res/Ok r) (rows-of (aql/dwaqlresult-rows r) nil))
+    ((res/Err e) (list 'err (s/dw-err-msg e)))))
+
+;; Scans: predicates, three-valued logic, expressions, ordering and limits.
+(def- scans ((t (map str c/DwTable))) -> str
+  (cat (w/check "aql scan: a predicate drops the missing amount"
+         (q t "(query :from orders :where (>= amt 30) :select (id amt) :order ((desc 1)))")
+         (list 'ok (list "id" "amt") (list (list 1 100) (list 2 30))))
+    (w/check "aql scan: missing is a value you can ask for"
+      (q t "(query :from orders :where (is-null amt) :select (id tag))")
+      (list 'ok (list "id" "tag") (list (list 3 "x"))))
+    (w/check "aql scan: text matching ignores case only when asked"
+      (list (q-rows t "(query :from orders :where (ilike tag \"%VI%\") :select (id) :order ((asc 0)))")
+            (q-rows t "(query :from orders :where (like tag \"%VI%\") :select (id))"))
+      (list (list (list 1) (list 4)) nil))
+    (w/check "aql scan: an expression keeps missing values missing"
+      (q-rows t "(query :from orders :select ((as (+ amt 1) p)) :order ((asc 0)))")
+      (list (list 8) (list 31) (list 101) (list 'null)))
+    (w/check "aql scan: order then limit"
+      (q-rows t "(query :from orders :select (id) :order ((desc 0)) :limit 2)")
+      (list (list 4) (list 3)))
+    (w/check "aql scan: a conjunction of a range and a tag"
+      (q-rows t "(query :from orders :where (and (>= amt 7) (< amt 100)) :select (id amt) :order ((asc 0)))")
+      (list (list 2 30) (list 4 7)))))
+
+;; Aggregates over missing values, then over the generated table against the generator's own fold.
+(def- aggregates ((t (map str c/DwTable))) -> str
+  (cat (w/check "aql aggregate: a group of missing amounts sums to missing"
+         (q t "(query :from orders :group (cust) :select ((count *) (count amt) (sum amt) (min amt) (max amt)) :order ((asc 0)))")
+         (list 'ok (list "cust" "count" "count" "sum" "min" "max")
+               (list (list 10 2 2 130 30 100) (list 20 1 0 'null 'null 'null) (list 30 1 1 7 7 7))))
+    (w/check "aql aggregate: distinct tags and a scaled sum"
+      (q-rows t "(query :from orders :select ((count *) (count-distinct tag) (sum (* amt 2))))")
+      (list (list 4 2 274)))
+    (w/check "aql aggregate: grouping by text keeps the missing group"
+      (q-rows t "(query :from orders :group (tag) :select ((count *)) :order ((asc 0)))")
+      (list (list "vip" 2) (list "x" 1) (list 'null 1)))
+    (w/check "aql aggregate: 4000 generated rows"
+      (q-rows t "(query :from big :select ((count *) (count amt) (sum amt) (min amt) (max amt) (sum x)))")
+      (list (expect 0 4000 0 0 0 0 0.0)))
+    (w/check "aql aggregate: ten generated groups"
+      (q-rows t "(query :from big :group (cust) :select ((count *) (sum amt)) :order ((asc 0)))")
+      (expect-groups 0 4000 nil))
+    (w/check "aql aggregate: a filtered generated count"
+      (q-rows t "(query :from big :where (is-null amt) :select ((count *)))")
+      (list (list 572)))))
+
+;; Joins, including the customer nobody has a dimension row for.
+(def- joins ((t (map str c/DwTable))) -> str
+  (cat (w/check "aql join: inner keeps matched orders"
+         (q t "(query :from orders :join ((inner cust :on (= orders.cust cust.id))) :select (orders.id cust.reg) :order ((asc 0)))")
+         (list 'ok (list "orders.id" "cust.reg") (list (list 1 "eu") (list 2 "eu") (list 3 "us"))))
+    (w/check "aql join: left keeps the unmatched order as missing"
+      (q-rows t "(query :from orders :join ((left cust :on (= orders.cust cust.id))) :select (orders.id cust.reg) :order ((asc 0)))")
+      (list (list 1 "eu") (list 2 "eu") (list 3 "us") (list 4 'null)))
+    (w/check "aql join: grouping the joined rows by region"
+      (q-rows t "(query :from orders :join ((inner cust :on (= orders.cust cust.id))) :group (cust.reg) :select ((count *) (sum orders.amt)) :order ((asc 0)))")
+      (list (list "eu" 2 130) (list "us" 1 'null)))))
+
+;; A parsed query as plain nested lists, keeping atoms, strings and numbers apart.
+(def- sexp-of ((x aql/AqlSexp)) -> any
+  (match x ((aql/SAtom a) (list 'atom a)) ((aql/SStr a) (list 'str a)) ((aql/SInt a) (list 'int a))
+    ((aql/SFlt a) (list 'flt a)) ((aql/SList xs) (sexps-of xs nil))))
+
+;; A list of parsed forms.
+(def- sexps-of ((xs (list aql/AqlSexp)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (sexps-of (cdr xs) (cons (sexp-of (car xs)) acc))))
+
+;; Refusals: the parser, the binder and an unknown function each say what they refused.
+(def- refusals ((t (map str c/DwTable))) -> str
+  (cat (w/check "aql refusals: unknown table"
+         (q t "(query :from nope :select (id))") (list 'err "corrupt: unknown AQL table: nope"))
+    (w/check "aql refusals: unknown column"
+      (q t "(query :from orders :select (nope))") (list 'err "corrupt: unknown AQL column: nope"))
+    (w/check "aql refusals: unterminated query"
+      (q t "(query :from") (list 'err "corrupt: unterminated AQL list"))
+    (w/check "aql refusals: the parsed shape of a query"
+      (match (aql/dw-aql-parse-sexp "(query :from orders :limit 3)")
+        ((res/Ok x) (list 'ok (sexp-of x))) ((res/Err e) (list 'err (s/dw-err-msg e))))
+      (list 'ok (list (list 'atom "query") (list 'atom ":from") (list 'atom "orders") (list 'atom ":limit") (list 'int 3))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((t (tabs))) (w/finish (cat (scans t) (aggregates t) (joins t) (refusals t)))))
