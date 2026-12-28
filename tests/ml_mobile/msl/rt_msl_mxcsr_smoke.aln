@@ -4,16 +4,13 @@
 ;;; The mode runs on an isolated native actor thread. Shader lanes inherit its MXCSR.
 
 (import rt_msl_common :as mc)
+(import rt_msl_dispatch :as msl)
 
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
 (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
 (extern-c x-fenv-read "ampk_fenv_read" ((ctrl c-ptr) (status c-ptr)) -> void)
-(extern-c x-emu-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
-(extern-c x-emu-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
-                                     (gx u32) (gy u32) (tx u32)) -> void)
 (extern-c x-emu-div "emu_f32_div" ((a u32) (b u32)) -> u32)
 (extern-c x-emu-sqrt "emu_f32_sqrt" ((a u32)) -> u32)
-(extern-c x-divergences "emu_divergences" () -> u32)
 
 ;; Change only this worker thread's MXCSR during a shader call and restore the saved environment.
 (def- with-mxcsr ((mxcsr i64) (work (fn () i64 !ffi))) -> i64 !ffi
@@ -30,12 +27,12 @@
 
 ;; Shader lanes start with the pthread creator's MXCSR.
 (def- x-mx-probe ((mxcsr i64) (ctrl int) (in-u int) (out-u int) (pa int) (gx i64) (tx i64)) -> i64 !ffi
-  (with-mxcsr mxcsr (lambda () (x-emu-probe ctrl in-u out-u pa gx tx) 0)))
+  (with-mxcsr mxcsr (lambda () (msl/dispatch-probe ctrl in-u out-u pa gx tx) 0)))
 
 ;; Keep the mode installed until the dispatch has joined all its shader lanes.
 (def- x-mx-op ((mxcsr i64) (kind i64) (slab int) (wb int) (aux int) (a int) (gx i64) (gy i64) (tx i64))
   -> i64 !ffi
-  (with-mxcsr mxcsr (lambda () (x-emu-op kind slab wb aux a gx gy tx) 0)))
+  (with-mxcsr mxcsr (lambda () (msl/dispatch-op kind slab wb aux a gx gy tx) 0)))
 
 ;; Sweep the same scalar shader entry points as strict emulation under the worker's active MXCSR.
 (def- sweep-div ((di int) (out int) (i i64) (n i64)) -> i64 !ffi
@@ -281,7 +278,9 @@
 (def- mode-worker ((host (pid i64)) (mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi !actors)
   (let ((saved (mc/c-calloc 16)))
     (x-fenv-enter saved)
-    (let ((rc (run-hw-mode mxcsr expect-daz)))
+    (let* ((mode-rc (run-hw-mode mxcsr expect-daz))
+           (rc (if (fx= (msl/divergences) 0) mode-rc
+                 (progn (print-err "[FAIL] hw mxcsr barrier divergence") 1))))
       (x-fenv-leave saved)
       (mc/c-free saved)
       (send host rc)
@@ -305,7 +304,6 @@
            (cond
              ((not (fx= (check-mode host 40896 t) 0)) 1)
              ((not (fx= (check-mode host 40832 nil) 0)) 1)
-             ((not (fx= (x-divergences) 0)) (print-err "[FAIL] hw mxcsr barrier divergence") 1)
              (t
               (print "AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)")
               0))))

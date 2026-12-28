@@ -1,8 +1,8 @@
 ;;; tests/ml_mobile/harness/rt_format_core.aln -- Shared Pure-Alien structural format & plan validator
 ;;; harness core (tests/ml_mobile/test_format.aln, test_plan.aln, tests/tooling/run_sanitizers_test.aln).
-;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32. format_bridge.c pins the C ABI, and each
+;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32. mlm_abi_pins.aln pins the C ABI, and each
 ;;; entry point supplies plan-fn (ampk_validate_plan_full, which takes a size_t) and the staging storage: guard pages
-;;; from rt_format_harness.aln on native targets, a static arena from rt_format_wasm.aln on Wasm32.
+;;; from rt_format_harness.aln on native targets, a scratch arena from rt_format_wasm.aln on Wasm32.
 
 (module rt_format_core
   (export format-run-buf replay-loop make-FhState FhState-has-guards FhState-work
@@ -12,15 +12,15 @@
   (extern-c x-val-prefix "ampk_validate_prefix" ((pre c-ptr) (obs u64) (w32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-val-tensors "ampk_validate_tensors" ((ten c-ptr) (tlen u64) (pi c-ptr) (diag c-ptr)) -> i32)
 
-  ;; Pinned prefix capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
+  ;; Pinned prefix capacity.
   (def k-prefix-cap () -> i64 1152)
-  ;; Pinned TENSORS section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
+  ;; Pinned TENSORS section capacity.
   (def k-tensors-cap () -> i64 1064976)
-  ;; Pinned PLAN section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
+  ;; Pinned PLAN section capacity.
   (def k-plan-cap () -> i64 6291600)
-  ;; Pinned MEMPLAN section capacity (verified by _Static_assert in tests/ml_mobile/harness/format_bridge.c).
+  ;; Pinned MEMPLAN section capacity.
   (def k-memplan-cap () -> i64 33040)
-  ;; sizeof(ampk_prefix_info) and sizeof(ampk_diag), equal on LP64 and ILP32 (pinned in format_bridge.c).
+  ;; sizeof(ampk_prefix_info) and sizeof(ampk_diag), equal on LP64 and ILP32 (pinned in mlm_abi_pins.aln).
   (def k-pi-size () -> i64 576)
   (def k-diag-size () -> i64 16)
   ;; Pinned plan-validation workspace capacity (4 MiB).

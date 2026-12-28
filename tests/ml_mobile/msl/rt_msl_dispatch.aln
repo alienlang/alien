@@ -1,0 +1,96 @@
+;;; Host launcher shared by the strict, software FTZ and hardware MXCSR drivers.
+
+(module rt_msl_dispatch
+  (export dispatch-op dispatch-probe divergences reset-divergences)
+  (import rt_msl_common :as mc)
+
+  (extern-c group-size "emu_group_size" () -> i64)
+  (extern-c group-init "emu_group_init" ((group c-ptr) (policy c-ptr) (kind i64)
+                                        (out c-ptr) (in c-ptr) (aux c-ptr) (args c-ptr)
+                                        (x i64) (y i64) (width i64)) -> i64)
+  (extern-c group-release "emu_group_release" ((group c-ptr) (launch i64)) -> i64)
+  (extern-c group-destroy "emu_group_destroy" ((group c-ptr)) -> i64)
+  (extern-c policy-address "emu_software_policy" () -> c-ptr)
+  (extern-c lane-entry "emu_lane_entry" () -> c-ptr)
+  (extern-c thread-create "pthread_create" ((thr c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+  (extern-c thread-join "pthread_join" ((thr u64) (ret c-ptr)) -> i32)
+
+  ;; The native group records one divergence per failed group under its mutex.
+  (def divergences () -> i64 !ffi (ffi-read-u32 (policy-address) 16))
+
+  ;; Reset the caller's count before a divergence canary.
+  (def reset-divergences () -> i64 !ffi (ffi-write-u64 (policy-address) 16 0) 0)
+
+  ;; 32-byte native lane context followed by an eight-byte pthread handle.
+  (def- lane-record ((lanes int) (lane i64)) -> int !ffi
+    (ffi-ptr-add lanes (fx* lane 40)))
+
+  ;; Workers wait at the launch gate until every lane has a pthread.
+  (def- start-lanes ((group int) (lanes int) (entry int) (cfg i64) (lane i64) (width i64)) -> i64 !ffi
+    (if (fx= lane width)
+      lane
+      (let ((record (lane-record lanes lane)))
+        (ffi-write-ptr record 0 group)
+        (ffi-write-u64 record 8 lane)
+        (ffi-write-u64 record 16 0)
+        (ffi-write-u64 record 24 cfg)
+        (let ((rc (thread-create (ffi-ptr-add record 32) 0 entry record)))
+          (if (fx= rc 0) (start-lanes group lanes entry cfg (fx+ lane 1) width) lane)))))
+
+  ;; Read event counts only after each worker has relinquished its record.
+  (def- join-lanes ((lanes int) (lane i64) (started i64) (events int)) -> int !ffi
+    (if (fx= lane started)
+      events
+      (let* ((record (lane-record lanes lane))
+             (rc (thread-join (ffi-read-u64 record 32) 0)))
+        (if (fx= rc 0)
+          (join-lanes lanes (fx+ lane 1) started (+ events (ffi-read-u64 record 16)))
+          (error (cat "[FAIL] shader lane join failed: " (str rc)))))))
+
+  ;; Cancel and drain a partial launch before freeing its group and reporting failure.
+  (def- run-group ((kind i64) (out int) (in int) (aux int) (args int) (x i64) (y i64)
+                   (width i64) (lanes int) (entry int) (policy int)) -> i64 !ffi
+    (let ((group (mc/c-calloc (group-size))))
+      (if (not (fx= (group-init group policy kind out in aux args x y width) 0))
+        (progn (mc/c-free group) (error "[FAIL] shader group initialization failed"))
+        (let* ((started (start-lanes group lanes entry (ffi-read-u32 policy 8) 0 width))
+               (complete (fx= started width)))
+          (group-release group (if complete 1 -1))
+          (let ((events (join-lanes lanes 0 started (ffi-read-u64 policy 0))))
+            (group-destroy group)
+            (mc/c-free group)
+            (if complete
+              (progn (ffi-write-u64 policy 0 events) 0)
+              (error (cat "[FAIL] threadgroup launch failed after " (str started) " of " (str width) " lanes"))))))))
+
+  ;; Keep groups ordered, with x varying fastest. The embedded shader has static group scratch.
+  (def- run-groups ((kind i64) (out int) (in int) (aux int) (args int)
+                    (gx i64) (gy i64) (width i64) (lanes int) (entry int) (policy int)
+                    (x i64) (y i64)) -> i64 !ffi
+    (cond
+      ((fx>= y gy) 0)
+      ((fx>= x gx) (run-groups kind out in aux args gx gy width lanes entry policy 0 (fx+ y 1)))
+      (t (run-group kind out in aux args x y width lanes entry policy)
+         (run-groups kind out in aux args gx gy width lanes entry policy (fx+ x 1) y))))
+
+  ;; Reuse the lane records after each group has joined.
+  (def- run-grid ((kind i64) (out int) (in int) (aux int) (args int)
+                  (gx i64) (gy i64) (width i64)) -> i64 !ffi
+    (if (or (fx< width 1) (fx> width 256))
+      (error (cat "[FAIL] invalid threadgroup width " (str width)))
+      (let ((lanes (mc/c-calloc (fx* width 40))))
+        (run-groups kind out in aux args gx gy width lanes (lane-entry) (policy-address) 0 0)
+        (mc/c-free lanes))))
+
+  ;; Operation dispatchers use a one-dimensional grid except for the matmul kernels.
+  (def dispatch-op ((kind i64) (slab int) (wb int) (aux int) (args int)
+                    (gx i64) (gy i64) (width i64)) -> i64 !ffi
+    (cond
+      ((fx= kind (mc/k-disp-div-canary)) (run-grid kind slab wb aux args 1 1 32))
+      ((and (fx>= kind 0) (fx<= kind (mc/k-disp-mm-prefill)))
+       (run-grid kind slab wb aux args gx (if (fx< kind (mc/k-disp-mm-decode)) 1 gy) width))
+      (t 0)))
+
+  ;; The math probe shares the same native lanes and inherits the caller's FP environment.
+  (def dispatch-probe ((ctrl int) (in int) (out int) (args int) (gx i64) (width i64)) -> i64 !ffi
+    (run-grid 12 ctrl in out args gx 1 width)))

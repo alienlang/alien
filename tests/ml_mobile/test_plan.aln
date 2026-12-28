@@ -28,7 +28,7 @@
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "format-nolibc" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
-        (cons "format-wasm" (list "tests/ml_mobile/harness/format_bridge.c" "tests/ml_mobile/harness/harness_wasm.c"
+        (cons "format-wasm" (list "tests/ml_mobile/harness/harness_wasm.c"
                                   "tests/ml_mobile/harness/rt_format_wasm.aln"))
         (cons "view-oracle" (list "tests/ml_mobile/runtime/rt_view.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))

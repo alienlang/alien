@@ -35,7 +35,7 @@
   ;; Random Layout-0 weight buffer, byte size, and updated PRNG state.
   (struct RandBuf (ptr int) (sz i64) (rng i64))
 
-  ;; Standard C11 / libm / libampk direct FFI bindings plus minimal inline forwarders from msl_tg_rt.h.
+  ;; Standard C11 / libm / libampk direct FFI bindings plus minimal inline forwarders from the MSL host bridge.
   (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
   (extern-c x-free "free" ((p c-ptr)) -> void)
   (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
@@ -44,7 +44,7 @@
   (extern-c x-sqrt-f32 "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
   (extern-c x-f32-to-f16 "msl_c_f32_to_f16" ((u u32)) -> u32)
   (extern-c x-f16-to-f32 "msl_c_f16_to_f32" ((h u32)) -> u32)
-  (extern-c x-silu-f32 "msl_c_silu_f32" ((u u32)) -> u32)
+  (extern-c x-silu-f32 "ampk_math_e10_silu_f32" ((u f32)) -> f32)
   (extern-c x-gelu-f32 "ampk_math_e10_gelu_f32" ((u f32) (v i64)) -> f32)
   (extern-c x-expdiff-f32 "ampk_math_e10_expdiff_f32" ((a f32) (b f32)) -> f32)
   (extern-c x-fmax "msl_c_fmax" ((a u32) (b u32)) -> u32)
@@ -89,7 +89,7 @@
   ;; Convert IEEE binary16 bits to binary32 bits.
   (def c-f16-to-f32 ((h i64)) -> i64 !ffi (x-f16-to-f32 h))
   ;; Strict ampk_silu_f32 on binary32 bits.
-  (def c-silu-f32 ((u i64)) -> i64 !ffi (x-silu-f32 u))
+  (def c-silu-f32 ((u i64)) -> i64 !ffi (f64->f32-bits (x-silu-f32 (f32-bits->f64 u))))
   ;; Strict ampk_gelu_f32 on binary32 bits and variant v.
   (def c-gelu-f32 ((u i64) (v i64)) -> i64 !ffi (f64->f32-bits (x-gelu-f32 (f32-bits->f64 u) v)))
   ;; Strict ampk_expdiff_f32 on binary32 bits.

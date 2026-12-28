@@ -4,6 +4,7 @@
 ;;; exact binary64 pre-rounding trace-normal checking against the strict IEEE-754 CPU oracle.
 
 (import rt_msl_common :as mc)
+(import rt_msl_dispatch :as msl)
 
 (extern-c x-policy "emu_software_policy" () -> c-ptr)
 (extern-c x-ftz-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
@@ -12,12 +13,8 @@
 (extern-c x-fma-result "msl_ftz_fma_result" ((cfg i64) (a i64) (b i64) (c i64) (bits i64) (events c-ptr)) -> i64)
 (extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
 (extern-c x-copy-canary "msl_copy_canary" ((a u32) (b u32) (out c-ptr)) -> void)
-(extern-c x-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
-(extern-c x-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
-                                 (gx u32) (gy u32) (tx u32)) -> void)
-(extern-c x-ftz-divs "emu_divergences" () -> u32)
 
-;; The C++ launcher exposes the caller-owned policy counters and flags in TLS.
+;; The host shader adapter exposes the caller-owned policy counters and flags in TLS.
 (def- x-ftz-set ((cfg i64)) -> i64 !ffi
   (ffi-write-i32 (x-policy) 8 cfg)
   0)
@@ -57,7 +54,7 @@
 ;; The native launcher inherits the current policy on each lane.
 (def- x-ftz-probe ((cfg i64) (ctrl int) (in-u int) (out-u int) (pa int) (gx i64) (tx i64)) -> i64 !ffi
   (x-ftz-set cfg)
-  (x-probe ctrl in-u out-u pa gx tx)
+  (msl/dispatch-probe ctrl in-u out-u pa gx tx)
   (x-ftz-set (strict-cfg))
   0)
 
@@ -65,7 +62,7 @@
 (def- x-ftz-op ((cfg i64) (kind i64) (slab int) (wb int) (aux int) (a int) (gx i64) (gy i64) (tx i64))
   -> i64 !ffi
   (x-ftz-set cfg)
-  (x-op kind slab wb aux a gx gy tx)
+  (msl/dispatch-op kind slab wb aux a gx gy tx)
   (x-ftz-set (strict-cfg))
   0)
 
@@ -1064,8 +1061,8 @@
              ((not (fx= (test-class2-directional-witnesses-all36 cfgs) 0)) 1)
              ((not (fx= (car (test-class3-matmul-ftz cfgs (cdr r1))) 0)) 1)
              ((not (fx= (test-class3-adversarial-ftz cfgs) 0)) 1)
-             ((not (fx= (x-ftz-divs) 0))
-              (print-err (cat "[FAIL] ftz oracle barrier divergences=" (str (x-ftz-divs)))) 1)
+             ((not (fx= (msl/divergences) 0))
+              (print-err (cat "[FAIL] ftz oracle barrier divergences=" (str (msl/divergences)))) 1)
              (t
               (print "AMPK_MSL_FTZ_ORACLE_PASSED (36 5-tuple configs: probe+float_rt+class1(div/sqrt/embed/q8/kv/argmax)+class2_trace_normal_0ulp+directional_witnesses+class3_sec53_bounds)")
               0)))))))

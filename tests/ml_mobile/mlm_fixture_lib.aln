@@ -636,7 +636,7 @@
              (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                               (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
-                                                    "-fdata-sections" "-O2" "-c" src "-o" o))) "")))
+                                                    "-fdata-sections" "-DHX_SCRATCH_MAX=(4718592u+7391360u)" "-O2" "-c" src "-o" o))) "")))
         (if (fx= (at c 0) 0) (fmt-wasm-objs cl (cdr srcs) dir pfx (cons o acc)) (cons nil c)))))
 
   ;; Format indexed verdict lines ("idx verdict\n") for a replay slice's expected stdout.
@@ -813,7 +813,7 @@
                               " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                               " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                               " --export=hx_stack_low"
-                              " --export=fh_wasm_arena --export=ampk_validate_plan_full"
+                              " --export=ampk_validate_plan_full"
                               " --export=ampk_validate_prefix --export=ampk_validate_tensors"))))
                   (c (if (fx= (at ca 0) 0)
                        (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp
