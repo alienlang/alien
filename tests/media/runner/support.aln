@@ -1,150 +1,74 @@
 ;;; Shared process, build, record, and step helpers for the media test runner.
 
 (module runner.support
-  (import sh :as sh)
-  (export media-step! clear-media-step! timeout-s timeout-path alien-run words last-byte terminal-record hex64? lines-of show build build-quiet cleared-p pass-skips child-skips count-skips native-quiet dir-files with-ext add-results)
+  (export media-step! clear-media-step! timeout-s timeout-path alien-run
+          words last-byte terminal-record hex64? lines-of show build build-quiet cleared-p
+          pass-skips child-skips count-skips native-quiet dir-files with-ext add-results)
+  (import runner.support_mods.environment :as env)
+  (import runner.support_mods.records :as records)
+  (import runner.support_mods.builds :as builds)
+  (import runner.support_mods.inventory :as inventory)
 
-  ;; Records step in worker's own file under the private step directory a parallel parent assigned
-  ;; this section, when it assigned one. The parent captures this runner's output, so after its 1,500 s kill
-  ;; those files are the only way to say what was running. Every parallel suite child owns its stem's file
-  ;; and the serial chain owns "main", so no worker overwrites another; a worker removes its file when its
-  ;; step ends, which leaves the steps that did not report an end. Returns 0.
-  (def media-step! ((worker str) (step str)) -> i64 (!fs !exec)
-    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
-      (if (and (stringp d) (fx> (len d) 0))
-        (progn (write-file (sh/path-join d (cat worker ".step")) (cat step "\n")) 0)
-        0)))
+  ;; Records the current step for this worker.
+  (def media-step! ((worker str) (step str)) -> i64 (!fs !exec) (env/media-step! worker step))
 
-  ;; Removes worker's step file because its step ended. Returns 0.
-  (def clear-media-step! ((worker str)) -> i64 (!fs !fs-ro !exec)
-    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
-      (if (and (stringp d) (fx> (len d) 0))
-        (progn (sh/rm-rf (sh/path-join d (cat worker ".step"))) 0)
-        0)))
+  ;; Clears the worker's completed step.
+  (def clear-media-step! ((worker str)) -> i64 (!fs !fs-ro !exec) (env/clear-media-step! worker))
 
-  ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
-  (def timeout-s () -> str "600")
+  ;; Returns the per-suite timeout in seconds.
+  (def timeout-s () -> str (env/timeout-s))
 
-  ;; The timeout executable, resolved on PATH ("" when missing; the parent's preflight then fails before any suite).
-  (def timeout-path () -> str (!fs-ro !exec)
-    (let ((p (sh/which "timeout"))) (if (null p) "" p)))
+  ;; Resolves timeout on PATH for child processes.
+  (def timeout-path () -> str (!fs-ro !exec) (env/timeout-path))
 
-  ;; The alien-run binary used for child scripts.
-  (def alien-run () -> str (!exec)
-    (let ((v (sh/getenv "ALIEN_RUN"))) (if (and (stringp v) (fx> (len v) 0)) v "build/alien-run")))
+  ;; Resolves the runner used for child scripts.
+  (def alien-run () -> str (!exec) (env/alien-run))
 
-  ;; Splits a space-separated string into its nonempty fields.
-  (def words ((s str) (pos i64) (acc (list str))) -> (list str)
-    (let ((sp (bytes-find-byte s pos 32)))
-      (if (fx< sp 0)
-        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
-        (words s (fx+ sp 1) (if (fx> sp pos) (cons (sub s pos sp) acc) acc)))))
+  ;; Collects nonempty space-delimited fields.
+  (def words ((s str) (pos i64) (acc (list str))) -> (list str) (records/words s pos acc))
 
-  ;; Last index of byte b in s at or below i, or -1.
-  (def last-byte ((s str) (b i64) (i i64)) -> i64
-    (cond ((fx< i 0) -1) ((fx= (byte s i) b) i) (t (last-byte s b (fx- i 1)))))
+  ;; Searches backward for a byte in a record.
+  (def last-byte ((s str) (b i64) (i i64)) -> i64 (records/last-byte s b i))
 
-  ;; The last nonempty line of s without surrounding quotes.
-  (def terminal-record ((s str)) -> str
-    (let* ((n0 (len s))
-           (n1 (if (and (fx> n0 0) (fx= (byte s (fx- n0 1)) 10)) (fx- n0 1) n0))
-           (nl (last-byte s 10 (fx- n1 1)))
-           (ln (sub s (fx+ nl 1) n1))
-           (a (if (and (fx> (len ln) 0) (fx= (byte ln 0) 34)) 1 0))
-           (b (if (and (fx> (len ln) a) (fx= (byte ln (fx- (len ln) 1)) 34)) (fx- (len ln) 1) (len ln))))
-      (sub ln a b)))
+  ;; Extracts the final child result record.
+  (def terminal-record ((s str)) -> str (records/terminal-record s))
 
-  ;; True when x is 64 lowercase hexadecimal digits.
-  (def hex64? ((x str)) -> bool
-    (and (fx= (len x) 64) (hex-from? x 0)))
+  ;; Validates a lowercase hex digest.
+  (def hex64? ((x str)) -> bool (records/hex64? x))
 
-  ;; True when every character of x from i is a lowercase hexadecimal digit.
-  (def- hex-from? ((x str) (i i64)) -> bool
-    (cond ((fx>= i (len x)) t)
-          ((or (and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (and (fx>= (byte x i) 97) (fx<= (byte x i) 102))) (hex-from? x (fx+ i 1)))
-          (t nil)))
+  ;; Splits child output into lines.
+  (def lines-of ((s str)) -> (list str) (records/lines-of s))
 
-  ;; The lines of s.
-  (def lines-of ((s str)) -> (list str)
-    (lines-loop s 0 nil))
+  ;; Relays a failing child's two output streams.
+  (def show ((out str) (err str)) -> i64 (!io) (records/show out err))
 
-  ;; Splits s at newlines from pos.
-  (def- lines-loop ((s str) (pos i64) (acc (list str))) -> (list str)
-    (let ((nl (bytes-find-byte s pos 10)))
-      (if (fx< nl 0)
-        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
-        (lines-loop s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+  ;; Builds a fresh suite binary with diagnostics.
+  (def build ((alien str) (label str) (flags (list str)) (file str) (bin str) (secs str)) -> i64 (!io !exec !fs-ro !fs) (builds/build alien label flags file bin secs))
 
-  ;; Prints a child's output after a failure.
-  (def show ((out str) (err str)) -> i64 (!io)
-    (progn
-      (if (fx> (len out) 0) (print out) nil)
-      (if (fx> (len err) 0) (print-err err) nil)
-      0))
+  ;; Captures suite build diagnostics without printing.
+  (def build-quiet ((alien str) (flags (list str)) (file str) (bin str) (secs str)) -> (list str) (!exec !fs-ro !fs) (builds/build-quiet alien flags file bin secs))
 
-  ;; Compiles suite file with flags into bin within secs seconds, after deleting any earlier bin; returns 0 on success
-  ;; (exit 0 and a freshly written bin), 1 after printing why.
-  (def build ((alien str) (label str) (flags (list str)) (file str) (bin str) (secs str)) -> i64 (!io !exec !fs-ro !fs)
-    (let ((b (build-quiet alien flags file bin secs)))
-      (cond ((fx= (len (nth 0 b)) 0) (progn (pass-skips (lines-of (nth 1 b))) (pass-skips (lines-of (nth 2 b))) 0))
-            (t (progn (print (cat "[FAIL] " label ": " (nth 0 b))) (show (nth 1 b) (nth 2 b)) 1)))))
+  ;; Confirms a stale build path was cleared.
+  (def cleared-p ((path str)) -> bool (!fs !fs-ro !exec) (builds/cleared-p path))
 
-  ;; build without printing: (problem stdout stderr), where problem is "" when the build exited 0 and freshly wrote bin.
-  (def build-quiet ((alien str) (flags (list str)) (file str) (bin str) (secs str)) -> (list str) (!exec !fs-ro !fs)
-    (if (not (cleared-p bin))
-      (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
-      (let* ((caps (cond
-                     ((equal file "tests/media/r4_simd_test.aln") "io,fs,try")
-                     ((equal file "tests/media/r5_simd_test.aln") "io,try")
-                     ((equal file "tests/media/r5_m1i_jdec_test.aln") "io")
-                     ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
-                     (t "io,fs")))
-             (r (sh/exec-cmd (append (list (timeout-path) secs alien)
-                                     (append flags (list "--strict-types" "--caps" caps "--lib-dir" "lib" "--lib-dir" "tests/media" "--file" file "--bin" bin)))
-                             ""))
-             (rc (at r 0)))
-        (list (cond ((not (= rc 0)) (cat "build failed (rc=" (str rc) ")")) ((not (sh/file-p bin)) (cat "the build exited 0 without writing " bin)) (t ""))
-              (at r 1) (at r 2)))))
+  ;; Relays and counts reported skip lines.
+  (def pass-skips ((ls (list str))) -> i64 (!io) (records/pass-skips ls))
 
-  ;; Deletes path and returns true only when nothing is left at it (a deletion that silently fails, for example in a
-  ;; read-only directory, returns false, so a stale binary or module is never reused).
-  (def cleared-p ((path str)) -> bool (!fs !fs-ro !exec)
-    (progn (sh/rm-rf path) (not (sh/exists-p path))))
+  ;; Relays skips from both child streams.
+  (def child-skips ((r any)) -> i64 (!io) (records/child-skips r))
 
-  ;; Prints every line that starts with [SKIP] (so a successful child's skips reach the parent's count); returns how many.
-  (def pass-skips ((ls (list str))) -> i64 (!io)
-    (cond ((null ls) 0)
-          ((string-eq-at (car ls) 0 "[SKIP]") (progn (print (car ls)) (+ 1 (pass-skips (cdr ls)))))
-          (t (pass-skips (cdr ls)))))
+  ;; Counts skip records in captured output.
+  (def count-skips ((out str) (pos i64) (n i64)) -> i64 (records/count-skips out pos n))
 
-  ;; The [SKIP] lines of both streams of a successful child, printed and counted.
-  (def child-skips ((r any)) -> i64 (!io)
-    (+ (pass-skips (lines-of (at r 1))) (pass-skips (lines-of (at r 2)))))
+  ;; Captures diagnostics from a fresh native build.
+  (def native-quiet ((argv (list str)) (bin str)) -> (list str) (!exec !fs-ro !fs) (builds/native-quiet argv bin))
 
-  ;; Number of lines of out that start with [SKIP].
-  (def count-skips ((out str) (pos i64) (n i64)) -> i64
-    (let ((hit (string-find out "[SKIP]" pos)))
-      (if (fx< hit 0) n (count-skips out (fx+ hit 6) (if (or (fx= hit 0) (fx= (byte out (fx- hit 1)) 10)) (fx+ n 1) n)))))
+  ;; Lists direct directory entries matching the suffix.
+  (def dir-files ((dir str) (ext str)) -> (list str) (!fs-ro !exec) (inventory/dir-files dir ext))
 
-  ;; A native build that must write bin afresh: (problem stdout stderr), where problem is "" only when the earlier bin
-  ;; was removed, the build exited 0, and bin exists afterwards.
-  (def native-quiet ((argv (list str)) (bin str)) -> (list str) (!exec !fs-ro !fs)
-    (if (not (cleared-p bin))
-      (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
-      (let ((r (sh/exec-cmd argv "")))
-        (list (cond ((not (= (at r 0) 0)) (cat "build failed (rc=" (str (at r 0)) ")")) ((not (sh/file-p bin)) (cat "the build exited 0 without writing " bin)) (t ""))
-              (at r 1) (at r 2)))))
+  ;; Builds paths from entries matching the suffix.
+  (def with-ext ((dir str) (ext str) (ns (list str)) (acc (list str))) -> (list str) (inventory/with-ext dir ext ns acc))
 
-  ;; The files of dir ending with ext, as dir/name.
-  (def dir-files ((dir str) (ext str)) -> (list str) (!fs-ro !exec)
-    (let ((r (sh/exec-cmd (list "ls" "-1" dir) ""))) (with-ext dir ext (lines-of (at r 1)) nil)))
-
-  ;; dir/name for each name ending with ext.
-  (def with-ext ((dir str) (ext str) (ns (list str)) (acc (list str))) -> (list str)
-    (cond ((null ns) (reverse acc))
-          ((and (fx> (len (car ns)) (len ext)) (string-eq-at (car ns) (fx- (len (car ns)) (len ext)) ext)) (with-ext dir ext (cdr ns) (cons (cat dir "/" (car ns)) acc)))
-          (t (with-ext dir ext (cdr ns) acc))))
-
-  ;; (failures skips) totals of two phase results.
-  (def add-results ((a (list i64)) (b (list i64))) -> (list i64)
-    (list (+ (nth 0 a) (nth 0 b)) (+ (nth 1 a) (nth 1 b)))))
+  ;; Combines the failure and skip totals from two phases.
+  (def add-results ((a (list i64)) (b (list i64))) -> (list i64) (records/add-results a b))
+)

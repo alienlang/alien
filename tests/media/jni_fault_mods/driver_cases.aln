@@ -1,0 +1,27 @@
+;;; tests/media/jni_fault_mods/driver_cases.aln -- JNI entry points and their valid and out-of-range scalar argument cases.
+
+(module jni_fault_mods.driver_cases
+  (export Scenario Scenario-op Scenario-args scenarios)
+
+  ;; An entry point and its scalar arguments.
+  (defstruct Scenario (op str) (args (vec i64)))
+
+  ;; Every entry point with valid arguments and with each argument just outside its range.
+  (def scenarios () -> (list Scenario)
+    (let ((lo -2147483648) (hi 2147483647))
+      (list (make-Scenario "abi" (vec 0)) (make-Scenario "shutdown" (vec 0)) (make-Scenario "exif" (vec 0))
+            (make-Scenario "decode" (vec 0)) (make-Scenario "decode" (vec 1)) (make-Scenario "decode" (vec 2))
+            (make-Scenario "region" (vec 1 2 3 4)) (make-Scenario "region" (vec -1 0 1 1)) (make-Scenario "region" (vec 0 lo 1 1))
+            (make-Scenario "region" (vec 0 0 0 1)) (make-Scenario "region" (vec 0 0 1 -1)) (make-Scenario "region" (vec hi hi hi hi))
+            (make-Scenario "thumb" (vec 8 9 0)) (make-Scenario "thumb" (vec 65535 65535 1)) (make-Scenario "thumb" (vec 0 1 1))
+            (make-Scenario "thumb" (vec 1 0 1)) (make-Scenario "thumb" (vec 1 65536 1)) (make-Scenario "thumb" (vec lo 1 1))
+            (make-Scenario "encode" (vec 4 2 3 1 75)) (make-Scenario "encode" (vec hi hi 1 4 100)) (make-Scenario "encode" (vec 4 2 3 0 75))
+            (make-Scenario "encode" (vec 4 2 3 5 75)) (make-Scenario "encode" (vec 0 2 3 1 75)) (make-Scenario "encode" (vec 4 -1 3 1 75))
+            (make-Scenario "encode" (vec 4 2 4 1 75)) (make-Scenario "encode" (vec 4 2 0 1 75))
+            (make-Scenario "encode" (vec 4 2 3 1 101)) (make-Scenario "encode" (vec 4 2 3 1 -1))
+            (make-Scenario "probe" (vec 0)) (make-Scenario "meta" (vec 0))
+            (make-Scenario "thumb-ex" (vec 8 9 0 0)) (make-Scenario "thumb-ex" (vec 8 9 1 1))
+            (make-Scenario "thumb-ex" (vec 8 9 0 1)) (make-Scenario "thumb-ex" (vec 8 9 1 0))
+            (make-Scenario "thumb-ex" (vec 0 9 1 1)))))
+
+)

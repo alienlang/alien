@@ -1,0 +1,36 @@
+;;; tests/media/runner/support_mods/environment.aln -- Worker step files, child process timeout, and executable lookup.
+
+(module runner.support_mods.environment
+  (export media-step! clear-media-step! timeout-s timeout-path alien-run)
+  (import sh :as sh)
+
+  ;; Records step in worker's own file under the private step directory a parallel parent assigned
+  ;; this section, when it assigned one. The parent captures this runner's output, so after its 1,500 s kill
+  ;; those files are the only way to say what was running. Every parallel suite child owns its stem's file
+  ;; and the serial chain owns "main", so no worker overwrites another; a worker removes its file when its
+  ;; step ends, which leaves the steps that did not report an end. Returns 0.
+  (def media-step! ((worker str) (step str)) -> i64 (!fs !exec)
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+      (if (and (stringp d) (fx> (len d) 0))
+        (progn (write-file (sh/path-join d (cat worker ".step")) (cat step "\n")) 0)
+        0)))
+
+  ;; Removes worker's step file because its step ended. Returns 0.
+  (def clear-media-step! ((worker str)) -> i64 (!fs !fs-ro !exec)
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+      (if (and (stringp d) (fx> (len d) 0))
+        (progn (sh/rm-rf (sh/path-join d (cat worker ".step"))) 0)
+        0)))
+
+  ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
+  (def timeout-s () -> str "600")
+
+  ;; The timeout executable, resolved on PATH ("" when missing; the parent's preflight then fails before any suite).
+  (def timeout-path () -> str (!fs-ro !exec)
+    (let ((p (sh/which "timeout"))) (if (null p) "" p)))
+
+  ;; The alien-run binary used for child scripts.
+  (def alien-run () -> str (!exec)
+    (let ((v (sh/getenv "ALIEN_RUN"))) (if (and (stringp v) (fx> (len v) 0)) v "build/alien-run")))
+
+)

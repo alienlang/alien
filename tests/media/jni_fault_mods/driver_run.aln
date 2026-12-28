@@ -1,0 +1,100 @@
+;;; tests/media/jni_fault_mods/driver_run.aln -- Exhaustive JNI path execution, ownership checks, and trace tallies.
+
+(module jni_fault_mods.driver_run
+  (export main)
+  (import jni_paths :only (o-idx o-n o-bad g s! tr bad next-path trace-text
+                           Tally make-Tally Tally-bad tally-add tally-line block-bytes))
+  (import jni_fault_mods.support :only (o-pending o-unchecked o-refs o-live-refs o-profile o-exact
+                                       o-data-len o-ints-len o-preview arg-data arg-ints need-ref live-blocks))
+  (import jni_fault_mods.jvm :only (install))
+  (import jni_fault_mods.driver_cases :only (Scenario Scenario-op Scenario-args scenarios))
+
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+  (extern-c j-abi "Java_dev_alien_media_AlienMedia_nativeAbiVersion" ((e c-ptr) (c c-ptr)) -> i32)
+  (extern-c j-shutdown "Java_dev_alien_media_AlienMedia_nativeShutdown" ((e c-ptr) (c c-ptr)) -> i32)
+  (extern-c j-exif "Java_dev_alien_media_AlienMedia_nativeExifOrientation" ((e c-ptr) (c c-ptr) (d c-ptr)) -> i32)
+  (extern-c j-decode "Java_dev_alien_media_AlienMedia_nativeDecode"
+            ((e c-ptr) (c c-ptr) (d c-ptr) (ao u32) (m c-ptr)) -> c-ptr)
+  (extern-c j-region "Java_dev_alien_media_AlienMedia_nativeDecodeRegion"
+            ((e c-ptr) (c c-ptr) (d c-ptr) (x i32) (y i32) (w i32) (h i32) (m c-ptr)) -> c-ptr)
+  (extern-c j-thumb "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail"
+            ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (ao u32) (m c-ptr)) -> c-ptr)
+  (extern-c j-thumb-ex "Java_dev_alien_media_AlienMedia_nativeDecodeThumbnailEx"
+            ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (ao u32) (prefer u32) (m c-ptr)) -> c-ptr)
+  (extern-c j-encode "Java_dev_alien_media_AlienMedia_nativeEncode"
+            ((e c-ptr) (c c-ptr) (d c-ptr) (w i32) (h i32) (pf i32) (df i32) (q i32)) -> c-ptr)
+  (extern-c j-probe "Java_dev_alien_media_AlienMedia_nativeProbe" ((e c-ptr) (c c-ptr) (d c-ptr) (m c-ptr)) -> void)
+  (extern-c j-meta "Java_dev_alien_media_AlienMedia_nativeExtractMeta" ((e c-ptr) (c c-ptr) (d c-ptr)) -> c-ptr)
+
+  ;; Calls one entry point. `a` holds its scalar arguments, d the data array and m the output int array.
+  (def- call-entry ((c int) (op str) (a (vec i64)) (d int) (m int)) -> int !ffi
+    (cond
+      ((equal op "abi") (j-abi c 0))
+      ((equal op "shutdown") (j-shutdown c 0))
+      ((equal op "exif") (j-exif c 0 d))
+      ((equal op "decode") (j-decode c 0 d (at a 0) m))
+      ((equal op "region") (j-region c 0 d (at a 0) (at a 1) (at a 2) (at a 3) m))
+      ((equal op "thumb") (j-thumb c 0 d (at a 0) (at a 1) (at a 2) m))
+      ((equal op "thumb-ex") (j-thumb-ex c 0 d (at a 0) (at a 1) (at a 2) (at a 3) m))
+      ((equal op "encode") (j-encode c 0 d (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
+      ((equal op "probe") (progn (j-probe c 0 d m) 0))
+      (t (j-meta c 0 d))))
+
+  ;; Runs the current path of one scenario and returns its trace, with every ownership and result rule checked.
+  (def- run-path ((c int) (op str) (a (vec i64)) (d int) (m int) (pend i64)) -> str !ffi
+    (progn
+      (ffi-memset (ffi-ptr-add c 8) 0 16) (ffi-memset (ffi-ptr-add c (o-refs)) 0 48)
+      (s! c (o-idx) 0) (s! c (o-pending) pend)
+      (let ((ex (equal op "thumb-ex")))
+        (s! c (o-preview) (if ex (at a 3) -1))
+        (s! c (o-exact) (cond ((equal op "probe") 8) (ex 7) (t 6)))) (s! c (o-data-len) 0) (s! c (o-ints-len) 0)
+      (let* ((r (call-entry c op a d m))
+             (scalar (or (equal op "abi") (equal op "shutdown") (equal op "exif")))
+             (held (if (and (not scalar) (not (= r 0))) 1 0)))
+        (tr c (cat " return " (str r) (if (fx= (g c (o-pending)) 1) " pending" "")))
+        (if (fx= held 1) (need-ref c r) nil)
+        (if (fx= (g c (o-unchecked)) 1) (bad c "returned without ExceptionCheck") nil)
+        (if (fx= (g c (o-live-refs)) held) nil (bad c "leaked local reference"))
+        (if (fx= (live-blocks c 0 0) 0) nil (bad c "leaked buffer"))
+        (if (and (fx= (g c (o-pending)) 1) (fx= held 1)) (bad c "result returned with a pending exception") nil)
+        (if (and (equal op "exif") (fx= (g c (o-pending)) 1) (not (= r 1))) (bad c "exif result with a pending exception") nil)
+        (trace-text c))))
+
+  ;; Runs every path of one scenario.
+  (def- run-scenario ((c int) (label str) (op str) (a (vec i64)) (d int) (m int) (pend i64) (dump bool) (st Tally)) -> Tally (!ffi !io)
+    (let* ((text (cat label (run-path c op a d m pend))) (nbad (g c (o-bad)))
+           (st2 (tally-add st text nbad)))
+      (if (or dump (fx> nbad 0)) (print text) nil)
+      (if (next-path c) (run-scenario c label op a d m pend dump st2) st2)))
+
+  ;; One scenario per scalar argument set, crossed with NULL arrays and an exception that is already pending.
+  (def- run-variants ((c int) (op str) (a (vec i64)) (i i64) (dump bool) (st Tally)) -> Tally (!ffi !io)
+    (if (fx>= i 8) st
+      (let ((d (if (fx= (fxand i 1) 0) (arg-data) 0)) (m (if (fx= (fxand i 2) 0) (arg-ints) 0)) (pend (fxshr i 2)))
+        (s! c (o-n) 0)
+        (run-variants c op a (fx+ i 1) dump
+          (run-scenario c (cat op (str a) " data=" (str d) " ints=" (str m) " pend=" (str pend) ":") op a d m pend dump st)))))
+
+  ;; Folds every scenario into the running state.
+  (def- run-all ((c int) (xs (list Scenario)) (dump bool) (st Tally)) -> Tally (!ffi !io)
+    (if (null xs) st (run-all c (cdr xs) dump (run-variants c (Scenario-op (car xs)) (Scenario-args (car xs)) 0 dump st))))
+
+  ;; Entry point: exits 1 when any path breaks a rule.
+  (def main () -> i64 (!io !ffi)
+    (let* ((args (cdr (sys-argv)))
+           (prof (if (and (pairp args) (equal (car args) "1")) 1 0))
+           (dump (and (pairp args) (pairp (cdr args)) (equal (nth 1 args) "--dump")))
+           (c (c-calloc 1 (block-bytes))))
+      (if (= c 0) (error "jni_fault: out of memory") nil)
+      (ctx-set c)
+      (install c)
+      (s! c (o-profile) prof)
+      (ffi-write-bytes (ffi-ptr-add c 12800) 16 "sdk: detail")
+      (let ((st (run-all c (scenarios) dump (make-Tally 0 0 ""))))
+        (c-free c)
+        (print (tally-line st (cat " profile=" (str prof))))
+        (if (fx= (Tally-bad st) 0) 0 1))))
+)
