@@ -1,0 +1,428 @@
+;;; Pure-Alien CUDA KV-cache transfer runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_kv_xfer.h stays in use until daemon wiring. Keep one serialized engine per router.
+
+(module kvx_engine
+  (import kvx_backend :as b)
+  (import kvx_layout :as l)
+  (export State new-state state-get state-set state-clear for-session poison poisoned? mark-poison forget-session
+          resource put-resource stream event kernel comm-of
+          Environment make-Environment Environment-session Environment-context Environment-compute Environment-capture
+          Environment-cuda Environment-p2p Environment-overlay Environment-override Environment-groups
+          Group make-Group Group-id Group-owner Group-kind Group-comm Group-rank Group-world Group-timeout
+          Flow Outcome Outcome-state Outcome-code Outcome-status Outcome-value Outcome-model
+          exec-flow finish ok fail first-then after-ok after-any driver transport cuda-ok transport-ok
+          owns? guard group abort-group handoff xfer-group p2p wait-stream retire ensure-init ensure-stage
+          release-staging cleanup group-closing group-work peer-busy now)
+
+  ;; Capturing and capture-stuck are collapsed into a router snapshot. It must be supplied without
+  ;; calling CUDA: refused RPCs (including teardown) must not execute even CaptureState.
+  (struct Environment (session int) (context b/Context) (compute b/Stream) (capture bool)
+          (cuda bool) (p2p bool) (overlay bool) (override str) (groups (map int Group)))
+
+  ;; TCP groups have no CUDA communicator without necessarily being aborted.
+  (struct Group (id int) (owner int) (kind sym) (comm b/Comm) (rank int) (world int) (timeout int) (aborted bool))
+
+  ;; Runtime ownership, pending lane and resource ledger. No adapter or callback is persisted.
+  ;; The router threads returned states even on error; it must not edit internal ledger keys.
+  (struct State (fields (map sym any)) (ledger (map any int)))
+
+  (def new-state () -> State (make-State (map) (map)))
+
+  (def state-get ((s State) (key sym) (fallback any)) (get-or (State-fields s) key fallback))
+
+  (def state-set ((s State) (key sym) (v any)) -> State (make-State (put (State-fields s) key v) (State-ledger s)))
+
+  ;; Drop the previous RPC's model observations, so a present key always means a new update.
+  (def state-clear ((s State) (keys (list sym))) -> State
+    (if (null keys) s (state-clear (make-State (del (State-fields s) (car keys)) (State-ledger s)) (cdr keys))))
+
+  ;; Select the calling session before any driver call. It need not own the shared KV lane.
+  (def for-session ((s State) (e Environment)) -> State (state-set s 'session (Environment-session e)))
+
+  ;; CUDA status that poisoned the calling session, or zero. Other sessions are unaffected.
+  (def poison ((s State)) -> int (get-or (state-get s 'poisons (map)) (state-get s 'session 0) 0))
+
+  (def poisoned? ((s State)) -> bool (not (= (poison s) 0)))
+
+  ;; The router calls mark-poison when an external verb poisons the selected session.
+  (def mark-poison ((s State) (cu int)) -> State
+    (state-set s 'poisons (put (state-get s 'poisons (map)) (state-get s 'session 0) cu)))
+
+  ;; Call after session teardown so that a reused session ID starts healthy.
+  (def forget-session ((s State) (session int)) -> State
+    (state-set s 'poisons (del (state-get s 'poisons (map)) session)))
+
+  (def resource ((s State) (key any)) -> int (get-or (State-ledger s) key 0))
+
+  (def put-resource ((s State) (key any) (v int)) -> State
+    (make-State (State-fields s) (if (u64= v 0) (del (State-ledger s) key) (put (State-ledger s) key v))))
+
+  (def stream ((s State)) -> b/Stream (b/make-Stream (u64->i64 (resource s 'stream))))
+  (def event ((s State) (key any)) -> b/Event (b/make-Event (u64->i64 (resource s key))))
+  (def kernel ((s State) (key sym)) -> b/Kernel (b/make-Kernel (u64->i64 (resource s key))))
+
+  (def comm-of ((g Group)) -> b/Comm (Group-comm g))
+
+  ;; A public result always returns updated state, even on failed DMA or teardown. After dispatch,
+  ;; model is the caller's live model with any updates; the router must store it even on errors.
+  (struct Outcome (state State) (code str) (status int) (value any) (model any))
+
+  ;; Pure, transient continuations. Only exec-flow can execute adapter effects.
+  (data Flow
+    (Done (out Outcome))
+    (DriverCall (state State) (op b/CudaOp) (next (fn (State b/Reply) Flow)))
+    (TransportCall (state State) (op b/TransportOp) (next (fn (State b/Reply) Flow))))
+
+  (def ok ((s State) (v any)) -> Flow (Done (make-Outcome s "" 0 v nil)))
+  (def fail ((s State) (code str) (status int)) -> Flow (Done (make-Outcome s code status nil nil)))
+
+  ;; Sequence state, statuses, and result data without hiding the first failure.
+  (def after-any ((flow Flow) (next (fn (Outcome) Flow))) -> Flow
+    (match flow
+      ((Done out) (funcall next out))
+      ((DriverCall s op k) (DriverCall s op (lambda ((ss State) (r b/Reply)) (after-any (funcall k ss r) next))))
+      ((TransportCall s op k) (TransportCall s op (lambda ((ss State) (r b/Reply)) (after-any (funcall k ss r) next))))))
+
+  ;; Move a model update out of the engine state. No engine code reads it back.
+  (def finish ((flow Flow) (m any)) -> Flow
+    (after-any flow (lambda ((o Outcome))
+      (let ((s (Outcome-state o)))
+        (Done (make-Outcome (state-clear s '(model)) (Outcome-code o) (Outcome-status o) (Outcome-value o)
+                (state-get s 'model m)))))))
+
+  (def after-ok ((flow Flow) (next (fn (State any) Flow))) -> Flow
+    (after-any flow (lambda ((r Outcome)) (if (equal (Outcome-code r) "") (funcall next (Outcome-state r) (Outcome-value r)) (Done r)))))
+
+  ;; Always attempt the second cleanup stage; retain the first error, but never its stale state.
+  (def first-then ((flow Flow) (next (fn (State) Flow))) -> Flow
+    (after-any flow (lambda ((a Outcome))
+                      (after-any (funcall next (Outcome-state a))
+                        (lambda ((z Outcome)) (if (equal (Outcome-code a) "") (Done z)
+                                               (fail (Outcome-state z) (Outcome-code a) (Outcome-status a))))))))
+
+  ;; Poison is sticky; no driver call can be made on behalf of a poisoned session.
+  (def driver ((s State) (op b/CudaOp) (next (fn (State b/Reply) Flow))) -> Flow
+    (if (poisoned? s) (funcall next s (b/make-Reply (poison s) 0 "")) (DriverCall s op next)))
+
+  (def transport ((s State) (op b/TransportOp) (next (fn (State b/Reply) Flow))) -> Flow (TransportCall s op next))
+
+  ;; Precisely one interpretation point ensures numeric transport and CUDA namespaces cannot mix.
+  (def (exec-flow d a !de !te :where (b/Driver d !de) (b/Transport a !te))
+    ((drv d) (net a) (flow Flow)) -> Outcome (!de !te)
+    (match flow
+      ((Done o) o)
+      ((DriverCall s op k)
+       (let* ((seq (state-get s 'serial 0)) (r (b/cuda-call drv seq op)) (cu (b/Reply-status r))
+              (ss (state-set s 'serial (+ seq 1))) (s2 (if (b/fatal-cuda? cu) (mark-poison ss cu) ss)))
+         (exec-flow drv net (funcall k s2 r))))
+      ((TransportCall s op k)
+       (let* ((seq (state-get s 'serial 0)) (r (b/transport-call net seq op)))
+         (exec-flow drv net (funcall k (state-set s 'serial (+ seq 1)) r))))))
+
+  ;; Driver status becomes a router code without losing the original CUresult.
+  (def- driver-error ((s State) (fallback str) (cu int)) -> Flow
+    (fail s (if (poisoned? s) "ERR_SESSION_POISONED" fallback) cu))
+
+  (def cuda-ok ((s State) (op b/CudaOp) (fallback str)) -> Flow
+    (driver s op (lambda ((ss State) (r b/Reply))
+                   (let ((cu (b/Reply-status r))) (if (= cu 0) (ok ss r) (driver-error ss fallback cu))))))
+
+  ;; Transport statuses are never passed through fatal-cuda?.
+  (def transport-ok ((s State) (op b/TransportOp) (code str)) -> Flow
+    (transport s op (lambda ((ss State) (r b/Reply))
+                      (if (= (b/Reply-status r) 0) (ok ss r) (fail ss code (b/Reply-status r))))))
+
+  (def owns? ((s State) (e Environment)) -> bool
+    (let ((owner (state-get s 'owner 0))) (or (= owner 0) (= owner (Environment-session e)))))
+
+  ;; Must precede any operation that is illegal during capture, without probing the device.
+  (def guard ((s State) (e Environment)) -> Flow
+    (let ((ss (for-session s e)))
+      (cond ((Environment-capture e) (fail ss "ERR_INVALID_ARG" 900))
+            ((poisoned? ss) (fail ss "ERR_SESSION_POISONED" (poison ss)))
+            (t (ok ss nil)))))
+
+  ;; Resolve group ownership and the aborted flag before checking NCCL/peer eligibility.
+  (def group ((s State) (e Environment) (id int)) -> Flow
+    (let ((g (get (Environment-groups e) id)))
+      (cond ((or (< id 0) (>= id 16) (not g) (not (= (Group-id g) id))
+                 (and (not (= (Group-owner g) 0)) (not (= (Group-owner g) (Environment-session e)))))
+             (fail s "ERR_INVALID_ARG" 0))
+            ((or (get (state-get s 'aborted (map)) id) (Group-aborted g))
+             (fail s "ERR_DIST_GROUP_ABORTED" 0))
+            (t (ok s g)))))
+
+  ;; Group slot reuse calls group-closing first, which removes both the aborted ID and tail.
+  (def abort-group ((s State) (g Group)) -> Flow
+    (let* ((id (Group-id g)) (aborted (state-get s 'aborted (map))))
+      (if (get aborted id) (ok s nil)
+        (transport-ok (state-set s 'aborted (put aborted id t)) (b/Abort (comm-of g)) "ERR_DIST_NCCL"))))
+
+  ;; No failed destructor is retried: removal from the resource ledger precedes the call.
+  (def- remove-device ((s State) (key any)) -> Flow
+    (let ((v (resource s key)))
+      (if (or (u64= v 0) (poisoned? s)) (ok s nil)
+        (cuda-ok (put-resource s key 0) (b/FreeDevice v) "ERR_CUDA"))))
+
+  (def- remove-event ((s State) (key any)) -> Flow
+    (let ((ev (event s key)))
+      (if (or (= (b/Event-id ev) 0) (poisoned? s)) (ok s nil)
+        (cuda-ok (put-resource s key 0) (b/DestroyEvent ev) "ERR_CUDA"))))
+
+  (def- remove-events ((s State) (i int) (end int)) -> Flow
+    (if (or (= i end) (poisoned? s)) (ok s nil)
+      (first-then (remove-event s i) (lambda ((ss State)) (remove-events ss (+ i 1) end)))))
+
+  (def retire ((s State)) -> Flow (remove-events (state-set s 'pending -1) 100 116))
+
+  ;; Status zero is not a valid allocated handle. Nonzero device addresses need no signed check.
+  (def- create ((s State) (op b/CudaOp) (key any) (id? bool) (code str)) -> Flow
+    (after-ok (cuda-ok s op code)
+      (lambda ((ss State) (r b/Reply))
+        (let ((word (b/Reply-word r)))
+          (if (if id? (not (b/valid-id? word)) (not (l/address-word? word))) (fail ss code 0)
+            (ok (put-resource ss key (u64 word)) nil))))))
+
+  (def- create-event ((s State) (e Environment) (key any)) -> Flow
+    (create s (b/CreateEvent (Environment-context e) 2) key t "ERR_CUDA"))
+
+  ;; A different group must fence the previous unfenced prefix before any new stream enqueue.
+  (def- handoff-active ((s State) (e Environment) (id int)) -> Flow
+    (let ((prior (state-get s 'pending -1)))
+      (if (or (< prior 0) (= prior id)) (ok s nil)
+        (driver s (b/QueryStream (stream s))
+          (lambda ((ss State) (r b/Reply))
+            (cond
+              ((= (b/Reply-status r) 0) (ok (state-set ss 'pending -1) nil))
+              ((poisoned? ss) (driver-error ss "ERR_CUDA" (b/Reply-status r)))
+              (t (let* ((key (+ 100 prior)) (f (if (u64= (resource ss key) 0) (create-event ss e key) (ok ss nil))))
+                   (after-ok f (lambda ((s1 State) (_ any))
+                                 (after-ok (cuda-ok s1 (b/RecordEvent (event s1 key) (stream s1)) "ERR_CUDA")
+                                   (lambda ((s2 State) (_ any)) (ok (state-set s2 'pending -1) nil)))))))))))))
+
+  (def handoff ((s State) (e Environment) (id int)) -> Flow
+    (after-ok (guard s e) (lambda ((ss State) (_ any)) (handoff-active ss e id))))
+
+  (def xfer-group ((s State) (e Environment) (id int) (peer int)) -> Flow
+    (after-ok (group s e id)
+      (lambda ((ss State) (g Group))
+        (cond ((not (eq (Group-kind g) 'nccl)) (fail ss "ERR_UNSUPPORTED" 0))
+              ((not (b/valid-id? (b/Comm-id (Group-comm g)))) (fail ss "ERR_DIST_GROUP_ABORTED" 0))
+              ((not (Environment-p2p e)) (fail ss "ERR_DIST_NCCL" 0))
+              ((or (< peer 0) (>= peer (Group-world g)) (= peer (Group-rank g))) (fail ss "ERR_INVALID_ARG" 0))
+              (t (after-ok (if (owns? ss e) (handoff ss e id) (ok ss nil))
+                   (lambda ((s1 State) (_ any)) (ok s1 g))))))))
+
+  ;; Always group-end an opened group and preserve enqueue before group-end errors.
+  (def p2p ((s State) (e Environment) (g Group) (peer int) (ptr int) (n int) (recv? bool)) -> Flow
+    (after-ok (handoff s e (Group-id g))
+      (lambda ((ss State) (_ any))
+        (let* ((c (comm-of g)) (ks (stream ss)) (op (if recv? (b/Recv c peer ptr n ks) (b/Send c peer ptr n ks)))
+               (f (after-ok (transport-ok ss (b/GroupStart c) "ERR_DIST_NCCL")
+                    (lambda ((s1 State) (_ any))
+                      (first-then (transport-ok (state-set s1 'pending (Group-id g)) op "ERR_DIST_NCCL")
+                        (lambda ((s2 State)) (transport-ok s2 (b/GroupEnd c) "ERR_DIST_NCCL")))))))
+          (after-any f (lambda ((out Outcome))
+                         (if (equal (Outcome-code out) "") (Done out) (first-then (Done out) (lambda ((s2 State)) (abort-group s2 g))))))))))
+
+  ;; C uses monotonic microseconds for telemetry and milliseconds for wait deadlines.
+  (def now ((s State)) -> Flow
+    (after-ok (transport-ok s (b/Clock) "ERR_INTERNAL")
+      (lambda ((ss State) (r b/Reply)) (ok ss (u64->i64 (b/Reply-word r))))))
+
+  (def- wait-complete ((s State) (ks b/Stream)) -> Flow
+    (if (= (b/Stream-id ks) (b/Stream-id (stream s))) (retire s) (ok s nil)))
+
+  ;; C aborts then polls for up to 10 seconds. If the aborted DMA cannot be drained, quarantine
+  ;; the entire context (even NOT_READY is unsafe here), without classifying a transport code.
+  (def- drain-aborted ((s State) (g Group) (ks b/Stream) (why str)) -> Flow
+    (after-any (abort-group s g)
+      (lambda ((o Outcome))
+        (driver (Outcome-state o) (b/Drain ks 10000)
+          (lambda ((ss State) (r b/Reply))
+            (let ((cu (b/Reply-status r)))
+              (if (= cu 0) (first-then (fail ss why 0) (lambda ((s2 State)) (wait-complete s2 ks)))
+                (fail (mark-poison ss cu) "ERR_SESSION_POISONED" cu))))))))
+
+  (def- wait-loop ((s State) (g Group) (ks b/Stream) (timeout int) (deadline int) (since int) (it int)) -> Flow
+    (driver s (b/QueryStream ks)
+      (lambda ((ss State) (r b/Reply))
+        (let ((cu (b/Reply-status r)))
+          (cond
+            ((= cu 0) (wait-complete ss ks))
+            ((not (= cu 600))
+             (first-then (fail (mark-poison ss cu) "ERR_SESSION_POISONED" cu) (lambda ((s2 State)) (abort-group s2 g))))
+            ((= (mod it 64) 63) (wait-sample ss g ks timeout deadline since it))
+            ((> it 2048) (after-ok (transport-ok ss (b/Sleep 20000) "ERR_INTERNAL")
+                           (lambda ((s2 State) (_ any)) (wait-loop s2 g ks timeout deadline since (+ it 1)))))
+            (t (wait-loop ss g ks timeout deadline since (+ it 1))))))))
+
+  (def- wait-sample ((s State) (g Group) (ks b/Stream) (timeout int) (deadline int) (since int) (it int)) -> Flow
+    (transport s (b/AsyncError (comm-of g))
+      (lambda ((ss State) (r b/Reply))
+        (after-ok (now ss) (lambda ((s2 State) (us int))
+                             (let* ((ae (and (= (b/Reply-status r) 0) (not (u64= (b/Reply-word r) 0))))
+                                    (step (l/wait-step ae (/ us 1000) deadline timeout since)))
+                               (case (at step 0)
+                                 (1 (drain-aborted s2 g ks "ERR_DIST_NCCL"))
+                                 (2 (drain-aborted s2 g ks "ERR_DIST_TIMEOUT"))
+                                 (else (wait-loop s2 g ks timeout deadline (at step 1) (+ it 1))))))))))
+
+  (def wait-stream ((s State) (e Environment) (g Group) (ks b/Stream)) -> Flow
+    (after-ok (guard s e)
+      (lambda ((ss State) (_ any))
+        (let ((timeout (l/parse-timeout (Group-timeout g) (Environment-override e))))
+          (after-ok (now ss) (lambda ((s1 State) (us int)) (wait-loop s1 g ks timeout (+ (/ us 1000) timeout) -1 0)))))))
+
+  ;; Closing a group always clears its aborted flag, so a new group can reuse the slot. The KV lane's
+  ;; owner also unlists the tail and active receive. During capture or after poison the tail event
+  ;; is abandoned without a driver call, because destroying it is unsafe.
+  (def group-closing ((s State) (e Environment) (g Group)) -> Flow
+    (let* ((id (Group-id g)) (ss (for-session s e)) (key (+ 100 id)))
+      (if (or (< id 0) (>= id 16) (and (not (= (Group-owner g) 0)) (not (= (Group-owner g) (Environment-session e)))))
+        (ok ss nil)
+        (let ((s1 (state-set ss 'aborted (del (state-get ss 'aborted (map)) id))))
+          (if (not (owns? s1 e)) (ok s1 nil)
+            (let* ((s2 (if (= (state-get s1 'pending -1) id) (state-set s1 'pending -1) s1))
+                   (s3 (if (= (state-get s2 'async-pg -1) id) (state-set s2 'async-pg -1) s2)))
+              (if (or (Environment-capture e) (poisoned? s3)) (ok (put-resource s3 key 0) nil)
+                (remove-event s3 key))))))))
+
+  ;; Expose the lane dependency required by the daemon's stream/group teardown walkers.
+  (def group-work ((s State) (e Environment) (g Group))
+    (let ((i (Group-id g)))
+      (cond ((or (not (owns? s e)) (u64= (resource s 'stream) 0) (< i 0) (>= i 16)
+                 (and (not (= (Group-owner g) 0)) (not (= (Group-owner g) (Environment-session e))))) nil)
+            ((or (= i (state-get s 'pending -1)) (= i (state-get s 'async-pg -1))) (list (stream s) nil))
+            ((not (u64= (resource s (+ 100 i)) 0)) (list (stream s) (event s (+ 100 i))))
+            (t nil))))
+
+  (def- any-tail? ((s State) (i int)) -> bool
+    (and (< i 116) (or (not (u64= (resource s i) 0)) (any-tail? s (+ i 1)))))
+
+  (def peer-busy ((s State) (e Environment)) -> Flow
+    (cond ((u64= (resource s 'stream) 0) (ok s nil))
+          ((not (owns? s e)) (ok s (or (>= (state-get s 'pending -1) 0) (>= (state-get s 'async-pg -1) 0) (any-tail? s 100))))
+          (t (after-ok (guard s e) (lambda ((ss State) (_ any))
+                                    (driver ss (b/QueryStream (stream ss)) (lambda ((s2 State) (r b/Reply))
+                                                                             (ok s2 (not (= (b/Reply-status r) 0))))))))))
+
+  ;; Stage lifetime is distinct from engine lifetime: LLAMA3_CLOSE only releases the stage.
+  (def- free-stage ((s State)) -> Flow
+    (remove-device (state-set s 'stage-cap 0) 'stage))
+
+  (def release-staging ((s State) (e Environment)) -> Flow
+    (if (not (owns? s e)) (ok s nil)
+      (after-ok (guard s e)
+        (lambda ((ss State) (_ any))
+          (let ((f (if (u64= (resource ss 'stream) 0) (ok ss nil)
+                     (driver ss (b/Drain (stream ss) 10000)
+                       (lambda ((s2 State) (r b/Reply))
+                         (let ((cu (b/Reply-status r))) (if (= cu 0) (ok s2 nil)
+                                                         (fail (mark-poison s2 cu) "ERR_SESSION_POISONED" cu))))))))
+            (after-ok f (lambda ((s2 State) (_ any))
+                          (first-then (retire (state-set s2 'async-pg -1)) (lambda ((s3 State)) (free-stage s3))))))))))
+
+  (def- free-meta ((s State) (keys (list sym))) -> Flow
+    (if (null keys) (ok s nil)
+      (first-then (remove-device s (car keys)) (lambda ((ss State)) (free-meta ss (cdr keys))))))
+
+  (def- free-stream ((s State)) -> Flow
+    (if (or (poisoned? s) (u64= (resource s 'stream) 0)) (ok s nil)
+      (cuda-ok (put-resource s 'stream 0) (b/DestroyStream (stream s)) "ERR_CUDA")))
+
+  (def- free-image ((s State)) -> Flow
+    (let ((id (u64->i64 (resource s 'image))))
+      (if (or (= id 0) (poisoned? s)) (ok s nil)
+        (cuda-ok (put-resource s 'image 0) (b/UnloadImage (b/make-Image id)) "ERR_CUDA"))))
+
+  (def- free-engine ((s State)) -> Flow
+    (first-then (free-meta s '(ptrs offs lens header))
+      (lambda ((s1 State)) (first-then (remove-events s1 0 80)
+        (lambda ((s2 State)) (first-then (remove-event s2 'async-event)
+          (lambda ((s3 State)) (first-then (free-stream s3) free-image))))))))
+
+  ;; Release the KV lane for the next session. Only the tape ordinal, per-session poison and
+  ;; aborted groups outlive the engine.
+  (def- reset-engine ((s State)) -> State
+    (make-State (map 'serial (state-get s 'serial 0) 'session (state-get s 'session 0)
+                     'poisons (state-get s 'poisons (map)) 'aborted (state-get s 'aborted (map))) (map)))
+
+  ;; A poisoned or capture-stuck owner abandons handles without driver calls and frees the lane.
+  ;; Otherwise report the first destructor failure after unlisting everything.
+  (def cleanup ((s State) (e Environment)) -> Flow
+    (let ((ss (for-session s e)))
+      (cond
+        ((not (owns? ss e)) (ok ss nil))
+        ((poisoned? ss) (ok (reset-engine ss) nil))
+        ((Environment-capture e) (ok (reset-engine ss) nil))
+        (t (first-then (release-staging (state-set ss 'ready nil) e)
+             (lambda ((s2 State))
+               (after-any (free-engine s2)
+                 (lambda ((o Outcome))
+                   (Done (make-Outcome (reset-engine (Outcome-state o)) (Outcome-code o) (Outcome-status o) nil nil))))))))))
+
+  (def- init-events ((s State) (e Environment) (i int)) -> Flow
+    (if (= i 80) (create-event s e 'async-event)
+      (after-ok (create-event s e i) (lambda ((ss State) (_ any)) (init-events ss e (+ i 1))))))
+
+  (def- init-kernels ((s State) (names (list sym))) -> Flow
+    (if (null names) (ok s nil)
+      (after-ok (create s (b/FindKernel (b/make-Image (u64->i64 (resource s 'image))) (car names)) (car names) t "ERR_CUDA")
+        (lambda ((ss State) (_ any)) (init-kernels ss (cdr names))))))
+
+  (def- init-meta ((s State) (keys (list sym))) -> Flow
+    (if (null keys) (ok s nil)
+      (after-ok (create s (b/AllocDevice (if (eq (car keys) 'header) 64 2560)) (car keys) nil "ERR_OOM")
+        (lambda ((ss State) (_ any)) (init-meta ss (cdr keys))))))
+
+  (def- init-engine ((s State) (e Environment) (priority int)) -> Flow
+    (let ((ctx (Environment-context e)))
+      (after-ok (create s (b/LoadImage) 'image t "ERR_CUDA")
+        (lambda ((ss State) (_ any))
+          (after-ok (init-kernels (state-set ss 'owner (Environment-session e)) '(alien_kvx_copy_segs alien_kvx_bf16_to_fp8 alien_kvx_fp8_to_bf16))
+            (lambda ((s1 State) (_ any))
+              (after-ok (create s1 (b/CreateStream ctx 1 priority) 'stream t "ERR_CUDA")
+                (lambda ((s2 State) (_ any))
+                  (after-ok (init-events s2 e 0) (lambda ((s3 State) (_ any))
+                    (after-ok (init-meta s3 '(ptrs offs lens header)) (lambda ((s4 State) (_ any))
+                      (ok (state-set (state-set s4 'ctx (b/Context-id ctx)) 'ready t) nil)))))))))))))
+
+  (def- init-fresh ((s State) (e Environment)) -> Flow
+    (cond
+      ((or (not (Environment-cuda e)) (not (Environment-p2p e)) (not (b/valid-id? (b/Context-id (Environment-context e))))
+           (not (b/valid-id? (b/Stream-id (Environment-compute e))))) (fail s "ERR_UNSUPPORTED" 0))
+      (t (driver s (b/StreamPriority (Environment-context e))
+        (lambda ((ss State) (r b/Reply))
+          (cond ((poisoned? ss) (driver-error ss "ERR_CUDA" (b/Reply-status r)))
+                ((not (Environment-overlay e)) (fail ss "ERR_NO_CUDA" 0))
+                (t (after-any (init-engine ss e (if (= (b/Reply-status r) 0) (u64->i64 (b/Reply-word r)) 0))
+                     (lambda ((o Outcome))
+                       (if (equal (Outcome-code o) "") (Done o) (first-then (Done o) (lambda ((s2 State)) (cleanup s2 e)))))))))))))
+
+  (def- ensure-init-active ((s State) (e Environment)) -> Flow
+    (cond ((not (owns? s e)) (fail s "ERR_BUSY" 0))
+          ((and (state-get s 'ready nil) (= (state-get s 'ctx 0) (b/Context-id (Environment-context e)))) (ok s nil))
+          (t (after-ok (if (state-get s 'ready nil) (cleanup s e) (ok s nil))
+               (lambda ((ss State) (_ any)) (init-fresh ss e))))))
+
+  (def ensure-init ((s State) (e Environment)) -> Flow
+    (after-ok (guard s e) (lambda ((ss State) (_ any)) (ensure-init-active ss e))))
+
+  (def- grow-stage ((s State) (n int)) -> Flow
+    (after-ok (create s (b/AllocDevice n) 'stage nil "ERR_OOM")
+      (lambda ((ss State) (_ any)) (ok (state-set ss 'stage-cap n) nil))))
+
+  (def- ensure-stage-active ((s State) (e Environment) (need int)) -> Flow
+    (let ((n (l/stage-align need)))
+      (cond ((< n 0) (fail s "ERR_INVALID_ARG" 0))
+            ((or (= n 0) (>= (state-get s 'stage-cap 0) n)) (ok s nil))
+            ((u64= (resource s 'stage) 0) (grow-stage s n))
+            (t (after-ok (cuda-ok s (b/SyncStream (stream s)) "ERR_CUDA")
+                 (lambda ((s1 State) (_ any))
+                   (after-ok (cuda-ok s1 (b/SyncStream (Environment-compute e)) "ERR_CUDA")
+                     (lambda ((s2 State) (_ any))
+                       (after-ok (free-stage s2) (lambda ((s3 State) (_ any)) (grow-stage s3 n)))))))))))
+
+  (def ensure-stage ((s State) (e Environment) (need int)) -> Flow
+    (after-ok (guard s e) (lambda ((ss State) (_ any)) (ensure-stage-active ss e need)))))

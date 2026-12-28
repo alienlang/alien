@@ -1,0 +1,90 @@
+;;; Pure-Alien CUDA KV-cache transfer runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_kv_xfer.h stays in use until daemon wiring. No native closures are stored.
+
+(module kvx_backend
+  (export Stream make-Stream Stream-id Event make-Event Event-id Context make-Context Context-id
+          Image make-Image Image-id Kernel make-Kernel Kernel-id Comm make-Comm Comm-id Pinned make-Pinned Pinned-id valid-id?
+          CudaOp LoadImage UnloadImage FindKernel StreamPriority CreateStream DestroyStream CreateEvent DestroyEvent
+          RecordEvent WaitEvent QueryEvent QueryStream SyncStream SyncContext CaptureState Drain
+          AllocDevice FreeDevice AllocPinned FreePinned CopyToDevice CopyFromDevice CopyAsync CopyPeerAsync
+          IpcHandle IpcOpen IpcClose Launch PrefillCompute
+          TransportOp GroupStart Send Recv GroupEnd Abort AsyncError Clock Sleep
+          Preflight OsEligible AllReduce AllGather OsError RdmaSend RdmaRecv ShmSend ShmRecv
+          Driver cuda-call Transport transport-call Reply make-Reply Reply-status Reply-word Reply-bytes fatal-cuda? preflight-fault? preflight-code)
+
+  ;; Opaque adapter handles use disjoint types and positive IDs below 2^60, never raw CPU pointers.
+  (struct Stream (id int))
+  (struct Event (id int))
+  (struct Context (id int))
+  (struct Image (id int))
+  (struct Kernel (id int))
+  (struct Comm (id int))
+  (struct Pinned (id int))
+
+  (def valid-id? ((x int)) -> bool (and (> x 0) (< x 1152921504606846976)))
+
+  ;; Null is never a device allocation; bit 63 is legal. Pinned allocations use adapter-owned IDs.
+  ;; CopyToDevice/CopyFromDevice with nil stream are synchronous. Async host bytes must be retained
+  ;; by the adapter until completion. LoadImage/FindKernel bind the shared generated GPU module.
+  ;; PrefillCompute binds the current model's native launch primitives, not an entire prefill RPC.
+  ;; Drain returns a CUDA status (600 on expiry), never the daemon's non-CUDA poll sentinel.
+  (data CudaOp
+    (LoadImage) (UnloadImage (image Image)) (FindKernel (image Image) (name sym))
+    (StreamPriority (ctx Context)) (CreateStream (ctx Context) (flags int) (priority int)) (DestroyStream (stream Stream))
+    (CreateEvent (ctx Context) (flags int)) (DestroyEvent (event Event))
+    (RecordEvent (event Event) (stream Stream)) (WaitEvent (stream Stream) (event Event) (flags int))
+    (QueryEvent (event Event)) (QueryStream (stream Stream)) (SyncStream (stream Stream))
+    (SyncContext (ctx Context)) (CaptureState (stream Stream)) (Drain (stream Stream) (timeout-ms int))
+    (AllocDevice (bytes int)) (FreeDevice (ptr int)) (AllocPinned (bytes int)) (FreePinned (host Pinned))
+    (CopyToDevice (dst int) (data str) (stream (? Stream)))
+    (CopyFromDevice (src int) (bytes int) (stream (? Stream)))
+    (CopyAsync (dst int) (src int) (bytes int) (stream Stream))
+    (CopyPeerAsync (dst int) (dst-context Context) (src int) (src-context Context) (bytes int) (stream Stream))
+    (IpcHandle (ptr int)) (IpcOpen (key str) (flags int)) (IpcClose (ptr int))
+    (Launch (kernel Kernel) (stream Stream) (segments int) (tiles int) (threads int) (args (list int)))
+    (PrefillCompute (phase sym) (layer int) (stream Stream) (args (list int))))
+
+  ;; NCCL send/recv are byte-counted and enclosed in a group. RDMA/SHM are distinct optional
+  ;; transport commands for the router; legacy KVX1 verbs always use the NCCL group protocol.
+  ;; Abort consumes and clears the adapter's native communicator, even on failure.
+  ;; Preflight: status zero uses word for rank disagreement; nonzero status uses word as the
+  ;; failure kind: 0 NCCL, 1 missing peer (stream drained), 2 failed copy (CUresult), 3 stream fault
+  ;; or failed drain (any CUresult, 600 on expiry). The caller owns abort and CUDA poison.
+  (data TransportOp
+    (GroupStart (comm Comm)) (Send (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream))
+    (Recv (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream)) (GroupEnd (comm Comm))
+    (Abort (comm Comm)) (AsyncError (comm Comm)) (Clock) (Sleep (ns int))
+    (Preflight (comm Comm) (pg int) (op int) (seq int) (fingerprint int) (rows int) (position int))
+    (OsEligible (comm Comm) (ptr int) (bytes int))
+    (AllReduce (comm Comm) (algorithm int) (ptr int) (count int) (stream Stream))
+    (AllGather (comm Comm) (src int) (dst int) (count int) (stream Stream)) (OsError (comm Comm))
+    (RdmaSend (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream))
+    (RdmaRecv (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream))
+    (ShmSend (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream))
+    (ShmRecv (comm Comm) (peer int) (ptr int) (bytes int) (stream Stream)))
+
+  ;; Replies are operation-typed by the request: word is an address, opaque ID, time (us),
+  ;; priority (signed bits), selected collective algorithm, or async status. Bytes are a readback or IPC key.
+  (struct Reply (status int) (word int) (bytes str))
+
+  ;; Preflight alone carries a tagged CUDA status in a transport reply; never classify NCCL codes.
+  ;; As in C, a stream fault or failed drain is unsafe whatever its status; a copy only if fatal.
+  (def preflight-fault? ((r Reply)) -> bool
+    (let ((kind (Reply-word r))) (or (u64= kind 3) (and (u64= kind 2) (fatal-cuda? (Reply-status r))))))
+
+  ;; Router code for a failed preflight reply.
+  (def preflight-code ((r Reply)) -> str
+    (if (preflight-fault? r) "ERR_SESSION_POISONED"
+      (case (Reply-word r) (1 "ERR_DIST_TIMEOUT") (2 "ERR_CUDA") (else "ERR_DIST_NCCL"))))
+
+  ;; Sequence is local to the engine and permits deterministic, ordered adapter instrumentation.
+  (trait (Driver d !e)
+    (cuda-call ((driver d) (seq int) (op CudaOp)) -> Reply !e))
+
+  (trait (Transport a !e)
+    (transport-call ((transport a) (seq int) (op TransportOp)) -> Reply !e))
+
+  ;; Only CUresult values enter this classifier. Transport status 700, for example, is not a CUDA fault.
+  (def fatal-cuda? ((n int)) -> bool
+    (or (and (>= n 714) (<= n 719))
+        (case n ((3 4 46 201 214 700 702 709 710 803 810 911 999) t) (else nil)))))

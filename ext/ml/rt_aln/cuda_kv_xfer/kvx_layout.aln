@@ -1,0 +1,262 @@
+;;; Pure-Alien CUDA KV-cache transfer runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_kv_xfer.h stays in use until daemon wiring. This module owns the KVX1/KVF1 wire ABI.
+
+(module kvx_layout
+  (export Shape make-Shape Shape-spec Shape-batch Shape-blocks Shape-layers Shape-world Shape-kv Shape-dh Shape-dtype Shape-capacity Shape-vocab
+          Layer make-Layer Geometry Geometry-kv-off Geometry-sc-off Geometry-kv-bytes Geometry-sc-bytes Geometry-layer-bytes Geometry-payload Geometry-pipe
+          geometry segment-tables table-ranges? overlap? address-word? address+ uadd umul stage-align blocks-for launch-plan chunk-plan
+          dtype? classify parse-args mode-plan parse-timeout wait-step header footer check-header check-footer token-bytes pipe-plan)
+
+  ;; Dimensions needed for KV paging, wire negotiation and decode commit.
+  (struct Shape (spec int) (batch int) (blocks int) (layers int) (world int) (kv int) (dh int) (dtype int) (capacity int) (vocab int))
+
+  ;; Device addresses are bit patterns, not opaque handles; zero is only unused for absent scales.
+  (struct Layer (keys int) (values int) (kscale int) (vscale int))
+
+  ;; Checked wire geometry. The local dtype controls both sequence strides.
+  (struct Geometry (kv-off int) (sc-off int) (kv-bytes int) (sc-bytes int) (layer-bytes int) (payload int) (pipe int))
+
+  ;; Unsigned addition/multiplication with an explicit overflow result.
+  (def uadd ((a int) (b int))
+    (let ((v (u64+ a b))) (if (u64< v a) nil v)))
+
+  (def umul ((a int) (b int))
+    (if (and (not (u64= b 0)) (u64> a (u64-div 18446744073709551615 b))) nil (u64* a b)))
+
+  ;; Accept unsigned addresses or the equivalent signed i64 bit pattern, but not null or larger integers.
+  (def address-word? ((p int)) -> bool
+    (and (not (= p 0)) (>= p -9223372036854775808) (<= p 18446744073709551615)))
+
+  ;; Offset a device pointer without truncating high address bits or permitting wrap.
+  (def address+ ((ptr int) (delta int))
+    (if (and (address-word? ptr) (>= delta 0) (<= delta 18446744073709551615)) (uadd ptr delta) nil))
+
+  ;; Opaque allocation size rounding follows the signed staging size limit in the daemon.
+  (def stage-align ((n int)) -> int
+    (if (or (< n 0) (> n 9223372036854771712)) -1
+      (u64->i64 (u64-and (u64+ n 4095) 18446744073709547520))))
+
+  ;; Number of physical 16-token pages, without overflowing the token count.
+  (def blocks-for ((n int)) -> int (if (<= n 0) -1 (+ 1 (/ (- n 1) 16))))
+
+  ;; Both native quantized dtypes carry a pair of half-precision scales per row.
+  (def dtype? ((n int)) -> bool (and (>= n 0) (<= n 2)))
+
+  ;; Finish geometry in the C validation order: size, alignment, local pools, total size.
+  (def- finish-geometry ((m Shape) (pools (list int)) (seq int) (nb int) (wire int) (rows int) (cells int))
+    (let* ((local (Shape-dtype m))
+           (lb (umul cells (if (= local 0) 2 1))) (wb (umul cells (if (= wire 0) 2 1)))
+           (sb (umul rows 2)) (seq-block (umul (u64 seq) (u64 (Shape-blocks m)))))
+      (if (not (and lb wb sb seq-block)) -7
+        (let* ((ko (umul seq-block lb)) (so (umul seq-block sb)) (lk (umul (u64 nb) lb))
+               (wk (umul (u64 nb) wb)) (ls (umul (u64 nb) sb)) (ws (if (= wire 0) 0 ls)))
+          (cond
+            ((not (and ko so lk wk ls ws (u64< (u64-or (u64-or ko so) (u64-or (u64-or lk wk) ls)) 9223372036854775808))) -7)
+            ((not (u64= (u64-and (u64-or (u64-or ko wk) (u64-or ws (if (= local 0) 0 so))) 15) 0)) -4)
+            ((let ((e (uadd ko lk))) (or (not e) (u64> e (at pools 0)) (u64> e (at pools 1)))) -5)
+            ((and (not (= local 0)) (let ((e (uadd so ls))) (or (not e) (u64> e (at pools 2)) (u64> e (at pools 3))))) -6)
+            (t (let* ((one (uadd wk ws)) (layer (if one (umul one 2) nil))
+                      (payload (if layer (umul layer (u64 (Shape-layers m))) nil))
+                      (pipe (if layer (umul layer 4) nil)))
+                 (if (and payload pipe (u64<= payload 9223372036854771712) (u64<= pipe 9223372036854771712))
+                   (make-Geometry (u64->i64 ko) (u64->i64 so) (u64->i64 wk) (u64->i64 ws)
+                                  (u64->i64 layer) (u64->i64 payload) (u64->i64 pipe)) -7))))))))
+
+  ;; Returns Geometry or the original leaf diagnostic (-1 through -8).
+  (def geometry ((m Shape) (pools (list int)) (seq int) (nb int) (wire int))
+    (let ((seqs (if (= (Shape-spec m) 0) (Shape-batch m) 1)) (w (Shape-world m)) (kv (Shape-kv m)) (dh (Shape-dh m)))
+      (cond
+        ((not (= (len pools) 4)) -8)
+        ((or (< seq 0) (>= seq seqs) (< nb 1) (> nb (Shape-blocks m)) (< (Shape-layers m) 1) (> (Shape-layers m) 80)) -1)
+        ((not (and (dtype? wire) (dtype? (Shape-dtype m)))) -2)
+        ((or (< w 1) (< kv 1) (< dh 1) (not (= (mod kv w) 0))) -3)
+        (t (let* ((rows (umul (u64 (/ kv w)) 16)) (cells (if rows (umul rows (u64 dh)) nil)))
+             (if cells (finish-geometry m pools seq nb wire rows cells) -7))))))
+
+  ;; Unsigned half-open ranges: subtraction rather than end-address addition avoids wrap.
+  (def overlap? ((a int) (na int) (b int) (nb int)) -> bool
+    (and (> na 0) (> nb 0) (if (u64<= a b) (u64< (u64- b a) na) (u64< (u64- a b) nb))))
+
+  ;; Native adapter guard for cfg, layer-pointers and the three metadata table destinations.
+  ;; Inputs may alias one another; an output may not alias an input or another output.
+  (def table-ranges? ((cfg int) (layers int) (lb int) (p int) (o int) (n int) (mb int)) -> bool
+    (and (> lb 0) (> mb 0)
+         (not (or (u64= cfg 0) (u64= layers 0) (u64= p 0) (u64= o 0) (u64= n 0)
+                  (overlap? cfg 64 p mb) (overlap? cfg 64 o mb) (overlap? cfg 64 n mb)
+                  (overlap? layers lb p mb) (overlap? layers lb o mb) (overlap? layers lb n mb)
+                  (overlap? p mb o mb) (overlap? p mb n mb) (overlap? o mb n mb)))))
+
+  ;; Append one layer's segments in K,V,(Ks,Vs) order. In conversion mode lengths are scale offsets.
+  (def- table-loop ((layers (list Layer)) (g Geometry) (layer? bool) (spl int) (convert? bool)
+                    (base int) (ps (list int)) (os (list int)) (ns (list int)))
+    (if (null layers) (list spl (reverse ps) (reverse os) (reverse ns))
+      (let* ((l (car layers)) (k (address+ (Layer-keys l) (Geometry-kv-off g)))
+             (v (address+ (Layer-values l) (Geometry-kv-off g)))
+             (o (if layer? 0 base)) (kv (Geometry-kv-bytes g)) (sc (Geometry-sc-bytes g))
+             (ov (+ o kv)) (ok (+ ov kv)) (osv (+ ok sc)) (end (+ osv sc)))
+        (cond
+          ((not (and k v)) -2)
+          ((= spl 4)
+           (let ((ks (address+ (Layer-kscale l) (Geometry-sc-off g))) (vs (address+ (Layer-vscale l) (Geometry-sc-off g))))
+             (if (not (and ks vs)) -2
+               (table-loop (cdr layers) g layer? spl convert? end (cons vs (cons ks (cons v (cons k ps))))
+                           (cons osv (cons ok (cons ov (cons o os)))) (cons sc (cons sc (cons kv (cons kv ns))))))))
+          (t (table-loop (cdr layers) g layer? spl convert? end (cons v (cons k ps)) (cons ov (cons o os))
+                         (cons (if convert? osv kv) (cons (if convert? ok kv) ns))))))))
+
+  ;; Fully owned tables cannot alias. For native copies return lengths, for FP8 conversion return scale offsets.
+  (def segment-tables ((m Shape) (ptrs (list Layer)) (g Geometry) (wire int) (layer? bool))
+    (let* ((local (Shape-dtype m)) (native (and (= wire local) (dtype? wire))) (convert? (and (= local 0) (= wire 2))))
+      (cond
+        ((or (< (Shape-layers m) 1) (> (Shape-layers m) 80) (not (= (len ptrs) (Shape-layers m)))) -2)
+        ((not (or native convert?)) -1)
+        (t (table-loop ptrs g layer? (if (and native (not (= wire 0))) 4 2) convert? 0 nil nil nil)))))
+
+  ;; Bound launch grids with ordinary integer comparisons (not tagged fixnum truncation).
+  (def- smaller ((a int) (b int)) -> int (if (< a b) a b))
+
+  ;; Pack/unpack grid and metadata offset for a contiguous layer range.
+  (def launch-plan ((m Shape) (g Geometry) (nb int) (wire int) (spl int) (l0 int) (nl int))
+    (let ((layers (Shape-layers m)) (world (Shape-world m)) (kv (Shape-kv m)) (local (Shape-dtype m)))
+      (cond
+        ((or (< layers 1) (> layers 80) (< l0 0) (> l0 layers) (< nl 1) (> nl (- layers l0))) -1)
+        ((or (not (or (= spl 2) (= spl 4))) (< nb 1) (< world 1) (< kv 1) (< (Shape-dh m) 1)
+             (not (= (mod kv world) 0)) (not (dtype? local)) (not (or (= wire local) (and (= local 0) (= wire 2))))) -2)
+        (t (let ((segs (* nl spl)) (off (umul l0 (* spl 8))))
+             (cond
+               ((not off) -2)
+               ((= wire local)
+                (let ((tiles (/ (+ (/ (Geometry-kv-bytes g) 16) 255) 256)))
+                  (list segs off (smaller (cond ((>= segs 64) 2) ((>= segs 16) 8) (t 32))
+                                          (if (< tiles 1) 1 tiles)) 0 256)))
+               (t (let* ((nr (umul (u64 nb) (u64 (/ kv world)))) (rows (if nr (umul nr 16) nil)))
+                    (if (and rows (u64<= rows 4294967295))
+                      (list segs off (smaller 32 (/ (+ (u64->i64 rows) 3) 4)) (u64->i64 rows) 128) -2)))))))))
+
+  ;; Single bulk or individual layer chunk: [staging offset, bytes, first layer, layer count].
+  (def chunk-plan ((m Shape) (g Geometry) (layer? bool) (i int)) -> (list int)
+    (if layer? (let ((off (umul (mod i 4) (Geometry-layer-bytes g))))
+                 (list (if (and off (u64<= off 9223372036854771712)) (u64->i64 off) -1) (Geometry-layer-bytes g) i 1))
+      (list 0 (Geometry-payload g) 0 (Shape-layers m))))
+
+  ;; Classify only names claimed by the C router. Prefill's exact arity depends on the model.
+  (def classify ((verb str) (argc int)) -> int
+    (cond
+      ((equal verb "LLAMA3_CLOSE") (if (= argc 0) 1 0))
+      ((or (< (len verb) 10) (not (equal (sub verb 0 10) "LLAMA3_KV_"))) 0)
+      ((and (equal verb "LLAMA3_KV_INFO") (= argc 0)) 2)
+      ((and (equal verb "LLAMA3_KV_RECV_POLL") (= argc 0)) 3)
+      ((and (equal verb "LLAMA3_KV_SEND") (= argc 6)) 4)
+      ((and (equal verb "LLAMA3_KV_RECV") (= argc 5)) 5)
+      ((and (equal verb "LLAMA3_KV_RECV_ASYNC") (= argc 4)) 6)
+      ((and (equal verb "LLAMA3_KV_RECV_COMMIT") (= argc 2)) 7)
+      ((and (equal verb "LLAMA3_KV_PREFILL_PIPE") (>= argc 6)) 8)
+      ((and (equal verb "LLAMA3_KV_RECV_PIPE") (= argc 4)) 9)
+      (t -1)))
+
+  ;; Strict signed decimal scanner, including negative zero and arbitrary leading zeroes.
+  (def- decimal-loop ((s str) (i i64) (a int) (cap int) (sat? bool)) -> int
+    (if (= i (len s)) a
+      (let ((d (- (byte s i) 48)))
+        (cond ((or (< d 0) (> d 9)) -1)
+              ((> a (/ (- cap d) 10)) (if sat? (decimal-loop s (fx+ i 1) cap cap sat?) -1))
+              (t (decimal-loop s (fx+ i 1) (+ (* a 10) d) cap sat?))))))
+
+  ;; RPC arguments are nonnegative signed-32 integers bounded by the verb and model.
+  (def- rpc-int ((s str) (lo int) (hi int)) -> int
+    (let* ((neg (and (> (len s) 0) (= (byte s 0) 45))) (i (if neg 1 0))
+           (n (if (>= i (len s)) -1 (decimal-loop s i 0 2147483647 nil))))
+      (if (or (< n lo) (> n hi) (and neg (not (= n 0)))) -1 n)))
+
+  ;; Parse bounds in wire order; return nil on the first invalid token.
+  (def- rpc-ints ((args (list str)) (bounds (list int)) (acc (list int))) -> (? (list int))
+    (if (null bounds) (reverse acc)
+      (let ((x (rpc-int (car args) (car bounds) (at bounds 1))))
+        (if (< x 0) nil (rpc-ints (cdr args) (cdr (cdr bounds)) (cons x acc))))))
+
+  ;; Pending/arity policy precedes numeric/mode/group validation.
+  (def parse-args ((vid int) (m Shape) (pending? bool) (args (list str)))
+    (let* ((b (if (= (Shape-spec m) 0) (Shape-batch m) (Shape-spec m)))
+           (cap (Shape-capacity m)) (vocab (Shape-vocab m)) (prefix '(0 15 0 255)))
+      (cond
+        ((if (= vid 7) (not pending?) pending?) -1)
+        ((and (= vid 8) (or (and (= (Shape-spec m) 0) (not (= b 1))) (< b 1) (> b 64) (not (= (len args) (+ 5 b))))) -2)
+        (t (let* ((bd (case vid
+                         (4 (append prefix (list 0 63 1 cap 0 (- vocab 1))))
+                         ((5 9) (append prefix '(0 63 0 1)))
+                         (6 (append prefix (list 1 cap 0 2)))
+                         (7 '(0 63 0 1))
+                         (8 (append prefix (list 0 0 0 (- cap b) 1 b)))
+                         (else nil)))
+                  (iv (if (and bd (>= (len args) (/ (len bd) 2))) (rpc-ints args bd nil) nil)))
+             (if iv iv -3))))))
+
+  ;; C mode encoding: low nibble is wire dtype, high nibble selects four staging slots.
+  (def mode-plan ((mode str) (local int) (send? bool)) -> int
+    (cond ((equal mode "bulk") (if (dtype? local) local -2))
+          ((equal mode "layer") (if (dtype? local) (+ 16 local) -2))
+          ((and send? (equal mode "bulk_fp8")) (if (= local 1) -2 2))
+          (t -1)))
+
+  ;; strtoll-style timeout override: leading whitespace/sign, no trailing bytes; zero disables deadline.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (< i (len s))
+      (let ((b (byte s i))) (if (or (= b 32) (and (>= b 9) (<= b 13))) (skip-ws s (fx+ i 1)) i)) i))
+
+  (def parse-timeout ((pg int) (override str)) -> int
+    (let* ((base (if (> pg 0) pg 15000)) (i (skip-ws override 0)) (n (len override))
+           (sign (if (< i n) (byte override i) 0)) (j (if (or (= sign 43) (= sign 45)) (fx+ i 1) i))
+           (v (if (< j n) (decimal-loop override j 0 2147483647 t) -1)))
+      (if (or (< v 0) (and (= sign 45) (> v 0))) base v)))
+
+  ;; Sampled wait policy; async errors get 1000 ms grace unless the transfer deadline expires first.
+  (def wait-step ((async? bool) (now int) (deadline int) (timeout int) (since int)) -> (list int)
+    (let* ((expired (and (> timeout 0) (>= now deadline))) (es (if (and async? (< since 0)) now since))
+           (grace (and (<= es 9223372036854774807) (>= now (+ es 1000)))))
+      (list (cond ((and async? (or grace expired)) 1) (expired 2) (t 0)) es)))
+
+  ;; KVX1/KVF1 fields are u32 little-endian, independent of the adapter's native word size.
+  (def- u32s? ((fields (list int))) -> bool
+    (or (null fields) (and (>= (car fields) 0) (<= (car fields) 4294967295) (u32s? (cdr fields)))))
+
+  (def header ((m Shape) (nb int) (nt int) (first int) (wire int)) -> str
+    (let* ((w (Shape-world m)) (h (if (> w 0) (/ (Shape-kv m) w) -1)) (layers (Shape-layers m)) (dh (Shape-dh m)))
+      (if (u32s? (list layers nb nt first wire h dh))
+        (cat (bytes-u32 1263949873) (bytes-u32 layers) (bytes-u32 nb) (bytes-u32 nt) (bytes-u32 first)
+             (bytes-u32 wire) (bytes-u32 h) (bytes-u32 dh)) "")))
+
+  (def footer ((nt int) (first int)) -> str
+    (cat (bytes-u32 1263945265) (bytes-u32 first) (bytes-u32 nt) (bytes-u32 0)))
+
+  ;; Wire validation precedes any unpack or decode-state mutation.
+  (def check-header ((m Shape) (h str) (pipe? bool)) -> int
+    (let ((w (Shape-world m)) (kv (Shape-kv m)))
+      (cond
+        ((or (< (len h) 32) (< (Shape-layers m) 1) (< w 1) (< kv 1) (< (Shape-dh m) 1)
+             (< (Shape-capacity m) 1) (< (Shape-blocks m) 1) (< (Shape-vocab m) 1) (not (= (mod kv w) 0))) -6)
+        ((or (not (= (bytes-u32-at h 0) 1263949873)) (not (= (bytes-u32-at h 4) (Shape-layers m)))
+             (not (= (bytes-u32-at h 24) (/ kv w))) (not (= (bytes-u32-at h 28) (Shape-dh m)))) -1)
+        ((or (< (bytes-u32-at h 12) 1) (> (bytes-u32-at h 12) (Shape-capacity m))) -2)
+        ((or (not (= (bytes-u32-at h 8) (blocks-for (bytes-u32-at h 12)))) (> (bytes-u32-at h 8) (Shape-blocks m))) -3)
+        ((and (not pipe?) (>= (bytes-u32-at h 16) (Shape-vocab m))) -4)
+        ((not (dtype? (bytes-u32-at h 20))) -5)
+        (t 0))))
+
+  (def check-footer ((m Shape) (f str) (nt int)) -> bool
+    (and (>= (len f) 16) (> nt 0) (= (bytes-u32-at f 0) 1263945265) (= (bytes-u32-at f 8) nt)
+         (< (bytes-u32-at f 4) (Shape-vocab m))))
+
+  ;; Preserve full-batch input buffer uploads, even for single-sequence commit.
+  (def token-bytes ((m Shape) (seq int) (nt int) (first int)) -> int
+    (let ((b (Shape-batch m)))
+      (if (or (< b 1) (> b 64) (< seq 0) (>= seq b) (< nt 1) (> nt (Shape-capacity m)) (< first 0) (>= first (Shape-vocab m))) -1 (* b 4))))
+
+  ;; Host preflight hashes all rows, including padding rows in speculative prefill.
+  (def- pipe-hash ((toks (list str)) (vocab int) (fp int) (acc (list int)))
+    (if (null toks) (list (u64->i64 (u64-and fp 9223372036854775807)) (reverse acc))
+      (let ((v (rpc-int (car toks) 0 (- vocab 1))))
+        (if (< v 0) nil (pipe-hash (cdr toks) vocab (u64* (u64-xor fp v) 1099511628211) (cons v acc))))))
+
+  (def pipe-plan ((m Shape) (sig int) (p int) (valid int) (toks (list str)))
+    (let* ((nt (+ p valid)) (r (pipe-hash toks (Shape-vocab m) (u64-xor (u64-xor sig (u64-shl p 16)) valid) nil)))
+      (if (and r (<= (Shape-capacity m) 2147483647)) (list nt (blocks-for nt) (at r 0) (at r 1)) nil))))
