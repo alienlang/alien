@@ -1311,6 +1311,16 @@
     "tests/media/webp_vp8_enc/modes_mods/loop_filter_frames.aln"
     "tests/stdlib/media/jpeg_checked_mods/errors_1_to_6.aln"
     "tests/stdlib/media/jpeg_checked_mods/errors_7_to_13.aln"
+    "tests/game/bench_runner/checkout_mods/outputs.aln"
+    "tests/game/bench_runner/checkout_mods/runs.aln"
+    "tests/game/bench_runner/checkout_mods/tree.aln"
+    "tests/game/titan_defense_mods/packets.aln"
+    "tests/game/titan_defense_mods/regressions.aln"
+    "tests/game/titan_defense_mods/regressions_restore.aln"
+    "tests/game/v10_wasm_simd/parser_mods/leb.aln"
+    "tests/game/v10_wasm_simd/parser_mods/sections.aln"
+    "tests/media/r5_m1i_jdec_mods/baseline_jdec.aln"
+    "tests/media/r5_m1i_jdec_mods/baseline_lut2.aln"
 ))
 
 

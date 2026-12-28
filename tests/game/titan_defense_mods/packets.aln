@@ -1,0 +1,22 @@
+;;; tests/game/titan_defense_mods/packets.aln -- AGIN packet, step loop and forged AGST helpers for
+;;; test_titan_defense.aln.
+
+(module titan_defense_mods.packets
+  (import game.core :as gcore)
+  (import titan_defense :as td)
+  (import game_test_helpers :only (agin agin-touch))
+  (export mk-agin step-n mk-bad-agst)
+
+  ;; AGIN v1 packet whose pointer sits at (tx, ty); when tdn it is down and one touch record (phase 1) follows.
+  (def mk-agin ((kd i64) (kp i64) (tx f64) (ty f64) (tdn bool)) -> str
+    (if tdn (agin-touch kd kp tx ty 1 1 tx ty) (agin kd kp tx ty 0)))
+
+  (def step-n ((st td/TdState) (in str) (n i64)) -> td/TdState
+    (if (fx<= n 0) st
+      (step-n (cdr (td/td-step st in "" 16667)) in (fx- n 1))))
+
+  ;; Encodes a raw AGST1 snapshot with a custom 1960-byte body for fail-closed restore testing.
+  (def mk-bad-agst ((snap-ok str) (off i64) (patch str)) -> str
+    (let* ((body (gcore/ag-agst-body snap-ok))
+           (body2 (cat (sub body 0 off) (cat patch (sub body (fx+ off (len patch)) (len body))))))
+      (gcore/ag-encode-agst (td/td-schema-hash) 0 0 4 0 0 0 (td/td-fixed-dt-us) 0 "" body2))))

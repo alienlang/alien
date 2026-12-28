@@ -1,0 +1,48 @@
+;;; tests/game/bench_runner/checkout_mods/runs.aln -- Environment and execution helpers for stand-in runs of
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.checkout_mods.runs
+  (import sh :as sh)
+  (import bench_runner.support :only (Ctx ctx-dir ctx-elf EnvPairs Out))
+  (export run-elf run-env run-logged run-outside run-program)
+
+  ;; ---- Runs ----
+
+  ;; Environment of a stand-in run: only the stand-in tools and TMPDIR, a home without Bun, and no inherited settings.
+  (def run-env ((root str) (more EnvPairs)) -> EnvPairs
+    (let (((base EnvPairs)
+            (list (cons "PATH" (cat root "/bin")) (cons "HOME" (cat root "/user")) (cons "ALIEN_SCRIPT_PATH" nil)
+                  (cons "NODE_BIN" nil) (cons "BUN_BIN" nil) (cons "TMPDIR" (cat root "/tmp")))))
+      (append base more)))
+
+  ;; Run a compiled benchmark from dir.
+  (def run-program ((elf str) (root str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+    (sh/exec-in-dir dir (run-env root more) (append (list "timeout" "-k" "5" "--" "120" elf) args) ""))
+
+  ;; Run the compiled benchmark from dir.
+  (def run-elf ((ctx Ctx) (root str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+    (run-program (ctx-elf ctx) root dir more args))
+
+  ;; Start a fresh log, run the compiled benchmark with LANGUAGE set, which no child may see, and return its result.
+  (def run-logged ((ctx Ctx) (root str)) -> Out (!fs !exec)
+    (progn (write-file (cat root "/log") "") (run-elf ctx root root (list (cons "LANGUAGE" "de")) nil)))
+
+  ;; True when dir or a directory above it is an Alien checkout, where the benchmark would find a root.
+  (def- in-checkout-p ((dir str)) -> bool !fs-ro
+    (cond
+      ((sh/exists-p (sh/path-join dir "bench/games/run_all_benchmarks.aln")) t)
+      ((equal (sh/dirname dir) dir) nil)
+      (t (in-checkout-p (sh/dirname dir)))))
+
+  ;; Run the benchmark where it finds no checkout. When TMPDIR is inside one, a copy in /tmp runs instead, and PATH names
+  ;; no tool at all, so that even a wrong root could not build or write anything.
+  (def run-outside ((ctx Ctx) (root str)) -> Out (!fs !fs-ro !exec)
+    (let (((bare EnvPairs) (list (cons "PATH" "/nonexistent"))))
+      (if (not (in-checkout-p (ctx-dir ctx)))
+        (run-program (ctx-elf ctx) root "/" bare nil)
+        (let ((copy (sh/mktemp-file "/tmp" "alien-games-bench")))
+          (if (or (null copy) (not (sh/cp-file (ctx-elf ctx) copy)))
+            (error "cannot copy the benchmark to /tmp")
+            (let ((r (run-program copy root "/" bare nil)))
+              (sys-unlink copy)
+              r)))))))

@@ -2,185 +2,25 @@
 ;;; color checks for the Wave M1I suite.
 
 (module r5_m1i_jdec_mods.baseline
-  (import media_simd_helpers :as simd)
-  (import r5_m1i_jdec_mods.fixtures :only (chk mk-m1i-tab m1i-push-bits m1i-bytes->sb m1i-pad-zeros m1i-build-stream
-            m1i-fill-blk16!))
+  (import r5_m1i_jdec_mods.baseline_jdec :as jdec)
+  (import r5_m1i_jdec_mods.baseline_lut2 :as lut2)
   (export m1i-tail-sweep test-m1i-bo0-rollback test-m1i-flt19-sat test-420-lut2-parity test-flt19-r0-sat
             color420-widths-loop)
 
   ;; Runs flt=16 mode=6 on a 16-block stream across tail pads 0..16, crossing x22 <= send-8 vs > send-8 at every offset.
-  (def m1i-tail-sweep ((tab u8-vec) (ref str) (pad i64) (hw-on bool)) -> i64
-    (if (fx> pad 16)
-      0
-      (let* ((raw (m1i-build-stream pad))
-             (out (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw (len raw) tab 1024 16))
-             (done (u8-vec-u32-at out 1072))
-             (stat (u8-vec-u32-at out 1080)))
-        (if hw-on
-          (progn
-            (chk (and (fx= done 16) (fx= stat 0)) (cat "m1i tail pad=" (str pad) " status"))
-            (chk (equal (sub (simd/u8->str out) 0 1024) ref) (cat "m1i tail pad=" (str pad) " pixel drift")))
-          (chk (and (fx= done 0) (fx= stat 0)) (cat "m1i tail sw pad=" (str pad) " status")))
-        (m1i-tail-sweep tab ref (fx+ pad 1) hw-on))))
+  (def m1i-tail-sweep ((tab u8-vec) (ref str) (pad i64) (hw-on bool)) -> i64 (jdec/m1i-tail-sweep tab ref pad hw-on))
 
   ;; Verifies adversarial crafted qzz bo==0 AC overwrites with out-of-range dc0 congruent to 0 mod 2^16 roll back (done=0, stat=1).
-  (def test-m1i-bo0-rollback ((raw str) (hw-on bool)) -> i64
-    (let* ((base (mk-m1i-tab 0))
-           ;; Case A: qzz[0] = (16384 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = -6 => dc_val = +4 => dc0 = 65536 (0 mod 2^16).
-           (tab-a (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 16384 16)) 16388 0))
-           (dst-a (simd/put-i64-le! (u8-vec-make 1088 0) 1048 -6))
-           (out-a (u8-vec-png-unfilter-row 16 6 dst-a 128 raw (len raw) tab-a 1024 16))
-           ;; Case B: qzz[0] = (32768 << 16), qzz[1] = 0 (q=0, bo=0), dc_prev = 0 => dc_val = +10 => dc0 = -327680 (0 mod 2^16).
-           (tab-b (u8-vec-set-u32 (u8-vec-set-u32 base 16384 (fxshl 32768 16)) 16388 0))
-           (out-b (u8-vec-png-unfilter-row 16 6 (u8-vec-make 1088 0) 128 raw (len raw) tab-b 1024 16)))
-      (if hw-on
-        (progn
-          (chk (and (fx= (u8-vec-u32-at out-a 1072) 0) (fx= (u8-vec-u32-at out-a 1080) 1))
-               "m1i bo==0 dc0=65536 rollback")
-          (chk (and (fx= (u8-vec-u32-at out-b 1072) 0) (fx= (u8-vec-u32-at out-b 1080) 1))
-               "m1i bo==0 dc0=-327680 rollback"))
-        (progn
-          (chk (and (fx= (u8-vec-u32-at out-a 1072) 0) (fx= (u8-vec-u32-at out-a 1080) 0))
-               "m1i bo==0 sw case A")
-          (chk (and (fx= (u8-vec-u32-at out-b 1072) 0) (fx= (u8-vec-u32-at out-b 1080) 0))
-               "m1i bo==0 sw case B"))))
-    0)
+  (def test-m1i-bo0-rollback ((raw str) (hw-on bool)) -> i64 (jdec/test-m1i-bo0-rollback raw hw-on))
 
   ;; Verifies flt=19 mode=2 progressive IDCT saturating sqrshrn/sqshrn parity on extreme i16 coeffs (1023..10000, -2000).
-  (def test-m1i-flt19-sat ((hw-on bool)) -> str
-    (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
-           ((c0 !u8-vec) (m1i-fill-blk16! (u8-vec-make 1024 0) 0 0 1023 0 nil))
-           ((c1 !u8-vec) (m1i-fill-blk16! c0 128 0 1100 0 nil))
-           ((c2 !u8-vec) (m1i-fill-blk16! c1 256 0 1200 0 nil))
-           ((c3 !u8-vec) (m1i-fill-blk16! c2 384 0 1500 0 nil))
-           ((c4 !u8-vec) (m1i-fill-blk16! c3 512 0 2000 0 nil))
-           ((c5 !u8-vec) (m1i-fill-blk16! c4 640 0 -2000 0 nil))
-           ((c6 !u8-vec) (m1i-fill-blk16! c5 768 0 10000 0 nil))
-           (c7 (m1i-fill-blk16! c6 896 0 1500 -1200 t))
-           (out (u8-vec-png-unfilter-row 19 2 (u8-vec-make 512 0) 8 c7 0 q1 0 1))
-           (dig (sha256 (simd/u8->str out)))
-           (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
-      (if hw-on
-        (progn
-          (chk (equal hex "fdb0ef886a07f39fca5ae4057963398d4fb08c392d11f691f13b47f0ec041ce9")
-               (cat "m1i flt19 sat golden mismatch: " hex))
-          hex)
-        (progn
-          (chk (equal (simd/u8->str out) (simd/u8->str (u8-vec-make 512 0))) "m1i flt19 sw untouched")
-          "sw"))))
-
-  ;; Populates 1024-entry synthetic mode=0 AC LUT with 1b EOB, 3b safe 2-sym codes, and 3b big-val (>safe_lim) code.
-  (def- fill-420-ac! ((v !u8-vec) (off i64) (i i64) (big-val i64)) -> !u8-vec
-    (if (fx>= i 1024) v
-      (let* ((c (fxshr i 7))
-             (e (cond
-                  ((fx< c 4) 1)
-                  ((fx= c 4) (fxor 35 (fxshl 2051 10)))
-                  ((fx= c 5) (fxor 35 (fxor (fxshl 1 6) (fxshl 2044 10))))
-                  ((fx= c 6) (fxor 35 (fxor (fxshl 15 6) (fxshl 2049 10))))
-                  (t (fxor 35 (fxshl (fx+ 2048 big-val) 10))))))
-        (fill-420-ac! (u8-vec-set-u32 v (fx+ off (fxshl i 2)) e) off (fx+ i 1) big-val))))
-
-  ;; Populates mode=0 Y/C qzz[0..63] with distinct even byte offsets and quantizer q-val.
-  (def- fill-420-qzz! ((v !u8-vec) (k i64) (q-val i64)) -> !u8-vec
-    (if (fx>= k 64) v
-      (let* ((e (fxor (fxshl q-val 16) (fxshl k 1)))
-             ((v1 !u8-vec) (u8-vec-set-u32 v (fx+ 16384 (fxshl k 2)) e)))
-        (fill-420-qzz! (u8-vec-set-u32 v1 (fx+ 16640 (fxshl k 2)) e) (fx+ k 1) q-val))))
-
-  ;; Populates 1024-entry balanced DC LUT (1b '0' -> +1, 1b '1' -> -1) so running DC stays bounded across 64 MCUs.
-  (def- fill-420-dc! ((v !u8-vec) (off i64) (i i64)) -> !u8-vec
-    (if (fx>= i 1024) v
-      (let ((e (if (fx< i 512) (fxor 33 (fxshl 2049 10)) (fxor 33 (fxshl 2047 10)))))
-        (fill-420-dc! (u8-vec-set-u32 v (fx+ off (fxshl i 2)) e) off (fx+ i 1)))))
-
-  ;; Builds a 19456B mode=0 4:2:0 table exercising 2-sym, sym+EOB, EOB, and bit-55 |val|>safe_lim scalar range check.
-  (def- mk-420-tab ((q-val i64) (big-val i64)) -> u8-vec
-    (let* (((t0 !u8-vec) (fill-420-dc! (fill-420-dc! (u8-vec-make 19456 0) 0 0) 8192 0))
-           ((t1 !u8-vec) (fill-420-ac! (fill-420-ac! t0 4096 0 big-val) 12288 0 big-val))
-           ((t2 !u8-vec) (fill-420-qzz! t1 0 q-val))
-           (m1 4294967295))
-      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 t2 17408 m1) 17412 m1) 17416 8)))
-
-  ;; Encodes n 4:2:0 blocks: 1b DC + alternating 2-sym, k==63 boundary (3x r=15 + r=15 -> k=63!), big-val bit-55, and EOB.
-  (def- enc-420-blks ((st (tuple (list i64) i64 i64)) (i i64) (n i64) (hit-big? bool)) -> (tuple (list i64) i64 i64)
-    (if (fx>= i n) st
-      (let* ((s1 (m1i-push-bits (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (fxand (fx+ i (fx/ i 6)) 1) 1))
-             (kind (fxand i 3))
-             (s2 (cond
-                   ((fx= kind 0) ;; 2-sym ('100','101') + EOB ('0')
-                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 4 3))
-                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 5 3)))
-                      (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 0 1)))
-                   ((fx= kind 1) ;; 3x r=15 (k=16,32,48) + 7x r=1 (k=50..62) + r=0 (k=63): ends exactly on k==63 with no EOB.
-                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 6 3))
-                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 6 3))
-                           (c (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 6 3))
-                           (d (m1i-push-bits (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) 5 3))
-                           (e (m1i-push-bits (vec-ref d 0) (vec-ref d 1) (vec-ref d 2) 5 3))
-                           (f (m1i-push-bits (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) 5 3))
-                           (g (m1i-push-bits (vec-ref f 0) (vec-ref f 1) (vec-ref f 2) 5 3))
-                           (h (m1i-push-bits (vec-ref g 0) (vec-ref g 1) (vec-ref g 2) 5 3))
-                           (j (m1i-push-bits (vec-ref h 0) (vec-ref h 1) (vec-ref h 2) 5 3))
-                           (k (m1i-push-bits (vec-ref j 0) (vec-ref j 1) (vec-ref j 2) 5 3)))
-                      (m1i-push-bits (vec-ref k 0) (vec-ref k 1) (vec-ref k 2) 4 3))) ;; k=63 exact, NO EOB!
-                   ((fx= kind 2) ;; Bit-55 |val|>safe_lim ('111') + '100' + EOB
-                    (let* ((a (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) (if hit-big? 7 4) 3))
-                           (b (m1i-push-bits (vec-ref a 0) (vec-ref a 1) (vec-ref a 2) 4 3)))
-                      (m1i-push-bits (vec-ref b 0) (vec-ref b 1) (vec-ref b 2) 0 1)))
-                   (t ;; DC-only ('0')
-                    (m1i-push-bits (vec-ref s1 0) (vec-ref s1 1) (vec-ref s1 2) 0 1)))))
-        (enc-420-blks s2 (fx+ i 1) n hit-big?))))
+  (def test-m1i-flt19-sat ((hw-on bool)) -> str (jdec/test-m1i-flt19-sat hw-on))
 
   ;; Verifies mode=0 4:2:0 nmcu=64 2-symbol LUT fast path (k==63 sym1 end, bit-55 scalar check, rollback on |val*q|>1023).
-  (def test-420-lut2-parity ((hw-on bool)) -> str
-    (let* ((s (enc-420-blks (vec nil 0 0) 0 384 t))
-           (bc (vec-ref s 2))
-           (sf (if (fx> bc 0) (m1i-push-bits (vec-ref s 0) (vec-ref s 1) bc 0 (fx- 8 bc)) s))
-           (bs (reverse (vec-ref sf 0)))
-           (raw (m1i-pad-zeros (m1i-bytes->sb bs (strbuf-new (fx+ (length bs) 4))) 4))
-           ;; Valid case: q=20, big-val=51 -> 51*20=1020 <= 1023 (passes bit-55 scalar range check!)
-           (tab-ok (mk-420-tab 20 51))
-           (pw 1024)
-           (st-off (fx* pw 24))
-           (out-ok (u8-vec-png-unfilter-row 16 0 (u8-vec-make (fx+ st-off 64) 0) pw raw (len raw) tab-ok st-off 64))
-           ;; Rollback case: q=20, big-val=52 -> 52*20=1040 > 1023 (must roll back: done=0, stat=1!)
-           (tab-rb (mk-420-tab 20 52))
-           (out-rb (u8-vec-png-unfilter-row 16 0 (u8-vec-make (fx+ st-off 64) 0) pw raw (len raw) tab-rb st-off 64))
-           (dig (sha256 (sub (simd/u8->str out-ok) 0 st-off)))
-           (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
-      (if hw-on
-        (progn
-          (chk (and (fx= (u8-vec-u32-at out-ok (fx+ st-off 48)) 64) (fx= (u8-vec-u32-at out-ok (fx+ st-off 56)) 0))
-               "420 lut2 nmcu=64 done==64 stat==0")
-          (chk (and (fx= (u8-vec-u32-at out-rb (fx+ st-off 48)) 0) (fx= (u8-vec-u32-at out-rb (fx+ st-off 56)) 1))
-               "420 lut2 bit-55 |val*q|>1023 rollback")
-          hex)
-        "sw")))
+  (def test-420-lut2-parity ((hw-on bool)) -> str (lut2/test-420-lut2-parity hw-on))
 
   ;; Verifies flt=19 mode=2 exact Pass-1 saturation parity on extreme out-of-range row-0-only blocks (k1=12000, k5=-9000; k1=k5=9000).
-  (def test-flt19-r0-sat ((hw-on bool)) -> str
-    (if (not hw-on) "sw"
-      (let* ((q1 (simd/fill-m1f-qzz (u8-vec-make 192 0) 0 1))
-             ;; Block 0: zigzag k1=12000 (nat [0,1]), k5=-9000 (nat [0,2]); Block 1: zigzag k1=9000, k5=9000.
-             ((c0 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 256 0) 2 12000) 10 (fxand -9000 65535)))
-             (c1 (u8-vec-set-u16 (u8-vec-set-u16 c0 130 9000) 138 9000))
-             (out (u8-vec-png-unfilter-row 19 2 (u8-vec-make 128 0) 2 c1 0 q1 0 1))
-             (dig (sha256 (simd/u8->str out)))
-             (hex (simd/to-hex-loop dig 0 (len dig) (strbuf-new 64))))
-        (chk (fx= (u8-vec-ref out 0) 210) "flt19 mode=2 row0-only k1=12000 k5=-9000 pix[0]==210")
-        (chk (fx= (u8-vec-ref out 15) 46) "flt19 mode=2 row0-only k1=k5=9000 pix[7]==46")
-        (chk (equal hex "42dcbd9670f900665758ce077c360abce71b7514490c4993ce586b3d5ac16a44")
-             (cat "flt19 mode=2 row0-only golden mismatch: " hex))
-        hex)))
+  (def test-flt19-r0-sat ((hw-on bool)) -> str (jdec/test-flt19-r0-sat hw-on))
 
   ;; Verifies flt=10 bpp=11 4:2:0 paired 2-row + 1-row fancy color across edge widths (20..100).
-  (def color420-widths-loop ((ws (list i64)) (sb !strbuf)) -> str
-    (if (null ws)
-      (let ((d (sha256 (strbuf-to-str sb)))) (simd/to-hex-loop d 0 (len d) (strbuf-new 64)))
-      (let* ((w (car ws)) (cw (fxshr (fx+ w 1) 1))
-             (src (simd/make-rand-u8 (fx* 24 (fx+ w 2)) (fx+ 7700 w)))
-             (c0 (fxor (fxshl 16 8) (fxshl w 24)))
-             (y0 (u8-vec-png-unfilter-row 10 11 (u8-vec-make (fx* 16 (fx* w 3)) 0) 0 src c0 (u8-vec-make 0 0) cw w))
-             ((sb1 !strbuf) (strbuf-push-str! sb (simd/u8->str y0))))
-        (color420-widths-loop (cdr ws) sb1)))))
+  (def color420-widths-loop ((ws (list i64)) (sb !strbuf)) -> str (jdec/color420-widths-loop ws sb)))

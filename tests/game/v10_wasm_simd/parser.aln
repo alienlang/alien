@@ -3,67 +3,29 @@
 
 (module v10_wasm_simd.parser
   (import v10_wasm_simd.support :only (bytes-of))
+  (import v10_wasm_simd.parser_mods.leb :as leb)
+  (import v10_wasm_simd.parser_mods.sections :as sec)
   (export parse-type-vts parse-wasm-module read-uleb skip-fixed skip-memarg skip-sleb skip-valtype WasmBody
           WasmBody-bytes WasmBody-off WasmMod WasmMod-bodies WasmMod-exports WasmMod-func-names WasmMod-has-simd-tg
           WasmMod-imported-funcs)
 
   ;; ---- LEB128 and immediates ----
 
-  ;; Strict ULEB128 u32 reader returning (val . next-pos); rejects truncated or overlong encodings.
-  (def- read-uleb-loop ((buf str) (pos i64) (end i64) (val i64) (shift i64) (cnt i64)) -> (pair i64 i64)
-    (if (fx>= pos end) (error "truncated ULEB128")
-      (let* ((b (byte buf pos)) (nc (fx+ cnt 1))
-             (_ (if (or (fx> nc 5) (and (fx= nc 5) (not (fx= (fxand b 240) 0)))) (error "overlong ULEB128") 0))
-             (nv (fxor val (fxshl (fxand b 127) shift))))
-        (if (fx= (fxand b 128) 0) (cons nv (fx+ pos 1)) (read-uleb-loop buf (fx+ pos 1) end nv (fx+ shift 7) nc)))))
-
   ;; Read a strict 32-bit ULEB128 integer from buf[pos..end).
-  (def read-uleb ((buf str) (pos i64) (end i64)) -> (pair i64 i64) (read-uleb-loop buf pos end 0 0 0))
-
-  ;; Strict SLEB128 skipper validating max-bits, non-negativity when requested, and sign-extension bits.
-  (def- skip-sleb-loop ((buf str) (pos i64) (end i64) (max-bits i64) (max-bytes i64) (non-neg bool) (cnt i64)) -> i64
-    (if (fx>= pos end)
-      (error "truncated SLEB128")
-      (let* ((b (byte buf pos))
-             (nc (fx+ cnt 1))
-             (_ (if (fx> nc max-bytes) (error (cat "overlong SLEB" (str max-bits))) 0)))
-        (if (fx= (fxand b 128) 0)
-          (progn
-            (if (and non-neg (not (fx= (fxand b 64) 0)))
-              (error (cat "negative SLEB" (str max-bits) " not allowed"))
-              0)
-            (if (fx= nc max-bytes)
-              (let* ((rem-bits (fx- max-bits (fx* (fx- max-bytes 1) 7)))
-                     (sign-bit (fxshl 1 (fx- rem-bits 1)))
-                     (hi-mask (fxand (fxxor (fx- (fxshl 1 rem-bits) 1) 127) 127))
-                     (expected (if (not (fx= (fxand b sign-bit) 0)) hi-mask 0)))
-                (if (not (fx= (fxand b hi-mask) expected))
-                  (error (cat "invalid SLEB" (str max-bits) " sign bits"))
-                  0))
-              0)
-            (fx+ pos 1))
-          (skip-sleb-loop buf (fx+ pos 1) end max-bits max-bytes non-neg nc)))))
+  (def read-uleb ((buf str) (pos i64) (end i64)) -> (pair i64 i64) (leb/read-uleb buf pos end))
 
   ;; Skip a strict SLEB128 immediate of width max-bits in buf[pos..end).
   (def skip-sleb ((buf str) (pos i64) (end i64) (max-bits i64) (non-neg bool)) -> i64
-    (skip-sleb-loop buf pos end max-bits (fx/ (fx+ max-bits 6) 7) non-neg 0))
+    (leb/skip-sleb buf pos end max-bits non-neg))
 
   ;; Skip n fixed bytes inside [pos, end), failing closed on truncation.
-  (def skip-fixed ((pos i64) (end i64) (n i64)) -> i64
-    (if (fx> (fx+ pos n) end) (error (cat "truncated fixed immediate (need " (str n) " bytes at " (str pos) "/" (str end) ")")) (fx+ pos n)))
+  (def skip-fixed ((pos i64) (end i64) (n i64)) -> i64 (leb/skip-fixed pos end n))
 
   ;; Skip a Wasm memarg (including multi-memory memidx when flags bit 6 is set).
-  (def skip-memarg ((buf str) (pos i64) (end i64)) -> i64
-    (let* ((r1 (read-uleb buf pos end)) (p1 (cdr r1))
-           (p2 (if (not (fx= (fxand (car r1) 64) 0)) (cdr (read-uleb buf p1 end)) p1)))
-      (cdr (read-uleb buf p2 end))))
+  (def skip-memarg ((buf str) (pos i64) (end i64)) -> i64 (leb/skip-memarg buf pos end))
 
   ;; Strict core/SIMD128 valtype validator (rejects GC typed-reference prefixes 0x63/0x64).
-  (def skip-valtype ((buf str) (pos i64) (end i64)) -> i64
-    (if (fx>= pos end) (error "truncated valtype")
-      (let ((vt (byte buf pos)))
-        (if (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124) (fx= vt 123) (fx= vt 112) (fx= vt 111))
-          (fx+ pos 1) (error (cat "Unsupported valtype " (str vt) " at offset " (str pos)))))))
+  (def skip-valtype ((buf str) (pos i64) (end i64)) -> i64 (leb/skip-valtype buf pos end))
 
   ;; ---- Sections ----
 
@@ -75,67 +37,7 @@
 
   ;; Parse valtype sequence inside type section, returning (next-pos . saw-v128).
   (def parse-type-vts ((sec str) (p i64) (n i64) (end i64) (saw bool)) -> (pair i64 bool)
-    (if (fx<= n 0) (cons p saw)
-      (parse-type-vts sec (skip-valtype sec p end) (fx- n 1) end (or saw (and (fx< p end) (fx= (byte sec p) 123))))))
-
-  ;; Parse Wasm Type section (id 1), returning saw-v128 flag.
-  (def- parse-type-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
-    (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in type section"))
-      (let* ((_ (if (or (fx>= p end) (not (fx= (byte sec p) 96))) (error "Unsupported type tag") 0))
-             (rp (read-uleb sec (fx+ p 1) end)) (r1 (parse-type-vts sec (cdr rp) (car rp) end saw))
-             (rr (read-uleb sec (car r1) end)) (r2 (parse-type-vts sec (cdr rr) (car rr) end (cdr r1))))
-        (parse-type-sec sec (car r2) (fx- cnt 1) end (cdr r2)))))
-
-  ;; Skip table/memory limits inside import section.
-  (def- skip-limits ((sec str) (p i64) (end i64)) -> i64
-    (let* ((_ (if (fx>= p end) (error "truncated limits") 0)) (fl (byte sec p)) (p1 (cdr (read-uleb sec (fx+ p 1) end))))
-      (if (not (fx= (fxand fl 1) 0)) (cdr (read-uleb sec p1 end)) p1)))
-
-  ;; Parse Wasm Import section (id 2), returning (imported-funcs . saw-v128).
-  (def- parse-import-sec ((sec str) (p i64) (cnt i64) (end i64) (imps i64) (saw bool)) -> (pair i64 bool)
-    (if (fx<= cnt 0) (if (fx= p end) (cons imps saw) (error "trailing bytes in import section"))
-      (let* ((rm (read-uleb sec p end)) (p1 (skip-fixed (cdr rm) end (car rm)))
-             (rn (read-uleb sec p1 end)) (p2 (skip-fixed (cdr rn) end (car rn)))
-             (_ (if (fx>= p2 end) (error "truncated import desc") 0)) (kind (byte sec p2)) (p3 (fx+ p2 1)))
-        (cond
-          ((fx= kind 0) (parse-import-sec sec (cdr (read-uleb sec p3 end)) (fx- cnt 1) end (fx+ imps 1) saw))
-          ((fx= kind 1) (parse-import-sec sec (skip-limits sec (skip-fixed p3 end 1) end) (fx- cnt 1) end imps saw))
-          ((fx= kind 2) (parse-import-sec sec (skip-limits sec p3 end) (fx- cnt 1) end imps saw))
-          ((fx= kind 3) (parse-import-sec sec (skip-fixed (skip-valtype sec p3 end) end 1) (fx- cnt 1) end imps (or saw (and (fx< p3 end) (fx= (byte sec p3) 123)))))
-          (t (error (cat "Unsupported import kind " (str kind))))))))
-
-  ;; Decode constant global init expression up to terminating 0x0b, returning (next-pos . saw-simd).
-  (def- parse-global-init ((sec str) (p i64) (end i64) (saw bool)) -> (pair i64 bool)
-    (if (fx>= p end) (error "truncated global init expr")
-      (let ((op (byte sec p)) (p1 (fx+ p 1)))
-        (cond
-          ((fx= op 11) (cons p1 saw))
-          ((fx= op 65) (parse-global-init sec (skip-sleb sec p1 end 32 nil) end saw))
-          ((fx= op 66) (parse-global-init sec (skip-sleb sec p1 end 64 nil) end saw))
-          ((fx= op 67) (parse-global-init sec (skip-fixed p1 end 4) end saw))
-          ((fx= op 68) (parse-global-init sec (skip-fixed p1 end 8) end saw))
-          ((or (fx= op 35) (fx= op 210)) (parse-global-init sec (cdr (read-uleb sec p1 end)) end saw))
-          ((fx= op 208) (parse-global-init sec (skip-fixed p1 end 1) end saw))
-          ((fx= op 253) (let ((rs (read-uleb sec p1 end)))
-                          (if (fx= (car rs) 12) (parse-global-init sec (skip-fixed (cdr rs) end 16) end t)
-                            (error (cat "Unsupported 0xfd global init sub-opcode " (str (car rs)))))))
-          (t (error (cat "Unsupported global init opcode " (str op))))))))
-
-  ;; Parse Wasm Global section (id 6), returning saw-simd flag.
-  (def- parse-global-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
-    (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in global section"))
-      (let* ((v128 (and (fx< p end) (fx= (byte sec p) 123))) (p1 (skip-fixed (skip-valtype sec p end) end 1))
-             (r (parse-global-init sec p1 end (or saw v128))))
-        (parse-global-sec sec (car r) (fx- cnt 1) end (cdr r)))))
-
-  ;; Parse Wasm Export section (id 7), populating export-name -> fidx map for function exports.
-  (def- parse-export-sec ((sec str) (p i64) (cnt i64) (end i64) (exps (map str i64))) -> (map str i64)
-    (if (fx<= cnt 0) (if (fx= p end) exps (error "trailing bytes in export section"))
-      (let* ((rn (read-uleb sec p end)) (p1 (cdr rn)) (p2 (skip-fixed p1 end (car rn)))
-             (_ (if (fx>= p2 end) (error "truncated export desc") 0))
-             (ri (read-uleb sec (fx+ p2 1) end))
-             (nexps (if (fx= (byte sec p2) 0) (put exps (sub sec p1 p2) (car ri)) exps)))
-        (parse-export-sec sec (cdr ri) (fx- cnt 1) end nexps))))
+    (sec/parse-type-vts sec p n end saw))
 
   ;; Parse Wasm Code section (id 10), recording absolute offset + slice for each body.
   (def- parse-code-sec ((buf str) (sec-start i64) (p i64) (cnt i64) (end i64) (acc (vec WasmBody))) -> (vec WasmBody)
@@ -144,24 +46,6 @@
              (_ (if (fx> bend end) (error "truncated function body") 0)))
         (parse-code-sec buf sec-start bend (fx- cnt 1) end (vec-push acc (make-WasmBody p1 (sub buf p1 bend)))))))
 
-  ;; Parse Wasm name subsection 1 (function names), preserving duplicate lists per name.
-  (def- parse-name-sub1 ((sub-s str) (p i64) (cnt i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
-    (if (fx<= cnt 0) (if (fx= p end) fnames (error "trailing bytes in function name subsection"))
-      (let* ((rf (read-uleb sub-s p end)) (rn (read-uleb sub-s (cdr rf) end)) (p2 (cdr rn))
-             (p3 (skip-fixed p2 end (car rn))) (fnm (sub sub-s p2 p3))
-             (prev (if (has fnames fnm) (get fnames fnm) nil)))
-        (parse-name-sub1 sub-s p3 (fx- cnt 1) end (put fnames fnm (cons (car rf) prev))))))
-
-  ;; Walk subsections inside the custom "name" section.
-  (def- parse-name-sec ((sec str) (p i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
-    (if (fx>= p end) fnames
-      (let* ((rl (read-uleb sec (fx+ p 1) end)) (ss (cdr rl)) (se (fx+ ss (car rl)))
-             (_ (if (fx> se end) (error "truncated name subsection") 0))
-             (nf (if (fx= (byte sec p) 1)
-                   (let* ((s1 (sub sec ss se)) (rc (read-uleb s1 0 (len s1)))) (parse-name-sub1 s1 (cdr rc) (car rc) (len s1) fnames))
-                   fnames)))
-        (parse-name-sec sec se end nf))))
-
   ;; Parse all sections of a Wasm binary starting at offset 8.
   (def- parse-sections ((buf str) (pos i64) (n i64) (bodies (vec WasmBody)) (exps (map str i64))
                         (fnames (map str (list i64))) (imps i64) (saw bool)) -> WasmMod
@@ -169,13 +53,13 @@
       (let* ((sid (byte buf pos)) (rl (read-uleb buf (fx+ pos 1) n)) (st (cdr rl)) (en (fx+ st (car rl)))
              (_ (if (fx> en n) (error "truncated Wasm section") 0)))
         (cond
-          ((fx= sid 1) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (parse-type-sec sec (cdr rc) (car rc) (len sec) nil)))))
-          ((fx= sid 2) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (ri (parse-import-sec sec (cdr rc) (car rc) (len sec) imps saw))) (parse-sections buf en n bodies exps fnames (car ri) (cdr ri))))
-          ((fx= sid 6) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (parse-global-sec sec (cdr rc) (car rc) (len sec) nil)))))
-          ((fx= sid 7) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies (parse-export-sec sec (cdr rc) (car rc) (len sec) exps) fnames imps saw)))
+          ((fx= sid 1) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (sec/parse-type-sec sec (cdr rc) (car rc) (len sec) nil)))))
+          ((fx= sid 2) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (ri (sec/parse-import-sec sec (cdr rc) (car rc) (len sec) imps saw))) (parse-sections buf en n bodies exps fnames (car ri) (cdr ri))))
+          ((fx= sid 6) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (sec/parse-global-sec sec (cdr rc) (car rc) (len sec) nil)))))
+          ((fx= sid 7) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies (sec/parse-export-sec sec (cdr rc) (car rc) (len sec) exps) fnames imps saw)))
           ((fx= sid 10) (let ((rc (read-uleb buf st en))) (parse-sections buf en n (parse-code-sec buf st (cdr rc) (car rc) en (vec)) exps fnames imps saw)))
           ((fx= sid 0) (let* ((sec (sub buf st en)) (rn (read-uleb sec 0 (len sec))) (p1 (cdr rn)) (p2 (skip-fixed p1 (len sec) (car rn))))
-                         (parse-sections buf en n bodies exps (if (equal (sub sec p1 p2) "name") (parse-name-sec sec p2 (len sec) fnames) fnames) imps saw)))
+                         (parse-sections buf en n bodies exps (if (equal (sub sec p1 p2) "name") (sec/parse-name-sec sec p2 (len sec) fnames) fnames) imps saw)))
           (t (parse-sections buf en n bodies exps fnames imps saw))))))
 
   ;; Parse a Wasm binary header and sections fail-closed.
