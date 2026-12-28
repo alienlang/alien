@@ -746,9 +746,15 @@
                (gen (fx+ (at m0 20) 1))
                (stk (at m0 24))
                (pfon (fx= (at m0 35) 1))
-               (tx (make-tx (if fwd (dfa-fcode d) (dfa-rcode d)) (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) 0 ctx
-                            ctx ctx fwd t gen gen))
-               ((m1 !i32-vec) (close-at tx (put (put (put m0 20 gen) 31 1) 32 0) stk 0))
+               (code (if fwd (dfa-fcode d) (dfa-rcode d)))
+               ((work !i32-vec) (put (put (put (put m0 20 gen) 31 1) 32 0) stk 0))
+               ((m1 !i32-vec)
+                (if (dfa-no-assert d)
+                  (let ((st2 (at work 23)))
+                    (closure-plain code work stk (fx+ stk 1) st2 gen))
+                  (closure (make-tx code (if fwd (dfa-fctab d) (dfa-rctab d)) (dfa-rep d) 0 ctx
+                                    ctx ctx fwd t gen gen)
+                           work stk (fx+ stk 1))))
                ((m2 !i32-vec) (if restart (add-leaf m1 (restart-mark)) m1))
                (fl (at m2 32))
                (hw (fxor prog (fxor (if full 2 0) (fxor (if noempty 4 0) (if (fx= (fxand fl 8) 8) (fxshl ctx 3) 0)))))
@@ -1430,13 +1436,13 @@
                     (else (op-close code ctab rep m k nbc fixmask rest
                             (op-add-leaf code ctab rep m nbc op a (at code (fx+ o 2)) mask 0 w0)))))))))))
 
-  ;; Converts the 5-word 26-bit target bitset for class c in read-only w into a canonical sorted byte-string state key.
-  (def- op-key ((w i32-vec) (base i64) (pc i64) (m i64) (out !strbuf)) -> str
-    (if (fx>= pc m)
-      (strbuf-to-str out)
-      (let* ((word (i32-vec-ref w (fx+ base (fx/ pc 26))))
-             (bit (fxshl 1 (fxmod pc 26))))
-        (op-key w base (fx+ pc 1) m (if (fx> (fxand word bit) 0) (strbuf-push-byte! out pc) out)))))
+  ;; Writes the set target bits in ascending pc order. Only actual target instructions have bits set.
+  (def- op-key ((w i32-vec) (base i64) (pc i64) (bits i64) (m i64) (out !strbuf)) -> str
+    (cond
+      ((fx> bits 0)
+       (op-key w base pc (fxand bits (fx- bits 1)) m (strbuf-push-byte! out (fx+ (fx- pc 26) (i64-ctz bits)))))
+      ((fx>= pc m) (strbuf-to-str out))
+      (t (op-key w (fx+ base 1) (fx+ pc 26) (i32-vec-ref w base) m out))))
 
   ;; Extracts initial (pc, 0) stack entries from state key string ks.
   (def- op-key-stk ((ks str) (i i64) (n i64) (acc (list i64))) -> (list i64)
@@ -1487,7 +1493,8 @@
   (def- op-finalize ((d Dfa) (tab !i32-vec) (nst i64) (nbc i64) (stride i64)) -> OnePass
     (let* ((t-ro tab)
            (hs (op-reach-fix t-ro (i32-vec-make (fx+ nst 1) 0) nst nbc stride (fx+ nst 1)))
-           (t-final (op-patch-done (dfa-copy-from t-ro (i32-vec-make (len t-ro) -1) 0 0 (len t-ro))
+           (words (fx* nst stride))
+           (t-final (op-patch-done (dfa-copy-from t-ro (i32-vec-make words 0) 0 0 words)
                                    hs 0 0 nst nbc stride)))
       (make-onepass t-final (dfa-bcls d) stride nbc (dfa-fcaps d) (fx= (at hs 0) 0))))
 
@@ -1507,12 +1514,12 @@
                (ti (fx+ (fx* q stride) c)))
            (if (fx< mask 0)
              (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst (put tab ti -1))
-             (let ((key (op-key w (fx+ (fx+ (fx+ 2 m) nbc) (fx* 5 c)) 0 m (strbuf-new 16))))
+             (let* ((key (op-key w (fx+ (fx+ (fx+ 2 m) nbc) (fx* 5 c)) 0 0 m (strbuf-new 16)))
+                    (nid (get seen key)))
                (cond
-                 ((has seen key)
-                  (let ((nid (get-or seen key 0)))
-                    (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst
-                            (put tab ti (fxor (fx* nid stride) (fxshl mask 13))))))
+                 ((not (null nid))
+                  (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst
+                          (put tab ti (fxor (fx* nid stride) (fxshl mask 13)))))
                  ((fx>= nst 64) nil)
                  (t
                   (op-bfs d m k nbc stride fixmask q (fx+ c 1) w queue (cons key pending) (put seen key nst)

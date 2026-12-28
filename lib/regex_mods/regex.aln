@@ -1441,7 +1441,9 @@
           ((r/Ok c)
            (let* ((fw (sx/compiled-fwd c)) (code (sx/prog-code fw)) (ctab (sx/prog-ctab fw)) (m (sx/prog-m fw))
                   (anch (sx/prog-anch fw)) (flit (sx/prog-lit fw)) (pf (sx/prog-pf fw))
-                  (d (dfa/dfa-of c)) (ng (sx/compiled-ngroups c)) (elit (sx/compiled-exact-lit c))
+                  (ng (sx/compiled-ngroups c)) (elit (sx/compiled-exact-lit c))
+                  ;; Exact matches use the literal scanner in every entry point.
+                  (d (if (fx> (len elit) 0) (dfa/dfa-empty) (dfa/dfa-of c)))
                   (flen (sx/compiled-fixed-len c)) (pfs (sx/compiled-pf c)) (pfk (sx/pfspec-kind pfs))
                   (alts (extract-alt-lits code m ng elit)) (cp (detect-cls-plus code ctab m ng elit))
                   (pfsb (extract-pf-sb pf pfk anch)) (raw-fcaps (sx/compiled-fixed-caps c))
