@@ -1,0 +1,572 @@
+;;; Runtime parity and C-ABI tests for the freestanding AVX-512 diffusion leaves.
+;;; The ML runtime runner discovers this suite. No AVX-512 hardware is needed to test the scalar arm.
+;;; Under Valgrind, set ALIEN_DIFFUSION_MEMCHECK=1; VEX does not report guest FP exception flags.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (offset i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-clear "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-flags "fetestexcept" ((flags i32)) -> i32)
+
+(struct Api (modulate i64) (gate i64) (flow i64) (cfg i64) (overlap i64))
+(struct Span (base i64) (n i64))
+(struct Operands (out Span) (x Span) (y Span) (z Span))
+(struct Shape (b i64) (toks i64) (d i64))
+(struct Coeff (a f64) (b f64) (c f64))
+
+;; Stop at the first error and identify the check that found it.
+(def- check! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_diffusion: " what))))
+
+;; A separately loaded Typed Alien-S object probes CPUID and XGETBV outside the kernel's cached dispatch.
+(def- cpu-source () -> str
+  ";; Independent OS-state and ISA probe.\n(def probe_avx512 () -> i64 (return (if (cpu-has-avx512) 1 0)))\n")
+
+;; Linux x86-64 fenv constants, normalized to invalid/overflow/divide-by-zero bits.
+(def- flags () -> i64 !ffi
+  (let ((f (c-flags 13)))
+    (fx+ (if (fx= (fxand f 1) 0) 0 1)
+         (fx+ (if (fx= (fxand f 8) 0) 0 2) (if (fx= (fxand f 4) 0) 0 4)))))
+
+;; Read a function address from the checked linked library.
+(def- symbol! ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name)))
+    (check! (not (= p 0)) (cat "missing symbol: " name))
+    p))
+
+;; Match the public signatures and the thin OS boundary, not the private implementation leaves.
+(def- load-api ((h i64)) -> Api !ffi
+  (make-api (symbol! h "v512_adaln_modulate_f32") (symbol! h "v512_adaln_gate_residual_f32")
+            (symbol! h "v512_flow_euler_step_f32") (symbol! h "v512_cfg_guidance_f32")
+            (symbol! h "v512_diffusion_check_overlap")))
+
+;; Canonical finite coefficients use different signs and full-mantissa f32 rounding.
+(def- coeffs () -> Coeff
+  (make-coeff (f32-bits->f64 1060372483) (f32-bits->f64 3215278085) (f32-bits->f64 1051394051)))
+
+;; Unsigned machine address of a span; a negative base stands for an address in the top bytes of memory.
+(def- addr ((p Span)) -> int
+  (let ((b (span-base p))) (if (fx< b 0) (+ b 18446744073709551616) b)))
+
+;; Call the public C-ABI leaf for modulate (0), gate (1), flow (2) or CFG (3).
+(def- invoke ((api Api) (op i64) (shape Shape) (args Operands) (coef Coeff)) -> i64 !ffi
+  (let* ((o (operands-out args)) (x (operands-x args)) (y (operands-y args)) (z (operands-z args))
+         (b (shape-b shape)) (toks (shape-toks shape)) (d (shape-d shape)))
+    (cond
+      ((fx< op 2)
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+                  (if (fx= op 0) (api-modulate api) (api-gate api)) b toks d
+                  (addr o) (span-n o) (addr x) (span-n x) (addr y) (span-n y) (addr z) (span-n z)))
+      ((fx= op 2)
+       (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 f32 f32 f32) -> i64)
+                  (api-flow api) d (addr o) (span-n o) (addr x) (span-n x) (addr y) (span-n y)
+                  (addr z) (span-n z) (coeff-a coef) (coeff-b coef) (coeff-c coef)))
+      (t
+       (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64 f32) -> i64)
+                  (api-cfg api) d (addr o) (span-n o) (addr x) (span-n x) (addr y) (span-n y)
+                  (coeff-a coef))))))
+
+;; Call a nullary C-ABI leaf returning i64.
+(def- c0 ((f i64)) -> i64 !ffi (call-c-fn (c-fn () -> i64) f))
+
+;; Read one stored single without interpreting inactive memory.
+(def- rf ((p Span) (i i64)) -> f64 !ffi (ffi-read-f32 (span-base p) (fx* 4 i)))
+
+;; Store one rounded single.
+(def- wf ((p Span) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 (span-base p) (fx* 4 i) v) 0))
+
+;; Round up the active bytes plus one prefix element to a whole number of pages.
+(def- body-size ((page i64) (n i64)) -> i64
+  (fx* page (fx+ 1 (fx/ (fx* 4 n) page))))
+
+;; Map writable pages followed by an inaccessible page, ending the active span on the boundary.
+(def- guarded ((api Api) (page i64) (n i64)) -> Span !ffi
+  (let* ((body (body-size page n)) (p (c-mmap 0 (fx+ body page) 3 34 -1 0)))
+    (check! (not (or (= p 0) (= p -1) (= p 18446744073709551615))) "guarded allocation")
+    (let ((end (ffi-ptr-add p body)))
+      (check! (fx= 0 (c-mprotect end page 0)) "guard page protection")
+      (make-span (ffi-ptr-add end (fx* -4 n)) n))))
+
+;; Release the complete mapping, including the guard page.
+(def- release! ((p Span) (page i64)) -> i64 !ffi
+  (let* ((n (span-n p)) (body (body-size page n)) (base (ffi-ptr-add (span-base p) (fx- (fx* 4 n) body))))
+    (check! (fx= (c-munmap base (fx+ body page)) 0) "munmap")))
+
+;; Tensor elements, with flat kernels ignoring batch and tokens.
+(def- count-for ((op i64) (shape Shape)) -> i64
+  (if (fx< op 2) (fx* (shape-b shape) (fx* (shape-toks shape) (shape-d shape))) (shape-d shape)))
+
+;; Input length for each role: per-batch conditioning is smaller than the main tensor when tokens > 1.
+(def- need ((op i64) (shape Shape) (slot i64)) -> i64
+  (if (or (and (fx= op 0) (fx>= slot 2)) (and (fx= op 1) (fx= slot 3)))
+    (if (fx= (count-for op shape) 0) 0 (fx* (shape-b shape) (shape-d shape)))
+    (count-for op shape)))
+
+;; End all four operand ranges at separate guard pages.
+(def- guarded-args ((api Api) (page i64) (op i64) (shape Shape)) -> Operands !ffi
+  (make-operands (guarded api page (need op shape 0)) (guarded api page (need op shape 1))
+                 (guarded api page (need op shape 2)) (guarded api page (need op shape 3))))
+
+;; Check that the kernel did not write before the supplied output base.
+(def- check-prefix! ((args Operands)) -> i64 !ffi
+  (check! (fx= (ffi-read-i32 (ffi-ptr-add (span-base (operands-out args)) -4) 0) 1979691) "output prefix was overwritten"))
+
+;; Release all four independent operands.
+(def- release-args! ((args Operands) (page i64)) -> i64 !ffi
+  (release! (operands-z args) page)
+  (release! (operands-y args) page)
+  (release! (operands-x args) page)
+  (release! (operands-out args) page))
+
+;; A separate, nonperiodic finite stream for each input; no stream coincides across a lane or row boundary.
+(def- fill! ((p Span) (i i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i (span-n p)) 0
+    (let ((next (fxand 2147483647 (fx+ (fx* seed 1103515245) 12345))))
+      (wf p i (f64/ (f64 (fx- next 1073741824)) 715827883.0))
+      (fill! p (fx+ i 1) next))))
+
+;; Overwrite all active elements with one exactly representable value.
+(def- splat! ((p Span) (i i64) (v f64)) -> i64 !ffi
+  (if (fx>= i (span-n p)) 0 (progn (wf p i v) (splat! p (fx+ i 1) v))))
+
+;; Independent widened oracle; integer arithmetic recovers the batch and channel from the linear index.
+(def- oracle ((op i64) (shape Shape) (args Operands) (coef Coeff) (i i64)) -> f64 !ffi
+  (let* ((d (shape-d shape)) (x (rf (operands-x args) i))
+         (j (if (fx< op 2) (fx+ (fx* (fx/ i (fx* d (shape-toks shape))) d) (fxmod i d)) i))
+         (y (rf (operands-y args) (if (fx= op 0) j i))))
+    (cond ((fx= op 0) (f64+ (f64* x (f64+ 1.0 y)) (rf (operands-z args) j)))
+          ((fx= op 1) (f64+ x (f64* y (rf (operands-z args) j))))
+          ((fx= op 2) (f64+ (f64+ (f64* (coeff-a coef) x) (f64* (coeff-b coef) y))
+                                (f64* (coeff-c coef) (rf (operands-z args) i))))
+          (t (f64+ x (f64* (coeff-a coef) (f64- y x)))))))
+
+;; Force an infinity on either NaN: an unordered comparison cannot hide a bad finite output.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (let ((gap (f64- got want)))
+    (cond ((not (and (f64= gap gap) (f64= worst worst))) (f32-bits->f64 2139095040))
+          ((f64> gap worst) gap)
+          ((f64< gap (f64- 0.0 worst)) (f64- 0.0 gap))
+          (t worst))))
+
+;; Compare every active result with the f64 oracle, carrying the largest absolute gap.
+(def- compare-all ((op i64) (shape Shape) (args Operands) (coef Coeff) (i i64) (worst f64)) -> f64 !ffi
+  (if (fx>= i (span-n (operands-out args))) worst
+    (compare-all op shape args coef (fx+ i 1)
+      (worst-gap worst (rf (operands-out args) i) (oracle op shape args coef i)))))
+
+;; Run finite parity with guard pages, verify no prefix write, and detect unwritten lanes using qNaN sentinels.
+(def- accuracy! ((api Api) (page i64) (op i64) (shape Shape)) -> i64 !ffi
+  (let ((args (guarded-args api page op shape)) (coef (coeffs)))
+    (fill! (operands-x args) 0 19033)
+    (fill! (operands-y args) 0 94199)
+    (fill! (operands-z args) 0 50237)
+    (splat! (operands-out args) 0 (f32-bits->f64 2143289344))
+    (ffi-write-i32 (ffi-ptr-add (span-base (operands-out args)) -4) 0 1979691)
+    (check! (fx= (invoke api op shape args coef) 0) "accuracy call rejected")
+    (let ((gap (compare-all op shape args coef 0 0.0)))
+      (check! (f64< gap 0.00001) (cat "accuracy op=" (str op) " dim=" (str (shape-d shape)) " gap=" (str gap))))
+    (check-prefix! args)
+    (release-args! args page)))
+
+;; Exercise the exact last lane for every remainder and multiple batches/tokens without a guard-page crossing.
+(def- accuracy-shapes! ((api Api) (page i64) (op i64) (dims (list i64))) -> i64 !ffi
+  (if (null dims) 0
+    (progn
+      (accuracy! api page op (make-shape 2 1 (car dims)))
+      (if (fx< op 2) (accuracy! api page op (make-shape 2 3 (car dims))) 0)
+      (accuracy-shapes! api page op (cdr dims)))))
+
+;; Make a dummy argument set. Invalid calls and zero-size cases must never dereference it.
+(def- same-args ((p Span)) -> Operands (make-operands p p p p))
+
+;; Select one operand in the ABI order used by the validation probes.
+(def- argument ((args Operands) (slot i64)) -> Span
+  (cond ((fx= slot 0) (operands-out args)) ((fx= slot 1) (operands-x args))
+        ((fx= slot 2) (operands-y args)) (t (operands-z args))))
+
+;; Replace exactly one pointer/length argument for validation and overlap probes.
+(def- replace-arg ((args Operands) (slot i64) (p Span)) -> Operands
+  (make-operands (if (fx= slot 0) p (operands-out args)) (if (fx= slot 1) p (operands-x args))
+                 (if (fx= slot 2) p (operands-y args)) (if (fx= slot 3) p (operands-z args))))
+
+;; The operation uses either two or three inputs.
+(def- slots ((op i64)) -> i64 (if (fx= op 3) 3 4))
+
+;; Check every individual length and pointer, with zero work and with nonempty work.
+(def- reject-slots! ((api Api) (op i64) (shape Shape) (args Operands) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (slots op)) 0
+    (let ((size (need op shape slot)) (coef (coeffs)) (p (span-base (argument args slot))))
+      (check! (fx= -1 (invoke api op shape (replace-arg args slot (make-span 0 size)) coef)) "NULL argument")
+      (check! (fx= -1 (invoke api op shape (replace-arg args slot (make-span p (fx- size 1))) coef))
+              "short or negative length")
+      (reject-slots! api op shape args (fx+ slot 1)))))
+
+;; Each wrapping operand must reject before dispatch, including output versus every input.
+(def- wrapping! ((api Api) (op i64) (args Operands) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (slots op)) 0
+    (progn
+      (check! (fx= -1 (invoke api op (make-shape 1 1 4)
+                             (replace-arg args slot (make-span -4 4)) (coeffs)))
+              (cat "wrapping operand " (str (list op slot))))
+      (check! (fx= -1 (invoke api op (make-shape 1 1 4)
+                             (replace-arg args slot (make-span -8 4)) (coeffs))) "wrapping operand -8")
+      (overlap-case! api 18446744073709551612 16 (span-base (argument args slot)) 0 -1)
+      (wrapping! api op args (fx+ slot 1)))))
+
+;; Call modulate (0) or gate (1) claiming n elements for every operand. Lengths travel as u64, since Alien's own
+;; i64 stops below 2^60 and could never satisfy the kernel's length checks for a shape past the 2^61 limit.
+(def- invoke-claimed ((api Api) (op i64) (shape Shape) (args Operands) (n int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr u64 c-ptr u64 c-ptr u64 c-ptr u64) -> i64)
+             (if (fx= op 0) (api-modulate api) (api-gate api)) (shape-b shape) (shape-toks shape) (shape-d shape)
+             (span-base (operands-out args)) n (span-base (operands-x args)) n
+             (span-base (operands-y args)) n (span-base (operands-z args)) n))
+
+;; Claim one length for every operand while keeping its valid, separate base.
+(def- with-lengths ((args Operands) (n i64)) -> Operands
+  (make-operands (make-span (span-base (operands-out args)) n) (make-span (span-base (operands-x args)) n)
+                 (make-span (span-base (operands-y args)) n) (make-span (span-base (operands-z args)) n)))
+
+;; A small call on separate buffers succeeds; the same bases then fail on size alone. The claimed lengths always
+;; cover the shape. At (m, m, 4) the byte count wraps to zero, so only the element limit can reject. At (m, m, 2)
+;; the alias check also rejects, because spans of 2^63 bytes overlap for any addressable buffers.
+(def- size-limit! ((api Api) (op i64) (args Operands)) -> i64 !ffi
+  (let* ((m 1073741824) (four 4611686018427387904) (long (with-lengths args 1152921504606846975)))
+    (check! (fx= 0 (invoke api op (make-shape 1 1 4) args (coeffs))) "size-limit positive control")
+    (check! (fx= 0 (invoke api op (make-shape 1 1 4) long (coeffs))) "long capacities on a small call")
+    (check! (fx= -1 (invoke api op (make-shape 1 1 (fx+ m 1)) long (coeffs))) "dimension limit with valid bases")
+    (if (fx< op 2)
+      (progn
+        (check! (fx= 0 (invoke-claimed api op (make-shape 1 1 4) args four)) "2^62 capacities on a small call")
+        (check! (fx= -1 (invoke-claimed api op (make-shape m m 4) args four)) "2^62 elements with valid bases")
+        (check! (fx= -1 (invoke-claimed api op (make-shape m m 2) args four)) "2^61 elements with valid bases"))
+      0)))
+
+;; Reject invalid dimensions even if a different dimension makes the call empty.
+(def- reject-shapes! ((api Api) (op i64) (args Operands) (shapes (list Shape))) -> i64 !ffi
+  (if (null shapes) 0
+    (progn
+      (check! (fx= -1 (invoke api op (car shapes) args (coeffs))) "invalid or overflowing dimensions")
+      (reject-shapes! api op args (cdr shapes)))))
+
+;; Exercise argument rejection with exact capacities, all empty axes, and products near overflow boundaries.
+(def- validation! ((api Api) (page i64) (op i64)) -> i64 !ffi
+  (let* ((shape (make-shape 2 2 17)) (args (guarded-args api page op shape)) (out (operands-out args))
+         (p (span-base out)) (dummy (same-args (make-span p 0)))
+         (large (same-args (make-span p 1152921504606846975))) (m 1073741824) (big (fx+ m 1)))
+    (size-limit! api op args)
+    (wrapping! api op args 0)
+    (splat! out 0 -73.0)
+    (reject-slots! api op shape args 0)
+    (reject-slots! api op (make-shape 0 0 0) dummy 0)
+    (check! (fx= (invoke api op (make-shape m m 0) dummy (coeffs)) 0) "valid empty dimensions")
+    (reject-shapes! api op large (list (make-shape 0 0 -1) (make-shape 0 0 big) (make-shape 1 1 big)))
+    (if (fx< op 2)
+      (progn
+        (check! (fx= (invoke api op (make-shape 0 m m) dummy (coeffs)) 0) "valid empty batch")
+        (check! (fx= (invoke api op (make-shape m 0 m) dummy (coeffs)) 0) "valid empty tokens")
+        (reject-slots! api op (make-shape 0 2 17) dummy 0)
+        (reject-slots! api op (make-shape 2 0 17) dummy 0)
+        (reject-shapes! api op large
+          (list (make-shape -1 0 1) (make-shape 0 -1 1) (make-shape big 0 1) (make-shape 0 big 1)
+                (make-shape 1 1 -1) (make-shape big 1 1) (make-shape 1 big 1)
+                (make-shape m m 2) (make-shape m m 16) (make-shape m m m))))
+      0)
+    (check! (all-equal? out 0 -73.0) "output changed after invalid or empty call")
+    (release-args! args page)))
+
+;; Check all elements for exact equality, including the sign of infinities.
+(def- all-equal? ((p Span) (i i64) (v f64)) -> bool !ffi
+  (or (fx>= i (span-n p)) (and (f64= (rf p i) v) (all-equal? p (fx+ i 1) v))))
+
+;; Check that every partially aliased case rejects before any output change, in either address direction.
+(def- partials! ((api Api) (op i64) (shape Shape) (args Operands) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (slots op)) 0
+    (let* ((o (operands-out args)) (p (span-base o)) (n (need op shape slot)) (coef (coeffs))
+           (after (make-span (ffi-ptr-add p 4) n)) (before (make-span (ffi-ptr-add p -4) n))
+           (last (make-span (ffi-ptr-add p (fx* 4 (fx- (span-n o) 1))) n)))
+      (check! (fx= -1 (invoke api op shape (replace-arg args slot after) coef)) "partial overlap after output")
+      (check! (fx= -1 (invoke api op shape (replace-arg args slot before) coef)) "partial overlap before output")
+      (check! (fx= -1 (invoke api op shape (replace-arg args slot last) coef)) "overlap at last output element")
+      (check! (all-equal? o 0 -73.0) "overlap rejection modified output")
+      (partials! api op shape args (fx+ slot 1)))))
+
+;; All inputs can share the entire output span when no conditioning value has to survive another token.
+(def- inplace! ((api Api) (page i64) (op i64)) -> i64 !ffi
+  (let* ((one (make-shape 2 1 17)) (p (guarded api page (count-for op one)))
+         (coef (make-coeff 1.5 -0.5 0.25)) (args (same-args p)))
+    (splat! p 0 -2.0)
+    (let ((want (oracle op one args coef 0)))
+      (check! (fx= (invoke api op one args coef) 0) "legal exact in-place call rejected")
+      (check! (all-equal? p 0 want) "in-place output mismatch"))
+    (release! p page)))
+
+;; Copy active elements without changing their f32 representations.
+(def- copy-span! ((out Span) (in Span) (i i64)) -> i64 !ffi
+  (if (fx>= i (span-n out)) 0 (progn (wf out i (rf in i)) (copy-span! out in (fx+ i 1)))))
+
+;; Compare an in-place result against the separate-output positive control, element by element.
+(def- same-span? ((a Span) (b Span) (i i64)) -> bool !ffi
+  (or (fx>= i (span-n a)) (and (f64= (rf a i) (rf b i)) (same-span? a b (fx+ i 1)))))
+
+;; Nonuniform multi-token tensors allow exact tensor aliases, never broadcast conditioning aliases.
+(def- multi-inplace! ((api Api) (page i64) (op i64) (slot i64)) -> i64 !ffi
+  (cond
+    ((fx>= slot (if (fx= op 0) 2 (slots op))) 0)
+    ((and (fx= op 1) (fx= slot 3)) 0)
+    (t
+     (let* ((shape (if (fx< op 2) (make-shape 2 33 17) (make-shape 1 33 1122)))
+            (args (guarded-args api page op shape)) (p (guarded api page (count-for op shape))))
+       (fill! (operands-x args) 0 19033)
+       (fill! (operands-y args) 0 94199)
+       (fill! (operands-z args) 0 50237)
+       (check! (fx= 0 (invoke api op shape args (coeffs))) "multi-token separate-output control")
+       (copy-span! p (argument args slot) 0)
+       (check! (fx= 0 (invoke api op shape (replace-arg (replace-arg args 0 p) slot p) (coeffs)))
+               "multi-token exact in-place rejected")
+       (check! (same-span? p (operands-out args) 0) "nonuniform multi-token in-place mismatch")
+       (release! p page)
+       (release-args! args page)
+       (multi-inplace! api page op (fx+ slot 1))))))
+
+;; Isolate each Euler coefficient so losing any low mantissa bit cannot hide behind a tolerance.
+(def- coefficient-bits! ((api Api) (page i64)) -> i64 !ffi
+  (let* ((shape (make-shape 1 1 17)) (args (guarded-args api page 2 shape)) (coef (coeffs)))
+    (splat! (operands-x args) 0 1.0)
+    (splat! (operands-y args) 0 0.0)
+    (splat! (operands-z args) 0 0.0)
+    (check! (fx= 0 (invoke api 2 shape args coef)) "Euler a control")
+    (check! (all-equal? (operands-out args) 0 (coeff-a coef)) "Euler a lost mantissa bits")
+    (splat! (operands-x args) 0 0.0)
+    (splat! (operands-y args) 0 1.0)
+    (check! (fx= 0 (invoke api 2 shape args coef)) "Euler b control")
+    (check! (all-equal? (operands-out args) 0 (coeff-b coef)) "Euler b lost mantissa bits")
+    (splat! (operands-y args) 0 0.0)
+    (splat! (operands-z args) 0 1.0)
+    (check! (fx= 0 (invoke api 2 shape args coef)) "Euler c control")
+    (check! (all-equal? (operands-out args) 0 (coeff-c coef)) "Euler c lost mantissa bits")
+    (release-args! args page)))
+
+;; Reject reuse of the output as broadcast conditioning even with identical base addresses.
+(def- overlaps! ((api Api) (page i64) (op i64)) -> i64 !ffi
+  (let* ((shape (make-shape 2 3 17)) (args (guarded-args api page op shape)) (o (operands-out args)))
+    (splat! o 0 -73.0)
+    (partials! api op shape args 1)
+    (if (fx< op 2)
+      (progn
+        (check! (fx= -1 (invoke api op shape (replace-arg args 3 o) (coeffs))) "reused broadcast conditioning z")
+        (if (fx= op 0)
+          (check! (fx= -1 (invoke api op shape (replace-arg args 2 o) (coeffs))) "reused broadcast scale") 0))
+      0)
+    (check! (all-equal? o 0 -73.0) "aliased failure changed output")
+    (release-args! args page)
+    (inplace! api page op)))
+
+;; Call the overlap helper with full-width unsigned byte addresses and lengths.
+(def- overlap ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) a an b bn))
+
+;; Check the unsigned range relation in both orders.
+(def- overlap-case! ((api Api) (a int) (an int) (b int) (bn int) (want i64)) -> i64 !ffi
+  (check! (and (= (overlap api a an b bn) want) (= (overlap api b bn a an) want))
+          (cat "unsigned overlap " (str (list a an b bn want)))))
+
+;; Touching, nested, empty, sign-boundary, top-byte and wrap cases.
+(def- overlap-ranges! ((api Api)) -> i64 !ffi
+  (overlap-case! api 100 8 107 1 1)
+  (overlap-case! api 100 8 108 1 0)
+  (overlap-case! api 100 20 105 3 1)
+  (overlap-case! api 100 0 100 1 0)
+  (overlap-case! api 0 0 0 0 0)
+  (overlap-case! api 0 1 18446744073709551615 1 0)
+  (overlap-case! api 9223372036854775806 8 9223372036854775809 1 1)
+  (overlap-case! api 9223372036854775807 1 9223372036854775808 1 0)
+  (overlap-case! api 18446744073709551614 2 18446744073709551615 1 1)
+  (overlap-case! api 18446744073709551614 3 0 8 -1)
+  (overlap-case! api 18446744073709551615 2 0 0 -1)
+  (overlap-case! api 0 18446744073709551615 18446744073709551614 1 1))
+
+;; Cover the full-vector and tail dispatch decisions independently with a fused-rounding fingerprint.
+(def- dispatch! ((api Api) (page i64) (op i64) (wide bool)) -> i64 !ffi
+  (let* ((shape (make-shape 1 1 17)) (args (guarded-args api page op shape))
+         (u 0.00000011920928955078125) (a (f64+ 1.0 u)) (b (f64- 1.0 u))
+         (x (if (fx= op 0) a -1.0))
+         (y (cond ((fx= op 0) (f64- 0.0 u)) ((fx= op 3) u) (t a)))
+         (z (cond ((fx= op 0) -1.0) ((fx= op 1) b) (t 0.0)))
+         (coef (if (fx= op 2) (make-coeff 1.0 b 0.0) (make-coeff b 0.0 0.0)))
+         (want (if wide (f64- 0.0 (f64* u u)) 0.0)))
+    (splat! (operands-x args) 0 x)
+    (splat! (operands-y args) 0 y)
+    (splat! (operands-z args) 0 z)
+    (check! (fx= (invoke api op shape args coef) 0) "dispatch call rejected")
+    (check! (all-equal? (operands-out args) 0 want)
+            (cat "wrong dispatch rounding fingerprint: op=" (str op) " expected=" (if wide "AVX-512" "scalar")))
+    (release-args! args page)))
+
+;; NaN only matches NaN. Test the first and last elements of a 17-element buffer for each special input.
+(def- nonfinite! ((api Api) (page i64) (op i64)) -> i64 !ffi
+  (let* ((shape (make-shape 1 1 17)) (args (guarded-args api page op shape)) (o (operands-out args))
+         (x (operands-x args)) (y (operands-y args)) (z (operands-z args))
+         (nan (f32-bits->f64 2143289344)) (inf (f32-bits->f64 2139095040)) (ninf (f32-bits->f64 4286578688))
+         (src (if (fx= op 3) y x)))
+    (splat! x 0 1.0)
+    (splat! y 0 2.0)
+    (splat! z 0 1.0)
+    (wf src 0 nan)
+    (wf src 1 inf)
+    (wf src 16 ninf)
+    (check! (fx= (invoke api op shape args (make-coeff 1.5 0.25 -0.5)) 0) "nonfinite call rejected")
+    (check! (and (not (f64= (rf o 0) (rf o 0))) (f64= (rf o 1) inf) (f64= (rf o 16) ninf)) "NaN/Inf mismatch")
+    (release-args! args page)))
+
+;; Only active lanes should participate in the fenv check. In particular INF * 0 on a padded lane raises FE_INVALID.
+(def- no-tail-flags! ((api Api) (op i64) (shape Shape) (args Operands) (coef Coeff) (want f64)) -> i64 !ffi
+  (check! (fx= (c-clear 61) 0) "feclearexcept")
+  (let* ((rc (invoke api op shape args coef)) (seen (flags)))
+    (check! (fx= rc 0) "fenv call rejected")
+    (check! (fx= seen 0) (cat "spurious tail floating-point flags: op=" (str op) " flags=" (str seen)))
+    (check! (all-equal? (operands-out args) 0 want) "fenv lane result")))
+
+;; Exercise all Euler coefficients with signed infinities, one at a time, and infinite CFG guidance.
+(def- tail-flags! ((api Api) (page i64) (op i64) (n i64)) -> i64 !ffi
+  (let* ((shape (make-shape 1 1 n)) (args (guarded-args api page op shape)) (inf (f32-bits->f64 2139095040))
+         (ninf (f32-bits->f64 4286578688)))
+    (splat! (operands-x args) 0 1.0)
+    (splat! (operands-y args) 0 2.0)
+    (splat! (operands-z args) 0 3.0)
+    (cond ((fx= op 0) (no-tail-flags! api op shape args (coeffs) 6.0))
+          ((fx= op 1) (no-tail-flags! api op shape args (coeffs) 7.0))
+          ((fx= op 2)
+           (no-tail-flags! api op shape args (make-coeff inf 1.0 1.0) inf)
+           (no-tail-flags! api op shape args (make-coeff 1.0 ninf 1.0) ninf)
+           (no-tail-flags! api op shape args (make-coeff 1.0 1.0 inf) inf))
+          (t (no-tail-flags! api op shape args (make-coeff ninf 0.0 0.0) ninf)))
+    (release-args! args page)))
+
+;; Positive controls prove fetestexcept can see an active invalid product and an active overflow.
+(def- flag-controls! ((api Api) (page i64)) -> i64 !ffi
+  (let* ((shape (make-shape 1 1 1)) (args (guarded-args api page 2 shape)) (x (operands-x args))
+         (inf (f32-bits->f64 2139095040)))
+    (wf x 0 0.0)
+    (check! (fx= (c-clear 61) 0) "feclearexcept invalid control")
+    (check! (fx= (invoke api 2 shape args (make-coeff inf 1.0 1.0)) 0) "invalid control call")
+    (check! (fx= (flags) 1) "fenv did not observe active invalid")
+    (wf x 0 (f32-bits->f64 2139095039))
+    (check! (fx= (c-clear 61) 0) "feclearexcept overflow control")
+    (check! (fx= (invoke api 2 shape args (make-coeff 2.0 1.0 1.0)) 0) "overflow control call")
+    (check! (fx= (flags) 2) "fenv did not observe active overflow")
+    (check! (fx= (c-clear 61) 0) "feclearexcept cleanup")
+    (release-args! args page)))
+
+;; Run the same checks against both actual dispatch arms.
+(def- check-ops! ((api Api) (page i64) (op i64) (wide bool)) -> i64 !ffi
+  (if (fx= op 4) 0
+    (progn
+      (dispatch! api page op wide)
+      (accuracy-shapes! api page op '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 64 257))
+      (validation! api page op)
+      (overlaps! api page op)
+      (multi-inplace! api page op 1)
+      (if (fx= op 2) (coefficient-bits! api page) 0)
+      (nonfinite! api page op)
+      (tail-flags! api page op 1)
+      (tail-flags! api page op 17)
+      (check-ops! api page (fx+ op 1) wide))))
+
+;; Read the process environment exactly, including empty strings and trailing newlines.
+(def- override () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512")))
+    (if (= p 0) nil (ffi-read-cstr p (+ 1 (c-strlen p))))))
+
+;; Set or unset the override and verify its exact readback.
+(def- set-override! ((value (? str))) -> i64 !ffi
+  (check! (fx= 0 (if (stringp value) (c-setenv "ALIEN_NO_AVX512" value 1) (c-unsetenv "ALIEN_NO_AVX512"))) "setenv/unsetenv")
+  (check! (equal (override) value) "ALIEN_NO_AVX512 round-trip"))
+
+;; Ask the separate probe object whether this CPU and OS allow AVX-512, with the override explicitly off.
+(def- cpu-seen! ((path str)) -> bool !ffi
+  (set-override! "0")
+  (let ((h (c-dlopen path 2)))
+    (check! (not (= h 0)) (cat "dlopen failed: " path))
+    (let ((seen (c0 (symbol! h "probe_avx512"))))
+      (check! (fx= (c-dlclose h) 0) "probe dlclose")
+      (check! (or (fx= seen 0) (fx= seen 1)) "probe result is not 0 or 1")
+      (fx= seen 1))))
+
+;; Each arm loads its own copy, since the first successful CPU probe caches the selected arm per object.
+;; Only an exact "1" disables AVX-512, so the native arm sets a near miss.
+(def- arm! ((path str) (forced bool) (cpu bool) (memcheck bool)) -> i64 (!ffi !io !try)
+  (set-override! (if forced "1" "1\n"))
+  (let ((h (c-dlopen path 2)))
+    (check! (not (= h 0)) (cat "dlopen failed: " path))
+    (let* ((trial (xa-try (lambda () (check-arm! (load-api h) forced cpu memcheck))))
+           (rc (c-dlclose h)))
+      (check! (fx= rc 0) "dlclose")
+      (if (eq (at trial 0) 'ok) (at trial 1) (error (at trial 1))))))
+
+;; CPU support comes from the separate probe; the rounding fingerprints prove which kernel path ran.
+(def- check-arm! ((api Api) (forced bool) (cpu bool) (memcheck bool)) -> i64 (!ffi !io)
+  (let* ((page (c-sysconf 30)) (wide (and (not forced) cpu)))
+    (check! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+    (if (and (not forced) (not wide)) (print "[SKIP] diffusion AVX-512 hardware unavailable; exercising scalar") 0)
+    (overlap-ranges! api)
+    (check-ops! api page 0 wide)
+    (if memcheck 0 (flag-controls! api page))
+    (print (cat "[PASS] diffusion " (cond (forced "forced scalar") (wide "AVX-512") (t "native scalar"))))
+    0))
+
+;; Build and link two independent loaded copies; reraising a test error must not strand an environment override.
+(def- run-profile! ((alien str) (cc (list str)) (dir str) (opt str) (memcheck bool)) -> i64 (!io !exec !ffi !try)
+  (let* ((src "ext/ml/rt_aln/cpu/simd/simd_v512_diffusion.als") (obj (cat dir "/diffusion" opt ".o"))
+         (active (cat dir "/active" opt ".so")) (off (cat dir "/off" opt ".so")))
+    (step! "verified kernel" (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link" (append cc (list "-shared" "-fPIC" "-Wl,-z,defs" "-o" active obj "-lm")))
+    (step! "copy" (list "cp" active off))
+    (let* ((old (override))
+           (trial (xa-try (lambda ()
+                           (if memcheck
+                             (print (cat "[SKIP] diffusion AVX-512 arm " opt ": Valgrind has no AVX-512 support"))
+                             (arm! active nil (cpu-seen! (cat dir "/cpu_seen.so")) nil))
+                           (arm! off t nil memcheck)))))
+      (set-override! old)
+      (if (eq (at trial 0) 'ok) 0 (error (at trial 1))))))
+
+;; Run both compiler profiles, restoring the caller's override after each one.
+(def- run-suite ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs !try)
+  (let ((memcheck (equal (sh/getenv "ALIEN_DIFFUSION_MEMCHECK") "1")))
+    (if memcheck (print "[SKIP] native FP exception controls under Valgrind") 0)
+    (write-file (cat dir "/cpu_seen.als") (cpu-source))
+    (step! "CPU probe" (list alien "--file" (cat dir "/cpu_seen.als") "--target" "x86-64-linux"
+                            "-O1" "--allow-fp-simd" "--out-obj" (cat dir "/cpu_seen.o")))
+    (step! "CPU probe link" (append cc (list "-shared" "-fPIC" "-Wl,-z,defs" "-o" (cat dir "/cpu_seen.so")
+                                             (cat dir "/cpu_seen.o"))))
+    (run-profile! alien cc dir "-O1" memcheck)
+    (run-profile! alien cc dir "-O2" memcheck)))
+
+;; Run a build step and attach its diagnostics if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (check! (fx= (at r 0) 0) (cat label ": " (at r 1) (at r 2)))))
+
+;; Skip unsupported platforms explicitly; otherwise run through the owning ML suite.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (alien (sh/getenv-or "ALIEN" "build/alien")) (cc (ch/cc-command)))
+    (cond ((not (and (equal os "Linux") (equal arch "x86_64")))
+           (print "[SKIP-SUITE] diffusion requires x86-64 Linux") 0)
+          ((null cc) (print "[SKIP-SUITE] diffusion: C linker not found") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] diffusion: alien compiler not found") 0)
+          (t (sh/with-temp-dir "diffusion-v512" (lambda ((d str)) -> i64 (run-suite alien cc d)))))))
