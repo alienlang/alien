@@ -424,7 +424,7 @@
 (def adm_s_admr_verify_hdr ((resp (slice u8)) (calc_crc i64) (out_st (ptr i64 mut))) -> i64
   (let ((n i64 (len resp)))
     (if (or (ptr-null? out_st) (< n 21) (> n 4194304)) (return 0))
-    (if (or (!= (load-u32 resp 0) 1380795457) (!= (load-u32 resp 4) 1) (!= (load-u32 resp 8) n)
+    (if (or (!= (load-u64 resp 0) 5675762753) (!= (load-u32 resp 8) n) ; "ADMR" 1
             (!= (load-u32 resp (- n 4)) (bit-and calc_crc 4294967295))) (return 0))
     (ptr-put-i64! out_st 0 (load-u32 resp 12))
     (return 1)))
@@ -715,11 +715,16 @@
 
 ;; Read little-endian u32 from raw byte pointer p[off..off+4).
 (def adm_s_pu32 ((p (ptr u8)) (off i64)) -> i64
-  (return (bit-or (call-leaf adm_s_pu16 p off) (shl (call-leaf adm_s_pu16 p (+ off 2)) 16))))
+  (return (bit-or (bit-or (at p off) (shl (at p (+ off 1)) 8))
+                  (bit-or (shl (at p (+ off 2)) 16) (shl (at p (+ off 3)) 24)))))
+
+;; View the words at address a, which need not be aligned. The caller has checked their span.
+(def- adm_s_word_span ((a i64)) -> (values (ptr i64) i64) (return (values a 0)))
 
 ;; Read little-endian u64 from raw byte pointer p[off..off+8).
 (def adm_s_pu64 ((p (ptr u8)) (off i64)) -> i64
-  (return (bit-or (call-leaf adm_s_pu32 p off) (shl (call-leaf adm_s_pu32 p (+ off 4)) 32))))
+  (if (or (ptr-null? p) (< off 0)) (return (at p off)))
+  (let-mv ((q (ptr i64)) (i i64)) (call-leaf adm_s_word_span (+ (ptr-addr p) off)) (return (ptr-load-i64 q i))))
 
 ;; Write little-endian w-byte integer (w=4 or 8) into dst[off..off+w).
 (def adm_s_put_le ((dst (ptr u8 mut)) (off i64) (v i64) (w i64)) -> i64
@@ -727,14 +732,17 @@
     (while (< i w) (put! dst (+ off i) (bit-and (shr v (shl i 3)) 255)) (set! i (+ i 1))))
   (return 0))
 
+;; View the row offsets at address a as words. The caller has checked their span.
+(def- adm_s_off_span ((a i64)) -> (values (ptr u32) i64) (return (values a 0)))
+
 ;; Validate ADRS v2 structural steps (mode 0=hdr+sc, 1=dir_entry, 2=pk_chunk, 3=offs_chunk); returns 1 iff valid.
 (def adm_s_adrs_verify_step ((mode i64) (p0 (ptr u8)) (n0 i64) (p1 (ptr u8)) (n1 i64) (io (ptr i64 mut))) -> i64
   (if (or (ptr-null? io) (ptr-null? p0)) (return 0))
   (if (= mode 0)
     (let ((pl i64 (ptr-load-i64 io 0)))
+      ;; One word holds a magic and its version: "ADRS" 2, then "ADSC" 1.
       (if (or (ptr-null? p1) (< n0 24) (< n1 8) (< pl 24) (> pl 67108864)
-              (!= (call-leaf adm_s_pu32 p0 0) 1397900353) (!= (call-leaf adm_s_pu32 p0 4) 2)
-              (!= (call-leaf adm_s_pu32 p1 0) 1129530433) (!= (call-leaf adm_s_pu32 p1 4) 1)) (return 0))
+              (!= (call-leaf adm_s_pu64 p0 0) 9987834945) (!= (call-leaf adm_s_pu64 p1 0) 5424497729)) (return 0))
       (let* ((nt i64 (call-leaf adm_s_pu32 p0 8)) (doff i64 (call-leaf adm_s_pu32 p0 12))
              (roff i64 (call-leaf adm_s_pu32 p0 16)) (slen i64 (call-leaf adm_s_pu32 p0 20))
              (ed i64 (+ 24 slen)) (er i64 (+ ed (* nt 24))))
@@ -757,9 +765,9 @@
     (let ((pv i64 (ptr-load-i64 io 0)) (cnt i64 (ptr-load-i64 io 1)) (hp i64 (ptr-load-i64 io 2)))
       (if (or (< cnt 0) (> cnt 1000000) (> (shl cnt 3) n0)
               (and (!= hp 0) (or (< pv -1152921504606846976) (> pv 1152921504606846975)))) (return 0))
-      (let ((i i64 0))
+      (let-mv ((ks (ptr i64)) (i i64)) (call-leaf adm_s_word_span (ptr-addr p0))
         (while (< i cnt)
-          (let ((pk i64 (call-leaf adm_s_pu64 p0 (shl i 3))))
+          (let ((pk i64 (ptr-load-i64 ks i)))
             (if (or (< pk -1152921504606846976) (> pk 1152921504606846975)) (return 0))
             (if (and (!= hp 0) (<= pk pv)) (return 0))
             (set! pv pk) (set! hp 1))
@@ -771,9 +779,9 @@
           (eo i64 (ptr-load-i64 io 3)) (f0 i64 (ptr-load-i64 io 4)))
       (if (or (< cnt 0) (> cnt 1000001) (> (shl cnt 2) n0) (< ds 0) (< eo 0) (> ds eo)
               (and (!= f0 0) (= cnt 0)) (and (= f0 0) (or (< pv ds) (> pv eo)))) (return 0))
-      (let ((i i64 0))
+      (let-mv ((os (ptr u32)) (i i64)) (call-leaf adm_s_off_span (ptr-addr p0))
         (while (< i cnt)
-          (let ((oi i64 (call-leaf adm_s_pu32 p0 (shl i 2))))
+          (let ((oi i64 (ptr-load-u32 os i)))
             (if (!= f0 0)
               (progn (if (!= oi ds) (return 0)) (set! f0 0))
               (if (or (< oi pv) (> oi eo)) (return 0)))
@@ -792,9 +800,10 @@
       (if (or (ptr-null? name) (ptr-null? out) (!= blen 65536) (< nlen 1) (> nlen 32)
               (!= (call-leaf adm_s_pu32 buf 0) 1313686593)) (return 0))
       (let ((ns i64 (call-leaf adm_s_pu16 buf 88)) (ng i64 (call-leaf adm_s_pu16 buf 90)) (i i64 0))
-        (let ((off i64 (+ 96 (* ns 12))))
+        ;; The middle byte of a name tells most rows apart, past the shared "seg-".
+        (let ((off i64 (+ 96 (* ns 12))) (mid i64 (shr nlen 1)) (c i64 (at name (shr nlen 1))))
           (while (and (< i ng) (<= (+ off 72) 65532))
-            (if (= (call-leaf adm_s_pu16 buf (+ off 4)) nlen)
+            (if (and (= (at buf (+ (+ off 6) mid)) c) (= (at buf (+ off 4)) nlen) (= (at buf (+ off 5)) 0))
               (let ((j i64 0) (eq i64 1))
                 (while (< j nlen)
                   (if (!= (at buf (+ (+ off 6) j)) (at name j)) (progn (set! eq 0) (break)))
@@ -941,13 +950,13 @@
   (if (or (ptr-null? pt) (ptr-null? vals) (< n 84) (> n 67108948)) (return 0))
   (let ((ek i64 (ptr-load-i64 vals 0)) (el i64 (ptr-load-i64 vals 1))
         (ec i64 (bit-and (ptr-load-i64 vals 2) 4294967295)) (cc i64 (bit-and (ptr-load-i64 vals 3) 4294967295)))
-    (if (or (!= n el) (!= (call-leaf adm_s_pu32 pt 0) 1397572673) (!= (call-leaf adm_s_pu32 pt 4) 1)
+    ;; One word holds a magic and its version: "ADMS" 1, then "ADRS" 2 and "ADSC" 1.
+    (if (or (!= n el) (!= (call-leaf adm_s_pu64 pt 0) 5692539969)
             (!= (at pt 8) ek) (!= (at pt 9) 0) (!= (at pt 10) 0) (!= (at pt 11) 0)) (return 0))
     (let ((pl i64 (call-leaf adm_s_pu64 pt 64)) (sc i64 (call-leaf adm_s_pu32 pt (- n 4))))
       (if (or (!= pl (- el 84)) (!= cc sc) (!= cc ec)) (return 0))
       (if (!= ek 2) (return 1))
-      (if (or (< pl 32) (!= (call-leaf adm_s_pu32 pt 80) 1397900353) (!= (call-leaf adm_s_pu32 pt 84) 2)
-              (!= (call-leaf adm_s_pu32 pt 104) 1129530433) (!= (call-leaf adm_s_pu32 pt 108) 1)) (return 0))
+      (if (or (< pl 32) (!= (call-leaf adm_s_pu64 pt 80) 9987834945) (!= (call-leaf adm_s_pu64 pt 104) 5424497729)) (return 0))
       (let* ((nt i64 (call-leaf adm_s_pu32 pt 88)) (doff i64 (call-leaf adm_s_pu32 pt 92))
              (roff i64 (call-leaf adm_s_pu32 pt 96)) (slen i64 (call-leaf adm_s_pu32 pt 100))
              (ed i64 (+ 24 slen)) (er i64 (+ ed (* nt 24))))
@@ -960,18 +969,21 @@
                    (eoo i64 (+ po (shl nr 3))) (ds i64 (+ eoo (shl (+ nr 1) 2))))
               (if (or (< tid 1) (<= tid ptid) (> tid 2147483647) (> nr 1000000)
                       (!= po pend) (!= oo eoo) (> ds eo) (> eo pl) (< (- eo ds) (shl nr 1))) (return 0))
-              (let ((j i64 0) (hp i64 0) (pv i64 0))
-                (while (< j nr)
-                  (let ((pk i64 (call-leaf adm_s_pu64 pt (+ (+ 80 po) (shl j 3)))))
-                    (if (or (< pk -1152921504606846976) (> pk 1152921504606846975)) (return 0))
-                    (if (and (!= hp 0) (<= pk pv)) (return 0))
-                    (set! pv pk) (set! hp 1) (set! j (+ j 1)))))
-              (let ((j i64 0) (po0 i64 ds))
-                (while (<= j nr)
-                  (let ((oi i64 (call-leaf adm_s_pu32 pt (+ (+ 80 oo) (shl j 2)))))
-                    (if (= j 0) (if (!= oi ds) (return 0)) (if (or (< oi po0) (> oi eo)) (return 0)))
-                    (set! po0 oi) (set! j (+ j 1))))
-                (if (!= po0 eo) (return 0)))
+              (let-mv ((ks (ptr i64)) (j i64)) (call-leaf adm_s_word_span (+ (ptr-addr pt) (+ 80 po)))
+                (let ((pv i64 -1152921504606846977))
+                  (while (< j nr)
+                    (let ((pk i64 (ptr-load-i64 ks j)))
+                      (if (or (<= pk pv) (> pk 1152921504606846975)) (return 0))
+                      (set! pv pk) (set! j (+ j 1))))))
+              (let-mv ((os (ptr u32)) (j i64)) (call-leaf adm_s_off_span (+ (ptr-addr pt) (+ 80 oo)))
+                (let ((po0 i64 ds))
+                  (if (!= (ptr-load-u32 os 0) ds) (return 0))
+                  (while (< j nr)
+                    (set! j (+ j 1))
+                    (let ((oi i64 (ptr-load-u32 os j)))
+                      (if (or (< oi po0) (> oi eo)) (return 0))
+                      (set! po0 oi)))
+                  (if (!= po0 eo) (return 0))))
               (set! ptid tid) (set! pend eo) (set! i (+ i 1))))
           (return (if (= pend pl) 1 0)))))))
 
@@ -1009,13 +1021,11 @@
         (if (or (>= ncnt cap) (>= ncnt 448) (ptr-null? entries) (< elen (* (+ ncnt 1) 16))
                 (u< (+ retb new_b) retb) (u< (+ extb new_b) extb))
           (return 0)))
-      (if (>= fidx 0)
-        (let ((fb i64 (* fidx 16)) (last i64 (* (- cnt 1) 16)))
-          (if (< fb last)
-            (let ((_0 i64 (call-leaf adm_s_put_le entries fb (call-leaf adm_s_pu64 entries last) 8))
-                  (_1 i64 (call-leaf adm_s_put_le entries (+ fb 8) (call-leaf adm_s_pu64 entries (+ last 8)) 8)))
-              (set! cnt ncnt))
-            (set! cnt ncnt))))
+      (if (and (>= fidx 0) (< fidx ncnt))
+        (let ((fb i64 (* fidx 16)) (last i64 (* ncnt 16)))
+          (call-leaf adm_s_put_le entries fb (call-leaf adm_s_pu64 entries last) 8)
+          (call-leaf adm_s_put_le entries (+ fb 8) (call-leaf adm_s_pu64 entries (+ last 8)) 8)))
+      (set! cnt ncnt)
       (ptr-put-i64! state 0 cnt) (ptr-put-i64! state 2 retb) (ptr-put-i64! state 3 extb) (ptr-put-i64! state 4 rel)
       (if (< new_b 0) (return 1))
       (let* ((nb i64 (* cnt 16))
