@@ -12,7 +12,9 @@
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
           block-geometry block-elems block-bytes layout-ok
-          meta32 slot-off kind-index kind-size has-kind)
+          meta32 slot-off kind-index kind-size has-kind
+          magic major-version minor-version slots slot-bytes meta-prefix-bytes kind-vision
+          tensor-count-max span-count-max program-count-max role-count-max container-rule-ids)
 
   ;; A little-endian u16 at i.
   (def u16 ((b str) (i i64)) -> i64 (bytes-u16-at b i))
@@ -151,6 +153,46 @@
   ;; Whether the prefix's section table holds a section of kind.
   (def has-kind ((p str) (kind i64) (count i64)) -> bool
     (fx>= (kind-index p kind 0 count) 0))
+
+  ;; Fixed AMPK v1 header values (Appendix A.1).
+  (def magic () -> i64 1263553857)
+  ;; The major version.
+  (def major-version () -> i64 1)
+  ;; The minor version.
+  (def minor-version () -> i64 0)
+
+  ;; Number of descriptor slots in the table (Appendix A.2).
+  (def slots () -> i64 16)
+  ;; Width of a section descriptor in bytes.
+  (def slot-bytes () -> i64 32)
+  ;; Width of the fixed META prefix (Appendix A.7).
+  (def meta-prefix-bytes () -> i64 512)
+
+  ;; Vision model kind (Appendix A.7).
+  (def kind-vision () -> i64 4)
+
+  ;; Maximum tensor and span records (Appendix A.3).
+  (def tensor-count-max () -> i64 16384)
+  ;; Maximum span records.
+  (def span-count-max () -> i64 1024)
+  ;; Maximum program records (Appendix A.5).
+  (def program-count-max () -> i64 8)
+  ;; Maximum role records (Appendix A.6).
+  (def role-count-max () -> i64 32)
+
+  ;; Container diagnostic names and their AMPK v1 rule ids.
+  (def container-rule-ids () -> (list (pair str i64))
+    (list (cons "OK" 0) (cons "MAGIC" 1) (cons "VERSION" 2) (cons "HEADER_SIZE" 3) (cons "SECTION_COUNT" 4)
+          (cons "FILE_SIZE" 5) (cons "FILE_LIMIT" 6) (cons "HEADER_FLAGS" 7) (cons "PACKER_ID" 8)
+          (cons "HEADER_RESERVED" 9) (cons "SLOT_UNUSED" 20) (cons "SLOT_RESERVED" 21) (cons "SLOT_FLAGS" 22)
+          (cons "SLOT_ALIGN" 23) (cons "KIND_UNKNOWN" 24) (cons "KIND_DUPLICATE" 25) (cons "KIND_MISSING" 26)
+          (cons "META_FIRST" 27) (cons "PLACEMENT" 28) (cons "WEIGHTS_LAST" 29) (cons "SPAN" 30) (cons "FILE_END" 31)
+          (cons "UNKNOWN_OPTIONAL_CAP" 32) (cons "SECTION_CAP" 33) (cons "PLAN_LENGTH" 34) (cons "MEMPLAN_LENGTH" 35)
+          (cons "WEIGHTS_SIZE" 36) (cons "META_KIND" 40) (cons "META_ARCH" 41) (cons "META_COUNTS" 42)
+          (cons "META_FIELD" 43) (cons "META_UNUSED" 44) (cons "META_RESERVED" 45) (cons "TENSORS_LENGTH" 60)
+          (cons "TENSOR_ID" 61) (cons "TENSOR_TYPE" 62) (cons "TENSOR_DIMS" 63) (cons "TENSOR_SIZE" 64)
+          (cons "TENSOR_ALIGN" 65) (cons "TENSOR_SPAN" 66) (cons "SPAN_TABLE" 67) (cons "TENSOR_RESERVED" 68)
+          (cons "TENSOR_OVERLAP" 69)))
 
   ;; True when byte i of s is a UTF-8 continuation byte (10xxxxxx) inside [0, end).
   (def- utf8-cont-p ((s str) (i i64) (end i64)) -> bool

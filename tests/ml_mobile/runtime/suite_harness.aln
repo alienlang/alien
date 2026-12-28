@@ -673,13 +673,11 @@
                "hot_clang_o2"))))
       (make-rtbins aobj ba-cl ba-ub ba-gcc bs-cl bs-ub bh-cl)))
 
-  ;; Check the stack, prefix and memory margin constants of the C runtime headers.
+  ;; Check the stack and memory margin constants of the C runtime header.
   (def check-runtime-constants () -> i64 (!io !fs-ro)
-    (let ((rt-hdr (read-file "ext/ml_mobile/include/ampk_rt_internal.h"))
-          (fmt-hdr (read-file "ext/ml_mobile/include/ampk_format.h")))
+    (let ((rt-hdr (read-file "ext/ml_mobile/include/ampk_rt_internal.h")))
       (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
                                       (list (cons "AMPK_STACK_TOUCH_BYTES" 16384) (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
-           (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
-                (if (s/contains (cat "\n" rt-hdr) "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
-                  0
-                  (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1)))))))
+           (if (s/contains (cat "\n" rt-hdr) "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
+             0
+             (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1))))))

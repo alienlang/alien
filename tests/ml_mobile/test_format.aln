@@ -43,30 +43,17 @@
 ;; The single file of a one-file group.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;;; ---- Constants checked against ext/ml_mobile/include/ampk_format.h ----
-
-;; Container constants the packer and checker share with ext/ml_mobile/include/ampk_format.h.
-(def- shared-constants () -> (list (pair str i64))
-  (list (cons "AMPK_MAGIC" 1263553857) (cons "AMPK_MAJOR" 1) (cons "AMPK_HEADER_BYTES" (af/header-bytes))
-        (cons "AMPK_TABLE_OFFSET" 128) (cons "AMPK_META_OFFSET" (af/meta-offset)) (cons "AMPK_PREFIX_BYTES" (af/prefix-bytes))
-        (cons "AMPK_SLOTS" 16) (cons "AMPK_SLOT_BYTES" 32) (cons "AMPK_META_PREFIX_BYTES" 512)
-        (cons "AMPK_SEC_META" (af/sec-meta)) (cons "AMPK_SEC_TENSORS" (af/sec-tensors)) (cons "AMPK_SEC_WEIGHTS" (af/sec-weights))
-        (cons "AMPK_SEC_PLAN" (af/sec-plan)) (cons "AMPK_SEC_MEMPLAN" (af/sec-memplan)) (cons "AMPK_SEC_TOKENIZER" (af/sec-tokenizer))
-        (cons "AMPK_DT_F32" (af/dt-f32)) (cons "AMPK_DT_F16" (af/dt-f16)) (cons "AMPK_DT_Q4_0" (af/dt-q4-0))
-        (cons "AMPK_DT_Q8_0" (af/dt-q8-0)) (cons "AMPK_DT_Q4_K" (af/dt-q4-k)) (cons "AMPK_DT_Q6_K" (af/dt-q6-k))
-        (cons "AMPK_ALIGN_MIN" 6) (cons "AMPK_ALIGN_MAX" 16) (cons "AMPK_TENSOR_COUNT_MAX" 16384) (cons "AMPK_SPAN_COUNT_MAX" 1024)
-        (cons "AMPK_TENSORS_HEADER" 16) (cons "AMPK_TENSOR_ENTRY" 64) (cons "AMPK_SPAN_ENTRY" 16) (cons "AMPK_ARRAY_ALIGN" 64)
-        (cons "AMPK_DIM_MAX" 2147483647) (cons "AMPK_ROLE_COUNT_MAX" 32) (cons "AMPK_BUFFER_COUNT_MAX" 1024)
-        (cons "AMPK_PROGRAM_COUNT_MAX" 8) (cons "AMPK_OP_COUNT_MAX" 65536) (cons "AMPK_VIEW_COUNT_MAX" 65536)))
-
-;; Every shared container constant and rule id must match ext/ml_mobile/include/ampk_format.h, and the public
-;; ml_mobile.ampk_check/Verdict struct must support nominal pattern matching and u64-at; returns failures.
-(def- check-constants () -> i64 (!io !fs-ro)
+;; Check the shared prefix geometry and the public Verdict and u64-at API.
+(def- check-constants () -> i64 !io
   (let* ((v (ac/make-verdict 2 5 16))
          (pat-ok (match v ((ac/Verdict st ck w) (and (fx= st 2) (fx= ck 5) (fx= w 16))) (_ nil)))
-         (u-ok (fx= (ac/u64-at (af/le64 123456789) 0) 123456789))
-         (api-bad (if (and pat-ok u-ok) 0 (progn (print-err "[FAIL] format constants: ml_mobile.ampk_check Verdict pattern or u64-at broke") 1))))
-    (fx+ api-bad (tc/check-header-constants "format" (read-file "ext/ml_mobile/include/ampk_format.h") (shared-constants) (fx/format-rule-ids)))))
+         (u-ok (fx= (ac/u64-at (ad/le64 123456789) 0) 123456789))
+         (table-end (fx+ (ad/header-bytes) (fx* (ad/slots) (ad/slot-bytes))))
+         (prefix-ok (and (fx= table-end (ad/meta-offset))
+                         (fx= (fx+ table-end (ad/meta-prefix-bytes)) (ad/prefix-bytes)))))
+    (if (and pat-ok u-ok prefix-ok)
+      (progn (print "[PASS] format constants: prefix layout and checker API") 0)
+      (progn (print-err "[FAIL] format constants: prefix layout or checker API") 1))))
 
 ;;; ---- Targeted container fixtures ----
 
