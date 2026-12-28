@@ -260,6 +260,7 @@
       "tests/compiler/loops/m8_simd_copy_bce_a64_test.aln"
       "tests/multi_target/alien_s_als_tooling_test.aln"
       "tests/multi_target/alien_s/als_v512_simd_test.aln"
+      "tests/multi_target/alien_s/als_v512_bf16_test.aln"
       "tests/alien_s/run_alien_s_selftest.aln"
       "tests/alien_s/run_alien_s_num_selftest.aln"
       "tests/alien_s/run_alien_s_s2_mmio_test.aln"

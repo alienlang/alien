@@ -845,7 +845,7 @@
                       (equal op "v.unpcklq") (equal op "v.unpacklo") (equal op "v.unpackhi")
                       (equal op "v.umull.lo") (equal op "v.umull.hi")) '("l" "op" 2 2 0 0))
                  ((equal op "v.umulhs") '("l" "op" 3 3 0 0)) (t nil)))
-      (99 (if (or (equal op "v.cmpeq") (equal op "v.cmpgt")) '("l" "op" 2 2 0 0) nil))
+      (99 (if (or (equal op "v.cmpeq") (equal op "v.cmpgt")) '("l" "op" 2 2 0 0) (xa-s3-v512-air-op-info op)))
       (112 (cond ((or (equal op "v.pack") (equal op "v.packh")) '("l" "op" 3 3 0 0))
                  ((or (equal op "v.pack.s16") (equal op "v.pack.u8")) '("l" "op" 2 2 0 0)) (t nil)))
       (98 (cond ((equal op "v.broadcast") '("l" "op" 1 2 0 0))

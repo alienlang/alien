@@ -2343,7 +2343,7 @@
         ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
          (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 2) nfregs))
         (t (xa-air-rt-s-kinds-abi-counts (cdr ks) (fx+ ngpr 1) nfregs))))))
-;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty [(attrs avx512 | avx512-vnni)])` with struct
+;; Parse and validate `(extern-leaf name ["link_sym"] ((p ty [:borrowed]) ...) -> ret-ty [(attrs avx512 | avx512-vnni | avx512-bf16 ...)])` with struct
 ;; table `stbl` into `(list local-nm link-sym ret-ty kinds ngpr nfregs raw-params raw-ret-ty contract-bits)`. Rejects other `(attrs ...)`
 ;; and bodies fail-closed; `w64` selects the Win64 parameter limits.
 (def xa-air-rt-s-parse-extern-leaf-stbl (f0 stbl w64)

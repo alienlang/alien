@@ -2,11 +2,12 @@
 ;;; `v512` leaves: guard flow, contract rows, masked-instruction shapes, wide vectors across `vzeroupper` and calls, the CPU
 ;;; probe and its private words. Each negative case differs from a passing one in a single property. Dump texts spell double quotes as `'` (see `xav-sd-q`).
 
-;; The three probe words as `sdata-table` rows.
+;; The four probe words as `sdata-table` rows.
 (def- xav-v5t-rows () -> str
   (cat "('xsd_xa_cpu_ready' '.bss' 8 8 (i64 rw zero cpu-profile (off 0) (sym 'xa_cpu_ready'))) "
        "('xsd_xa_has_avx512' '.bss' 8 8 (i64 rw zero cpu-profile (off 8) (sym 'xa_has_avx512'))) "
-       "('xsd_xa_has_avx512_vnni' '.bss' 8 8 (i64 rw zero cpu-profile (off 16) (sym 'xa_has_avx512_vnni')))"))
+       "('xsd_xa_has_avx512_vnni' '.bss' 8 8 (i64 rw zero cpu-profile (off 16) (sym 'xa_has_avx512_vnni'))) "
+       "('xsd_xa_has_avx512_bf16' '.bss' 8 8 (i64 rw zero cpu-profile (off 24) (sym 'xa_has_avx512_bf16')))"))
 
 ;; Dump `s` with the real CPU probe as its last function.
 (def- xav-v5t-pr ((s str)) -> str
@@ -37,7 +38,8 @@
 
 ;; Guard, contract and instruction-shape cases `(label dump want)`; "" means the dump must pass.
 (def- xav-v5t-cases-flow () -> list
-  (let ((av "xa_has_avx512") (vn "xa_has_avx512_vnni") (g "without a CPU guard") (z "(334 1 1 1) (317 1 1 1)") (n "(334 1 1 1) (468 1 1 1)"))
+  (let ((av "xa_has_avx512") (vn "xa_has_avx512_vnni") (bf "xa_has_avx512_bf16") (g "without a CPU guard") (bg "BF16 disallowed without a CPU guard")
+        (z "(334 1 1 1) (317 1 1 1)") (n "(334 1 1 1) (468 1 1 1)") (b "(334 1 1 1) (470 2 1) (471 3 1 1) (469 1 3 2)"))
     (list
       (list "v5-guard-ok" (xav-v5t-1 (xav-v5t-g av "e" z "")) "")
       (list "v5-guard-vnni-ok" (xav-v5t-1 (xav-v5t-g vn "e" (cat z n) "")) "")
@@ -80,7 +82,27 @@
       (list "v5-shape-width" (xav-v5t-c "1" "(464 6 2) (21)") "malformed masked")
       (list "v5-shape-reg" (xav-v5t-c "1" "(464 6 4) (465 16 7 0 4) (21)") "malformed masked")
       (list "v5-shape-frame" (xav-v5t-c "1" "(464 6 4) (466 5 -64 0 4) (21)") "malformed masked")
-      (list "v5-shape-short" (xav-v5t-c "3" "(468 0 1) (21)") "malformed masked"))))
+      (list "v5-shape-short" (xav-v5t-c "3" "(468 0 1) (21)") "malformed masked")
+      (list "v5-guard-bf16-ok" (xav-v5t-1 (xav-v5t-g bf "e" (cat z b) "")) "")
+      (list "v5-guard-bf16-weak" (xav-v5t-1 (xav-v5t-g av "e" b "")) bg)
+      ;; Neither feature proves the other, in either direction.
+      (list "v5-guard-bf16-vnni" (xav-v5t-1 (xav-v5t-g vn "e" b "")) bg)
+      (list "v5-guard-vnni-bf16" (xav-v5t-1 (xav-v5t-g bf "e" n "")) "VNNI disallowed without a CPU guard")
+      (list "v5-guard-bf16-join" (xav-v5t-1 (xav-v5t-g bf "e" "" b)) g)
+      (list "v5-req-bf16-ok" (xav-v5t-c "5" (cat b " (21)")) "")
+      (list "v5-req-both-ok" (xav-v5t-c "7" (cat n b " (21)")) "")
+      (list "v5-req-bf16-weak" (xav-v5t-c "1" (cat b " (21)")) bg)
+      (list "v5-req-bf16-vnni" (xav-v5t-c "3" (cat b " (21)")) bg)
+      (list "v5-req-vnni-bf16" (xav-v5t-c "5" (cat n " (21)")) "VNNI disallowed without a CPU guard")
+      (list "v5-req-bits-bf16" (xav-v5t-c "4" (cat b " (21)")) "malformed cpu-req row")
+      (list "v5-req-bits-6" (xav-v5t-c "6" (cat b " (21)")) "malformed cpu-req row")
+      (list "v5-call-bf16-weak" (xav-v5t-dump (list (list "g" "t" (cat b " (21)")) (list "f" "t" (xav-v5t-g vn "e" "(9 'xfn:g')" ""))) (xav-v5t-rows) "('xfn:g' 5)") bg)
+      (list "v5-jcc-bf16-weak" (xav-v5t-jcc "5" (xav-v5t-jg vn "ne") "") bg)
+      (list "v5-jcc-bf16-ok" (xav-v5t-jcc "5" (xav-v5t-jg bf "ne") "") "")
+      (list "v5-shape-bf16-reg" (xav-v5t-c "5" "(469 16 1 1) (21)") "malformed masked")
+      (list "v5-shape-bf16-neg" (xav-v5t-c "5" "(471 0 -1 1) (21)") "malformed masked")
+      (list "v5-shape-cvt-long" (xav-v5t-c "5" "(470 0 1 2) (21)") "malformed masked")
+      (list "v5-shape-cvt2-short" (xav-v5t-c "5" "(471 0 1) (21)") "malformed masked"))))
 
 ;; Dumps of the real probe with `old` replaced by `new` in its text.
 (def- xav-v5t-pm ((old str) (new str)) -> str
@@ -102,6 +124,12 @@
       (list "v5-upper-slot-near" (xav-v5t-c "1" (cat ld "(105) (292 5 -64 0) (291 1 5 -96) (307 6 0 1) (21)")) e)
       (list "v5-upper-fma-acc" (xav-v5t-c "1" (cat ld "(105) (306 1 7 0) (317 0 1 1) (21)")) e)
       (list "v5-upper-vnni" (xav-v5t-c "3" (cat ld "(105) (306 1 7 0) (468 1 0 1) (21)")) e)
+      ;; The dot product reads its accumulator, the two-source conversion does not read its destination.
+      (list "v5-upper-dpbf16-acc" (xav-v5t-c "5" (cat ld "(105) (306 1 7 0) (469 0 1 1) (21)")) e)
+      (list "v5-upper-dpbf16-src" (xav-v5t-c "5" (cat ld "(105) (306 1 7 0) (469 1 1 0) (21)")) e)
+      (list "v5-upper-cvtbf16" (xav-v5t-c "5" (cat ld "(105) (470 1 0) (21)")) e)
+      (list "v5-upper-cvt2bf16" (xav-v5t-c "5" (cat ld "(105) (306 1 7 0) (471 2 1 0) (21)")) e)
+      (list "v5-upper-cvt2bf16-dst-ok" (xav-v5t-c "5" (cat ld "(105) (306 1 7 0) (471 0 1 1) (105) (21)")) "")
       (list "v5-upper-mask-store" (xav-v5t-c "1" (cat ld "(105) (464 0 4) (466 6 0 0 4) (21)")) e)
       (list "v5-upper-half" (xav-v5t-c "1" (cat ld "(105) (305 1 0 1) (21)")) e)
       (list "v5-upper-sib-store" (xav-v5t-c "1" (cat ld "(105) (211 6 1 0 0 2 6) (21)")) e)
@@ -134,6 +162,10 @@
       (list "v5-probe-xcr0" (xav-v5t-pm "(10 0 230)" "(10 0 6)") d)
       (list "v5-probe-cpuid" (xav-v5t-pm "(4 2 3221422112)" "(4 2 32)") d)
       (list "v5-probe-vnni" (xav-v5t-pm "(35 1 11)" "(35 1 10)") d)
+      (list "v5-probe-bf16-bit" (xav-v5t-pm "(35 0 5)" "(35 0 4)") d)
+      (list "v5-probe-bf16-subleaf" (xav-v5t-pm "(4 0 7) (4 1 1) (103)" "(4 0 7) (27 1 1) (103)") d)
+      (list "v5-probe-bf16-maxsub" (xav-v5t-pm "(10 6 1) (6 \"b\" 7)" "(10 6 0) (6 \"b\" 7)") d)
+      (list "v5-probe-bf16-word" (xav-v5t-pm "(15 0 \"xsd_xa_has_avx512_bf16\")" "(15 0 \"xsd_xa_has_avx512_vnni\")") d)
       (list "v5-probe-env" (xav-v5t-pm "(10 0 49)" "(10 0 48)") d)
       (list "v5-probe-save" (xav-v5t-pm "(19 3) " "") d)
       (list "v5-word-store" (xav-v5t-1 "(15 0 'xsd_xa_has_avx512') (3 0 0 7) (21)") w)
@@ -144,6 +176,8 @@
       (list "v5-forge-data" (xav-v5t-forge "xa_has_avx512" "'.data' 8 8 (i64 rw") rs)
       (list "v5-forge-bss" (xav-v5t-forge "xa_has_avx512" "'.bss' 8 8 (i64 rw zero") rs)
       (list "v5-forge-vnni" (xav-v5t-forge "xa_has_avx512_vnni" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-forge-bf16" (xav-v5t-forge "xa_has_avx512_bf16" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-word-bf16-store" (xav-v5t-1 "(15 0 'xsd_xa_has_avx512_bf16') (3 0 0 7) (21)") w)
       (list "v5-forge-ready" (xav-v5t-forge "xa_cpu_ready" "'.data' 8 8 (i64 rw") rs)
       (list "v5-forge-environ" (xav-v5t-forge "xa_environ" "'.data' 8 8 (i64 rw") rs)
       (list "v5-forge-no-probe" (xav-v5t-q-dump (list (list "f" "t" (xav-v5t-drop-call use)))) np)

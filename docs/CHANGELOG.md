@@ -10,6 +10,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `make verify-acr` and `make verify-domains`. Fuel-dependent wrappers use the same native-claim rejection as loops;
   compiled representation bridges remain mandatory for other definitions. Unknown requests still fail closed, and
   regression tests cover malformed requests, fuel handling and attempts to bypass the compiled audit.
+- **AVX-512 BF16 in Typed Alien-S:** x86-64 ELF leaves can convert `f32` vectors to BF16 pairs and run the BF16 dot
+  product (`v512-cvtneps2bf16`, `v512-cvtne2ps2bf16` and `v512-dpbf16ps`), which is what a BF16 matrix multiply needs.
+  `(cpu-has-avx512-bf16)` picks the kernel at run time from the same cached probe, and `(attrs avx512-bf16)` contracts
+  work across modules, also combined with VNNI. Neither feature proves the other: the compiler and `alien-ir-verify`
+  each reject BF16 under a VNNI check and VNNI under a BF16 check, and the verifier pins the probe's leaf 7 subleaf 1
+  read and the exact EVEX bytes from GNU as. There's no new flag, because `--allow-fp-simd` is already the opt-in.
+  `als_v512_bf16_test.aln` compares the conversions with an integer round-to-nearest-even reference and runs spilled,
+  masked-tail and combined kernels on hardware. See [the guide](alien-s.md#x86-64-v512-simd-avx-512-vnni-and-bf16).
 - **Faster and more precise checks of Alien-S struct arrays:** `--verify-ir` took about 40 seconds for some modules in which one
   leaf used `field-at` and others were large, and now takes less than one. It also accepts an AArch64 helper that checks the length
   of a slice and then reuses its register, which it used to reject with a slice bounds error.
@@ -128,7 +136,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `ALIEN_NO_AVX512=1` forces the fallback. The compiler and `alien-ir-verify` each reject an AVX-512 instruction or call
   that no CPU check covers, also across modules, and `(attrs isr)` leaves cannot use the types.
   `als_v512_simd_test.aln` compares every operation and two `ext/ml` kernel tiles with scalar C, and the verifier
-  self-test gains 85 AVX-512 cases. See [the guide](alien-s.md#x86-64-v512-simd-avx-512-and-vnni).
+  self-test gains 85 AVX-512 cases. See [the guide](alien-s.md#x86-64-v512-simd-avx-512-vnni-and-bf16).
 - **Vector and scalar spill slots on one loop edge:** a loop that carried a 128-bit vector and a scalar across a call could
   overwrite one with the other when both moved between the same stack slots, at every optimization level. Edge copies now
   treat the 8-byte and 16-byte views of a slot as one location.

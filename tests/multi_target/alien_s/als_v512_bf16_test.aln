@@ -1,0 +1,370 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s/als_v512_bf16_test.aln -- Typed Alien-S AVX-512 BF16 end to end:
+;;;   1. The conversions equal an integer round-to-nearest-even reference bit for bit, NaNs, infinities, subnormals and
+;;;      ties included, and the dot product equals a scalar reference on exactly representable inputs at -O1, -O2 and
+;;;      -Os, in spilled kernels, across a call, in a masked-tail dot product and next to VNNI. Each object also passes
+;;;      `alien-ir-verify`. The dot product inputs stay exact because the instruction's intermediate rounding is the
+;;;      processor's, and a scalar model of one vendor's choice would fail on the other.
+;;;   2. `(cpu-has-avx512-bf16)` agrees with CPUID, `ALIEN_NO_AVX512=1` selects the scalar path, and a 32-byte masked
+;;;      store of a conversion ends at the end of a slice and at an unmapped page.
+;;;   3. The compiler refuses BF16 under the plain AVX-512 or VNNI proof, VNNI under a BF16 proof, mistyped operands,
+;;;      `(attrs isr)`, compiles without `--allow-fp-simd`, and targets without AVX-512.
+;;;   4. `alien-ir-verify` refuses single-property mutations of real output (the wrong flag, a weaker contract, a probe
+;;;      that reads the wrong BF16 bit, subleaf or maximum subleaf), and binds a bare-metal image.
+;;;   5. An `extern-leaf` import links only when it declares the BF16 or combined contract, and the disassembly has the
+;;;      three BF16 mnemonics and none of them in the scalar fallback. Exact EVEX bytes from GNU as live in the encoder
+;;;      self-test of `alien-ir-verify`.
+;;; Live checks print `[SKIP]` on a host without AVX-512 BF16 or a C compiler.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Report check `lbl`, stopping the suite when `ok` is false.
+(def- chk ((lbl str) (ok bool) (why str)) -> bool !io
+  (if ok (progn (print (cat "  [PASS] " lbl)) t) (progn (print (cat "  [FAIL] " lbl ": " why)) (error (cat "als_v512_bf16_test: " lbl)))))
+
+;; Run `argv` and return `(rc . output)`.
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec argv ""))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Tool under `build/`, or the override in environment variable `var`.
+(def- tool ((var str) (nm str)) -> str !exec (sh/getenv-or var (cat "build/" nm)))
+
+;;; ---- Kernels ----
+
+;; `f` applied to every element of `xs`.
+(def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; The decimal names `i..n-1`.
+(def- nums ((i i64) (n i64)) -> (list str) (if (fx>= i n) nil (cons (str i) (nums (fx+ i 1) n))))
+
+;; The three instructions, a 32-byte store of one conversion, an accumulator that outlives its dying factors, and a
+;; value that stays live across a call.
+(def- src-ops () -> str
+  (cat
+    "(def cvt ((p (ptr f32)) (o (ptr u8 mut))) -> i64 (attrs avx512-bf16)\n"
+    "  (v512-storeu-i512! o 0 (v512-cvtneps2bf16 (v512-loadu-f32 p 0)))\n"
+    "  (v512-storeu-i512! o 64 (v512-cvtne2ps2bf16 (v512-loadu-f32 p 16) (v512-loadu-f32 p 0)))\n"
+    "  (v512-storeu-i512! o 128 (v512-cvtne2ps2bf16 (v512-loadu-f32 p 0) (v512-loadu-f32 p 16)))\n  (return 0))\n"
+    "(def cvt32 ((p (ptr f32)) (o (slice f32 mut)) (i i64)) -> i64 (attrs avx512-bf16)\n"
+    "  (v512-mask-storeu-f32! 255 o i (v512-cast-i512->f32 (v512-cvtneps2bf16 (v512-loadu-f32 p 0)))) (return 0))\n"
+    "(def dp ((acc (ptr f32)) (a (ptr u8)) (b (ptr u8)) (o (ptr f32 mut))) -> i64 (attrs avx512-bf16)\n"
+    "  (let* ((c f32x16 (v512-loadu-f32 acc 0)) (x i32x16 (v512-loadu-i512 a 0)))\n"
+    "    (v512-storeu-f32! o 0 (v512-dpbf16ps c x (v512-loadu-i512 b 0))) (v512-storeu-f32! o 16 c))\n  (return 0))\n"
+    "(def- bump ((x i64)) -> i64 (return (+ (* x 3) 1)))\n"
+    "(def livebf ((p (ptr f32)) (o (ptr f32 mut)) (n i64)) -> i64 (attrs avx512-bf16)\n"
+    "  (let* ((x i32x16 (v512-cvtne2ps2bf16 (v512-loadu-f32 p 16) (v512-loadu-f32 p 0))) (s i64 (call-leaf bump n)))\n"
+    "    (v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) x x)) (return s)))\n"))
+
+;; A BF16 dot product with a masked byte tail and its scalar dispatch, plus one leaf that needs VNNI and BF16 together
+;; and the inline checks that prove both.
+(def- src-dispatch () -> str
+  (cat
+    "(def dotbf ((a (ptr u8)) (b (ptr u8)) (n i64)) -> f32 (attrs avx512-bf16)\n"
+    "  (let* ((acc f32x16 (v512-setzero-f32)) (i i64 0) (bytes i64 (* n 2)))\n"
+    "    (while (<= (+ i 64) bytes)\n"
+    "      (set! acc (v512-dpbf16ps acc (v512-loadu-i512 a i) (v512-loadu-i512 b i))) (set! i (+ i 64)))\n"
+    "    (if (< i bytes)\n"
+    "      (let ((k i64 (- (shl 1 (- bytes i)) 1)))\n"
+    "        (set! acc (v512-dpbf16ps acc (v512-maskz-loadu-i8 k a i) (v512-maskz-loadu-i8 k b i)))))\n"
+    "    (return (v512-reduce-add-f32 acc))))\n"
+    "(def dot_scalar ((a (ptr u8)) (b (ptr u8)) (n i64)) -> f32\n"
+    "  (let* ((s f32 0.0) (i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (set! s (f32+ s (i64->f32 i))) (set! i (+ i 1)))\n"
+    "    (return s)))\n"
+    "(def dot ((a (ptr u8)) (b (ptr u8)) (n i64)) -> f32\n"
+    "  (if (cpu-has-avx512-bf16) (return (call-leaf dotbf a b n)))\n  (return -1.0))\n"
+    "(def both ((a (ptr u8)) (o (ptr u8 mut)) (f (ptr f32 mut))) -> i64 (attrs avx512-vnni avx512-bf16)\n"
+    "  (let ((v i32x16 (v512-loadu-i512 a 0)))\n"
+    "    (v512-storeu-i512! o 0 (v512-dpbusd-i32 v v v)) (v512-storeu-f32! f 0 (v512-dpbf16ps (v512-setzero-f32) v v)))\n"
+    "  (return 0))\n"
+    "(def both_inline ((a (ptr u8)) (o (ptr u8 mut)) (f (ptr f32 mut))) -> i64\n"
+    "  (if (and (cpu-has-avx512-vnni) (cpu-has-avx512-bf16)) (return (call-leaf both a o f)))\n  (return -1))\n"
+    "(def has512 () -> i64 (return (if (cpu-has-avx512) 1 0)))\n"
+    "(def hasvnni () -> i64 (return (if (cpu-has-avx512-vnni) 1 0)))\n"
+    "(def hasbf () -> i64 (return (if (cpu-has-avx512-bf16) 1 0)))\n"))
+
+;; Twenty accumulators updated in a loop, so several vectors move to the stack.
+(def- src-spill () -> str
+  (let ((ks (nums 0 20)))
+    (cat
+      "(def many ((a (ptr u8)) (o (ptr f32 mut)) (n i64)) -> f32 (attrs avx512-bf16)\n  (let* (\n"
+      (string-join (map-list (lambda ((k str)) -> str (cat "    (c" k " f32x16 (v512-setzero-f32))\n")) ks) "")
+      "    (x i32x16 (v512-loadu-i512 a 0)) (y i32x16 (v512-loadu-i512 a 64)) (i i64 0))\n   (while (< i n)\n"
+      (string-join (map-list (lambda ((k str)) -> str (cat "     (set! c" k " (v512-dpbf16ps c" k " x y))\n")) ks) "")
+      "     (set! i (+ i 1)))\n"
+      (string-join (map-list (lambda ((k str)) -> str (cat "   (v512-storeu-f32! o (* 16 " k ") c" k ")\n")) ks) "")
+      "   (return (v512-reduce-add-f32 c7))))\n")))
+
+;;; ---- C caller ----
+
+;; Scalar reference and drivers. Exit 99 without BF16, so a host without it reports a skip rather than a pass.
+(def- c-caller () -> str
+  (cat
+    "#include \"k.h\"\n#include <math.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n"
+    "static int bad;\n#define CK(n,a,b,l) do { if (memcmp(a,b,l)) { bad++; printf(\"BAD %s\\n\", n); } } while (0)\n"
+    "static uint32_t rng = 2845097249u; static uint32_t rn(void) { rng = rng * 1664525u + 1013904223u; return rng; }\n"
+    "static uint16_t refcvt(uint32_t x) { uint32_t e = (x >> 23) & 255, m = x & 0x7fffff;\n"
+    "  if (e == 255 && m) return (uint16_t)((x >> 16) | 0x40); if (!e) return (uint16_t)(x & 0x80000000u ? 0x8000 : 0);\n"
+    "  uint32_t lo = x & 0xffff; return (uint16_t)((x >> 16) + ((lo > 0x8000 || (lo == 0x8000 && ((x >> 16) & 1))) ? 1 : 0)); }\n"
+    "static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }\n"
+    "static uint16_t small(int64_t v) { float f = (float)v; uint32_t x; memcpy(&x, &f, 4); return (uint16_t)(x >> 16); }\n"
+    "static int cpu512(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\")\n"
+    "  && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512vl\") && __builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"fma\"); }\n"
+    (c-ops) (c-main)))
+
+;; Conversion and dot-product references. The dot-product operands are small integers in BF16, with integer accumulators,
+;; so every product and sum is exact in f32 whichever order the processor chooses.
+(def- c-ops () -> str
+  (cat
+    "static void t_cvt(void) {\n"
+    "  uint32_t p[32]; uint16_t o[96], w[96];\n"
+    "  uint32_t ties[16] = {0x3f807fff,0x3f808000,0x3f818000,0x3f808001,0x7f800000,0xff800000,0x7fc00000,0x7f800001,\n"
+    "    0x00000001,0x80000001,0x007fffff,0x7f7fffff,0,0x80000000,0x00018000,0xffffffff};\n"
+    "  for (int t = 0; t < 400; t++) { for (int i = 0; i < 32; i++) p[i] = t < 2 ? ties[(i + t) & 15] : rn();\n"
+    "    memset(o, 0xa5, sizeof o); memset(w, 0, sizeof w);\n"
+    "    for (int i = 0; i < 16; i++) w[i] = refcvt(p[i]);\n"
+    "    for (int i = 0; i < 16; i++) { w[32+i] = refcvt(p[i]); w[48+i] = refcvt(p[16+i]); w[64+i] = refcvt(p[16+i]); w[80+i] = refcvt(p[i]); }\n"
+    "    cvt((float *)p, (uint8_t *)o); CK(\"cvt\", o, w, sizeof o); }\n"
+    "  float y[16]; uint16_t s[32]; for (int i = 0; i < 16; i++) { y[i] = -7; s[i] = refcvt(p[i]); }\n"
+    "  cvt32((float *)p, y, 8, 0); CK(\"cvt32-slice\", y, s, 32);\n"
+    "  char *pg = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(pg + 4096, 4096, PROT_NONE);\n"
+    "  cvt32((float *)p, (float *)(pg + 4096 - 32), 8, 0); CK(\"cvt32-page\", pg + 4096 - 32, s, 32); }\n"
+    "static void t_dp(void) {\n"
+    "  for (int t = 0; t < 200; t++) { uint16_t a[32], b[32]; float acc[16], o[32], w[32];\n"
+    "    for (int i = 0; i < 32; i++) { a[i] = small((int)(rn() % 65) - 32); b[i] = small((int)(rn() % 33) - 16); }\n"
+    "    for (int i = 0; i < 16; i++) { acc[i] = (int)(rn() % 201) - 100;\n"
+    "      w[i] = acc[i] + bf(a[2*i]) * bf(b[2*i]) + bf(a[2*i+1]) * bf(b[2*i+1]);\n"
+    "      w[16+i] = acc[i]; }\n"
+    "    dp(acc, (uint8_t *)a, (uint8_t *)b, o); CK(\"dpbf16\", o, w, sizeof o); }\n"
+    "  uint16_t a[32] = {0}, b[32] = {0}; float acc[16] = {0}, o[32];\n"
+    "  a[0] = 0x7f80; a[2] = 0x7fc0; b[2] = 0x3f80; a[4] = 0x7f7f; b[4] = 0x4000; acc[3] = NAN;\n"
+    "  a[8] = 0x0001; b[8] = 0x0001; a[10] = 0x8000; b[10] = 0x3f80;\n"
+    "  dp(acc, (uint8_t *)a, (uint8_t *)b, o);\n"
+    "  if (!isnan(o[0]) || !isnan(o[1]) || o[2] != INFINITY || !isnan(o[3]) || o[4] != 0 || o[5] != 0) { bad++; puts(\"BAD dp specials\"); } }\n"
+    "static void t_dot(void) {\n"
+    "  uint16_t a[512], b[512]; for (int i = 0; i < 512; i++) { a[i] = small((int)(rn() % 17) - 8); b[i] = small((int)(rn() % 9) - 4); }\n"
+    "  int ns[] = {0,1,2,3,15,16,17,31,32,33,63,64,65,100,255,256,257,512};\n"
+    "  for (int j = 0; j < 18; j++) { int n = ns[j]; float w = 0, g = dot((uint8_t *)a, (uint8_t *)b, n);\n"
+    "    for (int i = 0; i < n; i++) w += bf(a[i]) * bf(b[i]); CK(\"dot\", &g, &w, 4); }\n"
+    "  float o[320], w[320]; uint8_t ab[128]; memcpy(ab, a, 64); memcpy(ab + 64, b, 64);\n"
+    "  float r = many(ab, o, 7); for (int k = 0; k < 20; k++) for (int i = 0; i < 16; i++)\n"
+    "    w[k*16+i] = 7 * (bf(a[2*i]) * bf(b[2*i]) + bf(a[2*i+1]) * bf(b[2*i+1]));\n"
+    "  CK(\"spill-many\", o, w, sizeof o); float s = 0; for (int i = 0; i < 16; i++) s += w[7*16+i]; CK(\"spill-sum\", &r, &s, 4);\n"
+    "  float p[32], g[16]; for (int i = 0; i < 32; i++) p[i] = (int)(i % 13) - 6;\n"
+    "  if (livebf(p, g, 9) != 28) { bad++; puts(\"BAD livebf call\"); }\n"
+    "  for (int i = 0; i < 16; i++) w[i] = p[2*i] * p[2*i] + p[2*i+1] * p[2*i+1]; CK(\"livebf\", g, w, 64);\n"
+    "  if (hasvnni()) { uint8_t u[64], oo[64]; float f[16]; int32_t c[16], wc[16];\n"
+    "    for (int i = 0; i < 32; i++) ((uint16_t *)u)[i] = small((int)(i % 11) - 5);\n"
+    "    if (both_inline(u, oo, f) != 0) { bad++; puts(\"BAD both dispatch\"); }\n"
+    "    memcpy(c, u, 64); for (int i = 0; i < 16; i++) { unsigned v = (unsigned)c[i];\n"
+    "      for (int j = 0; j < 4; j++) v += (unsigned)((int)u[4*i+j] * (int)(int8_t)u[4*i+j]); wc[i] = (int32_t)v;\n"
+    "      uint16_t x[2]; memcpy(x, u + 4*i, 4); w[i] = bf(x[0]) * bf(x[0]) + bf(x[1]) * bf(x[1]); }\n"
+    "    CK(\"both-vnni\", oo, wc, 64); CK(\"both-bf16\", f, w, 64); } }\n"))
+
+;; Entry point: `argv[1]` is 1 when `ALIEN_NO_AVX512=1` must turn every answer off.
+(def- c-main () -> str
+  (cat
+    "int main(int argc, char **argv) { int off = argc > 1 ? atoi(argv[1]) : 0;\n"
+    "  int bf16 = cpu512() && __builtin_cpu_supports(\"avx512bf16\");\n"
+    "  if (has512() != (off ? 0 : cpu512()) || hasvnni() != (off ? 0 : (cpu512() && __builtin_cpu_supports(\"avx512vnni\")))\n"
+    "      || hasbf() != (off ? 0 : bf16) || hasbf() != (off ? 0 : bf16)) { bad++; puts(\"BAD cpu checks\"); }\n"
+    "  if ((hasbf() && !has512()) || (hasvnni() && !has512())) { bad++; puts(\"BAD feature implication\"); }\n"
+    "  uint8_t z[64] = {0}; if (!hasbf() && dot(z, z, 32) != -1.0f) { bad++; puts(\"BAD fallback\"); }\n"
+    "  if (!off && !bf16) { printf(\"scalar bad=%d\\n\", bad); return bad ? 1 : 99; }\n"
+    "  if (hasbf()) { t_cvt(); t_dp(); t_dot(); }\n"
+    "  printf(\"%s bad=%d\\n\", hasbf() ? \"avx512-bf16\" : \"scalar\", bad); return bad != 0; }\n"))
+
+;;; ---- Live checks ----
+
+;; Compile the kernels at one optimization level with `--verify-ir`; returns the object path.
+(def- build-obj ((d str) (opt str)) -> str (!io !exec)
+  (let* ((obj (cat d "/k" opt ".o"))
+         (r (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" (cat d "/k.als") "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+                       "--ir-verify-bin" (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--out-obj" obj "--emit-header" (cat d "/k.h") "--emit-mir" (cat d "/k" opt ".mir")))))
+    (chk (cat opt " compiles and alien-ir-verify accepts every leaf") (fx= (car r) 0) (cdr r))
+    obj))
+
+;; Link and run the kernels at `opt`; returns 1 when the host cannot run AVX-512 BF16.
+(def- live ((d str) (cc str) (opt str)) -> i64 (!io !exec)
+  (let* ((obj (build-obj d opt)) (exe (cat d "/k" opt))
+         (l (run (list cc "-O1" "-ffp-contract=off" "-I" d (cat d "/k.c") obj "-lm" "-o" exe))))
+    (chk (cat opt " links with the C caller") (fx= (car l) 0) (cdr l))
+    (let* ((on (run (list exe "0"))) (off (run (list "env" "ALIEN_NO_AVX512=1" exe "1"))))
+      (chk (cat opt " ALIEN_NO_AVX512=1 runs the scalar path") (and (fx= (car off) 0) (s/contains (cdr off) "scalar bad=0")) (cdr off))
+      (if (fx= (car on) 99) (progn (print (cat "  [SKIP] " opt " BF16 values: host has no AVX-512 BF16")) 1)
+        (progn (chk (cat opt " values equal the scalar reference (" (s/trim (cdr on)) ")") (fx= (car on) 0) (cdr on)) 0)))))
+
+;;; ---- Refusals ----
+
+;; A leaf `f` over pointers with attributes `at` and body `b`.
+(def- leaf ((at str) (b str)) -> str (cat "(def f ((p (ptr f32)) (u (ptr u8)) (o (ptr f32 mut)) (w (ptr u8 mut))) -> f32 " at " " b ")\n"))
+
+;; `(label source extra-flags target diagnostic)` cases that must not compile.
+(def- refusals () -> list
+  (let ((fp (list "--allow-fp-simd")) (lx "x86-64-linux") (av "(attrs avx512)") (vn "(attrs avx512-vnni)") (bf "(attrs avx512-bf16)")
+        (dp "(v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) (v512-loadu-i512 u 0) (v512-loadu-i512 u 0)))")
+        (cv "(v512-storeu-i512! w 0 (v512-cvtneps2bf16 (v512-loadu-f32 p 0)))")
+        (nv "(let ((v i32x16 (v512-loadu-i512 u 0))) (v512-storeu-i512! w 0 (v512-dpbusd-i32 v v v)))"))
+    (list
+      (list "BF16 under avx512" (leaf av (cat dp " (return 0.0)")) fp lx "AVX-512 BF16")
+      (list "conversion under avx512" (leaf av (cat cv " (return 0.0)")) fp lx "AVX-512 BF16")
+      (list "BF16 under VNNI" (leaf vn (cat dp " (return 0.0)")) fp lx "AVX-512 BF16")
+      (list "VNNI under BF16" (leaf bf (cat nv " (return 0.0)")) fp lx "AVX-512 VNNI")
+      (list "BF16 under the weaker check" (leaf "" (cat "(if (cpu-has-avx512) " dp ") (return 0.0)")) fp lx "AVX-512 BF16")
+      (list "BF16 under the VNNI check" (leaf "" (cat "(if (cpu-has-avx512-vnni) " dp ") (return 0.0)")) fp lx "AVX-512 BF16")
+      (list "VNNI under the BF16 check" (leaf "" (cat "(if (cpu-has-avx512-bf16) " nv ") (return 0.0)")) fp lx "AVX-512 VNNI")
+      (list "combined leaf under one check"
+            (cat (leaf "(attrs avx512-vnni avx512-bf16)" "(return 0.0)")
+                 "(def g ((p (ptr f32)) (u (ptr u8)) (o (ptr f32 mut)) (w (ptr u8 mut))) -> f32 (if (cpu-has-avx512-bf16) (return (call-leaf f p u o w))) (return 0.0))\n")
+            fp lx "VNNI and BF16")
+      (list "unguarded BF16" (leaf "" (cat dp " (return 0.0)")) fp lx "no CPU check proves it")
+      (list "integer accumulator" (leaf bf "(return (v512-reduce-add-f32 (v512-dpbf16ps (v512-loadu-i512 u 0) (v512-loadu-i512 u 0) (v512-loadu-i512 u 0))))") fp lx "expects a f32x16")
+      (list "f32 factor" (leaf bf "(return (v512-reduce-add-f32 (v512-dpbf16ps (v512-setzero-f32) (v512-loadu-f32 p 0) (v512-loadu-i512 u 0))))") fp lx "512-bit integer")
+      (list "conversion of f64" (leaf bf "(v512-storeu-i512! w 0 (v512-cvtneps2bf16 (v512-setzero-f64))) (return 0.0)") fp lx "expects a f32x16")
+      (list "operand count" (leaf bf "(v512-storeu-i512! w 0 (v512-cvtne2ps2bf16 (v512-loadu-f32 p 0))) (return 0.0)") fp lx "wrong number of operands")
+      (list "op without --allow-fp-simd" (leaf bf (cat dp " (return 0.0)")) nil lx "--allow-fp-simd")
+      (list "CPU check without --allow-fp-simd" "(def f () -> i64 (return (if (cpu-has-avx512-bf16) 1 0)))\n" nil lx "requires --allow-fp-simd")
+      (list "isr BF16 check" "(def f () -> i64 (attrs isr) (return (if (cpu-has-avx512-bf16) 1 0)))\n" fp "x86-64-none" "forbidden in (attrs isr)")
+      (list "isr with BF16 contract" "(def f ((x i64)) -> i64 (attrs isr avx512-bf16) (return x))\n" fp "x86-64-none" "cannot be combined with an isr")
+      (list "bare BF16 contract on AArch64" "(def f ((x i64)) -> i64 (attrs avx512-bf16) (return x))\n" fp "aarch64-linux" "requires an x86-64 ELF target")
+      (list "bare combined contract on Windows" "(def f ((x i64)) -> i64 (attrs avx512-vnni avx512-bf16) (return x))\n" fp "x86-64-pc-windows-msvc" "requires an x86-64 ELF target")
+      (list "BF16 import on Wasm" "(extern-leaf g ((x i64)) -> i64 (attrs avx512-bf16))\n(def f ((x i64)) -> i64 (return x))\n" fp "wasm32-none" "requires an x86-64 ELF target")
+      (list "BF16 on Mach-O" (leaf bf (cat dp " (return 0.0)")) fp "aarch64-apple-darwin" "x86-64 ELF target"))))
+
+;; Run every refusal case.
+(def- run-refusals ((d str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (f (cat d "/bad.als")) (_w (write-file f (nth 1 c)))
+           (r (run (append (list (tool "ALIEN_CLI_BIN" "alien") "--file" f "--target" (nth 3 c) "-O2" "--out-obj" (cat d "/bad.o")) (nth 2 c)))))
+      (chk (cat "refused: " (nth 0 c)) (and (not (fx= (car r) 0)) (s/contains (cdr r) (nth 4 c))) (cdr r))
+      (run-refusals d (cdr cs)))))
+
+;;; ---- Verifier mutations, images and imports ----
+
+;; Source whose MIR holds a BF16 contract leaf, a dispatch on the BF16 flag and the probe.
+(def- mut-src () -> str
+  (cat "(def bf ((a (ptr u8)) (o (ptr f32 mut))) -> i64 (attrs avx512-bf16)\n"
+       "  (let ((v i32x16 (v512-loadu-i512 a 0))) (v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) v v))) (return 0))\n"
+       "(def disp ((a (ptr u8)) (o (ptr f32 mut))) -> i64\n  (if (cpu-has-avx512-bf16) (return (call-leaf bf a o)))\n  (return 0))\n"))
+
+;; `(label old new diagnostic)` single replacements of the first `old` in the MIR text.
+(def- mutations () -> list
+  (let ((bg "BF16 disallowed without a CPU guard") (pr "differs from the known"))
+    (list
+      (list "wrong flag for BF16" "xsd_xa_has_avx512_bf16\")\n(2" "xsd_xa_has_avx512_vnni\")\n(2" bg)
+      (list "plain flag for BF16" "xsd_xa_has_avx512_bf16\")\n(2" "xsd_xa_has_avx512\")\n(2" bg)
+      (list "missing contract" " (\"xfn:bf\" 5)" "" "without a CPU guard")
+      (list "weaker contract" "(\"xfn:bf\" 5)" "(\"xfn:bf\" 1)" bg)
+      (list "VNNI contract" "(\"xfn:bf\" 5)" "(\"xfn:bf\" 3)" bg)
+      (list "contract without AVX-512" "(\"xfn:bf\" 5)" "(\"xfn:bf\" 4)" "malformed cpu-req row")
+      (list "BF16 bit" "(35 0 5)" "(35 0 4)" pr)
+      (list "BF16 subleaf" "(4 0 7)\n(4 1 1)\n(103)" "(4 0 7)\n(27 1 1)\n(103)" pr)
+      (list "BF16 maximum subleaf" "(10 6 1)\n(6 \"b\" 7)" "(10 6 0)\n(6 \"b\" 7)" pr)
+      (list "BF16 flag as a plain static" "zero cpu-profile (off 24)" "zero (off 24)" "reserved for the CPU probe"))))
+
+;; Apply each mutation to MIR text `m` and require `alien-ir-verify` to refuse it.
+(def- run-mutations ((d str) (m str) (cs list)) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (old (nth 1 c)) (i (string-find m old 0)) (f (cat d "/mut.mir")))
+      (chk (cat "mutation target present: " (nth 0 c)) (fx>= i 0) m)
+      (write-file f (cat (sub m 0 i) (nth 2 c) (sub m (fx+ i (len old)) (len m))))
+      (let ((r (run (list (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" f))))
+        (chk (cat "alien-ir-verify refuses: " (nth 0 c)) (and (not (fx= (car r) 0)) (s/contains (cdr r) (nth 3 c))) (cdr r)))
+      (run-mutations d m (cdr cs)))))
+
+;; Run `alien-ir-verify --verify-elf-mir` on image `elf` and dump `mir`.
+(def- bind-elf ((elf str) (mir str)) -> (pair i64 str) !exec
+  (run (list (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--verify-elf-mir" elf "--air-file" mir)))
+
+;; Compile the mutation source, check the untouched dump with its object, then run the mutations and bind a bare-metal
+;; image whose contract rows stand before the manifest.
+(def- verifier-checks ((d str)) -> bool (!io !fs !exec)
+  (let* ((_w (write-file (cat d "/m.als") (mut-src))) (mir (cat d "/m.mir")) (irv (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify"))
+         (c (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" (cat d "/m.als") "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" (cat d "/m.o") "--emit-mir" mir)))
+         (ok (run (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" (cat d "/m.o"))))
+         (_e (write-file (cat d "/e.als") "(def start ((a (ptr u8)) (o (ptr f32 mut))) -> i64 (attrs avx512-vnni avx512-bf16) (let ((v i32x16 (v512-loadu-i512 a 0))) (v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) v v))) (return 0))\n"))
+         (em (cat d "/e.mir")) (elf (cat d "/e.elf"))
+         (ec (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" (cat d "/e.als") "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--out-elf" elf "--emit-mir" em))))
+    (write-file (cat d "/named.als") "(def f ((cpu-has-avx512-bf16 i64)) -> i64 (return cpu-has-avx512-bf16))\n")
+    (let ((r (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" (cat d "/named.als") "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--out-bin" (cat d "/named.bin")))))
+      (chk "a parameter named like a CPU check needs no probe" (fx= (car r) 0) (cdr r)))
+    (chk "mutation source compiles" (fx= (car c) 0) (cdr c))
+    (chk "alien-ir-verify accepts the unmutated dump and its object" (fx= (car ok) 0) (cdr ok))
+    (run-mutations d (read-file mir) (mutations))
+    (chk "bare-metal combined-contract image compiles" (fx= (car ec) 0) (cdr ec))
+    (let* ((m (read-file em)) (req "(cpu-req (\"xfn:start\" 7)) ") (i (string-find m req 0)) (r (bind-elf elf em)))
+      (chk "combined contract rows stand before the ELF manifest" (and (fx>= i 0) (fx= (string-find m "(fs-elf-manifest-v1 " 0) (fx+ i (len req)))) m)
+      (chk "--verify-elf-mir accepts the image" (fx= (car r) 0) (cdr r))
+      (write-file em (cat (sub m 0 i) "(cpu-req (\"xfn:start\" 3)) " (sub m (fx+ i (len req)) (len m))))
+      (let ((no (bind-elf elf em)))
+        (chk "--verify-elf-mir refuses the image under a VNNI-only contract" (and (not (fx= (car no) 0)) (s/contains (cdr no) "BF16")) (cdr no))))))
+
+;; Compile `src` as module `nm` with the extra flags `fl`.
+(def- xmod-build ((d str) (nm str) (src str) (fl (list str))) -> (pair i64 str) (!fs !exec)
+  (let ((f (cat d "/" nm ".als")))
+    (write-file f src)
+    (run (append (list (tool "ALIEN_CLI_BIN" "alien") "--file" f "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" (cat d "/" nm ".o")) fl))))
+
+;; Link importer `nm` with the exporting module and the C caller.
+(def- xmod-ln ((d str) (cc str) (nm str)) -> (pair i64 str) !exec (run (list cc (cat d "/xm.c") (cat d "/" nm ".o") (cat d "/bfown.o") "-o" (cat d "/xm"))))
+
+;; `extern-leaf` contracts: a guarded BF16 or combined import compiles, verifies, links and runs, and an import that
+;; hides the contract, or states VNNI where the leaf needs BF16, does not link. Returns the number of skips.
+(def- xmod-checks ((d str) (cc any)) -> i64 (!io !fs !exec)
+  (let* ((own "(def sq ((a (ptr u8)) (o (ptr f32 mut))) -> i64 (attrs avx512-bf16) (let ((v i32x16 (v512-loadu-i512 a 0))) (v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) v v))) (return 0))\n")
+         (imp (lambda ((ia str) (ca str)) -> str
+                (cat "(extern-leaf sq ((a (ptr u8)) (o (ptr f32 mut))) -> i64" ia ")\n(def go ((a (ptr u8)) (o (ptr f32 mut))) -> i64" ca " (return (call-leaf sq a o)))\n")))
+         (vf (list "--verify-ir" "--ir-verify-bin" (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--allow-extern-leaf" "sq:2:gpr:0"))
+         (o (xmod-build d "bfown" own (list "--emit-leaf-sigs")))
+         (good (xmod-build d "bfgood" (funcall imp " (attrs avx512-bf16)" " (attrs avx512-bf16)") vf))
+         (both (xmod-build d "bfboth" (funcall imp " (attrs avx512-bf16)" " (attrs avx512-vnni avx512-bf16)") vf))
+         (weak (xmod-build d "bfweak" (funcall imp " (attrs avx512-bf16)" " (attrs avx512-vnni)") nil))
+         (hide (xmod-build d "bfhide" (funcall imp "" "") nil))
+         (vn (xmod-build d "bfvn" (funcall imp " (attrs avx512-vnni)" " (attrs avx512-vnni)") nil)))
+    (chk "exporting BF16 module compiles" (fx= (car o) 0) (cdr o))
+    (chk "guarded BF16 import compiles and alien-ir-verify accepts it" (fx= (car good) 0) (cdr good))
+    (chk "combined-contract caller of a BF16 import compiles and verifies" (fx= (car both) 0) (cdr both))
+    (chk "refused: BF16 import under VNNI" (and (not (fx= (car weak) 0)) (s/contains (cdr weak) "AVX-512 BF16")) (cdr weak))
+    (chk "importers that disagree on the contract still compile" (and (fx= (car hide) 0) (fx= (car vn) 0)) (cat (cdr hide) (cdr vn)))
+    (if (null cc) (progn (print "  [SKIP] import link checks: no x86-64 C compiler") 1)
+      (let* ((_w (write-file (cat d "/xm.c") (cat "#include <stdint.h>\n#include <string.h>\nint64_t go(const uint8_t *, float *);\n"
+                                                  "int main(void) { uint16_t a[32]; float o[16]; for (int i = 0; i < 32; i++) a[i] = 0x3f80; __builtin_cpu_init();\n"
+                                                  "  if (!__builtin_cpu_supports(\"avx512bf16\") || !__builtin_cpu_supports(\"avx512bw\")) return 0; go((uint8_t *)a, o); return o[0] != 2.0f || o[15] != 2.0f; }\n")))
+             (h (xmod-ln d (str cc) "bfhide")) (v (xmod-ln d (str cc) "bfvn")) (g (xmod-ln d (str cc) "bfgood"))
+             (r (if (fx= (car g) 0) (run (list (cat d "/xm"))) g)))
+        (chk "link refused: import without the BF16 contract" (and (not (fx= (car h) 0)) (s/contains (cdr h) "xa_leafsig_sq_")) (cdr h))
+        (chk "link refused: import with a VNNI contract" (and (not (fx= (car v) 0)) (s/contains (cdr v) "xa_leafsig_sq_")) (cdr v))
+        (chk "guarded BF16 import links and runs" (fx= (car r) 0) (cdr r))
+        0))))
+
+;;; ---- Disassembly ----
+
+;; Check the disassembly when `objdump` is present; returns the number of skips.
+(def- disasm-checks ((obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (null od) (progn (print "  [SKIP] disassembly: objdump not found") 1)
+      (let* ((all (run (list od "-d" obj))) (sc (run (list od "-d" "--disassemble=dot_scalar" obj))))
+        (chk "disassembly has the three BF16 mnemonics and vpdpbusd"
+             (and (fx= (car all) 0) (s/contains (cdr all) "vdpbf16ps") (s/contains (cdr all) "vcvtneps2bf16")
+                  (s/contains (cdr all) "vcvtne2ps2bf16") (s/contains (cdr all) "vpdpbusd") (s/contains (cdr all) "ymm")) (cdr all))
+        (chk "objdump decodes every byte" (not (s/contains (cdr all) "(bad)")) (cdr all))
+        (chk "the scalar fallback has no AVX-512" (and (s/contains (cdr sc) "<dot_scalar>:") (not (s/contains (cdr sc) "zmm"))) (cdr sc))
+        0))))
+
+;; Run every group in one private directory; exit status 0 means all checks passed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "als-bf16-"
+    (lambda ((d str)) -> i64
+      (let ((cc (or (sh/which "gcc") (sh/which "clang"))) (arch (s/trim (cdr (run (list "uname" "-m"))))))
+        (write-file (cat d "/k.als") (cat (src-ops) (src-dispatch) (src-spill)))
+        (write-file (cat d "/k.c") (c-caller))
+        (run-refusals d (refusals))
+        (verifier-checks d)
+        (let* ((sk (disasm-checks (build-obj d "-O2")))
+               (n (if (and (stringp cc) (equal arch "x86_64")) (fx+ (live d cc "-O1") (fx+ (live d cc "-O2") (live d cc "-Os")))
+                    (progn (print "  [SKIP] live BF16 checks: no x86-64 C compiler") 1)))
+               (skips (fx+ (fx+ sk n) (xmod-checks d (if (equal arch "x86_64") cc nil)))))
+          (print (if (fx= skips 0) "als_v512_bf16_test: PASS" (cat "als_v512_bf16_test: PASSED-WITH-SKIPS (" (str skips) ")")))
+          0)))))
