@@ -37,36 +37,81 @@
            (any-dict-work xs i1 stk)
            (any-dict-work cs 0 (if (fx< i1 (len xs)) (cons (cons xs i1) stk) stk)))))))
 
-  ;; True when entry i of a is valid (dictionary-encoded entries by their bitmap, Null entries never).
-  (def- valid-at? ((a m/Array) (i i64)) -> bool
-    (if (and (null (m/array-dict a)) (match (m/array-type a) ((m/TNull) t) (_ nil))) nil
-      (or (fx= (m/array-nulls a) 0) (rd/bit-set? (m/array-validity a) i))))
-
   ;; True when no range covers a null entry's array.
   (def- all-valid? ((rs (list Rng))) -> bool
     (or (null rs) (and (fx= (m/array-nulls (rng-a (car rs))) 0) (all-valid? (cdr rs)))))
 
-  ;; Packs one bit per covered entry, LSB first (data bits of a boolean array when data? holds, else validity);
-  ;; returns the bitmap and the number of clear bits. i walks the first range.
-  (def- range-bits ((rs (list Rng)) (data? bool) (i i64) (k i64) (cur i64) (clear i64) (b !strbuf)) -> (pair str i64)
-    (cond ((null rs) (cons (strbuf-to-str (if (fx= (fxand k 7) 0) b (strbuf-push-byte! b cur))) clear))
-          ((fx>= i (rng-hi (car rs))) (range-bits (cdr rs) data? (if (null (cdr rs)) 0 (rng-lo (car (cdr rs)))) k cur clear b))
-          (t (let* ((a (rng-a (car rs))) (bit (if data? (rd/bit-set? (m/array-b1 a) i) (valid-at? a i)))
-                    (c2 (if bit (fxor cur (fxshl 1 (fxand k 7))) cur)) (cl (if bit clear (fx+ clear 1))))
-               (if (fx= (fxand k 7) 7) (range-bits rs data? (fx+ i 1) (fx+ k 1) 0 cl (strbuf-push-byte! b c2))
-                 (range-bits rs data? (fx+ i 1) (fx+ k 1) c2 cl b))))))
+  ;; Packs one bit per covered entry, LSB first (validity, or the data bits of a boolean array when mode is odd; ranges
+  ;; are read with checks when mode is 16 or 17, and every bit is one when it is 32). Bits
+  ;; [p, e) of s are left in the current range (all ones when ones? holds) and cur holds the low k bits of the next
+  ;; output byte. From an output byte boundary whole bytes are copied or 56 bits move per step, else a step ends at the
+  ;; next byte boundary of either side. Ranges that end at or before their start are skipped before any subtraction,
+  ;; which could wrap.
+  (def- range-bits ((rs (list Rng)) (mode i64) (s str) (ones? bool) (p i64) (e i64) (k i64) (cur i64) (b !strbuf)) -> str
+    (let ((n (fx- e p)) (q (fxshr p 3)) (sh (fxand p 7)))
+      (cond
+        ((fx<= n 0)
+         (if (null rs) (freeze (if (fx= k 0) b (strbuf-push-byte! b cur)))
+           (let* ((x (car rs)) (a (rng-a x)) (data? (fx= (fxand mode 1) 1)) (v (if data? (m/array-b1 a) (m/array-validity a)))
+                  (o (fxshl (m/buf-off v) 3)) (ones? (or (fx= mode 32) (and (not data?) (fx= (m/array-nulls a) 0)))))
+             (cond
+              ((fx>= (rng-lo x) (rng-hi x)) (range-bits (cdr rs) mode s nil 0 0 k cur b))
+              ((or (fx< mode 16) ones?)
+               (range-bits (cdr rs) mode (m/buf-src v) ones? (fx+ o (rng-lo x)) (fx+ o (rng-hi x)) k cur b))
+              (t (range-bits (cdr rs) mode (checked-bits v (rng-lo x) (rng-hi x) 0 0 (strbuf-new 0)) nil 0 (fx- (rng-hi x) (rng-lo x)) k cur b))))))
+        ((and (fx= k 0) (fx>= n 64))
+         (if (or ones? (fx> sh 0))
+           (range-bits rs mode s ones? (fx- e (fx+ 8 (fxmod (fx- n 8) 56))) e 0 0 (push-words s ones? q sh n b))
+           (range-bits rs mode s nil (fx+ p (fxand n -8)) e 0 0 (strbuf-push-slice! b s q (fx+ q (fxshr n 3))))))
+        (t
+         (let* ((r0 (if (fx< n (fx- 8 sh)) n (fx- 8 sh))) (r (if (fx< r0 (fx- 8 k)) r0 (fx- 8 k))) (k2 (fx+ k r))
+                (c2 (fxor cur (fxshl (fxand (if ones? 255 (fxshr (byte s q) sh)) (fx- (fxshl 1 r) 1)) k))))
+           (if (fx= k2 8) (range-bits rs mode s ones? (fx+ p r) e 0 0 (strbuf-push-byte! b c2))
+             (range-bits rs mode s ones? (fx+ p r) e k2 c2 b)))))))
 
-  ;; Bitmap of the covered entries (ranges nonempty).
-  (def- bits-of ((rs (list Rng)) (data? bool) (n i64)) -> (pair str i64)
-    (range-bits rs data? (rng-lo (car rs)) 0 0 0 (strbuf-new (fx+ 1 (fxshr n 3)))))
+  ;; Bits [i, hi) of v from bit 0 of the result on, clear outside v; cur holds the last k of them on top. i never passes
+  ;; hi, which can be the largest fixnum. Only a fixed-size list of negative size (see concat-loop) has child ranges
+  ;; that leave their array.
+  (def- checked-bits ((v m/Buf) (i i64) (hi i64) (k i64) (cur i64) (b !strbuf)) -> str
+    (cond ((fx= k 8) (checked-bits v i hi 0 0 (strbuf-push-byte! b cur)))
+          ((fx>= i hi) (freeze (strbuf-push-byte! b (fxshr cur (fx- 8 k)))))
+          (t (checked-bits v (fx+ i 1) hi (fx+ k 1) (fx+ (fxshr cur 1) (if (rd/bit-set? v i) 128 0)) b))))
+
+  ;; Appends 56 of the n bits left from bit sh of byte q of s (or ones) per step while at least 64 are left, so that
+  ;; the 8 bytes a step reads lie inside the bitmap.
+  (def- push-words ((s str) (ones? bool) (q i64) (sh i64) (n i64) (b !strbuf)) -> !strbuf
+    (if (fx< n 64) b
+      (push-words s ones? (fx+ q 7) sh (fx- n 56)
+        (strbuf-push-u56! b (if ones? -1 (fxor (fxshr (bytes-u56-at s q) sh) (fxshl (fxand (byte s (fx+ q 7)) (fx- (fxshl 1 sh) 1)) (fx- 56 sh))))))))
+
+  ;; Bitmap of the covered entries.
+  (def- bits-of ((rs (list Rng)) (mode i64) (n i64)) -> str
+    (range-bits rs mode "" nil 0 0 0 0 (strbuf-new (fx+ 1 (fxshr n 3)))))
+
+  ;; Number of set bits in s from byte i on.
+  (def- ones-in ((s str) (i i64) (acc i64)) -> i64
+    (cond ((fx<= (fx+ i 7) (len s)) (ones-in s (fx+ i 7) (fx+ acc (i64-popcnt (bytes-u56-at s i)))))
+          ((fx< i (len s)) (ones-in s (fx+ i 1) (fx+ acc (i64-popcnt (byte s i)))))
+          (t acc)))
 
   ;; A whole string as a buffer view.
   (def- whole ((s str)) -> m/Buf (m/make-buf s 0 (len s)))
 
-  ;; Validity buffer and null count of the covered entries (no bitmap when none is null).
-  (def- validity-of ((rs (list Rng)) (n i64)) -> (pair m/Buf i64)
-    (if (all-valid? rs) (cons (m/empty-buf) 0)
-      (let ((p (bits-of rs nil n))) (if (fx= (cdr p) 0) (cons (m/empty-buf) 0) (cons (whole (car p)) (cdr p))))))
+  ;; Validity buffer and null count of the n covered entries (no bitmap when none is null); chk is 16 for ranges to
+  ;; read with checks, some of which can have a negative length.
+  (def- validity-of ((rs (list Rng)) (n i64) (chk i64)) -> (pair m/Buf i64)
+    (if (all-valid? rs) (cons (m/empty-buf) 0) (null-bits rs n chk)))
+
+  ;; The same for ranges over arrays with null entries, which the ranges need not cover. With checked ranges the number
+  ;; of packed bits can differ from n.
+  (def- null-bits ((rs (list Rng)) (n i64) (chk i64)) -> (pair m/Buf i64)
+    (let* ((s (bits-of rs chk n)) (nulls (fx- (if (fx= chk 0) n (ones-in (bits-of rs 32 n) 0 0)) (ones-in s 0 0))))
+      (cons (if (fx= nulls 0) (m/empty-buf) (whole s)) nulls)))
+
+  ;; Offset i of a validated offsets buffer (ow bytes wide; ow + 16 checks i and reads -1 outside the buffer).
+  (def- off-at ((o m/Buf) (i i64) (ow i64)) -> i64
+    (if (fx>= ow 16) (rd/offset-at o i (fx- ow 16))
+      (let ((p (fx+ (m/buf-off o) (fx* i ow))) (s (m/buf-src o))) (if (fx= ow 4) (bytes-u32-at s p) (m/u60-at s p)))))
 
   ;; Concatenates the w-byte entries of the ranges' first buffers (values or dictionary indices).
   (def- fixed-bytes ((rs (list Rng)) (w i64) (b !strbuf)) -> str
@@ -74,78 +119,68 @@
       (let* ((x (car rs)) (d (m/array-b1 (rng-a x))) (off (m/buf-off d)))
         (fixed-bytes (cdr rs) w (strbuf-push-slice! b (m/buf-src d) (fx+ off (fx* (rng-lo x) w)) (fx+ off (fx* (rng-hi x) w)))))))
 
-  ;; Appends one offset of ow bytes using inline strbuf stores (zero temporary string allocation).
-  (def- push-off! ((b !strbuf) (x i64) (ow i64)) -> !strbuf (if (fx= ow 4) (strbuf-push-u32! b x) (strbuf-push-u64! b x)))
+  ;; Concatenates the value bytes behind the ow-byte offsets of the ranges.
+  (def- value-bytes ((rs (list Rng)) (ow i64) (b !strbuf)) -> str
+    (if (null rs) (strbuf-to-str b)
+      (let* ((x (car rs)) (a (rng-a x)) (o (m/array-b1 a)) (d (m/array-b2 a)) (off (m/buf-off d)) (lo (rng-lo x)) (hi (rng-hi x)))
+        (value-bytes (cdr rs) ow
+          (if (fx= lo hi) b (strbuf-push-slice! b (m/buf-src d) (fx+ off (off-at o lo ow)) (fx+ off (off-at o hi ow))))))))
 
-  ;; Appends int32 offsets at byte positions q..qend (step 4) shifted by delta.
-  (def- push-offsets32 ((s str) (q i64) (qend i64) (delta i64) (b !strbuf)) -> !strbuf
-    (if (fx>= q qend) b (push-offsets32 s (fx+ q 4) qend delta (strbuf-push-u32! b (fx+ (bytes-u32-at s q) delta)))))
+  ;; Appends offsets in bytes q..qend of s (validated, ow bytes wide) shifted by delta (not at all in a first range
+  ;; that starts at offset 0).
+  (def- push-offsets ((s str) (q i64) (qend i64) (ow i64) (delta i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= q qend) b)
+          ((and (fx= delta 0) (fx< ow 16)) (strbuf-push-slice! b s q qend))
+          ((fx= ow 4)
+           (if (fx<= (fx+ q 8) qend)
+             (push-offsets s (fx+ q 8) qend ow delta
+               (strbuf-push-u32! (strbuf-push-u32! b (fx+ (bytes-u32-at s q) delta)) (fx+ (bytes-u32-at s (fx+ q 4)) delta)))
+             (push-offsets s (fx+ q 4) qend ow delta (strbuf-push-u32! b (fx+ (bytes-u32-at s q) delta)))))
+          (t (push-offsets s (fx+ q 8) qend ow delta
+               (strbuf-push-u64! b (fx+ (if (fx= ow 24) (m/u60-at s q) (fxor (fxshl (bytes-u32-at s (fx+ q 4)) 32) (bytes-u32-at s q))) delta))))))
 
-  ;; Appends int64 offsets at byte positions q..qend (step 8) shifted by delta.
-  (def- push-offsets64 ((s str) (q i64) (qend i64) (delta i64) (b !strbuf)) -> !strbuf
-    (if (fx>= q qend) b (push-offsets64 s (fx+ q 8) qend delta (strbuf-push-u64! b (fx+ (m/u60-at s q) delta)))))
-
-  ;; Appends offsets i..hi of o shifted by delta.
-  (def- push-offsets ((o m/Buf) (i i64) (hi i64) (ow i64) (delta i64) (b !strbuf)) -> !strbuf
-    (let ((s (m/buf-src o)) (off (m/buf-off o)))
-      (if (fx= ow 4)
-        (push-offsets32 s (fx+ off (fxshl i 2)) (fx+ off (fxshl (fx+ hi 1) 2)) delta b)
-        (push-offsets64 s (fx+ off (fxshl i 3)) (fx+ off (fxshl (fx+ hi 1) 3)) delta b))))
+  ;; Freezes a builder without copying it.
+  (def- freeze ((b !strbuf)) -> str (strbuf-to-str b))
 
   ;; Rebased offsets after the leading 0: each nonempty range continues from the running base (empty ranges with
   ;; zero-length offset buffers emit no entries and are skipped without reading offsets).
   (def- rebased ((rs (list Rng)) (ow i64) (base i64) (b !strbuf)) -> str
-    (if (null rs) (strbuf-to-str b)
-      (let ((x (car rs)))
-        (if (fx= (rng-lo x) (rng-hi x)) (rebased (cdr rs) ow base b)
-          (let* ((o (m/array-b1 (rng-a x))) (first (rd/offset-at o (rng-lo x) ow)) (last (rd/offset-at o (rng-hi x) ow)))
-            (rebased (cdr rs) ow (fx+ base (fx- last first)) (push-offsets o (fx+ (rng-lo x) 1) (rng-hi x) ow (fx- base first) b)))))))
+    (if (null rs) (freeze b)
+      (let* ((x (car rs)) (w (fxand ow 15)) (lo (rng-lo x)) (hi (rng-hi x)) (n (fx* w (fx- hi lo))))
+        (if (fx= n 0) (rebased (cdr rs) ow base b)
+          (let* ((o (m/array-b1 (rng-a x))) (first (off-at o lo ow)) (q (fx+ (m/buf-off o) (fx* (fx+ lo 1) w))))
+            (rebased (cdr rs) ow (fx+ base (fx- (off-at o hi ow) first))
+                     (push-offsets (m/buf-src o) q (fx+ q n) (if (fx= ow 20) 4 ow) (fx- base first) b)))))))
 
-  ;; The span [first, last) of child entries or value bytes that a range's offsets cover ((0 . 0) for an empty range).
-  (def- span-of ((x Rng) (ow i64)) -> (pair i64 i64)
-    (if (fx= (rng-lo x) (rng-hi x)) (cons 0 0)
-      (let ((o (m/array-b1 (rng-a x)))) (cons (rd/offset-at o (rng-lo x) ow) (rd/offset-at o (rng-hi x) ow)))))
-
-  ;; Total length of the spans of ranges, saturating at 2147483648 without 61-bit wraparound.
+  ;; Total length of the spans of ranges (0 for an empty range, whose offsets buffer may be empty), saturating at
+  ;; 2147483648 without 61-bit wraparound.
   (def- spans-len ((rs (list Rng)) (ow i64) (acc i64)) -> i64
-    (if (null rs)
-      acc
-      (let* ((sp (span-of (car rs) ow)) (d (fx- (cdr sp) (car sp))))
+    (if (null rs) acc
+      (let* ((x (car rs)) (o (m/array-b1 (rng-a x))) (lo (rng-lo x)) (hi (rng-hi x)) (d (if (fx= lo hi) 0 (fx- (off-at o hi ow) (off-at o lo ow)))))
         (if (fx> d (fx- 2147483648 acc)) 2147483648 (spans-len (cdr rs) ow (fx+ acc d))))))
-
-  ;; Concatenates the value bytes of binary ranges.
-  (def- value-bytes ((rs (list Rng)) (ow i64) (b !strbuf)) -> str
-    (if (null rs) (strbuf-to-str b)
-      (let* ((x (car rs)) (d (m/array-b2 (rng-a x))) (sp (span-of x ow)))
-        (value-bytes (cdr rs) ow (strbuf-push-slice! b (m/buf-src d) (fx+ (m/buf-off d) (car sp)) (fx+ (m/buf-off d) (cdr sp)))))))
-
-  ;; Child ranges of list ranges.
-  (def- list-kids ((rs (list Rng)) (ow i64) (acc (list Rng))) -> (list Rng)
-    (if (null rs) (reverse acc)
-      (let ((x (car rs))) (list-kids (cdr rs) ow (let ((sp (span-of x ow))) (cons (make-rng (at (m/array-children (rng-a x)) 0) (car sp) (cdr sp)) acc))))))
-
-  ;; Child ranges of fixed-size list ranges of size s.
-  (def- fixed-kids ((rs (list Rng)) (s i64) (acc (list Rng))) -> (list Rng)
-    (if (null rs) (reverse acc)
-      (let ((x (car rs))) (fixed-kids (cdr rs) s (cons (make-rng (at (m/array-children (rng-a x)) 0) (fx* (rng-lo x) s) (fx* (rng-hi x) s)) acc)))))
 
   ;; Ranges of child c of struct ranges.
   (def- struct-kid ((rs (list Rng)) (c i64) (acc (list Rng))) -> (list Rng)
     (if (null rs) (reverse acc)
       (let ((x (car rs))) (struct-kid (cdr rs) c (cons (make-rng (at (m/array-children (rng-a x)) c) (rng-lo x) (rng-hi x)) acc)))))
 
-  ;; Continuation frames for iterative O(1)-stack concatenation of nested arrays.
+  ;; Child ranges of list ranges: the spans of their ow-byte offsets, else (ow = 0) w child entries per entry.
+  (def- list-kids ((rs (list Rng)) (ow i64) (w i64) (acc (list Rng))) -> (list Rng)
+    (if (null rs) (reverse acc)
+      (let* ((x (car rs)) (a (rng-a x)) (k (at (m/array-children a) 0)) (lo (rng-lo x)) (hi (rng-hi x)))
+        (list-kids (cdr rs) ow w
+                   (cons (cond ((fx= ow 0) (make-rng k (fx* lo w) (fx* hi w))) ((fx= lo hi) (make-rng k 0 0))
+                               (t (make-rng k (off-at (m/array-b1 a) lo ow) (off-at (m/array-b1 a) hi ow)))) acc)))))
+
+  ;; Continuation frame for iterative O(1)-stack concatenation of nested arrays: the parent's ranges, type, length,
+  ;; validity and offsets, the next child, the number of children and the finished ones (reversed).
   (data CatFrame
-    (CFList (ty m/DType) (n i64) (v (pair m/Buf i64)) (offs m/Buf))
-    (CFFixed (ty m/DType) (n i64) (v (pair m/Buf i64)))
-    (CFStruct (rs (list Rng)) (ty m/DType) (n i64) (v (pair m/Buf i64)) (count i64) (c i64) (acc (list m/Array))))
+    (CF (rs (list Rng)) (ty m/DType) (n i64) (v (pair m/Buf i64)) (offs m/Buf) (c i64) (kids i64) (acc (list m/Array))))
 
-  ;; Offset width of a variable-length type (0 for others).
-  (def- offset-width ((ty m/DType)) -> i64
-    (match ty ((m/TUtf8) 4) ((m/TBinary) 4) ((m/TList) 4) ((m/TMap _s) 4) ((m/TLargeUtf8) 8) ((m/TLargeBinary) 8) ((m/TLargeList) 8) (_ 0)))
-
-  ;; True for the binary and utf8 types (offsets and value bytes, no child).
-  (def- binary? ((ty m/DType)) -> bool (match ty ((m/TUtf8) t) ((m/TBinary) t) ((m/TLargeUtf8) t) ((m/TLargeBinary) t) (_ nil)))
+  ;; Layout of a type: the offset width of a variable-length type (else 0), plus 16 for types with children.
+  (def- layout ((ty m/DType)) -> i64
+    (match ty ((m/TUtf8) 4) ((m/TBinary) 4) ((m/TLargeUtf8) 8) ((m/TLargeBinary) 8)
+      ((m/TList) 20) ((m/TMap _s) 20) ((m/TLargeList) 24) ((m/TStruct) 16) ((m/TFixedList _n) 16) (_ 0)))
 
   ;; Zero-allocation byte-range equality over a[ao..ao+n) and b[bo..bo+n).
   (def- span-eq? ((a str) (ao i64) (b str) (bo i64) (n i64)) -> bool
@@ -236,61 +271,56 @@
   (def- finish ((a m/Array)) -> (r/Result m/Array str) (let-result ((_ok (rd/validate-array a))) (r/Ok a)))
 
   ;; Concatenates fixed-width values (w bytes each, possibly 0) or dictionary indices, refusing data past the cap.
-  (def- concat-fixed ((rs (list Rng)) (ty m/DType) (n i64) (w i64) (d (? m/Dict))) -> (r/Result m/Array str)
+  (def- concat-fixed ((rs (list Rng)) (ty m/DType) (n i64) (w i64) (d (? m/Dict)) (chk i64)) -> (r/Result m/Array str)
     (if (and (fx> w 0) (fx> n (fx/ (cap) w))) (r/Err "arrow: concatenated buffer exceeds the 64 MiB string limit")
-      (let ((v (validity-of rs n)))
+      (let ((v (validity-of rs n chk)))
         (finish (m/make-array ty n (cdr v) (car v) (whole (fixed-bytes rs w (strbuf-new (fx* n w)))) (m/empty-buf) (vec) d)))))
 
   ;; True when every range in rs has the same DType ty and child array count kids.
   (def- same-shape? ((rs (list Rng)) (ty m/DType) (kids i64)) -> bool
     (or (null rs)
-        (let ((a (rng-a (car rs))))
-          (and (equal (m/array-type a) ty) (fx= (len (m/array-children a)) kids)
+        (let* ((a (rng-a (car rs))) (t0 (m/array-type a)))
+          (and (or (eq t0 ty) (equal t0 ty)) (fx= (len (m/array-children a)) kids)
                (same-shape? (cdr rs) ty kids)))))
 
-  ;; Concatenates a leaf (non-nested) plain array range.
-  (def- concat-leaf ((rs (list Rng)) (ty m/DType) (n i64)) -> (r/Result m/Array str)
-    (let ((e (m/empty-buf)) (ow (offset-width ty)))
+  ;; Offsets of variable-length ranges, refusing them past the string limit or their width, and value bytes past the
+  ;; string limit when bytes? holds.
+  (def- offsets-of ((rs (list Rng)) (n i64) (ow i64) (bytes? bool)) -> (r/Result m/Buf str)
+    (let ((span (spans-len rs ow 0)) (w (fxand ow 15)))
+      (if (or (fx> (fx+ n 1) (fx/ (cap) w)) (and bytes? (fx> span (cap))) (and (fx= w 4) (fx>= span 2147483648)))
+        (r/Err "arrow: concatenated buffer exceeds its limit")
+        (let (((b !strbuf) (strbuf-new (fx* (fx+ n 1) w))))
+          (r/Ok (whole (rebased rs ow 0 (if (fx= w 4) (strbuf-push-u32! b 0) (strbuf-push-u64! b 0)))))))))
+
+  ;; Concatenates a leaf plain array range (no children).
+  (def- concat-leaf ((rs (list Rng)) (ty m/DType) (n i64) (ow i64) (chk i64)) -> (r/Result m/Array str)
+    (let ((e (m/empty-buf)))
       (match ty
         ((m/TNull) (finish (m/make-array ty n n e e e (vec) nil)))
-        ((m/TBool) (let ((v (validity-of rs n))) (finish (m/make-array ty n (cdr v) (car v) (whole (car (bits-of rs t n))) e (vec) nil))))
-        (_ (if (fx> ow 0)
-             (let ((span (spans-len rs ow 0)))
-               (if (or (fx> (fx+ n 1) (fx/ (cap) ow)) (fx> span (cap)) (and (fx= ow 4) (fx>= span 2147483648)))
-                 (r/Err "arrow: concatenated buffer exceeds its limit")
-                 (let ((v (validity-of rs n)) (offs (whole (rebased rs ow 0 (push-off! (strbuf-new (fx* (fx+ n 1) ow)) 0 ow)))))
-                   (finish (m/make-array ty n (cdr v) (car v) offs (whole (value-bytes rs ow (strbuf-new span))) (vec) nil)))))
-             (concat-fixed rs ty n (m/fixed-width ty) nil))))))
+        ((m/TBool) (let ((v (validity-of rs n chk))) (finish (m/make-array ty n (cdr v) (car v) (whole (bits-of rs (fx+ chk 1) n)) e (vec) nil))))
+        (_ (if (fx= ow 0) (concat-fixed rs ty n (m/fixed-width ty) nil chk)
+             (let-result ((offs (offsets-of rs n ow t)))
+               (let ((v (validity-of rs n chk)))
+                 (finish (m/make-array ty n (cdr v) (car v) offs (whole (value-bytes rs ow (strbuf-new (if (fx= chk 0) (off-at offs n ow) (spans-len rs ow 0))))) (vec) nil)))))))))
 
-  ;; Self-tail-recursive iterative concatenator (O(1) Wasm32 call stack under --wasm-compact --wasm-no-tail-call).
-  (def- concat-loop ((up bool) (rs (list Rng)) (depth i64) (val (? m/Array)) (stk (list CatFrame))) -> (r/Result m/Array str)
+  ;; Self-tail-recursive iterative concatenator (O(1) Wasm32 call stack under --wasm-compact --wasm-no-tail-call): with
+  ;; val, a finished array, resumes the frame on top of stk; else concatenates rs. chk turns from 0 to 16 below a
+  ;; fixed-size list of negative size: its child ranges can leave their arrays, so offsets are read with checks.
+  (def- concat-loop ((rs (list Rng)) (depth i64) (chk i64) (val (? m/Array)) (stk (list CatFrame))) -> (r/Result m/Array str)
     (cond
-      (up
-       (cond
-         ((null val) (r/Err "arrow: nothing to concatenate"))
-         ((null stk) (r/Ok val))
-         (t
-          (let ((rest (cdr stk)) (e (m/empty-buf)))
-            (match (car stk)
-              ((CFList ty n v offs)
-               (match (finish (m/make-array ty n (cdr v) (car v) offs e (vec val) nil))
-                 ((r/Err err) (r/Err err))
-                 ((r/Ok a) (concat-loop t nil (fx- depth 1) a rest))))
-              ((CFFixed ty n v)
-               (match (finish (m/make-array ty n (cdr v) (car v) e e (vec val) nil))
-                 ((r/Err err) (r/Err err))
-                 ((r/Ok a) (concat-loop t nil (fx- depth 1) a rest))))
-              ((CFStruct srs ty n v count c acc)
-               (let ((acc1 (cons val acc)) (c1 (fx+ c 1)))
-                 (if (fx= c1 count)
-                   (match (finish (m/make-array ty n (cdr v) (car v) e e (apply vec (reverse acc1)) nil))
-                     ((r/Err err) (r/Err err))
-                     ((r/Ok a) (concat-loop t nil (fx- depth 1) a rest)))
-                   (concat-loop nil (struct-kid srs c1 nil) depth nil
-                                (cons (CFStruct srs ty n v count c1 acc1) rest))))))))))
+      ((not (null val))
+       (if (null stk) (r/Ok val)
+         (match (car stk)
+           ((CF frs ty n v offs c kids acc0)
+            (let ((acc (cons val acc0)))
+              (if (fx< c kids)
+                (concat-loop (struct-kid frs c nil) depth chk nil (cons (CF frs ty n v offs (fx+ c 1) kids acc) (cdr stk)))
+                (let-result ((a (finish (m/make-array ty n (cdr v) (car v) offs (m/empty-buf) (apply vec (reverse acc)) nil))))
+                  (concat-loop nil (fx- depth 1) chk a (cdr stk)))))))))
       ((null rs) (r/Err "arrow: nothing to concatenate"))
       (t
-       (let* ((a0 (rng-a (car rs))) (n (total rs 0)) (ty (m/array-type a0)) (kids (len (m/array-children a0))))
+       (let* ((a0 (rng-a (car rs))) (n (total rs 0)) (ty (m/array-type a0)) (kids (len (m/array-children a0))) (lay (layout ty))
+              (w0 (fxand lay 15)) (ow (if (fx= w0 0) 0 (fx+ w0 chk))))
          (cond
            ((fx> depth 64) (r/Err "arrow: arrays nest too deeply to concatenate"))
            ((fx> n 33554431) (r/Err "arrow: concatenation exceeds the vector cap"))
@@ -299,36 +329,18 @@
             (match (latest-dict rs nil nil)
               ((r/Err err) (r/Err err))
               ((r/Ok d)
-               (if (not (null d))
-                 (match (m/dict-index d)
-                   ((m/TInt bits _s)
-                    (match (concat-fixed rs ty n (fxshr bits 3) d)
-                      ((r/Err err) (r/Err err))
-                      ((r/Ok a) (concat-loop t nil depth a stk))))
-                   (_ (r/Err "arrow: invalid dictionary index type")))
-                 (let ((ow (offset-width ty)))
-                   (match ty
-                     ((m/TStruct)
-                      (let ((v (validity-of rs n)))
-                        (if (fx= kids 0)
-                          (match (finish (m/make-array ty n (cdr v) (car v) (m/empty-buf) (m/empty-buf) (vec) nil))
-                            ((r/Err err) (r/Err err))
-                            ((r/Ok a) (concat-loop t nil depth a stk)))
-                          (concat-loop nil (struct-kid rs 0 nil) (fx+ depth 1) nil
-                                       (cons (CFStruct rs ty n v kids 0 nil) stk)))))
-                     ((m/TFixedList s)
-                      (concat-loop nil (fixed-kids rs s nil) (fx+ depth 1) nil (cons (CFFixed ty n (validity-of rs n)) stk)))
-                     (_
-                      (if (and (fx> ow 0) (not (binary? ty)))
-                        (let ((span (spans-len rs ow 0)))
-                          (if (or (fx> (fx+ n 1) (fx/ (cap) ow)) (and (fx= ow 4) (fx>= span 2147483648)))
-                            (r/Err "arrow: concatenated buffer exceeds its limit")
-                            (let ((v (validity-of rs n))
-                                  (offs (whole (rebased rs ow 0 (push-off! (strbuf-new (fx* (fx+ n 1) ow)) 0 ow)))))
-                              (concat-loop nil (list-kids rs ow nil) (fx+ depth 1) nil (cons (CFList ty n v offs) stk)))))
-                        (match (concat-leaf rs ty n)
-                          ((r/Err err) (r/Err err))
-                          ((r/Ok a) (concat-loop t nil depth a stk))))))))))))))))
+               (if (or (not (null d)) (fx= kids 0) (fx< lay 16))
+                 (match (if (null d) (concat-leaf rs ty n ow chk)
+                          (match (m/dict-index d)
+                            ((m/TInt bits _s) (concat-fixed rs ty n (fxshr bits 3) d chk))
+                            (_ (r/Err "arrow: invalid dictionary index type"))))
+                   ((r/Err err) (r/Err err))
+                   ((r/Ok a) (concat-loop nil depth chk a stk)))
+                 ;; A struct has the ranges of a fixed-size list of size 1 (ow = 0 and w = 1).
+                 (let ((w (match ty ((m/TFixedList s) s) (_ 1))))
+                   (let-result ((offs (if (fx= ow 0) (r/Ok (m/empty-buf)) (offsets-of rs n ow nil))))
+                     (concat-loop (if (fx= (fx+ ow w) 1) (struct-kid rs 0 nil) (list-kids rs ow w nil)) (fx+ depth 1) (if (fx< w 0) 16 chk) nil
+                                  (cons (CF rs ty n (validity-of rs n chk) offs 1 kids nil) stk)))))))))))))
 
   ;; Validates every chunk tree before concatenation so forged/malformed inputs return Err cleanly.
   (def- validate-chunks ((cs (vec m/Array)) (i i64)) -> (r/Result bool str)
@@ -347,4 +359,4 @@
       (let-result ((_ok (validate-chunks cs 0)))
         (if (fx= (len cs) 1)
           (r/Ok (at cs 0))
-          (concat-loop nil (chunk-ranges cs (fx- (len cs) 1) nil) 0 nil nil))))))
+          (concat-loop (chunk-ranges cs (fx- (len cs) 1) nil) 0 0 nil nil))))))
