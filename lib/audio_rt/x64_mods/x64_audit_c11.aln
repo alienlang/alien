@@ -16,23 +16,13 @@
   (import audio_rt.x64_obj_dec :as od)
   (import audio_rt.x64_dec :as dec)
   (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_audit_common :as ac)
 
   ;; Section 6.5 C11 / dispatcher / wrapper / combined audit modes.
   (def C11-MODE-KERNEL () -> i64 0)
   (def C11-MODE-DISP () -> i64 1)
   (def C11-MODE-WRAP () -> i64 2)
   (def C11-MODE-COMBINED () -> i64 3)
-
-  ;; Exact ordered list of the 18 C ABI function suffixes.
-  (def- abi-suffixes () -> (list str)
-    (list "_abi_version" "_layout_hash" "_slab_bytes" "_slab_align" "_max_frames"
-          "_channels_in" "_channels_out" "_latency_frames" "_ring_capacity"
-          "_init" "_param_set" "_table_set" "_bank_set" "_prefault" "_position"
-          "_ring_push_n" "_process" "_process_interleaved"))
-
-  ;; Append non-empty error string `e` onto `errs`.
-  (def- add-err ((errs (list str)) (e str)) -> (list str)
-    (if (equal e "") errs (cons e errs)))
 
   ;; Find decoded symbol by exact name.
   (def- find-sym ((syms (list od/DecSym)) (nm str)) -> (? od/DecSym)
@@ -57,10 +47,6 @@
         (if (and (fx= (od/decsym-shndx s) text-idx) (fx= (od/decsym-stype s) 2) (fx> (od/decsym-size s) 0))
           (build-pc-sym-map (cdr syms) text-idx (map-put acc (od/decsym-val s) (od/decsym-name s)))
           (build-pc-sym-map (cdr syms) text-idx acc)))))
-
-  ;; Build `off -> idx` map for a decoded instruction list.
-  (def- build-off-idx ((insns (list dec/DecInsn)) (i i64) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null insns) acc (build-off-idx (cdr insns) (fx+ i 1) (map-put acc (dec/decinsn-off (car insns)) i))))
 
   ;; ---- Section, Symbol & Whole-`.text` Coverage Audits (M3, M4) ----
 
@@ -110,7 +96,7 @@
                    (cat "x64_audit_c11: .bss probe cache must be strictly 4 bytes, 4B aligned, got " (str sz)))
                   (t ""))))
         (audit-c11-secs (cdr secs) allow-bss (or has-gnu (and (equal nm ".note.GNU-stack") (equal e "")))
-                        (if is-bss (fx+ n-bss 1) n-bss) (add-err errs e)))))
+                        (if is-bss (fx+ n-bss 1) n-bss) (ac/add-err errs e)))))
 
   ;; Verify `glbs` equals exact 18 expected `<pfx><sfx>` names.
   (def- check-exact-18-syms ((glbs (list str)) (pfx str) (sfxs (list str)) (errs (list str))) -> (list str)
@@ -127,7 +113,7 @@
   (def- audit-c11-syms ((syms (list od/DecSym)) (pfx str) (mode i64) (bss-idx i64) (allow-bss bool)
                         (has-state bool) (glbs (list str)) (errs (list str))) -> (list str)
     (if (null syms)
-      (let ((e0 (check-exact-18-syms glbs pfx (abi-suffixes) errs)))
+      (let ((e0 (check-exact-18-syms glbs pfx (ac/abi-suffixes) errs)))
         (if (and allow-bss (not has-state))
           (cons "x64_audit_c11: missing local 4B .bss symbol adsp_x64_isa_state" e0)
           e0))
@@ -150,7 +136,7 @@
                       ((not (and (fx= (od/decsym-val s) 0) (fx= (od/decsym-size s) 4)))
                        "x64_audit_c11: adsp_x64_isa_state must be 4 bytes at offset 0")
                       (t ""))))
-             (audit-c11-syms (cdr syms) pfx mode bss-idx allow-bss (or has-state (equal e "")) glbs (add-err errs e))))
+             (audit-c11-syms (cdr syms) pfx mode bss-idx allow-bss (or has-state (equal e "")) glbs (ac/add-err errs e))))
           ((fx= sh 0)
            (let ((ok-ext (cond
                            ((fx= mode (C11-MODE-DISP)) (or (_cu/starts-with-p nm x64-pfx) (_cu/starts-with-p nm c11-pfx)))
@@ -165,7 +151,7 @@
                        (cat "x64_audit_c11: combined object leaks STB_GLOBAL backend symbol: " nm))
                       ((not (fx= vis 2)) (cat "x64_audit_c11: global symbol must be STV_HIDDEN: " nm))
                       (t ""))))
-             (audit-c11-syms (cdr syms) pfx mode bss-idx allow-bss has-state (cons nm glbs) (add-err errs e))))
+             (audit-c11-syms (cdr syms) pfx mode bss-idx allow-bss has-state (cons nm glbs) (ac/add-err errs e))))
           ((and (fx= sh bss-idx) (fx> bss-idx 0) (not (fx= (od/decsym-stype s) 3)))
            (audit-c11-syms (cdr syms) pfx mode bss-idx allow-bss has-state glbs
                            (cons (cat "x64_audit_c11: unexpected .bss symbol: " nm) errs)))
@@ -179,24 +165,6 @@
        (od/decsec-idx (car secs)))
       (t (find-bss-idx (cdr secs)))))
 
-  ;; Tail-recursively prepend reversed span prefix `pre` onto `tail`.
-  (def- rev-app-spans ((pre (list (pair i64 (pair i64 str)))) (tail (list (pair i64 (pair i64 str)))))
-      -> (list (pair i64 (pair i64 str)))
-    (if (null pre) tail (rev-app-spans (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive insertion of `(start . (end . name))` sorted by `start`.
-  (def- insert-span-loop ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str))))
-                          (pre (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
-    (cond
-      ((null xs) (rev-app-spans pre (list sp)))
-      ((fx<= (car sp) (car (car xs))) (rev-app-spans pre (cons sp xs)))
-      (t (insert-span-loop sp (cdr xs) (cons (car xs) pre)))))
-
-  ;; Insert `(start . (end . name))` sorted by `start`.
-  (def- insert-span ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))))
-      -> (list (pair i64 (pair i64 str)))
-    (insert-span-loop sp xs nil))
-
   ;; Collect sorted `.text` `STT_FUNC` spans `(start . (end . name))`.
   (def- collect-text-spans ((syms (list od/DecSym)) (text-idx i64)
                             (acc (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
@@ -204,18 +172,10 @@
       (let ((s (car syms)))
         (if (and (fx= (od/decsym-shndx s) text-idx) (fx= (od/decsym-stype s) 2) (fx> (od/decsym-size s) 0))
           (collect-text-spans (cdr syms) text-idx
-                              (insert-span (cons (od/decsym-val s)
-                                                 (cons (fx+ (od/decsym-val s) (od/decsym-size s))
-                                                       (od/decsym-name s))) acc))
+                              (ac/insert-span (cons (od/decsym-val s)
+                                                    (cons (fx+ (od/decsym-val s) (od/decsym-size s))
+                                                          (od/decsym-name s))) acc))
           (collect-text-spans (cdr syms) text-idx acc)))))
-
-  ;; Verify byte range `[pos, lim)` in `.text` contains only `0x90` (NOP) or `0xCC` (INT3) padding.
-  (def- check-nop-gap-strict ((text str) (pos i64) (lim i64)) -> bool
-    (cond
-      ((fx>= pos lim) t)
-      ((or (fx= (byte text pos) 144) (fx= (byte text pos) 204))
-       (check-nop-gap-strict text (fx+ pos 1) lim))
-      (t nil)))
 
   ;; Verify byte range `[pos, lim)` decodes exclusively as NOP instructions (or `0xCC` padding).
   (def- check-nop-gap-sse ((text str) (pos i64) (lim i64)) -> bool
@@ -231,7 +191,7 @@
   (def- audit-text-spans ((text str) (spans (list (pair i64 (pair i64 str)))) (prev-end i64)
                           (strict-pad bool) (errs (list str))) -> (list str)
     (if (null spans)
-      (let ((ok-tail (if strict-pad (check-nop-gap-strict text prev-end (len text))
+      (let ((ok-tail (if strict-pad (ac/check-nop-gap text prev-end (len text))
                        (check-nop-gap-sse text prev-end (len text)))))
         (if ok-tail errs (cons "x64_audit_c11: non-NOP bytes in trailing .text padding" errs)))
       (let* ((sp (car spans))
@@ -240,17 +200,11 @@
                    ((or (fx< st 0) (fx> en (len text)) (fx>= st en))
                     (cat "x64_audit_c11: out-of-bounds .text symbol span: " nm))
                    ((fx< st prev-end) (cat "x64_audit_c11: overlapping .text symbol span: " nm))
-                   ((not (if strict-pad (check-nop-gap-strict text prev-end st)
+                   ((not (if strict-pad (ac/check-nop-gap text prev-end st)
                            (check-nop-gap-sse text prev-end st)))
                     (cat "x64_audit_c11: unaudited non-NOP gap bytes before " nm))
                    (t ""))))
-        (audit-text-spans text (cdr spans) en strict-pad (add-err errs e1)))))
-
-  ;; Verify function's last instruction is a terminator (`OP-RET` or unconditional `OP-JMP`).
-  (def- ends-with-term-p ((insns (list dec/DecInsn))) -> bool
-    (if (null insns) nil
-      (let ((last (nth (fx- (len insns) 1) insns)))
-        (or (fx= (dec/decinsn-op last) (dec/OP-RET)) (fx= (dec/decinsn-op last) (dec/OP-JMP))))))
+        (audit-text-spans text (cdr spans) en strict-pad (ac/add-err errs e1)))))
 
   ;; ---- Relocation Type, `.bss` Section Binding & Per-Entry Target Binding Audits (M4) ----
 
@@ -293,7 +247,7 @@
                   (t
                    (if (or (fx= rt (oe/R-X86-64-PC32)) (fx= rt (oe/R-X86-64-PLT32))) ""
                      (cat "x64_audit_c11: unsupported relocation type " (str rt) " at " (str off)))))))
-        (audit-c11-relocs (cdr rels) disp-map bss-idx allow-bss mode (add-err errs e)))))
+        (audit-c11-relocs (cdr rels) disp-map bss-idx allow-bss mode (ac/add-err errs e)))))
 
   ;; Resolve the symbolic target of an `OP-CALL`/`OP-JMP` instruction via `.rela.text` or `.text` symbol PC map.
   (def- resolve-edge-target ((ins dec/DecInsn) (rel-map (map i64 od/DecReloc)) (pc-syms (map i64 str))) -> (? str)
@@ -331,15 +285,6 @@
           (if (and (not in-prb) (is-state-store-p i rel-map bss-idx))
             (cons (cat "x64_audit_c11: store to adsp_x64_isa_state outside probe at " (str o)) errs)
             errs)))))
-
-  ;; Fill `!vec` of decoded instructions from linked list `insns` in O(N).
-  (def- fill-insn-vec ((xs (list dec/DecInsn)) (v (!vec dec/DecInsn)) (i i64)) -> (vec dec/DecInsn)
-    (if (null xs) v (fill-insn-vec (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
-
-  ;; Convert decoded instruction list to an O(1)-indexed vector (returns empty vec for `nil`).
-  (def- insns-to-vec ((xs (list dec/DecInsn))) -> (vec dec/DecInsn)
-    (if (null xs) (vec)
-      (fill-insn-vec xs (vec-make (len xs) (car xs)) 0)))
 
   ;; Compute set of all branch targets (`off`) inside instruction list `insns` as a map (O(log N) lookup).
   (def- collect-branch-targets ((insns (list dec/DecInsn)) (acc (map i64 bool))) -> (map i64 bool)
@@ -437,9 +382,9 @@
 
   ;; Verify all 4 CPUID/XGETBV predicates, exact branch polarities (`jb`, `jne`, `jne`, `je`), and CFG dominance inside `__<pfx>_x64_probe_isa` (H3).
   (def- audit-probe-cfg ((insns (list dec/DecInsn)) (rel-map (map i64 od/DecReloc)) (bss-idx i64)) -> (list str)
-    (let* ((iv (insns-to-vec insns))
+    (let* ((iv (ac/insns-to-vec insns))
            (n (len iv))
-           (off-idx (build-off-idx insns 0 (map)))
+           (off-idx (ac/build-off-idx insns 0 (map)))
            (targets (collect-branch-targets insns (map)))
            ;; 1. Leaf 0: `xor eax, eax; [xor ecx, ecx;] cpuid` -> `cmp eax, 7` -> `jb fail`
            (c0 (find-idx-from iv 0 n (lambda ((x dec/DecInsn)) -> bool (fx= (dec/decinsn-op x) (dec/OP-CPUID)))))
@@ -519,7 +464,7 @@
                              (ef2 (check-fail-reach sts (cfg-reach iv off-idx n (list f2) (map)) nil))
                              (ef3 (check-fail-reach sts (cfg-reach iv off-idx n (list f3) (map)) nil))
                              (ef4 (check-fail-reach sts (cfg-reach iv off-idx n (list f4) (map)) nil)))
-                        (add-err (add-err (add-err (add-err nil ef1) ef2) ef3) ef4)))))
+                        (ac/add-err (ac/add-err (ac/add-err (ac/add-err nil ef1) ef2) ef3) ef4)))))
           (append e-st (append e-s2 e-f))))))
 
   ;; Collect store indices whose stored immediate equals `want-val`.
@@ -537,7 +482,7 @@
            (want-c11 (cat pfx "_c11" sfx))
            (want-prb (cat "__" pfx "_x64_probe_isa"))
            (is-cached (or (fx= mode (C11-MODE-DISP)) (fx= mode (C11-MODE-COMBINED))))
-           (e-term (if (ends-with-term-p insns) nil (list (cat "x64_audit_c11: entry " nm " missing terminal ret/jmp"))))
+           (e-term (if (ac/ends-with-term-p insns) nil (list (cat "x64_audit_c11: entry " nm " missing terminal ret/jmp"))))
            (e-edges (check-entry-edges nm insns rel-map pc-syms want-x64 want-c11 want-prb is-cached nil nil nil))
            (e-flow (if is-cached (audit-entry-state-flow nm insns rel-map pc-syms bss-idx want-x64 want-prb) nil)))
       (append e-term (append e-edges e-flow))))
@@ -681,9 +626,9 @@
                       (match (dec/decode-span text plo phi (dec/MODE-DISP))
                         ((res/Err m) (cons m e-ext))
                         ((res/Ok pins)
-                         (let ((et (if (ends-with-term-p pins) nil (list "x64_audit_c11: probe missing terminal ret/jmp"))))
+                         (let ((et (if (ac/ends-with-term-p pins) nil (list "x64_audit_c11: probe missing terminal ret/jmp"))))
                            (append et (append e-ext (audit-probe-cfg pins rel-map bss-idx))))))))))
                (e-ent
                  (if (fx= mode (C11-MODE-KERNEL)) nil
-                   (audit-all-disp-entries text prefix (abi-suffixes) syms mode rel-map pc-syms bss-idx nil))))
+                   (audit-all-disp-entries text prefix (ac/abi-suffixes) syms mode rel-map pc-syms bss-idx nil))))
           (append e-sec (append e-sym (append e-cov (append e-dec (append e-rel (append e-prb e-ent)))))))))))

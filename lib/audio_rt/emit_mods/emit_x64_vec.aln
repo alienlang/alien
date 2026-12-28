@@ -23,11 +23,11 @@
 
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
-  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
+  (import audio_rt.regalloc_common :as rc)
   (import audio_rt.emit_x64_expr :as ex)
   (import audio_rt.emit_x64_rt :as rt)
 
@@ -54,35 +54,21 @@
           (if-some (pr (rewrite-vec8-ix-lin ix vn))
             (cons (cons rn (cdr pr)) acc)
             (cons (cons rn -1) acc))))
-      ((ir/XFBin _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
-      ((ir/XFUn _ _ a) (collect-expr-loads a vn acc))
-      ((ir/XFma _ a b c) (collect-expr-loads c vn (collect-expr-loads b vn (collect-expr-loads a vn acc))))
-      ((ir/XFCmp _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
-      ((ir/XSelect _ m a b) (collect-expr-loads b vn (collect-expr-loads a vn (collect-expr-loads m vn acc))))
-      ((ir/XGuard _ a r) (collect-expr-loads r vn (collect-expr-loads a vn acc)))
-      ((ir/XSplat _ a) (collect-expr-loads a vn acc))
-      ((ir/XExtract _ _ a) (collect-expr-loads a vn acc))
-      ((ir/XInsert _ _ a v) (collect-expr-loads v vn (collect-expr-loads a vn acc)))
-      ((ir/XHadd _ a) (collect-expr-loads a vn acc))
-      ((ir/XCvt _ _ _ a) (collect-expr-loads a vn acc))
-      ((ir/XIBin _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
-      ((ir/XIUn _ _ a) (collect-expr-loads a vn acc))
-      ((ir/XICmp _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
-      (_ acc)))
+      ((ir/XDelayRead _ _) acc)
+      (_ (ir/fold-sub (x acc) e (collect-expr-loads x vn acc)))))
 
   ;; Collect `(writes . all-accesses)` across `ss` as `(region . base-offset)` pairs for loop-carried dependence checking.
   (def- collect-stmts-mem ((ss (list ir/Stmt)) (vn str) (wrs (list (pair str i64))) (all (list (pair str i64))))
       -> (pair (list (pair str i64)) (list (pair str i64)))
     (if (null ss) (cons wrs all)
       (match (car ss)
-        ((ir/SLet _ _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
-        ((ir/SSet _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
+        ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SOut _ e))
+         (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
         ((ir/SStore _ rn ix v)
          (let* ((c (if-some (pr (rewrite-vec8-ix-lin ix vn)) (cdr pr) -1))
                 (w1 (cons (cons rn c) wrs))
                 (a1 (collect-expr-loads v vn (cons (cons rn c) all))))
            (collect-stmts-mem (cdr ss) vn w1 a1)))
-        ((ir/SOut _ e) (collect-stmts-mem (cdr ss) vn wrs (collect-expr-loads e vn all)))
         (_ (collect-stmts-mem (cdr ss) vn wrs all)))))
 
   ;; True when `(rn . cw)` has no cross-iteration overlap with any `(rn2 . ca)` in `all` across `n` 4-lane trips.
@@ -110,34 +96,15 @@
     (match ix
       ((ir/IVar nm) (or (map-get m nm) nil))
       ((ir/IAdd a b) (or (ix-uses-any-p a m) (ix-uses-any-p b m)))
-      ((ir/IMulc _ a) (ix-uses-any-p a m))
-      ((ir/IMask _ a) (ix-uses-any-p a m))
-      ((ir/IClamp _ _ a) (ix-uses-any-p a m))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (ix-uses-any-p a m))
       (_ nil)))
 
   ;; True when `Expr` `e` references any variable name in map `m` (as `XVar` or `IVar`).
   (def- expr-uses-any-p ((e ir/Expr) (m (map str bool))) -> bool
     (match e
       ((ir/XVar nm) (or (map-get m nm) nil))
-      ((ir/XIdx ix) (ix-uses-any-p ix m))
-      ((ir/XLoad _ _ ix) (ix-uses-any-p ix m))
-      ((ir/XBlockIn _ ix) (ix-uses-any-p ix m))
-      ((ir/XFBin _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
-      ((ir/XFUn _ _ a) (expr-uses-any-p a m))
-      ((ir/XFma _ a b c) (or (expr-uses-any-p a m) (expr-uses-any-p b m) (expr-uses-any-p c m)))
-      ((ir/XFCmp _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
-      ((ir/XIBin _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
-      ((ir/XIUn _ _ a) (expr-uses-any-p a m))
-      ((ir/XICmp _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
-      ((ir/XSelect _ c a b) (or (expr-uses-any-p c m) (expr-uses-any-p a m) (expr-uses-any-p b m)))
-      ((ir/XGuard _ a r) (or (expr-uses-any-p a m) (expr-uses-any-p r m)))
-      ((ir/XCvt _ _ _ a) (expr-uses-any-p a m))
-      ((ir/XSplat _ a) (expr-uses-any-p a m))
-      ((ir/XExtract _ _ a) (expr-uses-any-p a m))
-      ((ir/XInsert _ _ a v) (or (expr-uses-any-p a m) (expr-uses-any-p v m)))
-      ((ir/XHadd _ a) (expr-uses-any-p a m))
-      ((ir/XDelayRead _ d) (expr-uses-any-p d m))
-      (_ nil)))
+      ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (ix-uses-any-p ix m))
+      (_ (ir/any-sub-p x e (expr-uses-any-p x m)))))
 
   ;; Union two boolean name maps `ks` of `a` into `b`.
   (def- map-union-loop ((ks (list str)) (b (map str bool))) -> (map str bool)
@@ -154,12 +121,11 @@
   ;; Rewrite expression `e` inside a widened `vn` loop (`4 * vn` -> `8 * vn`), rejecting unsupported ops/uses of `vn`. Vector `XLoad` (`TF32x4`/`TMask4`) requires strictly linear `4 * vn + c` indexing (never loop-invariant 16B loads!).
   (def- rewrite-vec8-expr ((e ir/Expr) (vn str) (forbid (map str bool))) -> (? ir/Expr)
     (match e
-      ((ir/XF32 _) e)
+      ((or (ir/XF32 _) (ir/XIn _)) e)
       ((ir/XVar nm)
         (if (or (equal nm vn) (map-get forbid nm) nil)
           nil
           e))
-      ((ir/XIn _) e)
       ((ir/XLoad ty rn ix)
         (cond
           ((and (equal ty (ir/TF32)) (es/ix-free-p ix vn) (not (ix-uses-any-p ix forbid))) e)
@@ -376,8 +342,7 @@
   ;; Rewrite scalar LUT / accumulator expression `e` for lower (`hi=nil`, lanes `0..3`) or upper (`hi=t`, lanes `4..7`) half.
   (def- subst-lut-expr ((e ir/Expr) (vn str) (sc (map str bool)) (wrs (list str)) (hi bool)) -> (? ir/Expr)
     (match e
-      ((ir/XF32 _) e)
-      ((ir/XInt _ _) e)
+      ((or (ir/XF32 _) (ir/XInt _ _)) e)
       ((ir/XVar nm)
        (cond
          ((equal nm vn) nil)
@@ -542,16 +507,12 @@
   ;; True when `e` is a sound self-accumulator update on `acc` whose added term(s) reference no var in `osc`.
   (def- lut-acc-rhs-ok-p ((acc str) (osc (map str bool)) (e ir/Expr)) -> bool
     (match e
-      ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a) b)
+      ((or (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a) b) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar a) b))
        (and (equal a acc) (not (expr-uses-any-p b osc))))
-      ((ir/XFBin (ir/FAdd) (ir/TF32) a (ir/XVar b))
+      ((or (ir/XFBin (ir/FAdd) (ir/TF32) a (ir/XVar b)) (ir/XIBin (ir/IAddW) (ir/TI32) a (ir/XVar b)))
        (and (equal b acc) (not (expr-uses-any-p a osc))))
       ((ir/XFma (ir/TF32) a b (ir/XVar c))
        (and (equal c acc) (not (expr-uses-any-p a osc)) (not (expr-uses-any-p b osc))))
-      ((ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar a) b)
-       (and (equal a acc) (not (expr-uses-any-p b osc))))
-      ((ir/XIBin (ir/IAddW) (ir/TI32) a (ir/XVar b))
-       (and (equal b acc) (not (expr-uses-any-p a osc))))
       (_ nil)))
 
   ;; Emit scalar accumulator `SSet` batch `accs` for one half (`hi=nil` then `hi=t`), renaming loop-local scalars via `all-sc`.
@@ -664,77 +625,30 @@
   ;; True when `e` contains no vector-typed (`TF32x4`/`TMask4`/`TF64x2`/`TMask2`) IR nodes.
   (def- expr-scalar-only-lut-p ((e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XInt _ _) t)
-      ((ir/XVar _) t)
-      ((ir/XIdx _) t)
-      ((ir/XIn _) t)
-      ((ir/XBlockIn _ _) t)
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _) (ir/XVar _) (ir/XIdx _) (ir/XIn _) (ir/XBlockIn _ _)) t)
       ((ir/XDelayRead _ d) (expr-scalar-only-lut-p d))
       ((ir/XLoad ty _ _) (not (ir/ty-vector-p ty)))
-      ((ir/XFBin _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
-      ((ir/XFUn _ ty a) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a)))
+      ((or (ir/XFBin _ ty a b) (ir/XFCmp _ ty a b) (ir/XIBin _ ty a b) (ir/XICmp _ ty a b))
+       (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((or (ir/XFUn _ ty a) (ir/XIUn _ ty a)) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a)))
       ((ir/XFma ty a b c)
        (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b) (expr-scalar-only-lut-p c)))
-      ((ir/XFCmp _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
-      ((ir/XIBin _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
-      ((ir/XIUn _ ty a) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a)))
-      ((ir/XICmp _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
       ((ir/XSelect ty m a b)
        (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p m) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
       ((ir/XGuard ty a r) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p r)))
       ((ir/XCvt _ fr to a) (and (not (ir/ty-vector-p fr)) (not (ir/ty-vector-p to)) (expr-scalar-only-lut-p a)))
       (_ nil)))
 
-  ;; Collect every `IVar` name referenced inside `ix`.
-  (def- collect-ix-ids ((ix ir/IExpr) (acc (map str bool))) -> (map str bool)
-    (match ix
-      ((ir/IVar nm) (map-put acc nm t))
-      ((ir/IAdd a b) (collect-ix-ids b (collect-ix-ids a acc)))
-      ((ir/IMulc _ a) (collect-ix-ids a acc))
-      ((ir/IMask _ a) (collect-ix-ids a acc))
-      ((ir/IClamp _ _ a) (collect-ix-ids a acc))
-      (_ acc)))
-
-  ;; Collect every `XVar` and `IVar` name referenced inside `e`.
-  (def- collect-expr-ids ((e ir/Expr) (acc (map str bool))) -> (map str bool)
-    (match e
-      ((ir/XVar nm) (map-put acc nm t))
-      ((ir/XIdx ix) (collect-ix-ids ix acc))
-      ((ir/XLoad _ _ ix) (collect-ix-ids ix acc))
-      ((ir/XBlockIn _ ix) (collect-ix-ids ix acc))
-      ((ir/XDelayRead _ d) (collect-expr-ids d acc))
-      ((ir/XFBin _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
-      ((ir/XFUn _ _ a) (collect-expr-ids a acc))
-      ((ir/XFma _ a b c) (collect-expr-ids c (collect-expr-ids b (collect-expr-ids a acc))))
-      ((ir/XFCmp _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
-      ((ir/XIBin _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
-      ((ir/XIUn _ _ a) (collect-expr-ids a acc))
-      ((ir/XICmp _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
-      ((ir/XSelect _ m a b) (collect-expr-ids b (collect-expr-ids a (collect-expr-ids m acc))))
-      ((ir/XGuard _ a r) (collect-expr-ids r (collect-expr-ids a acc)))
-      ((ir/XCvt _ _ _ a) (collect-expr-ids a acc))
-      ((ir/XSplat _ a) (collect-expr-ids a acc))
-      ((ir/XExtract _ _ a) (collect-expr-ids a acc))
-      ((ir/XInsert _ _ a v) (collect-expr-ids v (collect-expr-ids a acc)))
-      ((ir/XHadd _ a) (collect-expr-ids a acc))
-      (_ acc)))
-
   ;; Collect every variable name bound or referenced anywhere in statement list `ss`.
   (def- collect-stmts-ids ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
     (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SLet nm _ e) (collect-expr-ids e (map-put acc nm t)))
-                  ((ir/SSet nm e) (collect-expr-ids e (map-put acc nm t)))
-                  ((ir/SStore _ _ ix v) (collect-expr-ids v (collect-ix-ids ix acc)))
-                  ((ir/SOut _ e) (collect-expr-ids e acc))
-                  ((ir/SDelayWrite _ v) (collect-expr-ids v acc))
-                  ((ir/SIf c th el) (collect-stmts-ids el (collect-stmts-ids th (collect-expr-ids c acc))))
-                  ((ir/SFor vn _ body) (collect-stmts-ids body (map-put acc vn t)))
-                  ((ir/SLoopExit vn _ test body)
-                   (collect-stmts-ids body (collect-expr-ids test (map-put acc vn t)))))))
-        (collect-stmts-ids (cdr ss) a1))))
+      (collect-stmts-ids (cdr ss)
+        (match (car ss)
+          ((or (ir/SLet nm _ e) (ir/SSet nm e)) (rc/expr-fvs e (map-put acc nm t)))
+          ((ir/SStore _ _ ix v) (rc/expr-fvs v (rc/expr-fvs (ir/XIdx ix) acc)))
+          ((ir/SFor vn _ body) (collect-stmts-ids body (map-put acc vn t)))
+          ((ir/SLoopExit vn _ test body) (collect-stmts-ids body (rc/expr-fvs test (map-put acc vn t))))
+          (st (ir/fold-stmt st acc e (rc/expr-fvs e acc) b (collect-stmts-ids b acc)))))))
 
   ;; Verify no synthetic `nm__hi`/`nm__lo` name generated by `rewrite-lut-loop` collides with `all-ids`.
   (def- lut-synth-names-ok-p ((ss (list ir/Stmt)) (all-ids (map str bool))) -> bool

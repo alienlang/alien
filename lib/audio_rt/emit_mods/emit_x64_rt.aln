@@ -22,6 +22,7 @@
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
+  (import audio_rt.pack_common :as pc)
   (import audio_rt.x64_enc :as enc)
 
   ;; ABI selector: System V AMD64 ELF64 (`0`) vs Microsoft Windows x64 COFF (`1`).
@@ -36,45 +37,14 @@
   (def bank-sched-base ((p sc/Program)) -> i64
     (es/bank-sched-base-native p))
 
-  ;; Pack all `ResetInit` images into `rp` as `Lreset_<rn>`.
-  (def- pack-resets ((p sc/Program) (rs (list sc/ResetInit)) (rp enc/RoPool)) -> enc/RoPool
-    (if (null rs) rp
-      (let* ((ri (car rs))
-             (rn (sc/resetinit-region ri))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
-        (if (or (null r) (null (sc/resetinit-values ri)))
-          (pack-resets p (cdr rs) rp)
-          (pack-resets p (cdr rs) (enc/ro-add rp (cat "Lreset_" rn) 16
-                                              (enc/ro-pack-vals (ir/region-elem r) (sc/resetinit-values ri))))))))
-
-  ;; Pack non-empty `TableSpec` default arrays into `rp` as `Ltbl_def_<id>`.
-  (def- pack-tbl-defs ((ts (list sc/TableSpec)) (rp enc/RoPool)) -> enc/RoPool
-    (if (null ts) rp
-      (let ((tb (car ts)))
-        (if (null (sc/tablespec-defaults tb))
-          (pack-tbl-defs (cdr ts) rp)
-          (pack-tbl-defs (cdr ts) (enc/ro-add rp (cat "Ltbl_def_" (str (sc/tablespec-id tb))) 16
-                                              (enc/ro-pack-f32s (sc/tablespec-defaults tb))))))))
-
-  ;; Pack non-empty `BankSpec` default coefficient arrays into `rp` as `Lbk_def_<id>`.
-  (def- pack-bk-defs ((bs (list sc/BankSpec)) (rp enc/RoPool)) -> enc/RoPool
-    (if (null bs) rp
-      (let ((bk (car bs)))
-        (if (null (sc/bankspec-defaults bk))
-          (pack-bk-defs (cdr bs) rp)
-          (pack-bk-defs (cdr bs) (enc/ro-add rp (cat "Lbk_def_" (str (sc/bankspec-id bk))) 16
-                                             (enc/ro-pack-f32s (sc/bankspec-defaults bk))))))))
-
   ;; Pack all `.rodata` tables (standard x64 constants + IR float literals + `KConst` + `Lparam_meta` + `Lbank_l2p_*` + resets + defaults).
   (def ro-pack-runtime-tables ((p sc/Program)) -> enc/RoPool
     (let* ((rp0 (enc/ro-pack-x64-consts (enc/ro-new)))
            (rp0b (enc/ro-pack-ir-lit-consts p rp0))
            (rp1 (enc/ro-pack-const-inits p (sc/program-consts p) rp0b))
            (rp2 (enc/ro-pack-param-meta p rp1))
-           (rp3 (enc/ro-pack-bank-l2p (sc/program-banks p) rp2))
-           (rp4 (pack-resets p (sc/program-resets p) rp3))
-           (rp5 (pack-tbl-defs (sc/program-tables p) rp4)))
-      (pack-bk-defs (sc/program-banks p) rp5)))
+           (rp3 (enc/ro-pack-bank-l2p (sc/program-banks p) rp2)))
+      (enc/ro-add-tables rp3 (pc/startup-tables p))))
 
   ;; ---- Canonical System V AMD64 Prologues & Epilogues ----
 

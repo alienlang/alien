@@ -28,7 +28,6 @@
   (import audio_rt.regalloc_common :as rc)
   (import audio_rt.emit_x64_ops :as ops)
   (import audio_rt.emit_common :as ec)
-  (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_x64_fold :as fold)
   (import audio_rt.emit_x64_gemv :as gemv)
 
@@ -189,17 +188,11 @@
 
   ;; ---- Type, slot, and constant helpers ----
 
-  ;; True when values of type `ty` live in XMM registers (float scalars and all SIMD vectors/vector masks).
-  (def- ty-in-vreg-p ((ty ir/Ty)) -> bool (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
-
-  ;; `vmov` kind code (`4=vmovss, 8=vmovsd, 16=vmovups, 17=vmovaps`) for `ty` in aligned stack vs unaligned slab.
-  (def- ty-vmov-kind ((ty ir/Ty) (aligned-p bool)) -> i64 (ops/ty-vmov-kind ty aligned-p))
-
   ;; Default temp register `0` (`EV-V0` / `EV-G0`) for type `ty`.
-  (def- tmp0-of ((ty ir/Ty)) -> i64 (if (ty-in-vreg-p ty) (EV-V0) (EV-G0)))
+  (def- tmp0-of ((ty ir/Ty)) -> i64 (if (ir/ty-vreg-p ty) (EV-V0) (EV-G0)))
 
   ;; Default temp register `1` (`EV-V1` / `EV-G1`) for type `ty`.
-  (def- tmp1-of ((ty ir/Ty)) -> i64 (if (ty-in-vreg-p ty) (EV-V1) (EV-G1)))
+  (def- tmp1-of ((ty ir/Ty)) -> i64 (if (ir/ty-vreg-p ty) (EV-V1) (EV-G1)))
 
   ;; Remap region name through `reg-remap` (for crossfade instance B).
   (def- map-reg ((ctx StepCtx) (rn str)) -> str
@@ -232,7 +225,7 @@
     (let ((off (fx+ (StepCtxRec-eval-base ctx) (fx* depth (StepCtxRec-slot-stride ctx)))))
       (cond
         ((wide-ty-p ctx ty) (enc/x-vmov256-mr b 16 (enc/RSP) off src))
-        ((ty-in-vreg-p ty) (enc/x-vmov-mr b (ty-vmov-kind ty t) (enc/RSP) off src))
+        ((ir/ty-vreg-p ty) (enc/x-vmov-mr b (ops/ty-vmov-kind ty t) (enc/RSP) off src))
         (t (enc/x-mov-mr b (if (equal ty (ir/TI32)) 0 1) (enc/RSP) off src)))))
 
   ;; Reload temp `dst` of type `ty` from eval-stack slot `depth`.
@@ -240,7 +233,7 @@
     (let ((off (fx+ (StepCtxRec-eval-base ctx) (fx* depth (StepCtxRec-slot-stride ctx)))))
       (cond
         ((wide-ty-p ctx ty) (enc/x-vmov256-rm b 16 dst (enc/RSP) off))
-        ((ty-in-vreg-p ty) (enc/x-vmov-rm b (ty-vmov-kind ty t) dst (enc/RSP) off))
+        ((ir/ty-vreg-p ty) (enc/x-vmov-rm b (ops/ty-vmov-kind ty t) dst (enc/RSP) off))
         (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RSP) off)))))
 
   ;; Re-export `stmts-eval-depth` from `emit_x64_ops`.
@@ -251,12 +244,8 @@
   ;; Return local register if `e` is a register-resident `XVar`, pinned `TF32x4` constant, or lane-0 float extract, else `-1`.
   (def- direct-reg ((ctx StepCtx) (env (map str ra/LocSlot)) (e ir/Expr)) -> i64
     (match e
-      ((ir/XVar nm)
-        (if-some (sl (map-get env nm))
-          (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
-          -1))
-      ((ir/XIdx (ir/IVar nm))
-        (if-some (sl (map-get env nm))
+      ((or (ir/XVar nm) (ir/XIdx (ir/IVar nm)))
+       (if-some (sl (map-get env nm))
           (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
           -1))
       ((ir/XSplat ty (ir/XF32 bits))
@@ -268,9 +257,6 @@
            -1)
          -1))
       (_ -1)))
-
-  ;; Return local register if `ix` is a register-resident `IVar`, else `-1`.
-  (def- ivar-reg ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> i64 (ops/ivar-reg env ix))
 
   ;; Load wire `w` (`WireIn` from `_adsp_io_in[ch][fr]` or `WireOut` from stack output slot) into `xmm`.
   (def emit-wire-to-xmm ((b enc/X64Buf) (ctx StepCtx) (w sc/Wire) (xmm i64)) -> enc/X64Buf
@@ -314,7 +300,7 @@
          (emit-load-slot b ctx sl dst)
          (error (cat "emit_x64_expr: unbound IExpr var " nm))))
       ((ir/IAdd a b-ix)
-       (let ((ra0 (ivar-reg env a)) (rb0 (ivar-reg env b-ix))
+       (let ((ra0 (ops/ivar-reg env a)) (rb0 (ops/ivar-reg env b-ix))
              (sc-b (scaled-u32-ivar ctx env b-ix))
              (sc-a (scaled-u32-ivar ctx env a))
              (neg-b (match b-ix ((ir/IMulc c y) (if (fx= c -1) y nil)) (_ nil)))
@@ -339,7 +325,7 @@
             (let ((b1 (eval-iexpr-to b ctx env b-ix dst depth)))
               (enc/x-lea32-rsib b1 dst dst (car sc-a) (cdr sc-a) 0)))
            ((and (not (null neg-b)) (ops/iexpr-g0-safe-p env neg-b))
-            (let* ((rn0 (ivar-reg env neg-b))
+            (let* ((rn0 (ops/ivar-reg env neg-b))
                    (ctx2 (if (fx>= ra0 0) ctx (ctx-drop-rdi ctx)))
                    (b1 (if (fx>= ra0 0) b (eval-iexpr-to b ctx env a (EV-G0) depth)))
                    (ra (if (fx>= ra0 0) ra0 (EV-G0)))
@@ -347,7 +333,7 @@
                    (rn (if (fx>= rn0 0) rn0 (EV-G1))))
               (ops/emit-ibin b2 (ir/ISubW) (ir/TI32) dst ra rn)))
            ((and (not (null neg-a)) (ops/iexpr-g0-safe-p env neg-a))
-            (let* ((rn0 (ivar-reg env neg-a))
+            (let* ((rn0 (ops/ivar-reg env neg-a))
                    (ctx2 (if (fx>= rb0 0) ctx (ctx-drop-rdi ctx)))
                    (b1 (if (fx>= rb0 0) b (eval-iexpr-to b ctx env b-ix (EV-G0) depth)))
                    (rb (if (fx>= rb0 0) rb0 (EV-G0)))
@@ -376,7 +362,7 @@
                    (b4 (eval-reload b3 ctx (ir/TI32) (EV-G0) depth)))
               (ops/emit-iadd32 b4 dst (EV-G0) (EV-G1)))))))
       ((ir/IMulc c a)
-       (let* ((ra0 (ivar-reg env a))
+       (let* ((ra0 (ops/ivar-reg env a))
               (b1 (if (fx>= ra0 0) b (eval-iexpr-to b ctx env a dst depth)))
               (ra (if (fx>= ra0 0) ra0 dst))
               (sh (ops/pow2-sh c 1)))
@@ -390,13 +376,13 @@
            ((fx= c 9) (enc/x-lea32-rsib b1 dst ra ra 8 0))
            (t (enc/x-imul-rri b1 0 dst ra c)))))
       ((ir/IMask k a)
-       (let* ((ra0 (ivar-reg env a))
+       (let* ((ra0 (ops/ivar-reg env a))
               (b1 (if (fx>= ra0 0) b (eval-iexpr-to b ctx env a dst depth)))
               (ra (if (fx>= ra0 0) ra0 dst)))
          (if (fx<= k 0) (enc/x-alu-rr b1 6 0 dst dst)
            (enc/x-alu-ri (if (fx= dst ra) b1 (enc/x-mov-rr b1 0 dst ra)) 4 0 dst (fx- (fxshl 1 k) 1)))))
       ((ir/IClamp lo hi a)
-       (let* ((ra0 (ivar-reg env a))
+       (let* ((ra0 (ops/ivar-reg env a))
               (b1 (if (fx>= ra0 0) b (eval-iexpr-to b ctx env a (EV-G0) depth)))
               (ra (if (fx>= ra0 0) ra0 (EV-G0))))
          (fold/emit-clamp-gpr-bd b1 dst ra lo hi (ops/iexpr-bounds (ctx-ib ctx) a))))))
@@ -426,12 +412,12 @@
           (cond
             ((and is-e16 (equal ty (ir/TI32))) (enc/x-movsx-r16-rm b0 dst base disp))
             ((wide-ty-p ctx ty) (enc/x-vmov256-rm b0 16 dst base disp))
-            ((ty-in-vreg-p ty) (enc/x-vmov-rm b0 (ty-vmov-kind ty nil) dst base disp))
+            ((ir/ty-vreg-p ty) (enc/x-vmov-rm b0 (ops/ty-vmov-kind ty nil) dst base disp))
             (t (enc/x-mov-rm b0 (if (equal ty (ir/TI64)) 1 0) dst base disp))))
         (let* ((fast (resolve-sib-fast ctx env base-ix eb))
                (sp (if (null fast) (ops/peel-sib-scale base-ix eb) (cons base-ix eb)))
                (sib-ix (car sp)) (sc (if-some (fp fast) (cdr fp) (cdr sp)))
-               (ra0 (if (null fast) (ivar-reg env sib-ix) -1))
+               (ra0 (if (null fast) (ops/ivar-reg env sib-ix) -1))
                (bd (if (null fast) (ops/iexpr-bounds (ctx-ib ctx) sib-ix) nil))
                (nonneg (or (and (not (null bd)) (fx>= (car bd) 0))
                            (and (null fast) (ops/ix-nonneg-p (StepCtxRec-u32-vars ctx) sib-ix))))
@@ -445,7 +431,7 @@
           (cond
             ((and is-e16 (equal ty (ir/TI32))) (enc/x-movsx-r16-rsib b3 dst base idx-r sc disp))
             ((wide-ty-p ctx ty) (enc/x-vmov256-rsib b3 16 dst base idx-r sc disp))
-            ((ty-in-vreg-p ty) (enc/x-vmov-rsib b3 (ty-vmov-kind ty nil) dst base idx-r sc disp))
+            ((ir/ty-vreg-p ty) (enc/x-vmov-rsib b3 (ops/ty-vmov-kind ty nil) dst base idx-r sc disp))
             (t (enc/x-mov-rsib b3 (if (equal ty (ir/TI64)) 1 0) dst base idx-r sc disp)))))))
 
   ;; Emit `XDelayRead ln d` into `xmm[dst]` (uses promoted cursor GPR when present, immediate `sub` for constant delay).
@@ -515,9 +501,6 @@
 
   ;; ---- Expression Compiler (`Expr` -> `dst`) ----
 
-  ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
-  (def- simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool (ops/simple-leaf-p env e))
-
   ;; True when `e` can be evaluated directly into `t1` (`XMM1`/`RDI`) without clobbering `t0` (`XMM0`/`RSI`).
   (def- t0-safe-rhs-p ((ctx StepCtx) (env (map str ra/LocSlot)) (e ir/Expr)) -> bool
     (fold/t0-safe-rhs-p (StepCtxRec-vconsts ctx) env e))
@@ -536,21 +519,21 @@
       (cond
         ((and (fx>= ra0 0) (fx>= rb0 0)) (cons b (cons ra0 rb0)))
         ((fx>= ra0 0)
-         (let ((tb (if (and (fx= dst t0) (simple-leaf-p env rhs)) t0 t1)))
+         (let ((tb (if (and (fx= dst t0) (ops/simple-leaf-p env rhs)) t0 t1)))
            (cons (eval-expr-to b ctx lp env nn wrote rhs tb depth) (cons ra0 tb))))
         ((fx>= rb0 0)
-         (let ((ta (if (and (fx= dst t1) (simple-leaf-p env a)) t1 t0)))
+         (let ((ta (if (and (fx= dst t1) (ops/simple-leaf-p env a)) t1 t0)))
            (cons (eval-expr-to b ctx lp env nn wrote a ta depth) (cons ta rb0))))
         ((t0-safe-rhs-p ctx env rhs)
          (let* ((b1 (eval-expr-to b ctx lp env nn wrote a t0 depth))
                 (b2 (eval-expr-to b1 (ctx-after ctx env a) lp env nn wrote rhs t1 depth)))
            (cons b2 (cons t0 t1))))
-        ((simple-leaf-p env a)
+        ((ops/simple-leaf-p env a)
          (let* ((b1 (eval-expr-to b ctx lp env nn wrote rhs t1 depth))
                 (b2 (eval-expr-to b1 (ctx-after ctx env rhs) lp env nn wrote a t0 depth)))
            (cons b2 (cons t0 t1))))
         (t
-         (let* ((trp (if (ty-in-vreg-p ty-a) (ra/lp-alloc-tmp-vreg lp (stepctx-vcap ctx)) (cons -1 lp)))
+         (let* ((trp (if (ir/ty-vreg-p ty-a) (ra/lp-alloc-tmp-vreg lp (stepctx-vcap ctx)) (cons -1 lp)))
                 (tr (car trp)) (lp1 (cdr trp))
                 (ctx-b (ctx-after ctx env a)))
            (if (fx>= tr 0)
@@ -581,19 +564,19 @@
            (t0 (tmp0-of ty-a))
            (t1 (tmp1-of ty-b))
            (tc0 (tmp0-of ty-c))
-           (c-xmm (ty-in-vreg-p ty-c))
+           (c-xmm (ir/ty-vreg-p ty-c))
            (tc2 (if c-xmm (ops/SCR-V0) (ops/SCR-G0)))
            (vcap (stepctx-vcap ctx))
-           (b-leaf (or (fx>= rb0 0) (simple-leaf-p env be)))
-           (c-leaf (or (fx>= rc0 0) (and (simple-leaf-p env c) c-xmm)))
+           (b-leaf (or (fx>= rb0 0) (ops/simple-leaf-p env be)))
+           (c-leaf (or (fx>= rc0 0) (and (ops/simple-leaf-p env c) c-xmm)))
            (del-a (and (fx< ra0 0) (not (and b-leaf c-leaf)) (ops/delay-after-c-p env a c-xmm)))
            (del-b (and (fx< rb0 0) (not c-leaf) (ops/delay-after-c-p env be c-xmm)))
            (need-a (and (fx< ra0 0) (not del-a) (not (and b-leaf c-leaf))))
            (need-b (and (fx< rb0 0) (not del-b) (not c-leaf)))
            ;; Borrow free XMM registers for `a` and `b` when spilling would otherwise occur
-           (tap (if (and need-a (ty-in-vreg-p ty-a)) (ra/lp-alloc-tmp-vreg lp vcap) (cons -1 lp)))
+           (tap (if (and need-a (ir/ty-vreg-p ty-a)) (ra/lp-alloc-tmp-vreg lp vcap) (cons -1 lp)))
            (ta-r (car tap)) (lp1 (cdr tap))
-           (tbp (if (and need-b (ty-in-vreg-p ty-b)) (ra/lp-alloc-tmp-vreg lp1 vcap) (cons -1 lp1)))
+           (tbp (if (and need-b (ir/ty-vreg-p ty-b)) (ra/lp-alloc-tmp-vreg lp1 vcap) (cons -1 lp1)))
            (tb-r (car tbp)) (lp2 (cdr tbp))
            (sp-a (and need-a (fx< ta-r 0)))
            (sp-b (and need-b (fx< tb-r 0)))
@@ -646,39 +629,39 @@
       (cond
         ;; Exact 0-ULP `2.0 * x == x + x` (zero `.rodata` load, works for ALL IEEE-754 values including NaN/Inf/+-0!).
         ((and (equal op (ir/FMul)) (const-two-p ctx ty a))
-         (let* ((tx (if (and (fx= dst (EV-V1)) (simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
+         (let* ((tx (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= rb0 0) b (eval-expr-to b ctx lp env nn wrote rhs tx depth)))
                 (rx (if (fx>= rb0 0) rb0 tx)))
            (ops/emit-fbin-w b1 (ir/FAdd) ty dst rx rx wp)))
         ((and (equal op (ir/FMul)) (const-two-p ctx ty rhs))
-         (let* ((tx (if (and (fx= dst (EV-V1)) (simple-leaf-p env a)) (EV-V1) (EV-V0)))
+         (let* ((tx (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env a)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= ra0 0) b (eval-expr-to b ctx lp env nn wrote a tx depth)))
                 (rx (if (fx>= ra0 0) ra0 tx)))
            (ops/emit-fbin-w b1 (ir/FAdd) ty dst rx rx wp)))
         ;; Direct RHS memory operand for `FAdd`/`FSub`/`FMul`/`FDiv` (`op dst, ra, [mem(rhs)]`).
         ((and (or (equal op (ir/FAdd)) (equal op (ir/FSub)) (equal op (ir/FMul)) (equal op (ir/FDiv)))
               (fx< rb0 0) (mem-src-p mb))
-         (let* ((ta (if (and (fx= dst (EV-V1)) (simple-leaf-p env a)) (EV-V1) (EV-V0)))
+         (let* ((ta (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env a)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= ra0 0) b (eval-expr-to b ctx lp env nn wrote a ta depth)))
                 (ra (if (fx>= ra0 0) ra0 ta)))
            (ops/emit-fbin-mem-w b1 op ty dst ra mb wp)))
         ;; Commutative LHS memory operand for `FAdd`/`FMul` (`op dst, rb, [mem(a)]`).
         ((and (or (equal op (ir/FAdd)) (equal op (ir/FMul)))
               (fx< ra0 0) (mem-src-p ma))
-         (let* ((tb (if (and (fx= dst (EV-V1)) (simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
+         (let* ((tb (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= rb0 0) b (eval-expr-to b ctx lp env nn wrote rhs tb depth)))
                 (rb (if (fx>= rb0 0) rb0 tb)))
            (ops/emit-fbin-mem-w b1 op ty dst rb ma wp)))
         ;; `FPmin`/`FPmax`: `vmin/vmax dst, rb, [mem(a)]` directly preserves `(b < a) ? b : a` semantics!
         ((and (or (equal op (ir/FPmin)) (equal op (ir/FPmax))) (fx< ra0 0) (mem-src-p ma))
-         (let* ((tb (if (and (fx= dst (EV-V1)) (simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
+         (let* ((tb (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env rhs)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= rb0 0) b (eval-expr-to b ctx lp env nn wrote rhs tb depth)))
                 (rb (if (fx>= rb0 0) rb0 tb)))
            (ops/emit-fbin-mem-w b1 op ty dst rb ma wp)))
         ;; `FPmin`/`FPmax` with finite non-zero literal RHS and statically non-NaN LHS: exact 1-insn `vmin/vmax dst, ra, [rip]`!
         ((and (or (equal op (ir/FPmin)) (equal op (ir/FPmax))) (fx< rb0 0) (mem-src-p mb)
               (ops/const-finite-nz-p ty rhs) (ops/expr-non-nan-p nn a))
-         (let* ((ta (if (and (fx= dst (EV-V1)) (simple-leaf-p env a)) (EV-V1) (EV-V0)))
+         (let* ((ta (if (and (fx= dst (EV-V1)) (ops/simple-leaf-p env a)) (EV-V1) (EV-V0)))
                 (b1 (if (fx>= ra0 0) b (eval-expr-to b ctx lp env nn wrote a ta depth)))
                 (ra (if (fx>= ra0 0) ra0 ta)))
            (ops/emit-fbin-mem-w b1 op ty dst ra mb wp)))
@@ -970,7 +953,7 @@
                             (c2-ok (match c2 ((ir/XInt _ k) (and (fixnump k) (fx>= k -2147483648) (fx<= k 2147483647))) (_ nil))))
                         (and (fx>= rc1 0) (not (fx= rc1 dst)) (not (fx= rc1 (EV-G0)))
                              (or (and (fx>= rc2 0) (not (fx= rc2 dst)) (not (fx= rc2 (EV-G0)))) c2-ok)
-                             (simple-leaf-p env a) (simple-leaf-p env rhs)))))
+                             (ops/simple-leaf-p env a) (ops/simple-leaf-p env rhs)))))
                 (_ nil)))
          (match m
            ((ir/XICmp iop mty c1 c2)
@@ -992,14 +975,14 @@
            (_ b)))
         ;; Scalar float `XSelect` guarding an expensive `FDiv`/`FSqrt` (`W6` Limiter!) -> NaN-safe short-circuit branch!
         ((and (or (equal ty (ir/TF32)) (equal ty (ir/TF64)))
-              (or (and (simple-leaf-p env a) (ops/expr-has-div-p rhs))
-                  (and (simple-leaf-p env rhs) (ops/expr-has-div-p a)))
+              (or (and (ops/simple-leaf-p env a) (ops/expr-has-div-p rhs))
+                  (and (ops/simple-leaf-p env rhs) (ops/expr-has-div-p a)))
               (match m
                 ((ir/XFCmp fop mty _ _) (and (equal mty ty) (or (equal fop (ir/FLt)) (equal fop (ir/FLe)))))
                 (_ nil)))
          (match m
            ((ir/XFCmp fop mty c1 c2)
-            (let* ((div-in-a (and (simple-leaf-p env rhs) (ops/expr-has-div-p a)))
+            (let* ((div-in-a (and (ops/simple-leaf-p env rhs) (ops/expr-has-div-p a)))
                    (vc (emit-vucomi-lt-le b ctx lp env nn wrote fop mty c1 c2 depth))
                    (cc-skip (if div-in-a
                               (if (equal fop (ir/FLt)) (enc/CC-BE) (enc/CC-B))
@@ -1048,7 +1031,7 @@
                            (b1 (car pa)) (ra (car (cdr pa))) (rb (cdr (cdr pa)))
                            (b2 (or (emit-fcmp-leaf-to-xmm b1 ctx-ab env fop ty c1 c2 (ops/SCR-V0)) b1)))
                       (ops/emit-select-xmm-mask-w b2 ty dst (ops/SCR-V0) ra rb wp)))))
-                ((and (simple-leaf-p env a) (simple-leaf-p env rhs))
+                ((and (ops/simple-leaf-p env a) (ops/simple-leaf-p env rhs))
                  (let* ((pc (eval-bin-ops b ctx lp env nn wrote c1 c2 ty ty depth))
                         (b1 (ops/emit-fcmp-xmm-w (car pc) fop ty (ops/SCR-V1) (car (cdr pc)) (cdr (cdr pc)) wp)))
                    (emit-vblend-operands b1 (ctx-after (ctx-after ctx env c1) env c2) lp env nn wrote ty (ops/SCR-V1) a rhs dst depth)))
@@ -1330,16 +1313,16 @@
           (cond
             ((and is-e16 (equal ty (ir/TI32))) (enc/x-mov-mr16 b1 (R-SLAB) disp vreg))
             ((wide-ty-p ctx ty) (enc/x-vmov256-mr b1 16 (R-SLAB) disp vreg))
-            ((ty-in-vreg-p ty) (enc/x-vmov-mr b1 (ty-vmov-kind ty nil) (R-SLAB) disp vreg))
+            ((ir/ty-vreg-p ty) (enc/x-vmov-mr b1 (ops/ty-vmov-kind ty nil) (R-SLAB) disp vreg))
             (t (enc/x-mov-mr b1 (if (equal ty (ir/TI64)) 1 0) (R-SLAB) disp vreg))))
         (let* ((fast (resolve-sib-fast ctx-a env base-ix eb))
                (sp (if (null fast) (ops/peel-sib-scale base-ix eb) (cons base-ix eb)))
                (sib-ix (car sp)) (sc (if-some (fp fast) (cdr fp) (cdr sp)))
-               (ra0 (if (null fast) (ivar-reg env sib-ix) -1))
+               (ra0 (if (null fast) (ops/ivar-reg env sib-ix) -1))
                (bd (if (null fast) (ops/iexpr-bounds (ctx-ib ctx-a) sib-ix) nil))
                (nonneg (or (and (not (null bd)) (fx>= (car bd) 0))
                            (and (null fast) (ops/ix-nonneg-p (StepCtxRec-u32-vars ctx-a) sib-ix))))
-               (need-sp (and (null fast) (not (ty-in-vreg-p ty)) (fx= vreg (EV-G0))))
+               (need-sp (and (null fast) (not (ir/ty-vreg-p ty)) (fx= vreg (EV-G0))))
                (b2 (if need-sp (eval-spill b1 ctx ty vreg 0) b1))
                (b3 (if (or (not (null fast)) (fx>= ra0 0)) b2 (eval-iexpr-to b2 ctx-a env sib-ix (EV-G1) (if need-sp 1 0))))
                (ri (if (fx>= ra0 0) ra0 (EV-G1)))
@@ -1350,7 +1333,7 @@
           (cond
             ((and is-e16 (equal ty (ir/TI32))) (enc/x-mov-sibr16 b5 (R-SLAB) idx-r sc disp vreg))
             ((wide-ty-p ctx ty) (enc/x-vmov256-sibr b5 16 (R-SLAB) idx-r sc disp vreg))
-            ((ty-in-vreg-p ty) (enc/x-vmov-sibr b5 (ty-vmov-kind ty nil) (R-SLAB) idx-r sc disp vreg))
+            ((ir/ty-vreg-p ty) (enc/x-vmov-sibr b5 (ops/ty-vmov-kind ty nil) (R-SLAB) idx-r sc disp vreg))
             (t (enc/x-mov-sibr b5 (if (equal ty (ir/TI64)) 1 0) (R-SLAB) idx-r sc disp vreg)))))))
 
   ;; Emit `SDelayWrite ln v` (uses promoted pre-masked cursor GPR when present), returning `(buf . updated-wrote)`.
@@ -1550,7 +1533,7 @@
                 (is-flat (flat-vreg-op-p ctx env ty e))
                 (no-free-v (fx<= (ra/lp-free-vregs-cap lp eff-vcap) 0))
                 (reuse-sl
-                  (if (and recycle (not use-rm) (ty-in-vreg-p ty) (or is-flat no-free-v))
+                  (if (and recycle (not use-rm) (ir/ty-vreg-p ty) (or is-flat no-free-v))
                     (if-some (fl (map-get pf idx)) (ra/first-dying-vreg fl) nil)
                     nil))
                 (reuse-via-tmp (and (not (null reuse-sl)) (not is-flat)))
@@ -1913,12 +1896,7 @@
            (cons ctx-j (cons (rc/BlockInfo-next-bid bi-el)
                              (cons (fold/X64BlkState-ldelta stj)
                                    (cons undos (rc/map-union-s2l killed (fold/X64BlkState-killed stj))))))))
-        ((ir/SFor _ _ _)
-         (let* ((bi (get-bi bm bid)) (r (ctx-drop-loop-wm ctx-post ldelta (rc/BlockInfo-wm bi))))
-           (cons (car r) (cons (rc/BlockInfo-next-bid bi)
-                               (cons (rc/del-bool-keys ldelta (cdr r))
-                                     (cons undos (rc/map-union-s2l killed (cdr r))))))))
-        ((ir/SLoopExit _ _ _ _)
+        ((or (ir/SFor _ _ _) (ir/SLoopExit _ _ _ _))
          (let* ((bi (get-bi bm bid)) (r (ctx-drop-loop-wm ctx-post ldelta (rc/BlockInfo-wm bi))))
            (cons (car r) (cons (rc/BlockInfo-next-bid bi)
                                (cons (rc/del-bool-keys ldelta (cdr r))

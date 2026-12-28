@@ -17,16 +17,6 @@
   (import audio_rt.emit_wasm_expr :as ex)
   (import audio_rt.emit_wasm_rt :as wrt)
 
-  ;; Allocate `n` locals of type `wt` from `pl`.
-  (def- alloc-ls ((pl ex/Pool) (wt i64) (n i64) (acc (list i64))) -> (pair (list i64) ex/Pool)
-    (if (fx<= n 0)
-      (cons (reverse acc) pl)
-      (let ((ap (ex/pool-alloc pl wt))) (alloc-ls (cdr ap) wt (fx- n 1) (cons (car ap) acc)))))
-
-  ;; Zero-initialize f32 locals `ls` to 0.0f.
-  (def- zero-f32-ls! ((sb !strbuf) (ls (list i64))) -> !strbuf
-    (if (null ls) sb (zero-f32-ls! (we/sb-lset! (we/sb-f32-c! sb 0) (car ls)) (cdr ls))))
-
   ;; Emit loop copying `cnt` elements of type `el` from `src-addr` to `dst-addr` using i32 loop local `l-i`.
   (def- emit-copy-reg! ((sb !strbuf) (el ir/Elem) (src-addr i64) (dst-addr i64) (cnt i64) (l-i i64)) -> !strbuf
     (let* ((sh (match el ((ir/EF64) 3) ((ir/EI64) 3) ((ir/EI16) 1) (_ 2)))
@@ -67,7 +57,7 @@
            (si (sc/bank-xf-step-idx k bk))
            (fstep (nth si (ir/kernel-steps k)))
            (chans (ir/step-ins fstep))
-           (ap-i (alloc-ls pl (we/WT-I32) 3 nil))
+           (ap-i (ex/pool-alloc-n pl (we/WT-I32) 3 nil))
            (l-i (nth 0 (car ap-i))) (l-hp (nth 1 (car ap-i))) (l-sl (nth 2 (car ap-i)))
            (pl1 (cdr ap-i))
            (pre (strbuf-to-str
@@ -79,9 +69,9 @@
                (cons "" pl1)
                (let* ((hoff (wl/wasm-region-addr p wml (sc/bank-xf-hist-region bk)))
                       (xf-st (xf/step-subst-regions fstep (sc/bankspec-active bk) (sc/bankspec-target bk) sa sb-rn))
-                      (ap-in (alloc-ls pl1 (we/WT-F32) chans nil))
+                      (ap-in (ex/pool-alloc-n pl1 (we/WT-F32) chans nil))
                       (in-ls (car ap-in))
-                      (ap-out (alloc-ls (cdr ap-in) (we/WT-F32) chans nil))
+                      (ap-out (ex/pool-alloc-n (cdr ap-in) (we/WT-F32) chans nil))
                       (out-ls (car ap-out))
                       (pl2 (cdr ap-out))
                       (lp-hd
@@ -99,7 +89,7 @@
                                                                (fx- hw 1))
                                                  (we/OP-I32-AND))
                                                l-sl)))
-                          (strbuf-to-str (zero-f32-ls! (load-hist-ins! w3 hoff hw l-sl 0 in-ls) out-ls))))
+                          (strbuf-to-str (ex/emit-zero-f32-locals! (load-hist-ins! w3 hoff hw l-sl 0 in-ls) out-ls))))
                       (sp (ex/emit-inlined-step p wml pl2 si xf-st in-ls out-ls))
                       (lp-tl
                         (let* (((t0 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 32) l-i) 1)
@@ -283,15 +273,15 @@
            (boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
            (xf-st (xf/step-subst-regions st (sc/bankspec-active bk) (sc/bankspec-target bk)
                                          (sc/bank-xf-active-state bk) (sc/bank-xf-target-state bk)))
-           (ap-xb (alloc-ls pl (we/WT-F32) ch nil))
+           (ap-xb (ex/pool-alloc-n pl (we/WT-F32) ch nil))
            (xb-ls (car ap-xb))
-           (ap-wf (alloc-ls (cdr ap-xb) (we/WT-F32) 2 nil))
+           (ap-wf (ex/pool-alloc-n (cdr ap-xb) (we/WT-F32) 2 nil))
            (l-w (nth 0 (car ap-wf))) (l-omw (nth 1 (car ap-wf)))
-           (ap-i (alloc-ls (cdr ap-wf) (we/WT-I32) 2 nil))
+           (ap-i (ex/pool-alloc-n (cdr ap-wf) (we/WT-I32) 2 nil))
            (l-pr (nth 0 (car ap-i))) (l-hp (nth 1 (car ap-i)))
            (pl1 (cdr ap-i))
            (hd (strbuf-to-str
-                 (zero-f32-ls!
+                 (ex/emit-zero-f32-locals!
                    (we/sb-lset!
                      (we/sb-i32-ld!
                        (we/sb-i32-c!
@@ -368,7 +358,7 @@
                  (sb-el (if (null r-sb) (ir/EF32) (ir/region-elem r-sb)))
                  (sb-cnt (if (null r-sb) 0 (ir/region-count r-sb)))
                  (boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
-                 (ap (alloc-ls pl (we/WT-I32) 2 nil))
+                 (ap (ex/pool-alloc-n pl (we/WT-I32) 2 nil))
                  (l-i (nth 0 (car ap))) (l-hpnd (nth 1 (car ap)))
                  (pl1 (cdr ap))
                  (hd (let* (((s0 !strbuf) (we/sb-if!

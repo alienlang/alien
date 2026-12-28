@@ -9,15 +9,17 @@
     CfgInfo make-cfginfo cfginfo-insns cfginfo-n cfginfo-relmap cfginfo-frame-sz cfginfo-prol-end
     cfginfo-nbb cfginfo-bb-st cfginfo-bb-en cfginfo-pc-bb cfginfo-succs cfginfo-preds
     cfginfo-loop-hdrs cfginfo-errs
-    audit-fn-cfg)
+    norm-sym audit-fn-cfg)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_dec :as dec)
   (import audio_rt.a64_obj_dec :as od)
   (import audio_rt.emit_a64_vec :as vec)
+  (import audio_rt.emit_shared :as es)
 
   ;; Decoded CFG, verified relocation map, frame size, prologue end, basic blocks, and CFG audit diagnostics.
   (struct CfgInfo
@@ -65,7 +67,7 @@
               (t (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf (map-put rm idx r) errs))))))))
 
   ;; Strip Mach-O leading `_` from symbol name when `is-elf` is nil; returns `""` if missing `_`.
-  (def- norm-sym ((s str) (is-elf bool)) -> str
+  (def norm-sym ((s str) (is-elf bool)) -> str
     (cond
       (is-elf s)
       ((and (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)))
@@ -117,9 +119,7 @@
   ;; Extract branch target index (or `nil` if not a branch).
   (def- insn-branch-tgt ((ins dec/A64Insn) (i i64)) -> (? i64)
     (match ins
-      ((dec/AIB wd) (fx+ i wd))
-      ((dec/AIBCond _ wd) (fx+ i wd))
-      ((dec/AICbz _ _ _ wd) (fx+ i wd))
+      ((or (dec/AIB wd) (dec/AIBCond _ wd) (dec/AICbz _ _ _ wd)) (fx+ i wd))
       (_ nil)))
 
   ;; True when `ins` is a CFG terminator (`b`, `b.<cc>`, `cbz`/`cbnz`, `ret`).
@@ -410,16 +410,6 @@
 
   ;; ---- Exact Expected Natural-Loop Count per ABI Entry ----
 
-  ;; Count `SFor` + `SLoopExit` statements recursively inside `ss`.
-  (def- count-stmt-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
-    (if (null ss) acc
-      (let ((k (match (car ss)
-                 ((ir/SIf _ th el) (fx+ (count-stmt-loops th 0) (count-stmt-loops el 0)))
-                 ((ir/SFor _ _ body) (fx+ 1 (count-stmt-loops body 0)))
-                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (count-stmt-loops body 0)))
-                 (_ 0))))
-        (count-stmt-loops (cdr ss) (fx+ acc k)))))
-
   ;; Count non-empty reset-init loops for region list `rns`.
   (def- count-reset-loops ((p sc/Program) (rns (list str)) (acc i64)) -> i64
     (if (null rns) acc
@@ -449,7 +439,7 @@
            (hw (sc/bankspec-warm-hist bk))
            (sb (sc/bank-xf-target-state bk))
            (wl (if (fx<= hw 0) 0
-                 (fx+ 1 (count-stmt-loops (ir/step-body (nth (sc/bank-xf-step-idx k bk) (ir/kernel-steps k))) 0)))))
+                 (fx+ 1 (ih/count-stmt-loops (ir/step-body (nth (sc/bank-xf-step-idx k bk) (ir/kernel-steps k))) 0)))))
       (fx+ 1 (fx+ (count-reset-loops p (list sb) 0) wl))))
 
   ;; Count `emit-frame-steps` loops respecting the exact 2048-statement LICM unroll budget.
@@ -461,9 +451,9 @@
            (let* ((cap (if (fx< rem-b 512) rem-b 512))
                   (spr (opt/step-split-licm-budget (sc/program-kernel p) st cap))
                   (rem1 (fx- rem-b (fx- cap (cdr spr))))
-                  (l-a (count-stmt-loops (cdr (car spr)) 0))
+                  (l-a (ih/count-stmt-loops (cdr (car spr)) 0))
                   (xb (sc/step-xf-bank p si))
-                  (l-b (if (null xb) 0 (count-stmt-loops (ir/step-body st) 0))))
+                  (l-b (if (null xb) 0 (ih/count-stmt-loops (ir/step-body st) 0))))
              (frame-step-loops p (cdr sts) (fx+ si 1) rem1 (fx+ acc (fx+ l-a l-b)))))
           (_ (frame-step-loops p (cdr sts) (fx+ si 1) rem-b acc))))))
 
@@ -490,7 +480,7 @@
       (let ((st (car sts)))
         (match (ir/step-kind st)
           ((ir/SKFrame) (periodic-step-loops (cdr sts) acc))
-          (_ (periodic-step-loops (cdr sts) (fx+ acc (count-stmt-loops (ir/step-body st) 0))))))))
+          (_ (periodic-step-loops (cdr sts) (fx+ acc (ih/count-stmt-loops (ir/step-body st) 0))))))))
 
   ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
   (def- cfg-direct-outs-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
@@ -530,15 +520,6 @@
         (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
              (cfg-other-banks-noxf-p (cdr bs) xf-id)))))
 
-  ;; Count exact natural loops emitted by `emit-a64-cas-chans` for cascade channels `cs`.
-  (def- cfg-cas-chans-loops ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
-    (cond
-      ((null cs) acc)
-      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
-       (cfg-cas-chans-loops hoist (cdr (cdr cs)) (fx+ acc 6)))
-      (t (cfg-cas-chans-loops hoist (cdr cs)
-           (fx+ acc (if (not (null (opt/cas-widen-f32x4 hoist (car cs)))) 4 2))))))
-
   ;; Exact loop-count delta relative to `(1 inner_frame_loop + frame-step-loops)` when `emit_a64` uses cascade interchange.
   (def- cfg-cas-delta ((p sc/Program) (fsl i64)) -> i64
     (let* ((k (sc/program-kernel p))
@@ -554,7 +535,7 @@
                (cfg-direct-ins-p (car (sc/program-step-wires p)) 0 ci)
                (cfg-direct-outs-p (sc/program-out-wires p) 0 co))
         (if-some (pl (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts))))
-          (let ((cl (fx+ 2 (cfg-cas-chans-loops (opt/cas-hoist pl) (opt/cas-chans pl) 0))))
+          (let ((cl (fx+ 2 (es/cas-chans-loops (opt/cas-hoist pl) (opt/cas-chans pl) 0))))
             (if (not (null xb))
               (fx+ cl (fx- (frame-step-loops p sts 0 0 0) fsl))
               (fx- cl (fx+ 1 fsl))))
@@ -641,19 +622,14 @@
   (def- check-zero-stack ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n) (reverse acc)
       (let ((bad (match (at v i)
-                   ((dec/AIMovImm _ _ rd _ _) (callee-gpr-p rd))
-                   ((dec/AIAdrp rd _) (callee-gpr-p rd))
-                   ((dec/AIAddSubImm _ _ _ rd rn _ _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
-                   ((dec/AIAddSubReg _ _ _ rd rn rm _) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
-                   ((dec/AILogReg _ _ _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
-                   ((dec/AIAndImmMask _ rd rn _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
-                   ((dec/AIDp2 _ _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
-                   ((dec/AIBitfield _ _ rd rn _ _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
-                   ((dec/AIClz _ rd rn) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((or (dec/AIMovImm _ _ rd _ _) (dec/AIAdrp rd _) (dec/AICset _ rd _) (dec/AIFpToGpr _ rd _))
+                    (callee-gpr-p rd))
+                   ((or (dec/AIAddSubImm _ _ _ rd rn _ _) (dec/AIAndImmMask _ rd rn _)
+                        (dec/AIBitfield _ _ rd rn _ _) (dec/AIClz _ rd rn)) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((or (dec/AIAddSubReg _ _ _ rd rn rm _) (dec/AILogReg _ _ _ rd rn rm) (dec/AIDp2 _ _ rd rn rm)
+                        (dec/AIMulHiLong _ rd rn rm) (dec/AICsel _ rd rn rm _))
+                    (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
                    ((dec/AIMulAcc _ _ rd rn rm ra) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm) (callee-gpr-p ra)))
-                   ((dec/AIMulHiLong _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
-                   ((dec/AICsel _ rd rn rm _) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
-                   ((dec/AICset _ rd _) (callee-gpr-p rd))
                    ((dec/AILdrStrImm is-ld is-fp _ rt rn _)
                     (or (callee-gpr-p rn) (if is-fp (and is-ld (fx>= rt 8) (fx<= rt 15)) (callee-gpr-p rt))))
                    ((dec/AILdrStrReg is-ld is-fp _ rt rn rm)
@@ -661,9 +637,7 @@
                    ((dec/AIPair _ _ _ _ _ _ _) t)
                    ((dec/AIAtomic _ rt rn) (or (callee-gpr-p rt) (callee-gpr-p rn)))
                    ((dec/AISysFp _ _ rt) (callee-gpr-p rt))
-                   ((dec/AIFcsel _ vd _ _ _) (and (fx>= vd 8) (fx<= vd 15)))
-                   ((dec/AIFpToGpr _ rd _) (callee-gpr-p rd))
-                   ((dec/AIVecPure vd) (and (fx>= vd 8) (fx<= vd 15)))
+                   ((or (dec/AIFcsel _ vd _ _ _) (dec/AIVecPure vd)) (and (fx>= vd 8) (fx<= vd 15)))
                    (_ nil))))
         (check-zero-stack nm v (fx+ i 1) n
                           (if bad (cons (cat nm ": zero-stack leaf touches SP or callee-saved reg at #" (str i)) acc) acc)))))
@@ -744,24 +718,16 @@
           (check-stack-body nm v (fx+ i 1) n prol-end fsz ep-spans errs)
           (let ((bad (match (at v i)
                        ((dec/AIAddSubImm _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30) (fx= rd (enc/REG-SP))))
-                       ((dec/AIAddSubReg _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AILogReg _ _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIAndImmMask _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIDp2 _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIBitfield _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIClz _ rd _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIMulAcc _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIMulHiLong _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AICsel _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AICset _ rd _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIMovImm _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
-                       ((dec/AIAdrp rd _) (or (fx= rd 29) (fx= rd 30)))
+                       ((or (dec/AIAddSubReg _ _ _ rd _ _ _) (dec/AILogReg _ _ _ rd _ _) (dec/AIAndImmMask _ rd _ _)
+                            (dec/AIDp2 _ _ rd _ _) (dec/AIBitfield _ _ rd _ _ _) (dec/AIClz _ rd _)
+                            (dec/AIMulAcc _ _ rd _ _ _) (dec/AIMulHiLong _ rd _ _) (dec/AICsel _ rd _ _ _)
+                            (dec/AICset _ rd _) (dec/AIMovImm _ _ rd _ _) (dec/AIAdrp rd _) (dec/AIFpToGpr _ rd _))
+                        (or (fx= rd 29) (fx= rd 30)))
                        ((dec/AIPair _ _ _ _ _ _ _) t)
                        ((dec/AILdrStrImm is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
                        ((dec/AILdrStrReg is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
                        ((dec/AIAtomic is-st rt _) (and (not is-st) (or (fx= rt 29) (fx= rt 30))))
                        ((dec/AISysFp is-msr _ rt) (and (not is-msr) (or (fx= rt 29) (fx= rt 30))))
-                       ((dec/AIFpToGpr _ rd _) (or (fx= rd 29) (fx= rd 30)))
                        (_ nil))))
             (check-stack-body nm v (fx+ i 1) n prol-end fsz ep-spans
                               (if bad (cons (cat nm ": body illegally modifies sp/x29/x30/pair at #" (str i)) errs) errs)))))))

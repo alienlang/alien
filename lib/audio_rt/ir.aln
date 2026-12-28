@@ -5,7 +5,7 @@
 (module audio_rt.ir
   (export
     Ty TF32 TF64 TI32 TI64 TMask TF32x4 TF64x2 TI32x4 TI16x8 TMask4 TMask2 TMask8
-    ty-lanes ty-float-p ty-int-p ty-mask-p ty-vector-p ty-scalar ty-name ty-elem-bytes
+    ty-lanes ty-float-p ty-int-p ty-mask-p ty-vector-p ty-vreg-p ty-scalar ty-name ty-elem-bytes
     Elem EF32 EF64 EI32 EI64 EI16 elem-bytes elem-name elem-of-ty
     RKind KState KParam KTable KBank KStage KTableStage KBankStage KScratch KEventStage KIo KRing KMailbox KStats
     KConst rkind-name rkind-const-p rkind-node-owned-p
@@ -25,7 +25,8 @@
     Step make-step step-node step-kind step-ins step-outs step-body
     Kernel make-kernel kernel-name kernel-max-frames kernel-chans-in kernel-chans-out kernel-rates kernel-ring-log2
     kernel-budget-e kernel-group-g kernel-fused kernel-ceiling kernel-regions kernel-steps
-    kernel-find-region kernel-slab-regions kernel-const-regions)
+    kernel-find-region kernel-slab-regions kernel-const-regions
+    fold-sub any-sub-p all-sub-p fold-stmt)
 
   ;; Value types (section 5.1): scalars, vectors, and masks. A mask has the lane shape of what produced it.
   (data Ty (TF32) (TF64) (TI32) (TI64) (TMask) (TF32x4) (TF64x2) (TI32x4) (TI16x8) (TMask4) (TMask2) (TMask8))
@@ -49,6 +50,9 @@
 
   ;; True for vector types (more than one lane).
   (def ty-vector-p ((ty Ty)) -> bool (fx> (ty-lanes ty) 1))
+
+  ;; True for types held in FP/SIMD registers: floats and every vector or vector mask.
+  (def ty-vreg-p ((ty Ty)) -> bool (or (ty-float-p ty) (ty-vector-p ty)))
 
   ;; The scalar type of one lane.
   (def ty-scalar ((ty Ty)) -> Ty
@@ -225,4 +229,43 @@
   (def- filter-const ((rs (list Region)) (want bool) (acc (list Region))) -> (list Region)
     (cond ((null rs) (reverse acc))
           ((equal (rkind-const-p (region-kind (car rs))) want) (filter-const (cdr rs) want (cons (car rs) acc)))
-          (t (filter-const (cdr rs) want acc)))))
+          (t (filter-const (cdr rs) want acc))))
+
+  ;; ---- Traversal macros: one level of `Expr` or `Stmt`, so a walker spells out only its special cases ----
+
+  ;; Match `e` by its direct sub-expressions, in evaluation order: `code` maps their names to an arm; others give `leaf`.
+  (def- sub-match (e a b c code leaf)
+    `(match ,e
+       ((or (XFUn _ _ ,a) (XIUn _ _ ,a) (XCvt _ _ _ ,a) (XSplat _ ,a) (XExtract _ _ ,a) (XHadd _ ,a) (XDelayRead _ ,a))
+        ,(funcall code (list a)))
+       ((or (XFBin _ _ ,a ,b) (XFCmp _ _ ,a ,b) (XIBin _ _ ,a ,b) (XICmp _ _ ,a ,b) (XGuard _ ,a ,b) (XInsert _ _ ,a ,b))
+        ,(funcall code (list a b)))
+       ((or (XFma _ ,a ,b ,c) (XSelect _ ,a ,b ,c)) ,(funcall code (list a b c)))
+       (_ ,leaf)))
+
+  ;; `step` with `x` bound to each name in xs.
+  (def- each-sub (xs x step)
+    (if (null xs) nil (cons `(let ((,x ,(car xs))) ,step) (each-sub (cdr xs) x step))))
+
+  ;; `step` with `x` bound to each name in turn and `acc` to the previous result; the last one stays a tail call.
+  (def- thread-sub (xs x acc step)
+    (if (null (cdr xs)) `(let ((,x ,(car xs))) ,step)
+      `(let ((,acc (let ((,x ,(car xs))) ,step))) ,(thread-sub (cdr xs) x acc step))))
+
+  ;; Fold `step` over the direct sub-expressions `x` of `e`, threading `acc`; a leaf gives `acc`.
+  (defmacro fold-sub (bs e step)
+    (sub-match e `a# `b# `c# (lambda (xs) (thread-sub xs (car bs) (nth 1 bs) step)) (nth 1 bs)))
+
+  ;; True when `test` holds for some direct sub-expression `x` of `e`.
+  (defmacro any-sub-p (x e test) (sub-match e `a# `b# `c# (lambda (xs) (cons 'or (each-sub xs x test))) nil))
+
+  ;; True when `test` holds for every direct sub-expression `x` of `e`.
+  (defmacro all-sub-p (x e test) (sub-match e `a# `b# `c# (lambda (xs) (cons 'and (each-sub xs x test))) t))
+
+  ;; Thread `acc` through `estep` for the value or condition `e` of statement `st`, then `bstep` for each nested body `b`.
+  (defmacro fold-stmt (st acc e estep b bstep)
+    `(match ,st
+       ((or (SLet _ _ ,e) (SSet _ ,e) (SStore _ _ _ ,e) (SOut _ ,e) (SDelayWrite _ ,e)) ,estep)
+       ((SIf ,e th# el#) (let* ((,acc ,estep) (,b th#) (,acc ,bstep) (,b el#)) ,bstep))
+       ((SFor _ _ ,b) ,bstep)
+       ((SLoopExit _ _ ,e ,b) (let ((,acc ,estep)) ,bstep)))))

@@ -1,6 +1,6 @@
 ;;; audio_rt.internal_helpers -- Internal IR queries and utilities shared by the runtime and emitters.
 (module audio_rt.internal_helpers
-  (export iexpr-uses-var-p expr-uses-var-p assoc-offset append-chunks! used-delays-stmts used-delays-expr)
+  (export iexpr-uses-var-p expr-uses-var-p assoc-offset append-chunks! count-stmt-loops used-delays-stmts used-delays-expr)
   (import audio_rt.ir :as ir)
 
   ;; Test for a named variable anywhere inside an integer index expression.
@@ -20,6 +20,15 @@
   ;; Append output fragments in order while retaining the affine buffer.
   (def append-chunks! ((sb !strbuf) (xs (list str))) -> !strbuf
     (if (null xs) sb (append-chunks! (strbuf-push-str! sb (car xs)) (cdr xs))))
+
+  ;; Count `SFor` and `SLoopExit` loops at every depth of `ss`.
+  (def count-stmt-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
+    (if (null ss) acc
+      (count-stmt-loops (cdr ss)
+        (match (car ss)
+          ((ir/SIf _ th el) (count-stmt-loops el (count-stmt-loops th acc)))
+          ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body)) (count-stmt-loops body (fx+ acc 1)))
+          (_ acc)))))
 
   ;; Collect referenced delay lines by prepending each name on its first visit.
   (def used-delays-stmts ((ss (list ir/Stmt)) (acc (list str))) -> (list str)

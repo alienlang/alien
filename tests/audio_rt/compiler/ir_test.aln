@@ -57,6 +57,41 @@
       (fx= (ir/kernel-chans-out k) 2)
       (fx= (ir/kernel-group-g k) 4))))
 
+;; Append the name of variable `e` to `acc`.
+(def- add-var ((e ir/Expr) (acc str)) -> str (match e ((ir/XVar n) (cat acc n)) (_ (cat acc "?"))))
+
+;; Names of the direct sub-expressions of `e` in visit order.
+(def- subs ((e ir/Expr) (acc str)) -> str (ir/fold-sub (x acc) e (add-var x acc)))
+
+;; True when every expression in `es` visits exactly `want`.
+(def- all-visit ((es (list ir/Expr)) (want str)) -> bool
+  (or (null es) (and (equal (subs (car es) "") want) (all-visit (cdr es) want))))
+
+;; Names of the values, conditions, and nested values of `ss` in visit order.
+(def- stmt-subs ((ss (list ir/Stmt)) (acc str)) -> str
+  (if (null ss) acc (stmt-subs (cdr ss) (ir/fold-stmt (car ss) acc e (add-var e acc) b (stmt-subs b acc)))))
+
+;; Group 6: the traversal macros visit every direct sub-expression and nested body once, in evaluation order.
+(def- t-walk () -> bool
+  (let* ((f (ir/TF32)) (i (ir/TI32)) (a (ir/XVar "a")) (b (ir/XVar "b")) (c (ir/XVar "c")) (ix (ir/IVar "a"))
+         (one (list (ir/XFUn (ir/FNeg) f a) (ir/XIUn (ir/INot) i a) (ir/XCvt (ir/CvtS) i f a) (ir/XSplat f a)
+                    (ir/XExtract f 0 a) (ir/XHadd f a) (ir/XDelayRead "d" a)))
+         (two (list (ir/XFBin (ir/FAdd) f a b) (ir/XFCmp (ir/FLt) f a b) (ir/XIBin (ir/IAnd) i a b)
+                    (ir/XICmp (ir/IEqI) i a b) (ir/XGuard f a b) (ir/XInsert f 0 a b)))
+         (three (list (ir/XFma f a b c) (ir/XSelect f a b c)))
+         (leaves (list (ir/XF32 0) (ir/XF64 0.0) (ir/XInt i 0) a (ir/XLoad f "r" ix) (ir/XIdx ix) (ir/XIn 0) (ir/XBlockIn 0 ix)))
+         (has-c (lambda ((e ir/Expr)) -> bool (ir/any-sub-p x e (equal x c))))
+         (only-a (lambda ((e ir/Expr)) -> bool (ir/all-sub-p x e (equal x a)))))
+    (and (all-visit one "a") (all-visit two "ab") (all-visit three "abc") (all-visit leaves "")
+      (funcall has-c (ir/XFma f a b c)) (not (funcall has-c (ir/XFBin (ir/FAdd) f a b))) (not (funcall has-c c))
+      (funcall only-a (ir/XGuard f a a)) (not (funcall only-a (ir/XSelect f a a b))) (funcall only-a c)
+      (equal (stmt-subs (list (ir/SLet "n" f a) (ir/SSet "n" b) (ir/SStore f "r" ix c)
+                              (ir/SIf a (list (ir/SOut 0 b)) (list (ir/SOut 0 c)))
+                              (ir/SFor "k" 2 (list (ir/SDelayWrite "d" a)))
+                              (ir/SLoopExit "k" 2 b (list (ir/SOut 0 c)))) "")
+             "abcabcabc")
+      (ir/ty-vreg-p f) (ir/ty-vreg-p (ir/TMask4)) (not (ir/ty-vreg-p i)) (not (ir/ty-vreg-p (ir/TMask))))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel)) 1))
+  (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel) (t-walk)) 1))

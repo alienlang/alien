@@ -120,24 +120,6 @@
                                (cons (cat "x64_audit: missing exported ABI symbol: " want) errs)
                                errs)))))
 
-  ;; Tail-recursively prepend reversed span prefix `pre` onto `tail`.
-  (def- rev-app-spans ((pre (list (pair i64 (pair i64 str)))) (tail (list (pair i64 (pair i64 str)))))
-      -> (list (pair i64 (pair i64 str)))
-    (if (null pre) tail (rev-app-spans (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive insertion of `(start . (end . name))` sorted by `start`.
-  (def- insert-span-loop ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str))))
-                          (pre (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
-    (cond
-      ((null xs) (rev-app-spans pre (list sp)))
-      ((fx<= (car sp) (car (car xs))) (rev-app-spans pre (cons sp xs)))
-      (t (insert-span-loop sp (cdr xs) (cons (car xs) pre)))))
-
-  ;; Insert `(start . (end . name))` sorted by `start`.
-  (def- insert-span ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))))
-      -> (list (pair i64 (pair i64 str)))
-    (insert-span-loop sp xs nil))
-
   ;; Collect sorted `.text` `STT_FUNC` spans for the 18 ABI symbols.
   (def- collect-direct-spans ((syms (list od/DecSym)) (text-idx i64)
                               (acc (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
@@ -145,9 +127,9 @@
       (let ((s (car syms)))
         (if (and (fx= (od/decsym-shndx s) text-idx) (fx= (od/decsym-stype s) 2))
           (collect-direct-spans (cdr syms) text-idx
-                                (insert-span (cons (od/decsym-val s)
-                                                   (cons (fx+ (od/decsym-val s) (od/decsym-size s))
-                                                         (od/decsym-name s))) acc))
+                                (ac/insert-span (cons (od/decsym-val s)
+                                                      (cons (fx+ (od/decsym-val s) (od/decsym-size s))
+                                                            (od/decsym-name s))) acc))
           (collect-direct-spans (cdr syms) text-idx acc)))))
 
   ;; Verify non-overlapping symbol spans covering all non-NOP/INT3 bytes of `.text` (M3).
@@ -456,17 +438,11 @@
        (if-some (r (ir/kernel-find-region k rn))
          (if (ir/rkind-const-p (ir/region-kind r)) (cons (cat "Lconst_" rn) acc) acc)
          acc))
-      ((ir/XFBin _ _ a b) (expr-const-refs k b (expr-const-refs k a acc)))
       ((ir/XFUn op _ a)
        (let ((inner (if (equal op (ir/FFlush))
                       (match a ((ir/XGuard _ x (ir/XF32 0)) x) ((ir/XGuard _ x (ir/XSplat _ (ir/XF32 0))) x) (_ nil))
                       nil)))
          (expr-const-refs k (if (null inner) a inner) acc)))
-      ((ir/XFma _ a b c) (expr-const-refs k c (expr-const-refs k b (expr-const-refs k a acc))))
-      ((ir/XFCmp _ _ a b) (expr-const-refs k b (expr-const-refs k a acc)))
-      ((ir/XIBin _ _ a b) (expr-const-refs k b (expr-const-refs k a acc)))
-      ((ir/XIUn _ _ a) (expr-const-refs k a acc))
-      ((ir/XICmp _ _ a b) (expr-const-refs k b (expr-const-refs k a acc)))
       ((ir/XSelect ty m a b)
        (let ((is-dn (and (ir/ty-float-p ty)
                          (match m
@@ -475,28 +451,12 @@
                            (_ nil)))))
          (if is-dn (expr-const-refs k b (expr-const-refs k a acc))
            (expr-const-refs k b (expr-const-refs k a (expr-const-refs k m acc))))))
-      ((ir/XGuard _ a r) (expr-const-refs k r (expr-const-refs k a acc)))
-      ((ir/XCvt _ _ _ a) (expr-const-refs k a acc))
-      ((ir/XSplat _ a) (expr-const-refs k a acc))
-      ((ir/XExtract _ _ a) (expr-const-refs k a acc))
-      ((ir/XInsert _ _ a v) (expr-const-refs k v (expr-const-refs k a acc)))
-      ((ir/XHadd _ a) (expr-const-refs k a acc))
-      ((ir/XDelayRead _ d) (expr-const-refs k d acc))
-      (_ acc)))
+      (_ (ir/fold-sub (x acc) e (expr-const-refs k x acc)))))
 
   ;; Collect `Lconst_*` names referenced by statement list `ss`.
   (def- stmts-const-refs ((k ir/Kernel) (ss (list ir/Stmt)) (acc (list str))) -> (list str)
     (if (null ss) acc
-      (let ((a1 (match (car ss)
-                  ((ir/SLet _ _ e) (expr-const-refs k e acc))
-                  ((ir/SSet _ e) (expr-const-refs k e acc))
-                  ((ir/SStore _ _ _ v) (expr-const-refs k v acc))
-                  ((ir/SIf c th el) (stmts-const-refs k el (stmts-const-refs k th (expr-const-refs k c acc))))
-                  ((ir/SFor _ _ body) (stmts-const-refs k body acc))
-                  ((ir/SLoopExit _ _ t-e body) (stmts-const-refs k body (expr-const-refs k t-e acc)))
-                  ((ir/SOut _ e) (expr-const-refs k e acc))
-                  ((ir/SDelayWrite _ v) (expr-const-refs k v acc)))))
-        (stmts-const-refs k (cdr ss) a1))))
+      (stmts-const-refs k (cdr ss) (ir/fold-stmt (car ss) acc e (expr-const-refs k e acc) b (stmts-const-refs k b acc)))))
 
   ;; Collect ordered distinct `Lconst_*` names (preserving first-seen order) from list `xs`.
   (def- uniq-order ((xs (list str)) (acc (list str))) -> (list str)

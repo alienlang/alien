@@ -4,7 +4,7 @@
 ;;; Pure (`--caps none --strict-types`).
 (module audio_rt.x64_audit_common
   (export
-    abi-suffixes fp-suffixes starts-with-p add-err rd-u32 check-ro-u32x4
+    abi-suffixes fp-suffixes starts-with-p add-err rd-u32 insert-span check-ro-u32x4
     check-ro-u32x8 check-ro-u64x2 parse-hex8 check-nop-gap ends-with-term-p rev-prepend-insns
     build-rip-map build-ro-map audit-rip-have-relocs is-gpr-save-p is-gpr-rest-p insns-to-vec
     build-ret-set find-ret-indices collect-ep-spans hits-open-closed-p writes-gpr-p reads-sp-bp-p
@@ -14,14 +14,16 @@
     scan-io-accesses)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
+  (import common_util :as _cu)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.x64_obj_elf :as oe)
   (import audio_rt.x64_dec :as dec)
   (import audio_rt.x64_enc :as enc)
-  (import audio_rt.emit_x64_rt :as rt)
   (import audio_rt.emit_x64_vec :as vec)
+  (import audio_rt.emit_shared :as es)
 
   ;; Exact ordered list of the 18 C ABI function suffixes.
   (def abi-suffixes () -> (list str)
@@ -42,12 +44,26 @@
   (def add-err ((errs (list str)) (e str)) -> (list str)
     (if (equal e "") errs (cons e errs)))
 
+  ;; Reverse `pre` onto `tail`.
+  (def- rev-app-spans ((pre (list (pair i64 (pair i64 str)))) (tail (list (pair i64 (pair i64 str)))))
+      -> (list (pair i64 (pair i64 str)))
+    (if (null pre) tail (rev-app-spans (cdr pre) (cons (car pre) tail))))
+
+  ;; Walk `xs` for the ordered position of `sp`, holding the skipped prefix reversed in `pre`.
+  (def- insert-span-loop ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str))))
+                          (pre (list (pair i64 (pair i64 str))))) -> (list (pair i64 (pair i64 str)))
+    (cond
+      ((null xs) (rev-app-spans pre (list sp)))
+      ((fx<= (car sp) (car (car xs))) (rev-app-spans pre (cons sp xs)))
+      (t (insert-span-loop sp (cdr xs) (cons (car xs) pre)))))
+
+  ;; Insert `(start . (end . name))` into a start-ordered span list.
+  (def insert-span ((sp (pair i64 (pair i64 str))) (xs (list (pair i64 (pair i64 str)))))
+      -> (list (pair i64 (pair i64 str)))
+    (insert-span-loop sp xs nil))
+
   ;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
-  (def rd-u32 ((bs str) (off i64)) -> i64
-    (fxor (byte bs off)
-          (fxor (fxshl (byte bs (fx+ off 1)) 8)
-                (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                      (fxshl (byte bs (fx+ off 3)) 24)))))
+  (def rd-u32 ((bs str) (off i64)) -> i64 (_cu/rd-u32 bs off))
 
   ;; Verify a 16-byte splatted 32-bit constant at `off` in `ro`.
   (def check-ro-u32x4 ((ro str) (off i64) (w i64)) -> bool
@@ -530,26 +546,6 @@
           (fx= op (dec/OP-SHIFT)) (fx= op (dec/OP-IMUL)) (fx= op (dec/OP-MUL))
           (fx= op (dec/OP-NEG)) (fx= op (dec/OP-BSR)) (fx= op (dec/OP-IDIV)) (fx= op (dec/OP-DIV)))))
 
-  ;; Count `SFor` / `SLoopExit` loops inside statement list `ss`.
-  (def- count-ir-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
-    (if (null ss) acc
-      (let ((n (match (car ss)
-                 ((ir/SFor _ _ body) (fx+ 1 (count-ir-loops body 0)))
-                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (count-ir-loops body 0)))
-                 ((ir/SIf _ th el) (fx+ (count-ir-loops th 0) (count-ir-loops el 0)))
-                 (_ 0))))
-        (count-ir-loops (cdr ss) (fx+ acc n)))))
-
-  ;; Exact back-edge budget contributed by `emit-x64-cas-seg` channel groups.
-  (def- cas-chans-back-edges ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
-    (cond
-      ((null cs) acc)
-      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
-       (cas-chans-back-edges hoist (cdr (cdr cs)) (fx+ acc 6)))
-      (t
-       (cas-chans-back-edges hoist (cdr cs)
-         (fx+ acc (if (not (null (opt/cas-widen-f32x4 hoist (car cs)))) 4 2))))))
-
   ;; Exact IR-certified extra back-edge budget when `p` matches `opt/step-match-cascade-interchange`.
   (def- cas-extra-back-edges ((p sc/Program)) -> i64
     (let* ((k (sc/program-kernel p)) (sts (ir/kernel-steps k))
@@ -562,14 +558,14 @@
                  (per-ch (if (fx>= maxf 8) 4 2))
                  (hist-l (if-some (xb (sc/step-xf-bank p 0))
                            (if (fx> (sc/bankspec-warm-hist xb) 0) 1 0) 0)))
-            (fx+ hist-l (fx+ (fx* nc per-ch) (cas-chans-back-edges (opt/cas-hoist pl) cs 0))))
+            (fx+ hist-l (fx+ (fx* nc per-ch) (es/cas-chans-loops (opt/cas-hoist pl) cs 0))))
           0)
         0)))
 
   ;; Count IR loops across all steps of `p` (accounting for crossfade warm-up and instance B copies).
   (def- count-prog-step-loops ((sts (list ir/Step)) (has-banks bool) (acc i64)) -> i64
     (if (null sts) acc
-      (let* ((c (count-ir-loops (ir/step-body (car sts)) 0))
+      (let* ((c (ih/count-stmt-loops (ir/step-body (car sts)) 0))
              (mult (if (and has-banks (equal (ir/step-kind (car sts)) (ir/SKFrame))) 4 1)))
         (count-prog-step-loops (cdr sts) has-banks (fx+ acc (fx* c mult))))))
 

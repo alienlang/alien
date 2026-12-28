@@ -20,6 +20,9 @@
     bstate-fr-adm bstate-vec-rem bstate-seg-ok bstate-ev-ok bstate-ge-lhs bstate-ge-rhs bstate-bud-st bstate-fpcr-dirty
     bstate-saw-ring-wr bstate-saw-prod-pub bstate-saw-evs-wr bstate-saw-cons-pub bstate-saw-pos-pub
     bstate-saw-init-pub
+    bstate-with-regs bstate-with-slots bstate-with-reg-src bstate-with-nz-used bstate-with-vec-rem bstate-with-bud-st
+    bstate-with-fpcr-dirty bstate-with-saw-ring-wr bstate-with-saw-prod-pub bstate-with-saw-evs-wr
+    bstate-with-saw-cons-pub bstate-with-saw-pos-pub bstate-with-saw-init-pub
     A64FlowRes make-a64flowres a64flowres-errs a64flowres-saw-hdr-check
     a64flowres-prod-ld a64flowres-prod-st a64flowres-cons-ld a64flowres-cons-st
     a64flowres-pos-ld a64flowres-pos-st a64flowres-saw-magic a64flowres-saw-init

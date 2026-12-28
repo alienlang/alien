@@ -33,13 +33,7 @@
   (def- obs-err ((o Obs) (e str)) -> Obs
     (if (or (equal e "") (not (null (member e (Obs-errs o)))))
       o
-      (make-Obs (cons e (Obs-errs o))
-                (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
-                (Obs-prod-ld o) (Obs-prod-st o) (Obs-cons-ld o) (Obs-cons-st o) (Obs-pos-ld o) (Obs-pos-st o)
-                (Obs-saw-magic-wr o) (Obs-saw-init-wr o) (Obs-saw-pm o) (Obs-saw-l2p o) (Obs-saw-ro-rd o)
-                (Obs-host-in-ptr o) (Obs-host-out-ptr o) (Obs-host-in-dir o) (Obs-host-out-dir o)
-                (Obs-host-pos-wr o) (Obs-host-data-rd o) (Obs-host-coeffs-rd o) (Obs-host-evs-rd o)
-                (Obs-saw-tbl-wr o) (Obs-saw-bk-wr o) (Obs-saw-param-wr o))))
+      (Obs-with-errs o (cons e (Obs-errs o)))))
 
   ;; ---- Initial Entry State ----
 
@@ -77,8 +71,8 @@
   ;; True when `v` carries 64-bit pointer provenance (destroyed by 32-bit `sf=0` AArch64 operations).
   (def- ptr-aval-p ((v av/AVal)) -> bool
     (match v
-      ((av/AVSlab _) t) ((av/AVSlabDyn _ _ _ _) t) ((av/AVRo _ _ _) t)
-      ((av/AVRoDyn _ _ _ _ _) t) ((av/AVHost _ _) t) (_ nil)))
+      ((or (av/AVSlab _) (av/AVSlabDyn _ _ _ _) (av/AVRo _ _ _) (av/AVRoDyn _ _ _ _ _) (av/AVHost _ _)) t)
+      (_ nil)))
 
   ;; True when `v` is already proven non-negative and strictly below the signed width limit (`2^31` or `2^60`).
   (def- signed-nonneg-p ((sf i64) (v av/AVal)) -> bool
@@ -255,11 +249,8 @@
         (t
          (let ((vb (aval-shl vb-raw lsl)))
            (match va
-             ((av/AVSlab _) (combine-ptr-off ctx va vb))
-             ((av/AVSlabDyn _ _ _ _) (combine-ptr-off ctx va vb))
-             ((av/AVRo _ _ _) (combine-ptr-off ctx va vb))
-             ((av/AVRoDyn _ _ _ _ _) (combine-ptr-off ctx va vb))
-             ((av/AVHost _ _) (combine-ptr-off ctx va vb))
+             ((or (av/AVSlab _) (av/AVSlabDyn _ _ _ _) (av/AVRo _ _ _) (av/AVRoDyn _ _ _ _ _) (av/AVHost _ _))
+              (combine-ptr-off ctx va vb))
              ((av/AVConst a)
               (match vb
                 ((av/AVConst b) (if (and (fx>= a 0) (fx>= b 0) (fx< a 1073741824) (fx< b 1073741824))
@@ -391,8 +382,7 @@
                      (match vm ((av/AVConst hi) (and (fx>= hi 0) (fx< hi 1073741824) (equal vm rval)))
                                ((av/AVRange lo hi _ _) (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824) (equal vm rval))) (_ nil)))
                 (match vm
-                  ((av/AVConst hi) (cons (av/AVRange 0 hi 1 2) ""))
-                  ((av/AVRange _ hi _ _) (cons (av/AVRange 0 hi 1 2) ""))
+                  ((or (av/AVConst hi) (av/AVRange _ hi _ _)) (cons (av/AVRange 0 hi 1 2) ""))
                   (_ (cons (av/AVTop) ""))))
                ;; Unsigned min (`cmp x, hi; csel rd, hi, x, hi`) -> `[0, hi]` or `S-EV-IDX` (`usz = min(usz, staged - ev_idx)`)
                ((and (fx= cc (enc/CC-HI)) (fx= rm lrg) (equal vn rval))
@@ -446,12 +436,11 @@
                    (bw (and (not is-ld) (equal role "_bank_set")))
                    (pw (and (not is-ld) (equal role "_param_set")))
                    (o1 (if (or tw bw pw)
-                         (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
-                                   (Obs-prod-ld o) (Obs-prod-st o) (Obs-cons-ld o) (Obs-cons-st o) (Obs-pos-ld o) (Obs-pos-st o)
-                                   (Obs-saw-magic-wr o) (Obs-saw-init-wr o) (Obs-saw-pm o) (Obs-saw-l2p o) (Obs-saw-ro-rd o)
-                                   (Obs-host-in-ptr o) (Obs-host-out-ptr o) (Obs-host-in-dir o) (Obs-host-out-dir o)
-                                   (Obs-host-pos-wr o) (Obs-host-data-rd o) (Obs-host-coeffs-rd o) (Obs-host-evs-rd o)
-                                   (or (Obs-saw-tbl-wr o) tw) (or (Obs-saw-bk-wr o) bw) (or (Obs-saw-param-wr o) pw))
+                         (Obs-with-saw-param-wr
+                           (Obs-with-saw-bk-wr
+                             (Obs-with-saw-tbl-wr o (or (Obs-saw-tbl-wr o) tw))
+                             (or (Obs-saw-bk-wr o) bw))
+                           (or (Obs-saw-param-wr o) pw))
                          o)))
               (cons (if (and is-ld (not is-fp) (fx<= w 4)) (u32-top) (av/AVTop)) o1)))
            ((av/AVRo sym ro _) (obs-ro-load ctx o sym (fx+ ro off) is-ld is-fp w))
@@ -499,13 +488,11 @@
                 ((not (null crg)) crg)
                 ((fx<= w 4) (u32-top))
                 (t (av/AVTop))))
-           (o1 (make-Obs (Obs-errs o) (Obs-saw-hdr-magic o) (Obs-saw-hdr-init o) (Obs-saw-hdr-hash o) (Obs-saw-hdr-size o)
-                         (Obs-prod-ld o) (Obs-prod-st o) (Obs-cons-ld o) (Obs-cons-st o) (Obs-pos-ld o) (Obs-pos-st o)
-                         (Obs-saw-magic-wr o) (Obs-saw-init-wr o)
-                         (or (Obs-saw-pm o) is-pm) (or (Obs-saw-l2p o) (not (null bsz))) t
-                         (Obs-host-in-ptr o) (Obs-host-out-ptr o) (Obs-host-in-dir o) (Obs-host-out-dir o)
-                         (Obs-host-pos-wr o) (Obs-host-data-rd o) (Obs-host-coeffs-rd o) (Obs-host-evs-rd o)
-                         (Obs-saw-tbl-wr o) (Obs-saw-bk-wr o) (Obs-saw-param-wr o))))
+           (o1 (Obs-with-saw-ro-rd
+                 (Obs-with-saw-l2p
+                   (Obs-with-saw-pm o (or (Obs-saw-pm o) is-pm))
+                   (or (Obs-saw-l2p o) (not (null bsz))))
+                 t)))
       (cons v o1)))
 
   ;; Exact `AVal` of `Lparam_meta.f32_p` across all declared parameters (`AVConst(1)` if all f32, `AVConst(0)` if all f64).
@@ -538,14 +525,11 @@
                       (_ nil)))
            (init-hit (and (equal (av/auditctx-role ctx) "_init")
                           (match addr ((av/AVSlab o) (fx= (fx+ o off) (lay/HDR-INIT-OFF))) (_ nil)))))
-      (av/make-BState (av/bstate-regs st) (av/bstate-slots st) (av/bstate-reg-src st)
-                      (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                      (av/bstate-fr-adm st) (av/bstate-vec-rem st)
-                      (av/bstate-seg-ok st) (av/bstate-ev-ok st)
-                      (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-bud-st st) (av/bstate-fpcr-dirty st)
-                      (or (av/bstate-saw-ring-wr st) rng-hit) (av/bstate-saw-prod-pub st)
-                      (or (av/bstate-saw-evs-wr st) evs-hit) (av/bstate-saw-cons-pub st)
-                      (av/bstate-saw-pos-pub st) (or (av/bstate-saw-init-pub st) init-hit))))
+      (av/bstate-with-saw-init-pub
+        (av/bstate-with-saw-evs-wr
+          (av/bstate-with-saw-ring-wr st (or (av/bstate-saw-ring-wr st) rng-hit))
+          (or (av/bstate-saw-evs-wr st) evs-hit))
+        (or (av/bstate-saw-init-pub st) init-hit))))
 
   ;; ---- Single-Instruction Abstract Step ----
 
@@ -559,17 +543,6 @@
       ((av/AVConst c) (and (fx>= c 0) (fx<= c be)))
       ((av/AVRange lo hi _ _) (and (fx>= lo 0) (fx<= lo hi) (fx<= hi be)))
       (_ nil)))
-
-  ;; Replace only `bud-st` on `st`.
-  (def- st-with-bud ((st av/BState) (bs i64)) -> av/BState
-    (av/make-BState (av/bstate-regs st) (av/bstate-slots st) (av/bstate-reg-src st)
-                    (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                    (av/bstate-fr-adm st) (av/bstate-vec-rem st)
-                    (av/bstate-seg-ok st) (av/bstate-ev-ok st)
-                    (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) bs (av/bstate-fpcr-dirty st)
-                    (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st)
-                    (av/bstate-saw-evs-wr st) (av/bstate-saw-cons-pub st)
-                    (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st)))
 
   ;; Invalidate `bud-st` when GPR `rd` is overwritten.
   (def- bud-kill-reg ((bs i64) (rd i64)) -> i64
@@ -666,11 +639,7 @@
     (let* ((st1 (st-regs-wr st rs rd))
            (rm0 (av/bstate-reg-src st1))
            (rm1 (if (or (fx< rd 0) (fx>= rd 31) (fx= rd src-tag)) rm0 (map-put rm0 rd src-tag))))
-      (av/make-BState rs (av/bstate-slots st1) rm1 (av/bstate-nz st1) (av/bstate-nz-used st1) (av/bstate-nz-pure st1)
-                      (av/bstate-fr-adm st1) (av/bstate-vec-rem st1) (av/bstate-seg-ok st1) (av/bstate-ev-ok st1)
-                      (av/bstate-ge-lhs st1) (av/bstate-ge-rhs st1) (av/bstate-bud-st st1) (av/bstate-fpcr-dirty st1)
-                      (av/bstate-saw-ring-wr st1) (av/bstate-saw-prod-pub st1) (av/bstate-saw-evs-wr st1)
-                      (av/bstate-saw-cons-pub st1) (av/bstate-saw-pos-pub st1) (av/bstate-saw-init-pub st1))))
+      (av/bstate-with-reg-src (av/bstate-with-regs st1 rs) rm1)))
 
   ;; Update `BState` NZCV flags (invalidating `rd` if non-ZR in both `BState` and new `nz`) and flagging dead overwritten pure compares.
   (def- st-set-nz ((ctx av/AuditCtx) (st av/BState) (o Obs) (rs (vec av/AVal)) (rd i64) (nz av/NZState)
@@ -690,11 +659,7 @@
   ;; Mark current NZCV flags as consumed and invalidate modified `rd` (`-1` when no GPR modified).
   (def- st-use-nz ((st av/BState) (rs (vec av/AVal)) (rd i64)) -> av/BState
     (let ((st1 (st-regs-wr st rs rd)))
-      (av/make-BState rs (av/bstate-slots st1) (av/bstate-reg-src st1) (av/bstate-nz st1) t (av/bstate-nz-pure st1)
-                      (av/bstate-fr-adm st1) (av/bstate-vec-rem st1) (av/bstate-seg-ok st1) (av/bstate-ev-ok st1)
-                      (av/bstate-ge-lhs st1) (av/bstate-ge-rhs st1) (av/bstate-bud-st st1) (av/bstate-fpcr-dirty st1)
-                      (av/bstate-saw-ring-wr st1) (av/bstate-saw-prod-pub st1) (av/bstate-saw-evs-wr st1)
-                      (av/bstate-saw-cons-pub st1) (av/bstate-saw-pos-pub st1) (av/bstate-saw-init-pub st1))))
+      (av/bstate-with-nz-used (av/bstate-with-regs st1 rs) t)))
 
   ;; Step logical register instruction (`orr`/`and`/`bic`), handling 32-bit zero-extension (`AVRange32` -> `AVRange`), FPCR mask/clear provenance, and `ev_idx` -> `head_idx` copies.
   (def- step-log-reg ((st av/BState) (sf i64) (opc i64) (nb i64) (rd i64) (rn i64) (rm i64)) -> av/BState
@@ -744,21 +709,9 @@
                (cons st o)
                (cons st (obs-err o (cat (av/auditctx-nm ctx) ": msr fpsr with unverified value at #" (str pc))))))
             ((equal v (av/AVSym (av/S-FPCR-CLEAN)))
-             (cons (av/make-BState regs (av/bstate-slots st) (av/bstate-reg-src st)
-                                   (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                                   (av/bstate-fr-adm st) (av/bstate-vec-rem st) (av/bstate-seg-ok st)
-                                   (av/bstate-ev-ok st) (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-bud-st st) t
-                                   (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
-                                   (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))
-                   o))
+             (cons (av/bstate-with-fpcr-dirty st t) o))
             ((equal v (av/AVSym (av/S-FPCR)))
-             (cons (av/make-BState regs (av/bstate-slots st) (av/bstate-reg-src st)
-                                   (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                                   (av/bstate-fr-adm st) (av/bstate-vec-rem st) (av/bstate-seg-ok st)
-                                   (av/bstate-ev-ok st) (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-bud-st st) nil
-                                   (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
-                                   (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))
-                   o))
+             (cons (av/bstate-with-fpcr-dirty st nil) o))
             (t (cons st (obs-err o (cat (av/auditctx-nm ctx) ": msr fpcr with unverified/clobbered value at #" (str pc))))))))))
 
   ;; Step one decoded `A64Insn` at `pc`, updating `BState` and `Obs`.
@@ -766,7 +719,7 @@
                    (st av/BState) (o Obs)) -> (pair av/BState Obs)
     (let ((regs (av/bstate-regs st)))
       (match ins
-        ((dec/AINop) (cons st o))
+        ((or (dec/AINop) (dec/AIVecPure _) (dec/AIPair _ _ _ _ _ _ _)) (cons st o))
         ((dec/AIMovImm kd sf rd im hw)
          (let* ((nv (cond
                       ((fx= kd 0) (if (fx<= hw 2) (av/AVConst (fxshl im (fx* hw 16))) (av/AVTop)))
@@ -785,17 +738,12 @@
                 (st1b (if (and (fx= rd 26) (equal nv (av/AVConst 0))
                                (aval-in-bud-p (av/slot-get (av/bstate-slots st1) 168 4)
                                               (ir/kernel-budget-e (sc/program-kernel (av/auditctx-prog ctx)))))
-                        (st-with-bud st1 1) st1))
+                        (av/bstate-with-bud-st st1 1) st1))
                 (st2 (if (and (fx= rd 2) (av/bstate-vec-rem st1b))
-                       (av/make-BState (av/bstate-regs st1b) (av/bstate-slots st1b) (av/bstate-reg-src st1b)
-                                       (av/bstate-nz st1b) (av/bstate-nz-used st1b) (av/bstate-nz-pure st1b)
-                                       (av/bstate-fr-adm st1b) nil (av/bstate-seg-ok st1b) (av/bstate-ev-ok st1b)
-                                       (av/bstate-ge-lhs st1b) (av/bstate-ge-rhs st1b) (av/bstate-bud-st st1b) (av/bstate-fpcr-dirty st1b)
-                                       (av/bstate-saw-ring-wr st1b) (av/bstate-saw-prod-pub st1b) (av/bstate-saw-evs-wr st1b)
-                                       (av/bstate-saw-cons-pub st1b) (av/bstate-saw-pos-pub st1b) (av/bstate-saw-init-pub st1b))
+                       (av/bstate-with-vec-rem st1b nil)
                        st1b)))
            (cons st2 o)))
-        ((dec/AIAdrp rd _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
+        ((or (dec/AIAdrp rd _) (dec/AIMulHiLong _ rd _ _)) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
         ((dec/AIAddSubImm sf op sb rd rn im sh)
           (if-some (sym (map-get relmap pc))
             (let ((sz (or (map-get (av/auditctx-ro-syms ctx) sym) 0)))
@@ -816,7 +764,7 @@
                 (st-set-nz ctx st o rs1 rd (if (fx= op 1) (av/NZCmp sf rn vn -1 (av/AVConst imm)) (av/NZOther))
                            (fx= rd (enc/REG-ZR)) pc)
                 (let ((st1 (st-regs-wr st rs1 rd)))
-                  (cons (if bud-dec (st-with-bud st1 (fx+ 4000 rd)) st1) o))))))
+                  (cons (if bud-dec (av/bstate-with-bud-st st1 (fx+ 4000 rd)) st1) o))))))
         ((dec/AIAddSubReg sf op sb rd rn rm lsl)
          (let* ((vn (av/reg-get regs rn))
                 (vm (av/reg-get regs rm))
@@ -830,8 +778,8 @@
            (if (fx= sb 1)
              (let ((sr (st-set-nz ctx st o rs1 rd (if (and (fx= op 1) (fx= lsl 0)) (av/NZCmp sf rn vn rm vm) (av/NZOther))
                                   (fx= rd (enc/REG-ZR)) pc)))
-               (cons (st-with-bud (car sr) (cdr bp)) (cdr sr)))
-             (cons (st-with-bud (st-regs-wr st rs1 rd) (cdr bp)) o))))
+               (cons (av/bstate-with-bud-st (car sr) (cdr bp)) (cdr sr)))
+             (cons (av/bstate-with-bud-st (st-regs-wr st rs1 rd) (cdr bp)) o))))
         ((dec/AILogReg sf opc nb rd rn rm) (cons (step-log-reg st sf opc nb rd rn rm) o))
         ((dec/AIAndImmMask _ rd _ k)
          (cons (st-regs-wr st (av/reg-set regs rd (if (fx<= k 30) (av/AVRange 0 (fx- (fxshl 1 k) 1) 1 1) (av/AVTop))) rd) o))
@@ -867,11 +815,8 @@
            (cons (st-use-nz st regs -1) o1)))
         ((dec/AIDp2 sf _ rd _ _) (cons (st-regs-wr st (av/reg-set regs rd (if (fx= sf 0) (u32-top) (av/AVTop))) rd) o))
         ((dec/AIClz _ rd _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVRange 0 64 1 0)) rd) o))
-        ((dec/AIMulHiLong _ rd _ _) (cons (st-regs-wr st (av/reg-set regs rd (av/AVTop)) rd) o))
         ((dec/AIFpToGpr sf rd _) (cons (st-regs-wr st (av/reg-set regs rd (if (fx= sf 0) (u32-top) (av/AVTop))) rd) o))
         ((dec/AISysFp is-msr is-fpsr rt) (step-sys-fp ctx st o is-msr is-fpsr rt pc))
-        ((dec/AIVecPure _) (cons st o))
-        ((dec/AIPair _ _ _ _ _ _ _) (cons st o))
         ((dec/AILdrStrImm is-ld is-fp nb rt rn boff)
          (step-mem ctx st o is-ld is-fp nb rt (fx= rn (enc/REG-SP)) (av/reg-get regs rn) boff pc))
         ((dec/AILdrStrReg is-ld is-fp nb rt rn rm)
@@ -946,14 +891,11 @@
                          (Obs-host-pos-wr o1) (Obs-host-data-rd o1) (Obs-host-coeffs-rd o1) (Obs-host-evs-rd o1)
                          (Obs-saw-tbl-wr o1) (Obs-saw-bk-wr o1) (Obs-saw-param-wr o1)))
            (st0 (if is-st st (st-regs-wr st (av/reg-set regs rt (u32-top)) rt)))
-           (st1 (av/make-BState (av/bstate-regs st0) (av/bstate-slots st0) (av/bstate-reg-src st0)
-                                (av/bstate-nz st0) (av/bstate-nz-used st0) (av/bstate-nz-pure st0)
-                                (av/bstate-fr-adm st0) (av/bstate-vec-rem st0)
-                                (av/bstate-seg-ok st0) (av/bstate-ev-ok st0)
-                                (av/bstate-ge-lhs st0) (av/bstate-ge-rhs st0) (av/bstate-bud-st st0) (av/bstate-fpcr-dirty st0)
-                                (av/bstate-saw-ring-wr st0) (or (av/bstate-saw-prod-pub st0) p-st)
-                                (av/bstate-saw-evs-wr st0) (or (av/bstate-saw-cons-pub st0) c-st)
-                                (or (av/bstate-saw-pos-pub st0) q-st) (av/bstate-saw-init-pub st0))))
+           (st1 (av/bstate-with-saw-pos-pub
+                  (av/bstate-with-saw-cons-pub
+                    (av/bstate-with-saw-prod-pub st0 (or (av/bstate-saw-prod-pub st0) p-st))
+                    (or (av/bstate-saw-cons-pub st0) c-st))
+                  (or (av/bstate-saw-pos-pub st0) q-st))))
       (cons st1 o2)))
 
   ;; ---- Branch Edge Refinement ----
@@ -1047,13 +989,7 @@
            (let* ((off (fx- -2 src))
                   (old (map-get (av/bstate-slots st) off))
                   (w (if (null old) 4 (av/slotval-width old))))
-             (av/make-BState nr (av/slot-write (av/bstate-slots st) off w nv) (av/bstate-reg-src st)
-                             (av/bstate-nz st) (av/bstate-nz-used st) (av/bstate-nz-pure st)
-                             (av/bstate-fr-adm st) (av/bstate-vec-rem st)
-                             (av/bstate-seg-ok st) (av/bstate-ev-ok st)
-                             (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-bud-st st) (av/bstate-fpcr-dirty st)
-                             (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
-                             (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))))
+             (av/bstate-with-slots (av/bstate-with-regs st nr) (av/slot-write (av/bstate-slots st) off w nv))))
           (t (st-regs st nr))))))
 
   ;; Set `seg-ok`, `ev-ok`, or `(ge-lhs, ge-rhs)` relational fact on `st`.
@@ -1154,7 +1090,7 @@
                    (let* ((st1 (st-with-rel st (av/bstate-seg-ok st) (av/bstate-ev-ok st) lreg rreg))
                           (st2 (if (and (fx= sf 0) (bud-inv-ok-p (av/bstate-bud-st st1))
                                         (equal (map-get (av/bstate-reg-src st1) lreg) -170))
-                                 (st-with-bud st1 (fx+ 1000 (fx+ (fx* lreg 32) rreg)))
+                                 (av/bstate-with-bud-st st1 (fx+ 1000 (fx+ (fx* lreg 32) rreg)))
                                  st1)))
                      (cons st2 o)))
                   ;; Non-strict `<= hb` refinement: `b.hi` fallthrough (`lreg <= rval`, e.g. `gr <= G`, `gr <= avail`)
@@ -1188,13 +1124,7 @@
              ((and nz (not taken-p) (match rv ((av/AVConst c) (not (fx= c 0))) (_ nil))) (cons nil o))
              ;; `cbz S-FPCR-MASK, l_skip` taken proves caller FPCR had zero cleared bits -> `fpcr-dirty` cleared!
              ((and (not nz) taken-p (equal rv (av/AVSym (av/S-FPCR-MASK))))
-              (cons (av/make-BState regs (av/bstate-slots st) (av/bstate-reg-src st) (av/bstate-nz st)
-                                    (av/bstate-nz-used st) (av/bstate-nz-pure st) (av/bstate-fr-adm st)
-                                    (av/bstate-vec-rem st) (av/bstate-seg-ok st) (av/bstate-ev-ok st)
-                                    (av/bstate-ge-lhs st) (av/bstate-ge-rhs st) (av/bstate-bud-st st) nil
-                                    (av/bstate-saw-ring-wr st) (av/bstate-saw-prod-pub st) (av/bstate-saw-evs-wr st)
-                                    (av/bstate-saw-cons-pub st) (av/bstate-saw-pos-pub st) (av/bstate-saw-init-pub st))
-                    o))
+              (cons (av/bstate-with-fpcr-dirty st nil) o))
              (nonzero-edge
               (match rv
                 ((av/AVRange 0 hi stp kd)
@@ -1254,9 +1184,7 @@
                  (hdrs (cfg/cfginfo-loop-hdrs ci))
                  ;; Branch target edge (if branch)
                  (tgt-opt (match last-ins
-                            ((dec/AIB wd) (fx+ last-pc wd))
-                            ((dec/AIBCond _ wd) (fx+ last-pc wd))
-                            ((dec/AICbz _ _ _ wd) (fx+ last-pc wd))
+                            ((or (dec/AIB wd) (dec/AIBCond _ wd) (dec/AICbz _ _ _ wd)) (fx+ last-pc wd))
                             (_ nil)))
                  (has-fall (match last-ins ((dec/AIB _) nil) ((dec/AIRet _) nil) (_ (fx< e-pc (cfg/cfginfo-n ci)))))
                  (rt (if-some (tgt-pc tgt-opt)

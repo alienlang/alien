@@ -11,7 +11,6 @@
     try-emit-gemv-for)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.a64_enc :as enc)
@@ -374,10 +373,6 @@
             (parse-xcorr-steps env vn xnm want-st (cdr ss) iv co fu (cons r seen) (cons gs acc))))
         nil)))
 
-  ;; Collect accumulator register numbers from `gs` into `acc`.
-  (def- collect-step-regs ((gs (list es/GemvStep)) (acc (list i64))) -> (list i64)
-    (if (null gs) acc (collect-step-regs (cdr gs) (cons (es/GemvStep-reg (car gs)) acc))))
-
   ;; Verify `lo` and `hi` step lists share identical regions, `inv`, `fused`, and `hi.coff == lo.coff + 4`.
   (def- pair-steps-match-p ((lo (list es/GemvStep)) (hi (list es/GemvStep))) -> bool
     (cond
@@ -432,7 +427,7 @@
                     (let* ((sp (es/split-n-stmts rest (fxshr (len rest) 1) nil))
                            (lo (parse-xcorr-steps env vn x0 8 (car sp) nil -1 -1 nil nil))
                            (hi (if (null lo) nil
-                                 (parse-xcorr-steps env vn x1 8 (cdr sp) nil -1 -1 (collect-step-regs lo nil) nil))))
+                                 (parse-xcorr-steps env vn x1 8 (cdr sp) nil -1 -1 (es/gemv-regs lo nil) nil))))
                       (if (or (null lo) (null hi) (not (pair-steps-match-p lo hi)))
                         nil
                         (if-some (b1 (emit-xcorr4-setup b p lo t eval-ix-fn))

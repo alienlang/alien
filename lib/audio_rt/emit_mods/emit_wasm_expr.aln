@@ -8,7 +8,8 @@
   (export
     Scr make-scr scr-i0 scr-i1 scr-i2 scr-l0 scr-l1 scr-f0 scr-f1 scr-d0 scr-d1 scr-v0 scr-v1
     Pool make-pool pool-next pool-types pool-scr pool-env pool-ins pool-outs pool-dcur pool-dwr pool-si
-    pool-new pool-new-opts pool-alloc pool-free pool-bind pool-lookup pool-finish-locals pool-zv emit-pool-const-init!
+    pool-new pool-new-opts pool-alloc pool-alloc-n pool-free pool-bind pool-lookup pool-finish-locals pool-zv
+    emit-pool-const-init! emit-zero-f32-locals!
     ir-ty-to-wt proven-align
     emit-clamp-i32! emit-iexpr! emit-expr! emit-stmts emit-hoist-stmts emit-hoist-stmts-with-env
     emit-inlined-body-with-env emit-inlined-body-with-env-nn emit-inlined-body-with-env-dcur
@@ -21,6 +22,7 @@
   (import audio_rt.emit_common :as ec)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.opt_licm :as opt)
+  (import audio_rt.regalloc_common :as rc)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_layout :as wl)
 
@@ -59,17 +61,13 @@
   (def pool-dwr ((pl Pool)) -> (list (pair str i64)) (PoolRec-dwr pl))
   (def pool-si ((pl Pool)) -> i64 (PoolRec-si pl))
 
-  ;; Remove `nm` from string list `xs`.
-  (def- remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str) (ec/remove-str xs nm acc))
-
   ;; Map an ADSP IR value type to its WebAssembly value type byte.
   (def ir-ty-to-wt ((ty ir/Ty)) -> i64
     (match ty
       ((ir/TF32) (we/WT-F32))
       ((ir/TF64) (we/WT-F64))
-      ((ir/TI32) (we/WT-I32))
+      ((or (ir/TI32) (ir/TMask)) (we/WT-I32))
       ((ir/TI64) (we/WT-I64))
-      ((ir/TMask) (we/WT-I32))
       (_ (we/WT-V128))))
 
   ;; Create a fresh local pool starting right after `n-params` parameter locals, pre-allocating 11 scratch locals
@@ -117,7 +115,7 @@
                      (we/sb-lset! (we/sb-f32-c!
                        (we/sb-lset! (we/sb-f32-c! sb 1065353216) (ConstLocs-f1 cl))
                        1056964608) (ConstLocs-fh cl))
-                     (F32-MAX-BITS)) (ConstLocs-fm cl))
+                     (ec/F32-MAX-BITS)) (ConstLocs-fm cl))
                    226492416) (ConstLocs-slo cl))
                  1912602624) (ConstLocs-ssp cl))))
           (if (fx< (ConstLocs-vlo cl) 0) s1
@@ -138,7 +136,7 @@
         ((and (fx= bits 0) (fx>= (ConstLocs-zf cl) 0)) (we/sb-lget! sb (ConstLocs-zf cl)))
         ((and (fx= bits 1065353216) (fx>= (ConstLocs-f1 cl) 0)) (we/sb-lget! sb (ConstLocs-f1 cl)))
         ((and (fx= bits 1056964608) (fx>= (ConstLocs-fh cl) 0)) (we/sb-lget! sb (ConstLocs-fh cl)))
-        ((and (fx= bits (F32-MAX-BITS)) (fx>= (ConstLocs-fm cl) 0)) (we/sb-lget! sb (ConstLocs-fm cl)))
+        ((and (fx= bits (ec/F32-MAX-BITS)) (fx>= (ConstLocs-fm cl) 0)) (we/sb-lget! sb (ConstLocs-fm cl)))
         (t (we/sb-f32-c! sb bits)))))
 
   ;; Allocate one local of WebAssembly value type `wt` (reusing a freed slot when available).
@@ -146,23 +144,29 @@
     (let ((fl (or (map-get (PoolRec-freep pl) wt) nil)))
       (if (not (null fl))
         (cons (car fl)
-              (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
-                            (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                            (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cdr fl))
-                            (PoolRec-nn-f32 pl) (PoolRec-bfin pl) (PoolRec-safe-ins pl) (PoolRec-clocs pl)))
+              (PoolRec-with-freep pl (map-put (PoolRec-freep pl) wt (cdr fl))))
         (let ((idx (pool-next pl)))
           (cons idx (make-PoolRec (fx+ idx 1) (cons wt (pool-types pl)) (pool-scr pl) (pool-env pl)
                                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
                                   (PoolRec-nonneg pl) (PoolRec-freep pl)
                                   (PoolRec-nn-f32 pl) (PoolRec-bfin pl) (PoolRec-safe-ins pl) (PoolRec-clocs pl)))))))
 
+  ;; Allocate `n` locals of value type `wt` from `pl`, returning `(indices . pl2)`.
+  (def pool-alloc-n ((pl Pool) (wt i64) (n i64) (acc (list i64))) -> (pair (list i64) Pool)
+    (if (fx<= n 0)
+      (cons (reverse acc) pl)
+      (let ((ap (pool-alloc pl wt)))
+        (pool-alloc-n (cdr ap) wt (fx- n 1) (cons (car ap) acc)))))
+
+  ;; Zero-initialize the f32 locals `ls`.
+  (def emit-zero-f32-locals! ((sb !strbuf) (ls (list i64))) -> !strbuf
+    (if (null ls) sb
+      (emit-zero-f32-locals! (we/sb-lset! (we/sb-f32-c! sb 0) (car ls)) (cdr ls))))
+
   ;; Return local `idx` of type `wt` to `pl`'s free-list for reuse in later blocks/statements.
   (def pool-free ((pl Pool) (wt i64) (idx i64)) -> Pool
     (let ((fl (or (map-get (PoolRec-freep pl) wt) nil)))
-      (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
-                    (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                    (PoolRec-nonneg pl) (map-put (PoolRec-freep pl) wt (cons idx fl))
-                    (PoolRec-nn-f32 pl) (PoolRec-bfin pl) (PoolRec-safe-ins pl) (PoolRec-clocs pl))))
+      (PoolRec-with-freep pl (map-put (PoolRec-freep pl) wt (cons idx fl)))))
 
   ;; Release a list of `(pair wt idx)` locals back onto `pl`'s free-lists.
   (def- pool-free-pairs ((pl Pool) (xs (list (pair i64 i64)))) -> Pool
@@ -170,31 +174,16 @@
 
   ;; Bind lexical IR variable `name` to local index `idx` in `pl` (clearing `name` from `nonneg`).
   (def pool-bind ((pl Pool) (name str) (idx i64)) -> Pool
-    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
-                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (remove-str (PoolRec-nonneg pl) name nil) (PoolRec-freep pl)
-                  (PoolRec-nn-f32 pl) (PoolRec-bfin pl) (PoolRec-safe-ins pl) (PoolRec-clocs pl)))
+    (PoolRec-with-nonneg (PoolRec-with-env pl (cons (cons name idx) (pool-env pl)))
+                         (ec/remove-str (PoolRec-nonneg pl) name nil)))
 
   ;; Bind non-negative `SFor`/`SLoopExit` loop counter `name` to local index `idx` in `pl`.
   (def- pool-bind-nonneg ((pl Pool) (name str) (idx i64)) -> Pool
-    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
-                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (cons name (PoolRec-nonneg pl)) (PoolRec-freep pl)
-                  (PoolRec-nn-f32 pl) (PoolRec-bfin pl) (PoolRec-safe-ins pl) (PoolRec-clocs pl)))
+    (PoolRec-with-nonneg (PoolRec-with-env pl (cons (cons name idx) (pool-env pl))) (cons name (PoolRec-nonneg pl))))
 
   ;; Update straight-line non-NaN `TF32` (`nn`) and finite-bitcast `TI32` (`bf`) facts on `pl` (preserving `safe-ins`).
   (def- pool-with-facts ((pl Pool) (nn (map str bool)) (bf (map str bool))) -> Pool
-    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (pool-env pl)
-                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
-                  (PoolRec-nonneg pl) (PoolRec-freep pl) nn bf (PoolRec-safe-ins pl) (PoolRec-clocs pl)))
-
-  ;; Shared IEEE-754 sentinel bit constants from `audio_rt.emit_common`.
-  (def- F32-QNAN-BITS () -> i64 (ec/F32-QNAN-BITS))
-  (def- F64-QNAN-BITS () -> int (ec/F64-QNAN-BITS))
-  (def- F32-FLUSH-BITS () -> i64 (ec/F32-FLUSH-BITS))
-  (def- F64-FLUSH-BITS () -> int (ec/F64-FLUSH-BITS))
-  (def- F32-MAX-BITS () -> i64 (ec/F32-MAX-BITS))
-  (def- F64-MAX-BITS () -> int (ec/F64-MAX-BITS))
+    (PoolRec-with-bfin (PoolRec-with-nn-f32 pl nn) bf))
 
   ;; Lookup lexical IR variable `name` in `pl`, raising on an unbound variable.
   (def pool-lookup ((pl Pool) (name str)) -> i64
@@ -221,9 +210,8 @@
   ;; Guaranteed byte-alignment divisor of `eb * idx` (up to 16), purely from `idx` structure.
   (def- iexpr-byte-align ((e ir/IExpr) (eb i64)) -> i64
     (match e
-      ((ir/IConst c) (pow2-div (* c eb) 16))
+      ((or (ir/IConst c) (ir/IMulc c _)) (pow2-div (* c eb) 16))
       ((ir/IAdd a b) (imin (iexpr-byte-align a eb) (iexpr-byte-align b eb)))
-      ((ir/IMulc c _) (pow2-div (* c eb) 16))
       (_ (pow2-div eb 16))))
 
   ;; Log2 of power-of-two `a` in {1, 2, 4, 8, 16}.
@@ -233,8 +221,7 @@
   ;; Proven WebAssembly alignment immediate (`log2(bytes)`) for accessing `ty` at `addr + idx * eb`.
   (def proven-align ((ty ir/Ty) (addr i64) (idx ir/IExpr) (eb i64)) -> i64
     (let* ((nat (match ty
-                  ((ir/TF32) 4) ((ir/TF64) 8) ((ir/TI32) (if (fx= eb 2) 2 4)) ((ir/TI64) 8)
-                  ((ir/TMask) 4) (_ 16)))
+                  ((or (ir/TF32) (ir/TMask)) 4) ((ir/TF64) 8) ((ir/TI32) (if (fx= eb 2) 2 4)) ((ir/TI64) 8) (_ 16)))
            (ba (pow2-div addr 16))
            (ia (iexpr-byte-align idx eb)))
       (log2-pow2 (imin nat (imin ba ia)))))
@@ -365,8 +352,8 @@
   ;; Emit canonical NaN replacement for `ty` consuming value on top of stack.
   (def- emit-canon! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let ((sc (pool-scr pl))
-          (q32 (F32-QNAN-BITS))
-          (q64 (F64-QNAN-BITS)))
+          (q32 (ec/F32-QNAN-BITS))
+          (q64 (ec/F64-QNAN-BITS)))
       (match ty
         ((ir/TF32)
          (let ((ta (scr-f0 sc)))
@@ -428,8 +415,8 @@
   (def- emit-flush! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let ((sc (pool-scr pl))
           (cl (PoolRec-clocs pl))
-          (fl32 (F32-FLUSH-BITS))
-          (fl64 (F64-FLUSH-BITS)))
+          (fl32 (ec/F32-FLUSH-BITS))
+          (fl64 (ec/F64-FLUSH-BITS)))
       (match ty
         ((ir/TF32)
          (let ((ta (scr-f0 sc)))
@@ -757,8 +744,8 @@
   ;; Emit finite guard `|s| <= MAX ? s : r` (with `s` and `r` already on stack).
   (def- emit-guard! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let ((sc (pool-scr pl))
-          (m32 (F32-MAX-BITS))
-          (m64 (F64-MAX-BITS)))
+          (m32 (ec/F32-MAX-BITS))
+          (m64 (ec/F64-MAX-BITS)))
       (match ty
         ((ir/TF32)
          (let ((ta (scr-f0 sc)) (tb (scr-f1 sc)))
@@ -854,9 +841,7 @@
   ;; True when `e` is a pure leaf that never touches scratch locals (`f0`/`d0`/`v0`) during `emit-expr!`.
   (def- scratch-free-leaf-p ((e ir/Expr)) -> bool
     (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XVar _) t)
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XVar _)) t)
       ((ir/XSplat ty a)
        (and (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2)))
             (match a ((ir/XF32 _) t) ((ir/XF64 _) t) ((ir/XVar _) t) (_ nil))))
@@ -890,12 +875,6 @@
            (we/sb-simd! (we/sb-simd! (we/sb-lget! (we/sb-lget! sb2 va) va) (we/SIMD-F64X2-EQ))
                         (we/SIMD-V128-BITSELECT))))
         (_ sb))))
-
-  ;; True when `e` is exact IEEE `+2.0` for float/vector type `ty`.
-  (def- const-two-p ((ty ir/Ty) (e ir/Expr)) -> bool (ec/const-two-p ty e))
-
-  ;; If `e` is `denan(x, fb)` = `XSelect ty (XFCmp FEq ty x x) x fb` with `fb` bit-identical to `bound`, return `x`, else `nil`.
-  (def- denan-match-bound ((ty ir/Ty) (e ir/Expr) (bound ir/Expr)) -> (? ir/Expr) (ec/denan-match-bound ty e bound))
 
   ;; Emit fused 0-ULP `pmax(denan(x, b), b)` or `pmin(denan(x, b), b)` for finite non-NaN leaf `b`. For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
   (def- emit-pm-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
@@ -936,8 +915,8 @@
                      (op ir/FBin) (ty ir/Ty) (a ir/Expr) (b ir/Expr)) -> !strbuf
     (let ((sc (pool-scr pl)))
       (cond
-        ((and (equal op (ir/FMul)) (or (const-two-p ty a) (const-two-p ty b)))
-         (let ((x (if (const-two-p ty a) b a)))
+        ((and (equal op (ir/FMul)) (or (ec/const-two-p ty a) (ec/const-two-p ty b)))
+         (let ((x (if (ec/const-two-p ty a) b a)))
            (match ty
              ((ir/TF32)
               (let (((s1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) (scr-f0 sc))))
@@ -952,21 +931,21 @@
               (let (((s1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) (scr-v0 sc))))
                 (we/sb-simd! (we/sb-lget! s1 (scr-v0 sc)) (we/SIMD-F64X2-ADD))))
              (_ (emit-fbin! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) pl op ty)))))
-        ((and (equal op (ir/FPmax)) (not (null (es/finite-float-lit ty b))) (not (null (denan-match-bound ty a b))))
-         (emit-pm-denan! sb p wml pl ty (or (denan-match-bound ty a b) a) b t))
-        ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b))) (not (null (denan-match-bound ty a b))))
-         (emit-pm-denan! sb p wml pl ty (or (denan-match-bound ty a b) a) b nil))
+        ((and (equal op (ir/FPmax)) (not (null (es/finite-float-lit ty b))) (not (null (ec/denan-match-bound ty a b))))
+         (emit-pm-denan! sb p wml pl ty (or (ec/denan-match-bound ty a b) a) b t))
+        ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b))) (not (null (ec/denan-match-bound ty a b))))
+         (emit-pm-denan! sb p wml pl ty (or (ec/denan-match-bound ty a b) a) b nil))
         ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b)))
               (match a
                 ((ir/XFBin (ir/FPmax) pty pa plo)
                  (and (equal pty ty)
                       (not (null (es/finite-float-lit ty plo)))
                       (not (f64> (or (es/finite-float-lit ty plo) 0.0) (or (es/finite-float-lit ty b) 0.0)))
-                      (not (null (denan-match-bound ty pa b)))))
+                      (not (null (ec/denan-match-bound ty pa b)))))
                 (_ nil)))
          (match a
            ((ir/XFBin (ir/FPmax) _ pa plo)
-            (emit-pm-denan! sb p wml pl ty (ir/XFBin (ir/FPmax) ty (or (denan-match-bound ty pa b) pa) plo) b nil))
+            (emit-pm-denan! sb p wml pl ty (ir/XFBin (ir/FPmax) ty (or (ec/denan-match-bound ty pa b) pa) plo) b nil))
            (_ sb)))
         ((and (equal ty (ir/TF32)) (or (equal op (ir/FPmin)) (equal op (ir/FPmax))) (scratch-free-leaf-p b))
          (emit-f32-pm-leaf! sb p wml pl a b (equal op (ir/FPmin))))
@@ -1013,8 +992,7 @@
             (match a
               ((ir/XGuard _ inner rst)
                (let ((is-z (match rst
-                             ((ir/XF32 b) (fx= b 0))
-                             ((ir/XSplat _ (ir/XF32 b)) (fx= b 0))
+                             ((or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b))) (fx= b 0))
                              (_ nil))))
                  (cond
                    ((and is-z (equal ty (ir/TF32)) (wasm-safe-in-p (PoolRec-safe-ins pl) inner))
@@ -1193,86 +1171,6 @@
 
   ;; ---- Structured Last-Use Analysis for Typed Local Recycling ----
 
-  ;; Record rightmost use of `nm` at statement index `idx`.
-  (def- w-rec-use ((acc (map str i64)) (nm str) (idx i64)) -> (map str i64)
-    (if-some (prev (map-get acc nm))
-      (if (fx> idx prev) (map-put acc nm idx) acc)
-      (map-put acc nm idx)))
-
-  ;; Record `IExpr` variable uses not in `sh` at `idx`.
-  (def- w-ix-uses ((ix ir/IExpr) (idx i64) (sh (list str)) (acc (map str i64))) -> (map str i64)
-    (match ix
-      ((ir/IVar nm) (if (null (member nm sh)) (w-rec-use acc nm idx) acc))
-      ((ir/IAdd a b) (w-ix-uses b idx sh (w-ix-uses a idx sh acc)))
-      ((ir/IMulc _ a) (w-ix-uses a idx sh acc))
-      ((ir/IMask _ a) (w-ix-uses a idx sh acc))
-      ((ir/IClamp _ _ a) (w-ix-uses a idx sh acc))
-      (_ acc)))
-
-  ;; Record `Expr` variable uses not in `sh` at `idx`.
-  (def- w-ex-uses ((e ir/Expr) (idx i64) (sh (list str)) (acc (map str i64))) -> (map str i64)
-    (match e
-      ((ir/XVar nm) (if (null (member nm sh)) (w-rec-use acc nm idx) acc))
-      ((ir/XIdx ix) (w-ix-uses ix idx sh acc))
-      ((ir/XLoad _ _ ix) (w-ix-uses ix idx sh acc))
-      ((ir/XBlockIn _ ix) (w-ix-uses ix idx sh acc))
-      ((ir/XDelayRead _ d) (w-ex-uses d idx sh acc))
-      ((ir/XFBin _ _ a b) (w-ex-uses b idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XFUn _ _ a) (w-ex-uses a idx sh acc))
-      ((ir/XFma _ a b c) (w-ex-uses c idx sh (w-ex-uses b idx sh (w-ex-uses a idx sh acc))))
-      ((ir/XFCmp _ _ a b) (w-ex-uses b idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XIBin _ _ a b) (w-ex-uses b idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XIUn _ _ a) (w-ex-uses a idx sh acc))
-      ((ir/XICmp _ _ a b) (w-ex-uses b idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XSelect _ m a b) (w-ex-uses b idx sh (w-ex-uses a idx sh (w-ex-uses m idx sh acc))))
-      ((ir/XGuard _ a r) (w-ex-uses r idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XCvt _ _ _ a) (w-ex-uses a idx sh acc))
-      ((ir/XSplat _ a) (w-ex-uses a idx sh acc))
-      ((ir/XExtract _ _ a) (w-ex-uses a idx sh acc))
-      ((ir/XInsert _ _ a v) (w-ex-uses v idx sh (w-ex-uses a idx sh acc)))
-      ((ir/XHadd _ a) (w-ex-uses a idx sh acc))
-      (_ acc)))
-
-  ;; Record nested statement uses not in `sh` attributed to outer index `idx`.
-  (def- w-nest-uses ((ss (list ir/Stmt)) (idx i64) (sh (list str)) (acc (map str i64))) -> (map str i64)
-    (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ e) (w-nest-uses (cdr ss) idx (cons nm sh) (w-ex-uses e idx sh acc)))
-        ((ir/SSet nm e)
-         (let ((a1 (w-ex-uses e idx sh acc)))
-           (w-nest-uses (cdr ss) idx sh (if (null (member nm sh)) (w-rec-use a1 nm idx) a1))))
-        ((ir/SStore _ _ ix v) (w-nest-uses (cdr ss) idx sh (w-ex-uses v idx sh (w-ix-uses ix idx sh acc))))
-        ((ir/SIf c th el) (w-nest-uses (cdr ss) idx sh (w-nest-uses el idx sh (w-nest-uses th idx sh (w-ex-uses c idx sh acc)))))
-        ((ir/SFor vn _ b) (w-nest-uses (cdr ss) idx sh (w-nest-uses b idx (cons vn sh) acc)))
-        ((ir/SLoopExit vn _ ex b)
-         (let ((sh1 (cons vn sh))) (w-nest-uses (cdr ss) idx sh (w-nest-uses b idx sh1 (w-ex-uses ex idx sh1 acc)))))
-        ((ir/SOut _ e) (w-nest-uses (cdr ss) idx sh (w-ex-uses e idx sh acc)))
-        ((ir/SDelayWrite _ v) (w-nest-uses (cdr ss) idx sh (w-ex-uses v idx sh acc))))))
-
-  ;; Backward pass computing `def-idx -> last-use-idx` for every `SLet` in `ss`.
-  (def- w-scan-back ((rev (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (map i64 i64))) -> (map i64 i64)
-    (if (null rev) defs
-      (let* ((st (car rev))
-             (defs1 (match st
-                      ((ir/SLet nm _ _)
-                       (let ((lu (or (map-get live nm) idx)))
-                         (map-put defs idx (if (fx> lu idx) lu idx))))
-                      (_ defs)))
-             (live1 (match st
-                      ((ir/SLet nm _ e) (w-ex-uses e idx nil (map-put live nm -1)))
-                      ((ir/SSet nm e) (w-ex-uses e idx nil (w-rec-use live nm idx)))
-                      ((ir/SStore _ _ ix v) (w-ex-uses v idx nil (w-ix-uses ix idx nil live)))
-                      ((ir/SIf c th el) (w-nest-uses el idx nil (w-nest-uses th idx nil (w-ex-uses c idx nil live))))
-                      ((ir/SFor vn _ b) (w-nest-uses b idx (list vn) live))
-                      ((ir/SLoopExit vn _ ex b) (w-nest-uses b idx (list vn) (w-ex-uses ex idx (list vn) live)))
-                      ((ir/SOut _ e) (w-ex-uses e idx nil live))
-                      ((ir/SDelayWrite _ v) (w-ex-uses v idx nil live)))))
-        (w-scan-back (cdr rev) (fx- idx 1) live1 defs1))))
-
-  ;; Compute `def-idx -> last-use-idx` map for `ss`.
-  (def- w-last-use ((ss (list ir/Stmt))) -> (map i64 i64)
-    (w-scan-back (reverse ss) (fx- (len ss) 1) (map) (map)))
-
   ;; Schedule `(pair wt idx)` to be freed right after statement `lu`.
   (def- w-sched-free ((pf (map i64 (list (pair i64 i64)))) (lu i64) (p (pair i64 i64)))
       -> (map i64 (list (pair i64 i64)))
@@ -1281,7 +1179,7 @@
   ;; Emit a list of IR statements with optional dead-local recycling (`recycle`).
   (def- emit-stmts-rec ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (ss (list ir/Stmt)) (recycle bool))
       -> (pair str Pool)
-    (let ((lu (if recycle (w-last-use ss) (map))))
+    (let ((lu (if recycle (rc/compute-last-use ss) (map))))
       (emit-stmts-loop p wml pl ss 0 recycle lu (map) nil)))
 
   ;; Emit a list of IR statements returning `(encoded-bytes . updated-pool)` (with recycling enabled).
@@ -1424,12 +1322,8 @@
         (if (fx>= promo-lc 0)
           (let* ((ap2 (pool-alloc pl (we/WT-I32)))
                  (lw (car ap2)) (pl2 (cdr ap2))
-                 (pl3 (make-PoolRec (pool-next pl2) (pool-types pl2) (pool-scr pl2) (pool-env pl2)
-                                    (pool-ins pl2) (pool-outs pl2)
-                                    (map-put (pool-dcur pl2) ln promo-lc)
-                                    (cons (cons ln lw) (pool-dwr pl2))
-                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2)
-                                    (PoolRec-nn-f32 pl2) (PoolRec-bfin pl2) (PoolRec-safe-ins pl2) (PoolRec-clocs pl2)))
+                 (pl3 (PoolRec-with-dwr (PoolRec-with-dcur pl2 (map-put (pool-dcur pl2) ln promo-lc))
+                                        (cons (cons ln lw) (pool-dwr pl2))))
                  (bs (strbuf-to-str (we/sb-lset! (we/sb-i32-c! (strbuf-new 8) 0) lw))))
             (init-step-delays p wml pl3 (cdr lns) seg-dcur (cons bs acc) (cons lw tmps)))
           (let* ((di (es/delay-index (sc/program-delays p) ln 0))
@@ -1439,12 +1333,8 @@
                  (ap1 (pool-alloc pl (we/WT-I32))) (lc (car ap1))
                  (ap2 (pool-alloc (cdr ap1) (we/WT-I32))) (lw (car ap2))
                  (pl2 (cdr ap2))
-                 (pl3 (make-PoolRec (pool-next pl2) (pool-types pl2) (pool-scr pl2) (pool-env pl2)
-                                    (pool-ins pl2) (pool-outs pl2)
-                                    (map-put (pool-dcur pl2) ln lc)
-                                    (cons (cons ln lw) (pool-dwr pl2))
-                                    (pool-si pl2) (PoolRec-nonneg pl2) (PoolRec-freep pl2)
-                                    (PoolRec-nn-f32 pl2) (PoolRec-bfin pl2) (PoolRec-safe-ins pl2) (PoolRec-clocs pl2)))
+                 (pl3 (PoolRec-with-dwr (PoolRec-with-dcur pl2 (map-put (pool-dcur pl2) ln lc))
+                                        (cons (cons ln lw) (pool-dwr pl2))))
                  (bs (strbuf-to-str
                        (we/sb-lset!
                          (we/sb-i32-c!
