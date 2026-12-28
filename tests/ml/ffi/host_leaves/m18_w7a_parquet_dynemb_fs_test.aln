@@ -26,6 +26,7 @@
 
 (import ml.cabi_harness :as ch)
 (import sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -1251,7 +1252,8 @@
          (vg (sh/which "valgrind"))
          (rv (cond
                ((not (fx= (at rr 0) 0)) rr)
-               ((stringp vg) (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" "--track-origins=yes" exe "memcheck") ""))
+               ((stringp vg) (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                            (list "-q" "--error-exitcode=99" "--track-origins=yes" exe "memcheck")) ""))
                (t rr))))
     (if (and (chk! (cat "white-box build failed: " (at rc 2)) (fx= (at rc 0) 0))
              (chk! (cat "white-box run failed: " (at rr 1) (at rr 2))
@@ -1310,8 +1312,10 @@
                (vg (sh/which "valgrind"))
                (vok (if (or (not uok) (not (stringp vg)))
                       (if uok (progn (print "[SKIP] Valgrind Memcheck: valgrind not found") t) nil)
-                      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" exe) ""))
-                            (vhr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" hexe) "")))
+                      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                               (list "--error-exitcode=99" "--leak-check=full" "--quiet" exe)) ""))
+                            (vhr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                                (list "--error-exitcode=99" "--leak-check=full" "--quiet" hexe)) "")))
                         (if (and (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
                                        (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7A_ORACLE_OK")))
                                  (chk! (cat "Valgrind Memcheck rt_parquet_ops.h probe failed: " (at vhr 2))

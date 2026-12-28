@@ -12,6 +12,7 @@
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-bin))
@@ -1502,8 +1503,9 @@
                        (check! "GCC SSP harness" (s/contains (run! "GCC SSP harness" (list exe)) "IO_STEPS_OK 32"))
                        (print "[PASS] Gate 3: GCC SSP")))
                    (if (stringp vg)
-                     (let ((vr (sh/exec-cmd (list vg "-q" "--error-exitcode=99" "--track-fds=yes"
-                                                 "--leak-check=full" "--errors-for-leak-kinds=definite,possible" exe "quick") "")))
+                     (let ((vr (sh/exec-cmd (vgs/valgrind-argv vg tmp
+                                              (list "-q" "--error-exitcode=99" "--track-fds=yes"
+                                                    "--leak-check=full" "--errors-for-leak-kinds=definite,possible" exe "quick")) "")))
                        (check! (cat "Valgrind harness (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
                                (and (fx= (at vr 0) 0) (s/contains (at vr 1) "IO_STEPS_OK")
                                     (not (s/contains (at vr 2) "   at 0x"))))

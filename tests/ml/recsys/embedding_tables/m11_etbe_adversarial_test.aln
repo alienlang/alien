@@ -12,6 +12,7 @@
 ;;; Prints M11_ETBE_ADVERSARIAL_PASSED, or a [SKIP-SUITE] line without a CUDA GPU.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_recsys_test_helpers :only (relay-lines))
@@ -194,9 +195,10 @@
     (if (null vg)
       (progn (print "[SKIP] valgrind m11_etbe_adversarial_cabi: valgrind not found") t)
       (run-step! "valgrind Memcheck m11_etbe_adversarial_cabi (--hostile)"
-                 (list vg "--error-exitcode=99" "--leak-check=full"
-                       "--errors-for-leak-kinds=definite,indirect"
-                       h-bin "--hostile" work)
+                 (vgs/valgrind-argv vg (sh/dirname h-bin)
+                   (list "--error-exitcode=99" "--leak-check=full"
+                         "--errors-for-leak-kinds=definite,indirect"
+                         h-bin "--hostile" work))
                  nil nil))))
 
 ;; Suite entrypoint.

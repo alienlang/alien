@@ -8,6 +8,7 @@
 ;;; suite, and runs all 7 retired W32B/parity families.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
@@ -616,8 +617,9 @@
          (env (cons (cons "ALIEN_ML_VALGRIND" (if (null vg) nil "1")) base-env))
          (argv (if (null vg)
                  (list test-bin)
-                 (list vg "--error-exitcode=99" "--leak-check=full"
-                       "--errors-for-leak-kinds=definite,indirect,possible" test-bin)))
+                 (vgs/valgrind-argv vg (sh/dirname test-bin)
+                   (list "--error-exitcode=99" "--leak-check=full"
+                         "--errors-for-leak-kinds=definite,indirect,possible" test-bin))))
          (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
     (if (not (eq (at r 0) 'ok))
       (progn (print-err (cat "[FAIL] m19_w32b_bigo_ffi_test: exec error: " (str (at r 1)))) nil)

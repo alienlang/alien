@@ -18,6 +18,7 @@
 ;;; Gate 3C: Mocked-CUDA FFI whitebox over rt_ffi_sm90a_wgmma.h + rt_ffi_fp8_lt.h.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -2249,8 +2250,9 @@
                                   extra-flags (list src) objs (list "-o" exe-g) libs)))
              (out (if (stringp vg)
                     (run-ok! (cat tag " valgrind run")
-                             (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                   "--show-leak-kinds=all" exe-g))
+                             (vgs/valgrind-argv (str vg) tmp
+                               (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                     "--show-leak-kinds=all" exe-g)))
                     (run-ok! (cat tag " gcc run") (list exe-g)))))
         (chk! (cat tag " gcc/valgrind missing marker " want) (s/contains out want))
         (print (cat "[PASS] " tag (if (stringp vg) " under Valgrind Memcheck (0/0)" " under GCC"))))

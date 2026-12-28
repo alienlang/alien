@@ -35,6 +35,7 @@
 ;;; probed). Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime_build :as rb)
 (import str :as s)
 (import ml.cabi_harness :as ch)
@@ -251,9 +252,10 @@
       ((null vg) (print "[SKIP] Valgrind Memcheck harness: valgrind not found") 0)
       ((null cases) bad)
       (t (let* ((c (car cases))
-                (r (sh/exec-timeout 1800 (list (cons "FFI_EXACT_BLOCKS" "1")) (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                                   "--errors-for-leak-kinds=definite" "--child-silent-after-fork=yes"
-                                                   exe c lib tmp) ""))
+                (r (sh/exec-timeout 1800 (list (cons "FFI_EXACT_BLOCKS" "1"))
+                     (vgs/valgrind-argv (str vg) tmp
+                       (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite"
+                             "--child-silent-after-fork=yes" exe c lib tmp)) ""))
                 (good (and (fx= (at r 0) 0) (not (s/contains (at r 1) "[FAIL]")) (s/contains (at r 1) (cat "[DONE] " c ": 0 failed")))))
            (if good nil (progn (relay "  " (at r 1)) (relay "  [valgrind] " (at r 2))))
            (print (cat (if good "[PASS] " "[FAIL] ") "harness (Valgrind Memcheck) " c " (rc " (str (at r 0)) ")"))

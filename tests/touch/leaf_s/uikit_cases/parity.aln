@@ -1,6 +1,7 @@
 ;;; Header parity, hosted and qemu-aarch64 differential parity, mutants and the live ObjC syntax check.
 (module uikit_cases.parity
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import ios_uikit_leaf_s_fixtures :as ufx)
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
@@ -135,13 +136,13 @@
                                              (append san-fl (append flags (list full obj (node-obj wd htgt) "-lm" "-o" b-san))))
                                      (list b-san)))))
            (b-vg (sh/path-join wd "uikit_drv_vg"))
-           (vg (find-tool "valgrind"))
+           (vg (sh/which "valgrind"))
            (r3 (cond
                  ((fx< r2 0) -1)
                  ((null vg) (progn (print "[SKIP] test_ios_leaf_s uikit Valgrind: valgrind not found") 1))
                  (t (uikit-build-run "uikit parity Valgrind Memcheck (sampled)"
                                      (append (list cc "-O1" "-g") (append flags (list lite obj (node-obj wd htgt) "-lm" "-o" b-vg)))
-                                     (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
+                                     (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" "--leak-check=full" b-vg)))))))
       (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
 
   ;; A skipped receipt, stale style, wrong delay or flattened subtree must trip its own assertion.

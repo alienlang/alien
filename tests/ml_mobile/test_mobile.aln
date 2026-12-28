@@ -20,6 +20,7 @@
 (import mlm_test_common :as tc)
 (import san_probe :as san)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import sjson :as sj)
 (import str :as s)
 
@@ -403,8 +404,9 @@
     (cond
       (is-mac (print "[SKIP] mobile jni valgrind: valgrind not supported on Darwin") (cons 0 1))
       ((null vg) (print "[SKIP] mobile jni valgrind: valgrind not found") (cons 0 1))
-      (t (let* ((va (list vg "--leak-check=full" "--show-leak-kinds=all"
-                          "--errors-for-leak-kinds=all" "--error-exitcode=99"))
+      (t (let* ((va (vgs/valgrind-argv vg (sh/dirname b-cl)
+                      (list "--leak-check=full" "--show-leak-kinds=all"
+                            "--errors-for-leak-kinds=all" "--error-exitcode=99")))
                 (r1 (sh/exec-cmd (append va (list b-cl uni-path wp vp ip)) ""))
                 (r2 (sh/exec-cmd (append va (list b-flt "--faults")) ""))
                 (ok1 (and (fx= (at r1 0) 0) (not (s/contains (at r1 1) "[FAIL]")) (not (s/contains (at r1 2) "[FAIL]"))
@@ -568,16 +570,17 @@
   (let* ((r-oob (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") ""))
          (ok-oob (fx= (at r-oob 0) 1))
          (vg (if is-mac nil (sh/sys-which "valgrind")))
-         (vg-flags (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"))
          (sk-vg (cond
                   (is-mac (print "[SKIP] mobile timing adapter valgrind: skipped on macOS") 1)
                   ((null vg) (print "[SKIP] mobile timing adapter valgrind: valgrind not found") 1)
                   (t 0)))
          (ok-vg (if (null vg)
                   t
-                  (let ((rv-ao (sh/exec-cmd (cons vg (append vg-flags (list drv-ao))) ""))
-                        (rv-ok (sh/exec-cmd (cons vg (append vg-flags (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4"))) ""))
-                        (rv-er (sh/exec-cmd (cons vg (append vg-flags (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4"))) "")))
+                  (let* ((vga (vgs/valgrind-argv vg dir (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                                                              "--error-exitcode=99")))
+                         (rv-ao (sh/exec-cmd (append vga (list drv-ao)) ""))
+                         (rv-ok (sh/exec-cmd (append vga (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4")) ""))
+                         (rv-er (sh/exec-cmd (append vga (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4")) "")))
                     (and (fx= (at rv-ao 0) 0) (fx= (at rv-ok 0) 0) (fx= (at rv-er 0) 1)))))
          (mkf (sh/sys-which "mkfifo"))
          (tmo (sh/sys-which "timeout"))

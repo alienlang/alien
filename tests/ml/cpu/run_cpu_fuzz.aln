@@ -4,6 +4,7 @@
 ;;; Requires: gcc and build/alien. Optional: clang (set ALIEN_ML_SAN_CC to override), valgrind.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
@@ -180,9 +181,10 @@
        (print-err "FAIL: avx2 build missing for mode valgrind")
        nil)
       (t
-       (let* ((cmd (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "sh"
-                         vg "--error-exitcode=99" "--leak-check=full"
-                         "--errors-for-leak-kinds=definite,indirect,possible" bin so threads))
+       (let* ((cmd (append (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "sh")
+                           (vgs/valgrind-argv vg scratch
+                             (list "--error-exitcode=99" "--leak-check=full"
+                                   "--errors-for-leak-kinds=definite,indirect,possible" bin so threads))))
               (r (sh/exec-timeout 900 nil cmd ""))
               (rc (at r 0))
               (out (at r 1))

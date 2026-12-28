@@ -5,6 +5,7 @@
 ;;; inside a canonicalized private temp directory).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
@@ -105,7 +106,7 @@
     (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Executes the compiled C-ABI test binary (optionally under Valgrind) with a hard timeout and clean fixture teardown.
-(def- run-test-bin! ((test-bin str) (libdir str) (tmp str) (vg (? str)) (tmo i64)) -> bool (!io !fs !exec !try)
+(def- run-test-bin! ((test-bin str) (libdir str) (tmp str) (vg (? str)) (tmo i64)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((fp (make-fix-dir! tmp))
          (fix-dir (car fp))
          (own-fix (cdr fp)))
@@ -117,8 +118,8 @@
                           (if (null vg) nil (list (cons "RT_CPU_ST_VALGRIND" "1")))))
              (argv (if (null vg)
                      (list test-bin fix-dir)
-                     (list vg "--error-exitcode=99" "--leak-check=full"
-                           "--errors-for-leak-kinds=definite,indirect,possible" test-bin fix-dir)))
+                     (vgs/valgrind-argv vg fix-dir (list "--error-exitcode=99" "--leak-check=full"
+                                                         "--errors-for-leak-kinds=definite,indirect,possible" test-bin fix-dir))))
              (r (xa-try (lambda () (sh/exec-timeout tmo env argv "")))))
         (if own-fix (sh/rm-rf fix-dir) nil)
         (if (not (eq (at r 0) 'ok))

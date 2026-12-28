@@ -2,6 +2,7 @@
 ;;; which app links never take, so it does not belong in ensure-core-leaves.
 (module ios_mock_leaf_common
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import ios_leaf_s_common :as common)
   (export mock-leaf-obj mock-leaf-for leaf-cases-check cases-check)
@@ -92,9 +93,9 @@
                (li (if (fx= (at co 0) 0)
                      (sh/exec-cmd (list cc drv leaf-obj "-lm" "-o" bin) "") co))
                (rr (if (fx= (at li 0) 0) (sh/exec-cmd (list bin) "") li))
-               (vg (common/find-tool "valgrind"))
+               (vg (sh/which "valgrind"))
                (vr (if (or (null vg) (not (fx= (at rr 0) 0))) rr
-                     (sh/exec-cmd (list vg "--error-exitcode=99" "-q" bin) ""))))
+                     (sh/exec-cmd (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "-q" bin)) ""))))
           (cond
             ((not (fx= (at vr 0) 0))
              (progn (print-err (cat "[FAIL] " stem ":\n" (at vr 1) (at vr 2))) -1))

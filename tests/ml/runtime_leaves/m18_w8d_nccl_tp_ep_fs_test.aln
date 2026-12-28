@@ -5,6 +5,7 @@
 
 (import w14_pure_drivers.native_driver_build :as driver)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -967,8 +968,12 @@
     (driver/run! (list cw-ub-bin) "W8D_CWRAP_DIFF_OK")
     (if (not (null vg))
       (progn
-        (driver/memcheck! (str vg) leaf-bin "W8D_ABI_FUZZ_OK")
-        (driver/memcheck! (str vg) cw-vg-bin "W8D_CWRAP_DIFF_OK")
+        (driver/run! (vgs/valgrind-argv (str vg) dir
+                       (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" leaf-bin))
+                     "W8D_ABI_FUZZ_OK")
+        (driver/run! (vgs/valgrind-argv (str vg) dir
+                       (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" cw-vg-bin))
+                     "W8D_CWRAP_DIFF_OK")
         (print "[PASS] Gate 3: native direct and wrapper drivers clean under Valgrind Memcheck"))
       (progn
         (print "[SKIP] Gate 3 Valgrind: valgrind not found")

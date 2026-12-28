@@ -13,6 +13,7 @@
 ;;; this C with -DETBE_TRACE_ONLY in its tree.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (check!))
@@ -506,7 +507,8 @@
                       pdir "Clang trapping UBSan" cs)
       (print "[SKIP] Clang trapping UBSan ETBE frames: clang not found"))
     (if (stringp vg)
-      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin pdir "8") "")))
+      (let ((r (sh/exec-cmd (vgs/valgrind-argv vg dir
+                              (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin pdir "8")) "")))
         (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
         (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
       (print "[SKIP] Valgrind ETBE frames: valgrind not found"))

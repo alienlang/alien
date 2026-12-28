@@ -15,6 +15,7 @@
 (import linker_args :as la)
 (import result :as res)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
 (import jni_mutants :as mutants)
@@ -853,17 +854,15 @@
                     (progn (print-err (cat "[FAIL] ASan runtime with " cc ":\n" (at run 1) (at run 2)))
                            (item-result -1 nil 0 st unit-out)))))))))))))
 
-;; Run Valgrind without an inherited debuginfod server, or skip it when Valgrind is missing.
+;; Run Valgrind, or skip it when Valgrind is missing.
 (def- run-valgrind-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
     (!io !fs !exec)
   (let ((ready (ensure-unit-bin ctx state)))
     (if (fx< (car ready) 0)
       (item-result -1 nil 0 (cdr ready) unit-out)
-      (if-some (vg (find-tool "valgrind"))
-        ;; DEBUGINFOD_URLS is dropped here: an inherited server that a container can't reach makes
-        ;; debuginfod-find wait minutes for debug info this check never needs.
-        (let ((ev (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
-                               (list vg "--error-exitcode=99" "--leak-check=full" "-q" (get ctx "unit-bin")) "")))
+      (if-some (vg (sh/which "valgrind"))
+        (let ((ev (sh/exec-cmd (vgs/valgrind-argv vg (sh/dirname (get ctx "unit-bin"))
+                                 (list "--error-exitcode=99" "--leak-check=full" "-q" (get ctx "unit-bin"))) "")))
           (if (fx= (at ev 0) 0)
             (progn (print "[OK] jni_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)")
                    (item-result 0 nil 0 (cdr ready) unit-out))

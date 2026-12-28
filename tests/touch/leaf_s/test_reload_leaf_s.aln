@@ -5,6 +5,7 @@
 ;;; State migration itself runs under the pure-Alien driver reload_migrate_cases.aln, and a corpus it records is
 ;;; replayed on AArch64 and in the Wasm interpreter.
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
 (import result :as r)
@@ -520,8 +521,9 @@
         nil))
     (need-written (list data))
     (let* ((wasm-skips (wasm-replay dir (read-file data)))
-           (vg-skips (if-some (vg (oa/find-tool "valgrind"))
-                       (progn (migrate-ok cc driver leaf (cat dir "/vg") (list vg "-q" "--error-exitcode=99"))
+           (vg-skips (if-some (vg (sh/which "valgrind"))
+                       (progn (migrate-ok cc driver leaf (cat dir "/vg")
+                                (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99")))
                               (print "[PASS] State migration Valgrind: zero errors") 0)
                        (skip-leg "State migration Valgrind: valgrind not found"))))
       (print (cat "[PASS] State migration: " (str (migrate-mutate-loop dir cc target source driver (migrate-mutations) 0))
@@ -711,8 +713,8 @@
       (skip-leg "AMDP and State migration AArch64 QEMU: qemu-aarch64 or ld.lld not found"))))
 
 ;; Valgrind must fail on even one error or leak, including a still-reachable block in the direct probe.
-(def- strict-valgrind ((vg str)) -> (list str)
-  (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99"))
+(def- strict-valgrind ((vg str) (dir str)) -> (list str) (!fs-ro !exec)
+  (vgs/valgrind-argv vg dir (list "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99")))
 
 ;; Link the oracle with `cc` and run it for `rounds` under an optional checker.
 (def- oracle-run ((cc str) (flags (list str)) (od str) (obj str) (tag str) (rounds str) (seed str) (vg (list str)))
@@ -738,12 +740,13 @@
          (progn (oracle-run gcc headers od obj "gcc" "2000" "4" nil)
                 (print "[PASS] reload oracle GCC -Wall -Wextra -Wpedantic -Werror") 0)
          (skip-leg "reload oracle GCC: gcc not found"))
-       (if-some (vg (oa/find-tool "valgrind"))
+       (if-some (vg (sh/which "valgrind"))
          ;; Valgrind can write its own core file even when the client is non-dumpable.
          (progn (oracle-run cc nil od obj "vg" "150" "5"
-                            (list "/bin/sh" "-c" "ulimit -c 0 && exec \"$@\"" "reload-oracle" vg "-q"
-                                  "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
-                                  "--child-silent-after-fork=yes" "--error-exitcode=99"))
+                            (append (list "/bin/sh" "-c" "ulimit -c 0 && exec \"$@\"" "reload-oracle")
+                              (vgs/valgrind-argv vg od
+                                (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                                      "--child-silent-after-fork=yes" "--error-exitcode=99"))))
                 (print "[PASS] reload oracle Valgrind: zero errors and leaks") 0)
          (skip-leg "reload oracle Valgrind: valgrind not found")))))
 
@@ -779,9 +782,10 @@
               (checked (list san rows "direct"))
               (print "[PASS] AMDP ASan+UBSan (instrumented C boundary): corpus and 47 boundary rows")))
          (vg-skips
-          (if-some (vg (oa/find-tool "valgrind"))
-            (progn (checked (append (strict-valgrind vg) (list bin data)))
-                   (checked (append (strict-valgrind vg) (list bin rows "direct")))
+          (if-some (vg (sh/which "valgrind"))
+            (let ((argv (strict-valgrind vg dir)))
+                   (checked (append argv (list bin data)))
+                   (checked (append argv (list bin rows "direct")))
                    (print "[PASS] AMDP Valgrind: zero errors and leaks") 0)
             (skip-leg "AMDP Valgrind: valgrind not found"))))
     (let* ((od2 (opt-dir dir "-O2")) (o2-bin (cat od2 "/probe"))

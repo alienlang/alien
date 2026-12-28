@@ -23,6 +23,7 @@
 (import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as bulk)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import result :as r)
 (import ml_recsys_test_helpers :only (check legacy))
@@ -263,9 +264,10 @@
           ((null vg) (print "[SKIP] Gate 2 Valgrind Memcheck: valgrind not found"))
           ((not (equal san "")) (print "[SKIP] Gate 2 Valgrind Memcheck: ASan build active"))
           (t
-           (let ((vr (sh/exec-cmd (list (str vg) "--leak-check=full"
-                                        "--errors-for-leak-kinds=definite,indirect"
-                                        "--error-exitcode=99" out) "")))
+           (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                    (list "--leak-check=full"
+                                          "--errors-for-leak-kinds=definite,indirect"
+                                          "--error-exitcode=99" out)) "")))
              (check (and (fx= 0 (at vr 0)) (s/contains (at vr 1) "BUG23_FFI_DIST_PASSED"))
                     (cat "Gate 2 Valgrind Memcheck failed: " (at vr 2)))
              (print "[PASS] Gate 2 Valgrind Memcheck: 0 errors, 0 leaks")))))

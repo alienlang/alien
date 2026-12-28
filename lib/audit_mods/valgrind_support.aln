@@ -1,0 +1,45 @@
+;;; lib/audit_mods/valgrind_support.aln -- Opt-in Valgrind command lines for test gates, with a glibc loader
+;;; suppression and debuginfod disabled.
+;;; Usage:
+;;;   (import valgrind_support :as vgs)
+;;;   (let ((vg (sh/which "valgrind"))) ... (sh/exec-cmd (vgs/valgrind-argv vg tmp (list "--error-exitcode=99" bin)) ""))
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module valgrind_support
+  (import sh :as sh)
+  (export ld-preload-supp-text valgrind-argv)
+
+  ;; Ordered list of argv strings.
+  (type StrList (list str))
+
+  ;; Suppression file text. At 48 of every 4,096 argv and environment sizes, the vector strcmp that ld.so runs for
+  ;; the libraries Valgrind preloads reads past a name that handle_preload_list keeps on the stack, before main runs.
+  ;; Match the full frame pattern through dl_main and its caller's object, not just the top three function names.
+  (def ld-preload-supp-text () -> str
+    (string-join
+      (list "{" "   glibc_ld_preload_strcmp" "   Memcheck:Cond" "   fun:strcmp" "   fun:_dl_name_match_p" "   ..."
+            "   fun:handle_preload_list" "   fun:dl_main" "   obj:*/ld-linux*.so*" "}" "")
+      "\n"))
+
+  ;; True for an absolute path that env(1) runs as given. A bare or relative name could select a planted file through an
+  ;; empty or relative PATH entry, and env takes a word with "=" for a variable and runs a later word instead.
+  (def- runnable-path-p ((vg str)) -> bool
+    (and (fx> (len vg) 0) (fx= (byte vg 0) 47) (fx< (string-find vg "=" 0) 0)))
+
+  ;; Writes text to path through `sh -c` (temp file renamed into place), so parallel gates may share a directory and
+  ;; callers need no !fs; returns t on success. A directory at path fails, because mv would move the file into it.
+  (def- sh-write ((path str) (text str)) -> bool !exec
+    (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
+                                "PATH=/usr/bin:/bin; [ ! -d \"$1\" ] && cat > \"$1.tmp.$$\" && mv -f -- \"$1.tmp.$$\" \"$1\"" "_" path)
+                          text))))
+
+  ;; Command line that runs the Valgrind binary vg with args (options, then usually the program and its arguments).
+  ;; Discover vg with sh/which, not a shell PATH lookup. Check the path again before writing the suppression into the
+  ;; caller-owned dir. Clear DEBUGINFOD_URLS so Valgrind does not wait for an unreachable server.
+  (def valgrind-argv ((vg str) (dir str) (args StrList)) -> StrList (!fs-ro !exec)
+    (let ((supp (sh/path-join dir "valgrind_ld_preload.supp")))
+      (cond
+        ((not (runnable-path-p vg)) (error (cat "valgrind_support: not an absolute path without '=': " vg)))
+        ((not (sh/safe-exe-p vg)) (error (cat "valgrind_support: unsafe or non-executable path: " vg)))
+        ((not (sh-write supp (ld-preload-supp-text))) (error (cat "valgrind_support: cannot write " supp)))
+        (t (append (list "/usr/bin/env" "DEBUGINFOD_URLS=" vg (cat "--suppressions=" supp)) args))))))

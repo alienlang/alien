@@ -3,6 +3,7 @@
 
 (module touch_aot_probe
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves)
 
   ;; Core C11 sources linked into every VM/AOT parity probe (with the am_vm_leaf_s object built below).
@@ -50,7 +51,7 @@
   ;; Execute the same absolute Valgrind path that tool discovery found.
   (def run-valgrind ((label str) (bin str) (dir str)) -> i64 (!io !exec !fs-ro)
     (if-some (vg (sh/which "valgrind"))
-      (run-labeled label (list vg "--error-exitcode=1" "--leak-check=full" "-q" bin dir))
+      (run-labeled label (vgs/valgrind-argv vg dir (list "--error-exitcode=1" "--leak-check=full" "-q" bin dir)))
       (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)))
 
   ;; Use the reload probe's split stream and raw status, or the branch probe's labeled stdout.

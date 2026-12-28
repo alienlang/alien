@@ -2,6 +2,7 @@
 ;;; targets, the libFuzzer smoke, the planted memory faults, and the ABI table check.
 (module c_core_runner.c_core_suite_native
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import c_core.c_core_objs :as objs)
   (import c_core_test_core_s_helpers :as cs)
@@ -349,7 +350,8 @@
            (plain-bad (run-planted-build root wd cc nil hc-obj "planted_plain" nil (list (vec conf 5 "[FAIL] misaligned pointer"))))
            (vg-bad (if (null vg)
                      (progn (print "[SKIP] planted Memcheck fault: valgrind not found") 0)
-                     (run-planted-build root wd cc nil hc-obj "planted_plain" (list vg "-q" "--error-exitcode=99" "--exit-on-first-error=yes")
+                     (run-planted-build root wd cc nil hc-obj "planted_plain"
+                                        (vgs/valgrind-argv vg wd (list "-q" "--error-exitcode=99" "--exit-on-first-error=yes"))
                                         (list (vec conf 0 "[PASS]") (vec conf 4 "uninitialised value"))))))
       (if (fx= (fx+ asan-bad (fx+ plain-bad vg-bad)) 0)
         ;; A run that couldn't plant every fault hasn't passed the check, however clean the rest was, so the

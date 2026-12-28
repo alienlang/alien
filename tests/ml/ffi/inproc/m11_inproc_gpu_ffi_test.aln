@@ -12,6 +12,7 @@
 ;;;      lib/ml/gpu_mods/rt_ffi_gpu.aln (ffi-gpu-* and GpuTransport 'daemon vs 'ffi byte-exact parity).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_effect_helpers :only (prepend-ld relay-lines))
@@ -575,14 +576,16 @@
     (if (null vg)
       (progn (print "[SKIP] valgrind m11_inproc_gpu_ffi + w7_audit1: valgrind not found") t)
       (and (run-step-expect! "valgrind Memcheck m11_inproc_gpu_ffi (--hostile --cpu)"
-                             (list vg "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect"
-                                   h-bin "--hostile" "--cpu")
+                             (vgs/valgrind-argv vg (sh/dirname h-bin)
+                               (list "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect"
+                                     h-bin "--hostile" "--cpu"))
                              env-ld "" nil (list "Completed hostile + Audit-1 probes: fails=0"))
            (run-step-expect! "valgrind Memcheck m11_w7_hostile_audit1 (W7_BACKEND=cpu ext)"
-                             (list vg "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect"
-                                   w7-bin "ext")
+                             (vgs/valgrind-argv vg (sh/dirname w7-bin)
+                               (list "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect"
+                                     w7-bin "ext"))
                              (cons (cons "W7_BACKEND" "cpu") env-ld) "" t
                              (list "[SECTION-DONE] ext" "W7_HOSTILE_AUDIT1_PASSED"))))))
 

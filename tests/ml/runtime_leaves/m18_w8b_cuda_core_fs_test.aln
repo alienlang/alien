@@ -18,6 +18,7 @@
 
 (import w14_pure_drivers.native_driver_build :as driver)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -1060,7 +1061,8 @@
     (driver/run! (list bin) marker)
     (if (stringp vg)
       (progn
-        (driver/memcheck! (str vg) bin marker)
+        (driver/run! (vgs/valgrind-argv (str vg) dir
+                       (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" bin)) marker)
         (print "[PASS] Gate 3a: 38/38 direct C-ABI parity and hostile fuzz under Valgrind Memcheck"))
       (print "[SKIP] Gate 3a Valgrind: valgrind not found"))
     (gate3-header-diff! cc dir objs)

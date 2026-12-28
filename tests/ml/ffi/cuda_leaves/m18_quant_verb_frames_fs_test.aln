@@ -12,6 +12,7 @@
 ;;; binary as `quant-verb-frames 400 <case>` in both trees and compare the traces.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (check!))
@@ -647,7 +648,8 @@
                       "Clang trapping UBSan" cs)
       (print "[SKIP] Clang trapping UBSan quant verb frames: clang not found"))
     (if (stringp vg)
-      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "12") "")))
+      (let ((r (sh/exec-cmd (vgs/valgrind-argv (str vg) pdir
+                               (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "12")) "")))
         (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
         (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
       (print "[SKIP] Valgrind quant verb frames: valgrind not found"))

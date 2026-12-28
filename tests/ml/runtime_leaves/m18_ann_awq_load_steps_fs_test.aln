@@ -11,6 +11,7 @@
 ;;; the host has them; the test says so plainly when it does not.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_root_pure_helpers :only (superseded-w3a?))
@@ -473,7 +474,8 @@
                      (print "[SKIP] Clang ASan and UBSan: clang not found")))
                  (let ((vg (sh/which "valgrind")))
                    (if (stringp vg)
-                     (let* ((vr (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" gcc (sh/path-join tmp "vg-data")) ""))
+                     (let* ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                              (list "-q" "--error-exitcode=99" gcc (sh/path-join tmp "vg-data"))) ""))
                             (_v (check! (cat "Valgrind harness (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
                                         (and (fx= (at vr 0) 0) (s/contains (at vr 1) "ANN_AWQ_LOAD_STEPS_OK")))))
                        (print "[PASS] Valgrind: same digest, no memory error"))

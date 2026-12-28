@@ -2,6 +2,7 @@
 ;;; and Valgrind runs of the JNI leaf unit program.
 (module jni_cases.host_checks
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
   (import jni_cases.support :only (find-tool host-target skip-leg))
@@ -183,8 +184,9 @@
                               (skip-leg "ASan+UBSan" (cdr san))))
                           -1))
                  (r-vg (if (fx>= r-san 0)
-                         (if-some (vg (find-tool "valgrind"))
-                           (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                         (if-some (vg (sh/which "valgrind"))
+                           (let ((ev (sh/exec-cmd (vgs/valgrind-argv vg wd
+                                                    (list "--error-exitcode=99" "--leak-check=full" "-q" b-o2)) "")))
                              (if (fx= (at ev 0) 0)
                                (progn (print "[OK] test_jni_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
                                (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))

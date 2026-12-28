@@ -26,6 +26,7 @@
 ;;; in the summary, never reported as passes.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime_build :as rb)
 (import str :as s)
 (import ml.safetensors :as st)
@@ -154,9 +155,9 @@
                     (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "vg/libw3cuda.so"))
                     (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "vg/libw3cublas.so")))))
     (vec (cat "valgrind " name)
-         (append (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                       "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
-                       (sh/path-join tmp (cat name "_vg")) runs maxlen)
+         (append (vgs/valgrind-argv vg tmp (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                                 "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                                 (sh/path-join tmp (cat name "_vg")) runs maxlen))
                  (seed-files name tmp (seeds) 0 nil))
          env nil 600)))
 

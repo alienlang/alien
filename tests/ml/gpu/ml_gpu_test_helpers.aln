@@ -7,6 +7,7 @@
 
   (import str :as s)
   (import sh :as sh)
+  (import valgrind_support :as vgs)
 
   ;; Returns absolute f64 value.
   (def abs-f64 ((x f64)) -> f64
@@ -162,10 +163,11 @@
         out-s)))
 
   ;; Runs every fault-injection case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks).
-  (def run-valgrind-cases! ((vg str) (exe str) (timer str) (cases (list str))) -> bool (!io !exec)
+  (def run-valgrind-cases! ((vg str) (exe str) (timer str) (cases (list str))) -> bool (!io !fs-ro !exec)
     (if (null cases)
       t
       (let ((test (car cases)))
-        (checked! timer "60" (list vg "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
-                                   "--error-exitcode=99" exe test))
+        (checked! timer "60" (vgs/valgrind-argv vg (sh/dirname exe)
+                               (list "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                     "--error-exitcode=99" exe test)))
         (run-valgrind-cases! vg exe timer (cdr cases))))))

@@ -22,6 +22,7 @@
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -1254,8 +1255,9 @@
       (let* ((rc2 (sh/exec-cmd (append (append cc (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" csrc))
                                        (append objs (list "-o" vg-exe))) ""))
              (_c2 (check! (cat "Valgrind harness build failed: " (at rc2 2)) (fx= (at rc2 0) 0)))
-             (rr2 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                     "--errors-for-leak-kinds=definite,possible" vg-exe) "")))
+             (rr2 (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                 (list "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,possible" vg-exe)) "")))
         (check! (cat "Valgrind failed: " (at rr2 2))
                 (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "W8E_GATE3_OK")))
         (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector & negative-len probes + 6,000-iter fuzz + mock-CUDA (32M/64M+4B/mixed/batch801->1/33-digit MoE EP/6-verb XFORM) passed trapping UBSan + Valgrind"))

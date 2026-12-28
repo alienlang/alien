@@ -19,6 +19,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 
@@ -100,9 +101,9 @@
                                   "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
                             (sh/path-join tmpdir "pool_vg"))))
               (run-checked! "Valgrind Memcheck pool stress"
-                (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                      "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
-                      vg-bin "60" "--no-idle")
+                (vgs/valgrind-argv vg tmpdir (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                                   "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                                   vg-bin "60" "--no-idle"))
                 (list (cons "ALIEN_ML_THREADS" "4") (cons "ALIEN_ML_POOL_SPIN_US" "0"))
                 "PASS m10_ml_pool_stress")
               (print "  [OK] Gate 1b: Valgrind Memcheck pool stress (0 errors, 0 definite/indirect leaks)"))))

@@ -1,0 +1,256 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/valgrind_support_test.aln -- Controls for the ld.so suppression of lib/audit_mods/valgrind_support.aln
+;;;
+;;; Positive: a clean C program passes Memcheck at 65 consecutive argv sizes where, without the suppression, the loader
+;;; false positive fails some of them. Negative: planted heap and uninitialised-value bugs still fail at such a size,
+;;; also in functions and library constructors that carry the suppressed frame names. A planted ./valgrind never runs.
+;;; Usage: ./tests/tooling/valgrind_support_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import valgrind_support :as vgs)
+
+;; One finished run: argv size, exit code, stdout, stderr, milliseconds.
+(type Run (tuple i64 i64 str str i64))
+
+;; Prints one [PASS] or [FAIL] line and returns 0 or 1.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print-err (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Suppression file the helper must produce, spelled out so that any widening fails here.
+(def- want-supp () -> str
+  (cat "{\n   glibc_ld_preload_strcmp\n   Memcheck:Cond\n   fun:strcmp\n   fun:_dl_name_match_p\n   ...\n"
+       "   fun:handle_preload_list\n   fun:dl_main\n   obj:*/ld-linux*.so*\n}\n"))
+
+;; Checks the suppression text, the command line and the written file, and that a missing directory raises. So must a
+;; directory in the place of the file, which mv would accept.
+(def- check-argv ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((text (want-supp))
+         (supp (sh/path-join dir "valgrind_ld_preload.supp"))
+         (vg "/bin/sh")
+         (argv (vgs/valgrind-argv vg dir (list "-q" "prog")))
+         (bad (xa-try (lambda () (vgs/valgrind-argv vg (sh/path-join dir "missing") nil))))
+         (taken (sh/path-join dir "taken"))
+         (_mk (sh/mkdir-p (sh/path-join taken "valgrind_ld_preload.supp")))
+         (dir-hit (xa-try (lambda () (vgs/valgrind-argv vg taken nil)))))
+    (fx+ (check "suppression covers one kind and names four frames and the loader"
+                (and (equal (vgs/ld-preload-supp-text) text) (equal (read-file supp) text)) (read-file supp))
+         (fx+ (check "command line clears DEBUGINFOD_URLS and passes the suppression before the caller's options"
+                     (equal argv (list "/usr/bin/env" "DEBUGINFOD_URLS=" vg (cat "--suppressions=" supp) "-q" "prog"))
+                     (string-join argv " "))
+              (fx+ (check "a missing directory raises" (not (eq (at bad 0) 'ok)) (str (at bad 1)))
+                   (check "a directory in the place of the suppression file raises" (not (eq (at dir-hit 0) 'ok))
+                          (str (at dir-hit 1))))))))
+
+;; Each invalid name must raise before the helper writes the suppression.
+(def- check-names ((plant str) (names (list str)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null names)
+    fails
+    (let ((r (xa-try (lambda () (vgs/valgrind-argv (car names) plant nil)))))
+      (check-names plant (cdr names)
+                   (fx+ fails (check (cat "refused as the Valgrind path: '" (car names) "'")
+                                     (not (eq (at r 0) 'ok)) (str (at r 1))))))))
+
+;; Same lookup as the converted gates, in a child so each test can set its own working directory and PATH.
+(def- check-lookup-child () -> i64 (!io !fs-ro !exec)
+  (let* ((vg (sh/which "valgrind"))
+         (real (if (stringp vg) (sh/realpath-existing vg) nil))
+         (cwd (sh/cwd)))
+    (check "checked discovery ignores both planted Valgrind executables"
+           (and (stringp cwd) (or (null vg)
+                                  (and (stringp real) (not (equal real (sh/path-join cwd "valgrind")))
+                                       (not (equal real (sh/path-join cwd "bin/valgrind"))))))
+           (str vg))))
+
+;; Show that a normal PATH scan runs the planted script and returns 0, then run the checked lookup in the same environment.
+(def- check-path ((plant str) (self str) (path str)) -> i64 (!io !exec)
+  (let* ((env (list (cons "PATH" path)))
+         (raw (sh/exec-in-dir plant env (list "/usr/bin/env" "valgrind") ""))
+         (safe (sh/exec-in-dir plant env (list self "--check-lookup") "")))
+    (fx+ (check (cat "control: PATH=" path " selects the plant")
+                (and (fx= (at raw 0) 0) (equal (at raw 1) "planted\n")) (cat (at raw 1) (at raw 2)))
+         (check (cat "checked discovery rejects the plant with PATH=" path)
+                (and (fx= (at safe 0) 0) (tk/has-output-line (at safe 1) "[PASS] checked discovery ignores both planted Valgrind executables"))
+                (cat (at safe 1) (at safe 2))))))
+
+;; Plant runnable scripts, then also test the helper with an explicit absolute path to an unsafe executable.
+(def- check-planted ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((plant (sh/path-join dir "plant"))
+         (cwd-vg (sh/path-join plant "valgrind"))
+         (rel-vg (sh/path-join plant "bin/valgrind"))
+         (body "#!/bin/sh\necho planted\nexit 0\n")
+         (self (sh/abs-path (car (sys-argv))))
+         (_mk (sh/mkdir-p (sh/path-join plant "bin")))
+         (_w1 (write-file cwd-vg body)) (_w2 (write-file rel-vg body))
+         (_c1 (sh/chmod "755" cwd-vg)) (_c2 (sh/chmod "755" rel-vg))
+         (f (fx+ (check-path plant self ":/usr/bin:/bin")
+                 (fx+ (check-path plant self ".:/usr/bin:/bin") (check-path plant self "bin:/usr/bin:/bin")))))
+    (sh/chmod "777" cwd-vg)
+    (check-names plant (list "valgrind" "./valgrind" "bin/valgrind" "" "/a=b/valgrind" cwd-vg) f)))
+
+;; C program with one planted bug per mode; argv[2] is padding. The loader exists only in dynamically linked programs,
+;; which Alien executables are not, so this caller must be C.
+(def- probe-src () -> str
+  (string-join
+    (list "#include <stdint.h>" "#include <stdlib.h>"
+          "static volatile uint64_t sink;"
+          "__attribute__((noinline)) int strcmp(const char *a, const char *b) {"
+          "  if (!b) { sink = *(const volatile uint64_t *)a; return 0; }"
+          "  if (*a == *b) return 0;" "  return 1;" "}"
+          "__attribute__((noinline)) int _dl_name_match_p(const char *a, const char *b) { return strcmp(a, b) + 1; }"
+          "__attribute__((noinline)) int handle_preload_list(const char *a, const char *b) { return _dl_name_match_p(a, b) + 1; }"
+          "__attribute__((noinline)) int dl_main(const char *a, const char *b) { return handle_preload_list(a, b) + 1; }"
+          "int main(int argc, char **argv) {"
+          "  char *p = malloc(8);" "  if (argc < 2 || !p) return 2;"
+          "  switch (argv[1][0]) {"
+          "  case 'c': break;"
+          "  case 'r': sink = *(volatile uint64_t *)(p + 8); break;"
+          "  case 'w': *(volatile uint64_t *)(p + 8) = 1; break;"
+          "  case 'u': if (*(volatile char *)p) sink = 1; break;"
+          "  case 'n': sink = (uint64_t)handle_preload_list(p, \"x\"); break;"
+          "  case 'd': sink = (uint64_t)dl_main(p, \"x\"); break;"
+          "  case 'o': sink = (uint64_t)handle_preload_list(p + 8, 0); break;"
+          "  default: return 2;" "  }"
+          "  free(p);" "  return 0;" "}" "")
+    "\n"))
+
+;; C library with one uninitialised branch that its constructor reaches through functions with the loader's names. With
+;; -DDIRECT the constructor is handle_preload_list itself, so its caller is the real loader.
+(def- lib-src () -> str
+  (string-join
+    (list "#include <stdlib.h>" "static volatile int sink;"
+          "__attribute__((noinline)) static int strcmp(const char *a, const char *b) { if (*a == *b) return 0; return 1; }"
+          "__attribute__((noinline)) static int _dl_name_match_p(const char *a, const char *b) { return strcmp(a, b) + 1; }"
+          "#ifdef DIRECT" "__attribute__((constructor))" "#endif"
+          "__attribute__((noinline)) static void handle_preload_list(void) {"
+          "  char *p = malloc(8);" "  if (p) sink = _dl_name_match_p(p, \"x\");" "  free(p);" "}"
+          "#ifndef DIRECT"
+          "__attribute__((constructor)) static void probe_init(void) { handle_preload_list(); sink = 1; }"
+          "#endif" "")
+    "\n"))
+
+;; Drops the suppression option (the fourth element) from a command line of the helper.
+(def- unsuppressed ((argv (list str))) -> (list str)
+  (append (list (car argv) (cadr argv) (nth 2 argv)) (cddr (cddr argv))))
+
+;; Job that runs the probe behind the Valgrind command line vg in mode with pad bytes of padding. The environment is
+;; empty, so only pad moves the stack.
+(def- probe-job ((vg (list str)) (mode str) (pad i64)) -> (tuple i64 (list str) any any i64)
+  (vec pad (append (list "/usr/bin/env" "-i") vg (list mode (s/repeat "x" pad))) nil nil 120))
+
+;; The n clean-mode jobs whose padding ends at last, step apart, in ascending order.
+(def- clean-jobs ((vg (list str)) (last i64) (step i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (clean-jobs vg (fx- last step) step (fx- n 1) (cons (probe-job vg "clean" last) acc))))
+
+;; Runs the clean mode at n argv sizes from first on, step apart.
+(def- sweep ((vg (list str)) (first i64) (step i64) (n i64)) -> (list Run) (!io !fs-ro !exec !actors !try)
+  (let ((cpus (sh/nproc)))
+    (sh/run-parallel (if (fx> cpus 16) 16 cpus)
+                     (clean-jobs vg (fx+ first (fx* step (fx- n 1))) step n nil))))
+
+;; True for a run that failed with the loader false positive.
+(def- loader-hit-p ((r Run)) -> bool
+  (and (fx= (at r 1) 99) (s/contains (at r 3) ": _dl_name_match_p (") (s/contains (at r 3) ": handle_preload_list (")))
+
+;; Runs of rs that failed with the loader false positive, in order.
+(def- loader-hits ((rs (list Run)) (acc (list Run))) -> (list Run)
+  (cond
+    ((null rs) (reverse acc))
+    ((loader-hit-p (car rs)) (loader-hits (cdr rs) (cons (car rs) acc)))
+    (t (loader-hits (cdr rs) acc))))
+
+;; Tail of rs from the first run that neither passed nor, where hits are allowed, failed with the false positive.
+(def- unexpected ((rs (list Run)) (allow-hits bool)) -> (list Run)
+  (cond
+    ((null rs) nil)
+    ((or (fx= (at (car rs) 1) 0) (and allow-hits (loader-hit-p (car rs)))) (unexpected (cdr rs) allow-hits))
+    (t rs)))
+
+;; First unexpected run as text.
+(def- describe ((rs (list Run))) -> str
+  (if (null rs) "" (cat "argv padding " (str (at (car rs) 0)) ", rc=" (str (at (car rs) 1)) "\n" (at (car rs) 3))))
+
+;; Positive control around the failing size hit: the same 65 sizes without and with the suppression.
+(def- check-positive ((vg (list str)) (hit i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((first (fx- hit 32))
+         (raw (sweep (unsuppressed vg) first 1 65))
+         (hits (len (loader-hits raw nil)))
+         (quiet (sweep vg first 1 65))
+         (span (cat "argv padding " (str first) ".." (str (fx+ first 64)))))
+    (fx+ (check (cat "without the suppression " (str hits) " of 65 runs fail in the loader (" span ")")
+                (and (fx> hits 0) (null (unexpected raw t))) (describe (unexpected raw t)))
+         (check (cat "with the suppression 65 of 65 runs pass (" span ")")
+                (and (fx= (len quiet) 65) (null (unexpected quiet nil))) (describe (unexpected quiet nil))))))
+
+;; Planted bugs: (mode . text that Memcheck must report).
+(def- bugs () -> (list (pair str str))
+  (list (cons "read-past-end" "Invalid read of size 8")
+        (cons "write-past-end" "Invalid write of size 8")
+        (cons "uninitialised-branch" "Conditional jump or move depends on uninitialised value(s)")
+        (cons "named-like-the-loader" "Conditional jump or move depends on uninitialised value(s)")
+        (cons "dl_main-in-the-program" "Conditional jump or move depends on uninitialised value(s)")
+        (cons "out-of-bounds-named-like-the-loader" "Invalid read of size 8")))
+
+;; Negative control at one argv size: each suppressed run must exit 99 and report its planted bug.
+(def- check-bugs ((vg (list str)) (pad i64) (bs (list (pair str str))) (fails i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (if (null bs)
+    fails
+    (let ((r (car (sh/run-parallel 1 (list (probe-job vg (car (car bs)) pad))))))
+      (check-bugs vg pad (cdr bs)
+                  (fx+ fails (check (cat "planted bug still fails with the suppression: " (car (car bs)) " (argv padding " (str pad) ")")
+                                    (and (fx= (at r 1) 99) (s/contains (at r 3) (cdr (car bs))))
+                                    (cat "rc=" (str (at r 1)) "\n" (at r 3))))))))
+
+;; Builds a program that loads a library called name, whose constructor has the planted bug, and checks that Memcheck
+;; still reports it. flags select the constructor of lib-src.
+(def- check-library ((vg-bin str) (cc str) (dir str) (name str) (flags (list str)) (label str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((lsrc (sh/path-join dir "library.c")) (msrc (sh/path-join dir "loads.c"))
+        (lib (sh/path-join dir name)) (exe (sh/path-join dir (cat "loads-" name))))
+    (write-file lsrc (lib-src))
+    (write-file msrc "int main(void) { return 0; }\n")
+    (let* ((common (list cc "-std=c11" "-O0" "-g" "-fno-builtin"))
+           (b1 (sh/exec-cmd (append common (append flags (list "-fPIC" "-shared" lsrc "-o" lib))) ""))
+           (b2 (sh/exec-cmd (append common (list "-Wl,--no-as-needed" msrc lib "-o" exe)) "")))
+      (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0)))
+        (check (cat "build " name) nil (cat (at b1 2) (at b2 2)))
+        (check-bugs (vgs/valgrind-argv vg-bin dir (list "-q" "--error-exitcode=99" exe)) 0
+                    (list (cons label "Conditional jump or move depends on uninitialised value(s)")) 0)))))
+
+;; Builds the probe and runs both controls. The 48 failing sizes of each 4,096 are consecutive, so a scan in steps of 32
+;; cannot miss them.
+(def- check-valgrind ((vg-bin str) (cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((src (sh/path-join dir "probe.c")) (exe (sh/path-join dir "probe")))
+    (write-file src (probe-src))
+    (let ((b (sh/exec-cmd (list cc "-std=c11" "-O0" "-g" "-fno-builtin" src "-o" exe) "")))
+      (if (not (fx= (at b 0) 0))
+        (check "build the C probe" nil (at b 2))
+        (let* ((vg (vgs/valgrind-argv vg-bin dir (list "-q" "--error-exitcode=99" exe)))
+               (scan (sweep (unsuppressed vg) 64 32 128))
+               (hits (loader-hits scan nil))
+               (f0 (check "unsuppressed scan: every failure is the loader false positive"
+                          (null (unexpected scan t)) (describe (unexpected scan t))))
+               (f1 (fx+ (check-bugs vg 0 (bugs) f0)
+                        (fx+ (check-library vg-bin cc dir "ld-linux-probe.so.2" nil "constructor-of-a-library-named-like-the-loader")
+                             (check-library vg-bin cc dir "libprobe.so" (list "-DDIRECT") "constructor-named-handle_preload_list")))))
+          (if (null hits)
+            (progn (tk/skip! "valgrind_support loader false positive" "this host's loader does not show it") f1)
+            (let ((hit (at (car hits) 0)))
+              (check-bugs vg hit (bugs) (fx+ f1 (check-positive vg hit))))))))))
+
+;; Runs the text checks everywhere and the Valgrind controls where Valgrind and a C compiler exist.
+(def- run-tests () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((fails (sh/with-temp-dir "valgrind-support"
+                 (lambda ((dir str)) -> i64
+                   (let ((f0 (fx+ (check-argv dir) (check-planted dir))) (vg (sh/which "valgrind")) (cc (or (sh/which "cc") (sh/which "gcc"))))
+                     (cond
+                       ((null vg) (tk/skip! "valgrind_support controls" "valgrind not found") f0)
+                       ((null cc) (tk/skip! "valgrind_support controls" "C compiler not found") f0)
+                       (t (fx+ f0 (check-valgrind vg cc dir)))))))))
+    (tk/finish! (fx= fails 0) "[PASS] valgrind_support_test" (cat (str fails) " check(s) failed"))))
+
+;; Dispatch the discovery subprocess without starting another full test run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (cdr (sys-argv)) (list "--check-lookup")) (check-lookup-child) (run-tests)))

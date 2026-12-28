@@ -10,6 +10,7 @@
 ;;; libcublas nor libcuda (the mock driver is supplied at load time).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import alien_serve_mock_libcuda :as mlc)
 (import ml_llm_test_helpers :only (count-sub))
@@ -76,9 +77,7 @@
     exe))
 
 ;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or definite / indirect leak).
-;; DEBUGINFOD_URLS is cleared for Valgrind alone, because with it Valgrind waits out network timeouts
-;; for debug information this suite never needs.
-(def- run-suite! ((dir str) (exe str)) -> i64 (!io !fs !exec)
+(def- run-suite! ((dir str) (exe str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((env (list (cons "ALIEN_H100_QUIET" "1")))
          (offs (sh/path-join dir "desc_offsets.txt"))
          (out (run-ok! "run alien_serve_host_test" env (list exe (sh/path-join dir "work") offs))))
@@ -89,10 +88,11 @@
         (if (null vg)
           (progn (print "[SKIP] Valgrind Memcheck alien_serve_host_test: valgrind not found") 0)
           (let* ((vlog (sh/path-join dir "vg.log"))
-                 (vout (run-ok! "valgrind alien_serve_host_test" (cons (cons "DEBUGINFOD_URLS" nil) env)
-                         (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
-                               "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" (cat "--log-file=" vlog)
-                               exe (sh/path-join dir "work_vg") offs)))
+                 (vout (run-ok! "valgrind alien_serve_host_test" env
+                         (vgs/valgrind-argv vg dir
+                           (list "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                                 "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" (cat "--log-file=" vlog)
+                                 exe (sh/path-join dir "work_vg") offs))))
                  (vtxt (read-file vlog)))
             (if (and (s/contains vout "[PASS] alien_serve_host_test:") (s/contains vtxt "ERROR SUMMARY: 0 errors from 0 contexts"))
               (progn (print "[PASS] Valgrind Memcheck alien_serve_host_test (libalien_serve_cuda.so + mock libcuda.so.1): 0 errors, 0 definite/indirect leaks") 0)

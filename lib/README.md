@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/`)
 
-By design (keeping the embedded stdlib lean and placing specialized APIs in opt-in library packages), `lib/` provides an **opt-in package tier** (119 documented package entries: 109 packages below, including data formats, serialization, compression, archives, codecs, image/audio/media, cryptography, PKI/X.509/OpenSSH, WebAssembly, SQL/SQLite/TSDB/Datalog, PDF/XLSX/TTF/SVG/raster, HTML5/CSS/HTTP/DNS/GraphQL/QUIC/TLS, search/BM25/BPE/regex/unicode/textidx, graph/pathfind/HNSW/ANN, git/diff/LSP/PEG/CRDT/Raft, core dense/sparse linear algebra, FFT, autodiff, rational/decimal, core ODE/interpolation, classical statistics/optimization/tree ML, DSP, vision, and AlienOS App SDK packages, plus 10 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Niche scientific, engineering simulation, computational geometry, operations research, and specialized numerical/statistical/time-series libraries live in the companion repository [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
+By design (keeping the embedded stdlib lean and placing specialized APIs in opt-in library packages), `lib/` provides an **opt-in package tier** (120 documented package entries: 109 packages below, including data formats, serialization, compression, archives, codecs, image/audio/media, cryptography, PKI/X.509/OpenSSH, WebAssembly, SQL/SQLite/TSDB/Datalog, PDF/XLSX/TTF/SVG/raster, HTML5/CSS/HTTP/DNS/GraphQL/QUIC/TLS, search/BM25/BPE/regex/unicode/textidx, graph/pathfind/HNSW/ANN, git/diff/LSP/PEG/CRDT/Raft, core dense/sparse linear algebra, FFT, autodiff, rational/decimal, core ODE/interpolation, classical statistics/optimization/tree ML, DSP, vision, and AlienOS App SDK packages, plus 11 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Niche scientific, engineering simulation, computational geometry, operations research, and specialized numerical/statistical/time-series libraries live in the companion repository [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -1320,6 +1320,10 @@ Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alie
   - **File:** [`san_probe.aln`](audit_mods/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Role:** Cached sanitizer compiler probe: `probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`
+- **`valgrind_support`:**
+  - **File:** [`valgrind_support.aln`](audit_mods/valgrind_support.aln)
+  - **Capabilities (max):** `pure` + `!fs-ro !exec` (imports `sh`)
+  - **Role:** Valgrind command lines for test gates with a glibc loader suppression and debuginfod disabled: `valgrind-argv`, `ld-preload-supp-text`
 - **`shard_plan`:**
   - **File:** [`shard_plan.aln`](audit_mods/shard_plan.aln)
   - **Capabilities (max):** `pure`

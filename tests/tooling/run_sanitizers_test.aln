@@ -8,6 +8,7 @@
 ;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import san_probe :as sp)
 
@@ -680,14 +681,15 @@
                                             (touch-checks wd t0 (touch-harnesses) nil)))))))))
 
 ;; One Valgrind Memcheck check "Valgrind <what>" of argv where definite and indirect leaks are errors.
-(def- vg-check ((vg str) (what str) (timeout i64) (want str) (argv (list str))) -> Check
+(def- vg-check ((vg str) (what str) (timeout i64) (want str) (argv (list str))) -> Check !exec
   (vg-check-kinds vg "definite,indirect" what timeout want argv))
 
 ;; One Valgrind Memcheck check of argv (exit 99 on any error) treating the leak kinds in kinds as errors.
-(def- vg-check-kinds ((vg str) (kinds str) (what str) (timeout i64) (want str) (argv (list str))) -> Check
+(def- vg-check-kinds ((vg str) (kinds str) (what str) (timeout i64) (want str) (argv (list str))) -> Check (!fs-ro !exec)
   (make-check (vec (cat "Valgrind " what)
-                   (append (list vg "-q" "--leak-check=full" (cat "--errors-for-leak-kinds=" kinds)
-                       "--error-exitcode=99") argv)
+                   (append (vgs/valgrind-argv vg (sh/dirname (car argv))
+                             (list "-q" "--leak-check=full" (cat "--errors-for-leak-kinds=" kinds)
+                                   "--error-exitcode=99")) argv)
                    nil nil timeout)
               want))
 
@@ -704,7 +706,7 @@
 ;; Valgrind Memcheck of the migrated native Alien harnesses on valid and malformed inputs: rt_format_harness and
 ;; rt_tok_harness (UBSan-trap binaries built above), plus rt_kernels_harness and rt_msl_cpu_emu built -O1 -g by their
 ;; owning suites' --valgrind tier in fresh per-invocation directories.
-(def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) (!io !exec)
+(def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) (!io !fs-ro !exec)
   (if (null vg)
     nil
     (append
@@ -738,7 +740,7 @@
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
 ;; Valgrind), or nil when valgrind or that tier is unavailable.
-(def- valgrind-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) !fs-ro
+(def- valgrind-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) (!fs-ro !exec)
   (if (or (null trap) (null vg))
     nil
     (list (vg-check vg "stage0_vm eval tests/stage0/stage0_t15_smoke.aln" 300

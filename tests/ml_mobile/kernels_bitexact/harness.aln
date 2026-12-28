@@ -2,6 +2,7 @@
 
 (module kernels_bitexact.harness
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import san_probe :as sp)
   (import str :as s)
   (import kernels_pack :as kp)
@@ -516,7 +517,8 @@
            (lines (make-lines))
            (p-rc (kp/pack-kernel-lines lines vfile))
            (cc (or (sh/sys-which "gcc") (sh/sys-which "clang")))
-           (vgp (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99")))
+           (vgp (vgs/valgrind-argv vg dir
+                  (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))))
       (cond
         ((not (fx= p-rc 0)) (print-err "[FAIL] valgrind kernels harness: could not write KHV1 vectors") 1)
         ((null cc) (print-err "[FAIL] valgrind kernels harness: no C compiler (gcc, clang) found") 1)

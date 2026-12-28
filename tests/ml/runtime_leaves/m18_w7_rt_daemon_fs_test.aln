@@ -15,6 +15,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime_build :as rb)
 (import ml_root_pure_helpers :only (patch-bytes rd-u16))
 (import ml_root_str_effect_helpers :only (darwin-p))
@@ -1398,7 +1399,7 @@
       (print "[SKIP] Gate 3 Clang UBSan (clang not installed; ran unsanitized -O2 build)")
       t)
     (if (stringp vg)
-      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "-q" exe) "")))
+      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp (list "--error-exitcode=99" "--leak-check=full" "-q" exe)) "")))
         (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_RT_GATE3_OK")))
         (print (cat "[PASS] Gate 3: 67/67 C-ABI parity + PLAN_PROFILE & multi-table oracle parity + H1-H5/M1-M4/R3 hostile probes + 512-round 67-leaf fuzz" ubsan-tag " + Valgrind Memcheck (0 errors, 0 leaks)")))

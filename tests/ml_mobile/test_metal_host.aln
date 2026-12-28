@@ -5,6 +5,7 @@
 ;;; Usage: test_metal_host.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import devtools.ml_mobile_metal :as shader)
 (import str :as s)
 (import san_probe :as sp)
@@ -398,8 +399,8 @@
       ((null vg) (tc/skip "metal host valgrind: valgrind not found"))
       ((fx= (len rt-obj) 0) (tc/skip "metal host valgrind: rt_metal_host.o unavailable"))
       (t
-       (let* ((vargs (list vg "--leak-check=full" "--show-leak-kinds=all"
-                           "--errors-for-leak-kinds=all" "--error-exitcode=99"))
+       (let* ((vargs (vgs/valgrind-argv vg dir (list "--leak-check=full" "--show-leak-kinds=all"
+                                                     "--errors-for-leak-kinds=all" "--error-exitcode=99")))
               (ra (sh/exec-cmd (append vargs (list bin-al pq pf16 pf32 pvad)) "")))
          (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
            (progn

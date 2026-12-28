@@ -7,6 +7,7 @@
 ;;; live in tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln and also run under Valgrind Memcheck.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import testkit :as tk)
 (import f32_math :as fm)
 (import ml.runtime_build :as rtbuild)
@@ -352,8 +353,9 @@
     (if (null vg)
       "[SKIP] m12_bh6 Valgrind Memcheck: valgrind not found"
       (progn
-        (checked-exec (list (str vg) "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
-                            bin so))
+        (checked-exec (vgs/valgrind-argv (str vg) (sh/dirname bin)
+                        (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                              bin so)))
         "PASS: m12_bh6 Valgrind Memcheck (mock suite): 0 errors, 0 definite/indirect leaks"))))
 
 ;; Build the Pure-Alien white-box driver, its C access to the daemon's statics and the mock driver without a

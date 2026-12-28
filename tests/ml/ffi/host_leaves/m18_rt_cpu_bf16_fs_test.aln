@@ -5,6 +5,7 @@
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml_ffi_test_helpers :only (all-entries-seen? check! find-tool))
 (import ml_ffi_str_pure_helpers :only (collect-elf-globals))
@@ -386,7 +387,8 @@
     (checked (append ub-cc (ch/ubsan-trap-flags) (list "-o" san) flags))
     (check! "UBSan ABI marker" (equal (checked (list san)) "BF16_ABI_OK"))
     (if (stringp vg)
-      (check! "Memcheck ABI marker" (equal (checked (list (str vg) "--error-exitcode=99" "--leak-check=full" bin)) "BF16_ABI_OK"))
+      (check! "Memcheck ABI marker" (equal (checked (vgs/valgrind-argv (str vg) tmp
+                                                      (list "--error-exitcode=99" "--leak-check=full" bin))) "BF16_ABI_OK"))
       (print "[SKIP] Memcheck: valgrind not found"))
     t))
 

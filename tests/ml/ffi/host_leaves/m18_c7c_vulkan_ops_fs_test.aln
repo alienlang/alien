@@ -17,6 +17,7 @@
 ;;;           and Valgrind Memcheck (0 errors, 0 definite leaks).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -1405,8 +1406,9 @@
           (chk! (cat "GCC SSP parity run failed: " (at rn 1) (at rn 2))
                 (and (fx= (at rn 0) 0) (s/contains (at rn 1) "C7C_PARITY_OK")))
           (if (stringp vg)
-            (let ((rv (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                         "--errors-for-leak-kinds=definite" bin) "")))
+            (let ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                     (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                           "--errors-for-leak-kinds=definite" bin)) "")))
               (chk! (cat "Valgrind Memcheck failed: " (at rv 1) (at rv 2))
                     (and (fx= (at rv 0) 0) (s/contains (at rv 1) "C7C_PARITY_OK")))
               (print "[OK] Gate 5a: GCC -fstack-protector-all + Valgrind Memcheck (0 errors, 0 leaks)"))

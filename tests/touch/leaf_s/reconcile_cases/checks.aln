@@ -3,6 +3,7 @@
 (module reconcile_cases.checks
   (import ml.cabi_harness :as ch)
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.support :only (source run flags engine split gc-flag objects skip linker))
@@ -181,7 +182,7 @@ int main(void) {
            (asan (ch/asan-ubsan-flags san-cc (cat dir "/probe.c") (cat dir "/probe")))
            (san (or asan (ch/ubsan-trap-flags)))
            (san-args (flags san-cc opt dir target))
-           (vg (oa/find-tool "valgrind")))
+           (vg (sh/which "valgrind")))
       (write-file src (cat driver "int main(void) { return run(); }\n"))
       (run (append (append cc (list (gc-flag target))) (objects args (cons src (engine)) dir) (list obj "-o" bin)) 0)
       (run (list bin) 0)
@@ -192,7 +193,7 @@ int main(void) {
       (print (cat "[PASS] reconcile " opt (if asan " ASan/UBSan" " trapping UBSan")))
       (let ((s1 (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime")))
             (s2 (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
-                  (progn (run (list vg "--quiet" "--leak-check=full" "--error-exitcode=99" bin) 0)
+                  (progn (run (vgs/valgrind-argv vg dir (list "--quiet" "--leak-check=full" "--error-exitcode=99" bin)) 0)
                          (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
         (+ s1 s2 (matcher san-args opt dir obj san target) (check-so cc opt dir obj target)))))
 

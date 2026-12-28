@@ -1,6 +1,7 @@
 ;;; Native, whole-tree and cross-target layout checks with immutable separately compiled cases.
 (module layout_cases.legs
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import layout_cases.support :only (source need-run need-written subdir opt-dir compile-leaf c-flags build-output leaves))
@@ -115,14 +116,14 @@
   (def- native-opt ((dir str) (cc str) (target str) (opt str) (driver str) (cases str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((od (opt-dir dir opt)) (bin (cat od "/native"))
            (obj (cat od "/am_layout_leaf_s_" target ".o"))
-           (hdr (cat od "/am_layout_leaf_s_" target ".h")) (vg (oa/find-tool "valgrind")))
+           (hdr (cat od "/am_layout_leaf_s_" target ".h")) (vg (sh/which "valgrind")))
       (need-written (list obj hdr))
       (build-output (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c")) (cat od "/layout.o"))
       (build-output (list cc driver cases obj) bin)
       (need-run (list bin) 0)
       (print (cat "[PASS] layout leaf native " opt ": guards, rows and 60,000 oracle checks (audited standalone object)"))
       (if vg
-        (progn (need-run (list vg "--quiet" "--error-exitcode=97" "--leak-check=full" bin) 0)
+        (progn (need-run (vgs/valgrind-argv vg od (list "--quiet" "--error-exitcode=97" "--leak-check=full" bin)) 0)
                (print (cat "[PASS] layout leaf Valgrind Memcheck " opt ": 0 errors")) 0)
         (progn (print "[SKIP] layout leaf Valgrind: valgrind not found") 1))))
 

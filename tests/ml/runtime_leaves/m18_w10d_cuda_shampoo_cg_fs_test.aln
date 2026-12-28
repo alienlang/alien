@@ -11,6 +11,7 @@
 ;;;   Gate 4: Live standalone --backend cpu daemon + two-sided roundtrip smoke + 0 active handle leaks
 ;;;   Gate 5: Comment/string-aware balanced paren-depth def/def- <= 150 LOC & file <= 1,500 LOC self-check
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -1315,7 +1316,8 @@
     (if (not (null vg))
       (let* ((rb2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc w10d-a "-o" vg-bin "-lm") ""))
              (_c2 (check! (cat "Valgrind Gate 3 build failed: " (at rb2 2)) (fx= (at rb2 0) 0)))
-             (rv1 (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--quiet" vg-bin) ""))
+             (vga (vgs/valgrind-argv (str vg) dir (list "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--quiet")))
+             (rv1 (sh/exec-cmd (append vga (list vg-bin)) ""))
              (_v1 (check! (cat "Valgrind Gate 3 failed: " (at rv1 2))
                           (and (fx= (at rv1 0) 0) (s/contains (at rv1 1) "W10D_GATE3_CABI_OK"))))
              (rb3 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
@@ -1323,7 +1325,7 @@
                                        (append w2-defs (append (list osrc w10d-a)
                                                                (append other-flags (list "-o" ovg "-pthread" "-ldl" "-lm"))))) ""))
              (_c3 (check! (cat "Valgrind Gate 3b oracle build failed: " (at rb3 2)) (fx= (at rb3 0) 0)))
-             (rv2 (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--quiet" ovg) "")))
+             (rv2 (sh/exec-cmd (append vga (list ovg)) "")))
         (check! (cat "Valgrind Gate 3b oracle failed: " (at rv2 2))
                 (and (fx= (at rv2 0) 0) (s/contains (at rv2 1) "W10D_GATE3B_ORACLE_OK")))
         (print "[PASS] Gate 3: 12/12 C-ABI bitwise oracles + M1/M2/u64-wrap hostile fuzz + mock-CUDA kernel identity/args/grid oracle under Clang -O2 trapping UBSan (-Werror) & Valgrind Memcheck (0 errors, 0 leaks)"))

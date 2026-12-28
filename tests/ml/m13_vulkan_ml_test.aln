@@ -8,6 +8,7 @@
 (import devtools.mod_path :as mp)
 (import fs_safe :as fs_safe)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml_root_pure_helpers :only (expect-all! expect-contains!))
 
@@ -175,8 +176,9 @@
   (let ((vg (sh/which "valgrind")))
     (if (null vg)
       (print "[SKIP] Valgrind Memcheck of the Pure-Alien Vulkan driver: valgrind not found")
-      (let ((out (checked! timer "1200" (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
-                                              "--errors-for-leak-kinds=definite" exe))))
+      (let ((out (checked! timer "1200" (vgs/valgrind-argv (str vg) (sh/dirname exe)
+                                          (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                                "--errors-for-leak-kinds=definite" exe)))))
         (expect-driver-pass! "valgrind" out)
         (print "[PASS] Valgrind Memcheck: Pure-Alien Vulkan driver + interpreter, 0 errors, 0 definite leaks")))
     t))
@@ -398,7 +400,8 @@
       (if (null vg)
         (print "[SKIP] Vulkan extension-count clamp Valgrind check: valgrind not found")
         (progn
-          (checked! timer "120" (list (str vg) "--leak-check=full" "--error-exitcode=1" drv-exe fake-so))
+          (checked! timer "120" (vgs/valgrind-argv (str vg) dir
+                                  (list "--leak-check=full" "--error-exitcode=1" drv-exe fake-so)))
           (print "[PASS] Valgrind: Vulkan extension-count clamp rejects VK_INCOMPLETE n_ext > RT_VK_MAX_EXTS with 0 OOB reads")))
       t)))
 

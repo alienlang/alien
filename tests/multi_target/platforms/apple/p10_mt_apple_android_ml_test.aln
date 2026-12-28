@@ -11,6 +11,7 @@
 (import fs_safe :as fs_safe)
 (import ml.runtime_build :as rb)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import mt_test_helpers :only (all-substr-p exec-sh first-missing native-target no-skip-mode-p nul-cstr record-optional-skip
                                record-tag4 section-named sh-quote u16-le vk-kernel-names which-or-empty))
@@ -634,8 +635,9 @@
         (label "Valgrind Memcheck: Pure-Alien P10 driver + shared SPIR-V interpreter, 0 errors, 0 definite / indirect leaks"))
     (if (fx= (len vg) 0)
       (record-optional-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
-      (let* ((r (sh/exec-timeout 1800 nil (list vg "-q" "--error-exitcode=99" "--leak-check=full"
-                                              "--errors-for-leak-kinds=definite,indirect" exe "--large-once") ""))
+      (let* ((r (sh/exec-timeout 1800 nil (vgs/valgrind-argv vg (sh/dirname exe)
+                                            (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                                  "--errors-for-leak-kinds=definite,indirect" exe "--large-once")) ""))
              (out (at r 1)))
         (p10-check st label (and (fx= (at r 0) 0) (s/contains out "failures=0") (s/contains out "P10_VULKAN_LLM_DRIVER_PASSED"))
                    (s/trunc (cat "rc=" (str (at r 0)) " " (at r 2)) 600 "..."))))))

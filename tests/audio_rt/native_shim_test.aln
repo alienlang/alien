@@ -14,6 +14,7 @@
 (import result :as res)
 (import bridges.leaf_abi_build :as probe)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
@@ -497,10 +498,12 @@
 
 ;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available. Emulated time is not
 ;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
-(def- run-valgrind ((bin str)) -> i64 (!io !exec)
-  (if-some (vg (find-tool "valgrind"))
-    (let ((r (sh/exec-cmd (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0" vg "--fair-sched=yes" "--error-exitcode=42"
-                                "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin)
+(def- run-valgrind ((bin str)) -> i64 (!io !fs-ro !exec)
+  (if-some (vg (sh/which "valgrind"))
+    (let ((r (sh/exec-cmd (append (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0")
+                                  (vgs/valgrind-argv vg (sh/dirname bin)
+                                    (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                                          "--errors-for-leak-kinds=definite,indirect,possible" bin)))
                           "")))
       (if (fx= (at r 0) 0)
         (progn (print "[OK] native_shim_test (valgrind memcheck + leak-free)") 0)

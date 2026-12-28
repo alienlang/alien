@@ -5,6 +5,7 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target expose-i64-inlines
            compile-sanitizer-main probe-sanitizer))
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 
 ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
@@ -1380,11 +1381,10 @@
                                  (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
                              (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1))))
                         (t (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))))
-               ;; Keep Memcheck local: fetching optional libc debug symbols can stall the suite before the binary runs.
-               (r-vg (if-some (vg (find-tool "valgrind"))
-                       (let ((vr (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
-                                               (list vg "--error-exitcode=42" "--leak-check=full"
-                                                     "--errors-for-leak-kinds=definite,indirect,possible" b-o2) "")))
+               (r-vg (if-some (vg (sh/which "valgrind"))
+                       (let ((vr (sh/exec-cmd (vgs/valgrind-argv vg wd
+                                                 (list "--error-exitcode=42" "--leak-check=full"
+                                                       "--errors-for-leak-kinds=definite,indirect,possible" b-o2)) "")))
                          (if (fx= (at vr 0) 0)
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))

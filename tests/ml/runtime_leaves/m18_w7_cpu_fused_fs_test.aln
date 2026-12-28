@@ -19,6 +19,7 @@
 ;;;           tiny CONCAT2 & rejected SDPA keep pool_threads==0, plus m14_spec_fast_kv_commit_test.aln).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
@@ -896,8 +897,9 @@
     (print "[PASS] Gate 3a: direct C-ABI parity + 128-iter seeded hostile fuzz across all 52 w7cf_* exports")
     (let ((vg (sh/which "valgrind")))
       (if (stringp vg)
-        (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                     "--errors-for-leak-kinds=definite,indirect" exe) "")))
+        (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                 (list "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect" exe)) "")))
           (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
                 (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK")))
           (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 52 w7cf_* exports"))

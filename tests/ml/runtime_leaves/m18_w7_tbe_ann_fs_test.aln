@@ -20,6 +20,7 @@
 ;;;   Gate 4: runtime_build.aln w7-tbe-ann batch selector & live alien-ml-rt TBE+ANN RPC round-trip.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -32,23 +33,6 @@
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w7_tbe_ann_fs_test FAIL: " msg))))
-
-;; Valgrind suppression for one glibc loader false positive, and nothing else. At a narrow range of
-;; argv and environment sizes, the AVX2 strcmp that ld.so runs for a preloaded Valgrind library reads
-;; uninitialised bytes from a handle_preload_list stack allocation, so Memcheck reports a conditional
-;; in strcmp called by _dl_name_match_p under handle_preload_list before main even runs. Pinning all
-;; three frames leaves a client strcmp on uninitialised memory, and every leaf error, fully reported.
-(def- ld-preload-supp-src () -> str
-  (string-join
-    (list "{" "   glibc_ld_preload_strcmp_avx2_uninit" "   Memcheck:Cond" "   fun:strcmp"
-          "   fun:_dl_name_match_p" "   ..." "   fun:handle_preload_list" "}" "")
-    "\n"))
-
-;; Runs one Valgrind command with DEBUGINFOD_URLS cleared. With it set, Valgrind waits out network
-;; timeouts for debug information these gates never need, while every other command keeps its
-;; environment.
-(def- run-valgrind ((argv (list str))) -> (tuple i64 str str) !exec
-  (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil)) argv ""))
 
 ;; Reads a NUL-terminated C string from b starting at off.
 (def- rd-cstr ((b str) (off i64)) -> str
@@ -1777,9 +1761,7 @@
          (_rk (chk! (cat "run gate3 plain (--bench): " (at rr 1) (at rr 2))
                     (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK"))))
          (clang (sh/which "clang"))
-         (vg (sh/which "valgrind"))
-         (supp (sh/path-join tmp "ld_preload.supp"))
-         (_ws (write-file supp (ld-preload-supp-src))))
+         (vg (sh/which "valgrind")))
     (if (stringp clang)
       (let* ((uexe (sh/path-join tmp "w7_parity_fuzz_ubsan"))
              (ucr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
@@ -1792,9 +1774,9 @@
         (print "[OK] Gate 3a: Clang trapping UBSan differential parity + 512-iter hostile fuzz across all 72 leaves"))
       (print "[SKIP] Gate 3a: clang not found for UBSan"))
     (if (stringp vg)
-      (let ((vr (run-valgrind (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                    "--errors-for-leak-kinds=definite,indirect"
-                                    (cat "--suppressions=" supp) exe))))
+      (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                (list "--error-exitcode=99" "--leak-check=full"
+                                      "--errors-for-leak-kinds=definite,indirect" exe)) "")))
         (chk! (cat "valgrind memcheck failed: " (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
         (print "[OK] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 72 leaves"))
@@ -1837,9 +1819,9 @@
       ;; Only this run asks for the alternate signal stack; both native runs above keep the
       ;; kernel's normal-stack fallback. The harness comment at w7_sigalt gives the reason.
       (if (stringp vg)
-        (let ((vr3 (run-valgrind (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect"
-                                       (cat "--suppressions=" supp) e3c tmp "sigaltstack"))))
+        (let ((vr3 (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                   (list "--error-exitcode=99" "--leak-check=full"
+                                         "--errors-for-leak-kinds=definite,indirect" e3c tmp "sigaltstack")) "")))
           (chk! (cat "valgrind gate3c failed: " (at vr3 1) (at vr3 2))
                 (and (fx= (at vr3 0) 0) (s/contains (at vr3 1) "W7_TBE_ANN_GATE3C_OK")))
           (print "[OK] Gate 3c: Dynamic-pagesize SIGBUS (pre/post-CRC/post-val), H1/H2/L-1/C1-R2 TOCTOU, M4-R2 HNSW, H2 SIGFPE, H1 RPC + Valgrind 0 errors / 0 leaks"))

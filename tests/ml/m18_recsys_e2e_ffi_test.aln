@@ -8,6 +8,7 @@
 ;;; On Linux it also runs the engine on a recording driver (tests/ml/recsys/recsys_e2e_trace_driver.aln).
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import crypto :as cr)
@@ -381,9 +382,10 @@
                   nil
                   (let* ((argv (if (null vg)
                                  (list test-bin scratch)
-                                 (list vg "--error-exitcode=99" "--leak-check=full"
-                                       "--errors-for-leak-kinds=definite,indirect,possible"
-                                       test-bin scratch)))
+                                 (vgs/valgrind-argv vg tmp
+                                   (list "--error-exitcode=99" "--leak-check=full"
+                                         "--errors-for-leak-kinds=definite,indirect,possible"
+                                         test-bin scratch))))
                          (run (exec-bounded argv tsec))
                          (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
                     (and (fx= (at run 0) 0) io-ok))))))))))))

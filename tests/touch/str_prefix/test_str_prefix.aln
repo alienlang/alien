@@ -9,6 +9,7 @@
 ;;; Usage: build/alien-run --lib-dir lib tests/touch/str_prefix/test_str_prefix.aln SCRATCH_DIR
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import touch.aot_arm64 :as a64)
 (import touch.aot_c11 :as c11)
@@ -155,7 +156,7 @@
   (let* ((objs (leaf-objs dir (leaves))) (app (cat dir "/app.c")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
          (rest (paths (cat dir "/") (core-names) ".o")) (srcs (paths "ext/touch/core/" (core-names) ".c"))
          (compile (lambda ((n str)) -> (list str) (append (cc-base clang) (list "-O2" "-c" (cat "ext/touch/core/" n ".c") "-o" (cat dir "/" n ".o")))))
-         (san (cat dir "/host_ubsan")) (vg (sh/sys-which "valgrind")))
+         (san (cat dir "/host_ubsan")) (vg (sh/which "valgrind")))
     (if (not (all-ok "hosted build"
                (append (cons (driver-cmd htgt "str_prefix_host" (cat dir "/drv.o")) (leaf-cmds dir htgt (leaves)))
                  (append (map-list compile (cons "am_vm" (core-names)))
@@ -167,7 +168,7 @@
       (+ (must-pass "-O2" (list bin bc "200000"))
          (must-pass "trapping UBSan" (list san bc "50000"))
          (if (null vg) (progn (print "[SKIP] Valgrind: valgrind not found") 0)
-           (must-pass "Valgrind" (list vg "-q" "--error-exitcode=9" "--leak-check=no" bin bc "500")))
+           (must-pass "Valgrind" (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=9" "--leak-check=no" bin bc "500"))))
          (must-fail "exchanged arguments in the bytecode" "VM" (list bin (cat dir "/swapped/app.ambc") "1000"))
          (must-fail "exchanged arguments in the C11 app" "C11 AOT" (list (cat bin "_swapped") bc "1000"))
          (must-fail "strict slice in the bytecode" "VM slice" (list bin (cat dir "/strict/app.ambc") "1000"))

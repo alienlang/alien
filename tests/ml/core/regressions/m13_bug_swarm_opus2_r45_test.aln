@@ -27,6 +27,7 @@
 
 (import str :as strx)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.cabi_harness :as ch)
@@ -283,7 +284,8 @@
       (progn (print "  [SKIP] R45-2 Valgrind Memcheck: valgrind not found") (list "R45-2 Valgrind Memcheck"))
       (progn
         (run-ok! "R45-2 Valgrind Memcheck"
-                 (list (str vg) "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" exe))
+                 (vgs/valgrind-argv (str vg) (sh/dirname exe)
+                   (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" exe)))
         (print "  [OK] R45-2 driver under Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")
         nil))))
 

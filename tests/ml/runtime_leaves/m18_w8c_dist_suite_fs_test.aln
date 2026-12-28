@@ -16,6 +16,7 @@
 ;;;   Gate 5: Leaf source file size caps (<= 1,500 LOC per rt_w8c_dist_leaves_{a,b,c}.aln)
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -1279,8 +1280,9 @@
     (if (not (null vg))
       (let* ((rb2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc w8c-a "-o" vg-bin) ""))
              (_c2 (check! (cat "Valgrind Gate 3 build failed: " (at rb2 2)) (fx= (at rb2 0) 0)))
-             (rv (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all"
-                                    "--quiet" vg-bin) "")))
+             (rv (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                (list "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all"
+                                      "--quiet" vg-bin)) "")))
         (check! (cat "Valgrind Memcheck Gate 3 failed: " (at rv 2))
                 (and (fx= (at rv 0) 0) (s/contains (at rv 1) "W8C_GATE3_ALL_44_OK")))))
     ;; Gate 3b: real production C-header differential whitebox oracle.

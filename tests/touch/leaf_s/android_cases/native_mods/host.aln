@@ -2,6 +2,7 @@
 
 (module android_cases.native_mods.host
   (import sh :as sh)
+  (import valgrind_support :as vgs)
   (import str :as s)
   (import android_leaf_s_helpers :as alh)
   (import android_leaf_s_bridge_fixtures :as bridge)
@@ -74,7 +75,7 @@
                (bin (sh/path-join wd "unit_o2"))
                (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                           "-fno-omit-frame-pointer"))
-               (vg (alh/find-tool "valgrind")))
+               (vg (sh/which "valgrind")))
           (chain-ok!
             (check-bridge-plans root wd cc htgt)
             (check-shared cc re wd obj wd)
@@ -83,6 +84,6 @@
               (build-run cc "ASan + UBSan" src obj wd (sh/path-join wd "unit_san") san)
               (log-skip "(ASan+UBSan): sanitizer runtime unavailable"))
             (if (null vg) (log-skip "(Valgrind): valgrind not found")
-              (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin) "")))
+              (let ((ev (sh/exec-cmd (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" bin)) "")))
                 (gate! (= (at ev 0) 0) "(Valgrind Memcheck: 0 errors, 0 leaks)"
                        (cat "Valgrind:\n" (at ev 1) (at ev 2)))))))))))

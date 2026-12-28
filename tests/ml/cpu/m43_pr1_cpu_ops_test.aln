@@ -3,6 +3,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import result :as res)
 (import num.fft :as fft)
 (import ml.math_pure :as mp)
@@ -208,9 +209,10 @@
   (let ((vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] valgrind m43_pr1_cpu_ops_cabi: valgrind not found") t)
-      (let* ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect"
-                                   bin tmp) ""))
+      (let* ((r (sh/exec-cmd (vgs/valgrind-argv vg tmp
+                               (list "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect"
+                                     bin tmp)) ""))
              (rc (at r 0)))
         (if (and (fx= rc 0) (s/contains (at r 1) "M43_PR1_CPU_OPS_C_PASSED"))
           (progn (print "  [PASS] valgrind Memcheck m43_pr1_cpu_ops_cabi (0 errors, 0 definite/indirect leaks)") t)
