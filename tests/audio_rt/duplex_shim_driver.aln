@@ -48,6 +48,8 @@
 (extern-c b-acct-stop "dup_acct_reader_stop" ((h c-ptr)) -> void)
 (extern-c b-aa-td-req "dup_aa_teardown_req" ((ctx c-ptr)) -> u32)
 (extern-c b-aa-acct-raw "dup_aa_read_acct" ((a c-ptr) (out13 c-ptr)) -> void)
+(extern-c b-rt-inside "dup_rt_inside" () -> i32)
+(extern-c b-gate-word "dup_gate_word" ((ctx c-ptr)) -> u32)
 
 ;; Direct `adsp_ca_duplex_ctx_init` over the spy (`is-w9` 0) or W9 vtable with the mock sine capture pull,
 ;; opening the gate on success.
@@ -72,35 +74,53 @@
           (if (and (fx= rc 0) (not (fx= open-g 0))) (b-gate-open ctx) 0)
           rc)))))
 
-;; Pure-Alien paired AAudio duplex teardown check (`adsp_aa_duplex_manager` 336 B).
-(def- b-aa-stop-pair ((ctx int) (owned i64) (has-cl i64) (cc-out int) (rc2-out int) (pe-out int)) -> i64 !ffi
+;; Paired teardown over streams in=4369 and out=8738, failing `fail` when nonzero, then retrying once.
+;; `obs` gets u64 closes, streams in call order, active ctx/in/out and closes after the retry at 0..48.
+(def- b-aa-stop-pair ((ctx int) (owned i64) (has-cl i64) (fail int) (obs int)) -> i64 !ffi
   (let ((mgr (c-calloc 1 336))
-        (cc (c-calloc 1 4)))
-    (if (or (= mgr 0) (= cc 0))
-      (progn (c-free mgr) (c-free cc) -1)
+        (log (c-calloc 1 48)))
+    (if (or (= mgr 0) (= log 0) (= obs 0))
+      (progn (c-free mgr) (c-free log) -1)
       (progn
+        (ffi-memset obs 0 72)
         (if (not (fx= has-cl 0))
-          (progn (ffi-write-ptr mgr 0 cc) (ffi-write-ptr mgr 24 (b-fn 4)))
+          (progn (ffi-write-ptr mgr 0 log) (ffi-write-ptr mgr 24 (b-fn 4)) (ffi-write-ptr log 8 fail))
           nil)
         (ffi-write-ptr mgr 280 ctx)
         (ffi-write-i32 mgr 288 owned)
         (ffi-write-ptr mgr 296 (if (not (fx= has-cl 0)) 4369 (ffi-null-ptr)))
         (ffi-write-ptr mgr 304 8738)
         (let* ((rc1 (c-aa-stop-pair mgr 100000000))
-               (act (ffi-read-ptr mgr 280))
-               (fat (ffi-read-i32 mgr 328))
-               (rc2
-                 (cond
-                   ((not (fx= has-cl 0)) (if (= act 0) 0 1))
-                   ((and (= act ctx) (fx= fat 1))
-                    (c-aa-stop-pair mgr 100000000))
-                   (t -99))))
-          (if (not (= rc2-out 0)) (ffi-write-i32 rc2-out 0 rc2) nil)
-          (if (not (= cc-out 0)) (ffi-write-i32 cc-out 0 (ffi-read-i32 cc 0)) nil)
-          (if (not (= pe-out 0)) (ffi-write-i32 pe-out 0 (b-prod-try (+ mgr 64))) nil)
-          (c-free cc)
+               ;; Snapshot the manager before the retry, which must not close or clear anything else.
+               (_ (progn
+                    (ffi-write-u64 obs 0 (ffi-read-i32 log 0))
+                    (ffi-write-ptr obs 8 (ffi-read-ptr log 16))
+                    (ffi-write-ptr obs 16 (ffi-read-ptr log 24))
+                    (ffi-write-ptr obs 24 (ffi-read-ptr mgr 280))
+                    (ffi-write-ptr obs 32 (ffi-read-ptr mgr 296))
+                    (ffi-write-ptr obs 40 (ffi-read-ptr mgr 304))
+                    (ffi-write-i32 obs 60 (ffi-read-i32 mgr 328))
+                    (ffi-write-i32 obs 68 (ffi-read-i32 mgr 288))
+                    0))
+               (rc2 (c-aa-stop-pair mgr 100000000)))
+          (ffi-write-u64 obs 48 (ffi-read-i32 log 0))
+          (ffi-write-i32 obs 56 rc2)
+          (ffi-write-i32 obs 64 (b-prod-try (+ mgr 64)))
+          (c-free log)
           (c-free mgr)
           rc1)))))
+
+;; Read teardown observation u64 `i`: closes, close order, active ctx/in/out, closes after retry.
+(def- stop-u ((o int) (i i64)) -> int !ffi
+  (ffi-read-u64 o (fx* i 8)))
+
+;; Read teardown observation i32 `i` at 56..68: retry result, fatal flag, producer try, ownership.
+(def- stop-i ((o int) (i i64)) -> i64 !ffi
+  (ffi-read-i32 o (fx+ 56 (fx* i 4))))
+
+;; Both streams closed exactly once, output first, and the retry closed nothing more.
+(def- close-order-p ((o int)) -> bool !ffi
+  (and (= (stop-u o 0) 2) (= (stop-u o 1) 8738) (= (stop-u o 2) 4369) (= (stop-u o 6) 2)))
 
 ;; Pure-Alien slab alloc/free for spy_slab (16400 B, align 128) and W9 AEC kernel.
 (def- b-slab-alloc ((is-w9 i64) (sr i64) (ml-out int)) -> int !ffi
@@ -408,11 +428,11 @@
          (stats (zalloc128 (b-sizeof 1))) (acct (zalloc128 (b-sizeof 4)))
          (ctx (zalloc128 (b-sizeof 5))) (bad-aa (zalloc128 (b-sizeof 5)))
          (prime (c-calloc 150 4)) (spk (c-calloc 256 4))
-         (a13 (c-calloc 13 8)) (cc-p (c-calloc 1 4)) (rc2-p (c-calloc 1 4)) (pe-p (c-calloc 1 4))
+         (a13 (c-calloc 13 8)) (obs (c-calloc 1 72))
          (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
          (init-ok (and (not (= slab 0)) (not (= mi 0)) (not (= bad-aa 0)) (not (= ctx 0))
                        (not (= stats 0)) (not (= acct 0)) (not (= prime 0)) (not (= spk 0))
-                       (not (= a13 0)) (not (= cc-p 0)) (not (= rc2-p 0)) (not (= pe-p 0))
+                       (not (= a13 0)) (not (= obs 0))
                        (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)
                        (fx= (b-aa-init ctx slab 16000 512 1 1 mi 256 64 200 cf ff sf stats acct 1) 0)))
          (fails
@@ -450,12 +470,19 @@
                     (e6 (chk (and (fx= drop-f 2) (fx= resync-ev 2) (fx= xrun-sum 2) (fx= handoff rhs))
                              "aa accounting conservation identity"))
                     (e7 (chk (fx= (b-aa-init bad-aa slab 16000 512 4294967295 3 mi 256 0 0 cf ff sf stats (ffi-null-ptr) 0) -1) "aa H1 wrap"))
-                    (sp-bad (b-aa-stop-pair ctx 0 0 cc-p rc2-p pe-p))
-                    (e8 (chk (and (fx= sp-bad -4) (fx= (ffi-read-i32 rc2-p 0) -3)) "aa H2 null close fail closed"))
-                    ;; Paired manager teardown with owned=1 frees ctx on success; clean up if stop_pair unexpectedly failed.
-                    (sp-ok (b-aa-stop-pair ctx 1 1 cc-p rc2-p pe-p))
-                    (e9 (chk (and (fx= sp-ok 0) (fx= (ffi-read-i32 cc-p 0) 2) (fx= (ffi-read-i32 rc2-p 0) 0)) "aa stop_pair closes 2"))
-                    (_ (if (not (fx= sp-ok 0)) (progn (c-aa-destroy ctx) (c-free ctx)) nil))
+                    (sp-bad (b-aa-stop-pair ctx 0 0 0 obs))
+                    ;; A missing close operation fails before the producer pauses, and the retry stays fatal.
+                    (e8 (chk (and (fx= sp-bad -4) (= (stop-u obs 0) 0) (= (stop-u obs 3) ctx)
+                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 8738) (= (stop-u obs 6) 0)
+                                  (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1) (fx= (stop-i obs 2) 1))
+                             "aa H2 null close fail closed"))
+                    ;; Paired manager teardown with owned=1 frees ctx on success; clean up if it stayed active.
+                    (sp-ok (b-aa-stop-pair ctx 1 1 0 obs))
+                    (e9 (chk (and (fx= sp-ok 0) (close-order-p obs) (= (stop-u obs 3) 0)
+                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
+                                  (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
+                             "aa stop_pair closes output then input"))
+                    (_ (if (= (stop-u obs 3) ctx) (progn (c-aa-destroy ctx) (c-free ctx)) nil))
                     (f (fx+ (fx+ e1 (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ (fx+ e6 e7) (fx+ e8 e9))))))
                (if (fx= f 0)
                  (print (cat "[PASS] test_aaudio_duplex_accounting_and_recovery (handoff=" (str handoff)
@@ -463,7 +490,7 @@
                  nil)
                f))))
     (if (not (= slab 0)) (b-slab-free 0 slab ml2) nil)
-    (c-free pe-p) (c-free rc2-p) (c-free cc-p) (c-free a13) (c-free spk) (c-free prime)
+    (c-free obs) (c-free a13) (c-free spk) (c-free prime)
     (c-free bad-aa) (c-free acct) (c-free stats) (c-free mi)
     (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
     (if (fx= fails 0) 0 1)))
@@ -636,7 +663,7 @@
          (acct (zalloc128 (b-sizeof 4))) (ctx (zalloc128 (b-sizeof 5))) (ca-ctx (zalloc128 (b-sizeof 3)))
          (cap (c-calloc 2 4)) (spk (c-calloc 256 4))
          (a13 (c-calloc 13 8)) (s3 (c-calloc 3 8))
-         (cc-p (c-calloc 1 4)) (rc2-p (c-calloc 1 4)) (pe-p (c-calloc 1 4))
+         (obs (c-calloc 1 72))
          (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
          (_ (c-shim-stats-init stats))
          (e0 (chk (and (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)
@@ -653,10 +680,12 @@
          (_ (b-aa-acct acct a13))
          (e3 (chk (and (fx= c-err 1) (fx= (b-aa-td-req ctx) 1) (= (ffi-read-u64 a13 96) 1)) "m2 non-disconn fault"))
          ;; M5: non-owned ctx (owned=0) must NOT be freed by stop_pair; prod_gate must be paused (0).
-         (sp-rc (b-aa-stop-pair ctx 0 1 cc-p rc2-p pe-p))
-         (e4 (chk (and (fx= sp-rc 0) (fx= (ffi-read-i32 cc-p 0) 2)
-                       (fx= (ffi-read-i32 rc2-p 0) 0) (fx= (ffi-read-i32 pe-p 0) 0)) "m5 non-owned stop_pair + prod_gate"))
-         (_ (if (not (fx= sp-rc 0)) (c-aa-destroy ctx) nil))
+         (sp-rc (b-aa-stop-pair ctx 0 1 0 obs))
+         (e4 (chk (and (fx= sp-rc 0) (close-order-p obs) (= (stop-u obs 3) 0)
+                       (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
+                       (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
+                  "m5 non-owned stop_pair + prod_gate"))
+         (_ (if (= (stop-u obs 3) ctx) (c-aa-destroy ctx) nil))
          ;; M5: CoreAudio duplex updates frames_rendered=256, min=64, max=192.
          (_ (c-shim-stats-init stats))
          (_ (c-fifo-reset ff)) (_ (c-fifo-reset sf))
@@ -668,11 +697,120 @@
          (_ (c-ca-destroy ca-ctx))
          (_ (b-slab-free 0 slab ml))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 (fx+ e5 e6)))))
-    (c-free pe-p) (c-free rc2-p) (c-free cc-p) (c-free s3) (c-free a13) (c-free spk) (c-free cap)
+    (c-free obs) (c-free s3) (c-free a13) (c-free spk) (c-free cap)
     (c-free ca-ctx) (c-free ctx) (c-free acct) (c-free dstats) (c-free stats) (c-free mi)
     (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
     (if (fx= fails 0)
       (progn (print "[PASS] test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)") 0)
+      1)))
+
+;; Open a fresh 128-frame AAudio duplex context over reset FIFOs, or return null.
+(def- aa-teardown-ctx ((slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (acct int)) -> int !ffi
+  (c-fifo-reset cf) (c-fifo-reset ff) (c-fifo-reset sf)
+  (let ((ctx (zalloc128 (b-sizeof 5))))
+    (if (and (not (= ctx 0)) (fx= (b-aa-init ctx slab 16000 128 1 1 mi 256 0 0 cf ff sf stats acct 1) 0))
+      ctx
+      (progn (c-free ctx) 0))))
+
+;; Restore the interposer state after recording it, so a missing leave reports
+;; as a failed check instead of trapping on the next allocation.
+(def- rt-restore ((inside i64)) -> i64 !ffi
+  (progn (if (fx= inside 1) (b-rt-scope 0)) 0))
+
+;; Empty callbacks must leave the gate and the RT scope exactly as they found
+;; them. Gate bits are B=1, C=2 and GAP=4, and the fixture starts untouched.
+(def- aa-empty-gate-checks ((ctx int) (mi int) (stats int) (acct int) (a13 int) (spk int)) -> i64 (!io !ffi)
+  (let* ((rt0 (b-rt-inside))
+         (word0 (b-gate-word ctx))
+         (_ (fill-f32 spk 0 128 0.75))
+         ;; A fresh gate carries GAP. The empty call takes it, so it has to mark it again on the way out.
+         (rc-empty1 (b-aa-cb-rt ctx spk 0))
+         (rt1 (b-rt-inside))
+         (_ (rt-restore rt1))
+         (_ (b-aa-acct acct a13))
+         (e1 (chk (and (fx= word0 4) (fx= rc-empty1 0) (fx= (b-gate-word ctx) 4) (fx= rt1 rt0)
+                       (= (ffi-read-f32 spk 0) 0.75) (= (ffi-read-f32 spk 508) 0.75)
+                       (= (ffi-read-u64 stats 0) 0) (= (ffi-read-u64 stats 24) 0)
+                       (= (ffi-read-u64 stats 72) 0) (fx= (ffi-read-u32 stats 88) 4294967295)
+                       (fx= (b-aa-mock-get mi 1) 0) (fx= (ffi-read-i64 a13 0) 0))
+                  "aa empty callback restores GAP and renders nothing"))
+         (rc1 (b-aa-cb-rt ctx spk 128))
+         (word1 (b-gate-word ctx))
+         ;; Without a pending GAP the empty call must not invent one, even with no audio buffer at all.
+         (rc-empty2 (b-aa-cb-rt ctx (ffi-null-ptr) 0))
+         (rt2 (b-rt-inside))
+         (_ (rt-restore rt2))
+         (_ (b-aa-acct acct a13))
+         (e2 (chk (and (fx= rc1 0) (fx= word1 0) (fx= rc-empty2 0) (fx= (b-gate-word ctx) 0) (fx= rt2 rt0)
+                       (= (ffi-read-u64 stats 0) 1) (= (ffi-read-u64 stats 24) 0)
+                       (= (ffi-read-u64 stats 72) 128) (fx= (ffi-read-u32 stats 88) 128)
+                       (fx= (b-aa-mock-get mi 1) 1) (fx= (ffi-read-i64 a13 0) 128))
+                  "aa empty null callback leaves a clean gate clean"))
+         ;; The real proof that both empty calls left: the next block is admitted, not held.
+         (rc2 (b-aa-cb-rt ctx spk 128))
+         (e3 (chk (and (fx= rc2 0) (fx= (b-gate-word ctx) 0) (= (ffi-read-u64 stats 0) 2)
+                       (= (ffi-read-u64 stats 24) 0) (= (ffi-read-u64 stats 72) 256)
+                       (fx= (b-aa-mock-get mi 1) 2))
+                  "aa callback after empty calls is admitted")))
+    (fx+ e1 (fx+ e2 e3))))
+
+;; One failed close still attempts both streams in order, keeps the failed
+;; stream and the owned context, and turns every retry into a fatal -3.
+(def- aa-failed-close ((fail int) (want-in int) (want-out int) (slab int) (mi int) (cf int) (ff int)
+                        (sf int) (stats int) (acct int) (obs int)) -> bool !ffi
+  (let ((ctx (aa-teardown-ctx slab mi cf ff sf stats acct)))
+    (if (= ctx 0)
+      nil
+      (let* ((rc (b-aa-stop-pair ctx 1 1 fail obs))
+             ;; The gate reads GAP|C and h_max survives, so nobody destroyed or freed the context.
+             (ok (and (fx= rc -2) (close-order-p obs) (= (stop-u obs 3) ctx)
+                      (= (stop-u obs 4) want-in) (= (stop-u obs 5) want-out)
+                      (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1)
+                      (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 1)
+                      (fx= (b-gate-word ctx) 6) (fx= (ffi-read-u32 ctx 16) 128)))
+             (_ (if (or (= (stop-u obs 3) ctx) (fx= rc -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0)))
+        ok))))
+
+;; Test 7: empty callbacks leave the AAudio gate, and paired teardown closes
+;; output before input on success and on either stream's failure.
+(def- test-aaudio-teardown-gate () -> i64 (!io !ffi)
+  (let* ((ml-p (c-calloc 1 4))
+         (slab (b-slab-alloc 0 16000 ml-p))
+         (ml (ffi-read-i32 ml-p 0))
+         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
+         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
+         (mi (b-aa-mock-new 2))
+         (stats (zalloc128 (b-sizeof 1))) (acct (zalloc128 (b-sizeof 4)))
+         (a13 (c-calloc 13 8)) (obs (c-calloc 1 72)) (spk (c-calloc 128 4))
+         (fi1 (if (and (not (= cf 0)) (not (= cb 0))) (c-fifo-init cf cb 1024 1) -1))
+         (fi2 (if (and (not (= ff 0)) (not (= fb 0))) (c-fifo-init ff fb 1024 1) -1))
+         (fi3 (if (and (not (= sf 0)) (not (= sb 0))) (c-fifo-init sf sb 1024 1) -1))
+         (setup-ok (and (not (= slab 0)) (not (= mi 0)) (not (= stats 0)) (not (= acct 0))
+                        (not (= a13 0)) (not (= obs 0)) (not (= spk 0))
+                        (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)))
+         (_ (if setup-ok (progn (c-shim-stats-init stats) (b-aa-mock-set mi 7 -1)) 0))
+         (ctx (if setup-ok (aa-teardown-ctx slab mi cf ff sf stats acct) 0))
+         (fails
+           (if (= ctx 0)
+             (chk nil "aa teardown gate setup")
+             (let* ((e0 (aa-empty-gate-checks ctx mi stats acct a13 spk))
+                    (sp (b-aa-stop-pair ctx 1 1 0 obs))
+                    (e1 (chk (and (fx= sp 0) (close-order-p obs) (= (stop-u obs 3) 0)
+                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
+                                  (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
+                             "aa teardown closes output then input"))
+                    (_ (if (or (= (stop-u obs 3) ctx) (fx= sp -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0))
+                    ;; A failed output close must not stop the input close, and vice versa.
+                    (e2 (chk (aa-failed-close 8738 0 8738 slab mi cf ff sf stats acct obs)
+                             "aa failed output close keeps output and context"))
+                    (e3 (chk (aa-failed-close 4369 4369 0 slab mi cf ff sf stats acct obs)
+                             "aa failed input close keeps input and context")))
+               (fx+ e0 (fx+ e1 (fx+ e2 e3)))))))
+    (if (not (= slab 0)) (b-slab-free 0 slab ml) nil)
+    (c-free spk) (c-free obs) (c-free a13) (c-free acct) (c-free stats) (c-free mi)
+    (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_aaudio_teardown_gate (empty callbacks leave gate and RT scope, close order, failed closes)") 0)
       1)))
 
 ;; Exercise both real constructors for one pair, destroying each successful context.
@@ -712,7 +850,7 @@
       (progn (print "[PASS] test_duplex_channel_packing (three bad pairs and positive control on both constructors)") 0)
       1)))
 
-;; Run all seven certification suites with the linked native adapters.
+;; Run all eight certification suites with the linked native adapters.
 (def main () -> i64 (!io !ffi)
   (if (fx= (b-setup (if (= (c-getenv "ALIEN_DUPLEX_REQUIRE_RT") 0) 0 1)) 0)
     (chk nil "initialize native vtables and requested RT interposer")
@@ -723,5 +861,6 @@
            (f4 (test-aaudio-hardening))
            (f5 (test-duplex-guard-pins))
            (f6 (test-h3-m2-m5))
-           (tot (fx+ pack (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6))))))
+           (f7 (test-aaudio-teardown-gate))
+           (tot (fx+ pack (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f6) f7))))))
       (if (fx= tot 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1))))
