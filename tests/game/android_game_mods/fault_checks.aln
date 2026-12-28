@@ -1,0 +1,86 @@
+;;; Planted faults, sanitizer checks, and tagged-handle checks for test_android_game.aln.
+
+(module android_game_mods.fault_checks
+  (export check-asan check-fault check-gl-setup-faults check-guard-faults check-tagged-handles)
+  (import sh :as sh)
+  (import str :as s)
+  (import android_game_mods.link_and_run :only (link-mocks run-mocks compile-bridge))
+
+  ;; Retain the sanitizer regression test for a one-byte-short JNI allocation.
+  (def check-asan ((cc str) (wd str) (src str) (bridge str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-no-pie"))
+           (bin (link-mocks cc wd bridge "asan" flags nil))
+           (_ (run-mocks nil bin "test_android_jni_lifecycle" nil))
+           (_ (print "[PASS] Android JNI and GLES3 ASan+UBSan mocks"))
+           (orig (read-file src))
+           (mutated (s/replace-all orig "(buf (c-malloc n))" "(buf (c-malloc (fx- n 1)))"))
+           (mut-src (sh/path-join wd "jni-mutant.aln"))
+           (mut-obj (sh/path-join wd "jni-mutant.o")))
+      (if (equal orig mutated) (error "JNI short-buffer mutation did not match the bridge") 0)
+      (write-file mut-src mutated)
+      (compile-bridge mut-src mut-obj target)
+      (let* ((mut-bin (link-mocks cc wd mut-obj "asan-mutant" flags nil))
+             (r (sh/exec-timeout 120 (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (list mut-bin) "")))
+        (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "heap-buffer-overflow"))
+          (progn (print "[PASS] Android JNI short-buffer mutant caught by ASan (1/1)") 0)
+          (error (cat "ASan missed the short JNI buffer\n" (at r 1) (at r 2)))))))
+
+  ;; Compile a single planted source fault and require a named behavioral failure.
+  (def check-fault ((cc str) (wd str) (jni str) (target str) (file str)
+                   (old str) (new str) (name str) (expected str) (tagged-arch (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((mut-dir (sh/path-join wd name))
+           (_ (sh/mkdir-p mut-dir))
+           (orig (read-file file))
+           (changed (s/replace-all orig old new))
+           (mut-jni (sh/path-join mut-dir (sh/basename jni)))
+           (mut-obj (sh/path-join mut-dir "bridge.o")))
+      (if (equal orig changed) (error (cat "Fault did not match: " name)) 0)
+      (write-file mut-jni (if (equal file jni) changed (read-file jni)))
+      (if (not (equal file jni)) (write-file (sh/path-join mut-dir (sh/basename file)) changed) 0)
+      (compile-bridge mut-jni mut-obj target)
+      (let ((r (sh/exec-timeout 120 nil (list (link-mocks cc wd mut-obj (cat name "-test") nil tagged-arch)) "")))
+        (if (and (fx= (at r 0) 1) (s/contains (at r 2) expected))
+          (progn (print (cat "[PASS] Android mutant caught: " name)) 0)
+          (error (cat "Fault was not caught: " name "\n" (at r 1) (at r 2)))))))
+
+  ;; Plant one fault each in the attribute layout, the shader text and two failure unwinds.
+  (def check-gl-setup-faults ((cc str) (wd str) (jni str) (target str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((gles "ext/game/android/jni/alien_game_gles3.aln"))
+      (check-fault cc wd jni target gles "(gl-attrib 1 4 5126 nil 28 12)" "(gl-attrib 1 4 5126 nil 28 16)"
+                   "gles3-attrib" "GLES3 setup transcript: success" nil)
+      (check-fault cc wd jni target gles "0.42/(1.0+3.2" "0.42/(1.0+2.3"
+                   "gles3-shader" "GLES3 setup transcript: success" nil)
+      (check-fault cc wd jni target gles "(progn (gl-delete-program program) 0)" "0"
+                   "gles3-link-unwind" "GLES3 setup transcript: program link" nil)
+      (check-fault cc wd jni target jni "(gles/init-gl ren) 0)) (gles/destroy-cpu ren)" "(gles/init-gl ren) 0))"
+                   "gl-init-unwind" "[FAIL] android_tagged_heap: 6 blocks" arch)))
+
+  ;; Drop one entry check each: the sound and display-list length limits, the program and viewport checks of a
+  ;; draw, and the exception check on a finished frame.
+  (def check-guard-faults ((cc str) (wd str) (jni str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((gles "ext/game/android/jni/alien_game_gles3.aln"))
+      (check-fault cc wd jni target jni "(guard/g18-jni-pcm-len-ok? n)" "(guard/g18-jni-agdl-retry-ok? n)"
+                   "jni-pcm-limit" "[FAIL] test_android_jni_lifecycle: PCM length endpoints" nil)
+      (check-fault cc wd jni target jni "(fx= (guard/g18-jni-agdl-retry-ok? n) 1)" "(fx>= n 0)"
+                   "jni-agdl-length" "[FAIL] test_android_jni_lifecycle: AGDL lengths 39 and 524289 are never copied" nil)
+      (check-fault cc wd jni target jni "(if (or (ffi-ptr-null? res) (exception? env)) 0 res)" "res"
+                   "jni-result-exception" "[FAIL] test_android_jni_lifecycle: pending exception after the result copy" nil)
+      (check-fault cc wd jni target gles "(or (fx= program 0) (ffi-ptr-null? verts))" "(ffi-ptr-null? verts)"
+                   "gles3-no-program" "GLES3 calls for a renderer without a program" nil)
+      (check-fault cc wd jni target gles "(or (ffi-ptr-null? ren) (fx<= w 0) (fx<= h 0))" "(ffi-ptr-null? ren)"
+                   "gles3-empty-viewport" "GLES3 calls for an empty viewport" nil)))
+
+  ;; Require the lifecycle to pass on tagged heap pointers, and to fail when any one of the three handle
+  ;; signatures goes back to a checked i64.
+  (def check-tagged-handles ((cc str) (wd str) (bridge str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((src "ext/game/android/jni/alien_game_jni.aln")
+           (target (cat arch "-linux")))
+      (run-mocks nil (link-mocks cc wd bridge "tagged" nil arch) "test_android_jni_lifecycle"
+                 (list "[PASS] test_android_jni_lifecycle heap failures:" "[PASS] android_tagged_heap:"))
+      (check-fault cc wd src target src "(cls c-ptr)) -> c-ptr :on-error 0" "(cls c-ptr)) -> i64 :on-error 0"
+                   "i64-gl-init" "[FAIL] test_android_jni_lifecycle: nativeGlInit" arch)
+      (check-fault cc wd src target src "(handle c-ptr) (data" "(handle i64) (data"
+                   "i64-gl-draw" "[FAIL] test_android_jni_lifecycle: nativeGlDrawAgdl" arch)
+      (check-fault cc wd src target src "(handle c-ptr)) -> void" "(handle i64)) -> void"
+                   "i64-gl-destroy" "[FAIL] test_android_jni_lifecycle: nativeGlDestroy deletes" arch)))
+)

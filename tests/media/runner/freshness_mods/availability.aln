@@ -1,0 +1,58 @@
+;;; Prebuilt oracle availability mirrors, placeholder trees, and prebuilt runs for the media freshness phase.
+
+(module runner.freshness_mods.availability
+  (export availability-checks)
+  (import sh :as sh)
+  (import runner.support :only (alien-run last-byte terminal-record lines-of show))
+
+  ;; The prebuilt oracle entry point on placeholder mirrors of a prebuilt cache (empty files at every fixed path that
+  ;; `run.aln --prebuilt-inventory` prints). Unavailable (exit 3, a skip for this runner, naming the file): a mirror
+  ;; without prefix/lib/libwebpdecoder.a, and a mirror whose install manifest lists a header it lacks. Failing (exit 1,
+  ;; never a skip): a mirror with placeholder archives, and one whose zlib archive is a readable tarball with the wrong
+  ;; digest that lists a file the tree lacks (the digest is checked before any listing). Returns (failures skips).
+  (def availability-checks ((tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((inv (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--prebuilt-inventory") ""))
+           (paths (lines-of (at inv 1)))
+           (gap (mirror tmp "avail-gap" paths)) (man (mirror tmp "avail-manifest" paths)) (full (mirror tmp "avail-full" paths))
+           (tarred (mirror tmp "avail-tar" paths))
+           (_ (progn (sh/rm-rf (sh/path-join gap "prefix/lib/libwebpdecoder.a"))
+                     (write-file (sh/path-join man "plain-b-webp/install_manifest.txt") "/old/cache/prefix/include/webp/encode.h\n")
+                     (sh/mkdir-p (sh/path-join tarred "zlib-1.3.1")) (write-file (sh/path-join tarred "zlib-1.3.1/absent.c") "")
+                     (sh/exec-cmd (list "tar" "czf" (sh/path-join tarred "zlib-1.3.1.tar.gz") "-C" tarred "zlib-1.3.1/absent.c") "")
+                     (sh/rm-rf (sh/path-join tarred "zlib-1.3.1/absent.c"))))
+           (r1 (prebuilt-run tmp gap)) (r2 (prebuilt-run tmp full)) (r3 (prebuilt-run tmp man)) (r4 (prebuilt-run tmp tarred))
+           (want1 "MEDIA_ORACLES_UNAVAILABLE the prebuilt artifact prefix/lib/libwebpdecoder.a is missing")
+           (want3 "MEDIA_ORACLES_UNAVAILABLE the prebuilt artifact prefix/include/webp/encode.h is missing"))
+      (cond ((not (and (= (at inv 0) 0) (fx> (length paths) 10))) (progn (print "[FAIL] oracle availability: run.aln --prebuilt-inventory failed") (list 1 0)))
+            ((not (and (= (at r1 0) 3) (equal (terminal-record (at r1 1)) want1)))
+             (progn (print (cat "[FAIL] oracle availability: a cache without one archive did not exit 3 with \"" want1 "\"")) (show (at r1 1) (at r1 2)) (list 1 0)))
+            ((not (and (= (at r3 0) 3) (equal (terminal-record (at r3 1)) want3)))
+             (progn (print (cat "[FAIL] oracle availability: a cache missing an installed header did not exit 3 with \"" want3 "\"")) (show (at r3 1) (at r3 2)) (list 1 0)))
+            ((not (and (= (at r2 0) 1) (fx>= (string-find (cat (at r2 1) (at r2 2)) "wrong digest" 0) 0)))
+             (progn (print "[FAIL] oracle availability: a complete cache with corrupt contents did not fail the prebuilt job") (show (at r2 1) (at r2 2)) (list 1 0)))
+            ((not (and (= (at r4 0) 1) (fx>= (string-find (cat (at r4 1) (at r4 2)) "wrong digest" 0) 0)))
+             (progn (print "[FAIL] oracle availability: a readable wrong-digest archive listing an absent file did not fail the prebuilt job")
+                    (show (at r4 1) (at r4 2)) (list 1 0)))
+            (t (progn (print "[PASS] oracle availability: a missing archive or installed header is unavailable (exit 3); corrupt archives fail (exit 1)")
+                      (list 0 0))))))
+
+  ;; A placeholder mirror named name under tmp (recreated), returned as its path.
+  (def- mirror ((tmp str) (name str) (paths (list str))) -> str (!fs !fs-ro !exec)
+    (let ((d (sh/path-join tmp name))) (progn (sh/rm-rf d) (placeholders d paths) d)))
+
+  ;; The prebuilt oracle entry point with ALIEN_MEDIA_DEPS_DIR at deps.
+  (def- prebuilt-run ((tmp str) (deps str)) -> any (!exec)
+    (sh/exec-in-dir "." (list (cons "ALIEN_MEDIA_DEPS_DIR" deps)) (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "bench/media/run.aln" "--oracles" "--prebuilt-only" (cat deps "-scratch")) ""))
+
+  ;; Creates an empty file at dir/<p> for each relative path (a directory for paths ending in .git).
+  (def- placeholders ((dir str) (ps (list str))) -> i64 (!fs !fs-ro !exec)
+    (if (null ps)
+      0
+      (let ((p (sh/path-join dir (car ps))))
+        (progn (if (string-eq-at p (fx- (len p) 4) ".git") (sh/mkdir-p p) (progn (sh/mkdir-p (dir-of p)) (write-file p "")))
+               (placeholders dir (cdr ps))))))
+
+  ;; The directory part of a path.
+  (def- dir-of ((p str)) -> str
+    (let ((i (last-byte p 47 (fx- (len p) 1)))) (if (fx< i 0) "." (sub p 0 i))))
+)
