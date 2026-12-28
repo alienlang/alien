@@ -23,10 +23,10 @@
     w9-aec-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x m-x stmts onto b-let let-f let-v let-i let-m set-f set-v set-i
+  (import audio_rt.nodes_macros :only (ir-builders ix-x m-x stmts onto b-let let-f let-v let-i let-m set-f set-v set-i
     st-f st-v st-i out for when-m if-m splice))
+  (import audio_rt.nodes_fft :only (zero-each block-program))
   (import audio_rt.fft_common :as fc)
-  (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_fft :as nfft)
 
@@ -293,7 +293,6 @@
     (let* ((_ (if (or (fx= sr 16000) (fx= sr 32000) (fx= sr 48000))
                 t
                 (error (cat "audio_rt.nodes_aec: unsupported AEC sample rate " (str sr)))))
-           (kname (cat "adsp_w9_aec_" (str (fx/ sr 1000)) "k"))
            (regs (append (nfft/fft-const-regions "aec256" 256)
                          (append (fc/make-regions (ir/EF32) 16 (ir/KState) "aec"
                                                   (list (cons "aec_far" 256) (cons "aec_mic" 256)
@@ -316,24 +315,9 @@
                                                                 (cons "aec_serr_t" 256) (cons "aec_pk_r" 256)
                                                                 (cons "aec_pk_m" 256)))))))
            (blk-body (stmts
-                       (for "i" 33
-                         (b-let ((ix (ix-x (* 4 "i"))) (zv (fc/kf32x4 0.0)))
-                           (st-v "aec_xr" ix zv)
-                           (st-v "aec_xm" ix zv)
-                           (st-v "aec_dr" ix zv)
-                           (st-v "aec_dm" ix zv)
-                           (st-v "aec_er" ix zv)
-                           (st-v "aec_em" ix zv)
-                           (st-v "aec_ser" ix zv)
-                           (st-v "aec_sem" ix zv)
-                           (st-v "aec_zr" ix zv)
-                           (st-v "aec_zm" ix zv)))
-                       (for "i" 64
-                         (b-let ((ix (ix-x (* 4 "i"))) (zv (fc/kf32x4 0.0)))
-                           (st-v "aec_err_t" ix zv)
-                           (st-v "aec_serr_t" ix zv)
-                           (st-v "aec_pk_r" ix zv)
-                           (st-v "aec_pk_m" ix zv)))
+                       (zero-each "i" 33 (list "aec_xr" "aec_xm" "aec_dr" "aec_dm" "aec_er" "aec_em" "aec_ser" "aec_sem"
+                                               "aec_zr" "aec_zm"))
+                       (zero-each "i" 64 (list "aec_err_t" "aec_serr_t" "aec_pk_r" "aec_pk_m"))
                        (let-i "cap_ok" 1)
                        (for "i" 128
                          (b-let ((hi (ix-x (+ "i" 128))))
@@ -347,37 +331,23 @@
                            (st-f "aec_far" hi "fr")
                            (st-f "aec_out_spk" "i" "fr")))
                        (let-i "pos" (and (ld "aec_meta" 0) 15))
-                       (splice (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_far" "aec_mic" "aec_re" "aec_im"))
-                       (splice (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw"))
-                       (splice (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_xr" "aec_xm" "aec_dr" "aec_dm"))
+                       (nfft/emit-stereo-fwd 256 fused "aec256" "aec_far" "aec_mic" "aec_re" "aec_im" "aec_xr" "aec_xm"
+                                             "aec_dr" "aec_dm")
                        (aec-predict fused)
-                       (splice (nfft/emit-stereo-ifft-pack 256 "aec_yr" "aec_ym" "aec_syr" "aec_sym" "aec_pk_r"
-                                                           "aec_pk_m"))
-                       (splice (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im"))
-                       (splice (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw"))
-                       (splice (nfft/emit-fft-scale 256 "aec_re" "aec_im"))
+                       (nfft/emit-stereo-inv 256 fused "aec256" "aec_yr" "aec_ym" "aec_syr" "aec_sym" "aec_pk_r"
+                                             "aec_pk_m" "aec_re" "aec_im")
                        (aec-error-and-dtd fused) (aec-dtd-and-transfer fused) (aec-dtd)
-                       (splice (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_err_t" "aec_serr_t" "aec_re"
-                                                             "aec_im"))
-                       (splice (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw"))
-                       (splice (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_er" "aec_em" "aec_ser"
-                                                            "aec_sem"))
+                       (nfft/emit-stereo-fwd 256 fused "aec256" "aec_err_t" "aec_serr_t" "aec_re" "aec_im" "aec_er"
+                                             "aec_em" "aec_ser" "aec_sem")
                        (aec-update-and-res fused)
-                       (splice (nfft/emit-stereo-ifft-pack 256 "aec_er" "aec_em" "aec_zr" "aec_zm" "aec_pk_r"
-                                                           "aec_pk_m"))
-                       (splice (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im"))
-                       (splice (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw"))
-                       (splice (nfft/emit-fft-scale 256 "aec_re" "aec_im"))
+                       (nfft/emit-stereo-inv 256 fused "aec256" "aec_er" "aec_em" "aec_zr" "aec_zm" "aec_pk_r"
+                                             "aec_pk_m" "aec_re" "aec_im")
                        (for "i" 32
                          (b-let ((ix (ix-x (* 4 "i"))) (hi (ix-x (+ 128 (* 4 "i")))))
                            (st-v "aec_out_snd" ix (safe (ld "aec_re" hi)))))
                        (st-i "aec_meta" 0 (and (+ "pos" 1) 15)) (st-i "aec_meta" 1 0)))
            (fr-body (stmts
                       (let-i "ri" (ld "aec_meta" 1)) (out 0 (ld "aec_out_spk" (mask 7 "ri")))
-                      (out 1 (ld "aec_out_snd" (mask 7 "ri"))) (st-i "aec_meta" 1 (and (+ "ri" 1) 127))))
-           (st-blk (ir/make-step "aec" (ir/SKBlock 128) 3 0 blk-body))
-           (st-fr (ir/make-step "aec" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel kname 128 3 2 (list sr) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
-      (sc/program-build kern 128 nil nil nil nil
-                        (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1)) nil (nfft/fft-const-inits "aec256" 256) nil))))
+                      (out 1 (ld "aec_out_snd" (mask 7 "ri"))) (st-i "aec_meta" 1 (and (+ "ri" 1) 127)))))
+      (block-program (cat "adsp_w9_aec_" (str (fx/ sr 1000)) "k") "aec" 128 128 3 2 (list sr) fused 67108864 nil nil
+                     regs blk-body fr-body nil (nfft/fft-const-inits "aec256" 256)))))

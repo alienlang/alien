@@ -17,10 +17,9 @@
     emit-split-analysis-48k emit-split-synthesis-48k)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x i-x stmts onto let-v let-i set-i st-f st-v st-i for stmt
-    splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x stmts onto let-v let-i set-i st-f st-v st-i for
+    stmt))
   (import audio_rt.fft_common :as fc)
-  (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
 
   (ir-builders)

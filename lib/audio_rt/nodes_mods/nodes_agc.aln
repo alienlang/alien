@@ -22,8 +22,9 @@
     agc2-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x stmts onto b-if b-let let-f let-v let-i let-m set-f set-v
-    set-i st-f st-v st-i out for when-m if-m stmt splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x stmts onto b-if b-let let-f let-v let-i let-m set-f set-v
+    set-i st-f st-v st-i for when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (cursor-frame block-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -356,7 +357,7 @@
 
   ;; Inner helper of `emit-adaptive-gain` reusing precomputed `"fr_en"` and `"fr_pk"`.
   (def- adaptive-gain-body ((after (list ir/Stmt)) (fused bool) (blk i64) (fr-rn str) (prob-e ir/Expr)) -> (list ir/Stmt)
-    (let ((blk4 (fxshr blk 2)) (q4 (ix-x (* 4 "q"))) (inv-blk (f64/ 1.0 (f64 blk))))
+    (let ((inv-blk (f64/ 1.0 (f64 blk))))
       (onto after
         (let-f "prob" (fc/clamp-guard-f prob-e 0.0 1.0 0.0))
         (let-f "rms_dbfs" 0.0)
@@ -448,7 +449,6 @@
                   (32000 320)
                   (48000 480)
                   (else (error "audio_rt.nodes_agc: sr must be 16000, 32000, or 48000"))))
-           (kname (cat "adsp_agc2_" (str (fx/ sr 1000)) "k"))
            (regs (append (agc-const-regions)
                          (append (agc-state-regions "agc")
                                  (list (ir/make-region "agc_fr" (ir/EF32) blk 16 (ir/KState) "agc")
@@ -457,14 +457,8 @@
                        (for "i" blk (st-f "agc_fr" "i" (safe (* (guard (in 0 "i") 0.0) 32768.0))))
                        (splice (emit-agc2-frame fused sr blk "agc_fr" (f-x (in 1 0))))
                        (for "i" blk (st-f "agc_out" "i" (safe (* (ld "agc_fr" "i") (con (f64/ 1.0 32768.0))))))
-                       (st-i "agc_i" 10 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "agc_i" 10))
-                      (out 0 (ld "agc_out" (clamp 0 (fx- blk 1) "ri")))
-                      (let-i "rn" (+ "ri" 1))
-                      (st-i "agc_i" 10 (sel (i< "rn" (con blk)) "rn" 0))))
-           (st-blk (ir/make-step "agc" (ir/SKBlock blk) 2 0 blk-body))
-           (st-fr (ir/make-step "agc" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname blk 2 1 (list sr) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
-      (sc/program-build kern blk nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)) nil) (list (sc/WireOut 1 0))
-                        (agc-resets) (agc-const-inits) nil))))
+                       (st-i "agc_i" 10 0))))
+      (block-program (cat "adsp_agc2_" (str (fx/ sr 1000)) "k") "agc" blk blk 2 1 (list sr) fused 16777216 nil nil regs
+                     blk-body
+                     (cursor-frame "agc_i" 10 blk (list (f-x (ld "agc_out" (clamp 0 (fx- blk 1) "ri"))))) (agc-resets)
+                     (agc-const-inits)))))

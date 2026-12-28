@@ -4,6 +4,8 @@
 ;;; when `zero-nyq` is true, `X[2k] = Re(DFT[k])`, `X[2k+1] = Im(DFT[k])` for `k = 1..239`).
 ;;; All twiddled stages (`q = 4` radix-4, `q = 16` radix-3, `q = 48` radix-5) execute 4-wide aligned `TF32x4`
 ;;; SIMD128 butterflies, supporting both `fused` (`XFma`) and `unfused` (`FMul + FAdd`) profiles.
+;;; Also holds the table activations, weight and DCT unpackers, and 24-lane GEMV steps that `nodes_rnn_vad` and
+;;; `nodes_rnnoise*` share.
 (module audio_rt.nodes_rnn_vad_fft
   (export
     fft480-const-regions fft480-const-inits
@@ -12,15 +14,16 @@
     fft960-const-regions fft960-const-inits fft960-qcos-vals
     emit-unpack-fft960-tables
     emit-cfft480 emit-rfft960 emit-irfft960
-    fft960-test-program fft960-roundtrip-program)
+    fft960-test-program fft960-roundtrip-program
+    emit-tansig emit-sigmoid emit-unpack-s8 emit-unpack-dct22 load6 gemv6-step)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x stmts onto b-let let-f let-v let-i let-m set-i st-f st-v st-i
-    out for when-m stmt splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x i-x stmts onto b-when b-let let-f let-v let-i let-m set-f
+    set-v set-i st-f st-v st-i for when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (cursor-frame block-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
-  (import ml.math_pure :as mp)
 
   (ir-builders)
 
@@ -90,6 +93,14 @@
                  (splice (fc/emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3 (ir/IConst 16) (ir/IConst 20)))
                  (splice (fc/emit-r4-finish v4 re-rn im-rn i0 i1 i2 i3))))))
 
+  ;; Twiddle multiply `k` at `ix + 4 * jv` with cosines at `off` and sines at `off + q`.
+  (def- tw-mul ((after (list ir/Stmt)) (fused bool) (k str) (re-rn str) (im-rn str) (tw-rn str) (ix ir/IExpr) (off i64)
+                (q i64)) -> (list ir/Stmt)
+    (let ((j4 (ix-x (* 4 "jv"))))
+      (onto after
+        (splice (fc/emit-cmul-v4 fused k re-rn im-rn tw-rn ix (ix-x (+ (ir/IConst off) j4))
+                                 (ix-x (+ (ir/IConst (fx+ off q)) j4)))))))
+
   ;; Twiddled radix-3 SIMD128 stage (5 groups x `q/4` `TF32x4`, twiddle offset `tw-off`).
   (def- r3-tw ((q i64) (tw-off i64) (fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
     (let* ((j4 (ix-x (* 4 "jv"))) (i0 (ix-x (+ (* (fx* 3 q) "g") j4))) (i1 (ix-x (+ i0 (ir/IConst q))))
@@ -98,11 +109,8 @@
                (stmts
                  (for "jv" (fxshr q 2)
                    (let-v "t0r" (ld re-rn i0)) (let-v "t0m" (ld im-rn i0))
-                   (splice (fc/emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1 (ix-x (+ (ir/IConst tw-off) j4))
-                                            (ix-x (+ (ir/IConst (fx+ tw-off q)) j4))))
-                   (splice (fc/emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
-                                            (ix-x (+ (ir/IConst (fx+ tw-off (fx* 2 q))) j4))
-                                            (ix-x (+ (ir/IConst (fx+ tw-off (fx* 3 q))) j4))))
+                   (tw-mul fused "1" re-rn im-rn tw-rn i1 (fx+ tw-off (fx* 0 q)) q)
+                   (tw-mul fused "2" re-rn im-rn tw-rn i2 (fx+ tw-off (fx* 2 q)) q)
                    (let-v "sr" (+ "t1r" "t2r")) (let-v "sm" (+ "t1m" "t2m")) (let-v "dr" (- "t1r" "t2r"))
                    (let-v "dm" (- "t1m" "t2m")) (st-v re-rn i0 (+ "t0r" "sr")) (st-v im-rn i0 (+ "t0m" "sm"))
                    (let-v "mr" (msub fused half "sr" "t0r")) (let-v "mm" (msub fused half "sm" "t0m"))
@@ -118,17 +126,10 @@
       (ir/SFor "jv" (fxshr q 2)
                (stmts
                  (let-v "t0r" (ld re-rn i0)) (let-v "t0m" (ld im-rn i0))
-                 (splice (fc/emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1 (ix-x (+ (ir/IConst tw-off) j4))
-                                          (ix-x (+ (ir/IConst (fx+ tw-off q)) j4))))
-                 (splice (fc/emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 2 q))) j4))
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 3 q))) j4))))
-                 (splice (fc/emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 4 q))) j4))
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 5 q))) j4))))
-                 (splice (fc/emit-cmul-v4 fused "4" re-rn im-rn tw-rn i4
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 6 q))) j4))
-                                          (ix-x (+ (ir/IConst (fx+ tw-off (fx* 7 q))) j4))))
+                 (tw-mul fused "1" re-rn im-rn tw-rn i1 (fx+ tw-off (fx* 0 q)) q)
+                 (tw-mul fused "2" re-rn im-rn tw-rn i2 (fx+ tw-off (fx* 2 q)) q)
+                 (tw-mul fused "3" re-rn im-rn tw-rn i3 (fx+ tw-off (fx* 4 q)) q)
+                 (tw-mul fused "4" re-rn im-rn tw-rn i4 (fx+ tw-off (fx* 6 q)) q)
                  (let-v "u1r" (+ "t1r" "t4r")) (let-v "u1m" (+ "t1m" "t4m")) (let-v "u2r" (+ "t2r" "t3r"))
                  (let-v "u2m" (+ "t2m" "t3m")) (let-v "u3r" (- "t1r" "t4r")) (let-v "u3m" (- "t1m" "t4m"))
                  (let-v "u4r" (- "t2r" "t3r")) (let-v "u4m" (- "t2m" "t3m")) (st-v re-rn i0 (+ "t0r" (+ "u1r" "u2r")))
@@ -182,28 +183,20 @@
 
   ;; Standalone certified 480-pt real forward FFT test Program (`1 in -> 1 out`, 480-frame `SKBlock`).
   (def fft480-test-program ((fused bool) (zero-nyq bool)) -> sc/Program
-    (let* ((kname (cat "adsp_rfft480" (if fused "_f" "_u")))
-           (regs (append (fft480-const-regions "f480")
-                         (list (ir/make-region "in_b" (ir/EF32) 480 16 (ir/KScratch) "fft")
-                               (ir/make-region "re" (ir/EF32) 240 16 (ir/KScratch) "fft")
-                               (ir/make-region "im" (ir/EF32) 240 16 (ir/KScratch) "fft")
-                               (ir/make-region "spec_b" (ir/EF32) 480 16 (ir/KScratch) "fft")
-                               (ir/make-region "out_b" (ir/EF32) 480 16 (ir/KState) "fft")
-                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))
+    (let* ((regs (append (fft480-const-regions "f480")
+                   (append (fc/make-regions (ir/EF32) 16 (ir/KScratch) "fft"
+                             (list (cons "in_b" 480) (cons "re" 240) (cons "im" 240) (cons "spec_b" 480)))
+                           (list (ir/make-region "out_b" (ir/EF32) 480 16 (ir/KState) "fft")
+                                 (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft")))))
            (blk-body (stmts
                        (for "i" 480 (st-f "in_b" "i" (guard (in 0 "i") 0.0)))
                        (for "z" 120 (st-v "spec_b" (* 4 "z") 0.0))
                        (splice (emit-rfft480 fused "f480" "in_b" "re" "im" "spec_b" zero-nyq))
                        (for "i" 480 (st-f "out_b" "i" (safe (ld "spec_b" "i"))))
-                       (st-i "rd_idx" 0 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "out_b" (clamp 0 479 "ri"))) (let-i "rn" (+ "ri" 1))
-                      (st-i "rd_idx" 0 (sel (i< "rn" 480) "rn" 0))))
-           (st-blk (ir/make-step "fft" (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname 480 1 1 (list 24000) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
-      (sc/program-build kern 480 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil
-                        (fft480-const-inits "f480") nil)))
+                       (st-i "rd_idx" 0 0))))
+      (block-program (cat "adsp_rfft480" (if fused "_f" "_u")) "fft" 480 480 1 1 (list 24000) fused 16777216 nil nil
+                     regs blk-body (cursor-frame "rd_idx" 0 480 (list (f-x (ld "out_b" (clamp 0 479 "ri"))))) nil
+                     (fft480-const-inits "f480"))))
 
   ;; ---- 960-pt Real Forward & Inverse FFT via 480 = 4 * 4 * 2 * 3 * 5 Complex DIT FFT ----
 
@@ -404,40 +397,31 @@
 
   ;; Standalone certified 960-pt real forward FFT test Program (`1 in -> 2 out` `[re, im]` over 481+479 slots, 960-frame `SKBlock`). Outputs `X_re[0..480]` on ch 0 and `X_im[0..480]` on ch 1 (0 for indices `481..959`).
   (def fft960-test-program ((fused bool)) -> sc/Program
-    (let* ((kname (cat "adsp_rfft960" (if fused "_f" "_u")))
-           (regs (append (fft960-const-regions "f960")
-                         (list (ir/make-region "in_b" (ir/EF32) 960 16 (ir/KScratch) "fft")
-                               (ir/make-region "re" (ir/EF32) 480 16 (ir/KScratch) "fft")
-                               (ir/make-region "im" (ir/EF32) 480 16 (ir/KScratch) "fft")
-                               (ir/make-region "ore" (ir/EF32) 960 16 (ir/KState) "fft")
-                               (ir/make-region "oim" (ir/EF32) 960 16 (ir/KState) "fft")
-                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))
+    (let* ((regs (append (fft960-const-regions "f960")
+                   (append (fc/make-regions (ir/EF32) 16 (ir/KScratch) "fft"
+                             (list (cons "in_b" 960) (cons "re" 480) (cons "im" 480)))
+                     (append (fc/make-regions (ir/EF32) 16 (ir/KState) "fft" (list (cons "ore" 960) (cons "oim" 960)))
+                             (list (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))))
            (blk-body (stmts
                        (for "i" 960
                          (st-f "in_b" "i" (guard (in 0 "i") 0.0)) (st-f "ore" "i" 0.0) (st-f "oim" "i" 0.0))
                        (splice (emit-rfft960 fused "f960" "in_b" "re" "im" "ore" "oim"))
                        (for "i" 481 (st-f "ore" "i" (safe (ld "ore" "i"))) (st-f "oim" "i" (safe (ld "oim" "i"))))
-                       (st-i "rd_idx" 0 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "ore" (clamp 0 959 "ri")))
-                      (out 1 (ld "oim" (clamp 0 959 "ri"))) (let-i "rn" (+ "ri" 1))
-                      (st-i "rd_idx" 0 (sel (i< "rn" 960) "rn" 0))))
-           (st-blk (ir/make-step "fft" (ir/SKBlock 960) 1 0 blk-body))
-           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel kname 960 1 2 (list 48000) 6 8 4 fused 33554432 regs (list st-blk st-fr))))
-      (sc/program-build kern 960 nil nil nil nil (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1)) nil (fft960-const-inits "f960") nil)))
+                       (st-i "rd_idx" 0 0))))
+      (block-program (cat "adsp_rfft960" (if fused "_f" "_u")) "fft" 960 960 1 2 (list 48000) fused 33554432 nil nil
+                     regs blk-body (cursor-frame "rd_idx" 0 960
+                                   (list (f-x (ld "ore" (clamp 0 959 "ri"))) (f-x (ld "oim" (clamp 0 959 "ri")))))
+                     nil (fft960-const-inits "f960"))))
 
   ;; Standalone certified 960-pt unwindowed `forward -> inverse` round-trip identity Program (`1 in -> 1 out`, 960-fr).
   (def fft960-roundtrip-program ((fused bool)) -> sc/Program
-    (let* ((kname (cat "adsp_rfft960_rt" (if fused "_f" "_u")))
-           (regs (append (fft960-const-regions "f960")
+    (let* ((regs (append (fft960-const-regions "f960")
                          (append (fc/make-regions (ir/EF32) 16 (ir/KScratch) "fft"
                                                   (list (cons "in_b" 960) (cons "re" 480) (cons "im" 480)
                                                         (cons "zre" 480) (cons "zim" 480) (cons "xre" 484)
                                                         (cons "xim" 484)))
-                                 (append (list (ir/make-region "out_b" (ir/EF32) 960 16 (ir/KState) "fft"))
-                                         (list (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft"))))))
+                                 (list (ir/make-region "out_b" (ir/EF32) 960 16 (ir/KState) "fft")
+                                       (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "fft")))))
            (blk-body (stmts
                        (for "i" 960 (st-f "in_b" "i" (guard (in 0 "i") 0.0)))
                        (for "z" 121 (st-v "xre" (* 4 "z") 0.0) (st-v "xim" (* 4 "z") 0.0))
@@ -445,12 +429,73 @@
                        (splice (emit-rfft960 fused "f960" "in_b" "re" "im" "xre" "xim"))
                        (splice (emit-irfft960 fused "f960" "xre" "xim" "zre" "zim" "re" "im" "in_b"))
                        (for "i" 960 (st-f "out_b" "i" (safe (ld "in_b" "i"))))
-                       (st-i "rd_idx" 0 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "out_b" (clamp 0 959 "ri"))) (let-i "rn" (+ "ri" 1))
-                      (st-i "rd_idx" 0 (sel (i< "rn" 960) "rn" 0))))
-           (st-blk (ir/make-step "fft" (ir/SKBlock 960) 1 0 blk-body))
-           (st-fr (ir/make-step "fft" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname 960 1 1 (list 48000) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
-      (sc/program-build kern 960 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil
-                        (fft960-const-inits "f960") nil))))
+                       (st-i "rd_idx" 0 0))))
+      (block-program (cat "adsp_rfft960_rt" (if fused "_f" "_u")) "fft" 960 960 1 1 (list 48000) fused 67108864 nil nil
+                     regs blk-body (cursor-frame "rd_idx" 0 960 (list (f-x (ld "out_b" (clamp 0 959 "ri"))))) nil
+                     (fft960-const-inits "f960"))))
+
+  ;; ---- Steps shared by the RNN-VAD and RNNoise ports ----
+
+  ;; Emit exact NaN-catching `TansigApproximated(x-e)` (`rnn_activations.h`, `rnn.c:39-63`) reading table `lut-rn`, binding `out-var`.
+  (def emit-tansig ((lut-rn str) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
+    (let* ((v (lambda ((nm str)) -> ir/Expr (ir/XVar (cat pfx nm)))) (x (v "_x")) (ax (v "_ax")) (y0 (v "_y0"))
+           (dx (v "_dx")))
+      (stmts
+        (let-f (cat pfx "_x") x-e) (let-f out-var 1.0)
+        ;; Ordered NaN-catching checks: `!(x < 8.0f) -> 1.0f`, `!(x > -8.0f) -> -1.0f`.
+        (when-m (f< x 8.0)
+          (if-m (f< -8.0 x)
+            (stmts
+              (let-f (cat pfx "_sg") (sel (f< x 0.0) -1.0 1.0)) (let-f (cat pfx "_ax") (abs x))
+              (let-i (cat pfx "_i") (f->i (+ 0.5 (* 25.0 ax))))
+              (let-f (cat pfx "_y0") (ld lut-rn (clamp 0 200 (ir/IVar (cat pfx "_i")))))
+              (let-f (cat pfx "_dx") (- ax (* 0.04 (i->f (v "_i")))))
+              (set-f out-var (* (v "_sg") (+ y0 (* dx (* (- 1.0 (* y0 y0)) (- 1.0 (* y0 dx))))))))
+            (stmts (set-f out-var -1.0)))))))
+
+  ;; Emit exact `SigmoidApproximated(x-e) = 0.5f + 0.5f * TansigApproximated(0.5f * x-e)` into `out-var`.
+  (def emit-sigmoid ((lut-rn str) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
+    (stmts
+      (splice (emit-tansig lut-rn (cat pfx "t") (f-x (* 0.5 x-e)) (cat pfx "_t")))
+      (let-f out-var (+ 0.5 (* 0.5 (ir/XVar (cat pfx "_t")))))))
+
+  ;; Unpack `words` packed words of 4 int8 lanes from `src-rn` into `dst-rn`, scaled by `1/256.0f`.
+  (def emit-unpack-s8 ((after (list ir/Stmt)) (src-rn str) (dst-rn str) (words i64)) -> (list ir/Stmt)
+    (let* ((w4 (ix-x (* 4 "wi"))) (s8 (lambda ((s ir/Expr)) -> ir/Expr (f-x (safe (* (i->f (sar s 24)) 0.00390625))))))
+      (onto after
+        (for "wi" words
+          (let-i "pk" (ld src-rn "wi")) (st-f dst-rn w4 (s8 (i-x (shl "pk" 24))))
+          (st-f dst-rn (+ w4 1) (s8 (i-x (shl "pk" 16))))
+          (st-f dst-rn (+ w4 2) (s8 (i-x (shl "pk" 8)))) (st-f dst-rn (+ w4 3) (s8 (ir/XVar "pk")))))))
+
+  ;; Unpack the 22x22 DCT `dct-rn[i * stride + j] = cos((2*i + 1) * j * pi / 44)` from its 23-entry quarter wave `cos-rn`
+  ;; (`j = 0` is `sqrt(0.5)`; stride 24 pads each row with zeros for the 256-bit GEMV).
+  (def emit-unpack-dct22 ((after (list ir/Stmt)) (dct-rn str) (cos-rn str) (stride i64)) -> (list ir/Stmt)
+    (let ((row (ix-x (* stride "di"))))
+      (onto after
+        (for "di" 22
+          (st-f dct-rn row (safe 0.7071067811865475244))
+          (b-when (fx= stride 24) (st-f dct-rn (+ row 22) 0.0) (st-f dct-rn (+ row 23) 0.0)) (let-i "dm" 0)
+          (let-i "dst" (+ (shl (idx "di") 1) 1))
+          (for "dj0" 21
+            (let-i "dm1" (+ "dm" "dst")) (set-i "dm" (sel (i< "dm1" 88) "dm1" (- "dm1" 88)))
+            (let-i "dq" (sel (i< "dm" 44) "dm" (- 88 "dm"))) (let-m "dneg" (i< 22 "dq"))
+            (let-i "dix" (sel "dneg" (- 44 "dq") "dq")) (let-f "dv0" (ld cos-rn (clamp 0 22 "dix")))
+            (st-f dct-rn (+ row (+ "dj0" 1)) (safe (sel "dneg" (neg "dv0") "dv0"))))))))
+
+  ;; Load 6 `TF32x4` bias tiles `a0..a5` from `b-rn[b-ix + 0..20]`.
+  (def load6 ((after (list ir/Stmt)) (b-rn str) (b-ix ir/IExpr)) -> (list ir/Stmt)
+    (onto after
+      (let-v "a0" (ld b-rn b-ix)) (let-v "a1" (ld b-rn (+ b-ix 4))) (let-v "a2" (ld b-rn (+ b-ix 8)))
+      (let-v "a3" (ld b-rn (+ b-ix 12))) (let-v "a4" (ld b-rn (+ b-ix 16))) (let-v "a5" (ld b-rn (+ b-ix 20)))))
+
+  ;; Emit 6-tile contiguous row-major `TF32x4` GEMV step `a0..a5 += splat(src-rn[iv]) * w-rn[w-base + 24*iv + {0..20}]`:
+  ;; hits 3x 256-bit YMM paired FMAs in `emit_x64_gemv` and contiguous L1 NEON streaming in `emit_a64_gemv`!
+  (def gemv6-step ((after (list ir/Stmt)) (fused bool) (src-rn str) (w-rn str) (iv str) (w-base ir/IExpr))
+      -> (list ir/Stmt)
+    (let ((b0 (ix-x (+ w-base (* 24 (ir/IVar iv))))))
+      (onto after
+        (let-v "xv" (splat (ld src-rn (ir/IVar iv)))) (set-v "a0" (mac fused "xv" (ld w-rn b0) "a0"))
+        (set-v "a1" (mac fused "xv" (ld w-rn (+ b0 4)) "a1")) (set-v "a2" (mac fused "xv" (ld w-rn (+ b0 8)) "a2"))
+        (set-v "a3" (mac fused "xv" (ld w-rn (+ b0 12)) "a3")) (set-v "a4" (mac fused "xv" (ld w-rn (+ b0 16)) "a4"))
+        (set-v "a5" (mac fused "xv" (ld w-rn (+ b0 20)) "a5"))))))

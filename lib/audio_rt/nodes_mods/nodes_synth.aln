@@ -15,8 +15,8 @@
     lower-polyblep lower-polysine lower-xorshift lower-adsr lower-waveshaper lower-voicebank)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x ty-x stmts onto let-f let-v let-t set-f st-f st-v out for
-    stmt splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x ty-x stmts onto let-f let-v let-i let-t set-f st-f
+    st-v st-i out for stmt))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -86,18 +86,11 @@
 
   ;; Lower `NXorshift seed` using 1-element `EI32` state `st` (signed 32-bit wrapped seed, self-heals from 0).
   (def lower-xorshift ((st str) (seed i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (f32 (ir/TF32))
-           (sw (ev/wrap32 seed))
-           (s-val (if (= sw 0) -1831433054 sw)))
-      (list
-        (ir/SLet "x0" i32 (ir/XLoad i32 st (ir/IConst 0)))
-        (ir/SLet "x1" i32 (ir/XSelect i32 (ir/XICmp (ir/IEqI) i32 (ir/XVar "x0") (ir/XInt i32 0))
-                                      (ir/XInt i32 s-val) (ir/XVar "x0")))
-        (ir/SLet "x2" i32 (ir/XIBin (ir/IXor) i32 (ir/XVar "x1") (ir/XIBin (ir/IShl) i32 (ir/XVar "x1") (ir/XInt i32 13))))
-        (ir/SLet "x3" i32 (ir/XIBin (ir/IXor) i32 (ir/XVar "x2") (ir/XIBin (ir/IShrU) i32 (ir/XVar "x2") (ir/XInt i32 17))))
-        (ir/SLet "x4" i32 (ir/XIBin (ir/IXor) i32 (ir/XVar "x3") (ir/XIBin (ir/IShl) i32 (ir/XVar "x3") (ir/XInt i32 5))))
-        (ir/SStore i32 st (ir/IConst 0) (ir/XVar "x4"))
-        (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "x4")) (fc/kf32 4.656612873077393e-10))))))
+    (let ((sw (ev/wrap32 seed)))
+      (stmts
+        (let-i "x0" (ld st 0)) (let-i "x1" (sel (i= "x0" 0) (ir/XInt (ir/TI32) (if (= sw 0) -1831433054 sw)) "x0"))
+        (let-i "x2" (xor "x1" (shl "x1" 13))) (let-i "x3" (xor "x2" (shr "x2" 17))) (let-i "x4" (xor "x3" (shl "x3" 5)))
+        (st-i st 0 "x4") (out 0 (* (i->f "x4") 4.656612873077393e-10)))))
 
   ;; Shared branchless ADSR step update in type code `c` (0 = `TF32`, 1 = `TF32x4`), binding `<pfx>_en` and `<pfx>_sn`.
   ;; Stages: `0 = idle`, `1 = attack`, `2 = decay`, `3 = sustain`, `4 = release`.

@@ -14,8 +14,9 @@
     w8b-neural-ns-program w10c-neural-voice-program rnnoise-trace-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x stmts onto b-when b-let let-f let-v let-i set-f set-v st-f st-v
-    st-i out for when-m if-m splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x stmts onto b-let let-f let-v set-f set-v st-f st-v st-i
+    for when-m if-m splice))
+  (import audio_rt.nodes_fft :only (cursor-frame block-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_rnn_vad_fft :as rvfft)
@@ -26,28 +27,6 @@
   (ir-builders)
 
   ;; ---- 6-Tile Register-Resident `TF32x4` GEMV & GRU Inference ----
-
-  ;; Load 6 `TF32x4` bias vectors `a0..a5` from `rn_w[b-ix + 0..20]`.
-  (def- load6-bias ((after (list ir/Stmt)) (b-ix ir/IExpr)) -> (list ir/Stmt)
-    (onto after
-      (let-v "a0" (ld "rn_w" b-ix))
-      (let-v "a1" (ld "rn_w" (+ b-ix 4)))
-      (let-v "a2" (ld "rn_w" (+ b-ix 8)))
-      (let-v "a3" (ld "rn_w" (+ b-ix 12)))
-      (let-v "a4" (ld "rn_w" (+ b-ix 16)))
-      (let-v "a5" (ld "rn_w" (+ b-ix 20)))))
-
-  ;; Emit 6-tile parallel `TF32x4` GEMV step: `a0..a5 += splat(src-rn[iv]) * rn_w[w-base + 24*iv + {0..20}]`.
-  (def- gemv6-step ((after (list ir/Stmt)) (fused bool) (src-rn str) (iv str) (w-base ir/IExpr)) -> (list ir/Stmt)
-    (let ((b0 (ix-x (+ w-base (* 24 (ir/IVar iv))))))
-      (onto after
-        (let-v "xv" (splat (ld src-rn (ir/IVar iv))))
-        (set-v "a0" (mac fused "xv" (ld "rn_w" b0) "a0"))
-        (set-v "a1" (mac fused "xv" (ld "rn_w" (+ b0 4)) "a1"))
-        (set-v "a2" (mac fused "xv" (ld "rn_w" (+ b0 8)) "a2"))
-        (set-v "a3" (mac fused "xv" (ld "rn_w" (+ b0 12)) "a3"))
-        (set-v "a4" (mac fused "xv" (ld "rn_w" (+ b0 16)) "a4"))
-        (set-v "a5" (mac fused "xv" (ld "rn_w" (+ b0 20)) "a5")))))
 
   ;; Reusable tiled GRU emitter (`N = 24 * ntiles`, `SIGMOID`/`SIGMOID`/`RELU`), reading `in-rn[0..m-1]` and updating `st-rn[0..n-1]` via `safe-v4`.
   (def- rnnoise-gru ((after (list ir/Stmt)) (fused bool) (pfx str) (m i64) (n i64) (in-rn str) (st-rn str)
@@ -63,9 +42,9 @@
         ;; 3-gate loop (`q = 0`: z, `q = 1`: r, `q = 2`: candidate h)
         (for "q" 3
           (for "t" ntiles
-            (load6-bias b-ix)
-            (for "j" m (gemv6-step fused in-rn "j" wi-ix))
-            (for "j" n (gemv6-step fused "rn_ghr" "j" wr-ix))
+            (rvfft/load6 "rn_w" b-ix)
+            (for "j" m (rvfft/gemv6-step fused in-rn "rn_w" "j" wi-ix))
+            (for "j" n (rvfft/gemv6-step fused "rn_ghr" "rn_w" "j" wr-ix))
             (splice (fc/emit-store6 "rn_gt"))
             (if-m (i< (idx "q") 2)
               (stmts
@@ -116,8 +95,8 @@
       (stmts
         ;; 1. `input_dense` (`42 -> 24`, `TANSIG`): `rn_w[0..1007]`, bias `rn_w[1008..1031]`
         (for "sid" 1
-          (load6-bias (ir/IConst 1008))
-          (for "j" 42 (gemv6-step fused "rn_feat" "j" (ir/IConst 0)))
+          (rvfft/load6 "rn_w" (ir/IConst 1008))
+          (for "j" 42 (rvfft/gemv6-step fused "rn_feat" "rn_w" "j" (ir/IConst 0)))
           (splice (fc/emit-store6 "rn_d0")))
         (for "o" 24 (splice (rnf/emit-tansig-rn "id" (f-x (ld "rn_d0" "o")) "tv")) (st-f "rn_d0" "o" "tv"))
         (rnnoise-gru fused "vg" 24 24 "rn_d0" "rn_h_vad" 1032 2760 4488)
@@ -195,12 +174,6 @@
 
   ;; ---- Public Certified Program Builders ----
 
-  ;; Shared 480-sample `SKFrame` readout step (`rn_out_f[ri]` + optional `out1` expression) and ring cursor advance.
-  (def- rn-readout-body ((after (list ir/Stmt)) (out1 (? ir/Expr))) -> (list ir/Stmt)
-    (onto after
-      (let-i "ri" (ld "rn_rd" 0)) (out 0 (ld "rn_out_f" (clamp 0 479 "ri"))) (b-when out1 (out 1 out1))
-      (let-i "rn" (+ "ri" 1)) (st-i "rn_rd" 0 (sel (i< "rn" 480) "rn" 0))))
-
   ;; Shared normalized `rn_out -> rn_out_f` (`1/32768`) conversion loop + cursor reset.
   (def- rn-scale-out-stmts ((after (list ir/Stmt))) -> (list ir/Stmt)
     (onto after
@@ -211,11 +184,9 @@
   (def- build-rnnoise-prog ((kname str) (owner str) (n-out i64) (fused bool) (regs (list ir/Region))
                             (blk-body (list ir/Stmt)) (out1 (? ir/Expr)) (resets (list sc/ResetInit))
                             (consts (list sc/ConstInit))) -> sc/Program
-    (let* ((st-blk (ir/make-step owner (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step owner (ir/SKFrame) 0 n-out (rn-readout-body nil out1)))
-           (kern (ir/make-kernel kname 480 1 n-out (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr)))
-           (ows (if (fx= n-out 1) (list (sc/WireOut 1 0)) (list (sc/WireOut 1 0) (sc/WireOut 1 1)))))
-      (sc/program-build kern 480 nil nil nil nil (list (list (sc/WireIn 0)) nil) ows resets consts nil)))
+    (let ((au (f-x (ld "rn_out_f" (clamp 0 479 "ri")))))
+      (block-program kname owner 480 480 1 n-out (list 48000) fused 268435456 nil nil regs blk-body
+                     (cursor-frame "rn_rd" 0 480 (if-some (e1 out1) (list au e1) (list au))) resets consts)))
 
   ;; Certified `W8b_neural_ns` Program (`adsp_w8b_neural_ns`, 48 kHz, 480 fr, `1 in -> 1 out`, latency 480 fr).
   (def w8b-neural-ns-program ((fused bool)) -> sc/Program

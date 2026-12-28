@@ -20,8 +20,9 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x i-x stmts onto let-f let-v let-i set-v st-f st-v st-i out
-    for splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x stmts onto let-f let-v let-i set-v st-f st-v st-i out
+    for))
+  (import audio_rt.nodes_fft :only (frame-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -131,11 +132,8 @@
                    (let-v "vk" (splat "k")) (let-v "vdrv" (splat "drv")) (let-v "vmix" (splat "mix"))
                    (let-v "vom_mix" (splat "om_mix")) (let-v "vG" (splat "G")) (let-v "vomG" (splat (- 1.0 "G")))
                    (let-v "vG2" (splat "G2")) (let-v "vG3" (splat "G3")) (let-v "vG4" (splat "G4"))
-                   (let-v "vkG4" (splat "kG4")) (zdf-stereo fused)))
-           (st0 (ir/make-step "zdf" (ir/SKFrame) 2 2 body))
-           (kern (ir/make-kernel "adsp_zdf_ladder" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0))))
-      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+                   (let-v "vkG4" (splat "kG4")) (zdf-stereo fused))))
+      (frame-program "adsp_zdf_ladder" "zdf" 0 2 48000 16 fused 524288 ps nil regs body nil)))
 
   ;; ---- 2. Stereo 2x Oversampled Tape Saturation (`tape-sat-program`, `adsp_tape_sat`) ----
 
@@ -209,12 +207,12 @@
                      (sc/make-paramspec 1 "bias" "g_params" 1 -0.5 0.5 0.15 t 0.0)
                      (sc/make-paramspec 2 "mix" "g_params" 2 0.0 1.0 1.0 t 0.0)
                      (sc/make-paramspec 3 "out_gain" "g_params" 3 0.1 2.0 1.0 t 0.0)))
-           (regs (append (list (ir/make-region "hb_c" (ir/EF32) 8 16 (ir/KConst) ""))
-                         (append (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) ""))
-                                 (append (list (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape"))
-                                         (fc/make-regions (ir/EF32) 16 (ir/KState) "tape"
-                                                          (list (cons "tp_up" 64) (cons "tp_se" 64) (cons "tp_so" 64)
-                                                                (cons "tp_dc" 8)))))))
+           (regs (append (list (ir/make-region "hb_c" (ir/EF32) 8 16 (ir/KConst) "")
+                               (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                               (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape"))
+                         (fc/make-regions (ir/EF32) 16 (ir/KState) "tape"
+                                          (list (cons "tp_up" 64) (cons "tp_se" 64) (cons "tp_so" 64)
+                                                (cons "tp_dc" 8)))))
            (body (stmts
                    (let-v "vdrv" (splat (fc/clamp-f (fc/ld-param 0) 0.5 8.0 2.0)))
                    (let-v "vbias" (splat (fc/clamp-f (fc/ld-param 1) -0.5 0.5 0.15)))
@@ -222,16 +220,12 @@
                    (let-v "vogain" (splat (fc/clamp-f (fc/ld-param 3) 0.1 2.0 1.0)))
                    (let-v "vom_mix" (- 1.0 "vmix"))
                    (tanh-rat-v4 fused (ir/XVar "vbias") "bo" "vboff")
-                   (let-i "wp" (ir/XIBin (ir/IAnd) (ir/TI32) (i-x (ld "tp_wp" 0)) (i-x 15)))
+                   (let-i "wp" (and (ld "tp_wp" 0) 15))
                    (tape-stereo-v4 fused)
-                   (st-i "tp_wp" 0
-                     (ir/XIBin (ir/IAnd) (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "wp") (i-x 1)) (i-x 15)))))
-           (st0 (ir/make-step "tape" (ir/SKFrame) 2 2 body))
-           (kern (ir/make-kernel "adsp_tape_sat" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0)))
-           (consts (list (sc/make-constinit "hb_c" (hb31-poly8-vals)))))
+                   (st-i "tp_wp" 0 (and (+ "wp" 1) 15)))))
       ;; Exact latency = 15 frames @ 48 kHz!
-      (sc/program-build kern 15 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil)))
+      (frame-program "adsp_tape_sat" "tape" 15 2 48000 16 fused 524288 ps nil regs body
+                     (list (sc/make-constinit "hb_c" (hb31-poly8-vals))))))
 
   ;; ---- 3. Stereo Beat-Synced Shimmer Ping-Pong Delay (`shimmer-delay-program`, `adsp_shimmer_delay`) ----
 
@@ -301,17 +295,15 @@
                      (sc/make-paramspec 3 "shimmer" "g_params" 3 0.0 1.0 0.45 t 0.0)
                      (sc/make-paramspec 4 "mix" "g_params" 4 0.0 1.0 0.5 t 0.0)
                      (sc/make-paramspec 5 "r_ratio" "g_params" 5 0.25 1.0 0.75 t 0.0)))
-           (regs (append (list (ir/make-region "sh_hann" (ir/EF32) 256 16 (ir/KConst) ""))
-                         (append (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) ""))
-                                 (append (list (ir/make-region "sh_wp" (ir/EI32) 4 16 (ir/KState) "shim"))
-                                         (fc/make-regions (ir/EF32) 16 (ir/KState) "shim"
-                                                          (list (cons "sh_dl_l" 65536) (cons "sh_dl_r" 65536)
-                                                                (cons "sh_ps_l" 2048) (cons "sh_ps_r" 2048)
-                                                                (cons "sh_ap0_l" 512) (cons "sh_ap1_l" 512)
-                                                                (cons "sh_ap2_l" 1024) (cons "sh_ap3_l" 1024)
-                                                                (cons "sh_ap0_r" 512) (cons "sh_ap1_r" 512)
-                                                                (cons "sh_ap2_r" 1024) (cons "sh_ap3_r" 1024)
-                                                                (cons "sh_fb_last" 4)))))))
+           (regs (append (list (ir/make-region "sh_hann" (ir/EF32) 256 16 (ir/KConst) "")
+                               (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
+                               (ir/make-region "sh_wp" (ir/EI32) 4 16 (ir/KState) "shim"))
+                         (fc/make-regions (ir/EF32) 16 (ir/KState) "shim"
+                                          (list (cons "sh_dl_l" 65536) (cons "sh_dl_r" 65536) (cons "sh_ps_l" 2048)
+                                                (cons "sh_ps_r" 2048) (cons "sh_ap0_l" 512) (cons "sh_ap1_l" 512)
+                                                (cons "sh_ap2_l" 1024) (cons "sh_ap3_l" 1024) (cons "sh_ap0_r" 512)
+                                                (cons "sh_ap1_r" 512) (cons "sh_ap2_r" 1024) (cons "sh_ap3_r" 1024)
+                                                (cons "sh_fb_last" 4)))))
            (body (stmts
                    (let-f "bpm" (fc/clamp-f (fc/ld-param 0) 40.0 240.0 120.0))
                    (let-f "bdiv" (fc/clamp-f (fc/ld-param 1) 0.125 2.0 0.5))
@@ -347,9 +339,6 @@
                    (st-f "sh_dl_r" (mask 16 "wp") (safe (+ "xR" "fbR")))
                    (st-i "sh_wp" 0 (and (+ "wp" 1) 65535))
                    (out 0 (safe (ma fused "mix" "wetL" (* "om_mix" "xL"))))
-                   (out 1 (safe (ma fused "mix" "wetR" (* "om_mix" "xR"))))))
-           (st0 (ir/make-step "shim" (ir/SKFrame) 2 2 body))
-           (kern (ir/make-kernel "adsp_shimmer_delay" 128 2 2 (list 48000) 6 16 8 fused 1048576 regs (list st0)))
-           (consts (list (sc/make-constinit "sh_hann" (shimmer-hann-vals 0 nil)))))
-      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil))))
+                   (out 1 (safe (ma fused "mix" "wetR" (* "om_mix" "xR")))))))
+      (frame-program "adsp_shimmer_delay" "shim" 0 2 48000 16 fused 1048576 ps nil regs body
+                     (list (sc/make-constinit "sh_hann" (shimmer-hann-vals 0 nil)))))))

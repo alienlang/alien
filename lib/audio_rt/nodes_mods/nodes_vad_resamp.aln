@@ -19,15 +19,14 @@
     emit-resamp-48-to-8)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x i-x stmts onto let-f let-i set-i st-i for))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x i-x stmts onto let-f let-i set-i st-i for))
   (import audio_rt.fft_common :as fc)
 
   (ir-builders)
 
   ;; Exact C `(int16_t)` sign-extended wrap of an `i32` expression: `(x << 16) >> 16`.
   (def s16-wrap ((x ir/Expr)) -> ir/Expr
-    (let ((i32 (ir/TI32)))
-      (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IShl) i32 x (fc/ki32 16)) (fc/ki32 16))))
+    (i-x (sar (shl x 16) 16)))
 
   ;; Convert `n` float samples from `XBlockIn 0 i` into PCM16 `i32` elements in `dst-rn[0..n-1]` using
   ;; section 10.3 exact rule `round-half-even(clamp(x * 32768.0f, -32768.0f, 32767.0f))` via branchless
@@ -42,36 +41,17 @@
 
   ;; Bit-exact `WebRtcVad_Downsampling` (`in-len` -> `in-len / 2`, Q13 allpass `5243, 1392`, state `st-rn[st-off..+1]`).
   (def emit-vad-downsample2 ((in-rn str) (out-rn str) (st-rn str) (st-off i64) (in-len i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32))
-           (half (fxshr in-len 1))
-           (i0 (ir/IMulc 2 (ir/IVar "n")))
-           (i1 (ir/IAdd i0 (ir/IConst 1))))
-      (list
-        (ir/SFor "dsw" 1
-          (list
-            (ir/SLet "ds0" i32 (ir/XLoad i32 st-rn (ir/IConst st-off)))
-            (ir/SLet "ds1" i32 (ir/XLoad i32 st-rn (ir/IConst (fx+ st-off 1))))
-            (ir/SFor "n" half
-              (list
-                (ir/SLet "s0" i32 (ir/XLoad i32 in-rn i0))
-                (ir/SLet "s1" i32 (ir/XLoad i32 in-rn i1))
-                (ir/SLet "t1" i32
-                         (s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "ds0") (fc/ki32 1))
-                                             (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 5243) (ir/XVar "s0"))
-                                                       (fc/ki32 14)))))
-                (ir/SSet "ds0" (ir/XIBin (ir/ISubW) i32 (ir/XVar "s0")
-                                         (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 5243) (ir/XVar "t1"))
-                                                   (fc/ki32 12))))
-                (ir/SLet "t2" i32
-                         (s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "ds1") (fc/ki32 1))
-                                             (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 1392) (ir/XVar "s1"))
-                                                       (fc/ki32 14)))))
-                (ir/SSet "ds1" (ir/XIBin (ir/ISubW) i32 (ir/XVar "s1")
-                                         (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IMulW) i32 (fc/ki32 1392) (ir/XVar "t2"))
-                                                   (fc/ki32 12))))
-                (ir/SStore i32 out-rn (ir/IVar "n") (s16-wrap (ir/XIBin (ir/IAddW) i32 (ir/XVar "t1") (ir/XVar "t2"))))))
-            (ir/SStore i32 st-rn (ir/IConst st-off) (ir/XVar "ds0"))
-            (ir/SStore i32 st-rn (ir/IConst (fx+ st-off 1)) (ir/XVar "ds1")))))))
+    (let ((i0 (ix-x (* 2 "n"))) (s0 (ir/IConst st-off)) (s1 (ir/IConst (fx+ st-off 1))))
+      (stmts
+        (for "dsw" 1
+          (let-i "ds0" (ld st-rn s0)) (let-i "ds1" (ld st-rn s1))
+          (for "n" (fxshr in-len 1)
+            (let-i "s0" (ld in-rn i0)) (let-i "s1" (ld in-rn (+ i0 1)))
+            (let-i "t1" (s16-wrap (i-x (+ (sar "ds0" 1) (sar (* 5243 "s0") 14)))))
+            (set-i "ds0" (- "s0" (sar (* 5243 "t1") 12)))
+            (let-i "t2" (s16-wrap (i-x (+ (sar "ds1" 1) (sar (* 1392 "s1") 14)))))
+            (set-i "ds1" (- "s1" (sar (* 1392 "t2") 12))) (st-i out-rn "n" (s16-wrap (i-x (+ "t1" "t2")))))
+          (st-i st-rn s0 "ds0") (st-i st-rn s1 "ds1")))))
 
   ;; One 3-stage WebRTC allpass update step on prefixed state locals `<p>0..<p>3` with coeffs `(c0, c1, c2)` and `x0`.
   (def- ap3-step-p ((after (list ir/Stmt)) (p str) (c0 i64) (c1 i64) (c2 i64) (x0 ir/Expr)) -> (list ir/Stmt)
