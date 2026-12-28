@@ -1,0 +1,120 @@
+;;; tests/mvc/mvc_gradual_test.aln -- MVC dispatch for locally built requests in gradual mode (no --strict-types).
+;;; The strict suites cannot build these requests at all, which is why this one stands apart: a caller without
+;;; strict types can put a non-string header name or value into a WebReq, and the pre-verified proof binding has to
+;;; answer "does not bind" for it instead of raising a runtime type error. main returns 42 on success.
+(import result :as res)
+(import mvc.types :as mt)
+(import mvc.session :as s)
+(import mvc.router :as rt)
+(import mvc.controller :as c)
+(import mvc.test_pure :as tc)
+(import web.types :as w)
+(import web.mw :as mw)
+(import crypto :as crypto)
+(import webauth :as auth)
+(import mvc_test_kit :only (check ok))
+
+;; The gradual-mode boundary itself: untyped, so its result can take a string's place in a header pair.
+(def- dyn (x) x)
+
+;; A canonical 22-byte session id, plus the test keys and origin the fixture seals cookies with.
+(def- sid () -> str "AAAAAAAAAAAAAAAAAAAAAA")
+(def- jwt-key () -> str "test-only jwt key 0123456789abcdef")
+(def- session-cfg () -> s/SessionCfg
+  (let* ((keys (ok (s/session-derive-keys "test-only master key 0123456789abcdef" "db-1" "k1")))
+         (cookie (mw/make-cookiecfg "session" "k1" (put (map) "k1" (s/sessionkeys-cookie-aead-key keys))
+                   "example.test" t 60 "Lax")))
+    (s/make-sessioncfg cookie (s/sessionkeys-csrf-hmac-key keys) "https://example.test" 100)))
+(def- cfg () -> c/MvcDispatchCfg
+  (c/make-mvcdispatchcfg (session-cfg) 'epoch-checked (mw/make-jwtprofile (mw/PinHs256) (jwt-key) "issuer" "audience" 90)))
+
+;; One route whose action reports the session uid, so a response shows which session dispatch used.
+(c/defcontroller Probe ((deps i64))
+  (:action index ((ctx mt/MvcCtx)) -> mt/MvcResp (c/render-status 200 (str (mt/sessiondata-uid (mt/mvcctx-session ctx))))))
+(rt/defroutes app ((deps i64)) (:get "/posts" (Probe index) :as posts))
+
+;; The value half of a Set-Cookie header, and a sealed uid-7 session cookie header value.
+(def- value-of ((set-cookie str)) -> str
+  (sub set-cookie (fx+ (bytes-find-byte set-cookie 0 61) 1) (bytes-find-byte set-cookie 0 59)))
+(def- cookie () -> str
+  (cat "__Host-session="
+    (value-of (ok (s/session-cookie-seal (s/sessioncfg-cookie (session-cfg)) (ok (s/mvc-nonce-encode 0 90 7))
+                    (mt/make-sessiondata (sid) 7 9 1100 (mt/FlashNone) t) 1000)))))
+
+;; Lookups: uid 7 is good, and the other one fails, so only a cached proof can answer through it.
+(def- valid-user ((session mt/SessionData)) -> (res/Result mt/AuthUser w/WebErr)
+  (if (fx= (mt/sessiondata-uid session) 7) (res/Ok (mt/make-authuser 7 'editor 9))
+    (res/Err (w/WebErrForbidden "Revoked sid"))))
+(def- lookup-failed ((session mt/SessionData)) -> (res/Result mt/AuthUser w/WebErr)
+  (res/Err (w/WebErrInternal "Lookup failed")))
+
+;; A local GET carrying hs.
+(def- req ((hs (list (pair str str)))) -> w/WebReq
+  (w/make-webreq (w/ProtoLocal) "GET" "/posts" "" "" hs #() (w/ReqEmpty) "" "" 0 "gradual"))
+
+;; Dispatch hs under a proof minted for orig (which caches a good uid-7 lookup), with lookup standing by.
+(def- dispatch-pv ((orig (list (pair str str))) (hs (list (pair str str)))
+                    (lookup (fn (mt/SessionData) (res/Result mt/AuthUser w/WebErr)))) -> w/WebResp
+  (let* ((conf (cfg)) (pv (cdr (c/mvc-pre-verify-rate-session conf (req orig) 1000 nil valid-user))))
+    (c/mvc-dispatch-pure-pre conf (ok (app)) (req hs) (w/make-reqenv 1000 0 "" nil "" "")
+      (ok (mt/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" "QAAAAAAAAAAAAAAAAAAAAA" (crypto/sha256 "gradual-mask")))
+      (ok (s/mvc-nonce-encode 0 91 0)) pv lookup
+      (lambda ((id i64) (ctx mt/MvcCtx)) -> mt/MvcResp (app-dispatch 42 id ctx)))))
+
+;; The subject a bearer proof binds to hs, asked directly, since dispatch rejects a non-string header name earlier.
+(def- bearer-subject ((hs (list (pair str str)))) -> (? str)
+  (let* ((conf (cfg))
+         (token (ok (auth/jwt-sign-hs256 (jwt-key)
+                      "{\"iss\":\"issuer\",\"aud\":\"audience\",\"sub\":\"bearer-user\",\"iat\":990,\"exp\":1080}")))
+         (mk (lambda ((headers (list (pair str str)))) -> w/WebReq
+               (w/make-webreq (w/ProtoLocal) "POST" "/api/v1/posts" "" "" headers #() (w/ReqEmpty) "" "" 0 "gradual")))
+         (pv (c/mvc-pre-verify-bearer conf (funcall mk (list (cons "Authorization" (cat "Bearer " token)) (cons "X-Custom" "7"))) 1000)))
+    (c/mvc-pre-verified-bearer-subject conf pv (funcall mk hs) 1000)))
+
+;; When both lists carry a non-string header name, the bearer mint (mvc-pre-verify-bearer) itself cannot refuse
+;; it quietly: the header scan raises a runtime type error, so no bearer proof ever exists to bind.
+(def- bearer-subject-named () -> (vec any) !try
+  (let* ((conf (cfg))
+         (token (ok (auth/jwt-sign-hs256 (jwt-key)
+                      "{\"iss\":\"issuer\",\"aud\":\"audience\",\"sub\":\"bearer-user\",\"iat\":990,\"exp\":1080}")))
+         (auth (cat "Bearer " token))
+         (mk (lambda ((headers (list (pair str str)))) -> w/WebReq
+               (w/make-webreq (w/ProtoLocal) "POST" "/api/v1/posts" "" "" headers #() (w/ReqEmpty) "" "" 0 "gradual"))))
+    (xa-try (lambda () -> (? str) (c/mvc-pre-verified-bearer-subject conf
+        (c/mvc-pre-verify-bearer conf (funcall mk (list (cons "Authorization" auth) (cons (dyn 7) "7"))) 1000)
+        (funcall mk (list (cons "Authorization" auth) (cons (dyn 7) "7"))) 1000)))))
+
+;; A non-string header element must not raise. Where it sits on both sides, equal decides (as it did before the
+;; constant-time comparison): a proof binds under a structurally equal copy of the exact same non-string headers,
+;; so the identity shortcut and the structural copy answer identically. A string meeting a non-string still never
+;; binds, and the failing-lookup cases show the cached proof really was refused there.
+(def- gradual-tests () -> bool !try
+  (let* ((exact (list (cons "Cookie" (cookie)) (cons "X-Custom" "7")))
+         (number (list (cons "Cookie" (cookie)) (cons "X-Custom" (dyn 7))))
+         (symbol (list (cons "Cookie" (cookie)) (cons "X-Custom" (dyn 'seven))))
+         (token (ok (auth/jwt-sign-hs256 (jwt-key)
+                      "{\"iss\":\"issuer\",\"aud\":\"audience\",\"sub\":\"bearer-user\",\"iat\":990,\"exp\":1080}")))
+         (auth-hdr (cons "Authorization" (cat "Bearer " token))))
+    (and
+      (check "gradual exact headers still bind through a failing lookup"
+        (equal (tc/test-body (dispatch-pv exact (list (cons "Cookie" (cookie)) (cons "X-Custom" "7")) lookup-failed)) "7"))
+      (check "gradual non-string header value answers 200"
+        (and (tc/assert-status (dispatch-pv exact number valid-user) 200)
+             (equal (tc/test-body (dispatch-pv exact number valid-user)) "7")))
+      (check "gradual non-string header value does not bind the proof"
+        (tc/assert-status (dispatch-pv exact number lookup-failed) 500))
+      (check "gradual symbol header value does not bind the proof"
+        (tc/assert-status (dispatch-pv exact symbol lookup-failed) 500))
+      (check "gradual non-string values on both sides bind, and the distinct equal copy agrees"
+        (and (tc/assert-status (dispatch-pv number number valid-user) 200)
+             (equal (tc/test-body (dispatch-pv number (list (cons "Cookie" (cookie)) (cons "X-Custom" (dyn 7))) lookup-failed)) "7")))
+      (check "gradual bearer proof binds to the exact string headers"
+        (equal (bearer-subject (list auth-hdr (cons "X-Custom" "7"))) "bearer-user"))
+      (check "gradual bearer proof fails closed with an error when both sides carry a non-string header name"
+        (let ((r (bearer-subject-named))) (and (vecp r) (eq (at r 0) 'err))))
+      (check "gradual bearer proof refuses a non-string header value"
+        (null (bearer-subject (list auth-hdr (cons "X-Custom" (dyn 7))))))
+      (check "gradual bearer proof refuses a non-string header name"
+        (null (bearer-subject (list auth-hdr (cons (dyn 7) "7"))))))))
+
+(def main () -> i64 !try (if (gradual-tests) 42 0))

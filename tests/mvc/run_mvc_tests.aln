@@ -504,12 +504,16 @@
       (list (privacy-suite env dir "-O2"
               (list (cons "privacy_r63_regress_test.aln owner lookup errors -O2" (list "--call" "main-owner-lookups"))))
             (suite env dir "warehouse-os" (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln")
-              (list (cons "mvc_warehouse_os_test.aln -O2" (list "--call" "main")))))
+              (list (cons "mvc_warehouse_os_test.aln -O2" (list "--call" "main"))))
+            (suite env dir "gradual-o2" (list "--caps" "try" "-O2" "--file" "tests/mvc/mvc_gradual_test.aln")
+              (list (cons "mvc_gradual_test.aln -O2 (gradual, no --strict-types)" (list "--call" "main")))))
       (append
         (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O2" (cdr x))) (pure-names))
         (if fast nil
           (cons (privacy-suite env dir "-O1" nil)
-            (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O1" nil)) (pure-names))))))))
+            (cons (suite env dir "gradual-o1" (list "--caps" "try" "-O1" "--file" "tests/mvc/mvc_gradual_test.aln")
+                    (list (cons "mvc_gradual_test.aln -O1 (gradual, no --strict-types)" (list "--call" "main"))))
+              (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O1" nil)) (pure-names)))))))))
 
 ;; The ACR suites at -O2 with the longest tests.
 (def- acr-o2-long-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)

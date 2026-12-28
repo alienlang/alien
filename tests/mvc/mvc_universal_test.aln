@@ -226,6 +226,50 @@
                (o1 (match (sy/sync-outbox-enqueue o0 ma) ((res/Ok o) o) (_ o0))))
           (err-p (sy/sync-outbox-enqueue o1 mb)))))))
 
+;; The principal key every constant-time sync case is minted for (a cookie sid or "jwt:" + jti in production).
+(def- ct-pk () -> str "jwt:abcdefghijklmnop")
+
+;; Mint a fresh grant for ct-pk under gid and attach presenting pk; t iff the broker accepts the attach.
+(def- ct-attach ((b sb/SyncBroker) (gid str) (pk str)) -> bool (!actors !try)
+  (let* ((g (match (sb/sync-grant-make gid 7 1 (ct-pk) "ctfeed" 1 0 2000 1500)
+              ((res/Ok g) g) ((res/Err _) (error "ct grant"))))
+         (_ (sb/sync-grant-mint b g 1000)))
+    (ok-p (sb/sync-attach b (sb/make-syncattachreq gid 7 1 pk "ctfeed" 1010) (self)))))
+
+;; Principal-key comparisons on attach and on revocation must be exact, not length-only or prefix-only: a first-byte
+;; difference, a last-byte difference, a strict prefix, the key with a byte appended and the empty string all miss,
+;; while the exact key attaches and the exact key revokes the subscription it created.
+(def- test-sync-broker-ct () -> bool (!actors !io !try)
+  (let* ((b (sb/sync-broker-start 32))
+         (first (ct-attach b "grant-ct-first-0001" "xwt:abcdefghijklmnop"))
+         (last (ct-attach b "grant-ct-last-00001" "jwt:abcdefghijklmnoq"))
+         (short (ct-attach b "grant-ct-short-0001" "jwt:abcdefghijklmno"))
+         (long (ct-attach b "grant-ct-long-00001" "jwt:abcdefghijklmnopq"))
+         (empty (ct-attach b "grant-ct-empty-0001" ""))
+         (none (sb/sync-broker-info b "ctfeed"))
+         (exact (ct-attach b "grant-ct-exact-0001" (ct-pk)))
+         (_r1 (sb/sync-broker-revoke b 0 0 "xwt:abcdefghijklmnop" 3000))
+         (after-first (sb/sync-broker-info b "ctfeed"))
+         (_r2 (sb/sync-broker-revoke b 0 0 "jwt:abcdefghijklmnoq" 3000))
+         (_r3 (sb/sync-broker-revoke b 0 0 "jwt:abcdefghijklmno" 3000))
+         (_r4 (sb/sync-broker-revoke b 0 0 "jwt:abcdefghijklmnopq" 3000))
+         (_r5 (sb/sync-broker-revoke b 0 0 "" 3000))
+         (after-near (sb/sync-broker-info b "ctfeed"))
+         (_r6 (sb/sync-broker-revoke b 0 0 (ct-pk) 3000))
+         (after-exact (sb/sync-broker-info b "ctfeed"))
+         (told (recv-match ((sb/SyncSubRevoked _) t) ((:after 3000) nil)))
+         (_s (sb/sync-broker-stop b)))
+    (and
+      (chk "ct attach rejects first and last byte differences" (and (not first) (not last)))
+      (chk "ct attach rejects prefix, appended byte and empty principal keys"
+        (and (not short) (not long) (not empty) (fx= (sb/syncbrokerinfo-total-subs none) 0)))
+      (chk "ct attach accepts the exact principal key" exact)
+      (chk "ct revoke leaves the subscription on every near miss"
+        (and (fx= (sb/syncbrokerinfo-total-subs after-first) 1)
+             (fx= (sb/syncbrokerinfo-total-subs after-near) 1)))
+      (chk "ct revoke removes the subscription on the exact principal key"
+        (and (fx= (sb/syncbrokerinfo-total-subs after-exact) 0) told)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 3. DisplayList Presenter & Native Desktop DiskDb Persistence
 ;; ---------------------------------------------------------------------------
@@ -352,6 +396,6 @@
            (and (err-p dead-sw) (fx= (sb/syncbrokerinfo-gen dead-inf) 0))))))
 
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
-  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-sync-fanout) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))
+  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-sync-fanout) (test-sync-broker-ct) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))
     (progn (print "ALL MVC UNIVERSAL TESTS PASSED!") 42)
     1))

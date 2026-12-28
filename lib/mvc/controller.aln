@@ -4,9 +4,10 @@
     mvc-safe-local-redirect-p mvc-local-redirect-target redirect-to redirect-with-flash redirect-external-allowlisted
     mvc__negotiate mvc__vary-accept MvcDispatchCfg make-mvcdispatchcfg mvcdispatchcfg-session
     PreVerified preverified-subject preverified-session mvc-pre-verify-bearer mvc-pre-verify-session
-    mvc-pre-verify-rate-session mvc-pre-verified-drop-auth
+    mvc-pre-verify-rate-session mvc-pre-verified-drop-auth mvc-pre-verified-bearer-subject
     mvc-dispatch-pure mvc-dispatch-pure-pre mvc-dispatch-pure-pre-checked mvc-dispatch-pure-pre-checked-ct)
   (import result :as res)
+  (import ct :as ct)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
   (import mvc.params :as params)
@@ -200,7 +201,7 @@
       (next mvc/SessionData) (now i64)) -> wt/WebResp
     (let* ((incoming (mvc/mvcctx-session ctx))
            (rotate (and (not (fx= (mvc/sessiondata-uid incoming) (mvc/sessiondata-uid next)))
-                        (equal (mvc/sessiondata-sid incoming) (mvc/sessiondata-sid next))))
+                        (ct/ct-eq (mvc/sessiondata-sid incoming) (mvc/sessiondata-sid next))))
            (session (if rotate (sess/session-rotate-data next (mvc/mvcctx-entropy ctx) now) (res/Ok next))))
       (match session
         ((res/Err _) (wt/resp-text 500 "Session could not be rotated"))
@@ -236,7 +237,7 @@
                 (consume (and (equal method "GET") (match (mvc/sessiondata-flash original) ((mvc/FlashNone) nil) (_ t))))
                 (now (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
                 ;; Renew the sliding window on successful activity when expiry moved past threshold, never moving abs-exp.
-                (renew (and (not (equal (mvc/sessiondata-sid original) "")) (not (equal method "HEAD"))
+                (renew (and (fx> (len (mvc/sessiondata-sid original)) 0) (not (equal method "HEAD"))
                          (not (equal method "OPTIONS")) (fx< (wt/webresp-status w) 400)
                          (sliding-needs-renew-p cfg original now cookie-exp))))
            (if (or (not (null out)) has-flash consume renew (mvc/sessiondata-dirty s))
@@ -315,7 +316,7 @@
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))) -> (res/Result (? mvc/AuthUser) wt/WebErr) !e
     (cond
       ((fx= (mvc/sessiondata-uid s) 0)
-       (if (and from-cookie (eq mode 'epoch-checked-all) (not (equal (mvc/sessiondata-sid s) "")))
+       (if (and from-cookie (eq mode 'epoch-checked-all) (fx> (len (mvc/sessiondata-sid s)) 0))
          (match (funcall lookup s) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok nil)))
          (res/Ok nil)))
       ((eq mode 'stateless) (res/Ok (mvc/make-authuser (mvc/sessiondata-uid s) 'none (mvc/sessiondata-epoch s))))
@@ -355,7 +356,7 @@
       (policy mvc/RoutePolicy) (eff-m str) (path (map str str)) (query core/RawParams) (body core/RawParams)
       (s mvc/SessionData) (user (? mvc/AuthUser)) (verified bool)) -> (res/Result mvc/MvcCtx wt/WebErr)
     (let* ((sid (mvc/sessiondata-sid s))
-           (tok (if (equal sid "") (res/Ok "") (sess/session-csrf-token (sess/sessioncfg-csrf-key cfg) sid entropy))))
+           (tok (if (fx= (len sid) 0) (res/Ok "") (sess/session-csrf-token (sess/sessioncfg-csrf-key cfg) sid entropy))))
       (match tok
         ((res/Err _) (res/Err (wt/WebErrInternal "CSRF token could not be minted")))
         ((res/Ok csrf)
@@ -369,7 +370,7 @@
     (match (start-anonymous cfg entropy (wt/reqenv-now-unix env0))
       ((res/Err e) (res/Err e))
       ((res/Ok s)
-       (if (equal (mvc/sessiondata-sid s) old-sid)
+       (if (ct/ct-eq (mvc/sessiondata-sid s) old-sid)
          (res/Err (wt/WebErrInternal "Session could not be rotated"))
          (build-ready-ctx cfg req env0 entropy policy eff-m path query body s nil nil)))))
 
@@ -535,30 +536,69 @@
   (def mvc-pre-verified-drop-auth ((pv (? PreVerified))) -> (? PreVerified)
     (if (null pv) nil (preverified-with-auth pv (PreAuthNone))))
 
-  ;; Extract a matching pre-verified bearer subject only when pv binds to this exact cfg, req and now.
+  ;; Difference accumulator over two header lists: cookie and authorization values make these credential-bearing,
+  ;; so ct/ct-eq scans the string names and values, while non-string pairs compare with equal exactly as the old
+  ;; whole-list equal did. The full-scan comparison covers plain strings; a header with a nested value is compared
+  ;; structurally with equal. A locally built request in gradual mode can carry a non-string name or value, where
+  ;; ct/ct-eq would raise a runtime type error; non-string values can never be a secret the scan must not time over.
+  ;; The guards stay inline, because a typed helper would raise on entry before it could test anything, and they
+  ;; branch on the type alone, never on the contents. An element that is not a pair fails closed with an error.
+  (def- hdrs-ct-diff ((a (list (pair str str))) (b (list (pair str str))) (acc i64)) -> i64
+    (cond
+      ((and (null a) (null b)) acc)
+      ((or (null a) (null b)) (fxor acc 1))
+      (t
+       (let* ((ka (car (car a)))
+              (kb (car (car b)))
+              (va (cdr (car a)))
+              (vb (cdr (car b)))
+              (kdiff
+                (cond
+                  ((and (stringp ka) (stringp kb)) (if (ct/ct-eq ka kb) 0 1))
+                  ((equal ka kb) 0)
+                  (t 1)))
+              (vdiff
+                (cond
+                  ((and (stringp va) (stringp vb)) (if (ct/ct-eq va vb) 0 1))
+                  ((equal va vb) 0)
+                  (t 1))))
+         (hdrs-ct-diff (cdr a) (cdr b) (fxor acc (fxor kdiff vdiff)))))))
+
+  ;; True iff two header lists hold the same headers in the same order, without an early exit on contents.
+  (def- hdrs-ct-eq-p ((a (list (pair str str))) (b (list (pair str str)))) -> bool
+    (fx= (hdrs-ct-diff a b 0) 0))
+
+  ;; Extract a matching pre-verified bearer subject only when pv binds to this exact cfg, req and now. The config
+  ;; holds the JWT secret, so binding is object identity only: a structurally equal copy must not reuse the proof.
   (def- pv-bearer-for ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? str)
     (cond
       ((or (null pv) (null (preverified-subject pv))) nil)
-      ((and (or (eq (preverified-cfg pv) cfg) (equal (preverified-cfg pv) cfg))
+      ((and (eq (preverified-cfg pv) cfg)
             (fx= (preverified-now pv) now)
             (equal (preverified-method pv) (wt/webreq-method req))
             (equal (preverified-path pv) (wt/webreq-path req))
             (or (eq (preverified-hdrs pv) (wt/webreq-headers req))
-                (equal (preverified-hdrs pv) (wt/webreq-headers req))))
+                (hdrs-ct-eq-p (preverified-hdrs pv) (wt/webreq-headers req))))
        (preverified-subject pv))
       (t nil)))
+
+  ;; The bearer subject pv proves for this exact cfg, req and now, or nil when pv does not bind to them. Dispatch
+  ;; falls back to verifying the token again on a mismatch, which hides the binding itself, so callers and tests
+  ;; that need the binding ask here. The subject is no secret from a caller already holding pv.
+  (def mvc-pre-verified-bearer-subject ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? str)
+    (pv-bearer-for cfg pv req now))
 
   ;; Return pv only when it holds a session bound to this exact cfg, req and now.
   (def- pv-session-for ((cfg MvcDispatchCfg) (pv (? PreVerified)) (req wt/WebReq) (now i64)) -> (? PreVerified)
     (cond
       ((null pv) nil)
       ((and (not (null (preverified-session pv)))
-            (or (eq (preverified-cfg pv) cfg) (equal (preverified-cfg pv) cfg))
+            (eq (preverified-cfg pv) cfg)
             (fx= (preverified-now pv) now)
             (equal (preverified-method pv) (wt/webreq-method req))
             (equal (preverified-path pv) (wt/webreq-path req))
             (or (eq (preverified-hdrs pv) (wt/webreq-headers req))
-                (equal (preverified-hdrs pv) (wt/webreq-headers req))))
+                (hdrs-ct-eq-p (preverified-hdrs pv) (wt/webreq-headers req))))
        pv)
       (t nil)))
 

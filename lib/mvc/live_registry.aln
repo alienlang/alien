@@ -485,8 +485,10 @@
           (evict-oldest-uid h1 m)))))
 
   ;; Record sid in the registry's revoked-sid ledger (pruning expired entries and capping at REV-LEDGER-MAX in O(log N)).
+  ;; An id longer than the LrReserve bound is never recorded: it can never be a real session, and recording it could
+  ;; only evict a real revocation from the capped ledger.
   (def- record-revoke-sid ((st CoreSt) (sid str) (now i64)) -> CoreSt
-    (if (fx= (len sid) 0) st
+    (if (or (fx= (len sid) 0) (fx> (len sid) 128)) st
       (let* ((exp (fx+ now (rev-sid-ttl-ns (corest-cfg st))))
              (m0 (corest-rev-sids st))
              (h0 (corest-rev-sid-heap st))
@@ -653,32 +655,36 @@
         ((and (not anon) (fx>= (get-or (corest-tenants st) tkey 0) (livecfg-max-per-tenant c))) 429)
         (t 0))))
 
-  ;; LrReserve: refused while draining or fenced by the revocation ledger; an existing matching live session is reused,
-  ;; an expired reservation is freed immediately, a mismatching, dead or retiring one is retired first (the reserve
+  ;; LrReserve: an oversized session id (valid ids are 22 bytes, the bound is 128) is refused with 503 before the
+  ;; entries map or any candidate scan (the clock is read once in the dispatcher, before on-reserve runs); otherwise
+  ;; refused while draining or fenced by the revocation ledger; an existing matching live session is reused, an
+  ;; expired reservation is freed immediately, a mismatching, dead or retiring one is retired first (the reserve
   ;; joins it), else the caps decide.
   (def- on-reserve ((st CoreSt) (c LiveRegCmd)) -> CoreSt (!io !actors !try)
     (match c
       ((LrReserve ref key b sid mount pkey tkey anon bytes dl reply)
-       (let ((e (get (corest-entries st) key)) (now (net/acr-monotonic-ns)))
-         (cond
-           ((or (fx>= now dl) (corest-draining st)) (tell reply (LvAnswer ref 503 "" 1)) st)
-           ((ledger-revoked-p st (lc/livebinding-uid b) (lc/livebinding-auth-epoch b) sid now)
-            (tell reply (LvAnswer ref 404 "{\"error\":\"revoked\"}" 0)) st)
-           ((and (not (null e)) (eq (entry-state e) 'bound) (lc/livebinding-same-p (entry-bind e) b) (not (spid-dead-p e)))
-            (tell reply (LrExisting ref (entry-gen e))) st)
-           ((and (not (null e)) (eq (entry-state e) 'reserved))
-            (if (fx>= now (fx+ (entry-born-ns e) 5000000000)) (on-reserve (finish-retire st e) c)
-              (progn (tell reply (LvAnswer ref 503 "" 1)) st)))
-           ((not (null e))
-            (let ((st1 (retire st e)) (w (make-waiter ref 'reserve dl reply c nil)))
-              (let ((e1 (get (corest-entries st1) key))) (if (null e1) (on-reserve st1 c) (join st1 e1 w)))))
-           (t (let ((s (admit-status st anon bytes pkey tkey)))
-                (if (fx> s 0) (progn (tell reply (LvAnswer ref s "" 1)) st)
-                  (let* ((g (corest-next-gen st))
-                         (e0 (make-entry key g 'reserved nil reply b sid mount "" "" anon pkey tkey bytes now 0 0 nil 0 nil nil nil nil 0))
-                         (st1 (account (put-e (corest-with-next-gen st (fx+ g 1)) e0) e0 1)))
-                    (tell reply (LrReserved ref g))
-                    (if anon (corest-with-n-pending st1 (fx+ (corest-n-pending st1) 1)) st1))))))))
+       (if (fx> (len sid) 128)
+           (progn (tell reply (LvAnswer ref 503 "" 1)) st)
+         (let ((e (get (corest-entries st) key)) (now (net/acr-monotonic-ns)))
+           (cond
+             ((or (fx>= now dl) (corest-draining st)) (tell reply (LvAnswer ref 503 "" 1)) st)
+             ((ledger-revoked-p st (lc/livebinding-uid b) (lc/livebinding-auth-epoch b) sid now)
+              (tell reply (LvAnswer ref 404 "{\"error\":\"revoked\"}" 0)) st)
+             ((and (not (null e)) (eq (entry-state e) 'bound) (lc/livebinding-same-p (entry-bind e) b) (not (spid-dead-p e)))
+              (tell reply (LrExisting ref (entry-gen e))) st)
+             ((and (not (null e)) (eq (entry-state e) 'reserved))
+              (if (fx>= now (fx+ (entry-born-ns e) 5000000000)) (on-reserve (finish-retire st e) c)
+                (progn (tell reply (LvAnswer ref 503 "" 1)) st)))
+             ((not (null e))
+              (let ((st1 (retire st e)) (w (make-waiter ref 'reserve dl reply c nil)))
+                (let ((e1 (get (corest-entries st1) key))) (if (null e1) (on-reserve st1 c) (join st1 e1 w)))))
+             (t (let ((s (admit-status st anon bytes pkey tkey)))
+                  (if (fx> s 0) (progn (tell reply (LvAnswer ref s "" 1)) st)
+                    (let* ((g (corest-next-gen st))
+                           (e0 (make-entry key g 'reserved nil reply b sid mount "" "" anon pkey tkey bytes now 0 0 nil 0 nil nil nil nil 0))
+                           (st1 (account (put-e (corest-with-next-gen st (fx+ g 1)) e0) e0 1)))
+                      (tell reply (LrReserved ref g))
+                      (if anon (corest-with-n-pending st1 (fx+ (corest-n-pending st1) 1)) st1)))))))))
       (_ st)))
 
   ;; LrBind: a live reservation becomes 'bound; the core computes the channel and sends LsBound gen ch. A fenced
