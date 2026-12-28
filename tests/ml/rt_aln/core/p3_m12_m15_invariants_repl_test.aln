@@ -1,0 +1,1399 @@
+;;; Pure Alien checks for invariants that only the held-out legacy suites below had. No legacy leaf or C source is built.
+;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln (compiled at -O2). Deletes nothing and authorizes no deletion.
+;;;
+;;; Covered here, by legacy file under tests/ml/core/:
+;;; - m12_rt_daemon_freshness_test.aln: a test must never trust an unverified prebuilt daemon.
+;;;   Its subject moves from the C cache to builder.runtime_build_pure: every staged folder and stamped setting moves the
+;;;   key, irregular inputs are refused, and real builds never return a seeded, stale, renamed or non-executable daemon.
+;;;   Its source lint becomes one stricter rule over tests/ml/rt_aln, which the legacy lint never scanned: only a closed
+;;;   list of files that call the builder may name a daemon path. Naming is banned outright, so a use never has to be
+;;;   traced. A name counts in a string, a symbol, or the constant value of an expression over let bindings and the
+;;;   file's own functions. A bound list keeps its items until string-join joins them. A name whose parts pass through
+;;;   set!, any other container or list operation, a branch or a match is not found.
+;;; - m15_wave3_fs_leaves_test.aln (fs = freestanding): token ids at unaligned addresses and the remaining Vulkan
+;;;   selection and planner boundaries of its tables, through submods_vk_drv and submods_vk_core.
+;;; - m7_mixed_prec_test.aln: autocast policy, half-precision casts, matmul and rank reductions, skipped steps, and
+;;;   10-step bf16 training on f32 master weights, all in the pure evaluator or the pure CPU runtime.
+;;; - regressions/m7_gradscaler_r16_test.aln: all checks. regressions/m7_audit_r15_test.aln: section 2 (GradScaler) only.
+;;;
+;;; Covered by other landed suites, so not repeated: Vulkan slots, transfers, pack_info and SPIR-V passes in
+;;; p1_vulkan_as_helpers_test; other planner rows in submods_vk_metal_test and p3_core_leaf_replacements_test; half GEMM
+;;; kernels in cpu/test_cpu_gemm; guarded optimizer verbs in parity/test_compat_hybrid_optim; locks, pairs and ELF
+;;; faults in builder/p3_runtime_build_hook_test.
+;;;
+;;; Stays legacy until the C runtime is deleted, because the subject is C or a leaf that is still linked:
+;;; - m12_rt_daemon_freshness_test.aln: its scan of tests/ml outside rt_aln, and the `make ml-runtime` ordering rules.
+;;; - m15_wave3_fs_leaves_test.aln: AlienServe state-machine leaves (as_fsm_dfa still links them), the mock cuBLAS and
+;;;   mock CUDA probes, the rt_vulkan_ops.c probes, leaf-builder refusals and the m13 skip relay.
+;;; - m7_mixed_prec_test.aln: gates M7-2 and M7-2b (C mocks, UBSan ABI), daemon sessions and handle counts, and the live
+;;;   TCP and NCCL processes with their abort paths (M7-5).
+;;;
+;;; No coverage is claimed for any other m7, m12 or m15 file. core/m7_track3_test.aln and the rest of m7_audit_r15 are
+;;; pure compiler and model tests plus daemon sessions. The remaining m12 and m15 files test the C runtime, its FFI,
+;;; GPU kernels, models, recommenders or recorded benchmarks, and need their own replacements.
+
+(import builder.runtime_build_pure :as rb)
+(import cpu.compat_hybrid_optim :as ho)
+(import cpu.rt_iface :as rt)
+(import dist_nccl_host :as dh)
+(import dist_nccl_plan :as dp)
+(import ml.autograd :as ag)
+(import ml.dyn_emb :as de)
+(import ml.mixed_precision :as mp)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.optim :as opt)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+(import submods_vk_core :as vk)
+(import submods_vk_drv :as drv)
+
+(extern-c os-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c os-unsetenv "unsetenv" ((key c-str)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Checks. Every check adds one to the count that main pins.
+;; ---------------------------------------------------------------------------
+
+;; One exact comparison. A mismatch stops the suite and shows both values.
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1
+    (error (cat "p3 m12/m15: " label "; got " (format-sexp got) "; want " (format-sexp want)))))
+
+;; One boolean check.
+(def- yes ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "p3 m12/m15: " label))))
+
+;; Checks rows of (label got want).
+(def- rows ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n (rows (cdr xs) (fx+ n (same (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs)))))))
+
+;; Message of the error that f raises, or "no error".
+(def- (raised !e) ((f (fn () any !e))) -> str (!try !e)
+  (let ((r (xa-try (lambda () (funcall f))))) (if (eq (at r 0) 'err) (str (at r 1)) "no error")))
+
+;; Requires f to fail with a message that contains why, so an unrelated failure cannot pass.
+(def- (refuses !e) ((label str) (why str) (f (fn () any !e))) -> i64 (!try !e)
+  (let ((msg (raised f))) (yes (cat label ": " msg) (s/contains msg why))))
+
+;; Applies a check to each row and adds the counts.
+(def- (each !e) ((f (fn (any) i64 !e)) (xs (list any)) (n i64)) -> i64 !e
+  (if (null xs) n (each f (cdr xs) (fx+ n (funcall f (car xs))))))
+
+;; Prints one group marker with its count.
+(def- group ((name str) (n i64)) -> i64 !io (print (cat "[PASS] " name ": " (str n) " checks")) n)
+
+;; ---------------------------------------------------------------------------
+;; m12: the build key covers every input
+;; ---------------------------------------------------------------------------
+
+;; Runs a fixture command and returns its output, or fails with its diagnostics.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "fixture " (car argv) ": " (at r 1) (at r 2))))))
+
+;; Writes one fixture file and its parent directories.
+(def- put-file ((root str) (rel str) (content str)) -> str !fs
+  (let ((path (sh/path-join root rel)))
+    (if (sh/mkdir-p (sh/dirname path)) (progn (write-file path content) path) (error (cat "cannot create " path)))))
+
+;; Writes the same content to each path.
+(def- fill ((root str) (paths (list str)) (content str)) -> i64 !fs
+  (if (null paths) 0 (progn (put-file root (car paths) content) (fill root (cdr paths) content))))
+
+;; Build key of a fixture tree whose tools are two tiny files.
+(def- key ((root str)) -> str (!fs-ro !exec)
+  (rb/build-fingerprint root (sh/path-join root "driver") (sh/path-join root "compiler")))
+
+;; Smallest tree the builder accepts, with distinct tool bytes.
+(def- seed-tree ((root str)) -> str !fs
+  (fill root '("ext/ml/rt_aln/root.aln" "ext/ml/kernels/emit_root.aln" "lib/flat.aln" "lib/TOPIC-FOLDERS") "a")
+  (put-file root "driver" "driver bytes") (put-file root "compiler" "compiler bytes") root)
+
+;; Library folders that the build stages. A folder missing from the key would let an edit reuse a stale daemon.
+(def- staged-folders () -> (list str)
+  '("ml" "gpu" "devtools" "acr_mods" "acr_tls_mods" "acr_web_mods" "algorithms_mods" "audit_mods" "binary_mods" "net_mods"
+    "pki_mods" "ptx_mods" "secret_mods" "time_mods"))
+
+;; An Alien and a Typed Alien-S source below each staged folder.
+(def- folder-sources ((dirs (list str))) -> (list str)
+  (if (null dirs) nil
+    (cons (cat "lib/" (car dirs) "/deep/x.aln") (cons (cat "lib/" (car dirs) "/y.als") (folder-sources (cdr dirs))))))
+
+;; Adding, editing and emptying a source each give a new key. Removing it restores the first one.
+(def- check-input ((root str) (base str) (rel str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((path (put-file root rel "a")) (added (key root)) (_e (put-file root rel "b")) (edited (key root))
+         (_z (put-file root rel "")) (empty (key root)) (_u (sys-unlink path)))
+    (rows (list (list (cat rel " four states, four keys") (len
+                                                            (s/sort-strings (distinct (list base added edited empty) nil))) 4)
+                (list (cat rel " removed") (key root) base)) 0)))
+
+;; Drops repeated strings.
+(def- distinct ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (distinct (cdr xs) (if (member (car xs) acc) acc (cons (car xs) acc)))))
+
+;; Prebuilt and cached daemons, the C runtime and unstaged files are not inputs, so they cannot make a build look fresh.
+(def- ignored-paths () -> (list str)
+  '("build/alien_ml_rt" "build/alien-ml-rt" "ext/ml/build/alien-ml-rt" "ext/ml/build/alien-ml-rt-native"
+    "ext/ml/build/alien-ml-rt-asan" "ext/ml/rt_daemon.c" "ext/ml/rt_aln/wire/old_leaves.als" "ext/ml/kernels/gemm.aln"
+    "ext/ml/kernels/emit_root.als" "lib/os/x.aln" "lib/ml/notes.md" "lib/acr_mods.txt"))
+
+;; A file that is not an input leaves the key alone when added and when edited.
+(def- check-ignored ((root str) (base str) (rel str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((path (put-file root rel "a")) (added (key root)) (_e (put-file root rel "b")) (edited (key root)))
+    (sys-unlink path)
+    (same (cat rel " is not an input") (list added edited) (list base base))))
+
+;; Contents belong to their paths, tools to their roles, and timestamps to nothing.
+(def- check-identity ((root str) (base str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((a (put-file root "lib/ml/a.aln" "one")) (b (put-file root "lib/ml/b.aln" "two")) (k1 (key root))
+         (_t (run! (list "touch" "-d" "2001-02-03 04:05:06" "--" a))) (k2 (key root))
+         (_c (progn (put-file root "lib/ml/a.aln" "six") (run! (list "touch" "-r" b "--" a)))) (k3 (key root))
+         (_s (progn (put-file root "lib/ml/a.aln" "two") (put-file root "lib/ml/b.aln" "one"))) (k4 (key root))
+         (_u (progn (sys-unlink a) (sys-unlink b)))
+         (_w (progn (put-file root "driver" "compiler bytes") (put-file root "compiler" "driver bytes"))) (k5 (key root)))
+    (put-file root "driver" "driver bytes") (put-file root "compiler" "compiler bytes")
+    (rows (list (list "a new timestamp keeps the key" k2 k1)
+                (list "same size and timestamp, new bytes" (equal k3 k1) nil)
+                (list "two files swap contents" (equal k4 k1) nil)
+                (list "driver and compiler swap bytes" (equal k5 base) nil)
+                (list "fixture restored" (key root) base)) 0)))
+
+;; Settings that change generated code or linking, which the key must record.
+(def- stamped-env () -> (list str)
+  '("ALIEN_A64_LSE" "COMPILER_PATH" "GCC_EXEC_PREFIX" "LIBRARY_PATH" "LD_LIBRARY_PATH" "LD_PRELOAD" "LD_RUN_PATH"
+    "LDEMULATION" "GNUTARGET" "SOURCE_DATE_EPOCH"))
+
+;; Settings the recipe never reads. A daemon override in particular must not change what is built.
+(def- unstamped-env () -> (list str) '("ALIEN_ML_RT_BIN" "ALIEN_ML_RT" "ALIEN_ML_THREADS" "CC" "CFLAGS" "LDFLAGS"))
+
+;; Sets or, for nil, removes one variable.
+(def- set-env! ((name str) (value (? str))) -> bool !ffi
+  (if (fx= 0 (if (null value) (os-unsetenv name) (os-setenv name value 1))) t (error (cat "cannot set " name))))
+
+;; Applies saved values to the variables.
+(def- restore-env! ((names (list str)) (saved (map str str))) -> bool !ffi
+  (if (null names) t (progn (set-env! (car names) (get saved (car names))) (restore-env! (cdr names) saved))))
+
+;; One record of the key: byte length, name and digest, so no name or value can imitate a record boundary.
+(def- record ((name str) (digest str)) -> str (cat (str (len name)) ":" name ":" digest "\n"))
+
+;; Hex SHA-256 of a string.
+(def- sha ((x str)) -> str (s/bytes-to-hex (sha256 x)))
+
+;; Records of the stamped variables when only one of them is set.
+(def- env-records ((names (list str)) (name str) (value str)) -> str
+  (if (null names) ""
+    (cat (record (car names) (if (equal (car names) name) (sha value) "unset")) (env-records (cdr names) name value))))
+
+;; The whole key of the seed tree, rebuilt here from its documented fields in their documented order.
+(def- expected-key ((name str) (value str)) -> str
+  (sha (cat "runtime-build-v4\n" (sha "driver bytes") "\n" (sha "compiler bytes") "\n" (env-records (stamped-env) name value)
+            (record "ext/ml/kernels/emit_root.aln" (sha "a")) (record "ext/ml/rt_aln/root.aln" (sha "a"))
+            (record "lib/TOPIC-FOLDERS" (sha "a")) (record "lib/flat.aln" (sha "a")))))
+
+;; A stamped variable has a key of its own for unset, empty and set, each equal to the independent one.
+(def- check-stamped ((root str) (base str) (name str)) -> i64 (!fs-ro !exec !ffi)
+  (let* ((_e (set-env! name "")) (empty (key root)) (_v (set-env! name "x")) (value (key root)) (_u (set-env! name nil)))
+    (rows (list (list (cat name " empty") empty (expected-key name "")) (list (cat name " set") value (expected-key name "x"))
+                (list (cat name " unset") (key root) base)) 0)))
+
+;; An unstamped variable never moves the key.
+(def- check-unstamped ((root str) (base str) (name str)) -> i64 (!fs-ro !exec !ffi)
+  (let* ((_v (set-env! name "/stale/daemon")) (k (key root))
+         (_u (set-env! name nil))) (same (cat name " is not stamped") k base)))
+
+;; Runs the environment rows from a clean slate and restores the caller's values, also after a failure.
+(def- check-env ((root str)) -> i64 (!fs-ro !exec !ffi)
+  (let* ((names (append (stamped-env) (unstamped-env))) (saved (sh/getenv-many names)))
+    (unwind-protect
+      (progn
+        (restore-env! names (map))
+        (let ((base (key root)))
+          (fx+ (same "key with no settings" base (expected-key "" ""))
+            (fx+ (each (lambda ((x any)) -> i64 (check-stamped root base x)) (stamped-env) 0)
+                 (each (lambda ((x any)) -> i64 (check-unstamped root base x)) (unstamped-env) 0)))))
+      (restore-env! names saved))))
+
+;; An input that is a FIFO or a symlink is an error in every scope. Skipping it would leave the key blind to it.
+(def- check-irregular ((root str) (rel str)) -> i64 (!fs !fs-ro !exec !try)
+  (let ((path (sh/path-join root rel)))
+    (run! (list "mkfifo" "--" path))
+    (let ((fifo (raised (lambda () (key root)))))
+      (sys-unlink path) (run! (list "ln" "-s" "--" (sh/path-join root "driver") path))
+      (let ((link (raised (lambda () (key root)))))
+        (sys-unlink path)
+        (same (cat rel " irregular") (list fifo link)
+          (let ((want (cat "runtime build: nonregular source " path))) (list want want)))))))
+
+;; A source root that is missing or a symlink is an error, not an empty input list.
+(def- check-root ((root str) (rel str)) -> i64 (!fs !fs-ro !exec !try)
+  (let ((path (sh/path-join root rel)) (away (sh/path-join root "away")) (why "expected ext/ml/rt_aln, ext/ml/kernels and lib"))
+    (if (sys-rename path away) nil (error "cannot move a source root"))
+    (let ((gone (refuses (cat rel " missing") why (lambda () (key root)))))
+      (run! (list "ln" "-s" "--" away path))
+      (let ((link (refuses (cat rel " symlinked") why (lambda () (key root)))))
+        (sys-unlink path)
+        (if (sys-rename away path) (fx+ gone link) (error "cannot restore a source root"))))))
+
+;; Everything the key must and must not depend on.
+(def- check-keys ((tmp str)) -> i64 (!fs !fs-ro !exec !ffi !try)
+  (let* ((root (seed-tree (sh/path-join tmp "keys"))) (base (key root)))
+    (fx+ (each (lambda ((x any)) -> i64 (check-input root base x))
+               (append '("lib/new.aln" "lib/new.als" "ext/ml/rt_aln/a/b.als" "ext/ml/kernels/t/emit_b.aln" "lib/ml/z_leaves.aln")
+                       (folder-sources (staged-folders))) 0)
+      (fx+ (each (lambda ((x any)) -> i64 (check-ignored root base x)) (ignored-paths) 0)
+        (fx+ (check-identity root base)
+          (fx+ (check-env root)
+            (fx+ (each (lambda ((x any)) -> i64 (check-irregular root x))
+                       '("lib/bad.aln" "lib/ml/bad.als" "ext/ml/rt_aln/bad.aln" "ext/ml/kernels/emit_bad.aln") 0)
+                 (each (lambda ((x any)) -> i64 (check-root root x)) '("ext/ml/rt_aln" "ext/ml/kernels" "lib") 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; m12: real builds never hand out an unverified daemon
+;; ---------------------------------------------------------------------------
+
+;; Entry point of a daemon that prints one line.
+(def- entry ((text str)) -> str (cat "(def main () -> i64 !io (print \"" text "\") 0)\n"))
+
+;; Path of the daemon entry point in a tree.
+(def- entry-path () -> str "ext/ml/rt_aln/wire/cli_entry.aln")
+
+;; Creates a tree that the real compiler builds in well under a second.
+(def- daemon-tree ((root str) (text str)) -> str (!fs !fs-ro)
+  (put-file root "lib/TOPIC-FOLDERS" (read-file "lib/TOPIC-FOLDERS"))
+  (sh/mkdir-p (sh/path-join root "ext/ml/kernels"))
+  (put-file root (entry-path) (entry text)) root)
+
+;; Canonical daemon path in a tree.
+(def- daemon-path ((root str)) -> str (sh/path-join root "ext/ml/build/alien-ml-rt"))
+
+;; Builds and runs the daemon a tree gets. The result must be the canonical path.
+(def- fresh ((root str)) -> str (!fs !fs-ro !exec !try)
+  (let ((r (rb/build-daemon root nil)))
+    (if (equal r (cons 'ok (daemon-path root))) (s/trim (run! (list (cdr r)))) (error (cat "daemon build: " (format-sexp r))))))
+
+;; Device and inode of a file, to tell reuse from replacement.
+(def- file-id ((path str)) -> any !fs-ro
+  (let ((st (fd-fstatat -100 path 1))) (if (vecp st) (list (at st 0) (at st 1)) (error (cat "cannot stat " path)))))
+
+;; Installs an executable at a path.
+(def- install ((root str) (rel str) (bytes str)) -> str (!fs !exec)
+  (let ((path (put-file root rel bytes))) (run! (list "chmod" "700" "--" path)) path))
+
+;; Seeds a tree with a daemon that a build did not make from its sources. The stale image is a valid, runnable ELF file,
+;; so only the stamp can tell that it is old.
+(def- check-seeded ((tmp str) (stale str) (stamp str) (row any)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((root (daemon-tree (sh/path-join tmp (nth 0 row)) "new")) (out (install root "ext/ml/build/alien-ml-rt" stale)))
+    (if (nth 1 row) (put-file root "ext/ml/build/alien-ml-rt.pure.sha256" stamp) nil)
+    (rows (list (list (cat (nth 0 row) ": the seed runs") (s/trim (run! (list out))) "old")
+                (list (cat (nth 0 row) ": the build replaces it") (fresh root) "new")) 0)))
+
+;; Stale daemons under the names of the C cache stay where they are and are never returned.
+(def- check-private-caches ((tmp str) (stale str)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((root (daemon-tree (sh/path-join tmp "private") "new"))
+         (seeds '("build/alien_ml_rt" "build/alien-ml-rt" "ext/ml/build/alien-ml-rt-native" "ext/ml/build/alien-ml-rt-asan"))
+         (_i (each (lambda ((x any)) -> i64 (install root x stale) 0) seeds 0)))
+    (fx+ (same "private caches are not returned" (fresh root) "new")
+         (each (lambda ((x any)) -> i64 (same (cat x " is untouched") (read-file (sh/path-join root x)) stale)) seeds 0))))
+
+;; Damages one half of a good artifact and stamp pair, and requires a rebuild to the same bytes.
+(def- (check-damage !e) ((root str) (label str) (damage (fn (str str) any !e))) -> i64 (!fs !fs-ro !exec !try !e)
+  (let* ((out (daemon-path root)) (stamp (cat out ".pure.sha256")) (bytes (read-file out)) (saved (read-file stamp)))
+    (funcall damage out stamp)
+    (let ((before (if (sh/file-p out) (file-id out) nil)) (text (fresh root)))
+      (same (cat label ": rebuilt") (list text (equal before (file-id out)) (equal bytes (read-file out)) (read-file stamp))
+        (list "new" nil t saved)))))
+
+;; An intact pair is reused, also when an override points at a stale daemon.
+(def- check-reuse ((root str) (stale-path str)) -> i64 (!fs !fs-ro !exec !ffi !try)
+  (let* ((id (file-id (daemon-path root))) (names '("ALIEN_ML_RT_BIN" "ALIEN_ML_RT")) (saved (sh/getenv-many names)))
+    (unwind-protect
+      (progn
+        (set-env! "ALIEN_ML_RT_BIN" stale-path) (set-env! "ALIEN_ML_RT" stale-path)
+        (same "an override neither replaces nor redirects the daemon" (list (fresh root) (file-id (daemon-path root)))
+          (list "new" id)))
+      (restore-env! names saved))))
+
+;; Source key recorded in the stamp of a daemon.
+(def- stamped-key ((root str)) -> str !fs-ro (sub (read-file (cat (daemon-path root) ".pure.sha256")) 0 64))
+
+;; A source edit rebuilds, an undo gives the old key back, and a removed entry point is an error despite the good cache.
+(def- check-edits ((root str)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((k0 (stamped-key root))
+         (_e (put-file root (entry-path) (entry "edit"))) (edited (fresh root)) (k1 (stamped-key root))
+         (_u (put-file root (entry-path) (entry "new"))) (undone (fresh root)) (k2 (stamped-key root)))
+    (sys-unlink (sh/path-join root (entry-path)))
+    (let ((gone (rb/build-daemon root nil)))
+      (put-file root (entry-path) (entry "new"))
+      (rows (list (list "an edit rebuilds" (list edited (equal k1 k0)) '("edit" nil))
+              (list "an undo rebuilds" (list undone k2) (list "new" k0))
+                  (list "no entry point" gone (cons 'err (cat "runtime build: missing Pure Alien entry point: "
+                                                           (entry-path))))) 0))))
+
+;; A symlink in place of the daemon or its stamp is refused, and its target keeps its bytes.
+(def- check-output-links ((root str) (tmp str)) -> i64 (!fs !fs-ro !exec !try)
+  (let ((target (put-file tmp "link-target" "untouched")) (out (daemon-path root)))
+    (each (lambda ((x any)) -> i64
+            (let ((keep (cat x "-keep")))
+              (if (sys-rename x keep) nil (error "cannot move an output"))
+              (run! (list "ln" "-s" "--" target x))
+              (let ((r (rb/build-daemon root nil)))
+                (sys-unlink x) (sys-rename keep x)
+                (same (cat "symlinked " (sh/basename x)) (list r (read-file target))
+                  (list (cons 'err (cat "runtime build: nonregular output or stamp for " out)) "untouched")))))
+          (list out (cat out ".pure.sha256")) 0)))
+
+;; Builds two trees with different sources, then tries each way an old daemon could be taken for a new one.
+(def- check-daemons ((tmp str)) -> i64 (!fs !fs-ro !exec !ffi !try)
+  (let* ((old (daemon-tree (sh/path-join tmp "old") "old")) (n0 (same "old daemon" (fresh old) "old"))
+         (stale-path (daemon-path old))
+         (stale (read-file stale-path)) (stamp (read-file (cat stale-path ".pure.sha256")))
+         (root (daemon-tree (sh/path-join tmp "good") "new")) (n1 (same "new daemon" (fresh root) "new")))
+    (fx+ (fx+ n0 n1)
+      (fx+ (each (lambda ((x any)) -> i64 (check-seeded tmp stale stamp x)) '(("unstamped" nil) ("old-stamp" t)) 0)
+        (fx+ (check-private-caches tmp stale)
+          (fx+ (check-damage root "missing stamp" (lambda ((o str) (st str)) (sys-unlink st)))
+            (fx+ (check-damage root "missing daemon" (lambda ((o str) (st str)) (sys-unlink o)))
+              (fx+ (check-damage root "old daemon under the new stamp" (lambda ((o str) (st str))
+                                                                        (write-file o stale)))
+                (fx+ (check-damage root "not executable" (lambda ((o str) (st str)) (run! (list "chmod" "600" "--" o))))
+                  (fx+ (check-damage root "extra stamp text" (lambda ((o str) (st str))
+                                                              (write-file st (cat (read-file st) "\n"))))
+                    (fx+ (check-damage root "stamp of another tree" (lambda ((o str) (st str)) (write-file st stamp)))
+                      (fx+ (check-reuse root stale-path) (fx+ (check-edits root) (check-output-links root tmp))))))))))))))
+
+;; What a real build needs and this host lacks, or nil.
+(def- missing-build-tool ((names (list str))) -> (? str) !exec
+  (cond
+    ((null names) nil)
+    ((null (sh/which (car names))) (car names))
+    (t (missing-build-tool (cdr names)))))
+
+;; Real builds need a native link driver, so other hosts skip them by name.
+(def- check-builds ((tmp str)) -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let ((host (s/trim (run! (list "uname" "-sm")))) (gone (missing-build-tool '("cc" "strip"))))
+    (cond
+      ((not (member host '("Linux x86_64" "Linux aarch64")))
+       (print (cat "[SKIP] real daemon builds: unsupported host " host)) 0)
+      (gone (print (cat "[SKIP] real daemon builds: " gone " not found")) 0)
+      (t (group "m12 real builds against stale daemons" (check-daemons tmp))))))
+
+;; ---------------------------------------------------------------------------
+;; m12: no rt_aln test names a daemon path unless it builds that daemon
+;; ---------------------------------------------------------------------------
+
+;; File names of the daemon, its private C caches and its older spelling.
+(def- daemon-names () -> (list str) '("alien-ml-rt" "alien_ml_rt" "alien-ml-rt-native" "alien-ml-rt-asan"))
+
+;; Only these files may name a daemon path, and each must call the pure builder. New entries need the same review.
+(def- builder-tests () -> (list str)
+  '("tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln"))
+
+;; True when a component of a path is a daemon file name. "." and ".." need no special case because any component counts.
+(def- daemon-part? ((parts (list str))) -> bool
+  (and (not (null parts)) (or (not (null (member (car parts) (daemon-names)))) (daemon-part? (cdr parts)))))
+
+;; True when a word is a path to a daemon. A bare name counts only as a whole string, where it can complete a path. In a
+;; sentence it is prose.
+(def- word-names? ((words (list str)) (whole bool)) -> bool
+  (and (not (null words))
+       (or (and (or whole (s/contains (car words) "/")) (daemon-part? (s/split-char (car words) 47)))
+           (word-names? (cdr words) whole))))
+
+;; True for a byte of a file name or path: letters, digits, + - . / _ @ % ~ and anything past ASCII.
+(def- path-byte? ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 45) (fx<= c 57)) (and (fx>= c 64) (fx<= c 90)) (fx>= c 126)
+      (not (null (member c '(37 43 95))))))
+
+;; True when position i of a text is an end, white space, a bracket or a colon, as around a name in a message.
+(def- prose-edge? ((x str) (i i64)) -> bool
+  (or (fx< i 0) (fx>= i (len x)) (fx<= (byte x i) 32) (not (null (member (byte x i) '(58 91 93))))))
+
+;; Words of a text. A word that touches shell or list punctuation, as in "name&" or "name,cpu", is no prose, so it gets
+;; the "./" that makes it a path.
+(def- path-words ((x str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (let ((end (fx>= i (len x))))
+    (if (and (not end) (path-byte? (byte x i))) (path-words x (fx+ i 1) from acc)
+      (let* ((word (sub x from i)) (prose (and (prose-edge? x (fx- from 1)) (prose-edge? x i)))
+             (acc (cond ((fx= i from) acc) (prose (cons word acc)) (t (cons (cat "./" word) acc)))))
+        (if end acc (path-words x (fx+ i 1) (fx+ i 1) acc))))))
+
+;; Drops shell quotes and escapes, which can split a name, and lets unknown text end in a slash. Then looks for a path.
+(def- text-names? ((text str)) -> bool
+  (let* ((plain (s/replace-all (s/replace-all (s/replace-all text "'" "") "\"" "") "\\" ""))
+         (words (path-words (s/replace-all plain "*" "/") 0 0 nil)))
+    (word-names? words (and (not (null words)) (null (cdr words))))))
+
+;; Function name without its import alias.
+(def- base-name ((x any)) -> str
+  (if (symbolp x) (let* ((n (str x)) (i (string-find n "/" 0))) (if (fx< i 0) n (sub n (fx+ i 1) (len n)))) ""))
+
+;; Last element of a list, or nil.
+(def- last-of ((xs any)) -> any (if (pairp xs) (if (pairp (cdr xs)) (last-of (cdr xs)) (car xs)) nil))
+
+;; Name that a binding or parameter binds, with or without a type.
+(def- bound ((x any)) -> str (str (if (pairp x) (car x) x)))
+
+;; Functions and constants of a file, by name: (parameters . result expression). Order in the file does not matter.
+(def- definitions ((forms any) (acc (map str any))) -> (map str any)
+  (if (not (pairp forms)) acc
+    (let* ((x (car forms)) (head (if (pairp x) (base-name (car x)) "")) (rest (cdr forms)))
+      (cond ((equal head "module") (definitions rest (definitions (cdr x) acc)))
+            ((and (member head '("def" "def-" "defun" "defun-")) (pairp (cdr x)) (pairp (cddr x)))
+             (definitions rest (put acc (bound (cadr x)) (cons (if (pairp (nth 2 x)) (nth 2 x) nil) (last-of x)))))
+            (t (definitions rest acc))))))
+
+;; Hides names behind the value of each argument, or behind unknown text where there is none.
+(def- bind-params ((params any) (args any) (env (map str str)) (defs (map str any)) (fuel i64) (new (map str str)))
+    -> (map str str)
+  (if (not (pairp params)) new
+    (let ((v (if (pairp args) (value (car args) env defs fuel) "*")))
+      (bind-params (cdr params) (if (pairp args) (cdr args) nil) env defs fuel (put new (bound (car params)) v)))))
+
+;; Extends new with bindings. let* sees the earlier ones and let does not.
+(def- bind-lets ((bs any) (env (map str str)) (seq bool) (defs (map str any)) (fuel i64) (new (map str str)))
+    -> (map str str)
+  (if (not (and (pairp bs) (pairp (car bs)))) new
+    (let ((v (value (last-of (cdr (car bs))) (if seq new env) defs fuel)))
+      (bind-lets (cdr bs) env seq defs fuel (put new (bound (car (car bs))) v)))))
+
+;; Joins the values of expressions. Past 64 KiB, which no path needs, the text counts as unknown.
+(def- join-values ((xs any) (sep str) (env (map str str)) (defs (map str any)) (fuel i64) (acc str)) -> str
+  (cond ((fx> (len acc) 65536) "*")
+        ((not (pairp xs)) acc)
+        (t (join-values (cdr xs) sep env defs fuel
+             (cat acc (value (car xs) env defs fuel) (if (pairp (cdr xs)) sep ""))))))
+
+;; Byte that starts each item in the text of a list, so a bound list can still be joined with any separator.
+(def- item-mark () -> str (bytes-byte 31))
+
+;; Text of a list: every item after its mark.
+(def- list-text ((xs any) (env (map str str)) (defs (map str any)) (fuel i64)) -> str
+  (cat (item-mark) (join-values xs (item-mark) env defs fuel "")))
+
+;; Text of a string-join call x. A list value gives its items back. Any other call is read as a list of its arguments.
+(def- join-text ((x any) (env (map str str)) (defs (map str any)) (fuel i64)) -> str
+  (let* ((args (cdr x)) (xs (car args)) (v (value xs env defs fuel)))
+    (cond ((s/contains v (item-mark))
+           (join-values (s/split-char (sub v 1 (len v)) (item-mark)) (value (cadr args) env defs fuel) env defs fuel ""))
+          ((pairp xs) (join-values (cdr xs) (value (cadr args) env defs fuel) env defs fuel ""))
+          (t (call-value (if (symbolp (car x)) (str (car x)) "") args env defs fuel)))))
+
+;; Constant text of an expression, with "*" for each unknown part. No path here contains that character. Calls of the
+;; file's own functions are followed fuel levels deep.
+(def- value ((x any) (env (map str str)) (defs (map str any)) (fuel i64)) -> str
+  (cond
+    ((stringp x) x)
+    ((and (symbolp x) (not (null (get env (str x))))) (get env (str x)))
+    ((not (pairp x)) (if (symbolp x) (call-value (str x) nil env defs fuel) "*"))
+    (t (let ((name (base-name (car x))) (args (cdr x)))
+         (cond ((not (pairp args)) (call-value (if (symbolp (car x)) (str (car x)) "") nil env defs fuel))
+               ((equal name "quote") (cond ((pairp (car args)) (list-text (car args) env defs fuel))
+                                           ((or (symbolp (car args)) (stringp (car args))) (str (car args)))
+                                           (t "*")))
+               ((equal name "list") (list-text args env defs fuel))
+               ((member name '("cat" "string-append" "bytes-concat" "str" "sym")) (join-values args "" env defs fuel ""))
+               ((equal name "path-join") (join-values args "/" env defs fuel ""))
+               ((and (member name '("string-join" "join")) (pairp (cdr args))) (join-text x env defs fuel))
+               ((member name '("let" "let*" "par-let"))
+                (value (last-of args) (bind-lets (car args) env (equal name "let*") defs fuel env) defs fuel))
+               ((equal name "progn") (value (last-of args) env defs fuel))
+               (t (call-value (if (symbolp (car x)) (str (car x)) "") args env defs fuel)))))))
+
+;; Constant result of a call to one of the file's own functions.
+(def- call-value ((name str) (args any) (env (map str str)) (defs (map str any)) (fuel i64)) -> str
+  (let ((d (get defs name)))
+    (if (or (null d) (fx= fuel 0)) "*"
+      (value (cdr d) (bind-params (car d) args env defs (fx- fuel 1) (map)) defs (fx- fuel 1)))))
+
+;; Adds each element of a list to a worklist of (expression . names in scope).
+(def- scoped ((xs any) (env (map str str)) (rest (list any))) -> (list any)
+  (cond ((pairp xs) (scoped (cdr xs) env (cons (cons (car xs) env) rest)))
+        ((null xs) rest)
+        (t (cons (cons xs env) rest))))
+
+;; Adds the elements of a vector to a worklist.
+(def- vec-items ((v any) (i i64) (env (map str str)) (rest (list any))) -> (list any)
+  (if (fx>= i (len v)) rest (vec-items v (fx+ i 1) env (cons (cons (at v i) env) rest))))
+
+;; Adds the values of let bindings, each in its own scope, and then the body.
+(def- let-items ((bs any) (body any) (env (map str str)) (seq bool) (defs (map str any)) (new (map str str)) (rest (list any)))
+    -> (list any)
+  (if (not (and (pairp bs) (pairp (car bs)))) (scoped body new (scoped bs env rest))
+    (let ((here (if seq new env)))
+      (let-items (cdr bs) body env seq defs (bind-lets (list (car bs)) here t defs (fuel) new)
+        (scoped (cdr (car bs)) here rest)))))
+
+;; Adds the parts of a form. Only let forms, functions and lambdas change the scope. A name that another binder hides
+;; keeps its outer value here, so the lint may report a file that is safe.
+(def- form-items ((x any) (env (map str str)) (defs (map str any)) (rest (list any))) -> (list any)
+  (let ((name (base-name (car x))) (args (cdr x)))
+    (cond ((and (member name '("let" "let*" "par-let")) (pairp args) (pairp (car args)))
+           (let-items (car args) (cdr args) env (equal name "let*") defs env rest))
+          ((and (equal name "lambda") (pairp args)) (scoped (cdr args) (bind-params (car args) nil env defs 0 env) rest))
+          ((and (member name '("def" "def-")) (pairp args) (pairp (cdr args)))
+           (scoped args (bind-params (cadr args) nil env defs 0 env) rest))
+          (t (scoped x env rest)))))
+
+;; Levels of calls that a constant may pass through.
+(def- fuel () -> i64 3)
+
+;; Walks code and quoted data alike, so macro templates and launch lists count too. The reader has already dropped comments
+;; and decoded escapes.
+(def- names-daemon? ((todo (list any)) (defs (map str any))) -> bool
+  (if (null todo) nil
+    (let ((x (car (car todo))) (env (cdr (car todo))) (rest (cdr todo)))
+      (cond ((null x) (names-daemon? rest defs))
+            ((or (stringp x) (symbolp x)) (or (text-names? (str x)) (names-daemon? rest defs)))
+            ((pairp x) (or (text-names? (s/replace-all (value x env defs (fuel)) (item-mark) ""))
+                           (names-daemon? (form-items x env defs rest) defs)))
+            ((vecp x) (names-daemon? (vec-items x 0 env rest) defs))
+            (t (names-daemon? rest defs))))))
+
+;; Alias under which a file imports the pure builder, or nil.
+(def- builder-alias ((forms (list any))) -> (? str)
+  (cond ((null forms) nil)
+        ((and (pairp (car forms)) (equal (format-sexp (car forms))
+                                    (cat "(import builder.runtime_build_pure :as " (alias-of (car forms)) ")")))
+         (alias-of (car forms)))
+        (t (builder-alias (cdr forms)))))
+
+;; Fourth word of an import form, or an empty string.
+(def- alias-of ((form any)) -> str (if (and (pairp form) (fx= (proper-length form 0) 4) (symbolp (nth 3 form)))
+                                     (str (nth 3 form)) ""))
+
+;; Length of a proper list, or -1.
+(def- proper-length ((x any) (n i64)) -> i64 (cond ((null x) n) ((pairp x) (proper-length (cdr x) (fx+ n 1))) (t -1)))
+
+;; True when some call has this exact head.
+(def- calls? ((todo (list any)) (head str)) -> bool
+  (if (null todo) nil
+    (let ((x (car todo)) (rest (cdr todo)))
+      (if (pairp x) (or (and (symbolp (car x)) (equal (str (car x)) head)) (calls? (cons (car x) (cons (cdr x) rest)) head))
+        (calls? rest head)))))
+
+;; Verdict on one file: nil, or why it offends. Text that the reader refuses offends too, since nothing in it was checked.
+;; The reader itself skips a script line.
+(def- lint ((rel str) (src str)) -> (? str)
+  (let ((r (try-parse-lisp src)))
+    (cond ((not (eq (at r 0) 'ok)) "unreadable")
+          ((not (names-daemon? (scoped (at r 1) (map) nil) (definitions (at r 1) (map)))) nil)
+          ((not (member rel (builder-tests))) "names a daemon path")
+          (t (let ((alias (builder-alias (at r 1))))
+               (if (and alias (calls? (at r 1) (cat alias "/build-daemon"))) nil "never builds the daemon it names"))))))
+
+;; Alien files below a directory, without following symlinks.
+(def- sources ((root str) (todo (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null todo) (s/sort-strings acc)
+    (let* ((rel (car todo)) (st (sys-lstat (sh/path-join root rel))) (kind (if (null st) 0 (fxand (nth 2 st) 61440))))
+      (cond ((fx= kind 16384) (sources root (append (children rel (sys-readdir (sh/path-join root rel))) (cdr todo)) acc))
+            ((s/ends-with rel ".aln") (sources root (cdr todo) (cons rel acc)))
+            (t (sources root (cdr todo) acc))))))
+
+;; Relative paths of directory entries.
+(def- children ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (sh/path-join dir (car names)) (children dir (cdr names)))))
+
+;; "file: reason" for each offender.
+(def- offenders ((root str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null files) (reverse acc)
+    (let ((why (lint (car files) (read-file (sh/path-join root (car files))))))
+      (offenders root (cdr files) (if (null why) acc (cons (cat (car files) ": " why) acc))))))
+
+;; Files on the closed list that would offend if they were not on it. An unused entry must be dropped from the list.
+(def- used-entries ((files (list str))) -> (list str) !fs-ro
+  (cond ((null files) nil)
+        ((equal (lint "not listed" (read-file (car files))) "names a daemon path") (cons (car files) (used-entries (cdr files))))
+        (t (used-entries (cdr files)))))
+
+;; Sources the lint must reject. Each is a way that the legacy lint found a stale daemon being used.
+(def- bad-sources () -> (list any)
+  '(("getenv default" "(sh/getenv-or \"X\" \"build/alien-ml-rt\")")
+    ("prebuilt shortcut" "(if (sh/exec-p \"./build/alien_ml_rt\") 1 2)")
+    ("flag default" "(cli-flag-or argv \"--rt\" \"build/alien-ml-rt\")")
+    ("private native cache" "(sh/exec-p \"ext/ml/build/alien-ml-rt-native\")")
+    ("private ASan cache" "(sh/exec-p \"./ext/ml/build/alien-ml-rt-asan\")")
+    ("packed daemon" "(rt/rt-start \"ext/ml/build/alien-ml-rt\" \"cpu\")")
+    ("dot segment" "(f \"ext/ml/./build/alien-ml-rt\")")
+    ("parent segment and double slash" "(f \"./ext/ml//tmp/../build/./alien-ml-rt\")")
+    ("trailing dot" "(f \"ext/ml/build/alien-ml-rt/.\")")
+    ("absolute path" "(f \"/opt/x/ext/ml/build/alien-ml-rt\")")
+    ("escaped slash" "(f \"ext/ml\\/build/alien\\-ml-rt\")")
+    ("bound name" "(let* ((a \"ext/ml/build/alien-ml-rt\") (b a)) (|sh/exec-cmd| (list b) \"\"))")
+    ("assigned in a binding" "(let* ((p \"safe\") (_ (set! p \"ext/ml/build/alien-ml-rt\"))) (g p))")
+    ("directory helper" "(def- d () -> str \"ext/ml/build\") (g (cat (d) \"/alien-ml-rt\"))")
+    ("joined parts" "(g (sh/path-join (sh/cwd) \"ext\" \"ml\" \"build\" \"alien-ml-rt\"))")
+    ("bare name bound for later" "(let ((b \"alien-ml-rt\")) (g (sh/path-join dir b)))")
+    ("name split in a call" "(g (cat \"ext/ml/build/alien\" \"-ml-rt\"))")
+    ("name split in nested calls" "(g (sh/path-join \"build\" (cat \"alien-\" \"ml-rt\")))")
+    ("macro template" "(defmacro boot () `(rt/rt-start \"ext/ml/build/alien-ml-rt\" ,@xs))")
+    ("quoted launch list" "(sh/exec-timeout 10 nil '(\"ext/ml/build/alien-ml-rt\" \"--help\") \"\")")
+    ("launch vector" "(run #(1 \"ext/ml/build/alien-ml-rt\"))")
+    ("override assignment" "(list \"env\" \"ALIEN_ML_RT_BIN=ext/ml/./build/alien-ml-rt\")")
+    ("override pair" "(cons \"ALIEN_ML_RT_BIN\" \"ext/ml/build/alien-ml-rt\")")
+    ("shell text" "(list \"sh\" \"-c\" \"cd x; 'build/alien-ml-rt' --help\")")
+    ("script line" "#!/usr/bin/env alien-run\n(f \"build/alien-ml-rt\")")
+    ("let binding" "(let ((a \"alien-ml\")) (cat a \"-rt\"))")
+    ("typed binding" "(let (((a str) \"alien-ml\")) (g (cat \"build/\" a \"-rt\")))")
+    ("chain of bindings" "(let* ((a \"alien\") (b (cat a \"-ml\")) (c (cat b \"-rt\"))) (f c))")
+    ("binding around another" "(let ((a \"-rt\")) (let ((b \"alien-ml\")) (cat b a)))")
+    ("let reads the outer name" "(let ((a \"alien-ml\")) (let ((a \"x\") (b (cat a \"-rt\"))) (g b)))")
+    ("let value reads the outer name" "(let ((a \"alien\")) (g (cat (let ((a \"x\") (b (cat a \"-ml\"))) b) \"-rt\")))")
+    ("let as a value" "(cat (let ((a \"alien\")) (cat a \"-ml\")) \"-rt\")")
+    ("constant function" "(def- stem () -> str \"alien-ml\") (f (cat (stem) \"-rt\"))")
+    ("function defined later" "(module m (def- p () -> str (cat (q) \"-rt\")) (def- q () -> str (cat \"alien\" \"-ml\")))")
+    ("constant definition" "(def stem \"alien-ml\") (f (cat stem \"-rt\"))")
+    ("argument" "(def- g ((a str)) -> str (cat a \"-rt\")) (g \"alien-ml\")")
+    ("symbol to text" "(str 'alien-ml-rt)")
+    ("part of the name from a symbol" "(let ((a (str 'alien-ml))) (cat a \"-rt\"))")
+    ("symbol in code" "(build/alien-ml-rt)")
+    ("symbol before an unquote" "`(run build/alien-ml-rt,x)")
+    ("symbol before an ampersand" "'(build/alien-ml-rt&)")
+    ("joined list" "(string-join (list \"alien\" \"ml\" \"rt\") \"-\")")
+    ("joined quoted list" "(s/join '(\"alien\" \"ml\" \"rt\") \"-\")")
+    ("joined bound list of two" "(let ((parts (list \"alien-ml\" \"rt\"))) (string-join parts \"-\"))")
+    ("joined bound list of three" "(let ((parts (list \"alien\" \"ml\" \"rt\"))) (string-join parts \"-\"))")
+    ("joined bound quoted list" "(let ((parts '(\"alien-ml\" \"rt\"))) (string-join parts \"-\"))")
+    ("joined list argument" "(def- g ((xs any)) -> str (string-join xs \"-\")) (g (list \"alien\" \"ml\" \"rt\"))")
+    ("unknown text before a split name" "(cat d \"alien-ml\" \"-rt\")")
+    ("path before a comma" "(f \"cpu,build/alien-ml-rt,cuda\")")
+    ("bare name before a comma" "(f \"alien-ml-rt,cpu\")")
+    ("path before an ampersand" "(sh \"cd x; build/alien-ml-rt& wait\")")
+    ("bare name before an ampersand" "(sh \"cd build; alien-ml-rt& wait\")")
+    ("subshell" "(sh \"(build/alien-ml-rt)\")")
+    ("redirection" "(sh \"build/alien-ml-rt>log\")")
+    ("shell quotes inside a name" "(sh \"build/'alien-ml'-rt --help\")")))
+
+;; Sources the lint must accept.
+(def- good-sources () -> (list any)
+  '(("pure builder" "(rb/build-daemon root nil)")
+    ("comment" ";; default \"build/alien-ml-rt\"\n(f 1)")
+    ("shared library and C source" "(f \"ext/ml/build/libalien_ml_rt.so\" \"ext/ml/alien_ml_rt.c\")")
+    ("stamp" "(f \"ext/ml/build/alien-ml-rt.pure.sha256\")")
+    ("diagnostics" "(f \"[alien-ml-rt] unknown argument: --serve\" \"start alien-ml-rt first\")")
+    ("explicit override" "(sh/getenv \"ALIEN_ML_RT_BIN\")")
+    ("no hex escapes" "(f \"build/alien\\x2dml-rt\")")
+    ("other name from bindings" "(let ((a \"alien-ml\")) (cat a \"-runner\"))")
+    ("bound list with another separator" "(let ((parts (list \"alien\" \"ml\" \"rt\"))) (string-join parts \"+\"))")
+    ("rebound name" "(let ((a \"alien-ml\")) (let* ((a \"x\") (b (cat a \"-rt\"))) b))")
+    ("name out of scope" "(let ((a \"alien-ml\")) a) (cat a \"-rt\")")
+    ("lambda parameter" "(let ((a \"alien-ml\")) (lambda ((a str)) -> str (cat a \"-rt\")))")
+    ("function parameter" "(def a \"alien-ml\") (def- g ((a str)) -> str (cat a \"-rt\"))")
+    ("unknown value" "(let ((a (g))) (cat a \"-rt\"))")
+    ("endless recursion" "(def- g ((a str)) -> str (cat (g a) (g a))) (g \"alien-ml\")")
+    ("empty file" "")))
+
+;; Every entry of the closed list passes only when it really calls the pure builder, with or without a script line.
+(def- check-listed ((files (list str)) (file str)) -> i64
+  (let ((named "(f \"ext/ml/build/alien-ml-rt\")") (imp "(import builder.runtime_build_pure :as b)")
+        (call "(b/build-daemon \".\" nil)") (no "never builds the daemon it names"))
+    (rows (list
+      (list (cat file " may name the daemon it builds")
+        (list (lint file (cat imp call named)) (lint file (cat "#!/usr/bin/env alien-run\n" imp call named))) '(nil nil))
+      (list (cat file " must build it") (lint file (cat imp named)) no)
+      (list (cat file " must use the real builder") (lint file (cat "(import fake :as b)" call named)) no)
+      (list (cat file " is scanned") (null (member file files)) nil)) 0)))
+
+;; Pins the detector on fixed text, on the closed list and on a scratch tree, then applies it to the real tests.
+(def- check-lint ((tmp str)) -> i64 (!fs !fs-ro)
+  (let* ((new "tests/ml/rt_aln/x_test.aln") (named "(f \"ext/ml/build/alien-ml-rt\")")
+         (files (sources "." (list "tests/ml/rt_aln") nil)))
+    (put-file tmp "tree/a_test.aln" "(f \"safe\")") (put-file tmp "tree/sub/deep/b_test.aln" named)
+    (put-file tmp "tree/c_test.aln" "(f (g)") (put-file tmp "tree/sub/note.txt" named)
+    (put-file tmp "tree/sub/d_test.aln" (cat "#!/usr/bin/env alien-run\n" named))
+    (fx+ (each (lambda ((x any)) -> i64 (same (cat "lint rejects: " (nth 0 x)) (lint new (nth 1 x)) "names a daemon path"))
+           (bad-sources) 0)
+      (fx+ (each (lambda ((x any)) -> i64 (same (cat "lint accepts: " (nth 0 x)) (lint new (nth 1 x)) nil)) (good-sources) 0)
+        (fx+ (each (lambda ((x any)) -> i64 (check-listed files x)) (builder-tests) 0)
+          (rows (list
+            (list "builder call in a file off the list"
+              (lint new (cat "(import builder.runtime_build_pure :as b)(b/build-daemon \".\" nil)" named)) "names a daemon path")
+            (list "scratch tree" (offenders (sh/path-join tmp "tree")
+                                   (sources (sh/path-join tmp "tree") (list "a_test.aln" "c_test.aln" "sub") nil) nil)
+              '("c_test.aln: unreadable" "sub/d_test.aln: names a daemon path" "sub/deep/b_test.aln: names a daemon path"))
+            (list "every entry of the closed list is used" (used-entries (builder-tests)) (builder-tests))
+            (list "rt_aln tests that could run a stale daemon" (offenders "." files nil) nil)) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; m15: Vulkan token ids, selection and planner boundaries
+;; ---------------------------------------------------------------------------
+
+;; Little-endian 32-bit words.
+(def- words ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-u32 (car xs)) (words (cdr xs)))))
+
+;; Verdict on ids stored o bytes into a buffer.
+(def- ids-ok? ((buf int) (o i64) (raw str) (n i64) (v i64) (kind i64)) -> bool !ffi
+  (let ((p (ffi-ptr-add buf o))) (ffi-write-bytes p (len raw) raw) (drv/embed-ids-ok-p p n v kind)))
+
+;; Checks ids at an aligned address and one byte later. Token buffers from a client have no alignment.
+(def- check-ids ((buf int) (row any)) -> i64 !ffi
+  (let* ((raw (nth 1 row)) (n (nth 2 row)) (v (nth 3 row)) (kind (nth 4 row)) (want (nth 5 row)))
+    (same (cat "ids " (nth 0 row)) (list (ids-ok? buf 0 raw n v kind) (ids-ok? buf 1 raw n v kind)) (list want want))))
+
+;; Rows (label bytes count vocabulary kind accepted). Kind 0 is u32, 1 is i32 and 2 is i64.
+(def- id-rows () -> (list any)
+  (list (list "u32 last id" (words '(0 9)) 2 10 0 t) (list "u32 equal to the vocabulary" (words '(0 10)) 2 10 0 nil)
+        (list "bad first id" (words '(10 0)) 2 10 0 nil) (list "bad id past the count" (words '(9 10)) 1 10 0 t)
+        (list "i32 -1 below a 3e9 vocabulary" (words '(1 4294967295)) 2 3000000000 1 nil)
+        (list "u32 all ones" (words '(1 4294967295)) 2 3000000000 0 nil)
+        (list "i32 minimum" (words '(1 2147483648)) 2 3000000000 1 nil)
+        (list "u32 2^31" (words '(1 2147483648)) 2 3000000000 0 t)
+        (list "i64 last id" (words '(0 0 99 0)) 2 100 2 t) (list "i64 equal to the vocabulary" (words '(0 0 100 0)) 2 100 2 nil)
+        (list "i64 -1" (words '(0 0 4294967295 4294967295)) 2 100 2 nil) (list "i64 high word" (words '(1 1)) 1 100 2 nil)
+        (list "negative count" (words '(0)) -1 10 0 nil)))
+
+;; One VkExtensionProperties record.
+(def- ext-rec ((name str)) -> str (cat name (s/repeat (bytes-byte 0) (fx- 260 (len name)))))
+
+;; Extension, queue, memory and buffer-size edges.
+(def- selection-rows () -> (list any)
+  (let* ((long (s/repeat "A" 255)) (exts (cat (ext-rec "VK_KHR_foo") (ext-rec "VK_KHR_foo_x") (ext-rec long)))
+         (mem (lambda ((bits i64)
+                       (types (list i64))) -> str (cat (words (list bits)) (words types) (s/repeat (bytes-byte 0) 260))))
+         (families (words '(1 4 0 0 0 0 2 0 0 0 0 0 6 2 0 0 0 0))))
+    (list (list "longest extension name" (vk/vk-has-ext exts 3 long) t)
+          (list "last byte differs" (vk/vk-has-ext exts 3 (cat (s/repeat "A" 254) "B")) nil)
+          (list "longer name than asked" (vk/vk-has-ext (ext-rec "VK_KHR_foo_x") 1 "VK_KHR_foo") nil)
+          (list "count past the records" (vk/vk-has-ext exts 5000 "VK_KHR_bar") nil)
+          (list "cut record" (vk/vk-has-ext (sub (ext-rec "VK_KHR_foo") 0 259) 1 "VK_KHR_foo") nil)
+          (list "compute queue after an empty family" (vk/vk-compute-family families 3) 2)
+          (list "queue count bounds the scan" (vk/vk-compute-family families 2) nil)
+          (list "bytes bound the scan" (vk/vk-compute-family (sub families 0 71) 100) nil)
+          (list "first uncached type" (vk/vk-pick-memory (mem 3 '(1 0 6 0 6 0))) 1)
+          (list "cut memory table" (vk/vk-pick-memory (sub (mem 3 '(6 0)) 0 259)) nil)
+          (list "queue or memory missing" (list (vk/vk-dev-score 4198400 2 nil 0) (vk/vk-dev-score 4198400 2 0 nil)) '(0 0))
+          (list "rounded size against the range" (list (vk/vk-buf-size 96 96) (vk/vk-buf-size 96 100) (vk/vk-buf-size 100 100)
+                                                   (vk/vk-buf-size 0 15)) '(96 96 nil nil))
+          (list "size past 63 bits" (list (vk/vk-buf-size 9223372036854775807 9223372036854775807)
+                                      (vk/vk-buf-size -9223372036854775808 1024)) '(nil nil)))))
+
+;; Plans one op. Logical and allocated sizes are separate because FP16 is read in pairs.
+(def- plan ((k i64) (h any) (lb any) (ab any) (p (list int))) -> any
+  (let ((r (vk/vk-plan k h lb ab (apply vec (append p '(0 0 0 0 0 0 0 0 0))) 65535 65535)))
+    (if (fx= (car r) 0) (vk/vkplan-pcs (cdr r)) (car r))))
+
+;; Planner boundaries of the legacy table: (label kernel handles logical allocated parameters result). A result is the push
+;; words, 1 for no work, -2 for a bad argument or -7 for an overflow.
+(def- plan-rows () -> (list any)
+  '(("add one past the end" 0 #(1 2 3) #(512 512 512) #(512 512 512) (129) -2)
+    ("swiglu empty" 1 #(1 2 3) #(0 0 0) #(0 0 0) (0) 1)
+    ("swiglu one past the end" 1 #(1 2 3) #(256 256 256) #(256 256 256) (65) -2)
+    ("rmsnorm alias before no work" 2 #(1 3 3) #(512 512 512) #(512 512 512) (0 8 0) -2)
+    ("softmax empty" 3 #(1 2) #(0 0) #(0 0) (4 0) 1) ("softmax one past the end" 3 #(1 2) #(256 256) #(256 256) (4 17) -2)
+    ("gemv 2^31 rows without columns" 6 #(1 2 3) #(1024 1024 1024) #(1024 1024 1024) (2147483648 0) -7)
+    ("q8 output aliases scales" 7 #(1 2 3 3) #(1024 1024 1024 1024) #(1024 1024 1024 1024) (4 64) -2)
+    ("embed id kind" 8 #(1 2 3) #(4096 1024 4096) #(4096 1024 4096) (4 16 10 9) -2)
+    ("sdpa without KV heads" 10 #(1 2 3 4) #(131072 131072 131072 131072) #(131072 131072 131072 131072)
+      (2 8 0 16 32 64 128) -2)
+    ("sdpa batch times heads" 10 #(1 2 3 4) #(131072 131072 131072 131072) #(131072 131072 131072 131072)
+      (65536 65536 2 1 1 1 1) -7)
+    ("odd f16 output without its pair" 11 #(1 2) #(12 6) #(12 6) (3) -2)
+    ("odd f16 output with its pair" 11 #(1 2) #(12 6) #(12 8) (3) (3))
+    ("odd f16 input without its pair" 12 #(1 2) #(6 12) #(6 12) (3) -2)
+    ("odd f16 input with its pair" 12 #(1 2) #(6 12) #(8 12) (3) (3))
+    ("copy" 13 #(1 2) #(96 96) #(96 96) (2 3 4 0 12 4 0 12 4) (2 3 4 0 12 4 0 12 4))
+    ("copy row overlap" 13 #(1 2) #(96 96) #(96 96) (2 3 4 0 12 4 0 12 3) -2)
+    ("copy plane overlap" 13 #(1 2) #(96 96) #(96 96) (2 3 4 0 12 4 0 11 4) -2)
+    ("copy source one short" 13 #(1 2) #(92 96) #(92 96) (2 3 4 0 12 4 0 12 4) -2)
+    ("copy target one short" 13 #(1 2) #(96 92) #(96 92) (2 3 4 0 12 4 0 12 4) -2)
+    ("copy unused strides" 13 #(1 2) #(96 96) #(96 96) (1 1 4 0 18446744073709551615 4 0 18446744073709551615 4)
+      (1 1 4 0 0 0 0 0 0))
+    ("copy used stride past 2^64" 13 #(1 2) #(96 96) #(96 96) (2 1 4 0 18446744073709551615 4 0 18446744073709551615 4) -7)
+    ("copy nothing" 13 #(1 2) #(96 96) #(96 96) (0 1 4 0 1 1 0 1 1) 1)
+    ("copy onto itself" 13 #(1 1) #(96 96) #(96 96) (0 1 4 0 1 1 0 1 1) -2)))
+
+;; Runs the Vulkan rows. An empty batch needs no buffer, and a nonempty one does.
+(def- check-vulkan () -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 64)))
+    (unwind-protect
+      (fx+ (each (lambda ((x any)) -> i64 (check-ids buf x)) (id-rows) 0)
+        (fx+ (rows (list (list "no ids" (drv/embed-ids-ok-p 0 0 10 0) t)
+                     (list "ids at address 0" (drv/embed-ids-ok-p 0 1 10 0) nil)) 0)
+          (fx+ (rows (selection-rows) 0)
+            (each (lambda ((x any)) -> i64 (same (cat "plan " (nth 0 x))
+                                             (plan (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x) (nth 5 x)) (nth 6 x)))
+                  (plan-rows) 0))))
+      (ffi-free-buf buf 64))))
+
+;; ---------------------------------------------------------------------------
+;; m7: autocast policy and half-precision arithmetic
+;; ---------------------------------------------------------------------------
+
+;; Evaluates a tensor expression to host values.
+(def- evals ((x ten/Tensor)) -> (list f64) (ten/tensor-to-list (ops/ml-eval-pure x)))
+
+;; A tensor of a given dtype from f32 values.
+(def- tensor ((dt sym) (shape (list i64)) (xs (list f64))) -> ten/Tensor
+  (let ((x (ten/tensor-from-f32-list shape xs))) (if (eq dt 'f32) x (ops/t-cast x dt))))
+
+;; Bit patterns, which tell -0.0 from 0.0.
+(def- bits ((xs (list f64))) -> (list any) (if (null xs) nil (cons (f64->bits (car xs)) (bits (cdr xs)))))
+
+;; Result dtype and values of an evaluated expression.
+(def- typed ((x ten/Tensor)) -> any (let ((v (ops/ml-eval-pure x))) (list (ten/tensor-dtype v) (ten/tensor-to-list v))))
+
+;; Both policies pin the same reductions to f32. Casts touch only floats, and only when the dtype differs.
+(def- check-policy ((dt sym)) -> i64 !try
+  (let* ((p (if (eq dt 'bf16) (mp/make-bf16-policy) (mp/make-f16-policy))) (bad (mp/make-autocastpolicy 'f64 nil))
+         (ints (ten/tensor-from-i64-list '(2) '(7 -3))) (wide (ten/tensor-from-f64-list '(1) '(1.5)))
+         (low (tensor dt '(1) '(1.5)))
+         (in (lambda ((x ten/Tensor)) -> sym (ten/tensor-dtype (mp/autocast-cast-in p x))))
+         (out (lambda ((x ten/Tensor)) -> sym (ten/tensor-dtype (mp/autocast-cast-out x)))))
+    (fx+ (refuses "policy dtype" "unsupported autocast compute-dtype: f64" (lambda () (mp/autocast-cast-in bad wide)))
+      (rows (list
+        (list "compute dtype" (mp/autocastpolicy-compute-dtype p) dt)
+        (list "ops kept in f32" (mp/autocastpolicy-keep-fp32-ops p)
+          '(rmsnorm layernorm softmax log-softmax cross-entropy sum mean reduce-max))
+        (list "cast in" (list (in (tensor 'f32 '(1) '(1.5))) (in wide) (in low) (in ints)) (list dt dt dt 'i64))
+        (list "cast out" (list (out low) (out wide) (out (tensor 'f32 '(1) '(1.5))) (out ints))
+          '(f32 f32 f32 i64))) 0))))
+
+;; Attention output for given weights, with the last product in low precision as autocast does it.
+(def- attend ((dt sym) (w ten/Tensor) (v ten/Tensor)) -> (list f64)
+  (evals (ops/t-cast (ops/t-matmul (ops/t-cast w dt) (ops/t-cast v dt)) 'f32)))
+
+;; The f32 list is a promise about arithmetic. Outputs must equal a composition with f32 norms and softmax, and differ from
+;; one that computes them in low precision.
+(def- check-kept-ops ((dt sym)) -> i64
+  (let* ((p (if (eq dt 'bf16) (mp/make-bf16-policy) (mp/make-f16-policy))) (cfg (nn/make-minigptcfg 5 4 1 0 4 4 10000.0 1.0e-5))
+         (params (nn/init-minigpt cfg (ph/rng-key 3 5))) (ids (ten/tensor-from-i64-list '(1 3) '(1 4 2)))
+         (emb (nn/embedding-fwd (get params "tok_emb") ids)) (head (get params "lm_head.w")) (ln (get params "ln_f.w"))
+         (logits (mp/autocast-minigpt-forward p cfg params ids))
+         (norm32 (mp/autocast-linear p (nn/rmsnorm-fwd ln 1.0e-5 emb) head nil))
+         (norm-low (mp/autocast-linear p (nn/rmsnorm-fwd (ops/t-cast ln dt) 1.0e-5 (ops/t-cast emb dt)) head nil))
+         (q (tensor 'f32 '(1 1 4 2) '(2.2 0.6 -1.4 4.6 1.8 3.4 2.6 -1.2)))
+         (v (tensor 'f32 '(1 1 4 2) '(90.0 10.0 3.0 -70.0 1.0 11.0 -4.0 0.5))) (q-low (ops/t-cast q dt))
+         (dots (ops/t-cast (ops/t-matmul q-low (ten/t-transpose q-low -2 -1)) 'f32))
+         (scores (ops/t-mask-causal-scores (ops/t-mul dots (ten/tensor-full '() 'f32 (f64/ 1.0 (f64sqrt 2.0)))) 4))
+         (attn (mp/autocast-causal-sdpa p q q v)))
+    (rows (list
+      (list "logits are f32 with an f32 norm" (typed logits) (list 'f32 (evals norm32)))
+      (list "a low-precision norm would show" (equal (evals logits) (evals norm-low)) nil)
+      (list "attention is f32 with an f32 softmax" (typed attn) (list 'f32 (attend dt (ops/t-softmax scores -1) v)))
+      (list "a low-precision softmax would show" (equal (evals attn)
+                                                   (attend dt (ops/t-softmax (ops/t-cast scores dt) -1) v)) nil)) 0)))
+
+;; Product of two batches of hand matrices, each stored as it is or as the transpose of its transposed storage.
+(def- batch-product ((dt sym) (ta bool) (tb bool)) -> any
+  (typed (ops/t-matmul
+    (if ta (ten/t-transpose (tensor dt '(2 2 2) '(1.0 3.0 2.0 4.0 -1.0 2.0 0.5 -3.0)) -2 -1)
+      (tensor dt '(2 2 2) '(1.0 2.0 3.0 4.0 -1.0 0.5 2.0 -3.0)))
+    (if tb (ten/t-transpose (tensor dt '(2 3 2) '(0.5 1.5 -1.0 0.25 2.0 -0.5 2.0 0.5 1.0 3.0 -1.5 -2.0)) -2 -1)
+      (tensor dt '(2 2 3) '(0.5 -1.0 2.0 1.5 0.25 -0.5 2.0 1.0 -1.5 0.5 3.0 -2.0))))))
+
+;; The same product for the transpose modes NN, NT, TN and TT.
+(def- batch-modes ((dt sym)) -> (list any)
+  (list (batch-product dt nil nil) (batch-product dt nil t) (batch-product dt t nil) (batch-product dt t t)))
+
+;; Hand values. Products are exact, sums stay in f32, and only the result is rounded: 16.0625 and 19.1875 are ties in bf16.
+(def- matmul-rows () -> (list any)
+  (let* ((a '(1.0 -2.0 3.0 0.5 -1.5 2.5 0.25 4.0)) (b '(0.5 1.5 -1.0 2.0 -0.5 3.0 1.25 -2.25 0.75 1.0 -3.0 2.5))
+         (at4 '(1.0 -1.5 -2.0 2.5 3.0 0.25 0.5 4.0)) (bt '(0.5 2.0 1.25 1.0 1.5 -0.5 -2.25 -3.0 -1.0 3.0 0.75 2.5))
+         (mm (lambda ((dt sym) (ta bool) (tb bool)) -> any
+               (typed (ops/t-matmul (if ta (ten/t-transpose (tensor dt '(4 2) at4) 0 1) (tensor dt '(2 4) a))
+                                    (if tb (ten/t-transpose (tensor dt '(3 4) bt) 0 1) (tensor dt '(4 3) b))))))
+         (row (lambda ((dt sym) (xs (list f64)) (ys (list f64))) -> any
+                (typed (ops/t-matmul (tensor dt (list 1 (len xs)) xs) (tensor dt (list (len ys) 1) ys)))))
+         (bf '(bf16 (0.75 -5.75 -3.5 8.5625 -16.0 19.25))) (hf '(f16 (0.75 -5.75 -3.5 8.5625 -16.0625 19.1875)))
+         (batched '(3.5 -0.5 1.0 7.5 -2.0 4.0 -1.75 0.5 0.5 2.5 -7.0 3.0))
+         (none (lambda ((sa (list i64)) (sb (list i64))
+                        (dt sym)) -> any (evals (ops/t-matmul (ten/tensor-zeros sa dt) (ten/tensor-zeros sb dt))))))
+    (list (list "bf16 NN" (mm 'bf16 nil nil) bf) (list "bf16 NT" (mm 'bf16 nil t) bf)
+          (list "bf16 TN" (mm 'bf16 t nil) bf) (list "bf16 TT" (mm 'bf16 t t) bf)
+          (list "f16 NN" (mm 'f16 nil nil) hf) (list "f16 NT" (mm 'f16 nil t) hf)
+          (list "f16 TN" (mm 'f16 t nil) hf) (list "f16 TT" (mm 'f16 t t) hf)
+          (list "bf16 batch NN NT TN TT" (batch-modes 'bf16) (let ((x (list 'bf16 batched))) (list x x x x)))
+          (list "f16 batch NN NT TN TT" (batch-modes 'f16) (let ((x (list 'f16 batched))) (list x x x x)))
+          ;; 257 needs nine bits and 2049 twelve, so a sum kept in the narrow type would lose the 1.
+          (list "bf16 sum is wide" (row 'bf16 '(1.0 1.0 1.0) '(256.0 1.0 -256.0)) '(bf16 (1.0)))
+          (list "f16 sum is wide" (row 'f16 '(1.0 1.0 1.0) '(2048.0 1.0 -2048.0)) '(f16 (1.0)))
+          (list "f16 sum passes its maximum" (row 'f16 '(300.0 300.0 1.0) '(300.0 -300.0 1.0)) '(f16 (1.0)))
+          (list "f16 result overflows" (bits (nth 1 (row 'f16 '(300.0) '(300.0)))) (bits (list (num/f64-inf))))
+          (list "zero inner size gives +0" (bits (append (none '(2 2 0) '(2 0 1) 'bf16) (none '(2 2 0) '(2 0 1) 'f16)))
+            '(0 0 0 0 0 0 0 0))
+          (list "empty output" (list (none '(0 2) '(2 3) 'bf16) (none '(0 2) '(2 3) 'f16)) '(nil nil)))))
+
+;; Sixteenths that repeat every 101 elements, so products and sums are exact and only the final rounding is inexact.
+(def- sixteenths ((i i64) (n i64) (seed i64)) -> (list i64)
+  (if (fx>= i n) nil (cons (fx- (fxmod (fx* (fx+ i 1) seed) 101) 50) (sixteenths (fx+ i 1) n seed))))
+
+;; Integers divided by d.
+(def- parts ((xs (list i64)) (d f64)) -> (list f64) (if (null xs) nil (cons (f64/ (f64 (car xs)) d) (parts (cdr xs) d))))
+
+;; Integer dot product of row i of an [m, k] vector with column j of a [k, n] vector.
+(def- dot ((a any) (b any) (i i64) (j i64) (k i64) (n i64) (p i64) (acc i64)) -> i64
+  (if (fx= p k) acc (dot a b i j k n (fx+ p 1) (fx+ acc (fx* (at a (fx+ (fx* i k) p)) (at b (fx+ (fx* p n) j)))))))
+
+;; Exact products in row order from cell c on, in units of 1/256.
+(def- products ((a any) (b any) (k i64) (n i64) (c i64) (cells i64)) -> (list i64)
+  (if (fx= c cells) nil (cons (dot a b (fx/ c n) (fxmod c n) k n 0 0) (products a b k n (fx+ c 1) cells))))
+
+;; Rounds through the wire codec, which shares no code with the tensor evaluator.
+(def- rounded ((xs (list f64)) (bf bool)) -> (list f64)
+  (let ((v (bytes-to-f32-vec (dh/widen-half (half-bytes xs bf) bf) 0 (len xs)))) (vec-floats v 0)))
+
+;; Elements of an f32 vector from i on.
+(def- vec-floats ((v f32-vec) (i i64)) -> (list f64)
+  (if (fx>= i (len v)) nil (cons (f32-vec-ref v i) (vec-floats v (fx+ i 1)))))
+
+;; Elements of a row-major [r, c] vector in column-major order, from position p on.
+(def- flipped ((v any) (r i64) (c i64) (p i64)) -> (list i64)
+  (if (fx>= p (fx* r c)) nil (cons (at v (fx+ (fx* (fxmod p r) c) (fx/ p r))) (flipped v r c (fx+ p 1)))))
+
+;; An [r, c] matrix of sixteenths, stored as it is or as the transpose of its [c, r] storage.
+(def- matrix ((dt sym) (xs (list i64)) (r i64) (c i64) (tr bool)) -> ten/Tensor
+  (if tr (ten/t-transpose (tensor dt (list c r) (parts (flipped (apply vec xs) r c 0) 16.0)) 0 1)
+    (tensor dt (list r c) (parts xs 16.0))))
+
+;; Wide outputs take tiled paths in the evaluator. 65 inner and 35 output columns leave a tail in every tile size.
+(def- check-tiled ((dt sym) (m i64)) -> i64
+  (let* ((k 65) (n 35) (a (sixteenths 0 (fx* m k) 13)) (b (sixteenths 0 (fx* k n) 11)) (bf (eq dt 'bf16))
+         (exact (parts (products (apply vec a) (apply vec b) k n 0 (fx* m n)) 256.0))
+         (want (rounded exact bf)) (tag (cat (str dt) " tiled product of " (str m) " rows "))
+         (mm (lambda ((ta bool) (tb bool)) -> (list f64) (evals (ops/t-matmul (matrix dt a m k ta) (matrix dt b k n tb))))))
+    (rows (list (list (cat tag "NN") (mm nil nil) want) (list (cat tag "NT") (mm nil t) want)
+                (list (cat tag "TN") (mm t nil) want) (list (cat tag "TT") (mm t t) want)
+                (list (cat tag "needs rounding") (equal exact want) nil)) 0)))
+
+;; The optimizer keeps f32 master weights and moments even when it is handed low-precision parameters.
+(def- check-master ((dt sym)) -> i64
+  (let* ((p (tensor dt '(2) '(2.0 -3.0)))
+         (r (mp/mp-adamw-step (list p) (list (tensor dt '(2) '(0.5 -0.25)))
+              (opt/adamw-init (list p)) 0.0001 0.9 0.999 1.0e-8 0.0)))
+    (rows (list (list (cat (str dt) " parameters step in f32") (dtypes (append (car r) (opt/adamstate-m (cdr r))) nil) '(f32))
+                (list (cat (str dt) " small step survives") (near? (evals (car (car r))) '(1.9999 -2.9999)) t)) 0)))
+
+;; Tensor casts round once per step and keep the sign of zero.
+(def- cast-rows () -> (list any)
+  (let ((xs '(0.0 -0.0 -1.0 3.1415926 -42.75 0.0001220703125 65504.0 7.333333))
+        (up (lambda ((x ten/Tensor)) -> (list any) (bits (evals (ops/t-cast x 'f32))))))
+    (list (list "f32 to bf16" (up (tensor 'bf16 '(8) xs))
+            (bits '(0.0 -0.0 -1.0 3.140625 -42.75 0.0001220703125 65536.0 7.34375)))
+          (list "f32 to f16" (up (tensor 'f16 '(8) xs))
+            (bits '(0.0 -0.0 -1.0 3.140625 -42.75 0.0001220703125 65504.0 7.33203125)))
+          (list "f32 to bf16 to f16" (up (ops/t-cast (tensor 'bf16 '(2) '(7.333333 65504.0)) 'f16))
+            (bits (list 7.34375 (num/f64-inf))))
+          (list "half fills round once"
+            (list (evals (ten/tensor-full '(1) 'f16 1.333333)) (evals (ten/tensor-full '(1) 'bf16 -2.7182818)))
+            '((1.3330078125) (-2.71875))))))
+
+;; Wire bytes of half-precision values.
+(def- half-bytes ((xs (list f64)) (bf bool)) -> str (dh/narrow-half (bytes-from-tvec (f32-vec-from-list xs) 0 (len xs)) bf))
+
+;; The same as hex, for readable failures.
+(def- half-hex ((xs (list f64)) (bf bool)) -> str (s/bytes-to-hex (half-bytes xs bf)))
+
+;; Two-rank reduction as the runtime does it: widen, scale for a mean, reduce in f32 and narrow once.
+(def- reduce2 ((a (list f64)) (b (list f64)) (bf bool) (op str)) -> str
+  (let* ((code (dp/parse-redop op)) (lane (lambda ((xs (list f64))) -> str
+           (let ((w (dh/widen-half (half-bytes xs bf) bf))) (if (fx= code 1) (dh/premul-mean w 0 2) w)))))
+    (s/bytes-to-hex (dh/narrow-half (dh/reduce-bytes (lane a) (lane b) 0 code) bf))))
+
+;; Half-precision reductions and the codes that select them.
+(def- reduction-rows () -> (list any)
+  (let ((b0 '(1.5 -2.0 4.0 0.25)) (b1 '(2.5 5.0 -1.0 0.75)) (h0 '(1.25 -3.5 2.0 0.5)) (h1 '(0.75 1.5 -4.0 1.5))
+        (big '(40000.0 40000.0 -40000.0 32768.0)))
+    (list (list "bf16 sum" (reduce2 b0 b1 t "sum") (half-hex '(4.0 3.0 3.0 1.0) t))
+          (list "bf16 mean" (reduce2 b0 b1 t "mean") (half-hex '(2.0 1.5 1.5 0.5) t))
+          (list "f16 sum" (reduce2 h0 h1 nil "sum") (half-hex '(2.0 -2.0 -2.0 2.0) nil))
+          (list "f16 max" (reduce2 h0 h1 nil "max") (half-hex '(1.25 1.5 2.0 1.5) nil))
+          (list "f16 mean of values whose sum overflows f16" (reduce2 big big nil "mean") (half-hex big nil))
+          (list "bf16 sums of ranks round once"
+            (s/bytes-to-hex (dh/reduce-many (list (half-bytes '(1.0) t) (half-bytes '(0.00390625) t) (half-bytes '(0.00390625) t))
+                              t 1))
+            (half-hex '(1.0078125) t))
+          (list "NCCL dtype codes" (list (dp/dtype-nccl (rt/DT-F16)) (dp/dtype-nccl (rt/DT-BF16)) (dp/dtype-nccl (rt/DT-F32))
+                                     (dp/dtype-nccl (rt/DT-BOOL))) '(6 9 7 -1))
+          (list "wire dtype names" (list (dp/parse-dtype "f16") (dp/parse-dtype "bf16") (dp/parse-dtype "half")) '(7 8 -1)))))
+
+;; ---------------------------------------------------------------------------
+;; m7: GradScaler
+;; ---------------------------------------------------------------------------
+
+;; Largest finite binary32 value.
+(def- scale-max () -> f64 3.4028234663852886e38)
+
+;; Smallest scale whose reciprocal is still finite in binary32.
+(def- scale-min () -> f64 2.938735964636876e-39)
+
+;; Scale, good steps and bounds after an update.
+(def- scaled ((x mp/GradScaler)) -> any
+  (list (mp/gradscaler-scale x) (mp/gradscaler-good-steps x) (mp/gradscaler-min-scale x) (mp/gradscaler-max-scale x)))
+
+;; True when every value is finite and nonzero.
+(def- live? ((xs (list f64))) -> bool
+  (or (null xs) (and (num/f64-finite-p (car xs)) (not (f64= (car xs) 0.0)) (live? (cdr xs)))))
+
+;; A scaler at either bound must still scale a loss and unscale gradients of each dtype. This is what a lockout broke.
+(def- usable ((sc mp/GradScaler) (dts (list sym))) -> (list any)
+  (if (null dts) nil
+    (let* ((dt (car dts))
+           (mk (lambda ((x f64)) -> ten/Tensor (if (eq dt 'f64) (ten/tensor-from-f64-list '(1) (list x))
+                                                 (tensor dt '(1) (list x)))))
+           (loss (evals (mp/grad-scaler-scale-loss sc (mk 0.25))))
+           (grad (evals (car (mp/grad-scaler-unscale-grads sc (list (mk 1.0)))))))
+      (cons (list dt (and (live? loss) (live? grad))) (usable sc (cdr dts))))))
+
+;; Repeats an update n times and requires the scale and its reciprocal to stay finite in binary32 at each step.
+(def- steps ((sc mp/GradScaler) (n i64) (bad bool)) -> mp/GradScaler
+  (if (fx= n 0) sc
+    (let* ((x (mp/grad-scaler-update sc bad)) (v (mp/gradscaler-scale x)))
+      (if (live? (list (num/f32-round v) (num/f32-round (f64/ 1.0 v)))) (steps x (fx- n 1) bad)
+        (error (cat "scale left binary32: " (str v)))))))
+
+;; A scaler that doubles after `every` good steps and halves on a bad one.
+(def- scaler ((scale f64) (every i64) (lo f64) (hi f64)) -> mp/GradScaler (mp/make-gradscaler scale 2.0 0.5 every 0 lo hi))
+
+;; State after one good step.
+(def- grown ((sc mp/GradScaler)) -> any (scaled (mp/grad-scaler-update sc nil)))
+
+;; Growth, backoff and bounds at the edges of binary32.
+(def- bounds-rows () -> (list any)
+  (let* ((all '(f32 bf16 f16 f64)) (good '((f32 t) (bf16 t) (f16 t) (f64 t)))
+         (near-top (scaler 1.7014118346046923e38 1 1.0 1.0e300))
+         (top (steps (scaler 1.0 1 1.0 1.0e300) 150 nil)) (low (steps (scaler 1.0e-38 1 1.0e-45 1024.0) 20 t))
+         (capped (list (scale-max) 0 1.0 (scale-max))))
+    (list
+      (list "2^127 doubles to the largest scale" (grown near-top) capped)
+      (list "growth stops at the largest scale" (grown (mp/grad-scaler-update near-top nil)) capped)
+      (list "150 doublings" (scaled top) capped) (list "largest scale is usable" (usable top all) good)
+      (list "one ulp below the rounding limit" (grown (scaler 3.4028235677973362e38 1 1.0 3.4028235677973366e38)) capped)
+      (list "a step without growth still caps the bound" (grown (scaler 64.0 2000 1.0 1.0e300)) (list 64.0 1 1.0 (scale-max)))
+      (list "20 halvings" (scaled low) (list (scale-min) 0 (scale-min) 1024.0))
+      (list "smallest scale is usable" (usable low all) good)
+      (list "an f64 scale keeps f64 bounds" (grown (scaler 1.0e308 1 1.0 1.0e308)) '(1.0e308 0 1.0 1.0e308)))))
+
+;; Scale and good steps after each of a list of steps, where t is a step that overflowed.
+(def- trace ((sc mp/GradScaler) (bads (list bool))) -> (list any)
+  (if (null bads) nil
+    (let ((x (mp/grad-scaler-update sc (car bads))))
+      (cons (list (mp/gradscaler-scale x) (mp/gradscaler-good-steps x)) (trace x (cdr bads))))))
+
+;; Growth needs exactly the interval of good steps in a row. An overflow starts the count again.
+(def- schedule-rows () -> (list any)
+  (let* ((three (scaler 64.0 3 1.0 1024.0)) (init (mp/grad-scaler-init 128.0)) (almost (steps init 1999 nil))
+         (again (steps (mp/grad-scaler-update almost t) 1999 nil)))
+    (list
+      (list "interval 1 grows at each step" (trace (scaler 64.0 1 1.0 1024.0) '(nil nil)) '((128.0 0) (256.0 0)))
+      (list "interval 3 grows at step 3 and not before" (trace three '(nil nil nil nil nil nil))
+        '((64.0 1) (64.0 2) (128.0 0) (128.0 1) (128.0 2) (256.0 0)))
+      (list "an overflow after 2 good steps needs 3 new ones" (trace three '(nil nil t nil nil nil))
+        '((64.0 1) (64.0 2) (32.0 0) (32.0 1) (32.0 2) (64.0 0)))
+      (list "overflows in a row" (trace three '(nil t t nil)) '((64.0 1) (32.0 0) (16.0 0) (16.0 1)))
+      (list "default interval, step 1999" (scaled almost) '(128.0 1999 1.0 16777216.0))
+      (list "default interval, step 2000" (grown almost) '(256.0 0 1.0 16777216.0))
+      (list "default interval, step 1999 after an overflow" (scaled again) '(64.0 1999 1.0 16777216.0))
+      (list "default interval, step 2000 after an overflow" (grown again) '(128.0 0 1.0 16777216.0))
+      (list "backoff stops at the lower bound" (trace (scaler 1.5 2 1.0 4.0) '(t t)) '((1.0 0) (1.0 0)))
+      (list "growth stops at the upper bound" (trace (scaler 3.0 1 1.0 4.0) '(nil nil)) '((4.0 0) (4.0 0))))))
+
+;; Configurations that no update may accept, after a good step or a bad one: (label reason scaler).
+(def- bad-scalers () -> (list any)
+  (list (list "bounds above binary32" "no binary32-finite overlap" (scaler 1.0 1 1.0e40 1.0e50))
+        (list "bounds below binary32" "no binary32-finite overlap" (scaler 1.0 1 1.0e-45 1.0e-40))
+        (list "zero lower bound" "invalid min-scale / max-scale" (scaler 1.0 1 0.0 4.0))
+        (list "crossed bounds" "invalid min-scale / max-scale" (scaler 1.0 1 4.0 2.0))
+        (list "zero growth factor" "growth-factor and backoff-factor" (mp/make-gradscaler 1.0 0.0 0.5 1 0 1.0 4.0))
+        (list "NaN backoff factor" "growth-factor and backoff-factor" (mp/make-gradscaler 1.0 2.0 (num/f64-nan) 1 0 1.0 4.0))))
+
+;; Bounds that hold, configurations that fail, and an f64-only scale applied to f32 values.
+(def- check-scaler-bounds () -> i64 !try
+  (let ((wide (scaler 1.0e300 1 1.0 1.0e300)) (x (tensor 'f32 '(1) '(1.0))))
+    (fx+ (rows (bounds-rows) (rows (schedule-rows) 0))
+      (fx+ (each (lambda ((r any)) -> i64
+                   (fx+ (refuses (nth 0 r) (nth 1 r) (lambda () (mp/grad-scaler-update (nth 2 r) nil)))
+                     (refuses (cat (nth 0 r) " after an overflow") (nth 1 r) (lambda () (mp/grad-scaler-update (nth 2 r) t)))))
+             (bad-scalers) 0)
+        (fx+ (refuses "f32 loss with an f64 scale" "scale overflowed binary32" (lambda () (mp/grad-scaler-scale-loss wide x)))
+          (refuses "f32 gradient with an f64 scale" "outside binary32 range"
+            (lambda () (mp/grad-scaler-unscale-grads wide (list x)))))))))
+
+;; Quotients by the scale, computed in f64. They are exact because each scale here is a power of two.
+(def- over ((xs (list f64)) (scale f64)) -> (list f64) (if (null xs) nil (cons (f64/ (car xs) scale) (over (cdr xs) scale))))
+
+;; Scales with the binary32 value nearest to 1/scale, written out by hand. In bf16 every reciprocal but the first differs.
+(def- inverse-rows () -> (list (pair f64 f64))
+  '((1.0 . 1.0) (3.0 . 0.3333333432674408) (10.0 . 0.10000000149011612) (65535.0 . 1.5259021893143654e-05)
+    (10000000.0 . 1.0000000116860974e-07) (16777215.0 . 5.960465188081798e-08) (1.0e10 . 1.000000013351432e-10)
+    (1.0e20 . 9.999999682655225e-21)))
+
+;; A unit gradient of each dtype becomes the reciprocal itself, so any rounding narrower than f32 shows.
+(def- check-inverse ((row (pair f64 f64))) -> i64
+  (let* ((scale (car row)) (want (cdr row)) (sc (scaler scale 2000 1.0 1.0e30)) (tag (cat "1/" (str scale)))
+         (one (lambda ((dt sym)) -> any (typed (car (mp/grad-scaler-unscale-grads sc (list (tensor dt '(1) '(1.0)))))))))
+    (rows (list (list (cat tag " unscales in f32") (list (one 'f32) (one 'bf16) (one 'f16))
+                  (let ((x (list 'f32 (list want)))) (list x x x)))
+                (list (cat tag " differs in bf16") (equal (evals (tensor 'bf16 '(1) (list want))) (list want)) (f64= scale 1.0))
+                (list (cat tag " unscales an f64 gradient in f64")
+                  (typed (car (mp/grad-scaler-unscale-grads sc (list (ten/tensor-from-f64-list '(1) '(1.0))))))
+                  (list 'f64 (list (f64/ 1.0 scale))))) 0)))
+
+;; The runtime slot that guarded steps read holds the same f32 reciprocal.
+(def- check-inverse-slot ((st rt/RtState) (inv rt/TensorSlot) (row (pair f64 f64))) -> i64 !ffi
+  (ok (ho/compat-ho-call st "GRAD_GUARD_SCALE_SET" (list (hd inv) (str (f64/ 1.0 (car row))))))
+  (same (cat "runtime slot for 1/" (str (car row))) (lanes inv 0) (list (cdr row))))
+
+;; Half gradients widen to f32 before the division and f64 values never narrow. Otherwise small gradients become zero and
+;; large ones infinite, which would skip good steps.
+(def- check-scaler-precision () -> i64
+  (let* ((sc (mp/grad-scaler-init 65536.0)) (sc2 (mp/grad-scaler-init 1024.0)) (odd (mp/grad-scaler-init 65535.0))
+         (h16 (tensor 'f16 '(3) '(0.001 0.0005 3.0)))
+         (hbf (tensor 'bf16 '(2) '(1.0e-30 3.0)))
+         (wide '(1.0e100 1.0e-50 65536.000000001))
+         (one (lambda ((s mp/GradScaler) (g ten/Tensor)) -> any (typed (car (mp/grad-scaler-unscale-grads s (list g))))))
+         (tree (mp/grad-scaler-unscale-grads sc2 (map "h" (tensor 'f16 '(1) '(3.0)) "s" (tensor 'f32 '(1) '(3.0)) "d"
+                                                   (ten/tensor-from-f64-list '(2) '(1.0e300 -1.0e-300)))))
+         (us (mp/grad-scaler-unscale-grads sc (list (ten/tensor-from-f64-list '(3) wide)))))
+    (rows (list
+      (list "f16 gradients divide exactly in f32" (one sc h16) (list 'f32 (over (evals h16) 65536.0)))
+      (list "a 1.5e-8 gradient survives" (f64> (car (nth 1 (one sc h16))) 0.0) t)
+      (list "the same gradient is zero without scaling" (evals (tensor 'f16 '(1) '(1.5e-8))) '(0.0))
+      (list "bf16 gradients divide exactly in f32" (one sc2 hbf) (list 'f32 (over (evals hbf) 1024.0)))
+      (list "f64 gradients stay exact" (typed (car us)) (list 'f64 (over wide 65536.0)))
+      (list "finite f64 gradients never skip a step" (mp/grad-scaler-has-nonfinite-p us) nil)
+      (list "mixed tree" (list (typed (get tree "h")) (typed (get tree "s")) (typed (get tree "d")))
+        (list '(f32 (0.0029296875)) '(f32 (0.0029296875)) (list 'f64 (over '(1.0e300 -1.0e-300) 1024.0))))
+      (list "f64 loss" (typed (mp/grad-scaler-scale-loss sc (ten/tensor-full '() 'f64 1.0e300)))
+        (list 'f64 (list (f64* 1.0e300 65536.0))))
+      (list "f16 loss" (typed (mp/grad-scaler-scale-loss sc (tensor 'f16 '() '(2.0)))) '(f32 (131072.0)))
+      ;; 65535 needs 16 bits. bf16 would make it 65536 and f16 infinite.
+      (list "losses scale in f32" (list (typed (mp/grad-scaler-scale-loss odd (tensor 'f32 '() '(1.0))))
+                                    (typed (mp/grad-scaler-scale-loss odd (tensor 'bf16 '() '(1.0))))
+                                    (typed (mp/grad-scaler-scale-loss odd (tensor 'f16 '() '(1.0)))))
+        '((f32 (65535.0)) (f32 (65535.0)) (f32 (65535.0))))) (each check-inverse (inverse-rows) 0))))
+
+;; Left-nested pairs of depth n.
+(def- deep-pairs ((n i64) (x any)) -> any (if (fx= n 0) x (deep-pairs (fx- n 1) (cons x 1.0))))
+
+;; Nested one-element lists of depth n.
+(def- deep-lists ((n i64) (x any)) -> any (if (fx= n 0) x (deep-lists (fx- n 1) (cons x nil))))
+
+;; Removes n levels of deep-lists.
+(def- undo-lists ((n i64) (x any)) -> any (if (fx= n 0) x (undo-lists (fx- n 1) (car x))))
+
+;; Scans and tree functions use no stack per level and see every kind of container.
+(def- deep-rows () -> (list any)
+  (let* ((bad (lambda ((x any)) -> bool (mp/grad-scaler-has-nonfinite-p x)))
+         (tree (deep-lists 3500 (tensor 'f32 '(2) '(3.0 4.0)))) (nan (num/f64-nan)) (inf (num/f64-inf)))
+    (list (list "6000 finite pairs" (bad (deep-pairs 6000 1.0)) nil) (list "NaN under 6000 pairs" (bad (deep-pairs 6000 nan)) t)
+          (list "last lane of an f64 vector" (bad (f64-vec-set (f64-vec-make 8 2.0) 7 inf)) t)
+          (list "last lane of an f32 vector" (bad (f32-vec-set (f32-vec-make 8 2.0) 7 nan)) t)
+          (list "plain vector" (list (bad (vec 1.0 -2.5)) (bad (vec nan 1.0 2.0)) (bad (vec 1.0 2.0 inf))) '(nil t t))
+          (list "map values" (list (bad (map "w" 1.0 "b" -2.5)) (bad (map "w" inf "b" 1.0)) (bad (map "w" 1.0 "b" nan)))
+            '(nil t t))
+          (list "map of tensors"
+            (list (bad (map "w" (tensor 'f32 '(2) '(1.0 2.0)) "b" (tensor 'bf16 '(1) '(3.0))))
+              (bad (map "w" (tensor 'f32 '(2) '(1.0 2.0)) "b" (tensor 'bf16 '(1) (list (num/f64-ninf)))))) '(nil t))
+          (list "vector in a map and map in a vector"
+            (list (bad (map "g" (vec 0.5 1.0))) (bad (map "g" (vec 0.5 (num/f64-ninf)))) (bad (vec 1.0 (map "g" nan)))) '(nil t t))
+          (list "persistent vector" (list (bad (pvec-push (pvec-empty) 1.0))
+                                      (bad (pvec-push (pvec-push (pvec-empty) 1.0) inf))) '(nil t))
+          (list "pure tensor" (list (bad (tensor 'f32 '(2) '(1.0 2.0))) (bad (tensor 'f16 '(2) '(1.0 1.0e6)))) '(nil t))
+          (list "gradient norm" (evals (opt/global-grad-norm tree)) '(5.0))
+          (list "clipping" (map-round (evals (undo-lists 3500 (car (opt/clip-grad-norm tree 2.5))))) '(1.5 2.0))
+          (list "leaves" (len (ag/tree-leaves tree)) 1) (list "parameters" (ag/tree-count-params tree) 2)
+          (list "fold" (ag/tree-fold (lambda ((n i64) (x ten/Tensor)) -> i64 (fx+ n (ten/tensor-numel x))) 0 tree) 2))))
+
+;; Rounds to three decimals, since the clipping factor has a small epsilon.
+(def- map-round ((xs (list f64))) -> (list f64)
+  (if (null xs) nil
+    (cons (f64/ (f64-trunc (f64+ (f64* (car xs) 1000.0) 0.5)) 1000.0) (map-round (cdr xs)))))
+
+;; An i64 vector from a list.
+(def- ivec ((xs (list i64))) -> i64-vec (i64-vec-from-list xs))
+
+;; Looks up two ids in a small reference embedding.
+(def- look ((table any) (off (list i64)) (mode sym)) -> any (de/dyn-emb-ref-lookup table (ivec '(10 10)) (ivec off) mode t))
+
+;; Runs the backward pass of that lookup with n gradient values.
+(def- back ((table any) (n i64) (eps f64)) -> any
+  (de/dyn-emb-ref-bwd-adagrad table (f32-vec-make n 1.0) (ivec '(10 10)) (ivec '(0 2)) 0.01 eps 0.0 'sum))
+
+;; The reference embedding refuses malformed offsets, modes and sizes. The same legacy regression file covers it. The same
+;; calls with valid arguments succeed, so each refusal has its own cause.
+(def- check-embedding () -> i64 !try
+  (let ((table (de/dyn-emb-ref-create (de/dyn-emb-config 4 2 'f32 'lru 0.1 7))))
+    (fx+ (yes "embedding valid calls" (and (not (null (look table '(0 2) 'sum))) (not (null (back table 2 1.0e-8)))))
+      (each (lambda ((n i64)) -> i64
+              (yes (cat "embedding refusal " (str n))
+                (not (equal "no error" (raised (lambda ()
+                  (case n
+                    (0 (de/dyn-emb-ref-create (de/dyn-emb-config 0 2 'f32 'lru 0.1 7)))
+                    (1 (look table nil 'sum))
+                    (2 (look table '(0 5) 'sum))
+                    (3 (look table '(2 1) 'sum))
+                    (4 (look table '(0 2) 'max))
+                    (5 (back table 1 1.0e-8))
+                    (6 (back table 2 0.0))
+                    (else (de/dyn-emb-ref-import table (ivec '(10 10)) (f32-vec-make 2 1.0))))))))))
+            '(0 1 2 3 4 5 6 7) 0))))
+
+;; ---------------------------------------------------------------------------
+;; m7: overflowed steps are skipped
+;; ---------------------------------------------------------------------------
+
+;; Unwraps a runtime reply.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "runtime: " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Runtime slot with the bytes of xs.
+(def- slot ((st rt/RtState) (dt i64) (bytes str) (n i64)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc-from-bytes! st dt (list n) bytes)))
+
+;; Handle text of a slot.
+(def- hd ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Bytes of a slot in hex.
+(def- raw ((x rt/TensorSlot)) -> str !ffi (s/bytes-to-hex (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))
+
+;; Packed f32 values.
+(def- f32s ((xs (list f64))) -> str (bytes-from-tvec (f32-vec-from-list xs) 0 (len xs)))
+
+;; Packed f64 values.
+(def- f64s ((xs (list f64))) -> str (bytes-from-tvec (f64-vec-from-list xs) 0 (len xs)))
+
+;; Gradient bytes of each dtype the guard accepts.
+(def- grad-bytes ((dt sym) (xs (list f64))) -> str (cond ((eq dt 'f32) (f32s xs)) (t (half-bytes xs (eq dt 'bf16)))))
+
+;; True when two lists agree within 1e-6.
+(def- near? ((xs (list f64)) (ys (list f64))) -> bool
+  (cond ((null xs) (null ys))
+        ((null ys) nil)
+        (t (and (f64< (num/f64-abs (f64- (car xs) (car ys))) 1.0e-6) (near? (cdr xs) (cdr ys))))))
+
+;; Reads f32 lanes.
+(def- lanes ((x rt/TensorSlot) (i i64)) -> (list f64) !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) nil
+    (cons (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* 4 i)) (lanes x (fx+ i 1)))))
+
+;; Buffers of one guarded optimizer: weight, moments, step state, flag and inverse scale.
+(struct Guard (st rt/RtState) (w rt/TensorSlot) (m rt/TensorSlot) (v rt/TensorSlot) (state rt/TensorSlot) (flag rt/TensorSlot)
+  (inv rt/TensorSlot))
+
+;; Calls one runtime verb.
+(def- call ((g Guard) (verb str) (args (list str))) -> any !ffi (ok (ho/compat-ho-call (guard-st g) verb args)))
+
+;; One training step in the order the runtime uses: clear the flag, check, update under the guard, advance the count.
+(def- guarded-step ((g Guard) (grad rt/TensorSlot)) -> any !ffi
+  (let ((flag (hd (guard-flag g))) (state (hd (guard-state g))))
+    (call g "GRAD_FINITE_INIT" (list flag))
+    (call g "GRAD_FINITE_CHECK" (list (hd grad) flag))
+    (call g "ADAMW_STEP_GUARDED" (list (hd (guard-w g)) (hd grad) (hd (guard-m g)) (hd (guard-v g)) flag
+                                       "0.05" "0.9" "0.999" "1e-8" "0.01" (cat "h:" state) (cat "h:" (hd (guard-inv g)))))
+    (call g "GRAD_GUARD_STEP_ADVANCE" (list flag state "0.9" "0.999"))))
+
+;; Everything a skipped step must leave alone.
+(def- image ((g Guard)) -> (list str) !ffi (list (raw (guard-w g)) (raw (guard-m g)) (raw (guard-v g)) (raw (guard-state g))))
+
+;; The finite flag of a guard.
+(def- flagged ((g Guard)) -> i64 !ffi (ffi-read-u32 (rt/tensorslot-host-ptr (guard-flag g)) 0))
+
+;; An overflowed step, then a good one. The overflow must leave the weight, both moments and the step count byte for byte,
+;; and halve the scale. The good step must then equal the first step of the pure optimizer, so the skipped one used up no
+;; bias correction.
+(def- check-skip ((st rt/RtState) (dt sym) (code i64) (poison f64)) -> i64 !ffi
+  (let* ((start '(2.0 -3.0)) (true-g '(0.5 -0.25)) (zero (f32s '(0.0 0.0))) (grads (list 512.0 poison))
+         (g (make-guard st (slot st 0 (f32s start) 2) (slot st 0 zero 2) (slot st 0 zero 2) (slot st 1 (f64s '(0.0 1.0 1.0)) 3)
+                        (slot st 2 (words '(0)) 1) (slot st 0 (f32s '(1.0)) 1)))
+         (before (image g)) (_1 (guarded-step g (slot st code (grad-bytes dt grads) 2)))
+         (host-bad (mp/grad-scaler-has-nonfinite-p (evals (tensor dt '(2) grads))))
+         (after (list (flagged g) host-bad (image g)))
+         (sc (mp/grad-scaler-update (mp/grad-scaler-init 1024.0) host-bad)) (scale (mp/gradscaler-scale sc))
+         (_2 (call g "GRAD_GUARD_SCALE_SET" (list (hd (guard-inv g)) (str (f64/ 1.0 scale)))))
+         (_3 (guarded-step g (slot st code (grad-bytes dt (over true-g (f64/ 1.0 scale))) 2))) (p (tensor 'f32 '(2) start))
+         (pure (mp/mp-adamw-step (list p) (list (tensor dt '(2) true-g)) (opt/adamw-init (list p)) 0.05 0.9 0.999 1.0e-8 0.01)))
+    (rows (list (list (cat (str dt) " overflow changes no optimizer state") after (list 1 t before))
+                (list (cat (str dt) " overflow halves the scale") (list scale (mp/gradscaler-good-steps sc)) '(512.0 0))
+                (list (cat (str dt) " good step clears the flag") (flagged g) 0)
+                (list (cat (str dt) " good step matches the pure optimizer")
+                  (near? (lanes (guard-w g) 0) (evals (car (car pure)))) t)
+                (list (cat (str dt) " moments match the pure optimizer")
+                  (and (near? (lanes (guard-m g) 0) (evals (car (opt/adamstate-m (cdr pure)))))
+                       (near? (lanes (guard-v g) 0) (evals (car (opt/adamstate-v (cdr pure)))))) t)
+                (list (cat (str dt) " step count skips the bad step") (raw (guard-state g))
+                  (s/bytes-to-hex (f64s '(1.0 0.9 0.999))))) 0)))
+
+;; Runs every gradient dtype with +Inf, -Inf, NaN or a value that overflows on conversion.
+(def- check-skips () -> i64 !ffi
+  (let ((st (rt/rt-state-new 1)))
+    (unwind-protect
+      (fx+ (let ((inv (slot st 0 (f32s '(1.0)) 1)))
+             (each (lambda ((x any)) -> i64 (check-inverse-slot st inv x)) (inverse-rows) 0))
+      (fx+ (check-skip st 'f32 (rt/DT-F32) (num/f64-nan)) (fx+ (check-skip st 'f32 (rt/DT-F32) (num/f64-inf))
+        (fx+ (check-skip st 'bf16 (rt/DT-BF16) (num/f64-ninf))
+          (fx+ (check-skip st 'f16 (rt/DT-F16) (num/f64-nan)) (check-skip st 'f16 (rt/DT-F16) 70000.0))))))
+      (rt/rt-state-destroy! st))))
+
+;; ---------------------------------------------------------------------------
+;; m7: ten steps of low-precision training
+;; ---------------------------------------------------------------------------
+
+;; Evaluates each leaf of a parameter tree, so graphs do not grow from step to step.
+(def- settle ((tree any)) -> any (ag/tree-map (lambda ((x ten/Tensor)) -> ten/Tensor (ops/ml-eval-pure x)) tree))
+
+;; Final parameters, optimizer state, scaler and unscaled losses, newest first.
+(struct Run (params any) (adam opt/AdamState) (scaler mp/GradScaler) (losses (list f64)))
+
+;; One training step of the mixed-precision recipe on a batch.
+(def- train-step ((r Run) (policy mp/AutocastPolicy) (cfg nn/MiniGptCfg) (x ten/Tensor) (y ten/Tensor)) -> Run
+  (let* ((sc (run-scaler r))
+         (vg (ag/value-and-grad (lambda ((p any)) -> ten/Tensor
+                                  (mp/grad-scaler-scale-loss sc
+                                    (mp/autocast-minigpt-loss policy cfg p x y -100))) (run-params r)))
+         (loss (f64/ (car (evals (car vg))) (mp/gradscaler-scale sc)))
+         (grads (settle (mp/grad-scaler-unscale-grads sc (cdr vg)))) (bad (mp/grad-scaler-has-nonfinite-p grads))
+         (_g (if bad (error "training: nonfinite gradient") 0))
+         (u (mp/mp-adamw-step (run-params r) grads (run-adam r) 0.05 0.9 0.999 1.0e-8 0.01)) (a (cdr u)))
+    (make-run (settle (car u)) (opt/make-adamstate (opt/adamstate-step a) (settle (opt/adamstate-m a))
+                                 (settle (opt/adamstate-v a)))
+              (mp/grad-scaler-update sc bad) (cons loss (run-losses r)))))
+
+;; Runs n steps.
+(def- train ((r Run) (n i64) (policy mp/AutocastPolicy) (cfg nn/MiniGptCfg) (x ten/Tensor) (y ten/Tensor)) -> Run
+  (if (fx= n 0) r (train (train-step r policy cfg x y) (fx- n 1) policy cfg x y)))
+
+;; Dtypes that occur in a tree.
+(def- dtypes ((xs (list ten/Tensor)) (acc (list sym))) -> (list sym)
+  (if (null xs) acc (let ((d (ten/tensor-dtype (car xs)))) (dtypes (cdr xs) (if (member d acc) acc (cons d acc))))))
+
+;; The legacy bf16 run, and the same in f16: loss falls, master weights and moments stay f32, and no step is lost.
+(def- check-training ((policy mp/AutocastPolicy)) -> i64
+  (let* ((cfg (nn/make-minigptcfg 32 16 2 1 32 8 10000.0 1.0e-5)) (p (nn/init-minigpt cfg (ph/rng-key 7 13)))
+         (tag (str (mp/autocastpolicy-compute-dtype policy)))
+         (x (ten/tensor-from-i64-list '(2 8) '(1 2 3 4 5 6 7 8 2 3 4 5 6 7 8 9)))
+         (y (ten/tensor-from-i64-list '(2 8) '(2 3 4 5 6 7 8 9 3 4 5 6 7 8 9 10)))
+         (r (train (make-run p (opt/adamw-init p) (mp/grad-scaler-init 64.0) nil) 10 policy cfg x y))
+         (ls (reverse (run-losses r))) (a (run-adam r)))
+    (rows (list (list (cat tag " losses are finite") (live? ls) t)
+                (list (cat tag " loss halves in 10 steps") (f64< (nth 9 ls) (f64* 0.5 (nth 0 ls))) t)
+                (list (cat tag " master weights are f32") (dtypes (ag/tree-leaves (run-params r)) nil) '(f32))
+                (list (cat tag " moments are f32") (dtypes (append (ag/tree-leaves (opt/adamstate-m a))
+                                                             (ag/tree-leaves (opt/adamstate-v a))) nil) '(f32))
+                (list (cat tag " steps and scale") (list (opt/adamstate-step a) (mp/gradscaler-good-steps (run-scaler r))
+                                                     (mp/gradscaler-scale (run-scaler r))) '(10 10 64.0))) 0)))
+
+;; Runs every group and pins the total, so a row that stops running fails the suite.
+(def main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((built (sh/with-temp-dir "p3_m12" (lambda ((tmp str))
+           (let* ((n (group "m12 build key inputs" (check-keys tmp)))
+                  (n (fx+ n (group "m12 stale daemon lint" (check-lint tmp))))) (cons n (check-builds tmp))))))
+         (n (car built))
+         (n (fx+ n (group "m15 Vulkan ids, selection and plans" (check-vulkan))))
+         (n (fx+ n (group "m7 autocast policy" (fx+ (fx+ (check-policy 'bf16) (check-policy 'f16))
+                                                 (fx+ (check-kept-ops 'bf16) (check-kept-ops 'f16))))))
+         (n (fx+ n (group "m7 half matmul, casts and reductions"
+                     (fx+ (rows (reduction-rows) (rows (cast-rows) (rows (matmul-rows) 0)))
+                        (fx+ (fx+ (check-tiled 'bf16 9) (check-tiled 'bf16 1))
+                          (fx+ (check-tiled 'f16 9) (check-tiled 'f16 1)))))))
+         (n (fx+ n (group "m7 GradScaler" (fx+ (check-scaler-bounds)
+                                            (fx+ (check-scaler-precision) (fx+ (rows (deep-rows) 0) (check-embedding)))))))
+         (n (fx+ n (group "m7 skipped steps" (check-skips))))
+         (n (fx+ n (group "m7 master weights and 10-step training" (fx+ (fx+ (check-master 'bf16) (check-master 'f16))
+                        (fx+ (check-training (mp/make-bf16-policy)) (check-training (mp/make-f16-policy))))))))
+    (same "checks without real builds" n 474)
+    (if (fx= (cdr built) 0) 0 (same "real build checks" (cdr built) 23))
+    (print (cat "P3_M12_M15_INVARIANTS_PASSED " (str (fx+ n (cdr built))) " checks"))
+    0))
