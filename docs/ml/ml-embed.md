@@ -37,8 +37,7 @@
   [`ae_loader.aln`](../../ext/ml/embed/ae_loader.aln), [`ae_forward.aln`](../../ext/ml/embed/ae_forward.aln),
   [`ae_validate.aln`](../../ext/ml/embed/ae_validate.aln), [`ae_engine.aln`](../../ext/ml/embed/ae_engine.aln):
   Pure-Alien Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI
-  entry points (zero `.cu`/`.cuh`, paired with the 14-line
-  [`ae_lease_abi.c`](../../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
+  entry points (zero `.cu`/`.cuh`, including by-value `AeSlotLease` entrypoints in `ae_engine.aln`, paired with shared
   [`../hopper/h100_cu_driver.c`](../../ext/ml/hopper/h100_cu_driver.c)).
 - [`ext/ml/embed/embed_ffi.aln`](../../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
 - `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests ([`gate_a_parity.aln`](../../bench/ml/embed/gate_a_parity.aln) with its PyTorch reference worker `gate_a_parity.py`, tested without a GPU by [`gate_a_parity_test.aln`](../../tests/ml/embed/gate_a_parity_test.aln), and `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver ([`bench_online_http.aln`](../../bench/ml/embed/bench_online_http.aln), tested without a GPU by [`bench_online_http_test.aln`](../../tests/ml/embed/bench_online_http_test.aln)), and verified scorecard (`results.json`).

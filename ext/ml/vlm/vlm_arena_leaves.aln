@@ -487,4 +487,97 @@
       (field-put! VlmCfgS max_resized_bytes out 0 20971520) (field-put! VlmCfgS min_pixels out 0 147456)
       (field-put! VlmCfgS max_pixels out 0 147456)
       (return 1))
+
+    ;; Public vlm_arena_manifest.h entrypoints, moved here from static inline C wrappers. Results are 0 or
+    ;; 1, so the i64 leaf return matches the header's int in the low half of the return register. Alien-S has
+    ;; no raw-pointer-to-slice form, so struct-taking leaves copy fixed-size inputs into stack buffers, run
+    ;; the slice planner above, and copy outputs back on success so a rejected config leaves caller output
+    ;; untouched. Snapshotting inputs also keeps overlapping config/output safe. vlm_compute_arena_plan stays
+    ;; in the header because the IR verifier rejects a stack buffer passed to the arena planner's escaping
+    ;; parameter, and the two preset functions stay there because they return a 160-byte struct by value.
+    (def- vlm_cabi_copy_in ((src (ptr u8)) (dst (slice u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (put! dst i (ptr-load-u8 src i))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Copies n bytes from a stack buffer back to a caller-owned struct.
+    (def- vlm_cabi_copy_out ((src (slice u8)) (dst (ptr u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (ptr-put-u8! dst i (at src i))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; vlm_add_u64: overflow-checked unsigned addition via vlm_as_add_u64, without touching *o on overflow.
+    (def vlm_add_u64 ((a i64) (b i64) (o (ptr u64 mut))) -> i64
+      (if (ptr-null? o) (return 0))
+      (local-buf tmp 8)
+      (if (= (call-leaf vlm_as_add_u64 a b tmp) 0) (return 0))
+      (ptr-put-u64! o 0 (load-u64 tmp 0))
+      (return 1))
+
+    ;; vlm_mul_u64: overflow-checked unsigned multiplication via vlm_as_mul_u64.
+    (def vlm_mul_u64 ((a i64) (b i64) (o (ptr u64 mut))) -> i64
+      (if (ptr-null? o) (return 0))
+      (local-buf tmp 8)
+      (if (= (call-leaf vlm_as_mul_u64 a b tmp) 0) (return 0))
+      (ptr-put-u64! o 0 (load-u64 tmp 0))
+      (return 1))
+
+    ;; vlm_align256_u64: overflow-checked 256-byte align-up via vlm_as_align256_u64.
+    (def vlm_align256_u64 ((n i64) (o (ptr u64 mut))) -> i64
+      (if (ptr-null? o) (return 0))
+      (local-buf tmp 8)
+      (if (= (call-leaf vlm_as_align256_u64 n tmp) 0) (return 0))
+      (ptr-put-u64! o 0 (load-u64 tmp 0))
+      (return 1))
+
+    ;; vlm_add_aligned: adds align256(raw) to *acc, leaving *acc unchanged when either step overflows.
+    (def vlm_add_aligned ((acc (ptr u64 mut)) (raw i64)) -> i64
+      (if (ptr-null? acc) (return 0))
+      (local-buf aligned 8)
+      (if (= (call-leaf vlm_as_align256_u64 raw aligned) 0) (return 0))
+      (local-buf sum 8)
+      (if (= (call-leaf vlm_as_add_u64 (ptr-load-u64 acc 0) (load-u64 aligned 0) sum) 0) (return 0))
+      (ptr-put-u64! acc 0 (load-u64 sum 0))
+      (return 1))
+
+    ;; vlm_mul3_u64: overflow-checked a*b*c into *out, checking each multiplication in turn.
+    (def vlm_mul3_u64 ((a i64) (b i64) (c i64) (out (ptr u64 mut))) -> i64
+      (if (ptr-null? out) (return 0))
+      (local-buf p1 8)
+      (if (= (call-leaf vlm_as_mul_u64 a b p1) 0) (return 0))
+      (local-buf p2 8)
+      (if (= (call-leaf vlm_as_mul_u64 (load-u64 p1 0) c p2) 0) (return 0))
+      (ptr-put-u64! out 0 (load-u64 p2 0))
+      (return 1))
+
+    ;; vlm_validate_config: create-time VlmModelConfig validation, with a null config rejected.
+    (def vlm_validate_config ((c (ptr u8))) -> i64
+      (if (ptr-null? c) (return 0))
+      (local-buf cfg 160)
+      (call-leaf vlm_cabi_copy_in c cfg 160)
+      (return (call-leaf vlm_as_validate_config cfg)))
+
+    ;; vlm_compute_siglip_work_layout: shared SigLIP work layout, leaving *lo untouched on failure.
+    (def vlm_compute_siglip_work_layout ((c (ptr u8)) (lo (ptr u8 mut))) -> i64
+      (if (or (ptr-null? c) (ptr-null? lo)) (return 0))
+      (local-buf cfg 160)
+      (local-buf out 112)
+      (call-leaf vlm_cabi_copy_in c cfg 160)
+      (let ((rc i64 (call-leaf vlm_as_compute_siglip_work_layout cfg out)))
+        (if (!= rc 0)
+          (call-leaf vlm_cabi_copy_out out lo 112))
+        (return rc)))
+
+    ;; vlm_arena_plan_eq: exact 144-byte plan equality, with either null plan rejected.
+    (def vlm_arena_plan_eq ((a (ptr u8)) (b (ptr u8))) -> i64
+      (if (or (ptr-null? a) (ptr-null? b)) (return 0))
+      (let ((i i64 0))
+        (while (< i 144)
+          (if (!= (ptr-load-u8 a i) (ptr-load-u8 b i)) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
    ))

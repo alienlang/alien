@@ -327,12 +327,29 @@
        "  v0.token_ids[0]=5;\n"
        "  CHK(ae_engine_submit_slot(eng, l0, &bd, &err) == AE_OK && fake_ae_get_caller_ctx() == 0xCAFEBABEULL, 18);\n"
        "  AeBatchStats bs = {0}; CHK(ae_engine_wait_slot(eng, l0, &bs, &err) == AE_OK && bs.used_graph == 1 && fake_ae_get_caller_ctx() == 0xCAFEBABEULL, 19);\n"
+       "  AeBatchStats bq = {0}; CHK(ae_engine_query_slot(eng, l0, &bq, &err) == AE_OK && bq.used_graph == bs.used_graph, 62);\n"
+       "  AeSlotLease lstale = l0; lstale.generation += 1; CHK(ae_engine_query_slot(eng, lstale, &bq, &err) == AE_ERR_INVALID_LEASE, 63);\n"
+       "  /* High-bit generation checks across all 5 lease exports + FILLING-slot abort with huge slot_id */\n"
+       "  AeSlotLease lbig = l2; lbig.slot_id = 4000000002u; CHK(ae_engine_abort_slot(eng, lbig, &err) == AE_ERR_INVALID_LEASE, 64);\n"
+       "  { uint64_t hi_bits[2] = {1ULL << 32, 1ULL << 62};\n"
+       "    for (int bi = 0; bi < 2; ++bi) {\n"
+       "      AeSlotLease lb = l2; lb.generation ^= hi_bits[bi];\n"
+       "      CHK(ae_engine_submit_slot(eng, lb, &bd, &err) == AE_ERR_INVALID_LEASE, 65);\n"
+       "      CHK(ae_engine_abort_slot(eng, lb, &err) == AE_ERR_INVALID_LEASE, 66);\n"
+       "      AeSlotLease ld = l0; ld.generation ^= hi_bits[bi];\n"
+       "      CHK(ae_engine_query_slot(eng, ld, &bq, &err) == AE_ERR_INVALID_LEASE, 67);\n"
+       "      CHK(ae_engine_wait_slot(eng, ld, &bq, &err) == AE_ERR_INVALID_LEASE, 68);\n"
+       "      CHK(ae_engine_release_slot(eng, ld, &err) == AE_ERR_INVALID_LEASE, 69);\n"
+       "    } }\n"
        "  CHK(ae_engine_release_slot(eng, l0, &err) == AE_OK, 20);\n"
        "  CHK(ae_engine_release_slot(eng, l0, &err) == AE_ERR_INVALID_LEASE, 21);\n"
        "  v1.cu_seqlens[0]=0; v1.cu_seqlens[1]=2; v1.token_ids[0]=5; v1.token_ids[1]=1; v1.pos_ids[0]=0; v1.pos_ids[1]=1; v1.out_dims[0]=256;\n"
        "  AeBatchDesc bd_e = {sizeof(bd_e), AE_ABI_VERSION, 1, 2, 0, AE_BATCH_FORCE_EAGER, 0};\n"
        "  CHK(ae_engine_submit_slot(eng, l1, &bd_e, &err) == AE_OK, 26);\n"
        "  AeBatchStats bs_e = {0}; CHK(ae_engine_wait_slot(eng, l1, &bs_e, &err) == AE_OK && bs_e.used_graph == 0, 32);\n"
+       "  /* Query non-zero slot l1 with garbage in struct_size/abi_version/reserved */\n"
+       "  AeSlotLease l1g = l1; l1g.struct_size = 0xDEADBEEFu; l1g.abi_version = 0xCAFEBABEu; l1g.reserved = 0x12345678u;\n"
+       "  CHK(l1g.slot_id != 0 && ae_engine_query_slot(eng, l1g, &bq, &err) == AE_OK && bq.used_graph == 0, 70);\n"
        "  CHK(ae_engine_release_slot(eng, l1, &err) == AE_OK, 33);\n"
        "  CHK(ae_engine_acquire_slot(eng, &l1, &v1, &err) == AE_OK, 34);\n"
        "  v1.cu_seqlens[0]=0; v1.cu_seqlens[1]=2; v1.token_ids[0]=5; v1.token_ids[1]=1; v1.pos_ids[0]=0; v1.pos_ids[1]=1; v1.out_dims[0]=256;\n"
@@ -403,7 +420,6 @@
   (let* ((so-p (sh/path-join dir "libalien_embed_cuda.so"))
          (eng-o (sh/path-join dir "ae_engine.o"))
          (drv-o (sh/path-join dir "ae_cu_drv.o"))
-         (abi-o (sh/path-join dir "ae_lease_abi.o"))
          (st-o (sh/path-join dir "test_safetensors.o"))
          (st-exe (sh/path-join dir "test_safetensors"))
          (ct-aln (sh/path-join dir "cache_test.aln"))
@@ -431,8 +447,7 @@
     (let ((ra (sh/exec-cmd (list alien-bin "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "ae_" "--lib-dir" "ext/ml/embed" "--lib-dir" "lib" "--out-obj" eng-o "--file" "ext/ml/embed/ae_engine.aln") nil)))
       (check! (cat "ae_engine.o compile: " (at ra 2)) (fx= (at ra 0) 0)))
     (check! "ae_cu_drv.o" (fx= (at (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror" "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-o) nil) 0) 0))
-    (check! "ae_lease_abi.o" (fx= (at (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror" "-Iext/ml/embed" "-c" "ext/ml/embed/ae_lease_abi.c" "-o" abi-o) nil) 0) 0))
-    (let ((rl (sh/exec-cmd (list cc-bin "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_embed_cuda.so" "-Wl,--version-script=ext/ml/embed/ae_exports.map" eng-o drv-o abi-o (cat "-L" dir) "-lcuda" "-lcublasLt" "-lpthread" "-ldl" "-lm" "-o" so-p) nil)))
+    (let ((rl (sh/exec-cmd (list cc-bin "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_embed_cuda.so" "-Wl,--version-script=ext/ml/embed/ae_exports.map" eng-o drv-o (cat "-L" dir) "-lcuda" "-lcublasLt" "-lpthread" "-ldl" "-lm" "-o" so-p) nil)))
       (check! (cat "libalien_embed_cuda.so link: " (at rl 2)) (fx= (at rl 0) 0)))
     ;; 3. Verify growable ViT 2D RoPE cache (80 shapes > 64) & GEMM hash cache (300 shapes)
     (check! "copy embed mods" (fx= (at (sh/exec-cmd (list "sh" "-c" (cat "cp '" (or (sh/cwd) ".") "'/ext/ml/embed/ae_*.aln '" dir "/'")) nil) 0) 0))

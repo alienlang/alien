@@ -1,8 +1,8 @@
 ;;; ext/ml/embed/ae_engine.aln -- Pure-Alien C-ABI engine exports for libalien_embed_cuda.so.
 ;;;
 ;;; Retires ext/ml/embed/ae_engine.cu (1,542 LOC) + all 9 remaining .cu/.cuh files (5,520 CUDA LOC total).
-;;; Exports every symbol declared in alien_embed_cuda.h (paired with 14-line ae_lease_abi.c for the 5
-;;; 24-byte by-value AeSlotLease trampolines and shared ../hopper/h100_cu_driver.c -DALIEN_H100_DRV_ONLY).
+;;; Exports every symbol declared in alien_embed_cuda.h, including the 5 by-value AeSlotLease
+;;; entrypoints (hosted c-struct parameters), and links the shared ../hopper/h100_cu_driver.c driver shim.
 
 (import ae_cuda_ffi :as cu)
 (import ae_gemm :as gm)
@@ -238,8 +238,7 @@
            (progn (cu/ae-set-err err (cu/AE_ERR_NOT_READY) "engine not warmed up") (cu/AE_ERR_NOT_READY)))
           (t (find-free-slot eng 0 out-l out-v err)))))))
 
-;; --- Flat internal slot operations (called both by ae_lease_abi.c trampolines and ae_ffi_*) ---
-(export-c "ae_engine_abort_slot_p" exp-abort-p ((eng c-ptr) (sid u32) (gen u64) (err c-ptr)) -> i32 :on-error -1)
+;; --- Flat internal slot operations (shared by the by-value lease exports below and ae_ffi_*) ---
 (def exp-abort-p ((eng int) (sid i64) (gen int) (err int)) -> i64 (!ffi !try)
   (cond
     ((= eng 0) (cu/AE_ERR_INVALID_ARG))
@@ -390,7 +389,6 @@
                       (ffi-write-i32 sl (as/SL_FENCES) (fxor (fxor (cu/AE_STAGE_H2D) (cu/AE_STAGE_COMPUTE)) (cu/AE_STAGE_D2H)))
                       (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))
 
-(export-c "ae_engine_submit_slot_p" exp-submit-p ((eng c-ptr) (sid u32) (gen u64) (desc c-ptr) (err c-ptr)) -> i32 :on-error -1)
 (def exp-submit-p ((eng int) (sid i64) (gen int) (desc int) (err int)) -> i64 (!ffi !try)
   (cond
     ((or (= eng 0) (= desc 0)) (cu/AE_ERR_INVALID_ARG))
@@ -434,7 +432,6 @@
                           (va/ae-sanitize-lm-tail eng sl B tr tb)
                           (submit-lm-stages eng sid sl B tr tb bi fit-b nimgs (cdr vr) flg rgb-u err)))))))))))))))
 
-(export-c "ae_engine_query_slot_p" exp-query-p ((eng c-ptr) (sid u32) (gen u64) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
 (def exp-query-p ((eng int) (sid i64) (gen int) (stats int) (err int)) -> i64 (!ffi !try)
   (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
     (with-eng-ctx eng err
@@ -459,7 +456,6 @@
                      (t (progn (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_DONE)) (va/ae-populate-stats sl stats)
                                (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))))))))
 
-(export-c "ae_engine_wait_slot_p" exp-wait-p ((eng c-ptr) (sid u32) (gen u64) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
 (def exp-wait-p ((eng int) (sid i64) (gen int) (stats int) (err int)) -> i64 (!ffi !try)
   (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
     (with-eng-ctx eng err
@@ -498,7 +494,6 @@
                        (t (progn (if (fx= st2 (cu/AE_SLOT_SUBMITTED)) (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_DONE)))
                                  (va/ae-populate-stats sl stats) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK)))))))))))))))
 
-(export-c "ae_engine_release_slot_p" exp-release-p ((eng c-ptr) (sid u32) (gen u64) (err c-ptr)) -> i32 :on-error -1)
 (def exp-release-p ((eng int) (sid i64) (gen int) (err int)) -> i64 (!ffi !try)
   (if (or (= eng 0) (fx< sid 0) (fx>= sid (cu/AE_NUM_SLOTS))) (cu/AE_ERR_INVALID_LEASE)
     (with-eng-lock eng err
@@ -508,6 +503,35 @@
                   (not (fx= (ffi-read-i32 sl (as/SL_STATE)) (cu/AE_SLOT_DONE))))
             (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_LEASE) "release requires DONE lease") (cu/AE_ERR_INVALID_LEASE))
             (progn (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FREE)) (cu/ae-set-err err (cu/AE_OK) "") (cu/AE_OK))))))))
+
+;; --- By-value AeSlotLease exports (24 bytes: u32 struct_size, abi_version, slot_id, reserved, u64 generation) ---
+;; The hosted --lib trampoline hands each target a pointer to the caller's by-value copy, valid only for that
+;; call. These read slot_id (+8) and generation (+16) at once and ignore the other fields, exactly like the
+;; forwarding shim they replace, so a malformed struct_size still reaches the flat operation unchanged.
+(export-c "ae_engine_abort_slot" exp-abort-lease
+  ((eng c-ptr) (lease (c-struct "AeSlotLease" (struct_size u32) (abi_version u32) (slot_id u32) (reserved u32) (generation u64))) (err c-ptr)) -> i32 :on-error -1)
+(def exp-abort-lease ((eng int) (lease int) (err int)) -> i64 (!ffi !try)
+  (exp-abort-p eng (ffi-read-u32 lease 8) (ffi-read-u64 lease 16) err))
+
+(export-c "ae_engine_submit_slot" exp-submit-lease
+  ((eng c-ptr) (lease (c-struct "AeSlotLease" (struct_size u32) (abi_version u32) (slot_id u32) (reserved u32) (generation u64))) (desc c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-submit-lease ((eng int) (lease int) (desc int) (err int)) -> i64 (!ffi !try)
+  (exp-submit-p eng (ffi-read-u32 lease 8) (ffi-read-u64 lease 16) desc err))
+
+(export-c "ae_engine_query_slot" exp-query-lease
+  ((eng c-ptr) (lease (c-struct "AeSlotLease" (struct_size u32) (abi_version u32) (slot_id u32) (reserved u32) (generation u64))) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-query-lease ((eng int) (lease int) (stats int) (err int)) -> i64 (!ffi !try)
+  (exp-query-p eng (ffi-read-u32 lease 8) (ffi-read-u64 lease 16) stats err))
+
+(export-c "ae_engine_wait_slot" exp-wait-lease
+  ((eng c-ptr) (lease (c-struct "AeSlotLease" (struct_size u32) (abi_version u32) (slot_id u32) (reserved u32) (generation u64))) (stats c-ptr) (err c-ptr)) -> i32 :on-error -1)
+(def exp-wait-lease ((eng int) (lease int) (stats int) (err int)) -> i64 (!ffi !try)
+  (exp-wait-p eng (ffi-read-u32 lease 8) (ffi-read-u64 lease 16) stats err))
+
+(export-c "ae_engine_release_slot" exp-release-lease
+  ((eng c-ptr) (lease (c-struct "AeSlotLease" (struct_size u32) (abi_version u32) (slot_id u32) (reserved u32) (generation u64))) (err c-ptr)) -> i32 :on-error -1)
+(def exp-release-lease ((eng int) (lease int) (err int)) -> i64 (!ffi !try)
+  (exp-release-p eng (ffi-read-u32 lease 8) (ffi-read-u64 lease 16) err))
 
 (export-c "ae_engine_get_hbm_stats" exp-hbm-stats ((eng c-ptr) (out c-ptr) (err c-ptr)) -> i32 :on-error -1)
 (def exp-hbm-stats ((eng int) (out int) (err int)) -> i64 (!ffi !try)

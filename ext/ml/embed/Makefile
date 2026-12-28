@@ -34,13 +34,10 @@ ae_cu_drv.o: ../hopper/h100_cu_driver.c
 	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
 	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o $@
 
-ae_lease_abi.o: ae_lease_abi.c alien_embed_cuda.h
-	$(CC) -std=c11 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I. -c ae_lease_abi.c -o $@
-
-libalien_embed_cuda.so: ae_engine.o ae_cu_drv.o ae_lease_abi.o ae_exports.map
+libalien_embed_cuda.so: ae_engine.o ae_cu_drv.o ae_exports.map
 	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_embed_cuda.so \
 	  -Wl,--version-script=ae_exports.map \
-	  ae_engine.o ae_cu_drv.o ae_lease_abi.o \
+	  ae_engine.o ae_cu_drv.o \
 	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) $(CUDA_LIB_FLAGS) -lpthread -ldl -lm -o $@
 
 ptx-check: emit_embed_ptx.aln $(AE_PTX_SRCS)

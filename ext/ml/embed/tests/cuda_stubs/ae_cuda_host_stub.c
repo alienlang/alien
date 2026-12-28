@@ -1,7 +1,7 @@
-/* Thin libc-boundary shim for libalien_embed_cuda_stub.so (getenv/calloc/free/fopen/nanosleep only). Env parsing,
- * preset validation, bucket sizing and all slot logic live in zero-UND --lib --freestanding
- * ae_cuda_host_stub_fs.aln, which also owns the StubEngine layout (416 B; slots[3] at +128, 96 B each, 9 buffer
- * pointers at slot+16). */
+/* Thin libc-boundary shim for libalien_embed_cuda_stub.so (getenv/calloc/free/fopen/nanosleep only), and it must stay C:
+ * --freestanding forbids extern-c, a hosted --lib build returns its -1 sentinel on --acr clone() workers (verified), and
+ * /proc/self/environ would miss setenv. All parsing and slot logic live in zero-UND --freestanding ae_cuda_host_stub_fs.aln,
+ * which owns the StubEngine layout (416 B; slots[3] at +128, 96 B each, 9 buffer pointers at slot+16). */
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
