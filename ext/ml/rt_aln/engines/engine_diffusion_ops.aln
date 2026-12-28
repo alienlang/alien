@@ -1,0 +1,625 @@
+;;; ext/ml/rt_aln/engines/engine_diffusion_ops.aln -- The launch programs of the diffusion engine.
+;;;
+;;; Each builder turns a prepared run into a list of commands with real device addresses: the CLIP and T5 encoders, a
+;;; FLUX or DiT denoising step with its scheduler update, and the VAE decoder. Kernel names, parameter order and types
+;;; are those of the PTX emitters. Programs overlap rotary packing and the next block's modulation on a second stream,
+;;; ordered by events, whenever the batch is small enough for the one-row GEMV kernels. Pure.
+
+(module engine_diffusion_ops
+  (import engine_diffusion_plan)
+  (import engine_diffusion_gpu)
+  (import engine_diffusion_weights)
+  (export Site make-site site-mc site-rc site-sc site-plan site-at site-weights ad-site ad-ptr ad-size flat grid256
+          rope-prog probe-prog step-init-prog inc-step-prog cast-prog flux-step-prog dit-step-prog step-prog vae-prog
+          clip-prog t5-prog text-prog)
+
+  ;; A prepared run: configs, schedule, arena, region addresses by id, weight addresses by slot, and whether the sm_90a
+  ;; module passed its probe.
+  (struct Site
+    (mc ModelConfig) (rc RunConfig) (sc Schedule) (plan SlabPlan) (at (vec int)) (weights (map i64 int)) (sm90 bool))
+
+  (def- addrs ((rs (list SlabRegion)) (base int) (acc (list int))) -> (vec int)
+    (if (null rs)
+      (apply vec (reverse acc))
+      (addrs (cdr rs) base (cons (if (fx= (slabregion-size (car rs)) 0) 0 (+ base (slabregion-offset (car rs)))) acc))))
+  (def ad-site
+      ((mc ModelConfig) (rc RunConfig) (sc Schedule) (plan SlabPlan) (base int) (w (map i64 int)) (sm90 bool)) -> Site
+    (make-site mc rc sc plan (addrs (slabplan-regions plan) base nil) w sm90))
+  ;; Address of region rid, 0 when it is empty, and its size.
+  (def ad-ptr ((s Site) (rid i64)) -> int (at (site-at s) rid))
+  (def ad-size ((s Site) (rid i64)) -> i64 (slabregion-size (ad-region (site-plan s) rid)))
+  ;; Address of a weight slot; 0, which every driver refuses, when the checkpoint has no such tensor.
+  (def- w ((s Site) (slot i64)) -> int (get-or (site-weights s) slot 0))
+
+  ;; Concatenates programs.
+  (def flat ((ps (list (list Cmd)))) -> (list Cmd) (flat-go (reverse ps) nil))
+  (def- flat-go ((ps (list (list Cmd))) (acc (list Cmd))) -> (list Cmd)
+    (if (null ps) acc (flat-go (cdr ps) (append (car ps) acc))))
+  ;; Programs f gives for i..n, in order.
+  (def- each ((i i64) (n i64) (f (fn (i64) (list Cmd))) (acc (list (list Cmd)))) -> (list Cmd)
+    (if (fx>= i n) (flat-go acc nil) (each (fx+ i 1) n f (cons (f i) acc))))
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Blocks of 256 threads over n elements. Kernels loop past the 65535-block limit themselves.
+  (def grid256 ((n i64)) -> i64 (min2 (fx/ (fx+ n 255) 256) 65535))
+  ;; A kernel on stream st with a one-dimensional grid of g blocks of b threads.
+  (def- k1 ((st i64) (mod i64) (name str) (g i64) (b i64) (smem i64) (args (list KArg))) -> Cmd
+    (Kern st mod name (list g 1 1) (list b 1 1) smem args))
+  ;; A core kernel over n elements on the main stream.
+  (def- over ((name str) (n i64) (args (list KArg))) -> Cmd (k1 0 0 name (grid256 n) 256 0 args))
+  (def- inv-sqrt ((n i64)) -> f64 (f64/ 1.0 (f64sqrt (f64 n))))
+
+  ;; y = x W^T + bias on stream 0, with epilogue epi, from the weight and bias at slot and slot + 1.
+  (def- linear ((s Site) (x int) (slot i64) (y int) (m i64) (n i64) (k i64) (epi i64)) -> Cmd
+    (Gemm 0 (make-mul 0 x (w s slot) (w s (fx+ slot 1)) y m n k epi 1.0 0.0)))
+  ;; The same added to y.
+  (def- linear+ ((s Site) (x int) (slot i64) (y int) (m i64) (n i64) (k i64)) -> Cmd
+    (Gemm 0 (make-mul 0 x (w s slot) (w s (fx+ slot 1)) y m n k 1 1.0 1.0)))
+  ;; y = x W^T + beta y without a bias.
+  (def- project ((s Site) (x int) (slot i64) (y int) (m i64) (n i64) (k i64) (beta f64)) -> Cmd
+    (Gemm 0 (make-mul 0 x (w s slot) 0 y m n k 0 1.0 beta)))
+
+  ;;; ---- Setup kernels ----
+
+  ;; Rotary tables of a FLUX run.
+  (def rope-prog ((s Site)) -> (list Cmd)
+    (let* ((r (site-rc s)) (hp (fx/ (runconfig-height r) 16)) (wp (fx/ (runconfig-width r) 16))
+           (st (runconfig-txt-len r)))
+      (list (k1 0 0 "ad_flux_build_rope_kernel" (fx+ st (fx* hp wp)) 64 0
+                (list (ArgP (ad-ptr s 6)) (ArgP (ad-ptr s 7)) (ArgI st) (ArgI hp) (ArgI wp))))))
+  ;; Writes 1 to flag when the sm_90a module runs on this device.
+  (def probe-prog ((flag int)) -> (list Cmd) (list (k1 0 3 "ad_sm90_wgmma_probe_kernel" 1 1 0 (list (ArgP flag)))))
+  ;; Copies z0 into the live latents and clears the DPM history and the step index.
+  (def step-init-prog ((s Site)) -> (list Cmd)
+    (let ((n (ad-latent-elems (site-mc s) (site-rc s))))
+      (list (over "ad_step_init_e2e_kernel" n
+                  (list (ArgP (ad-ptr s 0)) (ArgP (ad-ptr s 2)) (ArgP (ad-ptr s 1)) (ArgP (ad-ptr s 16))
+                        (ArgP (ad-ptr s 10)) (ArgL n) (ArgI (runconfig-state-dtype (site-rc s))))))))
+  (def inc-step-prog ((s Site)) -> (list Cmd)
+    (list (k1 0 0 "ad_inc_step_idx_kernel" 1 1 0 (list (ArgP (ad-ptr s 10))))))
+  ;; Derives the BF16 latent from the f32 one, and with BF16 state the f32 one back from it.
+  (def cast-prog ((s Site)) -> (list Cmd)
+    (let ((n (ad-latent-elems (site-mc s) (site-rc s))) (f (ArgP (ad-ptr s 1))) (b (ArgP (ad-ptr s 2))))
+      (cons (over "ad_f32_to_bf16_kernel" n (list f b (ArgL n)))
+            (if (fx= (runconfig-state-dtype (site-rc s)) 0)
+                (list (over "ad_bf16_to_f32_kernel" n (list b f (ArgL n))))
+                nil))))
+
+  ;;; ---- Shared transformer kernels ----
+
+  ;; y = LayerNorm(x) scaled and shifted per batch row. nt is the thread count of a block.
+  (def- adaln ((x int) (shift int) (scale int) (y int) (rows i64) (n i64) (d i64) (stride i64) (nt i64)) -> Cmd
+    (k1 0 0 "ad_adaln_layernorm_bf16_kernel" rows nt 0
+        (list (ArgP x) (ArgP shift) (ArgP scale) (ArgP y) (ArgL rows) (ArgI n) (ArgI d) (ArgL stride)
+              (ArgF 0.000001))))
+  ;; x += gate * sub, then the next AdaLN of x into y. stride and stride2 are the modulation rows of this and the next.
+  (def- res-adaln
+    ((x int) (sub int) (gate int) (shift int) (scale int) (y int) (rows i64) (n i64) (d i64) (stride i64) (eps f64)
+     (stride2 i64) (nt i64)) -> Cmd
+    (k1 0 0 "ad_gated_residual_adaln_bf16_kernel" rows nt 0
+          (list (ArgP x) (ArgP sub) (ArgP gate) (ArgP shift) (ArgP scale) (ArgP y) (ArgL rows) (ArgI n) (ArgI d)
+                (ArgL stride) (ArgF eps) (ArgL stride2))))
+  (def- res-gated ((x int) (sub int) (gate int) (n i64) (len i64) (d i64) (stride i64)) -> Cmd
+    (over "ad_gated_residual_bf16_kernel" n
+          (list (ArgP x) (ArgP sub) (ArgP gate) (ArgL n) (ArgI len) (ArgI d) (ArgL stride))))
+  (def- silu ((x int) (n i64)) -> Cmd (over "ad_silu_inplace_bf16_kernel" n (list (ArgP x) (ArgL n))))
+  (def- add-to ((dst int) (src int) (n i64)) -> Cmd
+    (over "ad_add_inplace_bf16_kernel" n (list (ArgP dst) (ArgP src) (ArgL n))))
+  ;; Sinusoidal embedding of table[index] or of a fixed scalar.
+  (def- sinusoid ((table int) (idx int) (step i64) (fixed bool) (x f64) (out int) (b i64) (freq-shift f64)) -> Cmd
+    (k1 0 0 "ad_sinusoidal_embed_bf16_kernel" 1 128 0
+          (list (ArgP table) (ArgP idx) (ArgI step) (ArgI (if fixed 1 0)) (ArgF x) (ArgP out) (ArgI b) (ArgI 256)
+                (ArgF freq-shift))))
+
+  ;;; ---- FLUX ----
+
+  ;; QK-norm, rotary embedding and packing of n tokens that start at off in a sequence of tot.
+  (def- pack-heads ((s Site) (st i64) (qkv int) (slot i64) (n i64) (tot i64) (off i64)) -> Cmd
+    (let ((b (runconfig-batch (site-rc s))))
+      (k1 st 0 "ad_qkv_qknorm_rope_pack_bf16_kernel" (fx/ (fx+ (fx* (fx* b n) 24) 3) 4) 128 0
+            (list (ArgP qkv) (ArgP (w s slot)) (ArgP (w s (fx+ slot 1))) (ArgP (ad-ptr s 6)) (ArgP (ad-ptr s 7))
+                  (ArgP (ad-ptr s 29)) (ArgP (ad-ptr s 30)) (ArgP (ad-ptr s 31)) (ArgI b) (ArgI n) (ArgI tot) (ArgI off)
+                  (ArgI 24) (ArgI 9216) (ArgF 0.000001)))))
+  ;; Attention over the packed heads, 128 queries to a block. The exact kernels need whole 64-token tiles.
+  (def- flux-attn ((s Site) (o int) (n i64)) -> Cmd
+    (let* ((b (runconfig-batch (site-rc s)))
+           (exact (fx= (fxand n 63) 0))
+           (hop (site-sm90 s))
+           (name
+             (cond
+               (hop
+                (if exact "ad_fa3_wgmma_d128_bhsd_bf16_exact_kernel" "ad_fa3_wgmma_d128_bhsd_bf16_gen_kernel"))
+               (exact "ad_flash_attn_d128_bc64_8w_bhsd_bf16_exact_kernel")
+               (t "ad_flash_attn_d128_bc64_8w_bhsd_bf16_gen_kernel"))))
+      (Kern 0 (if hop 3 2) name (list (fx/ (fx+ n 127) 128) 24 b) (list (if hop 256 128) 1 1) (if hop 98304 65536)
+            (list (ArgP (ad-ptr s 29)) (ArgP (ad-ptr s 30)) (ArgP (ad-ptr s 31)) (ArgP o) (ArgI b) (ArgI 24) (ArgI n)
+                  (ArgI n) (ArgI 3072) (ArgF (inv-sqrt 128))))))
+  ;; Modulation parameters of a block: the GEMV kernel for a single row, a GEMM otherwise.
+  (def- modulate ((s Site) (st i64) (x int) (slot i64) (y int) (n i64)) -> Cmd
+    (let ((b (runconfig-batch (site-rc s))))
+      (if (fx= b 1)
+        (k1 st 0 "ad_gemv_bf16_bias_kernel" (fx/ (fx+ n 7) 8) 256 12288
+              (list (ArgP x) (ArgP (w s slot)) (ArgP (w s (fx+ slot 1))) (ArgP y) (ArgI n) (ArgI 3072)))
+        (Gemm st (make-mul 0 x (w s slot) (w s (fx+ slot 1)) y b n 3072 1 1.0 0.0)))))
+
+  ;; Addresses a FLUX step works on. xi and xt are the image and text streams, xj the joint one, nt and ni their
+  ;; normalized rows, mi and mt the two modulation halves.
+  (struct Flux (b i64) (si i64) (st i64) (xi int) (xt int) (xj int) (nt int) (ni int) (qkv int) (cat int) (ff int)
+    (mi int) (mt int) (temb int))
+  (def- flux-of ((s Site)) -> Flux
+    (let* ((r (site-rc s)) (b (runconfig-batch r)) (st (runconfig-txt-len r)) (n (ad-ptr s 27)) (m (ad-ptr s 34)))
+      (make-flux b (fx* (fx/ (runconfig-height r) 16) (fx/ (runconfig-width r) 16)) st (ad-ptr s 25) (ad-ptr s 24)
+                 (ad-ptr s 26) n (+ n (fx* (fx* b st) 6144)) (ad-ptr s 28) (ad-ptr s 32) (ad-ptr s 33) m
+                 (+ m (fx* b 36864)) (ad-ptr s 35))))
+
+  ;; Double block l: joint attention over both streams, then a feed-forward for each. With one row the next block's
+  ;; modulation runs beside attention; the last block ends in plain gated residuals.
+  (def- flux-double ((s Site) (f Flux) (l i64) (nl i64)) -> (list Cmd)
+    (let* ((b (flux-b f)) (bb (dbl-base l)) (ri (fx* b (flux-si f))) (rt (fx* b (flux-st f)))
+           (tot (fx+ (flux-si f) (flux-st f))) (qt (flux-qkv f)) (qi (+ qt (fx* rt 18432))) (xj (flux-xj f))
+           (more (fx< (fx+ l 1) nl)) (side (and more (fx= b 1))) (nb (dbl-base (fx+ l 1))) (ti (flux-cat f))
+           (tt (+ ti (fx* b 36864))) (mi (flux-mi f)) (mt (flux-mt f)) (at-t (if (fx= b 1) xj (flux-nt f)))
+           (at-i (if (fx= b 1) (+ xj (fx* rt 6144)) (flux-ni f)))
+           (mods (lambda ((st i64)) -> (list Cmd)
+                   (list (modulate s st (flux-temb f) nb ti 18432)
+                         (modulate s st (flux-temb f) (fx+ nb 2) tt 18432)))))
+      (flat (list (list (linear s (flux-nt f) (fx+ bb 6) qt rt 9216 3072 1) (Mark 0 0) (Await 1 0)
+                        (pack-heads s 1 qt (fx+ bb 10) (flux-st f) tot 0) (Mark 1 1)
+                        (linear s (flux-ni f) (fx+ bb 4) qi ri 9216 3072 1)
+                        (pack-heads s 0 qi (fx+ bb 8) (flux-si f) tot (flux-st f)) (Await 0 1))
+                  (if side (append (mods 1) (list (Mark 1 2))) nil) (list (flux-attn s xj tot))
+                  (if (fx= b 1)
+                      nil
+                      (list (over "ad_split_joint_stream_bf16_kernel" (fx* (fx* b tot) 3072)
+                                  (list (ArgP xj) (ArgP (flux-nt f)) (ArgP (flux-ni f)) (ArgI b) (ArgI (flux-st f))
+                                        (ArgI (flux-si f)) (ArgI 3072)))))
+                  (list (linear s at-i (fx+ bb 12) qi ri 3072 3072 1) (linear s at-t (fx+ bb 14) qt rt 3072 3072 1)
+                        (res-adaln (flux-xi f) qi (+ mi 12288) (+ mi 18432) (+ mi 24576) (flux-ni f) ri (flux-si f)
+                                   3072 18432 0.000001 18432 256)
+                        (res-adaln (flux-xt f) qt (+ mt 12288) (+ mt 18432) (+ mt 24576) (flux-nt f) rt (flux-st f)
+                                   3072 18432 0.000001 18432 256)
+                        (linear s (flux-ni f) (fx+ bb 16) (flux-ff f) ri 12288 3072 2)
+                        (linear s (flux-ff f) (fx+ bb 18) qi ri 3072 12288 1)
+                        (linear s (flux-nt f) (fx+ bb 20) (flux-ff f) rt 12288 3072 2)
+                        (linear s (flux-ff f) (fx+ bb 22) qt rt 3072 12288 1))
+                  (cond (side (list (Await 0 2))) (more (mods 0)) (t nil))
+                  (if more
+                      (list (res-adaln (flux-xi f) qi (+ mi 30720) ti (+ ti 6144) (flux-ni f) ri (flux-si f) 3072
+                                       18432 0.000001 18432 256)
+                            (res-adaln (flux-xt f) qt (+ mt 30720) tt (+ tt 6144) (flux-nt f) rt (flux-st f) 3072
+                                       18432 0.000001 18432 256)
+                            (Copy 0 mi ti (fx* b 73728)))
+                      (list (res-gated (flux-xi f) qi (+ mi 30720) (fx* ri 3072) (flux-si f) 3072 18432)
+                            (res-gated (flux-xt f) qt (+ mt 30720) (fx* rt 3072) (flux-st f) 3072 18432)))))))
+
+  ;; Single block l: attention and MLP from one normalized stream, summed in f32 before the bias. The two halves of the
+  ;; modulation buffer alternate between this block and the next.
+  (def- flux-single ((s Site) (f Flux) (l i64) (nl i64)) -> (list Cmd)
+    (let* ((b (flux-b f)) (bb (sgl-base l)) (n (fx+ (flux-si f) (flux-st f))) (r (fx* b n)) (more (fx< (fx+ l 1) nl))
+           (side (and more (fx= b 1))) (even (fx= (fxand l 1) 0)) (cur (if even (flux-mi f) (flux-mt f)))
+           (nxt (if even (flux-mt f) (flux-mi f))) (x (flux-nt f)) (o (flux-cat f)) (sum (+ o (fx* r 6144)))
+           (mw (w s (fx+ bb 2))) (mb (w s (fx+ bb 3)))
+           (mod-next (lambda ((st i64)) -> Cmd (modulate s st (flux-temb f) (sgl-base (fx+ l 1)) nxt 9216))))
+      (flat (list (list (Gemm 0 (make-mul 0 x mw mb (flux-qkv f) r 9216 3072 1 1.0 0.0)) (Mark 0 0) (Await 1 0)
+                        (pack-heads s 1 (flux-qkv f) (fx+ bb 4) n n 0) (Mark 1 1)
+                        (Gemm 0 (make-mul 0 x (+ mw 56623104) (+ mb 18432) (flux-ff f) r 12288 3072 2 1.0 0.0))
+                        (Await 0 1))
+                  (if side (list (mod-next 1) (Mark 1 2)) nil) (list (flux-attn s o n))
+                  (if (and more (not side)) (list (mod-next 0)) nil)
+                  (list (Gemm 0 (make-mul 1 o (w s (fx+ bb 6)) 0 sum r 3072 3072 0 1.0 0.0))
+                        (Gemm 0 (make-mul 1 (flux-ff f) (w s (fx+ bb 8)) 0 sum r 3072 12288 0 1.0 1.0)))
+                  (if side (list (Await 0 2)) nil)
+                  (list (if more
+                            (k1 0 0 "ad_gated_residual_adaln_f32_bias_bf16_kernel" r 256 0
+                                (list (ArgP (flux-xj f)) (ArgP sum) (ArgP (w s (fx+ bb 7))) (ArgP (+ cur 12288))
+                                      (ArgP nxt) (ArgP (+ nxt 6144)) (ArgP x) (ArgL r) (ArgI n) (ArgI 3072)
+                                      (ArgL 9216) (ArgF 0.000001)))
+                            (over "ad_gated_residual_f32_bias_bf16_kernel" (fx* r 3072)
+                                  (list (ArgP (flux-xj f)) (ArgP sum) (ArgP (w s (fx+ bb 7))) (ArgP (+ cur 12288))
+                                        (ArgL (fx* r 3072)) (ArgI n) (ArgI 3072) (ArgL 9216)))))))))
+
+  ;; Timestep, guidance and pooled-text embeddings summed into temb, then both input projections.
+  (def- flux-open ((s Site) (f Flux) (step i64) (idx int)) -> (list Cmd)
+    (let* ((b (flux-b f)) (n (fx* b 3072)) (hid (flux-ff f)) (two (+ hid (fx* b 6144))) (e (flux-nt f))
+           (temb (flux-temb f)) (hl (fx/ (runconfig-height (site-rc s)) 8))
+           (wl (fx/ (runconfig-width (site-rc s)) 8)))
+      (flat (list (list (over "ad_flux_pack_latents_bf16_kernel" (fx* (fx* b 16) (fx* hl wl))
+                              (list (ArgP (ad-ptr s 2)) (ArgP (flux-qkv f)) (ArgI b) (ArgI hl) (ArgI wl)))
+                        (sinusoid (+ (ad-ptr s 9) 1044) idx step nil 0.0 e b 0.0) (linear s e 0 hid b 3072 256 1)
+                        (silu hid n) (linear s hid 2 temb b 3072 3072 1))
+                  (if (modelconfig-guidance (site-mc s))
+                      (list (sinusoid 0 0 0 t (schedule-guidance (site-sc s)) e b 0.0) (linear s e 4 hid b 3072 256 1)
+                            (silu hid n) (linear s hid 6 two b 3072 3072 1) (add-to temb two n))
+                      nil)
+                  (list (linear s (ad-ptr s 4) 8 hid b 3072 768 1) (silu hid n) (linear s hid 10 two b 3072 3072 1)
+                        (add-to temb two n) (silu temb n)
+                        (linear s (flux-qkv f) 12 (flux-xi f) (fx* b (flux-si f)) 3072 64 1)
+                        (linear s (ad-ptr s 3) 14 (flux-xt f) (fx* b (flux-st f)) 3072 4096 1))))))
+
+  ;; One FLUX step. idx is the device step index of a self-advancing graph, or 0 to use step; apply runs the update.
+  (def flux-step-prog ((s Site) (step i64) (idx int) (apply-p bool)) -> (list Cmd)
+    (let* ((f (flux-of s)) (mc (site-mc s)) (r (site-rc s)) (b (flux-b f)) (ri (fx* b (flux-si f)))
+           (rt (fx* b (flux-st f))) (tot (fx+ (flux-si f) (flux-st f))) (temb (flux-temb f)) (mi (flux-mi f))
+           (nl (modelconfig-layers mc)) (ns (modelconfig-single mc)) (hl (fx/ (runconfig-height r) 8))
+           (wl (fx/ (runconfig-width r) 8)) (lat (ad-latent-elems mc r))
+           (joint (lambda ((x int) (y int) (z int)) -> (list KArg)
+                    (list (ArgP x) (ArgP y) (ArgP z) (ArgI b) (ArgI (flux-st f)) (ArgI (flux-si f)) (ArgI 3072)))))
+      (flat (list (flux-open s f step idx)
+                  (list (modulate s 0 temb (dbl-base 0) mi 18432)
+                        (modulate s 0 temb (fx+ (dbl-base 0) 2) (flux-mt f) 18432)
+                        (adaln (flux-xi f) mi (+ mi 6144) (flux-ni f) ri (flux-si f) 3072 18432 256)
+                        (adaln (flux-xt f) (flux-mt f) (+ (flux-mt f) 6144) (flux-nt f) rt (flux-st f) 3072 18432
+                               256))
+                  (each 0 nl (lambda ((l i64)) -> (list Cmd) (flux-double s f l nl)) nil)
+                  (list (over "ad_pack_joint_stream_bf16_kernel" (fx* (fx* b tot) 3072)
+                              (joint (flux-xt f) (flux-xi f) (flux-xj f))))
+                  (if (fx= ns 0)
+                      nil
+                      (list (modulate s 0 temb (sgl-base 0) mi 9216)
+                            (adaln (flux-xj f) mi (+ mi 6144) (flux-nt f) (fx* b tot) tot 3072 9216 256)))
+                  (each 0 ns (lambda ((l i64)) -> (list Cmd) (flux-single s f l ns)) nil)
+                  (list (over "ad_slice_img_stream_bf16_kernel" (fx* ri 3072)
+                              (list (ArgP (flux-xj f)) (ArgP (flux-xi f)) (ArgI b) (ArgI (flux-st f))
+                                    (ArgI (flux-si f)) (ArgI 3072)))
+                        (modulate s 0 temb 16 mi 6144)
+                        (adaln (flux-xi f) (+ mi 6144) mi (flux-ni f) ri (flux-si f) 3072 6144 256)
+                        (linear s (flux-ni f) 18 (flux-qkv f) ri 64 3072 1)
+                        (over "ad_flux_unpack_to_f32_kernel" lat
+                              (list (ArgP (flux-qkv f)) (ArgP (ad-ptr s 14)) (ArgI b) (ArgI hl) (ArgI wl))))
+                  (if apply-p
+                      (list (over "ad_step_flow_euler_kernel" lat
+                                  (list (ArgP (ad-ptr s 14)) (ArgP (+ (ad-ptr s 9) 16)) (ArgP idx) (ArgI step)
+                                        (ArgP (ad-ptr s 2)) (ArgP (ad-ptr s 1)) (ArgL lat)
+                                        (ArgI (runconfig-state-dtype r)))))
+                      nil)))))
+
+  ;;; ---- DiT ----
+
+  ;; Addresses a DiT step works on. b2 counts both CFG halves; ma and mb alternate as this block's and the next block's
+  ;; modulation; side is set when the small kernels can overlap the main stream.
+  (struct Dit (b2 i64) (x int) (nx int) (qkv int) (o int) (ff int) (ma int) (mb int) (temb int) (emb int) (sin int)
+    (t1 int) (side bool))
+  (def- dit-of ((s Site)) -> Dit
+    (let* ((b2 (fx* 2 (runconfig-batch (site-rc s)))) (aux (ad-ptr s 32)) (emb (+ aux (fx* b2 13824)))
+           (sin (+ emb (fx* b2 2304))))
+      (make-dit b2 (ad-ptr s 25) (ad-ptr s 27) (ad-ptr s 28) (ad-ptr s 26) (ad-ptr s 33) (ad-ptr s 34) aux
+                (ad-ptr s 35) emb sin (+ sin 512) (fx= b2 2))))
+  ;; A projection of the conditioning rows: a two-row kernel when it can overlap, else a GEMM.
+  (def- dit-small ((s Site) (f Dit) (st i64) (x int) (slot i64) (y int) (n i64)) -> Cmd
+    (if (dit-side f)
+      (k1 st 0 "ad_small_m_gemm_bf16_bias_kernel_m2" (fx/ (fx+ n 7) 8) 256 (fx* (dit-b2 f) 2304)
+            (list (ArgP x) (ArgP (w s slot)) (ArgP (w s (fx+ slot 1))) (ArgP y) (ArgI (dit-b2 f)) (ArgI n) (ArgI 1152)))
+      (Gemm st (make-mul 0 x (w s slot) (w s (fx+ slot 1)) y (dit-b2 f) n 1152 1 1.0 0.0))))
+  ;; Block l's own timestep and class embedding into emb, and its modulation into y.
+  (def- dit-modulate ((s Site) (f Dit) (st i64) (l i64) (y int) (emb int)) -> (list Cmd)
+    (let ((bb (dit-base l)))
+      (list (k1 st 0 "ad_gemv_bf16_bias_silu_kernel" 144 256 1024
+                (list (ArgP (dit-sin f)) (ArgP (w s bb)) (ArgP (w s (fx+ bb 1))) (ArgP (dit-t1 f)) (ArgI 1152)
+                      (ArgI 256)))
+            (k1 st 0 "ad_dit_time_lin2_add_class_silu_kernel" 144 256 4608
+                (list (ArgP (dit-t1 f)) (ArgP (w s (fx+ bb 2))) (ArgP (w s (fx+ bb 3))) (ArgP (w s (fx+ bb 4)))
+                      (ArgP (ad-ptr s 5)) (ArgP emb) (ArgI (dit-b2 f)) (ArgI 1152)))
+            (dit-small s f st emb (fx+ bb 5) y 6912))))
+  ;; Attention straight on the interleaved QKV rows.
+  (def- dit-attn ((s Site) (f Dit)) -> Cmd
+    (let* ((q (dit-qkv f)) (b2 (dit-b2 f)) (qkv (list (ArgP q) (ArgP (+ q 2304)) (ArgP (+ q 4608)) (ArgP (dit-o f))))
+           (dims (list (ArgI b2) (ArgI 16) (ArgI 256) (ArgI 256))) (scale (ArgF (inv-sqrt 72))))
+      (if (site-sm90 s)
+        (Kern 0 3 "ad_fa3_wgmma_d72_bf16_kernel" (list 2 16 b2) (list 256 1 1) 98304
+              (append qkv dims (list (ArgI 3456) (ArgI 1152) scale)))
+        (k1 0 2 "ad_flash_attn_bf16_d72_kernel" (fx* b2 64) 128 45056
+              (append qkv (list (ArgP 0) (ArgP 0)) dims (list (ArgI 1152) scale (ArgI 0) (ArgI 3456)))))))
+
+  ;; Block l. What modulates the next block, or the output head after the last one, runs beside this block when it can.
+  (def- dit-block ((s Site) (f Dit) (l i64) (nl i64)) -> (list Cmd)
+    (let* ((bb (dit-base l)) (r (fx* (dit-b2 f) 256)) (even (fx= (fxand l 1) 0)) (cur (if even (dit-ma f) (dit-mb f)))
+           (nxt (if even (dit-mb f) (dit-ma f))) (more (fx< (fx+ l 1) nl)) (side (dit-side f)) (q (dit-qkv f))
+           (next (lambda ((st i64)) -> (list Cmd)
+                   (if more
+                       (dit-modulate s f st (fx+ l 1) nxt (dit-emb f))
+                       (list (dit-small s f st (dit-temb f) 2 nxt 2304))))))
+      (flat (list (if side (append (if (fx= l 0) (list (Mark 0 0) (Await 1 0)) nil) (next 1) (list (Mark 1 2))) nil)
+                  (list (linear s (dit-nx f) (fx+ bb 7) q r 3456 1152 1) (dit-attn s f)
+                        (linear s (dit-o f) (fx+ bb 9) q r 1152 1152 1)
+                        (res-adaln (dit-x f) q (+ cur 4608) (+ cur 6912) (+ cur 9216) (dit-nx f) r 256 1152 6912
+                                   (modelconfig-norm-eps (site-mc s)) 6912 128)
+                        (linear s (dit-nx f) (fx+ bb 11) (dit-ff f) r 4608 1152 2)
+                        (linear s (dit-ff f) (fx+ bb 13) q r 1152 4608 1))
+                  (if side (list (Await 0 2)) (next 0))
+                  (list (res-adaln (dit-x f) q (+ cur 11520) nxt (+ nxt 2304) (dit-nx f) r 256 1152 6912 0.000001
+                                   (if more 6912 2304) 128))
+                  (if (and side more) (list (Mark 0 0) (Await 1 0)) nil)))))
+
+  ;; The guided scheduler update. debug keeps the guided epsilon. A DPM step with no use for the history, or that nobody
+  ;; will continue, gets a null pointer for it, except in a graph that serves every step.
+  (def- dit-update ((s Site) (step i64) (idx int) (debug bool)) -> Cmd
+    (let* ((r (site-rc s)) (b (runconfig-batch r)) (dpm (fx= (runconfig-sched r) 2)) (px (ad-ptr s 16))
+           (fixed (= idx 0)) (row (pvec-ref (schedule-rows (site-sc s)) step))
+           (head (list (ArgP (ad-ptr s 14)) (ArgP (ad-ptr s 9)) (ArgP idx) (ArgI step) (ArgF (runconfig-cfg r))
+                       (ArgP (ad-ptr s 2)) (ArgP (ad-ptr s 1))))
+           (hist (if dpm
+                     (list (ArgP (if (and fixed (fx= (row-order row) 1)) 0 px))
+                           (ArgP (if (and fixed (fx= step (fx- (runconfig-num-steps r) 1))) 0 px)))
+                     nil)))
+      (over (if dpm
+                (if debug "ad_step_cfg_dpm2m_debug_kernel" "ad_step_cfg_dpm2m_nodebug_kernel")
+                (if debug "ad_step_cfg_ddim_debug_kernel" "ad_step_cfg_ddim_nodebug_kernel"))
+            (fx* b 4096)
+            (append head hist (list (ArgP (if debug (ad-ptr s 15) 0)) (ArgI b) (ArgI (runconfig-state-dtype r)))))))
+
+  ;; One DiT step over the conditional and unconditional halves.
+  (def dit-step-prog ((s Site) (step i64) (idx int) (apply-p bool) (debug bool)) -> (list Cmd)
+    (let* ((f (dit-of s)) (b2 (dit-b2 f)) (r (fx* b2 256)) (nl (modelconfig-layers (site-mc s))) (ma (dit-ma f)))
+      (flat (list
+              (list (over "ad_dit_patchify_cfg_bf16_kernel" (fx* r 16)
+                          (list (ArgP (ad-ptr s 2)) (ArgP (dit-nx f)) (ArgI (runconfig-batch (site-rc s)))))
+                    (linear s (dit-nx f) 0 (dit-x f) r 1152 16 1)
+                    (over "ad_add_pos_emb_bf16_kernel" (fx* r 1152)
+                          (list (ArgP (dit-x f)) (ArgP (ad-ptr s 8)) (ArgI b2) (ArgI 256) (ArgI 1152)))
+                    (sinusoid (+ (ad-ptr s 9) 1044) idx step nil 0.0 (dit-sin f) 1 1.0))
+              (dit-modulate s f 0 0 ma (dit-temb f))
+              (list (adaln (dit-x f) ma (+ ma 2304) (dit-nx f) r 256 1152 6912 128))
+              (each 0 nl (lambda ((l i64)) -> (list Cmd) (dit-block s f l nl)) nil)
+              (list (linear s (dit-nx f) 4 (dit-qkv f) r 32 1152 1)
+                    (over "ad_dit_unpatchify_to_f32_kernel" (fx* b2 8192)
+                          (list (ArgP (dit-qkv f)) (ArgP (ad-ptr s 14)) (ArgI b2))))
+              (if apply-p (list (dit-update s step idx debug)) nil)))))
+
+  ;; One step of either model.
+  (def step-prog ((s Site) (step i64) (idx int) (apply-p bool) (debug bool)) -> (list Cmd)
+    (if (ad-flux-p (site-mc s)) (flux-step-prog s step idx apply-p) (dit-step-prog s step idx apply-p debug)))
+
+  ;;; ---- VAE decoder ----
+
+  ;; A program and the buffer its result is in.
+  (type Out (pair (list Cmd) int))
+
+  ;; Group norm over 32 groups in three passes, with a SiLU when silu is set.
+  (def- group-norm ((s Site) (x int) (slot i64) (y int) (b i64) (hw i64) (c i64) (silu-p bool)) -> (list Cmd)
+    (let* ((parts (ad-ptr s 41)) (fin (+ parts (fx* b 12288))) (n (fx* (fx* b hw) c)))
+      (append (norm-stats s x b hw c)
+              (list (k1 0 1 (if silu-p "ad_gn_apply_silu_kernel" "ad_gn_apply_nosilu_kernel") (grid256 n) 256 0
+                        (list (ArgP x) (ArgP y) (ArgP fin) (ArgP (w s slot)) (ArgP (w s (fx+ slot 1))) (ArgI b)
+                              (ArgI hw) (ArgI c) (ArgI 32)))))))
+  ;; Its first two passes: partial sums of every group, then the mean and inverse deviation of each.
+  (def- norm-stats ((s Site) (x int) (b i64) (hw i64) (c i64)) -> (list Cmd)
+    (let* ((parts (ad-ptr s 41)) (g (fx* b 32)))
+      (list (k1 0 1 "ad_gn_partials_coalesced32_kernel" g 1024 0
+                  (list (ArgP x) (ArgP parts) (ArgI b) (ArgI hw) (ArgI c) (ArgI 32)))
+            (k1 0 1 "ad_gn_finalize_kernel" g 32 0
+                  (list (ArgP parts) (ArgP (+ parts (fx* b 12288))) (ArgI g) (ArgI 32) (ArgF 0.000001))))))
+
+  ;; A 3x3 convolution of b images from hi x wi x ci to co channels, doubling the image when up is set. scale is 1 or 2.
+  (struct Conv (b i64) (hi i64) (wi i64) (ci i64) (co i64) (scale i64) (slot i64) (beta f64) (im int) (im-bytes i64))
+  ;; Rows y0..y0+sh of n images as patch vectors in im, and their product with the kernel.
+  (def- conv-strip ((s Site) (c Conv) (x int) (y int) (y0 i64) (sh i64) (n i64)) -> (list Cmd)
+    (let* ((wo (fx* (conv-wi c) (conv-scale c))) (pix (fx* (fx* n sh) wo)) (ci (conv-ci c)) (k (fx* 9 ci)))
+      (list (k1 0 1
+                (if (fx= (conv-scale c) 2)
+                    "ad_nhwc_im2col_3x3_strip_up_kernel"
+                    "ad_nhwc_im2col_3x3_strip_noup_kernel")
+                (grid256 (if (fx= (fxand ci 7) 0) (fx* pix (fxshr ci 3)) (fx* pix k))) 256 0
+                (list (ArgP x) (ArgP (conv-im c)) (ArgI (conv-hi c)) (ArgI (conv-wi c)) (ArgI ci) (ArgI y0) (ArgI sh)
+                      (ArgI n)))
+            (Gemm 0
+                  (make-mul 0 (conv-im c) (w s (conv-slot c)) (w s (fx+ (conv-slot c) 1))
+                            (+ y (fx* (fx* (fx* y0 wo) (conv-co c)) 2)) pix (conv-co c) k 1 1.0 (conv-beta c))))))
+  (def- conv-strips ((s Site) (c Conv) (x int) (y int) (y0 i64) (sh i64)) -> (list Cmd)
+    (let ((ho (fx* (conv-hi c) (conv-scale c))))
+      (if (fx>= y0 ho) nil
+        (append (conv-strip s c x y y0 (min2 sh (fx- ho y0)) 1) (conv-strips s c x y (fx+ y0 sh) sh)))))
+  ;; Whole images, several to a pass, when at least two fit the im2col buffer; otherwise strips of one image.
+  (def- conv3x3 ((s Site) (c Conv) (x int) (y int)) -> (list Cmd)
+    (let* ((b (conv-b c)) (ho (fx* (conv-hi c) (conv-scale c))) (wo (fx* (conv-wi c) (conv-scale c)))
+           (row (fx* (fx* wo (conv-ci c)) 18)) (img (fx* ho row)) (cap (conv-im-bytes c))
+           (xb (fx* (fx* (conv-hi c) (conv-wi c)) (fx* (conv-ci c) 2))) (yb (fx* (fx* ho wo) (fx* (conv-co c) 2)))
+           (fit (min2 b (fx/ cap img))))
+      (if (fx>= fit 2)
+          (each 0 (fx/ (fx+ b (fx- fit 1)) fit)
+                (lambda ((i i64)) -> (list Cmd)
+                  (let ((b0 (fx* i fit)))
+                    (conv-strip s c (+ x (fx* b0 xb)) (+ y (fx* b0 yb)) 0 ho (min2 fit (fx- b b0)))))
+                nil)
+          (each 0 b
+                (lambda ((i i64)) -> (list Cmd)
+                  (conv-strips s c (+ x (fx* i xb)) (+ y (fx* i yb)) 0 (min2 ho (max2 1 (fx/ cap row)))))
+                nil))))
+  ;; A plain convolution through the shared im2col buffer.
+  (def- conv-of ((s Site) (b i64) (h i64) (wd i64) (ci i64) (co i64) (slot i64) (beta f64)) -> Conv
+    (make-conv b h wd ci co 1 slot beta (ad-ptr s 39) (ad-size s 39)))
+  ;; The same through a larger idle buffer when im is not 0.
+  (def- conv-via ((c Conv) (im int) (bytes i64)) -> Conv (if (= im 0) c (conv-with-im-bytes (conv-with-im c im) bytes)))
+
+  ;; Capacity of the image buffer p starts, or 0 when p is inside one.
+  (def- buffer-bytes ((s Site) (p int)) -> i64
+    (cond ((= p (ad-ptr s 36)) (ad-size s 36)) ((= p (ad-ptr s 37)) (ad-size s 37)) ((= p (ad-ptr s 38)) (ad-size s 38))
+      (t 0)))
+  (def- apart ((a int) (an i64) (b int) (bn i64)) -> bool (or (<= (+ a an) b) (<= (+ b bn) a)))
+
+  ;; Residual block idx from cur, with alt and res as scratch and im as a spare im2col buffer (0 for none). The second
+  ;; convolution adds to the shortcut: cur itself, or its 1x1 projection in res when the channel count changes. The
+  ;; buffer that is left over then serves as a larger im2col buffer for batches, if nothing live overlaps it.
+  (def- resnet
+      ((s Site) (idx i64) (cur int) (alt int) (res int) (b i64) (h i64) (wd i64) (ci i64) (co i64) (im int) (imb i64))
+      -> Out
+    (let* ((rb (res-base idx)) (hw (fx* h wd)) (same (fx= ci co)) (dst (if same cur res)) (idle (if same res cur))
+           (out (fx* (fx* b hw) (fx* co 2))) (n (if (and (= im 0) (fx> b 1)) (buffer-bytes s idle) 0))
+           (spare (and (fx> n (ad-size s 39)) (apart idle n alt out) (apart idle n dst out))))
+      (cons (flat (list (group-norm s cur rb alt b hw ci t)
+                        (conv3x3 s (conv-via (conv-of s b h wd ci co (fx+ rb 2) 0.0) im imb) alt res)
+                        (group-norm s res (fx+ rb 4) alt b hw co t)
+                        (if same nil (list (linear s cur (fx+ rb 8) res (fx* b hw) co ci 1)))
+                        (conv3x3 s
+                                 (conv-via (conv-of s b h wd co co (fx+ rb 6) 1.0) (if spare idle im)
+                                           (if spare n imb))
+                                 alt dst)))
+            dst)))
+
+  ;; Attention of image i over its s-len pixels at the middle of the decoder: QKV from x into spare, scores and
+  ;; softmax for rows of queries at a time, then the projection added to y.
+  (def- mid-attention ((s Site) (i i64) (x int) (y int) (spare int) (n i64)) -> (list Cmd)
+    (let* ((off (fx* (fx* i n) 1024)) (qkv (ad-ptr s 39)) (k (+ spare (fx* n 1024))) (v (+ spare (fx* n 2048)))
+           (rows (min2 256 n)) (sc (ad-ptr s 40)) (pr (+ sc (fx* (fx* rows n) 4))))
+      (flat (list
+              (list (linear s (+ x off) 2210 qkv n 1536 512 1)
+                    (over "ad_dit_qkv_split_bf16_kernel" (fx* n 512)
+                          (list (ArgP qkv) (ArgP spare) (ArgP k) (ArgP v) (ArgL n) (ArgI 512))))
+              (each 0 (fx/ (fx+ n (fx- rows 1)) rows)
+                    (lambda ((j i64)) -> (list Cmd)
+                      (let* ((q0 (fx* j rows)) (m (min2 rows (fx- n q0))))
+                        (list (Gemm 0 (make-mul 1 (+ spare (fx* q0 1024)) k 0 sc m n 512 0 (inv-sqrt 512) 0.0))
+                              (k1 0 2 "ad_vae_attn_softmax_f32_to_bf16_kernel" m 256 0
+                                    (list (ArgP sc) (ArgP pr) (ArgI m) (ArgI n)))
+                              (Gemm 0 (make-mul 2 pr v 0 (+ qkv (fx* q0 1024)) m 512 n 0 1.0 0.0))))) nil)
+              (list (linear+ s qkv 2212 (+ y off) n 512 512))))))
+
+  ;; The first block at full resolution, 256 to 128 channels. ping holds the input, so the shortcut is projected in two
+  ;; halves through pong, and normalization, SiLU and im2col run as one kernel to spare a buffer.
+  (def- wide-resnet ((s Site) (cur int) (b i64) (h i64) (wd i64)) -> Out
+    (let* ((ping (ad-ptr s 36)) (pong (ad-ptr s 37)) (res (ad-ptr s 38)) (rb (res-base 11)) (hw (fx* h wd))
+           (fin (+ (ad-ptr s 41) (fx* b 12288))) (big (fx> (ad-size s 37) (ad-size s 39)))
+           (im (if big pong (ad-ptr s 39))) (cap (if big (ad-size s 37) (ad-size s 39)))
+           (sh (min2 h (max2 1 (fx/ cap (fx* wd 4608))))) (half (fx* (fx* b (fx/ h 2)) wd)) (full (fx* b hw))
+           (hi (+ ping (fx* full 256))))
+      (cons (flat (list (norm-stats s cur b hw 256)
+                        (each 0 b
+                              (lambda ((i i64)) -> (list Cmd)
+                                (each 0 (fx/ (fx+ h (fx- sh 1)) sh)
+                                      (lambda ((j i64)) -> (list Cmd)
+                                        (let* ((y0 (fx* j sh)) (n (min2 sh (fx- h y0))))
+                                          (list (k1 0 1 "ad_nhwc_im2col_3x3_gn_silu_strip_kernel"
+                                                    (grid256 (fx* (fx* n wd) 32)) 256 0
+                                                    (list (ArgP (+ cur (fx* (fx* i hw) 512)))
+                                                          (ArgP (+ fin (fx* i 256))) (ArgP (w s rb))
+                                                          (ArgP (w s (fx+ rb 1))) (ArgP im) (ArgI h) (ArgI wd)
+                                                          (ArgI 256) (ArgI 32) (ArgI y0) (ArgI n)))
+                                                (linear s im (fx+ rb 2) (+ res (fx* (fx+ (fx* i hw) (fx* y0 wd)) 256))
+                                                        (fx* n wd) 128 2304 1))))
+                                      nil))
+                              nil)
+                        (list (linear s cur (fx+ rb 8) pong half 128 256 1)
+                              (linear s (+ cur (fx* half 512)) (fx+ rb 8) (+ ping (fx* half 256)) (fx- full half) 128
+                                      256 1)
+                              (Copy 0 ping pong (fx* half 256)))
+                        (group-norm s res (fx+ rb 4) hi b hw 128 t)
+                        (conv3x3 s (conv-via (conv-of s b h wd 128 128 (fx+ rb 6) 1.0) (if big pong 0) (ad-size s 37))
+                                 hi ping)))
+            ping)))
+
+  ;; Residual blocks r..3 of up block u.
+  (def- up-resnets ((s Site) (u i64) (r i64) (cur int) (b i64) (h i64) (wd i64) (acc (list Cmd))) -> Out
+    (if (fx>= r 3)
+        (cons acc cur)
+        (let* ((ping (ad-ptr s 36)) (pong (ad-ptr s 37)) (res (ad-ptr s 38)) (co (up-channels u))
+               (ci (if (fx= r 0) (up-channels (fx- u 1)) co)) (idx (fx+ (fx+ 2 (fx* u 3)) r))
+               (big (fx> (ad-size s 37) (ad-size s 39))) (alt (if (= cur ping) res ping))
+               (spare (cond ((not (= cur pong)) pong) ((= alt ping) res) (t ping)))
+               ((o Out)
+                (cond ((and (fx= u 3) (fx= r 0)) (wide-resnet s cur b h wd))
+                      ((fx= u 3)
+                       (resnet s idx cur (+ ping (fx* (fx* b (fx* h wd)) 256)) res b h wd ci co (if big pong 0)
+                               (ad-size s 37)))
+                      (t (resnet s idx cur alt spare b h wd ci co 0 0)))))
+          (up-resnets s u (fx+ r 1) (cdr o) b h wd (append acc (car o))))))
+
+  ;; Up blocks u..4. All but the last double the image with a convolution, which for the largest one reads from pong so
+  ;; its result can go to ping, and patches through whichever buffer is idle when that is larger.
+  (def- up-blocks ((s Site) (u i64) (cur int) (b i64) (h i64) (wd i64) (acc (list Cmd))) -> Out
+    (let ((o (up-resnets s u 0 cur b h wd acc)))
+      (if (fx= u 3)
+          o
+          (let* ((ping (ad-ptr s 36)) (pong (ad-ptr s 37)) (res (ad-ptr s 38)) (co (up-channels u)) (c0 (cdr o))
+                 (last (fx= u 2)) (move (and last (= c0 ping))) (dst (if (and (not last) (= c0 ping)) res ping))
+                 (c1 (if move pong c0)) (idle (if (= c1 res) pong res)) (n (buffer-bytes s idle))
+                 (use (and last (fx> n (ad-size s 39))))
+                 (c (conv-with-scale (conv-of s b h wd co co (up-base u) 0.0) 2)))
+            (up-blocks s (fx+ u 1) dst b (fx* h 2) (fx* wd 2)
+                       (flat (list (car o) (if move (list (Copy 0 pong c0 (fx* (fx* b (fx* h wd)) (fx* co 2)))) nil)
+                                   (conv3x3 s (conv-via c (if use idle 0) n) c1 dst))))))))
+
+  ;; Decodes the live latents into the BF16 image and its RGB bytes.
+  (def vae-prog ((s Site)) -> (list Cmd)
+    (let* ((mc (site-mc s)) (r (site-rc s)) (b (runconfig-batch r)) (hf (runconfig-height r)) (wf (runconfig-width r))
+           (h (fx/ hf 8)) (wd (fx/ wf 8)) (n (fx* h wd)) (ch (modelconfig-latent-ch mc)) (ping (ad-ptr s 36))
+           (pong (ad-ptr s 37)) (res (ad-ptr s 38)) (pq (modelconfig-post-quant mc))
+           (r0 (resnet s 0 res ping pong b h wd 512 512 0 0)) (c1 (cdr r0)) (alt (if (= c1 ping) pong ping))
+           (r1 (resnet s 1 c1 alt (if (= c1 res) pong res) b h wd 512 512 0 0))
+           (up (up-blocks s 0 (cdr r1) b h wd nil)) (last (cdr up)) (nd (if (= last res) ping res)))
+      (flat (list (list (k1 0 1 "ad_vae_inv_latent_f32_nchw_to_nhwc_kernel" (grid256 (fx* (fx* b ch) n)) 256 0
+                            (list (ArgP (ad-ptr s 1)) (ArgP ping) (ArgI b) (ArgI ch) (ArgI h) (ArgI wd)
+                                  (ArgF (f64/ 1.0 (f32 (modelconfig-vae-scale mc))))
+                                  (ArgF (modelconfig-vae-shift mc)))))
+                  (if pq (list (linear s ping 2200 pong (fx* b n) ch ch 1)) nil)
+                  (conv3x3 s (conv-of s b h wd ch 512 2202 0.0) (if pq pong ping) res) (car r0)
+                  (group-norm s c1 2208 alt b n 512 nil)
+                  (each 0 b (lambda ((i i64)) -> (list Cmd) (mid-attention s i alt c1 (if (= c1 res) pong res) n))
+                        nil)
+                  (car r1) (car up) (group-norm s last 2204 nd b (fx* hf wf) 128 t)
+                  (list (k1 0 1 "ad_vae_conv_out_128_to_3_rgb8_kernel"
+                            (min2 (fx/ (fx+ (fx* b (fx* hf wf)) 7) 8) 65535) 256 0
+                            (list (ArgP nd) (ArgP (w s 2206)) (ArgP (w s 2207)) (ArgP (ad-ptr s 42))
+                                  (ArgP (ad-ptr s 13)) (ArgI b) (ArgI hf) (ArgI wf))))))))
+
+  ;;; ---- Text encoders ----
+
+  ;; Attention with 64-wide heads over n tokens, causal for CLIP and with a relative bias table for T5.
+  (def- text-attn
+    ((q int) (k int) (v int) (o int) (bias int) (lut int) (b i64) (nh i64) (n i64) (scale f64) (causal i64)) -> Cmd
+    (k1 0 2 "ad_flash_attn_bf16_d64_kernel" (min2 (fx* (fx* b nh) (fx/ (fx+ n 63) 64)) 65535) 128 32768
+          (list (ArgP q) (ArgP k) (ArgP v) (ArgP o) (ArgP bias) (ArgP lut) (ArgI b) (ArgI nh) (ArgI n) (ArgI n)
+                (ArgI (fx* nh 64)) (ArgF scale) (ArgI causal) (ArgI 0))))
+  (def- split-qkv ((qkv int) (q int) (k int) (v int) (rows i64) (d i64)) -> Cmd
+    (over "ad_dit_qkv_split_bf16_kernel" (fx* rows d)
+          (list (ArgP qkv) (ArgP q) (ArgP k) (ArgP v) (ArgL rows) (ArgI d))))
+  (def- text-ln ((s Site) (x int) (slot i64) (y int) (rows i64)) -> Cmd
+    (k1 0 1 "ad_layernorm_affine_bf16_kernel" rows 256 0
+          (list (ArgP x) (ArgP (w s slot)) (ArgP (w s (fx+ slot 1))) (ArgP y) (ArgL rows) (ArgI 768) (ArgF 0.00001))))
+  (def- text-rms ((s Site) (x int) (slot i64) (y int) (rows i64)) -> Cmd
+    (k1 0 1 "ad_t5_rmsnorm_bf16_kernel" rows 256 0
+          (list (ArgP x) (ArgP (w s slot)) (ArgP y) (ArgL rows) (ArgI 4096) (ArgF 0.000001))))
+
+  ;; CLIP layer i over b rows of 77 tokens.
+  (def- clip-layer ((s Site) (i i64) (b i64)) -> (list Cmd)
+    (let* ((l (clip-base i)) (r (fx* b 77)) (x (ad-ptr s 18)) (qkv (ad-ptr s 19)) (a (ad-ptr s 20)) (q (ad-ptr s 21))
+           (k (+ q (fx* r 1536))) (v (+ k (fx* r 1536))) (f (ad-ptr s 22)) (n (fx* r 3072)))
+      (list (text-ln s x l a r) (linear s a (fx+ l 2) qkv r 2304 768 1) (split-qkv qkv q k v r 768)
+            (text-attn q k v a 0 0 b 12 77 (inv-sqrt 64) 1) (linear+ s a (fx+ l 4) x r 768 768)
+            (text-ln s x (fx+ l 6) a r) (linear s a (fx+ l 8) f r 3072 768 1)
+            (k1 0 1 "ad_quick_gelu_inplace_bf16_kernel" (grid256 n) 256 0 (list (ArgP f) (ArgL n)))
+            (linear+ s f (fx+ l 10) x r 768 3072))))
+  ;; T5 layer i over b rows of n tokens. T5 attention is unscaled and none of its layers has a bias.
+  (def- t5-layer ((s Site) (i i64) (b i64) (n i64)) -> (list Cmd)
+    (let* ((l (t5-base i)) (r (fx* b n)) (x (ad-ptr s 18)) (qkv (ad-ptr s 19)) (a (ad-ptr s 20)) (q (ad-ptr s 21))
+           (k (+ q (fx* r 8192))) (v (ad-ptr s 22)) (m (fx* r 10240)))
+      (list (text-rms s x l a r) (project s a (fx+ l 1) qkv r 12288 4096 0.0) (split-qkv qkv q k v r 4096)
+            (text-attn q k v a (w s 2701) (ad-ptr s 23) b 64 n 1.0 0) (project s a (fx+ l 2) x r 4096 4096 1.0)
+            (text-rms s x (fx+ l 3) a r) (project s a (fx+ l 4) q r 10240 4096 0.0)
+            (project s a (fx+ l 5) v r 10240 4096 0.0)
+            (k1 0 1 "ad_t5_geglu_bf16_kernel" (grid256 m) 256 0 (list (ArgP q) (ArgP v) (ArgL m)))
+            (project s q (fx+ l 6) x r 4096 10240 1.0))))
+
+  ;; Encodes the staged CLIP token ids into the pooled embedding.
+  (def clip-prog ((s Site)) -> (list Cmd)
+    (let* ((b (runconfig-batch (site-rc s))) (ids (ad-ptr s 17)) (x (ad-ptr s 18)) (a (ad-ptr s 20)) (c (fx* b 77)))
+      (flat (list
+              (list (k1 0 1 "ad_clip_embed_bf16_kernel" (grid256 (fx* c 768)) 256 0
+                          (list (ArgP ids) (ArgP (w s 2500)) (ArgP (w s 2501)) (ArgP x) (ArgI b) (ArgI 77) (ArgI 768))))
+              (each 0 12 (lambda ((i i64)) -> (list Cmd) (clip-layer s i b)) nil)
+              (list (text-ln s x 2502 a c)
+                    (k1 0 1 "ad_clip_pool_eos_bf16_kernel" b 256 0
+                          (list (ArgP a) (ArgP ids) (ArgP (ad-ptr s 4)) (ArgI b) (ArgI 77) (ArgI 768)
+                                (ArgI (modelconfig-clip-eos (site-mc s))))))))))
+  ;; Encodes the staged T5 token ids into the sequence embeddings. Warm-up never tunes these products.
+  (def t5-prog ((s Site)) -> (list Cmd)
+    (let* ((b (runconfig-batch (site-rc s))) (n (runconfig-txt-len (site-rc s))) (r (fx* b n)) (x (ad-ptr s 18))
+           (ids (+ (ad-ptr s 17) (fx* b 308))))
+      (flat (list
+              (list (k1 0 1 "ad_build_t5_bucket_lut_kernel" (grid256 (fx- (fx* 2 n) 1)) 256 0
+                          (list (ArgP (ad-ptr s 23)) (ArgI n) (ArgI 32) (ArgI 128)))
+                    (k1 0 1 "ad_t5_embed_bf16_kernel" (grid256 (fx* r 4096)) 256 0
+                          (list (ArgP ids) (ArgP (w s 2700)) (ArgP x) (ArgI b) (ArgI n) (ArgI 4096))))
+              (each 0 24 (lambda ((i i64)) -> (list Cmd) (t5-layer s i b n)) nil)
+              (list (text-rms s x 2702 (ad-ptr s 3) r))))))
+  ;; Both encoders, CLIP first.
+  (def text-prog ((s Site)) -> (list Cmd) (append (clip-prog s) (t5-prog s))))

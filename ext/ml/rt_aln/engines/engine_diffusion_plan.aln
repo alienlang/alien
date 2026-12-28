@@ -1,0 +1,485 @@
+;;; ext/ml/rt_aln/engines/engine_diffusion_plan.aln -- Diffusion configs, the 43-region arena plan and the timestep
+;;; schedules, all pure.
+;;;
+;;; Checkpoint JSON becomes a ModelConfig, a validated run becomes a static arena of 256-byte aligned regions, and the
+;;; scheduler tables come out as the exact bytes the step kernels read. Text, transformer and VAE scratch overlay one
+;;; another, because no two of those phases run at once. A run is validated before its arena is sized, and the accepted
+;;; bounds keep every size below 2^43, so plain fixnum products cannot wrap.
+
+(module engine_diffusion_plan
+  (import ml.math_pure :as mp)
+  (import sjson :as j)
+  (export ModelConfig make-modelconfig modelconfig-arch modelconfig-has-te modelconfig-layers modelconfig-single
+          modelconfig-heads modelconfig-head-dim modelconfig-hidden modelconfig-latent-ch modelconfig-post-quant
+          modelconfig-guidance modelconfig-norm-eps modelconfig-vae-scale modelconfig-vae-shift modelconfig-clip-eos
+          modelconfig-with-layers modelconfig-with-single modelconfig-with-has-te modelconfig-with-heads
+          modelconfig-with-clip-eos modelconfig-with-dynamic ad-flux-p ad-flux-dev ad-dit-xl ad-flux-config
+          ad-dit-config ad-text-eos RunConfig make-runconfig runconfig-height runconfig-width runconfig-batch
+          runconfig-txt-len runconfig-num-steps runconfig-sched runconfig-state-dtype runconfig-use-graph
+          runconfig-deterministic runconfig-cfg runconfig-guidance runconfig-with-use-graph runconfig-with-txt-len
+          runconfig-with-cfg runconfig-with-state-dtype runconfig-with-guidance ad-default-run ad-validate-run
+          SlabRegion make-slabregion slabregion-id slabregion-phase slabregion-offset slabregion-size
+          slabregion-with-size slabregion-with-offset slabregion-with-phase SlabPlan make-slabplan slabplan-regions
+          slabplan-total slabplan-with-regions slabplan-with-total ad-plan-slab ad-region ad-validate-slab-plan
+          ad-stage-bytes ad-latent-elems Row row-ts row-order row-c0 row-c1 row-c2 row-with-ts row-with-alpha
+          row-with-sigma row-with-inv-alpha row-with-sig-alpha row-with-ddim-a row-with-ddim-b row-with-ratio
+          row-with-expm1 row-with-inv-r row-with-c0 row-with-c1 row-with-c2 Schedule schedule-kind schedule-steps
+          schedule-guidance schedule-sigmas schedule-rows schedule-with-guidance schedule-with-sigmas schedule-with-rows
+          ad-build-schedule ad-validate-schedule ad-schedule-bytes ad-align256 f32 f32-ok bf16-bits in-range
+          ad-allowed-model-file)
+
+  ;; A checkpoint's shape. arch is 0 for FLUX.1 and 1 for DiT-XL/2. The last six fields are the FLUX timestep shift.
+  (struct ModelConfig
+    (arch i64) (has-te bool) (layers i64) (single i64) (heads i64) (head-dim i64) (hidden i64) (latent-ch i64)
+    (post-quant bool) (guidance bool) (norm-eps f64) (vae-scale f64) (vae-shift f64) (clip-eos i64)
+    (dynamic bool) (base-seq i64) (max-seq i64) (shift f64) (base-shift f64) (max-shift f64))
+
+  ;; One run. sched is 0 for flow euler, 1 for DDIM and 2 for DPM-Solver++ 2M; state-dtype is 0 for BF16, 1 for f32.
+  (struct RunConfig
+    (height i64) (width i64) (batch i64) (txt-len i64) (num-steps i64) (sched i64) (state-dtype i64) (use-graph bool)
+    (deterministic bool) (cfg f64) (guidance f64))
+
+  ;; One arena region: canonical id, phase mask, offset and size in bytes.
+  (struct SlabRegion (id i64) (phase i64) (offset i64) (size i64))
+
+  ;; A static arena. total covers the largest overlay, not the sum of all three.
+  (struct SlabPlan (regions (list SlabRegion)) (total i64))
+
+  ;; Coefficients of one step: timestep, solver order, alpha, sigma and their quotients, the DDIM pair, then the DPM
+  ;; sigma ratio, alpha * expm1(-h), 1/r and the three f32-state coefficients.
+  (struct Row
+    (ts f64) (order i64) (alpha f64) (sigma f64) (inv-alpha f64) (sig-alpha f64) (ddim-a f64) (ddim-b f64) (ratio f64)
+    (expm1 f64) (inv-r f64) (c0 f64) (c1 f64) (c2 f64))
+
+  ;; A schedule. sigmas has steps + 1 entries for flow euler and is empty for the others.
+  (struct Schedule (kind i64) (steps i64) (guidance f64) (sigmas (pvec f64)) (rows (pvec Row)))
+
+  ;; True for lo <= v <= hi.
+  (def in-range ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+  ;; Larger of two sizes.
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Rounds a byte count of at most 2^60 - 256 up to 256.
+  (def ad-align256 ((n i64)) -> i64 (if (fx<= n 0) 0 (fxand (fx+ n 255) -256)))
+  ;; x rounded once to f32.
+  (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; True when x rounds to a finite f32.
+  (def f32-ok ((x f64)) -> bool (not (fx= (fxand (f64->f32-bits x) 2139095040) 2139095040)))
+  ;; BF16 bits of f32 bits, ties to even.
+  (def bf16-bits ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      32704
+      (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+  ;; Ordered comparisons that a NaN always fails.
+  (def- ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+  (def- le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; f32 arithmetic: each operation rounds once. bf rounds an f32 to BF16.
+  (def- bf ((x f64)) -> f64 (f32-bits->f64 (fxshl (bf16-bits (f64->f32-bits x)) 16)))
+  (def- add ((a f64) (b f64)) -> f64 (f32 (f64+ a b)))
+  (def- sub- ((a f64) (b f64)) -> f64 (f32 (f64- a b)))
+  (def- mul ((a f64) (b f64)) -> f64 (f32 (f64* a b)))
+  (def- div ((a f64) (b f64)) -> f64 (f32 (f64/ a b)))
+  (def- root ((a f64)) -> f64 (f32 (f64sqrt a)))
+
+  ;;; ---- Model configs ----
+
+  ;; True for a FLUX model.
+  (def ad-flux-p ((mc ModelConfig)) -> bool (fx= (modelconfig-arch mc) 0))
+  ;; FLUX.1-dev, with or without its text encoders.
+  (def ad-flux-dev ((has-te bool)) -> ModelConfig
+    (make-modelconfig 0 has-te 19 38 24 128 3072 16 nil t 1.0e-6 0.3611 0.1159 2 t 256 4096 3.0 0.5 1.15))
+  ;; DiT-XL/2 at 256 pixels.
+  (def ad-dit-xl () -> ModelConfig
+    (make-modelconfig 1 nil 28 0 16 72 1152 4 t nil 1.0e-5 0.18215 0.0 2 nil 0 0 1.0 0.0 0.0))
+
+  ;; Typed reads of a config object. Each takes the value a missing or null field stands for; a wrong type, a number
+  ;; outside i32 or a float that overflows f32 gives nil. want marks a field with no default.
+  (def- field ((m (map str any)) (k str)) -> any
+    (let ((v (get-or m k (j/json-null)))) (if (j/json-null-p v) nil v)))
+  (def- int-of ((m (map str any)) (k str) (dflt (? i64))) -> (? i64)
+    (let ((v (field m k)))
+      (cond ((null v) dflt) ((and (fixnump v) (in-range v -2147483648 2147483647)) v) (t nil))))
+  (def- num-of ((m (map str any)) (k str) (dflt f64)) -> (? f64)
+    (let* ((v (field m k)) (x (cond ((null v) dflt) ((fixnump v) (f64 v)) ((f64p v) v) (t nil))))
+      (if (and (f64p x) (f32-ok x)) x nil)))
+  (def- bool-of ((m (map str any)) (k str) (dflt bool)) -> (? sym)
+    (let ((v (field m k)))
+      (cond ((null v) (if dflt 'yes 'no)) ((j/json-true-p v) 'yes) ((j/json-false-p v) 'no) (t nil))))
+  (def- ints-are ((m (map str any)) (k str) (want (vec i64))) -> bool (equal (field m k) want))
+  (def- is ((m (map str any)) (k str) (want i64)) -> bool (equal (int-of m k nil) want))
+
+  ;; A JSON object, or nil.
+  (def- object ((text str)) -> (? (map str any))
+    (let ((r (j/decode text))) (if (and (eq (car r) 'ok) (mapp (cdr r))) (cdr r) nil)))
+
+  ;; The VAE checks both models share: a positive scale whose f32 reciprocal is finite, and the fixed block layout.
+  (def- vae-ok ((v (map str any)) (ch i64) (scale f64)) -> bool
+    (let ((s (num-of v "scaling_factor" scale)))
+      (and (is v "latent_channels" ch) (is v "layers_per_block" 2) (is v "norm_num_groups" 32)
+           (ints-are v "block_out_channels" (vec 128 256 512 512)) (not (null (bool-of v "use_post_quant_conv" t)))
+           (f64p s) (f64> (f32 s) 0.0) (f32-ok (f64/ 1.0 (f32 s))) (f64p (num-of v "shift_factor" 0.0)))))
+
+  ;; True when a scheduler was trained over 1000 timesteps, the default. Both schedules are built for exactly that many.
+  (def- trained-1000 ((s (map str any))) -> bool (equal (int-of s "num_train_timesteps" 1000) 1000))
+
+  ;; The FLUX.1 config of the transformer, vae and scheduler JSON texts, or why the engine cannot run it.
+  (def ad-flux-config ((tf str) (vae str) (sched str) (has-te bool)) -> (or str ModelConfig)
+    (let ((x (object tf)) (v (object vae)) (s (object sched)))
+      (if (or (null x) (null v) (null s))
+          "malformed FLUX config JSON"
+          (let ((nl (int-of x "num_layers" nil)) (ns (int-of x "num_single_layers" nil))
+                (g (bool-of x "guidance_embeds" nil)) (dyn (bool-of s "use_dynamic_shifting" nil))
+                (b0 (int-of s "base_image_seq_len" 256)) (b1 (int-of s "max_image_seq_len" 4096))
+                (sh (num-of s "shift" 1.0)) (lo (num-of s "base_shift" 0.5)) (hi (num-of s "max_shift" 1.15)))
+            (cond ((not (and (fixnump nl) (in-range nl 1 64) (fixnump ns) (in-range ns 0 64)
+                             (is x "num_attention_heads" 24) (is x "attention_head_dim" 128) (is x "in_channels" 64)
+                             (is x "joint_attention_dim" 4096) (is x "pooled_projection_dim" 768)
+                             (equal (int-of x "patch_size" 1) 1) (ints-are x "axes_dims_rope" (vec 16 56 56))
+                             (not (null g))))
+                   "FLUX transformer config mismatch")
+                  ((not (vae-ok v 16 0.3611)) "FLUX vae config mismatch")
+                  ((or (null dyn) (not (fixnump b0)) (not (fixnump b1)) (not (f64p sh)) (not (f64p lo))
+                       (not (f64p hi)))
+                   "FLUX scheduler config invalid")
+                  ((not (trained-1000 s)) "FLUX scheduler needs num_train_timesteps=1000")
+                  ((if (eq dyn 'yes) (or (fx<= b0 0) (fx<= b1 b0)) (or (f64< sh 1.0) (f64> sh 64.0)))
+                   "FLUX scheduler config invalid")
+                  (t (make-modelconfig 0 has-te nl ns 24 128 3072 16 (eq (bool-of v "use_post_quant_conv" t) 'yes)
+                                       (eq g 'yes) 1.0e-6 (or (num-of v "scaling_factor" 0.3611) 1.0)
+                                       (or (num-of v "shift_factor" 0.0) 0.0) 2 (eq dyn 'yes) b0 b1 sh lo hi)))))))
+
+  ;; The DiT-XL/2 config of its three JSON texts, or why the engine cannot run it.
+  (def ad-dit-config ((tf str) (vae str) (sched str)) -> (or str ModelConfig)
+    (let ((x (object tf)) (v (object vae)) (s (object sched)))
+      (if (or (null x) (null v) (null s))
+          "malformed DiT config JSON"
+          (let ((nl (int-of x "num_layers" nil)) (eps (num-of x "norm_eps" 0.00001)))
+            (cond ((not (and (fixnump nl) (in-range nl 1 64) (is x "num_attention_heads" 16)
+                             (is x "attention_head_dim" 72) (is x "in_channels" 4) (is x "out_channels" 8)
+                             (is x "patch_size" 2) (is x "sample_size" 32) (is x "num_embeds_ada_norm" 1000)
+                             (f64p eps) (f64> (f32 eps) 0.0)))
+                   "DiT transformer config mismatch")
+                  ((not (vae-ok v 4 0.18215)) "DiT vae config mismatch")
+                  ((not (trained-1000 s)) "DiT scheduler needs num_train_timesteps=1000")
+                  (t (make-modelconfig 1 nil nl 0 16 72 1152 4 (eq (bool-of v "use_post_quant_conv" t) 'yes) nil eps
+                                       (or (num-of v "scaling_factor" 0.18215) 1.0)
+                                       (or (num-of v "shift_factor" 0.0) 0.0) 2 nil 0 0 1.0 0.0 0.0)))))))
+
+  ;; The end token of a CLIP-L config beside a matching T5-XXL config, or nil when either has another shape.
+  (def ad-text-eos ((clip str) (t5 str)) -> (? i64)
+    (let ((c (object clip)) (x (object t5)))
+      (if (and (not (null c)) (not (null x)) (is c "vocab_size" 49408) (is c "hidden_size" 768)
+               (is c "num_hidden_layers" 12) (is c "num_attention_heads" 12) (is c "max_position_embeddings" 77)
+               (is x "vocab_size" 32128) (is x "d_model" 4096) (is x "d_ff" 10240) (is x "num_layers" 24)
+               (is x "num_heads" 64) (equal (int-of x "relative_attention_num_buckets" 32) 32))
+        (int-of c "eos_token_id" 2)
+        nil)))
+
+  ;;; ---- Runs ----
+
+  ;; A run with graphs, f32 state and 512 text tokens (none for DiT). milli is the guidance or CFG scale in thousandths.
+  (def ad-default-run ((mc ModelConfig) (batch i64) (h i64) (w i64) (steps i64) (sched i64) (milli i64)) -> RunConfig
+    (let ((x (f64/ (f64 milli) 1000.0)))
+      (if (ad-flux-p mc) (make-runconfig h w batch 512 steps sched 1 t nil 1.0 x)
+        (make-runconfig h w batch 0 steps sched 1 t nil x 0.0))))
+
+  ;; "" for a run the engine supports, else the first problem. These bounds are what makes the size arithmetic exact.
+  (def ad-validate-run ((mc ModelConfig) (rc RunConfig)) -> str
+    (let ((h (runconfig-height rc)) (w (runconfig-width rc)) (fl (ad-flux-p mc)))
+      (cond
+        ((not (in-range (modelconfig-arch mc) 0 1)) "invalid architecture")
+        ((not (and (in-range (modelconfig-layers mc) 1 64) (in-range (modelconfig-single mc) 0 64)
+                   (fx= (modelconfig-heads mc) (if fl 24 16)) (fx= (modelconfig-head-dim mc) (if fl 128 72))
+                   (fx= (modelconfig-hidden mc) (if fl 3072 1152)) (fx= (modelconfig-latent-ch mc) (if fl 16 4))))
+         "invalid model topology")
+        ((not (in-range (runconfig-state-dtype rc) 0 1)) "invalid state dtype")
+        ((not (and (in-range (runconfig-batch rc) 1 16) (in-range (runconfig-num-steps rc) 1 256)))
+         "batch or steps out of bounds")
+        ((and fl (not (fx= (runconfig-sched rc) 0))) "FLUX requires flow euler")
+        ((and fl (not (and (in-range h 64 2048) (in-range w 64 2048) (fx= (fxand h 15) 0) (fx= (fxand w 15) 0))))
+         "FLUX resolution out of bounds")
+        ;; Any finite guidance is allowed, negative too. A NaN isn't finite.
+        ((and fl (not (and (in-range (runconfig-txt-len rc) 1 512) (f32-ok (f64* 1000.0 (runconfig-guidance rc))))))
+         "FLUX text length or guidance invalid")
+        ((and fl (modelconfig-dynamic mc) (not (mu-ok (shift-mu mc rc)))) "FLUX dynamic shift out of range")
+        (fl "")
+        ((not (in-range (runconfig-sched rc) 1 2)) "DiT requires DDIM or DPM2M")
+        ((not (and (fx= h 256) (fx= w 256))) "DiT requires 256x256")
+        ;; DiT has no text. Its text length is ignored, as the reference ignores it, but must still be a possible one.
+        ((modelconfig-has-te mc) "DiT has no text encoders")
+        ((not (in-range (runconfig-txt-len rc) 0 512)) "DiT text length out of bounds")
+        ((not (and (f64> (f32 (runconfig-cfg rc)) 1.0) (f32-ok (runconfig-cfg rc)))) "DiT CFG must exceed 1.0")
+        (t ""))))
+  (def- mu-ok ((mu f64)) -> bool (and (ge mu -4.0) (le mu 4.0)))
+  ;; The FLUX resolution shift, linear in the image sequence length.
+  (def- shift-mu ((mc ModelConfig) (rc RunConfig)) -> f64
+    (let* ((seq (fx* (fx/ (runconfig-height rc) 16) (fx/ (runconfig-width rc) 16)))
+           (m (f64/ (f64- (modelconfig-max-shift mc) (modelconfig-base-shift mc))
+                    (f64 (fx- (modelconfig-max-seq mc) (modelconfig-base-seq mc))))))
+      (f64+ (f64* (f64 seq) m) (f64- (modelconfig-base-shift mc) (f64* m (f64 (modelconfig-base-seq mc)))))))
+
+  ;; Latent elements of a run.
+  (def ad-latent-elems ((mc ModelConfig) (rc RunConfig)) -> i64
+    (fx* (fx* (runconfig-batch rc) (modelconfig-latent-ch mc))
+         (fx* (fx/ (runconfig-height rc) 8) (fx/ (runconfig-width rc) 8))))
+  ;; Pinned staging a run needs: its largest upload or readback, and at least 16 MiB. DiT moves no text.
+  (def ad-stage-bytes ((mc ModelConfig) (rc RunConfig)) -> i64
+    (let ((b (runconfig-batch rc)) (st (if (ad-flux-p mc) (runconfig-txt-len rc) 0)))
+      (max2 16777216 (max2 (fx* (fx* b (runconfig-height rc)) (fx* (runconfig-width rc) 12))
+                           (fx* (fx* b st) 16384)))))
+
+  ;;; ---- Arena ----
+
+  ;; Places (id phase size) specs from cursor on, newest region first.
+  (def- place ((cursor i64) (specs (list (list i64))) (acc (list SlabRegion))) -> (pair (list SlabRegion) i64)
+    (if (null specs)
+      (cons acc cursor)
+      (let ((s (car specs)))
+        (place (fx+ cursor (ad-align256 (nth 2 s))) (cdr specs)
+               (cons (make-slabregion (nth 0 s) (nth 1 s) cursor (nth 2 s)) acc)))))
+
+  ;; Regions 0..16 live through every phase: latents, conditioning, rotary tables, schedule, GEMM workspace and outputs.
+  (def- persist-specs ((mc ModelConfig) (rc RunConfig)) -> (list (list i64))
+    (let* ((fl (ad-flux-p mc)) (b (runconfig-batch rc)) (h (runconfig-height rc)) (w (runconfig-width rc))
+           (st (runconfig-txt-len rc)) (lat (ad-latent-elems mc rc)) (tok (fx* (fx/ h 16) (fx/ w 16)))
+           (rope (if fl (fx* (fx+ tok st) 256) 0)))
+      (list (list 0 7 (fx* lat 4)) (list 1 7 (fx* lat 4)) (list 2 7 (fx* lat 2))
+            (list 3 7 (if fl (fx* (fx* b st) 8192) 0)) (list 4 7 (if fl (fx* b 1536) 0)) (list 5 7 (if fl 0 (fx* b 8)))
+            (list 6 7 rope) (list 7 7 rope) (list 8 7 (if fl 0 (fx* tok 2304))) (list 9 7 15384) (list 10 7 256)
+            (list 11 7 33554432) (list 12 7 16777216) (list 13 7 (fx* (fx* b h) (fx* w 3)))
+            (list 14 7 (if fl (fx* lat 4) (fx* lat 16))) (list 15 7 (if fl 0 (fx* lat 4)))
+            (list 16 7 (if (fx= (runconfig-sched rc) 2) (fx* lat 4) 0)))))
+  ;; Regions 17..23: token ids, hidden states, QKV, attention output, two MLP buffers and the T5 bucket table.
+  (def- text-specs ((mc ModelConfig) (rc RunConfig)) -> (list (list i64))
+    (let* ((b (runconfig-batch rc)) (st (runconfig-txt-len rc)) (on (if (modelconfig-has-te mc) b 0))
+           (n (fx* on (max2 77 st))))
+      (list (list 17 1 (fx* on (fx* (fx+ 77 st) 4))) (list 18 1 (fx* n 8192)) (list 19 1 (fx* n 24576))
+            (list 20 1 (fx* n 8192)) (list 21 1 (fx* n 20480)) (list 22 1 (fx* n 20480))
+            (list 23 1 (if (fx= on 0) 0 (fx* 2 st))))))
+  ;; Regions 24..35: the token streams, joint and norm buffers, QKV, packed heads, MLP scratch and modulation.
+  (def- xform-specs ((mc ModelConfig) (rc RunConfig)) -> (list (list i64))
+    (let* ((fl (ad-flux-p mc)) (b (fx* (if fl 1 2) (runconfig-batch rc))) (d2 (fx* 2 (modelconfig-hidden mc)))
+           (img (fx* b (fx* (fx/ (runconfig-height rc) 16) (fx/ (runconfig-width rc) 16))))
+           (txt (if fl (fx* b (runconfig-txt-len rc)) 0)) (x (fx* img d2)) (tot (fx* (fx+ img txt) d2)))
+      (list (list 24 2 (fx* txt d2)) (list 25 2 x) (list 26 2 tot) (list 27 2 tot) (list 28 2 (fx* 3 tot))
+            (list 29 2 tot) (list 30 2 tot) (list 31 2 tot) (list 32 2 (if fl (fx* 3 tot) x)) (list 33 2 (fx* 4 tot))
+            (list 34 2 (fx* b (fx* (if fl 12 6) d2))) (list 35 2 (fx* b d2)))))
+  ;; Regions 36..42: three image buffers, im2col, attention scratch, group norm statistics and the decoded image.
+  (def- vae-specs ((rc RunConfig)) -> (list (list i64))
+    (let* ((px (fx* (runconfig-batch rc) (fx* (runconfig-height rc) (runconfig-width rc))))
+           (s (fx* (fx/ (runconfig-height rc) 8) (fx/ (runconfig-width rc) 8))))
+      (list (list 36 4 (fx* px 512)) (list 37 4 (fx* px 256)) (list 38 4 (fx* px 256))
+            (list 39 4 (max2 50331648 (fx* s 3072))) (list 40 4 (fx* (if (fx< s 256) s 256) (fx* s 6)))
+            (list 41 4 4194304) (list 42 4 (fx* px 6)))))
+
+  ;; The arena of a run, or an empty plan when ad-validate-run refuses it.
+  (def ad-plan-slab ((mc ModelConfig) (rc RunConfig)) -> SlabPlan
+    (if (not (equal (ad-validate-run mc rc) ""))
+      (make-slabplan nil 0)
+      (let* ((p (place 0 (persist-specs mc rc) nil)) (base (cdr p)) (a (place base (text-specs mc rc) (car p)))
+             (x (place base (xform-specs mc rc) (car a))) (v (place base (vae-specs rc) (car x))))
+        (make-slabplan (reverse (car v)) (max2 (cdr a) (max2 (cdr x) (cdr v)))))))
+
+  ;; Region rid of a plan, or an empty one.
+  (def ad-region ((plan SlabPlan) (rid i64)) -> SlabRegion (region-go (slabplan-regions plan) rid))
+  (def- region-go ((rs (list SlabRegion)) (rid i64)) -> SlabRegion
+    (cond ((null rs) (make-slabregion rid 0 0 0)) ((fx= (slabregion-id (car rs)) rid) (car rs))
+          (t (region-go (cdr rs) rid))))
+
+  (def- end-of ((r SlabRegion)) -> i64 (fx+ (slabregion-offset r) (slabregion-size r)))
+  (def- max-end ((rs (list SlabRegion)) (m i64)) -> i64 (if (null rs) m (max-end (cdr rs) (max2 m (end-of (car rs))))))
+  ;; True when r shares no byte with a region of rs that lives in one of its phases.
+  (def- clear-of ((r SlabRegion) (rs (list SlabRegion))) -> bool
+    (or (null rs)
+        (and (or (fx= (fxand (slabregion-phase r) (slabregion-phase (car rs))) 0) (fx= (slabregion-size (car rs)) 0)
+                 (fx<= (end-of r) (slabregion-offset (car rs))) (fx<= (end-of (car rs)) (slabregion-offset r)))
+             (clear-of r (cdr rs)))))
+  (def- disjoint ((rs (list SlabRegion))) -> bool
+    (or (null rs) (and (or (fx= (slabregion-size (car rs)) 0) (clear-of (car rs) (cdr rs))) (disjoint (cdr rs)))))
+  ;; Checks regions 0..42 in order against the sizes the run needs.
+  (def- regions-fault ((rs (list SlabRegion)) (need (list SlabRegion)) (rid i64)) -> str
+    (cond
+      ((or (null rs) (null need)) (if (and (fx= rid 43) (null rs)) "" "plan must carry regions 0..42 once, in order"))
+      (t
+       (let* ((r (car rs)) (q (car need)) (off (slabregion-offset r)) (size (slabregion-size r)) (top 1099511627776))
+         (cond
+           ((not (fx= (slabregion-id r) rid)) "plan must carry regions 0..42 once, in order")
+           ((not (fx= (slabregion-phase r) (slabregion-phase q))) (cat "region " (str rid) " has the wrong phase"))
+           ((not (and (in-range off 0 (fx* 8 top)) (in-range size 0 (fx* 8 top)) (fx= (fxand off 255) 0)))
+            (cat "region " (str rid) " is misaligned or out of range"))
+           ((if (fx= (slabregion-size q) 0) (not (fx= size 0)) (fx< size (slabregion-size q)))
+            (cat "region " (str rid) " has the wrong size"))
+           (t (regions-fault (cdr rs) (cdr need) (fx+ rid 1))))))))
+
+  ;; "" when plan can hold the run beside weights bytes of weights within vram, else the first problem. Only the last
+  ;; check mentions VRAM.
+  (def ad-validate-slab-plan ((mc ModelConfig) (rc RunConfig) (plan SlabPlan) (weights int) (vram int)) -> str
+    (let ((bad (ad-validate-run mc rc)))
+      (if (not (equal bad ""))
+        bad
+        (let* ((rs (slabplan-regions plan)) (f (regions-fault rs (slabplan-regions (ad-plan-slab mc rc)) 0)))
+          (cond
+            ((not (equal f "")) f)
+            ((not (disjoint rs)) "regions overlap inside a phase")
+            ((not (fx= (slabplan-total plan) (ad-align256 (max-end rs 0)))) "total work bytes don't match the regions")
+            ((or (< weights 0) (<= vram 0)) "invalid budget or weight bytes")
+            ((> (+ weights (slabplan-total plan)) vram) "weights plus work exceed the VRAM budget")
+            (t ""))))))
+
+  ;;; ---- Schedules ----
+
+  (def- no-rows () -> (pvec Row) (pvec-empty))
+  (def- plain-row ((ts f64)) -> Row (make-row ts 1 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; FLUX sigmas and timesteps, each operation rounded as the reference rounds it.
+  (def- flux-go ((mc ModelConfig) (i i64) (n i64) (emu f64) (sig (pvec f64)) (rows (pvec Row))) ->
+    (pair (pvec f64) (pvec Row))
+    (if (fx>= i n)
+      (cons (pvec-push sig 0.0) rows)
+      (let* ((ti (f32 (f64- 1.0 (f64/ (f64 i) (f64 n))))) (sh (f32 (modelconfig-shift mc)))
+             (s (cond ((fx= i 0) 1.0) ((modelconfig-dynamic mc) (div emu (add emu (sub- (div 1.0 ti) 1.0))))
+                  (t (div (mul sh ti) (add 1.0 (mul (f32 (f64- (modelconfig-shift mc) 1.0)) ti))))))
+             (ts (bf (mul (bf (div (bf (mul s 1000.0)) 1000.0)) 1000.0))))
+        (flux-go mc (fx+ i 1) n emu (pvec-push sig s) (pvec-push rows (plain-row ts))))))
+
+  ;; Cumulative alphas of the linear beta schedule over 1000 training steps, accumulated in f64.
+  (def- alpha-bar ((i i64) (acc f64) (out (pvec f64))) -> (pvec f64)
+    (if (fx>= i 1000)
+      out
+      (let* ((lo (f32 0.0001)) (hi (f32 0.02)) (dt (div (sub- hi lo) 999.0))
+             (beta (if (fx< i 500) (add lo (mul (f64 i) dt)) (sub- hi (mul (f64 (fx- 999 i)) dt))))
+             (next (f64* acc (sub- 1.0 beta))))
+        (alpha-bar (fx+ i 1) next (pvec-push out (f32 next))))))
+
+  ;; DDIM rows with leading spacing and a final alpha of one.
+  (def- ddim-go ((i i64) (n i64) (ab (pvec f64)) (rows (pvec Row))) -> (pvec Row)
+    (if (fx>= i n)
+        rows
+        (let* ((gap (fx/ 1000 n)) (cur (fx* (fx- (fx- n 1) i) gap)) (prev (fx- cur gap)) (x (pvec-ref ab cur))
+               (y (if (fx>= prev 0) (pvec-ref ab prev) 1.0)) (a (root x)) (s (root (sub- 1.0 x))))
+          (ddim-go (fx+ i 1) n ab
+                   (pvec-push rows
+                              (make-row (f64 cur) 1 a s (div 1.0 a) (div s a) (root y) (root (sub- 1.0 y)) 0.0 0.0 0.0
+                                        0.0 0.0 0.0))))))
+
+  ;; Nearest integer of a nonnegative value, halves to even.
+  (def- rint ((x f64)) -> i64
+    (let* ((lo (f64->int x)) (frac (f64- x (f64 lo))))
+      (cond ((f64< frac 0.5) lo) ((f64> frac 0.5) (fx+ lo 1)) (t (fx+ lo (fxand lo 1))))))
+  ;; DPM timestep i of n, spaced evenly over 0..999.
+  (def- dpm-ts ((i i64) (n i64)) -> i64
+    (if (fx= i 0) 999 (rint (f64* (f64 (fx- n i)) (f64/ 999.0 (f64 n))))))
+  ;; Alpha and sigma at step i, or at the end for i = n.
+  (def- dpm-as ((i i64) (n i64) (ab (pvec f64))) -> (pair f64 f64)
+    (let* ((v (if (fx>= i n) 1.0 (pvec-ref ab (dpm-ts i n)))) (raw (root (div (sub- 1.0 v) v)))
+           (a (div 1.0 (root (add (mul raw raw) 1.0)))))
+      (cons a (mul raw a))))
+  (def- log-snr ((as (pair f64 f64))) -> f64 (sub- (f32 (mp/log (car as))) (f32 (mp/log (cdr as)))))
+
+  ;; DPM-Solver++ 2M rows. The last step is first order with a zero sigma, so its logarithm is never taken.
+  (def- dpm-go ((i i64) (n i64) (ab (pvec f64)) (prev-h f64) (rows (pvec Row))) -> (pvec Row)
+    (if (fx>= i n)
+      rows
+      (let* ((c (dpm-as i n ab)) (a (car c)) (s (cdr c)) (ts (f64 (dpm-ts i n))) (ia (div 1.0 a)) (sa (div s a)))
+        (if (fx= i (fx- n 1))
+          (pvec-push rows (make-row ts 1 a s ia sa 0.0 0.0 0.0 -1.0 0.0 0.0 1.0 0.0))
+          (let* ((e (dpm-as (fx+ i 1) n ab)) (h (sub- (log-snr e) (log-snr c))) (two (fx> i 0)) (ratio (div (cdr e) s))
+                 (ae (mul (car e) (sub- (f32 (mp/exp (f64- 0.0 h))) 1.0)))
+                 (ir (if two (div 1.0 (div prev-h h)) 0.0)) (neg (f64- 0.0 ae)))
+            (dpm-go (fx+ i 1) n ab h
+                    (pvec-push rows
+                               (make-row ts (if two 2 1) a s ia sa 0.0 0.0 ratio ae ir ratio
+                                         (if two (mul neg (add 1.0 (mul 0.5 ir))) neg)
+                                         (if two (mul ae (mul 0.5 ir)) 0.0)))))))))
+
+  ;; The schedule of a run, or one with no rows when ad-validate-run refuses it.
+  (def ad-build-schedule ((mc ModelConfig) (rc RunConfig)) -> Schedule
+    (let ((n (runconfig-num-steps rc)) (k (runconfig-sched rc)))
+      (cond ((not (equal (ad-validate-run mc rc) "")) (make-schedule k 0 0.0 (pvec-empty) (no-rows)))
+            ((fx= k 0)
+             (let ((p (flux-go mc 0 n (if (modelconfig-dynamic mc) (f32 (mp/exp (shift-mu mc rc))) 1.0) (pvec-empty)
+                               (no-rows))))
+               (make-schedule 0 n (bf (mul (bf (f32 (runconfig-guidance rc))) 1000.0)) (car p) (cdr p))))
+            ((fx= k 1) (make-schedule 1 n 0.0 (pvec-empty) (ddim-go 0 n (alpha-bar 0 1.0 (pvec-empty)) (no-rows))))
+            (t (make-schedule 2 n 0.0 (pvec-empty) (dpm-go 0 n (alpha-bar 0 1.0 (pvec-empty)) 0.0 (no-rows)))))))
+
+  ;; True when flow sigmas fall strictly from at most 1 to exactly 0.
+  (def- sigmas-ok ((s (pvec f64)) (i i64) (n i64)) -> bool
+    (let ((v (pvec-ref s i)))
+      (if (fx= i n)
+        (f64= v 0.0)
+        (and (le v 1.0) (f64< (pvec-ref s (fx+ i 1)) v) (sigmas-ok s (fx+ i 1) n)))))
+  ;; True when every coefficient of rows i..n is finite as f32, which a NaN is not.
+  (def- finite-rows ((rows (pvec Row)) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((r (pvec-ref rows i)))
+          (and (f32-ok (row-ts r)) (f32-ok (row-alpha r)) (f32-ok (row-sigma r)) (f32-ok (row-inv-alpha r))
+               (f32-ok (row-sig-alpha r)) (f32-ok (row-ddim-a r)) (f32-ok (row-ddim-b r)) (f32-ok (row-ratio r))
+               (f32-ok (row-expm1 r)) (f32-ok (row-inv-r r)) (f32-ok (row-c0 r)) (f32-ok (row-c1 r))
+               (f32-ok (row-c2 r)) (finite-rows rows (fx+ i 1) n)))))
+  ;; True when timesteps fall strictly within 0..999 and the solver orders are canonical.
+  (def- rows-ok ((sc Schedule) (i i64) (above f64)) -> bool
+    (let ((n (schedule-steps sc)))
+      (or (fx>= i n)
+          (let* ((r (pvec-ref (schedule-rows sc) i)) (two (and (fx= (schedule-kind sc) 2) (fx> i 0) (fx< i (fx- n 1)))))
+            (and (ge (row-ts r) 0.0) (f64< (row-ts r) above) (f64> (row-alpha r) 0.0) (le (row-alpha r) 1.0)
+                 (fx= (row-order r) (if two 2 1)) (rows-ok sc (fx+ i 1) (row-ts r)))))))
+
+  ;; "" when sc is a usable schedule for the run, else the problem.
+  (def ad-validate-schedule ((mc ModelConfig) (rc RunConfig) (sc Schedule)) -> str
+    (let* ((bad (ad-validate-run mc rc)) (n (runconfig-num-steps rc)) (k (runconfig-sched rc)) (last (fx- n 1)))
+      (cond ((not (equal bad "")) bad)
+            ((not (and (fx= (schedule-steps sc) n) (fx= (schedule-kind sc) k) (fx= (pvec-len (schedule-rows sc)) n)
+                       (fx= (pvec-len (schedule-sigmas sc)) (if (fx= k 0) (fx+ n 1) 0))))
+             "schedule doesn't match the run")
+            ((not (and (f32-ok (schedule-guidance sc)) (finite-rows (schedule-rows sc) 0 n)))
+             "schedule holds a value that isn't finite")
+            ((fx= k 0) (if (sigmas-ok (schedule-sigmas sc) 0 n) "" "invalid flow euler sigmas"))
+            ((not (rows-ok sc 0 1000.0)) "invalid DDIM or DPM2M schedule") ((fx= k 1) "")
+            (t (let ((r (pvec-ref (schedule-rows sc) last)))
+                 (if (and (f64= (row-c0 r) 0.0) (f64= (row-c1 r) 1.0) (f64= (row-c2 r) 0.0))
+                     ""
+                     "invalid final DPM2M step"))))))
+
+  ;; One 256-entry column of f32 words, zero past the last step.
+  (def- column ((sc Schedule) (f (fn (Row) f64)) (i i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i 256)
+        out
+        (column sc f (fx+ i 1)
+                (strbuf-push-u32! out
+                                  (if (fx< i (schedule-steps sc))
+                                      (f64->f32-bits (f (pvec-ref (schedule-rows sc) i)))
+                                      0)))))
+  (def- columns ((sc Schedule) (fs (list (fn (Row) f64))) (out !strbuf)) -> !strbuf
+    (if (null fs) out (columns sc (cdr fs) (column sc (car fs) 0 out))))
+  (def- sigma-words ((s (pvec f64)) (i i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i 257) out
+      (sigma-words s (fx+ i 1) (strbuf-push-u32! out (if (fx< i (pvec-len s)) (f64->f32-bits (pvec-ref s i)) 0)))))
+  (def- order-words ((sc Schedule) (i i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i 256)
+        out
+        (order-words sc (fx+ i 1)
+                     (strbuf-push-u32! out
+                                       (if (fx< i (schedule-steps sc))
+                                           (row-order (pvec-ref (schedule-rows sc) i))
+                                           0)))))
+
+  ;; The 15384-byte table block the step kernels index: header, sigmas, timesteps, orders, the twelve coefficient
+  ;; columns and the guidance scalar.
+  (def ad-schedule-bytes ((sc Schedule)) -> str
+    (let* (((h !strbuf) (strbuf-push-u32! (strbuf-new 15400) 1)) ((h !strbuf) (strbuf-push-u32! h (schedule-steps sc)))
+           ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! h (schedule-kind sc)) 0))
+           ((h !strbuf) (column sc row-ts 0 (sigma-words (schedule-sigmas sc) 0 h)))
+           ((h !strbuf) (columns sc
+                       (list row-alpha row-sigma row-inv-alpha row-sig-alpha row-ddim-a row-ddim-b row-ratio row-expm1
+                             row-inv-r row-c0 row-c1 row-c2)
+                       (order-words sc 0 h))))
+      (strbuf-to-str (strbuf-push-u32! h (f64->f32-bits (schedule-guidance sc))))))
+
+  ;;; ---- Model files ----
+
+  ;; The tokenizer files a caller may read. Every other name, and so every path that leaves the directory, is refused.
+  (def ad-allowed-model-file ((dir str) (leaf str)) -> bool
+    (let ((shared (or (equal leaf "tokenizer_config.json") (equal leaf "special_tokens_map.json"))))
+      (case dir
+        ("tokenizer" (or shared (equal leaf "vocab.json") (equal leaf "merges.txt")))
+        ("tokenizer_2" (or shared (equal leaf "tokenizer.json") (equal leaf "spiece.model"))) (else nil)))))

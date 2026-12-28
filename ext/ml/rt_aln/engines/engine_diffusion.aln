@@ -1,0 +1,1157 @@
+;;; ext/ml/rt_aln/engines/engine_diffusion.aln -- FLUX.1 and DiT-XL/2 diffusion engine behind the 32 DIFFUSION_* verbs.
+;;;
+;;; A session owns a GPU driver and its engines. Every call takes a session and returns (reply . session), where a reply
+;;; carries a status code of the C contract. The driver comes in as a value of any type with the Drv trait, so a mock
+;;; keeps the engine pure and a CUDA driver makes it !ffi; nothing here stores a callback.
+;;;
+;;; An engine is unprepared, ready or failed. A sticky CUresult from any op, a failed drain or a failed context pop
+;;; makes it failed for good. From that op on nothing reaches the driver for it, except the pop that gives the calling
+;;; thread its own context back: the call answers -5, as does every later one, and destroying the engine only forgets
+;;; it, because its memory may still be in use. An engine whose context cannot be entered is forgotten the same way.
+;;; Any other failure is reported too. It drains both streams, leaves the
+;;; outputs of that call invalid and the engine usable, and whatever could not be released stays owned until a release
+;;; succeeds.
+
+(module engine_diffusion
+  (import engine_diffusion_plan)
+  (import engine_diffusion_gpu)
+  (import engine_diffusion_weights)
+  (import engine_diffusion_ops)
+  (import macros :only (->))
+  (import ml.math_pure :as mp)
+  (import str :as s)
+  (import diffusion_ptx_all :as dptx)
+  (export Reply reply-rc reply-text RtErr rterr-code rterr-rc rterr-msg Graph graph-exec graph-nodes Engine engine-state
+          engine-mc engine-site engine-weight-bytes engine-work-bytes engine-stage engine-work engine-slots
+          engine-dpm-step engine-tuned engine-error engine-e2e engine-step engine-vae engine-gpu Sess diffusion-session
+          sess-drv sess-with-drv sess-engines sess-error diffusion-engine diffusion-ptx diffusion-create
+          diffusion-destroy diffusion-prepare diffusion-encode-text diffusion-load-cond diffusion-set-latents
+          diffusion-set-classes diffusion-set-step diffusion-run-e2e diffusion-run-step diffusion-run-vae
+          diffusion-copy-out diffusion-slot-bytes diffusion-stat-i64 diffusion-stat-f64 diffusion-config-line
+          diffusion-pos-embed diffusion-alloc-family diffusion-gate-record diffusion-verbs diffusion-dispatch
+          diffusion-dispatch-verb)
+
+  ;; Outcome of a call: 0 with a payload, or a negative status of the C contract with a message. -1 is a bad argument,
+  ;; -2 an I/O error, -3 a bad tensor file, -4 out of memory, -5 a CUDA failure, -6 a graph failure, -7 unsupported and
+  ;; -8 a call the engine's state does not allow.
+  (struct Reply (rc i64) (text str))
+  (def- ok ((text str)) -> Reply (make-reply 0 text))
+  ;; Error payload of a dispatched verb: contract name, status and message.
+  (struct RtErr (code str) (rc i64) (msg str))
+
+  ;; What a failed engine answers.
+  (def- failed-text () -> str "engine is in terminal FAILED state")
+
+  ;; An executable graph and its node count; exec 0 is no graph.
+  (struct Graph (exec int) (nodes i64))
+  (def- no-graph () -> Graph (make-graph 0 0))
+
+  ;; One engine. state is 0 unprepared, 1 ready and 2 failed. slots has a bit per valid output (latents, model output,
+  ;; guided epsilon, DPM history, prompt and pooled embeddings, image, RGB); conds has 1 for z0, 2 for text and 4 for
+  ;; classes. dpm-step is the step the DPM history belongs to. ms holds the statistics 100..107. captured is a recorded
+  ;; graph that has not been deleted yet, or 0.
+  (struct Engine
+    (dir str) (mc ModelConfig) (vram int) (state i64) (ctx int) (dev int) (gpu Gpu) (stage-ev int) (t0 int) (t1 int)
+    (slab int) (weight-bytes i64) (weights (map i64 int)) (sm90 bool) (work int) (work-bytes i64) (stage int)
+    (stage-bytes i64) (site (? Site)) (e2e Graph) (step Graph) (vae Graph) (captured int) (slots i64) (conds i64)
+    (dpm-step i64) (tuned i64) (ms (pvec f64)) (error str))
+
+  ;; The allocation audit: which sides are armed, and hits per family.
+  (struct Gate (subscribed bool) (cupti-armed bool) (host-init bool) (host-armed bool) (host (pvec i64))
+          (cupti (pvec i64)))
+
+  ;; A session: driver state, engines by handle, the audit, and the last error of a call without an engine.
+  (struct (Sess d) (drv d) (engines (map i64 Engine)) (gate Gate) (error str))
+  (def- zeros ((n i64) (acc (pvec i64))) -> (pvec i64) (if (fx<= n 0) acc (zeros (fx- n 1) (pvec-push acc 0))))
+  (def (diffusion-session d) ((x d)) -> (Sess d)
+    (make-sess x (map) (make-gate nil nil nil nil (zeros 7 (pvec-empty)) (zeros 10 (pvec-empty))) ""))
+  ;; An engine by handle, or nil. Handles come from the driver's process-wide counter, so none is ever reused and a
+  ;; handle of one session is unknown to every other.
+  (def (diffusion-engine d) ((ss (Sess d)) (h int)) -> (? Engine) (if (fixnump h) (get (sess-engines ss) h) nil))
+
+  ;; PTX of module 0 core, 1 VAE and text, 2 sm_80 attention or 3 sm_90a attention.
+  (def diffusion-ptx ((m i64)) -> str
+    (cond ((fx= m 0) (dptx/diffusion-core-ptx-str)) ((fx= m 1) (dptx/diffusion-vae-text-ptx-str))
+      ((fx= m 2) (dptx/diffusion-flash-ptx-str)) (t (dptx/diffusion-sm90-ptx-str))))
+
+  ;;; ---- One engine on its driver ----
+
+  ;; A call in progress: driver state and the engine it works on.
+  (struct (Task d) (x d) (e Engine))
+
+  ;; with binds the value and working state of a step. need also returns early with a failed Reply.
+  (defmacro with (v w call &rest body) `(let* ((p# ,call) (,v (car p#)) ((,w (Task d)) (cdr p#))) ,@body))
+  (defmacro need (w call &rest body)
+    `(let* ((p# ,call) (r# (car p#)) ((,w (Task d)) (cdr p#))) (if (fx= (reply-rc r#) 0) (progn ,@body) (cons r# ,w))))
+  ;; Runs body with the engine's context current.
+  (defmacro in-ctx (w body)
+    `(let* ((p# (ask ,w (CtxPush (engine-ctx (task-e ,w))))) ((,w (Task d)) (cdr p#)))
+       (if (fx= (ret-rc (car p#)) 0)
+           (let (((r# (pair Reply (Task d))) ,body)) (leave r#))
+           (fail ,w -5 "cuCtxPushCurrent failed"))))
+
+  ;; Runs one op, and fails the engine when its code is sticky. A failed engine gets an invalid context (201) for an
+  ;; answer and the driver is not called.
+  (def- (ask d !e :where (Drv d !e)) ((w (Task d)) (o Op)) -> (pair Ret (Task d)) !e
+    (if (failed w) (cons (make-ret 201 0 0 "") w) (ask-driver w o)))
+  (def- (ask-driver d !e :where (Drv d !e)) ((w (Task d)) (o Op)) -> (pair Ret (Task d)) !e
+    (let* ((r (drv (task-x w) o)) (v (task-with-x w (cdr r))))
+      (cons (car r) (if (sticky-p (ret-rc (car r))) (dead v) v))))
+  ;; Runs ops until one fails, returning its code or 0.
+  (def- (ops d !e :where (Drv d !e)) ((w (Task d)) (xs (list Op))) -> (pair i64 (Task d)) !e
+    (if (null xs) (cons 0 w)
+      (with r w (ask w (car xs)) (if (fx= (ret-rc r) 0) (ops w (cdr xs)) (cons (ret-rc r) w)))))
+  ;; Runs every op and returns the first failure code, so that one failure strands nothing else.
+  (def- (release d !e :where (Drv d !e)) ((w (Task d)) (xs (list Op)) (first i64)) -> (pair i64 (Task d)) !e
+    (if (null xs) (cons first w) (with r w (ask w (car xs)) (release w (cdr xs) (if (fx= first 0) (ret-rc r) first)))))
+  ;; Value of an op that creates something. A success without a handle counts as failure 400, an invalid handle.
+  (def- (make d !e :where (Drv d !e)) ((w (Task d)) (o Op)) -> (pair (pair i64 int) (Task d)) !e
+    (with r w (ask w o)
+      (cond ((not (fx= (ret-rc r) 0)) (cons (cons (ret-rc r) 0) w)) ((= (ret-val r) 0) (cons (cons 400 0) w))
+        (t (cons (cons 0 (ret-val r)) w)))))
+  ;; Runs a program, counting the GEMM shapes the driver timed.
+  (def- (run d !e :where (Drv d !e)) ((w (Task d)) (prog (list Cmd)) (tune bool)) -> (pair i64 (Task d)) !e
+    (if (failed w)
+        (cons 201 w)
+        (let* ((e (task-e w)) (r (exec-prog (task-x w) (gpu-with-tune (engine-gpu e) tune) prog 0))
+               (v (make-task (cdr r) (engine-with-tuned e (fx+ (engine-tuned e) (cdr (car r)))))))
+          (cons (car (car r)) (if (sticky-p (car (car r))) (dead v) v)))))
+
+  (def- (with-e d) ((w (Task d)) (e Engine)) -> (Task d) (task-with-e w e))
+  (def- (failed d) ((w (Task d))) -> bool (fx= (engine-state (task-e w)) 2))
+  (def- (dead d) ((w (Task d))) -> (Task d) (with-e w (engine-with-state (task-e w) 2)))
+  ;; Refuses with a code and message, which the engine remembers. A failed engine always answers -5.
+  (def- (fail d) ((w (Task d)) (rc i64) (msg str)) -> (pair Reply (Task d))
+    (cons (make-reply (if (failed w) -5 rc) msg) (with-e w (engine-with-error (task-e w) msg))))
+  (def- main-of ((e Engine)) -> int (at (gpu-streams (engine-gpu e)) 0))
+  (def- syncs ((e Engine)) -> (list Op)
+    (let ((g (gpu-streams (engine-gpu e))))
+      (append (if (= (at g 0) 0) nil (list (StreamSync (at g 0))))
+              (if (= (at g 1) 0) nil (list (StreamSync (at g 1)))))))
+
+  ;; Reports a failed device call as rc2. The engine fails for good unless both streams still drain.
+  (def- (broke d !e :where (Drv d !e)) ((w (Task d)) (rc2 i64) (msg str)) -> (pair Reply (Task d)) !e
+    (if (failed w)
+        (fail w -5 msg)
+        (with sync w (release w (syncs (task-e w)) 0) (fail (if (fx= sync 0) w (dead w)) rc2 msg))))
+  ;; Pops the engine's context after a call, even a failed one, since the calling thread needs its own back. A failed
+  ;; pop ends the engine, and is reported beside the failure of the call itself.
+  (def- (leave d !e :where (Drv d !e)) ((r (pair Reply (Task d)))) -> (pair Reply (Task d)) !e
+    (with p w (ask-driver (cdr r) (CtxPop))
+      (let ((text (reply-text (car r))) (bad (not (fx= (reply-rc (car r)) 0))))
+        (cond ((not (fx= (ret-rc p) 0))
+               (fail (dead w) -5 (if bad (cat text "; cuCtxPopCurrent failed") "cuCtxPopCurrent failed")))
+              ((and (failed w) (not bad)) (fail w -5 (failed-text))) (t (cons (car r) w))))))
+
+  ;; Waits for the copy that uses the staging buffer. If that fails the copy may still be running, so the engine fails.
+  (def- (settle d !e :where (Drv d !e)) ((w (Task d))) -> (pair i64 (Task d)) !e
+    (let ((e (task-e w)))
+      (with rc w (ops w (list (EvRec (engine-stage-ev e) (main-of e)) (EvSync (engine-stage-ev e))))
+        (cons rc (if (fx= rc 0) w (dead w))))))
+  ;; Copies bytes to the device through the staging buffer.
+  (def- (upload d !e :where (Drv d !e)) ((w (Task d)) (dst int) (b str)) -> (pair i64 (Task d)) !e
+    (let* ((e (task-e w)) (n (len b)))
+      (if (or (= dst 0) (fx> n (engine-stage-bytes e)))
+        (cons 1 w)
+        (with rc w (ops w (list (HostPut (engine-stage e) b) (H2D dst (engine-stage e) n (main-of e))))
+          (if (fx= rc 0) (settle w) (cons rc w))))))
+  (def- (uploads d !e :where (Drv d !e)) ((w (Task d)) (xs (list (pair int str)))) -> (pair i64 (Task d)) !e
+    (if (null xs) (cons 0 w)
+      (with rc w (upload w (car (car xs)) (cdr (car xs))) (if (fx= rc 0) (uploads w (cdr xs)) (cons rc w)))))
+
+  ;; Runs a program and then ops between two events, waits, and stores the elapsed time as statistic stat.
+  (def- (timed d !e :where (Drv d !e)) ((w (Task d)) (prog (list Cmd)) (then (list Op)) (stat i64)) ->
+      (pair i64 (Task d)) !e
+    (let ((t0 (engine-t0 (task-e w))) (t1 (engine-t1 (task-e w))) (st (main-of (task-e w))))
+      (with a w (ops w (list (EvRec t0 st)))
+        (with b w (if (fx= a 0) (run w prog nil) (cons a w))
+          (with c w (if (fx= b 0) (ops w (append then (list (EvRec t1 st) (EvSync t1)))) (cons b w))
+            (if (not (fx= c 0))
+                (cons c w)
+                (with m w (ask w (EvMs t0 t1))
+                  (cons (ret-rc m) (if (fx= (ret-rc m) 0) (note-ms w stat (word-f64 (ret-val m))) w)))))))))
+  (def- word-f64 ((v int)) -> f64 (if (and (fixnump v) (in-range v 0 4294967295)) (f32-bits->f64 v) 0.0))
+  (def- (note-ms d) ((w (Task d)) (stat i64) (ms f64)) -> (Task d)
+    (with-e w (engine-with-ms (task-e w) (pvec-set (engine-ms (task-e w)) (fx- stat 100) ms))))
+  ;; Stores the milliseconds of host time since the NowNs reading from as statistic stat.
+  (def- (since d !e :where (Drv d !e)) ((w (Task d)) (from Ret) (stat i64)) -> (pair Reply (Task d)) !e
+    (with r w (ask w (NowNs))
+      (if (not (and (fx= (ret-rc from) 0) (fx= (ret-rc r) 0)))
+          (broke w -5 "reading the clock failed")
+          (let ((dt (- (ret-val r) (ret-val from))))
+            (cons (ok "")
+                  (note-ms w stat (if (and (fixnump dt) (fx> dt 0)) (f64/ (f64 dt) 1000000.0) 0.0)))))))
+
+  ;;; ---- Outputs and conditioning ----
+
+  (def- has-bit ((mask i64) (bit i64)) -> bool (not (fx= (fxand mask (fxshl 1 bit)) 0)))
+  (def- set-bits ((mask i64) (bits i64)) -> i64 (fxor mask bits))
+  (def- clear-bits ((mask i64) (bits i64)) -> i64 (fxand mask (fxxor bits -1)))
+  (def- (valid d) ((w (Task d)) (bits i64)) -> (Task d)
+    (with-e w (engine-with-slots (task-e w) (set-bits (engine-slots (task-e w)) bits))))
+  (def- (invalid d) ((w (Task d)) (bits i64)) -> (Task d)
+    (with-e w (engine-with-slots (task-e w) (clear-bits (engine-slots (task-e w)) bits))))
+  (def- (conds+ d) ((w (Task d)) (bits i64)) -> (Task d)
+    (with-e w (engine-with-conds (task-e w) (set-bits (engine-conds (task-e w)) bits))))
+  (def- (conds- d) ((w (Task d)) (bits i64)) -> (Task d)
+    (with-e w (engine-with-conds (task-e w) (clear-bits (engine-conds (task-e w)) bits))))
+  ;; Model output, guided epsilon, image and RGB: what any new input makes stale. And the DPM history.
+  (def- outputs () -> i64 198)
+  (def- (stale d) ((w (Task d))) -> (Task d) (invalid w (outputs)))
+  (def- (stale-dpm d) ((w (Task d))) -> (Task d)
+    (let ((v (invalid w 8))) (with-e v (engine-with-dpm-step (task-e v) -1))))
+
+  ;; The prepared run of a ready engine, or the refusal every run-time call gives.
+  (def- ready ((e Engine)) -> (or Reply Site)
+    (let ((st (engine-site e)))
+      (cond ((fx= (engine-state e) 2) (make-reply -5 (failed-text)))
+        ((or (null st) (not (fx= (engine-state e) 1))) (make-reply -8 "engine not READY")) (t st))))
+  ;; Refuses a call when the conditioning its model needs is missing.
+  (def- missing ((e Engine)) -> str
+    (cond ((ad-flux-p (engine-mc e)) (if (has-bit (engine-conds e) 1) "" "FLUX text conditioning not loaded"))
+      ((has-bit (engine-conds e) 2) "") (t "DiT class ids not set")))
+
+  ;;; ---- Create and destroy ----
+
+  (def- no-times ((n i64) (acc (pvec f64))) -> (pvec f64) (if (fx<= n 0) acc (no-times (fx- n 1) (pvec-push acc 0.0))))
+  (def- fresh ((dir str) (mc ModelConfig) (vram int)) -> Engine
+    (make-engine dir mc vram 0 0 0 (no-gpu) 0 0 0 0 0 (map) nil 0 0 0 0 nil (no-graph) (no-graph) (no-graph) 0 0 0 -1 0
+                 (no-times 8 (pvec-empty)) ""))
+
+  (def- some ((p int) (o Op)) -> (list Op) (if (= p 0) nil (list o)))
+  ;; The end-to-end (0), step (1) or decoder (2) graph, or the captured graph (3) by handle alone.
+  (def- graph-of ((e Engine) (which i64)) -> int
+    (cond ((fx= which 0) (graph-exec (engine-e2e e))) ((fx= which 1) (graph-exec (engine-step e)))
+      ((fx= which 2) (graph-exec (engine-vae e))) (t (engine-captured e))))
+  (def- with-graph ((e Engine) (which i64) (g Graph)) -> Engine
+    (cond ((fx= which 0) (engine-with-e2e e g)) ((fx= which 1) (engine-with-step e g))
+      ((fx= which 2) (engine-with-vae e g)) (t (engine-with-captured e (graph-exec g)))))
+  ;; Deletes graphs which..3 and returns the first failure code. A handle is cleared only when its delete succeeds, so a
+  ;; graph that would not go away is tried again by the next prepare or destroy.
+  (def- (drop-graphs d !e :where (Drv d !e)) ((w (Task d)) (which i64) (first i64)) -> (pair i64 (Task d)) !e
+    (let ((h (if (fx> which 3) 0 (graph-of (task-e w) which))))
+      (cond ((fx> which 3) (cons first w)) ((= h 0) (drop-graphs w (fx+ which 1) first))
+            (t (with r w (ask w (if (fx= which 3) (GraphDel h) (ExecDel h)))
+                 (drop-graphs (if (fx= (ret-rc r) 0) (with-e w (with-graph (task-e w) which (no-graph))) w)
+                              (fx+ which 1) (if (fx= first 0) (ret-rc r) first)))))))
+  (def- mod-dels ((v (vec int)) (i i64)) -> (list Op)
+    (if (fx>= i (len v)) nil (append (some (at v i) (ModUnload (at v i))) (mod-dels v (fx+ i 1)))))
+  (def- ev-dels ((v (vec int)) (i i64)) -> (list Op)
+    (if (fx>= i (len v)) nil (append (some (at v i) (EvDel (at v i))) (ev-dels v (fx+ i 1)))))
+  ;; Everything an engine owns inside its context besides graphs, dependents first.
+  (def- teardown ((e Engine)) -> (list Op)
+    (let* ((g (engine-gpu e)) (st (gpu-streams g)) (lt (gpu-lt g)))
+      (append (some (engine-stage e) (HostFree (engine-stage e)))
+              (some (engine-work e) (MemFree (engine-work e))) (some (engine-slab e) (MemFree (engine-slab e)))
+              (some lt (LtDel lt)) (mod-dels (gpu-mods g) 0) (ev-dels (gpu-events g) 0)
+              (ev-dels (vec (engine-stage-ev e) (engine-t0 e) (engine-t1 e)) 0) (some (at st 1) (StreamDel (at st 1)))
+              (some (at st 0) (StreamDel (at st 0))))))
+  ;; Releases an engine. Nothing is freed once it has failed, or when its streams will not drain. If its context cannot
+  ;; be entered, the caller's own is still current: nothing is popped or freed, and the reference to the context stays,
+  ;; because dropping it could destroy a context whose work was never drained. A resource that will not go away is
+  ;; reported, and everything after it is still released.
+  (def- (close-engine d !e :where (Drv d !e)) ((w (Task d))) -> (pair Reply (Task d)) !e
+    (if (or (failed w) (= (engine-ctx (task-e w)) 0))
+      (cons (ok "destroyed=1") w)
+      (with p w (ask w (CtxPush (engine-ctx (task-e w))))
+        (if (not (fx= (ret-rc p) 0))
+          (fail (dead w) -5 "cuCtxPushCurrent failed; the engine was not released")
+          (with r w (leave (free-all w))
+            (if (failed w)
+              (cons r w)
+              (with c w (ask w (CtxRelease (engine-dev (task-e w))))
+                (cond ((not (fx= (reply-rc r) 0)) (cons r w)) ((fx= (ret-rc c) 0) (cons (ok "destroyed=1") w))
+                  (t (fail w -5 "cuDevicePrimaryCtxRelease failed"))))))))))
+  (def- (free-all d !e :where (Drv d !e)) ((w (Task d))) -> (pair Reply (Task d)) !e
+    (with s w (release w (syncs (task-e w)) 0)
+      (if (not (fx= s 0))
+          (fail (dead w) -5 "stream drain failed; device memory was not freed")
+          (with r w (drop-all w)
+            (if (fx= r 0) (cons (ok "") w) (fail w -5 "CUDA teardown failed"))))))
+
+  ;; Deletes the graphs and then releases the rest, returning the first failure code.
+  (def- (drop-all d !e :where (Drv d !e)) ((w (Task d))) -> (pair i64 (Task d)) !e
+    (with g w (drop-graphs w 0 0) (release w (teardown (task-e w)) g)))
+
+  ;; Outcome of reading a file of at most cap bytes. The size is checked here too, whatever the driver returned.
+  (def- file-text ((r Ret) (cap i64) (name str)) -> Reply
+    (cond ((not (fx= (ret-rc r) 0)) (make-reply -2 (cat "cannot read " name)))
+          ((fx> (len (ret-bytes r)) cap) (make-reply -2 (cat name " is larger than its limit")))
+          (t (ok (ret-bytes r)))))
+  ;; A small text file under the model directory, or its failure.
+  (def- (config-text d !e :where (Drv d !e)) ((w (Task d)) (name str)) -> (pair Reply (Task d)) !e
+    (with r w (ask w (ReadFile (cat (engine-dir (task-e w)) "/" name) 1048576))
+      (let ((x (file-text r 1048576 name)))
+        (if (fx= (reply-rc x) 0) (cons x w) (fail w (reply-rc x) (reply-text x))))))
+  ;; Reads the checkpoint's configs into the engine.
+  (def- (read-config d !e :where (Drv d !e)) ((w (Task d)) (arch i64) (te bool)) -> (pair Reply (Task d)) !e
+    (with a w (config-text w "transformer/config.json")
+      (with b w (if (fx= (reply-rc a) 0) (config-text w "vae/config.json") (cons a w))
+        (with c w (if (fx= (reply-rc b) 0) (config-text w "scheduler/scheduler_config.json") (cons b w))
+          (if (not (fx= (reply-rc c) 0))
+              (cons c w)
+              (let ((mc (if (fx= arch 0)
+                            (ad-flux-config (reply-text a) (reply-text b) (reply-text c) te)
+                            (ad-dit-config (reply-text a) (reply-text b) (reply-text c)))))
+                (cond ((stringp mc) (fail w -1 mc))
+                      ((not te) (cons (ok "") (with-e w (engine-with-mc (task-e w) mc))))
+                      (t (with x w (config-text w "text_encoder/config.json")
+                           (with y w (if (fx= (reply-rc x) 0) (config-text w "text_encoder_2/config.json") (cons x w))
+                             (if (not (fx= (reply-rc y) 0))
+                                 (cons y w)
+                                 (let ((eos (ad-text-eos (reply-text x) (reply-text y))))
+                                   (if (null eos)
+                                       (fail w -1 "text encoder config mismatch")
+                                       (cons (ok "")
+                                             (with-e w
+                                                     (engine-with-mc (task-e w)
+                                                                     (modelconfig-with-clip-eos mc
+                                                                                                eos)))))))))))))))))
+
+  ;; The source tensors of a load, all of them, since any one may be what failed.
+  (def- part-names ((ps (list (pair str (list i64))))) -> str
+    (cond ((null ps) "") ((null (cdr ps)) (car (car ps))) (t (cat (car (car ps)) ", " (part-names (cdr ps))))))
+  ;; Reports a checkpoint read of tensor name that failed with rc.
+  (def- (weight-fault d !e :where (Drv d !e)) ((w (Task d)) (rc i64) (name str)) -> (pair Reply (Task d)) !e
+    (cond ((fx= rc -1) (fail w -2 (cat "cannot read " name)))
+          ((fx< rc 0) (fail w -3 (cat "missing or malformed tensor " name)))
+          (t (broke w -5 (cat "weight upload failed for " name)))))
+  ;; Loads every weight into one slab, and drains.
+  (def- (load-each d !e :where (Drv d !e)) ((w (Task d)) (ls (list Load))) -> (pair Reply (Task d)) !e
+    (if (null ls)
+        (with rc w (ops w (list (StreamSync (main-of (task-e w)))))
+          (if (fx= rc 0) (cons (ok "") w) (fail (dead w) -5 "weight upload sync failed")))
+        (let ((l (car ls)) (e (task-e w)))
+          (with r w (ask w (LoadWeight (engine-dir e) l (get-or (engine-weights e) (load-slot l) 0)))
+            (let ((rc (ret-rc r)) (name (part-names (load-parts l))))
+              (if (fx= rc 0) (load-each w (cdr ls)) (weight-fault w rc name)))))))
+  (def- (load-weights d !e :where (Drv d !e)) ((w (Task d))) -> (pair Reply (Task d)) !e
+    (with old w (ask w (HasWeight (engine-dir (task-e w)) "vae" (ad-legacy-probe)))
+      (let* ((e (task-e w)) (ls (ad-loads (engine-mc e) (= (ret-val old) 1))) (n (ad-slab-bytes ls 0)))
+        (cond ((not (fx= (ret-rc old) 0)) (weight-fault w (ret-rc old) (ad-legacy-probe)))
+              ((> n (engine-vram e)) (fail w -4 "weight slab exceeds the VRAM budget"))
+              (t (with p w (make w (MemAlloc n))
+                   (if (not (fx= (car p) 0))
+                       (no-room w (car p) "weight slab")
+                       (load-each (with-e w
+                                          (-> (task-e w) (engine-with-slab (cdr p)) (engine-with-weight-bytes n)
+                                              (engine-with-weights (ad-place ls (cdr p) (map)))))
+                                  ls))))))))
+  ;; Reports an allocation that failed with rc. Only CUDA's own out of memory, 2, counts as one.
+  (def- (no-room d !e :where (Drv d !e)) ((w (Task d)) (rc i64) (what str)) -> (pair Reply (Task d)) !e
+    (if (fx= rc 2) (fail w -4 (cat "OOM allocating " what)) (broke w -5 (cat "allocating " what " failed"))))
+
+  ;; Handles that creating ops returned, in order, and the code that ended the list early, or 0.
+  (struct Made (rc i64) (hs (list int)))
+  (def- (makes d !e :where (Drv d !e)) ((w (Task d)) (os (list Op)) (acc (list int))) -> (pair Made (Task d)) !e
+    (if (null os)
+      (cons (make-made 0 (reverse acc)) w)
+      (with p w (make w (car os))
+        (if (fx= (car p) 0) (makes w (cdr os) (cons (cdr p) acc)) (cons (make-made (car p) (reverse acc)) w)))))
+  (def- pick ((xs (list int)) (i i64)) -> int (if (fx< i (len xs)) (nth i xs) 0))
+
+  ;; Streams, events, cuBLASLt and modules. What was created is recorded even when a later step fails.
+  (def- (init-gpu d !e :where (Drv d !e)) ((w (Task d))) -> (pair Reply (Task d)) !e
+    (with r w (makes w
+                     (list (StreamNew) (StreamNew) (EvNew 2) (EvNew 2) (EvNew 2) (EvNew 2) (EvNew 0) (EvNew 0) (LtNew)
+                           (ModLoad (diffusion-ptx 0)) (ModLoad (diffusion-ptx 1)) (ModLoad (diffusion-ptx 2)))
+                     nil)
+      (let* ((h (made-hs r))
+             (g (-> (no-gpu) (gpu-with-streams (vec (pick h 0) (pick h 1)))
+                    (gpu-with-events (vec (pick h 2) (pick h 3) (pick h 4))) (gpu-with-lt (pick h 8))
+                    (gpu-with-mods (vec (pick h 9) (pick h 10) (pick h 11) 0))))
+             (w (with-e w
+                        (-> (task-e w) (engine-with-gpu g) (engine-with-stage-ev (pick h 5))
+                            (engine-with-t0 (pick h 6)) (engine-with-t1 (pick h 7))))))
+        (if (fx= (made-rc r) 0)
+            (probe-sm90 w)
+            (broke w -5 "CUDA stream, event, cuBLASLt or PTX setup failed")))))
+
+  ;; Uses the Hopper module on an sm_90 device whose probe kernel writes a 1. Any error on the way fails the creation.
+  (def- (probe-sm90 d !e :where (Drv d !e)) ((w (Task d))) -> (pair Reply (Task d)) !e
+    (let ((dev (engine-dev (task-e w))))
+      (with a w (ask w (DevAttr 75 dev))
+        (with b w (if (fx= (ret-rc a) 0) (ask w (DevAttr 76 dev)) (cons a w))
+          (cond ((not (fx= (ret-rc b) 0)) (broke w -5 "cuDeviceGetAttribute failed"))
+                ((not (and (= (ret-val a) 9) (= (ret-val b) 0))) (cons (ok "") w))
+                (t (with m w (make w (ModLoad (diffusion-ptx 3)))
+                     (if (not (fx= (car m) 0))
+                         (broke w -5 "sm_90a module load failed")
+                         (need w (room (with-sm90 w nil (cdr m)) nil 4)
+                           (need w (room w t 4) (probe-run w (cdr m))))))))))))
+  ;; Records whether the Hopper kernels may be used, and their module (0 for none).
+  (def- (with-sm90 d) ((w (Task d)) (on bool) (m int)) -> (Task d)
+    (let ((g (engine-gpu (task-e w))))
+      (with-e w (-> (task-e w) (engine-with-sm90 on) (engine-with-gpu (gpu-with-mods g (put (gpu-mods g) 3 m)))))))
+  ;; Runs the probe on a 4-byte arena and staging buffer and gives both back. The engine owns every one of the three
+  ;; until its release succeeds, so a creation that fails here still frees them.
+  (def- (probe-run d !e :where (Drv d !e)) ((w (Task d)) (m int)) -> (pair Reply (Task d)) !e
+    (let* ((e (task-e w)) (p (engine-work e)) (h (engine-stage e)) (st (main-of e)))
+      (with a w (ops w (list (HostPut h (i32s (list 0))) (Set8 p 0 4 st)))
+        (with b w (if (fx= a 0) (run w (probe-prog p) nil) (cons a w))
+          (with c w (if (fx= b 0) (ops w (list (D2H h p 4 st) (StreamSync st))) (cons b w))
+            (with v w (if (fx= c 0) (ask w (HostGet h 4)) (cons (make-ret c 0 0 "") w))
+              (if (not (and (fx= (ret-rc v) 0) (fx= (len (ret-bytes v)) 4)))
+                  (broke w -5 "sm_90a probe failed")
+                  (need w (vacate w t)
+                    (need w (vacate w nil)
+                      (if (fx= (bytes-u32-at (ret-bytes v) 0) 1)
+                          (cons (ok "") (with-sm90 w t m))
+                          (with u w (ask w (ModUnload m))
+                            (if (fx= (ret-rc u) 0)
+                                (cons (ok "") (with-sm90 w nil 0))
+                                (broke w -5 "unloading the sm_90a module failed")))))))))))))
+
+  ;; Everything creation does on the device. t0 is the clock at its start.
+  (def- (start d !e :where (Drv d !e)) ((w (Task d)) (t0 Ret)) -> (pair Reply (Task d)) !e
+    (with r w (ask w (CtxRetain))
+      (if (or (not (fx= (ret-rc r) 0)) (= (ret-val r) 0))
+        (fail w -5 "CUDA primary context init failed")
+        (let ((w (with-e w (-> (task-e w) (engine-with-ctx (ret-val r)) (engine-with-dev (ret-aux r))))))
+          (in-ctx w (need w (init-gpu w) (need w (load-weights w) (since w t0 100))))))))
+
+  ;; Creates an engine from a diffusers checkpoint directory and returns its handle. arch is 0 for FLUX and 1 for DiT,
+  ;; quant must be 0, te loads FLUX's text encoders, and vram is the budget for weights and arena together. A creation
+  ;; that fails and then can't be released answers -5 and names both failures, since what it held stays held.
+  (def (diffusion-create d !e :where (Drv d !e))
+      ((ss (Sess d)) (dir str) (arch i64) (quant i64) (te bool) (vram int)) -> (pair Reply (Sess d)) !e
+    (let ((no (lambda ((rc i64) (msg str)) -> (pair Reply (Sess d))
+                (cons (make-reply rc msg) (sess-with-error ss msg)))))
+      (cond ((or (equal dir "") (<= vram 0) (not (in-range arch 0 1)) (and te (fx= arch 1)))
+             (no -1 "invalid argument to create"))
+            ((fx= quant 1) (no -7 "W4A16 is not supported")) ((not (fx= quant 0)) (no -1 "unsupported quant mode"))
+            ((fx>= (len (sess-engines ss)) 256) (no -4 "handle registry full"))
+            (t (let ((w (make-task (sess-drv ss) (fresh dir (if (fx= arch 0) (ad-flux-dev te) (ad-dit-xl)) vram))))
+                 (with id w (make w (NextId))
+                   (let* ((x (cdr id)) ((h i64) (if (fixnump x) x 0)))
+                     (with t0 w (ask w (NowNs))
+                       (with r w (cond ((not (fx= (car id) 0)) (fail w -5 "no engine handle"))
+                                       ((or (fx<= h 0) (has (sess-engines ss) h)) (fail w -5 "bad engine handle"))
+                                       (t (need w (read-config w arch te) (start w t0))))
+                         (if (fx= (reply-rc r) 0)
+                             (cons (ok (str h))
+                                   (-> ss (sess-with-drv (task-x w))
+                                       (sess-with-engines (put (sess-engines ss) h (task-e w)))))
+                             (with c w (close-engine w)
+                               (let ((r (if (fx= (reply-rc c) 0)
+                                            r
+                                            (make-reply -5 (cat (reply-text r) "; " (reply-text c))))))
+                                 (cons r
+                                       (-> ss (sess-with-drv (task-x w))
+                                           (sess-with-error (reply-text r))))))))))))))))
+
+  ;;; ---- Calls on a handle ----
+
+  ;; Runs f on engine h and stores what it leaves behind.
+  (defmacro on-engine (ss h w call)
+    `(let ((e# (diffusion-engine ,ss ,h)))
+       (if (null e#)
+           (cons (make-reply -1 "no such diffusion engine") ,ss)
+           (let (((r# (pair Reply (Task d))) (let (((,w (Task d)) (make-task (sess-drv ,ss) e#))) ,call)))
+             (cons (car r#)
+                   (sess-with-engines (sess-with-drv ,ss (task-x (cdr r#)))
+                                      (put (sess-engines ,ss) (if (fixnump ,h) ,h 0) (task-e (cdr r#)))))))))
+
+  ;; Destroys an engine. Its handle is gone whatever the outcome.
+  (def (diffusion-destroy d !e :where (Drv d !e)) ((ss (Sess d)) (h int)) -> (pair Reply (Sess d)) !e
+    (let ((e (diffusion-engine ss h)))
+      (if (null e)
+        (cons (make-reply -1 "no such diffusion engine") ss)
+        (let ((r (close-engine (make-task (sess-drv ss) e))))
+          (cons (car r)
+                (-> ss (sess-with-drv (task-x (cdr r))) (sess-with-engines (del (sess-engines ss) (if (fixnump h) h 0)))
+                    (sess-with-error (if (fx= (reply-rc (car r)) 0) (sess-error ss) (reply-text (car r))))))))))
+
+  ;;; ---- Prepare ----
+
+  ;; Makes room for n bytes. The buffer is kept when it is large enough; otherwise it is freed before the new one is
+  ;; allocated, so the two never coexist. host selects pinned memory.
+  (def- (room d !e :where (Drv d !e)) ((w (Task d)) (host bool) (n i64)) -> (pair Reply (Task d)) !e
+    (let ((e (task-e w)))
+      (if (and (not (= (if host (engine-stage e) (engine-work e)) 0))
+               (fx>= (if host (engine-stage-bytes e) (engine-work-bytes e)) n))
+          (cons (ok "") w)
+          (need w (vacate w host)
+            (with a w (make w (if host (HostAlloc n) (MemAlloc n)))
+              (if (fx= (car a) 0) (cons (ok "") (with-room w host (cdr a) n)) (no-room w (car a) (room-name host))))))))
+  (def- room-name ((host bool)) -> str (if host "pinned staging" "work arena"))
+  ;; Frees the arena or the staging buffer. The engine owns it until that succeeds.
+  (def- (vacate d !e :where (Drv d !e)) ((w (Task d)) (host bool)) -> (pair Reply (Task d)) !e
+    (let ((p (if host (engine-stage (task-e w)) (engine-work (task-e w)))))
+      (with f w (ops w (some p (if host (HostFree p) (MemFree p))))
+        (if (fx= f 0) (cons (ok "") (with-room w host 0 0))
+            (broke w -5 (cat "freeing the " (room-name host) " failed"))))))
+  ;; Records a new or freed buffer. The GEMM workspace and strip lie inside the arena, so they go with the old one.
+  (def- (with-room d) ((w (Task d)) (host bool) (p int) (n i64)) -> (Task d)
+    (let ((e (task-e w)))
+      (with-e w
+              (if host
+                  (-> e (engine-with-stage p) (engine-with-stage-bytes n))
+                  (-> e (engine-with-work p) (engine-with-work-bytes n)
+                      (engine-with-gpu (no-scratch (engine-gpu e))))))))
+  (def- no-scratch ((g Gpu)) -> Gpu
+    (-> g (gpu-with-ws 0) (gpu-with-ws-bytes 0) (gpu-with-strip 0) (gpu-with-strip-bytes 0)))
+
+  ;; 2-D sinusoidal position table of the 16 x 16 DiT patch grid: columns in the first half of a row, rows in the
+  ;; second.
+  (def diffusion-pos-embed () -> str
+    (pos-rows (list-half 0 nil) 0 (strbuf-new 589824)))
+  (def- list-half ((c i64) (acc (list str))) -> (vec str)
+    (if (fx>= c 16) (apply vec (reverse acc))
+      (list-half (fx+ c 1) (cons (strbuf-to-str (waves c 0 nil (waves c 0 t (strbuf-new 1152)))) acc))))
+  (def- waves ((c i64) (i i64) (sine bool) (out !strbuf)) -> !strbuf
+    (if (fx>= i 288)
+      out
+      (let ((a (f64* (f64 c) (f64/ 1.0 (mp/pow 10000.0 (f64/ (f64 i) 288.0))))))
+        (waves c (fx+ i 1) sine (strbuf-push-u16! out (bf16-bits (f64->f32-bits (if sine (mp/sin a) (mp/cos a)))))))))
+  (def- pos-rows ((halves (vec str)) (i i64) (out !strbuf)) -> str
+    (if (fx>= i 256)
+        (strbuf-to-str out)
+        (pos-rows halves (fx+ i 1)
+                  (strbuf-push-str! (strbuf-push-str! out (at halves (fxand i 15))) (at halves (fxshr i 4))))))
+
+  (def- words ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (words (cdr xs) (strbuf-push-u32! out (car xs)))))
+  (def- i32s ((xs (list i64))) -> str (words xs (strbuf-new 64)))
+  (def- repeat ((v i64) (n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (repeat v (fx- n 1) (cons v acc))))
+
+  ;; Records a program as an executable graph, which must hold no allocation nodes, and keeps it as graph which. The
+  ;; engine owns the captured graph and the executable one from the moment they exist.
+  (def- (capture d !e :where (Drv d !e)) ((w (Task d)) (prog (list Cmd)) (which i64)) -> (pair Reply (Task d)) !e
+    (let ((st (main-of (task-e w))))
+      (with b w (ask w (GraphBegin st))
+        (if (not (fx= (ret-rc b) 0))
+            (broke w -6 "cuStreamBeginCapture failed")
+            (with rc w (run w prog nil)
+              (with g w (make w (GraphEnd st))
+                (let ((w (with-e w (engine-with-captured (task-e w) (cdr g)))))
+                  (with c w (if (and (fx= rc 0) (fx= (car g) 0)) (ask w (GraphScan (cdr g)))
+                                (cons (make-ret 1 0 0 "") w))
+                    (let* ((n (ret-val c)) (nodes (if (fixnump n) n -1)))
+                      (cond ((not (fx= (ret-rc c) 0)) (broke w -6 "CUDA graph capture failed"))
+                            ((not (= (ret-aux c) 0))
+                             (broke w -6 "forbidden MemAlloc/MemFree node in captured graph"))
+                            ((fx< nodes 0) (broke w -6 "captured graph has an invalid node count"))
+                            (t (instantiate w which nodes))))))))))))
+  ;; Makes the captured graph executable, uploads it and deletes the captured one.
+  (def- (instantiate d !e :where (Drv d !e)) ((w (Task d)) (which i64) (nodes i64)) -> (pair Reply (Task d)) !e
+    (with x w (make w (GraphInst (engine-captured (task-e w))))
+      (if (not (fx= (car x) 0))
+          (broke w -6 "CUDA graph instantiation failed")
+          (let ((w (with-e w (with-graph (task-e w) which (make-graph (cdr x) nodes)))))
+            (with u w (ask w (GraphUpload (cdr x) (main-of (task-e w))))
+              (if (not (fx= (ret-rc u) 0))
+                  (broke w -6 "CUDA graph upload failed")
+                  (with d w (drop-graphs w 3 0)
+                    (if (fx= d 0) (cons (ok "") w) (broke w -6 "deleting the captured graph failed")))))))))
+
+  ;; All eager steps of a run, each applying its update.
+  (def- all-steps ((s Site) (i i64) (acc (list (list Cmd)))) -> (list Cmd)
+    (if (fx>= i (runconfig-num-steps (site-rc s)))
+        (flat (reverse acc))
+        (all-steps s (fx+ i 1) (cons (step-prog s i 0 t nil) acc))))
+  ;; Runs a step, the decoder and the encoders once so every GEMM has a tuned plan, T5's aside, then captures the whole
+  ;; run (up to 64 steps), one self-advancing step, and the decoder.
+  (def- (capture-all d !e :where (Drv d !e)) ((w (Task d)) (s Site)) -> (pair Reply (Task d)) !e
+    (let* ((rc (site-rc s)) (tune (not (runconfig-deterministic rc)))
+           (text (and tune (modelconfig-has-te (site-mc s)))) (vae (vae-prog s)))
+      (with t0 w (ask w (NowNs))
+        (with a w (run w (append (step-prog s 0 0 t nil) vae) tune)
+          (with b w (if (and (fx= a 0) text)
+                        (ops w (list (Set8 (ad-ptr s 17) 0 (ad-size s 17) (main-of (task-e w)))))
+                        (cons a w))
+            (with c w (if (and (fx= b 0) text) (run w (clip-prog s) tune) (cons b w))
+              (with x w (if (and (fx= c 0) text) (run w (t5-prog s) nil) (cons c w))
+                (with f w (if (fx= x 0) (release w (syncs (task-e w)) 0) (cons x w))
+                  (if (not (fx= f 0))
+                      (broke w -5 "warmup before graph capture failed")
+                      (need w (since w t0 101)
+                        (with t1 w (ask w (NowNs))
+                          (need w (if (fx> (runconfig-num-steps rc) 64)
+                                      (cons (ok "") w)
+                                      (capture w (flat (list (step-init-prog s) (all-steps s 0 nil) vae)) 0))
+                            (need w (capture w (append (step-prog s 0 (ad-ptr s 10) t nil) (inc-step-prog s)) 1)
+                              (need w (capture w vae 2) (since w t1 102)))))))))))))))
+
+  ;; Forgets the previous run: its graphs, outputs and conditioning. A graph that could not be deleted stays owned.
+  (def- (forget d !e :where (Drv d !e)) ((w (Task d))) -> (pair i64 (Task d)) !e
+    (with r w (drop-graphs w 0 0)
+      (cons r
+            (with-e w
+                    (-> (task-e w) (engine-with-site nil) (engine-with-state (if (failed w) 2 0))
+                        (engine-with-slots 0) (engine-with-conds 0) (engine-with-dpm-step -1)
+                        (engine-with-tuned 0))))))
+
+  ;; Fills a new arena: zeros, the schedule block, then rotary tables or the DiT position table and null class ids.
+  (def- (fill-arena d !e :where (Drv d !e)) ((w (Task d)) (s Site)) -> (pair i64 (Task d)) !e
+    (with z w (ops w (list (Set8 (engine-work (task-e w)) 0 (slabplan-total (site-plan s)) (main-of (task-e w)))))
+      (with a w (if (fx= z 0) (upload w (ad-ptr s 9) (ad-schedule-bytes (site-sc s))) (cons z w))
+        (cond
+          ((not (fx= a 0)) (cons a w))
+          ((ad-flux-p (site-mc s)) (run w (rope-prog s) nil))
+          (t (uploads w (list (cons (ad-ptr s 8) (diffusion-pos-embed))
+                              (cons (ad-ptr s 5) (i32s (repeat 1000 (fx* 2 (runconfig-batch (site-rc s))) nil))))))))))
+
+  ;; Forgets a run whose preparation failed with r. A context lost on the way turns the answer into -5.
+  (def- (roll-back d !e :where (Drv d !e)) ((w (Task d)) (r Reply)) -> (pair Reply (Task d)) !e
+    (if (failed w)
+        (cons r w)
+        (with g w (forget w)
+          (if (fx= g 0) (cons r w) (fail w (reply-rc r) (cat (reply-text r) "; deleting graphs failed"))))))
+
+  (def- (prepare-run d !e :where (Drv d !e)) ((w (Task d)) (rc RunConfig) (sc Schedule) (plan SlabPlan)) ->
+      (pair Reply (Task d)) !e
+    (let ((total (slabplan-total plan))
+          (kept (and (not (= (engine-work (task-e w)) 0))
+                     (fx>= (engine-work-bytes (task-e w)) (slabplan-total plan)))))
+      (with s0 w (release w (syncs (task-e w)) 0)
+        (if (not (fx= s0 0))
+            (fail (dead w) -5 "stream drain failed")
+            (with g w (forget w)
+              (if (not (fx= g 0))
+                  (broke w -5 "destroying old graphs failed")
+                  (need w (room w nil total)
+                    (need w (room w t (ad-stage-bytes (engine-mc (task-e w)) rc))
+                      (let* ((e (task-e w))
+                             (s (ad-site (engine-mc e) rc sc plan (engine-work e) (engine-weights e) (engine-sm90 e)))
+                             (w (with-e w
+                                        (engine-with-gpu e
+                                                         (-> (engine-gpu e) (gpu-with-ws (ad-ptr s 11))
+                                                             (gpu-with-ws-bytes (ad-size s 11))
+                                                             (gpu-with-strip (ad-ptr s 12))
+                                                             (gpu-with-strip-bytes (ad-size s 12)))))))
+                        (with f w (fill-arena w s)
+                          (if (not (fx= f 0))
+                              (broke w -5 "CUDA init failed in prepare")
+                              (with r w (if (runconfig-use-graph rc)
+                                            (capture-all w s)
+                                            (with y w (release w (syncs (task-e w)) 0)
+                                              (if (fx= y 0)
+                                                  (cons (ok "") w)
+                                                  (fail (dead w) -5 "stream drain failed"))))
+                                (if (not (fx= (reply-rc r) 0))
+                                    (roll-back w r)
+                                    (cons (ok (cat "work_bytes=" (str total) " graph_nodes="
+                                                   (str (node-count (task-e w))) " reused=" (if kept "1" "0")))
+                                          (with-e w
+                                                  (-> (task-e w) (engine-with-site s)
+                                                      (engine-with-state 1)))))))))))))))))
+  (def- node-count ((e Engine)) -> i64
+    (if (= (graph-exec (engine-e2e e)) 0)
+        (fx+ (graph-nodes (engine-step e)) (graph-nodes (engine-vae e)))
+        (graph-nodes (engine-e2e e))))
+
+  ;; Prepares a run. Everything is checked before anything changes; a refused run keeps the previous one.
+  (def (diffusion-prepare d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (rc RunConfig)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (let* ((e (task-e w)) (mc (engine-mc e)) (plan (ad-plan-slab mc rc)) (sc (ad-build-schedule mc rc))
+             (bad (ad-validate-slab-plan mc rc plan (engine-weight-bytes e) (engine-vram e)))
+             (bad2 (ad-validate-schedule mc rc sc)))
+        (cond ((failed w) (fail w -5 (failed-text)))
+              ((not (equal bad "")) (fail w (if (s/contains bad "VRAM") -4 -1) bad))
+              ((not (equal bad2 "")) (fail w -1 bad2)) (t (in-ctx w (prepare-run w rc sc plan)))))))
+
+  ;;; ---- Inputs ----
+
+  ;; Runs body with s bound to the prepared run, or refuses.
+  (defmacro when-ready (w s body)
+    `(let ((s# (ready (task-e ,w))))
+       (if (reply-p s#) (fail ,w (reply-rc s#) (reply-text s#)) (let (((,s Site) s#)) ,body))))
+  (def- lat-bytes ((s Site)) -> i64 (fx* 4 (ad-latent-elems (site-mc s) (site-rc s))))
+  ;; Finishes an input call: drains the main stream after rc and then applies done.
+  (def- (finish d !e :where (Drv d !e))
+      ((w (Task d)) (rc i64) (what str) (text str) (done (fn ((Task d)) (Task d)))) -> (pair Reply (Task d)) !e
+    (with y w (if (fx= rc 0) (ops w (list (StreamSync (main-of (task-e w))))) (cons rc w))
+      (if (fx= y 0) (cons (ok text) (done w)) (broke w -5 (cat what " CUDA failed")))))
+
+  ;; Uploads initial noise as f32 and makes it the live latent.
+  (def (diffusion-set-latents d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (z0 str)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (if (not (fx= (len z0) (lat-bytes s)))
+            (fail w -1 "z0 size mismatch")
+            (in-ctx w
+              (with a w (upload (conds- (stale-dpm (stale (invalid w 1))) 1) (ad-ptr s 0) z0)
+                (with b w (if (fx= a 0) (run w (step-init-prog s) nil) (cons a w))
+                  (finish w b "set_latents" (cat "elems=" (str (fx/ (len z0) 4)))
+                          (lambda ((w (Task d))) -> (Task d) (valid (conds+ w 1) 1))))))))))
+
+  (def- ids-ok ((b str) (i i64) (top i64)) -> bool
+    (or (fx>= i (len b)) (and (fx< (bytes-u32-at b i) top) (ids-ok b (fx+ i 4) top))))
+  ;; Class ids followed by one null class per row, for the unconditional half; nil when an id is out of range.
+  (def- class-block ((ids str) (b i64)) -> (? str)
+    (if (and (fx= (len ids) (fx* 4 b)) (ids-ok ids 0 1000)) (cat ids (i32s (repeat 1000 b nil))) nil))
+  ;; Sets one class id per image of a DiT run, as i32 bytes.
+  (def (diffusion-set-classes d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (ids str)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let ((b (class-block ids (runconfig-batch (site-rc s)))))
+          (cond ((ad-flux-p (site-mc s)) (fail w -1 "class ids belong to DiT"))
+                ((null b) (fail w -1 "class ids have the wrong count or range"))
+                (t (in-ctx w
+                     (with a w (upload (conds- (stale-dpm (stale w)) 4) (ad-ptr s 5) b)
+                       (finish w a "set_class_ids" (cat "batch=" (str (runconfig-batch (site-rc s))))
+                               (lambda ((w (Task d))) -> (Task d) (conds+ w 4)))))))))))
+
+  ;; Replaces the live latent with the f32 state of a step, and the DPM history unless prev is nil.
+  (def (diffusion-set-step d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (step i64) (xt str) (prev (? str))) ->
+      (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let ((n (lat-bytes s)) (hist (not (null prev))) (old (or prev "")) (rc (site-rc s)))
+          (cond ((not (and (in-range step 0 (fx- (runconfig-num-steps rc) 1)) (fx= (len xt) n)))
+                 (fail w -1 "invalid step index or x_t size"))
+                ((and hist (not (and (fx= (runconfig-sched rc) 2) (fx= (len old) n))))
+                 (fail w -1 "invalid prev_x0 argument"))
+                (t (in-ctx w
+                     (with a w (upload (stale-dpm (stale (invalid w 1))) (ad-ptr s 1) xt)
+                       (with b w (if (fx= a 0) (run w (cast-prog s) nil) (cons a w))
+                         (with c w (if (and (fx= b 0) hist) (upload w (ad-ptr s 16) old) (cons b w))
+                           (finish w c "set_step_state" (cat "step=" (str step))
+                                   (lambda ((w (Task d))) -> (Task d)
+                                     (if hist
+                                         (let ((v (valid w 9))) (with-e v (engine-with-dpm-step (task-e v) step)))
+                                         (valid w 1))))))))))))))
+
+  ;; Encodes CLIP and T5 token ids (i32 bytes; 77 and txt-len per image).
+  (def (diffusion-encode-text d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (batch i64) (clip str) (t5 str)) ->
+      (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let ((b (runconfig-batch (site-rc s))) (n (runconfig-txt-len (site-rc s))))
+          (cond ((not (modelconfig-has-te (site-mc s))) (fail w -8 "text encoders not loaded"))
+                ((not (and (fx= batch b) (fx= (len clip) (fx* b 308)) (fx= (len t5) (fx* (fx* b n) 4))))
+                 (fail w -1 "encode_text shape mismatch"))
+                ((not (and (ids-ok clip 0 49408) (ids-ok t5 0 32128))) (fail w -1 "token id out of range"))
+                (t (in-ctx w
+                     (with a w (uploads (conds- (stale (invalid w 48)) 2)
+                                        (list (cons (ad-ptr s 17) clip) (cons (+ (ad-ptr s 17) (fx* b 308)) t5)))
+                       (with c w (if (fx= a 0) (timed w (text-prog s) nil 103) (cons a w))
+                         (finish w c "encode_text" (cat "txt_len=" (str n))
+                                 (lambda ((w (Task d))) -> (Task d) (valid (conds+ w 2) 48))))))))))))
+
+  ;; Reads the first tensor of tries, (name . dtype) pairs, that a safetensors file holds with this shape of n elements.
+  ;; what names the tensor in an error, or is "" when it isn't wanted.
+  (def- (read-cond d !e :where (Drv d !e))
+      ((w (Task d)) (path str) (what str) (tries (list (pair str str))) (shape (list i64)) (n i64))
+      -> (pair Reply (Task d)) !e
+    (cond ((equal what "") (cons (ok "") w)) ((null tries) (fail w -3 (cat what " missing or mismatched")))
+          (t (let ((ty (cdr (car tries))))
+               (with r w (ask w (ReadCond path (car (car tries)) ty shape))
+                 (cond ((and (fx= (ret-rc r) 0) (fx= (len (ret-bytes r)) (fx* n (if (equal ty "BF16") 2 4))))
+                        (cons (ok (ret-bytes r)) w))
+                       ((not (or (fx= (ret-rc r) 0) (fx= (ret-rc r) -2))) (fail w -2 (cat "cannot read " path)))
+                       (t (read-cond w path what (cdr tries) shape n))))))))
+  ;; Reads a FLUX embedding under either of its names as BF16. A file may hold it as BF16 or as f32, which is rounded.
+  (def- (read-embeds d !e :where (Drv d !e))
+      ((w (Task d)) (path str) (what str) (alt str) (shape (list i64)) (n i64)) -> (pair Reply (Task d)) !e
+    (with r w (read-cond w path what
+                         (list (cons what "BF16") (cons what "F32") (cons alt "BF16") (cons alt "F32")) shape n)
+      (let ((b (reply-text r)))
+        (cons (if (and (fx= (reply-rc r) 0) (fx= (len b) (fx* n 4))) (ok (narrow b 0 (strbuf-new (fx* n 2)))) r) w))))
+  ;; f32 bytes as BF16, ties to even.
+  (def- narrow ((b str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len b))
+        (strbuf-to-str out)
+        (narrow b (fx+ i 4) (strbuf-push-u16! out (bf16-bits (bytes-u32-at b i))))))
+  ;; Loads conditioning from a safetensors file. mask has 1 for z0, 2 for both FLUX embeddings and 4 for DiT class ids.
+  ;; All tensors are read and checked before the device or the engine changes.
+  (def (diffusion-load-cond d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (path str) (mask i64)) ->
+      (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let* ((mc (site-mc s)) (rc (site-rc s)) (b (runconfig-batch rc)) (n (runconfig-txt-len rc))
+               (fl (ad-flux-p mc)) (on (lambda ((bit i64) (x str)) -> str (if (has-bit mask bit) x ""))))
+          (cond ((equal path "") (fail w -1 "conditioning path is empty"))
+                ((not (in-range mask 1 7)) (fail w -1 "invalid required_mask"))
+                ((if fl (has-bit mask 2) (has-bit mask 1)) (fail w -1 "conditioning of the other architecture"))
+                (t (with z w (read-cond w path (on 0 "z0") (list (cons "z0" "F32"))
+                                        (list b (modelconfig-latent-ch mc) (fx/ (runconfig-height rc) 8)
+                                              (fx/ (runconfig-width rc) 8))
+                                        (ad-latent-elems mc rc))
+                     (with c w (if (fx= (reply-rc z) 0)
+                                   (read-embeds w path (on 1 "pooled_prompt_embeds") "clip_pooled" (list b 768)
+                                                (fx* b 768))
+                                   (cons z w))
+                       (with x w (if (fx= (reply-rc c) 0)
+                                     (read-embeds w path (on 1 "prompt_embeds") "t5_hidden" (list b n 4096)
+                                                  (fx* (fx* b n) 4096))
+                                     (cons c w))
+                         (with k w (if (fx= (reply-rc x) 0)
+                                       (read-cond w path (on 2 "class_ids") (list (cons "class_ids" "I32")) (list b)
+                                                  b)
+                                       (cons x w))
+                           (let ((cls (if (has-bit mask 2) (class-block (reply-text k) b) "")))
+                             (cond ((not (fx= (reply-rc k) 0)) (cons k w))
+                                   ((null cls) (fail w -3 "class_id out of range"))
+                                   (t (in-ctx w
+                                        (store-cond w s mask (reply-text z) (reply-text c) (reply-text x)
+                                                    cls)))))))))))))))
+  (def- (store-cond d !e :where (Drv d !e)) ((w (Task d)) (s Site) (mask i64) (z str) (c str) (x str) (cls str)) ->
+      (pair Reply (Task d)) !e
+    (let* ((bits (fxor (if (has-bit mask 0) 1 0) (if (has-bit mask 1) 48 0)))
+           (w (conds- (stale-dpm (stale (invalid w bits))) mask)))
+      (with a w (if (has-bit mask 0) (upload w (ad-ptr s 0) z) (cons 0 w))
+        (with b w (if (and (fx= a 0) (has-bit mask 0)) (run w (step-init-prog s) nil) (cons a w))
+          (with e w (if (and (fx= b 0) (has-bit mask 1))
+                        (uploads w (list (cons (ad-ptr s 4) c) (cons (ad-ptr s 3) x)))
+                        (cons b w))
+            (with f w (if (and (fx= e 0) (has-bit mask 2)) (upload w (ad-ptr s 5) cls) (cons e w))
+              (finish w f "load_cond" (cat "mask=" (str mask))
+                      (lambda ((w (Task d))) -> (Task d) (valid (conds+ w mask) bits)))))))))
+
+  ;;; ---- Runs ----
+
+  (def- replays ((g Graph) (st int) (n i64) (acc (list Op))) -> (list Op)
+    (if (fx<= n 0) acc (replays g st (fx- n 1) (cons (GraphRun (graph-exec g) st) acc))))
+
+  ;; Denoises and decodes the whole run: the end-to-end graph, else a graph per step and one for the decoder, else
+  ;; eager.
+  (def (diffusion-run-e2e d !e :where (Drv d !e)) ((ss (Sess d)) (h int)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let* ((e (task-e w)) (st (main-of e)) (n (runconfig-num-steps (site-rc s)))
+               (whole (not (= (graph-exec (engine-e2e e)) 0)))
+               (loop (and (not whole) (not (= (graph-exec (engine-step e)) 0)))))
+          (cond ((not (has-bit (engine-conds e) 0)) (fail w -8 "z0 latent not loaded"))
+                ((not (equal (missing e) "")) (fail w -8 (missing e)))
+                (t (in-ctx w
+                     (with rc w (timed (stale-dpm (stale (invalid w 1)))
+                                       (cond (whole nil) (loop (step-init-prog s))
+                                             (t (flat (list (step-init-prog s) (all-steps s 0 nil) (vae-prog s)))))
+                                       (cond (whole (replays (engine-e2e e) st 1 nil))
+                                             (loop (append (replays (engine-step e) st n nil)
+                                                           (replays (engine-vae e) st 1 nil)))
+                                             (t nil))
+                                       107)
+                       (if (fx= rc 0)
+                           (cons (ok (cat "steps=" (str n) " graph="
+                                          (cond (whole "e2e") (loop "step+vae") (t "eager"))))
+                                 (valid w 195))
+                           (broke w -5 "run_e2e CUDA failed"))))))))))
+
+  ;; Runs one step eagerly, leaving the model output readable, and applies the scheduler update when asked. A
+  ;; second-order DPM step needs the history of the step before it.
+  (def (diffusion-run-step d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (step i64) (apply-p bool)) ->
+      (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let* ((e (task-e w)) (rc (site-rc s)) (n (runconfig-num-steps rc)) (dpm (fx= (runconfig-sched rc) 2))
+               (fl (ad-flux-p (site-mc s))))
+          (cond ((not (in-range step 0 (fx- n 1))) (fail w -1 "step index out of range"))
+                ((not (has-bit (engine-slots e) 0)) (fail w -8 "latents not valid before run_step"))
+                ((not (equal (missing e) "")) (fail w -8 (missing e)))
+                ((and dpm apply-p (fx= (row-order (pvec-ref (schedule-rows (site-sc s)) step)) 2)
+                      (not (fx= (engine-dpm-step e) step)))
+                 (fail w -8 "DPM2M order-2 step requires valid prev_x0"))
+                (t (in-ctx w
+                     (with a w (upload (if apply-p (stale-dpm (stale (invalid w 1))) (stale w)) (ad-ptr s 10)
+                                       (i32s (list step)))
+                       (with r w (if (fx= a 0) (timed w (step-prog s step 0 apply-p t) nil 104) (cons a w))
+                         (cond ((not (fx= r 0)) (broke w -5 "run_step CUDA failed"))
+                               ((not apply-p) (cons (ok (cat "step=" (str step))) (valid w 2)))
+                               ((and dpm (fx< step (fx- n 1)))
+                                (let ((v (valid w 15)))
+                                  (cons (ok (cat "step=" (str step)))
+                                        (with-e v (engine-with-dpm-step (task-e v) (fx+ step 1))))))
+                               (t (cons (ok (cat "step=" (str step))) (valid w (if fl 3 7))))))))))))))
+
+  ;; Decodes the live latents.
+  (def (diffusion-run-vae d !e :where (Drv d !e)) ((ss (Sess d)) (h int)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w (when-ready w s
+      (let ((g (engine-vae (task-e w))))
+        (if (not (has-bit (engine-slots (task-e w)) 0))
+          (fail w -8 "latents not valid")
+          (in-ctx w
+            (with rc w (if (= (graph-exec g) 0) (timed (invalid w 192) (vae-prog s) nil 106)
+                         (timed (invalid w 192) nil (replays g (main-of (task-e w)) 1 nil) 106))
+              (if (fx= rc 0) (cons (ok "vae=1") (valid w 192)) (broke w -5 "run_vae CUDA failed")))))))))
+
+  ;; Region and device bytes of an output slot, and whether it is BF16 that a readback widens to f32. nil when the slot
+  ;; does not exist for the model.
+  (struct SlotInfo (region i64) (bytes i64) (wide bool))
+  (def- slot-info ((s Site) (slot i64)) -> (? SlotInfo)
+    (let* ((rc (site-rc s)) (b (runconfig-batch rc)) (px (fx* b (fx* (runconfig-height rc) (runconfig-width rc))))
+           (lat (lat-bytes s)) (fl (ad-flux-p (site-mc s)))
+           (one (lambda ((ok-p bool) (r i64) (n i64) (wide bool)) -> (? SlotInfo)
+                  (if ok-p (make-slotinfo r n wide) nil))))
+      (case slot
+        (0 (one t 1 lat nil)) (1 (one t 14 (if fl lat (fx* 4 lat)) nil)) (2 (one (not fl) 15 lat nil))
+        (3 (one (not fl) 16 lat nil)) (4 (one fl 3 (fx* (fx* b (runconfig-txt-len rc)) 8192) t))
+        (5 (one fl 4 (fx* b 1536) t)) (6 (one t 42 (fx* px 6) t)) (7 (one t 13 (fx* px 3) nil)) (else nil))))
+  ;; Bytes a readback of slot gives, or 0.
+  (def diffusion-slot-bytes ((e Engine) (slot i64)) -> i64
+    (let ((s (engine-site e)))
+      (if (null s)
+          0
+          (let ((i (slot-info s slot))) (if (null i) 0 (fx* (slotinfo-bytes i) (if (slotinfo-wide i) 2 1)))))))
+  (def- widen ((b str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len b)) (strbuf-to-str out) (widen b (fx+ i 2) (strbuf-push-u32! out (fxshl (bytes-u16-at b i) 16)))))
+
+  ;; Bytes of a valid output slot, as f32 or RGB bytes.
+  (def (diffusion-copy-out d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (slot i64)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (when-ready w s
+        (let ((i (slot-info s slot)) (e (task-e w)))
+          (cond ((not (in-range slot 0 7)) (fail w -1 "invalid tensor slot"))
+                ((null i) (fail w -1 "invalid slot for arch"))
+                ((not (has-bit (engine-slots e) slot)) (fail w -8 "tensor slot not valid"))
+                (t (in-ctx w
+                     (with a w (ops w
+                                    (list (D2H (engine-stage e) (ad-ptr s (slotinfo-region i)) (slotinfo-bytes i)
+                                               (main-of e))))
+                       (with b w (if (fx= a 0) (settle w) (cons a w))
+                         (with r w (if (fx= b 0)
+                                       (ask w (HostGet (engine-stage e) (slotinfo-bytes i)))
+                                       (cons (make-ret b 0 0 "") w))
+                           (if (and (fx= (ret-rc r) 0) (fx= (len (ret-bytes r)) (slotinfo-bytes i)))
+                               (cons (ok (if (slotinfo-wide i)
+                                             (widen (ret-bytes r) 0 (strbuf-new (fx* 2 (slotinfo-bytes i))))
+                                             (ret-bytes r)))
+                                     w)
+                               (broke w -5 "copying a tensor out failed"))))))))))))
+
+  ;;; ---- Statistics ----
+
+  ;; Statistic 0 weight bytes, 1 arena bytes, 2 both, 3 graph nodes or 4 timed GEMM shapes.
+  (def diffusion-stat-i64 ((e Engine) (id i64)) -> Reply
+    (case id
+      (0 (ok (str (engine-weight-bytes e)))) (1 (ok (str (engine-work-bytes e))))
+      (2 (ok (str (fx+ (engine-weight-bytes e) (engine-work-bytes e))))) (3 (ok (str (node-count e))))
+      (4 (ok (str (engine-tuned e)))) (else (make-reply -1 "unknown integer stat"))))
+  ;; Milliseconds spent loading (100), tuning, capturing, encoding text, in a step, denoising, decoding and end to end.
+  (def diffusion-stat-f64 ((e Engine) (id i64)) -> Reply
+    (if (in-range id 100 107)
+        (ok (str (pvec-ref (engine-ms e) (fx- id 100))))
+        (make-reply -1 "unknown millisecond stat")))
+  ;; The model config as key=value words.
+  (def diffusion-config-line ((e Engine)) -> str
+    (let ((mc (engine-mc e)))
+      (cat "arch=" (str (modelconfig-arch mc)) " layers=" (str (modelconfig-layers mc)) " single="
+           (str (modelconfig-single mc)) " heads=" (str (modelconfig-heads mc)) " head_dim="
+           (str (modelconfig-head-dim mc)) " hidden=" (str (modelconfig-hidden mc)) " classes="
+           (if (ad-flux-p mc) "0" "1000") " vae_channels=" (str (modelconfig-latent-ch mc)) " text="
+           (if (modelconfig-has-te mc) "1" "0") " weight_bytes=" (str (engine-weight-bytes e)))))
+
+  ;;; ---- Allocation audit ----
+
+  ;; Family of an audited allocator: host families 0..6, CUDA families 10..19, or -1.
+  (def diffusion-alloc-family ((name str)) -> i64
+    (let ((async (or (s/contains name "Async") (s/contains name "FromPool")))
+          (starts (lambda ((p str)) -> bool (s/starts-with name p))))
+      (cond ((equal name "malloc") 0) ((equal name "calloc") 1) ((equal name "realloc") 2)
+            ((equal name "posix_memalign") 3) ((equal name "aligned_alloc") 4) ((equal name "mmap") 5)
+            ((equal name "sbrk") 6) ((or (starts "cudaHostAlloc") (starts "cudaMallocHost")) 12)
+            ((starts "cudaFreeHost") 13) ((starts "cudaMalloc") (if async 14 10))
+            ((starts "cudaFree") (if async 15 11))
+            ((or (starts "cuMemAlloc") (starts "cuMemHostAlloc") (starts "cuArrayCreate") (starts "cuArray3DCreate")
+                 (starts "cuMipmappedArrayCreate"))
+             (if async 18 16))
+            ((or (starts "cuMemFree") (starts "cuArrayDestroy") (starts "cuMipmappedArrayDestroy")) (if async 18 17))
+            ((or (starts "cuMemCreate") (starts "cuMemMap") (starts "cuMemUnmap") (starts "cuMemRelease")
+                 (starts "cuMemAddress"))
+             19)
+            (t -1))))
+  (def- bump ((v (pvec i64)) (i i64)) -> (pvec i64) (pvec-set v i (fx+ (pvec-ref v i) 1)))
+  ;; Counts one allocation when its side of the audit is armed.
+  (def (diffusion-gate-record d) ((ss (Sess d)) (name str)) -> (Sess d)
+    (let ((g (sess-gate ss)) (f (diffusion-alloc-family name)))
+      (cond ((and (in-range f 0 6) (gate-host-armed g)) (sess-with-gate ss (gate-with-host g (bump (gate-host g) f))))
+            ((and (fx>= f 10) (gate-cupti-armed g))
+             (sess-with-gate ss (gate-with-cupti g (bump (gate-cupti g) (fx- f 10)))))
+            (t ss))))
+
+  ;; Asks the driver for an audit change and applies it to the gate on success.
+  (def- (audit-verb d !e :where (Drv d !e)) ((ss (Sess d)) (what i64) (g Gate) (text str)) -> (pair Reply (Sess d)) !e
+    (let ((r (drv (sess-drv ss) (Audit what))))
+      (if (fx= (ret-rc (car r)) 0) (cons (ok text) (-> ss (sess-with-drv (cdr r)) (sess-with-gate g)))
+        (cons (make-reply -5 "allocation audit call failed") (sess-with-drv ss (cdr r))))))
+  (def- sum ((v (pvec i64)) (i i64) (n i64)) -> i64
+    (if (fx>= i (pvec-len v)) n (sum v (fx+ i 1) (fx+ n (pvec-ref v i)))))
+  ;; Hits of a host family, or of all seven for -1.
+  (def- host-hits ((v (pvec i64)) (i i64)) -> Reply (if (fx= i -1) (ok (str (sum v 0 0))) (hits v i)))
+  (def- hits ((v (pvec i64)) (i i64)) -> Reply
+    (if (in-range i 0 (fx- (pvec-len v) 1)) (ok (str (pvec-ref v i))) (make-reply -1 "allocation family out of range")))
+  (def- (gate-verb d !e :where (Drv d !e)) ((ss (Sess d)) (b str) (n i64)) -> (pair Reply (Sess d)) !e
+    (let* ((g (sess-gate ss))
+           (set (lambda ((g Gate) (text str)) -> (pair Reply (Sess d)) (cons (ok text) (sess-with-gate ss g))))
+           (host-on (gate-with-host-armed (gate-with-host g (zeros 7 (pvec-empty))) t)))
+      (case b
+        ("ad_host_alloc_guard_reset_and_arm" (set host-on "armed=1"))
+        (("ad_host_alloc_guard_disarm" "ad_cg_host_disarm") (set (gate-with-host-armed g nil) "armed=0"))
+        (("ad_host_alloc_guard_hits" "ad_cg_host_hits") (cons (host-hits (gate-host g) n) ss))
+        ("ad_cg_subscribe" (audit-verb ss 1 (gate-with-subscribed g t) "subscribed=1"))
+        ("ad_cg_unsubscribe" (audit-verb ss 0 (gate-with-cupti-armed (gate-with-subscribed g nil) nil)
+                                         "subscribed=0"))
+        ("ad_cg_arm" (if (gate-subscribed g)
+                         (set (gate-with-cupti-armed (gate-with-cupti g (zeros 10 (pvec-empty))) t) "armed=1")
+                         (cons (make-reply -8 "CUPTI isn't subscribed") ss)))
+        ("ad_cg_disarm" (set (gate-with-cupti-armed g nil) "armed=0"))
+        ("ad_cg_hits" (cons (hits (gate-cupti g) n) ss))
+        ("ad_cg_host_init" (audit-verb ss 2 (gate-with-host-init g t) "host_init=1"))
+        (else (if (gate-host-init g)
+                  (set host-on "armed=1")
+                  (cons (make-reply -8 "host interposer isn't resolved") ss))))))
+
+  ;;; ---- Dispatch ----
+
+  ;; Verb, engine binding and argument kinds: p text, n fixnum, b 0 or 1, i integer of any width, h handle, t tensor id.
+  (def- table () -> (list (list str))
+    '(("DIFFUSION_CREATE" "ad_ffi_create" "pnnbi") ("DIFFUSION_DESTROY" "ad_ffi_destroy" "h")
+      ("DIFFUSION_GET_MODEL_CONFIG" "ad_ffi_get_model_config" "h")
+      ("DIFFUSION_PREPARE_RUN" "ad_ffi_prepare_run" "hnnnnnn") ("DIFFUSION_ENCODE_TEXT" "ad_ffi_encode_text" "hntt")
+      ("DIFFUSION_LOAD_COND_SAFETENSORS" "ad_ffi_load_cond_safetensors" "hpn")
+      ("DIFFUSION_SET_LATENTS_HOST" "ad_ffi_set_latents_host" "ht")
+      ("DIFFUSION_SET_CLASS_IDS" "ad_ffi_set_class_ids" "ht")
+      ("DIFFUSION_SET_STEP_STATE" "ad_ffi_set_step_state" "hntt") ("DIFFUSION_RUN_E2E" "ad_ffi_run_e2e" "h")
+      ("DIFFUSION_RUN_STEP" "ad_ffi_run_step" "hnb") ("DIFFUSION_RUN_VAE" "ad_ffi_run_vae" "h")
+      ("DIFFUSION_COPY_TENSOR_OUT" "ad_ffi_copy_tensor_out" "hnt")
+      ("DIFFUSION_GET_STAT_I64" "ad_ffi_get_stat_i64" "hn") ("DIFFUSION_GET_STAT_F64" "ad_ffi_get_stat_f64" "hn")
+      ("DIFFUSION_LAST_ERROR" "ad_ffi_last_error" "h") ("DIFFUSION_READ_MODEL_FILE" "ad_ffi_read_model_file" "pppn")
+      ("DIFFUSION_VALIDATE_SLAB_PLAN" "ad_validate_slab_plan" "nnnnni")
+      ("DIFFUSION_VALIDATE_SCHEDULE" "ad_validate_schedule" "nnnn")
+      ("DIFFUSION_ALLOC_GUARD_RESET_AND_ARM" "ad_host_alloc_guard_reset_and_arm" "")
+      ("DIFFUSION_ALLOC_GUARD_DISARM" "ad_host_alloc_guard_disarm" "")
+      ("DIFFUSION_ALLOC_GUARD_HITS" "ad_host_alloc_guard_hits" "n") ("DIFFUSION_CUPTI_SUBSCRIBE" "ad_cg_subscribe" "")
+      ("DIFFUSION_CUPTI_UNSUBSCRIBE" "ad_cg_unsubscribe" "") ("DIFFUSION_CUPTI_ARM" "ad_cg_arm" "")
+      ("DIFFUSION_CUPTI_DISARM" "ad_cg_disarm" "") ("DIFFUSION_CUPTI_HITS" "ad_cg_hits" "n")
+      ("DIFFUSION_CUPTI_HOST_INIT" "ad_cg_host_init" "") ("DIFFUSION_CUPTI_HOST_ARM" "ad_cg_host_arm" "")
+      ("DIFFUSION_CUPTI_HOST_DISARM" "ad_cg_host_disarm" "") ("DIFFUSION_CUPTI_HOST_HITS" "ad_cg_host_hits" "n")
+      ("DIFFUSION_ALLOC_FAMILY" "alloc_family_of" "p")))
+  (def- column ((xs (list (list str))) (i i64)) -> (list str)
+    (if (null xs) nil (cons (nth i (car xs)) (column (cdr xs) i))))
+  ;; The wire verbs, or with binding set the engine bindings, in one order.
+  (def diffusion-verbs ((binding bool)) -> (list str) (column (table) (if binding 1 0)))
+  (def- row-of ((xs (list (list str))) (i i64) (x str)) -> (? (list str))
+    (cond ((null xs) nil) ((equal (nth i (car xs)) x) (car xs)) (t (row-of (cdr xs) i x))))
+
+  ;; Integer arguments by position, with 0 for text, or nil when the count, a number or its range is wrong.
+  (def- ints-of ((args (list str)) (kinds str) (i i64) (acc (list int))) -> (? (vec int))
+    (if (null args)
+        (if (fx= i (len kinds)) (apply vec (reverse acc)) nil)
+        (let ((k (if (fx< i (len kinds)) (sub kinds i (fx+ i 1)) "")) (v (s/parse-int-strict (car args))))
+          (if (case k
+                ("p" t) ("n" (fixnump v)) ("b" (or (equal v 0) (equal v 1))) (("h" "i" "t") (integerp v)) (else nil))
+              (ints-of (cdr args) kinds (fx+ i 1) (cons (if (integerp v) v 0) acc))
+              nil))))
+
+  (def- code-name ((rc i64)) -> str
+    (case rc
+      (-1 "ERR_INVALID_ARG") (-2 "ERR_IO") (-3 "ERR_SAFETENSORS") (-4 "ERR_OOM") (-5 "ERR_CUDA") (-6 "ERR_GRAPH")
+      (-7 "ERR_UNSUPPORTED") (else "ERR_STATE")))
+  (def- (answer d) ((r (pair Reply (Sess d)))) -> (pair (Sess d) (pair sym any))
+    (let ((rc (reply-rc (car r))) (text (reply-text (car r))))
+      (cons (cdr r) (if (fx= rc 0) (cons 'ok text) (cons 'err (make-rterr (code-name rc) rc text))))))
+  (def- (refuse d) ((ss (Sess d)) (code str) (msg str)) -> (pair (Sess d) (pair sym any))
+    (cons ss (cons 'err (make-rterr code -1 msg))))
+
+  ;; Bytes of caller tensor id for engine h. A failed engine refuses before the driver is asked, and a sticky code fails
+  ;; it.
+  (def- (tensor d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (id int)) -> (pair Reply (Sess d)) !e
+    (on-engine ss h w
+      (with r w (ask w (TensorGet id))
+        (cond ((fx= (ret-rc r) 0) (cons (ok (ret-bytes r)) w)) ((failed w) (fail w -5 (failed-text)))
+              (t (cons (make-reply -1 (cat "stale tensor " (str id))) w))))))
+  ;; What a failed tensor op answers: a stale tensor, or the engine's failure.
+  (def- (lost d) ((r (pair Reply (Sess d)))) -> (pair (Sess d) (pair sym any))
+    (if (fx= (reply-rc (car r)) -1) (refuse (cdr r) "ERR_NOT_FOUND" (reply-text (car r))) (answer r)))
+  ;; Binds the bytes of a tensor argument, or refuses.
+  (defmacro with-tensor (v ss h id body)
+    `(let* ((p# (tensor ,ss ,h ,id)) (,v (reply-text (car p#))) ((,ss (Sess d)) (cdr p#)))
+       (if (fx= (reply-rc (car p#)) 0) ,body (lost p#))))
+
+  ;; Verbs on an existing engine e with handle h.
+  (def- (engine-verb d !e :where (Drv d !e)) ((ss (Sess d)) (b str) (args (list str)) (v (vec int)) (e Engine)) ->
+      (pair (Sess d) (pair sym any)) !e
+    (let ((h (at v 0)) (n (lambda ((i i64)) -> i64 (let ((x (at v i))) (if (fixnump x) x 0)))))
+      (case b
+        ("ad_ffi_destroy" (answer (diffusion-destroy ss h)))
+        ("ad_ffi_get_model_config" (answer (cons (ok (diffusion-config-line e)) ss)))
+        ("ad_ffi_prepare_run" (answer (diffusion-prepare ss h
+                                                         (ad-default-run (engine-mc e) (n 1) (n 2) (n 3) (n 4) (n 5)
+                                                                         (n 6)))))
+        ("ad_ffi_encode_text" (with-tensor c ss h (at v 2)
+                                (with-tensor x ss h (at v 3) (answer (diffusion-encode-text ss h (n 1) c x)))))
+        ("ad_ffi_load_cond_safetensors" (answer (diffusion-load-cond ss h (nth 1 args) (n 2))))
+        ("ad_ffi_set_latents_host" (with-tensor z ss h (at v 1) (answer (diffusion-set-latents ss h z))))
+        ("ad_ffi_set_class_ids" (with-tensor c ss h (at v 1) (answer (diffusion-set-classes ss h c))))
+        ("ad_ffi_set_step_state" (with-tensor x ss h (at v 2)
+                                   (if (= (at v 3) 0)
+                                       (answer (diffusion-set-step ss h (n 1) x nil))
+                                       (with-tensor p ss h (at v 3) (answer (diffusion-set-step ss h (n 1) x p))))))
+        ("ad_ffi_run_e2e" (answer (diffusion-run-e2e ss h)))
+        ("ad_ffi_run_step" (answer (diffusion-run-step ss h (n 1) (fx= (n 2) 1))))
+        ("ad_ffi_run_vae" (answer (diffusion-run-vae ss h)))
+        ("ad_ffi_copy_tensor_out" (copy-verb ss h (n 1) (at v 2)))
+        ("ad_ffi_get_stat_i64" (answer (cons (diffusion-stat-i64 e (n 1)) ss)))
+        (else (answer (cons (diffusion-stat-f64 e (n 1)) ss))))))
+  (def- (copy-verb d !e :where (Drv d !e)) ((ss (Sess d)) (h int) (slot i64) (id int)) ->
+      (pair (Sess d) (pair sym any)) !e
+    (let* ((r (diffusion-copy-out ss h slot)) (ss (cdr r)) (b (reply-text (car r))))
+      (if (not (fx= (reply-rc (car r)) 0))
+          (answer r)
+          (let ((p (on-engine ss h w
+                     (with q w (ask w (TensorPut id b))
+                       (cond ((fx= (ret-rc q) 0) (cons (ok (cat "bytes=" (str (len b)))) w))
+                             ((failed w) (fail w -5 (failed-text)))
+                             (t (cons (make-reply -1 (cat "stale tensor " (str id))) w)))))))
+            (if (fx= (reply-rc (car p)) 0) (answer p) (lost p))))))
+
+  ;; Verbs that need no engine.
+  (def- (free-verb d !e :where (Drv d !e)) ((ss (Sess d)) (b str) (args (list str)) (v (vec int))) ->
+      (pair (Sess d) (pair sym any)) !e
+    (let* ((n (lambda ((i i64)) -> i64 (let ((x (at v i))) (if (fixnump x) x 0))))
+           (model (lambda ((arch i64)) -> ModelConfig (if (fx= arch 0) (ad-flux-dev t) (ad-dit-xl)))))
+      (case b
+        ("ad_ffi_create" (answer (diffusion-create ss (car args) (n 1) (n 2) (fx= (n 3) 1) (at v 4))))
+        ("ad_ffi_read_model_file" (cond ((equal (car args) "") (refuse ss "ERR_INVALID_ARG" "model directory is empty"))
+                                        ((not (ad-allowed-model-file (nth 1 args) (nth 2 args)))
+                                         (refuse ss "ERR_INVALID_ARG" "model file isn't on the tokenizer allowlist"))
+                                        ((not (in-range (n 3) 1 67108864))
+                                         (refuse ss "ERR_INVALID_ARG" "max bytes outside 1..64 MiB"))
+                                        (t (let* ((r (drv (sess-drv ss)
+                                                          (ReadFile (cat (car args) "/" (nth 1 args) "/" (nth 2 args))
+                                                                    (n 3))))
+                                                  (ss (sess-with-drv ss (cdr r))))
+                                             (answer (cons (file-text (car r) (n 3) "the model file") ss))))))
+        ("ad_validate_slab_plan" (let* ((mc (model (n 0))) (rc (ad-default-run mc (n 1) (n 2) (n 3) 28 (n 4) 3500))
+                                        (plan (ad-plan-slab mc rc))
+                                        (bad (if (in-range (n 0) 0 1)
+                                                 (ad-validate-slab-plan mc rc plan 0 (at v 5))
+                                                 "invalid architecture")))
+                                   (answer (cons (if (equal bad "")
+                                                     (ok (str (slabplan-total plan)))
+                                                     (make-reply (if (s/contains bad "VRAM") -4 -1) bad))
+                                                 ss))))
+        ("ad_validate_schedule" (let* ((mc (model (n 0))) (side (if (fx= (n 0) 0) 1024 256))
+                                       (rc (ad-default-run mc 1 side side (n 1) (n 2) (n 3)))
+                                       (bad (if (in-range (n 0) 0 1)
+                                                (ad-validate-schedule mc rc (ad-build-schedule mc rc))
+                                                "invalid architecture")))
+                                  (answer (cons (if (equal bad "") (ok "1") (make-reply -1 bad)) ss))))
+        ("alloc_family_of" (let ((f (diffusion-alloc-family (car args))))
+                             (if (fx< f 0)
+                                 (refuse ss "ERR_NOT_FOUND" (cat "not an audited allocator: " (car args)))
+                                 (cons ss (cons 'ok (str f))))))
+        (else (answer (gate-verb ss b (if (fx> (len v) 0) (n 0) 0)))))))
+
+  ;; Runs engine binding b on text arguments. Arguments are checked in full before anything runs. Handle 0 of
+  ;; ad_ffi_last_error reads the session's last error.
+  (def (diffusion-dispatch d !e :where (Drv d !e)) ((ss (Sess d)) (b str) (args (list str))) ->
+      (pair (Sess d) (pair sym any)) !e
+    (let* ((row (row-of (table) 1 b)) (kinds (if (null row) "" (nth 2 row))) (v (ints-of args kinds 0 nil)))
+      (cond ((null row) (refuse ss "ERR_UNKNOWN_VERB" (cat "unknown diffusion binding: " b)))
+            ((null v) (refuse ss "ERR_INVALID_ARG" (cat "bad arguments for " b)))
+            ((not (s/starts-with kinds "h")) (free-verb ss b args v))
+            (t (let ((e (diffusion-engine ss (at v 0))))
+                 (cond ((and (equal b "ad_ffi_last_error") (= (at v 0) 0)) (cons ss (cons 'ok (sess-error ss))))
+                       ((null e) (refuse ss "ERR_NOT_FOUND" (cat "no diffusion engine " (car args))))
+                       ((equal b "ad_ffi_last_error") (cons ss (cons 'ok (engine-error e))))
+                       (t (engine-verb ss b args v e))))))))
+  ;; The same by wire verb.
+  (def (diffusion-dispatch-verb d !e :where (Drv d !e)) ((ss (Sess d)) (verb str) (args (list str))) ->
+      (pair (Sess d) (pair sym any)) !e
+    (let ((row (row-of (table) 0 verb)))
+      (if (null row)
+          (refuse ss "ERR_UNKNOWN_VERB" (cat "unknown diffusion verb: " verb))
+          (diffusion-dispatch ss (nth 1 row) args)))))
