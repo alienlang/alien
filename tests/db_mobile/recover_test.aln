@@ -594,7 +594,54 @@
              (let ((log (cat hdr (raw-frame "SALT0007" (car row) 20 "x"))))
                (err= (rc/check-higher-unlisted-log log 7) (cdr row))))))))
 
+;; Group 11: verify-segments must reject a valid segment file whose byte length differs from the manifest
+;; entry length, in both directions and for genesis and row segments, even when the file itself is intact.
+(def- g-seg-declared-length () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gp-s (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1048576 7 "s"))))
+         (gb-s (genesis-raw gp-s)) (rb (mk-row-seg 42 5 10 1 "rows"))
+         (rb-s (mk-row-seg 42 5 10 1 "r"))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (rs (seg-entry (sg/SEG-KIND-ROWS) "seg-5-0.adms" rb 10 0 0))
+         (gs-long (sg/make-segentry 1 "genesis.adms" (len gb) (seg-crc gb-s) 0 0 0))
+         (gs-short (sg/make-segentry 1 "genesis.adms" (len gb-s) (seg-crc gb) 0 0 0))
+         (rs-long (sg/make-segentry 2 "seg-5-0.adms" (len rb) (seg-crc rb-s) 10 0 0))
+         (rs-short (sg/make-segentry 2 "seg-5-0.adms" (len rb-s) (seg-crc rb) 10 0 0))
+         (l1 (list (log-at 1 1 0)))
+         (sm (put (put (map) "genesis.adms" gb) "seg-5-0.adms" rb))
+         (verify (lambda ((entries (list sg/SegEntry)) (seg-map (map str str)))
+                   (rc/verify-segments (manifest 1 (fp32 42) 1 10 10 1 nil entries l1) seg-map))))
+    (and (err= (verify (list gs rs) sm) 0)
+         (err= (verify (list gs-long rs) (put sm "genesis.adms" gb-s)) 7)
+         (err= (verify (list gs-short rs) sm) 7)
+         (err= (verify (list gs rs-long) (put sm "seg-5-0.adms" rb-s)) 7)
+         (err= (verify (list gs rs-short) sm) 7)
+         (err= (verify (list gs rs) (put sm "genesis.adms" (sub gb 0 (fx- (len gb) 1)))) 7))))
+
+;; Group 12: verify-sealed-outer-ext must reject a trailer-only checksum flip and a wrong expected CRC,
+;; while accepting the intact envelope at its exact length.
+(def- g-sealed-outer-trailer () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (n (len gb)) (crc (seg-crc gb))
+         (eb (ext-bytes-from-str gb))
+         (bad (set-b gb (fx- n 1) (fxor (char-code-at gb (fx- n 1)) 1)))
+         (ebad (ext-bytes-from-str bad))
+         (err (lambda ((raw ext-bytes) (len i64) (exp i64))
+                (err-code (rc/verify-sealed-outer-ext raw len exp)))))
+    (and (fx= (err eb n crc) 0) (fx= (err ebad n crc) 7) (fx= (err eb n (fxor crc 1)) 7)
+         (fx= (err eb (fx- n 1) crc) 7) (fx= (err eb (fx+ n 1) crc) 7))))
+
+;; Group 13: genesis-payload-decode must reject a schema length that does not match the payload byte count.
+(def- g-genesis-decode-len () -> bool
+  (let* ((gpb (ok-str (rc/genesis-payload-encode
+                        (rc/make-genesisparams 2 2 1048576 987654321 "ADSC-V1-SCHEMA")))))
+    (and (err= (rc/genesis-payload-decode gpb) 0)
+         (err= (rc/genesis-payload-decode (set-b gpb 28 11)) 7)
+         (err= (rc/genesis-payload-decode (set-b gpb 28 20)) 7)
+         (err= (rc/genesis-payload-decode (set-b gpb 31 1)) 7))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end g-non-rows-v1-integrity g-log-sizes
-                    g-genesis-fields g-split-sizes g-non-rows-damage g-wide-opcode) 1))
+  (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
+                    g-non-rows-v1-integrity g-log-sizes g-genesis-fields g-split-sizes
+                    g-non-rows-damage g-wide-opcode g-seg-declared-length
+                    g-sealed-outer-trailer g-genesis-decode-len) 1))
