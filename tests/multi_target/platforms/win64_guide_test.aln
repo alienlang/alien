@@ -1241,7 +1241,7 @@
 "
       (list "" 0 "(shm-attach-result #(ok nil))")
       (list "unsupported Windows user target" 0 ""))
-    (list "raw io_uring" ""
+    (list "Linux uring-probe" ""
       "(def xa-cli-main () -> i64 (!io !fs-ro !try)
   (print (xa-try (lambda () (uring-probe)))) 0)
 "
@@ -1573,7 +1573,7 @@
          (flags (check st3 "guide: Typed Alien-S describes freestanding AMD64 COFF and hosted refusal"
                   (s/contains guide (cat "`--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. "
                                         "The compiler refuses hosted programs with `--alien-s`. "
-                                        "See [Windows x64 Objects](alien-s.md#windows-x64-objects)."))
+                                        "See [Typed Alien-S Windows x64 Objects](alien-s.md#windows-x64-objects)."))
                   "update the Compiler Flags section alongside the Typed Alien-S flag cases"))
          (st4 (flag-checks ctx (flag-cases ctx) 0 flags))
          (st5 (dll-check ctx st4))

@@ -1517,7 +1517,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
           (xa-acr-coff-add-hooks (cdr names) builtins (put m (if bi (cadr bi) (cat "rt_acr_clo_" s)) sig)))))))
 
 ;; Map each permitted machine reference to its exact AIR routine signature. Polls, specialized
-;; sends, deadline receives and clocks are direct rewrites with no builtin closure entry.
+;; sends, deadline receives, clocks and ring I/O are direct rewrites with no builtin closure entry.
 (def- xa-acr-coff-hooks ()
   (xa-acr-coff-add-hooks
     '("self" "spawn" "spawn_link" "send" "recv" "recv_timeout" "recv_mbox_raw" "recv_i64_vec" "recv_f64_vec"
@@ -1534,7 +1534,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
     (xa-acr-win-dio-bclo-fn-lbls (xa-acr-all-bclo-fn-lbls (map)))
     (xa-acr-index-asm-roots (xa-acr-parse-sigs
       (cat "rt_acr_poll_slow:: rt_acr_send_move:vv:v rt_acr_recv_deadline:v:v rt_acr_sys_time_ns::v rt_acr_sys_wall_seconds::v "
-        "rt_acr_io_print:ip:v rt_acr_io_print_err:ip:v rt_acr_io_print_str:v:v rt_acr_io_print_err_str:v:v")) (map))))
+        "rt_acr_io_print:ip:v rt_acr_io_print_err:ip:v rt_acr_io_print_str:v:v rt_acr_io_print_err_str:v:v "
+        "rt_acr_io_uring_open:v:v rt_acr_io_uring_close:v:v rt_acr_io_uring_ring_pwrite_sync:vvvvv:v")) (map))))
 
 ;; Console and descriptor calls outside the shared ACR rewrite, whose dirty replacements have the same
 ;; machine ABI. Variadic print has already staged (argc, argv), so only the call target changes.
@@ -1548,7 +1549,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
     ("rt_b_sys_rename_noreplace" . "rt_acr_io_sys_rename_noreplace")
     ("rt_b_fd_pread" . "rt_acr_io_fd_pread") ("rt_b_fd_pwrite" . "rt_acr_io_fd_pwrite")
     ("rt_b_fd_size" . "rt_acr_io_fd_size") ("rt_b_fd_mmap_ro" . "rt_acr_io_fd_mmap_ro")
-    ("rt_b_fd_munmap" . "rt_acr_io_fd_munmap")))
+    ("rt_b_fd_munmap" . "rt_acr_io_fd_munmap")
+    ("rt_b_uring_open" . "rt_acr_io_uring_open") ("rt_b_uring_close" . "rt_acr_io_uring_close")
+    ("rt_b_uring_ring_pwrite_sync" . "rt_acr_io_uring_ring_pwrite_sync")))
 
 ;; Redirect only what the manifest implements. Anything else keeps its stock name and is refused later.
 (def- xa-acr-coff-io-map (names sigs m)

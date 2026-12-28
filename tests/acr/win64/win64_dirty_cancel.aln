@@ -1,7 +1,7 @@
 ;;; tests/acr/win64/win64_dirty_cancel.aln -- Wave 4 blocking-file and forced-cleanup checks for the Windows ACR port.
 ;;; Run with one scheduler, so that any file call made on it would stop every other actor.
 ;;; Usage: win64_dirty_cancel.exe -- files <empty-directory> [<link-directory>] | cleanup <empty-directory> | stall <empty-directory> <release-file>
-;;;        | subproc <empty-directory> <self-exe>
+;;;        | subproc <empty-directory> <self-exe> | positional <empty-directory> | uring-pwrite <empty-directory>
 ;;;   files    contents, Unicode names, errors, descriptors and first-class calls beside a ping pair
 ;;;   positional  shared-descriptor positional I/O and read-only maps across workers
 ;;;   cleanup  kills with looping, waiting, closing and unlinking cleanups, then a kill storm
@@ -892,12 +892,190 @@
     (print "PASS win64_dirty_cancel: mode=positional workers=16 rounds=16 truncate=ok fallback=ok cancel=ok high=ok")
     0))
 
+;;; Positional ring writes ---------------------------------------------------------------------------------
+
+;; Validate input before the first write, and check the shared sequential cursor via a read.
+(def- ring-sequential ((path str)) -> bool (!io !fs !try)
+  (let* ((fd (fd-open path 22 420)) (ring (uring-open 8))
+         (nul (bytes-byte 0)))
+    (check "ring and descriptor open" (and (fx> ring 0) (fx>= fd 0)))
+    (check "initial sequential write" (fx= (sys-fd-write-bytes fd "abcdefgh" 0 8) 8))
+    (check "positional writes at zero, middle and past EOF"
+      (fx= (uring-ring-pwrite-sync ring fd (vec "AB" "XY" "tail") (vec 0 3 11) 1) 8))
+    (let ((cursor (sys-fd-read-bytes fd 4)))
+      (check "cursor stayed at eight"
+        (equal (list (len cursor) (at cursor 0) (at cursor 1) (at cursor 2) (at cursor 3)) (list 4 0 0 0 116))))
+    (check "empty write at a far offset" (fx= (uring-ring-pwrite-sync ring fd (vec "") (vec 8192) 1) 0))
+    (check "empty batch returns zero" (fx= (uring-ring-pwrite-sync ring -1 (vec) (vec) 1) 0))
+    (check "invalid fd" (fx= (uring-ring-pwrite-sync ring -1 (vec "bad") (vec 0) 1) -9))
+    (check "oversized fd does not alias"
+      (fx= (uring-ring-pwrite-sync ring (fx+ fd 4294967296) (vec "bad") (vec 0) 1) -9))
+    (raises "negative offset rejects the whole batch"
+      (lambda () (uring-ring-pwrite-sync ring fd (vec "bad" "") (vec 0 -1) 1)))
+    (raises "batch vectors must match" (lambda () (uring-ring-pwrite-sync ring fd (vec "bad") (vec) 1)))
+    (raises "batch elements must be strings" (lambda () (uring-ring-pwrite-sync ring fd (vec 1) (vec 0) 1)))
+    (raises "offsets must be integers" (lambda () (uring-ring-pwrite-sync ring fd (vec "bad") (vec "0") 1)))
+    (let ((ro (fd-open path 0 0)))
+      (check "read-only fd is valid" (fx>= ro 0))
+      (check "read-only file rejects writing" (fx= (uring-ring-pwrite-sync ring ro (vec "bad") (vec 0) 1) -9))
+      (check "read-only fd rejects empty writes"
+        (fx= (uring-ring-pwrite-sync ring ro (vec "" "") (vec 0 4) 0) -9))
+      (check "close read-only fd" (fx= (fd-close ro) 0)))
+    (check "close fd" (fx= (fd-close fd) 0))
+    (check "stale fd" (fx= (uring-ring-pwrite-sync ring fd (vec "bad") (vec 0) 1) -9))
+    (check "close ring" (fx= (uring-close ring) 0))
+    (let ((new (uring-open 1)))
+      (check "stale ring" (and (fx> new 0) (not (fx= ring new))
+                            (fx= (uring-ring-pwrite-sync ring fd (vec "bad") (vec 0) 1) -22)
+                            (fx= (uring-close ring) -22)))
+      (check "close new ring" (fx= (uring-close new) 0)))
+    (check "persisted contents and hole after close" (equal (read-file path) (cat "ABcXYfgh" nul nul nul "tail")))))
+
+;; Force the original handle fallback before the first positioned operation.
+(def- ring-fallback ((dir str) (ring i64)) -> bool (!io !fs !exec)
+  (let* ((path (cat dir "/ring-fallback.bin")) (fd (fd-open path 22 420))
+         (win-path (s/replace-all path "/" "\\")))
+    (check "ring fallback open" (fx>= fd 0))
+    (check "ring fallback prefix" (fx= (sys-fd-write-bytes fd "abcdef" 0 6) 6))
+    (check "set ring read-only attribute"
+      (fx= (nth 0 (sys-exec (list "cmd.exe" "/c" "attrib" "+r" win-path) "")) 0))
+    (let ((new (fd-open path 2 0)))
+      (check "ring read-only attribute refuses write access"
+        (if (fx< new 0) t (progn (fd-close new) nil))))
+    (check "ring fallback batch"
+      (fx= (uring-ring-pwrite-sync ring fd (vec "XY" "Z") (vec 1 4) 1) 3))
+    (check "ring fallback restores cursor" (fx= (sys-fd-write-bytes fd "!" 0 1) 1))
+    (check "close ring fallback fd" (fx= (fd-close fd) 0))
+    (check "clear ring read-only attribute"
+      (fx= (nth 0 (sys-exec (list "cmd.exe" "/c" "attrib" "-r" win-path) "")) 0))
+    (check "ring fallback contents and unlink" (and (equal (read-file path) "aXYdZf!") (sys-unlink path)))))
+
+;; Read back a write above 4 GiB, then check that an append descriptor ignores offsets.
+(def- ring-high-and-append ((dir str)) -> bool (!io !fs !exec)
+  (let* ((path (cat dir "/ring-high-append.bin")) (ring (uring-open 4))
+         (fd (fd-open path 22 420)) (off 4295036928))
+    (check "ring high-offset open" (and (fx> ring 0) (fx>= fd 0)))
+    (check "ring high-offset write" (fx= (uring-ring-pwrite-sync ring fd (vec "high") (vec off) 1) 4))
+    (check "ring high-offset size and bytes"
+      (and (fx= (fd-size fd) (fx+ off 4)) (equal (fd-pread fd 4 off) "high")))
+    (check "close high-offset fd" (fx= (fd-close fd) 0))
+    (let ((append-fd (fd-open path 33 0)))
+      (check "ring append open" (fx>= append-fd 0))
+      (check "ring append at EOF"
+        (fx= (uring-ring-pwrite-sync ring append-fd (vec "A" "BC") (vec 0 999) 0) 3))
+      (check "close ring append fd" (fx= (fd-close append-fd) 0)))
+    (let ((ro (fd-open path 0 0)))
+      (check "ring append follows high-offset bytes"
+        (and (fx>= ro 0) (fx= (fd-size ro) (fx+ off 7)) (equal (fd-pread ro 7 off) "highABC")))
+      (check "close ring append reader" (fx= (fd-close ro) 0)))
+    (check "unlink ring high-offset file" (sys-unlink path))
+    (ring-fallback dir ring)
+    (check "close high-offset and append ring" (fx= (uring-close ring) 0))))
+
+;; One actor per disjoint extent, sharing a single descriptor but holding its own ring.
+(def- ring-writer ((parent pid) (fd i64) (i i64)) (!fs !actors)
+  (let* ((ring (uring-open 2)) (base (fx* i 32)) (s (repeat-to (str i) 16)))
+    (send parent 'ring-ready)
+    (recv)
+    (let ((n (uring-ring-pwrite-sync ring fd (vec s "" s) (vec base 8192 (fx+ base 16)) 1)))
+      (send parent (list i n (uring-close ring))))))
+
+;; Start eight writers and collect their expected extents in file order.
+(def- ring-start ((me pid) (fd i64) (i i64) (workers (list pid)) (expected str)) -> (pair (list pid) str) (!fs !actors)
+  (if (fx= i 8) (cons workers expected)
+    (ring-start me fd (fx+ i 1) (cons (spawn ring-writer (list me fd i)) workers)
+      (cat expected (repeat-to (str i) 32)))))
+
+;; Wait for each writer to open its ring before any starts writing.
+(def- ring-await-ready ((n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (progn (check "writer ready" (eq (next "ring-ready" 10000) 'ring-ready))
+      (ring-await-ready (fx- n 1)))))
+
+;; Tell every writer it can submit its write.
+(def- ring-release-writers ((workers (list pid))) -> bool !actors
+  (if (null workers) t
+    (progn (send (car workers) 'start) (ring-release-writers (cdr workers)))))
+
+;; Every writer must report its own count and successfully close its ring.
+(def- ring-await-results ((n i64) (seen i64)) -> bool !actors
+  (if (fx= n 0) t
+    (let* ((r (next "ring result" 10000)) (j (nth 0 r)) (mask (fxshl 1 j)))
+      (check "distinct writer completed and closed its ring"
+        (and (fx>= j 0) (fx< j 8) (fx= (fxand seen mask) 0) (fx= (nth 1 r) 32) (fx= (nth 2 r) 0)))
+      (ring-await-results (fx- n 1) (fxor seen mask)))))
+
+;; Release all writers together and verify that every extent persisted on the same file.
+(def- ring-concurrent ((path str)) -> bool (!io !fs !actors)
+  (let* ((fd (fd-open path 22 420)) (_ok (check "shared descriptor open" (fx>= fd 0)))
+         (batch (ring-start (self) fd 0 nil "")))
+    (ring-await-ready 8)
+    (ring-release-writers (car batch))
+    (ring-await-results 8 0)
+    (check "sequential cursor is still zero" (fx= (sys-fd-write-bytes fd "@" 0 1) 1))
+    (check "close shared descriptor" (fx= (fd-close fd) 0))
+    (check "all disjoint writes persisted" (equal (read-file path) (cat "@" (sub (cdr batch) 1 256))))))
+
+;; Form monotonically increasing offsets so any cancelled run writes only a prefix.
+(def- ring-batch-args ((s str) (i i64) (bufs (list str)) (offs (list i64))) -> (pair (list str) (list i64))
+  (if (fx< i 0) (cons bufs offs)
+    (ring-batch-args s (fx- i 1) (cons s bufs) (cons (fx* i 8192) offs))))
+
+;; Keep a request live over many native writes, without repeatedly allocating its source string.
+(def- ring-victim ((parent pid) (ring i64) (fd i64)) (!fs !actors)
+  (let ((args (ring-batch-args (repeat-to "q" 8192) 1023 nil nil)))
+    (send parent 'ring-armed)
+    (uring-ring-pwrite-sync ring fd (apply vec (car args)) (apply vec (cdr args)) 1)
+    (recv)))
+
+;; An empty batch needs no descriptor or worker. It detects that a live writer owns this ring.
+(def- ring-busy ((ring i64) (deadline i64)) -> bool (!io !fs)
+  (and (fx< (sys-time-ns) deadline)
+       (or (fx= (uring-ring-pwrite-sync ring -1 (vec) (vec) 0) -16)
+           (ring-busy ring deadline))))
+
+;; Kill an admitted submitter, wait for the ring to drain, then reuse the path.
+(def- ring-cancel ((path str)) -> bool (!io !fs !actors)
+  (let* ((fd (fd-open path 22 420)) (ring (uring-open 64))
+         (peer (spawn pong nil)) (me (self)) (v (spawn ring-victim (list me ring fd))))
+    (monitor v)
+    (check "victim armed" (eq (next "ring-armed" 10000) 'ring-armed))
+    (check "victim owns the ring before cancellation" (ring-busy ring (fx+ (sys-time-ns) 1000000000)))
+    (sup/exit-actor v 'kill)
+    (check "cancellation observed" (equal (next "ring victim down" 10000) (list 'down v 'error)))
+    (send peer (list me 42))
+    (check "scheduler remains responsive" (equal (next "ring peer" 10000) (list 'pong 42)))
+    (send peer 'stop)
+    (send me 'ring-mail)
+    (check "close cancelled ring" (fx= (uring-close ring) 0))
+    (check "ring close preserves queued mail" (eq (next "ring-mail" 10000) 'ring-mail))
+    (check "close cancelled descriptor" (fx= (fd-close fd) 0))
+    (let ((data (read-file path)))
+      (check "an in-flight batch never writes torn or unowned bytes"
+        (and (fx<= (len data) 8388608) (equal data (repeat-to "q" (len data))))))
+    (let ((fresh (fd-open path 22 420)) (new (uring-open 1)))
+      (check "fresh write after cancellation" (fx= (uring-ring-pwrite-sync new fresh (vec "ok") (vec 0) 1) 2))
+      (check "fresh handles close" (and (fx= (fd-close fresh) 0) (fx= (uring-close new) 0)))
+      (check "retired request cannot write into new descriptor" (equal (read-file path) "ok")))))
+
+;; Run offsets, append, fallback, shared-descriptor and cancellation checks.
+(def- run-uring-pwrite ((dir str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((path (cat dir "/uring-pwrite.bin")))
+    (ring-sequential path)
+    (ring-high-and-append dir)
+    (ring-concurrent path)
+    (ring-cancel path)
+    (check "remove pwrite test file" (sys-unlink path))
+    (print "PASS win64_dirty_cancel: mode=uring-pwrite positions=ok errors=ok actors=8 cancel=ok high=ok append=ok fallback=ok")
+    0))
+
 ;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try !dyn)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
     (cond
       ((and (fx>= n 2) (fx<= n 3) (equal mode "files")) (run-files (nth 1 av) (if (fx= n 3) (nth 2 av) nil)))
       ((and (fx= n 2) (equal mode "positional")) (run-positional (nth 1 av)))
+      ((and (fx= n 2) (equal mode "uring-pwrite")) (run-uring-pwrite (nth 1 av)))
       ((and (fx= n 2) (equal mode "cleanup")) (run-cleanup (nth 1 av)))
       ((and (fx= n 3) (equal mode "stall")) (run-stall (nth 1 av) (nth 2 av)))
       ((and (fx= n 1) (equal mode "stdin")) (run-stdin))

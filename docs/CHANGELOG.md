@@ -62,6 +62,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the compiler and the verifier. The verifiers no longer accept an AArch64 `adr-lbl` that writes the stack pointer.
 - AlienDB Mobile's native conformance tests now attach the mock engine's pthreads through hosted Alien
   callbacks. The integration tests link directly to the engine entry points, removing 74 lines of C test shims.
+- Win64 ACR supports positional ring writes on dirty-I/O workers, with optional file flushing and
+  no change to the descriptor's sequential cursor.
 
 - **Dual-arch P1-B Batch-2E 43-Cell Core RecSys & 16-Bit SeqOps certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
   Replaced provisional `bench/ml/results/results_h100_recsys.json` in place and published the dual-arch A100-80GB
