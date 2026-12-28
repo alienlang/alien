@@ -744,7 +744,8 @@
                  (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
                    (append prefix (if (member id (list "abi" "mobile" "w7_kernels"))
                                     (list "--jobs" (str jobs) dir) (list dir)))))))
-    (vec id argv nil nil 1800)))
+    (vec id argv (if (or (equal id "tokenizer") (equal id "bench_protocol"))
+                   (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
 
 ;; The job specs of every suite, in submission order.
 (def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64)) -> (list (vec any)) (!io !fs !fs-ro)

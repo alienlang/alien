@@ -672,22 +672,24 @@
       (progn (print "[PASS] tokenizer hostile guards: OOB decode-utf8-at, bad n-ranges/merges, 4096-byte O(L log L) BPE") 0)
       (progn (print-err "[FAIL] tokenizer hostile guards") 1))))
 
-;; Read the requested worker limit, with the same maximum as sh/run-parallel.
-(def- job-limit ((args (list str))) -> i64 !exec
-  (let ((n (cond
-             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
-             ((equal (car args) "--jobs")
-              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
-                  (error "--jobs requires a positive integer")))
-             (t (job-limit (cdr args))))))
-    (if (> n 16) 16 n)))
+;; Reject malformed and non-fixnum limits before creating any scratch directory.
+(def- valid-jobs-value ((sv str)) -> (? i64)
+  (let ((n (s/parse-pos-int sv)))
+    (if (and (not (null n)) (fixnump n) (fx>= n 1))
+      (if (fx> n 16) 16 n) nil)))
 
-;; Make the worker outputs fresh even when the caller reuses a scratch directory.
-(def- jobs-directory ((dir str)) -> str !exec
-  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
-         (path (s/trim (at r 1))))
-    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
-      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+;; Validate every --jobs occurrence; a valid CLI limit overrides the environment.
+(def- job-limit-loop ((args (list str)) (limit (? i64))) -> (? i64) !exec
+  (cond
+    ((null args)
+     (if (not (null limit)) limit
+       (let ((env (sh/getenv "MLM_TEST_JOBS")))
+         (if (null env) 4 (valid-jobs-value env)))))
+    ((equal (car args) "--jobs")
+     (if (null (cdr args)) nil
+       (let ((n (valid-jobs-value (cadr args))))
+         (if (null n) nil (job-limit-loop (cddr args) n)))))
+    (t (job-limit-loop (cdr args) limit))))
 
 ;; Leave the existing mode and scratch arguments for the suite parser.
 (def- suite-args ((args (list str))) -> (list str)
@@ -696,30 +698,113 @@
     ((equal (car args) "--jobs") (suite-args (cddr args)))
     (t (cons (car args) (suite-args (cdr args))))))
 
-;; Replay child output and accept only a complete tally consistent with its exit status.
-(def- report-job ((r (vec any))) -> i64 !io
-  (let* ((lines (reverse (s/split-lines (at r 2))))
-         (last (car lines))
-         (prefix "job tally ")
-         (tally (if (and (stringp last) (s/starts-with last prefix))
-                  (s/parse-uint (sub last (len prefix) (len last))) nil))
-         (complete (and (not (null tally)) (<= tally 2147483647)
-                        (fx= (at r 1) (if (fx= (tc/fails-of tally) 0) 0 1))))
-         (out (if complete (string-join (reverse (cdr lines)) "\n") (at r 2))))
-    (if (equal out "") nil (print out))
-    (if (equal (at r 3) "") nil (print-err (s/trim (at r 3))))
-    (if complete tally
-      (progn (print-err (cat "[FAIL] tokenizer job " (at r 0) ": missing or invalid completion tally")) 1))))
+;; Native verdicts use the same compiler and allocation-audit predicates as run-native.
+(def- native-markers ((full bool)) -> (list str) (!io !fs-ro !exec)
+  (let* ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (gap (tc/audit-gap))
+         (gcc-ok (and (not (null gc))
+                      (not (s/contains (at (sh/exec-cmd (list gc "--version") "") 1) "clang")))))
+    (append
+      (if (null cl) (list "[SKIP] tokenizer clang: clang not found")
+        (list "[PASS] tokenizer clang-O2 (" "[PASS] tokenizer trapping UBSan ("))
+      (list (cond ((null gc) "[SKIP] tokenizer gcc: gcc not found")
+                  ((not gcc-ok) "[SKIP] tokenizer gcc: gcc is clang here")
+                  (t "[PASS] tokenizer gcc-O2 (")))
+      (list (cond (gap (cat "[SKIP] tokenizer zero-alloc: " gap))
+                  ((null cl) "[SKIP] tokenizer zero-alloc: clang not found")
+                  (t "[PASS] tokenizer zero-alloc 64 KiB (")))
+      (if (and full (not (null cl)))
+        (list "[PASS] tokenizer clang-O0 (" "[PASS] tokenizer clang-O3 (" "[PASS] tokenizer clang-Os (") nil))))
+
+;; Exactly one AArch64 verdict, with the same first unavailable tool as run-a64.
+(def- a64-markers () -> (list str) (!fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (list (cond ((null cl) "[SKIP] tokenizer aarch64: clang not found")
+                ((null lld) "[SKIP] tokenizer aarch64: ld.lld not found (set LLD)")
+                ((null qemu) "[SKIP] tokenizer aarch64: qemu-aarch64 not found")
+                (t "[PASS] tokenizer aarch64 (")))))
+
+;; Each available wasm engine runs both parity and replay; an unavailable engine emits one skip.
+(def- wasm-markers ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld))
+        (nd (sh/which "node")) (bn (sh/which "bun")))
+    (cond
+      ((null cl) (list "[SKIP] tokenizer wasm32: no clang targeting wasm32"))
+      ((null ld) (list "[SKIP] tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
+      (t (append
+           (if (null nd) (list "[SKIP] tokenizer wasm32 under node: node not found")
+             (list "[PASS] tokenizer wasm32 under node (" "[PASS] tokenizer wasm32 15-replay under node: "))
+           (if (null bn) (list "[SKIP] tokenizer wasm32 under bun: bun not found")
+             (list "[PASS] tokenizer wasm32 under bun (" "[PASS] tokenizer wasm32 15-replay under bun: ")))))))
+
+;; Freeze the parent expectations before launching any target workers.
+(def- target-plan ((dir str) (full bool)) -> (list (vec any)) (!io !fs !fs-ro !exec)
+  (list (vec "native" (native-markers full)) (vec "aarch64" (a64-markers))
+        (vec "wasm32" (wasm-markers dir))))
+
+;; Count only complete verdict lines, keeping their order for comparison to the parent plan.
+(def- verdict-lines ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((ln (s/trim (car lines))))
+      (if (or (s/starts-with ln "[PASS]") (s/starts-with ln "[SKIP]"))
+        (cons ln (verdict-lines (cdr lines))) (verdict-lines (cdr lines))))))
+
+;; The number of unavailable checks is derived from the parent plan, not the worker tally.
+(def- planned-skips ((markers (list str))) -> i64
+  (if (null markers) 0
+    (fx+ (if (s/starts-with (car markers) "[SKIP]") 1 0) (planned-skips (cdr markers)))))
+
+;; Exact cardinality and ordered prefixes prevent missing, extra, duplicate or substituted verdicts.
+(def- verdicts-match-p ((lines (list str)) (markers (list str))) -> bool
+  (cond
+    ((null markers) (null lines))
+    ((null lines) nil)
+    (t (and (s/starts-with (car lines) (car markers))
+            (verdicts-match-p (cdr lines) (cdr markers))))))
+
+;; Replay output unchanged, but trust only one terminated final tally and the independently planned verdicts.
+(def- report-job ((r (vec any)) (id str) (markers (list str))) -> i64 !io
+  (let* ((raw (at r 2)) (err (at r 3))
+         (lines (reverse (s/split-lines raw)))
+         (last (if (null lines) "" (car lines)))
+         (parts (s/split-ws last))
+         (form (and (fx= (len parts) 8) (equal (nth 0 parts) "job")
+                    (equal (nth 1 parts) "tally") (equal (nth 2 parts) id)
+                    (equal (nth 4 parts) "checks") (equal (nth 6 parts) "skips")))
+         (tally (if form (s/parse-uint (nth 3 parts)) nil))
+         (checks (if form (s/parse-uint (nth 5 parts)) nil))
+         (skips (if form (s/parse-uint (nth 7 parts)) nil))
+         (want-skips (planned-skips markers))
+         (tail (cat last "\n"))
+         (ended (and form (s/ends-with raw tail)))
+         (body (if ended (sub raw 0 (fx- (len raw) (len tail))) raw))
+         (verdicts (verdict-lines (s/split-lines body)))
+         (complete (and ended (equal (at r 0) id) (fx= (at r 1) 0)
+                        (not (null tally)) (not (null checks)) (not (null skips))
+                        (equal tally (fx* want-skips (tc/skip-mark))) (equal checks (len markers))
+                        (equal skips want-skips) (fx= (planned-skips verdicts) want-skips)
+                        (verdicts-match-p verdicts markers)
+                        (null (verdict-lines (s/split-lines err)))
+                        (not (s/contains body "job tally")) (not (s/contains err "job tally"))
+                        (not (s/contains raw "[FAIL]")) (not (s/contains err "[FAIL]")))))
+    (write-stdout (if complete body raw))
+    (if (equal err "") nil (print-err (if (s/ends-with err "\n") (sub err 0 (fx- (len err) 1)) err)))
+    (if complete (fx* want-skips (tc/skip-mark))
+      (progn (print-err (cat "[FAIL] tokenizer job " id ": missing or invalid completion tally/verdicts")) 1))))
 
 ;; Route each independent target's build and replay through the existing checks.
 (def- target-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((target (nth 0 args)) (dir (nth 1 args)) (fix (nth 2 args))
+         (markers (cond ((equal target "native") (native-markers (equal (nth 3 args) "--full")))
+                        ((equal target "aarch64") (a64-markers))
+                        ((equal target "wasm32") (wasm-markers dir))
+                        (t (error "unknown tokenizer target"))))
          (tally (cond
                   ((equal target "native") (run-native dir fix (equal (nth 3 args) "--full")))
                   ((equal target "aarch64") (run-a64 dir fix))
                   ((equal target "wasm32") (run-wasm dir fix))
                   (t (error "unknown tokenizer target")))))
-    (print (cat "job tally " (str tally)))
+    (print (cat "job tally " target " " (str tally) " checks " (str (len markers))
+                " skips " (str (tc/skips-of tally))))
     (if (fx= (tc/fails-of tally) 0) 0 1)))
 
 ;; The targets read the same fixture and write all build outputs in separate directories.
@@ -728,17 +813,29 @@
     (let* ((target (car targets))
            (scratch (cat dir "/" target))
            (_ (sh/mkdir-p scratch)))
-      (cons (vec target (list (car (sys-argv)) "--target-worker" target scratch fix mode) nil nil 900)
+      (cons (vec target (list (car (sys-argv)) "--target-worker" target scratch fix mode) (list (cons "TMPDIR" scratch)) nil 900)
             (target-specs (cdr targets) dir fix mode)))))
 
-;; Accumulate the per-target failures and skips in submission order.
-(def- target-tally ((results (list (vec any))) (total i64)) -> i64 !io
-  (if (null results) total
-    (target-tally (cdr results) (fx+ total (report-job (car results))))))
+;; Consume exactly the submitted results in order; missing or additional results fail closed.
+(def- target-tally ((results (list (vec any))) (plan (list (vec any)))) -> i64 !io
+  (cond
+    ((null plan) (if (null results) 0 (progn (print-err "[FAIL] tokenizer: extra worker result") 1)))
+    ((null results) (print-err "[FAIL] tokenizer: missing worker result") 1)
+    (t (fx+ (report-job (car results) (at (car plan) 0) (at (car plan) 1))
+            (target-tally (cdr results) (cdr plan))))))
+
+;; Suite-owned scratch is removed even when scheduling or reporting raises an error.
+(def- run-targets ((jobs i64) (dir str) (fix str) (full bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir-in dir "jobs."
+    (lambda ((scratch str))
+      (let* ((plan (target-plan scratch full))
+             (results (sh/run-parallel jobs (target-specs (list "native" "aarch64" "wasm32") scratch fix
+                                                         (if full "--full" "--fast")))))
+        (target-tally results plan)))))
 
 ;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
 (def- run-cli ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((jobs (job-limit argv))
+  (let* ((jobs (or (job-limit-loop argv nil) 4))
          (args (suite-args argv))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
@@ -755,8 +852,7 @@
              (f-hos (check-tok-hostile))
              (f-l3 (check-l3-ascii-parity (at rs 0)))
              (f-ug (check-unicode-gen))
-             (results (sh/run-parallel jobs (target-specs (list "native" "aarch64" "wasm32") (jobs-directory dir) fix (if full "--full" "--fast"))))
-             (targets (target-tally results 0))
+             (targets (run-targets jobs dir fix full))
              (tot (fx+ (fx+ f-exp (fx+ f-hos f-l3)) (fx+ f-ug targets)))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
@@ -769,6 +865,8 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((equal (car args) "--target-worker") (target-worker (cdr args)))
+      ((and (pairp args) (equal (car args) "--target-worker")) (target-worker (cdr args)))
+      ((null (job-limit-loop args nil))
+       (print-err "usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR") 2)
       ((abi/layouts-ok-p "") (run-cli args))
       (t 1))))
