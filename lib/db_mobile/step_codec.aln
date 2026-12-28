@@ -612,13 +612,13 @@
   (def fast-decode-get-req ((raw str) (budget i64)) -> (values i64 i64 bool)
     (if (or (not (fx= (len raw) 43))
             (fx< budget 224)
-            (not (string-eq-at raw 0 "ADMQ"))
+            ;; "ADMQ" in little-endian byte order.
+            (not (fx= (bytes-u32-at raw 0) 1364018241))
             (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
             (not (fx= (bytes-u32-at raw 8) 43))
             (not (fx= (bytes-u32-at raw 12) (pr/OP-GET)))
-            (not (fx= (char-code-at raw 16) 7))
-            (not (fx= (bytes-u32-at raw 17) 2))
-            (not (fx= (char-code-at raw 21) 3))
+            ;; Overlap the last opcode byte to match list tag 7, LE count 2, and integer tag 3 without a mask.
+            (not (fx= (bytes-u56-at raw 15) (fxor (fxshl 3298534883847 8) (fxshr (pr/OP-GET) 24))))
             (not (fx= (char-code-at raw 30) 3))
             (not (fx= (bytes-u32-at raw 39) (bytes-crc32c raw 0 39))))
       (values 0 0 nil)
@@ -796,7 +796,8 @@
         ((fx> total (pr/ADMR-MAX-BYTES))
          (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
         (t
-         (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
+         (let* ((nops (len ops))
+                ((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
                 (h16 (strbuf-to-str sbh))
                 (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
                 ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte!
@@ -809,7 +810,7 @@
                                     (strbuf-push-u32! (strbuf-push-str! s0 h16) hcrc)
                                     "ADMW")
                                   (cd/ADMW-VERSION))
-                                (len ops)))
+                                nops))
                 ((s2 !strbuf) (cd/push-ops-validated! s1 ops))
                 ;; Compute fcrc over ADMW payload [55..55+plen) and incremental ADMR CRC32C (avoids extra 85 KiB copy).
                 (pre (strbuf-to-str s2))

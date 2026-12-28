@@ -36,4 +36,6 @@
     ((not (recovery/test-full-dur-out-of-order-flush)) 19)
     ((not (fast/test-text-fast-path)) 20)
     ((not (live/test-live-visible-change)) 21)
+    ((not (fast/test-get-wire-guards)) 22)
+    ((not (fast/test-sparse-range-count)) 23)
     (t 0)))

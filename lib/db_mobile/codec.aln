@@ -134,33 +134,26 @@
 
   ;; Push u16 little-endian into sb.
   (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+    (strbuf-push-u16! sb (fxand v 65535)))
 
   ;; Read u16 little-endian at off.
   (def u16-at ((s str) (off i64)) -> i64
     (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
 
-  ;; Push signed 61-bit integer in canonical LE two's complement into sb.
+  ;; Append the sign-extended fixnum as a single canonical little-endian word.
   (def push-i61! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
+    (strbuf-push-u64! sb (fx+ n 0)))
 
   ;; Decode canonical signed 61-bit two's-complement integer at off; returns (values val ok?).
   (def read-i61 ((raw str) (off i64)) -> (values i64 bool)
-    (if (or (fx< off 0) (fx> 8 (fx- (len raw) off)))
+    (if (or (fx< off 0) (fx> off (fx- (len raw) 8)))
       (values 0 nil)
-      (let* ((lo (bytes-u32-at raw off))
-             (hi (bytes-u32-at raw (fx+ off 4)))
-             (top4 (fxand hi 4026531840)))
-        (cond
-          ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
-          ((fx= top4 4026531840)
-           (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
-             (values (fx+ (dbt/DB-I61-MIN) low60) t)))
-          (t (values 0 nil))))))
+      (let ((hi (char-code-at raw (fx+ off 7))))
+        ;; Adding 16 modulo 256 maps the two canonical high nibbles (F and 0) into [0, 32).
+        ;; The fixnum shift drops the three redundant sign bits, leaving bit 60 as the sign.
+        (if (fx< (fxand (fx+ hi 16) 255) 32)
+          (values (fxor (bytes-u56-at raw off) (fxshl hi 56)) t)
+          (values 0 nil)))))
 
   ;; Push u16-prefixed string into sb.
   (def- push-u16-str! ((sb !strbuf) (s str)) -> !strbuf

@@ -16,7 +16,7 @@
   (import db_mobile.step_core :as core)
   (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
-  (export test-wave-a-fast-path-parity test-text-fast-path test-wave-a-audit-regressions test-chunk-range-and-iit-parity test-write-ok-crc-edge-lengths test-patch-row-vals-linear test-direct-write-ok-resp-parity)
+  (export test-wave-a-fast-path-parity test-text-fast-path test-wave-a-audit-regressions test-chunk-range-and-iit-parity test-write-ok-crc-edge-lengths test-patch-row-vals-linear test-direct-write-ok-resp-parity test-get-wire-guards test-sparse-range-count)
 
   ;; Helper: build an `n`-byte ASCII string via strbuf.
   (def- repeat-a ((n i64) (sb !strbuf)) -> str
@@ -437,4 +437,51 @@
            (fx/chk "emit-write-ok-spec matches direct byte-for-byte" (equal spec-t ref-t))
            (fx/chk "write-ok-resp-total equals exact encoded length"
                 (and (fx= (sc/write-ok-resp-total plen (list 1)) (len dir-t))
-                     (fx= (sc/write-ok-resp-total plen (list 1 2)) (len dir-f))))))))
+                     (fx= (sc/write-ok-resp-total plen (list 1 2)) (len dir-f)))))))
+  ;; Change one byte and reseal the request so wire validation, not the CRC check, must reject it.
+  (def- reseal-get-byte ((raw str) (off i64) (b i64)) -> str
+    (let ((changed (cat (sub raw 0 off) (bytes-byte b) (sub raw (fx+ off 1) 39))))
+      (cat changed (bytes-u32 (bytes-crc32c changed 0 39)))))
+
+  ;; The fast path returns the same all-zero failure tuple for malformed data and low budget.
+  (def- rejected-get ((raw str) (budget i64)) -> bool
+    (bind (tid pk ok) (sc/fast-decode-get-req raw budget)
+      (and (not ok) (fx= tid 0) (fx= pk 0))))
+
+  ;; Corrupt every fixed header byte, including the bytes combined into a word comparison.
+  (def- corrupted-get-headers-ok ((raw str) (off i64)) -> bool
+    (or (fx= off 22)
+        (and (rejected-get (reseal-get-byte raw off (fxxor (char-code-at raw off) 1)) 224)
+             (corrupted-get-headers-ok raw (fx+ off 1)))))
+
+  ;; Truncate a valid GET at every byte boundary.
+  (def- truncated-gets-ok ((raw str) (n i64)) -> bool
+    (or (fx= n 43)
+        (and (rejected-get (sub raw 0 n) 224) (truncated-gets-ok raw (fx+ n 1)))))
+
+  ;; Pin the direct GET wire, budget and canonical signed integer guards.
+  (def test-get-wire-guards () -> bool
+    (let* ((pk (dbt/DB-I61-MIN))
+           (raw (fx/enc-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 257) (pr/MvInt pk))))))
+      (and (fx/chk "direct GET decodes signed key and nonzero low tid byte"
+                   (bind (tid got ok) (sc/fast-decode-get-req raw 224) (and ok (fx= tid 257) (fx= got pk))))
+           (fx/chk "direct GET checks fixed header fields even with valid CRC" (corrupted-get-headers-ok raw 0))
+           (fx/chk "direct GET rejects bad key tag and noncanonical signed values"
+                   (and (rejected-get (reseal-get-byte raw 30 2) 224)
+                        (rejected-get (reseal-get-byte raw 29 16) 224)
+                        (rejected-get (reseal-get-byte raw 38 239) 224)))
+           (fx/chk "direct GET rejects low budget, invalid CRC, and every truncated length"
+                   (and (rejected-get raw 223)
+                        (rejected-get (bytes-patch-u32 raw 39 (fxxor (bytes-u32-at raw 39) 1)) 224)
+                        (truncated-gets-ok raw 0))))))
+
+  ;; A sparse range writes the number of actual rows without changing any of the following row bytes.
+  (def test-sparse-range-count () -> bool
+    (let* ((a (dbt/make-dbrow -4 (vec (dbt/DbBytes "left") (dbt/DbInt -4))))
+           (b (dbt/make-dbrow -2 (vec (dbt/DbText "right") (dbt/DbInt -2))))
+           (d (put (put (map) -4 a) -2 b)))
+      (and (fx/chk "sparse delta range encodes its actual rather than requested count"
+                   (equal (sc/encode-delta-range-body d (map) -5 -1 5 0) (sc/encode-range-body (list a b))))
+           (fx/chk "sparse delta range count is correct when empty or at the limit"
+                   (and (equal (sc/encode-delta-range-body d (map) -7 -5 3 0) (sc/encode-range-body nil))
+                        (equal (sc/encode-delta-range-body d (map) -5 -1 5 1) (sc/encode-range-body (list a)))))))))
