@@ -1,0 +1,389 @@
+#!/usr/bin/env alien-run
+;; Run from the repository root, or pass --root DIR to audit another tree.
+;; Both trees reject retired leaf filenames. Tests may use native ABI and daemon
+;; oracles. In production, C-family definitions (including C-like shader bodies)
+;; and shared-library builds are intentional violations. The known GPU shader
+;; emitters live outside rt_aln; no production file here is exempt. This gate
+;; inspects source forms and imports, not generated code.
+
+(module rt_aln_hygiene_core
+  (import str :as s)
+  (import devtools.mod_path :as mp)
+  (export check report)
+
+  ;; The issue key is stable for tests; the relative path and detail are for humans.
+  (type Issue (list str))
+  (struct Scan (files i64) (issues (list Issue)))
+
+  ;; Input is already folded to lowercase by the caller.
+  (def- alien-source? ((low str)) -> bool
+    (or (s/ends-with low ".aln") (s/ends-with low ".als")))
+
+  ;; Only module names and paths use this stem rule; normal identifiers do not.
+  (def- leaf-name? ((low str)) -> bool (s/contains low "_leaves"))
+
+  ;; Recognize a single path, not arbitrary prose about an identifier or path.
+  (def- path-token? ((text str) (i i64)) -> bool
+    (or (fx= i (len text))
+        (and (fx> (byte text i) 32) (path-token? text (fx+ i 1)))))
+
+  ;; Include extensionless paths and basenames with an extension, not bare identifiers.
+  (def- leaf-path? ((low str)) -> bool
+    (and (leaf-name? low) (or (s/contains low "/") (s/contains low ".")) (path-token? low 0)))
+
+  ;; Find the next non-whitespace byte, staying within the supplied span.
+  (def- skip-space ((text str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx<= (byte text i) 32)) (skip-space text (fx+ i 1) end) i))
+
+  ;; Find the closing include delimiter before the end of its line.
+  (def- header-end ((text str) (i i64) (end i64) (close i64)) -> i64
+    (cond ((fx>= i end) end) ((fx= (byte text i) close) i) (t (header-end text (fx+ i 1) end close))))
+
+  ;; Require a complete header operand, not a mention of include or import.
+  (def- c-header? ((text str) (i i64) (end i64)) -> bool
+    (and (fx< i end) (fx= (byte text i) 35)
+         (let* ((p (skip-space text (fx+ i 1) end))
+                (n (cond ((string-eq-at text p "include") 7) ((string-eq-at text p "import") 6) (t 0)))
+                (h (skip-space text (fx+ p n) end)))
+           (and (fx> n 0) (fx< h end)
+                (let* ((b (byte text h)) (close (cond ((fx= b 60) 62) ((fx= b 34) 34) (t 0)))
+                       (j (if (fx= close 0) end (header-end text (fx+ h 1) end close))))
+                  (and (fx> j (fx+ h 1)) (fx< j end)))))))
+
+  ;; Decimal digits used in identifiers and compiler versions.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; C identifiers use ASCII letters, digits and underscores, not Alien hyphens.
+  (def- c-id-byte? ((b i64)) -> bool
+    (or (digit? b) (fx= b 95) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; End of a C identifier in the current line.
+  (def- c-id-end ((text str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (c-id-byte? (byte text i))) (c-id-end text (fx+ i 1) end) i))
+
+  ;; Limit lookahead for nested parameters and the opening brace to 4096 bytes after `(`.
+  ;; A prototype has no opening brace.
+  (def- c-params? ((text str) (i i64) (end i64) (depth i64)) -> bool
+    (and (fx< i end)
+         (let ((b (byte text i)))
+           (cond
+             ((and (fx= b 41) (fx= depth 1))
+              (let ((p (skip-space text (fx+ i 1) end)))
+                (and (fx< p end) (fx= (byte text p) 123))))
+             ((member b '(59 123 125)) nil)
+             (t (c-params? text (fx+ i 1) end (cond ((fx= b 40) (fx+ depth 1)) ((fx= b 41) (fx- depth 1)) (t depth))))))))
+
+  ;; Skip type qualifiers and pointer stars before a C function's name and parameters.
+  (def- c-declarator? ((text str) (i i64) (end i64) (named bool)) -> bool
+    (let ((p (skip-space text i end)))
+      (and (fx< p end)
+           (let ((b (byte text p)) (j (c-id-end text p end)))
+             (cond
+               ((fx> j p) (c-declarator? text j end t))
+               ((fx= b 42) (c-declarator? text (fx+ p 1) end nil))
+               ((and named (fx= b 40))
+                (let* ((i (fx+ p 1)) (limit (fx+ i 4096)) (n (len text)))
+                  (c-params? text i (if (fx< limit n) limit n) 1)))
+               (t nil))))))
+
+  ;; Scan literal lines for preprocessor directives or common C function signatures.
+  (def- c-source? ((text str) (i i64)) -> bool
+    (and (fx< i (len text))
+         (let* ((lf (bytes-find-byte text i 10)) (end (if (fx< lf 0) (len text) lf))
+                (p (skip-space text i end)) (q (c-id-end text p end)))
+           (or (c-header? text p end)
+               (and (fx> q p)
+                    (let ((type (sub text p q)))
+                      (or (and (equal type "extern") (string-eq-at text (skip-space text q (len text)) "\"C\""))
+                          (and (or (member type '("void" "int" "char" "float" "double" "long" "short" "signed" "unsigned"
+                                                  "static" "extern" "inline" "const" "volatile" "struct" "enum" "union"
+                                                  "bool" "_Bool" "kernel" "vertex" "fragment" "__global__" "__device__"))
+                                   (s/ends-with type "_t"))
+                               (c-declarator? text q end nil)))))
+               (c-source? text (fx+ end 1))))))
+
+  ;; Recognize command separators separately from whitespace within a command.
+  (def- command-stop? ((b i64)) -> bool (member b '(10 13 38 59 124)))
+
+  ;; End of an unquoted command word. The gate does not interpret shell expansions.
+  (def- command-word-end ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (fx> (byte text i) 32) (not (command-stop? (byte text i))))
+      (command-word-end text (fx+ i 1)) i))
+
+  ;; Match a version suffix without mistaking gcc-ar or clang-format for compilers.
+  (def- versioned-compiler? ((word str) (prefix str)) -> bool
+    (and (fx> (len word) (len prefix)) (s/starts-with word prefix) (digit? (byte word (len prefix)))))
+
+  ;; The command scanner passes the basename, including for absolute paths.
+  (def- compiler-word? ((word str)) -> bool
+    (or (member word '("cc" "gcc" "clang" "g++" "clang++" "c++"))
+        (versioned-compiler? word "gcc-") (versioned-compiler? word "clang-")
+        (versioned-compiler? word "g++-") (versioned-compiler? word "clang++-")))
+
+  ;; Match exact compiler/linker arguments, never suffixes or prose substrings.
+  (def- shared-arg? ((word str)) -> bool (or (equal word "-shared") (equal word "-dynamiclib")))
+
+  ;; Track the command head: 0 before it, 1 for a compiler, and 2 for anything else.
+  (def- shared-compile? ((text str) (i i64) (head i64)) -> bool
+    (and (fx< i (len text))
+         (let ((j (command-word-end text i)))
+           (if (fx= j i) (shared-compile? text (fx+ i 1) (if (command-stop? (byte text i)) 0 head))
+             (let* ((word (sub text i j))
+                    (base (if (fx= head 0) (sub word (fx+ (s/last-index-of word "/") 1) (len word)) "")))
+               (or (and (fx= head 1) (shared-arg? word))
+                   (shared-compile? text j
+                     (if (fx= head 0) (cond ((compiler-word? base) 1) ((equal base "env") 0) (t 2)) head))))))))
+
+  ;; Classify decoded source or command literals, not compiler probes or filename suffixes.
+  (def- c-literal? ((text str)) -> bool (or (c-source? text 0) (shared-compile? text 0 0)))
+
+  ;; Traverse lists, dotted tails and vectors without recursion proportional to nesting depth on the stack.
+  (def- queue-vector ((v any) (i i64) (todo (list any))) -> (list any)
+    (if (fx< i 0) todo (queue-vector v (fx- i 1) (cons (at v i) todo))))
+
+  ;; The shared reader exposes escaped literals that a raw search would miss.
+  (def- atom-flags ((v any)) -> i64
+    (if (or (stringp v) (and (not (null v)) (symbolp v)))
+      (let ((low (bytes-ascii-downcase (if (stringp v) v (symbol-to-string v)))))
+        (fxor (if (and (stringp v) (leaf-path? low)) 1 0)
+              (fxor (if (s/contains low "build_fs_leaf_obj") 2 0)
+                    (if (and (stringp v) (c-literal? v)) 4 0))))
+      0))
+
+  ;; Accumulate the rule bits across the parsed source.
+  (def- ast-flags ((todo (list any)) (flags i64)) -> i64
+    (if (null todo) flags
+      (let ((v (car todo)) (rest (cdr todo)))
+        (cond
+          ((pairp v)
+           (let ((item (car v)))
+             (ast-flags (cons item (cons (cdr v) rest))
+               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags))))
+          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) flags))
+          (t (ast-flags rest (fxor flags (atom-flags v))))))))
+
+  ;; Remove only a leading script shebang before calling the shared reader.
+  (def- source-forms ((text str)) -> any
+    (try-parse-lisp
+      (if (s/starts-with text "#!")
+        (let ((lf (bytes-find-byte text 0 10))) (if (fx< lf 0) "" (sub text (fx+ lf 1) (len text)))) text)))
+
+  ;; Collect dependency declarations only at top level and in module bodies.
+  (struct Decls (imports (list str)) (local (map str bool)) (malformed bool))
+
+  ;; Reject direct legacy daemon launchers, builders and shared-runtime ABI wrappers.
+  ;; Other callers of these modules are rejected through their import trails.
+  (def- daemon-module? ((name str)) -> bool
+    (let ((base (if (s/starts-with name "ml.") (sub name 3 (len name)) name)))
+      (member base '("runtime_build" "runtime" "safetensors" "serve_gpu" "recsys_serve_cli"
+                     "runtime_ffi" "rt_ffi_gpu" "data_ffi" "cuda_dist_ffi" "cuda_optim_ffi"
+                     "cuda_sm90a_wgmma" "cuda_fp8_lt" "cuda_swish_ln"))))
+
+  ;; Use the same name classification for declarations and imported modules.
+  (def- module-rule ((name str)) -> (? str)
+    (cond ((daemon-module? name) "daemon-launcher")
+          ((leaf-name? (bytes-ascii-downcase name)) "leaf-reference")
+          (t nil)))
+
+  ;; A missing or non-symbol module operand cannot describe an auditable import.
+  (def- named-decl? ((form any)) -> bool
+    (and (pairp (cdr form)) (not (null (cadr form))) (symbolp (cadr form))))
+
+  ;; Work over a stack of scopes so nested module bodies do not grow the call stack.
+  (def- declarations ((scopes (list any)) (decl Decls)) -> Decls
+    (if (null scopes) decl
+      (let ((forms (car scopes)) (rest (cdr scopes)))
+        (if (not (pairp forms)) (declarations rest decl)
+          (let* ((form (car forms)) (next (cons (cdr forms) rest)) (head (if (pairp form) (car form) nil))
+                 (op (if (symbolp head) (bytes-ascii-downcase (symbol-to-string head)) "")))
+            (cond
+              ((not (member op '("import" "module"))) (declarations next decl))
+              ((not (named-decl? form)) (make-decls (decls-imports decl) (decls-local decl) t))
+              (t (let ((name (bytes-ascii-downcase (symbol-to-string (cadr form)))))
+                   (if (equal op "import")
+                     (declarations next (make-decls (cons name (decls-imports decl)) (decls-local decl) nil))
+                     (declarations (cons (cddr form) next) (make-decls (decls-imports decl) (put (decls-local decl) name t) nil)))))))))))
+
+  ;; Normal inline modules need no disk lookup; forbidden names must still be checked.
+  (def- without-inline ((names (list str)) (local (map str bool)) (acc (list str))) -> (list str)
+    (if (null names) acc
+      (let ((name (car names)))
+        (without-inline (cdr names) local (if (has local name) acc (cons name acc))))))
+
+  ;; An unused inline module may not take a legacy name either.
+  (def- declaration-issue ((names (list str)) (path str)) -> (? Issue)
+    (if (null names) nil
+      (let* ((name (car names)) (key (module-rule name)))
+        (if key (list key path (cat "forbidden module declaration " name)) (declaration-issue (cdr names) path)))))
+
+  ;; Collect resolvable imports plus any bad module declaration before the graph walk.
+  (def- dependency-info ((forms any) (path str)) -> (pair (list str) (? Issue))
+    (let* ((d (declarations (list forms) (make-decls nil (map) nil))) (local (decls-local d)))
+      (cons (without-inline (decls-imports d) local nil)
+            (if (decls-malformed d) (list "import-graph" path "malformed import or module declaration")
+              (declaration-issue (map-keys local) path)))))
+
+  ;; Walk transitive import names in the entry file's fixed search context, not the importer's directory.
+  ;; A seen set terminates cycles. A broken lookup or parse cannot certify a clean graph.
+  (def- graph-issue ((work (list (list str))) (search mp/Search) (seen (map str bool)) (path str) (blocked (? Issue)))
+    -> (? Issue) (!fs-ro !try)
+    (if (null work) blocked
+      (let* ((trail (car work)) (name (car trail)) (key (module-rule name)))
+        (cond
+          (key (list key path (cat "forbidden dependency via " (string-join (reverse trail) " -> "))))
+          ((has seen name) (graph-issue (cdr work) search seen path blocked))
+          (t
+           (let* ((r (mp/find-module search name)) (next (put seen name t)))
+             (match (cdr r)
+               ((mp/Found dep)
+                (let ((src (xa-try (lambda () (source-forms (read-file dep))))))
+                  (if (and (eq (at src 0) 'ok) (eq (at (at src 1) 0) 'ok))
+                    (let* ((info (dependency-info (at (at src 1) 1) path)) (issue (cdr info)))
+                      (if (and issue (not (equal (car issue) "import-graph")))
+                        (list (car issue) path (cat (nth 2 issue) " via " (string-join (reverse trail) " -> ")))
+                        (graph-issue (queue-imports (car info) trail (cdr work)) (car r) next path (or blocked issue))))
+                    (graph-issue (cdr work) (car r) next path
+                      (or blocked (list "import-graph" path (cat "cannot read or parse module " name)))))))
+               (_ (graph-issue (cdr work) (car r) next path
+                    (or blocked (list "import-graph" path (cat "cannot resolve module " name))))))))))))
+
+  ;; Attach the path back to the entry in each pending branch for useful diagnostics.
+  (def- queue-imports ((names (list str)) (trail (list str)) (work (list (list str)))) -> (list (list str))
+    (if (null names) work (queue-imports (cdr names) trail (cons (cons (car names) trail) work))))
+
+  ;; Read the file mode without following symlinks.
+  (def- file-mode ((path str)) -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat path)))))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (nth 2 (at r 1)) 0)))
+
+  ;; Use the POSIX file-type bits to distinguish real directories and regular files.
+  (def- kind ((path str)) -> i64 (!fs-ro !try) (fxand (file-mode path) 61440))
+
+  ;; Immediate library subdirectories in the same order as the landed suite runner.
+  (def- subdirs ((dir str) (names (list str)) (rt bool)) -> (list str) (!fs-ro !try)
+    (if (null names) nil
+      (let ((p (cat dir "/" (car names))) (rest (subdirs dir (cdr names) rt)))
+        (if (and (not (s/starts-with (car names) "."))
+                 (not (and rt (member (car names) '("cpu" "io")))) (fx= (kind p) 16384)) (cons p rest) rest))))
+
+  (def- subroots ((dir str) (rt bool)) -> (list str) (!fs-ro !try)
+    (let ((ents (sys-readdir-result dir))) (if (numberp ents) nil (subdirs dir (s/sort-strings ents) rt))))
+
+  ;; Optional library roots can be absent in an isolated fixture tree.
+  (def- lib-roots ((root str)) -> (list str) (!fs-ro !try)
+    (let ((k (cat root "/ext/ml/kernels")) (rt (cat root "/ext/ml/rt_aln")))
+      (append (list (cat root "/lib") k (cat root "/ext/ml/hopper") rt)
+              (append (subroots k nil) (subroots rt t)))))
+
+  ;; Emit at most one finding per text rule for each source file.
+  (def- flag-issues ((path str) (flags i64) (keys (list str)) (bit i64) (acc (list Issue))) -> (list Issue)
+    (if (null keys) acc
+      (flag-issues path flags (cdr keys) (fx* bit 2)
+        (if (fx= (fxand flags bit) 0) acc (cons (list (car keys) path "forbidden source reference or literal") acc)))))
+
+  ;; The shared reader discards semicolon comments and decodes quoted literals.
+  (def- scan-file ((root str) (dir str) (path str) (libs (list str)) (issues (list Issue))) -> (list Issue) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (source-forms (read-file (cat root "/" path)))))))
+      (if (or (not (eq (at r 0) 'ok)) (not (eq (at (at r 1) 0) 'ok)))
+        (cons (list "scan-error" path "cannot read or parse source") issues)
+        (let* ((forms (at (at r 1) 1)) (flags (ast-flags forms 0))
+               (next (flag-issues path flags '("leaf-reference" "leaf-builder" "c-emitter") 1 issues))
+               (info (dependency-info forms path)) (names (car info))
+               (issue (or (cdr info) (and (not (null names))
+                        (graph-issue (queue-imports names nil nil) (mp/open-search (cat root "/" dir) libs) (map) path nil)))))
+          (if issue (cons issue next) next)))))
+
+  ;; Allow only Alien source and explicitly recognized data/doc names in production.
+  (def- filename-issue ((low str) (production bool)) -> (? str)
+    (cond
+      ((alien-source? low)
+       (if (or (leaf-name? low) (member low '("build_fs_leaf_obj.aln" "build_fs_leaf_obj.als"))) "legacy-leaf-file" nil))
+      ((and production (not (or (member low '("readme.md" "license"))
+                                (s/ends-with low ".json") (s/ends-with low ".txt")))) "native-source-file")
+      (t nil)))
+
+  ;; Refuse a directory with no read/search bits even when run by a privileged user.
+  (def- scan-dir ((root str) (dir str) (libs (list str)) (production bool) (scan Scan)) -> Scan (!fs-ro !try)
+    (let* ((path (cat root "/" dir)) (mode (file-mode path))
+           (entries (if (or (fx= (fxand mode 292) 0) (fx= (fxand mode 73) 0)) -1 (sys-readdir-result path))))
+      (if (numberp entries) (add-issue scan "scan-error" dir "cannot list directory")
+        (scan-entries root dir libs production (s/sort-strings entries) scan))))
+
+  ;; Add a diagnostic without changing the number of files seen.
+  (def- add-issue ((scan Scan) (key str) (path str) (detail str)) -> Scan
+    (make-scan (scan-files scan) (cons (list key path detail) (scan-issues scan))))
+
+  ;; Count each regular file once, then apply filename rules before reading production sources.
+  (def- scan-entry ((root str) (dir str) (path str) (name str) (libs (list str)) (production bool) (scan Scan)) -> Scan (!fs-ro !try)
+    (let* ((next (make-scan (fx+ (scan-files scan) 1) (scan-issues scan)))
+           (low (bytes-ascii-downcase name)) (key (filename-issue low production)))
+      (cond
+        (key (add-issue next key path "forbidden filename"))
+        ((and production (alien-source? low))
+         (make-scan (scan-files next) (scan-file root dir path libs (scan-issues next))))
+        (t next))))
+
+  ;; Visit each entry while carrying the aggregate file count and findings.
+  (def- scan-entries ((root str) (dir str) (libs (list str)) (production bool) (entries (list str)) (scan Scan)) -> Scan (!fs-ro !try)
+    (if (null entries) scan
+      (let* ((name (car entries)) (path (cat dir "/" name)) (rest (cdr entries)))
+        (if (member name '("." "..")) (scan-entries root dir libs production rest scan)
+          (let ((k (kind (cat root "/" path))))
+            (if (fx= k 16384) (scan-entries root dir libs production rest (scan-dir root path libs production scan))
+              (let ((next (if (fx= k 32768) (scan-entry root dir path name libs production scan)
+                            (add-issue scan "scan-error" path "missing, unreadable, symlink or special file"))))
+                (scan-entries root dir libs production rest next))))))))
+
+  ;; Validate every prefix so neither scan tree can be silently replaced with a symlink.
+  (def- scan-tree ((root str) (dir str) (parts (list str)) (libs (list str)) (production bool) (scan Scan)) -> Scan (!fs-ro !try)
+    (if (null parts) (scan-dir root dir libs production scan)
+      (let ((p (if (equal dir "") (car parts) (cat dir "/" (car parts)))))
+        (if (fx= (kind (cat root "/" p)) 16384) (scan-tree root p (cdr parts) libs production scan)
+          (add-issue scan "scan-error" p "expected a real directory")))))
+
+  ;; Return the number of regular files visited and the findings without printing.
+  (def check ((root str)) -> (pair i64 (list Issue)) (!fs-ro !try)
+    (if (not (fx= (kind root) 16384)) (cons 0 (list (list "scan-error" "." "expected a real root directory")))
+      (let* ((libs (lib-roots root))
+             (rt (scan-tree root "" '("ext" "ml" "rt_aln") libs t (make-scan 0 nil)))
+             (tests (scan-tree root "" '("tests" "ml" "rt_aln") libs nil (make-scan 0 (scan-issues rt))))
+             (all (if (fx= (scan-files rt) 0)
+                    (add-issue tests "empty-production" "ext/ml/rt_aln" "no regular production files") tests)))
+        (cons (fx+ (scan-files rt) (scan-files tests)) (reverse (scan-issues all))))))
+
+  ;; Render diagnostics without echoing source text.
+  (def- print-issues ((issues (list Issue))) -> i64 !io
+    (if (null issues) 0
+      (let ((issue (car issues)))
+        (print (cat "[FAIL] " (format-sexp (cadr issue)) ": " (car issue) ": " (nth 2 issue)))
+        (print-issues (cdr issues)))))
+
+  ;; Return the CLI status after reporting the same findings used by the library caller.
+  (def report ((result (pair i64 (list Issue)))) -> i64 !io
+    (let* ((issues (cdr result)) (n (len issues)) (clean (fx= n 0)))
+      (print-issues issues)
+      (print (cat (if clean "[PASS]" "[FAIL]") " rt_aln hygiene: files=" (str (car result)) " violations=" (str n)))
+      (if clean 0 1))))
+
+;; Importable facade. The CLI imports the inline core instead of importing this
+;; file by name, which would be a circular dependency when used as a library.
+(module check_rt_aln_hygiene
+  (import rt_aln_hygiene_core :as core)
+  (export check report)
+  (def check ((root str)) -> (pair i64 (list (list str))) (!fs-ro !try) (core/check root))
+  (def report ((result (pair i64 (list (list str))))) -> i64 !io (core/report result)))
+
+(import rt_aln_hygiene_core :as rt-hygiene-cli)
+
+;; Share the checker and presentation with module consumers.
+(def- rt-hygiene-entry ((root str)) -> i64 (!fs-ro !io !try)
+  (rt-hygiene-cli/report (rt-hygiene-cli/check root)))
+
+;; Run the same read-only audit as the library. Report bad usage separately from findings.
+(def xa-cli-main () -> i64 (!fs-ro !io !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (rt-hygiene-entry "."))
+      ((and (fx= (len args) 2) (equal (car args) "--root") (not (equal (cadr args) "")))
+       (rt-hygiene-entry (cadr args)))
+      (t (progn (print-err "Usage: check_rt_aln_hygiene [--root DIR]") 2)))))

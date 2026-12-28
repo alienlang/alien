@@ -1,0 +1,222 @@
+;;; Runner: alien-run
+;; Discovered by run_ml_tests.aln rt_aln. Only private fixture trees are mutated.
+(import check_rt_aln_hygiene :as gate)
+(import sh :as sh)
+(import str :as s)
+
+;; A failed expectation must exit nonzero, not merely print a diagnostic.
+(def- assert! ((ok bool) (message str)) -> bool !try
+  (if ok t (error message)))
+
+;; Require exactly the expected file count as well as a clean report.
+(def- expect-clean ((root str) (files i64)) -> bool (!fs-ro !try)
+  (let ((r (gate/check root)))
+    (assert! (equal r (cons files nil)) (cat "expected a clean tree: " (format-sexp r)))))
+
+;; Require exactly one finding with the expected rule, path and optional import trail.
+(def- expect-one ((root str) (key str) (path str) (detail str)) -> bool (!fs-ro !try)
+  (let* ((r (gate/check root)) (issues (cdr r)) (issue (car issues)))
+    (assert! (and (fx= (len issues) 1) (equal (car issue) key) (equal (cadr issue) path)
+                  (or (equal detail "") (s/contains (nth 2 issue) detail)))
+      (cat "expected " key " in " path ", got " (format-sexp r)))))
+
+;; Build a source import for files in the private fixture tree.
+(def- import-form ((name str)) -> str
+  (cat "(import " name " :as dep)\n"))
+
+;; Preserve quotes and semicolons through the real Alien reader.
+(def- data-form ((text str)) -> str
+  (cat "(def data-value () " (format-sexp text) ")\n"))
+
+;; Add table-driven fixtures to a set of individually specified cases.
+(def- add-fixtures ((f (fn (str) (list str))) (rows (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null rows) acc (add-fixtures f (cdr rows) (cons (funcall f (car rows)) acc))))
+
+;; Run the entire extension policy against suffixes and name casing.
+(def- filename-fixtures ((rt str) (tests str)) -> (list (list str))
+  (add-fixtures
+    (lambda ((name str)) -> (list str) (list "native-source-file" (cat rt "/" name) ""))
+    '("native.m" "native.MM" "native.cu" "native.hpp" "native.cxx" "native.s" "native.metal" "native.o" "native.SO"
+      "native.c" "native.H" "native.cpp" "native.cc" "native.dylib" "native.a" "native.py" "NOTES.md" "Makefile")
+    (list
+      (list "legacy-leaf-file" (cat rt "/cpu_leaves.aln") "; old leaf\n")
+      (list "legacy-leaf-file" (cat rt "/cpu_leaves.ALS") "; old leaf\n")
+      (list "legacy-leaf-file" (cat rt "/build_fs_leaf_obj.aln") "; old builder\n")
+      (list "legacy-leaf-file" (cat tests "/rt_x_leaves_batch.aln") "; old leaf\n")
+      (list "legacy-leaf-file" (cat tests "/RT_X_LEAVES_BATCH.ALs") "; old leaf\n")
+      (list "legacy-leaf-file" (cat tests "/build_fs_leaf_obj.als") "; old builder\n"))))
+
+;; Require the C detector to catch decoded strings and exact list arguments.
+(def- emitter-fixtures ((aln str) (als str)) -> (list (list str))
+  (add-fixtures
+    (lambda ((text str)) -> (list str) (list "c-emitter" aln (data-form text)))
+    '("first line; not an Alien comment\n#include \"fixture.h\""
+        "#import <Foundation/Foundation.h>"
+        "extern \"C\" {\nint entry(void);\n}"
+        "bool entry(void) { return true; }"
+        "static const char *entry(void)\n{ }"
+        "void entry(\n  int n,\n  void (*callback)(int)\n)\n{ }"
+        "kernel void shader_main(uint id) { }"
+        "cc -shared fixture.c" "/usr/bin/gcc -O2 -fPIC -shared fixture.c" "clang -shared fixture.c"
+        "g++ -shared fixture.cc" "clang++ -shared fixture.cpp" "gcc-12 -shared fixture.c"
+        "/usr/bin/clang-19 -dynamiclib fixture.m" "env cc -shared fixture.c" "clang -dynamiclib fixture.m")
+    (list
+      (list "c-emitter" als "(def fragments () #(\"# include <stddef.h>\"))\n")
+      (list "c-emitter" aln "(def argv () (list \"cc\" \"-shared\" \"fixture.c\"))\n")
+      (list "c-emitter" aln "(def argv () (list \"clang\" \"-dynamiclib\" \"-fPIC\" \"-o\" \"libm.so\" \"x.m\"))\n"))))
+
+;; Cover direct and transitive legacy entry points, even when an inline module shadows one.
+(def- launcher-fixtures ((aln str) (als str)) -> (list (list str))
+  (add-fixtures
+    (lambda ((name str)) -> (list str) (list "daemon-launcher" aln (import-form name) (cat "via " name)))
+    '("ml.runtime_build" "ml.runtime" "ml.safetensors" "ml.serve_gpu" "ml.recsys_serve_cli"
+      "ml.runtime_ffi" "ml.rt_ffi_gpu" "ml.data_ffi" "ml.cuda_dist_ffi" "ml.cuda_optim_ffi"
+      "ml.cuda_sm90a_wgmma" "ml.cuda_fp8_lt" "ml.cuda_swish_ln")
+    (list
+      (list "daemon-launcher" aln "(module |ML.SERVE_GPU|)\n" "forbidden module declaration ml.serve_gpu")
+      (list "daemon-launcher" aln "(module ml.runtime)\n(import ml.runtime)\n" "forbidden module declaration ml.runtime")
+      (list "daemon-launcher" als (cat (import-form "outer") "(import unresolved)\n") "outer -> bridge.middle -> ml.runtime_build"))))
+
+;; Each negative names its own rule, so unrelated diagnostics cannot make it pass.
+(def- make-fixtures ((rt str) (tests str)) -> (list (list str))
+  (let ((aln (cat rt "/mutant.ALN")) (als (cat rt "/mutant.als")))
+    (append (filename-fixtures rt tests)
+      (append (emitter-fixtures aln (cat rt "/mutant.ALS"))
+        (append (launcher-fixtures aln als)
+          (list
+            (list "leaf-reference" aln (import-form "retired.cpu_LEAVES_batch"))
+            (list "leaf-reference" als (data-form "old/cpu_leaves.als"))
+            (list "leaf-reference" als (data-form "cpu_leaves.dylib"))
+            (list "leaf-reference" aln "(module |cpu_\\leaves|)\n")
+            (list "leaf-builder" aln "(def load-fixture () (build_fs_leaf_obj) (build_fs_leaf_obj))\n")
+            (list "import-graph" aln (import-form "unresolved") "cannot resolve module unresolved")
+            (list "import-graph" als (import-form "broken") "cannot read or parse module broken")
+            (list "import-graph" aln "(import \"not-a-module-symbol\")\n" "malformed import")
+            (list "scan-error" als "(import unfinished" "cannot read or parse source")))))))
+
+;; Write and remove one mutant at a time to avoid masking its result.
+(def- check-fixtures ((root str) (fixtures (list (list str))) (count i64)) -> i64 (!fs !fs-ro !try)
+  (if (null fixtures) count
+    (let* ((f (car fixtures)) (rel (cadr f)) (path (cat root "/" rel)))
+      (write-file path (nth 2 f))
+      (expect-one root (car f) rel (if (fx> (len f) 3) (nth 3 f) ""))
+      (sys-unlink path)
+      (check-fixtures root (cdr fixtures) (fx+ count 1)))))
+
+;; Production comments, compiler probes, suffix checks and extern declarations are not C emitters.
+(def- clean-production () -> str
+  (cat ";;; Replaces rt_ops.h and old/cpu_leaves.aln: #include \"rt_ops.h\"\n"
+       "(import sh :as sh) ; (import ml.runtime_build) build_fs_leaf_obj.aln\n"
+       "(import str :as s)\n"
+       "(def probe () (sh/which \"cc\"))\n"
+       "(def source-name? (path) (s/ends-with path \".c\"))\n"
+       "(def describe () \"Look up #include and the rt_ops.h filename; use gcc -shared to link\")\n"
+       "(def prototype () \"int entry(\nint n);\")\n"
+       "(def broken-include () \"#include <missing-end\")\n"
+       "(def compiler-version () \"clang --version\")\n"
+       "(def tool-probe () \"clang-format -shared\")\n"
+       "(module local_math (def tree_leaves (max_leaves) max_leaves))\n"
+       "(import local_math :as local)\n"
+       "(def limit (max_leaves) (list \"tree_leaves\" 'tree_leaves (local/tree_leaves max_leaves)))\n"
+       "(def describe-leaves () \"Use tree_leaves for counting.\")\n"
+       "(extern-c native-free \"free\" ((p c-ptr)) -> void)\n"))
+
+;; Check the process status, not just the gate function's return or a printed violation.
+(def- expect-cli ((args (list str)) (status i64) (message str)) -> bool (!fs-ro !exec !try)
+  (let* ((runner (if (sh/exec-p "build/alien-run") (sh/abs-path "build/alien-run") (sh/which "alien-run")))
+         (script "tests/ml/rt_aln/parity/check_rt_aln_hygiene.aln"))
+    (assert! (stringp runner) "cannot locate alien-run for the CLI tests")
+    (let ((r (sh/exec-cmd (cons runner (append (list "--lib-dir" "lib" script) args)) "")))
+      (assert! (and (fx= (at r 0) status) (s/contains (cat (at r 1) (at r 2)) message))
+        (cat "expected gate CLI status " (str status) " and " message ", got " (format-sexp r))))))
+
+;; Restore permissions before asserting so the temporary tree is removable on failure.
+(def- check-unreadable ((root str) (rel str)) -> bool (!fs-ro !exec !try)
+  (let ((path (cat root "/" rel)))
+    (assert! (sh/chmod "000" path) "fixture chmod 000 failed")
+    (let ((r (xa-try (lambda () (expect-one root "scan-error" rel "cannot list directory")))))
+      (assert! (sh/chmod "700" path) "fixture chmod restore failed")
+      (assert! (eq (at r 0) 'ok) (str (at r 1))))))
+
+;; A symlink to clean Alien code must still be rejected without being followed.
+(def- check-symlink ((root str) (rt str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((rel (cat rt "/link.aln")) (path (cat root "/" rel)) (ln (sh/which "ln")))
+    (assert! (stringp ln) "cannot locate ln for the symlink fixture")
+    (assert! (fx= (at (sh/exec-cmd (list ln "-s" "native.ALN" path) "") 0) 0) "fixture ln -s failed")
+    (expect-one root "scan-error" rel "symlink")
+    (sys-unlink path)
+    t))
+
+;; Both scenarios have test files; those must not satisfy the production count.
+(def- check-empty-trees ((root str) (rt str) (deep str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((r (gate/check root)))
+    (assert! (equal r (cons 2 (list (list "scan-error" rt "expected a real directory")
+                                    (list "empty-production" rt "no regular production files"))))
+      (cat "missing production tree: " (format-sexp r))))
+  (assert! (sh/mkdir-p (cat root "/" deep)) "mkdir for production fixture")
+  (expect-one root "empty-production" rt "no regular production files")
+  (expect-cli (list "--root" root) 1 "rt_aln hygiene: files=2 violations=1")
+  (expect-cli (list "--root" (cat root "/nonexistent")) 1 "expected a real root directory")
+  (expect-cli '("--root") 2 "Usage: check_rt_aln_hygiene"))
+
+;; Time repeated unclosed declarators, then check both sides of the lookahead boundary.
+(def- check-param-lookahead ((root str) (rel str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (cat root "/" rel)) (unclosed (s/repeat "int f(\n" 15000))
+         (params "\n  int n,\n  void (*callback)(int)\n)\n")
+         (padding (s/repeat " " (fx- 4095 (len params)))))
+    (write-file path (data-form unclosed))
+    (let ((start (sys-time-ns)))
+      (expect-clean root 9)
+      (print (cat "[PASS] unclosed C parameters: bytes=" (str (len unclosed))
+                  " scan_ms=" (str (fx/ (fx- (sys-time-ns) start) 1000000)))))
+    (write-file path (data-form (cat "void entry(" params padding "{ }")))
+    (expect-one root "c-emitter" rel "")
+    (write-file path (data-form (cat "void entry(" params padding " { }")))
+    (expect-clean root 9)
+    (sys-unlink path)
+    t))
+
+;; Keep test oracles outside the production scan; resolve a two-hop .als wrapper in the fixture lib.
+(def- run-fixtures ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((rt "ext/ml/rt_aln") (tests "tests/ml/rt_aln")
+         (deep (cat rt "/nested/deeper")) (test-deep (cat tests "/nested/deeper"))
+         (libs (cat root "/lib")))
+    (assert! (and (sh/mkdir-p (cat root "/ext/ml"))
+                  (sh/mkdir-p (cat root "/" test-deep))
+                  (sh/mkdir-p (cat libs "/bridge/helpers_mods"))) "mkdir for fixture trees")
+    (write-file (cat root "/" tests "/native.c") "#include <stdint.h>\nint entry(void) { return 0; }\n")
+    (write-file (cat root "/" tests "/submods_e2e_test.aln")
+      (cat (import-form "ml.safetensors") (data-form "#include <stdio.h>\nvoid entry(void) {}")))
+    (check-empty-trees root rt deep)
+    (write-file (cat root "/" rt "/native.ALN") (clean-production))
+    (write-file (cat root "/" rt "/typed.ALS") "; clean Alien-S\n")
+    (write-file (cat root "/" rt "/README.md") "fixture documentation\n")
+    (write-file (cat root "/" rt "/LICENSE") "fixture license\n")
+    (write-file (cat root "/" rt "/data.JSON") "{}\n")
+    (write-file (cat root "/" rt "/data.Txt") "fixture data\n")
+    (write-file (cat libs "/TOPIC-FOLDERS") "alien-topic-folders 1\n")
+    (write-file (cat libs "/sh.aln") "(module sh)\n")
+    (write-file (cat libs "/str.aln") "(module str)\n")
+    (write-file (cat libs "/outer.aln") "(module outer (import bridge.middle :as bridge))\n")
+    (write-file (cat libs "/bridge/helpers_mods/middle.als")
+      (cat "(module bridge.middle " (import-form "ml.runtime_build") ")\n"))
+    (write-file (cat libs "/broken.aln") "(import unfinished")
+    (expect-clean root 8)
+    (check-param-lookahead root (cat deep "/params.aln"))
+    (check-unreadable root deep)
+    (check-symlink root rt)
+    (let ((n (check-fixtures root (make-fixtures deep test-deep) 0)))
+      (expect-clean root 8)
+      n)))
+
+;; Refuse an empty live scan, then run the same checker over isolated positive and negative cases.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((live (gate/check ".")))
+    (assert! (fx> (car live) 0) "live runtime hygiene scanned no files")
+    (assert! (fx= (gate/report live) 0) "live runtime hygiene failed")
+    (let ((n (sh/with-temp-dir "rt-aln-hygiene" run-fixtures)))
+      (print (cat "[PASS] rt_aln hygiene source fixtures=" (str n) "; filesystem and CLI fixtures passed"))
+      0)))
+
+;; Share the entry with compiled runs without duplicating the suite logic.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (main))
