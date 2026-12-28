@@ -1,4 +1,4 @@
-;;; lib/jpeg_fdct.aln -- Exact IJG jpeg_fdct_islow, rgb_ycc_convert, h2v2_downsample, and block quantization.
+;;; lib/image_mods/jpeg_fdct.aln -- Exact IJG jpeg_fdct_islow, rgb_ycc_convert, h2v2_downsample, and block quantization.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero decode-graph imports, builds on x86-64, AArch64, and wasm32.
 ;;; Matches libjpeg-turbo 3.1.0 JDCT_ISLOW (Pass 1 rows, Pass 2 cols, CONST_BITS=13, PASS1_BITS=2),
@@ -16,6 +16,8 @@
           jenc-strip-start-bits jenc-stitch-ent-segs jenc-trim-u8 jenc-stitch-ent-wave jenc-emit-waves jenc-batch-waves jenc-r5-err)
 
   (import result :as res)
+  (import jpeg_enc_batch :as batch)
+  (import jpeg_enc_stitch :as stitch)
 
   ;; Inline 8-element row store into affine ws[base .. base+7].
   (defmacro store-row8-m (ws base v0 v1 v2 v3 v4 v5 v6 v7)
@@ -420,19 +422,9 @@
         (pack-r5-enc-extra! hu8 (u8-vec-copy t2 2048 hu8 0 4096))
         t2)))
 
-  ;; Computes bit-length category (0..11) for non-negative magnitude v in 0..2047.
-  (def- mag-cat ((v i64) (c i64)) -> i64
-    (if (fx= v 0) c (mag-cat (fxshr v 1) (fx+ c 1))))
-
-  ;; Builds a 2048-entry i32-vec magnitude-category LUT mapping |v| in [0..2047] -> bit-length category (0..11).
-  (def- build-cat-lut-loop ((dst !i32-vec) (i i64)) -> i32-vec
-    (if (fx>= i 2048)
-      dst
-      (build-cat-lut-loop (i32-vec-set dst i (mag-cat i 0)) (fx+ i 1))))
-
   ;; Builds the 2048-entry JPEG magnitude-category lookup table.
   (def build-cat-lut () -> i32-vec
-    (build-cat-lut-loop (i32-vec-make 2048 0) 0))
+    (stitch/build-cat-lut))
 
   ;; Allocates the single-MCU-row strip scratch buffer for subsampling mode sub.
   (def make-strip-buf ((sub sym) (pw i64)) -> !u8-vec
@@ -466,479 +458,82 @@
   (def std-chroma-hex () -> str
     "1112182f6363636312151a4263636363181a3863636363632f426363636363636363636363636363636363636363636363636363636363636363636363636363")
 
-  ;; ---------------------------------------------------------------------------
-  ;; Parallel JPEG encoder range planners and O(T) DC-predictor boundary stitchers
-  ;; ---------------------------------------------------------------------------
+  ;; Parallel encoder entrypoints stay here for existing jpeg_fdct callers.
 
   ;; Splits [lo..hi) into up to nc balanced non-empty (a . b) ranges.
   (def jenc-split-ranges ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (or (fx>= ci nc) (fx>= lo hi))
-      (apply vec (reverse acc))
-      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
-             (step (fx/ (fx+ rem (fx- left 1)) left))
-             (ny (let ((t1 (fx+ lo step))) (if (fx< t1 hi) t1 hi))))
-        (jenc-split-ranges ny hi nc (fx+ ci 1) (cons (cons lo ny) acc)))))
-
-  ;; Splits [0..mrows) into up to nc bands aligned to multiples of unit rows (for row-aligned DRI).
-  (def- split-aligned-go ((nunits i64) (unit i64) (mrows i64) (nc i64) (ci i64) (u0 i64)
-                          (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (or (fx>= ci nc) (fx>= u0 nunits))
-      (apply vec (reverse acc))
-      (let* ((rem (fx- nunits u0)) (left (fx- nc ci))
-             (step (fx/ (fx+ rem (fx- left 1)) left))
-             (u1 (let ((t1 (fx+ u0 step))) (if (fx< t1 nunits) t1 nunits)))
-             (r0 (fx* u0 unit))
-             (r1 (let ((t2 (fx* u1 unit))) (if (fx< t2 mrows) t2 mrows))))
-        (split-aligned-go nunits unit mrows nc (fx+ ci 1) u1 (cons (cons r0 r1) acc)))))
+    (batch/jenc-split-ranges lo hi nc ci acc))
 
   ;; Splits [0..mrows) into up to nc bands aligned to unit-row restart boundaries.
   (def jenc-split-aligned ((mrows i64) (unit i64) (nc i64)) -> (vec (pair i64 i64))
-    (let* ((nunits (fx/ (fx+ mrows (fx- unit 1)) unit))
-           (k (if (fx< nc nunits) nc nunits)))
-      (split-aligned-go nunits unit mrows k 0 0 nil)))
+    (batch/jenc-split-aligned mrows unit nc))
 
   ;; Pads 2..3 active ranges to length 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
   (def jenc-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (let ((n (vec-len ranges)))
-      (cond
-        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
-        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
-        (t ranges))))
+    (batch/jenc-pad-ranges ranges))
 
   ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
   (def jenc-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
-    (if (fx>= j n) (cons j acc)
-      (let ((e (i64-vec-ref est j)))
-        (if (and (fx> j idx) (fx> (fx+ acc e) cap)) (cons j acc)
-          (jenc-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
-
-  ;; Advances one balanced range boundary toward target weight.
-  (def- jenc-bal-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
-                       (rem i64) (target i64) (j i64) (cur i64)
-                       (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (or (fx>= j max-end) (fx>= cur target))
-      (jenc-bal-ranges est j hi nc (fx+ ci 1) (fx- rem cur) (cons (cons lo j) acc))
-      (jenc-bal-step est lo hi max-end nc ci rem target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
+    (batch/jenc-wave-end est idx n j acc cap))
 
   ;; Splits [lo..hi) into up to nc work-balanced non-empty index ranges.
   (def jenc-bal-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem i64)
                         (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (cond
-      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
-      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
-      (t
-       (let* ((left (fx- nc ci)) (max-end (fx- hi (fx- left 1))) (target (fx/ rem left)))
-         (jenc-bal-step est lo hi max-end nc ci rem target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
-
-  ;; Decodes signed DC value from packed token (cat in bits 12..15, amp in bits 0..11).
-  (def- tok-decode-dc ((tok i64)) -> i64
-    (let ((cat (fxand (fxshr tok 12) 15)) (amp (fxand tok 4095)))
-      (cond
-        ((fx= cat 0) 0)
-        ((fx< amp (fxshl 1 (fx- cat 1))) (fx- amp (fx- (fxshl 1 cat) 1)))
-        (t amp))))
-
-  ;; Encodes signed DC diff (|diff| <= 2047) into packed token for dc-base (0 or 256), or -1 on range violation.
-  (def- tok-encode-dc ((diff i64) (dc-base i64)) -> i64
-    (let ((ad (if (fx< diff 0) (fx- 0 diff) diff)))
-      (if (fx> ad 2047) -1
-        (let* ((cat (mag-cat ad 0))
-               (amp (if (fx< diff 0) (fx+ diff (fx- (fxshl 1 cat) 1)) diff)))
-          (fxor (fxor (fxshl (fx+ dc-base cat) 16) (fxshl cat 12)) amp)))))
-
-  ;; Skips AC tokens of one 8x8 block in u8-vec token buffer starting at token index ti.
-  (def- skip-ac-u8 ((tb u8-vec) (ti i64) (end-tok i64) (k i64)) -> i64
-    (if (or (fx> k 63) (fx>= ti end-tok))
-      ti
-      (let* ((tok (u8-vec-u32-at tb (fxshl ti 2)))
-             (rs (fxand (fxshr tok 16) 255)))
-        (cond
-          ((fx= rs 0) (fx+ ti 1))
-          ((fx= rs 240) (skip-ac-u8 tb (fx+ ti 1) end-tok (fx+ k 16)))
-          (t (skip-ac-u8 tb (fx+ ti 1) end-tok (fx+ (fx+ k (fxshr rs 4)) 1)))))))
-
-  ;; Skips AC tokens of one 8x8 block in i32-vec token buffer starting at token index ti.
-  (def- skip-ac-i32 ((toks i32-vec) (ti i64) (end-tok i64) (k i64)) -> i64
-    (if (or (fx> k 63) (fx>= ti end-tok))
-      ti
-      (let* ((tok (i32-vec-ref toks ti))
-             (rs (fxand (fxshr tok 16) 255)))
-        (cond
-          ((fx= rs 0) (fx+ ti 1))
-          ((fx= rs 240) (skip-ac-i32 toks (fx+ ti 1) end-tok (fx+ k 16)))
-          (t (skip-ac-i32 toks (fx+ ti 1) end-tok (fx+ (fx+ k (fxshr rs 4)) 1)))))))
-
-  ;; Adds 1024-entry u32 histogram from tb[64..4160) into affine mhist[0..1024).
-  (def- add-u8-hist! ((tb u8-vec) (i i64) (mhist !i64-vec)) -> !i64-vec
-    (if (fx>= i 1024) mhist
-      (let ((c (u8-vec-u32-at tb (fx+ 64 (fxshl i 2)))))
-        (if (fx= c 0)
-          (add-u8-hist! tb (fx+ i 1) mhist)
-          (add-u8-hist! tb (fx+ i 1) (i64-vec-set mhist i (fx+ (i64-vec-ref mhist i) c)))))))
-
-  ;; Adds 1024-entry i64 histogram src into affine mhist[0..1024).
-  (def- add-i64-hist! ((src i64-vec) (i i64) (mhist !i64-vec)) -> !i64-vec
-    (if (fx>= i 1024) mhist
-      (let ((c (i64-vec-ref src i)))
-        (if (fx= c 0)
-          (add-i64-hist! src (fx+ i 1) mhist)
-          (add-i64-hist! src (fx+ i 1) (i64-vec-set mhist i (fx+ (i64-vec-ref mhist i) c)))))))
-
-  ;; Computes patched DC token for old-tok and incoming prev-dc (-2 = unchanged, -1 = range error, >= 0 = new token).
-  (def- compute-dc-patch ((p i64) (old-tok i64) (prev-dc i64) (dc-base i64)) -> i64
-    (if (or (fx< p 0) (fx= prev-dc 0)) -2
-      (tok-encode-dc (fx- (tok-decode-dc old-tok) prev-dc) dc-base)))
-
-  ;; Updates mhist (or error flag at slot 1024) for one boundary DC patch result ntok.
-  (def- patch-mhist! ((mhist !i64-vec) (old-tok i64) (ntok i64) (upd-hist? bool)) -> !i64-vec
-    (cond
-      ((fx= ntok -2) mhist)
-      ((fx< ntok 0) (i64-vec-set mhist 1024 2))
-      ((not upd-hist?) mhist)
-      (t (let ((osym (fxand (fxshr old-tok 16) 1023)) (nsym (fxand (fxshr ntok 16) 1023)))
-           (if (fx= osym nsym) mhist
-             (let (((m0 !i64-vec) (i64-vec-set mhist osym (fx- (i64-vec-ref mhist osym) 1))))
-               (i64-vec-set m0 nsym (fx+ (i64-vec-ref m0 nsym) 1))))))))
-
-  ;; Records (p, ntok) into patches[base..base+2) when ntok >= 0.
-  (def- patch-slot! ((patches !i64-vec) (base i64) (p i64) (ntok i64)) -> !i64-vec
-    (if (fx< ntok 0) patches (i64-vec-set (i64-vec-set patches base p) (fx+ base 1) ntok)))
-
-  ;; Stitches u8-vec R5 token strips [0..nk): merges histograms into mhist (slot 1024=err, 1025..1027=end DC) and records <=3 DC patches/strip.
-  (def- stitch-u8-loop ((strips (vec u8-vec)) (k i64) (nk i64) (sub sym) (upd-hist? bool)
-                        (pdc0 i64) (pdc1 i64) (pdc2 i64) (mhist !i64-vec) (patches !i64-vec)) -> (pair i64-vec i64-vec)
-    (if (or (fx>= k nk) (not (fx= (i64-vec-ref mhist 1024) 0)))
-      (let* (((m1 !i64-vec) (i64-vec-set (i64-vec-set mhist 1025 pdc0) 1026 pdc1)))
-        (cons (i64-vec-set m1 1027 pdc2) patches))
-      (let* ((tb (vec-ref strips k)) (err (u8-vec-u32-at tb 24)))
-        (if (not (fx= err 0))
-          (cons (i64-vec-set mhist 1024 err) patches)
-          (let* ((end-tok (fxshr (u8-vec-u32-at tb 0) 2))
-                 ((mh0 !i64-vec) (if upd-hist? (add-u8-hist! tb 0 mhist) mhist))
-                 (ndc0 (fx- (u8-vec-u32-at tb 28) 2048))
-                 (ndc1 (fx- (u8-vec-u32-at tb 32) 2048))
-                 (ndc2 (fx- (u8-vec-u32-at tb 36) 2048)))
-            (if (or (fx<= end-tok 1040) (and (fx= pdc0 0) (fx= pdc1 0) (fx= pdc2 0)))
-              (stitch-u8-loop strips (fx+ k 1) nk sub upd-hist? ndc0 ndc1 ndc2 mh0 patches)
-              (let* ((base (fx* k 6))
-                     (p0 1040)
-                     (p1 (cond
-                           ((eq sub 'gray) -1)
-                           ((eq sub 'y444) (skip-ac-u8 tb (fx+ p0 1) end-tok 1))
-                           (t (let* ((b1 (skip-ac-u8 tb (fx+ p0 1) end-tok 1))
-                                     (b2 (skip-ac-u8 tb (fx+ b1 1) end-tok 1))
-                                     (b3 (skip-ac-u8 tb (fx+ b2 1) end-tok 1)))
-                                (skip-ac-u8 tb (fx+ b3 1) end-tok 1)))))
-                     (p2 (if (fx< p1 0) -1 (skip-ac-u8 tb (fx+ p1 1) end-tok 1)))
-                     (ot0 (u8-vec-u32-at tb (fxshl p0 2))) (nt0 (compute-dc-patch p0 ot0 pdc0 0))
-                     (ot1 (if (fx< p1 0) 0 (u8-vec-u32-at tb (fxshl p1 2)))) (nt1 (compute-dc-patch p1 ot1 pdc1 256))
-                     (ot2 (if (fx< p2 0) 0 (u8-vec-u32-at tb (fxshl p2 2)))) (nt2 (compute-dc-patch p2 ot2 pdc2 256))
-                     ((mh3 !i64-vec) (patch-mhist! (patch-mhist! (patch-mhist! mh0 ot0 nt0 upd-hist?) ot1 nt1 upd-hist?) ot2 nt2 upd-hist?))
-                     ((pt3 !i64-vec) (patch-slot! (patch-slot! (patch-slot! patches base p0 nt0) (fx+ base 2) p1 nt1) (fx+ base 4) p2 nt2)))
-                (stitch-u8-loop strips (fx+ k 1) nk sub upd-hist? ndc0 ndc1 ndc2 mh3 pt3))))))))
+    (batch/jenc-bal-ranges est lo hi nc ci rem acc))
 
   ;; Merges R5 u8-vec token strips [0..nk) with incoming DC predictors, returning (cons mhist patches) with zero buffer copies.
   (def jenc-stitch-u8-strips ((strips (vec u8-vec)) (nk i64) (sub sym) (upd-hist? bool)
                               (in-dc0 i64) (in-dc1 i64) (in-dc2 i64)) -> (pair i64-vec i64-vec)
-    (stitch-u8-loop strips 0 nk sub upd-hist? in-dc0 in-dc1 in-dc2 (i64-vec-make 1028 0) (i64-vec-make (fx* nk 6) -1)))
+    (stitch/jenc-stitch-u8-strips strips nk sub upd-hist? in-dc0 in-dc1 in-dc2))
 
   ;; Adds a wave's 1024-entry histogram src into affine global histogram dst.
   (def jenc-merge-hist! ((src i64-vec) (dst !i64-vec)) -> !i64-vec
-    (add-i64-hist! src 0 dst))
-
-  ;; Stitches portable i32-vec token strips [0..nk) (each pair (toks . hist)): merges histograms and computes DC patches.
-  (def- stitch-i32-loop ((strips (vec (pair i32-vec i64-vec))) (k i64) (nk i64) (sub sym) (upd-hist? bool)
-                         (pdc0 i64) (pdc1 i64) (pdc2 i64) (mhist !i64-vec) (patches !i64-vec)) -> (pair i64-vec i64-vec)
-    (if (or (fx>= k nk) (not (fx= (i64-vec-ref mhist 1024) 0)))
-      (cons mhist patches)
-      (let* ((pr (vec-ref strips k)) (toks (car pr)) (sh (cdr pr)) (err (i32-vec-ref toks 2)))
-        (if (not (fx= err 0))
-          (cons (i64-vec-set mhist 1024 err) patches)
-          (let* ((end-tok (i32-vec-ref toks 0))
-                 ((mh0 !i64-vec) (if upd-hist? (add-i64-hist! sh 0 mhist) mhist))
-                 (ndc0 (i32-vec-ref toks 3)) (ndc1 (i32-vec-ref toks 4)) (ndc2 (i32-vec-ref toks 5)))
-            (if (or (fx= k 0) (fx<= end-tok 16) (and (fx= pdc0 0) (fx= pdc1 0) (fx= pdc2 0)))
-              (stitch-i32-loop strips (fx+ k 1) nk sub upd-hist? ndc0 ndc1 ndc2 mh0 patches)
-              (let* ((base (fx* k 6))
-                     (p0 16)
-                     (p1 (cond
-                           ((eq sub 'gray) -1)
-                           ((eq sub 'y444) (skip-ac-i32 toks (fx+ p0 1) end-tok 1))
-                           (t (let* ((b1 (skip-ac-i32 toks (fx+ p0 1) end-tok 1))
-                                     (b2 (skip-ac-i32 toks (fx+ b1 1) end-tok 1))
-                                     (b3 (skip-ac-i32 toks (fx+ b2 1) end-tok 1)))
-                                (skip-ac-i32 toks (fx+ b3 1) end-tok 1)))))
-                     (p2 (if (fx< p1 0) -1 (skip-ac-i32 toks (fx+ p1 1) end-tok 1)))
-                     (ot0 (i32-vec-ref toks p0)) (nt0 (compute-dc-patch p0 ot0 pdc0 0))
-                     (ot1 (if (fx< p1 0) 0 (i32-vec-ref toks p1))) (nt1 (compute-dc-patch p1 ot1 pdc1 256))
-                     (ot2 (if (fx< p2 0) 0 (i32-vec-ref toks p2))) (nt2 (compute-dc-patch p2 ot2 pdc2 256))
-                     ((mh3 !i64-vec) (patch-mhist! (patch-mhist! (patch-mhist! mh0 ot0 nt0 upd-hist?) ot1 nt1 upd-hist?) ot2 nt2 upd-hist?))
-                     ((pt3 !i64-vec) (patch-slot! (patch-slot! (patch-slot! patches base p0 nt0) (fx+ base 2) p1 nt1) (fx+ base 4) p2 nt2)))
-                (stitch-i32-loop strips (fx+ k 1) nk sub upd-hist? ndc0 ndc1 ndc2 mh3 pt3))))))))
+    (stitch/jenc-merge-hist! src dst))
 
   ;; Merges portable i32-vec token strips [0..nk) returning (cons mhist patches) with zero buffer copies.
   (def jenc-stitch-i32-strips ((strips (vec (pair i32-vec i64-vec))) (nk i64) (sub sym) (upd-hist? bool)) -> (pair i64-vec i64-vec)
-    (stitch-i32-loop strips 0 nk sub upd-hist? 0 0 0 (i64-vec-make 1025 0) (i64-vec-make (fx* nk 6) -1)))
+    (stitch/jenc-stitch-i32-strips strips nk sub upd-hist?))
 
   ;; Maps R5/DRI stitch/emit error code to Result Err ("" signals fallback bail on err=3).
   (def jenc-r5-err ((code i64)) -> (res/Result str str)
-    (cond
-      ((fx= code 3) (jb-err ""))
-      ((fx= code 1) (jb-err "jpeg: encoded output exceeds max-output-bytes"))
-      (t (jb-err "jpeg: internal coefficient range invariant violated"))))
-
-  ;; Sums entropy segment byte lengths across nk DRI bands, returning -1 on overflow or -2 on range error.
-  (def- jenc-sum-dri-segs ((segs (vec u8-vec)) (k i64) (nk i64) (acc i64)) -> i64
-    (if (fx>= k nk)
-      acc
-      (let* ((s (vec-ref segs k)) (e (u8-vec-u32-at s 24)))
-        (cond ((fx= e 1) -1) ((not (fx= e 0)) -2)
-              (t (jenc-sum-dri-segs segs (fx+ k 1) nk (fx+ acc (fx- (u8-vec-u32-at s 0) 64))))))))
-
-  ;; Copies nk DRI entropy segments into final output buffer dst starting at off.
-  (def- jenc-copy-dri-segs! ((dst !u8-vec) (off i64) (segs (vec u8-vec)) (k i64) (nk i64)) -> !u8-vec
-    (if (fx>= k nk) dst
-      (let* ((s (vec-ref segs k)) (n (fx- (u8-vec-u32-at s 0) 64)))
-        (jenc-copy-dri-segs! (u8-vec-copy dst off s 64 n) (fx+ off n) segs (fx+ k 1) nk))))
+    (stitch/jenc-r5-err code))
 
   ;; Joins header hdr[64..64+hlen) + nk DRI entropy segments into final JPEG string, enforcing max-out.
   (def jenc-join-dri-segs ((hdr &u8-vec) (hlen i64) (segs (vec u8-vec)) (nk i64) (mo i64)) -> (res/Result str str)
-    (let ((slen (jenc-sum-dri-segs segs 0 nk 0)))
-      (cond
-        ((or (fx= slen -1) (not (fx= (u8-vec-u32-at hdr 24) 0)) (fx> (fx+ hlen slen) mo)) (jenc-r5-err 1))
-        ((fx= slen -2) (jenc-r5-err 2))
-        (t (let* ((tot (fx+ hlen slen)) ((dst !u8-vec) (u8-vec-copy (u8-vec-make tot 0) 0 hdr 64 hlen)))
-             (res/Ok (bytes-from-tvec (jenc-copy-dri-segs! dst hlen segs 0 nk) 0 tot)))))))
+    (stitch/jenc-join-dri-segs hdr hlen segs nk mo))
 
   ;; Stores encoded strings into affine output vector out starting at idx.
   (def jenc-store-str-list! ((xs (list str)) (idx i64) (out (!vec str))) -> (!vec str)
-    (if (null xs) out (jenc-store-str-list! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
-
-  ;; Computes raw bit length of one R5 u8-vec strip histogram tb[64..4160) under packed htab.
-  (def- strip-hist-bits ((tb u8-vec) (htab i32-vec) (i i64) (acc i64)) -> i64
-    (if (fx>= i 1024) acc
-      (let ((f (u8-vec-u32-at tb (fx+ 64 (fxshl i 2)))))
-        (if (fx= f 0)
-          (strip-hist-bits tb htab (fx+ i 1) acc)
-          (strip-hist-bits tb htab (fx+ i 1)
-            (fx+ acc (fx* f (fx+ (fxshr (i32-vec-ref htab i) 16) (fxand i 15)))))))))
-
-  ;; Computes bit-length delta for one DC patch slot at patches[off..off+2) (non-looping for zero LICM reg pressure).
-  (def- patch-one-bit-delta ((tb u8-vec) (htab i32-vec) (patches i64-vec) (off i64)) -> i64
-    (let ((pp (i64-vec-ref patches off)))
-      (if (fx< pp 0) 0
-        (let* ((pt (i64-vec-ref patches (fx+ off 1)))
-               (ot (u8-vec-u32-at tb (fxshl pp 2)))
-               (os (fxand (fxshr ot 16) 1023)) (ns (fxand (fxshr pt 16) 1023))
-               (ob (fx+ (fxshr (i32-vec-ref htab os) 16) (fxand os 15)))
-               (nb (fx+ (fxshr (i32-vec-ref htab ns) 16) (fxand ns 15))))
-          (fx- nb ob)))))
-
-  ;; Unrolled 3-slot bit-count delta for strip k's DC boundary patches at patches[base..base+6).
-  (def- patch-bits-delta ((tb u8-vec) (htab i32-vec) (patches i64-vec) (base i64)) -> i64
-    (fx+ (patch-one-bit-delta tb htab patches base)
-         (fx+ (patch-one-bit-delta tb htab patches (fx+ base 2))
-              (patch-one-bit-delta tb htab patches (fx+ base 4)))))
-
-  ;; Collects exact starting bit offsets (0..7) into a list (avoids calls inside !i64-vec mutation loop for clean PWF).
-  (def- collect-start-bits ((strips (vec u8-vec)) (patches i64-vec) (htab i32-vec) (k i64) (nk i64)
-                            (cum i64) (acc (list i64))) -> (list i64)
-    (if (fx>= k nk) (reverse acc)
-      (let* ((tb (vec-ref strips k))
-             (bk (fx+ (strip-hist-bits tb htab 0 0) (patch-bits-delta tb htab patches (fx* k 6)))))
-        (collect-start-bits strips patches htab (fx+ k 1) nk (fx+ cum bk) (cons (fxand cum 7) acc)))))
-
-  ;; Copies an i64 list into affine !i64-vec (call-free for clean PWF ownership).
-  (def- fill-i64-list! ((xs (list i64)) (i i64) (dst !i64-vec)) -> i64-vec
-    (if (null xs) dst (fill-i64-list! (cdr xs) (fx+ i 1) (i64-vec-set dst i (car xs)))))
+    (batch/jenc-store-str-list! xs idx out))
 
   ;; Computes exact starting bit offsets (0..7) for nk R5 token strips starting from incoming bit offset in-pbc.
   (def jenc-strip-start-bits ((strips (vec u8-vec)) (patches i64-vec) (htab i32-vec) (nk i64) (in-pbc i64)) -> i64-vec
-    (fill-i64-list! (collect-start-bits strips patches htab 0 nk in-pbc nil) 0 (i64-vec-make nk 0)))
-
-  ;; Measures exact stitched entropy byte length across nk bit-aligned segments, returning (cons bytes (cons out-pbb out-pbc)).
-  (def- measure-ent-segs ((segs (vec u8-vec)) (sbits i64-vec) (k i64) (nk i64)
-                          (pbb i64) (pbc i64) (acc i64) (last? bool)) -> (pair i64 (pair i64 i64))
-    (if (fx>= k nk)
-      (if (not last?)
-        (cons acc (cons pbb pbc))
-        (let ((tot (if (fx> pbc 0)
-                     (let ((fb (fxor (fxshl pbb (fx- 8 pbc)) (fx- (fxshl 1 (fx- 8 pbc)) 1))))
-                       (fx+ acc (if (fx= fb 255) 4 3)))
-                     (fx+ acc 2))))
-          (cons tot (cons 0 0))))
-      (let* ((s (vec-ref segs k)) (e (u8-vec-u32-at s 24)))
-        (cond
-          ((fx= e 1) (cons -1 (cons 0 0)))
-          ((not (fx= e 0)) (cons -2 (cons 0 0)))
-          (t
-           (let* ((n (fx- (u8-vec-u32-at s 0) 64)) (rem (i64-vec-ref sbits k))
-                  (ebc (u8-vec-u32-at s 20))
-                  (ebb (fxand (u8-vec-u32-at s 12) (fx- (fxshl 1 ebc) 1))))
-             (cond
-               ((fx= rem 0) (measure-ent-segs segs sbits (fx+ k 1) nk ebb ebc (fx+ acc n) last?))
-               ((fx= n 0)
-                (let ((nbits (fx- ebc rem)))
-                  (measure-ent-segs segs sbits (fx+ k 1) nk (fxor (fxshl pbb nbits) ebb) ebc acc last?)))
-               (t
-                (let* ((sb (fxor (fxshl pbb (fx- 8 rem)) (u8-vec-ref s 64)))
-                       (extra (if (fx= sb 255) 1 0)))
-                  (measure-ent-segs segs sbits (fx+ k 1) nk ebb ebc (fx+ acc (fx+ n extra)) last?))))))))))
-
-  ;; Copies nk bit-aligned entropy segments into dst starting at off, OR-ing each seam byte and optionally appending flush+EOI.
-  (def- write-ent-segs! ((dst !u8-vec) (off i64) (segs (vec u8-vec)) (sbits i64-vec) (k i64) (nk i64)
-                         (pbb i64) (pbc i64) (last? bool)) -> !u8-vec
-    (if (fx>= k nk)
-      (if (not last?)
-        dst
-        (let* (((d1 !u8-vec)
-                (if (fx> pbc 0)
-                  (let* ((fb (fxor (fxshl pbb (fx- 8 pbc)) (fx- (fxshl 1 (fx- 8 pbc)) 1)))
-                         ((da !u8-vec) (u8-vec-set dst off fb)))
-                    (if (fx= fb 255) (u8-vec-set da (fx+ off 1) 0) da))
-                  dst))
-               (ep (if (fx> pbc 0)
-                     (let ((fb (fxor (fxshl pbb (fx- 8 pbc)) (fx- (fxshl 1 (fx- 8 pbc)) 1))))
-                       (fx+ off (if (fx= fb 255) 2 1)))
-                     off)))
-          (u8-vec-set (u8-vec-set d1 ep 255) (fx+ ep 1) 217)))
-      (let* ((s (vec-ref segs k)) (n (fx- (u8-vec-u32-at s 0) 64)) (rem (i64-vec-ref sbits k))
-             (ebc (u8-vec-u32-at s 20))
-             (ebb (fxand (u8-vec-u32-at s 12) (fx- (fxshl 1 ebc) 1))))
-        (cond
-          ((fx= rem 0)
-           (write-ent-segs! (if (fx> n 0) (u8-vec-copy dst off s 64 n) dst) (fx+ off n) segs sbits (fx+ k 1) nk ebb ebc last?))
-          ((fx= n 0)
-           (let ((nbits (fx- ebc rem)))
-             (write-ent-segs! dst off segs sbits (fx+ k 1) nk (fxor (fxshl pbb nbits) ebb) ebc last?)))
-          (t
-           (let* ((sb (fxor (fxshl pbb (fx- 8 rem)) (u8-vec-ref s 64)))
-                  ((d1 !u8-vec) (u8-vec-set dst off sb))
-                  ((d2 !u8-vec) (if (fx= sb 255) (u8-vec-set d1 (fx+ off 1) 0) d1))
-                  (o2 (fx+ off (if (fx= sb 255) 2 1)))
-                  (rest (fx- n 1))
-                  ((d3 !u8-vec) (if (fx> rest 0) (u8-vec-copy d2 o2 s 65 rest) d2)))
-             (write-ent-segs! d3 (fx+ o2 rest) segs sbits (fx+ k 1) nk ebb ebc last?)))))))
+    (stitch/jenc-strip-start-bits strips patches htab nk in-pbc))
 
   ;; Stitches header hdr[64..64+hlen) + nk bit-aligned entropy segments + EOI into final JPEG string, enforcing max-out.
   (def jenc-stitch-ent-segs ((hdr &u8-vec) (hlen i64) (segs (vec u8-vec)) (sbits i64-vec)
                              (nk i64) (max-out i64)) -> (pair i64 str)
-    (let ((slen (car (measure-ent-segs segs sbits 0 nk 0 0 0 t))))
-      (cond
-        ((or (fx= slen -1) (not (fx= (u8-vec-u32-at hdr 24) 0)) (fx> (fx+ hlen slen) max-out)) (cons 1 ""))
-        ((fx= slen -2) (cons 2 ""))
-        (t (let* ((tot (fx+ hlen slen))
-                  ((d0 !u8-vec) (u8-vec-copy (u8-vec-make tot 0) 0 hdr 64 hlen))
-                  ((d1 !u8-vec) (write-ent-segs! d0 hlen segs sbits 0 nk 0 0 t)))
-             (cons 0 (bytes-from-tvec d1 0 tot)))))))
-
-  ;; Freezes affine !u8-vec into shared u8-vec for wave handoff.
-  (def- freeze-u8-fdct ((v !u8-vec)) -> u8-vec v)
+    (stitch/jenc-stitch-ent-segs hdr hlen segs sbits nk max-out))
 
   ;; Trims a worker u8-vec buffer to its active byte length (or max-pos cap for hist-only pass) to bound arena/transfer RSS.
   (def jenc-trim-u8 ((tb u8-vec) (max-pos i64)) -> u8-vec
-    (let* ((err (u8-vec-u32-at tb 24)) (pos (u8-vec-u32-at tb 0)) (blen (u8-vec-len tb))
-           (keep (cond ((not (fx= err 0)) 64) ((and (fx> max-pos 0) (fx> pos max-pos)) max-pos) (t pos))))
-      (if (or (fx<= blen keep) (fx<= (fx- blen keep) 4096)) tb
-        (freeze-u8-fdct (u8-vec-copy (u8-vec-make keep 0) 0 tb 0 keep)))))
+    (stitch/jenc-trim-u8 tb max-pos))
 
   ;; Stitches one wave's nk entropy segments starting from (in-pbb, in-pbc), returning (cons err (cons (cons out-pbb out-pbc) wave-str)).
   (def jenc-stitch-ent-wave ((segs (vec u8-vec)) (sbits i64-vec) (nk i64)
                              (in-pbb i64) (in-pbc i64) (last? bool) (rem-out i64))
       -> (pair i64 (pair (pair i64 i64) str))
-    (let* ((m (measure-ent-segs segs sbits 0 nk in-pbb in-pbc 0 last?))
-           (slen (car m)) (out-pb (cdr m)))
-      (cond
-        ((or (fx= slen -1) (fx> slen rem-out)) (cons 1 (cons (cons 0 0) "")))
-        ((fx= slen -2) (cons 2 (cons (cons 0 0) "")))
-        (t (let (((d1 !u8-vec) (write-ent-segs! (u8-vec-make slen 0) 0 segs sbits 0 nk in-pbb in-pbc last?)))
-             (cons 0 (cons out-pb (bytes-from-tvec d1 0 slen))))))))
+    (stitch/jenc-stitch-ent-wave segs sbits nk in-pbb in-pbc last? rem-out))
 
   ;; Wave-bounded Pass-2 parallel entropy emitter streaming waves into a Wave-1-sized affine !strbuf (zero doubling cascade, <= 4 MiB/wave).
   (def jenc-emit-waves ((sub sym) (htab i32-vec) (wy0 i64) (mrows i64) (wrows i64) (nc i64)
                         (dc0 i64) (dc1 i64) (dc2 i64) (pbb i64) (pbc i64) (rem-out i64) (hdr-s str) (sb !strbuf)
                         (wave-fn (fn (i64 i64 i64) (vec u8-vec)))
                         (emit-fn (fn ((vec u8-vec) i64-vec i64-vec i64 i64) (vec u8-vec)))) -> (pair i64 str)
-    (if (fx>= wy0 mrows) (cons 0 (strbuf-to-str sb))
-      (let* ((wy1 (let ((t1 (fx+ wy0 wrows))) (if (fx< t1 mrows) t1 mrows)))
-             (last? (fx>= wy1 mrows)) (nk (if (fx< nc (fx- wy1 wy0)) nc (fx- wy1 wy0)))
-             (wr (with-arena
-                   (let* ((strips (funcall wave-fn wy0 wy1 nk))
-                          (st (jenc-stitch-u8-strips strips nk sub nil dc0 dc1 dc2))
-                          (mh (car st)) (patches (cdr st)) (serr (i64-vec-ref mh 1024)))
-                     (if (not (fx= serr 0))
-                       (cons serr (cons (cons 0 0) (cons (i64-vec-make 3 0) "")))
-                       (let* ((sbits (jenc-strip-start-bits strips patches htab nk pbc))
-                              (segs (funcall emit-fn strips patches sbits nk rem-out))
-                              (sw (jenc-stitch-ent-wave segs sbits nk pbb pbc last? rem-out))
-                              (ndc (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 (i64-vec-ref mh 1025))
-                                                             1 (i64-vec-ref mh 1026)) 2 (i64-vec-ref mh 1027))))
-                         (cons (car sw) (cons (car (cdr sw)) (cons ndc (cdr (cdr sw))))))))))
-             (err (car wr)) (pb (car (cdr wr))) (ndc (car (cdr (cdr wr)))) (wu (cdr (cdr (cdr wr)))))
-        (if (not (fx= err 0)) (cons err "")
-          (let* ((wl (len wu))
-                 ((sb1 !strbuf)
-                  (if (fx= wy0 0)
-                    (let* ((nw (fx/ (fx+ mrows (fx- (fx- wy1 wy0) 1)) (fx- wy1 wy0)))
-                           (e0 (fx+ (len hdr-s) (fx+ (fx* wl nw) (fx+ (fxshr (fx* wl nw) 5) 4096))))
-                           (ecap (let ((c (fx+ (len hdr-s) rem-out))) (if (fx> e0 c) c e0))))
-                      (strbuf-push-str! (strbuf-push-str! (strbuf-new ecap) hdr-s) wu))
-                    (strbuf-push-str! sb wu))))
-            (jenc-emit-waves sub htab wy1 mrows wrows nc (i64-vec-ref ndc 0) (i64-vec-ref ndc 1) (i64-vec-ref ndc 2)
-                             (car pb) (cdr pb) (fx- rem-out wl) "" sb1 wave-fn emit-fn))))))
-
-  ;; Non-acyclic Result Err builder preventing -Os ret-sroa bloat in batch callers.
-  (def- (jb-err a) ((msg str)) -> (res/Result a str)
-    (let ((r (res/Err msg))) (if (fx< (len msg) 0) (jb-err msg) r)))
-
-  ;; Encodes chunk items[i..hi) via f-seq stopping at exact first error.
-  (def- (jb-chunk a) ((items (vec a)) (f-seq (fn (a) (res/Result str str))) (i i64) (hi i64)
-                      (acc (list str))) -> (res/Result (list str) str)
-    (if (fx>= i hi) (res/Ok (reverse acc))
-      (match (f-seq (vec-ref items i))
-        ((res/Err e) (jb-err e)) ((res/Ok bs) (jb-chunk items f-seq (fx+ i 1) hi (cons bs acc))))))
-
-  ;; Collects one wave's encoded chunks in ascending order (exact first-error order), tail-calling jb-waves-go.
-  (def- (jb-collect a) ((items (vec a)) (f-seq (fn (a) (res/Result str str)))
-                        (f-par (fn (a i64) (res/Result str str))) (est i64-vec) (wend i64) (n i64) (max-nc i64)
-                        (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list str) str)))
-                        (k i64) (nk i64) (out (!vec str))) -> (res/Result (vec str) str)
-    (if (fx>= k nk) (jb-waves-go items f-seq f-par est wend n max-nc out)
-      (let ((lo (car (vec-ref ranges k))))
-        (if (fx>= lo (cdr (vec-ref ranges k)))
-          (jb-collect items f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk out)
-          (match (vec-ref parts k)
-            ((res/Err e) (jb-err e))
-            ((res/Ok xs) (jb-collect items f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk
-                                     (jenc-store-str-list! xs lo out))))))))
-
-  ;; Executes wave-bounded parallel batch JPEG encode (<= 48 MiB live working-set/wave, exact first-error order).
-  (def- (jb-waves-go a) ((items (vec a)) (f-seq (fn (a) (res/Result str str)))
-                         (f-par (fn (a i64) (res/Result str str))) (est i64-vec) (idx i64) (n i64)
-                         (max-nc i64) (out (!vec str))) -> (res/Result (vec str) str)
-    (if (fx>= idx n) (res/Ok out)
-      (let* ((e0 (i64-vec-ref est idx))
-             (wpr (if (or (fx<= max-nc 1) (fx>= e0 25165824)) (cons (fx+ idx 1) e0)
-                    (jenc-wave-end est idx n idx 0 50331648)))
-             (wend (car wpr)) (wtot (cdr wpr))
-             (cnt (fx- wend idx)) (nc (if (fx< max-nc cnt) max-nc cnt)))
-        (if (fx< nc 2)
-          (match (if (fx<= max-nc 1) (f-seq (vec-ref items idx)) (f-par (vec-ref items idx) max-nc))
-            ((res/Err e) (jb-err e))
-            ((res/Ok bs) (jb-waves-go items f-seq f-par est (fx+ idx 1) n max-nc (vec-set out idx bs))))
-          (let* ((ranges (jenc-bal-ranges est idx wend nc 0 wtot nil))
-                 (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (res/Result (list str) str)
-                                    (if (fx>= (car rg) (cdr rg)) (res/Ok nil)
-                                      (jb-chunk items f-seq (car rg) (cdr rg) nil)))
-                                  (jenc-pad-ranges ranges))))
-            (jb-collect items f-seq f-par est wend n max-nc ranges parts 0 (vec-len ranges) out))))))
+    (stitch/jenc-emit-waves sub htab wy0 mrows wrows nc dc0 dc1 dc2 pbb pbc rem-out hdr-s sb wave-fn emit-fn))
 
   ;; Generic wave-bounded parallel batch JPEG encoder (<= 48 MiB/wave, T=2/3 padded, exact first-error order).
   (def (jenc-batch-waves a) ((items (vec a)) (est i64-vec) (threads i64)
                              (f-seq (fn (a) (res/Result str str)))
                              (f-par (fn (a i64) (res/Result str str)))) -> (res/Result (vec str) str)
-    (let ((n (vec-len items)))
-      (cond
-        ((or (fx< threads 1) (fx> threads 256)) (jb-err "jpeg: threads out of range (1..256)"))
-        ((fx= n 0) (res/Ok (vec)))
-        (t (jb-waves-go items f-seq f-par est 0 n (if (fx> threads 16) 16 threads) (vec-make n "")))))))
+    (batch/jenc-batch-waves items est threads f-seq f-par)))
