@@ -1,0 +1,106 @@
+;;; tests/media/sdk_c_driver/lifecycle_mods/drain_cancel.aln -- AMM_TESTING cases S5 to S7 (draining trap, cancel, direct FFI).
+
+(module sdk_c_driver.lifecycle_mods.drain_cancel
+  (export test-s5-trap-during-draining test-s6-cancel-safety test-s7-direct-ffi-guards)
+  (import sdk_c_driver.support :only (e-ok e-arg e-limit e-trapped e-shutdown m64p1 m256p1 png-n chk zalloc free-all
+          last-err u32! u8! u64! img-new lim-with probe-new meta-new))
+  (import sdk_c_driver.context :only (b-set-hooks b-msg))
+  (import sdk_c_driver.lifecycle_mods.common :only (op-exif op-shutdown hk-trap-once hk-cmd-wait b-spawn b-cancel b-rc
+          b-reset-sync b-wait-reached b-release-after-ms join-all rc-in exif-call))
+
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-region "amm_decode_region"
+            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-lib-init "amm_alien_lib_init" () -> i32)
+  (extern-c amm-lib-detach "amm_alien_lib_thread_detach" () -> i32)
+  (extern-c amm-lib-shutdown "amm_alien_lib_shutdown" () -> i32)
+  (extern-c amm-native-exif "amm_native_exif_orient" ((in c-ptr) (n i64) (e c-ptr) (cap i64)) -> i64)
+  (extern-c amm-native-decode "amm_native_decode"
+            ((in c-ptr) (n i64) (lim c-ptr) (ctx c-ptr) (meta c-ptr) (e c-ptr) (cap i64)) -> i64)
+
+  ;; S5: three queued callers race a recoverable trap and amm_shutdown during DRAINING. Cancelling the shutdown caller must
+  ;; not interrupt it.
+  (def test-s5-trap-during-draining ((png int) (full bool)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s5 warm-up")
+      (b-reset-sync)
+      (b-set-hooks (fxor (hk-cmd-wait) (hk-trap-once)))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s5 spawn 0")
+      (b-wait-reached)
+      (chk (and (= (b-spawn 1 (op-exif) png (png-n) 0) 0) (= (b-spawn 2 (op-exif) png (png-n) 0) 0)
+                (= (b-spawn 3 (op-shutdown) 0 0 0) 0)) "s5 spawn queued")
+      (chk (= (b-cancel 3) 0) "s5 cancel shutdown")
+      (b-release-after-ms 10)
+      (join-all 0 4)
+      (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (b-msg 3)) 0) (= (b-rc 0) (e-trapped)) (fx> (len (b-msg 0)) 0)
+                (rc-in 1 (e-trapped) (e-shutdown)) (rc-in 2 (e-trapped) (e-shutdown))) "s5 outcomes")
+      (s5-post-trap png)
+      (if full (s5-post-trap-full png) 0)))
+
+  ;; S5 post-trap: validation precedence (INVALID_ARG / LIMIT_EXCEEDED) still beats TRAPPED.
+  (def- s5-post-trap ((png int)) -> i64 (!io !ffi)
+    (let ((dimg (img-new)) (bl (lim-with 36 134217728)))
+      (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "s5 exif trapped")
+      (chk (= (at (exif-call png (m256p1)) 0) (e-arg)) "s5 exif 256 MiB + 1")
+      (chk (= (at (exif-call png (m64p1)) 0) (e-limit)) "s5 exif 64 MiB + 1")
+      (chk (= (amm-decode png (m256p1) bl dimg) (e-arg)) "s5 decode 256 MiB + 1")
+      (chk (= (amm-decode png (m64p1) bl dimg) (e-limit)) "s5 decode 64 MiB + 1")
+      (chk (= (amm-decode png (png-n) 0 dimg) (e-trapped)) "s5 decode trapped")
+      (free-all (list dimg bl))))
+
+  ;; S5 post-trap (AMM_PROFILE >= 1): probe, region, and extract_meta precedence.
+  (def- s5-post-trap-full ((png int)) -> i64 (!io !ffi)
+    (let ((pr (u32! (probe-new) 0 0)) (reg (img-new)) (bad (lim-with 40 0)) (mt (meta-new)))
+      (chk (= (amm-probe png (png-n) pr) (e-arg)) "s5 probe bad struct_size")
+      (u32! pr 0 24)
+      (chk (= (amm-probe png (m256p1) pr) (e-arg)) "s5 probe 256 MiB + 1")
+      (chk (= (amm-probe png (m64p1) pr) (e-limit)) "s5 probe 64 MiB + 1")
+      (chk (= (amm-probe png (png-n) pr) (e-trapped)) "s5 probe trapped")
+      (chk (= (amm-region png (png-n) 0 0 1 1 bad reg) (e-arg)) "s5 region max_output_bytes=0")
+      (chk (= (amm-region png (m256p1) 0 0 1 1 0 reg) (e-arg)) "s5 region 256 MiB + 1")
+      (chk (= (amm-region png (m64p1) 0 0 1 1 0 reg) (e-limit)) "s5 region 64 MiB + 1")
+      (chk (= (amm-region png (png-n) 0 0 1 1 0 reg) (e-trapped)) "s5 region trapped")
+      (chk (= (amm-meta png (m256p1) mt) (e-arg)) "s5 meta 256 MiB + 1")
+      (chk (= (amm-meta png (m64p1) mt) (e-limit)) "s5 meta 64 MiB + 1")
+      (chk (= (amm-meta png (png-n) mt) (e-trapped)) "s5 meta trapped")
+      (free-all (list pr reg bad mt))))
+
+  ;; S6: pthread_cancel of a caller blocked mid-command must not poison the worker. Then a command traps while the worker keeps
+  ;; running: later commands must be refused before any shutdown, and the shutdown must still tear down cleanly.
+  (def test-s6-cancel-safety ((png int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s6 warm-up")
+      (b-reset-sync)
+      (b-set-hooks (hk-cmd-wait))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s6 spawn")
+      (b-wait-reached)
+      (chk (= (b-cancel 0) 0) "s6 pthread_cancel")
+      (b-release-after-ms 5)
+      (join-all 0 1)
+      (b-set-hooks -1)
+      (chk (equal (exif-call png (png-n)) (list (e-ok) 1)) "s6 post-cancel exif")
+      (b-set-hooks (hk-trap-once))
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (not (equal (last-err) "amm: runtime is trapped"))) "s6 trap")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 submit after trap")
+      (chk (and (= (amm-shutdown) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 shutdown")))
+
+  ;; Little-endian 56-byte limits wire (6 x u64, auto_orient, max_output_bytes u32) for amm_native_decode.
+  (def- s7-limits-wire () -> int (!io !ffi)
+    (let ((lw (zalloc 56)))
+      (u64! lw 0 16384) (u64! lw 8 16384) (u64! lw 16 16777216) (u64! lw 24 67108864) (u64! lw 32 64)
+      (u64! lw 40 134217728) (u8! lw 48 1) (u32! lw 52 67108864)
+      lw))
+
+  ;; S7: direct amm_native_* FFI guards (64 MiB + 1 rejected with -3) without poisoning the runtime.
+  (def test-s7-direct-ffi-guards ((png int)) -> i64 (!io !ffi)
+    (let ((eb (zalloc 256)) (meta (zalloc 24)) (lw (s7-limits-wire)) (ctx (zalloc 32)))
+      (chk (= (amm-lib-init) 0) "s7 lib init")
+      (chk (= (amm-native-exif png (m64p1) eb 256) -3) "s7 native exif 64 MiB + 1")
+      (chk (= (amm-native-exif png (png-n) eb 256) 1) "s7 native exif")
+      (chk (= (amm-native-decode png (m64p1) lw ctx meta eb 256) -3) "s7 native decode 64 MiB + 1")
+      (chk (= (amm-native-exif png (png-n) eb 256) 1) "s7 native exif after reject")
+      (chk (and (= (amm-lib-detach) 0) (= (amm-lib-shutdown) 0)) "s7 detach + shutdown")
+      (free-all (list eb meta lw ctx)))))

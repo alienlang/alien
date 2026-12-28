@@ -1,0 +1,55 @@
+;;; tests/stdlib/media/vision_regress_mods/ncc_checks.aln -- Template-matching timing entries and flat/mixed checks.
+
+(module vision_regress_mods.ncc_checks
+  (export time-ncc-flat time-ncc-half time-ncc-noise time-ncc-flat-template test-ncc-flat-mixed)
+  (import result :as res)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ncc-img))
+  (import vision_regress.fastpaths :only (check-match check-ncc ncc-sweep time-ncc check-flat-template match-error))
+
+  ;; Template matching over a flat image, where every placement must cost only its variance.
+  (def time-ncc-flat () -> str (time-ncc 1))
+
+  ;; Template matching over an image whose left half is flat.
+  (def time-ncc-half () -> str (time-ncc 2))
+
+  ;; Template matching over noise.
+  (def time-ncc-noise () -> str (time-ncc 0))
+
+  ;; Template matching with a flat template, which must not scan the image or the score map.
+  (def time-ncc-flat-template () -> i64
+    (match (vis/vision-match-template (ncc-img 0 256 256 77) (ncc-img 1 16 16 78))
+      ((res/Ok r) (vis/templatematchresult-best-x r))
+      ((res/Err e) (error e))))
+
+  ;; Verifies flat templates of every shape and their errors, which come before any shortcut, and that a template with
+  ;; one or two pixels a brightness step from flat still takes the full path.
+  (def- test-ncc-flat-template () -> bool
+    (check-flat-template 0 13 9 1 1 90)
+    (check-flat-template 0 13 9 1 9 0)
+    (check-flat-template 2 13 9 13 1 255)
+    (check-flat-template 1 13 9 3 3 90)
+    (check-flat-template 3 13 9 5 4 1)
+    (check-flat-template 0 13 9 13 9 200)
+    (assert! (fx= (time-ncc-flat-template) 0) "flat template timing entry")
+    (assert! (check-match (ncc-img 0 13 9 5) (vis/make-grayimg 4 3 (u8-vec-set (u8-vec-make 12 90) 7 91)))
+             "nearly flat template")
+    (assert! (check-match (ncc-img 0 13 9 5) (vis/make-grayimg 4 3 (u8-vec-set (u8-vec-set (u8-vec-make 12 90) 7 91) 2 91)))
+             "nearly flat template with two equal steps")
+    (let ((g (ncc-img 0 13 9 5)) (flat (vis/make-grayimg 14 9 (u8-vec-make 126 90))))
+      (assert! (equal (match-error g flat) "vision: template larger than image") "flat template too large")
+      (assert! (equal (match-error (ncc-img 1 1024 1024 5) (ncc-img 1 512 512 5))
+                      "vision: template matching work exceeds budget (300,000,000 MACs)")
+               "flat template over budget")
+      (assert! (equal (match-error g (vis/make-grayimg 3 3 (u8-vec-make 8 90)))
+                      "vision: gray image buffer length does not match dimensions")
+               "flat template short buffer")))
+
+  ;; Verifies template matching on flat, mixed and textured images against the one-placement reference.
+  (def test-ncc-flat-mixed () -> bool
+    (ncc-sweep 0 1 1)
+    (assert! (check-ncc 0 40 31 37 29) "ncc wide patch")
+    (assert! (equal (time-ncc-flat) "NCC_HASH=1827502797") "ncc flat 256 golden")
+    (assert! (equal (time-ncc-half) "NCC_HASH=2510629765") "ncc half-flat 256 golden")
+    (assert! (equal (time-ncc-noise) "NCC_HASH=3075569174") "ncc noise 256 golden")
+    (test-ncc-flat-template)))

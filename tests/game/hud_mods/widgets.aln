@@ -1,0 +1,96 @@
+;;; tests/game/hud_mods/widgets.aln -- Pure HUD math, boss gauge, upgrade card, leaderboard, and sync pill checks.
+
+(module hud_mods.widgets
+  (export test-math-helpers test-hud-and-boss test-upgrade-card test-leaderboard-and-sync-pill)
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.theme :as th)
+  (import game.hud :as gh)
+  (import hud_mods.common :only (tree-valid? find-by-tid))
+
+  ;; Test 1: Pure math, formatting clamping, and 2D touch-target invariants.
+  (def test-math-helpers () -> bool
+    (let ((sliver (ui/v-button 99 (ui/style-with-size (ui/default-style) 4800 160) "Thin" 1))
+          (valid-btn (ui/v-button 98 (ui/style-with-min (ui/default-style) 704 704) "Ok" 2)))
+      (and (fx= (gh/hud-permille -5 100) 0)
+           (fx= (gh/hud-permille 50 0) 0)
+           (fx= (gh/hud-permille 250 1000) 250)
+           (fx= (gh/hud-permille 2000 1000) 1000)
+           (fx= (gh/hud-permille 1000000000000000000 1100000000000000000) 909)
+           (fx= (gh/hud-permille 1099999999999999999 1100000000000000000) 999)
+           (fx= (gh/hud-permille 999999999999999 1000000000000000) 999)
+           (fx= (gh/hud-permille 1000000000000000 1000000000000001) 999)
+           (fx= (gh/hud-permille 1000000000000001 1000000000000002) 999)
+           (fx= (gh/hud-permille 1000000000000001 2000000000000002) 500)
+           (fx= (gh/hud-permille 1000000000000001 2000000000000003) 499)
+           (fx= (gh/hud-permille 1152921504606846974 1152921504606846975) 999)
+           (fx= (gh/hud-permille 1000000000000000001 1152921504606846975) 867)
+           (fx= (gh/hud-bar-fill-q4 50 100 1600) 800)
+           (equal (gh/hud-format-bytes 512) "512 B")
+           (equal (gh/hud-format-bytes 4096) "4 KB")
+           (equal (gh/hud-format-bytes 2097152) "2 MB")
+           (not (gh/hud-touch-target-ok? sliver))
+           (not (gh/hud-touch-target-ok? (ui/v-button 1 (ui/style-with-max (ui/vnode-style valid-btn) 704 703) "a" 1)))
+           (not (gh/hud-touch-target-ok? (ui/v-button 2 (ui/style-with-max (ui/vnode-style valid-btn) 703 704) "b" 2)))
+           (gh/hud-touch-target-ok? valid-btn))))
+
+  ;; Test 2: HUD bar and multi-phase boss gauge build cleanly with unique keys across themes.
+  (def test-hud-and-boss () -> bool
+    (let* ((dark (th/theme-dark))
+           (light (th/theme-light))
+           (hud (gh/game-hud-bar 100 dark (gh/make-hudbarprops 12500 4 7 85 100 2 "Credits" 340)))
+           (boss-hi (gh/game-boss-gauge 200 dark (gh/make-bossgaugeprops "Guardian" 1 3 900 1000 3200)))
+           (boss-lo (gh/game-boss-gauge 300 light (gh/make-bossgaugeprops "Guardian" 3 3 150 1000 3200))))
+      (and (th/theme-contrast-ok? dark)
+           (th/theme-contrast-ok? light)
+           (tree-valid? hud)
+           (tree-valid? boss-hi)
+           (tree-valid? boss-lo)
+           (not (null (find-by-tid hud "hud-bar")))
+           (not (null (find-by-tid boss-hi "boss-gauge"))))))
+
+  ;; Test 3: Upgrade card touch target (>= 44 pt), enabled vs maxed/unaffordable disabled state.
+  (def test-upgrade-card () -> bool
+    (let* ((tok (th/theme-dark))
+           (c-ok (gh/game-upgrade-card 400 tok
+                   (gh/make-upgradecardprops "armor" "Hull Armor" "+25 HP" 2 5 160 "Pts" t 11)))
+           (c-max (gh/game-upgrade-card 500 tok
+                   (gh/make-upgradecardprops "armor" "Hull Armor" "+25 HP" 5 5 0 "Pts" t 11)))
+           (c-no (gh/game-upgrade-card 600 tok
+                   (gh/make-upgradecardprops "cannon" "Cannon" "+20% DPS" 1 5 500 "Pts" nil 12)))
+           (b-ok (find-by-tid c-ok "upgrade-armor"))
+           (b-max (find-by-tid c-max "upgrade-armor"))
+           (b-no (find-by-tid c-no "upgrade-cannon")))
+      (and (tree-valid? c-ok)
+           (tree-valid? c-max)
+           (tree-valid? c-no)
+           (not (null b-ok))
+           (not (null b-max))
+           (not (null b-no))
+           (fx= (len (ui/vnode-binds b-ok)) 1) (null (ui/vnode-binds b-max)) (null (ui/vnode-binds b-no))
+           (equal (ui/vnode-get-i32 b-ok (p/AM-PROP-ENABLED)) 1)
+           (equal (ui/vnode-get-i32 b-max (p/AM-PROP-ENABLED)) 0)
+           (equal (ui/vnode-get-i32 b-no (p/AM-PROP-ENABLED)) 0))))
+
+  ;; Test 4: Leaderboard row and offline/online sync pill invariants.
+  (def test-leaderboard-and-sync-pill () -> bool
+    (let* ((tok (th/theme-high-contrast-dark))
+           (row-act (gh/game-leaderboard-row 700 tok
+                   (gh/make-leaderboardrowprops 1 "Ada" "AAA" 48200 "W9" t "Replay" 21)))
+           (row-no (gh/game-leaderboard-row 800 tok (gh/make-leaderboardrowprops 2 "Grace" "" 39100 "W7" t "" 0)))
+           (pill-on (gh/game-sync-pill 900 tok (gh/make-syncpillprops t 0 2048 15 31)))
+           (pill-off (gh/game-sync-pill 1000 tok (gh/make-syncpillprops nil 3 4096 15 31)))
+           (off (find-by-tid pill-off "btn-sync-now"))
+           (unbound (find-by-tid (gh/game-sync-pill 1100 tok (gh/make-syncpillprops t 0 0 0 -1)) "btn-sync-now")))
+      (and (th/theme-contrast-ok? tok)
+           (tree-valid? row-act)
+           (tree-valid? row-no)
+           (tree-valid? pill-on)
+           (tree-valid? pill-off)
+           (not (null (find-by-tid row-act "leaderboard-action-1")))
+           (null (find-by-tid row-no "leaderboard-action-2"))
+           (not (null (find-by-tid pill-on "btn-sync-now")))
+           (not (null (find-by-tid pill-off "sync-pill")))
+           (not (null off)) (null (ui/vnode-binds off)) (equal (ui/vnode-get-i32 off (p/AM-PROP-ENABLED)) 0)
+           (equal (ui/vnode-get-str off (p/AM-PROP-A11Y-LABEL)) "Sync unavailable while offline")
+           (not (null unbound)) (null (ui/vnode-binds unbound))))))

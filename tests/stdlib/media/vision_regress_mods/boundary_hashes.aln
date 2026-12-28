@@ -1,0 +1,54 @@
+;;; tests/stdlib/media/vision_regress_mods/boundary_hashes.aln -- FAST-9 cap timing and golden path-boundary hashes.
+
+(module vision_regress_mods.boundary_hashes
+  (export time-fast9-wide fast9-cap-hash resize-path-hash warp-edge-hash test-path-boundaries)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-cs ncc-img))
+  (import vision_regress.boundaries :only (ring-sweep check-fast9-caps hash-corners hash-resizes hash-edges equal-sweep))
+
+  ;; Timing entry for suppression-free FAST-9 at the widest default image with a cap of one, where allocation must not
+  ;; grow with the width. Count it with --run time-fast9-wide --bench 80 --gc-stats.
+  (def time-fast9-wide () -> i64
+    (vec-len (ok-cs (vis/vision-fast9-corners-opts (ncc-img 0 16384 7 3) 20 nil 1 (vis/vision-default-limits)) "wide")))
+
+  ;; Verifies suppression-free FAST-9 at the cap on noise, on dots whose few distinct scores tie, and on images one
+  ;; ring tall, one ring wide and one pixel in the middle.
+  (def- test-fast9-caps () -> bool
+    (check-fast9-caps (ncc-img 0 41 29 4099) 0)
+    (check-fast9-caps (ncc-img 0 41 29 4099) 20)
+    (check-fast9-caps (ncc-img 3 61 47 4099) 20)
+    (check-fast9-caps (ncc-img 0 900 7 11) 20)
+    (check-fast9-caps (ncc-img 0 7 900 12) 20)
+    (assert! (fx= (time-fast9-wide) 1) "fast9 widest image at cap 1"))
+
+  ;; Hashes corners over thresholds, caps and both detector modes on 41x29 images of noise and of sparse dots.
+  (def fast9-cap-hash () -> i64
+    (let ((cases (list (cons 0 1) (cons 0 5) (cons 0 1000) (cons 20 1) (cons 20 7) (cons 20 63) (cons 20 65)
+                       (cons 20 1000) (cons 110 3) (cons 110 1000) (cons 255 9))))
+      (hash-corners (ncc-img 0 41 29 4099) cases (hash-corners (ncc-img 3 41 29 4099) cases 2166136261))))
+
+  ;; Hashes resizes of tiny rows, rows of 31 to 33 pixels, narrow outputs, upscales, the vectorized 2x path at every
+  ;; remainder and beside its neighbours, and output blocks that start past column zero.
+  (def resize-path-hash () -> i64
+    (hash-resizes
+      (list (list 7 9 4 5) (list 1 1 3 3) (list 31 5 20 4) (list 32 5 20 4) (list 33 5 20 4) (list 32 3 4 2) (list 33 3 4 2)
+            (list 32 5 50 7) (list 31 5 50 7) (list 64 33 32 16) (list 66 33 32 16) (list 64 33 8 5) (list 64 33 7 5)
+            (list 257 6 33 5) (list 257 6 31 5) (list 16383 1 1 1) (list 1 300 1 7) (list 40 40 40 15) (list 40 40 15 40)
+            (list 18 5 9 4) (list 20 5 10 4) (list 22 5 11 4) (list 700 1600 700 2))
+      2166136261))
+
+  ;; Golden entry for the edge sweep.
+  (def warp-edge-hash () -> i64 (hash-edges 1 1 2166136261))
+
+  ;; Runs the exhaustive FAST-9 ring check and the path-boundary golden hashes, taken from the previous implementation.
+  (def test-path-boundaries () -> bool
+    (ring-sweep 0 200 100 nil)
+    (ring-sweep 0 0 100 t)
+    (ring-sweep 0 200 0 nil)
+    (test-fast9-caps)
+    (equal-sweep 1 0)
+    (let ((short (vis/make-grayimg 3 3 (u8-vec-make 9 5))) (long (vis/make-grayimg 3 3 (u8-vec-make 10 5))))
+      (assert! (not (or (vis/vision-gray-equal? short long) (vis/vision-gray-equal? long short))) "equal buffer lengths"))
+    (assert! (fx= (fast9-cap-hash) 2092388582) "fast9 caps and thresholds golden")
+    (assert! (fx= (resize-path-hash) 1086776632) "resize path golden")
+    (assert! (fx= (warp-edge-hash) 1845593395) "warp edge golden")))

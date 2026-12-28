@@ -1,0 +1,93 @@
+;;; tests/game/bench_w4/proc_mods/spoofed.aln -- Spoofed SystemVersion.plist check and host /proc parser unit tests.
+
+(module bench_w4.proc_mods.spoofed
+  (import games_bench_host :as host)
+  (import result :as res)
+  (import sh :as sh)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-wasm ExecRes
+                                  has-text in-root require skip-check StrList tool!))
+  (import bench_w4.preflight :only (Tools tools-chroot tools-prlimit tools-strace))
+  (import bench_w4.proc_mods.runners :only (run-empty-proc))
+  (export check-spoofed-macos-marker check-host-proc-parsers)
+
+  ;; ---- Spoofed SystemVersion.plist ----
+
+  ;; Verifies spoofed /System/Library/CoreServices/SystemVersion.plist with empty tmpfs /proc fails closed & never stats plist.
+  (def check-spoofed-macos-marker ((c Ctx) (tools Tools) (unshare-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((chroot-bin (tools-chroot tools)))
+      (if (null chroot-bin)
+        (skip-check "spoofed-macos-marker" "chroot")
+        (let* ((sr (in-root c "spoof_root"))
+               (out-f (cat sr "/w/out.txt"))
+               (err-f (cat sr "/w/err.txt"))
+               (pr (tools-prlimit tools))
+               (lim0 (if (null pr) nil (list pr "--fsize=0:" "--")))
+               (strace-bin (tools-strace tools))
+               (run-ch
+                 (lambda ((redir str) (rpath str) (pre StrList) (args StrList)) -> ExecRes
+                   (let ((sc (cat "set -eu; r=$1; out=$2; shift 2; "
+                                  "mount -t tmpfs tmpfs \"$r/proc\"; mount --bind /dev/null \"$r/dev/null\"; "
+                                  (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\"")))))
+                     (sh/exec-in-dir (in-root c "work") (ctx-env c)
+                       (append (list "timeout" "-k" "2" "60" unshare-bin "-r" "-m" "/bin/sh" "-c" sc "sh" sr rpath)
+                         (append pre (append (list chroot-bin sr "/w/w4_bin") args))) "")))))
+          (tool! (list "mkdir" "-p" "--" (cat sr "/System/Library/CoreServices") (cat sr "/proc") (cat sr "/dev") (cat sr "/w")))
+          (write-file (cat sr "/System/Library/CoreServices/SystemVersion.plist") "fake plist\n")
+          (write-file (cat sr "/dev/null") "")
+          (tool! (list "cp" "--" (car (ctx-cmd c)) (cat sr "/w/w4_bin")))
+          (write-file out-f "")
+          (write-file err-f "")
+          ;; Under spoofed plist + empty tmpfs /proc, redirected stdout/stderr fail closed (rc 1/2, NEVER 153!).
+          (let ((r1 (run-ch ">" out-f nil (list "--help")))
+                (r2 (run-ch ">" out-f lim0 (list "--help")))
+                (r3 (run-ch "2>" err-f lim0 (list "--bogus")))
+                (r4 (run-ch "2>" err-f lim0 (list "--wasm" "/w/missing.wasm"))))
+            (require (and (fx= (at r1 0) 1) (equal (read-file out-f) ""))
+              (cat "spoofed plist --help >out rc=" (str (at r1 0))))
+            (require (and (fx= (at r2 0) 1) (equal (read-file out-f) ""))
+              (cat "spoofed plist --help >out fsize=0 rc=" (str (at r2 0))))
+            (require (and (fx= (at r3 0) 2) (equal (read-file err-f) ""))
+              (cat "spoofed plist --bogus 2>err fsize=0 rc=" (str (at r3 0))))
+            (require (and (fx= (at r4 0) 1) (equal (read-file err-f) ""))
+              (cat "spoofed plist runtime 2>err fsize=0 rc=" (str (at r4 0)))))
+          ;; With strace, verify /proc/self/limits IS probed and SystemVersion.plist is NEVER touched!
+          (if (not (null strace-bin))
+            (let* ((tr-f (in-root c "spoof_file.trace"))
+                   (od (in-root c "spoof_enc"))
+                   (of (cat od "/out.json")))
+              (tool! (list "mkdir" "-p" "--" od))
+              (write-file of "untouched")
+              (let ((r5 (run-empty-proc c unshare-bin (cat sr "/proc") "" ""
+                          (list strace-bin "-e" "trace=%file" "-o" tr-f "--")
+                          (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                                "--out-json" of)))
+                    (tr (read-file tr-f)))
+                (require (and (fx= (at r5 0) 1) (equal (read-file of) "untouched"))
+                  (cat "strace empty /proc out-json rc=" (str (at r5 0)) " err=" (at r5 2)))
+                (require (and (has-text tr "/proc/self/limits") (not (has-text tr "SystemVersion.plist")))
+                  (cat "strace must probe /proc/self/limits and NEVER SystemVersion.plist:\n" tr))
+                (check-dir-entries od (list "out.json") "strace empty /proc zero temp files")
+                (tool! (list "rm" "-rf" "--" tr-f od)))))
+          (tool! (list "rm" "-rf" "--" sr))
+          0))))
+
+  ;; ---- Parsers and bind-mounted /proc ----
+
+  ;; Direct unit checks on reused games_bench_host /proc parsers and effective-fsize clamp.
+  (def check-host-proc-parsers () -> bool
+    (and
+      (require (= (host/effective-fsize -1) -1) "host effective-fsize unlimited")
+      (require (= (host/effective-fsize 0) 0) "host effective-fsize 0")
+      (require (= (host/effective-fsize 9223372036854775807) 9223372036854775807) "host effective-fsize INT64_MAX")
+      (require (= (host/effective-fsize 9223372036854775808) 0) "host effective-fsize INT64_MAX+1 -> 0")
+      (require (= (host/effective-fsize 18446744073709551614) 0) "host effective-fsize 2^64-2 -> 0")
+      (match (host/parse-fsize-limit "Max file size 100 100 bytes\n")
+        ((res/Ok v) (require (= v 100) "host parse-fsize-limit 100"))
+        ((res/Err e) (require nil (cat "host parse-fsize-limit 100 failed: " e))))
+      (match (host/parse-fsize-limit (cat "Max file size 100 100 bytes" (bytes-byte 0) "\n"))
+        ((res/Err _) t) ((res/Ok _) (require nil "host parse-fsize-limit NUL rejected")))
+      (match (host/parse-fdinfo "pos:\t5\nflags:\t02\n")
+        ((res/Ok pf) (require (and (= (car pf) 5) (= (cdr pf) 2)) "host parse-fdinfo ok"))
+        ((res/Err e) (require nil (cat "host parse-fdinfo failed: " e))))
+      (match (host/parse-fdinfo " pos:\t0\nflags:\t02\n")
+        ((res/Err _) t) ((res/Ok _) (require nil "host parse-fdinfo indented pos rejected"))))))
