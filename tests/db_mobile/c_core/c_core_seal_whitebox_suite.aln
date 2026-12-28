@@ -3,24 +3,14 @@
 
 (import adm_test_ffi :as tf)
 (import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size))
+(import c_core_int_helpers :only (build-create-3col-ext))
+(import c_core_shared.int_api :only (c-ckpt-hook c-db-ckpt c-db-close c-db-create c-db-destroy c-db-open c-db-sth
+                                     c-db-write c-sh-del c-sh-new c-sh-st new-config new-seal-config))
 
-(extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
-(extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
-(extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
-(extern-c c-db-create "adm_db_create"
-          ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
 (extern-c c-db-create-s "adm_db_create_sealed"
           ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-db-open "adm_db_open"
-          ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-db-open-s "adm_db_open_sealed"
           ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-(extern-c c-db-write "adm_db_write_raw"
-          ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
-(extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
-(extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
 (extern-c c-wb-reset "swb_reset" ((track i64) (poison i64) (fail i64) (wipe-min i64)) -> i32)
 (extern-c c-wb-free "swb_free" ((p c-ptr)) -> void)
 (extern-c c-seal-hook "swb_seal_hook" ((k i32)) -> c-ptr)
@@ -29,75 +19,44 @@
 
 ;; A static function of adm_core.c, whose symbol seal_sdk_e2e_suite.aln makes global for this program.
 (abi-extern c-seal-open "seal_open_segment_from_file")
-(abi-extern c-ckpt-hook "adm_test_set_ckpt_post_flush_hook")
 (abi-extern c-st-size "adm_store_handle_file_size")
 (abi-extern c-st-read "adm_store_handle_read_file")
 
-;; Word i of the hooks that run on the engine's thread, as c_core_seal_whitebox_hooks.aln describes them.
+;; The host offset of a header-checked struct member.
+(defmacro off (s m) `(tf/host-pick (abi-off ,s ,m)))
+
+;; Words of the hooks that run on the engine's thread, as c_core_seal_whitebox_hooks.aln describes them:
+;; 4 live recorded allocations, 5 size of the last block freed as zeros, 8 the watched log plaintext was wiped,
+;; 9 make log unseals claim 16 MiB + 1, 10/11 a captured segment, 12 its opens, 13/14 the engine's own seal calls.
 (def- wb ((i i64)) -> int !ffi (ffi-read-i64 (tf/word 1) (fx* 8 i)))
-
-;; Stores v in word i of these hooks.
 (def- wb! ((i i64) (v int)) -> i64 !ffi (ffi-write-i64 (tf/word 1) (fx* 8 i) v) 0)
-
-;; Recorded blocks that are not freed.
-(def- live-allocs () -> int !ffi (wb 4))
-
-;; Size of the last recorded block that was freed as zeros.
-(def- wiped-size () -> int !ffi (wb 5))
-
-;; True iff the plaintext of the last big log unseal was freed as zeros.
-(def- watch-wiped-p () -> bool !ffi (= (wb 8) 1))
-
-;; Make log unseals claim 16 MiB + 1 of plaintext.
-(def- claim-over-16m ((on bool)) -> i64 !ffi (wb! 9 (if on 1 0)))
-
-;; Forget the recorded allocations. Record, and fill with A5h, the ones to come; fail the nth one (0: none); note freed blocks of
-;; at least wipe-min bytes (0: none) that are all zeros.
+;; Forget the recorded allocations. Record, and fill with A5h, the ones to come; fail the nth one (0: none);
+;; note freed blocks of at least wipe-min bytes (0: none) that are all zeros.
 (def- track-allocs ((track bool) (poison bool) (fail-nth i64) (wipe-min i64)) -> i64 !ffi
   (c-wb-reset (if track 1 0) (if poison 1 0) fail-nth wipe-min))
 
-;; State of the Alien hooks (word 7 of the suites, 144 bytes). Store reads: 0 mode, 8 status, 16 length and 24 fill byte of unit
-;; reads, 32 bytes to drop, 40 bytes to add to the file size, 48 forced size, 56 target file name, 64 longest read.
-;; Mock seal: 72 calls, 80 the name framed the request, 88 no poison in it, 96 its length, 104 room for the plaintext, 112 result,
-;; 120 nonzero to dirty the buffer of a failed call, 128 expected file name. 136 segment to capture.
+;; State of the Alien hooks (word 7 of the suites, 144 bytes). Store reads: 0 mode, 8 status, 16 length and 24 fill
+;; byte of unit reads, 32 bytes to drop, 40 bytes to add to the file size, 48 forced size, 56 target file name,
+;; 64 longest read. Mock seal: 72 calls, 80 the name framed the request, 88 no poison in it, 96 its length,
+;; 104 room for the plaintext, 112 result, 120 nonzero to dirty a failed call's buffer, 128 expected file name.
+;; 136 segment to capture.
 (def- hk () -> int !ffi (tf/word 7))
+(def- hk-get ((o i64)) -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) o)))
+(def- hk-put ((o i64) (v int)) -> i64 !ffi (ffi-write-i64 (hk) o v) 0)
 
-;; The number at off of the hook state.
-(def- hk-get ((off i64)) -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) off)))
-
-;; Stores the number v at off of the hook state.
-(def- hk-put ((off i64) (v int)) -> i64 !ffi (ffi-write-i64 (hk) off v) 0)
-
-;; Stores a C string copy of s at off of the hook state, freeing the previous one.
-(def- hk-name! ((off i64) (s str)) -> i64 !ffi (tf/xfree (ffi-read-ptr (hk) off)) (ffi-write-ptr (hk) off (tf/xalloc-cstr s)) 0)
-
-;; Read mode: the store answers.
-(def- mode-real () -> i64 0)
-
-;; Read mode: no store, a planned status and length.
-(def- mode-unit () -> i64 1)
-
-;; Read mode: the store answers, but some bytes at the end are dropped.
-(def- mode-short () -> i64 2)
-
-;; Read mode: success without any byte.
-(def- mode-empty () -> i64 4)
-
-;; Store reads of the file target ("log-*": of every log, "": of none) follow mode; its size grows by add or is forced, and a
-;; forced file reads as 5Ah bytes. trim is the number of bytes that mode-short drops.
+(def- hk-name! ((o i64) (s str)) -> i64 !ffi (tf/xfree (ffi-read-ptr (hk) o)) (ffi-write-ptr (hk) o (tf/xalloc-cstr s)) 0)
+;; Store reads of target ("log-*": every log, "": none) follow mode -- 0 the store answers, 1 a planned status and
+;; length, 2 the store answers trim bytes short, 4 success without any byte. The target's size grows by add or is
+;; forced, and a forced file reads as 5Ah bytes.
 (def- hook-reads ((mode i64) (target str) (add i64) (force i64) (trim i64)) -> i64 !ffi
   (hk-put 0 mode) (hk-name! 56 target) (hk-put 40 add) (hk-put 48 force) (hk-put 32 trim))
-
-;; Every store read returns status st, or got bytes of 33h.
-(def- hook-unit-reads ((st i64) (got i64)) -> i64 !ffi (hk-put 0 (mode-unit)) (hk-put 8 st) (hk-put 16 got))
-
+;; Back to the store's own answers, with nothing targeted.
+(def- real-reads () -> i64 !ffi (hook-reads 0 "" 0 0 0))
 ;; True iff the hooks apply to the file named at nm.
 (def- target-p ((nm int)) -> bool !ffi
   (let ((want (tf/read-cstr (ffi-read-ptr (hk) 56) 128)) (name (tf/read-cstr nm 256)))
     (cond ((equal want "") nil) ((equal want "log-*") (tf/str-starts-with name "log-")) (t (equal name want)))))
-
-;; adm_store_handle_file_size as adm_core.c sees it: the build renames its calls to the exports of this file. The core makes them
-;; on its caller's thread.
+;; adm_store_handle_file_size as adm_core.c sees it: the build renames its calls to this file's exports, on its caller's thread.
 (def- on-size ((h int) (nm int) (osz int)) -> i64 !ffi
   (tf/will-write osz 8 8)
   (let ((hit (target-p nm)))
@@ -106,177 +65,128 @@
       (let ((st (c-st-size h nm osz)))
         (if (and hit (fx= st 0)) (ffi-write-u64 osz 0 (+ (ffi-read-u64 osz 0) (hk-get 40))) nil)
         st))))
-
 ;; Fills dst with n bytes of value v and reports them as read.
 (def- read-fill ((dst int) (n i64) (v i64) (ogot int)) -> i64 !ffi (tf/mem-set dst v n) (ffi-write-i64 ogot 0 n) 0)
-
 ;; adm_store_handle_read_file as adm_core.c sees it.
-(def- on-read ((h int) (nm int) (off int) (dst int) (mx-u int) (ogot int)) -> i64 !ffi
+(def- on-read ((h int) (nm int) (o int) (dst int) (mx-u int) (ogot int)) -> i64 !ffi
   (tf/will-write ogot 8 8)
   (let ((mode (hk-get 0)) (mx (tf/i64-of mx-u)))
     (if (fx> mx (hk-get 64)) (hk-put 64 mx) 0)
     (cond
-      ((fx= mode (mode-unit)) (if (fx= (hk-get 8) 0) (read-fill dst (if (fx< (hk-get 16) mx) (hk-get 16) mx) 51 ogot) (hk-get 8)))
-      ((not (target-p nm)) (c-st-read h nm off dst mx-u ogot))
-      ((fx= mode (mode-empty)) (ffi-write-i64 ogot 0 0) 0)
-      ((fx= mode (mode-short))
-       (let* ((st (c-st-read h nm off dst mx-u ogot)) (got (ffi-read-u64 ogot 0)))
+      ((fx= mode 1) (if (fx= (hk-get 8) 0) (read-fill dst (if (fx< (hk-get 16) mx) (hk-get 16) mx) 51 ogot) (hk-get 8)))
+      ((not (target-p nm)) (c-st-read h nm o dst mx-u ogot)) ((fx= mode 4) (ffi-write-i64 ogot 0 0) 0)
+      ((fx= mode 2)
+       (let* ((st (c-st-read h nm o dst mx-u ogot)) (got (ffi-read-u64 ogot 0)))
          (if (and (fx= st 0) (> got (hk-get 32))) (ffi-write-u64 ogot 0 (- got (hk-get 32))) nil)
          st))
-      ((fx> (hk-get 48) 0) (read-fill dst mx 90 ogot))
-      (t (c-st-read h nm off dst mx-u ogot)))))
+      ((fx> (hk-get 48) 0) (read-fill dst mx 90 ogot)) (t (c-st-read h nm o dst mx-u ogot)))))
 
 (abi-export "swb_file_size" on-size "adm_store_handle_file_size" :on-error -1)
 (abi-export "swb_read_file" on-read "adm_store_handle_read_file" :on-error -1)
-
 ;; True iff no byte of p[i..n) is the poison A5h.
 (def- no-poison-p ((p int) (i i64) (n i64)) -> bool !ffi (or (fx>= i n) (and (not (fx= (ffi-read-u8 p i) 165)) (no-poison-p p (fx+ i 1) n))))
 
-;; Mock segment_open: checks the request (length and bytes of the file name, then the file) and returns the planned result. The
-;; scan for poison would take seconds on the largest request, whose allocations are not poisoned.
+;; Mock segment_open: checks the request (length and bytes of the file name, then the file) and returns the planned
+;; result. The scan for poison would take seconds on the largest request, whose allocations are not poisoned.
 (def- mock-open ((_kr int) (_kind int) (req int) (n int) (dst int) (cap int)) -> int !ffi
   (tf/will-read req (tf/i64-of n) 1)
   (let* ((want (tf/read-cstr (ffi-read-ptr (hk) 128) 128)) (fl (len want)) (rc (hk-get 112)) (len (tf/i64-of n))
          (framed (and (fx>= len (fx+ 4 fl)) (fx= (ffi-read-u32 req 0) fl) (equal (ffi-read-str (ffi-ptr-add req 4) fl) want))))
-    (hk-put 72 (fx+ (hk-get 72) 1)) (hk-put 80 (if framed 1 0))
+    (hk-put 72 (fx+ (hk-get 72) 1)) (hk-put 80 (if framed 1 0)) (hk-put 96 len) (hk-put 104 cap)
     (hk-put 88 (if (or (not framed) (= (wb 1) 0) (no-poison-p req (fx+ 4 fl) len)) 1 0))
-    (hk-put 96 len) (hk-put 104 cap)
-    (cond
-      ((and (fx< rc 0) (not (fx= (hk-get 120) 0))) (tf/mem-set dst 204 (tf/i64-of cap)))
-      ((and (fx> rc 0) (<= rc cap)) (tf/mem-set dst 66 rc)))
+    (cond ((and (fx< rc 0) (not (fx= (hk-get 120) 0))) (tf/mem-set dst 204 (tf/i64-of cap)))
+          ((and (fx> rc 0) (<= rc cap)) (tf/mem-set dst 66 rc)))
     rc))
 
-;; Offset of segment_open in a shell.
-(def- open-off () -> i64 !ffi (tf/host-pick (abi-off "AdmShell" "seal_ops.segment_open")))
-
-;; Offset of log_unseal in a shell.
-(def- unseal-off () -> i64 !ffi (tf/host-pick (abi-off "AdmShell" "seal_ops.log_unseal")))
-
-;; A shell without an engine that this thread owns, whose segment_open is the function at open.
-(def- bare-shell ((open int)) -> int !ffi
-  (let ((sh (tf/xalloc (tf/host-pick (abi-size "AdmShell")))))
-    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "use_r1_direct")) 1)
-    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "direct_caller_mode")) 1)
-    (ffi-write-u64 sh (tf/host-pick (abi-off "AdmShell" "owner_tid")) (c-self))
-    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "thread_running")) 1)
-    (ffi-write-u8 sh (tf/host-pick (abi-off "AdmShell" "has_seal_ops")) 1)
-    (ffi-write-ptr sh (open-off) open)
-    sh))
-
-;; seal_open_segment_from_file on such a shell and an empty store handle; the length of the plaintext, which it frees, goes to opl.
-(def- open-bare ((open int) (kind i64) (fn str) (fsz i64) (exact bool) (opl int)) -> i64 !ffi
-  (let ((sh (bare-shell open)) (st (tf/xalloc (tf/sizeof-store-handle))) (nm (tf/xalloc-cstr fn)) (opt (tf/xalloc 8)))
+;; One seal_open_segment_from_file call for seg-1-0.adms, on a shell without an engine that this thread owns and an
+;; empty store handle, with a mock seal engine returning rc. The plaintext is freed; its length goes to opl.
+(def- unit-open ((kind i64) (fsz i64) (exact bool) (rc i64) (dirty bool) (opl int)) -> i64 !ffi
+  (hk-name! 128 "seg-1-0.adms") (hk-put 72 0) (hk-put 112 rc) (hk-put 120 (if dirty 1 0))
+  (let ((sh (tf/xalloc (tf/host-pick (abi-size "AdmShell")))) (st (tf/xalloc (tf/sizeof-store-handle)))
+        (nm (tf/xalloc-cstr "seg-1-0.adms")) (opt (tf/xalloc 8)))
+    (ffi-write-u8 sh (off "AdmShell" "use_r1_direct") 1) (ffi-write-u8 sh (off "AdmShell" "direct_caller_mode") 1)
+    (ffi-write-u64 sh (off "AdmShell" "owner_tid") (c-self)) (ffi-write-u8 sh (off "AdmShell" "thread_running") 1)
+    (ffi-write-u8 sh (off "AdmShell" "has_seal_ops") 1)
+    (ffi-write-ptr sh (off "AdmShell" "seal_ops.segment_open") (abi-callback "AdmShell.seal_ops.segment_open" mock-open))
     (ffi-write-u64 opl 0 0)
-    (let ((rc (c-seal-open sh st 1 kind nm fsz exact opt opl)))
-      (c-wb-free (ffi-read-ptr opt 0))
-      (tf/xfree opt) (tf/xfree nm) (tf/xfree st) (tf/xfree sh)
-      rc)))
-
+    (let ((st-rc (c-seal-open sh st 1 kind nm fsz exact opt opl)))
+      (c-wb-free (ffi-read-ptr opt 0)) (tf/xfree opt) (tf/xfree nm) (tf/xfree st) (tf/xfree sh)
+      st-rc)))
 ;; Opens segment sn of db like the engine does and keeps its plaintext in words 10 and 11 of the hooks. Returns the status.
 (def- capture ((db int) (sn int) (kind i64) (fsz int)) -> i64 !ffi
-  (c-seal-open (ffi-read-ptr db (tf/host-pick (abi-off "AdmDbHandle" "shell"))) (ffi-ptr-add db (tf/host-pick (abi-off "AdmDbHandle" "store_h")))
-               (ffi-read-i64 db (tf/host-pick (abi-off "AdmDbHandle" "seal_kr"))) kind sn fsz t
-               (ffi-ptr-add (tf/word 1) 80) (ffi-ptr-add (tf/word 1) 88)))
-
+  (c-seal-open (ffi-read-ptr db (off "AdmDbHandle" "shell")) (ffi-ptr-add db (off "AdmDbHandle" "store_h"))
+               (ffi-read-i64 db (off "AdmDbHandle" "seal_kr")) kind sn fsz t (ffi-ptr-add (tf/word 1) 80) (ffi-ptr-add (tf/word 1) 88)))
 ;; Sends the segment opens and log unseals of shell sh through the hooks, or back to the engine.
 (def- wrap-seal ((sh int)) -> i64 !ffi
-  (wb! 13 (ffi-read-ptr sh (open-off))) (wb! 14 (ffi-read-ptr sh (unseal-off)))
-  (ffi-write-ptr sh (open-off) (c-seal-hook 0)) (ffi-write-ptr sh (unseal-off) (c-seal-hook 1)) 0)
-(def- unwrap-seal ((sh int)) -> i64 !ffi (ffi-write-ptr sh (open-off) (wb 13)) (ffi-write-ptr sh (unseal-off) (wb 14)) 0)
-
-;; One call of seal_open_segment_from_file on a mock seal engine that returns rc; the plaintext length goes to opl.
-(def- unit-open ((kind i64) (fn str) (fsz i64) (exact bool) (rc i64) (dirty bool) (opl int)) -> i64 !ffi
-  (hk-name! 128 fn) (hk-put 72 0) (hk-put 112 rc) (hk-put 120 (if dirty 1 0))
-  (open-bare (abi-callback "AdmShell.seal_ops.segment_open" mock-open) kind fn fsz exact opl))
-
-;; True iff the mock was called n times.
-(def- mock-calls-p ((n i64)) -> bool !ffi (fx= (hk-get 72) n))
-
-;; True iff the mock was called once, with a well-framed request of len bytes and room for cap.
+  (wb! 13 (ffi-read-ptr sh (off "AdmShell" "seal_ops.segment_open")))
+  (wb! 14 (ffi-read-ptr sh (off "AdmShell" "seal_ops.log_unseal")))
+  (ffi-write-ptr sh (off "AdmShell" "seal_ops.segment_open") (c-seal-hook 0))
+  (ffi-write-ptr sh (off "AdmShell" "seal_ops.log_unseal") (c-seal-hook 1)) 0)
+(def- unwrap-seal ((sh int)) -> i64 !ffi
+  (ffi-write-ptr sh (off "AdmShell" "seal_ops.segment_open") (wb 13))
+  (ffi-write-ptr sh (off "AdmShell" "seal_ops.log_unseal") (wb 14)) 0)
+;; What the unit cases assert about the hooks: nothing recorded is still live, the mock saw no call, and the mock saw
+;; exactly one well-framed request of len bytes with room for cap.
+(def- clean-p () -> bool !ffi (= (wb 4) 0))
+(def- no-call-p () -> bool !ffi (fx= (hk-get 72) 0))
 (def- mock-got-p ((len i64) (cap i64)) -> bool !ffi
-  (and (mock-calls-p 1) (fx= (hk-get 80) 1) (fx= (hk-get 88) 1) (fx= (hk-get 96) len) (fx= (hk-get 104) cap)))
+  (and (fx= (hk-get 72) 1) (fx= (hk-get 80) 1) (fx= (hk-get 88) 1) (fx= (hk-get 96) len) (fx= (hk-get 104) cap)))
+;; Record allocations for one unit case (poisoned unless it is the 64.25 MiB one), and plan every store read.
+(def- unit-case ((poison bool) (fail-nth i64) (wipe-min i64) (st i64) (got i64)) -> i64 !ffi
+  (track-allocs t poison fail-nth wipe-min) (hk-put 0 1) (hk-put 8 st) (hk-put 16 got))
+;; One kind-2 unit case and its status check. n is #(poison fail-nth wipe-min read-status got fsz exact mock-rc dirty),
+;; with the booleans as 0 or 1; want is the exact status, or 99 for any failure. The caller checks the hooks after it.
+(def- open-case ((chk int) (opl int) (n (vec i64)) (want i64) (lbl str)) -> bool (!io !ffi)
+  (unit-case (fx= (at n 0) 1) (at n 1) (at n 2) (at n 3) (at n 4))
+  (let ((rc (unit-open 2 (at n 5) (fx= (at n 6) 1) (at n 7) (fx= (at n 8) 1) opl)))
+    (tf/chk-ok chk (if (fx= want 99) (not (fx= rc 0)) (fx= rc want)) lbl)))
 
 ;; Part A: unit tests for seal_open_segment_from_file framing, exact_len, wipes, OOM, and 64.25 MiB cap.
 (def- run-unit-seal-open-tests ((chk int)) -> i64 (!io !ffi)
-  (let ((fn "seg-1-0.adms")
-        (flen 12)
-        (opl (tf/xalloc 8)))
-    (track-allocs t t 0 0)
-    (hook-unit-reads 0 0)
-    (tf/chk-ok chk (fx= (unit-open 0 fn 128 t 0 nil opl) -6) "unit: exp_kind=0 rejected")
-    (tf/chk-ok chk (fx= (unit-open 7 fn 128 t 0 nil opl) -6) "unit: exp_kind>VECTOR rejected")
-    (tf/chk-ok chk (fx= (unit-open 2 fn 67371193 t 0 nil opl) -6) "unit: fsz > 64.25 MiB rejected")
-    (tf/chk-ok chk (= (live-allocs) 0) "unit: bounds rejections leak 0 allocs")
-
-    (track-allocs t t 0 0) (hook-unit-reads 0 512)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 t 480 nil opl) 0) "unit: happy path succeeds")
-    (tf/chk-ok chk (and (mock-got-p (fx+ 4 (fx+ flen 512)) 512)
-                        (= (ffi-read-u64 opl 0) 480))
-               "unit: exact framing, in_len=4+flen+got, out_cap=got")
-    (tf/chk-ok chk (= (live-allocs) 0) "unit: happy path frees req cleanly")
-
-    (track-allocs t t 0 0) (hook-unit-reads 0 400)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 t 360 nil opl) -6) "unit: exact_len=true rejects short read")
-    (tf/chk-ok chk (and (mock-calls-p 0) (= (live-allocs) 0)) "unit: short read never calls seal & leaks 0")
-
-    (track-allocs t t 0 0) (hook-unit-reads 0 400)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 nil 360 nil opl) 0) "unit: exact_len=false accepts short read")
-    (tf/chk-ok chk (mock-got-p (fx+ 4 (fx+ flen 400)) 400)
-               "unit: short read passes exact 4+flen+got (zero uninit tail bytes)")
-    (tf/chk-ok chk (= (live-allocs) 0) "unit: exact_len=false short read leaks 0")
-
-    (track-allocs t t 0 512) (hook-unit-reads 0 512)
-    (tf/chk-ok chk (not (fx= (unit-open 2 fn 512 nil -4 t opl) 0)) "unit: seal error propagates failure")
-    (tf/chk-ok chk (and (= (wiped-size) 512) (= (live-allocs) 0))
-               "unit: seal error wiped full out_cap bytes before free")
-
-    (track-allocs t t 0 0) (hook-unit-reads -16 0)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 nil 0 nil opl) -16) "unit: read error returns ADM_ERR_IO")
-    (tf/chk-ok chk (and (mock-calls-p 0) (= (live-allocs) 0)) "unit: read error frees req with 0 leaks")
-
-    (track-allocs t t 1 0) (hook-unit-reads 0 512)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 nil 0 nil opl) -11) "unit: req malloc fail returns CAPACITY_EXCEEDED")
-    (tf/chk-ok chk (= (live-allocs) 0) "unit: req malloc fail leaks 0")
-
-    (track-allocs t t 2 0) (hook-unit-reads 0 512)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 512 nil 0 nil opl) -11) "unit: dst malloc fail returns CAPACITY_EXCEEDED")
-    (tf/chk-ok chk (and (mock-calls-p 0) (= (live-allocs) 0)) "unit: dst malloc fail frees req with 0 leaks")
-
-    (track-allocs t t 0 1024) (hook-unit-reads 0 0)
-    (tf/chk-ok chk (not (fx= (unit-open 2 fn 0 nil -4 t opl) 0)) "unit: fsz==0 seal error handled cleanly")
-    (tf/chk-ok chk (and (fx= (hk-get 104) 1024) (= (wiped-size) 1024) (= (live-allocs) 0))
-               "unit: fsz==0 uses out_cap=1024 and wipes full buffer")
-
-    (track-allocs t nil 0 0) (hook-unit-reads 0 67371192)
-    (tf/chk-ok chk (fx= (unit-open 2 fn 67371192 t 128 nil opl) 0) "unit: exact 64.25 MiB ADM_ADME_MAX_SEG_BYTES accepted")
-    (tf/chk-ok chk (= (live-allocs) 0) "unit: 64.25 MiB test leaks 0")
-    (hook-reads (mode-real) "" 0 0 0)
-    (track-allocs nil nil 0 0)
-    (tf/xfree opl)
+  (let ((opl (tf/xalloc 8)))
+    (unit-case t 0 0 0 0)
+    (tf/chk-ok chk (fx= (unit-open 0 128 t 0 nil opl) -6) "unit: exp_kind=0 rejected")
+    (tf/chk-ok chk (fx= (unit-open 7 128 t 0 nil opl) -6) "unit: exp_kind>VECTOR rejected")
+    (tf/chk-ok chk (fx= (unit-open 2 67371193 t 0 nil opl) -6) "unit: fsz > 64.25 MiB rejected")
+    (tf/chk-ok chk (clean-p) "unit: bounds rejections leak 0 allocs")
+    (open-case chk opl #(1 0 0 0 512 512 1 480 0) 0 "unit: happy path succeeds")
+    (tf/chk-ok chk (and (mock-got-p 528 512) (= (ffi-read-u64 opl 0) 480)) "unit: exact framing, in_len=4+flen+got, out_cap=got")
+    (tf/chk-ok chk (clean-p) "unit: happy path frees req cleanly")
+    (open-case chk opl #(1 0 0 0 400 512 1 360 0) -6 "unit: exact_len=true rejects short read")
+    (tf/chk-ok chk (and (no-call-p) (clean-p)) "unit: short read never calls seal & leaks 0")
+    (open-case chk opl #(1 0 0 0 400 512 0 360 0) 0 "unit: exact_len=false accepts short read")
+    (tf/chk-ok chk (mock-got-p 416 400) "unit: short read passes exact 4+flen+got (zero uninit tail bytes)")
+    (tf/chk-ok chk (clean-p) "unit: exact_len=false short read leaks 0")
+    (open-case chk opl #(1 0 512 0 512 512 0 -4 1) 99 "unit: seal error propagates failure")
+    (tf/chk-ok chk (and (= (wb 5) 512) (clean-p)) "unit: seal error wiped full out_cap bytes before free")
+    (open-case chk opl #(1 0 0 -16 0 512 0 0 0) -16 "unit: read error returns ADM_ERR_IO")
+    (tf/chk-ok chk (and (no-call-p) (clean-p)) "unit: read error frees req with 0 leaks")
+    (open-case chk opl #(1 1 0 0 512 512 0 0 0) -11 "unit: req malloc fail returns CAPACITY_EXCEEDED")
+    (tf/chk-ok chk (clean-p) "unit: req malloc fail leaks 0")
+    (open-case chk opl #(1 2 0 0 512 512 0 0 0) -11 "unit: dst malloc fail returns CAPACITY_EXCEEDED")
+    (tf/chk-ok chk (and (no-call-p) (clean-p)) "unit: dst malloc fail frees req with 0 leaks")
+    (open-case chk opl #(1 0 1024 0 0 0 0 -4 1) 99 "unit: fsz==0 seal error handled cleanly")
+    (tf/chk-ok chk (and (fx= (hk-get 104) 1024) (= (wb 5) 1024) (clean-p)) "unit: fsz==0 uses out_cap=1024 and wipes full buffer")
+    (open-case chk opl #(0 0 0 0 67371192 67371192 1 128 0) 0 "unit: exact 64.25 MiB ADM_ADME_MAX_SEG_BYTES accepted")
+    (tf/chk-ok chk (clean-p) "unit: 64.25 MiB test leaks 0")
+    (real-reads) (track-allocs nil nil 0 0) (tf/xfree opl)
     0))
 
-;; Build OP-CREATE ADMQ frame for sync_items synced table (dur=FULL, cls=POWER, heap_budget=bud).
-(def- build-create-synced ((bud i64)) -> str !ffi
-  (let* ((salt (tf/bytes-of (list 61 62 63 64 65 66 67 68)))
-         ((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 256) 9) 1) 7))
-         ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) "sync_items") 1) "id") 2) 0))
-         ((b2 !strbuf) (tf/mv-col-def! (tf/mv-col-def! (tf/mv-col-def! (tf/mv-list! b1 3) 1 "id" 0 nil nil 0) 2 "val" 3 nil t 300000) 3 "rank" 0 nil nil 0))
-         ((b3 !strbuf) (tf/mv-int! (tf/mv-bytes! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 1) 2) 2) bud) 0) 1) salt) 1)))
-    (tf/finish-admq 1 (strbuf-to-str b3))))
+;; The end-to-end checks and their response and open buffers.
+(struct Env (chk int) (resp int) (rlen int) (odb int) (ow int) (od int))
 
 ;; Write one synced upsert row into db with explicit_flush=1.
-(def- write-row-synced ((db int) (pk i64) (val str) (rk i64) (resp int) (rlen int)) -> i64 !ffi
+(def- write-row-synced ((e Env) (db int) (pk i64) (val str) (rk i64)) -> i64 !ffi
   (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new (fx+ (len val) 128)) 2) 1) 3))
          ((b1 !strbuf) (tf/mv-int! (tf/mv-list! (tf/mv-int! (tf/mv-int! b0 2) 1) 2) pk))
          ((b2 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-list! b1 3) pk) val) rk) 33554432))
-         (msg (tf/finish-admq 16 (strbuf-to-str b2)))
-         (mp (tf/xalloc-bytes msg))
-         (rc (c-db-write db mp (len msg) 1 resp 262144 rlen)))
+         (msg (tf/finish-admq 16 (strbuf-to-str b2))) (mp (tf/xalloc-bytes msg))
+         (rc (c-db-write db mp (len msg) 1 (Env-resp e) 262144 (Env-rlen e))))
     (tf/xfree mp)
     rc))
 
-;; Post-flush checkpoint hook: opens the watched segment (rows, or registers when its name ends in -2.adms) while it is intact.
-;; From then on its reads are 16 bytes short, and the seal engine returns the intact plaintext anyway.
+;; Post-flush checkpoint hook: opens the watched segment (rows, or registers when its name ends in -2.adms) while it is
+;; intact. From then on its reads are 16 bytes short, and the seal engine returns the intact plaintext anyway.
 (def- on-flushed ((db int) (sn int) (_ctx int)) -> i64 !ffi
   (let ((name (tf/read-cstr sn 128)))
     (if (or (not (equal name (tf/read-cstr (ffi-read-ptr (hk) 136) 128))) (not (= (wb 10) 0)))
@@ -285,124 +195,91 @@
         (if (and (fx= (c-st-size (c-db-sth db) sn sz) 0) (> (ffi-read-u64 sz 0) 32)
                  (fx= (capture db sn (if (tf/str-ends-with name "-2.adms") (abi-const "ADM_SEG_KIND_REGISTERS") (abi-const "ADM_SEG_KIND_ROWS"))
                                     (ffi-read-u64 sz 0)) 0))
-          (hook-reads (mode-short) name 0 0 16)
+          (hook-reads 2 name 0 0 16)
           0)
         (tf/xfree sz)))))
-
 ;; A checkpoint whose readback of seg-name comes 16 bytes short must fail before the seal engine sees it.
-(def- check-ckpt-short-rb ((chk int) (db int) (seg-name str) (resp int) (rlen int) (lbl str)) -> i64 (!io !ffi)
+(def- check-ckpt-short-rb ((e Env) (db int) (seg-name str) (lbl str)) -> i64 (!io !ffi)
   (hk-name! 136 seg-name) (wb! 12 0)
   (c-ckpt-hook (abi-callback "typedef AdmCkptTestHookFn" on-flushed) 0)
-  (let* ((st (c-db-ckpt db resp 262144 rlen)) (captured (not (= (wb 10) 0))) (opens (wb 12)))
-    (c-ckpt-hook 0 0) (hook-reads (mode-real) "" 0 0 0)
+  (let* ((st (c-db-ckpt db (Env-resp e) 262144 (Env-rlen e))) (captured (not (= (wb 10) 0))) (opens (wb 12)))
+    (c-ckpt-hook 0 0) (real-reads)
     (tf/xfree (ffi-read-ptr (tf/word 1) 80)) (wb! 10 0)
-    (tf/chk-ok chk (and (fx= st -6) captured (= opens 0)) lbl)
+    (tf/chk-ok (Env-chk e) (and (fx= st -6) captured (= opens 0)) lbl)
     0))
-
-;; Write five 260 KiB overwrites of PK 1 to force a >1 MiB WAL.
-(def- write-five-big ((chk int) (db int) (fill i64) (base-ch i64) (rk-base i64) (resp int) (rlen int) (lbl str) (k i64)) -> i64
-      (!io !ffi)
+;; Write five 260 KiB overwrites of PK 1, each checked, to force a >1 MiB WAL.
+(def- write-five-big ((e Env) (db int) (fill i64) (base-ch i64) (rk-base i64) (lbl str) (k i64)) -> i64 (!io !ffi)
   (if (fx>= k 5)
     0
-    (let* ((tail (tf/repeat-byte fill 259999))
-           (v (cat (tf/bytes-of (list (fx+ base-ch k))) tail)))
-      (tf/chk-ok chk (fx= (write-row-synced db 1 v (fx+ rk-base k) resp rlen) 0) lbl)
-      (write-five-big chk db fill base-ch rk-base resp rlen lbl (fx+ k 1)))))
-
-;; Fill 32-byte key buffer with sequential bytes [base..base+31].
-(def- fill-key32 ((p int) (base i64) (i i64)) -> i64 !ffi
-  (if (fx>= i 32) 0 (progn (ffi-write-u8 p i (fx+ base i)) (fill-key32 p base (fx+ i 1)))))
+    (let ((v (cat (tf/bytes-of (list (fx+ base-ch k))) (tf/repeat-byte fill 259999))))
+      (tf/chk-ok (Env-chk e) (fx= (write-row-synced e db 1 v (fx+ rk-base k)) 0) lbl)
+      (write-five-big e db fill base-ch rk-base lbl (fx+ k 1)))))
+;; A 32-byte key of sequential bytes [base..base+31], filled from i on.
+(def- fill-key32 ((p int) (base i64) (i i64)) -> int !ffi
+  (if (fx>= i 32) p (progn (ffi-write-u8 p i (fx+ base i)) (fill-key32 p base (fx+ i 1)))))
+;; Create a synced database, sealed when scfg is a seal config and plain when it is 0, and check the create.
+(def- create-db ((e Env) (sh int) (name str) (bud i64) (scfg int) (lbl str)) -> i64 (!io !ffi)
+  (let* ((msg (build-create-3col-ext "sync_items" "val" 2 t 300000 2 bud 0 (tf/bytes-of (list 61 62 63 64 65 66 67 68)))) (cp (tf/xalloc-bytes msg))
+         (rc (if (= scfg 0)
+               (c-db-create sh name 2 bud cp (len msg) (Env-resp e) 262144 (Env-rlen e))
+               (c-db-create-s sh name 2 bud scfg cp (len msg) (Env-resp e) 262144 (Env-rlen e)))))
+    (tf/chk-ok (Env-chk e) (fx= rc 0) lbl) (tf/xfree cp)
+    0))
+;; Open a database, sealed when scfg is a seal config and plain when it is 0, clearing odb first so a refusal leaves
+;; it null. Checks the status -- and the handle, present exactly when the open should succeed -- and returns it.
+(def- open-db ((e Env) (sh int) (name str) (rw i64) (scfg int) (want i64) (lbl str)) -> int (!io !ffi)
+  (ffi-write-ptr (Env-odb e) 0 0)
+  (let* ((rc (if (= scfg 0) (c-db-open sh name rw (Env-odb e) (Env-ow e) (Env-od e))
+               (c-db-open-s sh name rw scfg (Env-odb e) (Env-ow e) (Env-od e)))) (db (ffi-read-ptr (Env-odb e) 0)))
+    (tf/chk-ok (Env-chk e) (and (fx= rc want) (if (fx= want 0) (not (= db 0)) (= db 0))) lbl)
+    db))
 
 ;; Part B: E2E white-box tests for checkpoint readback, open short-read, 16 MiB cap, and >1 MiB WAL chunking.
 (def- run-e2e-seal-tests ((chk int)) -> i64 (!io !fs-ro !ffi !try)
-  (let* ((tmpdir (tf/mktemp-dir "adm_seal_wb_"))
-         (root (cat tmpdir "/AlienDB-Mobile-v1"))
-         (pr (tf/xalloc-cstr root))
-         (pt (tf/xalloc-cstr tmpdir))
-         (cfg (tf/xalloc 32))
-         (osh (tf/xalloc 8))
-         (k-did (tf/xalloc 32)) (k-ar (tf/xalloc 32)) (k-sy (tf/xalloc 32))
-         (scfg (tf/xalloc 64))
-         (resp (tf/xalloc 262144)) (rlen (tf/xalloc 8))
-         (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-         (flt-off (tf/find-faults-off)))
+  (let* ((tmpdir (tf/mktemp-dir "adm_seal_wb_")) (pr (tf/xalloc-cstr (cat tmpdir "/AlienDB-Mobile-v1")))
+         (pt (tf/xalloc-cstr tmpdir)) (cfg (new-config pr pt)) (osh (tf/xalloc 8))
+         (k-did (fill-key32 (tf/xalloc 32) 10 0)) (k-ar (fill-key32 (tf/xalloc 32) 50 0)) (k-sy (fill-key32 (tf/xalloc 32) 90 0))
+         (scfg (new-seal-config k-did k-ar 1 k-sy)) (resp (tf/xalloc 262144)) (rlen (tf/xalloc 8))
+         (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (flt-off (tf/find-faults-off))
+         (e (make-Env chk resp rlen odb ow od)))
     (tf/chk-ok chk (not (equal tmpdir "")) "e2e: mkdtemp")
-    (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pt)
-    (let* ((src (c-sh-new cfg osh))
-           (sh (ffi-read-ptr osh 0)))
+    (let* ((src (c-sh-new cfg osh)) (sh (ffi-read-ptr osh 0)))
       (tf/chk-ok chk (and (fx= src 0) (not (= sh 0))) "e2e: shell_create")
-      (ffi-write-i32 (c-sh-st sh) flt-off 2)
-      (wrap-seal sh)
-      (fill-key32 k-did 10 0) (fill-key32 k-ar 50 0) (fill-key32 k-sy 90 0)
-      (ffi-write-ptr scfg 0 k-did) (ffi-write-u64 scfg 8 32)
-      (ffi-write-ptr scfg 16 k-ar) (ffi-write-u64 scfg 24 32)
-      (ffi-write-u64 scfg 32 1)
-      (ffi-write-ptr scfg 40 k-sy) (ffi-write-u64 scfg 48 32)
-      (let* ((cmsg (build-create-synced 8388608))
-             (cp (tf/xalloc-bytes cmsg)))
-        (tf/chk-ok chk (fx= (c-db-create-s sh "wb_seal_db" 2 8388608 scfg cp (len cmsg) resp 262144 rlen) 0)
-                   "e2e: create sealed synced DB")
-        (tf/xfree cp))
-      (let* ((orc (c-db-open-s sh "wb_seal_db" 1 scfg odb ow od))
-             (db (ffi-read-ptr odb 0)))
-        (tf/chk-ok chk (and (fx= orc 0) (not (= db 0))) "e2e: initial open")
-        (tf/chk-ok chk (fx= (write-row-synced db 1 "hello-synced-seal" 7 resp rlen) 0) "e2e: write synced row")
-        (check-ckpt-short-rb chk db "seg-1-0.adms" resp rlen "e2e: row seg checkpoint readback rejects short read with exact_len=true")
-        (check-ckpt-short-rb chk db "seg-2-2.adms" resp rlen "e2e: ADRG register checkpoint readback rejects short read with exact_len=true")
+      (ffi-write-i32 (c-sh-st sh) flt-off 2) (wrap-seal sh)
+      (create-db e sh "wb_seal_db" 8388608 scfg "e2e: create sealed synced DB")
+      (let ((db (open-db e sh "wb_seal_db" 1 scfg 0 "e2e: initial open")))
+        (tf/chk-ok chk (fx= (write-row-synced e db 1 "hello-synced-seal" 7) 0) "e2e: write synced row")
+        (check-ckpt-short-rb e db "seg-1-0.adms" "e2e: row seg checkpoint readback rejects short read with exact_len=true")
+        (check-ckpt-short-rb e db "seg-2-2.adms" "e2e: ADRG register checkpoint readback rejects short read with exact_len=true")
         (tf/chk-ok chk (fx= (c-db-ckpt db resp 262144 rlen) 0) "e2e: clean synced checkpoint succeeds")
-        (write-five-big chk db 90 65 10 resp rlen "e2e: write 260 KiB sealed overwrite" 0)
+        (write-five-big e db 90 65 10 "e2e: write 260 KiB sealed overwrite" 0)
         (tf/chk-ok chk (fx= (c-db-close db) 0) "e2e: close sealed DB"))
-      (ffi-write-ptr odb 0 0)
-      (hook-reads (mode-real) "seg-3-0.adms" 16 0 0)
-      (track-allocs nil nil 0 0)
-      (let* ((sr (c-db-open-s sh "wb_seal_db" 0 scfg odb ow od))
-             (db2 (ffi-read-ptr odb 0)))
-        (hook-reads (mode-real) "" 0 0 0)
-        (tf/chk-ok chk (and (fx= sr 0) (not (= db2 0)))
-                   "e2e: open path exact_len=false accepts short read with valid AEAD & streams >1 MiB WAL")
-        (tf/chk-ok chk (watch-wiped-p) "e2e: >1 MiB sealed WAL plaintext buffer wiped cleanly before free")
-        (if (not (= db2 0)) (tf/chk-ok chk (fx= (c-db-close db2) 0) "e2e: close after short-read open") nil))
-      (ffi-write-ptr odb 0 0)
-      (hook-reads (mode-real) "log-*" 0 16777344 0)
-      (claim-over-16m t)
-      (track-allocs nil nil 0 0)
-      (let* ((lc (c-db-open-s sh "wb_seal_db" 0 scfg odb ow od))
-             (db3 (ffi-read-ptr odb 0)))
-        (claim-over-16m nil) (hook-reads (mode-real) "" 0 0 0)
-        (tf/chk-ok chk (and (fx= lc -6) (= db3 0)) "e2e: sealed log plaintext > 16 MiB rejected with ADM_ERR_CORRUPT")
-        (tf/chk-ok chk (watch-wiped-p) "e2e: oversized sealed log plaintext buffer wiped before free"))
-      (let* ((cmsg2 (build-create-synced 4194304))
-             (cp2 (tf/xalloc-bytes cmsg2)))
-        (tf/chk-ok chk (fx= (c-db-create sh "wb_plain_wal_db" 2 4194304 cp2 (len cmsg2) resp 262144 rlen) 0)
-                   "e2e: create unsealed WAL DB")
-        (tf/xfree cp2))
-      (ffi-write-ptr odb 0 0)
-      (let* ((po (c-db-open sh "wb_plain_wal_db" 1 odb ow od))
-             (db4 (ffi-read-ptr odb 0)))
-        (tf/chk-ok chk (and (fx= po 0) (not (= db4 0))) "e2e: open unsealed WAL DB")
-        (write-five-big chk db4 81 97 0 resp rlen "e2e: write unsealed 260 KiB overwrite" 0)
-        (tf/chk-ok chk (fx= (c-db-close db4) 0) "e2e: close unsealed WAL DB"))
-      (ffi-write-ptr odb 0 0)
+      (hook-reads 0 "seg-3-0.adms" 16 0 0) (track-allocs nil nil 0 0)
+      (let ((db (open-db e sh "wb_seal_db" 0 scfg 0 "e2e: open path exact_len=false accepts short read with valid AEAD & streams >1 MiB WAL")))
+        (real-reads)
+        (tf/chk-ok chk (= (wb 8) 1) "e2e: >1 MiB sealed WAL plaintext buffer wiped cleanly before free")
+        (if (not (= db 0)) (tf/chk-ok chk (fx= (c-db-close db) 0) "e2e: close after short-read open") nil))
+      (hook-reads 0 "log-*" 0 16777344 0) (wb! 9 1) (track-allocs nil nil 0 0)
+      (let ((db (open-db e sh "wb_seal_db" 0 scfg -6 "e2e: sealed log plaintext > 16 MiB rejected with ADM_ERR_CORRUPT")))
+        (wb! 9 0) (real-reads)
+        (tf/chk-ok chk (= (wb 8) 1) "e2e: oversized sealed log plaintext buffer wiped before free"))
+      (create-db e sh "wb_plain_wal_db" 4194304 0 "e2e: create unsealed WAL DB")
+      (let ((db (open-db e sh "wb_plain_wal_db" 1 0 0 "e2e: open unsealed WAL DB")))
+        (write-five-big e db 81 97 0 "e2e: write unsealed 260 KiB overwrite" 0)
+        (tf/chk-ok chk (fx= (c-db-close db) 0) "e2e: close unsealed WAL DB"))
       (hk-put 64 0)
-      (let* ((ro (c-db-open sh "wb_plain_wal_db" 0 odb ow od))
-             (db5 (ffi-read-ptr odb 0))
-             (mrd (hk-get 64)))
-        (tf/chk-ok chk (and (fx= ro 0) (not (= db5 0))) "e2e: unsealed >1 MiB WAL streams cleanly via OP-LOAD-CHUNK")
+      (let* ((db (open-db e sh "wb_plain_wal_db" 0 0 0 "e2e: unsealed >1 MiB WAL streams cleanly via OP-LOAD-CHUNK")) (mrd (hk-get 64)))
         (tf/chk-ok chk (and (fx<= mrd 1048576) (fx> mrd 0)) "e2e: unsealed >1 MiB WAL reads in <=1 MiB chunks")
-        (if (not (= db5 0)) (tf/chk-ok chk (fx= (c-db-close db5) 0) "e2e: close unsealed RO") nil))
-      (ffi-write-ptr odb 0 0)
-      (hook-reads (mode-empty) "log-*" 0 0 0)
-      (let* ((zrc (c-db-open sh "wb_plain_wal_db" 0 odb ow od))
-             (db6 (ffi-read-ptr odb 0)))
-        (hook-reads (mode-real) "" 0 0 0)
-        (tf/chk-ok chk (and (fx= zrc -6) (= db6 0)) "e2e: 0-byte read on >1 MiB unsealed WAL fails closed with ADM_ERR_CORRUPT"))
+        (if (not (= db 0)) (tf/chk-ok chk (fx= (c-db-close db) 0) "e2e: close unsealed RO") nil))
+      (hook-reads 4 "log-*" 0 0 0)
+      (open-db e sh "wb_plain_wal_db" 0 0 -6 "e2e: 0-byte read on >1 MiB unsealed WAL fails closed with ADM_ERR_CORRUPT")
+      (real-reads)
       (tf/chk-ok chk (fx= (c-db-destroy sh "wb_plain_wal_db") 0) "e2e: destroy wb_plain_wal_db")
       (tf/chk-ok chk (fx= (c-db-destroy sh "wb_seal_db") 0) "e2e: destroy wb_seal_db")
       (unwrap-seal sh)
       (tf/chk-ok chk (fx= (c-sh-del sh) 0) "e2e: shell_destroy"))
-    (tf/xfree pr) (tf/xfree pt) (tf/xfree cfg) (tf/xfree osh)
-    (tf/xfree k-did) (tf/xfree k-ar) (tf/xfree k-sy) (tf/xfree scfg)
-    (tf/xfree resp) (tf/xfree rlen) (tf/xfree odb) (tf/xfree ow) (tf/xfree od)
+    (tf/xfree pr) (tf/xfree pt) (tf/xfree cfg) (tf/xfree osh) (tf/xfree k-did) (tf/xfree k-ar) (tf/xfree k-sy)
+    (tf/xfree scfg) (tf/xfree resp) (tf/xfree rlen) (tf/xfree odb) (tf/xfree ow) (tf/xfree od)
     (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "e2e: cleanup temp dir ok")
     0))
 
@@ -410,12 +287,9 @@
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let ((chk (tf/chk-new)) (hooks (tf/set-word! 7 (tf/xalloc 144))) (state (tf/set-word! 1 (tf/xalloc 131264))))
     (if (fx= (c-mu-init (ffi-ptr-add state 128) 0) 0) nil (error "no mutex for the hooks"))
-    (hook-reads (mode-real) "" 0 0 0)
-    (run-unit-seal-open-tests chk)
-    (run-e2e-seal-tests chk)
+    (real-reads) (run-unit-seal-open-tests chk) (run-e2e-seal-tests chk)
     (tf/xfree (ffi-read-ptr hooks 56)) (tf/xfree (ffi-read-ptr hooks 128)) (tf/xfree (ffi-read-ptr hooks 136)) (tf/xfree hooks)
-    (let ((checks (tf/chk-checks chk))
-          (fails (tf/chk-fails chk)))
+    (let ((checks (tf/chk-checks chk)) (fails (tf/chk-fails chk)))
       (tf/chk-free chk)
       (if (not (fx= fails 0))
         (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test: " (str fails) "/" (str checks) " checks failed")) 1)
