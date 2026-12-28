@@ -1356,5 +1356,6 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
   - 256-bit `v256`, standalone scalar `f16`/`bf16` types, and `v512` compares, permutes, gathers, shifts and
     lane-width conversions. 512-bit vectors cover x86-64 only (see [`v512`](#x86-64-v512-simd-avx-512-and-vnni)).
+  - `v128` lane division, lane compares and selects, integer lane adds and shifts, and a free cast between lane types.
   - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
     [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.

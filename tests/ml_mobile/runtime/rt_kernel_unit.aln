@@ -806,11 +806,242 @@
               0)
             1))))))
 
+;; ---- Text operators (--text-ops) ----
+
+(extern-c c-dot-f32 "ampk_dot_f32_scalar" ((w c-ptr) (x c-ptr) (n u64)) -> f32)
+(extern-c c-dot-f32-mt "ampk_dot_f32_mt" ((w c-ptr) (xs c-ptr) (m i64) (n i64) (out c-ptr)) -> i64)
+(extern-c c-dot-f32-4x4 "ampk_dot_f32_4x4" ((ws c-ptr) (xs c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-matmul "ampk_op_matmul" ((m c-ptr) (fl u32) (v c-ptr) (n u32)) -> i32)
+(extern-c c-exec-step "ampk_exec_step" ((m c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
+(extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+(extern-c c-kv-attn "ampk_op_kv_attn"
+  ((m c-ptr) (v c-ptr) (kv c-ptr) (layers u64) (sides u64) (heads u64) (rows u64) (layer u32) (scale f32) (pos u32)
+   (n u32) (causal i32) (vis u32)) -> i32)
+
+;; A hand-made model: one 64 KiB buffer, 128 KiB of weights and just the sections that the text operators read.
+(struct TextModel (m int) (plan int) (mem int) (tensors int) (meta int) (r2 int) (weights int) (scratch int) (v int))
+
+;; The allocations of a model.
+(def- text-parts ((t TextModel)) -> (list int)
+  (list (TextModel-m t) (TextModel-plan t) (TextModel-mem t) (TextModel-tensors t) (TextModel-meta t) (TextModel-r2 t)
+        (TextModel-weights t) (TextModel-scratch t) (TextModel-v t)))
+
+;; Free every block of a list.
+(def- free-all ((ps (list int))) -> i64 (!ffi)
+  (if (null ps) 0 (progn (xfree (car ps)) (free-all (cdr ps)))))
+
+;; Write (offset . pointer) fields of the model.
+(def- put-ptrs ((m int) (fs (list (pair i64 int)))) -> i64 (!ffi)
+  (if (null fs) 0 (progn (ffi-write-ptr m (car (car fs)) (cdr (car fs))) (put-ptrs m (cdr fs)))))
+
+;; Write (offset . word) fields of a record.
+(def- put-words ((p int) (fs (list (pair i64 i64)))) -> i64 (!ffi)
+  (if (null fs) 0 (progn (ffi-write-i32 p (car (car fs)) (cdr (car fs))) (put-words p (cdr fs)))))
+
+;; Allocate a model for one thread and the scalar tier. mlm_abi_pins.aln pins every offset.
+(def- text-model () -> TextModel (!ffi)
+  (let ((t (make-TextModel (xalloc 3792) (xalloc 512) (xalloc 48) (xalloc 80) (xalloc 256) (xalloc 65536)
+                           (xalloc 131072) (xalloc 65536) (xalloc 16))))
+    (ffi-write-i32 (TextModel-mem t) 8 1)
+    (ffi-write-i32 (TextModel-mem t) 32 65536)
+    (put-words (TextModel-m t) (list (cons 12 1) (cons 792 65536)))
+    (put-words (TextModel-v t) (list (cons 4 1) (cons 8 2)))
+    (put-ptrs (TextModel-m t)
+      (list (cons 48 (TextModel-weights t)) (cons 672 (TextModel-meta t)) (cons 2120 (TextModel-tensors t))
+            (cons 2128 (TextModel-plan t)) (cons 2136 (TextModel-mem t)) (cons 2144 (TextModel-r2 t))
+            (cons 2160 (TextModel-scratch t)) (cons 2400 (c-find-tier "scalar"))))
+    t))
+
+;; Describe view i: target (a tensor when bit 31 is set), row mode, offset, stride, row bytes and rows.
+(def- put-view ((t TextModel) (i i64) (target i64) (mode i64) (off i64) (stride i64) (rows i64)) -> i64 (!ffi)
+  (put-words (ffi-ptr-add (TextModel-plan t) (fx+ 16 (fx* i 32)))
+    (list (cons 0 target) (cons 4 mode) (cons 8 off) (cons 12 0) (cons 16 stride) (cons 20 stride) (cons 24 rows))))
+
+;; Describe STEP operator i after nv views.
+(def- put-op ((t TextModel) (nv i64) (i i64) (code i64) (a i64) (b i64) (c i64)) -> i64 (!ffi)
+  (ffi-write-i32 (TextModel-plan t) 8 nv)
+  (put-words (TextModel-m t) (list (cons 2444 (fx+ i 1))))
+  (put-words (ffi-ptr-add (TextModel-plan t) (fx+ (fx+ 16 (fx* nv 32)) (fx* i 64)))
+    (list (cons 0 code) (cons 8 a) (cons 12 b) (cons 16 c))))
+
+;; Describe tensor 0: its type and row length. The data starts at the weights.
+(def- put-tensor ((t TextModel) (dt i64) (d0 i64)) -> i64 (!ffi)
+  (put-words (TextModel-tensors t) (list (cons 20 dt) (cons 32 d0))))
+
+;; Point ps[0..m) at rows of n lanes from x on.
+(def- fill-rows ((ps int) (x int) (n i64) (k i64) (m i64)) -> i64 (!ffi)
+  (if (fx>= k m) 0
+    (progn (ffi-write-ptr ps (fx* k 8) (ffi-ptr-add x (fx* (fx* k n) 4))) (fill-rows ps x n (fx+ k 1) m))))
+
+;; One-row dot product as binary32 bits, from the tier kernel.
+(def- dot-bits ((w int) (x int) (n i64)) -> i64 (!ffi) (f64->f32-bits (c-dot-f32 w x n)))
+
+;; Compare out[k..m) with single dots of w. Row k of x starts at x + 4 * k * n.
+(def- dots-equal ((w int) (x int) (n i64) (out int) (k i64) (m i64)) -> bool (!ffi)
+  (or (fx>= k m)
+      (and (fx= (ffi-read-u32 out (fx* k 4)) (dot-bits w (ffi-ptr-add x (fx* (fx* k n) 4)) n))
+           (dots-equal w x n out (fx+ k 1) m))))
+
+;; Rows r to 4 of a 4 by 4 tile of the rows of x with themselves.
+(def- tile-equal ((x int) (n i64) (out int) (r i64)) -> bool (!ffi)
+  (or (fx= r 4)
+      (and (dots-equal (ffi-ptr-add x (fx* (fx* r n) 4)) x n (ffi-ptr-add out (fx* r 16)) 0 4)
+           (tile-equal x n out (fx+ r 1)))))
+
+;; One length: 1 to 5 activation rows with a guard word, the 4 by 4 tile, and a result that overwrites its only row.
+(def- dots-ok ((n i64) (m i64) (rng i64)) -> bool (!ffi)
+  (if (fx> m 5) t
+    (let* ((w (xalloc (fx+ 4 (fx* n 4)))) (x (xalloc (fx+ 4 (fx* (fx* m n) 4)))) (ps (xalloc (fx* m 8)))
+           (out (xalloc 68)) (r1 (fill-x-f32 x 0 (fx* m n) (fill-x-f32 w 0 n rng)))
+           (_ (progn (fill-rows ps x n 0 m) (ffi-memset out 165 68) (c-dot-f32-mt w ps m n out)))
+           (ok (and (dots-equal w x n out 0 m) (fx= (ffi-read-u32 out (fx* m 4)) 2779096485)))
+           (ok4 (or (not (fx= m 4))
+                    (progn (c-dot-f32-4x4 ps ps n out)
+                           (and (tile-equal x n out 0) (fx= (ffi-read-u32 out 64) 2779096485)))))
+           (want (dot-bits w x n))
+           (ok1 (or (not (fx= m 1)) (progn (c-dot-f32-mt w ps 1 n x) (fx= (ffi-read-u32 x 0) want)))))
+      (free-all (list w x ps out))
+      (and ok ok4 ok1 (dots-ok n (fx+ m 1) r1)))))
+
+;; Every length of a list.
+(def- dot-lengths-ok ((ns (list i64)) (rng i64)) -> bool (!ffi)
+  (or (null ns) (and (dots-ok (car ns) 1 rng) (dot-lengths-ok (cdr ns) (lcg32 rng)))))
+
+;; Finite binary16 weights i to n, normal and subnormal.
+(def- fill-half ((w int) (i i64) (n i64) (rng i64)) -> i64 (!ffi)
+  (if (fx>= i n) rng
+    (let ((r (lcg32 rng))) (ffi-write-u16 w (fx* i 2) (fxand (fxshr r 16) 49151)) (fill-half w (fx+ i 1) n r))))
+
+;; Words i to n of a and b agree.
+(def- words-equal ((a int) (b int) (i i64) (n i64)) -> bool (!ffi)
+  (or (fx>= i n) (and (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4))) (words-equal a b (fx+ i 1) n))))
+
+;; Binary16 products of 6 weight rows of n lanes with m activation rows, and with each row alone. Results of the
+;; batch start at byte 4096 of the buffer and single results at 8192.
+(def- half-singles ((t TextModel) (stride i64) (k i64) (m i64)) -> bool (!ffi)
+  (or (fx= k m)
+      (progn (put-view t 1 0 1 (fx* k stride) stride 0) (put-view t 2 0 1 (fx+ 8192 (fx* k 24)) 24 0)
+             (and (fx= (c-matmul (TextModel-m t) 0 (TextModel-v t) 1) 0) (half-singles t stride (fx+ k 1) m)))))
+
+;; Batches of m to 9 activation rows.
+(def- half-batches-ok ((t TextModel) (stride i64) (m i64)) -> bool (!ffi)
+  (or (fx= m 10)
+      (progn (put-view t 1 0 1 0 stride 0) (put-view t 2 0 1 4096 24 0)
+             (and (fx= (c-matmul (TextModel-m t) 0 (TextModel-v t) m) 0) (half-singles t stride 0 m)
+                  (words-equal (ffi-ptr-add (TextModel-r2 t) 4096) (ffi-ptr-add (TextModel-r2 t) 8192) 0 (fx* m 6))
+                  (half-batches-ok t stride (fx+ m 1))))))
+
+;; Compare binary16 MATMUL batches and single rows for one lane count.
+(def- half-ok ((t TextModel) (n i64)) -> bool (!ffi)
+  (put-tensor t 1 n)
+  (put-view t 0 2147483648 0 0 0 6)
+  (fill-half (TextModel-weights t) 0 (fx* 6 n) (fill-x-f32 (TextModel-r2 t) 0 (fx* 9 n) 7))
+  (half-batches-ok t (fx* 4 n) 1))
+
+;; A binary16 encoding widened to binary32 bits, with NaN payloads and signaling NaNs intact.
+(def- widened ((h i64)) -> i64
+  (let ((e (fxand (fxshr h 10) 31)) (f (fxand h 1023)) (sign (fxshl (fxand h 32768) 16)))
+    (fxor sign
+      (cond ((fx= e 31) (fxor 2139095040 (fxshl f 13)))
+            ((fx= e 0) (f64->f32-bits (f64* (f64 f) (f32-bits->f64 864026624))))
+            (t (fxor (fxshl (fx+ e 112) 23) (fxshl f 13)))))))
+
+;; Lanes j to 2,048 of the row for token tok.
+(def- row-widened ((out int) (tok i64) (j i64)) -> bool (!ffi)
+  (or (fx= j 2048) (and (fx= (ffi-read-u32 out (fx* j 4)) (widened (fx+ (fx* tok 2048) j))) (row-widened out tok (fx+ j 1)))))
+
+;; Tokens tok to 32 through EMBED.
+(def- embed-rows-ok ((t TextModel) (tok i64)) -> bool (!ffi)
+  (or (fx= tok 32)
+      (progn (ffi-write-i32 (TextModel-r2 t) 0 tok)
+             (and (fx= (c-exec-step (TextModel-m t) 0 1 1) 0)
+                  (row-widened (ffi-ptr-add (TextModel-r2 t) 4096) tok 0) (embed-rows-ok t (fx+ tok 1))))))
+
+;; Weight i is the encoding i.
+(def- fill-encodings ((w int) (i i64)) -> i64 (!ffi)
+  (if (fx= i 65536) 0 (progn (ffi-write-u16 w (fx* i 2) i) (fill-encodings w (fx+ i 1)))))
+
+;; EMBED copies all 65,536 binary16 encodings exactly.
+(def- embed-ok ((t TextModel)) -> bool (!ffi)
+  (fill-encodings (TextModel-weights t) 0)
+  (put-tensor t 1 2048)
+  (put-view t 0 2147483648 0 0 0 32)
+  (put-view t 1 0 1 0 4 0)
+  (put-view t 2 0 1 4096 8192 0)
+  (put-op t 3 0 1 0 1 2)
+  (embed-rows-ok t 0))
+
+;; Words i to n are all NaN.
+(def- all-nan ((p int) (i i64) (n i64)) -> bool (!ffi)
+  (or (fx>= i n) (and (fx> (fxand (ffi-read-u32 p (fx* i 4)) 2147483647) 2139095040) (all-nan p (fx+ i 1) n))))
+
+;; Fill n words at p with u.
+(def- fill-words ((p int) (i i64) (n i64) (u i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) u) (fill-words p (fx+ i 1) n u))))
+
+;; Attention over no visible row divides 0 by 0, although old sums of 3.0 lie in the scratch. Page 1 is not mapped, so
+;; a single KV read would fault.
+(def- no-rows-ok ((t TextModel) (fmt i64)) -> bool (!ffi)
+  (put-words (TextModel-meta t) (list (cons 52 6) (cons 56 2) (cons 60 64) (cons 76 fmt)))
+  (put-view t 0 0 1 0 1536 0)
+  (put-view t 1 0 1 8192 1536 0)
+  (fill-words (TextModel-scratch t) 0 (fx/ 65536 4) 1077936128)
+  (fill-words (ffi-ptr-add (TextModel-r2 t) 8192) 0 1152 0)
+  (and (fx= (c-kv-attn (TextModel-m t) (TextModel-v t) 4096 8192 4096 2048 128 0 1.0 5 3 0 0) 0)
+       (all-nan (ffi-ptr-add (TextModel-r2 t) 8192) 0 1152)))
+
+;; Stand in for the pool: count the parallel runs and run nothing.
+(def- count-run ((pool int) (total i64) (task int) (ctx int)) -> i64 (!ffi)
+  (ffi-write-i32 pool 0 (fx+ 1 (ffi-read-u32 pool 0)))
+  0)
+
+;; Parallel runs for two MATMULs that read view 1 and write separate views, with n rows.
+(def- fused-runs ((t TextModel) (pool int) (n i64)) -> i64 (!ffi)
+  (ffi-write-i32 pool 0 0)
+  (if (fx= (c-exec-step (TextModel-m t) 0 n 1) 0) (ffi-read-u32 pool 0) -1))
+
+;; Fusion needs rows: without any, no span shows that the two outputs are separate.
+(def- fusion-ok ((t TextModel)) -> bool (!ffi)
+  (let ((pool (xalloc 4)))
+    (put-tensor t 0 16)
+    (put-view t 0 2147483648 0 0 0 4)
+    (put-view t 1 0 1 0 64 0)
+    (put-view t 2 0 1 4096 16 0)
+    (put-view t 3 0 1 8192 16 0)
+    (put-op t 4 0 6 0 1 2)
+    (put-op t 4 1 6 0 1 3)
+    (ffi-write-i32 (TextModel-m t) 12 4)
+    (put-ptrs (TextModel-m t)
+      (list (cons 2408 pool)
+            (cons 2416 (ffi-callback count-run ((pool c-ptr) (total u32) (task c-ptr) (ctx c-ptr)) -> i32))))
+    (let ((ok (and (fx= (fused-runs t pool 0) 2) (fx= (fused-runs t pool 1) 1) (fx= (fused-runs t pool 3) 1))))
+      (xfree pool)
+      ok)))
+
+;; Report one check.
+(def- text-check ((ok bool) (what str)) -> bool (!io)
+  (if ok t (progn (print-err (cat "[FAIL] text-ops: " what)) nil)))
+
+;; --text-ops mode: edge cases of the text operators, each against an independent result.
+(def- run-text-ops () -> i64 (!io !ffi)
+  (let* ((t (text-model))
+         (ok (and (text-check (dot-lengths-ok (list 0 1 3 4 7 8 9 12 15 16 17 31 33 63 64 65 201 513) 77)
+                              "binary32 dots differ from single dots")
+                  (text-check (half-ok t 40) "40-lane binary16 MATMUL batches differ from single rows")
+                  (text-check (half-ok t 44) "44-lane binary16 MATMUL batches differ from single rows")
+                  (text-check (embed-ok t) "EMBED changes a binary16 encoding")
+                  (text-check (and (no-rows-ok t 1) (no-rows-ok t 8)) "attention over no visible row")
+                  (text-check (fusion-ok t) "MATMUL fusion"))))
+    (free-all (text-parts t))
+    (if ok
+      (progn (print "[PASS] text-ops: dot tails and aliases, binary16 batches and encodings, empty attention and fusion") 0)
+      1)))
+
 ;; Print CLI usage and return exit status 2.
 (def- print-usage () -> i64 (!io)
-  (progn (print-err "usage: rt_kernel_unit --layout1 | --l2-pad | --sample <sampler_vectors.txt>") 2))
+  (progn (print-err "usage: rt_kernel_unit --layout1 | --l2-pad | --text-ops | --sample <sampler_vectors.txt>") 2))
 
-;; Entry point dispatching strictly on --layout1, --l2-pad, or --sample <path>.
+;; Entry point dispatching strictly on --layout1, --l2-pad, --text-ops, or --sample <path>.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
   (let* ((args (sys-argv))
          (n (len args)))
@@ -820,5 +1051,6 @@
         (cond
           ((equal a1 "--layout1") (if (fx= n 2) (run-layout1) (print-usage)))
           ((equal a1 "--l2-pad") (if (fx= n 2) (run-l2-pad) (print-usage)))
+          ((equal a1 "--text-ops") (if (fx= n 2) (run-text-ops) (print-usage)))
           ((equal a1 "--sample") (if (fx= n 3) (run-sample (at args 2)) (print-usage)))
           (t (print-usage)))))))

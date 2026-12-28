@@ -2721,7 +2721,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) \
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
-	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als \
+	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
 	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
@@ -2747,6 +2747,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --allow-fp-simd --out $(MLM_BUILD)/ampk_ops_vision_s.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_ops_speech_s.als --out-obj $(MLM_BUILD)/ampk_ops_speech_s.o
+	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/text/ampk_ops_text_s.als --out-obj $(MLM_BUILD)/ampk_ops_text_s.o
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
@@ -2771,7 +2773,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
-		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o \
+		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(MLM_TYPED_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/math_e10_native.o \
 		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o

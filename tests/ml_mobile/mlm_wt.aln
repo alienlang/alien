@@ -559,6 +559,11 @@
                              "--target" etgt "--file" "ext/ml_mobile/ampk_math_e10_s.als" "--out-obj" obj) minos))
       obj))
 
+  ;; Leaves that both arms link: math, piece boundaries, and the row exponential of the text operators.
+  (def- shared-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (list (math-obj tgt dir) (tc/view-obj tgt dir)
+          (tc/leaf-obj "ext/ml_mobile/text/ampk_ops_text_s.als" tgt dir (list "--allow-fp-simd"))))
+
   ;; Isolate the two implementations so mutable state cannot leak between them.
   (def- arm ((cmd (list str)) (ld str) (node str) (dir str) (mode str) (ref bool)
              (bridge str) (shared (list str)) (leaves (list str)) (old (list str)))
@@ -644,7 +649,7 @@
           (write-file tok-ref (checked (list git "cat-file" "blob" tok-leaf)))
           (write-file (cat dir "/requests") (wc/encode ps))
           (let* ((htok (if (equal host "") nil (list (tc/wt-obj "tok" host dir))))
-                 (hsh (if htok (list (math-obj host dir) (tc/view-obj host dir)) nil))
+                 (hsh (if htok (shared-objs host dir) nil))
                  (hnew (if htok (append htok (list (tc/wt-obj "whisper" host dir))) nil))
                  (href (if htok (list (ref-leaf dir host "tok" tok-ref) (ref-leaf dir host "whisper" wt-ref)) nil))
                  (a (if htok (replay cc "" "" dir "native" (list "-O2") host-bridge hsh hnew href old ps)
@@ -661,7 +666,7 @@
                                        "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--file" src "--out-obj" bridge))
                         (replay cc ld node dir "wasm32" (list "--target=wasm32" "-ffreestanding" "-Oz"
                                                              "-msimd128" "-mbulk-memory") bridge
-                                (append mem (list (math-obj wasm dir) (tc/view-obj wasm dir)))
+                                (append mem (shared-objs wasm dir))
                                 (list (tc/wt-obj "tok" wasm dir) (tc/wt-obj "whisper" wasm dir))
                                 (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)) old ps))
                       (skip "Wasm32 differential: wasm-ld or node not found"))))

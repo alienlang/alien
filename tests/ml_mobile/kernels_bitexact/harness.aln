@@ -63,7 +63,7 @@
                  (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
                                                "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
                  c2))
-           (e10r (if (fx= (at c3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c3 nil)))
+           (e10r (if (fx= (at c3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "rows" dir) (cons c3 nil)))
            (tail (append (append (cdr e10r) (list dp i8 obj al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir))) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
       (if (fx= (at (car e10r) 0) 0)
         (sh/exec-cmd (cons cc (append base (append srcs tail))) "")
@@ -228,7 +228,7 @@
            (c3 (if (fx= (at c2 0) 0)
                  (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2))
            (e10r (if (fx= (at c3 0) 0)
-                   (tc/build-e10-leaves-pfx "aarch64-none" "scalar" (sh/dirname bin) "kha64_")
+                   (tc/build-e10-leaves-pfx "aarch64-none" "rows" (sh/dirname bin) "kha64_")
                    (cons c3 nil))))
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
@@ -356,7 +356,7 @@
                                       (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir))))
            (err (cdr objs))
            (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))
-           (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
+           (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "rows" dir "khw32_") (cons err nil)))
            (lexp
              (s/split-ws
                (bytes-concat
@@ -373,8 +373,8 @@
                        " --export=hx_f16_to_f32 --export=hx_f32_to_f16 --export=hx_fmax --export=hx_fmin"
                        " --export=hx_relu --export=hx_exp_f32 --export=hx_silu_f32 --export=hx_dot_f16_f32"
                        " --export=hx_sum_f32 --export=hx_sum_sq_f32 --export=hx_sum_sq_diff_f32"
-                       " --export=hx_attn_rescale_f32 --export=ampk_rope_head_f32 --export=ampk_silu_swiglu_row_f32"
-                       " --export=ampk_store_f16_row --export=hx_quad"
+                       " --export=hx_attn_rescale_f32 --export=ampk_tx_rope_head --export=ampk_silu_swiglu_row_f32"
+                       " --export=ampk_tx_f16_row --export=hx_quad"
                        " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"
                        " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar"
                        " --export=hx_math_e10_log_f32 --export=hx_math_e10_log10_f32"

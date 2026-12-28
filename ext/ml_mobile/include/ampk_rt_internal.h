@@ -13,6 +13,9 @@
 #include "ampk_plan.h"
 #include "ampk_speech_abi.h"
 #include "ampk_validate.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 /* Raw-path FFI binding can coexist with callers declaring ampk_open_path as c-str. */
 AMPK_INTERNAL int ampk_open_path_raw(const char *path, const ampk_open_opts *opts, ampk_model **out, ampk_err *err);
 
@@ -180,12 +183,16 @@ static inline void ampk_decode_op_rec(const uint8_t *o, ampk_op_rec *r) {
     for (uint32_t k = 0u; k < 6u; k++) { r->v[k] = ampk_le32(o + AMPK_O_VIEWS + 4u * k); r->i[k] = ampk_le32(o + AMPK_O_INTS + 4u * k); }
     r->f0 = ampk_bits_f32(ampk_le32(o + AMPK_O_F32));
 }
-void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out);
+/* Typed Alien-S leaves of ampk_ops_text_s.o. Lengths count lanes, and x_ptrs holds m rows. */
+int64_t ampk_tx_view_ten(int64_t tensors, int64_t plan, int64_t weights, int64_t vid, AMPK_RW),
+    ampk_expdiff_row_f32(float *sc, float m_t, int64_t tlen),
+    ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, int64_t m, int64_t n, float *out),
+    ampk_dot_f32_4x4(const float *const w_ptrs[4], const float *const x_ptrs[4], int64_t n, float out[16]);
+static inline void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out) {
+    if (ampk_tx_view_ten((int64_t)(uintptr_t)m->tensors_sec, (int64_t)(uintptr_t)m->plan_sec, (int64_t)(uintptr_t)m->weights_base, vid, out, sizeof *out) != 0) __builtin_trap(); /* A size mismatch leaves out unset. */
+}
 static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) { ampk_ten_ref t; ampk_view_ten(m, vid, &t); return (const float *)(const void *)t.q; }
-void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);
-void ampk_dot_f16_f32_mt(const uint8_t *w_f16, const float *const *x_ptrs, size_t m, size_t n, float *out);
-void ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, size_t m, size_t n, float *out);
-void ampk_dot_f32_4x4(const float *const w_ptrs[4], const float *const x_ptrs[4], size_t n, float out[16]);
+void ampk_f16_dot_4x2(const uint8_t *w_f16, size_t w_stride, const uint8_t *const *x_ptrs, size_t n, float *out, size_t out_stride);
 int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
 int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v, uint32_t dim, float eps, uint32_t n);
@@ -262,4 +269,7 @@ AMPK_INTERNAL int64_t
     ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t), ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t),
     ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t),
     ampk_pool_e11_plan(int64_t, int64_t, int64_t, int64_t);
+#ifdef __cplusplus
+}
+#endif
 #endif /* AMPK_RT_INTERNAL_H */
