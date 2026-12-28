@@ -1,16 +1,26 @@
-;;; tools/scripts/pre_push/coauthor.aln -- Checks the `Co-authored-by:` trailers of the commits that a push introduces.
+;;; tools/scripts/pre_push/coauthor.aln -- Checks the messages of the commits that a push introduces: no blocked OSS IP, valid
+;;; `Co-authored-by:` trailers with the canonical bot identity, and one trailer block.
 ;;; Git alone decides which lines form the footer of a message, so prose that mentions the key is never a trailer. The lines
 ;;; are then judged as the raw bytes of the commit object, because Git's own output recodes, trims, unfolds and respells them.
 ;;; A commit that declares an encoding other than UTF-8 or contains a NUL byte fails, since readers may see another message.
 ;;; Each value must be `Name <local@domain>`, and no commit may give the same bytes twice. Case, aliases and identities are
 ;;; not compared. A name is UTF-8 without quotes, separators, controls, special spaces or invisible characters. An address is
 ;;; ASCII: letters, digits and `._+-` with an optional final `[bot]`, then at least two labels of letters, digits and `-`.
+;;; Git drops every trailer above the last blank line. A message fails when a paragraph made only of trailers, one of them a
+;;; co-author, review or fallback, stands above the footer with nothing but blank lines or other such paragraphs between.
+;;; A paragraph with any other line is prose, and so is a fenced example. A line of ASCII white space is blank here even when
+;;; it holds a form feed or vertical tab, for which Git would drop the whole footer.
+;;; The bot may be named in any text. Only a co-author with its login or user id must be the exact canonical identity.
+;;; The author, committer and encoding headers are searched for blocked IP too, but not a signature. An error about blocked IP
+;;; never repeats the text that it found. The caller must also keep the trailers of such a commit out of its other errors, and
+;;; those of a commit in another encoding, which Git could turn into blocked text.
 
 (module pre_push.coauthor
   (import sh :as sh)
   (import str :as s)
   (import json_scan :as scan)
-  (export coauthor-errs)
+  (import oss_hygiene.ip :as ohi)
+  (export coauthor-errs drop-hidden)
 
   ;; ASCII-lowercased copy of txt. Trailer keys ignore case, values do not.
   (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -120,6 +130,33 @@
   (def- continuation-p ((ls (list str))) -> bool
     (and (pairp ls) (fx> (len (car ls)) 0) (let ((b (at (car ls) 0))) (or (fx= b 32) (fx= b 9) (fx= b 13)))))
 
+  ;; True when txt[i] is a byte that a GitHub login may contain.
+  (def- login-byte-p ((txt str) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (len txt)) (or (alnum-p (at txt i)) (fx= (at txt i) 45))))
+
+  ;; True when lowercase txt[i..] holds the login of the bot. In a longer run of login bytes it is part of another login.
+  (def- bot-login-p ((txt str) (i i64)) -> bool
+    (let ((p (string-find txt "alienlang-bot" i)))
+      (and (fx>= p 0) (or (not (or (login-byte-p txt (fx- p 1)) (login-byte-p txt (fx+ p 13)))) (bot-login-p txt (fx+ p 13))))))
+
+  ;; True when a well-formed co-author value has the login or user id of the bot but is not its exact canonical identity. The
+  ;; user id is the number before the first plus sign of the local part, or a whole local part at GitHub's noreply domain.
+  (def- wrong-bot-p ((raw str)) -> bool
+    (let* ((v (lower raw))
+           (n (len v))
+           (lt (bytes-find-byte-in v 0 n 60))
+           (sep (bytes-find-byte-in v lt n 64))
+           (local (sub v (fx+ lt 1) sep))
+           (plus (bytes-find-byte-in local 0 (len local) 43))
+           (whole (equal (sub v sep n) "@users.noreply.github.com>"))
+           (e
+             (cond
+               ((fx>= plus 0) plus)
+               (whole (len local))
+               (t 0))))
+      (and (or (fx= (number local 0 e 373006809 0) 373006809) (bot-login-p (sub v 0 lt) 0) (bot-login-p local 0))
+           (not (equal raw " alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>")))))
+
   ;; First problem in the raw lines of one footer as #(reason raw-text), with reason "" when there is none. The raw text is
   ;; what follows the key and its colon, or the key alone when the colon is misplaced. `seen` holds the values above.
   (def- footer-err ((ls (list str)) (seen (map str bool))) -> (vec str)
@@ -132,11 +169,12 @@
           ((control-p ln 0 n) (vec "control byte:" raw))
           ((not (fx= co 14)) (vec "space before colon:" raw))
           ((or (not (s/starts-with raw " ")) (not (value-p (sub raw 1 (len raw))))) (vec "malformed value:" raw))
+          ((wrong-bot-p raw) (vec "expected the canonical bot identity" ""))
           ((has seen raw) (vec "duplicate value:" raw))
           (t (footer-err (cdr ls) (put seen raw t)))))))
 
-  ;; Raw lines of the footer of commit `sha`, as #(ok lines). Git adds one marker before the first trailer and one after the
-  ;; last, and copies everything outside them unchanged, so the text around the markers gives the exact place of the footer
+  ;; Raw lines of the footer of commit `sha` and its offset in `msg`, as #(ok lines offset). Without a footer the offset is the
+  ;; end of `msg`. Git adds one marker before the first trailer and one after the last, and copies everything outside them unchanged, so the text around the markers gives the exact place of the footer
   ;; in `msg`. A message cannot contain a marker, which names the message's own commit. Git runs outside the repository
   ;; without any configuration, as for the other trailers, so local settings cannot move or hide the footer.
   (def- footer-lines ((sha str) (msg str)) -> (vec any) !exec
@@ -147,13 +185,73 @@
                       "--where" "start" "--trailer" top "--where" "end" "--trailer" end) msg))
            (out (at p 1)) (n (len msg)) (i (s/index-of out (cat top "\n"))) (j (s/index-of out (cat end "\n"))))
       (if (or (not (fx= (at p 0) 0)) (fx< i 0) (fx< j i))
-        (vec nil nil)
+        (vec nil nil 0)
         (let* ((after (sub out (fx+ j (fx+ (len end) 1)) (len out))) (stop (fx- n (len after))))
           (cond
             ;; Without a footer Git puts both markers, after a new blank line, where one would start.
-            ((fx= j (fx+ i (fx+ (len top) 1))) (vec t nil))
-            ((and (fx<= i stop) (equal (sub out 0 i) (sub msg 0 i)) (equal after (sub msg stop n))) (vec t (s/split-char (sub msg i stop) 10)))
-            (t (vec nil nil)))))))
+            ((fx= j (fx+ i (fx+ (len top) 1))) (vec t nil n))
+            ((and (fx<= i stop) (equal (sub out 0 i) (sub msg 0 i)) (equal after (sub msg stop n))) (vec t (s/split-char (sub msg i stop) 10) i))
+            (t (vec nil nil 0)))))))
+
+  ;; True when txt contains one of `pats`.
+  (def- any-in-p ((txt str) (pats (list str))) -> bool
+    (and (pairp pats) (or (s/contains txt (car pats)) (any-in-p txt (cdr pats)))))
+
+  ;; True when x equals one of `xs`.
+  (def- one-of-p ((x str) (xs (list str))) -> bool (and (pairp xs) (or (equal x (car xs)) (one-of-p x (cdr xs)))))
+
+  ;; Lowercase keys of the trailers that must not be cut off from the footer.
+  (def- kept-keys () -> (list str) (list "co-authored-by" "reviewed-by" "provider-block-fallback"))
+
+  ;; End of the run of letters, digits and hyphens that starts at i.
+  (def- key-end ((ln str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (alnum-p (at ln i)) (fx= (at ln i) 45))) (key-end ln (fx+ i 1) n) i))
+
+  ;; Lowercase key of a line that Git accepts as a trailer, else "". Git also accepts the note that `cherry-pick -x` adds.
+  (def- trailer-key ((ln str)) -> str
+    (let* ((co (bytes-find-byte-in ln 0 (len ln) 58)) (e (key-end ln 0 (len ln))))
+      (cond
+        ((s/starts-with ln "(cherry picked from commit ") "cherry-pick")
+        ((and (fx> e 0) (fx>= co e) (blank-p ln e co)) (lower (sub ln 0 e)))
+        (t ""))))
+
+  ;; True when txt[i..n) holds only ASCII white space, form feed and vertical tab included.
+  (def- space-p ((txt str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (or (fx= (at txt i) 32) (in-p (at txt i) 9 13)) (space-p txt (fx+ i 1) n))))
+
+  ;; True when a line of white space, but not the empty end of the text, stands between the lines of a footer.
+  (def- gap-in-p ((ls (list str))) -> bool
+    (and (pairp ls) (or (and (fx> (len (car ls)) 0) (space-p (car ls) 0 (len (car ls)))) (gap-in-p (cdr ls)))))
+
+  ;; End of the run of bytes a or b that starts at i.
+  (def- run-end ((ln str) (i i64) (n i64) (a i64) (b i64)) -> i64
+    (if (and (fx< i n) (or (fx= (at ln i) a) (fx= (at ln i) b))) (run-end ln (fx+ i 1) n a b) i))
+
+  ;; Fence of the code block that is open after this line, or "". `open` is the one before it. A fence is a run of at least
+  ;; three backticks or tildes, indented or not. A run that is as long or longer, with nothing after it, closes the block.
+  (def- fence-after ((ln str) (open str)) -> str
+    (let* ((n (len ln)) (i (run-end ln 0 n 32 9)) (b (if (fx< i n) (at ln i) 0)) (e (if (or (fx= b 96) (fx= b 126)) (run-end ln i n b b) i)))
+      (cond
+        ((fx< (fx- e i) 3) open)
+        ((equal open "") (if (and (fx= b 96) (fx>= (bytes-find-byte-in ln e n 96) 0)) "" (sub ln i e)))
+        ((and (s/starts-with (sub ln i e) open) (space-p ln e n)) "")
+        (t open))))
+
+  ;; True when `ls` ends in paragraphs of trailers and one of these has a key of `kept-keys`. `st` is the place of the line:
+  ;; 'title until the first blank line, 'gap between paragraphs, 'trailers or 'prose. `hit` is true once such a key was seen
+  ;; since the last prose. Git skips comment lines, and an indented line continues a trailer. The line that closes the code
+  ;; block `open` makes everything since its first line prose. A block that is never closed changes nothing.
+  (def- split-p ((ls (list str)) (st sym) (hit bool) (open str)) -> bool
+    (if (null ls)
+      hit
+      (let* ((ln (car ls)) (key (trailer-key ln)) (more (and (eq st 'trailers) (continuation-p ls))) (next (if (and more (equal open "")) "" (fence-after ln open))))
+        (cond
+          ((and (equal next "") (not (equal open ""))) (split-p (cdr ls) 'prose nil ""))
+          ((space-p ln 0 (len ln)) (split-p (cdr ls) 'gap hit next))
+          ((or (eq st 'title) (eq st 'prose) (s/starts-with ln "#")) (split-p (cdr ls) st hit next))
+          ((not (equal key "")) (split-p (cdr ls) 'trailers (or hit (one-of-p key (kept-keys))) next))
+          (more (split-p (cdr ls) st hit next))
+          (t (split-p (cdr ls) 'prose nil next))))))
 
   ;; First `encoding` header that is not UTF-8, or "". Lines of a signature or a merged tag start with a space.
   (def- foreign-encoding ((hs (list str))) -> str
@@ -162,15 +260,36 @@
       ((and (s/starts-with (car hs) "encoding ") (not (equal (lower (car hs)) "encoding utf-8"))) (sub (car hs) 8 (len (car hs))))
       (t (foreign-encoding (cdr hs)))))
 
-  ;; Problem of one raw commit object, as #(reason raw-text). Only a message that contains the key costs a Git call.
-  (def- object-err ((sha str) (obj str)) -> (vec str) !exec
-    (let* ((n (len obj)) (h (s/index-of obj "\n\n")) (enc (foreign-encoding (s/split-char (if (fx< h 0) obj (sub obj 0 h)) 10)))
+  ;; Error about the trailers of a message, or "". Only a message that contains one of `kept-keys` costs a Git call.
+  (def- message-err ((sha str) (msg str)) -> str !exec
+    (if (not (any-in-p (lower msg) (kept-keys)))
+      ""
+      (let* ((f (footer-lines sha msg)) (e (if (at f 0) (footer-err (at f 1) (make-map)) (vec "cannot locate the footer" ""))))
+        (cond
+          ((not (equal (at e 0) "")) (commit-err sha (at e 0) (at e 1)))
+          ((or (gap-in-p (at f 1)) (split-p (s/split-char (sub msg 0 (at f 2)) 10) 'title nil "")) (cat "commit " sha ": blank line splits the trailer block"))
+          (t "")))))
+
+  ;; True when txt holds a blocked token or host, or `leak-p` finds a home path or another blocked string.
+  (def- blocked-p ((txt str) (leak-p (fn (str) bool))) -> bool (or (leak-p txt) (ohi/ohi-has-blocked-name-p txt)))
+
+  ;; Name of the first author, committer or encoding header that holds blocked text, or "". A line of a signature starts with a space.
+  (def- blocked-header ((hs (list str)) (leak-p (fn (str) bool))) -> str
+    (if (null hs)
+      ""
+      (let* ((ln (car hs)) (key (sub ln 0 (key-end ln 0 (len ln)))))
+        (if (and (one-of-p key (list "author" "committer" "encoding")) (blocked-p ln leak-p)) key (blocked-header (cdr hs) leak-p)))))
+
+  ;; Error of one raw commit object, or "", as #(error hide). `hide` means that no other error may show its trailers.
+  (def- object-err ((sha str) (obj str) (leak-p (fn (str) bool))) -> (vec any) !exec
+    (let* ((n (len obj)) (h (s/index-of obj "\n\n")) (hs (s/split-char (if (fx< h 0) obj (sub obj 0 h)) 10)) (enc (foreign-encoding hs)) (bad (blocked-header hs leak-p))
            (body (if (fx< h 0) "" (sub obj (fx+ h 2) n))) (msg (if (s/ends-with body "\n") body (cat body "\n"))))
       (cond
-        ((not (equal enc "")) (vec "commit encoding is not UTF-8:" enc))
-        ((fx>= (bytes-find-byte-in obj 0 n 0) 0) (vec "NUL byte in the commit" ""))
-        ((not (s/contains (lower msg) "co-authored-by")) (vec "" ""))
-        (t (let ((f (footer-lines sha msg))) (if (at f 0) (footer-err (at f 1) (make-map)) (vec "cannot locate the footer" "")))))))
+        ((not (equal bad "")) (vec (cat "commit " sha ": commit " bad " contains blocked OSS IP") t))
+        ((blocked-p msg leak-p) (vec (cat "commit " sha ": commit message contains blocked OSS IP") t))
+        ((not (equal enc "")) (vec (commit-err sha "commit encoding is not UTF-8:" enc) t))
+        ((fx>= (bytes-find-byte-in obj 0 n 0) 0) (vec (commit-err sha "NUL byte in the commit" "") nil))
+        (t (vec (message-err sha msg) nil)))))
 
   ;; Decimal number in txt[i..n), or -1 when there is none or it exceeds `most`.
   (def- number ((txt str) (i i64) (n i64) (most i64) (acc i64)) -> i64
@@ -181,27 +300,33 @@
       (t -1)))
 
   ;; Add at most one error for each commit of `shas`. `out` must hold exactly one `<sha> commit <size> LF <bytes> LF` record for
-  ;; each of them, in the same order. Anything else ends the check with an error.
-  (def- check-objects ((shas (list str)) (out str) (pos i64) (errs (list str))) -> (list str) !exec
+  ;; each of them, in the same order. Anything else ends the check with an error. The result is #(errors hidden-commits).
+  (def- check-objects ((shas (list str)) (out str) (pos i64) (leak-p (fn (str) bool)) (errs (list str)) (hid (map str bool))) -> (vec any) !exec
     (let ((n (len out)))
       (if (null shas)
-        (if (fx= pos n) errs (cons "Co-authored-by: unexpected data after the commits (fail-closed)" errs))
+        (vec (if (fx= pos n) errs (cons "Co-authored-by: unexpected data after the commits (fail-closed)" errs)) hid)
         (let* ((sha (car shas)) (nl (bytes-find-byte-in out pos n 10)) (pre (cat sha " commit ")) (d (fx+ pos (len pre)))
                (size (if (and (fx> nl d) (equal (sub out pos d) pre)) (number out d nl (fx- n nl) 0) -1)) (end (fx+ (fx+ nl 1) size)))
           (if (or (fx< size 0) (fx>= end n) (not (fx= (at out end) 10)))
-            (cons (commit-err sha "cannot read the commit" "") errs)
-            (let ((e (object-err sha (sub out (fx+ nl 1) end))))
-              (check-objects (cdr shas) out (fx+ end 1) (if (equal (at e 0) "") errs (cons (commit-err sha (at e 0) (at e 1)) errs)))))))))
+            (vec (cons (commit-err sha "cannot read the commit" "") errs) hid)
+            (let ((e (object-err sha (sub out (fx+ nl 1) end) leak-p)))
+              (check-objects (cdr shas) out (fx+ end 1) leak-p (if (equal (at e 0) "") errs (cons (at e 0) errs)) (if (at e 1) (put hid sha t) hid))))))))
 
   ;; Run Git in the repository on the real objects, without replace refs, grafts or settings passed in the environment.
   (def- git ((args (list str)) (input str)) -> (vec any) !exec
     (sh/exec-env (list (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_NO_REPLACE_OBJECTS" "1") (cons "GIT_GRAFT_FILE" "/dev/null"))
                  (append (list "git" "-c" "core.hooksPath=/dev/null") args) input))
 
-  ;; Errors of every commit in the `git rev-list` revision arguments `range`, added to `errs`.
-  (def coauthor-errs ((range (list str)) (errs (list str))) -> (list str) !exec
+  ;; `m` without the commits in `hid`.
+  (def drop-hidden ((m (map str (list str))) (hid (map str bool))) -> (map str (list str))
+    (map-fold (lambda ((a (map str (list str))) (sha str) (_v bool)) -> (map str (list str)) (del a sha)) m hid))
+
+  ;; Errors of every commit in the `git rev-list` revision arguments `range`, added to `errs`, as #(errors hidden-commits). No
+  ;; other error may show the trailers of a hidden commit, and each one has an error here. The caller may leave out what
+  ;; main already has, but not after a push: main then holds the new commits too, and no commit would be checked.
+  (def coauthor-errs ((range (list str)) (leak-p (fn (str) bool)) (errs (list str))) -> (vec any) !exec
     (let* ((l (git (cons "rev-list" (append range (list "--"))) "")) (shas (s/split-lines (at l 1)))
            (r (if (and (fx= (at l 0) 0) (pairp shas)) (git (list "cat-file" "--batch") (at l 1)) l)))
       (if (fx= (at r 0) 0)
-        (check-objects shas (if (pairp shas) (at r 1) "") 0 errs)
-        (cons "Co-authored-by: cannot read the commits (fail-closed)" errs)))))
+        (check-objects shas (if (pairp shas) (at r 1) "") 0 leak-p errs (make-map))
+        (vec (cons "Co-authored-by: cannot read the commits (fail-closed)" errs) (make-map))))))
