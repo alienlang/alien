@@ -44,16 +44,19 @@
           (cons "aa_platform_ops" (list (cons "user" 0) (cons "get_xrun_count" 56) (cons "SIZEOF" 64)))
           (cons "aa_manager" (list (cons "stats" 72) (cons "last_info" 168) (cons "active_stream" 216) (cons "SIZEOF" 288)))))
 
-  ;; System records, which have no header on every host. The emulated and SDK lanes exercise them.
-  ;; Darwin and glibc place sa_flags differently, AudioBufferList holds its buffers inline, and arm64
-  ;; Darwin's mcontext starts with a 16-byte __es.
+  ;; System records, which have no header on every host. The emulated and SDK lanes exercise them. Only
+  ;; sa_flags moves between the Darwin and glibc sigaction, so sa_sigaction has one row. AudioBufferList
+  ;; holds its buffers inline, and arm64 Darwin's mcontext starts with a 16-byte __es. The stand-in SDK's
+  ;; ucontext holds only a pointer to `{ __fp, __pc }`.
   (def- system-records () -> (list (pair str (list (pair str i64))))
     (list (cons "timespec" (list (cons "tv_sec" 0) (cons "tv_nsec" 8)))
           (cons "itimerval" (list (cons "it_interval.tv_usec" 8) (cons "it_value.tv_usec" 24) (cons "SIZEOF" 32)))
           (cons "darwin_sigaction" (list (cons "sa_sigaction" 0) (cons "sa_flags" 12)))
-          (cons "glibc_sigaction" (list (cons "sa_sigaction" 0) (cons "sa_flags" 136)))
+          (cons "glibc_sigaction" (list (cons "sa_flags" 136)))
           (cons "darwin_ucontext" (list (cons "uc_mcontext" 48)))
           (cons "darwin_mcontext" (list (cons "__ss.__fp" 248) (cons "__ss.__pc" 272)))
+          (cons "stub_ucontext" (list (cons "uc_mcontext" 0)))
+          (cons "stub_mcontext" (list (cons "__ss.__fp" 0) (cons "__ss.__pc" 8)))
           (cons "AudioTimeStamp" (list (cons "mFlags" 56) (cons "SIZEOF" 64)))
           (cons "AudioBufferList" (list (cons "mNumberBuffers" 0) (cons "mBuffers" 8)))))
 

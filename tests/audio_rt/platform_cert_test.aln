@@ -11,8 +11,9 @@
 ;;; of the C shim headers, and the decoded Mach-O boundary against the ELF one.
 ;;; The Apple objects get Mach-O symbol closure checks without Xcode. QEMU executes the Apple paths
 ;;; against a stand-in SDK (tests/audio_rt/apple/apple_sdk_stub.aln), and the Android callback with
-;;; direct NEON kernels. Planted ABI, FPCR/FPSR, backtrace and render faults must fail. The stand-in SDK has its own temporary directory, so an export never
-;;; contains it. tests/audio_rt/apple/a64_smoke_leaf_s_test.aln covers the smoke leaves.
+;;; direct NEON kernels. Planted ABI, FPCR/FPSR, backtrace and render faults must fail, and the C build
+;;; flags must reserve x18. The stand-in SDK has its own temporary directory, so an export never contains
+;;; it. tests/audio_rt/apple/a64_smoke_leaf_s_test.aln covers the smoke leaves.
 ;;; Missing optional SDKs report explicit `[SKIP]` lines; prints `0` on pass.
 ;;; Optional CLI mode (when invoked directly via `alien-run` or `ALIEN_ADSP_CERT_BUNDLE=<dir>`):
 ;;; exports the audited objects, C11 fallbacks, headers, golden 512-frame `audio_rt.sched` refs, and
@@ -149,83 +150,88 @@
     ((res/Ok bs) (progn (write-file path bs) 0))
     ((res/Err m) (progn (print-err (cat "[FAIL] " lbl ": " m)) 1))))
 
+;; Add up the failure counts of a list of checks.
+(def- total ((counts (list i64))) -> i64
+  (if (null counts) 0 (fx+ (car counts) (total (cdr counts)))))
+
 ;; Emit audited Mach-O (macOS, iOS, iOS-Sim), audited Android ELF64, and C11 `.c`/`.h` for `p` into `dir`.
 ;; Returns 0 on success or positive error count on any audit/emit failure.
 (def- emit-one-kernel ((dir str) (p sc/Program)) -> i64 (!io !fs)
   (let* ((nm (ir/kernel-name (sc/program-kernel p)))
-         (e1 (write-res (cat "emit-a64-elf(" nm ")") (sh/path-join dir (cat nm "_android.o")) (ea/emit-a64-elf p)))
-         (e2 (write-res (cat "emit-a64-macho macos(" nm ")") (sh/path-join dir (cat nm "_macos.o")) (ea/emit-a64-macho p (om/PLAT-MACOS))))
-         (e3 (write-res (cat "emit-a64-macho ios(" nm ")") (sh/path-join dir (cat nm "_ios.o")) (ea/emit-a64-macho p (om/PLAT-IOS))))
-         (e4 (write-res (cat "emit-a64-macho iossim(" nm ")") (sh/path-join dir (cat nm "_iossim.o")) (ea/emit-a64-macho p (om/PLAT-IOSSIM))))
-         (e5 (write-res (cat "emit-c11(" nm ")") (sh/path-join dir (cat nm ".c")) (c11/emit-c11 p)))
-         (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
-    (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
+         (emit (lambda ((suffix str) (r (res/Result str str))) -> i64
+                 (write-res (cat "emit " nm suffix) (sh/path-join dir (cat nm suffix)) r))))
+    (total (list (emit "_android.o" (ea/emit-a64-elf p))
+                 (emit "_macos.o" (ea/emit-a64-macho p (om/PLAT-MACOS)))
+                 (emit "_ios.o" (ea/emit-a64-macho p (om/PLAT-IOS)))
+                 (emit "_iossim.o" (ea/emit-a64-macho p (om/PLAT-IOSSIM)))
+                 (emit ".c" (c11/emit-c11 p))
+                 (emit ".h" (c11/emit-c11-header p))))))
 
-;; Compile Typed Alien-S leaf modules for the Android API-29 and Apple platform checks.
-;; Each compile also generates the module header with `--emit-header` in `dir`, which every Android and
-;; Apple C compile below already has on its include path. The header text is the same on all of these
-;; little-endian targets, and the compiles here are sequential, so one copy per module is enough.
-(def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((ab (sh/path-join root "build/alien"))
-         (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
-         (s2 (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
-         (s3 (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
-         (s4 (sh/path-join root "tests/audio_rt/compiler/a64_smoke_s.aln"))
-         (state (sh/path-join root "tests/audio_rt/bridges/a64_smoke_state.als"))
-         (host (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
-         (core (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
-         (s5 (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"))
-         (duplex (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
-         (ncore (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln"))
-         (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
-                 (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                                               (append (cond ((equal src s4) (append (list "--allow-fp-simd" "--emit-struct-defs") extra))
-                                                             ((equal src state) (cons "--allow-static-mut" extra))
-                                                             ((or (equal src s2) (equal src host) (equal src ncore)) (cons "--allow-fp-simd" extra))
-                                                             (t extra))
-                                                       (list "--file" src "--out-obj" out
-                                                             "--emit-header"
-                                                             (sh/path-join dir (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "")))
-                   (if (fx= (at r 0) 0) 0
-                     (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
-         (e1 (fx+ (fx+ (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o")) (run1 ncore "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_core_leaf_s_android.o")))
-                       (run1 s2 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_shim_leaf_s_android.o")))
-                  (fx+ (run1 s3 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_interpose_s_android.o"))
-                       (fx+ (fx+ (run1 s4 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "a64_smoke_s_android.o"))
-                               (run1 state "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "a64_smoke_state_android.o")))
-                            (run1 s5 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))))))
-         (e2 (fx+ (fx+ (run1 s1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o")) (run1 ncore "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_core_leaf_s_macos.o")))
-                  (fx+ (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))
-                       (fx+ (fx+ (run1 s4 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "a64_smoke_s_macos.o"))
-                               (run1 state "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "a64_smoke_state_macos.o")))
-                            (run1 core "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_macos.o"))))))
-         (e3 (fx+ (fx+ (run1 s1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o")) (run1 ncore "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_core_leaf_s_ios.o")))
-                  (fx+ (run1 s2 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_ios.o"))
-                       (fx+ (fx+ (run1 s4 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_ios.o"))
-                               (run1 state "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_state_ios.o")))
-                            (run1 core "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_ios.o"))))))
-         (e4 (fx+ (fx+ (run1 s1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o")) (run1 ncore "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_core_leaf_s_iossim.o")))
-                  (fx+ (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o"))
-                       (fx+ (fx+ (run1 s4 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_s_iossim.o"))
-                               (run1 state "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "a64_smoke_state_iossim.o")))
-                            (run1 core "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_core_leaf_s_iossim.o"))))))
-         (e5 (run1 duplex "aarch64-apple-darwin" (list "--minos" "14.0")
-                   (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o"))))
-    (fx+ (fx+ (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5)))) (fx+ (emit-android-host-leaf root dir) (fx+ (emit-smoke-abi dir) (check-shim-layouts root))))
-         (fx+ (run1 host "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_coreaudio_host_leaf_macos.o"))
-              (fx+ (run1 host "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_host_leaf_ios.o"))
-                   (run1 host "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_coreaudio_host_leaf_iossim.o")))))))
+;; Compile the Typed Alien-S module `src` to `out` and generate its C header next to the object. Every C
+;; compile below has that directory on its include path. The header text is the same on all of these
+;; little-endian targets, and the compiles are sequential, so one copy per module is enough.
+(def- compile-leaf ((root str) (tgt str) (options (list str)) (src str) (out str)) -> i64 (!io !exec)
+  (let* ((name (sh/basename src))
+         (header (sh/path-join (sh/dirname out) (cat (sub name 0 (fx- (len name) 3)) "h")))
+         (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
+                      ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
+                      ((member name (list "adsp_shim_leaf_s.aln" "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln"))
+                       (list "--allow-fp-simd"))
+                      (t nil)))
+         (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
+                                 flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header)) "")))
+    (if (fx= (at r 0) 0) 0
+      (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1))))
+
+;; Compile each of `srcs` to `<dir>/<module>_<tag>.o` and return the number of failures.
+(def- emit-leaves ((root str) (dir str) (tgt str) (options (list str)) (tag str) (srcs (list str))) -> i64 (!io !exec)
+  (if (null srcs) 0
+    (let ((name (sh/basename (car srcs))))
+      (fx+ (compile-leaf root tgt options (car srcs) (sh/path-join dir (cat (sub name 0 (fx- (len name) 4)) "_" tag ".o")))
+           (emit-leaves root dir tgt options tag (cdr srcs))))))
+
+;; Leaf modules of the native gate.
+(def- gate-leaves () -> (list str)
+  (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+;; The smoke leaves, then the sampler record of the backtrace checks.
+(def- smoke-leaf () -> str "tests/audio_rt/compiler/a64_smoke_s.aln")
+(def- smoke-state () -> str "tests/audio_rt/bridges/a64_smoke_state.als")
+
+;; Leaf module of the AAudio adapter's core, then those of the CoreAudio adapter's core and host.
+(def- aaudio-core-leaf () -> str "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln")
+(def- coreaudio-core-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln")
+(def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln")
+
+;; Compile the Typed Alien-S leaf modules for the Android API-29 and Apple platform checks.
+(def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
+  (let ((apple (lambda ((tgt str) (minos str) (tag str)) -> i64
+                 (fx+ (emit-leaves root dir tgt (list "--minos" minos) tag
+                                   (append (gate-leaves) (list (smoke-leaf) (smoke-state) (coreaudio-core-leaf))))
+                      (compile-leaf root tgt (list "--minos" minos) (coreaudio-host-leaf)
+                                    (sh/path-join dir (cat "adsp_coreaudio_host_leaf_" tag ".o")))))))
+    (total (list (emit-leaves root dir "aarch64-linux-android" (list "--android-api" "29") "android"
+                              (append (gate-leaves)
+                                      (list (smoke-leaf) (smoke-state) "ext/audio_rt/native/adsp_interpose_s.aln" (aaudio-core-leaf)
+                                            "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln")))
+                 (apple "aarch64-apple-darwin" "14.0" "macos")
+                 (apple "aarch64-apple-ios" "17.0" "ios")
+                 (apple "aarch64-apple-ios-sim" "17.0" "iossim")
+                 (compile-leaf root "aarch64-apple-darwin" (list "--minos" "14.0") "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
+                               (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o"))))))
+
+;; The smoke driver's machine boundary object for platform `tag`.
+(def- boundary-path ((dir str) (tag str)) -> str (sh/path-join dir (cat "a64_smoke_abi_" tag ".o")))
 
 ;; Emit the smoke driver's machine boundary for each shipped platform, decode the Mach-O ones, and
 ;; require that the generated header of a64_smoke_s.aln has every record offset the code uses.
 (def- emit-smoke-abi ((dir str)) -> i64 (!io !fs !fs-ro)
-  (let* ((path (lambda ((tag str)) -> str (sh/path-join dir (cat "a64_smoke_abi_" tag ".o"))))
+  (let* ((path (lambda ((tag str)) -> str (boundary-path dir tag)))
          (apple (lambda ((tag str) (plat i64)) -> i64
                   (write-res (cat "smoke boundary " tag) (path tag) (abi/emit-macho plat (abi/darwin-context) (abi/no-fault)))))
          (header (read-file (sh/path-join dir "a64_smoke_s.h")))
          (pin (pin-fault (layout/leaf-records) (lambda ((rec str) (field str)) -> str (define-value header rec field))))
-         (written (fx+ (write-res "smoke boundary android" (path "android") (abi/emit-elf (abi/darwin-context) (abi/no-fault)))
-                       (fx+ (apple "macos" (om/PLAT-MACOS)) (fx+ (apple "ios" (om/PLAT-IOS)) (apple "iossim" (om/PLAT-IOSSIM)))))))
+         (written (total (list (write-res "smoke boundary android" (path "android") (abi/emit-elf (abi/darwin-context) (abi/no-fault)))
+                               (apple "macos" (om/PLAT-MACOS)) (apple "ios" (om/PLAT-IOS)) (apple "iossim" (om/PLAT-IOSSIM))))))
     (cond ((not (equal pin "")) (print-err (cat "[FAIL] a64_smoke_s.h: " pin)) (fx+ written 1))
           ((fx> written 0) written)
           (t (check-macho-boundaries (read-file (path "android")) (list (path "macos") (path "ios") (path "iossim")))))))
@@ -313,12 +319,35 @@
                        ((equal (od/decsym-sec-name y) "__TEXT,__text") "T ") (t "? "))))
       (cons (cat kind (od/decsym-name y)) (symbol-rows (cdr syms))))))
 
-;; One "offset kind name" row per relocation, where kind says whether it is the pc-relative ADRP.
-(def- reloc-rows ((prefix str) (rels (list od/DecReloc))) -> (list str)
+;; One "offset kind length name" row per relocation. The kind is "page" for a pc-relative relocation of
+;; type `page` and "add" for an absolute one of type `add`. Any other type or pc-relative bit stays raw, and
+;; since ELF and Mach-O number their types differently, such a row matches no row of the other format.
+(def- reloc-rows ((prefix str) (page i64) (add i64) (rels (list od/DecReloc))) -> (list str)
   (if (null rels) nil
-    (let ((x (car rels)))
-      (cons (cat (str (od/decreloc-offset x)) (if (od/decreloc-pcrel x) " page " " offset ") prefix (od/decreloc-sym-name x))
-            (reloc-rows prefix (cdr rels))))))
+    (let* ((x (car rels)) (rtype (od/decreloc-rtype x)) (pcrel (od/decreloc-pcrel x))
+           (kind (cond ((and pcrel (fx= rtype page)) "page")
+                       ((and (not pcrel) (fx= rtype add)) "add")
+                       (t (cat "type " (str rtype) (if pcrel " pc-relative" " absolute"))))))
+      (cons (cat (str (od/decreloc-offset x)) " " kind " " (str (fxshl 1 (od/decreloc-rlen x))) " " prefix (od/decreloc-sym-name x))
+            (reloc-rows prefix page add (cdr rels))))))
+
+;; First relocation that is outside text section `text`, has an addend, or patches an offset that is already
+;; in `seen`, or "". The code needs none of these, and `reloc-rows` does not show them.
+(def- reloc-table-fault ((text str) (rels (list od/DecReloc)) (seen (map i64 bool))) -> str
+  (if (null rels) ""
+    (let* ((x (car rels)) (off (od/decreloc-offset x)))
+      (cond ((not (equal (od/decreloc-sec-name x) text)) (cat "relocation in " (od/decreloc-sec-name x) ", not " text))
+            ((not (fx= (od/decreloc-addend x) 0)) (cat "relocation addend " (str (od/decreloc-addend x))))
+            ((map-has seen off) (cat "two relocations at byte " (str off)))
+            (t (reloc-table-fault text (cdr rels) (map-put seen off t)))))))
+
+;; First row of `got` that differs from its row in `want`, or "" when the sorted lists are equal.
+(def- first-row-diff ((got (list str)) (want (list str))) -> str
+  (cond ((and (null got) (null want)) "")
+        ((null got) (cat "no relocation for " (car want)))
+        ((null want) (cat "extra relocation " (car got)))
+        ((equal (car got) (car want)) (first-row-diff (cdr got) (cdr want)))
+        (t (cat "relocation " (car got) ", not " (car want)))))
 
 ;; Offset of the text symbol `name`, or past any text when it is absent.
 (def- symbol-offset ((syms (list od/DecSym)) (name str)) -> i64
@@ -326,24 +355,22 @@
         ((equal (od/decsym-name (car syms)) name) (od/decsym-offset (car syms)))
         (t (symbol-offset (cdr syms) name))))
 
-;; Decode from byte `o` to the store of x29 and x30, whose next instruction must point x29 at that pair
-;; so a stack walk can follow it. Returns "" or the fault.
+;; Require that the function at byte `o` starts with `stp x29, x30, [sp, #-n]!` and `mov x29, sp`, so that a
+;; stack walk can follow its frame record. No branch or return can come before the first two instructions,
+;; so none can skip them. Returns "" or the fault.
 (def- frame-record-fault ((text str) (o i64)) -> str
   (if (fx> (fx+ o 8) (len text)) "no frame record"
-    (match (dec/decode-a64-word (oc/read-u32-le text o))
-      ((dec/AIPair is-load is-fp wb r1 r2 rn off)
-       (if (or is-load is-fp (not (and (fx= r1 29) (fx= r2 30) (fx= rn (enc/REG-SP))))) (frame-record-fault text (fx+ o 4))
-         (match (dec/decode-a64-word (oc/read-u32-le text (fx+ o 4)))
-           ((dec/AIAddSubImm sf op flags rd base imm shift)
-            (if (and (fx= sf 1) (fx= op 0) (fx= flags 0) (fx= rd 29) (fx= base (enc/REG-SP)) (fx= shift 0)
-                     (fx= imm (if (fx= wb 0) off 0)))
-              "" (cat "x29 is set to sp + " (str imm) ", not to the frame record")))
-           (_ "x29 is not set after the frame record is stored"))))
-      (_ (frame-record-fault text (fx+ o 4))))))
+    (let ((store (oc/read-u32-le text o)))
+      (match (dec/decode-a64-word store)
+        ((dec/AIPair _ _ _ _ _ _ off)
+         (cond ((or (fx>= off 0) (not (fx= store (enc/enc-stp-pre 29 30 (enc/REG-SP) off)))) "no frame record at entry")
+               ((fx= (oc/read-u32-le text (fx+ o 4)) (enc/enc-add-imm 1 29 (enc/REG-SP) 0 0)) "")
+               (t "x29 is not set to the frame record")))
+        (_ "no frame record at entry")))))
 
 ;; Decode the Mach-O boundary `obj` and require: symbols and LC_DYSYMTAB in the order the linker needs
-;; (6 defined externals, then 74 undefined), an empty __TEXT,__const, a reachable frame record in both
-;; framed functions, and the instructions and relocation targets of the ELF boundary, which QEMU runs.
+;; (6 defined externals, then 74 undefined), an empty __TEXT,__const, a frame record at the entry of both
+;; framed functions, and the instructions and relocations of the ELF boundary, which QEMU runs.
 (def- macho-boundary-fault ((obj str) (elf str)) -> str
   (match (od/decode-macho64-reloc obj)
     ((res/Err m) m)
@@ -354,52 +381,127 @@
         (let* ((syms (od/decobj-syms d)) (text (od/decobj-text d))
                (range (lambda ((i i64)) -> i64 (oc/read-u32-le obj (fx+ 320 (fx* 4 i)))))
                (ranges (list (range 0) (range 1) (range 2) (range 3) (range 4) (range 5)))
-               (frame (lambda ((name str)) -> str (frame-record-fault text (symbol-offset syms name)))))
+               ;; ARM64_RELOC_PAGE21 and PAGEOFF12 are the Mach-O names of the two ELF types.
+               (reloc (first-row-diff (s/sort-strings (reloc-rows "" 3 4 (od/decobj-rels d)))
+                                      (s/sort-strings (reloc-rows "_" (oe/R-AARCH64-ADR-PREL-PG-HI21) (oe/R-AARCH64-ADD-ABS-LO12-NC)
+                                                                  (od/decobj-rels e)))))
+               (table (reloc-table-fault "__TEXT,__text" (od/decobj-rels d) (map)))
+               (elf-table (reloc-table-fault ".text" (od/decobj-rels e) (map)))
+               (frame (lambda ((name str)) -> str
+                        (let ((bad (frame-record-fault text (symbol-offset syms (cat "_" name)))))
+                          (if (equal bad "") "" (cat name ": " bad)))))
+               (call-frame (frame "adsp_a64_smoke_call")))
           (cond ((not (od/decobj-dysym-ok d)) (cat "LC_DYSYMTAB ranges " (str ranges)))
                 ((not (equal ranges (list 0 0 0 6 6 74))) (cat "LC_DYSYMTAB ranges " (str ranges)))
                 ((not (equal (symbol-rows syms) (prefix-all "T _" (boundary-exports) (prefix-all "U _" (abi/imports) nil))))
                  "symbol order")
                 ((not (equal (od/decobj-rodata d) "")) "__TEXT,__const has bytes but no symbol")
                 ((not (equal text (od/decobj-text e))) "instructions differ from the ELF boundary")
-                ((not (equal (s/sort-strings (reloc-rows "" (od/decobj-rels d))) (s/sort-strings (reloc-rows "_" (od/decobj-rels e)))))
-                 "relocations differ from the ELF boundary")
-                ((not (equal (frame "_adsp_a64_smoke_call") "")) (cat "adsp_a64_smoke_call: " (frame "_adsp_a64_smoke_call")))
-                (t (frame "_adsp_a64_smoke_bt_run")))))))))
+                ((not (equal table "")) table)
+                ((not (equal elf-table "")) (cat "ELF " elf-table))
+                ((not (equal reloc "")) reloc)
+                ((not (equal call-frame "")) call-frame)
+                (t (frame "adsp_a64_smoke_bt_run")))))))))
 
 ;; Little-endian bytes of `vals`, four per word.
 (def- word-bytes ((vals (list i64)) (out !strbuf)) -> str
   (if (null vals) (strbuf-to-str out) (word-bytes (cdr vals) (oc/push-u32! out (car vals)))))
 
-;; Audit each Mach-O boundary against the ELF one. An object with the undefined symbols first, and a
-;; prologue that leaves x29 at the saved x19, must both be refused.
+;; `obj` with the little-endian words from byte `off` on replaced by `vals`.
+(def- set-words ((obj str) (off i64) (vals (list i64))) -> str
+  (let ((new (word-bytes vals (strbuf-new 24))))
+    (cat (sub obj 0 off) new (sub obj (fx+ off (len new)) (len obj)))))
+
+;; `obj` with `delta` added to the little-endian word at byte `off`.
+(def- bump-word ((obj str) (off i64) (delta i64)) -> str
+  (set-words obj off (list (fx+ (oc/read-u32-le obj off) delta))))
+
+;; The decoded object, which `macho-boundary-fault` has already accepted.
+(def- decoded ((r (res/Result od/DecObj str))) -> od/DecObj
+  (match r ((res/Ok d) d) ((res/Err m) (error m))))
+
+;; Index of section `name`, counted from `i`.
+(def- section-index ((secs (list od/DecSec)) (name str) (i i64)) -> i64
+  (cond ((null secs) (error (cat "no section " name)))
+        ((equal (od/decsec-name (car secs)) name) i)
+        (t (section-index (cdr secs) name (fx+ i 1)))))
+
+;; Label of the first `(label fault want)` row whose fault is not the wanted one, or "".
+(def- first-missed-fault ((rows (list (vec str)))) -> str
+  (cond ((null rows) "")
+        ((equal (at (car rows) 1) (at (car rows) 2)) (first-missed-fault (cdr rows)))
+        (t (cat (at (car rows) 0) ": " (at (car rows) 1)))))
+
+;; Planted faults in the symbols and relocations that the boundary audit must refuse: undefined symbols listed
+;; first, a wrong type or length in the first Mach-O relocation (its flags are the high byte of its second
+;; word), an ELF addend, a relocation table that applies to the constants, and a repeated offset.
+(def- reloc-audit-faults ((obj str) (elf str)) -> (list (vec str))
+  (let* ((old (set-words obj 320 (list 0 0 74 6 0 74)))
+         (first (oc/read-u32-le obj 160))
+         (flags (lambda ((delta i64)) -> str (macho-boundary-fault (bump-word obj (fx+ first 4) delta) elf)))
+         (row (lambda ((kind str)) -> str (cat (str (oc/read-u32-le obj first)) " " kind " _adsp_s_smoke_bt_sample")))
+         (macho (lambda ((at-off i64) (vals (list i64))) -> str (macho-boundary-fault (set-words obj at-off vals) elf)))
+         (in-elf (lambda ((at-off i64) (vals (list i64))) -> str (macho-boundary-fault obj (set-words elf at-off vals))))
+         (secs (od/decobj-secs (decoded (od/decode-elf64-reloc elf))))
+         (header (fx+ (oc/read-u32-le elf 40) (fx* 64 (section-index secs ".rela.text" 0))))
+         (rela (oc/read-u32-le elf (fx+ header 24)))
+         (twice (lambda ((o i64)) -> str (cat "two relocations at byte " (str o)))))
+    (list (vec "undefined symbols before the defined ones" (macho-boundary-fault old elf) "LC_DYSYMTAB ranges (0 0 74 6 0 74)")
+          (vec "GOT relocation type" (flags 536870912) (cat "relocation " (row "type 6 absolute 4") ", not " (row "add 4")))
+          (vec "8-byte relocation length" (flags 33554432) (cat "relocation " (row "add 8") ", not " (row "add 4")))
+          (vec "ELF addend" (in-elf (fx+ rela 16) (list 4096)) "ELF relocation addend 4096")
+          (vec "ELF relocations of the constants" (in-elf (fx+ header 44) (list (section-index secs ".rodata" 0)))
+               "ELF relocation in .rodata, not .text")
+          ;; The section headers of __TEXT,__text and __TEXT,__const start at 104 and 184.
+          (vec "Mach-O relocations of the constants"
+               (macho-boundary-fault (set-words (set-words obj 240 (list first (oc/read-u32-le obj 164))) 160 (list 0 0)) elf)
+               "relocation in __TEXT,__const, not __TEXT,__text")
+          (vec "repeated ELF offset" (in-elf (fx+ rela 24) (list (oc/read-u32-le elf rela)))
+               (cat "ELF " (twice (oc/read-u32-le elf rela))))
+          (vec "repeated Mach-O offset" (macho (fx+ first 8) (list (oc/read-u32-le obj first))) (twice (oc/read-u32-le obj first))))))
+
+;; Planted prologues that the boundary audit must refuse. Each replaces the first instructions of a framed
+;; function in both objects, so their text stays equal.
+(def- frame-audit-faults ((obj str) (elf str)) -> (list (vec str))
+  (let* ((d (decoded (od/decode-macho64-reloc obj)))
+         (elf-text (string-find elf (od/decobj-text d) 0))
+         (plant (lambda ((name str) (ops (list i64))) -> str
+                  (let ((o (symbol-offset (od/decobj-syms d) (cat "_" name))))
+                    (macho-boundary-fault (set-words obj (fx+ (oc/read-u32-le obj 152) o) ops) (set-words elf (fx+ elf-text o) ops)))))
+         (call (lambda ((label str) (ops (list i64)) (want str)) -> (vec str)
+                 (vec label (plant "adsp_a64_smoke_call" ops) (cat "adsp_a64_smoke_call: " want))))
+         (sp (enc/REG-SP))
+         (store (enc/enc-stp-pre 29 30 sp -176))
+         (link (enc/enc-add-imm 1 29 sp 0 0))
+         (none "no frame record at entry"))
+    (list (call "branch past the prologue" (list (enc/enc-b 3) store link) none)
+          (call "conditional branch past the prologue" (list (enc/enc-cbz 1 0 3) store link) none)
+          (call "ret before the prologue" (list (enc/enc-ret 30) store link) none)
+          ;; retaa, which the encoders do not have.
+          (call "retaa before the prologue" (list 3596553215 store link) none)
+          (vec "retaa before the bt_run prologue" (plant "adsp_a64_smoke_bt_run" (list 3596553215 store link))
+               (cat "adsp_a64_smoke_bt_run: " none))
+          (call "branch between the store and x29" (list store (enc/enc-b 2) link) "x29 is not set to the frame record")
+          (call "x29 off the frame record" (list store (enc/enc-add-imm 1 29 sp 16 0)) "x29 is not set to the frame record")
+          (call "frame record without a frame" (list (enc/enc-stp-off 29 30 sp -176) link) none)
+          (call "frame record above sp" (list (enc/enc-stp-pre 29 30 sp 176) link) none)
+          (call "x19 stored in place of x29" (list (enc/enc-stp-pre 19 30 sp -176) link) none))))
+
+;; Audit each Mach-O boundary against the ELF one, and require that the audit refuses each planted fault.
 (def- check-macho-boundaries ((elf str) (paths (list str))) -> i64 (!io !fs-ro)
   (let* ((obj (read-file (car paths)))
          (bad (macho-boundary-fault obj elf))
-         (old (cat (sub obj 0 320) (word-bytes (list 0 0 74 6 0 74) (strbuf-new 24)) (sub obj 344 (len obj))))
-         (stale (list (enc/enc-stp-off 29 30 (enc/REG-SP) 144) (enc/enc-add-imm 1 29 (enc/REG-SP) 0 0))))
+         (missed (if (equal bad "") (first-missed-fault (append (reloc-audit-faults obj elf) (frame-audit-faults obj elf))) "")))
     (cond ((not (equal bad "")) (print-err (cat "[FAIL] " (car paths) ": " bad)) 1)
-          ((not (equal (macho-boundary-fault old elf) "LC_DYSYMTAB ranges (0 0 74 6 0 74)"))
-           (print-err "[FAIL] the Mach-O audit accepted undefined symbols before the defined ones") 1)
-          ((not (equal (frame-record-fault (word-bytes stale (strbuf-new 8)) 0) "x29 is set to sp + 0, not to the frame record"))
-           (print-err "[FAIL] the frame audit accepted an x29 that misses the frame record") 1)
+          ((not (equal missed "")) (print-err (cat "[FAIL] boundary audit, planted " missed)) 1)
           ((null (cdr paths)) (print "[OK] platform_cert_test (Mach-O smoke boundary: decobj-dysym-ok, symbol order, ELF parity, frame records)") 0)
           (t (check-macho-boundaries elf (cdr paths))))))
-
-;; The Android SDK shell links this hidden ABI and includes its generated declarations.
-(def- emit-android-host-leaf ((root str) (dir str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--verify-ir" "--hidden" "-O2"
-                             "--target" "aarch64-linux-android" "--android-api" "29"
-                             "--file" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln")
-                             "--out-obj" (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o")
-                             "--emit-header" (sh/path-join dir "adsp_aaudio_host_leaf_s.h")) "")))
-    (if (fx= (at r 0) 0) 0
-      (progn (print-err (cat "[FAIL] Android AAudio host leaves:\n" (at r 1) (at r 2))) 1))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
 (def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((w3 (kw2/w3-synth64 t))
          (ks (list (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) w3 (kw2/w6-comp-lim t)))
-         (errs (fx+ (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir)))
+         (errs (total (list (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root))))
          (w3-sz (match (ea/emit-a64-parts w3)
                   ((res/Ok pts) (find-sym-size (ea/a64parts-syms pts) "adsp_w3_synth64_process"))
                   ((res/Err _) 0))))
@@ -493,14 +595,52 @@
                         "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; True when AArch64 disassembly `txt` names general register number `n` as xN or wN (ignoring #0xN).
-(def- has-a64-reg ((txt str) (n str)) -> bool
-  (or (s/contains txt (cat "\tx" n)) (s/contains txt (cat " x" n)) (s/contains txt (cat ",x" n)) (s/contains txt (cat "[x" n))
-      (s/contains txt (cat "\tw" n)) (s/contains txt (cat " w" n)) (s/contains txt (cat ",w" n))))
+;; `txt` from byte `i` on without its `//` and `/* */` comments, appended to `out`.
+(def- uncomment ((txt str) (i i64) (out !strbuf)) -> str
+  (let* ((n (len txt)) (p (string-find txt "/" i))
+         (next (if (or (fx< p 0) (fx>= (fx+ p 1) n)) 0 (byte txt (fx+ p 1))))
+         (line (fx= next 47)) (block (fx= next 42)))
+    (if (fx= next 0) (strbuf-to-str (strbuf-push-str! out (sub txt i n)))
+      (let ((end (cond (line (string-find txt "\n" p)) (block (string-find txt "*/" (fx+ p 2))) (t (fx+ p 1))))
+            (kept (cond (line (sub txt i p)) (block (cat (sub txt i p) " ")) (t (sub txt i (fx+ p 1))))))
+        (if (fx< end 0) (strbuf-to-str (strbuf-push-str! out kept))
+          (uncomment txt (if block (fx+ end 2) end) (strbuf-push-str! out kept)))))))
+
+;; Instruction on one uncommented line of assembly, or of disassembly without raw bytes, with single spaces.
+;; A label or address in front of it is dropped. Returns "" for a label, a directive or a blank line.
+(def- line-insn ((words (list str))) -> str
+  (cond ((null words) "")
+        ((s/ends-with (car words) ":") (line-insn (cdr words)))
+        ((or (s/starts-with (car words) ".") (s/starts-with (car words) "#")) "")
+        ;; A function header in disassembly, such as `0000000000000000 <name>:`.
+        ((s/ends-with (car (reverse words)) ":") "")
+        (t (s/join-nonempty words " "))))
+
+;; Instructions on uncommented `lines`, in order.
+(def- line-insns ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((insn (line-insn (s/split-ws (car lines)))))
+      (line-insns (cdr lines) (if (equal insn "") acc (cons insn acc))))))
+
+;; Instructions in AArch64 assembly or disassembly `txt`.
+(def- a64-insns ((txt str)) -> (list str)
+  (line-insns (s/split-lines (uncomment txt 0 (strbuf-new (len txt)))) nil))
+
+;; `txt` with a space for each character of `marks`.
+(def- blank-out ((txt str) (marks (list str))) -> str
+  (if (null marks) txt (blank-out (s/replace-all txt (car marks) " ") (cdr marks))))
+
+;; Those of `insns` with general register number `n` as an operand, xN or wN.
+(def- reg-uses ((insns (list str)) (n str) (acc (list str))) -> (list str)
+  (if (null insns) (reverse acc)
+    (let ((operands (cdr (s/split-ws (blank-out (car insns) (list "," "[" "]" "!"))))))
+      (reg-uses (cdr insns) n
+                (if (or (member (cat "x" n) operands) (member (cat "w" n) operands)) (cons (car insns) acc) acc)))))
 
 ;; True when AArch64 disassembly `txt` references forbidden platform registers x18/w18/x28/w28.
 (def- has-a64-bad-reg ((txt str)) -> bool
-  (or (has-a64-reg txt "18") (has-a64-reg txt "28")))
+  (let ((insns (a64-insns txt)))
+    (not (and (null (reg-uses insns "18" nil)) (null (reg-uses insns "28" nil))))))
 
 ;; Audit an AArch64 ELF64 Typed Alien-S leaf object: 0 UND, exact GLOBAL HIDDEN symbols, fail-closed A64 objdump 0 x18/x28.
 (def- audit-a64-leaf-elf ((re (? str)) (path str) (want (list str))) -> i64 (!io !exec)
@@ -529,7 +669,7 @@
          (od (find-a64-objdump))
          (r-od (if (equal od "")
                  (progn (print (cat "[SKIP] platform_cert_test (AArch64 objdump x18/x28 on " (sh/basename path) "): no AArch64-capable objdump found")) 0)
-                 (let ((r (sh/exec-cmd (list od "-d" path) "")))
+                 (let ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" path) "")))
                    (cond
                      ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] AArch64 objdump -d " path ":\n" (at r 2))) 1))
                      ((not (s/contains (at r 1) "<adsp_s_")) (progn (print-err (cat "[FAIL] objdump -d " path " empty or missing <adsp_s_*>")) 1))
@@ -551,6 +691,10 @@
           ((s/contains out ".eh_frame")
            (progn (print-err (cat "[FAIL] unexpected .eh_frame in " path)) 1))
           (t 0))))))
+
+;; Check the sections of each ELF object and return the number of failures.
+(def- check-elf-objs ((re str) (paths (list str))) -> i64 (!io !exec)
+  (if (null paths) 0 (fx+ (check-elf-obj re (car paths)) (check-elf-objs re (cdr paths)))))
 
 ;; Verify linked Android ELF64 binary/DSO satisfies section 7.4 (0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD).
 (def- check-linked-android-elf ((re str) (path str)) -> i64 (!io !exec)
@@ -596,9 +740,26 @@
 
 ;; Link inputs for the driver on platform `tag`: its object, the machine boundary, the smoke leaves and
 ;; the sampler record. The driver's C-ABI export is the program's entry point.
-(def- smoke-inputs ((dir str) (tag str) (driver str)) -> (list str)
-  (list driver (sh/path-join dir (cat "a64_smoke_abi_" tag ".o")) (sh/path-join dir (cat "a64_smoke_s_" tag ".o"))
-        (sh/path-join dir (cat "a64_smoke_state_" tag ".o"))))
+(def- smoke-inputs ((dir str) (tag str) (boundary str) (driver str)) -> (list str)
+  (list driver boundary (sh/path-join dir (cat "a64_smoke_s_" tag ".o")) (sh/path-join dir (cat "a64_smoke_state_" tag ".o"))))
+
+;; Include path of the adapters' own headers and of the generated ones in `dir`.
+(def- audio-includes ((root str) (dir str)) -> (list str)
+  (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)))
+
+;; The native gate and its three leaves for platform `tag`.
+(def- gate-inputs ((root str) (dir str) (tag str)) -> (list str)
+  (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c") (sh/path-join dir (cat "adsp_native_leaf_s_" tag ".o"))
+        (sh/path-join dir (cat "adsp_native_core_leaf_s_" tag ".o")) (sh/path-join dir (cat "adsp_shim_leaf_s_" tag ".o"))))
+
+;; The five certified kernels.
+(def- kernel-names () -> (list str)
+  (list "adsp_w1_gain_mix" "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w3_synth64" "adsp_w6_comp_lim"))
+
+;; Files of `names` in `dir` with the same `suffix`.
+(def- suffixed ((dir str) (names (list str)) (suffix str)) -> (list str)
+  (if (null names) nil
+    (cons (sh/path-join dir (cat (car names) suffix)) (suffixed dir (cdr names) suffix))))
 
 ;; Linker flag that makes the driver's export the entry point: an alias for the C startup code's `main`
 ;; on ELF, and the image's LC_MAIN entry on Mach-O.
@@ -608,26 +769,19 @@
 ;; Link the actual Android API-29 NDK smoke binary and check ELF link hygiene.
 (def- check-android-ndk-link ((root str) (dir str) (re (? str))) -> i64 (!io !fs !fs-ro !exec)
   (if-some (ndk (find-tool "aarch64-linux-android29-clang"))
-    (let* ((inc (sh/path-join root "ext/audio_rt"))
-           (out (sh/path-join dir "a64_android_smoke"))
+    (let* ((out (sh/path-join dir "a64_android_smoke"))
            (driver (cat out ".o"))
            (rc-driver (compile-smoke-driver root "aarch64-linux-android" (list "--android-api" "29") 3 driver))
            (r (sh/exec-cmd (append (list ndk "-std=c11" "-O2" "-fvisibility=hidden" "-Wl,-z,max-page-size=16384"
-                                 (cat "-I" inc) (cat "-I" dir)
-                                 "-D_POSIX_C_SOURCE=200809L" (entry-flag nil)
-                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                 (sh/path-join dir "adsp_native_leaf_s_android.o")
-                                 (sh/path-join dir "adsp_native_core_leaf_s_android.o")
-                                 (sh/path-join dir "adsp_shim_leaf_s_android.o") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o")
-                                 (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                                 (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
-                                 (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o")
-                                 (sh/path-join dir "adsp_w1_gain_mix_android.o")
-                                 (sh/path-join dir "adsp_w1_biquad8_android.o")
-                                 (sh/path-join dir "adsp_w2_svf16_android.o")
-                                 (sh/path-join dir "adsp_w3_synth64_android.o")
-                                 (sh/path-join dir "adsp_w6_comp_lim_android.o")
-                                 "-laaudio" "-lm" "-o" out) (smoke-inputs dir "android" driver)) "")))
+                                         "-D_POSIX_C_SOURCE=200809L" (entry-flag nil))
+                                   (audio-includes root dir) (gate-inputs root dir "android")
+                                   (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
+                                         (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
+                                         (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o")
+                                         (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o"))
+                                   (suffixed dir (kernel-names) "_android.o")
+                                   (smoke-inputs dir "android" (boundary-path dir "android") driver)
+                                   (list "-laaudio" "-lm" "-o" out)) "")))
       (if (not (and (fx= rc-driver 0) (fx= (at r 0) 0)))
         (progn (print-err (cat "[FAIL] Android NDK API-29 link failed:\n" (at r 2))) 1)
         (if-some (re-p re)
@@ -643,18 +797,6 @@
     (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
           ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
           (t ""))))
-
-;; Compile one Typed Alien-S leaf module `src` for host target `tgt` into `out`, generating its header
-;; with `--emit-header` next to the object; returns the exit code.
-(def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
-  (at (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                           (append (cond ((s/ends-with src "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
-                                         ((or (s/ends-with src "adsp_shim_leaf_s.aln") (s/ends-with src "adsp_coreaudio_host_leaf_s.aln") (s/ends-with src "adsp_native_core_leaf_s.aln"))
-                                          (list "--allow-fp-simd"))
-                                         (t nil))
-                                   (list "--file" (sh/path-join root src) "--out-obj" out
-                                         "--emit-header"
-                                         (sh/path-join (sh/dirname out) (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "") 0))
 
 ;; Copy the emitted C11 kernels `names` for the host lane with default visibility, because the driver
 ;; can only find exported functions with dlsym. Returns the number of failures.
@@ -674,29 +816,17 @@
       ((equal tgt "") (progn (print "[SKIP] platform_cert_test (host a64_android_smoke run): non-Linux host") 0))
       ((null cc) (progn (print "[SKIP] platform_cert_test (host a64_android_smoke run): clang not found") 0))
       (t
-       (let* ((ab (sh/path-join root "build/alien"))
-              (nl (sh/path-join dir "adsp_native_leaf_s_host.o"))
-              (sl (sh/path-join dir "adsp_shim_leaf_s_host.o"))
-              (kl (sh/path-join dir "a64_smoke_s_host.o"))
-              (cl (sh/path-join dir "adsp_aaudio_core_leaf_s_host.o"))
-              (ncl (sh/path-join dir "adsp_native_core_leaf_s_host.o"))
-              (bin (sh/path-join dir "a64_android_smoke_host"))
+       (let* ((bin (sh/path-join dir "a64_android_smoke_host"))
               (driver (cat bin ".o"))
-              (rc-driver (fx+ (compile-smoke-driver root tgt nil 0 driver)
-                              (export-c11-kernels dir (list "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w3_synth64" "adsp_w6_comp_lim"))))
-              (rl (fx+ (compile-host-leaf ab root tgt "lib/audio_rt/adsp_native_leaf_s.aln" nl)
-                       (fx+ (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)
-                            (fx+ (compile-host-leaf ab root tgt "tests/audio_rt/compiler/a64_smoke_s.aln" kl)
-                                 (fx+ (compile-host-leaf ab root tgt "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" cl)
-                                      (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_native_core_leaf_s.aln" ncl))))))
-              (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
-                                     "-D_POSIX_C_SOURCE=200809L" "-rdynamic" (entry-flag nil) driver
-                                     (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") nl sl cl ncl kl
-                                     (sh/path-join dir "adsp_w1_gain_mix.c") (sh/path-join dir "adsp_w1_biquad8_host.c")
-                                     (sh/path-join dir "adsp_w2_svf16_host.c") (sh/path-join dir "adsp_w3_synth64_host.c")
-                                     (sh/path-join dir "adsp_w6_comp_lim_host.c") "-ldl" "-lm" "-o" bin) "")))
+              (rc-driver (fx+ (compile-smoke-driver root tgt nil 0 driver) (export-c11-kernels dir (kernel-names))))
+              (rl (emit-leaves root dir tgt nil "host" (append (gate-leaves) (list (smoke-leaf) (aaudio-core-leaf)))))
+              (rb (sh/exec-cmd (append (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                             "-D_POSIX_C_SOURCE=200809L" "-rdynamic" (entry-flag nil))
+                                       (audio-includes root dir) (gate-inputs root dir "host")
+                                       (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
+                                             (sh/path-join dir "adsp_aaudio_core_leaf_s_host.o")
+                                             (sh/path-join dir "a64_smoke_s_host.o") driver)
+                                       (suffixed dir (kernel-names) "_host.c") (list "-ldl" "-lm" "-o" bin)) "")))
          (cond
            ((not (fx= rl 0)) (progn (print-err "[FAIL] host Typed Alien-S leaf compile for a64_android_smoke") 1))
            ((not (fx= rc-driver 0)) 1)
@@ -727,43 +857,88 @@
 ;; Boundary object for one variant: the shipped Android one, or for the Apple paths one whose signal
 ;; handler reads the stand-in SDK's ucontext.
 (def- qemu-boundary ((dir str) (tmp str) (v (vec any))) -> str
-  (if (null (at v 1)) (sh/path-join dir "a64_smoke_abi_android.o") (sh/path-join tmp "a64_smoke_abi_qemu.o")))
+  (if (null (at v 1)) (boundary-path dir "android") (boundary-path tmp "qemu")))
 
 ;; Statically link the driver and `boundary` with the production leaves and audited NEON kernels.
 (def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (boundary str) (driver str) (v (vec any)) (bin str)) -> (vec any) !exec
-  (let* ((ext (sh/path-join root "ext/audio_rt"))
-         (e (lambda ((p str)) -> str (sh/path-join ext p)))
-         (d (lambda ((p str)) -> str (sh/path-join dir p)))
-         (platform (if (null (at v 1)) (list (e "android/adsp_aaudio_core.c") (d "adsp_aaudio_core_leaf_s_android.o"))
-                     (list (sh/path-join tmp "stub_sdk.c") (e "apple/adsp_coreaudio_core.c") (e "apple/adsp_coreaudio_host.c")
-                           (sh/path-join tmp "adsp_coreaudio_host_leaf_s_qemu.o")
-                           (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o")))))
-    (sh/exec-cmd (append (cons cc (qemu-cflags))
-                         (append (list "-static" (entry-flag nil) (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" ext) (cat "-I" dir)
-                                       driver boundary (e "native/adsp_gate.c")
-                                       (d "adsp_native_leaf_s_android.o") (d "adsp_native_core_leaf_s_android.o") (d "adsp_shim_leaf_s_android.o")
-                                       (d "a64_smoke_s_android.o") (d "a64_smoke_state_android.o") (d "adsp_w1_gain_mix_android.o")
-                                       (d "adsp_w1_biquad8_android.o") (d "adsp_w2_svf16_android.o")
-                                       (d "adsp_w3_synth64_android.o") (d "adsp_w6_comp_lim_android.o"))
-                                 (append (at v 1) (append platform (list "-lm" "-o" bin)))))
-                 "")))
+  (let ((platform (if (null (at v 1))
+                    (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))
+                    (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                          (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
+                          (sh/path-join tmp "adsp_coreaudio_host_leaf_s_qemu.o") (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o")))))
+    (sh/exec-cmd (append (cons cc (qemu-cflags)) (list "-static" (entry-flag nil) (cat "-I" (sh/path-join tmp "sdk")))
+                         (audio-includes root dir) (gate-inputs root dir "android") (smoke-inputs dir "android" boundary driver)
+                         (suffixed dir (kernel-names) "_android.o") (at v 1) platform (list "-lm" "-o" bin)) "")))
 
-;; Instructions of disassembly `lines` that name x18, in address order, with single spaces.
-(def- x18-uses ((lines (list str)) (acc (list str))) -> (list str)
-  (cond ((null lines) (reverse acc))
-        ((has-a64-reg (car lines) "18")
-         (x18-uses (cdr lines) (cons (s/join-nonempty (cdr (cdr (s/split-ws (car lines)))) " ") acc)))
-        (t (x18-uses (cdr lines) acc))))
+;; Run `bin` behind the command prefix `runner`, with the W3 symbol size that the macOS backtrace needs when
+;; `sized` is set.
+(def- run-smoke ((runner (list str)) (bin str) (dir str) (sized bool)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (append runner (list bin)
+                       (if sized (list "--w3-size" (s/trim (read-file (sh/path-join dir "w3_proc_size.txt")))) nil)) ""))
+
+;; Assembly that `cc` generates from the emitted C11 W6 kernel with `flags`, or "" when it does not compile.
+;; That kernel has more live values than registers. -ffreestanding and -w let it compile without a C library
+;; and with GCC's warnings about the emitted text.
+(def- w6-assembly ((cc str) (dir str) (flags (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (cons cc flags) (list "-ffreestanding" "-w" "-S" "-o" "-" (sh/path-join dir "adsp_w6_comp_lim.c"))) "")))
+    (if (fx= (at r 0) 0) (at r 1) "")))
+
+;; Instructions of the W6 kernel assembly `asm` with an x18 operand, or -1 when its process function has no
+;; instructions.
+(def- count-x18 ((asm str)) -> i64
+  (let* ((txt (uncomment asm 0 (strbuf-new (len asm)))) (parts (s/split-str txt "adsp_w6_comp_lim_process:")))
+    (if (or (null (cdr parts)) (null (a64-insns (car (s/split-str (cadr parts) ".size"))))) -1
+      (len (reg-uses (a64-insns txt) "18" nil)))))
+
+;; `flags` without -ffixed-x18.
+(def- without-fixed-x18 ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((equal (car flags) "-ffixed-x18") (without-fixed-x18 (cdr flags)))
+        (t (cons (car flags) (without-fixed-x18 (cdr flags))))))
+
+;; "" when W6 kernel assembly `free` uses x18 and `fixed` does not, else both counts.
+(def- fixed-x18-fault ((free str) (fixed str)) -> str
+  (let ((n-free (count-x18 free)) (n-fixed (count-x18 fixed)))
+    (if (and (fx> n-free 0) (fx= n-fixed 0)) ""
+      (cat (str n-fixed) " with the emulated build flags (want 0), " (str n-free) " without -ffixed-x18 (want more)"))))
+
+;; Require that the emulated build flags keep the compiler off x18, with a kernel that does use x18 as soon
+;; as -ffixed-x18 is dropped.
+(def- check-fixed-x18 ((dir str) (cc str)) -> i64 (!io !exec)
+  (let ((bad (fixed-x18-fault (w6-assembly cc dir (without-fixed-x18 (qemu-cflags))) (w6-assembly cc dir (qemu-cflags)))))
+    (if (equal bad "") (progn (print "[OK] platform_cert_test (x18 reserved in emulated builds)") 0)
+      (progn (print-err (cat "[FAIL] x18 uses in the W6 C11 kernel: " bad)) 1))))
+
+;; Planted compiler output for `fixed-x18-fault`. Only operands count as uses, and an output without
+;; instructions in the process function proves nothing.
+(def- fixed-x18-faults () -> (list (vec str))
+  (let* ((asm (lambda ((body str)) -> str
+                (cat "\t.text\nadsp_w6_comp_lim_process:\n" body "\t.size\tadsp_w6_comp_lim_process, .-adsp_w6_comp_lim_process\n")))
+         (used (asm "\tmov\tw18, 8\n\tret\n"))
+         (clean (asm "\tmov\tw0, 8\n\tret\n"))
+         (labels (asm ".LFB0:\n\t.cfi_startproc\n\t// ret\n"))
+         (fault (lambda ((fixed i64) (free i64)) -> str
+                  (cat (str fixed) " with the emulated build flags (want 0), " (str free) " without -ffixed-x18 (want more)")))
+         (row (lambda ((label str) (free str) (fixed str) (want str)) -> (vec str) (vec label (fixed-x18-fault free fixed) want))))
+    (list (row "good output" used clean "")
+          (row "x18 outside operands" used (asm "x18:\n\t.string \"x18\"\n\tmov\tw0, #0x18 // x18\n/* w18,\n x18 */\tb\tx18_end\n") "")
+          (row "x18 only in comments" (asm "\tmov\tw0, 8 // x18\n\tret /* x18 */\n") clean (fault 0 0))
+          (row "no output with the flag" used "" (fault -1 1))
+          (row "no output without the flag" "" clean (fault 0 -1))
+          (row "only labels with the flag" used labels (fault -1 1))
+          (row "only labels without the flag" (cat "init:\n\tmov\tx18, x0\n" labels) clean (fault 0 -1))
+          (row "x18 as an address" used (asm "\tldr\tx0, [x18, 8]!\n\tret\n") (fault 1 1))
+          (row "x18 behind a label and a comment" used (asm ".L2: /* a / b */ mov\tx0,x18\n") (fault 1 1)))))
 
 ;; Disassemble a boundary built with `fault` and list its x18 instructions: "" when they are exactly
 ;; the two captures and the restore in adsp_a64_smoke_call, else what was found.
 (def- x18-audit ((tmp str) (od str) (fault abi/Fault)) -> str (!io !fs !exec)
   (let ((obj (sh/path-join tmp "x18_audit.o")))
     (if (not (fx= (write-res "x18 audit" obj (abi/emit-elf (abi/darwin-context) fault)) 0)) "no object"
-      (let* ((ro (sh/exec-cmd (list od "-d" obj) ""))
+      (let* ((ro (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
              ;; LLVM prints these two offsets in hexadecimal.
              (text (s/replace-all (s/replace-all (at ro 1) "#0x130]" "#304]") "#0x138]" "#312]"))
-             (uses (x18-uses (s/split-lines text) nil)))
+             (uses (reg-uses (a64-insns text) "18" nil)))
         (cond ((not (and (fx= (at ro 0) 0) (s/contains text "<adsp_a64_smoke_call>"))) (cat "no disassembly from " od))
               ((equal uses (list "str x18, [x10, #304]" "str x18, [x10, #312]" "ldr x18, [x10, #304]")) "")
               (t (cat "x18 used by: " (s/join-nonempty uses "; "))))))))
@@ -787,9 +962,7 @@
     (let* ((v (car vs))
            (bin (sh/path-join tmp "smoke_qemu"))
            (rb (build-qemu-smoke root dir tmp cc (qemu-boundary dir tmp v) (qemu-driver tmp v) v bin))
-           (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-           (args (if (null (at v 1)) nil (list "--w3-size" size)))
-           (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list qemu bin) args) "") rb))
+           (rr (if (fx= (at rb 0) 0) (run-smoke (list qemu) bin dir (not (null (at v 1)))) rb))
            (par (if (fx= (at rr 0) 0) (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))
                   (cat (at rr 1) (at rr 2)))))
       (run-qemu-variants root dir tmp cc qemu (cdr vs)
@@ -832,10 +1005,8 @@
 (def- run-smoke-fault ((root str) (dir str) (tmp str) (cc str) (qemu str) (boundary str) (driver str)
                       (v (vec any)) (label str) (want str)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp "fault_qemu"))
-         (rb (build-qemu-smoke root dir tmp cc boundary driver v bin))
-         (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-         (args (if (null (at v 1)) nil (list "--w3-size" size))))
-    (expect-smoke-fault label want (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list qemu bin) args) "")
+         (rb (build-qemu-smoke root dir tmp cc boundary driver v bin)))
+    (expect-smoke-fault label want (if (fx= (at rb 0) 0) (run-smoke (list qemu) bin dir (not (null (at v 1))))
                               (vec -1 "" (at rb 2))))))
 
 ;; Rebuild the boundary with each fault and run it with the unchanged macOS driver.
@@ -862,23 +1033,46 @@
     (fx+ (compile-smoke-driver root "aarch64-linux" nil (at (car vs) 2) (qemu-driver tmp (car vs)))
          (compile-qemu-drivers root tmp (cdr vs)))))
 
+;; Decide whether the emulated smoke can run: "" to run it, "failed" when the x18 probe fails, else the tool
+;; that is missing. The probe `x18` needs only the cross compiler, so it runs before the look at `qemu`.
+(def- qemu-gate ((cc str) (qemu str) (x18 (fn () i64 (!io !exec))) (static-c (fn () bool !exec))) -> str (!io !exec)
+  (cond ((equal cc "") "aarch64-linux-gnu-gcc")
+        ((not (fx= (x18) 0)) "failed")
+        ((equal qemu "") "qemu-aarch64")
+        ((static-c) "")
+        (t "static AArch64 C library")))
+
+;; Planted hosts for `qemu-gate`: a failed x18 probe must count without qemu and without a static C library.
+(def- qemu-gate-faults () -> (list (vec str)) (!io !exec)
+  (let ((row (lambda ((label str) (cc str) (qemu str) (x18 i64) (static-c bool) (want str)) -> (vec str)
+               (vec label (qemu-gate cc qemu (lambda () -> i64 x18) (lambda () -> bool static-c)) want))))
+    (list (row "failed x18 probe without qemu" "cc" "" 1 t "failed")
+          (row "failed x18 probe without a static C library" "cc" "qemu" 1 nil "failed")
+          (row "no cross compiler" "" "qemu" 1 t "aarch64-linux-gnu-gcc")
+          (row "no qemu" "cc" "" 0 t "qemu-aarch64")
+          (row "no static C library" "cc" "qemu" 0 nil "static AArch64 C library")
+          (row "complete host" "cc" "qemu" 0 t ""))))
+
+;; Require that the x18 probe and the gate in front of the emulated smoke refuse each planted fault.
+(def- check-qemu-gate () -> i64 (!io !exec)
+  (let ((missed (first-missed-fault (append (fixed-x18-faults) (qemu-gate-faults)))))
+    (if (equal missed "") 0 (progn (print-err (cat "[FAIL] emulated build checks, planted " missed)) 1))))
+
 ;; Run the smoke harnesses live on AArch64 where a cross compiler with a static C library and qemu exist.
 (def- check-qemu-smoke ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (or (find-tool "aarch64-linux-gnu-gcc") "")) (qemu (or (find-qemu) ""))
-        (leaf (lambda ((nm str)) -> i64
-                (compile-host-leaf (sh/path-join root "build/alien") root "aarch64-linux" (cat "ext/audio_rt/apple/" nm ".aln")
-                                   (sh/path-join tmp (cat nm "_qemu.o")))))
-        (probe (sh/path-join tmp "probe")))
+  (let* ((cc (or (find-tool "aarch64-linux-gnu-gcc") "")) (qemu (or (find-qemu) ""))
+         (probe (list cc "-static" "-nostartfiles" "-x" "c" "/dev/null" "-Wl,-e,0" "-o" (sh/path-join tmp "probe")))
+         (gate (qemu-gate cc qemu (lambda () -> i64 (check-fixed-x18 dir cc))
+                          (lambda () -> bool (fx= (at (sh/exec-cmd probe "") 0) 0)))))
     (cond
-      ((or (equal cc "") (equal qemu ""))
-       (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): aarch64-linux-gnu-gcc or qemu-aarch64 not found") 0))
-      ((not (fx= (at (sh/exec-cmd (list cc "-static" "-nostartfiles" "-x" "c" "/dev/null" "-Wl,-e,0" "-o" probe) "") 0) 0))
-       (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): static AArch64 C library not found") 0))
+      ((equal gate "failed") 1)
+      ((not (equal gate ""))
+       (progn (if (equal cc "") (print "[SKIP] platform_cert_test (x18 reserved in emulated builds): aarch64-linux-gnu-gcc not found") nil)
+              (print (cat "[SKIP] platform_cert_test (qemu-aarch64 smoke): " gate " not found")) 0))
       ((not (fx= (compile-qemu-drivers root tmp (qemu-variants)) 0)) 1)
-      ((not (fx= (write-res "emulated smoke boundary" (sh/path-join tmp "a64_smoke_abi_qemu.o")
+      ((not (fx= (write-res "emulated smoke boundary" (boundary-path tmp "qemu")
                             (abi/emit-elf (abi/stub-context) (abi/no-fault))) 0)) 1)
-      ((not (and (fx= (leaf "adsp_coreaudio_host_leaf_s") 0) (fx= (leaf "adsp_coreaudio_core_leaf_s") 0)))
-       (progn (print-err "[FAIL] CoreAudio leaf compile for aarch64-linux") 1))
+      ((not (fx= (emit-leaves root tmp "aarch64-linux" nil "qemu" (list (coreaudio-host-leaf) (coreaudio-core-leaf))) 0)) 1)
       (t (let ((rc (run-qemu-variants root dir tmp cc qemu (qemu-variants) 0)))
            (if (not (fx= rc 0)) rc
              (let ((apple (vec "macOS GenericOutput silent" "(mac-render unit buf right)"
@@ -941,12 +1135,10 @@
   (if (null rows) (check-macho-wrong-side root tmp)
     (let* ((row (car rows)) (tag (at row 0)) (osx (if (fx= (at row 3) 1) 1 0))
            (driver (sh/path-join tmp (cat "a64_mac_smoke_" tag ".o")))
-           (kernel (lambda ((nm str)) -> str (sh/path-join dir (cat nm "_" tag ".o"))))
-           (inputs (smoke-inputs dir tag driver)))
+           (inputs (smoke-inputs dir tag (boundary-path dir tag) driver)))
       (if (not (fx= (compile-smoke-driver root (at row 1) (list "--minos" (at row 2)) (at row 3) driver) 0)) 1
         (let* ((und (macho-names inputs nil))
-               (defs (macho-names (append inputs (list (kernel "adsp_w1_biquad8") (kernel "adsp_w2_svf16")
-                                                       (kernel "adsp_w3_synth64") (kernel "adsp_w6_comp_lim"))) t))
+               (defs (macho-names (append inputs (suffixed dir (kernel-names) (cat "_" tag ".o"))) t))
                (miss (first-unresolved und defs))
                (bad (platform-imports-fault und osx)))
           (cond
@@ -977,7 +1169,7 @@
 (def- check-apple-stub ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (if (not (fx= (write-apple-stub tmp) 0)) (progn (print-err "[FAIL] cannot write the stand-in Apple SDK") 1)
     (fx+ (check-macho-driver root dir tmp (apple-lanes))
-         (fx+ (check-x18-contract tmp) (check-qemu-smoke root dir tmp)))))
+         (total (list (check-x18-contract tmp) (check-qemu-gate) (check-qemu-smoke root dir tmp))))))
 
 ;; Run the stand-in checks in their own directory and require that `dir`, which may be an exported
 ;; bundle, lists the same files afterwards.
@@ -990,55 +1182,40 @@
         (if (and (s/contains before "refs_fused.txt") (equal before (listing))) rc
           (progn (print-err (cat "[FAIL] the stand-in SDK checks changed the files in " dir)) (fx+ rc 1)))))))
 
+;; Link the production CoreAudio adapter with the leaves and NEON kernels for platform `tag` of Apple `sdk`.
+;; A build with a smoke driver object also gets its entry point, and macOS links the duplex adapter.
+(def- link-apple ((xc str) (root str) (dir str) (sdk str) (tag str) (options (list str)) (driver (? str)) (out str)) -> (vec any) !exec
+  (let ((duplex (if (equal tag "macos")
+                  (list (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
+                        (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o") "-framework" "CoreAudio")
+                  nil))
+        (smoke (if-some (obj driver)
+                 (append (list "-D_DARWIN_C_SOURCE=1" (entry-flag t)) (smoke-inputs dir tag (boundary-path dir tag) obj))
+                 nil)))
+    (sh/exec-cmd (append (list xc "--sdk" sdk "clang" "-arch" "arm64" "-std=c11" "-O2") options (audio-includes root dir)
+                         (gate-inputs root dir tag)
+                         (list (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
+                               (sh/path-join dir (cat "adsp_coreaudio_host_leaf_" tag ".o"))
+                               (sh/path-join dir (cat "adsp_coreaudio_core_leaf_s_" tag ".o")))
+                         (suffixed dir (kernel-names) (cat "_" tag ".o")) smoke duplex
+                         (list "-framework" "AudioToolbox" "-lm" "-o" out)) "")))
+
 ;; Link iOS arm64 (iphoneos) Mach-O dylib when Apple SDK is present (C3).
 (def- check-ios-link ((xc str) (root str) (dir str)) -> i64 (!io !exec)
-  (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (ios-lib (sh/path-join dir "libadsp_ios_cert.dylib"))
-         (r (sh/exec-cmd (list xc "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                               "-std=c11" "-O2" "-dynamiclib" "-install_name" "@rpath/libadsp_ios_cert.dylib"
-                               (cat "-I" inc) (cat "-I" dir)
-                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                               (sh/path-join dir "adsp_native_leaf_s_ios.o")
-                               (sh/path-join dir "adsp_native_core_leaf_s_ios.o")
-                               (sh/path-join dir "adsp_shim_leaf_s_ios.o")
-                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
-                               (sh/path-join dir "adsp_coreaudio_host_leaf_ios.o")
-                               (sh/path-join dir "adsp_coreaudio_core_leaf_s_ios.o")
-                               (sh/path-join dir "adsp_w1_gain_mix_ios.o")
-                               (sh/path-join dir "adsp_w1_biquad8_ios.o")
-                               (sh/path-join dir "adsp_w2_svf16_ios.o")
-                               (sh/path-join dir "adsp_w3_synth64_ios.o")
-                               (sh/path-join dir "adsp_w6_comp_lim_ios.o")
-                               "-framework" "AudioToolbox" "-lm" "-o" ios-lib) "")))
+  (let ((r (link-apple xc root dir "iphoneos" "ios"
+                       (list "-miphoneos-version-min=17.0" "-dynamiclib" "-install_name" "@rpath/libadsp_ios_cert.dylib")
+                       nil (sh/path-join dir "libadsp_ios_cert.dylib"))))
     (if (fx= (at r 0) 0)
       (progn (print "[OK] platform_cert_test (iOS arm64 link)") 0)
       (progn (print-err (cat "[FAIL] iOS arm64 link failed:\n" (at r 2))) 1))))
 
 ;; Link iOS Simulator arm64 Mach-O smoke binary (and run if a booted Simulator exists; else [SKIP] run).
 (def- check-iossim-link-run ((xc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (sim-bin (sh/path-join dir "a64_sim_smoke"))
+  (let* ((sim-bin (sh/path-join dir "a64_sim_smoke"))
          (driver (cat sim-bin ".o"))
          (rc-driver (compile-smoke-driver root "aarch64-apple-ios-sim" (list "--minos" "17.0") 2 driver))
-         (r (sh/exec-cmd (append (list xc "--sdk" "iphonesimulator" "clang" "-arch" "arm64"
-                               "-mios-simulator-version-min=17.0" "-std=c11" "-O2"
-                               (cat "-I" inc) (cat "-I" dir)
-                               "-D_DARWIN_C_SOURCE=1" (entry-flag t)
-                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                               (sh/path-join dir "adsp_native_leaf_s_iossim.o")
-                               (sh/path-join dir "adsp_native_core_leaf_s_iossim.o")
-                               (sh/path-join dir "adsp_shim_leaf_s_iossim.o")
-                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
-                               (sh/path-join dir "adsp_coreaudio_host_leaf_iossim.o")
-                               (sh/path-join dir "adsp_coreaudio_core_leaf_s_iossim.o")
-                               (sh/path-join dir "adsp_w1_gain_mix_iossim.o")
-                               (sh/path-join dir "adsp_w1_biquad8_iossim.o")
-                               (sh/path-join dir "adsp_w2_svf16_iossim.o")
-                               (sh/path-join dir "adsp_w3_synth64_iossim.o")
-                               (sh/path-join dir "adsp_w6_comp_lim_iossim.o")
-                               "-framework" "AudioToolbox" "-lm" "-o" sim-bin) (smoke-inputs dir "iossim" driver)) "")))
+         (r (link-apple xc root dir "iphonesimulator" "iossim" (list "-mios-simulator-version-min=17.0") driver sim-bin)))
     (if (not (and (fx= rc-driver 0) (fx= (at r 0) 0)))
       (progn (print-err (cat "[FAIL] iOS Simulator arm64 link failed:\n" (at r 2))) 1)
       (let ((booted (sh/exec-cmd (list xc "simctl" "list" "devices" "booted") "")))
@@ -1059,34 +1236,13 @@
 ;; Optional Apple Xcode checks: macOS arm64 link+run, iOS arm64 link, and iOS Simulator link+run (prints `[SKIP]` on Linux).
 (def- check-apple-sdk ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (xc (find-tool "xcrun"))
-    (let* ((inc (sh/path-join root "ext/audio_rt"))
-           (mac-bin (sh/path-join dir "a64_mac_smoke"))
+    (let* ((mac-bin (sh/path-join dir "a64_mac_smoke"))
            (driver (cat mac-bin ".o"))
            (rc-driver (compile-smoke-driver root "aarch64-apple-darwin" (list "--minos" "14.0") 1 driver))
-           (r-m (sh/exec-cmd (append (list xc "--sdk" "macosx" "clang" "-arch" "arm64" "-mmacosx-version-min=14.0"
-                                   "-std=c11" "-O2" (cat "-I" inc) (cat "-I" dir)
-                                   "-D_DARWIN_C_SOURCE=1" (entry-flag t)
-                                   (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                   (sh/path-join dir "adsp_native_leaf_s_macos.o")
-                                   (sh/path-join dir "adsp_native_core_leaf_s_macos.o")
-                                   (sh/path-join dir "adsp_shim_leaf_s_macos.o")
-                                   (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                                   (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
-                                   (sh/path-join dir "adsp_coreaudio_host_leaf_macos.o")
-                                   (sh/path-join dir "adsp_coreaudio_core_leaf_s_macos.o")
-                                   (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
-                                   (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
-                                   (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o")
-                                   (sh/path-join dir "adsp_w1_gain_mix_macos.o")
-                                   (sh/path-join dir "adsp_w1_biquad8_macos.o")
-                                   (sh/path-join dir "adsp_w2_svf16_macos.o")
-                                   (sh/path-join dir "adsp_w3_synth64_macos.o")
-                                   (sh/path-join dir "adsp_w6_comp_lim_macos.o")
-                                   "-framework" "AudioToolbox" "-framework" "CoreAudio" "-lm" "-o" mac-bin) (smoke-inputs dir "macos" driver)) ""))
+           (r-m (link-apple xc root dir "macosx" "macos" (list "-mmacosx-version-min=14.0") driver mac-bin))
            (rc-mac (if (not (and (fx= rc-driver 0) (fx= (at r-m 0) 0)))
                      (progn (print-err (cat "[FAIL] macOS arm64 link failed:\n" (at r-m 2))) 1)
-                     (let* ((w3sz (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-                            (rr (sh/exec-cmd (list mac-bin "--w3-size" w3sz) ""))
+                     (let* ((rr (run-smoke nil mac-bin dir t))
                             (par (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))))
                        (cond
                          ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] macOS arm64 run failed:\n" (at rr 1) (at rr 2))) 1))
@@ -1114,24 +1270,21 @@
       (let* ((r-emit (emit-all-kernels root work))
              (re (or (find-tool "llvm-readelf") (find-tool "readelf")))
              (r-elf (if-some (re-p re)
-                      (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w1_gain_mix_android.o"))
-                           (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w1_biquad8_android.o"))
-                                (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w2_svf16_android.o"))
-                                     (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w3_synth64_android.o"))
-                                          (check-elf-obj re-p (sh/path-join work "adsp_w6_comp_lim_android.o"))))))
+                      (check-elf-objs re-p (suffixed work (kernel-names) "_android.o"))
                       (progn (print "[SKIP] platform_cert_test (ELF64 readelf): readelf not found") 0)))
-             (r-leaf (fx+ (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
-                               (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms)))
-                          (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_interpose_s_android.o") (interpose-leaf-expected-syms))
-                               (fx+ (audit-a64-leaf-elf re (sh/path-join work "a64_smoke_s_android.o") (smoke-leaf-expected-syms))
-                                    (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_aaudio_host_leaf_s_android.o") (aaudio-host-leaf-expected-syms))
-                                         (audit-a64-leaf-elf re (sh/path-join work "adsp_native_core_leaf_s_android.o") (core-leaf-expected-syms)))))))
+             (audit (lambda ((nm str) (want (list str))) -> i64 (audit-a64-leaf-elf re (sh/path-join work (cat nm "_android.o")) want)))
+             (r-leaf (total (list (audit "adsp_native_leaf_s" nil)
+                                  (audit "adsp_shim_leaf_s" (shim-leaf-expected-syms))
+                                  (audit "adsp_interpose_s" (interpose-leaf-expected-syms))
+                                  (audit "a64_smoke_s" (smoke-leaf-expected-syms))
+                                  (audit "adsp_aaudio_host_leaf_s" (aaudio-host-leaf-expected-syms))
+                                  (audit "adsp_native_core_leaf_s" (core-leaf-expected-syms)))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
              (r-stub (check-apple-stub-apart root work))
              (r-host (check-host-android-smoke root work))
              (r-apl (check-apple-sdk root work))
-             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-stub (fx+ r-host r-apl)))))))))
+             (fails (total (list r-emit r-elf r-leaf r-ndk r-par r-stub r-host r-apl))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)

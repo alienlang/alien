@@ -28,13 +28,14 @@
   ;; One exported function: its instructions and the symbols they address.
   (struct Func (name str) (ops (list i64)) (refs (list Ref)))
 
-  ;; Darwin arm64: ucontext_t.uc_mcontext, then __ss.__pc and __ss.__fp.
-  (def darwin-context () -> Context
-    (make-Context (offset-of "darwin_ucontext" "uc_mcontext") (offset-of "darwin_mcontext" "__ss.__pc")
-                  (offset-of "darwin_mcontext" "__ss.__fp")))
+  ;; The Context of a ucontext and mcontext record of a64_smoke_layout.aln, which holds the only copy of
+  ;; their offsets.
+  (defmacro context-of (ucontext mcontext)
+    `(make-Context (offset-of ,ucontext "uc_mcontext") (offset-of ,mcontext "__ss.__pc") (offset-of ,mcontext "__ss.__fp")))
 
-  ;; The stand-in SDK passes a ucontext that holds only a pointer to `{ fp, pc }`.
-  (def stub-context () -> Context (make-Context 0 8 0))
+  ;; The records of arm64 Darwin, and the ones the stand-in SDK passes.
+  (def darwin-context () -> Context (context-of "darwin_ucontext" "darwin_mcontext"))
+  (def stub-context () -> Context (context-of "stub_ucontext" "stub_mcontext"))
 
   ;; The production boundary.
   (def no-fault () -> Fault (make-Fault nil nil t))
