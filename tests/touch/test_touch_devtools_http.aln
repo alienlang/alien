@@ -45,7 +45,7 @@
          (p (proc-spawn (list (nth 0 args) "-k" "2" "60" (nth 1 args) "devtools-http" "0" "/nonexistent.html" "/nonexistent.json")))
          (l (or (proc-read-line p) ""))
          (port (if (string-eq-at l 0 "LISTEN ") (int (sub l 7 (len l))) (error (cat "devtools-http said " l)))))
-    (each port (list (cons 404 " / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") (cons 403 " / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+    (each port (list (cons 200 " /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") (cons 404 " / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") (cons 403 " / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
                      (cons 400 " / HTTP/1.1\r\n\r\n") (cons 400 " / HTTP/1.1\r\nHost: 127.0.0.1\r\n")))
     (too-many port)
     (proc-write p "Q\n")

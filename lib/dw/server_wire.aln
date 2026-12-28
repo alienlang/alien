@@ -414,7 +414,8 @@
                   (not (valid-http-val-p rline 0 (len rline)))
                   (not (or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0"))))
             (cons wcat (http-resp 400 "Bad Request" "text/plain" "malformed request line"))
-            (let ((meth (sub rline 0 sp1))
+            ;; HEAD takes the way of GET; dw-http-handle-request leaves out the body.
+            (let ((meth (if (string-eq-at rline 0 "HEAD ") "GET" (sub rline 0 sp1)))
                   (path (sub rline (fx+ sp1 1) sp2))
                   (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
               (match (parse-http-hdrs-loop req hstart hend mfb 0 (make-httpparsedhdrs "" nil "" 0 nil))

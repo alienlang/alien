@@ -1928,7 +1928,7 @@
 (def- parse-scrub-turn ((target str)) -> (? i64)
   (parse-scrub-digits target 16 (len target) 0 nil))
 
-;; Handle one DevTools HTTP client connection and close cfd.
+;; Handle one DevTools HTTP client connection and close cfd. HEAD takes the way of GET and gets no body.
 (def- handle-devtools-client ((cfd i64) (html-path str) (json-path str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((dl-ns (fx+ (net/acr-monotonic-ns) 2000000000))
          (rr (read-http-req-loop cfd nil "" 0 dl-ns))
@@ -1941,18 +1941,19 @@
               (vr (validate-devtools-request req hdr-end))
               (vcode (at vr 0))
               (meth (at vr 1))
+              (get (or head (equal meth "GET")))
               (tgt (at vr 2)))
          (cond
            ((fx= vcode 400)
             (http-send-resp cfd head "400 Bad Request" "text/plain" "bad request\n"))
            ((not (fx= vcode 0))
             (http-send-resp cfd head "403 Forbidden" "text/plain" "forbidden\n"))
-           ((and (equal meth "GET") (or (equal tgt "/") (equal tgt "/index.html")))
+           ((and get (or (equal tgt "/") (equal tgt "/index.html")))
             (let ((b (try-read-reg-file html-path)))
               (if (null b)
                 (http-send-resp cfd head "404 Not Found" "text/plain" "not found\n")
                 (http-send-resp cfd head "200 OK" "text/html; charset=utf-8" b))))
-           ((and (equal meth "GET") (equal tgt "/api/snapshot"))
+           ((and get (equal tgt "/api/snapshot"))
             (let ((b (try-read-reg-file json-path)))
               (if (null b)
                 (http-send-resp cfd head "200 OK" "application/json" "{}\n")
