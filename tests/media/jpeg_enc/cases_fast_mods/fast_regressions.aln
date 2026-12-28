@@ -1,0 +1,71 @@
+;;; tests/media/jpeg_enc/cases_fast_mods/fast_regressions.aln -- High-contrast fast encoder stress, partial-bottom strips and entropy-table regressions.
+
+(module jpeg_enc.cases_fast_mods.fast_regressions
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_fast_mods.etab_fixtures :only (jpeg-row-kernel-active? m1g-chk-dummy-trigger))
+  (import jpeg_enc.cases_fast_mods.etab_hygiene :only (test-m1g-etab-hygiene))
+  (export m1g-fill-stress test-m1g-fast-enc-regressions)
+
+  ;; Builds a high-contrast alternating-block image (0x00/0xFF stripes + gradients) to exercise Q100 |DC|=1024, ZRL, and 0xFF stuffing.
+  (def m1g-fill-stress ((buf !u8-vec) (i i64) (n i64) (w i64) (ch i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((px (fx/ i ch))
+             (x (fxmod px w))
+             (y (fx/ px w))
+             (bx (fxshr x 3))
+             (by (fxshr y 3))
+             (v (cond
+                  ((fx= (fxand by 3) 0) (if (fx= (fxand bx 1) 0) 0 255))
+                  ((fx= (fxand by 3) 1) (if (fx= (fxand (fx+ x y) 1) 0) 0 255))
+                  (t (fxand (fx+ (fx* x 13) (fx* y 29)) 255)))))
+        (m1g-fill-stress (u8-vec-set buf i v) (fx+ i 1) n w ch))))
+
+  ;; Verifies round-trip decode validity and raw == Image bit-exactness for one (w, h, ch, sub, q) fast-encode case.
+  (def- chk-m1g-case ((w i64) (h i64) (ch i64) (sub sym) (q i64) (tag str)) -> i64
+    (let* ((n (fx* (fx* w h) ch))
+           (pix (m1g-fill-stress (u8-vec-make n 0) 0 n w ch))
+           (raw (bytes-from-tvec pix 0 n))
+           (im (match (img/image-make w h ch 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (opts (je/jpeg-enc-opts q sub nil 0 67108864))
+           (bs (match (je/jpeg-encode-opts im opts) ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+           (dec (match (jd/jpeg-decode-image bs) ((res/Ok d) d) ((res/Err e) (error (cat tag " decode: " e))))))
+      (h/chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)) (cat tag " dims"))
+      (if (not (eq sub 'y444))
+        (let ((br (match (je/jpeg-encode-fast-raw raw w h ch q) ((res/Ok s) s) ((res/Err e) (error (cat tag " raw: " e))))))
+          (h/chk (equal br bs) (cat tag " raw == image")))
+        0)
+      0))
+
+  ;; Verifies Wave M1G 256-bit FDCT, MSB 2x branchless Huffman, Q100 |DC|=1024 slow-range, and mode 14 partial-bottom fast encode.
+  (def test-m1g-fast-enc-regressions () -> i64
+    ;; Mode 14 partial-bottom strips (h % 16 in {1, 2, 5, 7, 8}) + odd/aligned widths + Q1..Q100 stress.
+    (chk-m1g-case 32 17 3 'y420 75 "m1g y420 32x17 h%16=1")
+    (chk-m1g-case 48 18 3 'y420 85 "m1g y420 48x18 h%16=2")
+    (chk-m1g-case 64 21 3 'y420 95 "m1g y420 64x21 h%16=5")
+    (chk-m1g-case 32 23 3 'y420 100 "m1g y420 32x23 Q100 |DC|=1024")
+    (chk-m1g-case 64 24 3 'y420 75 "m1g y420 64x24 h%16=8")
+    (chk-m1g-case 32 8 3 'y420 100 "m1g y420 32x8 single-half-row Q100")
+    (chk-m1g-case 16 1 3 'y420 1 "m1g y420 16x1 Q1")
+    (chk-m1g-case 64 48 3 'y444 100 "m1g y444 64x48 Q100")
+    (chk-m1g-case 32 32 1 'gray 100 "m1g gray 32x32 Q100 |DC|=1024")
+    (chk-m1g-case 48 40 3 'y420 50 "m1g y420 48x40 Q50")
+    ;; Hostile etab flt=15 mode=14 Lr5j_dummy regressions: r13=-22 (bc=86) stale-byte leak & r13=0 (bc=64) shl-mod-64 no-op.
+    (let ((want-done (if (jpeg-row-kernel-active?) 1 0)))
+      (m1g-chk-dummy-trigger 127 7 204 204 1 27 1 26 want-done "m1g dummy r13=-22")
+      (m1g-chk-dummy-trigger 0 0 204 255 174762 18 1398101 22 want-done "m1g dummy r13=0")
+      (test-m1g-etab-hygiene want-done))
+    ;; Tight max-output-bytes on mode 14 bottom-half row must fail cleanly with Err.
+    (let* ((n (fx* (fx* 64 24) 3))
+           (pix (m1g-fill-stress (u8-vec-make n 0) 0 n 64 3))
+           (im (match (img/image-make 64 24 3 8 pix) ((res/Ok i) i) ((res/Err e) (error e))))
+           (tight (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'y420 nil 0 1024))))
+      (h/chk (match tight ((res/Err e) (equal e "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "m1g tight max-output-bytes on partial-bottom"))
+    0)
+
+)

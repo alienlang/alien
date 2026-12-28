@@ -1,0 +1,50 @@
+;;; tests/game/jni_lifecycle_mods/fixture.aln -- Freestanding game ABI adapters and shared fixture state.
+
+(module jni_lifecycle_mods.fixture
+  (import android_mock_env :only (wd wd! bump!))
+  (export stub-get stub-large stub-abi-version stub-init stub-step stub-last-needed stub-render)
+
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c fix-init "ag_fixture_init_s" ((seed i64) (vw i64) (vh i64)) -> i64)
+  (extern-c fix-step "ag_fixture_step_s" ((st c-ptr) (sz i64) (il i64) (ol i64) (dt i64)) -> i64)
+  (extern-c fix-render "ag_fixture_render_s" ((st c-ptr) (sz i64) (out c-ptr) (cap i64)) -> i64)
+
+  ;; Fixture state words: booted +0, steps +8, overrides +16, render mode +24, last needed +32,
+  ;; recorded faults +40, step attempts +48, GL recorder +56, tagged live blocks +64, failing GL call +72,
+  ;; alien_lib_init result +80, ABI version +88, ag_init calls +96, last ag_step dt +104, and the tagged
+  ;; heap controls +112/+120/+128 that android_tagged_heap.aln documents.
+  ;; Reads booted for f=0, overrides for f=1, and steps otherwise.
+  (def stub-get ((f i64)) -> i64 !ffi
+    (wd (c-state) (cond ((fx= f 0) 0) ((fx= f 1) 16) (t 8))))
+
+  ;; Selects the fixture render mode: 0 ordinary, 1 past 8 KiB, 2 mismatched total.
+  (def stub-large ((on i64)) -> i64 !ffi (wd! (c-state) 24 on))
+
+  ;; Game C-ABI fixture that the JNI bridge calls. The Typed Alien-S fixture leaf owns the AGDL
+  ;; bytes and the state transitions, so these entries only adapt pointers and widths.
+  (def stub-abi-version () -> i64 !ffi (wd (c-state) 88))
+
+  ;; Counts the call, then validates the boot arguments through the fixture leaf.
+  (def stub-init ((seed i64) (vw i64) (vh i64)) -> i64 !ffi
+    (progn (bump! (c-state) 96) (fix-init seed vw vh)))
+
+  ;; Counts every call before the fixture can reject it, passing length zero for null arrays.
+  (def stub-step ((ib int) (il i64) (ob int) (ol i64) (dt i64)) -> i64 !ffi
+    (let ((st (c-state)))
+      (bump! st 48)
+      (wd! st 104 dt)
+      (fix-step st 40 (if (= ib 0) 0 il) (if (= ob 0) 0 ol) dt)))
+
+  ;; Returns the byte count the last render needed.
+  (def stub-last-needed () -> i64 !ffi (wd (c-state) 32))
+
+  ;; Renders through the fixture leaf, and records a fault when the result is not the exact byte
+  ;; count or AG_ERR_BUF_TOO_SMALL (-6) for a null or short buffer.
+  (def stub-render ((out int) (cap i64)) -> i64 !ffi
+    (let* ((st (c-state))
+           (wrote (fix-render st 40 out (if (and (not (= out 0)) (fx> cap 0)) cap 0)))
+           (want (if (or (fx< cap (wd st 32)) (= out 0)) -6 (wd st 32))))
+      (if (fx= wrote want) nil (bump! st 40))
+      wrote))
+
+)

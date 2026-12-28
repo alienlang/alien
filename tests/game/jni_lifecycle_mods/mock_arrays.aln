@@ -1,0 +1,67 @@
+;;; tests/game/jni_lifecycle_mods/mock_arrays.aln -- JNI mock array copies, bounds, allocation cap and exception checks.
+
+(module jni_lifecycle_mods.mock_arrays
+  (import android_mock_env :only (wd wd! arr-len arr-data mock-get-array-length mock-get-byte-region
+      mock-set-byte-region mock-set-short-region mock-new-byte-array mock-exception-check
+      mock-exception-clear mk-env free-allocs mk-mock-arr))
+  (import jni_lifecycle_mods.fixture :only (stub-last-needed stub-render))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-mock-jni)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+
+  ;; Allocates tracked byte arrays until the mock holds n of them, stopping at the first failure.
+  (def- fill-allocs ((env int) (n i64)) -> i64 !ffi
+    (if (or (fx>= (wd env 8) n) (= (mock-new-byte-array env 1) 0)) 0 (fill-allocs env n)))
+
+  ;; Checks the mock itself on a throwaway JNIEnv: exact copies at an offset, a fault for each of
+  ;; six bad ranges with nothing copied, short elements, the 32-array cap, and the exception flag.
+  (def verify-mock-jni () -> i64 (!io !ffi)
+    (let* ((env (mk-env))
+           (raw (c-calloc 8 1)) (arr (mk-mock-arr 8 raw))
+           (sraw (c-calloc 4 2)) (sarr (mk-mock-arr 4 sraw))
+           (buf (c-calloc 16 1))
+           (out (c-calloc 192 1)))
+      (if (or (= env 0) (= arr 0) (= sarr 0) (= buf 0) (= out 0))
+        (progn
+          (c-free out) (c-free buf) (c-free sarr) (c-free sraw) (c-free arr) (c-free raw) (c-free env)
+          (chk (fx= 1 0) "mock JNI alloc"))
+        (let* ((_ (ffi-write-u8 raw 2 11)) (_ (ffi-write-u8 raw 4 13)) (_ (ffi-write-u8 buf 3 99))
+               (_ (mock-get-byte-region env arr 2 3 buf))
+               (copied (and (fx= (ffi-read-u8 buf 0) 11) (fx= (ffi-read-u8 buf 2) 13) (fx= (ffi-read-u8 buf 3) 99)))
+               (_ (mock-get-byte-region env arr 0 9 buf))
+               (_ (mock-get-byte-region env arr -1 1 buf))
+               (_ (mock-get-byte-region env arr 0 -1 buf))
+               (_ (mock-get-byte-region env 0 0 1 buf))
+               (_ (mock-get-byte-region env arr 0 1 0))
+               (_ (mock-set-byte-region env arr 8 1 buf))
+               (bad-ranges (and (fx= (wd env 24) 6) (fx= (ffi-read-u8 buf 0) 11) (fx= (ffi-read-u8 raw 2) 11)))
+               (_ (ffi-write-u16 buf 0 513)) (_ (ffi-write-u16 buf 2 1027))
+               (_ (mock-set-short-region env sarr 1 2 buf))
+               (shorts (and (fx= (ffi-read-u16 sraw 2) 513) (fx= (ffi-read-u16 sraw 4) 1027) (fx= (ffi-read-u16 sraw 0) 0)))
+               (empty (mock-new-byte-array env 0))
+               ;; A negative length while a slot is still free. Past the cap either rule refuses it, so the
+               ;; case wouldn't show which one did, and a mock that dropped its length check would pass.
+               (neg-len (mock-new-byte-array env -1))
+               (neg-slots (wd env 8))
+               (_ (fill-allocs env 32))
+               (past-cap (mock-new-byte-array env 1))
+               (_ (wd! env 16 256))
+               (raised (mock-exception-check env))
+               (_ (mock-exception-clear env))
+               (render-ok (and (fx= (stub-render 0 192) -6) (fx= (stub-render out 191) -6)
+                               (fx= (stub-render out -1) -6) (fx= (stub-render out 192) 192)
+                               (fx= (stub-last-needed) 192) (fx= (wd (c-state) 40) 0)))
+               (ok (and copied render-ok bad-ranges shorts (fx= (mock-get-array-length env 0) 0)
+                        (fx= (mock-get-array-length env arr) 8)
+                        (not (= empty 0)) (fx= (arr-len empty) 0) (not (= (arr-data empty) 0))
+                        (= past-cap 0) (= neg-len 0) (fx= neg-slots 1) (fx= (wd env 24) 8)
+                        raised (not (mock-exception-check env))
+                        (not (= (ffi-read-ptr env 0) 0)))))
+          (free-allocs env 0)
+          (c-free out) (c-free buf) (c-free sarr) (c-free sraw) (c-free arr) (c-free raw) (c-free env)
+          (chk ok "mock JNI copies, ranges, cap, exception flag")))))
+
+)

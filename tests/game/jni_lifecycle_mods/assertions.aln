@@ -1,0 +1,10 @@
+;;; tests/game/jni_lifecycle_mods/assertions.aln -- Failure reporting for the JNI lifecycle checks.
+
+(module jni_lifecycle_mods.assertions
+  (export chk)
+
+  ;; Print the failing JNI assertion and count it once.
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] test_android_jni_lifecycle: " msg)) 1)))
+
+)

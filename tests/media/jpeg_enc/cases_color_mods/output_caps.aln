@@ -1,0 +1,58 @@
+;;; tests/media/jpeg_enc/cases_color_mods/output_caps.aln -- R5 entropy row headroom and exact output caps on gray and Y420 paths.
+
+(module jpeg_enc.cases_color_mods.output_caps
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.modes_and_fixtures :only (fill-noise-u8 unwrap-str))
+  (export test-r5-tight-max-output-one test-r5-multirow-headroom-stop test-r5-tight-max-output)
+
+  ;; Verifies R5 flt=15 mid-row headroom stop resumes remaining MCUs cleanly down to exact max-output-bytes.
+  (def test-r5-tight-max-output-one ((sub sym) (ch i64)) -> i64
+    (let* ((w 1024) (h 64)
+           (pix (fill-noise-u8 (u8-vec-make (fx* (fx* w h) ch) 0) 0 (fx* (fx* w h) ch) 42))
+           (im (match (img/image-make w h ch 8 pix) ((res/Ok x) x) ((res/Err e) (error e))))
+           (full (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 1000000))
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+           (sz (len full))
+           (r-exact (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 sz)))
+           (r-plus (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 (fx+ sz 10))))
+           (r-minus (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 (fx- sz 1)))))
+      (h/chk (fx>= sz 65536) "r5 tight-cap fixture must exercise >= 65536 fast path")
+      (h/chk (match r-exact ((res/Ok b) (equal b full)) ((res/Err _) nil)) "r5 flt=15 exact max-output-bytes failed")
+      (h/chk (match r-plus ((res/Ok b) (equal b full)) ((res/Err _) nil)) "r5 flt=15 tight +10 max-output-bytes failed")
+      (h/chk (match r-minus ((res/Err m) (equal m "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+           "r5 flt=15 exact-1 cap must reject")))
+
+  ;; Verifies multi-row R5 flt=15 batches (mode 0 Gray8 / mode 11 RGB24) reset done=0 on between-row headroom breaks.
+  (def test-r5-multirow-headroom-stop () -> i64
+    (let* ((g1 (h/make-rand-img 128 170 1 1024))
+           (g2 (h/make-rand-img 128 128 1 88888))
+           (r1 (h/make-rand-img 16 1365 3 1034))
+           (r2 (h/make-rand-img 32 682 3 1036))
+           (bg1 (unwrap-str (je/jpeg-encode-fast g1 85)))
+           (bg2 (unwrap-str (je/jpeg-encode-fast g2 100)))
+           (br1 (unwrap-str (je/jpeg-encode-fast r1 85)))
+           (br2 (unwrap-str (je/jpeg-encode-fast r2 85)))
+           (rg1 (unwrap-str (je/jpeg-encode-fast-raw (bytes-from-tvec (img/image-bytes g1) 0 (u8-vec-len (img/image-bytes g1))) 128 170 1 85)))
+           (rr2 (unwrap-str (je/jpeg-encode-fast-raw (bytes-from-tvec (img/image-bytes r2) 0 (u8-vec-len (img/image-bytes r2))) 32 682 3 85))))
+      (h/chk (equal bg1 rg1) "r5 multirow gray 128x170 raw-str parity")
+      (h/chk (equal br2 rr2) "r5 multirow rgb 32x682 raw-str parity")
+      (h/chk (match (jd/jpeg-decode bg1) ((res/Ok d) (fx= (img/image-height (jd/jpegdecoded-image d)) 170)) ((res/Err _) nil))
+           "r5 multirow gray 128x170 decode failed")
+      (h/chk (match (jd/jpeg-decode bg2) ((res/Ok d) (fx= (img/image-height (jd/jpegdecoded-image d)) 128)) ((res/Err _) nil))
+           "r5 multirow gray 128x128 q100 decode failed")
+      (h/chk (match (jd/jpeg-decode br1) ((res/Ok d) (fx= (img/image-height (jd/jpegdecoded-image d)) 1365)) ((res/Err _) nil))
+           "r5 multirow rgb 16x1365 decode failed")
+      (h/chk (match (jd/jpeg-decode br2) ((res/Ok d) (fx= (img/image-height (jd/jpegdecoded-image d)) 682)) ((res/Err _) nil))
+           "r5 multirow rgb 32x682 decode failed")))
+
+  ;; Regression test for R5 flt=15 mid-row early stop and multi-row between-row headroom break on Y420 and Gray8.
+  (def test-r5-tight-max-output () -> i64
+    (test-r5-tight-max-output-one 'y420 3)
+    (test-r5-tight-max-output-one 'gray 1)
+    (test-r5-multirow-headroom-stop))
+
+)

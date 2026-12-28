@@ -1,0 +1,36 @@
+;;; tests/media/jpeg_enc/cases_color_mods/raw_inputs.aln -- JPEG raw input parity and rejection of invalid lengths, quality and channels.
+
+(module jpeg_enc.cases_color_mods.raw_inputs
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.modes_and_fixtures :only (unwrap-str))
+  (export test-raw-str-one test-raw-str-parity)
+
+  ;; Verifies zero-copy jpeg-encode-fast-raw & jpeg-encode-raw match jpeg-encode-fast / jpeg-encode byte-for-byte.
+  (def test-raw-str-one ((w i64) (h i64) (ch i64) (q i64)) -> i64
+    (let* ((im (h/make-grad-img w h ch))
+           (raw (bytes-from-tvec (img/image-bytes im) 0 (u8-vec-len (img/image-bytes im))))
+           (ef (unwrap-str (je/jpeg-encode-fast im q)))
+           (rf (unwrap-str (je/jpeg-encode-fast-raw raw w h ch q)))
+           (eo (unwrap-str (je/jpeg-encode im q)))
+           (ro (unwrap-str (je/jpeg-encode-raw raw w h ch q))))
+      (h/chk (equal rf ef) "jpeg-encode-fast-raw must be byte-exact with jpeg-encode-fast")
+      (h/chk (equal ro eo) "jpeg-encode-raw must be byte-exact with jpeg-encode")))
+
+  ;; Tests zero-copy raw-str API on aligned, partial-bottom-row, odd-dim, gray8, and invalid-input cases.
+  (def test-raw-str-parity () -> i64
+    (test-raw-str-one 32 32 3 75)
+    (test-raw-str-one 32 24 3 75)
+    (test-raw-str-one 32 24 1 75)
+    (test-raw-str-one 17 13 3 80)
+    (test-raw-str-one 17 13 1 80)
+    (h/chk (match (je/jpeg-encode-fast-raw "abc" 2 2 1 75) ((res/Err _) t) ((res/Ok _) nil))
+         "jpeg-encode-fast-raw must reject mismatched length")
+    (h/chk (match (je/jpeg-encode-fast-raw "abcd" 2 2 1 0) ((res/Err _) t) ((res/Ok _) nil))
+         "jpeg-encode-fast-raw must reject quality=0")
+    (h/chk (match (je/jpeg-encode-fast-raw "abcd" 1 1 4 75) ((res/Err _) t) ((res/Ok _) nil))
+         "jpeg-encode-fast-raw must reject ch=4"))
+
+)

@@ -1,0 +1,39 @@
+;;; tests/media/jpeg_enc/cases_fast_mods/subsampling_parity.aln -- Golden encode and decode digests for RGB and gray subsampling modes.
+
+(module jpeg_enc.cases_fast_mods.subsampling_parity
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.cases_fast_mods.decoder_fixtures :only (m1a-mk-422-jpg))
+  (import jpeg_enc.cases_fast_mods.parity_fixtures :only (chk-sha4 m1a-mk-im))
+  (export test-m1a-subsampling-parity)
+
+  ;; Runs Wave M1A byte-exact parity for 4:4:4 (mode 13 + mode 12 + mode 4), Gray (mode 6), and 4:2:2 (mode 5 + dmode=3).
+  (def test-m1a-subsampling-parity () -> i64
+    (let* ((im64 (m1a-mk-im 64 16 3))
+           (im61 (m1a-mk-im 61 19 3))
+           (ig64 (m1a-mk-im 64 16 1))
+           (ig63 (m1a-mk-im 63 17 1))
+           (o444 (je/jpeg-enc-opts 85 'y444 nil 0 1048576))
+           (ogry (je/jpeg-enc-opts 85 'gray nil 0 1048576))
+           (e64 (match (je/jpeg-encode-opts im64 o444) ((res/Ok s) s) ((res/Err e) (error e))))
+           (e61 (match (je/jpeg-encode-opts im61 o444) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eg64 (match (je/jpeg-encode-opts ig64 ogry) ((res/Ok s) s) ((res/Err e) (error e))))
+           (eg63 (match (je/jpeg-encode-opts ig63 ogry) ((res/Ok s) s) ((res/Err e) (error e))))
+           (d444-64 (match (jd/jpeg-decode-image e64) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d444-61 (match (jd/jpeg-decode-image e61) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (dg64 (match (jd/jpeg-decode-image eg64) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (dg63 (match (jd/jpeg-decode-image eg63) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d422-64 (match (jd/jpeg-decode-image (m1a-mk-422-jpg 64 16)) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e))))
+           (d422-63 (match (jd/jpeg-decode-image (m1a-mk-422-jpg 63 17)) ((res/Ok im) (let ((p (img/image-bytes im))) (bytes-from-tvec p 0 (u8-vec-len p)))) ((res/Err e) (error e)))))
+      (chk-sha4 e64 82 58 244 152 "m1a y444 enc64")
+      (chk-sha4 e61 141 47 137 1 "m1a y444 enc61")
+      (chk-sha4 d444-64 121 185 255 188 "m1a y444 dec64")
+      (chk-sha4 d444-61 124 224 103 226 "m1a y444 dec61")
+      (chk-sha4 dg64 241 2 159 48 "m1a gray dec64")
+      (chk-sha4 dg63 96 152 57 170 "m1a gray dec63")
+      (chk-sha4 d422-64 18 198 73 125 "m1a 422 dec64")
+      (chk-sha4 d422-63 196 232 233 63 "m1a 422 dec63")))
+
+)

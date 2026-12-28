@@ -1,0 +1,66 @@
+;;; tests/media/webp_meta_hardening_mods/malformed_riff.aln -- Malformed RIFF chunk, VP8X canvas and ANMF container rejection.
+
+(module webp_meta_hardening_mods.malformed_riff
+  (import image_codec :as ic)
+  (import webp :as webp)
+  (import webp_meta_hardening_mods.support :only (chk is-err-has? u8 u16le u32le rep-byte riff-chunk
+      riff-webp mk-vp8x-payload mk-anmf-payload mk-vp8l-payload))
+  (export test-malformed-riff-vp8x)
+
+  ;; Tests adversarial RIFF, VP8X, and ANMF containers with exact expected error-substring assertions.
+  (def test-malformed-riff-vp8x ((errs (list str))) -> (list str)
+    (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 8 64))
+           (alim (webp/webp-anim-limits lim 4 65536 65536 65536 1048576))
+           ;; 1) Outer chunk payload = 0xFFFFFFFF
+           (c-u32max (riff-webp (cat "VP8L" (cat (u32le 4294967295) (rep-byte 16 0 (strbuf-new 16))))))
+           ;; 2) Odd-byte padding EOF: payload len 5 needs pad byte (total 14 bytes after WEBP), omit pad byte!
+           (c-odd-eof (cat "RIFF" (cat (u32le 17) (cat "WEBP" (cat "VP8L" (cat (u32le 5) (mk-vp8l-payload 1 1 0 0 "")))))))
+           ;; 3) VP8X chunk with oversized 24-bit canvas (65536 x 65536 = 2^32 pixels)
+           (c-big24 (riff-webp (riff-chunk "VP8X" (mk-vp8x-payload 0 65536 65536))))
+           ;; 4) VP8X with non-zero reserved bits
+           (c-rsv (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 193 4 4))
+                                  (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 0))))))
+           ;; 5) VP8X with sub-chunk size 0xFFFFFFFF inside walk-vp8x
+           (c-submax (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 0 4 4))
+                                     (cat "JUNK" (cat (u32le 4294967295) "abcd")))))
+           ;; 6) VP8X + ANIM + truncated ANMF (< 16 bytes)
+           (c-short-anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                         (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                              (riff-chunk "ANMF" (rep-byte 15 0 (strbuf-new 15)))))))
+           ;; 7) VP8X + ANIM + 5 ANMF chunks exceeding max-frames=4
+           (one-anmf (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0 (riff-chunk "VP8L" (mk-vp8l-payload 2 2 0 0 (u8 0))))))
+           (c-5anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                    (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                         (cat one-anmf (cat one-anmf (cat one-anmf (cat one-anmf one-anmf))))))))
+           ;; 8) Nested ANMF inside ANMF
+           (c-nested-anmf (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                          (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                               (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0 one-anmf))))))
+           ;; 9) ANMF inner sub-chunk size 0xFFFFFFFF
+           (c-anmf-max (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 2 4 4))
+                                       (cat (riff-chunk "ANIM" (cat (u32le 0) (u16le 0)))
+                                            (riff-chunk "ANMF" (mk-anmf-payload 0 0 2 2 10 0
+                                                                 (cat "VP8L" (cat (u32le 4294967295) "1234"))))))))
+           ;; 10) Orphan ALPH not followed by VP8
+           (c-orphan-alph (riff-webp (cat (riff-chunk "VP8X" (mk-vp8x-payload 16 4 4))
+                                          (cat (riff-chunk "ALPH" (u8 0))
+                                               (riff-chunk "VP8L" (mk-vp8l-payload 4 4 1 0 (u8 0)))))))
+           ;; 11) Trailing RIFF chunk with odd padding EOF after simple VP8L
+           (c-trail-eof (cat "RIFF" (cat (u32le 29)
+                                         (cat "WEBP" (cat (riff-chunk "VP8L" (mk-vp8l-payload 1 1 0 0 (u8 0)))
+                                                          (cat "ICMT" (cat (u32le 3) "abc"))))))))
+      (->> errs
+           (chk (is-err-has? (webp/webp-decode-opts c-u32max lim) "RIFF chunk exceeds container") "riff-u32max")
+           (chk (is-err-has? (webp/webp-decode-opts c-odd-eof lim) "RIFF chunk exceeds container") "riff-odd-eof")
+           (chk (is-err-has? (webp/webp-decode-opts c-big24 lim) "VP8X canvas exceeds limits") "riff-big24")
+           (chk (is-err-has? (webp/webp-decode-opts c-rsv lim) "non-zero VP8X reserved bits") "riff-vp8x-rsv")
+           (chk (is-err-has? (webp/webp-decode-opts c-submax lim) "RIFF chunk exceeds container") "riff-submax")
+           (chk (is-err-has? (webp/webp-decode-anim c-short-anmf alim) "invalid ANMF chunk") "riff-short-anmf")
+           (chk (is-err-has? (webp/webp-decode-anim c-5anmf alim) "animation frame limit exceeded") "riff-5anmf-anim")
+           (chk (is-err-has? (webp/webp-parse-riff-layout c-5anmf lim 4) "animation frame limit exceeded") "riff-5anmf-layout")
+           (chk (is-err-has? (webp/webp-decode-anim c-nested-anmf alim) "nested animation or VP8X chunk in ANMF") "riff-nested-anmf")
+           (chk (is-err-has? (webp/webp-decode-anim c-anmf-max alim) "ANMF sub-chunk exceeds frame") "riff-anmf-max")
+           (chk (is-err-has? (webp/webp-decode-opts c-orphan-alph lim) "ALPH must immediately precede VP8") "riff-orphan-alph")
+           (chk (is-err-has? (webp/webp-decode-opts c-trail-eof lim) "truncated trailing RIFF chunk") "riff-trail-eof"))))
+
+)
