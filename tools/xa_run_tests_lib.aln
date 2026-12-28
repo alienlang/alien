@@ -1688,7 +1688,16 @@
       "tests/stdlib/media/vision_regress/gaussian_harris_mods/f64_blur_extremes.aln"
       "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_flat_path.aln"
       "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_multitile.aln"
-    ))
+      "tests/game/android_game_mods/aarch64.aln"
+      "tests/game/android_game_mods/build_mocks.aln"
+      "tests/game/android_game_mods/compile_mocks.aln"
+      "tests/game/android_game_mods/native_game.aln"
+      "tests/game/game_bridge_mods/runner.aln"
+      "tests/game/native_host/bridge_driver_mods/race_checks_close.aln"
+      "tests/game/native_host/bridge_driver_mods/race_checks_exit.aln"
+      "tests/game/native_host/bridge_driver_mods/race_checks_join.aln"
+      "tests/game/native_host/bridge_driver_mods/race_checks_starts.aln"
+      "tests/game/native_host/bridge_driver_mods/race_checks_waits.aln"))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-13 () -> (list str)

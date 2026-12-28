@@ -1,0 +1,18 @@
+;;; tests/game/native_host/bridge_driver_mods/race_checks_waits.aln -- Spin until callers are inside the bridge or a mutex is held.
+
+(module bridge_driver_mods.race_checks_waits
+  (export await-callers await-held)
+  (import nh_trace :as nt)
+  (import bridge_driver_mods.core :only (w-done))
+  (extern-c c-yield "sched_yield" () -> i32)
+  (extern-c m-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c m-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+
+  ;; Wait until each of n callers is inside the bridge or done. Read done first: a call that left can then not count twice.
+  (def await-callers ((q int) (n i64)) -> i64 !ffi
+    (let ((done (ffi-atomic-load-acq-u32 (nt/nh-ctx) (fx* 8 (w-done)))))
+      (if (fx= (fx+ done (ffi-atomic-load-acq-u32 q 104)) n) 0 (progn (c-yield) (await-callers q n)))))
+
+  ;; Wait until another thread holds mu. A trylock that succeeds is released at once.
+  (def await-held ((mu int)) -> i64 !ffi
+    (if (fx= (m-trylock mu) 0) (progn (m-unlock mu) (c-yield) (await-held mu)) 0)))

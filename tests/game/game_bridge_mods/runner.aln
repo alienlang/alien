@@ -1,0 +1,30 @@
+;;; tests/game/game_bridge_mods/runner.aln -- Runs step programs in tests/web/desktop_e2e_shim.mjs.
+
+(module game_bridge_mods.runner
+  (export run-ops run-seq run-steps)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import game_bridge_mods.json_values :only (jlist jmap map-ops-to-vecs seq-blocks-to-vec))
+
+  ;; Invoke tests/web/desktop_e2e_shim.mjs and decode stdout JSON.
+  (def- exec-bridge ((node-bin str) (payload str) (label str)) -> any !exec
+    (let* ((rr (sh/exec-cmd (list node-bin "tests/web/desktop_e2e_shim.mjs") payload))
+           (_ (if (fx= (at rr 0) 0) t (error (cat "FAIL: " label " exited " (str (at rr 0)) ": " (at rr 2)))))
+           (dec (j/decode (at rr 1))))
+      (if (eq (car dec) 'ok) (cdr dec) (error (cat "FAIL: " label " invalid JSON")))))
+
+  ;; Invoke desktop_e2e_shim.mjs in ops mode ({init, ops}).
+  (def run-ops ((node-bin str) (init-steps (list any)) (ops-pairs (list any)) (label str)) -> any !exec
+    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
+                                         (cons "ops" (jmap (map-ops-to-vecs ops-pairs nil))))))))
+      (exec-bridge node-bin payload label)))
+
+  ;; Invoke desktop_e2e_shim.mjs in seq mode ({init, seq}).
+  (def run-seq ((node-bin str) (init-steps (list any)) (seq-blocks (list any)) (label str)) -> any !exec
+    (let ((payload (j/encode (jmap (list (cons "init" (jlist init-steps))
+                                         (cons "seq" (seq-blocks-to-vec seq-blocks (vec))))))))
+      (exec-bridge node-bin payload label)))
+
+  ;; Invoke desktop_e2e_shim.mjs in single-steps mode ({steps}).
+  (def run-steps ((node-bin str) (steps (list any)) (label str)) -> any !exec
+    (exec-bridge node-bin (j/encode (jmap (list (cons "steps" (jlist steps))))) label)))

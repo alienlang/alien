@@ -1,0 +1,42 @@
+;;; tests/game/android_game_mods/compile_mocks.aln -- Leaf, driver and shared runtime objects for test_android_game.aln.
+
+(module android_game_mods.compile_mocks
+  (export compile-mocks)
+  (import sh :as sh)
+  (import android_game_mods.link_and_run :only (checked compile-bridge))
+
+  ;; Build the two freestanding leaves, hosted fixtures and one shared runtime for arch into wd.
+  (def compile-mocks ((wd str) (arch str)) -> i64 (!exec !try)
+    (let* ((target (cat arch "-linux"))
+           (fs-target (cat arch "-none"))
+           (src "ext/game/android/jni/alien_game_jni.aln")
+           (bridge (sh/path-join wd "bridge.o"))
+           (jni (sh/path-join wd "jni_lifecycle.o"))
+           (gl (sh/path-join wd "gles3_draw.o"))
+           (heap (sh/path-join wd "tagged_heap.o")))
+      (checked (list "build/alien" "--target" fs-target "-O2" "--verify-ir" "--hidden"
+                     "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" (sh/path-join wd "ag.o")))
+      (checked (list "build/alien" "--target" fs-target "-O2" "--verify-ir"
+                     "--file" "tests/game/ag_render_fixture_s.aln" "--out-obj" (sh/path-join wd "fixture.o")))
+      (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--verify-ir" "--allow-static-mut" "--allow-extern-object"
+                     (cat "mock_exception_clear:0:8:linker,mock_get_array_length:0:8:linker,mock_new_byte_array:0:8:linker,"
+                          "mock_get_byte_region:0:8:linker,mock_set_byte_region:0:8:linker,mock_set_short_region:0:8:linker,"
+                          "mock_exception_check:0:8:linker")
+                     "--file" "tests/game/android_jni_callbacks_s.aln" "--out-obj" (sh/path-join wd "callbacks.o")))
+      (compile-bridge src bridge target)
+      (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "jni_lifecycle_"
+                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "--file" "tests/game/test_android_jni_lifecycle_driver.aln" "--out-obj" jni))
+      (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "gles3_draw_"
+                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "--file" "tests/game/test_android_gles3_draw_driver.aln" "--out-obj" gl))
+      (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "tagged_heap_"
+                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "--file" "tests/game/android_tagged_heap.aln" "--out-obj" heap))
+      (if (equal arch "x86-64")
+        (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--allow-static-mut" "--allow-syscall"
+                       "--trap-mode" "inline" "--verify-ir" "--file" "tests/game/android_tbi_s.aln"
+                       "--out-obj" (sh/path-join wd "tbi.o")))
+        0)
+      (checked (list "build/alien" "--target" target "--lib" "--emit-lib-rt"
+                     "--rt-from" bridge "--rt-from" jni "--rt-from" gl "--rt-from" heap "--out-obj" (sh/path-join wd "runtime.o"))))))

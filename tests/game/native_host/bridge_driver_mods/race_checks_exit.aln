@@ -1,0 +1,35 @@
+;;; tests/game/native_host/bridge_driver_mods/race_checks_exit.aln -- An error ends the worker while callers wait for it.
+
+(module bridge_driver_mods.race_checks_exit
+  (export check-worker-exit worker-exit-races)
+  (import bridge_driver_mods.core :only (sentinel trap-dt cap must must-be in-p job open-game))
+  (import bridge_driver_mods.callers :only (caller start! start-callers join-callers))
+  (import bridge_driver_mods.race_checks_waits :only (await-callers))
+  (extern-c b-init "ag_bridge_init" ((q c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+  (extern-c b-step "ag_bridge_step" ((q c-ptr) (p c-ptr) (n i32) (dt i32)) -> i32)
+  (extern-c b-render "ag_bridge_render" ((q c-ptr) (p c-ptr) (n i32)) -> i32)
+  (extern-c m-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c m-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+
+  ;; An error ends the worker while its caller waits in await-reply. The deferred stopped wakes that caller with
+  ;; -3 and leaves the state at 4. Later calls return -3 too, and close frees the queue.
+  (def check-worker-exit () -> i64 !ffi
+    (let ((q (open-game (sentinel))) (in (in-p)))
+      (must-be "worker exit"
+        (list (b-step q in 64 16667) (b-step q in 64 (trap-dt)) (b-step q in 64 16667) (b-init q (sentinel) 360 640)
+              (b-render q (ffi-read-ptr (job 0) 16) (cap)) (ffi-read-i32 q 40) (b-close q))
+        (list 0 -3 -3 -3 -3 4 0))))
+
+  ;; The worker ends while four renders and the failing step are inside the bridge.
+  (def worker-exit-races ((i i64)) -> i64 !ffi
+    (if (fx= i 0) 0
+      (let* ((q (open-game (sentinel))) (mu (ffi-read-ptr q 0)))
+        (must (fx= (m-lock mu) 0) "lock")
+        (start-callers 0 4 q 1)
+        (start! 4 q 1 (trap-dt) (ffi-callback caller ((j c-ptr)) -> c-ptr))
+        (await-callers q 5)
+        (must (fx= (m-unlock mu) 0) "unlock")
+        (join-callers 0 5 1 t)
+        (must-be "close" (list (b-close q)) (list 0))
+        (worker-exit-races (fx- i 1))))))

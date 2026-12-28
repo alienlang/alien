@@ -1,0 +1,28 @@
+;;; tests/game/android_game_mods/native_game.aln -- Plays the real Saucer Breaker game for test_android_game.aln.
+
+(module android_game_mods.native_game
+  (export check-native-game)
+  (import sh :as sh)
+  (import str :as s)
+  (import android_game_mods.link_and_run :only (checked run-mocks compile-game link-native))
+
+  ;; Play the default native entry on a tagged heap. The Wasm entry of the same game must fail to boot here.
+  (def check-native-game ((cc str) (wd str) (bridge str) (arch str)) -> i64 (!io !exec !try)
+    (let ((target (cat arch "-linux"))
+          (game (sh/path-join wd "game.o"))
+          (wasm-game (sh/path-join wd "wasm-game.o")))
+      (checked (list "build/alien" "--target" (cat arch "-none") "-O2" "--verify-ir" "--hidden" "--allow-static-mut"
+                     "--file" "ext/game/native/ag_state_s.aln" "--out-obj" (sh/path-join wd "state.o")))
+      (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "--lib-prefix" "native_game_"
+                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--lib-dir" "lib"
+                     "--lib-dir" "examples/games/saucer_breaker"
+                     "--file" "tests/game/test_android_native_game_driver.aln"
+                     "--out-obj" (sh/path-join wd "native_game.o")))
+      (compile-game "examples/games/saucer_breaker/saucer_breaker_native.aln" game target)
+      (compile-game "examples/games/saucer_breaker/saucer_breaker_wasm.aln" wasm-game target)
+      (run-mocks nil (link-native cc wd bridge arch game "native-game") "test_android_native_game"
+                 (list "[PASS] android_tagged_heap:"))
+      (let ((r (sh/exec-timeout 120 nil (list (link-native cc wd bridge arch wasm-game "wasm-game")) "")))
+        (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] test_android_native_game: nativeBoot\n"))
+          (progn (print "[PASS] Android mutant caught: wasm-entry") 0)
+          (error (cat "A Wasm game entry must fail nativeBoot\n" (at r 1) (at r 2))))))))
