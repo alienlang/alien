@@ -1,0 +1,90 @@
+;;; tests/media/png_mutants_mods/common.aln -- Seeded random stream and PNG chunk helpers for png_mutants_test.aln.
+
+(module png_mutants_mods.common
+  (import deflate :as z)
+  (export base-seed be32 byte-str chunk-end chunk-offsets find-type flip-bits golden-dir idat-data last-idat-end lcg make-chunk mutant-count pick rewrite-chunk set-byte)
+
+  ;; The golden vector directory.
+  (def golden-dir () -> str "tests/data/media/")
+
+  ;; The presubmit mutant count.
+  (def mutant-count () -> i64 2000)
+
+  ;; The base seed of the mutant stream.
+  (def base-seed () -> i64 20261208)
+
+  ;; One step of a 32-bit linear congruential generator.
+  (def lcg ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+  ;; A value in [0, n) drawn from the high bits of state s (n > 0).
+  (def pick ((s i64) (n i64)) -> i64
+    (fxmod (fxshr s 8) n))
+
+  ;; A one-byte string.
+  (def byte-str ((b i64)) -> str
+    (let (((sb !strbuf) (strbuf-new 1)))
+      (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; A 4-byte big-endian string.
+  (def be32 ((v i64)) -> str
+    (cat (byte-str (fxshr v 24)) (byte-str (fxshr v 16)) (byte-str (fxshr v 8)) (byte-str v)))
+
+  ;; Reads a big-endian u32 at i (caller guarantees 4 bytes).
+  (def- rd32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; Replaces byte i of s with b (i inside s).
+  (def set-byte ((s str) (i i64) (b i64)) -> str
+    (cat (sub s 0 i) (byte-str b) (sub s (fx+ i 1) (len s))))
+
+  ;; Byte offsets of every well-framed chunk from pos, in file order.
+  (def chunk-offsets ((s str) (pos i64) (acc (list i64))) -> (list i64)
+    (if (fx> (fx+ pos 12) (len s))
+      (reverse acc)
+      (let ((end (fx+ pos (fx+ 12 (rd32 s pos)))))
+        (if (fx> end (len s)) (reverse (cons pos acc)) (chunk-offsets s end (cons pos acc))))))
+
+  ;; Builds a chunk with a correct CRC from a 4-byte type and payload.
+  (def make-chunk ((ctype str) (payload str)) -> str
+    (cat (be32 (len payload)) ctype payload (be32 (z/crc32-update (z/crc32 ctype) payload))))
+
+  ;; The chunk at offset p: its full span end.
+  (def chunk-end ((s str) (p i64)) -> i64
+    (let ((e (fx+ p (fx+ 12 (rd32 s p))))) (if (fx> e (len s)) (len s) e)))
+
+  ;; Index of the k-th chunk whose type matches t (or -1).
+  (def find-type ((s str) (offs (list i64)) (t str) (k i64)) -> i64
+    (cond
+      ((null offs) -1)
+      ((and (fx<= (fx+ (car offs) 8) (len s)) (string-eq-at s (fx+ (car offs) 4) t))
+       (if (fx= k 0) (car offs) (find-type s (cdr offs) t (fx- k 1))))
+      (t (find-type s (cdr offs) t k))))
+
+  ;; Flips n random bits of s at offsets in [lo, hi).
+  (def flip-bits ((s str) (n i64) (lo i64) (hi i64) (st i64)) -> str
+    (if (or (fx<= n 0) (fx>= lo hi))
+      s
+      (let* ((s1 (lcg st)) (s2 (lcg s1)) (i (fx+ lo (pick s1 (fx- hi lo)))))
+        (flip-bits (set-byte s i (fxxor (byte s i) (fxshl 1 (pick s2 8)))) (fx- n 1) lo hi s2))))
+
+  ;; Rewrites the chunk at p with payload transformed by f-kind, fixing up its length and CRC.
+  (def rewrite-chunk ((s str) (p i64) (payload str)) -> str
+    (cat (sub s 0 p) (make-chunk (sub s (fx+ p 4) (fx+ p 8)) payload) (sub s (chunk-end s p) (len s))))
+
+  ;; Concatenates the payloads of every IDAT chunk in offs, in file order.
+  (def idat-data ((s str) (offs (list i64)) (acc str)) -> str
+    (cond
+      ((null offs) acc)
+      ((and (fx<= (fx+ (car offs) 8) (len s)) (string-eq-at s (fx+ (car offs) 4) "IDAT"))
+       (idat-data s (cdr offs) (cat acc (sub s (fx+ (car offs) 8) (fx- (chunk-end s (car offs)) 4)))))
+      (t (idat-data s (cdr offs) acc))))
+
+  ;; Offset just past the last IDAT chunk (or -1).
+  (def last-idat-end ((s str) (offs (list i64)) (best i64)) -> i64
+    (cond
+      ((null offs) best)
+      ((and (fx<= (fx+ (car offs) 8) (len s)) (string-eq-at s (fx+ (car offs) 4) "IDAT"))
+       (last-idat-end s (cdr offs) (chunk-end s (car offs))))
+      (t (last-idat-end s (cdr offs) best))))
+)

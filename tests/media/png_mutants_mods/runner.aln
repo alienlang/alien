@@ -1,0 +1,80 @@
+;;; tests/media/png_mutants_mods/runner.aln -- Corpus loading, mutant tiers and mutant dumping for png_mutants_test.aln.
+
+(module png_mutants_mods.runner
+  (import result :as res)
+  (import golden_paths :as gp)
+  (import png :as png)
+  (import png_mutants_mods.common :only (base-seed golden-dir lcg mutant-count))
+  (import png_mutants_mods.mutators :only (mutate mutator-of seed-of))
+  (import png_mutants_mods.outcomes :only (hex-of outcome-digest outcome-line outcome-ok set-digest transcript))
+  (import png_mutants_mods.limits :only (corpus-labels limit-cases))
+  (export corpus-names dump-mutants lines-of read-all run-tier)
+
+  ;; Golden PNG file names from the manifest, in manifest order.
+  (def corpus-names ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((and (fx> (len (car lines)) 4) (string-eq-at (car lines) 0 "png "))
+       (let ((sp (bytes-find-byte (car lines) 4 32)))
+         (corpus-names (cdr lines) (cons (sub (car lines) 4 (if (fx< sp 0) (len (car lines)) sp)) acc))))
+      (t (corpus-names (cdr lines) acc))))
+
+  ;; Splits s on newlines.
+  (def lines-of ((s str) (pos i64) (acc (list str))) -> (list str)
+    (let ((nl (bytes-find-byte s pos 10)))
+      (if (fx< nl 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (lines-of s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+  ;; Runs mutants i..n-1 over corpus vector cv, returning (ok err failure-reason set outcomes) and the transcript lines
+  ;; reversed. For each presubmit mutant (index below mutant-count) it keeps "<16-hex input digest> <acc|rej>" taken from
+  ;; the exact bytes it decodes; set is the digest of their sorted digests and outcomes the digest of the sorted pairs,
+  ;; the two facts the results validator freezes.
+  (def- run-mutants ((cv (vec str)) (i i64) (n i64) (st i64) (ok i64) (err i64) (lines (list str)) (seen (list str))) -> (pair (list str) (list str))
+    (if (fx>= i n)
+      (cons (list (str ok) (str err) "" (set-digest seen) (outcome-digest seen)) lines)
+      (let* ((s1 (lcg st))
+             (k (mutator-of i))
+             (m (mutate (seed-of cv i) k s1))
+             (r (png/png-decode-image m))
+             (why (outcome-ok r))
+             (ln (outcome-line i r))
+             (tag (lambda ((o str)) (if (fx< i (mutant-count)) (cons (cat (sub (hex-of (sha256 m) 0 "") 0 16) " " o) seen) seen))))
+        (if (fx> (len why) 0)
+          (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str (base-seed)) ", mutator " (str k) "): " why) "" "") lines)
+          (match r
+            ((res/Ok _) (run-mutants cv (fx+ i 1) n (lcg s1) (fx+ ok 1) err (cons ln lines) (tag "acc")))
+            ((res/Err _) (run-mutants cv (fx+ i 1) n (lcg s1) ok (fx+ err 1) (cons ln lines) (tag "rej"))))))))
+
+  ;; Reads every corpus file.
+  (def read-all ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
+    (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (gp/golden-path (car names))) acc))))
+
+  ;; Runs n mutants and reports the exact terminal record the runner parses.
+  (def run-tier ((n i64)) -> str (!io !fs-ro)
+    (let* ((names (corpus-names (lines-of (read-file (cat (golden-dir) "golden.manifest")) 0 nil) nil))
+           (cv (apply vec (read-all names nil)))
+           (lv (apply vec (corpus-labels (lines-of (read-file (cat (golden-dir) "golden.manifest")) 0 nil) nil)))
+           (lc (limit-cases cv lv 0 0 (list 0 0 0) nil))
+           (lr (car lc))
+           (pr (run-mutants cv 0 n (base-seed) 0 0 (cdr lc) nil))
+           (r (car pr)))
+      (cond
+        ((fx< (length names) 30) (cat "FAIL: corpus has only " (str (length names)) " files"))
+        ((fx> (len (nth 2 r)) 0) (cat "FAIL: " (nth 2 r)))
+        ((or (equal (nth 0 r) "0") (equal (nth 1 r) "0")) (cat "FAIL: degenerate outcomes ok=" (nth 0 r) " err=" (nth 1 r)))
+        ((fx> (len (nth 3 lr)) 0) (cat "FAIL: alphabet-limit case " (nth 3 lr)))
+        ((or (equal (nth 0 lr) "0") (equal (nth 1 lr) "0")) "FAIL: no alphabet-limit vector in the corpus")
+        (t (cat "MEDIA_PNG_MUTANTS_OK n=" (str n) " seed=" (str (base-seed)) " ok=" (nth 0 r) " err=" (nth 1 r) " huffman="
+                (nth 0 lr) "," (nth 1 lr) "," (nth 2 lr) " transcript=" (transcript (cdr pr)) " set=" (nth 3 r)
+                " outcomes=" (nth 4 r))))))
+
+  ;; Writes mutants i..n-1 to dir as <i>.png (the exact inputs main checks), returning n; the bench oracle job
+  ;; decodes these files with the pinned C arms.
+  (def dump-mutants ((cv (vec str)) (dir str) (i i64) (n i64) (st i64)) -> i64 !fs
+    (if (fx>= i n)
+      n
+      (let ((s1 (lcg st)))
+        (write-file (cat dir "/" (str i) ".png") (mutate (seed-of cv i) (mutator-of i) s1))
+        (dump-mutants cv dir (fx+ i 1) n (lcg s1)))))
+)

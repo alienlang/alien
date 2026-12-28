@@ -1,0 +1,42 @@
+;;; tests/game/wasm_ops_b_mods/slab_free.aln -- SlabRegistry free-round helpers for games_wasm_ops_b.aln.
+
+(module wasm_ops_b_mods.slab_free
+  (import game_bridge :as b)
+  (export slab-fill slab-phase slab-touch tracked-exports)
+
+  ;; Forward the exports of instance "inst" while recording live blocks by pointer and size. A free whose pointer or
+  ;; size does not match its allocation counts in "badFrees".
+  (def tracked-exports () -> any
+    (b/jspread (list (b/rp (list "inst" "exports")) (b/jmap (list
+      (cons "alien_wasm_alloc" (b/jfn (list "n")
+        (list (b/s-call "p" (list "inst" "exports" "alien_wasm_alloc") (list (b/r "n")))
+              (b/s-inc "allocs" 1) (b/s-set "live" (b/r "p") (b/r "n")))
+        (b/r "p")))
+      (cons "alien_wasm_free" (b/jfn (list "p" "n")
+        (list (b/s-if2 (b/jand (list (b/jin (b/r "p") (b/r "live")) (b/jeq (b/rp (list "live" (b/r "p"))) (b/r "n"))))
+                (list (b/s-del "live" (b/r "p"))) (list (b/s-inc "badFrees" 1)))
+              (b/s-call0 (list "inst" "exports" "alien_wasm_free") (list (b/r "p") (b/r "n"))))
+        (b/jundef))))))))
+
+  ;; Current linear memory size of "inst" in bytes.
+  (def- mem-bytes () -> any (b/rp (list "inst" "exports" "memory" "buffer" "byteLength")))
+
+  ;; Allocate slab nm and fill it with byte b, so an overlap with a slab holding another byte shows up.
+  (def slab-fill ((nm str) (size any) (b i64)) -> (list any)
+    (list (b/s-call "s" (list "slabs" "alloc") (list nm size))
+          (b/s-new "v" (list "global" "Uint8Array")
+            (list (b/rp (list "inst" "exports" "memory" "buffer")) (b/rp (list "s" "ptr")) (b/rp (list "s" "cap"))))
+          (b/s-call0 (list "v" "fill") (list b))))
+
+  ;; Allocate slab nm and fill it with 90.
+  (def slab-touch ((nm str) (size any)) -> (list any) (slab-fill nm size 90))
+
+  ;; Run body once to warm the heap, then 200 more times, reporting completed rounds and memory growth under label.
+  (def slab-phase ((label str) (body (list any))) -> (list any)
+    (list (b/s-let "m0" (mem-bytes)) (b/s-let "rounds" 0) (b/s-let "err" "")
+          (b/s-try-blk (list (b/s-for "i" 0 1 body) (b/s-mut "m0" (mem-bytes))
+                             (b/s-for "i" 1 201 (append body (list (b/s-inc "rounds" 1)))))
+            "e" (list (b/s-mut "err" (b/rp (list "e" "err")))) nil)
+          (b/s-out label (b/jmap (list (cons "rounds" (b/r "rounds")) (cons "err" (b/r "err"))
+                                       (cons "grown" (b/jsub (mem-bytes) (b/r "m0"))))))))
+)
