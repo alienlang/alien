@@ -1,12 +1,4 @@
-;;; tests/audio_rt/dsp/voice_ref_test.aln -- Reverb, three-band filter bank and echo canceller state against scalar f64 references
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/voice_ref_test.aln --run main -O2 --caps none --strict-types
-;;; 1. The reverb at both rates, longer than its rings of 2048 frames: eight damped combs and four allpass sections per side, on whole
-;;;    signals with the published delays, then frozen.
-;;; 2. The 48 kHz filter bank as a cosine-modulated FIR filter of 48 taps, in both directions.
-;;; 3. The echo canceller on a plan of echo, own speech, a gap and silence: the double-talk and divergence counters and the partition whose
-;;;    turn it is to be trimmed to 128 taps have the expected value after every block. They are also started outside their range.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
-
+;;; Scalar-reference test suite. Each group runs fused and unfused profiles and reports the first failing group.
 (import ml.math_pure :as mp)
 (import dsp.sample_helpers :only (vec-samples drop-n Sig sig keep))
 (import audio_rt.ir :as ir)
@@ -17,13 +9,7 @@
 (import audio_rt.nodes_aec :as aec)
 (import audio_rt_ref_helpers :only (poke poke-ints noise-list f64v region start run-block out-chan near-abs setp at0))
 (import audio_rt_test_helpers :only (first-fail rep-f fabs))
-
 ;; Numbers i..i+n-1 of x.
-
-;; ---- 1. Reverb ----
-
-;; Signals in one map, by signal number and frame. Side s has combs at 32 s, their filters at 32 s + 8 and allpass lines at 32 s + 16.
-;; Combs with feedback fb and damping d. Returns the sum of their outputs.
 (def- combs ((m Sig) (k i64) (i i64) (ds (list i64)) (in f64) (fb f64) (d f64) (acc f64)) -> (pair f64 Sig)
   (if (null ds) (cons acc m)
     (let* ((o (sig m k (fx- i (car ds)))) (f (f64+ (f64* d (sig m (fx+ k 8) (fx- i 1))) (f64* (f64- 1.0 d) o)))) (combs (keep (keep m (fx+ k 8) i f) k i (f64+ in (f64* fb f))) (fx+ k 1) i (cdr ds) in fb d (f64+ acc o)))))
@@ -46,10 +32,7 @@
       (map) (f64v (car l)) (f64v (car (noise-list 4096 0.8 (cdr l) nil))) cs as spread 0 nil)))
 (def- t-reverb () -> bool
   (and (reverb 44100 (list 1116 1188 1277 1356 1422 1491 1557 1617) (list 556 441 341 225) 23) (reverb 48000 (list 1214 1293 1389 1475 1547 1622 1694 1759) (list 605 480 371 244) 25)))
-
 ;; ---- 2. Three bands ----
-
-;; A program that splits its input into three bands of a third of the rate and joins them again, with the shipped steps.
 (def- band-program ((fused bool)) -> sc/Program
   (let* ((f32 (ir/TF32)) (k (ir/IVar "i")) (scratch (lambda ((nm str) (n i64)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 (ir/KScratch) "tb")))
          (body (append (list (ir/SFor "i" 480 (list (ir/SStore f32 "full" k (ir/XGuard f32 (ir/XBlockIn 0 k) (ir/XF32 0))))))
@@ -84,9 +67,7 @@
 (def- t-bands ((fused bool)) -> bool
   (let* ((c (published)) (x (f64v (car (noise-list 1440 0.9 12 nil)))) (bs (list (whole c x 0 0 (f64-vec-make 480 0.0)) (whole c x 1 0 (f64-vec-make 480 0.0)) (whole c x 2 0 (f64-vec-make 480 0.0)))) (p (band-program fused)))
     (bands-run p (start p 48000) x bs (joined c bs 0 (f64-vec-make 1440 0.0)) 0)))
-
 ;; ---- 3. Echo canceller ----
-
 (def- clamp ((x i64) (hi i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x hi) hi) (t x)))
 (def- meta ((st sc/SchedState) (i i64)) -> i64 (f64->int (f64-vec-ref (region st "aec_meta") i)))
 ;; Blocks in which the detector hears own speech over the echo: while the filter is still cold, and under real speech.
@@ -134,6 +115,5 @@
                (or (not turn) (fx>= k 60) (not (moved st st1)) (trimmed st1 (fx+ q 1)))
         (aec-run p st1 (fx+ k 1) (cdr own) (drop-n (car fr) 88) (if turn (fxor turns (fxshl 1 (fx+ q 1))) turns))))))
 (def- t-aec () -> bool (let ((p (aec/w9-aec-program 16000 t))) (aec-run p (start p 16000) 0 2 (rep-f 40 0.0 nil) 0)))
-
 ;; Entry point: 0 when every group passes.
 (def main () -> i64 (first-fail (list (t-reverb) (and (t-bands t) (t-bands nil)) (t-aec)) 1))

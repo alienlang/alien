@@ -1,12 +1,4 @@
 ;;; tests/audio_rt/dsp/rnn_vad_ref_test.aln -- The shipped RNN-VAD network and cepstral history against scalar f64 references
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/rnn_vad_ref_test.aln --run main -O2 --caps none --strict-types
-;;; rnn_vad_test.aln checks the FFT, the activation and the edge cases of the whole detector. This suite checks what lies between:
-;;; 1. The 42-24-24-1 network on random features, with every weight read in the older tile order, against plain matrix products and tanh.
-;;;    Feature 41, every gate and every row matter to the result. A silent block has to clear the recurrent state.
-;;; 2. The 8-frame cepstral ring. The first six cepstra are recovered from their average and derivatives, so the delays of one and two
-;;;    frames and the variability over all eight frames are compared with a history that the test keeps itself.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
-
 (import ml.math_pure :as mp)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -15,20 +7,13 @@
 (import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start out-chan))
 (import audio_rt_test_helpers :only (first-fail fabs))
 (import dsp.sample_helpers :only (ref-tanh ref-logistic))
-
 ;; ---- Numbers ----
-
-;; A list of constants as a vector.
 (def- vals-loop ((xs (list ev/Val)) (v !f64-vec) (i i64)) -> f64-vec
   (if (null xs) v (vals-loop (cdr xs) (f64-vec-set v i (match (car xs) ((ev/VF x) x) (_ (error "not a float constant")))) (fx+ i 1))))
 (def- vals ((xs (list ev/Val))) -> f64-vec (vals-loop xs (f64-vec-make (len xs) 0.0) 0))
-
 ;; ---- 1. Network ----
-
-;; Weights: input layer, its bias, gate inputs, gate states, gate bias and output layer.
 (struct Net (wi f64-vec) (bi f64-vec) (wg f64-vec) (ug f64-vec) (bg f64-vec) (wo f64-vec))
 (def- net () -> Net (make-net (vals (rvw/w-in-pack-vals)) (vals (rvw/b-in-pack-vals)) (vals (rvw/w-gru-pack-vals)) (vals (rvw/u-gru-pack-vals)) (vals (rvw/b-gru-pack-vals)) (vals (rvw/w-out-pack-vals))))
-
 ;; Sum over i < n of x[i] * w[tile o/4 from off, column i, lane o mod 4].
 (def- column ((w f64-vec) (off i64) (n i64) (o i64) (x f64-vec) (i i64) (acc f64)) -> f64
   (if (fx>= i n) acc
@@ -50,12 +35,10 @@
 ;; Probability from the state.
 (def- speech ((p Net) (h f64-vec) (o i64) (acc f64)) -> f64 (if (fx>= o 24) (ref-logistic acc) (speech p h (fx+ o 1) (f64+ acc (f64* (f64-vec-ref h o) (f64-vec-ref (net-wo p) o))))))
 (def- zeros24 () -> f64-vec (f64-vec-make 24 0.0))
-
 ;; Advance the scalar network with the same dense and recurrent steps in both test groups.
 (def- net-step ((p Net) (x f64-vec) (h f64-vec)) -> f64-vec
   (let ((u (dense p x 0 (f64-vec-make 24 0.0))))
     (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))))
-
 ;; Runs the block program on random blocks. A block's result appears during the next one. Every seventh block is flagged as silent. want is
 ;; the result that the previous block should have, and wide counts results away from 0 and 1, where errors would hide.
 (def- net-run ((prog sc/Program) (p Net) (st sc/SchedState) (k i64) (s i64) (h f64-vec) (want f64) (wide i64)) -> bool
@@ -69,10 +52,7 @@
 ;; Group 1, with and without fused multiply-add.
 (def- t-net ((fused bool)) -> bool
   (let ((prog (nrv/rnn-net-only-program fused))) (net-run prog (net) (start prog 24000) 0 11 (zeros24) 0.0 0)))
-
 ;; ---- 2. Cepstral history ----
-
-;; Element i of the trace that the diagnostic program writes: 20 band energies, 42 features, the silence flag, the probability.
 (def- feat ((tr f64-vec) (i i64)) -> f64 (f64-vec-ref tr (fx+ 20 i)))
 ;; Low cepstrum i of this frame and of the two before it, from their sum, c0 - c2 and c0 - 2 c1 + c2.
 (def- low1 ((tr f64-vec) (i i64)) -> f64 (f64/ (f64- (feat tr i) (feat tr (fx+ 28 i))) 3.0))
@@ -97,7 +77,6 @@
 (def- blank ((n i64) (acc (list f64-vec))) -> (list f64-vec) (if (fx= n 0) acc (blank (fx- n 1) (cons (f64-vec-make 22 0.0) acc))))
 ;; The features as the network reads them.
 (def- features ((tr f64-vec) (i i64) (out !f64-vec)) -> f64-vec (if (fx>= i 42) out (features tr (fx+ i 1) (f64-vec-set out i (feat tr i)))))
-
 ;; Block k of the input: a gliding harmonic tone with noise. Blocks 13 to 17 and every eleventh one are silent.
 (def- quiet ((k i64)) -> bool (or (and (fx>= k 13) (fx<= k 17)) (fx= (fxmod k 11) 9)))
 (def- tone ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
@@ -123,6 +102,5 @@
 ;; Group 2.
 (def- t-trace ((fused bool)) -> bool
   (let ((prog (nrv/features-trace-program fused))) (trace-run prog (net) (start prog 24000) 0 (blank 8 nil) (zeros24) 0)))
-
 ;; Entry point: 0 when every group passes.
 (def main () -> i64 (first-fail (list (t-net t) (t-net nil) (t-trace t) (t-trace nil)) 1))

@@ -1,12 +1,4 @@
 ;;; tests/audio_rt/dsp/rnnoise_ref_test.aln -- The shipped RNNoise tables, network and band gains against scalar f64 references
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/rnnoise_ref_test.aln --run main -O2 --caps none --strict-types
-;;; The first block unpacks the weights and band tables into the state of the program. This suite reads them there:
-;;; 1. All 87,508 weights are the signed bytes of the packed words, over 256, and the packed words have a pinned checksum. Band number and slope of each bin follow from the 22 band edges.
-;;; 2. The four layers of the network on the features of a voice in noise: plain matrix products over the 12 tensors, whose places come from
-;;;    RNNOISE-TENSOR-SLICES. Speech probability and all 22 gains are compared, with the smoothing that depends on the frame before.
-;;; 3. The gains interpolated over the bins, with nothing left from bin 400 up.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
-
 (import ml.math_pure :as mp)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -15,10 +7,7 @@
 (import audio_rt_ref_helpers :only (lcg lcg-unit f64v region start out-chan mono))
 (import audio_rt_test_helpers :only (first-fail fabs))
 (import dsp.sample_helpers :only (ref-tanh ref-logistic))
-
 ;; ---- 1. Tables ----
-
-;; Bytes of the packed words, lowest first, as signed numbers over 256.
 (def- weights-ok ((ws (list ev/Val)) (w f64-vec) (i i64)) -> i64
   (if (null ws) i
     (let ((x (match (car ws) ((ev/VI n) (if (fixnump n) (fxand n 4294967295) -1)) (_ -1))))
@@ -37,10 +26,7 @@
 ;; The tensors follow each other without a gap and end with the last word. The count of numbers is that of the published model.
 (def- slices-ok ((xs (list (pair i64 i64))) (at-word i64)) -> bool
   (if (null xs) (fx= at-word 21877) (and (fx= (car (car xs)) at-word) (fx> (cdr (car xs)) 0) (slices-ok (cdr xs) (fx+ at-word (cdr (car xs)))))))
-
 ;; ---- 2. Network ----
-
-;; First number of tensor i.
 (def- place ((i i64)) -> i64 (fx* 4 (car (nth i (rnw/RNNOISE-TENSOR-SLICES)))))
 ;; Sum over j < n of x[j] * w[off + step j].
 (def- dot ((w f64-vec) (off i64) (step i64) (x f64-vec) (j i64) (n i64) (acc f64)) -> f64
@@ -68,7 +54,6 @@
 (def- gain ((w f64-vec) (h f64-vec) (o i64)) -> f64
   (let ((b (f64-vec-ref w (fx+ (place 11) o))) (p (place 10)))
     (ref-logistic (if (fx< o 20) (dot w (fx+ p o) 20 h 0 96 b) (dot w (fx+ p (fx+ 1920 (fx* 96 (fx- o 20)))) 1 h 0 96 b)))))
-
 ;; State of the reference network: speech, noise and denoise cells and the gains of the frame before.
 (struct Mem (vad f64-vec) (noise f64-vec) (den f64-vec) (last f64-vec))
 ;; Trace of a frame: 22 energies, 42 features, 22 gains, speech probability, silence flag.
@@ -89,23 +74,16 @@
          (hd (advance (make-gru 114 96 (place 8) (fx+ (place 8) 32832) (place 9)) w (join-into (list hv hn x) 0 0 (f64-vec-make 114 0.0)) (mem-den m)))
          (g (gains w hd (mem-last m) 0 (f64-vec-make 22 0.0))))
     (if (and (f64< (fabs (f64- (f64-vec-ref tr 86) vad)) 0.0006) (gains-ok tr w hd (mem-last m) g 0)) (make-mem hv hn hd (slice tr 64 22 0 (f64-vec-make 22 0.0))) nil)))
-
 ;; ---- 3. Bins ----
-
-;; Gain at bin k between the bands around it, and zero above the last band.
 (def- bins-ok ((gf f64-vec) (tr f64-vec) (es (list i64)) (b i64) (k i64)) -> bool
   (cond ((fx>= k 481) t) ((null (cdr es)) (and (f64= (f64-vec-ref gf k) 0.0) (bins-ok gf tr es b (fx+ k 1)))) ((fx= k (car (cdr es))) (bins-ok gf tr (cdr es) (fx+ b 1) k))
         (t (let ((f (f64/ (f64 (fx- k (car es))) (f64 (fx- (car (cdr es)) (car es))))))
              (and (f64< (fabs (f64- (f64-vec-ref gf k) (f64+ (f64* (f64- 1.0 f) (f64-vec-ref tr (fx+ 64 b))) (f64* f (f64-vec-ref tr (fx+ 65 b)))))) 1.0e-5) (bins-ok gf tr es b (fx+ k 1)))))))
-
 ;; ---- Runs ----
-
-;; Block k: a voice of three partials in noise, louder and softer from block to block.
 (def- voice ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 480) (reverse acc)
     (let* ((s1 (lcg s)) (w (f64* 0.02094395102393195 (f64 (fx+ (fx* k 480) i)))) (a (f64+ 0.02 (f64* 0.05 (f64 (fxmod (fx* k 3) 5))))))
       (voice k (fx+ i 1) s1 (cons (f64+ (f64* 0.02 (lcg-unit s1)) (f64* a (f64+ (mp/sin w) (f64+ (f64* 0.5 (mp/sin (f64* 2.0 w))) (f64* 0.4 (mp/sin (f64* 7.0 w))))))) acc)))))
-
 ;; Generate and process the same seeded 480-frame block in the table and network checks.
 (def- voice-block ((prog sc/Program) (st sc/SchedState) (k i64)) -> sc/SchedOut
   (mono prog st (voice k 0 (fx+ 3 k) nil) 480))
@@ -125,7 +103,6 @@
 (def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (voice-block prog (start prog 48000) 0)))
 (def- t-run ((fused bool) (n i64)) -> bool
   (let ((prog (nrn/rnnoise-trace-program fused))) (run prog (start prog 48000) (region (warm prog) "rn_w") 0 n (blank-mem) (f64-vec-make 484 0.0) 0)))
-
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (let ((st (warm (nrn/rnnoise-trace-program t))))

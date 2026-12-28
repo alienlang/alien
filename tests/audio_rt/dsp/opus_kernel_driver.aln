@@ -1,21 +1,15 @@
 ;;; tests/audio_rt/dsp/opus_kernel_driver.aln -- Pure-Alien host driver for the Opus DSP kernel parity suite.
-;;; `opus_parity_test.aln` compiles it once with `--out-obj` and links it against each emitted C11 or x86-64
-;;; kernel object, aliasing the four `adsp_k_*` names below to that kernel's own symbols (`--defsym`).
-;;; Usage: <driver> <channels-in> <block-frames> <input.bin> <output.bin>
-
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
 (extern-c k-slab-bytes "adsp_k_slab_bytes" () -> u32)
 (extern-c k-slab-align "adsp_k_slab_align" () -> u32)
 (extern-c k-init "adsp_k_init" ((slab c-ptr) (rate u32)) -> i32)
 (extern-c k-process "adsp_k_process" ((slab c-ptr) (ins c-ptr) (outs c-ptr) (frames u32)) -> i32)
-
 ;; Allocate `n` zeroed bytes aligned to at least 64, or fail before anything dereferences the pointer.
 (def- zalloc ((align i64) (n i64)) -> int !ffi
   (let ((slot (ffi-alloc-buf 8)))
     (if (fx= (c-posix-memalign slot (if (fx< align 64) 64 align) n) 0)
       (let ((p (ffi-read-ptr slot 0))) (ffi-memset p 0 n) p)
       (error "opus_kernel_driver: posix_memalign failed"))))
-
 ;; Feed the same planar binary32 input to two consecutive blocks and write both raw output blocks.
 (def main () -> i64 (!io !fs !fs-ro !ffi)
   (let* ((args (cdr (sys-argv)))

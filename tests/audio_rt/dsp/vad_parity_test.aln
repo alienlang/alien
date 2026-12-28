@@ -1,37 +1,13 @@
-;;; tests/audio_rt/dsp/vad_parity_test.aln -- Live upstream WebRTC VAD (W7) 100.00% frame-decision parity test
-;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, and 11).
-;;; Compiles REAL upstream `webrtc-audio-processing` 1.3 C VAD + signal_processing sources (when staged in
-;;; `$WEBRTC_SRC_DIR` or `/tmp/adsp_webrtc/webrtc-audio-processing-1.3`) alongside Alien W7 C11 kernels AND
-;;; checks 100.00% bit-exact frame-decision agreement across ALL 16 configurations:
-;;;   4 sample rates (8, 16, 32, 48 kHz) x 4 aggressiveness modes (0, 1, 2, 3) x 400 diverse 10 ms frames
-;;;   (6,400 frames total: silence, quiet/loud white noise, voiced formants, chirps, unvoiced bursts, clips).
-;;; Also verifies decisions from compiled C11, direct native and Wasm32 kernels against the scheduler.
-;;; Prints named `[SKIP]` lines if `clang`, `qemu-aarch64`, `node`, or staged WebRTC sources are absent.
-(import result :as res)
+;;; Live upstream WebRTC VAD (W7) frame-decision parity (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, 11).
 (import sh :as sh)
 (import audio_rt.sched :as sc)
 (import audio_rt.f32_exact :as fe)
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.nodes_vad :as nvad)
-(import audio_rt.emit_c11 :as c11)
-(import audio_rt_host_helpers :only (find-qemu))
-
-;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
+(import dsp.driver_helpers :as dh)
+;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
-  (let* ((env (or (sh/getenv "WEBRTC_SRC_DIR") ""))
-         (d1 (if (equal env "") "" env))
-         (d2 "/tmp/adsp_webrtc/webrtc-audio-processing-1.3"))
-    (cond
-      ((and (not (equal d1 "")) (sh/file-p (sh/path-join d1 "webrtc/common_audio/vad/vad_core.c"))) d1)
-      ((sh/file-p (sh/path-join d2 "webrtc/common_audio/vad/vad_core.c")) d2)
-      (t nil))))
-
-;; Emit C11 kernel file for `sr` to `path`.
-(def- emit-vad-c11 ((sr i64) (path str)) -> i64 !fs
-  (match (c11/emit-c11 (nvad/w7-vad-program sr 0 t))
-    ((res/Ok src) (progn (write-file path src) 0))
-    ((res/Err m) (error (cat "emit-c11 vad: " m)))))
-
+  (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/common_audio/vad/vad_core.c"))
 ;; Upstream WebRTC vs Alien C11 parity harness C source (6,400 frames = 4 rates x 4 modes x 400 frames).
 (def- parity-c-src () -> str
   (cat
@@ -42,6 +18,10 @@
     "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
     "DECL(adsp_w7_vad_8k) DECL(adsp_w7_vad_16k) DECL(adsp_w7_vad_32k) DECL(adsp_w7_vad_48k)\n"
     "static _Alignas(128) uint8_t SLAB[65536];\n"
+    "typedef struct{int32_t(*init)(void*,uint32_t);int32_t(*pset)(void*,uint32_t,double);"
+    "int32_t(*proc)(void*,const float*const*,float*const*,uint32_t);} Kernel;\n"
+    "#define K(P) {P##_init,P##_param_set,P##_process}\n"
+    "static const Kernel KS[4]={K(adsp_w7_vad_8k),K(adsp_w7_vad_16k),K(adsp_w7_vad_32k),K(adsp_w7_vad_48k)};\n"
     "static int16_t f32_to_pcm16(float x){\n"
     "  if(!(x==x)||isinf(x))return 0;\n"
     "  float sc=x*32768.0f;if(sc<-32768.0f)sc=-32768.0f;if(sc>32767.0f)sc=32767.0f;\n"
@@ -81,10 +61,8 @@
     "  int n=sr/100;float xf[480],yf[480];int16_t xp[480];\n"
     "  const float *ins[1]={xf};float *outs[1]={yf};\n"
     "  VadInst *w=WebRtcVad_Create();if(!w||WebRtcVad_Init(w)!=0||WebRtcVad_set_mode(w,mode)!=0)return -1;\n"
-    "  int32_t (*fn_init)(void*,uint32_t)=sr==8000?adsp_w7_vad_8k_init:sr==16000?adsp_w7_vad_16k_init:sr==32000?adsp_w7_vad_32k_init:adsp_w7_vad_48k_init;\n"
-    "  int32_t (*fn_pset)(void*,uint32_t,double)=sr==8000?adsp_w7_vad_8k_param_set:sr==16000?adsp_w7_vad_16k_param_set:sr==32000?adsp_w7_vad_32k_param_set:adsp_w7_vad_48k_param_set;\n"
-    "  int32_t (*fn_proc)(void*,const float*const*,float*const*,uint32_t)=sr==8000?adsp_w7_vad_8k_process:sr==16000?adsp_w7_vad_16k_process:sr==32000?adsp_w7_vad_32k_process:adsp_w7_vad_48k_process;\n"
-    "  if(fn_init(SLAB,(uint32_t)sr)!=0||fn_pset(SLAB,0,(double)mode)!=0){WebRtcVad_Free(w);return -2;}\n"
+    "  Kernel k=KS[sr==8000?0:sr==16000?1:sr==32000?2:3];\n"
+    "  if(k.init(SLAB,(uint32_t)sr)!=0||k.pset(SLAB,0,(double)mode)!=0){WebRtcVad_Free(w);return -2;}\n"
     "  uint32_t rng=2463534242u+(uint32_t)sr*7u+(uint32_t)mode*13u;\n"
     "  int mismatches=0,speech_cnt=0;\n"
     "  /* Frame 0 outputs initial state (latency = 1 block); frame k+1 outputs decision for block k. */\n"
@@ -93,7 +71,7 @@
     "    gen_frame(xf,xp,sr,fr,&rng);\n"
     "    int ref=WebRtcVad_Process(w,sr,xp,(size_t)n);\n"
     "    if(ref<0){WebRtcVad_Free(w);return -3;}\n"
-    "    if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -4;}\n"
+    "    if(k.proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -4;}\n"
     "    int got=(yf[0]>0.5f)?1:0;\n"
     "    if(fr>0 && got!=prev_ref){\n"
     "      if(mismatches<5)fprintf(stderr,\"MISMATCH sr=%d mode=%d fr=%d got=%d ref=%d\\n\",sr,mode,fr-1,got,prev_ref);\n"
@@ -103,7 +81,7 @@
     "    prev_ref=ref;\n"
     "  }\n"
     "  /* Flush final block decision with one zero block. */\n"
-    "  memset(xf,0,sizeof(xf));if(fn_proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -5;}\n"
+    "  memset(xf,0,sizeof(xf));if(k.proc(SLAB,ins,outs,(uint32_t)n)!=0){WebRtcVad_Free(w);return -5;}\n"
     "  if(((yf[0]>0.5f)?1:0)!=prev_ref)mismatches++;\n"
     "  WebRtcVad_Free(w);\n"
     "  if(mismatches==0)printf(\"OK sr=%d mode=%d frames=400 speech=%d agree=100.00%%\\n\",sr,mode,speech_cnt);\n"
@@ -114,40 +92,23 @@
     "  for(int r=0;r<4;r++)for(int m=0;m<4;m++){int d=run_rate_mode(rates[r],m);if(d!=0)bad++;}\n"
     "  if(run_rate_mode(48000,2)!=0)bad++;\n"
     "  return bad;\n}\n"))
-
-;; Run upstream WebRTC C comparator across all 4 rates x 4 modes (6,400 frames).
+;; Run the upstream C comparator across all 4 rates x 4 modes (6,400 frames).
 (def- run-webrtc-parity ((cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (null wdir)
     (progn (print "[SKIP] vad_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged (run bench/audio_rt/fetch_webrtc.aln)") 0)
-    (let* ((wroot (sh/path-join wdir "webrtc"))
-           (drv (sh/path-join tdir "vad_parity.c"))
-           (bin (sh/path-join tdir "vad_parity"))
-           (_ (write-file drv (parity-c-src)))
-           (srcs (list
-                   (sh/path-join wroot "common_audio/vad/webrtc_vad.c")
-                   (sh/path-join wroot "common_audio/vad/vad_core.c")
-                   (sh/path-join wroot "common_audio/vad/vad_filterbank.c")
-                   (sh/path-join wroot "common_audio/vad/vad_gmm.c")
-                   (sh/path-join wroot "common_audio/vad/vad_sp.c")
-                   (sh/path-join wroot "common_audio/signal_processing/resample_48khz.c")
-                   (sh/path-join wroot "common_audio/signal_processing/resample_by_2_internal.c")
-                   (sh/path-join wroot "common_audio/signal_processing/resample_fractional.c")
-                   (sh/path-join wroot "common_audio/signal_processing/energy.c")
-                   (sh/path-join wroot "common_audio/signal_processing/get_scaling_square.c")
-                   (sh/path-join wroot "common_audio/signal_processing/division_operations.c")
-                   (sh/path-join wroot "common_audio/signal_processing/spl_inl.c")))
-           (cmd (append (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
-                              "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG"
-                              (cat "-I" wroot) drv)
-                        (append srcs (append c-files (list "-lm" "-o" bin)))))
-           (cr (sh/exec-cmd cmd "")))
-      (if (not (fx= (at cr 0) 0))
-        (progn (print-err (cat "[FAIL] compile upstream WebRTC VAD parity:\n" (at cr 2))) 1)
-        (let ((rr (sh/exec-cmd (list bin) "")))
-          (if (not (fx= (at rr 0) 0))
-            (progn (print-err (cat "[FAIL] WebRTC VAD parity mismatches (rc=" (str (at rr 0)) "):\n" (at rr 2))) 1)
-            (progn (print "[OK] vad_parity (upstream webrtc-audio-processing 1.3): 100.00% agreement across 4 rates x 4 modes (6,400 frames)") 0)))))))
-
+    (let* ((wroot (sh/path-join wdir "webrtc")) (drv (sh/path-join tdir "vad_parity.c"))
+           (bin (sh/path-join tdir "vad_parity")) (_ (write-file drv (parity-c-src)))
+           (srcs (dh/under wroot (cat "common_audio/vad/webrtc_vad.c common_audio/vad/vad_core.c common_audio/vad/vad_filterbank.c "
+                                      "common_audio/vad/vad_gmm.c common_audio/vad/vad_sp.c common_audio/signal_processing/resample_48khz.c "
+                                      "common_audio/signal_processing/resample_by_2_internal.c common_audio/signal_processing/resample_fractional.c "
+                                      "common_audio/signal_processing/energy.c common_audio/signal_processing/get_scaling_square.c "
+                                      "common_audio/signal_processing/division_operations.c common_audio/signal_processing/spl_inl.c")))
+           (rr (dh/compiled-run (append (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
+                                              "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG" (cat "-I" wroot) drv)
+                                        (append srcs (append c-files (list "-lm" "-o" bin)))) bin "upstream WebRTC VAD parity")))
+      (cond ((null rr) 1)
+            ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] WebRTC VAD parity mismatches (rc=" (str (at rr 0)) "):\n" (at rr 2))) 1))
+            (t (progn (print "[OK] vad_parity (upstream webrtc-audio-processing 1.3): 100.00% agreement across 4 rates x 4 modes (6,400 frames)") 0))))))
 ;; Produce the same 32 decisions at mode 2, with the high-amplitude interval at frames 8..23.
 (def- decision-data ((p sc/Program) (st sc/SchedState) (n i64) (frame i64) (seed i64)
                      (input !strbuf) (mask i64)) -> (pair str i64)
@@ -158,66 +119,46 @@
            (speech (f64> (car (car (sc/schedout-outs o))) 0.5)))
       (decision-data p (sc/schedout-state o) n (fx+ frame 1) (cdr noise)
                      (host/pack-frame input (car noise)) (if speech (fxor mask (fxshl 1 frame)) mask)))))
-
 ;; Decode the first sample of each block into the original 32-bit decision mask.
 (def- decision-mask ((bs str) (n i64) (frame i64) (mask i64)) -> i64
   (if (fx= frame 32) mask
     (decision-mask bs n (fx+ frame 1)
                    (if (f64> (host/f32-sample bs (fx* frame n)) 0.5)
                      (fxor mask (fxshl 1 frame)) mask))))
-
 ;; Check each rate against the matching fused or unfused scheduler program.
-(def- check-rates ((dir str) (rates (list i64)) (native bool) (cc (? str)) (qemu (? str)) (node (? str)))
-    -> i64 (!io !fs !fs-ro !exec)
+(def- check-rates ((h host/Hosts) (dir str) (rates (list i64))) -> i64 (!io !fs !fs-ro !exec)
   (if (null rates)
-    (progn (if cc (print "[OK] VAD compiled C11 decisions match sched at 8000/16000/32000/48000 Hz") nil) 0)
+    (progn (if (host/hosts-cc h) (print "[OK] VAD compiled C11 decisions match sched at 8000/16000/32000/48000 Hz") nil) 0)
     (let* ((sr (car rates)) (n (fx/ sr 100)) (seed (fx+ 123456789 sr))
            (pf (nvad/w7-vad-program sr 0 t)) (pu (nvad/w7-vad-program sr 0 nil))
            (fixture (decision-data pf (host/sched-start pf sr 2.0) n 0 seed (strbuf-new 65536) 0))
            (inp (car fixture)) (want (cdr fixture))
-           (c (or (null cc) (fx= (decision-mask (host/run-c11 dir cc pf sr n 32 inp 2.0 65536) n 0 0) want)))
-           (x (or (not native) (fx= (decision-mask (host/run-native dir nil pf sr n 32 inp 2.0 65536) n 0 0) want)))
-           (a (or (null qemu) (fx= (decision-mask (host/run-native dir qemu pf sr n 32 inp 2.0 65536) n 0 0) want)))
-           (w (or (null node)
-                  (let ((unfused (decision-data pu (host/sched-start pu sr 2.0) n 0 seed (strbuf-new 65536) 0)))
-                    (and (fx= (cdr unfused) want)
-                         (fx= (decision-mask (car (host/run-wasm dir node pu sr n 32 inp 2.0 "")) n 0 0) want))))))
-      (if (and c x a w)
-        (check-rates dir (cdr rates) native cc qemu node)
-        (progn (print-err (cat "[FAIL] VAD decision mask at " (str sr) " Hz (C11/x64/a64/wasm): "
-                               (format-sexp (list c x a w)))) 1)))))
-
-;; Gate only the live upstream branch on clang and staged WebRTC sources.
+           (ok (lambda ((got str)) -> bool (fx= (decision-mask got n 0 0) want)))
+           (bs (host/backend-verdicts h dir pf sr n 32 inp 2.0 65536 "cxa" "" ok))
+           (w (or (null (host/hosts-node h))
+                  (and (fx= (cdr (decision-data pu (host/sched-start pu sr 2.0) n 0 seed (strbuf-new 65536) 0)) want)
+                       (host/all-verdicts (host/backend-verdicts h dir pu sr n 32 inp 2.0 65536 "n" "" ok))))))
+      (if (and (host/all-verdicts bs) w) (check-rates h dir (cdr rates))
+        (progn (print-err (cat "[FAIL] VAD decision mask at " (str sr) " Hz (C11/x64/a64/node/bun, wasm): "
+                               (format-sexp (list bs w)))) 1)))))
+;; Stage the Alien C11 kernels only when clang and the upstream sources are present.
 (def- check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")) (web (find-webrtc)))
-    (cond
-      ((null cc) (progn (print "[SKIP] vad_parity_test (upstream WebRTC): clang not found") 0))
-      ((null web) (run-webrtc-parity cc nil dir nil))
-      (t
-       (let ((files (list (sh/path-join dir "v8.c") (sh/path-join dir "v16.c")
-                          (sh/path-join dir "v32.c") (sh/path-join dir "v48.c"))))
-         (emit-vad-c11 8000 (nth 0 files)) (emit-vad-c11 16000 (nth 1 files))
-         (emit-vad-c11 32000 (nth 2 files)) (emit-vad-c11 48000 (nth 3 files))
-         (run-webrtc-parity cc web dir files))))))
-
-;; Verify w7-vad-program rejects out-of-range mode-def (<0 or >3) and accepts 0..3.
+    (cond ((null cc) (progn (print "[SKIP] vad_parity_test (upstream WebRTC): clang not found") 0))
+          ((null web) (run-webrtc-parity cc nil dir nil))
+          (t (run-webrtc-parity cc web dir
+               (dh/emit-rate-kernels (lambda ((sr i64)) -> sc/Program (nvad/w7-vad-program sr 0 t))
+                 (list 8000 16000 32000 48000) (dh/under dir "v8.c v16.c v32.c v48.c") "emit-c11 vad: "))))))
+;; Reject default modes below 0 or above 3; both boundary programs are violation-free.
 (def- check-vad-mode-bounds () -> i64 !try
-  (let ((bad-lo (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 -1 t))) 0) 'err))
-        (bad-hi (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 4 t))) 0) 'err))
-        (ok0 (null (sc/program-violations (nvad/w7-vad-program 8000 0 t))))
-        (ok3 (null (sc/program-violations (nvad/w7-vad-program 48000 3 t)))))
-    (if (and bad-lo bad-hi ok0 ok3) 0 1)))
-
-;; Run the mode guard, upstream comparison, and compiled decision fixtures.
+  (if (and (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 -1 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 4 t))) 0) 'err)
+           (null (sc/program-violations (nvad/w7-vad-program 8000 0 t)))
+           (null (sc/program-violations (nvad/w7-vad-program 48000 3 t)))) 0 1))
+;; Run the mode guard, compiled decision fixtures and upstream comparison.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (fx= (check-vad-mode-bounds) 0))
     (progn (print-err "[FAIL] vad_parity_test: w7-vad-program mode-def bounds check failed") 1)
     (sh/with-temp-dir "adsp_vad_par"
-      (lambda ((dir str))
-        (let* ((rates (list 8000 16000 32000 48000))
-               (native (host/native-host)) (cc (host/find-c11 "vad_parity_test" native))
-               (qemu (find-qemu)) (node (sh/which "node")))
-          (if (not native) (print "[SKIP] vad_parity_test (x64): Linux AVX2/FMA or ld unavailable") nil)
-          (if (null qemu) (print "[SKIP] vad_parity_test (a64): qemu-aarch64 not found") nil)
-          (if (null node) (print "[SKIP] vad_parity_test (wasm32): node not found") nil)
-          (fx+ (check-rates dir rates native cc qemu node) (check-upstream dir)))))))
+      (lambda ((dir str)) (fx+ (check-rates (host/hosts "vad_parity_test" "node") dir (list 8000 16000 32000 48000))
+                               (check-upstream dir))))))

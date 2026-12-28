@@ -1,8 +1,8 @@
 ;;; Live binary32 parity for Wave 4 convolution, Freeverb, log-mel and the Wave 10a music chain.
 (module dsp.spectral_oracle_test
   (export check-spectral run-native run-c11 run-wasm native-host find-c11 pack-frame pack-block
-          sched-start sched-block xorshift32 noise-frame f32-word f32-sample)
-
+          sched-start sched-block xorshift32 noise-frame f32-word f32-sample
+          Hosts hosts-native hosts-cc hosts-qemu hosts-node hosts-bun hosts backend-verdicts all-verdicts)
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
@@ -22,46 +22,37 @@
   (import audio_rt.x64_obj_elf :as xe)
   (import audio_rt_test_helpers :only (u32-at))
   (import audio_rt_host_helpers :only (find-qemu repo-root))
-
   ;; Use the same unsigned 32-bit generator in the native and Wasm fixtures.
   (def xorshift32 ((seed i64)) -> i64
     (let* ((a (fxand (fxxor seed (fxshl seed 13)) 4294967295))
            (b (fxxor a (fxshr a 17))))
       (fxand (fxxor b (fxshl b 5)) 4294967295)))
-
   ;; Return the seeded f32 noise frame and the seed for the next block.
   (def noise-frame ((n i64) (seed i64) (scale f64) (acc (list f64))) -> (pair (list f64) i64)
     (if (fx= n 0) (cons (reverse acc) seed)
       (let* ((next (xorshift32 seed))
              (v (fe/f32-mul (f64 (fx- (fxand next 65535) 32768)) scale)))
         (noise-frame (fx- n 1) next scale (cons v acc)))))
-
   ;; The host transports little-endian f32 words in block, channel, sample order.
   (def pack-frame ((sb !strbuf) (xs (list f64))) -> !strbuf
     (if (null xs) sb (pack-frame (oc/push-u32! sb (fe/f32-bits (car xs))) (cdr xs))))
-
   ;; Append every channel of a planar block.
   (def pack-block ((sb !strbuf) (xs (list (list f64)))) -> !strbuf
     (if (null xs) sb (pack-block (pack-frame sb (car xs)) (cdr xs))))
-
   ;; Read one transported sample's bits, including its sign bit.
   (def f32-word ((bs str) (i i64)) -> i64 (u32-at bs (fx* 4 i)))
-
   ;; Decode one f32 output without losing subnormal values.
   (def f32-sample ((bs str) (i i64)) -> f64 (f32-bits->f64 (f32-word bs i)))
-
   ;; Fail on scheduler setup errors, including a failed parameter update.
   (def sched-start ((p sc/Program) (rate i64) (param (? f64))) -> sc/SchedState
     (let* ((init (sc/sched-init p (sc/sched-empty p) rate))
            (set (if (null param) init (sc/sched-param-set p (cdr init) 0 param))))
       (if (and (fx= (car init) 0) (fx= (car set) 0)) (cdr set)
         (error "DSP oracle scheduler init/param_set failed"))))
-
   ;; Fail at the call that rejected a fixture block.
   (def sched-block ((p sc/Program) (state sc/SchedState) (ins (list (list f64))) (n i64)) -> sc/SchedOut
     (let ((o (sc/sched-process p state ins n)))
       (if (fx= (sc/schedout-status o) 0) o (error "DSP oracle scheduler process failed"))))
-
   ;; Linux x86-64 needs AVX2/FMA for fused DSP objects.
   (def native-host () -> bool (!fs-ro !exec)
     (let ((rr (sh/exec-cmd (list "uname" "-sm") "")))
@@ -69,18 +60,15 @@
            (not (null (sh/which "ld")))
            (let ((cpu (read-file "/proc/cpuinfo")))
              (and (s/contains cpu " avx2 ") (s/contains cpu " fma "))))))
-
   ;; The freestanding C11 leg needs Clang and the x86-64 driver toolchain.
   (def find-c11 ((suite str) (native bool)) -> (? str) (!io !fs-ro !exec)
     (let ((cc (if native (sh/which "clang") nil)))
       (if (null cc)
         (progn (print (cat "[SKIP] " suite " (C11): clang or Linux x86-64 AVX2/FMA and ld unavailable")) nil)
         cc)))
-
   ;; Map a pure formatter over the generated forms or linker symbols.
   (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
     (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
-
   ;; Build the freestanding Alien-S ABI adapter. Only byte transport and kernel calls run here.
   (def- native-driver ((nm str) (arm bool) (sr i64) (n i64) (blocks i64) (cin i64) (cout i64)
                        (param (? f64)) (slab-cap i64)) -> str
@@ -139,7 +127,6 @@
                     (set! b (+ b 1))))
                 (return (call-leaf exit_status 0))))))
         "\n")))
-
   ;; Alien-S aliases use the integer ABI registers for C u32/i32, with explicit result masking.
   (def- native-signatures ((name str) (param (? f64))) -> (list (pair str str))
     (map-list (lambda (entry)
@@ -148,11 +135,9 @@
       (append (list (cons "slab_bytes" "()->i64") (cons "init" "(i64,i64)->i64")
                     (cons "process" "(i64,i64,i64,i64)->i64"))
               (if (null param) nil (list (cons "param_set" "(i64,i64,f64)->i64"))))))
-
   ;; Fail on an emitter or linker diagnostic.
   (def- bytes-ok ((r (res/Result str str))) -> str
     (match r ((res/Ok bs) bs) ((res/Err why) (error why))))
-
   ;; Run a command with argv preserved through redirection, and check its complete binary output.
   (def- run-blocks ((dir str) (cmd (list str)) (input str) (size i64)) -> (pair str str) (!fs !fs-ro !exec)
     (let* ((in (sh/path-join dir "input.bin")) (out (sh/path-join dir "output.bin"))
@@ -161,19 +146,16 @@
                                           "dsp-oracle" in out) cmd)))
            (bs (read-file out)))
       (if (fx= (len bs) size) (cons bs (at rr 2)) (error "DSP oracle output length mismatch"))))
-
   ;; Report the exact failing tool and its diagnostics.
   (def- checked-exec ((cmd (list str))) -> (vec any) !exec
     (let ((rr (sh/exec-cmd cmd "")))
       (if (fx= (at rr 0) 0) rr
         (error (cat "DSP oracle " (car cmd) " exited " (str (at rr 0)) "\n" (at rr 1) (at rr 2))))))
-
   ;; AArch64 signature companions are unreachable from the driver and certify the selected ABI aliases.
   (def- a64-signatures ((sigs (list (pair str str))) (off i64) (sb !strbuf) (syms (list oe/ObjSym))) -> str
     (if (null sigs) (bytes-ok (oe/emit-elf64-reloc (strbuf-to-str sb) "" 16 syms nil))
       (a64-signatures (cdr sigs) (fx+ off 4) (oc/push-u32! sb (ac/enc-nop))
                       (cons (oe/make-objsym (car (car sigs)) (oe/SEC-TEXT) off 4 t) syms))))
-
   ;; At ELF entry the x86-64 stack is 16-byte aligned. CALL establishes the SysV callee stack.
   (def- x64-entry () -> str
     (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-new 7) 232))
@@ -182,7 +164,6 @@
       (bytes-ok (xe/emit-x64-elf64-disp (strbuf-to-str sb) "" 16 0
                   (list (xe/make-objsym "dsp_entry" (xe/SEC-TEXT) 0 7 t)) (list "dsp_driver")
                   (list (xe/make-objreloc 1 "dsp_driver" (xe/R-X86-64-PLT32) -4))))))
-
   ;; Compile the production C11 output to use the same freestanding x86-64 driver as the ELF emitter.
   (def- compile-c11 ((cc str) (p sc/Program) (obj str)) -> i64 !exec
     (let ((r (sh/exec-cmd
@@ -191,7 +172,6 @@
                        (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil))
                (bytes-ok (c11/emit-c11 p)))))
       (if (fx= (at r 0) 0) 0 (error (cat "DSP oracle C11 compile failed:\n" (at r 2))))))
-
   ;; Execute the emitted kernel through the checked block transport on either Linux ABI.
   (def- run-native-backend ((dir str) (qemu (? str)) (cc (? str)) (p sc/Program) (sr i64) (n i64)
                            (blocks i64) (input str) (param (? f64)) (slab-cap i64)) -> str (!fs !fs-ro !exec)
@@ -219,17 +199,14 @@
                     (append (map-list (lambda (sig) (cat "--defsym=" (car sig) "=" (cdr sig))) sigs)
                             (list entry obj kernel))))))
       (car (run-blocks dir (if (null qemu) (list bin) (list qemu bin)) input (fx* 4 (fx* n (fx* blocks cout)))))))
-
   ;; Execute the direct ELF emitter for the host or under AArch64 QEMU.
   (def run-native ((dir str) (qemu (? str)) (p sc/Program) (sr i64) (n i64) (blocks i64)
                    (input str) (param (? f64)) (slab-cap i64)) -> str (!fs !fs-ro !exec)
     (run-native-backend dir qemu nil p sr n blocks input param slab-cap))
-
   ;; Execute the emitted C11 on the x86-64 host.
   (def run-c11 ((dir str) (cc str) (p sc/Program) (sr i64) (n i64) (blocks i64)
                 (input str) (param (? f64)) (slab-cap i64)) -> str (!fs !fs-ro !exec)
     (run-native-backend dir nil cc p sr n blocks input param slab-cap))
-
   ;; The JavaScript host only moves bytes across the WebAssembly API and times calls when requested.
   (def- wasm-driver () -> str
     (cat
@@ -253,7 +230,6 @@
       "  for (let i=0;i<400;i++) step();\n"
       "  console.error('BENCH_WASM['+bench+'] '+((performance.now()-t)*1000/400).toFixed(2)+'us');\n"
       "}\n"))
-
   ;; Run a SIMD128 module using the same fixture bytes as the native driver.
   (def run-wasm ((dir str) (engine str) (p sc/Program) (sr i64) (n i64) (blocks i64)
                  (input str) (param (? f64)) (bench str)) -> (pair str str) (!fs !fs-ro !exec)
@@ -264,13 +240,57 @@
       (run-blocks dir (list engine js wasm (str sr) (str n) (str blocks) (str cin) (str cout)
                            (if (null param) "" (str param)) bench)
                   input (fx* 4 (fx* n (fx* blocks cout))))))
-
+  ;; Locate a Wasm engine on PATH or in the user's bin directory.
+  (def- find-wasm-engine ((engine str)) -> (? str) (!fs-ro !exec)
+    (or (sh/which engine)
+        (let* ((home (or (sh/getenv "HOME") "")) (exe (if (equal home "") "" (sh/path-join home (cat "bin/" engine)))))
+          (if (and (not (equal exe "")) (sh/exec-p exe)) exe nil))))
+  ;; Host tools a parity suite found. An absent tool is nil and its leg is skipped, never silently passed over.
+  (struct Hosts (native bool) (cc (? str)) (qemu (? str)) (node (? str)) (bun (? str)))
+  ;; Probe the host once and name every leg `suite` cannot run. `wasm` is "", "node", or "bun" for Node and Bun.
+  (def hosts ((suite str) (wasm str)) -> Hosts (!io !fs-ro !exec)
+    (let* ((native (native-host)) (cc (find-c11 suite native)) (qemu (find-qemu))
+           (node (if (equal wasm "") nil (find-wasm-engine "node")))
+           (bun (if (equal wasm "bun") (find-wasm-engine "bun") nil)))
+      (if (not native) (print (cat "[SKIP] " suite " (x64): Linux AVX2/FMA or ld unavailable")) nil)
+      (if (null qemu) (print (cat "[SKIP] " suite " (a64): qemu-aarch64 not found")) nil)
+      (if (and (not (equal wasm "")) (null node)) (print (cat "[SKIP] " suite " (wasm32/node): node not found")) nil)
+      (if (and (equal wasm "bun") (null bun)) (print (cat "[SKIP] " suite " (wasm32/bun): bun not found")) nil)
+      (make-hosts native cc qemu node bun)))
+  ;; One Wasm leg, skipped when its engine is absent. A non-empty `bench` also times it and prints the host's report.
+  (def- wasm-verdict ((dir str) (engine (? str)) (p sc/Program) (sr i64) (n i64) (blocks i64) (input str)
+                      (param (? f64)) (bench str) (ok (fn (str) bool))) -> bool (!io !fs !fs-ro !exec)
+    (or (null engine)
+        (let ((got (run-wasm dir engine p sr n blocks input param bench)))
+          (if (equal bench "") nil (print (s/trim (cdr got))))
+          (funcall ok (car got)))))
+  ;; Every character in the backend mask must name a known leg (`c`, `x`, `a`, `n`, `b`).
+  (def- valid-legs-p ((legs str) (i i64)) -> bool
+    (or (fx>= i (len legs))
+        (let ((ch (sub legs i (fx+ i 1))))
+          (and (or (equal ch "c") (equal ch "x") (equal ch "a") (equal ch "n") (equal ch "b"))
+               (valid-legs-p legs (fx+ i 1))))))
+  ;; One verdict per leg of `legs` (`c` C11, `x` x86-64, `a` AArch64, `n` Node, `b` Bun), in that order.
+  (def backend-verdicts ((h Hosts) (dir str) (p sc/Program) (sr i64) (n i64) (blocks i64) (input str)
+                         (param (? f64)) (slab i64) (legs str) (bench str) (ok (fn (str) bool))) -> (list bool) (!io !fs !fs-ro !exec)
+    (cond
+      ((equal legs "") (error "spectral_oracle: empty backend mask"))
+      ((not (valid-legs-p legs 0))
+       (error (cat "spectral_oracle: unknown backend leg in mask \"" legs "\"")))
+      (t
+       (let ((cc (hosts-cc h)) (qemu (hosts-qemu h)))
+         (list (or (not (s/contains legs "c")) (null cc) (funcall ok (run-c11 dir cc p sr n blocks input param slab)))
+           (or (not (s/contains legs "x")) (not (hosts-native h)) (funcall ok (run-native dir nil p sr n blocks input param slab)))
+           (or (not (s/contains legs "a")) (null qemu) (funcall ok (run-native dir qemu p sr n blocks input param slab)))
+           (or (not (s/contains legs "n")) (wasm-verdict dir (hosts-node h) p sr n blocks input param bench ok))
+           (or (not (s/contains legs "b")) (wasm-verdict dir (hosts-bun h) p sr n blocks input param "" ok)))))))
+  ;; True when every leg that ran agreed.
+  (def all-verdicts ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-verdicts (cdr bs)))))
   ;; Generate the original rational signal at channel offsets 0 and 37.
   (def- signal ((off i64) (i i64) (acc (list f64))) -> (list f64)
     (if (fx< i 0) acc
       (let ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15)))
         (signal off (fx- i 1) (cons (fe/f32-round (f64* (f64 m) 0.05)) acc)))))
-
   ;; Produce the exact input blocks and scheduler output for one kernel.
   (def- spectral-blocks ((p sc/Program) (st sc/SchedState) (ch i64) (b i64) (blocks i64)
                          (ins !strbuf) (outs !strbuf)) -> (pair str str)
@@ -282,85 +302,52 @@
              (o (sched-block p st input 128)))
         (spectral-blocks p (sc/schedout-state o) ch (fx+ b 1) blocks
                          (pack-block ins input) (pack-block outs (sc/schedout-outs o))))))
-
-  ;; Compare all output words, including the original final block prefixes.
-  (def- spectral-case ((dir str) (name str) (p sc/Program) (sr i64) (blocks i64) (native bool)
-                       (cc (? str)) (qemu (? str)) (node (? str)) (bun (? str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((k (sc/program-kernel p))
-           (data (spectral-blocks p (sched-start p sr nil) (ir/kernel-chans-in k) 0 blocks
-                                  (strbuf-new 4096) (strbuf-new 4096)))
-           (input (car data)) (want (cdr data))
-           (c (or (null cc) (equal (run-c11 dir cc p sr 128 blocks input nil 262144) want)))
-           (x (if native (equal (run-native dir nil p sr 128 blocks input nil 262144) want) t))
-           (a (if (null qemu) t (equal (run-native dir qemu p sr 128 blocks input nil 262144) want)))
-           (w (if (null node) t (equal (car (run-wasm dir node p sr 128 blocks input nil "")) want)))
-           (b (if (null bun) t (equal (car (run-wasm dir bun p sr 128 blocks input nil "")) want))))
-      (if (and c x a w b)
-        (progn (print (cat "[OK] " name " 0-ULP vs sched" (if (null cc) "" " (including C11)"))) 0)
-        (progn (print-err (cat "[FAIL] " name " vs sched (C11/x64/a64/node/bun): " (format-sexp (list c x a w b)))) 1))))
-
+  ;; Compare all output words on the legs of `legs`, including the original final block prefixes.
+  (def- spectral-case ((h Hosts) (dir str) (name str) (p sc/Program) (sr i64) (blocks i64) (legs str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((data (spectral-blocks p (sched-start p sr nil) (ir/kernel-chans-in (sc/program-kernel p)) 0 blocks (strbuf-new 4096) (strbuf-new 4096)))
+           (bs (backend-verdicts h dir p sr 128 blocks (car data) nil 262144 legs "" (lambda ((got str)) -> bool (equal got (cdr data))))))
+      (if (all-verdicts bs)
+        (progn (print (cat "[OK] " name " 0-ULP vs sched" (if (or (null (hosts-cc h)) (not (s/contains legs "c"))) "" " (including C11)"))) 0)
+        (progn (print-err (cat "[FAIL] " name " vs sched (C11/x64/a64/node/bun): " (format-sexp bs))) 1))))
   ;; Invalid STFT sizes must produce the public diagnostic at each supported-range boundary.
-  (def- check-stft-size-error ((n i64)) -> bool !try
-    (let ((caught (xa-try (lambda () (nsp/stft-ola-program n nil)))))
-      (and (eq (at caught 0) 'err)
-           (equal (at caught 1) "audio_rt.nodes_spectral: stft-ola requires n in {64, 128, 256, 512, 1024, 2048, 4096}"))))
-
-  ;; Verify `w4-conv-ir-tables`, `w4-conv-reverb-table-program`, `stft-ola-program`, and `logmel-program` reject invalid/wrapping sizes.
+  (def- stft-size-errors ((ns (list i64))) -> bool !try
+    (or (null ns)
+        (let ((r (xa-try (lambda () (nsp/stft-ola-program (car ns) nil)))))
+          (and (eq (at r 0) 'err)
+               (equal (at r 1) "audio_rt.nodes_spectral: stft-ola requires n in {64, 128, 256, 512, 1024, 2048, 4096}")
+               (stft-size-errors (cdr ns))))))
+  ;; Convolution tables, table programs and log-mel reject invalid or wrapping sizes, while a valid log-mel builds.
   (def- check-w4-nparts-guard () -> bool !try
     (let* ((z (f64-vec-make 16 0.0))
-           (e1 (not (eq (at (xa-try (lambda () (nsp/w4-conv-ir-tables z z 0))) 0) 'ok)))
-           (e2 (not (eq (at (xa-try (lambda () (nsp/w4-conv-ir-tables z z -2))) 0) 'ok)))
-           (e3 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "bad0" 0 nil))) 0) 'ok)))
-           (e4 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "badn" -1 nil))) 0) 'ok)))
-           (e5 (not (eq (at (xa-try (lambda () (nsp/w4-conv-ir-tables z z 8937376004704241))) 0) 'ok)))
-           (e6 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "wrap" 576460752303423489 nil))) 0) 'ok)))
-           (e7 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "big" 16385 nil))) 0) 'ok)))
-           (e10 (not (eq (at (xa-try (lambda () (nsp/logmel-program 32 16 8 16000 0.0 8000.0 nil))) 0) 'ok)))
-           (e11 (not (eq (at (xa-try (lambda () (nsp/logmel-program 8192 256 40 16000 0.0 8000.0 nil))) 0) 'ok)))
-           (e12 (eq (at (xa-try (lambda () (nsp/logmel-program 64 32 8 16000 0.0 8000.0 nil))) 0) 'ok)))
-      (and e1 e2 e3 e4 e5 e6 e7 e10 e11 e12
-           (check-stft-size-error 0)
-           (check-stft-size-error 1)
-           (check-stft-size-error 63)
-           (check-stft-size-error 65)
-           (check-stft-size-error 4097))))
-
-  ;; Use fused C11 and native, and unfused Wasm, for the original parity profiles.
-  (def- spectral-profiles ((dir str) (name str) (pf sc/Program) (pu sc/Program) (sr i64) (blocks i64)
-                           (native bool) (cc (? str)) (qemu (? str)) (node (? str)) (bun (? str))) -> i64 (!io !fs !fs-ro !exec)
-    (fx+ (spectral-case dir (cat name " fused") pf sr blocks native cc qemu nil nil)
-         (spectral-case dir (cat name " unfused") pu sr blocks nil nil nil node bun)))
-
-  ;; Locate a Wasm engine on PATH or in the user's bin directory.
-  (def- find-wasm-engine ((engine str)) -> (? str) (!fs-ro !exec)
-    (or (sh/which engine)
-        (let* ((home (or (sh/getenv "HOME") ""))
-               (exe (if (equal home "") "" (sh/path-join home (cat "bin/" engine)))))
-          (if (and (not (equal exe "")) (sh/file-p exe)) exe nil))))
-
+           (bad (list (lambda () (nsp/w4-conv-ir-tables z z 0)) (lambda () (nsp/w4-conv-ir-tables z z -2))
+                      (lambda () (nsp/w4-conv-ir-tables z z 8937376004704241)))))
+      (and (all-rejected bad)
+           (all-rejected (list (lambda () (nsp/w4-conv-reverb-table-program "bad0" 0 nil))
+                               (lambda () (nsp/w4-conv-reverb-table-program "badn" -1 nil))
+                               (lambda () (nsp/w4-conv-reverb-table-program "wrap" 576460752303423489 nil))
+                               (lambda () (nsp/w4-conv-reverb-table-program "big" 16385 nil))
+                               (lambda () (nsp/logmel-program 32 16 8 16000 0.0 8000.0 nil))
+                               (lambda () (nsp/logmel-program 8192 256 40 16000 0.0 8000.0 nil))))
+           (eq (at (xa-try (lambda () (nsp/logmel-program 64 32 8 16000 0.0 8000.0 nil))) 0) 'ok)
+           (stft-size-errors (list 0 1 63 65 4097)))))
+  ;; Every thunk must stop with an error.
+  (def- (all-rejected a) ((xs (list (fn () a)))) -> bool !try
+    (or (null xs) (and (not (eq (at (xa-try (car xs)) 0) 'ok)) (all-rejected (cdr xs)))))
+  ;; Fused C11 and native plus unfused Wasm for each `(name builder rate blocks)` row.
+  (def- spectral-cases ((h Hosts) (dir str) (rows (list any))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null rows) (error "spectral_oracle: empty case table")
+      (let* ((r (car rows)) (make (nth 1 r)))
+        (fx+ (fx+ (spectral-case h dir (cat (nth 0 r) " fused") (funcall make t) (nth 2 r) (nth 3 r) "cxa")
+                  (spectral-case h dir (cat (nth 0 r) " unfused") (funcall make nil) (nth 2 r) (nth 3 r) "nb"))
+             (if (null (cdr rows)) 0 (spectral-cases h dir (cdr rows)))))))
   ;; Check guards and live parity independently of any one host tool.
   (def check-spectral () -> i64 (!io !fs !fs-ro !exec !try)
     (if (not (check-w4-nparts-guard))
       (progn (print-err "[FAIL] spectral_oracle: w4-conv non-positive n-parts guard failed") 1)
       (sh/with-temp-dir "adsp_spec_oracle"
-        (lambda ((dir str))
-          (let* ((native (native-host)) (cc (find-c11 "spectral_oracle_test" native))
-                 (qemu (find-qemu)) (node (find-wasm-engine "node")) (bun (find-wasm-engine "bun")))
-            (if (not native) (print "[SKIP] spectral_oracle_test (x64): Linux AVX2/FMA or ld unavailable") nil)
-            (if (null qemu) (print "[SKIP] spectral_oracle_test (a64): qemu-aarch64 not found") nil)
-            (if (null node) (print "[SKIP] spectral_oracle_test (wasm32/node): node not found") nil)
-            (if (null bun) (print "[SKIP] spectral_oracle_test (wasm32/bun): bun not found") nil)
-            (let ((w4 (spectral-profiles dir "W4 convolution" (kw4/w4-conv-reverb-short t)
-                                         (kw4/w4-conv-reverb-short nil) 48000 4 native cc qemu node bun))
-                  (w5 (spectral-profiles dir "W5 Freeverb" (kw4/w5-freeverb t)
-                                         (kw4/w5-freeverb nil) 48000 16 native cc qemu node bun))
-                  (lm (spectral-profiles dir "log-mel" (kw4/w4-logmel t)
-                                         (kw4/w4-logmel nil) 16000 5 native cc qemu node bun))
-                  (w10 (spectral-profiles dir "W10a music chain" (kw4/w10a-music-chain t)
-                                          (kw4/w10a-music-chain nil) 48000 2 native cc qemu node bun)))
-              (fx+ (fx+ w4 w5) (fx+ lm w10)))))))))
-
-
+        (lambda ((dir str)) (spectral-cases (hosts "spectral_oracle_test" "bun") dir
+          (list (list "W4 convolution" kw4/w4-conv-reverb-short 48000 4) (list "W5 Freeverb" kw4/w5-freeverb 48000 16)
+                (list "log-mel" kw4/w4-logmel 16000 5) (list "W10a music chain" kw4/w10a-music-chain 48000 2))))))))
 ;; Importers use the shared host helpers without pulling in the executable entry point.
 (defmacro spectral-main () '(dsp.spectral_oracle_test/check-spectral))
 (def main () -> i64 (!io !fs !fs-ro !exec !try) (spectral-main))

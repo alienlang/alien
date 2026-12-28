@@ -1,8 +1,4 @@
 ;;; tests/audio_rt/dsp/voice2_test.aln -- Wave 5 Slice 1 pure unit & 3-backend audit suite for:
-;;;   - WebRTC AGC2 components (`agc2-standalone` at 16/32/48 kHz)
-;;;   - W9 full-duplex PFDAF Acoustic Echo Canceller (`w9-aec` at 16/32/48 kHz)
-;;;   - W10b 10 ms Voice Component Chain (`w10b-voice-chain` = VAD + NS + AGC2 at 16/32/48 kHz)
-;;; Pure (`--strict-types --caps none -O2`). Returns 0 on pass, else 1-based failing group index.
 (import ml.math_pure :as mp)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -11,17 +7,14 @@
 (import compiler.backend_helpers :only (check-backends))
 (import dsp.sample_helpers :only (sample-energy sample-list finite-p))
 (import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases))
-
 ;; The undelayed far-end waveform is also the source of the mic echo.
 (def- far-sample ((k i64)) -> f64
   (let ((t0 (f64/ (f64 k) 16000.0)))
     (f64+ (f64* 0.25 (mp/sin (f64* 6.2831853 (f64* 410.0 t0))))
           (f64* 0.18 (mp/cos (f64* 6.2831853 (f64* 1170.0 t0)))))))
-
 ;; The mic hears half the far-end sample, delayed by 16 frames.
 (def- echo-sample ((k i64)) -> f64
   (if (fx< k 0) 0.0 (f64* 0.5 (far-sample k))))
-
 ;; Run `n-blks` of W9 AEC on pure far-end echo, returning `(mic-en . send-en)` of final block.
 (def- run-aec-echo ((p sc/Program) (st sc/SchedState) (b i64) (nb i64)) -> (pair f64 f64)
   (let* ((off (fx* b 128))
@@ -32,11 +25,9 @@
     (if (fx>= (fx+ b 1) nb)
       (cons (sample-energy mic 0.0) (sample-energy (channel o 1) 0.0))
       (run-aec-echo p (sc/schedout-state o) (fx+ b 1) nb))))
-
 ;; 1. AGC2 standalone passes all 3 backends & decoded audits at 16, 32, and 48 kHz.
 (def- t-agc2-backends () -> bool
   (profile-cases (list 16000 32000 48000) kw5/agc2-standalone check-backends))
-
 ;; Regression for #5: quiet `1e-4` near-end impulse under silent far-end must pass with ~0 dB attenuation!
 (def- t-aec-quiet-unity () -> bool
   (let* ((p16 (kw5/w9-aec 16000 t))
@@ -48,7 +39,6 @@
          (o1 (sc/sched-process p16 (sc/schedout-state o0) (list z z v) 128))
          (y0 (first-sample o1 1)))
     (and (f64> y0 9.5e-5) (f64< y0 1.05e-4))))
-
 ;; 2. W9 AEC passes all 3 backends & audits (16/32/48 kHz), cancels echo (> 10 dB), and preserves quiet near-end!
 (def- t-aec-backends-and-erle () -> bool
   (let* ((p16 (kw5/w9-aec 16000 t))
@@ -60,24 +50,20 @@
          (not (f64< (cdr res0) 0.0))
          (f64< (cdr res0) (f64* 0.1 (car res0)))
          (t-aec-quiet-unity))))
-
 ;; 3. W10b voice chain (VAD + NS + AGC2) passes all 3 backends & audits at 16, 32, and 48 kHz.
 (def- t-w10b-backends () -> bool
   (profile-cases (list 16000 32000 48000) kw5/w10b-voice-chain check-backends))
-
 ;; True when every sample in `xs` is finite and at least one is nonzero.
 (def- finite-nonzero-p ((xs (list f64)) (nz bool)) -> bool
   (if (null xs) nz
     (let ((v (car xs)))
       (and (finite-p v)
            (finite-nonzero-p (cdr xs) (or nz (not (f64= v 0.0))))))))
-
 ;; True when every float in `v` is finite.
 (def- all-finite-vf-p ((v (vec ev/Val)) (i i64)) -> bool
   (if (fx>= i (len v)) t
     (let ((x (match (at v i) ((ev/VF f) f) (_ (f64/ 0.0 0.0)))))
       (and (finite-p x) (all-finite-vf-p v (fx+ i 1))))))
-
 ;; 4. AGC2 extreme finite impulse (`1e20`, where `re^2` overflows f32) keeps `agc_nspec` finite and recovers cleanly.
 (def- t-agc2-overflow-recovery () -> bool
   (let* ((p (kw5/agc2-standalone 16000 t))
@@ -89,7 +75,6 @@
          (nsp (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "agc_nspec")))
     (and (not (null nsp)) (all-finite-vf-p nsp 0)
          (finite-nonzero-p (channel o3 0) nil))))
-
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)

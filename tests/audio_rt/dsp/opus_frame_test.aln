@@ -1,26 +1,13 @@
 ;;; tests/audio_rt/dsp/opus_frame_test.aln -- Opus packet framing and Ogg pages against readers written from RFC 6716 section 3 and RFC 7845
-;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/opus_frame_test.aln --run main -O2 --caps none --strict-types
-;;; 1. All 256 table-of-contents bytes against the table in RFC 6716.
-;;; 2. Packet parsing: every offset, length, padding and sample count, or a refusal, on boundary sizes of all four framings and on 40,000
-;;;    random packets with short lengths.
-;;;    The packets that the shipped writer makes from frames of every length read back the same.
-;;; 3. Ogg pages: random packet lists cut into pages at random segments, with checksums from a bitwise CRC, and both sides of the packet,
-;;;    segment and granule limits.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
-
 (import result :as res)
 (import audio_rt.opus_toc :as toc)
 (import audio_rt.opus_ogg :as ogg)
 (import audio_rt_ref_helpers :only (lcg lcg-below))
 (import audio_rt_test_helpers :only (first-fail))
 (import compiler.fixture_bytes :only (push-repeat-byte!))
-
 ;; Build a fixture with n copies of byte b.
 (def- bytes-of ((n i64) (b i64)) -> str (strbuf-to-str (push-repeat-byte! (strbuf-new 16) b n)))
-
 ;; ---- 1. Table of contents ----
-
-;; Frame durations in units of 0.5 ms for the 32 configurations.
 (def- durations () -> i64-vec
   (i64-vec-from-list (list 20 40 80 120 20 40 80 120 20 40 80 120 20 40 20 40 5 10 20 40 5 10 20 40 5 10 20 40 5 10 20 40)))
 ;; Mode and bandwidth of a configuration, as in RFC 6716 table 2.
@@ -32,10 +19,7 @@
       (and (fx= (toc/opustoc-config x) cfg) (fx= (toc/opustoc-dur-half-ms x) d) (fx= (toc/opustoc-frame-samples-48k x) (fx* 24 d))
            (equal (cat (toc/mode-name (toc/opustoc-mode x)) " " (toc/bw-name (toc/opustoc-bw x))) (label cfg)) (fx= (toc/opustoc-code x) (fxmod b 4))
            (eq (toc/opustoc-stereo x) (fx= (fxmod (fx/ b 4) 2) 1)) (fx= (toc/opus-toc-byte cfg (toc/opustoc-stereo x) (toc/opustoc-code x)) b) (toc-ok (fx+ b 1) ds)))))
-
 ;; ---- 2. Packets ----
-
-;; What a reader finds: frame sizes in order, offset of the first frame, and bytes of padding. Frames follow each other.
 (struct Found (sizes (list i64)) (start i64) (pad i64))
 ;; One coded length at i, limited by end: (size . next index), or (-1 . 0).
 (def- coded ((p str) (i i64) (end i64)) -> (pair i64 i64)
@@ -81,7 +65,6 @@
        (if (and (not (null f)) (slices-ok (toc/opuspacket-frames x) (found-sizes f) (found-start f)) (fx= (toc/opuspacket-padding x) (found-pad f))
                 (fx= (toc/opuspacket-total-payload x) (total (found-sizes f) 0))
                 (fx= (toc/opuspacket-total-samples-48k x) (fx* (len (found-sizes f)) (fx* 24 (i64-vec-ref ds (fx/ (byte p 0) 8))))) (fx<= (toc/opuspacket-total-samples-48k x) 5760)) 2 0)))))
-
 ;; A packet with the bytes hdr, then n bytes 7.
 (def- packet ((hdr (list i64)) (n i64)) -> str (strbuf-to-str (push-repeat-byte! (push-all (strbuf-new 64) hdr) 7 n)))
 (def- push-all ((sb !strbuf) (xs (list i64))) -> !strbuf (if (null xs) sb (push-all (strbuf-push-byte! sb (car xs)) (cdr xs))))
@@ -128,10 +111,7 @@
 ;; Group 2.
 (def- t-packets () -> bool
   (let ((ds (durations))) (and (limits ds) (all-written 0) (fx= (agree "" ds) 1) (fx> (counts 0 0 ds 0) 1500) (fx> (random-packets 40000 77 ds 0) 4000))))
-
 ;; ---- 3. Ogg pages ----
-
-;; CRC of RFC 3533 bit by bit: polynomial 0x04c11db7, high bit first, over a page whose checksum field is zero.
 (def- crc ((p str) (i i64) (c i64) (k i64)) -> i64
   (cond ((fx>= i (len p)) c) ((fx= k 8) (crc p (fx+ i 1) c 0))
         (t (let ((c1 (if (fx= k 0) (fxxor c (fxshl (byte p i) 24)) c))) (crc p i (fxand (if (fx>= c1 2147483648) (fxxor (fxshl c1 1) 79764919) (fxshl c1 1)) 4294967295) (fx+ k 1))))))
@@ -195,6 +175,5 @@
          (says (refusal (page 4 -1 2 (list 5 6) (bytes-of 11 0))) "granule -1 forbidden")
          (written (list 0) (list "") 0) (written (list 65024) (list (bytes-of 65024 0)) 5) (written (copies 255 0 nil) (empties 255 nil) -1) (written (list 255 1 510) (list (bytes-of 255 0) (bytes-of 1 1) (bytes-of 510 2)) 281474976710656)
          (too-many (empties 256 nil)) (too-many (list (bytes-of 65025 0))))))
-
 ;; Entry point: 0 when every group passes.
 (def main () -> i64 (first-fail (list (toc-ok 0 (durations)) (t-packets) (t-ogg)) 1))
