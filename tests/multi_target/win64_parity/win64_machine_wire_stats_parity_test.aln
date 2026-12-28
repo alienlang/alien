@@ -1,0 +1,70 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_machine_wire_stats_parity_test.aln -- the WebAssembly
+;;; machine, binary inspectors, capture framing, erasure coding and statistics print the same
+;;; bytes on Linux and Windows x64
+;;; Earlier suites already cover the compiler, codecs, data formats, storage, graphs, sketches,
+;;; geometry, media, numeric kernels and the network stack, including PE, DNS and the checked
+;;; HTTP wires. None of that appears again here. What was missing is a different set of pure
+;;; libraries entirely: the WebAssembly decoder, validator and fuel-bounded interpreter, the
+;;; ELF and Mach-O inspectors, the checked libpcap, PCAPNG and Ethernet-to-ICMP validators,
+;;; GF(2^8) with Reed-Solomon, and least squares beside samples and hypothesis tests. The core
+;;; suite encodes one Reed-Solomon word beside its collector churn, which says nothing about
+;;; decoding, erasures or the correction radius, so that one word is the only overlap. These are
+;;; exactly the libraries where a target-specific shift, a word-boundary carry or a byte order
+;;; quietly assumed from the host would move one value long before it broke a count.
+;;; Every case asserts an answer known without the library. Modules and images are laid out field
+;;; by field from their formats, in both byte orders where the format has two; the erasure oracle
+;;; builds its generator from its roots and divides, where the library uses tables and
+;;; Berlekamp-Massey; and the statistics come from exact fractions and counted labelings. Each
+;;; refusal breaks one stated rule while the lengths, magic and checksum around it stay valid.
+;;; The fixture helper exports only `check` and `holds`, so a bug shared by both targets still
+;;; fails instead of looking like parity. Only then does the suite compare Linux at -O1 byte for
+;;; byte with Linux at -O2 and with a stock Windows program at -O1 and -O2, and the comparison
+;;; itself must refuse damaged copies of each real reference output. No program reads a clock or
+;;; a file, because every timestamp, seed and address in it is spelled out.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_machine_wire_stats_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and
+;;; cleans up, also after a signal. Its header has the variables, the exit codes and when a
+;;; missing tool is a skip. The Linux programs always run, and the Windows objects are always
+;;; compiled and checked, while a missing linker or runner skips only the part that needs it.
+
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "wasm_machine" "stats_fit" "binary_inspect" "capture" "erasure"))
+
+;; Negative control for each real reference output. `h/tampering-refused?` puts changed,
+;; truncated and CRLF copies through the very comparison the suite trusts, and the length
+;; floor keeps a program that printed almost nothing from passing it.
+(def- check-damage ((st (list i64)) (names (list str)) (wants (map str str))) -> (list i64) !io
+  (if (null names) st
+    (let ((out (get-or wants (car names) "")))
+      (check-damage
+        (tally3-check st (cat (car names) " fails when its output is changed")
+          (and (fx> (len out) 1000) (h/tampering-refused? out)))
+        (cdr names) wants))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as
+;; the tools allow. When a tool is missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append (h/builds names "-O2" t) l2 (h/builds names "-O1" t) l1))
+         (st0 (h/check-compiled (list 0 0 0) env all
+                (h/compile-all env "tests/multi_target/fixtures/win64_machine_wire_stats_parity" all)))
+         (ref (h/references st0 env l1 (map)))
+         (st1 (check-damage (car ref) names (cdr ref)))
+         (st2 (h/check-outputs st1 env l2 nil nil (cdr ref))))
+    (cond
+      ((not (equal (h/tools-no-linker tools) ""))
+       (tally3-skip st2 "linking and running Windows programs" (h/tools-no-linker tools)))
+      ((not (equal (h/tools-no-runner tools) ""))
+       (tally3-skip (h/link-all st2 env wins tools) "running Windows programs" (h/tools-no-runner tools)))
+      (t (h/check-outputs (h/link-all st2 env wins tools) env wins (h/wine-vars env tools)
+                          (list (h/tools-runner tools)) (cdr ref))))))
+
+;; Seconds for all commands. The shared runners stop a suite after 600, and this leaves time to
+;; stop Wine and remove its prefix.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_machine_wire_stats_parity" (cdr (sys-argv)) 520 suite))

@@ -1,0 +1,409 @@
+;;; Packet capture and packet framing cases for win64_machine_wire_stats_parity_test.aln.
+;;; Every wire below is laid out by hand from the libpcap, PCAPNG and RFC field orders,
+;;; including an RFC 1071 checksum computed here, so the checked validators never get to
+;;; agree with an encoder of their own. Each refusal breaks one stated rule while the
+;;; lengths, magic and checksum around it stay valid, and the case names the exact code.
+
+(import mws_show :as w)
+(import net_pkt_checked :as n)
+(import pcap_checked :as p)
+
+;; Byte string of a list of byte values.
+(def- bstr ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (bstr (cdr bs)))))
+
+;; n copies of one byte.
+(def- rep ((k i64) (c i64)) -> str (bytes-from-tvec (u8-vec-make k c) 0 k))
+
+;; A 16-bit field in the chosen byte order.
+(def- u16 ((v i64) (be bool)) -> str
+  (if be (bstr (list (fxand (fxshr v 8) 255) (fxand v 255)))
+    (bstr (list (fxand v 255) (fxand (fxshr v 8) 255)))))
+
+;; A 32-bit field in the chosen byte order.
+(def- u32 ((v i64) (be bool)) -> str
+  (if be (cat (u16 (fxshr v 16) t) (u16 (fxand v 65535) t))
+    (cat (u16 (fxand v 65535) nil) (u16 (fxshr v 16) nil))))
+
+;; The bytes of s as a vector, which is what the checked validators read.
+(def- u8 ((s str)) -> u8-vec (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; The ten public metadata slots of a validation.
+(def- slots ((m &i64-vec) (i i64)) -> (list i64)
+  (if (fx>= i 10) nil (cons (i64-vec-ref m i) (slots m (fx+ i 1)))))
+
+;; Capture metadata for a whole wire, with generous caps unless the case says otherwise.
+(def- cmeta ((s str) (flags i64)) -> (list i64)
+  (slots (p/pcap-validate-into (u8 s) 0 (len s) flags 100 262144 (p/pcap-meta-new)) 0))
+
+;; Capture result code with explicit caps.
+(def- crc ((s str) (flags i64) (maxp i64) (maxs i64)) -> i64
+  (p/pcap-validate (u8 s) 0 (len s) flags maxp maxs))
+
+;; Packet metadata for a whole frame, with generous caps unless the case says otherwise.
+(def- nmeta ((s str) (flags i64)) -> (list i64)
+  (slots (n/net-pkt-validate-into (u8 s) 0 (len s) flags 8 16 65535 (n/net-pkt-meta-new)) 0))
+
+;; Packet result code with explicit caps.
+(def- nrc ((s str) (flags i64) (maxe i64) (maxpay i64)) -> i64
+  (n/net-pkt-validate (u8 s) 0 (len s) flags maxe 16 maxpay))
+
+;; Copy of s with new written over the bytes from i, for damage that touches one field.
+(def- patch ((s str) (i i64) (new str)) -> str
+  (cat (sub s 0 i) new (sub s (fx+ i (len new)) (len s))))
+
+;; One classic packet record: seconds, sub-second, captured and original lengths, payload.
+(def- record ((be bool) (sec i64) (sub i64) (payload str) (orig i64)) -> str
+  (cat (u32 sec be) (u32 sub be) (u32 (len payload) be) (u32 orig be) payload))
+
+;; A classic libpcap capture. The magic alone carries the byte order and the clock, so
+;; the four combinations really are four different headers rather than a flag here.
+(def- classic ((be bool) (ns bool) (minor i64) (snap i64) (link i64) (body str)) -> str
+  (cat (bstr (cond ((and be ns) (list 161 178 60 77)) (be (list 161 178 195 212))
+               (ns (list 77 60 178 161)) (t (list 212 195 178 161))))
+    (u16 2 be) (u16 minor be) (u32 0 be) (u32 0 be) (u32 snap be) (u32 link be) body))
+
+;; Classic captures in both byte orders and both clocks, beside the encoder's own bytes.
+(def- classic-cases () -> str
+  (let* ((le (classic nil nil 4 64 1
+               (cat (record nil 1700000000 123456 "abcde" 9) (record nil 1700000000 123456 "wxyz" 4))))
+         (be (classic t t 4 128 1 (record t 42 999999999 (rep 10 65) 10)))
+         (edge (classic nil t 4 8 1 (record nil 7 999999999 (rep 8 66) 8)))
+         (encoded (p/pcap-encode-classic 1 64 1700000000 123456 (u8 "payload!") 0 8)))
+    (cat
+      ;; End, format, endian, linktype, snaplen, packets, bytes, interfaces, truncated, seen.
+      (w/check "P1 little endian microseconds" (cmeta le 6) (list 65 1 0 1 64 2 9 0 1 1))
+      (w/check "P1 big endian nanoseconds" (cmeta be 6) (list 50 2 1 1 128 1 10 0 0 192))
+      (w/check "P1 a packet filling the snaplen" (cmeta edge 2) (list 48 2 0 1 8 1 8 0 0 64))
+      (w/check "P1 an empty capture beside a full one"
+        (list (cmeta (classic t nil 4 64 147 "") 0) (crc le 0 100 262144))
+        (list (list 24 1 1 147 64 0 0 0 0 128) 65))
+      (w/check "P1 a capture inside a larger buffer"
+        (slots (p/pcap-validate-into (u8 (cat "xyz" le "q")) 3 (len le) 0 100 262144 (p/pcap-meta-new)) 0)
+        (list 68 1 0 1 64 2 9 0 1 1))
+      (w/check "P1 the encoder writes the hand laid bytes"
+        encoded (u8 (classic nil nil 4 64 1 (record nil 1700000000 123456 "payload!" 8))))
+      (w/check "P1 encoder sizes and refusals"
+        (list (p/pcap-encode-classic-size 0) (p/pcap-encode-classic-size 8) (p/pcap-encode-classic-size -1)
+          (p/pcap-encode-classic-check 1 8 0 999999 (u8 "12345678") 0 8 48 0)
+          (p/pcap-encode-classic-check 1 8 0 1000000 (u8 "12345678") 0 8 48 0)
+          (p/pcap-encode-classic-check 1 7 0 0 (u8 "12345678") 0 8 48 0)
+          (p/pcap-encode-classic-check 1 8 0 0 (u8 "12345678") 0 8 47 0))
+        (list 40 48 -12 48 -1 -12 -12))
+      (w/check "P1 version 2.5" (crc (classic nil nil 5 64 1 (record nil 1 2 "ab" 2)) 0 100 262144) -3)
+      (w/check "P1 a zero snaplen" (crc (classic nil nil 4 0 1 "") 0 100 262144) -4)
+      (w/check "P1 a snaplen exactly at the caller's cap" (crc le 0 100 64) 65)
+      (w/check "P1 a snaplen past the caller's cap" (crc le 0 100 63) -4)
+      (w/check "P1 a non ethernet linktype when ethernet is required"
+        (crc (classic nil nil 4 64 147 (record nil 1 2 "ab" 2)) 2 100 262144) -4)
+      (w/check "P1 a packet one byte past the snaplen"
+        (crc (classic nil nil 4 8 1 (record nil 1 2 (rep 9 65) 9)) 0 100 262144) -6)
+      (w/check "P1 more captured than was on the wire"
+        (crc (classic nil nil 4 64 1 (record nil 1 2 "abcdef" 5)) 0 100 262144) -6)
+      (w/check "P1 truncation when it's forbidden" (crc le 8 100 262144) -6)
+      (w/check "P1 a whole second in the microsecond field"
+        (crc (classic nil nil 4 64 1 (record nil 1 1000000 "ab" 2)) 0 100 262144) -7)
+      (w/check "P1 a whole second in the nanosecond field"
+        (crc (classic nil t 4 64 1 (record nil 1 1000000000 "ab" 2)) 0 100 262144) -7)
+      (w/check "P1 time going backward"
+        (crc (classic nil nil 4 64 1 (cat (record nil 10 5 "ab" 2) (record nil 10 4 "cd" 2))) 4 100 262144) -8)
+      (w/check "P1 time moving forward a whole second"
+        (crc (classic nil nil 4 64 1 (cat (record nil 10 999999 "ab" 2) (record nil 11 1 "cd" 2))) 4 100 262144) 60)
+      ;; And a whole second, with the sub-second field going the other way. A
+      ;; reader that compared only the fraction, or only the seconds, would
+      ;; accept one of these two and there's no way to tell which from outside.
+      (w/check "P1 time going backward a whole second"
+        (crc (classic nil nil 4 64 1 (cat (record nil 10 5 "ab" 2) (record nil 9 999999 "cd" 2))) 4 100 262144) -8)
+      (w/check "P1 the same regression without the flag"
+        (crc (classic nil nil 4 64 1 (cat (record nil 10 5 "ab" 2) (record nil 10 4 "cd" 2))) 0 100 262144) 60)
+      (w/check "P1 exactly as many packets as the cap" (crc le 0 2 262144) 65)
+      (w/check "P1 one packet past the cap" (crc le 0 1 262144) -6)
+      (w/check "P1 a trailing byte" (crc (cat le "x") 0 100 262144) -5)
+      (w/check "P1 a payload cut one byte short" (crc (sub le 0 (fx- (len le) 1)) 0 100 262144) -5)
+      (w/check "P1 an unknown magic" (crc (patch le 0 (bstr (list 1 2 3 4))) 0 100 262144) -2)
+      (w/check "P1 a header one byte short" (crc (sub le 0 23) 0 100 262144) -2)
+      (w/check "P1 flags outside the defined bits" (crc le 16 100 262144) -1))))
+
+;; s padded with zeros to a whole number of 32-bit words, as PCAPNG requires.
+(def- padded ((s str)) -> str (cat s (rep (fxand (fx- 4 (fxand (len s) 3)) 3) 0)))
+
+;; One PCAPNG block, with its total length written at both ends.
+(def- block ((be bool) (kind i64) (body str)) -> str
+  (let ((k (fx+ (len body) 12))) (cat (u32 kind be) (u32 k be) body (u32 k be))))
+
+;; One PCAPNG option, and the end-of-options marker a list of them closes with.
+(def- option ((be bool) (code i64) (value str)) -> str
+  (cat (u16 code be) (u16 (len value) be) (padded value)))
+
+;; An interface description: linktype, reserved, snaplen, then any options.
+(def- idb ((be bool) (link i64) (reserved i64) (snap i64) (opts str)) -> str
+  (block be 1 (cat (u16 link be) (u16 reserved be) (u32 snap be) opts)))
+
+;; An enhanced packet on one interface, with its two timestamp words.
+(def- epb ((be bool) (iid i64) (payload str) (orig i64) (opts str)) -> str
+  (block be 6 (cat (u32 iid be) (u32 0 be) (u32 123456 be) (u32 (len payload) be) (u32 orig be)
+                (padded payload) opts)))
+
+;; A PCAPNG section. A negative section length leaves it unspecified; any other value
+;; bounds exactly the blocks after the section header.
+(def- section ((be bool) (seclen i64) (body str)) -> str
+  (cat
+    (block be
+      168627466
+      (cat (if be (bstr (list 26 43 60 77)) (bstr (list 77 60 43 26)))
+        (u16 1 be)
+        (u16 0 be)
+        (cond
+          ((fx< seclen 0) (rep 8 255))
+          (be (cat (u32 0 t) (u32 seclen t)))
+          (t (cat (u32 seclen nil) (u32 0 nil))))))
+    body))
+
+;; The blocks of a full section: two interfaces, one packet of each kind, statistics, and
+;; a block type nobody here knows, which a reader has to step over rather than refuse.
+;; The interfaces don't share a link type, because a reader that only ever looked at
+;; the first one would still pass a section where both happened to be Ethernet.
+(def- section-body ((be bool)) -> str
+  (cat (idb be 1 0 64 "")
+    (idb be 147 0 0 (cat (option be 2 "eth") (option be 0 "")))
+    (epb be 1 "abcde" 9 "")
+    (block be 3 (cat (u32 10 be) (padded (rep 10 66))))
+    (block be 5 (cat (u32 0 be) (u32 0 be) (u32 999 be)))
+    (block be 4660 "")))
+
+;; PCAPNG sections in both byte orders, and one refusal for each block rule.
+(def- pcapng-cases () -> str
+  (let* ((body (section-body nil)) (le (section nil (len body) body))
+         (beb (section-body t)) (be (section t (len beb) beb))
+         (one (cat (idb nil 1 0 64 "") (epb nil 0 "abcde" 9 ""))))
+    (cat
+      (w/check "P2 a full little endian section" (cmeta le 1) (list 184 3 0 1 262144 2 15 2 1 63))
+      (w/check "P2 a full big endian section" (cmeta be 1) (list 184 3 1 1 262144 2 15 2 1 191))
+      (w/check "P2 an unspecified section length" (cmeta (section nil -1 body) 1)
+        (list 184 3 0 1 262144 2 15 2 1 31))
+      ;; The same section, now that Ethernet is required. The first interface is
+      ;; Ethernet, so only a reader that checks every interface can refuse it.
+      (w/check "P2 ethernet required but the second interface isn't" (crc le 3 100 262144) -4)
+      (w/check "P2 pcapng without permission" (crc le 0 100 262144) -2)
+      (w/check "P2 a byte order magic that's neither" (crc (patch le 8 (bstr (list 1 2 3 4))) 1 100 262144) -2)
+      (w/check "P2 a trailing length that disagrees"
+        (crc (section nil (len one) (patch one (fx- (len one) 4) (u32 44 nil))) 1 100 262144) -5)
+      (w/check "P2 nonzero alignment padding"
+        (crc (section nil (len one) (patch one 53 (bstr (list 1)))) 1 100 262144) -5)
+      (w/check "P2 second alignment padding byte"
+        (crc (section nil (len one) (patch one 54 (bstr (list 1)))) 1 100 262144) -5)
+      (w/check "P2 third alignment padding byte"
+        (crc (section nil (len one) (patch one 55 (bstr (list 1)))) 1 100 262144) -5)
+      (w/check "P2 a packet on an interface that doesn't exist"
+        (crc (section nil -1 (cat (idb nil 1 0 64 "") (epb nil 1 "abcde" 5 ""))) 1 100 262144) -9)
+      (w/check "P2 a packet past its own interface snaplen"
+        (crc (section nil -1 (cat (idb nil 1 0 8 "") (epb nil 0 (rep 9 65) 9 ""))) 1 100 262144) -9)
+      (w/check "P2 a packet past the second interface snaplen"
+        (crc (section nil -1 (cat (idb nil 1 0 64 "") (idb nil 1 0 8 "") (epb nil 1 (rep 9 65) 9 "")))
+          1 100 262144) -9)
+      (w/check "P2 the same packet on an unlimited interface"
+        (crc (section nil -1 (cat (idb nil 1 0 0 "") (epb nil 0 (rep 9 65) 9 ""))) 1 100 262144) 92)
+      (w/check "P2 a reserved interface field in use"
+        (crc (section nil -1 (idb nil 1 1 64 "")) 1 100 262144) -9)
+      (w/check "P2 a simple packet truncated by its snaplen"
+        (crc (section nil -1 (cat (idb nil 1 0 8 "") (block nil 3 (cat (u32 20 nil) (padded (rep 8 66))))))
+          9 100 262144) -6)
+      (w/check "P2 statistics for a missing interface"
+        (crc (section nil -1 (cat (idb nil 1 0 64 "") (block nil 5 (cat (u32 1 nil) (u32 0 nil) (u32 9 nil)))))
+          1 100 262144) -10)
+      (w/check "P2 a second section header inside the first"
+        (crc (section nil -1 (cat (idb nil 1 0 64 "") (section nil -1 ""))) 1 100 262144) -10)
+      (w/check "P2 the obsolete packet block"
+        (crc (section nil -1 (cat (idb nil 1 0 64 "") (block nil 2 (rep 16 0)))) 1 100 262144) -10)
+      (w/check "P2 an option with nonzero padding"
+        (crc (section nil -1 (idb nil 1 0 64 (cat (patch (option nil 2 "eth") 7 (bstr (list 1))) (option nil 0 ""))))
+          1 100 262144) -10)
+      (w/check "P2 options that end before the block does"
+        (crc (section nil -1 (idb nil 1 0 64 (cat (option nil 0 "") (option nil 2 "eth")))) 1 100 262144) -10)
+      (w/check "P2 bytes past a bounded section" (crc (cat le (rep 4 0)) 1 100 262144) -11)
+      (w/check "P2 a section length that isn't whole words"
+        (crc (section nil (fx+ (len one) 1) (cat one (rep 4 0))) 1 100 262144) -7)
+      (w/check "P2 an interface snaplen exactly at the caller's cap"
+        (crc (section nil -1 (idb nil 1 0 64 "")) 1 100 64) 48)
+      (w/check "P2 an interface snaplen past the caller's cap"
+        (crc (section nil -1 (idb nil 1 0 65 "")) 1 100 64) -9)
+      (w/check "P2 a non ethernet interface when ethernet is required"
+        (crc (section nil -1 (idb nil 147 0 64 "")) 3 100 262144) -4))))
+
+;; Fold the carries of a one's-complement sum back into its low word.
+(def- fold ((s i64)) -> i64 (if (fx< s 65536) s (fold (fx+ (fxand s 65535) (fxshr s 16)))))
+
+;; Add the big-endian words of s from i, padding a trailing byte with zero.
+(def- word-sum ((s str) (i i64) (acc i64)) -> i64
+  (cond ((fx>= i (len s)) acc)
+    ((fx= (fx+ i 1) (len s)) (fx+ acc (fxshl (byte s i) 8)))
+    (t (word-sum s (fx+ i 2) (fx+ acc (fx+ (fxshl (byte s i) 8) (byte s (fx+ i 1))))))))
+
+;; The RFC 1071 checksum of s, computed here rather than borrowed from the validator.
+(def- rfc1071 ((s str)) -> i64 (fxxor (fold (word-sum s 0 0)) 65535))
+
+;; An Ethernet frame around payload, with any VLAN tags the caller spells out.
+(def- eth ((tags str) (etype i64) (payload str)) -> str
+  (cat (bstr (list 0 17 34 51 68 85 2 0 0 0 0 1)) tags (u16 etype t) payload))
+
+;; One VLAN tag: its ethertype and a tag control field.
+(def- vlan ((etype i64) (tci i64)) -> str (cat (u16 etype t) (u16 tci t)))
+
+;; An IPv4 packet between documentation addresses. A zero total length means the real one,
+;; and the header checksum is always right for the header as spelled, so a case that means
+;; to break the fragment rules doesn't also break the checksum.
+(def- ipv4 ((proto i64) (ff i64) (ihl i64) (opts str) (tot i64) (body str)) -> str
+  (let* ((k (if (fx= tot 0) (fx+ (fx+ 20 (len opts)) (len body)) tot))
+         (head (cat (bstr (list (fx+ 64 ihl) 0)) (u16 k t) (u16 4660 t) (u16 ff t)
+                 (bstr (list 64 proto)) (u16 0 t) (bstr (list 192 0 2 1 198 51 100 2)) opts)))
+    (cat (patch head 10 (u16 (rfc1071 head) t)) body)))
+
+;; A UDP datagram. A zero length means the real one.
+(def- udp ((sport i64) (dport i64) (ulen i64) (payload str)) -> str
+  (cat (u16 sport t) (u16 dport t) (u16 (if (fx= ulen 0) (fx+ 8 (len payload)) ulen) t) (u16 0 t) payload))
+
+;; A TCP segment with the given flags and word-aligned options.
+(def- tcp ((sport i64) (dport i64) (tflags i64) (doff i64) (opts str) (payload str)) -> str
+  (cat (u16 sport t) (u16 dport t) (u32 1000 t) (u32 2000 t)
+    (bstr (list (fxshl (if (fx= doff 0) (fx+ 5 (fxshr (len opts) 2)) doff) 4) tflags))
+    (u16 64240 t) (u16 0 t) (u16 0 t) opts payload))
+
+;; An ICMP message with its eight-byte header.
+(def- icmp ((kind i64) (code i64) (payload str)) -> str
+  (cat (bstr (list kind code)) (u16 0 t) (u32 305419896 t) payload))
+
+;; The TCP options a real opener sends: maximum segment size, a no-op, and window scale.
+(def- tcp-opts () -> str (bstr (list 2 4 5 180 1 3 3 7)))
+
+;; Ethernet, IPv4 and the transports above it, with each framing rule broken once.
+(def- ipv4-cases () -> str
+  (let* ((frame (eth "" 2048 (ipv4 17 16384 5 "" 0 (udp 1234 53 0 "hello"))))
+         (synfin (eth "" 2048 (ipv4 6 16384 5 "" 0 (tcp 1 2 3 0 "" ""))))
+         (built (n/net-pkt-encode-eth-ipv4-udp 3221225985 3325256706 1234 53 (u8 "hello") 0 5))
+         (wire (bytes-from-tvec built 0 (u8-vec-len built))))
+    (cat
+      (w/check "P3 the rfc 1071 example" (n/net-ipv4-checksum (u8 (bstr (list 0 1 242 3 244 245 246 247))) 0 8) 8717)
+      (w/check "P3 a checksum over an odd length"
+        (list (n/net-ipv4-checksum (u8 "abc") 0 3) (rfc1071 "abc") (n/net-ipv4-checksum (u8 "abc") 2 2))
+        (list (rfc1071 "abc") (rfc1071 "abc") -1))
+      (w/check "P3 udp in ethernet" (nmeta frame 63) (list 0 4 17 0 14 34 42 5 1234 53))
+      (w/check "P3 tcp with options behind one vlan"
+        (nmeta (eth (vlan 33024 100) 2048 (ipv4 6 16384 5 "" 0 (tcp 49152 443 16 0 (tcp-opts) "data"))) 63)
+        (list 0 4 6 1 18 38 66 4 49152 443))
+      (w/check "P3 icmp behind two vlans"
+        (nmeta (eth (cat (vlan 34984 7) (vlan 33024 100)) 2048 (ipv4 1 16384 5 "" 0 (icmp 8 0 "abc"))) 63)
+        (list 0 4 1 2 22 42 50 3 8 0))
+      (w/check "P3 ipv4 options"
+        (nmeta (ipv4 17 16384 6 (bstr (list 1 1 1 0)) 0 (udp 9 9 0 "hi")) 34) (list 0 4 17 0 0 24 32 2 9 9))
+      (w/check "P3 the first fragment, which still names its ports"
+        (nmeta (ipv4 17 8192 5 "" 0 (udp 1234 53 24 (rep 8 65))) 2) (list 0 4 17 0 0 20 28 8 1234 53))
+      (w/check "P3 a later fragment, which doesn't"
+        (nmeta (ipv4 17 2 5 "" 0 (rep 8 66)) 2) (list 0 4 17 0 0 20 20 8 0 0))
+      (w/check "P3 a udp length shorter than the packet"
+        (nmeta (ipv4 17 16384 5 "" 0 (udp 1 2 12 (rep 10 67))) 2) (list 0 4 17 0 0 20 28 4 1 2))
+      (w/check "P3 the encoder's fields, read back by hand"
+        (list (len wire) (fx+ (fxshl (byte wire 12) 8) (byte wire 13)) (byte wire 14)
+          (fx+ (fxshl (byte wire 16) 8) (byte wire 17)) (byte wire 23)
+          (rfc1071 (sub wire 14 34)) (sub wire 26 34)
+          (fx+ (fxshl (byte wire 34) 8) (byte wire 35)) (fx+ (fxshl (byte wire 36) 8) (byte wire 37))
+          (fx+ (fxshl (byte wire 38) 8) (byte wire 39)) (sub wire 42 47))
+        (list 47 2048 69 33 17 0 (bstr (list 192 0 2 1 198 51 100 2)) 1234 53 13 "hello"))
+      (w/check "P3 encoder sizes at the edges"
+        (list (n/net-pkt-encode-eth-ipv4-udp-size 0) (n/net-pkt-encode-eth-ipv4-udp-size 65507)
+          (n/net-pkt-encode-eth-ipv4-udp-size 65508) (n/net-pkt-encode-eth-ipv4-udp-size -1))
+        (list 42 65549 -12 -12))
+      (w/check "P3 a damaged header checksum"
+        (nrc (patch frame 24 (bstr (list (fxxor (byte frame 24) 1)))) 3 8 65535) -5)
+      (w/check "P3 the same damage unchecked" (nrc (patch frame 24 (bstr (list (fxxor (byte frame 24) 1)))) 1 8 65535) 0)
+      (w/check "P3 a header length below five words"
+        (nrc (ipv4 17 16384 4 "" 0 (udp 1 2 0 "hi")) 2 8 65535) -4)
+      (w/check "P3 a total length one past the buffer"
+        (nrc (ipv4 17 16384 5 "" 31 (udp 1 2 0 "hi")) 2 8 65535) -4)
+      (w/check "P3 syn and fin together, strictly" (nrc synfin 17 8 65535) -9)
+      (w/check "P3 syn and fin without the strict flag" (nrc synfin 1 8 65535) 0)
+      (w/check "P3 a tcp data offset below five words"
+        (nrc (ipv4 6 16384 5 "" 0 (tcp 1 2 16 4 "" "data")) 2 8 65535) -9)
+      (w/check "P3 a tcp option that overruns the header"
+        (nrc (ipv4 6 16384 5 "" 0 (tcp 1 2 16 0 (bstr (list 2 12 0 0)) "data")) 2 8 65535) -9)
+      (w/check "P3 a udp length below its own header"
+        (nrc (ipv4 17 16384 5 "" 0 (udp 1 2 7 "hi")) 2 8 65535) -8)
+      (w/check "P3 a udp length past the packet"
+        (nrc (ipv4 17 16384 5 "" 0 (udp 1 2 11 "hi")) 2 8 65535) -8)
+      (w/check "P3 a fragment when fragments are forbidden"
+        (nrc (ipv4 17 8192 5 "" 0 (udp 1 2 24 (rep 8 65))) 6 8 65535) -6)
+      (w/check "P3 a non-final fragment that isn't whole eight-byte units"
+        (nrc (ipv4 17 8192 5 "" 0 (udp 1 2 26 (rep 10 65))) 2 8 65535) -6)
+      (w/check "P3 tcp hiding in a tiny first fragment"
+        (nrc (ipv4 6 1 5 "" 0 (rep 20 65)) 2 8 65535) -6)
+      (w/check "P3 ipv4 options when they're forbidden"
+        (nrc (ipv4 17 16384 6 (bstr (list 1 1 1 0)) 0 (udp 9 9 0 "hi")) 10 8 65535) -7)
+      (w/check "P3 a third vlan tag"
+        (nrc (eth (cat (vlan 34984 7) (vlan 33024 8) (vlan 33024 9)) 2048 (ipv4 17 16384 5 "" 0 (udp 1 2 0 "hi")))
+          1 8 65535) -2)
+      (w/check "P3 trailing bytes" (nrc (cat frame "x") 33 8 65535) -10)
+      (w/check "P3 a payload one past the cap" (nrc frame 1 8 4) -11)
+      (w/check "P3 a payload exactly at the cap" (nrc frame 1 8 5) 0))))
+
+;; An IPv6 packet between documentation addresses. A zero payload length means the real one.
+(def- ipv6 ((nh i64) (plen i64) (body str)) -> str
+  (cat (bstr (list 96 0 0 0)) (u16 (if (fx= plen 0) (len body) plen) t) (bstr (list nh 64))
+    (bstr (list 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1))
+    (bstr (list 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 2)) body))
+
+;; One extension header of k bytes naming the next header, with b2 as its third byte
+;; (the routing type, when it's a routing header).
+(def- ext ((nh i64) (b2 i64) (k i64)) -> str
+  (cat (bstr (list nh (fx- (fxshr k 3) 1) b2)) (rep (fx- k 3) 0)))
+
+;; A fragment header: next header, reserved, offset and flag word, identification.
+(def- frag ((nh i64) (field i64)) -> str (cat (bstr (list nh 0)) (u16 field t) (u32 305419896 t)))
+
+;; IPv6 extension chains, fragments and the rules that keep a chain honest.
+(def- ipv6-cases () -> str
+  (let ((plain (eth "" 34525 (ipv6 17 0 (udp 5353 53 0 "query!")))))
+    (cat
+      (w/check "P4 udp in ipv6" (nmeta plain 33) (list 0 6 17 0 14 54 62 6 5353 53))
+      (w/check "P4 hop-by-hop and destination options before tcp"
+        (nmeta (ipv6 0 0 (cat (ext 60 0 8) (ext 6 0 8) (tcp 1024 80 16 0 "" "get"))) 32)
+        (list 0 6 6 0 0 56 76 3 1024 80))
+      (w/check "P4 a type 2 routing header"
+        (nmeta (ipv6 43 0 (cat (ext 17 2 24) (udp 1 2 0 "hi"))) 32) (list 0 6 17 0 0 64 72 2 1 2))
+      (w/check "P4 two destination options"
+        (nmeta (ipv6 60 0 (cat (ext 60 0 8) (ext 17 0 8) (udp 1 2 0 "hi"))) 32)
+        (list 0 6 17 0 0 56 64 2 1 2))
+      (w/check "P4 the first fragment"
+        (nmeta (ipv6 44 0 (cat (frag 17 1) (udp 1234 53 24 (rep 8 65)))) 0)
+        (list 0 6 17 0 0 48 56 8 1234 53))
+      (w/check "P4 a later fragment"
+        (nmeta (ipv6 44 0 (cat (frag 17 16) (rep 8 66))) 0) (list 0 6 17 0 0 48 48 8 0 0))
+      (w/check "P4 icmpv6" (nmeta (ipv6 58 0 (icmp 128 0 "ping")) 32) (list 0 6 58 0 0 40 48 4 128 0))
+      (w/check "P4 no next header" (nmeta (ipv6 59 0 "") 32) (list 0 6 59 0 0 40 40 0 0 0))
+      (w/check "P4 a type 0 routing header"
+        (nrc (ipv6 43 0 (cat (ext 17 0 24) (udp 1 2 0 "hi"))) 0 8 65535) -7)
+      (w/check "P4 hop-by-hop that isn't first"
+        (nrc (ipv6 60 0 (cat (ext 0 0 8) (ext 17 0 8) (udp 1 2 0 "hi"))) 0 8 65535) -7)
+      (w/check "P4 two routing headers"
+        (nrc (ipv6 43 0 (cat (ext 43 2 24) (ext 17 2 24) (udp 1 2 0 "hi"))) 0 8 65535) -7)
+      (w/check "P4 three destination options"
+        (nrc (ipv6 60 0 (cat (ext 60 0 8) (ext 60 0 8) (ext 17 0 8) (udp 1 2 0 "hi"))) 0 8 65535) -7)
+      (w/check "P4 one extension past the cap"
+        (nrc (ipv6 0 0 (cat (ext 60 0 8) (ext 60 0 8) (ext 17 0 8) (udp 1 2 0 "hi"))) 0 2 65535) -7)
+      (w/check "P4 the same chain exactly at the cap"
+        (nrc (ipv6 0 0 (cat (ext 60 0 8) (ext 60 0 8) (ext 17 0 8) (udp 1 2 0 "hi"))) 0 3 65535) 0)
+      (w/check "P4 extension headers when they're forbidden"
+        (nrc (ipv6 60 0 (cat (ext 17 0 8) (udp 1 2 0 "hi"))) 8 8 65535) -7)
+      (w/check "P4 a payload length one past the buffer"
+        (nrc (ipv6 17 11 (udp 1 2 0 "hi")) 0 8 65535) -4)
+      (w/check "P4 two fragment headers"
+        (nrc (ipv6 44 0 (cat (frag 44 0) (frag 17 0) (udp 1 2 0 "hi"))) 0 8 65535) -6)
+      (w/check "P4 a fragment when fragments are forbidden"
+        (nrc (ipv6 44 0 (cat (frag 17 1) (udp 1 2 24 (rep 8 65)))) 4 8 65535) -6)
+      (w/check "P4 bytes after no next header" (nrc (ipv6 59 0 "junk") 32 8 65535) -10)
+      (w/check "P4 trailing bytes" (nrc (cat plain "x") 33 8 65535) -10)
+      (w/check "P4 a payload one past the cap" (nrc plain 1 8 5) -11)
+      (w/check "P4 an ethertype that names the other version"
+        (nrc (eth "" 34525 (ipv4 17 16384 5 "" 0 (udp 1 2 0 (rep 20 65)))) 1 8 65535) -3))))
+
+;; Print every case and the completion line the harness requires.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (classic-cases) (pcapng-cases) (ipv4-cases) (ipv6-cases) "complete\n")) 0))

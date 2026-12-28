@@ -1,0 +1,354 @@
+;;; Least squares, samples and hypothesis tests for win64_machine_wire_stats_parity_test.aln.
+;;; The expected numbers here come from exact fractions for the normal equations, from the
+;;; textbook definitions of moments and type-7 quantiles, and from counting every labeling
+;;; for the exact rank tests. None of them comes from a second call into the library, and
+;;; the tolerances are tight enough that a wrong pivot or tie correction cannot hide in one.
+
+(import mws_show :as w)
+(import result :as res)
+(import stats.hypothesis :as h)
+(import stats.regression :as r)
+(import stats.sample :as s)
+
+;; Value of a call that must succeed, naming its error when it does not.
+(def- (must a) ((x (res/Result a str))) -> a
+  (match x ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; A float vector from integer values, which is how every sample below is spelled.
+(def- fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+
+;; Absolute value of a float.
+(def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when got matches want to about twelve digits relative to want. The only absolute
+;; allowance is a few units in the last place at one, so a small p-value or tail can't
+;; pass by being merely small; an expected zero has to arrive as zero in practice. The
+;; comparison has to stay positive like this, because every ordering against NaN is
+;; false and a negated "too far" test would wave a NaN through each check below.
+(def- near? ((got f64) (want f64)) -> bool
+  (let ((d (mag (f64- got want))) (tol (f64+ 1e-15 (f64* 1e-12 (mag want)))))
+    (or (f64< d tol) (f64= d tol))))
+
+;; True when two lists of floats agree entry by entry, and neither is longer.
+(def- all-near? ((got (list f64)) (want (list f64))) -> bool
+  (cond ((and (null got) (null want)) t)
+    ((or (null got) (null want)) nil)
+    (t (and (near? (car got) (car want)) (all-near? (cdr got) (cdr want))))))
+
+;; The lanes of a float vector from i on.
+(def- lanes ((v &f64-vec) (i i64)) -> (list f64)
+  (if (fx>= i (f64-vec-len v)) nil (cons (f64-vec-ref v i) (lanes v (fx+ i 1)))))
+
+;; A fitted model as its intercept followed by its coefficients, or nothing when the fit
+;; was refused. That keeps a refusal inside the named check that expected a fit.
+(def- model ((x (res/Result r/LinearModel str))) -> (list f64)
+  (match x
+    ((res/Err _e) nil)
+    ((res/Ok m) (cons (r/linearmodel-intercept m) (lanes (r/linearmodel-coefficients m) 0)))))
+
+;; One answer judged against the independently computed values, printing it whole.
+(def- close-check ((name str) (got (list f64)) (want (list f64))) -> str
+  (w/holds name (all-near? got want) got))
+
+;; One refusal with its exact error text. Naming the text matters as much as refusing,
+;; since a library that dropped this rule would usually fail later for some other
+;; reason, and "some error" would let that second failure pass for the first.
+(def- (refusal a) ((name str) (x (res/Result a str)) (want str)) -> str
+  (w/check name x (res/Err want)))
+
+;; Design and response for thirty rows in three columns, built from a formula so the source
+;; doesn't carry ninety literals. The response adds a small non-linear term on purpose:
+;; a noiseless fit would forgive a solver that never really had to choose.
+(def- design30 ((i i64) (x !f64-vec) (y !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx>= i 30) (cons x y)
+    (let* ((a (fx- (fxmod i 5) 2)) (b (fx- (fxmod (fx* i 3) 7) 3)) (c (fx- (fxmod (fx* i i) 11) 5))
+           ((x1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set x (fx* i 3) (f64 a)) (fx+ (fx* i 3) 1) (f64 b))
+                            (fx+ (fx* i 3) 2) (f64 c))))
+      (design30 (fx+ i 1) x1
+        (f64-vec-set y i (f64 (fx+ (fx+ (fx* 2 a) (fx+ (fx* -3 b) c)) (fx+ (fx- (fxmod (fx* i 7) 5) 2) 5))))))))
+
+;; The sign of bit j of row i.
+(def- bit-sign ((i i64) (j i64)) -> f64 (if (fx= (fxand (fxshr i j) 1) 0) -1.0 1.0))
+
+;; Fill the orthogonal design lane by lane.
+(def- ortho-x ((k i64) (x !f64-vec)) -> f64-vec
+  (if (fx>= k 65536) x (ortho-x (fx+ k 1) (f64-vec-set x k (bit-sign (fxshr k 3) (fxand k 7))))))
+
+;; The response of one row: five, plus each column times its known coefficient.
+(def- ortho-response ((i i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 8) acc
+    (ortho-response i (fx+ j 1)
+      (f64+ acc (f64* (nth j (list 1.0 -2.0 3.0 -4.0 5.0 -6.0 7.0 -8.0)) (bit-sign i j))))))
+
+;; Fill the response row by row.
+(def- ortho-y ((i i64) (y !f64-vec)) -> f64-vec
+  (if (fx>= i 8192) y (ortho-y (fx+ i 1) (f64-vec-set y i (ortho-response i 0 5.0)))))
+
+;; 8192 rows whose eight columns are the bits of the row index, so the columns are
+;; orthogonal and the response names its own coefficients. Eight columns and exactly
+;; 65536 lanes also put the design on the first size the parallel solver handles
+;; itself, rather than handing it back to the serial one.
+(def- ortho () -> (pair f64-vec f64-vec)
+  (cons (ortho-x 0 (f64-vec-make 65536 0.0)) (ortho-y 0 (f64-vec-make 8192 0.0))))
+
+;; Ordinary least squares, from the smallest design that can carry an intercept to a wide one.
+(def- ols-cases () -> str
+  (let* ((x1 (fv (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0))) (y1 (fv (list 3.0 5.0 4.0 8.0 7.0 11.0 10.0 14.0)))
+         (x2 (fv (list 1.0 2.0 2.0 1.0 3.0 5.0 4.0 3.0 5.0 8.0 6.0 5.0 7.0 9.0 8.0 7.0 9.0 12.0 10.0 9.0)))
+         (y2 (fv (list 4.0 3.0 10.0 8.0 15.0 13.0 19.0 17.0 25.0 22.0)))
+         (d (design30 0 (f64-vec-make 90 0.0) (f64-vec-make 30 0.0)))
+         (serial (model (r/ols (car d) (cdr d) 30 3)))
+         (big (model (r/ols (f64-vec-scale x1 1e120) y1 8 1)))
+         (small (model (r/ols (f64-vec-scale x1 1e-120) y1 8 1))))
+    (cat
+      ;; The tolerance itself, before anything relies on it. A NaN isn't near zero, or
+      ;; near anything else, and a check that said otherwise would pass every float
+      ;; case in this program no matter what the library returned.
+      (w/holds "S1 a nan isn't near anything"
+        (and (not (near? (f64/ 0.0 0.0) 0.0)) (not (near? 0.0 (f64/ 0.0 0.0)))
+          (not (near? (f64/ 1.0 0.0) 0.0)) (near? 0.0 0.0))
+        "nan refused by near?")
+      ;; Intercept 8/3 and slope 61/42, from the normal equations over the fractions.
+      (close-check "S1 one column" (model (r/ols x1 y1 8 1)) (list 2.6666666666666665 1.4523809523809523))
+      (close-check "S1 two columns" (model (r/ols x2 y2 10 2))
+        (list 0.07652582159624413 0.9982501067008109 1.3169014084507042))
+      (close-check "S1 thirty rows" serial
+        (list 4.828584976128583 2.62370258486218 -3.0434649996740926 0.8433732588399924))
+      (close-check "S1 the parallel solver at its first size"
+        (let ((o (ortho)))
+          (model (r/ols-par (car o) (cdr o) 8192 8)))
+        (list 5.0 1.0 -2.0 3.0 -4.0 5.0 -6.0 7.0 -8.0))
+      (close-check "S1 as many rows as parameters"
+        (model (r/ols (fv (list 0.0 0.0 1.0 0.0 0.0 1.0)) (fv (list 5.0 8.0 3.0)) 3 2))
+        (list 5.0 3.0 -2.0))
+      (close-check "S1 a noiseless plane"
+        (model (r/ols x2 (fv (list 1.0 5.5 -2.5 4.5 -6.0 3.5 -4.5 2.5 -8.0 1.5)) 10 2))
+        (list 4.0 2.0 -2.5))
+      ;; Scaling a column by a power of ten divides its coefficient and moves nothing else.
+      (w/holds "S1 a column at 1e120"
+        (all-near? (list (car big) (f64* (car (cdr big)) 1e120)) (list 2.6666666666666665 1.4523809523809523)) big)
+      (w/holds "S1 a column at 1e-120"
+        (all-near? (list (car small) (f64* (car (cdr small)) 1e-120)) (list 2.6666666666666665 1.4523809523809523)) small)
+      (close-check "S1 a constant response" (model (r/ols x1 (f64-vec-make 8 7.0) 8 1)) (list 7.0 0.0)))))
+
+;; Ridge penalties and the designs that only a penalty can fit, beside the refusals.
+(def- ridge-cases () -> str
+  (let* ((x1 (fv (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0))) (y1 (fv (list 3.0 5.0 4.0 8.0 7.0 11.0 10.0 14.0)))
+         (x2 (fv (list 1.0 2.0 2.0 1.0 3.0 5.0 4.0 3.0 5.0 8.0 6.0 5.0 7.0 9.0 8.0 7.0 9.0 12.0 10.0 9.0)))
+         (y2 (fv (list 4.0 3.0 10.0 8.0 15.0 13.0 19.0 17.0 25.0 22.0)))
+         (d (design30 0 (f64-vec-make 90 0.0) (f64-vec-make 30 0.0)))
+         (rank (fv (list 1.0 2.0 2.0 4.0 3.0 6.0 4.0 8.0 5.0 10.0 6.0 12.0 7.0 14.0 8.0 16.0)))
+         (yr (fv (list 1.0 4.0 5.0 8.0 9.0 12.0 13.0 16.0)))
+         (konst (fv (list 0.0 7.0 1.0 7.0 2.0 7.0 3.0 7.0 4.0 7.0 5.0 7.0 6.0 7.0 7.0 7.0))))
+    (cat
+      ;; Slope 61/(42+lambda) for one column, which pins what the penalty is measured in.
+      (close-check "S2 a small penalty" (model (r/ridge x1 y1 8 1 1.0)) (list 2.7848837209302326 1.4186046511627908))
+      (close-check "S2 a large penalty" (model (r/ridge x1 y1 8 1 100.0)) (list 6.246478873239437 0.4295774647887324))
+      (close-check "S2 two columns penalized" (model (r/ridge x2 y2 10 2 10.0))
+        (list 0.7777701622115605 0.9707333790267306 1.2267534841215444))
+      (close-check "S2 thirty rows penalized" (model (r/ridge (car d) (cdr d) 30 3 100.0))
+        (list 4.981588201601661 0.9365581891710788 -1.6258930348279805 0.8539164110166803))
+      ;; The second column is twice the first, so the penalty splits the slope 1:2 between them.
+      (close-check "S2 a rank deficient design" (model (r/ridge rank yr 8 2 25.0))
+        (list 0.26595744680851063 0.3659574468085106 0.7319148936170212))
+      (close-check "S2 a constant column" (model (r/ridge konst y1 8 2 4.0)) (list 3.108695652173913 1.326086956521739 0.0))
+      (close-check "S2 fewer rows than columns"
+        (model (r/ridge (fv (list 1.0 0.0 0.0 1.0)) (fv (list 3.0 7.0)) 2 2 1.0)) (list 5.0 -1.0 1.0))
+      (refusal "S2 ols without enough rows" (r/ols (fv (list 1.0 0.0 0.0 1.0)) (fv (list 3.0 7.0)) 2 2) "OLS: not enough rows for coefficients and intercept")
+      (refusal "S2 ols on a rank deficient design" (r/ols rank yr 8 2) "least squares: singular design")
+      (refusal "S2 ols on a constant column" (r/ols konst y1 8 2) "least squares: singular design")
+      (refusal "S2 a negative penalty" (r/ridge x1 y1 8 1 -1.0) "least squares: invalid shape, data or penalty")
+      (refusal "S2 a response of the wrong length" (r/ols x1 (fv (list 1.0 2.0)) 8 1) "least squares: invalid shape, data or penalty")
+      ;; Seventeen lanes for eight rows of two: the quotient still says eight and
+      ;; the response still fits, so only the whole-rows rule can refuse this.
+      (refusal "S2 a design that isn't whole rows"
+        (r/ols (fv (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)) y1 8 2) "least squares: invalid shape, data or penalty")
+      (refusal "S2 a nan in the design"
+        (r/ols (fv (list 0.0 1.0 (f64/ 0.0 0.0) 3.0 4.0 5.0 6.0 7.0)) y1 8 1) "least squares: invalid shape, data or penalty")
+      (refusal "S2 an infinite response"
+        (r/ols x1 (fv (list 3.0 5.0 4.0 (f64/ 1.0 0.0) 7.0 11.0 10.0 14.0)) 8 1) "least squares: invalid shape, data or penalty")
+      (refusal "S2 no rows" (r/ridge (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0 1 1.0) "least squares: invalid shape, data or penalty")
+      )))
+
+;; Moments of a sample in words.
+(def- moments ((x (res/Result s/Moments str))) -> (list f64)
+  (let ((m (must x)))
+    (list (f64 (s/moments-count m)) (s/moments-mean m) (s/moments-m2 m) (s/moments-m3 m) (s/moments-m4 m))))
+
+;; A sample of n shuffled values with many ties, for the ordering paths that only large
+;; samples take. The multiplier is doing real work here: at 4,000 values it breaks the
+;; order at all 64 pairs the sort samples to choose its path, so the sample really
+;; reaches the radix passes instead of quietly taking the merge path.
+(def- shuffled ((i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (shuffled (fx+ i 1) n (f64-vec-set v i (f64 (fxmod (fx* i 611) 997))))))
+
+;; True when ord is a stable permutation that sorts xs. The scan checks all three things,
+;; because an order that merely looks sorted can still repeat one index and drop another.
+(def- stable-order? ((xs &f64-vec) (ord i32-vec)) -> bool
+  (and (fx= (i32-vec-len ord) (f64-vec-len xs)) (order-from xs ord 0 (u8-vec-make (f64-vec-len xs) 0))))
+
+;; The scan behind stable-order?, carrying which indices have appeared.
+(def- order-from ((xs &f64-vec) (ord i32-vec) (i i64) (seen !u8-vec)) -> bool
+  (if (fx>= i (i32-vec-len ord)) t
+    (let ((k (i32-vec-ref ord i)))
+      (and (fx>= k 0) (fx< k (f64-vec-len xs)) (fx= (u8-vec-ref seen k) 0)
+        (or (fx= i 0)
+          (let ((p (i32-vec-ref ord (fx- i 1))))
+            (or (f64< (f64-vec-ref xs p) (f64-vec-ref xs k))
+              (and (f64= (f64-vec-ref xs p) (f64-vec-ref xs k)) (fx< p k)))))
+        (order-from xs ord (fx+ i 1) (u8-vec-set seen k 1))))))
+
+;; Moments, quantiles and correlations against their definitions.
+(def- sample-cases () -> str
+  (let* ((xs (fv (list 4.0 1.0 7.0 2.0 9.0 2.0 6.0 10.0 3.0 8.0 5.0 5.0)))
+         (ys (fv (list 2.0 3.0 5.0 4.0 11.0 1.0 8.0 13.0 6.0 9.0 7.0 7.0)))
+         (big (shuffled 0 4000 (f64-vec-make 4000 0.0))) (ord (s/sort-indices big)))
+    (cat
+      ;; Count 12, mean 31/6, and central moments 281/3, 460/9 and 49115/36.
+      (close-check "S3 moments" (moments (s/summarize xs))
+        (list 12.0 5.166666666666667 93.66666666666667 51.111111111111114 1364.3055555555557))
+      ;; Four values against eight, never six against six. Equal halves would make the
+      ;; two weights in the parallel identities the same number, and a merge that
+      ;; swapped them, or flipped the sign of their difference in the third moment,
+      ;; would still land on exactly these bytes.
+      (close-check "S3 moments merged from four and eight"
+        (moments (s/merge-moments (must (s/summarize (fv (list 4.0 1.0 7.0 2.0))))
+                   (must (s/summarize (fv (list 9.0 2.0 6.0 10.0 3.0 8.0 5.0 5.0))))))
+        (list 12.0 5.166666666666667 93.66666666666667 51.111111111111114 1364.3055555555557))
+      (close-check "S3 variance and shapes"
+        (list (must (s/variance xs 0)) (must (s/variance xs 1)) (must (s/stddev xs 1))
+          (must (s/skewness xs)) (must (s/kurtosis xs)) (must (s/mean xs)))
+        (list 7.805555555555555 8.515151515151516 2.9180732539042804 0.19531173927763068
+          -1.1339522042527324 5.166666666666667))
+      ;; An offset of 1e15 is where a one-pass sum of squares would lose the whole variance.
+      (close-check "S3 variance under a huge offset"
+        (list (must (s/variance (f64-vec-axpy 1.0 (f64-vec-make 24 1e15)
+                                   (fv (append (lanes xs 0) (lanes xs 0)))) 0))
+          (must (s/mean (f64-vec-scale xs 1e150))))
+        (list 7.805555555555555 5.166666666666667e150))
+      (close-check "S3 type-7 quantiles"
+        (list (must (s/quantile xs 0.0)) (must (s/quantile xs 0.1)) (must (s/quantile xs 0.25))
+          (must (s/median xs)) (must (s/quantile xs 0.75)) (must (s/percentile xs 90.0))
+          (must (s/quantile xs 1.0)))
+        (list 1.0 2.0 2.75 5.0 7.25 8.9 10.0))
+      (close-check "S3 quantiles of one and two values"
+        (list (must (s/quantile (fv (list 42.0)) 0.3)) (must (s/quantile (fv (list 10.0 20.0)) 0.25))
+          (must (s/median (fv (list 3.0 1.0 2.0)))))
+        (list 42.0 12.5 2.0))
+      ;; Nineteen tied values reach introselect (past sixteen) and the last
+      ;; lane of the compensated four-wide sum of squares.
+      (close-check "S3 moments of nineteen tied values"
+        (moments (s/summarize (fv (list 2.0 5.0 1.0 5.0 3.0 5.0 4.0 5.0 2.0 5.0 1.0 5.0 3.0 5.0 4.0 5.0 2.0 1.0 5.0))))
+        (list 19.0 3.5789473684210527 46.631578947368425 -37.67867036011081 188.34144919084414))
+      (close-check "S3 nineteen tied values variance and quantiles"
+        (let ((n19 (fv (list 2.0 5.0 1.0 5.0 3.0 5.0 4.0 5.0 2.0 5.0 1.0 5.0 3.0 5.0 4.0 5.0 2.0 1.0 5.0))))
+          (list (must (s/variance n19 0)) (must (s/variance n19 1)) (must (s/stddev n19 1))
+            (must (s/skewness n19)) (must (s/kurtosis n19)) (must (s/mean n19))
+            (must (s/quantile n19 0.0)) (must (s/quantile n19 0.25)) (must (s/median n19))
+            (must (s/quantile n19 0.75)) (must (s/quantile n19 1.0))))
+        (list 2.4542936288088644 2.5906432748538015 1.6095475373078614 -0.5157653803372206
+          -1.3543432068443662 3.5789473684210527 1.0 2.0 4.0 5.0 5.0))
+      (close-check "S3 correlations"
+        (list (must (s/pearson xs ys)) (must (s/spearman xs ys))
+          (must (s/pearson xs (f64-vec-axpy 3.0 xs (f64-vec-make 12 2.0))))
+          (must (s/spearman xs (f64-vec-scale xs -1.0))))
+        (list 0.8679434920994374 0.8576463157189687 1.0 -1.0))
+      (close-check "S3 a correlation matrix"
+        (lanes (must (s/pearson-matrix
+                       (fv (list 1.0 2.0 6.0 2.0 1.0 5.0 3.0 4.0 4.0 4.0 3.0 3.0 5.0 6.0 2.0 6.0 5.0 1.0)) 6 3)) 0)
+        (list 1.0 0.8285714285714286 -1.0 0.8285714285714286 1.0 -0.8285714285714286
+          -1.0 -0.8285714285714286 1.0))
+      (w/check "S3 a stable small order" (s/sort-indices xs)
+        (i32-vec-from-list (list 1 3 5 8 0 10 11 6 2 9 4 7)))
+      (w/holds "S3 a stable order for 4000 tied values" (stable-order? big ord)
+        (list (i32-vec-ref ord 0) (i32-vec-ref ord 1999) (i32-vec-ref ord 3999)
+          (f64-vec-ref big (i32-vec-ref ord 0)) (f64-vec-ref big (i32-vec-ref ord 3999)) ord))
+      (refusal "S3 moments of nothing" (s/summarize (f64-vec-make 0 0.0)) "moments: empty sample")
+      (close-check "S3 variance with the largest ddof" (list (must (s/variance xs 11))) (list 93.66666666666667))
+      (refusal "S3 variance with ddof at the sample size" (s/variance xs 12) "variance: need 0 <= ddof < sample size")
+      (refusal "S3 variance with a negative ddof" (s/variance xs -1) "variance: need 0 <= ddof < sample size")
+      (refusal "S3 a quantile past one" (s/quantile xs 1.1) "quantile: need nonempty finite sample and q in [0,1]")
+      (refusal "S3 a quantile below zero" (s/quantile xs -0.1) "quantile: need nonempty finite sample and q in [0,1]")
+      (refusal "S3 a percentile past 100" (s/percentile xs 100.5) "percentile: need p in [0,100]")
+      (refusal "S3 skewness of a constant" (s/skewness (f64-vec-make 6 3.0)) "skewness: zero variance")
+      (refusal "S3 a correlation with a constant" (s/pearson xs (f64-vec-make 12 3.0)) "non-finite numerical result")
+      (refusal "S3 a correlation of different lengths" (s/pearson xs (fv (list 1.0 2.0))) "pearson: need equally sized samples of length at least two")
+      (refusal "S3 moments with a nan"
+        (s/summarize (fv (list 1.0 2.0 (f64/ 0.0 0.0) 4.0))) "moments: non-finite input or central moment overflow"))))
+
+;; A test result as statistic, p-value and degrees of freedom.
+(def- test-words ((x (res/Result h/Test str))) -> (list f64)
+  (let ((t (must x))) (list (h/test-statistic t) (h/test-pvalue t) (h/test-df t))))
+
+;; Tests whose answers were counted or integrated independently of this library.
+(def- test-cases () -> str
+  (let* ((a (fv (list 12.0 15.0 11.0 18.0 14.0 16.0 13.0 19.0)))
+         (b (fv (list 8.0 10.0 9.0 12.0 7.0 11.0)))
+         (bu (fv (list 8.0 10.0 9.0 12.5 7.0 11.5)))
+         (xs (fv (list 4.0 1.0 7.0 2.0 9.0 2.0 6.0 10.0 3.0 8.0 5.0 5.0)))
+         (ys (fv (list 2.0 3.0 5.0 4.0 11.0 1.0 8.0 13.0 6.0 9.0 7.0 7.0))))
+    (cat
+      (close-check "S4 welch" (test-words (h/welch-t-test a b))
+        (list 4.184090851916202 0.001290929473628334 11.895732956663997))
+      (close-check "S4 student" (test-words (h/student-t-test a b))
+        (list 3.9413508566660833 0.0019581218573848547 12.0))
+      (close-check "S4 paired" (test-words (h/paired-t-test xs ys))
+        (list -2.2444115437169927 0.04634164859760419 11.0))
+      (close-check "S4 chi-square goodness of fit"
+        (test-words (h/chi-square-gof (fv (list 18.0 22.0 15.0 25.0 20.0)) (f64-vec-make 5 20.0)))
+        (list 2.9 0.5746972058298042 4.0))
+      (close-check "S4 chi-square independence"
+        (test-words (h/chi-square-independence
+                      (fv (list 30.0 10.0 20.0 15.0 25.0 20.0 10.0 15.0 35.0)) 3 3))
+        (list 24.81818181818182 5.472674621756356e-05 4.0))
+      (close-check "S4 a two by two table"
+        (test-words (h/chi-square-independence (fv (list 20.0 30.0 30.0 20.0)) 2 2))
+        (list 4.0 0.04550026389635833 1.0))
+      ;; Five categories is odd, so the last term lands in the single lane of the
+      ;; two-at-a-time sum. Its observed count differs from expected, so dropping
+      ;; that lane would move the statistic from ten to five.
+      (close-check "S4 chi-square goodness of fit odd last category"
+        (test-words (h/chi-square-gof (fv (list 10.0 20.0 20.0 20.0 30.0)) (f64-vec-make 5 20.0)))
+        (list 10.0 0.0404276819945128 4.0))
+      ;; Two rows by three columns is not square. Its degrees of freedom is two,
+      ;; which is neither (r-1)^2 = 1 nor (c-1)^2 = 4, so a wrong square would
+      ;; move the tail and the df at once.
+      (close-check "S4 chi-square independence two by three"
+        (test-words (h/chi-square-independence
+                      (fv (list 10.0 20.0 30.0 30.0 20.0 10.0)) 2 3))
+        (list 20.0 4.5399929762484854e-05 2.0))
+      ;; U is 45 of 48 pairs, and 14 of the 3003 labelings are at least that extreme.
+      (close-check "S4 mann-whitney without ties" (test-words (h/mann-whitney-u a bu))
+        (list 45.0 0.004662004662004662 0.0))
+      ;; Two tie groups of three, so the midrank correction decides the variance.
+      (close-check "S4 mann-whitney with ties"
+        (test-words (h/mann-whitney-u (fv (list 1.0 2.0 2.0 5.0 7.0)) (fv (list 2.0 3.0 5.0 5.0 9.0))))
+        (list 8.0 0.3916677922677394 0.0))
+      (close-check "S4 mann-whitney fully separated"
+        (test-words (h/mann-whitney-u (fv (list 1.0 2.0 3.0)) (fv (list 4.0 5.0 6.0 7.0))))
+        (list 0.0 0.05714285714285714 0.0))
+      ;; The gap is 36/48, and 68 of the 3003 labelings reach it.
+      (close-check "S4 kolmogorov-smirnov" (test-words (h/ks-2sample a bu))
+        (list 0.75 0.022644022644022644 0.0))
+      (close-check "S4 kolmogorov-smirnov with ties"
+        (test-words (h/ks-2sample (fv (list 1.0 2.0 2.0 5.0 7.0)) (fv (list 2.0 3.0 5.0 5.0 9.0))))
+        (list 0.4 0.873015873015873 0.0))
+      (close-check "S4 kolmogorov-smirnov of a sample with itself" (test-words (h/ks-2sample xs xs))
+        (list 0.0 1.0 0.0))
+      (refusal "S4 paired samples of different lengths" (h/paired-t-test xs b) "paired t-test: invalid sample lengths")
+      (refusal "S4 a t test with no spread" (h/welch-t-test (f64-vec-make 4 2.0) (f64-vec-make 5 3.0)) "t-test: invalid standard error or degrees of freedom")
+      (refusal "S4 goodness of fit with unequal totals"
+        (h/chi-square-gof (fv (list 18.0 22.0 15.0 25.0 21.0)) (f64-vec-make 5 20.0)) "chi-square gof: unequal totals")
+      (refusal "S4 goodness of fit expecting nothing"
+        (h/chi-square-gof (fv (list 50.0 50.0 0.0)) (fv (list 50.0 50.0 0.0))) "chi-square gof: observed counts must be nonnegative and expected counts positive")
+      (refusal "S4 a negative count"
+        (h/chi-square-gof (fv (list -1.0 51.0 50.0)) (fv (list 25.0 25.0 50.0))) "chi-square gof: observed counts must be nonnegative and expected counts positive")
+      (refusal "S4 a table with an empty row"
+        (h/chi-square-independence (fv (list 20.0 30.0 0.0 0.0)) 2 2) "chi-square independence: zero or invalid marginal")
+      (refusal "S4 mann-whitney with an empty sample" (h/mann-whitney-u (f64-vec-make 0 0.0) b) "Mann-Whitney: need nonempty finite samples within pooled size limit")
+      (refusal "S4 kolmogorov-smirnov with a nan"
+        (h/ks-2sample (fv (list 1.0 (f64/ 0.0 0.0) 3.0)) b) "KS: need nonempty finite samples within size limits"))))
+
+;; Print every case and the completion line the harness requires.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (ols-cases) (ridge-cases) (sample-cases) (test-cases) "complete\n")) 0))

@@ -1,0 +1,556 @@
+;;; WebAssembly decoder, validator and interpreter cases for win64_machine_wire_stats_parity_test.aln.
+;;; A small assembler here lays modules out section by section from the binary format, and
+;;; the expected values come from the specification's arithmetic: wrapping integers, raw
+;;; IEEE bits, saturating truncation at both ends, and control flow whose answer is known
+;;; before any engine runs it. Refusals each break one rule and keep the rest of the module
+;;; valid, so a validator that stopped checking that rule would accept the case.
+
+(import mws_show :as w)
+(import result :as res)
+(import wasm :as m)
+
+;; Byte string of a list of byte values.
+(def- bstr ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (bstr (cdr bs)))))
+
+;; Value of a call that must succeed, naming its error when it does not.
+(def- (must a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Unsigned LEB128, in the canonical shortest form.
+(def- uleb ((n i64)) -> str
+  (if (fx< n 128) (bytes-byte n) (cat (bytes-byte (fxor 128 (fxand n 127))) (uleb (fxshr n 7)))))
+
+;; Signed LEB128, in the canonical shortest form.
+(def- sleb ((n i64)) -> str
+  (let ((b (fxand n 127)) (rest (fxshr n 7)))
+    (if (or (and (fx= rest 0) (fx= (fxand b 64) 0)) (and (fx= rest -1) (fx= (fxand b 64) 64)))
+      (bytes-byte b)
+      (cat (bytes-byte (fxor b 128)) (sleb rest)))))
+
+;; Join strings in order.
+(def- join ((xs (list str))) -> str (if (null xs) "" (cat (car xs) (join (cdr xs)))))
+
+;; A length-prefixed vector of already encoded items.
+(def- vecb ((items (list str))) -> str (cat (uleb (length items)) (join items)))
+
+;; One section: its id, its size, then its body.
+(def- sec ((id i64) (body str)) -> str (cat (bytes-byte id) (uleb (len body)) body))
+
+;; A whole module from sections in the order the caller gives them. Refusals need that
+;; freedom, because a section in the wrong place is one of the rules under test.
+(def- wmod ((secs (list str))) -> str (cat (bstr (list 0 97 115 109 1 0 0 0)) (join secs)))
+
+;; A name, as its byte length and then its UTF-8 bytes.
+(def- nm ((s str)) -> str (cat (uleb (len s)) s))
+
+;; A function type from parameter and result value types (i32 127, i64 126, f32 125, f64 124).
+(def- ft ((ps (list i64)) (rs (list i64))) -> str
+  (cat (bytes-byte 96) (uleb (length ps)) (bstr ps) (uleb (length rs)) (bstr rs)))
+
+;; Local declarations, one run of one for each type.
+(def- local-runs ((ts (list i64))) -> (list str)
+  (if (null ts) nil (cons (bstr (list 1 (car ts))) (local-runs (cdr ts)))))
+
+;; A function body: its size, its locals, its instructions, and the closing end.
+(def- fbody ((locals (list i64)) (code str)) -> str
+  (let ((b (cat (vecb (local-runs locals)) code (bytes-byte 11)))) (cat (uleb (len b)) b)))
+
+;; One export entry.
+(def- ex ((name str) (kind i64) (idx i64)) -> str (cat (nm name) (bytes-byte kind) (uleb idx)))
+
+;; Type indices as a vector, for the function section.
+(def- indices ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (uleb (car xs)) (indices (cdr xs)))))
+
+;; A module with one exported function f and nothing else.
+(def- fmod ((ps (list i64)) (rs (list i64)) (locals (list i64)) (code str)) -> str
+  (wmod (list (sec 1 (vecb (list (ft ps rs)))) (sec 3 (vecb (list (uleb 0))))
+         (sec 7 (vecb (list (ex "f" 0 0)))) (sec 10 (vecb (list (fbody locals code)))))))
+
+;; i32.const n.
+(def- i32c ((n i64)) -> str (cat (bytes-byte 65) (sleb n)))
+
+;; Run an export of a fresh instance, giving its values as text or the error that stopped it.
+(def- run ((bytes str) (name str) (args (list m/WasmVal))) -> str
+  (match (m/wasm-compile bytes)
+    ((res/Err e) e)
+    ((res/Ok mo) (match (m/wasm-instantiate mo (map))
+                   ((res/Err e) e)
+                   ((res/Ok inst) (match (m/wasm-invoke inst name args)
+                                    ((res/Err e) e)
+                                    ((res/Ok out) (m/wasm-vals-str (m/wasmoutcome-vals out)))))))))
+
+;; Run the single function of a module.
+(def- runf ((bytes str) (args (list m/WasmVal))) -> str (run bytes "f" args))
+
+;; One binary i32 instruction on two arguments.
+(def- bin32 ((op i64) (a i64) (b i64)) -> str
+  (runf (fmod (list 127 127) (list 127) nil (bstr (list 32 0 32 1 op))) (list (m/wasm-i32 a) (m/wasm-i32 b))))
+
+;; One unary i32 instruction.
+(def- un32 ((op i64) (a i64)) -> str
+  (runf (fmod (list 127) (list 127) nil (bstr (list 32 0 op))) (list (m/wasm-i32 a))))
+
+;; One binary i64 instruction on full 64-bit operands, given as high and low words.
+(def- bin64 ((op i64) (ah i64) (al i64) (bh i64) (bl i64)) -> str
+  (runf (fmod (list 126 126) (list (if (and (fx>= op 81) (fx<= op 90)) 127 126)) nil (bstr (list 32 0 32 1 op)))
+    (list (m/wasm-i64-hl ah al) (m/wasm-i64-hl bh bl))))
+
+;; One unary instruction of any kind, spelled by its parameter, result and code.
+(def- un ((src i64) (dst i64) (code str) (arg m/WasmVal)) -> str
+  (runf (fmod (list src) (list dst) nil (cat (bstr (list 32 0)) code)) (list arg)))
+
+;; One binary f64 instruction on bit patterns.
+(def- binf64 ((op i64) (ah i64) (al i64) (bh i64) (bl i64)) -> str
+  (runf (fmod (list 124 124) (list (if (and (fx>= op 97) (fx<= op 102)) 127 124)) nil (bstr (list 32 0 32 1 op)))
+    (list (m/wasm-f64-hl ah al) (m/wasm-f64-hl bh bl))))
+
+;; One binary f32 instruction on bit patterns.
+(def- binf32 ((op i64) (a i64) (b i64)) -> str
+  (runf (fmod (list 125 125) (list (if (and (fx>= op 91) (fx<= op 96)) 127 125)) nil (bstr (list 32 0 32 1 op)))
+    (list (m/wasm-f32-bits a) (m/wasm-f32-bits b))))
+
+;; Integer arithmetic at the wrapping edges, and the traps division owes.
+(def- integer-cases () -> str
+  (cat
+    (w/check "W1 i32 arithmetic"
+      (list (bin32 106 2147483647 12345) (bin32 107 -2147483648 999) (bin32 108 1000003 999983)
+        (bin32 109 -1000000 7) (bin32 110 -1000000 7) (bin32 111 -1000000 7) (bin32 112 -1000000 7)
+        (bin32 113 -123456 654321) (bin32 114 -123456 654321) (bin32 115 -123456 654321))
+      (list "i32:-2147471304" "i32:2147482649" "i32:-741380019" "i32:-142857" "i32:613423899"
+        "i32:-1" "i32:3" "i32:530880" "i32:-15" "i32:-530895"))
+    (w/check "W1 i32 shifts, rotates and counts"
+      (list (bin32 116 12345 37) (bin32 117 -1234567 13) (bin32 118 -1234567 13)
+        (bin32 119 305419896 9) (bin32 120 305419896 9) (bin32 116 1 31) (bin32 116 1 32)
+        (un32 103 0) (un32 104 0) (un32 105 -1) (un32 103 15790320) (un32 104 15790320)
+        (un32 105 15790320) (un32 104 -2147483648) (un32 192 200) (un32 193 40000) (un32 69 0) (un32 69 9))
+      (list "i32:395040" "i32:-151" "i32:524137" "i32:1756164132" "i32:1007229483"
+        "i32:-2147483648" "i32:1" "i32:32" "i32:32" "i32:32" "i32:8" "i32:4" "i32:12"
+        "i32:31" "i32:-56" "i32:-25536" "i32:1" "i32:0"))
+    (w/check "W1 i32 comparisons"
+      (list (bin32 72 -1 0) (bin32 73 -1 0) (bin32 74 -1 0) (bin32 75 -1 0) (bin32 76 5 5)
+        (bin32 77 5 5) (bin32 78 -2147483648 2147483647) (bin32 79 -2147483648 2147483647)
+        (bin32 70 7 7) (bin32 71 7 8))
+      (list "i32:1" "i32:0" "i32:0" "i32:1" "i32:1" "i32:1" "i32:0" "i32:1" "i32:1" "i32:1"))
+    (w/check "W1 i32 division traps"
+      (list (bin32 109 1 0) (bin32 110 1 0) (bin32 111 1 0) (bin32 109 -2147483648 -1)
+        (bin32 111 -2147483648 -1))
+      (list "wasm: trap: integer divide by zero" "wasm: trap: integer divide by zero"
+        "wasm: trap: integer divide by zero" "wasm: trap: integer overflow" "i32:0"))
+    ;; The operands are 0x123456789abcdef0 and 0xfedcba9876543210, so every result here
+    ;; carries, borrows or wraps across the word boundary an i64 is stored as.
+    (w/check "W1 i64 arithmetic across the word boundary"
+      (list (bin64 124 305419896 2596069104 4275878552 1985229328)
+        (bin64 125 305419896 2596069104 4275878552 1985229328)
+        (bin64 126 305419896 2596069104 4275878552 1985229328)
+        (bin64 131 305419896 2596069104 4275878552 1985229328)
+        (bin64 132 305419896 2596069104 4275878552 1985229328)
+        (bin64 133 305419896 2596069104 4275878552 1985229328)
+        (bin64 128 305419896 2596069104 0 123456789) (bin64 130 305419896 2596069104 0 123456789)
+        (bin64 127 305419896 2596069104 4294967295 4294967199)
+        (bin64 129 305419896 2596069104 4294967295 4294967199))
+      (list "i64:1229782938247303424" "i64:1393753996680277216" "i64:2552847189736476416"
+        "i64:1302686086808736272" "i64:-72903148561432848" "i64:-1375589235370169120"
+        "i64:10625324683" "i64:18167433" "i64:-13523386262513302" "i64:26"))
+    (w/check "W1 i64 shifts, rotates, counts and traps"
+      (list (bin64 134 305419896 2596069104 0 13) (bin64 135 4275878552 1985229328 0 17)
+        (bin64 136 4275878552 1985229328 0 17) (bin64 137 305419896 2596069104 0 29)
+        (bin64 138 305419896 2596069104 0 29) (bin64 134 0 1 0 63) (bin64 134 0 1 0 64)
+        (un 126 126 (bstr (list 121)) (m/wasm-i64-hl 305419896 2596069104))
+        (un 126 126 (bstr (list 122)) (m/wasm-i64-hl 305419896 2596069104))
+        (un 126 126 (bstr (list 123)) (m/wasm-i64-hl 305419896 2596069104))
+        (un 126 126 (bstr (list 196)) (m/wasm-i64-hl 0 2147483648))
+        (bin64 127 2147483648 0 4294967295 4294967295) (bin64 83 4294967295 4294967295 0 1)
+        (bin64 84 4294967295 4294967295 0 1))
+      (list "i64:-8444509509298290688" "i64:-625499948246" "i64:140111988407082"
+        "i64:1393753987517680335" "i64:-3033465167416216636" "i64:-9223372036854775808" "i64:1"
+        "i64:3" "i64:4" "i64:32" "i64:-2147483648" "wasm: trap: integer overflow" "i32:1" "i32:0"))))
+
+;; Float arithmetic as raw bits, and conversions at the ends of each range.
+(def- float-cases () -> str
+  (let ((tenth (m/wasm-f64-hl 1069128089 2576980378)))
+    (cat
+      (w/check "W2 f64 arithmetic"
+        (list (binf64 160 1069128089 2576980378 1070176665 2576980378)
+          (binf64 161 1073217536 0 1073741824 0) (binf64 162 1073217536 0 3221356544 0)
+          (binf64 163 1072693248 0 1074266112 0) (binf64 163 1072693248 0 0 0)
+          (binf64 163 1072693248 0 2147483648 0) (binf64 163 0 0 0 0)
+          (un 124 124 (bstr (list 159)) (m/wasm-f64-hl 1073741824 0))
+          (un 124 124 (bstr (list 159)) (m/wasm-f64-hl 3220176896 0))
+          (un 124 124 (bstr (list 158)) (m/wasm-f64-hl 1074003968 0))
+          (un 124 124 (bstr (list 158)) (m/wasm-f64-hl 1074528256 0))
+          (un 124 124 (bstr (list 157)) (m/wasm-f64-hl 3220701184 0))
+          (un 124 124 (bstr (list 156)) (m/wasm-f64-hl 3220701184 0))
+          (un 124 124 (bstr (list 155)) (m/wasm-f64-hl 3219128320 0)))
+        (list "f64:0x3fd3333333333334" "f64:0xbfe0000000000000" "f64:0xc00b000000000000"
+          "f64:0x3fd5555555555555" "f64:0x7ff0000000000000" "f64:0xfff0000000000000"
+          "f64:0x7ff8000000000000" "f64:0x3ff6a09e667f3bcd" "f64:0x7ff8000000000000"
+          "f64:0x4000000000000000" "f64:0x4010000000000000" "f64:0xbff0000000000000"
+          "f64:0xc000000000000000" "f64:0x8000000000000000"))
+      (w/check "W2 f64 signs and comparisons"
+        (list (binf64 164 0 0 2147483648 0) (binf64 165 0 0 2147483648 0)
+          (binf64 166 1072693248 0 2147483648 0) (un 124 124 (bstr (list 154)) (m/wasm-f64-hl 0 0))
+          (un 124 124 (bstr (list 153)) (m/wasm-f64-hl 3221356544 0))
+          (binf64 97 2146959360 0 2146959360 0) (binf64 98 2146959360 0 2146959360 0)
+          (binf64 99 0 1 0 0) (binf64 100 0 1 0 0) (binf64 97 2147483648 0 0 0))
+        (list "f64:0x8000000000000000" "f64:0x0000000000000000" "f64:0xbff0000000000000"
+          "f64:0x8000000000000000" "f64:0x4002000000000000" "i32:0" "i32:1" "i32:0" "i32:1" "i32:1"))
+      (w/check "W2 f32 arithmetic"
+        (list (binf32 146 1036831949 1045220557) (binf32 149 1065353216 1077936128)
+          (binf32 150 0 2147483648) (binf32 151 0 2147483648)
+          (un 125 125 (bstr (list 145)) (m/wasm-f32-bits 1073741824))
+          (un 125 125 (bstr (list 144)) (m/wasm-f32-bits 1069547520))
+          (binf32 148 2139095039 1073741824) (binf32 146 1 1))
+        (list "f32:0x3e99999a" "f32:0x3eaaaaab" "f32:0x80000000" "f32:0x00000000"
+          "f32:0x3fb504f3" "f32:0x40000000" "f32:0x7f800000" "f32:0x00000002"))
+      (w/check "W2 truncating conversions and their traps"
+        (list (un 124 127 (bstr (list 170)) (m/wasm-f64-hl 3221487616 0))
+          (un 124 127 (bstr (list 170)) (m/wasm-f64-hl 2146959360 0))
+          (un 124 127 (bstr (list 170)) (m/wasm-f64-hl 1105199104 0))
+          (un 124 127 (bstr (list 171)) (m/wasm-f64-hl 1106247679 4292870144))
+          (un 124 126 (bstr (list 176)) (m/wasm-f64-hl 3286237184 0))
+          (un 124 126 (bstr (list 177)) (m/wasm-f64-hl 1138753536 0)))
+        (list "i32:-2" "wasm: trap: invalid conversion to integer"
+          "wasm: trap: integer overflow (float unrepresentable in integer range)" "i32:-1"
+          "i64:-9223372036854775808" "i64:-9223372036854775808"))
+      (w/check "W2 saturating truncation"
+        (list (un 124 127 (bstr (list 252 2)) (m/wasm-f64-hl 2146959360 0))
+          (un 124 127 (bstr (list 252 2)) (m/wasm-f64-hl 2146435072 0))
+          (un 124 127 (bstr (list 252 2)) (m/wasm-f64-hl 4293918720 0))
+          (un 124 127 (bstr (list 252 3)) (m/wasm-f64-hl 3220176896 0))
+          (un 124 127 (bstr (list 252 3)) (m/wasm-f64-hl 2146435072 0))
+          (un 124 126 (bstr (list 252 6)) (m/wasm-f64-hl 2146435072 0))
+          (un 124 126 (bstr (list 252 7)) (m/wasm-f64-hl 2146435072 0))
+          (un 125 127 (bstr (list 252 0)) (m/wasm-f32-bits 2143289344)))
+        (list "i32:0" "i32:2147483647" "i32:-2147483648" "i32:0" "i32:-1"
+          "i64:9223372036854775807" "i64:-1" "i32:0"))
+      (w/check "W2 conversions between widths"
+        (list (un 126 124 (bstr (list 185)) (m/wasm-i64-hl 2147483647 4294967295))
+          (un 126 124 (bstr (list 186)) (m/wasm-i64-hl 4294967295 4294967295))
+          (un 124 125 (bstr (list 182)) tenth)
+          (un 125 124 (bstr (list 187)) (m/wasm-f32-bits 1036831949))
+          (un 126 127 (bstr (list 167)) (m/wasm-i64-hl 305419896 2596069104))
+          (un 127 126 (bstr (list 172)) (m/wasm-i32 -5))
+          (un 127 126 (bstr (list 173)) (m/wasm-i32 -5))
+          (un 124 126 (bstr (list 189)) tenth)
+          (un 127 125 (bstr (list 190)) (m/wasm-i32 1036831949))
+          (un 125 127 (bstr (list 188)) (m/wasm-f32-bits 3217031168)))
+        (list "f64:0x43e0000000000000" "f64:0x43f0000000000000" "f32:0x3dcccccd"
+          "f64:0x3fb99999a0000000" "i32:-1698898192" "i64:-5" "i64:4294967291"
+          "i64:4591870180066957722" "f32:0x3dcccccd" "i32:-1077936128")))))
+
+;; A module whose functions exercise control flow, each returning a known answer.
+(def- control-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127)) (ft nil (list 127 127)))))
+         (sec 3 (vecb (indices (list 0 0 0 1 0))))
+         (sec 7 (vecb (list (ex "sum" 0 0) (ex "fib" 0 1) (ex "table" 0 2) (ex "pair" 0 3) (ex "pick" 0 4))))
+         (sec 10 (vecb (list
+           ;; Sum 1..n in a loop, leaving through the enclosing block.
+           (fbody (list 127) (bstr (list 2 64 3 64 32 0 69 13 1 32 1 32 0 106 33 1 32 0 65 1 107 33 0 12 0 11 11 32 1)))
+           ;; Recursive Fibonacci through direct calls.
+           (fbody nil (bstr (list 32 0 65 2 72 4 127 32 0 5 32 0 65 1 107 16 1 32 0 65 2 107 16 1 106 11)))
+           ;; br_table choosing among three answers, with the last also the default.
+           (fbody (list 127) (cat (bstr (list 2 64 2 64 2 64 2 64 32 0 14 3 0 1 2 2 11))
+                               (i32c 10) (bstr (list 33 1 12 2 11)) (i32c 20)
+                               (bstr (list 33 1 12 1 11)) (i32c 30) (bstr (list 33 1 11 32 1))))
+           ;; Two results at once.
+           (fbody nil (cat (i32c 17) (i32c -25)))
+           ;; select on a condition argument.
+           (fbody nil (cat (i32c 111) (i32c 34) (bstr (list 32 0 27))))))))))
+
+;; A module with a memory, an active and a passive segment, and functions around both.
+(def- memory-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127)) (ft (list 127) (list 126))
+                             (ft (list 127 127) (list 127)) (ft nil (list 127)))))
+         (sec 3 (vecb (indices (list 0 0 0 1 2 3 0 3 3))))
+         (sec 5 (vecb (list (bstr (list 1 1 2)))))
+         (sec 7 (vecb (list (ex "load32" 0 0) (ex "load8s" 0 1) (ex "load16u" 0 2) (ex "load64" 0 3)
+                         (ex "store" 0 4) (ex "size" 0 5) (ex "grow" 0 6) (ex "fillcopy" 0 7) (ex "init" 0 8)
+                         (ex "mem" 2 0))))
+         (sec 12 (uleb 2))
+         (sec 10 (vecb (list
+           (fbody nil (bstr (list 32 0 40 0 0)))
+           (fbody nil (bstr (list 32 0 44 0 0)))
+           (fbody nil (bstr (list 32 0 47 0 0)))
+           (fbody nil (bstr (list 32 0 41 0 0)))
+           (fbody nil (bstr (list 32 0 32 1 54 0 0 32 0 40 0 0)))
+           (fbody nil (bstr (list 63 0)))
+           (fbody nil (bstr (list 32 0 64 0)))
+           ;; Fill four bytes, copy them onward, and read the copy back.
+           (fbody nil (cat (i32c 100) (i32c 171) (i32c 4) (bstr (list 252 11 0))
+                        (i32c 200) (i32c 100) (i32c 4) (bstr (list 252 10 0 0))
+                        (i32c 200) (bstr (list 40 0 0))))
+           ;; Initialize from the passive segment, drop it, and read what arrived.
+           (fbody nil (cat (i32c 32) (i32c 0) (i32c 4) (bstr (list 252 8 1 0 252 9 1))
+                        (i32c 32) (bstr (list 40 0 0)))))))
+         (sec 11 (vecb (list (cat (bstr (list 0 65 16 11)) (uleb 8) (bstr (list 1 2 3 4 128 255 127 0)))
+                         (cat (bytes-byte 1) (uleb 4) (bstr (list 222 173 190 239)))))))))
+
+;; A module whose sixteen bytes at 32 are 1..16, so every lane carries a
+;; distinct nonzero byte and a load or store that shifted or dropped a lane
+;; would read a different value.
+(def- unaligned-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127)) (ft (list 127) (list 126))
+                             (ft (list 127 127) (list 127)))))
+         (sec 3 (vecb (indices (list 0 1 1 2 0))))
+         (sec 5 (vecb (list (bstr (list 0 1)))))
+         (sec 7 (vecb (list (ex "u32" 0 0) (ex "u64x3" 0 1) (ex "u64x2" 0 2) (ex "st" 0 3) (ex "fus" 0 4))))
+         (sec 10 (vecb (list
+           (fbody nil (bstr (list 32 0 40 0 0)))
+           (fbody nil (bstr (list 32 0 41 0 0)))
+           (fbody nil (bstr (list 32 0 41 0 0)))
+           (fbody nil (bstr (list 32 0 32 1 54 0 0 32 0 40 0 0)))
+           (fbody nil (bstr (list 32 0 40 0 3))))))
+         (sec 11 (vecb (list (cat (bstr (list 0 65 32 11)) (uleb 16)
+                              (bstr (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))))))))
+
+;; A counter with a start function, so state has to survive between calls.
+(def- counter-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft nil (list 127)) (ft nil nil))))
+         (sec 3 (vecb (indices (list 0 0 1))))
+         (sec 6 (vecb (list (bstr (list 127 1 65 10 11)))))
+         (sec 7 (vecb (list (ex "inc" 0 0) (ex "get" 0 1) (ex "count" 3 0))))
+         (sec 8 (uleb 2))
+         (sec 10 (vecb (list
+           (fbody nil (bstr (list 35 0 65 1 106 36 0 35 0)))
+           (fbody nil (bstr (list 35 0)))
+           (fbody nil (bstr (list 35 0 65 5 106 36 0)))))))))
+
+;; A table holding two functions of one type, one of another, and a hole.
+(def- table-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft nil (list 127)) (ft (list 127) (list 127)) (ft nil (list 126)))))
+         (sec 3 (vecb (indices (list 0 0 2 1))))
+         (sec 4 (vecb (list (bstr (list 112 0 4)))))
+         (sec 7 (vecb (list (ex "go" 0 3))))
+         (sec 9 (vecb (list (cat (bstr (list 0 65 0 11)) (vecb (indices (list 0 1 2)))))))
+         (sec 10 (vecb (list (fbody nil (i32c 10)) (fbody nil (i32c 20))
+                         (fbody nil (bstr (list 66 30))) (fbody nil (bstr (list 32 0 17 0 0)))))))))
+
+;; A module importing one host function.
+(def- host-mod () -> str
+  (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127)))))
+         (sec 2 (vecb (list (cat (nm "env") (nm "triple") (bstr (list 0 0))))))
+         (sec 3 (vecb (list (uleb 0))))
+         (sec 7 (vecb (list (ex "f" 0 1))))
+         (sec 10 (vecb (list (fbody nil (bstr (list 32 0 16 0 65 1 106)))))))))
+
+;; A name with a two-byte and a three-byte character, spelled as UTF-8 bytes.
+(def- wide-name () -> str (cat "caf" (bstr (list 195 169 226 156 147))))
+
+;; Invoke exports in order on one instance, collecting each answer or error.
+(def- sequence ((inst m/WasmInstance) (calls (list (pair str (list m/WasmVal))))) -> (list str)
+  (if (null calls) nil
+    (match (m/wasm-invoke inst (car (car calls)) (cdr (car calls)))
+      ((res/Err e) (cons e (sequence inst (cdr calls))))
+      ((res/Ok out) (cons (m/wasm-vals-str (m/wasmoutcome-vals out))
+                      (sequence (m/wasmoutcome-inst out) (cdr calls)))))))
+
+;; Control flow, linear memory at its edges, globals, tables and a host import.
+(def- runtime-cases () -> str
+  (let* ((c (control-mod)) (mem (memory-mod)) (tab (table-mod)) (u (unaligned-mod))
+         (counter (must (m/wasm-instantiate (must (m/wasm-compile (counter-mod))) (map))))
+         (growing (must (m/wasm-instantiate (must (m/wasm-compile mem)) (map))))
+         (hosts (map "env.triple" (lambda ((args (list m/WasmVal))) -> (res/Result (list m/WasmVal) str)
+                                    (match (car args)
+                                      ((m/WI32 v) (res/Ok (list (m/wasm-i32 (fx* v 3)))))
+                                      (_ (res/Err "host wanted an i32"))))))
+         (wide (wmod (list (sec 1 (vecb (list (ft nil (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                      (sec 7 (vecb (list (ex (wide-name) 0 0))))
+                      (sec 10 (vecb (list (fbody nil (i32c 7)))))))))
+    (cat
+      (w/check "W3 loops, recursion and branches"
+        (list (run c "sum" (list (m/wasm-i32 0))) (run c "sum" (list (m/wasm-i32 1)))
+          (run c "sum" (list (m/wasm-i32 100))) (run c "sum" (list (m/wasm-i32 10000)))
+          (run c "fib" (list (m/wasm-i32 0))) (run c "fib" (list (m/wasm-i32 20)))
+          (run c "table" (list (m/wasm-i32 0))) (run c "table" (list (m/wasm-i32 1)))
+          (run c "table" (list (m/wasm-i32 2))) (run c "table" (list (m/wasm-i32 99)))
+          (run c "table" (list (m/wasm-i32 -1))) (run c "pair" nil)
+          (run c "pick" (list (m/wasm-i32 1))) (run c "pick" (list (m/wasm-i32 0))))
+        (list "i32:0" "i32:1" "i32:5050" "i32:50005000" "i32:0" "i32:6765" "i32:10" "i32:20"
+          "i32:30" "i32:30" "i32:30" "i32:17 i32:-25" "i32:111" "i32:34"))
+      (w/check "W3 loads of every width"
+        (list (run mem "load32" (list (m/wasm-i32 16))) (run mem "load8s" (list (m/wasm-i32 20)))
+          (run mem "load8s" (list (m/wasm-i32 21))) (run mem "load16u" (list (m/wasm-i32 22)))
+          (run mem "load64" (list (m/wasm-i32 16))) (run mem "load32" (list (m/wasm-i32 0)))
+          (run mem "store" (list (m/wasm-i32 1000) (m/wasm-i32 -123456789)))
+          (run mem "fillcopy" nil) (run mem "init" nil))
+        (list "i32:67305985" "i32:-128" "i32:-1" "i32:127" "i64:36028247330456065"
+          "i32:0" "i32:-123456789" "i32:-1414812757" "i32:-272716322"))
+      (w/check "W3 an i32 load crossing a word boundary"
+        (list (run u "u32" (list (m/wasm-i32 33))))
+        (list "i32:84148994"))
+      (w/check "W3 an i64 load spanning three lanes"
+        (list (run u "u64x3" (list (m/wasm-i32 34))))
+        (list "i64:723118041428460547"))
+      (w/check "W3 an i64 load spanning two lanes"
+        (list (run u "u64x2" (list (m/wasm-i32 36))))
+        (list "i64:867798387104613893"))
+      (w/check "W3 a store crossing a word boundary"
+        (list (run u "st" (list (m/wasm-i32 35) (m/wasm-i32 287454020))))
+        (list "i32:287454020"))
+      (w/check "W3 a fused load with a memarg offset"
+        (list (run u "fus" (list (m/wasm-i32 32))))
+        (list "i32:117835012"))
+      (w/check "W3 the last whole load and one byte past it"
+        (list (run mem "load32" (list (m/wasm-i32 65532))) (run mem "load32" (list (m/wasm-i32 65533)))
+          (run mem "load8s" (list (m/wasm-i32 65535))) (run mem "load8s" (list (m/wasm-i32 65536)))
+          (run mem "load32" (list (m/wasm-i32 -1))))
+        (list "i32:0" "wasm: trap: out of bounds memory access" "i32:0"
+          "wasm: trap: out of bounds memory access" "wasm: trap: out of bounds memory access"))
+      (w/check "W3 growing the memory to its declared end"
+        (sequence growing (list (cons "size" nil) (cons "grow" (list (m/wasm-i32 1))) (cons "size" nil)
+                            (cons "grow" (list (m/wasm-i32 1))) (cons "size" nil)
+                            (cons "load8s" (list (m/wasm-i32 131071)))))
+        (list "i32:1" "i32:1" "i32:2" "i32:-1" "i32:2" "i32:0"))
+      ;; The start function has already added five before the first call sees the global.
+      (w/check "W3 a global that outlives each call"
+        (sequence counter (list (cons "get" nil) (cons "inc" nil) (cons "inc" nil) (cons "get" nil)))
+        (list "i32:15" "i32:16" "i32:17" "i32:17"))
+      (w/check "W3 indirect calls and their three traps"
+        (list (run tab "go" (list (m/wasm-i32 0))) (run tab "go" (list (m/wasm-i32 1)))
+          (run tab "go" (list (m/wasm-i32 2))) (run tab "go" (list (m/wasm-i32 3)))
+          (run tab "go" (list (m/wasm-i32 4))))
+        (list "i32:10" "i32:20" "wasm: trap: indirect call type mismatch"
+          "wasm: trap: uninitialized element" "wasm: trap: undefined element"))
+      (w/check "W3 a host import"
+        (match (m/wasm-instantiate (must (m/wasm-compile (host-mod))) hosts)
+          ((res/Err e) e)
+          ((res/Ok inst) (match (m/wasm-invoke inst "f" (list (m/wasm-i32 14)))
+                           ((res/Err e) e)
+                           ((res/Ok out) (m/wasm-vals-str (m/wasmoutcome-vals out))))))
+        "i32:43")
+      (w/check "W3 a name beyond ascii, and what the module says it holds"
+        (list (run wide (wide-name) nil) (m/wasm-export-names (must (m/wasm-compile c)))
+          (m/wasm-func-count (must (m/wasm-compile c)))
+          (m/wasm-import-names (must (m/wasm-compile (host-mod)))))
+        (list "i32:7" (list "sum" "fib" "table" "pair" "pick") 5 (list "env.triple"))))))
+
+;; The error a module earns, or a plain word saying it was accepted.
+(def- compile-error ((bytes str)) -> str
+  (match (m/wasm-compile bytes) ((res/Err e) e) ((res/Ok _mo) "ACCEPTED")))
+
+;; One refusal under a chosen configuration.
+(def- compile-error-with ((cfg m/WasmConfig) (bytes str)) -> str
+  (match (m/wasm-compile-with cfg bytes) ((res/Err e) e) ((res/Ok _mo) "ACCEPTED")))
+
+;; One refusal with its exact message, offset and all. Checking only that the
+;; module didn't get in wouldn't be worth much, because a validator that dropped
+;; this rule would usually refuse the module anyway, just later and for some other
+;; reason. The named message is what ties each case to the rule it means to test.
+(def- refusal ((name str) (e str) (want str)) -> str (w/check name e want))
+
+;; A function that calls itself after counting down, for the call-depth cap.
+(def- countdown-mod () -> str
+  (fmod (list 127) (list 127) nil
+    (bstr (list 32 0 69 4 127 65 0 5 32 0 65 1 107 16 0 65 1 106 11))))
+
+;; Validation and resource limits. Every module here is the valid one with one rule broken.
+(def- limit-cases () -> str
+  (let* ((good (fmod (list 127) (list 127) nil (bstr (list 32 0 65 1 106))))
+         (loop (fmod nil (list 127) nil (bstr (list 3 64 12 0 11 65 0))))
+         (inst (must (m/wasm-instantiate
+                       (must (m/wasm-compile-with (m/wasmconfig-with-max-depth (m/wasm-default-config) 10)
+                               (countdown-mod))) (map))))
+         (spinner (must (m/wasm-instantiate (must (m/wasm-compile loop)) (map)))))
+    (cat
+      (w/check "W4 the valid module these refusals start from" (runf good (list (m/wasm-i32 41))) "i32:42")
+      (refusal "W4 a damaged magic" (compile-error (cat (bstr (list 0 97 115 110)) (sub good 4 (len good)))) "wasm: malformed: magic header not detected")
+      (refusal "W4 a version from the future"
+        (compile-error (cat (bstr (list 0 97 115 109 2 0 0 0)) (sub good 8 (len good)))) "wasm: malformed: unknown binary version")
+      (refusal "W4 the code section before the function section"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127)))))
+                               (sec 10 (vecb (list (fbody nil (bstr (list 32 0))))))
+                               (sec 3 (vecb (list (uleb 0))))))) "wasm: malformed: unexpected content after last section (section 3 out of order or duplicated at offset 24)")
+      (refusal "W4 a section size past the end"
+        (compile-error (cat (sub good 0 8) (bstr (list 1 200 1)) (sub good 10 (len good)))) "wasm: malformed: unexpected end (section 1 at offset 8)")
+      (refusal "W4 two exports with one name"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 7 (vecb (list (ex "f" 0 0) (ex "f" 0 0))))
+                               (sec 10 (vecb (list (fbody nil (bstr (list 32 0))))))))) "wasm: invalid: duplicate export name \"f\"")
+      (refusal "W4 an export of a function that isn't there"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 7 (vecb (list (ex "f" 0 1))))
+                               (sec 10 (vecb (list (fbody nil (bstr (list 32 0))))))))) "wasm: invalid: unknown function 1")
+      (refusal "W4 one operand missing" (compile-error (fmod (list 127) (list 127) nil (bstr (list 32 0 106)))) "wasm: invalid: type mismatch: expected i32, stack empty (offset 35) in function 0")
+      (refusal "W4 a result of the wrong type"
+        (compile-error (fmod (list 127) (list 126) nil (bstr (list 32 0)))) "wasm: invalid: type mismatch: expected i64, got i32 (offset 35) in function 0")
+      (refusal "W4 a value left on the stack"
+        (compile-error (fmod (list 127) (list 127) nil (bstr (list 32 0 32 0)))) "wasm: invalid: type mismatch: values remaining on stack at end of block (offset 37) in function 0")
+      (refusal "W4 a local that doesn't exist" (compile-error (fmod (list 127) (list 127) nil (bstr (list 32 1)))) "wasm: invalid: unknown local 1 (offset 34) in function 0")
+      (refusal "W4 a branch to a label that doesn't exist"
+        (compile-error (fmod nil nil nil (bstr (list 2 64 12 3 11)))) "wasm: invalid: unknown label 3 (offset 34) in function 0")
+      (refusal "W4 storing into an immutable global"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft nil nil)))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 6 (vecb (list (bstr (list 127 0 65 10 11)))))
+                               (sec 10 (vecb (list (fbody nil (bstr (list 65 1 36 0))))))))) "wasm: invalid: global is immutable 0 (offset 35) in function 0")
+      (refusal "W4 a global initialized by an ordinary instruction"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft nil nil)))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 6 (vecb (list (bstr (list 127 1 65 1 69 11)))))
+                               (sec 10 (vecb (list (fbody nil ""))))))) "wasm: invalid: constant expression required (offset 23)")
+      (refusal "W4 alignment wider than the access"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft (list 127) (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 5 (vecb (list (bstr (list 0 1)))))
+                               (sec 10 (vecb (list (fbody nil (bstr (list 32 0 40 3 0))))))))) "wasm: invalid: alignment must not be larger than natural (offset 35) in function 0")
+      (refusal "W4 a memory whose minimum passes its maximum"
+        (compile-error (wmod (list (sec 5 (vecb (list (bstr (list 1 3 2)))))))) "wasm: invalid: size minimum must not be greater than maximum")
+      (refusal "W4 a name that isn't utf-8"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft nil (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 7 (vecb (list (ex (bstr (list 195 40)) 0 0))))
+                               (sec 10 (vecb (list (fbody nil (i32c 7)))))))) "wasm: malformed: malformed UTF-8 encoding (export name at offset 22)")
+      (refusal "W4 an overlong utf-8 name"
+        (compile-error (wmod (list (sec 1 (vecb (list (ft nil (list 127))))) (sec 3 (vecb (list (uleb 0))))
+                               (sec 7 (vecb (list (ex (bstr (list 192 175)) 0 0))))
+                               (sec 10 (vecb (list (fbody nil (i32c 7)))))))) "wasm: malformed: malformed UTF-8 encoding (export name at offset 22)")
+      ;; Sign extension arrived after 1.0. The same module has to pass by default and fail
+      ;; under the MVP configuration, which is what makes this a config case and not a typo.
+      (w/check "W4 sign extension by default"
+        (runf (fmod (list 127) (list 127) nil (bstr (list 32 0 192))) (list (m/wasm-i32 200))) "i32:-56")
+      (refusal "W4 sign extension under the 1.0 configuration"
+        (compile-error-with (m/wasm-mvp-config) (fmod (list 127) (list 127) nil (bstr (list 32 0 192)))) "wasm: malformed: illegal opcode 0xc0 (offset 35) in function 0")
+      (refusal "W4 two results under the 1.0 configuration"
+        (compile-error-with (m/wasm-mvp-config) (fmod nil (list 127 127) nil (cat (i32c 1) (i32c 2)))) "wasm: invalid: invalid result arity (multiple results need multi-value)")
+      (refusal "W4 a memory past the configured page cap"
+        (match (m/wasm-instantiate
+                 (must (m/wasm-compile-with (m/wasmconfig-with-max-pages (m/wasm-default-config) 1)
+                         (wmod (list (sec 5 (vecb (list (bstr (list 0 2))))))))) (map))
+          ((res/Err e) e) ((res/Ok _inst) "ACCEPTED")) "wasm: memory size exceeds max-pages")
+      (w/holds "W4 a memory exactly at the configured page cap"
+        (res/ok-p (m/wasm-instantiate
+                    (must (m/wasm-compile-with (m/wasmconfig-with-max-pages (m/wasm-default-config) 1)
+                            (wmod (list (sec 5 (vecb (list (bstr (list 0 1))))))))) (map)))
+        "one page under a one-page cap")
+      ;; local.get, i32.const, i32.add and end: four units is exactly enough.
+      (w/check "W4 exactly enough fuel"
+        (match (m/wasm-invoke-fuel (must (m/wasm-instantiate (must (m/wasm-compile good)) (map)))
+                 "f" (list (m/wasm-i32 41)) 4)
+          ((res/Err e) e)
+          ((res/Ok out) (cat (m/wasm-vals-str (m/wasmoutcome-vals out)) " left=" (str (m/wasmoutcome-fuel out)))))
+        "i32:42 left=0")
+      (refusal "W4 one unit of fuel short"
+        (match (m/wasm-invoke-fuel (must (m/wasm-instantiate (must (m/wasm-compile good)) (map)))
+                 "f" (list (m/wasm-i32 41)) 3)
+          ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: out of fuel")
+      (w/check "W4 recursion exactly at the depth cap"
+        (match (m/wasm-invoke inst "f" (list (m/wasm-i32 9)))
+          ((res/Err e) e) ((res/Ok out) (m/wasm-vals-str (m/wasmoutcome-vals out))))
+        "i32:9")
+      (refusal "W4 recursion one frame past the depth cap"
+        (match (m/wasm-invoke inst "f" (list (m/wasm-i32 10)))
+          ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: call stack exhausted")
+      (refusal "W4 a loop that outlives its fuel"
+        (match (m/wasm-invoke-fuel spinner "f" nil 1000)
+          ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: out of fuel")
+      (refusal "W4 an export that isn't there"
+        (match (m/wasm-invoke inst "missing" nil) ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: unknown export \"missing\"")
+      (refusal "W4 too few arguments"
+        (match (m/wasm-invoke inst "f" nil) ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: argument type mismatch")
+      (refusal "W4 an argument of the wrong type"
+        (match (m/wasm-invoke inst "f" (list (m/wasm-i64 5))) ((res/Err e) e) ((res/Ok _out) "ACCEPTED")) "wasm: argument type mismatch")
+      (refusal "W4 a missing host import"
+        (match (m/wasm-instantiate (must (m/wasm-compile (host-mod))) (map))
+          ((res/Err e) e) ((res/Ok _inst) "ACCEPTED")) "wasm: unknown import env.triple"))))
+
+;; Print every case and the completion line the harness requires.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (integer-cases) (float-cases) (runtime-cases) (limit-cases) "complete\n")) 0))
