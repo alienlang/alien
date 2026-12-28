@@ -1,0 +1,204 @@
+;;; Compile and inspect the same ELF objects that are passed to the linker.
+;;; Run with build/alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; tests/audio_rt/compiler/c_header_layout_test.aln. CC selects the compiler (default cc).
+
+(import bridges.c_header_layout :as layout)
+(import audio_rt_host_helpers :as chl-host)
+(import sh :as chl-sh)
+(import str :as chl-str)
+
+;; Fail with both the observed and expected values.
+(def- chl-assert-equal ((label str) (actual any) (expected any)) -> bool
+  (if (equal actual expected) t
+    (error (cat label " expected " (str expected) ", got " (str actual)))))
+
+;; Generate the existing Typed Alien-S bridge headers used by the compiled C sources.
+(def- chl-generate-headers ((root str) (dir str) (sources (list str))) -> bool !exec
+  (if (null sources) t
+    (let* ((source (car sources))
+           (stem (chl-sh/basename source))
+           (name (sub stem 0 (fx- (len stem) 4))))
+      (chl-run (list (chl-sh/path-join root "build/alien") "--alien-s" "-O2" "--allow-fp-simd"
+                     "--file" (chl-sh/path-join root source)
+                     "--out-obj" (chl-sh/path-join dir (cat name ".o"))
+                     "--emit-header" (chl-sh/path-join dir (cat name ".h"))) source)
+      (chl-generate-headers root dir (cdr sources)))))
+
+;; Compile, inspect and link the same C object to exercise the public helper path.
+(def- chl-test-object ((cc str) (root str) (dir str) (relative str) (stem str)) !exec
+  (let* ((source (chl-sh/path-join root (cat "ext/audio_rt/" relative "/" stem ".c")))
+         (obj (layout/compile-object cc source (chl-sh/path-join dir (cat stem ".o"))
+                             (list "-std=c11" "-fPIC" (cat "-I" dir))))
+         (layout (layout/read-layouts obj)))
+    (chl-run (list cc "-r" obj "-o" (chl-sh/path-join dir (cat stem "-linked.o"))) obj)
+    layout))
+
+;; Invoke a test build tool and preserve its diagnostics.
+(def- chl-run ((argv (list str)) (context str)) -> str !exec
+  (let ((r (chl-sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (car argv) " failed for " context "\n" (at r 2) (at r 1))))))
+
+;; Return the paths in declaration order for the field-name assertion.
+(def- field-paths ((fields (list any))) -> (list str)
+  (if (null fields) nil
+    (cons (layout/field-path (car fields)) (field-paths (cdr fields)))))
+
+;; Require a particular error so a broken parser cannot pass a negative test.
+(def- chl-reject ((result any) (message str)) -> bool
+  (if (and (eq (at result 0) 'err) (chl-str/contains (str (at result 1)) message)) t
+    (error (cat "expected " message ", got " (str result)))))
+
+;; Exercise the integer parser's accepted suffixes and reject expression and token lists.
+(def- chl-test-macros () -> bool !try
+  (layout/assert-define-int (map "SIZE" "32") "SIZE" 32)
+  (layout/assert-define-int (map "SIZE" "32u") "SIZE" 32)
+  (layout/assert-define-int (map "SIZE" "32UL") "SIZE" 32)
+  (layout/assert-define-int (map "SIZE" "0x20ull") "SIZE" 32)
+  (layout/assert-define-int (map "SIZE" "0u") "SIZE" 0)
+  (chl-reject (xa-try (lambda () (layout/assert-define-int (map "SIZE" "32u") "SIZE" 31)))
+              "SIZE expected 31, got 32")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32lu") "SIZE")))
+              "malformed integer C macro SIZE = 32lu")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32L") "SIZE")))
+              "malformed integer C macro SIZE = 32L")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "-1") "SIZE")))
+              "malformed integer C macro SIZE = -1")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32u+1") "SIZE")))
+              "malformed integer C macro SIZE = 32u+1")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32u-1") "SIZE")))
+              "malformed integer C macro SIZE = 32u-1")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32u 1") "SIZE")))
+              "malformed integer C macro SIZE = 32u 1")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "(32u)") "SIZE")))
+              "malformed integer C macro SIZE = (32u)")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "040u") "SIZE")))
+              "malformed integer C macro SIZE = 040u")
+  (chl-reject (xa-try (lambda () (layout/macro-value (map "SIZE" "32uul") "SIZE")))
+              "malformed integer C macro SIZE = 32uul"))
+
+;; Reject incorrect pins on a real record and distinguish missing names from mismatches.
+(def- chl-check-wrong-audio-pins (ca) -> bool !try
+  (chl-reject (xa-try (lambda () (layout/assert-struct-size ca "adsp_ca_buffer" 15)))
+              "size of adsp_ca_buffer expected 15, got 16")
+  (chl-reject (xa-try (lambda () (layout/assert-field-offset ca "adsp_ca_buffer" "data" 4)))
+              "offset of adsp_ca_buffer.data expected 4, got 8")
+  (chl-reject (xa-try (lambda () (layout/assert-field-type ca "adsp_ca_buffer" "data" "int")))
+              "type of adsp_ca_buffer.data expected int, got void *")
+  (chl-reject (xa-try (lambda () (layout/assert-struct-size ca "missing_audio_record" 16)))
+              "missing C record missing_audio_record")
+  (chl-reject (xa-try (lambda () (layout/assert-field-offset ca "adsp_ca_buffer" "missing_member" 0)))
+              "missing C field missing_member"))
+
+;; Use Linux's IDE union and the opaque DIR record already present in system headers.
+(def- chl-compile-dwarf-fixture ((cc str) (dir str) (version str)) -> str !exec
+  (layout/compile-object cc "/dev/null" (chl-sh/path-join dir (cat "layout-" version ".o"))
+    (list "-x" "c" (cat "-gdwarf-" version) "-fno-eliminate-unused-debug-types"
+          "-include" "linux/hdreg.h" "-include" "dirent.h")))
+
+;; Pin a union bit-field and one at a nonzero byte offset in an outer struct.
+(def- chl-check-bitfields ((obj str)) -> bool (!exec !try)
+  (let* ((object (layout/read-layouts obj))
+         (record "union ide_reg_valid_s")
+         (diagnostic (cat "C field " record ".all is a bit-field; use assert-bitfield")))
+    (layout/assert-bitfield object record "all" 0 "0-15" "unsigned int")
+    (layout/assert-bitfield object record "b.error_feature" 0 "1-1" "unsigned int")
+    (layout/assert-bitfield object "ide_task_request_s" "out_flags.b.data_hob" 17 "0-0" "unsigned int")
+    (chl-reject (xa-try (lambda () (layout/assert-field-offset object record "all" 0))) diagnostic)
+    (chl-reject (xa-try (lambda () (layout/assert-field-type object record "all" "unsigned int"))) diagnostic)
+    (chl-reject (xa-try (lambda () (layout/assert-bitfield object record "all" 0 "0-7" "unsigned int")))
+                (cat "bit range of " record ".all expected 0-7, got 0-15"))
+    (chl-reject (xa-try (lambda () (layout/assert-bitfield object record "all" 1 "0-15" "unsigned int")))
+                (cat "offset of " record ".all expected 1, got 0"))
+    (chl-reject (xa-try (lambda () (layout/assert-bitfield object record "all" 0 "0-15" "int")))
+                (cat "type of " record ".all expected int, got unsigned int"))
+    (chl-reject (xa-try (lambda () (layout/assert-bitfield object "ide_task_request_s" "data_phase" 0 "0-15" "int")))
+                "C field ide_task_request_s.data_phase is an ordinary field")
+    (chl-reject (xa-try (lambda () (layout/assert-struct-size object "__dirstream" 4)))
+                "incomplete C record __dirstream")))
+
+;; A packed field crossing bit 32 has a legacy DW_AT_bit_offset of -1 on little-endian hosts.
+(def- chl-check-packed-bitfield ((cc str) (dir str) (producer str)) -> bool !exec
+  (let* ((obj (chl-sh/path-join dir "layout-packed.o"))
+         (dwarf (if (equal producer "gcc") "-gdwarf-4" "-gdwarf-3"))
+         (source (cat "struct __attribute__((packed)) crossing_bits { unsigned int prefix : 31; unsigned int cross : 2; };\n"
+                      "struct crossing_bits sample;\n"))
+         (result (chl-sh/exec-cmd (list cc "-g" dwarf "-x" "c" "-c" "-" "-o" obj) source)))
+    (if (fx= (at result 0) 0)
+      (layout/assert-bitfield (layout/read-layouts obj) "crossing_bits" "cross" 3 "7-8" "unsigned int")
+      (error (cat cc " failed for packed bit-field fixture\n" (at result 2) (at result 1))))))
+
+;; Link two compilation units with the same tag so ambiguity is tested on real DWARF.
+(def- chl-check-dwarf-fixtures ((cc str) (dir str)) -> bool (!exec !try)
+  (let* ((dwarf4 (chl-compile-dwarf-fixture cc dir "4"))
+         (dwarf5 (chl-compile-dwarf-fixture cc dir "5"))
+         (pair (chl-sh/path-join dir "layout-pair.o")))
+    (chl-check-bitfields dwarf4)
+    (chl-check-bitfields dwarf5)
+    (chl-run (list cc "-r" dwarf4 dwarf5 "-o" pair) pair)
+    (let ((object (layout/read-layouts pair)))
+      (chl-reject (xa-try (lambda () (layout/assert-struct-size object "union ide_reg_valid_s" 4)))
+                  "ambiguous C record union ide_reg_valid_s"))))
+
+;; Pin real audio records, including a nested callback and an array of inline structs.
+(def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !exec !try)
+  (chl-generate-headers root dir
+    (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.aln"
+          "ext/audio_rt/native/adsp_shim_leaf_s.aln" "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
+          "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
+  (let* ((aa (chl-test-object cc root dir "android" "adsp_aaudio_core"))
+         (ca (chl-test-object cc root dir "apple" "adsp_coreaudio_core"))
+         (gate (chl-test-object cc root dir "native" "adsp_gate"))
+         (rack (chl-test-object cc root dir "native" "adsp_swap_rack"))
+         (aa-source (chl-sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+         (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir))))
+         (producer (if (has defines "__clang__") "clang" "gcc")))
+    (chl-assert-equal "AAudio compiler" (layout/compiler aa) producer)
+    (chl-assert-equal "CoreAudio compiler" (layout/compiler ca) producer)
+    (chl-run (list "/usr/bin/env" "LANGUAGE=fr" "LC_ALL=en_US.UTF-8"
+                   (car (sys-argv)) "--locale-check" (chl-sh/path-join dir "adsp_aaudio_core.o"))
+             "AAudio DWARF under a French message locale")
+    (layout/assert-define-int defines "ADSP_AA_MAX_CHANS" 32)
+    (layout/assert-define-int defines "__UINT64_MAX__" 18446744073709551615)
+    (layout/assert-struct-size aa "adsp_aa_ctx" 264)
+    (layout/assert-field-offset aa "adsp_aa_ctx" "vt.process" 168)
+    (layout/assert-field-type aa "adsp_aa_ctx" "vt.process"
+                      "int (*)(void *, const float *const *, float *const *, unsigned int)")
+    (layout/assert-struct-size ca "adsp_ca_buffer" 16)
+    (chl-assert-equal "CoreAudio buffer field order"
+                      (field-paths (layout/struct-fields (layout/record-layout ca "adsp_ca_buffer")))
+                      '("num_channels" "data_byte_size" "data"))
+    (layout/assert-field-offset ca "adsp_ca_buffer" "data" 8)
+    (layout/assert-field-type ca "adsp_ca_buffer" "data" "void *")
+    (chl-check-wrong-audio-pins ca)
+    (layout/assert-struct-size gate "adsp_gate" 12)
+    (layout/assert-struct-size rack "adsp_swap_rack" 496)
+    (layout/assert-field-offset rack "adsp_swap_rack" "prod_gate.word" 452)
+    (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
+    (chl-check-dwarf-fixtures cc dir)
+    (chl-check-packed-bitfield cc dir producer)
+    (print (cat "c_header_layout self-test (" producer "): ALL PASSED"))
+    0))
+
+;; Run the assertions with the selected compiler and isolate all generated files.
+(def- chl-check-suite () -> i64 (!io !exec !fs-ro !try)
+  (let* ((requested (chl-sh/getenv "CC"))
+         (cc (if (or (null requested) (equal requested "")) (chl-sh/which "cc") requested))
+         (root (chl-host/repo-root)))
+    (cond
+      ((null cc) (print "[SKIP] c_header_layout: cc not found") 0)
+      ((null (chl-sh/which "readelf")) (print "[SKIP] c_header_layout: readelf not found") 0)
+      (t
+       (chl-test-macros)
+       (chl-sh/with-temp-dir "c-header-layout"
+         (lambda ((dir str)) -> i64 (chl-check-audio cc root dir)))))))
+
+;; Re-read the compiled fixture in a child process with a different message locale.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx= (len args) 2) (equal (car args) "--locale-check"))
+      (let ((aa (layout/read-layouts (cadr args))))
+        (layout/assert-struct-size aa "adsp_aa_ctx" 264)
+        (layout/assert-field-offset aa "adsp_aa_ctx" "vt.process" 168)
+        0)
+      (chl-check-suite))))
