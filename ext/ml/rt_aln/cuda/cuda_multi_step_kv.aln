@@ -1,0 +1,302 @@
+;;; ext/ml/rt_aln/cuda/cuda_multi_step_kv.aln -- KV_POOL_ALLOC, KV_POOL_APPLY and PAGED_ATTN_APPEND.
+;;;
+;;; These three sit in their own file because they are the CPU half of the module. The C runtime refuses a KV pool
+;;; on a CUDA session, and a paged decode append writes through the same apply, so none of them launches a kernel.
+;;; cuda_multi_step.aln documents the shared boundary. Validation here is two-phase: every copy and every slot is
+;;; checked before the driver commits anything, which is what makes a rejected apply leave both pools untouched. The
+;;; host contents arrive as flat lists, and each check walks its list once, so a batch of many tokens stays linear.
+
+(module cuda_multi_step_kv
+  (import cuda_multi_step_common :as c)
+  (export kv-alloc kv-apply paged)
+
+  ;; ---- KV_POOL_ALLOC and KV_POOL_APPLY ----
+
+  ;; True for a block size that a pool can have.
+  (def- block-size-p ((s int)) -> bool (c/in-ints '(1 2 4 8 16 32 64) s))
+
+  ;; KV_POOL_ALLOC dtype num_blocks n_kv_heads block_size head_dim. The total is exact and no factor is below 1, so
+  ;; this one comparison refuses every partial product that would wrap a 64-bit count.
+  (def (kv-alloc rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (let ((bad (c/fail "BAD_ARGS" "bad KV_POOL_ALLOC args")))
+      (if (not (fx= (length args) 5))
+        (cons bad d)
+        (let* ((dt (c/dtype-of (car args))) (ds (c/parse-i64s (cdr args) nil)))
+          (if (or (null dt) (null ds))
+            (cons bad d)
+            (let* ((b (nth 0 ds)) (h (nth 1 ds)) (s (nth 2 ds)) (dm (nth 3 ds)) (total (* b h s dm)))
+              (cond
+                ((c/ms-cuda-p d) (cons (c/fail "UNSUPPORTED_BACKEND" "KV_POOL_ALLOC is CPU-only") d))
+                ((not (= dt 0)) (cons (c/fail "BAD_DTYPE" "KV_POOL_ALLOC requires f32 dtype") d))
+                ((or (< b 1) (< h 1) (< dm 1)) (cons (c/fail "BAD_ARGS" "KV_POOL_ALLOC dims must be >= 1") d))
+                ((not (block-size-p s))
+                 (cons (c/fail "BAD_ARGS" "block_size must be power of 2 in {1..64}") d))
+                ((> total 9223372036854775807)
+                 (cons (c/fail "OVERFLOW" "KV_POOL_ALLOC size overflow") d))
+                ((> (* total 4) 68719476736)
+                 (cons (c/fail "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES") d))
+                (t (let ((a (c/ms-alloc! d 0 total ds)))
+                     (cond ((eq (car (car a)) 'err) (cons (c/fail "OOM" (cdr (car a))) (cdr a)))
+                           ((= (cdr (car a)) 0) (cons (c/fail "OOM" "KV_POOL_ALLOC failed") (cdr a)))
+                           (t (cons (cons 'ok (str (cdr (car a)))) (cdr a)))))))))))))
+
+  ;; True when x is between lo and hi - 1.
+  (def- in-range ((x int) (lo int) (hi int)) -> bool (and (>= x lo) (< x hi)))
+
+  ;; True when the set xs holds v. The sets are maps, so a large apply does not rescan what it has seen.
+  (def- set-p ((xs any) (v int)) -> bool (has xs v))
+
+  ;; The first failure of the flat (src dst valid) copy operations, or nil. A range error or a repeated destination
+  ;; ends the walk where it occurs. A destination that is also a source would let one parallel copy read a block that
+  ;; another is writing, but C reports it only once every operation has passed those two checks, so cross carries it.
+  (def- copies-err ((xs any) (b int) (s int) (srcs any) (dsts any) (cross bool)) -> any
+    (if (null xs)
+      (if cross (c/fail "ALIAS_ERR" "copy_ops dst_set intersects src_set") nil)
+      (let* ((src (car xs)) (r1 (cdr xs)) (dst (car r1)) (r2 (cdr r1)) (valid (car r2)))
+        (cond ((not (and (in-range src 0 b) (in-range dst 0 b) (>= valid 0) (<= valid s) (not (= src dst))))
+               (c/fail "BAD_ARGS" "copy_op out of range or src == dst"))
+              ((set-p dsts dst) (c/fail "ALIAS_ERR" "duplicate dst_blk in copy_ops"))
+              (t (copies-err (cdr r2) b s (put srcs src t) (put dsts dst t)
+                             (or cross (set-p srcs dst) (set-p dsts src))))))))
+
+  ;; The first failure of the flat (phys_blk slot_off) slot map, or nil. seen holds phys * block_size + offset, so a
+  ;; duplicate slot is one integer comparison.
+  (def- slots-err ((xs any) (b int) (s int) (seen any)) -> any
+    (if (null xs)
+      nil
+      (let* ((phys (car xs)) (r1 (cdr xs)) (off (car r1)) (key (+ (* phys s) off)))
+        (cond ((not (and (in-range phys 0 b) (in-range off 0 s)))
+               (c/fail "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds"))
+              ((set-p seen key) (c/fail "ALIAS_ERR" "duplicate (phys_blk, slot_off) in slot_map"))
+              (t (slots-err (cdr r1) b s (put seen key t)))))))
+
+  ;; A pool verb handle: an unsigned decimal, which may follow h:, or nil. An absent tensor is 0, and none is no handle.
+  (def- parse-h ((s str)) -> any
+    (c/parse-u64 (if (and (fx>= (len s) 2) (equal (sub s 0 2) "h:")) (sub s 2 (len s)) s)))
+
+  ;; Parses each token with parse-h, or returns nil when any token is bad.
+  (def- parse-hs ((xs any) (acc any)) -> any
+    (if (null xs) (reverse acc) (let ((v (parse-h (car xs)))) (if (null v) nil (parse-hs (cdr xs) (cons v acc))))))
+
+  ;; Tensor of a handle from a cache built by lookup-cache, or nil. An optimizer state is no tensor operand.
+  (def- cached ((cache any) (h int)) -> any
+    (let ((r (assoc h cache))) (if (or (null r) (null (cdr r)) (c/msslot-optim-state (cdr r))) nil (cdr r))))
+
+  ;; Looks up each nonzero handle once, keeping nil for a stale one. The mapping gate needs every handle before the
+  ;; operation decides which stale handle to report, so this walk does not stop early.
+  (def- (lookup-cache rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (hs any) (acc any)) -> (pair any rt) !e
+    (cond ((null hs) (cons acc d))
+          ((or (= (car hs) 0) (assoc (car hs) acc)) (lookup-cache d (cdr hs) acc))
+          (t (let ((r (c/ms-slot! d (car hs))))
+               (lookup-cache (cdr r) (cdr hs) (cons (cons (car hs) (car r)) acc))))))
+
+  ;; True when any cached slot is a mapping.
+  (def- any-mmap ((cache any)) -> bool
+    (and (not (null cache)) (or (and (cdr (car cache)) (c/msslot-mmap (cdr (car cache)))) (any-mmap (cdr cache)))))
+
+  ;; Reads i32 contents and checks them with check, returning (error-or-nil . runtime).
+  (def- (i32-check rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (h int) (check any)) -> (pair any rt) !e
+    (let ((r (c/ms-i32! d h))) (cons (funcall check (car r)) (cdr r))))
+
+  ;; Validates a KV apply against cached slots and commits it only when both phases pass. Nothing is written during
+  ;; validation, so a rejected apply leaves both pools untouched.
+  (def- (kv-apply-check rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (cache any) (hs any) (nc int) (nt int) (verb str) (extra any)) -> (pair any rt) !e
+    (let* ((kp (cached cache (nth 0 hs))) (vp (cached cache (nth 1 hs))))
+      (cond
+        ((or (null kp) (null vp)) (cons (c/fail "BAD_HANDLE" "invalid k_pool or v_pool handle") d))
+        ((or (c/msslot-cuda kp) (c/msslot-cuda vp))
+         (cons (c/fail "UNSUPPORTED_BACKEND" "KV_POOL_APPLY requires CPU pools") d))
+        ((or (null (c/msslot-kv kp)) (null (c/msslot-kv vp)))
+         (cons (c/fail "BAD_ARGS" "handles must be KV_POOL_ALLOC pools") d))
+        ((= (nth 0 hs) (nth 1 hs)) (cons (c/fail "ALIAS_ERR" "k_pool and v_pool must be distinct") d))
+        ((or (not (= (c/msslot-dtype kp) 0)) (not (= (c/msslot-dtype vp) 0)))
+         (cons (c/fail "BAD_DTYPE" "KV pools must be f32") d))
+        ((not (equal (c/msslot-kv kp) (c/msslot-kv vp)))
+         (cons (c/fail "BAD_SHAPE" "k_pool and v_pool metadata mismatch") d))
+        (t (kv-copies d cache hs nc nt verb extra (c/msslot-kv kp))))))
+
+  ;; Phase 1a of a KV apply: the copy operations.
+  (def- (kv-copies rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (cache any) (hs any) (nc int) (nt int) (verb str) (extra any) (geo any)) -> (pair any rt) !e
+    (let ((sc (cached cache (nth 2 hs))))
+      (cond
+        ((and (= nc 0) (> (nth 2 hs) 0))
+         (cons (c/fail "BAD_ARGS" "copy_ops_h must be 0 when num_copies == 0") d))
+        ((= nc 0) (kv-tokens d cache hs nc nt verb extra geo))
+        ((null sc) (cons (c/fail "BAD_HANDLE" "invalid copy_ops handle") d))
+        ((c/msslot-cuda sc) (cons (c/fail "UNSUPPORTED_BACKEND" "copy_ops must be CPU") d))
+        ((or (= (nth 2 hs) (nth 0 hs)) (= (nth 2 hs) (nth 1 hs)))
+         (cons (c/fail "ALIAS_ERR" "copy_ops aliases KV pool") d))
+        ((not (= (c/msslot-dtype sc) 2)) (cons (c/fail "BAD_DTYPE" "copy_ops must be i32") d))
+        ((> (* nc 3) 9223372036854775807) (cons (c/fail "OVERFLOW" "num_copies*3 overflow") d))
+        ((not (= (c/msslot-numel sc) (* nc 3)))
+         (cons (c/fail "BAD_SHAPE" "copy_ops numel != num_copies*3") d))
+        (t (let ((r (i32-check d (nth 2 hs)
+                               (lambda (xs) (if (= (length xs) (* nc 3))
+                                              (copies-err xs (nth 0 geo) (nth 2 geo) (map) (map) nil)
+                                              (c/fail "BAD_SHAPE" "copy_ops numel != num_copies*3"))))))
+             (if (car r) r (kv-tokens (cdr r) cache hs nc nt verb extra geo)))))))
+
+  ;; Phase 1b of a KV apply: the scatter writes, and then the commit.
+  (def- (kv-tokens rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (cache any) (hs any) (nc int) (nt int) (verb str) (extra any) (geo any)) -> (pair any rt) !e
+    (let ((kn (cached cache (nth 3 hs))) (vn (cached cache (nth 4 hs))) (sm (cached cache (nth 5 hs))))
+      (cond
+        ((and (= nt 0) (or (> (nth 3 hs) 0) (> (nth 4 hs) 0) (> (nth 5 hs) 0)))
+         (cons (c/fail "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0") d))
+        ((= nt 0) (kv-commit d hs nc nt verb extra))
+        ((or (null kn) (null vn) (null sm))
+         (cons (c/fail "BAD_HANDLE" "invalid k_new/v_new/slot_map handle") d))
+        ((or (c/msslot-cuda kn) (c/msslot-cuda vn) (c/msslot-cuda sm))
+         (cons (c/fail "UNSUPPORTED_BACKEND" "KV_POOL_APPLY inputs must be CPU") d))
+        ((pool-alias-p hs) (cons (c/fail "ALIAS_ERR" "input aliases KV pool") d))
+        ((or (not (= (c/msslot-dtype kn) 0)) (not (= (c/msslot-dtype vn) 0)) (not (= (c/msslot-dtype sm) 2)))
+         (cons (c/fail "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32") d))
+        ((or (> (* nt (nth 1 geo) (nth 3 geo)) 9223372036854775807) (> (* nt 2) 9223372036854775807))
+         (cons (c/fail "OVERFLOW" "KV_POOL_APPLY token shape overflow") d))
+        ((not (and (= (c/msslot-numel kn) (* nt (nth 1 geo) (nth 3 geo)))
+                   (= (c/msslot-numel vn) (* nt (nth 1 geo) (nth 3 geo))) (= (c/msslot-numel sm) (* nt 2))))
+         (cons (c/fail "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch") d))
+        (t (let ((r (i32-check d (nth 5 hs)
+                               (lambda (xs) (if (= (length xs) (* nt 2))
+                                              (slots-err xs (nth 0 geo) (nth 2 geo) (map))
+                                              (c/fail "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch"))))))
+             (if (car r) r (kv-commit (cdr r) hs nc nt verb extra)))))))
+
+  ;; True when a scatter input is one of the pools.
+  (def- pool-alias-p ((hs any)) -> bool
+    (or (c/in-ints (list (nth 0 hs) (nth 1 hs)) (nth 3 hs)) (c/in-ints (list (nth 0 hs) (nth 1 hs)) (nth 4 hs))
+        (c/in-ints (list (nth 0 hs) (nth 1 hs)) (nth 5 hs))))
+
+  ;; Commits a validated KV apply. extra is nil for a plain apply, which returns no handle. For a paged append it holds the
+  ;; scale, the dimensions and the three attention handles, and the reply is the f32 attention output of n_heads *
+  ;; head_dim elements. C allocates that output after its commit and undoes the commit when the allocation fails, so
+  ;; allocating first gives the same result without an undo.
+  (def- (kv-commit rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (hs any) (nc int) (nt int) (verb str) (extra any)) -> (pair any rt) !e
+    (if (null extra)
+      (c/run-op d (c/make-step nil verb "" nil nil nil (list nc nt) hs))
+      (let ((ds (nth 1 extra)))
+        (c/run-alloc-op d (c/make-step nil verb "" nil nil (car extra) (append (list nc nt) ds) (append (nth 2 extra) hs))
+                        0 (* (nth 0 ds) (nth 4 ds)) "OOM"))))
+
+  ;; KV_POOL_APPLY k_pool v_pool copy_ops num_copies k_new v_new slot_map num_tokens. A handle may carry the prefix h:,
+  ;; an absent tensor is 0, and a mapping anywhere is refused before the operation looks at anything else.
+  (def (kv-apply rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (let ((bad (c/fail "BAD_ARGS" "bad KV_POOL_APPLY args")))
+      (if (not (fx= (length args) 8))
+        (cons bad d)
+        (let* ((hs (parse-hs (list (nth 0 args) (nth 1 args) (nth 2 args) (nth 4 args) (nth 5 args) (nth 6 args)) nil))
+               (nc (c/parse-i64 (nth 3 args))) (nt (c/parse-i64 (nth 7 args))))
+          (if (or (null hs) (null nc) (null nt))
+            (cons bad d)
+            (let ((c (lookup-cache d hs nil)))
+              (cond ((any-mmap (car c)) (cons (mmap-fail) (cdr c)))
+                    ((c/ms-cuda-p d) (cons (c/fail "UNSUPPORTED_BACKEND" "KV_POOL_APPLY is CPU-only") (cdr c)))
+                    ((or (< nc 0) (< nt 0))
+                     (cons (c/fail "BAD_ARGS" "num_copies and num_tokens must be >= 0") (cdr c)))
+                    (t (kv-apply-check (cdr c) (car c) hs nc nt "KV_POOL_APPLY" nil)))))))))
+
+  ;; The error of a mapping where only a table lookup may name one.
+  (def- mmap-fail () -> any
+    (c/fail "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+
+  ;; ---- PAGED_ATTN_APPEND ----
+
+  ;; The parse error of a paged append as C numbers it: 0 for the session or a token, 8 for the dimension tokens and 9
+  ;; for a geometry that no pool can have.
+  (def- paged-bad ((code str)) -> any (c/fail "ERR_PARSE" (cat "bad plan PAGED_ATTN_APPEND (code " code ")")))
+
+  ;; True for a paged geometry that a pool can have: whole KV groups, a block size that KV_POOL_ALLOC accepts, and
+  ;; products that fit a signed 64-bit count. The KV heads divide the query heads, so their product fits as well.
+  (def- paged-dims-p ((ds any)) -> bool
+    (let ((bs (nth 3 ds)))
+      (and (= (mod (nth 0 ds) (nth 1 ds)) 0) (block-size-p bs) (<= (* (nth 2 ds) bs) 9223372036854775807)
+           (<= (* (nth 0 ds) (nth 4 ds)) 9223372036854775807))))
+
+  ;; True when every integer of xs is above 0.
+  (def- all-pos ((xs any)) -> bool (or (null xs) (and (> (car xs) 0) (all-pos (cdr xs)))))
+
+  ;; Every decode handle must be live before the pools or CPU operands are checked.
+  (def- all-live-cached ((cache any) (hs any)) -> bool
+    (or (null hs) (and (cached cache (car hs)) (all-live-cached cache (cdr hs)))))
+
+  ;; Every decode operand must be a live CPU tensor before any host contents are read.
+  (def- all-cpu-cached ((cache any) (hs any)) -> bool
+    (or (null hs)
+        (let ((s (cached cache (car hs))))
+          (and s (not (c/msslot-cuda s)) (all-cpu-cached cache (cdr hs))))))
+
+  ;; PAGED_ATTN_APPEND q k v k_pool v_pool block_table seq_len slot_map n_heads n_kv_heads width block_size head_dim
+  ;; scale. One decode token lands in both pools and then attends over them, so the write slot has to be the one the
+  ;; context ends in and every page up to it has to be inside the pool. The reply is the attention output. The scale is
+  ;; an f32 token, rounded once, and must be finite and above 0.
+  (def (paged rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (if (or (c/ms-cuda-p d) (not (fx= (length args) 14)))
+      (cons (paged-bad "0") d)
+      (let* ((hs (c/parse-u64s (c/take-n args 8) nil)) (ds (c/parse-i64s (c/take-n (c/drop-n args 8) 5) nil))
+             (scale (c/parse-f32 (nth 13 args))))
+        (cond
+          ((null hs) (cons (paged-bad "0") d))
+          ((= (nth 3 hs) (nth 4 hs)) (cons (paged-bad "7") d))
+          ((or (null ds) (not (all-pos ds))) (cons (paged-bad "8") d))
+          ((not (paged-dims-p ds)) (cons (paged-bad "9") d))
+          ((or (null scale) (not (c/f32-pos-finite scale))) (cons (c/fail "ERR_PARSE" "bad plan PAGED_ATTN_APPEND") d))
+          (t (let ((c (lookup-cache d hs nil)))
+               (cond ((any-mmap (car c)) (cons (mmap-fail) (cdr c)))
+                     ((not (all-live-cached (car c) hs))
+                      (cons (c/fail "ERR_STALE_HANDLE" "invalid resident decode handle") (cdr c)))
+                     ((not (and (paged-pool-p (cached (car c) (nth 3 hs)) ds)
+                                (paged-pool-p (cached (car c) (nth 4 hs)) ds)
+                                (equal (c/msslot-kv (cached (car c) (nth 3 hs))) (c/msslot-kv (cached (car c) (nth 4 hs))))))
+                      (cons (c/fail "BAD_SHAPE" "invalid paged decode pools") (cdr c)))
+                     ((not (all-cpu-cached (car c) hs))
+                      (cons (c/fail "BAD_HANDLE" "invalid CPU decode ref") (cdr c)))
+                     (t (paged-check (cdr c) (car c) hs ds scale)))))))))
+
+  ;; True for an f32 CPU pool whose heads, block size and head dimension match the operation, before any CPU read.
+  (def- paged-pool-p ((s c/MsSlot) (ds any)) -> bool
+    (let ((kv (c/msslot-kv s)))
+      (and (not (c/msslot-cuda s)) (= (c/msslot-dtype s) 0) (not (null kv))
+           (= (nth 1 kv) (nth 1 ds)) (= (nth 2 kv) (nth 3 ds)) (= (nth 3 kv) (nth 4 ds)))))
+
+  ;; Shapes of the tensors of a paged append, before its block table is read.
+  (def- paged-geometry-p ((cache any) (hs any) (ds any)) -> bool
+    (let* ((q (cached cache (nth 0 hs))) (bt (cached cache (nth 5 hs))) (sl (cached cache (nth 6 hs)))
+           (sm (cached cache (nth 7 hs))) (width (nth 2 ds)) (hd (nth 4 ds)))
+      (and (not (= (nth 0 hs) (nth 3 hs))) (not (= (nth 0 hs) (nth 4 hs))) (<= width 2147483647) (<= hd 2147483647)
+           (= (c/msslot-dtype q) 0) (= (c/msslot-numel q) (* (nth 0 ds) hd))
+           (= (c/msslot-dtype bt) 2) (= (c/msslot-numel bt) width)
+           (= (c/msslot-dtype sl) 2) (= (c/msslot-numel sl) 1)
+           (= (c/msslot-dtype sm) 2) (= (c/msslot-numel sm) 2))))
+
+  ;; Reads the sequence length, the write slot and the block table, then hands the token to the KV apply checks.
+  (def- (paged-check rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (cache any) (hs any) (ds any) (scale int)) -> (pair any rt) !e
+    (if (not (paged-geometry-p cache hs ds))
+      (cons (c/fail "BAD_SHAPE" "invalid paged decode geometry") d)
+      (let* ((a (c/ms-i32! d (nth 6 hs))) (b (c/ms-i32! (cdr a) (nth 7 hs))) (c (c/ms-i32! (cdr b) (nth 5 hs)))
+             (nblk (nth 0 (c/msslot-kv (cached cache (nth 3 hs)))))
+             (e (paged-slot-err (car a) (car b) (car c) (nth 2 ds) (nth 3 ds) nblk)))
+        (if e
+          (cons e (cdr c))
+          (kv-apply-check (cdr c) cache (list (nth 3 hs) (nth 4 hs) 0 (nth 1 hs) (nth 2 hs) (nth 7 hs)) 0 1
+                          "PAGED_ATTN_APPEND"
+                          (list (list (f64->bits (f32-bits->f64 scale))) ds
+                                (list (nth 0 hs) (nth 5 hs) (nth 6 hs))))))))
+
+  ;; The first failure of the write slot, or nil. The slot must be the last position of the context: the page that the
+  ;; block table holds for it, at its offset in the page.
+  (def- paged-slot-err ((ctx any) (slot any) (table any) (width int) (bs int) (nblk int)) -> any
+    (let* ((bad (c/fail "BAD_ARGS" "decode write slot does not match context"))
+           (pos (if (fx= (length ctx) 1) (- (car ctx) 1) -1)) (page (/ pos bs)))
+      (cond ((or (< pos 0) (not (fx= (length slot) 2)) (not (= (length table) width)) (>= page width)) bad)
+            ((or (not (= (mod pos bs) (nth 1 slot))) (not (in-range (car slot) 0 nblk))) bad)
+            ((not (= (c/nth-int table page) (car slot))) bad)
+            ((not (pages-ok table page nblk)) (c/fail "BAD_ARGS" "decode page outside the KV pool"))
+            (t nil))))
+
+  ;; True when every page up to page lies inside a pool of nblk blocks.
+  (def- pages-ok ((table any) (page int) (nblk int)) -> bool
+    (or (< page 0) (and (in-range (car table) 0 nblk) (pages-ok (cdr table) (- page 1) nblk)))))

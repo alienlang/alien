@@ -1,0 +1,1652 @@
+;;; tests/ml/rt_aln/cuda/cuda_multi_step_test.aln -- The ten multi-tensor and KV-pool verbs against a strict mock.
+;;;
+;;; The mock keeps tensors and host contents in a map and logs every call that can reach a driver, so a test compares
+;;; the reply, the call sequence and the whole step: module, kernel, grid, block, shared memory, every argument in ABI
+;;; order, fills, scalars, dimensions, handles and result tensor. It refuses any call on a poisoned session, a lookup of
+;;; handle 0, i32 contents of a tensor that is not i32, a dead handle, a kernel outside its module, a block size or an
+;;; argument list that the kernel does not declare, a launch from a CPU step, and freeing a slot twice. Those refusals
+;;; are the point: a bug that let a bad request through would stop the test here rather than pass quietly. The table of
+;;; kernel signatures that the mock trusts is itself checked against the PTX text of the emitters.
+;;;
+;;; For PAGED_ATTN_APPEND the mock also computes the decode step on real numbers, so the test reads the attention output
+;;; from the tensor that the reply names.
+;;;
+;;; Run from the repository root through tests/ml/run_ml_tests.aln rt_aln, which discovers this file.
+
+(import cuda_multi_step :as m)
+(import cuda_multi_step_common :as c)
+(import cuda_multi_step_launch :as l)
+(import emit_cuda_optim :as p-opt)
+(import emit_plan_ops_multi :as p-multi)
+(import f32_math :as fm)
+(import str :as s)
+
+;; ---- mock driver ----
+
+;; The state of the mock runtime.
+(struct World (m map))
+
+;; Reads key k.
+(def- wg ((w World) (k sym)) -> any (get (world-m w) k))
+
+;; Writes key k.
+(def- wp ((w World) (k sym) (v any)) -> World (make-world (put (world-m w) k v)))
+
+;; Stops the test unless ok holds.
+(def- must ((ok any) (msg str)) -> bool (if ok t (error (cat "cuda_multi_step_test FAIL: " msg))))
+
+;; Value of h in an alist, or nil.
+(def- look ((xs any) (h any)) -> any (let ((r (assoc h xs))) (if (null r) nil (cdr r))))
+
+;; The tensor of a handle, or nil.
+(def- slot-of ((w World) (h any)) -> any (look (wg w 'slots) h))
+
+;; Logs a driver call, refusing any call on a poisoned session.
+(def- step ((w World) (op sym) (a list)) -> World
+  (progn (must (not (wg w 'poisoned)) (cat "call on a poisoned session: " (str op)))
+         (wp w 'log (cons (cons op a) (wg w 'log)))))
+
+;; Every kernel of this module as (name module block parameter-types), in the order of the launch arguments.
+(def- kernels () -> any
+  '(("alien_optim_adamw_f32" "cuda-optim" 256 "u64 u64 u64 u64 u32 u32 f64 f64 f64 f64 f64")
+    ("alien_optim_adamw_amp_bf16" "cuda-optim" 256 "u64 u64 u64 u64 u32 u32 f64 f64 f64 f64 f64")
+    ("alien_optim_gnorm_f32" "cuda-optim" 256 "u64 u64 u64 u64 u32 u32 f32 u32 u64")
+    ("alien_optim_gnorm_bf16" "cuda-optim" 256 "u64 u64 u64 u64 u32 u32 f32 u32 u64")
+    ("alien_plan_emb_bag_multi_f32" "plan-ops-multi" 64 "u64 u64 u32")
+    ("alien_plan_emb_bag_bwd_multi_f32" "plan-ops-multi" 64 "u64 u64 u32")
+    ("alien_plan_emb_bag_bwd_atom_f32" "plan-ops-multi" 64 "u64 u64 u32")
+    ("alien_plan_rwad_multi_f32" "plan-ops-multi" 128 "u64 u64 u64 u32 f32 f32 f32")
+    ("alien_plan_muon_pre_sum_bf16" "plan-muon" 256 "u64 u64 u64 u32")
+    ("alien_plan_muon_pre_norm_bf16" "plan-muon" 256 "u64 u64 u64 u32")
+    ("alien_plan_muon_gns_gemm_bf16" "plan-muon" 128 "u64 u64 u64 u32")
+    ("alien_plan_muon_post_bf16" "plan-muon" 256 "u64 u64 u64 u32")))
+
+;; Parameter types of a launch argument list. Pointers are 64-bit integers in PTX.
+(def- arg-types ((args any)) -> str
+  (if (null args)
+    ""
+    (cat (if (member (car (car args)) '(desc slot ptr)) "u64" (str (car (car args))))
+         (if (null (cdr args)) "" " ") (arg-types (cdr args)))))
+
+;; Refuses a launch that its kernel could not run.
+(def- check-launch ((module str) (l c/MsLaunch)) -> bool
+  (let ((k (look (kernels) (c/mslaunch-kernel l))))
+    (progn (must k (cat "unknown kernel " (c/mslaunch-kernel l)))
+           (must (equal (nth 0 k) module) (cat "kernel outside its module: " (c/mslaunch-kernel l)))
+           (must (= (nth 1 k) (c/mslaunch-block l)) "wrong block size")
+           (must (equal (nth 2 k) (arg-types (c/mslaunch-args l))) "wrong argument list")
+           (must (and (> (c/mslaunch-grid l) 0) (= (c/mslaunch-smem l) 0)) "wrong grid or shared memory"))))
+
+;; Refuses the first launch of a list that its kernel could not run.
+(def- check-launches ((module str) (ls any)) -> bool
+  (or (null ls) (and (check-launch module (car ls)) (check-launches module (cdr ls)))))
+
+;; Launches as lists, which compare and print.
+(def- plain ((ls any)) -> any
+  (if (null ls)
+    nil
+    (cons (list (c/mslaunch-kernel (car ls)) (c/mslaunch-grid (car ls)) (c/mslaunch-block (car ls))
+                (c/mslaunch-smem (car ls)) (c/mslaunch-args (car ls)))
+          (plain (cdr ls)))))
+
+;; True when every nonzero handle is live.
+(def- live-p ((w World) (hs any)) -> bool
+  (or (null hs) (and (or (= (car hs) 0) (slot-of w (car hs))) (live-p w (cdr hs)))))
+
+;; Drops a handle from the tensor table.
+(def- drop-slot ((xs any) (h any)) -> any
+  (cond ((null xs) nil) ((= (car (car xs)) h) (drop-slot (cdr xs) h)) (t (cons (car xs) (drop-slot (cdr xs) h)))))
+
+;; The world after a call that may poison it. The key names the call that does.
+(def- maybe-poison ((w World) (k sym)) -> World (if (eq (wg w 'poison) k) (wp w 'poisoned t) w))
+
+;; Pure implementation of the runtime interface.
+(impl (c/MultiStepDriver World)
+  (def ms-poisoned-p ((w World)) -> bool (wg w 'poisoned))
+  (def ms-cuda-p ((w World)) -> bool (wg w 'cuda))
+  (def ms-capturing-p ((w World)) -> bool (wg w 'capturing))
+  (def ms-plan-capture-p ((w World)) -> bool (wg w 'plan-cap))
+  (def ms-deterministic-p ((w World)) -> bool (wg w 'det))
+  (def ms-slot! ((w World) (h any)) -> (pair any World)
+    (progn (must (> h 0) "lookup of handle 0") (let ((n (step w 'slot (list h)))) (cons (slot-of n h) n))))
+  (def ms-i32! ((w World) (h any)) -> (pair any World)
+    (let ((n (step w 'i32 (list h))) (sl (slot-of w h)))
+      (progn (must (and sl (= (c/msslot-dtype sl) 2)) "i32 contents of a tensor that is not i32")
+             (must (not (c/msslot-cuda sl)) "CPU read of a CUDA tensor")
+             (cons (look (wg n 'i32) h) n))))
+  (def ms-optim-state! ((w World) (h any)) -> (pair any World)
+    (let ((n (step w 'state (list h))))
+      (progn (must (and (wg w 'cuda) (slot-of w h)) "state registration of a CPU session or a dead handle")
+             (cons (if (member h (wg n 'unregistered)) '("ERR_INVALID_ARG" . "not registered") (wg n 'state-err))
+                   (maybe-poison n 'state)))))
+  (def ms-optim-round! ((w World) (h any) (flags any) (kind str)) -> (pair any World)
+    (let ((n (step w 'round (list h flags kind))))
+      (progn (must (slot-of w h) "round check of a dead handle") (cons (wg n 'round-err) (maybe-poison n 'round)))))
+  (def ms-alloc! ((w World) (dtype any) (numel any) (kv any)) -> (pair any World)
+    (let ((n (maybe-poison (step w 'alloc (list dtype numel kv)) 'alloc)) (h (wg w 'next)))
+      (progn
+        (must (and (or (= dtype 0) (= dtype 3)) (> numel 0)) "bad allocation")
+        (if (wg n 'alloc-err)
+          (cons (cons 'err (wg n 'alloc-err)) n)
+          (cons (cons 'ok h)
+                (wp (wp n 'next (+ h 1)) 'slots
+                    (cons (cons h (c/make-msslot dtype numel (* numel 4) (* h 1048576) (wg w 'cuda) nil nil nil nil kv))
+                          (wg n 'slots))))))))
+  (def ms-free! ((w World) (h any)) -> World
+    (progn (must (slot-of w h) "free of a dead handle")
+           (wp (step w 'free (list h)) 'slots (drop-slot (wg w 'slots) h))))
+  (def ms-execute! ((w World) (x c/MsStep)) -> (pair any World)
+    (let* ((verb (c/msstep-verb x)) (module (c/msstep-module x)) (ls (c/msstep-launches x)) (fills (c/msstep-fills x))
+           (n (step w 'exec (list verb module (plain ls) fills (c/msstep-scalars x) (c/msstep-ints x)
+                                  (c/msstep-handles x) (c/msstep-out x)))))
+      (progn
+        (must (member verb (m/cuda-multi-step-verb-names)) (cat "unknown verb " verb))
+        (must (live-p w (cons (c/msstep-out x) (append (map-car fills) (c/msstep-handles x)))) (cat "dead handle in " verb))
+        (must (if (wg w 'cuda) (m/cuda-multi-step-ptx module) (and (equal module "") (null ls) (null fills)))
+              (cat "wrong module for " verb))
+        (check-launches module ls)
+        (cons (wg n 'exec-err) (maybe-poison (if (and (equal verb "PAGED_ATTN_APPEND") (wg n 'f32)) (decode n x) n) 'exec))))))
+
+;; First element of each pair.
+(def- map-car ((xs any)) -> any (if (null xs) nil (cons (car (car xs)) (map-car (cdr xs)))))
+
+;; ---- the decode step on real numbers ----
+
+;; Element i of a pool image, where an element that was never written is 0.
+(def- lane ((img map) (i int)) -> f64 (let ((v (get img i))) (if (null v) 0.0 v)))
+
+;; The pool image with n values of xs from element at on.
+(def- blit ((img map) (at int) (xs any) (n int)) -> map
+  (if (= n 0) img (blit (put img at (car xs)) (+ at 1) (cdr xs) (- n 1))))
+
+;; Rounds to binary32.
+(def- f32r ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; Sum of q[i] * img[at + i] over the head dimension.
+(def- dot ((q any) (img map) (at int) (acc f64)) -> f64
+  (if (null q) acc (dot (cdr q) img (+ at 1) (f64+ acc (f64* (car q) (lane img at))))))
+
+;; One attention head: softmax over the positions of the context, and the weighted sum of lane i of the values.
+(def- weights ((q any) (img map) (scale f64) (at any) (pos int) (n int)) -> any
+  (if (= pos n) nil (cons (fm/expf (f32r (f64* scale (dot q img (funcall at pos) 0.0)))) (weights q img scale at (+ pos 1) n))))
+(def- mix ((ps any) (img map) (at any) (i int) (pos int) (num f64) (den f64)) -> f64
+  (if (null ps)
+    (f32r (f64/ num den))
+    (mix (cdr ps) img at i (+ pos 1) (f64+ num (f64* (car ps) (lane img (+ (funcall at pos) i)))) (f64+ den (car ps)))))
+(def- lanes ((ps any) (img map) (at any) (i int) (hd int)) -> any
+  (if (= i hd) nil (cons (mix ps img at i 0 0.0 0.0) (lanes ps img at (+ i 1) hd))))
+
+;; Runs PAGED_ATTN_APPEND the way the C step does: the token goes into both pools, and then every query head attends to
+;; its KV head over the context. The output lands in the result tensor of the step.
+(def- decode ((w World) (x c/MsStep)) -> World
+  (let* ((hs (c/msstep-handles x)) (ds (c/drop-n (c/msstep-ints x) 2)) (nh (nth 0 ds)) (nk (nth 1 ds)) (bs (nth 3 ds))
+         (hd (nth 4 ds)) (data (wg w 'f32)) (ints (wg w 'i32)) (scale (bits->f64 (car (c/msstep-scalars x))))
+         (table (look ints (nth 1 hs))) (ctx (car (look ints (nth 2 hs)))) (sm (look ints (nth 8 hs)))
+         (kp (append-token (look data (nth 3 hs)) (look data (nth 6 hs)) nk bs hd (car sm) (nth 1 sm) 0))
+         (vp (append-token (look data (nth 4 hs)) (look data (nth 7 hs)) nk bs hd (car sm) (nth 1 sm) 0)))
+    (wp w 'f32 (cons (cons (c/msstep-out x) (heads (look data (nth 0 hs)) kp vp scale table ctx nh nk bs hd 0)) data))))
+
+;; The pool image with one token of nk heads written at offset off of block phys.
+(def- append-token ((img map) (tok any) (nk i64) (bs i64) (hd i64) (phys i64) (off i64) (h i64)) -> map
+  (if (= h nk)
+    img
+    (append-token (blit img (* (+ (* (+ (* phys nk) h) bs) off) hd) (c/drop-n tok (fx* h hd)) hd) tok nk bs hd phys off (fx+ h 1))))
+
+;; The outputs of heads h to nh - 1.
+(def- heads ((q any) (kp map) (vp map) (scale f64) (table any) (ctx int) (nh i64) (nk i64) (bs i64) (hd i64) (h i64)) -> any
+  (if (= h nh)
+    nil
+    (let ((at (lambda (pos) (* (+ (* (+ (* (c/nth-int table (/ pos bs)) nk) (/ h (/ nh nk))) bs) (mod pos bs)) hd))))
+      (append (lanes (weights (c/take-n (c/drop-n q (fx* h hd)) hd) kp scale at 0 ctx) vp at 0 hd)
+              (heads q kp vp scale table ctx nh nk bs hd (fx+ h 1))))))
+
+;; ---- fixtures ----
+
+;; Bytes of n elements of a dtype code.
+(def- size ((dt int) (n int)) -> int (* n (cond ((or (= dt 7) (= dt 8)) 2) ((or (= dt 1) (= dt 4)) 8) (t 4))))
+
+;; A tensor of n elements at addr.
+(def- sl ((cu bool) (h int) (dt int) (n int) (addr int)) -> any
+  (cons h (c/make-msslot dt n (size dt n) addr cu nil nil nil nil nil)))
+
+;; A tensor with one of the flags ro, mm (a mapping), mw (a writable mapping) and os (an optimizer state).
+(def- sf ((cu bool) (h int) (dt int) (n int) (addr int) (fl sym)) -> any
+  (cons h (c/make-msslot dt n (size dt n) addr cu (eq fl 'ro) (or (eq fl 'mm) (eq fl 'mw)) (eq fl 'mw) (eq fl 'os) nil)))
+
+;; A KV pool.
+(def- pool ((cu bool) (h int) (n int) (addr int) (kv any)) -> any
+  (cons h (c/make-msslot 0 n (* n 4) addr cu nil nil nil nil kv)))
+
+;; One session. Handle 1 is the optimizer state, 3 to 5 are states with one flag each, 7 and 8 are misplaced ones, 9 and
+;; 19 touch the state from both sides, 10 to 23 are AdamW and Muon tensors of 64 elements, 24 to 39 are the odd ones, 40
+;; to 69 and 80 to 89 are embedding and rowwise tables, 70 to 77 are large, 78 is empty, and 200 onward are the KV pools
+;; and decode inputs, with 250 to 252 their CUDA counterparts. Addresses sit at least 64 KiB apart, so only the handles
+;; that are meant to overlap do, apart from 88 and 89 which share the state address on purpose.
+(def- world ((cu bool)) -> World
+  (make-world
+    (map 'cuda cu 'next 900 'log nil
+         'slots
+         (append
+           (list (sl cu 1 0 64 65536) (sl cu 2 0 32 4194304) (sf cu 3 0 64 4259840 'ro) (sf cu 4 0 64 4325376 'os)
+                 (sf cu 5 0 64 4390912 'mw) (sl cu 7 0 64 18446744073709551360) (sl cu 8 0 64 4456452)
+                 (sl cu 10 0 64 131072) (sl cu 11 0 64 196608) (sl cu 12 0 64 262144) (sl cu 13 0 64 327680)
+                 (sl cu 14 8 64 393216) (sl cu 15 8 64 458752) (sl cu 16 8 64 4521996)
+                 (sl cu 9 0 64 65280) (sl cu 19 0 64 65792) (sl cu 17 8 64 131072) (sl cu 24 8 64 5373960) (sl cu 25 0 64 5439490)
+                 (cons 18 (c/make-msslot 0 64 128 5505024 cu nil nil nil nil nil)) (sl cu 26 2 16 5570560)
+                 (sl cu 27 7 16 5636096) (sl cu 28 8 16 5701632) (sl cu 29 7 8 5767168) (sl cu 49 8 8 5832704)
+                 (sl cu 80 2 65 5898240) (sl cu 81 9 64 5963776) (sl cu 82 9 16 6029312) (sl cu 83 0 80 6094848)
+                 (sl cu 88 0 64 65536) (sf cu 89 0 64 65536 'ro)
+                 (sl cu 20 0 64 524288) (sl cu 21 0 64 589824) (sl cu 22 0 64 655360) (sl cu 23 0 64 720896)
+                 (sl cu 30 0 32 786432) (sf cu 31 0 64 851968 'ro) (sl cu 32 0 64 0) (sl cu 33 0 64 917512)
+                 (sl cu 34 1 64 983040) (sf cu 35 0 64 1048576 'mm) (sl cu 36 0 64 131200) (sl (not cu) 37 0 64 1114112)
+                 (sl cu 38 8 64 1179648) (sf cu 39 0 64 4587520 'mw)
+                 (sl cu 40 0 64 1245184) (sl cu 41 2 8 1310720) (sl cu 42 2 5 1376256) (sl cu 43 0 8 1441792)
+                 (sl cu 44 0 16 1507328) (sl cu 45 0 16 1572864) (sl cu 46 7 64 1638400) (sl cu 47 2 4 1703936)
+                 (sl cu 48 0 16 1245312)
+                 (sl cu 60 0 128 4653056) (sl cu 61 4 40 4718592) (sl cu 62 4 33 4784128) (sl cu 63 0 9000 4849664)
+                 (sl cu 64 0 2 4915200) (sl cu 65 2 3 4980736) (sl cu 66 0 124 5046272) (sl cu 67 2 32 5111808)
+                 (sl cu 68 0 124 5177344) (sl cu 69 0 31 5242880) (sl cu 78 0 0 0) (sl cu 79 0 128 5308416)
+                 (sl cu 70 0 300000 8388608) (sl cu 71 0 300000 10485760) (sl cu 72 0 300000 12582912)
+                 (sl cu 73 0 300000 14680064) (sl cu 74 0 262144 16777216) (sl cu 75 0 262144 18874368)
+                 (sl cu 76 0 262144 20971520) (sl cu 77 0 262144 23068672))
+           (list (pool cu 200 128 2097152 '(4 2 4 4)) (pool cu 201 128 2162688 '(4 2 4 4)) (pool cu 206 256 2228224 '(4 2 4 8))
+                 (pool cu 214 256 3342336 '(4 2 8 4)) (pool cu 215 256 3407872 '(4 2 8 4))
+                 (pool cu 217 256 3538944 '(8 2 4 4))
+                 (pool cu 218 256 3604480 '(4 2 4 8))
+                 (sl cu 202 2 3 2293760) (sl cu 203 0 8 2359296) (sl cu 204 0 8 2424832) (sl cu 205 2 2 2490368)
+                 (sl cu 207 2 6 2555904) (sl cu 208 0 16 2621440) (sl cu 209 2 4 2686976) (sl cu 210 2 1 2752512)
+                 (sl cu 211 0 7 2818048) (sf cu 212 0 8 2883584 'mm) (sl cu 213 2 4 2949120) (sl cu 216 2 9 3473408)
+                 (sl cu 220 0 16 3145728) (sl cu 221 0 16 3211264) (sl cu 222 2 4 3276800)
+                 (pool cu 219 4 3670016 '(4 1 1 1)) (pool cu 223 4 3735552 '(4 1 1 1)) (sl cu 224 0 1 3801088) (sl cu 225 0 1 3866624)
+                 (sl cu 226 0 1 3932160) (pool (not cu) 227 128 7340032 '(4 2 4 4)) (sl (not cu) 228 0 8 7405568)
+                 (sl (not cu) 229 2 3 7471104) (sl (not cu) 234 2 2 7536640)
+                 (cons 235 (c/make-msslot 8 128 256 7602176 cu nil nil nil nil '(4 2 4 4))) (sl cu 236 8 8 7667712)
+                 (sl cu 237 4 2 7733248) (sl cu 238 4 3 7798784) (sl cu 239 8 16 7864320) (sl cu 242 4 4 7929856)
+                 (sl cu 243 4 1 7995392) (sl cu 244 0 32 8060928) (sl cu 245 2 8 8126464) (sl cu 246 2 2147483648 2199023255552)
+                 (sl cu 247 2 2147483647 2216203124736) (pool cu 248 2147483648 2233382993920 '(1 1 1 2147483648))
+                 (pool cu 249 2147483648 2250562863104 '(1 1 1 2147483648))
+                 (sl cu 230 0 2147483648 1099511627776) (sl cu 231 0 2147483648 1108101562368)
+                 (sl cu 232 0 2147483648 1116691496960) (sl cu 233 0 2147483648 1125281431552)
+                 (sl cu 240 0 68 18446744073709551328) (sl cu 241 0 64 18446744073709551344)
+                 (sl (not cu) 250 0 16 8192000) (sl (not cu) 251 2 4 8257536) (sl (not cu) 252 2 1 8323072)
+                 (sl cu 4611686018427387911 0 64 2305843009213693952)))
+         'i32 '((202 0 2 3) (205 1 2) (207 0 2 3 1 3 4) (209 0 1 2 3) (210 7) (213 9 1 2 3) (222 1 2 1 3)
+                (216 0 2 3 2 3 4 1 3 4) (245 0 1 2 3 4 5 6 7)))))
+
+;; A CUDA session.
+(def- gpu () -> World (world t))
+
+;; A CPU session.
+(def- cpu () -> World (world nil))
+
+;; The session with several keys written.
+(def- with ((w World) (kvs list)) -> World (if (null kvs) w (with (wp w (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; The session with different i32 contents for a handle.
+(def- with-i32 ((w World) (h int) (xs list)) -> World (wp w 'i32 (cons (cons h xs) (wg w 'i32))))
+
+;; ---- checks ----
+
+;; Stops the test unless got equals want, and returns 1 for the count.
+(def- same ((name str) (got any) (want any)) -> i64
+  (progn (must (equal got want) (cat name "\n  got  " (format-sexp got) "\n  want " (format-sexp want))) 1))
+
+;; Sum of the counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Tokens of a space-separated argument string.
+(def- toks ((args str)) -> any (if (equal args "") nil (s/split-char args " ")))
+
+;; Runs one wire request.
+(def- go ((w World) (verb str) (args str)) -> any
+  (let ((r (m/cuda-multi-step-try-dispatch w verb (toks args))))
+    (if (null r) (error (cat "cuda_multi_step_test FAIL: " verb " was not handled")) r)))
+
+;; Runs one resolved plan operation.
+(def- plan ((w World) (verb str) (args str)) -> any
+  (let ((r (m/cuda-multi-step-plan-dispatch w verb (toks args))))
+    (if (null r) (error (cat "cuda_multi_step_test FAIL: " verb " was not handled")) r)))
+
+;; An error reply.
+(def- er ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+
+;; Checks the exact reply of a wire request or a plan operation.
+(def- replies ((name str) (w World) (verb str) (args str) (want any)) -> i64 (same name (car (go w verb args)) want))
+(def- plan-replies ((name str) (w World) (verb str) (args str) (want any)) -> i64 (same name (car (plan w verb args)) want))
+
+;; Checks the exact error of a refused request. The driver may have looked things up, but it ran nothing and allocated
+;; nothing.
+(def- refused ((name str) (r any) (code str) (msg str)) -> i64
+  (progn (must (and (null (only (wg (cdr r) 'log) 'exec)) (null (only (wg (cdr r) 'log) 'alloc)))
+               (cat name ": the driver ran a refused request"))
+         (same name (car r) (er code msg))))
+(def- refuses ((name str) (w World) (verb str) (args str) (code str) (msg str)) -> i64 (refused name (go w verb args) code msg))
+(def- plan-refuses ((name str) (w World) (verb str) (args str) (code str) (msg str)) -> i64
+  (refused name (plan w verb args) code msg))
+
+;; Log entries with the given head.
+(def- only ((xs any) (k sym)) -> any
+  (cond ((null xs) nil) ((eq (car (car xs)) k) (cons (car xs) (only (cdr xs) k))) (t (only (cdr xs) k))))
+
+;; The whole log in order.
+(def- steps ((w World)) -> any (reverse (wg w 'log)))
+
+;; Checks the reply and the complete step that the driver ran.
+(def- runs ((name str) (r any) (reply str) (want any)) -> i64
+  (fx+ (same (cat name " reply") (car r) (cons 'ok reply))
+       (same (cat name " step") (only (steps (cdr r)) 'exec) (list (cons 'exec want)))))
+
+;; The first n elements of xs.
+(def- take ((xs any) (n i64)) -> any (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; A string of n copies of ch.
+(def- repeat ((ch str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (repeat ch (fx- n 1) (cat acc ch))))
+
+;; AdamW hyperparameter tokens that the C runtime accepts, and their binary64 bit patterns.
+(def- hyper () -> str "0.001 0.9 0.999 1e-8 0.01")
+(def- hyper-bits () -> any
+  '(4562254508917369340 4606281698874543309 4607173411600762667 4487126258331716666 4576918229304087675))
+
+;; The AdamW arguments that follow the nblk word.
+(def- adamw-tail ((flags int)) -> any
+  (list (cons 'u32 flags) '(f64 . 4562254508917369340) '(f64 . 4606281698874543309) '(f64 . 4607173411600762667)
+        '(f64 . 4487126258331716666) '(f64 . 4576918229304087675)))
+
+;; ---- the verb table and the PTX modules ----
+
+;; Registration is duplicate-free by construction, and a taken verb yields no map at all.
+(def- t-table () -> i64
+  (let* ((r (m/cuda-multi-step-register-tags! (map))) (reg (cdr r)))
+    (total (list (same "ten verbs" (length (m/cuda-multi-step-verb-names)) 10)
+                 (same "registration succeeds" (car r) 'ok)
+                 (same "the owner tag" (m/cuda-multi-step-owner-tag) 112)
+                 (same "every verb tagged" (tagged-count reg (m/cuda-multi-step-verb-names)) 10)
+                 (same "a second registration is refused" (car (m/cuda-multi-step-register-tags! reg)) 'err)
+                 (same "another module's verb is not handled"
+                       (m/cuda-multi-step-try-dispatch (cpu) "TBE_MMAP_OPEN" '("x")) nil)
+                 (same "a prefix is not a verb" (m/cuda-multi-step-plan-dispatch (cpu) "KV_POOL" nil) nil)
+                 (same "ptx keys" (m/cuda-multi-step-ptx-keys) '("cuda-optim" "plan-ops-multi" "plan-muon"))
+                 (same "unknown ptx key" (m/cuda-multi-step-ptx "nope") nil)
+                 (same "optim text" (equal (m/cuda-multi-step-ptx "cuda-optim") (p-opt/emit-cuda-optim-ptx)) t)
+                 (same "multi text" (equal (m/cuda-multi-step-ptx "plan-ops-multi") (p-multi/emit-plan-ops-multi-ptx)) t)
+                 (same "muon text" (equal (m/cuda-multi-step-ptx "plan-muon") (cdr (p-multi/emit-plan-muon-ptx-result))) t)))))
+
+;; Verbs of the list that carry this module's tag.
+(def- tagged-count ((reg any) (vs any)) -> i64
+  (if (null vs) 0 (fx+ (if (fx= (get reg (car vs)) (m/cuda-multi-step-owner-tag)) 1 0) (tagged-count reg (cdr vs)))))
+
+;; Parameter types that a kernel declares in ptx from position i to e.
+(def- declared ((ptx str) (i i64) (e i64)) -> str
+  (let ((p (string-find ptx ".param ." i)))
+    (if (or (fx< p 0) (fx> p e))
+      ""
+      (let ((more (declared ptx (fx+ p 8) e))) (cat (sub ptx (fx+ p 8) (fx+ p 11)) (if (equal more "") "" " ") more)))))
+
+;; Checks the signature table that the mock trusts against the PTX text of each module.
+(def- signatures ((ks any)) -> any
+  (if (null ks)
+    nil
+    (let* ((k (car ks)) (ptx (m/cuda-multi-step-ptx (nth 1 k))) (i (string-find ptx (cat ".entry " (car k) "(") 0))
+           (e (string-find ptx ")" i)) (b (string-find ptx "tid " e)))
+      (cons (progn (must (fx>= i 0) (cat "no kernel " (car k))) (same (cat (car k) " parameters") (declared ptx i e) (nth 3 k)))
+            (cons (same (cat (car k) " block") (sub ptx (fx+ b 4) (string-find ptx "," b)) (str (nth 2 k)))
+                  (signatures (cdr ks)))))))
+
+;; ---- session gates ----
+
+;; A name reaches only the form that C gives it. The others are unknown on the wire or unsupported in a plan.
+(def- t-forms () -> i64
+  (total (append (unknown-on-wire '("GRAD_NORM_MULTI" "MUON_GNS_MULTI_STEP" "ROWWISE_ADAGRAD_MULTI" "EMB_BAG_MULTI"
+                                    "EMB_BAG_BWD_MULTI" "PAGED_ATTN_APPEND"))
+                 (list (plan-refuses "alloc in a plan" (cpu) "KV_POOL_ALLOC" "f32 4 2 4 4" "ERR_PARSE"
+                                     "unsupported plan op: KV_POOL_ALLOC")
+                       (plan-refuses "apply in a plan" (cpu) "KV_POOL_APPLY" "200 201 0 0 0 0 0 0" "ERR_PARSE"
+                                     "unsupported plan op: KV_POOL_APPLY")))))
+
+;; One check per plan-only verb on the wire, where no driver call happens at all.
+(def- unknown-on-wire ((vs any)) -> any
+  (if (null vs)
+    nil
+    (let ((r (go (cpu) (car vs) "1 1.0 0 1 11")))
+      (cons (same (cat (car vs) " on the wire") (cons (car r) (wg (cdr r) 'log)) (list (er "ERR_PARSE" "unknown verb")))
+            (unknown-on-wire (cdr vs))))))
+
+;; One poisoned check per verb and form, with arguments that would not parse.
+(def- poisoned-checks ((vs any)) -> any
+  (if (null vs)
+    nil
+    (let* ((w (wp (gpu) 'poisoned t)) (bad "garbage !!! -1 99999999999999999999999") (want (list (er "ERR_SESSION_POISONED" "session is poisoned")))
+           (r (go w (car vs) bad)) (p (plan w (car vs) bad)))
+      (cons (same (cat (car vs) " poisoned") (cons (car r) (wg (cdr r) 'log)) want)
+            (cons (same (cat (car vs) " poisoned in a plan") (cons (car p) (wg (cdr p) 'log)) want)
+                  (poisoned-checks (cdr vs)))))))
+
+;; Plan requests of every form that allocates a result tensor.
+(def- alloc-plans () -> any
+  (list (cons "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 4 1 10 11 12 13")) '("GRAD_NORM_MULTI" . "1 1.0 0 1 11")
+        '("MUON_GNS_MULTI_STEP" . "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8")
+        '("ROWWISE_ADAGRAD_MULTI" . "none 0.1 1e-8 0 0 1 40 20 45 16 4")
+        '("EMB_BAG_MULTI" . "1 sum 40 41 42 none 44 16 4 -1 4")
+        '("PAGED_ATTN_APPEND" . "208 203 204 200 201 209 210 205 4 2 4 4 4 0.5")))
+
+;; What the driver sees when a plan operation fails: with the session alive, exactly one free of the new tensor. After a
+;; poison, no call at all: the step is the last entry of the log and the tensor stays in the table for teardown.
+(def- failure-checks ((ps any)) -> any
+  (if (null ps)
+    nil
+    (let* ((v (car (car ps))) (a (cdr (car ps))) (w (wp (if (equal v "PAGED_ATTN_APPEND") (cpu) (gpu)) 'exec-err '("ERR_CUDA" . "launch failed")))
+           (r (plan w v a)) (p (plan (wp w 'poison 'exec) v a)) (q (plan (wp (wp w 'poison 'alloc) 'exec-err nil) v a)))
+      (append (list (same (cat v " failure") (car r) (er "ERR_CUDA" "launch failed"))
+                    (same (cat v " frees its tensor once") (take (wg (cdr r) 'log) 1) '((free 900)))
+                    (same (cat v " leaves no slot") (slot-of (cdr r) 900) nil)
+                    (same (cat v " poisons") (car p) (er "ERR_SESSION_POISONED" "launch failed"))
+                    (same (cat v " makes no call after poison") (car (car (wg (cdr p) 'log))) 'exec)
+                    (same (cat v " leaves the slot to teardown") (null (slot-of (cdr p) 900)) nil)
+                    (same (cat v " poisoned allocation") (car q) (er "ERR_SESSION_POISONED" "session is poisoned"))
+                    (same (cat v " stops at a poisoned allocation") (car (car (wg (cdr q) 'log))) 'alloc))
+              (failure-checks (cdr ps))))))
+
+;; A poisoned session refuses all ten before parsing, and a request that poisons the session reports that instead
+;; of its own success and never touches the driver again.
+(def- t-poison () -> i64
+  (let* ((args (cat "1 " (hyper) " 1 1 10 11 12 13"))
+         (st (plan (wp (gpu) 'poison 'state) "ADAMW_MULTI_STEP" args)) (rd (plan (wp (gpu) 'poison 'round) "ADAMW_MULTI_STEP" args)))
+    (total (append (poisoned-checks (m/cuda-multi-step-verb-names)) (append (failure-checks (alloc-plans))
+                   (list (replies "poisoning success becomes an error" (wp (cpu) 'poison 'exec) "KV_POOL_APPLY"
+                                  "200 201 0 0 0 0 0 0"
+                                  (er "ERR_SESSION_POISONED" "CUDA stream synchronization failed; session poisoned"))
+                         (same "registration poisons" (car st) (er "ERR_SESSION_POISONED" "session is poisoned"))
+                         (same "no call after a poisoned registration" (car (car (wg (cdr st) 'log))) 'state)
+                         (same "round check poisons" (car rd) (er "ERR_SESSION_POISONED" "session is poisoned"))
+                         (same "no call after a poisoned round check" (car (car (wg (cdr rd) 'log))) 'round)))))))
+
+;; Capture gates. A standalone step refuses any capture, a plan operation refuses an external one and runs inside
+;; the plan's own, and a malformed standalone request still answers ERR_PARSE first.
+(def- t-capture () -> i64
+  (let ((ext (wp (gpu) 'capturing t)) (own (with (gpu) '((capturing . t) (plan-cap . t))))
+        (adamw (cat "1 " (hyper) " 0 1 10 11 12 13")))
+    (total (list (refuses "standalone in capture" ext "ADAMW_MULTI_STEP" adamw "ERR_CAPTURE"
+                          "standalone multi-tensor AdamW not allowed during capture")
+                 (refuses "standalone in the plan's capture" own "ADAMW_MULTI_STEP" adamw "ERR_CAPTURE"
+                          "standalone multi-tensor AdamW not allowed during capture")
+                 (refuses "standalone malformed in capture" ext "ADAMW_MULTI_STEP" "1 2 3" "ERR_PARSE"
+                          "bad ADAMW_MULTI_STEP arguments")
+                 (plan-refuses "plan adamw external capture" ext "ADAMW_MULTI_STEP" adamw "ERR_CAPTURE"
+                               "plan ADAMW_MULTI_STEP does not support external CGRAPH_BEGIN capture")
+                 (plan-replies "plan adamw own capture" own "ADAMW_MULTI_STEP" adamw '(ok . "900"))
+                 (plan-refuses "grad norm external" ext "GRAD_NORM_MULTI" "1 1.0 0 1 11" "ERR_CAPTURE" "requires plan capture")
+                 (plan-refuses "muon external" ext "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8"
+                               "ERR_CAPTURE" "MUON_GNS_MULTI_STEP requires plan capture")
+                 (plan-refuses "rwad external" ext "ROWWISE_ADAGRAD_MULTI" "none 0.1 1e-8 0 0 1 40 20 45 16 4" "ERR_CAPTURE"
+                               "plan ROWWISE_ADAGRAD_MULTI requires plan capture")
+                 (plan-refuses "emb external" ext "EMB_BAG_MULTI" "1 sum 40 41 42 none 44 16 4 -1 4" "ERR_CAPTURE"
+                               "requires plan capture")
+                 (plan-replies "emb own capture" own "EMB_BAG_MULTI" "1 sum 40 41 42 none 44 16 4 -1 4" '(ok . "900"))))))
+
+;; ---- numbers ----
+
+;; Tokens that no hyperparameter accepts: infinities, NaN, overflow and underflow of binary64, and malformed ones.
+(def- bad-floats () -> any
+  '("inf" "-inf" "infinity" "nan" "-nan" "1e999" "-1e999" "1.7976931348623159e308" "1e-400" "1e-310" "4.9e-324" "0x1p-3"
+    "0.1x" "" "." "1e" "--1" "1:" "-1e-3"))
+
+;; Every bad token in every position of a header. Position i of ts is replaced, and mk builds the arguments.
+(def- bad-at ((run any) (ts any) (i i64) (bads any) (want any)) -> any
+  (cond ((fx= i (length ts)) nil)
+        ((null bads) (bad-at run ts (fx+ i 1) (bad-floats) want))
+        (t (cons (same (cat "bad float " (car bads) " at " (str i)) (funcall run (put-nth ts i (car bads))) want)
+                 (bad-at run ts i (cdr bads) want)))))
+
+;; The list with element i replaced.
+(def- put-nth ((xs any) (i i64) (v any)) -> any
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (put-nth (cdr xs) (fx- i 1) v))))
+
+;; The exact decimal halfway between 1 and the next binary64, and the same for binary32. Padded past 800 significant
+;; digits and nudged above, each rounds up, and dropping the tail without a sticky digit would round it back down.
+(def- tie64 () -> str "1.00000000000000011102230246251565404236316680908203125")
+(def- tie32 () -> str "1.000000059604644775390625")
+
+;; Five to the power n, times acc. 5^n e-n is the exact decimal of 2^-n.
+(def- pow5 ((n i64) (acc int)) -> int (if (fx<= n 0) acc (pow5 (fx- n 1) (* 5 acc))))
+
+;; Exact rounding, the range errors of strtod, and the refusals in every float position of every verb.
+(def- t-numbers () -> i64
+  (let ((adamw (lambda (ts) (car (m/cuda-multi-step-try-dispatch (cpu) "ADAMW_MULTI_STEP" (cons "1" (append ts (toks "0 1 10 11 12 13")))))))
+        (muon (lambda (ts) (car (m/cuda-multi-step-plan-dispatch (cpu) "MUON_GNS_MULTI_STEP" (cons "none" (append ts (toks "0 1 10 11 12 13 8 8")))))))
+        (rwad (lambda (ts) (car (m/cuda-multi-step-plan-dispatch (cpu) "ROWWISE_ADAGRAD_MULTI" (cons "none" (append ts (toks "0 1 40 20 45 16 4")))))))
+        (norm (lambda (ts) (car (m/cuda-multi-step-plan-dispatch (cpu) "GRAD_NORM_MULTI" (cons "1" (append ts (toks "0 1 11"))))))))
+    (total
+      (append
+        (append (bad-at adamw (toks (hyper)) 0 (bad-floats) (er "ERR_PARSE" "bad ADAMW_MULTI_STEP arguments"))
+                (bad-at muon (toks "0.1 0.9 5 1e-7 0") 0 (bad-floats) (er "ERR_PARSE" "bad plan MUON_GNS_MULTI_STEP hyperparameters")))
+        (append
+          (append (bad-at rwad (toks "0.1 1e-8 0") 0 (bad-floats) (er "ERR_PARSE" "bad plan ROWWISE_ADAGRAD_MULTI args"))
+                  (bad-at norm (toks "1.0") 0 (bad-floats) (er "ERR_PARSE" "bad plan GRAD_NORM_MULTI args")))
+          (list
+            (same "good floats pass the same harness" (list (car (funcall adamw (toks (hyper)))) (car (funcall muon (toks "0.1 0.9 5 1e-7 0")))
+                                                            (car (funcall rwad (toks "0.1 1e-8 0"))) (car (funcall norm (toks "1.0"))))
+                  '(ok ok ok ok))
+            (same "negative zero passes" (list (car (funcall adamw (toks "-0 -0 -0 -0 -0"))) (car (funcall muon (toks "-0 -0 1 1e-7 -0")))
+                                               (car (funcall rwad (toks "-0 1e-8 -0"))) (car (funcall norm (toks "-0"))))
+                  '(ok ok ok ok))
+            (same "the smallest binary32 is above 0" (car (funcall rwad (toks "0.1 1.5e-45 0"))) 'ok)
+            (same "muon bounds" (list (car (funcall muon (toks "1e38 0.99999999 12 1e-37 1e38"))) (car (funcall muon (toks "0 0 1 1e38 0"))))
+                  '(ok ok))
+            (same "a lone nonzero past 800 digits" (c/parse-f64 (cat (tie64) (repeat "0" 746 "") "1")) 4607182418800017409)
+            (same "signed exponents" (list (c/parse-f64 "1e+22") (c/parse-f64 "1E-01")) '(4936209963552724370 4591870180066957722))
+            (same "a tie with trailing zeros" (c/parse-f32 "3355445e1") 1275068420)
+            (same "a tie above 2^63" (c/parse-f32 "18446745173221179392") 1602224128)
+            (same "ties whose even neighbour is above" (list (c/parse-f32 "1.000000178813934326171875") (c/parse-f32 "18446747372244434944"))
+                  '(1065353218 1602224130))
+            (same "bytes of each dtype" (sizes 0) '(4 8 4 4 8 8 1 2 2 1 0))
+            (same "code of each dtype" (codes '("f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8" "f8")) '(0 1 2 3 4 5 6 7 8 9 nil))
+            (same "a binary64 tie rounds to even" (c/parse-f64 (tie64)) 4607182418800017408)
+            (same "the sticky digit rounds it up" (c/parse-f64 (cat (tie64) (repeat "0" 900 "") "1")) 4607182418800017409)
+            (same "a binary32 tie rounds to even" (c/parse-f32 (tie32)) 1065353216)
+            (same "one rounding, not two" (c/parse-f32 (cat (tie32) (repeat "0" 900 "") "1")) 1065353217)
+            (same "smallest normal" (c/parse-f64 "2.2250738585072014e-308") 4503599627370496)
+            (same "just below the smallest normal" (c/parse-f64 "2.22507385850720126e-308") 4503599627370496)
+            (same "below the strtod range boundary" (c/parse-f64 "2.2250738585072012e-308") nil)
+            (same "an exact subnormal is no range error" (c/parse-f64 (cat (str (pow5 1030 1)) "e-1030")) 17592186044416)
+            (same "negative zero" (c/parse-f64 "-0.0") 9223372036854775808)
+            (same "zero with a huge exponent" (c/parse-f64 "0e99999999999") 0)
+            (same "forms strtod accepts" (list (c/parse-f64 "+1.") (c/parse-f64 ".5E+0") (c/parse-f64 "-1e0"))
+                  '(4607182418800017408 4602678819172646912 13830554455654793216))
+            (same "a long token" (c/parse-f64 (cat "0." (repeat "0" 5000 "") "1e5001")) 4607182418800017408)))))))
+
+;; Element size of the dtype codes from i to 10, and the code of each dtype name.
+(def- sizes ((i int)) -> any (if (> i 10) nil (cons (c/dtype-size i) (sizes (+ i 1)))))
+(def- codes ((xs any)) -> any (if (null xs) nil (cons (c/dtype-of (car xs)) (codes (cdr xs)))))
+
+;; ---- AdamW ----
+
+;; The complete steps of both forms, both widths and both chunk sizes.
+(def- t-adamw () -> i64
+  (let* ((args (cat "1 " (hyper) " 4 1 10 11 12 13")) (r (go (cpu) "ADAMW_MULTI_STEP" args)) (g (go (gpu) "ADAMW_MULTI_STEP" args))
+         (tight (go (gpu) "ADAMW_MULTI_STEP" "1 0.001 0.99999999 0.99999999 1e-8 0.01 4 1 10 11 12 13"))
+         (one (lambda (nblk chunk boff flags kernel)
+                (list (list kernel nblk 256 0
+                            (append (list (cons 'desc boff) '(desc . 64) (cons 'u64 chunk) '(slot . 1) (cons 'u32 nblk))
+                                    (adamw-tail flags)))))))
+    (total
+      (list
+        (runs "cpu adamw" r "" (list "ADAMW_MULTI_STEP" "" nil nil (hyper-bits) '(4 1) '(1 10 11 12 13) 0))
+        (same "cpu adamw calls" (take (steps (cdr r)) 6)
+              '((slot 1) (slot 10) (slot 11) (slot 12) (slot 13) (round 1 4 "adamw")))
+        (runs "cuda adamw" g "" (list "ADAMW_MULTI_STEP" "cuda-optim" (funcall one 1 4096 192 4 "alien_optim_adamw_f32") nil
+                                      (hyper-bits) '(4 1) '(1 10 11 12 13) 0))
+        (same "cuda adamw checks the registry, then the round" (take (steps (cdr g)) 7)
+              '((slot 1) (slot 10) (slot 11) (slot 12) (slot 13) (state 1) (round 1 4 "adamw")))
+        (runs "plan adamw" (plan (gpu) "ADAMW_MULTI_STEP" args) "900"
+              (list "ADAMW_MULTI_STEP" "cuda-optim" (funcall one 1 4096 192 4 "alien_optim_adamw_f32") nil (hyper-bits) '(4 1)
+                    '(1 10 11 12 13) 900))
+        (runs "amp five tuple" (go (gpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 4 1 10 15 12 13 14")) ""
+              (list "ADAMW_AMP_MULTI_STEP" "cuda-optim" (funcall one 1 4096 192 4 "alien_optim_adamw_amp_bf16") nil (hyper-bits)
+                    '(4 1) '(1 10 15 12 13 14) 0))
+        (runs "two tuples above the small-step limit"
+              (go (gpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 12 2 70 71 72 73 20 21 22 23")) ""
+              (list "ADAMW_MULTI_STEP" "cuda-optim" (funcall one 38 8192 256 12 "alien_optim_adamw_f32") nil (hyper-bits) '(12 2)
+                    '(1 70 71 72 73 20 21 22 23) 0))
+        (runs "one tuple at the small-step limit" (go (gpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 74 75 76 77")) ""
+              (list "ADAMW_MULTI_STEP" "cuda-optim" (funcall one 64 4096 192 0 "alien_optim_adamw_f32") nil (hyper-bits) '(0 1)
+                    '(1 74 75 76 77) 0))
+        (same "a beta just below 1 reaches the launch as binary64"
+              (c/take-n (c/drop-n (nth 4 (car (nth 3 (car (only (steps (cdr tight)) 'exec))))) 6) 3)
+              '((f64 . 4562254508917369340) (f64 . 4607182418709945415) (f64 . 4607182418709945415)))
+        (runs "two amp tuples" (go (gpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 2 10 15 12 13 14 20 24 22 23 38")) ""
+              (list "ADAMW_AMP_MULTI_STEP" "cuda-optim" (funcall one 2 4096 256 0 "alien_optim_adamw_amp_bf16") nil (hyper-bits)
+                    '(0 2) '(1 10 15 12 13 14 20 24 22 23 38) 0))
+        (runs "plan amp" (plan (gpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 2 10 15 12 13 14 20 24 22 23 38")) "900"
+              (list "ADAMW_AMP_MULTI_STEP" "cuda-optim" (funcall one 2 4096 256 0 "alien_optim_adamw_amp_bf16") nil (hyper-bits)
+                    '(0 2) '(1 10 15 12 13 14 20 24 22 23 38) 900))
+        (runs "empty tensors still advance the state" (go (gpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 78 78 78 78")) ""
+              (list "ADAMW_MULTI_STEP" "cuda-optim" (funcall one 1 4096 192 0 "alien_optim_adamw_f32") nil (hyper-bits)
+                    '(0 1) '(1 78 78 78 78) 0))
+        (replies "tensors that touch the state" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 9 11 19 13") '(ok . ""))
+        (replies "a gradient that touches the state" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 9 19 12 13") '(ok . ""))
+        (replies "USE_NORM leaves a read-only gradient alone" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 1 1 10 31 12 13") '(ok . ""))
+        (replies "huge handle and address" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 4611686018427387911 11 12 13") '(ok . ""))
+        (replies "read-only gradient kept" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 31 12 13") '(ok . ""))
+        (replies "writable mapping" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 8 1 39 11 12 13") '(ok . ""))
+        (replies "an optimizer state as the state" (cpu) "ADAMW_MULTI_STEP" (cat "4 " (hyper) " 0 1 10 11 12 13") '(ok . ""))
+        (replies "two reads may share bytes" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 2 10 11 12 13 20 11 22 23") '(ok . ""))
+        (replies "a 12-byte offset is fine on cpu" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 33 11 12 13") '(ok . ""))
+        (replies "launch failure" (wp (gpu) 'exec-err '("ERR_CUDA" . "launch failed")) "ADAMW_MULTI_STEP" args
+                 (er "ERR_CUDA" "launch failed"))))))
+
+;; One refused AdamW request per row: name, CUDA session, state, flags, count and tuple handles, code and message.
+(def- adamw-rows () -> any
+  '(("read-only gradient zeroed" nil "1" "8 1 10 31 12 13" "ERR_INVALID_ARG" "(code=-5 tuple=0)")
+    ("mapped weight" nil "1" "0 1 35 11 12 13" "ERR_INVALID_ARG" "(code=-5 tuple=0)")
+    ("short cpu state" nil "2" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-1 tuple=0)")
+    ("read-only cpu state" nil "3" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-1 tuple=0)")
+    ("a mapped state, even a writable one" nil "5" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-1 tuple=0)")
+    ("null cpu state" nil "32" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-1 tuple=0)")
+    ("null cuda state" t "32" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-2 tuple=0)")
+    ("f64 state" nil "34" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-1 tuple=0)")
+    ("a later tensor that is larger" nil "1" "0 1 30 11 12 13" "SHAPE_MISMATCH" "(code=-4 tuple=0)")
+    ("misaligned cuda state" t "8" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-2 tuple=0)")
+    ("a state that ends at 2^64" nil "7" "0 1 10 11 12 13" "ERR_INVALID_ARG" "(code=-8 tuple=0)")
+    ("f64 weight" nil "1" "0 1 34 11 12 13" "ERR_INVALID_ARG" "(code=-3 tuple=0)")
+    ("wrong backend" t "1" "0 1 37 11 12 13" "ERR_INVALID_ARG" "(code=-3 tuple=0)")
+    ("shape mismatch in the second tuple" nil "1" "0 2 10 11 12 13 20 30 22 23" "SHAPE_MISMATCH" "(code=-4 tuple=1)")
+    ("null address" nil "1" "0 1 32 11 12 13" "ERR_INVALID_ARG" "(code=-6 tuple=0)")
+    ("misaligned cuda address" t "1" "0 1 33 11 12 13" "ERR_INVALID_ARG" "(code=-7 tuple=0)")
+    ("a misaligned tensor before a null one" t "1" "0 1 33 32 12 13" "ERR_INVALID_ARG" "(code=-7 tuple=0)")
+    ("a null tensor before a misaligned one" t "1" "0 1 32 33 12 13" "ERR_INVALID_ARG" "(code=-6 tuple=0)")
+    ("a range that ends at 2^64" nil "1" "0 2 10 11 12 13 7 21 22 23" "ERR_INVALID_ARG" "(code=-8 tuple=0)")
+    ("dtype before alignment" t "1" "0 1 33 34 12 13" "ERR_INVALID_ARG" "(code=-3 tuple=0)")
+    ("overlapping write" nil "1" "0 1 10 11 36 13" "ERR_INVALID_ARG" "(code=-8 tuple=0)")
+    ("a tensor over the state" nil "1" "0 1 1 11 12 13" "ERR_INVALID_ARG" "(code=-8 tuple=0)")))
+
+;; Runs the rows of adamw-rows.
+(def- adamw-refusals ((rows any)) -> any
+  (if (null rows)
+    nil
+    (let ((r (car rows)))
+      (cons (refuses (nth 0 r) (if (nth 1 r) (gpu) (cpu)) "ADAMW_MULTI_STEP" (cat (nth 2 r) " " (hyper) " " (nth 3 r)) (nth 4 r)
+                     (cat "ADAMW_MULTI_STEP validation failed " (nth 5 r)))
+            (adamw-refusals (cdr rows))))))
+
+;; One malformed AdamW header per row: the arguments after the state, and the numbered error of the plan form.
+(def- adamw-headers () -> any
+  '(("too few tokens" "0.1 0.9" "(code -1)")
+    ("one token too few" "0.001 0.9 0.999 1e-8 0.01 0 1 10 11 12" "(code -1)")
+    ("one token too many" "0.001 0.9 0.999 1e-8 0.01 0 1 10 11 12 13 14" "(code -2)")
+    ("count mismatch" "0.001 0.9 0.999 1e-8 0.01 0 2 10 11 12 13" "(code -2)")
+    ("K of 0" "0.001 0.9 0.999 1e-8 0.01 0 0 10 11 12 13" "(code -2)")
+    ("beta of 1" "0.1 1 0.999 1e-8 0 0 1 10 11 12 13" "hyperparameters")
+    ("second beta of 1" "0.1 0.9 1.0 1e-8 0 0 1 10 11 12 13" "hyperparameters")
+    ("negative lr" "-0.1 0.9 0.999 1e-8 0 0 1 10 11 12 13" "hyperparameters")
+    ("negative eps" "0.1 0.9 0.999 -1e-8 0 0 1 10 11 12 13" "hyperparameters")
+    ("negative decay" "0.1 0.9 0.999 1e-8 -1 0 1 10 11 12 13" "hyperparameters")
+    ("unknown flag" "0.1 0.9 0.999 1e-8 0 128 1 10 11 12 13" "(code -2)")
+    ("scaler without norm" "0.1 0.9 0.999 1e-8 0 2 1 10 11 12 13" "(code -2)")
+    ("flags above u32" "0.1 0.9 0.999 1e-8 0 4294967296 1 10 11 12 13" "(code -2)")
+    ("a bad count before a bad beta" "0.1 1 0.999 1e-8 0 0 2 10 11 12 13" "(code -2)")))
+
+;; Runs the rows of adamw-headers in both forms.
+(def- header-refusals ((rows any)) -> any
+  (if (null rows)
+    nil
+    (let* ((r (car rows)) (args (cat "1 " (nth 1 r))))
+      (cons (refuses (nth 0 r) (cpu) "ADAMW_MULTI_STEP" args "ERR_PARSE" "bad ADAMW_MULTI_STEP arguments")
+            (cons (plan-refuses (cat (nth 0 r) " in a plan") (cpu) "ADAMW_MULTI_STEP" args "ERR_PARSE"
+                                (cat "bad plan ADAMW_MULTI_STEP " (nth 2 r)))
+                  (header-refusals (cdr rows)))))))
+
+;; Every way the header, the state or a tuple can be wrong, and the order in which C notices.
+(def- t-adamw-refusals () -> i64
+  (let* ((ok (cat (hyper) " 0 1 10 11 12 13")) (bad (wp (gpu) 'state-err '("ERR_INVALID_ARG" . "not registered")))
+         (late (wp (gpu) 'round-err '("ERR_INVALID_ARG" . "no fresh norm"))) (stale "stale ADAMW_MULTI_STEP handle"))
+    (total
+      (append (append (adamw-refusals (adamw-rows)) (header-refusals (adamw-headers)))
+        (list
+          (refuses "state handle 0" (cpu) "ADAMW_MULTI_STEP" (cat "0 " ok) "ERR_STALE_HANDLE" "stale state handle")
+          (refuses "stale state" (cpu) "ADAMW_MULTI_STEP" (cat "999 " ok) "ERR_STALE_HANDLE" "stale state handle")
+          (refuses "the largest handle" (cpu) "ADAMW_MULTI_STEP" (cat "18446744073709551615 " ok) "ERR_STALE_HANDLE" "stale state handle")
+          (refuses "a handle with a colon" (cpu) "ADAMW_MULTI_STEP" (cat "1: " ok) "ERR_PARSE" "bad ADAMW_MULTI_STEP arguments")
+          (refuses "amp master needs 16 bytes" (gpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1 33 15 12 13 14") "ERR_INVALID_ARG"
+                   "ADAMW_AMP_MULTI_STEP validation failed (code=-7 tuple=0)")
+          (plan-refuses "2,059 tokens" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1" (repeat " 10" 2051 "")) "ERR_PARSE"
+                        "bad plan ADAMW_MULTI_STEP (code -2)")
+          (plan-refuses "2,060 tokens" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1" (repeat " 10" 2052 "")) "ERR_PARSE"
+                        "bad plan ADAMW_MULTI_STEP (code -1)")
+          (plan-refuses "2,571 amp tokens" (cpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1" (repeat " 10" 2563 "")) "ERR_PARSE"
+                        "bad plan ADAMW_AMP_MULTI_STEP (code -2)")
+          (plan-refuses "2,572 amp tokens" (cpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1" (repeat " 10" 2564 "")) "ERR_PARSE"
+                        "bad plan ADAMW_AMP_MULTI_STEP (code -1)")
+          (plan-refuses "plan of 513 tuples" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 513" (repeat " 1" 2051 "")) "ERR_PARSE"
+                        "bad plan ADAMW_MULTI_STEP (code -2)")
+          (refuses "handle past u64" (cpu) "ADAMW_MULTI_STEP" (cat "18446744073709551616 " ok) "ERR_PARSE" "bad ADAMW_MULTI_STEP arguments")
+          (refuses "tuple handle 0" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 0 12 13") "ERR_STALE_HANDLE" stale)
+          (refuses "a bad tuple handle reads as stale" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 -1 12 13") "ERR_STALE_HANDLE" stale)
+          (plan-refuses "and is a parse error in a plan" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 -1 12 13") "ERR_PARSE"
+                        "bad plan ADAMW_MULTI_STEP (code -2)")
+          (refuses "an optimizer state is no tensor" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 4 11 12 13") "ERR_STALE_HANDLE" stale)
+          (refuses "amp wants a bf16 gradient" (cpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 11 12 13 14") "ERR_INVALID_ARG"
+                   "ADAMW_AMP_MULTI_STEP validation failed (code=-3 tuple=0)")
+          (refuses "bf16 needs 8 bytes" (gpu) "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 16 12 13 14") "ERR_INVALID_ARG"
+                   "ADAMW_AMP_MULTI_STEP validation failed (code=-7 tuple=0)")
+          (refuses "registration comes before the tensors" bad "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 34 11 12 13") "ERR_INVALID_ARG"
+                   "not registered")
+          (refuses "the tensors come before the round" late "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 1 1 34 11 12 13") "ERR_INVALID_ARG"
+                   "ADAMW_MULTI_STEP validation failed (code=-3 tuple=0)")
+          (refuses "the round comes last" late "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 1 1 10 11 12 13") "ERR_INVALID_ARG" "no fresh norm")
+          (refuses "513 tuples" (cpu) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 513" (repeat " 10 11 12 13" 513 "")) "ERR_PARSE"
+                   "bad ADAMW_MULTI_STEP arguments")
+          (same "read-only flags of a tensor" (list (ro-of 1) (ro-of 3) (ro-of 4) (ro-of 5) (ro-of 35)) '(nil t t nil t))
+          (same "read-only flags of a state" (list (state-ro-of 1) (state-ro-of 3) (state-ro-of 4) (state-ro-of 5) (state-ro-of 35))
+                '(nil t nil t t)))))))
+
+;; The two read-only rules on a slot of the CPU session.
+(def- ro-of ((h int)) -> bool (c/ro-p (slot-of (cpu) h)))
+(def- state-ro-of ((h int)) -> bool (c/state-ro-p (slot-of (cpu) h)))
+
+;; ---- gradient norm ----
+
+;; The complete steps of the gradient norm, and its refusals.
+(def- t-norm () -> i64
+  (let* ((r (plan (cpu) "GRAD_NORM_MULTI" "1 1.0 0 2 11 21")) (bad "bad plan GRAD_NORM_MULTI args") (mixed "invalid/mixed/aliased grad")
+         (g (plan (gpu) "GRAD_NORM_MULTI" "1 0.5 3 2 15 38")))
+    (total
+      (list
+        (runs "cpu norm" r "900" '("GRAD_NORM_MULTI" "" nil nil (4607182418800017408) (0 2 0) (1 11 21) 900))
+        (same "cpu norm calls" (take (steps (cdr r)) 4) '((slot 1) (slot 11) (slot 21) (alloc 3 1 nil)))
+        (runs "bf16 norm" g "900"
+              '("GRAD_NORM_MULTI" "cuda-optim"
+                (("alien_optim_gnorm_bf16" 2 256 0
+                  ((desc . 256) (desc . 64) (u64 . 4096) (slot . 1) (u32 . 2) (u32 . 1) (f32 . 1056964608) (u32 . 3) (desc . 272))))
+                nil (4602678819172646912) (3 2 8) (1 15 38) 900))
+        (same "cuda norm checks only the registry" (take (steps (cdr g)) 4) '((slot 1) (state 1) (slot 15) (slot 38)))
+        (runs "f32 norm" (plan (gpu) "GRAD_NORM_MULTI" "1 1.0 0 1 70") "900"
+              '("GRAD_NORM_MULTI" "cuda-optim"
+                (("alien_optim_gnorm_f32" 37 256 0
+                  ((desc . 192) (desc . 64) (u64 . 8192) (slot . 1) (u32 . 37) (u32 . 1) (f32 . 1065353216) (u32 . 0) (desc . 488))))
+                nil (4607182418800017408) (0 1 0) (1 70) 900))
+        (plan-replies "gradients that touch the state" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 2 9 19" '(ok . "900"))
+        (plan-replies "an empty gradient has no address" (gpu) "GRAD_NORM_MULTI" "1 1.0 0 2 11 78" '(ok . "900"))
+        (plan-replies "a bf16 gradient at 8 bytes" (gpu) "GRAD_NORM_MULTI" "1 1.0 0 1 24" '(ok . "900"))
+        (plan-refuses "a misaligned bf16 gradient" (gpu) "GRAD_NORM_MULTI" "1 1.0 0 1 16" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "a null gradient" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 32" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "one gradient too many" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 11 21" "ERR_PARSE" bad)
+        (plan-replies "an allocation of handle 0" (wp (cpu) 'next 0) "GRAD_NORM_MULTI" "1 1.0 0 1 11" (er "ERR_OOM" "result allocation failed"))
+        (plan-refuses "mixed gradients" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 2 11 15" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "gradient over the state" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 1" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "f64 gradient" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 34" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "misaligned gradient" (gpu) "GRAD_NORM_MULTI" "1 1.0 0 1 33" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "a gradient that ends at 2^64" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 7" "ERR_INVALID_ARG" mixed)
+        (plan-refuses "negative max norm" (cpu) "GRAD_NORM_MULTI" "1 -1 0 1 11" "ERR_PARSE" bad)
+        (plan-refuses "max norm past binary32" (cpu) "GRAD_NORM_MULTI" "1 1e39 0 1 11" "ERR_PARSE" bad)
+        (plan-refuses "norm flag outside 3" (cpu) "GRAD_NORM_MULTI" "1 1.0 4 1 11" "ERR_PARSE" bad)
+        (plan-refuses "norm flags above u32" (cpu) "GRAD_NORM_MULTI" "1 1.0 4294967296 1 11" "ERR_PARSE" bad)
+        (plan-refuses "norm K of 0" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 0" "ERR_PARSE" bad)
+        (plan-refuses "norm K above 512" (cpu) "GRAD_NORM_MULTI" (cat "1 1.0 0 513" (repeat " 11" 513 "")) "ERR_PARSE" bad)
+        (plan-refuses "bad gradient token" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 x" "ERR_PARSE" "bad multi-op table")
+        (plan-refuses "stale gradient" (cpu) "GRAD_NORM_MULTI" "1 1.0 0 1 999" "ERR_STALE_HANDLE" "stale grad")
+        (plan-refuses "stale norm state" (cpu) "GRAD_NORM_MULTI" "999 1.0 0 1 11" "ERR_STALE_HANDLE" "stale state")
+        (plan-refuses "short norm state" (cpu) "GRAD_NORM_MULTI" "2 1.0 0 1 11" "ERR_INVALID_ARG" "CPU state must be writable f32[64]")
+        (plan-refuses "read-only norm state" (cpu) "GRAD_NORM_MULTI" "3 1.0 0 1 11" "ERR_INVALID_ARG" "CPU state must be writable f32[64]")
+        (plan-replies "status allocation fails" (wp (cpu) 'alloc-err "slot table full") "GRAD_NORM_MULTI" "1 1.0 0 1 11"
+                      (er "ERR_OOM" "slot table full"))))))
+
+;; ---- Muon ----
+
+;; One Muon launch as the driver sees it.
+(def- mu ((kernel str) (grid int) (block int) (tot int) (st any) (arg int)) -> any
+  (list (cat "alien_plan_muon_" kernel "_bf16") grid block 0 (list '(desc . 0) (cons 'u64 tot) st (cons 'u32 arg))))
+
+;; The complete steps of Muon: two tuples over two rounds with a state, and one tuple without.
+(def- t-muon () -> i64
+  (let ((g (plan (gpu) "MUON_GNS_MULTI_STEP" "1 0.1 0.9 2 1e-7 0.01 133 2 70 71 72 73 500 600 10 11 12 13 8 8"))
+        (z '(slot . 1)) (none '(ptr . 0)) (n (plan (cpu) "MUON_GNS_MULTI_STEP" "4 0.1 0.9 12 1e-7 0 9 1 10 15 12 14 8 8")))
+    (total
+      (list
+        (runs "cuda muon" g "900"
+              (list "MUON_GNS_MULTI_STEP" "plan-muon"
+                    (list (mu "pre_sum" 257 256 2208000 z 0) (mu "pre_norm" 257 256 2208000 z 0)
+                          (mu "gns_gemm" 65 128 2208000 z 0) (mu "gns_gemm" 65 128 2208000 z 1) (mu "gns_gemm" 81 128 2208000 z 2)
+                          (mu "gns_gemm" 65 128 2208000 z 4) (mu "gns_gemm" 65 128 2208000 z 5) (mu "gns_gemm" 81 128 2208000 z 6)
+                          (mu "post" 257 256 2208000 z 0))
+                    nil '(4591870180066957722 4606281698874543309 4611686018427387904 4502148214488346440 4576918229304087675)
+                    '(133 2 2 500 600 8 8) '(1 70 71 72 73 10 11 12 13) 900))
+        (same "cuda muon checks the round before the tensors" (take (steps (cdr g)) 4) '((slot 1) (state 1) (round 1 133 "muon") (slot 70)))
+        (runs "stateless muon" (plan (gpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 1 1e-7 0 0 1 10 15 12 14 8 8") "900"
+              (list "MUON_GNS_MULTI_STEP" "plan-muon"
+                    (list (mu "pre_sum" 1 256 1792 none 0) (mu "pre_norm" 1 256 1792 none 0) (mu "gns_gemm" 1 128 1792 none 0)
+                          (mu "gns_gemm" 1 128 1792 none 1) (mu "gns_gemm" 1 128 1792 none 2) (mu "post" 1 256 1792 none 0))
+                    nil '(4591870180066957722 4606281698874543309 4607182418800017408 4502148214488346440 0) '(0 1 1 8 8)
+                    '(0 10 15 12 14) 900))
+        (runs "cpu muon writes an OPTIM_STATE_NEW state" n "900"
+              '("MUON_GNS_MULTI_STEP" "" nil nil
+                (4591870180066957722 4606281698874543309 4622945017495814144 4502148214488346440 0) (9 1 12 8 8) (4 10 15 12 14) 900))
+        (same "cpu muon reads the round after the tensors" (take (steps (cdr n)) 7)
+              '((slot 4) (slot 10) (slot 15) (slot 12) (slot 14) (round 4 9 "muon") (alloc 3 1 nil)))
+        (plan-replies "muon model is the master" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 10 8 8" '(ok . "900"))
+        (plan-replies "muon rows of 1" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 1 64" '(ok . "900"))
+        (plan-replies "muon columns of 1" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 64 1" '(ok . "900"))
+        (plan-replies "muon with USE_NORM leaves a read-only gradient alone" (cpu) "MUON_GNS_MULTI_STEP"
+                      "1 0.1 0.9 5 1e-7 0 1 1 10 31 12 13 8 8" '(ok . "900"))
+        (plan-refuses "muon buffer in a writable mapping" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 39 13 8 8"
+                      "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+        (plan-replies "a state that is only read may be the gradient" (cpu) "MUON_GNS_MULTI_STEP"
+                      "1 0.1 0.9 5 1e-7 0 0 1 10 1 12 13 8 8" '(ok . "900"))))))
+
+;; One refused Muon request per row: name, CUDA session, state, scalars and flags with the count, tuples, code.
+(def- muon-rows () -> any
+  '(("muon shape does not match" nil "none" "0 1 10 11 12 13 8 7" "-2") ("muon huge shape" nil "none" "0 1 10 11 12 13 1073741824 1073741824" "-2")
+    ("muon f64 gradient" nil "none" "0 1 10 34 12 13 8 8" "-3") ("muon short buffer" nil "none" "0 1 10 11 30 13 8 8" "-2")
+    ("muon rows of 2^30" nil "none" "0 1 10 11 12 13 1073741824 1" "-2") ("muon columns of 2^30" nil "none" "0 1 10 11 12 13 1 1073741824" "-2")
+    ("muon model over the buffer" nil "none" "0 1 20 11 10 36 8 8" "-6") ("muon model over the master" nil "none" "0 1 10 11 12 36 8 8" "-6")
+    ("muon bf16 model at the master" nil "none" "0 1 10 15 12 17 8 8" "-6") ("muon few bytes" nil "none" "0 1 10 11 18 13 8 8" "-2")
+    ("muon bf16 master" nil "none" "0 1 15 11 12 13 8 8" "-3") ("muon misaligned" nil "none" "0 1 25 11 12 13 8 8" "-5")
+    ("muon f64 state" nil "34" "1 1 10 11 12 13 8 8" "-7") ("muon sizing: count" t "none" "0 2 10 34 12 13 8 8 20 21 22 23 8 7" "-2")
+    ("muon sizing: bytes" t "none" "0 2 10 34 12 13 8 8 18 21 22 23 8 8" "-2") ("muon sizing: dtype" t "none" "0 2 10 37 12 13 8 8 15 21 22 23 8 8" "-3")
+    ("muon overlapping buffer" nil "none" "0 1 10 11 36 13 8 8" "-6") ("muon read-only master" nil "none" "0 1 31 11 12 13 8 8" "-4")
+    ("muon other backend" t "none" "0 1 10 37 12 13 8 8" "-4")
+    ("muon null master" nil "none" "0 1 32 11 12 13 8 8" "-5") ("muon past 2^31" nil "none" "0 1 230 231 232 233 65536 32768" "-2")
+    ("muon range that ends at 2^64" nil "none" "0 1 7 11 12 13 8 8" "-2") ("muon read-only gradient zeroed" nil "none" "8 1 10 31 12 13 8 8" "-4")
+    ("muon read-only state" nil "3" "1 1 10 11 12 13 8 8" "-7")
+    ("muon short state" nil "2" "1 1 10 11 12 13 8 8" "-7") ("muon misaligned state" t "8" "1 1 10 11 12 13 8 8" "-7")
+    ("muon state that ends at 2^64" nil "7" "1 1 10 11 12 13 8 8" "-7") ("muon null state" nil "32" "1 1 10 11 12 13 8 8" "-1")
+    ("muon state over a tensor" nil "1" "1 1 10 1 12 13 8 8" "-6") ("muon dtype first on cpu" nil "none" "0 2 10 34 12 13 8 8 30 21 22 23 8 8" "-3")
+    ("muon master sizes first on cuda" t "none" "0 2 10 34 12 13 8 8 30 21 22 23 8 8" "-2")))
+
+;; Runs the rows of muon-rows.
+(def- muon-refusals ((rows any)) -> any
+  (if (null rows)
+    nil
+    (let ((r (car rows)))
+      (cons (plan-refuses (nth 0 r) (if (nth 1 r) (gpu) (cpu)) "MUON_GNS_MULTI_STEP" (cat (nth 2 r) " 0.1 0.9 5 1e-7 0 " (nth 3 r))
+                          "ERR_INVALID_ARG" (cat "MUON_GNS_MULTI_STEP invalid tensors or state slot (code " (nth 4 r) ")"))
+            (muon-refusals (cdr rows))))))
+
+;; One malformed Muon header per row, with the numbered error of the plan parser or its hyperparameter error.
+(def- muon-headers () -> any
+  '(("muon steps not whole" "none 0.1 0.9 5.5 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon steps that binary32 would round to 5" "none 0.1 0.9 5.00000001 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon steps just below 5" "none 0.1 0.9 4.99999999 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon steps above 12" "none 0.1 0.9 13 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon steps of 0" "none 0.1 0.9 0 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon eps below normal" "none 0.1 0.9 5 1e-40 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon lr above 1e38" "none 1e39 0.9 5 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon momentum of 1" "none 0.1 1 5 1e-7 0 0 1 10 11 12 13 8 8" "hyperparameters")
+    ("muon flag outside 237" "none 0.1 0.9 5 1e-7 0 16 1 10 11 12 13 8 8" "(code -2)")
+    ("muon norm without state" "none 0.1 0.9 5 1e-7 0 1 1 10 11 12 13 8 8" "(code -3)")
+    ("muon state lr without state" "none 0.1 0.9 5 1e-7 0 32 1 10 11 12 13 8 8" "(code -3)")
+    ("muon rows past 2^30" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 1073741825 1" "(code -2)")
+    ("muon columns past 2^30" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 1 1073741825" "(code -2)")
+    ("muon columns of 0" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 0" "(code -2)")
+    ("muon one token too many" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8 8" "(code -2)")
+    ("muon count mismatch" "none 0.1 0.9 5 1e-7 0 0 2 10 11 12 13 8 8" "(code -2)")
+    ("muon rows of 0" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 0 8" "(code -2)")
+    ("muon too few tokens" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8" "(code -1)")))
+
+;; Runs the rows of muon-headers.
+(def- muon-parse-refusals ((rows any)) -> any
+  (if (null rows)
+    nil
+    (cons (plan-refuses (nth 0 (car rows)) (cpu) "MUON_GNS_MULTI_STEP" (nth 1 (car rows)) "ERR_PARSE"
+                        (cat "bad plan MUON_GNS_MULTI_STEP " (nth 2 (car rows))))
+          (muon-parse-refusals (cdr rows)))))
+
+;; Every refusal of a Muon step.
+(def- t-muon-refusals () -> i64
+  (total
+    (append (append (muon-refusals (muon-rows)) (muon-parse-refusals (muon-headers)))
+      (list
+        (plan-refuses "muon stale" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 10 11 12 999 8 8" "ERR_STALE_HANDLE"
+                      "MUON_GNS_MULTI_STEP stale handle")
+        (plan-refuses "an optimizer state is no muon tensor" (cpu) "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 1 4 11 12 13 8 8"
+                      "ERR_STALE_HANDLE" "MUON_GNS_MULTI_STEP stale handle")
+        (plan-refuses "muon state handle 0" (cpu) "MUON_GNS_MULTI_STEP" "0 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8" "ERR_STALE_HANDLE" "stale state")
+        (plan-refuses "muon without a fresh norm" (wp (cpu) 'round-err '("ERR_INVALID_ARG" . "no fresh norm")) "MUON_GNS_MULTI_STEP"
+                      "1 0.1 0.9 5 1e-7 0 1 1 10 11 12 13 8 8" "ERR_INVALID_ARG" "no fresh norm")
+        (plan-refuses "muon of 428 tuples" (cpu) "MUON_GNS_MULTI_STEP" (cat "none 0.1 0.9 5 1e-7 0 0 428" (repeat " 1" 2563 "")) "ERR_PARSE"
+                      "bad plan MUON_GNS_MULTI_STEP (code -2)")
+        (plan-refuses "2,572 muon tokens" (cpu) "MUON_GNS_MULTI_STEP" (cat "none 0.1 0.9 5 1e-7 0 0 428" (repeat " 1" 2564 ""))
+                      "ERR_PARSE" "bad plan MUON_GNS_MULTI_STEP (code -1)")))))
+
+;; ---- rowwise and embedding tables ----
+
+;; The lookups that a refused request made, in order.
+(def- lookups ((w World) (verb str) (args str)) -> any (map-cadr (only (steps (cdr (plan w verb args))) 'slot)))
+
+;; Second element of each list.
+(def- map-cadr ((xs any)) -> any (if (null xs) nil (cons (nth 1 (car xs)) (map-cadr (cdr xs)))))
+
+;; The complete rowwise steps and refusals. A CPU step reads its state and never writes it.
+(def- t-rwad () -> i64
+  (let ((v "ROWWISE_ADAGRAD_MULTI") (bad "bad plan ROWWISE_ADAGRAD_MULTI args") (t0 "invalid ROWWISE_ADAGRAD_MULTI table 0"))
+    (total
+      (list
+        (runs "cpu rwad" (plan (cpu) v "none 0.1 1e-8 0 0 1 40 20 45 16 4") "900"
+              '("ROWWISE_ADAGRAD_MULTI" "" nil nil (4591870180066957722 4487126258331716666 0) (0 1 16 4) (0 40 20 45) 900))
+        (plan-replies "a read-only state is only read" (cpu) v "3 0.1 1e-8 0 1 1 40 20 45 16 4" '(ok . "900"))
+        (plan-refuses "mapped rowwise state is refused" (cpu) v "5 0.1 1e-8 0 1 1 40 20 45 16 4"
+                      "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+        (plan-replies "and an OPTIM_STATE_NEW one" (cpu) v "4 0.1 1e-8 0 1 1 40 20 45 16 4" '(ok . "900"))
+        (runs "cuda rwad with two tables" (plan (gpu) v "1 0.1 1e-8 0.01 1 2 40 20 45 16 4 66 68 69 31 4") "900"
+              '("ROWWISE_ADAGRAD_MULTI" "plan-ops-multi"
+                (("alien_plan_rwad_multi_f32" 12 128 0
+                  ((desc . 0) (desc . 128) (slot . 1) (u32 . 12) (f32 . 1036831949) (f32 . 841731191) (f32 . 1008981770))))
+                nil (4591870180066957722 4487126258331716666 4576918229304087675) (1 2 16 4 31 4) (1 40 20 45 66 68 69) 900))
+        (runs "stateless rwad" (plan (gpu) v "none 0.1 1e-8 0 0 1 40 20 45 16 4") "900"
+              '("ROWWISE_ADAGRAD_MULTI" "plan-ops-multi"
+                (("alien_plan_rwad_multi_f32" 4 128 0
+                  ((desc . 0) (desc . 64) (ptr . 0) (u32 . 4) (f32 . 1036831949) (f32 . 841731191) (f32 . 0))))
+                nil (4591870180066957722 4487126258331716666 0) (0 1 16 4) (0 40 20 45) 900))
+        (runs "empty rwad launches nothing" (plan (gpu) v "none 0.1 1e-8 0 0 1 78 78 78 0 4") "900"
+              '("ROWWISE_ADAGRAD_MULTI" "plan-ops-multi" nil nil (4591870180066957722 4487126258331716666 0) (0 1 0 4) (0 78 78 78) 900))
+        (plan-replies "f16 weights with stochastic rounding" (gpu) v "1 0.1 1e-8 0.01 3 1 46 20 45 16 4" '(ok . "900"))
+        (same "a bad table ends the request before the next one is looked up"
+              (lookups (cpu) v "1 0.1 1e-8 0 0 2 40 20 44 16 5 999 21 45 16 4") '(1 40 20 44))
+        (plan-refuses "and is the one reported" (cpu) v "1 0.1 1e-8 0 0 2 40 20 44 16 5 999 21 45 16 4" "ERR_INVALID_ARG" t0)
+        (same "a stale handle still resolves its own table" (lookups (cpu) v "none 0.1 1e-8 0 0 2 999 20 45 16 4 40 21 44 16 4") '(999 20 45))
+        (plan-refuses "rwad stale" (cpu) v "none 0.1 1e-8 0 0 2 999 20 45 16 4 40 21 44 16 4" "ERR_STALE_HANDLE"
+                      "stale ROWWISE_ADAGRAD_MULTI handle")
+        (plan-refuses "second table invalid" (cpu) v "none 0.1 1e-8 0 0 2 40 20 45 16 4 40 21 44 16 5" "ERR_INVALID_ARG"
+                      "invalid ROWWISE_ADAGRAD_MULTI table 1")
+        (plan-refuses "rwad state span before the tables" (gpu) v "32 0.1 1e-8 0 1 1 999 20 45 16 4" "ERR_INVALID_ARG" "bad state span")
+        (plan-refuses "rwad short state" (cpu) v "2 0.1 1e-8 0 1 1 40 20 45 16 4" "ERR_INVALID_ARG"
+                      "ROWWISE_ADAGRAD_MULTI CPU state must be f32[64]")
+        (plan-refuses "rwad stale state" (cpu) v "999 0.1 1e-8 0 1 1 40 20 45 16 4" "ERR_STALE_HANDLE" "stale state")
+        (plan-refuses "rwad read-only weights" (cpu) v "none 0.1 1e-8 0 0 1 31 20 45 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad null weights" (cpu) v "none 0.1 1e-8 0 0 1 32 20 45 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad other backend" (gpu) v "none 0.1 1e-8 0 0 1 37 20 45 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad bf16 gradient" (cpu) v "none 0.1 1e-8 0 0 1 40 38 45 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad i32 accumulator" (cpu) v "none 0.1 1e-8 0 0 1 40 20 26 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad weights too large" (cpu) v "none 0.1 1e-8 0 0 1 20 44 45 16 1" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad gradient too large" (cpu) v "none 0.1 1e-8 0 0 1 44 20 45 16 1" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad accumulator too large" (cpu) v "none 0.1 1e-8 0 0 1 44 45 20 16 1" "ERR_INVALID_ARG" t0)
+        (plan-replies "rwad rows without columns" (cpu) v "none 0.1 1e-8 0 0 1 78 78 69 31 0" '(ok . "900"))
+        (plan-refuses "rwad negative columns" (cpu) v "none 0.1 1e-8 0 0 1 40 20 45 16 -4" "ERR_PARSE" "bad multi-op table")
+        (plan-refuses "rwad state lr without state" (cpu) v "none 0.1 1e-8 0 1 1 40 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad one token too many" (cpu) v "none 0.1 1e-8 0 0 1 40 20 45 16 4 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad flag without state" (cpu) v "none 0.1 1e-8 0 2 1 46 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad eps of 0" (cpu) v "none 0.1 0 0 0 1 40 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad eps that is 0 in binary32" (cpu) v "none 0.1 1e-46 0 0 1 40 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad lr past binary32" (cpu) v "none 1e39 1e-8 0 0 1 40 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad decay past binary32" (cpu) v "none 0.1 1e-8 1e39 0 1 40 20 45 16 4" "ERR_PARSE" bad)
+        (plan-refuses "rwad 385" (cpu) v (cat "none 0.1 1e-8 0 0 385" (repeat " 40 20 45 16 4" 385 "")) "ERR_PARSE" bad)
+        (plan-refuses "rwad f16 without the flag" (cpu) v "none 0.1 1e-8 0 0 1 46 20 45 16 4" "ERR_INVALID_ARG" t0)
+        (plan-refuses "rwad negative dimension" (cpu) v "none 0.1 1e-8 0 0 1 40 20 45 -16 4" "ERR_PARSE" "bad multi-op table")
+        (plan-refuses "rwad state overlapping weights" (cpu) v "1 0.1 1e-8 0 1 1 88 20 45 16 4" "ERR_INVALID_ARG"
+                      "overlapping ROWWISE_ADAGRAD_MULTI buffers")
+        (plan-replies "rwad state overlapping a read-only gradient" (cpu) v "1 0.1 1e-8 0 1 1 40 89 45 16 4" '(ok . "900"))
+        (plan-refuses "rwad overlap" (cpu) v "none 0.1 1e-8 0 0 2 40 20 45 16 4 40 21 44 16 4" "ERR_INVALID_ARG"
+                      "overlapping ROWWISE_ADAGRAD_MULTI buffers")))))
+
+;; One embedding launch as the driver sees it.
+(def- eb ((kernel str) (grid int) (boff int) (word int)) -> any
+  (list (list (cat "alien_plan_emb_bag_" kernel "_f32") grid 64 0 (list '(desc . 0) (cons 'desc boff) (cons 'u32 word)))))
+
+;; The complete embedding steps: forward, strict backward and atomic backward.
+(def- t-emb () -> i64
+  (let ((f "EMB_BAG_MULTI") (b "EMB_BAG_BWD_MULTI") (k "plan-ops-multi") (many "1 sum 60 61 62 none 40 16 4 -1 32"))
+    (total
+      (list
+        (runs "cpu emb" (plan (cpu) f "1 sum 40 41 42 43 44 16 4 -1 4") "900" (list f "" nil nil nil '(1 16 4 8 4 0) '(40 41 42 43 44) 900))
+        (runs "cuda emb" (plan (gpu) f "2 mean 40 41 42 none 44 16 4 7 4 sum 79 67 65 none 60 1 128 -1 1") "900"
+              (list f k (eb "multi" 6 256 6) nil nil '(2 16 4 7 4 1 1 128 32 1 0) '(40 41 42 0 44 79 67 65 0 60) 900))
+        (runs "strict backward for few bags" (plan (gpu) b "2 sum 44 41 42 none 40 16 4 -1 4 sum 60 67 65 none 79 1 128 -1 1") "900"
+              (list b k (eb "bwd_multi" 3 256 3) nil nil '(2 16 4 8 4 0 1 128 32 1 0) '(44 41 42 0 40 60 67 65 0 79) 900))
+        (runs "atomic backward for many bags" (plan (gpu) b many) "900"
+              (list b k (eb "bwd_atom" 16 128 1) '((40 . 64)) nil '(1 16 4 40 32 0) '(60 61 62 0 40) 900))
+        (runs "atomic backward with two tables" (plan (gpu) b "2 sum 60 61 62 none 40 16 4 -1 32 sum 244 41 42 none 20 8 8 -1 4") "900"
+              (list b k (eb "bwd_atom" 18 256 2) '((40 . 64) (20 . 64)) nil '(2 16 4 40 32 0 8 8 8 4 0) '(60 61 62 0 40 244 41 42 0 20) 900))
+        (runs "atomic backward for a large table" (plan (gpu) b "1 sum 64 67 65 none 63 9000 1 -1 2") "900"
+              (list b k (eb "bwd_atom" 1 128 1) '((63 . 9000)) nil '(1 9000 1 32 2 0) '(64 67 65 0 63) 900))
+        (runs "a deterministic session stays strict" (plan (wp (gpu) 'det t) b many) "900"
+              (list b k (eb "bwd_multi" 1 128 1) nil nil '(1 16 4 40 32 0) '(60 61 62 0 40) 900))
+        (runs "empty emb launches nothing" (plan (gpu) f "1 sum 78 41 42 none 78 0 4 -1 0") "900"
+              (list f k nil nil nil '(1 0 4 8 0 0) '(78 41 42 0 78) 900))
+        (runs "an explicit L of 0" (plan (cpu) f "1 sum 40 41 42 none 44 16 4 0 4") "900" (list f "" nil nil nil '(1 16 4 0 4 0) '(40 41 42 0 44) 900))
+        (plan-replies "rows without columns" (cpu) f "1 sum 78 41 42 none 78 16 0 -1 4" '(ok . "900"))
+        (plan-replies "f16 table, bf16 output, f16 weights" (cpu) f "1 sum 46 41 42 29 28 16 4 -1 4" '(ok . "900"))
+        (plan-replies "bf16 table, f16 output, bf16 weights" (cpu) f "1 sum 38 41 42 49 27 16 4 -1 4" '(ok . "900"))
+        (same "a bad table ends the request before the next one is looked up"
+              (lookups (cpu) f "2 sum 40 43 42 none 44 16 4 -1 4 sum 999 41 42 none 44 16 4 -1 4") '(40 43 42 44))
+        (same "a stale handle still resolves its own table"
+              (lookups (cpu) f "2 sum 999 41 42 0 44 16 4 -1 4 sum 40 41 42 none 44 16 4 -1 4") '(999 41 42 44))))))
+
+;; One refused embedding request per row: name, backward, table arguments, code and message.
+(def- emb-rows () -> any
+  '(("mean with weights" nil "1 mean 40 41 42 43 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("offsets too short" nil "1 sum 40 41 47 none 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("indices too short" nil "1 sum 40 41 42 none 44 16 4 9 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("table shape" nil "1 sum 40 41 42 none 44 15 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("null table" nil "1 sum 32 41 42 none 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("table too large" nil "1 sum 83 41 42 none 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("output too large" nil "1 sum 40 41 42 none 44 16 4 -1 3" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("u8 table" nil "1 sum 81 41 42 none 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("u8 output" nil "1 sum 40 41 42 none 82 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("i32 weights" nil "1 sum 40 41 42 67 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("short weights" nil "1 sum 40 67 42 43 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("stale weights" nil "1 sum 40 41 42 999 44 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("weights handle 0" nil "1 sum 40 41 42 0 44 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("backward weights handle 0" t "1 sum 44 41 42 0 40 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("the largest V" nil "1 sum 40 41 42 none 44 9223372036854775807 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("V past i64" nil "1 sum 40 41 42 none 44 9223372036854775808 4 -1 4" "ERR_PARSE" "bad multi-op table")
+    ("negative V" nil "1 sum 40 41 42 none 44 -16 4 -1 4" "ERR_PARSE" "bad multi-op table")
+    ("negative D" nil "1 sum 40 41 42 none 44 16 -4 -1 4" "ERR_PARSE" "bad multi-op table")
+    ("negative B" nil "1 sum 40 41 42 none 44 16 4 -1 -4" "ERR_PARSE" "bad multi-op table")
+    ("emb one token too many" nil "1 sum 40 41 42 none 44 16 4 -1 4 4" "ERR_PARSE" "bad plan EMB_BAG_MULTI args")
+    ("output shape" nil "1 sum 40 41 42 none 44 16 4 -1 5" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("backward output must be f32" t "1 sum 44 41 42 none 46 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("float indices" nil "1 sum 40 43 42 none 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("read-only output" nil "1 sum 40 41 62 none 31 16 4 -1 16" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("huge table" nil "1 sum 40 41 42 none 44 4611686018427387904 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+    ("the first bad table is the one reported" nil "2 sum 40 43 42 none 44 16 4 -1 4 sum 999 41 42 none 44 16 4 -1 4" "ERR_INVALID_ARG"
+     "invalid EMB_BAG_MULTI table 0")
+    ("second table invalid" nil "2 sum 40 41 42 none 44 16 4 -1 4 sum 40 43 42 none 45 16 4 -1 4" "ERR_INVALID_ARG"
+     "invalid EMB_BAG_MULTI table 1")
+    ("emb overlap" nil "1 sum 40 41 42 none 48 16 4 -1 4" "ERR_INVALID_ARG" "overlapping EMB_BAG_MULTI buffers")
+    ("emb stale" nil "1 sum 40 41 42 none 999 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("emb handle 0" nil "1 sum 0 41 42 none 44 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("an optimizer state is no table" nil "1 sum 4 41 42 none 44 16 4 -1 4" "ERR_STALE_HANDLE" "stale EMB_BAG_MULTI handle")
+    ("unknown mode" nil "1 max 40 41 42 none 44 16 4 -1 4" "ERR_PARSE" "bad multi-op table")
+    ("negative L below -1" nil "1 sum 40 41 42 none 44 16 4 -2 4" "ERR_PARSE" "bad multi-op table")
+    ("emb K of 0" nil "0" "ERR_PARSE" "bad plan EMB_BAG_MULTI args")
+    ("emb count mismatch" t "2 sum 40 41 42 none 44 16 4 -1 4" "ERR_PARSE" "bad plan EMB_BAG_BWD_MULTI args")))
+
+;; Runs the rows of emb-rows.
+(def- emb-refusals ((rows any)) -> any
+  (if (null rows)
+    (list (plan-refuses "emb 193" (cpu) "EMB_BAG_MULTI" (cat "193" (repeat " sum 40 41 42 none 44 16 4 -1 4" 193 "")) "ERR_PARSE"
+                        "bad plan EMB_BAG_MULTI args"))
+    (let ((r (car rows)))
+      (cons (plan-refuses (nth 0 r) (cpu) (if (nth 1 r) "EMB_BAG_BWD_MULTI" "EMB_BAG_MULTI") (nth 2 r) (nth 3 r) (nth 4 r))
+            (emb-refusals (cdr rows))))))
+
+;; ---- launch geometry ----
+
+;; The grid and the chunk of a launch list, its reply when it is an error, or nil when nothing launches.
+(def- grid-of ((ls any)) -> any
+  (cond ((null ls) nil) ((c/err-p ls) (cdr (cdr ls)))
+        (t (list (c/mslaunch-grid (car ls)) (cdr (nth 2 (c/mslaunch-args (car ls))))))))
+
+;; Grids of the f32 AdamW, AMP AdamW and gradient norm launches of tensors of ns elements.
+(def- opt-grids ((ns any)) -> any
+  (list (grid-of (l/adamw-launches nil 1 ns 1 0 (hyper-bits))) (grid-of (l/adamw-launches t 1 ns 1 0 (hyper-bits)))
+        (grid-of (l/gnorm-launches nil 1 ns 1 0 0))))
+
+;; The three grids of a request that all three launch alike.
+(def- alike ((nblk int) (chunk int)) -> any (list (list nblk chunk) (list nblk chunk) (list nblk chunk)))
+
+;; Grids and total bytes of a Muon step of one round as (chunks mm mn total), or nil when it is refused.
+(def- muon-grid ((dims any)) -> any
+  (let ((ls (l/muon-launches (/ (length dims) 2) dims 1 0)))
+    (if (null ls)
+      nil
+      (list (c/mslaunch-grid (nth 0 ls)) (c/mslaunch-grid (nth 2 ls)) (c/mslaunch-grid (nth 4 ls)) (cdr (nth 1 (c/mslaunch-args (nth 0 ls))))))))
+
+;; The last argument of each launch.
+(def- words ((ls any)) -> any (if (null ls) nil (cons (cdr (nth 3 (c/mslaunch-args (car ls)))) (words (cdr ls)))))
+
+;; Flat dimensions of n tables of one kind, followed by more.
+(def- copies ((n i64) (dims any) (more any)) -> any (if (fx<= n 0) more (append dims (copies (fx- n 1) dims more))))
+
+;; Boundaries of every grid: small steps, block rounding, tiles, and the largest grid that a launch can express.
+(def- t-geometry () -> i64
+  (let ((emb (lambda (bwd dims) (let ((r (grid-of (l/emb-launches bwd nil 1 nil dims)))) (if (pairp r) (car r) r))))
+        (rwad (lambda (dims) (let ((r (grid-of (l/rwad-launches 1 dims 0 (hyper-bits))))) (if (pairp r) (car r) r))))
+        (bounds "ADAMW_MULTI_STEP descriptor bounds exceeded"))
+    (total
+      (list
+        (same "no elements" (opt-grids '(0 0)) (alike 1 4096))
+        (same "one element" (opt-grids '(1 0)) (alike 1 4096))
+        (same "one block" (opt-grids '(4096)) (alike 1 4096))
+        (same "one block and one element" (opt-grids '(4097)) (alike 2 4096))
+        (same "the small-step limit" (opt-grids '(262143 1)) (alike 65 4096))
+        (same "past the small-step limit" (opt-grids '(262144 1)) (alike 33 8192))
+        (same "the largest grid" (opt-grids '(17592186036224)) (alike 2147483647 8192))
+        (same "past the largest grid" (opt-grids '(17592186036224 1))
+              (list bounds "ADAMW_AMP_MULTI_STEP exceeds CTA grid limit" "GRAD_NORM_MULTI grid overflow"))
+        (same "the most blocks of one tensor" (opt-grids '(35184372080640))
+              (list bounds "ADAMW_AMP_MULTI_STEP exceeds CTA grid limit" "GRAD_NORM_MULTI grid overflow"))
+        (same "past the most blocks of one tensor" (opt-grids '(35184372080641))
+              (list bounds "ADAMW_AMP_MULTI_STEP tensor too large" "GRAD_NORM_MULTI tensor too large"))
+        (same "muon 1 by 1" (muon-grid '(1 1)) '(1 1 1 1792))
+        (same "muon one tile" (muon-grid '(64 64)) '(16 1 1 33792))
+        (same "muon four tiles" (muon-grid '(65 65)) '(17 4 4 35840))
+        (same "muon wide" (muon-grid '(64 65)) '(17 1 2 34304))
+        (same "muon tall" (muon-grid '(65 64)) '(17 1 2 34304))
+        (same "muon 256 chunks" (muon-grid '(256 256)) '(256 16 16 529152))
+        (same "muon never more than 256 chunks" (muon-grid '(256 257)) '(256 16 20 530432))
+        (same "muon one row" (muon-grid '(1 257)) '(2 1 5 3072))
+        (same "muon largest grid" (muon-grid (copies 127 '(1 1073741824) '(1 1073733568))) '(32768 128 2147483519 566936275200))
+        (same "muon past the largest grid" (muon-grid (copies 127 '(1 1073741824) '(1 1073733569))) nil)
+        (same "muon alternates its two images" (words (l/muon-launches 1 '(8 8) 4 0)) '(0 0 0 1 2 4 5 6 0 1 2 4 5 6 0))
+        (same "forward 64 columns" (funcall emb nil '(1 64 0 5 0)) 5)
+        (same "forward 65 columns" (funcall emb nil '(1 65 0 5 0)) 10)
+        (same "forward without rows" (funcall emb nil '(0 1 0 5 0)) 5)
+        (same "forward tables add up, empty ones do not" (funcall emb nil '(1 65 0 0 0 1 0 0 5 0 1 65 0 5 0)) 10)
+        (same "forward widest table" (funcall emb nil '(1 4194240 0 1 0)) 65535)
+        (same "forward table too wide" (funcall emb nil '(1 4194241 0 1 0)) "grid overflow")
+        (same "forward largest grid" (funcall emb nil '(1 1 0 2147483646 0 1 1 0 1 0)) 2147483647)
+        (same "forward past the largest grid" (funcall emb nil '(1 1 0 2147483646 0 1 1 0 2 0)) "grid overflow")
+        (same "backward counts columns" (funcall emb t '(9 65 0 5 0)) 2)
+        (same "backward without bags still zeroes" (funcall emb t '(9 65 0 0 0)) 2)
+        (same "backward without rows" (funcall emb t '(0 65 0 5 0)) nil)
+        (same "backward wide table" (funcall emb t '(1 4194241 0 1 0)) 65536)
+        (same "backward past the largest grid" (funcall emb t '(1 137438953409 0 1 0)) "grid overflow")
+        (same "rowwise blocks" (funcall rwad '(4 1 5 1 0 9 9 0)) 3)
+        (same "rowwise largest grid" (funcall rwad '(8589934588 1)) 2147483647)
+        (same "rowwise one past the largest grid" (funcall rwad '(8589934589 1)) "ROWWISE_ADAGRAD_MULTI grid overflow")
+        (same "rowwise past the largest grid" (funcall rwad '(17179869180 1 1 1)) "ROWWISE_ADAGRAD_MULTI grid overflow")
+        (same "fills skip empty tables" (l/emb-fills '((1 2 3 4 5) (1 2 3 4 6) (1 2 3 4 7)) '(3 2 0 1 0 0 4 0 1 0 5 1 0 1 0)) '((5 . 6) (7 . 5)))))))
+
+;; One slot of an atomic table. Only the dtype and the address matter here.
+(def- as ((dt int) (addr int)) -> any (c/make-msslot dt 0 0 addr t nil nil nil nil nil))
+
+;; The slots of a backward table at good addresses, and the same with position i replaced.
+(def- good () -> any (list (as 0 65536) (as 4 131072) (as 4 196608) nil (as 0 262144)))
+(def- bad-slot ((i i64) (x any)) -> any (put-nth (good) i x))
+
+;; When the atomic scatter kernel runs: the sizes it needs, and the tables that it cannot index.
+(def- t-atomic () -> i64
+  (let ((a (lambda (dims) (l/emb-atom-p (list (good)) dims nil))) (one (lambda (slots) (l/emb-atom-p (list slots) '(16 4 40 32 0) nil)))
+        (two (lambda (slots dims) (l/emb-atom-p (list slots (good)) (append dims '(16 4 40 32 0)) nil))))
+    (total
+      (list
+        (same "bags" (list (funcall a '(16 4 40 31 0)) (funcall a '(16 4 40 32 0))) '(nil t))
+        (same "rows" (list (funcall a '(8192 4 40 2 0)) (funcall a '(8193 4 40 2 0)) (funcall a '(8193 4 40 1 0))) '(nil t nil))
+        (same "indices" (list (funcall a '(16 4 8192 2 0)) (funcall a '(16 4 8193 2 0))) '(nil t))
+        (same "columns" (list (funcall a '(16 1024 40 32 0)) (funcall a '(16 1025 40 32 0)) (funcall a '(16 1025 40 33 0))) '(t nil t))
+        (same "a deterministic session" (l/emb-atom-p (list (good)) '(16 4 40 32 0) t) nil)
+        (same "nothing to scatter" (list (funcall a '(16 4 0 32 0)) (funcall a '(0 4 40 32 0)) (funcall a '(16 0 40 32 0)) (funcall a '(16 4 40 0 0)))
+              '(nil nil nil nil))
+        (same "an empty table beside a good one" (funcall two (bad-slot 0 (as 0 0)) '(9000 4 0 1 0)) t)
+        (same "its rows do not count as large" (l/emb-atom-p (list (good) (good)) '(9000 4 0 1 0 16 4 40 2 0) nil) nil)
+        (same "bags of two tables add up" (l/emb-atom-p (list (good) (good)) '(16 4 40 16 0 16 4 40 16 0) nil) t)
+        (same "and a large table carries a small one" (l/emb-atom-p (list (good) (good)) '(9000 4 40 1 0 16 4 40 1 0) nil) t)
+        (same "null addresses" (list (funcall one (bad-slot 0 (as 0 0))) (funcall one (bad-slot 1 (as 4 0))) (funcall one (bad-slot 2 (as 4 0)))
+                                     (funcall one (bad-slot 3 (as 0 0))) (funcall one (bad-slot 4 (as 0 0))))
+              '(nil nil nil nil nil))
+        (same "misaligned addresses" (list (funcall one (bad-slot 0 (as 0 65538))) (funcall one (bad-slot 1 (as 4 131076)))
+                                           (funcall one (bad-slot 2 (as 4 196612))) (funcall one (bad-slot 3 (as 0 327682)))
+                                           (funcall one (bad-slot 4 (as 0 262146))))
+              '(nil nil nil nil nil))
+        (same "narrow dtypes align to their size" (list (funcall one (bad-slot 0 (as 7 65538))) (funcall one (bad-slot 1 (as 2 131076)))
+                                                        (funcall one (bad-slot 2 (as 2 196612))) (funcall one (bad-slot 3 (as 8 327682))))
+              '(t t t t))
+        (same "an output that ends at 2^64" (list (funcall one (bad-slot 4 (as 0 18446744073709551360))) (funcall one (bad-slot 4 (as 0 18446744073709551356))))
+              '(nil t))
+        (same "a gradient that ends at 2^64" (list (funcall one (bad-slot 0 (as 0 18446744073709551104))) (funcall one (bad-slot 0 (as 0 18446744073709551100))))
+              '(nil t))
+        (same "B + 1 offsets that end at 2^64" (list (funcall one (bad-slot 2 (as 4 18446744073709551352))) (funcall one (bad-slot 2 (as 4 18446744073709551344))))
+              '(nil t))
+        (same "L indices that end at 2^64" (list (funcall one (bad-slot 1 (as 4 18446744073709551296))) (funcall one (bad-slot 1 (as 4 18446744073709551288))))
+              '(nil t))
+        (same "weights that end at 2^64" (list (funcall one (bad-slot 3 (as 0 18446744073709551456))) (funcall one (bad-slot 3 (as 0 18446744073709551452))))
+              '(nil t))
+        (same "rows past i32 indices"
+              (list (l/emb-atom-p (list (bad-slot 1 (as 2 131072))) '(2147483648 1 40 32 0) nil)
+                    (l/emb-atom-p (list (bad-slot 1 (as 2 131072))) '(2147483649 1 40 32 0) nil) (funcall a '(2147483649 1 40 32 0)))
+              '(t nil t))
+        (same "indices past i32 offsets"
+              (list (l/emb-atom-p (list (bad-slot 2 (as 2 196608))) '(16 4 2147483647 32 0) nil)
+                    (l/emb-atom-p (list (bad-slot 2 (as 2 196608))) '(16 4 2147483648 32 0) nil) (funcall a '(16 4 2147483648 32 0)))
+              '(t nil t))
+        (same "elements past i64 bytes" (list (funcall a '(2305843009213693951 1 40 32 0)) (funcall a '(2305843009213693952 1 40 32 0))) '(t nil))
+        (same "the largest grid" (list (funcall a '(16 1 40 4294967294 0)) (funcall a '(16 1 40 4294967295 0))) '(t nil))
+        (same "the largest grid of two tables" (list (funcall two (good) '(16 1 40 4294967262 0)) (funcall two (good) '(16 1 40 4294967263 0))) '(t nil))))))
+
+;; ---- capacity ----
+
+;; A CPU session with n tensors of 64 f32 elements from handle 1000 on, and the offsets of 64 bags at handle 80.
+(def- wide-world ((n i64)) -> World (let ((w (cpu))) (wp w 'slots (append (wide-slots (fx- n 1) nil) (wg w 'slots)))))
+(def- wide-slots ((i i64) (acc any)) -> any
+  (if (fx< i 0) acc (wide-slots (fx- i 1) (cons (sl nil (+ 1000 i) 0 64 (+ 4398046511104 (* 256 i))) acc))))
+
+;; Tokens of k tuples. pat is one tuple, where the symbol w takes the next tensor of a wide session.
+(def- tuples ((k i64) (pat any) (h int) (acc any)) -> any
+  (if (fx<= k 0) (reverse acc) (let ((r (tuple pat h acc))) (tuples (fx- k 1) pat (car r) (cdr r)))))
+(def- tuple ((pat any) (h int) (acc any)) -> any
+  (cond ((null pat) (cons h acc)) ((equal (car pat) "w") (tuple (cdr pat) (+ h 1) (cons (str h) acc))) (t (tuple (cdr pat) h (cons (car pat) acc)))))
+
+;; The largest table count of every verb runs, with every tuple on tensors of its own.
+(def- t-capacity () -> i64
+  (let* ((w (wide-world 2048))
+         (most (lambda (verb head pat k) (car (m/cuda-multi-step-plan-dispatch w verb (append (toks head) (tuples k (toks pat) 1000 nil)))))))
+    (total
+      (list
+        (same "512 AdamW tuples" (funcall most "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 512") "w 11 w w" 512) '(ok . "900"))
+        (same "512 AdamW tuples on the wire"
+              (car (m/cuda-multi-step-try-dispatch w "ADAMW_MULTI_STEP" (append (toks (cat "1 " (hyper) " 0 512")) (tuples 512 (toks "w 11 w w") 1000 nil))))
+              '(ok . ""))
+        (same "512 gradients" (funcall most "GRAD_NORM_MULTI" "1 1.0 0 512" "11" 512) '(ok . "900"))
+        (same "427 Muon tuples" (funcall most "MUON_GNS_MULTI_STEP" "none 0.1 0.9 5 1e-7 0 0 427" "w 11 w w 8 8" 427) '(ok . "900"))
+        (same "384 rowwise tables" (funcall most "ROWWISE_ADAGRAD_MULTI" "none 0.1 1e-8 0 0 384" "w 11 w 64 1" 384) '(ok . "900"))
+        (same "192 embedding tables" (funcall most "EMB_BAG_MULTI" "192" "sum 11 41 80 none w 64 1 -1 64" 192) '(ok . "900"))))))
+
+;; ---- KV pools ----
+
+;; Allocation geometry, and the complete steps of an apply.
+(def- t-kv () -> i64
+  (let* ((a (go (cpu) "KV_POOL_ALLOC" "f32 4 2 4 4")) (r (go (cpu) "KV_POOL_APPLY" "200 201 202 1 203 204 205 1"))
+         (al "KV_POOL_ALLOC") (ap "KV_POOL_APPLY") (bad "bad KV_POOL_ALLOC args") (ge1 "KV_POOL_ALLOC dims must be >= 1")
+         (pow2 "block_size must be power of 2 in {1..64}"))
+    (total
+      (list
+        (same "kv alloc" (cons (car a) (steps (cdr a))) '((ok . "900") (alloc 0 128 (4 2 4 4))))
+        (same "the new slot is a pool" (c/msslot-kv (slot-of (cdr a) 900)) '(4 2 4 4))
+        (replies "kv alloc failure" (wp (cpu) 'alloc-err "host allocation failed") al "f32 4 2 4 4" (er "OOM" "host allocation failed"))
+        (runs "kv apply" r "" '("KV_POOL_APPLY" "" nil nil nil (1 1) (200 201 202 203 204 205) 0))
+        (runs "kv apply with h: handles" (go (cpu) ap "h:200 h:201 h:202 1 h:203 204 h:205 1") ""
+              '("KV_POOL_APPLY" "" nil nil nil (1 1) (200 201 202 203 204 205) 0))
+        (runs "kv apply of nothing" (go (cpu) ap "200 201 0 0 0 h:0 0 0") "" '("KV_POOL_APPLY" "" nil nil nil (0 0) (200 201 0 0 0 0) 0))
+        (runs "two copies" (go (cpu) ap "200 201 207 2 0 0 0 0") "" '("KV_POOL_APPLY" "" nil nil nil (2 0) (200 201 207 0 0 0) 0))
+        (runs "two tokens in one block" (go (cpu) ap "200 201 0 0 220 221 222 2") ""
+              '("KV_POOL_APPLY" "" nil nil nil (0 2) (200 201 0 220 221 222) 0))
+        (runs "copies up to both bounds" (go (cpu) ap "201 200 207 2 0 0 0 0") "" '("KV_POOL_APPLY" "" nil nil nil (2 0) (201 200 207 0 0 0) 0))
+        (replies "a copy to a lower block, of nothing and of all" (with-i32 (cpu) 207 '(3 0 0 2 1 4)) ap "200 201 207 2 0 0 0 0" '(ok . ""))
+        (replies "two tokens in two blocks" (with-i32 (cpu) 222 '(1 2 2 1)) ap "200 201 0 0 220 221 222 2" '(ok . ""))
+        (same "every block size" (alloc-sizes '(1 2 4 8 16 32 64)) '(ok ok ok ok ok ok ok))
+        (replies "the largest pool" (cpu) al "f32 268435456 1 64 1" '(ok . "900"))
+        (replies "a pool of handle 0" (wp (cpu) 'next 0) al "f32 4 2 4 4" (er "OOM" "KV_POOL_ALLOC failed"))
+        (refuses "one block past the largest pool" (cpu) al "f32 268435457 1 64 1" "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+        (refuses "the largest count" (cpu) al "f32 9223372036854775807 1 1 1" "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+        (refuses "one past the largest count" (cpu) al "f32 4611686018427387904 2 1 1" "OVERFLOW" "KV_POOL_ALLOC size overflow")
+        (refuses "kv zero heads" (cpu) al "f32 4 0 4 4" "BAD_ARGS" ge1)
+        (refuses "kv zero head dimension" (cpu) al "f32 4 2 4 0" "BAD_ARGS" ge1)
+        (refuses "kv alloc is cpu only" (gpu) al "f32 4 2 4 4" "UNSUPPORTED_BACKEND" "KV_POOL_ALLOC is CPU-only")
+        (refuses "kv dtype" (cpu) al "bf16 4 2 4 4" "BAD_DTYPE" "KV_POOL_ALLOC requires f32 dtype")
+        (refuses "kv unknown dtype" (cpu) al "fp8 4 2 4 4" "BAD_ARGS" bad)
+        (refuses "kv zero blocks" (cpu) al "f32 0 2 4 4" "BAD_ARGS" ge1)
+        (refuses "kv negative heads" (cpu) al "f32 4 -2 4 4" "BAD_ARGS" ge1)
+        (refuses "kv block size" (cpu) al "f32 4 2 3 4" "BAD_ARGS" pow2)
+        (refuses "kv block size above 64" (cpu) al "f32 4 2 128 4" "BAD_ARGS" pow2)
+        (refuses "kv size overflow" (cpu) al "f32 4611686018427387904 2 4 4" "OVERFLOW" "KV_POOL_ALLOC size overflow")
+        (refuses "kv slot bytes" (cpu) al "f32 1073741824 2 64 128" "OVERFLOW" "KV_POOL_ALLOC exceeds RT_MAX_SLOT_BYTES")
+        (refuses "kv alloc arity" (cpu) al "f32 4 2 4" "BAD_ARGS" bad)
+        (refuses "kv apply is cpu only" (gpu) ap "200 201 0 0 0 0 0 0" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY is CPU-only")))))
+
+;; The reply tag of a pool allocation with one block, head and lane for each block size.
+(def- alloc-sizes ((xs any)) -> any
+  (if (null xs) nil (cons (car (car (go (cpu) "KV_POOL_ALLOC" (cat "f32 1 1 " (str (car xs)) " 1")))) (alloc-sizes (cdr xs)))))
+
+;; One refused KV apply per row: name, i32 contents to replace, arguments, code and message.
+(def- kv-rows () -> any
+  '(("none is no handle" nil "200 201 none 0 0 0 0 0" "BAD_ARGS" "bad KV_POOL_APPLY args")
+    ("h: alone is no handle" nil "200 201 h: 0 0 0 0 0" "BAD_ARGS" "bad KV_POOL_APPLY args")
+    ("p: is no handle" nil "p:200 201 0 0 0 0 0 0" "BAD_ARGS" "bad KV_POOL_APPLY args")
+    ("kv arity" nil "200 201 0 0" "BAD_ARGS" "bad KV_POOL_APPLY args")
+    ("mapped input" nil "200 201 0 0 212 204 205 1" "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+    ("negative copies" nil "200 201 0 -1 0 0 0 0" "BAD_ARGS" "num_copies and num_tokens must be >= 0")
+    ("stale pool" nil "999 201 0 0 0 0 0 0" "BAD_HANDLE" "invalid k_pool or v_pool handle")
+    ("an optimizer state is no pool" nil "200 4 0 0 0 0 0 0" "BAD_HANDLE" "invalid k_pool or v_pool handle")
+    ("not a pool" nil "10 201 0 0 0 0 0 0" "BAD_ARGS" "handles must be KV_POOL_ALLOC pools")
+    ("one pool twice" nil "200 h:200 0 0 0 0 0 0" "ALIAS_ERR" "k_pool and v_pool must be distinct")
+    ("pool geometry mismatch" nil "200 206 0 0 0 0 0 0" "BAD_SHAPE" "k_pool and v_pool metadata mismatch")
+    ("copy handle without copies" nil "200 201 202 0 0 0 0 0" "BAD_ARGS" "copy_ops_h must be 0 when num_copies == 0")
+    ("the smallest i64 count" nil "200 201 0 -9223372036854775808 0 0 0 0" "BAD_ARGS" "num_copies and num_tokens must be >= 0")
+    ("a count below i64" nil "200 201 0 -9223372036854775809 0 0 0 0" "BAD_ARGS" "bad KV_POOL_APPLY args")
+    ("negative tokens" nil "200 201 0 0 0 0 0 -1" "BAD_ARGS" "num_copies and num_tokens must be >= 0")
+    ("a copy handle of 1" nil "200 201 1 0 0 0 0 0" "BAD_ARGS" "copy_ops_h must be 0 when num_copies == 0")
+    ("a k_new handle of 1" nil "200 201 0 0 1 0 0 0" "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0")
+    ("a v_new handle of 1" nil "200 201 0 0 0 1 0 0" "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0")
+    ("a slot_map handle of 1" nil "200 201 0 0 0 0 1 0" "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0")
+    ("a CUDA key pool" nil "227 201 0 0 0 0 0 0" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY requires CPU pools")
+    ("a CUDA value pool" nil "200 227 0 0 0 0 0 0" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY requires CPU pools")
+    ("a bf16 key pool" nil "235 201 0 0 0 0 0 0" "BAD_DTYPE" "KV pools must be f32")
+    ("a bf16 value pool" nil "200 235 0 0 0 0 0 0" "BAD_DTYPE" "KV pools must be f32")
+    ("CUDA copies" nil "200 201 229 1 0 0 0 0" "UNSUPPORTED_BACKEND" "copy_ops must be CPU")
+    ("i64 copies" nil "200 201 238 1 0 0 0 0" "BAD_DTYPE" "copy_ops must be i32")
+    ("more copies than counted" nil "200 201 207 1 0 0 0 0" "BAD_SHAPE" "copy_ops numel != num_copies*3")
+    ("copy contents too long" (202 0 2 3 1) "200 201 202 1 0 0 0 0" "BAD_SHAPE" "copy_ops numel != num_copies*3")
+    ("copies up to i64" nil "200 201 202 3074457345618258602 0 0 0 0" "BAD_SHAPE" "copy_ops numel != num_copies*3")
+    ("copies past i64" nil "200 201 202 3074457345618258603 0 0 0 0" "OVERFLOW" "num_copies*3 overflow")
+    ("copies over the value pool" nil "200 201 201 1 0 0 0 0" "ALIAS_ERR" "copy_ops aliases KV pool")
+    ("a copy longer than a block of a wide pool" (202 0 2 5) "206 218 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("negative copy length" (202 0 2 -1) "200 201 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("negative copy source" (202 -1 2 3) "200 201 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("missing k_new" nil "200 201 0 0 0 204 205 1" "BAD_HANDLE" "invalid k_new/v_new/slot_map handle")
+    ("missing v_new" nil "200 201 0 0 203 0 205 1" "BAD_HANDLE" "invalid k_new/v_new/slot_map handle")
+    ("missing slot_map" nil "200 201 0 0 203 204 0 1" "BAD_HANDLE" "invalid k_new/v_new/slot_map handle")
+    ("CUDA k_new" nil "200 201 0 0 228 204 205 1" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY inputs must be CPU")
+    ("CUDA v_new" nil "200 201 0 0 203 228 205 1" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY inputs must be CPU")
+    ("CUDA slot_map" nil "200 201 0 0 203 204 234 1" "UNSUPPORTED_BACKEND" "KV_POOL_APPLY inputs must be CPU")
+    ("k_new over the value pool" nil "200 201 0 0 201 204 205 1" "ALIAS_ERR" "input aliases KV pool")
+    ("v_new over the key pool" nil "200 201 0 0 203 200 205 1" "ALIAS_ERR" "input aliases KV pool")
+    ("v_new over the value pool" nil "200 201 0 0 203 201 205 1" "ALIAS_ERR" "input aliases KV pool")
+    ("slot_map over the key pool" nil "200 201 0 0 203 204 200 1" "ALIAS_ERR" "input aliases KV pool")
+    ("slot_map over the value pool" nil "200 201 0 0 203 204 201 1" "ALIAS_ERR" "input aliases KV pool")
+    ("bf16 k_new" nil "200 201 0 0 236 204 205 1" "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32")
+    ("bf16 v_new" nil "200 201 0 0 203 236 205 1" "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32")
+    ("i64 slot_map" nil "200 201 0 0 203 204 237 1" "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32")
+    ("k_new too large" nil "200 201 0 0 208 204 205 1" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("v_new too large" nil "200 201 0 0 203 208 205 1" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("slot_map too large" nil "200 201 0 0 203 204 209 1" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("slot_map contents too long" (205 1 2 1) "200 201 0 0 203 204 205 1" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("an offset past a block of a wide pool" (205 1 4) "206 218 0 0 208 220 205 1" "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds")
+    ("tokens up to i64 lanes" nil "200 201 0 0 203 204 205 1152921504606846975" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("tokens past i64 lanes" nil "200 201 0 0 203 204 205 1152921504606846976" "OVERFLOW" "KV_POOL_APPLY token shape overflow")
+    ("tokens up to i64 pairs" nil "219 223 0 0 224 225 205 4611686018427387903" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("tokens past i64 pairs" nil "219 223 0 0 224 225 205 4611686018427387904" "OVERFLOW" "KV_POOL_APPLY token shape overflow")
+    ("copy handle missing" nil "200 201 0 1 0 0 0 0" "BAD_HANDLE" "invalid copy_ops handle")
+    ("copy shape" nil "200 201 202 2 0 0 0 0" "BAD_SHAPE" "copy_ops numel != num_copies*3")
+    ("copy contents too short" (202 0 2) "200 201 202 1 0 0 0 0" "BAD_SHAPE" "copy_ops numel != num_copies*3")
+    ("copy dtype" nil "200 201 203 1 0 0 0 0" "BAD_DTYPE" "copy_ops must be i32")
+    ("copy aliases pool" nil "200 201 200 1 0 0 0 0" "ALIAS_ERR" "copy_ops aliases KV pool")
+    ("copy out of range" (202 0 4 3) "200 201 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("copy onto itself" (202 1 1 3) "200 201 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("copy valid above block" (202 0 2 5) "200 201 202 1 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("duplicate destination" (207 0 2 3 1 2 4) "200 201 207 2 0 0 0 0" "ALIAS_ERR" "duplicate dst_blk in copy_ops")
+    ("destination is a later source" (207 0 2 3 2 3 4) "200 201 207 2 0 0 0 0" "ALIAS_ERR" "copy_ops dst_set intersects src_set")
+    ("destination is an earlier source" (207 2 3 3 0 2 4) "200 201 207 2 0 0 0 0" "ALIAS_ERR" "copy_ops dst_set intersects src_set")
+    ("a clean copy after the overlap" (216 0 2 3 2 3 4 0 1 4) "200 201 216 3 0 0 0 0" "ALIAS_ERR" "copy_ops dst_set intersects src_set")
+    ("a duplicate after the overlap" nil "200 201 216 3 0 0 0 0" "ALIAS_ERR" "duplicate dst_blk in copy_ops")
+    ("a range error after the overlap" (216 0 2 3 2 3 4 1 9 4) "200 201 216 3 0 0 0 0" "BAD_ARGS" "copy_op out of range or src == dst")
+    ("token handles without tokens" nil "200 201 0 0 203 0 0 0" "BAD_ARGS" "k_new/v_new/slot_map must be 0 when num_tokens == 0")
+    ("token shape" nil "200 201 0 0 211 204 205 1" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+    ("token dtype" nil "200 201 0 0 202 204 205 1" "BAD_DTYPE" "k_new/v_new must be f32 and slot_map i32")
+    ("input aliases pool" nil "200 201 0 0 200 204 205 1" "ALIAS_ERR" "input aliases KV pool")
+    ("slot out of bounds" (205 1 4) "200 201 0 0 203 204 205 1" "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds")
+    ("block out of bounds" (205 4 0) "200 201 0 0 203 204 205 1" "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds")
+    ("negative slot" (205 -1 0) "200 201 0 0 203 204 205 1" "BAD_ARGS" "slot_map (phys_blk, slot_off) out of bounds")
+    ("duplicate slot" (222 1 2 1 2) "200 201 0 0 220 221 222 2" "ALIAS_ERR" "duplicate (phys_blk, slot_off) in slot_map")))
+
+;; Runs the rows of kv-rows.
+(def- kv-refusals ((rows any)) -> any
+  (if (null rows)
+    nil
+    (let* ((r (car rows)) (c (nth 1 r)))
+      (cons (refuses (nth 0 r) (if (null c) (cpu) (with-i32 (cpu) (car c) (cdr c))) "KV_POOL_APPLY" (nth 2 r) (nth 3 r) (nth 4 r))
+            (kv-refusals (cdr rows))))))
+
+;; ---- large applies ----
+
+;; The flat contents of n copies from block i to block n + i, and of n tokens into slot 0 of block i.
+(def- big-copies ((i int) (n int) (acc any)) -> any
+  (if (< i 0) acc (big-copies (- i 1) n (cons i (cons (+ n i) (cons 1 acc))))))
+(def- big-slots ((i int) (acc any)) -> any (if (< i 0) acc (big-slots (- i 1) (cons i (cons 0 acc)))))
+
+;; A session for n copies and n tokens at once, over pools of 2n one-element blocks.
+(def- big-world ((n int)) -> World
+  (let ((kv (list (* 2 n) 1 1 1)))
+    (with (cpu) (list (cons 'slots (list (pool nil 200 (* 2 n) 1048576 kv) (pool nil 201 (* 2 n) 4194304 kv) (sl nil 202 2 (* 3 n) 8388608)
+                                         (sl nil 203 0 n 12582912) (sl nil 204 0 n 16777216) (sl nil 205 2 (* 2 n) 20971520)))
+                      (cons 'i32 (list (cons 202 (big-copies (- n 1) n nil)) (cons 205 (big-slots (- n 1) nil))))))))
+
+;; Puts every integer of xs into a map, which is the linear work that validation cannot avoid.
+(def- one-pass ((xs any) (seen any)) -> any (if (null xs) seen (one-pass (cdr xs) (put seen (car xs) t))))
+
+;; Fastest of k runs as (validation . reference) in nanoseconds. The two alternate, so a busy host slows both.
+(def- best-of ((k i64) (w World) (args str) (best int) (ref int)) -> any !io
+  (if (fx<= k 0)
+    (cons best ref)
+    (let* ((t0 (sys-time-ns)) (r (go w "KV_POOL_APPLY" args)) (t1 (sys-time-ns))
+           (a (one-pass (look (wg w 'i32) 202) (map))) (b (one-pass (look (wg w 'i32) 205) a)) (t2 (sys-time-ns)))
+      (progn (must (and (equal (car r) '(ok . "")) (has b 0)) "a large apply was refused")
+             (best-of (fx- k 1) w args (min-int best (- t1 t0)) (min-int ref (- t2 t1)))))))
+
+;; The smaller of two integers.
+(def- min-int ((a int) (b int)) -> int (if (< a b) a b))
+
+;; Checks an apply with n copies and n tokens against one pass over the same integers.
+(def- linear ((n int)) -> i64 !io
+  (let ((r (best-of 5 (big-world n) (cat "200 201 202 " (str n) " 203 204 205 " (str n)) 1000000000000000 1000000000000000)))
+    (progn (must (< (car r) (* 12 (cdr r)))
+                 (cat "KV_POOL_APPLY is not linear at " (str n) " tokens: " (str (car r)) " ns, and one pass takes " (str (cdr r)) " ns"))
+           1)))
+
+;; Validation is linear in the token count. It takes about as long as one pass that puts its input into a map, while a
+;; quadratic walk takes more than 40 times as long at 8,000 tokens and twice that at 16,000.
+(def- t-linear () -> i64 !io (fx+ (linear 8000) (linear 16000)))
+
+;; ---- paged decode ----
+
+;; Values of one KV head and position: 7 (pos + 1) + lane + 100 head.
+(def- val-row ((g int) (pos int)) -> any (floats (list 0 1 2 3) (+ (* 100 g) (* 7 (+ pos 1)))))
+
+;; Each integer of xs plus b as a binary64.
+(def- floats ((xs any) (b int)) -> any (if (null xs) nil (cons (f64 (+ b (car xs))) (floats (cdr xs) b))))
+
+;; The value pool for positions 0 to n - 1 of both KV heads, where position p lives in block p / 4.
+(def- val-pool ((pos int) (n int) (img map)) -> map
+  (if (= pos n)
+    img
+    (let ((at (lambda (g) (* (+ (* (+ (* (/ pos 4) 2) g) 4) (mod pos 4)) 4))))
+      (val-pool (+ pos 1) n (blit (blit img (funcall at 0) (val-row 0 pos) 4) (funcall at 1) (val-row 1 pos) 4)))))
+
+;; Real numbers for the decode step. Query heads 0 and 2 are zero and average the context. Query head 1 matches only
+;; the new key of KV head 0, and query head 3 only the key of KV head 1 at position 0.
+(def- numbers () -> any
+  (list (cons 208 (append (floats '(0 0 0 0 80 0 0 0) 0) (floats '(0 0 0 0 0 80 0 0) 0)))
+        (cons 203 (floats '(1 0 0 0 0 0 1 0) 0)) (cons 204 (append (val-row 0 6) (val-row 1 6)))
+        (cons 200 (put (map) 17 1.0)) (cons 201 (val-pool 0 6 (map)))))
+
+;; One decode token: the attention output behind the reply, the complete step, and every page up to the write slot.
+(def- t-paged () -> i64
+  (let* ((args "208 203 204 200 201 209 210 205 4 2 4 4 4 0.5") (v "PAGED_ATTN_APPEND") (r (plan (wp (cpu) 'f32 (numbers)) v args))
+         (out (slot-of (cdr r) 900)) (slot "decode write slot does not match context") (pools "invalid paged decode pools")
+         (geo "invalid paged decode geometry")
+         (scaled (lambda (x) (cat "208 203 204 200 201 209 210 205 4 2 4 4 4 " x)))
+         (tight (lambda (x) (nth 4 (cdr (car (only (steps (cdr (plan (cpu) v (funcall scaled x)))) 'exec)))))))
+    (total
+      (list
+        (runs "paged append" r "900"
+              '("PAGED_ATTN_APPEND" "" nil nil (4602678819172646912) (0 1 4 2 4 4 4) (208 209 210 200 201 0 203 204 205) 900))
+        (same "the reply is an f32 tensor of the query shape" (list (c/msslot-dtype out) (c/msslot-numel out)) '(0 16))
+        (same "and holds the attention output" (look (wg (cdr r) 'f32) 900)
+              (floats '(28 29 30 31 49 50 51 52 128 129 130 131 107 108 109 110) 0))
+        (same "paged calls" (take (steps (cdr r)) 13)
+              '((slot 208) (slot 203) (slot 204) (slot 200) (slot 201) (slot 209) (slot 210) (slot 205) (i32 210) (i32 205) (i32 209)
+                (i32 205) (alloc 0 16 nil)))
+        (plan-replies "the first token of a pool of ones" (with-i32 (with-i32 (cpu) 210 '(1)) 205 '(0 0)) v
+                      "226 224 225 219 223 209 210 205 1 1 4 1 1 0.5" '(ok . "900"))
+        (plan-replies "the last block" (with-i32 (with-i32 (cpu) 210 '(15)) 205 '(3 2)) v args '(ok . "900"))
+        (plan-replies "head dimension and table width of 8" (cpu) v "244 208 220 206 218 245 210 205 4 2 8 4 8 1e-45" '(ok . "900"))
+        (plan-replies "pools in either order" (cpu) v "208 203 204 201 200 209 210 205 4 2 4 4 4 0.5" '(ok . "900"))
+        (plan-replies "an output of handle 0" (wp (cpu) 'next 0) v args (er "OOM" "result allocation failed"))
+        (plan-replies "output allocation fails" (wp (cpu) 'alloc-err "slot table full") v args (er "OOM" "slot table full"))
+        (same "a scale tie rounds to even" (funcall tight (tie32)) '(4607182418800017408))
+        (same "a scale just above the tie rounds once" (funcall tight (cat (tie32) (repeat "0" 900 "") "1")) '(4607182419336888320))
+        (plan-refuses "paged on gpu" (gpu) v args "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 0)")
+        (plan-refuses "cuda query" (cpu) v "250 203 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_HANDLE" "invalid CPU decode ref")
+        (plan-refuses "cuda block table" (cpu) v "208 203 204 200 201 251 210 205 4 2 4 4 4 0.5" "BAD_HANDLE" "invalid CPU decode ref")
+        (plan-refuses "cuda sequence length" (cpu) v "208 203 204 200 201 209 252 205 4 2 4 4 4 0.5" "BAD_HANDLE" "invalid CPU decode ref")
+        (plan-refuses "paged arity" (cpu) v "208 203 204" "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 0)")
+        (plan-refuses "heads do not divide" (cpu) v "208 203 204 200 201 209 210 205 4 3 4 4 4 0.5" "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 9)")
+        (plan-refuses "block size of 3" (cpu) v "208 203 204 200 201 209 210 205 4 2 4 3 4 0.5" "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 9)")
+        (plan-refuses "block size above 64" (cpu) v "208 203 204 200 201 209 210 205 4 2 4 128 4 0.5" "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 9)")
+        (plan-refuses "block size of 0" (cpu) v "208 203 204 200 201 209 210 205 4 2 4 0 4 0.5" "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 8)")
+        (plan-refuses "stale resident" (cpu) v "208 999 204 200 201 209 210 205 4 2 4 4 4 0.5" "ERR_STALE_HANDLE" "invalid resident decode handle")
+        (plan-refuses "one pool twice" (cpu) v "208 203 204 200 200 209 210 205 4 2 4 4 4 0.5" "ERR_PARSE"
+                      "bad plan PAGED_ATTN_APPEND (code 7)")
+        (plan-refuses "not a pool" (cpu) v "208 203 204 10 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "pools of another block size" (cpu) v "208 203 204 214 215 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "pools of another head dimension" (cpu) v "208 203 204 206 218 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "a value pool of another head dimension" (cpu) v "208 203 204 200 206 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "pools of another head count" (cpu) v "208 203 204 200 201 209 210 205 4 4 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "pools of another length" (cpu) v "208 203 204 200 217 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "more pool heads than asked" (cpu) v "208 203 204 200 201 209 210 205 4 1 4 4 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "table positions up to i64" (cpu) v "208 203 204 200 201 209 210 205 4 2 9223372036854775807 1 4 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "table positions past i64" (cpu) v "208 203 204 200 201 209 210 205 4 2 2305843009213693952 4 4 0.5" "ERR_PARSE"
+                      "bad plan PAGED_ATTN_APPEND (code 9)")
+        (plan-refuses "query lanes up to i64" (cpu) v "208 203 204 200 201 209 210 205 9223372036854775807 1 4 4 1 0.5" "BAD_SHAPE" pools)
+        (plan-refuses "query lanes past i64" (cpu) v "208 203 204 200 201 209 210 205 4611686018427387904 2 4 4 2 0.5" "ERR_PARSE"
+                      "bad plan PAGED_ATTN_APPEND (code 9)")
+        (plan-refuses "a table of 2^31 blocks" (cpu) v "208 203 204 200 201 246 210 205 4 2 2147483648 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "a table of 2^31 - 1 blocks gets past the shapes" (cpu) v "208 203 204 200 201 247 210 205 4 2 2147483647 4 4 0.5" "BAD_ARGS" slot)
+        (plan-refuses "a head of 2^31 lanes" (cpu) v "230 203 204 248 249 209 210 205 1 1 4 1 2147483648 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "query over the value pool" (cpu) v "201 203 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "query over a key pool of its size" (cpu) v "219 224 225 219 223 209 210 205 4 1 4 1 1 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "query over a value pool of its size" (cpu) v "223 224 225 219 223 209 210 205 4 1 4 1 1 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "bf16 query" (cpu) v "239 203 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "query too large" (cpu) v "244 203 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "i64 table" (cpu) v "208 203 204 200 201 242 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "table too large" (cpu) v "208 203 204 200 201 245 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "i64 length" (cpu) v "208 203 204 200 201 209 243 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "two lengths" (cpu) v "208 203 204 200 201 209 205 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "i64 slot" (cpu) v "208 203 204 200 201 209 210 237 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "two slots" (cpu) v "208 203 204 200 201 209 210 209 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "short slot contents" (with-i32 (cpu) 205 '(1)) v args "BAD_ARGS" slot)
+        (plan-refuses "long slot contents" (with-i32 (cpu) 205 '(1 2 3)) v args "BAD_ARGS" slot)
+        (plan-refuses "short table contents" (with-i32 (cpu) 209 '(0 1)) v args "BAD_ARGS" slot)
+        (plan-refuses "long table contents" (with-i32 (cpu) 209 '(0 1 2 3 0)) v args "BAD_ARGS" slot)
+        (plan-refuses "table block above the slot block" (with-i32 (cpu) 209 '(0 3 2 1)) v args "BAD_ARGS" slot)
+        (plan-refuses "context one page past the table" (with-i32 (cpu) 210 '(19)) v args "BAD_ARGS" slot)
+        (plan-refuses "a middle page outside the pool" (with-i32 (with-i32 (with-i32 (cpu) 210 '(11)) 205 '(2 2)) 209 '(0 9 2 3)) v args "BAD_ARGS"
+                      "decode page outside the KV pool")
+        (plan-refuses "query shape" (cpu) v "208 203 204 200 201 209 210 205 8 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "query is a pool" (cpu) v "200 203 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "table width" (cpu) v "208 203 204 200 201 209 210 205 4 2 5 4 4 0.5" "BAD_SHAPE" geo)
+        (plan-refuses "empty context" (with-i32 (cpu) 210 '(0)) v args "BAD_ARGS" slot)
+        (plan-refuses "slot offset mismatch" (with-i32 (cpu) 205 '(1 1)) v args "BAD_ARGS" slot)
+        (plan-refuses "slot page mismatch" (with-i32 (cpu) 205 '(2 2)) v args "BAD_ARGS" slot)
+        (plan-refuses "page outside the pool" (cpu) v "208 203 204 200 201 213 210 205 4 2 4 4 4 0.5" "BAD_ARGS" "decode page outside the KV pool")
+        (plan-refuses "context past the table" (with-i32 (cpu) 210 '(17)) v args "BAD_ARGS" slot)
+        (plan-refuses "new key shape" (cpu) v "208 211 204 200 201 209 210 205 4 2 4 4 4 0.5" "BAD_SHAPE" "k_new/v_new/slot_map shape mismatch")
+        (total (bad-scales scaled '("0" "-0" "-1" "nan" "inf" "-inf" "1e999" "1e39" "1e-46" "x")))))))
+
+;; One check per scale that is not a finite binary32 above 0.
+(def- bad-scales ((mk any) (xs any)) -> any
+  (if (null xs)
+    nil
+    (cons (plan-refuses (cat "scale of " (car xs)) (cpu) "PAGED_ATTN_APPEND" (funcall mk (car xs)) "ERR_PARSE" "bad plan PAGED_ATTN_APPEND")
+          (bad-scales mk (cdr xs)))))
+
+;; ---- targeted backend, mapping and state regressions ----
+
+;; Changes exactly one slot property without hiding a dtype, shape or address fault behind another guard.
+(def- changed ((w World) (h int) (key sym) (v any)) -> World
+  (let ((s (slot-of w h)))
+    (wp w 'slots (cons (cons h (c/make-msslot (if (eq key 'dtype) v (c/msslot-dtype s)) (c/msslot-numel s)
+                                  (c/msslot-nbytes s) (if (eq key 'addr) v (c/msslot-addr s))
+                                  (if (eq key 'cuda) v (c/msslot-cuda s)) (if (eq key 'ro) v (c/msslot-readonly s))
+                                  (if (eq key 'mmap) t (c/msslot-mmap s)) (if (eq key 'mmap) t (c/msslot-mmap-writable s))
+                                  (c/msslot-optim-state s) (c/msslot-kv s))) (wg w 'slots)))))
+
+;; Refuses each isolated wrong-backend embedding operand, with all other properties valid.
+(def- emb-backends ((hs any) (names any)) -> any
+  (if (null hs) nil
+    (cons (plan-refuses (cat "R4 embedding backend " (car names)) (changed (cpu) (car hs) 'cuda t) "EMB_BAG_MULTI"
+                        "1 sum 40 41 42 43 44 16 4 -1 4" "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+          (emb-backends (cdr hs) (cdr names)))))
+
+;; Every mapped operand of every non-TBE plan step is refused, even a writable read-only input.
+(def- mapped-operands ((verb str) (args str) (hs any)) -> any
+  (if (null hs) nil
+    (cons (plan-refuses (cat "R4 mapping " verb " handle " (str (car hs))) (changed (cpu) (car hs) 'mmap t) verb args
+                        "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+          (mapped-operands verb args (cdr hs)))))
+
+;; The five step families, both AdamW widths and both embedding directions cover all references.
+(def- t-mappings () -> i64
+  (total (append (mapped-operands "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 11 12 13") '(1 10 11 12 13))
+    (append (mapped-operands "ADAMW_AMP_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 15 12 13 14") '(1 10 15 12 13 14))
+    (append (mapped-operands "GRAD_NORM_MULTI" "1 1.0 0 1 11" '(1 11))
+    (append (mapped-operands "MUON_GNS_MULTI_STEP" "1 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8" '(1 10 11 12 13))
+    (append (mapped-operands "ROWWISE_ADAGRAD_MULTI" "1 0.1 1e-8 0 0 1 40 20 45 16 4" '(1 40 20 45))
+    (append (mapped-operands "EMB_BAG_MULTI" "1 sum 40 41 42 43 44 16 4 -1 4" '(40 41 42 43 44))
+            (mapped-operands "EMB_BAG_BWD_MULTI" "1 sum 44 41 42 43 40 16 4 -1 4" '(44 41 42 43 40))))))))))
+
+;; Each of the eight decode references must fail before even the first CPU read. The slot map explicitly names 234.
+(def- paged-backends ((hs any) (names any)) -> any
+  (if (null hs) nil
+    (let* ((h (car hs)) (name (cat "R4 paged CPU preflight " (car names)))
+           (args (if (= h 205) "208 203 204 200 201 209 210 234 4 2 4 4 4 0.5"
+                              "208 203 204 200 201 209 210 205 4 2 4 4 4 0.5"))
+           (w (if (= h 205) (with-i32 (cpu) 234 '(1 2)) (changed (cpu) h 'cuda t)))
+           (r (plan w "PAGED_ATTN_APPEND" args)))
+      (cons (refused name r (if (member h '(200 201)) "BAD_SHAPE" "BAD_HANDLE")
+                     (if (member h '(200 201)) "invalid paged decode pools" "invalid CPU decode ref"))
+            (cons (same (cat name " zero CPU reads") (only (wg (cdr r) 'log) 'i32) nil)
+                  (paged-backends (cdr hs) (cdr names)))))))
+
+;; Valid huge matrices have independent byte spans but collectively exceed Muon's CPU tile-grid limit.
+(def- grid-slots ((i int)) -> any
+  (if (< i 0) nil
+    (cons (sl nil (+ 1000 i) 0 1073741824 (+ 4398046511104 (* i 8589934592))) (grid-slots (- i 1)))))
+
+;; Checks a paged preflight error and that it reads no CPU operand, even when all operands are otherwise valid.
+(def- paged-no-reads ((name str) (args str) (code str) (msg str)) -> i64
+  (let ((r (plan (cpu) "PAGED_ATTN_APPEND" args)))
+    (fx+ (refused name r code msg)
+         (same (cat name " zero CPU reads") (only (wg (cdr r) 'log) 'i32) nil))))
+
+;; Exact C preflight ordering and both surviving rowwise mutations have independent named assertions.
+(def- t-r5 () -> i64
+  (total (list
+    (paged-no-reads "R5 stale resident before CPU check" "208 999 204 200 201 209 210 205 4 2 4 4 4 0.5"
+                    "ERR_STALE_HANDLE" "invalid resident decode handle")
+    (paged-no-reads "R5 CUDA pool before CPU check" "208 203 204 227 201 209 210 205 4 2 4 4 4 0.5"
+                    "BAD_SHAPE" "invalid paged decode pools")
+    (paged-no-reads "R5 bf16 pool before CPU reads" "208 203 204 235 201 209 210 205 4 2 4 4 4 0.5"
+                    "BAD_SHAPE" "invalid paged decode pools")
+    (plan-refuses "R5 rowwise accumulator overlaps gradient"
+                  (changed (cpu) 45 'addr (c/msslot-addr (slot-of (cpu) 21))) "ROWWISE_ADAGRAD_MULTI"
+                  "none 0.1 1e-8 0 0 1 40 21 45 16 4" "ERR_INVALID_ARG" "overlapping ROWWISE_ADAGRAD_MULTI buffers")
+    (plan-refuses "R5 rowwise unregistered state handle 1" (wp (gpu) 'unregistered '(1)) "ROWWISE_ADAGRAD_MULTI"
+                  "1 0.1 1e-8 0 1 1 40 20 45 16 4" "ERR_INVALID_ARG" "not registered"))))
+
+;; Dedicated assertions cover every previously surviving state and backend mutant before the broad suite runs.
+(def- t-r4 () -> i64
+  (let ((mu "MUON_GNS_MULTI_STEP") (rw "ROWWISE_ADAGRAD_MULTI") (norm "GRAD_NORM_MULTI")
+        (margs "1 0.1 0.9 5 1e-7 0 0 1 10 11 12 13 8 8") (rargs "none 0.1 1e-8 0 0 1 40 20 45 16 4")
+        (pargs "208 203 204 200 201 209 210 205 4 2 4 4 4 0.5")
+        (huge (wp (cpu) 'slots (append (grid-slots 511) (wg (cpu) 'slots)))))
+    (total (append (emb-backends '(40 41 42 44 43) '("table" "indices" "offsets" "output" "weights"))
+      (append (paged-backends '(208 203 204 200 201 209 210 205) '("q" "k" "v" "k_pool" "v_pool" "block_table" "seq_len" "slot_map=234"))
+        (list
+          (plan-refuses "R4 rowwise gradient backend" (changed (cpu) 20 'cuda t) rw rargs "ERR_INVALID_ARG" "invalid ROWWISE_ADAGRAD_MULTI table 0")
+          (plan-refuses "R4 rowwise accumulator backend" (changed (cpu) 45 'cuda t) rw rargs "ERR_INVALID_ARG" "invalid ROWWISE_ADAGRAD_MULTI table 0")
+          (plan-refuses "R4 norm gradient backend" (changed (cpu) 11 'cuda t) norm "1 1.0 0 1 11" "ERR_INVALID_ARG" "invalid/mixed/aliased grad")
+          (plan-refuses "R4 Muon state backend" (changed (cpu) 1 'cuda t) mu margs "ERR_INVALID_ARG" "MUON_GNS_MULTI_STEP invalid tensors or state slot (code -7)")
+          (plan-refuses "R4 CPU optimizer state backend" (changed (cpu) 1 'cuda t) "ADAMW_MULTI_STEP" (cat "1 " (hyper) " 0 1 10 11 12 13")
+                        "ERR_INVALID_ARG" "ADAMW_MULTI_STEP validation failed (code=-1 tuple=0)")
+          (plan-refuses "R4 unregistered state handle 10" (wp (gpu) 'unregistered '(10)) mu "10 0.1 0.9 5 1e-7 0 0 1 20 21 22 23 8 8"
+                        "ERR_INVALID_ARG" "not registered")
+          (plan-refuses "R4 read-only rowwise accumulator" (changed (cpu) 45 'ro t) rw rargs "ERR_INVALID_ARG" "invalid ROWWISE_ADAGRAD_MULTI table 0")
+          (plan-refuses "R4 offsets dtype" (changed (cpu) 42 'dtype 0) "EMB_BAG_MULTI" "1 sum 40 41 42 none 44 16 4 -1 4"
+                        "ERR_INVALID_ARG" "invalid EMB_BAG_MULTI table 0")
+          (plan-refuses "R4 paged mapped tensor" (changed (cpu) 203 'mmap t) "PAGED_ATTN_APPEND" pargs "ERR_INVALID_ARG"
+                        "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+          (plan-refuses "R4 gradient overlaps state from left" (changed (cpu) 11 'addr 65532) norm "1 1.0 0 1 11"
+                        "ERR_INVALID_ARG" "invalid/mixed/aliased grad")
+          (plan-replies "R4 Muon NO_ADVANCE permits read/read state alias" (cpu) mu "1 0.1 0.9 5 1e-7 0 65 1 10 1 12 13 8 8" '(ok . "900"))
+          (same "R4 Muon NO_ADVANCE flag reaches driver" (nth 6 (car (only (steps (cdr (plan (cpu) mu "1 0.1 0.9 5 1e-7 0 65 1 10 11 12 13 8 8"))) 'exec))) '(65 1 5 8 8))
+          (refused "R4 Muon CPU grid limit" (m/cuda-multi-step-plan-dispatch huge mu
+                    (append (toks "none 0.1 0.9 1 1e-7 0 0 128") (tuples 128 (toks "w w w w 1 1073741824") 1000 nil)))
+                   "ERR_INVALID_ARG" "MUON_GNS_MULTI_STEP invalid tensors or state slot (code -2)")
+          (plan-refuses "R4 embedding mapping 35" (cpu) "EMB_BAG_MULTI" "1 sum 35 41 42 none 44 16 4 -1 4"
+                        "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+          (plan-refuses "R4 identical paged pools" (cpu) "PAGED_ATTN_APPEND" "208 203 204 200 200 209 210 205 4 2 4 4 4 0.5"
+                        "ERR_PARSE" "bad plan PAGED_ATTN_APPEND (code 7)")
+          (plan-refuses "R4 bit-63 Muon state is checked" (changed (changed (cpu) 1 'addr 9223372036854775808) 1 'dtype 1) mu margs
+                        "ERR_INVALID_ARG" "MUON_GNS_MULTI_STEP invalid tensors or state slot (code -7)")
+          (plan-refuses "R4 negative Muon address is not unsigned" (changed (cpu) 1 'addr -9223372036854775808) mu margs
+                        "ERR_INVALID_ARG" "MUON_GNS_MULTI_STEP invalid tensors or state slot (code -7)")
+          (same "R4 unsigned address bounds" (list (c/span-fits -4 4) (c/span-fits 9223372036854775808 256)
+                                                       (c/span-fits 18446744073709551612 8)) '(nil t nil))
+          (t-mappings)))))))
+
+;; ---- strictness of the mock ----
+
+;; Runs f, which must stop with an error that contains text.
+(def- stops ((text str) (f (fn () any))) -> i64 (!try !dyn)
+  (let ((r (xa-try f)))
+    (progn (must (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) text 0) 0))
+                 (cat "the mock accepted: " text)) 1)))
+
+;; A step with the given verb, module, launches and handles.
+(def- raw ((verb str) (module str) (ls any) (hs any)) -> c/MsStep (c/make-msstep verb module ls nil nil nil hs 0))
+
+;; The mock refuses what the checks above rely on it to refuse.
+(def- t-strict () -> i64 (!try !dyn)
+  (let ((launch (lambda (kernel block args) (list (c/make-mslaunch kernel 1 block 0 args)))) (abi '((desc . 0) (desc . 128) (u32 . 1))))
+    (total
+      (list
+        (stops "lookup of handle 0" (lambda () (c/ms-slot! (cpu) 0)))
+        (stops "poisoned session" (lambda () (c/ms-slot! (wp (cpu) 'poisoned t) 10)))
+        (stops "poisoned session" (lambda () (c/ms-free! (wp (cpu) 'poisoned t) 10)))
+        (stops "not i32" (lambda () (c/ms-i32! (cpu) 10)))
+        (stops "CPU read of a CUDA tensor" (lambda () (c/ms-i32! (cpu) 234)))
+        (stops "CPU session or a dead handle" (lambda () (c/ms-optim-state! (cpu) 1)))
+        (stops "dead handle" (lambda () (c/ms-optim-round! (cpu) 999 0 "adamw")))
+        (stops "bad allocation" (lambda () (c/ms-alloc! (cpu) 3 0 nil)))
+        (stops "free of a dead handle" (lambda () (c/ms-free! (cpu) 999)))
+        (stops "unknown verb" (lambda () (c/ms-execute! (cpu) (raw "NOPE" "" nil nil))))
+        (stops "dead handle in" (lambda () (c/ms-execute! (cpu) (raw "KV_POOL_APPLY" "" nil '(999)))))
+        (stops "wrong module" (lambda () (c/ms-execute! (gpu) (raw "EMB_BAG_MULTI" "" nil '(40)))))
+        (stops "wrong module" (lambda () (c/ms-execute! (cpu) (raw "KV_POOL_APPLY" "cuda-optim" nil '(200)))))
+        (stops "unknown kernel" (lambda () (c/ms-execute! (gpu) (raw "EMB_BAG_MULTI" "plan-ops-multi" (funcall launch "nope" 64 abi) nil))))
+        (stops "outside its module"
+               (lambda () (c/ms-execute! (gpu) (raw "EMB_BAG_MULTI" "plan-muon" (funcall launch "alien_plan_emb_bag_multi_f32" 64 abi) nil))))
+        (stops "wrong block"
+               (lambda () (c/ms-execute! (gpu) (raw "EMB_BAG_MULTI" "plan-ops-multi" (funcall launch "alien_plan_emb_bag_multi_f32" 128 abi) nil))))
+        (stops "wrong argument list"
+               (lambda () (c/ms-execute! (gpu) (raw "EMB_BAG_MULTI" "plan-ops-multi"
+                                                   (funcall launch "alien_plan_emb_bag_multi_f32" 64 (cdr abi)) nil))))))))
+
+;; Runs every group of checks.
+(def xa-cli-main () (!io !try !dyn)
+  (let* ((r4 (fx+ (t-r5) (t-r4)))
+         (n (fx+ r4 (total (append (signatures (kernels))
+                    (append (append (emb-refusals (emb-rows)) (kv-refusals (kv-rows)))
+                      (list (t-table) (t-forms) (t-poison) (t-capture) (t-numbers) (t-adamw) (t-adamw-refusals) (t-norm) (t-muon)
+                            (t-muon-refusals) (t-rwad) (t-emb) (t-geometry) (t-atomic) (t-capacity) (t-kv) (t-linear) (t-paged) (t-strict))))))))
+    (progn (print (cat "PASS cuda_multi_step_test: " (str n) " checks")) t)))
