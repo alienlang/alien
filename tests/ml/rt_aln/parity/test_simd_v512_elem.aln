@@ -1,0 +1,1061 @@
+;;; Pure-Alien C-ABI parity, guard-page, overlap and mutation coverage for simd_v512_elem.als.
+;;; Auto-discovered and linked by tests/ml/run_ml_tests.aln rt_aln (extern-c requires --link-exe).
+;;; Builds and independently IR-verifies -O1/-O2 objects, then runs active and forced-fallback children.
+;;; ALIEN_V512_ELEM_BENCH=1 enables bandwidth timing; short enables the focused latency matrix.
+;;; ALIEN_V512_FAULTS=0 disables planted-fault replay.
+
+(import cpu.thread_pool :as tp)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((p c-str) (f i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (s c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c test-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c get-mask "sched_getaffinity" ((pid i32) (size u64) (mask c-ptr)) -> i32)
+(extern-c set-mask "sched_setaffinity" ((pid i32) (size u64) (mask c-ptr)) -> i32)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; Resolved public kernel entry points.
+(struct Api (binary i64) (unary i64) (rms i64) (overlap i64) (has i64))
+
+;; Stops at the exact violated contract.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_elem: " label))))
+
+;; Executes argv, preserving both streams and requiring success.
+(def- step! ((argv (list str))) -> str (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (= (at r 0) 0) (cat "command failed: " (at r 1) (at r 2)))
+    (cat (at r 1) (at r 2))))
+
+;; Source path is public and relative to the repository root.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd_v512_elem.als")
+
+;; Resolves a mandatory symbol from an opened shared object.
+(def- sym ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name))) (must! (not (= p 0)) (cat "missing " name)) p))
+
+;; Loads the complete public ABI.
+(def- api ((h i64)) -> Api !ffi
+  (make-api (sym h "v512_binary_f32") (sym h "v512_unary_f32") (sym h "v512_fused_add_rmsnorm_f32")
+            (sym h "v512_elem_check_overlap") (sym h "v512_elem_has_avx512")))
+
+;; Invokes the binary kernel without hidden lengths or allocations.
+(def- binary! ((a Api) (op i64) (d i64) (x i64) (b i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (api-binary a) op d x b n))
+
+;; Invokes the unary kernel, converting parameters to the C f32 ABI.
+(def- unary! ((a Api) (op i64) (d i64) (x i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (api-unary a) op d x n lo hi))
+
+;; Invokes the fused row kernel.
+(def- rms! ((a Api) (rows i64) (n i64) (h i64) (y i64) (x i64) (r i64) (w i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f64) -> i64) (api-rms a) rows n h y x r w eps))
+
+;; Invokes the exported unsigned byte-range checker.
+(def- overlap ((a Api) (p int) (pn i64) (q int) (qn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 i64 u64 i64) -> i64) (api-overlap a) p pn q qn))
+
+;; Allocates an exact-size live span, including a non-null address for empty work.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx> n 0) n 1)))) (must! (not (= p 0)) "malloc") p))
+
+;; Frees all owned allocations, using an explicit tail loop rather than an unused map.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Reads the exact f32 bit pattern at element i.
+(def- bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+;; Stores exact IEEE bits through halfword writes, preserving signaling NaNs and signed zeros.
+(def- put-bits! ((p i64) (off i64) (b i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand b 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxshr b 16)) 0)
+
+;; Reads an f32 operand widened exactly to f64.
+(def- val ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes a scalar f32 operand, with one rounding step.
+(def- put! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Absolute f64 difference; NaNs are deliberately not hidden.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Worst-gap fails closed on any NaN, including the accumulator itself.
+(def- worst-gap ((a f64) (b f64)) -> f64
+  (cond
+    ((not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0))
+    ((f64> a b) a)
+    (t b)))
+;; Classifies a NaN bit pattern without floating comparisons or payload changes.
+(def- nan-bits? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+
+;; IEEE min/max oracle: propagate either NaN, and choose the correct signed zero.
+(def- minmax-bits ((x i64) (y i64) (maximum bool)) -> i64
+  (let ((a (f32-bits->f64 x)) (b (f32-bits->f64 y)))
+    (cond ((or (nan-bits? x) (nan-bits? y)) 2143289344)
+          ((f64= a b) (if maximum (fxand x y) (fxor x y)))
+          ((if maximum (f64> a b) (f64< a b)) x)
+          (t y))))
+
+;; Independent f64 binary oracle, rounded once to f32 for the four arithmetic operations.
+(def- binary-ref ((op i64) (x i64) (y i64)) -> i64
+  (let ((a (f32-bits->f64 x)) (b (f32-bits->f64 y)))
+    (cond ((and (fx< op 4) (nan-bits? x)) (fxor x 4194304))
+          ((and (fx< op 4) (nan-bits? y)) (fxor y 4194304))
+          ((fx= op 0) (f64->f32-bits (f64+ a b)))
+          ((fx= op 1) (f64->f32-bits (f64- a b)))
+          ((fx= op 2) (f64->f32-bits (f64* a b)))
+          ((fx= op 3) (f64->f32-bits (f64/ a b)))
+          (t (minmax-bits x y (fx= op 5))))))
+
+;; Independent f64 unary oracle, with exact bit semantics for abs/neg/activation/clamp.
+(def- unary-ref ((op i64) (b i64) (lo f64) (hi f64)) -> f64
+  (let ((x (f32-bits->f64 b)))
+    (cond ((fx= op 0) (f32-bits->f64 (fxand b 2147483647)))
+          ((fx= op 1) (f32-bits->f64 (fxxor b 2147483648)))
+          ((nan-bits? b) (f64/ 0.0 0.0))
+          ((fx= op 2) (if (f64> x 0.0) x 0.0))
+          ((fx= op 3) (if (fx= (fxand b 2147483648) 0) x (f64* lo x)))
+          ((fx= op 4) (f32-bits->f64 (minmax-bits (minmax-bits b (f64->f32-bits lo) t)
+                                                               (f64->f32-bits hi) nil)))
+          ((fx= op 5) (mp/sigmoid x))
+          (t (mp/tanh x)))))
+
+;; Fills nonsymmetric, finite inputs deterministically; special fixtures include all IEEE classes and NaN payloads.
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (special bool)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (if special
+        (put-bits! p (fx* i 4)
+          (nth (fxmod (fx+ i seed) 14)
+            (list 0 2147483648 1065353216 3212836864 1 2147483649 2139095039 4286578687
+                  2139095040 4286578688 2143289345 4290772999 2139095041 1082130432)))
+        (put! p i (f64/ (f64 (fx- (fxmod (fx+ (fx* i 7919) (fx* seed 371)) 4093) 2046)) 137.0)))
+      (fill! p (fx+ i 1) n seed special))))
+
+;; Checks every binary output bit, including quieting the first NaN operand without losing its payload.
+(def- check-binary! ((op i64) (d i64) (x i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((want (binary-ref op (bits x i) (bits b i))) (got (bits d i)))
+      (must! (fx= got want)
+             (cat "binary op=" (str op) " i=" (str i) " got=" (str got) " want=" (str want)))
+      (check-binary! op d x b (fx+ i 1) n))))
+
+;; Checks exact unary operations, and a strict absolute 1e-6 bound for transcendental approximations.
+(def- check-unary! ((op i64) (d i64) (x i64) (i i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((want (unary-ref op (bits x i) lo hi)) (got (val d i))
+           (ok (cond ((fx= op 0) (fx= (bits d i) (fxand (bits x i) 2147483647)))
+                     ((fx= op 1) (fx= (bits d i) (fxxor (bits x i) 2147483648)))
+                     ((not (f64= want want))
+                      (if (fx< op 5) (fx= (bits d i) (if (nan-bits? (bits x i)) 2143289344 (f64->f32-bits want)))
+                          (nan-bits? (bits d i))))
+                     ((fx< op 5) (fx= (bits d i) (f64->f32-bits want)))
+                     (t (f64< (worst-gap 0.0 (absf (f64- got want))) 1.0e-6)))))
+      (must! ok (cat "unary op=" (str op) " i=" (str i) " got=" (str got) " want=" (str want)))
+      (check-unary! op d x (fx+ i 1) n lo hi))))
+
+;; Exercises a single length on exact allocations, unaligned addresses, and exact in-place destinations.
+(def- elem-case! ((a Api) (n i64) (special bool)) -> i64 !ffi
+  (let* ((bytes (fx* n 4)) (x0 (buf (fx+ bytes 4))) (b0 (buf (fx+ bytes 4))) (d0 (buf (fx+ bytes 4)))
+         (x (ffi-ptr-add x0 4)) (b (ffi-ptr-add b0 4)) (d (ffi-ptr-add d0 4)))
+    (fill! x 0 n 0 special)
+    (fill! b 0 n 5 special)
+    (elem-ops! a n x b d 0)
+    (free-all! (list x0 b0 d0))))
+
+;; Explicitly loops over operations so no unused-map effect can erase test execution.
+(def- elem-ops! ((a Api) (n i64) (x i64) (b i64) (d i64) (op i64)) -> i64 !ffi
+  (if (fx>= op 7) 0
+    (progn
+      (if (fx< op 6)
+        (progn
+          (ffi-memset d 255 (fx* n 4))
+          (must! (= (binary! a op d x b n) 0) "binary valid call")
+          (check-binary! op d x b 0 n)
+          (ffi-memcpy d x (fx* n 4))
+          (must! (= (binary! a op d d b n) 0) "binary aliases lhs")
+          (check-binary! op d x b 0 n)
+          (ffi-memcpy d b (fx* n 4))
+          (must! (= (binary! a op d x d n) 0) "binary aliases rhs")
+          (check-binary! op d x b 0 n)) 0)
+      (let ((lo (if (fx= op 3) 0.125 -1.0)) (hi 1.0))
+        (ffi-memset d 255 (fx* n 4))
+        (must! (= (unary! a op d x n lo hi) 0) "unary valid call")
+        (check-unary! op d x 0 n lo hi)
+        (ffi-memcpy d x (fx* n 4))
+        (must! (= (unary! a op d d n lo hi) 0) "unary in-place")
+        (check-unary! op d x 0 n lo hi))
+      (elem-ops! a n x b d (fx+ op 1)))))
+
+;; Sweeps the vector width boundaries and multiple full-vector tails in both IEEE fixture modes.
+(def- elem-sweep! ((a Api) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0 (progn (elem-case! a (car ns) nil) (elem-case! a (car ns) t) (elem-sweep! a (cdr ns)))))
+
+;; Produces the independently rounded residual sums and their f64 sum of squares.
+(def- rms-sum ((x i64) (r i64) (h i64) (i i64) (end i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i end) sum
+    (let* ((b (binary-ref 0 (bits x i) (bits r i))) (v (f32-bits->f64 b)))
+      (put-bits! h (fx* i 4) b)
+      (rms-sum x r h (fx+ i 1) end (f64+ sum (f64* v v))))))
+
+;; Checks h bit-for-bit and normalized y against the f64 row oracle, including NaN/Inf semantics.
+(def- rms-check-row! ((n i64) (h i64) (y i64) (ref i64) (w i64) (o i64) (i i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((j (fx+ o i)) (want (f64* (f64* (val ref j) scale) (val w i))) (got (val y j)))
+      (must! (fx= (bits h j) (bits ref j)) "fused h bits")
+      (must! (if (not (f64= want want)) (nan-bits? (bits y j))
+                (or (f64= got want) (f64< (worst-gap 0.0 (absf (f64- got want))) 1.0e-6)))
+             (cat "fused RMSNorm i=" (str i) " got=" (str got) " want=" (str want)))
+      (rms-check-row! n h y ref w o (fx+ i 1) scale))))
+
+;; Checks one or more rows; aliases h with x only after saving the independent reference.
+(def- rms-rows! ((a Api) (rows i64) (n i64) (x i64) (r i64) (h i64) (y i64) (w i64) (ref i64)
+                 (eps f64) (row i64)) -> i64 !ffi
+  (if (fx>= row rows) 0
+    (let* ((o (fx* row n)) (sum (rms-sum x r ref o (fx+ o n) 0.0))
+           (scale (f64/ 1.0 (f64sqrt (f64+ (f64/ sum (f64 n)) eps)))))
+      (rms-check-row! n h y ref w o 0 scale)
+      (rms-rows! a rows n x r h y w ref eps (fx+ row 1)))))
+
+;; Runs ordinary, extreme and special fused cases against an independent f64 oracle.
+(def- rms-case! ((a Api) (n i64) (mode i64)) -> i64 !ffi
+  (let* ((rows 2) (total (fx* rows n)) (bytes (fx* total 4))
+         (x (buf bytes)) (r (buf bytes)) (h (buf bytes)) (y (buf bytes)) (ref (buf bytes)) (w (buf (fx* n 4)))
+         (eps (if (fx= mode 2) 1.0e-80 1.0e-6)))
+    (fill! x 0 total 3 (fx= mode 3))
+    (fill! r 0 total 4 nil)
+    (weights! w 0 n)
+    (if (or (fx= mode 1) (fx= mode 2))
+      (scale-fixture! x r 0 total (if (fx= mode 1) 1.0e30 1.0e-30)) 0)
+    (must! (= (rms! a rows n h y x r w eps) 0) "fused valid call")
+    (if (fx> n 0) (rms-rows! a rows n x r h y w ref eps 0) 0)
+    (rms-aliases! a rows n x r w ref eps)
+    (free-all! (list x r h y ref w))))
+
+;; Fills bounded weights so the absolute f64-oracle error criterion is meaningful for f32 outputs.
+(def- weights! ((w i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put! w i (f64/ (f64 (fx- (fxmod (fx* i 17) 31) 15)) 16.0))
+                           (weights! w (fx+ i 1) n))))
+
+;; Exercises both exact h/y aliases with both inputs, preserving the independent pre-write oracle.
+(def- rms-aliases! ((a Api) (rows i64) (n i64) (x i64) (r i64) (w i64) (ref i64) (eps f64)) -> i64 !ffi
+  (let* ((bytes (fx* (fx* rows n) 4)) (xc (buf bytes)) (rc (buf bytes)))
+    (ffi-memcpy xc x bytes) (ffi-memcpy rc r bytes)
+    (must! (= (rms! a rows n x r x r w eps) 0) "fused exact input aliases")
+    (if (fx> n 0) (rms-rows! a rows n xc rc x r w ref eps 0) 0)
+    (ffi-memcpy x xc bytes) (ffi-memcpy r rc bytes)
+    (must! (= (rms! a rows n r x x r w eps) 0) "fused swapped input aliases")
+    (if (fx> n 0) (rms-rows! a rows n xc rc r x w ref eps 0) 0)
+    (free-all! (list xc rc))))
+
+;; Scales both residual inputs for overflow and subnormal-sum regression probes.
+(def- scale-fixture! ((x i64) (r i64) (i i64) (n i64) (s f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put! x i (f64* (val x i) s)) (put! r i (f64* (val r i) s))
+                           (scale-fixture! x r (fx+ i 1) n s))))
+
+;; Explicit fused length/magnitude sweep.
+(def- rms-sweep! ((a Api) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (progn (rms-case! a (car ns) 0) (rms-case! a (car ns) 1)
+           (rms-case! a (car ns) 2) (rms-case! a (car ns) 3) (rms-sweep! a (cdr ns)))))
+
+;; Rejects bad arguments before empty work and before any output changes.
+(def- rejected! ((a Api)) -> i64 !ffi
+  (let* ((p (buf 256)) (q (buf 256)) (r (buf 256)) (h (buf 256)) (y (buf 256)) (nan (f64/ 0.0 0.0)))
+    (put! y 0 19.0)
+    (must! (and (= (binary! a -1 y p q 0) -1) (= (binary! a 6 y p q 0) -1)
+                (= (binary! a 0 y p q -1) -1) (= (binary! a 0 y p q 1073741825) -1)
+                (= (binary! a 0 0 p q 0) -1) (= (binary! a 0 y 0 q 0) -1) (= (binary! a 0 y p 0 0) -1)
+                (= (binary! a 0 (ffi-ptr-add p 4) p q 17) -1)) "binary rejected args")
+    (must! (and (= (unary! a -1 y p 0 0.0 0.0) -1) (= (unary! a 7 y p 0 0.0 0.0) -1)
+                (= (unary! a 0 y p -1 0.0 0.0) -1) (= (unary! a 0 y p 1073741825 0.0 0.0) -1)
+                (= (unary! a 0 0 p 0 0.0 0.0) -1) (= (unary! a 0 y 0 0 0.0 0.0) -1)
+                (= (unary! a 3 y p 0 nan 0.0) -1) (= (unary! a 3 y p 0 (f64/ 1.0 0.0) 0.0) -1)
+                (= (unary! a 4 y p 0 2.0 1.0) -1) (= (unary! a 4 y p 0 nan 1.0) -1)
+                (= (unary! a 4 y p 0 -1.0 nan) -1)
+                (= (unary! a 0 (ffi-ptr-add p 4) p 17 0.0 0.0) -1)) "unary rejected args")
+    (must! (and (= (rms! a 0 0 h y p q r -1.0) -1) (= (rms! a 0 0 h y p q r nan) -1)
+                (= (rms! a 0 0 h y p q r (f64/ 1.0 0.0)) -1)
+                (= (rms! a -1 0 h y p q r 0.0) -1) (= (rms! a 0 -1 h y p q r 0.0) -1)
+                (= (rms! a 0 1073741825 h y p q r 0.0) -1)
+                (= (rms! a 1073741825 0 h y p q r 0.0) -1)
+                (= (rms! a 65536 65536 h y p q r 0.0) -1)
+                (= (rms! a 0 0 0 y p q r 0.0) -1) (= (rms! a 0 0 h 0 p q r 0.0) -1)
+                (= (rms! a 0 0 h y 0 q r 0.0) -1) (= (rms! a 0 0 h y p 0 r 0.0) -1)
+                (= (rms! a 0 0 h y p q 0 0.0) -1)
+                (= (rms! a 1 17 h h p q r 0.0) -1)
+                (= (rms! a 1 17 r y p q r 0.0) -1)
+                (= (rms! a 2 17 h r p q r 0.0) -1)
+                (= (rms! a 1 17 (ffi-ptr-add p 4) y p q r 0.0) -1)) "fused rejected args")
+    (must! (f64= (val y 0) 19.0) "invalid calls wrote output")
+    (must! (and (= (overlap a 100 4 104 4) 0) (= (overlap a 100 5 104 4) 1)
+                (= (overlap a (u64- 0 16) 8 (u64- 0 12) 8) 1)
+                (= (overlap a (u64- 0 16) 8 16 8) 0)
+                (= (overlap a (u64- (u64-shl 1 63) 8) 24 (u64+ (u64-shl 1 63) 8) 8) 1)
+                (= (overlap a (u64- 0 4) 8 0 8) -1) (= (overlap a 0 -1 10 1) -1)
+                (= (overlap a 0 0 0 1) 0)) "unsigned overlap")
+    (must! (f64> (worst-gap 0.0 nan) 1.0e6) "worst-gap hid NaN")
+    (free-all! (list p q r h y))))
+
+;; Exercise every output/input pairing for two rows. `p` and `q` overlap, but the other spans are disjoint.
+(def- fused-overlaps! ((a Api) (p i64) (q i64) (w i64) (x i64) (r i64) (h i64) (y i64)) -> i64 !ffi
+  (must! (= (rms! a 2 17 p y q r w 1.0e-6) -1) "overlap fused h/x")
+  (must! (= (rms! a 2 17 p y x q w 1.0e-6) -1) "overlap fused h/res")
+  (must! (= (rms! a 2 17 h p q r w 1.0e-6) -1) "overlap fused y/x")
+  (must! (= (rms! a 2 17 h p x q w 1.0e-6) -1) "overlap fused y/res")
+  (must! (= (rms! a 2 17 p q x r w 1.0e-6) -1) "overlap fused h/y"))
+
+;; Check all alias guards at a multi-element overlap, a last-element overlap, and the disjoint boundary.
+(def- overlap-shifts! ((a Api) (p i64) (x i64) (r i64) (h i64) (y i64) (w i64) (offsets (list i64))) -> i64 !ffi
+  (if (null offsets) 0
+    (let* ((shift (car offsets)) (q (ffi-ptr-add p shift)) (want (if (fx= shift 136) 0 -1)))
+      (must! (= (binary! a 0 q p r 34) want) "overlap binary lhs forward")
+      (must! (= (binary! a 0 p q r 34) want) "overlap binary lhs reverse")
+      (must! (= (binary! a 0 q x p 34) want) "overlap binary rhs forward")
+      (must! (= (binary! a 0 p x q 34) want) "overlap binary rhs reverse")
+      (must! (= (unary! a 1 q p 34 0.0 0.0) want) "overlap unary forward")
+      (must! (= (unary! a 1 p q 34 0.0 0.0) want) "overlap unary reverse")
+      (if (= want -1)
+        (progn (fused-overlaps! a p q w x r h y) (fused-overlaps! a q p w x r h y))
+        (must! (= (rms! a 2 17 p q x r w 1.0e-6) 0) "adjacent fused outputs"))
+      (overlap-shifts! a p x r h y w (cdr offsets)))))
+
+;; Weights are one row long. Test partial overlaps, last elements of either span, and a permitted one-row y alias.
+(def- weight-overlaps! ((a Api) (p i64) (x i64) (r i64) (h i64) (y i64) (offsets (list i64))) -> i64 !ffi
+  (if (null offsets)
+    (must! (= (rms! a 1 17 h p x r p 1.0e-6) 0) "one-row y/weight exact alias")
+    (let ((w (ffi-ptr-add p (car offsets))) (d (ffi-ptr-add p (if (fx= (car offsets) 132) 64 4))))
+      (must! (= (rms! a 2 17 p y x r w 1.0e-6) -1) "overlap fused h/weight forward")
+      (must! (= (rms! a 2 17 h p x r w 1.0e-6) -1) "overlap fused y/weight forward")
+      (must! (= (rms! a 2 17 d y x r p 1.0e-6) -1) "overlap fused h/weight reverse")
+      (must! (= (rms! a 2 17 h d x r p 1.0e-6) -1) "overlap fused y/weight reverse")
+      (must! (= (rms! a 1 17 h p x r d 1.0e-6) -1) "overlap one-row y/weight partial")
+      (weight-overlaps! a p x r h y (cdr offsets)))))
+
+;; Large synthetic ranges exercise unsigned endpoints without allocating or dereferencing the spans.
+(def- overlap-matrix! ((a Api)) -> i64 !ffi
+  (let ((p (buf 272)) (x (buf 136)) (r (buf 136)) (h (buf 136)) (y (buf 136)) (w (buf 68)))
+    (fill! p 0 68 0 nil) (fill! x 0 34 1 nil) (fill! r 0 34 2 nil) (weights! w 0 17)
+    (put! h 33 17.0) (put! y 33 19.0)
+    (overlap-shifts! a p x r h y w (list 4 68 132))
+    (must! (and (f64= (val h 33) 17.0) (f64= (val y 33) 19.0)) "overlap wrote outputs")
+    (overlap-shifts! a p x r h y w (list 136))
+    (weight-overlaps! a p x r h y (list 8 132))
+    (must! (and (= (overlap a 64 4294967304 4294967364 8) 1)
+                (= (overlap a 4294967364 8 64 4294967304) 1)
+                (= (overlap a 64 4294967304 4294967368 8) 0)
+                (= (overlap a 4294967368 8 64 4294967304) 0)
+                (= (overlap a 64 4294967304 (u64- 0 2) 4) -1)
+                (= (overlap a (u64- 0 32) 4294967304 64 8) -1)) "overlap over 2^32 bytes")
+    (must! (and (= (overlap a (u64- 0 2) 4 64 0) -1) (= (overlap a 64 0 (u64- 0 2) 4) -1))
+           "overlap wrap against empty span")
+    (free-all! (list p x r h y w))))
+
+;; Allocates five data/guard page pairs using the host page size, not a hardcoded 4096.
+(def- guards! ((a Api)) -> i64 !ffi
+  (let* ((page (c-sysconf 30)) (len (fx* page 10)) (p (c-mmap 0 len 3 34 -1 0)))
+    (must! (and (fx> page 0) (not (= p -1)) (not (= p 0))) "sysconf/mmap")
+    (protect! p page 0)
+    (guard-sweep! a p page (list 0 1 15 16 17 31 32 33))
+    (must! (= (c-munmap p len) 0) "munmap") 0))
+
+;; Protects each odd page and propagates every system-call error.
+(def- protect! ((p i64) (page i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 5) 0
+    (progn (must! (= (c-mprotect (ffi-ptr-add p (fx* (fx+ (fx* i 2) 1) page)) page 0) 0) "mprotect")
+           (protect! p page (fx+ i 1)))))
+
+;; Places all operands and destinations at data-page ends, so any unmasked tail access faults.
+(def- guard-sweep! ((a Api) (p i64) (page i64) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (let* ((n (car ns)) (bytes (fx* n 4)) (x (ffi-ptr-add p (fx- page bytes)))
+           (b (ffi-ptr-add x (fx* page 2))) (d (ffi-ptr-add x (fx* page 4)))
+           (h (ffi-ptr-add x (fx* page 6))) (w (ffi-ptr-add x (fx* page 8))) (ref (buf bytes)))
+      (fill! x 0 n 3 nil) (fill! b 0 n 4 nil) (weights! w 0 n)
+      (elem-ops! a n x b d 0)
+      (must! (= (rms! a 1 n h d x b w 1.0e-6) 0) "guard fused")
+      (if (fx> n 0) (rms-rows! a 1 n x b h d w ref 1.0e-6 0) 0)
+      (c-free ref)
+      (guard-sweep! a p page (cdr ns)))))
+
+;; Tests both operand orders of opposite signed zeros, which hardware min/max otherwise handle asymmetrically.
+(def- zero-pairs! ((a Api)) -> i64 !ffi
+  (let ((x (buf 132)) (b (buf 132)) (d (buf 132)))
+    (zero-fill! x b 0 33)
+    (elem-ops! a 33 x b d 0)
+    (free-all! (list x b d))))
+
+;; Fills opposite signed-zero pairs using exact bits, without widening through f64.
+(def- zero-fill! ((x i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (put-bits! x (fx* i 4) (if (fx= (fxand i 1) 0) 0 2147483648))
+           (put-bits! b (fx* i 4) (if (fx= (fxand i 1) 0) 2147483648 0))
+           (zero-fill! x b (fx+ i 1) n))))
+
+;; Exercises leaky slopes including zero and negative slopes, and clamp signed-zero/infinite endpoints.
+(def- params! ((a Api)) -> i64 !ffi
+  (let ((x (buf 260)) (d (buf 260)))
+    (fill! x 0 65 0 t)
+    (param-list! a x d 3 (list (list 0.0 0.0) (list -0.0 0.0) (list -2.0 0.0) (list 1.0 0.0) (list 1000.0 0.0)))
+    (param-list! a x d 4 (list (list -0.0 0.0) (list 0.0 -0.0) (list (f64/ -1.0 0.0) (f64/ 1.0 0.0))))
+    (free-all! (list x d))))
+
+;; Checks each parameter pair with exact f32 oracle bits.
+(def- param-list! ((a Api) (x i64) (d i64) (op i64) (ps (list (list f64)))) -> i64 !ffi
+  (if (null ps) 0
+    (let ((lo (car (car ps))) (hi (nth 1 (car ps))))
+      (must! (= (unary! a op d x 65 lo hi) 0) "unary parameter call")
+      (check-unary! op d x 0 65 lo hi)
+      (param-list! a x d op (cdr ps)))))
+
+;; Checks dense transcendental input grids, including saturation and zero neighborhoods.
+(def- dense! ((a Api)) -> i64 !ffi
+  (let* ((n 16001) (x (buf (fx* n 4))) (d (buf (fx* n 4))))
+    (dense-fill! x 0 n)
+    (must! (= (unary! a 5 d x n 0.0 0.0) 0) "dense sigmoid") (check-unary! 5 d x 0 n 0.0 0.0)
+    (must! (= (unary! a 6 d x n 0.0 0.0) 0) "dense tanh") (check-unary! 6 d x 0 n 0.0 0.0)
+    (free-all! (list x d))))
+
+;; Relative tail checks keep a too-shallow sigmoid cutoff from passing an absolute-error test.
+(def- sigmoid-tail! ((d i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (let* ((want (mp/sigmoid (car xs))) (got (val d i)))
+      (must! (f64< (absf (f64- (f64/ got want) 1.0)) 2.0e-6) (cat "sigmoid relative tail lane=" (str i)))
+      (sigmoid-tail! d (cdr xs) (fx+ i 1)))))
+
+;; Compare a full plus masked tail against separate calls, including tiny tanh and flushed sigmoid inputs.
+(def- split! ((a Api) (op i64) (x i64) (whole i64) (part i64)) -> i64 !ffi
+  (must! (= (unary! a op whole x 31 0.0 0.0) 0) "whole activation")
+  (must! (= (unary! a op part x 16 0.0 0.0) 0) "full activation split")
+  (must! (= (unary! a op (ffi-ptr-add part 64) (ffi-ptr-add x 64) 15 0.0 0.0) 0) "tail activation split")
+  (must! (= (c-memcmp whole part 124) 0) (cat "activation split changed bits op=" (str op))))
+
+;; Exercise tiny tails and exact signed zero on either runtime dispatch path.
+(def- activation-regressions! ((a Api)) -> i64 !ffi
+  (let ((x (buf 124)) (whole (buf 124)) (part (buf 124)))
+    (fill! x 0 31 3 nil)
+    (put! x 0 -35.0) (put! x 1 -50.0) (put! x 2 -75.0) (put! x 3 -87.0)
+    (put! x 16 1.0e-17) (put! x 17 -88.0) (put-bits! x 72 2147483648)
+    (put-bits! x 0 2147483648)
+    (must! (= (unary! a 6 whole x 31 0.0 0.0) 0) "tanh zero call")
+    (must! (and (fx= (bits whole 0) 2147483648) (fx= (bits whole 18) 2147483648)) "tanh negative zero sign")
+    (put! x 0 -35.0)
+    (split! a 5 x whole part)
+    (sigmoid-tail! whole (list -35.0 -50.0 -75.0 -87.0) 0)
+    (split! a 6 x whole part)
+    (free-all! (list x whole part))))
+
+;; Builds the dense f32 grid deterministically, independently of the kernel polynomial.
+(def- dense-fill! ((x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put! x i (f64/ (f64 (fx- i 8000)) 400.0)) (dense-fill! x (fx+ i 1) n))))
+
+;; Linux x86 FE_INVALID (1), FE_DIVBYZERO (4) and FE_OVERFLOW (8); inexact/underflow are not targeted.
+(def- fp-mask () -> i64 13)
+
+;; Clear the caller's sticky flags immediately before a kernel call.
+(def- fp-clear! () -> i64 !ffi
+  (must! (fx= (clear-fp (fp-mask)) 0) "feclearexcept failed"))
+
+;; Capture flags before running the numerical oracle, whose own arithmetic may set flags.
+(def- fp-check! ((rc i64) (label str)) -> i64 !ffi
+  (let ((flags (test-fp (fp-mask))))
+    (must! (and (fx= rc 0) (fx= flags 0)) (cat "fenv " label ": rc=" (str rc) " flags=" (str flags)))))
+
+;; Verify both NaN signs in a full vector and a tail, testing both orders for binary min/max.
+(def- fp-nans! ((a Api) (x i64) (b i64) (d i64) (op i64)) -> i64 !ffi
+  (if (fx> op 6) 0
+    (let ((label (cat "qNaN unary " (str op))))
+      (fp-clear!)
+      (fp-check! (unary! a op d x 17 0.0 1.0) label)
+      (must! (and (fx= (bits d 0) 2143289344) (fx= (bits d 16) 2143289344)) label)
+      (if (or (fx= op 4) (fx= op 5))
+        (let ((bin (cat "qNaN binary " (str op))))
+          (fp-clear!) (fp-check! (binary! a op d x b 17) bin)
+          (must! (and (fx= (bits d 0) 2143289344) (fx= (bits d 16) 2143289344)) bin)
+          (fp-clear!) (fp-check! (binary! a op d b x 17) bin)
+          (must! (and (fx= (bits d 0) 2143289344) (fx= (bits d 16) 2143289344)) bin)) 0)
+      (fp-nans! a x b d (fx+ op 1)))))
+
+;; Probe the guarded RMS reduction at register width, in a full block, or only in the last lane.
+(def- fp-rms! ((a Api) (x i64) (b i64) (d i64) (h i64) (w i64) (ref i64) (n i64) (i i64)) -> i64 !ffi
+  (put! x i 1.0e20)
+  (fp-clear!)
+  (fp-check! (rms! a 1 n h d x b w 1.0e-6) (cat "fused square n=" (str n) " i=" (str i)))
+  (rms-rows! a 1 n x b h d w ref 1.0e-6 0)
+  (put! x i 2.0))
+
+;; A tiny nonzero row with eps=0 must retry in f64 before taking a reciprocal of a rounded-to-zero sum.
+(def- fp-tiny-rms! ((a Api) (x i64) (b i64) (d i64) (h i64) (w i64) (ref i64) (n i64)) -> i64 !ffi
+  (fp-clear!)
+  (fp-check! (rms! a 1 n h d x b w 0.0) "fused tiny row, zero epsilon")
+  (rms-rows! a 1 n x b h d w ref 0.0 0))
+
+;; For |h| constant and eps=0, every normalized result has the magnitude of the weight.
+(def- fp-scale-rms! ((a Api) (x i64) (r i64) (h i64) (y i64) (w i64) (n i64)
+                    (mag i64) (weight f64) (label str)) -> i64 !ffi
+  (fp-scale-fill! x r w 0 n mag weight)
+  (fp-clear!)
+  (fp-check! (rms! a 1 n h y x r w 0.0) label)
+  (fp-scale-check! x h y 0 n weight label))
+
+;; Preserve the bit patterns of subnormals and FLT_MAX through fixture initialization.
+(def- fp-scale-fill! ((x i64) (r i64) (w i64) (i i64) (n i64) (mag i64) (weight f64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn
+      (put-bits! x (fx* i 4) (if (fx= (fxand i 1) 0) mag (fxor mag 2147483648)))
+      (put! r i 0.0) (put! w i weight)
+      (fp-scale-fill! x r w (fx+ i 1) n mag weight))))
+
+;; Check the whole row with relative error, rejecting NaN and infinity even for a large expected result.
+(def- fp-scale-check! ((x i64) (h i64) (y i64) (i i64) (n i64) (w f64) (label str)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((want (if (fx= (fxand i 1) 0) w (f64- 0.0 w))))
+      (must! (and (fx= (bits h i) (bits x i)) (f64< (absf (f64- (f64/ (val y i) want) 1.0)) 1.0e-6)) label)
+      (fp-scale-check! x h y (fx+ i 1) n w label))))
+
+;; Zero padding includes -0 + -0, opposite-signed zeros, and exact cancellation of nonzero inputs.
+(def- zero-rms-fill! ((x i64) (r i64) (w i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((j (fxand i 3)))
+      (put-bits! x (fx* i 4) (nth j '(0 2147483648 2147483648 1065353216)))
+      (put-bits! r (fx* i 4) (nth j '(0 2147483648 0 3212836864)))
+      (put! w i (if (fx< j 2) -0.75 0.75))
+      (zero-rms-fill! x r w (fx+ i 1) n))))
+
+;; Verify both output signs bit-for-bit; numerical equality alone would miss a sign regression.
+(def- zero-rms-bits! ((h i64) (y i64) (i i64) (n i64) (label str)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((j (fxand i 3)))
+      (must! (and (fx= (bits h i) (if (fx= j 1) 2147483648 0))
+                  (fx= (bits y i) (if (fx= j 0) 2147483648 0))) label)
+      (zero-rms-bits! h y (fx+ i 1) n label))))
+
+;; Include a tiny positive epsilon for which a scaled f32 inverse RMS would overflow.
+(def- zero-rms! ((a Api) (n i64)) -> i64 !ffi
+  (let* ((bytes (fx* n 4)) (x (buf bytes)) (r (buf bytes)) (w (buf bytes)) (h (buf bytes)) (y (buf bytes))
+         (label (cat "fused exact zero n=" (str n))))
+    (zero-rms-fill! x r w 0 n)
+    (ffi-memset h 255 bytes) (ffi-memset y 255 bytes)
+    (fp-clear!)
+    (fp-check! (rms! a 1 n h y x r w 1.0e-280) label)
+    (zero-rms-bits! h y 0 n label)
+    (free-all! (list x r w h y))))
+
+;; Exercise exception regressions before oracles can change the sticky flags.
+(def- fp-regressions! ((a Api)) -> i64 !ffi
+  (let ((x (buf 132)) (b (buf 132)) (d (buf 132)) (h (buf 132)) (w (buf 132)) (ref (buf 132)))
+    (fill! x 0 33 3 nil) (fill! b 0 33 1 nil)
+    (fp-clear!)
+    (fp-check! (binary! a 3 d x b 17) "inactive divisor tail")
+    (check-binary! 3 d x b 0 17)
+    (put-bits! x 0 2139095040) (put-bits! x 64 2139095040)
+    (fp-clear!)
+    (fp-check! (unary! a 3 d x 17 0.0 0.0) "leaky positive infinity times zero")
+    (check-unary! 3 d x 0 17 0.0 0.0)
+    (put! x 0 3.0e38) (put! x 16 3.0e38)
+    (fp-clear!)
+    (fp-check! (unary! a 3 d x 17 1000.0 0.0) "leaky nonnegative overflow")
+    (check-unary! 3 d x 0 17 1000.0 0.0)
+    (put-bits! x 0 2143289345) (put-bits! x 64 4290772999)
+    (fp-nans! a x b d 2)
+    (weights! w 0 33)
+    (put-bits! w 4 2143289345)
+    (fp-clear!)
+    (fp-check! (rms! a 1 33 h d x b w 1.0e-6) "qNaN fused input/weight")
+    (rms-rows! a 1 33 x b h d w ref 1.0e-6 0)
+    (put! x 0 2.0) (put! x 16 2.0) (put! w 1 1.0)
+    (fp-rms! a x b d h w ref 16 0)
+    (fp-rms! a x b d h w ref 33 0)
+    (fp-rms! a x b d h w ref 33 32)
+    (scale-fixture! x b 0 33 1.0e-30)
+    (fp-tiny-rms! a x b d h w ref 16)
+    (fp-tiny-rms! a x b d h w ref 33)
+    (fp-scale-rms! a x b h d w 16 1065353216 1.0e25 "fused large weight n=16")
+    (fp-scale-rms! a x b h d w 33 1065353216 1.0e25 "fused large weight n=33")
+    (fp-scale-rms! a x b h d w 16 2139095039 1.0 "fused +/-FLT_MAX n=16")
+    (fp-scale-rms! a x b h d w 33 2139095039 1.0 "fused +/-FLT_MAX n=33")
+    (fp-scale-rms! a x b h d w 16 (f64->f32-bits 1.0e-38) 1.0 "fused 1e-38 n=16")
+    (fp-scale-rms! a x b h d w 33 (f64->f32-bits 1.0e-38) 1.0 "fused 1e-38 n=33")
+    (free-all! (list x b d h w ref))))
+
+;; Read the libc environment used by the kernel, preserving an empty value versus no entry.
+(def- override () -> (? str) !ffi
+  (let ((p (c-getenv "ALIEN_NO_AVX512"))) (if (= p 0) nil (ffi-read-cstr p 1048576))))
+
+;; Set or clear the dispatch override in the libc environment.
+(def- put-override! ((value (? str))) -> i64 !ffi
+  (if (null value) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" value 1)))
+
+;; Opens the shared object without calling its once-only CPU probe.
+(def- open! ((so str)) -> i64 !ffi
+  (let ((h (c-dlopen so 2))) (must! (not (= h 0)) (cat "dlopen " so)) h))
+
+;; Reads and initializes the object's cached dispatch result.
+(def- has-wide? ((a Api)) -> bool !ffi
+  (fx= (call-c-fn (c-fn () -> i64) (api-has a)) 1))
+
+;; Initialize an independent object's dispatch cache under a scoped override, then restore it exactly.
+(def- select-mode! ((a Api) (value (? str))) -> bool !ffi
+  (let* ((prior (override)) (set (put-override! value)) (wide (has-wide? a)) (restore (put-override! prior)))
+    (must! (and (fx= set 0) (fx= restore 0) (equal (override) prior)) "exact environment restoration")
+    wide))
+
+;; Runs all accuracy checks against one freshly loaded library.
+(def- check-library! ((so str)) -> i64 (!ffi !io)
+  (let* ((h (open! so)) (a (api h)) (off (equal (override) "1")) (wide (has-wide? a)))
+    (must! (not (and off wide)) "active/fallback CPU dispatch")
+    (if (not (or off wide)) (print "[SKIP] v512 elementwise: CPU/OS does not support the required AVX-512 state") 0)
+    (rejected! a)
+    (overlap-matrix! a)
+    (fp-regressions! a)
+    (activation-regressions! a)
+    (elem-sweep! a (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 1025))
+    (zero-pairs! a)
+    (params! a)
+    (dense! a)
+    (zero-rms! a 16) (zero-rms! a 65536)
+    (rms-sweep! a (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 1025 8193))
+    (guards! a)
+    (must! (= (c-dlclose h) 0) "dlclose")
+    (print (cat "[PASS] v512 elementwise " (if wide "AVX-512" "fallback") ": fenv flags=0, parity, overlaps and guards"))
+    0))
+
+;; Compiles and binds an object to its machine IR at the selected optimization level, then links a closed shared object.
+(def- compile! ((alien str) (linker str) (src str) (stem str) (opt str)) -> str (!exec !io)
+  (let ((obj (cat stem ".o")) (mir (cat stem ".mir")) (so (cat stem ".so"))
+        (irv (or (sh/getenv "ALIEN_IR_VERIFY_BIN") "build/alien-ir-verify")))
+    (print (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+                       "--ir-verify-bin" irv "--out-obj" obj "--emit-mir" mir)))
+    (print (step! (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj)))
+    (step! (list linker "-shared" "-z" "defs" obj "-o" so))
+    so))
+
+;; Runs an isolated accuracy child with exact exit-status and printed-marker checks.
+(def- child! ((so str) (off bool) (wide bool)) -> i64 (!exec !io)
+  (let* ((env (if off (list "env" "ALIEN_NO_AVX512=1") (list "env" "-u" "ALIEN_NO_AVX512")))
+         (out (step! (append env (list (cat "ALIEN_V512_SO=" so) (car (sys-argv))))))
+         (expected
+           (cond
+             (off (not (s/contains out "[SKIP]")))
+             (wide (not (s/contains out "[SKIP]")))
+             (t (s/starts-with out "[SKIP] ")))))
+    (must! (and expected (s/contains out (cat "[PASS] v512 elementwise " (if (and wide (not off)) "AVX-512" "fallback") ":")))
+           "accuracy child missing result")
+    (print (s/trim out))
+    0))
+
+;; Source mutations each change exactly one production property and must compile before the oracle catches them.
+(def- faults () -> (list (list str))
+  (list
+    (list "add" "(v512-add-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))" "(v512-sub-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))")
+    (list "sub" "(v512-sub-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))" "(v512-add-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))")
+    (list "mul" "(v512-mul-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))" "(v512-add-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))")
+    (list "div" "(v512-div-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))" "(v512-mul-f32 (v512-loadu-f32 a i) (v512-loadu-f32 b i))")
+    (list "tail" "(v512-mask-storeu-f32! k dst i (v512-add-f32" "(v512-mask-storeu-f32! 1 dst i (v512-add-f32")
+    (list "min-NaN" "(qnan_bits i32x16 (v512-set1-i32 0x7fc00000))" "(qnan_bits i32x16 (v512-set1-i32 0))")
+    (list "max-zero" "(v512-and-i512 (v512-cast-f32->i512 (v512-max-f32 a0 b0))" "(v512-or-i512 (v512-cast-f32->i512 (v512-max-f32 a0 b0))")
+    (list "abs" "(mask i32x16 (v512-set1-i32 0x7fffffff))" "(mask i32x16 (v512-set1-i32 0xffffffff))")
+    (list "neg" "(mask i32x16 (v512-set1-i32 0x80000000))" "(mask i32x16 (v512-set1-i32 0))")
+    (list "relu" "(v512-max-f32 v0 zero_f)" "(v512-min-f32 v0 zero_f)")
+    (list "clamp" "(vlo f32x16 (v512-cast-i512->f32 (v512-set1-i32 lo_bits)))" "(vlo f32x16 (v512-cast-i512->f32 (v512-set1-i32 hi_bits)))")
+    (list "sigmoid" "(one_f f32x16 (v512-set1-f32 1.0))" "(one_f f32x16 (v512-set1-f32 2.0))")
+    (list "unsigned-overlap" "(and (u< a_addr b_end) (u< b_addr a_end))" "(and (< a_addr b_end) (< b_addr a_end))")
+    (list "argument-op" "(< op 0) (> op 5)" "(< op 0) (> op 6)")
+    (list "argument-null" "(= (ptr-addr dst) 0) (= (ptr-addr a) 0)" "(= (ptr-addr dst) 0) (= (ptr-addr dst) 0)")
+    (list "epsilon" "(= (f64-ge eps 0.0) 0)" "(= (f64-ge eps -2.0) 0)")
+    (list "leaky-slope" "(vslope f32x16 (v512-cast-i512->f32 (v512-set1-i32 slope_bits)))" "(vslope f32x16 (v512-set1-f32 1.0))")
+    (list "tanh" "(z f32x16 (v512-mul-f32 (v512-set1-f32 -2.0)" "(z f32x16 (v512-mul-f32 (v512-set1-f32 -1.0)")
+    (list "rms-denominator" "(f64/ sum (i64->f64 n))" "(f64/ sum (i64->f64 (+ n 1)))")
+    (list "residual" "(v512-add-f32 (v512-loadu-f32 x idx) (v512-loadu-f32 res idx))"
+                     "(v512-sub-f32 (v512-loadu-f32 x idx) (v512-loadu-f32 res idx))")
+    (list "division-tail-exception" "(v512-div-f32 (v512-maskz-loadu-f32 k a i) divisor)"
+                                    "(v512-div-f32 (v512-maskz-loadu-f32 k a i) (v512-maskz-loadu-f32 k b i))"
+                                    "fenv inactive divisor tail")
+    (list "leaky-positive-exception" "(v512-mul-f32 neg vslope)" "(v512-mul-f32 vx vslope)"
+                                     "fenv leaky positive infinity times zero")
+    (list "qnan-compare-exception" "(v512-max-f32 v0 zero_f)" "(v512-max-f32 vx zero_f)"
+                                   "fenv qNaN unary 2")
+    (list "fused-register-square-exception" "(v512-mul-f32 safe safe)" "(v512-mul-f32 vh vh)" "fenv fused square n=16")
+    (list "fused-block-square-exception" "(v512-fmadd-f32 safe safe s)" "(v512-fmadd-f32 vh vh s)" "fenv fused square n=33")
+    (list "binary-rhs-overlap" "(= (call-leaf v512-ok-alias (ptr-addr dst) (ptr-addr b) nbytes) 0)" "(= 1 0)"
+                                "overlap binary rhs forward")
+    (list "unary-reverse-overlap" "(if (= (call-leaf v512-ok-alias (ptr-addr dst) (ptr-addr x) (* n 4)) 0)"
+                                   "(if (and (u< (ptr-addr x) (ptr-addr dst)) (= (call-leaf v512-ok-alias (ptr-addr dst) (ptr-addr x) (* n 4)) 0))"
+                                   "overlap unary reverse")
+    (list "fused-y-x-overlap" "(= (call-leaf v512-ok-alias ya xa bytes) 0)" "(= 1 0)" "overlap fused y/x")
+    (list "fused-y-res-overlap" "(= (call-leaf v512-ok-alias ya ra bytes) 0)" "(= 1 0)" "overlap fused y/res")
+    (list "fused-h-res-overlap" "(= (call-leaf v512-ok-alias ha ra bytes) 0)" "(= 1 0)" "overlap fused h/res")
+    (list "fused-output-last-row" "(= (call-leaf v512-ok-disjoint ya bytes ha bytes) 0)"
+                                   "(= (call-leaf v512-ok-disjoint ya wbytes ha wbytes) 0)" "overlap fused h/y")
+    (list "fused-weight-last-row" "(and (> rows 1) (= (call-leaf v512-ok-disjoint ya bytes wa wbytes) 0))"
+                                  "(and (> rows 1) (= (call-leaf v512-ok-disjoint ya wbytes wa wbytes) 0))"
+                                  "overlap fused y/weight forward")
+    (list "fused-weight-reverse" "(= (call-leaf v512-ok-disjoint ha bytes wa wbytes) 0)"
+                                 "(and (not (u< wa ha)) (= (call-leaf v512-ok-disjoint ha bytes wa wbytes) 0))"
+                                 "overlap fused h/weight reverse")
+    (list "overlap-truncated-span" "(a_end u64 (+ a_addr a_bytes))"
+                                   "(a_end u64 (+ a_addr (bit-and a_bytes 0xffffffff)))" "overlap over 2^32 bytes")
+    (list "overlap-wrap-against-empty" "(if (or (u< a_end a_addr) (u< b_end b_addr))"
+                                       "(if (and (> a_bytes 0) (> b_bytes 0) (or (u< a_end a_addr) (u< b_end b_addr)))"
+                                       "overlap wrap against empty span")))
+
+;; Applies one checked, first-occurrence replacement without altering the tracked production source.
+(def- mutate ((src str) (old str) (new str)) -> str
+  (let ((i (string-find src old 0)))
+    (must! (fx>= i 0) (cat "missing fault target " old))
+    (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))))
+
+;; Requires a named numerical/contract failure from a successfully compiled and independently verified mutant.
+(def- fault-child! ((so str) (f (list str)) (off bool)) -> i64 (!exec !io)
+  (let* ((cmd (list "env" (cat "ALIEN_V512_SO=" so) (cat "ALIEN_NO_AVX512=" (if off "1" "0")) (car (sys-argv))))
+         (r (sh/exec-cmd cmd "")) (output (cat (at r 1) (at r 2)))
+         (label (if (fx= (length f) 4) (nth 3 f) "")))
+    (must! (and (not (= (at r 0) 0)) (s/contains output (cat "test_simd_v512_elem: " label)))
+           (cat "uncaught planted fault " (car f) ": " output))
+    (print (cat "[PASS] caught planted fault " (car f) (if off " fallback: " " AVX-512: ")
+                (car (s/split-lines (s/trim output))))) 0))
+
+;; Replay overlap mutants on both dispatch arms; arithmetic SIMD mutants require the wide arm.
+(def- fault-sweep! ((alien str) (linker str) (dir str) (src str) (fs (list (list str))) (i i64)) -> i64 (!exec !io !fs)
+  (if (null fs) i
+    (let* ((f (car fs)) (stem (cat dir "/fault" (str i))) (path (cat stem ".als")))
+      (write-file path (mutate src (nth 1 f) (nth 2 f)))
+      (let ((so (compile! alien linker path stem "-O2")))
+        (fault-child! so f nil)
+        (if (s/contains (car f) "overlap") (fault-child! so f t) 0)
+        (if (or (equal (car f) "fused-output-last-row") (equal (car f) "fused-weight-last-row")
+                (equal (car f) "fused-weight-reverse")) (fault-child! so f t) 0))
+      (fault-sweep! alien linker dir src (cdr fs) (fx+ i 1)))))
+
+;; M3 regressions are replayed independently from the earlier ABI and fenv mutants.
+(def- review-faults () -> (list (list str))
+  (list
+    (list "sigmoid-tail" "(v512-set1-f32 -88.0) neg_x" "(v512-set1-f32 -30.0) neg_x" "sigmoid relative tail")
+    (list "tanh-negative-zero-wide" "(v512-or-i512 (v512-cast-f32->i512 mag) sgn)"
+          "(v512-or-i512 (v512-cast-f32->i512 mag) (v512-and-i512 sgn (v512-cast-f32->i512 (v512-sub-f32 (v512-setzero-f32) mag))))"
+          "tanh negative zero sign")
+    (list "tanh-negative-zero-fallback" "(bit-or (f32->bits (f64->f32 m)) sgn)"
+          "(if (= (f64-eq m 0.0) 1) 0 (bit-or (f32->bits (f64->f32 m)) sgn))" "tanh negative zero sign")
+    (list "fused-large-weight-register" "(< top 0x53800000)" "(= 1 1)" "fenv fused large weight n=16")
+    (list "fused-large-weight-block" "(if (and (< top 0x53800000) (= (f64-ge sum 1.0e-24) 1) (= (f64-lt sum 1.298074214633707e33) 1))\n      (let ((r"
+          "(if (and (= (f64-ge sum 1.0e-24) 1) (= (f64-lt sum 1.298074214633707e33) 1))\n      (let ((r"
+          "fenv fused large weight n=33")
+    (list "sigmoid-split" "((= op 5) (return (call-leaf v512-un-sigmoid dst x n)))"
+          "((and (= op 5) (< n 16)) (return (call-leaf v512-un-scalar op dst x n p0 p1)))\n      ((= op 5) (return (call-leaf v512-un-sigmoid dst x n)))"
+          "activation split changed bits op=5")
+    (list "tanh-split" "(else (return (call-leaf v512-un-tanh dst x n)))"
+          "((< n 16) (return (call-leaf v512-un-scalar op dst x n p0 p1)))\n      (else (return (call-leaf v512-un-tanh dst x n)))"
+          "activation split changed bits op=6")))
+
+;; Arm-specific mutants must fail their precise assertion, not just crash or refuse to build.
+(def- review-faults! ((alien str) (linker str) (dir str) (src str) (fs (list (list str)))) -> i64 (!exec !io !fs)
+  (if (null fs) 0
+    (let* ((f (car fs)) (stem (cat dir "/" (car f))) (path (cat stem ".als")))
+      (write-file path (mutate src (nth 1 f) (nth 2 f)))
+      (fault-child! (compile! alien linker path stem "-O2") f (equal (car f) "tanh-negative-zero-fallback"))
+      (review-faults! alien linker dir src (cdr fs)))))
+
+;; Only the disposable zero-path canary runs this isolated case.
+(def- zero-probe! ((so str) (n i64)) -> i64 (!ffi !io)
+  (let ((h (open! so)))
+    (must! (has-wide? (api h)) "zero probe requires AVX-512")
+    (zero-rms! (api h) n)
+    (must! (= (c-dlclose h) 0) "close zero probe")
+    (print "[PASS] exact-zero dispatch canary") 0))
+
+;; A scalar retry is numerically indistinguishable on exact zero. Poison the slow store only in
+;; disposable copies, prove each fast arm avoids it, then reintroduce the retry and require failure.
+(def- zero-retry-fault! ((alien str) (linker str) (dir str) (src str)) -> i64 (!exec !io !fs)
+  (let* ((canary (mutate src "(put-f32! y idx out)" "(put-f32! y idx 1.0)")) (stem (cat dir "/zero-canary"))
+         (path (cat stem ".als")))
+    (write-file path canary)
+    (let ((so (compile! alien linker path stem "-O2")))
+      (zero-retry-width! alien linker stem canary so 16 "(f64-eq sum 0.0)" "(f64-eq sum -1.0)")
+      (zero-retry-width! alien linker stem canary so 65536 "(= (f64->bits sum) 0x8000000000000000)" "(= 1 0)"))))
+
+;; Check the same instrumented code before and after the one-property mutation, at each width.
+(def- zero-retry-width! ((alien str) (linker str) (stem str) (src str) (control str) (n i64) (old str) (new str))
+  -> i64 (!exec !io !fs)
+  (let* ((base (cat stem (str n))) (path (cat base ".als"))
+         (cmd (list "env" "-u" "ALIEN_NO_AVX512" (cat "ALIEN_V512_ZERO_PROBE=" (str n))))
+         (out (step! (append cmd (list (cat "ALIEN_V512_SO=" control) (car (sys-argv)))))))
+    (must! (equal (s/trim out) "[PASS] exact-zero dispatch canary") "zero canary control")
+    (write-file path (mutate src old new))
+    (let* ((so (compile! alien linker path base "-O2"))
+           (res (sh/exec-cmd (append cmd (list (cat "ALIEN_V512_SO=" so) (car (sys-argv)))) ""))
+           (err (cat (at res 1) (at res 2))) (label (cat "fused exact zero n=" (str n))))
+      (must! (and (not (= (at res 0) 0)) (s/contains err (cat "test_simd_v512_elem: " label))) (cat "uncaught zero retry: " err))
+      (print (cat "[PASS] caught planted fault zero-retry AVX-512: " (car (s/split-lines (s/trim err)))))) 0))
+
+;; A benchmark job owns disjoint worker slices and one read-only weight row.
+(struct Bench (job i64) (n i64) (row i64) (width i64) (x i64) (r i64) (h i64) (y i64) (w i64))
+
+;; Initializes signed inputs once. Each row has constant |x+res| and independent reference values.
+(def- bench-fill! ((x i64) (r i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((pos (fx= (fxand i 1) 0)))
+      (put! x i (if pos 1.5 -1.5)) (put! r i (if pos 0.5 -0.5))
+      (bench-fill! x r (fx+ i 1) n))))
+
+;; Initializes the shared read-only weight row.
+(def- bench-weights! ((w i64) (i i64)) -> i64 !ffi
+  (if (fx= i 0) 0 (progn (put! w (fx- i 1) 0.75) (bench-weights! w (fx- i 1)))))
+
+;; Allocates a benchmark fixture with one shared weight row.
+(def- bench-new! ((n i64) (width i64) (row i64)) -> Bench !ffi
+  (let* ((total (fx* n width)) (nb (fx* total 4))
+         (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf (fx* row 4))) (job (buf 80)))
+    (bench-fill! x r 0 total)
+    (bench-weights! w row)
+    (make-bench job n row width x r h y w)))
+
+;; Times only the public kernel, using one batch to amortize the worker dispatch.
+(def- bench-loop! ((f i64) (op i64) (n i64) (row i64) (x i64) (r i64) (h i64) (y i64) (w i64) (rep i64)) -> i64 !ffi
+  (if (fx= rep 0) 1
+    (let ((rc (cond
+                ((fx= op 0) (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) f 0 y x r n))
+                ((fx= op 1) (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) f 0 y x n 0.0 0.0))
+                (t (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f64) -> i64)
+                              f (fx/ n row) row h y x r w 1.0e-6)))))
+      (if (fx= rc 0) (bench-loop! f op n row x r h y w (fx- rep 1)) 0))))
+
+;; Worker callback runs on Alien OS-thread actors, taking exactly one disjoint slice.
+(def- bench-worker ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let* ((n (ffi-read-i64-fx job 16)) (off (fx* 4 (fx* lo n))))
+    (if (not (fx= hi (fx+ lo 1))) 0
+      (bench-loop! (ffi-read-i64-fx job 0) (ffi-read-i64-fx job 8) n (ffi-read-i64-fx job 24)
+                   (ffi-ptr-add (ffi-read-i64-fx job 32) off) (ffi-ptr-add (ffi-read-i64-fx job 40) off)
+                   (ffi-ptr-add (ffi-read-i64-fx job 48) off) (ffi-ptr-add (ffi-read-i64-fx job 56) off)
+                   (ffi-read-i64-fx job 64) (ffi-read-i64-fx job 72)))))
+
+;; Publishes the fixed job fields before dispatch and verifies the exact worker count.
+(def- bench-call! ((b Bench) (pool tp/CpuPool) (a Api) (op i64) (rep i64)) -> i64 (!actors !dyn !try !io !ffi)
+  (let ((job (bench-job b)) (width (bench-width b)))
+    (ffi-write-i64 job 0 (cond ((fx= op 0) (api-binary a)) ((fx= op 1) (api-unary a)) (t (api-rms a))))
+    (ffi-write-i64 job 8 op) (ffi-write-i64 job 16 (bench-n b)) (ffi-write-i64 job 24 (bench-row b))
+    (ffi-write-i64 job 32 (bench-x b)) (ffi-write-i64 job 40 (bench-r b)) (ffi-write-i64 job 48 (bench-h b))
+    (ffi-write-i64 job 56 (bench-y b)) (ffi-write-i64 job 64 (bench-w b)) (ffi-write-i64 job 72 rep)
+    (let* ((entry (ffi-callback bench-worker ((lo i64) (hi i64) (job c-ptr)) -> i64))
+           (start (sys-time-ns)) (r (tp/cpu-parallel-for-c! pool width 1 entry job)) (ns (fx- (sys-time-ns) start)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) width) (fx> ns 0)) "benchmark worker count/status/time")
+      ns)))
+
+;; Verify every worker's complete output against independent constants before starting either timed arm.
+(def- bench-check! ((b Bench) (op i64) (i i64) (n i64) (scale f64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let* ((h (if (fx= (fxand i 1) 0) 2.0 -2.0))
+           (v (val (bench-y b) i))
+           (ok (cond ((fx= op 0) (f64= v h)) ((fx= op 1) (f64= v 1.5))
+                     (t (and (f64= (val (bench-h b) i) h) (f64< (absf (f64- v (f64* h scale))) 1.0e-6))))))
+      (if ok (bench-check! b op (fx+ i 1) n scale) (error (cat "benchmark output mismatch at " (str i)))))))
+
+;; Warm the arm, checking outputs after poisoning both destinations to rule out unwritten lanes.
+(def- bench-warm! ((b Bench) (pool tp/CpuPool) (a Api) (op i64)) -> i64 (!actors !dyn !try !io !ffi)
+  (let* ((n (fx* (bench-n b) (bench-width b))) (nb (fx* 4 n)))
+    (ffi-memset (bench-y b) 255 nb) (ffi-memset (bench-h b) 255 nb)
+    (bench-call! b pool a op 1)
+    (bench-check! b op 0 n (f64/ 0.75 (f64sqrt (f64+ 4.0 1.0e-6))))))
+
+;; Bounded insertion sort for the five samples in each arm.
+(def- ns-insert ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ns-insert x (cdr xs)))))
+
+;; Alternate which arm runs first to limit drift; return medians and raw ranges for both.
+(def- bench-samples! ((b Bench) (pool tp/CpuPool) (wide Api) (slow Api) (op i64) (rep i64)
+                     (round i64) (as (list i64)) (bs (list i64))) -> (pair (list i64) (list i64)) (!actors !dyn !try !io !ffi)
+  (if (fx= round 5) (cons as bs)
+    (let* ((early (if (fx= (fxand round 1) 1) (bench-call! b pool slow op rep) 0))
+           (a (bench-call! b pool wide op rep)) (c (if (fx> early 0) early (bench-call! b pool slow op rep))))
+      (bench-samples! b pool wide slow op rep (fx+ round 1) (ns-insert a as) (ns-insert c bs)))))
+
+;; Useful bytes/element count named buffers once, not actual DRAM traffic or reduction rereads.
+(def- bench-case! ((b Bench) (pool tp/CpuPool) (wide Api) (slow Api) (op i64) (affinity str)) -> i64 (!actors !dyn !try !io !ffi)
+  (bench-warm! b pool wide op) (bench-warm! b pool slow op)
+  (let* ((n (bench-n b)) (width (bench-width b)) (rep (if (fx< n 2048) 20000 20))
+         (work (f64 (fx* (nth op '(12 8 20)) (fx* n (fx* rep width)))))
+         (samples (bench-samples! b pool wide slow op rep 0 nil nil))
+         (wn (f64 (nth 2 (car samples)))) (sn (f64 (nth 2 (cdr samples)))))
+    (print (cat "BENCH " (nth op '("add" "abs" "fused_rmsnorm")) " " (str width) "T n/thread=" (str n)
+                (if (fx= op 2) (cat " rows/thread=" (str (fx/ n (bench-row b))) " n/row=" (str (bench-row b))) "")
+                " reps=" (str rep) " " affinity " checked median5 speedup=" (str (f64/ sn wn)) "x"
+                (if (and (fx= op 2) (fx< n 10)) " shared-scalar-dispatch=" " AVX-512=")
+                (str (f64/ work wn)) " GB/s forced-scalar=" (str (f64/ work sn)) " GB/s"
+                " elapsed-ns(sorted)=" (str (list (car samples) (cdr samples))))) 0))
+
+;; Benchmarks all three operations on the same fixture, then releases it.
+(def- bench-size! ((n i64) (width i64) (pool tp/CpuPool) (wide Api) (slow Api) (affinity str)) -> i64 (!actors !dyn !try !io !ffi)
+  (let ((b (bench-new! n width (if (fx< n 2048) n 2048))))
+    (bench-case! b pool wide slow 0 affinity)
+    (bench-case! b pool wide slow 1 affinity)
+    (bench-case! b pool wide slow 2 affinity)
+    (free-all! (list (bench-job b) (bench-x b) (bench-r b) (bench-h b) (bench-y b) (bench-w b)))))
+
+;; Select the first n permitted CPUs and store the exact requested mask for readback.
+(def- first-cpus! ((from i64) (to i64) (i i64) (left i64)) -> bool !ffi
+  (cond ((fx= left 0) t)
+        ((fx= i 8192) nil)
+        (t (let* ((p (fxshr i 3)) (bit (fxshl 1 (fxand i 7))))
+             (if (fx= (fxand (ffi-read-u8 from p) bit) 0) (first-cpus! from to (fx+ i 1) left)
+               (progn (ffi-write-u8 to p (fxor (ffi-read-u8 to p) bit)) (first-cpus! from to (fx+ i 1) (fx- left 1))))))))
+
+;; Apply and verify the mask before pool creation so every worker inherits the same restriction.
+;; A no-op or unavailable affinity API falls back to the inherited mask instead of skipping timing.
+(def- pin! ((saved i64) (cpus i64) (actual i64) (width i64)) -> str !ffi
+  (ffi-memset cpus 0 1024) (ffi-memset actual 0 1024)
+  (if (and (fx= (get-mask 0 1024 saved) 0) (first-cpus! saved cpus 0 width) (fx= (set-mask 0 1024 cpus) 0))
+    (if (and (fx= (get-mask 0 1024 actual) 0) (fx= (c-memcmp cpus actual 1024) 0))
+      "pinned-cpuset"
+      (progn (set-mask 0 1024 saved) "unpinned"))
+    "unpinned"))
+
+;; One pool per width; setup and validation are outside all measured batches.
+(def- bench-width! ((width i64) (wide Api) (slow Api)) -> i64 (!actors !dyn !try !io !ffi)
+  (let* ((saved (buf 1024)) (cpus (buf 1024)) (actual (buf 1024))
+         (affinity (pin! saved cpus actual width)) (pool (tp/cpu-pool-create width)))
+    (must! (fx= (tp/cpu-pool-threads pool) width) "benchmark pool width")
+    (if (fx= width 1)
+      (progn (bench-size! 1 width pool wide slow affinity) (bench-size! 15 width pool wide slow affinity)
+             (bench-size! 16 width pool wide slow affinity) (bench-size! 17 width pool wide slow affinity)
+             (bench-size! 31 width pool wide slow affinity) (bench-size! 32 width pool wide slow affinity)
+             (bench-size! 33 width pool wide slow affinity)) 0)
+    (bench-size! 1048576 width pool wide slow affinity)
+    (must! (fx= (tp/cpu-pool-destroy! pool) (fx- width 1)) "benchmark pool shutdown")
+    (if (equal affinity "pinned-cpuset") (must! (fx= (set-mask 0 1024 saved) 0) "restore CPU affinity") 0)
+    (free-all! (list saved cpus actual))))
+
+;; Report the first CPU model and flags from procfs, retaining the kernel's literal flag names.
+(def- cpu-field ((lines (list str)) (prefix str)) -> str
+  (cond ((null lines) (cat prefix ": unavailable")) ((s/starts-with (car lines) prefix) (car lines))
+        (t (cpu-field (cdr lines) prefix))))
+
+;; Load separately linked copies so their once-only dispatch caches can hold opposite results.
+(def- benchmark! ((linker str) (stem str)) -> i64 (!exec !actors !dyn !try !io !ffi !fs-ro)
+  (let* ((scalar (cat stem "-scalar.so"))
+         (_ (step! (list linker "-shared" "-z" "defs" (cat stem ".o") "-o" scalar)))
+         (h (open! (cat stem ".so"))) (hs (open! scalar)) (wide (api h)) (slow (api hs))
+         (cpu (s/split-lines (read-file "/proc/cpuinfo"))))
+    (must! (and (select-mode! wide nil) (not (select-mode! slow "1"))) "benchmark dispatch selection")
+    (print (cat "BENCH CPU " (cpu-field cpu "model name")))
+    (print (cat "BENCH CPU " (cpu-field cpu "flags")))
+    (print "BENCH kernel flags: x86-64-linux -O2 --allow-fp-simd --verify-ir; add=12 abs=8 fused=20 useful bytes/f32 element (weight counted logically per row; no reduction rereads or cache effects counted)")
+    (bench-width! 1 wide slow) (bench-width! 8 wide slow)
+    (must! (and (fx= (c-dlclose hs) 0) (fx= (c-dlclose h) 0)) "close benchmark libraries")))
+
+;; Execute one batch against the public ABI without a worker pool or allocation in the timing loop.
+(def- latency-loop! ((f i64) (op i64) (n i64) (x i64) (r i64) (h i64) (y i64) (w i64) (rep i64)) -> i64 !ffi
+  (if (fx= rep 0) 0
+    (let ((rc (cond
+                ((fx= op 0) (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) f 4 y x r n))
+                ((fx= op 1) (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f64) -> i64)
+                                       f 1 n h y x r w 1.0e-6))
+                (t (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) f op y x n -0.75 0.75)))))
+      (if (fx= rc 0) (latency-loop! f op n x r h y w (fx- rep 1)) rc))))
+
+;; Count elapsed time first, then check the batch status outside the timed interval.
+(def- latency-batch! ((b Bench) (a Api) (op i64) (rep i64)) -> i64 (!ffi !io)
+  (let* ((f (cond ((fx= op 0) (api-binary a)) ((fx= op 1) (api-rms a)) (t (api-unary a))))
+         (start (sys-time-ns))
+         (rc (latency-loop! f op (bench-n b) (bench-x b) (bench-r b) (bench-h b) (bench-y b) (bench-w b) rep))
+         (elapsed (fx- (sys-time-ns) start)))
+    (must! (and (fx= rc 0) (fx> elapsed 0)) "latency batch status/time") elapsed))
+
+;; Alternate execution order and retain every sample so the range is visible alongside the median.
+(def- latency-samples! ((b Bench) (wide Api) (slow Api) (op i64) (rep i64)
+                       (round i64) (as (list i64)) (bs (list i64))) -> (pair (list i64) (list i64)) (!ffi !io)
+  (if (fx= round 5) (cons as bs)
+    (let* ((early (if (fx= (fxand round 1) 1) (latency-batch! b slow op rep) 0))
+           (a (latency-batch! b wide op rep)) (c (if (fx> early 0) early (latency-batch! b slow op rep))))
+      (latency-samples! b wide slow op rep (fx+ round 1) (ns-insert a as) (ns-insert c bs)))))
+
+;; Verify the actual timing fixture after poisoning outputs, including both signs on zero rows.
+(def- latency-check! ((b Bench) (a Api) (op i64) (zero bool)) -> i64 (!ffi !io)
+  (let* ((n (bench-n b)) (x (bench-x b)) (r (bench-r b)) (h (bench-h b)) (y (bench-y b)))
+    (ffi-memset h 255 (fx* n 4)) (ffi-memset y 255 (fx* n 4))
+    (latency-batch! b a op 1)
+    (cond ((fx= op 0) (check-binary! 4 y x r 0 n))
+          ((and (fx= op 1) zero)
+           (must! (and (fx= (c-memcmp x h (fx* n 4)) 0) (fx= (c-memcmp x y (fx* n 4)) 0)) "zero timing fixture"))
+          ((fx= op 1) (bench-check! b 2 0 n (f64/ 0.75 (f64sqrt (f64+ 4.0 1.0e-6)))))
+          (t (check-unary! op y x 0 n -0.75 0.75)))))
+
+;; Measure one cache-warm fixture at a time, with matching inputs, aliases and epsilon in both arms.
+(def- latency-case! ((wide Api) (slow Api) (name str) (op i64) (n i64) (zero bool) (affinity str)) -> i64 (!ffi !io)
+  (let* ((b (bench-new! n 1 n)) (rep (if (fx> n 2048) 200 150000)))
+    (if zero
+      (progn (ffi-memset (bench-x b) 0 (fx* n 4)) (ffi-memset (bench-r b) 0 (fx* n 4))) 0)
+    (latency-check! b wide op zero) (latency-check! b slow op zero)
+    (latency-batch! b wide op (fx/ rep 4)) (latency-batch! b slow op (fx/ rep 4))
+    (let* ((samples (latency-samples! b wide slow op rep 0 nil nil))
+           (va (f64 (nth 2 (car samples)))) (vb (f64 (nth 2 (cdr samples)))))
+      (print (cat "LATENCY " name " n=" (str n) " " affinity " speedup=" (str (f64/ vb va)) "x"
+                  " AVX-512=" (str (f64/ va (f64 rep))) " ns fallback=" (str (f64/ vb (f64 rep))) " ns"
+                  " batch-ns(sorted)=" (str (list (car samples) (cdr samples))))))
+    (free-all! (list (bench-job b) (bench-x b) (bench-r b) (bench-h b) (bench-y b) (bench-w b)))))
+
+;; Measure narrow activations and short/long fused rows on a verified one-CPU mask.
+(def- latency! ((linker str) (stem str)) -> i64 (!exec !io !ffi)
+  (let* ((scalar (cat stem "-latency-scalar.so"))
+         (_ (step! (list linker "-shared" "-z" "defs" (cat stem ".o") "-o" scalar)))
+         (h (open! (cat stem ".so"))) (hs (open! scalar)) (wide (api h)) (slow (api hs))
+         (saved (buf 1024)) (cpus (buf 1024)) (actual (buf 1024)) (affinity (pin! saved cpus actual 1)))
+    (must! (and (select-mode! wide nil) (not (select-mode! slow "1"))) "latency dispatch selection")
+    (latency-case! wide slow "sigmoid" 5 15 nil affinity)
+    (latency-case! wide slow "tanh" 6 15 nil affinity)
+    (latency-case! wide slow "clamp" 4 15 nil affinity)
+    (latency-case! wide slow "min" 0 15 nil affinity)
+    (latency-case! wide slow "RMSNorm-normal" 1 16 nil affinity)
+    (latency-case! wide slow "RMSNorm-zero" 1 16 t affinity)
+    (latency-case! wide slow "RMSNorm-normal" 1 65536 nil affinity)
+    (latency-case! wide slow "RMSNorm-zero" 1 65536 t affinity)
+    (if (equal affinity "pinned-cpuset") (must! (fx= (set-mask 0 1024 saved) 0) "restore CPU affinity") 0)
+    (must! (and (fx= (c-dlclose hs) 0) (fx= (c-dlclose h) 0)) "close latency libraries")
+    (free-all! (list saved cpus actual))))
+
+;; Probes fresh hardware state with the override cleared, then restores the caller's exact value.
+(def- hardware! ((so str)) -> bool !ffi
+  (let* ((h (open! so)) (wide (select-mode! (api h) nil)))
+    (must! (fx= (c-dlclose h) 0) "close hardware probe") wide))
+
+;; Runs the full two-mode build matrix, planted faults and optional live bandwidth measurements.
+(def- suite! ((alien str) (linker str) (dir str)) -> i64 (!exec !io !ffi !fs !fs-ro !try !actors !dyn)
+  (let* ((o1 (cat dir "/o1")) (o2 (cat dir "/o2"))
+         (s1 (compile! alien linker (source) o1 "-O1")) (s2 (compile! alien linker (source) o2 "-O2"))
+         (wide (hardware! s2)))
+    (child! s1 nil wide) (child! s1 t wide)
+    (if wide (child! s2 nil wide) 0)
+    (child! s2 t wide)
+    (if (and wide (not (equal (sh/getenv "ALIEN_V512_FAULTS") "0")))
+      (let ((caught (fault-sweep! alien linker dir (read-file (source)) (faults) 0)))
+        (print (cat "[PASS] planted faults caught " (str caught) "/" (str (length (faults)))))
+        (let ((src (read-file (source))))
+          (review-faults! alien linker dir src (review-faults))
+          (zero-retry-fault! alien linker dir src))
+        (print "[PASS] review fault groups caught 5/5")) 0)
+    (if wide
+      (let ((mode (sh/getenv "ALIEN_V512_ELEM_BENCH")))
+        (cond ((equal mode "1") (benchmark! linker o2))
+              ((equal mode "short") (latency! linker o2))
+              (t 0))) 0)
+    (print (if wide "[PASS] simd_v512_elem ALL PASS" "[PASS] simd_v512_elem scalar checks passed")) 0))
+
+;; Runner auto-discovery entry; accuracy-only children avoid recursive builds and mutation runs.
+(def main () -> i64 (!exec !io !ffi !fs !fs-ro !try !actors !dyn)
+  (let ((so (sh/getenv "ALIEN_V512_SO")) (alien (or (sh/getenv "ALIEN") "build/alien")) (linker (sh/which "ld"))
+        (probe (sh/getenv "ALIEN_V512_ZERO_PROBE")))
+    (cond ((and (stringp so) (equal probe "16")) (zero-probe! so 16))
+          ((and (stringp so) (equal probe "65536")) (zero-probe! so 65536))
+          ((stringp so) (check-library! so))
+          ((null linker) (print "[SKIP-SUITE] simd_v512_elem: ELF linker not found") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_elem: compiler not found") 0)
+          (t (sh/with-temp-dir "v512-elem" (lambda ((dir str)) -> i64 (suite! alien linker dir)))))))
