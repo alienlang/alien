@@ -2881,12 +2881,12 @@
 ;; for two new parts. The table is data rather than a cond, so
 ;; check-part-cuts can see a merge that keeps two entries for one section.
 (def- part-cut-table () -> (list (pair str (list i64)))
-  (list (cons "cpu" '(0 23 34 48 58))
+  (list (cons "cpu" '(0 20 31 45 55))
         (cons "pure_gpu" '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 56 57 63 64 66 67 69 71))))
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 5) ("pure_gpu" . 26) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3) ("rt_aln" . 4)))
+  '(("cpu" . 5) ("pure_gpu" . 26) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 4) ("rt_aln" . 4)))
 
 ;; How many rows of table name base.
 (def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
@@ -3184,7 +3184,6 @@
              ("OSS Wave 4B GPU TBE Philox-4x32-10 SR suite (m18_w4b)" "recsys/embedding_tables" "m18_w4b_gpu_tbe_sr_test" passed)
              ("FlashAttention, XFORM and CUDA start-up traces against the C reference (host compiler only)" raw
               ("tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln" "--quick") "M18_FLASH_XFORM_TRACE_OK")
-             ("Wave 5 DLPack validation and overlap planner leaves (m18_wave5)" "ffi/host_leaves" "m18_wave5_dlpack_fs_test" ok)
              ("Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" "runtime_leaves" "m18_w8d_nccl_tp_ep_fs_test" ok)
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)
              ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)
@@ -3197,38 +3196,43 @@
          (jobs (append (build-pgpu-jobs repo-dir specs nil) (list fsm-job)))
          (half (fx/ (sh/nproc) 2))
          (width (cond ((or (fx> (at tally 5) 1) (fx< half 2)) 1) ((fx> half 4) 4) (t half))))
+    (if (fx= (at tally 4) 0)
+      (print (cat "[INFO] pure_gpu: m18_wave5_dlpack_fs_test now runs via "
+                  "`make test-ml-serve` and `make test-ml-vulkan`"))
+      nil)
     (fold-par-markers (sh/run-parallel width (part-slice jobs "pure_gpu" (at tally 4) (at tally 5))) tally)))
 
-;; Run AlienTrain-GPU host whitebox, Pure-Alien control-plane tests, and ext/ml pinned async DMA mock tests.
-(def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+;; Run AlienTrain-GPU compiled Pure-Alien control-plane tests and the Shard-10 CI coverage guard.
+;; Shard 10 targets (test-ml-train, test-ml-dw-gpu, test-moe) already run test-pinned-async-lt,
+;; ext/ml/train c11-check/host-whitebox/arena-layout, m37, m38, and m39 with identical flags;
+;; ci_ml_shard_coverage_test verifies those targets remain active in the same CI workflow.
+(def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let ((modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2))))
+    (print (cat "[INFO] train: pinned async DMA, host whitebox, arena-layout, and m37/m38/m39 "
+                "now run via `make test-ml-train`, `make test-ml-dw-gpu`, and `make test-moe`"))
     (->> tally
-      (run-marker-check repo-dir "ext/ml test-pinned-async-lt (mock CUDA pinned async DMA)"
-        (list "make" "-C" "ext/ml" "test-pinned-async-lt") nil "[ALL PASS] ext/ml pinned async DMA")
-      (run-marker-check repo-dir "ext/ml/train c11-check + host-whitebox (production guards)"
-        (list "make" "-C" "ext/ml/train" "c11-check" "host-whitebox") nil "[ALL PASS] AlienTrain-GPU host whitebox")
       (run-modes-entry repo-dir alien "test_pure_aln" "ext/ml/train/test_pure_aln.aln"
         (list "--strict-types") "xa-cli-main" "[ALL PASS]" modes)
-      (run-alien-checks repo-dir
-        (ml-alien-specs
-          ("at_arena_layout_test (672-byte training arena bundle and plan leaves)" "llm" "at_arena_layout_test" ok)
-          ("m37_train_cuda_pure_aln_test (Pure-Alien PTX 7.8/8.5 + 32-export C11 ABI)" "llm" "m37_train_cuda_pure_aln_test" ok)
-          ("m39_moe_cuda_pure_aln_test (Pure-Alien MoE PTX 7.4/8.5 + 12-export C11 ABI)" "llm" "m39_moe_cuda_pure_aln_test" ok)
-          ("m38_dw_gpu_cuda_pure_aln_test (Pure-Alien DW-GPU PTX 7.8/8.5 + 46-export C11 ABI)" "llm" "m38_dw_gpu_cuda_pure_aln_test" ok))))))
+      (run-marker-check repo-dir
+        "ci_ml_shard_coverage_test (Shard-10 CI coverage guard for deduplicated checks)"
+        (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools/ci"
+              "tests/ml/ci_ml_shard_coverage_test.aln")
+        nil "CI_ML_SHARD_COVERAGE_OK"))))
 
-;; Runs the AlienServe public-ABI host suite (libalien_serve_cuda.so + strict mock libcuda, native + Valgrind), the ACR
-;; HTTP / SSE E2E suite, the CPU-only PTX gates and M40.
+;; Runs the CPU-only AlienServe PTX gates, M40, TP4 scheduler, and QDecode checks.
+;; Shard 10 test-ml-serve already runs ext/ml/serve test-host and alien_serve_e2e_test (--acr -O2);
+;; --full mode still exercises alien_serve_e2e_test at -O1 which Shard 10 does not run.
 (def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
-  (let* ((tbase (sh/getenv-or "TMPDIR" "/tmp"))
-         (bdir (cat tbase "/as_host_build_" (str (sys-time-ns))))
-         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
-         (t2 (->> tally
-               (run-marker-check repo-dir
-                 "alien_serve_host_test (public C ABI on libalien_serve_cuda.so + mock libcuda, native + Valgrind)"
-                 (list "sh" "-c" (cat "trap 'rm -rf " bdir "' EXIT; make -C ext/ml/serve BUILD_DIR=" bdir " test-host"))
-                 nil "[PASS] alien_serve_host_test:")
+  (let* ((modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
+         (_info (if (fx= (at tally 4) 0)
+                  (print (cat "[INFO] serve: ext/ml/serve test-host and -O2 alien_serve_e2e_test "
+                              "now run via `make test-ml-serve`"))
+                  nil))
+         (t1 (if (ml-fast-p)
+               tally
                (run-modes repo-dir alien "alien_serve_e2e_test" "tests/ml/llm/alien_serve_e2e_test.aln"
-                 (list "--acr") "ALIEN_SERVE_E2E_PASSED" modes)
+                 (list "--acr") "ALIEN_SERVE_E2E_PASSED" (list 'o1) tally)))
+         (t2 (->> t1
                (run-alien-checks repo-dir
                  (ml-alien-specs
                    ("AlienServe structured setup and TP signaling PTX" "llm" "m40_serve_ptx_setup_test" "ALIEN_SERVE_PTX_SETUP_PASSED")
@@ -3432,11 +3436,11 @@
         "  --jobs N         Workers for cpu/rt_aln (1..32, capped at 16 at runtime; default 8 cpu, min(4,nproc) rt_aln)"
         "  --section NAME   Run section NAME; same as naming it last, but may come before other flags"
         "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full; adds rt_aln when tests exist)"
-        "  SECTION_a, _b..  Part of cpu (5), m0, m2a, m8, serve, train, pure_gpu or rt_aln; SECTION runs all parts"
+        "  SECTION_a, _b..  Part of cpu (5), m0, m2a, m8, serve (4), pure_gpu or rt_aln; SECTION runs all parts"
         "  cpu_fuzz         Run the standalone ISA and sanitizer fuzz matrix"
         "  rt_aln           Auto-discover tests/ml/rt_aln/ suites (max 1 subdir deep; test_*, *_test, *_suite; ;;; Runner: alien-run)"
-        "  serve            Run AlienServe CPU host test (mock CUDA + k_sample_rows) and real-engine ACR E2E suite"
-        "  train            Run AlienTrain-GPU host whitebox, Pure-Alien control-plane, and ext/ml pinned async DMA tests"
+        "  serve            AlienServe PTX/M40/TP4/QDecode (+ -O1 E2E in --full; host & -O2 E2E: `make test-ml-serve`)"
+        "  train            AlienTrain control-plane + CI guard (host/DMA/m37-39: `make test-ml-train`/`dw-gpu`/`moe`)"
         "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)"
         "  m68              Portable Flash-HSTU Typed Alien-S numerical and C-ABI regressions"
         "  m70              CPU_ISTFT_F64 window energy, seam and extended-range Typed Alien-S kernels"

@@ -1,0 +1,567 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/ci
+;;; tests/ml/ci_ml_shard_coverage_test.aln -- Fail-closed CI shard-10 coverage guard for PR-17C.
+;;;
+;;; Verifies that every duplicate check removed from tests/ml/run_ml_tests.aln (cpu_a / pure_gpu)
+;;; is actively executed by Shard 10 in .github/workflows/multi-target.yml within the same CI run:
+;;;   1. Uses tools/ci/ci_coverage.aln (`parse-ci-invoked-targets`) AND verifies `linux-domain-suites`
+;;;      and its shard-dispatch step have no conditional `if:` guard (e.g. `if: matrix.shard != 10`).
+;;;   2. Parses root Makefile and sub-Makefiles with continuation joining, unquoted `#` comment
+;;;      stripping, ignore-error `-` prefix rejection, `if ... fi` depth filtering (rejecting
+;;;      conditionally skipped checks), unquoted `||` fallback rejection (e.g. `|| true`),
+;;;      dry-run `make -n` / `--check-only` rejection, and exact flag checks (`--run main`).
+
+(import ci_coverage :as ci)
+(import str :as s)
+
+;; Abort with a clear message when ok is nil.
+(def- chk! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ci_ml_shard_coverage_test FAIL: " label))))
+
+;; Strip trailing `\r` from a line (CRLF safety).
+(def- strip-cr ((ln str)) -> str
+  (let ((n (len ln)))
+    (if (and (fx> n 0) (fx= (byte ln (fx- n 1)) 13)) (sub ln 0 (fx- n 1)) ln)))
+
+;; True when byte b is horizontal whitespace (space or tab).
+(def- hws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+;; Find first unquoted `#` comment index (at start of word/statement), or len(s) if absent.
+(def- shell-comment-pos ((s str) (i i64) (n i64) (q i64) (word-start bool)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte s i)))
+      (cond
+        ((fx= q 0)
+         (cond
+           ((and word-start (fx= b 35)) i)
+           ((or (fx= b 34) (fx= b 39)) (shell-comment-pos s (fx+ i 1) n b nil))
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (shell-comment-pos s (fx+ i 2) n 0 nil))
+           ((or (hws-p b) (fx= b 59) (fx= b 38) (fx= b 124) (fx= b 10))
+            (shell-comment-pos s (fx+ i 1) n 0 t))
+           (t (shell-comment-pos s (fx+ i 1) n 0 nil))))
+        ((fx= q 39) (shell-comment-pos s (fx+ i 1) n (if (fx= b 39) 0 39) nil))
+        (t
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (shell-comment-pos s (fx+ i 2) n 34 nil))
+           ((fx= b 34) (shell-comment-pos s (fx+ i 1) n 0 nil))
+           (t (shell-comment-pos s (fx+ i 1) n 34 nil))))))))
+
+;; Inspect leading Makefile recipe prefix bytes (`\t`, ` `, `@`, `+`, `-`).
+;; Returns `""` if the recipe line carries an ignore-error `-` prefix; otherwise returns the body.
+(def- strip-strict-recipe-pfx ((s str) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 45) "")
+        ((or (hws-p b) (fx= b 64) (fx= b 43)) (strip-strict-recipe-pfx s (fx+ i 1) n))
+        (t (sub s i n))))))
+
+;; Strip unquoted shell `#...` comment from a single line.
+(def- strip-shell-comment ((s str)) -> str
+  (let ((p (shell-comment-pos s 0 (len s) 0 t)))
+    (if (fx< p (len s)) (sub s 0 p) s)))
+
+;; True when string s contains an unquoted `||` operator (error-suppressing fallback).
+(def- has-unquoted-or-loop ((s str) (i i64) (n i64) (q i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((b (byte s i)))
+      (cond
+        ((fx= q 0)
+         (cond
+           ((or (fx= b 34) (fx= b 39)) (has-unquoted-or-loop s (fx+ i 1) n b))
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (has-unquoted-or-loop s (fx+ i 2) n 0))
+           ((and (fx= b 124) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124)) t)
+           (t (has-unquoted-or-loop s (fx+ i 1) n 0))))
+        ((fx= q 39) (has-unquoted-or-loop s (fx+ i 1) n (if (fx= b 39) 0 39)))
+        (t
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (has-unquoted-or-loop s (fx+ i 2) n 34))
+           ((fx= b 34) (has-unquoted-or-loop s (fx+ i 1) n 0))
+           (t (has-unquoted-or-loop s (fx+ i 1) n 34))))))))
+
+;; Join backslash-continued Makefile lines into logical lines.
+(def- join-continuations ((lines (list str)) (cur str) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse (if (fx> (len cur) 0) (cons cur acc) acc))
+    (let* ((ln (strip-cr (car lines)))
+           (n (len ln))
+           (cont (and (fx> n 0) (fx= (byte ln (fx- n 1)) 92)))
+           (piece (if cont (sub ln 0 (fx- n 1)) ln))
+           (merged (if (fx> (len cur) 0) (cat cur " " piece) piece)))
+      (if cont
+        (join-continuations (cdr lines) merged acc)
+        (join-continuations (cdr lines) "" (cons merged acc))))))
+
+;; Split a string on horizontal whitespace into tokens (preserving quotes inside tokens).
+(def- split-ws-loop ((s str) (i i64) (n i64) (tok-start i64) (q i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx>= tok-start 0) (cons (sub s tok-start n) acc) acc))
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx= q 0) (hws-p b))
+         (if (fx>= tok-start 0)
+           (split-ws-loop s (fx+ i 1) n -1 0 (cons (sub s tok-start i) acc))
+           (split-ws-loop s (fx+ i 1) n -1 0 acc)))
+        ((and (fx= q 0) (or (fx= b 34) (fx= b 39)))
+         (split-ws-loop s (fx+ i 1) n (if (fx>= tok-start 0) tok-start i) b acc))
+        ((and (fx= q 39) (fx= b 39))
+         (split-ws-loop s (fx+ i 1) n tok-start 0 acc))
+        ((and (fx= q 34) (fx= b 92) (fx< (fx+ i 1) n))
+         (split-ws-loop s (fx+ i 2) n tok-start 34 acc))
+        ((and (fx= q 34) (fx= b 34))
+         (split-ws-loop s (fx+ i 1) n tok-start 0 acc))
+        (t
+         (split-ws-loop s (fx+ i 1) n (if (fx>= tok-start 0) tok-start i) q acc))))))
+
+;; Tokenize a shell command segment on horizontal whitespace while respecting quotes.
+(def- split-ws ((s str)) -> (list str) (split-ws-loop s 0 (len s) -1 0 nil))
+
+;; Strip outer matching single or double quotes from one token.
+(def- unquote-tok ((tok str)) -> str
+  (let ((n (len tok)))
+    (if (and (fx>= n 2)
+             (or (and (fx= (byte tok 0) 34) (fx= (byte tok (fx- n 1)) 34))
+                 (and (fx= (byte tok 0) 39) (fx= (byte tok (fx- n 1)) 39))))
+      (sub tok 1 (fx- n 1))
+      tok)))
+
+;; True when string list xs contains exact string want.
+(def- list-has-str ((xs (list str)) (want str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) want) t)
+    (t (list-has-str (cdr xs) want))))
+
+;; True when consecutive tokens (a b) appear in xs.
+(def- list-has-pair-p ((xs (list str)) (a str) (b str)) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((and (equal (car xs) a) (equal (cadr xs) b)) t)
+    (t (list-has-pair-p (cdr xs) a b))))
+
+;; Check whether a non-tab Makefile line defines `target:` (exact target name, not a variable assignment).
+(def- rule-matches-target-p ((ln str) (target str)) -> bool
+  (let* ((clean (strip-shell-comment ln))
+         (cidx (s/index-of clean ":")))
+    (if (fx<= cidx 0)
+      nil
+      (let ((lhs (sub clean 0 cidx)))
+        (if (or (s/contains lhs "=")
+                (and (fx< (fx+ cidx 1) (len clean)) (fx= (byte clean (fx+ cidx 1)) 61)))
+          nil
+          (list-has-str (split-ws lhs) target))))))
+
+;; Collect cleaned tab-indented recipe lines following a matched rule header until the next non-recipe line.
+;; Drops ignore-error `-` recipe lines and safely skips empty or whitespace-only lines.
+(def- take-recipe-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (tr (s/trim ln)))
+      (cond
+        ((fx= (len tr) 0) (take-recipe-lines (cdr lines) acc))
+        ((fx= (byte ln 0) 9)
+         (let* ((body (strip-strict-recipe-pfx ln 0 (len ln)))
+                (cl (s/trim (strip-shell-comment body))))
+           (take-recipe-lines (cdr lines) (if (fx> (len cl) 0) (cons cl acc) acc))))
+        ((fx= (byte tr 0) 35) (take-recipe-lines (cdr lines) acc))
+        (t (reverse acc))))))
+
+;; Scan logical Makefile lines for exact `target:` rule and return its cleaned recipe lines.
+;; Skips `define ... endef` blocks so macro templates cannot spoof a rule.
+(def- scan-mk-target ((ls (list str)) (target str) (in-def bool)) -> (list str)
+  (if (null ls)
+    (error (cat "ci_ml_shard_coverage_test FAIL: missing Makefile target " target ":"))
+    (let* ((ln (car ls))
+           (tr (s/trim (strip-shell-comment ln))))
+      (cond
+        (in-def (scan-mk-target (cdr ls) target (not (equal tr "endef"))))
+        ((or (s/starts-with tr "define ") (s/starts-with tr "override define "))
+         (scan-mk-target (cdr ls) target t))
+        ((and (fx> (len ln) 0)
+              (not (fx= (byte ln 0) 9))
+              (rule-matches-target-p ln target))
+         (take-recipe-lines (cdr ls) nil))
+        (t (scan-mk-target (cdr ls) target nil))))))
+
+;; Split a cleaned recipe string into shell statements on `;`, `&&`, single `|`, and `\n` outside quotes.
+;; Intentionally does NOT split on `||` so statements with an error-suppressing `||` stay intact and get rejected.
+(def- split-stmts-loop ((s str) (i i64) (n i64) (st i64) (q i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (let ((tail (s/trim (sub s st n))))
+      (reverse (if (fx> (len tail) 0) (cons tail acc) acc)))
+    (let ((b (byte s i)))
+      (cond
+        ((fx= q 0)
+         (cond
+           ((or (fx= b 34) (fx= b 39)) (split-stmts-loop s (fx+ i 1) n st b acc))
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (split-stmts-loop s (fx+ i 2) n st 0 acc))
+           ((or (fx= b 59) (fx= b 10))
+            (let* ((seg (s/trim (sub s st i)))
+                   (acc1 (if (fx> (len seg) 0) (cons seg acc) acc)))
+              (split-stmts-loop s (fx+ i 1) n (fx+ i 1) 0 acc1)))
+           ((and (fx= b 38) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 38))
+            (let* ((seg (s/trim (sub s st i)))
+                   (acc1 (if (fx> (len seg) 0) (cons seg acc) acc)))
+              (split-stmts-loop s (fx+ i 2) n (fx+ i 2) 0 acc1)))
+           ((and (fx= b 124) (not (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124))))
+            (let* ((seg (s/trim (sub s st i)))
+                   (acc1 (if (fx> (len seg) 0) (cons seg acc) acc)))
+              (split-stmts-loop s (fx+ i 1) n (fx+ i 1) 0 acc1)))
+           ((and (fx= b 124) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124))
+            (split-stmts-loop s (fx+ i 2) n st 0 acc))
+           (t (split-stmts-loop s (fx+ i 1) n st 0 acc))))
+        ((fx= q 39) (split-stmts-loop s (fx+ i 1) n st (if (fx= b 39) 0 39) acc))
+        (t
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (split-stmts-loop s (fx+ i 2) n st 34 acc))
+           ((fx= b 34) (split-stmts-loop s (fx+ i 1) n st 0 acc))
+           (t (split-stmts-loop s (fx+ i 1) n st 34 acc))))))))
+
+;; True when token is a shell `VAR=val` environment assignment prefix.
+(def- env-assign-tok-p ((tok str)) -> bool
+  (let ((eqi (s/index-of tok "=")))
+    (and (fx> eqi 0)
+         (not (fx= (byte tok 0) 45))
+         (not (s/contains (sub tok 0 eqi) "/"))
+         (not (s/contains (sub tok 0 eqi) "$")))))
+
+;; True when a statement's leading executable token is a non-test no-op / shell control verb.
+(def- noop-cmd-p ((cmd str)) -> bool
+  (or (equal cmd "echo") (equal cmd "printf") (equal cmd ":") (equal cmd "true") (equal cmd "false")
+      (equal cmd "rm") (equal cmd "trap") (equal cmd "set") (equal cmd "cd") (equal cmd "export")
+      (equal cmd "mkdir")))
+
+;; Map unquote-tok over a list of strings preserving order.
+(def- map-unquote ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-unquote (cdr xs) (cons (unquote-tok (car xs)) acc))))
+
+;; Strip leading env assignments (`VAR=val`, `env`) to get `(cmd . args)`.
+(def- strip-env-prefixes ((toks (list str))) -> (list str)
+  (if (null toks)
+    nil
+    (let ((t0 (unquote-tok (car toks))))
+      (cond
+        ((equal t0 "env") (strip-env-prefixes (cdr toks)))
+        ((env-assign-tok-p t0) (strip-env-prefixes (cdr toks)))
+        (t (map-unquote toks nil))))))
+
+;; Keep ONLY unconditional (`if-depth == 0`) non-fallback (no `||`) executable statements.
+;; Tracks `if` / `fi` nesting so commands guarded by an `if` branch are rejected fail-closed.
+(def- keep-unconditional-cmds ((stmts (list str)) (if-depth i64) (acc (list (list str)))) -> (list (list str))
+  (if (null stmts)
+    (reverse acc)
+    (let* ((seg (car stmts))
+           (raw (split-ws seg))
+           (h0 (if (null raw) "" (unquote-tok (car raw)))))
+      (cond
+        ((null raw) (keep-unconditional-cmds (cdr stmts) if-depth acc))
+        ((equal h0 "if") (keep-unconditional-cmds (cdr stmts) (fx+ if-depth 1) acc))
+        ((equal h0 "fi") (keep-unconditional-cmds (cdr stmts) (if (fx> if-depth 0) (fx- if-depth 1) 0) acc))
+        ((or (fx> if-depth 0)
+             (equal h0 "then") (equal h0 "else") (equal h0 "elif") (equal h0 "!"))
+         (keep-unconditional-cmds (cdr stmts) if-depth acc))
+        ((has-unquoted-or-loop seg 0 (len seg) 0)
+         (keep-unconditional-cmds (cdr stmts) if-depth acc))
+        (t
+         (let ((toks (strip-env-prefixes raw)))
+           (if (or (null toks) (noop-cmd-p (car toks)))
+             (keep-unconditional-cmds (cdr stmts) if-depth acc)
+             (keep-unconditional-cmds (cdr stmts) if-depth (cons toks acc)))))))))
+
+;; Check that one `if ... elif ... else ... fi` block at top-level covers `script` on EVERY branch
+;; (each branch must either execute `exit 1` OR fatally execute `alien-run ... script` without `--check-only` or `||`,
+;; AND an `else` branch must be present so no path can silently skip).
+(def- branch-seg-ok-p ((seg str) (script str)) -> bool
+  (if (has-unquoted-or-loop seg 0 (len seg) 0)
+    nil
+    (let ((toks (strip-env-prefixes (split-ws seg))))
+      (cond
+        ((null toks) nil)
+        ((and (equal (car toks) "exit") (not (null (cdr toks))) (equal (cadr toks) "1")) t)
+        ((and (alien-exec-p (car toks))
+              (not (list-has-str (cdr toks) "--check-only"))
+              (list-has-str (cdr toks) script))
+         t)
+        (t nil)))))
+
+;; Scan statements inside a top-level `if ... fi` block checking every branch satisfies branch-seg-ok-p.
+;; Returns (ok . remaining-stmts) when matching `fi` is reached.
+(def- scan-if-branches ((stmts (list str)) (script str) (depth i64) (br-ok bool) (all-ok bool)
+                        (saw-else bool) (in-cond bool)) -> (pair bool (list str))
+  (if (null stmts)
+    (cons nil nil)
+    (let* ((seg (car stmts))
+           (raw (split-ws seg))
+           (h0 (if (null raw) "" (unquote-tok (car raw)))))
+      (cond
+        ((equal h0 "if")
+         (scan-if-branches (cdr stmts) script (fx+ depth 1) br-ok all-ok saw-else in-cond))
+        ((equal h0 "fi")
+         (if (fx= depth 0)
+           (cons (and all-ok br-ok saw-else) (cdr stmts))
+           (scan-if-branches (cdr stmts) script (fx- depth 1) br-ok all-ok saw-else in-cond)))
+        ((fx> depth 0)
+         (scan-if-branches (cdr stmts) script depth br-ok all-ok saw-else in-cond))
+        ((equal h0 "then")
+         (let ((rest-seg (s/trim (sub seg 4 (len seg)))))
+           (scan-if-branches (cdr stmts) script 0
+                             (if (fx> (len rest-seg) 0) (branch-seg-ok-p rest-seg script) nil)
+                             all-ok saw-else nil)))
+        ((equal h0 "elif")
+         (scan-if-branches (cdr stmts) script 0 nil (and all-ok br-ok) saw-else t))
+        ((equal h0 "else")
+         (let ((rest-seg (s/trim (sub seg 4 (len seg)))))
+           (scan-if-branches (cdr stmts) script 0
+                             (if (fx> (len rest-seg) 0) (branch-seg-ok-p rest-seg script) nil)
+                             (and all-ok br-ok) t nil)))
+        (in-cond (scan-if-branches (cdr stmts) script 0 br-ok all-ok saw-else t))
+        (t
+         (scan-if-branches (cdr stmts) script 0 (or br-ok (branch-seg-ok-p seg script))
+                           all-ok saw-else nil))))))
+
+;; True when a Makefile target executes `script` unconditionally OR across every branch of an exhaustive if/else/fi.
+(def- scan-stmts-for-dlpack ((stmts (list str)) (script str)) -> bool
+  (if (null stmts)
+    nil
+    (let* ((seg (car stmts))
+           (raw (split-ws seg))
+           (h0 (if (null raw) "" (unquote-tok (car raw)))))
+      (cond
+        ((equal h0 "if")
+         (let ((r (scan-if-branches (cdr stmts) script 0 nil t nil t)))
+           (if (car r) t (scan-stmts-for-dlpack (cdr r) script))))
+        ((and (not (has-unquoted-or-loop seg 0 (len seg) 0))
+              (branch-seg-ok-p seg script)
+              (not (equal h0 "exit")))
+         t)
+        (t (scan-stmts-for-dlpack (cdr stmts) script))))))
+
+;; Verify target in mk-text executes `script` unconditionally or on every branch of an exhaustive if/else/fi.
+(def- target-runs-dlpack-p ((mk-text str) (target str) (script str)) -> bool
+  (let* ((rlines (scan-mk-target (join-continuations (s/split-lines mk-text) "" nil) target nil))
+         (joined (string-join rlines "\n"))
+         (stmts (split-stmts-loop joined 0 (len joined) 0 0 nil)))
+    (scan-stmts-for-dlpack stmts script)))
+
+;; True when token is a GNU Make dry-run flag (`-n`, `--dry-run`, `--just-print`, `--recon`, or `-...n...`).
+(def- make-dryrun-tok-p ((tok str)) -> bool
+  (cond
+    ((or (equal tok "-n") (equal tok "--dry-run") (equal tok "--just-print") (equal tok "--recon")) t)
+    ((and (fx>= (len tok) 2)
+          (fx= (byte tok 0) 45)
+          (not (fx= (byte tok 1) 45))
+          (not (s/starts-with tok "-C"))
+          (not (s/starts-with tok "-f"))
+          (not (s/starts-with tok "-I"))
+          (s/contains tok "n"))
+     t)
+    (t nil)))
+
+;; True when any token in xs is a GNU Make dry-run flag.
+(def- has-make-dryrun-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((make-dryrun-tok-p (car xs)) t)
+    (t (has-make-dryrun-p (cdr xs)))))
+
+;; True when token list xs contains `-C dir` or `-Cdir`.
+(def- has-make-dir-flag-p ((xs (list str)) (dir str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (equal (car xs) "-C") (not (null (cdr xs))) (equal (cadr xs) dir)) t)
+    ((equal (car xs) (cat "-C" dir)) t)
+    (t (has-make-dir-flag-p (cdr xs) dir))))
+
+;; True when token list represents an active, non-dry-run sub-make `$(MAKE)|make ... -C <dir> ... <target>`.
+(def- submake-cmd-has-p ((toks (list str)) (dir str) (target str)) -> bool
+  (let ((cmd (car toks)) (args (cdr toks)))
+    (and (or (equal cmd "$(MAKE)") (equal cmd "make") (s/ends-with cmd "/make"))
+         (not (has-make-dryrun-p args))
+         (has-make-dir-flag-p args dir)
+         (list-has-str args target))))
+
+;; True when any active command in cmds is a fatal non-dry-run sub-make for `-C dir target`.
+(def- cmds-have-submake-p ((cmds (list (list str))) (dir str) (target str)) -> bool
+  (cond
+    ((null cmds) nil)
+    ((submake-cmd-has-p (car cmds) dir target) t)
+    (t (cmds-have-submake-p (cdr cmds) dir target))))
+
+;; True when cmd token is an alien or alien-run executable (direct path or Make/shell variable).
+(def- alien-exec-p ((cmd str)) -> bool
+  (or (equal cmd "build/alien") (equal cmd "build/alien-run")
+      (equal cmd "$(ALIEN)") (equal cmd "$(ALIEN_RUN)")
+      (equal cmd "$(ALIEN_ABS)") (equal cmd "$(ALIEN_RUN_ABS)")
+      (equal cmd "$$arun")
+      (s/contains cmd "ALIEN_RUN")
+      (s/contains cmd "ALIEN_DEP")))
+
+;; True when all strings in reqs appear as exact tokens in toks.
+(def- toks-have-all-p ((toks (list str)) (reqs (list str))) -> bool
+  (cond
+    ((null reqs) t)
+    ((list-has-str toks (car reqs)) (toks-have-all-p toks (cdr reqs)))
+    (t nil)))
+
+;; True when any active alien/alien-run command has no `--check-only` and contains every required token.
+(def- cmds-have-alien-run-p ((cmds (list (list str))) (reqs (list str))) -> bool
+  (cond
+    ((null cmds) nil)
+    ((and (alien-exec-p (caar cmds))
+          (not (list-has-str (cdar cmds) "--check-only"))
+          (toks-have-all-p (cdar cmds) reqs))
+     t)
+    (t (cmds-have-alien-run-p (cdr cmds) reqs))))
+
+;; True when any active alien command has no `--check-only`, contains reqs, and runs `--run main`.
+(def- cmds-have-alien-e2e-p ((cmds (list (list str))) (reqs (list str))) -> bool
+  (cond
+    ((null cmds) nil)
+    ((and (alien-exec-p (caar cmds))
+          (not (list-has-str (cdar cmds) "--check-only"))
+          (toks-have-all-p (cdar cmds) reqs)
+          (list-has-pair-p (cdar cmds) "--run" "main"))
+     t)
+    (t (cmds-have-alien-e2e-p (cdr cmds) reqs))))
+
+;; True when any active command has exact executable cmd-want and contains every token in reqs.
+(def- cmds-have-exec-p ((cmds (list (list str))) (cmd-want str) (reqs (list str))) -> bool
+  (cond
+    ((null cmds) nil)
+    ((and (equal (caar cmds) cmd-want) (toks-have-all-p (cdar cmds) reqs)) t)
+    (t (cmds-have-exec-p (cdr cmds) cmd-want reqs))))
+
+;; Count leading ASCII space bytes on ln.
+(def- count-lead-spaces ((ln str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte ln i) 32)) (count-lead-spaces ln (fx+ i 1) n) i))
+
+;; Scan `linux-domain-suites` job lines in workflow YAML: reject any job-level `if:` and any step-level `if:`
+;; on the shard-dispatch step (the step containing `case "${{ matrix.shard }}"`).
+;; state: 0=searching job, 1=in job header (before steps:), 2=in steps scanning step headers.
+(def- check-domain-job-loop ((ls (list str)) (st i64) (step-has-if bool) (found-case bool)) -> bool
+  (if (null ls)
+    found-case
+    (let* ((ln (strip-cr (car ls)))
+           (tr (s/trim ln))
+           (ind (count-lead-spaces ln 0 (len ln))))
+      (cond
+        ((or (fx= (len tr) 0) (fx= (byte tr 0) 35))
+         (check-domain-job-loop (cdr ls) st step-has-if found-case))
+        ((fx= st 0)
+         (if (and (fx= ind 2) (equal tr "linux-domain-suites:"))
+           (check-domain-job-loop (cdr ls) 1 nil nil)
+           (check-domain-job-loop (cdr ls) 0 nil nil)))
+        ((fx<= ind 2) found-case)
+        ((fx= st 1)
+         (cond
+           ((and (fx= ind 4) (s/starts-with tr "if:"))
+            (error "ci_ml_shard_coverage_test FAIL: linux-domain-suites job must not have an if: condition"))
+           ((and (fx= ind 4) (equal tr "steps:"))
+            (check-domain-job-loop (cdr ls) 2 nil nil))
+           (t (check-domain-job-loop (cdr ls) 1 nil nil))))
+        (t
+         (cond
+           ((and (fx= ind 6) (s/starts-with tr "- "))
+            (let ((is-if (s/starts-with (s/trim (sub tr 2 (len tr))) "if:")))
+              (check-domain-job-loop (cdr ls) 2 is-if found-case)))
+           ((and (fx= ind 8) (s/starts-with tr "if:"))
+            (check-domain-job-loop (cdr ls) 2 t found-case))
+           ((s/contains ln "case \"${{ matrix.shard }}\"")
+            (if step-has-if
+              (error "ci_ml_shard_coverage_test FAIL: shard dispatch step must not have an if: condition")
+              (check-domain-job-loop (cdr ls) 2 step-has-if t)))
+           (t (check-domain-job-loop (cdr ls) 2 step-has-if found-case))))))))
+
+;; Verify workflow actively invokes every required Shard-8 and Shard-10 target unconditionally.
+(def- check-workflow! () -> bool !fs-ro
+  (let* ((wf-text (read-file ".github/workflows/multi-target.yml"))
+         (invoked (ci/parse-ci-invoked-targets wf-text)))
+    (chk! "linux-domain-suites shard dispatch step exists without if: guard"
+          (check-domain-job-loop (s/split-lines wf-text) 0 nil nil))
+    (chk! "workflow actively runs test-ml-cpu" (has invoked "test-ml-cpu"))
+    (chk! "workflow actively runs test-ml-dw-gpu" (has invoked "test-ml-dw-gpu"))
+    (chk! "workflow actively runs test-ml-train" (has invoked "test-ml-train"))
+    (chk! "workflow actively runs test-ml-serve" (has invoked "test-ml-serve"))
+    (chk! "workflow actively runs test-ml-vulkan" (has invoked "test-ml-vulkan"))
+    (chk! "workflow actively runs test-moe" (has invoked "test-moe"))
+    t))
+
+;; Extract unconditional, fatal, executable commands from a single Makefile target in mk-text.
+(def- target-exec-cmds ((mk-text str) (target str)) -> (list (list str))
+  (let* ((rlines (scan-mk-target (join-continuations (s/split-lines mk-text) "" nil) target nil))
+         (joined (string-join rlines "\n"))
+         (stmts (split-stmts-loop joined 0 (len joined) 0 0 nil)))
+    (keep-unconditional-cmds stmts 0 nil)))
+
+;; Verify every check deduplicated from cpu_a / pure_gpu executes fatally and unconditionally via Shard 10.
+(def- check-shard10-targets! () -> bool !fs-ro
+  (let* ((root-mk (read-file "Makefile"))
+         (train-cmds (target-exec-cmds root-mk "test-ml-train"))
+         (serve-cmds (target-exec-cmds root-mk "test-ml-serve"))
+         (dw-cmds (target-exec-cmds root-mk "test-ml-dw-gpu"))
+         (moe-cmds (target-exec-cmds root-mk "test-moe"))
+         (ml-mk (read-file "ext/ml/Makefile"))
+         (train-mk (read-file "ext/ml/train/Makefile"))
+         (serve-mk (read-file "ext/ml/serve/Makefile"))
+         (moe-mk (read-file "ext/ml/moe/Makefile"))
+         (dlpack-path "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln"))
+    ;; 1. test-ml-train -> ext/ml test-pinned-async-lt, ext/ml/train c11-check/host-whitebox/arena-layout, m37.
+    (chk! "test-ml-train invokes ext/ml test-pinned-async-lt"
+          (cmds-have-submake-p train-cmds "ext/ml" "test-pinned-async-lt"))
+    (let ((pin-cmds (target-exec-cmds ml-mk "test-pinned-async-lt")))
+      (chk! "ext/ml test-pinned-async-lt compiles m15_pinned_async_lt_ffi_test.aln"
+            (cmds-have-alien-run-p pin-cmds (list "../../tests/ml/ffi/m15_pinned_async_lt_ffi_test.aln")))
+      (chk! "ext/ml test-pinned-async-lt executes test_rt_pinned_async_lt"
+            (cmds-have-exec-p pin-cmds "$$d/test_rt_pinned_async_lt" nil)))
+    (chk! "test-ml-train invokes ext/ml/train c11-check"
+          (cmds-have-submake-p train-cmds "ext/ml/train" "c11-check"))
+    (chk! "ext/ml/train c11-check compiles with $(CC) -std=c11"
+          (cmds-have-exec-p (target-exec-cmds train-mk "c11-check") "$(CC)" (list "-std=c11")))
+    (chk! "test-ml-train invokes ext/ml/train host-whitebox"
+          (cmds-have-submake-p train-cmds "ext/ml/train" "host-whitebox"))
+    (let ((wb-cmds (target-exec-cmds train-mk "host-whitebox")))
+      (chk! "ext/ml/train host-whitebox compiles test_at_host_whitebox.aln"
+            (cmds-have-alien-run-p wb-cmds (list "test_at_host_whitebox.aln")))
+      (chk! "ext/ml/train host-whitebox executes ./.host_whitebox_bin"
+            (cmds-have-exec-p wb-cmds "./.host_whitebox_bin" nil)))
+    (chk! "test-ml-train invokes ext/ml/train arena-layout"
+          (cmds-have-submake-p train-cmds "ext/ml/train" "arena-layout"))
+    (chk! "ext/ml/train arena-layout runs at_arena_layout_test.aln"
+          (cmds-have-alien-run-p (target-exec-cmds train-mk "arena-layout")
+                                 (list "tests/ml/llm/at_arena_layout_test.aln")))
+    (chk! "test-ml-train executes m37_train_cuda_pure_aln_test.aln"
+          (cmds-have-alien-run-p train-cmds (list "tests/ml/llm/m37_train_cuda_pure_aln_test.aln")))
+    ;; 2. test-ml-serve -> ext/ml/serve test-host, alien_serve_e2e_test (--acr -O2 --run main), dlpack.
+    (chk! "test-ml-serve invokes ext/ml/serve test-host"
+          (cmds-have-submake-p serve-cmds "ext/ml/serve" "test-host"))
+    (chk! "ext/ml/serve test-host runs alien_serve_host_test.aln"
+          (cmds-have-alien-run-p (target-exec-cmds serve-mk "test-host")
+                                 (list "tests/ml/llm/alien_serve_host_test.aln")))
+    (chk! "test-ml-serve executes alien_serve_e2e_test (--acr -O2 --run main)"
+          (cmds-have-alien-e2e-p serve-cmds
+                                 (list "--acr" "-O2" "tests/ml/llm/alien_serve_e2e_test.aln")))
+    (chk! "test-ml-serve executes m18_wave5_dlpack_fs_test.aln on every branch"
+          (target-runs-dlpack-p root-mk "test-ml-serve" dlpack-path))
+    ;; 3. test-ml-dw-gpu -> m38_dw_gpu_cuda_pure_aln_test.aln.
+    (chk! "test-ml-dw-gpu executes m38_dw_gpu_cuda_pure_aln_test.aln"
+          (cmds-have-alien-run-p dw-cmds (list "tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln")))
+    ;; 4. test-moe -> ext/ml/moe test-moe -> m39_moe_cuda_pure_aln_test.aln.
+    (chk! "test-moe invokes ext/ml/moe test-moe"
+          (cmds-have-submake-p moe-cmds "ext/ml/moe" "test-moe"))
+    (chk! "ext/ml/moe test-moe executes m39_moe_cuda_pure_aln_test.aln"
+          (cmds-have-alien-run-p (target-exec-cmds moe-mk "test-moe")
+                                 (list "tests/ml/llm/m39_moe_cuda_pure_aln_test.aln")))
+    ;; 5. test-ml-vulkan -> m18_wave5_dlpack_fs_test.aln.
+    (chk! "test-ml-vulkan executes m18_wave5_dlpack_fs_test.aln on every branch"
+          (target-runs-dlpack-p root-mk "test-ml-vulkan" dlpack-path))
+    t))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (check-workflow!)
+  (check-shard10-targets!)
+  (print "CI_ML_SHARD_COVERAGE_OK")
+  0)
