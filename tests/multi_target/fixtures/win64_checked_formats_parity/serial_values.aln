@@ -1,0 +1,205 @@
+;;; RFC 8949, the MessagePack wire specification, and MySQL classic protocol.
+(import cbor_checked :as c)
+(import checked_vectors :as w)
+(import msgpack_checked :as m)
+(import mysql_checked :as q)
+
+;; Validate one complete CBOR item under the named policy and exact limits.
+(def- cbor ((hex str) (depth i64) (items i64) (det bool)) -> i64
+  (let* ((data (w/wire hex)) (buf (w/raw data))) (c/cbor-validate buf 0 (len data) depth items det t)))
+
+;; Use distinct frames for canonicality, length, break, and text rules.
+(def- cbor-rules () -> str
+  (let* ((data (w/raw (w/wire "ffa201617802821818f93e00ee")))
+         (head (c/cbor-decode-head (w/raw (w/wire "1bffffffffffffffff")) 0 9 t)))
+    (cat
+      (w/check "cbor.window" (c/cbor-validate data 1 11 2 7 t t) 12)
+      ;; Report the one-byte window overrun before interpreting the root break.
+      (w/check "cbor.window-overrun" (c/cbor-validate (w/raw (w/wire "00ff")) 1 2 2 7 t nil) -1)
+      (w/check "cbor.window-outside" (c/cbor-validate data 1 13 2 7 t t) -1)
+      (w/check "cbor.hi-lo" (list (c/cborheadres-mt head) (c/cborheadres-ai head) (c/cborheadres-hi head)
+                            (c/cborheadres-lo head) (c/cborheadres-next head)) (list 0 27 4294967295 4294967295 9))
+      (w/check "cbor.depth-N" (cbor "818100" 2 3 t) 3)
+      (w/check "cbor.depth-N+1" (cbor "81818100" 2 4 t) -2)
+      (w/check "cbor.items-N" (cbor "820001" 1 3 t) 3)
+      (w/check "cbor.items-N+1" (cbor "83000102" 1 3 t) -2)
+      (w/check "cbor.depth-cap" (cbor "00" 128 1 t) 1)
+      (w/check "cbor.depth-cap+1" (cbor "00" 129 1 t) -1)
+      (w/check "cbor.string-fit" (cbor "4161" 1 1 t) 2)
+      (w/check "cbor.string-overrun" (cbor "4261" 1 1 t) -1)
+      (w/check "cbor.length-u64" (cbor "5bffffffffffffffff" 1 1 t) -1)
+      (w/check "cbor.array-overrun" (cbor "8200" 1 3 t) -1)
+      (w/check "cbor.map-overrun" (cbor "a100" 1 3 t) -1)
+      (w/check "cbor.map-depth" (cbor "81a10001" 1 4 t) -2)
+      (w/check "cbor.tag-depth" (cbor "81c000" 1 3 t) -2)
+      (w/check "cbor.head-truncated" (cbor "1901" 1 1 t) -1)
+      (w/check "cbor.head-reserved" (cbor "1c" 1 1 t) -3)
+      (w/check "cbor.head-indef-int" (cbor "1f" 1 1 nil) -4)
+      (w/check "cbor.int-preferred" (cbor "1818" 1 1 t) 2)
+      (w/check "cbor.int-overlong" (cbor "1817" 1 1 t) -5)
+      (w/check "cbor.simple-preferred" (cbor "f820" 1 1 t) 2)
+      (w/check "cbor.simple-reserved" (cbor "f81f" 1 1 nil) -6)
+      (w/check "cbor.float-half" (cbor "f93e00" 1 1 t) 3)
+      (w/check "cbor.float-overlong" (cbor "fa3fc00000" 1 1 t) -5)
+      (w/check "cbor.utf8" (cbor "62c2a2" 1 1 t) 3)
+      (w/check "cbor.utf8-bad-continuation" (cbor "62c261" 1 1 t) -7)
+      (w/check "cbor.map-reversed" (cbor "a202000100" 1 5 t) -8)
+      (w/check "cbor.map-duplicate" (cbor "a201000100" 1 5 t) -8)
+      (w/check "cbor.break-at-root" (cbor "ff" 1 1 nil) -4)
+      (w/check "cbor.break-in-definite" (cbor "81ff" 1 2 nil) -4)
+      (w/check "cbor.indef-valid" (cbor "5f4161ff" 1 2 nil) 4)
+      (w/check "cbor.indef-canonical" (cbor "5f4161ff" 1 2 t) -4)
+      (w/check "cbor.indef-no-break" (cbor "5f4161" 1 2 nil) -1)
+      (w/check "cbor.indef-chunk-budget" (cbor "5f4161ff" 1 1 nil) -2)
+      (w/check "cbor.indef-chunk-type" (cbor "5f6161ff" 1 2 nil) -9)
+      (w/check "cbor.indef-chunk-indef" (cbor "5f5fff" 1 2 nil) -4)
+      (w/check "cbor.indef-chunk-overrun" (cbor "5f4361ff" 1 2 nil) -1)
+      (w/check "cbor.indef-chunk-utf8" (cbor "7f62c261ff" 1 2 nil) -7)
+      (w/check "cbor.error-text" (w/outcome (c/cbor-validate-checked (w/raw (w/wire "a201000100")) 0 5 1 5 t t))
+        "cbor_checked: unsorted or duplicate map key in deterministic mode"))))
+
+;; MessagePack cases use the exact, not prefix, validator.
+(def- pack ((data str) (depth i64) (items i64) (flags i64)) -> i64
+  (m/msgpack-validate-exact (w/raw data) 0 (len data) depth items flags))
+
+;; All fixed-width scalar encodings stop one byte before their last operand.
+(def- packed-width ((label str) (hex str)) -> str
+  (let* ((data (w/wire hex)) (n (len data)))
+    (cat (w/check (cat "msgpack.width-" label) (pack data 1 1 7) n)
+      (w/check (cat "msgpack.short-" label) (pack (sub data 0 (fx- n 1)) 1 1 7) -2))))
+
+;; Generate the same exact check pair for each scalar width.
+(def- msgpack-widths () -> str
+  (cat (packed-width "u8" "cc80") (packed-width "u16" "cd0100")
+    (packed-width "u32" "ce00010000") (packed-width "u64" "cf0000000100000000")
+    (packed-width "i8" "d0df") (packed-width "i16" "d1ff7f")
+    (packed-width "i32" "d2ffff7fff") (packed-width "i64" "d3ffffffff7fffffff")
+    (packed-width "f32" "ca3fc00000") (packed-width "f64" "cb3ff8000000000000")
+    (packed-width "fixext1" "d40100") (packed-width "fixext2" "d5010000")
+    (packed-width "fixext4" "d60100000000") (packed-width "fixext8" "d7010000000000000000")
+    (packed-width "fixext16" "d80100000000000000000000000000000000")))
+
+;; Policy failures each keep the rest of the value meaningful and unchanged.
+(def- msgpack-rules () -> str
+  (let ((data (w/wire "82a16192c3c0a162a2c2a2")))
+    (cat
+      (w/check "msgpack.items-N" (pack data 2 7 7) 11)
+      (w/check "msgpack.items-N+1" (pack (w/wire "82a16193c3c0c0a162a2c2a2") 2 7 7) -5)
+      ;; Three items in both cases; the empty third array still counts toward depth.
+      (w/check "msgpack.depth-N" (pack (w/wire "9191c0") 2 4 7) 3)
+      (w/check "msgpack.depth-N+1" (pack (w/wire "919190") 2 4 7) -4)
+      (w/check "msgpack.depth-cap" (pack (w/wire "00") 1024 1 7) 1)
+      (w/check "msgpack.depth-cap+1" (pack (w/wire "00") 1025 1 7) -1)
+      (w/check "msgpack.bad-flags" (pack data 2 7 8) -1)
+      (w/check "msgpack.reserved" (pack (w/wire "c1") 1 1 7) -3)
+      (w/check "msgpack.trailing" (pack (cat data (w/wire "c0")) 2 8 7) -9)
+      (w/check "msgpack.container-overrun" (pack (w/wire "9201") 1 3 7) -2)
+      (w/check "msgpack.fixstr-overrun" (pack (w/wire "a261") 1 1 7) -2)
+      (w/check "msgpack.bin8-overrun" (pack (w/wire "c40261") 1 1 7) -2)
+      (w/check "msgpack.bin16-overlong" (pack (w/wire "c5000161") 1 1 7) -6)
+      (w/check "msgpack.bin32-overlong" (pack (w/wire "c60000000161") 1 1 7) -6)
+      (w/check "msgpack.ext8-overlong" (pack (w/wire "c7010161") 1 1 7) -6)
+      (w/check "msgpack.ext16-overlong" (pack (w/wire "c800010161") 1 1 7) -6)
+      (w/check "msgpack.ext32-overlong" (pack (w/wire "c9000000010161") 1 1 7) -6)
+      (w/check "msgpack.u8-overlong" (pack (w/wire "cc7f") 1 1 7) -6)
+      (w/check "msgpack.u16-overlong" (pack (w/wire "cd00ff") 1 1 7) -6)
+      (w/check "msgpack.u32-overlong" (pack (w/wire "ce0000ffff") 1 1 7) -6)
+      (w/check "msgpack.u64-overlong" (pack (w/wire "cf00000000ffffffff") 1 1 7) -6)
+      (w/check "msgpack.i8-overlong" (pack (w/wire "d0e0") 1 1 7) -6)
+      (w/check "msgpack.i16-overlong" (pack (w/wire "d1ff80") 1 1 7) -6)
+      (w/check "msgpack.i32-overlong" (pack (w/wire "d2ffff8000") 1 1 7) -6)
+      (w/check "msgpack.i64-overlong" (pack (w/wire "d3ffffffff80000000") 1 1 7) -6)
+      (w/check "msgpack.str8-overlong" (pack (w/wire "d90161") 1 1 7) -6)
+      (w/check "msgpack.str16-overlong" (pack (w/wire "da000161") 1 1 7) -6)
+      (w/check "msgpack.str32-overlong" (pack (w/wire "db0000000161") 1 1 7) -6)
+      (w/check "msgpack.array16-overlong" (pack (w/wire "dc000101") 1 2 7) -6)
+      (w/check "msgpack.array32-overlong" (pack (w/wire "dd0000000101") 1 2 7) -6)
+      (w/check "msgpack.map16-overlong" (pack (w/wire "de00010100") 1 3 7) -6)
+      (w/check "msgpack.map32-overlong" (pack (w/wire "df000000010100") 1 3 7) -6)
+      (w/check "msgpack.utf8-bad" (pack (w/wire "a2c261") 1 1 7) -7)
+      (w/check "msgpack.nan32" (pack (w/wire "ca7fc00000") 1 1 7) -8)
+      (w/check "msgpack.nan64" (pack (w/wire "cb7ff0000000000001") 1 1 7) -8)
+      (w/check "msgpack.infinity64" (pack (w/wire "cb7ff0000000000000") 1 1 7) 9)
+      (w/check "msgpack.error-text" (w/outcome (m/msgpack-validate-checked (w/raw (w/wire "c1")) 0 1 1 1 7))
+        "msgpack_checked: forbidden unused format byte 0xc1"))))
+
+;; Value of a little-endian MySQL length-encoded integer, using strict widths.
+(def- lenenc ((hex str)) -> i64
+  (let ((data (w/wire hex))) (q/mysql-decode-lenenc (w/raw data) 0 (len data) t)))
+
+;; `0xfe` carries eight bytes, but the checked API admits only values below 2^60.
+(def- mysql-lengths () -> str
+  (cat
+    (w/check "mysql.lenenc-u16-N" (lenenc "fcfb00") 251)
+    (w/check "mysql.lenenc-u16-overlong" (lenenc "fcfa00") -8)
+    (w/check "mysql.lenenc-u24-N" (lenenc "fd000001") 65536)
+    (w/check "mysql.lenenc-u24-overlong" (lenenc "fdffff00") -8)
+    (w/check "mysql.lenenc-u64-N" (lenenc "fe0000000100000000") 16777216)
+    (w/check "mysql.lenenc-u64-overlong" (lenenc "feffffff0000000000") -8)
+    (w/check "mysql.lenenc-limit" (lenenc "feffffffffffffff0f") 1152921504606846975)
+    (w/check "mysql.lenenc-limit+1" (lenenc "fe0000000000000010") -8)
+    (w/check "mysql.lenenc-u64-max" (lenenc "feffffffffffffffff") -8)
+    (w/check "mysql.lenenc-truncated" (lenenc "fe00000001000000") -7)
+    (w/check "mysql.lenenc-null" (lenenc "fb") -8)))
+
+;; Return every field, including committed prefix and error context, not just rc.
+(def- mysql ((data str) (flags i64) (chunk i64) (packets i64) (payload i64)) -> (list i64)
+  (let ((meta (q/mysql-validate (w/raw data) 0 (len data) flags chunk packets payload))) (w/slots meta 8)))
+
+;; A COM_PING and COM_QUERY with a two-byte UTF-8 scalar split across chunks.
+(def- mysql-frames () -> str
+  (let* ((ping (w/wire "010000000e")) (query (w/wire "0200000003c201000001a2"))
+         (both (cat ping query)))
+    (cat
+      (w/check "mysql.packet-budget-N" (mysql both 4 2 3 3) (list 0 3 16 14 1 3 2 0))
+      (w/check "mysql.packet-budget-N+1" (mysql both 4 2 2 3) (list -4 1 5 14 0 1 1 6))
+      (w/check "mysql.payload-N+1" (mysql both 4 2 3 2) (list -5 1 5 14 0 1 1 6))
+      (w/check "mysql.packet-header-short" (mysql (cat ping (sub query 0 3)) 4 2 3 3) (list -2 1 5 14 0 1 1 5))
+      (w/check "mysql.packet-body-short" (mysql (sub both 0 15) 4 2 3 3) (list -2 1 5 14 0 1 1 7))
+      (w/check "mysql.chunk-cap" (mysql (w/patch both 5 (w/wire "03")) 4 2 3 3) (list -5 1 5 14 0 1 1 4))
+      (w/check "mysql.chunk-sequence" (mysql (w/patch both 14 (w/wire "02")) 4 2 3 3) (list -3 1 5 14 0 1 1 6))
+      (w/check "mysql.message-sequence" (mysql (w/patch ping 3 (w/wire "01")) 4 2 1 1) (list -3 0 0 -1 -1 0 0 0))
+      (w/check "mysql.no-tag" (mysql (w/wire "00000000") 4 2 1 1) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.bad-tag" (mysql (w/patch ping 4 (w/wire "7f")) 4 2 1 1) (list -6 0 0 -1 -1 0 0 0))
+      (w/check "mysql.bad-utf8" (mysql (w/patch both 15 "a") 4 2 3 3) (list -10 1 5 14 0 1 1 6))
+      (w/check "mysql.query-empty" (mysql (w/patch ping 4 (w/wire "03")) 4 2 1 1) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.ping-extra" (mysql (w/wire "020000000e61") 4 3 1 2) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.flags-invalid" (mysql ping 32 2 1 1) (list -1 0 0 -1 -1 0 0 0)))))
+
+;; Probe server reply layouts, including both protocol-4.1 EOF modes.
+(def- mysql-replies () -> str
+  (let* ((ok (w/wire "0700000100010002000000"))
+         (err (w/wire "0a000001ff150423343230303078"))
+         (eof (w/wire "05000001fe00000200"))
+         (eof-ok (w/patch ok 4 (w/wire "fe"))))
+    (cat
+      (w/check "mysql.ok" (mysql ok 7 16 1 7) (list 0 1 11 0 1 7 1 0))
+      (w/check "mysql.ok-status-short" (mysql (cat (w/wire "06") (sub ok 1 10)) 7 16 1 7) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.ok-rows-invalid" (mysql (w/patch ok 5 (w/wire "fb")) 7 16 1 7) (list -8 0 0 -1 -1 0 0 0))
+      (w/check "mysql.ok-id-invalid" (mysql (w/patch ok 6 (w/wire "fb")) 7 16 1 7) (list -8 0 0 -1 -1 0 0 0))
+      (w/check "mysql.err" (mysql err 7 16 1 10) (list 0 1 14 255 1 10 1 0))
+      (w/check "mysql.err-short" (mysql (cat (w/wire "08") (sub err 1 12)) 7 16 1 10) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.err-state" (mysql (w/patch err 8 "a") 7 16 1 10) (list -10 0 0 -1 -1 0 0 0))
+      (w/check "mysql.err-text" (mysql (w/patch err 13 (w/wire "00")) 7 16 1 10) (list -10 0 0 -1 -1 0 0 0))
+      (w/check "mysql.eof" (mysql eof 7 16 1 5) (list 0 1 9 254 1 5 1 0))
+      (w/check "mysql.eof-length" (mysql (cat (w/wire "06") (sub eof 1 9) (w/wire "00")) 7 16 1 6) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.eof-ok" (mysql eof-ok 23 16 1 7) (list 0 1 11 254 1 7 1 0))
+      (w/check "mysql.eof-ok-length" (mysql (cat (w/wire "06") (sub eof-ok 1 10)) 23 16 1 7) (list -9 0 0 -1 -1 0 0 0))
+      (w/check "mysql.reply-tag" (mysql (w/patch ok 4 (w/wire "02")) 7 16 1 7) (list -6 0 0 -1 -1 0 0 0)))))
+
+;; Probe client fixed-size prepared-statement commands.
+(def- mysql-statements () -> str
+  (let* ((execute (w/wire "0a00000017040302010101000000"))
+         (close (w/wire "050000001904030201")))
+    (cat
+      (w/check "mysql.execute" (mysql execute 4 16 1 10) (list 0 1 14 23 0 10 1 0))
+      (w/check "mysql.execute-short" (mysql (cat (w/wire "09") (sub execute 1 13)) 4 16 1 10) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.execute-cursor" (mysql (w/patch execute 9 (w/wire "03")) 4 16 1 10) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.execute-flags" (mysql (w/patch execute 9 (w/wire "11")) 4 16 1 10) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.execute-iteration" (mysql (w/patch execute 10 (w/wire "02")) 4 16 1 10) (list -7 0 0 -1 -1 0 0 0))
+      (w/check "mysql.close" (mysql close 4 16 1 5) (list 0 1 9 25 0 5 1 0))
+      (w/check "mysql.close-length" (mysql (cat (w/wire "04") (sub close 1 8)) 4 16 1 5) (list -7 0 0 -1 -1 0 0 0)))))
+
+;; Print only checked parser values.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cbor-rules) (msgpack-widths) (msgpack-rules) (mysql-lengths) (mysql-frames) (mysql-replies) (mysql-statements))))

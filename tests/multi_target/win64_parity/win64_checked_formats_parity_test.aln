@@ -1,0 +1,62 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare the pure checked parsers with independent wire answers on four builds:
+;;; Linux -O1/-O2 and Windows x64 -O1/-O2. The fixtures assert the entire
+;;; transcript, including exact status codes, before the harness compares it.
+;;; Use --no-skip to require Wine and the Windows linker. Leave WINEPREFIX unset:
+;;; the harness owns the prefix, its server, and all generated files.
+
+(import mt_test_helpers :only (tally3-check))
+(import win64_parity_harness :as h)
+
+;; Construct a job with separate output files for each target and optimization.
+(def- run-job ((env h/Env) (vars h/Vars) (runner (list str)) (b h/Build)) -> h/Job
+  (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 25 (h/file-of env b ".run")
+    (append runner (list (h/file-of env b ".exe")))))
+
+;; Keep jobs in the same order as their builds for the transcript comparison.
+(def- run-jobs ((env h/Env) (vars h/Vars) (runner (list str)) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil (cons (run-job env vars runner (car bs)) (run-jobs env vars runner (cdr bs)))))
+
+;; An assertion failure or unexpected stderr must not become a reference.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Authenticate every Linux -O1 transcript before saving it by fixture name.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))
+                   (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (ok (h/tampering-refused? out)))
+      (references (tally3-check st (cat (h/label b) " checked answers and tampering control") ok)
+        (cdr bs) (cdr rs) (if ok (put refs (h/title b) out) refs)))))
+
+;; Compare each remaining build with the checked Linux -O1 bytes.
+(def- compare-runs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))
+                     (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (got (clean-output b (car rs))) (want (get-or refs (h/title b) "")))
+      (compare-runs (tally3-check st (cat (h/label b) " matches checked Linux -O1 bytes") (h/same? want got))
+        (cdr bs) (cdr rs) refs))))
+
+;; Compile both optimization levels for both targets, even without Wine.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "executables" "archives" "serial_values" "envelopes"))
+         (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins))
+         (fix "tests/multi_target/fixtures/win64_checked_formats_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all)))
+         (ref (references built l1 (h/run-files env 2 (run-jobs env nil nil l1)) (map)))
+         (linux (compare-runs (car ref) l2 (h/run-files env 2 (run-jobs env nil nil l2)) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) linux
+      (let ((linked (h/link-all linux env wins tools)))
+        (cond
+          ((not (equal (h/tools-no-runner tools) "")) linked)
+          ((not (h/env-own env)) (tally3-check linked "Wine requires a private prefix; unset WINEPREFIX" nil))
+          (t (let* ((vars (h/wine-vars env tools)) (runner (list (h/tools-runner tools)))
+                    (jobs (run-jobs env vars runner wins)))
+               (compare-runs linked wins (h/run-files env 1 jobs) (cdr ref)))))))))
+
+;; The shared supervisor also cleans up on interrupted runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_checked_formats_parity" (cdr (sys-argv)) 145 suite))

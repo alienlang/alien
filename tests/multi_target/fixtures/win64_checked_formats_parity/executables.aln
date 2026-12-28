@@ -1,0 +1,181 @@
+;;; ELF gABI, Mach-O loader.h, Microsoft PE/COFF. Python struct.pack provided
+;;; the records, offsets and endian limbs; no Alien encoders are used here.
+(import checked_vectors :as w)
+(import elf_checked :as e)
+(import macho_checked :as m)
+(import pe_checked :as p)
+
+;; ELF64 little endian, x86-64, one RX PT_LOAD and a one-byte payload.
+(def- elf-image () -> str
+  (w/wire (cat "7f454c4602010100000000000000000002003e00010000007800400000000000"
+            "4000000000000000000000000000000000000000400038000100000000000000"
+            "0100000005000000000000000000000000004000000000000000400000000000"
+            "790000000000000079000000000000000010000000000000c3")))
+
+;; Run the ELF validator on the exact byte span.
+(def- elf ((data str) (flags i64) (phdrs i64) (shdrs i64)) -> i64
+  (e/elf64-validate (w/raw data) 0 (len data) flags phdrs shdrs))
+
+;; Separate ident, file header, section table, program table and mapping rules.
+(def- elf-cases () -> str
+  (let* ((data (elf-image)) (b (w/raw (cat "x" data "y")))
+         (sht (cat (w/patch (w/patch data 40 (w/wire "7900000000000000")) 58 (w/wire "40000100")) (w/repeat 64 0)))
+         (meta (e/elf64-validate-into b 1 121 0 1 0 (e/elf64-meta-new))))
+    (cat
+      (w/check "elf.window-meta" (w/slots meta 14) (list 121 2 62 4194424 64 1 0 0 1 4194304 4194425 1 -1 -1))
+      (w/check "elf.span-outside" (e/elf64-validate b 1 123 0 1 0) -1)
+      (w/check "elf.phdr-N" (elf data 0 1 0) 121)
+      (w/check "elf.phdr-N+1" (elf data 0 0 0) -4)
+      (w/check "elf.shdr-N" (elf sht 0 1 1) 185)
+      (w/check "elf.shdr-N+1" (elf sht 0 1 0) -4)
+      (w/check "elf.shdr-overrun" (elf (sub sht 0 184) 0 1 1) -5)
+      (w/check "elf.shdr-null" (elf (w/patch sht 125 (w/wire "01")) 0 1 1) -13)
+      (w/check "elf.shdr-string-index" (elf (w/patch sht 62 (w/wire "01")) 0 1 1) -5)
+      (w/check "elf.bad-magic" (elf (w/patch data 0 "x") 0 1 0) -2)
+      (w/check "elf.bad-ident-class" (elf (w/patch data 4 (w/wire "01")) 0 1 0) -2)
+      (w/check "elf.bad-ident-data" (elf (w/patch data 5 (w/wire "02")) 0 1 0) -2)
+      (w/check "elf.bad-ident-pad" (elf (w/patch data 15 (w/wire "01")) 0 1 0) -2)
+      (w/check "elf.bad-type" (elf (w/patch data 16 (w/wire "04")) 0 1 0) -3)
+      (w/check "elf.bad-machine" (elf (w/patch data 18 (w/wire "3f")) 0 1 0) -3)
+      (w/check "elf.bad-version" (elf (w/patch data 20 (w/wire "02")) 0 1 0) -3)
+      (w/check "elf.bad-ehsize" (elf (w/patch data 52 (w/wire "3f")) 0 1 0) -4)
+      (w/check "elf.bad-phentsize" (elf (w/patch data 54 (w/wire "37")) 0 1 0) -4)
+      (w/check "elf.phdr-overrun" (elf (sub data 0 119) 0 1 0) -5)
+      (w/check "elf.phdr-u64" (elf (w/patch data 32 (w/wire "ffffffffffffffff")) 0 1 0) -5)
+      (w/check "elf.segment-overrun" (elf (sub data 0 120) 0 1 0) -6)
+      (w/check "elf.segment-u64" (elf (w/patch data 88 (w/wire "ffffffffffffffff")) 0 1 0) -6)
+      (w/check "elf.filesz-vs-memsz" (elf (w/patch data 104 (w/wire "78")) 0 1 0) -6)
+      (w/check "elf.align" (elf (w/patch data 112 (w/wire "0200")) 0 1 0) -8)
+      ;; 0x600000 is congruent to file offset zero for both 8192 and 6144.
+      (let ((moved (w/patch (w/patch (w/patch data 26 (w/wire "60")) 82 (w/wire "60")) 90 (w/wire "60"))))
+        (cat
+          (w/check "elf.align-power-two" (elf (w/patch moved 112 (w/wire "0020")) 0 1 0) 121)
+          (w/check "elf.align-not-power-two" (elf (w/patch moved 112 (w/wire "0018")) 0 1 0) -8)))
+      (w/check "elf.page-congruence" (elf (w/patch (w/patch data 80 (w/wire "01")) 112 (w/wire "0100")) 0 1 0) -8)
+      (w/check "elf.wx" (elf (w/patch data 68 (w/wire "07")) 0 1 0) -7)
+      ;; Allow W+X and clear e_entry so neither policy nor entry lookup masks the limit.
+      (let ((no-entry (w/patch data 24 (w/repeat 8 0))))
+        (cat
+          (w/check "elf.flags-N" (elf (w/patch no-entry 68 (w/wire "07")) 1 1 0) 121)
+          (w/check "elf.flags-N+1" (elf (w/patch no-entry 68 (w/wire "08")) 1 1 0) -7)))
+      (w/check "elf.flags-reserved" (elf (w/patch data 68 (w/wire "0d")) 0 1 0) -7)
+      (w/check "elf.stack-required" (elf data 16 1 0) -7)
+      (w/check "elf.entry-at-end" (elf (w/patch data 24 (w/wire "79")) 0 1 0) -10)
+      (w/check "elf.no-load" (elf (w/patch (w/patch data 24 (w/repeat 8 0)) 64 (w/wire "00")) 0 1 0) -10)
+      (w/check "elf.error-text" (w/outcome (e/elf64-validate-checked b 1 120 0 1 0))
+        "elf64: segment bounds, USER-VA ceiling, or 61-bit overflow"))))
+
+;; Mach-O x86-64: MH_EXECUTE, LC_SEGMENT_64 and one file-backed section.
+(def- macho-image () -> str
+  (w/wire (cat "cffaedfe07000001030000000200000001000000980000000000200000000000"
+            "19000000980000005f5f54455854000000000000000000000010000000000000"
+            "0010000000000000b80000000000000001000000000000000500000005000000"
+            "01000000000000005f5f74657874000000000000000000005f5f544558540000"
+            "000000000000000000100000000000000100000000000000b800000000000000"
+            "000000000000000000000000000000000000000000000000c3")))
+
+;; Run the thin or fat Mach-O validator with explicit policy and bounds.
+(def- macho ((data str) (flags i64) (commands i64) (arches i64)) -> i64
+  (m/macho-validate (w/raw data) 0 (len data) flags commands 1 arches))
+
+;; Compare a single thin image and then its aligned, big-endian fat wrapper.
+(def- macho-cases () -> str
+  (let* ((bin (macho-image))
+         (fat (cat (w/wire "cafebabe00000001010000070000000300000020000000b90000000500000000") bin))
+         (two (w/patch (w/patch (w/patch bin 16 (w/wire "02")) 20 (w/wire "b0")) 72 (w/wire "d0")))
+         (uuid (w/wire "1b000000180000000102030405060708090a0b0c0d0e0f10"))
+         (aux (cat (sub (w/patch two 152 (w/wire "d0")) 0 184) uuid (w/wire "c3")))
+         (empty-section (w/patch bin 144 (w/wire "00")))
+         (meta (m/macho-validate-into (w/raw fat) 0 217 7 1 1 1 (m/macho-meta-new))))
+    (cat
+      (w/check "macho.fat-meta" (w/slots meta 10) (list 217 1 1 16777223 2 1 1 1 2097152 64))
+      (w/check "macho.command-N" (macho bin 6 1 1) 185)
+      (w/check "macho.command-N-at-two" (macho aux 6 2 1) 209)
+      (w/check "macho.command-N+1" (macho aux 6 1 1) -4)
+      (w/check "macho.bad-magic" (macho (w/patch bin 0 "x") 6 1 1) -2)
+      (w/check "macho.fat-policy" (macho fat 6 1 1) -2)
+      (w/check "macho.fat-span" (macho (sub fat 0 216) 7 1 1) -3)
+      (w/check "macho.fat-alignment" (macho (w/patch fat 27 (w/wire "06")) 7 1 1) -3)
+      (w/check "macho.fat-subtype" (macho (w/patch fat 15 (w/wire "04")) 7 1 1) -4)
+      (w/check "macho.reserved" (macho (w/patch bin 28 (w/wire "01")) 6 1 1) -4)
+      (w/check "macho.filetype" (macho (w/patch bin 12 (w/wire "0d")) 6 1 1) -4)
+      (w/check "macho.cpu" (macho (w/patch bin 4 (w/wire "06")) 14 1 1) -4)
+      (w/check "macho.pie" (macho (w/patch bin 26 (w/wire "00")) 6 1 1) -9)
+      (w/check "macho.cmd-alignment" (macho (w/patch bin 36 (w/wire "97")) 6 1 1) -5)
+      (w/check "macho.cmd-tail" (macho (w/patch aux 16 (w/wire "01")) 6 1 1) -5)
+      (w/check "macho.segment-at-end" (macho empty-section 6 1 1) 185)
+      (w/check "macho.segment-overrun" (macho (sub empty-section 0 184) 6 1 1) -6)
+      (w/check "macho.segment-u64" (macho (w/patch bin 56 (w/wire "ffffffffffffffff")) 6 1 1) -6)
+      (w/check "macho.segment-wx" (macho (w/patch bin 88 (w/wire "07")) 6 1 1) -8)
+      (w/check "macho.segment-init-prot" (macho (w/patch bin 92 (w/wire "03")) 6 1 1) -6)
+      (w/check "macho.section-range" (macho (cat (w/patch bin 144 (w/wire "02")) "x") 6 1 1) -6)
+      (w/check "macho.section-address" (macho (w/patch bin 137 (w/wire "0f")) 6 1 1) -6)
+      (w/check "macho.error-text" (m/macho-err-msg (macho fat 6 1 1)) "macho: truncated or invalid magic"))))
+
+;; One PE32+ section, 512-byte file alignment, 4 KiB RVA alignment, and 16 data directories.
+(def- pe-image () -> str
+  (cat "MZ" (w/repeat 58 0)
+    (w/wire (cat "400000005045000064860100000000000000000000000000f0002200"
+              "0b02000000020000000000000000000000100000001000000000004001000000"
+              "0010000000020000060000000000000006000000000000000020000000020000"
+              "0000000003004001000010000000000000100000000000000000100000000000"
+              "00100000000000000000000010000000"))
+    (w/repeat 128 0)
+    (w/wire "2e746578740000000100000000100000000200000002000000000000000000000000000020000060")
+    (w/repeat 144 0) (w/wire "c3") (w/repeat 511 0)))
+
+;; Run the checked PE parser, not the harness's independent DLL/COFF checks.
+(def- pe ((data str) (flags i64) (sections i64) (size i64)) -> i64
+  (p/pe-validate (w/raw data) 0 (len data) flags sections size))
+
+;; Mutate one DOS, COFF, optional-header, or section declaration at a time.
+(def- pe-cases () -> str
+  (let* ((data (pe-image))
+         (second (w/patch (w/patch (sub data 328 368) 12 (w/wire "00200000")) 20 (w/wire "00040000")))
+         (two (cat (w/patch (w/patch (w/patch data 368 second) 70 (w/wire "02")) 144 (w/wire "0030")) (w/repeat 512 0)))
+         (misaligned (cat (sub data 0 60) (w/wire "4100000000") (sub data 64 511) (sub data 512 1024)))
+         ;; Use the PE32 layout (96 bytes plus 16 directories) with unrecognized magic.
+         (bad-magic (cat (sub (w/patch data 84 (w/wire "e00022000c01")) 0 160)
+                      (w/repeat 20 0) (w/wire "10000000") (w/repeat 128 0)
+                      (sub data 328 368) (w/repeat 16 0) (sub data 368 1024)))
+         ;; Headers and raw section offset/size are all multiples of 0x300.
+         (bad-file (w/patch (w/patch (w/patch
+                      (cat (sub data 0 512) (w/repeat 256 0) (sub data 512 1024) (w/repeat 256 0))
+                      124 (w/wire "0003")) 148 (w/wire "0003")) 344 (w/wire "0003000000030000")))
+         ;; Stay above 4 KiB so the low-alignment policy does not also reject it.
+         (bad-section (w/patch (w/patch (w/patch (w/patch data 120 (w/wire "0030"))
+                                  144 (w/wire "0060")) 104 (w/wire "0030")) 340 (w/wire "0030")))
+         (too-many-dirs (cat (sub (w/patch (w/patch data 84 (w/wire "f800")) 196 (w/wire "11")) 0 328)
+                          (w/repeat 8 0) (sub data 328 368) (sub data 376 1024)))
+         (meta (p/pe-validate-into (w/raw data) 0 1024 15 1 8192 (p/pe-meta-new))))
+    (cat
+      (w/check "pe.meta" (w/slots meta 10) (list 1024 1 34404 1 4096 8192 512 320 1024 64))
+      (w/check "pe.sections-N" (pe data 15 1 8192) 1024)
+      (w/check "pe.sections-N-at-two" (pe two 15 2 12288) 1536)
+      (w/check "pe.sections-N+1" (pe two 15 1 12288) -4)
+      (w/check "pe.image-budget-N+1" (pe data 15 1 8191) -5)
+      (w/check "pe.bad-dos" (pe (w/patch data 0 "x") 15 1 8192) -2)
+      (w/check "pe.lfanew-alignment" (pe misaligned 15 1 8192) -2)
+      (w/check "pe.lfanew-range" (pe (w/patch data 60 (w/wire "fcffff7f")) 15 1 8192) -2)
+      (w/check "pe.bad-signature" (pe (w/patch data 64 "x") 15 1 8192) -3)
+      (w/check "pe.zero-sections" (pe (w/patch data 70 (w/wire "00")) 15 1 8192) -4)
+      (w/check "pe.section-table-overrun" (pe (sub data 0 367) 15 1 8192) -4)
+      (w/check "pe.bad-optional-magic" (pe bad-magic 15 1 8192) -5)
+      (w/check "pe.bad-file-align" (pe bad-file 15 1 8192) -5)
+      (w/check "pe.bad-section-align" (pe bad-section 15 1 24576) -5)
+      (w/check "pe.bad-header-size" (pe (w/patch data 148 (w/wire "0102")) 15 1 8192) -5)
+      (w/check "pe.entry-at-end" (pe (w/patch data 104 (w/wire "0020")) 15 1 8192) -5)
+      (w/check "pe.directory-count" (pe too-many-dirs 15 1 8192) -5)
+      (w/check "pe.directory-overrun" (pe (w/patch data 200 (w/wire "ff1f000002000000")) 15 1 8192) -7)
+      (w/check "pe.virtual-overrun" (pe (w/patch data 336 (w/wire "0110")) 15 1 8192) -6)
+      (w/check "pe.raw-overrun" (pe (sub data 0 1023) 15 1 8192) -6)
+      (w/check "pe.raw-align" (pe (cat (w/patch data 348 (w/wire "01")) (w/wire "00")) 15 1 8192) -6)
+      (w/check "pe.section-overlap" (pe (w/patch two 380 (w/wire "0010")) 15 2 12288) -10)
+      (w/check "pe.wx" (pe (w/patch data 367 (w/wire "e0")) 15 1 8192) -8)
+      (w/check "pe.nx" (pe (w/patch data 159 (w/wire "00")) 15 1 8192) -9)
+      (w/check "pe.overlay" (pe (cat data "x") 15 1 8192) -11)
+      (w/check "pe.error-text" (p/pe-err-msg (pe (w/patch data 64 "x") 15 1 8192)) "pe: invalid PE signature"))))
+
+;; Assert both numbers and diagnostic text on each target.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (elf-cases) (macho-cases) (pe-cases))))
