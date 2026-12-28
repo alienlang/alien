@@ -1,0 +1,76 @@
+;;; tests/media/sdk_c_driver/support_mods/heap.aln -- Fail-fast C heap, byte buffer and raw struct field helpers for the SDK driver.
+
+(module sdk_c_driver.support_mods.heap
+  (export chk zalloc free-all hex-buf hex-step has-sub dup-buf fill mem-eq cstr u8@ u32@ u64@ ptr@ u32! u8!
+          ptr! u64!)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-abort "abort" () -> void)
+
+  ;; Always-active fail-fast check mirroring the C CHECK macro (prints the tag, then abort()).
+  (def chk ((ok bool) (tag str)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "CHECK FAILED: sdk_c_driver " tag)) (c-abort) 1)))
+
+  ;; Zeroed C heap block of n bytes (never NULL).
+  (def zalloc ((n int)) -> int (!io !ffi)
+    (let ((p (c-calloc 1 n))) (chk (not (= p 0)) "calloc") p))
+
+  ;; Frees every C heap block in ps.
+  (def free-all ((ps (list int))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+  ;; Copies hex-encoded bytes into a fresh C heap block, asserting the expected byte count.
+  (def hex-buf ((h str) (n i64)) -> int (!io !ffi)
+    (let ((p (zalloc (if (fx> n 0) n 1))))
+      (chk (fx= (len h) (fx* 2 n)) (cat "fixture length " (str n)))
+      (hex-step p h 0 n)
+      p))
+
+  ;; Decodes one lowercase/uppercase ASCII hex digit (aborts on anything else).
+  (def- hex-digit ((c i64)) -> i64 (!io !ffi)
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t (progn (chk nil "fixture hex digit") 0))))
+
+  ;; Writes hex pairs h[2i..2n) as bytes p[i..n).
+  (def hex-step ((p int) (h str) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 p i (fx+ (fx* 16 (hex-digit (byte h (fx* 2 i)))) (hex-digit (byte h (fx+ (fx* 2 i) 1)))))
+             (hex-step p h (fx+ i 1) n))))
+
+  ;; Substring test for diagnostics.
+  (def has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Copies n bytes of src into a fresh C heap block.
+  (def dup-buf ((src int) (n i64)) -> int (!io !ffi)
+    (let ((p (zalloc n))) (ffi-memcpy p src n) p))
+
+  ;; Fills p[i..n) with byte v.
+  (def fill ((p int) (v i64) (n i64)) -> i64 !ffi
+    (progn (ffi-memset p v n) 0))
+
+  ;; Byte-equality of two C spans of n bytes.
+  (def mem-eq ((a int) (b int) (n i64)) -> bool !ffi
+    (ffi-memeq a 0 b 0 n))
+
+  ;; NUL-terminated C string at p as an Alien str ("" for NULL).
+  (def cstr ((p int)) -> str !ffi
+    (let ((r (ffi-read-cstr p 4096))) (if (null r) "" r)))
+
+  ;; Field readers and writers over raw C structs.
+  (def u8@ ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+  (def u32@ ((p int) (o i64)) -> i64 !ffi (ffi-read-u32 p o))
+  (def u64@ ((p int) (o i64)) -> int !ffi (ffi-read-u64 p o))
+  (def ptr@ ((p int) (o i64)) -> int !ffi (ffi-read-ptr p o))
+  (def u32! ((p int) (o i64) (v i64)) -> int !ffi (progn (put-u32 p o v) p))
+  (def u8! ((p int) (o i64) (v i64)) -> int !ffi (progn (ffi-write-u8 p o v) p))
+  (def ptr! ((p int) (o i64) (v int)) -> int !ffi (progn (ffi-write-ptr p o v) p))
+  (def u64! ((p int) (o i64) (v int)) -> int !ffi (progn (ffi-write-u64 p o v) p))
+
+  ;; 32-bit little-endian store (ffi has no plain u32 writer; i32 store of the low 32 bits).
+  (def- put-u32 ((p int) (o i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i32 p o (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0)))

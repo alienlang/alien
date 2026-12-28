@@ -1,0 +1,51 @@
+;;; tests/stdlib/media/audio_regress/review_mods/flac_options.aln -- FLAC metadata order and scaling, invalid padding and thread clamps.
+
+(module audio_regress.review_mods.flac_options
+  (export check-h3 check-h4)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_meta :as fm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import media_stdlib_helpers :only (bytes-of))
+  (import audio_regress.fixtures :only (ipcm sig fails))
+
+  ;; k reserved (type 10) empty metadata blocks after STREAMINFO, the last flagged.
+  (def- reserved-blocks ((k i64)) -> str
+    (cat (strbuf-to-str (rb-loop (fx- k 1) (strbuf-new (fx* 4 k)))) (bytes-of (list 138 0 0 0))))
+
+  ;; Appends k reserved blocks without the last flag.
+  (def- rb-loop ((k i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= k 0) sb (rb-loop (fx- k 1) (strbuf-push-u32! sb 10))))
+
+  ;; H3: 30,000 metadata blocks parse in linear time, and block lists keep stream order.
+  (def check-h3 () -> str !io
+    (let* ((si (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil))
+           (s (cat "fLaC" si (reserved-blocks 30000)))
+           (t0 (sys-time-ns)) (r (fm/parse-meta s)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (ordered (cat "fLaC" si (fm/application-block (fm/make-application 1 "a") nil) (fm/application-block (fm/make-application 2 "b") nil)
+                         (fm/seektable-block (list (fm/make-seekpoint 0 0 16) (fm/make-seekpoint 4096 100 16)) nil)
+                         (fm/vorbis-block "v" (list "A=1" "B=2") nil) (fm/application-block (fm/make-application 3 "c") t))))
+      (fails (list (cons (res/ok-p r) "30,000-block metadata rejected")
+                   (cons (fx< ms 300) (cat "30,000 metadata blocks took " (str ms) " ms"))
+                   (cons (match (fm/parse-meta ordered)
+                           ((res/Ok m) (and (equal (app-ids (fm/flacmeta-apps m) nil) (list 1 2 3))
+                                            (equal (fm/flacmeta-comments m) (list "A=1" "B=2"))
+                                            (fx= (fm/seekpoint-sample (car (cdr (fm/flacmeta-seektable m)))) 4096)))
+                           ((res/Err _) nil)) "metadata block order changed")))))
+
+  ;; Application ids in order.
+  (def- app-ids ((xs (list fm/Application)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (app-ids (cdr xs) (cons (fm/application-id (car xs)) acc))))
+
+  ;; H4: negative PADDING is an error; thread counts are clamped (results identical to sequential).
+  (def check-h4 () -> str
+    (let* ((p (ipcm 44100 2 16 (sig 2000 2 16))) (l5 (fe/enc-level 5)) (huge 576460752303423488)
+           (seq (fe/flac-encode-opts p (fe/with-blocksize l5 16))))
+      (fails (list (cons (res/err-p (fe/flac-encode-opts p (fe/with-metadata l5 -1000000 nil 0))) "negative PADDING accepted")
+                   (cons (match seq
+                           ((res/Ok f) (and (match (fe/flac-encode-opts p (fe/with-threads (fe/with-blocksize l5 16) huge)) ((res/Ok g) (equal f g)) ((res/Err _) nil))
+                                            (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t huge)) ((res/Ok q) (pcm/pcm-equal p q)) ((res/Err _) nil))
+                                            (match (flac/flac-decode-opts f (flac/make-flacopts (pcm/default-limits) t huge)) ((res/Ok q) (pcm/pcm-equal p q)) ((res/Err _) nil))))
+                           ((res/Err _) nil))
+                         "2^59 threads not handled"))))))

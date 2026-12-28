@@ -1,0 +1,24 @@
+;;; tests/media/sdk_c_driver/support_mods/constants.aln -- Frozen AmmError, pixel and container codes and boundary lengths for the C-ABI suite.
+
+(module sdk_c_driver.support_mods.constants
+  (export e-ok e-arg e-unsup e-limit e-oom e-disabled e-trapped e-shutdown pix-rgb pix-rgba fmt-png fmt-ll
+          fmt-vp8 fmt-jpeg m64p1 m256p1 png-n)
+
+  ;; Frozen AmmError codes, pixel and container formats, and the 64 MiB + 1 / 256 MiB + 1 length probes.
+  (def e-ok () -> i64 0)
+  (def e-arg () -> i64 1)
+  (def e-unsup () -> i64 2)
+  (def e-limit () -> i64 3)
+  (def e-oom () -> i64 5)
+  (def e-disabled () -> i64 7)
+  (def e-trapped () -> i64 8)
+  (def e-shutdown () -> i64 9)
+  (def pix-rgb () -> i64 2)
+  (def pix-rgba () -> i64 3)
+  (def fmt-png () -> i64 1)
+  (def fmt-ll () -> i64 2)
+  (def fmt-vp8 () -> i64 3)
+  (def fmt-jpeg () -> i64 4)
+  (def m64p1 () -> i64 67108865)
+  (def m256p1 () -> i64 268435457)
+  (def png-n () -> i64 70))

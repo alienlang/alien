@@ -2,190 +2,36 @@
 
 (module audio_regress.review_findings
   (export check-c1 check-c2 check-c3 check-h1 check-h2 check-h3 check-h4 check-m1 check-m3 check-l1)
-  (import result :as res)
-  (import audio_pcm :as pcm)
-  (import wav :as wav)
-  (import flac_meta :as fm)
-  (import flac :as flac)
-  (import flac_enc :as fe)
-  (import audio :as audio)
-  (import media_stdlib_helpers :only (bits bytes-of fill-bytes le32))
-  (import audio_regress.fixtures :only (with-crc8 frame hdr stream ipcm fpcm sig fails trap-frame i64-vec-to-list
-    rep-int))
+  (import audio_regress.review_mods.pcm_checks :as pcm_checks)
+  (import audio_regress.review_mods.flac_frames :as flac_frames)
+  (import audio_regress.review_mods.flac_options :as flac_options)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Checks (each returns "" or a failure description)
-  ;; ---------------------------------------------------------------------------
-
-  ;; n stereo CONSTANT frames of 65535 samples, frame numbers 0.. (2-byte coded numbers past 127).
-  (def- const-frames ((i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (let ((num (if (fx< i 128) (bytes-of (list i)) (bytes-of (list (fxor 192 (fxshr i 6)) (fxor 128 (fxand i 63)))))))
-        (const-frames (fx+ i 1) n (cons (frame (with-crc8 (cat (bytes-of (list 255 248 121 24)) num (bytes-of (list 255 254))))
-                                               (bits (list (cons 0 8) (cons 5 16) (cons 0 8) (cons 7 16))))
-                                        acc)))))
-
-  ;; C1: 34,078,200 FLAC samples and 33,554,433 WAV samples exceed the vector ceiling and must be rejected, as must a
-  ;; merge of 33 x 2^20 frames; the default sample limit is the ceiling itself.
-  (def check-c1 () -> str
-    (let* ((f (stream 16 65535 44100 2 16 0 "" (const-frames 0 260 nil)))
-           (w (cat "RIFF" (le32 (fx+ 36 33554433)) "WAVE" "fmt " (le32 16)
-                   (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) 1) 1) 8000) 8000) 1) 8))
-                   "data" (le32 33554433) (fill-bytes 33554433 128)))
-           (m (ipcm 8000 1 16 nil)) (big (pcm/make-pcm 8000 1 16 16 1048576 nil (i64-vec-make 1048576 3) (pcm/empty-f64) 0)))
-      (fails (list (cons (res/err-p (flac/flac-decode f)) "FLAC over the vector ceiling not rejected")
-                   (cons (res/err-p (wav/wav-decode w)) "WAV over the vector ceiling not rejected")
-                   (cons (res/err-p (audio/merge-channels (rep big 33 nil))) "merge over the vector ceiling not rejected")
-                   (cons (res/ok-p (audio/merge-channels (list m m))) "empty merge failed")
-                   (cons (fx<= (pcm/audiolimits-max-samples (pcm/default-limits)) 33554432) "default max-samples above the ceiling")))))
-
-  ;; k copies of x.
-  (def- rep ((x pcm/Pcm) (k i64) (acc (list pcm/Pcm))) -> (list pcm/Pcm)
-    (if (fx<= k 0) acc (rep x (fx- k 1) (cons x acc))))
-
-  ;; True when x is NaN.
-  (def- nanp ((x f64)) -> bool
-    (not (f64= x x)))
+  ;; Checks the sample ceiling for FLAC decoding, WAV decoding and PCM channel merging.
+  (def check-c1 () -> str (pcm_checks/check-c1))
 
   ;; C2: infinities and huge values give clean meter results, and NaN propagates.
-  (def check-c2 () -> str
-    (let* ((inf (f64 "inf")) (ninf (f64 "-inf")) (nan (f64 "nan")) (st (pcm/make-pcm 44100 2 64 64 2 t (pcm/empty-i64) (f64-vec-from-list (list nan 0.5 0.25 0.5)) 0)))
-      (fails (list (cons (f64= (audio/peak-dbfs (fpcm (list inf))) inf) "peak of +inf is not +inf")
-                   (cons (f64= (audio/peak-dbfs (fpcm (list ninf 0.5))) inf) "peak of -inf is not +inf")
-                   (cons (f64= (audio/rms-dbfs (fpcm (list inf))) inf) "rms of +inf is not +inf")
-                   (cons (let ((r (audio/rms-dbfs (fpcm (list 1.0e200))))) (and (f64> r 3999.9) (f64< r 4000.1))) "rms of 1e200 is not 4000 dB")
-                   (cons (nanp (audio/peak-dbfs (fpcm (list nan 0.5)))) "peak with NaN is not NaN")
-                   (cons (nanp (audio/rms-dbfs (fpcm (list nan 0.5)))) "rms with NaN is not NaN")
-                   (cons (nanp (audio/channel-peak-dbfs st 0)) "channel peak with NaN is not NaN")
-                   (cons (let ((r (audio/channel-rms-dbfs st 1))) (and (f64> r -6.03) (f64< r -6.01))) "clean channel rms changed")
-                   (cons (f64= (audio/peak-dbfs (fpcm (list 0.0 0.0))) ninf) "silence is not -inf")))))
+  (def check-c2 () -> str (pcm_checks/check-c2))
 
-  ;; C3: rate-0 FLAC streams are rejected, resampling rejects a zero source rate and oversized outputs, and an extreme
-  ;; sinc downsample of 10 frames completes.
-  (def check-c3 () -> str
-    (let* ((f0 (stream 16 16 0 1 16 16 "" (list (frame (hdr 6 0 0 4 0 (bytes-of (list 15))) (bits (list (cons 0 8) (cons 5 16)))))))
-           (z (pcm/make-pcm 0 1 16 16 4 nil (i64-vec-from-list (list 1 2 3 4)) (pcm/empty-f64) 0))
-           (one (pcm/make-pcm 1 1 16 16 1000 nil (i64-vec-make 1000 100) (pcm/empty-f64) 0))
-           (fast (pcm/make-pcm 100000000 1 16 16 10 nil (i64-vec-make 10 100) (pcm/empty-f64) 0)))
-      (fails (list (cons (res/err-p (flac/flac-decode f0)) "STREAMINFO rate 0 with audio accepted")
-                   (cons (res/err-p (audio/resample-linear z 48000)) "linear resample of a rate-0 Pcm not rejected")
-                   (cons (res/err-p (audio/resample-sinc z 48000)) "sinc resample of a rate-0 Pcm not rejected")
-                   (cons (res/err-p (audio/resample-linear one 192000)) "192,000,000-frame resample not rejected")
-                   (cons (match (audio/resample-sinc fast 1) ((res/Ok q) (fx= (pcm/pcm-frames q) 1)) ((res/Err _) nil)) "1e8 -> 1 Hz sinc resample failed")))))
-
-  ;; Decodes f and compares with samples xs (MD5 verified), sequentially and with 4 runs.
-  (def- decodes-to ((f str) (xs (list i64))) -> bool
-    (and (match (flac/flac-decode-full f (flac/default-flac-opts))
-           ((res/Ok d) (and (flac/flacdecoded-md5-checked d) (equal (i64-vec-to-list (pcm/pcm-samples (flac/flacdecoded-pcm d))) xs)))
-           ((res/Err _) nil))
-         (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
-           ((res/Ok p) (equal (i64-vec-to-list (pcm/pcm-samples p)) xs))
-           ((res/Err _) nil))))
-
-  ;; MD5 of 16-bit samples.
-  (def- md5-16 ((xs (list i64))) -> str
-    (pcm/md5-samples (i64-vec-from-list xs) (len xs) 16))
+  ;; Checks invalid sample rates, oversized resampling and extreme sinc downsampling.
+  (def check-c3 () -> str (pcm_checks/check-c3))
 
   ;; H1: valid streams whose payload imitates a frame header, or holds "TAG" at len - 128, decode exactly.
-  (def check-h1 () -> str
-    (let* ((t0 (trap-frame nil t)) (xs (cdr t0))
-           (one (stream 192 192 44100 1 16 192 (md5-16 xs) (list (car t0))))
-           (f1 (frame (hdr 1 9 0 4 1 "") (bits (list (cons 0 8) (cons 1234 16)))))
-           (xs2 (append xs (rep-int 1234 192 nil)))
-           (two (stream 192 192 44100 1 16 384 (md5-16 xs2) (list (car t0) f1)))
-           (tg (trap-frame t nil)) (xt (cdr tg))
-           (tagged (stream 192 192 44100 1 16 192 (md5-16 xt) (list (car tg)))))
-      (fails (list (cons (decodes-to one xs) "one-frame false-sync stream does not decode")
-                   (cons (decodes-to two xs2) "two-frame false-sync stream does not decode")
-                   (cons (and (fx= (len tagged) 435) (string-eq-at tagged 307 "TAG")) "TAG fixture misbuilt")
-                   (cons (decodes-to tagged xt) "stream with TAG at len - 128 does not decode")))))
+  (def check-h1 () -> str (flac_frames/check-h1))
 
-  ;; A 16-sample stream (block size code 6, 8-bit size 15) of one frame with assignment a and subframe bits.
-  (def- tiny ((ch i64) (a i64) (sub (list (pair i64 i64)))) -> str
-    (stream 16 16 44100 ch 16 16 "" (list (frame (hdr 6 9 a 4 0 (bytes-of (list 15))) (bits sub)))))
-
-  ;; H2: samples past the 16-bit range (LPC feedback, FIXED overflow, left-side decorrelation) are rejected, and an
-  ;; in-range left-side frame still decodes.
-  (def check-h2 () -> str
-    (let* ((boom (stream 16 64 44100 1 16 64 "" (list (frame (hdr 6 9 0 4 0 (bytes-of (list 63)))
-                                                              (bits (list (cons 64 8) (cons 32767 16) (cons 14 4) (cons 0 5) (cons 16383 15)
-                                                                          (cons 0 2) (cons 0 4) (cons 15 4) (cons 0 5)))))))
-           (fix (tiny 1 0 (append (list (cons 18 8) (cons 32767 16) (cons 0 2) (cons 0 4) (cons 15 4) (cons 2 5) (cons 1 2)) (zeros2 14))))
-           (oor (tiny 2 8 (list (cons 0 8) (cons -32768 16) (cons 0 8) (cons 32768 17))))
-           (ok (tiny 2 8 (list (cons 0 8) (cons -32768 16) (cons 0 8) (cons -1 17)))))
-      (fails (list (cons (res/err-p (flac/flac-decode boom)) "LPC feedback overflow accepted")
-                   (cons (res/err-p (flac/flac-decode fix)) "FIXED sample 32768 accepted")
-                   (cons (res/err-p (flac/flac-decode oor)) "left-side right channel -65536 accepted")
-                   (cons (match (flac/flac-decode ok) ((res/Ok p) (and (fx= (i64-vec-ref (pcm/pcm-samples p) 0) -32768) (fx= (i64-vec-ref (pcm/pcm-samples p) 1) -32767)))
-                           ((res/Err _) nil)) "in-range left-side frame rejected")))))
-
-  ;; k two-bit zero residual fields.
-  (def- zeros2 ((k i64)) -> (list (pair i64 i64))
-    (if (fx<= k 0) nil (cons (cons 0 2) (zeros2 (fx- k 1)))))
-
-  ;; k reserved (type 10) empty metadata blocks after STREAMINFO, the last flagged.
-  (def- reserved-blocks ((k i64)) -> str
-    (cat (strbuf-to-str (rb-loop (fx- k 1) (strbuf-new (fx* 4 k)))) (bytes-of (list 138 0 0 0))))
-
-  ;; Appends k reserved blocks without the last flag.
-  (def- rb-loop ((k i64) (sb !strbuf)) -> !strbuf
-    (if (fx<= k 0) sb (rb-loop (fx- k 1) (strbuf-push-u32! sb 10))))
+  ;; Checks that reconstructed FLAC samples stay within their bit depth.
+  (def check-h2 () -> str (flac_frames/check-h2))
 
   ;; H3: 30,000 metadata blocks parse in linear time, and block lists keep stream order.
-  (def check-h3 () -> str !io
-    (let* ((si (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil))
-           (s (cat "fLaC" si (reserved-blocks 30000)))
-           (t0 (sys-time-ns)) (r (fm/parse-meta s)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-           (ordered (cat "fLaC" si (fm/application-block (fm/make-application 1 "a") nil) (fm/application-block (fm/make-application 2 "b") nil)
-                         (fm/seektable-block (list (fm/make-seekpoint 0 0 16) (fm/make-seekpoint 4096 100 16)) nil)
-                         (fm/vorbis-block "v" (list "A=1" "B=2") nil) (fm/application-block (fm/make-application 3 "c") t))))
-      (fails (list (cons (res/ok-p r) "30,000-block metadata rejected")
-                   (cons (fx< ms 300) (cat "30,000 metadata blocks took " (str ms) " ms"))
-                   (cons (match (fm/parse-meta ordered)
-                           ((res/Ok m) (and (equal (app-ids (fm/flacmeta-apps m) nil) (list 1 2 3))
-                                            (equal (fm/flacmeta-comments m) (list "A=1" "B=2"))
-                                            (fx= (fm/seekpoint-sample (car (cdr (fm/flacmeta-seektable m)))) 4096)))
-                           ((res/Err _) nil)) "metadata block order changed")))))
-
-  ;; Application ids in order.
-  (def- app-ids ((xs (list fm/Application)) (acc (list i64))) -> (list i64)
-    (if (null xs) (reverse acc) (app-ids (cdr xs) (cons (fm/application-id (car xs)) acc))))
+  (def check-h3 () -> str !io (flac_options/check-h3))
 
   ;; H4: negative PADDING is an error; thread counts are clamped (results identical to sequential).
-  (def check-h4 () -> str
-    (let* ((p (ipcm 44100 2 16 (sig 2000 2 16))) (l5 (fe/enc-level 5)) (huge 576460752303423488)
-           (seq (fe/flac-encode-opts p (fe/with-blocksize l5 16))))
-      (fails (list (cons (res/err-p (fe/flac-encode-opts p (fe/with-metadata l5 -1000000 nil 0))) "negative PADDING accepted")
-                   (cons (match seq
-                           ((res/Ok f) (and (match (fe/flac-encode-opts p (fe/with-threads (fe/with-blocksize l5 16) huge)) ((res/Ok g) (equal f g)) ((res/Err _) nil))
-                                            (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t huge)) ((res/Ok q) (pcm/pcm-equal p q)) ((res/Err _) nil))
-                                            (match (flac/flac-decode-opts f (flac/make-flacopts (pcm/default-limits) t huge)) ((res/Ok q) (pcm/pcm-equal p q)) ((res/Err _) nil))))
-                           ((res/Err _) nil))
-                         "2^59 threads not handled")))))
+  (def check-h4 () -> str (flac_options/check-h4))
 
   ;; M1: wav-encode refuses containers that are not whole bytes, rates of 2^32 and above, and depths below 1.
-  (def check-m1 () -> str
-    (let ((p8 (ipcm 8000 1 8 (list 1 2))))
-      (fails (list (cons (res/err-p (wav/wav-encode (pcm/pcm-with-container p8 17))) "17-bit container accepted")
-                   (cons (res/err-p (wav/wav-encode (ipcm 4294967296 1 16 (list 1 2)))) "rate 2^32 accepted")
-                   (cons (res/err-p (wav/wav-encode (ipcm 5000000000 1 16 (list 1 2)))) "rate 5e9 accepted")
-                   (cons (res/err-p (wav/wav-encode (pcm/make-pcm 44100 1 -5 16 2 nil (i64-vec-from-list (list 0 0)) (pcm/empty-f64) 0))) "depth -5 accepted")
-                   (cons (not (pcm/samples-in-range (pcm/make-pcm 44100 1 0 16 1 nil (i64-vec-from-list (list 0)) (pcm/empty-f64) 0))) "depth 0 reported in range")
-                   (cons (res/err-p (wav/wav-encode (pcm/make-pcm 44100 1 64 64 33554432 t (pcm/empty-i64) (f64-vec-make 33554432 0.0) 0))) ">256 MiB WAV accepted")
-                   (cons (res/ok-p (wav/wav-encode p8)) "plain 8-bit WAV rejected")))))
+  (def check-m1 () -> str (pcm_checks/check-m1))
 
   ;; M3: overlong coded frame numbers (2-byte and 7-byte zero) are rejected.
-  (def check-m3 () -> str
-    (let* ((sub (bits (list (cons 0 8) (cons 9 16))))
-           (fixed (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 248 105 8 192 128 15))) sub))))
-           (var (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 249 105 8 254 128 128 128 128 128 128 15))) sub))))
-           (good (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 248 105 8 0 15))) sub)))))
-      (fails (list (cons (res/err-p (flac/flac-decode fixed)) "overlong 2-byte frame number accepted")
-                   (cons (res/err-p (flac/flac-decode var)) "overlong 7-byte sample number accepted")
-                   (cons (res/ok-p (flac/flac-decode good)) "canonical frame number rejected")))))
+  (def check-m3 () -> str (flac_frames/check-m3))
 
   ;; L1: convert-bits narrows with ties rounded away from zero.
-  (def check-l1 () -> str
-    (match (audio/convert-bits (ipcm 8000 1 16 (list -3 3 -5 5 -4 4)) 15)
-      ((res/Ok q) (if (equal (i64-vec-to-list (pcm/pcm-samples q)) (list -2 2 -3 3 -2 2)) "" (cat "convert-bits gave " (str (i64-vec-to-list (pcm/pcm-samples q))))))
-      ((res/Err e) e))))
+  (def check-l1 () -> str (pcm_checks/check-l1)))

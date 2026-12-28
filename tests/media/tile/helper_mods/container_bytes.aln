@@ -1,0 +1,106 @@
+;;; tests/media/tile/helper_mods/container_bytes.aln -- PNG chunks, zlib bit streams and little-endian EXIF test fixtures.
+
+(module tile.helper_mods.container_bytes
+  (export u32be u16le u32le repeat-byte repeat-str png-chunk make-raw-png make-exif-tiff adler32-zeros
+          empty-dyn-block-bits pack-lsb-bits repeat-bits)
+
+  ;; Big-endian 32-bit string.
+  (def u32be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+  ;; Little-endian 16-bit string.
+  (def u16le ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+
+  ;; Little-endian 32-bit string.
+  (def u32le ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
+
+  ;; Tail-recursive helper pushing byte b n times into !strbuf.
+  (def- repeat-byte-go ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (repeat-byte-go b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+  ;; Repeats byte b n times into a flat string.
+  (def repeat-byte ((b i64) (n i64)) -> str
+    (repeat-byte-go b 0 n (strbuf-new (if (fx> n 0) n 1))))
+
+  ;; Tail-recursive helper building a list of n copies of s.
+  (def- repeat-str-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat acc) (repeat-str-go s (fx+ i 1) n (cons s acc))))
+
+  ;; Repeats string s n times into a flat string.
+  (def repeat-str ((s str) (n i64)) -> str
+    (repeat-str-go s 0 n nil))
+
+  ;; Computes one CRC-32 entry.
+  (def- crc32-step ((c i64) (b i64)) -> i64
+    (if (fx>= b 8) c (crc32-step (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ b 1))))
+
+  ;; Tail-recursive CRC-32 accumulator over s[i..n).
+  (def- crc32-str-go ((s str) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n)
+      (fxxor c 4294967295)
+      (crc32-str-go s (fx+ i 1) n (fxxor (fxshr c 8) (crc32-step (fxand (fxxor c (byte s i)) 255) 0)))))
+
+  ;; Computes IEEE CRC-32 over string s.
+  (def- crc32-str ((s str)) -> i64
+    (crc32-str-go s 0 (len s) 4294967295))
+
+  ;; Wraps a PNG chunk with length, 4-byte type, payload, and CRC-32.
+  (def png-chunk ((ctype str) (payload str)) -> str
+    (let ((body (cat ctype payload)))
+      (cat (u32be (len payload)) body (u32be (crc32-str body)))))
+
+  ;; Standard 8-byte PNG signature.
+  (def- png-sig () -> str
+    (bytes-concat (list (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10))))
+
+  ;; Builds a PNG from IHDR fields and raw chunk list (excluding signature and IEND).
+  (def make-raw-png ((w i64) (h i64) (bd i64) (ct i64) (im i64) (extra-chunks (list str))) -> str
+    (let ((ihdr (png-chunk "IHDR" (cat (u32be w) (u32be h) (bytes-byte bd) (bytes-byte ct)
+                                       (bytes-byte 0) (bytes-byte 0) (bytes-byte im)))))
+      (bytes-concat (cons (png-sig) (cons ihdr (append extra-chunks (list (png-chunk "IEND" ""))))))))
+
+  ;; Builds a minimal little-endian TIFF payload with IFD0 orientation tag 0x0112 = ori.
+  (def make-exif-tiff ((ori i64)) -> str
+    (cat "II" (u16le 42) (u32le 8) (u16le 1) (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0) (u32le 0)))
+
+  ;; Computes Adler-32 over n zero bytes in O(1) time (all-zero filtered PNG rows!).
+  (def adler32-zeros ((n i64)) -> i64
+    (let* ((s1 1)
+           (s2 (fxmod n 65521)))
+      (fxor (fxshl s2 16) s1)))
+
+  ;; Emits one non-final empty dynamic DEFLATE block (bfinal=0, btype=10, HLIT=257, HDIST=1, HCLEN=4, lit256 len=1, EOB=0).
+  (def empty-dyn-block-bits () -> (list i64)
+    (list 0 0 1                         ;; bfinal=0, btype=10 (LSB-first: 0, 1)
+          0 0 0 0 0                     ;; hlit=0 (257)
+          0 0 0 0 0                     ;; hdist=0 (1)
+          0 1 1 1                       ;; hclen=14 (18 clens, LSB-first: 0,1,1,1)
+          0 0 0  0 0 0  1 0 0           ;; cl[16]=0, cl[17]=0, cl[18]=1
+          0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[0,8,7,9]=0
+          0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[6,10,5,11]=0
+          0 0 0  0 0 0  0 0 0  0 0 0    ;; cl[4,12,3,13]=0
+          0 0 0  0 0 0  1 0 0           ;; cl[2]=0, cl[14]=0, cl[1]=1
+          0                             ;; lit 0 len = 1 (sym 1 = code 0)
+          1  1 1 1 1 1 1 1              ;; sym 18 (code 1) + 127 (138 zeros: lits 1..138)
+          1  0 1 0 1 0 1 1              ;; sym 18 (code 1) + 106 (117 zeros: lits 139..255)
+          0                             ;; lit 256 len = 1 (sym 1 = code 0)
+          0                             ;; dist 0 len = 1 (sym 1 = code 0)
+          1)) ;; EOB (lit 256 = code 1)
+
+  ;; Packs LSB-first bit list into a zlib stream prefixed with k empty dynamic blocks + final 1-byte stored block.
+  (def pack-lsb-bits ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
+    (if (null bs)
+      (let (((sb1 !strbuf) (if (fx> cnt 0) (strbuf-push-byte! sb cur) sb)))
+        (strbuf-to-str sb1))
+      (let ((cur1 (fxor cur (fxshl (car bs) cnt))) (cnt1 (fx+ cnt 1)))
+        (if (fx= cnt1 8)
+          (pack-lsb-bits (cdr bs) 0 0 (strbuf-push-byte! sb cur1))
+          (pack-lsb-bits (cdr bs) cur1 cnt1 sb)))))
+
+  ;; Repeats a bit list k times.
+  (def repeat-bits ((unit (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0) acc (repeat-bits unit (fx- k 1) (append unit acc)))))
