@@ -4,6 +4,7 @@
 ;;; set by the target, `--lib`, OpenTelemetry, `-Os` and, in a closed Linux program, by the features that it does not use. This
 ;;; prints each text of a routine once, with the variants that have it:
 ;;;   ((LABEL...) (func ...))   LABEL is TARGET or TARGET+TAG+TAG with the tags that this routine mentions
+;;;   (variant TARGET TAG...) each variant that ships, with all of these tags that it has, also those that a routine does not mention
 ;;;   (asm TARGET N...)         the numbers from 62256 on in the handwritten assembly, the low half of the first offset looked for
 ;;;   (ops (OP EFFECTS)...)     each operation that occurs, with the effects that the compiler ascribes to it
 
@@ -20,7 +21,7 @@
 ;; Label of target name for a routine that mentions the tags of set m, under the tags of chain.
 (def- xa-clp-label (tags m chain name) (if (null tags) name (xa-clp-label (cdr tags) m chain (if (and (has m (car tags)) (member (car tags) chain)) (cat name "+" (car tags)) name))))
 
-;; ---- Collected texts: #(text -> labels, texts in reverse, op -> effects) ----
+;; ---- Collected texts: #(text -> labels, texts in reverse, op -> effects, variants) ----
 
 (def- xa-clp-ops (insts i n ops)
   (if (fx>= i n) ops
@@ -31,18 +32,22 @@
   (if (null fs) st
     (let* ((f (car fs)) (txt (xa-air-print-fn f)) (old (get (nth 0 st) txt)) (bs (xa-air-fn-blocks f)))
       (xa-clp-add (cdr fs) (cdr labels)
-        (list (put (nth 0 st) txt (cons (car labels) old)) (if (null old) (cons txt (nth 1 st)) (nth 1 st)) (if (null old) (xa-clp-fn-ops bs 0 (vec-len bs) (nth 2 st)) (nth 2 st)))))))
+        (list (put (nth 0 st) txt (cons (car labels) old)) (if (null old) (cons txt (nth 1 st)) (nth 1 st)) (if (null old) (xa-clp-fn-ops bs 0 (vec-len bs) (nth 2 st)) (nth 2 st)) (nth 3 st))))))
 
 ;; Routines of forms with a new label under chain: (forms labels seen).
 (def- xa-clp-new (forms name chain seen fs ls)
   (if (null forms) (list (reverse fs) (reverse ls) seen)
     (let* ((f (car (car forms))) (l (xa-clp-label (xa-clp-optional) (cdr (car forms)) chain name)) (key (cat (str (cadr f)) " " l)))
       (if (has seen key) (xa-clp-new (cdr forms) name chain seen fs ls) (xa-clp-new (cdr forms) name chain (put seen key t) (cons f fs) (cons l ls))))))
+;; Add the variant of target name with the tags of chain.
+(def- xa-clp-in (tags chain acc) (if (null tags) (reverse acc) (xa-clp-in (cdr tags) chain (if (member (car tags) chain) (cons (car tags) acc) acc))))
+(def- xa-clp-add-variant (name chain st)
+  (let ((v (cons name (xa-clp-in (xa-clp-optional) chain nil)))) (if (member v (nth 3 st)) st (list (nth 0 st) (nth 1 st) (nth 2 st) (cons v (nth 3 st))))))
 ;; Lower forms, a list of (routine . tags), for each variant in tds of target name.
 (def- xa-clp-variants (forms tds sigs name seen st)
   (if (null tds) st
-    (let ((r (xa-clp-new forms name (xa-air-rt-target-chain (car tds)) seen nil nil)))
-      (xa-clp-variants forms (cdr tds) sigs name (nth 2 r) (if (null (car r)) st (xa-clp-add (xa-air-rt-lower-routines (nth 0 r) (car tds) sigs) (nth 1 r) st))))))
+    (let* ((chain (xa-air-rt-target-chain (car tds))) (r (xa-clp-new forms name chain seen nil nil)) (st2 (xa-clp-add-variant name chain st)))
+      (xa-clp-variants forms (cdr tds) sigs name (nth 2 r) (if (null (car r)) st2 (xa-clp-add (xa-air-rt-lower-routines (nth 0 r) (car tds) sigs) (nth 1 r) st2))))))
 (def- xa-clp-tagged (fs acc) (if (null fs) (reverse acc) (xa-clp-tagged (cdr fs) (if (eq (car (car fs)) 'routine) (cons (cons (car fs) (xa-clp-tags (car fs) (map))) acc) acc))))
 ;; Add target name: the ACR routines and the base runtime of the prepared manifest pr.
 (def- xa-clp-target (name pr tds st)
@@ -105,10 +110,11 @@
 (def- xa-clp-print-a64-asm (name triple) !io (xa-clp-print-asm name (xa-acr-a64-full-asm-ir-for (xa-tgt-lookup triple))))
 (def- xa-clp-print-fns (texts m) !io
   (if (null texts) 0 (progn (print (format-sexp (get m (car texts)))) (print (car texts)) (xa-clp-print-fns (cdr texts) m))))
+(def- xa-clp-print-variants (vs) !io (if (null vs) 0 (progn (print (format-sexp (cons 'variant (car vs)))) (xa-clp-print-variants (cdr vs)))))
 (def- xa-clp-print-ops (ks m) !io (if (null ks) 0 (progn (print (format-sexp (list 'op (car ks) (get m (car ks))))) (xa-clp-print-ops (cdr ks) m))))
 
 (def xa-cli-main () (!io !fs !exec !actors !try)
-  (let ((st (xa-clp-windows (xa-clp-objects (xa-clp-programs (list (map) nil (map)))))) (win (xa-acr-win-full-manifest)))
+  (let ((st (xa-clp-windows (xa-clp-objects (xa-clp-programs (list (map) nil (map) nil))))) (win (xa-acr-win-full-manifest)))
     (progn
       (xa-clp-print-asm "linux-x64" (nth 4 (xa-acr-c-full-manifest)))
       (xa-clp-print-asm "object-x64" (nth 4 (xa-acr-c-full-manifest-r15 t)))
@@ -119,6 +125,7 @@
       (xa-clp-print-a64-asm "ios-a64" "aarch64-apple-ios")
       (xa-clp-print-a64-asm "ios-sim-a64" "aarch64-apple-ios-sim")
       (xa-clp-print-asm "windows" (list (nth 4 win) (xa-acr-win-fiber-ir)))
+      (xa-clp-print-variants (reverse (nth 3 st)))
       (xa-clp-print-ops (map-keys (nth 2 st)) (nth 2 st))
       (xa-clp-print-fns (reverse (nth 1 st)) (nth 0 st))
       0)))

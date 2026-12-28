@@ -212,9 +212,9 @@ rt_acr_lib_drain_nur_mags NurMag+8 store arg:tc [<4]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag load arg:tc [<6]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag store arg:tc [<6]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag+8 store arg:tc [<6]x16 x1 unix
-rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock without holding it x1 unix
-rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock x2 unix
-rt_acr_lib_shutdown_poisoned takes &rt_lib_lifecycle_lock x1 unix
+rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock without holding it x1 android-a64,apple,object-a64,object-x64
+rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock x2 android-a64,apple,object-a64,object-x64
+rt_acr_lib_shutdown_poisoned takes &rt_lib_lifecycle_lock x1 android-a64,apple,object-a64,object-x64
 rt_acr_lib_stop_threads calls rt_acr_lib_drain_nur_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib lib+otel) ios-a64,ios-sim-a64
 rt_acr_lib_stop_threads calls rt_acr_lib_drain_old_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib lib+otel) ios-a64,ios-sim-a64
 rt_acr_mlane_append_chain calls rt_acr_mbox_append_imm_locked with no lock seen x1 unix
@@ -327,7 +327,7 @@ rt_acr_p3_cancel calls rt_acr_uring_harvest_locked with no lock seen x1 unix
 rt_acr_p3_probe_requested calls rt_acr_uring_enable_locked with no lock seen x1 unix
 rt_acr_p3_retire calls rt_acr_uring_harvest_locked with no lock seen x3 unix
 rt_acr_par_run calls rt_acr_ensure_sched x1 all
-rt_acr_par_spawn_green calls rt_acr_free_actor_region act=0|rt_acr_alloc_actor_region()|rt_acr_pool_pop()#1 x3 unix
+rt_acr_par_spawn_green calls rt_acr_free_actor_region x3 unix
 rt_acr_par_spawn_green calls rt_acr_wake_sleeping_peer skip_w=[&acr_workers_ptr][*]x256 x1 unix
 rt_acr_par_spawn_green frees [&acr_workers_ptr][*]x256 x1 unix
 rt_acr_par_spawn_green takes [&acr_workers_ptr][*]x256 x1 unix
@@ -459,8 +459,8 @@ rt_acr_reactor_wait_park_fast takes arg:cw x2 unix
 rt_acr_reap_actor WinLedger+176 load [arg:act+32] x1 windows
 rt_acr_reap_actor WinLedger+176 ne 0 x1 windows
 rt_acr_reap_actor WinLedger+176 store [arg:act+32] x1 windows
-rt_acr_reap_actor calls rt_acr_free_actor_region act=[arg:act+40] x1 unix
 rt_acr_reap_actor calls rt_acr_free_actor_region act=arg:act x1 windows
+rt_acr_reap_actor calls rt_acr_free_actor_region x1 unix
 rt_acr_reap_actor calls rt_acr_win_drain_borrows act=arg:act x1 windows
 rt_acr_reap_actor calls rt_acr_win_settle_future act=arg:act x1 windows
 rt_acr_reap_actor frees arg:act+64 x1 all
@@ -538,7 +538,7 @@ rt_acr_spawn_impl ClCtop load [[tc+122896]+48] x1 unix
 rt_acr_spawn_impl ClCtop store [[tc+122896]+48] x1 unix
 rt_acr_spawn_impl ClTop load-acq [[tc+122896]+48] x1 unix
 rt_acr_spawn_impl calls rt_acr_ensure_sched x1 all
-rt_acr_spawn_impl calls rt_acr_free_actor_region act=0|rt_acr_alloc_actor_region()|rt_acr_pool_pop()#1 x3 unix
+rt_acr_spawn_impl calls rt_acr_free_actor_region x3 unix
 rt_acr_spawn_impl calls rt_acr_spawn_enqueue cur_w=[tc+122896] x1 unix
 rt_acr_spawn_impl calls rt_acr_win_force_refuse x2 windows
 rt_acr_stk_drop calls rt_acr_old_free p=rt_acr_dimg_word() x1 unix
@@ -943,7 +943,7 @@ rt_acr_worker_entry InboxHead eq 0 x11 unix
 rt_acr_worker_entry InboxHead load-acq [arg:w+48] x6 unix
 rt_acr_worker_entry InboxHead load-acq tc x20 unix
 rt_acr_worker_entry InboxHead ne 0 x15 unix
-rt_acr_worker_entry calls rt_acr_free_actor_region act=[[arg:w+88]+40] x1 unix
+rt_acr_worker_entry calls rt_acr_free_actor_region x1 unix
 rt_acr_worker_entry calls rt_acr_inbox_drain tc=tc x5 unix
 rt_acr_worker_entry calls rt_acr_peer_runnext_locked sometimes holding arg:w+176 sometimes with no lock seen x1 linux(no-reactor otel+no-reactor)
 rt_acr_worker_entry calls rt_acr_peer_runnext_locked with no lock seen x1 linux(no-reactor otel+no-reactor)
