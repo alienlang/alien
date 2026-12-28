@@ -9,9 +9,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.bin_codec :as bc)
-(import ml_ffi_bin_codec_effect_helpers :only (get-f32 pack-f32-list!))
 (import ml_ffi_bin_codec_pure_helpers :only (f32 ref-bf16-to-f32 ref-f32-to-bf16))
-(import ml_ffi_effect_helpers :only (get-i32-le get-u16-le put-u16-le! put-u32-le! write-cstr-loop!))
+(import w58_pure_drivers.quant_dist_host :as host)
 (import ml_ffi_pure_helpers :only (abs-diff dt-bf16 dt-f16 dt-f32 dt-i32 dt-u8 find-byte near-f64 rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
 
 ;; ---------------------------------------------------------------------------
@@ -43,10 +42,10 @@
 (extern-c c-ffi-upload "alien_ml_ffi_upload"
           ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
 (extern-c c-ffi-write "alien_ml_ffi_write"
-          ((st c-ptr) (h i64) (src c-ptr) (nbytes u64)) -> i32)
+          ((st c-ptr) (h u64) (src c-ptr) (nbytes u64)) -> i32)
 (extern-c c-ffi-download "alien_ml_ffi_download"
-          ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
-(extern-c c-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+          ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
 (extern-c c-ffi-stats "alien_ml_ffi_stats"
           ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
 (extern-c c-ffi-cuda-sync "alien_ml_ffi_cuda_sync" ((st c-ptr)) -> i32)
@@ -58,38 +57,25 @@
           ((st c-ptr) (pid i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
            (outs c-ptr) (out-cap i32) (n-out c-ptr)) -> i32)
 (extern-c c-ffi-quant-matmul "alien_ml_ffi_quant_matmul"
-          ((st c-ptr) (mode u32) (a-h i64) (w-h i64) (ws-h i64) (as-h i64) (bias-h i64)
+          ((st c-ptr) (mode u32) (a-h u64) (w-h u64) (ws-h u64) (as-h u64) (bias-h u64)
            (m i64) (n i64) (k i64) (out-dt i32) (out-h c-ptr)) -> i32)
 (extern-c c-ffi-nccl-alltoall "alien_ml_ffi_nccl_alltoall"
-          ((st c-ptr) (pg-id i32) (in-h i64) (out-h i64) (ev-slot i32) (flags u32)) -> i32)
+          ((st c-ptr) (pg-id i32) (in-h u64) (out-h u64) (ev-slot i32) (flags u32)) -> i32)
 (extern-c c-ffi-nccl-alltoallv "alien_ml_ffi_nccl_alltoallv"
-          ((st c-ptr) (pg-id i32) (in-h i64) (out-h i64) (world i32)
+          ((st c-ptr) (pg-id i32) (in-h u64) (out-h u64) (world i32)
            (send-sp c-ptr) (recv-sp c-ptr) (ev-slot i32) (flags u32)) -> i32)
 (extern-c c-ffi-nccl-wait "alien_ml_ffi_nccl_comm_wait" ((st c-ptr) (pg-id i32) (ev-slot i32)) -> i32)
 (extern-c c-ffi-nccl-sync "alien_ml_ffi_nccl_comm_sync" ((st c-ptr) (pg-id i32)) -> i32)
 
-(extern-c c-dlp-set-stream "alien_ml_dlpack_set_stream" ((st c-ptr) (cu-stream i64)) -> i32)
+(extern-c c-dlp-set-stream "alien_ml_dlpack_set_stream" ((st c-ptr) (cu-stream u64)) -> i32)
 (extern-c c-dlp-wrap-cuda "alien_ml_dlpack_wrap_cuda"
-          ((st c-ptr) (dtype i32) (dev-ptr i64) (numel i64) (out-h c-ptr)) -> i32)
+          ((st c-ptr) (dtype i32) (dev-ptr u64) (numel i64) (out-h c-ptr)) -> i32)
 (extern-c c-dlp-rebind-cuda "alien_ml_dlpack_rebind_cuda"
-          ((st c-ptr) (h i64) (dev-ptr i64) (numel i64)) -> i32)
+          ((st c-ptr) (h u64) (dev-ptr u64) (numel i64)) -> i32)
 (extern-c c-dlp-from-dlpack "alien_ml_dlpack_from_dlpack"
           ((st c-ptr) (mt c-ptr) (take-own i32) (out-h c-ptr)) -> i32)
 (extern-c c-dlp-plan-run-ptrs "alien_ml_dlpack_plan_run_ptrs"
-          ((st c-ptr) (pid i64) (cu-stream i64) (n-in i32) (ins c-ptr) (n-out i32) (outs c-ptr) (flags u32)) -> i32)
-
-(extern-c c-qd-accept-expect-empty "qd_accept_expect_empty" ((fd i32)) -> i32)
-(extern-c c-qd-has-ipv6-loopback "qd_has_ipv6_loopback" () -> i32)
-(extern-c c-qd-pick-free-tcp-port "qd_pick_free_tcp_port" ((prefer-v6 i32)) -> i32)
-(extern-c c-qd-bind-listener "qd_bind_listener"
-          ((ipv6 i32) (loopback i32) (port i32) (nonblock i32) (out-port c-ptr)) -> i32)
-(extern-c c-qd-dlopen "qd_dlopen" ((path c-str)) -> c-ptr)
-(extern-c c-qd-dlclose "qd_dlclose" ((h c-ptr)) -> i32)
-(extern-c c-qd-cu-stream-create "qd_cu_stream_create" ((h c-ptr) (out c-ptr) (flags u32)) -> i32)
-(extern-c c-qd-cu-stream-destroy "qd_cu_stream_destroy" ((h c-ptr) (stream c-ptr)) -> i32)
-(extern-c c-qd-cu-begin-capture "qd_cu_begin_capture" ((h c-ptr) (stream c-ptr) (mode i32)) -> i32)
-(extern-c c-qd-cu-end-capture "qd_cu_end_capture" ((h c-ptr) (stream c-ptr) (out-graph c-ptr)) -> i32)
-(extern-c c-qd-cu-graph-destroy "qd_cu_graph_destroy" ((h c-ptr) (graph c-ptr)) -> i32)
+          ((st c-ptr) (pid i64) (cu-stream u64) (n-in i32) (ins c-ptr) (n-out i32) (outs c-ptr) (flags u32)) -> i32)
 
 ;; ---------------------------------------------------------------------------
 ;; Constants & low-level helpers
@@ -193,14 +179,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Executes one V1 RPC command and returns the response string.
-(def- rpc-raw! ((st i64) (cmd str)) -> str (!io !ffi)
+(def- rpc-raw! ((st int) (cmd str)) -> str (!io !ffi)
   (let ((buf (c-calloc 1 512))
         (olen-p (c-calloc 1 8)))
-    (check! "calloc rpc" (and (not (fx= buf 0)) (not (fx= olen-p 0))))
+    (check! "calloc rpc" (and (not (= buf 0)) (not (= olen-p 0))))
     (let* ((rc (c-ffi-rpc st cmd (len cmd) buf 511 olen-p))
-           (olen (ffi-read-i64 olen-p 0)))
-      (check! (cat "rpc rc for '" cmd "'") (and (fx= rc (rt-ok)) (fx< olen 511)))
-      (ffi-write-u8 buf olen 0)
+           (olen (ffi-read-u64 olen-p 0)))
+      (check! (cat "rpc rc for '" cmd "'") (and (fx= rc (rt-ok)) (< olen 511)))
+      (ffi-write-u8 (+ buf olen) 0 0)
       (let ((resp (ffi-read-cstr buf 511)))
         (c-free olen-p)
         (c-free buf)
@@ -228,7 +214,7 @@
              (fx= (byte resp plen) 13)))))
 
 ;; Executes one V1 RPC command and asserts an "OK <req_id> ..." response matching the echoed ID.
-(def- rpc-ok! ((st i64) (cmd str)) -> str (!io !ffi)
+(def- rpc-ok! ((st int) (cmd str)) -> str (!io !ffi)
   (let ((resp (rpc-raw! st cmd))
         (rid (cmd-req-id cmd)))
     (check! (cat "RPC failed or bad req_id for '" cmd "': " resp)
@@ -236,7 +222,7 @@
     resp))
 
 ;; Executes one V1 RPC command and asserts an "ERR <req_id> ..." response containing sub.
-(def- rpc-expect-err! ((st i64) (cmd str) (sub str)) -> bool (!io !ffi)
+(def- rpc-expect-err! ((st int) (cmd str) (sub str)) -> bool (!io !ffi)
   (let ((resp (rpc-raw! st cmd))
         (rid (cmd-req-id cmd)))
     (check! (cat "expected ERR " sub " (id=" rid ") for '" cmd "', got '" resp "'")
@@ -277,69 +263,73 @@
     (check! (cat "bad OK response '" resp "'") (fx>= p2 0))
     (parse-int-strict! resp (fx+ p2 1))))
 
+;; Stores the floats xs from element i on.
+(def- pack-f32-list! ((p int) (xs (list f64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-f32 p (fx* i 4) (car xs)) (pack-f32-list! p (cdr xs) (fx+ i 1)))))
+
 ;; Uploads a list of f64 values as RT_FFI_F32 and returns handle.
-(def- upload-f32-list! ((st i64) (xs (list f64))) -> i64 (!io !ffi)
+(def- upload-f32-list! ((st int) (xs (list f64))) -> int (!io !ffi)
   (let* ((n (len xs))
          (buf (c-calloc n 4))
          (hp (c-calloc 1 8)))
-    (check! "calloc upload f32" (and (not (fx= buf 0)) (not (fx= hp 0))))
+    (check! "calloc upload f32" (and (not (= buf 0)) (not (= hp 0))))
     (pack-f32-list! buf xs 0)
     (let* ((rc (c-ffi-upload st (dt-f32) buf n hp))
-           (h (ffi-read-i64 hp 0)))
+           (h (ffi-read-u64 hp 0)))
       (c-free hp)
       (c-free buf)
       (check! "upload f32 list" (and (fx= rc (rt-ok)) (not (= h 0))))
       h)))
 
 ;; Packs a list of signed/unsigned byte values into native u8 buffer.
-(def- pack-u8-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
+(def- pack-u8-list! ((p int) (xs (list i64)) (i i64)) -> bool !ffi
   (if (null xs) t (progn (ffi-write-u8 p i (fxand (car xs) 255)) (pack-u8-list! p (cdr xs) (fx+ i 1)))))
 
 ;; Uploads a list of int8/u8 values as RT_FFI_U8 and returns handle.
-(def- upload-u8-list! ((st i64) (xs (list i64))) -> i64 (!io !ffi)
+(def- upload-u8-list! ((st int) (xs (list i64))) -> int (!io !ffi)
   (let* ((n (len xs))
          (buf (c-calloc n 1))
          (hp (c-calloc 1 8)))
-    (check! "calloc upload u8" (and (not (fx= buf 0)) (not (fx= hp 0))))
+    (check! "calloc upload u8" (and (not (= buf 0)) (not (= hp 0))))
     (pack-u8-list! buf xs 0)
     (let* ((rc (c-ffi-upload st (dt-u8) buf n hp))
-           (h (ffi-read-i64 hp 0)))
+           (h (ffi-read-u64 hp 0)))
       (c-free hp)
       (c-free buf)
       (check! "upload u8 list" (and (fx= rc (rt-ok)) (not (= h 0))))
       h)))
 
 ;; Packs a list of u16 values into native buffer.
-(def- pack-u16-list! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
-  (if (null xs) t (progn (put-u16-le! p (fx* i 2) (car xs)) (pack-u16-list! p (cdr xs) (fx+ i 1)))))
+(def- pack-u16-list! ((p int) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-u16 p (fx* i 2) (car xs)) (pack-u16-list! p (cdr xs) (fx+ i 1)))))
 
 ;; Uploads a list of u16 values with dtype dt (BF16 or F16) and returns handle.
-(def- upload-u16-list! ((st i64) (dt i64) (xs (list i64))) -> i64 (!io !ffi)
+(def- upload-u16-list! ((st int) (dt i64) (xs (list i64))) -> int (!io !ffi)
   (let* ((n (len xs))
          (buf (c-calloc n 2))
          (hp (c-calloc 1 8)))
-    (check! "calloc upload u16" (and (not (fx= buf 0)) (not (fx= hp 0))))
+    (check! "calloc upload u16" (and (not (= buf 0)) (not (= hp 0))))
     (pack-u16-list! buf xs 0)
     (let* ((rc (c-ffi-upload st dt buf n hp))
-           (h (ffi-read-i64 hp 0)))
+           (h (ffi-read-u64 hp 0)))
       (c-free hp)
       (c-free buf)
       (check! "upload u16 list" (and (fx= rc (rt-ok)) (not (= h 0))))
       h)))
 
 ;; Downloads n f32 elements from handle h into a native buffer (caller frees).
-(def- download-buf! ((st i64) (h i64) (nbytes i64)) -> i64 (!io !ffi)
+(def- download-buf! ((st int) (h int) (nbytes i64)) -> int (!io !ffi)
   (let ((buf (c-calloc 1 nbytes))
         (nbp (c-calloc 1 8)))
-    (check! "calloc dl" (and (not (fx= buf 0)) (not (fx= nbp 0))))
+    (check! "calloc dl" (and (not (= buf 0)) (not (= nbp 0))))
     (let* ((rc (c-ffi-download st h buf nbytes nbp))
-           (nb (ffi-read-i64 nbp 0)))
+           (nb (ffi-read-u64 nbp 0)))
       (c-free nbp)
-      (check! "download" (and (fx= rc (rt-ok)) (fx= nb nbytes)))
+      (check! "download" (and (fx= rc (rt-ok)) (= nb nbytes)))
       buf)))
 
 ;; Frees every handle in list hs.
-(def- free-all! ((st i64) (hs (list i64))) -> bool (!io !ffi)
+(def- free-all! ((st int) (hs (list int))) -> bool (!io !ffi)
   (if (null hs)
     t
     (progn
@@ -347,22 +337,22 @@
       (free-all! st (cdr hs)))))
 
 ;; Calls alien_ml_ffi_quant_matmul expecting RT_FFI_OK and returning output handle.
-(def- quant-matmul-ok! ((st i64) (mode i64) (ah i64) (wh i64) (wsh i64) (ash i64) (bh i64)
-                        (m i64) (n i64) (k i64) (odt i64)) -> i64 (!io !ffi)
+(def- quant-matmul-ok! ((st int) (mode i64) (ah int) (wh int) (wsh int) (ash int) (bh int)
+                        (m i64) (n i64) (k i64) (odt i64)) -> int (!io !ffi)
   (let ((hp (c-calloc 1 8)))
-    (check! "calloc hp" (not (fx= hp 0)))
+    (check! "calloc hp" (not (= hp 0)))
     (let* ((rc (c-ffi-quant-matmul st mode ah wh wsh ash bh m n k odt hp))
-           (h (ffi-read-i64 hp 0)))
+           (h (ffi-read-u64 hp 0)))
       (c-free hp)
       (check! "quant_matmul ok" (and (fx= rc (rt-ok)) (not (= h 0))))
       h)))
 
 ;; Writes an RtDlPtrArg (24B) at p+off.
-(def- write-ptr-arg! ((p i64) (dev-ptr i64) (numel i64) (dtype i64) (flags i64)) -> bool !ffi
-  (ffi-write-i64 p 0 dev-ptr)
-  (ffi-write-i64 p 8 numel)
-  (put-u32-le! p 16 (fxand dtype 4294967295))
-  (put-u32-le! p 20 (fxand flags 4294967295))
+(def- write-ptr-arg! ((p int) (dev-ptr int) (numel i64) (dtype i64) (flags i64)) -> bool !ffi
+  (ffi-write-u64 p 0 dev-ptr)
+  (ffi-write-u64 p 8 numel)
+  (ffi-write-i32 p 16 (fxand dtype 4294967295))
+  (ffi-write-i32 p 20 (fxand flags 4294967295))
   t)
 
 ;; Returns environment variable value as Alien string, or "" if unset.
@@ -376,7 +366,7 @@
          (tmpl (cat tdir "/" prefix "XXXXXX"))
          (tbuf (c-calloc 1 (fx+ (len tmpl) 4))))
     (check! "calloc mkstemp buf" (not (= tbuf 0)))
-    (write-cstr-loop! tbuf tmpl 0 (len tmpl))
+    (ffi-write-bytes tbuf (len tmpl) tmpl)
     (let ((fd (c-mkstemp tbuf)))
       (check! (cat "mkstemp " tmpl) (fx>= fd 0))
       (let* ((path (let ((m (ffi-read-cstr tbuf 4096))) (if (null m) "" m)))
@@ -461,12 +451,12 @@
            (es1 (f32 (f64+ (f64* (f64* (f64 accs) (f64-vec-ref as-r r)) wsc) bc)))
            (es2 (ref-f32-to-bf16 (f32 (f64* (f64* (f64 accs) as-t) wsc))))
            (ed (f32 (f64+ (f64* (f64* (f64 accd) asc) wsc) bc))))
-      (check! "qmode o1" (near-f64 (get-f32 o1 (fx* idx 4)) e1 1e-5))
-      (check! "qmode o2" (fx= (get-u16-le o2 (fx* idx 2)) e2))
-      (check! "qmode o3" (fx= (get-u16-le o3 (fx* idx 2)) e3))
-      (check! "qmode os1" (near-f64 (get-f32 os1 (fx* idx 4)) es1 1e-5))
-      (check! "qmode os2" (fx= (get-u16-le os2 (fx* idx 2)) es2))
-      (check! "qmode od" (near-f64 (get-f32 od (fx* idx 4)) ed 1e-5))
+      (check! "qmode o1" (near-f64 (ffi-read-f32 o1 (fx* idx 4)) e1 1e-5))
+      (check! "qmode o2" (fx= (ffi-read-u16 o2 (fx* idx 2)) e2))
+      (check! "qmode o3" (fx= (ffi-read-u16 o3 (fx* idx 2)) e3))
+      (check! "qmode os1" (near-f64 (ffi-read-f32 os1 (fx* idx 4)) es1 1e-5))
+      (check! "qmode os2" (fx= (ffi-read-u16 os2 (fx* idx 2)) es2))
+      (check! "qmode od" (near-f64 (ffi-read-f32 od (fx* idx 4)) ed 1e-5))
       t)))
 
 ;; Iterates columns c in [0..n) for row r.
@@ -488,26 +478,26 @@
       (check-qmode-rows! ctx (fx+ r 1) m n k))))
 
 ;; Compares two f32 native buffers elementwise within tol (rejecting NaNs).
-(def- check-f32-bufs-near! ((a i64) (b i64) (i i64) (n i64) (tol f64) (lbl str)) -> bool (!io !ffi)
+(def- check-f32-bufs-near! ((a int) (b int) (i i64) (n i64) (tol f64) (lbl str)) -> bool (!io !ffi)
   (if (fx>= i n)
     t
     (progn
-      (check! lbl (near-f64 (get-f32 a (fx* i 4)) (get-f32 b (fx* i 4)) tol))
+      (check! lbl (near-f64 (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4)) tol))
       (check-f32-bufs-near! a b (fx+ i 1) n tol lbl))))
 
 ;; Signed W8A8 static dot with -128 and mixed signs: 16384 + 1 + 30 - 10 + 14 = 16419.
-(def- test-cpu-quant-signed-dot! ((st i64)) -> bool (!io !ffi)
+(def- test-cpu-quant-signed-dot! ((st int)) -> bool (!io !ffi)
   (let* ((ha (upload-u8-list! st (list -128 -1 10 5 2)))
          (hw (upload-u8-list! st (list -128 -1 3 -2 7)))
          (hs (upload-f32-list! st (list 1.0)))
          (ho (quant-matmul-ok! st (q-w8a8-static) ha hw hs hs 0 1 1 5 (dt-f32)))
          (out (download-buf! st ho 4)))
-    (check! "w8a8 static signed dot = 16419" (near-f64 (get-f32 out 0) 16419.0 0.0))
+    (check! "w8a8 static signed dot = 16419" (near-f64 (ffi-read-f32 out 0) 16419.0 0.0))
     (c-free out)
     (free-all! st (list ha hw hs ho))))
 
 ;; Tests CPU W8A16, W8A8 static, W8A8 dynamic, PLAN_CREATE_INLINE, and QUANT_MATMUL RPC.
-(def- test-cpu-quant-modes! ((st i64)) -> bool (!io !ffi)
+(def- test-cpu-quant-modes! ((st int)) -> bool (!io !ffi)
   (let* ((a-f32 (list 1.5 -2.0 0.5 3.25 -1.0 0.25 2.0
                       0.0 0.0 0.0 0.0 0.0 0.0 0.0
                       -4.0 1.25 2.5 -0.75 3.0 -2.25 0.5))
@@ -560,15 +550,15 @@
            (outs (c-calloc 2 8))
            (nout-p (c-calloc 1 4)))
       (check! "plan_id > 0" (fx> pid 0))
-      (ffi-write-i64 ins 0 ha-f32)
-      (ffi-write-i64 ins 8 hw)
-      (ffi-write-i64 ins 16 hws)
-      (ffi-write-i64 ins 24 hbias)
+      (ffi-write-u64 ins 0 ha-f32)
+      (ffi-write-u64 ins 8 hw)
+      (ffi-write-u64 ins 16 hws)
+      (ffi-write-u64 ins 24 hbias)
       (check! "plan_run"
               (and (fx= (c-ffi-plan-run st pid ins 4 0 0 outs 2 nout-p) (rt-ok))
-                   (fx= (get-i32-le nout-p 0) 2)))
-      (let* ((po0-h (ffi-read-i64 outs 0))
-             (po1-h (ffi-read-i64 outs 8))
+                   (fx= (ffi-read-i32 nout-p 0) 2)))
+      (let* ((po0-h (ffi-read-u64 outs 0))
+             (po1-h (ffi-read-u64 outs 8))
              (pout0 (download-buf! st po0-h 48))
              (pout1 (download-buf! st po1-h 48))
              (qcmd (cat "V1 2 QUANT_MATMUL w8a8 " (str haq) " " (str hw) " " (str hws)
@@ -596,21 +586,21 @@
                             haq has-r has-t ho-s1 ho-s2 ho-dyn po0-h po1-h hrpc))))))
 
 ;; Tests numerical edge cases (FP64 cancellation, subnormals, F16 round-to-odd) and error/mmap rejections.
-(def- test-cpu-quant-edges-and-errors! ((st i64)) -> bool (!io !ffi)
+(def- test-cpu-quant-edges-and-errors! ((st int)) -> bool (!io !ffi)
   ;; R4-M5: FP64 W8A16 accumulation preserves [2^24, 1, -2^24] -> 1.0f AND FLT_MAX*127*(1/128) finite
   (let* ((hac (upload-f32-list! st (list 16777216.0 1.0 -16777216.0)))
          (hwo (upload-u8-list! st (list 1 1 1)))
          (hs1 (upload-f32-list! st (list 1.0)))
          (hoc (quant-matmul-ok! st (q-w8a16) hac hwo hs1 0 0 1 1 3 (dt-f32)))
          (ob (download-buf! st hoc 4))
-         (_ckc (check! "fp64 cancel" (f64= (get-f32 ob 0) 1.0)))
+         (_ckc (check! "fp64 cancel" (f64= (ffi-read-f32 ob 0) 1.0)))
          (_fc (c-free ob))
          (hafm (upload-f32-list! st (list 3.4028234663852886e+38)))
          (hw127a (upload-u8-list! st (list 127)))
          (hws128 (upload-f32-list! st (list (f64/ 1.0 128.0))))
          (hofm (quant-matmul-ok! st (q-w8a16) hafm hw127a hws128 0 0 1 1 1 (dt-f32)))
          (obfm (download-buf! st hofm 4))
-         (ofm (get-f32 obfm 0))
+         (ofm (ffi-read-f32 obfm 0))
          (_ckfm (check! "flt_max finite" (and (f64= ofm ofm) (f64> ofm 3.3e38) (f64< ofm 3.5e38))))
          (_ffm (c-free obfm))
          ;; R5-M3: FP64 -> F16 direct round-to-odd on [1+2^-11, 2^-25] -> 0x3c01
@@ -618,33 +608,33 @@
          (hwmid (upload-u8-list! st (list 1 1)))
          (homid (quant-matmul-ok! st (q-w8a16) hamid hwmid hs1 0 0 1 1 2 (dt-f16)))
          (obmid (download-buf! st homid 2))
-         (_ckmid (check! "f16 round-to-odd 0x3c01" (fx= (get-u16-le obmid 0) 15361)))
+         (_ckmid (check! "f16 round-to-odd 0x3c01" (fx= (ffi-read-u16 obmid 0) 15361)))
          (_fmid (c-free obmid))
          ;; M3: tiny scale product 2^-75 * 2^-75 * 4 = 2^-148 (F32 subnormal)
          (h2 (upload-u8-list! st (list 2)))
          (hts (upload-f32-list! st (list (pow2-f64 -75))))
          (ho-sub (quant-matmul-ok! st (q-w8a8-static) h2 h2 hts hts 0 1 1 1 (dt-f32)))
          (obsub (download-buf! st ho-sub 4))
-         (_cksub (check! "subnormal 2^-148" (f64= (get-f32 obsub 0) (pow2-f64 -148))))
+         (_cksub (check! "subnormal 2^-148" (f64= (ffi-read-f32 obsub 0) (pow2-f64 -148))))
          (_fsub (c-free obsub))
          ;; M4/R2-M2: 2^-101 normal, 2^-149 subnormal * 2^100 = 2^-49, and 64*2^-149 * 2^100 = 2^-43
          (hasm (upload-f32-list! st (list (pow2-f64 -101))))
          (hw127 (upload-u8-list! st (list 127)))
          (ho-sm (quant-matmul-ok! st (q-w8a8-dynamic) hasm hw127 hs1 0 0 1 1 1 (dt-f32)))
          (obsm (download-buf! st ho-sm 4))
-         (_cksm (check! "2^-101 dyn" (near-f64 (get-f32 obsm 0) (f64* 127.0 (pow2-f64 -101)) 1e-35)))
+         (_cksm (check! "2^-101 dyn" (near-f64 (ffi-read-f32 obsm 0) (f64* 127.0 (pow2-f64 -101)) 1e-35)))
          (_fsm (c-free obsm))
          (hasub (upload-f32-list! st (list (pow2-f64 -149))))
          (hw1 (upload-u8-list! st (list 1)))
          (hwsb (upload-f32-list! st (list (pow2-f64 100))))
          (ho-subd (quant-matmul-ok! st (q-w8a8-dynamic) hasub hw1 hwsb 0 0 1 1 1 (dt-f32)))
          (obsubd (download-buf! st ho-subd 4))
-         (_cksubd (check! "subnormal 2^-49" (f64= (get-f32 obsubd 0) (pow2-f64 -49))))
+         (_cksubd (check! "subnormal 2^-49" (f64= (ffi-read-f32 obsubd 0) (pow2-f64 -49))))
          (_fsubd (c-free obsubd))
          (hasub64 (upload-f32-list! st (list (f64* 64.0 (pow2-f64 -149)))))
          (ho-sub64 (quant-matmul-ok! st (q-w8a8-dynamic) hasub64 hw1 hwsb 0 0 1 1 1 (dt-f32)))
          (obsub64 (download-buf! st ho-sub64 4))
-         (_cksub64 (check! "subnormal 64*2^-49" (f64= (get-f32 obsub64 0) (f64* 64.0 (pow2-f64 -49)))))
+         (_cksub64 (check! "subnormal 64*2^-49" (f64= (ffi-read-f32 obsub64 0) (f64* 64.0 (pow2-f64 -49)))))
          (_fsub64 (c-free obsub64))
          ;; H3: mmap tensor rejected uniformly by FFI, standalone RPC, AND compiled plan
          (mpath (create-tmp-file! "test_qm_mmap_a_" 12))
@@ -663,9 +653,9 @@
     (let* ((mpresp (rpc-ok! st "V1 6 PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 1 0;NOPS 1;QUANT_MATMUL w8a16 p:0 p:1 p:2 none none 1 1 3 f32"))
            (mpid (parse-ok-int mpresp)))
       (check! "mpid > 0" (fx> mpid 0))
-      (ffi-write-i64 mins 0 hmmap)
-      (ffi-write-i64 mins 8 hwo)
-      (ffi-write-i64 mins 16 hs1)
+      (ffi-write-u64 mins 0 hmmap)
+      (ffi-write-u64 mins 8 hwo)
+      (ffi-write-u64 mins 16 hs1)
       (check! "plan mmap reject"
               (not (fx= (c-ffi-plan-run st mpid mins 3 0 0 mouts 1 mnout) (rt-ok)))))
     (check! "free hmmap" (fx= (c-ffi-free st hmmap) (rt-ok)))
@@ -690,14 +680,14 @@
   (let ((st (c-ffi-gpu-create "cpu" -1 2))
         (lh (c-calloc 1 8))
         (lb (c-calloc 1 8)))
-    (check! "cpu gpu_create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 0)))
+    (check! "cpu gpu_create" (and (not (= st 0)) (fx= (c-ffi-gpu-is-cuda st) 0)))
     (test-cpu-quant-modes! st)
     (test-cpu-quant-signed-dot! st)
     (test-cpu-quant-edges-and-errors! st)
     (check! "stats zero"
             (and (fx= (c-ffi-stats st lh lb 0) (rt-ok))
-                 (= (ffi-read-i64 lh 0) 0)
-                 (= (ffi-read-i64 lb 0) 0)))
+                 (= (ffi-read-u64 lh 0) 0)
+                 (= (ffi-read-u64 lb 0) 0)))
     (c-free lb)
     (c-free lh)
     (check! "destroy cpu" (fx= (c-ffi-destroy st) (rt-ok)))
@@ -709,11 +699,11 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies CPU buffer contains exact f32 list xs.
-(def- check-f32-exact-list! ((buf i64) (xs (list f64)) (i i64) (lbl str)) -> bool (!io !ffi)
+(def- check-f32-exact-list! ((buf int) (xs (list f64)) (i i64) (lbl str)) -> bool (!io !ffi)
   (if (null xs)
     t
     (progn
-      (check! lbl (f64= (get-f32 buf (fx* i 4)) (f32 (car xs))))
+      (check! lbl (f64= (ffi-read-f32 buf (fx* i 4)) (f32 (car xs))))
       (check-f32-exact-list! buf (cdr xs) (fx+ i 1) lbl))))
 
 ;; Tests CPU local AllToAll, AllToAllv, mmap rejection, and DLPack wraparound guards.
@@ -723,7 +713,7 @@
          (z (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
          (hin (upload-f32-list! st src))
          (hout (upload-f32-list! st z)))
-    (check! "cpu create" (not (fx= st 0)))
+    (check! "cpu create" (not (= st 0)))
     (check! "local a2a" (fx= (c-ffi-nccl-alltoall st (pg-local) hin hout 0 0) (rt-ok)))
     (let ((g1 (download-buf! st hout 32)))
       (check-f32-exact-list! g1 src 0 "local a2a exact")
@@ -734,11 +724,11 @@
           (bad-sp (c-calloc 1 8))
           (sp2 (c-calloc 2 8)))
       (check! "write zeros" (fx= (c-ffi-write st hout zbuf 32) (rt-ok)))
-      (ffi-write-i64 sp1 0 8)
-      (ffi-write-i64 rp1 0 8)
-      (ffi-write-i64 bad-sp 0 7)
-      (ffi-write-i64 sp2 0 4)
-      (ffi-write-i64 sp2 8 4)
+      (ffi-write-u64 sp1 0 8)
+      (ffi-write-u64 rp1 0 8)
+      (ffi-write-u64 bad-sp 0 7)
+      (ffi-write-u64 sp2 0 4)
+      (ffi-write-u64 sp2 8 4)
       (check! "local a2av async" (fx= (c-ffi-nccl-alltoallv st (pg-local) hin hout 1 sp1 rp1 3 (a2a-async)) (rt-ok)))
       (check! "local wait" (fx= (c-ffi-nccl-wait st (pg-local) 3) (rt-ok)))
       (check! "local sync" (fx= (c-ffi-nccl-sync st (pg-local)) (rt-ok)))
@@ -770,18 +760,18 @@
     (let ((wshape (c-calloc 1 8))
           (wmt (c-calloc 1 72))
           (hwrap-p (c-calloc 1 8)))
-      (ffi-write-i64 wshape 0 2048)
+      (ffi-write-u64 wshape 0 2048)
       ;; 0xFFFFFFFFFFFFF000ULL = -4096 signed i64
-      (ffi-write-i64 wmt 0 -4096)
-      (put-u32-le! wmt 8 1)
-      (put-u32-le! wmt 16 1)
+      (ffi-write-u64 wmt 0 (u64 -4096))
+      (ffi-write-i32 wmt 8 1)
+      (ffi-write-i32 wmt 16 1)
       (ffi-write-u8 wmt 20 2)
       (ffi-write-u8 wmt 21 32)
-      (put-u16-le! wmt 22 1)
-      (ffi-write-i64 wmt 24 wshape)
+      (ffi-write-u16 wmt 22 1)
+      (ffi-write-u64 wmt 24 wshape)
       (check! "dlpack wrap reject"
               (and (fx= (c-dlp-from-dlpack st wmt 0 hwrap-p) (rt-e-inval))
-                   (= (ffi-read-i64 hwrap-p 0) 0)))
+                   (= (ffi-read-u64 hwrap-p 0) 0)))
       (c-free hwrap-p)
       (c-free wmt)
       (c-free wshape))
@@ -797,8 +787,8 @@
       (write-ptr-arg! pa-in pin 64 (dt-f32) 0)
       (write-ptr-arg! pa-out pout 64 (dt-f32) 0)
       ;; 0xFFFFFFFFFFFFFFC0ULL = -64, 0xFFFFFFFFFFFFFF00ULL = -256
-      (write-ptr-arg! pa-wrap -64 64 (dt-f32) 0)
-      (write-ptr-arg! pa-end -256 64 (dt-f32) 0)
+      (write-ptr-arg! pa-wrap (u64 -64) 64 (dt-f32) 0)
+      (write-ptr-arg! pa-end (u64 -256) 64 (dt-f32) 0)
       (check! "plan_run_ptrs ok" (fx= (c-dlp-plan-run-ptrs st pid 0 1 pa-in 1 pa-out 0) (rt-ok)))
       (check! "plan_run_ptrs wrap in" (fx= (c-dlp-plan-run-ptrs st pid 0 1 pa-wrap 1 pa-out 0) (rt-e-inval)))
       (check! "plan_run_ptrs wrap out" (fx= (c-dlp-plan-run-ptrs st pid 0 1 pa-in 1 pa-wrap 0) (rt-e-inval)))
@@ -820,13 +810,13 @@
 ;; 3. Dual-stack IPv6/IPv4/DNS TCP bootstrap & wildcard/EADDRINUSE guards
 ;; ---------------------------------------------------------------------------
 
-;; Probes whether the host supports binding IPv6 loopback ::1 (portable host-ABI helper).
+;; Probes whether the host supports binding IPv6 loopback ::1.
 (def- host-has-ipv6-loopback? () -> bool (!io !ffi)
-  (fx= (c-qd-has-ipv6-loopback) 1))
+  (host/ipv6-loopback?))
 
 ;; Picks an ephemeral free TCP port on IPv6 dual-stack (when prefer-v6) or IPv4 loopback.
 (def- pick-free-tcp-port! ((prefer-v6 bool)) -> i64 (!io !ffi)
-  (c-qd-pick-free-tcp-port (if prefer-v6 1 0)))
+  (host/free-port! prefer-v6))
 
 ;; Forks a 2-rank TCP bootstrap + AllReduce pair over (listen-host, connect-host).
 (def- run-tcp-rendezvous-pair! ((listen-host str) (connect-host str) (tok str) (prefer-v6 bool)) -> bool (!io !ffi)
@@ -837,40 +827,40 @@
       (check! "fork tcp pair" (fx>= pid 0))
       (if (fx= pid 0)
         (let* ((cs (c-ffi-create "cpu" 1))
-               (_okc (check! "child cpu create" (not (fx= cs 0))))
+               (_okc (check! "child cpu create" (not (= cs 0))))
                (_i (rpc-ok! cs (cat "V1 1 DIST_INIT 0 1 2 tcp " connect-host " " (str port) " " tok " 5000")))
                (hx (upload-f32-list! cs (list 2.5 3.5 4.5 5.5)))
                (_ar (rpc-ok! cs (cat "V1 2 DIST_ALLREDUCE 0 1 sum " (str hx) " " (str hx))))
                (got (download-buf! cs hx 16)))
           (check! "child ar sum"
-                  (and (f64< (abs-diff (get-f32 got 0) 4.0) 1e-5)
-                       (f64< (abs-diff (get-f32 got 12) 10.0) 1e-5)))
+                  (and (f64< (abs-diff (ffi-read-f32 got 0) 4.0) 1e-5)
+                       (f64< (abs-diff (ffi-read-f32 got 12) 10.0) 1e-5)))
           (c-free got)
           (rpc-ok! cs "V1 3 DIST_DESTROY 0")
           (check! "child destroy" (fx= (c-ffi-destroy cs) (rt-ok)))
           (c-exit 0)
           t)
         (let* ((ps (c-ffi-create "cpu" 1))
-               (_okp (check! "parent cpu create" (not (fx= ps 0))))
+               (_okp (check! "parent cpu create" (not (= ps 0))))
                (_i (rpc-ok! ps (cat "V1 1 DIST_INIT 0 0 2 tcp " listen-host " " (str port) " " tok " 5000")))
                (hx (upload-f32-list! ps (list 1.5 2.5 3.5 4.5)))
                (_ar (rpc-ok! ps (cat "V1 2 DIST_ALLREDUCE 0 1 sum " (str hx) " " (str hx))))
                (got (download-buf! ps hx 16)))
           (check! "parent ar sum"
-                  (and (f64< (abs-diff (get-f32 got 0) 4.0) 1e-5)
-                       (f64< (abs-diff (get-f32 got 12) 10.0) 1e-5)))
+                  (and (f64< (abs-diff (ffi-read-f32 got 0) 4.0) 1e-5)
+                       (f64< (abs-diff (ffi-read-f32 got 12) 10.0) 1e-5)))
           (c-free got)
           (rpc-ok! ps "V1 3 DIST_DESTROY 0")
           (check! "parent destroy" (fx= (c-ffi-destroy ps) (rt-ok)))
           (let* ((ws (c-calloc 1 4))
                  (wp (c-waitpid pid ws 0))
-                 (st-val (get-i32-le ws 0)))
+                 (st-val (ffi-read-i32 ws 0)))
             (c-free ws)
             (check! "waitpid tcp child"
                     (and (fx= wp pid) (fx= (fxand st-val 127) 0) (fx= (fxand (fxshr st-val 8) 255) 0)))))))))
 
 ;; Checks that every command in cmds fails with ERR_IO.
-(def- check-err-io-list! ((st i64) (cmds (list str))) -> bool (!io !ffi)
+(def- check-err-io-list! ((st int) (cmds (list str))) -> bool (!io !ffi)
   (if (null cmds)
     t
     (progn
@@ -879,15 +869,15 @@
       (check-err-io-list! st (cdr cmds)))))
 
 ;; Checks that no wildcard host dials a busy listening socket (IPv4 or IPv6).
-(def- check-wild-connect-loop! ((st i64) (hosts (list str)) (idx i64) (port i64) (busy i64) (busy6 i64)) -> bool (!io !ffi)
+(def- check-wild-connect-loop! ((st int) (hosts (list str)) (idx i64) (port i64) (busy i64) (busy6 i64)) -> bool (!io !ffi)
   (if (null hosts)
     t
     (let* ((cmd (cat "V1 " (str (fx+ 40 idx)) " DIST_INIT 0 1 2 tcp " (car hosts) " " (str port) " wildtok 500"))
            (resp (rpc-raw! st cmd)))
       (check! (cat "wild connect ERR_IO " (car hosts)) (s/contains resp "ERR_IO"))
-      (check! (cat "wild connect dialed v4 " (car hosts)) (fx= (c-qd-accept-expect-empty busy) 0))
+      (check! (cat "wild connect dialed v4 " (car hosts)) (host/nobody-waits? busy))
       (if (fx>= busy6 0)
-        (check! (cat "wild connect dialed v6 " (car hosts)) (fx= (c-qd-accept-expect-empty busy6) 0))
+        (check! (cat "wild connect dialed v6 " (car hosts)) (host/nobody-waits? busy6))
         nil)
       (check-wild-connect-loop! st (cdr hosts) (fx+ idx 1) port busy busy6))))
 
@@ -904,7 +894,7 @@
         (run-tcp-rendezvous-pair! "::" "127.0.0.1" "ds_any4" t))
       nil)
     (let ((st (c-ffi-create "cpu" 1)))
-      (check! "cpu create ds" (not (fx= st 0)))
+      (check! "cpu create ds" (not (= st 0)))
       (check-err-io-list! st
         (list "V1 10 DIST_INIT 0 0 2 tcp [::1 29991 badtok 500"
               "V1 11 DIST_INIT 0 0 2 tcp [] 29992 badtok 500"
@@ -922,13 +912,12 @@
               "V1 26 DIST_INIT 0 1 2 tcp 0x0 29989 badtok 500"
               "V1 27 DIST_INIT 0 1 2 tcp 00.0.0.0 29989 badtok 500"
               "V1 28 DIST_INIT 0 1 2 tcp ::%1 29989 badtok 500"))
-      ;; Hold a non-blocking bound 127.0.0.1 listening socket via portable host-ABI helper
-      (let* ((bp (c-calloc 1 4))
-             (busy (c-qd-bind-listener 0 1 0 1 bp)))
+      ;; Hold a 127.0.0.1 listening socket, and one on [::1] with the same port
+      (let* ((busy4 (host/listen! nil t 0))
+             (busy (car busy4)))
         (check! "busy v4 bind/listen/name" (fx>= busy 0))
-        (let* ((busy-port (get-i32-le bp 0))
-               (busy6 (if has-v6 (c-qd-bind-listener 1 1 busy-port 1 0) -1)))
-          (c-free bp)
+        (let* ((busy-port (cdr busy4))
+               (busy6 (if has-v6 (car (host/listen! t t busy-port)) -1)))
           (check-err-io-list! st (list (cat "V1 15 DIST_INIT 0 0 2 tcp 127.0.0.1 " (str busy-port) " busytok 500")))
           (check-wild-connect-loop! st
             (list "0.0.0.0" "*" "::" "[::]" "::0" "[::0]" "0:0:0:0:0:0:0:0" "::0.0.0.0"
@@ -940,16 +929,15 @@
           (c-close busy)))
       ;; Hold an IPv6-only [::]:P socket: "*", "::", "[::0]" must all fail closed with ERR_IO
       (if has-v6
-        (let* ((p6p (c-calloc 1 4))
-               (bv6 (c-qd-bind-listener 1 0 0 0 p6p)))
+        (let* ((any6 (host/listen! t nil 0))
+               (bv6 (car any6)))
           (check! "bv6 bind/listen" (fx>= bv6 0))
-          (let ((p6 (get-i32-le p6p 0)))
+          (let ((p6 (cdr any6)))
             (check-err-io-list! st
               (list (cat "V1 20 DIST_INIT 0 0 2 tcp * " (str p6) " busyv6 500")
                     (cat "V1 21 DIST_INIT 0 0 2 tcp :: " (str p6) " busyv6 500")
                     (cat "V1 22 DIST_INIT 0 0 2 tcp [::0] " (str p6) " busyv6 500"))))
-          (c-close bv6)
-          (c-free p6p))
+          (c-close bv6))
         nil)
       (check! "destroy ds" (fx= (c-ffi-destroy st) (rt-ok)))
       (print "[PASS] Dual-stack IPv6/IPv4/DNS TCP bootstrap (::1, [::1], localhost, 127.0.0.1, :: dual-stack, wildcard EADDRINUSE & negative guards)")
@@ -968,19 +956,19 @@
   (if (fx<= n 0) nil (cons v (repeat-i64 (fx- n 1) v))))
 
 ;; Runs 3 iterations of compiled CUDA POP_QUANT_MATMUL plan capture/replay.
-(def- run-cu-plan-iters! ((st i64) (pid i64) (ins i64) (outs i64) (nout i64) (i i64)) -> bool (!io !ffi)
+(def- run-cu-plan-iters! ((st int) (pid i64) (ins int) (outs int) (nout i64) (i i64)) -> bool (!io !ffi)
   (if (fx>= i 3)
     t
     (progn
       (check! "cu plan_run"
               (and (fx= (c-ffi-plan-run st pid ins 6 0 0 outs 2 nout) (rt-ok))
-                   (fx= (get-i32-le nout 0) 2)))
-      (check! "free cu out0" (fx= (c-ffi-free st (ffi-read-i64 outs 0)) (rt-ok)))
-      (check! "free cu out1" (fx= (c-ffi-free st (ffi-read-i64 outs 8)) (rt-ok)))
+                   (fx= (ffi-read-i32 nout 0) 2)))
+      (check! "free cu out0" (fx= (c-ffi-free st (ffi-read-u64 outs 0)) (rt-ok)))
+      (check! "free cu out1" (fx= (c-ffi-free st (ffi-read-u64 outs 8)) (rt-ok)))
       (run-cu-plan-iters! st pid ins outs nout (fx+ i 1)))))
 
 ;; Verifies n bytes at buf+off equal expected byte val.
-(def- check-bytes-eq! ((buf i64) (off i64) (i i64) (n i64) (val i64) (lbl str)) -> bool (!io !ffi)
+(def- check-bytes-eq! ((buf int) (off i64) (i i64) (n i64) (val i64) (lbl str)) -> bool (!io !ffi)
   (if (fx>= i n)
     t
     (progn
@@ -995,16 +983,16 @@
       (check! "fork nccl 2rank" (fx>= pid 0))
       (if (fx= pid 0)
         (let* ((cs (c-ffi-gpu-create "cuda" 0 1))
-               (_ok (check! "child cuda" (not (fx= cs 0))))
+               (_ok (check! "child cuda" (not (= cs 0))))
                (_di (rpc-ok! cs (cat "V1 20 DIST_INIT 1 1 2 nccl 127.0.0.1 " (str port) " w33p2p 5000")))
                (h1 (upload-f32-list! cs (list 1.0 2.0 3.0 4.0 5.0 6.0)))
                (h2 (upload-f32-list! cs (repeat-f64 5 0.0)))
                (ss (c-calloc 2 8))
                (rs (c-calloc 2 8)))
-          (ffi-write-i64 ss 0 4)
-          (ffi-write-i64 ss 8 2)
-          (ffi-write-i64 rs 0 3)
-          (ffi-write-i64 rs 8 2)
+          (ffi-write-u64 ss 0 4)
+          (ffi-write-u64 ss 8 2)
+          (ffi-write-u64 rs 0 3)
+          (ffi-write-u64 rs 8 2)
           (check! "child a2av" (fx= (c-ffi-nccl-alltoallv cs 1 h1 h2 2 ss rs 2 0) (rt-ok)))
           (check! "child sync" (fx= (c-ffi-nccl-sync cs 1) (rt-ok)))
           (c-free rs)
@@ -1014,21 +1002,21 @@
           (c-exit 0)
           t)
         (let* ((ps (c-ffi-gpu-create "cuda" 0 1))
-               (_ok (check! "parent cuda" (not (fx= ps 0))))
+               (_ok (check! "parent cuda" (not (= ps 0))))
                (_di (rpc-ok! ps (cat "V1 30 DIST_INIT 1 0 2 nccl 127.0.0.1 " (str port) " w33p2p 5000")))
                (h1 (upload-f32-list! ps (list 11.0 22.0 33.0 44.0 55.0)))
                (h2 (upload-f32-list! ps (repeat-f64 6 0.0)))
                (ss (c-calloc 2 8))
                (rs (c-calloc 2 8)))
-          (ffi-write-i64 ss 0 2)
-          (ffi-write-i64 ss 8 3)
-          (ffi-write-i64 rs 0 2)
-          (ffi-write-i64 rs 8 4)
+          (ffi-write-u64 ss 0 2)
+          (ffi-write-u64 ss 8 3)
+          (ffi-write-u64 rs 0 2)
+          (ffi-write-u64 rs 8 4)
           (check! "parent a2av" (fx= (c-ffi-nccl-alltoallv ps 1 h1 h2 2 ss rs 2 (a2a-async)) (rt-ok)))
           (check! "parent wait" (fx= (c-ffi-nccl-wait ps 1 2) (rt-ok)))
           (check! "parent sync" (fx= (c-ffi-nccl-sync ps 1) (rt-ok)))
           (let ((got (download-buf! ps h2 24)))
-            (check! "r0 self slice" (and (f64= (get-f32 got 0) 11.0) (f64= (get-f32 got 4) 22.0)))
+            (check! "r0 self slice" (and (f64= (ffi-read-f32 got 0) 11.0) (f64= (ffi-read-f32 got 4) 22.0)))
             (check-bytes-eq! got 8 0 16 161 "r0 peer1 0xA1 fill")
             (c-free got))
           (c-free rs)
@@ -1037,17 +1025,17 @@
           (check! "parent destroy" (fx= (c-ffi-destroy ps) (rt-ok)))
           (let* ((ws (c-calloc 1 4))
                  (wp (c-waitpid pid ws 0))
-                 (sv (get-i32-le ws 0)))
+                 (sv (ffi-read-i32 ws 0)))
             (c-free ws)
             (check! "waitpid nccl child"
                     (and (fx= wp pid) (fx= (fxand sv 127) 0) (fx= (fxand (fxshr sv 8) 255) 0)))))))))
 
 ;; Tests R6-H1 multi-stream isolation, R6-H2 external capture without poison, and R6-M2 cap query fault.
 (def- test-mock-r6-regressions! ((mock-cuda str) (nccl-log str)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((cu-dl (c-qd-dlopen mock-cuda))
+  (let* ((cu-dl (host/load-library! mock-cuda))
          (_okdl (check! "dlopen mock_cuda" (not (= cu-dl 0))))
          (rs (c-ffi-gpu-create "cuda" 0 1))
-         (_ok (check! "r6 create" (not (fx= rs 0))))
+         (_ok (check! "r6 create" (not (= rs 0))))
          (_di (rpc-ok! rs "V1 40 DIST_INIT 0 0 1 nccl 127.0.0.1 19950 r6tok 5000"))
          (s1-id (parse-ok-int (rpc-ok! rs "V1 41 STREAM_CREATE")))
          (s2-id (parse-ok-int (rpc-ok! rs "V1 42 STREAM_CREATE")))
@@ -1066,7 +1054,7 @@
     (setenv! "ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY" "1")
     (rpc-ok! rs (cat "V1 46 STREAM_SET " (str s3-id)))
     (let ((g3 (download-buf! rs hr6-other 16)))
-      (check! "r6 s3 dl" (and (f64= (get-f32 g3 0) 1.0) (f64= (get-f32 g3 12) 4.0)))
+      (check! "r6 s3 dl" (and (f64= (ffi-read-f32 g3 0) 1.0) (f64= (ffi-read-f32 g3 12) 4.0)))
       (c-free g3))
     (check! "r6 s3 no cuEventQuery" (not (s/contains (sh/read-file-or cu-log "") "cuEventQuery")))
     (unsetenv! "ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY")
@@ -1083,11 +1071,11 @@
           (ext-gp (c-calloc 1 8))
           (hrw1 (upload-u8-list! rs (list 1 1 1 1)))
           (hrws1 (upload-f32-list! rs (list 1.0))))
-      (check! "ext stream create" (fx= (c-qd-cu-stream-create cu-dl ext-sp 1) 0))
-      (let ((ext-s (ffi-read-i64 ext-sp 0)))
+      (check! "ext stream create" (fx= (host/create-stream! cu-dl ext-sp 1) 0))
+      (let ((ext-s (ffi-read-u64 ext-sp 0)))
         (check! "ext stream nonnull" (not (= ext-s 0)))
         (check! "set ext stream" (fx= (c-dlp-set-stream rs ext-s) (rt-ok)))
-        (check! "begin ext cap" (fx= (c-qd-cu-begin-capture cu-dl ext-s 0) 0))
+        (check! "begin ext cap" (fx= (host/begin-capture! cu-dl ext-s 0) 0))
         (let* ((bcmd (cat "V1 48 BATCH_INLINE DONATE 0;OUTPUTS 1 1;NOPS 2;"
                           "CUDA_COPY_STRIDED_INTO_F32 h:" (str hr6-in) " h:" (str hr6-out) " 1 0 4 1 0 1;"
                           "QUANT_MATMUL w8a16 h:" (str hr6-in) " h:" (str hrw1) " h:" (str hrws1) " none none 1 1 4 f32"))
@@ -1096,12 +1084,12 @@
                   (and (resp-matches-id? bresp "ERR" "48")
                        (s/contains bresp "ERR_CAPTURE")
                        (not (s/contains bresp "ERR_SESSION_POISONED")))))
-        (check! "end ext cap" (fx= (c-qd-cu-end-capture cu-dl ext-s ext-gp) 0))
-        (let ((eg (ffi-read-i64 ext-gp 0)))
-          (if (not (= eg 0)) (c-qd-cu-graph-destroy cu-dl eg) nil))
-        ;; RT_DLPACK_STREAM_RESTORE = UINT64_MAX = -1 signed i64
-        (check! "restore stream" (fx= (c-dlp-set-stream rs -1) (rt-ok)))
-        (check! "destroy ext stream" (fx= (c-qd-cu-stream-destroy cu-dl ext-s) 0)))
+        (check! "end ext cap" (fx= (host/end-capture! cu-dl ext-s ext-gp) 0))
+        (let ((eg (ffi-read-u64 ext-gp 0)))
+          (if (not (= eg 0)) (host/destroy-graph! cu-dl eg) nil))
+        ;; RT_DLPACK_STREAM_RESTORE = UINT64_MAX
+        (check! "restore stream" (fx= (c-dlp-set-stream rs (u64 -1)) (rt-ok)))
+        (check! "destroy ext stream" (fx= (host/destroy-stream! cu-dl ext-s) 0)))
       (c-free ext-gp)
       (c-free ext-sp)
       (let ((gh (download-buf! rs hr6-in 16)))
@@ -1116,7 +1104,7 @@
         (c-free hfp))
       (unsetenv! "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY")
       (check! "r6 destroy" (fx= (c-ffi-destroy rs) (rt-ok)))
-      (c-qd-dlclose cu-dl)
+      (host/unload! cu-dl)
       t)))
 
 ;; Tests TP4 serving runtime guards (L3_ARGMAX_SHARD/MERGE, DIST_ALLREDUCE_SLICE, EVENT_FREE mid-capture).
@@ -1124,29 +1112,29 @@
   (let* ((ts (c-ffi-gpu-create "cuda" 0 1))
          (tbuf (c-calloc 1 32768))
          (hp (c-calloc 1 8)))
-    (check! "tp4 create" (and (not (fx= ts 0)) (not (fx= tbuf 0))))
+    (check! "tp4 create" (and (not (= ts 0)) (not (= tbuf 0))))
     ;; Align to 256B boundary
     (let* ((tb0 (u64-and (+ tbuf 255) -256))
            (tb1 (+ tb0 4096))
            (tb2 (+ tb0 8192)))
       (check! "wrap bf16" (fx= (c-dlp-wrap-cuda ts (dt-bf16) tb0 128 hp) (rt-ok)))
-      (let ((h-bf16 (ffi-read-i64 hp 0)))
+      (let ((h-bf16 (ffi-read-u64 hp 0)))
         (check! "wrap f32_same" (fx= (c-dlp-wrap-cuda ts (dt-f32) tb0 128 hp) (rt-ok)))
-        (let ((h-f32-same (ffi-read-i64 hp 0)))
+        (let ((h-f32-same (ffi-read-u64 hp 0)))
           (check! "wrap i32_same" (fx= (c-dlp-wrap-cuda ts (dt-i32) tb0 128 hp) (rt-ok)))
-          (let ((h-i32-same (ffi-read-i64 hp 0)))
-            (ffi-write-i64 hp 0 0)
+          (let ((h-i32-same (ffi-read-u64 hp 0)))
+            (ffi-write-u64 hp 0 0)
             (check! "wrap f32 unaligned +2 reject"
                     (and (fx= (c-dlp-wrap-cuda ts (dt-f32) (+ tb1 2) 128 hp) (rt-e-inval))
-                         (= (ffi-read-i64 hp 0) 0)))
+                         (= (ffi-read-u64 hp 0) 0)))
             (check! "wrap f32_a" (fx= (c-dlp-wrap-cuda ts (dt-f32) tb2 64 hp) (rt-ok)))
-            (let ((h-f32-a (ffi-read-i64 hp 0)))
+            (let ((h-f32-a (ffi-read-u64 hp 0)))
               (check! "wrap f32_ov" (fx= (c-dlp-wrap-cuda ts (dt-f32) (+ tb2 8) 64 hp) (rt-ok)))
-              (let ((h-f32-ov (ffi-read-i64 hp 0)))
+              (let ((h-f32-ov (ffi-read-u64 hp 0)))
                 (check! "wrap f32_disj" (fx= (c-dlp-wrap-cuda ts (dt-f32) (+ tb2 1024) 64 hp) (rt-ok)))
-                (let ((h-f32-disj (ffi-read-i64 hp 0)))
+                (let ((h-f32-disj (ffi-read-u64 hp 0)))
                   (check! "wrap i32_ok" (fx= (c-dlp-wrap-cuda ts (dt-i32) (+ tb2 2048) 64 hp) (rt-ok)))
-                  (let ((h-i32-ok (ffi-read-i64 hp 0)))
+                  (let ((h-i32-ok (ffi-read-u64 hp 0)))
                     ;; L3_ARGMAX_SHARD
                     (rpc-expect-err! ts (cat "V1 70 L3_ARGMAX_SHARD " (str h-bf16) " " (str h-f32-same) " 1 16 0 0")
                                      "ERR_INVALID_ARG")
@@ -1185,7 +1173,7 @@
   (setenv! "ALIEN_ML_MOCK_NCCL_LOG" nccl-log)
   (c-unlink nccl-log)
   (let* ((st (c-ffi-gpu-create "cuda" 0 2))
-         (_ok (check! "mock cuda create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1))))
+         (_ok (check! "mock cuda create" (and (not (= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1))))
          (ha (upload-f32-list! st (repeat-f64 16 0.0)))
          (ha2 (upload-f32-list! st (repeat-f64 16 0.0)))
          (haq (upload-u8-list! st (repeat-i64 16 0)))
@@ -1206,12 +1194,12 @@
            (outs (c-calloc 2 8))
            (nout (c-calloc 1 4)))
       (check! "cu_pid > 0" (fx> cu-pid 0))
-      (ffi-write-i64 ins 0 ha)
-      (ffi-write-i64 ins 8 haq)
-      (ffi-write-i64 ins 16 hw)
-      (ffi-write-i64 ins 24 hws)
-      (ffi-write-i64 ins 32 has)
-      (ffi-write-i64 ins 40 hbias)
+      (ffi-write-u64 ins 0 ha)
+      (ffi-write-u64 ins 8 haq)
+      (ffi-write-u64 ins 16 hw)
+      (ffi-write-u64 ins 24 hws)
+      (ffi-write-u64 ins 32 has)
+      (ffi-write-u64 ins 40 hbias)
       (run-cu-plan-iters! st cu-pid ins outs nout 0)
       (c-free nout)
       (c-free outs)
@@ -1222,14 +1210,14 @@
     (quant-matmul-ok! st (q-w8a8-static) haq hw hws has 0 4 8 4 (dt-f32))
     (let ((gid-p (c-calloc 1 4)))
       (check! "cg end" (fx= (c-ffi-cg-end st gid-p) (rt-ok)))
-      (let ((gid (get-i32-le gid-p 0)))
+      (let ((gid (ffi-read-i32 gid-p 0)))
         (c-free gid-p)
         (check! "gid >= 0" (fx>= gid 0))
         (check! "cg launch" (fx= (c-ffi-cg-launch-fast st gid) (rt-ok)))
         (check! "cu sync + cg free" (and (fx= (c-ffi-cuda-sync st) (rt-ok)) (fx= (c-ffi-cg-free st gid) (rt-ok))))))
     (let ((hp (c-calloc 1 8))
           (sp1 (c-calloc 1 8)))
-      (ffi-write-i64 sp1 0 16)
+      (ffi-write-u64 sp1 0 16)
       (check! "cg begin dyn" (fx= (c-ffi-cg-begin st) (rt-ok)))
       (check! "dyn capture refuse"
               (fx= (c-ffi-quant-matmul st (q-w8a8-dynamic) ha hw hws 0 0 4 8 4 (dt-f32) hp) (rt-e-unsupported)))
@@ -1247,7 +1235,7 @@
            (hin (upload-f32-list! st a-src))
            (hout (upload-f32-list! st (repeat-f64 8 0.0)))
            (spw1 (c-calloc 1 8)))
-      (ffi-write-i64 spw1 0 8)
+      (ffi-write-u64 spw1 0 8)
       (check! "1rank a2av async" (fx= (c-ffi-nccl-alltoallv st 0 hin hout 1 spw1 spw1 1 (a2a-async)) (rt-ok)))
       (check! "1rank wait" (fx= (c-ffi-nccl-wait st 0 1) (rt-ok)))
       (check! "1rank sync" (fx= (c-ffi-nccl-sync st 0) (rt-ok)))
@@ -1259,7 +1247,7 @@
       (c-free spw1))
     ;; Second concurrent mock CUDA session
     (let* ((st2 (c-ffi-gpu-create "cuda" 0 1))
-           (_ok2 (check! "st2 create" (not (fx= st2 0))))
+           (_ok2 (check! "st2 create" (not (= st2 0))))
            (h2a (upload-f32-list! st2 (repeat-f64 16 0.0)))
            (h2w (upload-u8-list! st2 (repeat-i64 32 0)))
            (h2s (upload-f32-list! st2 (repeat-f64 8 1.0))))
@@ -1268,13 +1256,13 @@
     ;; Wrapping CUDA external pointer ranges rejected by wrap_cuda and rebind_cuda
     (let ((hp (c-calloc 1 8)))
       (check! "wrap_cuda overflow reject"
-              (and (fx= (c-dlp-wrap-cuda st (dt-f32) -4096 2048 hp) (rt-e-inval))
-                   (= (ffi-read-i64 hp 0) 0)))
+              (and (fx= (c-dlp-wrap-cuda st (dt-f32) (u64 -4096) 2048 hp) (rt-e-inval))
+                   (= (ffi-read-u64 hp 0) 0)))
       (check! "wrap_cuda ok"
               (and (fx= (c-dlp-wrap-cuda st (dt-f32) 1048576 16 hp) (rt-ok))
-                   (not (= (ffi-read-i64 hp 0) 0))))
-      (let ((hok (ffi-read-i64 hp 0)))
-        (check! "rebind_cuda overflow reject" (fx= (c-dlp-rebind-cuda st hok -4096 2048) (rt-e-inval)))
+                   (not (= (ffi-read-u64 hp 0) 0))))
+      (let ((hok (ffi-read-u64 hp 0)))
+        (check! "rebind_cuda overflow reject" (fx= (c-dlp-rebind-cuda st hok (u64 -4096) 2048) (rt-e-inval)))
         (check! "free hok" (fx= (c-ffi-free st hok) (rt-ok))))
       (c-free hp))
     (rpc-ok! st "V1 11 DIST_DESTROY 0")

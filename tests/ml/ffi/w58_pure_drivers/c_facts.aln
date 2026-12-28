@@ -1,0 +1,44 @@
+;;; tests/ml/ffi/w58_pure_drivers/c_facts.aln
+;;; Writes the lines "NAME OFFSET SIZE" that w46_pure_drivers/c_runtime.aln reads, from the DWARF, the symbols and the macros of
+;;; the C runtime. probe_build.aln runs it once for each program.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers c_facts.aln <image> <debug image> <macros> <names> <out>
+;;; A name is one of
+;;;   Type                the size of a type
+;;;   Type.path           the offset and size of a member, and for Type.path[] the size of one element
+;;;   &NAME               the address of a function or variable
+;;;   #NAME               the value of a macro or enumerator, in the place of a size
+;;;   ?NAME               whether the macro is defined, as 0 or 1
+;;; The debug image is the program itself, or on Darwin, whose linker leaves DWARF behind, the object of the runtime.
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+
+;; What the lines come from.
+(struct Src (syms (map str d/Mark)) (dw d/Dwarf) (macros (map str str)))
+
+;; v, which must have been found.
+(def- found ((v any) (nm str)) -> any (if (null v) (error (cat "c_facts: the image does not define " nm)) v))
+
+;; Name, offset and size of the entity nm.
+(def- fact ((x Src) (nm str)) -> str
+  (let* ((n (len nm)) (rest (sub nm 1 n)) (dot (s/index-of nm ".")) (arr (s/ends-with nm "[]")) (path (if arr (sub nm 0 (fx- n 2)) nm))
+         (line (lambda ((key str) (at any) (size any)) -> str (cat key " " (str (found at nm)) " " (str (found size nm))))))
+    (cond
+      ((s/starts-with nm "&") (line rest (d/mark-value (found (map-get-or (src-syms x) rest nil) nm)) 0))
+      ((s/starts-with nm "?") (line rest 0 (if (has (src-macros x) rest) 1 0)))
+      ((s/starts-with nm "#")
+       (line rest 0 (m/macro-int (src-macros x) (lambda ((e str)) -> (? int) (d/const-of (src-dw x) e)) rest)))
+      ((fx< dot 0) (line nm 0 (d/size-of (src-dw x) nm)))
+      (t (let ((f (found (d/field-of (src-dw x) (sub nm 0 dot) (cat (sub path (fx+ dot 1) (len path)) (if arr "[0]" ""))) nm)))
+           (line path (car f) (cdr f)))))))
+
+;; The lines for all names.
+(def- facts ((x Src) (names (list str))) -> (list str) (if (null names) nil (cons (fact x (car names)) (facts x (cdr names)))))
+
+;; Reads the images and the lists, and writes the lines.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (cdr (sys-argv))) (im (d/load-image (nth 0 av))) (debug (if (equal (nth 1 av) (nth 0 av)) im (d/load-image (nth 1 av))))
+         (x (make-src (d/image-syms im) (d/dwarf-new debug) (m/read-macros (s/split-lines (read-file (nth 2 av))) (map)))))
+    (write-file (nth 4 av) (cat (string-join (facts x (s/split-ws (read-file (nth 3 av)))) "\n") "\n"))
+    0))

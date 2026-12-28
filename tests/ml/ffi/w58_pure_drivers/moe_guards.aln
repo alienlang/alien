@@ -1,0 +1,92 @@
+;;; tests/ml/ffi/w58_pure_drivers/moe_guards.aln
+;;; Guards of the NVFP4 and MXFP4 kernels in front of the first launch: alignment of tensors, floats that do not survive the
+;;; narrowing to 32 bits, sizes that wrap, and memory ranges that overlap or end past 2^64.
+
+(module w58_pure_drivers.moe_guards
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (export check-moe-guards)
+
+  (extern-c c-slot-fits "nv_as_slot_fits" ((slot c-ptr) (n i64) (dtype i64) (need i64) (align i64)) -> i64)
+  (extern-c c-struct-return "w58_struct_return" ((to c-ptr) (arg c-ptr) (f c-ptr)) -> void)
+  (extern-c c-overlap "w4a_mx_overlap_pair" ((pair c-ptr) (n i64)) -> i64)
+
+  ;; A slot with these members, and zeros in the others.
+  (def- slot ((members (list any))) -> int !ffi (c/put! (c/new "RtSlot") "RtSlot" members))
+
+  ;; Whether need elements fit the slot of 16 elements at p, as the NVFP4 planner sees it.
+  (def- fits? ((dtype str) (p int) (need i64)) -> bool !ffi
+    (let* ((n (c/size "RtNvSlotDesc")) (d (k/buf n)))
+      (call-c-fn (c-fn (c-ptr c-ptr) -> void) (c/address "rt_nvfp4_pack_slot") (slot (list "dtype" (g/const dtype) "numel" 16 "dev_ptr" p)) d)
+      (not (= (c-slot-fits d n (g/const dtype) need 1) 0))))
+
+  ;; Stores what the MXFP4 planner sees of the slot at s.
+  (def- pack! ((s int) (to int)) -> any !ffi (c-struct-return to s (c/address "rt_mx_pack_slot")))
+
+  ;; Whether the two slots overlap for the MXFP4 planner.
+  (def- overlap? ((x int) (y int)) -> bool !ffi
+    (let* ((n (c/size "RtMxSlotDesc")) (pair (k/buf (fx* 2 n))))
+      (pack! x pair)
+      (pack! y (+ pair n))
+      (not (= (c-overlap pair (fx* 2 n)) 0))))
+
+  ;; Ranges that wrap, sizes that are negative or too large, and an allocation that reaches further than its tensor overlap. An
+  ;; empty tensor inside another one does not.
+  (def- check-overlaps ((base int)) -> bool !ffi
+    (let* ((bytes (lambda ((n i64) (p int)) -> int
+                    (slot (list "is_cuda" 1 "dtype" (g/const "DT_U8") "numel" n "nbytes" n "alloc_bytes" n "dev_ptr" p))))
+           (floats (lambda ((n int) (size i64) (room i64) (p i64)) -> int
+                     (slot (list "is_cuda" 1 "dtype" (g/const "DT_F32") "numel" n "nbytes" size "alloc_bytes" room "dev_ptr" (+ base p)))))
+           (y (floats 16 64 0 36864)))
+      (a/same! "overlap of a range that wraps" (overlap? (bytes 8192 (a/hx "fffffffffffff000")) (bytes 4096 (a/hx "fffffffffffff800"))) t)
+      (a/same! "overlap of -1 elements" (overlap? (floats -1 0 0 4096) y) t)
+      (a/same! "overlap of 2^62 elements" (overlap? (floats (a/bit 62) 0 0 4096) y) t)
+      (a/same! "overlap of the allocation" (overlap? (floats 16 64 65536 4096) y) t)
+      (a/same! "overlap of an empty tensor" (overlap? (floats 0 0 0 36880) y) nil)))
+
+  ;; Handle i as text.
+  (def- h ((i i64)) -> str !ffi (str (g/handle i)))
+
+  ;; Requests of the NVFP4 family.
+  (def- check-nvfp4 ((st int)) -> bool !ffi
+    (let* ((h1 (h 1)) (h2 (h 2)) (h3 (h 3)) (h4 (h 4)) (h8 (h 8)) (h9 (h 9)))
+      (k/each (r `(("rt_g4_rmsnorm" "bad eps" ,h1 ,h2 ,h3 "1" "16" "1e-100")
+                   ("rt_g4_rmsnorm" "bad eps" ,h1 ,h2 ,h3 "1" "16" "1e300")
+                   ("rt_g4_post_norm_res" "bad eps" ,h1 ,h2 ,h3 "0" ,h4 "1" "16" "1e-100")
+                   ("rt_g4_post_norm_res_rmsnorm" "bad eps" ,h1 ,h2 ,h3 "0" ,h4 ,(h 5) ,(h 6) "1" "16" "1e300")
+                   ("rt_g4_softcap" "bad cap" ,h1 ,h2 "1" "16" "1e-100")
+                   ("rt_g4_embed_scale" "bad scale" ,(h 7) ,h1 ,h2 "1" "16" "1e300")
+                   ("rt_nvfp4_gemm_splitk" "alignment or alias" ,h1 ,h8 ,h8 ,h9 "0" ,h9 ,h2 "1" "8" "2147483584" "4")))
+        (g/invalid! (cat (car r) " " (str (cdr (cdr r)))) (g/ask-verb (car r) st (cdr (cdr r))) (nth 1 r)))))
+
+  ;; Asks the MXFP4 dispatcher, without a reply buffer.
+  (def- ask-mxfp4 ((st int) (words (list str))) -> (list any) !ffi
+    (let ((line (append '("V1" "1") words)))
+      (g/reply (lambda ((code int) (msg int)) -> any
+                 (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (c/address "rt_cuda_mxfp4_try_dispatch")
+                            st (car words) (c/argv line) (len line) 0 0 code msg 256)))))
+
+  ;; An epsilon, a scale and a limit that have no finite or nonzero 32-bit value.
+  (def- check-mxfp4 ((st int)) -> bool !ffi
+    (ffi-write-bytes (c/item st "RtState.sm_arch" 0) 5 "sm_80")
+    (g/invalid! "MXFP4 epsilon of 1e300" (ask-mxfp4 st (list "MXFP4_ADD_RMSNORM" (h 1) "0" (h 2) (h 3) "1" "16" "1e300")) "bad arguments")
+    (let ((gate (lambda ((alpha str) (limit str)) -> (list any)
+                  (ask-mxfp4 st (list "MXFP4_MOE_GATE_UP_SWIGLU" (h 1) (h 8) (h 8) (h 2) (h 7) (h 7) (h 7) (h 7) (h 7) (h 10) (h 3)
+                                      "4" "1" "32" "32" alpha limit)))))
+      (g/invalid! "gate with a scale of 1e300" (gate "1e300" "1.0") "alpha/limit")
+      (g/invalid! "gate with a limit of 1e-100" (gate "1.0" "1e-100") "alpha/limit")))
+
+  ;; Every guard, with device memory at base.
+  (def check-moe-guards ((base int)) -> bool !ffi
+    (let ((st (g/session)))
+      (a/same! "float at an address of 2 modulo 4" (fits? "DT_F32" (+ base 1048578) 1) nil)
+      (a/same! "16-bit float at an odd address" (fits? "DT_BF16" (+ base 1048577) 1) nil)
+      (a/same! "aligned floats" (fits? "DT_F32" (+ base 1048576) 16) t)
+      (k/each (r '((1 "DT_BF16") (2 "DT_BF16") (3 "DT_BF16") (4 "DT_BF16") (5 "DT_BF16") (6 "DT_BF16") (7 "DT_I32") (8 "DT_U8") (9 "DT_F32")
+                   (10 "DT_I32")))
+        (g/tensor! st (car r) (nth 1 r) 256 (+ base (fx+ 2097152 (fx* 65536 (car r)))) t))
+      (check-nvfp4 st)
+      (check-overlaps base)
+      (check-mxfp4 st))))

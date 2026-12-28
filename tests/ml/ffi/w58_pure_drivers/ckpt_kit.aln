@@ -1,0 +1,53 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_kit.aln
+;;; Requests to the checkpoint dispatcher of the C runtime, sessions with a directory, and a clock for the checkpoint drivers.
+
+(module w58_pure_drivers.ckpt_kit
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (export memcheck? memcheck! now-us within! open-dir! end-session! ask does! fails! first-word)
+
+  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+
+  ;; Whether the driver runs under Memcheck, which is too slow for time limits and for the large cases.
+  (def memcheck? () -> bool !ffi (= (k/tally 20) 1))
+  (def memcheck! ((yes bool)) -> int !ffi (k/tally! 20 (if yes 1 0)))
+
+  ;; Microseconds of the monotonic clock.
+  (def now-us () -> i64 !ffi (/ (call-c-fn (c-fn () -> i64) (c/address "rt_fx_now_ns")) 1000))
+  ;; Reports what has taken since start, a time from now-us, and must have taken less than limit milliseconds.
+  (def within! ((what str) (start i64) (limit i64)) -> bool (!io !ffi)
+    (let ((us (fx- (now-us) start)))
+      (print (cat "[OK] " what ": " (str us) " us (" (if (memcheck?) "no limit under Memcheck" (cat "limit < " (str limit) " ms")) ")"))
+      (k/chk! (cat what " within " (str limit) " ms") (or (memcheck?) (fx< us (fx* 1000 limit))))))
+
+  ;; Gives session st the directory dir.
+  (def open-dir! ((st int) (dir str)) -> int !ffi
+    (let ((fd (c-open dir (fx+ (g/const "O_DIRECTORY") (g/const "O_CLOEXEC")))) (path (c/item st "RtState.session_dir" 0)))
+      (k/chk! "session directory" (fx>= fd 0))
+      (ffi-write-bytes path (len dir) dir)
+      (c/put! st "RtState" (list "dir_fd" fd))))
+  ;; Forgets the files of the session and closes its directory.
+  (def end-session! ((st int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr) -> void) (c/address "rt_pg_cleanup_session") st)
+    (a/same! "close" (c-close (k/low32 (c/get st "RtState.dir_fd"))) 0))
+
+  ;; Asks the dispatcher. Returns the result, the reply, the code and the message.
+  (def ask ((st int) (words (list str))) -> (list any) !ffi
+    (k/scope
+      (let* ((pay (k/dirty 256 90)) (line (append '("V1" "1") words))
+             (r (g/reply (lambda ((code int) (msg int)) -> any
+                           (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (c/address "rt_cuda_async_ckpt_try_dispatch")
+                                      st (car words) (c/argv line) (len line) pay 256 code msg 256)))))
+        (cons (car r) (cons (g/text "reply" pay 256) (cdr r))))))
+  ;; The request must succeed without a code. Returns the reply.
+  (def does! ((st int) (words (list str))) -> str !ffi
+    (let ((r (ask st words))) (a/same! (cat "answer to " (str words)) (c/pick r '(0 2 3)) '(1 "" "")) (str (nth 1 r))))
+  ;; The request must fail with this code and a message that has these words.
+  (def fails! ((st int) (words (list str)) (code str) (part str)) -> bool !ffi
+    (let ((r (ask st words))) (g/refused! (str words) (cons (car r) (cdr (cdr r))) -1 code part)))
+  ;; The first word of a reply, such as the number of a job or of an open file.
+  (def first-word ((reply str)) -> str (str (car (s/split-ws reply)))))

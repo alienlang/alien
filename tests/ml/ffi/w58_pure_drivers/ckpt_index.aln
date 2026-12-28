@@ -1,0 +1,118 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_index.aln
+;;; The name index of a checkpoint when an attacker picks the names. Too many names in one bucket turn the hash table into a sorted
+;;; list for a reader, and into a balanced tree for a job that is still collecting tensors. Damaged indexes must be refused.
+
+(module w58_pure_drivers.ckpt_index
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (import w58_pure_drivers.ckpt_kit :as t)
+  (export check-index)
+
+  (a/leaves "ckpt_as_" (validate-and-index-descs pipiii) (reader-find pipipi) (stage-plan-add pipipi) (stage-fill-item pipipi))
+  (extern-c c-colliding "w58_colliding" ((name c-ptr) (size i64) (n i64) (k i64) (limit i64) (salt u64) (salt2 u64)) -> i64)
+
+  (def- salt () -> int (a/hx "123456789abcdef1"))
+  ;; The salt that an index takes when 66 names are too many for the first one.
+  (def- next-salt () -> int (u64+ (u64* (u64-xor (salt) 66) (a/hx "bf58476d1ce4e5b9")) 1))
+
+  ;; The first n names that start with prefix and collide (see native.als), from number i on.
+  (def- colliding ((prefix str) (n i64) (i i64) (limit i64) (salt2 int)) -> (list str) !ffi
+    (if (fx= n 0) nil
+      (k/scope
+        (let* ((name (k/buf 32)) (_p (ffi-write-bytes name (len prefix) prefix)) (hit (c-colliding name 32 (len prefix) i limit (salt) salt2)))
+          (k/chk! (cat "colliding name " prefix) (fx>= hit 0))
+          (cons (k/cstr-at name 32) (colliding prefix (fx- n 1) (fx+ hit 1) limit salt2))))))
+
+  ;; An index with this salt and this count of new salts.
+  (def- reset! ((index int) (seed int) (resalted i64)) -> int !ffi
+    (ffi-memset index 0 (c/size "RtCkptIndex"))
+    (c/put! index "RtCkptIndex" (list "salt" seed "n_sorted" resalted)))
+  (def- mode! ((what str) (index int) (seed int)) -> bool !ffi
+    (a/same! what (list (c/get index "RtCkptIndex.mode") (c/get index "RtCkptIndex.salt")) (list 1 seed)))
+
+  ;; Place of name among the n descriptors at ds.
+  (def- find ((ds int) (n i64) (index int) (name str)) -> int !ffi
+    (k/scope (reader-find ds (fx* n 128) index (c/size "RtCkptIndex") (k/bytes-of name) (len name))))
+
+  ;; A file with colliding names still finds each of them, and no other.
+  (def- check-reader ((index int) (names (list str))) -> bool !ffi
+    (let* ((n (len names)) (size (c/size "RtCkptTensorDesc")) (ds (k/zbuf (fx* n size))))
+      (k/times (i 0 n)
+        (let ((d (+ ds (fx* i size))) (name (nth i names)))
+          (ffi-write-bytes (c/item d "RtCkptTensorDesc.name" 0) (len name) name)
+          (c/put! d "RtCkptTensorDesc" (list "dtype" 0 "global_numel" 4 "shard_numel" 4 "data_offset" (fx* 16 i) "nbytes" 16))))
+      (reset! index (salt) 0)
+      (a/same! "index of colliding names" (validate-and-index-descs ds (fx* n size) index (c/size "RtCkptIndex") n (fx* 16 n)) 0)
+      (mode! "sorted list" index (salt))
+      (k/times (i 0 n) (a/same! (cat "place of " (str (nth i names))) (find ds n index (nth i names)) i))
+      (a/same! "name that is not there" (find ds n index "missing") -1)))
+
+  ;; A request to add tensor name of four floats to a job of n tensors.
+  (def- request ((n i64) (name str)) -> int !ffi
+    (let ((r (c/put! (c/new "RtCkptStageReq") "RtCkptStageReq"
+               (list "n_items" n "total_data_bytes" (fx* 16 n) "handle" (fx+ n 1) "slot_dtype" 0 "slot_numel" 4 "slot_nbytes" 16 "global_numel" 4
+                     "name_len" (len name)))))
+      (ffi-write-bytes (c/item r "RtCkptStageReq.name" 0) (len name) name)
+      r))
+  (def- plan ((r int) (items int) (n i64) (index int)) -> int !ffi (stage-plan-add r 152 items (fx* 136 n) index 196624))
+  (def- fill ((r int) (item int) (index int)) -> int !ffi (stage-fill-item r 152 item 136 index 196624))
+
+  ;; Adds the tensors of the requests rs to a job that has n of them already.
+  (def- add-all! ((rs (list int)) (items int) (n i64) (index int)) -> i64 !ffi
+    (if (null rs) n
+      (progn
+        (a/same! (cat "plan of tensor " (str n)) (plan (car rs) items n index) 0)
+        (a/same! (cat "tensor " (str n)) (fill (car rs) (+ items (fx* 136 n)) index) (fx+ n 1))
+        (add-all! (cdr rs) items (fx+ n 1) index))))
+  (def- requests ((names (list str)) (n i64)) -> (list int) !ffi
+    (if (null names) nil (cons (request n (car names)) (requests (cdr names) (fx+ n 1)))))
+
+  ;; 2000 names, half of them ascending and then half descending.
+  (def- sorted-names () -> (list str) !ffi
+    (k/listing (lambda ((i i64)) -> any (let ((id (str (if (fx< i 1000) i (fx- 3000 i))))) (cat "aa_" (sub "00000" (len id) 5) id))) 2000))
+
+  ;; Damaged roots and buckets, and a slot past the end, in a job of n tensors.
+  (def- check-damage ((items int) (n i64) (index int)) -> bool !ffi
+    (let ((r (request n "zzz")) (root (c/get index "RtCkptIndex.n_sorted")))
+      (c/put! index "RtCkptIndex" '("n_sorted" 99999))
+      (a/same! "damaged root" (plan r items n index) -1)
+      (c/put! index "RtCkptIndex" (list "n_sorted" root))
+      (c/put! r "RtCkptStageReq" '("hash_slot" 65))
+      (a/same! "slot past the end" (fill r items index) -1)
+      (reset! index 0 0)
+      (c/put! r "RtCkptStageReq" '("n_items" 1 "hash_slot" 0))
+      (k/times (i 0 (g/const "RT_CKPT_HASH_CAP")) (k/w32! (c/item index "RtCkptIndex.ht" i) 0 99999))
+      (a/same! "damaged bucket" (plan r items 1 index) -1)))
+
+  ;; 33 names collide under the first salt and 33 others under the next one, so a new salt does not help. The tree then takes 2000
+  ;; more, knows every name, and refuses each a second time.
+  (def- check-staging ((index int) (names (list str))) -> bool (!io !ffi)
+    (let* ((more (colliding "s1_" 33 0 8000000 (next-salt))) (items (k/zbuf (fx* 2066 136))) (first (requests (append more names) 0))
+           (rest (requests (sorted-names) 66)))
+      (a/same! "sizes of a request, an item and an index" (list (c/size "RtCkptStageReq") (c/size "RtCkptStageItem") (c/size "RtCkptIndex")) '(152 136 196624))
+      (reset! index (salt) 0)
+      (add-all! first items 0 index)
+      (a/same! "tree" (c/get index "RtCkptIndex.mode") 1)
+      (let* ((start (t/now-us)) (n (add-all! rest items 66 index)))
+        (t/within! "staging mode==1 AA-tree 2000 adversarial inserts" start 50)
+        (a/same! "still a tree" (c/get index "RtCkptIndex.mode") 1)
+        (k/times (j 0 296)
+          (let ((name (k/cstr-at (c/item (+ items (fx* 136 (fx* 7 j))) "RtCkptStageItem.desc.name" 0) 64)))
+            (k/scope (a/same! (cat "second " name) (plan (request n name) items n index) -6))))
+        (check-damage items n index))))
+
+  ;; An index that already changed its salt twice does not try a third one.
+  (def- check-salt-limit ((index int) (names (list str))) -> bool !ffi
+    (reset! index (salt) 2)
+    (add-all! (requests names 0) (k/zbuf (fx* 33 136)) 0 index)
+    (mode! "tree with the old salt" index (salt)))
+
+  ;; Every check.
+  (def check-index () -> bool (!io !ffi)
+    (let* ((names (colliding "k_" 36 0 4000000 (salt))) (some (first-of names 33)) (index (c/new "RtCkptIndex")))
+      (k/scope (check-reader index names))
+      (k/scope (check-staging index some))
+      (k/scope (check-salt-limit index some))))
+  (def- first-of ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) nil (cons (car xs) (first-of (cdr xs) (fx- n 1))))))

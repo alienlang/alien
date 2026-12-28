@@ -1,0 +1,29 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_driver.aln
+;;; Drives the FP8 format and the asynchronous checkpoints of the unmodified C runtime, ext/ml/alien_ml_rt.c.
+;;; m18_w2c_ckpt_wire_fs_test.aln runs it with GCC, with trapping UBSan in Clang, and under Memcheck.
+;;; Arguments: the file of facts, a directory for checkpoints, and --memcheck for no time limits and smaller cases.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.c_runtime :as c)
+(import w58_pure_drivers.ckpt_kit :as t)
+(import w58_pure_drivers.ckpt_fp8 :as fp8)
+(import w58_pure_drivers.ckpt_index :as index)
+(import w58_pure_drivers.ckpt_leaves :as leaves)
+(import w58_pure_drivers.ckpt_files :as files)
+(import w58_pure_drivers.ckpt_cuda :as cuda)
+
+;; Every group.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (dir (nth 2 av)))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (t/memcheck! (and (fx> (len av) 3) (equal (nth 3 av) "--memcheck")))
+      (k/scope (fp8/check-fp8))
+      (k/scope (index/check-index))
+      (k/scope (leaves/check-leaves))
+      (k/scope (files/check-files dir))
+      (k/scope (cuda/check-cuda dir))
+      (k/scope (cuda/check-idle dir)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "W2C_HOST_OK " (str (k/checks)) " checks"))
+    0))
