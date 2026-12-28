@@ -1,0 +1,17 @@
+;;; tests/media/w5_camera/cases_a_mods/frame_strip.aln -- Half-black and half-white 32768x1 grayscale strip builder for resize oracles.
+
+(module w5_camera.cases_a_mods.frame_strip
+  (export fill-half-bw!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Resize oracles (32768->1 = 128, oversized intermediate) & band invariance
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fills half-0 / half-255 32768x1 gray8 strip.
+  (def fill-half-bw! ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32768)
+      v
+      (fill-half-bw! (u8-vec-set v i (if (fx< i 16384) 0 255)) (fx+ i 1))))
+
+  ;; Tests resize edge cases and bit-identical band invariance across B=1,2,7,16,126 and media_par.
+)

@@ -1,0 +1,68 @@
+;;; tests/media/r5_simd/primitives_mods/idct_cases.aln -- JPEG 8x8 inverse transform differential, overflow fallback, and bounds checks.
+(module r5_simd.primitives_mods.idct_cases
+  (export test-idct)
+  (import media_simd_helpers :as simd)
+  (import jpeg_idct :as jidct)
+  (import r5_simd.common :only (i32->str chk chk-err))
+  (import r5_simd.primitives_mods.idct_reference :only (chk-idct-block))
+
+  ;; Test 3: i32-vec-jpeg-idct8x8 (+-1024 worst-case L1, +-1025, +-2147483647, +-2147483648 rej, map-as-i64-vec rej).
+  (def test-idct () -> str (!try)
+    (let* ((h1 (chk-idct-block (lambda (k) (fx- (fxand (simd/rng-next (fx+ 777 k)) 2047) 1024)) "rand-narrow"))
+           (h2 (chk-idct-block (lambda (k) (if (fx= (fxand k 1) 0) 1024 -1024)) "pm1024-alt"))
+           (h3
+             (chk-idct-block
+               (lambda (k)
+                 (cond
+                   ((fx= k 0) 1024)
+                   ((fx= (fxand k 7) 1) 1024)
+                   (t -1024)))
+               "pm1024-worst"))
+           (h4
+             (chk-idct-block
+               (lambda (k)
+                 (cond
+                   ((fx= k 1) 1025)
+                   ((fx= k 2) -1025)
+                   (t 0)))
+               "pm1025-fallback"))
+           (h5
+             (chk-idct-block
+               (lambda (k)
+                 (cond
+                   ((fx= k 0) 2147483647)
+                   ((fx= k 9) -2147483647)
+                   (t 0)))
+               "pm2147483647"))
+           ;; Reject +-2147483648 before abs!
+           (bad-lo (i64-vec-set (i64-vec-make 64 0) 3 -2147483648))
+           (bad-hi (i64-vec-set (i64-vec-make 64 0) 5 2147483648))
+           ;; Opus H2 crafted overflow DC regression: st[16] = 8421505 * 255 > 2^31-1, st[40] = 5 must NEVER abort!
+           ((ov-st0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 144 0) 16 (fx* 8421505 255)) 40 5))
+           (ov-out (jidct/idct-full-8x8-i32! ov-st0 (i32-vec-make 32 0) 0 4))
+           ((ov-st1 !i64-vec) (jidct/idct-st-pass1 ov-st0 0))
+           (ov-ref (jidct/idct-pass2-st-i32 ov-st1 (i32-vec-make 32 0) 0 4 0))
+           ;; Sol #7 exported contract check: idct-st-pass1 writes st[80..143] and idct-pass2-st-i32 honors arbitrary r=3.
+           (part-out (jidct/idct-pass2-st-i32 ov-st1 (i32-vec-make 32 77) 12 4 3))
+           (d0 (i32-vec-make 32 0))
+           (c0 (i64-vec-make 64 0))
+           (ap (apply i32-vec-jpeg-idct8x8 (list d0 0 2 c0 0))))
+      (chk (equal (i32->str ov-out) (i32->str ov-ref)) "idct overflow DC fallback mismatch")
+      (chk (fx= (i32-vec-ref part-out 0) 77) "idct-pass2-st-i32 r=3 clobbered rows 0..2")
+      (chk (fx= (i32-vec-ref part-out 12) (i32-vec-ref ov-ref 12)) "idct-pass2-st-i32 r=3 row 3 mismatch")
+      (chk (equal (i32->str ap) (i32->str (i32-vec-jpeg-idct8x8 d0 0 2 c0 0))) "idct apply mismatch")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 bad-lo 0)) "idct -2147483648")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 bad-hi 0)) "idct +2147483648")
+      ;; 64-bit upper-bits bypass regression (low 11/32 bits look valid): MUST reject!
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 (i64-vec-set c0 0 4294967296) 0)) "idct +2^32")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 (i64-vec-set c0 63 4294966272) 0)) "idct 2^32-1024")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 (i64-vec-set c0 1 -4294967296) 0)) "idct -2^32")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 (i64-vec-set c0 31 1152921504606846975) 0)) "idct 2^60-1")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 2 (i64-vec-set c0 32 -1152921504606846976) 0)) "idct -2^60")
+      ;; map-as-i64-vec (tag 168 vs 136) MUST fail!
+      (chk-err (lambda () (apply i32-vec-jpeg-idct8x8 (list d0 0 2 (make-map) 0))) "idct map-as-i64-vec")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 0 1 c0 0)) "idct stride4<2")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 (i32-vec-make 15 0) 0 2 c0 0)) "idct exact OOB")
+      (chk-err (lambda () (i32-vec-jpeg-idct8x8 d0 1152921504606846975 2 c0 0)) "idct 2^60-1")
+      (sha256 (cat h1 h2 h3 h4 h5 (i32->str ov-out) (i32->str part-out) (i32->str ap)))))
+)

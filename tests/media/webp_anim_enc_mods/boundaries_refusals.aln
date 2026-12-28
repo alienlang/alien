@@ -1,0 +1,96 @@
+;;; tests/media/webp_anim_enc_mods/boundaries_refusals.aln -- Cumulative duration ceiling, memory budget, and invalid-argument refusal checks.
+
+(module webp_anim_enc_mods.boundaries_refusals
+  (import result :as res)
+  (import image :as img)
+  (import webp_encode :as wll)
+  (import webp_vp8_enc_geom :as veg)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (chk mk-solid-rgba mk-solid-rgb))
+  (export test-cum-dur test-refusals)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Cumulative duration boundary and budget/negative refusal tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds n copies of a 1x1 frame with duration d, plus a final frame with duration d-last.
+  (def- mk-dur-frames ((im img/Image) (n i64) (d i64) (acc (list anim/AnimFrameSpec))) -> (list anim/AnimFrameSpec)
+    (if (fx<= n 0)
+      acc
+      (mk-dur-frames im (fx- n 1) d (cons (anim/anim-frame-spec im 0 0 d nil nil nil 75) acc))))
+
+  ;; Tests cum_dur == 2147483647 pass vs 2147483648 refuse.
+  (def test-cum-dur () -> i64
+    (let* ((im1 (mk-solid-rgba 1 1 10 20 30 255))
+           (opts (anim/webp-anim-enc-default-opts 1 1))
+           ;; 128 * 16777215 = 2147483520; + 127 = 2147483647 (INT32_MAX).
+           (ok-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 127 nil nil nil 75))))
+           (bad-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 128 nil nil nil 75)))))
+      (fx+ (match (anim/webp-encode-anim ok-frs opts) ((res/Err _) 1) ((res/Ok _) 0))
+           (match (anim/webp-encode-anim bad-frs opts) ((res/Err _) 0) ((res/Ok _) 1)))))
+
+  ;; Tests peak-mem refusal, wide lossy refusal, RGBA->RGB copy refusal, multi-frame max-work, and invalid args.
+  (def test-refusals () -> i64
+    (let* ((im64 (mk-solid-rgba 64 64 50 100 150 255))
+           ;; 4n = 16384 < 200000 < webp-encode-peak-mem (~590848) -> refused cleanly!
+           (f-ll-pk (match (anim/webp-encode-anim
+                             (list (anim/anim-frame-spec im64 0 0 50 nil nil nil 75))
+                             (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 64 64) 200000))
+                      ((res/Err _) 0) ((res/Ok _) 1)))
+           ;; Wide lossy 4096x16 refused by vp8-enc-working-peak under small max-working-bytes.
+           (wide-rgb (mk-solid-rgb 4096 16 80 80 80))
+           (f-vp8-pk (match (anim/webp-encode-anim
+                              (list (anim/anim-frame-spec wide-rgb 0 0 50 nil nil t 75))
+                              (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 4096 16) 100000))
+                       ((res/Err _) 0) ((res/Ok _) 1)))
+           ;; Opaque RGBA8->RGB8 pre-copy refusal: 256x256*3 = 196608 > 100000.
+           (op256 (mk-solid-rgba 256 256 10 20 30 255))
+           (f-copy (match (anim/webp-encode-anim
+                            (list (anim/anim-frame-spec op256 0 0 50 nil nil t 75))
+                            (anim/animencopts-with-max-working-bytes (anim/webp-anim-enc-default-opts 256 256) 100000))
+                     ((res/Err _) 0) ((res/Ok _) 1)))
+           ;; Multi-frame exact-fit vs 1-unit-under max-work exhaustion.
+           (im4 (mk-solid-rgba 4 4 10 20 30 255))
+           (fr-pair (list (anim/anim-frame-spec im4 0 0 50 nil nil nil 75)
+                          (anim/anim-frame-spec im4 0 0 50 nil nil nil 75)))
+           (o4 (anim/webp-anim-enc-default-opts 4 4))
+           (f-work
+             (match (anim/webp-encode-anim fr-pair o4)
+               ((res/Err _) 1)
+               ((res/Ok w4)
+                (let* ((per-f (fx+ (wll/webp-encode-work-max 0 16) 24))
+                       (exact-w (fx+ (fx* 2 per-f) (len w4))))
+                  (fx+ (match (anim/webp-encode-anim fr-pair (anim/animencopts-with-max-work o4 exact-w))
+                         ((res/Err _) 1) ((res/Ok _) 0))
+                       (match (anim/webp-encode-anim fr-pair (anim/animencopts-with-max-work o4 (fx- exact-w 1)))
+                         ((res/Err _) 0) ((res/Ok _) 1)))))))
+           ;; Empty list, odd x/y, OOB, cw > 16383, non-opaque RGBA8 / GrayAlpha8 lossy, bad duration.
+           (semi4 (mk-solid-rgba 4 4 10 20 30 254))
+           (ga4 (match (img/image-make 4 4 2 8 (u8-vec-make 32 255)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (f-neg
+             (fx+ (match (anim/webp-encode-anim nil o4) ((res/Err _) 0) ((res/Ok _) 1))
+                  (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 1 0 50 nil nil nil 75))
+                                                     (anim/webp-anim-enc-default-opts 8 8))
+                         ((res/Err _) 0) ((res/Ok _) 1))
+                       (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 1 50 nil nil nil 75))
+                                                          (anim/webp-anim-enc-default-opts 8 8))
+                              ((res/Err _) 0) ((res/Ok _) 1))
+                            (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 6 0 50 nil nil nil 75))
+                                                               (anim/webp-anim-enc-default-opts 8 8))
+                                   ((res/Err _) 0) ((res/Ok _) 1))
+                                 (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 50 nil nil nil 75))
+                                                                    (anim/webp-anim-enc-default-opts 16384 4))
+                                        ((res/Err _) 0) ((res/Ok _) 1))
+                                      (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec semi4 0 0 50 nil nil t 75)) o4)
+                                             ((res/Err msg) (chk (equal msg "webp-anim: lossy VP8 frame requires opaque pixels")))
+                                             ((res/Ok _) 1))
+                                           (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec ga4 0 0 50 nil nil t 75)) o4)
+                                                  ((res/Err msg) (chk (equal msg "webp-anim: lossy VP8 frame requires opaque pixels")))
+                                                  ((res/Ok _) 1))
+                                                (fx+ (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 -1 nil nil nil 75)) o4)
+                                                       ((res/Err _) 0) ((res/Ok _) 1))
+                                                     (match (anim/webp-encode-anim (list (anim/anim-frame-spec im4 0 0 16777216 nil nil nil 75)) o4)
+                                                       ((res/Err _) 0) ((res/Ok _) 1)))))))))))
+           ;; Verify veg/vp8-enc-working-peak import is exercised directly.
+           (f-veg (chk (fx> (veg/vp8-enc-working-peak 4096 1024) 100000))))
+      (fx+ (fx+ f-ll-pk f-vp8-pk) (fx+ (fx+ f-copy f-work) (fx+ f-neg f-veg))))))
