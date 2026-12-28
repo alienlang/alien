@@ -21,26 +21,21 @@
 (def- has-none ((hay str) (ns (list str))) -> bool
   (or (null ns) (and (not (has hay (car ns))) (has-none hay (cdr ns)))))
 
-;; All 18 section 5.6 ABI entry names for prefix `p`.
-(def- abi-names ((p str)) -> (list str)
-  (list (cat "ADSP_HIDDEN uint32_t " p "_abi_version(void)")
-        (cat "ADSP_HIDDEN uint64_t " p "_layout_hash(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_slab_bytes(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_slab_align(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_max_frames(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_channels_in(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_channels_out(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_latency_frames(void)")
-        (cat "ADSP_HIDDEN uint32_t " p "_ring_capacity(void)")
-        (cat "ADSP_HIDDEN int32_t " p "_init(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_param_set(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_table_set(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_bank_set(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_prefault(const void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_position(const void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_ring_push_n(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_process(void *slab")
-        (cat "ADSP_HIDDEN int32_t " p "_process_interleaved(void *slab")))
+;; Require each hidden signature with the same return type and leading parameters.
+(def- has-entries ((src str) (head str) (args str) (names (list str))) -> bool
+  (or (null names)
+      (and (has src (cat head (car names) args)) (has-entries src head args (cdr names)))))
+
+;; Check all 18 section 5.6 ABI entries for prefix `p`.
+(def- has-abi ((src str) (p str)) -> bool
+  (let ((u32 (cat "ADSP_HIDDEN uint32_t " p "_"))
+        (i32 (cat "ADSP_HIDDEN int32_t " p "_")))
+    (and (has-entries src u32 "(void)"
+           (list "abi_version" "slab_bytes" "slab_align" "max_frames" "channels_in" "channels_out" "latency_frames" "ring_capacity"))
+         (has src (cat "ADSP_HIDDEN uint64_t " p "_layout_hash(void)"))
+         (has-entries src i32 "(void *slab"
+           (list "init" "param_set" "table_set" "bank_set" "ring_push_n" "process" "process_interleaved"))
+         (has-entries src i32 "(const void *slab" (list "prefault" "position")))))
 
 ;; Group 1: emitter accepts valid gain_mix programs deterministically, emits all 18 entries, static
 ;; assertions, and FMA selection, contains no libc calls or aggregate event copies, isolates internal helper
@@ -65,10 +60,10 @@
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil))
          (rb (c11/emit-c11 bad-p))
          (rbh (c11/emit-c11-header bad-p)))
-    (and (match r1 ((res/Ok s1) (match r2 ((res/Ok s2) (equal s1 s2)) (_ nil))) (_ nil))
-         (match r1
+    (and (match r1
            ((res/Ok src)
-            (and (has-all src (abi-names "adsp_gain_mix"))
+            (and (match r2 ((res/Ok repeat) (equal src repeat)) (_ nil))
+                 (has-abi src "adsp_gain_mix")
                  (has-all src (list "_Static_assert(FLT_EVAL_METHOD == 0"
                                     "sizeof(struct adsp_event) == 24"
                                     "#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)"
@@ -78,7 +73,7 @@
                                      "struct adsp_event adsp_ring_rd_ev"))))
            (_ nil))
          (match ru
-           ((res/Ok src) (and (has-all src (abi-names "adsp_gain_mix_u")) (not (has src "adsp_fma32(in_p"))))
+           ((res/Ok src) (and (has-abi src "adsp_gain_mix_u") (not (has src "adsp_fma32(in_p"))))
            (_ nil))
          (match r-ns
            ((res/Ok src)

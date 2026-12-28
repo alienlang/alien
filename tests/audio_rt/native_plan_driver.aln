@@ -60,8 +60,11 @@
              (and (= (u (c-end (u base) off n)) (u z))
                   (clock-ok base off n (list (- 0 (+ (top) 1)) (- 0 (top)) (- (lower a (- (top) 1)) 0) (lower (+ a 1) (top)) (lower (+ a 5) (top)) (- z 1) z (lower (+ z 1) (top)) (top) 0))
                   (blocks base offs (cdr ns) all))))))
+;; Replay the same block sizes at every offset and base.
 (def- t-clock ((bases (list int))) -> bool !ffi
-  (or (null bases) (and (blocks (car bases) (list 0 1 64 4294967295) (list 0 1 2 64 128 4294967295) (list 0 1 2 64 128 4294967295)) (t-clock (cdr bases)))))
+  (or (null bases)
+      (let ((sizes (list 0 1 2 64 128 4294967295)))
+        (and (blocks (car bases) (list 0 1 64 4294967295) sizes sizes) (t-clock (cdr bases))))))
 
 ;; ---- 4. Channels ----
 

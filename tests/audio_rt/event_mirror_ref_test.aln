@@ -98,13 +98,10 @@
     "console.log('OK');\n"))
 
 ;; Entry point: 0 on pass.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs-ro !exec)
   (if-some (node (find-tool "node"))
-    (sh/with-temp-dir "adsp-mirror"
-      (lambda ((dir str)) -> i64
-        (let ((js (sh/path-join dir "check.mjs")))
-          (write-file js (program))
-          (let ((r (sh/exec-cmd (list node js (sh/path-join (repo-root) "ext/audio_rt/web")) "")))
-            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "OK")) 0
-              (progn (print-err (cat "[FAIL] event_mirror_ref_test: " (at r 1) (at r 2))) 1))))))
+    (let* ((web (sh/path-join (repo-root) "ext/audio_rt/web"))
+           (r (sh/exec-cmd (list node "--input-type=module" "-" web) (program))))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "OK")) 0
+        (progn (print-err (cat "[FAIL] event_mirror_ref_test: " (at r 1) (at r 2))) 1)))
     (progn (print "[SKIP] event_mirror_ref_test: node not found") 0)))

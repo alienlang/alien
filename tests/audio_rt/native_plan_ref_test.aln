@@ -10,30 +10,42 @@
 (def- target () -> str !exec
   (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((equal h "Linux x86_64") "x86-64-linux") ((equal h "Linux aarch64") "aarch64-linux") ((equal h "Darwin arm64") "aarch64-apple-darwin") (t ""))))
-;; Runs a command, with its output on the error stream when it fails.
-(def- ok ((cmd (list str))) -> bool (!io !exec) (let ((r (sh/exec-cmd cmd ""))) (or (fx= (at r 0) 0) (progn (print-err (cat "[INVALID] native_plan_ref_test: does not build: " (at r 1) (at r 2))) nil))))
+;; Report build failures separately from reference disagreements.
+(def- build-ok ((r (tuple i64 str str))) -> bool !io
+  (or (fx= (at r 0) 0) (progn (print-err (cat "[INVALID] native_plan_ref_test: does not build: " (at r 1) (at r 2))) nil)))
 (def- leaf ((root str) (dir str) (tgt str) (src str) (out str)) -> bool (!io !exec)
-  (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out))))
-;; The queue functions that Windows builds take from the header, compiled for the host under the names of the leaves.
-(def- windows-queue () -> str
-  (cat "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n#define adsp_s_fifo_init w32_fifo_init\n#define adsp_s_fifo_plan w32_fifo_plan\n#include \"adsp_fifo.h\"\n#undef adsp_s_fifo_init\n#undef adsp_s_fifo_plan\n"
-       "int64_t adsp_s_fifo_init(uint8_t *f, int64_t n, int64_t b, int64_t cap, int64_t ch) { return w32_fifo_init(f, n, b, cap, ch); }\n"
-       "int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t n, int64_t w, int64_t r, int64_t p, int64_t *o) { return w32_fifo_plan(f, n, w, r, p, o); }\n"))
+  (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out)) "")))
+
+;; Expose one Windows inline FIFO entry point to the driver, preserving the preprocessed body.
+(def- expose-fifo ((src str) (name str)) -> str
+  (let* ((prefix "\nstatic inline ") (decl (cat prefix "int64_t " name "(")) (at (string-find src decl 0)))
+    (if (or (fx< at 0) (fx>= (string-find src decl (fx+ at 1)) 0)) ""
+      (cat (sub src 0 (fx+ at 1)) (sub src (fx+ at (len prefix)) (len src))))))
+
+;; Compile the shipped header's Windows fallback with just its two FIFO entry points made public.
+(def- windows-queue ((root str) (dir str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list "cc" "-std=gnu11" "-Wall" "-Werror" "-E" "-x" "c" "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES"
+                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")) "")))
+    (and (build-ok r)
+         (let ((src (expose-fifo (expose-fifo (at r 1) "adsp_s_fifo_init") "adsp_s_fifo_plan")))
+           (if (equal src "") (progn (print-err "[INVALID] native_plan_ref_test: missing or repeated Windows FIFO definition") nil)
+             (build-ok (sh/exec-cmd (list "cc" "-std=gnu11" "-x" "cpp-output" "-O2" "-Wall" "-Werror" "-Wno-unused-function"
+                                          "-c" "-" "-o" (sh/path-join dir "w.o")) src)))))))
 ;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
 ;; a crash, says nothing about the shims and is reported as invalid.
 (def- run-on ((root str) (dir str) (name str) (objs (list str))) -> i64 (!io !exec)
   (let ((bin (sh/path-join dir (cat "plan_" name))))
-    (if (and (ok (append (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))) (in-dir dir objs)))
-             (ok (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--caps" "ffi,io" "--file" (sh/path-join root "tests/audio_rt/native_plan_driver.aln") "--link-exe" bin "--link-dir" dir "--link-lib" name)))
+    (if (and (build-ok (sh/exec-cmd (append (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))) (in-dir dir objs)) ""))
+             (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--caps" "ffi,io" "--file" (sh/path-join root "tests/audio_rt/native_plan_driver.aln") "--link-exe" bin "--link-dir" dir "--link-lib" name) "")))
       (let* ((r (sh/exec-cmd (list bin) "")) (rc (at r 0)) (said (equal (at r 1) (cat (str rc) "\n"))))
         (cond ((and said (fx= rc 0)) 0)
               ((and said (fx>= rc 1) (fx<= rc 4)) (progn (print-err (cat "[FAIL] native_plan_driver (" name "): group " (str rc) " disagrees")) 1))
               (t (progn (print-err (cat "[INVALID] native_plan_driver (" name "): exit status " (str rc) ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
       2)))
 (def- in-dir ((dir str) (names (list str))) -> (list str) (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
-(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
+(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !exec)
   (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
-           (progn (write-file (sh/path-join dir "w.c") (windows-queue)) (ok (list "cc" "-std=gnu11" "-O2" "-Wall" "-Werror" "-Wno-unused-function" "-I" (sh/path-join root "ext/audio_rt/native") "-c" (sh/path-join dir "w.c") "-o" (sh/path-join dir "w.o")))))
+           (windows-queue root dir))
     (let ((native (run-on root dir "leaves" (list "a.o" "b.o" "c.o")))) (if (fx= native 0) (run-on root dir "windows" (list "w.o" "b.o" "c.o")) native))
     2))
 

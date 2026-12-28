@@ -1,26 +1,20 @@
-/* ext/audio_rt/clap/adsp_clap_adapter.c -- zero-dependency MIT CLAP v1.2 plugin adapter.
- * Typed Alien-S decides (the native, plugin and `adsp_clap_leaf_s.aln` leaves); C keeps the
- * callbacks, host vtables, allocation, atomics, copies and text conversion it can't call or hold. */
+/* MIT CLAP v1.2 plugin adapter. */
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
-#define ADSP_WIN32_INLINE_LEAVES 1 /* This shim's own leaves; a COFF object would replace them. */
+#define ADSP_WIN32_INLINE_LEAVES 1
 #endif
 #include "adsp_clap_adapter.h"
 #if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
-#include <adsp_native_leaf_s.h> /* Leaf headers: --emit-header, docs/audio-dsp.md. */
+#include <adsp_native_leaf_s.h>
 #include <adsp_plugin_leaf_s.h>
 #include <adsp_clap_leaf_s.h>
 #endif
-
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adsp_clap_adapter requires a little-endian target"
 #endif
-
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Audio-thread voice and pending note-off state, mirrored in adsp_native_leaf_s.aln. */
 struct adsp_clap_voices {
   _Atomic uint64_t active_mask;
   _Atomic uint64_t pending_off_mask;
@@ -30,8 +24,6 @@ struct adsp_clap_voices {
   int16_t key[ADSP_MAX_VOICES];
   int16_t ch[ADSP_MAX_VOICES];
 };
-
-/* Per-activation gate, slab, scratch and voices; freed only in destroy(). */
 struct adsp_active_ctx {
   struct adsp_gate gate;
   void *slab;
@@ -41,13 +33,10 @@ struct adsp_active_ctx {
   struct adsp_clap_voices voices;
   struct adsp_active_ctx *retired_next;
 };
-
-/* Shadow parameter values (@0) and the immutable 128-slot id hash table (@512). */
 struct adsp_param_table {
   _Atomic uint64_t bits[ADSP_MAX_PARAMS];
   uint64_t lut[128];
 };
-
 struct adsp_clap_adapter {
   clap_plugin_t plugin;
   struct adsp_kernel_vtable vt;
@@ -64,41 +53,62 @@ struct adsp_clap_adapter {
 };
 
 /* Layouts and constants the leaves read by offset or bake in. */
-#define CL_F(T, x, o) (offsetof(struct T, x) == (o))
-#define CL_G(T, x, t) _Generic(((struct T *)0)->x, t: 1, default: 0)
+#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+#define PIN(c, a, n) ((c) == (a) && (a) == (n))
+#else
+#define PIN(c, a, n) ((c) == (n))
+#endif
+#define ABI_(check, ...) check(__VA_ARGS__)
+#define ABI(check, ...) ABI_(check, RECORD, __VA_ARGS__)
+#define ABI_SIZE(c, a, n) PIN(sizeof(c), a##_SIZEOF, n)
+#define ABI_OFFSET(c, a, f, g, n) && PIN(offsetof(c, f), a##_OFF_##g, n)
+#define ABI_TYPE(c, a, f, t) && _Generic(((c *)0)->f, t: 1, default: 0)
+#define F(f, n) ABI(ABI_OFFSET, f, f, n)
+#define RENAMED(f, g, n) ABI(ABI_OFFSET, f, g, n)
+#define TYPE(f, t) ABI(ABI_TYPE, f, t)
+#define LAYOUT(n, ...) _Static_assert(ABI(ABI_SIZE, n) __VA_ARGS__, "CLAP layout mismatch");
+#define RECORD struct adsp_param_table, adspparamtable
+LAYOUT(1536, F(bits, 0) F(lut, 512) && _Alignof(struct adsp_param_table) == 8)
+#undef RECORD
+#define RECORD struct adsp_clap_voices, adspclapvoices
+LAYOUT(1048, F(active_mask, 0) F(pending_off_mask, 8) F(age_counter, 16) F(age, 24) F(note_id, 536) F(key, 792) F(ch, 920)
+  TYPE(age_counter, uint64_t) TYPE(key[0], int16_t) TYPE(ch[0], int16_t) TYPE(note_id[0], int32_t)
+  TYPE(age[0], uint64_t) && _Alignof(struct adsp_clap_voices) == 8)
+#undef RECORD
+#define RECORD struct adsp_param_desc, adspparamdesc
+LAYOUT(40, F(id, 0) F(name, 8) RENAMED(min_val, min_bits, 16) RENAMED(max_val, max_bits, 24)
+  RENAMED(default_val, default_bits, 32) TYPE(id, uint32_t) TYPE(min_val, double) TYPE(max_val, double) TYPE(default_val, double))
+#undef RECORD
+#define RECORD struct adsp_note_map, adspnotemap
+LAYOUT(28, F(voice_count, 0) F(base_param_id, 4) F(param_stride, 8) F(gate_off, 12) F(freq_off, 16) F(vel_off, 20)
+  F(pitch_unit, 24) TYPE(voice_count, uint32_t) TYPE(base_param_id, uint32_t) TYPE(param_stride, uint32_t)
+  TYPE(gate_off, uint32_t) TYPE(freq_off, uint32_t) TYPE(vel_off, uint32_t))
+#undef RECORD
+#define RECORD struct adsp_event, adspevent
+LAYOUT(24, F(kind, 0) F(flags, 2) F(target, 4) F(when, 8) F(group, 12) RENAMED(value, value_bits, 16) TYPE(kind, uint16_t)
+  TYPE(target, uint32_t) TYPE(when, uint32_t) TYPE(value, double))
+#undef RECORD
+#define RECORD struct clap_audio_port_info, clapaudioportinfo
+LAYOUT(288, F(id, 0) F(name, 4) F(flags, 260) F(channel_count, 264) F(port_type, 272) F(in_place_pair, 280))
+#undef RECORD
+#define RECORD struct clap_note_port_info, clapnoteportinfo
+LAYOUT(268, F(id, 0) F(supported_dialects, 4) F(preferred_dialect, 8) F(name, 12))
+#undef RECORD
+#define RECORD struct clap_param_info, clapparaminfo
+LAYOUT(1320, F(id, 0) F(flags, 4) F(cookie, 8) F(name, 16) F(module, 272) RENAMED(min_value, min_bits, 1296)
+  RENAMED(max_value, max_bits, 1304) RENAMED(default_value, default_bits, 1312) TYPE(flags, uint32_t) TYPE(min_value, double))
+#undef RECORD
+/* Serialized state uses three u32 words and packed 4+8 byte entries. */
+#define RECORD struct { uint32_t magic; uint32_t version; uint32_t count; }, clapstateheader
+LAYOUT(12, F(magic, 0) F(version, 4) F(count, 8))
+#undef RECORD
+#define RECORD struct { uint8_t id[4]; uint8_t value_bits[8]; }, clapstateparam
+LAYOUT(12, F(id, 0) F(value_bits, 4))
+#undef RECORD
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 && sizeof(float) == 4 && sizeof(void *) == 8 &&
-    sizeof(size_t) == 8 && sizeof(uintptr_t) == 8 && sizeof(_Atomic uint64_t) == 8 && _Alignof(_Atomic uint64_t) == 8 &&
-    sizeof(struct adsp_param_table) == 1536 && _Alignof(struct adsp_param_table) == 8 && CL_F(adsp_param_table, bits, 0) &&
-    CL_F(adsp_param_table, lut, 512), "LP64 and lock-free 64-bit atomics required");
-_Static_assert(sizeof(struct adsp_clap_voices) == 1048 && _Alignof(struct adsp_clap_voices) == 8 &&
-    CL_F(adsp_clap_voices, active_mask, 0) && CL_F(adsp_clap_voices, pending_off_mask, 8) &&
-    CL_F(adsp_clap_voices, age_counter, 16) && CL_F(adsp_clap_voices, age, 24) && CL_F(adsp_clap_voices, note_id, 536) &&
-    CL_F(adsp_clap_voices, key, 792) && CL_F(adsp_clap_voices, ch, 920) && CL_G(adsp_clap_voices, age_counter, uint64_t) &&
-    CL_G(adsp_clap_voices, key[0], int16_t) && CL_G(adsp_clap_voices, ch[0], int16_t) &&
-    CL_G(adsp_clap_voices, note_id[0], int32_t) && CL_G(adsp_clap_voices, age[0], uint64_t),
-    "voices ABI mismatch");
-_Static_assert(sizeof(struct adsp_param_desc) == 40 && CL_F(adsp_param_desc, id, 0) && CL_F(adsp_param_desc, name, 8) &&
-    CL_F(adsp_param_desc, min_val, 16) && CL_F(adsp_param_desc, max_val, 24) && CL_F(adsp_param_desc, default_val, 32) &&
-    CL_G(adsp_param_desc, id, uint32_t) && CL_G(adsp_param_desc, min_val, double) && CL_G(adsp_param_desc, max_val, double) &&
-    CL_G(adsp_param_desc, default_val, double) && sizeof(struct adsp_note_map) == 28 && CL_F(adsp_note_map, voice_count, 0) &&
-    CL_F(adsp_note_map, base_param_id, 4) && CL_F(adsp_note_map, param_stride, 8) && CL_F(adsp_note_map, gate_off, 12) &&
-    CL_F(adsp_note_map, freq_off, 16) && CL_F(adsp_note_map, vel_off, 20) && CL_F(adsp_note_map, pitch_unit, 24) &&
-    CL_G(adsp_note_map, voice_count, uint32_t) && CL_G(adsp_note_map, base_param_id, uint32_t) &&
-    CL_G(adsp_note_map, param_stride, uint32_t) && CL_G(adsp_note_map, gate_off, uint32_t) &&
-    CL_G(adsp_note_map, freq_off, uint32_t) && CL_G(adsp_note_map, vel_off, uint32_t) && sizeof(struct adsp_event) == 24 &&
-    CL_F(adsp_event, kind, 0) && CL_F(adsp_event, flags, 2) && CL_F(adsp_event, target, 4) && CL_F(adsp_event, when, 8) &&
-    CL_F(adsp_event, group, 12) && CL_F(adsp_event, value, 16) && CL_G(adsp_event, kind, uint16_t) &&
-    CL_G(adsp_event, target, uint32_t) && CL_G(adsp_event, when, uint32_t) && CL_G(adsp_event, value, double),
-    "descriptor/event layout mismatch");
-_Static_assert(sizeof(clap_audio_port_info_t) == 288 && CL_F(clap_audio_port_info, id, 0) && CL_F(clap_audio_port_info, name, 4) &&
-    CL_F(clap_audio_port_info, flags, 260) && CL_F(clap_audio_port_info, channel_count, 264) &&
-    CL_F(clap_audio_port_info, port_type, 272) && CL_F(clap_audio_port_info, in_place_pair, 280) &&
-    sizeof(clap_note_port_info_t) == 268 && CL_F(clap_note_port_info, id, 0) && CL_F(clap_note_port_info, supported_dialects, 4) &&
-    CL_F(clap_note_port_info, preferred_dialect, 8) && CL_F(clap_note_port_info, name, 12) && sizeof(clap_param_info_t) == 1320 &&
-    CL_F(clap_param_info, id, 0) && CL_F(clap_param_info, flags, 4) && CL_F(clap_param_info, cookie, 8) &&
-    CL_F(clap_param_info, name, 16) && CL_F(clap_param_info, min_value, 1296) && CL_F(clap_param_info, max_value, 1304) &&
-    CL_F(clap_param_info, default_value, 1312) && CL_G(clap_param_info, flags, uint32_t) &&
-    CL_G(clap_param_info, min_value, double) && sizeof(clap_event_header_t) == 16 && CL_F(clap_event_header, space_id, 8) &&
+    sizeof(size_t) == 8 && sizeof(uintptr_t) == 8 && sizeof(_Atomic uint64_t) == 8 && _Alignof(_Atomic uint64_t) == 8, "64-bit audio ABI required");
+#define CL_F(T, f, n) (offsetof(struct T, f) == (n))
+_Static_assert(sizeof(clap_event_header_t) == 16 && CL_F(clap_event_header, space_id, 8) &&
     CL_F(clap_event_header, type, 10) && sizeof(clap_event_note_t) == 40 && CL_F(clap_event_note, note_id, 16) &&
     CL_F(clap_event_note, channel, 22) && CL_F(clap_event_note, key, 24) && CL_F(clap_event_note, velocity, 32) &&
     sizeof(clap_event_param_value_t) == 56 && CL_F(clap_event_param_value, param_id, 16) &&
@@ -108,9 +118,6 @@ _Static_assert(sizeof(clap_audio_port_info_t) == 288 && CL_F(clap_audio_port_inf
     ADSP_PITCH_DT_NORM == 1u && CLAP_AUDIO_PORT_IS_MAIN == 1u && CLAP_NOTE_DIALECT_CLAP == 1u && CLAP_PARAM_IS_STEPPED == 1u &&
     CLAP_PARAM_IS_AUTOMATABLE == 32u && CLAP_INVALID_ID == 0xFFFFFFFFu, "CLAP layout mismatch");
 #undef CL_F
-#undef CL_G
-
-/* Leaf slices. */
 #define ADSP_SLICE(x) (uint8_t *)(x), (int64_t)sizeof(x)
 #define ADSP_OBJ(x) (uint8_t *)&(x), (int64_t)sizeof(x)
 #define ADSP_PTR(x) (uint8_t *)(x), (int64_t)sizeof(*(x))
@@ -125,7 +132,6 @@ static inline int32_t adsp_push_one_param(const struct adsp_kernel_vtable *vt, v
   struct adsp_event ev; (void)adsp_s_clap_fill_param_ev(ADSP_OBJ(ev), 0, pid, when, val_bits);
   return vt->ring_push_n(slab, &ev, 1u);
 }
-
 static inline uint64_t adsp_ld64(const _Atomic uint64_t *p) { return atomic_load_explicit(p, memory_order_acquire); }
 static inline struct adsp_active_ctx *adsp_active(struct adsp_clap_adapter *ad) { return ad ? atomic_load_explicit(&ad->active_ctx, memory_order_acquire) : NULL; }
 static inline uint64_t adsp_take_dirty(struct adsp_clap_adapter *ad, memory_order o) { return atomic_exchange_explicit(&ad->param_dirty_mask, 0ull, o); }
@@ -154,19 +160,14 @@ static void adsp_push_voices(struct adsp_clap_adapter *ad, struct adsp_active_ct
     rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n);
   }
 }
-
 static void adsp_zero_voice_gates(struct adsp_clap_adapter *ad, void *slab) {
   const struct adsp_note_map *nm = ad->desc->note_map; int64_t id;
   for (int64_t v = 0; nm && (id = adsp_s_clap_gate_id(ADSP_RO(nm), v)) >= 0; ++v) (void)ad->vt.param_set(slab, (uint32_t)id, 0.0);
 }
-
-/* Replay the selected shadow parameters. */
 static void adsp_apply_shadow(struct adsp_clap_adapter *ad, void *slab, uint64_t dirty) {
   for (int64_t slot; (slot = adsp_s_clap_slot_next((int64_t)dirty, ad->np)) >= 0; dirty &= dirty - 1u)
     (void)ad->vt.param_set(slab, ad->desc->params[slot].id, adsp_bits_to_f64(adsp_ld64(&ad->pt.bits[slot])));
 }
-
-/* Apply one decoded host event inside the current chunk at `when`. */
 static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_active_ctx *ctx, const clap_event_header_t *hdr, uint32_t when) {
   int64_t f[4]; int64_t kind = adsp_decode_ev(hdr, f); const struct adsp_note_map *nm = ad->desc->note_map;
   if (kind == 1) {
@@ -187,7 +188,6 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
     adsp_push_voices(ad, ctx, act == 4 ? ADSP_PUSH_VOLUME : ADSP_PUSH_OFF, matched, f[2], when);
   }
 }
-
 static bool adsp_clap_ready(const clap_plugin_t *p) { (void)p; return true; }
 static void adsp_clap_noop(const clap_plugin_t *p) { (void)p; }
 
@@ -203,13 +203,11 @@ static void adsp_clap_deactivate(const clap_plugin_t *plugin) {
   if (adsp_gate_close_and_wait(&ctx->gate, ad->quiesce_timeout_ns) == 1) adsp_ctx_release(ctx);
   ctx->retired_next = ad->retired_list; ad->retired_list = ctx;
 }
-
 static void adsp_clap_destroy(const clap_plugin_t *plugin) {
   struct adsp_clap_adapter *ad = adsp_ad(plugin); if (!ad) return; adsp_clap_deactivate(plugin);
   for (struct adsp_active_ctx *r = ad->retired_list, *nxt; r; r = nxt) { nxt = r->retired_next; free(r); }
   free(ad);
 }
-
 static int adsp_alloc_scratch(float **mem, float **ptrs, uint32_t ch, uint32_t max_frames) {
   if (ch == 0u) return 1;
   *mem = (float *)calloc((size_t)adsp_s_clap_scratch_floats(ch, max_frames), sizeof(float));
@@ -240,7 +238,6 @@ static bool adsp_clap_activate(const clap_plugin_t *plugin, double sample_rate, 
   atomic_store_explicit(&ad->active_ctx, ctx, memory_order_release);
   return true;
 }
-
 static void adsp_clap_reset(const clap_plugin_t *plugin) {
   struct adsp_clap_adapter *ad = adsp_ad(plugin);
   struct adsp_active_ctx *ctx = adsp_active(ad);
@@ -250,12 +247,10 @@ static void adsp_clap_reset(const clap_plugin_t *plugin) {
   (void)adsp_take_dirty(ad, memory_order_acq_rel);
   adsp_zero_voice_gates(ad, ctx->slab); adsp_apply_shadow(ad, ctx->slab, ~0ull); adsp_gate_exit(&ctx->gate);
 }
-
 static int adsp_io_ok(uint32_t ch, const clap_audio_buffer_t *ab) {
   return ch == 0u || (ab && adsp_s_clap_validate_io_buf((const uint64_t *)ab->data32, ab->channel_count, ch));
 }
 
-/* Render one block inside the gate. */
 static clap_process_status adsp_render(struct adsp_clap_adapter *ad, struct adsp_active_ctx *ctx, const clap_process_t *proc) {
   uint32_t frames = proc->frames_count; if (frames == 0u) return CLAP_PROCESS_CONTINUE;
   const clap_audio_buffer_t *ab_in = (ctx->channels_in && proc->audio_inputs_count && proc->audio_inputs) ? &proc->audio_inputs[0] : NULL;
@@ -268,7 +263,6 @@ static clap_process_status adsp_render(struct adsp_clap_adapter *ad, struct adsp
   uint32_t prefix_n = adsp_cap(in_count, ADSP_SHIM_MAX_EVENTS_PER_CALL);
   uint32_t times[ADSP_SHIM_MAX_EVENTS_PER_CALL]; uint64_t queue[ADSP_SHIM_MAX_EVENTS_PER_CALL];
   int64_t due = -1;
-
   for (uint32_t off = 0u; off < frames;) {
     uint32_t chunk = adsp_cap(frames - off, ctx->max_frames), pos = 0u;
     if (ad->vt.position(ctx->slab, &pos) != ADSP_OK) return CLAP_PROCESS_ERROR;
@@ -305,7 +299,6 @@ static clap_process_status adsp_render(struct adsp_clap_adapter *ad, struct adsp
     off += chunk;
   }
   if (ab_out) ab_out->constant_mask = 0ull;
-
   int64_t suffix = adsp_s_clap_suffix_plan(in_count, (const uint8_t *)nm, nm ? sizeof(*nm) : 0);
   for (uint32_t ei = ADSP_SHIM_MAX_EVENTS_PER_CALL; ei < (uint32_t)suffix; ++ei) {
     const clap_event_header_t *hdr = in_evs->get(in_evs, ei); int64_t f[4];
@@ -325,7 +318,6 @@ static clap_process_status adsp_clap_process(const clap_plugin_t *plugin, const 
   if (adsp_entered(ctx)) { st = adsp_render(ad, ctx, proc); adsp_gate_exit(&ctx->gate); }
   ADSP_RT_SCOPE_LEAVE(); return st;
 }
-
 static uint32_t adsp_ap_count(const clap_plugin_t *p, bool is_in) {
   const struct adsp_clap_adapter *ad = adsp_ad(p); return ad && (is_in ? ad->vt.channels_in() : ad->vt.channels_out()) > 0u;
 }
@@ -337,7 +329,6 @@ static bool adsp_ap_get(const clap_plugin_t *p, uint32_t idx, bool is_in, clap_a
   return adsp_s_clap_pack_audio_port(ADSP_PTR(info), ci, co, is_in ? 1 : 0, (int64_t)(uintptr_t)pt) != 0;
 }
 static const clap_plugin_audio_ports_t adsp_clap_ext_audio_ports = { adsp_ap_count, adsp_ap_get };
-
 static uint32_t adsp_np_count(const clap_plugin_t *p, bool is_in) {
   const struct adsp_clap_adapter *ad = adsp_ad(p); return ad && is_in && ad->desc && ad->desc->note_map && ad->desc->note_map->voice_count > 0u;
 }
@@ -345,7 +336,6 @@ static bool adsp_np_get(const clap_plugin_t *p, uint32_t idx, bool is_in, clap_n
   return (info && idx == 0u && adsp_np_count(p, is_in) != 0u) && adsp_s_clap_pack_note_port(ADSP_PTR(info)) != 0;
 }
 static const clap_plugin_note_ports_t adsp_clap_ext_note_ports = { adsp_np_count, adsp_np_get };
-
 static uint32_t adsp_pm_count(const clap_plugin_t *p) {
   const struct adsp_clap_adapter *ad = adsp_ad(p); return ad ? ad->np : 0u;
 }
@@ -393,7 +383,6 @@ static void adsp_pm_flush(const clap_plugin_t *plugin, const clap_input_events_t
 }
 static const clap_plugin_params_t adsp_clap_ext_params = { adsp_pm_count, adsp_pm_get_info, adsp_pm_get_value,
                                                             adsp_pm_value_to_text, adsp_pm_text_to_value, adsp_pm_flush };
-
 static bool adsp_stream_io(const clap_ostream_t *os, const clap_istream_t *is, uint8_t *p, uint64_t sz) {
   for (uint64_t off = 0u; off < sz;) {
     int64_t nxt = adsp_s_clap_stream_next(off, sz, os ? os->write(os, p + off, sz - off) : is->read(is, p + off, sz - off));
@@ -420,13 +409,11 @@ static bool adsp_st_load(const clap_plugin_t *plugin, const clap_istream_t *stre
   return true;
 }
 static const clap_plugin_state_t adsp_clap_ext_state = { adsp_st_save, adsp_st_load };
-
 static const void *adsp_clap_get_extension(const clap_plugin_t *plugin, const char *id) {
   (void)plugin; const void *const exts[5] = { NULL, &adsp_clap_ext_audio_ports, &adsp_clap_ext_note_ports,
                                 &adsp_clap_ext_params, &adsp_clap_ext_state };
   return exts[adsp_s_clap_ext_id((const uint8_t *)id)];
 }
-
 const clap_plugin_t *adsp_clap_plugin_create(const struct adsp_kernel_vtable *vt, const struct adsp_plugin_desc *desc,
                                              const clap_plugin_descriptor_t *clap_desc, const clap_host_t *host, uint64_t quiesce_timeout_ns) {
   /* Scalar guards first: the leaf reads through note_map. */
@@ -445,7 +432,6 @@ const clap_plugin_t *adsp_clap_plugin_create(const struct adsp_kernel_vtable *vt
                                 adsp_clap_get_extension, adsp_clap_noop };
   return &ad->plugin;
 }
-
 int adsp_clap_set_param_offthread(const clap_plugin_t *plugin, uint32_t param_id, double value) {
   struct adsp_clap_adapter *ad = adsp_ad(plugin); if (!ad) return 0;
   int64_t bits = (int64_t)adsp_f64_to_bits(value), slot = adsp_store_param(ad, param_id, &bits);
@@ -453,12 +439,10 @@ int adsp_clap_set_param_offthread(const clap_plugin_t *plugin, uint32_t param_id
   adsp_dirty_or(ad, 1ull << slot);
   return 1;
 }
-
 static uint64_t adsp_voice_mask(const clap_plugin_t *plugin, int pending) {
   struct adsp_active_ctx *ctx = adsp_active(adsp_ad(plugin));
   return ctx ? adsp_ld64(pending ? &ctx->voices.pending_off_mask : &ctx->voices.active_mask) : 0ull;
 }
-
 uint64_t adsp_clap_get_pending_note_off_mask(const clap_plugin_t *plugin) { return adsp_voice_mask(plugin, 1); }
 uint64_t adsp_clap_get_active_voice_mask(const clap_plugin_t *plugin) { return adsp_voice_mask(plugin, 0); }
 void adsp_clap_set_load_hook(const clap_plugin_t *plugin, adsp_clap_load_hook_fn hook, void *user) {
