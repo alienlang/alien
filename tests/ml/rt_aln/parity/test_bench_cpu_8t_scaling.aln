@@ -1,0 +1,257 @@
+;;; Bit-exact 1T/4T/8T width-parity and wall-clock scaling for the five cpu.mt_accel kernels.
+;;; Checks width parity (4T/8T vs 1T) and final-dispatch chunk counts; requires a host allowing 8 threads.
+;;; From the repo root, compile the same kind of executable as run_ml_tests.aln rt_aln:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/parity/test_bench_cpu_8t_scaling.aln \
+;;;     --link-exe /tmp/bench-cpu-8t --link-lib dl --link-lib pthread --link-lib m
+;;; Run /tmp/bench-cpu-8t [--bench | --serial]. Default: small workloads, one sample per width.
+;;; --bench: 512^3 GEMMs, larger bandwidth cases, and five interleaved samples per width.
+;;; --serial: small repeatability check at 1T for Memcheck; no workers or timing report.
+;;; Timings include kernel dispatch, packing and workspace, but exclude pool creation, input
+;;; setup and validation. Speedup is reported, not asserted; it depends on the host.
+
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.mt_accel :as mt)
+(import cpu.bf16 :as bf)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+(type Kernel (fn (tp/CpuPool i64) (pair sym any) (!actors !ffi !try !dyn)))
+
+;; Allocate exactly n bytes for a fixture or output including any explicit guard.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error "CPU scaling fixture allocation failed") p)))
+
+;; Advance a fixed-seed generator; use high bits for row selection and samples.
+(def- step ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 2147483647))
+
+;; Fill signed, finite, nonconstant inputs; BF16 uses the landed nearest-even converter.
+(def- fill-floats ((p i64) (n i64) (i i64) (s i64) (bf16 bool)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((x (f64/ (f64 (fx- s 1073741824)) 1073741824.0)))
+      (if bf16 (ffi-write-u16 p (fx* i 2) (bf/f32-bits-to-bf16 (f64->f32-bits x)))
+        (ffi-write-f32 p (fx* i 4) x))
+      (fill-floats p n (fx+ i 1) (step s) bf16))))
+
+;; Fail on any kernel error or dispatch that falls back to fewer chunks than requested.
+(def- check-chunks ((label str) (width i64) (result (pair sym any))) -> i64
+  (cond
+    ((not (eq (car result) 'ok))
+     (error (cat label ": " (rt/rterr-code (cdr result)) " " (rt/rterr-msg (cdr result)))))
+    ((not (equal (cdr result) width))
+     (error (cat label ": expected " (str width) " chunks, got " (str (cdr result)))))
+    (t width)))
+
+;; Take one kernel-only wall-time sample. Different poison bytes in the reference and candidate
+;; ensure that even a common unwritten region cannot pass comparison. Check the trailing guard.
+(def- sample ((name str) (run Kernel) (pool tp/CpuPool) (out i64) (nbytes i64) (poison i64) (timed bool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let ((width (tp/cpu-pool-threads pool))
+        (guard 72623859790382856))
+    (ffi-memset out poison nbytes)
+    (ffi-write-i64 out nbytes guard)
+    (let* ((start (sys-time-ns))
+           (r (run pool out))
+           (ns (fx- (sys-time-ns) start))
+           (label (cat name " " (str width) "T")))
+      (check-chunks label width r)
+      (if (not (fx= (ffi-read-i64-fx out nbytes) guard)) (error (cat label ": output overrun")) 0)
+      (if (and timed (fx<= ns 0)) (error (cat label ": nonpositive clock interval")) ns))))
+
+;; Compare every output byte, including signed zero and the exact BF16 encoding.
+(def- checked-sample ((name str) (run Kernel) (pool tp/CpuPool) (ref i64) (out i64) (nbytes i64) (timed bool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let ((ns (sample name run pool out nbytes 254 timed)))
+    (if (fx= (c-memcmp ref out nbytes) 0) ns
+      (error (cat name ": 1T differs from " (str (tp/cpu-pool-threads pool)) "T")))))
+
+;; Insert into an ascending list of at most five positive nanosecond samples.
+(def- insert-ns ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs)
+    (cons (car xs) (insert-ns x (cdr xs)))))
+
+;; Cycle the starting width on successive rounds to avoid grouping all calls of one width.
+(def- sample-rounds ((name str) (run Kernel) (pools (vec tp/CpuPool)) (ref i64) (out i64) (nbytes i64)
+                     (i i64) (rounds i64) (times (vec (list i64)))) -> (vec (list i64)) (!io !actors !ffi !try !dyn)
+  (if (fx>= i (fx* rounds 3)) times
+    (let* ((slot (fxmod (fx+ i (fx/ i 3)) 3))
+           (ns (checked-sample name run (at pools slot) ref out nbytes t)))
+      (sample-rounds name run pools ref out nbytes (fx+ i 1) rounds
+        (vec-set times slot (insert-ns ns (at times slot)))))))
+
+;; Print the medians and raw timing spread. Units per ns are giga-units per second.
+(def- report ((label str) (work i64) (unit str) (times (vec (list i64))) (i i64)) -> i64 !io
+  (if (fx>= i 3) 0
+    (let* ((xs (at times i)) (last (fx- (length xs) 1)) (mid (fx/ last 2))
+           (ns (f64 (nth mid xs))) (base (f64 (nth mid (at times 0)))))
+      (print (cat label " " (str (at #(1 4 8) i)) "T: " (str (f64/ ns 1000000.0)) " ms ["
+                  (str (f64/ (f64 (car xs)) 1000000.0)) ", " (str (f64/ (f64 (nth last xs)) 1000000.0)) "]  "
+                  (str (f64/ (f64 work) ns)) " " unit "  " (str (f64/ base ns)) "x vs 1T"))
+      (report label work unit times (fx+ i 1)))))
+
+;; Establish a 1T reference, warm every width, then compare all measured calls to that reference.
+(def- run-case ((label str) (run Kernel) (pools (vec tp/CpuPool)) (rounds i64) (nbytes i64) (work i64) (unit str)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let ((ref (alloc (fx+ nbytes 8))) (out (alloc (fx+ nbytes 8))))
+    (sample label run (at pools 0) ref nbytes 255 nil)
+    (if (fx= rounds 0)
+      (progn
+        (checked-sample label run (at pools 0) ref out nbytes nil)
+        (print (cat label ": bit-exact 1T repeat")))
+      (progn
+        (checked-sample label run (at pools 0) ref out nbytes nil)
+        (checked-sample label run (at pools 1) ref out nbytes nil)
+        (checked-sample label run (at pools 2) ref out nbytes nil)
+        (let ((times (sample-rounds label run pools ref out nbytes 0 rounds (vec nil nil nil))))
+          (print (cat label ": bit-exact 1T == 4T == 8T"))
+          (report label work unit times 0))))
+    (c-free out)
+    (c-free ref)
+    0))
+
+;; Run both dense GEMMs, counting a multiply-add as two operations per M,N,K coordinate.
+(def- gemm-case ((pools (vec tp/CpuPool)) (rounds i64) (m i64) (n i64) (k i64) (bf16 bool)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let* ((elem (if bf16 2 4)) (mk (fx* m k)) (kn (fx* k n)) (mn (fx* m n))
+         (a (fill-floats (alloc (fx* mk elem)) mk 0 12345 bf16))
+         (b (fill-floats (alloc (fx* kn elem)) kn 0 89321 bf16))
+         (label (cat (if bf16 "bf16-gemm" "f32-gemm") " " (str m) "x" (str n) "x" (str k))))
+    (run-case label
+      (lambda ((pool tp/CpuPool) (out i64))
+        (if bf16 (mt/mt-bf16-gemm-f32 pool nil nil m n k a b out)
+          (mt/mt-gemm-f32 pool nil nil m n k 1.0 a k b n 0.0 out n)))
+      pools rounds (fx* mn elem) (fx* (fx* 2 mn) k) "GFLOP/s")
+    (c-free b)
+    (c-free a)
+    0))
+
+;; Elementwise rates count one output and one (SiLU) or two (add) f32 inputs.
+(def- ew-case ((pools (vec tp/CpuPool)) (rounds i64) (n i64) (add bool)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((nb (fx* n 4)) (a (fill-floats (alloc nb) n 0 44321 nil))
+         (b (if add (fill-floats (alloc nb) n 0 22223 nil) 0)))
+    (run-case (cat (if add "f32-add" "f32-silu") " n=" (str n))
+      (lambda ((pool tp/CpuPool) (out i64))
+        (if add (mt/mt-ew-add-f32 pool out a b n) (mt/mt-ew-silu-f32 pool out a n)))
+      pools rounds nb (fx* nb (if add 3 2)) "GB/s")
+    (c-free b)
+    (c-free a)
+    0))
+
+;; Write B+1 offsets with uneven bags and regular empty bags. Return the number of index entries.
+(def- fill-offsets ((p i64) (bags i64) (i i64) (end i64)) -> i64 !ffi
+  (ffi-write-i64 p (fx* i 8) end)
+  (if (fx>= i bags) end
+    (let ((j (fxand i 7)))
+      (fill-offsets p bags (fx+ i 1) (fx+ end (if (fx= j 0) 0 (fx+ j 4)))))))
+
+;; Fill the gather indices within the weight table, allowing repeated rows.
+(def- fill-indices ((p i64) (count i64) (rows i64) (i i64) (s i64)) -> i64 !ffi
+  (if (fx>= i count) 0
+    (progn
+      (ffi-write-i64 p (fx* i 8) (fxmod (fxshr s 8) rows))
+      (fill-indices p count rows (fx+ i 1) (step s)))))
+
+;; Weighted mean pooling through the raw i64 CSR interface. Count logical input and output
+;; bytes once per entry/gather, not actual DRAM traffic or repeated accumulator accesses.
+(def- tbe-case ((pools (vec tp/CpuPool)) (rounds i64) (bags i64) (dim i64) (rows i64)) -> i64
+    (!io !actors !ffi !try !dyn)
+  (let* ((elems (fx* rows dim)) (w (fill-floats (alloc (fx* elems 4)) elems 0 4321 nil))
+         (off-bytes (fx* (fx+ bags 1) 8)) (off (alloc off-bytes)) (count (fill-offsets off bags 0 0))
+         (idx (alloc (fx* count 8))) (psw (fill-floats (alloc (fx* count 4)) count 0 78901 nil))
+         (nb (fx* (fx* bags dim) 4))
+         (work (fx+ (fx+ nb off-bytes) (fx* count (fx+ (fx* dim 4) 12)))))
+    (fill-indices idx count rows 0 55543)
+    (run-case (cat "f32-tbe " (str bags) " bags, dim=" (str dim) ", rows=" (str rows))
+      (lambda ((pool tp/CpuPool) (out i64)) (mt/mt-tbe-fwd-f32 pool w off idx psw out bags dim t))
+      pools rounds nb work "GB/s")
+    (c-free psw)
+    (c-free idx)
+    (c-free off)
+    (c-free w)
+    0))
+
+;; Create the exact requested pool width; a resource-constrained host must not test a smaller one.
+(def- open-pool ((n i64)) -> tp/CpuPool (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create n)))
+    (if (fx= (tp/cpu-pool-threads pool) n) pool
+      (progn (tp/cpu-pool-destroy! pool) (error (cat "could not create " (str n) "T pool"))))))
+
+;; Join the parked workers and ensure that every worker was accounted for.
+(def- close-pool ((pool tp/CpuPool)) -> i64 (!actors !ffi)
+  (let ((want (fx- (tp/cpu-pool-threads pool) 1)))
+    (if (fx= (tp/cpu-pool-destroy! pool) want) 0 (error "CPU pool did not join all workers"))))
+
+;; Use one pool per width for the entire suite, or only the caller in serial mode.
+(def- suite ((mode sym)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((bench (eq mode 'bench))
+         (serial (eq mode 'serial))
+         (rounds
+           (cond
+             (bench 5)
+             (serial 0)
+             (t 1)))
+         (m
+           (cond
+             (bench 512)
+             (serial 13)
+             (t 97)))
+         (n
+           (cond
+             (bench 512)
+             (serial 17)
+             (t 113)))
+         (k
+           (cond
+             (bench 512)
+             (serial 19)
+             (t 127)))
+         (one (open-pool 1))
+         (pools (if serial (vec one) (vec one (open-pool 4) (open-pool 8)))))
+    (gemm-case pools rounds m n k nil)
+    (gemm-case pools rounds m n (if (or bench serial) k 1301) t)
+    (tbe-case pools
+      rounds
+      (cond
+        (bench 32771)
+        (serial 39)
+        (t 1027))
+      (cond
+        (bench 129)
+        (serial 17)
+        (t 73))
+      (cond
+        (bench 65537)
+        (serial 97)
+        (t 1021)))
+    (ew-case pools
+      rounds
+      (cond
+        (bench 4194319)
+        (serial 1031)
+        (t 350003))
+      t)
+    (ew-case pools
+      rounds
+      (cond
+        (bench 1048583)
+        (serial 1031)
+        (t 50003))
+      nil)
+    (if serial 0 (progn (close-pool (at pools 2)) (close-pool (at pools 1))))
+    (close-pool one)
+    (print "CPU_8T_SCALING_PASS")
+    0))
+
+;; No options selects the fast runner path. Invalid combinations fail rather than silently changing modes.
+(def main () -> i64 (!io !actors !ffi !try !dyn)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (suite 'fast))
+      ((equal args '("--bench")) (suite 'bench))
+      ((equal args '("--serial")) (suite 'serial))
+      (t (error "usage: bench-cpu-8t [--bench | --serial]")))))
