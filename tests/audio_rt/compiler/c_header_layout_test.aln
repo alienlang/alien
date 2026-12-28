@@ -139,6 +139,93 @@
       (layout/assert-bitfield (layout/read-layouts obj) "crossing_bits" "cross" 3 "7-8" "unsigned int")
       (error (cat cc " failed for packed bit-field fixture\n" (at result 2) (at result 1))))))
 
+;; Require the parser to reject this bit-offset text as printed.
+(def- chl-reject-signed ((raw str)) -> bool !try
+  (chl-reject (xa-try (lambda () (layout/signed-constant "bit offset" raw))) (cat "invalid DWARF bit offset: " raw)))
+
+;; Pin the text forms readelf uses for a signed constant, and malformed ones that no real object can contain.
+(def- chl-test-signed-constants () -> bool !try
+  (chl-assert-equal "zero" (layout/signed-constant "bit offset" "0") 0)
+  (chl-assert-equal "sdata -1" (layout/signed-constant "bit offset" "-1") -1)
+  (chl-assert-equal "data8 -1" (layout/signed-constant "bit offset" "0xffffffffffffffff") -1)
+  (chl-assert-equal "data8 -2" (layout/signed-constant "bit offset" "0xfffffffffffffffe") -2)
+  (chl-assert-equal "data8 5" (layout/signed-constant "bit offset" "0x5") 5)
+  (chl-assert-equal "data1 255" (layout/signed-constant "bit offset" "255") 255)
+  (chl-assert-equal "data1 0xff" (layout/signed-constant "bit offset" "0xff") 255)
+  (chl-assert-equal "data2 0xffff" (layout/signed-constant "bit offset" "0xffff") 65535)
+  (chl-assert-equal "data4 0xffffffff" (layout/signed-constant "bit offset" "0xffffffff") 4294967295)
+  (chl-reject-signed "0x10000000000000000")
+  (chl-reject-signed "0x1ffffffffffffffff")
+  (chl-reject-signed "-0xffffffffffffffff")
+  (chl-reject-signed "0x8000000000000000")
+  (chl-reject-signed "0x7fffffffffffffff")
+  (chl-reject-signed "18446744073709551615")
+  (chl-reject-signed "0xfffffffffffffffg")
+  (chl-reject-signed "0x")
+  (chl-reject-signed "--1")
+  (chl-reject-signed "-")
+  (chl-reject-signed ""))
+
+;; Assemble DWARF 4 for a 4-byte bit-field `cross`, so the form of DW_AT_bit_offset does not depend on the compiler.
+;; `form` is the DW_FORM code, and `value` is the assembler directive that stores the offset in that form.
+(def- chl-assemble-bitfield ((cc str) (dir str) (form i64) (value str) (width i64)) -> str !exec
+  (let* ((obj (chl-sh/path-join dir "layout-bit-offset.o"))
+         (source (cat ".section .debug_abbrev,\"\",%progbits\n"
+                      ".byte 1, 0x11, 1, 0x25, 8, 0, 0\n"
+                      ".byte 2, 0x13, 1, 3, 8, 0xb, 0xb, 0, 0\n"
+                      ".byte 3, 0xd, 0, 3, 8, 0x49, 0x13, 0xb, 0xb, 0xd, 0xb, 0xc, " (str form) ", 0x38, 0xb, 0, 0\n"
+                      ".byte 4, 0x24, 0, 3, 8, 0xb, 0xb, 0x3e, 0xb, 0, 0\n"
+                      ".byte 0\n"
+                      ".section .debug_info,\"\",%progbits\n"
+                      ".Lunit: .4byte .Lend - .Lversion\n"
+                      ".Lversion: .2byte 4\n"
+                      ".4byte 0\n"
+                      ".byte 8, 1\n"
+                      ".asciz \"GNU C17\"\n"
+                      ".byte 2\n"
+                      ".asciz \"crossing_bits\"\n"
+                      ".byte 5, 3\n"
+                      ".asciz \"cross\"\n"
+                      ".4byte .Ltype - .Lunit\n"
+                      ".byte 4, " (str width) "\n"
+                      value "\n"
+                      ".byte 0, 0\n"
+                      ".Ltype: .byte 4\n"
+                      ".asciz \"unsigned int\"\n"
+                      ".byte 4, 7, 0\n"
+                      ".Lend:\n"
+                      ".section .note.GNU-stack,\"\",%progbits\n"))
+         (result (chl-sh/exec-cmd (list cc "-x" "assembler" "-c" "-" "-o" obj) source)))
+    (if (fx= (at result 0) 0) obj
+      (error (cat cc " failed for bit-offset fixture\n" (at result 2) (at result 1))))))
+
+;; Read `cross` back from an object whose DW_AT_bit_offset has the given form and value.
+(def- chl-check-bit-offset ((cc str) (dir str) (form i64) (value str) (width i64) (bits str)) -> bool !exec
+  (layout/assert-bitfield (layout/read-layouts (chl-assemble-bitfield cc dir form value width))
+                          "crossing_bits" "cross" 3 bits "unsigned int"))
+
+;; Require a particular error for an offset that cannot describe `cross`.
+(def- chl-reject-bit-offset ((cc str) (dir str) (form i64) (value str) (message str)) -> bool (!exec !try)
+  (chl-reject (xa-try (lambda () (chl-check-bit-offset cc dir form value 2 "7-8"))) (cat message " for cross")))
+
+;; Older Clang stores a negative offset as data8, newer Clang and GCC as sdata. Check both on real objects, whatever
+;; compiler is installed. All-ones values in narrower forms are large positive offsets, which do not fit the storage.
+(def- chl-check-bit-offset-forms ((cc str) (dir str)) -> bool (!exec !try)
+  (let ((dump (chl-run (list "readelf" "-W" "--debug-dump=info" (chl-assemble-bitfield cc dir 7 ".8byte 0xffffffffffffffff" 2))
+                       "data8 bit offset")))
+    (if (chl-str/contains dump "0xffffffffffffffff") t
+      (error (cat "readelf did not print the data8 offset as 0xffffffffffffffff\n" dump))))
+  (chl-check-bit-offset cc dir 7 ".8byte 0xffffffffffffffff" 2 "7-8")
+  (chl-check-bit-offset cc dir 7 ".8byte 0xfffffffffffffffe" 3 "7-9")
+  (chl-check-bit-offset cc dir 7 ".8byte 5" 2 "1-2")
+  (chl-check-bit-offset cc dir 13 ".sleb128 -1" 2 "7-8")
+  (chl-reject-bit-offset cc dir 11 ".byte 255" "invalid DWARF bit-field storage")
+  (chl-reject-bit-offset cc dir 5 ".2byte 0xffff" "invalid DWARF bit-field storage")
+  (chl-reject-bit-offset cc dir 6 ".4byte 0xffffffff" "invalid DWARF bit-field storage")
+  (chl-reject-bit-offset cc dir 7 ".8byte 31" "invalid DWARF bit-field storage")
+  (chl-reject-bit-offset cc dir 7 ".8byte 0x8000000000000000" "invalid DWARF bit offset")
+  (chl-reject-bit-offset cc dir 7 ".8byte 0x7fffffffffffffff" "invalid DWARF bit offset"))
+
 ;; Link two compilation units with the same tag so ambiguity is tested on real DWARF.
 (def- chl-check-dwarf-fixtures ((cc str) (dir str)) -> bool (!exec !try)
   (let* ((dwarf4 (chl-compile-dwarf-fixture cc dir "4"))
@@ -247,6 +334,7 @@
     (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
     (chl-check-dwarf-fixtures cc dir)
     (chl-check-packed-bitfield cc dir producer)
+    (chl-check-bit-offset-forms cc dir)
     (chl-check-scopes cc dir)
     (chl-check-ambiguous cc dir)
     (chl-check-alignment cc dir)
@@ -271,7 +359,7 @@
         (lambda ((dir str)) -> i64 (chl-check-audio (car compilers) root dir)))
       (chl-check-each (cdr compilers) root))))
 
-;; Check the macro parser once, then everything else per compiler.
+;; Check the macro and signed-constant parsers once, then everything else per compiler.
 (def- chl-check-suite () -> i64 (!io !exec !fs-ro !try)
   (let ((compilers (chl-compilers)))
     (cond
@@ -279,6 +367,7 @@
       ((null (chl-sh/which "readelf")) (print "[SKIP] c_header_layout: readelf not found") 0)
       (t
        (chl-test-macros)
+       (chl-test-signed-constants)
        (chl-check-each compilers (chl-host/repo-root))))))
 
 ;; Re-read the compiled fixture in a child process with a different message locale.
