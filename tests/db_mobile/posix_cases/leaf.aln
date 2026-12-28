@@ -91,47 +91,54 @@
              (_w (write-file scratch (s/replace-all hdr p (cat (car (car forms)) p (cadr (car forms)))))))
         (commented-accepted protos hdr scratch (cdr forms) (if (equal protos (sp-protos scratch)) (fx+ n 1) n)))))
 
+  ;; Map one compact C pointer parameter code (m/c/i/u/z) to its C type string.
+  (def- m-c-type ((ch i64)) -> str
+    (cond ((fx= ch 109) "uint8_t *") ((fx= ch 99) "const uint8_t *") ((fx= ch 105) "int64_t")
+          ((fx= ch 117) "uint64_t *") ((fx= ch 122) "uint32_t *")
+          (t (error "sp-ptrs: unknown type code in signature"))))
+  ;; Format signature string sig[k..) as comma-separated C parameter types into sb.
+  (def- m-c-sig ((sig str) (k i64) (sb !strbuf)) -> str
+    (if (fx>= k (len sig)) (strbuf-to-str sb)
+      (m-c-sig sig (fx+ k 1)
+               (strbuf-push-str! (if (fx= k 0) sb (strbuf-push-str! sb ", "))
+                                 (m-c-type (char-code-at sig k))))))
+  ;; All 33 adm_sp_s_* leaf suffixes in canonical declaration order 0..32.
+  (def- m-sp-names () -> list
+    '("ancestry_step" "row_push" "seq_name" "destroy_actions" "name_dir_plan" "pinned_fd"
+      "rows_copy" "name_class" "errno_status" "comp_next" "boot_ok" "intent_active" "intent_name"
+      "boot_take" "ed_verdict" "man_plan" "log_step" "retire" "delete" "log_plan" "pick" "ascend"
+      "read_stat" "scan" "list" "vec_stat" "reg_stat" "record" "fault" "handle_state" "read_bound"
+      "man_stat" "record_decoder"))
+  ;; Fold all 33 flat (idx name sig) triples in order into typed C function-pointer bindings.
+  (def- m-sp-ptrs ((rows any) (exp list) (seen list) (want i64) (sb !strbuf)) -> str
+    (cond
+      ((and (null rows) (null exp) (fx= want 33)) (strbuf-to-str sb))
+      ((null exp) (error "sp-ptrs: extra or duplicate leaf beyond the 33 adm_sp_s_* leaves"))
+      ((not (and (pairp rows) (pairp (cdr rows)) (pairp (cddr rows))))
+       (error "sp-ptrs: expected all 33 flat (idx name sig) triples"))
+      (t (let ((idx (car rows)) (nm (cadr rows)) (sig (cadr (cdr rows))))
+           (if (not (and (fixnump idx) (fx= idx want) (stringp nm) (not (member nm seen))
+                         (equal nm (car exp)) (stringp sig) (fx> (len sig) 0)))
+             (error "sp-ptrs: missing, duplicate, swapped, or malformed (idx name sig) row")
+             (m-sp-ptrs (cdr (cddr rows)) (cdr exp) (cons nm seen) (fx+ want 1)
+                        (strbuf-push-str! sb (cat "int64_t (*const g_p" (str idx) ")("
+                          (m-c-sig sig 0 (strbuf-new 64)) ") = adm_sp_s_" nm ";\n"))))))))
+  ;; Emit typed C11 function-pointer declarations for all 33 unique adm_sp_s_* leaves.
+  (defmacro sp-ptrs (&rest rows) (m-sp-ptrs rows (m-sp-names) nil 0 (strbuf-new 2048)))
   ;; Strict C11 TU redeclaring every leaf (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
   (def- header-tu ((hdr str)) -> str
-    (cat "#include \"" hdr "\"\n"
-         "#include \"adm_leaf_s.h\"\n"
-         "#include \"" hdr "\"\n"
-         "int64_t (*const g_p0)(uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-         " const uint8_t *, int64_t) = adm_sp_s_ancestry_step;\n"
-         "int64_t (*const g_p1)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *,"
-         " int64_t) = adm_sp_s_row_push;\n"
-         "int64_t (*const g_p2)(int64_t, const uint8_t *, int64_t) = adm_sp_s_seq_name;\n"
-         "int64_t (*const g_p3)(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
-         " uint8_t *, int64_t) = adm_sp_s_destroy_actions;\n"
-         "int64_t (*const g_p4)(int64_t, int64_t, int64_t) = adm_sp_s_name_dir_plan;\n"
-         "int64_t (*const g_p5)(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_pinned_fd;\n"
-         "int64_t (*const g_p6)(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t) = adm_sp_s_rows_copy;\n"
-         "int64_t (*const g_p7)(const uint8_t *, int64_t) = adm_sp_s_name_class;\n"
-         "int64_t (*const g_p8)(int64_t, int64_t, const uint8_t *, int64_t) = adm_sp_s_errno_status;\n"
-         "int64_t (*const g_p9)(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t) = adm_sp_s_comp_next;\n"
-         "int64_t (*const g_p10)(const uint8_t *, int64_t) = adm_sp_s_boot_ok;\n"
-         "int64_t (*const g_p11)(const uint8_t *, int64_t, const uint8_t *, int64_t) = adm_sp_s_intent_active;\n"
-         "int64_t (*const g_p12)(uint8_t *, int64_t, const uint8_t *, int64_t) = adm_sp_s_intent_name;\n"
-         "int64_t (*const g_p13)(uint8_t *, int64_t, const uint8_t *, int64_t) = adm_sp_s_boot_take;\n"
-         "int64_t (*const g_p14)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_ed_verdict;\n"
-         "int64_t (*const g_p15)(const uint8_t *, int64_t) = adm_sp_s_man_plan;\n"
-         "int64_t (*const g_p16)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_log_step;\n"
-         "int64_t (*const g_p17)(const uint8_t *, int64_t, uint8_t *, int64_t) = adm_sp_s_retire;\n"
-         "int64_t (*const g_p18)(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_delete;\n"
-         "int64_t (*const g_p19)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_log_plan;\n"
-         "int64_t (*const g_p20)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_pick;\n"
-         "int64_t (*const g_p21)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_ascend;\n"
-         "int64_t (*const g_p22)(int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_read_stat;\n"
-         "int64_t (*const g_p23)(const uint8_t *, int64_t, int64_t, int64_t) = adm_sp_s_scan;\n"
-         "int64_t (*const g_p24)(uint8_t *, int64_t, int64_t, int64_t, const uint8_t *, int64_t) = adm_sp_s_list;\n"
-         "int64_t (*const g_p25)(int64_t, int64_t, int64_t, int64_t) = adm_sp_s_vec_stat;\n"
-         "int64_t (*const g_p26)(int64_t, int64_t, int64_t, int64_t, uint64_t *) = adm_sp_s_reg_stat;\n"
-         "int64_t (*const g_p27)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record;\n"
-         "int64_t (*const g_p28)(uint32_t *, const uint8_t *, const uint8_t *, int64_t) = adm_sp_s_fault;\n"
-         "int64_t (*const g_p29)(uint8_t *, int64_t, int64_t) = adm_sp_s_handle_state;\n"
-         "int64_t (*const g_p30)(int64_t, int64_t, int64_t, int64_t, uint64_t *, uint8_t *, int64_t) = adm_sp_s_read_bound;\n"
-         "int64_t (*const g_p31)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_man_stat;\n"
-         "int64_t (*const g_p32)(int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record_decoder;\n"))
+    (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
+         (sp-ptrs 0 "ancestry_step" "miicici" 1 "row_push" "miiici" 2 "seq_name" "ici"
+                  3 "destroy_actions" "ciicimi" 4 "name_dir_plan" "iii" 5 "pinned_fd" "ciiiii"
+                  6 "rows_copy" "miciii" 7 "name_class" "ci" 8 "errno_status" "iici"
+                  9 "comp_next" "micii" 10 "boot_ok" "ci" 11 "intent_active" "cici"
+                  12 "intent_name" "mici" 13 "boot_take" "mici" 14 "ed_verdict" "miiiii"
+                  15 "man_plan" "ci" 16 "log_step" "miiiii" 17 "retire" "cimi"
+                  18 "delete" "ciiiii" 19 "log_plan" "iiiiiii" 20 "pick" "iiiiii"
+                  21 "ascend" "miiiii" 22 "read_stat" "iiiii" 23 "scan" "ciii"
+                  24 "list" "miiici" 25 "vec_stat" "iiii" 26 "reg_stat" "iiiiu"
+                  27 "record" "miiiii" 28 "fault" "zcci" 29 "handle_state" "mii"
+                  30 "read_bound" "iiiiumi" 31 "man_stat" "miiiiii" 32 "record_decoder" "iiii")))
 
   ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
   (def check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
