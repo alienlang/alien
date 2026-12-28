@@ -4,14 +4,14 @@
 (module mc_common
   (export step burn mix digest indices same check blend pool-limit acr-limit skip-line witness
           acr-suite-p participant participation participation-with-witness
-          Cell cell-width cell-seed cell-stress cell-fault mark run)
+          Cell cell-width cell-seed cell-stress cell-fault cell-win-dir mark run)
   (import sh)
   (import str :as s)
   (import acr_qos_affinity :as qa)
 
   ;; One child process: its configured width, reproducible inputs and progress file.
   (struct Cell (suite str) (width i64) (seed i64) (stress bool) (fault str)
-               (path str) (start i64))
+               (path str) (start i64) (win-dir str) (win-acr bool))
 
   ;; A 32-bit LCG. Intermediates fit the signed fixnum range.
   (def step ((seed i64)) -> i64
@@ -71,13 +71,33 @@
                (str (fx/ (fx- (sys-time-ns) (cell-start c)) 1000000)) " step=" at-step "\n"))
         t)))
 
+  ;; A stock Windows parent counts the live child threads and releases it after writing the count.
+  (def- wait-for-count ((path str) (deadline i64)) -> i64 (!io !fs-ro !try)
+    (cond
+      ((sys-stat (cat path ".ready"))
+       (or (s/parse-pos-int (read-file path)) (error "multicore: invalid Windows thread count")))
+      ((fx>= (sys-time-ns) deadline) (error "multicore: Windows thread observer deadline"))
+      (t (wait-for-count path deadline))))
+
+  ;; Keep the child at the same checkpoint until the parent has sampled it.
+  (def- windows-threads ((c Cell)) -> i64 (!io !fs !fs-ro !try)
+    (let ((path (cat (cell-win-dir c) "/multicore.threads")))
+      ;; Complete the first Windows metadata request before exposing the checkpoint.
+      (check (pairp (sys-stat (cell-win-dir c))) "stat Windows case directory")
+      (write-file (cat path ".observe") "")
+      (wait-for-count path (fx+ (sys-time-ns) 10000000000))))
+
   ;; Prove the requested width really ran: after a wide batch there are exactly T worker
   ;; threads plus extra fixed ones. The count goes into the success record, where the parent checks it again.
   (def witness ((c Cell) (extra i64)) -> i64 (!io !fs !fs-ro !try)
-    (let ((n (len (qa/qos-threads))) (w (cell-width c)))
+    (let* ((windows (not (equal (cell-win-dir c) "")))
+           ;; Windows adds a shutdown coordinator to main and the four dirty I/O workers.
+           (fixed (if windows (if (cell-win-acr c) 6 0) extra))
+           (n (if windows (windows-threads c) (len (qa/qos-threads))))
+           (w (cell-width c)))
       (mark c (cat "threads-" (str n)))
-      (check (fx= n (fx+ w extra))
-             (cat "requested " (str w) "+" (str extra) " threads, observed " (str n)))
+      (check (fx= n (fx+ w fixed))
+             (cat "requested " (str w) "+" (str fixed) " threads, observed " (str n)))
       n))
 
   ;; Report the scheduler thread that runs this actor. The direct descriptor calls stay on it:
@@ -179,16 +199,35 @@
                        "MC_CHECKPOINT"))))
       (make-cell suite (number env width) (number env "ALIEN_MC_SEED")
                  (equal (get-or env "MC_STRESS" "") "1") (get-or env "MC_FAULT" "")
-                 (get-or env "MC_CHECKPOINT" "") (sys-time-ns))))
+                 (get-or env "MC_CHECKPOINT" "") (sys-time-ns) "" nil)))
+
+  ;; Win64 subprocesses receive their settings as arguments. The parent owns the fresh case
+  ;; directory and checks the worker count against the separately configured runtime.
+  (def- windows-cell ((suite str) (args (list str))) -> Cell !io
+    (check (fx= (len args) 5) "usage: -- --win64 <stock|acr> <threads> <fault> <case-directory>")
+    (let* ((width (s/parse-pos-int (nth 2 args)))
+           (acr (equal (nth 1 args) "acr")))
+      (check (and (fixnump width) (fx<= width 16)
+                  (or acr (and (equal (nth 1 args) "stock") (fx= width 1)))
+                  (or (equal suite "gc") (equal suite "pool") (and acr (equal suite "acr"))))
+             "invalid Win64 suite, runtime or width")
+      (let ((dir (nth 4 args)))
+        (check (not (equal dir "")) "missing Win64 case directory")
+        (make-cell suite width 1 nil (nth 3 args) (cat dir "/multicore.checkpoint")
+                   (sys-time-ns) dir acr))))
 
   ;; Run one suite. A width above limit is an explicit skip, not a narrower run. The single
   ;; canonical record is emitted only after every exact check in body has succeeded. body
   ;; returns its checksum and the thread count seen by its witness.
   (def (run !e) ((suite str) (limit i64) (body (fn (Cell) (pair i64 i64) !e))) -> i64
       (!io !fs !exec !e)
-    (let* ((c (open-cell suite)) (w (cell-width c)) (want (expected (cli-args))))
-      (check (fx= w want) (cat "configured " (str w) " threads, expected " (str want)))
-      (if (fx> w limit)
+    (let* ((args (cli-args)) (windows (equal (car args) "--win64"))
+           (c (if windows (windows-cell suite args) (open-cell suite)))
+           (w (cell-width c)))
+      (if windows nil
+        (let ((want (expected args)))
+          (check (fx= w want) (cat "configured " (str w) " threads, expected " (str want)))))
+      (if (and (not windows) (fx> w limit))
         (progn
           (print (skip-line suite w limit))
           0)

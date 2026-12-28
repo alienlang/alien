@@ -185,8 +185,10 @@
 ;; Monitor the green driver so an isolated failure can never produce a success line.
 ;; The runner pins two threads in each of the two dirty I/O lanes, so main makes five extra.
 (def- body ((c mc/Cell)) -> (pair i64 i64) (!io !actors !fs !fs-ro !exec !try)
-  (let* ((tmp (sh/resolve-scratch-dir (sh/getenv "MC_DIR") "mc-acr"))
-         (dir (if tmp (car tmp) (error "invalid MC_DIR")))
+  (let* ((windows (not (equal (mc/cell-win-dir c) "")))
+         (dir (if windows (cat (mc/cell-win-dir c) "/data")
+                (let ((tmp (sh/resolve-scratch-dir (sh/getenv "MC_DIR") "mc-acr")))
+                  (if tmp (car tmp) (error "invalid MC_DIR")))))
          (n (if (mc/cell-stress c) 512 128))
          (driver (spawn run-wave (list (self) c (cat dir "/mc-acr.tmp") n))))
     (monitor driver)
@@ -196,7 +198,7 @@
                     ((:after 45000) 'timeout))))
       (check (eq reason 'normal) "driver failed or timed out"))
     (let* ((msg (recv-timeout 5000)) (seen (mc/witness c 5)))
-      (check (sh/rm-rf dir) "scratch cleanup")
+      (if windows nil (check (sh/rm-rf dir) "scratch cleanup"))
       (check (pairp msg) "missing checksum")
       (let ((result (cdr msg)))
         (if (eq (at result 0) 'ok) (cons (at result 1) seen) (error (at result 1)))))))

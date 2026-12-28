@@ -1,7 +1,9 @@
 ;;; tests/acr/win64/win64_acr_live.aln -- Native Windows runner for the ACR live suite.
 ;;; A stock Windows program, not an ACR one: cross-compile with --target win64 and link without a CRT.
 ;;; Usage: win64_acr_live.exe -- <directory of test .exe files> [--only <text>] [--require-cet]
-;;;        [--require-takeover]
+;;;        [--require-takeover] [--multicore] [--no-skip]
+;;;   --multicore     run the strict stock and ACR multicore cases alone
+;;;   --no-skip       fail if any selected case or child check skips
 ;;;   --only <text>   run the cases whose name contains text and report the others as skipped
 ;;;   --require-cet   fail, instead of skipping, when strict hardware shadow stacks are unavailable
 ;;;   --require-takeover   fail, instead of skipping, when SO_REUSEADDR cannot take over a plain listener. Without it
@@ -33,6 +35,7 @@
 (extern-c wal-error "GetLastError" () -> u32)
 ;; Signed handle results, so that INVALID_HANDLE_VALUE is exactly -1.
 (extern-c wal-open "CreateFileW" ((name c-ptr) (access u32) (share u32) (sa c-ptr) (disp u32) (flags u32) (template c-ptr)) -> i64)
+(extern-c wal-move "MoveFileExW" ((from c-ptr) (to c-ptr) (flags u32)) -> i32)
 (extern-c wal-attrs "GetFileAttributesW" ((name c-ptr)) -> u32)
 (extern-c wal-mkdir "CreateDirectoryW" ((name c-ptr) (sa c-ptr)) -> i32)
 (extern-c wal-symlink "CreateSymbolicLinkW" ((name c-ptr) (target c-ptr) (flags u32)) -> i32)
@@ -53,6 +56,15 @@
 (extern-c wal-close "CloseHandle" ((handle i64)) -> i32)
 (extern-c wal-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
 (extern-c wal-pid "GetProcessId" ((process i64)) -> u32)
+(extern-c wal-snapshot "CreateToolhelp32Snapshot" ((flags u32) (pid u32)) -> i64)
+(extern-c wal-thread-first "Thread32First" ((snapshot i64) (entry c-ptr)) -> i32)
+(extern-c wal-thread-next "Thread32Next" ((snapshot i64) (entry c-ptr)) -> i32)
+(extern-c wal-open-thread "OpenThread" ((access u32) (inherit i32) (id u32)) -> i64)
+(extern-c wal-thread-pid "GetProcessIdOfThread" ((thread i64)) -> u32)
+(extern-c wal-modules "K32EnumProcessModules" ((process i64) (modules c-ptr) (size u32) (needed c-ptr)) -> i32)
+(extern-c wal-module-info "K32GetModuleInformation" ((process i64) (image i64) (info c-ptr) (size u32)) -> i32)
+(extern-c wal-create-thread "CreateThread" ((sa c-ptr) (stack i64) (entry c-ptr) (arg c-ptr) (flags u32) (id c-ptr)) -> i64)
+(extern-c wal-resume-thread "ResumeThread" ((thread i64)) -> u32)
 (extern-c wal-handles "GetProcessHandleCount" ((process i64) (count c-ptr)) -> i32)
 (extern-c wal-wait "WaitForSingleObject" ((handle i64) (ms u32)) -> u32)
 (extern-c wal-kill "TerminateProcess" ((process i64) (code u32)) -> i32)
@@ -106,9 +118,9 @@
 
 ;; What happened to a child. peak is its largest working set in KiB, measured in file runs only. note is an error of
 ;; the runner's own side: a peer, pipe or creation failure. cmd is the command line CreateProcessW got, and cleanup
-;; says how a child that had to be killed answered, which a timeout would otherwise lose.
+;; says how a child that had to be killed answered, which a timeout would otherwise lose. threads is the live census.
 (struct LiveRun
-  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str) (peak i64) (cmd str) (cleanup str))
+  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str) (peak i64) (cmd str) (cleanup str) (threads i64))
 
 ;; How the case table worked out. Cases that ran, the strict shadow stack skip and the cases a filter left out must
 ;; between them cover the whole table, and skipped holds nothing beyond the last two. Child skips are parts of cases
@@ -117,7 +129,7 @@
   (passed i64) (failed i64) (skipped i64) (ran i64) (cet i64) (filtered i64) (child i64))
 
 ;; Options after the stage directory.
-(struct LiveOpts (only str) (need-cet bool) (need-takeover bool))
+(struct LiveOpts (only str) (need-cet bool) (need-takeover bool) (multicore bool) (no-skip bool))
 
 ;; One attempt to bind a port of one IPv4 address. The socket of a bound one is open only until the with-bind that made
 ;; it returns.
@@ -166,7 +178,7 @@
 (def- env-set ((name str) (value str)) -> bool !ffi
   (with-wide name
     (lambda ((key int))
-      (if (equal value "") (progn (wal-setenv key 0) t)
+      (if (equal value "") (or (fx> (wal-setenv key 0) 0) (fx= (wal-error) 203))
         (with-wide value (lambda ((v int)) (fx> (wal-setenv key v) 0)))))))
 
 ;; Path of this executable, for the self-check children and to skip it in the directory scan.
@@ -724,12 +736,22 @@
   (let* ((now (child-peak proc)) (most (if (fx> now peak) now peak)) (r (poll-child proc 10 deadline)))
     (if (eq r 'run) (await-peak proc deadline most) (cons r most))))
 
-;; Create the release file, saying why not when Windows refuses. Throwing here would leave the child running
-;; with nobody to stop it, so the caller turns this into a broken run and the usual cleanup kills the child.
+;; Publish a closed marker. A reader may stat it or count handles as soon as it sees the final name.
+;; Return an error so a parent with a live child can still stop and reap it.
+;; Keep repeated release requests idempotent, including the TCP exit self-check.
 (def- release-child ((path str)) -> str !ffi
-  (let ((h (with-wide path (lambda ((w int)) (wal-open w 1073741824 3 0 2 128 0)))))
-    (if (fx= h -1) (cat "the runner could not release the child, error " (str (wal-error)))
-      (progn (wal-close h) ""))))
+  (if (exists-p path) ""
+    (let* ((part (cat path ".part"))
+           (h (with-wide part (lambda ((w int)) (wal-open w 1073741824 0 0 1 128 0)))))
+      (if (fx= h -1) (cat "cannot create marker " path ", error " (str (wal-error)))
+        (progn
+          (wal-close h)
+          (with-wide part
+            (lambda ((src int))
+              (with-wide path
+                (lambda ((dst int))
+                  (if (fx> (wal-move src dst 0) 0) ""
+                    (cat "cannot publish marker " path ", error " (str (wal-error)))))))))))))
 
 ;; Sum MEM_COMMIT and MEM_PRIVATE regions from the child's Win64 MEMORY_BASIC_INFORMATION records.
 (def- child-commit-at ((proc i64) (info int) (address i64) (total i64)) -> i64 !ffi
@@ -796,6 +818,134 @@
            (let ((note (release-child (cat sampled ".mailbox"))))
              (if (equal note "") (await-mem proc deadline done sampled 0 nil "" before)
                (vec 'broken 0 note)))))))))
+;; Name the failed census call and preserve the error it returned.
+(def- thread-win-error ((call str) (code i64)) -> str
+  (cat call " failed, Win32 error " (str code)))
+
+;; Read the image range of the main module, or return a diagnostic for the failed sample.
+(def- child-image ((proc i64)) -> (tuple i64 i64 str) !ffi
+  (let* ((buf (ffi-alloc-buf 24))
+         (image
+          (cond
+            ((fx= (wal-modules proc buf 8 (ffi-ptr-add buf 8)) 0)
+             (vec 0 0 (thread-win-error "K32EnumProcessModules" (wal-error))))
+            ((fx< (ffi-read-u32 buf 8) 8) (vec 0 0 "K32EnumProcessModules returned no main module"))
+            ((fx= (wal-module-info proc (ffi-read-i64 buf 0) buf 24) 0)
+             (vec 0 0 (thread-win-error "K32GetModuleInformation" (wal-error))))
+            (t (let ((base (ffi-read-i64 buf 0)) (size (ffi-read-u32 buf 8)))
+                 (if (or (fx= base 0) (fx= size 0)) (vec 0 0 "K32GetModuleInformation returned an empty image")
+                   (vec base (fx+ base size) "")))))))
+    (ffi-free-buf buf 24)
+    image))
+
+;; Class 9 returns the Win32 start address. A thread that died during the query no longer counts.
+(def- query-thread-start ((query i64) (h i64) (address int)) -> (pair i64 str) !ffi
+  (let ((status (call-c-fn (c-fn (i64 u32 c-ptr u32 c-ptr) -> i32) query h 9 address 8 0)))
+    (cond
+      ((fx= status 0)
+       (let ((n (ffi-read-i64 address 0)))
+         (if (fx= n 0) (cons 0 "NtQueryInformationThread returned a null start address, NTSTATUS 0x00000000")
+           (cons n ""))))
+      ((fx= (wal-wait h 0) 0) (cons 0 ""))
+      (t (cons 0 (cat "NtQueryInformationThread failed, NTSTATUS 0x" (hex-digits status 8 (strbuf-new 8))))))))
+
+;; A vanished or reused thread ID contributes no address. Other errors invalidate the entire sample.
+(def- thread-start ((query i64) (tid i64) (pid i64) (address int)) -> (pair i64 str) !ffi
+  (let ((h (wal-open-thread 1048640 0 tid)))
+    (if (fx= h 0)
+      (let ((code (wal-error))) (cons 0 (if (fx= code 87) "" (thread-win-error "OpenThread" code))))
+      (let* ((owner (wal-thread-pid h))
+             (owner-error (if (fx= owner 0) (wal-error) 0))
+             (waited (wal-wait h 0))
+             (start
+              (cond
+                ((fx= waited 4294967295) (cons 0 (thread-win-error "WaitForSingleObject" (wal-error))))
+                ((fx= waited 0) (cons 0 ""))
+                ((fx= owner 0) (cons 0 (thread-win-error "GetProcessIdOfThread" owner-error)))
+                ((not (fx= owner pid)) (cons 0 ""))
+                (t (query-thread-start query h address)))))
+        (wal-close h)
+        start))))
+
+;; THREADENTRY32 fields used here are dwSize, th32ThreadID and th32OwnerProcessID.
+(def- thread-entries ((snap i64) (buf int) (pid i64) (image (tuple i64 i64 str)) (query i64) (seen i64) (first bool))
+  -> (pair i64 str) !ffi
+  (ffi-write-i32 buf 0 28)
+  (let* ((call (if first "Thread32First" "Thread32Next"))
+         (ok (if first (wal-thread-first snap buf) (wal-thread-next snap buf))))
+    (cond
+      ((fx= ok 0)
+       (let ((code (wal-error)))
+         (if (and (not first) (fx= code 18)) (cons seen "") (cons 0 (thread-win-error call code)))))
+      ((fx< (ffi-read-i32 buf 0) 16) (cons 0 (cat call " returned a short THREADENTRY32")))
+      ((not (fx= (ffi-read-u32 buf 12) pid)) (thread-entries snap buf pid image query seen nil))
+      (t (let* ((start (thread-start query (ffi-read-u32 buf 8) pid (ffi-ptr-add buf 32)))
+                (n (car start)))
+           (if (not (equal (cdr start) "")) start
+             (thread-entries snap buf pid image query
+               (if (and (fx>= n (at image 0)) (fx< n (at image 1))) (fx+ seen 1) seen) nil)))))))
+
+;; Take a fresh snapshot and count only threads that started in the live child's executable image.
+(def- snapshot-threads ((pid i64) (image (tuple i64 i64 str)) (query i64)) -> (pair i64 str) !ffi
+  (let ((snap (wal-snapshot 4 0)))
+    (if (fx= snap -1) (cons 0 (thread-win-error "CreateToolhelp32Snapshot" (wal-error)))
+      (let* ((buf (ffi-alloc-buf 40))
+             (sample (thread-entries snap buf pid image query 0 t)))
+        (ffi-free-buf buf 40)
+        (wal-close snap)
+        sample))))
+
+;; Resolve the child's image and the query function anew for each complete sample.
+(def- child-threads ((proc i64)) -> (pair i64 str) !ffi
+  (let ((pid (wal-pid proc)))
+    (if (fx= pid 0) (cons 0 (thread-win-error "GetProcessId" (wal-error)))
+      (let ((image (child-image proc)))
+        (if (not (equal (at image 2) "")) (cons 0 (at image 2))
+          (let ((query (ntdll-export "NtQueryInformationThread")))
+            (if (fx= query 0) (cons 0 (thread-win-error "GetProcAddress(NtQueryInformationThread)" (wal-error)))
+              (snapshot-threads pid image query))))))))
+
+;; Back off between failed samples and count each new attempt. A child status takes precedence over a census error.
+(def- retry-thread-sample ((proc i64) (deadline i64) (sample (pair i64 str)) (retries i64))
+  -> (tuple sym i64 str i64) (!io !ffi)
+  (let* ((again (and (not (equal (cdr sample) "")) (fx< retries 4)))
+         (r (poll-child proc (if again 5 0) deadline)))
+    (if (and again (eq r 'run))
+      (retry-thread-sample proc deadline (child-threads proc) (fx+ retries 1))
+      (vec r (car sample) (cdr sample) retries))))
+
+;; Publish the thread count before releasing the child. A failed sample never gets a release marker.
+(def- publish-threads ((path str) (n i64)) -> str !ffi
+  (let ((h (with-wide path (lambda ((w int)) (wal-open w 1073741824 3 0 1 128 0)))))
+    (if (fx= h -1) "cannot create Windows thread count"
+      (let* ((text (str n)) (size (len text)) (capacity (fx+ size 8)) (buf (ffi-alloc-buf capacity)))
+        (ffi-write-bytes (ffi-ptr-add buf 8) size text)
+        (let ((ok (and (fx> (wal-write h (ffi-ptr-add buf 8) size buf 0) 0)
+                       (fx= (ffi-read-i32 buf 0) size))))
+          (ffi-free-buf buf capacity)
+          (wal-close h)
+          (if ok (release-child (cat path ".ready")) "cannot write Windows thread count"))))))
+
+;; Wait for the child's checkpoint, take the live sample, then let it finish its semantic checks.
+;; Fault cases may reach their oracle before the checkpoint. The retry control supplies an initial
+;; ERROR_BAD_LENGTH snapshot result while the child is still waiting.
+(def- await-threads ((proc i64) (deadline i64) (path str) (force-first bool)) -> (tuple sym i64 str i64) (!io !ffi)
+  (let ((r (poll-child proc 10 deadline)))
+    (cond
+      ((not (eq r 'run)) (vec r 0 "" 0))
+      ((not (exists-p (cat path ".observe"))) (await-threads proc deadline path force-first))
+      (t (let* ((first (if force-first (cons 0 (thread-win-error "CreateToolhelp32Snapshot" 24)) (child-threads proc)))
+                (sample (retry-thread-sample proc deadline first 0))
+                (state (at sample 0)) (n (at sample 1)) (why (at sample 2)) (retries (at sample 3)))
+           (cond
+             ((eq state 'exit) (vec 'exit 0 "child ended before the runner took its thread sample" retries))
+             ((not (eq state 'run)) (vec state 0 "" retries))
+             ((not (equal why "")) (vec 'broken 0 why retries))
+             (t (let ((refused (publish-threads path n)))
+                  (if (not (equal refused "")) (vec 'broken 0 refused retries)
+                    (progn
+                      (if force-first (print (cat "[NOTE] self-check recovered after forced " (cdr first))) nil)
+                      (let ((end (await-peak proc deadline 0))) (vec (car end) n "" retries))))))))))))
 
 ;; Contents of a small file a child wrote, or an empty string.
 (def- read-text-file ((path str)) -> str !ffi
@@ -906,15 +1056,25 @@
          (code (fxand (ffi-read-i32 buf 0) 4294967295)) (times (child-times proc)))
     (ffi-free-buf buf 8)
     (wal-close proc)
-    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note 0 "" cleanup)))
+    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note 0 "" cleanup 0)))
 
 ;; A child that never ran.
 (def- not-run ((why str)) -> LiveRun
-  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0 "" ""))
+  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0 "" "" 0))
+
+;; The retry control uses the same census and verdict as the ordinary multicore cases.
+(def- thread-mode-p ((mode sym)) -> bool
+  (or (eq mode 'mc-threads) (eq mode 'mc-threads-retry)))
 
 ;; Wait for a child that writes to a file and has no peer: memory, port and tcp cases get their handshake, the rest a poll.
 (def- await-file ((proc i64) (deadline i64) (dir str) (mode sym)) -> (tuple sym i64 str) (!io !ffi)
   (cond
+    ((thread-mode-p mode)
+     (let* ((end (await-threads proc deadline (cat dir "/multicore.threads") (eq mode 'mc-threads-retry)))
+            (state (at end 0)) (why (at end 2)))
+       (vec state (at end 1)
+         (if (and (eq mode 'mc-threads-retry) (eq state 'exit) (equal why "") (fx= (at end 3) 0))
+           "thread census did not retry" why))))
     ((eq mode 'mem)
      (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil "" 0))
     ((eq mode 'udp-idle)
@@ -948,8 +1108,9 @@
                       (t (cat "raw peer received " (str (len (at r 1))) " bytes that differ from the expected "
                               (str (len (peer-bytes))))))))
          (ffi-free-buf buf 65544)
-         (let ((run (finish proc (at r 0) cet "" err note)))
-           (LiveRun-with-peak (LiveRun-with-out run (read-capture out)) (at end 1))))))))
+         (let ((run (LiveRun-with-out (finish proc (at r 0) cet "" err note) (read-capture out))))
+           (if (thread-mode-p mode) (LiveRun-with-threads run (at end 1))
+             (LiveRun-with-peak run (at end 1)))))))))
 
 ;; Run a child against a real Windows anonymous pipe, draining continuously without stalling.
 (def- run-pipe ((args (list str)) (dir str) (ms i64)) -> LiveRun (!io !ffi)
@@ -1179,9 +1340,19 @@
      (check-big-atom-lines (s/split-lines out) (map) 0 (s/trim (LiveCase-out c))))
     (t (matches (LiveCase-out c) 0 out 0))))
 
+;; The parent checks a count independent of the child's own success record.
+(def- case-thread-count ((c LiveCase)) -> i64
+  (let ((args (LiveCase-args c)))
+    (multicore-threads (nth 1 args) (int (nth 2 args)))))
+
 ;; Why a run fails its case, or an empty string. Check the most telling difference first.
 (def- verdict ((c LiveCase) (r LiveRun) (out str)) -> str
   (cond
+    ((eq (LiveCase-mode c) 'mc-hang)
+     (if (and (eq (LiveRun-ended r) 'timeout) (fx= (LiveRun-code r) 1)
+              (equal (LiveRun-cleanup r) "TerminateProcess succeeded, then WaitForSingleObject returned 0")
+              (equal out "") (equal (LiveRun-err r) "") (equal (LiveRun-note r) "")) ""
+       (cat "watchdog did not kill a silent, checkpointed child: " (LiveRun-note r))))
     ((eq (LiveRun-ended r) 'timeout)
      (cat (if (and (not (equal out "")) (match-case-out c out)) "printed its result but did not exit within "
               "timeout after ")
@@ -1190,6 +1361,9 @@
     ((not (eq (LiveRun-ended r) 'exit)) (cat "child " (str (LiveRun-ended r))))
     ((not (fx= (LiveRun-code r) (LiveCase-code c)))
      (cat "exit status " (str (LiveRun-code r)) ", expected " (str (LiveCase-code c))))
+    ((and (thread-mode-p (LiveCase-mode c)) (fx= (LiveCase-code c) 0)
+          (not (fx= (LiveRun-threads r) (case-thread-count c))))
+     (cat "live Windows thread count: " (str (LiveRun-threads r)) ", expected " (str (case-thread-count c))))
     ((not (match-case-out c out)) "unexpected standard output")
     ((not (matches (LiveCase-err c) 0 (LiveRun-err r) 0)) "unexpected standard error")
     ((and (member (LiveCase-mode c) '(mem udp-idle)) (or (fx= (LiveRun-peak r) 0) (fx> (LiveRun-peak r) 65536)))
@@ -1197,6 +1371,17 @@
     ((fx< (LiveRun-cpu r) (LiveCase-cpu c))
      (cat "CPU time was " (str (LiveRun-cpu r)) "% of wall time, expected at least " (str (LiveCase-cpu c)) "%"))
     (t "")))
+
+;; Linux-only reactor checks lack the needed syscalls or procfs on Windows.
+(def- host-skip-lines ((name str)) -> (list str)
+  (cond
+    ((equal name "t56/w1") '("[SKIP] t56 descriptor leak check: /proc/self/fd unavailable"))
+    ((equal name "t60/w1")
+     '("[SKIP] t60 splice relay: Windows has no splice(2)" "[SKIP] t60 descriptor leak check: /proc/self/fd unavailable"))
+    ((equal name "t66/w1")
+     '("[SKIP] t66 descriptor leak check: /proc/self/fd unavailable" "[SKIP] t66 busy issuer: needs at least two ring shards"
+       "[SKIP] t66 multiwaiter terminal: no capable io_uring ring"))
+    (t nil)))
 
 ;; Skip lines a named case may report from inside itself, by prefix. Windows may refuse symbolic links, and the
 ;; link directory this runner builds holds neither a hard link nor a junction, so the file programs say so. The port
@@ -1211,13 +1396,7 @@
      '("[SKIP] win64_dirty_cancel links: cannot create them"))
     ((and (equal name "winsock/port-sharing") (equal (nth 2 args) "no"))
      '("[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port"))
-    ((equal name "t56/w1") '("[SKIP] t56 descriptor leak check: /proc/self/fd unavailable"))
-    ((equal name "t60/w1")
-     '("[SKIP] t60 splice relay: Windows has no splice(2)" "[SKIP] t60 descriptor leak check: /proc/self/fd unavailable"))
-    ((equal name "t66/w1")
-     '("[SKIP] t66 descriptor leak check: /proc/self/fd unavailable" "[SKIP] t66 busy issuer: needs at least two ring shards"
-       "[SKIP] t66 multiwaiter terminal: no capable io_uring ring"))
-    (t nil)))
+    (t (host-skip-lines name))))
 
 ;; True when line starts with one of prefixes.
 (def- any-prefix ((line str) (prefixes (list str))) -> bool
@@ -1234,12 +1413,13 @@
 (def- refused-skips ((c LiveCase) (skips (list str))) -> (list str)
   (refused-skips-from c skips nil))
 
-;; Print the child skips a passing case reported, under the runner's own wording, and count them. The workflow
-;; accepts this form alone, so a case the runner did not declare cannot slip a skip past it.
+;; Report child coverage gaps, and count only skips of checks supported by this host.
 (def- print-child-skips ((name str) (skips (list str)) (n i64)) -> i64 !io
   (if (null skips) n
-    (progn (print (cat "[SKIP] child of " name ": " (shown-line (sub (car skips) 7 (len (car skips))))))
-      (print-child-skips name (cdr skips) (fx+ n 1)))))
+    (let ((host-only (member (car skips) (host-skip-lines name))))
+      (print (cat (if host-only "[NOTE] not covered by " "[SKIP] child of ") name ": "
+                  (shown-line (sub (car skips) 7 (len (car skips))))))
+      (print-child-skips name (cdr skips) (if host-only n (fx+ n 1))))))
 
 ;; One reported line and how many more like it followed, escaped because the child wrote it.
 (def- reported-text ((what str) (xs (list str))) -> str
@@ -1487,6 +1667,47 @@
         (sched 2 0 64 0) 180000 0
         "PASS t_web_sendfile_live: mode=memory requests=1000 bytes=65536000\n" "" 'mem 0))))
 
+;; The ACR process owns main, the shutdown coordinator and two workers in each dirty I/O lane.
+(def- multicore-threads ((runtime str) (width i64)) -> i64
+  (fx+ width (if (equal runtime "acr") 6 0)))
+
+;; The checksums are the seed 1 serial results. Each ACR width must match them and report
+;; its independently measured thread count. Stock Win64 runs fork-join on the calling thread.
+(def- multicore-case ((suite str) (exe str) (sum str) (runtime str) (w i64) (fault str) (oracle str)) -> LiveCase
+  (let* ((threads (str (multicore-threads runtime w)))
+         (name (cat "multicore/" runtime "/" suite "/w" (str w) (if (equal fault "") "" (cat "/" fault))))
+         (env (append (sched w 0 0 0)
+                (list (cons "ALIEN_POOL_MAX_WORKERS" (str w)) (cons "ALIEN_ACR_WORK_STEAL" "1")
+                      (cons "ALIEN_ACR_DIRTY_WORKERS" "2"))))
+         (args (list "--win64" runtime (str w) fault "@case")))
+    (cond
+      ((equal fault "") (make-LiveCase name exe args env 30000 0
+                           (cat "MC " suite " " sum " T=" (str w) " obs=" threads "\n") "" 'mc-threads 0))
+      ((equal fault "hang") (make-LiveCase name exe args env 2000 1 "" "" 'mc-hang 0))
+      (t (make-LiveCase name exe args env 30000 1 "" (cat "LispError: multicore: " oracle "\n*") 'mc-threads 0)))))
+
+;; Apply a pure function in input order.
+(def- (map-in-order a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-in-order f (cdr xs)))))
+
+;; Use every portable case at each ACR width, and run the same mutations as the Linux driver.
+(def- multicore-suite ((suite str) (exe str) (sum str) (runtime str) (widths (list i64))
+                       (faults (list (pair str str)))) -> (list LiveCase)
+  (append (map-in-order (lambda ((w i64)) (multicore-case suite exe sum runtime w "" "")) widths)
+          (map-in-order (lambda ((f (pair str str))) (multicore-case suite exe sum runtime (nth (fx- (len widths) 1) widths) (car f) (cdr f)))
+                  faults)))
+
+;; Cases run by the hosted Windows job and by the strict Wine invocation.
+(def- multicore-cases () -> (list LiveCase)
+  (let ((widths '(1 2 4 8 16))
+        (pool (list (cons "bit" "pmap order") (cons "swap" "pmap-vec order") (cons "drop" "pfold") (cons "hang" "")))
+        (gc (list (cons "bit" "wave differs from serial"))))
+    (append (multicore-suite "pool" "mc_pool_parity_test-stock.exe" "135267261" "stock" '(1) pool)
+            (multicore-suite "gc" "mc_gc_parity_test-stock.exe" "2721985097" "stock" '(1) gc)
+            (multicore-suite "pool" "mc_pool_parity_test.exe" "135267261" "acr" widths pool)
+            (multicore-suite "gc" "mc_gc_parity_test.exe" "2721985097" "acr" widths gc)
+            (multicore-suite "acr" "mc_acr_parity_test.exe" "11776310399304" "acr" widths (list (cons "bit" "ETS counter"))))))
+
 ;; Programs rebuilt with one fault or detector inside the runtime (see win64_acr_build.aln). Each control must be caught.
 (def- injected-cases () -> (list LiveCase)
   (let* ((abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
@@ -1540,15 +1761,25 @@
 (def- check-that ((label str) ok) -> bool
   (if ok t (error (cat "win64_acr_live: " label))))
 
-;; Settings that only a few cases set. None may leak in from the caller or an earlier case.
+;; Clear scheduler tuning and test controls inherited from the caller or an earlier case.
 (def- clean-env () -> (list (pair str str))
-  (list (cons "ALIEN_ACR_STACK_KB" "") (cons "ALIEN_ACR_MAX_LIVE" "") (cons "ALIEN_ACR_MAX_MBOX" "")
-        (cons "ALIEN_ACR_WORK_STEAL" "") (cons "ALIEN_ACR_DIRTY_WORKERS" "") (cons "ALIEN_ACR_NURSERY_MAX" "")
-        (cons "ALIEN_ACR_TEST_HOOKS" "") (cons "ALIEN_ACR_REACTOR_SPIN" "") (cons "ALIEN_ACR_POOL_CAP" "")
-        (cons "ALIEN_ACR_IO_URING" "") (cons "ALIEN_ACR_IO_URING_DEFER" "") (cons "ALIEN_ACR_URING_BATCH" "")
-        (cons "T56_REQUIRE_URING" "") (cons "T56_REQUIRE_DEFER" "") (cons "T56_REQUIRE_MULTI" "") (cons "T56_MIGRATE" "")
-        (cons "T56_PROBE_ONLY" "") (cons "T60_REQUIRE_PBUF" "") (cons "T60_EXPECT_PBUF" "") (cons "T60_RETIRE" "")
-        (cons "T66_REQUIRE_ACCEPT" "") (cons "T66_STRESS_RETIRE" "") (cons "T66_STALLED_CLOSE" "")))
+  (append (sched 0 0 0 0)
+    (map-in-order (lambda ((name str)) (cons name ""))
+      '(
+        "ALIEN_POOL_MAX_WORKERS"
+        "ALIEN_ACR_DIRTY_WORKERS" "ALIEN_ACR_FSGSBASE" "ALIEN_ACR_GUARD_PAGES" "ALIEN_ACR_IO_URING"
+        "ALIEN_ACR_IO_URING_DEFER" "ALIEN_ACR_MAX_LIVE" "ALIEN_ACR_MAX_MBOX" "ALIEN_ACR_MSG_POOL_CAP"
+        "ALIEN_ACR_NO_VDSO" "ALIEN_ACR_NURSERY_MAX" "ALIEN_ACR_OLD_POOL_CAP" "ALIEN_ACR_POOL_CAP"
+        "ALIEN_ACR_REACTORS" "ALIEN_ACR_REACTOR_SPIN" "ALIEN_ACR_SIM_TC_OOM" "ALIEN_ACR_SLAB"
+        "ALIEN_ACR_STACK_KB" "ALIEN_ACR_TC_CACHE" "ALIEN_ACR_TEST_HOOKS" "ALIEN_ACR_TEST_URING_FAIL_AFTER"
+        "ALIEN_ACR_TEST_URING_GEN" "ALIEN_ACR_URING_ACCEPT" "ALIEN_ACR_URING_BATCH" "ALIEN_ACR_URING_PBUF"
+        "ALIEN_ACR_URING_SEND_ALL" "ALIEN_ACR_URING_SEND_POOL_CAP" "ALIEN_ACR_URING_SEND_ZC" "ALIEN_ACR_URING_UDP_MSHOT"
+        "ALIEN_ACR_WAKE_STATS" "ALIEN_ACR_WORK_STEAL"
+        "ALIEN_ACR_RT_QOS" "ALIEN_ACR_PIN_WORKERS" "ALIEN_ACR_HEAP_QUOTA_KB" "ALIEN_ACR_MBOX_WATERMARK"
+        "ALIEN_NODE_BIND" "ALIEN_NODE_COOKIE"
+        "T56_REQUIRE_URING" "T56_REQUIRE_DEFER" "T56_REQUIRE_MULTI" "T56_MIGRATE" "T56_PROBE_ONLY"
+        "T60_REQUIRE_PBUF" "T60_EXPECT_PBUF" "T60_RETIRE" "T66_REQUIRE_ACCEPT" "T66_STRESS_RETIRE" "T66_STALLED_CLOSE"
+        ))))
 
 ;; Fill in placeholders with this run's paths, executable, and port.
 (def- fill-args ((args (list str)) (dir str) (exe str) (port i64) (acc (list str))) -> (list str)
@@ -1556,6 +1787,7 @@
     (let ((a (car args)))
       (fill-args (cdr args) dir exe port
         (cons (cond
+                ((equal a "@case") dir)
                 ((equal a "@dir") (cat dir "/data"))
                 ((equal a "@links") (cat dir "/links"))
                 ((equal a "@release") (cat dir "/release.txt"))
@@ -1565,18 +1797,27 @@
                 ((equal a "@memory-sampled") (cat dir "/memory-sampled.txt"))
                 ((equal a "@ports") (cat dir "/ports.txt"))
                 ((equal a "@ports-tried") (cat dir "/ports-tried.txt"))
+                ((equal a "@thread-file") (cat dir "/multicore.threads"))
                 ((equal a "@tcp-checkpoint") (cat dir "/tcp-checkpoint.txt"))
                 ((equal a "@tcp-sampled") (cat dir "/tcp-sampled.txt"))
                 (t a))
           acc)))))
+
+;; The watchdog must terminate the deliberately hung child at the recorded hang checkpoint.
+(def- check-mc-hang ((r LiveRun) (dir str) (width str)) -> LiveRun !ffi
+  (if (not (equal (LiveRun-note r) "")) r
+    (let* ((lines (s/split-lines (read-text-file (cat dir "/multicore.checkpoint"))))
+           (last-line (if (null lines) "" (nth (fx- (len lines) 1) lines))))
+      (if (and (s/starts-with last-line (cat "suite=pool T=" width " seed=1 "))
+               (s/ends-with last-line " step=hang")) r
+        (LiveRun-with-note r (cat "missing hang checkpoint: " last-line))))))
 
 ;; Prepare the directory, settings and any raw peer, then run one child.
 (def- run-case ((c LiveCase) (exe str) (dir str)) -> LiveRun (!io !fs !ffi)
   (new-dir dir)
   (new-dir (cat dir "/data"))
   (new-links (cat dir "/links"))
-  (apply-env (clean-env))
-  (apply-env (LiveCase-env c))
+  (apply-env (case-env c))
   (let* ((mode (LiveCase-mode c)) (peer (if (eq mode 'peer) (peer-listen) (cons -1 0)))
          (user (fill-args (LiveCase-args c) dir exe (cdr peer) nil)) (args (cons exe (if (null user) nil (cons "--" user))))
          (r (cond
@@ -1587,14 +1828,16 @@
               ((member mode '(stdin stdin-message stdin-many stdin-flood)) (run-stdin args dir (LiveCase-ms c) mode))
               (t (run-file args dir (LiveCase-ms c) (car peer) mode)))))
     (if (fx>= (car peer) 0) (wal-closesocket (car peer)) nil)
-    (LiveRun-with-cmd r (command-line args "\"" (strbuf-new 256)))))
+    (LiveRun-with-cmd (if (eq mode 'mc-hang) (check-mc-hang r dir (nth 2 user)) r) (command-line args "\"" (strbuf-new 256)))))
 
 ;; Settings of a case for its result line.
 (def- env-text ((env (list (pair str str))) (acc str)) -> str
   (if (null env) acc
-    (env-text (cdr env)
-      (if (equal (cdr (car env)) "") acc
-        (cat acc " " (bytes-ascii-downcase (sub (car (car env)) 10 (len (car (car env))))) "=" (cdr (car env)))))))
+    (let* ((name (car (car env))) (value (cdr (car env)))
+           (prefix (if (s/starts-with name "ALIEN_POOL_") 6 10)))
+      (env-text (cdr env)
+        (if (equal value "") acc
+          (cat acc " " (bytes-ascii-downcase (sub name prefix (len name))) "=" value))))))
 
 ;; True when env sets name, even to nothing.
 (def- env-has ((env (list (pair str str))) (name str)) -> bool
@@ -1613,9 +1856,9 @@
     (env-full (cdr env)
       (cat acc " " (car (car env)) "=" (if (equal (cdr (car env)) "") "<unset>" (cdr (car env)))))))
 
-;; What the child actually ran under: the case, plus the settings the runner cleared before it.
-(def- case-env-text ((c LiveCase)) -> str
-  (env-full (append (LiveCase-env c) (env-besides (clean-env) (LiveCase-env c))) ""))
+;; Build each child environment from defaults and this case's explicit overrides.
+(def- case-env ((c LiveCase)) -> (list (pair str str))
+  (append (LiveCase-env c) (env-besides (clean-env) (LiveCase-env c))))
 
 ;; Eight hex digits, which is how a Windows status is usually quoted. i counts the nibbles still to write.
 (def- hex-digits ((n i64) (i i64) (sb !strbuf)) -> str
@@ -1673,7 +1916,7 @@
 ;; what it last said on either stream.
 (def- failure-text ((c LiveCase) (r LiveRun)) -> str
   (cat "\n  command: " (LiveRun-cmd r)
-       "\n  environment:" (case-env-text c)
+       "\n  environment:" (env-full (case-env c) "")
        "\n  mode: " (str (LiveCase-mode c)) ", deadline " (str (LiveCase-ms c)) " ms, expected exit status "
        (str (LiveCase-code c))
        "\n  ended: " (status-text r)
@@ -1766,11 +2009,15 @@
      (print (cat "[FAIL] unlisted executable: " (car names)))
      (unlisted (cdr names) cs (fx+ n 1)))))
 
-;; Print each open item as a skip and count them.
-(def- print-open ((xs (list str)) (n i64)) -> i64 !io
-  (if (null xs) n
-    (progn (print (cat "[SKIP] not covered: " (car xs)))
-      (print-open (cdr xs) (fx+ n 1)))))
+;; Report coverage gaps that are outside the case table.
+(def- print-open ((xs (list str))) -> bool !io
+  (or (null xs)
+      (progn (print (cat "[NOTE] not covered: " (car xs)))
+        (print-open (cdr xs)))))
+
+;; Strict mode ignores only cases outside the user's filter and notes outside the case table.
+(def- selected-skips ((r LiveTally)) -> i64
+  (fx+ (fx- (LiveTally-skipped r) (LiveTally-filtered r)) (LiveTally-child r)))
 
 ;; Windows version from the shared page that every process maps at this fixed address. Version APIs answer
 ;; according to the caller's manifest, and this program has none.
@@ -1811,8 +2058,20 @@
 
 ;; Report completion and wait for the runner's last sample, as a memory case does.
 (def- memory-handshake ((rest (list str))) -> i64 !ffi
-  (wal-close (capture-file (nth 0 rest)))
-  (if (wait-file (nth 1 rest) 4000) 0 8))
+  (if (and (equal (release-child (nth 0 rest)) "") (wait-file (nth 1 rest) 4000)) 0 8))
+
+;; Keep a suspended OS-origin thread live throughout the census, then resume and join it.
+(def- system-thread-child ((path str)) -> i64 (!io !ffi)
+  (let* ((kernel (with-wide "kernel32.dll" (lambda ((w int)) (wal-loaded w))))
+         (entry (if (fx= kernel 0) 0 (wal-export kernel "Sleep")))
+         ;; CREATE_SUSPENDED holds the thread at the DLL entry point until the parent has sampled it.
+         (thread (if (fx= entry 0) 0 (wal-create-thread 0 0 entry 0 4 0))))
+    (if (fx= thread 0) 8
+      (let* ((observed (and (equal (release-child (cat path ".observe")) "")
+                            (wait-file (cat path ".ready") 4000) (fx= (wal-wait thread 0) 258)))
+             (joined (and (fx= (wal-resume-thread thread) 1) (fx= (wal-wait thread 10000) 0))))
+        (wal-close thread)
+        (if (and observed joined) (progn (print "child with system thread") 0) 8)))))
 
 ;; Touch one byte of every page of buf from i, so the pages are really in the working set.
 (def- touch-pages ((buf int) (i i64) (n i64)) -> i64 !ffi
@@ -1869,10 +2128,11 @@
         (and (not (eq (at r 0) 'ok)) (equal (at r 1) held) (thrown-binds (fx- n 1))))))
 
 ;; Ask for handle counts i to 4, with 64 refused binds before the last one. Without leak, 64 more binds then throw.
-(def- ask-counts ((ports str) (go str) (port i64) (leak bool) (i i64)) -> bool (!fs !try !ffi)
+(def- ask-counts ((ports str) (go str) (port i64) (leak bool) (i i64)) -> bool (!try !ffi)
   (or (fx> i 4)
       (and (or (fx< i 4) (and (refused-binds port leak 64) (or leak (thrown-binds 64))))
-           (progn (write-file (cat ports "." (str i)) "count") (wait-file (cat go "." (str i)) 4000))
+           (equal (release-child (cat ports "." (str i))) "")
+           (wait-file (cat go "." (str i)) 4000)
            (ask-counts ports go port leak (fx+ i 1)))))
 
 ;; Publish two ports that no attack can take, and then have the open handles counted.
@@ -1928,6 +2188,7 @@
     ((equal kind "cr-fail") (print "ok\nfoo\r[FAIL] forged") 0)
     ((equal kind "err-fail") (print "child err fail") (print-err "diagnostic\r[FAIL] additional failure") 0)
     ((equal kind "err-skip") (print "child err skip") (print-err "diagnostic\r[SKIP] undeclared") 0)
+    ((equal kind "stock") (system-thread-child (nth 1 rest)))
     ((equal kind "memory")
      (let ((code (memory-handshake rest))) (if (fx= code 0) (print "child memory") nil) code))
     ;; Stay small for a third of a second, then take 96 MiB in the last moments before reporting completion.
@@ -1950,7 +2211,7 @@
     ((equal kind "hang") (print "child hang") (wal-sleep 60000) 0)
     ((equal kind "stall")
      (print (repeat-to "x" 3000))
-     (wal-close (capture-file (list-head-or rest "")))
+     (check-that "self-check: cannot publish stall marker" (equal (release-child (list-head-or rest "")) ""))
      (print "child stall")
      0)
     ((equal kind "good-print")
@@ -1985,9 +2246,9 @@
                   (make-LiveTally p f sk ran cet filtered 0)))
          (strict (make-LiveCase "strict" "x.exe" nil (sched 2 0 0 0) 1000 0 "" "" 'cet 0))
          (demo (make-LiveCase "demo" "x.exe" '("a") (sched 3 0 0 0) 1000 0 "" "" 'plain 0))
-         (stopped (lambda ((note str)) -> LiveRun (make-LiveRun 'unstarted 0 "" "" 0 0 "off" note 0 "" "")))
+         (stopped (lambda ((note str)) -> LiveRun (make-LiveRun 'unstarted 0 "" "" 0 0 "off" note 0 "" "" 0)))
          (run (make-LiveRun 'exit 3221225477 (numbered-lines 0 55 "") (cat "bad" (bytes-byte 0) "x\nlast\n")
-                12 3 "off" "" 0 "\"x.exe\" -- a" ""))
+                12 3 "off" "" 0 "\"x.exe\" -- a" "" 0))
          (text (failure-text demo run)))
     (check-that "self-check accounting: a full table passes" (suite-ok (tally 3 0 0 3 0 0) 3 0))
     (check-that "self-check accounting: the strict shadow stack skip passes" (suite-ok (tally 2 0 1 2 1 0) 3 0))
@@ -1999,6 +2260,10 @@
       (not (suite-ok (tally 3 0 0 2 0 0) 3 0)))
     (check-that "self-check accounting: a missing executable fails" (not (suite-ok (tally 2 1 0 2 0 0) 3 0)))
     (check-that "self-check accounting: an unlisted executable fails" (not (suite-ok (tally 3 0 0 3 0 0) 3 1)))
+    (check-that "self-check strict skips ignore the filter but count CET and child skips"
+      (and (fx= (selected-skips (tally 1 0 2 1 0 2)) 0)
+           (fx= (selected-skips (tally 1 0 2 1 1 1)) 1)
+           (fx= (selected-skips (make-LiveTally 1 0 0 1 0 0 1)) 1)))
     (check-that "self-check accounting: an empty selection proves nothing" (not (suite-ok (tally 0 0 3 0 0 3) 3 0)))
     (check-that "self-check skip: the exact notice" (cet-skip-p strict (stopped (cet-skip-note)) nil))
     (check-that "self-check skip: --require-cet" (not (cet-skip-p strict (stopped (cet-skip-note)) t)))
@@ -2016,6 +2281,20 @@
     (check-that "self-check failure report: command and settings"
       (and (has-sub text "command: \"x.exe\" -- a") (has-sub text "ALIEN_ACR_WORKERS=3")
            (has-sub text "ALIEN_ACR_MAX_MBOX=<unset>")))
+    (check-that "self-check multicore settings clear prior budget, nursery and seed"
+      (let ((env (case-env (multicore-case "pool" "" "" "acr" 4 "" ""))))
+        (and (member (cons "ALIEN_ACR_WORKERS" "4") env)
+             (member (cons "ALIEN_ACR_BUDGET" "") env)
+             (member (cons "ALIEN_ACR_NURSERY_KB" "") env)
+             (member (cons "ALIEN_ACR_SIM_SEED" "") env))))
+    (check-that "self-check multicore settings clear prior QoS and node settings"
+      (let ((env (case-env (multicore-case "pool" "" "" "acr" 4 "" ""))))
+        (and (member (cons "ALIEN_ACR_RT_QOS" "") env)
+             (member (cons "ALIEN_ACR_PIN_WORKERS" "") env)
+             (member (cons "ALIEN_ACR_HEAP_QUOTA_KB" "") env)
+             (member (cons "ALIEN_ACR_MBOX_WATERMARK" "") env)
+             (member (cons "ALIEN_NODE_BIND" "") env)
+             (member (cons "ALIEN_NODE_COOKIE" "") env))))
     (check-that "self-check failure report: status both ways"
       (has-sub text "exit status 3221225477 (0xC0000005)"))
     (check-that "self-check failure report: the last forty lines only"
@@ -2044,7 +2323,7 @@
                   (pairp (refused-skips (make-LiveCase name "x.exe" (list "p" "g" answer) nil 1000 0 "" "" 'ports 0)
                            (list line)))))
          (skip "[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port")
-         (opts (parse-options '("--require-takeover" "--only" "winsock") "" nil nil)))
+         (opts (parse-options '("--require-takeover" "--only" "winsock") (make-LiveOpts "" nil nil nil nil))))
     (check-that "self-check bind: success is a takeover, whatever error an earlier call left"
       (eq (state 0 10048) 'bound))
     (check-that "self-check bind: a port in use is a refusal"
@@ -2156,18 +2435,28 @@
     ;; can tell that the empty table is no released socket.
     (self-case exe root 35 (mk "tcp exit during the reading" '("tcp-leak" "@tcp-checkpoint" "@tcp-sampled") 20000
       "child tcp\n" 'tcp-exit 0) "tcp child ended while the runner read the native TCP table")
+    (self-case exe root 36 (mk "system thread excluded after a forced snapshot failure" '("stock" "1" "@thread-file") 20000
+      "child with system thread\n" 'mc-threads-retry 0) "")
+    (self-case exe root 37 (mk "missing image thread" '("stock" "2" "@thread-file") 20000
+      "child with system thread\n" 'mc-threads 0) "live Windows thread count: 1, expected 2")
+    (self-case exe root 38 (mk "extra image thread" '("stock" "0" "@thread-file") 20000
+      "child with system thread\n" 'mc-threads 0) "live Windows thread count: 1, expected 0")
     (self-pure)
+    (print "[NOTE] self-pure (including QoS environment resets)")
     (self-ports)
-    (print "[PASS] runner self-check (36 children)")
-    36))
+    (print "[PASS] runner self-check (39 children)")
+    39))
 
 ;; Read the options after the stage directory. Unknown ones fail instead of silently running a different selection.
-(def- parse-options ((av (list str)) (only str) (need-cet bool) (need-takeover bool)) -> LiveOpts
+(def- parse-options ((av (list str)) (opts LiveOpts)) -> LiveOpts
   (cond
-    ((null av) (make-LiveOpts only need-cet need-takeover))
-    ((equal (car av) "--require-cet") (parse-options (cdr av) only t need-takeover))
-    ((equal (car av) "--require-takeover") (parse-options (cdr av) only need-cet t))
-    ((and (equal (car av) "--only") (pairp (cdr av))) (parse-options (cdr (cdr av)) (nth 1 av) need-cet need-takeover))
+    ((null av) opts)
+    ((equal (car av) "--require-cet") (parse-options (cdr av) (LiveOpts-with-need-cet opts t)))
+    ((equal (car av) "--require-takeover") (parse-options (cdr av) (LiveOpts-with-need-takeover opts t)))
+    ((equal (car av) "--multicore") (parse-options (cdr av) (LiveOpts-with-multicore opts t)))
+    ((equal (car av) "--no-skip") (parse-options (cdr av) (LiveOpts-with-no-skip opts t)))
+    ((and (equal (car av) "--only") (pairp (cdr av)))
+     (parse-options (cdr (cdr av)) (LiveOpts-with-only opts (nth 1 av))))
     (t (error (cat "win64_acr_live: unknown option " (car av))))))
 
 ;; Run the self-check, the directory scan and every case, then print the one line the workflow reads. An unlisted
@@ -2178,18 +2467,24 @@
   ;; log as a child that printed its result and then did not exit, with the status that named the fault lost.
   (wal-error-mode 32771)
   (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path))
-         (takeover (takeover-answer (takeover-control) (wine-p) (LiveOpts-need-takeover opts)))
-         (cs (append (port-cases takeover) (append (injected-cases) (append (shared-cases) (reactor-cases)))))
+         (mc (multicore-cases))
+         (takeover (if (LiveOpts-multicore opts) "" (takeover-answer (takeover-control) (wine-p) (LiveOpts-need-takeover opts))))
+         (all (append (port-cases takeover) (injected-cases) (shared-cases) (reactor-cases) mc))
+         (cs (if (LiveOpts-multicore opts) mc all))
          (expected (length cs)))
     (print-summary stage root)
     (self-check exe root)
-    (let* ((extra (unlisted (exe-names stage) cs 0))
+    (if (LiveOpts-multicore opts) nil (print-open (open-evidence)))
+    (let* ((extra (unlisted (exe-names stage) all 0))
            (r (run-cases cs stage root (LiveOpts-only opts) (LiveOpts-need-cet opts) 0 (make-LiveTally 0 0 0 0 0 0 0)))
-           (open (print-open (open-evidence) 0)) (ok (suite-ok r expected extra)))
+           (skips (fx+ (LiveTally-skipped r) (LiveTally-child r)))
+           (strict-fail (and (LiveOpts-no-skip opts) (fx> (selected-skips r) 0)))
+           (ok (and (not strict-fail) (suite-ok r expected extra))))
+      (if strict-fail (print "[FAIL] --no-skip requires every selected check to run") nil)
       (print-accounting r expected)
       (print (cat (cond
                     ((not ok) "FAILED")
-                    ((fx> (fx+ (LiveTally-skipped r) (fx+ (LiveTally-child r) open)) 0) "PASSED-WITH-SKIPS")
+                    ((fx> skips 0) "PASSED-WITH-SKIPS")
                     (t "PASSED"))
                   " win64_acr_live: " (str (LiveTally-passed r)) " passed, " (str (LiveTally-failed r))
                   " failed, " (str (LiveTally-skipped r)) " skipped, " (str expected) " expected"))
@@ -2199,6 +2494,6 @@
 (def xa-cli-main () -> i64 (!io !fs !try !ffi)
   (let ((av (cli-args)))
     (cond
-      ((null av) (error "win64_acr_live: expected -- <directory> [--only <text>] [--require-cet] [--require-takeover]"))
+      ((null av) (error "win64_acr_live: expected -- <directory> [--only <text>] [--require-cet] [--require-takeover] [--multicore] [--no-skip]"))
       ((equal (car av) "--child") (self-child (list-head-or (cdr av) "") (if (pairp (cdr av)) (cdr (cdr av)) nil)))
-      (t (run-suite (slashes (car av) "\\" "/") (parse-options (cdr av) "" nil nil))))))
+      (t (run-suite (slashes (car av) "\\" "/") (parse-options (cdr av) (make-LiveOpts "" nil nil nil nil)))))))

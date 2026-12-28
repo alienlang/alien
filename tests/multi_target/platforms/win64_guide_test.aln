@@ -634,12 +634,12 @@
                       "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
-                        "0d24e308d32d3abcc57d40f8e7bd32d09e2024c49bda187805ea70cf19eaafa9")))
+                        "e960c6f799feb3d2e4bf476f8ed2b53bd03e17671a52e03f06bb298eed4ff785")))
          (acr-link (first-problem
                      (list acr-matrix
                            (pin-problem acr
                              (list "native" "Link with the x64 Windows SDK" "cmd"
-                               "f328d9cb0c9547d3288c4f8bdfab574d2fd56faff9878e263cffb2d571165e43")))))
+                               "93d8465523b6061ba168da1960b3aff9769fe0717dc2bbba02cd64fd60d30b67")))))
          (acr-run (pin-problem acr
                     (list "native" "Run the live suite" "pwsh"
                       "eee8a0d1343482ce9fd622c39faa7812066f9cb071523a422cc0657395642cb0")))
