@@ -1,0 +1,53 @@
+;;; tests/media/sdk_c_driver/support_mods/abi_fixtures_guarded.aln -- Guarded PNG and VP8 image fixtures for the SDK driver.
+
+(module sdk_c_driver.support_mods.abi_fixtures_guarded
+  (export tiny-png guarded-copy b-guarded-free tiny-vp8)
+  (import sdk_c_driver.support_mods.constants :only (png-n))
+  (import sdk_c_driver.support_mods.heap :only (chk free-all hex-buf))
+  (extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+
+  ;; Minimal valid 1x1 RGBA8 PNG (70 bytes), placed immediately before the no-access guard.
+  (def tiny-png () -> int (!io !ffi)
+    (let* ((h (tiny-png-heap)) (g (guarded-copy h (png-n))))
+      (free-all (list h))
+      g))
+
+  ;; 64 KiB writable followed by a 257 MiB no-access reservation for every oversized span.
+  (def- guarded-length () -> i64 269549568)
+
+  ;; Host MAP_PRIVATE | MAP_ANON flags (verified against <sys/mman.h> by sdk-c-check-header).
+  (def- mmap-flags () -> i64 !ffi (ffi-read-i32 (ctx-ptr-get) 252))
+
+  ;; Host PROT_READ | PROT_WRITE flags (verified against <sys/mman.h> by sdk-c-check-header).
+  (def- prot-rw () -> i64 3)
+
+  ;; Copy src to the writable tail so out-parameters cannot alias claimed input spans.
+  (def guarded-copy ((src int) (n int)) -> int (!io !ffi)
+    (chk (and (> n 0) (<= n 65536)) "guarded fixture length")
+    (let ((base (c-mmap 0 (guarded-length) 0 (mmap-flags) -1 0)))
+      (chk (not (= base 18446744073709551615)) "mmap fixture data")
+      (if (not (= (c-mprotect base 65536 (prot-rw)) 0))
+        (progn (c-munmap base (guarded-length)) (chk nil "mprotect fixture data"))
+        nil)
+      (let ((g (ffi-ptr-add base (- 65536 n))))
+        (ffi-memcpy g src n)
+        g)))
+
+  ;; Recover the page-aligned base from the fixture tail and release the entire reservation.
+  (def b-guarded-free ((g int) (n int)) -> i64 (!io !ffi)
+    (chk (= (c-munmap (ffi-ptr-add g (- n 65536)) (guarded-length)) 0) "munmap fixture data"))
+
+  ;; Heap copy of the 70-byte PNG fixture.
+  (def- tiny-png-heap () -> int (!io !ffi)
+    (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000100000001" "08060000001f15c489000000"
+                  "0d49444154789c63f8cfc0f0" "1f00050001ff89993d1d0000" "000049454e44ae426082") (png-n)))
+
+  ;; Minimal valid 3x3 VP8 WebP (90 bytes, Wave 8 parity fixture).
+  (def tiny-vp8 () -> int (!io !ffi)
+    (hex-buf (cat "524946465200000057454250" "56503820460000005002009d" "012a0300030001103425a402"
+                  "744c807e8001d9b75b180000" "fef93d25b1a3740af900c624" "27cf8f529d0df27503754082"
+                  "82af5570bf5e0dfa8a8e9c6f" "ad872a000000") 90))
+)
