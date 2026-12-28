@@ -5,10 +5,7 @@
 ;;; and `.rela.text` with `R_X86_64_PC32`), plus a baseline-SSE2 dispatcher/wrapper mode allowing
 ;;; an optional 4-byte `SHT_NOBITS` `.bss` probe cache and declared external `<p>_{x64,c11}_*` refs.
 (module audio_rt.x64_obj_elf
-  (export
-    EM-X86-64
-    SEC-TEXT SEC-RODATA SEC-BSS
-    R-X86-64-PC32 R-X86-64-PLT32
+  (export EM-X86-64 SEC-TEXT SEC-RODATA SEC-BSS R-X86-64-PC32 R-X86-64-PLT32
     ObjSym make-objsym objsym-name objsym-sec objsym-offset objsym-size objsym-exported
     ObjReloc make-objreloc objreloc-offset objreloc-sym objreloc-rtype objreloc-addend
     split-syms emit-x64-elf64-reloc emit-x64-elf64-disp)
@@ -38,51 +35,41 @@
   (def- MAX-OBJ-BYTES () -> i64 33554432)
 
   ;; Symbol descriptor for x86-64 ELF64 output.
-  (struct ObjSym
-    (name str)
-    (sec i64)
-    (offset i64)
-    (size i64)
-    (exported bool))
+  (struct ObjSym (name str) (sec i64) (offset i64) (size i64) (exported bool))
 
   ;; Relocation record targeting a symbol at `.text` byte offset `offset`.
-  (struct ObjReloc
-    (offset i64)
-    (sym str)
-    (rtype i64)
-    (addend i64))
+  (struct ObjReloc (offset i64) (sym str) (rtype i64) (addend i64))
+
+  ;; `x` threaded as the first argument through each step in turn.
+  (def- thread-steps (x steps)
+    (if (null steps) x (thread-steps (cons (car (car steps)) (cons x (cdr (car steps)))) (cdr steps))))
+
+  ;; Emit fields in file order without naming every intermediate affine buffer; expands to nested calls.
+  (defmacro emit-seq (x &rest steps) (thread-steps x steps))
 
   ;; ---- Symbol & relocation validation (O(n log n) / O(n) with exact diagnostic parity) ----
 
   ;; Check symbol names for validity and duplicates in O(n).
   (def- dup-sym-p ((syms (list ObjSym)) (seen (map str bool))) -> (? str)
-    (if (null syms) nil
-      (let ((nm (objsym-name (car syms))))
-        (cond
+    (if (null syms) nil (let ((nm (objsym-name (car syms)))) (cond
           ((not (oc/valid-sym-name-p nm)) (cat "invalid symbol name: " nm))
           ((map-has seen nm) (cat "duplicate symbol name: " nm))
           (t (dup-sym-p (cdr syms) (map-put seen nm t)))))))
 
   ;; Build indexed `SymSpan` list in declaration order for strictly O(n log n) overlap detection.
   (def- syms-to-spans ((syms (list ObjSym)) (idx i64) (acc (list oc/SymSpan))) -> (list oc/SymSpan)
-    (if (null syms) (reverse acc)
-      (let ((s (car syms)))
+    (if (null syms) (reverse acc) (let ((s (car syms)))
         (syms-to-spans (cdr syms) (fx+ idx 1)
                        (cons (oc/make-symspan idx (objsym-name s) (objsym-sec s) (objsym-offset s) (objsym-size s)) acc)))))
 
   ;; Validate every symbol's section, bounds, positive size, and visibility tier.
   (def- check-syms-bounds ((syms (list ObjSym)) (tlen i64) (rlen i64) (blen i64)) -> (? str)
-    (if (null syms) nil
-      (let* ((s (car syms))
-             (sec (objsym-sec s))
-             (off (objsym-offset s))
-             (sz (objsym-size s))
-             (lim (cond
+    (if (null syms) nil (let* ((s (car syms)) (sec (objsym-sec s))
+             (off (objsym-offset s)) (sz (objsym-size s)) (lim (cond
                     ((fx= sec (SEC-TEXT)) tlen)
                     ((fx= sec (SEC-RODATA)) rlen)
                     ((fx= sec (SEC-BSS)) blen)
-                    (t -1))))
-        (cond
+                    (t -1)))) (cond
           ((fx< lim 0) (cat "invalid symbol section for " (objsym-name s)))
           ((or (fx< off 0) (fx<= sz 0) (fx> off lim) (fx> sz (fx- lim off)))
            (cat "symbol out of section bounds or zero-sized: " (objsym-name s)))
@@ -95,26 +82,19 @@
   ;; Check pairwise non-overlap across already-bounds-checked symbols in strictly O(n log n).
   (def- check-syms-overlap ((syms (list ObjSym))) -> (? str)
     (if-some (pr (oc/first-overlap-names (syms-to-spans syms 0 nil)))
-      (cat "overlapping symbols in same section: " (car pr) " and " (cdr pr))
-      nil))
+      (cat "overlapping symbols in same section: " (car pr) " and " (cdr pr)) nil))
 
   ;; Check relocation bounds, uniqueness, type, and symbol presence in O(R).
   (def- check-relocs ((rels (list ObjReloc)) (tlen i64) (sym-idx (map str i64))
                       (allow-plt bool) (seen (map i64 bool))) -> (? str)
-    (if (null rels) nil
-      (let* ((r (car rels))
-             (off (objreloc-offset r))
-             (rt (objreloc-rtype r))
-             (nm (objreloc-sym r)))
-        (cond
+    (if (null rels) nil (let* ((r (car rels)) (off (objreloc-offset r))
+             (rt (objreloc-rtype r)) (nm (objreloc-sym r))) (cond
           ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)))
            (cat "relocation out of .text bounds at " (str off)))
-          ((map-has seen off)
-           (cat "duplicate relocation at offset " (str off)))
+          ((map-has seen off) (cat "duplicate relocation at offset " (str off)))
           ((not (or (fx= rt (R-X86-64-PC32)) (and allow-plt (fx= rt (R-X86-64-PLT32)))))
            (cat "unsupported x86-64 relocation type: " (str rt)))
-          ((null (map-get sym-idx nm))
-           (cat "relocation targets unknown symbol: " nm))
+          ((null (map-get sym-idx nm)) (cat "relocation targets unknown symbol: " nm))
           (t (check-relocs (cdr rels) tlen sym-idx allow-plt (map-put seen off t)))))))
 
   ;; ---- String-table and symbol-table construction ----
@@ -123,16 +103,14 @@
   (def split-syms ((syms (list ObjSym)) (locs (list ObjSym)) (glbs (list ObjSym))) -> (pair (list ObjSym) (list ObjSym))
     (cond
       ((null syms) (cons (reverse locs) (reverse glbs)))
-      ((objsym-exported (car syms))
-       (split-syms (cdr syms) locs (cons (car syms) glbs)))
+      ((objsym-exported (car syms)) (split-syms (cdr syms) locs (cons (car syms) glbs)))
       (t (split-syms (cdr syms) (cons (car syms) locs) glbs))))
 
   ;; Append NUL-terminated names from `names` to `!strbuf`, returning `(strtab . (name -> offset))`.
   (def- build-strtab-loop ((sb !strbuf) (names (list str)) (acc (map str i64))) -> (pair str (map str i64))
-    (if (null names) (cons (strbuf-to-str sb) acc)
-      (let* ((nm (car names))
+    (if (null names) (cons (strbuf-to-str sb) acc) (let* ((nm (car names))
              (off (strbuf-len sb))
-             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb nm) 0)))
+             ((sb1 !strbuf) (push-name! sb nm)))
         (build-strtab-loop sb1 (cdr names) (map-put acc nm off)))))
 
   ;; Extract symbol names from `ObjSym` list in order.
@@ -152,21 +130,14 @@
   ;; Emit one 24-byte `Elf64_Sym` entry.
   (def- push-elf-sym! ((sb !strbuf) (st-name i64) (st-info i64) (st-other i64)
                        (st-shndx i64) (st-val i64) (st-size i64)) -> !strbuf
-    (let* (((s1 !strbuf) (oc/push-u32! sb st-name))
-           ((s2 !strbuf) (strbuf-push-byte! s1 st-info))
-           ((s3 !strbuf) (strbuf-push-byte! s2 st-other))
-           ((s4 !strbuf) (oc/push-u16! s3 st-shndx))
-           ((s5 !strbuf) (oc/push-s64! s4 st-val)))
-      (oc/push-s64! s5 st-size)))
+    (emit-seq sb (oc/push-u32! st-name) (strbuf-push-byte! st-info) (strbuf-push-byte! st-other)
+              (oc/push-u16! st-shndx) (oc/push-s64! st-val) (oc/push-s64! st-size)))
 
   ;; Emit all defined `ObjSym` records into `.symtab`.
   (def- push-syms! ((sb !strbuf) (syms (list ObjSym)) (nm-offs (map str i64))
                     (sh-text i64) (sh-ro i64) (sh-bss i64)) -> !strbuf
-    (if (null syms) sb
-      (let* ((s (car syms))
-             (nm (objsym-name s))
-             (noff (or (map-get nm-offs nm) 0))
-             (sec (objsym-sec s))
+    (if (null syms) sb (let* ((s (car syms)) (nm (objsym-name s))
+             (noff (or (map-get nm-offs nm) 0)) (sec (objsym-sec s))
              (shndx (cond ((fx= sec (SEC-TEXT)) sh-text) ((fx= sec (SEC-RODATA)) sh-ro) (t sh-bss)))
              (stype (if (fx= sec (SEC-TEXT)) 2 1)) ;; STT_FUNC=2, STT_OBJECT=1
              (sbind (if (objsym-exported s) 1 0))   ;; STB_GLOBAL=1, STB_LOCAL=0
@@ -177,17 +148,14 @@
 
   ;; Emit `SHN_UNDEF` global external symbols into `.symtab` (dispatcher/wrapper mode only).
   (def- push-ext-syms! ((sb !strbuf) (exts (list str)) (nm-offs (map str i64))) -> !strbuf
-    (if (null exts) sb
-      (let* ((nm (car exts))
-             (noff (or (map-get nm-offs nm) 0))
+    (if (null exts) sb (let* ((nm (car exts)) (noff (or (map-get nm-offs nm) 0))
              ;; STB_GLOBAL=1, STT_NOTYPE=0 -> 0x10; STV_DEFAULT=0; SHN_UNDEF=0
              ((sb1 !strbuf) (push-elf-sym! sb noff 16 0 0 0 0)))
         (push-ext-syms! sb1 (cdr exts) nm-offs))))
 
   ;; Emit all 24-byte `Elf64_Rela` records into `.rela.text`.
   (def- push-relas! ((sb !strbuf) (rels (list ObjReloc)) (sym-idx (map str i64))) -> !strbuf
-    (if (null rels) sb
-      (let* ((r (car rels))
+    (if (null rels) sb (let* ((r (car rels))
              (si (or (map-get sym-idx (objreloc-sym r)) 0))
              (info (fxor (fxshl si 32) (fxand (objreloc-rtype r) 4294967295)))
              ((s1 !strbuf) (oc/push-s64! sb (objreloc-offset r)))
@@ -195,21 +163,15 @@
              ((s3 !strbuf) (oc/push-s64! s2 (objreloc-addend r))))
         (push-relas! s3 (cdr rels) sym-idx))))
 
-  ;; Emit one 64-byte `Elf64_Shdr` section header.
+  ;; Emit one 64-byte `Elf64_Shdr` section header (`sh_addr` is always 0 in `ET_REL`).
   (def- push-shdr! ((sb !strbuf) (sh-name i64) (sh-type i64) (sh-flags i64) (sh-off i64)
                     (sh-size i64) (sh-link i64) (sh-info i64) (sh-align i64) (sh-entsz i64)) -> !strbuf
-    (let* (((s1 !strbuf) (oc/push-u32! sb sh-name))
-           ((s2 !strbuf) (oc/push-u32! s1 sh-type))
-           ((s3 !strbuf) (oc/push-s64! s2 sh-flags))
-           ((s4 !strbuf) (oc/push-s64! s3 0)) ;; sh_addr = 0 in ET_REL
-           ((s5 !strbuf) (oc/push-s64! s4 sh-off))
-           ((s6 !strbuf) (oc/push-s64! s5 sh-size))
-           ((s7 !strbuf) (oc/push-u32! s6 sh-link))
-           ((s8 !strbuf) (oc/push-u32! s7 sh-info))
-           ((s9 !strbuf) (oc/push-s64! s8 sh-align)))
-      (oc/push-s64! s9 sh-entsz)))
+    (emit-seq sb (oc/push-u32! sh-name) (oc/push-u32! sh-type) (oc/push-s64! sh-flags) (oc/push-s64! 0)
+              (oc/push-s64! sh-off) (oc/push-s64! sh-size) (oc/push-u32! sh-link) (oc/push-u32! sh-info)
+              (oc/push-s64! sh-align) (oc/push-s64! sh-entsz)))
 
-  ;; Emit 64-byte ELF64 header for `ET_REL` `EM_X86_64`.
+  ;; Emit 64-byte ELF64 header for `ET_REL` `EM_X86_64`: class64, little-endian, current version,
+  ;; no program headers, 64-byte header and section headers.
   (def- push-ehdr! ((sb !strbuf) (shoff i64) (shnum i64) (shstrndx i64)) -> !strbuf
     (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 127) 69) 76) 70))
            ;; ELFCLASS64=2, ELFDATA2LSB=1, EV_CURRENT=1, ELFOSABI_NONE=0, pad[8]=0
@@ -226,34 +188,31 @@
            ((s11 !strbuf) (oc/push-u16! s10 0))         ;; e_phnum = 0
            ((s12 !strbuf) (oc/push-u16! s11 64))        ;; e_shentsize = 64
            ((s13 !strbuf) (oc/push-u16! s12 shnum)))    ;; e_shnum
-      (oc/push-u16! s13 shstrndx)))
+      (oc/push-u16! s13 shstrndx)))                     ;; e_shstrndx
+
+  ;; Append one NUL-terminated name.
+  (def- push-name! ((sb !strbuf) (nm str)) -> !strbuf (strbuf-push-byte! (strbuf-push-str! sb nm) 0))
 
   ;; Build `.shstrtab` bytes and section-name offset table for the chosen section configuration.
   (def- build-shstrtab ((has-bss bool) (has-rela bool)) -> (pair str (list i64))
     (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-new 128) 0))
            (o-text (strbuf-len sb0))
-           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb0 ".text") 0))
-           (o-ro (strbuf-len sb1))
-           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 ".rodata") 0))
+           ((sb1 !strbuf) (push-name! sb0 ".text")) (o-ro (strbuf-len sb1))
+           ((sb2 !strbuf) (push-name! sb1 ".rodata"))
            (o-bss (if has-bss (strbuf-len sb2) 0))
-           ((sb3 !strbuf) (if has-bss (strbuf-push-byte! (strbuf-push-str! sb2 ".bss") 0) sb2))
+           ((sb3 !strbuf) (if has-bss (push-name! sb2 ".bss") sb2))
            (o-gnu (strbuf-len sb3))
-           ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb3 ".note.GNU-stack") 0))
-           (o-sym (strbuf-len sb4))
-           ((sb5 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb4 ".symtab") 0))
-           (o-str (strbuf-len sb5))
-           ((sb6 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb5 ".strtab") 0))
-           (o-shs (strbuf-len sb6))
-           ((sb7 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb6 ".shstrtab") 0))
+           ((sb4 !strbuf) (push-name! sb3 ".note.GNU-stack")) (o-sym (strbuf-len sb4))
+           ((sb5 !strbuf) (push-name! sb4 ".symtab")) (o-str (strbuf-len sb5))
+           ((sb6 !strbuf) (push-name! sb5 ".strtab")) (o-shs (strbuf-len sb6))
+           ((sb7 !strbuf) (push-name! sb6 ".shstrtab"))
            (o-rel (if has-rela (strbuf-len sb7) 0))
-           ((sb8 !strbuf) (if has-rela (strbuf-push-byte! (strbuf-push-str! sb7 ".rela.text") 0) sb7)))
+           ((sb8 !strbuf) (if has-rela (push-name! sb7 ".rela.text") sb7)))
       (cons (strbuf-to-str sb8) (list o-text o-ro o-bss o-gnu o-sym o-str o-shs o-rel))))
 
   ;; Validate external symbol names for uniqueness and ASCII validity in O(n).
   (def- check-exts ((exts (list str)) (def-idx (map str i64)) (seen (map str bool))) -> (? str)
-    (if (null exts) nil
-      (let ((nm (car exts)))
-        (cond
+    (if (null exts) nil (let ((nm (car exts))) (cond
           ((not (oc/valid-sym-name-p nm)) (cat "invalid external symbol name: " nm))
           ((not (null (map-get def-idx nm))) (cat "external symbol also defined: " nm))
           ((map-has seen nm) (cat "duplicate external symbol: " nm))
@@ -263,57 +222,39 @@
   (def- emit-elf-core ((text str) (rodata str) (ro-align i64) (bss-size i64)
                        (syms (list ObjSym)) (exts (list str)) (rels (list ObjReloc))
                        (allow-plt bool)) -> (res/Result str str)
-    (let* ((tlen (len text))
-           (rlen (len rodata))
-           (has-bss (fx> bss-size 0))
-           (has-rela (not (null rels)))
-           (sp (split-syms syms nil nil))
-           (locs (car sp))
-           (glbs (cdr sp))
-           (first-glb (fx+ 1 (len locs)))
+    (let* ((tlen (len text)) (rlen (len rodata)) (has-bss (fx> bss-size 0))
+           (has-rela (not (null rels))) (sp (split-syms syms nil nil)) (locs (car sp))
+           (glbs (cdr sp)) (first-glb (fx+ 1 (len locs)))
            (sym-idx0 (index-syms locs 1 (map)))
            (sym-idx1 (index-syms glbs first-glb sym-idx0))
-           (sym-idx (index-exts exts (fx+ first-glb (len glbs)) sym-idx1))
-           (e0 (cond
+           (sym-idx (index-exts exts (fx+ first-glb (len glbs)) sym-idx1)) (e0 (cond
                  ((fx<= tlen 0) "empty .text section")
                  ((fx> (fx+ tlen rlen) (MAX-OBJ-BYTES)) "object payload exceeds 32 MiB budget")
                  ((or (not (oc/pow2-p ro-align)) (fx< ro-align 16) (fx> ro-align 4096))
                   "rodata alignment must be a power of two in [16, 4096]")
                  ((fx< bss-size 0) "negative .bss size")
-                 (t nil)))
-           (e1 (or e0 (dup-sym-p syms (map))))
+                 (t nil))) (e1 (or e0 (dup-sym-p syms (map))))
            (e2 (or e1 (check-syms-bounds syms tlen rlen bss-size)))
            (e3 (or e2 (check-syms-overlap syms)))
            (e4 (or e3 (check-exts exts sym-idx1 (map))))
            (e5 (or e4 (check-relocs rels tlen sym-idx allow-plt (map)))))
-      (if (not (null e5))
-        (res/Err (cat "x64_obj_elf: " e5))
-        (let* ((sh-text 1)
-               (sh-ro 2)
-               (sh-bss (if has-bss 3 0))
-               (sh-gnu (if has-bss 4 3))
-               (sh-sym (fx+ sh-gnu 1))
-               (sh-str (fx+ sh-sym 1))
-               (sh-shs (fx+ sh-str 1))
+      (if (not (null e5)) (res/Err (cat "x64_obj_elf: " e5)) (let* ((sh-text 1)
+               (sh-ro 2) (sh-bss (if has-bss 3 0)) (sh-gnu (if has-bss 4 3))
+               (sh-sym (fx+ sh-gnu 1)) (sh-str (fx+ sh-sym 1)) (sh-shs (fx+ sh-str 1))
                (sh-rel (if has-rela (fx+ sh-shs 1) 0))
                (shnum (if has-rela (fx+ sh-shs 2) (fx+ sh-shs 1)))
                ;; Build `.strtab`
                (all-nms (append (sym-names locs nil) (append (sym-names glbs nil) exts)))
                (st2 (build-strtab-loop (strbuf-push-byte! (strbuf-new 256) 0) all-nms (map)))
-               (strtab (car st2))
-               (nm-offs (cdr st2))
+               (strtab (car st2)) (nm-offs (cdr st2))
                ;; Build `.shstrtab`
-               (shsp (build-shstrtab has-bss has-rela))
-               (shstrtab (car shsp))
+               (shsp (build-shstrtab has-bss has-rela)) (shstrtab (car shsp))
                (shoffs (cdr shsp))
                ;; Compute section file offsets
-               (off-text 64)
-               (off-ro (oc/align-up (fx+ off-text tlen) ro-align))
-               (off-gnu (fx+ off-ro rlen))
-               (off-sym (oc/align-up off-gnu 8))
+               (off-text 64) (off-ro (oc/align-up (fx+ off-text tlen) ro-align))
+               (off-gnu (fx+ off-ro rlen)) (off-sym (oc/align-up off-gnu 8))
                (nsyms (fx+ first-glb (fx+ (len glbs) (len exts))))
-               (sz-sym (fx* nsyms 24))
-               (off-str (fx+ off-sym sz-sym))
+               (sz-sym (fx* nsyms 24)) (off-str (fx+ off-sym sz-sym))
                (off-shs (fx+ off-str (len strtab)))
                (off-rel (oc/align-up (fx+ off-shs (len shstrtab)) 8))
                (sz-rel (fx* (len rels) 24))
@@ -345,8 +286,7 @@
                ((h7 !strbuf) (push-shdr! h6 (nth 6 shoffs) 3 0 off-shs (len shstrtab) 0 0 1 0))
                ((h8 !strbuf) (if has-rela
                                (push-shdr! h7 (nth 7 shoffs) 4 64 off-rel sz-rel sh-sym sh-text 8 24)
-                               h7)))
-          (res/Ok (strbuf-to-str h8))))))
+                               h7))) (res/Ok (strbuf-to-str h8))))))
 
   ;; Emit a direct x86-64 ELF64 relocatable object (`ET_REL`, zero `UND`, zero `.bss`).
   (def emit-x64-elf64-reloc ((text str) (rodata str) (ro-align i64)

@@ -11,8 +11,7 @@
     ;; High-level AArch64 macro-instructions
     b-mov-u32 b-mov-u64 b-mov-f32 b-mov-f64 b-add-off b-load-sym
     b-ldr-mem b-str-mem b-ldr-fp-mem b-str-fp-mem
-    b-ldr-sp b-str-sp b-ldr-fp-sp b-str-fp-sp
-    b-sub-sp b-add-sp
+    b-ldr-sp b-str-sp b-ldr-fp-sp b-str-fp-sp b-sub-sp b-add-sp
     ;; Constant-pool (`.rodata` / `__TEXT,__const`) builder
     RoPool ro-new ro-add ro-add-tables ro-bytes ro-align ro-syms
     ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p ro-pack-u32s ro-pack-f32s ro-pack-vals)
@@ -37,21 +36,11 @@
   (def FX-CBNZ () -> i64 3)
 
   ;; Pending PC-relative branch fixup within a single function.
-  (struct Fixup
-    (off i64)
-    (kind i64)
-    (arg1 i64)
-    (arg2 i64)
-    (lbl i64))
+  (struct Fixup (off i64) (kind i64) (arg1 i64) (arg2 i64) (lbl i64))
 
   ;; Functional code buffer for emitting one AArch64 leaf function.
-  (struct A64Buf
-    (words (list i64))
-    (off i64)
-    (rels (list oe/ObjReloc))
-    (lbls (map i64 i64))
-    (fixups (list Fixup))
-    (next-lbl i64))
+  (struct A64Buf (words (list i64)) (off i64) (rels (list oe/ObjReloc))
+    (lbls (map i64 i64)) (fixups (list Fixup)) (next-lbl i64))
 
   ;; Create an empty `A64Buf`.
   (def buf-new () -> A64Buf (make-A64Buf nil 0 nil (map) nil 0))
@@ -69,47 +58,39 @@
     (if (null ws) b (buf-emit-all (buf-emit b (car ws)) (cdr ws))))
 
   ;; Allocate a fresh local label ID inside `b`, returning `(pair label-id updated-buf)`.
-  (def buf-new-lbl ((b A64Buf)) -> (pair i64 A64Buf)
-    (let ((id (A64Buf-next-lbl b)))
+  (def buf-new-lbl ((b A64Buf)) -> (pair i64 A64Buf) (let ((id (A64Buf-next-lbl b)))
       (cons id (A64Buf-with-next-lbl b (fx+ id 1)))))
 
   ;; Bind local label `id` to the current byte offset of `b`.
   (def buf-def-lbl ((b A64Buf) (id i64)) -> A64Buf
     (A64Buf-with-lbls b (map-put (A64Buf-lbls b) id (A64Buf-off b))))
 
-  ;; Emit an unconditional branch `b lbl` (placeholder patched at `buf-finish`).
-  (def buf-b ((b A64Buf) (lbl i64)) -> A64Buf
+  ;; Emit placeholder `w` and record a branch fixup of kind `k`, patched once `buf-finish` resolves `lbl`.
+  (def- buf-branch ((b A64Buf) (w i64) (k i64) (a1 i64) (a2 i64) (lbl i64)) -> A64Buf
     (let ((o (A64Buf-off b)))
-      (make-A64Buf (cons (enc/enc-b 0) (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
-                   (cons (make-Fixup o (FX-B) 0 0 lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+      (make-A64Buf (cons w (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
+                   (cons (make-Fixup o k a1 a2 lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+
+  ;; Emit an unconditional branch `b lbl` (placeholder patched at `buf-finish`).
+  (def buf-b ((b A64Buf) (lbl i64)) -> A64Buf (buf-branch b (enc/enc-b 0) (FX-B) 0 0 lbl))
 
   ;; Emit a conditional branch `b.<cc> lbl`.
   (def buf-bcond ((b A64Buf) (cc i64) (lbl i64)) -> A64Buf
-    (let ((o (A64Buf-off b)))
-      (make-A64Buf (cons (enc/enc-bcond cc 0) (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
-                   (cons (make-Fixup o (FX-BCOND) cc 0 lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+    (buf-branch b (enc/enc-bcond cc 0) (FX-BCOND) cc 0 lbl))
 
   ;; Emit `cbz rt, lbl` (`sf`: 0=W, 1=X).
   (def buf-cbz ((b A64Buf) (sf i64) (rt i64) (lbl i64)) -> A64Buf
-    (let ((o (A64Buf-off b)))
-      (make-A64Buf (cons (enc/enc-cbz sf rt 0) (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
-                   (cons (make-Fixup o (FX-CBZ) sf rt lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+    (buf-branch b (enc/enc-cbz sf rt 0) (FX-CBZ) sf rt lbl))
 
   ;; Emit `cbnz rt, lbl` (`sf`: 0=W, 1=X).
   (def buf-cbnz ((b A64Buf) (sf i64) (rt i64) (lbl i64)) -> A64Buf
-    (let ((o (A64Buf-off b)))
-      (make-A64Buf (cons (enc/enc-cbnz sf rt 0) (A64Buf-words b)) (fx+ o 4) (A64Buf-rels b) (A64Buf-lbls b)
-                   (cons (make-Fixup o (FX-CBNZ) sf rt lbl) (A64Buf-fixups b)) (A64Buf-next-lbl b))))
+    (buf-branch b (enc/enc-cbnz sf rt 0) (FX-CBNZ) sf rt lbl))
 
   ;; Build map `byte-off -> patched-word` from all pending branch fixups.
   (def- resolve-fixups ((fs (list Fixup)) (lbls (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null fs) acc
-      (let* ((f (car fs))
-             (fo (Fixup-off f))
+    (if (null fs) acc (let* ((f (car fs)) (fo (Fixup-off f))
              (to (or (map-get lbls (Fixup-lbl f)) (error (cat "a64_buf: undefined label " (str (Fixup-lbl f))))))
-             (wd (fx/ (fx- to fo) 4))
-             (k (Fixup-kind f))
-             (w (cond
+             (wd (fx/ (fx- to fo) 4)) (k (Fixup-kind f)) (w (cond
                   ((fx= k (FX-B)) (enc/enc-b wd))
                   ((fx= k (FX-BCOND)) (enc/enc-bcond (Fixup-arg1 f) wd))
                   ((fx= k (FX-CBZ)) (enc/enc-cbz (Fixup-arg1 f) (Fixup-arg2 f) wd))
@@ -118,15 +99,12 @@
 
   ;; Serialize ordered instruction list `ws` applying fixup overrides `pmap` into `!strbuf`.
   (def- emit-words-patched! ((sb !strbuf) (ws (list i64)) (off i64) (pmap (map i64 i64))) -> !strbuf
-    (if (null ws) sb
-      (let ((w (or (map-get pmap off) (car ws))))
+    (if (null ws) sb (let ((w (or (map-get pmap off) (car ws))))
         (emit-words-patched! (enc/emit-u32! sb w) (cdr ws) (fx+ off 4) pmap))))
 
   ;; Shift relocation offsets by `base-off` (function's start inside module `.text`).
   (def- shift-rels ((rs (list oe/ObjReloc)) (base-off i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (if (null rs) (reverse acc)
-      (let ((r (car rs)))
-        (shift-rels (cdr rs) base-off
+    (if (null rs) (reverse acc) (let ((r (car rs))) (shift-rels (cdr rs) base-off
                     (cons (oe/make-objreloc (fx+ base-off (oe/objreloc-offset r))
                                             (oe/objreloc-sym r) (oe/objreloc-rtype r) (oe/objreloc-addend r))
                           acc)))))
@@ -145,26 +123,21 @@
   ;; `sf=0` writes `wd` (zero-extending to 64 bits); `sf=1` writes `xd`.
   ;; Uses a single `movz rd, #hi, lsl #16` when the low 16 bits are zero (covers 1.0f, 2.0f, 0.5f, 0x0D800000, etc.).
   (def b-mov-u32 ((b A64Buf) (sf i64) (rd i64) (u i64)) -> A64Buf
-    (let* ((u32 (fxand u 4294967295))
-           (lo (fxand u32 65535))
-           (hi (fxand (fxshr u32 16) 65535)))
-      (cond
+    (let* ((u32 (fxand u 4294967295)) (lo (fxand u32 65535))
+           (hi (fxand (fxshr u32 16) 65535))) (cond
         ((and (fx= lo 0) (not (fx= hi 0))) (buf-emit b (enc/enc-movz sf rd hi 1)))
         ((fx= hi 0) (buf-emit b (enc/enc-movz sf rd lo 0)))
         (t (buf-emit (buf-emit b (enc/enc-movz sf rd lo 0)) (enc/enc-movk sf rd hi 1))))))
 
   ;; Emit one 16-bit chunk of a 64-bit immediate, using `movz` on the first emitted chunk and `movk` thereafter.
   (def- emit-u64-half ((b A64Buf) (xd i64) (val i64) (hw i64) (started bool)) -> (pair A64Buf bool)
-    (if (fx= val 0)
-      (cons b started)
+    (if (fx= val 0) (cons b started)
       (cons (buf-emit b (if started (enc/enc-movk 1 xd val hw) (enc/enc-movz 1 xd val hw))) t)))
 
   ;; Load 64-bit constant given as two 32-bit halves `(lo32, hi32)` into 64-bit `xd`.
   (def b-mov-u64 ((b A64Buf) (xd i64) (lo32 i64) (hi32 i64)) -> A64Buf
-    (let* ((l0 (fxand lo32 65535))
-           (l1 (fxand (fxshr lo32 16) 65535))
-           (h0 (fxand hi32 65535))
-           (h1 (fxand (fxshr hi32 16) 65535))
+    (let* ((l0 (fxand lo32 65535)) (l1 (fxand (fxshr lo32 16) 65535))
+           (h0 (fxand hi32 65535)) (h1 (fxand (fxshr hi32 16) 65535))
            (r0 (emit-u64-half b xd l0 0 nil))
            (r1 (emit-u64-half (car r0) xd l1 1 (cdr r0)))
            (r2 (emit-u64-half (car r1) xd h0 2 (cdr r1)))
@@ -176,76 +149,59 @@
   (def b-mov-f32 ((b A64Buf) (sd i64) (wtmp i64) (bits i64)) -> A64Buf
     (if (fx= (fxand bits 4294967295) 0)
       (buf-emit b (enc/enc-fmov-w-to-s sd (enc/REG-ZR)))
-      (let ((im (enc/f32-to-imm8 bits)))
-        (if (fx>= im 0)
+      (let ((im (enc/f32-to-imm8 bits))) (if (fx>= im 0)
           (buf-emit b (enc/enc-fmov-s-imm sd im))
           (buf-emit (b-mov-u32 b 0 wtmp bits) (enc/enc-fmov-w-to-s sd wtmp))))))
 
   ;; Load binary64 `f64` value `x` into FP D register `dd` using scratch GPR `xtmp`.
   (def b-mov-f64 ((b A64Buf) (dd i64) (xtmp i64) (x f64)) -> A64Buf
-    (let* ((pr (pc/u64-halves (fe/f64-bits-u x)))
-           (lo (car pr))
-           (hi (cdr pr)))
-      (if (and (fx= lo 0) (fx= hi 0))
-        (buf-emit b (enc/enc-fmov-x-to-d dd (enc/REG-ZR)))
+    (let* ((pr (pc/u64-halves (fe/f64-bits-u x))) (lo (car pr)) (hi (cdr pr)))
+      (if (and (fx= lo 0) (fx= hi 0)) (buf-emit b (enc/enc-fmov-x-to-d dd (enc/REG-ZR)))
         (buf-emit (b-mov-u64 b xtmp lo hi) (enc/enc-fmov-x-to-d dd xtmp)))))
 
   ;; Compute `xd = xn + off` (`0 <= off < 2^32`, 64-bit, supports `REG-SP` in `xn`/`xd`).
   ;; Fails closed on negative/overflow `off`, `xtmp == xn`, or `(xn == REG-SP && xd == xtmp)` when `off > 16 MiB`.
-  (def b-add-off ((b A64Buf) (xd i64) (xn i64) (off i64) (xtmp i64)) -> A64Buf
-    (cond
+  (def b-add-off ((b A64Buf) (xd i64) (xn i64) (off i64) (xtmp i64)) -> A64Buf (cond
       ((or (fx< off 0) (fx>= off 4294967296))
        (error (cat "a64_buf: b-add-off offset out of [0, 2^32): " (str off))))
-      ((fx= off 0)
-       (cond
+      ((fx= off 0) (cond
          ((fx= xd xn) b)
          ((or (fx= xd (enc/REG-SP)) (fx= xn (enc/REG-SP)))
           (buf-emit b (enc/enc-add-imm 1 xd xn 0 0)))
          (t (buf-emit b (enc/enc-orr-reg 1 xd (enc/REG-ZR) xn)))))
-      ((fx<= off 4095)
-       (buf-emit b (enc/enc-add-imm 1 xd xn off 0)))
-      ((fx<= off 16777215)
-       (let* ((hi (fxshr off 12))
-              (lo (fxand off 4095))
+      ((fx<= off 4095) (buf-emit b (enc/enc-add-imm 1 xd xn off 0)))
+      ((fx<= off 16777215) (let* ((hi (fxshr off 12)) (lo (fxand off 4095))
               (b1 (buf-emit b (enc/enc-add-imm 1 xd xn hi 1))))
          (if (fx= lo 0) b1 (buf-emit b1 (enc/enc-add-imm 1 xd xd lo 0)))))
       ((or (fx= xtmp xn) (fx= xtmp (enc/REG-ZR)) (fx= xtmp (enc/REG-SP))
            (and (fx= xn (enc/REG-SP)) (fx= xd xtmp)))
        (error "a64_buf: b-add-off large offset requires valid scratch GPR xtmp distinct from xn/xd(SP)/ZR/SP"))
-      (t
-       (let* ((b1 (b-mov-u32 b 1 xtmp off))
-              (b2 (if (fx= xn (enc/REG-SP))
+      (t (let* ((b1 (b-mov-u32 b 1 xtmp off)) (b2 (if (fx= xn (enc/REG-SP))
                     (buf-emit (buf-emit b1 (enc/enc-add-imm 1 xd (enc/REG-SP) 0 0)) (enc/enc-add-reg 1 xd xd xtmp))
-                    (buf-emit b1 (enc/enc-add-reg 1 xd xn xtmp)))))
-         b2))))
+                    (buf-emit b1 (enc/enc-add-reg 1 xd xn xtmp))))) b2))))
+
+  ;; One `sp` immediate instruction, subtracting when `sub-p`.
+  (def- sp-word ((sub-p bool) (imm i64) (sh i64)) -> i64
+    (if sub-p (enc/enc-sub-imm 1 (enc/REG-SP) (enc/REG-SP) imm sh)
+      (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) imm sh)))
+
+  ;; Emit `sp = sp +/- bytes` (16-byte aligned, `0 <= bytes <= 16777200`); `what` names the caller in errors.
+  (def- sp-imm ((b A64Buf) (sub-p bool) (what str) (bytes i64)) -> A64Buf (cond
+        ((or (fx< bytes 0) (fx> bytes 16777200) (not (fx= (fxand bytes 15) 0)))
+         (error (cat "a64_buf: " what " invalid size: " (str bytes))))
+        ((fx= bytes 0) b)
+        ((fx<= bytes 4095) (buf-emit b (sp-word sub-p bytes 0)))
+        (t (let* ((hi (fxshr bytes 12)) (lo (fxand bytes 4095)) (b1 (buf-emit b (sp-word sub-p hi 1))))
+             (if (fx= lo 0) b1 (buf-emit b1 (sp-word sub-p lo 0)))))))
 
   ;; Emit `sp = sp - bytes` (16-byte aligned, `0 <= bytes <= 16777200`).
-  (def b-sub-sp ((b A64Buf) (bytes i64)) -> A64Buf
-    (cond
-      ((or (fx< bytes 0) (fx> bytes 16777200) (not (fx= (fxand bytes 15) 0)))
-       (error (cat "a64_buf: b-sub-sp invalid size: " (str bytes))))
-      ((fx= bytes 0) b)
-      ((fx<= bytes 4095) (buf-emit b (enc/enc-sub-imm 1 (enc/REG-SP) (enc/REG-SP) bytes 0)))
-      (t (let* ((hi (fxshr bytes 12))
-                (lo (fxand bytes 4095))
-                (b1 (buf-emit b (enc/enc-sub-imm 1 (enc/REG-SP) (enc/REG-SP) hi 1))))
-           (if (fx= lo 0) b1 (buf-emit b1 (enc/enc-sub-imm 1 (enc/REG-SP) (enc/REG-SP) lo 0)))))))
+  (def b-sub-sp ((b A64Buf) (bytes i64)) -> A64Buf (sp-imm b t "b-sub-sp" bytes))
 
   ;; Emit `sp = sp + bytes` (16-byte aligned, `0 <= bytes <= 16777200`).
-  (def b-add-sp ((b A64Buf) (bytes i64)) -> A64Buf
-    (cond
-      ((or (fx< bytes 0) (fx> bytes 16777200) (not (fx= (fxand bytes 15) 0)))
-       (error (cat "a64_buf: b-add-sp invalid size: " (str bytes))))
-      ((fx= bytes 0) b)
-      ((fx<= bytes 4095) (buf-emit b (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) bytes 0)))
-      (t (let* ((hi (fxshr bytes 12))
-                (lo (fxand bytes 4095))
-                (b1 (buf-emit b (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) hi 1))))
-           (if (fx= lo 0) b1 (buf-emit b1 (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) lo 0)))))))
+  (def b-add-sp ((b A64Buf) (bytes i64)) -> A64Buf (sp-imm b nil "b-add-sp" bytes))
 
   ;; Emit adjacent `adrp xd, #0; add xd, xd, #0` + matching ELF/Mach-O zero-addend relocations targeting `sym`.
-  (def b-load-sym ((b A64Buf) (xd i64) (sym str)) -> A64Buf
-    (let* ((o0 (A64Buf-off b))
+  (def b-load-sym ((b A64Buf) (xd i64) (sym str)) -> A64Buf (let* ((o0 (A64Buf-off b))
            (o1 (fx+ o0 4))
            (b1 (buf-emit (buf-emit b (enc/enc-adrp xd 0)) (enc/enc-add-imm 1 xd xd 0 0)))
            (r0 (oe/make-objreloc o0 sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0))
@@ -254,32 +210,28 @@
 
   ;; Load GPR `rt` (`sf`: 0=32-bit, 1=64-bit) from `[base + off]`, using `xtmp` when `off` exceeds uimm12 range.
   (def b-ldr-mem ((b A64Buf) (sf i64) (rt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
-    (let ((lim (if (fx= sf 1) 32760 16380))
-          (al (if (fx= sf 1) 7 3)))
+    (let ((lim (if (fx= sf 1) 32760 16380)) (al (if (fx= sf 1) 7 3)))
       (if (and (fx>= off 0) (fx<= off lim) (fx= (fxand off al) 0))
         (buf-emit b (enc/enc-ldr-imm sf rt base off))
         (buf-emit (b-add-off b xtmp base off xtmp) (enc/enc-ldr-imm sf rt xtmp 0)))))
 
   ;; Store GPR `rt` (`sf`: 0=32-bit, 1=64-bit) to `[base + off]`, using `xtmp` when `off` exceeds uimm12 range.
   (def b-str-mem ((b A64Buf) (sf i64) (rt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
-    (let ((lim (if (fx= sf 1) 32760 16380))
-          (al (if (fx= sf 1) 7 3)))
+    (let ((lim (if (fx= sf 1) 32760 16380)) (al (if (fx= sf 1) 7 3)))
       (if (and (fx>= off 0) (fx<= off lim) (fx= (fxand off al) 0))
         (buf-emit b (enc/enc-str-imm sf rt base off))
         (buf-emit (b-add-off b xtmp base off xtmp) (enc/enc-str-imm sf rt xtmp 0)))))
 
   ;; Load FP/SIMD register `vt` (`bytes` in `{4, 8, 16}`) from `[base + off]`, using `xtmp` if needed.
   (def b-ldr-fp-mem ((b A64Buf) (bytes i64) (vt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
-    (let ((lim (fx* 4095 bytes))
-          (al (fx- bytes 1)))
+    (let ((lim (fx* 4095 bytes)) (al (fx- bytes 1)))
       (if (and (fx>= off 0) (fx<= off lim) (fx= (fxand off al) 0))
         (buf-emit b (enc/enc-ldr-fp-imm bytes vt base off))
         (buf-emit (b-add-off b xtmp base off xtmp) (enc/enc-ldr-fp-imm bytes vt xtmp 0)))))
 
   ;; Store FP/SIMD register `vt` (`bytes` in `{4, 8, 16}`) to `[base + off]`, using `xtmp` if needed.
   (def b-str-fp-mem ((b A64Buf) (bytes i64) (vt i64) (base i64) (off i64) (xtmp i64)) -> A64Buf
-    (let ((lim (fx* 4095 bytes))
-          (al (fx- bytes 1)))
+    (let ((lim (fx* 4095 bytes)) (al (fx- bytes 1)))
       (if (and (fx>= off 0) (fx<= off lim) (fx= (fxand off al) 0))
         (buf-emit b (enc/enc-str-fp-imm bytes vt base off))
         (buf-emit (b-add-off b xtmp base off xtmp) (enc/enc-str-fp-imm bytes vt xtmp 0)))))
@@ -303,22 +255,15 @@
   ;; ---- `.rodata` / `__TEXT,__const` Constant-Pool Builder ----
 
   ;; Aligned read-only constant table pool.
-  (struct RoPool
-    (chunks (list str))
-    (off i64)
-    (max-align i64)
-    (syms (list oe/ObjSym)))
+  (struct RoPool (chunks (list str)) (off i64) (max-align i64) (syms (list oe/ObjSym)))
 
   ;; Empty `RoPool` with minimum 16-byte section alignment.
   (def ro-new () -> RoPool (make-RoPool nil 0 16 nil))
 
   ;; Append a non-empty constant table `data` with alignment `al` (`>= 16`) under local symbol `sym`.
   (def ro-add ((rp RoPool) (sym str) (al i64) (data str)) -> RoPool
-    (let* ((a (if (fx< al 16) 16 al))
-           (cur (RoPool-off rp))
-           (ao (oc/align-up cur a))
-           (pad (fx- ao cur))
-           (cs0 (if (fx<= pad 0) (RoPool-chunks rp)
+    (let* ((a (if (fx< al 16) 16 al)) (cur (RoPool-off rp)) (ao (oc/align-up cur a))
+           (pad (fx- ao cur)) (cs0 (if (fx<= pad 0) (RoPool-chunks rp)
                   (cons (strbuf-to-str (oc/push-zeros! (strbuf-new pad) pad)) (RoPool-chunks rp))))
            (cs1 (cons data cs0))
            (ma (if (fx> a (RoPool-max-align rp)) a (RoPool-max-align rp)))
@@ -326,8 +271,7 @@
       (make-RoPool cs1 (fx+ ao (len data)) ma (cons s (RoPool-syms rp)))))
 
   ;; Append each table of `ts` in order.
-  (def ro-add-tables ((rp RoPool) (ts (list pc/RoTable))) -> RoPool
-    (if (null ts) rp
+  (def ro-add-tables ((rp RoPool) (ts (list pc/RoTable))) -> RoPool (if (null ts) rp
       (let ((tb (car ts))) (ro-add-tables (ro-add rp (car tb) (car (cdr tb)) (cdr (cdr tb))) (cdr ts)))))
 
   ;; Final `.rodata` byte payload.
@@ -355,9 +299,7 @@
 
   ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param) when `p` has params.
   (def ro-pack-param-meta ((p sc/Program) (rp RoPool)) -> RoPool
-    (let ((ps (sc/program-params p)))
-      (if (null ps) rp
-        (ro-add rp "Lparam_meta" 16
+    (let ((ps (sc/program-params p))) (if (null ps) rp (ro-add rp "Lparam_meta" 16
                 (pc/ro-pack-param-meta-bytes "a64_buf" p ps)))))
 
   ;; Pack every bank's `log_to_phys` mapping into `.rodata` as `Lbank_l2p_<id>`.

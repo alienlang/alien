@@ -6,14 +6,12 @@
 ;;; PC bias, `IMAGE_REL_AMD64_ADDR32NB` in `.pdata`, and `UNWIND_INFO` v1 (`UNW_FLAG_NHANDLER = 0`,
 ;;; `FrameRegister = 0`) matching the frozen Win64 prologue.
 (module audio_rt.x64_obj_coff
-  (export
-    IMAGE-FILE-MACHINE-AMD64
+  (export IMAGE-FILE-MACHINE-AMD64
     IMAGE-REL-AMD64-ADDR32NB IMAGE-REL-AMD64-REL32 IMAGE-REL-AMD64-REL32-1
     IMAGE-SYM-CLASS-EXTERNAL IMAGE-SYM-CLASS-STATIC IMAGE-SYM-DTYPE-FUNCTION
     UWOP-PUSH-NONVOL UWOP-ALLOC-LARGE UWOP-ALLOC-SMALL UWOP-SAVE-NONVOL UWOP-SAVE-XMM128
     CoffUnwind make-coffunwind coffunwind-name coffunwind-begin coffunwind-end
-    coffunwind-frame-sz coffunwind-is-fp
-    emit-x64-coff-reloc)
+    coffunwind-frame-sz coffunwind-is-fp emit-x64-coff-reloc)
 
   (import result :as res)
   (import audio_rt.x64_obj_elf :as oe)
@@ -51,62 +49,41 @@
   (def- MAX-COFF-BYTES () -> i64 33554432)
 
   ;; Unwind descriptor for one non-getter Win64 function in `.text`.
-  (struct CoffUnwind
-    (name str)
-    (begin i64)
-    (end i64)
-    (frame-sz i64)
-    (is-fp bool))
+  (struct CoffUnwind (name str) (begin i64) (end i64) (frame-sz i64) (is-fp bool))
 
   ;; Internal COFF symbol entry before serialization.
-  (struct CoffSym
-    (name str)
-    (val i64)
-    (sec-num i64)
-    (sym-type i64)
-    (sclass i64))
+  (struct CoffSym (name str) (val i64) (sec-num i64) (sym-type i64) (sclass i64))
 
   ;; Internal COFF relocation entry (`vaddr`, `sym-idx`, `rtype`).
-  (struct CoffRel
-    (vaddr i64)
-    (sym-idx i64)
-    (rtype i64))
+  (struct CoffRel (vaddr i64) (sym-idx i64) (rtype i64))
+
+  ;; `x` threaded as the first argument through each step in turn.
+  (def- thread-steps (x steps)
+    (if (null steps) x (thread-steps (cons (car (car steps)) (cons x (cdr (car steps)))) (cdr steps))))
+
+  ;; Emit fields in file order without naming every intermediate affine buffer; expands to nested calls.
+  (defmacro emit-seq (x &rest steps) (thread-steps x steps))
 
   ;; ---- Little-endian & alignment helpers ----
 
   ;; Push an ASCII string padded with NUL bytes to exact length `8`.
-  (def- push-name8! ((sb !strbuf) (nm str)) -> !strbuf
-    (let ((n (len nm)))
+  (def- push-name8! ((sb !strbuf) (nm str)) -> !strbuf (let ((n (len nm)))
       (oc/push-zeros! (strbuf-push-str! sb nm) (fx- 8 n))))
 
-  ;; Map power-of-two alignment (`1..8192`) to COFF `IMAGE_SCN_ALIGN_*` characteristic flag, or `-1`.
+  ;; Base-2 log of a power of two, counting up from `k`.
+  (def- log2-from ((al i64) (k i64)) -> i64 (if (fx<= al 1) k (log2-from (fxshr al 1) (fx+ k 1))))
+
+  ;; Map power-of-two alignment (`1..4096`) to COFF `IMAGE_SCN_ALIGN_*` characteristic flag
+  ;; (`(log2(al) + 1) << 20`), or `-1` for anything else.
   (def- coff-align-flag ((al i64)) -> i64
-    (cond
-      ((fx= al 1) 1048576)     ;; 0x00100000
-      ((fx= al 2) 2097152)     ;; 0x00200000
-      ((fx= al 4) 3145728)     ;; 0x00300000
-      ((fx= al 8) 4194304)     ;; 0x00400000
-      ((fx= al 16) 5242880)    ;; 0x00500000
-      ((fx= al 32) 6291456)    ;; 0x00600000
-      ((fx= al 64) 7340032)    ;; 0x00700000
-      ((fx= al 128) 8388608)   ;; 0x00800000
-      ((fx= al 256) 9437184)   ;; 0x00900000
-      ((fx= al 512) 10485760)  ;; 0x00A00000
-      ((fx= al 1024) 11534336) ;; 0x00B00000
-      ((fx= al 2048) 12582912) ;; 0x00C00000
-      ((fx= al 4096) 13631488) ;; 0x00D00000
-      (t -1)))
+    (if (and (oc/pow2-p al) (fx<= al 4096)) (fxshl (fx+ (log2-from al 0) 1) 20) -1))
 
   ;; ---- Validation helpers ----
 
   ;; Check symbol names for validity, duplicates, and section bounds in O(n).
   (def- check-syms ((syms (list oe/ObjSym)) (tlen i64) (rlen i64) (seen (map str bool))) -> (? str)
-    (if (null syms) nil
-      (let* ((s (car syms))
-             (nm (oe/objsym-name s))
-             (sec (oe/objsym-sec s))
-             (off (oe/objsym-offset s))
-             (sz (oe/objsym-size s))
+    (if (null syms) nil (let* ((s (car syms)) (nm (oe/objsym-name s))
+             (sec (oe/objsym-sec s)) (off (oe/objsym-offset s)) (sz (oe/objsym-size s))
              (lim (cond ((fx= sec (oe/SEC-TEXT)) tlen) ((fx= sec (oe/SEC-RODATA)) rlen) (t -1))))
         (cond
           ((not (oc/valid-sym-name-p nm)) (cat "x64_obj_coff: invalid symbol name: " nm))
@@ -120,13 +97,9 @@
 
   ;; Validate unwind descriptors (`frame-sz <= 4080`, 16-byte aligned, in `.text` bounds) in O(n).
   (def- check-unwinds ((uws (list CoffUnwind)) (tlen i64) (seen (map str bool))) -> (? str)
-    (if (null uws) nil
-      (let* ((u (car uws))
-             (nm (CoffUnwind-name u))
-             (bg (CoffUnwind-begin u))
-             (en (CoffUnwind-end u))
-             (fsz (CoffUnwind-frame-sz u))
-             (min-f (if (CoffUnwind-is-fp u) 224 64)))
+    (if (null uws) nil (let* ((u (car uws)) (nm (CoffUnwind-name u))
+             (bg (CoffUnwind-begin u)) (en (CoffUnwind-end u))
+             (fsz (CoffUnwind-frame-sz u)) (min-f (if (CoffUnwind-is-fp u) 224 64)))
         (cond
           ((map-has seen nm) (cat "x64_obj_coff: duplicate unwind entry: " nm))
           ((or (fx< bg 0) (fx<= en bg) (fx> en tlen))
@@ -143,42 +116,34 @@
                        (fxor (fxshl (fxand info 15) 4) (fxand op 15))))
 
   ;; Emit 10 `UWOP_SAVE_XMM128` records for `xmm15` down to `xmm6` in descending prologue offset order. Exact end offsets from `off-sub`: `k=0..3` take 6 B each, `k=4..9` take 9 B each.
-  (def- push-xmm-saves! ((sb !strbuf) (k i64) (off-sub i64)) -> !strbuf
-    (if (fx< k 0) sb
-      (let* ((end-off (if (fx<= k 3)
-                        (fx+ off-sub (fx+ 34 (fx* (fx+ k 1) 6)))
+  (def- push-xmm-saves! ((sb !strbuf) (k i64) (off-sub i64)) -> !strbuf (if (fx< k 0) sb
+      (let* ((end-off (if (fx<= k 3) (fx+ off-sub (fx+ 34 (fx* (fx+ k 1) 6)))
                         (fx+ off-sub (fx+ 58 (fx* (fx- k 3) 9)))))
              ((s1 !strbuf) (push-uc! sb end-off (UWOP-SAVE-XMM128) (fx+ 6 k)))
              ((s2 !strbuf) (oc/push-u16! s1 (fx+ 4 k))))
         (push-xmm-saves! s2 (fx- k 1) off-sub))))
 
+  ;; One `UWOP_SAVE_NONVOL` record for register `r` ending at prologue offset `off`, with scaled stack offset `k`.
+  (def- push-gpr-save! ((sb !strbuf) (off i64) (r i64) (k i64)) -> !strbuf
+    (oc/push-u16! (push-uc! sb off (UWOP-SAVE-NONVOL) r) k))
+
   ;; Emit 7 `UWOP_SAVE_NONVOL` records (`r15@48, r14@40, r13@32, r12@24, rsi@16, rdi@8, rbx@0`) in reverse order.
   (def- push-gpr-saves! ((sb !strbuf) (off-sub i64)) -> !strbuf
-    (let* (((s1 !strbuf) (oc/push-u16! (push-uc! sb (fx+ off-sub 34) (UWOP-SAVE-NONVOL) 15) 6))
-           ((s2 !strbuf) (oc/push-u16! (push-uc! s1 (fx+ off-sub 29) (UWOP-SAVE-NONVOL) 14) 5))
-           ((s3 !strbuf) (oc/push-u16! (push-uc! s2 (fx+ off-sub 24) (UWOP-SAVE-NONVOL) 13) 4))
-           ((s4 !strbuf) (oc/push-u16! (push-uc! s3 (fx+ off-sub 19) (UWOP-SAVE-NONVOL) 12) 3))
-           ((s5 !strbuf) (oc/push-u16! (push-uc! s4 (fx+ off-sub 14) (UWOP-SAVE-NONVOL) 6) 2))
-           ((s6 !strbuf) (oc/push-u16! (push-uc! s5 (fx+ off-sub 9) (UWOP-SAVE-NONVOL) 7) 1)))
-      (oc/push-u16! (push-uc! s6 (fx+ off-sub 4) (UWOP-SAVE-NONVOL) 3) 0)))
+    (emit-seq sb (push-gpr-save! (fx+ off-sub 34) 15 6) (push-gpr-save! (fx+ off-sub 29) 14 5)
+              (push-gpr-save! (fx+ off-sub 24) 13 4) (push-gpr-save! (fx+ off-sub 19) 12 3)
+              (push-gpr-save! (fx+ off-sub 14) 6 2) (push-gpr-save! (fx+ off-sub 9) 7 1)
+              (push-gpr-save! (fx+ off-sub 4) 3 0)))
 
   ;; Append one 4-byte-aligned `UNWIND_INFO` v1 record for `u` to `xdata` buffer.
   (def- emit-one-xdata! ((sb !strbuf) (u CoffUnwind)) -> !strbuf
-    (let* ((fsz (CoffUnwind-frame-sz u))
-           (is-fp (CoffUnwind-is-fp u))
-           (sub-len (if (fx<= fsz 127) 4 7))
-           (off-sub (fx+ 1 sub-len))
+    (let* ((fsz (CoffUnwind-frame-sz u)) (is-fp (CoffUnwind-is-fp u))
+           (sub-len (if (fx<= fsz 127) 4 7)) (off-sub (fx+ 1 sub-len))
            (prolog-sz (if is-fp (fx+ off-sub 112) (fx+ off-sub 34)))
            (alloc-small (fx<= fsz 128))
            (n-codes (fx+ (if is-fp 20 0) (fx+ 14 (fx+ (if alloc-small 1 2) 1))))
            ;; Header: Version=1 | Flags=0 (UNW_FLAG_NHANDLER), SizeOfProlog, CountOfCodes, FrameRegister=0
-           ((s0 !strbuf) (strbuf-push-byte!
-                           (strbuf-push-byte!
-                             (strbuf-push-byte!
-                               (strbuf-push-byte! sb 1)
-                               prolog-sz)
-                             n-codes)
-                           0))
+           ((s0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                               (strbuf-push-byte! sb 1) prolog-sz) n-codes) 0))
            ((s1 !strbuf) (if is-fp (push-xmm-saves! s0 9 off-sub) s0))
            ((s2 !strbuf) (push-gpr-saves! s1 off-sub))
            ((s3 !strbuf) (if alloc-small
@@ -190,12 +155,9 @@
 
   ;; Build `.pdata` bytes, `.xdata` bytes, and `.pdata` `ADDR32NB` relocations for all unwind entries. Section symbols: `0 = .text`, `3 = .xdata`.
   (def- build-pdata-xdata ((uws (list CoffUnwind)) (psb !strbuf) (xsb !strbuf) (prels (list CoffRel)))
-      -> (pair str (pair str (list CoffRel)))
-    (if (null uws)
+      -> (pair str (pair str (list CoffRel))) (if (null uws)
       (cons (strbuf-to-str psb) (cons (strbuf-to-str xsb) (reverse prels)))
-      (let* ((u (car uws))
-             (poff (strbuf-len psb))
-             (xoff (strbuf-len xsb))
+      (let* ((u (car uws)) (poff (strbuf-len psb)) (xoff (strbuf-len xsb))
              ((psb1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! psb (CoffUnwind-begin u)) (CoffUnwind-end u)) xoff))
              ((xsb1 !strbuf) (emit-one-xdata! xsb u))
              (r0 (make-CoffRel poff 0 (IMAGE-REL-AMD64-ADDR32NB)))
@@ -207,8 +169,7 @@
 
   ;; Convert `ObjSym` list to `CoffSym` entries.
   (def- to-coff-syms ((syms (list oe/ObjSym)) (acc (list CoffSym))) -> (list CoffSym)
-    (if (null syms) (reverse acc)
-      (let* ((s (car syms))
+    (if (null syms) (reverse acc) (let* ((s (car syms))
              (is-t (fx= (oe/objsym-sec s) (oe/SEC-TEXT)))
              (sc (if (oe/objsym-exported s) (IMAGE-SYM-CLASS-EXTERNAL) (IMAGE-SYM-CLASS-STATIC)))
              (ty (if (and is-t (oe/objsym-exported s)) (IMAGE-SYM-DTYPE-FUNCTION) 0)))
@@ -222,14 +183,9 @@
   ;; Convert `ObjReloc`s to COFF `.text` relocations (`REL32` for addend `-4`, `REL32_1` for addend `-5`), verifying zero in-section PC bias (`disp32 == 0`) at every relocation site!
   (def- convert-text-relocs ((rels (list oe/ObjReloc)) (text str) (smap (map str i64))
                              (seen (list i64)) (acc (list CoffRel))) -> (res/Result (list CoffRel) str)
-    (if (null rels) (res/Ok (reverse acc))
-      (let* ((r (car rels))
-             (off (oe/objreloc-offset r))
-             (ad (oe/objreloc-addend r))
-             (nm (oe/objreloc-sym r))
-             (sidx (map-get smap nm))
-             (tlen (len text)))
-        (cond
+    (if (null rels) (res/Ok (reverse acc)) (let* ((r (car rels))
+             (off (oe/objreloc-offset r)) (ad (oe/objreloc-addend r))
+             (nm (oe/objreloc-sym r)) (sidx (map-get smap nm)) (tlen (len text))) (cond
           ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)))
            (res/Err (cat "x64_obj_coff: .text relocation out of bounds at " (str off))))
           ((not (null (member off seen)))
@@ -237,19 +193,15 @@
           ((null sidx) (res/Err (cat "x64_obj_coff: relocation targets unknown symbol: " nm)))
           ((not (fx= (oc/read-u32-le text off) 0))
            (res/Err (cat "x64_obj_coff: non-zero in-section disp32 at " (str off) " (must be 0, never ELF -4/-5)")))
-          ((fx= ad -4)
-           (convert-text-relocs (cdr rels) text smap (cons off seen)
+          ((fx= ad -4) (convert-text-relocs (cdr rels) text smap (cons off seen)
                                 (cons (make-CoffRel off sidx (IMAGE-REL-AMD64-REL32)) acc)))
-          ((fx= ad -5)
-           (convert-text-relocs (cdr rels) text smap (cons off seen)
+          ((fx= ad -5) (convert-text-relocs (cdr rels) text smap (cons off seen)
                                 (cons (make-CoffRel off sidx (IMAGE-REL-AMD64-REL32-1)) acc)))
           (t (res/Err (cat "x64_obj_coff: unsupported relocation addend " (str ad) " at " (str off))))))))
 
   ;; Build COFF string table for symbols with `len(name) > 8`, returning `(strtab-bytes . (name -> offset))`. Note: string table offsets start at `4` (bytes `0..3` hold total u32 length including the 4-byte header).
   (def- build-strtab-loop ((syms (list CoffSym)) (sb !strbuf) (off i64) (acc (map str i64)))
-      -> (pair str (map str i64))
-    (if (null syms)
-      (let* ((body (strbuf-to-str sb))
+      -> (pair str (map str i64)) (if (null syms) (let* ((body (strbuf-to-str sb))
              (tot (fx+ 4 (len body)))
              ((hdr !strbuf) (oc/push-u32! (strbuf-new tot) tot)))
         (cons (strbuf-to-str (strbuf-push-str! hdr body)) acc))
@@ -261,57 +213,44 @@
 
   ;; ---- COFF Binary Serialization ----
 
-  ;; Emit one 40-byte COFF section header.
+  ;; Emit one 40-byte COFF section header (virtual size/address and line numbers are zero).
   (def- push-shdr! ((sb !strbuf) (nm str) (raw-sz i64) (raw-ptr i64) (rel-ptr i64)
                     (nrels i64) (chars i64)) -> !strbuf
-    (let* (((s1 !strbuf) (push-name8! sb nm))
-           ((s2 !strbuf) (oc/push-u32! (oc/push-u32! s1 0) 0))          ;; VirtualSize=0, VirtualAddress=0
-           ((s3 !strbuf) (oc/push-u32! (oc/push-u32! s2 raw-sz) raw-ptr))
-           ((s4 !strbuf) (oc/push-u32! (oc/push-u32! s3 rel-ptr) 0))    ;; PointerToRelocations, PointerToLinenumbers=0
-           ((s5 !strbuf) (oc/push-u16! (oc/push-u16! s4 nrels) 0)))     ;; NumberOfRelocations, NumberOfLinenumbers=0
-      (oc/push-u32! s5 chars)))
+    (emit-seq sb (push-name8! nm) (oc/push-u32! 0) (oc/push-u32! 0) (oc/push-u32! raw-sz)
+              (oc/push-u32! raw-ptr) (oc/push-u32! rel-ptr) (oc/push-u32! 0)
+              (oc/push-u16! nrels) (oc/push-u16! 0) (oc/push-u32! chars)))
 
   ;; Emit all 10-byte COFF relocation entries.
-  (def- push-relocs! ((sb !strbuf) (rels (list CoffRel))) -> !strbuf
-    (if (null rels) sb
+  (def- push-relocs! ((sb !strbuf) (rels (list CoffRel))) -> !strbuf (if (null rels) sb
       (let* ((r (car rels))
              ((s1 !strbuf) (oc/push-u16! (oc/push-u32! (oc/push-u32! sb (CoffRel-vaddr r)) (CoffRel-sym-idx r)) (CoffRel-rtype r))))
         (push-relocs! s1 (cdr rels)))))
 
   ;; Emit all 18-byte COFF symbol table entries.
   (def- push-syms! ((sb !strbuf) (syms (list CoffSym)) (st-off (map str i64))) -> !strbuf
-    (if (null syms) sb
-      (let* ((sy (car syms))
-             (nm (CoffSym-name sy))
-             ((s1 !strbuf) (if (fx<= (len nm) 8)
-                             (push-name8! sb nm)
+    (if (null syms) sb (let* ((sy (car syms)) (nm (CoffSym-name sy))
+             ((s1 !strbuf) (if (fx<= (len nm) 8) (push-name8! sb nm)
                              (oc/push-u32! (oc/push-u32! sb 0) (or (map-get st-off nm) 4))))
              ((s2 !strbuf) (oc/push-u16! (oc/push-u32! s1 (CoffSym-val sy)) (CoffSym-sec-num sy)))
-             ((s3 !strbuf) (strbuf-push-byte!
-                             (strbuf-push-byte!
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte!
                                (oc/push-u16! s2 (CoffSym-sym-type sy))
-                               (CoffSym-sclass sy))
-                             0)))
+                               (CoffSym-sclass sy)) 0)))
         (push-syms! s3 (cdr syms) st-off))))
 
   ;; Emit a freestanding Windows x64 COFF relocatable object (`.obj`) with `.text`, `.rdata`, `.pdata`, `.xdata`.
   (def emit-x64-coff-reloc ((text str) (rodata str) (rodata-align i64)
                             (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))
                             (unwinds (list CoffUnwind))) -> (res/Result str str)
-    (let* ((tlen (len text))
-           (rlen (len rodata))
+    (let* ((tlen (len text)) (rlen (len rodata))
            (ro-al (if (fx< rodata-align 16) 16 rodata-align))
-           (ro-af (coff-align-flag ro-al))
-           (sym-err (check-syms syms tlen rlen (map)))
-           (uw-err (if (null sym-err) (check-unwinds unwinds tlen (map)) nil)))
-      (cond
+           (ro-af (coff-align-flag ro-al)) (sym-err (check-syms syms tlen rlen (map)))
+           (uw-err (if (null sym-err) (check-unwinds unwinds tlen (map)) nil))) (cond
         ((fx<= tlen 0) (res/Err "x64_obj_coff: empty .text section"))
         ((or (not (oc/pow2-p ro-al)) (fx< ro-af 0))
          (res/Err (cat "x64_obj_coff: unsupported .rdata alignment " (str ro-al))))
         ((not (null sym-err)) (res/Err sym-err))
         ((not (null uw-err)) (res/Err uw-err))
-        (t
-         (let* ((sp (oe/split-syms syms nil nil))
+        (t (let* ((sp (oe/split-syms syms nil nil))
                 (sec-syms (list (make-CoffSym ".text" 0 1 0 (IMAGE-SYM-CLASS-STATIC))
                                 (make-CoffSym ".rdata" 0 2 0 (IMAGE-SYM-CLASS-STATIC))
                                 (make-CoffSym ".pdata" 0 3 0 (IMAGE-SYM-CLASS-STATIC))
@@ -322,16 +261,12 @@
              ((res/Err m) (res/Err m))
              ((res/Ok trels)
                (let* ((px (build-pdata-xdata unwinds (strbuf-new (fx* (len unwinds) 12)) (strbuf-new 256) nil))
-                      (pdata (car px))
-                      (xdata (car (cdr px)))
-                      (prels (cdr (cdr px)))
-                      (ntrels (len trels))
-                      (nprels (len prels)))
+                      (pdata (car px)) (xdata (car (cdr px))) (prels (cdr (cdr px)))
+                      (ntrels (len trels)) (nprels (len prels)))
                  (if (or (fx>= ntrels 65535) (fx>= nprels 65535))
                    (res/Err "x64_obj_coff: relocation count exceeds 16-bit COFF limit")
                    (let* ((stp (build-strtab-loop all-syms (strbuf-new 256) 4 (map)))
-                          (strtab (car stp))
-                          (st-off (cdr stp))
+                          (strtab (car stp)) (st-off (cdr stp))
                           ;; Layout: 20B COFF hdr + 4*40B section hdrs = 180B -> align to 16B = 192B.
                           (text-off 192)
                           (trel-off (if (fx> ntrels 0) (oc/align-up (fx+ text-off tlen) 4) 0))
@@ -341,16 +276,13 @@
                           (plen (len pdata))
                           (pdata-off (if (fx> plen 0) (oc/align-up after-r 4) 0))
                           (prel-off (if (fx> nprels 0) (oc/align-up (fx+ pdata-off plen) 4) 0))
-                          (after-p
-                            (cond
+                          (after-p (cond
                               ((fx> nprels 0) (fx+ prel-off (fx* nprels 10)))
                               ((fx> plen 0) (fx+ pdata-off plen))
-                              (t after-r)))
-                          (xlen (len xdata))
+                              (t after-r))) (xlen (len xdata))
                           (xdata-off (if (fx> xlen 0) (oc/align-up after-p 4) 0))
                           (after-x (if (fx> xlen 0) (fx+ xdata-off xlen) after-p))
-                          (sym-off (oc/align-up after-x 4))
-                          (nsyms (len all-syms))
+                          (sym-off (oc/align-up after-x 4)) (nsyms (len all-syms))
                           (tot-sz (fx+ sym-off (fx+ (fx* nsyms 18) (len strtab)))))
                      (if (fx> tot-sz (MAX-COFF-BYTES))
                        (res/Err (cat "x64_obj_coff: object exceeds 32 MiB budget: " (str tot-sz)))
