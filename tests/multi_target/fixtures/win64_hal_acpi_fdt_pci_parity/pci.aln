@@ -1,0 +1,32 @@
+;;; Pure PCI ECAM address calculation and BAR decoding; no hardware is accessed.
+(import os.hal_pci :as pci)
+(import result :as res)
+(import vectors :as v)
+(import w :as w)
+
+;; Exercise nonzero start-bus, device, function and register lanes.
+(def- ecam ((origin i64) (bus i64) (dev i64) (fn i64) (reg i64)) -> str
+  (let ((win (pci/make-pciecamwindow origin 43981 78187462656 93 107 3)))
+    (match (pci/pci-ecam-addr win bus dev fn reg)
+      ((res/Err e) (cat "err:" e))
+      ((res/Ok addr) (str addr)))))
+
+;; Observe the complete value of a prefetchable 64-bit memory BAR.
+(def- bar ((idx i64)) -> str
+  (match (pci/pci-decode-bar idx 2882371596 74565 4294934528 4294967295)
+    ((res/Err e) (cat "err:" e))
+    ((res/Ok x)
+     (cat (w/fields (list (pci/pcibar-idx x) (pci/pcibar-base x) (pci/pcibar-size x))) ","
+       (str (pci/pcibar-is-io x)) "," (str (pci/pcibar-is-64 x)) "," (str (pci/pcibar-prefetch x))))))
+
+;; In each refusal, only one lane is beyond the domain of the valid edge case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (w/check "ecam-mcfg-address" (ecam 1 101 19 5 2668) (v/ecam-mcfg-want))
+    (w/check "ecam-dt-at-limits" (ecam 2 107 31 7 4095) (v/ecam-dt-want))
+    (w/check "ecam-bus-over-limit" (ecam 2 108 31 7 4095) "err:ERR_ARG")
+    (w/check "ecam-device-over-limit" (ecam 2 107 32 7 4095) "err:ERR_ARG")
+    (w/check "ecam-function-over-limit" (ecam 2 107 31 8 4095) "err:ERR_ARG")
+    (w/check "ecam-register-over-limit" (ecam 2 107 31 7 4096) "err:ERR_ARG")
+    (w/check "bar64-at-last-pair" (bar 4) (cat (v/bar64-fields) "," (str nil) "," (str t) "," (str t)))
+    (w/check "bar64-pair-past-end" (bar 5) "err:ERR_CORRUPT"))))
