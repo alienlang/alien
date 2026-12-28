@@ -1,17 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; Standalone native RPC gate. c_core_suite.aln reuses the same linked checks.
-
 (import c_core_test_core_s_helpers :as cs)
 (import sh :as sh)
 (import str :as s)
 
-;; Build the same verified freestanding objects and paired ABI headers as the full runner.
+;; Build one verified freestanding object and its paired ABI header, as the full runner does.
 (def- leaf ((root str) (wd str) (tgt str) (dir str) (name str)) -> bool (!io !exec)
-  (let* ((base (sh/path-join wd name))
-         (src (sh/path-join root (sh/path-join dir (cat name ".aln"))))
-         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--alien-s" "--hidden"
-                                "--verify-ir" "--file" src "--emit-header" (cat base ".h")
-                                "--out-obj" (cat base ".o")) "")))
+  (let* ((base (sh/path-join wd name)) (src (sh/path-join root (sh/path-join dir (cat name ".aln"))))
+         (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--alien-s" "--hidden" "--verify-ir"
+                                "--file" src "--emit-header" (cat base ".h") "--out-obj" (cat base ".o")) "")))
     (if (fx= (at rc 0) 0) t (progn (print-err (at rc 2)) nil))))
 
 ;; Select the native ABI and isolate mutant objects from other conformance runs.
@@ -19,16 +16,10 @@
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (if (null script) (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script)))))
          (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc")))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                    ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
-                    (t "x86-64-linux"))))
-    (if (null cc)
-      (progn (print "[SKIP] c_core_rpc_suite: no C compiler found") 0)
-      (sh/with-temp-dir "adm-rpc"
-        (lambda ((wd str))
-          (if (and (leaf root wd tgt "ext/db_mobile/core" "adm_core_s")
-                   (leaf root wd tgt "lib/db_mobile" "adm_store_leaf_s"))
-            (cs/run-rpc-checks root wd cc tgt)
-            1))))))
+         (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (tgt (cond ((s/starts-with host "Darwin ") "aarch64-apple-darwin")
+                    ((or (s/ends-with host " aarch64") (s/ends-with host " arm64")) "aarch64-linux") (t "x86-64-linux"))))
+    (if (null cc) (progn (print "[SKIP] c_core_rpc_suite: no C compiler found") 0)
+      (sh/with-temp-dir "adm-rpc" (lambda ((wd str))
+        (if (and (leaf root wd tgt "ext/db_mobile/core" "adm_core_s") (leaf root wd tgt "lib/db_mobile" "adm_store_leaf_s"))
+          (cs/run-rpc-checks root wd cc tgt) 1))))))
