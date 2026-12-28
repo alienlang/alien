@@ -1,34 +1,45 @@
-;;; Parse the macro-expanded host branch of the audited MSL shader.
-;;; The grammar is deliberately closed: every expression must have a known type,
-;;; and only the binary32 operations with a software policy may be emitted.
+;;; Lower the macro-expanded host branch of the audited MSL shader for a host C compiler.
+;;; The input keeps the kernel marker, the Metal address spaces and the preprocessor's line markers, so this file checks
+;;; the spaces before it drops them, and each rejection names the shader's file and line.
+;;; The grammar is deliberately closed: every expression must have a known type, and only
+;;; the operations with a host or software policy may be emitted. Metal types become fixed-width
+;;; host types, and Metal intrinsics, tiles and kernel attributes become calls to the Typed
+;;; Alien-S leaves in msl/. The generated leaf headers declare those calls.
 
 (module msl_instrument
-  (export instrument)
+  (export lower)
   (import str :as s)
 
-  (struct Expr (rest (list str)) (ty str) (code str) (lvalue bool))
-  (struct Chunk (rest (list str)) (env (map str any)) (code str))
-  (struct Decl (rest (list str)) (ty str) (name str) (code str))
-  (struct Args (rest (list str)) (values (list Expr)))
+  ;; A word of the shader and the FILE:LINE it came from. An empty word ends the shader.
+  (struct Tok (word str) (at str))
+  ;; space is the address space that holds an lvalue, or "" for an rvalue. An integer whose value is known to lie in
+  ;; [0, 2^bits) has bits below 64.
+  (struct Expr (rest (list Tok)) (ty str) (code str) (space str) (bits i64))
+  (struct Chunk (rest (list Tok)) (env (map str any)) (code str))
+  ;; source is the leaf call that supplies an attributed kernel parameter, or "". space is the address space written
+  ;; last, which no pointer or reference operator has consumed, or "".
+  (struct Decl (rest (list Tok)) (ty str) (name str) (code str) (source str) (space str))
+  (struct Args (rest (list Tok)) (values (list Expr)))
 
   ;; Transform the short argument and parameter lists in source order.
   (def- (map-items a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
     (if (null xs) nil (cons (funcall f (car xs)) (map-items f (cdr xs)))))
 
   ;; Look ahead without consuming a token.
-  (def- peek ((ts (list str))) -> str
-    (if (null ts) "" (car ts)))
+  (def- peek ((ts (list Tok))) -> str
+    (if (null ts) "" (Tok-word (car ts))))
 
   ;; Include a short token excerpt in a rejection.
-  (def- nearby ((ts (list str)) (n i64)) -> (list str)
-    (if (or (null ts) (fx= n 0)) nil (cons (car ts) (nearby (cdr ts) (fx- n 1)))))
+  (def- nearby ((ts (list Tok)) (n i64)) -> (list str)
+    (if (or (equal (peek ts) "") (fx= n 0)) nil (cons (peek ts) (nearby (cdr ts) (fx- n 1)))))
 
-  ;; Report a grammar or policy violation at the current token.
-  (def- reject ((why str) (ts (list str))) -> any
-    (error (cat why " near " (if (null ts) "<end of shader>" (string-join (nearby ts 8) " ")))))
+  ;; Report a grammar or policy violation at the current token, as FILE:LINE: reason near excerpt.
+  (def- reject ((why str) (ts (list Tok))) -> any
+    (error (cat (if (null ts) "" (cat (Tok-at (car ts)) ": ")) why " near "
+                (if (equal (peek ts) "") "<end of shader>" (string-join (nearby ts 8) " ")))))
 
   ;; Require a delimiter so missing tokens never silently drop source.
-  (def- take ((ts (list str)) (word str)) -> (list str)
+  (def- take ((ts (list Tok)) (word str)) -> (list Tok)
     (if (equal (peek ts) word) (cdr ts) (reject (cat "expected " word) ts)))
 
   ;; Recognize the ASCII names used in the shader.
@@ -56,7 +67,7 @@
           i))))
 
   ;; Recognize multi-byte operators before their single-byte prefixes.
-  (def- punct ((src str) (i i64)) -> str
+  (def- punct ((src str) (i i64) (at str)) -> str
     (let* ((one (sub src i (fx+ i 1)))
            (two (sub src i (if (fx< (fx+ i 2) (len src)) (fx+ i 2) (len src))))
            (three (sub src i (if (fx< (fx+ i 3) (len src)) (fx+ i 3) (len src)))))
@@ -65,75 +76,177 @@
         ((member two (list "++" "--" "<=" ">=" "==" "!=" "<<" ">>" "&&" "||" "+=" "-=" "*=" "/=" "%="
                            "&=" "|=" "^=" "::" "->")) two)
         ((s/contains "{}()[].;,?:~!+-*/%<>=&|^" one) one)
-        (t (error (cat "unsupported shader byte " one))))))
+        (t (error (cat at ": unsupported shader byte " one))))))
 
-  ;; Macro expansion removes comments and directives before lexing.
-  (def- lex ((src str) (i i64) (acc (list str))) -> (list str)
-    (if (fx= i (len src))
-      (reverse acc)
-      (let* ((b (byte src i))
-             (number (or (digit? b) (and (fx= b 46) (fx< (fx+ i 1) (len src))
-                                        (digit? (byte src (fx+ i 1)))))))
-        (cond
-          ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (lex src (fx+ i 1) acc))
-          ((or number (ident-byte? b))
-           (let ((end (word-end src (fx+ i 1) number)))
-             (lex src end (cons (sub src i end) acc))))
-          (t (let ((op (punct src i))) (lex src (fx+ i (len op)) (cons op acc))))))))
+  ;; Macro expansion removes comments and conditionals before lexing. file and line locate byte i.
+  (def- lex ((src str) (i i64) (file str) (line i64) (acc (list Tok))) -> (list Tok)
+    (let ((at (cat file ":" (str line))))
+      (if (fx= i (len src))
+        (reverse (cons (make-Tok "" at) acc))
+        (let* ((b (byte src i))
+               (number (or (digit? b) (and (fx= b 46) (fx< (fx+ i 1) (len src))
+                                          (digit? (byte src (fx+ i 1)))))))
+          (cond
+            ((fx= b 10) (lex src (fx+ i 1) file (fx+ line 1) acc))
+            ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (lex src (fx+ i 1) file line acc))
+            ((and (fx= b 35) (or (fx= i 0) (fx= (byte src (fx- i 1)) 10))) (directive src i file line acc))
+            ((or number (ident-byte? b))
+             (let ((end (word-end src (fx+ i 1) number)))
+               (lex src end file line (cons (make-Tok (sub src i end) at) acc))))
+            (t (let ((op (punct src i at))) (lex src (fx+ i (len op)) file line (cons (make-Tok op at) acc)))))))))
 
-  ;; Canonicalize integer widths for the FTZ policy while preserving their source spellings.
-  (def- initial-env () -> (map str any)
-    (map "type:float" "float" "type:void" "void" "type:bool" "int"
-         "type:int" "int" "type:uint" "int" "type:ulong" "int" "type:ushort" "int" "type:uchar" "int"
-         "type:int8_t" "int" "type:int16_t" "int" "type:uint32_t" "int"
-         "type:uint2" "uint2" "field:uint2.x" "int" "field:uint2.y" "int"
+  ;; Follow a line marker, # LINE "FILE", which numbers the next line. The only other directives left after
+  ;; preprocessing are the shader's two pragmas against contraction, which the harness also passes as a flag.
+  (def- directive ((src str) (i i64) (file str) (line i64) (acc (list Tok))) -> (list Tok)
+    (let* ((nl (string-find src "\n" i)) (end (if (fx< nl 0) (len src) nl)) (text (sub src i end))
+           (parts (s/split-str text "\""))
+           (next (if (and (s/starts-with text "# ") (fx>= (len parts) 3))
+                   (s/parse-int-strict (s/trim (sub (car parts) 2 (len (car parts))))) nil)))
+      (cond
+        ((not (null next)) (lex src end (nth 1 parts) (fx- next 1) acc))
+        ((member text (list "#pragma STDC FP_CONTRACT OFF" "#pragma clang fp contract(off)"))
+         (lex src end file line acc))
+        (t (error (cat file ":" (str line) ": unsupported directive " text))))))
+
+  ;; Bind the integer fields of the two host ABI records visible to shaders.
+  (def- integer-fields ((env (map str any)) (record str) (ty str) (names (list str))) -> (map str any)
+    (if (null names) env
+      (integer-fields (put env (cat "field:" record "." (car names)) ty) record ty (cdr names))))
+
+  ;; Each integer type keeps its own width and signedness, which bit casts, shuffles and shifts depend on. The host
+  ;; map gives each Metal type its fixed-width spelling. Two-component vectors are packed in one word.
+  (def- initial-env ((soft bool)) -> (map str any)
+    (let ((env (map "soft" soft
+         "type:float" "float" "type:void" "void" "type:bool" "bool"
+         "type:int" "int" "type:uint" "uint" "type:ulong" "ulong" "type:ushort" "ushort" "type:uchar" "uchar"
+         "type:int8_t" "char" "type:int16_t" "short" "type:uint32_t" "uint"
+         "host:uint" "uint32_t" "host:ulong" "uint64_t" "host:ushort" "uint16_t" "host:uchar" "uint8_t"
+         "host:uint2" "uint64_t"
+         "type:uint2" "uint2" "field:uint2.x" "uint" "field:uint2.y" "uint"
          "type:atomic_uint" "atomic_uint" "type:simdgroup_float8x8" "matrix"
-         "var:memory_order_relaxed" "int"))
+         "type:ampk_mtl_op_args" "ampk_mtl_op_args" "field:ampk_mtl_op_args.f0" "float"
+         "type:ampk_mtl_probe_args" "ampk_mtl_probe_args")))
+      (integer-fields
+        (integer-fields (integer-fields env "ampk_mtl_probe_args" "uint"
+                                        (s/split-ws "mode count base fault_tg fault_lane fault_code pad0 pad1"))
+                        "ampk_mtl_op_args"
+                        "ulong" (s/split-ws "status_off in0_off in1_off out_off wq_off ws_off aux_off kv_base_off kv_side_stride kv_head_stride"))
+        "ampk_mtl_op_args" "uint"
+        (s/split-ws "in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes pad0 pad1"))))
+
+  ;; Recognize every integral canonical type.
+  (def- integral? ((ty str)) -> bool
+    (or (word32? ty) (member ty (list "long" "ulong" "short" "ushort" "char" "uchar" "bool"))))
+
+  ;; Recognize the integer types that a bit cast or a shuffle can carry in one 32-bit word.
+  (def- word32? ((ty str)) -> bool
+    (member ty (list "int" "uint")))
 
   ;; Look up the canonical type of a name, or the empty string for an unknown type.
   (def- type-of ((env (map str any)) (word str)) -> str
     (map-get-or env (cat "type:" word) ""))
 
+  ;; Fold the decimal or hexadecimal digits of word from i on: their end and their value.
+  (def- digits ((word str) (i i64) (hex bool) (acc int)) -> (pair i64 int)
+    (let* ((b (if (fx< i (len word)) (fxor (byte word i) 32) 0))
+           (d (cond ((digit? b) (fx- b 48)) ((and hex (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1))))
+      (if (fx< d 0) (cons i acc) (digits word (fx+ i 1) hex (+ (* acc (if hex 16 10)) d)))))
+
+  ;; The end and the value of an integer literal's digits.
+  (def- literal-digits ((word str)) -> (pair i64 int)
+    (let ((hex (or (s/starts-with word "0x") (s/starts-with word "0X")))) (digits word (if hex 2 0) hex 0)))
+
+  ;; The type C gives an integer literal, from its suffix, base and value. Octal is outside the grammar.
+  (def- integer-type ((word str) (hex bool) (ts (list Tok))) -> str
+    (let* ((start (if hex 2 0)) (r (literal-digits word)) (end (car r)) (v (cdr r))
+           (suffix (s/replace-all (s/replace-all (sub word end (len word)) "U" "u") "L" "l"))
+           (unsigned (s/contains suffix "u"))
+           (wide (or (s/contains suffix "l") (> v 4294967295))))
+      (cond
+        ((or (fx= end start) (not (member suffix (list "" "u" "l" "ul" "lu" "ll" "ull" "llu")))
+             (and (not hex) (fx> end 1) (s/starts-with word "0"))
+             (> v (if (or unsigned hex) 18446744073709551615 9223372036854775807)))
+         (reject "unsupported integer literal" ts))
+        (wide (if (or unsigned (> v 9223372036854775807)) "ulong" "long"))
+        (unsigned "uint")
+        ((<= v 2147483647) "int")
+        (t (if hex "uint" "long")))))
+
   ;; Recover scalar literal precision; wider decimal and hex floats are outside the grammar.
-  (def- literal-type ((word str) (ts (list str))) -> str
+  (def- literal-type ((word str) (ts (list Tok))) -> str
     (let* ((hex (or (s/starts-with word "0x") (s/starts-with word "0X")))
            (fp (or (s/contains word ".")
                    (if hex (or (s/contains word "p") (s/contains word "P"))
                      (or (s/contains word "e") (s/contains word "E"))))))
       (cond
-        ((not fp) "int")
+        ((not fp) (integer-type word hex ts))
         ((or (s/ends-with word "f") (s/ends-with word "F")) "float")
         (t (reject "non-binary32 floating literal" ts)))))
 
-  ;; Reserve names inserted by the rewriter and distinguish names from type tokens.
-  (def- name-at ((ts (list str))) -> str
+  ;; Reserve names inserted by the rewriter and distinguish names from type tokens. A variable that hid the memory order
+  ;; would give an atomic call any order.
+  (def- name-at ((ts (list Tok))) -> str
     (let ((name (peek ts)))
-      (if (and (ident? name) (not (s/starts-with name "msl_")))
+      (if (and (ident? name) (not (s/starts-with name "msl_")) (not (equal name "memory_order_relaxed")))
         name
         (reject "expected shader identifier" ts))))
 
-  ;; Pointer and array element types both carry an indirection level.
+  ;; Pointer and array types carry one indirection level and the address space it points into, as "*device float". A
+  ;; member array has the space "member" until an access supplies the space of its record.
   (def- pointer? ((ty str)) -> bool
     (s/starts-with ty "*"))
 
   ;; Dereference one level or reject a scalar subscript/dereference.
-  (def- element ((ty str) (ts (list str))) -> str
-    (if (pointer? ty) (sub ty 1 (len ty)) (reject "expected pointer or array" ts)))
+  (def- element ((ty str) (ts (list Tok))) -> str
+    (if (pointer? ty) (sub ty (fx+ (string-find ty " " 0) 1) (len ty)) (reject "expected pointer or array" ts)))
+
+  ;; The address space behind a pointer, an array or a reference.
+  (def- space-of ((ty str)) -> str
+    (sub ty 1 (string-find ty " " 0)))
+
+  ;; Metal's address spaces. A host pointer has none, so they are checked here and then dropped.
+  (def- space? ((word str)) -> bool
+    (member word (list "device" "constant" "thread" "threadgroup")))
+
+  ;; The bits of an integer of type ty converted from one of bits: a narrow unsigned type bounds any value, and a signed
+  ;; type keeps a bound that it can represent.
+  (def- fit ((ty str) (bits i64)) -> i64
+    (let ((narrow (lambda ((n i64)) -> i64 (if (fx< bits n) bits n)))
+          (signed (lambda ((n i64)) -> i64 (if (fx<= bits n) bits 64))))
+      (cond ((equal ty "bool") 1) ((equal ty "uchar") (narrow 8)) ((equal ty "ushort") (narrow 16))
+            ((equal ty "char") (signed 7)) ((equal ty "short") (signed 15)) ((equal ty "int") (signed 31))
+            ((equal ty "long") (signed 63)) (t bits))))
+
+  ;; A computed value, known only by its type.
+  (def- rvalue ((rest (list Tok)) (ty str) (code str)) -> Expr
+    (make-Expr rest ty code "" (fit ty 64)))
+
+  ;; An object in an address space.
+  (def- lvalue ((rest (list Tok)) (ty str) (code str) (space str)) -> Expr
+    (make-Expr rest ty code space (fit ty 64)))
+
+  ;; Whether an expression names an object.
+  (def- lvalue? ((x Expr)) -> bool
+    (not (equal (Expr-space x) "")))
+
+  ;; Apply software transport to one binary32 value. The host policy copies it unchanged.
+  (def- transport ((code str) (env (map str any))) -> str
+    (if (get env "soft") (cat "msl_transport(msl_lane, " code ")") code))
 
   ;; Apply transport only at the lvalue-to-rvalue boundary.
-  (def- value ((x Expr)) -> str
-    (if (and (equal (Expr-ty x) "float") (Expr-lvalue x))
-      (cat "msl_transport(" (Expr-code x) ")")
+  (def- value ((x Expr) (env (map str any))) -> str
+    (if (and (equal (Expr-ty x) "float") (lvalue? x))
+      (transport (Expr-code x) env)
       (Expr-code x)))
 
   ;; Apply transport at float stores, including initializers.
-  (def- store-value ((ty str) (x Expr)) -> str
-    (if (equal ty "float") (cat "msl_transport(" (value x) ")") (value x)))
+  (def- store-value ((ty str) (x Expr) (env (map str any))) -> str
+    (if (equal ty "float") (transport (value x env) env) (value x env)))
 
   ;; A control-flow condition may inspect integers or pointers.
-  (def- condition ((x Expr)) -> str
-    (if (or (equal (Expr-ty x) "int") (pointer? (Expr-ty x)))
-      (value x)
+  (def- condition ((x Expr) (env (map str any))) -> str
+    (if (or (integral? (Expr-ty x)) (pointer? (Expr-ty x)))
+      (value x env)
       (reject "unsupported condition type" (Expr-rest x))))
 
   ;; Find the closing parenthesis of an emitted expression's leading group.
@@ -169,43 +282,86 @@
       ((member op (list "*" "/" "%")) 13)
       (t 0)))
 
-  ;; Match the opcode ordering of the Typed Alien-S policy.
-  (def- float-op ((op str) (ops (list str)) (i i64)) -> i64
-    (cond ((null ops) -1) ((equal op (car ops)) i) (t (float-op op (cdr ops) (fx+ i 1)))))
+  ;; Match the opcode ordering of the Typed Alien-S policy, or -1 for an unlisted word.
+  (def- index-of ((op str) (ops (list str)) (i i64)) -> i64
+    (cond ((null ops) -1) ((equal op (car ops)) i) (t (index-of op (cdr ops) (fx+ i 1)))))
 
-  ;; Classify assignments, binary32 operations and integral/pointer operations.
-  (def- binary ((x Expr) (op str) (y Expr) (prec i64)) -> Expr
-    (let* ((xt (Expr-ty x)) (yt (Expr-ty y))
+  ;; Integer promotion and the usual arithmetic conversions. A type narrower than int promotes to signed int.
+  (def- arithmetic ((xt str) (yt str)) -> str
+    (let ((either (lambda ((ty str)) -> bool (or (equal xt ty) (equal yt ty)))))
+      (cond ((either "ulong") "ulong") ((either "long") "long") ((either "uint") "uint") (t "int"))))
+
+  ;; Emit one binary32 operation under the host or the software policy. The comparison leaf returns a 64-bit word, so
+  ;; the cast restores the type of a comparison, which promotes to int.
+  (def- float-binary ((x Expr) (op str) (id i64) (y Expr) (env (map str any))) -> str
+    (if (get env "soft")
+      (let ((args (cat "(msl_lane, " (value x env) ", " (value y env) ", " (str id) ")")))
+        (if (fx< id 3) (cat "msl_binary" args) (cat "((bool)msl_compare" args ")")))
+      (cat "(" (value x env) " " op " " (value y env) ")")))
+
+  ;; The value of a plain decimal shift count, or -1. The code of any other expression starts with a parenthesis or a name.
+  (def- shift-count ((y Expr)) -> i64
+    (or (if (fx> (len (Expr-code y)) 2) nil (s/parse-int-strict (Expr-code y))) -1))
+
+  ;; C11 leaves a signed left shift undefined once it reaches the sign bit, and a narrow unsigned operand promotes to
+  ;; signed int. Admit one only when the operand's bound and a literal count show that the result fits.
+  (def- shift-fits? ((x Expr) (y Expr)) -> bool
+    (let ((ty (arithmetic (Expr-ty x) "int")) (n (shift-count y)))
+      (or (member ty (list "uint" "ulong"))
+          (and (fx>= n 0) (fx<= (fx+ n (Expr-bits x)) (if (equal ty "long") 63 31))))))
+
+  ;; Bound the result of a bitwise operator. A mask with one bounded operand is bounded, and so is a right shift of one.
+  ;; Any other result is bounded only by its type.
+  (def- result-bits ((ty str) (x Expr) (op str) (y Expr)) -> i64
+    (let ((a (Expr-bits x)) (b (Expr-bits y)))
+      (fit ty (cond ((equal op "&") (if (fx< a b) a b))
+                    ((member op (list "|" "^")) (if (fx> a b) a b))
+                    ((equal op ">>") a)
+                    (t 64)))))
+
+  ;; Classify assignments, binary32 operations and integral/pointer operations. ts starts at the operator, where a
+  ;; rejection points.
+  (def- binary ((x Expr) (ts (list Tok)) (y Expr) (prec i64) (env (map str any))) -> Expr
+    (let* ((op (peek ts)) (xt (Expr-ty x)) (yt (Expr-ty y))
            (tail (Expr-rest y))
            (fp (or (equal xt "float") (equal yt "float"))))
       (cond
-        ((equal op ",") (make-Expr tail yt (cat "(" (value x) ", " (Expr-code y) ")") (Expr-lvalue y)))
+        ((equal op ",") (make-Expr tail yt (cat "(" (value x env) ", " (Expr-code y) ")") (Expr-space y) (Expr-bits y)))
+        ((and (equal op "=") (equal xt "matrix") (equal yt "fill") (lvalue? x))
+         (rvalue tail "void" (cat "emu_matrix_fill(msl_lane, " (Expr-code x) ", " (Expr-code y) ")")))
+        ((and (member op (list "<<" "<<=")) (integral? xt) (integral? yt) (not (shift-fits? x y)))
+         (reject "signed left shift can overflow" ts))
         ((fx= prec 2)
-         (if (and (Expr-lvalue x)
-                  (or (not fp) (and (equal op "=") (equal xt "float") (compatible? xt y))))
-           (make-Expr tail xt (cat "(" (Expr-code x) " " op " " (store-value xt y) ")") t)
-           (reject "unsupported assignment" (cons op tail))))
+         (if (and (lvalue? x)
+                  (if (equal op "=") (compatible? xt y) (and (integral? yt) (or (integral? xt) (pointer? xt)))))
+           (lvalue tail xt (cat "(" (Expr-code x) " " op " " (store-value xt y env) ")") (Expr-space x))
+           (reject "unsupported assignment" ts)))
         (fp
-         (let ((id (float-op op (list "+" "-" "*" "<" ">" "<=" ">=" "==" "!=") 0)))
+         (let ((id (index-of op (list "+" "-" "*" "<" ">" "<=" ">=" "==" "!=") 0)))
            (if (and (equal xt "float") (equal yt "float") (fx>= id 0))
-             (make-Expr tail (if (fx< id 3) "float" "int")
-                        (cat (if (fx< id 3) "msl_binary(" "msl_compare(")
-                             (value x) ", " (value y) ", " (str id) ")") nil)
-             (reject "unsupported floating operation" (cons op tail)))))
+             (rvalue tail (if (fx< id 3) "float" "bool") (float-binary x op id y env))
+             (reject "unsupported floating operation" ts))))
         (t
          (let ((ty (cond
-                     ((and (pointer? xt) (equal yt "int") (member op (list "+" "-"))) xt)
-                     ((and (pointer? yt) (equal xt "int") (equal op "+")) yt)
-                     ((and (equal xt "int") (equal yt "int")) "int")
-                     (t (reject "unsupported operand types" (cons op tail))))))
-           (make-Expr tail ty (cat "(" (value x) " " op " " (value y) ")") nil))))))
+                     ((and (pointer? xt) (integral? yt) (member op (list "+" "-"))) xt)
+                     ((and (pointer? yt) (integral? xt) (equal op "+")) yt)
+                     ((and (integral? xt) (integral? yt))
+                      (cond ((or (member op (list "&&" "||")) (fx= prec 9) (fx= prec 10)) "bool")
+                            ((fx= prec 11) (arithmetic xt "int"))
+                            (t (arithmetic xt yt))))
+                     (t (reject "unsupported operand types" ts)))))
+           (make-Expr tail ty (cat "(" (value x env) " " op " " (value y env) ")") "" (result-bits ty x op y)))))))
 
-  ;; The audited shader initializes binary32 with integer zero or a binary32 value.
+  ;; The audited shader initializes binary32 with integer zero or a binary32 value. Pointers must agree on their address
+  ;; space. A record never passes by value: C would copy its binary32 members without the software transport.
   (def- compatible? ((ty str) (x Expr)) -> bool
-    (or (equal ty (Expr-ty x))
+    (or (and (equal ty (Expr-ty x)) (or (pointer? ty) (member ty (list "float" "uint2" "memory_order" "mem_flags"))))
+        (and (integral? ty) (integral? (Expr-ty x)))
         (and (equal ty "float") (equal (Expr-ty x) "int") (equal (Expr-code x) "0"))))
 
-  ;; Read infix operators with the conditional and assignment associativity of C++.
+  ;; Read infix operators with the conditional and assignment associativity of C++. Branches of one type keep that
+  ;; type, as in Metal, so a conditional over 16-bit values stays 16 bits wide and cannot pass a 32-bit bit cast.
+  ;; Only branches of different integral types take the usual arithmetic conversions.
   (def- infix ((x Expr) (env (map str any)) (min-prec i64)) -> Expr
     (let* ((ts (Expr-rest x)) (op (peek ts)) (prec (precedence op)))
       (cond
@@ -213,21 +369,24 @@
         ((equal op "?")
          (let* ((yes (expression (cdr ts) env 1))
                 (no (expression (take (Expr-rest yes) ":") env 2))
-                (ty (Expr-ty yes)))
-           (if (not (equal ty (Expr-ty no)))
+                (ints (and (integral? (Expr-ty yes)) (integral? (Expr-ty no))))
+                (ty (if (or (not ints) (equal (Expr-ty yes) (Expr-ty no))) (Expr-ty yes)
+                      (arithmetic (Expr-ty yes) (Expr-ty no)))))
+           (if (not (or ints (and (equal ty (Expr-ty no)) (compatible? ty yes))))
              (reject "different conditional branch types" ts)
-             (infix (make-Expr (Expr-rest no) ty (cat "(" (condition x) " ? "
-                                                       (value yes) " : " (value no) ")") nil)
+             (infix (make-Expr (Expr-rest no) ty (cat "(" (condition x env) " ? "
+                                                       (value yes env) " : " (value no env) ")")
+                               "" (result-bits ty yes "|" no))
                     env min-prec))))
         (t (let ((y (expression (cdr ts) env (if (fx= prec 2) prec (fx+ prec 1)))))
-             (infix (binary x op y prec) env min-prec))))))
+             (infix (binary x ts y prec env) env min-prec))))))
 
   ;; Parse one expression to the caller's precedence boundary.
-  (def- expression ((ts (list str)) (env (map str any)) (min-prec i64)) -> Expr
+  (def- expression ((ts (list Tok)) (env (map str any)) (min-prec i64)) -> Expr
     (infix (prefix ts env) env min-prec))
 
   ;; Read an optionally empty comma-separated list with an explicit end token.
-  (def- arguments ((ts (list str)) (env (map str any)) (end str) (acc (list Expr))) -> Args
+  (def- arguments ((ts (list Tok)) (env (map str any)) (end str) (acc (list Expr))) -> Args
     (if (equal (peek ts) end)
       (make-Args (cdr ts) (reverse acc))
       (let* ((x (expression ts env 2)) (tail (Expr-rest x)))
@@ -235,44 +394,79 @@
           (arguments (cdr tail) env end (cons x acc))
           (make-Args (take tail end) (reverse (cons x acc)))))))
 
-  ;; Check argument types against exact shader or intrinsic signatures.
-  (def- check-args ((types (list str)) (xs (list Expr)) (ts (list str))) -> bool
+  ;; Check each argument against an exact shader or intrinsic signature and render it. References, spelled
+  ;; "&SPACE T", are passed by address and bind only to an object in that space.
+  (def- check-args ((types (list str)) (xs (list Expr)) (env (map str any)) (ts (list Tok))) -> (list str)
     (cond
-      ((and (null types) (null xs)) t)
-      ((or (null types) (null xs) (not (compatible? (car types) (car xs))))
-       (reject "unsupported call argument types" ts))
-      (t (check-args (cdr types) (cdr xs) ts))))
+      ((and (null types) (null xs)) nil)
+      ((or (null types) (null xs)) (reject "unsupported call argument types" ts))
+      (t
+       (let* ((ty (car types)) (x (car xs)) (from (Expr-ty x))
+              (code (cond
+                      ((s/starts-with ty "&")
+                       (if (equal (sub ty 1 (len ty)) (cat (Expr-space x) " " from)) (cat "&" (Expr-code x)) ""))
+                      ((and (equal ty "matrix") (equal from "matrix") (lvalue? x)) (Expr-code x))
+                      ((compatible? ty x) (value x env))
+                      (t ""))))
+         (if (equal code "") (reject "unsupported call argument types" ts)
+           (cons code (check-args (cdr types) (cdr xs) env ts)))))))
 
-  ;; List host calls available to the shader and the signatures understood here.
+  ;; The type of argument n when it points to elem in shared memory, else one that it cannot match.
+  (def- shared-pointer ((xs (list Expr)) (n i64) (elem str)) -> str
+    (let ((ty (if (fx> (len xs) n) (Expr-ty (nth n xs)) "")))
+      (if (equal ty (cat "*threadgroup " elem)) ty (cat "*device " elem))))
+
+  ;; List host calls available to the shader and the signatures understood here. A shuffle works in its operand's
+  ;; own type, which has to be four bytes wide. A memory order is a type of its own, so no integer can stand in for it.
   (def- intrinsic ((name str) (xs (list Expr))) -> (list str)
     (cond
       ((equal name "fma") (list "float" "float" "float" "float"))
       ((equal name "simd_sum") (list "float" "float"))
       ((equal name "simd_shuffle_xor")
-       (if (and (pairp xs) (member (Expr-ty (car xs)) (list "int" "float")))
-         (list (Expr-ty (car xs)) (Expr-ty (car xs)) "int")
+       (if (and (pairp xs) (or (equal (Expr-ty (car xs)) "float") (word32? (Expr-ty (car xs)))))
+         (list (Expr-ty (car xs)) (Expr-ty (car xs)) "ushort")
          nil))
       ((member name (list "threadgroup_barrier" "simdgroup_barrier")) (list "void" "mem_flags"))
-      ((equal name "simdgroup_load") (list "void" "matrix" "*float" "int"))
-      ((equal name "simdgroup_store") (list "void" "matrix" "*float" "int"))
+      ((equal name "simdgroup_load") (list "void" "matrix" (shared-pointer xs 1 "float") "ulong"))
+      ((equal name "simdgroup_store") (list "void" "matrix" (shared-pointer xs 1 "float") "ulong"))
       ((equal name "simdgroup_multiply_accumulate") (list "void" "matrix" "matrix" "matrix" "matrix"))
-      ((equal name "atomic_load_explicit") (list "int" "*atomic_uint" "int"))
-      ((equal name "atomic_store_explicit") (list "void" "*atomic_uint" "int" "int"))
-      ((equal name "atomic_compare_exchange_weak_explicit") (list "int" "*atomic_uint" "*int" "int" "int" "int"))
+      ((equal name "atomic_load_explicit") (list "uint" (shared-pointer xs 0 "atomic_uint") "memory_order"))
+      ((equal name "atomic_store_explicit") (list "void" (shared-pointer xs 0 "atomic_uint") "uint" "memory_order"))
+      ((equal name "atomic_compare_exchange_weak_explicit")
+       (list "bool" (shared-pointer xs 0 "atomic_uint") "*thread uint" "uint" "memory_order" "memory_order"))
       (t nil)))
 
-  ;; Emit a checked call. Unknown functions and shadowed callable names are rejected.
-  (def- call ((name str) (args Args) (env (map str any)) (ts (list str))) -> Expr
+  ;; Name the lane leaf behind a Metal intrinsic. C11 supplies the relaxed atomics under their Metal names.
+  (def- lower-intrinsic ((name str) (ty str) (args (list str)) (env (map str any))) -> str
+    (let ((all (string-join args ", ")))
+      (cond
+        ((equal name "fma") (if (get env "soft") (cat "emu_ftz_fma(msl_lane, " all ")") (cat "fmaf(" all ")")))
+        ((equal name "simd_sum") (cat "emu_sum(msl_lane, " all ")"))
+        ((equal name "simd_shuffle_xor")
+         (if (equal ty "float") (cat "emu_shuffle_float(msl_lane, " all ")") (cat "((" (if (equal ty "uint") "uint32_t" "int") ")emu_shuffle_int(msl_lane, " all "))")))
+        ((equal name "threadgroup_barrier") "emu_barrier(msl_lane, 0)")
+        ((equal name "simdgroup_barrier") "emu_barrier(msl_lane, 1)")
+        ((equal name "simdgroup_load") (cat "emu_matrix_load(msl_lane, " all ")"))
+        ((equal name "simdgroup_store") (cat "emu_matrix_store(msl_lane, " all ")"))
+        ((equal name "simdgroup_multiply_accumulate") (cat "emu_matrix_mma(msl_lane, " all ")"))
+        (t (cat name "(" all ")")))))
+
+  ;; Emit a checked call. Unknown functions and shadowed callable names are rejected. Shader functions take the
+  ;; calling lane's record first, and the msl_fn_ prefix keeps their names apart from the C library's.
+  (def- call ((name str) (args Args) (env (map str any)) (ts (list Tok))) -> Expr
     (let* ((xs (Args-values args))
-           (sig (map-get-or env (cat "fn:" name) (intrinsic name xs))))
+           (own (map-get-or env (cat "fn:" name) nil))
+           (sig (if (null own) (intrinsic name xs) own)))
       (if (or (null sig) (has env (cat "var:" name)))
         (reject "call outside shader allowlist" ts)
-        (progn
-          (check-args (cdr sig) xs ts)
-          (make-Expr (Args-rest args) (car sig) (cat name "(" (string-join (map-items value xs) ", ") ")") nil)))))
+        (let ((codes (check-args (cdr sig) xs env ts)))
+          (rvalue (Args-rest args) (car sig)
+                  (if (null own) (lower-intrinsic name (car sig) codes env)
+                    (cat "msl_fn_" name "(" (string-join (cons "msl_lane" codes) ", ") ")")))))))
 
-  ;; Parse the two audited templates, with no other template syntax accepted.
-  (def- template-call ((ts (list str)) (env (map str any))) -> Expr
+  ;; Parse the two audited templates, with no other template syntax accepted. A bit cast needs four bytes on both
+  ;; sides, as in Metal. A filled matrix can only be stored.
+  (def- template-call ((ts (list Tok)) (env (map str any))) -> Expr
     (let* ((name (peek ts))
            (param (cdr (cdr ts)))
            (to (type-of env (peek param)))
@@ -280,81 +474,111 @@
            (close (if matrix (take (take (take (take (cdr param) ",") "8") ",") "8") (cdr param)))
            (args (arguments (take (take close ">") "(") env ")" nil))
            (xs (Args-values args))
-           (from (if (pairp xs) (Expr-ty (car xs)) "")))
-      (if (and (fx= (len xs) 1) (not (has env (cat "var:" name)))
-               (if matrix (and (equal to "float") (compatible? "float" (car xs)))
-                 (or (and (equal to "int") (equal from "float"))
-                     (and (equal to "float") (equal from "int")))))
-        (make-Expr (Args-rest args) (if matrix "matrix" to)
-                   (cat name "<" (car param) (if matrix ", 8, 8>(" ">(") (value (car xs)) ")") nil)
-        (reject "unsupported shader template" ts))))
+           (from (if (pairp xs) (Expr-ty (car xs)) ""))
+           (code
+             (cond
+               ((or (not (fx= (len xs) 1)) (has env (cat "var:" name))) "")
+               ((and matrix (equal to "float") (compatible? "float" (car xs))) (value (car xs) env))
+               ((and (not matrix) (word32? to) (equal from "float"))
+                (cat "((" (map-get-or env (cat "host:" (peek param)) (peek param)) ")ampk_f32_bits(" (value (car xs) env) "))"))
+               ((and (not matrix) (equal to "float") (word32? from))
+                (cat "ampk_bits_f32(" (value (car xs) env) ")"))
+               (t ""))))
+      (if (equal code "")
+        (reject "unsupported shader template" ts)
+        (rvalue (Args-rest args) (if matrix "fill" to) code))))
 
-  ;; Limit casts to scalar numeric conversions and the shader's explicit pointer casts.
-  (def- cast ((ty str) (spelling str) (x Expr) (ts (list str))) -> Expr
+  ;; Limit casts to scalar numeric conversions and the shader's explicit pointer casts, which keep the address space.
+  (def- cast ((ty str) (spelling str) (x Expr) (env (map str any)) (ts (list Tok))) -> Expr
     (let ((from (Expr-ty x)))
-      (if (or (and (member ty (list "float" "int")) (member from (list "float" "int")))
-              (and (pointer? ty) (pointer? from)))
-        (make-Expr (Expr-rest x) ty (cat spelling "(" (value x) ")") nil)
+      (if (or (and (or (equal ty "float") (integral? ty)) (or (equal from "float") (integral? from)))
+              (and (pointer? ty) (pointer? from) (equal (space-of ty) (space-of from))
+                   (not (pointer? (element ty ts))) (not (pointer? (element from ts)))))
+        (make-Expr (Expr-rest x) ty (cat "((" spelling ")(" (value x env) "))") "" (fit ty (Expr-bits x)))
         (reject "unsupported cast types" ts))))
 
-  ;; Advance over pointer/reference declarator operators after a base type.
-  (def- indirection ((ts (list str)) (ty str) (code str)) -> Decl
-    (cond
-      ((equal (peek ts) "*") (indirection (cdr ts) (cat "*" ty) (cat code " *")))
-      ((equal (peek ts) "&")
-       (if (equal ty "float") (reject "float references are unsupported" ts)
-         (make-Decl (cdr ts) ty "" (cat code " &"))))
-      (t (make-Decl ts ty "" code))))
+  ;; Advance over pointer/reference declarator operators after a base type. Each one needs the address space written
+  ;; before it, and any space but constant may follow it: no const in the C type would make that pointer read-only.
+  (def- indirection ((ts (list Tok)) (ty str) (code str) (space str)) -> Decl
+    (let ((op (peek ts)))
+      (cond
+        ((not (member op (list "*" "&"))) (make-Decl ts ty "" code "" space))
+        ((equal space "") (reject "pointer without an address space" ts))
+        ((equal (peek (cdr ts)) "constant") (reject "pointer in constant memory" (cdr ts)))
+        ((equal op "&")
+         (if (member ty (list "float" "matrix")) (reject "unsupported reference type" ts)
+           (make-Decl (cdr ts) (cat "&" space " " ty) "" (cat code " *") "" "")))
+        (t
+         (let ((next (peek (cdr ts))))
+           (indirection (if (space? next) (cdr (cdr ts)) (cdr ts)) (cat "*" space " " ty) (cat code " *")
+                        (if (space? next) next "")))))))
 
-  ;; Recognize a base type with the storage and const qualifiers used by this shader.
-  (def- base-type ((ts (list str)) (env (map str any)) (code str)) -> Decl
+  ;; Recognize a base type with the storage, const and address space qualifiers used by this shader. Memory in the
+  ;; constant space is read-only, so its host type is const.
+  (def- base-type ((ts (list Tok)) (env (map str any)) (code str) (space str)) -> Decl
     (let* ((word (peek ts)) (ty (type-of env word)))
       (cond
-        ((member word (list "static" "inline" "const")) (base-type (cdr ts) env (cat code word " ")))
+        ((member word (list "static" "inline" "const")) (base-type (cdr ts) env (cat code word " ") space))
+        ((and (space? word) (equal space ""))
+         (base-type (cdr ts) env (if (equal word "constant") (cat code "const ") code) word))
         ((equal ty "") (reject "unsupported type or qualifier" ts))
-        (t (make-Decl (cdr ts) ty "" (cat code word))))))
+        (t (make-Decl (cdr ts) ty "" (cat code (map-get-or env (cat "host:" word) word)) "" space)))))
+
+  ;; Require an object to live in the thread space, as parameters, results and members do.
+  (def- in-thread ((d Decl) (ts (list Tok))) -> Decl
+    (if (member (Decl-space d) (list "" "thread")) d (reject "unsupported address space" ts)))
 
   ;; Identify declaration starts for a statement or a cast.
-  (def- type-start? ((ts (list str)) (env (map str any))) -> bool
-    (or (member (peek ts) (list "static" "const" "volatile" "double" "long"))
+  (def- type-start? ((ts (list Tok)) (env (map str any))) -> bool
+    (or (member (peek ts) (list "static" "const" "volatile" "double" "long")) (space? (peek ts))
         (not (equal (type-of env (peek ts)) ""))))
 
   ;; Parse leaves, cast and constructor spellings, and direct calls.
-  (def- atom-expr ((ts (list str)) (env (map str any))) -> Expr
+  (def- atom-expr ((ts (list Tok)) (env (map str any))) -> Expr
     (let* ((word (peek ts)) (tail (cdr ts)) (next (peek tail))
-           (ty (type-of env word)) (var (map-get-or env (cat "var:" word) "")))
+           (ty (type-of env word)) (var (map-get-or env (cat "var:" word) ""))
+           (gap (string-find var " " 0)) (vt (if (equal var "") "" (sub var (fx+ gap 1) (len var)))))
       (cond
         ((equal word "(")
          (if (type-start? tail env)
-           (let* ((base (base-type tail env ""))
-                  (decl (indirection (Decl-rest base) (Decl-ty base) (Decl-code base)))
+           (let* ((base (base-type tail env "" ""))
+                  (decl (in-thread (indirection (Decl-rest base) (Decl-ty base) (Decl-code base) (Decl-space base)) tail))
                   (after (Decl-rest decl)))
              (if (equal (peek after) ")")
-               (cast (Decl-ty decl) (cat "(" (Decl-code decl) ")") (prefix (cdr after) env) ts)
+               (cast (Decl-ty decl) (Decl-code decl) (prefix (cdr after) env) env ts)
                (parens tail env)))
            (parens tail env)))
         ((and (equal word "mem_flags") (equal next "::") (equal (peek (cdr tail)) "mem_threadgroup"))
-         (make-Expr (cdr (cdr tail)) "mem_flags" "mem_flags::mem_threadgroup" nil))
+         (rvalue (cdr (cdr tail)) "mem_flags" "mem_flags::mem_threadgroup"))
+        ((equal word "memory_order_relaxed") (rvalue tail "memory_order" word))
         ((and (member word (list "as_type" "make_filled_simdgroup_matrix")) (equal next "<"))
          (template-call ts env))
         ((and (ident? word) (equal next "("))
          (let ((args (arguments (cdr tail) env ")" nil)))
            (if (and (not (equal ty "")) (fx= (len (Args-values args)) 1))
-             (cast ty word (Expr-with-rest (car (Args-values args)) (Args-rest args)) ts)
+             (cast ty (map-get-or env (cat "host:" word) word)
+                   (Expr-with-rest (car (Args-values args)) (Args-rest args)) env ts)
              (call word args env ts))))
         ((and (equal ty "uint2") (equal next "{"))
-         (let ((args (arguments (cdr tail) env "}" nil)))
-           (check-args (list "int" "int") (Args-values args) ts)
-           (make-Expr (Args-rest args) ty (cat word "{" (string-join (map-items value (Args-values args)) ", ") "}") nil)))
-        ((not (equal var "")) (make-Expr tail var word t))
+         (let* ((args (arguments (cdr tail) env "}" nil))
+                (parts (check-args (list "uint" "uint") (Args-values args) env ts)))
+           (rvalue (Args-rest args) ty (cat "emu_pair(" (string-join parts ", ") ")"))))
+        ((s/starts-with vt "&")
+         (lvalue tail (sub vt (fx+ (string-find vt " " 0) 1) (len vt)) (cat "(*" word ")") (space-of vt)))
+        ((not (equal var "")) (lvalue tail vt word (sub var 0 gap)))
         ((and (fx> (len word) 0) (or (digit? (byte word 0)) (fx= (byte word 0) 46)))
-         (make-Expr tail (literal-type word ts) word nil))
+         (let ((lt (literal-type word ts)))
+           (make-Expr tail lt word "" (if (integral? lt) (bit-length (cdr (literal-digits word)) 0) 64))))
         (t (reject "unsupported expression" ts)))))
 
+  ;; Bits needed to hold a nonnegative integer.
+  (def- bit-length ((v int) (n i64)) -> i64
+    (if (= v 0) n (bit-length (/ v 2) (fx+ n 1))))
+
   ;; Parentheses preserve lvalue category for stores, addresses, and reference arguments.
-  (def- parens ((ts (list str)) (env (map str any))) -> Expr
+  (def- parens ((ts (list Tok)) (env (map str any))) -> Expr
     (let ((x (expression ts env 1)))
-      (make-Expr (take (Expr-rest x) ")") (Expr-ty x) (cat "(" (Expr-code x) ")") (Expr-lvalue x))))
+      (make-Expr (take (Expr-rest x) ")") (Expr-ty x) (cat "(" (Expr-code x) ")") (Expr-space x) (Expr-bits x))))
 
   ;; Parse postfix index, member and integer update operators.
   (def- postfix ((x Expr) (env (map str any))) -> Expr
@@ -362,114 +586,133 @@
       (cond
         ((equal op "[")
          (let* ((idx (expression tail env 1)) (after (take (Expr-rest idx) "]")))
-           (if (not (equal (Expr-ty idx) "int")) (reject "non-integer subscript" ts)
-             (postfix (make-Expr after (element ty ts) (cat (value x) "[" (value idx) "]") t) env))))
+           (if (not (integral? (Expr-ty idx))) (reject "non-integer subscript" ts)
+             (postfix (lvalue after (element ty ts) (cat (value x env) "[" (value idx env) "]") (space-of ty)) env))))
         ((member op (list "." "->"))
          (let* ((name (name-at tail)) (obj (if (equal op "->") (element ty ts) ty))
-                (field (map-get-or env (cat "field:" obj "." name) "")))
-           (if (equal field "") (reject "unknown field" tail)
-             (postfix (make-Expr (cdr tail) field (cat (value x) op name) t) env))))
+                (space (if (equal op "->") (space-of ty) (Expr-space x)))
+                (field (s/replace-all (map-get-or env (cat "field:" obj "." name) "") "*member " (cat "*" space " "))))
+           (cond
+             ((equal field "") (reject "unknown field" tail))
+             ((equal obj "uint2")
+              (postfix (rvalue (cdr tail) field (cat "((uint32_t)(" (value x env) (if (equal name "x") "))" " >> 32))"))) env))
+             ((equal space "") (reject "field of a record value" ts))
+             (t (postfix (lvalue (cdr tail) field (cat (value x env) op name) space) env)))))
         ((member op (list "++" "--"))
-         (if (and (Expr-lvalue x) (or (equal ty "int") (pointer? ty)))
-           (make-Expr tail ty (cat "(" (Expr-code x) op ")") nil)
+         (if (and (lvalue? x) (or (integral? ty) (pointer? ty)))
+           (rvalue tail ty (cat "(" (Expr-code x) op ")"))
            (reject "unsupported update" ts)))
         (t x))))
 
   ;; Unary sign on binary32 is exact. All other numeric unary operators require integers.
-  (def- prefix ((ts (list str)) (env (map str any))) -> Expr
+  (def- prefix ((ts (list Tok)) (env (map str any))) -> Expr
     (let ((op (peek ts)))
       (if (not (member op (list "!" "~" "+" "-" "&" "*" "++" "--")))
         (postfix (atom-expr ts env) env)
         (let* ((x (prefix (cdr ts) env)) (ty (Expr-ty x)) (tail (Expr-rest x)))
           (cond
-            ((equal op "*") (make-Expr tail (element ty ts) (cat "(*" (value x) ")") t))
-            ((and (equal op "&") (Expr-lvalue x)) (make-Expr tail (cat "*" ty) (cat "(&" (Expr-code x) ")") nil))
-            ((and (member op (list "++" "--")) (Expr-lvalue x) (or (equal ty "int") (pointer? ty)))
-             (make-Expr tail ty (cat "(" op (Expr-code x) ")") t))
-            ((equal op "!") (make-Expr tail "int" (cat "(!" (condition x) ")") nil))
-            ((or (and (equal ty "int") (member op (list "~" "+" "-")))
+            ((equal op "*") (lvalue tail (element ty ts) (cat "(*" (value x env) ")") (space-of ty)))
+            ((and (equal op "&") (lvalue? x)) (rvalue tail (cat "*" (Expr-space x) " " ty) (cat "(&" (Expr-code x) ")")))
+            ((and (member op (list "++" "--")) (lvalue? x) (or (integral? ty) (pointer? ty)))
+             (rvalue tail ty (cat "(" op (Expr-code x) ")")))
+            ((equal op "!") (rvalue tail "bool" (cat "(!" (condition (Expr-with-rest x ts) env) ")")))
+            ((or (and (integral? ty) (member op (list "~" "+" "-")))
                  (and (equal ty "float") (member op (list "+" "-"))))
-             (make-Expr tail ty (cat "(" op " " (value x) ")") nil))
+             (rvalue tail (if (equal ty "float") ty (arithmetic ty "int")) (cat "(" op " " (value x env) ")")))
             (t (reject "unsupported unary operation" ts)))))))
 
-  ;; Collect array extents while keeping the element type at each rank.
-  (def- array-suffix ((ts (list str)) (env (map str any)) (ty str) (name str) (code str)) -> Decl
-    (if (and (equal (peek ts) "[") (not (equal (peek (cdr ts)) "[")))
-      (let* ((size (expression (cdr ts) env 2)) (after (take (Expr-rest size) "]")))
-        (if (equal (Expr-ty size) "int")
-          (array-suffix after env (cat "*" ty) name (cat code "[" (value size) "]"))
-          (reject "non-integer array extent" ts)))
-      (make-Decl ts ty name code)))
+  ;; Collect array extents while keeping the element type at each rank. The elements live where the array does, so an
+  ;; array needs the space of its object. A parameter has none and cannot be an array.
+  (def- array-suffix ((d Decl) (env (map str any)) (object str)) -> Decl
+    (let ((ts (Decl-rest d)))
+      (cond
+        ((or (not (equal (peek ts) "[")) (equal (peek (cdr ts)) "[")) d)
+        ((equal object "") (reject "unsupported array parameter" ts))
+        (t
+         (let* ((size (expression (cdr ts) env 2)) (after (take (Expr-rest size) "]")))
+           (if (integral? (Expr-ty size))
+             (array-suffix (make-Decl after (cat "*" object " " (Decl-ty d)) (Decl-name d)
+                                      (cat (Decl-code d) "[" (value size env) "]") "" (Decl-space d)) env object)
+             (reject "non-integer array extent" ts)))))))
 
-  ;; Parse a named declarator after the already-parsed base.
-  (def- declarator ((ts (list str)) (env (map str any)) (ty str)) -> Decl
-    (let* ((ind (indirection ts ty ""))
+  ;; Parse a named declarator after the already-parsed base, for an object in the given space.
+  (def- declarator ((ts (list Tok)) (env (map str any)) (base Decl) (object str)) -> Decl
+    (let* ((ind (indirection ts (Decl-ty base) "" (Decl-space base)))
            (tail (Decl-rest ind))
            (name (name-at tail)))
-      (array-suffix (cdr tail) env (Decl-ty ind) name (cat (Decl-code ind) " " name))))
+      (array-suffix (make-Decl (cdr tail) (Decl-ty ind) name (cat (Decl-code ind) " " name) "" (Decl-space ind)) env object)))
 
   ;; Apply the assignment boundary to a scalar initializer or return value.
-  (def- checked-value ((ty str) (x Expr)) -> str
-    (if (compatible? ty x) (store-value ty x)
+  (def- checked-value ((ty str) (x Expr) (env (map str any))) -> str
+    (if (compatible? ty x) (store-value ty x env)
       (reject "unsupported initialization or return type" (Expr-rest x))))
 
   ;; Validate and render each aggregate field or array element.
-  (def- aggregate-values ((xs (list Expr)) (types (list str)) (elem str)) -> (list str)
+  (def- aggregate-values ((xs (list Expr)) (types (list str)) (elem str) (env (map str any))) -> (list str)
     (if (null xs)
       nil
-      (let ((ty (if (equal elem "") (peek types) elem)))
-        (cons (checked-value ty (car xs)) (aggregate-values (cdr xs) (cdr types) elem)))))
+      (let ((ty (cond ((not (equal elem "")) elem) ((null types) "") (t (car types)))))
+        (cons (checked-value ty (car xs) env) (aggregate-values (cdr xs) (cdr types) elem env)))))
 
   ;; Parse a scalar or brace initializer against its declared type.
-  (def- initializer ((ts (list str)) (env (map str any)) (ty str)) -> Chunk
+  (def- initializer ((ts (list Tok)) (env (map str any)) (ty str)) -> Chunk
     (if (equal (peek ts) "{")
       (let* ((args (arguments (cdr ts) env "}" nil))
              (elem (if (pointer? ty) (element ty ts) ""))
              (fields (reverse (map-get-or env (cat "aggregate:" ty) nil)))
-             (items (aggregate-values (Args-values args) fields elem)))
+             (items (aggregate-values (Args-values args) fields elem env)))
         (make-Chunk (Args-rest args) env (cat " = {" (string-join items ", ") "}")))
       (let ((x (expression ts env 2)))
-        (make-Chunk (Expr-rest x) env (cat " = " (checked-value ty x))))))
+        (make-Chunk (Expr-rest x) env (cat " = " (checked-value ty x env))))))
 
-  ;; Parse comma-separated declarations in lexical order so initializers see earlier names.
-  (def- declarations ((ts (list str)) (env (map str any)) (ty str) (scope str)
+  ;; Parse comma-separated declarations in lexical order so initializers see earlier names. object is the space that
+  ;; holds them. Threadgroup memory starts out undefined in Metal, so an initializer there is a rejection.
+  (def- declarations ((ts (list Tok)) (env (map str any)) (base Decl) (object str) (scope str)
                       (aggregate str) (code str)) -> Chunk
-    (let* ((d (declarator ts env ty))
+    (let* ((group (equal object "threadgroup"))
+           (d (declarator ts env base object))
+           (_ (if group (if (equal (Decl-space d) object) d (reject "unsupported address space" ts)) (in-thread d ts)))
            (dt (Decl-ty d))
-           (with-name (put env (cat scope (Decl-name d)) dt))
+           (with-name (put env (cat scope (Decl-name d)) (if (equal aggregate "") (cat object " " dt) dt)))
            (vars (if (equal aggregate "") with-name
                    (put with-name aggregate (cons dt (map-get-or with-name aggregate nil)))))
            (rest (Decl-rest d))
-           (init (if (and (equal aggregate "") (equal (peek rest) "="))
+           (init (if (and (equal aggregate "") (not group) (equal (peek rest) "="))
                    (initializer (cdr rest) vars dt)
                    (make-Chunk rest vars "")))
            (tail (Chunk-rest init))
            (out (cat code (Decl-code d) (Chunk-code init))))
       (if (equal (peek tail) ",")
-        (declarations (cdr tail) vars ty scope aggregate (cat out ","))
+        (declarations (cdr tail) vars base object scope aggregate (cat out ","))
         (make-Chunk (take tail ";") vars (cat out ";\n")))))
 
-  ;; Parse a local declaration or member declaration.
-  (def- declaration ((ts (list str)) (env (map str any)) (scope str) (aggregate str)) -> Chunk
-    (let ((base (base-type ts env "")))
-      (declarations (Decl-rest base) env (Decl-ty base) scope aggregate (Decl-code base))))
+  ;; Parse a local declaration or member declaration. A threadgroup variable of a kernel is static, because the
+  ;; harness runs one threadgroup at a time and all of its lanes share the variable.
+  (def- declaration ((ts (list Tok)) (env (map str any)) (scope str) (aggregate str)) -> Chunk
+    (let* ((base (base-type ts env "" "")) (rest (Decl-rest base)) (code (Decl-code base))
+           (group (and (equal (Decl-space base) "threadgroup") (not (equal (peek rest) "*")))))
+      (cond
+        ((or (s/contains code "static ") (s/contains code "inline ")) (reject "unsupported storage class" ts))
+        ((and group (not (and (equal aggregate "") (has env "kernel")))) (reject "threadgroup variable outside a kernel" ts))
+        (group (declarations rest env base "threadgroup" scope aggregate (cat "static " code)))
+        (t (declarations rest env base (if (equal aggregate "") "thread" "member") scope aggregate code)))))
 
   ;; Parse a brace-scoped statement sequence.
-  (def- block ((ts (list str)) (env (map str any)) (ret str) (acc (list str))) -> Chunk
+  (def- block ((ts (list Tok)) (env (map str any)) (ret str) (acc (list str))) -> Chunk
     (if (equal (peek ts) "}")
       (make-Chunk (cdr ts) env (cat "{\n" (bytes-concat (reverse acc)) "}\n"))
       (let ((stmt (statement ts env ret)))
         (block (Chunk-rest stmt) (Chunk-env stmt) ret (cons (Chunk-code stmt) acc)))))
 
   ;; Read a statement expression through its delimiter, allowing an empty for-clause.
-  (def- clause ((ts (list str)) (env (map str any)) (end str) (test bool)) -> Chunk
+  (def- clause ((ts (list Tok)) (env (map str any)) (end str) (test bool)) -> Chunk
     (if (equal (peek ts) end)
       (make-Chunk (cdr ts) env end)
       (let ((x (expression ts env 1)))
-        (make-Chunk (take (Expr-rest x) end) env (cat (if test (condition-code (condition x)) (value x)) end)))))
+        (make-Chunk (take (Expr-rest x) end) env (cat (if test (condition-code (condition x env)) (value x env)) end)))))
 
   ;; Keep a for-init declaration in scope only for the loop.
-  (def- for-loop ((ts (list str)) (env (map str any)) (ret str)) -> Chunk
+  (def- for-loop ((ts (list Tok)) (env (map str any)) (ret str)) -> Chunk
     (let* ((init (if (type-start? ts env) (declaration ts env "var:" "") (clause ts env ";" nil)))
            (local (Chunk-env init))
            (test (clause (Chunk-rest init) local ";" t))
@@ -479,7 +722,7 @@
                   (cat "for (" (Chunk-code init) " " (Chunk-code test) " " (Chunk-code step) " {\n" (Chunk-code body) "}\n"))))
 
   ;; Parse the audited statement forms, with branch-local declarations scoped to the branch.
-  (def- statement ((ts (list str)) (env (map str any)) (ret str)) -> Chunk
+  (def- statement ((ts (list Tok)) (env (map str any)) (ret str)) -> Chunk
     (let ((word (peek ts)) (tail (cdr ts)))
       (cond
         ((equal word "{")
@@ -489,7 +732,7 @@
          (let* ((test (expression (take tail "(") env 1))
                 (body (statement (take (Expr-rest test) ")") env ret))
                 (after (Chunk-rest body))
-                (code (cat word " (" (condition-code (condition test)) ") {\n" (Chunk-code body) "}\n")))
+                (code (cat word " (" (condition-code (condition test env)) ") {\n" (Chunk-code body) "}\n")))
            (if (and (equal word "if") (equal (peek after) "else"))
              (let ((other (statement (cdr after) env ret)))
                (make-Chunk (Chunk-rest other) env (cat code "else {\n" (Chunk-code other) "}\n")))
@@ -500,92 +743,219 @@
          (if (and (equal ret "void") (equal (peek tail) ";"))
            (make-Chunk (cdr tail) env "return;\n")
            (let ((x (expression tail env 1)))
-             (make-Chunk (take (Expr-rest x) ";") env (cat "return " (checked-value ret x) ";\n")))))
+             (make-Chunk (take (Expr-rest x) ";") env (cat "return " (checked-value ret x env) ";\n")))))
         ((and (type-start? ts env) (not (equal (peek tail) "("))) (declaration ts env "var:" ""))
         (t (let ((stmt (clause ts env ";" nil)))
              (Chunk-with-code stmt (cat (Chunk-code stmt) "\n")))))))
 
-  ;; Consume only the four kernel-position attributes and the numbered buffer attribute.
+  ;; Bind the kernel-position attributes and the numbered buffer attribute to the lane leaf that supplies them.
   (def- attribute ((d Decl)) -> Decl
     (let ((ts (Decl-rest d)))
       (if (not (equal (peek ts) "["))
         d
         (let* ((head (take (cdr ts) "[")) (name (peek head))
+               (number (if (equal name "buffer") (take (cdr head) "(") nil))
+               (id (index-of name (list "threadgroup_position_in_grid" "thread_index_in_threadgroup"
+                                       "threads_per_threadgroup" "simdgroup_index_in_threadgroup"
+                                       "thread_index_in_simdgroup") 0))
                (after (cond
-                        ((equal name "buffer")
-                         (let ((num (take (cdr head) "(")))
-                           (if (member (peek num) (list "0" "1" "2" "3")) (take (cdr num) ")")
-                             (reject "unsupported buffer index" num))))
-                        ((member name (list "threadgroup_position_in_grid" "thread_index_in_threadgroup"
-                                            "threads_per_threadgroup" "simdgroup_index_in_threadgroup"
-                                            "thread_index_in_simdgroup"))
-                         (cdr head))
+                        ((pairp number)
+                         (if (member (peek number) (list "0" "1" "2" "3")) (take (cdr number) ")")
+                           (reject "unsupported buffer index" number)))
+                        ((fx>= id 0) (cdr head))
                         (t (reject "unsupported shader attribute" head)))))
-          (make-Decl (take (take after "]") "]") (Decl-ty d) (Decl-name d) (Decl-code d))))))
+          (make-Decl (take (take after "]") "]") (Decl-ty d) (Decl-name d) (Decl-code d)
+                     (if (pairp number) (cat "emu_buffer(msl_lane, " (peek number) ")")
+                       (cat "emu_position(msl_lane, " (str id) ")"))
+                     (Decl-space d))))))
 
-  ;; Parse parameter declarations before entering the function body.
-  (def- params ((ts (list str)) (env (map str any)) (acc (list Decl))) -> (list Decl)
+  ;; Parse parameter declarations before entering the function body. A tile is a C array, so a tile parameter would
+  ;; alias the caller's tile where Metal copies it. The shader passes tiles to intrinsics only.
+  (def- params ((ts (list Tok)) (env (map str any)) (acc (list Decl))) -> (list Decl)
     (if (and (null acc) (equal (peek ts) ")"))
-      (list (make-Decl (cdr ts) "" "" ""))
-      (let* ((base (base-type ts env ""))
-             (d (attribute (declarator (Decl-rest base) env (Decl-ty base))))
-             (tail (Decl-rest d))
-             (next (cons (make-Decl (cdr tail) (Decl-ty d) (Decl-name d) (cat (Decl-code base) (Decl-code d))) acc)))
+      (list (make-Decl (cdr ts) "" "" "" "" ""))
+      (let* ((base (base-type ts env "" ""))
+             (d (attribute (in-thread (declarator (Decl-rest base) env base "") ts)))
+             (tail (if (s/ends-with (Decl-ty d) "matrix") (reject "unsupported matrix parameter" ts) (Decl-rest d)))
+             (next (cons (make-Decl (cdr tail) (Decl-ty d) (Decl-name d) (cat (Decl-code base) (Decl-code d)) (Decl-source d) "") acc)))
         (if (equal (peek tail) ",")
           (params (cdr tail) env next)
           (progn (take tail ")") next)))))
 
   ;; Bind every parameter while retaining the outer type and callable declarations.
   (def- bind-params ((xs (list Decl)) (env (map str any))) -> (map str any)
-    (if (null xs) env (bind-params (cdr xs) (put env (cat "var:" (Decl-name (car xs))) (Decl-ty (car xs))))))
+    (if (null xs) env (bind-params (cdr xs) (put env (cat "var:" (Decl-name (car xs))) (cat "thread " (Decl-ty (car xs)))))))
 
-  ;; Accept only function definitions. External declarations cannot extend the call allowlist.
-  (def- function-def ((ts (list str)) (env (map str any))) -> Chunk
-    (let* ((base (base-type ts env ""))
-           (d (declarator (Decl-rest base) env (Decl-ty base)))
+  ;; The type of a scalar or pointer declaration is its text without the name.
+  (def- type-code ((d Decl)) -> str
+    (sub (Decl-code d) 0 (fx- (len (Decl-code d)) (fx+ (len (Decl-name d)) 1))))
+
+  ;; The harness contract for a kernel parameter, spelled out in the pins below rather than read back from the shader:
+  ;; its declaration text (name, type spelling and const qualifier), its canonical type (which holds the address space
+  ;; and tells a reference from a pointer) and the leaf call that supplies its binding. The lane leaf hands out buffers
+  ;; and positions by number, so the cast in an entry is only sound once the declaration has matched its pin.
+  (def- param-pin ((d Decl)) -> str
+    (cat (Decl-code d) "|" (Decl-ty d) "|" (Decl-source d)))
+
+  ;; Slab, weights and auxiliary input in device memory, then constant arguments, as every operation kernel receives them.
+  (def- op-buffers () -> (list str)
+    (list "B * S|*device uchar|emu_buffer(msl_lane, 0)"
+          "const B * W|*device uchar|emu_buffer(msl_lane, 1)"
+          "const B * X|*device uchar|emu_buffer(msl_lane, 2)"
+          "const ampk_mtl_op_args * a|&constant ampk_mtl_op_args|emu_buffer(msl_lane, 3)"))
+
+  ;; A one-dimensional grid: group position, lane index and group width.
+  (def- grid-1d () -> (list str)
+    (list "I g|uint|emu_position(msl_lane, 0)" "I t|uint|emu_position(msl_lane, 1)"
+          "I p|uint|emu_position(msl_lane, 2)"))
+
+  ;; SIMD group index and lane within it, for the kernels that reduce across lanes.
+  (def- simd-position () -> (list str)
+    (list "I s|uint|emu_position(msl_lane, 3)" "I l|uint|emu_position(msl_lane, 4)"))
+
+  ;; A two-dimensional matmul grid, without the group width that only decode reads.
+  (def- matmul-params () -> (list str)
+    (append (op-buffers) (list "U2 g|uint2|emu_position(msl_lane, 0)" "I t|uint|emu_position(msl_lane, 1)")
+            (simd-position)))
+
+  ;; Expected parameters of each kernel the lane leaf can dispatch, or nil for a shader helper. A new kernel
+  ;; needs a row here and a dispatch case in msl_lane.als, so an unknown attributed function is a rejection.
+  (def- kernel-params ((name str)) -> (list str)
+    (cond
+      ((member name (list "ampk_k_embed" "ampk_k_norm" "ampk_k_head_rmsnorm" "ampk_k_quant_a8"
+                          "ampk_k_elem" "ampk_k_rope" "ampk_k_kv_write" "ampk_k_argmax"))
+       (append (op-buffers) (grid-1d)))
+      ((equal name "ampk_k_attn") (append (op-buffers) (grid-1d) (simd-position)))
+      ((equal name "ampk_k_matmul_decode")
+       (append (matmul-params) (list "U2 p|uint2|emu_position(msl_lane, 2)")))
+      ((equal name "ampk_k_matmul_prefill") (matmul-params))
+      ((equal name "ampk_k_probe_math")
+       (append (list "B * S|*device uchar|emu_buffer(msl_lane, 0)"
+                     "const I * iu|*device uint|emu_buffer(msl_lane, 1)"
+                     "I * ou|*device uint|emu_buffer(msl_lane, 2)"
+                     "const ampk_mtl_probe_args * q|&constant ampk_mtl_probe_args|emu_buffer(msl_lane, 3)")
+               (grid-1d)))
+      (t nil)))
+
+  ;; True when any parameter carries a buffer or position attribute.
+  (def- attributed? ((xs (list Decl))) -> bool
+    (and (pairp xs) (or (not (equal (Decl-source (car xs)) "")) (attributed? (cdr xs)))))
+
+  ;; Hold a kernel to its pins before its body is read or its entry casts a buffer, and refuse a kernel or attributes
+  ;; that the harness does not dispatch. The pinned list is exact, so a missing, extra, reordered or doubly bound
+  ;; parameter fails too. Metal can only dispatch a function marked kernel. ret is the spelled return type.
+  (def- check-kernel ((name str) (kernel bool) (ret str) (xs (list Decl)) (ts (list Tok))) -> (list Decl)
+    (let ((expected (kernel-params name)))
+      (cond
+        ((and (null expected) (not kernel) (not (attributed? xs))) xs)
+        ((null expected) (reject (cat "kernel without a pin: " name) ts))
+        ((not kernel) (reject (cat "kernel marker missing: " name) ts))
+        ((not (equal ret "void")) (reject (cat "kernel return type differs from its pin: " name) ts))
+        ((equal (map-items param-pin xs) expected) xs)
+        (t (reject (cat "kernel parameters differ from their pins: " name) ts)))))
+
+  ;; The shader's type aliases, pinned to their host spelling and canonical type, because the pins above and the
+  ;; prototypes below assume them.
+  (def- alias-pin ((name str)) -> str
+    (cond
+      ((equal name "V") "float|float")
+      ((equal name "I") "uint32_t|uint")
+      ((equal name "L") "uint64_t|ulong")
+      ((equal name "H") "uint16_t|ushort")
+      ((equal name "B") "uint8_t|uchar")
+      ((equal name "K0") "bool|bool")
+      ((equal name "U2") "uint64_t|uint2")
+      ((equal name "M8") "simdgroup_float8x8|matrix")
+      (t "")))
+
+  ;; Cast one attributed argument to its parameter's type. check-kernel has already matched that type to its pin.
+  (def- entry-arg ((d Decl)) -> str
+    (cat "(" (type-code d) ")" (Decl-source d)))
+
+  ;; The C prototype of a scalar entry, as its Alien caller declares it and not read back from the shader. It comes
+  ;; before the entry that the shader's own parameters define, so the C compiler rejects a definition that differs.
+  (def- scalar-prototype ((name str)) -> str
+    (cat (cond
+           ((member name (list "ampk_f32_div" "fmx")) (cat "float msl_" name "(uint64_t *msl_lane, float a, float b)"))
+           ((equal name "ampk_f32_sqrt") "float msl_ampk_f32_sqrt(uint64_t *msl_lane, float x)")
+           ((equal name "bool_canary") "uint32_t msl_bool_canary(uint64_t *msl_lane, uint32_t a, uint32_t b)")
+           ((equal name "copy_canary") "void msl_copy_canary(uint64_t *msl_lane, uint32_t a, uint32_t b, float *out)")
+           (t (error (cat "no prototype for scalar entry " name))))
+         ";\n"))
+
+  ;; Export a kernel to the lane leaves as msl_NAME(lane), and each scalar function in names with its own parameters.
+  (def- entry ((name str) (ret str) (xs (list Decl)) (names (list str))) -> str
+    (cond
+      ((and (pairp xs) (not (equal (Decl-source (car xs)) "")))
+       (cat "int64_t msl_" name "(uint64_t *msl_lane) {\nmsl_fn_" name "("
+            (string-join (cons "msl_lane" (map-items entry-arg xs)) ", ") ");\nreturn 0;\n}\n"))
+      ((member name names)
+       (cat ret " msl_" name "(" (string-join (cons "uint64_t *msl_lane" (map-items Decl-code xs)) ", ") ") {\n"
+            (if (equal ret "void") "" "return ") "msl_fn_"
+            name "(" (string-join (cons "msl_lane" (map-items Decl-name xs)) ", ") ");\n}\n"))
+      (t "")))
+
+  ;; Accept only function definitions. External declarations cannot extend the call allowlist. A kernel becomes a static
+  ;; function, so the C compiler reports one without a lane entry as unused.
+  (def- function-def ((ts (list Tok)) (env (map str any)) (names (list str))) -> Chunk
+    (let* ((kernel (equal (peek ts) "kernel"))
+           (base (base-type (if kernel (cdr ts) ts) env "" ""))
+           (d (in-thread (declarator (Decl-rest base) env base "") ts))
            (name (Decl-name d))
            (ret (Decl-ty d))
+           (spelled (cat (Decl-code base) (type-code d)))
            (ps (params (take (Decl-rest d) "(") env nil))
-           (xs (if (equal (Decl-name (car ps)) "") nil (reverse ps)))
-           (vars (bind-params xs env))
+           (xs (check-kernel name kernel spelled (if (equal (Decl-name (car ps)) "") nil (reverse ps)) ts))
+           (vars (bind-params xs (if kernel (put env "kernel" t) env)))
+           (_ (if (or (has env (cat "fn:" name)) (not (null (intrinsic name nil)))
+                      (member name (list "as_type" "make_filled_simdgroup_matrix" "simd_shuffle_xor")))
+                (reject "duplicate or reserved function" ts) nil))
            (body (block (take (Decl-rest (car ps)) "{") vars ret nil)))
-      (if (or (has env (cat "fn:" name)) (not (null (intrinsic name nil)))
-              (member name (list "as_type" "make_filled_simdgroup_matrix" "simd_shuffle_xor")))
-        (reject "duplicate or reserved function" ts)
-        (make-Chunk (Chunk-rest body) (put env (cat "fn:" name) (cons ret (map-items Decl-ty xs)))
-                    (cat (Decl-code base) (Decl-code d) "(" (string-join (map-items Decl-code xs) ", ") ") "
-                         (Chunk-code body))))))
+      (make-Chunk (Chunk-rest body) (put env (cat "fn:" name) (cons ret (map-items Decl-ty xs)))
+                  (cat (if kernel "static " "") spelled " msl_fn_" name "("
+                       (string-join (cons "uint64_t *msl_lane" (map-items Decl-code xs)) ", ") ") "
+                       (Chunk-code body) (entry name (map-get-or env (cat "host:" ret) ret) xs names)))))
 
   ;; Collect aggregate members in declaration order.
-  (def- struct-body ((ts (list str)) (env (map str any)) (name str) (acc (list str))) -> Chunk
+  (def- struct-body ((ts (list Tok)) (env (map str any)) (name str) (acc (list str))) -> Chunk
     (if (equal (peek ts) "}")
-      (make-Chunk (take (cdr ts) ";") env (cat "struct " name " {\n" (bytes-concat (reverse acc)) "};\n"))
+      (make-Chunk (take (cdr ts) ";") env (cat "typedef struct " name " {\n" (bytes-concat (reverse acc)) "} " name ";\n"))
       (let ((m (declaration ts env (cat "field:" name ".") (cat "aggregate:" name))))
         (struct-body (Chunk-rest m) (Chunk-env m) name (cons (Chunk-code m) acc)))))
 
   ;; Read all top-level declarations, preserving only the grammar used by the shader.
-  (def- translation-unit ((ts (list str)) (env (map str any)) (acc (list str))) -> str
-    (if (null ts)
+  (def- translation-unit ((ts (list Tok)) (env (map str any)) (names (list str)) (acc (list str))) -> str
+    (if (equal (peek ts) "")
       (bytes-concat (reverse acc))
       (let* ((head (peek ts))
              (item (cond
                      ((equal head "typedef")
-                      (let* ((base (base-type (cdr ts) env "")) (rest (Decl-rest base))
-                             (name (name-at rest)))
-                        (if (not (equal (type-of env name) "")) (reject "duplicate type" rest)
-                          (make-Chunk (take (cdr rest) ";") (put env (cat "type:" name) (Decl-ty base))
-                                      (cat "typedef " (Decl-code base) " " name ";\n")))))
+                      (let* ((base (base-type (cdr ts) env "" "")) (rest (Decl-rest base))
+                             (name (name-at rest)) (matrix (equal (Decl-ty base) "matrix"))
+                             (pin (alias-pin name)))
+                        (cond
+                          ((not (equal (type-of env name) "")) (reject "duplicate type" rest))
+                          ((not (equal (Decl-space base) "")) (reject "unsupported address space" ts))
+                          ((and (not (equal pin ""))
+                                (not (equal (cat (Decl-code base) "|" (Decl-ty base)) pin)))
+                           (reject (cat "shader type alias differs from its pin: " name) rest))
+                          (t
+                           (make-Chunk (take (cdr rest) ";") (put env (cat "type:" name) (Decl-ty base))
+                                       (cat "typedef " (if matrix "float" (Decl-code base)) " " name
+                                            (if matrix "[64];\n" ";\n")))))))
                      ((equal head "struct")
                       (let ((name (name-at (cdr ts))))
                         (if (not (equal (type-of env name) "")) (reject "duplicate type" ts)
                           (struct-body (take (cdr (cdr ts)) "{") (put env (cat "type:" name) name) name nil))))
-                     (t (function-def ts env)))))
-        (translation-unit (Chunk-rest item) (Chunk-env item) (cons (Chunk-code item) acc)))))
+                     (t (function-def ts env names)))))
+        (translation-unit (Chunk-rest item) (Chunk-env item) names (cons (Chunk-code item) acc)))))
 
-  ;; Validate the shader and require a real policy operation before adding the copy canary.
-  (def instrument ((shader str) (canary str)) -> str
-    (let ((out (translation-unit (lex shader 0 nil) (initial-env) nil)))
-      (if (not (or (s/contains out "msl_binary(") (s/contains out "msl_compare(")))
-        (error "zero instrumented binary32 operations before canary")
-        (let ((copy (translation-unit (lex canary 0 nil) (initial-env) nil)))
-          (cat out "\nextern \"C\" " (s/replace-all copy "void copy_canary" "void msl_copy_canary")))))))
+  ;; Lower a shader, preprocessed with its address spaces and line markers intact, under the software FTZ policy or under
+  ;; the host's own binary32 arithmetic. names lists the scalar functions the harness calls, each declared before the
+  ;; shader. The software policy must reach at least one operation.
+  (def lower ((shader str) (soft bool) (names (list str))) -> str
+    (let ((out (cat (bytes-concat (map-items scalar-prototype names))
+                    (translation-unit (lex shader 0 "shader" 1 nil) (initial-env soft) names nil))))
+      (if (and soft (not (or (s/contains out "msl_binary(") (s/contains out "msl_compare("))))
+        (error "zero instrumented binary32 operations")
+        out))))

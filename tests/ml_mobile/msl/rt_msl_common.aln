@@ -35,23 +35,24 @@
   ;; Random Layout-0 weight buffer, byte size, and updated PRNG state.
   (struct RandBuf (ptr int) (sz i64) (rng i64))
 
-  ;; Standard C11 / libm / libampk direct FFI bindings plus minimal inline forwarders from the MSL host bridge.
+  ;; Standard C11 / libm / libampk direct FFI bindings. The "math" probe of mlm_c_probes.aln makes the production
+  ;; headers' inline functions linkable. Its hx_ entries pass a float as its binary32 word.
   (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
   (extern-c x-free "free" ((p c-ptr)) -> void)
   (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
-  (extern-c x-div-strict "msl_c_div_strict" ((a u32) (b u32)) -> u32)
+  (extern-c x-div-strict "emu_host_div" ((a i64) (b i64)) -> i64)
   (extern-c x-sqrt-f32 "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
-  (extern-c x-f32-to-f16 "msl_c_f32_to_f16" ((u u32)) -> u32)
-  (extern-c x-f16-to-f32 "msl_c_f16_to_f32" ((h u32)) -> u32)
+  (extern-c x-f32-to-f16 "hx_f32_to_f16" ((u u32)) -> u32)
+  (extern-c x-f16-to-f32 "hx_f16_to_f32" ((h u32)) -> u32)
   (extern-c x-silu-f32 "ampk_math_e10_silu_f32" ((u f32)) -> f32)
   (extern-c x-gelu-f32 "ampk_math_e10_gelu_f32" ((u f32) (v i64)) -> f32)
   (extern-c x-expdiff-f32 "ampk_math_e10_expdiff_f32" ((a f32) (b f32)) -> f32)
-  (extern-c x-fmax "msl_c_fmax" ((a u32) (b u32)) -> u32)
-  (extern-c x-sum-f32 "msl_c_sum_f32" ((p c-ptr) (n u64)) -> u32)
-  (extern-c x-sum-sq-f32 "msl_c_sum_sq_f32" ((p c-ptr) (n u64)) -> u32)
-  (extern-c x-dot-f16-f32 "msl_c_dot_f16_f32" ((k c-ptr) (q c-ptr) (n u64)) -> u32)
-  (extern-c x-q4k-sc-m "msl_c_q4k_sc_m" ((p c-ptr) (idx u32) (o8 c-ptr)) -> void)
+  (extern-c x-fmax "hx_fmax" ((a u32) (b u32)) -> u32)
+  (extern-c x-sum-f32 "hx_sum_f32" ((p c-ptr) (n u32)) -> u32)
+  (extern-c x-sum-sq-f32 "hx_sum_sq_f32" ((p c-ptr) (n u32)) -> u32)
+  (extern-c x-dot-f16-f32 "hx_dot_f16_f32" ((k c-ptr) (q c-ptr) (n u32)) -> u32)
+  (extern-c x-q4k-sc-m "ampk_q4_k_decode_sc_m" ((p c-ptr) (idx u32) (sc c-ptr) (m c-ptr)) -> void)
   (extern-c x-probe-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
   (extern-c x-probe-kv-row "ampk_mtl_e11_ftz_kv_row"
             ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
@@ -77,7 +78,7 @@
   (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (if (fx> n 0) (x-memcmp a b n) 0))
   ;; Strict std::fmaf on binary32 bit patterns.
   (def c-fmaf ((a i64) (b i64) (c i64)) -> i64 !ffi (f64->f32-bits (x-fmaf (f32-bits->f64 a) (f32-bits->f64 b) (f32-bits->f64 c))))
-  ;; Strict volatile binary32 division on bit patterns.
+  ;; Strict binary32 division on bit patterns.
   (def c-div-strict ((a i64) (b i64)) -> i64 !ffi (x-div-strict a b))
   ;; Strict ampk_sqrt_f32 on binary32 bits.
   (def c-sqrt-f32 ((x i64)) -> i64 !ffi (f64->f32-bits (x-sqrt-f32 (f32-bits->f64 x))))
@@ -100,7 +101,7 @@
   ;; Strict ampk_dot_f16_f32 returning binary32 bits.
   (def c-dot-f16-f32 ((k int) (q int) (n i64)) -> i64 !ffi (x-dot-f16-f32 k q n))
   ;; Decode Q4_K (scale, min) pair at index idx into 8-byte buffer o8.
-  (def c-q4k-sc-m ((p int) (idx i64) (o8 int)) -> i64 !ffi (x-q4k-sc-m p idx o8) 0)
+  (def c-q4k-sc-m ((p int) (idx i64) (o8 int)) -> i64 !ffi (x-q4k-sc-m p idx o8 (ffi-ptr-add o8 4)) 0)
   ;; Populate 24 u32 FTZ 5-tuple probe inputs via ampk_mtl_e11_ftz_p5 (returns 1).
   (def c-probe-p5 ((o int)) -> i64 !ffi (x-probe-p5 o 96))
   ;; Populate shared trace-normal KV row via ampk_mtl_e11_ftz_kv_row (returns 1).
@@ -477,7 +478,7 @@
     (if (fx>= j k)
       0
       (progn
-        (ffi-write-i32 dst (fx* j 4) (x-f16-to-f32 (ffi-read-u16 raw (fx+ base (fx* j 2)))))
+        (ffi-write-i32 dst (fx* j 4) (c-f16-to-f32 (ffi-read-u16 raw (fx+ base (fx* j 2)))))
         (deq-f16-loop raw base dst (fx+ j 1) k))))
 
   ;; Dequantize one Q4_0/Q8_0 block (32 elements) into f32 dst.
@@ -499,7 +500,7 @@
     (if (fx>= b nb)
       0
       (let* ((blk (fx+ rp (fx* b bs)))
-             (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw blk)))))
+             (d (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 raw blk)))))
         (deq-q32-elems raw blk d is-q4 dst (fx* b 32) 0)
         (deq-q32-blks raw rp bs is-q4 dst (fx+ b 1) nb))))
 
@@ -519,10 +520,10 @@
     (if (fx>= p0 4)
       0
       (progn
-        (x-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx* p0 2) tmp8)
+        (c-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx* p0 2) tmp8)
         (let* ((sc0 (ffi-read-i32 tmp8 0))
                (m0 (ffi-read-i32 tmp8 4))
-               (_ (x-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx+ (fx* p0 2) 1) tmp8))
+               (_ (c-q4k-sc-m (ffi-ptr-add raw (fx+ hb 4)) (fx+ (fx* p0 2) 1) tmp8))
                (sc1 (ffi-read-i32 tmp8 0))
                (m1 (ffi-read-i32 tmp8 4))
                (ds0 (f32-round (f64* d (f64 sc0))))
@@ -561,12 +562,12 @@
       (progn
         (if is-q4k
           (let* ((hb (fx* (fx+ (fx* row nb) s) 144))
-                 (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw hb))))
-                 (dm (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw (fx+ hb 2))))))
+                 (d (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 raw hb))))
+                 (dm (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 raw (fx+ hb 2))))))
             (deq-q4k-pairs raw hb d dm dst (fx* s 256) tmp8 0))
           (let* ((qb (fx* (fx+ (fx* row nb) s) 210))
                  (hb (fx+ qb 192))
-                 (d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 raw (fx+ hb 16))))))
+                 (d (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 raw (fx+ hb 16))))))
             (deq-q6k-half raw qb (fx+ qb 128) hb d dst (fx* s 256) 0)
             (deq-q6k-half raw (fx+ qb 64) (fx+ qb 160) (fx+ hb 8) d dst (fx+ (fx* s 256) 128) 0)))
         (deq-qk-sbs raw row nb is-q4k dst tmp8 (fx+ s 1)))))
@@ -602,8 +603,8 @@
       acc
       (let* ((wb (ffi-ptr-add w (fx* b bs)))
              (ab (ffi-ptr-add a (fx* b 36)))
-             (dw (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 0))))
-             (da (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 ab 0)))))
+             (dw (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 wb 0))))
+             (da (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 ab 0)))))
         (abs-sum-q32 w a bs is-q4 (fx+ b 1) nb (abs-sum-q32-elems wb ab dw da is-q4 0 acc)))))
 
   ;; Exact binary64 absolute term sum T for one Q4_K sub-block (32 elems).
@@ -623,7 +624,7 @@
     (if (fx>= i 8)
       acc
       (progn
-        (x-q4k-sc-m (ffi-ptr-add wb 4) i tmp8)
+        (c-q4k-sc-m (ffi-ptr-add wb 4) i tmp8)
         (let* ((sc (ffi-read-i32 tmp8 0))
                (mn (ffi-read-i32 tmp8 4))
                (qp (ffi-ptr-add wb (fx+ 16 (fx* (fxshr i 1) 32))))
@@ -661,10 +662,10 @@
              (da (f32-bits->f64 (ffi-read-u32 ab 0)))
              (na (if is-q4k
                    (abs-sum-q4k-sb wb ab
-                                   (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 0)))
-                                   (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 2)))
+                                   (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 wb 0)))
+                                   (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 wb 2)))
                                    da tmp8 0 acc)
-                   (let ((d (f32-bits->f64 (x-f16-to-f32 (ffi-read-u16 wb 208)))))
+                   (let ((d (f32-bits->f64 (c-f16-to-f32 (ffi-read-u16 wb 208)))))
                      (abs-sum-q6k-half wb ab 1 d da 0 (abs-sum-q6k-half wb ab 0 d da 0 acc))))))
         (abs-sum-qk w a is-q4k tmp8 (fx+ s 1) nb na))))
 

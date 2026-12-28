@@ -14,9 +14,11 @@
 (extern-c x-fma-input "msl_ftz_fma_input" ((cfg i64) (bits i64)) -> f32)
 (extern-c x-fma-result "msl_ftz_fma_result" ((cfg i64) (a i64) (b i64) (c i64) (bits i64) (events c-ptr)) -> i64)
 (extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
-(extern-c x-copy-canary "msl_copy_canary" ((a u32) (b u32) (out c-ptr)) -> void)
+(extern-c x-ftz-fmax "emu_f32_fmax" ((a u32) (b u32)) -> u32)
+(extern-c x-copy-canary "msl_copy_canary" ((lane c-ptr) (a u32) (b u32) (out c-ptr)) -> void)
+(extern-c x-bool-canary "msl_bool_canary" ((lane c-ptr) (a u32) (b u32)) -> u32)
 
-;; The host shader adapter exposes the caller-owned policy counters and flags in TLS.
+;; The lane leaves own the caller's policy counters and flags.
 (def- x-ftz-set ((cfg i64)) -> i64 !ffi
   (ffi-write-i32 (x-policy) 8 cfg)
   0)
@@ -208,10 +210,38 @@
     (x-ftz-set (strict-cfg))
     res))
 
-;; Prove hostile_transport flushes shader copies and assignments AND catches FLOAT_RT float transport.
+;; Compare the shader's fmx on two bit patterns with want under one configuration.
+(def- fmax-is? ((cfg i64) (a i64) (b i64) (want i64)) -> bool !ffi
+  (x-ftz-set cfg)
+  (let ((got (x-ftz-fmax a b)))
+    (x-ftz-set (strict-cfg))
+    (fx= got want)))
+
+;; Run the lowered store canary on two bit patterns and compare the raw bytes it left in the buffer. The policy
+;; record stands in for a lane here, because a lane starts with the same event count and configuration.
+(def- copy-canary-is? ((cfg i64) (a i64) (b i64) (want-a i64) (want-b i64)) -> bool !ffi
+  (let ((out (mc/c-calloc 8)))
+    (mc/c-memset out 90 8)
+    (x-ftz-set cfg)
+    (x-copy-canary (x-policy) a b out)
+    (x-ftz-set (strict-cfg))
+    (let ((ok (and (fx= (ffi-read-u32 out 0) want-a) (fx= (ffi-read-u32 out 4) want-b))))
+      (mc/c-free out)
+      ok)))
+
+;; ((1.0 < 2.0) - 2u) >> 1 under one policy. A comparison is a bool that promotes to int, so the subtraction wraps to 32
+;; bits before the shift. A 64-bit comparison result would shift in ones instead.
+(def- bool-canary-ok? ((cfg i64)) -> bool !ffi
+  (x-ftz-set cfg)
+  (let ((r (x-bool-canary (x-policy) 1065353216 1073741824)))
+    (x-ftz-set (strict-cfg))
+    (fx= r 2147483647)))
+
+;; Prove hostile_transport flushes shader copies and assignments AND catches FLOAT_RT float transport. The canary's
+;; second slot stores a bit cast directly, so only store transport can flush it, unlike fmx, whose operands a load
+;; or a comparison would flush first. Strict keeps both subnormals, and hostile keeps the smallest normals.
 (def- check-hostile-transport-canary ((base-cfg i64)) -> i64 (!io !ffi)
   (let* ((host (fxor base-cfg 4))
-         (o8 (mc/c-calloc 8))
          (ctrl (mc/c-calloc 64))
          (rti (mc/c-calloc 128))
          (rto (mc/c-calloc 128))
@@ -220,14 +250,19 @@
     (ffi-write-i32 rti 8 4194304) (ffi-write-i32 rti 12 2155872255)
     (ffi-write-i32 rti 16 2147483648) (ffi-write-i32 rti 20 0)
     (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0)
-    (mc/c-memset o8 90 8)
-    (x-ftz-set host)
-    (x-copy-canary 2147483649 4194304 o8)
     (x-ftz-probe host ctrl rti rto pa 1 32)
-    (let ((ok (and (= (ffi-read-u64 o8 0) 0) (fx= (ffi-read-u32 rto 0) 0) (fx= (ffi-read-u32 rto 4) 0)
+    (let ((ok (and (bool-canary-ok? (strict-cfg)) (bool-canary-ok? host)
+                   (copy-canary-is? (strict-cfg) 2147483649 4194304 2147483649 4194304)
+                   (copy-canary-is? host 2147483649 4194304 0 0)
+                   (copy-canary-is? host 8388608 2155872256 8388608 2155872256)
+                   (fmax-is? (strict-cfg) 4194304 2147483649 4194304)
+                   (fmax-is? (strict-cfg) 2147483649 2147483650 2147483649)
+                   (fmax-is? host 4194304 2147483649 0)
+                   (fmax-is? host 2147483649 2147483650 0)
+                   (fx= (ffi-read-u32 rto 0) 0) (fx= (ffi-read-u32 rto 4) 0)
                    (fx= (ffi-read-u32 rto 8) 0) (fx= (ffi-read-u32 rto 12) 0))))
-      (mc/c-free o8) (mc/c-free ctrl) (mc/c-free rti) (mc/c-free rto) (mc/c-free pa)
-      (if ok 0 (progn (print-err "[FAIL] hostile_transport canary failed") 1)))))
+      (mc/c-free ctrl) (mc/c-free rti) (mc/c-free rto) (mc/c-free pa)
+      (if ok 0 (progn (print-err "[FAIL] hostile_transport or comparison canary failed") 1)))))
 
 ;; Build quantized EMBED weight buffer (4096 B) matching msl_ftz_emu.cpp build_qemb_fixtures.
 (def- fill-qemb-weights ((w int) (i i64)) -> i64 !ffi
@@ -1090,4 +1125,4 @@
               (print-err (cat "[FAIL] ftz oracle barrier divergences=" (str (msl/divergences)))) 1)
              (t
               (print "AMPK_MSL_FTZ_ORACLE_PASSED (36 5-tuple configs: probe+float_rt+class1(div/sqrt/embed/q8/kv/argmax)+class2_trace_normal_0ulp+directional_witnesses+class3_sec53_bounds+qualification)")
-              0)))))))
+              (msl/release-policy 0))))))))

@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/msl/rt_msl_cpu_emu.aln -- Pure-Alien strict IEEE-754 MSL CPU emulator conformance
 ;;; suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5, 6.3, 8.4 and 10.2).
-;;; Drives tests/ml_mobile/msl_emu_bridge.cpp (which compiles the verbatim embedded MSL shader).
+;;; Runs the embedded MSL shader, lowered by tests/ml_mobile/msl_instrument.aln with host binary32 arithmetic.
 
 (import rt_msl_common :as mc)
 (import rt_msl_dispatch :as msl)
@@ -9,7 +9,6 @@
 
 (extern-c x-emu-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
 (extern-c x-emu-sqrt "emu_f32_sqrt" ((ux u32)) -> u32)
-(extern-c x-emu-sqrt-entry "emu_sqrt_scan_entry" () -> c-ptr)
 (extern-c x-pthread-create "pthread_create" ((thr c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
 (extern-c x-pthread-join "pthread_join" ((thr u64) (ret c-ptr)) -> i32)
 (extern-c x-slice-quant "ampk_scalar_quant" ((x c-ptr) (n i64) (out c-ptr) (bytes i64) (ne i64)) -> i64)
@@ -201,7 +200,7 @@
     (let ((s (ffi-ptr-add scans (fx* i 56))))
       (ffi-write-u64 s 0 (fx* i 536870912))
       (ffi-write-u64 s 8 (fx* (fx+ i 1) 536870912))
-      (let ((rc (x-pthread-create (ffi-ptr-add s 48) 0 (x-emu-sqrt-entry) s)))
+      (let ((rc (x-pthread-create (ffi-ptr-add s 48) 0 (msl/leaf-address "emu_sqrt_scan") s)))
         (if (fx= rc 0)
           (scan-start scans (fx+ i 1))
           (progn (print-err (cat "[FAIL] sqrt sweep worker " (str i) " did not start: " (str rc))) 2))))))
@@ -605,4 +604,4 @@
          (cond
            ((fx= rc -1) (print-err usage) 2)
            ((not (fx= rc 0)) 1)
-           (t (report-emu-success full smoke name))))))))
+           (t (msl/release-policy (report-emu-success full smoke name)))))))))

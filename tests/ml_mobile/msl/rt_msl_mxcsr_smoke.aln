@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln -- Pure-Alien hardware-MXCSR MSL smoke test
 ;;; (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Section 6.3).
-;;; Runs verbatim MSL compiled with -frounding-math -fno-lto (+ -mfma when available).
+;;; Runs the lowered MSL shader compiled with -frounding-math -fno-lto (+ -mfma when available).
 ;;; The mode runs on an isolated native actor thread. Shader lanes inherit its MXCSR.
 
 (import rt_msl_common :as mc)
@@ -319,7 +319,7 @@
              ((not (fx= (check-mode host 40832 nil) 0)) 1)
              (t
               (print "AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)")
-              0))))
+              (msl/release-policy 0)))))
       (x-fenv-leave saved)
       (mc/c-free saved)
       rc)))
