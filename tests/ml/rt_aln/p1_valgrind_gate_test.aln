@@ -1,0 +1,757 @@
+;;; tests/ml/rt_aln/p1_valgrind_gate_test.aln -- Checks the Valgrind gate of ext/ml/rt_aln/builder/valgrind_gate.aln.
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
+;;; -O1 --gc-size 65536:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/p1_valgrind_gate_test.aln --link-exe BIN && BIN
+;;;
+;;; The judge gets written reports. A stand-in for Valgrind checks the options and the environment it is started with, and
+;;; decides what each rerun reports. Another one leaves processes behind, for the time limit and for a signal. A caller that
+;;; changes its environment or ignores SIGCHLD before it calls the gate runs with a stand-in and with Valgrind. The live part
+;;; builds an Alien program with real memory faults, and the gate itself, at three compiler settings. Every fault leaves the
+;;; exit status 0 without Memcheck, so only the gate can catch it. The sweep over the stack positions of the system loader
+;;; runs at one setting, because the loader does not depend on the compiler. The live part needs Valgrind and is reported as
+;;; a skip without one. The gate is a separate process because its [FAIL] lines would fail this suite.
+(import builder.valgrind_gate :as vg)
+(import sh :as sh)
+(import str :as s)
+
+;; One check that has passed. Stops the test when it has not.
+(def- check ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "p1_valgrind_gate: " label))))
+
+;; ---- Written reports ----
+
+;; Lines as a process with this ID writes them.
+(def- lines-of ((pid str) (lines (list str))) -> str
+  (if (null lines) "" (cat "==" pid "== " (car lines) "\n" (lines-of pid (cdr lines)))))
+
+;; One program image of a process: the header and the given lines.
+(def- image ((pid str) (lines (list str))) -> str
+  (lines-of pid (append (list "Memcheck, a memory error detector" "Command: ./program" "Parent PID: 1" "") lines)))
+
+;; A report of process 7 with the given lines.
+(def- report ((lines (list str))) -> str (image "7" lines))
+
+;; Last line of a report with n errors.
+(def- summary ((n i64)) -> str (cat "ERROR SUMMARY: " (str n) " errors from " (str n) " contexts (suppressed: 0 from 0)"))
+
+;; Leak part of a report, for blocks lost for good, lost through another block, and hidden by a suppression.
+(def- leaks ((definite str) (indirect str) (hidden str)) -> (list str)
+  (list (usage) "LEAK SUMMARY:" (cat "   definitely lost: " definite) (cat "   indirectly lost: " indirect)
+        "     possibly lost: 304 bytes in 1 blocks" "   still reachable: 8 bytes in 1 blocks" (cat "        suppressed: " hidden)))
+
+;; Heap use of a program with one block.
+(def- usage () -> str "  total heap usage: 1 allocs, 1 frees, 41 bytes allocated")
+
+;; Heap use of a program without any block.
+(def- no-usage () -> str "  total heap usage: 0 allocs, 0 frees, 0 bytes allocated")
+
+;; End of the report on a program without any fault.
+(def- done () -> (list str) (list (usage) (freed) (summary 0)))
+
+;; Leak part of a report on a program that freed everything.
+(def- freed () -> str "All heap blocks were freed -- no leaks are possible")
+
+;; First line of the errors here.
+(def- branch-error () -> str "Conditional jump or move depends on uninitialised value(s)")
+
+;; The false error of the glibc loader, as Memcheck writes it.
+(def- loader-error () -> (list str)
+  (list (branch-error) "   at 0x40260DD: strcmp (strcmp-avx2.S:577)" "   by 0x400BA68: _dl_name_match_p (dl-misc.c:69)"
+        "   by 0x4008EB3: _dl_map_object (dl-load.c:1949)" "   by 0x401E1EF: do_preload (rtld.c:817)"
+        "   by 0x401F0D6: handle_preload_list (rtld.c:893)" "   by 0x402219F: dl_main (rtld.c:1875)"
+        "   by 0x401D4F2: _dl_sysdep_start (dl-sysdep.c:141)" "   by 0x401DB47: ??? (in /usr/lib64/ld-linux-x86-64.so.2)"
+        "   by 0x1: ???" "   by 0x1FFEFFABC2: ???"
+        " Uninitialised value was created by a stack allocation" "   at 0x401F06E: handle_preload_list (rtld.c:870)" ""))
+
+;; The error of a program that has its own function with the name handle_preload_list.
+(def- own-error () -> (list str)
+  (list (branch-error) "   at 0x484AFA8: strcmp (vg_replace_strmem.c:940)" "   by 0x4022B5: handle_preload_list (own.aln:6)"
+        "   by 0x402BCA: main (own.aln:9)" " Uninitialised value was created by a stack allocation"
+        "   at 0x4022A0: handle_preload_list (own.aln:5)" ""))
+
+;; End of a report with n errors, of which some are in the list at the end.
+(def- totals ((n i64) (listed (list (list str)))) -> (list str)
+  (append (list (usage) (freed) (summary n)) (append (listing listed 1 n) (list (summary n)))))
+;; The list of errors at the end of a report, from number i on.
+(def- listing ((errors (list (list str))) (i i64) (n i64)) -> (list str)
+  (if (null errors) nil
+    (cons (cat "1 errors in context " (str i) " of " (str n) ":") (append (car errors) (listing (cdr errors) (fx+ i 1) n)))))
+
+;; A complete report of a process on one error.
+(def- one-error ((pid str) (lines (list str))) -> str (image pid (append lines (totals 1 (list lines)))))
+
+;; Checks what the judge says about an exit status and the text of all reports, with options of the caller.
+(def- judged-with ((allow (list str)) (label str) (want any) (rc i64) (text str)) -> i64
+  (check label (eq (vg/Verdict-state (vg/judge rc text '("/lib/ld-linux-aarch64.so.1" "/usr/lib64/ld-linux-x86-64.so.2") allow)) want)))
+
+;; The same for a caller that accepts exec.
+(def- judged ((label str) (want any) (rc i64) (text str)) -> i64 (judged-with '("--allow-exec") label want rc text))
+
+;; The judge passes only complete reports without any problem.
+(def- judge-checks () -> i64
+  (let* ((zero "0 bytes in 0 blocks") (lost "40 bytes in 1 blocks") (clean (report (done))) (clean8 (image "8" (done))))
+    (+ (judged "everything freed" 'clean 0 clean)
+       (judged "only reachable and possibly lost blocks" 'clean 0 (report (append (leaks zero zero zero) (list (summary 0)))))
+       (judged "two clean processes" 'clean 0 (cat clean clean8))
+       (judged "no report" 'failed 0 "")
+       (judged "text of another program" 'failed 0 (cat "core\n== x\n==7==\n" (freed) "\n" (summary 0) "\n"))
+       (judged "second process has only a header" 'failed 0 (cat clean (image "8" nil)))
+       (judged "report ends before its summary" 'failed 0 (report (list (usage) (freed))))
+       (judged "report without a leak check" 'failed 0 (report (list (usage) (summary 0))))
+       (judged "report with two summaries" 'failed 0 (report (list (usage) (freed) (summary 0) (summary 0))))
+       (judged "report without the header" 'failed 0 (lines-of "7" (done)))
+       (judged "one error" 'failed 0 (one-error "7" (list "Invalid write of size 1" "   at 0x4025B3: main (own.aln:12)")))
+       (judged "error of a child" 'failed 0 (cat clean (one-error "8" (list "Invalid read of size 1" "   at 0x4025B3: main"))))
+       (judged "definite leak, 0 errors" 'failed 0 (report (append (leaks lost zero zero) (list (summary 0)))))
+       (judged "definite leak next to the line for no leaks" 'failed 0
+         (report (append (leaks lost zero zero) (list (freed) (summary 0)))))
+       (judged "leak of an empty block" 'failed 0 (report (append (leaks "0 bytes in 1 blocks" zero zero) (list (summary 0)))))
+       (judged "indirect leak" 'failed 0 (report (append (leaks zero lost zero) (list (summary 0)))))
+       (judged "suppressed leak" 'failed 0 (report (append (leaks zero zero lost) (list (summary 0)))))
+       (judged "suppressed error" 'failed 0 (report (list (usage) (freed) "ERROR SUMMARY: 0 errors from 0 contexts (suppressed: 1 from 1)")))
+       (judged "command fails, clean report" 'failed 1 clean)
+       (judged "command exits 99, clean report" 'failed 99 clean)
+       (heap-checks))))
+
+;; A process with 0 allocations passes only when it has the library with which Memcheck sees them.
+(def- heap-checks () -> i64
+  (let* ((none (list (no-usage) (freed) (summary 0))) (note "Reading syms from /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so")
+         (noted (lambda ((pid str) (text str)) -> str (cat "--" pid "-- " text "\n")))
+         (bare (lambda ((pid str) (parent str)) -> str (lines-of pid (list "Memcheck, a memory error detector" (cat "Parent PID: " parent)))))
+         (loaded (cat (bare "7" "1") (noted "7" note))))
+    (+ (judged "0 allocations, no library" 'failed 0 (report none))
+       (judged-with '("--allow-no-preload") "0 allocations, no library, accepted" 'clean 0 (report none))
+       (judged "no line on heap use" 'failed 0 (report (list (freed) (summary 0))))
+       (judged "0 allocations with the library" 'clean 0 (cat loaded (lines-of "7" none)))
+       (judged "another library" 'failed 0 (cat (bare "7" "1") (noted "7" "Reading syms from /usr/lib64/libc.so.6") (lines-of "7" none)))
+       (judged "library of another process" 'failed 0 (cat loaded (bare "8" "1") (lines-of "7" none) (lines-of "8" none)))
+       (judged "forked process has the library of its parent" 'clean 0 (cat loaded (bare "8" "7") (lines-of "7" none) (lines-of "8" none)))
+       (judged "no library after exec" 'failed 0 (cat loaded (bare "7" "1") (lines-of "7" none)))
+       (judged "no library in a child after exec" 'failed 0
+         (cat loaded (bare "8" "7") (bare "8" "7") (lines-of "7" none) (lines-of "8" none))))))
+
+;; Processes that call exec, die from a signal, or write at the same time.
+(def- process-checks () -> i64
+  (let* ((done (done)) (clean (report done)) (write (list "Invalid write of size 1" "   at 0x4025B3: main (own.aln:12)")))
+    (+ (judged "exec" 'clean 0 (cat (report nil) clean))
+       (judged-with nil "exec that the caller does not accept" 'failed 0 (cat (report nil) clean))
+       (judged-with nil "exec of a child that the caller does not accept" 'failed 0 (cat clean (image "8" nil) (image "8" done)))
+       (judged-with nil "loader error before an exec that the caller does not accept" 'failed 0 (cat (report (loader-error)) clean))
+       (judged-with nil "a forked process without exec" 'clean 0 (cat clean (image "8" done)))
+       (judged "exec twice, with a warning" 'clean 0
+         (cat (report (list "Warning: invalid file descriptor 1024 in syscall close()")) (report nil) clean))
+       (judged "error before exec" 'failed 0 (cat (report write) clean))
+       (judged "error before the first of two execs" 'failed 0 (cat (report write) (report nil) clean))
+       (judged "process ends before the report after exec" 'failed 0 (cat clean (report nil)))
+       (judged "complete report with an error, then the same process ID" 'failed 0 (cat (one-error "7" write) clean))
+       (judged "loader error before exec" 'rerun 0 (cat (report (loader-error)) clean))
+       (judged "loader error and another one before exec" 'failed 0 (cat (report (append (loader-error) write)) clean))
+       (judged "own handle_preload_list before exec" 'failed 0 (cat (report (own-error)) clean))
+       (judged "child dies from a signal, 0 errors" 'failed 0
+         (cat clean (image "8" (cons "Process terminating with default action of signal 11 (SIGSEGV)" done))))
+       (judged "child dies from a signal after a loader error" 'failed 0
+         (cat clean (one-error "8" (append (loader-error) (list "Process terminating with default action of signal 6 (SIGABRT): dumping core")))))
+       (line-checks write done))))
+
+;; First 512 bytes of a longer line of a process. Valgrind writes such a piece at once.
+(def- piece ((pid str)) -> str (let ((start (cat "==" pid "== Command: ./program "))) (cat start (s/repeat "a" (fx- 512 (len start))))))
+
+;; A prefix counts only at the start of a line. The arguments of a program are not its report, whatever they look like.
+(def- line-checks ((write (list str)) (done (list str))) -> i64
+  (let* ((header "Memcheck, a memory error detector") (clean (report done)) (words (cat "==7== " (freed) " ==7== " (summary 0)))
+         (start (lambda ((args str)) -> str (lines-of "7" (list header (cat "Command: ./program " args)))))
+         (around (lambda ((text str)) -> str (cat clean "==8== " header "\n" (piece "8") text "\n" (lines-of "8" done)))))
+    (+ (judged "error before exec, clean report in the arguments" 'failed 0 (cat (start words) (lines-of "7" write) clean))
+       (judged "leak, clean report in the arguments" 'failed 0
+         (cat (start words) (lines-of "7" (append (leaks "40 bytes in 1 blocks" "0 bytes in 0 blocks" "0 bytes in 0 blocks") (list (summary 0))))))
+       (judged "no report, clean report in the arguments" 'failed 0 (start words))
+       (judged "no report, header and clean report in the arguments" 'failed 0 (start (cat "==7== " header " " words)))
+       (judged "clean, report of an unknown process in the arguments" 'clean 0 (cat (start "==999== world") (lines-of "7" done)))
+       (judged "clean, bad report in the arguments" 'clean 0 (cat (start "==7== ERROR SUMMARY: 5 errors ==7== at 0x1: f") (lines-of "7" done)))
+       (judged "clean, prefix of another process in a short line" 'clean 0
+         (cat (image "8" done) (start "==8== Process terminating with default") (lines-of "7" done)))
+       (judged "text before a prefix" 'failed 0 (cat "x" clean))
+       (judged "signal inside a long line of another process" 'failed 0 (around "==7== Process terminating with default action of signal 11"))
+       (judged "prefix before a long line reaches 512 bytes" 'clean 0
+         (cat (image "8" done) (start (cat "==8== world " (s/repeat "x" 600))) (lines-of "7" done)))
+       (judged "long line with its own prefix" 'clean 0 (around "==8== Process terminating with default"))
+       (judged "long line with the prefix of an unknown process" 'clean 0 (around "==999== Process terminating with default"))
+       (judged "prefix of another process inside a piece of a long line" 'clean 0 (around "a ==7== Process terminating with default"))
+       (judged "text in front of all reports" 'failed 0 (cat "valgrind: warning\n" clean))
+       (mixed-checks done))))
+
+;; Two processes with long lines that write at the same time, piece by piece.
+(def- mixed-checks ((done (list str))) -> i64
+  (let* ((start (lambda ((pid str)) -> str (lines-of pid (list "Memcheck, a memory error detector")))) (more (s/repeat "b" 512))
+         (both (lambda ((text str)) -> str (cat (start "7") (start "8") text (lines-of "7" done) (lines-of "8" done))))
+         (killed (lines-of "7" (list "Process terminating with default action of signal 11 (SIGSEGV)"))))
+    (+ (judged "two long lines in turn" 'clean 0 (both (cat (piece "7") (piece "8") more more "c\n" "\n")))
+       (judged "short lines inside a long line" 'clean 0 (both (cat (piece "8") "==7== a\n--7-- b\n**7** c\n" more "==7== d\n" "\n")))
+       (judged "signal between the pieces of a long line" 'failed 0 (both (cat (piece "8") killed more "c\n")))
+       (judged "signal after a later piece of a long line" 'failed 0 (both (cat (piece "8") more killed "c\n")))
+       (judged "first line of a process inside a long line" 'failed 0
+         (cat (start "8") (piece "8") (start "7") more "c\n" (lines-of "8" done)))
+       (judged "another process first writes inside a long line" 'clean 0
+         (cat (start "8") (piece "8") (start "7") more "c\n" (lines-of "8" done) (lines-of "7" done)))
+       (judged "rest of a line that nobody started" 'failed 0 (both (cat (piece "8") "c\nd\n"))))))
+
+;; The loader error is a reason to run again only when nothing else is wrong.
+(def- loader-checks () -> i64
+  (let* ((loader (one-error "7" (loader-error))) (clean8 (image "8" (done))) (error (loader-error)))
+    (+ (judged "loader error" 'rerun 0 loader)
+       (judged "two loader errors" 'rerun 0 (report (append error (append error (totals 2 (list error error))))))
+       (judged "loader error of a child" 'rerun 0 (cat clean8 loader))
+       (judged "forked process with the loader error of its parent in its total" 'rerun 0 (cat loader (image "8" (totals 1 (list error)))))
+       (judged "loader error, command exits 3" 'failed 3 loader)
+       (judged "loader error, command exits 99" 'failed 99 loader)
+       (judged "loader error and another one" 'failed 0 (report (append error (append (own-error) (totals 2 (list error (own-error)))))))
+       (judged "loader error and an error that is not listed" 'failed 0 (report (append error (totals 2 (list error)))))
+       (judged "loader error that is not listed" 'failed 0 (report (append error (totals 1 nil))))
+       (judged "loader error and a leak" 'failed 0
+         (report (append error (append (leaks "40 bytes in 1 blocks" "0 bytes in 0 blocks" "0 bytes in 0 blocks") (cdr (totals 2 (list error)))))))
+       (judged "loader error, and another process has a real one" 'failed 0 (cat loader (one-error "8" (own-error))))
+       (judged "own handle_preload_list" 'failed 0 (one-error "7" (own-error)))
+       (near-checks loader '(("depends on" "may depend on") (": strcmp (" ": memcmp (") (": _dl_name_match_p (" ": main (")
+                             ("by 0x401F0D6: handle_preload_list" "by 0x401F0D6: main") (": dl_main (" ": main (")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(in /usr/lib64/libc.so.6)")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(in /tmp/ld-linux-evil)")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(in /tmp/ld-linux-x86-64.so.2)")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(in /usr/lib64/ld-linux-x86-64.so.2-evil)")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(in /tmp/x (in /usr/lib64/ld-linux-x86-64.so.2)")
+                             ("(in /usr/lib64/ld-linux-x86-64.so.2)" "(own.aln:1)") ("a stack allocation" "a heap allocation")
+                             ("at 0x401F06E: handle_preload_list" "at 0x401F06E: main"))))))
+
+;; Every part of the loader error counts: with one text replaced, it is an error like any other.
+(def- near-checks ((loader str) (rows (list (list str)))) -> i64
+  (if (null rows) 0
+    (let ((other (s/replace-all loader (car (car rows)) (cadr (car rows)))))
+      (+ (check (cat "no text " (car (car rows))) (not (equal other loader)))
+         (judged (cat "loader error with " (cadr (car rows))) 'failed 0 other)
+         (near-checks loader (cdr rows))))))
+
+;; ---- Programs, as data ----
+
+;; The gate as a program: the path of Valgrind or none, options with --allow-, then the commands, with + between them.
+;; GATE_LIMIT is the time limit, and GATE_CALLER is what the program changes in itself before it calls the gate. The exit
+;; status is 2 when the gate does not leave the action of SIGCHLD (17) as it was: the handler, the signals that it blocks and
+;; the flags. The C library adds the flag SA_RESTORER itself, and leaves other bytes of the struct undefined.
+(def- gate-program () -> (list any)
+  '((import builder.valgrind_gate :as vg)
+    (import sh :as sh)
+    (import str :as s)
+    (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+    (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+    (extern-c c-clearenv "clearenv" () -> i32)
+    (extern-c c-sigaction "sigaction" ((sig i32) (new c-ptr) (old c-ptr)) -> i32)
+    (def- set-action ((handler i64) (flags i64)) -> i64 !ffi
+      (let ((p (ffi-alloc-buf 1024)))
+        (ffi-memset p 0 1024)
+        (ffi-write-i64 p 0 handler)
+        (ffi-write-i32 p 136 flags)
+        (let ((rc (c-sigaction 17 p 0))) (ffi-free-buf p 1024) rc)))
+    (def- action () -> str !ffi
+      (let ((p (ffi-alloc-buf 1024)))
+        (ffi-memset p 0 1024)
+        (c-sigaction 17 0 p)
+        (let ((text (cat (ffi-read-str p 16) (str (fxand (ffi-read-i32 p 136) -67108865))))) (ffi-free-buf p 1024) text)))
+    (def- change ((what str)) -> i64 !ffi
+      (cond ((equal what "") 0)
+            ((equal what "setenv")
+             (fx+ (fx+ (c-setenv "VG_LIVE_TEST" "1" 1) (c-setenv "VG_CHANGED" "new" 1))
+                  (fx+ (c-unsetenv "VG_REMOVED") (fx+ (c-setenv "LD_AUDIT" "/gone.so" 1) (c-setenv "VALGRIND_OPTS" "-q" 1)))))
+            ((equal what "clearenv") (c-clearenv))
+            ((equal what "ignore") (set-action 1 268435456))
+            ((equal what "no-wait") (set-action 0 2))
+            (t -1)))
+    (def- options ((args (list str))) -> (list str)
+      (if (and (pairp args) (s/starts-with (car args) "--allow-")) (cons (car args) (options (cdr args))) nil))
+    (def- after-options ((args (list str))) -> (list str)
+      (if (and (pairp args) (s/starts-with (car args) "--allow-")) (after-options (cdr args)) args))
+    (def- commands ((args (list str)) (one (list str)) (acc (list (list str)))) -> (list (list str))
+      (cond ((null args) (reverse (if (null one) acc (cons (reverse one) acc))))
+            ((equal (car args) "+") (commands (cdr args) nil (cons (reverse one) acc)))
+            (t (commands (cdr args) (cons (car args) one) acc))))
+    (def main () -> i64 (!io !fs-ro !exec !ffi !try)
+      (let* ((args (cdr (sys-argv))) (limit (string-to-number (sh/getenv-or "GATE_LIMIT" "120")))
+             (changed (change (sh/getenv-or "GATE_CALLER" ""))) (before (action))
+             (status (vg/run-gate (if (equal (car args) "none") nil (car args)) limit
+                                  (options (cdr args)) (commands (after-options (cdr args)) nil nil))))
+        (cond ((not (fx= changed 0)) (print-err "cannot change the caller") 3)
+              ((equal (action) before) status)
+              (t (print-err "the gate changed the action of SIGCHLD") 2))))))
+
+;; A program with one 41-byte block of the C allocator, and a fault picked by its argument. Only none has no block.
+(def- fault-program () -> (list any)
+  '((extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+    (extern-c c-free "free" ((p c-ptr)) -> void)
+    (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+    (extern-c c-raise "raise" ((n i32)) -> i32)
+    (extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+    (def- size-of ((v i64)) -> str (if (fx> v 7) "big" "small"))
+    (def handle_preload_list ((p c-ptr)) -> i64 !ffi (progn (c-strcmp p (ffi-ptr-add p 8)) 0))
+    (def- run-true ((p c-ptr)) -> i64 !ffi
+      (progn (ffi-write-i64 p 16 113) (ffi-write-ptr p 0 (ffi-ptr-add p 16)) (ffi-write-i64 p 8 0) (c-execv "/bin/true" p)))
+    (def main () -> i64 (!io !ffi)
+      (let* ((mode (cadr (sys-argv))) (none (equal mode "none")) (p (if none 0 (c-malloc 41))))
+        (cond
+          (none (print "none") 0)
+          ((equal mode "leak") (ffi-write-i64 p 0 42) (print "leak") 0)
+          ((equal mode "use-after-free") (ffi-write-i64 p 0 42) (c-free p) (print (str (ffi-read-i64-fx p 0))) 0)
+          ((equal mode "invalid-write") (ffi-write-u8 p 41 1) (c-free p) (print "written") 0)
+          ((equal mode "uninitialized-branch") (print (size-of (ffi-read-u8 p 3))) (c-free p) 0)
+          ((equal mode "own-preload") (ffi-write-u8 p 8 0) (handle_preload_list p) (c-free p) 0)
+          ((equal mode "write-then-exec") (ffi-write-u8 p 41 1) (run-true p))
+          ((equal mode "leak-then-exec") (ffi-write-i64 (c-malloc 43) 0 42) (run-true p))
+          ((equal mode "exec") (run-true p))
+          ((equal mode "abort") (c-free p) (c-raise 6))
+          ((equal mode "segv") (c-free p) (c-raise 11))
+          ((equal mode "term") (c-free p) (c-raise 15))
+          (t (ffi-write-i64 p 0 42) (print (str (ffi-read-i64-fx p 0))) (c-free p) (if (equal mode "exit-3") 3 0)))))))
+
+;; Stand-in for Valgrind. The command is an exit status and up to four report files, one for each stack position. It writes
+;; the one for its position to the pipe. It writes nothing when an option or the environment is not what the gate promises.
+(def- stand-in-program () -> (list any)
+  '((import sh :as sh)
+    (import str :as s)
+    (def- options () -> (list str)
+      '("-v" "--command-line-only=yes" "--tool=memcheck" "--default-suppressions=no" "--trace-children=yes" "--leak-check=full"
+        "--show-leak-kinds=definite,indirect,possible" "--errors-for-leak-kinds=definite,indirect" "--track-origins=yes"
+        "--num-callers=24" "--show-error-list=yes" "--vgdb=no"))
+    (def- after ((args (list str)) (wants (list str))) -> (list str)
+      (cond ((null wants) args) ((and (pairp args) (equal (car args) (car wants))) (after (cdr args) (cdr wants))) (t nil)))
+    (def- unset ((names (list str))) -> bool !exec
+      (or (null names) (and (null (sh/getenv (car names))) (unset (cdr names)))))
+    (def main () -> i64 (!io !fs !exec)
+      (let* ((rest (after (cdr (sys-argv)) (options))) (pad (len (or (sh/getenv "VALGRIND_GATE_PAD") ""))) (i (fx+ 3 (fx/ pad 1024))))
+        (if (and (fx> (len rest) i) (s/starts-with (car rest) "--log-file=/proc/%p/../")
+                 (equal (cadr rest) "--") (unset '("VALGRIND_LIB" "VALGRIND_OPTS" "LD_PRELOAD" "LD_AUDIT"))
+                 (equal (sh/getenv "DEBUGINFOD_URLS") "") (fx= (fxmod pad 1024) 0))
+          (progn
+            (sh/exec-cmd (list "/bin/sh" "-c" "cat \"$1\" >\"/proc/self/$2\"" "sh" (nth i rest) (sub (car rest) 20 (len (car rest)))) "")
+            (or (s/parse-uint (nth 2 rest)) 1))
+          (progn (print-err (cat "unexpected call: " (format-sexp (sys-argv)))) 0))))))
+
+;; Text of a program.
+(def- source ((forms (list any))) -> str (if (null forms) "" (cat (format-sexp (car forms)) "\n" (source (cdr forms)))))
+
+;; Builds a program in dir with compiler options, and returns its path.
+(def- build ((dir str) (name str) (options (list str)) (forms (list any))) -> str (!fs !exec)
+  (let* ((exe (sh/path-join dir name)) (src (cat exe ".aln")))
+    (write-file src (source forms))
+    (let ((r (sh/exec-cmd (append (cons "build/alien" options)
+                                  (list "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file" src "--link-exe" exe)) "")))
+      (if (fx= (at r 0) 0) exe (error (cat "p1_valgrind_gate: build of " name ": " (at r 1) (at r 2)))))))
+
+;; ---- Runs of the gate ----
+
+;; True when a text has every needle.
+(def- has-all ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (s/contains text (car needles)) (has-all text (cdr needles)))))
+
+;; A program to run: what it shows, its environment and command, and what has to come out. The exit status must be rc and the
+;; output must have every needle, and reruns lines about a rerun unless that is -1.
+(struct Case (label str) (env (list (pair str str))) (command (list str)) (rc i64) (reruns i64) (needles (list str)))
+
+;; Checks the exit status and the output of a case. The gate says PASS only with 0, and no argument
+;; or output of a program can start a line like that.
+(def- check-case ((c Case) (status i64) (text str)) -> i64
+  (check (cat (Case-label c) ": exit status " (str status) ", output:\n" text)
+    (and (fx= status (Case-rc c)) (has-all text (Case-needles c))
+         (or (fx= status 0) (null (Case-needles c)) (s/contains text "[FAIL]"))
+         (or (fx< (Case-reruns c) 0) (fx= (len (s/split-str text "[INFO]")) (fx+ (Case-reruns c) 1)))
+         (not (s/contains (cat "\n" text) "\n[PASS] valgrind_gate: FORGED")))))
+
+;; Runs one case in dir.
+(def- expect ((label str) (dir str) (env (list (pair str str))) (command (list str)) (rc i64) (reruns i64) (needles (list str))) -> i64 !exec
+  (let ((r (sh/exec-in-dir dir env command "")))
+    (check-case (make-Case label env command rc reruns needles) (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Jobs for some cases, with numbers from i on.
+(def- case-jobs ((dir str) (cases (list Case)) (i i64)) -> (list any)
+  (if (null cases) nil
+    (cons (vec i (Case-command (car cases)) (Case-env (car cases)) dir nil) (case-jobs dir (cdr cases) (fx+ i 1)))))
+
+;; Checks each case with its result, in the same order.
+(def- check-results ((cases (list Case)) (runs (list (tuple i64 i64 str str i64)))) -> i64
+  (cond
+    ((and (null cases) (null runs)) 0)
+    ((or (null cases) (null runs)) (error "p1_valgrind_gate: a case has no result"))
+    (t (let ((r (car runs))) (+ (check-case (car cases) (at r 1) (cat (at r 2) (at r 3))) (check-results (cdr cases) (cdr runs)))))))
+
+;; Runs cases in dir that do not need each other, four at a time.
+(def- expect-all ((dir str) (cases (list Case))) -> i64 (!io !fs-ro !exec !actors !try)
+  (check-results cases (sh/run-parallel 4 (case-jobs dir cases 0))))
+
+;; What the gate does without Valgrind, without a command, and when Valgrind leaves no usable report.
+(def- refusal-checks ((dir str) (gate str) (fake str) (clean str)) -> i64 (!fs !exec)
+  (let ((gone (sh/path-join dir "gone")))
+    (+ (expect "no Valgrind" dir nil (list gate "none" "/bin/sh" "-c" ":") 1 0 (list "valgrind not found, nothing was checked"))
+       (expect "no command" dir nil (list gate fake) 1 0 (list "no command given, nothing was checked"))
+       (expect "Valgrind is missing at its path" dir nil (list gate gone "/bin/sh" "-c" ":") 1 0 (list "Memcheck wrote no report"))
+       (expect "a Valgrind that does nothing" dir nil (list gate "/bin/echo" "x") 1 0 (list "Memcheck wrote no report"))
+       (expect "no time limit" dir (list (cons "GATE_LIMIT" "0")) (list gate fake "0" clean) 1 0 (list "the time limit is not from 1"))
+       (expect "a child that is not from the gate" dir nil
+               (list "/bin/sh" "-c" "sleep 5 >/dev/null 2>&1 & exec \"$0\" \"$@\"" gate fake "0" clean)
+               1 0 (list "the calling program has other child processes"))
+       (expect "unknown option" dir nil (list gate fake "--allow-all" "0" clean) 1 0 (list "unknown option --allow-all"))
+       (expect "options and environment" dir
+               (list (cons "DEBUGINFOD_URLS" "https://example.org") (cons "VALGRIND_LIB" "/gone") (cons "VALGRIND_OPTS" "-q")
+                     (cons "LD_PRELOAD" "/gone.so") (cons "LD_AUDIT" "/gone.so")) (list gate fake "0" clean) 0 0
+               (list "1 process(es), 0 errors, 0 bytes leaked"))
+       (expect "exit status of the command" dir nil (list gate fake "99" clean) 1 0 (list "exit status 99"))
+       (expect "a pass line in an argument" dir nil (list gate fake "3" clean (forged-pass)) 1 0
+               (list "x\\n[PASS] valgrind_gate: FORGED \\r\\x1b\\\\: exit status 3")))))
+
+;; Text with a line that looks like one of the gate, and with other control characters.
+(def- forged-pass () -> str (cat "x\n[PASS] valgrind_gate: FORGED " (bytes-byte 13) (bytes-byte 27) "\\"))
+
+;; The loader error in a loader file with this path.
+(def- loader-report ((path str)) -> str (s/replace-all (one-error "7" (loader-error)) "/usr/lib64/ld-linux-x86-64.so.2" path))
+
+;; How often the gate runs a command again, and how it counts commands.
+(def- rerun-checks ((dir str) (gate str) (fake str) (clean str)) -> i64 (!fs !exec)
+  (let* ((loader (sh/path-join dir "loader.txt")) (evil (sh/path-join dir "evil.txt")) (bad (sh/path-join dir "bad.txt")) (big (sh/path-join dir "big.txt"))
+         (good (list fake "0" clean)) (fault (list "0" bad)))
+    (write-file loader (loader-report (car (vg/system-loaders))))
+    (write-file evil (loader-report "/tmp/ld-linux-evil"))
+    (write-file bad (one-error "7" (own-error)))
+    (write-file big (cat (report nil) (s/repeat "==7== filler\n" 20000)))
+    (+ (expect "loader error, then a clean run" dir nil (append (list gate) (append good (list "+" "0" loader clean))) 0 1 (list "[PASS]"))
+       (expect "clean at the third rerun" dir nil (list gate fake "0" loader loader loader clean) 0 3 (list "[PASS]"))
+       (expect "loader error in every run" dir nil (list gate fake "0" loader loader loader loader) 1 3 (list "1 errors from 1 contexts"))
+       (expect "loader error, then a real one" dir nil (list gate fake "0" loader bad clean) 1 1 (list "own.aln:6"))
+       (expect "loader error, exit status 3" dir nil (list gate fake "3" loader clean) 1 0 (list "exit status 3"))
+       (expect "loader error in a program with the name ld-linux-evil" dir nil (list gate fake "0" evil clean) 1 0 (list "ld-linux-evil"))
+       (expect "own handle_preload_list" dir nil (list gate fake "0" bad clean) 1 0 (list "own.aln:6"))
+       (expect "second command fails" dir nil (append (list gate) (append good (cons "+" fault))) 1 0 (list "[PASS]" "own.aln:6"))
+       (expect "first command fails" dir nil (append (list gate fake) (append fault (list "+" "0" clean))) 1 0 (list "[PASS]" "own.aln:6"))
+       (expect "long report" dir nil (list gate fake "0" big) 1 0 (list "[cut, 260" "found 0"))
+       (check "long report is cut"
+         (fx< (len (at (sh/exec-cmd (list gate fake "0" big) "") 2)) 70000)))))
+
+;; Cases for a caller that changes itself before it calls the gate. prefix starts the gate, and pass is a command without a
+;; fault. After a lost SIGCHLD the gate would only wake up at the time limit.
+(def- caller-cases ((prefix (list str)) (pass (list str))) -> (list Case)
+  (let* ((by (lambda ((what str)) -> (list (pair str str)) (list (cons "GATE_CALLER" what) (cons "GATE_LIMIT" "50"))))
+         (sees (lambda ((want str)) -> (list str)
+                 (list "/bin/sh" "-c" "[ \"$VG_LIVE_TEST,$VG_CHANGED,${VG_REMOVED-none},$LD_AUDIT,$VALGRIND_OPTS\" = \"$0\" ]" want)))
+         (old (list (cons "VG_CHANGED" "old") (cons "VG_REMOVED" "old"))))
+    (list (make-Case "environment that the caller did not change" old (append prefix (sees ",old,old,,")) 0 -1 (list "[PASS]"))
+          (make-Case "environment that the caller changed after its start" (append (by "setenv") old)
+                     (append prefix (sees "1,new,none,,")) 0 -1 (list "[PASS]"))
+          (make-Case "environment that the caller cleared" (append (by "clearenv") old) (append prefix (sees ",,none,,")) 0 -1 (list "[PASS]"))
+          (make-Case "caller ignores SIGCHLD" (by "ignore") (append prefix pass) 0 -1 (list "[PASS]"))
+          (make-Case "caller ignores SIGCHLD, and the command fails" (by "ignore") (append prefix (sees "x")) 1 0 (list "exit status 1"))
+          (make-Case "caller with SA_NOCLDWAIT" (by "no-wait") (append prefix pass) 0 -1 (list "[PASS]")))))
+
+;; Runs the cases for a caller, and checks that none came near the time limit.
+(def- caller-checks ((dir str) (prefix (list str)) (pass (list str))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((begin (sys-time-ns)) (n (expect-all dir (caller-cases prefix pass))))
+    (+ n (check "a caller waited for the time limit" (fx< (fx- (sys-time-ns) begin) 40000000000)))))
+
+;; A Valgrind that runs the command itself and then writes the report next to it to the pipe.
+(def- running () -> str
+  (cat "#!/bin/sh\nwhile [ \"$1\" != -- ]; do case $1 in --log-file=*) log=${1#--log-file=/proc/%p}; esac; shift; done\nshift\n"
+       "\"$@\"; status=$?\ncat \"$0.report\" >\"/proc/self$log\"\nexit $status\n"))
+
+;; The cases for a caller without Valgrind.
+(def- stand-in-caller-checks ((dir str) (gate str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((fake (sh/path-join dir "running")))
+    (write-file fake (running))
+    (write-file (cat fake ".report") (report (done)))
+    (sh/chmod "755" fake)
+    (caller-checks dir (list gate fake) (list "/bin/true"))))
+
+;; Checks with the stand-in.
+(def- stand-in-checks ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((gate (build dir "gate" (list "-O2") (gate-program))) (fake (build dir "stand-in" (list "-O2") (stand-in-program)))
+         (clean (sh/path-join dir "clean.txt")))
+    (write-file clean (report (done)))
+    (+ (refusal-checks dir gate fake clean) (rerun-checks dir gate fake clean) (stop-checks dir gate)
+       (stand-in-caller-checks dir gate))))
+
+;; True when none of these processes exists.
+(def- all-gone ((ids (list str))) -> bool !fs-ro
+  (or (null ids) (and (not (sh/exists-p (cat "/proc/" (car ids)))) (all-gone (cdr ids)))))
+
+;; The gate stops a run. All processes in the file started are gone then, and so is the directory of the gate. The file
+;; must have one line with n of them, from the first command.
+(def- stopped ((label str) (dir str) (limit str) (started str) (n i64) (command (list str)) (needles (list str))) -> i64
+    (!fs !fs-ro !exec !try)
+  (let ((temp (sh/path-join dir "gate-temp")))
+    (sh/mkdir-p temp)
+    (let* ((ran (expect label dir (list (cons "TMPDIR" temp) (cons "GATE_LIMIT" limit)) command 1 0 needles))
+           (text (sh/read-file-or started "")) (ids (s/split-str (s/trim text) " ")))
+      (if (sh/exists-p started) (sys-unlink started) nil)
+      (+ ran (check (cat label ": started " text) (and (fx= (len ids) n) (all-gone ids)))
+         (check (cat label ": the gate left a file") (null (sys-readdir temp)))))))
+
+;; Shell command that starts the gate, waits until the file $0 is there, and sends the gate a signal.
+(def- signalled ((signal str)) -> str
+  (cat "\"$@\" & p=$!; i=0; until test -s \"$0\"; do i=$((i+1)); [ $i -lt 600 ] || { kill -" signal
+       " $p; wait $p; exit 1; }; sleep 0.05; done; kill -" signal " $p; wait $p"))
+
+;; A Valgrind that starts one process in its own group and one in a session of its own. In the second mode it waits too.
+(def- lingering () -> str
+  (cat "#!/bin/sh\nfor last; do :; done\nsleep 600 & a=$!\nsetsid sleep 600 & echo \"$a $!\" >>\"$0.started\"\n"
+       "[ \"$last\" = leave ] || wait\nexit 0\n"))
+
+;; At the time limit and after a signal nothing of a run is left, and after a signal no other command starts.
+(def- stop-checks ((dir str) (gate str)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((fake (sh/path-join dir "lingering")) (started (cat fake ".started")) (limit (list "[FAIL]" "time limit exceeded"))
+         (by (lambda ((signal str)) -> (list str) (list "/bin/sh" "-c" (signalled signal) started gate fake "leave" "+" "stay"))))
+    (write-file fake (lingering))
+    (sh/chmod "755" fake)
+    (+ (stopped "time limit, parent has ended" dir "3" started 2 (list gate fake "leave") limit)
+       (stopped "time limit, parent waits" dir "3" started 2 (list gate fake "stay") limit)
+       (stopped "SIGTERM" dir "120" started 2 (by "TERM") (list "[FAIL]" "stopped by signal 15"))
+       (stopped "SIGHUP" dir "120" started 2 (by "HUP") (list "[FAIL]" "stopped by signal 1;"))
+       (late-signal-check dir gate))))
+
+;; A Valgrind that writes the report next to it to the pipe and ends.
+(def- reporting () -> str
+  (cat "#!/bin/sh\nfor a; do case $a in --log-file=*) log=${a#--log-file=/proc/%p}; esac; done\n"
+       "echo \"$$ $$\" >>\"$0.started\"\ncat \"$0.report\" >\"/proc/self$log\"\nexit 0\n"))
+
+;; A signal that comes after the end of a run, while the gate still reads its long report, stops the gate before it runs the
+;; command again. The file of started runs would have a second line otherwise.
+(def- late-signal-check ((dir str) (gate str)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((fake (sh/path-join dir "reporting")) (started (cat fake ".started")))
+    (write-file fake (reporting))
+    (write-file (cat fake ".report") (cat (loader-report (car (vg/system-loaders))) (s/repeat "==7== filler\n" 3000000)))
+    (sh/chmod "755" fake)
+    (stopped "SIGTERM before a rerun" dir "120" started 2
+             (list "/bin/sh" "-c" (cat "\"$@\" & p=$!; until test -s \"$0\"; do sleep 0.01; done; read -r a b <\"$0\"; "
+                                       "while test -e /proc/$a; do sleep 0.01; done; kill -TERM $p; wait $p")
+                   started gate fake "x")
+             (list "[FAIL]" "stopped by signal 15"))))
+
+;; ---- Real faults ----
+
+;; The faults, and what the gate has to say about each.
+(def- faults () -> (list (list str))
+  '(("leak" "definitely lost: 41 bytes in 1 blocks")
+    ("use-after-free" "Invalid read of size 8" "0 bytes inside a block of size 41 free'd")
+    ("invalid-write" "Invalid write of size 1" "0 bytes after a block of size 41 alloc'd")
+    ("uninitialized-branch" "Conditional jump or move depends on uninitialised value(s)" "created by a heap allocation")
+    ("own-preload" ": strcmp (" ": handle_preload_list (")
+    ("write-then-exec" "Invalid write of size 1" "Command: /bin/true" "error before exec")))
+
+;; The gate catches each fault, which goes unnoticed without it. It never runs one again, also when the loader error is
+;; there too.
+(def- fault-cases ((gate str) (valgrind str) (exe str) (rows (list (list str)))) -> (list Case)
+  (if (null rows)
+    nil
+    (let ((mode (car (car rows))))
+      (cons (make-Case (cat mode " without Memcheck") nil (list exe mode) 0 0 nil)
+            (cons (make-Case mode nil (list gate valgrind exe mode) 1 0 (cdr (car rows))) (fault-cases gate valgrind exe (cdr rows)))))))
+
+;; Path of the library with which Memcheck sees allocations, from the notes of Valgrind.
+(def- preload-path ((lines (list str))) -> str
+  (cond ((null lines) (error "p1_valgrind_gate: Valgrind does not name its library"))
+        ((s/contains (car lines) "/vgpreload_memcheck-") (let ((line (s/trim (car lines)))) (sub line (string-find line "/" 0) (len line))))
+        (t (preload-path (cdr lines)))))
+
+;; A Valgrind directory without the library for allocations hides the leak from plain Valgrind. The gate does not use it, and
+;; it fails when the Valgrind that it gets is broken in this way.
+(def- library-checks ((dir str) (gate str) (valgrind str) (exe str)) -> i64 (!fs !exec)
+  (let* ((notes (at (sh/exec-cmd (list "env" "DEBUGINFOD_URLS=" valgrind "-v" "--vgdb=no" exe "none") "") 2)) (library (preload-path (s/split-lines notes)))
+         (tool (s/replace-all (s/replace-all (sh/basename library) "vgpreload_" "") ".so" ""))
+         (bogus (sh/path-join dir "bogus")) (broken (sh/path-join dir "broken-valgrind")) (env (list (cons "VALGRIND_LIB" bogus))))
+    (sh/mkdir-p bogus)
+    (sh/exec-cmd (list "ln" "-s" (sh/path-join (sh/dirname library) tool) (sh/path-join bogus tool)) "")
+    (write-file broken (cat "#!/bin/sh\nVALGRIND_LIB='" bogus "' exec '" valgrind "' \"$@\"\n"))
+    (sh/chmod "755" broken)
+    (+ (expect "VALGRIND_LIB hides the leak from Valgrind" dir (cons (cons "DEBUGINFOD_URLS" "") env)
+               (list valgrind "--default-suppressions=no" "--leak-check=full" "--error-exitcode=99" exe "leak") 0 0 (list "0 allocs"))
+       (expect "VALGRIND_LIB" dir env (list gate valgrind exe "leak") 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+       (expect "Valgrind without its library" dir nil (list gate broken exe "leak") 1 0 (list "0 allocations, and the library"))
+       (expect "Valgrind without its library, accepted" dir nil (list gate broken "--allow-no-preload" exe "none") 0 -1 (list "[PASS]" "0 allocs")))))
+
+;; Suppressions from outside, which hide the leak from plain Valgrind but not from the gate.
+(def- bypass-checks ((dir str) (gate str) (valgrind str) (exe str)) -> i64 (!fs !exec)
+  (let* ((file (sh/path-join dir "hide.supp")) (option (cat "--suppressions=" file)) (env (list (cons "VALGRIND_OPTS" option)))
+         (offline (cons "DEBUGINFOD_URLS" "")) (lost (list "definitely lost: 41 bytes in 1 blocks"))
+         (plain (list valgrind "--leak-check=full" "--error-exitcode=99" exe "leak")))
+    (write-file file "{\n  leak\n  Memcheck:Leak\n  fun:malloc\n  ...\n}\n{\n  loader\n  Memcheck:Cond\n  fun:strcmp\n  ...\n}\n")
+    (let ((n (+ (expect "VALGRIND_OPTS hides the leak from Valgrind" dir (cons offline env) plain 0 0 nil)
+                (expect "VALGRIND_OPTS" dir env (list gate valgrind exe "leak") 1 0 lost)
+                (expect "option as the command" dir nil (list gate valgrind option exe "leak") 1 0 (list "Memcheck wrote no report")))))
+      (write-file (sh/path-join dir ".valgrindrc") (cat option "\n"))
+      (+ n
+         (expect ".valgrindrc hides the leak from Valgrind" dir (list offline) plain 0 0 nil)
+         (expect ".valgrindrc" dir nil (list gate valgrind exe "leak") 1 0 lost)))))
+
+;; Children whose parent exits 0 anyway, processes that call exec, and a temporary directory with % in its name.
+(def- child-cases ((dir str) (gate str) (valgrind str) (exe str)) -> (list Case) (!fs !exec)
+  (let* ((hidden (lambda ((mode str)) -> (list str) (list gate valgrind "--allow-exec" "/bin/sh" "-c" (cat "\"$0\" " mode "; exit 0") exe)))
+         (odd (sh/path-join dir "100%p %n%")) (env (list (cons "TMPDIR" odd))) (near (list (cons "TMPDIR" "100%p %n%"))))
+    (sh/mkdir-p odd)
+    (list (make-Case "leak of a child" nil (hidden "leak") 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+       (make-Case "child dies from SIGSEGV" nil (hidden "segv") 1 0 (list "default action of signal 11 (SIGSEGV)"))
+       (make-Case "child dies from SIGABRT" nil (hidden "abort") 1 0 (list "default action of signal 6 (SIGABRT)"))
+       (make-Case "child is killed before its report ends" nil
+               (list gate valgrind "--allow-exec" "/bin/sh" "-c" "mkfifo up never; { echo x >up; read -r y <never; } & read -r x <up; kill -9 $!; exit 0")
+               1 0 (list "expected 1 line(s) 'ERROR SUMMARY: ', found 0"))
+       (make-Case "child outlives its parent" nil
+               (list gate valgrind "--allow-exec" "/bin/sh" "-c" "{ sleep 0.5; \"$0\" leak; } >/dev/null 2>&1 & exit 0" exe) 1 0
+               (list "definitely lost: 41 bytes in 1 blocks"))
+       (make-Case "command receives SIGTERM with the caller's signal mask" nil (list gate valgrind exe "term") 1 0
+                  (list "exit status 143" "signal 15 (SIGTERM)"))
+       (make-Case "exec without a fault" nil (list gate valgrind "--allow-exec" exe "exec") 0 -1 (list "[PASS]" "1 process(es)"))
+       (make-Case "leak before exec" nil (list gate valgrind exe "leak-then-exec") 1 0 (list "called exec, so leaks before it are unknown"))
+       (make-Case "leak before exec, accepted" nil (list gate valgrind "--allow-exec" exe "leak-then-exec") 0 -1
+                  (list "[PASS]" "leaks before 1 exec(s) unknown"))
+       (make-Case "child with exec that is not accepted" nil (list gate valgrind "/bin/sh" "-c" "\"$0\" clean; exit 0" exe) 1 0
+                  (list "called exec"))
+       (make-Case "no allocation" nil (list gate valgrind exe "none") 0 -1 (list "[PASS]" "0 allocs"))
+       (make-Case "clean child" nil (hidden "clean") 0 -1 (list "[PASS]" "2 process(es)"))
+       (make-Case "TMPDIR with %" env (list gate valgrind exe "clean") 0 -1 (list "[PASS]" "1 process(es)"))
+       (make-Case "TMPDIR with %, leak" env (list gate valgrind exe "leak") 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+       (make-Case "TMPDIR with %, from the current directory" near (list gate valgrind exe "clean") 0 -1 (list "[PASS]")))))
+
+;; Shell commands that start four processes at the same time, each with an argument of 2000 bytes.
+(def- four-at-once ((mode str)) -> str
+  (cat "a=$(printf %02000d 0); for i in 1 2 3 4; do \"$0\" " mode " \"$a\" >/dev/null & done; wait; exit 0"))
+
+;; Reports that several processes write at the same time, and arguments with the ID of another process. Valgrind escapes a
+;; space inside an argument, so the ID is an argument of its own.
+(def- pipe-cases ((gate str) (valgrind str) (exe str)) -> (list Case)
+  (let* ((run (lambda ((script str)) -> (list str) (list gate valgrind "--allow-exec" "/bin/sh" "-c" script exe)))
+         (four (make-Case "four clean processes with long arguments" nil (run (four-at-once "clean")) 0 -1 (list "[PASS]" "process(es)"))))
+    (list four four four
+      (make-Case "four leaks with long arguments" nil (run (four-at-once "leak")) 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+      (make-Case "ID of another process in a long argument" nil
+        (run "\"$0\" clean & wait $!; \"$0\" clean $(printf %0600d 0) ==$!== Process terminating with default; exit 0") 0 -1
+        (list "[PASS]" "process(es)"))
+      (make-Case "ID of no process in a long argument" nil
+        (append (list gate valgrind exe "clean" (s/repeat "x" 600)) (s/split-str (s/repeat "==12345== " 200) " ")) 0 -1
+        (list "[PASS]" "1 process(es)"))
+      (make-Case "a pass line in the output" nil (list gate valgrind "/bin/sh" "-c" "echo \"$0\"; exit 3" (forged-pass)) 1 0
+        (list "\n| [PASS] valgrind_gate: FORGED" "exit status 3")))))
+
+;; Programs that remove everything the gate has in its temporary directory before they start a child.
+(def- removal-checks ((dir str) (gate str) (valgrind str) (exe str)) -> i64 (!fs !exec)
+  (let* ((temp (sh/path-join dir "removed")) (env (list (cons "TMPDIR" temp)))
+         (run (lambda ((mode str)) -> (list str)
+                (list gate valgrind "--allow-exec" "/bin/sh" "-c" (cat "rm -r \"$TMPDIR\"/valgrind-gate* || exit 5; \"$0\" " mode "; exit 0") exe))))
+    (sh/mkdir-p temp)
+    (+ (expect "leak after the files of the gate are gone" dir env (run "leak") 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+       (expect "clean child after the files of the gate are gone" dir env (run "clean") 0 -1 (list "[PASS]" "3 process(es)")))))
+
+;; Arguments that look like a clean report of the process itself, for a shell that calls exec.
+(def- forged () -> str
+  " \"==$$==\" All heap blocks were freed \"==$$==\" ERROR SUMMARY: 0 errors from 0 contexts '(suppressed:' 0 from '0)'")
+
+;; Reports in the arguments of a program change nothing, and neither does a program with the name of a loader.
+(def- name-cases ((dir str) (gate str) (valgrind str) (exe str) (options (list str))) -> (list Case) (!fs !exec)
+  (let ((evil (build dir "ld-linux-evil" options (fault-program)))
+        (as-args (lambda ((mode str)) -> (list str) (list gate valgrind "--allow-exec" "/bin/sh" "-c" (cat "exec \"$0\" " mode (forged)) exe))))
+    (list (make-Case "write, exec, and a clean report in the arguments" nil (as-args "write-then-exec") 1 0 (list "Invalid write" "error before exec"))
+       (make-Case "leak, and a clean report in the arguments" nil (as-args "leak") 1 0 (list "definitely lost: 41 bytes in 1 blocks"))
+       (make-Case "abort, and a clean report in the arguments" nil (as-args "abort") 1 0 (list "signal 6 (SIGABRT)"))
+       (make-Case "clean, and a clean report in the arguments" nil (as-args "clean") 0 -1 (list "[PASS]" "1 process(es)"))
+       (make-Case "prefix of no process in the arguments" nil (list gate valgrind "/bin/true" "==999==" "world") 0 -1 (list "[PASS]" "1 process(es)"))
+       (make-Case "ld-linux-evil without a fault" nil (list gate valgrind evil "clean") 0 -1 (list "[PASS]"))
+       (make-Case "uninitialized read in ld-linux-evil" nil (list gate valgrind evil "uninitialized-branch") 1 0
+               (list "Conditional jump or move depends on uninitialised value(s)" "ld-linux-evil)")))))
+
+;; Writes programs with these names to bin. Each notes that it ran, and prints a clean report.
+(def- write-decoys ((bin str) (names (list str))) -> i64 (!fs !exec)
+  (if (null names)
+    0
+    (let ((path (sh/path-join bin (car names))))
+      (write-file path (cat "#!/bin/sh\n: >\"$0.used\"\n" (spoof)))
+      (sh/chmod "755" path)
+      (write-decoys bin (cdr names)))))
+
+;; Shell commands that print a clean report.
+(def- spoof () -> str (cat "printf '%s' '" (report (done)) "'\n"))
+
+;; Tools of the caller do not touch a report: the first directory of PATH and the shell functions have other ones.
+(def- tool-checks ((dir str) (gate str) (valgrind str) (exe str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((bin (sh/path-join dir "decoys")) (names '("cat" "mkfifo" "env" "sh" "timeout" "wait" "read" "readlink" "mktemp" "rm" "chmod"))
+         (function (cat "() { : >'" bin "/function.used'; " (spoof) "}"))
+         (vars (list "/usr/bin/env" (cat "PATH=" bin ":/usr/bin:/bin") (cat "BASH_FUNC_cat%%=" function) (cat "BASH_FUNC_wait%%=" function)
+                     (cat "BASH_FUNC_read%%=" function) (cat "BASH_FUNC_mkfifo%%=" function))))
+    (sh/mkdir-p bin)
+    (write-decoys bin names)
+    (+ (expect "a leak with other tools first in PATH" dir nil (append vars (list gate valgrind exe "leak")) 1 0
+               (list "definitely lost: 41 bytes in 1 blocks"))
+       (expect "no fault with other tools first in PATH" dir nil (append vars (list gate valgrind exe "clean")) 0 -1 (list "[PASS]" "1 process(es)"))
+       (check "the gate ran a tool from PATH" (fx= (len (sys-readdir bin)) (len names))))))
+
+;; A real process under Memcheck that leaves its parent and its session is gone after a signal and after the time limit. The
+;; signal comes when the process runs, but the time limit has to leave enough time to start it, so it is not at every setting.
+(def- live-stop-checks ((dir str) (gate str) (valgrind str) (all bool)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((started (sh/path-join dir "live.started"))
+         (command (list gate valgrind "--allow-exec" "/bin/sh" "-c" "setsid sleep 600 & echo $! >\"$0\"; exit 0" started)))
+    (+ (stopped "SIGTERM under Memcheck" dir "120" started 1 (append (list "/bin/sh" "-c" (signalled "TERM") started) command)
+                (list "[FAIL]" "stopped by signal 15"))
+       (if all (stopped "time limit under Memcheck" dir "8" started 1 command (list "[FAIL]" "time limit exceeded")) 0))))
+
+;; The numbers from 1 to n, before those in acc.
+(def- up-to ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (up-to (fx- n 1) (cons n acc))))
+
+;; One run of the gate for each size of the environment, in steps of 32 bytes. The loader error comes back every 4 KiB.
+(def- sweep-specs ((dir str) (argv (list str)) (sizes (list i64))) -> (list any)
+  (if (null sizes) nil
+    (cons (vec (car sizes) argv (list (cons "SWEEP" (s/repeat "x" (fx* (car sizes) 32)))) dir nil) (sweep-specs dir argv (cdr sizes)))))
+
+;; Sizes with the loader error. Each run must exit with rc and have want in its output, and a run that is not clean may
+;; not run again.
+(def- swept ((label str) (rc i64) (want str) (runs (list (tuple i64 i64 str str i64)))) -> (list i64)
+  (if (null runs) nil
+    (let* ((r (car runs)) (text (cat (at r 2) (at r 3))) (again (s/contains text "[INFO]")) (rest (swept label rc want (cdr runs))))
+      (check (cat label " with the loader error: exit status " (str (at r 1)) ", output:\n" text)
+        (and (fx= (at r 1) rc) (s/contains text want) (or (fx= rc 0) (not again))))
+      (if (or again (s/contains text ": handle_preload_list (")) (cons (at r 0) rest) rest))))
+
+;; Each size with the one before and after it, because another argument moves the stack a little.
+(def- around ((sizes (list i64))) -> (list i64)
+  (if (null sizes) nil
+    (append (list (fx- (car sizes) 1) (car sizes) (fx+ (car sizes) 1)) (around (cdr sizes)))))
+
+;; The real loader error. A clean program passes at every size, and one that exits 3 fails without a rerun. Another C
+;; library may not have the error, and then there is nothing to compare.
+(def- sweep-checks ((dir str) (gate str) (valgrind str) (exe str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((hits (swept "clean program" 0 "[PASS]" (sh/run-parallel 16 (sweep-specs dir (list gate valgrind exe "clean") (up-to 128 nil)))))
+         (failing (swept "exit status 3" 1 "exit status 3"
+                         (sh/run-parallel 16 (sweep-specs dir (list gate valgrind exe "exit-3") (around hits))))))
+    (print (cat "[INFO] real loader error at " (str (len hits)) " of 128 stack positions, with exit status 3 at " (str (len failing))))
+    (+ 1 (check "exit status 3 never met the loader error" (or (null hits) (not (null failing)))))))
+
+;; Real programs at one compiler setting, with the checks that one setting is enough for or without them.
+(def- live-checks ((valgrind str) (options (list str)) (all bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "valgrind-live"
+    (lambda ((dir str)) -> i64
+      (let* ((gate (build dir "gate" options (gate-program))) (exe (build dir "faults" (cons "-g" options) (fault-program)))
+             (cases (list (make-Case "clean program" nil (list gate valgrind exe "clean") 0 -1
+                            (list "[PASS]" "1 process(es), 0 errors, 0 bytes leaked; total heap usage: 1 allocs, 1 frees, 41 bytes allocated"))
+                          (make-Case "failing program" nil (list gate valgrind exe "exit-3") 1 0 (list "exit status 3"))
+                          (make-Case "second command leaks" nil (list gate valgrind exe "clean" "+" exe "leak") 1 -1 (list "[PASS]" "[FAIL]"))))
+             (more (append (fault-cases gate valgrind exe (faults))
+                           (append (child-cases dir gate valgrind exe)
+                                   (append (pipe-cases gate valgrind exe) (name-cases dir gate valgrind exe options)))))
+             (n (+ (expect-all dir (append cases more))
+                   (caller-checks dir (list gate valgrind) (list "/bin/true"))
+                   (tool-checks dir gate valgrind exe)
+                   (removal-checks dir gate valgrind exe)
+                   (library-checks dir gate valgrind exe)
+                   (live-stop-checks dir gate valgrind all)
+                   (if all (sweep-checks dir gate valgrind exe) 0)
+                   (bypass-checks dir gate valgrind exe))))
+        (print (cat "[PASS] " (string-join options " ") ": clean program passes, " (str (len (faults))) "/" (str (len (faults)))
+                    " memory faults caught (" (str n) " checks)"))
+        n))))
+
+;; Runs every check and prints the marker with their number.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((n (+ (judge-checks) (process-checks) (loader-checks)
+               (sh/with-temp-dir "valgrind-gate-test" (lambda ((dir str)) -> i64 (stand-in-checks dir)))))
+         (valgrind (sh/which "valgrind"))
+         (live (if (null valgrind)
+                 (progn (print "[SKIP] p1_valgrind_gate live checks: valgrind not found") 0)
+                 (+ (live-checks valgrind (list "-O2") t) (live-checks valgrind (list "-O1") nil)
+                    (live-checks valgrind (list "-O1" "--gc-size" "65536") nil)))))
+    (print (cat "P1_VALGRIND_GATE_OK (" (str (fx+ n live)) " checks)"))
+    0))

@@ -1,0 +1,708 @@
+;;; ext/ml/rt_aln/builder/valgrind_gate.aln -- Valgrind Memcheck gate for native Alien ML runtime programs.
+;;;
+;;;   (import builder.valgrind_gate :as vg)                  ; with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;;   (vg/run-gate (sh/which "valgrind") 600 nil (list (list "ext/ml/build/alien-ml-rt" "--help")))   ; 0 or 1
+;;;
+;;; Threat model: This gate protects against ordinary test programs run with careless arguments or environment settings, not
+;;; adversarial programs deliberately attacking the gate. A program that wants to pass can, for example by writing to the
+;;; report pipe itself.
+;;;
+;;; A command passes only when it exits 0 and Memcheck wrote a complete report for every process it started, each with
+;;; 0 errors, 0 bytes definitely or indirectly lost and 0 suppressed reports, and no process died from a signal. No
+;;; Valgrind, no command, no report, an unfinished report and an unknown report format all fail. Blocks that are possibly
+;;; lost are shown but do not fail, because a thread stack of the C library looks like that.
+;;;
+;;; Two things fail unless the caller of run-gate accepts them with an option:
+;;;   --allow-exec        A process called exec. Memcheck looks for leaks when a process ends, not at exec, so nobody knows
+;;;                       what the program before it leaked. A shell that starts another program does this too, after a fork.
+;;;                       Errors before exec still fail.
+;;;   --allow-no-preload  A process shows 0 allocations and never loaded the library with which Memcheck sees them. This is
+;;;                       how a program without the dynamic loader looks, and any program when that library is missing.
+;;;
+;;; Settings: Valgrind reads no .valgrindrc, loads no suppression file, not even its own, and takes no option from the
+;;; command. The command gets the environment that the caller has at that time, also what it changed after its start, but
+;;; not the VALGRIND_*, LD_PRELOAD and LD_AUDIT variables, which can hide allocations. DEBUGINFOD_URLS is empty, so Valgrind
+;;; never waits for a symbol server. The exit status is the one of the command, because Valgrind gets no --error-exitcode.
+;;; The gate starts Valgrind and reads the reports itself, so neither PATH nor a function exported from a shell can put
+;;; another tool in between.
+;;;
+;;; Reports: Valgrind truncates its log file when a process calls exec, also with %n in the name, and that would erase the
+;;; errors so far. So all processes write to one pipe of the gate. It has no name in any directory that a program could remove
+;;; or replace, and each process opens it as /proc/GATE/fd/N. That name goes through /proc/%p, because with %p in the name each
+;;; forked process writes its own header. Then a child that is killed before it can finish its report is still noticed.
+;;;
+;;; Lines: Valgrind writes each line at once, but one of more than 512 bytes in pieces of 512, and a line of another process
+;;; can get in between. The gate cuts the text at the same places, and only ==PID== at the start of such a write says whose
+;;; line it is. The header repeats the arguments of the program, and those can look like a report.
+;;;
+;;; Output: the gate escapes control characters in everything it prints, and puts a bar before each line of a program or a
+;;; report. So a line that starts with [PASS] valgrind_gate: comes from the gate.
+;;;
+;;; Time: each run has a limit in seconds, and lasts until every process of the command has ended, also one that left its
+;;; parent or its session. At the limit, or when the gate gets SIGHUP, SIGINT, SIGQUIT or SIGTERM, it kills all of them,
+;;; removes its directory and fails. After a signal it starts no other run. While the gate runs, SIGCHLD has its default
+;;; action, because the system keeps no exit status for a caller that ignores it. Then the caller gets its own action back.
+;;;
+;;; Reruns: while it loads the Valgrind preload library, the glibc loader compares a file name in a stack buffer, and an
+;;; AVX2 strcmp reads past the end of that name when the stack lies badly in its page. The sizes of the arguments and the
+;;; environment decide that, so the same program passes in one shell and fails in another. When the command exits 0 and
+;;; every error of a run has the stack trace of this one, from strcmp out to the file of the system loader, the gate runs the
+;;; command again with 1 KiB more environment, at most three times. The report is not ignored: a pass still needs a run
+;;; without any. A program with a loader of its own gets no rerun.
+;;;
+;;; Limits: this is for Linux. Memcheck sees blocks of the C allocator, not objects of the Alien heap, so the pass line shows
+;;; how many blocks there were. A child that exits with an error, or sends SIGKILL to itself, only counts when its parent
+;;; reports it. The program that calls the gate may have no other child process, because the gate waits for all of them.
+;;; SIGKILL to the gate itself leaves its processes and its directory behind.
+(module builder.valgrind_gate
+  (import sh :as sh)
+  (import str :as s)
+  (export Verdict Verdict-state Verdict-problems judge system-loaders run-gate)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+  (extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-sigaction "sigaction" ((sig i32) (new c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-dlsym "dlsym" ((library c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-signalfd "signalfd" ((fd i32) (mask c-ptr) (flags i32)) -> i32)
+  (extern-c c-attr-init "posix_spawnattr_init" ((attr c-ptr)) -> i32)
+  (extern-c c-attr-flags "posix_spawnattr_setflags" ((attr c-ptr) (flags i32)) -> i32)
+  (extern-c c-attr-mask "posix_spawnattr_setsigmask" ((attr c-ptr) (mask c-ptr)) -> i32)
+  (extern-c c-attr-destroy "posix_spawnattr_destroy" ((attr c-ptr)) -> i32)
+  (extern-c c-files-init "posix_spawn_file_actions_init" ((files c-ptr)) -> i32)
+  (extern-c c-files-open "posix_spawn_file_actions_addopen"
+    ((files c-ptr) (fd i32) (path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-files-dup2 "posix_spawn_file_actions_adddup2" ((files c-ptr) (from i32) (to i32)) -> i32)
+  (extern-c c-files-destroy "posix_spawn_file_actions_destroy" ((files c-ptr)) -> i32)
+  (extern-c c-spawn "posix_spawn"
+    ((pid c-ptr) (path c-str) (files c-ptr) (attr c-ptr) (argv c-ptr) (env c-ptr)) -> i32)
+
+  ;; Report lines of one program image, last line first. A process has one from its start and one more from each exec.
+  (type Image (list str))
+  ;; Images of each process by its ID, last image first.
+  (type Processes (map str (list Image)))
+  ;; What the text of all reports has shown so far: the processes, how many lines have not ended yet, the process of the last
+  ;; write when its line has not ended, or "", and whether there is text that belongs to no line of a report.
+  (struct Scan (procs Processes) (open i64) (owner str) (stray bool))
+  ;; What one run shows, and the problems found.
+  (struct Verdict (state (or 'clean 'rerun 'failed)) (problems (list str)))
+  ;; One run: the exit status of its command, why the gate stopped it or "", its reports, and its output.
+  (struct Run (status i64) (stopped str) (report str) (output str))
+  ;; What the gate needs to follow the processes of a run: a block of C memory, the descriptor its signals come from, the
+  ;; one of the report pipe, the ID of the command, and the time it has to end by.
+  (struct Watch (mem int) (signals i64) (pipe i64) (command i64) (deadline i64))
+  ;; The Valgrind to use, the time limit of a run in seconds, the files of the system loader, and the options of the caller.
+  (struct Setup (valgrind str) (limit i64) (loaders (list str)) (allow (list str)))
+
+  ;; ---- Reading the reports ----
+
+  ;; First line that Memcheck writes for a program image.
+  (def- header () -> str "Memcheck, a memory error detector")
+
+  ;; Byte of a line, or -1 past its end.
+  (def- byte-or ((line str) (i i64)) -> i64 (if (fx< i (len line)) (byte line i) -1))
+
+  ;; Index of the first byte from i on that is no decimal digit.
+  (def- digits-end ((line str) (i i64)) -> i64
+    (let ((c (byte-or line i))) (if (and (fx>= c 48) (fx<= c 57)) (digits-end line (fx+ i 1)) i)))
+
+  ;; Index after the prefix at i and its space, or -1 when there is none. It is ==PID== for a report, --PID-- for a note of
+  ;; Valgrind on itself, and **PID** for a text that a program sends to Valgrind.
+  (def- prefix-end ((line str) (i i64)) -> i64
+    (let ((e (digits-end line (fx+ i 2))) (mark (byte-or line i)))
+      (if (and (or (fx= mark 61) (fx= mark 45) (fx= mark 42)) (fx= (byte-or line (fx+ i 1)) mark) (fx> e (fx+ i 2))
+               (fx= (byte-or line e) mark) (fx= (byte-or line (fx+ e 1)) mark) (fx= (byte-or line (fx+ e 2)) 32))
+        (fx+ e 3)
+        -1)))
+
+  ;; ID in the prefix at i, which is there.
+  (def- pid-at ((line str) (i i64)) -> str (sub line (fx+ i 2) (digits-end line (fx+ i 2))))
+
+  ;; Adds a line to the report of a process. A header starts a new image.
+  (def- add-body ((procs Processes) (pid str) (body str)) -> Processes
+    (let ((images (get-or procs pid nil)))
+      (put procs pid
+           (if (or (null images) (equal body (header)))
+             (cons (list body) images)
+             (cons (cons body (car images)) (cdr images))))))
+
+  ;; True for the note that a process has loaded the library with which Memcheck sees its allocations.
+  (def- preload-note-p ((line str)) -> bool
+    (and (s/starts-with line "Reading syms from /") (s/contains line "/vgpreload_memcheck-")))
+
+  ;; End of the write of Valgrind at pos: after the next newline, but never more than 512 bytes further on.
+  ;; Scans only the bounded 512-byte slice so very long argument lines stay O(N) instead of O(N^2).
+  (def- write-end ((text str) (pos i64)) -> i64
+    (let* ((most (if (fx< (fx+ pos 512) (len text)) (fx+ pos 512) (len text)))
+           (newline (string-find (sub text pos most) "\n" 0)))
+      (if (fx>= newline 0) (fx+ pos (fx+ newline 1)) most)))
+
+  ;; True when a write with a prefix, right after an unfinished line, starts another line. A process cannot do that while its
+  ;; own line is unfinished, and its first line is a header. Anything else is an argument in a header.
+  (def- cuts-in-p ((seen Scan) (pid str) (body str)) -> bool
+    (and (not (equal pid (Scan-owner seen))) (or (map-has (Scan-procs seen) pid) (equal body (header)))))
+
+  ;; Adds a write that starts a line. Of the notes only the one on the library counts.
+  (def- add-start ((seen Scan) (pid str) (body str) (report bool) (ended bool)) -> Scan
+    (make-Scan (if (or report (preload-note-p body)) (add-body (Scan-procs seen) pid body) (Scan-procs seen))
+               (if ended (Scan-open seen) (fx+ (Scan-open seen) 1)) (if ended "" pid) (Scan-stray seen)))
+
+  ;; Adds a write that goes on with a line. With more than one unfinished line nobody knows whose it is.
+  (def- add-rest ((seen Scan) (ended bool)) -> Scan
+    (let ((open (Scan-open seen)))
+      (make-Scan (Scan-procs seen) (if (and ended (fx> open 0)) (fx- open 1) open)
+                 (if (and (not ended) (fx= open 1)) (Scan-owner seen) "") (or (Scan-stray seen) (fx= open 0)))))
+
+  ;; Adds all writes from pos on. inside is true after a write without a newline at its end.
+  (def- scan-from ((text str) (pos i64) (inside bool) (seen Scan)) -> Scan
+    (if (fx>= pos (len text))
+      seen
+      (let* ((end (write-end text pos)) (ended (fx= (byte text (fx- end 1)) 10)) (start (prefix-end text pos))
+             (pid (if (fx< start 0) "" (pid-at text pos)))
+             (body (if (or (fx< start 0) (fx> start end)) "" (s/trim (sub text start end)))))
+        (scan-from text end (not ended)
+          (if (and (fx>= start 0) (or (not inside) (cuts-in-p seen pid body)))
+            (add-start seen pid body (fx= (byte text pos) 61) ended)
+            (add-rest seen ended))))))
+
+  ;; Sorts the text of all reports by process.
+  (def- scan ((text str)) -> Scan (scan-from text 0 nil (make-Scan (make-map) 0 "" nil)))
+
+  ;; IDs of the processes in a fixed order.
+  (def- pids ((procs Processes)) -> (list str) (s/sort-strings (map-keys procs)))
+
+  ;; Report lines that start with a label.
+  (def- labeled ((lines (list str)) (label str)) -> (list str) (labeled-loop lines label nil))
+  ;; Loop of labeled, with the hits so far in reverse.
+  (def- labeled-loop ((lines (list str)) (label str) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (labeled-loop (cdr lines) label (if (s/starts-with (car lines) label) (cons (car lines) acc) acc))))
+
+  ;; ---- The false error of the glibc loader ----
+
+  ;; True for a line of a stack trace.
+  (def- frame-p ((line str)) -> bool (or (s/starts-with line "at 0x") (s/starts-with line "by 0x")))
+
+  ;; True for a line of a stack trace in the function with this name.
+  (def- in-function ((line str) (name str)) -> bool (s/contains line (cat ": " name " (")))
+
+  ;; Stack trace at the start of lines, outermost caller first.
+  (def- stack-of ((lines (list str)) (acc (list str))) -> (list str)
+    (if (or (null lines) (not (frame-p (car lines)))) acc (stack-of (cdr lines) (cons (car lines) acc))))
+
+  ;; Lines after the stack trace at the start of lines.
+  (def- after-stack ((lines (list str))) -> (list str)
+    (if (or (null lines) (not (frame-p (car lines)))) lines (after-stack (cdr lines))))
+
+  ;; True when dl_main, the main function of the loader, calls handle_preload_list in a stack trace with the outermost first.
+  (def- preload-call-p ((stack (list str))) -> bool
+    (cond
+      ((or (null stack) (null (cdr stack))) nil)
+      ((and (in-function (car stack) "dl_main") (in-function (cadr stack) "handle_preload_list")) t)
+      (t (preload-call-p (cdr stack)))))
+
+  ;; True when a list has a text.
+  (def- has-text ((texts (list str)) (text str)) -> bool
+    (and (pairp texts) (or (equal (car texts) text) (has-text (cdr texts) text))))
+
+  ;; True for a line of a stack trace in a file of the system loader, such as (in /usr/lib64/ld-linux-x86-64.so.2). The
+  ;; whole path counts, because a program can have any name.
+  (def- in-loader-file ((line str) (loaders (list str))) -> bool
+    (let ((i (string-find line " (in /" 0)))
+      (and (fx>= i 0) (s/ends-with line ")") (has-text loaders (sub line (fx+ i 5) (fx- (len line) 1))))))
+
+  ;; A stack trace without its outermost lines that name no file. Below the entry point of the loader there are only the
+  ;; arguments of the program, which Valgrind shows as callers, such as by 0x1: ???.
+  (def- from-entry ((stack (list str))) -> (list str)
+    (if (and (pairp stack) (s/ends-with (car stack) ": ???")) (from-entry (cdr stack)) stack))
+
+  ;; True for the stack trace of the loader error: a strcmp for the preload list, in a process that starts in the loader.
+  ;; A function of the program with the name handle_preload_list has other callers.
+  (def- loader-stack-p ((stack (list str)) (loaders (list str))) -> bool
+    (let ((inner (reverse stack)))
+      (and (pairp inner) (pairp (cdr inner)) (in-function (car inner) "strcmp") (in-function (cadr inner) "_dl_name_match_p")
+           (preload-call-p stack) (in-loader-file (car (from-entry stack)) loaders))))
+
+  ;; Lines after the loader error at the start of lines, or nil when lines do not start with it. The value has to come from
+  ;; the stack buffer of handle_preload_list.
+  (def- after-loader-error ((lines (list str)) (loaders (list str))) -> (list str)
+    (if (and (pairp lines) (equal (car lines) "Conditional jump or move depends on uninitialised value(s)")
+             (loader-stack-p (stack-of (cdr lines) nil) loaders))
+      (let ((origin (after-stack (cdr lines))))
+        (if (and (pairp origin) (equal (car origin) "Uninitialised value was created by a stack allocation")
+                 (pairp (cdr origin)) (in-function (cadr origin) "handle_preload_list"))
+          (after-stack (cdr origin))
+          nil))
+      nil))
+
+  ;; Lines without the loader errors.
+  (def- without-loader-errors ((lines (list str)) (loaders (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((after (after-loader-error lines loaders)))
+        (if (null after)
+          (without-loader-errors (cdr lines) loaders (cons (car lines) acc))
+          (without-loader-errors after loaders acc)))))
+
+  ;; Number of loader errors in the list of all errors at the end of a report. A forked process has the errors of its parent
+  ;; in its total, and only this list says which.
+  (def- listed-loader-errors ((lines (list str)) (loaders (list str)) (n i64)) -> i64
+    (if (null lines)
+      n
+      (let ((after (if (s/starts-with (car lines) "1 errors in context ") (after-loader-error (cdr lines) loaders) nil)))
+        (if (null after) (listed-loader-errors (cdr lines) loaders n) (listed-loader-errors after loaders (fx+ n 1))))))
+
+  ;; ---- Judging a run ----
+
+  ;; First line that is not want, or nil.
+  (def- first-other ((lines (list str)) (want str)) -> (? str)
+    (cond ((null lines) nil) ((equal (car lines) want) (first-other (cdr lines) want)) (t (car lines))))
+
+  ;; Problem with the lines that start with label, or nil. There have to be n, and each has to end with want.
+  (def- unmet ((lines (list str)) (label str) (want str) (n i64)) -> (list str)
+    (let* ((hits (labeled lines label)) (other (first-other hits (cat label want))))
+      (cond
+        ((not (null other)) (list other))
+        ((fx= (len hits) n) nil)
+        (t (list (cat "expected " (str n) " line(s) '" label "', found " (str (len hits))))))))
+
+  ;; Problems of a complete report that may hold n errors. The total comes again after the list of errors when there is one.
+  (def- report-problems ((lines (list str)) (n i64)) -> (list str)
+    (append
+      (unmet lines "ERROR SUMMARY: " (cat (str n) " errors from " (str n) " contexts (suppressed: 0 from 0)") (if (fx= n 0) 1 2))
+      (if (and (null (labeled lines "LEAK SUMMARY:")) (fx= (len (labeled lines "All heap blocks were freed")) 1))
+        nil
+        (append (unmet lines "definitely lost: " "0 bytes in 0 blocks" 1)
+                (append (unmet lines "indirectly lost: " "0 bytes in 0 blocks" 1)
+                        (unmet lines "suppressed: " "0 bytes in 0 blocks" 1))))))
+
+  ;; Problems of an image that ends with exec. It has no totals, so it may not hold any stack trace, which every error has.
+  (def- exec-problems ((lines (list str)) (loaders (list str)) (allow (list str))) -> (list str)
+    (append (if (null (labeled (without-loader-errors lines loaders nil) "at 0x")) nil (list "error before exec"))
+            (if (has-text allow "--allow-exec") nil (list "called exec, so leaks before it are unknown (--allow-exec accepts this)"))))
+
+  ;; Problems of one program image. With loaders, the loader error is not one.
+  (def- image-problems ((lines (list str)) (final bool) (loaders (list str)) (allow (list str))) -> (list str)
+    (let ((signals (labeled lines "Process terminating with ")))
+      (cond
+        ((not (equal (car lines) (header))) (list "report does not start with the header of Memcheck"))
+        ((not (null signals)) signals)
+        ((or final (not (null (labeled lines "ERROR SUMMARY: "))))
+         (report-problems lines (listed-loader-errors lines loaders 0)))
+        (t (exec-problems lines loaders allow)))))
+
+  ;; True when one of the lines says that the library of Memcheck is loaded.
+  (def- has-preload-note ((lines (list str))) -> bool
+    (and (pairp lines) (or (preload-note-p (car lines)) (has-preload-note (cdr lines)))))
+
+  ;; True when the last image of a process has the library of Memcheck. A forked process has it from its parent, which is
+  ;; looked up at most n times.
+  (def- preloaded-p ((procs Processes) (pid str) (n i64)) -> bool
+    (let ((images (get-or procs pid nil)))
+      (cond
+        ((or (null images) (fx= n 0)) nil)
+        ((has-preload-note (car images)) t)
+        ((not (null (cdr images))) nil)
+        (t (let ((parent (labeled (car images) "Parent PID: ")))
+             (and (pairp parent) (preloaded-p procs (sub (car parent) 12 (len (car parent))) (fx- n 1))))))))
+
+  ;; Problem of a process whose allocations Memcheck may have missed, or nil.
+  (def- unseen-heap ((procs Processes) (pid str) (allow (list str))) -> (list str)
+    (let ((usage (labeled (car (get-or procs pid nil)) "total heap usage: ")))
+      (if (or (and (pairp usage) (not (s/starts-with (car usage) "total heap usage: 0 allocs,")))
+              (has-text allow "--allow-no-preload") (preloaded-p procs pid (len procs)))
+        nil
+        (list "0 allocations, and the library that Memcheck needs to see them is not loaded (--allow-no-preload accepts this)"))))
+
+  ;; Puts a prefix before each text.
+  (def- prefixed ((prefix str) (texts (list str))) -> (list str)
+    (if (null texts) nil (cons (cat prefix (car texts)) (prefixed prefix (cdr texts)))))
+
+  ;; Problems of the images of a process, last image first, before those in acc.
+  (def- process-problems ((images (list Image)) (final bool) (loaders (list str)) (allow (list str)) (acc (list str))) -> (list str)
+    (if (null images)
+      acc
+      (process-problems (cdr images) nil loaders allow
+        (append (image-problems (reverse (car images)) final loaders allow) acc))))
+
+  ;; Problems of all processes, each with its ID.
+  (def- all-problems ((procs Processes) (ids (list str)) (loaders (list str)) (allow (list str))) -> (list str)
+    (if (null ids)
+      nil
+      (let ((found (process-problems (get-or procs (car ids) nil) t loaders allow nil)))
+        (append (prefixed (cat "process " (car ids) ": ") (if (null found) (unseen-heap procs (car ids) allow) found))
+                (all-problems procs (cdr ids) loaders allow)))))
+
+  ;; Judges the exit status of a command and the text of all its reports. loaders are the files of the system loader, and
+  ;; allow has the options of the caller.
+  (def judge ((rc i64) (text str) (loaders (list str)) (allow (list str))) -> Verdict
+    (let* ((seen (scan text)) (procs (Scan-procs seen)) (ids (pids procs))
+           (stray (if (Scan-stray seen) (list "text that belongs to no report") nil))
+           (reported (if (null ids) (list "Memcheck wrote no report") (append stray (all-problems procs ids nil allow))))
+           (problems (if (fx= rc 0) reported (cons (cat "exit status " (str rc)) reported))))
+      (cond
+        ((null problems) (make-Verdict 'clean nil))
+        ((and (fx= rc 0) (not (null ids)) (null stray) (null (all-problems procs ids loaders allow))) (make-Verdict 'rerun problems))
+        (t (make-Verdict 'failed problems)))))
+
+  ;; ---- Following the processes of a run ----
+
+  ;; Offsets in the C memory of a Watch: two pollfd at 0, a wait status at 16, a process ID at 24, a setting of the caller at
+  ;; 32, the two ends of the pipe at 40, the signals to wait for at 128, the signal mask of the caller at 256, a signal at
+  ;; 512, attributes for the start of a process at 1024, its files at 2048, and 64 KiB of the pipe at 4096. Each has more room
+  ;; than any Linux C library needs.
+  (def- mem-at ((w Watch) (offset i64)) -> int !ffi (ffi-ptr-add (Watch-mem w) offset))
+
+  ;; Last error of a C library call in this thread.
+  (def- errno () -> i64 !ffi (ffi-read-i32 (c-errno) 0))
+
+  ;; Next part of the reports, or "" when there is none now. A failed read must not let a truncated report pass.
+  (def- read-part ((w Watch)) -> str !ffi
+    (if (fx< (Watch-pipe w) 0)
+      ""
+      (let ((n (c-read (Watch-pipe w) (mem-at w 4096) 65536)))
+        (cond
+          ((fx> n 0) (ffi-read-str (mem-at w 4096) n))
+          ((or (fx= n 0) (fx= (errno) 11)) "")
+          ((fx= (errno) 4) (read-part w))
+          (t (error "cannot read the report pipe"))))))
+
+  ;; Reads all that is left in the pipe, before the parts in acc, last part first.
+  (def- read-rest ((w Watch) (acc (list str))) -> (list str) !ffi
+    (let ((part (read-part w))) (if (equal part "") acc (read-rest w (cons part acc)))))
+
+  ;; Exit status for a wait status, with 128 more than the number of the signal that ended the process.
+  (def- exit-status ((status i64)) -> i64
+    (if (fx= (fxand status 127) 0) (fxand (fxshr status 8) 255) (fx+ 128 (fxand status 127))))
+
+  ;; Collects the processes that have ended. Returns the exit status of the command, or rc while there is none, and whether
+  ;; any process is left.
+  (def- reap ((w Watch) (rc i64)) -> (pair i64 bool) !ffi
+    (let ((pid (c-waitpid -1 (mem-at w 16) 1)))
+      (cond
+        ((and (fx< pid 0) (fx= (errno) 4)) (reap w rc))
+        ((and (fx< pid 0) (fx= (errno) 10)) (cons rc nil))
+        ((fx< pid 0) (error "cannot wait for a process"))
+        ((fx= pid 0) (cons rc t))
+        (t (reap w (if (fx= pid (Watch-command w)) (exit-status (ffi-read-i32 (mem-at w 16) 0)) rc))))))
+
+  ;; Number of a signal that asks the gate to stop, or 0. SIGCHLD, which is 17, only wakes it up.
+  (def- stop-signal ((w Watch)) -> i64 !ffi
+    (let ((read (c-read (Watch-signals w) (mem-at w 512) 128)))
+      (cond
+        ((fx= read 128) (let ((n (ffi-read-i32 (mem-at w 512) 0))) (if (fx= n 17) (stop-signal w) n)))
+        ((and (fx< read 0) (fx= (errno) 4)) (stop-signal w))
+        ((and (fx< read 0) (fx= (errno) 11)) 0)
+        (t (error "cannot read a signal")))))
+
+  ;; Waits for a report, for the end of a process or for a signal, at most until a time and for a minute.
+  (def- wait-until ((w Watch) (time i64) (now i64)) -> i64 !ffi
+    (let ((ms (fx+ (fx/ (fx- time now) 1000000) 1)))
+      (ffi-write-i32 (mem-at w 0) 0 (Watch-pipe w))
+      (ffi-write-i32 (mem-at w 0) 4 1)
+      (ffi-write-i32 (mem-at w 0) 8 (Watch-signals w))
+      (ffi-write-i32 (mem-at w 0) 12 1)
+      (c-poll (mem-at w 0) 2 (cond ((fx< ms 0) 0) ((fx> ms 60000) 60000) (t ms)))))
+
+  ;; Targets for kill that reach the children of process me: each child, and the group of one that leads a group. The ID of a
+  ;; child cannot belong to anything else, because only its parent can free it.
+  (def- child-targets ((names (list str)) (me str) (acc (list i64))) -> (list i64) (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((pid (s/parse-uint (car names))) (stat (if (null pid) "" (sh/read-file-or (cat "/proc/" (car names) "/stat") "")))
+             (fields (s/split-str (sub stat (fx+ (s/last-index-of stat ")") 1) (len stat)) " ")))
+        (child-targets (cdr names) me
+          (cond
+            ((or (null pid) (fx< (len fields) 4) (not (equal (nth 2 fields) me))) acc)
+            ((equal (nth 3 fields) (car names)) (cons (fx- 0 pid) (cons pid acc)))
+            (t (cons pid acc)))))))
+
+  ;; Targets for kill that reach the children of the gate.
+  (def- own-children () -> (list i64) (!fs-ro !ffi !try) (child-targets (sys-readdir "/proc") (str (c-getpid)) nil))
+
+  ;; Sends SIGKILL to each target.
+  (def- kill-all ((targets (list i64))) -> i64 !ffi (if (null targets) 0 (progn (c-kill (car targets) 9) (kill-all (cdr targets)))))
+
+  ;; Start of the reason when a signal has stopped a run.
+  (def- by-signal () -> str "stopped by signal ")
+
+  ;; Reads the reports until every process has ended, and returns the run without its output. A process whose parent has
+  ;; ended becomes a child of the gate. So when the run has to stop, killing all children again and again, for at most 10
+  ;; seconds, reaches the processes of every group and session.
+  (def- follow ((w Watch) (parts (list str)) (rc i64) (stopped str) (deadline i64)) -> Run (!io !fs-ro !ffi !try)
+    (let* ((part (read-part w)) (read (if (equal part "") parts (cons part parts)))
+           (left (reap w rc)) (signal (stop-signal w)) (now (sys-time-ns)) (late (and (cdr left) (fx>= now deadline)))
+           (why (cond ((not (equal stopped "")) stopped)
+                      ((fx> signal 0) (cat (by-signal) (str signal)))
+                      (late "time limit exceeded")
+                      (t ""))))
+      (cond
+        ((not (cdr left)) (make-Run (car left) why (string-join (reverse (read-rest w read)) "") ""))
+        ((equal why "") (wait-until w deadline now) (follow w read (car left) "" deadline))
+        ((and late (not (equal stopped "")))
+         (make-Run (car left) (cat why ", and a process is still there") (string-join (reverse read) "") ""))
+        (t
+         (kill-all (own-children))
+         (wait-until w (fx+ now 100000000) now)
+         (follow w read (car left) why (if (equal stopped "") (fx+ now 10000000000) deadline))))))
+
+  ;; ---- Running a command ----
+
+  ;; Writes the addresses of texts that lie one after the other at data, each with a zero byte at its end.
+  (def- write-addresses ((table int) (data int) (texts (list str))) -> i64 !ffi
+    (if (null texts)
+      0
+      (progn (ffi-write-ptr table 0 data)
+             (write-addresses (ffi-ptr-add table 8) (ffi-ptr-add data (fx+ (len (car texts)) 1)) (cdr texts)))))
+
+  ;; Allocates zeroed C memory, or fails before anyone uses a null pointer.
+  (def- allocated ((size i64)) -> int !ffi
+    (let ((p (c-calloc 1 size))) (if (= p 0) (error "cannot allocate gate memory") p)))
+
+  ;; Array of C strings with a null pointer at its end, in one block of C memory.
+  (def- c-strings ((texts (list str))) -> int !ffi
+    (let* ((data (cat (string-join texts (bytes-byte 0)) (bytes-byte 0))) (size (fx* 8 (fx+ (len texts) 1)))
+           (table (allocated (fx+ size (len data)))))
+      (ffi-write-bytes (ffi-ptr-add table size) (len data) data)
+      (write-addresses table (ffi-ptr-add table size) texts)
+      table))
+
+  ;; Starts a program with no input, with a file for its output, in a process group of its own and with the signal mask of
+  ;; the caller. Returns its ID, or -1.
+  (def- start ((w Watch) (argv (list str)) (env (list str)) (output str)) -> i64 !ffi
+    (let* ((attr (mem-at w 1024))
+           (files (mem-at w 2048))
+           (args (c-strings argv))
+           (vars (c-strings env))
+           (attr-ok (fx= (c-attr-init attr) 0))
+           (files-ok (fx= (c-files-init files) 0))
+           (ready (and attr-ok files-ok (fx= (c-attr-flags attr 10) 0) (fx= (c-attr-mask attr (mem-at w 256)) 0)
+                       (fx= (c-files-open files 0 "/dev/null" 0 0) 0) (fx= (c-files-open files 1 output 1089 384) 0)
+                       (fx= (c-files-dup2 files 1 2) 0)))
+           (failed (if ready (c-spawn (mem-at w 24) (car argv) files attr args vars) -1)))
+      (if files-ok (c-files-destroy files) nil)
+      (if attr-ok (c-attr-destroy attr) nil)
+      (c-free args)
+      (c-free vars)
+      (if (fx= failed 0) (ffi-read-i32 (mem-at w 24) 0) -1)))
+
+  ;; Valgrind command line for a command whose processes all write their reports to a pipe, with its descriptor in the gate.
+  ;; With -v each process notes which libraries it loads.
+  (def- memcheck-argv ((valgrind str) (pipe i64) (command (list str))) -> (list str) !ffi
+    (append
+      (list valgrind "-v" "--command-line-only=yes" "--tool=memcheck" "--default-suppressions=no" "--trace-children=yes"
+            "--leak-check=full" "--show-leak-kinds=definite,indirect,possible" "--errors-for-leak-kinds=definite,indirect"
+            "--track-origins=yes" "--num-callers=24" "--show-error-list=yes" "--vgdb=no"
+            (cat "--log-file=/proc/%p/../" (str (c-getpid)) "/fd/" (str pipe)) "--")
+      command))
+
+  ;; True when a text starts with one of these.
+  (def- starts-with-any ((text str) (starts (list str))) -> bool
+    (and (pairp starts) (or (s/starts-with text (car starts)) (starts-with-any text (cdr starts)))))
+
+  ;; Texts of an array of C strings with a null pointer at its end, before those in acc, last text first.
+  (def- texts-at ((table int) (acc (list str))) -> (list str) !ffi
+    (let ((text (ffi-read-cstr (ffi-read-ptr table 0) 16777216)))
+      (if (null text) acc (texts-at (ffi-ptr-add table 8) (cons text acc)))))
+
+  ;; Environment of this process now, last variable first. The file /proc/self/environ only has the one from its start. The
+  ;; C library has a null pointer instead of an array after clearenv.
+  (def- live-vars () -> (list str) !ffi
+    (let* ((environ (c-dlsym 0 "environ")) (table (if (= environ 0) (error "cannot find the environment") (ffi-read-ptr environ 0))))
+      (if (= table 0) nil (texts-at table nil))))
+
+  ;; Environment of the gate without the variables it sets itself and those that can hide allocations, before those in acc.
+  (def- other-vars ((vars (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null vars) acc)
+      ((or (equal (car vars) "") (starts-with-any (car vars) '("VALGRIND_" "LD_PRELOAD=" "LD_AUDIT=" "DEBUGINFOD_URLS=")))
+       (other-vars (cdr vars) acc))
+      (t (other-vars (cdr vars) (cons (car vars) acc)))))
+
+  ;; Runs a command once under Memcheck, with pad KiB more environment. The gate keeps both ends of the pipe open, so it
+  ;; never ends while a process may still open it.
+  (def- run-once ((setup Setup) (base Watch) (command (list str)) (pad i64)) -> Run (!io !fs-ro !exec !ffi !try)
+    (sh/with-temp-dir "valgrind-gate"
+      (lambda ((temp str)) -> Run
+        (let* ((output (sh/path-join (or (sh/abs-path temp) temp) "output"))
+               (added (cons "DEBUGINFOD_URLS=" (if (fx= pad 0) nil (list (cat "VALGRIND_GATE_PAD=" (s/repeat "x" (fx* pad 1024)))))))
+               (env (append added (other-vars (live-vars) nil)))
+               (piped (fx= (c-pipe2 (mem-at base 40) 526336) 0))
+               (pipe (if piped (ffi-read-i32 (mem-at base 40) 0) -1))
+               (into (if piped (ffi-read-i32 (mem-at base 40) 4) -1))
+               (now (sys-time-ns)) (deadline (fx+ now (fx* (Setup-limit setup) 1000000000)))
+               (ready (make-Watch (Watch-mem base) (Watch-signals base) pipe 0 deadline))
+               (pid (if (fx< pipe 0) -1 (start ready (memcheck-argv (Setup-valgrind setup) into command) env output)))
+               (run (if (fx< pid 0)
+                      (make-Run 127 "" "" "")
+                      (let* ((w (Watch-with-command ready pid)) (ran (xa-try (lambda () (follow w nil 127 "" deadline)))))
+                        (if (eq (at ran 0) 'ok)
+                          (at ran 1)
+                          (follow (Watch-with-pipe w -1) nil 127 (cat "supervision failed: " (str (at ran 1)))
+                                  (fx+ (sys-time-ns) 10000000000)))))))
+          (if piped (progn (c-close pipe) (c-close into)) 0)
+          (Run-with-output run (sh/read-file-or output ""))))))
+
+  ;; Heap use of each process, for the pass line.
+  (def- heap-lines ((procs Processes) (ids (list str))) -> (list str)
+    (if (null ids)
+      nil
+      (let ((lines (reverse (car (get-or procs (car ids) nil)))))
+        (append (labeled lines "total heap usage: ") (append (labeled lines "possibly lost: ") (heap-lines procs (cdr ids)))))))
+
+  ;; Number of times that exec replaced a program, for the pass line.
+  (def- count-execs ((procs Processes) (ids (list str)) (n i64)) -> i64
+    (if (null ids) n (count-execs procs (cdr ids) (fx+ n (fx- (len (get-or procs (car ids) nil)) 1)))))
+
+  ;; Digit for a number below 16.
+  (def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Text for a byte that is not shown as it is.
+  (def- escaped-byte ((c i64)) -> str
+    (cond ((fx= c 10) "\\n") ((fx= c 13) "\\r") ((fx= c 9) "\\t") ((fx= c 92) "\\\\")
+          (t (cat "\\x" (hex-digit (fxshr c 4)) (hex-digit (fxand c 15))))))
+
+  ;; Text on one line, with only printable ASCII characters.
+  (def- visible ((text str)) -> str (visible-from text 0 0 nil))
+  ;; Loop of visible: the bytes from start to i are shown as they are, and acc has the parts before them in reverse.
+  (def- visible-from ((text str) (start i64) (i i64) (acc (list str))) -> str
+    (let ((c (byte-or text i)))
+      (cond
+        ((fx< c 0) (string-join (reverse (cons (sub text start i) acc)) ""))
+        ((and (fx>= c 32) (fx<= c 126) (not (fx= c 92))) (visible-from text start (fx+ i 1) acc))
+        (t (visible-from text (fx+ i 1) (fx+ i 1) (cons (escaped-byte c) (cons (sub text start i) acc)))))))
+
+  ;; Line of the gate itself with a mark such as [PASS]. Nothing in the text can start another line.
+  (def- marked ((mark str) (text str)) -> str (cat mark " valgrind_gate: " (visible text)))
+
+  ;; Text for the terminal, at most 64 KiB of it. size is the length to show when it is cut.
+  (def- clipped ((text str) (size i64)) -> str (s/trunc text 65536 (cat "\n[cut, " (str size) " bytes in all]\n")))
+
+  ;; Lines from a program or a report, each behind a bar. Notes of Valgrind on itself are left out, but not its warnings.
+  (def- barred ((lines (list str)) (acc (list str))) -> str
+    (cond
+      ((null lines) (string-join (reverse acc) ""))
+      ((and (s/starts-with (car lines) "--") (fx>= (prefix-end (car lines) 0) 0) (not (s/contains (car lines) "WARNING")))
+       (barred (cdr lines) acc))
+      (t (barred (cdr lines) (cons (cat "| " (visible (car lines)) "\n") acc)))))
+
+  ;; Text of a program or a report for the terminal.
+  (def- quoted ((text str)) -> str (clipped (barred (s/split-lines text) nil) (len text)))
+
+  ;; Judges a run. One that the gate stopped has failed.
+  (def- judge-run ((setup Setup) (run Run)) -> Verdict
+    (let ((verdict (judge (Run-status run) (Run-report run) (Setup-loaders setup) (Setup-allow setup))))
+      (if (equal (Run-stopped run) "") verdict (make-Verdict 'failed (cons (Run-stopped run) (Verdict-problems verdict))))))
+
+  ;; Shows that a signal has stopped the gate before it could start another run.
+  (def- say-stopped ((signal i64)) -> any !io (print-err (marked "[FAIL]" (cat (by-signal) (str signal)))))
+
+  ;; Shows that a command has passed.
+  (def- say-passed ((name str) (procs Processes)) -> any !io
+    (let* ((ids (pids procs)) (execs (count-execs procs ids 0)))
+      (print (marked "[PASS]" (cat name ": " (str (len ids)) " process(es), 0 errors, 0 bytes leaked; "
+                                   (if (fx= execs 0) "" (cat "leaks before " (str execs) " exec(s) unknown; "))
+                                   (string-join (heap-lines procs ids) "; "))))))
+
+  ;; Checks one command, again with another stack position while the loader error is the only problem. A signal that came
+  ;; after the end of a run stops the gate before the next one.
+  (def- check-command ((setup Setup) (base Watch) (command (list str)) (pad i64))
+    -> (or 'passed 'failed 'stopped)
+    (!io !fs-ro !exec !ffi !try)
+    (let* ((name (string-join command " "))
+           (run (run-once setup base command pad))
+           (verdict (judge-run setup run))
+           (again (and (eq (Verdict-state verdict) 'rerun) (fx< pad 3)))
+           (signal (if again (stop-signal base) 0)))
+      (cond
+        ((eq (Verdict-state verdict) 'clean) (say-passed name (Scan-procs (scan (Run-report run)))) 'passed)
+        ((fx> signal 0) (say-stopped signal) 'stopped)
+        (again
+         (print (marked "[INFO]" (cat name ": only glibc loader reports, running it again with another stack position")))
+         (check-command setup base command (fx+ pad 1)))
+        (t
+         (print-err (cat (quoted (Run-output run)) (quoted (Run-report run))))
+         (let ((line (marked "[FAIL]" (cat name ": " (string-join (Verdict-problems verdict) "; ")))))
+           (print-err (clipped line (len line))))
+         (if (s/starts-with (Run-stopped run) (by-signal)) 'stopped 'failed)))))
+
+  ;; Checks every command, also after a failure but not after a signal, and returns how many failed.
+  (def- count-failed ((setup Setup) (base Watch) (commands (list (list str))) (n i64)) -> i64 (!io !fs-ro !exec !ffi !try)
+    (let ((signal (stop-signal base)))
+      (cond
+        ((fx> signal 0) (say-stopped signal) (fx+ n 1))
+        ((null commands) n)
+        (t (case (check-command setup base (car commands) 0)
+             (passed (count-failed setup base (cdr commands) n))
+             (failed (count-failed setup base (cdr commands) (fx+ n 1)))
+             (stopped (fx+ n 1)))))))
+
+  ;; Existing files among paths, without symbolic links, as Valgrind names them.
+  (def- real-files ((paths (list str))) -> (list str) !exec
+    (if (null paths)
+      nil
+      (let (((path (? str)) (sh/realpath-existing (car paths))) (rest (real-files (cdr paths))))
+        (if (null path) rest (cons path rest)))))
+
+  ;; Files of the system loader. The ABI of each architecture fixes its path.
+  (def system-loaders () -> (list str) !exec
+    (real-files '("/lib64/ld-linux-x86-64.so.2" "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" "/lib/ld-linux-aarch64.so.1")))
+
+  ;; Checks commands while the gate adopts processes that lose their parent, and while SIGHUP, SIGINT, SIGQUIT, SIGTERM and
+  ;; SIGCHLD (the bits of 81927) wait for it instead of ending it. Returns how many failed. Between two commands and during
+  ;; cleanup a signal waits too.
+  (def- count-failed-watched ((setup Setup) (commands (list (list str)))) -> i64 (!io !fs-ro !exec !ffi !try)
+    (let* ((mem (allocated 69632)) (set (ffi-ptr-add mem 128)) (old (ffi-ptr-add mem 256)))
+      (ffi-write-i64 set 0 81927)
+      (let* ((blocked (fx= (c-sigprocmask 0 set old) 0))
+             (signals (if blocked (c-signalfd -1 set 526336) -1))
+             (saved (fx= (c-prctl 37 (ffi-ptr-add mem 32) 0 0 0) 0))
+             (adopts (and saved (fx= (c-prctl 36 1 0 0 0) 0)))
+             (ran (xa-try (lambda () (if (and (fx>= signals 0) adopts)
+                                       (count-failed setup (make-Watch mem signals -1 0 0) commands 0)
+                                       (error "cannot follow processes"))))))
+        (if adopts (c-prctl 36 (ffi-read-i32 mem 32) 0 0 0) nil)
+        (c-close signals)
+        (if blocked (c-sigprocmask 2 old 0) nil)
+        (c-free mem)
+        (if (eq (at ran 0) 'ok) (at ran 1) (progn (print-err (marked "[FAIL]" (str (at ran 1)))) 1)))))
+
+  ;; Checks commands while SIGCHLD has its default action, which is a struct sigaction of zero bytes. The caller gets its own
+  ;; one back, also after an error. Returns how many commands failed.
+  (def- count-failed-reaping ((valgrind str) (limit i64) (allow (list str)) (commands (list (list str)))) -> i64
+      (!io !fs-ro !exec !ffi !try)
+    (let* ((mem (allocated 2048)) (old (ffi-ptr-add mem 1024)) (set (fx= (c-sigaction 17 mem old) 0)))
+      (unwind-protect
+        (if set
+          (count-failed-watched (make-Setup valgrind limit (system-loaders) allow) commands)
+          (progn (print-err (marked "[FAIL]" "cannot set the action of SIGCHLD")) 1))
+        (if set (c-sigaction 17 old 0) 0)
+        (c-free mem))))
+
+  ;; First option that run-gate does not have, or nil.
+  (def- unknown-option ((allow (list str))) -> (? str)
+    (cond ((null allow) nil)
+          ((has-text '("--allow-exec" "--allow-no-preload") (car allow)) (unknown-option (cdr allow)))
+          (t (car allow))))
+
+  ;; Checks commands with the Valgrind at a path, nil when there is none, a time limit in seconds for each run, and options
+  ;; from the top of this file. Returns the exit status: 0 when all are clean.
+  (def run-gate ((valgrind (? str)) (limit i64) (allow (list str)) (commands (list (list str)))) -> i64 (!io !fs-ro !exec !ffi !try)
+    (cond
+      ((null valgrind) (print-err "[FAIL] valgrind_gate: valgrind not found, nothing was checked") 1)
+      ((null commands) (print-err "[FAIL] valgrind_gate: no command given, nothing was checked") 1)
+      ((or (fx< limit 1) (fx> limit 1000000)) (print-err "[FAIL] valgrind_gate: the time limit is not from 1 to 1000000 seconds") 1)
+      ((not (null (unknown-option allow)))
+       (print-err (marked "[FAIL]" (cat "unknown option " (or (unknown-option allow) "")))) 1)
+      ((not (null (own-children))) (print-err "[FAIL] valgrind_gate: the calling program has other child processes") 1)
+      ((fx= (count-failed-reaping valgrind limit allow commands) 0) 0)
+      (t 1))))
