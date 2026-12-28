@@ -542,10 +542,11 @@
 ;; Build the last look of owner worker w at its queues before it goes on: publish every private actor, whether or not a peer is
 ;; idle now, and wake a peer that is. A peer that goes idle at any later point then finds them in its own scan. It is the last
 ;; step before every switch, so no actor runs while its worker hides another. A direct handoff also starts with it, because it
-;; may fall through and let its actor run on. rt_acr_show_private has a full barrier between all that w stored before, the new
-;; CL_SPLIT and a list length w+152 that just fell to 0 alike, and its reads of the idle counts. On x86-64 store-rel and
-;; load-acq do not order the two. A peer raises its count, fences and then scans, so one side always sees the other. Without
-;; private actors there is nothing to do: peers can see all that is left.
+;; may fall through and let its actor run on; rt_acr_recv shows them when it does fall through instead, to keep its hop short.
+;; rt_acr_show_private has a full barrier between all that w stored before, the new CL_SPLIT and a list length w+152 that just
+;; fell to 0 alike, and its reads of the idle counts. On x86-64 store-rel and load-acq do not order the two. A peer raises its
+;; count, fences and then scans, so one side always sees the other. Without private actors there is nothing to do: peers can
+;; see all that is left.
 (def xa-acr-cl-last-look-form (w-sym)
   (xa-air-rt-tmpl-p
     "(let* ((cl_es i64 (load i64 (i64->ptr $w) 48)) (cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))) (if (> cl_eb (load i64 (i64->ptr (+ cl_es 128000)) 0)) (call-void \"rt_acr_show_private\" $w)))"

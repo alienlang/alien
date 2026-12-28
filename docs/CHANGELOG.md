@@ -73,6 +73,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   longer keeps itself alive. The rule runs at `-O1`, `-Os` and `-O2` on every whole-module pipeline. An `-O2`
   object build of the Lean tool sheds 1.5% of its bytes and 2.2% of its text, and its AArch64 executable sheds
   1.7%; `-Os` shrinks the same way with unchanged answers.
+- A hop between two [ACR](acr.md) actors on one worker costs less again. The wakeup fix for handovers had added 6.6% to the
+  instructions of the ping-pong benchmark on x86-64. The receive path now takes its last look at the private actors once,
+  right before the switch, or when no switch happens, and keeps nothing in memory for the rare call that shows some. The
+  benchmark runs about 1.4% fewer instructions than before that fix. The wakeup guarantees are unchanged, and a check of
+  the emitted code keeps values out of that routine's stack frame.
 
 - Freestanding Wasm32 Alien-S `-Os` uses i32 for proven narrow comparisons and low-bit arithmetic, folds
   constant pointer displacements into memory operands where the 64-bit address cannot wrap, and reuses
