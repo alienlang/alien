@@ -1,0 +1,77 @@
+;;; Production mutants for the iOS reconciler leaf: the pending swap the host checks kill, and the
+;;; tree mutants the staged-tree check in the entry file kills.
+(module ios_leaf_cases.mutants
+  (export pending-mutant tree-mutants)
+
+  ;; Swap-removing a pending scroll must move the whole 32-byte record.
+  (def pending-mutant () -> (vec str)
+    (vec "pending swap" "192" "(ptr-put-i64! d 3 (ptr-load-i64 s 3)))\n" "(ptr-put-i64! d 3 (ptr-load-i64 s 2)))\n"))
+
+  ;; Faults in the am_ios_s_tree_walk steps: label, the check id that must fail, old and new source text.
+  (def tree-mutants () -> (list (vec str))
+    (list (vec "tombstone visible" "147" "(if (= (bit-and (ptr-load-u32 n 4) 255) 13) (return (values 0 0)))"
+                "(if (= (bit-and (ptr-load-u32 n 4) 255) 14) (return (values 0 0)))")
+          (vec "node room off by one" "134" "(> n (ptr-load-u32 tr 23))" "(> n (+ (ptr-load-u32 tr 23) 1))")
+          (vec "raise resume height" "187" "(+ (shl min_h 2) 2)" "(+ (shl (- min_h 1) 2) 2)")
+          (vec "raise stops early" "129" "(if (> min_h (shr (ptr-load-u32 n 4) 16))"
+               "(if (<= min_h (shr (ptr-load-u32 n 4) 16)) (return 0)) (if (> min_h (shr (ptr-load-u32 n 4) 16))")
+          (vec "depth sum" "153" "(if (> (+ d h) 256) (return -1))" "(if (> (+ d h) 257) (return -1))")
+          (vec "stale height trigger" "153" "            (if (> (+ d h) 256)\n" "            (if (> (+ d h) 400)\n")
+          (vec "insert owns children" "163" "(= (bit-and (ptr-load-u32 p 18) 65280) 0) (>= cnt" "(= 1 0) (>= cnt")
+          (vec "reorder writes committed array" "164" "(if (= (bit-and (ptr-load-u32 p 18) 65280) 0)\n                (progn\n                  (set! r"
+                "(if (= 1 0)\n                (progn\n                  (set! r")
+          (vec "flush skipped" "160" "(if (< (ptr-load-u32 tr 38) i)" "(if (< (ptr-load-u32 tr 38) 0)")
+          (vec "prop stages" "167" "(if (and (!= (bit-and (shr 4416" "(if (or (!= (bit-and (shr 4416")
+          (vec "identity key 0" "171" "(if (= key 0) (return -1))" "(if (= key 0) (return 0))")
+          (vec "identity live dup" "171" "(if (!= os 0) (return -13))" "(if (= os 9999) (return -13))")
+          (vec "lazy rows" "182" "(if (!= (call-leaf am_ios_s_node_op r n k 3) 0) (return -1))"
+                "(if (= k 999) (return -1))")
+          (vec "native kind" "175" "(= (bit-and (ptr-load-u32 n 17) 16711680) 0)" "(= 1 0)")
+          (vec "text pair" "168" "(if (!= (shr (ptr-load-u32 n 18) 24) (bit-and (ptr-load-u32 n 19) 255)) (return -1))"
+                "(if (= rc 5) (return -1))")
+          (vec "plan left list" "183" "(set! f 3)" "(set! f 1)")
+          (vec "plan position" "178" "(if (!= dm 0) (progn (ptr-put-u32! tr 35 i) (return dm)))"
+                "(if (!= dm 0) (return dm))")
+          (vec "destroy root" "149" "(= (ptr-load-u32 tr 24) id) (!= (call-leaf ios_modal tr id) 0)"
+                "(!= (call-leaf ios_modal tr id) 0)")
+          (vec "phase cleared" "129" "(if (= r 0) (ptr-put-u32! tr 34 (bit-and (ptr-load-u32 tr 34) 65535)))"
+                "(if (= r 5) (ptr-put-u32! tr 34 (bit-and (ptr-load-u32 tr 34) 65535)))")
+          (vec "modal role" "143" "(ptr-load-u32 tr (+ 25 i)) 3)" "(ptr-load-u32 tr (+ 25 i)) 1)")
+          (vec "commit owns" "150" "(ptr-put-u32! n 18 (bit-or (ptr-load-u32 n 18) 256))"
+                "(ptr-put-u32! n 18 (ptr-load-u32 n 18))")
+          (vec "drop reindex" "150" "(ptr-load-u32 n 0) (+ i 1)" "(ptr-load-u32 n 0) i")
+          (vec "copy word" "180" "(ptr-put-i64! d 4 (ptr-load-i64 s 4))" "(ptr-put-i64! d 4 (ptr-load-i64 s 3))")
+          (vec "insert linked child" "135" "(if (or (!= (ptr-load-u32 c0 1) 0) (and"
+                "(if (or (= (ptr-load-u32 c0 1) 77) (and")
+          (vec "create over committed" "179" "(if (!= bs 0) (return -1)))" "(if (= bs 99) (return -1)))")
+          (vec "create over staged" "135" "(if (!= cs 0) (return -1))" "(if (< cs 0) (return -1))")
+          (vec "frame number" "133" "(ptr-put-u32! d 12 (bit-and (+ i 1) 4294967295))"
+                "(ptr-put-u32! d 12 (bit-and i 4294967295))")
+          (vec "frame lazy parent" "180" "(if (= (bit-and (ptr-load-u32 p 4) 255) 9)\n                        (let-mv ((q"
+                "(if (= (bit-and (ptr-load-u32 p 4) 255) 8)\n                        (let-mv ((q")
+          (vec "deferred scroll view" "157" "(= lazy 0) (!= vk 8)"
+               "(= lazy 0) (!= vk 7)")
+          (vec "deferred run start" "157" "(if (= (ptr-load-u32 tr 38) 4294967295) (ptr-put-u32! tr 38"
+               "(if (= 0 0) (ptr-put-u32! tr 38")
+          (vec "flush leaves its end" "158" "(ptr-put-u32! tr 38 4294967295) (set! r 0)"
+               "(ptr-put-u32! tr 38 4294967295)")
+          (vec "frames leave their end" "158" "(set! i r) (set! r 0) (continue)" "(set! i r) (continue)")
+          (vec "identity room" "174" "(if (> m (shr cap 1))" "(if (> m cap)")
+          (vec "root with parent" "176" "(if (= sl 0) (if (!= id 0) (return -1)) (if (!= (ptr-load-u32 n 1) 0) (return -1)))"
+                "(if (= sl 0) (if (!= id 0) (return -1)))")
+          (vec "absent root" "176" "(if (= sl 0) (if (!= id 0) (return -1)) (if"
+                "(if (= sl 0) (if (= id -5) (return -1)) (if")
+          (vec "main root is modal" "176" "(if (!= (call-leaf ios_modal tr (ptr-load-u32 tr 24)) 0) (return -1))"
+                "(if (= (ptr-load-u32 tr 24) 99) (return -1))")
+          (vec "published count" "179" "(if (!= bs 0) (set! r (- r 1)))" "(if (!= bs 0) (set! r (- r 0)))")
+          (vec "child shift" "131" "(ptr-put-u32! ch i (ptr-load-u32 ch (- i 1))) (set! i (- i 1))"
+                "(ptr-put-u32! ch i cid) (set! i (- i 1))")
+          (vec "stale height kept" "154" "(bit-and (ptr-load-u32 c 4) 255) 512) (bit-and (shl h 16) 4294901760)"
+                "(bit-and (ptr-load-u32 c 4) 255) 512) (bit-and (shl 1 16) 4294901760)")
+          (vec "scroll view keeps its frame mark" "157" "(ptr-put-u32! d 18 (bit-and (bit-or (ptr-load-u32 d 18) 1) 4294967295))"
+         "(if (!= (bit-and (ptr-load-u32 d 4) 255) 8) (ptr-put-u32! d 18 (bit-and (bit-or (ptr-load-u32 d 18) 1) 4294967295)))")
+    (vec "flush repeats its frames" "130" "(if (= pass 0) 35 38)" "(if (= pass 0) 35 37)")
+    (vec "run repeats its frames" "184" "(if (= pass 0) 35 38)" "(if (= pass 0) 37 38)")
+    (vec "scroll view check" "185" "(if (= vk 8)\n            (progn" "(if (= vk 77)\n            (progn")
+          (vec "list without its committed copy" "188" "(call-leaf ios_base tr id)\n              (if (!= (call-leaf am_ios_s_validate_lazy"
+               "(call-leaf ios_base tr 0)\n              (if (!= (call-leaf am_ios_s_validate_lazy"))))
