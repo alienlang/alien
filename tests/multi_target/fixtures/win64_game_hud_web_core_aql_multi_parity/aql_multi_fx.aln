@@ -1,0 +1,309 @@
+;;; Parity fixture for db.aql_multi (lib/db/aql_multi.aln).
+;;; Covers all 14 exports: HNSW/filtered/flat vector search, BM25 FTS, hybrid RRF,
+;;; JSONB containment and path equality, AlienGraph 1-hop/2-hop/BFS traversals,
+;;; parameterized SQL rendering, costed vector planning (0.30 boundary + missing stats),
+;;; and FTS planning delegation.
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.aql :as aq)
+(import db.aql_opt :as opt)
+(import db.aql_multi :as aqm)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.graph :as gr)
+(import db.sql_render :as sql)
+(import gw_check :as w)
+
+;; Return a single (label . value) row.
+(def- row ((k str) (v str)) -> (pair str str)
+  (cons k v))
+
+;; Unwrap a Result or abort setup loudly.
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "setup failed: " (str e))))))
+
+;; Format a list of (pk . f64) hits as comma-separated "pk" ids.
+(def- fmt-ids ((xs (list (pair i64 f64))) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((part (str (car (car xs)))))
+      (fmt-ids (cdr xs) (if (equal acc "") part (cat acc "," part))))))
+
+;; Format a list of (pk . f64) hits as "pk:f64bits" entries for bit-exact parity.
+(def- fmt-id-bits ((xs (list (pair i64 f64))) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((part (cat (str (car (car xs))) ":" (str (f64->bits (cdr (car xs)))))))
+      (fmt-id-bits (cdr xs) (if (equal acc "") part (cat acc "," part))))))
+
+;; Format a list of i64 ids as comma-separated decimals.
+(def- fmt-i64s ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((part (str (car xs))))
+      (fmt-i64s (cdr xs) (if (equal acc "") part (cat acc "," part))))))
+
+;; Format a list of (id . depth) BFS pairs.
+(def- fmt-bfs ((xs (list (pair i64 i64))) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((part (cat (str (car (car xs))) "@" (str (cdr (car xs))))))
+      (fmt-bfs (cdr xs) (if (equal acc "") part (cat acc "," part))))))
+
+;; Extract primary key ints from column 0 of returned rows.
+(def- row-pks ((rows (list (vec dbt/DbVal))) (acc (list i64))) -> (list i64)
+  (if (null rows)
+    (reverse acc)
+    (let ((pk (match (at (car rows) 0) ((dbt/DbInt n) n) (_ -1))))
+      (row-pks (cdr rows) (cons pk acc)))))
+
+;; Build a 4-d f32 vector.
+(def- v4 ((a f64) (b f64) (c f64) (d f64)) -> f32-vec
+  (f32-vec-from-list (list a b c d)))
+
+;; Build one item row: id, dept, rank (1..10), doc (JSON text).
+(def- item ((id i64) (dept str) (doc str)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText dept) (dbt/DbInt id) (dbt/DbText doc))))
+
+;; Populate table tid with rows.
+(def- put-rows ((snap st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> st/DbSnap
+  (if (null rows)
+    snap
+    (put-rows (must (st/db-snap-put snap tid (car rows))) tid (cdr rows))))
+
+;; Build a 10-row snapshot for exact 0.30 selectivity boundary tests.
+(def- build-snap () -> st/DbSnap
+  (let* ((schema (dbt/make-tableschema 1 "items" 1 "id"
+                   (list (dbt/make-coldef "id" 'i64 nil "")
+                         (dbt/make-coldef "dept" 'str nil "")
+                         (dbt/make-coldef "rank" 'i64 nil "")
+                         (dbt/make-coldef "doc" 'str nil ""))
+                   (list (dbt/make-indexdef "idx_dept" "dept" nil)) 'full))
+         (s0 (must (st/db-create-table (st/db-empty-snap "aqlmulti0123456") schema))))
+    (put-rows s0 1
+      (list (item 1 "eng" "{\"lang\":\"aln\",\"lvl\":3}")
+            (item 2 "eng" "{\"lang\":\"c\",\"lvl\":2}")
+            (item 3 "ops" "{\"lang\":\"aln\",\"tags\":[\"x\",\"y\"]}")
+            (item 4 "eng" "{\"lang\":\"go\"}")
+            (item 5 "ops" "{\"lang\":\"aln\",\"lvl\":1}")
+            (item 6 "hr"  "{}")
+            (item 7 "hr"  "{\"lang\":\"c\"}")
+            (item 8 "eng" "not json")
+            (item 9 "ml"  "{\"lang\":\"rs\",\"lvl\":9}")
+            (item 10 "ml" "{\"lang\":\"py\",\"lvl\":4}")))))
+
+;; Build graph: 1 -> 2, 3; 2 -> 4, 5; 3 -> 5, 1 (cycle); 4 -> 6; plus 1 -> 99 ('likes) and
+;; 10 -> 11, 12; 11 -> 13; 12 -> 14 ('fan), whose second level shows the order of the first.
+(def- build-graph () -> gr/GraphStore
+  (let* ((g0 (gr/graph-empty))
+         (g1 (gr/graph-edge-add g0 1 'knows 2 1 ""))
+         (g2 (gr/graph-edge-add g1 1 'knows 3 2 ""))
+         (g3 (gr/graph-edge-add g2 2 'knows 4 3 ""))
+         (g4 (gr/graph-edge-add g3 2 'knows 5 4 ""))
+         (g5 (gr/graph-edge-add g4 3 'knows 5 5 ""))
+         (g6 (gr/graph-edge-add g5 3 'knows 1 6 ""))
+         (g7 (gr/graph-edge-add g6 4 'knows 6 7 ""))
+         (g8 (gr/graph-edge-add g7 1 'likes 99 8 ""))
+         (g9 (gr/graph-edge-add g8 10 'fan 11 9 ""))
+         (g10 (gr/graph-edge-add g9 10 'fan 12 10 ""))
+         (g11 (gr/graph-edge-add g10 11 'fan 13 11 "")))
+    (gr/graph-edge-add g11 12 'fan 14 12 "")))
+
+;; Parse JSONB pattern or fail loudly.
+(def- parse-js ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s)
+    ((res/Ok j) j)
+    ((res/Err e) (error (cat "bad json fixture: " (str e))))))
+
+;; Escape LF bytes as literal "\n" so every transcript row stays single-line.
+(def- esc-nl ((x str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((c (byte x i)))
+      (esc-nl x (fx+ i 1) n (cat acc (if (fx= c 10) "\\n" (sub x i (fx+ i 1))))))))
+
+;; Type and value of a cell or bound parameter. Every expected one is text.
+(def- fmt-val ((v dbt/DbVal)) -> str
+  (match v ((dbt/DbText s) (cat "text:" s)) (_ "not text")))
+
+;; Values in order, joined by commas.
+(def- fmt-vals ((vs (list dbt/DbVal)) (acc str)) -> str
+  (if (null vs)
+    acc
+    (fmt-vals (cdr vs) (cat acc (if (equal acc "") "" ",") (fmt-val (car vs))))))
+
+;; Cell count and first cell of each row, joined by commas.
+(def- fmt-first-cells ((rows (list (vec dbt/DbVal))) (acc str)) -> str
+  (if (null rows)
+    acc
+    (fmt-first-cells (cdr rows)
+      (cat acc (if (equal acc "") "" ",") (str (len (car rows))) ":" (fmt-val (at (car rows) 0))))))
+
+;; Format RenderedSql result as single-line "sql|bound values" or error text.
+(def- fmt-sql ((r (res/Result sql/RenderedSql dbt/DbErr))) -> str
+  (match r
+    ((res/Ok rs) (let ((sq (sql/renderedsql-sql rs))) (cat (esc-nl sq 0 (len sq) "") "|" (fmt-vals (sql/renderedsql-params rs) ""))))
+    ((res/Err e) (match e
+                   ((dbt/DbErrSql m) (cat "ERR:Sql:" m))
+                   (_ (cat "ERR:" (str e)))))))
+
+;; Format Explain node and cardinality stats.
+(def- fmt-explain ((e opt/Explain)) -> str
+  (cat (str (opt/explain-node e)) "|" (str (f64->bits (opt/explain-rows e)))
+       "|" (str (f64->bits (opt/explain-cost e))) "|" (opt/explain-index e)))
+
+;; Independent expected rows for db.aql_multi.
+;; Vector L2 squared distances on dyadic coordinates (0.0625 = 0.25^2, 0.25 = 0.5^2, 1.5625 = 1 + 0.75^2,
+;; 2.0625 = 1 + 0.25^2 + 1) are mathematically exact in both binary32 and binary64. BM25 ids and score bits come from
+;; a Python model of Okapi BM25 (k1 = 1.2, b = 0.75), with ties broken by ascending id.
+(def- expected-rows () -> (list (pair str str))
+  (list
+    (row "aqm.vec.knn.top2" "1:4589168020290535424,2:4598175219545276416")
+    (row "aqm.vec.knn.k0" "")
+    (row "aqm.vec.knn.oob_ids" "1:4589168020290535424")
+    (row "aqm.vec.knn_where.ops" "3:4609715693590413312,5:4611826755915743232")
+    (row "aqm.vec.knn_where.none" "")
+    (row "aqm.vec.exact.top2_bits" "1:4589168020290535424,2:4598175219545276416")
+    (row "aqm.fts.top3_ids" "5,1,2")
+    (row "aqm.fts.top3_bits" "5:4607438573995901691,1:4604073811412132032,2:4604073811412132032")
+    (row "aqm.fts.oob_ids" "1:4604073811412132032")
+    (row "aqm.fts.miss" "")
+    (row "aqm.hybrid.top2_bits" "6:4584809698070499460,2:4584775164916296990")
+    (row "aqm.hybrid.depth4_in" "2:4584775164916296990")
+    (row "aqm.hybrid.depth5_out" "5:4580382309542058555")
+    (row "aqm.hybrid.k0" "")
+    (row "aqm.hybrid.kneg" "")
+    (row "aqm.jb.contains_aln" "1,3,5")
+    (row "aqm.jb.contains_tag_y" "3")
+    (row "aqm.jb.contains_miss" "")
+    (row "aqm.jb.contains_oob_neg" "")
+    (row "aqm.jb.contains_oob_hi" "")
+    (row "aqm.jb.contains_nontext" "")
+    (row "aqm.jb.path_lvl2" "2")
+    (row "aqm.jb.path_miss" "")
+    (row "aqm.jb.path_wrong" "")
+    (row "aqm.jb.path_oob" "")
+    (row "aqm.gr.1hop.all" "3,2")
+    (row "aqm.gr.1hop.lim1" "3")
+    (row "aqm.gr.1hop.lim0" "")
+    (row "aqm.gr.1hop.miss" "")
+    (row "aqm.gr.1hop.likes" "99")
+    (row "aqm.gr.2hop.all" "4,5")
+    (row "aqm.gr.2hop.l1_1" "5")
+    (row "aqm.gr.2hop.l2_1" "5")
+    (row "aqm.gr.bfs.full" "1@0,3@1,2@1,5@2,4@2,6@3")
+    (row "aqm.gr.bfs.d0" "1@0")
+    (row "aqm.gr.bfs.dneg" "")
+    (row "aqm.gr.bfs.lim0" "")
+    (row "aqm.gr.bfs.lim1" "1@0")
+    (row "aqm.gr.bfs.lim2" "1@0,3@1")
+    (row "aqm.gr.bfs.lim3" "1@0,3@1,2@1")
+    (row "aqm.sql.pg" "-- AlienDB: q1\\nSELECT id, dept FROM items WHERE dept = $1 LIMIT 0;|text:ops")
+    (row "aqm.sql.sqlite" "-- AlienDB: q1\\nSELECT id, dept FROM items WHERE dept = ?1 LIMIT 0;|text:ops")
+    (row "aqm.sql.bad_ident" "ERR:Sql:empty SQL identifier")
+    (row "aqm.opt.explain.eq_30" (cat "hnswprefilter|" (str (f64->bits 3.0)) "|" (str (f64->bits 10.0)) "|HNSW"))
+    (row "aqm.opt.explain.gt_30" (cat "hnswadaptivepostfilter|" (str (f64->bits 4.0)) "|" (str (f64->bits 10.0)) "|HNSW"))
+    (row "aqm.opt.explain.miss_stats" (cat "hnswadaptivepostfilter|" (str (f64->bits 0.0)) "|" (str (f64->bits 0.0)) "|HNSW"))
+    (row "aqm.opt.vec.narrow" "1:4589168020290535424,2:4598175219545276416")
+    (row "aqm.opt.vec.broad" "1:4589168020290535424,2:4598175219545276416")
+    (row "aqm.opt.vec.k0" "")
+    (row "aqm.opt.vec.bad_dim" "")
+    (row "aqm.opt.fts.bits" "5:4607438573995901691,1:4604073811412132032,2:4604073811412132032")
+    (row "aqm.vec.knn_where.short_ids" "1:4589168020290535424")
+    (row "aqm.jb.col0" "1:text:{\"a\":1}")
+    (row "aqm.gr.bfs.level_order" "10@0,12@1,11@1,14@2,13@2")))
+
+;; Evaluate all db.aql_multi exports.
+(def- run-all () -> i64 (!io !exec)
+  (let* ((snap (build-snap))
+         (cat1 (must (opt/aql-opt-catalog snap (list 1))))
+         (ids (i64-vec-from-list (list 1 2 3 4 5 6 7 8)))
+         (short-ids (i64-vec-from-list (list 1)))
+         (vs (vec (v4 1.0 0.0 0.0 0.0) (v4 0.5 0.25 0.0 0.0) (v4 0.0 1.0 0.0 0.0) (v4 0.0 0.75 0.25 0.0)
+                  (v4 0.0 0.0 1.0 0.0) (v4 0.0 0.0 0.75 0.25) (v4 0.0 0.0 0.0 1.0) (v4 0.5 0.75 0.0 0.0)))
+         (hn (vec/hnsw-build-batch (vec/VecDistL2) 4 8 32 vs))
+         (flat (vec/flat-vec-build (vec/VecDistL2) 4 ids vs))
+         (q (v4 1.0 0.25 0.0 0.0))
+         (q2 (f32-vec-from-list (list 1.0 0.0)))
+         (docs (vec "alien database engine" "alien vector search" "gardening notes" "database replication"
+                    "alien alien alien" "vector index tuning" "notes on alien search" "unrelated"))
+         (fx (fts/fts-build (fts/fts-config-default) docs))
+         (bm (aqm/aql-fts fx ids "alien" 3))
+         (bm-bits (fmt-id-bits bm ""))
+         (rows (aq/aql-scan snap 1))
+         (g (build-graph))
+         (p-le3 (aq/AqlBetween 0 (dbt/DbInt 1) (dbt/DbInt 3)))
+         (p-le4 (aq/AqlBetween 0 (dbt/DbInt 1) (dbt/DbInt 4)))
+         (q-ok (sql/make-queryast "q1" "items" (list "id" "dept")
+                 (sql/PredEq "dept" (dbt/DbText "ops")) nil 0 (sql/AggNone) ""))
+         (q-bad (sql/make-queryast "q2" "" (list "id") (sql/PredTrue) nil 0 (sql/AggNone) ""))
+         (opt-narrow (aqm/aql-opt-vector cat1 1 hn ids q 2 32 p-le3))
+         (opt-broad (aqm/aql-opt-vector cat1 1 hn ids q 2 32 p-le4))
+         (actual
+           (list
+             (row "aqm.vec.knn.top2" (fmt-id-bits (aqm/aql-vec-knn hn ids q 2 32) ""))
+             (row "aqm.vec.knn.k0" (fmt-ids (aqm/aql-vec-knn hn ids q 0 32) ""))
+             (row "aqm.vec.knn.oob_ids" (fmt-id-bits (aqm/aql-vec-knn hn short-ids q 3 32) ""))
+             (row "aqm.vec.knn_where.ops"
+                  (fmt-id-bits (aqm/aql-vec-knn-where snap 1 hn ids q 2 32 (aq/AqlEq 1 (dbt/DbText "ops"))) ""))
+             (row "aqm.vec.knn_where.none"
+                  (fmt-ids (aqm/aql-vec-knn-where snap 1 hn ids q 2 32 (aq/AqlEq 1 (dbt/DbText "nope"))) ""))
+             (row "aqm.vec.exact.top2_bits" (fmt-id-bits (aqm/aql-vec-exact flat q 2) ""))
+             (row "aqm.fts.top3_ids" (fmt-ids bm ""))
+             (row "aqm.fts.top3_bits" bm-bits)
+             (row "aqm.fts.oob_ids" (fmt-id-bits (aqm/aql-fts fx short-ids "alien" 3) ""))
+             (row "aqm.fts.miss" (fmt-ids (aqm/aql-fts fx ids "zzzznomatch" 3) ""))
+             (row "aqm.hybrid.top2_bits"
+                  (fmt-id-bits (aqm/aql-hybrid hn ids fx ids "vector" (v4 0.0 0.0 1.0 0.0) 2 32) ""))
+             (row "aqm.hybrid.depth4_in" (fmt-id-bits (aqm/aql-hybrid hn ids fx ids "search" (v4 0.0 0.0 1.0 0.0) 1 32) ""))
+             (row "aqm.hybrid.depth5_out" (fmt-id-bits (aqm/aql-hybrid hn ids fx ids "unrelated" (v4 0.0 0.0 1.0 0.0) 1 32) ""))
+             (row "aqm.hybrid.k0" (fmt-ids (aqm/aql-hybrid hn ids fx ids "vector" q 0 32) ""))
+             (row "aqm.hybrid.kneg" (fmt-ids (aqm/aql-hybrid hn ids fx ids "vector" q -1 32) ""))
+             (row "aqm.jb.contains_aln" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows 3 (parse-js "{\"lang\":\"aln\"}")) nil) ""))
+             (row "aqm.jb.contains_tag_y" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows 3 (parse-js "{\"tags\":[\"y\"]}")) nil) ""))
+             (row "aqm.jb.contains_miss" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows 3 (parse-js "{\"lang\":\"zig\"}")) nil) ""))
+             (row "aqm.jb.contains_oob_neg" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows -1 (parse-js "{}")) nil) ""))
+             (row "aqm.jb.contains_oob_hi" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows 4 (parse-js "{}")) nil) ""))
+             (row "aqm.jb.contains_nontext" (fmt-i64s (row-pks (aqm/aql-jsonb-contains rows 0 (parse-js "{}")) nil) ""))
+             (row "aqm.jb.path_lvl2" (fmt-i64s (row-pks (aqm/aql-jsonb-path-eq rows 3 (list "lvl") "2") nil) ""))
+             (row "aqm.jb.path_miss" (fmt-i64s (row-pks (aqm/aql-jsonb-path-eq rows 3 (list "missing") "1") nil) ""))
+             (row "aqm.jb.path_wrong" (fmt-i64s (row-pks (aqm/aql-jsonb-path-eq rows 3 (list "lvl") "99") nil) ""))
+             (row "aqm.jb.path_oob" (fmt-i64s (row-pks (aqm/aql-jsonb-path-eq rows 9 (list "lvl") "2") nil) ""))
+             (row "aqm.gr.1hop.all" (fmt-i64s (aqm/aql-graph-1hop g 1 'knows 10) ""))
+             (row "aqm.gr.1hop.lim1" (fmt-i64s (aqm/aql-graph-1hop g 1 'knows 1) ""))
+             (row "aqm.gr.1hop.lim0" (fmt-i64s (aqm/aql-graph-1hop g 1 'knows 0) ""))
+             (row "aqm.gr.1hop.miss" (fmt-i64s (aqm/aql-graph-1hop g 999 'knows 10) ""))
+             (row "aqm.gr.1hop.likes" (fmt-i64s (aqm/aql-graph-1hop g 1 'likes 10) ""))
+             (row "aqm.gr.2hop.all" (fmt-i64s (aqm/aql-graph-2hop g 1 'knows 10 10) ""))
+             (row "aqm.gr.2hop.l1_1" (fmt-i64s (aqm/aql-graph-2hop g 1 'knows 1 10) ""))
+             (row "aqm.gr.2hop.l2_1" (fmt-i64s (aqm/aql-graph-2hop g 1 'knows 10 1) ""))
+             (row "aqm.gr.bfs.full" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 3 100) ""))
+             (row "aqm.gr.bfs.d0" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 0 100) ""))
+             (row "aqm.gr.bfs.dneg" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows -1 100) ""))
+             (row "aqm.gr.bfs.lim0" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 3 0) ""))
+             (row "aqm.gr.bfs.lim1" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 3 1) ""))
+             (row "aqm.gr.bfs.lim2" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 3 2) ""))
+             (row "aqm.gr.bfs.lim3" (fmt-bfs (aqm/aql-graph-bfs g 1 'knows 3 3) ""))
+             (row "aqm.sql.pg" (fmt-sql (aqm/aql-opt-render-sql (sql/DialectPostgres) q-ok)))
+             (row "aqm.sql.sqlite" (fmt-sql (aqm/aql-opt-render-sql (sql/DialectSqlite) q-ok)))
+             (row "aqm.sql.bad_ident" (fmt-sql (aqm/aql-opt-render-sql (sql/DialectPostgres) q-bad)))
+             (row "aqm.opt.explain.eq_30" (fmt-explain (aqm/aql-opt-vector-explain cat1 1 p-le3)))
+             (row "aqm.opt.explain.gt_30" (fmt-explain (aqm/aql-opt-vector-explain cat1 1 p-le4)))
+             (row "aqm.opt.explain.miss_stats" (fmt-explain (aqm/aql-opt-vector-explain cat1 99 p-le3)))
+             (row "aqm.opt.vec.narrow" (fmt-id-bits opt-narrow ""))
+             (row "aqm.opt.vec.broad" (fmt-id-bits opt-broad ""))
+             (row "aqm.opt.vec.k0" (fmt-ids (aqm/aql-opt-vector cat1 1 hn ids q 0 32 p-le3) ""))
+             (row "aqm.opt.vec.bad_dim" (fmt-ids (aqm/aql-opt-vector cat1 1 hn ids q2 2 32 p-le3) ""))
+             (row "aqm.opt.fts.bits" (fmt-id-bits (aqm/aql-opt-fts fx ids "alien" 3) ""))
+             (row "aqm.vec.knn_where.short_ids" (fmt-id-bits (aqm/aql-vec-knn-where snap 1 hn short-ids q 3 32 (aq/AqlTrue)) ""))
+             (row "aqm.jb.col0" (fmt-first-cells (aqm/aql-jsonb-contains (list (vec (dbt/DbText "{\"a\":1}"))) 0 (parse-js "{\"a\":1}")) ""))
+             (row "aqm.gr.bfs.level_order" (fmt-bfs (aqm/aql-graph-bfs g 10 'fan 2 100) "")))))
+    (w/emit-verified (expected-rows) actual)))
+
+;; Entry point: verify all db.aql_multi rows strictly and emit canonical output.
+(def xa-cli-main () -> i64 (!io !exec)
+  (run-all))

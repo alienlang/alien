@@ -1,0 +1,428 @@
+;;; Parity fixture for game.web_core (lib/game/web_core.aln): rollback slot and target, FNV-1a, AGDL record
+;;; sizes, headers, masks and whole frames, binary32 classes, and the six cue tables as binary64 bits.
+;;; Hashes and frames come from Python. The AGDL and cue tables are transcribed from the library.
+(import game.web_core :as wc)
+(import gw_check :as w)
+
+;; Return a single (label . value) row.
+(def- row ((k str) (v str)) -> (pair str str)
+  (cons k v))
+
+;; Test string containing high bytes 0x80, 0xFF, 0x00, 0x7F.
+(def- hibytes () -> str
+  (w/hex-bytes "80ff007f"))
+
+;; Compute expected IEEE-754 f64 bit rows for a cue table over ids 0,1,2,3,4,5,10..23.
+(def- cue-exp-table ((prefix str) (tbl (list (pair i64 f64))) (dflt f64) (ids (list i64))) -> (list (pair str str))
+  (if (null ids)
+    nil
+    (let* ((id (car ids))
+           (v (cue-lookup tbl id dflt)))
+      (cons (row (cat "wc.cue." prefix "." (str id)) (str (f64->bits v)))
+            (cue-exp-table prefix tbl dflt (cdr ids))))))
+
+;; Lookup cue id in association list, returning dflt if absent.
+(def- cue-lookup ((tbl (list (pair i64 f64))) (id i64) (dflt f64)) -> f64
+  (cond
+    ((null tbl) dflt)
+    ((fx= (car (car tbl)) id) (cdr (car tbl)))
+    (t (cue-lookup (cdr tbl) id dflt))))
+
+;; Apply a cue getter across all tested cue ids.
+(def- cue-act-table ((prefix str) (f (fn (i64) f64)) (ids (list i64))) -> (list (pair str str))
+  (if (null ids)
+    nil
+    (let ((id (car ids)))
+      (cons (row (cat "wc.cue." prefix "." (str id)) (str (f64->bits (f id))))
+            (cue-act-table prefix f (cdr ids))))))
+
+;; Tested cue ids covering every explicit arm plus default edges (0, 5, 23).
+(def- cue-ids () -> (list i64)
+  (list 0 1 2 3 4 5 10 11 12 13 14 15 16 17 18 19 20 21 22 23))
+
+;; Expected rows for all 6 cue tables (freq, dur, svfg, svfk, rel, gain).
+(def- expected-cues () -> (list (pair str str))
+  (let ((ids (cue-ids)))
+    (append
+      (append
+        (cue-exp-table "freq"
+          (list (cons 1 293.66) (cons 2 440.00) (cons 3 659.25) (cons 4 220.00)
+                (cons 10 261.63) (cons 11 293.66) (cons 12 329.63) (cons 13 392.00)
+                (cons 14 440.00) (cons 15 523.25) (cons 16 587.33) (cons 17 659.25)
+                (cons 18 783.99) (cons 19 1046.50) (cons 20 880.00) (cons 21 554.37) (cons 22 146.83))
+          330.00 ids)
+        (cue-exp-table "dur"
+          (list (cons 1 0.11) (cons 2 0.12) (cons 3 0.22) (cons 4 0.09)
+                (cons 10 0.16) (cons 11 0.17) (cons 12 0.18) (cons 13 0.19)
+                (cons 14 0.21) (cons 15 0.23) (cons 16 0.25) (cons 17 0.28)
+                (cons 18 0.32) (cons 19 0.42) (cons 20 0.35) (cons 21 0.14) (cons 22 0.32))
+          0.14 ids))
+      (append
+        (append
+          (cue-exp-table "svfg"
+            (list (cons 1 0.42) (cons 2 0.55) (cons 3 0.68) (cons 4 0.30)
+                  (cons 10 0.36) (cons 11 0.40) (cons 12 0.44) (cons 13 0.48)
+                  (cons 14 0.52) (cons 15 0.56) (cons 16 0.62) (cons 17 0.68)
+                  (cons 18 0.74) (cons 19 0.85) (cons 20 0.78) (cons 21 0.72) (cons 22 0.22))
+            0.45 ids)
+          (cue-exp-table "svfk"
+            (list (cons 1 0.65) (cons 2 0.50) (cons 3 0.40) (cons 4 0.80)
+                  (cons 10 0.60) (cons 11 0.58) (cons 12 0.55) (cons 13 0.52)
+                  (cons 14 0.48) (cons 15 0.45) (cons 16 0.42) (cons 17 0.38)
+                  (cons 18 0.35) (cons 19 0.30) (cons 20 0.35) (cons 21 0.40) (cons 22 0.90))
+            0.60 ids))
+        (append
+          (cue-exp-table "rel"
+            (list (cons 1 0.04) (cons 2 0.05) (cons 3 0.08) (cons 4 0.03)
+                  (cons 10 0.06) (cons 11 0.06) (cons 12 0.07) (cons 13 0.07)
+                  (cons 14 0.08) (cons 15 0.08) (cons 16 0.09) (cons 17 0.10)
+                  (cons 18 0.11) (cons 19 0.14) (cons 20 0.12) (cons 21 0.05) (cons 22 0.10))
+            0.05 ids)
+          (cue-exp-table "gain"
+            (list (cons 1 0.45) (cons 2 0.48) (cons 3 0.52) (cons 4 0.42)
+                  (cons 10 0.46) (cons 11 0.46) (cons 12 0.48) (cons 13 0.48)
+                  (cons 14 0.50) (cons 15 0.50) (cons 16 0.52) (cons 17 0.54)
+                  (cons 18 0.56) (cons 19 0.60) (cons 20 0.55) (cons 21 0.46) (cons 22 0.50))
+            0.45 ids))))))
+
+;; Actual rows for all 6 cue tables using exact f64->bits comparison.
+(def- actual-cues () -> (list (pair str str))
+  (let ((ids (cue-ids)))
+    (append
+      (append
+        (cue-act-table "freq" (lambda ((i i64)) -> f64 (wc/wc-cue-freq i)) ids)
+        (cue-act-table "dur" (lambda ((i i64)) -> f64 (wc/wc-cue-dur i)) ids))
+      (append
+        (append
+          (cue-act-table "svfg" (lambda ((i i64)) -> f64 (wc/wc-cue-svfg i)) ids)
+          (cue-act-table "svfk" (lambda ((i i64)) -> f64 (wc/wc-cue-svfk i)) ids))
+        (append
+          (cue-act-table "rel" (lambda ((i i64)) -> f64 (wc/wc-cue-rel i)) ids)
+          (cue-act-table "gain" (lambda ((i i64)) -> f64 (wc/wc-cue-gain i)) ids))))))
+
+;; Format wc-agdl-rec-bytes for op and aux encoded into a 32-bit header word.
+(def- rec-b ((op i64) (aux i64)) -> str
+  (str (wc/wc-agdl-rec-bytes (fxor op (fxshl aux 16)))))
+
+;; Row holding the verdict of wc-validate-agdl on a frame given in hex.
+(def- val ((k str) (hex str)) -> (pair str str)
+  (row k (str (wc/wc-validate-agdl (w/hex-bytes hex)))))
+
+;; Expected rows for non-cue game.web_core exports.
+(def- expected-core () -> (list (pair str str))
+  (list
+    (row "wc.rb.slot.neg" "0")
+    (row "wc.rb.slot.0" "0")
+    (row "wc.rb.slot.15" "15")
+    (row "wc.rb.slot.16" "0")
+    (row "wc.rb.slot.1023" "15")
+    (row "wc.rb.tgt.mid" "15")
+    (row "wc.rb.tgt.floor_conf" "12")
+    (row "wc.rb.tgt.eq_conf" "12")
+    (row "wc.rb.tgt.floor_win" "4")
+    (row "wc.rb.tgt.eq_win" "4")
+    (row "wc.rb.tgt.cap_cur" "20")
+    (row "wc.rb.tgt.conf_gt_cur" "20")
+    (row "wc.rb.tgt.win_17" "1")
+    (row "wc.fnv.empty" "0")
+    (row "wc.fnv.a" "3826002220")
+    (row "wc.fnv.foobar" "3214735720")
+    (row "wc.fnv.name" "4028334789")
+    (row "wc.fnv.hibytes" "2041571021")
+    (row "wc.rec.op0" "0")
+    (row "wc.rec.op1" "8")
+    (row "wc.rec.op2" "28")
+    (row "wc.rec.op3" "24")
+    (row "wc.rec.op4" "28")
+    (row "wc.rec.op5" "32")
+    (row "wc.rec.op6.aux0" "24")
+    (row "wc.rec.op6.aux1" "28")
+    (row "wc.rec.op6.aux4" "28")
+    (row "wc.rec.op6.aux128" "152")
+    (row "wc.rec.op6.aux129" "0")
+    (row "wc.rec.op7" "20")
+    (row "wc.rec.op8" "28")
+    (row "wc.rec.op9" "36")
+    (row "wc.rec.op10" "20")
+    (row "wc.rec.op11" "12")
+    (row "wc.rec.op12" "20")
+    (row "wc.rec.op13" "0")
+    (row "wc.hdr.ok" "t")
+    (row "wc.hdr.bad_magic" "nil")
+    (row "wc.hdr.bad_ver_0" "nil")
+    (row "wc.hdr.bad_ver_2" "nil")
+    (row "wc.hdr.bad_flags" "nil")
+    (row "wc.hdr.bad_total_neq_n" "nil")
+    (row "wc.hdr.cc_neg" "nil")
+    (row "wc.hdr.cc_4096" "t")
+    (row "wc.hdr.cc_4097" "nil")
+    (row "wc.hdr.total_36" "nil")
+    (row "wc.hdr.total_42" "nil")
+    (row "wc.hdr.total_131072" "t")
+    (row "wc.hdr.total_131076" "nil")
+    (row "wc.hdr.vw_0" "nil")
+    (row "wc.hdr.vw_1" "t")
+    (row "wc.hdr.vw_8192" "t")
+    (row "wc.hdr.vw_8193" "nil")
+    (row "wc.hdr.vh_0" "nil")
+    (row "wc.hdr.vh_1" "t")
+    (row "wc.hdr.vh_8192" "t")
+    (row "wc.hdr.vh_8193" "nil")
+    (row "wc.hdr.alpha_neg" "nil")
+    (row "wc.hdr.alpha_0" "t")
+    (row "wc.hdr.alpha_65535" "t")
+    (row "wc.hdr.alpha_65536" "nil")
+    (row "wc.mask.op0" "-1")
+    (row "wc.mask.op1" "0")
+    (row "wc.mask.op2" "6174")
+    (row "wc.mask.op3" "2062")
+    (row "wc.mask.op4" "62")
+    (row "wc.mask.op5" "126")
+    (row "wc.mask.op6" "14")
+    (row "wc.mask.op7" "12")
+    (row "wc.mask.op8" "6174")
+    (row "wc.mask.op9" "6206")
+    (row "wc.mask.op10" "14")
+    (row "wc.mask.op11" "2")
+    (row "wc.mask.op12" "0")
+    (row "wc.mask.op13" "-1")
+    (row "wc.f32.pos1.any" "t")
+    (row "wc.f32.pos1.nn" "t")
+    (row "wc.f32.neg1.any" "t")
+    (row "wc.f32.neg1.nn" "nil")
+    (row "wc.f32.pzero.nn" "t")
+    (row "wc.f32.nzero.nn" "t")
+    (row "wc.f32.max_pos.nn" "t")
+    (row "wc.f32.max_neg.any" "t")
+    (row "wc.f32.max_neg.nn" "nil")
+    (row "wc.f32.pinf.any" "nil")
+    (row "wc.f32.ninf.any" "nil")
+    (row "wc.f32.qnan.any" "nil")
+    (row "wc.f32.snan.any" "nil")
+    (row "wc.f32.neg_sub.any" "t")
+    (row "wc.f32.neg_sub.nn" "nil")
+    (row "wc.val.empty" "1")
+    (row "wc.val.all_ops" "1")
+    (row "wc.val.neg_zero_ok" "1")
+    (row "wc.val.text_aux128" "1")
+    (row "wc.val.short_39" "0")
+    (row "wc.val.bad_magic" "0")
+    (row "wc.val.bad_ver" "0")
+    (row "wc.val.bad_flags" "0")
+    (row "wc.val.bad_total_mismatch" "0")
+    (row "wc.val.bad_op0" "0")
+    (row "wc.val.bad_op13" "0")
+    (row "wc.val.bad_trunc" "0")
+    (row "wc.val.bad_trailing" "0")
+    (row "wc.val.bad_stars_2049" "0")
+    (row "wc.val.bad_nan_slot" "0")
+    (row "wc.val.bad_neg_nonneg" "0")
+    (row "wc.val.bad_text_aux129" "0")
+    (row "wc.hdr.magic_hi" "nil")
+    (row "wc.hdr.flags_neg" "nil")
+    (row "wc.hdr.total_gt_n" "nil")
+    (row "wc.val.bad_cc_high" "0")
+    (row "wc.val.bad_alpha" "0")
+    (row "wc.val.stars_2048_split" "1")
+    (row "wc.val.rect_nan1" "0")
+    (row "wc.val.rect_nan2" "0")
+    (row "wc.val.rect_nan3" "0")
+    (row "wc.val.rect_nan4" "0")
+    (row "wc.val.rect_nan5" "1")
+    (row "wc.val.rect_nan6" "1")
+    (row "wc.val.rect_neg1" "1")
+    (row "wc.val.rect_neg2" "1")
+    (row "wc.val.rect_neg3" "0")
+    (row "wc.val.rect_neg4" "0")
+    (row "wc.val.rect_neg5" "1")
+    (row "wc.val.rect_neg6" "1")))
+
+;; Actual rows for non-cue game.web_core exports.
+(def- actual-core () -> (list (pair str str))
+  (let ((mg 1279543105)
+        (f-empty "4147444c01000000000000002800000080020000e0010000ffff0000000000000000000000000000")
+        (f-all (cat "4147444c010000000c0000004801000080020000e0010000ffff0000000000000000000000000000"
+                    "01000000000000ff02000000000020410000a0410000f0410000204200000040ffffffff"
+                    "030000000000a0400000c0400000e040ffffffff00000000"
+                    "04000000000000000000000000002041000020410000c03fffffffff"
+                    "0500000000000000000000000000803f00000000000000000000803fffffffff"
+                    "060005000000803f0000004000004041ffffffff0000000068656c6c6f000000"
+                    "070000082a000000000020440000f04300000000"
+                    "080000000000803f00000040000040400000803f0000003fffffffff"
+                    "090000000000803f000000400000404000008040000000bf0000803f0000000000000000"
+                    "0a0000000000dc43cdcccc3d0000003f000000000b0000000000003f14000000"
+                    "0c00000001000000020000000300000004000000"))
+        (f-nzero (cat "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000"
+                      "020000000000803f00000040000000800000000000000080ffffffff"))
+        (f-aux128 (cat "4147444c0100000001000000c000000080020000e0010000ffff0000000000000000000000000000"
+                       "0600800000000000000000000000803f0000000000000000"
+                       "6161616161616161616161616161616161616161616161616161616161616161"
+                       "6161616161616161616161616161616161616161616161616161616161616161"
+                       "6161616161616161616161616161616161616161616161616161616161616161"
+                       "6161616161616161616161616161616161616161616161616161616161616161"))
+        (f-short39 "4147444c01000000000000002800000080020000e0010000ffff00000000000000000000000000")
+        (f-bmagic "4047444c01000000000000002800000080020000e0010000ffff0000000000000000000000000000")
+        (f-bver "4147444c02000000000000002800000080020000e0010000ffff0000000000000000000000000000")
+        (f-bflags "4147444c01000100000000002800000080020000e0010000ffff0000000000000000000000000000")
+        (f-btot "4147444c01000000000000002c00000080020000e0010000ffff0000000000000000000000000000")
+        (f-op0 "4147444c01000000010000003000000080020000e0010000ffff00000000000000000000000000000000000000000000")
+        (f-op13 "4147444c01000000010000003000000080020000e0010000ffff00000000000000000000000000000d00000000000000")
+        (f-trunc (cat "4147444c01000000010000004000000080020000e0010000ffff0000000000000000000000000000"
+                      "02000000000020410000a0410000f0410000204200000000"))
+        (f-trail "4147444c01000000010000003400000080020000e0010000ffff000000000000000000000000000001000000000000ff00000000")
+        (f-stars (cat "4147444c01000000020000005000000080020000e0010000ffff0000000000000000000000000000"
+                      "0700000801000000000020440000f043000000000700010001000000000020440000f04300000000"))
+        (f-nan (cat "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000"
+                    "020000000000c07f00000040000040400000804000000000ffffffff"))
+        (f-neg (cat "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000"
+                    "020000000000803f00000040000080bf0000804000000000ffffffff"))
+        (f-aux129 (cat "4147444c0100000001000000c400000080020000e0010000ffff0000000000000000000000000000"
+                       "06008100000000000000000000000000000000000000000000000000000000000000000000000000"
+                       "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                       "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                       "000000000000000000000000000000000000000000000000000000000000000000000000")))
+    (list
+      (row "wc.rb.slot.neg" (str (wc/wc-rb-slot -1)))
+      (row "wc.rb.slot.0" (str (wc/wc-rb-slot 0)))
+      (row "wc.rb.slot.15" (str (wc/wc-rb-slot 15)))
+      (row "wc.rb.slot.16" (str (wc/wc-rb-slot 16)))
+      (row "wc.rb.slot.1023" (str (wc/wc-rb-slot 1023)))
+      (row "wc.rb.tgt.mid" (str (wc/wc-rb-target 10 20 15)))
+      (row "wc.rb.tgt.floor_conf" (str (wc/wc-rb-target 12 20 10)))
+      (row "wc.rb.tgt.eq_conf" (str (wc/wc-rb-target 12 20 12)))
+      (row "wc.rb.tgt.floor_win" (str (wc/wc-rb-target 0 20 3)))
+      (row "wc.rb.tgt.eq_win" (str (wc/wc-rb-target 0 20 4)))
+      (row "wc.rb.tgt.cap_cur" (str (wc/wc-rb-target 0 20 21)))
+      (row "wc.rb.tgt.win_17" (str (wc/wc-rb-target 0 17 0)))
+      (row "wc.rb.tgt.conf_gt_cur" (str (wc/wc-rb-target 25 20 15)))
+      (row "wc.fnv.empty" (str (wc/wc-fnv1a-32 "")))
+      (row "wc.fnv.a" (str (wc/wc-fnv1a-32 "a")))
+      (row "wc.fnv.foobar" (str (wc/wc-fnv1a-32 "foobar")))
+      (row "wc.fnv.name" (str (wc/wc-fnv1a-32 "alien-web-core")))
+      (row "wc.fnv.hibytes" (str (wc/wc-fnv1a-32 (hibytes))))
+      (row "wc.rec.op0" (rec-b 0 0))
+      (row "wc.rec.op1" (rec-b 1 0))
+      (row "wc.rec.op2" (rec-b 2 0))
+      (row "wc.rec.op3" (rec-b 3 0))
+      (row "wc.rec.op4" (rec-b 4 0))
+      (row "wc.rec.op5" (rec-b 5 0))
+      (row "wc.rec.op6.aux0" (rec-b 6 0))
+      (row "wc.rec.op6.aux1" (rec-b 6 1))
+      (row "wc.rec.op6.aux4" (rec-b 6 4))
+      (row "wc.rec.op6.aux128" (rec-b 6 128))
+      (row "wc.rec.op6.aux129" (rec-b 6 129))
+      (row "wc.rec.op7" (rec-b 7 0))
+      (row "wc.rec.op8" (rec-b 8 0))
+      (row "wc.rec.op9" (rec-b 9 0))
+      (row "wc.rec.op10" (rec-b 10 0))
+      (row "wc.rec.op11" (rec-b 11 0))
+      (row "wc.rec.op12" (rec-b 12 0))
+      (row "wc.rec.op13" (rec-b 13 0))
+      (row "wc.hdr.ok" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 480 0)))
+      (row "wc.hdr.bad_magic" (w/bool-s (wc/wc-agdl-hdr-ok? 40 (fx- mg 1) 1 0 0 40 640 480 0)))
+      (row "wc.hdr.bad_ver_0" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 0 0 0 40 640 480 0)))
+      (row "wc.hdr.bad_ver_2" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 2 0 0 40 640 480 0)))
+      (row "wc.hdr.bad_flags" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 1 0 40 640 480 0)))
+      (row "wc.hdr.bad_total_neq_n" (w/bool-s (wc/wc-agdl-hdr-ok? 44 mg 1 0 0 40 640 480 0)))
+      (row "wc.hdr.cc_neg" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 -1 40 640 480 0)))
+      (row "wc.hdr.cc_4096" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 4096 40 640 480 0)))
+      (row "wc.hdr.cc_4097" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 4097 40 640 480 0)))
+      (row "wc.hdr.total_36" (w/bool-s (wc/wc-agdl-hdr-ok? 36 mg 1 0 0 36 640 480 0)))
+      (row "wc.hdr.total_42" (w/bool-s (wc/wc-agdl-hdr-ok? 42 mg 1 0 0 42 640 480 0)))
+      (row "wc.hdr.total_131072" (w/bool-s (wc/wc-agdl-hdr-ok? 131072 mg 1 0 0 131072 640 480 0)))
+      (row "wc.hdr.total_131076" (w/bool-s (wc/wc-agdl-hdr-ok? 131076 mg 1 0 0 131076 640 480 0)))
+      (row "wc.hdr.vw_0" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 0 480 0)))
+      (row "wc.hdr.vw_1" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 1 480 0)))
+      (row "wc.hdr.vw_8192" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 8192 480 0)))
+      (row "wc.hdr.vw_8193" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 8193 480 0)))
+      (row "wc.hdr.vh_0" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 0 0)))
+      (row "wc.hdr.vh_1" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 1 0)))
+      (row "wc.hdr.vh_8192" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 8192 0)))
+      (row "wc.hdr.vh_8193" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 8193 0)))
+      (row "wc.hdr.alpha_neg" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 480 -1)))
+      (row "wc.hdr.alpha_0" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 480 0)))
+      (row "wc.hdr.alpha_65535" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 480 65535)))
+      (row "wc.hdr.alpha_65536" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 40 640 480 65536)))
+      (row "wc.mask.op0" (str (wc/wc-agdl-cmd-mask 0)))
+      (row "wc.mask.op1" (str (wc/wc-agdl-cmd-mask 1)))
+      (row "wc.mask.op2" (str (wc/wc-agdl-cmd-mask 2)))
+      (row "wc.mask.op3" (str (wc/wc-agdl-cmd-mask 3)))
+      (row "wc.mask.op4" (str (wc/wc-agdl-cmd-mask 4)))
+      (row "wc.mask.op5" (str (wc/wc-agdl-cmd-mask 5)))
+      (row "wc.mask.op6" (str (wc/wc-agdl-cmd-mask 6)))
+      (row "wc.mask.op7" (str (wc/wc-agdl-cmd-mask 7)))
+      (row "wc.mask.op8" (str (wc/wc-agdl-cmd-mask 8)))
+      (row "wc.mask.op9" (str (wc/wc-agdl-cmd-mask 9)))
+      (row "wc.mask.op10" (str (wc/wc-agdl-cmd-mask 10)))
+      (row "wc.mask.op11" (str (wc/wc-agdl-cmd-mask 11)))
+      (row "wc.mask.op12" (str (wc/wc-agdl-cmd-mask 12)))
+      (row "wc.mask.op13" (str (wc/wc-agdl-cmd-mask 13)))
+      (row "wc.f32.pos1.any" (w/bool-s (wc/wc-f32-bits-ok? 1065353216 nil)))
+      (row "wc.f32.pos1.nn" (w/bool-s (wc/wc-f32-bits-ok? 1065353216 t)))
+      (row "wc.f32.neg1.any" (w/bool-s (wc/wc-f32-bits-ok? 3212836864 nil)))
+      (row "wc.f32.neg1.nn" (w/bool-s (wc/wc-f32-bits-ok? 3212836864 t)))
+      (row "wc.f32.pzero.nn" (w/bool-s (wc/wc-f32-bits-ok? 0 t)))
+      (row "wc.f32.nzero.nn" (w/bool-s (wc/wc-f32-bits-ok? 2147483648 t)))
+      (row "wc.f32.max_pos.nn" (w/bool-s (wc/wc-f32-bits-ok? 2139095039 t)))
+      (row "wc.f32.max_neg.any" (w/bool-s (wc/wc-f32-bits-ok? 4286578687 nil)))
+      (row "wc.f32.max_neg.nn" (w/bool-s (wc/wc-f32-bits-ok? 4286578687 t)))
+      (row "wc.f32.pinf.any" (w/bool-s (wc/wc-f32-bits-ok? 2139095040 nil)))
+      (row "wc.f32.ninf.any" (w/bool-s (wc/wc-f32-bits-ok? 4286578688 nil)))
+      (row "wc.f32.qnan.any" (w/bool-s (wc/wc-f32-bits-ok? 2143289344 nil)))
+      (row "wc.f32.snan.any" (w/bool-s (wc/wc-f32-bits-ok? 2139095041 nil)))
+      (row "wc.f32.neg_sub.any" (w/bool-s (wc/wc-f32-bits-ok? 2147483649 nil)))
+      (row "wc.f32.neg_sub.nn" (w/bool-s (wc/wc-f32-bits-ok? 2147483649 t)))
+      (row "wc.val.empty" (str (wc/wc-validate-agdl (w/hex-bytes f-empty))))
+      (row "wc.val.all_ops" (str (wc/wc-validate-agdl (w/hex-bytes f-all))))
+      (row "wc.val.neg_zero_ok" (str (wc/wc-validate-agdl (w/hex-bytes f-nzero))))
+      (row "wc.val.text_aux128" (str (wc/wc-validate-agdl (w/hex-bytes f-aux128))))
+      (row "wc.val.short_39" (str (wc/wc-validate-agdl (w/hex-bytes f-short39))))
+      (row "wc.val.bad_magic" (str (wc/wc-validate-agdl (w/hex-bytes f-bmagic))))
+      (row "wc.val.bad_ver" (str (wc/wc-validate-agdl (w/hex-bytes f-bver))))
+      (row "wc.val.bad_flags" (str (wc/wc-validate-agdl (w/hex-bytes f-bflags))))
+      (row "wc.val.bad_total_mismatch" (str (wc/wc-validate-agdl (w/hex-bytes f-btot))))
+      (row "wc.val.bad_op0" (str (wc/wc-validate-agdl (w/hex-bytes f-op0))))
+      (row "wc.val.bad_op13" (str (wc/wc-validate-agdl (w/hex-bytes f-op13))))
+      (row "wc.val.bad_trunc" (str (wc/wc-validate-agdl (w/hex-bytes f-trunc))))
+      (row "wc.val.bad_trailing" (str (wc/wc-validate-agdl (w/hex-bytes f-trail))))
+      (row "wc.val.bad_stars_2049" (str (wc/wc-validate-agdl (w/hex-bytes f-stars))))
+      (row "wc.val.bad_nan_slot" (str (wc/wc-validate-agdl (w/hex-bytes f-nan))))
+      (row "wc.val.bad_neg_nonneg" (str (wc/wc-validate-agdl (w/hex-bytes f-neg))))
+      (row "wc.val.bad_text_aux129" (str (wc/wc-validate-agdl (w/hex-bytes f-aux129))))
+      (row "wc.hdr.magic_hi" (w/bool-s (wc/wc-agdl-hdr-ok? 40 (fx+ mg 1) 1 0 0 40 640 480 0)))
+      (row "wc.hdr.flags_neg" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 -1 0 40 640 480 0)))
+      (row "wc.hdr.total_gt_n" (w/bool-s (wc/wc-agdl-hdr-ok? 40 mg 1 0 0 44 640 480 0)))
+      (val "wc.val.bad_cc_high"
+        "4147444c01000000020000003000000080020000e0010000ffff00000000000000000000000000000100000000000000")
+      (val "wc.val.bad_alpha"
+        "4147444c01000000000000002800000080020000e001000000000100000000000000000000000000")
+      (val "wc.val.stars_2048_split"
+        "4147444c01000000020000005000000080020000e0010000ffff000000000000000000000000000007000004010000000000803f0000803f0000000007000004010000000000803f0000803f00000000")
+      (val "wc.val.rect_nan1"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000c07f000000400000404000008040ffffffff00000000")
+      (val "wc.val.rect_nan2"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f0000c07f0000404000008040ffffffff00000000")
+      (val "wc.val.rect_nan3"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f000000400000c07f00008040ffffffff00000000")
+      (val "wc.val.rect_nan4"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f00000040000040400000c07fffffffff00000000")
+      (val "wc.val.rect_nan5"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f0000004000004040000080400000c07f00000000")
+      (val "wc.val.rect_nan6"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f000000400000404000008040ffffffff0000c07f")
+      (val "wc.val.rect_neg1"
+        "4147444c01000000010000004400000080020000e0010000ffff000000000000000000000000000002000000000080bf000000400000404000008040ffffffff00000000")
+      (val "wc.val.rect_neg2"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f000080bf0000404000008040ffffffff00000000")
+      (val "wc.val.rect_neg3"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f00000040000080bf00008040ffffffff00000000")
+      (val "wc.val.rect_neg4"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f0000004000004040000080bfffffffff00000000")
+      (val "wc.val.rect_neg5"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f000000400000404000008040000080bf00000000")
+      (val "wc.val.rect_neg6"
+        "4147444c01000000010000004400000080020000e0010000ffff0000000000000000000000000000020000000000803f000000400000404000008040ffffffff000080bf"))))
+
+;; Entry point: verify all game.web_core rows strictly and emit canonical output.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/emit-verified (append (expected-core) (expected-cues)) (append (actual-core) (actual-cues))))
