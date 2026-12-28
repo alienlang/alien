@@ -1,0 +1,69 @@
+;;; tests/media/exif/preview_mods/progressive_budgets_admission.aln -- Progressive JPEG preview admission and reserve boundaries.
+
+(module exif.preview_mods.progressive_budgets_admission
+  (export work-limits progressive-preview? progressive-planes-preview?
+    preview-probe-charge? preview-marker-reserve? preview-progressive-reserve?)
+  (import result :as res)
+  (import media_tile :as mt)
+  (import exif.fixtures :only (rep-str unhex mk-exif-app1 mk-solid-jpeg mk-solid-progressive))
+  (import exif.preview_mods.fixtures :only (preview-tiff expects-primary? expects-preview?))
+
+  ;; A 12 MP progressive frame decodes by rows at the default limits and may need them all, so it keeps
+  ;; its work. One that cannot hold a row still shows its preview, and so does one small enough to share.
+  (def progressive-preview? ((lim mt/TileLimits)) -> bool
+    (let* ((preview (mk-solid-jpeg 160 120 "" ""))
+           (app (mk-exif-app1 (preview-tiff preview t 1 1)))
+           (main (mk-solid-progressive 4000 3000 app))
+           (small (mk-solid-progressive 640 480 app))
+           (tight (mt/make-tilelimits 1048576 4096 4096 65536 65536 560000 536870912 nil)))
+      (and (res/ok-p (mt/media-decode-thumbnail-meta main 96 96 t lim))
+           (expects-primary? main 96 96 t t lim)
+           (match (mt/media-decode-thumbnail-meta main 96 96 t tight)
+             ((res/Err e) (equal e "tile: working memory budget exceeded"))
+             ((res/Ok _) nil))
+           (expects-preview? main preview 96 72 t tight)
+           (expects-preview? small preview 96 72 t lim))))
+
+  ;; The default limits with only the work budget replaced.
+  (def work-limits ((work i64)) -> mt/TileLimits
+    (let ((lim (mt/tile-default-limits)))
+      (mt/make-tilelimits (mt/tilelimits-max-input-bytes lim) (mt/tilelimits-max-img-w lim)
+                          (mt/tilelimits-max-img-h lim) (mt/tilelimits-max-roi-pixels lim)
+                          (mt/tilelimits-max-roi-bytes lim) (mt/tilelimits-max-working-bytes lim)
+                          work (mt/tilelimits-validate-tail lim))))
+
+  ;; One coefficient row of this 48 MP photo fits, but its scaled planes, output and resize do not.
+  ;; The primary therefore keeps no work from the good preview, which the default limits must show.
+  (def progressive-planes-preview? ((lim mt/TileLimits)) -> bool
+    (let* ((preview (mk-solid-jpeg 2048 1536 "" ""))
+           (main (mk-solid-progressive 8000 6000 (mk-exif-app1 (preview-tiff preview t 1 1)))))
+      (and (match (mt/media-decode-thumbnail-meta main 2048 2048 nil lim)
+             ((res/Err e) (equal e "tile: working memory budget exceeded"))
+             ((res/Ok _) nil))
+           (expects-preview? main preview 2048 2048 nil lim))))
+
+  ;; Probing the preview header dispatches its 100 empty comments, and that charge is not refunded.
+  ;; Refunding it lets the preview in at 900,000 units, where the main image must still win.
+  (def preview-probe-charge? ((lim mt/TileLimits)) -> bool
+    (let* ((preview (mk-solid-jpeg 32 16 (rep-str (unhex "fffe0002") 100 (strbuf-new 400)) ""))
+           (main (mk-solid-jpeg 64 32 (mk-exif-app1 (preview-tiff preview t 1 1)) "")))
+      (and (expects-preview? main preview 16 8 nil lim)
+           (expects-primary? main 16 8 nil t (work-limits 900000)))))
+
+  ;; Each of the three header walks the fallback may make dispatches all 20,000 TEM markers again.
+  ;; The exact boundary below catches dropping that reserve, which moves preview selection far lower.
+  (def preview-marker-reserve? () -> bool
+    (let* ((preview (mk-solid-jpeg 160 120 "" ""))
+           (app (mk-exif-app1 (preview-tiff preview t 1 1)))
+           (main (mk-solid-jpeg 16 12 (cat (rep-str (unhex "ff01") 20000 (strbuf-new 40000)) app) "")))
+      (and (expects-primary? main 16 12 nil t (work-limits 35142890))
+           (expects-preview? main preview 16 12 nil (work-limits 35142891)))))
+
+  ;; A progressive fallback reserves its repeated scans and the extra walks and renders around them.
+  ;; The exact boundary below catches dropping either part, since each one moves it by millions.
+  (def preview-progressive-reserve? () -> bool
+    (let* ((preview (mk-solid-jpeg 160 120 "" ""))
+           (main (mk-solid-progressive 640 480 (mk-exif-app1 (preview-tiff preview t 1 1)))))
+      (and (expects-primary? main 96 72 nil t (work-limits 306199486))
+           (expects-preview? main preview 96 72 nil (work-limits 306199487)))))
+)

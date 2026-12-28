@@ -1173,6 +1173,14 @@
       "tests/stdlib/media/dsp/sos4_par64_mods/linear_scan.aln"
       "tests/stdlib/media/dsp/sos4_par64_mods/quiet_gap.aln"
       "tests/stdlib/media/dsp/sos4_par64_mods/serial_parity.aln"
+      "tests/media/exif/preview_mods/progressive_budgets_admission.aln"
+      "tests/media/exif/preview_mods/progressive_budgets_work.aln"
+      "tests/stdlib/media/dsp/parallel_mods/fused_blocked.aln"
+      "tests/stdlib/media/dsp/parallel_mods/par_scale.aln"
+      "tests/stdlib/media/raster_hostile/crafted_mods/hostile_inputs.aln"
+      "tests/stdlib/media/raster_hostile/crafted_mods/review_regressions.aln"
+      "tests/stdlib/media/vision_hostile_mods/crafted_degenerate_and_bounds.aln"
+      "tests/stdlib/media/vision_hostile_mods/crafted_hostile.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

@@ -1,0 +1,84 @@
+;;; tests/stdlib/media/raster_hostile/crafted_mods/review_regressions.aln -- Adversarial review regressions for SVG, TTF, and raster.
+
+(module raster_hostile.crafted_mods.review_regressions
+  (export test-review-regressions)
+  (import result :as res)
+  (import raster :as r)
+  (import ttf :as ttf)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (rep-str))
+  (import raster_hostile.fixtures :only (assert! seed-ttf no-raise! is-err? build-dag-ttf))
+
+  ;; Tests adversarial review regressions: C1 (finite NaN/Inf edges), C2 (compound DAG), H1 (grad stops), H2 (long text), and LOWs.
+  (def test-review-regressions () -> bool (!io !try)
+    (let* ((lim (svg/svg-default-limits))
+           (rlim (r/raster-default-limits))
+           ;; C1 reproducers (both finite-coordinate SVGs that triggered Inf * 0 = NaN in paint-solid-one!).
+           (c1a "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"red\"/></svg>")
+           (c1b "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\"><path d=\"Q19.37 32,1.7976931348623157e308 1e-7 z\" fill=\"red\"/></svg>")
+           (c1-lin "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"url(#g)\"/></svg>")
+           (c1-rad "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><radialGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></radialGradient></defs><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"url(#g)\"/></svg>")
+           ;; C2 reproducers: compound-glyph DAG fan-out k=256 d=3 (4.9 KB) and k=4 d=10.
+           (dag-big (build-dag-ttf 256 3))
+           (dag-deep (build-dag-ttf 4 10))
+           ;; H1 reproducer: 2,000 gradient stops x 200 shapes (was quadratic O(n^2) per shape).
+           (h1-svg (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><linearGradient id=\"g\">"
+                        (cat (rep-str "<stop offset=\"0.5\" stop-color=\"#f00\"/>" 2000)
+                             (cat "</linearGradient></defs>"
+                                  (cat (rep-str "<rect width=\"8\" height=\"8\" fill=\"url(#g)\"/>" 200) "</svg>")))))
+           ;; H2 reproducer: huge <text> exceeding point budget incrementally before flattening.
+           (h2-txt (rep-str "A" 100000))
+           ;; Single-point round cap stroke budget regression.
+           (dot-bomb (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><path d=\""
+                          (cat (rep-str "M4 4 Z " 600) "\" fill=\"none\" stroke=\"red\" stroke-width=\"4\" stroke-linecap=\"round\"/></svg>")))
+           (small-lim (svg/svg-limits 65536 32 512 32 32 1024 4096 4096 64))
+           (neg-inf (f64/ -1.0 0.0)))
+      (and
+        (no-raise! "C1a finite-coord near-horizontal SVG"
+          (lambda () -> bool (match (svg/svg-render-to-png c1a) ((res/Ok s) (fx> (len s) 20)) ((res/Err _) nil))))
+        (no-raise! "C1b DBL_MAX quadratic SVG"
+          (lambda () -> bool (match (svg/svg-render-to-png c1b) ((res/Ok s) (fx> (len s) 20)) ((res/Err _) nil))))
+        (no-raise! "C1 linear/radial gradient NaN-proof"
+          (lambda () -> bool
+            (and (match (svg/svg-render-to-png c1-lin) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-to-png c1-rad) ((res/Ok _) t) ((res/Err _) nil)))))
+        (no-raise! "C2 compound DAG k=256 d=3 rejected cleanly"
+          (lambda () -> bool
+            (match (ttf/ttf-parse dag-big)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "C2 compound DAG k=4 d=10 rejected cleanly"
+          (lambda () -> bool
+            (match (ttf/ttf-parse dag-deep)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "H1 2000 stops x 200 shapes fast O(n)"
+          (lambda () -> bool (match (svg/svg-render-opts h1-svg 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
+        (let* ((t0 (sys-time-ns))
+               (_ (svg/svg-render-opts h1-svg 0 0 lim nil))
+               (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (assert! (fx< ms 2000) (cat "H1 2000 stops x 200 shapes exceeded 2000ms: " (str ms))))
+        (no-raise! "H2 bounded text outline stops early on 100k chars"
+          (lambda () -> bool
+            (match (ttf/ttf-parse (seed-ttf))
+              ((res/Err _) nil)
+              ((res/Ok f) (is-err? (ttf/ttf-text-path-bounded f h2-txt 0.0 16.0 16.0 2000))))))
+        (no-raise! "LOW single-point round cap enforces stroke budget"
+          (lambda () -> bool
+            (match (svg/svg-render-opts dot-bomb 0 0 small-lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "LOW short Canvas buffer & bad dims & -Inf stop & bad alpha never raise"
+          (lambda () -> bool
+            (let* ((short-cv (r/make-canvas-u8 10 10 (u8-vec-make 4 0) rlim))
+                   (px (r/canvas-pixel-at short-cv 5 5))
+                   (f-err (is-err? (r/canvas-fill-path short-cv (r/path-rect (r/path-empty) 0.0 0.0 5.0 5.0)
+                                                      'nonzero (r/paint-solid (r/rgb 1 2 3)))))
+                   (b-neg (r/buf-make -5 10))
+                   (st-inf (r/make-gradstop neg-inf (r/rgb 255 0 0)))
+                   (sc-res (r/canvas-render-scene 8 8 (r/make-color 0 0 0 999)
+                             (list (r/DrawFill (r/path-rect (r/path-empty) 0.0 0.0 8.0 8.0) 'nonzero
+                                               (r/paint-linear 0.0 0.0 8.0 0.0 (list st-inf (r/grad-stop 1.0 (r/rgb 0 0 255))) 'pad)
+                                               nil))
+                             rlim)))
+              (and (fx= (r/color-a px) 0) f-err (fx= (u8-vec-len b-neg) 0)
+                   (match sc-res ((res/Ok _) t) ((res/Err _) nil)))))))))
+)

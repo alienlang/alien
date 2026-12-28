@@ -1,0 +1,57 @@
+;;; tests/stdlib/media/dsp/parallel_mods/fused_blocked.aln -- Fused SOS cascades, tiled convolution, and blocked edge checks.
+
+(module dsp.parallel_mods.fused_blocked
+  (export test-fused-and-blocked)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okv oks noise max-diff))
+  (import dsp.parallel_mods.par_scale :only (dsp-bits-eq?))
+
+  ;; One section of a cascade as its own coefficient vector.
+  (def- sec-coefs ((c f64-vec) (o i64) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i 6) dst (sec-coefs c o (fx+ i 1) (f64-vec-set dst i (f64-vec-ref c (fx+ o i))))))
+
+  ;; Filters x through sections [s, ns) one whole pass each, the order the fused cascades must reproduce.
+  (def- sos-sequential ((c f64-vec) (x f64-vec) (s i64) (ns i64)) -> f64-vec
+    (if (fx>= s ns)
+      x
+      (sos-sequential c (okv (dsp/dsp-biquad-filter (sec-coefs c (fx* s 6) 0 (f64-vec-make 6 0.0)) x) "seq")
+                      (fx+ s 1) ns)))
+
+  ;; Fused cascade remainders, the tiled direct-convolution interior, small-ratio polyphase tiles, blocked
+  ;; maxima and the fast logarithm all keep the bits their serial forms produced.
+  (def test-fused-and-blocked () -> bool
+    (let* ((x (noise 20000 71))
+           (h (noise 129 72))
+           (direct (okv (dsp/dsp-convolve-direct x h) "dc tiled"))
+           (fir (okv (dsp/dsp-fir-filter h x) "fir tiled"))
+           (up3 (okv (dsp/dsp-resample-poly (noise 30000 73) 3 1) "up3"))
+           (up3p (okv (dsp/dsp-resample-poly-par (noise 30000 73) 3 1 4) "up3p"))
+           (r1514 (okv (dsp/dsp-resample-poly (noise 30000 74) 15 14) "1514"))
+           (r1514p (okv (dsp/dsp-resample-poly-par (noise 30000 74) 15 14 4) "1514p"))
+           (nanv (f64-vec-set (f64-vec-set (noise 1000 75) 500 (f64 "nan")) 999 -2.5)))
+      (and (assert! (sos-counts-ok (list 1 2 3 4 5 6 7 8 11 14) x) "fused cascades equal sequential sections")
+           (assert! (dsp-bits-eq? direct fir 0 20000) "tiled convolution interior equals causal FIR")
+           (assert! (f64< (max-diff direct (okv (dsp/dsp-fft-convolve x h) "fc tiled") 0 20128 0.0)
+                          (f64* 1.0e-12 (dc/dsp-max-abs direct))) "tiled convolution ramps")
+           (assert! (equal up3 up3p) "3/1 tiles bit-identical across chunks")
+           (assert! (equal r1514 r1514p) "15/14 tiles bit-identical across chunks")
+           (assert! (f64= (dc/dsp-max-abs nanv) 2.5) "blocked maximum ignores NaN lanes")
+           (assert! (f64= (dc/dsp-range-max-abs nanv -10 100000) 2.5) "range maximum clamps")
+           (assert! (f64= (dc/dsp-range-max-abs nanv 600 500) 0.0) "empty range maximum")
+           (assert! (and (near? (dc/dsp-ln 1.0e300) 690.7755278982137 1.0e-12)
+                         (near? (dc/dsp-ln 5.0e-324) -744.4400719213812 1.0e-12)
+                         (near? (dc/dsp-ln 0.7071067811865476) -0.34657359027997264 1.0e-15))
+                    "exponent-bits logarithm at the range edges"))))
+
+  ;; Every listed Butterworth order filters exactly as its sections do one at a time, remainders included.
+  (def- sos-counts-ok ((os (list i64)) (x f64-vec)) -> bool
+    (if (null os)
+      t
+      (let* ((s (oks (dsp/dsp-butter-sos (car os) 1000.0 48000.0 'lowpass) "counts"))
+             (c (dsp/dsp-sos-coefs s)))
+        (and (dsp-bits-eq? (okv (dsp/dsp-sos-filter s x) "counts")
+                           (sos-sequential c x 0 (dsp/dsp-sos-sections s)) 0 (f64-vec-len x))
+             (sos-counts-ok (cdr os) x)))))
+)
