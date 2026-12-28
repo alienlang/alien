@@ -3,6 +3,10 @@
 ;;; audit their symbols, then run differential parity, the real C shell and mutants.
 (import sh :as sh)
 (import str :as s)
+(import bridges.core_header_pins :only (record-pins kernel-pins check-pins readelf-c))
+(import bridges.core_driver_boundary
+  :only (build-gate-inlines build-guards check-guard-faults
+         compile-driver compile-context-slot stray-writes))
 
 ;; Run one tool and print both diagnostics on failure.
 (def- run-ok ((cmd (list str))) -> bool (!exec !io)
@@ -68,7 +72,7 @@
                   (and (= (at r 0) 0) (equal (s/trim (at r 1)) "")))))
          (syms (if (null re)
                  (progn (print (cat "[SKIP] CoreAudio core " label " hidden exports: readelf not found")) t)
-                 (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
+                 (let* ((r (readelf-c re (list "-sW" obj)))
                         (lines (s/split-lines (at r 1))))
                    (and (= (at r 0) 0) (= (elf-count lines 0) 20) (elf-syms? lines (expected-syms)))))))
     (if (and header und syms)
@@ -129,230 +133,57 @@
          (audit-macho (sh/path-join dir "darwin.o"))
          (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
 
-;; The real C shell needs a kernel and platform ops that only C can supply. The
-;; harness records call order, because teardown and cleanup order are the contract.
-(def- adapter-source () -> str
-  (cat
-    "#include <signal.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdint.h>\n"
-    "#include <string.h>\n"
-    "#include <unistd.h>\n"
-    "#include \"apple/adsp_coreaudio.h\"\n"
-    "static int fails;\n"
-    "#define CHK(c) do { if (!(c)) { printf(\"[FAIL] coreaudio core adapter line %d\\n\", __LINE__); fails++; } } while (0)\n"
-    "static uint32_t g_ci = 2, g_co = 2, g_mf = 2, g_sb = 128;\n"
-    "static int g_proc_calls, g_fail_call, g_init_rc, g_pf_calls, g_init_calls;\n"
-    "static char g_log[128];\n"
-    "static void logc(char c) { size_t n = strlen(g_log); g_log[n] = c; g_log[n + 1] = 0; }\n"
-    "static uint32_t k_abi(void) { return ADSP_ABI_VERSION_V1; }\n"
-    "static uint64_t k_lh(void) { return 1; }\n"
-    "static uint32_t k_sb(void) { return g_sb; }\n"
-    "static uint32_t k_sa(void) { return 128; }\n"
-    "static uint32_t k_mf(void) { return g_mf; }\n"
-    "static uint32_t k_ci(void) { return g_ci; }\n"
-    "static uint32_t k_co(void) { return g_co; }\n"
-    "static uint32_t k_z(void) { return 0; }\n"
-    "static int32_t k_init(void *s, uint32_t sr) { (void)sr; g_init_calls++; logc('i'); return s ? g_init_rc : 9; }\n"
-    "static int32_t k_ps(void *s, uint32_t i, double v) { (void)s; (void)i; (void)v; return 0; }\n"
-    "static int32_t k_ts(void *s, uint32_t i, const float *d, uint32_t n) { (void)s; (void)i; (void)d; (void)n; return 0; }\n"
-    "static int32_t k_bs(void *s, uint32_t i, const double *d, uint32_t n) { (void)s; (void)i; (void)d; (void)n; return 0; }\n"
-    "static int32_t k_pf(const void *s) { g_pf_calls++; logc('p'); return s ? 0 : 9; }\n"
-    "static int32_t k_pos(const void *s, uint32_t *p) { (void)s; *p = 0; return 0; }\n"
-    "static int32_t k_rp(void *s, const struct adsp_event *e, uint32_t n) { (void)s; (void)e; (void)n; return 0; }\n"
-    "static int32_t k_proc(void *s, const float *const *in, float *const *out, uint32_t n) {\n"
-    "  (void)s; g_proc_calls++;\n"
-    "  if (!in || g_proc_calls == g_fail_call) return 7;\n"
-    "  for (uint32_t i = 0; i < n; i++) { out[0][i] = in[0][i] + in[1][i]; out[1][i] = in[0][i] * 2.0f; }\n"
-    "  return 0;\n"
-    "}\n"
-    "static int32_t k_pi(void *s, const float *i, float *o, uint32_t n) { (void)s; (void)i; (void)o; (void)n; return 0; }\n"
-    "static struct adsp_kernel_vtable vt = {k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
-    "static uint32_t g_hooks[16]; static int g_nhooks;\n"
-    "static void hook(struct adsp_ca_ctx *c, void *u, uint32_t stage) { (void)c; (void)u; g_hooks[g_nhooks++] = stage; }\n"
-    "static int g_crc, g_stop_rc, g_dispose_rc, g_unit_present = 1;\n"
-    "static uint32_t g_eff_rate, g_eff_slice;\n"
-    "static int op_create(void *u, struct adsp_ca_ctx *c, uint32_t sr, uint32_t h, uint32_t *er, uint32_t *es, void **unit) {\n"
-    "  (void)u; (void)c; logc('c'); *er = g_eff_rate ? g_eff_rate : sr; *es = g_eff_slice ? g_eff_slice : h;\n"
-    "  *unit = g_unit_present ? (void *)g_log : NULL; return g_crc;\n"
-    "}\n"
-    "static int op_stop(void *u, void *unit) { (void)u; (void)unit; logc('s'); return g_stop_rc; }\n"
-    "static int op_dispose(void *u, void *unit) { (void)u; (void)unit; logc('d'); return g_dispose_rc; }\n"
-    "static int replay_ok(void *u, const struct adsp_kernel_vtable *v, void *s, uint32_t sr) {\n"
-    "  (void)u; (void)v; (void)s; (void)sr; logc('r'); return 0;\n"
-    "}\n"
-    "static int replay_bad(void *u, const struct adsp_kernel_vtable *v, void *s, uint32_t sr) {\n"
-    "  (void)u; (void)v; (void)s; (void)sr; return 3;\n"
-    "}\n"
-    "static void fill(float *a, float *b, uint32_t n, float v) { for (uint32_t i = 0; i < n; i++) a[i] = b[i] = v; }\n"
-    "static int all(const float *a, uint32_t s, uint32_t n, float v) {\n"
-    "  for (uint32_t i = s; i < n; i++) if (a[i] != v) return 0;\n"
-    "  return 1;\n"
-    "}\n"
-    "static void callback_tests(void) {\n"
-    "  _Alignas(128) static uint8_t slab[128];\n"
-    "  struct adsp_shim_stats st; adsp_shim_stats_init(&st);\n"
-    "  float in0[8], o0[8], o1[8];\n"
-    "  for (int i = 0; i < 8; i++) in0[i] = (float)(i + 1);\n"
-    "  struct adsp_ca_buffer ib = {1, sizeof(in0), in0}, ob[2] = {{1, sizeof(o0), o0}, {1, sizeof(o1), o1}};\n"
-    "  struct adsp_ca_buffer_list il = {1, &ib}, ol = {2, ob};\n"
-    "  CHK(adsp_ca_render_callback(NULL, NULL, NULL, 4, &il, &ol) == -10863);\n"
-    "  struct adsp_ca_ctx *ctx = adsp_ca_ctx_create(&vt, slab, 48000, 8, 2, 1, &st);\n"
-    "  CHK(ctx && ctx->extra_out_chans == 0 && ctx->zero_in_buf && ctx->validity_buf && ctx->extra_out_buf);\n"
-    "  ctx->test_hook = hook;\n"
-    "  uint32_t fl = 0;\n"
-    "  fill(o0, o1, 8, 9);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, &il, &ol) == -10863);\n"
-    "  CHK(st.callbacks_rejected_unready == 1 && g_nhooks == 0 && all(o0, 0, 8, 9));\n"
-    "  adsp_gate_publish_ready(&ctx->gate);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, &il, &ol) == 0);\n"
-    "  CHK(all(o0, 0, 4, 0) && all(o1, 0, 4, 0) && all(o0, 4, 8, 9) && (fl & 16));\n"
-    "  CHK(st.callbacks_rejected_closed == 1 && g_nhooks == 1 && g_hooks[0] == 3);\n"
-    "  fill(o0, o1, 8, 9); ob[1].num_channels = 2; fl = 0;\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, &il, &ol) == -50);\n"
-    "  CHK(all(o0, 0, 4, 0) && all(o1, 0, 8, 9) && !(fl & 16) && st.callbacks_bad_buffers == 1);\n"
-    "  ob[1].num_channels = 1; fill(o0, o1, 8, 9);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 9, &il, &ol) == -10874);\n"
-    "  CHK(all(o0, 0, 8, 9) && st.callbacks_oversized == 1);\n"
-    "  CHK(adsp_gate_open(&ctx->gate));\n"
-    "  g_proc_calls = 0; g_fail_call = 0; fl = 16; g_nhooks = 0;\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 8, &il, &ol) == 0);\n"
-    "  CHK(g_proc_calls == 4 && o0[0] == 1 && o0[1] == 3 && o0[7] == 9 && o1[7] == 16 && !(fl & 16));\n"
-    "  CHK(st.callbacks_admitted == 1 && st.frames_rendered == 8 && ctx->last_frame0_gap == 1);\n"
-    "  CHK(g_nhooks == 2 && g_hooks[0] == 1 && g_hooks[1] == 2 && st.min_callback_frames == 8);\n"
-    "  struct adsp_ca_timestamp ts = {100.0, 1};\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, &ts, 4, &il, &ol) == 0 && ctx->last_frame0_gap == 0);\n"
-    "  ts.sample_time = 999.0;\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, &ts, 4, &il, &ol) == 0);\n"
-    "  CHK(st.ts_discontinuities == 1 && ctx->last_frame0_gap == 1 && o0[0] == 1 && o0[1] == 3);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 0, &il, &ol) == 0 && st.frames_rendered == 16);\n"
-    "  fill(o0, o1, 8, 9); ob[0].data = NULL;\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, &il, &ol) == -50);\n"
-    "  CHK(all(o1, 0, 4, 0) && st.callbacks_bad_buffers == 2);\n"
-    "  ob[0].data = o0; fill(o0, o1, 8, 9);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 9, &il, &ol) == -10874 && all(o0, 0, 8, 9));\n"
-    "  CHK(st.callbacks_oversized == 2);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, NULL, &ol) == 0);\n"
-    "  CHK(all(o0, 0, 4, 0) && all(o1, 0, 4, 0) && ctx->last_frame0_gap == 1);\n"
-    "  g_proc_calls = 0; g_fail_call = 2; fl = 16; fill(o0, o1, 8, 9);\n"
-    "  uint64_t before = st.frames_rendered;\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 8, &il, &ol) == 0);\n"
-    "  CHK(o0[0] != 0 && all(o0, 2, 8, 0) && all(o1, 2, 8, 0) && !(fl & 16));\n"
-    "  CHK(st.chunk_errors == 1 && st.frames_rendered == before + 2 && ctx->last_frame0_gap == 1);\n"
-    "  g_proc_calls = 0; g_fail_call = 1; fl = 0; fill(o0, o1, 8, 9);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 8, &il, &ol) == 0);\n"
-    "  CHK(all(o0, 0, 8, 0) && (fl & 16) && st.frames_rendered == before + 2);\n"
-    "  g_fail_call = 0;\n"
-    "  __atomic_store_n(&ctx->gate.word, ADSP_GATE_B, __ATOMIC_RELAXED);\n"
-    "  fill(o0, o1, 8, 9);\n"
-    "  CHK(adsp_ca_render_callback(ctx, &fl, NULL, 4, &il, &ol) == -10863 && all(o0, 0, 8, 9));\n"
-    "  CHK(st.callbacks_rejected_held == 1);\n"
-    "  adsp_ca_ctx_destroy(ctx);\n"
-    "}\n"
-    "/* Report a bad read as a failed check, so that a shell mutant can't pass by crashing. */\n"
-    "static void on_fault(int sig) {\n"
-    "  static const char msg[] = \"[FAIL] coreaudio core adapter read an invalid buffer list\\n\";\n"
-    "  (void)sig; _exit(write(1, msg, sizeof(msg) - 1) > 0 ? 1 : 2);\n"
-    "}\n"
-    "/* An oversized callback must not read its list, whether the gate is closed, open or held. */\n"
-    "static void invalid_list_tests(void) {\n"
-    "  _Alignas(128) static uint8_t slab[128];\n"
-    "  static const uint32_t words[3] = {ADSP_GATE_C, 0, ADSP_GATE_B};\n"
-    "  struct adsp_ca_buffer_list *invalid = (struct adsp_ca_buffer_list *)(uintptr_t)0x1000;\n"
-    "  struct adsp_shim_stats st; adsp_shim_stats_init(&st);\n"
-    "  struct adsp_ca_ctx *ctx = adsp_ca_ctx_create(&vt, slab, 48000, 8, 2, 1, &st);\n"
-    "  CHK(ctx); if (!ctx) return;\n"
-    "  adsp_gate_publish_ready(&ctx->gate);\n"
-    "  signal(SIGSEGV, on_fault); signal(SIGBUS, on_fault);\n"
-    "  for (int i = 0; i < 3; i++) {\n"
-    "    uint32_t fl = 0; __atomic_store_n(&ctx->gate.word, words[i], __ATOMIC_RELAXED);\n"
-    "    CHK(adsp_ca_render_callback(ctx, &fl, NULL, 9, NULL, invalid) == -10874 && fl == 0);\n"
-    "    CHK(st.callbacks_oversized == (uint64_t)i + 1);\n"
-    "  }\n"
-    "  CHK(st.callbacks_rejected_closed == 1 && st.callbacks_admitted == 1 && st.callbacks_rejected_held == 1);\n"
-    "  signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL);\n"
-    "  adsp_ca_ctx_destroy(ctx);\n"
-    "}\n"
-    "static void reset_ops(void) {\n"
-    "  g_crc = g_stop_rc = g_dispose_rc = 0; g_unit_present = 1; g_eff_rate = g_eff_slice = 0;\n"
-    "  g_init_rc = 0; g_sb = 128; g_log[0] = 0; g_fail_call = 0;\n"
-    "}\n"
-    "static void manager_tests(void) {\n"
-    "  struct adsp_ca_platform_ops ops = {NULL, op_create, op_stop, op_dispose};\n"
-    "  struct adsp_ca_manager m;\n"
-    "  reset_ops(); adsp_ca_manager_init(&m, &ops, 8, 2, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&m, &vt, 0, NULL, NULL) == -2 && !m.failed && !m.slab);\n"
-    "  g_init_rc = 4;\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&m, &vt, 48000, NULL, NULL) == -5 && m.slab && !m.prod_gate.word);\n"
-    "  g_init_rc = 0;\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&m, &vt, 48000, replay_bad, NULL) == -6 && !m.prod_gate.word);\n"
-    "  void *slab = m.slab; g_log[0] = 0;\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&m, &vt, 48000, replay_ok, NULL) == 0);\n"
-    "  CHK(m.active_ctx && m.active_unit && m.slab == slab && !m.prod_gate.word && strcmp(g_log, \"iprc\") == 0);\n"
-    "  float in0[4] = {1, 2, 3, 4}, o0[4] = {9,9,9,9}, o1[4] = {9,9,9,9};\n"
-    "  struct adsp_ca_buffer ib = {1, sizeof(in0), in0}, ob[2] = {{1, sizeof(o0), o0}, {1, sizeof(o1), o1}};\n"
-    "  struct adsp_ca_buffer_list il = {1, &ib}, ol = {2, ob};\n"
-    "  CHK(adsp_ca_render_callback(m.active_ctx, NULL, NULL, 4, &il, &ol) == 0 && o1[3] == 8);\n"
-    "  g_sb = 256; g_log[0] = 0;\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&m, &vt, 44100, NULL, NULL) == 0);\n"
-    "  CHK(m.stats.restarts == 1 && m.slab_bytes == 256 && strcmp(g_log, \"sdipc\") == 0);\n"
-    "  g_log[0] = 0;\n"
-    "  CHK(adsp_ca_manager_stop(&m) == 0 && !m.active_ctx && !m.retired_ctx && strcmp(g_log, \"sd\") == 0);\n"
-    "  adsp_ca_manager_destroy(&m);\n"
-    "  CHK(!m.slab && !m.slab_bytes && !m.slab_align && !m.failed);\n"
-    "\n"
-    "  struct adsp_ca_manager bad;\n"
-    "  reset_ops(); adsp_ca_manager_init(&bad, &ops, 8, 3, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&bad, &vt, 48000, NULL, NULL) == -7 && !bad.prod_gate.word);\n"
-    "  adsp_ca_manager_destroy(&bad); CHK(!bad.slab);\n"
-    "\n"
-    "  for (int mode = 0; mode < 3; mode++) {\n"
-    "    struct adsp_ca_manager u; reset_ops(); adsp_ca_manager_init(&u, &ops, 8, 2, 1, 1000000);\n"
-    "    if (mode == 0) g_crc = -1; else if (mode == 1) g_eff_rate = 44100; else g_eff_slice = 9;\n"
-    "    CHK(adsp_ca_manager_start_or_restart(&u, &vt, 48000, NULL, NULL) == -8);\n"
-    "    CHK(!u.failed && !u.active_ctx && !u.retired_ctx && !u.prod_gate.word && strstr(g_log, \"csd\"));\n"
-    "    adsp_ca_manager_destroy(&u); CHK(!u.slab);\n"
-    "  }\n"
-    "  struct adsp_ca_manager keep;\n"
-    "  reset_ops(); g_crc = -1; g_stop_rc = 5; adsp_ca_manager_init(&keep, &ops, 8, 2, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&keep, &vt, 48000, NULL, NULL) == -8);\n"
-    "  CHK(keep.failed && keep.retired_ctx && !strchr(g_log, 'd'));\n"
-    "  void *kept_slab = keep.slab; adsp_ca_manager_destroy(&keep);\n"
-    "  CHK(keep.slab == kept_slab && adsp_ca_manager_stop(&keep) == -1);\n"
-    "  struct adsp_ca_manager uncertain;\n"
-    "  reset_ops(); g_crc = -100; adsp_ca_manager_init(&uncertain, &ops, 8, 2, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&uncertain, &vt, 48000, NULL, NULL) == -8);\n"
-    "  CHK(uncertain.failed && uncertain.retired_ctx && !strchr(g_log, 's'));\n"
-    "\n"
-    "  for (int mode = 0; mode < 2; mode++) {\n"
-    "    struct adsp_ca_manager t; reset_ops(); adsp_ca_manager_init(&t, &ops, 8, 2, 1, 1000000);\n"
-    "    CHK(adsp_ca_manager_start_or_restart(&t, &vt, 48000, NULL, NULL) == 0);\n"
-    "    if (mode == 0) g_stop_rc = 5; else g_dispose_rc = 6;\n"
-    "    g_log[0] = 0;\n"
-    "    CHK(adsp_ca_manager_stop(&t) == (mode ? -12 : -11));\n"
-    "    CHK(t.failed && t.retired_ctx && strcmp(g_log, mode ? \"sd\" : \"s\") == 0);\n"
-    "  }\n"
-    "  struct adsp_ca_manager busy;\n"
-    "  reset_ops(); adsp_ca_manager_init(&busy, &ops, 8, 2, 1, 1000000);\n"
-    "  __atomic_store_n(&busy.prod_gate.word, ADSP_PROD_ACTIVE, __ATOMIC_RELAXED);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&busy, &vt, 48000, NULL, NULL) == -3 && busy.failed);\n"
-    "  struct adsp_ca_manager held;\n"
-    "  reset_ops(); adsp_ca_manager_init(&held, &ops, 8, 2, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&held, &vt, 48000, NULL, NULL) == 0);\n"
-    "  if (held.active_ctx) __atomic_fetch_or(&held.active_ctx->gate.word, ADSP_GATE_B, __ATOMIC_RELAXED);\n"
-    "  CHK(adsp_ca_manager_stop(&held) == -10 && held.failed && held.retired_ctx);\n"
-    "  struct adsp_ca_manager none;\n"
-    "  reset_ops(); adsp_ca_manager_init(&none, NULL, 8, 2, 1, 1000000);\n"
-    "  CHK(adsp_ca_manager_start_or_restart(&none, &vt, 48000, NULL, NULL) == 0 && none.active_ctx && !none.active_unit);\n"
-    "  adsp_ca_manager_destroy(&none); CHK(!none.slab && !none.active_ctx);\n"
-    "  CHK(adsp_ca_manager_stop(NULL) == -1);\n"
-    "}\n"
-    "int main(void) {\n"
-    "  callback_tests(); invalid_list_tests(); manager_tests();\n"
-    "  if (!fails) printf(\"[OK] coreaudio core adapter\\n\");\n"
-    "  return fails ? 1 : 0;\n"
-    "}\n"
-    ))
+;; The public functions the adapter driver calls, each through a register guard.
+(def- adapter-calls () -> (list str)
+  (list "adsp_shim_stats_init" "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_ca_render_callback"
+        "adsp_ca_manager_init" "adsp_ca_manager_start_or_restart" "adsp_ca_manager_stop" "adsp_ca_manager_destroy"))
+
+;; Every offset, constant and signature the adapter driver relies on, as facts about adsp_coreaudio.h.
+(def- header-pins () -> (list (list str))
+  (cons
+    (list "ADSP_CA_ERR_PARAM = (-50)" "ADSP_CA_ERR_CANNOT_DO = (-10863)" "ADSP_CA_ERR_TOO_MANY_FRAMES = (-10874)"
+          "ADSP_CA_ACTION_OUTPUT_IS_SILENCE = (1u << 4)" "ADSP_CA_TS_SAMPLE_TIME_VALID = (1u << 0)"
+          "ADSP_CA_HOOK_AFTER_ADMIT = 1u" "ADSP_CA_HOOK_BEFORE_EXIT = 2u" "ADSP_CA_HOOK_AFTER_REJECT = 3u")
+    (cons (signature-pins) (append (layout-pins) (kernel-pins)))))
+
+;; The records the adapter driver builds or reads by offset.
+(def- layout-pins () -> (list (list str))
+  (list
+    (record-pins "adsp_ca_ctx" 280
+      (list (cons "struct adsp_gate gate" 0) (cons "float * zero_in_buf" 200) (cons "float * validity_buf" 208)
+            (cons "float * extra_out_buf" 216) (cons "uint32_t extra_out_chans" 224) (cons "uint32_t last_frame0_gap" 248)
+            (cons "adsp_ca_test_hook_fn test_hook" 264)))
+    (record-pins "adsp_ca_manager" 208
+      (list (cons "struct adsp_ca_platform_ops ops" 0) (cons "struct adsp_producer_gate prod_gate" 32)
+            (cons "struct adsp_shim_stats stats" 40) (cons "struct adsp_ca_ctx * active_ctx" 136)
+            (cons "void * active_unit" 144) (cons "struct adsp_ca_ctx * retired_ctx" 152) (cons "void * slab" 160)
+            (cons "uint32_t slab_bytes" 168) (cons "uint32_t slab_align" 172) (cons "int failed" 200)))
+    (record-pins "adsp_ca_platform_ops" 32
+      (list (cons "void * user" 0)
+            (cons (cat "int (*)(void *, struct adsp_ca_ctx *, uint32_t, uint32_t, uint32_t *, uint32_t *, void **) "
+                       "create_and_start") 8)
+            (cons "int (*)(void *, void *) stop_unit" 16) (cons "int (*)(void *, void *) dispose_unit" 24)))
+    (record-pins "adsp_ca_buffer" 16
+      (list (cons "uint32_t num_channels" 0) (cons "uint32_t data_byte_size" 4) (cons "void * data" 8)))
+    (record-pins "adsp_ca_buffer_list" 16
+      (list (cons "uint32_t num_buffers" 0) (cons "struct adsp_ca_buffer * buffers" 8)))
+    (record-pins "adsp_ca_timestamp" 16 (list (cons "double sample_time" 0) (cons "uint32_t flags" 8)))))
+
+;; Every signature the adapter driver declares, and every callback type it implements.
+(def- signature-pins () -> (list str)
+  (list (cat "adsp_ca_ctx_create: struct adsp_ca_ctx *(const struct adsp_kernel_vtable *, void *, uint32_t, "
+             "uint32_t, uint32_t, uint32_t, struct adsp_shim_stats *)")
+        "adsp_ca_ctx_destroy: void (struct adsp_ca_ctx *)"
+        (cat "adsp_ca_render_callback: int32_t (struct adsp_ca_ctx *, uint32_t *, const struct adsp_ca_timestamp *, "
+             "uint32_t, const struct adsp_ca_buffer_list *, struct adsp_ca_buffer_list *)")
+        (cat "adsp_ca_manager_init: void (struct adsp_ca_manager *, const struct adsp_ca_platform_ops *, "
+             "uint32_t, uint32_t, uint32_t, uint64_t)")
+        (cat "adsp_ca_manager_start_or_restart: int (struct adsp_ca_manager *, const struct adsp_kernel_vtable *, "
+             "uint32_t, adsp_ca_setup_replay_fn, void *)")
+        "adsp_ca_manager_stop: int (struct adsp_ca_manager *)"
+        "adsp_ca_manager_destroy: void (struct adsp_ca_manager *)"
+        "adsp_ca_test_hook_fn: void (*)(struct adsp_ca_ctx *, void *, uint32_t)"
+        "adsp_ca_setup_replay_fn: int (*)(void *, const struct adsp_kernel_vtable *, void *, uint32_t)"))
 
 ;; Each mutant is a unique replacement in live production source.
 (def- leaf-mutations () -> (list (list str))
@@ -375,7 +206,14 @@
         (list "teardown codes shift" "(- 0 (+ 10 step))" "(- 0 (+ 11 step))")
         (list "uncertain unit counts as disposed" "(if (= rc -100) (return 0))" "(if (= rc -100) (return 1))")
         (list "failed manager frees its slab" "(!= (field-get adsp_ca_manager failed mgr) 0) (return 0)"
-              "(= (field-get adsp_ca_manager failed mgr) 9) (return 0)")))
+              "(= (field-get adsp_ca_manager failed mgr) 9) (return 0)")
+        (list "stray word after the action flags" "(if (ptr-null? flags) (return 0))"
+              "(if (ptr-null? flags) (return 0)) (ptr-put-u32! flags 1 2779096485)" "guard after action flags at ")
+        (list "stray count after the stats" "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed))) (return 0))"
+              "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed)) (_q i64 (atomic-xadd-u64! st 12 1 :relaxed))) (return 0))"
+              "guard after stats at ")
+        (list "stray word after the last channel" "(let ((i i64 start))" "(let ((i i64 start)) (if (= c 31) (ptr-put-u32! p 16 1))"
+              "guard after audio at ")))
 
 ;; Shell mutants break the calls and sequencing that remain in C.
 (def- c-mutations () -> (list (list str))
@@ -385,8 +223,8 @@
         (list "valid channels aren't found" "mute ? ca_check(mute, ctx->speaker_chans, frames, 2) : 0" "0")
         (list "closed bad list stays audible" "(act >= 3 ||" "(act > 3 ||")
         (list "admitted bad list stays audible" "err == ADSP_CA_ERR_PARAM" "err == ADSP_CA_OK")
-        (list "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||")
-        (list "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err")
+        (list "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||" "invalid-lists")
+        (list "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err" "invalid-lists")
         (list "admission hook changes stage" "ADSP_CA_HOOK_AFTER_ADMIT" "ADSP_CA_HOOK_BEFORE_EXIT")
         (list "kernel loses its inputs" "ctx->input_chans ? in_ptrs : NULL" "ctx->input_chans ? NULL : in_ptrs")
         (list "capture flags don't reach validity" "(int64_t)(uint32_t)capture" "0")
@@ -399,6 +237,22 @@
         (list "gate never opens" "adsp_gate_open(&nctx->gate)" "0")
         (list "producer stays paused" "  adsp_producer_resume(&mgr->prod_gate);\n" "")))
 
+;; A stray byte on each side of every object the driver hands to the C shell.
+(def- stray-mutations () -> (list (list str))
+  (append (stray-writes "struct adsp_ca_ctx *ctx = (struct adsp_ca_ctx *)calloc("
+            (list (vec "kernel table" "vt" 144) (vec "slab" "slab" 128)))
+    (append (stray-writes "adsp_shim_stats_record_frames(ctx->stats, frames);"
+              (list (vec "stats" "ctx->stats" 96) (vec "action flags" "action_flags" 4) (vec "timestamp" "ts" 16)
+                    (vec "input list" "in_opt" 16) (vec "input buffers" "in_opt->buffers" 16)
+                    (vec "input" "in_opt->buffers[0].data" 32) (vec "output list" "io_data" 16)
+                    (vec "output buffers" "io_data->buffers" 32) (vec "output 0" "io_data->buffers[0].data" 32)
+                    (vec "output 1" "io_data->buffers[1].data" 32)))
+            (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
+              (list (vec "unit operations" "ops" 32) (vec "manager" "mgr" 208))))))
+
+;; Every fault for the C shell.
+(def- shell-faults () -> (list (list str)) (append (c-mutations) (stray-mutations)))
+
 ;; Apply one mutation, or return an empty string when its site isn't unique.
 (def- mutate ((source str) (row (list str))) -> str
   (let* ((old (nth 1 row)) (at-old (string-find source old 0)))
@@ -406,7 +260,7 @@
       ""
       (s/replace-all source old (nth 2 row)))))
 
-;; A mutant must fail its assertions. A crash or a build failure doesn't count.
+;; A mutant must fail its assertions, and a stray write must name the guard it damaged. A crash or a build failure doesn't count.
 (def- run-bin ((bin str) (mutant bool) (ok-text str) (fail-text str)) -> bool (!exec !io)
   (let* ((r (sh/exec-cmd (list bin) ""))
          (out (s/trim (at r 1)))
@@ -418,24 +272,68 @@
       (progn (print-err (cat "[FAIL] process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))
 
 ;; Link the differential driver against one leaf object.
-(def- run-parity ((dir str) (cc str) (leaf str) (mutant bool)) -> bool (!exec !io)
+(def- run-parity ((dir str) (cc str) (leaf str) (mutant (? (list str)))) -> bool (!exec !io)
   (let ((bin (sh/path-join dir "core-parity")))
-    (and (run-ok (list cc (sh/path-join dir "driver.o") leaf "-o" bin))
-         (run-bin bin mutant "[OK] coreaudio core leaf parity: 7168 cases" "[FAIL] coreaudio core leaf"))))
+    (and (run-ok (list cc (sh/path-join dir "driver.o") (sh/path-join dir "driver-guard.o") leaf "-o" bin))
+         (run-bin bin (not (null mutant)) "[OK] coreaudio core leaf parity: 7168 cases"
+                  (cat "[FAIL] coreaudio core leaf" (if (= (len mutant) 4) (cat ": " (nth 3 mutant)) ""))))))
 
-;; Compile the real shell with the gate and all four leaf objects.
-(def- run-adapter ((root str) (dir str) (cc str) (leaf str) (core str) (mutant bool)) -> bool (!exec !io)
-  (let* ((bin (sh/path-join dir "core-adapter"))
-         (strict (if mutant nil (list "-Werror"))))
-    (and (run-ok (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra")
-                         (append strict
-                           (list (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                 (cat "-I" (sh/path-join root "ext/audio_rt/apple")) (cat "-I" dir)
-                                 (sh/path-join dir "adapter.c")
-                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c") core
-                                 (sh/path-join dir "native.o") (sh/path-join dir "native-core.o") (sh/path-join dir "shim.o") leaf
-                                 "-lm" "-pthread" "-o" bin))))
-         (run-bin bin mutant "[OK] coreaudio core adapter" "[FAIL] coreaudio core adapter"))))
+;; Only the two invalid-list mutants are expected to fault in this isolated run, and only after the ready
+;; line. Without it a crash during setup would look like the read of the unmapped list.
+(def- run-invalid-lists ((bin str) (fault bool) (target str)) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" invalid-lists" "sh" bin) ""))
+         (rc (at r 0))
+         (out (s/trim (at r 1)))
+         (ready "[READY] coreaudio core adapter: invalid lists")
+         (ok (if fault
+               (and (equal out ready) (or (= rc 139) (= rc (if (s/contains target "darwin") 138 135))))
+               (and (= rc 0) (equal out (cat ready "\n[OK] coreaudio core adapter: 4 invalid lists left unread"))))))
+    (if ok
+      (progn (if (not fault) (print out)) t)
+      (progn (print-err (cat "[FAIL] invalid-list process rc=" (str rc) "\n" out "\n" (at r 2))) nil))))
+
+;; Use the same compiler flags for the production core and each mutated core.
+(def- core-flags ((root str) (dir str)) -> (list str)
+  (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" (sh/path-join root "ext/audio_rt"))
+        (cat "-I" (sh/path-join root "ext/audio_rt/apple")) (cat "-I" dir)))
+
+;; Build the Alien driver and pin the real core object that gets linked.
+(def- build-adapter ((root str) (dir str) (cc str) (target str)) -> bool (!exec !io)
+  (let* ((inc (cat "-I" (sh/path-join root "ext/audio_rt")))
+         (core (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c"))
+         (obj (sh/path-join dir "core.o"))
+         (flags (core-flags root dir)))
+    (and (run-ok (append (cons cc flags) (list "-Werror" "-g" "-fno-eliminate-unused-debug-types" "-c" core "-o" obj)))
+         (check-pins cc core obj flags target (header-pins))
+         (compile-driver root target "coreaudio_core_adapter_driver.aln" (sh/path-join dir "adapter.o"))
+         (build-guards cc target (adapter-calls) (sh/path-join dir "adapter-guard.o"))
+         (compile-context-slot root target (sh/path-join dir "slot.o"))
+         (build-gate-inlines cc inc (sh/path-join dir "gate-inlines.o"))
+         (run-ok (append (cons cc flags)
+                   (list "-Werror" "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                         "-o" (sh/path-join dir "gate.o")))))))
+
+;; Everything the adapter links except its register guards.
+(def- adapter-objects ((dir str) (core str) (leaf str)) -> (list str)
+  (let ((obj (lambda ((name str)) -> str (sh/path-join dir name))))
+    (list (obj "adapter.o") (obj "gate-inlines.o") (obj "slot.o") (obj "gate.o") core
+          (obj "native.o") (obj "native-core.o") (obj "shim.o") leaf)))
+
+;; Lose registers in both drivers, relinking only the faulty guard object.
+(def- guards-trap? ((dir str) (cc str) (leaf str) (target str)) -> bool (!exec !io)
+  (and (check-guard-faults cc target (expected-syms) (list (sh/path-join dir "driver.o") leaf) dir)
+       (check-guard-faults cc target (adapter-calls) (adapter-objects dir (sh/path-join dir "core.o") leaf) dir)))
+
+;; Link the driver against the production or mutated core object. The mode is "" for the production core,
+;; "invalid-lists", the guard a stray write damages, or "assertion".
+(def- run-adapter ((dir str) (cc str) (leaf str) (core str) (target str) (mode str)) -> bool (!exec !io)
+  (let ((bin (sh/path-join dir "core-adapter")))
+    (and (run-ok (append (list cc (sh/path-join dir "adapter-guard.o"))
+                   (append (adapter-objects dir core leaf) (list "-lm" "-pthread" "-o" bin))))
+         (if (equal mode "invalid-lists") (run-invalid-lists bin t target)
+           (and (run-bin bin (not (equal mode "")) "[OK] coreaudio core adapter"
+                         (cat "[FAIL] coreaudio core adapter: " (if (s/starts-with mode "guard ") mode "")))
+                (or (not (equal mode "")) (run-invalid-lists bin nil target)))))))
 
 ;; Compile each leaf fault from scratch under the same strict verification.
 (def- kill-leaf ((build str) (target str) (dir str) (cc str) (source str) (rows (list (list str))) (kills i64))
@@ -448,24 +346,26 @@
         (progn (print-err (cat "[FAIL] non-unique leaf mutation site: " (car row))) 1)
         (progn
           (write-file src text)
-          (if (and (compile-checked build target src obj nil) (run-parity dir cc obj t))
+          (if (and (compile-checked build target src obj nil) (run-parity dir cc obj row))
             (progn (print (cat "[OK] killed: " (car row)))
                    (kill-leaf build target dir cc source (cdr rows) (fx+ kills 1)))
             (progn (print-err (cat "[FAIL] leaf mutant survived or could not run: " (car row))) 1)))))))
 
 ;; C faults run through the linked adapter, since sequencing faults live there.
-(def- kill-c ((root str) (dir str) (cc str) (leaf str) (source str) (rows (list (list str))) (kills i64))
+(def- kill-c ((root str) (dir str) (cc str) (leaf str) (target str) (source str) (rows (list (list str))) (kills i64))
     -> i64 (!exec !io !fs)
   (if (null rows)
-    (progn (print (cat "[OK] CoreAudio core C shell mutation kills: " (str kills) "/" (str (len (c-mutations))))) 0)
-    (let* ((row (car rows)) (text (mutate source row)) (src (sh/path-join dir "mutant.c")))
+    (progn (print (cat "[OK] CoreAudio core C shell mutation kills: " (str kills) "/" (str (len (shell-faults))))) 0)
+    (let* ((row (car rows)) (text (mutate source row)) (src (sh/path-join dir "mutant.c"))
+           (obj (sh/path-join dir "mutant-core.o")))
       (if (equal text "")
         (progn (print-err (cat "[FAIL] non-unique C mutation site: " (car row))) 1)
         (progn
           (write-file src text)
-          (if (run-adapter root dir cc leaf src t)
+          (if (and (run-ok (append (cons cc (core-flags root dir)) (list "-c" src "-o" obj)))
+                   (run-adapter dir cc leaf obj target (if (= (len row) 4) (nth 3 row) "assertion")))
             (progn (print (cat "[OK] killed: " (car row)))
-                   (kill-c root dir cc leaf source (cdr rows) (fx+ kills 1)))
+                   (kill-c root dir cc leaf target source (cdr rows) (fx+ kills 1)))
             (progn (print-err (cat "[FAIL] C mutant survived or could not run: " (car row))) 1)))))))
 
 ;; Select the platform for linking and running the host checks.
@@ -504,27 +404,25 @@
                   (shim (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_shim_leaf_s.h")))
                   (native (list "--emit-header" (sh/path-join dir "adsp_native_leaf_s.h")))
                   (ncore (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_native_core_leaf_s.h"))))
-             (write-file (sh/path-join dir "adapter.c") (adapter-source))
              (if (and (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
                                        (sh/path-join dir "shim.o") shim)
                       (compile-checked build target (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
                                        (sh/path-join dir "native.o") native)
                       (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
                                        (sh/path-join dir "native-core.o") ncore)
-                      (run-ok (list (sh/path-join build "alien") "--strict-types" "-O2" "--verify-ir"
-                                    "--caps" "ffi,io" "--target" target
-                                    "--file" (sh/path-join root "tests/audio_rt/bridges/coreaudio_core_leaf_driver.aln")
-                                    "--out-obj" (sh/path-join dir "driver.o")))
+                      (compile-driver root target "coreaudio_core_leaf_driver.aln" (sh/path-join dir "driver.o"))
+                      (build-guards cc target (expected-syms) (sh/path-join dir "driver-guard.o"))
+                      (build-adapter root dir cc target)
                       (audit-dso dir cc leaf target)
                       (run-parity dir cc leaf nil)
-                      (run-adapter root dir cc leaf
-                                   (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c") nil))
+                      (run-adapter dir cc leaf (sh/path-join dir "core.o") target "")
+                      (guards-trap? dir cc leaf target))
                (fx+ (kill-leaf build target dir cc
                                (read-file (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
                                (leaf-mutations) 0)
-                    (kill-c root dir cc leaf
+                    (kill-c root dir cc leaf target
                             (read-file (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c"))
-                            (c-mutations) 0))
+                            (shell-faults) 0))
                1))))))
 
 ;; Run from the checkout root or via the audio suite's isolated job directories.
