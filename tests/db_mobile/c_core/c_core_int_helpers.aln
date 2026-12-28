@@ -366,9 +366,8 @@
 
   ;; Both hits as (pk1 score1-bits pk2 score2-bits), or nil unless there are exactly 2.
   (def nearest-2 ((c Cx) (db int) (sid i64) (q0 f64) (q1 f64) (exact bool)) -> (list int) !ffi
-    (if (fx= (vec-search c db sid q0 q1 exact) 0)
-      (decode-reply c (1 2 2 (k1 int) (s1 real) 2 (k2 int) (s2 real)) (list k1 s1 k2 s2))
-      nil))
+    (and (fx= (vec-search c db sid q0 q1 exact) 0)
+         (decode-reply c (1 2 2 (k1 int) (s1 real) 2 (k2 int) (s2 real)) (list k1 s1 k2 s2))))
 
   ;; Key of the best hit of the approximate search, or -1.
   (def nearest ((c Cx) (db int) (sid i64) (q0 f64) (q1 f64)) -> int !ffi
@@ -419,18 +418,11 @@
     (let ((rd (tf/read-dir-checked ed-dir)))
       (if (car rd) (count-logs-loop ed-dir (cdr rd) 0 -1) (cons -1 -1))))
 
-  ;; Pure 64-bit unsigned XOR via 32-bit halves (works for both fixnums and BigInts in [0, 2^64)).
-  (def- u64-xor ((a int) (b int)) -> int
-    (let ((lo (fxxor (mod a 4294967296) (mod b 4294967296)))
-          (hi (fxxor (mod (/ a 4294967296) 4294967296) (mod (/ b 4294967296) 4294967296))))
-      (+ (* hi 4294967296) lo)))
-
   ;; SplitMix64 non-linear 64-bit bijection for binding per-entry (path, size, content) hashes.
   (def- mix64 ((x int)) -> int
-    (let* ((u (mod x 18446744073709551616))
-           (z1 (mod (* (u64-xor u (/ u 1073741824)) 13787848793156543929) 18446744073709551616))
-           (z2 (mod (* (u64-xor z1 (/ z1 134217728)) 10723151780598845931) 18446744073709551616)))
-      (u64-xor z2 (/ z2 2147483648))))
+    (let* ((z1 (u64* (u64-xor x (u64-shr x 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+      (u64-xor z2 (u64-shr z2 31))))
 
   ;; Stream-update dual 32-bit FNV/cross-coupled digest (independent of CRC32C) over buf[i..n), returning (h1 . h2).
   (def- digest-buf-loop ((buf int) (i i64) (n i64) (h1 i64) (h2 i64)) -> (pair i64 i64) !ffi
@@ -442,8 +434,7 @@
         (digest-buf-loop buf (fx+ i 1) n n1 n2))))
 
   ;; Finalize dual 32-bit digest state (h1 . h2) into a 64-bit SplitMix64 digest.
-  (def- digest-finish ((st (pair i64 i64))) -> int
-    (mix64 (+ (* (car st) 4294967296) (cdr st))))
+  (def- digest-finish ((st (pair i64 i64))) -> int (mix64 (+ (* (car st) 4294967296) (cdr st))))
 
   ;; Digest of all bytes of fd after the state st, or -1 unless they are exp-sz bytes with the tot read so far.
   (def- hash-fd-loop ((fd i64) (buf int) (st (pair i64 i64)) (tot i64) (exp-sz i64)) -> int !ffi
@@ -479,7 +470,7 @@
       ((or (equal (car xs) ".") (equal (car xs) "..")) (hash-tree-entries dir rel-pfx (cdr xs) szp acc))
       (t
        (let ((eh (entry-hash (cat dir "/" (car xs)) (cat rel-pfx "/" (car xs)) szp)))
-         (if (< eh 0) -1 (hash-tree-entries dir rel-pfx (cdr xs) szp (mod (+ acc eh) 18446744073709551616)))))))
+         (if (< eh 0) -1 (hash-tree-entries dir rel-pfx (cdr xs) szp (u64+ acc eh)))))))
 
   ;; hash-tree-entries for all of dir, read with an error-checked readdir.
   (def- hash-tree ((dir str) (rel str)) -> int (!fs-ro !ffi !try)

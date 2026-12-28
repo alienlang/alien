@@ -11,6 +11,85 @@
 (import aux_vec :as vc)
 
 (import native_aux_fixtures :as fx)
+(import macros :only (->))
+
+;; Number of items of a proper list, or -1 for anything else (used at macro-expansion time only).
+(def- size-of (x)
+  (cond ((null x) 0)
+        ((pairp x) (let ((n (size-of (cdr x)))) (if (fx< n 0) -1 (fx+ n 1))))
+        (t -1)))
+
+;; Test that expression e has the value want: nil, exactly t, or anything that is not nil for :some.
+(def- claim (e want)
+  (cond ((null want) `(null ,e)) ((eq want t) `(equal ,e t)) ((eq want ':some) `(not (null ,e)))
+        ((fixnump want) `(fx= ,e ,want)) (t `(equal ,e ,want))))
+
+;; Read field k of the result e of the given kind. An :add result is the pair of a set and whether
+;; the name was there, or an error code; its other fields are those of the set.
+;; error code; its other fields are those of the set.
+(defmacro field (kind k e)
+  (let* ((set (if (eq kind ':add) `(car ,e) e))
+         (sync `(sy/syncresult-state ,e))
+         (vec `(vc/vecresult-state ,e))
+         (code (assoc k (case kind
+                 ((:obs :add) `((:dup (cdr ,e)) (:err (cdr ,e))
+                                (:count (aux/obs-set-count ,set)) (:cap (aux/obsset-cap ,set))
+                                (:ht-cap (aux/obsset-ht-cap ,set))
+                                (:items (aux/obsset-items ,set))))
+                 ((:frame) `((:is ,e) (:len (len ,e))
+                             (:lsn (sy/syncframe-lsn ,e))
+                             (:bytes (sy/syncframe-bytes ,e))
+                             (:flush (sy/syncframe-flush ,e))))
+                 ((:sync) `((:status (sy/syncresult-status ,e))
+                            (:out-len (sy/syncresult-out-len ,e))
+                            (:pending (sy/syncstate-pending ,sync))
+                            (:appended (sy/syncstate-appended-lsn ,sync))
+                            (:flushed (sy/syncstate-flushed-lsn ,sync))
+                            (:log (sy/syncstate-active-log-seq ,sync))
+                            (:next-log (sy/syncstate-next-log-seq ,sync))
+                            (:offset (sy/syncstate-active-log-offset ,sync))))
+                 ((:vec) `((:status (vc/vecresult-status ,e)) (:live (vc/vecresult-live ,e))
+                           (:shards (vc/vecresult-shards ,e))
+                           (:mapped (len (vc/vecstate-mapped ,vec)))
+                           (:heap (len (vc/vecstate-heap ,vec)))
+                           (:retained (vc/vecstate-heap-retained ,vec))
+                           (:tok (vc/vecmapped-tok (car (vc/vecstate-mapped ,vec))))
+                           (:bytes (vc/vecheapentry-bytes (car (vc/vecstate-heap ,vec))))
+                           (:reserved (vc/vecstate-shell-reserved ,vec))
+                           (:seq (vc/vecstate-import-seq ,vec))
+                           (:bind (vc/pendingbind-name (vc/vecstate-pending-bind ,vec)))
+                           (:lifecycle (vc/vecstate-lifecycle ,vec))
+                           (:poisoned (vc/vecstate-store-poisoned ,vec))))
+                 (else (error "checks: unknown kind of fields"))))))
+    (if code (nth 1 code) (error (cat "checks: unknown field " (str k))))))
+
+;; Claims about the fields of e in xs = (field want ...).
+(def- field-claims (kind e xs)
+  (cond ((null xs) nil)
+        ((pairp (cdr xs))
+         (cons (claim (list 'field kind (car xs) e) (nth 1 xs)) (field-claims kind e (cddr xs))))
+        (t (error "checks: a field needs a want"))))
+
+;; Claims of one row: (e field want ...) for a kind of fields, otherwise (arg ... want) for a function.
+(def- row-claims (head row)
+  (cond ((fx< (size-of row) 2) (error "checks: a row must be a proper list with a want"))
+        ((equal (sub (str head) 0 1) ":") (field-claims head (car row) (cdr row)))
+        (t (let ((r (reverse row))) (list (claim (cons head (reverse (cdr r))) (car r)))))))
+
+;; Claims of the rows of head and then of groups, in source order.
+(def- group-claims (head rows groups)
+  (cond ((pairp rows) (append (row-claims head (car rows)) (group-claims head (cdr rows) groups)))
+        ((null groups) nil)
+        ((and (fx> (size-of (car groups)) 1) (symbolp (car (car groups))) (car (car groups)))
+         (group-claims (car (car groups)) (cdr (car groups)) (cdr groups)))
+        (t (error "checks: a group must be (function-or-kind row ...)"))))
+
+;; (checks group ...): true iff every claim holds, tested in source order. A group is (function (arg ... want) ...), or
+;; (kind (e field want ...) ...) for a kind and its fields above. See claim for the wants.
+(defmacro checks (&rest groups)
+  (if (fx> (size-of groups) 0)
+    `(and ,@(group-claims nil nil groups))
+    (error "checks: expected at least one group")))
 
 ;; Add distinct observer names in numeric order.
 (def- obs-fill ((s aux/ObsSet) (i i64) (n i64)) -> aux/ObsSet
@@ -19,6 +98,10 @@
 ;; Quarantine entries for names q0 onward.
 (def- quar-fill ((t aux/QuarTable) (i i64) (n i64)) -> aux/QuarTable
   (if (fx>= i n) t (quar-fill (aux/unmap-quarantine-mark t (cat "q" (str i)) "0123456789abcdef") (fx+ i 1) n)))
+
+;; 1 if the table blocks that edition of the name, 0 if not, and -1 if there is no table.
+(def- blocked ((q (? aux/QuarTable)) (name (? str)) (ed (? str))) -> i64
+  (cond ((null q) -1) ((aux/unmap-quarantine-is-edition-blocked q name ed) 1) (t 0)))
 
 ;; ADMR framing, status tables, cursor bounds, the observer set, and quarantine.
 (def- g-obs () -> bool
@@ -40,79 +123,50 @@
          (q-long2 (aux/unmap-quarantine-mark q-long (fx/rep 97 241) (fx/rep 98 17)))
          (state (aux/make-quarstate (aux/quar-table-new) (aux/quar-table-new) (aux/quar-table-new)))
          (own (aux/db-mark-unmap-quar state (aux/make-quarhandle "db" "0123456789abcdef" t)))
-         (fb (aux/db-mark-unmap-quar state (aux/make-quarhandle "db" "0123456789abcdef" nil))))
-    (and
+         (fb (aux/db-mark-unmap-quar state (aux/make-quarhandle "db" "0123456789abcdef" nil)))
+         (prefix (cat (fx/mv-list 2) (nested-list 2)))
+         (seeded (aux/make-obsset (list nul-name "b") 64 128))
+         (duplicate (aux/obs-set-add seeded "a")))
+    (checks
       ;; The header check is framing only, so an unknown status still parses.
-      (not (null (aux/aux-parse-admr-header (fx/admr 999999 (fx/rep 0 3)))))
-      (null (aux/aux-parse-admr-header bad-crc))
-      (null (aux/aux-parse-admr-header (sub reply 0 20)))
-      (null (aux/aux-parse-admr-header (fx/frame "ADMQ" 0 (bytes-byte 0))))
-      (fx= (aux/aux-map-admr-status 914) -6)
-      (fx= (aux/aux-map-admr-status 110) -10)
-      (fx= (aux/aux-map-admr-status 999) -2)
-      (fx= (aux/aux-map-admr-status 515) -10)
-      (fx= (aux/aux-map-vec-status 908) -3)
-      (fx= (aux/aux-map-vec-status 106) -1)
-      (fx= (aux/aux-map-abi-err -15) -16)
-      (fx= (aux/aux-next-pow2-cap 0 2 128 536870912) 128)
-      (fx= (aux/aux-next-pow2-cap 128 130 128 536870912) 256)
-      (fx= (aux/aux-next-pow2-cap 300 400 8 448) 448)
-      (fx= (aux/aux-next-pow2-cap 0 449 8 448) -1)
+      (aux/aux-parse-admr-header ((fx/admr 999999 (fx/rep 0 3)) :some) (bad-crc nil)
+                                 ((sub reply 0 20) nil)
+                                 ((fx/frame "ADMQ" 0 (bytes-byte 0)) nil))
+      (aux/aux-map-admr-status (914 -6) (110 -10) (999 -2) (515 -10))
+      (aux/aux-map-vec-status (908 -3) (106 -1))
+      (aux/aux-map-abi-err (-15 -16))
+      (aux/aux-next-pow2-cap (0 2 128 536870912 128) (128 130 128 536870912 256)
+                             (300 400 8 448 448) (0 449 8 448 -1))
       ;; Sixteen nonempty lists skip, the seventeenth does not, and an empty list is free.
-      (fx> (aux/aux-mv-skip (nested-list 16) 0) 0)
-      (fx= (aux/aux-mv-skip (nested-list 17) 0) -1)
-      (fx= (aux/aux-mv-skip (cat (fx/mv-list 0) "x") 0) 5)
-      (fx= (aux/aux-mv-skip (bytes-byte 8) 0) -1)
-      ;; A sibling after a nested list must be checked before returning the outer offset.
-      (let ((prefix (cat (fx/mv-list 2) (nested-list 2))))
-        (and (fx= (aux/aux-mv-skip (cat prefix (bytes-byte 0)) 0) (fx+ (len prefix) 1))
-             (fx= (aux/aux-mv-skip (cat prefix (bytes-byte 8)) 0) -1)))
+      (fx> ((aux/aux-mv-skip (nested-list 16) 0) 0 t))
+      (aux/aux-mv-skip ((nested-list 17) 0 -1) ((cat (fx/mv-list 0) "x") 0 5) ((bytes-byte 8) 0 -1)
+                       ;; A sibling after a nested list must be checked before returning the outer offset.
+                       ((cat prefix (bytes-byte 0)) 0 (fx+ (len prefix) 1))
+                       ((cat prefix (bytes-byte 8)) 0 -1))
       ;; Growth happens before the duplicate probe at 64 names.
-      (fx= (aux/obs-set-count full) 64)
-      (fx= (aux/obsset-cap full) 64)
-      (fx= (aux/obsset-ht-cap full) 128)
-      (cdr dup)
-      (fx= (aux/obs-set-count (car dup)) 64)
-      (fx= (aux/obsset-cap (car dup)) 64)
-      (fx= (aux/obsset-ht-cap (car dup)) 256)
-      (cdr (aux/obs-set-add full nil))
-      (cdr (aux/obs-set-add full ""))
-      (cdr (aux/obs-set-add full (fx/rep 97 64)))
-      (fx= (aux/obs-set-count (car nul-twice)) 2)
-      (equal (aux/obsset-items nul-reindexed) (list "a" "a"))
-      (fx= (aux/obs-set-count (car (aux/obs-set-add nul-reindexed "a"))) 2)
-      (let* ((seeded (aux/make-obsset (list nul-name "b") 64 128))
-             (duplicate (aux/obs-set-add seeded "a")))
-        (and (cdr duplicate) (equal (aux/obsset-items (car duplicate)) (list "a" "b"))
-             (fx= (aux/obs-set-count (car duplicate)) 2)
-             (fx= (aux/obsset-cap seeded) 64)
-             (fx= (aux/obsset-ht-cap seeded) 128)))
-      (fx= (aux/obs-set-count (aux/obs-set-free full)) 0)
-      (fx= (aux/obs-set-count (aux/obs-set-reindex full)) 64)
-      (fx= (cdr strict) 0)
-      (fx= (aux/obs-set-count (car strict)) 2)
-      (fx= (cdr loose) 0)
-      (fx= (aux/obs-set-count (car loose)) 1)
-      (fx= (cdr malformed) -2)
-      (fx= (cdr (aux/obs-set-add-mv-list (aux/obs-set-new) (fx/mv-span 6 "x") 0 1 nil)) 0)
-      (fx= (cdr (aux/obs-set-add-mv-list full list-body 0 -3 t)) 0)
+      (:obs (full :count 64 :cap 64 :ht-cap 128))
+      (:add (dup :dup t :count 64 :cap 64 :ht-cap 256) ((aux/obs-set-add full nil) :dup t)
+            ((aux/obs-set-add full "") :dup t)
+            ((aux/obs-set-add full (fx/rep 97 64)) :dup t) (nul-twice :count 2))
+      (:obs (nul-reindexed :items (list "a" "a")))
+      (:add ((aux/obs-set-add nul-reindexed "a") :count 2)
+            (duplicate :dup t :items (list "a" "b") :count 2))
+      (:obs (seeded :cap 64 :ht-cap 128) ((aux/obs-set-free full) :count 0)
+            ((aux/obs-set-reindex full) :count 64))
+      (:add (strict :err 0 :count 2) (loose :err 0 :count 1) (malformed :err -2)
+            ((aux/obs-set-add-mv-list (aux/obs-set-new) (fx/mv-span 6 "x") 0 1 nil) :err 0)
+            ((aux/obs-set-add-mv-list full list-body 0 -3 t) :err 0))
       ;; Overflow latches and then blocks names the table never held.
-      (not (aux/quartable-overflow q64))
-      (aux/quartable-overflow q-over)
-      (aux/unmap-quarantine-is-edition-blocked q-over "never-seen" "0123456789abcdef")
-      (fx= (len (aux/quartable-entries q-long)) 1)
-      (fx= (len (aux/quartable-entries q-long2)) 2)
-      (fx= (len (car (car (aux/quartable-entries q-long)))) 240)
-      (not (aux/unmap-quarantine-is-edition-blocked q64 "q3" ""))
-      (not (aux/unmap-quarantine-is-edition-blocked q64 nil nil))
-      (aux/unmap-quarantine-is-edition-blocked q64 "q3" nil)
-      (not (aux/unmap-quarantine-is-edition-blocked q64 "q3" "fedcba9876543210"))
-      (fx= (len (aux/quartable-entries (aux/unmap-quarantine-mark q64 "" "x"))) 64)
-      (aux/unmap-quarantine-is-edition-blocked (aux/quarstate-process own) "db" nil)
-      (let ((x (aux/quarstate-store own))) (and (not (null x)) (aux/unmap-quarantine-is-edition-blocked x "db" nil)))
-      (let ((x (aux/quarstate-fallback own))) (and (not (null x)) (not (aux/unmap-quarantine-is-edition-blocked x "db" nil))))
-      (let ((x (aux/quarstate-fallback fb))) (and (not (null x)) (aux/unmap-quarantine-is-edition-blocked x "db" nil)))
-      (fx= (len (aux/quartable-entries (aux/quarstate-process (aux/db-mark-unmap-quar state nil)))) 0))))
+      (aux/quartable-overflow (q64 nil) (q-over t))
+      (blocked (q-over "never-seen" "0123456789abcdef" 1))
+      (len ((aux/quartable-entries q-long) 1) ((aux/quartable-entries q-long2) 2)
+           ((car (car (aux/quartable-entries q-long))) 240))
+      (blocked (q64 "q3" "" 0) (q64 nil nil 0) (q64 "q3" nil 1) (q64 "q3" "fedcba9876543210" 0))
+      (len ((aux/quartable-entries (aux/unmap-quarantine-mark q64 "" "x")) 64))
+      (blocked ((aux/quarstate-process own) "db" nil 1) ((aux/quarstate-store own) "db" nil 1)
+               ((aux/quarstate-fallback own) "db" nil 0) ((aux/quarstate-fallback fb) "db" nil 1))
+      (len ((aux/quartable-entries (aux/quarstate-process (aux/db-mark-unmap-quar state nil)))
+            0)))))
 
 ;; n nonempty lists around one null.
 (def- nested-list ((n i64)) -> str
@@ -131,34 +185,26 @@
                   (or (store-byte-p c) (fx= c 46) (fx= c 58)))
            (bridge-bytes (fx+ c 1)))))
 
+;; A hint callback for requests that must not reach it.
+(def- no-hint ((_s str) (_q str) (_g i64)) -> i64 (error "hint must not fire"))
+
 ;; Store ids, query tags, and hint emission.
 (def- g-bridge () -> bool
-  (and (bridge-bytes 1)
-       (fx= (br/bridge-validate-store-id nil) -1)
-       (fx= (br/bridge-validate-store-id "") -1)
-       (fx= (br/bridge-validate-store-id (fx/rep 97 64)) 0)
-       (fx= (br/bridge-validate-store-id (fx/rep 97 65)) -1)
-       (fx= (br/bridge-validate-store-id (cat "caf" (cat (bytes-byte 195) (bytes-byte 169)))) -1)
-       (fx= (br/bridge-validate-store-id (cat "ok" (cat (bytes-byte 0) "///"))) 0)
-       (br/bridge-query-tag-valid-p ".a:b_c-d.")
-       (not (br/bridge-query-tag-valid-p "a..b"))
-       (not (br/bridge-query-tag-valid-p ".."))
-       (br/bridge-query-tag-valid-p (fx/rep 97 64))
-       (not (br/bridge-query-tag-valid-p (fx/rep 97 65)))
-       (not (br/bridge-query-tag-valid-p nil))
-       (fx= (br/bridge-emit-hint "store-1" "q:1" 42 nil) 0)
-       (fx= (br/bridge-emit-hint "store-1" "q:1" 42
-                                 (lambda ((s str) (q str) (g i64)) -> i64
-                                   (if (and (equal s "store-1") (equal q "q:1") (fx= g 42))
-                                     0
-                                     (error "hint arguments changed"))))
-            0)
-       (fx= (br/bridge-emit-hint "bad/id" "q" 1
-                                 (lambda ((_s str) (_q str) (_g i64)) -> i64 (error "hint must not fire")))
-            -1)
-       (fx= (br/bridge-emit-hint "ok" "a..b" 1
-                                 (lambda ((_s str) (_q str) (_g i64)) -> i64 (error "hint must not fire")))
-            -1)))
+  (checks
+    (bridge-bytes (1 t))
+    (br/bridge-validate-store-id (nil -1) ("" -1) ((fx/rep 97 64) 0) ((fx/rep 97 65) -1)
+                                 ((cat "caf" (cat (bytes-byte 195) (bytes-byte 169))) -1)
+                                 ((cat "ok" (cat (bytes-byte 0) "///")) 0))
+    (br/bridge-query-tag-valid-p (".a:b_c-d." t) ("a..b" nil) (".." nil) ((fx/rep 97 64) t)
+                                 ((fx/rep 97 65) nil) (nil nil))
+    (br/bridge-emit-hint ("store-1" "q:1" 42 nil 0)
+                         ("store-1" "q:1" 42
+                          (lambda ((s str) (q str) (g i64)) -> i64
+                            (if (and (equal s "store-1") (equal q "q:1") (fx= g 42))
+                              0
+                              (error "hint arguments changed")))
+                          0)
+                         ("bad/id" "q" 1 no-hint -1) ("ok" "a..b" 1 no-hint -1))))
 
 ;; One durable sync call with a present 4 KiB reply buffer.
 (def- sync-call ((h (sy/SyncHost !pure)) (s sy/SyncState) (op i64)) -> sy/SyncResult
@@ -167,6 +213,9 @@
 ;; A host that answers the main request with reply and notifications by status.
 (def- sync-with ((reply str) (persisted i64) (flushed i64)) -> (sy/SyncHost !pure)
   (sy/synchost-with-send-engine (fx/sync-host) (fx/sync-sender reply persisted flushed)))
+
+;; A successful reply carrying one log frame at LSN 11.
+(def- reply-11 ((flush bool)) -> str (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) flush)))
 
 ;; Framing, builders, parsing, prechecks, delivery, and the persistence order.
 (def- g-sync () -> bool
@@ -205,94 +254,69 @@
                                    (loss-host 5 10)
                                    (lambda ((_a i64) (_b i64) (_c str)) -> i64 -16))
                                  appended-state 51))
-         (flush-call (sync-call (sync-with (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)) 0 0) appended-state 51))
+         (flush-call (sync-call (sync-with (reply-11 t) 0 0) appended-state 51))
          (flush-fail (sync-call (sy/synchost-with-flush-log
                                   (sy/synchost-with-send-engine (loss-host 5 11)
-                                                                (fx/sync-sender (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)) 0 0))
+                                    (fx/sync-sender (reply-11 t) 0 0))
                                   (lambda ((_seq i64)) -> (pair i64 i64) (cons -16 0)))
                                 appended-state 51))
-         (full (sync-call (sync-with (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) nil)) 0 0)
+         (full (sync-call (sync-with (reply-11 nil) 0 0)
                           (sy/syncstate-with-dur-mode appended-state 2) 51))
-         (none (sync-call (sync-with (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)) 0 0)
+         (none (sync-call (sync-with (reply-11 t) 0 0)
                           (sy/syncstate-with-dur-mode appended-state 0) 51))
-         (persisted-bad (sync-call (sync-with (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)) 110 0) appended-state 51))
-         (flushed-bad (sync-call (sync-with (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) t)) 0 914) appended-state 51))
+         (persisted-bad (sync-call (sync-with (reply-11 t) 110 0) appended-state 51))
+         (flushed-bad (sync-call (sync-with (reply-11 t) 0 914) appended-state 51))
          (sealed (sy/syncstate-with-sealed s t))
-         (sealed-frame (fx/log-frame 5))
-         (sealed-group (sync-call (sync-with (fx/admr 0 (fx/group-body 5 sealed-frame nil)) 0 0) sealed 48))
-         (sealed-bad (sync-call (sync-with (fx/admr 0 (fx/group-body 5 "short" nil)) 0 0) sealed 48)))
-    (and
+         (sealed-group (sync-call (sync-with (fx/admr 0 (fx/group-body 5 (fx/log-frame 5) nil)) 0 0)
+                                  sealed 48))
+         (sealed-bad (sync-call (sync-with (fx/admr 0 (fx/group-body 5 "short" nil)) 0 0)
+                                sealed 48))
+         (precheck (lambda ((x (? sy/SyncState)) (req (? str)) (out bool)) -> i64
+                     (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) x req 10 out))))
+         (plain (lambda ((x sy/SyncState) (op i64)) -> i64
+                  (sy/syncresult-status (sync-call (fx/sync-host) x op)))))
+    (checks
       ;; Exact builders and their shared 16 MiB bound.
-      (not (null step))
-      (fx= (bytes-u32-at step 12) 51)
-      (fx= (len step) 70)
-      (not (null pass))
-      (fx= (bytes-u32-at pass 12) 50)
-      (null (sy/sync-pass-request (fx/rep 97 16777169) 1 1))
-      (null (sy/sync-step-request 0 (fx/rep 97 16777154) "x" 1 1))
-      (fx= (len (sy/sync-admr-status-reply 914)) 21)
-      (not (null parsed))
-      (fx= (sy/syncframe-lsn parsed) 8)
-      (equal (sy/syncframe-bytes parsed) "abc")
-      (sy/syncframe-flush parsed)
-      (not (null grouped))
-      (fx= (sy/syncframe-lsn grouped) 6)
-      (null (sy/sync-parse-response (fx/group-body 6 "xy" nil) 1))
-      (null (sy/sync-parse-response (fx/sync-body 6 "xy" nil) 2))
+      (:frame (step :is :some))
+      (bytes-u32-at (step 12 51))
+      (:frame (step :len 70) (pass :is :some))
+      (bytes-u32-at (pass 12 50))
+      (sy/sync-pass-request ((fx/rep 97 16777169) 1 1 nil))
+      (sy/sync-step-request (0 (fx/rep 97 16777154) "x" 1 1 nil))
+      (:frame ((sy/sync-admr-status-reply 914) :len 21)
+              (parsed :is :some :lsn 8 :bytes "abc" :flush t)
+              (grouped :is :some :lsn 6))
+      (sy/sync-parse-response ((fx/group-body 6 "xy" nil) 1 nil) ((fx/sync-body 6 "xy" nil) 2 nil))
       ;; Prechecks come before opcode, liveness, and any engine call.
-      (fx= (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) nil (fx/sync-req 51) 10 t)) -1)
-      (fx= (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) s nil 10 t)) -1)
-      (fx= (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) s (fx/sync-req 51) 10 nil)) -1)
-      (fx= (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) s (sub (fx/sync-req 51) 0 20) 10 t)) -1)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) (sy/syncstate-with-direct-owner s nil) 99)) -5)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) s 47)) -1)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) s 53)) -1)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) (sy/syncstate-with-lifecycle s 5) 51)) -13)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) (sy/syncstate-with-engine-handle s 0) 51)) -12)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) sealed 50)) -17)
-      (fx= (sy/syncresult-status (sync-call (fx/sync-host) sealed 51)) -17)
-      ;; Materialization can deliver its own canonical ADMR, and bad CRC skips it.
-      (fx= (sy/syncresult-status mat-914) 0)
-      (fx= (sy/syncresult-out-len mat-914) 21)
-      (fx= (sy/syncresult-status mat-fail) -16)
-      (fx= (sy/syncresult-status bad-crc) 0)
-      ;; Ordinary delivery, no-ops, abort, engine status, and malformed success.
-      (fx= (sy/syncresult-status ok-call) 0)
-      (fx= (sy/syncstate-appended-lsn (sy/syncresult-state ok-call)) 5)
-      (fx= (sy/syncresult-status noop) 0)
-      (fx= (sy/syncstate-appended-lsn (sy/syncresult-state noop)) 0)
-      (fx= (sy/syncresult-status empty-frame) 0)
-      (fx= (sy/syncresult-status abort) 0)
-      (fx= (sy/syncresult-status status) 0)
-      (fx= (sy/syncresult-status bad-body) -2)
-      (fx= (sy/syncresult-status short) -11)
-      (fx> (sy/syncresult-out-len short) 10)
-      (not (null (sy/syncstate-pending (sy/syncresult-state short))))
-      (fx= (sy/syncresult-status short-oom) -11)
-      (null (sy/syncstate-pending (sy/syncresult-state short-oom)))
-      (fx= (sy/syncresult-out-len short-oom) (sy/syncresult-out-len short))
-      ;; Append, persisted, flush, flushed, in that order and with exact loss intervals.
-      (fx= (sy/syncresult-status append-fail) -16)
-      (fx= (sy/syncstate-appended-lsn (sy/syncresult-state append-fail)) 10)
-      (fx= (sy/syncresult-status flush-call) 0)
-      (fx= (sy/syncstate-flushed-lsn (sy/syncresult-state flush-call)) 11)
-      (fx= (sy/syncresult-status flush-fail) -15)
-      (fx= (sy/syncresult-status full) 0)
-      (fx= (sy/syncstate-flushed-lsn (sy/syncresult-state full)) 11)
-      (fx= (sy/syncstate-flushed-lsn (sy/syncresult-state none)) 4)
-      (fx= (sy/syncresult-status persisted-bad) -10)
-      (fx= (sy/syncresult-status flushed-bad) -6)
-      (fx= (sy/syncstate-flushed-lsn (sy/syncresult-state flushed-bad)) 4)
-      (fx= (sy/syncresult-status
-             (sync-call (sy/synchost-with-send-engine
-                          (fx/sync-host) (lambda ((_s sy/SyncState) (_r str)) -> (pair i64 str) (cons -14 "")))
-                        s 51))
-           -14)
-      (fx= (sy/syncresult-status (sync-call (mat-host -10 110) deferred 51)) 0)
-      ;; A sealed group frame goes through the hook; a bad length word never reaches it.
-      (fx= (sy/syncresult-status sealed-group) 0)
-      (fx= (sy/syncstate-active-log-offset (sy/syncresult-state sealed-group)) 48)
-      (fx= (sy/syncresult-status sealed-bad) -2))))
+      (precheck (nil (fx/sync-req 51) t -1) (s nil t -1) (s (fx/sync-req 51) nil -1)
+                (s (sub (fx/sync-req 51) 0 20) t -1))
+      (plain ((sy/syncstate-with-direct-owner s nil) 99 -5) (s 47 -1) (s 53 -1)
+             ((sy/syncstate-with-lifecycle s 5) 51 -13)
+             ((sy/syncstate-with-engine-handle s 0) 51 -12) (sealed 50 -17) (sealed 51 -17))
+      (:sync
+        ;; Materialization can deliver its own canonical ADMR, and bad CRC skips it.
+        (mat-914 :status 0 :out-len 21) (mat-fail :status -16) (bad-crc :status 0)
+        ;; Ordinary delivery, no-ops, abort, engine status, and malformed success.
+        (ok-call :status 0 :appended 5) (noop :status 0 :appended 0) (empty-frame :status 0)
+        (abort :status 0)
+        (status :status 0) (bad-body :status -2) (short :status -11))
+      (fx> ((sy/syncresult-out-len short) 10 t))
+      (:sync
+        (short :pending :some)
+        (short-oom :status -11 :pending nil :out-len (sy/syncresult-out-len short))
+        ;; Append, persisted, flush, flushed, in that order and with exact loss intervals.
+        (append-fail :status -16 :appended 10) (flush-call :status 0 :flushed 11)
+        (flush-fail :status -15)
+        (full :status 0 :flushed 11) (none :flushed 4) (persisted-bad :status -10)
+        (flushed-bad :status -6 :flushed 4)
+        ((sync-call (sy/synchost-with-send-engine
+                      (fx/sync-host)
+                      (lambda ((_s sy/SyncState) (_r str)) -> (pair i64 str) (cons -14 "")))
+                    s 51)
+         :status -14)
+        ((sync-call (mat-host -10 110) deferred 51) :status 0)
+        ;; A sealed group frame goes through the hook; a bad length word never reaches it.
+        (sealed-group :status 0 :offset 48) (sealed-bad :status -2)))))
 
 ;; Storage-full rotation: one retry, fatal replacement, quiet delivery, and no second try.
 (def- g-sync-rotate () -> bool
@@ -300,43 +324,34 @@
          (sized (lambda ((h (sy/SyncHost !pure)) (n i64)) -> (sy/SyncHost !pure)
                   (sy/synchost-with-file-size h (lambda ((_name str)) -> (? i64) n))))
          (retry-send (lambda ((x sy/SyncState) (req str)) -> (pair i64 str)
-                       (if (or (fx= (bytes-u32-at req 12) 64) (fx= (bytes-u32-at req 12) 65)
-                               (fx= (bytes-u32-at req 12) 66))
-                         (cons 0 (fx/admr-null 0))
-                         (cons 0 (if (fx= (sy/syncstate-active-log-seq x) 1)
-                                   (fx/admr-null 109)
-                                   (fx/admr 0 (if (fx= (bytes-u32-at req 12) 49) (fx/group-body 7 (fx/log-frame 7) nil) (fx/sync-body 7 (fx/log-frame 7) nil))))))))
+                       (fx/sync-answer
+                         (cond ((fx= (sy/syncstate-active-log-seq x) 1) (fx/admr-null 109))
+                               ((fx= (bytes-u32-at req 12) 49)
+                                (fx/admr 0 (fx/group-body 7 (fx/log-frame 7) nil)))
+                               (t (fx/admr 0 (fx/sync-body 7 (fx/log-frame 7) nil))))
+                         0 0 req)))
+         (storage-full (sync-with (fx/admr-null 109) 0 0))
          (retry (sync-call (sized (sy/synchost-with-send-engine (fx/sync-host) retry-send) 8388608) s 51))
-         (small (sync-call (sized (sync-with (fx/admr-null 109) 0 0) 8388607) s 51))
-         (again (sync-call (sized (sync-with (fx/admr-null 109) 0 0) 8388608) s 51))
+         (small (sync-call (sized storage-full 8388607) s 51))
+         (again (sync-call (sized storage-full 8388608) s 51))
          (rotate-status (lambda ((st i64)) -> (sy/SyncHost !pure)
                           (sized (sy/synchost-with-rotate
-                                   (sync-with (fx/admr-null 109) 0 0)
+                                   storage-full
                                    (lambda ((x sy/SyncState) (_seq i64)) -> (pair sy/SyncState i64)
                                      (cons x st)))
                                  8388608)))
          (fatal (sync-call (rotate-status -6) s 51))
          (quiet (sync-call (rotate-status -11) s 51))
          (positive (sync-call (rotate-status 3) s 51))
-         (unwritable (sync-call (sized (sync-with (fx/admr-null 109) 0 0) 8388608)
-                                (sy/syncstate-with-writable s nil) 51))
+         (unwritable (sync-call (sized storage-full 8388608) (sy/syncstate-with-writable s nil) 51))
          (sealed-big (sy/syncstate-with-active-log-offset (sy/syncstate-with-sealed s t) 8388608))
          (sealed-retry (sync-call (sy/synchost-with-send-engine (fx/sync-host) retry-send) sealed-big 49)))
-    (and (fx= (sy/syncresult-status retry) 0)
-         (fx= (sy/syncstate-active-log-seq (sy/syncresult-state retry)) 2)
-         (fx= (sy/syncstate-next-log-seq (sy/syncresult-state retry)) 3)
-         (fx= (sy/syncstate-appended-lsn (sy/syncresult-state retry)) 7)
-         (fx= (sy/syncresult-status small) 0)
-         (fx= (sy/syncstate-active-log-seq (sy/syncresult-state small)) 1)
-         ;; The second 109 is delivered, because rotation already had its chance.
-         (fx= (sy/syncresult-status again) 0)
-         (fx= (sy/syncstate-active-log-seq (sy/syncresult-state again)) 2)
-         (fx= (sy/syncresult-status fatal) -6)
-         (fx= (sy/syncstate-next-log-seq (sy/syncresult-state fatal)) 3)
-         (fx= (sy/syncresult-status quiet) 0)
-         (fx= (sy/syncresult-status positive) -1)
-         (fx= (sy/syncstate-active-log-seq (sy/syncresult-state unwritable)) 1)
-         (fx= (sy/syncstate-active-log-seq (sy/syncresult-state sealed-retry)) 2))))
+    (checks
+      (:sync (retry :status 0 :log 2 :next-log 3 :appended 7) (small :status 0 :log 1)
+             ;; The second 109 is delivered, because rotation already had its chance.
+             (again :status 0 :log 2) (fatal :status -6 :next-log 3) (quiet :status 0)
+             (positive :status -1)
+             (unwritable :log 1) (sealed-retry :log 2)))))
 
 ;; Heap rows for shards 1 through n.
 (def- heap-rows ((i i64) (n i64)) -> (list vc/VecHeapEntry)
@@ -353,37 +368,28 @@
          (spent (vc/vec-consume-pending-bind pending 77 7 meta))
          (s (vc/vec-state-new))
          (full (vc/vecstate-with-heap-cap (vc/vecstate-with-heap s (heap-rows 1 448)) 448))
-         (grown (vc/vec-heap-prepare s 3 nil)))
-    (and (not (null meta))
-         (fx= (len meta) 50)
-         (fx= (bytes-u32-at meta 0) 7)
-         (fx= (bytes-u32-at meta 8) 3)
-         (fx= (bytes-u32-at meta 16) 2)
-         (fx= (bytes-u32-at meta 24) 100)
-         (fx= (bytes-u32-at meta 32) 3)
-         (equal (sub meta 36 50) "vec-import-0-3")
-         (null (vc/vec-encode-meta 35 7 3 2 100 0 "x"))
-         (null (vc/vec-encode-meta 65537 7 3 2 100 0 "x"))
-         (null (vc/vec-encode-meta 36 7 3 2 100 0 "x"))
-         (not (null (vc/vec-encode-meta 36 7 3 2 100 0 "")))
-         (null (vc/vec-encode-meta 64 7 3 2 100 0 nil))
-         (fx= (cdr spent) 1)
-         (null (vc/pendingbind-name (car spent)))
-         (fx= (vc/pendingbind-tok (car spent)) 77)
-         (fx= (cdr (vc/vec-consume-pending-bind (car spent) 77 7 meta)) 0)
-         (fx= (cdr (vc/vec-consume-pending-bind pending 78 7 meta)) 0)
-         (fx= (cdr (vc/vec-consume-pending-bind pending 77 8 meta)) 0)
-         (fx= (cdr (vc/vec-consume-pending-bind pending 77 7 (sub meta 0 36))) 0)
-         (fx= (cdr (vc/vec-consume-pending-bind pending 77 7 nil)) 0)
-         (fx= (vc/vec-bind-incarnation-reply t 0 0) 1)
-         (fx= (vc/vec-bind-incarnation-reply t 0 -15) 0)
-         (fx= (vc/vec-bind-incarnation-reply nil 0 -4) 0)
-         (fx= (vc/vec-bind-incarnation-reply t -14 -15) -14)
-         (cdr grown)
-         (fx= (vc/vecstate-heap-cap (car grown)) 8)
-         (cdr (vc/vec-heap-prepare full 999 t))
-         (cdr (vc/vec-heap-prepare full 448 nil))
-         (not (cdr (vc/vec-heap-prepare full 449 nil))))))
+         (grown (vc/vec-heap-prepare s 3 nil))
+         (consumed (lambda ((p vc/PendingBind) (tok i64) (inc i64) (m (? str))) -> i64
+                     (cdr (vc/vec-consume-pending-bind p tok inc m)))))
+    (checks
+      (:frame (meta :is :some :len 50))
+      (bytes-u32-at (meta 0 7) (meta 8 3) (meta 16 2) (meta 24 100) (meta 32 3))
+      (sub (meta 36 50 "vec-import-0-3"))
+      (vc/vec-encode-meta (35 7 3 2 100 0 "x" nil) (65537 7 3 2 100 0 "x" nil)
+                          (36 7 3 2 100 0 "x" nil)
+                          (36 7 3 2 100 0 "" :some) (64 7 3 2 100 0 nil nil))
+      (cdr (spent 1))
+      (vc/pendingbind-name ((car spent) nil))
+      (vc/pendingbind-tok ((car spent) 77))
+      (consumed ((car spent) 77 7 meta 0) (pending 78 7 meta 0) (pending 77 8 meta 0)
+                (pending 77 7 (sub meta 0 36) 0)
+                (pending 77 7 nil 0))
+      (vc/vec-bind-incarnation-reply (t 0 0 1) (t 0 -15 0) (nil 0 -4 0) (t -14 -15 -14))
+      (cdr (grown t))
+      (vc/vecstate-heap-cap ((car grown) 8))
+      (cdr ((vc/vec-heap-prepare full 999 t) t)
+           ((vc/vec-heap-prepare full 448 nil) t)
+           ((vc/vec-heap-prepare full 449 nil) nil)))))
 
 ;; A reopen call with copy flags unless a scenario says otherwise.
 (def- reopen ((h (vc/VecHost !pure)) (s vc/VecState) (flags i64)) -> vc/VecResult
@@ -394,29 +400,25 @@
   (vc/vechost-with-vec-reopen-ext
     (fx/vec-host) (lambda ((_s vc/VecState) (_m str) (_t i64)) -> vc/VecEngineReply reply)))
 
+;; Replace the engine answer for rebuild, drop and heap import.
+(def- op-with ((reply vc/VecEngineReply)) -> (vc/VecHost !pure)
+  (vc/vechost-with-vec-op
+    (fx/vec-host)
+    (lambda ((_s vc/VecState) (_m i64) (_d i64) (_x str) (_h str)) -> vc/VecEngineReply reply)))
+
 ;; Replacement, heap accounting, and reopen preflights.
 (def- g-vec-reopen () -> bool
   (let* ((s (vc/vec-state-new))
          (mapped (reopen (fx/vec-host) s 0))
          (old-row (vc/make-vecmapped 1 "vec-import-9-3" "imp-9-3.admh" 3 80 55))
-         (with-old (vc/vecstate-with-heap-extra
-                     (vc/vecstate-with-heap-retained
-                       (vc/vecstate-with-heap-cap
-                         (vc/vecstate-with-heap
-                           (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped s (list old-row)) 8)
-                           (list (vc/make-vecheapentry 3 1000)))
-                         8)
-                       1000)
-                     1000))
+         (with-old (-> s (vc/vecstate-with-mapped (list old-row)) (vc/vecstate-with-mapped-cap 8)
+                       (vc/vecstate-with-heap (list (vc/make-vecheapentry 3 1000)))
+                       (vc/vecstate-with-heap-cap 8)
+                       (vc/vecstate-with-heap-retained 1000) (vc/vecstate-with-heap-extra 1000)))
          (replaced (reopen (ext-with (fx/vec-reply (fx/vec-receipt 6 1 "vec-import-9-3"))) with-old 0))
          (heap-state (vc/vecstate-with-mmap-active s nil))
          (heap (reopen (fx/vec-host) heap-state 0))
-         (empty-heap (reopen (vc/vechost-with-vec-op
-                               (fx/vec-host)
-                               (lambda ((_s vc/VecState) (_m i64) (_d i64) (_x str) (_h str))
-                                   -> vc/VecEngineReply
-                                 (fx/vec-reply (fx/vec-receipt 0 0 ""))))
-                             heap-state 0))
+         (empty-heap (reopen (op-with (fx/vec-reply (fx/vec-receipt 0 0 ""))) heap-state 0))
          (empty-map (reopen (ext-with (fx/vec-reply (fx/vec-receipt 0 0 ""))) s 0))
          (read-fail (reopen (vc/vechost-with-read-heap
                               (fx/vec-host) (lambda ((_f i64) (_n i64)) -> (? str) nil))
@@ -427,117 +429,79 @@
          (stage-fail (reopen (vc/vechost-with-open-and-stage
                                (fx/vec-host)
                                (lambda ((_s vc/VecState) (_p str) (_c bool) (_q i64) (_d i64))
-                                   -> vc/VecStage
+                                 -> vc/VecStage
                                  (vc/make-vecstage -3 -1 0 "")))
                              s 0))
          (sealed-copy (reopen (fx/vec-host) (vc/vecstate-with-sealed s t) 0))
          (sealed-place (reopen (fx/vec-host) (vc/vecstate-with-sealed s t) 1))
          (read-only (reopen (fx/vec-host) (vc/vecstate-with-writable s nil) 1))
-         (crowded (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped s (mapped-rows 1 448)) 448)))
-    (and (fx= (vc/vecresult-status mapped) 0)
-         (fx= (vc/vecresult-live mapped) 5)
-         (fx= (vc/vecresult-shards mapped) 1)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state mapped))) 1)
-         (fx= (vc/vecstate-import-seq (vc/vecresult-state mapped)) 1)
-         (null (vc/pendingbind-name (vc/vecstate-pending-bind (vc/vecresult-state mapped))))
-         ;; The new row is recorded, the heap row drops, and the old mapping retires.
-         (fx= (vc/vecresult-status replaced) 0)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state replaced))) 1)
-         (fx= (vc/vecmapped-tok (car (vc/vecstate-mapped (vc/vecresult-state replaced)))) 77)
-         (fx= (len (vc/vecstate-heap (vc/vecresult-state replaced))) 0)
-         (fx= (vc/vecstate-heap-retained (vc/vecresult-state replaced)) 0)
-         ;; Heap success keeps file plus 64 KiB and refunds only the file bytes.
-         (fx= (vc/vecresult-status heap) 0)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state heap)) 65636)
-         (fx= (vc/vecheapentry-bytes (car (vc/vecstate-heap (vc/vecresult-state heap)))) 65636)
-         (fx= (vc/vecresult-status empty-heap) 0)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state empty-heap)) 0)
-         (fx= (len (vc/vecstate-heap (vc/vecresult-state empty-heap))) 0)
-         (fx= (vc/vecresult-status empty-map) 0)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state empty-map))) 0)
-         (fx= (vc/vecresult-status read-fail) -16)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state read-fail)) 0)
-         (fx= (vc/vecresult-status alloc-fail) -11)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state alloc-fail)) 0)
-         (fx= (vc/vecresult-status too-big) -11)
-         (fx= (vc/vecresult-status
-                (reopen (vc/vechost-with-jetsam-available (fx/vec-host) (lambda () -> i64 1000))
-                        heap-state 0))
-              -11)
-         (fx= (vc/vecresult-status stage-fail) -3)
-         (fx= (vc/vecstate-import-seq (vc/vecresult-state stage-fail)) 1)
-         (fx= (vc/vecresult-status sealed-copy) -1)
-         (fx= (vc/vecresult-status sealed-place) 0)
-         (fx= (vc/vecresult-status read-only) 0)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) crowded 0)) -11)
-         (fx= (vc/vecresult-status (vc/db-vec-reopen-file (fx/vec-host) s 0 2 "x" 10 0)) -1)
-         (fx= (vc/vecresult-status (vc/db-vec-reopen-file (fx/vec-host) s 3 2 "" 10 0)) -1)
-         (fx= (vc/vecresult-status (vc/db-vec-reopen-file (fx/vec-host) s 3 2 "x" 0 0)) -1)
-         (fx= (vc/vecresult-status (vc/db-vec-reopen-file (fx/vec-host) s 3 2 "x" 10 4)) -1)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) (vc/vecstate-with-direct-owner s nil) 0)) -5)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) (vc/vecstate-with-profile-level s 2) 0)) -17)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) (vc/vecstate-with-lifecycle s 1) 0)) -13)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) (vc/vecstate-with-vec-api s nil) 0)) -12)
-         (fx= (vc/vecresult-status (reopen (fx/vec-host) (vc/vecstate-with-ckpt-publish s t) 0)) -20))))
+         (crowded (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped s (mapped-rows 1 448)) 448))
+         (plain (lambda ((x vc/VecState)) -> i64 (vc/vecresult-status (reopen (fx/vec-host) x 0))))
+         (preflight (lambda ((sid i64) (tid i64) (path str) (cap i64) (flags i64)) -> i64
+                      (vc/vecresult-status
+                        (vc/db-vec-reopen-file (fx/vec-host) s sid tid path cap flags)))))
+    (checks
+      (:vec
+        (mapped :status 0 :live 5 :shards 1 :mapped 1 :seq 1 :bind nil)
+        ;; The new row is recorded, the heap row drops, and the old mapping retires.
+        (replaced :status 0 :mapped 1 :tok 77 :heap 0 :retained 0)
+        ;; Heap success keeps file plus 64 KiB and refunds only the file bytes.
+        (heap :status 0 :reserved 65636 :bytes 65636) (empty-heap :status 0 :reserved 0 :heap 0)
+        (empty-map :status 0 :mapped 0) (read-fail :status -16 :reserved 0)
+        (alloc-fail :status -11 :reserved 0)
+        (too-big :status -11)
+        ((reopen (vc/vechost-with-jetsam-available (fx/vec-host) (lambda () -> i64 1000))
+                 heap-state 0)
+         :status -11)
+        (stage-fail :status -3 :seq 1) (sealed-copy :status -1) (sealed-place :status 0)
+        (read-only :status 0))
+      (plain (crowded -11))
+      (preflight (0 2 "x" 10 0 -1) (3 2 "" 10 0 -1) (3 2 "x" 0 0 -1) (3 2 "x" 10 4 -1))
+      (plain ((vc/vecstate-with-direct-owner s nil) -5) ((vc/vecstate-with-profile-level s 2) -17)
+             ((vc/vecstate-with-lifecycle s 1) -13) ((vc/vecstate-with-vec-api s nil) -12)
+             ((vc/vecstate-with-ckpt-publish s t) -20)))))
+
+;; h with a revoke that never confirms.
+(def- revoke-stuck ((h (vc/VecHost !pure))) -> (vc/VecHost !pure)
+  (vc/vechost-with-revoke h (lambda ((_t i64) (_w bool)) -> (pair i64 i64) (cons 0 -13))))
 
 ;; Address-space fallback, explicit aborts, traps, and unreadable receipts.
 (def- g-vec-failures () -> bool
   (let* ((s (vc/vec-state-new))
-         (va (reopen (vc/vechost-with-va-reserve (fx/vec-host)
-                                                 (lambda ((_n i64)) -> (pair i64 i64) (cons -1 0)))
+         (va (reopen (vc/vechost-with-va-reserve
+                       (fx/vec-host) (lambda ((_n i64)) -> (pair i64 i64) (cons -1 0)))
                      s 0))
-         (enomem (reopen (vc/vechost-with-mmap-file
-                           (fx/vec-host) (lambda ((_f i64) (_n i64)) -> (pair i64 i64) (cons 0 12)))
-                         s 0))
-         (eio (reopen (vc/vechost-with-mmap-file
-                        (fx/vec-host) (lambda ((_f i64) (_n i64)) -> (pair i64 i64) (cons 0 5)))
-                      s 0))
+         (mmap-errno (lambda ((errno i64)) -> vc/VecResult
+                       (reopen (vc/vechost-with-mmap-file
+                                 (fx/vec-host)
+                                 (lambda ((_f i64) (_n i64)) -> (pair i64 i64) (cons 0 errno)))
+                               s 0)))
+         (enomem (mmap-errno 12))
+         (eio (mmap-errno 5))
          (register (vc/vechost-with-register-ext
                      (fx/vec-host) (lambda ((_a i64) (_b i64) (_c i64) (_d i64)) -> i64 0)))
          (unmapped (reopen register s 0))
-         (quarantined (reopen (vc/vechost-with-munmap register
-                                                      (lambda ((_a i64) (_b i64)) -> bool nil))
+         (quarantined (reopen (vc/vechost-with-munmap
+                                register (lambda ((_a i64) (_b i64)) -> bool nil))
                               s 0))
          (abort (reopen (ext-with (fx/vec-reply (fx/admr-null 908))) s 0))
-         (abort-stuck (reopen (vc/vechost-with-revoke
-                                (ext-with (fx/vec-reply (fx/admr-null 908)))
-                                (lambda ((_t i64) (_w bool)) -> (pair i64 i64) (cons 0 -13)))
-                              s 0))
+         (abort-stuck (reopen (revoke-stuck (ext-with (fx/vec-reply (fx/admr-null 908)))) s 0))
          (abi (reopen (ext-with (vc/make-vecenginereply 0 t -15 nil "")) s 0))
          (trap (reopen (ext-with (vc/make-vecenginereply 0 t 0 t "")) s 0))
          (garbage (reopen (ext-with (vc/make-vecenginereply 0 t 10 nil (fx/rep 65 10))) s 0))
-         (rpc (reopen (ext-with (vc/make-vecenginereply -14 t -15 nil ""))
-                      s 0))
+         (rpc (reopen (ext-with (vc/make-vecenginereply -14 t -15 nil "")) s 0))
          (mismatch (reopen (ext-with (fx/vec-reply (fx/vec-receipt 5 1 "vec-import-9-3"))) s 0))
          (short-receipt (reopen (ext-with (fx/vec-reply (fx/admr 0 (cat (fx/mv-list 3) (fx/mv-int 5))))) s 0)))
-    (and
+    (checks
       ;; Only address-space trouble reaches the heap, and the heap answer is what counts.
-      (fx= (vc/vecresult-status va) 0)
-      (fx= (len (vc/vecstate-heap (vc/vecresult-state va))) 1)
-      (fx= (vc/vecresult-status enomem) 0)
-      (fx= (len (vc/vecstate-heap (vc/vecresult-state enomem))) 1)
-      (fx= (vc/vecresult-status eio) -16)
-      (fx= (vc/vecresult-status unmapped) 0)
-      (fx= (vc/vecresult-status quarantined) -21)
-      (fx= (len (vc/vecstate-heap (vc/vecresult-state quarantined))) 0)
-      ;; An abort revokes cleanly or keeps the row; a trap records without poisoning.
-      (fx= (vc/vecresult-status abort) -3)
-      (fx= (len (vc/vecstate-mapped (vc/vecresult-state abort))) 0)
-      (fx= (vc/vecresult-status abort-stuck) -21)
-      (fx= (len (vc/vecstate-mapped (vc/vecresult-state abort-stuck))) 1)
-      (fx= (vc/vecresult-status abi) -12)
-      (fx= (vc/vecresult-status trap) -14)
-      (fx= (vc/vecstate-lifecycle (vc/vecresult-state trap)) 0)
-      (fx= (len (vc/vecstate-mapped (vc/vecresult-state trap))) 1)
-      (fx= (vc/vecresult-status garbage) -14)
-      (fx= (vc/vecstate-lifecycle (vc/vecresult-state garbage)) 5)
-      (vc/vecstate-store-poisoned (vc/vecresult-state garbage))
-      (fx= (len (vc/vecstate-mapped (vc/vecresult-state garbage))) 1)
-      (fx= (vc/vecresult-status rpc) -14)
-      (fx= (len (vc/vecstate-mapped (vc/vecresult-state rpc))) 1)
-      (fx= (vc/vecresult-status mismatch) -14)
-      (fx= (vc/vecstate-lifecycle (vc/vecresult-state mismatch)) 5)
-      (fx= (vc/vecresult-status short-receipt) -14))))
+      (:vec (va :status 0 :heap 1) (enomem :status 0 :heap 1) (eio :status -16) (unmapped :status 0)
+            (quarantined :status -21 :heap 0)
+            ;; An abort revokes cleanly or keeps the row; a trap records without poisoning.
+            (abort :status -3 :mapped 0) (abort-stuck :status -21 :mapped 1) (abi :status -12)
+            (trap :status -14 :lifecycle 0 :mapped 1)
+            (garbage :status -14 :lifecycle 5 :poisoned t :mapped 1)
+            (rpc :status -14 :mapped 1) (mismatch :status -14 :lifecycle 5)
+            (short-receipt :status -14)))))
 
 ;; Serve-loop hints, rebuild and drop counters, and retirement failures.
 (def- g-vec-serve () -> bool
@@ -548,8 +512,7 @@
                  (vc/vechost-with-serve-vec
                    (fx/vec-host)
                    (lambda ((_s vc/VecState) (_o i64) (_b str) (_x i64) (_m str) (_a i64))
-                       -> (pair i64 i64)
-                     (cons st n)))))
+                     -> (pair i64 i64) (cons st n)))))
          (negative (reopen (hint 0 -15) serve 0))
          (tiny (reopen (hint 0 20) serve 0))
          (huge (reopen (hint 0 513) serve 0))
@@ -560,147 +523,97 @@
                            serve 0))
          (old-row (vc/make-vecmapped 2 "vec-import-9-3" "" 3 80 55))
          (with-old (vc/vecstate-with-mapped-cap (vc/vecstate-with-mapped s (list old-row)) 8))
-         (op-with (lambda ((bytes str)) -> (vc/VecHost !pure)
-                    (vc/vechost-with-vec-op
-                      (fx/vec-host)
-                      (lambda ((_s vc/VecState) (_m i64) (_d i64) (_x str) (_h str))
-                          -> vc/VecEngineReply
-                        (fx/vec-reply bytes)))))
-         (rebuilt (vc/db-vec-rebuild (op-with (fx/vec-receipt 2 9 "vec-import-9-3")) with-old 3))
-         (dropped (vc/db-vec-drop (op-with (fx/vec-drop-receipt "vec-import-9-3")) with-old 3))
-         (stuck (vc/db-vec-rebuild
-                  (vc/vechost-with-revoke (op-with (fx/vec-receipt 2 9 "vec-import-9-3"))
-                                          (lambda ((_t i64) (_w bool)) -> (pair i64 i64) (cons 0 -13)))
-                  with-old 3))
-         (trailing (vc/db-vec-drop (op-with (fx/admr 0 (cat (sub (fx/vec-drop-receipt "") 16
-                                                              (fx- (len (fx/vec-drop-receipt "")) 4))
-                                                         "x")))
-                                   s 3))
-         (missing (vc/db-vec-rebuild
-                    (vc/vechost-with-vec-op
-                      (fx/vec-host)
-                      (lambda ((_s vc/VecState) (_m i64) (_d i64) (_x str) (_h str))
-                          -> vc/VecEngineReply
-                        (vc/make-vecenginereply 0 nil -1 nil "")))
-                    s 3)))
-    (and (fx= (vc/vecresult-status served) 0)
-         (fx= (len (vc/vecstate-heap (vc/vecresult-state served))) 1)
-         ;; The serve hint maps through the ABI table, stub included.
-         (fx= (vc/vecresult-status negative) -16)
-         (fx= (vc/vecresult-status tiny) -14)
-         (fx= (vc/vecstate-lifecycle (vc/vecresult-state tiny)) 5)
-         (fx= (vc/vecresult-status huge) -14)
-         (fx= (vc/vecresult-status mismatch) -14)
-         (fx= (vc/vecstate-lifecycle (vc/vecresult-state mismatch)) 5)
-         ;; Rebuild reverses its wire counters; drop retires the same row.
-         (fx= (vc/vecresult-status rebuilt) 0)
-         (fx= (vc/vecresult-live rebuilt) 9)
-         (fx= (vc/vecresult-shards rebuilt) 2)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state rebuilt))) 0)
-         (fx= (vc/vecresult-status dropped) 0)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state dropped))) 0)
-         (fx= (vc/vecresult-status stuck) -21)
-         (fx= (vc/vecresult-live stuck) 9)
-         (fx= (len (vc/vecstate-mapped (vc/vecresult-state stuck))) 1)
-         (fx= (vc/vecresult-status trailing) -14)
-         (fx= (vc/vecresult-status missing) -17)
-         (fx= (vc/vecresult-status (vc/db-vec-drop (fx/vec-host) s 0)) -1)
-         (fx= (vc/vecresult-status (vc/db-vec-rebuild (fx/vec-host) nil 3)) -1))))
+         (receipt (op-with (fx/vec-reply (fx/vec-receipt 2 9 "vec-import-9-3"))))
+         (rebuilt (vc/db-vec-rebuild receipt with-old 3))
+         (dropped (vc/db-vec-drop (op-with (fx/vec-reply (fx/vec-drop-receipt "vec-import-9-3")))
+                                  with-old 3))
+         (stuck (vc/db-vec-rebuild (revoke-stuck receipt) with-old 3))
+         (drop-body (sub (fx/vec-drop-receipt "") 16 (fx- (len (fx/vec-drop-receipt "")) 4)))
+         (trailing (vc/db-vec-drop (op-with (fx/vec-reply (fx/admr 0 (cat drop-body "x")))) s 3))
+         (missing (vc/db-vec-rebuild (op-with (vc/make-vecenginereply 0 nil -1 nil "")) s 3)))
+    (checks
+      (:vec (served :status 0 :heap 1)
+            ;; The serve hint maps through the ABI table, stub included.
+            (negative :status -16) (tiny :status -14 :lifecycle 5) (huge :status -14)
+            (mismatch :status -14 :lifecycle 5)
+            ;; Rebuild reverses its wire counters; drop retires the same row.
+            (rebuilt :status 0 :live 9 :shards 2 :mapped 0) (dropped :status 0 :mapped 0)
+            (stuck :status -21 :live 9 :mapped 1) (trailing :status -14) (missing :status -17)
+            ((vc/db-vec-drop (fx/vec-host) s 0) :status -1)
+            ((vc/db-vec-rebuild (fx/vec-host) nil 3) :status -1)))))
+
+;; An export of shard 3.
+(def- export ((h (vc/VecHost !pure)) (s vc/VecState)) -> vc/VecResult
+  (vc/db-vec-export-file h s 3 "out.admh"))
+
+;; An export answer rc with 84 bytes behind it.
+(def- answer ((rc i64) (last-error bool)) -> vc/VecEngineReply
+  (vc/make-vecenginereply 0 t rc last-error (fx/rep 66 84)))
+
+;; A host whose export engine answers a buffer of cap bytes with f(cap).
+(def- export-engine ((f (fn (i64) vc/VecEngineReply !pure))) -> (vc/VecHost !pure)
+  (vc/vechost-with-export-engine
+    (fx/vec-host)
+    (lambda ((_s vc/VecState) (_d i64) (cap i64)) -> vc/VecEngineReply (funcall f cap))))
 
 ;; Export capacity hints, the single resize, and every classified failure.
 (def- g-vec-export () -> bool
   (let* ((s (vc/vec-state-new))
-         (engine (lambda ((rc i64)) -> (vc/VecHost !pure)
-                   (vc/vechost-with-export-engine
-                     (fx/vec-host)
-                     (lambda ((_s vc/VecState) (_d i64) (_c i64)) -> vc/VecEngineReply
-                       (vc/make-vecenginereply 0 t rc nil (fx/rep 66 84))))))
-         (ok-call (vc/db-vec-export-file (fx/vec-host) s 3 "out.admh"))
-         (resize (vc/db-vec-export-file
-                   (vc/vechost-with-export-engine
-                     (fx/vec-host)
-                     (lambda ((_s vc/VecState) (_d i64) (cap i64)) -> vc/VecEngineReply
-                       (if (fx= cap 4194304)
-                         (vc/make-vecenginereply 0 t -5000064 nil "")
-                         (vc/make-vecenginereply 0 t 84 nil (fx/rep 66 84)))))
-                   s 3 "out.admh"))
-         (shrink (vc/db-vec-export-file
-                   (vc/vechost-with-export-engine
-                     (fx/vec-host)
-                     (lambda ((_s vc/VecState) (_d i64) (cap i64)) -> vc/VecEngineReply
-                       (if (fx= cap 4194304)
-                         (vc/make-vecenginereply 0 t -1064 nil "")
-                         (vc/make-vecenginereply 0 t 84 nil (fx/rep 66 84)))))
-                   s 3 "out.admh"))
+         (classified (lambda ((rc i64) (last-error bool)) -> i64
+                       (vc/vecresult-status
+                         (export (export-engine (lambda ((_c i64)) -> vc/VecEngineReply
+                                                  (answer rc last-error))) s))))
+         (ok-call (export (fx/vec-host) s))
+         (retry (lambda ((need i64)) -> vc/VecResult
+                  (export (export-engine (lambda ((cap i64)) -> vc/VecEngineReply
+                                           (if (fx= cap 4194304)
+                                             (vc/make-vecenginereply 0 t need nil "")
+                                             (answer 84 nil))))
+                          s)))
+         (resize (retry -5000064))
+         (shrink (retry -1064))
          (row (vc/make-vecmapped 1 "vec-import-0-3" "imp-0-3.admh" 3 1000 77))
-         (hinted (vc/db-vec-export-file
-                   (vc/vechost-with-export-engine
-                     (fx/vec-host)
-                     (lambda ((_s vc/VecState) (_d i64) (cap i64)) -> vc/VecEngineReply
-                       (vc/make-vecenginereply 0 t (if (fx= cap 1000) 84 83) nil (fx/rep 66 84))))
-                   (vc/vecstate-with-mapped s (list row)) 3 "out.admh"))
-         (commit-fail (vc/db-vec-export-file
-                        (vc/vechost-with-export-commit
-                          (fx/vec-host) (lambda ((_a i64) (_b str) (_c str)) -> i64 -16))
-                        s 3 "out.admh"))
-         (dest-fail (vc/db-vec-export-file
-                      (vc/vechost-with-export-preflight
-                        (fx/vec-host)
-                        (lambda ((_s vc/VecState) (_p str)) -> vc/VecStage (vc/make-vecstage -1 -1 0 "")))
-                      s 3 "out.admh")))
-    (and (fx= (vc/vecresult-status ok-call) 0)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state ok-call)) 0)
-         (fx= (vc/vecresult-status resize) 0)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state resize)) 0)
-         (fx= (vc/vecresult-status shrink) 0)
-         (fx= (vc/vecresult-status hinted) 0)
-         ;; A repeated short buffer is IO, and an impossible need is capacity.
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -5000064) s 3 "out.admh")) -16)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -70000000) s 3 "out.admh")) -11)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine 83) s 3 "out.admh")) -2)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -15) s 3 "out.admh")) -12)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -14) s 3 "out.admh")) -6)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -8) s 3 "out.admh")) -20)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (engine -10) s 3 "out.admh")) -3)
-         (fx= (vc/vecresult-status
-                (vc/db-vec-export-file
-                  (vc/vechost-with-export-engine
-                    (fx/vec-host)
-                    (lambda ((_s vc/VecState) (_d i64) (_c i64)) -> vc/VecEngineReply
-                      (vc/make-vecenginereply 0 t 84 t (fx/rep 66 84))))
-                  s 3 "out.admh"))
-              -13)
-         (fx= (vc/vecresult-status
-                (vc/db-vec-export-file
-                  (vc/vechost-with-alloc-ok (fx/vec-host) (lambda ((_n i64)) -> bool nil)) s 3 "out.admh"))
-              -11)
-         (fx= (vc/vecresult-status commit-fail) -16)
-         (fx= (vc/vecstate-shell-reserved (vc/vecresult-state commit-fail)) 0)
-         (fx= (vc/vecresult-status dest-fail) -1)
-         (fx= (vc/vecresult-status
-                (vc/db-vec-export-file (fx/vec-host) (vc/vecstate-with-sealed s t) 3 "out.admh"))
-              -1)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (fx/vec-host) s 4294967296 "out.admh")) -1)
-         (fx= (vc/vecresult-status (vc/db-vec-export-file (fx/vec-host) s 3 "")) -1)
-         ;; A deferred handle exports without materializing, so the hook may refuse loudly.
-         (fx= (vc/vecresult-status
-                (vc/db-vec-export-file
-                  (vc/vechost-with-materialize
-                    (fx/vec-host)
-                    (lambda ((_s vc/VecState)) -> (pair vc/VecState i64) (error "must not materialize")))
-                  (vc/vecstate-with-open-deferred s t) 3 "out.admh"))
-              0)
-         ;; Admission refuses before the engine when the budget cannot hold the buffer.
-         (fx= (vc/vecresult-status
-                (vc/db-vec-export-file (fx/vec-host) (vc/vecstate-with-shell-budget s 1000) 3 "out.admh"))
-              -11))))
+         (hinted (export (export-engine (lambda ((cap i64)) -> vc/VecEngineReply
+                                          (answer (if (fx= cap 1000) 84 83) nil)))
+                         (vc/vecstate-with-mapped s (list row))))
+         (commit-fail (export (vc/vechost-with-export-commit
+                                (fx/vec-host) (lambda ((_a i64) (_b str) (_c str)) -> i64 -16))
+                              s))
+         (dest-fail (export (vc/vechost-with-export-preflight
+                              (fx/vec-host)
+                              (lambda ((_s vc/VecState) (_p str)) -> vc/VecStage
+                                (vc/make-vecstage -1 -1 0 "")))
+                            s)))
+    (checks
+      (:vec (ok-call :status 0 :reserved 0) (resize :status 0 :reserved 0) (shrink :status 0)
+            (hinted :status 0))
+      ;; A repeated short buffer is IO, and an impossible need is capacity.
+      (classified (-5000064 nil -16) (-70000000 nil -11) (83 nil -2) (-15 nil -12) (-14 nil -6)
+                  (-8 nil -20) (-10 nil -3)
+                  (84 t -13))
+      (:vec ((export (vc/vechost-with-alloc-ok (fx/vec-host) (lambda ((_n i64)) -> bool nil)) s)
+             :status -11)
+            (commit-fail :status -16 :reserved 0) (dest-fail :status -1))
+      (vc/vecresult-status
+        ((export (fx/vec-host) (vc/vecstate-with-sealed s t)) -1)
+        ((vc/db-vec-export-file (fx/vec-host) s 4294967296 "out.admh") -1)
+        ((vc/db-vec-export-file (fx/vec-host) s 3 "") -1)
+        ;; A deferred handle exports without materializing, so the hook may refuse loudly.
+        ((export (vc/vechost-with-materialize
+                   (fx/vec-host)
+                   (lambda ((_s vc/VecState)) -> (pair vc/VecState i64)
+                     (error "must not materialize")))
+                 (vc/vecstate-with-open-deferred s t))
+         0)
+        ;; Admission refuses before the engine when the budget cannot hold the buffer.
+        ((export (fx/vec-host) (vc/vecstate-with-shell-budget s 1000)) -11)))))
 
 ;; Verify large insertion, lookup and traversal on both native and Wasm32.
 (def- g-obs-large () -> bool
   (let* ((n 15001) (s (obs-fill (aux/obs-set-new) 0 n)) (dup (aux/obs-set-add s "n15000"))
          (names (aux/obsset-items s)))
-    (and (cdr dup) (fx= (aux/obs-set-count (car dup)) n) (fx= (len names) n)
-         (equal (car names) "n0") (equal (car (reverse names)) "n15000"))))
+    (checks (:add (dup :dup t :count n)) (len (names n))
+            (car (names "n0") ((reverse names) "n15000")))))
 
 ;; Return zero after all groups pass, or the number of the first failing group.
 (def main () -> i64
