@@ -205,6 +205,18 @@
     (->> fails
       (probe "M4 budget on the last candidate"
         (lambda () -> bool (equal (css/css-query-all doc sel) (res/Err "css: query exceeded its work budget"))))
+      (probe "first-match live union reports exhausted work on its last candidate"
+        (lambda () -> bool
+          (equal (css/css-query-one doc (cat sel ", i[missing]")) (res/Err "css: query exceeded its work budget"))))
+      (probe "first-match reversed live union reports exhausted work on its last candidate"
+        (lambda () -> bool
+          (equal (css/css-query-one doc (cat "i[missing], " sel)) (res/Err "css: query exceeded its work budget"))))
+      (probe "first-match live union under budget preserves its last match"
+        (lambda () -> bool
+          (equal (css/css-query-one under (cat sel ", i[missing]")) (css/css-query-one under "b"))))
+      (probe "first-match early success does not spend later branch work"
+        (lambda () -> bool
+          (equal (css/css-query-one doc (cat sel ", i")) (css/css-query-one doc "i"))))
       (probe "M4 last candidate just under the budget still matches"
         (lambda () -> bool
           (match (css/css-query-all under sel)
