@@ -105,6 +105,10 @@
   (def- le32s ((s str) (p i64)) -> i64
     (let ((u (le32 s p))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
+  ;; Restores file order for the IDAT spans collected during container traversal.
+  (def- (restore-span-order a) ((xs (list a)) (out (list a))) -> (list a)
+    (if (null xs) out (restore-span-order (cdr xs) (cons (car xs) out))))
+
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
     (let ((r (res/Err msg)))
@@ -516,7 +520,7 @@
                             (obpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) (if has-trns 4 3)) (t 4)))
                             (ofmt (cond ((fx= ct 0) 'gray8) ((fx= ct 2) 'rgb8) ((fx= ct 3) (if has-trns 'rgba8 'rgb8)) (t 'rgba8))))
                        (res/Ok (make-pngtilehdr w h ct sbpp obpp ofmt has-plte plte plte-n
-                                                (not (fx= (fxand fl 2) 0)) has-trns trns (reverse rev-idats) cnt rw1))))))
+                                                (not (fx= (fxand fl 2) 0)) has-trns trns (restore-span-order rev-idats nil) cnt rw1))))))
                ((fx= tag 1229209940)
                 (let ((sbpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) 1) (t 4))))
                   (cond
@@ -622,12 +626,6 @@
           ((fx= code 1) (res/Ok rw1))
           (t (png-drain-zlib-tail zst1 rw1))))))
 
-  ;; Copies n bytes from borrowed &u8-vec src[soff..soff+n) into affine dst[doff..doff+n).
-  (def- copy-borrowed-u8 ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      dst
-      (copy-borrowed-u8 src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
-
   ;; Copies ROI pixels [rx..rx+rw) of unfiltered row pp[cur-off..] into dst at doff.
   (def- png-copy-roi-row ((pp &u8-vec) (cur-off i64) (hdr PngTileHdr) (rx i64) (rw i64)
                           (dst !u8-vec) (doff i64)) -> !u8-vec
@@ -635,7 +633,7 @@
       (expand-pal-roi pp cur-off (pngtilehdr-plte hdr) (pngtilehdr-trns hdr) (pngtilehdr-has-trns hdr)
                       rx 0 rw dst doff)
       (let ((sbpp (pngtilehdr-store-bpp hdr)))
-        (copy-borrowed-u8 pp (fx+ cur-off (fx* rx sbpp)) dst doff 0 (fx* rw sbpp)))))
+        (u8-vec-copy dst doff pp (fx+ cur-off (fx* rx sbpp)) (fx* rw sbpp)))))
 
   ;; Unfilters PNG scanline in place inside the 2-row ring pp (slot size rb+1; filter byte at cur-slot, data at cur-slot+1).
   (def- unfilter-ring-inplace! ((pp !u8-vec) (cur-d i64) (prev-d i64) (ft i64) (has-prev bool)

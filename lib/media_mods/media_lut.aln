@@ -540,7 +540,7 @@
 
   ;; 6-param branchless leaf packed rgb8 (ch=3) 3D tetrahedral loop (buf #0, 0 branches, 0 TLS spills, unboxed u64 SWAR).
   (def- lut-row! ((buf !u8-vec) (pk i64-vec) (atab3 i32-vec) (nd i64) (pi i64) (pend i64)) -> !u8-vec
-    (if (or (fx>= pi pend) (fx< (i32-vec-len atab3) 768))
+    (if (fx>= pi pend)
       buf
       (let* ((sg (fxand nd 127))
              (sb (fxand (fxshr nd 7) 8191))
@@ -674,7 +674,7 @@
   ;; Uses direct non-negative weights w0..w3 over packed R|B<<32 + G lanes (8 unboxed imuls, zero cross-lane carry).
   ;; Preserves original alpha byte verbatim while computing bit-exact Q8 tetrahedral RGB output.
   (def- lut-row4! ((buf !u8-vec) (pk i64-vec) (atab3 i32-vec) (nd i64) (pi i64) (pend i64)) -> !u8-vec
-    (if (or (fx>= pi pend) (fx< (i32-vec-len atab3) 768))
+    (if (fx>= pi pend)
       buf
       (let* ((sg (fxand nd 127))
              (sb (fxand (fxshr nd 7) 8191))
@@ -718,7 +718,7 @@
   (def- lut-rows! ((packed i64-vec) (atab3 i32-vec) (buf !u8-vec) (off i64) (stride i64)
                    (y i64) (p-nwhc i64)) -> !u8-vec
     (let ((h (fx+ (fxshr p-nwhc 30) 1)))
-      (if (fx>= y h)
+      (if (or (fx>= y h) (fx< (i32-vec-len atab3) 768))
         buf
         (let* ((n (fxand p-nwhc 127))
                (ch (fxand (fxshr p-nwhc 7) 7))
