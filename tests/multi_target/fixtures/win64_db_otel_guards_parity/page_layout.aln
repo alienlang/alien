@@ -1,0 +1,81 @@
+;;; Pure APG1 slot, page and metadata admission independent of the disk pager.
+(import db.pager_wb :as pg)
+(import guard_show :as w)
+
+;; The Python reference packed free-start, free-end and first slot as three
+;; little-endian u16 fields. Offset and count each get their own boundary.
+(def- slots () -> str
+  (cat (w/check "layout empty word" (pg/layout-word 0 0) 268435520)
+    (w/check "layout full word" (pg/layout-word 252 0) 268439552)
+    (w/check "layout last slot word" (pg/layout-word 1 251) 1078305230848)
+    (w/check "layout empty at end word" (pg/layout-word 0 252) 1082600198144)
+    (w/holds "layout empty" (pg/layout-ok-p 0 268435520) (list 0 268435520))
+    (w/holds "layout count N" (pg/layout-ok-p 252 268439552) (list 252 268439552))
+    (w/check "layout count N+1" (pg/layout-ok-p 253 268439568) nil)
+    (w/check "layout negative count" (pg/layout-ok-p -1 268435504) nil)
+    (w/holds "layout start plus count N" (pg/layout-ok-p 1 1078305230848) (list 1 251))
+    (w/check "layout start plus count N+1" (pg/layout-ok-p 2 1078305230864) nil)
+    (w/check "layout free start mismatch" (pg/layout-ok-p 1 1078305230849) nil)
+    (w/check "layout free end mismatch" (pg/layout-ok-p 1 1078305296384) nil)
+    (w/check "layout unused high bit" (pg/layout-ok-p 0 1099780063296) nil)
+    (w/check "layout signed word" (pg/layout-ok-p 0 -1) nil)
+    (w/check "layout full unsigned 64-bit word" (pg/layout-ok-p 0 18446744073709551615) nil)
+    (w/check "layout full unsigned 64-bit count" (pg/layout-ok-p 18446744073709551615 268435520) nil)))
+
+;; Python struct/CRC32C vector: LSN, root, count, height, rows and sequence
+;; are exactly at their respective maxima. All 4008 remaining bytes are zero.
+(def- meta () -> str
+  (cat (w/hex "41504731000000000100000000000000ffffffffffffff0f000000000001000001000000000100001f00000000000000ffffffffffffff0fcd443fef000000000100000000000000ffffffffffffff0f0807060504030201")
+    (w/zeros 4008)))
+
+;; Validate the container separately from the layout; isolate the CRC, magic
+;; and page-id negatives so a CRC failure cannot stand in for the other rules.
+(def- page-image ((p str)) -> str
+  (cat (w/check "page entire encoded meta matches Python" (equal p
+             (pg/meta-page-gen 1 1152921504606846975 1152921504606846975 1099511627776 1099511627777 31
+               1152921504606846975 72623859790382856)) t)
+    (w/check "page independent CRC32C" (pg/page-crc p) 4013901005)
+    (w/check "page seal entire image" (equal p (pg/page-seal (bytes-patch-u32 p 56 0))) t)
+    (w/check "page extent N" (pg/page-valid-p p 1) t)
+    (w/check "page extent N-1" (pg/page-valid-p (sub p 0 4095) 1) nil)
+    (w/check "page extent N+1" (pg/page-valid-p (cat p "x") 1) nil)
+    (w/check "page magic" (pg/page-valid-p (pg/page-seal (cat "B" (sub p 1 4096))) 1) nil)
+    (w/check "page CRC bit flip" (pg/page-valid-p (bytes-patch-u32 p 56 4013901004) 1) nil)
+    (w/check "page CRC covers final byte" (pg/page-valid-p (cat (sub p 0 4095) "x") 1) nil)
+    (w/check "page id mismatch" (pg/page-valid-p p 0) nil)
+    (w/check "page id signed i64 overflow of fixnum" (pg/page-valid-p (pg/page-seal (w/put-u64 p 8 9223372036854775808)) 1) nil)))
+
+;; The field guard is normally applied after page validation. These vectors
+;; operate at that second layer, where checksums are outside the contract.
+(def- meta-fields ((p str)) -> str
+  (cat (w/check "meta accepts all field maxima" (pg/meta-fields-ok-p p) t)
+    (w/check "meta accepts all field minima" (pg/meta-fields-ok-p (pg/meta-page 0 0 0 2 3 1 0)) t)
+    (w/check "meta signed LSN" (pg/meta-fields-ok-p (w/put-u64 p 16 18446744073709551615)) nil)
+    (w/check "meta LSN N+1" (pg/meta-fields-ok-p (w/put-u64 p 16 1152921504606846976)) nil)
+    (w/check "meta root below first data page" (pg/meta-fields-ok-p (w/put-u64 p 24 1)) nil)
+    (w/check "meta root N+1" (pg/meta-fields-ok-p (w/put-u64 p 24 1099511627777)) nil)
+    (w/check "meta count equals root" (pg/meta-fields-ok-p (w/put-u64 p 32 1099511627776)) nil)
+    (w/check "meta count N+1" (pg/meta-fields-ok-p (w/put-u64 p 32 1099511627778)) nil)
+    (w/check "meta height zero" (pg/meta-fields-ok-p (w/put-u64 p 40 0)) nil)
+    (w/check "meta height N+1" (pg/meta-fields-ok-p (w/put-u64 p 40 32)) nil)
+    (w/check "meta rows signed" (pg/meta-fields-ok-p (w/put-u64 p 48 18446744073709551615)) nil)
+    (w/check "meta rows N+1" (pg/meta-fields-ok-p (w/put-u64 p 48 1152921504606846976)) nil)))
+
+;; Stable -1 sentinel for each rejected sequence and exact signed word checks
+;; in both the vectorized group of four and the single-word tail.
+(def- words-and-sequences ((p str)) -> str
+  (let ((words (w/hex "00000000000000f0ffffffffffffff0f0000000000000000ffffffffffffffffffffffffffffff0f")))
+    (cat (w/check "meta sequence N" (pg/meta-seq p 1) 1152921504606846975)
+      (w/check "meta sequence N+1" (pg/meta-seq (pg/page-seal (w/put-u64 p 72 1152921504606846976)) 1) -1)
+      (w/check "meta sequence signed" (pg/meta-seq (pg/page-seal (w/put-u64 p 72 18446744073709551614)) 1) -1)
+      (w/check "meta sequence checks container" (pg/meta-seq p 0) -1)
+      (w/check "word fit empty" (pg/words-fix-p "" 0 0) t)
+      (w/check "word fit signed edges" (pg/words-fix-p words 0 5) t)
+      (w/check "word fit first pair overflow" (pg/words-fix-p (w/put-u64 words 8 1152921504606846976) 0 5) nil)
+      (w/check "word fit second pair underflow" (pg/words-fix-p (w/put-u64 words 16 17293822569102704639) 0 5) nil)
+      (w/check "word fit tail overflow" (pg/words-fix-p (w/put-u64 words 32 1152921504606846976) 0 5) nil))))
+
+;; Print only asserted answers and the harness completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((p (meta)))
+    (progn (write-stdout (cat (slots) (page-image p) (meta-fields p) (words-and-sequences p) "complete\n")) 0)))

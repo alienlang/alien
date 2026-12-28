@@ -141,6 +141,7 @@
     "win64_ops_resilience_parity_test.aln"
     "win64_stdlib_core_parity_test.aln"
     "win64_engine_state_parity_test.aln"
+    "win64_db_otel_guards_parity_test.aln"
     "win64_surface_css_svg_parity_test.aln"
     "win64_peg_query_parity_test.aln"
     "win64_image_camera_parity_test.aln"
