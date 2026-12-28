@@ -22,7 +22,7 @@
          ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
          ,code))))
 
-;; Run the 36 Wave 2A step and FFI-slot test groups.
+;; Run the 37 Wave 2A step and FFI-slot test groups.
 (def main () -> i64
   (run-groups 1 profiles/test-ffi-slot profiles/test-core-crud-query-live recovery/test-checkpoint-and-reopen
               sync/test-two-peer-sync profiles/test-profile-gates-and-poison profiles/test-search-profile
@@ -38,4 +38,4 @@
               changed/test-partial-publish changed/test-quarantine-gates
               fast/test-packed-range-size-limit recovery/test-read-only-degraded
               sync/test-group-confirm-replay sync/test-sync-capacity-refusal profiles/test-core-write-item-guards
-              profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes))
+              profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes fast/test-local-write-metadata))

@@ -9,6 +9,7 @@
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vseg)
   (import db_mobile.ffi_slot :as sl)
+  (import db_mobile.live :as lv)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_local :as loc)
@@ -19,7 +20,7 @@
   (export test-wave-a-fast-path-parity test-text-fast-path test-wave-a-audit-regressions
           test-chunk-range-and-iit-parity test-write-ok-crc-edge-lengths test-patch-row-vals-linear
           test-direct-write-ok-resp-parity test-get-wire-guards test-sparse-range-count
-          test-packed-range-size-limit)
+          test-packed-range-size-limit test-local-write-metadata)
   ;; Double the source chunk at each step to build a large fixture.
   (def- repeat-bytes ((chunk str) (n i64) (acc str)) -> str
     (cond ((fx= n 0) acc) ((fx= n 1) (cat chunk acc))
@@ -340,4 +341,57 @@
                    (equal (sc/encode-delta-range-body d (map) -5 -1 5 0) (sc/encode-range-body (list a b))))
            (fx/chk "sparse delta range count is correct when empty or at the limit"
                    (and (equal (sc/encode-delta-range-body d (map) -7 -5 3 0) (sc/encode-range-body nil))
-                        (equal (sc/encode-delta-range-body d (map) -5 -1 5 1) (sc/encode-range-body (list a)))))))))
+                        (equal (sc/encode-delta-range-body d (map) -5 -1 5 1) (sc/encode-range-body (list a))))))))
+
+  ;; Decode a local write first, so that its ops stay recorded until it is published.
+  (def- stage-local ((st loc/LocalState) (ops (vec pr/Mv))) -> loc/LocalState
+    (let ((out (loc/local-step-msg st (decode-write (fx/encode (wire/write ops)) "local write"))))
+      (fx/check-ok "stage a local write" (fx/dec-resp (loc/local-stepout-resp out)))
+      (loc/local-stepout-state out)))
+  ;; Collect the key of every op in order.
+  (def- op-keys ((ops (list cd/WriteOp)) (acc (list i64))) -> (list i64)
+    (if (null ops) (reverse acc)
+      (op-keys (cdr ops) (cons (match (car ops) ((cd/OpPut _ row) (dbt/dbrow-pk row)) ((cd/OpDel _ pk) pk)) acc))))
+  ;; Pair every key with table 1, in order.
+  (def- note-drops ((keys (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null keys) (reverse acc) (note-drops (cdr keys) (cons (cons 1 (car keys)) acc))))
+  ;; Check the LSNs still staged, the published keys and the replaced or deleted rows of table 1.
+  (def- check-published ((name str) (st loc/LocalState) (left (list i64)) (keys (list i64)) (drops (list i64))) -> bool
+    (fx/chk name (and (equal (map-keys (ss/corestate-staged-tids st)) left)
+                      (equal (op-keys (ss/corestate-last-published-ops st) nil) keys)
+                      (equal (ss/corestate-last-dropped-pks st) (note-drops drops nil)))))
+
+  ;; Publishing takes the ops and drops of exactly the flushed writes, in order. A later write replaces that metadata when
+  ;; it is staged and clears it when it is refused.
+  (def test-local-write-metadata () -> bool
+    (let* ((s0 (car (fx/l-call (fx/local-state) (wire/fast-notes "saltL001")))) (put-op (lambda ((pk i64)) -> pr/Mv (wire/note-upsert pk "t" pk)))
+           (seed (fx/flush fx/l-call (stage-local s0 (vec (put-op 1) (put-op 2) (put-op 3))) 1))
+           (one (stage-local seed (vec (put-op 1) (put-op 2)))) (st (fx/flush fx/l-call one 2))
+           (three (stage-local (stage-local one (vec (wire/note-delete 3))) (vec (put-op 4) (put-op 1))))
+           (queued (car (fx/run-steps fx/l-call three (wire/persisted 2) (list (wire/persisted 3) (wire/persisted 4)))))
+           (to (lambda ((s loc/LocalState) (lsn i64)) -> loc/LocalState (car (fx/l-call s (wire/flushed lsn)))))
+           (watched (car (fx/l-call seed (wire/subscribe (wire/all-rows)))))
+           (seen (fx/flush fx/l-call (stage-local watched (vec (put-op 1))) 2))
+           (raw (lambda ((op pr/Mv) (free i64)) -> str
+                  (fx/encode (wire/request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec op)) (pr/MvInt free)))))))
+           (dup (loc/local-step-raw st (raw (wire/note-insert 1 "c" 1) 67108864))) (full (loc/local-step-raw st (raw (put-op 1) 0)))
+           (good (loc/local-step-raw st (raw (put-op 1) 67108864))) (good-st (loc/local-stepout-state good)))
+      (bind (direct code total spec) (loc/local-fast-stage-write st (raw (put-op 1) 67108864))
+        (and (check-published "the only staged write" st nil (list 1 2) (list 1 2))
+             (fx/chk "it marks a live query of its table as changed" (equal (lv/live-dirty-ids (ss/corestate-live seen)) (list 1)))
+             (check-published "the first of three" (to queued 2) (list 3 4) (list 1 2) (list 1 2))
+             (check-published "two of three" (to queued 3) (list 4) (list 1 2 3) (list 1 2 3))
+             (check-published "all three" (to queued 4) nil (list 1 2 3 4 1) (list 1 2 3 1))
+             (check-published "the other two" (to (to queued 2) 4) nil (list 3 4 1) (list 3 1))
+             (check-published "nothing new" (to (to queued 2) 2) (list 3 4) nil nil)
+             (fx/check-status "duplicate key" (fx/dec-resp (loc/local-stepout-resp dup)) (sc/STATUS-DUPLICATE-KEY))
+             (check-published "a duplicate key clears it" (loc/local-stepout-state dup) nil nil nil)
+             (fx/check-status "no free space" (fx/dec-resp (loc/local-stepout-resp full)) (sc/status-from-eng (en/EngAdmitStorageFull)))
+             (check-published "refused staging clears it" (loc/local-stepout-state full) nil nil nil)
+             (check-published "a new write replaces it" good-st (list 3) nil nil)
+             (fx/chk "the raw step records its LSN" (fx= (ss/corestate-last-staged-lsn good-st) 3))
+             (fx/chk "direct staging matches the raw step"
+                     (and (not (null direct)) (not (null spec)) (fx= code 0) (fx= total (len (loc/local-stepout-resp good)))
+                          (equal (sc/emit-write-ok-spec spec) (loc/local-stepout-resp good))
+                          (fx= (ss/corestate-last-staged-lsn direct) 3)
+                          (check-published "direct staging replaces it" direct (list 3) nil nil))))))))
