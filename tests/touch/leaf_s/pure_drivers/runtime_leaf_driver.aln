@@ -1,0 +1,36 @@
+;;; Runs the families of runtime_leaf_cases.als. The exit code is 0, or the number of the first family that fails.
+(import probe_host :only (alloc pointer-bytes report quit))
+
+(extern-c c-family "am_core_t_runtime"
+  ((k i64) (g c-ptr) (gn i64) (app c-ptr) (an i64) (turn c-ptr) (tn i64) (x c-ptr) (xn i64) (y c-ptr) (yn i64)
+   (none c-ptr) (zn i64) (out c-ptr)) -> i64)
+(extern-c c-in-place "am_core_t_in_place"
+  ((g c-ptr) (gn i64) (app c-ptr) (an i64) (turn c-ptr) (tn i64) (x c-ptr) (xn i64) (y c-ptr) (yn i64) (fast i64)) -> i64)
+(extern-c c-untouched "am_core_t_untouched"
+  ((g c-ptr) (gn i64) (app c-ptr) (an i64) (turn c-ptr) (tn i64) (x c-ptr) (xn i64)) -> i64)
+(extern-c c-commit "am_core_s_turn_commit"
+  ((app c-ptr) (an i64) (turn c-ptr) (tn i64) (node c-ptr) (nn i64) (scroll c-ptr) (sn i64)) -> i64)
+
+;; Whether both kinds of in-place scroll, 2 and 3, refuse a node of length -1 and leave everything alone.
+(def- refuses-negative ((fast i64) (g i64) (app i64) (turn i64) (x i64) (y i64)) -> bool !ffi
+  (or (fx= fast 4)
+      (let ((n (fx+ 2232 (pointer-bytes))))
+        (c-in-place g 16 app 2172 turn n x 6180 y 65536 fast)
+        (and (fx= (c-commit app 2172 turn n x -1 y 32) -1) (fx= (c-untouched g 16 app 2172 turn n x 6180) 1)
+             (refuses-negative (fx+ fast 1) g app turn x y)))))
+
+;; Families from k on.
+(def- families ((k i64) (g i64) (app i64) (turn i64) (x i64) (y i64) (out i64)) -> i64 (!ffi !io)
+  (if (fx> k 11) 0
+    (let ((rc (c-family k g 16 app 2172 turn (fx+ 2232 (pointer-bytes)) x 6180 y 65536 0 65536 out)))
+      (cond ((and (fx= rc 0) (fx= k 7) (not (refuses-negative 2 g app turn x y))) k)
+            ((fx= rc 0) (families (fx+ k 1) g app turn x y out))
+            ((fx= rc 2) (report "runtime leaf family" k (fx+ g 8)) k)
+            (t k)))))
+
+;; 0, or the first failing family.
+(def run () -> i64 (!ffi !io)
+  (families 1 (alloc 16) (alloc 2172) (alloc (fx+ 2232 (pointer-bytes))) (alloc 6180) (alloc 65536) (alloc 24)))
+;; Node calls run, and a native process main.
+(export-c "run" run () -> i32)
+(def main () -> i64 (!ffi !io) (quit (run)))

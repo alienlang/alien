@@ -1,0 +1,19 @@
+;;; The Wasm32 side of native/probe_host.aln. wasm_memory.als hands out linear memory, and there is nowhere to print.
+(module probe_host
+  (export alloc release pointer-bytes address-at report quit)
+
+  (extern-c c-take "probe_take" ((n i64)) -> i64)
+
+  ;; A fresh block of n bytes.
+  (def alloc ((n i64)) -> i64 !ffi (c-take n))
+  (def release ((p i64)) -> i64 (fx* p 0))
+
+  ;; Bytes of a C pointer.
+  (def pointer-bytes () -> i64 4)
+
+  ;; An address that ffi-write-i64 stored at p + at.
+  (def address-at ((p i64) (at i64)) -> i64 !ffi (ffi-read-u32 p at))
+
+  ;; The caller sees only the exit code.
+  (def report ((what str) (k i64) (at i64)) -> i64 (fx* k 0))
+  (def quit ((status i64)) -> i64 status))

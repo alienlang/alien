@@ -1,0 +1,33 @@
+;;; The Wasm32 side of native/codec_host.aln: size_t has 32 bits, there is no effect parser, and the JavaScript caller
+;;; passes the 64-bit extremes, which do not fit an Alien fixnum.
+(module codec_host
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length has-effect-parser)
+
+  (extern-c c-decode "am_amev_decode_profile"
+    ((profile u32) (buf c-ptr) (n i32) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
+  (extern-c c-replies "am_ammr_parse_header"
+    ((buf c-ptr) (n i32) (round c-ptr) (token c-ptr) (gen c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-patch "am_ambp_parse_header"
+    ((buf c-ptr) (n i32) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-wide "probe_wide_record" ((w c-ptr) (k i32)) -> i32)
+  (extern-c c-lowest "probe_lowest_length" ((w c-ptr) (r c-ptr)) -> i32)
+
+  (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> i32)
+  (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> i32)
+  (extern-c c-nul "am_bytes_have_nul" ((s c-ptr) (n u32)) -> i32)
+
+  ;; Whether n bytes are a route, a name of at most `max` bytes, or hold a NUL.
+  (def route? ((s i64) (n i64)) -> bool !ffi (not (fx= (c-route s n) 0)))
+  (def name? ((s i64) (n i64) (max i64)) -> bool !ffi (not (fx= (c-name s n max) 0)))
+  (def nul? ((s i64) (n i64)) -> bool !ffi (not (fx= (c-nul s n) 0)))
+
+  (def decode ((profile i64) (buf i64) (n i64) (hdr i64) (recs i64) (max i64)) -> i64 !ffi
+    (c-decode profile buf n hdr recs max))
+  (def has-effect-parser () -> bool nil)
+  (def parse-effects ((buf i64) (n i64) (epoch i64) (count i64)) -> i64 -1)
+  (def parse-replies ((buf i64) (n i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
+    (c-replies buf n round token gen count))
+  (def parse-patch ((buf i64) (n i64) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
+    (c-patch buf n flags epoch seq count))
+  (def wide-record ((w i64) (k i64)) -> i64 !ffi (c-wide w k))
+  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-lowest w r)))

@@ -1,0 +1,533 @@
+;;; Traces the C entry points of am_runtime.c around its Typed Alien-S leaves: 4,096 cases in each of six families, then
+;;; 6,000 whole turns of a small app. The same program links to the current runtime and to the one from before the port.
+;;; Each family prints the digest of everything it saw. test_runtime_leaf_s.aln makes the functions that am_runtime.c
+;;; keeps static visible to it. runtime_probe.als writes the inputs, and knows every offset.
+;;; Usage: runtime_probe [current]. Table counts that wrapped in the original C are only tried on the current runtime.
+(import probe_host :only (alloc quit))
+
+;; Support leaves.
+(extern-c c-mark "am_probe_mark" ((v i64)) -> i64)
+(extern-c c-bytes "am_probe_bytes" ((p c-ptr) (n i64)) -> i64)
+(extern-c c-take "am_probe_take" ((out c-ptr) (n i64)) -> i64)
+(extern-c c-offset "am_probe_offset" ((k i64)) -> i64)
+(extern-c c-field "am_probe_field" ((app c-ptr) (n i64) (k i64)) -> i64)
+(extern-c c-set-state "am_probe_set_state" ((app c-ptr) (n i64) (state i64)) -> i64)
+(extern-c c-trace-app "am_probe_trace_app" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-trace-turn "am_probe_trace_turn" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-trace-token "am_probe_trace_token" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-phase "am_probe_phase" ((app c-ptr) (n i64) (i i64)) -> i64)
+(extern-c c-stage "am_probe_stage" ((app c-ptr) (n i64) (r i64)) -> i64)
+(extern-c c-settled "am_probe_settled" ((app c-ptr) (n i64) (base i64)) -> i64)
+(extern-c c-tree "am_probe_tree" ((app c-ptr) (n i64) (tree c-ptr) (tn i64)) -> i64)
+(extern-c c-staged "am_probe_staged" ((app c-ptr) (n i64) (tree c-ptr) (tn i64) (i i64)) -> i64)
+(extern-c c-big-count "am_probe_big_count" ((k i64)) -> i64)
+(extern-c c-requests "am_probe_requests" ((app c-ptr) (n i64) (i i64)) -> i64)
+(extern-c c-replies "am_probe_replies" ((app c-ptr) (n i64) (b c-ptr) (bn i64) (i i64)) -> i64)
+(extern-c c-answered "am_probe_answered" ((app c-ptr) (n i64) (count i64)) -> i64)
+(extern-c c-scroll "am_probe_scroll" ((app c-ptr) (n i64) (i i64)) -> i64)
+(extern-c c-scroll-tree "am_probe_scroll_tree" ((app c-ptr) (n i64) (tree c-ptr) (tn i64) (i i64) (r i64)) -> i64)
+(extern-c c-scrolled "am_probe_scrolled" ((tree c-ptr) (n i64)) -> i64)
+(extern-c c-target "am_probe_target" ((node c-ptr) (nn i64) (e c-ptr) (en i64) (text i64) (i i64)) -> i64)
+(extern-c c-event-step "am_probe_event_step" ((e c-ptr) (n i64) (word i64) (j i64)) -> i64)
+(extern-c c-trace-counts "am_probe_trace_counts" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-trace-edit "am_probe_trace_edit" ((app c-ptr) (n i64) (k i64)) -> i64)
+(extern-c c-trace-scrolls "am_probe_trace_scrolls" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-ui-profile "am_probe_ui_profile" ((app c-ptr) (n i64)) -> i64)
+(extern-c c-batch "am_probe_batch" ((app c-ptr) (n i64) (tree c-ptr) (tn i64) (b c-ptr) (bn i64) (i i64)) -> i64)
+(extern-c c-turn "am_probe_turn" ((app c-ptr) (n i64) (tree c-ptr) (tn i64) (b c-ptr) (bn i64) (i i64)) -> i64)
+(extern-c c-commits "am_probe_commits" () -> i64)
+(extern-c c-answer "am_probe_answer" ((app c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-symbol "am_probe_symbol" ((k i64)) -> c-ptr)
+
+;; Public runtime functions. Tokens are 64-bit words, read and passed as signed numbers.
+(extern-c am-create "am_app_create_with_config_profile" ((profile u32) (caps u32) (config c-ptr)) -> c-ptr)
+(extern-c am-destroy "am_app_destroy" ((app c-ptr)) -> void)
+(extern-c am-register "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
+(extern-c am-enter "am_app_enter" ((app c-ptr)) -> i32)
+(extern-c am-leave "am_app_leave" ((app c-ptr)) -> void)
+(extern-c am-guard "am_app_guard_turn" ((app c-ptr)) -> i32)
+(extern-c am-begin "am_turn_begin" ((app c-ptr) (kind i32)) -> i32)
+(extern-c am-rollback "am_turn_rollback" ((app c-ptr)) -> void)
+(extern-c am-commit "am_app_commit" ((app c-ptr) (token i64)) -> i32)
+(extern-c am-abort "am_app_abort" ((app c-ptr) (token i64) (reason u32)) -> i32)
+(extern-c am-step "am_app_step" ((app c-ptr) (b c-ptr) (n u64) (patch c-ptr) (measure c-ptr)) -> i32)
+(extern-c am-provide "am_app_provide_measures"
+  ((app c-ptr) (token i64) (b c-ptr) (n u64) (patch c-ptr) (measure c-ptr)) -> i32)
+(extern-c am-read-effects "am_app_read_effects" ((app c-ptr) (out c-ptr) (n c-ptr)) -> i32)
+(extern-c am-ack "am_app_ack_effects" ((app c-ptr)) -> i32)
+(extern-c am-reply-header "am_ammr_write_header"
+  ((b c-ptr) (cap u64) (round u32) (token i64) (gen u32) (count u32)) -> i32)
+(extern-c am-schema-hash "am_schema_hash" ((b c-ptr) (n u32)) -> u64)
+
+;; Tables that the runtime shares with layout, and the functions it keeps to itself.
+(extern-c am-table "am_alloc_ht32" ((arena c-ptr) (n u32) (cap c-ptr)) -> c-ptr)
+(extern-c am-index-lists "am_index_old_lists" ((app c-ptr) (tree c-ptr) (table c-ptr) (cap c-ptr)) -> i32)
+(extern-c am-find-list "am_old_list" ((tree c-ptr) (table c-ptr) (cap u32) (list u32)) -> u32)
+(extern-c am-staged-slot "am_staged_ht_slot" ((app c-ptr) (table c-ptr) (cap u32) (kind i32) (key u32)) -> c-ptr)
+(extern-c am-staged-build "am_staged_ht_build" ((app c-ptr) (kind i32) (table c-ptr) (cap c-ptr)) -> i32)
+(extern-c am-staged-find "am_staged_ht_find" ((app c-ptr) (table c-ptr) (cap u32) (kind i32) (key u32)) -> u32)
+(extern-c rt-committed "async_committed" ((app c-ptr) (kind u32) (id u32)) -> bool)
+(extern-c rt-remove "async_remove" ((turn c-ptr) (kind u32) (id u32)) -> bool)
+(extern-c rt-index "nidx_build" ((app c-ptr) (index c-ptr)) -> i32)
+(extern-c rt-find "nidx_find" ((index c-ptr) (id u32)) -> c-ptr)
+(extern-c rt-binding "tnode_binding" ((tree c-ptr) (node c-ptr) (kind u32)) -> u32)
+(extern-c rt-validate "measures_validate" ((app c-ptr) (token i64) (b c-ptr) (n u64)) -> i32)
+(extern-c rt-fast-scroll "try_fast_intra_window_scroll" ((app c-ptr) (patch c-ptr) (rc c-ptr)) -> bool)
+(extern-c rt-ui-event "process_ui_event"
+  ((app c-ptr) (index c-ptr) (node c-ptr) (event c-ptr) (fire bool) (state c-ptr)) -> i32)
+
+;; Value builders of AOT code. Values are 64-bit words.
+(extern-c rt-str "am_rt_mk_str" ((ctx c-ptr) (s c-ptr) (n u32) (err c-ptr)) -> u64)
+(extern-c rt-int-str "am_rt_str_from_int" ((ctx c-ptr) (n i64) (err c-ptr)) -> u64)
+(extern-c rt-str-cat "am_rt_str_cat" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> u64)
+(extern-c rt-str-len "am_rt_str_byte_len" ((ctx c-ptr) (s u64) (err c-ptr)) -> i64)
+(extern-c rt-pair "am_rt_mk_pair" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> u64)
+(extern-c rt-vec "am_rt_mk_vec" ((ctx c-ptr) (elems c-ptr) (n u32) (err c-ptr)) -> u64)
+(extern-c rt-vnode "am_rt_mk_vnode" ((ctx c-ptr) (args c-ptr) (n u32) (err c-ptr)) -> u64)
+(extern-c rt-effect "am_rt_mk_effect" ((ctx c-ptr) (kind i64) (payload u64) (err c-ptr)) -> u64)
+(extern-c rt-get "am_rt_struct_get" ((ctx c-ptr) (s u64) (i u32) (err c-ptr)) -> u64)
+(extern-c rt-tag "am_rt_struct_tag_of" ((ctx c-ptr) (s u64) (err c-ptr)) -> u32)
+
+(extern-c c-thread-create "pthread_create" ((id c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-thread-join "pthread_join" ((id u64) (result c-ptr)) -> i32)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+
+;; Bytes of AmApp, of the tree prefix the cases use, of a node, an event record, a node index and the two envelopes.
+(def- app-size () -> i64 197936)
+(def- tree-size () -> i64 9504)
+(def- packet-size () -> i64 212)
+(def- reply-size () -> i64 6168)
+
+;; One line of the trace: a name and 16 hexadecimal digits.
+(def- hex ((v i64) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (hex (fxshr v 4) (fx- n 1) (cat (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)) acc))))
+(def- trace ((name str) (tmp int)) -> i64 (!ffi !io)
+  (c-take tmp 8)
+  (print (cat name " " (hex (ffi-read-u32 tmp 4) 8 "") (hex (ffi-read-u32 tmp 0) 8 "")))
+  0)
+
+(def- bit ((ok bool)) -> i64 (if ok 1 0))
+(def- mark-bool ((ok bool)) -> i64 !ffi (c-mark (bit ok)))
+(def- zero ((p int) (n i64)) -> i64 !ffi (progn (c-memset p 0 n) 0))
+
+;; A field, the tree buffer and the turn of an app.
+(def- field ((app int) (k i64)) -> i64 !ffi (c-field app (app-size) k))
+(def- token ((app int)) -> int !ffi (ffi-read-i64 app (fx+ (c-offset 0) 8)))
+(def- tree-of ((app int) (k i64)) -> int !ffi (ffi-read-ptr app (fx+ (c-offset 2) (fx* k 8))))
+(def- turn-of ((app int)) -> int !ffi (+ app (c-offset 0)))
+
+;; A 64-bit token with its lowest bit changed.
+(def- other-token ((tok int)) -> int (if (= (mod tok 2) 0) (+ tok 1) (- tok 1)))
+
+;;; Begin, abort, commit, slot changes, tokens, completions and effect acknowledgement.
+
+(def- lifecycle-case ((app int) (tmp int) (i i64)) -> i64 !ffi
+  (let* ((r (c-phase app (app-size) i)) (id (mod i 259)))
+    (c-mark (am-guard app))
+    (c-mark (am-begin app (if (fx= (mod i 97) 0) -1 (fxand r 3))))
+    (c-trace-turn app (app-size))
+    (c-trace-token app (app-size))
+    (mark-bool (rt-committed app 8 id))
+    (mark-bool (rt-remove (turn-of app) 8 id))
+    (mark-bool (rt-remove (turn-of app) 8 id))
+    (c-stage app (app-size) r)
+    (c-mark (am-guard app))
+    (c-mark (am-commit app (other-token (token app))))
+    (c-mark (am-abort app (other-token (token app)) 2))
+    (c-mark (am-abort app (token app) 0))
+    (c-mark
+      (if (and (fx> (fxand r 64) 0) (fx= (mod i 3) 0)) (am-commit app (token app))
+        (am-abort app (token app) (if (fx= (fxand i 1) 1) 2 1))))
+    (c-mark (am-commit app (token app)))
+    (zero tmp 16)
+    (c-mark (am-read-effects app 0 (+ tmp 8)))
+    (c-mark (am-read-effects app tmp (+ tmp 8)))
+    (mark-bool (= (ffi-read-u64 tmp 0) (ffi-read-u64 app (c-offset 3))))
+    (c-mark (ffi-read-u32 tmp 8))
+    (c-settled app (app-size) app)
+    (c-mark (am-ack app))
+    0))
+(def- lifecycle ((app int) (tmp int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) 0 (progn (lifecycle-case app tmp i) (lifecycle app tmp (fx+ i 1)))))
+
+;;; Tree, binding and staged indexes, with collisions and duplicate keys. tmp holds a table at 0 and its capacity at 8.
+
+(def- cap ((tmp int)) -> i64 !ffi (ffi-read-u32 tmp 8))
+(def- find-lists ((tree int) (tmp int) (k i64)) -> i64 !ffi
+  (if (fx= k 20) 0
+    (progn (c-mark (am-find-list tree (ffi-read-ptr tmp 0) (cap tmp) (fx* k 256))) (find-lists tree tmp (fx+ k 1)))))
+(def- find-nodes ((tree int) (index int) (k i64)) -> i64 !ffi
+  (if (fx= k 66) 0
+    (let ((n (rt-find index (fx+ (fx* k 2048) 1))))
+      (c-mark (if (= n 0) 0 (+ 1 (/ (- n (+ tree 64)) 144))))
+      (find-nodes tree index (fx+ k 1)))))
+(def- find-staged ((app int) (tmp int) (kind i64) (k i64)) -> i64 !ffi
+  (if (fx= k 18) 0
+    (progn (c-mark (am-staged-find app (ffi-read-ptr tmp 0) (cap tmp) kind (fx* k 128))) (find-staged app tmp kind (fx+ k 1)))))
+
+(def- tables-case ((app int) (tmp int) (index int) (i i64)) -> i64 !ffi
+  (let ((tree (tree-of app 0)) (kind (mod i 3)))
+    (c-tree app (app-size) tree (tree-size))
+    (zero tmp 16)
+    (c-mark (am-index-lists app (if (fx= (mod i 19) 0) 0 tree) tmp (+ tmp 8)))
+    (c-mark (cap tmp))
+    (find-lists tree tmp 0)
+    (zero index 64)
+    (c-mark (rt-index app index))
+    (find-nodes tree index 0)
+    (c-staged app (app-size) tree (tree-size) i)
+    (c-mark (rt-binding tree (+ tree 64) (mod i 5)))
+    (c-mark (am-staged-build app kind tmp (+ tmp 8)))
+    (c-mark (cap tmp))
+    (find-staged app tmp kind 0)
+    (ffi-write-i64 tmp 0 0)
+    (let ((slot (am-staged-slot app tmp 16 kind 0)))
+      (c-mark (if (= slot 0) 999 (/ (- slot (ffi-read-ptr tmp 0)) 4)))
+      (if (= slot 0) 0
+        (progn (ffi-write-i32 slot 0 1) (c-mark (am-staged-find app (ffi-read-ptr tmp 0) 16 kind 0)))))
+    (if (fx>= i 8) 0
+      (progn (mark-bool (not (= (am-table (+ app (c-offset 1)) (c-big-count i) (+ tmp 8)) 0))) (c-mark (cap tmp))))
+    0))
+(def- tables ((app int) (tmp int) (index int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) 0 (progn (tables-case app tmp index i) (tables app tmp index (fx+ i 1)))))
+
+;; Five counts whose doubled value wraps at 32 bits get no table and no capacity.
+(def- refused-tables ((app int) (tmp int) (k i64)) -> bool !ffi
+  (or (fx= k 13)
+      (progn
+        (ffi-write-i64 tmp 8 7)
+        (and (= (am-table (+ app (c-offset 1)) (c-big-count k) (+ tmp 8)) 0) (fx= (cap tmp) 0)
+             (refused-tables app tmp (fx+ k 1))))))
+
+;;; Measurement replies: wrapping IDs, bounds and the order of errors.
+
+(def- measures-case ((app int) (reply int) (patch int) (measure int) (i i64)) -> i64 !ffi
+  (let* ((count (c-requests app (app-size) i)) (n (fx+ 24 (fx* count 12))))
+    (am-reply-header reply n (fxand (field app 4) 65535) 17 (field app 5) count)
+    (c-replies app (app-size) reply (reply-size) i)
+    (c-memset patch 75 72)
+    (zero measure 32)
+    (c-mark (am-provide app 0 reply n patch measure))
+    (c-mark (am-provide app 17 0 n patch measure))
+    (c-mark (am-provide app 17 reply n 0 measure))
+    (c-mark (am-provide app 17 reply n patch 0))
+    (c-mark (am-provide app 17 reply (fx- n 1) patch measure))
+    (c-mark (ffi-read-u32 patch 24))
+    (c-mark (rt-validate app 17 reply n))
+    (c-answered app (app-size) count)))
+(def- measures ((app int) (reply int) (patch int) (measure int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) (c-set-state app (app-size) 0)
+    (progn (measures-case app reply patch measure i) (measures app reply patch measure (fx+ i 1)))))
+
+;;; The in-place scroll path, its patches and the committed fields of the node.
+
+(def- scroll-case ((app int) (patch int) (tmp int) (i i64)) -> i64 !ffi
+  (let ((r (c-scroll app (app-size) i)) (tree (tree-of app 0)))
+    (am-begin app 0)
+    (c-scroll-tree app (app-size) tree (tree-size) i r)
+    (zero patch 72)
+    (ffi-write-i32 tmp 0 -77)
+    (let ((fast (rt-fast-scroll app patch tmp)))
+      (mark-bool fast)
+      (c-mark (ffi-read-i32 tmp 0))
+      (c-mark (field app 3))
+      (if fast
+        (progn (c-bytes (ffi-read-ptr patch 16) (ffi-read-u32 patch 24)) (c-mark (am-commit app (ffi-read-i64 patch 0))))
+        (progn (am-rollback app) 0)))
+    (c-scrolled tree (tree-size))))
+(def- scroll ((app int) (patch int) (tmp int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) 0 (progn (scroll-case app patch tmp i) (scroll app patch tmp (fx+ i 1)))))
+
+;;; UI events through the staging adapter, with handlers that fail. The table is an AmAotVTable: fn_init is at 32,
+;;; fn_update at 40, fn_view at 48 and fn_render_row at 56.
+
+(def- failing-view ((ctx int) (state int) (out int)) -> i64 !ffi
+  (progn (c-mark (ffi-read-u8 (turn-of (ffi-read-ptr ctx 0)) 17)) -30))
+(def- failing-update ((ctx int) (state int) (event int) (out int)) -> i64 !ffi (progn (c-mark 2766) -31))
+(def- failing-table () -> int !ffi
+  (let ((vt (alloc 72)))
+    (zero vt 72)
+    (ffi-write-ptr vt 40 (ffi-callback failing-update ((ctx c-ptr) (state u64) (event u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback failing-view ((ctx c-ptr) (state u64) (out c-ptr)) -> i32))
+    vt))
+
+;; Trace the bytes of a string value, which follow its 8-byte header. The low three bits of a value are its tag, 2 for a
+;; string. The runtime must find that string in one of the spaces of ctx. `err` is a spare error word. Return whether
+;; the value is a string.
+(def- mark-text ((ctx int) (v int) (err int)) -> bool !ffi
+  (and (= (mod v 8) 2)
+       (let ((n (rt-str-len ctx v err)))
+         (if (fx= (ffi-read-i32 err 0) 0) (progn (c-bytes (+ v 6) n) t) (error "a string lies outside the runtime")))))
+
+(def- ui-steps ((app int) (index int) (node int) (event int) (state int) (word i64) (j i64)) -> i64 !ffi
+  (if (fx= j 8) 0
+    (let ((fire (fx= (c-event-step event 64 word j) 1)))
+      (c-mark (rt-ui-event app index node event fire state))
+      (ui-steps app index node event state word (fx+ j 1)))))
+
+;; The text of edit k follows its status, so mark that first.
+(def- trace-edits ((app int) (err int) (k i64)) -> i64 !ffi
+  (if (fx= k (field app 2)) 0
+    (progn
+      (c-trace-edit app (app-size) k)
+      (c-mark 1)
+      (if (mark-text (+ app (c-offset 6)) (ffi-read-u64 app (fx+ (fx+ (c-offset 4) (fx* k 24)) 16)) err) 0
+        (error "a staged edit holds no string"))
+      (trace-edits app err (fx+ k 1)))))
+(def- dispatch-case ((app int) (index int) (node int) (event int) (text int) (state int) (i i64)) -> i64 !ffi
+  (let ((word (c-target node 144 event 64 text i)))
+    (am-begin app 0)
+    (zero index 64)
+    (ffi-write-i32 index 56 16)
+    (ffi-write-i64 state 0 1)
+    (ui-steps app index node event state word 0)
+    (c-trace-counts app (app-size))
+    (trace-edits app (+ state 8) 0)
+    (c-trace-scrolls app (app-size))
+    (am-rollback app)
+    0))
+(def- dispatch ((app int) (index int) (node int) (event int) (text int) (state int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) 0
+    (progn (dispatch-case app index node event text state i) (dispatch app index node event text state (fx+ i 1)))))
+
+;;; Host batches through the public step. An envelope holds the token at 0, the patch at 16, its length at 24 and the
+;;; completions at 28 and 32.
+
+(def- batch-case ((app int) (packet int) (patch int) (measure int) (i i64)) -> i64 !ffi
+  (let* ((n (c-batch app (app-size) (tree-of app 0) (tree-size) packet 110 i)) (rc (am-step app packet n patch measure)))
+    (c-mark rc)
+    (c-mark (ffi-read-u32 patch 24))
+    (c-mark (ffi-read-u32 patch 28))
+    (c-mark (field app 0))
+    (if (fx= rc 2)
+      (progn
+        (c-bytes (ffi-read-ptr patch 16) (ffi-read-u32 patch 24))
+        (c-mark (ffi-read-u32 (ffi-read-ptr patch 32) 4))
+        (c-mark (am-abort app (ffi-read-i64 patch 0) 1)))
+      0)
+    (c-mark (am-step app packet n 0 measure))
+    (c-mark (am-step app packet n patch 0))
+    0))
+(def- batches ((app int) (packet int) (patch int) (measure int) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) 0 (progn (batch-case app packet patch measure i) (batches app packet patch measure (fx+ i 1)))))
+
+;;; A small AOT app with text to measure, controls, a scroll view and a lazy list. An integer n is the value 8n, and the
+;;; empty value is 1. AOT code gets no user pointer, so the app's scratch block hangs off the unused fn_migrate entry of
+;;; its table: an error word at 0, a count of updates at 8, a spare error word at 16, arguments from 64, styles from 128,
+;;; children from 320, list fields from 384 and texts from 448.
+
+(def- scratch-of ((ctx int)) -> int !ffi (ffi-read-ptr (ffi-read-ptr (ffi-read-ptr ctx 0) (c-offset 5)) 64))
+(def- num ((x int)) -> int (mod (+ (* x 8) 18446744073709551616) 18446744073709551616))
+(def- val! ((p int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 p (fx* i 8) v) 0))
+
+;; Write a short text at p.
+(def- text! ((p int) (s str) (i i64)) -> i64 !ffi
+  (if (fx= i (len s)) i (progn (ffi-write-u8 p i (byte s i)) (text! p s (fx+ i 1)))))
+
+;; A vector of one (key . value) pair.
+(def- entry ((ctx int) (m int) (key i64) (v int)) -> int !ffi
+  (let ((p (rt-pair ctx (num key) v m))) (val! (+ m 64) 0 p) (rt-vec ctx (+ m 64) 1 m)))
+
+;; The 17 style numbers of a view: automatic size, grow and shrink off, opaque. A positive height fixes the height.
+(def- styles ((m int) (h i64) (i i64)) -> i64 !ffi
+  (if (fx= i 17) 0
+    (progn
+      (val! (+ m 128) i
+        (num (cond ((and (fx= i 1) (fx> h 0)) h)
+                   ((or (fx= i 0) (fx= i 1) (fx= i 13)) -1)
+                   ((or (fx= i 3) (fx= i 5)) 536870911)
+                   ((fx= i 12) (if (fx> h 0) 0 1))
+                   ((fx= i 14) 3)
+                   ((fx= i 16) 255)
+                   (t 0))))
+      (styles m h (fx+ i 1)))))
+
+;; One view of the given kind.
+(def- element ((ctx int) (m int) (kind i64) (key int) (props int) (binds int) (kids int) (h i64) (extra int)) -> int !ffi
+  (styles m h 0)
+  (let ((style (rt-vec ctx (+ m 128) 17 m)) (a (+ m 64)))
+    (val! a 0 (num kind)) (val! a 1 (num key)) (val! a 2 props) (val! a 3 binds) (val! a 4 kids) (val! a 5 style)
+    (val! a 6 extra)
+    (rt-vnode ctx a 7 m)))
+
+;; A text view that shows `head` and n.
+(def- label ((ctx int) (m int) (key int) (head str) (n int)) -> int !ffi
+  (let* ((size (text! (+ m 448) head 0)) (a (rt-str ctx (+ m 448) size m)) (b (rt-int-str ctx n m)))
+    (element ctx m 4 key (entry ctx m 100 (rt-str-cat ctx a b m)) 1 1 0 1)))
+
+;; The first error of a callback.
+(def- fresh ((ctx int)) -> int !ffi (let ((m (scratch-of ctx))) (ffi-write-i32 m 0 0) m))
+(def- status ((m int)) -> i64 !ffi (ffi-read-i32 m 0))
+
+(def- screen-init ((ctx int) (out int)) -> i64 !ffi (progn (val! out 0 0) 0))
+
+;; Whether n has the bit of value k.
+(def- has-bit ((n int) (k i64)) -> bool (= (mod (/ n k) 2) 1))
+
+;; Text, a button, a field, a scroll view and a lazy list, all bound. The list leaves with bit 7 of the state.
+(def- screen ((ctx int) (state int) (out int)) -> i64 !ffi
+  (let* ((m (fresh ctx)) (n (/ state 8)) (kids (+ m 320)) (rows (+ m 384)) (tall (label ctx m 1 "tall " (/ n 16))))
+    (val! kids 0 (label ctx m 1 "count " n))
+    (val! kids 1 (element ctx m 5 2 1 (entry ctx m 2 (num 7)) 1 320 1))
+    (let ((id (entry ctx m 16 (num 23)))) (val! kids 2 (element ctx m 6 3 id (entry ctx m 4 (num 8)) 1 320 1)))
+    (val! rows 0 tall)
+    (let ((inner (rt-vec ctx rows 1 m)))
+      (val! kids 3 (element ctx m 8 4 1 (if (has-bit n 64) (entry ctx m 6 (num 9)) 1) inner 200 1)))
+    ;; List 33 has 50 rows of height 128 and an overscan of 1.
+    (val! rows 0 (num 33)) (val! rows 1 (num 50)) (val! rows 2 (num 128)) (val! rows 3 (num 1)) (val! rows 4 (num 1))
+    (val! rows 5 0) (val! rows 6 0)
+    (let ((list (rt-vec ctx rows 7 m)))
+      (val! kids 4 (element ctx m 9 5 1 (if (has-bit n 32) (entry ctx m 6 (num 10)) 1) 1 640 list)))
+    (let ((all (rt-vec ctx kids (if (has-bit n 128) 4 5) m)))
+      (val! out 0 (element ctx m 1 0 1 1 all 0 1)))
+    (status m)))
+
+(def- screen-row ((ctx int) (state int) (list int) (row int) (out int)) -> i64 !ffi
+  (let ((m (fresh ctx))) (val! out 0 (label ctx m row "row " row)) (status m)))
+
+;; Trace the first seven fields of an event.
+(def- mark-fields ((ctx int) (m int) (event int) (i i64)) -> i64 !ffi
+  (if (fx= i 7) 0
+    (let ((v (rt-get ctx event i m)))
+      (c-mark (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+      (mark-fields ctx m event (fx+ i 1)))))
+
+;; Trace every field of the event. Scrolls keep the state, some events fail, and one in four starts a timer or logs.
+(def- screen-update ((ctx int) (state int) (event int) (out int)) -> i64 !ffi
+  (let* ((m (fresh ctx)) (kind (fxand (rt-tag ctx event m) 65535)) (held (fx+ (ffi-read-i64-fx m 8) 1)))
+    (mark-fields ctx m event 0)
+    (mark-text ctx (rt-get ctx event 7 m) (+ m 16))
+    (c-mark kind)
+    (ffi-write-i64 m 8 held)
+    (if (fx= (mod held 61) 0) -30
+      (let ((next (if (and (fx= kind 6) (not (fx= (mod held 8) 0))) state (num (+ (/ state 8) 1)))))
+        (text! (+ m 448) "100" 0)
+        (let ((effects
+                (if (not (fx= (mod held 4) 0)) 1
+                  (let ((payload (rt-str ctx (+ m 448) 3 m)))
+                    (val! (+ m 64) 0 (rt-effect ctx (if (fx= (mod held 8) 0) 1 2) payload m))
+                    (rt-vec ctx (+ m 64) 1 m)))))
+          (val! out 0 (rt-pair ctx next effects m))
+          (status m))))))
+
+;; Its table: ABI 1, timers and logs, and a state schema of one integer.
+(def- screen-table () -> int !ffi
+  (let ((vt (alloc 72)) (schema (alloc 3)) (m (alloc 512)))
+    (zero vt 72)
+    (zero m 512)
+    (ffi-write-u8 schema 0 0) (ffi-write-u8 schema 1 0) (ffi-write-u8 schema 2 2)
+    (ffi-write-i32 vt 0 1)
+    (ffi-write-i32 vt 4 3)
+    (ffi-write-u64 vt 8 (am-schema-hash schema 3))
+    (ffi-write-ptr vt 16 schema)
+    (ffi-write-i32 vt 24 3)
+    (ffi-write-ptr vt 32 (ffi-callback screen-init ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback screen-update ((ctx c-ptr) (state u64) (event u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback screen ((ctx c-ptr) (state u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 56
+      (ffi-callback screen-row ((ctx c-ptr) (state u64) (list i64) (row i64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 64 m)
+    vt))
+
+;; Answer every measurement request in reverse order, after two replies that must fail: a wrong token, then a width past
+;; the largest coordinate. The measure envelope holds the token at 0, the generation at 8, the round at 12, and the
+;; request packet at 16 and 24.
+(def- answer ((app int) (reply int) (patch int) (measure int)) -> i64 !ffi
+  (let* ((tok (ffi-read-i64 measure 0)) (gen (ffi-read-u32 measure 8)) (round (ffi-read-u16 measure 12)))
+    (c-bytes (ffi-read-ptr measure 16) (ffi-read-u32 measure 24))
+    (let* ((count (c-answer app (app-size) reply (reply-size))) (n (fx+ 24 (fx* count 12))))
+      (am-reply-header reply n round tok gen count)
+      (c-mark (am-provide app (+ tok 1) reply n patch measure))
+      (ffi-write-i32 reply 28 536870912)
+      (c-mark (am-provide app tok reply n patch measure))
+      (ffi-write-i32 reply 28 (if (fx= count 1) 536870911 500))
+      (am-provide app tok reply n patch measure))))
+
+;; Trace a pending patch with its completions and receipts, then commit it or, one time in seven, abort it. A measure
+;; reply must not pass for it.
+(def- mark-ids ((p int) (n i64) (k i64)) -> i64 !ffi
+  (if (fx= k n) 0 (progn (c-mark (ffi-read-u32 p (fx+ (fx* k 8) 4))) (mark-ids p n (fx+ k 1)))))
+(def- settle ((app int) (packet int) (patch int) (measure int) (other int)) -> i64 !ffi
+  (let ((tok (ffi-read-i64 patch 0)))
+    (am-reply-header packet 24 0 tok (ffi-read-u32 patch 12) 0)
+    (c-mark (am-provide app tok packet 24 other measure))
+    (c-bytes (ffi-read-ptr patch 16) (ffi-read-u32 patch 24))
+    (mark-ids (ffi-read-ptr patch 32) (ffi-read-u32 patch 28) 0)
+    (c-bytes (ffi-read-ptr patch 48) (fx* 8 (ffi-read-u32 patch 40)))
+    (c-bytes (ffi-read-ptr patch 64) (fx* 12 (ffi-read-u32 patch 56)))
+    (c-mark (if (fx= (c-commits) 1) (am-commit app tok) (am-abort app tok 1)))
+    0))
+
+;; Turns from i on. The counts of measured, patched, in-place and completed turns show in the trace that the corpus
+;; reaches every kind.
+(def- finish-measures ((app int) (reply int) (patch int) (measure int) (rc i64) (rounds i64)) -> (pair i64 i64) !ffi
+  (if (not (fx= rc 1)) (cons rc rounds)
+    (progn (c-mark rc) (finish-measures app reply patch measure (answer app reply patch measure) (fx+ rounds 1)))))
+(def- turns ((app int) (packet int) (reply int) (patch int) (measure int) (other int) (tmp int) (i i64) (seen (vec i64)))
+  -> (vec i64) !ffi
+  (if (fx= i 6000) seen
+    ;; A tree header holds its capacity at 28. Properties and bindings lie at the far end.
+    (let* ((tree (tree-of app (field app 1))) (n (c-turn app (app-size) tree (ffi-read-u32 tree 28) packet (packet-size) i))
+           (r (finish-measures app reply patch measure (am-step app packet n patch measure) 0)) (fast (field app 3))
+           (patched (fx= (car r) 2)) (done (if patched (ffi-read-u32 patch 28) 0)))
+      (c-mark (car r))
+      (c-mark fast)
+      (if patched (settle app packet patch measure other) 0)
+      (zero tmp 16)
+      (c-mark (am-read-effects app tmp (+ tmp 8)))
+      (if (= (ffi-read-ptr tmp 0) 0) 0 (c-bytes (ffi-read-ptr tmp 0) (ffi-read-u32 tmp 8)))
+      (am-ack app)
+      (c-trace-app app (app-size))
+      (turns app packet reply patch measure other tmp (fx+ i 1)
+        (vec (fx+ (at seen 0) (cdr r)) (fx+ (at seen 1) (bit patched))
+             (fx+ (at seen 2) (bit (and patched (fx>= fast 2)))) (fx+ (at seen 3) done))))))
+
+(def- run-turns ((packet int) (reply int) (patch int) (measure int) (tmp int)) -> i64 (!ffi !io)
+  (let ((app (am-create 2 3 (c-symbol 1))))
+    (if (or (= app 0) (not (fx= (am-register app (screen-table)) 0))) 4
+      (let ((seen (turns app packet reply patch measure (alloc 72) tmp 0 (vec 0 0 0 0))))
+        (am-destroy app)
+        (trace "turns" tmp)
+        (print (cat "measured " (str (at seen 0)) " patched " (str (at seen 1)) " in-place " (str (at seen 2)) " completed "
+                    (str (at seen 3))))
+        0))))
+
+;; Missing apps and envelopes, a thread that does not own the app, and an app that is busy. The thread runs
+;; am_app_ack_effects itself, so its result is the status.
+(def- admission ((app int) (tmp int)) -> bool !ffi
+  (and (fx= (am-commit 0 1) -1) (fx= (am-abort 0 1 1) -1) (fx= (am-step app 0 0 0 0) -1)
+       (fx= (c-thread-create tmp 0 (c-symbol 2) app) 0) (fx= (c-thread-join (ffi-read-u64 tmp 0) (+ tmp 8)) 0)
+       (fx= (ffi-read-i32 tmp 8) -20) (fx= (am-enter app) 0)
+       (let ((rc (am-ack app))) (am-leave app) (fx= rc -21))))
+
+;; The six families on one small app.
+(def- run-cases ((app int) (packet int) (reply int) (patch int) (measure int) (tmp int)) -> i64 (!ffi !io)
+  (let ((index (alloc 64)) (node (alloc 144)) (event (alloc 64)) (text (alloc 5)))
+    (lifecycle app tmp 0)
+    (trace "lifecycle" tmp)
+    (tables app tmp index 0)
+    (trace "tables" tmp)
+    (measures app reply patch measure 0)
+    (trace "measures" tmp)
+    (scroll app patch tmp 0)
+    (trace "scroll" tmp)
+    (c-ui-profile app (app-size))
+    (ffi-write-ptr app (c-offset 5) (failing-table))
+    (text! text "touch" 0)
+    (dispatch app index node event text tmp 0)
+    (trace "dispatch" tmp)
+    (batches app packet patch measure 0)
+    (trace "batches" tmp)
+    (am-destroy app)
+    0))
+
+;; 0, 2 for a wrong admission, 3 for a table that should have been refused and 4 for an app that does not start.
+(def- run ((current bool)) -> i64 (!ffi !io)
+  (let ((app (am-create 2 0 (c-symbol 0))) (packet (alloc (packet-size))) (reply (alloc (reply-size))) (patch (alloc 72))
+        (measure (alloc 32)) (tmp (alloc 16)))
+    (cond
+      ((or (= app 0) (not (admission app tmp))) 2)
+      ((and current (not (refused-tables app tmp 8))) 3)
+      (t (run-cases app packet reply patch measure tmp) (run-turns packet reply patch measure tmp)))))
+
+(def main () -> i64 (!ffi !io) (quit (run (= (len (sys-argv)) 2))))
