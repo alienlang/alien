@@ -1,0 +1,94 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Independent known answers for previously uncovered store.crdt_wire, web.proto and mvc.params.
+;;; Three pure deterministic fixture programs print actual bytes, graph nodes, decoded values and refusals.
+;;; Python standard-library CRC/ULEB128, graph-duality and URL decoding models supply authored vectors.
+;;; The landed harness owns bounds, compiler sharing, exact DLL checks and private Wine cleanup.
+;;; Not covered here: CRDT state cycles/dangling/duplicate ids, element/pending caps, replica/counter
+;;; range refusals, invalid insert UTF-8, minimum/maximum frame-cap clamping and every ULEB overflow.
+;;; Not covered here: multipart parsing/overrides, body-size limits, duplicate singleton headers,
+;;; JSON root/value variants, context accessors, actor execution or every invalid FSM topology.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_crdt_fsm_parse_parity_test.aln --no-skip
+(import mt_test_helpers :only (tally3-check))
+(import win64_parity_harness :as h)
+
+;; Longest compiler job first; concurrency remains the landed harness's shared policy.
+(def- programs () -> (list str) (list "params" "wire" "fsm"))
+
+;; Only these three files are programs; vectors and w are pure supporting modules.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_crdt_fsm_parse_parity")
+
+;; Each build has a disjoint bounded compile log and uses the standard shared compiler slots.
+(def- compile-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 100 (h/file-of env b ".cc")
+              (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (h/build-opt b)
+                        "--file" (cat (fixtures) "/" (h/build-name b) ".aln"))
+                (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                  (list "--bin" (h/file-of env b ".exe")))))
+        (compile-jobs env (cdr bs))))))
+
+;; Adapt run-files results to the landed check-compiled format without masking exit codes.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+
+;; Bound executions through run-files, serially to avoid competing Wine prefix initialization.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Tampering checks apply to all four builds, not just the Linux reference.
+(def- damage-refused? ((out str)) -> bool !io
+  (let ((nl (string-find out "\n" 0)))
+    (and (h/tampering-refused? out)
+      (not (h/same? out (cat out "x")))
+      (not (h/same? out (if (fx< nl 0) "" (sub out (fx+ nl 1) (len out)))))
+      (not (h/same? out "")))))
+
+;; Only complete, successful known-answer runs can enter the Linux reference map.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? text text)))
+           (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (st2 (tally3-check st1 (cat (h/label b) " asserts independent known answers") ok))
+           (st3 (tally3-check st2 (cat (h/label b) " rejects eight transcript mutations")
+                  (and ok (damage-refused? text)))))
+      (references st3 (cdr bs) (cdr rs) (if ok (put out (h/title b) text) out)))))
+
+;; Exit code, empty stderr, all bytes and completion are required on every remaining build.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (st1 (h/check-run st (cat (h/label b) " runs") r))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? (get-or refs (h/title b) "") (at r 1)))))
+      (compare
+        (tally3-check (tally3-check st1 (cat (h/label b) " prints byte-identical checked values") ok)
+          (cat (h/label b) " rejects eight transcript mutations") (and ok (damage-refused? (at r 1))))
+        (cdr bs) (cdr rs) refs))))
+
+;; Run helpers never escape the harness supervisor's process ownership or time budget.
+(def- run-builds ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Run)
+  (!io !fs-ro !exec !actors !try)
+  (h/run-files env 1 (jobs env bs vars runner)))
+
+;; Compile all target/optimization tuples once; harness PE/COFF checks enforce the exact DLL allowlist.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append l1 l2 wins))
+         (st1 (h/check-compiled (list 0 0 0) env all (compiled all (h/run-files env (h/compilers) (compile-jobs env all)))))
+         (ref (references st1 l1 (run-builds env l1 nil nil) (map)))
+         (st2 (compare (car ref) l2 (run-builds env l2 nil nil) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (compare st3 wins (run-builds env wins (h/wine-vars env tools) (list (h/tools-runner tools))) (cdr ref)))))))
+
+;; The landed suite-main makes --no-skip fail closed and cleans even after signals.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_crdt_fsm_parse_parity" (cdr (sys-argv)) 520 suite))

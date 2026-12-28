@@ -129,6 +129,7 @@
     "phase2b_apple_test.aln"
     "win64_cli_flags_errors_parity_test.aln"
     "win64_document_binary_mods_parity_test.aln"
+    "win64_crdt_fsm_parse_parity_test.aln"
     "win64_formats_parsers_parity_test.aln"
     "win64_checked_media_net_parity_test.aln"
     "win64_crypto_mac_kdf_parity_test.aln"

@@ -1,0 +1,30 @@
+;;; Independent Python zlib/ULEB128, graph-duality and urllib reference vectors.
+;;; Regeneration source is published with the suite review evidence; no Alien output is an input.
+(module vectors
+  (export ops-hex state-hex wide-hex empty-hex ops-size state-one-hex state-two-hex state-two-size
+          wire-bad protocol-refs query-src query-refs)
+  ;; Standard-derived expected ops-hex.
+  (def ops-hex () "414352440101020101010100036162630201040482808080800215c51c2e")
+  ;; Standard-derived expected state-hex.
+  (def state-hex () "41435244010201020101010100036162630201040482808080800295b7b8d7")
+  ;; Standard-derived expected wide-hex.
+  (def wide-hex () "4143524401010201ffffff07fdffffffff01fdffffffff0100027879027f8001808001ffffffffffffffff0f33cab3e2")
+  ;; Standard-derived expected empty-hex.
+  (def empty-hex () "41435244010100c6d1a0b8")
+  ;; Standard-derived expected ops-size.
+  (def ops-size () 30)
+  ;; Independently CRC-framed state with replica 7 and one abc run at max-op-bytes 3.
+  (def state-one-hex () "41435244010207010101010100036162631ef2cdf3")
+  ;; The same state cut into ab and c at max-op-bytes 2, including the second run's causal origin.
+  (def state-two-hex () "4143524401020702010101010002616201010303828080808002016340a949bb")
+  ;; Exact frame-byte boundary for the two-run state.
+  (def state-two-size () 32)
+  ;; Standard-derived expected wire-bad.
+  (def wire-bad () (list (list "wire.crc" "414352440101020101010100036162630201040482808080800215c51c2f" "crdt: frame CRC-32 mismatch") (list "wire.magic" "4243524401010201010101000361626302010404828080808002ed284bdc" "crdt: bad frame magic") (list "wire.version" "414352440201020101010100036162630201040482808080800255686417" "crdt: unsupported frame version") (list "wire.kind" "414352440103020101010100036162630201040482808080800268c4d8ca" "crdt: unknown frame kind") (list "wire.count-varint" "41435244010181000101010100036162630cb4c5f4" "crdt: malformed op count") (list "wire.tag" "41435244010101030101010003616263d2e24ff9" "crdt: unknown op tag") (list "wire.trailing" "414352440101020101010100036162630201040482808080800278adee2fe1" "crdt: trailing bytes after the last op") (list "wire.text-past" "41435244010101010101010004616263edf26e4a" "crdt: text length past the frame") (list "wire.text-varint" "4143524401010101010101008300616263a45c4943" "crdt: malformed text length") (list "wire.field-varint" "41435244010101018000010100036162633ffe62d1" "crdt: malformed op field")))
+  ;; Standard-derived expected protocol-refs.
+  (def protocol-refs () (list (list "unary" (list (list "send" "rpcreq" 1) (list "recv" "rpcresp" 2) (list "end")) (list (list "recv" "rpcreq" 1) (list "send" "rpcresp" 2) (list "end"))) (list "sstr" (list (list "send" "rpcreq" 1) (list "offer" 2 3) (list "recv" "streamitem" 1) (list "recv" "streamend" 4) (list "end")) (list (list "recv" "rpcreq" 1) (list "select" 2 3) (list "send" "streamitem" 1) (list "send" "streamend" 4) (list "end"))) (list "cstr" (list (list "select" 1 2) (list "send" "streamitem" 0) (list "send" "streamhalfclose" 3) (list "recv" "rpcresp" 4) (list "end")) (list (list "offer" 1 2) (list "recv" "streamitem" 0) (list "recv" "streamhalfclose" 3) (list "send" "rpcresp" 4) (list "end"))) (list "bidi" (list (list "send" "streamopen" 1) (list "select" 2 4) (list "send" "streamitem" 3) (list "recv" "streamitem" 1) (list "send" "streamend" 5) (list "recv" "streamend" 6) (list "end")) (list (list "recv" "streamopen" 1) (list "offer" 2 4) (list "recv" "streamitem" 3) (list "send" "streamitem" 1) (list "recv" "streamend" 5) (list "send" "streamend" 6) (list "end"))) (list "live" (list (list "send" "attachgrant" 1) (list "recv" "mountack" 2) (list "select" 3 5) (list "send" "liveevent" 4) (list "recv" "livepatch" 2) (list "send" "liveclose" 6) (list "end")) (list (list "recv" "attachgrant" 1) (list "send" "mountack" 2) (list "offer" 3 5) (list "recv" "liveevent" 4) (list "send" "livepatch" 2) (list "recv" "liveclose" 6) (list "end"))) (list "txn" (list (list "send" "txnbegin" 1) (list "recv" "snaphandle" 2) (list "select" 3 5) (list "send" "txnop" 4) (list "recv" "txnopres" 2) (list "send" "txncommitorabort" 6) (list "recv" "txnoutcome" 7) (list "end")) (list (list "recv" "txnbegin" 1) (list "send" "snaphandle" 2) (list "offer" 3 5) (list "recv" "txnop" 4) (list "send" "txnopres" 2) (list "recv" "txncommitorabort" 6) (list "send" "txnoutcome" 7) (list "end"))) (list "data" (list (list "send" "streamsub" 1) (list "offer" 2 3) (list "recv" "batchorgap" 1) (list "recv" "streamdone" 4) (list "end")) (list (list "recv" "streamsub" 1) (list "select" 2 3) (list "send" "batchorgap" 1) (list "send" "streamdone" 4) (list "end")))))
+  ;; Standard-derived expected query-src.
+  (def query-src () "u-name=Ada+Lovelace&tag=x&tag=y&expr=a%26b%3Dc&utf=%C3%A9&empty=&flag")
+  ;; Standard-derived expected query-refs.
+  (def query-refs () (list (list "empty" (list "")) (list "expr" (list "a&b=c")) (list "flag" (list "")) (list "name" (list "Ada Lovelace")) (list "tag" (list "x" "y")) (list "utf" (list (cat (bytes-byte 195) (bytes-byte 169))))))
+)

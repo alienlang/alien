@@ -1,0 +1,18 @@
+;;; Print actual computed values, including complete Result refusals, before every assertion.
+(module w
+  (import result :as r)
+  (import str :as s)
+  (export check must bytes finish)
+  ;; Failed checks name their actual values too; no boolean witness substitutes for a value.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+  ;; Setup cannot silently continue with an empty value after a library refusal.
+  (def (must a) ((value (r/Result a str))) -> a
+    (match value ((r/Ok v) v) ((r/Err e) (error (cat "setup: " e)))))
+  ;; A corrupt reference hex literal is a setup failure, not an empty frame.
+  (def bytes ((hex str)) -> str
+    (let ((value (s/hex-to-bytes hex))) (if (stringp value) value (error "invalid reference hex"))))
+  ;; Required terminal marker is identical on Linux and Win64.
+  (def finish ((checks str)) -> i64 (!io !exec)
+    (progn (write-stdout checks) (write-stdout "complete\n") 0)))
