@@ -5,7 +5,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import wasm_bin :as wb)
-(import mt_test_helpers :only (no-skip-strict-mode-p))
+(import mt_test_helpers :only (find-in-safe-dirs no-skip-strict-mode-p))
 
 ;; Exercise committed scratch, a leaf call and checked stores before the epilogue.
 (def codec ()
@@ -291,8 +291,85 @@
           (let ((ver (s/trim (run-tool (list ld "--version")))))
             (run-level dir ld ver node js "-O2") (run-level dir ld ver node js "-Os")))))))
 
+;; `bin` directories under the two Homebrew prefixes that can hold `wasm-ld`. The `llvm` formula bundles LLD only through
+;; version 18; later releases ship it in `lld`. None of the `llvm` kegs is linked onto the default PATH.
+(def- brew-ld-dirs ((arm str) (intel str)) -> (list str)
+  (list (cat arm "/opt/llvm/bin") (cat intel "/opt/llvm/bin") (cat arm "/opt/lld/bin") (cat intel "/opt/lld/bin")
+        (cat arm "/opt/llvm@18/bin") (cat intel "/opt/llvm@18/bin")))
+
+;; Choose the linker: a safe `env` override, the PATH hit from `sh/which`, then a safe `wasm-ld` in `dirs`, else nil.
+(def- choose-ld ((env (? str)) (hit (? str)) (dirs (list str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((and (stringp env) (sh/safe-exe-p env)) env)
+    ((stringp hit) hit)
+    (t (let ((ld (find-in-safe-dirs "wasm-ld" dirs))) (if (equal ld "") nil ld)))))
+
+;; Create `dir/name/wasm-ld` with the given file mode and return its directory.
+(def- fake-ld ((dir str) (name str) (mode str)) -> str (!fs !fs-ro !exec)
+  (let* ((d (cat dir "/" name)) (p (cat d "/wasm-ld")))
+    (if (not (sh/mkdir-p d)) (error (cat "[FAIL] wasm-ld lookup: mkdir " d)))
+    (write-file p "#!/bin/sh\nexit 0\n")
+    (if (not (and (sh/chmod "0755" d) (sh/chmod mode p))) (error (cat "[FAIL] wasm-ld lookup: chmod " p)))
+    d))
+
+;; Create a usable fake linker in every `names` directory under `dir`.
+(def- fake-lds ((dir str) (names (list str))) -> i64 (!fs !fs-ro !exec)
+  (if (null names) 0 (progn (fake-ld dir (car names) "0755") (fake-lds dir (cdr names)))))
+
+;; Fail unless the linker lookup returned `want`.
+(def- check-ld ((what str) (got (? str)) (want (? str))) -> i64
+  (if (equal got want) 0
+    (error (cat "[FAIL] wasm-ld lookup: " what ": got " (or got "nil") ", want " (or want "nil")))))
+
+;; Check that `dirs` are tried in the order of `kegs`, disabling each chosen linker to expose the next.
+(def- check-brew-order ((dir str) (dirs (list str)) (kegs (list str))) -> i64 (!fs !fs-ro !exec)
+  (if (null kegs) (check-ld "every Homebrew directory disabled" (choose-ld nil nil dirs) nil)
+    (let ((ld (cat dir "/" (car kegs) "/wasm-ld")))
+      (check-ld "Homebrew directory order" (choose-ld nil nil dirs) ld)
+      (if (not (sh/chmod "0644" ld)) (error (cat "[FAIL] wasm-ld lookup: chmod " ld)))
+      (check-brew-order dir dirs (cdr kegs)))))
+
+;; Create every Homebrew directory under two fake prefixes in `dir`, then check their order.
+(def- brew-selftest ((dir str)) -> i64 (!fs !fs-ro !exec)
+  (let ((arm (cat dir "/arm")) (intel (cat dir "/intel"))
+        (kegs '("arm/opt/llvm/bin" "intel/opt/llvm/bin" "arm/opt/lld/bin" "intel/opt/lld/bin"
+                "arm/opt/llvm@18/bin" "intel/opt/llvm@18/bin")))
+    (fake-lds dir kegs)
+    ;; A loose umask must not make the parent directories unsafe.
+    (run-tool (list "chmod" "-R" "go-w" arm intel))
+    (check-brew-order dir (brew-ld-dirs arm intel) kegs)))
+
+;; Check the lookup order on fake linkers, and that unsafe or missing `WASM_LD` and Homebrew linkers never count.
+;; `sh/safe-exe-p` refuses everything below an unsafe TMPDIR, so skip these checks there.
+(def- lookup-selftest ((dir str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((a (fake-ld dir "a" "0755")) (a-ld (cat a "/wasm-ld")))
+    (if (not (sh/safe-exe-p a-ld))
+      (progn (print (cat "[SKIP] wasm-ld lookup: scratch directory " dir " is not trusted (check TMPDIR permissions)")) 0)
+      (let* ((b (fake-ld dir "b" "0755")) (open (fake-ld dir "open" "0777")) (plain (fake-ld dir "plain" "0644"))
+             (none (cat dir "/none")) (link (cat dir "/link")) (b-ld (cat b "/wasm-ld")) (open-ld (cat open "/wasm-ld"))
+             (link-ld (cat link "/wasm-ld")))
+        (if (not (sh/mkdir-p link)) (error (cat "[FAIL] wasm-ld lookup: mkdir " link)))
+        (run-tool (list "chmod" "0755" link))
+        (run-tool (list "ln" "-s" open-ld link-ld))
+        (check-ld "WASM_LD wins over PATH and Homebrew" (choose-ld a-ld b-ld (list b)) a-ld)
+        (check-ld "unset WASM_LD uses PATH before Homebrew" (choose-ld nil a-ld (list b)) a-ld)
+        (check-ld "empty WASM_LD is ignored" (choose-ld "" a-ld nil) a-ld)
+        (check-ld "relative WASM_LD is ignored" (choose-ld "wasm-ld" a-ld nil) a-ld)
+        (check-ld "world-writable WASM_LD is ignored" (choose-ld open-ld a-ld nil) a-ld)
+        (check-ld "WASM_LD symlink to an unsafe file is ignored" (choose-ld link-ld a-ld nil) a-ld)
+        (check-ld "missing WASM_LD is ignored" (choose-ld (cat none "/wasm-ld") a-ld nil) a-ld)
+        (check-ld "non-executable WASM_LD is ignored" (choose-ld (cat plain "/wasm-ld") a-ld nil) a-ld)
+        (check-ld "first directory wins" (choose-ld nil nil (list b a)) b-ld)
+        (check-ld "unusable directories are skipped" (choose-ld nil nil (list none open plain link a)) a-ld)
+        (check-ld "no usable candidate" (choose-ld open-ld nil (list none open plain link)) nil)
+        (check-ld "no candidate at all" (choose-ld nil nil nil) nil)
+        (brew-selftest dir)
+        (print "[PASS] wasm-ld lookup: WASM_LD, PATH, then Homebrew; unsafe WASM_LD and Homebrew linkers are refused")
+        0))))
+
 ;; Only object validation, linking and execution depend on external tools. `WASM_LD` selects another linker.
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
-  (let* ((node (sh/which "node")) (env (sh/getenv "WASM_LD"))
-         (ld (if (and (stringp env) (fx> (len env) 0) (sh/safe-exe-p env)) env (sh/which "wasm-ld"))))
-    (sh/with-temp-dir "wasm32-leaf-size" (lambda ((dir str)) (suite dir ld node)))))
+  (let ((node (sh/which "node"))
+        (ld (choose-ld (sh/getenv "WASM_LD") (sh/which "wasm-ld") (brew-ld-dirs "/opt/homebrew" "/usr/local"))))
+    (sh/with-temp-dir "wasm32-leaf-size"
+      (lambda ((dir str)) (progn (lookup-selftest dir) (suite dir ld node))))))
