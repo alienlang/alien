@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/studio/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
-;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 12
+;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 19
 ;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
 ;;; Runs via `./build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/studio/studio_test.aln --run main`.
 
@@ -53,14 +53,16 @@
     (assert-true (s/contains comb needle) (cat label ": expected diagnostic '" needle "', got:\n" comb))
     0))
 
-;; Mutate a fresh copy of index.html and re-pin it so publish checks reach the policy under test.
-(def- expect-html-publish-fail ((root str) (sdir str) (dir str) (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec)
-  (clone-dir sdir dir)
-  (let* ((path (sh/path-join dir "index.html"))
-         (original (read-file path))
-         (changed (replace-once original old new)))
-    (write-file path changed)
-    (repin-asset-manifest dir "index.html" original changed)
+;; Mutate and re-pin a copied page so the publish check exercises the HTML policy.
+(def- check-html-mutation ((root str) (tdir str) (sdir str) (name str)
+                           (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tdir name))
+         (_copy (clone-dir sdir dir))
+         (page (sh/path-join dir "index.html"))
+         (before (read-file page))
+         (after (replace-once before old new)))
+    (write-file page after)
+    (repin-asset-manifest dir "index.html" before after)
     (expect-publish-fail root dir needle label)))
 
 ;; Test build_studio.aln, publish_pages.aln positive gate, and 8 security/CLI negative controls.
@@ -90,7 +92,7 @@
     ;; Negative 1: commented-out strong CSP + weak active CSP with 'unsafe-inline'
     (let* ((strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
            (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">")))
-      (expect-html-publish-fail root sdir (sh/path-join tdir "neg_csp") strong weak "unsafe-inline" "commented-out CSP bypass"))
+      (check-html-mutation root tdir sdir "neg_csp" strong weak "unsafe-inline" "commented-out CSP bypass"))
     ;; Negative 2: stray extra file in output dir
     (let* ((d2 (sh/path-join tdir "neg_stray"))
            (_c (clone-dir sdir d2)))
@@ -112,43 +114,27 @@
            (w0 (read-file wp)))
       (write-file wp (cat w0 "X"))
       (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
-    ;; Negative 5: forbidden frame-ancestors directive in <meta> CSP
-    (expect-html-publish-fail root sdir (sh/path-join tdir "neg_fa")
-      "form-action 'none'" "form-action 'none'; frame-ancestors 'none'"
-      "frame-ancestors" "forbidden frame-ancestors in meta CSP")
-    ;; Negative 6: forbidden inline onclick= handler & style= attribute
-    (expect-html-publish-fail root sdir (sh/path-join tdir "neg_on")
-      "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\""
-      "event handler" "forbidden onclick= handler")
-    ;; Negative 7: forbidden inline <script> body
-    (expect-html-publish-fail root sdir (sh/path-join tdir "neg_sc")
-      "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>"
-      "inline <script>" "forbidden inline script body")
+    (check-html-mutation root tdir sdir "neg_fa" "form-action 'none'" "form-action 'none'; frame-ancestors 'none'"
+                         "frame-ancestors" "forbidden frame-ancestors in meta CSP")
+    (check-html-mutation root tdir sdir "neg_on" "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\""
+                         "event handler" "forbidden onclick= handler")
+    (check-html-mutation root tdir sdir "neg_sc" "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>"
+                         "inline <script>" "forbidden inline script body")
     (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
     0))
 
 ;; Additional adversarial HTML5/CSP/CLI security controls for publish_pages.aln and emit_kernel.aln.
 (def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
-  ;; Negative 8: HTML5 slash-attribute separator bypass (`<button id="btn-start" / onclick="x()">`)
-  (expect-html-publish-fail root sdir (sh/path-join tdir "neg_slash_on")
-    "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\""
-    "event handler" "HTML5 slash-separated onclick= bypass")
-  ;; Negative 9: inline `<style>` tag bypass
-  (expect-html-publish-fail root sdir (sh/path-join tdir "neg_style_tag")
-    "</head>" "<style>body{background:red}</style></head>"
-    "forbidden <style>" "inline <style> tag bypass")
-  ;; Negative 10: protocol-relative external `<script src="//evil.com/pwn.js">`
-  (expect-html-publish-fail root sdir (sh/path-join tdir "neg_proto_rel")
-    "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>"
-    "protocol-relative" "protocol-relative script URL bypass")
-  ;; Negative 11: extra injected CSP directive (`script-src-elem data: blob:`)
-  (expect-html-publish-fail root sdir (sh/path-join tdir "neg_extra_csp")
-    "form-action 'none'" "form-action 'none'; script-src-elem data: blob:"
-    "exact 8 allowed directives" "extra CSP directive injection")
-  ;; Negative 12: duplicate CSP token bypassing set equality (`script-src 'self' 'self'`)
-  (expect-html-publish-fail root sdir (sh/path-join tdir "neg_dup_csp")
-    "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'"
-    "CSP script-src" "duplicate CSP token bypass")
+  (check-html-mutation root tdir sdir "neg_slash_on" "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\""
+                       "event handler" "HTML5 slash-separated onclick= bypass")
+  (check-html-mutation root tdir sdir "neg_style_tag" "</head>" "<style>body{background:red}</style></head>"
+                       "forbidden <style>" "inline <style> tag bypass")
+  (check-html-mutation root tdir sdir "neg_proto_rel" "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>"
+                       "protocol-relative" "protocol-relative script URL bypass")
+  (check-html-mutation root tdir sdir "neg_extra_csp" "form-action 'none'" "form-action 'none'; script-src-elem data: blob:"
+                       "exact 8 allowed directives" "extra CSP directive injection")
+  (check-html-mutation root tdir sdir "neg_dup_csp" "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'"
+                       "CSP script-src" "duplicate CSP token bypass")
   ;; Negative 13: non-hex 64-char `--expected-manifest-sha` MUST exit 2
   (let* ((bad-sha "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
          (r-sha (run-script root "examples/audio_rt/studio/publish_pages.aln"
@@ -189,32 +175,22 @@
     (assert-true (s/contains out "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
     (if (equal tgt "x64")
       (let* ((ents (sys-readdir od))
-             (has-obj (any-ends-with-p ents ".x86_64.o"))
-             (has-man (any-ends-with-p ents ".x64.manifest.json")))
-        (assert-true (and has-obj has-man) (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
-        (let ((obj-raw (read-file (sh/path-join od (find-ends-with ents ".x86_64.o")))))
+             (obj (find-ends-with ents ".x86_64.o"))
+             (man (find-ends-with ents ".x64.manifest.json")))
+        (assert-true (and (not (equal obj "")) (not (equal man "")))
+                     (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
+        (let ((obj-raw (read-file (sh/path-join od obj))))
           (assert-true (and (fx>= (len obj-raw) 4) (fx= (byte obj-raw 0) 127) (fx= (byte obj-raw 1) 69)
                             (fx= (byte obj-raw 2) 76) (fx= (byte obj-raw 3) 70))
                        (cat "emit_kernel x64 invalid ELF magic for " kname))))
       0)
     0))
 
-;; True when any string in `xs` ends with `sfx`.
-(def- any-ends-with-p ((xs (list str)) (sfx str)) -> bool
-  (cond
-    ((null xs) nil)
-    ((and (fx>= (len (car xs)) (len sfx))
-          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
-     t)
-    (t (any-ends-with-p (cdr xs) sfx))))
-
 ;; Return the first string in `xs` ending with `sfx`.
 (def- find-ends-with ((xs (list str)) (sfx str)) -> str
   (cond
     ((null xs) "")
-    ((and (fx>= (len (car xs)) (len sfx))
-          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
-     (car xs))
+    ((s/ends-with (car xs) sfx) (car xs))
     (t (find-ends-with (cdr xs) sfx))))
 
 ;; Test emit_kernel.aln across --list, documented named flags, positional flags, and Phase 2 kernels on all 4 targets.
@@ -264,43 +240,56 @@
     (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
     0))
 
-;; Build the Node.js verification script that loads ALL 12 built Studio modules through real adsp_main/adsp_processor/studio_app.
-(def- studio-node-harness-src ((sdir str)) -> str
+;; Require a successful child process and surface its output and failure diagnostics.
+(def- checked-output ((label str) (r (tuple i64 str str))) -> str !io
+  (let ((out (s/trim (at r 1))))
+    (assert-true (fx= (at r 0) 0) (cat label " failed:\n" (at r 2) "\n" out))
+    (if (not (equal out "")) (print out) nil)
+    out))
+
+;; Run ES module code in Node with input paths passed as arguments.
+(def- run-node-check ((node str) (label str) (args (list str)) (body str)) -> str (!io !exec)
+  (let* ((marker "STUDIO_NODE_ASSERTION: ")
+         (src (cat "import assert from 'node:assert/strict';\n"
+                   "import fs from 'node:fs';\n"
+                   "import path from 'node:path';\n"
+                   "import { pathToFileURL } from 'node:url';\n"
+                   "process.on('uncaughtExceptionMonitor', (err) => {\n"
+                   "  if (err?.code === 'ERR_ASSERTION') console.error('" marker "' + err.message);\n"
+                   "});\n"
+                   "const wasm = (bytes) => {\n"
+                   "  const mod = new WebAssembly.Module(bytes);\n"
+                   "  assert(WebAssembly.Module.imports(mod).length === 0, 'Wasm must have 0 imports');\n"
+                   "  return new WebAssembly.Instance(mod, {}).exports;\n"
+                   "};\n"
+                   body))
+         (r (sh/exec-cmd (append (list node "--input-type=module" "-e" src "--") args) ""))
+         (err (at r 2))
+         (idx (string-find err marker 0)))
+    ;; Put the assertion ahead of prior stderr and keep Node's stack trace.
+    (checked-output label
+                    (if (fx< idx 0)
+                      r
+                      (vec (at r 0) (at r 1) (cat (sub err (fx+ idx (len marker)) (len err)) (sub err 0 idx)))))))
+
+;; Load all 19 built Studio modules through the real adsp_main/adsp_processor/studio_app.
+(def- studio-node-harness-src () -> str
   (cat
-    "import fs from 'node:fs';\n"
-    "import path from 'node:path';\n"
-    "import { webcrypto } from 'node:crypto';\n"
-    "import { pathToFileURL } from 'node:url';\n"
-    "if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;\n"
-    "const sdir = \"" (mf/json-escape sdir) "\";\n"
-    "const adspMain = await import(pathToFileURL(path.join(sdir, 'adsp_main.mjs')).href);\n"
-    "const adspRing = await import(pathToFileURL(path.join(sdir, 'adsp_ring.mjs')).href);\n"
-    "const adspProc = await import(pathToFileURL(path.join(sdir, 'adsp_processor.mjs')).href);\n"
-    "const studioApp = await import(pathToFileURL(path.join(sdir, 'studio_app.mjs')).href);\n"
-    "function assert(c, m) { if (!c) throw new Error('ASSERT: ' + m); }\n"
-    "function makePortPair() {\n"
-    "  let closed = false;\n"
-    "  const mk = (other) => {\n"
-    "    const q = []; let h = null; let sched = false;\n"
-    "    const drain = () => { sched = false; while (!closed && h && q.length) h({ data: q.shift() }); };\n"
-    "    return {\n"
-    "      get onmessage() { return h; },\n"
-    "      set onmessage(fn) { h = fn; if (fn && q.length && !sched) { sched = true; queueMicrotask(drain); } },\n"
-    "      postMessage(d) { if (!closed) other()._enq(d); },\n"
-    "      _enq(d) { if (!closed) { q.push(d); if (h && !sched) { sched = true; queueMicrotask(drain); } } },\n"
-    "      close() { closed = true; },\n"
-    "    };\n"
-    "  };\n"
-    "  let b; const a = mk(() => b); b = mk(() => a); return [a, b];\n"
-    "}\n"
-    "class FakeGain { connect() {} disconnect() {} }\n"
-    "class FakeBase { constructor(o) { this.port = o._port; } }\n"
-    "let frame = 0;\n"
-    "const ProcCls = adspProc.createAdspProcessorClass(FakeBase, () => 48000, () => frame);\n"
-    "const fakeCtx = { sampleRate: 48000, renderQuantumSize: 128, createGain: () => new FakeGain() };\n"
+    "const [, sdir, shim] = process.argv;\n"
+    "const { FakeCtx } = await import(pathToFileURL(shim).href);\n"
+    "const load = (name) => import(pathToFileURL(path.join(sdir, name)).href);\n"
+    "const adspMain = await load('adsp_main.mjs');\n"
+    "const adspRing = await load('adsp_ring.mjs');\n"
+    "const studioApp = await load('studio_app.mjs');\n"
+    "const fakeCtx = new FakeCtx(48000, 128);\n"
     "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
     "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
-    "assert(keys.length === 19, 'expected 19 STUDIO_MODULE_KEYS');\n"
+    "assert(keys.length === 19 && new Set(keys).size === 19, 'expected 19 distinct STUDIO_MODULE_KEYS');\n"
+    "const paramUpdates = new Map([\n"
+    "  ['synth64', [[0, 440 / 48000], [64, 0.8]]], ['chorus', [[0, 1.2], [1, 4], [4, 0.5]]],\n"
+    "  ['pitch_shift', [[0, 1.25]]], ['binaural_hrtf', [[0, 6]]], ['multiband_comp3', [[0, 0.4], [1, 3], [4, 1.2]]],\n"
+    "  ['freeverb', [[0, 0.8], [1, 0.3], [2, 0.4]]], ['ns_48k', [[0, 2]]], ['vad_48k', [[0, 2]]],\n"
+    "]);\n"
     "for (const k of keys) {\n"
     "  const ent = sm.modules[k];\n"
     "  assert(ent, 'missing manifest entry ' + k);\n"
@@ -319,39 +308,23 @@
     "      processorName: 'adsp-audio-worklet',\n"
     "      ...setup,\n"
     "      createWorkletNode: (_ctx, _nm, opts) => {\n"
-    "        const [mp, pp] = makePortPair();\n"
-    "        proc = new ProcCls({ ...opts, _port: pp });\n"
-    "        return { port: mp, connect() {}, disconnect() {}, addEventListener() {} };\n"
+    "        const node = fakeCtx.createWorkletNode(_nm, opts);\n"
+    "        proc = node.processor;\n"
+    "        return node;\n"
     "      },\n"
     "    });\n"
     "    assert(h.variant === mode, k + ' variant==' + mode);\n"
-    "    if (k === 'synth64') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 440 / 48000 }, { id: 64, value: 0.8 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'synth64 sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'biquad8') {\n"
+    "    if (k === 'biquad8') {\n"
     "      const freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];\n"
     "      for (let b = 0; b < 8; b++) {\n"
     "        const c = studioApp.peakingCoeffs(freqs[b], 48000, b % 2 === 0 ? 12.0 : -12.0);\n"
     "        const rc = studioApp.sendBankBandUpdate(h, 0, b, c);\n"
     "        assert(rc === adspRing.ADSP_OK, 'biquad8 band ' + b + ' rc=' + rc);\n"
     "      }\n"
-    "    } else if (k === 'chorus') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.2 }, { id: 1, value: 4.0 }, { id: 4, value: 0.5 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'chorus sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'pitch_shift') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.25 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'pitch_shift sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'binaural_hrtf') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 6 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'binaural_hrtf sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'multiband_comp3') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.4 }, { id: 1, value: 3.0 }, { id: 4, value: 1.2 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'multiband_comp3 sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'freeverb') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.8 }, { id: 1, value: 0.3 }, { id: 2, value: 0.4 }]);\n"
-    "      assert(rc === adspRing.ADSP_OK, 'freeverb sendParamUpdates rc=' + rc);\n"
-    "    } else if (k === 'ns_48k' || k === 'vad_48k') {\n"
-    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 2 }]);\n"
+    "    }\n"
+    "    const updates = paramUpdates.get(k);\n"
+    "    if (updates) {\n"
+    "      const rc = studioApp.sendParamUpdates(h, updates.map(([id, value]) => ({ id, value })));\n"
     "      assert(rc === adspRing.ADSP_OK, k + ' sendParamUpdates rc=' + rc);\n"
     "    }\n"
     "    await new Promise((r) => setTimeout(r, 0));\n"
@@ -363,7 +336,7 @@
     "    for (let q = 0; q < 6; q++) {\n"
     "      const keep = proc.process(inBuses, outBuses, {});\n"
     "      assert(keep === true, k + ' process returned true');\n"
-    "      frame += 128;\n"
+    "      fakeCtx.currentFrame += 128;\n"
     "      for (const ob of outBuses) for (const ch of ob) for (let i = 0; i < 128; i++) {\n"
     "        assert(Number.isFinite(ch[i]), k + ' finite sample');\n"
     "      }\n"
@@ -393,7 +366,7 @@
     "// Verify studio_worker.mjs input validation and serialized message handling\n"
     "const workerReplies = [];\n"
     "globalThis.self = { postMessage(m) { workerReplies.push(m); }, onmessage: null };\n"
-    "await import(pathToFileURL(path.join(sdir, 'studio_worker.mjs')).href);\n"
+    "await load('studio_worker.mjs');\n"
     "assert(typeof globalThis.self.onmessage === 'function', 'studio_worker registers onmessage');\n"
     "const sendBad = (msg) => { globalThis.self.onmessage({ data: msg }); };\n"
     "sendBad({ id: 1, cmd: 'unknown_cmd' });\n"
@@ -407,62 +380,44 @@
     "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
     "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
-;; Run a Node.js module and return its diagnostic-checked stdout.
-(def- run-node-harness ((node str) (src str) (label str)) -> str (!io !exec)
-  (let* ((r (sh/exec-cmd (list node "--input-type=module" "-") src))
-         (out (s/trim (at r 1))))
-    (if (not (equal out "")) (print out) nil)
-    (assert-true (fx= (at r 0) 0) (cat label " failed:\n" out "\n" (s/trim (at r 2))))
-    out))
+;; Exercise the built Studio on loopback and require both transports when Chromium is available.
+(def- test-studio-node-and-browser ((node str) (root str) (sdir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((shim (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
+         (node-out (run-node-check node "studio_node_harness" (list sdir shim) (studio-node-harness-src)))
+         (br "tests/audio_rt/web_worklet_browser.aln"))
+    (assert-true (s/contains node-out "all 19 built Studio wasm32 modules verified")
+                 "studio_node_harness missing pass marker")
+    (checked-output "web_worklet_browser --studio-dir --self-check"
+                    (run-script root br (list "--studio-dir" sdir "--self-check")))
+    (let ((out (checked-output "web_worklet_browser --studio-dir live Chromium"
+                               (run-script root br (list "--studio-dir" sdir "--browser" "chromium")))))
+      (if (s/starts-with out "[SKIP] [BROWSER] ")
+        0
+        (assert-true (and (s/contains out ":studio-unshared] studio 19/19 (MessagePort")
+                          (s/contains out ":studio-shared] studio 19/19 (SharedArrayBuffer)"))
+                     "live Chromium must report Studio 19/19 with both transports")))))
 
-;; Run the real Node.js Studio harness and both modes of the browser runner.
-(def- test-studio-node-and-browser ((root str) (sdir str)) -> i64 (!io !fs-ro !exec)
-  (if-some (node-bin (sh/which "node"))
-    (let ((out (run-node-harness node-bin (studio-node-harness-src sdir) "studio_node_harness")))
-      (assert-true (s/contains out "all 19 built Studio wasm32 modules verified")
-                   "studio_node_harness missing pass marker")
-      (let* ((ar (sh/path-join root "build/alien-run"))
-             (lib-d (sh/path-join root "lib"))
-             (br (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
-             (r2 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir "--self-check") ""))
-             (o2 (s/trim (at r2 1)))
-             (e2 (s/trim (at r2 2))))
-        (if (not (equal o2 "")) (print o2) nil)
-        (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser --studio-dir --self-check failed:\n" o2 "\n" e2))
-        (let* ((r3 (sh/exec-cmd (list ar "--lib-dir" lib-d br "--studio-dir" sdir) ""))
-               (o3 (s/trim (at r3 1)))
-               (e3 (s/trim (at r3 2))))
-          (if (not (equal o3 "")) (print o3) nil)
-          (assert-true (fx= (at r3 0) 0) (cat "web_worklet_browser --studio-dir live browser failed:\n" o3 "\n" e3)))))
-    (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
-
-;; Common imports and assertion diagnostic for the Wasm verification modules.
-(def- wasm-node-prelude () -> str
-  (cat "import fs from 'node:fs';\n"
-       "const assert = (c, m) => { if (!c) throw new Error('ASSERT FAIL: ' + m); };\n"))
-
-;; Emit the Node.js verification harness for `examples/audio_rt/studio/audio_export_wasm.aln`.
-(def- audio-export-node-src ((wasm-path str) (wav-out str) (flac-out str) (multi-flac-out str)) -> str
+;; Exercise the audio export Wasm ABI and save the encoded bytes for Alien decoders.
+(def- audio-export-node-src () -> str
   (cat
-    (wasm-node-prelude)
-    "const mod = new WebAssembly.Module(fs.readFileSync(\"" (mf/json-escape wasm-path) "\"));\n"
-    "assert(fs.statSync(\"" (mf/json-escape wasm-path) "\").size <= 76800, 'audio_export.wasm size ratchet <= 75 KB');\n"
-    "assert(WebAssembly.Module.imports(mod).length === 0, 'audio_export.wasm must have 0 imports');\n"
-    "const inst = new WebAssembly.Instance(mod, {});\n"
-    "const ex = inst.exports;\n"
-    "ex.alien_lib_init();\n"
-    "const ext = [-32768, 32767, 0, -1, 1, 16384, -16384, 12345, -12345, 32767, -32768, 0, 100, -100, 200, -200];\n"
-    "const p16 = ex.alien_wasm_alloc(ext.length * 2);\n"
-    "const dv16 = new DataView(ex.memory.buffer);\n"
-    "for (let i = 0; i < ext.length; i++) dv16.setInt16(p16 + i * 2, ext[i], true);\n"
-    "const wlen = ex.audio_export_encode_wav(p16, BigInt(ext.length), 48000n, 2n);\n"
+    "const [, wp, dir] = process.argv;\n"
+    "const fixture = (name) => path.join(dir, name);\n"
+    "const ex = wasm(fs.readFileSync(wp)); ex.alien_lib_init();\n"
+    "const pcm = (name) => {\n"
+    "  const bytes = fs.readFileSync(fixture(name)), p = ex.alien_wasm_alloc(bytes.length);\n"
+    "  new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes);\n"
+    "  return [p, bytes.length / 2];\n"
+    "};\n"
+    "const save = (name, ptr, len) => fs.writeFileSync(fixture(name), new Uint8Array(ex.memory.buffer, ptr, len));\n"
+    "const [p16, n16] = pcm('ext.pcm');\n"
+    "const wlen = ex.audio_export_encode_wav(p16, BigInt(n16), 48000n, 2n);\n"
     "assert(wlen === 76n, 'wav len 76, got ' + wlen);\n"
     "const out = ex.alien_wasm_alloc(256);\n"
     "assert(ex.audio_export_copy_out(out, 0n) === 0n, 'copy_out cap=0 -> 0');\n"
     "assert(ex.audio_export_copy_out(0, 64n) === 0n, 'copy_out null -> 0');\n"
     "assert(ex.audio_export_copy_out(out, 12n) === 12n, 'copy_out partial 12');\n"
     "assert(ex.audio_export_copy_out(out, 1n << 40n) === 76n, 'copy_out huge cap bounded to 76');\n"
-    "fs.writeFileSync(\"" (mf/json-escape wav-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, 76)));\n"
+    "save('export_ext.wav', out, 76);\n"
     "// Failed encode MUST clear prior ffi-state so copy_out returns 0 (no stale audio leak).\n"
     "for (const bad of [[0, 16n, 48000n, 2n], [p16, 0n, 48000n, 2n], [p16, -4n, 48000n, 2n],\n"
     "                   [p16, 2880001n, 48000n, 1n], [p16, 15n, 48000n, 2n], [p16, 16n, 7999n, 2n],\n"
@@ -470,33 +425,24 @@
     "  assert(ex.audio_export_encode_wav(...bad) === -1n, 'bad wav rejected');\n"
     "  assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale wav state cleared on err');\n"
     "}\n"
-    "const flen = ex.audio_export_encode_flac(p16, BigInt(ext.length), 48000n, 2n, 5n);\n"
+    "const flen = ex.audio_export_encode_flac(p16, BigInt(n16), 48000n, 2n, 5n);\n"
     "assert(flen > 42n && flen < 256n, 'flac len valid: ' + flen);\n"
     "assert(ex.audio_export_copy_out(out, 256n) === flen, 'flac copy_out exact');\n"
-    "fs.writeFileSync(\"" (mf/json-escape flac-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, out, Number(flen))));\n"
+    "save('export_ext.flac', out, Number(flen));\n"
     "assert(ex.audio_export_encode_flac(p16, -1n, 48000n, 2n, 5n) === -1n, 'bad flac rejected');\n"
     "assert(ex.audio_export_copy_out(out, 256n) === 0n, 'stale flac state cleared on err');\n"
     "ex.alien_wasm_free(out); ex.alien_wasm_free(p16);\n"
     "// Multi-frame stereo (5,000 frames = 10,000 samples, 3 frames at bsize=2048 + partial tail, FIXED/Rice/MS + extremes).\n"
-    "const mFrames = 5000, mN = mFrames * 2;\n"
-    "const pm = ex.alien_wasm_alloc(mN * 2);\n"
-    "const dvm = new DataView(ex.memory.buffer);\n"
-    "for (let f = 0; f < mFrames; f++) {\n"
-    "  const l = (f === 100) ? -32768 : (f === 101) ? 32767 : ((f * 97) % 12000) - 6000;\n"
-    "  const r = (f === 100) ? 32767 : (f === 101) ? -32768 : l - (((f * 13) % 400) - 200);\n"
-    "  dvm.setInt16(pm + f * 4, l, true); dvm.setInt16(pm + f * 4 + 2, r, true);\n"
-    "}\n"
+    "const [pm, mN] = pcm('multi.pcm');\n"
     "const mflen = Number(ex.audio_export_encode_flac(pm, BigInt(mN), 48000n, 2n, 5n));\n"
     "assert(mflen > 100 && mflen < mN * 2, 'multi-frame flac len valid: ' + mflen);\n"
     "const mout = ex.alien_wasm_alloc(mflen);\n"
     "assert(Number(ex.audio_export_copy_out(mout, BigInt(mflen))) === mflen, 'multi-frame flac copy_out exact');\n"
-    "fs.writeFileSync(\"" (mf/json-escape multi-flac-out) "\", Buffer.from(new Uint8Array(ex.memory.buffer, mout, mflen)));\n"
+    "save('export_multi.flac', mout, mflen);\n"
     "ex.alien_wasm_free(mout); ex.alien_wasm_free(pm);\n"
     "// Full max-export-samples (2,880,000 = 30s stereo @ 48 kHz): O(n) unpack & zero Wasm32 FLAC stack overflow.\n"
-    "const bigN = 2880000;\n"
-    "const pb = ex.alien_wasm_alloc(bigN * 2);\n"
-    "const dvb = new DataView(ex.memory.buffer);\n"
-    "for (let i = 0; i < bigN; i++) dvb.setInt16(pb + i * 2, ((i * 131) & 16383) - 8192, true);\n"
+    "const [pb, bigN] = pcm('max.pcm');\n"
+    "assert(bigN === 2880000, 'max-export-samples fixture length');\n"
     "const bw = ex.audio_export_encode_wav(pb, BigInt(bigN), 48000n, 2n);\n"
     "assert(bw === BigInt(bigN * 2 + 44), '30s stereo wav exact len: ' + bw);\n"
     "const bf0 = ex.audio_export_encode_flac(pb, BigInt(bigN), 48000n, 2n, 0n);\n"
@@ -506,7 +452,7 @@
     "ex.alien_wasm_free(pb);\n"
     "console.log('[OK] audio_export_wasm: 0-import Wasm32 WAV/FLAC + stale-clear + 2.88M-sample O(n) verified');\n"))
 
-;; Build deterministic 5,000-frame stereo PCM matching the Node multi-frame FLAC check.
+;; Build the stereo FLAC fixture with correlated channels and two frames at PCM16 extremes.
 (def- build-multi-flac-pcm ((f i64) (n i64) (dst !i64-vec)) -> i64-vec
   (if (fx>= f n)
     dst
@@ -515,43 +461,47 @@
       (build-multi-flac-pcm (fx+ f 1) n
         (i64-vec-set (i64-vec-set dst (fxshl f 1) l) (fx+ (fxshl f 1) 1) r)))))
 
-;; Compile `examples/audio_rt/studio/audio_export_wasm.aln` to Wasm32 and verify WAV/FLAC round-trip & 30s limits.
-(def- test-audio-export-wasm ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
-  (if-some (node-bin (sh/which "node"))
-    (let* ((wp (sh/path-join tdir "audio_export.wasm"))
-           (wo (sh/path-join tdir "export_ext.wav"))
-           (fo (sh/path-join tdir "export_ext.flac"))
-           (mfo (sh/path-join tdir "export_multi.flac"))
-           (rc (sh/exec-in-dir root nil
-                 (list (sh/path-join root "build/alien") "--target" "wasm32-web" "--lib" "-O1"
-                       "--wasm-compact" "--wasm-strip" "--wasm-no-eh" "--lib-dir" (sh/path-join root "lib")
-                       "--file" (sh/path-join root "examples/audio_rt/studio/audio_export_wasm.aln")
-                       "--out-obj" wp)
-                 ""))
-           (_1 (assert-true (fx= (at rc 0) 0) (cat "audio_export_wasm build failed:\n" (at rc 1) (at rc 2)))))
-      (run-node-harness node-bin (audio-export-node-src wp wo fo mfo) "audio_export_wasm harness")
-      (let* ((exp-s (i64-vec-from-list (list -32768 32767 0 -1 1 16384 -16384 12345 -12345 32767 -32768 0 100 -100 200 -200)))
-             (exp-p (match (pcm/pcm-int 48000 2 16 exp-s) ((res/Ok p) p) ((res/Err e) (error e))))
-             (exp-ms (build-multi-flac-pcm 0 5000 (i64-vec-make 10000 0)))
-             (exp-mp (match (pcm/pcm-int 48000 2 16 exp-ms) ((res/Ok p) p) ((res/Err e) (error e))))
-             (dec-w (match (wav/wav-decode (read-file wo)) ((res/Ok p) p) ((res/Err e) (error (cat "wav-decode: " e)))))
-             (dec-f (match (flac/flac-decode (read-file fo)) ((res/Ok p) p) ((res/Err e) (error (cat "flac-decode: " e)))))
-             (dec-mf (match (flac/flac-decode (read-file mfo)) ((res/Ok p) p) ((res/Err e) (error (cat "multi flac-decode: " e))))))
-        (assert-true (pcm/pcm-equal dec-w exp-p) "Wasm32 exported WAV failed bit-exact pcm-equal round-trip")
-        (assert-true (pcm/pcm-equal dec-f exp-p) "Wasm32 exported FLAC failed bit-exact pcm-equal round-trip")
-        (assert-true (pcm/pcm-equal dec-mf exp-mp) "Wasm32 exported multi-frame FLAC failed bit-exact pcm-equal round-trip")
-        0))
-    (progn (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check") 0)))
+;; Generate one little-endian period for the repeating max-length fixture.
+(def- export-pcm-period ((i i64) (buf !strbuf)) -> str
+  (if (fx= i 16384)
+    (strbuf-to-str buf)
+    (export-pcm-period (fx+ i 1) (strbuf-push-u16! buf (fx- (fxand (fx* i 131) 16383) 8192)))))
 
-;; Emit the Node.js verification harness for `examples/audio_rt/studio/opus_audition_wasm.aln`.
-(def- opus-audition-node-src ((wasm-path str)) -> str
+;; Check the on-disk Wasm byte budget before handing the artifact to Node.
+(def- check-wasm-size ((path str) (min-bytes i64) (max-bytes i64)) -> i64 !fs-ro
+  (let ((n (len (read-file path))))
+    (assert-true (and (fx>= n min-bytes) (fx<= n max-bytes))
+                 (cat (sh/basename path) " byte budget: got " (str n) ", expected "
+                      (str min-bytes) ".." (str max-bytes)))))
+
+;; Decode and compare the exact PCM fed to the live Wasm encoder.
+(def- check-export-pcm ((label str) (decoded (res/Result pcm/Pcm str)) (samples i64-vec)) -> i64
+  (let ((expected (res/ok-val (pcm/pcm-int 48000 2 16 samples))))
+    (match decoded
+      ((res/Ok actual) (assert-true (pcm/pcm-equal actual expected) (cat label " bit-exact round-trip")))
+      ((res/Err e) (error (cat label " decode: " e))))))
+
+;; Check the Studio-built export artifact, produced with the same Wasm flags as the standalone build.
+(def- test-audio-export-wasm ((node str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wp (sh/path-join sdir "audio_export.wasm"))
+         (ext (i64-vec-from-list (list -32768 32767 0 -1 1 16384 -16384 12345 -12345 32767 -32768 0 100 -100 200 -200)))
+         (multi (build-multi-flac-pcm 0 5000 (i64-vec-make 10000 0)))
+         (period (export-pcm-period 0 (strbuf-new 32768)))
+         (max-bytes (fx* 2880000 2)))
+    (check-wasm-size wp 0 76800)
+    (write-file (sh/path-join tdir "ext.pcm") (pcm/pack-signed-le ext 0 (len ext) 2))
+    (write-file (sh/path-join tdir "multi.pcm") (pcm/pack-signed-le multi 0 (len multi) 2))
+    (write-file (sh/path-join tdir "max.pcm")
+                (cat (s/repeat period (fx/ max-bytes (len period))) (sub period 0 (fxmod max-bytes (len period)))))
+    (run-node-check node "audio_export_wasm harness" (list wp tdir) (audio-export-node-src))
+    (check-export-pcm "WAV" (wav/wav-decode (read-file (sh/path-join tdir "export_ext.wav"))) ext)
+    (check-export-pcm "FLAC" (flac/flac-decode (read-file (sh/path-join tdir "export_ext.flac"))) ext)
+    (check-export-pcm "multi-frame FLAC" (flac/flac-decode (read-file (sh/path-join tdir "export_multi.flac"))) multi)))
+
+;; Run the Opus audition API against real Node Wasm memory.
+(def- opus-audition-node-src () -> str
   (cat
-    (wasm-node-prelude)
-    "const raw = fs.readFileSync(\"" (mf/json-escape wasm-path) "\");\n"
-    "assert(raw.length <= 266240, 'opus_audition.wasm size ratchet <= 260 KB, got ' + raw.length);\n"
-    "const mod = new WebAssembly.Module(raw);\n"
-    "assert(WebAssembly.Module.imports(mod).length === 0, 'opus_audition.wasm must have 0 imports');\n"
-    "const { exports: ex } = new WebAssembly.Instance(mod, {});\n"
+    "const ex = wasm(fs.readFileSync(process.argv[1]));\n"
     "const pIn = ex.alien_wasm_alloc(3840);\n"
     "const pOut = ex.alien_wasm_alloc(3840);\n"
     "assert(pIn > 0 && pOut > 0, 'wasm scratch alloc');\n"
@@ -604,29 +554,22 @@
     "}\n"
     "console.log('[OK] opus_audition_wasm: 0-import Wasm32 CELT-FB mono+stereo, 50-frame steady heap & <=260KB ratchet verified');\n"))
 
-;; Verify the built `opus_audition.wasm` in `sdir` live in Node.js.
-(def- test-opus-audition-wasm ((sdir str)) -> i64 (!io !fs-ro !exec)
-  (if-some (node-bin (sh/which "node"))
-    (progn
-      (run-node-harness node-bin (opus-audition-node-src (sh/path-join sdir "opus_audition.wasm")) "opus_audition_wasm harness")
-      0)
-    (progn (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check") 0)))
+;; Verify the built Opus audition Wasm with the live Node harness.
+(def- test-opus-audition-wasm ((node str) (sdir str)) -> i64 (!io !fs-ro !exec)
+  (let ((wp (sh/path-join sdir "opus_audition.wasm")))
+    (check-wasm-size wp 0 266240)
+    (run-node-check node "opus_audition_wasm harness" (list wp) (opus-audition-node-src))
+    0))
 
-;; Emit Part 1 of the Node.js verification harness: Wasm span guards & differential DSP parity.
-(def- studio-core-dsp-node-src ((sdir str)) -> str
+;; Exercise the Studio core Wasm span guards and compare DSP outputs.
+(def- studio-core-dsp-node-src () -> str
   (cat
-    (wasm-node-prelude)
-    "import path from 'node:path';\n"
     "import vm from 'node:vm';\n"
-    "import { pathToFileURL } from 'node:url';\n"
-    "const throws = (fn, m) => { let ok = false; try { fn(); } catch { ok = true; } assert(ok, m); };\n"
-    "const rejects = async (fn, m) => { let ok = false; try { await fn(); } catch { ok = true; } assert(ok, m); };\n"
-    "const sdir = \"" (mf/json-escape sdir) "\";\n"
-    "const wasmBytes = fs.readFileSync(path.join(sdir, 'studio_core.wasm'));\n"
-    "assert(wasmBytes.length > 1000 && wasmBytes.length <= 98304, 'studio_core.wasm <=96KB ratchet: ' + wasmBytes.length);\n"
-    "const mod = new WebAssembly.Module(wasmBytes);\n"
-    "assert(WebAssembly.Module.imports(mod).length === 0, 'studio_core.wasm must have 0 imports');\n"
-    "const ex = new WebAssembly.Instance(mod, {}).exports; ex.alien_lib_init();\n"
+    "const throws = (fn, m) => assert.throws(fn, undefined, m);\n"
+    "const rejects = (fn, m) => assert.rejects(fn, undefined, m);\n"
+    "const sdir = process.argv[1], wp = path.join(sdir, 'studio_core.wasm');\n"
+    "const wasmBytes = fs.readFileSync(wp);\n"
+    "const ex = wasm(wasmBytes); ex.alien_lib_init();\n"
     "// H1: Raw Wasm span & null-pointer negative controls across EVERY pointer export (must return -1/-1.0, never trap)\n"
     "const tp = ex.alien_wasm_alloc(64); assert(tp !== 0, 'alloc nonzero');\n"
     "assert(ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, 0, 40n) === -1n && ex.studio_peaking_coeffs(1000, 48000, 3, 1.2, tp, 16n) === -1n, 'peaking span/null');\n"
@@ -813,7 +756,7 @@
     "near([app.meterFrame(0, 0.5, 2, 0.5, 0.1, 0.05)], [[0, 0, 0, 0, 0, 0]], 'meters disabled');\n"
     "near([app.meterFrame(1, NaN, -1, 0.5, 0.1, 0.05)], [[0, 0, 0, 0, 0, 0]], 'meter non-finite VAD');\n"
     "// Out-of-domain finite control inputs must fail closed (-1) without writing to the output buffer.\n"
-    "const ce2 = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}).exports; ce2.alien_lib_init();\n"
+    "const ce2 = wasm(wasmBytes); ce2.alien_lib_init();\n"
     "const sp = Number(ce2.alien_wasm_alloc(512)), sv = new Uint8Array(ce2.memory.buffer, sp, 512); sv.fill(0xa5);\n"
     "for (const args of [[0n, 9e307, 0.3, 0, 0n, 48000], [0n, 1e307, 0.3, 0, 0n, 1e-10], [4n, 5e307, 0.3, 0, 0n, 48000], [3n, 1e30, 0, 0, 0n, 48000], [3n, -1.73e19, 0, 0, 0n, 48000], [14n, 1e30, 1, 0, 0n, 48000], [14n, -1.16e18, 1, 0, 0n, 48000]]) {\n"
     "  assert(Number(ce2.studio_control_plan(...args, sp, 512n)) === -1, 'out-of-domain rejected: ' + args.join(','));\n"
@@ -833,24 +776,30 @@
     "assert(attr('data-midi').length === 14 && attr('data-key').length === 13 && attr('data-freq').length === 8 && attr('data-note').length === 16, 'static control counts');\n"
     "console.log('[OK] studio_control_plan: param/ramp/note/meter parity + page bindings + routing table verified');\n"))
 
-;; Verify the built `studio_core.wasm` and `studio_app.mjs` contracts live in Node.js.
-(def- test-studio-core-wasm ((sdir str)) -> i64 (!io !fs-ro !exec)
-  (if-some (node-bin (sh/which "node"))
-    (progn
-      (run-node-harness node-bin (cat (studio-core-dsp-node-src sdir) (studio-core-resilience-node-src)
-                                   (studio-control-plan-node-src)) "studio_core_wasm harness")
-      0)
-    (progn (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check") 0)))
+;; Verify the built core and its JavaScript API live in Node.
+(def- test-studio-core-wasm ((node str) (sdir str)) -> i64 (!io !fs-ro !exec)
+  (check-wasm-size (sh/path-join sdir "studio_core.wasm") 1001 98304)
+  (run-node-check node "studio_core_wasm harness" (list sdir)
+                  (cat (studio-core-dsp-node-src) (studio-core-resilience-node-src) (studio-control-plan-node-src)))
+  0)
 
 ;; Run all Studio and CLI test suites inside an isolated temporary directory.
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((sdir (sh/path-join tdir "studio_pages")))
+  (let ((sdir (sh/path-join tdir "studio_pages"))
+        (node (or (sh/which "node") "")))
     (test-studio-build-and-publish root tdir sdir)
     (test-studio-adversarial-controls root tdir sdir)
-    (test-studio-node-and-browser root sdir)
-    (test-studio-core-wasm sdir)
-    (test-opus-audition-wasm sdir)
-    (test-audio-export-wasm root tdir)
+    (if (equal node "")
+      (progn
+        (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness")
+        (print "[SKIP] studio_test: node not found on PATH for studio_core_wasm check")
+        (print "[SKIP] studio_test: node not found on PATH for opus_audition_wasm check")
+        (print "[SKIP] studio_test: node not found on PATH for audio_export_wasm check"))
+      (progn
+        (test-studio-node-and-browser node root sdir)
+        (test-studio-core-wasm node sdir)
+        (test-opus-audition-wasm node sdir)
+        (test-audio-export-wasm node tdir sdir)))
     (test-emit-kernel root tdir)
     (print "[PASS] studio_test: ALL Studio build/publish/Wasm19/CoreWasm/ExportWasm/OpusWasm/CSP/CLI/x64 gates PASSED")
     0))

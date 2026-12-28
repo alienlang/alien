@@ -22,7 +22,7 @@ struct adsp_a64_fp_state {
 };
 
 static inline uint64_t adsp_a64_read_fpcr(void) {
-  uint64_t v = 0u;
+  uint64_t v;
   __asm__ volatile("mrs %0, fpcr" : "=r"(v) : : "memory");
   return v;
 }
@@ -32,7 +32,7 @@ static inline void adsp_a64_write_fpcr(uint64_t v) {
 }
 
 static inline uint64_t adsp_a64_read_fpsr(void) {
-  uint64_t v = 0u;
+  uint64_t v;
   __asm__ volatile("mrs %0, fpsr" : "=r"(v) : : "memory");
   return v;
 }
@@ -46,11 +46,9 @@ static inline struct adsp_a64_fp_state adsp_a64_fp_enter(void) {
   s.fpcr = adsp_a64_read_fpcr();
   s.fpsr = adsp_a64_read_fpsr();
   uint64_t clean = s.fpcr & ~ADSP_A64_FPCR_CLEAR_MASK;
-  if (clean != s.fpcr) {
+  s.fpcr_changed = clean != s.fpcr;
+  if (s.fpcr_changed) {
     adsp_a64_write_fpcr(clean);
-    s.fpcr_changed = 1;
-  } else {
-    s.fpcr_changed = 0;
   }
   return s;
 }

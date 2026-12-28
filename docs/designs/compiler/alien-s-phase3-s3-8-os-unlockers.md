@@ -1094,7 +1094,7 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 19 files and `3,679` lines:**
+**Deletable after S3-8a with S3-1, 19 files and `3,672` lines:**
 
 - `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (352), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
   (166), and `adsp_aaudio_host.c` (158). The host delegates request validation, buffer sizing, and retry decisions
@@ -1104,7 +1104,7 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 - `linux/`: `adsp_linux_periodic.c` (266) and `adsp_linux_periodic.h` (84).
 - `native/`: `adsp_os_media_gate.c` (155) and `adsp_os_media_gate.h` (165). The leaf headers that used to sit
   here are gone already, because each build generates them with `--emit-header` beside the object it links.
-- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (66) and `adsp_oracle_x64.h` (73), which also need S3-8d
+- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (64) and `adsp_oracle_x64.h` (68), which also need S3-8d
   (and S3-3 `isa-dispatch` for the x86-64 FMA/AVX2 probes).
 
 Conditions:
