@@ -1565,8 +1565,36 @@ jobs:
           ftype=$(file iossim_host)
           grep -q 'arm64' <<< "$ftype"
 
+      - name: Locate the Homebrew download cache
+        id: brew-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew_cache=$(brew --cache)
+          test -n "$brew_cache"
+          mkdir -p -- "$brew_cache/downloads"
+          printf 'dir=%s\n' "$brew_cache/downloads" >> "$GITHUB_OUTPUT"
+          if [ -n "${ImageOS:-}" ] && [ -n "${ImageVersion:-}" ]; then
+            printf 'image=%s-%s\n' "$ImageOS" "$ImageVersion" >> "$GITHUB_OUTPUT"
+          else
+            echo "[SKIP] Homebrew download cache: ImageOS or ImageVersion not set"
+          fi
+
+      # Only the downloads/ directory (bottle archives), never brew's api/ or bootsnap/ state. brew checks each
+      # bottle's SHA-256 against its formula before pouring it. The runner image version separates the cache keys, so
+      # each image starts its own cache. Without a known image version the cache is skipped.
+      - name: Cache Homebrew bottle downloads (coreutils, llvm)
+        if: steps.brew-cache.outputs.image != ''
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: ${{ steps.brew-cache.outputs.dir }}
+          key: brew-${{ runner.os }}-${{ runner.arch }}-${{ steps.brew-cache.outputs.image }}-coreutils-llvm-v1
+
       - name: Install coreutils (gtimeout) for native Darwin test timeouts
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           brew list --formula coreutils >/dev/null 2>&1 || brew install coreutils
@@ -1619,15 +1647,98 @@ jobs:
           ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
             "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
 
+      # The Darwin gate's uncached bootstrap verified the Stage-2 == Stage-3 fixed point and stored that Stage-2 in
+      # .build_cache (COMPILER_CACHE_SEED), so the first real `make compiler NO_CACHE=0` must hit without a rebuild.
       - name: Native macOS compiler cache hit
         shell: bash
         run: |
           set -euo pipefail
-          make compiler NO_CACHE=0
+          compiler_sha=$(shasum -a 256 build/alien-compiler | cut -d' ' -f1)
+          seeded=0
+          for s in .build_cache/compiler-*.sha256; do
+            if [ -f "$s" ] && [ ! -L "$s" ] && [ "$(cat -- "$s")" = "$compiler_sha" ] && \
+              [ -f "${s%.sha256}" ] && [ ! -L "${s%.sha256}" ] && cmp -s -- "${s%.sha256}" build/alien-compiler; then
+              seeded=1
+            fi
+          done
+          if [ "$seeded" != 1 ]; then
+            echo "FAIL: the bootstrap did not store build/alien-compiler in .build_cache" >&2
+            exit 1
+          fi
           compiler_stamp=$(stat -f '%i:%m' build/alien-compiler)
-          make compiler NO_CACHE=0 | tee compiler-cache.txt
-          grep -F '[CACHE HIT] build/alien-compiler' compiler-cache.txt
+          make compiler NO_CACHE=0 2>&1 | tee compiler-cache.txt
+          grep -E '^\[CACHE HIT\] build/alien-compiler ' compiler-cache.txt
+          rc=0
+          grep -E '^\[Stage-|^\[CACHE\] |fixed point verified' compiler-cache.txt || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: make compiler rebuilt instead of using the cache" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting compiler-cache.txt" >&2
+            exit 1
+          fi
           test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
+          test "$(shasum -a 256 build/alien-compiler | cut -d' ' -f1)" = "$compiler_sha"
+
+      # Cold miss, store and hit through the real compiler recipe in an empty cache. Only compiler-stages is replaced:
+      # a copy of build/alien-compiler stands in for the self-host, so this takes seconds.
+      - name: Native macOS compiler cache miss, store and hit (stand-in stages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_root=$(mktemp -d "${RUNNER_TEMP:-/tmp}/alien-cache-probe.XXXXXX")
+          trap 'rm -rf -- "$tmp_root"' EXIT
+          stub="$tmp_root/stub.mk"
+          tmp_cache="$tmp_root/cache"
+          # shellcheck disable=SC2016
+          printf '%s\n' 'define compiler-stages' \
+            'cp -- build/alien-compiler "$$stages/stage2"; fixed_point="stand-in stages"' 'endef' > "$stub"
+          compiler_sha=$(shasum -a 256 build/alien-compiler | cut -d' ' -f1)
+          compiler_stamp=$(stat -f '%i:%m' build/alien-compiler)
+          probe() {
+            make -f Makefile -f "$stub" compiler NO_CACHE=0 BUILD_CACHE_DIR="$tmp_cache" BOOTSTRAP_BIN=build/alien-compiler 2>&1
+          }
+          probe | tee "$tmp_root/miss.txt"
+          if ! grep -E '^\[OK\] stand-in stages: build/alien-compiler ' "$tmp_root/miss.txt"; then
+            echo "FAIL: the first call did not build through the stand-in stages" >&2
+            exit 1
+          fi
+          rc=0
+          grep -F '[CACHE HIT]' "$tmp_root/miss.txt" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: the first call hit an empty cache" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting miss.txt" >&2
+            exit 1
+          fi
+          stored=0
+          for s in "$tmp_cache"/compiler-*.sha256; do
+            if [ -f "$s" ] && [ ! -L "$s" ] && [ "$(cat -- "$s")" = "$compiler_sha" ] && \
+              [ -f "${s%.sha256}" ] && [ ! -L "${s%.sha256}" ] && cmp -s -- "${s%.sha256}" build/alien-compiler; then
+              stored=1
+            fi
+          done
+          if [ "$stored" != 1 ]; then
+            echo "FAIL: the cache miss did not store build/alien-compiler" >&2
+            exit 1
+          fi
+          probe | tee "$tmp_root/hit.txt"
+          if ! grep -E '^\[CACHE HIT\] build/alien-compiler ' "$tmp_root/hit.txt"; then
+            echo "FAIL: the second call did not hit the entry the first call stored" >&2
+            exit 1
+          fi
+          rc=0
+          grep -F 'stand-in stages' "$tmp_root/hit.txt" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: the second call rebuilt instead of using the cache" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting hit.txt" >&2
+            exit 1
+          fi
+          test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
+          test "$(shasum -a 256 build/alien-compiler | cut -d' ' -f1)" = "$compiler_sha"
 
       - name: SwiftPM XCFramework integration (macOS slice)
         shell: bash
@@ -1750,6 +1861,9 @@ jobs:
 
       - name: make test-mt (macOS host checks + Phase 2B --no-skip with the real SDK)
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           brew list llvm >/dev/null 2>&1 || brew install llvm
