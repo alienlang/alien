@@ -1,0 +1,77 @@
+;;; tests/stdlib/media/audio/wav_checks_mods/bits_chunks_errors.aln -- WAV f64 bit-pattern canonicalization, RIFF/RF64 chunk walking, and error checks.
+
+(module audio.wav_checks_mods.bits_chunks_errors
+  (export test-wav-f64-bits test-wav-chunks test-wav-errors)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import media_stdlib_helpers :only (chunk le32))
+  (import audio.fixtures :only (bytes-of fmt-body riff))
+
+  ;; Checks exact double bit patterns, including canonical quiet NaNs.
+  (def- wav-f64-matches ((v f64-vec) (expected (list int)) (i i64)) -> bool
+    (if (null expected)
+      (fx= i (f64-vec-len v))
+      (and (u64= (f64->bits (f64-vec-ref v i)) (car expected))
+           (wav-f64-matches v (cdr expected) (fx+ i 1)))))
+
+  ;; Writes raw double words without the encoder's NaN canonicalization.
+  (def- wav-f64-words ((words (list int)) (sb !strbuf)) -> str
+    (if (null words) (strbuf-to-str sb)
+      (wav-f64-words (cdr words) (strbuf-push-u64! sb (car words)))))
+
+  ;; Exercises both signs of subnormals, zeros, infinities and raw NaN payloads.
+  (def test-wav-f64-bits () -> bool
+    (let* ((finite (list 0 9223372036854775808 1 9223372036854775809 4503599627370495
+                         4503599627370496 9218868437227405311 9218868437227405312 18442240474082181120))
+           (raw (append finite (list 9218868437227405313 18444492273895866369)))
+           (expected (append finite (list 9221120237041090560 9221120237041090560)))
+           (fmt (cat (bytes-of (list 3 0)) (sub (fmt-body 1 8000 64) 2 16)))
+           (data (wav-f64-words raw (strbuf-new 88))))
+      (match (wav/wav-decode (riff (cat (chunk "fmt " fmt) (chunk "data" data))))
+        ((res/Ok p) (wav-f64-matches (pcm/pcm-fsamples p) expected 0))
+        (_ nil))))
+
+  ;; Chunk walking: LIST/JUNK/odd-size chunks before and after, data before fmt, streaming size, RF64 ds64.
+  (def test-wav-chunks () -> bool
+    (let* ((pcm-data (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 6) 1) 65535) 300)))
+           (a (riff (cat (chunk "LIST" (cat "INFOISFT" (bytes-of (list 6 0 0 0)) "alien" (bytes-of (list 0)))) (chunk "JUNK" "") (chunk "fmt " (fmt-body 1 8000 16))
+                         (chunk "odd!" "xyz") (chunk "data" pcm-data) (chunk "bext" "abc"))))
+           (b (riff (cat (chunk "data" pcm-data) (chunk "fmt " (fmt-body 1 8000 16)))))
+           (c (cat "RIFF" (le32 4294967295) "WAVE" (chunk "fmt " (fmt-body 1 8000 16)) "data" (le32 4294967295) pcm-data))
+           (d (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 0) (le32 0) (le32 6) (le32 0) (le32 3) (le32 0) (le32 0)
+                   (chunk "fmt " (fmt-body 1 8000 16)) "data" (le32 4294967295) pcm-data)))
+      (and (wav-three a) (wav-three b) (wav-three c) (wav-three d)
+           (match (wav/wav-inspect a) ((res/Ok w) (and (equal (wav/wavinfo-chunks w) (list "LIST" "JUNK" "fmt " "odd!" "data" "bext"))
+                                                       (fx= (wav/wavinfo-frames w) 3)))
+                                      ((res/Err _) nil)))))
+
+  ;; The three samples 1, -1, 300 decode from a one-channel 16-bit file.
+  (def- wav-three ((s str)) -> bool
+    (match (wav/wav-decode s)
+      ((res/Err _) nil)
+      ((res/Ok p) (and (fx= (pcm/pcm-frames p) 3) (fx= (pcm/pcm-sample p 0 0) 1) (fx= (pcm/pcm-sample p 1 0) -1)
+                       (fx= (pcm/pcm-sample p 2 0) 300)))))
+
+  ;; Malformed WAV files and invalid encode parameters are clean errors.
+  (def test-wav-errors () -> bool
+    (let* ((good (riff (cat (chunk "fmt " (fmt-body 1 8000 16)) (chunk "data" (bytes-of (list 1 0))))))
+           (bad-ch0 (wav/wav-encode (pcm/make-pcm 44100 -1000000 16 16 0 nil (pcm/empty-i64) (pcm/empty-f64) 0)))
+           (bad-ch2 (wav/wav-encode (pcm/make-pcm 44100 -1000000 16 16 2 nil (i64-vec-make 2 0) (pcm/empty-f64) 0))))
+      (and (res/err-p (wav/wav-decode ""))
+           (res/err-p (wav/wav-decode (cat "RIFF" (le32 0) "WAVX")))
+           (res/err-p (wav/wav-decode (riff (chunk "data" (bytes-of (list 1 0))))))
+           (res/err-p (wav/wav-decode (riff (chunk "fmt " (fmt-body 1 8000 16)))))
+           (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 0 8000 16)) (chunk "data" "")))))
+           (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 1 0 16)) (chunk "data" "")))))
+           (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (fmt-body 1 8000 0)) (chunk "data" "")))))
+           (res/err-p (wav/wav-decode (riff (cat (chunk "fmt " (bytes-of (list 2 0 1 0 64 31 0 0 128 62 0 0 2 0 16 0)))
+                                                 (chunk "data" "")))))
+           (res/err-p (wav/wav-decode (cat (sub good 0 (fx- (len good) 1)) "")))
+           (res/err-p (wav/wav-decode-limits (riff (cat (chunk "fmt " (fmt-body 2 8000 16)) (chunk "data" (bytes-of (list 0 0 0 0)))))
+                                             (pcm/make-audiolimits 1 100 100 65535)))
+           (res/err-p bad-ch0)
+           (equal (res/err-err bad-ch0) "wav: invalid channel count")
+           (res/err-p bad-ch2)
+           (equal (res/err-err bad-ch2) "wav: invalid channel count")
+           (res/ok-p (wav/wav-decode good))))))

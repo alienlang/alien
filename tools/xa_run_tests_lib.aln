@@ -1529,7 +1529,15 @@
       "tests/media/meta_mods/jpeg_orientation_icc.aln"
       "tests/media/sdk_contract_mods/media_contracts_probe.aln"
       "tests/media/sdk_contract_mods/media_contracts_roi.aln"
-      "tests/media/sdk_contract_mods/media_contracts_wasm.aln"))
+      "tests/media/sdk_contract_mods/media_contracts_wasm.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/boundary_and_wire_dht_caps.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/boundary_and_wire_dims.aln"
+      "tests/stdlib/media/audio_regress/enc_golden_mods/checks.aln"
+      "tests/stdlib/media/audio_regress/enc_golden_mods/rows.aln"
+      "tests/stdlib/media/audio/wav_checks_mods/bits_chunks_errors.aln"
+      "tests/stdlib/media/audio/wav_checks_mods/checksums_and_formats.aln"
+      "tests/stdlib/media/flac_checked_mods/metadata_and_frames_blocks.aln"
+      "tests/stdlib/media/flac_checked_mods/metadata_and_frames_header.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

@@ -1,0 +1,53 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/boundary_and_wire_dims.aln -- JPEG encoder boundary dimension round-trip checks.
+
+(module jpeg_enc.cases_wire_mods.boundary_and_wire_dims
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (export test-boundary-dims)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test 6: Boundary dimension round-trips across 'gray, 'y420, 'y444
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes sum of squared sample errors between two equal-sized contiguous Images.
+  (def- sse-loop ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (u8-vec-ref a i) (u8-vec-ref b i))))
+        (sse-loop a b (fx+ i 1) n (fx+ acc (fx* d d))))))
+
+  ;; Round-trips one (w, h, ch, sub, opt) configuration through jpeg-encode-opts and jpeg-decode.
+  (def- chk-rt-one ((w i64) (h i64) (ch i64) (sub sym) (opt bool)) -> i64
+    (let* ((im (h/make-grad-img w h ch))
+           (opts (je/jpeg-enc-opts 85 sub opt 0 1048576))
+           (jpg (match (je/jpeg-encode-opts im opts)
+                  ((res/Ok s) s) ((res/Err e) (error (cat "encode failed " (str w) "x" (str h) ": " e)))))
+           (dec (match (jd/jpeg-decode jpg)
+                  ((res/Ok d) (jd/jpegdecoded-image d))
+                  ((res/Err e) (error (cat "decode failed " (str w) "x" (str h) ": " e)))))
+           (n (fx* (fx* w h) ch))
+           (sse (sse-loop (img/image-bytes im) (img/image-bytes dec) 0 n 0)))
+      (h/chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h) (fx= (img/image-channels dec) ch))
+           (cat "rt dims " (str w) "x" (str h)))
+      ;; At Q85 on synthetic gradient+checkerboard, mean squared error must be small (<= 60.0 -> PSNR >= 30 dB)
+      (h/chk (fx<= sse (fx* n 60)) (cat "rt MSE too high at " (str w) "x" (str h) " sse=" (str sse)))
+      0))
+
+  ;; Runs round-trip checks across all 12 boundary dimensions and all 3 subsampling modes (both opt=nil and opt=t).
+  (def test-boundary-dims ((dims (list (pair i64 i64)))) -> i64
+    (if (null dims)
+      0
+      (let ((w (car (car dims)))
+            (h (cdr (car dims))))
+        (chk-rt-one w h 1 'gray nil)
+        (chk-rt-one w h 1 'gray t)
+        (chk-rt-one w h 3 'y420 nil)
+        (chk-rt-one w h 3 'y420 t)
+        (chk-rt-one w h 3 'y444 nil)
+        (chk-rt-one w h 3 'y444 t)
+        (test-boundary-dims (cdr dims)))))
+
+)
