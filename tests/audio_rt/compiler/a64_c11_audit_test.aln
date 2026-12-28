@@ -1,6 +1,6 @@
 ;;; tests/audio_rt/compiler/a64_c11_audit_test.aln -- live Clang 5-triple section 6.5 audit for freestanding C11 AArch64
 ;;; objects (aarch64-linux-gnu, aarch64-linux-android29, arm64-apple-macos14.0, arm64-apple-ios17.0,
-;;; arm64-apple-ios17.0-simulator), 6 live Clang negative controls, and end-to-end `emit_kernel.aln ... a64`
+;;; arm64-apple-ios17.0-simulator), 15 live Clang negative controls, and end-to-end `emit_kernel.aln ... a64`
 ;;; CLI bundle verification (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 7.2, and 7.4).
 ;;; Prints `[SKIP]` if `clang` is unavailable; returns 0 on pass.
 
@@ -14,14 +14,8 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
-(import audio_rt_host_helpers :only (find-root-at))
-
-;; Probe `clang` binary on PATH.
-(def- find-clang () -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v clang") "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
+(import audio_rt_host_helpers :only (find-root-at find-tool))
+(import audio_rt_test_helpers :only (any-has))
 
 ;; Compile `c-path` to `o-path` with the exact section 7.2 freestanding AArch64 flags for `triple`.
 (def- clang-compile-a64 ((clang str) (inc-dir str) (triple str) (extra (list str))
@@ -36,10 +30,6 @@
     (if (not (fx= (at r 0) 0))
       (res/Err (cat "clang failed (" triple "): " (at r 2)))
       (res/Ok (read-file o-path)))))
-
-;; True when any string in `xs` contains `needle`.
-(def- any-has ((xs (list str)) (needle str)) -> bool
-  (and (not (null xs)) (or (s/contains (car xs) needle) (any-has (cdr xs) needle))))
 
 ;; Compile `p`'s C11 source across all 5 section 7.2 AArch64 triples and audit every resulting object.
 (def- check-kernel-5-triples ((clang str) (inc-dir str) (tmp str) (stem str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec)
@@ -71,16 +61,16 @@
              (check-triples-loop clang inc-dir tmp stem cpath p (cdr ts)))))))))
 
 ;; Compile `csrc` with `extra` flags for `triple` and verify `audit-a64-c11-*` rejects it with `want`.
-(def- check-c11-neg ((clang str) (inc-dir str) (tmp str) (tag str) (triple str) (plat i64)
-                     (extra (list str)) (csrc str) (p sc/Program) (want str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-c11-neg ((clang str) (inc-dir str) (tmp str) (p sc/Program) (target (pair str i64))
+                     (tag str) (extra (list str)) (csrc str) (want str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cp (sh/path-join tmp (cat tag ".c")))
         (op (sh/path-join tmp (cat tag ".o"))))
     (progn
       (write-file cp csrc)
-      (match (clang-compile-a64 clang inc-dir triple extra cp op)
+      (match (clang-compile-a64 clang inc-dir (car target) extra cp op)
         ((res/Err m) (progn (print-err (cat "[FAIL] neg compile " tag ": " m)) 1))
         ((res/Ok bs)
-         (let ((errs (if (fx= plat 0) (au/audit-a64-c11-elf p bs) (au/audit-a64-c11-macho p plat bs))))
+         (let ((errs (if (fx= (cdr target) 0) (au/audit-a64-c11-elf p bs) (au/audit-a64-c11-macho p (cdr target) bs))))
            (if (any-has errs want)
              0
              (progn
@@ -88,7 +78,7 @@
                                (if (null errs) "<PASS>" (car errs))))
                1))))))))
 
-;; Run 6 live Clang negative controls (undef extern, svc #0, mrs tpidr_el0, x18, -funwind-tables, default visibility).
+;; Require each live Clang mutation to trigger its specific ELF or Mach-O audit error.
 (def- run-c11-negatives ((clang str) (inc-dir str) (tmp str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec)
   (match (c11/emit-c11 p)
     ((res/Err _) 1)
@@ -112,26 +102,26 @@
             (n-pstate (cat base "\n__attribute__((used)) static void adsp_bad_pstate(void) {"
                            " __asm__ volatile(\"msr daifset, #1\"); }\n"))
             (n-eret (cat base "\n__attribute__((used)) static void adsp_bad_eret(void) {"
-                         " __asm__ volatile(\"eret\"); }\n")))
-       (fx+ (check-c11-neg clang inc-dir tmp "neg_undef_elf" "aarch64-linux-android29" 0 nil n-undef p "undefined symbol")
-            (fx+ (check-c11-neg clang inc-dir tmp "neg_undef_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-undef p "undefined symbol")
-                 (fx+ (check-c11-neg clang inc-dir tmp "neg_svc_elf" "aarch64-linux-android29" 0 nil n-svc p "forbidden exception")
-                      (fx+ (check-c11-neg clang inc-dir tmp "neg_sys_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-sys p "system-register")
-                           (fx+ (check-c11-neg clang inc-dir tmp "neg_x18_elf" "aarch64-linux-android29" 0 nil n-x18 p "x18")
-                                (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_elf" "aarch64-linux-android29" 0 (list "-mno-outline-atomics") n-rmw p "exclusive")
-                                     (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_out_elf" "aarch64-linux-android29" 0
-                                                          (list "-moutline-atomics") n-rmw p "undefined symbol")
-                                          (fx+ (check-c11-neg clang inc-dir tmp "neg_rmw_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-rmw p "LSE atomic")
-                                               (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_elf" "aarch64-linux-android29" 0 nil n-sec-elf p ".text.evil")
-                                                    (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-sec-mac p "__TEXT,__evil")
-                                                         (fx+ (check-c11-neg clang inc-dir tmp "neg_dc_elf" "aarch64-linux-android29" 0 nil n-dc p "SYS/SYSL")
-                                                              (fx+ (check-c11-neg clang inc-dir tmp "neg_pstate_elf" "aarch64-linux-android29" 0 nil n-pstate p "system-register")
-                                                                   (fx+ (check-c11-neg clang inc-dir tmp "neg_eret_elf" "aarch64-linux-android29" 0 nil n-eret p "eret")
-                                                                        (fx+ (check-c11-neg clang inc-dir tmp "neg_uw_elf" "aarch64-linux-android29" 0
-                                                                                            (list "-funwind-tables" "-fasynchronous-unwind-tables") base p ".eh_frame")
-                                                                             (check-c11-neg clang inc-dir tmp "neg_vis_elf" "aarch64-linux-android29" 0
-                                                                                            (list "-fvisibility=default")
-                                                                                            (cat base "\nint adsp_bad_public(void) { return 1; }\n") p "unexpected external")))))))))))))))))))
+                         " __asm__ volatile(\"eret\"); }\n"))
+            (android (cons "aarch64-linux-android29" 0))
+            (macos (cons "arm64-apple-macos14.0" (om/PLAT-MACOS))))
+       (+ (check-c11-neg clang inc-dir tmp p android "neg_undef_elf" nil n-undef "undefined symbol")
+          (check-c11-neg clang inc-dir tmp p macos "neg_undef_mac" nil n-undef "undefined symbol")
+          (check-c11-neg clang inc-dir tmp p android "neg_svc_elf" nil n-svc "forbidden exception")
+          (check-c11-neg clang inc-dir tmp p macos "neg_sys_mac" nil n-sys "system-register")
+          (check-c11-neg clang inc-dir tmp p android "neg_x18_elf" nil n-x18 "x18")
+          (check-c11-neg clang inc-dir tmp p android "neg_rmw_elf" (list "-mno-outline-atomics") n-rmw "exclusive")
+          (check-c11-neg clang inc-dir tmp p android "neg_rmw_out_elf" (list "-moutline-atomics") n-rmw "undefined symbol")
+          (check-c11-neg clang inc-dir tmp p macos "neg_rmw_mac" nil n-rmw "LSE atomic")
+          (check-c11-neg clang inc-dir tmp p android "neg_sec_elf" nil n-sec-elf ".text.evil")
+          (check-c11-neg clang inc-dir tmp p macos "neg_sec_mac" nil n-sec-mac "__TEXT,__evil")
+          (check-c11-neg clang inc-dir tmp p android "neg_dc_elf" nil n-dc "SYS/SYSL")
+          (check-c11-neg clang inc-dir tmp p android "neg_pstate_elf" nil n-pstate "system-register")
+          (check-c11-neg clang inc-dir tmp p android "neg_eret_elf" nil n-eret "eret")
+          (check-c11-neg clang inc-dir tmp p android "neg_uw_elf"
+                         (list "-funwind-tables" "-fasynchronous-unwind-tables") base ".eh_frame")
+          (check-c11-neg clang inc-dir tmp p android "neg_vis_elf" (list "-fvisibility=default")
+                         (cat base "\nint adsp_bad_public(void) { return 1; }\n") "unexpected external"))))))
 
 ;; Verify `examples/audio_rt/emit_kernel.aln biquad8 <dir> a64` produces 7 valid audited artifacts with matching SHA-256.
 (def- test-cli-a64-bundle ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -170,7 +160,7 @@
         (let ((rc-cli (test-cli-a64-bundle root tmp)))
           (if (not (fx= rc-cli 0))
             rc-cli
-            (if-some (clang (find-clang))
+            (if-some (clang (find-tool "clang"))
               (let ((r1 (check-kernel-5-triples clang inc-dir tmp "w1_gain_mix" (kw1/w1-gain-mix t)))
                     (r2 (check-kernel-5-triples clang inc-dir tmp "w1_biquad8" (kw1/w1-biquad8 t)))
                     (r3 (check-kernel-5-triples clang inc-dir tmp "w2_svf16" (kw1/w2-svf16 t)))

@@ -10,7 +10,7 @@
 ;;;      (`NS kHigh + AGC2`, exact Section 3.2 config + impulse latency + `0x3F666665`/`0x3F666666` boundary trace +
 ;;;      `>= 98%` overall / `>= 95%` transition agreement + `<= 0.35 dB` gain MAE + `>= 35 dB` all-frame /
 ;;;      `>= 45 dB` matched SNR).
-;;;   5. 0-ULP AArch64 NEON (`qemu-aarch64`) & Wasm32 (`node`) parity + head-to-head latency report.
+;;;   5. 0-ULP compiled C11, x86-64, AArch64 NEON (`qemu-aarch64`) and Wasm32 (`node`) parity.
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -18,15 +18,10 @@
 (import audio_rt.nodes_rnn_vad :as nrv)
 (import audio_rt.nodes_agc :as nagc)
 (import audio_rt.emit_c11 :as c11)
-(import audio_rt.emit_wasm :as ew)
-(import audio_rt.emit_a64 :as ea)
-(import audio_rt.obj_elf :as oe)
-(import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
-(import audio_rt.nodes_rnn_vad_weights :as rvw)
-(import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
-(import audio_rt_test_helpers :only (c-io-prelude))
+(import audio_rt_test_helpers :only (take-n))
+(import dsp.spectral_oracle_test :as host)
 (import audio_rt_host_helpers :only (repo-root find-qemu))
 
 ;; Locate staged upstream `webrtc-audio-processing-1.3` source tree, or nil if absent.
@@ -39,14 +34,24 @@
       ((sh/file-p (sh/path-join d2 probe)) d2)
       (t nil))))
 
-;; Locate prebuilt `build/` directory holding `libwebrtc-audio-processing-1.a`, or nil if absent.
+;; List the static archives linked into the upstream comparison.
+(def- webrtc-libs ((dir str)) -> (list str)
+  (list (sh/path-join dir "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a")
+        (sh/path-join dir "subprojects/abseil-cpp-20230125.1/libabsl_strings.a")
+        (sh/path-join dir "subprojects/abseil-cpp-20230125.1/libabsl_base.a")
+        (sh/path-join dir "subprojects/abseil-cpp-20230125.1/libabsl_types.a")))
+
+;; Require each linked archive before starting the optional comparison.
+(def- all-files-p ((paths (list str))) -> bool !fs-ro
+  (or (null paths) (and (sh/file-p (car paths)) (all-files-p (cdr paths)))))
+
+;; Locate a build containing the complete static link dependencies.
 (def- find-webrtc-build ((wsrc str)) -> (? str) (!fs-ro !exec)
   (let* ((env (or (sh/getenv "WEBRTC_BUILD_DIR") ""))
-         (sib (sh/path-join (sh/dirname wsrc) "build"))
-         (lib-rel "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a"))
+         (sib (sh/path-join (sh/dirname wsrc) "build")))
     (cond
-      ((and (not (equal env "")) (sh/file-p (sh/path-join env lib-rel))) env)
-      ((sh/file-p (sh/path-join sib lib-rel)) sib)
+      ((and (not (equal env "")) (all-files-p (webrtc-libs env))) env)
+      ((all-files-p (webrtc-libs sib)) sib)
       (t nil))))
 
 ;; Emit C11 source for `p` to `path`, renaming its C symbol prefix from `old-p` to `new-p` if requested.
@@ -56,16 +61,6 @@
      (let ((s1 (if (equal old-p new-p) src (s/replace-all src old-p new-p))))
        (write-file path s1) 0))
     ((res/Err m) (error (cat "emit-c11: " m)))))
-
-;; Emit direct AArch64 ELF64 `.o` bytes for `p`.
-(def- emit-a64 ((p sc/Program)) -> str
-  (match (ea/emit-a64-elf p) ((res/Ok bs) bs) ((res/Err m) (error (cat "emit-a64: " m)))))
-
-;; Emit direct Wasm32 `.wasm` binary for `p` to `path`.
-(def- emit-wasm ((p sc/Program) (path str)) -> i64 !fs
-  (match (ew/emit-wasm p nil)
-    ((res/Ok bs) (progn (write-file path bs) 0))
-    ((res/Err m) (error (cat "emit-wasm: " m)))))
 
 ;; C++ header includes, extern kernel declarations, and deterministic formant-speech corpus generator.
 (def- cpp-preamble () -> str
@@ -104,7 +99,6 @@
     "DECL(adsp_agc2_16k)\n"
     "}\n"
     "static uint8_t SLAB[262144] __attribute__((aligned(128)));\n"
-    "static uint8_t SLAB2[262144] __attribute__((aligned(128)));\n"
     "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
     "/* Deterministic speech+silence+noise corpus (400 x 10ms = 4s): voiced formant speech, silence, noise. */\n"
     "static bool is_speech_frame(int fr){\n"
@@ -294,20 +288,6 @@
     "static int test3_w7_all(){\n"
     "  int bad=0;\n"
     "  for(int sr:{24000,16000,32000,48000}) for(int p=0;p<2;p++) if(run_w7_one(sr,p)!=0) bad++;\n"
-    "  /* Verify 128-frame irregular splits match block-aligned 16k output bit-for-bit. */\n"
-    "  std::vector<float> sig; gen_corpus(16000,40,sig,true);\n"
-    "  adsp_w7_rnn_vad_16k_f_init(SLAB,16000); adsp_w7_rnn_vad_16k_f_init(SLAB2,16000);\n"
-    "  std::vector<float> y1(sig.size()), y2(sig.size());\n"
-    "  for(size_t off=0;off<sig.size();off+=160){\n"
-    "    const float *in[1]={sig.data()+off}; float *out[1]={y1.data()+off};\n"
-    "    adsp_w7_rnn_vad_16k_f_process(SLAB,in,out,160);\n"
-    "  }\n"
-    "  for(size_t off=0;off<sig.size();){\n"
-    "    uint32_t ch=(uint32_t)std::min<size_t>(128,sig.size()-off);\n"
-    "    const float *in[1]={sig.data()+off}; float *out[1]={y2.data()+off};\n"
-    "    adsp_w7_rnn_vad_16k_f_process(SLAB2,in,out,ch); off+=ch;\n"
-    "  }\n"
-    "  if(memcmp(y1.data(),y2.data(),sig.size()*sizeof(float))!=0) bad++;\n"
     "  return bad;\n}\n"))
 
 ;; Test 4: `W10b_full` vs pinned upstream WebRTC `AudioProcessing`, impulse latency, & `0x3F666665`/`0x3F666666` gate.
@@ -521,92 +501,6 @@
     "  if(bad==0) run_head_to_head_bench();\n"
     "  return bad;\n}\n"))
 
-;; Freestanding AArch64 / x86-64 C11 0-ULP driver for `W7_rnn_vad` (16/24/48k) and `W10b_full` (16/48k),
-;; exercising voiced noise, silence/GRU-reset blocks (fr==4,5), and NaN injection (fr==6, i==0).
-(def- a64-drv-src ((a64-p bool) (fused-p bool)) -> str
-  (cat
-    "#include <stdint.h>\n"
-    (c-io-prelude a64-p)
-    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
-    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
-    "static void dump(const char *t,const float *a,int n){puts0(t);for(int i=0;i<n;i++){uint32_t u;__builtin_memcpy(&u,&a[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");}\n"
-    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    (if fused-p
-      "DECL(adsp_w7_rnn_vad_16k) DECL(adsp_w7_rnn_vad_24k) DECL(adsp_w7_rnn_vad_48k) DECL(adsp_w10b_full_16k) DECL(adsp_w10b_full_48k)\n"
-      "DECL(adsp_w7_rnn_vad_16k_u) DECL(adsp_w7_rnn_vad_24k_u) DECL(adsp_w7_rnn_vad_48k_u) DECL(adsp_w10b_full_16k_u) DECL(adsp_w10b_full_48k_u)\n")
-    "static _Alignas(128) uint8_t SLAB[262144];\n"
-    "static float mk_s(int fr,int i){if(fr==4||fr==5)return 0.0f;if(fr==6&&i==0){uint32_t q=0x7fc00000u;float f;__builtin_memcpy(&f,&q,4);return f;}"
-    "uint32_t k=(uint32_t)(fr*240+i);k^=k<<13;k^=k>>17;k^=k<<5;return ((float)(int32_t)(k&0xFFFFu)-32768.0f)*(0.18f/32768.0f);}\n"
-    "static int go(void){\n"
-    "  float x[480], y0[480], y1[480];\n"
-    (let ((sfx (if fused-p "" "_u")))
-      (cat
-        "  if(adsp_w7_rnn_vad_16k" sfx "_init(SLAB,16000)!=0) return 1;\n"
-        "  for(int fr=0;fr<8;fr++){for(int i=0;i<160;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
-        "if(adsp_w7_rnn_vad_16k" sfx "_process(SLAB,in,out,160)!=0) return 2;}\n"
-        "  dump(\"W7_16\",y0,4);\n"
-        "  if(adsp_w7_rnn_vad_24k" sfx "_init(SLAB,24000)!=0) return 3;\n"
-        "  for(int fr=0;fr<8;fr++){for(int i=0;i<240;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
-        "if(adsp_w7_rnn_vad_24k" sfx "_process(SLAB,in,out,240)!=0) return 4;}\n"
-        "  dump(\"W7_24\",y0,4);\n"
-        "  if(adsp_w7_rnn_vad_48k" sfx "_init(SLAB,48000)!=0) return 5;\n"
-        "  for(int fr=0;fr<8;fr++){for(int i=0;i<480;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[1]={y0};"
-        "if(adsp_w7_rnn_vad_48k" sfx "_process(SLAB,in,out,480)!=0) return 6;}\n"
-        "  dump(\"W7_48\",y0,4);\n"
-        "  if(adsp_w10b_full_16k" sfx "_init(SLAB,16000)!=0) return 7;\n"
-        "  for(int fr=0;fr<8;fr++){for(int i=0;i<160;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[2]={y0,y1};"
-        "if(adsp_w10b_full_16k" sfx "_process(SLAB,in,out,160)!=0) return 8;}\n"
-        "  dump(\"W10B_A\",y0,16); dump(\"W10B_P\",y1,4);\n"
-        "  if(adsp_w10b_full_48k" sfx "_init(SLAB,48000)!=0) return 9;\n"
-        "  for(int fr=0;fr<8;fr++){for(int i=0;i<480;i++)x[i]=mk_s(fr,i);const float *in[1]={x};float *out[2]={y0,y1};"
-        "if(adsp_w10b_full_48k" sfx "_process(SLAB,in,out,480)!=0) return 10;}\n"
-        "  dump(\"W10B48_A\",y0,16); dump(\"W10B48_P\",y1,4); return 0;\n}\n"))
-    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
-
-;; Node.js Wasm32 0-ULP parity + latency benchmark script (covers 16/24/48k + silence/GRU-reset + NaN).
-(def- wasm-drv-js ((tdir str)) -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "import { performance } from 'node:perf_hooks';\n"
-    "const dir = " (cat "'" tdir "'") ";\n"
-    "function mkS(fr, i) {\n"
-    "  if (fr === 4 || fr === 5) return 0.0;\n"
-    "  if (fr === 6 && i === 0) return NaN;\n"
-    "  let k = ((fr * 240 + i) >>> 0);\n"
-    "  k = (k ^ (k << 13)) >>> 0; k = (k ^ (k >>> 17)) >>> 0; k = (k ^ (k << 5)) >>> 0;\n"
-    "  return Math.fround(((k & 0xffff) - 32768) * Math.fround(0.18 / 32768.0));\n"
-    "}\n"
-    "function hexF32(v) {\n"
-    "  const b = new ArrayBuffer(4); new Float32Array(b)[0] = v;\n"
-    "  return new Uint32Array(b)[0].toString(16).padStart(8, '0');\n"
-    "}\n"
-    "function runWasm(file, sr, n, nOut, tagA, tagP, nDump) {\n"
-    "  const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(dir + '/' + file)));\n"
-    "  const ex = inst.exports;\n"
-    "  if (ex.init(sr) !== 0) process.exit(1);\n"
-    "  const in0 = new Float32Array(ex.memory.buffer, ex.io_in_offset(0), n);\n"
-    "  const out0 = new Float32Array(ex.memory.buffer, ex.io_out_offset(0), n);\n"
-    "  const out1 = nOut > 1 ? new Float32Array(ex.memory.buffer, ex.io_out_offset(1), n) : null;\n"
-    "  for (let fr = 0; fr < 8; fr++) {\n"
-    "    for (let i = 0; i < n; i++) in0[i] = mkS(fr, i);\n"
-    "    if (ex.process(n) !== 0) process.exit(2);\n"
-    "  }\n"
-    "  let s = tagA; for (let i = 0; i < nDump; i++) s += ' ' + hexF32(out0[i]); console.log(s);\n"
-    "  if (out1) { let s2 = tagP; for (let i = 0; i < 4; i++) s2 += ' ' + hexF32(out1[i]); console.log(s2); }\n"
-    "  /* Latency benchmark (400 x 10ms blocks after 50 warmup on clean signal). */\n"
-    "  for (let i = 0; i < n; i++) in0[i] = mkS(1, i);\n"
-    "  for (let w = 0; w < 50; w++) ex.process(n);\n"
-    "  const t0 = performance.now();\n"
-    "  for (let r = 0; r < 400; r++) ex.process(n);\n"
-    "  const us = ((performance.now() - t0) * 1000.0) / 400.0;\n"
-    "  console.error('BENCH_WASM[' + file + '] ' + us.toFixed(2) + 'us');\n"
-    "}\n"
-    "runWasm('w7_16.wasm', 16000, 160, 1, 'W7_16', '', 4);\n"
-    "runWasm('w7_24.wasm', 24000, 240, 1, 'W7_24', '', 4);\n"
-    "runWasm('w7_48.wasm', 48000, 480, 1, 'W7_48', '', 4);\n"
-    "runWasm('w10b_16.wasm', 16000, 160, 2, 'W10B_A', 'W10B_P', 16);\n"
-    "runWasm('w10b_48.wasm', 48000, 480, 2, 'W10B48_A', 'W10B48_P', 16);\n"))
-
 ;; Compile a list of C11 kernel sources into `.o` files with `-O3 -mfma -mavx2 -fno-fast-math -ffp-contract=off`.
 (def- compile-c11-objs ((cc str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
   (if (null srcs) 0
@@ -665,13 +559,13 @@
       (progn (print-err (cat "[FAIL] WebRTC provenance verification failed:\n" (at vr 1) "\n" (at vr 2))) nil))))
 
 ;; Compile and run the full upstream WebRTC parity + benchmark binary (after H1 provenance verification).
-(def- run-upstream-parity ((cxx str) (cc str) (wsrc (? str)) (tdir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+(def- run-upstream-parity ((cxx str) (wsrc (? str)) (tdir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (null wsrc)
     (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): webrtc-audio-processing-1.3 not staged") 0)
     (let ((wbld (find-webrtc-build wsrc)))
       (cond
         ((null wbld)
-         (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): libwebrtc-audio-processing-1.a not built") 0))
+         (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): WebRTC or Abseil static archives missing") 0))
         ((not (verify-webrtc-provenance wsrc wbld)) 1)
         (t
          (let* ((wroot (sh/path-join wsrc "webrtc"))
@@ -683,10 +577,7 @@
                                              (cat (cpp-test2-features)
                                                   (cat (cpp-test3-w7)
                                                        (cat (cpp-test4-w10b) (cpp-test5-bench))))))))
-                (libs (list (sh/path-join wbld "webrtc/modules/audio_processing/libwebrtc-audio-processing-1.a")
-                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_strings.a")
-                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_base.a")
-                            (sh/path-join wbld "subprojects/abseil-cpp-20230125.1/libabsl_types.a")))
+                (libs (webrtc-libs wbld))
                 (cmd (append (list cxx "-std=c++17" "-O3" "-mfma" "-mavx2" "-fno-fast-math" "-ffp-contract=off"
                                    "-Wno-deprecated-builtins" "-DWEBRTC_POSIX" "-DWEBRTC_LINUX" "-DNDEBUG"
                                    "-DWEBRTC_APM_DEBUG_DUMP=0"
@@ -700,75 +591,110 @@
                  (progn (print-err (cat "[FAIL] upstream RNN-VAD parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
                  (progn (print (cat "[OK] rnn_vad_parity (upstream webrtc-audio-processing 1.3, 124-file closure verified):\n" (s/trim (at rr 1)))) 0))))))))))
 
-;; Run 0-ULP direct AArch64 NEON (`qemu-aarch64`) vs x86-64 C11 (`fused`) parity across 16/24/48k + silence + NaN.
-(def- run-a64-parity ((cc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((qemu (find-qemu)))
-    (if (null qemu)
-      (progn (print "[SKIP] rnn_vad_parity_test (a64): qemu-aarch64 not found") 0)
-      (let* ((c1 (sh/path-join tdir "a64_w7_16.c")) (c2 (sh/path-join tdir "a64_w7_24.c"))
-             (c3 (sh/path-join tdir "a64_w7_48.c")) (c4 (sh/path-join tdir "a64_w10_16.c"))
-             (c5 (sh/path-join tdir "a64_w10_48.c"))
-             (_ (emit-c (nrv/w7-rnn-vad-program 16000 t) c1 "" ""))
-             (_ (emit-c (nrv/w7-rnn-vad-program 24000 t) c2 "" ""))
-             (_ (emit-c (nrv/w7-rnn-vad-program 48000 t) c3 "" ""))
-             (_ (emit-c (nrv/w10b-full-program 16000 t) c4 "" ""))
-             (_ (emit-c (nrv/w10b-full-program 48000 t) c5 "" ""))
-             (dx (sh/path-join tdir "dx_a64.c")) (bx (sh/path-join tdir "dx_a64"))
-             (_ (write-file dx (a64-drv-src nil t)))
-             (cx (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                    dx c1 c2 c3 c4 c5 "-o" bx) "")))
-        (if (not (fx= (at cx 0) 0))
-          (progn (print-err (cat "[FAIL] compile x64 ref for a64:\n" (at cx 2))) 1)
-          (let* ((rx (sh/exec-cmd (list bx) "")) (ref (s/trim (at rx 1)))
-                 (da (sh/path-join tdir "da_a64.c")) (oa (sh/path-join tdir "da_a64.o"))
-                 (ba (sh/path-join tdir "da_a64.elf"))
-                 (_ (write-file da (a64-drv-src t t)))
-                 (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                        "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
-                                        "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
-            (if (not (fx= (at ca 0) 0))
-              (progn (print-err (cat "[FAIL] clang a64 drv:\n" (at ca 2))) 1)
-              (match (oe/link-elf64-exec (list (read-file oa)
-                                               (emit-a64 (nrv/w7-rnn-vad-program 16000 t))
-                                               (emit-a64 (nrv/w7-rnn-vad-program 24000 t))
-                                               (emit-a64 (nrv/w7-rnn-vad-program 48000 t))
-                                               (emit-a64 (nrv/w10b-full-program 16000 t))
-                                               (emit-a64 (nrv/w10b-full-program 48000 t))) "_start")
-                ((res/Err m) (progn (print-err (cat "[FAIL] link-elf64-exec: " m)) 1))
-                ((res/Ok bs)
-                 (let* ((_ (write-file ba bs))
-                        (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
-                        (ra (sh/exec-cmd (list qemu ba) "")))
-                   (if (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) ref))
-                     (progn (print "[OK] rnn_vad_parity (a64-neon): 0-ULP bit-exact vs x86-64 C11 on W7(16/24/48k) + W10b_full(16/48k) incl. silence & NaN") 0)
-                     (progn (print-err (cat "[FAIL] a64 mismatch:\ngot:\n" (s/trim (at ra 1)) "\nwant:\n" ref)) 1))))))))))))
+;; Build the same eight blocks, including silence/reset and a NaN at the start of block 6.
+(def- parity-frame ((fr i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let ((v (cond
+               ((or (fx= fr 4) (fx= fr 5)) 0.0)
+               ((and (fx= fr 6) (fx= i 0)) (f32-bits->f64 2143289344))
+               (t (let ((seed (host/xorshift32 (fx+ (fx* fr 240) i))))
+                    (fe/f32-mul (f64 (fx- (fxand seed 65535) 32768)) (fe/f32-div 0.18 32768.0)))))))
+      (parity-frame fr (fx- i 1) (cons v acc)))))
 
-;; Run 0-ULP direct Wasm32 (`node`) vs x86-64 C11 (`unfused`) parity across ALL 5 modules (16/24/48k + silence + NaN).
-(def- run-wasm-parity ((cc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((node (sh/which "node")))
-    (if (or (null node) (equal node ""))
-      (progn (print "[SKIP] rnn_vad_parity_test (wasm32): node not found") 0)
-      (let* ((_ (emit-wasm (nrv/w7-rnn-vad-program 16000 nil) (sh/path-join tdir "w7_16.wasm")))
-             (_ (emit-wasm (nrv/w7-rnn-vad-program 24000 nil) (sh/path-join tdir "w7_24.wasm")))
-             (_ (emit-wasm (nrv/w7-rnn-vad-program 48000 nil) (sh/path-join tdir "w7_48.wasm")))
-             (_ (emit-wasm (nrv/w10b-full-program 16000 nil) (sh/path-join tdir "w10b_16.wasm")))
-             (_ (emit-wasm (nrv/w10b-full-program 48000 nil) (sh/path-join tdir "w10b_48.wasm")))
-             (du (sh/path-join tdir "dx_u.c")) (bu (sh/path-join tdir "dx_u"))
-             (_ (write-file du (a64-drv-src nil nil)))
-             (cu (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off" du
-                                    (sh/path-join tdir "w7_16_u.o") (sh/path-join tdir "w7_24_u.o")
-                                    (sh/path-join tdir "w7_48_u.o") (sh/path-join tdir "w10_16_u.o")
-                                    (sh/path-join tdir "w10_48_u.o") "-o" bu) "")))
-        (if (not (fx= (at cu 0) 0))
-          (progn (print-err (cat "[FAIL] compile x64 unfused ref:\n" (at cu 2))) 1)
-          (let* ((ru (sh/exec-cmd (list bu) "")) (ref (s/trim (at ru 1)))
-                 (js (sh/path-join tdir "run_wasm.mjs"))
-                 (_ (write-file js (wasm-drv-js tdir)))
-                 (rw (sh/exec-cmd (list node js) ""))
-                 (got-all (s/trim (at rw 1))))
-            (if (and (fx= (at rw 0) 0) (equal got-all ref))
-              (progn (print (cat "[OK] rnn_vad_parity (wasm32): 0-ULP bit-exact vs x86-64 C11 unfused on ALL 5 modules (16/24/48k + silence + NaN)\n" (s/trim (at rw 2)))) 0)
-              (progn (print-err (cat "[FAIL] wasm32 mismatch (rc=" (str (at rw 0)) "):\ngot:\n" got-all "\nwant:\n" ref "\nerr:\n" (at rw 2))) 1))))))))
+;; Capture the last scheduler block's audio and probability prefixes.
+(def- parity-data ((p sc/Program) (st sc/SchedState) (n i64) (fr i64) (audio-n i64)
+                   (sb !strbuf)) -> (pair str str)
+  (let* ((input (parity-frame fr (fx- n 1) nil))
+         (o (host/sched-block p st (list input) n))
+         ((packed !strbuf) (host/pack-frame sb input)))
+    (if (fx= fr 7)
+      (let* ((out (sc/schedout-outs o))
+             ((last !strbuf) (host/pack-frame (strbuf-new 80) (take-n (car out) audio-n nil))))
+        (cons (strbuf-to-str packed)
+              (strbuf-to-str (if (null (cdr out)) last (host/pack-frame last (take-n (cadr out) 4 nil))))))
+      (parity-data p (sc/schedout-state o) n (fx+ fr 1) audio-n packed))))
+
+;; Read the original final-block prefixes from the compiled host's output.
+(def- parity-prefix ((bs str) (n i64) (voice bool)) -> str
+  (let* ((stride (fx* 4 n)) (base (fx* 7 (if voice (fx* 2 stride) stride))))
+    (if voice (cat (sub bs base (fx+ base 64))
+                   (sub bs (fx+ base stride) (fx+ (fx+ base stride) 16)))
+      (sub bs base (fx+ base 16)))))
+
+;; Exercise all five modules using both C11 profiles, fused native and unfused Wasm.
+(def- parity-case ((dir str) (name str) (make (fn (i64 bool) sc/Program !pure)) (sr i64) (voice bool)
+                   (native bool) (cc (? str)) (qemu (? str)) (node (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((n (fx/ sr 100)) (audio-n (if voice 16 4))
+         (pf (funcall make sr t)) (pu (funcall make sr nil))
+         (f (parity-data pf (host/sched-start pf sr nil) n 0 audio-n (strbuf-new 16384)))
+         (u (if (or cc node)
+              (parity-data pu (host/sched-start pu sr nil) n 0 audio-n (strbuf-new 16384))
+              nil))
+         (c (or (null cc)
+                (equal (parity-prefix (host/run-c11 dir cc pf sr n 8 (car f) nil 262144) n voice) (cdr f))))
+         (cu (or (null cc)
+                 (equal (parity-prefix (host/run-c11 dir cc pu sr n 8 (car u) nil 262144) n voice) (cdr u))))
+         (x (or (not native)
+                (equal (parity-prefix (host/run-native dir nil pf sr n 8 (car f) nil 262144) n voice) (cdr f))))
+         (a (or (null qemu)
+                (equal (parity-prefix (host/run-native dir qemu pf sr n 8 (car f) nil 262144) n voice) (cdr f))))
+         (w (or (null node)
+                (let ((got (host/run-wasm dir node pu sr n 8 (car u) nil name)))
+                  (print (s/trim (cdr got)))
+                  (equal (parity-prefix (car got) n voice) (cdr u))))))
+    (if (and c cu x a w)
+      (progn (print (cat "[OK] " name " 0-ULP vs sched" (if cc " (including fused and unfused C11)" ""))) 0)
+      (progn (print-err (cat "[FAIL] " name " parity (fused C11/unfused C11/x64/a64/wasm): " (format-sexp (list c cu x a w)))) 1))))
+
+;; Reproduce the quiet background in the first 40 upstream corpus blocks for the split check.
+(def- split-input ((left i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx= left 0) (strbuf-to-str sb)
+    (let* ((next (host/xorshift32 seed))
+           (u (f64- (f64/ (f64 (fxand next 65535)) 32768.0) 1.0))
+           (x (fe/f32-round (f64* 0.003 u))))
+      (split-input (fx- left 1) next (host/pack-frame sb (list x))))))
+
+;; Check all 6,400 samples for each backend across 160- and 128-sample calls.
+(def- check-splits ((dir str) (qemu (? str)) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p (nrv/w7-rnn-vad-program 16000 t))
+         (in (split-input 6400 246829579 (strbuf-new 25600)))
+         (backend (cond (cc "C11") (qemu "AArch64") (t "x86-64")))
+         (same (if cc
+                 (equal (host/run-c11 dir cc p 16000 160 40 in nil 262144)
+                        (host/run-c11 dir cc p 16000 128 50 in nil 262144))
+                 (equal (host/run-native dir qemu p 16000 160 40 in nil 262144)
+                        (host/run-native dir qemu p 16000 128 50 in nil 262144)))))
+    (if same
+      (progn (print (cat "[OK] RNN VAD " backend " irregular split (6,400 samples bit-exact)")) 0)
+      (progn (print-err (cat "[FAIL] RNN VAD " backend " irregular split output differs")) 1))))
+
+;; Keep execution independent of the upstream toolchain.
+(def- check-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((native (host/native-host)) (cc (host/find-c11 "rnn_vad_parity_test" native))
+         (qemu (find-qemu)) (node (sh/which "node")))
+    (if (not native) (print "[SKIP] rnn_vad_parity_test (x64): Linux AVX2/FMA or ld unavailable") nil)
+    (if (null qemu) (print "[SKIP] rnn_vad_parity_test (a64): qemu-aarch64 not found") nil)
+    (if (null node) (print "[SKIP] rnn_vad_parity_test (wasm32): node not found") nil)
+    (let ((w16 (parity-case dir "w7_16.wasm" nrv/w7-rnn-vad-program 16000 nil native cc qemu node))
+          (w24 (parity-case dir "w7_24.wasm" nrv/w7-rnn-vad-program 24000 nil native cc qemu node))
+          (w48 (parity-case dir "w7_48.wasm" nrv/w7-rnn-vad-program 48000 nil native cc qemu node))
+          (v16 (parity-case dir "w10b_16.wasm" nrv/w10b-full-program 16000 t native cc qemu node))
+          (v48 (parity-case dir "w10b_48.wasm" nrv/w10b-full-program 48000 t native cc qemu node))
+          (cs (if cc (check-splits dir nil cc) 0))
+          (sp (cond (native (check-splits dir nil nil)) (qemu (check-splits dir qemu nil))
+                    (t (progn (print "[SKIP] rnn_vad_parity_test (irregular splits): native host unavailable") 0)))))
+      (fx+ (fx+ (fx+ w16 w24) w48) (fx+ (fx+ v16 v48) (fx+ cs sp))))))
+
+;; Build only the C11 objects that the genuine external comparator links.
+(def- check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc-src)))
+    (cond
+      ((or (null cc) (null cxx))
+       (progn (print "[SKIP] rnn_vad_parity_test (upstream WebRTC): clang/clang++ not found") 0))
+      ((null web) (run-upstream-parity cxx nil dir nil))
+      ((null (find-webrtc-build web)) (run-upstream-parity cxx web dir nil))
+      (t (let* ((so (emit-all-c11 dir)) (rc (compile-c11-objs cc (car so) (cdr so))))
+           (if (fx= rc 0) (run-upstream-parity cxx web dir (cdr so)) rc))))))
 
 ;; Verify profile-qualified (`_fused` + `_unfused`) Lean 4 certificates for `rnn_net_only` (the 4-wide SIMD128
 ;; Dense+GRU+Dense neural core) directly with Lean 4.36.0 + `#print axioms` when `lean` is present (H3).
@@ -792,17 +718,10 @@
           (progn (print "[OK] rnn_vad_parity (lean): verified _fused + _unfused Lean 4.36.0 neural RNN certs (6 theorems, 0 sorry, axiom-audited)") 0)
           (progn (print-err (cat "[FAIL] Lean profile cert failed:\n" (at rl 1) "\n" (at rl 2))) 1))))))
 
-;; Main entry point.
-(def main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")))
-    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-      (progn (print "[SKIP] rnn_vad_parity_test: clang/clang++ not found") 0)
-      (let* ((tdir (sh/mktemp-dir "adsp_rv_par"))
-             (so (emit-all-c11 tdir))
-             (c-ok (compile-c11-objs cc (car so) (cdr so)))
-             (r1 (if (fx= c-ok 0) (run-upstream-parity cxx cc (find-webrtc-src) tdir (cdr so)) 1))
-             (r2 (if (fx= c-ok 0) (run-a64-parity cc tdir) 1))
-             (r3 (if (fx= c-ok 0) (run-wasm-parity cc tdir) 1))
-             (r4 (if (fx= c-ok 0) (run-profile-lean-certs tdir) 1))
-             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
-        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0)) 0 1)))))
+;; Run upstream comparison, backend parity, and Lean certificates independently.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "adsp_rv_par"
+    (lambda ((dir str))
+      (let ((backends (check-backends dir)) (upstream (check-upstream dir))
+            (certs (run-profile-lean-certs dir)))
+        (fx+ upstream (fx+ backends certs))))))

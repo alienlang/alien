@@ -33,7 +33,6 @@
 (import audio_rt.a64_audit :as aa)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.x64_audit :as ax64)
-(import audio_rt.obj_elf :as oe)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
 (import audio_rt.f32_exact :as fe)
@@ -41,8 +40,8 @@
 (import audio_rt.nodes_synth_p3 :as ns3)
 (import audio_rt.nodes_fx_p3 :as nf3)
 (import audio_rt.midi_ump :as mu)
-(import audio_rt_test_helpers :only (hex32 hex64))
-(import audio_rt_host_helpers :only (repo-root))
+(import studio.spatial_studio_test :as studio-trace)
+(import audio_rt_host_helpers :only (repo-root find-qemu-with-cross-gcc))
 (import audio_rt_ref_helpers :only (poke setp))
 
 ;; Abort with diagnostic message if `ok` is false.
@@ -332,7 +331,7 @@
            (v (fe/f32-round (f64* (f64 m) scale))))
       (scaled-det-sig n off (fx+ i 1) scale (cons v acc)))))
 
-;; Generate the standard cross-backend parity input matching the C and JS drivers bit-for-bit.
+;; Generate the standard cross-backend parity input as exact f32 samples.
 (def- det-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
   (scaled-det-sig n off i 0.04 acc))
 
@@ -380,293 +379,67 @@
          (h-full (fnv64-lr h-edge (car full-outs) (nth 1 full-outs))))
     (fnv64-lr h-full (car quiet-outs) (nth 1 quiet-outs))))
 
-;; Run the exact 6-kernel parity workload in `audio_rt.sched` and return the 16-char FNV-1a 64-bit hex hash.
-(def- sched-parity-hash ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
-                         (pzd sc/Program) (ptp sc/Program) (psh sc/Program)
-                         (atlas (list f64))) -> str
-  (let* ((inL (det-sig 128 0 0 nil))
-         (inR (det-sig 128 19 0 nil))
-         (h0 14695981039346656037)
-         ;; 1. fm4_synth (2 blocks)
-         (f0 (ok-st (sc/sched-init pfm (sc/sched-empty pfm) 48000) "p fm4"))
-         (f1 (ok-st (sc/sched-param-set pfm f0 0 0.009166667) "p fm4 dt"))
-         (f2 (ok-st (sc/sched-param-set pfm f1 8 1.0) "p fm4 gt"))
-         (f3 (ok-st (sc/sched-param-set pfm f2 16 1.0) "p fm4 alg"))
-         (rf1 (sc/sched-process pfm f3 nil 128))
-         (h1 (fnv64-lr h0 (car (sc/schedout-outs rf1)) (car (cdr (sc/schedout-outs rf1)))))
-         (rf2 (sc/sched-process pfm (sc/schedout-state rf1) nil 128))
-         (h2 (fnv64-lr h1 (car (sc/schedout-outs rf2)) (car (cdr (sc/schedout-outs rf2)))))
-         ;; 2. wt_synth (table_set + 2 blocks)
-         (w0 (ok-st (sc/sched-init pwt (sc/sched-empty pwt) 48000) "p wt"))
-         (w1 (ok-st (sc/sched-table-set pwt w0 0 atlas) "p wt tbl"))
-         (w2 (ok-st (sc/sched-param-set pwt w1 0 0.009166667) "p wt dt"))
-         (w3 (ok-st (sc/sched-param-set pwt w2 8 1.0) "p wt gt"))
-         (w4 (ok-st (sc/sched-param-set pwt w3 16 3.25) "p wt morph"))
-         (rw1 (sc/sched-process pwt w4 nil 128))
-         (h3 (fnv64-lr h2 (car (sc/schedout-outs rw1)) (car (cdr (sc/schedout-outs rw1)))))
-         (rw2 (sc/sched-process pwt (sc/schedout-state rw1) nil 128))
-         (h4 (fnv64-lr h3 (car (sc/schedout-outs rw2)) (car (cdr (sc/schedout-outs rw2)))))
-         ;; 3. granular (2 blocks)
-         (g0 (ok-st (sc/sched-init pgr (sc/sched-empty pgr) 48000) "p gran"))
-         (rg1 (sc/sched-process pgr g0 (list inL inR) 128))
-         (h5 (fnv64-lr h4 (car (sc/schedout-outs rg1)) (car (cdr (sc/schedout-outs rg1)))))
-         (rg2 (sc/sched-process pgr (sc/schedout-state rg1) (list inL inR) 128))
-         (h6 (fnv64-lr h5 (car (sc/schedout-outs rg2)) (car (cdr (sc/schedout-outs rg2)))))
-         ;; 4. zdf_ladder (2 blocks)
-         (z0 (ok-st (sc/sched-init pzd (sc/sched-empty pzd) 48000) "p zdf"))
-         (z1 (ok-st (sc/sched-param-set pzd z0 0 2400.0) "p zdf fc"))
-         (z2 (ok-st (sc/sched-param-set pzd z1 1 2.8) "p zdf k"))
-         (rz1 (sc/sched-process pzd z2 (list inL inR) 128))
-         (h7 (fnv64-lr h6 (car (sc/schedout-outs rz1)) (car (cdr (sc/schedout-outs rz1)))))
-         (rz2 (sc/sched-process pzd (sc/schedout-state rz1) (list inL inR) 128))
-         (h8 (fnv64-lr h7 (car (sc/schedout-outs rz2)) (car (cdr (sc/schedout-outs rz2)))))
-         ;; 5. tape_sat (2 blocks)
-         (t0 (ok-st (sc/sched-init ptp (sc/sched-empty ptp) 48000) "p tape"))
-         (rt1 (sc/sched-process ptp t0 (list inL inR) 128))
-         (h9 (fnv64-lr h8 (car (sc/schedout-outs rt1)) (car (cdr (sc/schedout-outs rt1)))))
-         (rt2 (sc/sched-process ptp (sc/schedout-state rt1) (list inL inR) 128))
-         (h10 (fnv64-lr h9 (car (sc/schedout-outs rt2)) (car (cdr (sc/schedout-outs rt2)))))
-         ;; 6. shimmer_delay (2 blocks)
-         (s0 (ok-st (sc/sched-init psh (sc/sched-empty psh) 48000) "p shim"))
-         (s1 (ok-st (sc/sched-param-set psh s0 0 240.0) "p shim bpm"))
-         (s2 (ok-st (sc/sched-param-set psh s1 1 0.125) "p shim bdiv"))
-         (rs1 (sc/sched-process psh s2 (list inL inR) 128))
-         (h11 (fnv64-lr h10 (car (sc/schedout-outs rs1)) (car (cdr (sc/schedout-outs rs1)))))
-         (rs2 (sc/sched-process psh (sc/schedout-state rs1) (list inL inR) 128))
-         (h12 (fnv64-lr h11 (car (sc/schedout-outs rs2)) (car (cdr (sc/schedout-outs rs2))))))
-    (cat "P3HASH " (hex64 h12))))
+;; The same setup and two blocks run on every backend for one kernel.
+(struct SynthCase (fused sc/Program) (unfused sc/Program) (params (list (pair i64 f64)))
+  (table (list f64)) (inputs (list (list f64))))
 
-;; Write `xs` as raw little-endian f32 bytes for Node/Bun Wasm32 parity driver.
-(def- write-f32-bin-loop ((xs (list f64)) (sb !strbuf)) -> str
-  (if (null xs) (strbuf-to-str sb)
-    (let (((s1 !strbuf) (strbuf-push-u32! sb (fe/f32-bits (car xs)))))
-      (write-f32-bin-loop (cdr xs) s1))))
+;; Compare all sample bits directly, including signed zero.
+(def- same-trace ((label str) (want str) (got str)) -> bool
+  (need (equal want got) (cat label " sample bits differ (" (str (len got)) " bytes, expected " (str (len want)) ")")))
 
-;; Emit a C header defining `static const uint32_t WT_ATLAS_BITS[2048] = { ... };` (exact f32 bits).
-(def- write-c-u32-array-loop ((xs (list f64)) (sb !strbuf) (i i64)) -> str
-  (if (null xs) (strbuf-to-str (strbuf-push-str! sb "};\n"))
-    (let* ((sep (cond ((fx= i 0) "") ((fx= (fxmod i 8) 0) ",\n  ") (t ", ")))
-           ((s1 !strbuf) (strbuf-push-str! sb (cat sep (str (fe/f32-bits (car xs))) "u"))))
-      (write-c-u32-array-loop (cdr xs) s1 (fx+ i 1)))))
+;; Compare the reference with C11, direct native ELF, and the two real Wasm engines.
+(def- check-parity ((dir str) (driver str) (arm (? str)) (qemu (? str)) (engines (list str))
+                    (cs (list SynthCase))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) 0
+    (let* ((c (car cs)) (f (synthcase-fused c)) (u (synthcase-unfused c))
+           (table (synthcase-table c)) (inputs (synthcase-inputs c))
+           (bs (list (studio-trace/make-Block 128 (synthcase-params c) inputs) (studio-trace/make-Block 128 nil inputs)))
+           (name (ir/kernel-name (sc/program-kernel f)))
+           (ref-f (studio-trace/trace-ref f 48000 table bs)) (ref-u (studio-trace/trace-ref u 48000 table bs))
+           (f11 (studio-trace/native-kernel dir driver "c11" f)))
+      (same-trace (cat name " fused C11/scheduler") ref-f
+        (studio-trace/trace-native dir (list f11) "plain" f 48000 table (list bs)))
+      (let ((x (studio-trace/native-kernel dir driver "x64" f)))
+        (same-trace (cat name " direct x86-64/scheduler") ref-f
+          (studio-trace/trace-native dir (list x) "plain" f 48000 table (list bs))))
+      (if-some ((target arm) (emulator qemu))
+        (let ((a (studio-trace/native-kernel dir target "a64" f)))
+          (same-trace (cat name " direct AArch64/scheduler") ref-f
+            (studio-trace/trace-native dir (list emulator a) "plain" f 48000 table (list bs))))
+        nil)
+      (let ((u11 (studio-trace/native-kernel dir driver "c11" u)))
+        (same-trace (cat name " unfused C11/scheduler") ref-u
+          (studio-trace/trace-native dir (list u11) "plain" u 48000 table (list bs))))
+      (check-wasm-parity dir u name table bs engines ref-u)
+      (check-parity dir driver arm qemu engines (cdr cs)))))
 
-;; C parity driver matching `sched-parity-hash` verbatim (works for x86-64 C11, direct x64 ELF64, and freestanding AArch64).
-(def- parity-c-drv-src ((a64-p bool)) -> str
-  (cat
-    "#include <stdint.h>\n#include \"wt_atlas.h\"\n"
-    (if a64-p
-      (cat "static void raw_w(const char *s,uint64_t n){register uint64_t x0 __asm__(\"x0\")=1;"
-           "register uint64_t x1 __asm__(\"x1\")=(uint64_t)s;register uint64_t x2 __asm__(\"x2\")=n;"
-           "register uint64_t x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
-           "static void raw_x(int c){register uint64_t x0 __asm__(\"x0\")=(uint64_t)c;"
-           "register uint64_t x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc 0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n")
-      "#include <unistd.h>\nstatic void raw_w(const char *s,uint64_t n){(void)write(1,s,n);}\n")
-    "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n"
-    "static void put_h(uint64_t v){static const char hx[]=\"0123456789abcdef\";char b[17];"
-    "for(int i=0;i<16;i++)b[i]=hx[(v>>(60-4*i))&15u];b[16]=0;puts0(b);}\n"
-    "static uint64_t fnv(uint64_t h,float f){uint32_t u;__builtin_memcpy(&u,&f,4);h^=(uint64_t)u;return h*1099511628211ULL;}\n"
-    "#define D(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_param_set(void*,uint32_t,double);"
-    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "D(adsp_fm4_synth) D(adsp_wt_synth) D(adsp_granular) D(adsp_zdf_ladder) D(adsp_tape_sat) D(adsp_shimmer_delay)\n"
-    "extern int32_t adsp_wt_synth_table_set(void*,uint32_t,const float*,uint32_t);\n"
-    "static _Alignas(128) uint8_t SLAB[2097152];\n"
-    "static float WT_F[2048];\n"
-    "static int go(void){\n"
-    "  uint64_t h=14695981039346656037ULL;float a[128],b[128],o0[128],o1[128];\n"
-    "  for(int i=0;i<2048;i++){uint32_t u=WT_ATLAS_BITS[i];__builtin_memcpy(&WT_F[i],&u,4);}\n"
-    "  for(int i=0;i<128;i++){int m=2*(((i*7)+3)%16)-15;a[i]=(float)((double)m*0.04);"
-    "    int m2=2*((((i+19)*7)+3)%16)-15;b[i]=(float)((double)m2*0.04);}\n"
-    "  float *o2[2]={o0,o1};const float *i2[2]={a,b};\n"
-    "  if(adsp_fm4_synth_init(SLAB,48000)!=0)return 1;\n"
-    "  adsp_fm4_synth_param_set(SLAB,0,0.009166667);adsp_fm4_synth_param_set(SLAB,8,1.0);adsp_fm4_synth_param_set(SLAB,16,1.0);\n"
-    "  for(int k=0;k<2;k++){if(adsp_fm4_synth_process(SLAB,0,o2,128)!=0)return 2;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_wt_synth_init(SLAB,48000)!=0)return 3;\n"
-    "  if(adsp_wt_synth_table_set(SLAB,0,WT_F,2048)!=0)return 4;\n"
-    "  adsp_wt_synth_param_set(SLAB,0,0.009166667);adsp_wt_synth_param_set(SLAB,8,1.0);adsp_wt_synth_param_set(SLAB,16,3.25);\n"
-    "  for(int k=0;k<2;k++){if(adsp_wt_synth_process(SLAB,0,o2,128)!=0)return 5;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_granular_init(SLAB,48000)!=0)return 6;\n"
-    "  for(int k=0;k<2;k++){if(adsp_granular_process(SLAB,i2,o2,128)!=0)return 7;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_zdf_ladder_init(SLAB,48000)!=0)return 8;\n"
-    "  adsp_zdf_ladder_param_set(SLAB,0,2400.0);adsp_zdf_ladder_param_set(SLAB,1,2.8);\n"
-    "  for(int k=0;k<2;k++){if(adsp_zdf_ladder_process(SLAB,i2,o2,128)!=0)return 9;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_tape_sat_init(SLAB,48000)!=0)return 10;\n"
-    "  for(int k=0;k<2;k++){if(adsp_tape_sat_process(SLAB,i2,o2,128)!=0)return 11;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_shimmer_delay_init(SLAB,48000)!=0)return 12;\n"
-    "  adsp_shimmer_delay_param_set(SLAB,0,240.0);adsp_shimmer_delay_param_set(SLAB,1,0.125);\n"
-    "  for(int k=0;k<2;k++){if(adsp_shimmer_delay_process(SLAB,i2,o2,128)!=0)return 13;for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  puts0(\"P3HASH \");put_h(h);puts0(\"\\n\");return 0;\n}\n"
-    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+;; Run the unfused trace on each available Wasm engine.
+(def- check-wasm-parity ((dir str) (p sc/Program) (name str) (table (list f64)) (bs (list studio-trace/Block))
+                        (engines (list str)) (want str)) -> bool (!fs !fs-ro !exec)
+  (or (null engines)
+      (and (same-trace (cat name " Wasm32/scheduler (" (car engines) ")") want
+             (studio-trace/trace-wasm dir (car engines) p 48000 table (list bs)))
+           (check-wasm-parity dir p name table bs (cdr engines) want))))
 
-;; Node/Bun Wasm32 SIMD128 parity script matching `sched-parity-hash` bit-for-bit.
-(def- parity-wasm-mjs-src () -> str
-  (cat
-    "import fs from 'node:fs';\nimport path from 'node:path';\n"
-    "const dir = process.argv[2];\n"
-    "const ab = fs.readFileSync(path.join(dir, 'wt_atlas.bin'));\n"
-    "const atlas = new Float32Array(ab.buffer, ab.byteOffset, ab.byteLength >> 2);\n"
-    "const load = async (n) => (await WebAssembly.instantiate(fs.readFileSync(path.join(dir, n + '.wasm')))).instance.exports;\n"
-    "const a = new Float32Array(128), b = new Float32Array(128);\n"
-    "for (let i = 0; i < 128; i++) {\n"
-    "  a[i] = Math.fround((2 * (((i * 7) + 3) % 16) - 15) * 0.04);\n"
-    "  b[i] = Math.fround((2 * ((((i + 19) * 7) + 3) % 16) - 15) * 0.04);\n"
-    "}\n"
-    "const fbuf = new ArrayBuffer(4), ff = new Float32Array(fbuf), fu = new Uint32Array(fbuf);\n"
-    "let h = 14695981039346656037n;\n"
-    "const MASK = 0xFFFFFFFFFFFFFFFFn, PRIME = 1099511628211n;\n"
-    "const fnv = (v) => { ff[0] = v; h = ((h ^ BigInt(fu[0])) * PRIME) & MASK; };\n"
-    "const run = async (nm, inP, setup) => {\n"
-    "  const e = await load(nm); const f = new Float32Array(e.memory.buffer);\n"
-    "  if (e.init(48000) !== 0) throw new Error(nm + ' init');\n"
-    "  if (setup) setup(e, f);\n"
-    "  const o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
-    "  const i0 = inP ? (e.io_in_offset(0) >>> 2) : 0, i1 = inP ? (e.io_in_offset(1) >>> 2) : 0;\n"
-    "  for (let k = 0; k < 2; k++) {\n"
-    "    if (inP) { for (let i = 0; i < 128; i++) { f[i0 + i] = a[i]; f[i1 + i] = b[i]; } }\n"
-    "    if (e.process(128) !== 0) throw new Error(nm + ' process');\n"
-    "    for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
-    "  }\n"
-    "};\n"
-    "await run('fm4', false, (e) => { e.param_set(0, 0.009166667); e.param_set(8, 1.0); e.param_set(16, 1.0); });\n"
-    "await run('wt', false, (e, f) => { const st = e.table_stage_offset(0) >>> 2; f.set(atlas, st);"
-    "  if (e.table_commit(0, 2048) !== 0) throw new Error('wt table_commit');"
-    "  e.param_set(0, 0.009166667); e.param_set(8, 1.0); e.param_set(16, 3.25); });\n"
-    "await run('gran', true, null);\n"
-    "await run('zdf', true, (e) => { e.param_set(0, 2400.0); e.param_set(1, 2.8); });\n"
-    "await run('tape', true, null);\n"
-    "await run('shim', true, (e) => { e.param_set(0, 240.0); e.param_set(1, 0.125); });\n"
-    "console.log('P3HASH ' + h.toString(16).padStart(16, '0'));\n"))
+;; Report individual engine availability and return the executables for the parity trace.
+(def- wasm-engines ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro !exec)
+  (if (null names) (reverse acc)
+    (if-some (bin (sh/which (car names)))
+      (wasm-engines (cdr names) (cons bin acc))
+      (progn (print (cat "  [SKIP] synth_p3_test (wasm32): " (car names) " not found"))
+             (wasm-engines (cdr names) acc)))))
 
-;; Run Wasm32 SIMD128 parity on one engine (`node` or `bun`) against `ref-u` (from `sched` + C11 unfused).
-(def- run-one-wasm-engine ((eng str) (wdir str) (mjs str) (ref-u str)) -> i64 (!io !fs-ro !exec)
-  (if-some (bin (sh/which eng))
-    (if (equal bin "")
-      (progn (print (cat "  [SKIP] synth_p3_test (wasm32/" eng "): " eng " not found")) 0)
-      (let* ((r (sh/exec-cmd (list bin mjs wdir) ""))
-             (_1 (need (fx= (at r 0) 0) (cat eng " wasm32 run failed:\n" (at r 1) "\n" (at r 2))))
-             (got (s/trim (at r 1))))
-        (need (equal got ref-u) (cat "0-ULP mismatch sched(unfused) vs wasm32/" eng ": want=" ref-u " got=" got))
-        (print (cat "  [OK] 0-ULP Wasm32 SIMD128 (" eng ") == sched(unfused) == C11(unfused) (" got ")"))
-        0))
-    (progn (print (cat "  [SKIP] synth_p3_test (wasm32/" eng "): " eng " not found")) 0)))
-
-;; Run Wasm32 SIMD128 parity on `node` and `bun` against `ref-u` (from `sched` + C11 unfused).
-(def- run-wasm-engines ((wdir str) (mjs str) (ref-u str)) -> i64 (!io !fs-ro !exec)
-  (let* ((_n (run-one-wasm-engine "node" wdir mjs ref-u))
-         (_b (run-one-wasm-engine "bun" wdir mjs ref-u)))
+;; Replay the score on both arithmetic profiles and all available target engines.
+(def- run-cross-backend-parity ((dir str) (cs (list SynthCase))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((driver (studio-trace/build-driver dir "x86-64-linux"))
+         (qemu (find-qemu-with-cross-gcc "synth_p3_test"))
+         (arm (if (null qemu) nil (studio-trace/build-driver dir "aarch64-linux")))
+         (engines (wasm-engines (list "node" "bun") nil)))
+    (check-parity dir driver arm qemu engines cs)
+    (print "  [OK] Six synth/FX kernels match the scheduler at 0 ULP (C11 fused/unfused, direct x86-64 AVX2/FMA)")
+    (if (null engines) nil (print "  [OK] Wasm32 SIMD128 matches the unfused scheduler at 0 ULP on each available engine"))
+    (if (null qemu) nil (print "  [OK] Direct AArch64 NEON matches the fused scheduler at 0 ULP"))
     0))
-
-;; Run full 0-ULP cross-backend oracle across C11 (fused/unfused), direct x64 AVX2, direct A64 NEON, and Wasm32 (Node+Bun).
-(def- run-cross-backend-parity ((tdir str)
-                                (pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
-                                (pzd sc/Program) (ptp sc/Program) (psh sc/Program)
-                                (ufm sc/Program) (uwt sc/Program) (ugr sc/Program)
-                                (uzd sc/Program) (utp sc/Program) (ush sc/Program)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((atlas (ns3/wt-default-atlas))
-         (ref-f (sched-parity-hash pfm pwt pgr pzd ptp psh atlas))
-         (ref-u (sched-parity-hash ufm uwt ugr uzd utp ush atlas))
-         (_p0 (print (cat "  [SCHED] fused=" ref-f " unfused=" ref-u)))
-         (cc (or (sh/which "clang") (sh/which "gcc") ""))
-         (_cc (need (not (equal cc "")) "no C compiler found"))
-         ;; Emit shared wt_atlas.h & parity driver
-         ((sb0 !strbuf) (strbuf-new 28000))
-         ((sb1 !strbuf) (strbuf-push-str! sb0 "static const uint32_t WT_ATLAS_BITS[2048] = {\n  "))
-         (_ah (write-file (sh/path-join tdir "wt_atlas.h") (write-c-u32-array-loop atlas sb1 0)))
-         (dx (sh/path-join tdir "drv.c"))
-         (_dx (write-file dx (parity-c-drv-src nil)))
-         ;; 1. C11 fused
-         (cf1 (sh/path-join tdir "fm4_f.c")) (cf2 (sh/path-join tdir "wt_f.c"))
-         (cf3 (sh/path-join tdir "gr_f.c"))  (cf4 (sh/path-join tdir "zd_f.c"))
-         (cf5 (sh/path-join tdir "tp_f.c"))  (cf6 (sh/path-join tdir "sh_f.c"))
-         (_cf1 (write-file cf1 (res/ok-val (c11/emit-c11 pfm))))
-         (_cf2 (write-file cf2 (res/ok-val (c11/emit-c11 pwt))))
-         (_cf3 (write-file cf3 (res/ok-val (c11/emit-c11 pgr))))
-         (_cf4 (write-file cf4 (res/ok-val (c11/emit-c11 pzd))))
-         (_cf5 (write-file cf5 (res/ok-val (c11/emit-c11 ptp))))
-         (_cf6 (write-file cf6 (res/ok-val (c11/emit-c11 psh))))
-         (bf (sh/path-join tdir "bin_c11_f"))
-         (rc-bf (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-ffp-contract=off" "-fno-fast-math"
-                                   (cat "-I" tdir) dx cf1 cf2 cf3 cf4 cf5 cf6 "-o" bf) ""))
-         (_bbf (need (fx= (at rc-bf 0) 0) (cat "C11 fused compile failed:\n" (at rc-bf 2))))
-         (rf (sh/exec-cmd (list bf) ""))
-         (_rf (need (equal (s/trim (at rf 1)) ref-f) (cat "0-ULP mismatch sched(fused) vs C11(fused): " ref-f " vs " (s/trim (at rf 1)))))
-         (_pf (print (cat "  [OK] 0-ULP C11 (fused) == sched (fused) (" ref-f ")")))
-         ;; 2. Direct x86-64 AVX2/FMA ELF64 (.o linked directly with driver, zero C11 kernel code!)
-         (x1 (sh/path-join tdir "fm4.o")) (x2 (sh/path-join tdir "wt.o"))
-         (x3 (sh/path-join tdir "gr.o"))  (x4 (sh/path-join tdir "zd.o"))
-         (x5 (sh/path-join tdir "tp.o"))  (x6 (sh/path-join tdir "sh.o"))
-         (_x1 (write-file x1 (res/ok-val (ex64/emit-x64-elf pfm))))
-         (_x2 (write-file x2 (res/ok-val (ex64/emit-x64-elf pwt))))
-         (_x3 (write-file x3 (res/ok-val (ex64/emit-x64-elf pgr))))
-         (_x4 (write-file x4 (res/ok-val (ex64/emit-x64-elf pzd))))
-         (_x5 (write-file x5 (res/ok-val (ex64/emit-x64-elf ptp))))
-         (_x6 (write-file x6 (res/ok-val (ex64/emit-x64-elf psh))))
-         (bx64 (sh/path-join tdir "bin_x64_direct"))
-         (rc-x64 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" (cat "-I" tdir)
-                                    dx x1 x2 x3 x4 x5 x6 "-o" bx64) ""))
-         (_bx64 (need (fx= (at rc-x64 0) 0) (cat "direct x64 ELF link failed:\n" (at rc-x64 2))))
-         (rx64 (sh/exec-cmd (list bx64) ""))
-         (_rx64 (need (equal (s/trim (at rx64 1)) ref-f)
-                      (cat "0-ULP mismatch sched(fused) vs direct x64 AVX2/FMA: " ref-f " vs " (s/trim (at rx64 1)))))
-         (_px64 (print (cat "  [OK] 0-ULP direct x86-64 AVX2/FMA == sched (fused) (" ref-f ")")))
-         ;; 3. C11 unfused + Wasm32 SIMD128 (Node + Bun)
-         (wdir (sh/path-join tdir "wasm"))
-         (_mw (sh/mkdir-p wdir))
-         ((sbb !strbuf) (strbuf-new 8192))
-         (_wb (write-file (sh/path-join wdir "wt_atlas.bin") (write-f32-bin-loop atlas sbb)))
-         (_w1 (write-file (sh/path-join wdir "fm4.wasm") (res/ok-val (ew/emit-wasm ufm nil))))
-         (_w2 (write-file (sh/path-join wdir "wt.wasm") (res/ok-val (ew/emit-wasm uwt nil))))
-         (_w3 (write-file (sh/path-join wdir "gran.wasm") (res/ok-val (ew/emit-wasm ugr nil))))
-         (_w4 (write-file (sh/path-join wdir "zdf.wasm") (res/ok-val (ew/emit-wasm uzd nil))))
-         (_w5 (write-file (sh/path-join wdir "tape.wasm") (res/ok-val (ew/emit-wasm utp nil))))
-         (_w6 (write-file (sh/path-join wdir "shim.wasm") (res/ok-val (ew/emit-wasm ush nil))))
-         (cu1 (sh/path-join wdir "fm4.c")) (cu2 (sh/path-join wdir "wt.c"))
-         (cu3 (sh/path-join wdir "gr.c"))  (cu4 (sh/path-join wdir "zd.c"))
-         (cu5 (sh/path-join wdir "tp.c"))  (cu6 (sh/path-join wdir "sh.c"))
-         (_cu1 (write-file cu1 (res/ok-val (c11/emit-c11 ufm))))
-         (_cu2 (write-file cu2 (res/ok-val (c11/emit-c11 uwt))))
-         (_cu3 (write-file cu3 (res/ok-val (c11/emit-c11 ugr))))
-         (_cu4 (write-file cu4 (res/ok-val (c11/emit-c11 uzd))))
-         (_cu5 (write-file cu5 (res/ok-val (c11/emit-c11 utp))))
-         (_cu6 (write-file cu6 (res/ok-val (c11/emit-c11 ush))))
-         (bu (sh/path-join wdir "bin_c11_u"))
-         (rc-bu (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
-                                   (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-o" bu) ""))
-         (_bbu (need (fx= (at rc-bu 0) 0) (cat "C11 unfused compile failed:\n" (at rc-bu 2))))
-         (ru (sh/exec-cmd (list bu) ""))
-         (_ru (need (equal (s/trim (at ru 1)) ref-u)
-                    (cat "0-ULP mismatch sched(unfused) vs C11(unfused): " ref-u " vs " (s/trim (at ru 1)))))
-         (mjs (sh/path-join wdir "run_wasm.mjs"))
-         (_wm (write-file mjs (parity-wasm-mjs-src)))
-         (_we (run-wasm-engines wdir mjs ref-u)))
-    ;; 4. Direct AArch64 NEON ELF64 via pure-Alien ELF linker + qemu-aarch64
-    (if-some (qemu (sh/which "qemu-aarch64"))
-      (if (equal qemu "")
-        (progn (print "  [SKIP] synth_p3_test (a64-neon): qemu-aarch64 not found") 0)
-        (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "da.elf"))
-               (_da (write-file da (parity-c-drv-src t)))
-               (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                      "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
-                                      "-fno-asynchronous-unwind-tables" "-ffixed-x18"
-                                      (cat "-I" tdir) "-c" da "-o" oa) ""))
-               (_ba (need (fx= (at ca 0) 0) (cat "clang a64 drv failed:\n" (at ca 2))))
-               (lnk (oe/link-elf64-exec (list (read-file oa)
-                                              (res/ok-val (ea/emit-a64-elf pfm))
-                                              (res/ok-val (ea/emit-a64-elf pwt))
-                                              (res/ok-val (ea/emit-a64-elf pgr))
-                                              (res/ok-val (ea/emit-a64-elf pzd))
-                                              (res/ok-val (ea/emit-a64-elf ptp))
-                                              (res/ok-val (ea/emit-a64-elf psh))) "_start")))
-          (match lnk
-            ((res/Err m) (error (cat "link-elf64-exec failed: " m)))
-            ((res/Ok bs)
-             (let* ((_wb2 (write-file ba bs))
-                    (_ch (sh/exec-cmd (list "chmod" "+x" ba) ""))
-                    (ra (sh/exec-cmd (list qemu ba) ""))
-                    (_ra (need (fx= (at ra 0) 0) (cat "qemu-aarch64 run failed:\n" (at ra 1) "\n" (at ra 2))))
-                    (got-a64 (s/trim (at ra 1))))
-               (need (equal got-a64 ref-f) (cat "0-ULP mismatch sched(fused) vs A64 NEON: " ref-f " vs " got-a64))
-               (print (cat "  [OK] 0-ULP direct AArch64 NEON (qemu-aarch64) == sched (fused) (" got-a64 ")"))
-               0)))))
-      (progn (print "  [SKIP] synth_p3_test (a64-neon): qemu-aarch64 not found") 0))))
 
 ;; ---- 4. MIDI 1.0, MIDI 2.0 UMP (MT 0x2 & 0x4), & MPE Generation-Tracked Allocator Tests ----
 
@@ -1110,6 +883,14 @@
          (_m3 (test-mpe-allocator)))
     (sh/with-temp-dir "adsp_synth_p3"
       (lambda ((tdir str)) -> i64
-        (let* ((_p (run-cross-backend-parity tdir pfm pwt pgr pzd ptp psh ufm uwt ugr uzd utp ush))
-               (_h (test-worklet-hotswap tdir utp)))
+        (let ((ins (list (det-sig 128 0 0 nil) (det-sig 128 19 0 nil)))
+              (voice (list (cons 0 0.009166667) (cons 8 1.0))))
+          (run-cross-backend-parity tdir
+            (list (make-SynthCase pfm ufm (append voice (list (cons 16 1.0))) nil nil)
+                  (make-SynthCase pwt uwt (append voice (list (cons 16 3.25))) (ns3/wt-default-atlas) nil)
+                  (make-SynthCase pgr ugr nil nil ins)
+                  (make-SynthCase pzd uzd (list (cons 0 2400.0) (cons 1 2.8)) nil ins)
+                  (make-SynthCase ptp utp nil nil ins)
+                  (make-SynthCase psh ush (list (cons 0 240.0) (cons 1 0.125)) nil ins)))
+          (test-worklet-hotswap tdir utp)
           0)))))

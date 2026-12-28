@@ -13,6 +13,7 @@
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (import bridges.periodic_abi :as abi)
+(import audio_rt_test_helpers :only (hex64))
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -54,24 +55,6 @@
 (def- f32-finite-bits-p ((u i64)) -> bool
   (not (fx= (fxand u 2139095040) 2139095040)))
 
-;; Format 4-bit nibble as lowercase hex ASCII byte string.
-(def- hex-nib ((n i64)) -> str
-  (let ((d (fxand n 15)))
-    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
-
-;; Format n lowercase hex digits of v.
-(def- hex-n ((v int) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0)
-    (bytes-concat acc)
-    (let* ((d (mod v 16)) (q (/ (- v d) 16)))
-      (hex-n q (fx- n 1) (cons (hex-nib d) acc)))))
-
-;; Format 64-bit unsigned integer as 16 lowercase hex digits.
-(def- u64-hex ((d int)) -> str
-  (let* ((lo (mod d 4294967296))
-         (hi (mod (/ (- d lo) 4294967296) 4294967296)))
-    (cat (hex-n hi 8 nil) (hex-n lo 8 nil))))
-
 ;; Replay setups run on the calling thread before the audio thread starts, so ordinary Alien callbacks
 ;; can set the parameters the warm-up and the timed run must both see. `ADSP_ERR_ARG` is -2, pinned in C.
 (def- rep-gm ((s int) (sr i64) (u int)) -> i64 !ffi
@@ -105,15 +88,6 @@
     0
     -2))
 
-;; Byte offset of `name` in the kernel vtable.
-(def- ops-off ((name str)) -> i64 (abi/offset-of "adsp_kernel_ops_t" name))
-
-;; Byte offset of `name` in the harness config.
-(def- cfg-off ((name str)) -> i64 (abi/offset-of "adsp_periodic_cfg_t" name))
-
-;; Byte offset of `name` in the harness result.
-(def- res-off ((name str)) -> i64 (abi/offset-of "adsp_periodic_result_t" name))
-
 ;; Byte offset of `name` in a producer event.
 (def- ev-off ((name str)) -> i64 (abi/offset-of "struct adsp_event" name))
 
@@ -121,7 +95,7 @@
 (def- put-kernel ((ops int) (tbl int) (slots (list str))) -> i64 !ffi
   (if (null slots)
     0
-    (let* ((off (ops-off (car slots))) (fn (ffi-read-ptr tbl off)))
+    (let* ((off (abi/ops-off (car slots))) (fn (ffi-read-ptr tbl off)))
       (if (= fn 0) 1 (progn (ffi-write-ptr ops off fn) (put-kernel ops tbl (cdr slots)))))))
 
 ;; Build one kernel vtable with 32 B for its name after it, or null when a symbol or the allocation is
@@ -139,8 +113,8 @@
       (progn (c-free ops) 0)
       (progn
         (ffi-write-bytes (ffi-ptr-add ops name-off) name-cap prefix)
-        (ffi-write-ptr ops (ops-off "name") (ffi-ptr-add ops name-off))
-        (ffi-write-ptr ops (ops-off "replay_setup")
+        (ffi-write-ptr ops (abi/ops-off "name") (ffi-ptr-add ops name-off))
+        (ffi-write-ptr ops (abi/ops-off "replay_setup")
                        (cond ((fx= kind 1) (ffi-callback rep-bq ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
                              ((fx= kind 2) (ffi-callback rep-svf ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
                              ((fx= kind 3) (ffi-callback rep-dly ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
@@ -151,13 +125,13 @@
 (def- run-periodic ((kind i64) (periods i64) (evs int) (ev-cnt i64) (cfg int) (res int)) -> i64 !ffi
   (ffi-memset cfg 0 (abi/size-of "adsp_periodic_cfg_t"))
   (ffi-memset res 0 (abi/size-of "adsp_periodic_result_t"))
-  (ffi-write-i32 cfg (cfg-off "sample_rate") 48000)
-  (ffi-write-i32 cfg (cfg-off "frames") 128)
-  (ffi-write-i32 cfg (cfg-off "periods") periods)
-  (ffi-write-i32 cfg (cfg-off "period_ns_override") 1000000)
-  (ffi-write-i32 cfg (cfg-off "fifo_priority") 50)
-  (ffi-write-ptr cfg (cfg-off "producer_events") (if (fx> ev-cnt 0) evs (ffi-null-ptr)))
-  (ffi-write-i32 cfg (cfg-off "producer_event_count") ev-cnt)
+  (ffi-write-i32 cfg (abi/cfg-off "sample_rate") 48000)
+  (ffi-write-i32 cfg (abi/cfg-off "frames") 128)
+  (ffi-write-i32 cfg (abi/cfg-off "periods") periods)
+  (ffi-write-i32 cfg (abi/cfg-off "period_ns_override") 1000000)
+  (ffi-write-i32 cfg (abi/cfg-off "fifo_priority") 50)
+  (ffi-write-ptr cfg (abi/cfg-off "producer_events") (if (fx> ev-cnt 0) evs (ffi-null-ptr)))
+  (ffi-write-i32 cfg (abi/cfg-off "producer_event_count") ev-cnt)
   (let ((ops (build-ops kind)))
     (if (= ops 0) -1 (let ((rc (c-periodic-run ops cfg res))) (c-free ops) rc))))
 
@@ -165,22 +139,22 @@
 (def- run-one ((kind i64) (name str) (evs int) (ev-cnt i64) (periods i64) (req-int i64)
                (cfg int) (res int)) -> (pair i64 int) (!io !ffi)
   (let* ((rc (run-periodic kind periods evs ev-cnt cfg res))
-         (used-fifo (ffi-read-i32 res (res-off "used_sched_fifo")))
-         (interpose (ffi-read-i32 res (res-off "interposer_active")))
-         (done (ffi-read-u32 res (res-off "periods_completed")))
-         (cb-err (ffi-read-u32 res (res-off "callback_errors")))
-         (pushed (ffi-read-u32 res (res-off "producer_pushed")))
-         (prod-err (ffi-read-u32 res (res-off "producer_errors")))
-         (pos (ffi-read-u32 res (res-off "final_position")))
-         (p50 (ffi-read-u64 res (res-off "p50_exec_ns")))
-         (p99 (ffi-read-u64 res (res-off "p99_exec_ns")))
-         (mx (ffi-read-u64 res (res-off "max_exec_ns")))
-         (cpu (ffi-read-u64 res (res-off "total_cpu_ns")))
-         (minflt (ffi-read-i64 res (res-off "rt_minflt")))
-         (majflt (ffi-read-i64 res (res-off "rt_majflt")))
-         (pk-bits (ffi-read-u32 res (res-off "max_abs_output")))
-         (pk (ffi-read-f32 res (res-off "max_abs_output")))
-         (fnv (ffi-read-u64 res (res-off "output_fnv1a")))
+         (used-fifo (ffi-read-i32 res (abi/res-off "used_sched_fifo")))
+         (interpose (ffi-read-i32 res (abi/res-off "interposer_active")))
+         (done (ffi-read-u32 res (abi/res-off "periods_completed")))
+         (cb-err (ffi-read-u32 res (abi/res-off "callback_errors")))
+         (pushed (ffi-read-u32 res (abi/res-off "producer_pushed")))
+         (prod-err (ffi-read-u32 res (abi/res-off "producer_errors")))
+         (pos (ffi-read-u32 res (abi/res-off "final_position")))
+         (p50 (ffi-read-u64 res (abi/res-off "p50_exec_ns")))
+         (p99 (ffi-read-u64 res (abi/res-off "p99_exec_ns")))
+         (mx (ffi-read-u64 res (abi/res-off "max_exec_ns")))
+         (cpu (ffi-read-u64 res (abi/res-off "total_cpu_ns")))
+         (minflt (ffi-read-i64 res (abi/res-off "rt_minflt")))
+         (majflt (ffi-read-i64 res (abi/res-off "rt_majflt")))
+         (pk-bits (ffi-read-u32 res (abi/res-off "max_abs_output")))
+         (pk (ffi-read-f32 res (abi/res-off "max_abs_output")))
+         (fnv (ffi-read-u64 res (abi/res-off "output_fnv1a")))
          (want-pos (fx* periods 128)))
     (cond
       ((not (fx= rc 0))
@@ -205,25 +179,25 @@
                      " interpose=" (str interpose) " periods=" (str done) " pos=" (str pos)
                      " p50=" (str p50) " ns p99=" (str p99) " ns max=" (str mx) " ns cpu=" (str cpu)
                      " ns minflt=" (str minflt) " majflt=" (str majflt) " pushed=" (str pushed)
-                     " peak=" (str pk) " fnv=" (u64-hex fnv)))
+                     " peak=" (str pk) " fnv=" (hex64 fnv)))
          (cons 0 fnv))))))
 
 ;; Run the bad callback for 4 periods. Returns 0 only when the harness returned 0, completed all 4, and
 ;; saw no callback error. Under a checker the first period aborts instead.
 (def- run-bad ((cfg int) (res int)) -> i64 (!io !ffi)
   (let* ((rc (run-periodic 4 4 (ffi-null-ptr) 0 cfg res))
-         (done (ffi-read-u32 res (res-off "periods_completed")))
-         (errs (ffi-read-u32 res (res-off "callback_errors")))
+         (done (ffi-read-u32 res (abi/res-off "periods_completed")))
+         (errs (ffi-read-u32 res (abi/res-off "callback_errors")))
          (line (cat "bad callback rc=" (str rc) " periods=" (str done) "/4 errors=" (str errs))))
     (if (and (fx= rc 0) (fx= done 4) (fx= errs 0))
       (progn (print (cat "[OK] " line)) 0)
       (progn (print-err (cat "[FAIL] linux_rt_driver: " line)) 1))))
 
-;; Write one `struct adsp_event` (target and value as given, kind=1, the rest 0). `kind` and `flags`
-;; are two u16 halves of one word, so a single 32-bit store of 1 sets both.
+;; Write one standalone parameter event using the native field widths.
 (def- write-param-ev ((evs int) (i i64) (tgt i64) (val f64)) -> i64 !ffi
   (let ((o (fx* i (abi/size-of "struct adsp_event"))))
-    (ffi-write-i32 evs (fx+ o (ev-off "kind")) 1)
+    (ffi-write-u16 evs (fx+ o (ev-off "kind")) 1)
+    (ffi-write-u16 evs (fx+ o (ev-off "flags")) 0)
     (ffi-write-i32 evs (fx+ o (ev-off "target")) tgt)
     (ffi-write-i32 evs (fx+ o (ev-off "when")) 0)
     (ffi-write-i32 evs (fx+ o (ev-off "group")) 0)

@@ -21,7 +21,7 @@
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt_test_helpers :only (hex32 c-io-prelude))
-(import audio_rt_host_helpers :only (find-qemu))
+(import audio_rt_host_helpers :only (find-qemu find-root-at))
 
 ;; Xorshift32 PRNG step (deterministic seed).
 (def- rng-step ((s i64)) -> i64
@@ -231,29 +231,23 @@
                     (cons eb a64-objs) (cons cf c-files)
                     (cons (eval-fuzz-line i pf) wf) (cons (eval-fuzz-line i pu) wu)))))
 
-;; Generate C driver invoking all `n` fuzzed kernels (`adsp_fz_0 .. adsp_fz_{n-1}`) on identical adversarial inputs + event.
-(def- gen-c-decls ((i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n) acc
-    (gen-c-decls (fx+ i 1) n
-      (cat acc "DECL(adsp_fz_" (str i) ")\n"))))
+;; Build the ordered C declarations and calls in one traversal.
+(def- c-driver-lines ((i i64) (n i64) (decls !strbuf) (calls !strbuf)) -> (pair str str)
+  (if (fx>= i n) (cons (strbuf-to-str decls) (strbuf-to-str calls))
+    (let ((idx (str i)))
+      (c-driver-lines (fx+ i 1) n
+        (strbuf-push-str! decls (cat "DECL(adsp_fz_" idx ")\n"))
+        (strbuf-push-str! calls (cat "  RUN_FZ(\"F" idx "\",adsp_fz_" idx ");\n"))))))
 
-;; Generate C calls for all `n` fuzzed kernels.
-(def- gen-c-calls ((i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n) acc
-    (gen-c-calls (fx+ i 1) n
-      (cat acc "  RUN_FZ(\"F" (str i) "\",adsp_fz_" (str i) ");\n"))))
-
-;; Build freestanding AArch64 (`a64-p = t`) or host x86-64 C driver source for `n` fuzzed kernels.
-(def- fuzz-c-drv ((a64-p bool) (n i64)) -> str
+;; Add target-specific I/O and entry points to the shared fuzz driver.
+(def- fuzz-c-drv ((a64-p bool) (lines (pair str str))) -> str
   (cat
-    "#include <stdint.h>\n"
     (c-io-prelude a64-p)
     "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
     "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
-    "struct adsp_event{uint16_t kind,flags;uint32_t target,when,group;double value;};\n"
     "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_ring_push_n(void*,const struct adsp_event*,uint32_t);"
     "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    (gen-c-decls 0 n "")
+    (car lines)
     "static _Alignas(128) uint8_t SLAB[65536];\n"
     "static float mk_f(uint32_t u){float f;__builtin_memcpy(&f,&u,4);return f;}\n"
     "static int run_one(const char *tag,int32_t(*fi)(void*,uint32_t),int32_t(*fr)(void*,const struct adsp_event*,uint32_t),"
@@ -272,7 +266,7 @@
     "  puts0(tag);for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o0[i],4);puts0(\" \");put_h(u);}\n"
     "  for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o1[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");return 0;\n}\n"
     "#define RUN_FZ(T,P) do{int _r=run_one(T,P##_init,P##_ring_push_n,P##_process);if(_r!=0)return _r;}while(0)\n"
-    "static int go(void){\n" (gen-c-calls 0 n "") "  return 0;\n}\n"
+    "static int go(void){\n" (cdr lines) "  return 0;\n}\n"
     (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
 
 ;; Node.js wasm32 runner checking all `n` fuzzed unfused kernels.
@@ -311,6 +305,9 @@
          (tdir (sh/mktemp-dir "adsp_fuzz_ir"))
          (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
          (a64-objs (fuzzgen-a64 gen)) (c-files (fuzzgen-c11 gen)) (wf (fuzzgen-wf gen)) (wu (fuzzgen-wu gen))
+         (abi-path "ext/audio_rt/adsp_abi.h")
+         (abi-header (sh/path-join (find-root-at (sh/cwd) abi-path) abi-path))
+         (c-lines (c-driver-lines 0 n (strbuf-new 512) (strbuf-new 1024)))
          (cc (sh/which "clang"))
          (has-cc (and (not (null cc)) (not (equal cc ""))))
          (uname-m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
@@ -320,10 +317,14 @@
          (ran-c11 (and has-cc has-fma))
          (r-c11 (if (not ran-c11)
                   (progn (print "[SKIP] fuzz_ir_test (x64-c11): clang or x86_64 FMA unavailable") 0)
-                  (let* ((dx (sh/path-join tdir "dx.c")) (bx (sh/path-join tdir "bx"))
-                         (_ (write-file dx (fuzz-c-drv nil n)))
-                         (cx (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" dx)
-                                                  (append c-files (list "-o" bx))) "")))
+                  (let* ((dx (sh/path-join tdir "dx.c")) (ox (sh/path-join tdir "dx.o")) (bx (sh/path-join tdir "bx"))
+                         (_ (write-file dx (fuzz-c-drv nil c-lines)))
+                         ;; Only the driver needs the shared ABI header. Compile each emitted kernel standalone.
+                         (flags (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"))
+                         (driver (sh/exec-cmd (append flags (list "-include" abi-header "-c" dx "-o" ox)) ""))
+                         (cx (if (fx= (at driver 0) 0)
+                               (sh/exec-cmd (append flags (cons ox (append c-files (list "-o" bx)))) "")
+                               driver)))
                     (if (not (fx= (at cx 0) 0))
                       (progn (print-err (cat "[FAIL] fuzz x64 C11 compile:\n" (at cx 2))) 1)
                       (let ((rx (sh/exec-cmd (list bx) "")))
@@ -336,13 +337,13 @@
          (r-a64 (if (not ran-a64)
                   (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)
                   (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "ba.elf"))
-                         (_ (write-file da (fuzz-c-drv t n)))
+                         (_ (write-file da (fuzz-c-drv t c-lines)))
                          ;; `-fPIE` models distributions whose clang defaults to PIE; `-fno-pic` must win, or taking the
                          ;; address of an extern kernel emits GOT relocation 311, which the static linker rejects.
                          (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
                                                 "-fPIE" "-fno-pic" "-fno-builtin" "-fno-stack-protector"
                                                 "-fno-unwind-tables" "-fno-asynchronous-unwind-tables" "-ffixed-x18"
-                                                "-c" da "-o" oa) "")))
+                                                "-include" abi-header "-c" da "-o" oa) "")))
                     (if (not (fx= (at ca 0) 0))
                       (progn (print-err (cat "[FAIL] fuzz a64 drv compile:\n" (at ca 2))) 1)
                       (match (oe/link-elf64-exec (cons (read-file oa) a64-objs) "_start")
