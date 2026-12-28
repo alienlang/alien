@@ -1,0 +1,1099 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/dist --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/cuda/p3_dw_gpu_dist_repl_test.aln -- DW-GPU arena and engine, ALDW stream structs, collectives and
+;;; grouped NCCL transfers of the Pure-Alien runtime, without a GPU.
+;;;
+;;; Arena plans are compared with those of the independent planner that certified the retired C one. The engine runs on
+;;; a pure driver with real memory contents, so a staged upload is checked by the bytes that come back. The driver stops
+;;; the test on an access outside a live block and on the release of a pinned buffer that a copy may still use. It
+;;; counts the objects that the engine makes and releases, and records the order of events, waits, copies, launches,
+;;; synchronizations and releases. The frame checks, messages, packing tables and schedule checks use the values that
+;;; the tests of the C runtime asserted.
+;;;
+;;; Device addresses and handles start at 2^62, so a path that keeps only 61 bits of one fails here.
+
+(import result :only (Ok Err))
+(import engine_dw_gpu_plan :as p)
+(import engine_dw_gpu_ops :as o)
+(import engine_dw_gpu :as g)
+(import cuda_ffi_abi :as abi)
+(import cuda_ffi_abi_status :as st)
+(import cuda_ffi_abi_tensor :as tn)
+(import cuda_ffi_abi_dw :as dw)
+(import dist_nccl_plan :as d)
+(import dist_nccl_4d_p2p :as n)
+
+;; ---- checks ----
+
+;; Stops the test on a wrong value and counts the check.
+(def- expect ((name str) (got any) (want any)) -> i64
+  (if (equal got want)
+    1
+    (error (cat "p3_dw_gpu_dist_repl_test FAIL: " name "\n  got  " (format-sexp got) "\n  want " (format-sexp want)))))
+;; Sum of check counts.
+(def- total ((ns (list i64)) (acc i64)) -> i64 (if (null ns) acc (total (cdr ns) (fx+ acc (car ns)))))
+;; Runs a check over each row.
+(def- each-row ((f (fn (any) i64)) (xs (list any)) (k i64)) -> i64
+  (if (null xs) k (each-row f (cdr xs) (fx+ k (f (car xs))))))
+;; Words of a line.
+(def- words ((s str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (if (fx> i from) (cons (sub s from i) acc) acc)))
+        ((fx= (byte s i) 32) (words s (fx+ i 1) (fx+ i 1) (if (fx> i from) (cons (sub s from i) acc) acc)))
+        (t (words s (fx+ i 1) from acc))))
+;; Integers with a blank before each.
+(def- nums ((xs (list int))) -> str (if (null xs) "" (cat " " (str (car xs)) (nums (cdr xs)))))
+
+;; ---- arena plans ----
+
+;; Relational configuration with 4 KiB of staging.
+(def- rel ((cols i64) (rows i64) (elem i64) (parts i64) (kb i64) (groups i64) (builds (list int))) -> p/DwCfg
+  (p/dwcfg-with-staging (p/dw-cfg-rel 0 cols rows elem parts kb groups builds) 4096))
+;; Every capacity at its limit.
+(def- largest () -> p/DwCfg
+  (p/make-dwcfg 0 256 2147483646 8 6 512 8 536870912 2147483646 4096 5 65536 256 256 65536 256 64 32 4294967295
+                4294967295 1048576 256 16 1 1 (list 536870911 536870911 536870911 536870911 536870911 536870911)
+                268435456 0))
+;; Size of each region and work area of a plan: R0 to R4, slot values and bitmap, bucket counts, work areas and the
+;; slab.
+(def- plan-sizes ((c p/DwCfg)) -> (list int)
+  (let* ((r (g/dw-compute-plan c)) (x (cdr r)))
+    (if (null x)
+      (list (car r))
+      (append (list (p/dwplan-sz-r0 x) (p/dwplan-sz-r1 x) (p/dwplan-sz-r2 x) (p/dwplan-sz-r3 x) (p/dwplan-sz-r4 x)
+                    (p/dwplan-slot-data x) (p/dwplan-slot-valid x))
+              (append (vec->list (p/dwplan-slots x))
+                      (list (p/dwplan-filter x) (p/dwplan-sort x) (p/dwplan-join x) (p/dwplan-agg x) (p/dwplan-tpch x)
+                            (p/dwplan-search x) (p/dwplan-total x)))))))
+;; Elements of a vector.
+(def- vec->list ((v (vec int))) -> (list int) (items v 0))
+;; Elements of a vector from i on.
+(def- items ((v (vec int)) (i i64)) -> (list int) (if (fx>= i (len v)) nil (cons (at v i) (items v (fx+ i 1)))))
+;; Plan of an admitted configuration.
+(def- planned ((c p/DwCfg)) -> p/DwPlan
+  (let ((x (cdr (g/dw-compute-plan c)))) (if (null x) (error "p3_dw_gpu_dist_repl_test FAIL: no plan") x)))
+;; Configurations with the sizes that the independent planner gives.
+(def- plan-rows () -> (list (list any))
+  (list (list "relational preset" (p/dw-cfg-preset-rel)
+              '(136323072 22643200 0 2048 119686656 8388864 131328 266496 266496 266496 266496 266496 0 5888 44171264
+                66197248 119670272 119686656 0 278654976))
+        (list "hybrid preset" (p/dw-cfg-preset-hybrid)
+              '(4263936 1732096 119410432 2048 135398400 524544 8448 66624 66624 0 0 0 0 768 2883584 4457216 109051904
+                109068288 135398400 260806912))
+        (list "two columns" (rel 2 100 4 1 4 9 (list 9))
+              '(1536 1536 0 2048 109068288 512 256 53 0 0 0 0 0 768 144384 147712 109051904 109068288 0 109073408))
+        (list "no rows" (rel 1 0 1 1 4 0 nil)
+              '(512 0 0 2048 109068288 256 256 0 0 0 0 0 0 768 131072 131840 109051904 109068288 0 109070848))
+        (list "FP8 vectors" (p/make-dwcfg 0 1 4097 2 0 1 8 1 5000 100 11 3 7 7 0 0 64 0 0 0 64 1 1 0 0 nil 4096 0)
+              '(9216 0 1922560 2048 109068288 8448 768 0 0 0 0 0 0 768 312576 395776 109051904 109068288 532480
+                111002112))
+        (list "largest" (largest)
+              '(4466766118912 219044195328 71583814319616 2048 365072370176 17179869440 268435712 2147492348 2147492348
+                2147492348 2147492348 2147492348 2147492348 10486528 90194444288 141744538368 365072353792 365072370176
+                35232416256 76634697006080))))
+;; Checks the sizes, that the regions follow each other on 256-byte boundaries, the inclusive budget and that a plan is
+;; a value.
+(def- plan-row ((row (list any))) -> i64
+  (let* ((name (nth 0 row)) (c (nth 1 row)) (x (planned c)) (all (p/dwplan-total x))
+         (ends (lambda ((off int) (size int)) -> int (+ off size))))
+    (total (list (expect name (plan-sizes c) (nth 2 row))
+                 (expect (cat name " regions")
+                         (list (p/dwplan-off-r0 x) (p/dwplan-off-r1 x) (p/dwplan-off-r2 x) (p/dwplan-off-r3 x)
+                               (p/dwplan-off-r4 x) all)
+                         (list 0 (ends (p/dwplan-off-r0 x) (p/dwplan-sz-r0 x))
+                               (ends (p/dwplan-off-r1 x) (p/dwplan-sz-r1 x))
+                               (ends (p/dwplan-off-r2 x) (p/dwplan-sz-r2 x))
+                               (ends (p/dwplan-off-r3 x) (p/dwplan-sz-r3 x))
+                               (ends (p/dwplan-off-r4 x) (p/dwplan-sz-r4 x))))
+                 (expect (cat name " alignment")
+                         (mod (+ (p/dwplan-off-r1 x) (* 3 (p/dwplan-off-r2 x)) (* 5 (p/dwplan-off-r3 x))
+                                 (* 7 (p/dwplan-off-r4 x)))
+                              256)
+                         0)
+                 (expect (cat name " in its budget")
+                         (g/dw-arena-plan-equal x (cdr (g/dw-compute-plan (p/dwcfg-with-budget c all)))) t)
+                 (expect (cat name " over its budget") (g/dw-compute-plan (p/dwcfg-with-budget c (- all 1)))
+                         (cons 3 nil)))
+           0)))
+;; Refused configurations: 1 for a value outside its type, 2 for a capacity outside the range.
+(def- test-refused-configs () -> i64
+  (let* ((c (rel 2 100 4 16 8 9 (list 9))) (v (p/dw-cfg-preset-hybrid))
+         (rc (lambda ((x p/DwCfg)) -> i64 (car (g/dw-compute-plan x)))))
+    (total (list (expect "type"
+                         (list (rc (p/dwcfg-with-rows c -1)) (rc (p/dwcfg-with-rows c 4294967296))
+                               (rc (p/dwcfg-with-staging c -16)) (rc (p/dwcfg-with-budget c 18446744073709551616))
+                               (rc (p/dwcfg-with-rerank v 2)) (rc (p/dwcfg-with-builds c (list -1)))
+                               (rc (p/dwcfg-with-builds c (list 1 1 1 1 1 1 1))))
+                         '(1 1 1 1 1 1 1))
+                 (expect "columns, rows and elements"
+                         (list (rc (p/dwcfg-with-cols c 0)) (rc (p/dwcfg-with-cols c 257))
+                               (rc (p/dwcfg-with-rows c 2147483647)) (rc (p/dwcfg-with-elem c 3))
+                               (rc (p/dwcfg-with-elem c 16)))
+                         '(2 2 2 2 2))
+                 (expect "hash tables"
+                         (list (rc (p/dwcfg-with-tables c 7)) (rc (p/dwcfg-with-parts c 0))
+                               (rc (p/dwcfg-with-parts c 24)) (rc (p/dwcfg-with-parts c 1024))
+                               (rc (p/dwcfg-with-key-bytes c 2)) (rc (p/dwcfg-with-groups c 536870913))
+                               (rc (p/dwcfg-with-builds c (list 536870912))))
+                         '(2 2 2 2 2 2 2))
+                 (expect "staging"
+                         (list (rc (p/dwcfg-with-staging c 4080)) (rc (p/dwcfg-with-staging c 4104))
+                               (rc (p/dwcfg-with-staging c 268435472)) (rc (p/dwcfg-with-staging c 268435456)))
+                         '(2 2 2 0))
+                 (expect "vector fields without a dtype"
+                         (list (rc (p/dwcfg-with-vec-n c 1)) (rc (p/dwcfg-with-queries c 1))
+                               (rc (p/dwcfg-with-rerank c 1)) (rc (p/dwcfg-with-visited c 1)))
+                         '(2 2 2 0))
+                 (expect "vector fields"
+                         (list (rc (p/dwcfg-with-vec-dtype v 2)) (rc (p/dwcfg-with-vec-d v 0))
+                               (rc (p/dwcfg-with-vec-d v 4097)) (rc (p/dwcfg-with-k v 0)) (rc (p/dwcfg-with-k v 257))
+                               (rc (p/dwcfg-with-r v 9)) (rc (p/dwcfg-with-queries v 65537))
+                               (rc (p/dwcfg-with-nlist v 65537)) (rc (p/dwcfg-with-m-sub v 257)))
+                         '(2 2 2 2 2 2 2 2 2))
+                 (expect "graph fields"
+                         (list (rc (p/dwcfg-with-deg v 48)) (rc (p/dwcfg-with-visited v 63))
+                               (rc (p/dwcfg-with-itopk v 0)) (rc (p/dwcfg-with-width v 17))
+                               (rc (p/dwcfg-with-levels v 33)))
+                         '(2 2 2 2 2))
+                 (expect "a build row count of an unused table is ignored"
+                         (rc (p/dwcfg-with-tables (p/dwcfg-with-builds c (list 9 536870912)) 1)) 0)
+                 (expect "no plan equals none" (g/dw-arena-plan-equal nil nil) nil))
+           0)))
+
+;; ---- argument guards ----
+
+;; Little-endian words as bytes.
+(def- u32s ((xs (list i64))) -> u8-vec (u32-fill (u8-vec-make (fx* 4 (len xs)) 0) 0 xs))
+;; Writes 32-bit words from index i on.
+(def- u32-fill ((v !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) v (u32-fill (u8-vec-set-u32 v (fx* i 4) (car xs)) (fx+ i 1) (cdr xs))))
+;; Checks the bitmap tail for every row count up to 96 over three full words.
+(def- test-tails ((rows i64) (k i64)) -> i64
+  (if (fx> rows 96)
+    k
+    (let* ((full 4294967295) (cut (fxshr rows 5))
+           (word (lambda ((i i64)) -> i64
+                   (if (and (fx= i cut) (not (fx= (fxand rows 31) 0))) (fx- (fxshl 1 (fxand rows 31)) 1) full))))
+      (test-tails (fx+ rows 1)
+                  (fx+ k
+                       (expect (cat "tail of " (str rows) " rows") (p/dw-mask-tail (u32s (list full full full)) rows)
+                               (u32s (list (word 0) (word 1) (word 2)))))))))
+;; Scales, sort flags, key spans, row products and kernel parameters at their limits.
+(def- test-guards () -> i64
+  (let ((bits (lambda ((v f64)) -> i64 (f64->f32-bits v))) (top 18446744073709551615))
+    (total (list (test-tails 0 0)
+                 (expect "missing word" (p/dw-mask-tail (u32s (list 4294967295)) 33) (u32s (list 4294967295)))
+                 (expect "scales in range"
+                         (list (p/dw-scale-bits-ok (bits 1.0e-12)) (p/dw-scale-bits-ok (bits 1.0))
+                               (p/dw-scale-bits-ok (bits 1.0e12)))
+                         '(t t t))
+                 (expect "scales out of range"
+                         (list (p/dw-scale-bits-ok (fx- (bits 1.0e-12) 1)) (p/dw-scale-bits-ok (fx+ (bits 1.0e12) 1))
+                               (p/dw-scale-bits-ok 0) (p/dw-scale-bits-ok (bits -1.0)) (p/dw-scale-bits-ok 2139095040)
+                               (p/dw-scale-bits-ok 2143289344))
+                         '(nil nil nil nil nil nil))
+                 (expect "canonical output needs the SQL order and a float key"
+                         (list (p/dw-sort-flags-ok 2 5) (p/dw-sort-flags-ok 3 5) (p/dw-sort-flags-ok 3 6)
+                               (p/dw-sort-flags-ok 3 1) (p/dw-sort-flags-ok 12 1))
+                         '(nil t t nil t))
+                 (expect "key spans"
+                         (list (p/dw-dense-span 0 0 1) (p/dw-dense-span 0 63 64) (p/dw-dense-span 0 64 64)
+                               (p/dw-dense-span 5 4 64) (p/dw-dense-span 0 0 0) (p/dw-dense-span 0 top top)
+                               (p/dw-dense-span -9223372036854775808 -9223372036854775807 2))
+                         '(1 64 -1 -1 -1 -1 2))
+                 (expect "row products"
+                         (list (p/dw-rows-fit 1024 16 16 4) (p/dw-rows-fit 1023 16 16 4)
+                               (p/dw-rows-fit top 4294967295 4294967295 8) (p/dw-rows-fit 1024 -1 16 4))
+                         '(t nil nil nil))
+                 (expect "losing scores" (list (p/dw-worst-bits 0) (p/dw-worst-bits 1)) (list 2139095040 4286578688))
+                 (expect "BF16 vectors"
+                         (list (p/dw-elems-ok (halves '(0 16256 48896)) 1 3 3 8)
+                               (p/dw-elems-ok (halves '(32640)) 1 1 1 8) (p/dw-elems-ok (halves '(11000)) 1 1 1 8))
+                         '(t nil nil))
+                 (expect "FP8 NaN" (p/dw-elems-ok (u8-vec-make 4 127) 1 4 4 11) nil)
+                 (expect "kernel parameters" (len (p/dw-kernel-args 3 (list 1 2 3))) 4)
+                 (expect "too few, too wide, negative"
+                         (list (p/dw-kernel-args 3 (list 1 2)) (p/dw-kernel-args 13 (list 1 2 4294967296))
+                               (p/dw-kernel-args 3 (list 1 2 -1)) (p/dw-kernel-args 3 (list 1 2 (+ top 1))))
+                         '(nil nil nil nil)))
+           0)))
+;; 16-bit elements as bytes.
+(def- halves ((xs (list i64))) -> u8-vec (half-fill (u8-vec-make (fx* 2 (len xs)) 0) 0 xs))
+;; Writes 16-bit words from index i on.
+(def- half-fill ((v !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) v (half-fill (u8-vec-set-u16 v (fx* i 2) (car xs)) (fx+ i 1) (cdr xs))))
+
+;; ---- driver with memory ----
+
+;; Bytes from addr on: data, or size copies of fill when data is nil.
+(struct Seg (addr int) (size i64) (fill i64) (data (? u8-vec)))
+;; Driver state: next handle, objects made and released, calls until a failure (-1 for none), live blocks (address .
+;; bytes), memory (newest first), kernel launches without the warm-up flag and their number, traced operations (newest
+;; first), kinds of them that fail once each, and the streams with a pinned copy that no synchronization has finished.
+(struct Dev
+  (next int) (made i64) (gone i64) (left i64) (blocks (list (pair int int))) (mem (list Seg)) (runs (list (list int)))
+  (count i64) (trace (list (list any))) (faults (list sym)) (busy (list int)))
+;; A driver that made nothing yet.
+(def- dev-new () -> Dev (make-dev 9223372036854775808 0 0 -1 nil nil nil 0 nil nil nil))
+;; Reply with status 0.
+(def- yes ((v any) (x Dev)) -> (pair o/DwRep Dev) (cons (o/make-dwrep 0 v) x))
+;; Reply with a new handle. Handles are 4 GiB apart.
+(def- fresh ((x Dev)) -> (pair o/DwRep Dev)
+  (yes (dev-next x) (dev-with-made (dev-with-next x (+ (dev-next x) 4294967296)) (fx+ (dev-made x) 1))))
+;; Reply with a new block of size bytes. Blocks are 2^46 bytes apart, more than any slab here.
+(def- block ((x Dev) (size int)) -> (pair o/DwRep Dev)
+  (let ((a (+ 4611686018427387904 (* 70368744177664 (fx+ 1 (dev-made x))))))
+    (yes a (dev-with-made (dev-with-blocks x (cons (cons a size) (dev-blocks x))) (fx+ (dev-made x) 1)))))
+;; Reply to a release.
+(def- freed ((x Dev)) -> (pair o/DwRep Dev) (yes nil (dev-with-gone x (fx+ (dev-gone x) 1))))
+;; Reply to the release of a live block.
+(def- unblocked ((x Dev) (a int)) -> (pair o/DwRep Dev)
+  (progn (expect "release of a live block" (null (assoc a (dev-blocks x))) nil)
+         (freed (dev-with-blocks x (without (dev-blocks x) a)))))
+;; Reply to the release of a pinned buffer. No copy may still run then.
+;; Stricter than CUDA on purpose: no pinned buffer may be freed while any stream is busy, whichever buffer it uses.
+(def- unpinned ((x Dev) (a int)) -> (pair o/DwRep Dev)
+  (progn (expect "streams with a copy at the release of a pinned buffer" (dev-busy x) nil) (unblocked x a)))
+;; Marks stream st as busy with a pinned copy after the reply r.
+(def- queued ((r (pair o/DwRep Dev)) (st int)) -> (pair o/DwRep Dev)
+  (cons (car r) (dev-with-busy (cdr r) (cons st (dev-busy (cdr r))))))
+;; Streams without st.
+(def- idle ((ss (list int)) (st int)) -> (list int)
+  (cond ((null ss) nil) ((= (car ss) st) (idle (cdr ss) st)) (t (cons (car ss) (idle (cdr ss) st)))))
+;; Blocks without the one at a.
+(def- without ((bs (list (pair int int))) (a int)) -> (list (pair int int))
+  (cond ((null bs) nil) ((= (car (car bs)) a) (cdr bs)) (t (cons (car bs) (without (cdr bs) a)))))
+;; Stops the test unless [a, a + size) lies in a live block.
+(def- inside ((bs (list (pair int int))) (a int) (size int)) -> bool
+  (cond ((null bs) (error (cat "p3_dw_gpu_dist_repl_test FAIL: access outside live memory: " (str a) " + " (str size))))
+        ((and (>= a (car (car bs))) (<= (+ a size) (+ (car (car bs)) (cdr (car bs))))) t)
+        (t (inside (cdr bs) a size))))
+;; The size bytes at a. Memory that was never written reads as 0.
+(def- fetch ((x Dev) (a int) (size i64)) -> u8-vec
+  (progn (inside (dev-blocks x) a size) (overlay (reverse (dev-mem x)) a size (u8-vec-make size 0))))
+;; Applies segments to the size bytes at a, oldest first.
+(def- overlay ((ms (list Seg)) (a int) (size i64) (v !u8-vec)) -> !u8-vec
+  (if (null ms)
+    v
+    (let* ((x (car ms)) (lo (if (> (seg-addr x) a) (seg-addr x) a)) (e1 (+ (seg-addr x) (seg-size x))) (e2 (+ a size))
+           (hi (if (< e1 e2) e1 e2)))
+      (overlay (cdr ms) a size
+               (if (>= lo hi)
+                 v
+                 (let ((k (p/dw-fix (- hi lo))) (to (p/dw-fix (- lo a))) (data (seg-data x)))
+                   (if (null data)
+                     (u8-vec-fill v to k (seg-fill x))
+                     (u8-vec-copy v to data (p/dw-fix (- lo (seg-addr x))) k))))))))
+;; Writes a segment.
+(def- store ((x Dev) (s Seg)) -> (pair o/DwRep Dev)
+  (progn (inside (dev-blocks x) (seg-addr s) (seg-size s)) (yes nil (dev-with-mem x (cons s (dev-mem x))))))
+;; Writes the bytes v at a.
+(def- put-bytes ((x Dev) (a int) (v u8-vec)) -> (pair o/DwRep Dev) (store x (make-seg a (len v) 0 v)))
+;; Values of launch parameters.
+(def- arg-ints ((as (list p/DwArg))) -> (list int)
+  (if (null as) nil (cons (match (car as) ((p/A64 v) v) ((p/A32 v) v) ((p/AF v) v)) (arg-ints (cdr as)))))
+;; Records a launch. Kernels do not run, and a launch with the warm-up flag only counts. A grid or block without a
+;; positive extent is refused with status 1, as by the real driver.
+(def- launched ((x Dev) (head (list int)) (vs (list int))) -> (pair o/DwRep Dev)
+  (cond ((or (<= (nth 0 head) 0) (<= (nth 1 head) 0) (<= (nth 2 head) 0)) (cons (o/make-dwrep 1 nil) x))
+        ((= (car (reverse vs)) 1) (yes nil x))
+        (t (yes nil (dev-with-count (dev-with-runs x (cons (append head vs) (dev-runs x))) (fx+ (dev-count x) 1))))))
+;; Kind and operands of an operation that the trace records, or nil.
+(def- traced ((cmd o/DwCmd)) -> (list any)
+  (match cmd
+    ((o/CuCtxPush _) (list 'push)) ((o/CuEventRec e st) (list 'record e st)) ((o/CuStreamWait st e) (list 'wait st e))
+    ((o/CuHtoD _ pin _ st) (list 'upload pin st)) ((o/CuDtoH pin _ _ st) (list 'fetch pin st))
+    ((o/CuLaunch _ _ _ _ _ st _) (list 'launch st)) ((o/CuStreamSync st) (list 'sync st))
+    ((o/CuCtxSync) (list 'sync-all)) ((o/CuHostFree a) (list 'free-pinned a)) ((o/CuMemFree a) (list 'free-block a))
+    (_ nil)))
+;; Appends an operation to the trace.
+(def- log-op ((x Dev) (op (list any))) -> Dev (if (null op) x (dev-with-trace x (cons op (dev-trace x)))))
+;; Kinds without the first k.
+(def- spent ((ks (list sym)) (k sym)) -> (list sym)
+  (cond ((null ks) nil) ((eq (car ks) k) (cdr ks)) (t (cons (car ks) (spent (cdr ks) k)))))
+;; Performs an operation on the state.
+(def- perform ((x Dev) (cmd o/DwCmd)) -> (pair o/DwRep Dev)
+  (match cmd
+    ((o/CuDevCount) (yes 1 x)) ((o/CuDevGet i) (yes i x))
+    ((o/CuDevAttr a _) (yes (case a (75 8) (76 0) (16 108) (97 166912) (else 1)) x))
+    ((o/CuMemInfo) (yes (cons 85899345920 85899345920) x)) ((o/CuPrimRetain _) (fresh x))
+    ((o/CuPrimRelease _) (freed x)) ((o/CuMemAlloc size) (block x size)) ((o/CuHostAlloc size) (block x size))
+    ((o/CuMemFree a) (unblocked x a)) ((o/CuHostFree a) (unpinned x a)) ((o/CuStreamNew) (fresh x))
+    ((o/CuEventNew _) (fresh x)) ((o/CuModLoad _) (fresh x)) ((o/CuStreamDel _) (freed x)) ((o/CuEventDel _) (freed x))
+    ((o/CuModUnload _) (freed x)) ((o/CuModFn m _) (yes m x)) ((o/CuOccupancy _ _ _) (yes 4 x))
+    ((o/CuEventMs _ _) (yes 0.5 x)) ((o/Entropy) (yes 18446744073709551615 x))
+    ((o/CuMemset a b size _) (store x (make-seg a (p/dw-fix size) b nil)))
+    ((o/PinFill a b size) (store x (make-seg a (p/dw-fix size) b nil)))
+    ((o/CuHtoD a pin size st) (queued (put-bytes x a (fetch x pin (p/dw-fix size))) st))
+    ((o/CuDtoH pin a size st) (queued (put-bytes x pin (fetch x a (p/dw-fix size))) st))
+    ((o/CuStreamSync st) (yes nil (dev-with-busy x (idle (dev-busy x) st))))
+    ((o/CuCtxSync) (yes nil (dev-with-busy x nil)))
+    ((o/CuHtoDVec a v size _) (put-bytes x a (vec-sub v 0 (p/dw-fix size))))
+    ((o/CuDtoHVec a size _) (yes (fetch x a (p/dw-fix size)) x)) ((o/PinSplat a w _) (put-bytes x a (u32s (list w))))
+    ((o/PinStore a v off size) (put-bytes x a (vec-sub v (p/dw-fix off) (p/dw-fix (+ off size)))))
+    ((o/PinLoad a size) (yes (fetch x a (p/dw-fix size)) x))
+    ((o/PinWord a size) (yes (u8-vec-u32-at (fetch x a size) 0) x))
+    ((o/CuLaunch _ gx gy bx smem _ as) (launched x (list gx gy bx smem) (arg-ints as))) (_ (yes nil x))))
+;; The driver of the engine.
+(impl (o/DwDriver Dev)
+  ;; Fails with status 700 when the planned number of calls has passed, and for a planned kind of operation.
+  (def dw-exec ((x Dev) (cmd o/DwCmd)) -> (pair o/DwRep Dev)
+    (let* ((k (dev-left x)) (op (traced cmd)) (y (log-op x op)) (lost (o/make-dwrep 700 nil))
+           (bad (if (null op) nil (append op (list 'failed)))))
+      (cond ((fx= k 0) (cons lost (dev-with-left (log-op x bad) -1)))
+            ((fx> k 0) (perform (dev-with-left y (fx- k 1)) cmd))
+            ((and (not (null op)) (not (null (member (car op) (dev-faults x)))))
+             (cons lost (dev-with-faults (log-op x bad) (spent (dev-faults x) (car op)))))
+            (t (perform y cmd))))))
+
+;; ---- engine ----
+
+;; The runtime over its next driver call number k failing, -1 for none.
+(def- failing ((r (g/DwRt Dev)) (k i64)) -> (g/DwRt Dev) (g/dwrt-with-world r (dev-with-left (g/dwrt-world r) k)))
+;; Status and reply of the last call.
+(def- reply ((r (g/DwRt Dev))) -> any (list (g/dwrt-rc r) (g/dwrt-out r)))
+;; A runtime with one engine of two columns and 100 rows of 4 bytes.
+(def- started () -> (g/DwRt Dev) (g/dw-gpu-create (g/dw-gpu-rt (dev-new)) (rel 2 100 4 1 4 9 (list 9))))
+;; Handle or token of the last call.
+(def- handle-of ((r (g/DwRt Dev))) -> int
+  (let ((v (g/dwrt-out r))) (if (integerp v) v (error "p3_dw_gpu_dist_repl_test FAIL: no handle"))))
+;; Values 3 i + 7 for 40 rows and a bitmap with bits set behind row 39.
+(def- ramp ((i i64) (rows i64)) -> (list i64) (if (fx>= i rows) nil (cons (fx+ (fx* 3 i) 7) (ramp (fx+ i 1) rows))))
+;; Validity of the 40 rows, with bits set behind the last one.
+(def- bitmap () -> u8-vec (u32s (list 2863311530 4294967295)))
+;; Checks column 0 after an upload of the 40 rows: the values, and the bitmap without the bits behind the last row.
+(def- check-column ((name str) (r0 (g/DwRt Dev)) (h int)) -> i64
+  (let* ((r (g/dw-gpu-col-download r0 h 0 160 8)) (v (g/dwrt-out r)))
+    (fx+ (expect (cat name " downloads") (g/dwrt-rc r) 0)
+         (expect (cat name " bytes")
+                 (list (o/dwcoldata-data v) (o/dwcoldata-valid v) (o/dwcoldata-n v) (o/dwcoldata-dtype v))
+                 (list (u32s (ramp 0 40)) (u32s (list 2863311530 255)) 40 2)))))
+;; Direct upload, capacity checks and handles of an engine that is gone.
+(def- test-columns () -> i64
+  (let* ((r0 (started)) (h (handle-of r0)) (data (u32s (ramp 0 40)))
+         (r1 (g/dw-gpu-col-upload r0 h 0 data (bitmap) 40 2)) (rc (lambda ((r (g/DwRt Dev))) -> i64 (g/dwrt-rc r)))
+         (up (lambda ((i i64) (v u8-vec) (bits (? u8-vec)) (rows int) (dt i64)) -> i64
+               (rc (g/dw-gpu-col-upload r1 h i v bits rows dt))))
+         (r2 (g/dw-gpu-destroy r1 h)) (x (g/dwrt-world r2)) (r3 (g/dw-gpu-create r2 (rel 2 100 4 1 4 9 (list 9)))))
+    (total (list (expect "create" (rc r0) 0) (expect "upload" (rc r1) 0) (check-column "upload" r1 h)
+                 (expect "refused uploads"
+                         (list (up -1 data nil 40 2) (up 2 data nil 40 2) (up 0 data nil 41 2) (up 0 data nil -1 2)
+                               (up 0 (u8-vec-make 404 0) nil 101 2) (up 0 data nil 20 3) (up 0 data nil 40 12)
+                               (up 0 data (u8-vec-make 4 0) 40 2))
+                         '(1 1 1 1 1 1 1 1))
+                 (expect "download into short buffers"
+                         (list (rc (g/dw-gpu-col-download r1 h 0 159 8)) (rc (g/dw-gpu-col-download r1 h 0 160 7))
+                               (rc (g/dw-gpu-col-download r1 h 1 160 8)))
+                         '(6 6 1))
+                 (expect "destroy" (rc r2) 0)
+                 (expect "context, slab, 5 buffers, 3 streams, 3 events for each of 8 fences, 2 timers and 3 modules"
+                         (list (dev-made x) (dev-gone x) (dev-blocks x)) '(39 39 nil))
+                 (expect "stale handle"
+                         (list (rc (g/dw-gpu-destroy r2 h)) (rc (g/dw-gpu-sync r2 h))
+                               (rc (g/dw-gpu-col-download r2 h 0 160 8)) (rc (g/dw-gpu-acquire-lease r2 h)))
+                         '(1 1 1 1))
+                 (expect "slot again, handle new"
+                         (list (rc r3) (= (mod (handle-of r3) 256) (mod h 256)) (= (handle-of r3) h)
+                               (rc (g/dw-gpu-sync r3 h)))
+                         '(0 t nil 1)))
+           0)))
+;; Staging lease: one owner, a token for each lease, writes without gaps, ordered chunks and publication only when
+;; complete.
+(def- test-lease () -> i64
+  (let* ((r0 (started)) (h (handle-of r0)) (r1 (g/dw-gpu-acquire-lease r0 h)) (tok (handle-of r1))
+         (rc (lambda ((r (g/DwRt Dev))) -> i64 (g/dwrt-rc r))) (data (u32s (ramp 0 40)))
+         (w1 (g/dw-gpu-stage-write r1 h tok 0 data 128)) (b1 (g/dw-gpu-begin-col w1 h tok 0 40 2 1))
+         (c1 (g/dw-gpu-commit-chunk b1 h tok 0 0 32 0)) (w2 (g/dw-gpu-stage-write c1 h tok 0 (vec-sub data 128 160) 32))
+         (c2 (g/dw-gpu-commit-chunk w2 h tok 0 32 8 0)) (w3 (g/dw-gpu-stage-write c2 h tok 0 (bitmap) 8))
+         (c3 (g/dw-gpu-commit-chunk w3 h tok 0 0 40 1)) (f (g/dw-gpu-finalize-col c3 h tok 0))
+         (again (g/dw-gpu-acquire-lease f h)) (ab (g/dw-gpu-abort-lease b1 h tok)))
+    (total (list (expect "lease" (rc r1) 0) (expect "second owner" (rc (g/dw-gpu-acquire-lease r1 h)) 9)
+                 (expect "empty buffer reads nothing" (rc (g/dw-gpu-stage-read r1 h tok 0 1)) 4)
+                 (expect "wrong token"
+                         (list (rc (g/dw-gpu-stage-write r1 h (+ tok 1) 0 data 4))
+                               (rc (g/dw-gpu-stage-write r1 h 0 0 data 4)) (rc (g/dw-gpu-abort-lease r1 h (+ tok 1))))
+                         '(1 1 1))
+                 (expect "gap, end and sign"
+                         (list (rc (g/dw-gpu-stage-write r1 h tok 4 data 4))
+                               (rc (g/dw-gpu-stage-write r1 h tok 0 (u8-vec-make 4097 0) 4097))
+                               (rc (g/dw-gpu-stage-write r1 h tok -4 data 4))
+                               (rc (g/dw-gpu-stage-write r1 h tok 0 data 161))
+                               (rc (g/dw-gpu-stage-write r1 h tok 0 data -1)))
+                         '(4 4 4 1 1))
+                 (expect "read back" (reply (g/dw-gpu-stage-read w1 h tok 120 8)) (list 0 (u32s '(97 100))))
+                 (expect "read past the end"
+                         (list (rc (g/dw-gpu-stage-read w1 h tok 124 8))
+                               (rc (g/dw-gpu-stage-read w1 h tok 9223372036854775807 8)))
+                         '(4 4))
+                 (expect "begin"
+                         (list (rc (g/dw-gpu-begin-col w1 h tok 2 40 2 1)) (rc (g/dw-gpu-begin-col w1 h tok 0 101 2 1))
+                               (rc (g/dw-gpu-begin-col w1 h tok 0 40 3 1)) (rc (g/dw-gpu-begin-col w1 h tok 0 40 2 2))
+                               (rc (g/dw-gpu-begin-col b1 h tok 1 40 2 0)))
+                         '(1 1 1 1 9))
+                 (expect "column under a lease"
+                         (list (rc (g/dw-gpu-col-upload b1 h 0 data nil 40 2)) (rc (g/dw-gpu-col-clear b1 h 0))
+                               (rc (g/dw-gpu-col-download b1 h 0 160 8)))
+                         '(9 9 1))
+                 (expect "chunks out of order, past the column and past the buffer"
+                         (list (rc (g/dw-gpu-commit-chunk b1 h tok 0 8 8 0))
+                               (rc (g/dw-gpu-commit-chunk c1 h tok 0 0 8 0))
+                               (rc (g/dw-gpu-commit-chunk c1 h tok 0 32 9 0))
+                               (rc (g/dw-gpu-commit-chunk b1 h tok 0 0 33 0))
+                               (rc (g/dw-gpu-commit-chunk b1 h tok 1 0 8 0)))
+                         '(1 1 1 1 1))
+                 (expect "bitmap chunk inside a word" (rc (g/dw-gpu-commit-chunk b1 h tok 0 0 8 1)) 1)
+                 (expect "incomplete column"
+                         (list (rc (g/dw-gpu-finalize-col c1 h tok 0)) (rc (g/dw-gpu-finalize-col c2 h tok 0))) '(1 1))
+                 (expect "steps" (list (rc w1) (rc b1) (rc c1) (rc w2) (rc c2) (rc w3) (rc c3) (rc f))
+                         '(0 0 0 0 0 0 0 0))
+                 (check-column "staged upload" f h)
+                 (expect "token of a finished lease" (rc (g/dw-gpu-stage-write f h tok 0 data 4)) 1)
+                 (expect "next lease"
+                         (list (rc again) (= (handle-of again) tok)
+                               (rc (g/dw-gpu-stage-read again h (handle-of again) 0 1)))
+                         '(0 nil 4))
+                 (expect "abort empties the column"
+                         (list (rc ab) (rc (g/dw-gpu-col-download ab h 0 160 8)) (rc (g/dw-gpu-acquire-lease ab h)))
+                         '(0 1 0)))
+           0)))
+;; The runtime with an empty trace, over a driver in which the kinds of operations ks fail once each.
+(def- watched ((r (g/DwRt Dev)) (ks (list sym))) -> (g/DwRt Dev)
+  (g/dwrt-with-world r (dev-with-faults (dev-with-trace (g/dwrt-world r) nil) ks)))
+;; The engine of a handle.
+(def- engine-of ((r (g/DwRt Dev)) (h int)) -> o/DwEng
+  (let ((e (g/dw-gpu-engine r h))) (if (null e) (error "p3_dw_gpu_dist_repl_test FAIL: no engine") e)))
+;; Names of the streams, of the events of columns 0 and 1 (last write, last read by the compute and by the download
+;; stream), of the slab and of the pinned buffers 0 to 4.
+(def- names-of ((e o/DwEng)) -> (list (pair int any))
+  (let ((f (o/dwcol-fence (o/col e 0))) (g (o/dwcol-fence (o/col e 1))))
+    (list (cons (o/dweng-sc e) 'compute) (cons (o/dweng-sh e) 'copy) (cons (o/dweng-sd e) 'download)
+          (cons (o/dwfence-w f) 'written) (cons (o/dwfence-c f) 'computed) (cons (o/dwfence-d f) 'downloaded)
+          (cons (o/dwfence-w g) 'out-written) (cons (o/dwfence-c g) 'out-computed)
+          (cons (o/dwfence-d g) 'out-downloaded) (cons (o/dweng-slab e) 'slab) (cons (o/pin e 0) 0)
+          (cons (o/pin e 1) 1) (cons (o/pin e 2) 2) (cons (o/pin e 3) 3) (cons (o/pin e 4) 4))))
+;; Operands by name. One without a name is other.
+(def- named ((xs (list any)) (ns (list (pair int any)))) -> (list any)
+  (if (null xs)
+    nil
+    (cons (if (integerp (car xs)) (let ((n (assoc (car xs) ns))) (if (null n) 'other (cdr n))) (car xs))
+          (named (cdr xs) ns))))
+;; Operations of a trace by name, oldest first.
+(def- trace-names ((ops (list (list any))) (ns (list (pair int any))) (acc (list any))) -> (list any)
+  (if (null ops) acc (trace-names (cdr ops) ns (cons (named (car ops) ns) acc))))
+;; Trace of a runtime with the names of engine e.
+(def- trace-of ((r (g/DwRt Dev)) (e o/DwEng)) -> (list any) (trace-names (dev-trace (g/dwrt-world r)) (names-of e) nil))
+;; Trace of a staged copy to column 0 with its last two steps: it waits for every earlier use of the column, and is
+;; finished when it returns.
+(def- staged-copy ((mark (list any)) (drain (list any))) -> (list any)
+  (append '((push) (wait copy written) (wait copy computed) (wait copy downloaded) (upload 4 copy)) (list mark drain)))
+;; Release of the pinned buffers.
+(def- free-pins () -> (list any) '((free-pinned 0) (free-pinned 1) (free-pinned 2) (free-pinned 3) (free-pinned 4)))
+;; Order of the operations around a staged upload to a column that a filter has read, and of the release.
+(def- test-order () -> i64
+  (let* ((r0 (started)) (h (handle-of r0)) (e (engine-of r0 h)) (data (u32s (ramp 0 40)))
+         (r1 (g/dw-gpu-acquire-lease (g/dw-gpu-col-upload r0 h 0 data nil 40 2) h)) (tok (handle-of r1))
+         (r2 (g/dw-gpu-filter (watched (g/dw-gpu-stage-write r1 h tok 0 data 128) nil) h (filter-of 0 1 40) nil))
+         (r3 (g/dw-gpu-begin-col (watched r2 nil) h tok 0 32 2 0)) (r4 (g/dw-gpu-commit-chunk r3 h tok 0 0 32 0))
+         (r5 (g/dw-gpu-finalize-col (watched r4 nil) h tok 0))
+         (r6 (g/dw-gpu-filter (watched r5 nil) h (filter-of 0 1 32) nil)) (r7 (g/dw-gpu-destroy (watched r6 nil) h)))
+    (total (list (expect "statuses" (list (g/dwrt-rc r2) (g/dwrt-rc r4) (g/dwrt-rc r5) (g/dwrt-rc r6) (g/dwrt-rc r7))
+                         '(0 0 0 0 0))
+                 (expect "filter" (trace-of r2 e)
+                         '((push) (wait compute written) (wait compute out-written) (wait compute out-computed)
+                           (wait compute out-downloaded) (upload 0 compute) (launch compute) (launch compute)
+                           (launch compute) (launch compute) (fetch 2 compute) (sync compute) (launch compute)
+                           (record computed compute) (record out-written compute) (sync compute)))
+                 (expect "staged copy" (trace-of r4 e) (staged-copy '(record written copy) '(sync copy)))
+                 (expect "publication" (trace-of r5 e)
+                         '((push) (wait copy written) (wait copy computed) (wait copy downloaded) (record written copy)
+                           (sync copy)))
+                 (expect "filter after the upload" (trace-of r6 e) (trace-of r2 e))
+                 (expect "release" (trace-of r7 e)
+                         (append '((push) (sync compute) (sync copy) (sync download))
+                                 (append (free-pins) '((free-block slab))))))
+           0)))
+;; Staged copies that fail after they were queued, then the release: (name, failing operation of the copy, trace of the
+;; copy, quarantined, failing operations of the release, trace of the release, blocks left). The first, second and
+;; fourth row are the three fault cases of the C++ engine. No pinned buffer is freed in the second, fourth and fifth.
+(def- dma-rows () -> (list (list any))
+  (let ((late (staged-copy '(record written copy failed) '(sync copy)))
+        (stuck (staged-copy '(record written copy) '(sync copy failed)))
+        (drains '((push) (sync compute) (sync copy) (sync download))) (slab '((free-block slab))))
+    (list (list "failed event" 'record late nil nil (append drains (append '((sync-all)) (append (free-pins) slab))) 0)
+          (list "failed drain, no context" 'sync stuck t '(push) '((push failed)) 6)
+          (list "failed drain" 'sync stuck t nil (append drains (append '((sync-all)) (append (free-pins) slab))) 0)
+          (list "failed drain, context not synchronized" 'sync stuck t '(sync-all)
+                (append drains (append '((sync-all failed)) slab)) 5)
+          (list "failed drain, stream and context not synchronized" 'sync stuck t '(sync sync-all)
+                (append '((push) (sync compute failed) (sync-all failed)) slab) 5))))
+;; Bytes 0 to 250 in turn, so that neither a zero fill nor a write of bytes 255 can leave them as they are.
+(def- marks ((i i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i (len v)) v (marks (fx+ i 1) (u8-vec-fill v i 1 (fxmod i 251)))))
+;; The runtime with marks in all 4096 bytes of the pinned buffers from i on, written behind the back of the engine.
+(def- marked ((r (g/DwRt Dev)) (e o/DwEng) (i i64)) -> (g/DwRt Dev)
+  (if (fx= i 5)
+    r
+    (marked (g/dwrt-with-world r (cdr (put-bytes (g/dwrt-world r) (o/pin e i) (marks 0 (u8-vec-make 4096 0))))) e
+            (fx+ i 1))))
+;; Status of a refused call, whether zero memory stores occurred since before-n, and whether pinned buffers are intact.
+(def- refused ((r (g/DwRt Dev)) (e o/DwEng) (before-n i64)) -> (list any)
+  (let ((w (g/dwrt-world r)))
+    (list (g/dwrt-rc r) (and (fx= (length (dev-mem w)) before-n) (intact w e 0)))))
+;; True when every byte of the pinned buffers from i on still has its mark.
+(def- intact ((x Dev) (e o/DwEng) (i i64)) -> bool
+  (or (fx= i 5) (and (equal (fetch x (o/pin e i) 4096) (marks 0 (u8-vec-make 4096 0))) (intact x e (fx+ i 1)))))
+;; Checks a row: the copy reports the failure, the engine refuses its staging buffer without touching a pinned byte,
+;; since the copy may still run, and the release frees pinned buffers only when no copy can still run.
+(def- dma-row ((row (list any))) -> i64
+  (let* ((name (nth 0 row)) (r0 (started)) (h (handle-of r0)) (e (engine-of r0 h)) (r1 (g/dw-gpu-acquire-lease r0 h))
+         (tok (handle-of r1)) (one (u32s '(42))) (r2 (g/dw-gpu-stage-write r1 h tok 0 one 4))
+         (r3 (g/dw-gpu-begin-col r2 h tok 0 1 2 0))
+         (r4 (g/dw-gpu-commit-chunk (watched r3 (list (nth 1 row))) h tok 0 0 1 0))
+         (m (marked r4 e 0)) (new (u8-vec-make 4 255)) (r5 (g/dw-gpu-destroy (watched r4 (nth 4 row)) h)))
+    (total (list (expect (cat name ": copy") (list (g/dwrt-rc r3) (g/dwrt-rc r4) (trace-of r4 e))
+                         (list 0 11 (nth 2 row)))
+                 (expect (cat name ": quarantine") (o/dweng-quarantined (engine-of r4 h)) (nth 3 row))
+                 (expect (cat name ": staging refused")
+                         (list (g/dwrt-rc (g/dw-gpu-stage-write r4 h tok 0 one 4))
+                               (g/dwrt-rc (g/dw-gpu-stage-read r4 h tok 0 4))
+                               (g/dwrt-rc (g/dw-gpu-commit-chunk r4 h tok 0 0 1 0)))
+                         '(10 10 10))
+                 (let ((mn (length (dev-mem (g/dwrt-world m)))))
+                   (expect (cat name ": pinned bytes and zero stores after a refused write, read, commit, publication and lease")
+                           (list (refused (g/dw-gpu-stage-write m h tok 0 new 4) e mn)
+                                 (refused (g/dw-gpu-stage-read m h tok 0 4) e mn)
+                                 (refused (g/dw-gpu-commit-chunk m h tok 0 0 1 0) e mn)
+                                 (refused (g/dw-gpu-finalize-col m h tok 0) e mn)
+                                 (refused (g/dw-gpu-acquire-lease (g/dw-gpu-abort-lease m h tok) h) e mn))
+                           '((10 t) (10 t) (10 t) (10 t) (10 t))))
+                 (expect (cat name ": release") (list (g/dwrt-rc r5) (trace-of r5 e)) (list 0 (nth 5 row)))
+                 (expect (cat name ": blocks left") (length (dev-blocks (g/dwrt-world r5))) (nth 6 row)))
+           0)))
+;; Integer entry points: a handle, a token, 0 or the negated status.
+(def- test-integer-forms () -> i64
+  (let* ((r0 (g/dw-gpu-create-rel-aln (g/dw-gpu-rt (dev-new)) 0 2 100 4)) (h (handle-of r0))
+         (r1 (g/dw-gpu-acquire-lease-aln r0 h)) (tok (handle-of r1))
+         (r2 (g/dw-gpu-write-i32-aln r1 h tok 0 -2147483648)) (out (lambda ((r (g/DwRt Dev))) -> any (g/dwrt-out r))))
+    (total (list (expect "write and read" (list (out r2) (out (g/dw-gpu-read-i32-aln r2 h tok 0))) '(0 -2147483648))
+                 (expect "read past the end" (out (g/dw-gpu-read-i32-aln r2 h tok 1)) (- -2147483648 4))
+                 (expect "values and offsets"
+                         (list (out (g/dw-gpu-write-i32-aln r2 h tok 0 2147483648))
+                               (out (g/dw-gpu-write-i32-aln r2 h tok -1 0)) (out (g/dw-gpu-write-i32-aln r2 h tok 8 0)))
+                         '(-1 -1 -4))
+                 (expect "refused creations"
+                         (list (out (g/dw-gpu-create-rel-aln r0 -1 2 100 4))
+                               (out (g/dw-gpu-create-rel-aln r0 0 2 2147483647 4))
+                               (out (g/dw-gpu-create-rel-aln r0 0 0 100 4))
+                               (out (g/dw-gpu-create-rel-aln r0 1 2 100 4)))
+                         '(-1 -1 -2 -5))
+                 (expect "busy lease" (out (g/dw-gpu-acquire-lease-aln r1 h)) -9)
+                 (expect "column of the next word" (out (g/dw-gpu-begin-col-aln r1 h tok 4294967296 4 1 0)) -1)
+                 (expect "destroy twice"
+                         (list (out (g/dw-gpu-destroy-aln r2 h))
+                               (out (g/dw-gpu-destroy-aln (g/dw-gpu-destroy-aln r2 h) h)))
+                         '(0 -1)))
+           0)))
+;; Creation that fails at driver call k releases what it made. Goes on until a creation succeeds and returns the number
+;; of failures.
+(def- failed-creations ((k i64)) -> i64
+  (let* ((r (g/dw-gpu-create (failing (g/dw-gpu-rt (dev-new)) k) (rel 1 10 4 1 4 1 (list 1)))) (x (g/dwrt-world r)))
+    (if (fx= (g/dwrt-rc r) 0)
+      k
+      (progn (expect (cat "objects after a failure of call " (str k))
+                     (list (fx- (dev-made x) (dev-gone x)) (dev-blocks x)) '(0 nil))
+             (failed-creations (fx+ k 1))))))
+;; A driver failure poisons the engine, a refusal does not, and a poisoned engine can still be released.
+(def- test-failures () -> i64
+  (let* ((r0 (started)) (h (handle-of r0)) (data (u32s (ramp 0 40)))
+         (rc (lambda ((r (g/DwRt Dev))) -> i64 (g/dwrt-rc r)))
+         (bad (g/dw-gpu-col-upload (failing r0 1) h 0 data nil 40 2)) (gone (g/dw-gpu-destroy bad h))
+         (x (g/dwrt-world gone)) (k (failed-creations 0)))
+    (total (list (expect "failed copy" (rc bad) 11)
+                 (expect "poisoned engine"
+                         (list (rc (g/dw-gpu-col-upload bad h 0 data nil 40 2)) (rc (g/dw-gpu-sync bad h))
+                               (rc (g/dw-gpu-acquire-lease bad h)) (rc (g/dw-gpu-filter bad h (filter-of 0 1 40) nil)))
+                         '(10 10 10 10))
+                 (expect "release after a failure" (list (rc gone) (fx- (dev-made x) (dev-gone x)) (dev-blocks x))
+                         '(0 0 nil))
+                 (expect "refusal keeps the engine" (rc (g/dw-gpu-sync (g/dw-gpu-col-upload r0 h 9 data nil 40 2) h)) 0)
+                 (expect "creation has many calls" (fx> k 100) t))
+           0)))
+;; Rows of column 0 with an I32 value of at least 5, into column out.
+(def- filter-of ((in i64) (out i64) (rows int)) -> p/DwFilter
+  (p/make-dwfilter (list (p/make-dwpred in 6 0 5 0 0.0 0.0)) 0 out 0 rows rows))
+;; First address of the slab of an engine and the one behind its end.
+(def- slab-of ((r (g/DwRt Dev)) (h int)) -> (pair int int)
+  (let ((e (g/dw-gpu-engine r h)))
+    (if (null e)
+      (error "p3_dw_gpu_dist_repl_test FAIL: no engine")
+      (cons (o/dweng-slab e) (+ (o/dweng-slab e) (p/dwplan-total (o/dweng-plan e)))))))
+;; Rows in, rows out and milliseconds of the last operator.
+(def- metrics ((r (g/DwRt Dev))) -> any
+  (let ((m (g/dwrt-met r))) (if (null m) nil (list (o/dwmet-rows-in m) (o/dwmet-rows-out m) (o/dwmet-gpu-ms m)))))
+;; Filter plan: every kernel address lies in the slab, equal requests launch equal kernels, and refused specs launch
+;; none.
+(def- test-filter () -> i64
+  (let* ((r0 (started)) (h (handle-of r0)) (r1 (g/dw-gpu-col-upload r0 h 0 (u32s (ramp 0 40)) nil 40 1))
+         (go (lambda ((sp p/DwFilter)) -> (g/DwRt Dev) (g/dw-gpu-filter r1 h sp t))) (r2 (go (filter-of 0 1 40)))
+         (x (g/dwrt-world r2)) (slab (slab-of r2 h)) (lo (car slab)) (hi (cdr slab))
+         (rc (lambda ((sp p/DwFilter)) -> any (let ((r (go sp))) (list (g/dwrt-rc r) (dev-count (g/dwrt-world r))))))
+         (one (p/make-dwpred 0 6 0 5 0 0.0 0.0)))
+    (total (list (expect "filter" (reply r2) '(0 0)) (expect "rows in, rows out and time" (metrics r2) '(40 0 0.5))
+                 (expect "five launches: count, three of the scan, scatter" (dev-count x) 5)
+                 (expect "launch geometry" (heads-of (dev-runs x))
+                         '((1 1 256 0) (1 1 256 0) (1 1 256 0) (1 1 256 0) (1 1 256 0)))
+                 (expect "addresses" (all-in (dev-runs x) lo hi) t)
+                 (expect "same request, same launches" (dev-runs (g/dwrt-world (go (filter-of 0 1 40)))) (dev-runs x))
+                 (expect "refused specs"
+                         (list (rc (filter-of 0 0 40)) (rc (filter-of 1 0 40)) (rc (filter-of 0 1 41))
+                               (rc (filter-of 0 1 -1)) (rc (filter-of 0 2 40)) (rc (p/make-dwfilter nil 0 1 0 40 40))
+                               (rc (p/make-dwfilter (list one one one one one one one one one) 0 1 0 40 40))
+                               (rc (p/make-dwfilter (list one) 2 1 0 40 40))
+                               (rc (p/make-dwfilter (list (p/make-dwpred 0 10 0 5 0 0.0 0.0)) 0 1 0 40 40))
+                               (rc (p/make-dwfilter (list (p/make-dwpred 0 6 7 5 0 0.0 0.0)) 0 1 0 40 40))
+                               (rc (p/make-dwfilter (list (p/make-dwpred 0 6 0 18446744073709551616 0 0.0 0.0)) 0 1 0 40
+                                                    40)))
+                         '((1 0) (1 0) (1 0) (1 0) (1 0) (1 0) (1 0) (5 0) (1 0) (1 0) (1 0))))
+           0)))
+;; Grid, block and shared memory of each launch.
+(def- heads-of ((xs (list (list int)))) -> (list (list int))
+  (if (null xs) nil (let ((v (car xs))) (cons (list (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v)) (heads-of (cdr xs))))))
+;; True when every parameter that is a device address lies in [lo, hi).
+(def- all-in ((xs (list (list int))) (lo int) (hi int)) -> bool
+  (or (null xs) (and (in-range (car xs) lo hi) (all-in (cdr xs) lo hi))))
+;; True when no address of a launch is outside [lo, hi).
+(def- in-range ((vs (list int)) (lo int) (hi int)) -> bool
+  (or (null vs)
+      (and (or (< (car vs) 4611686018427387904) (and (>= (car vs) lo) (< (car vs) hi))) (in-range (cdr vs) lo hi))))
+
+;; ---- ALDW stream structs ----
+
+;; Bytes of a frame header for a batch of 2 with 3 dense values, 2 tables and one history of 3. words replaces (index .
+;; value) of the ten u32 fields, and offs and size are the column starts and the frame bytes.
+(def- header ((edits (list (pair i64 i64))) (offs (list int)) (size int)) -> str
+  (bytes-concat (append (u32-texts '(1464093761 1 120 0 2 3 2 1 3 2) 0 edits)
+                        (cons (bytes-u64 4) (cons (bytes-u64 5) (cons (bytes-u64 size) (u64-texts offs)))))))
+;; Bytes of 32-bit words from index i on, with edits applied.
+(def- u32-texts ((xs (list i64)) (i i64) (edits (list (pair i64 i64)))) -> (list str)
+  (if (null xs)
+    nil
+    (let ((e (assoc i edits))) (cons (bytes-u32 (if (null e) (car xs) (cdr e))) (u32-texts (cdr xs) (fx+ i 1) edits)))))
+;; Bytes of 64-bit words.
+(def- u64-texts ((xs (list int))) -> (list str) (if (null xs) nil (cons (bytes-u64 (car xs)) (u64-texts (cdr xs)))))
+;; Status of reading a header at an address above 2^63, or 0.
+(def- header-status ((b str)) -> i64
+  (match (dw/read-RtDwShardHdr (abi/make-AbiBytes 18446744073709547520 b) 18446744073709547520)
+    ((Ok _) 0) ((Err e) (abi/AbiErr-status e))))
+;; Column starts of the frame.
+(def- starts () -> (list int) '(120 144 184 216 224 264 280))
+;; Header checks: identity, column order, codecs, a round trip and a NULL pointer.
+(def- test-frame-header () -> i64
+  (let* ((b (header nil (starts) 296)) (h (dw/decode-RtDwShardHdr b))
+         (word (lambda ((i i64) (v i64)) -> i64 (header-status (header (list (cons i v)) (starts) 296))))
+         (offs (lambda ((xs (list int)) (size int)) -> i64 (header-status (header nil xs size))))
+         (flags (lambda ((v i64)) -> i64 (word 3 v))))
+    (total (list (expect "header size" (len b) 120) (expect "valid" (header-status b) 0)
+                 (expect "fields"
+                         (list (dw/RtDwShardHdr-batch-size h) (dw/RtDwShardHdr-n-task-labels h)
+                               (dw/RtDwShardHdr-n-uhm-ids h) (dw/RtDwShardHdr-frame-bytes h)
+                               (dw/RtDwShardHdr-offsets h))
+                         (list 2 2 5 296 (starts)))
+                 (expect "round trip" (match (dw/encode-RtDwShardHdr h) ((Ok x) x) ((Err e) (abi/AbiErr-text e))) b)
+                 (expect "magic, version, header bytes" (list (word 0 1464093760) (word 1 2) (word 2 119)) '(-3 -3 -3))
+                 (expect "column starts"
+                         (list (offs '(121 144 184 216 224 264 280) 296) (offs '(120 144 143 216 224 264 280) 296)
+                               (offs (starts) 279) (offs (starts) 280)
+                               (offs '(120 144 184 216 224 264 18446744073709551615) 296))
+                         '(-3 -3 -3 0 -3))
+                 (expect "codecs: RLE, bitpacked offsets, 32-bit offsets" (list (flags 1) (flags 32) (flags 16777216))
+                         '(0 0 0))
+                 (expect "unknown codecs: tag 2, bitpacked floats, bit 25" (list (flags 2) (flags 4) (flags 33554432))
+                         '(-3 -3 -3))
+                 (expect "NULL header"
+                         (match (dw/read-RtDwShardHdr (abi/make-AbiBytes 4096 b) 0)
+                           ((Ok _) "") ((Err e) (abi/AbiErr-text e)))
+                         "ERR_INVALID_ARG ALDW NULL frame header")
+                 (expect "field beyond u32"
+                         (match (dw/check-RtDwShardHdr (dw/make-RtDwShardHdr 1464093761 1 120 0 4294967296 3 2 1 3 2 4 5
+                                                                             296 (starts)))
+                           ((Ok _) nil) ((Err _) t))
+                         t))
+           0)))
+;; Stream configurations: an invalid field is -1, a size beyond the limits -4, and a repeated source needs a rewind.
+(def- test-stream-config () -> i64
+  (let* ((cfg (lambda ((batch int) (dense int) (backend int) (repeat int) (dt int) (sparse int) (frame int) (mean int))
+                   -> dw/RtDwStreamConfig
+                (dw/make-RtDwStreamConfig batch dense 2 1 3 2 backend repeat dt sparse 64 frame 4096 81985529216486895
+                                          mean 8192)))
+         (src (dw/make-RtDwSource 16 32 48 0))
+         (rc (lambda ((c dw/RtDwStreamConfig)) -> i64 (dw/dw-create-status src c))) (good (cfg 2 3 1 0 4 32 4096 8192)))
+    (total (list (expect "valid" (list (rc good) (rc (cfg 2 3 2 1 2 32 4096 8192)) (rc (cfg 2 0 0 0 4 32 120 0)))
+                         '(0 0 0))
+                 (expect "invalid fields"
+                         (list (rc (cfg 0 3 1 0 4 32 4096 8192)) (rc (cfg 2 3 3 0 4 32 4096 8192))
+                               (rc (cfg 2 3 1 2 4 32 4096 8192)) (rc (cfg 2 3 1 0 3 32 4096 8192))
+                               (rc (cfg 2 3 1 0 4 32 119 8192)) (rc (cfg 2 3 1 0 4 32 4096 0)))
+                         '(-1 -1 -1 -1 -1 -1))
+                 (expect "limits"
+                         (list (rc (cfg 4294967295 4294967295 1 0 4 32 4096 8192))
+                               (rc (cfg 2 3 1 0 4 2305843009213693952 4096 8192))
+                               (rc (cfg 2 3 1 0 2 2147483648 4096 8192)) (rc (cfg 2 3 1 0 2 2147483647 4096 8192))
+                               (rc (cfg 2 3 1 0 4 32 9223372036854775808 8192)))
+                         '(-4 -4 -4 0 -4))
+                 (expect "source"
+                         (list (dw/dw-create-status (dw/make-RtDwSource 0 32 48 0) good)
+                               (dw/dw-create-status (dw/make-RtDwSource 16 0 48 0) good)
+                               (dw/dw-create-status (dw/make-RtDwSource 16 0 48 0) (cfg 2 3 1 1 4 32 4096 8192)))
+                         '(-1 0 -1))
+                 (expect "table rows"
+                         (list (dw/dw-table-rows-ok? '(17 9223372036854775807)) (dw/dw-table-rows-ok? '(17 0))
+                               (dw/dw-table-rows-ok? '(9223372036854775808)))
+                         '(t nil nil)))
+           0)))
+;; A leased slab: columns on 256-byte boundaries, in order and inside the slab, with one address in all three places.
+(def- slab ((at (list int)) (bytes int) (dts (list int))) -> i64
+  (let* ((base 9223372036854775808)
+         (ptrs (lambda (self xs) -> any (if (null xs) nil (cons (+ base (car xs)) (self self (cdr xs))))))
+         (ps (ptrs ptrs at))
+         (args (lambda (self xs ds) -> any
+                 (if (null xs) nil (cons (tn/make-RtDlPtrArg (car xs) 4 (car ds) 0) (self self (cdr xs) (cdr ds)))))))
+    (match (dw/check-RtDwGpuSlab (dw/make-RtDwGpuSlab base bytes 42 (nth 0 ps) (nth 1 ps) (nth 2 ps) (nth 3 ps)
+                                                      (nth 4 ps) (nth 5 ps) at (args args ps dts) 2))
+      ((Ok _) 0) ((Err e) (abi/AbiErr-status e)))))
+;; Slabs of six columns with 4 elements each, by offsets, size and dtypes.
+(def- test-slab () -> i64
+  (let ((dts '(8 4 4 4 0 0)))
+    (total (list (expect "valid slabs"
+                         (list (slab '(0 256 512 768 1024 1280) 1536 dts)
+                               (slab '(0 256 512 768 1024 1280) 1536 '(8 2 4 4 0 0)))
+                         '(0 0))
+                 (expect "overlap, end, alignment, dtype"
+                         (list (slab '(0 256 256 768 1024 1280) 1536 dts) (slab '(0 256 512 768 1024 1280) 1280 dts)
+                               (slab '(0 128 512 768 1024 1280) 1536 dts)
+                               (slab '(0 256 512 768 1024 1280) 1536 '(7 4 4 4 0 0)))
+                         '(-1 -1 -1 -1)))
+           0)))
+;; Messages with a status of their own, as (id status text).
+(def- fixed-messages () -> (list (list any))
+  '((1 -1 "ERR_INVALID_ARG ALDW missing open argument") (2 -2 "ERR_BUSY ALDW session already has an open stream")
+    (3 -4 "ERR_TOO_LARGE ALDW stream IDs exhausted")
+    (4 -9 "ERR_UNSUPPORTED ALDW stream backend does not match the session")
+    (5 -9 "ERR_UNSUPPORTED ALDW Vulkan sessions are not supported") (6 -6 "ERR_OOM ALDW allocating stream entry")
+    (7 -1 "ERR_INVALID_ARG ALDW expected six targets and batch output") (8 -11 "ERR_CUDA ALDW copying a device batch")
+    (16 -11 "ERR_CUDA ALDW cannot bind the session context") (17 -11 "ERR_CUDA ALDW wrong current CUDA context")
+    (18 -9 "ERR_UNSUPPORTED ALDW requires the uncaptured session compute stream")
+    (19 -9 "ERR_UNSUPPORTED ALDW requires CUDA stream capture query and asynchronous device copies")
+    (20 -11 "ERR_CUDA ALDW could not query CUDA capture state")
+    (21 -9 "ERR_UNSUPPORTED ALDW cannot run during CUDA stream capture") (15 -7 "ERR_STALE_HANDLE ALDW stream")
+    (0 0 "")))
+;; Checks a row for a failed, a zero and a positive status, which must not matter.
+(def- message-row ((row (list any))) -> i64
+  (let ((say (lambda ((rc i64)) -> any
+               (let ((e (st/dw-message-error (nth 0 row) rc))) (list (abi/AbiErr-status e) (abi/AbiErr-text e))))))
+    (expect (cat "message " (str (nth 0 row))) (list (say -12) (say 0) (say 7)) (let ((w (cdr row))) (list w w w)))))
+;; Messages 9 to 14 take the status of the call before them, as (status reply tag suffix).
+(def- status-rows () -> (list (list any))
+  '((-1 -1 "ERR_INVALID_ARG" "") (-2 -5 "ERR_IO" " (status -2)") (-3 -5 "ERR_FORMAT" "") (-4 -4 "ERR_TOO_LARGE" "")
+    (-5 -6 "ERR_OOM" "") (-6 -11 "ERR_CUDA" "") (-7 -9 "ERR_UNSUPPORTED" "") (-8 -2 "ERR_BUSY" "")
+    (-9 -5 "ERR_IO" " (status -9)") (100 -5 "ERR_IO" " (status 100)")))
+;; Checks a row for each of the six steps.
+(def- status-row ((row (list any))) -> i64
+  (let ((say (lambda ((id i64) (step str)) -> i64
+               (let ((e (st/dw-message-error id (nth 0 row))))
+                 (expect (cat "status " (str (nth 0 row)) " of " step) (list (abi/AbiErr-status e) (abi/AbiErr-text e))
+                         (list (nth 1 row) (cat (nth 2 row) " ALDW " step (nth 3 row))))))))
+    (total (list (say 9 "invalid stream configuration") (say 10 "opening or starting stream") (say 11 "polling a batch")
+                 (say 12 "releasing a batch") (say 13 "releasing the last batch") (say 14 "closing stream"))
+           0)))
+;; Statuses that are no failure, and the refusals of batch target 3.
+(def- test-stream-status () -> i64
+  (let ((text (lambda ((k i64)) -> any
+                (let ((e (st/dw-target-error k 3))) (list (abi/AbiErr-status e) (abi/AbiErr-text e))))))
+    (total (list (each-row (lambda (v) -> i64 (message-row v)) (fixed-messages) 0)
+                 (each-row (lambda (v) -> i64 (status-row v)) (status-rows) 0)
+                 (expect "ok, again, end" (list (st/dw-status-to-ffi 0) (st/dw-status-to-ffi 1) (st/dw-status-to-ffi 2))
+                         '(0 2 3))
+                 (expect "targets" (list (text 33) (text 34) (text 35) (text 36) (text 37))
+                         '((-7 "ERR_STALE_HANDLE ALDW target 3") (-8 "ERR_BAD_DTYPE ALDW target 3")
+                           (-9 "ERR_UNSUPPORTED ALDW target 3 storage") (-4 "ERR_TOO_LARGE ALDW target 3 capacity")
+                           (-1 "ERR_INVALID_ARG duplicate ALDW target 3"))))
+           0)))
+
+;; ---- collectives ----
+
+;; Fused all-reduce of 4 and 5 f32 values: copies into the staging buffer with a zeroed tail, then the copies out.
+(def- test-fused-table () -> i64
+  (let ((base 9223372036854775808)
+        (row (lambda ((a int) (b int) (c int) (z int)) -> str
+               (bytes-concat (list (bytes-u64 a) (bytes-u64 b) (bytes-u64 c) (bytes-u64 z))))))
+    (total (list (expect "tables"
+                         (d/multi-desc-table (list (list 1114112 1245184 16 0) (list 1179648 1310720 20 16)) base)
+                         (bytes-concat (list (row base 1114112 16 0) (row (+ base 16) 1179648 20 12)
+                                             (row 1245184 base 16 0) (row 1310720 (+ base 16) 20 0))))
+                 (expect "empty tensor" (d/multi-desc-table (list (list 1114112 1245184 0 0)) base) "")
+                 (expect "wrapping range" (d/multi-desc-table (list (list 1114112 18446744073709551600 32 0)) base) nil)
+                 (expect "offsets" (list (d/pack-round 0) (d/pack-round 1) (d/pack-round 16) (d/pack-round 20))
+                         '(0 16 16 32))
+                 (expect "blocks"
+                         (list (d/multi-grid 20 2) (d/multi-grid 4097 2) (d/multi-grid 1073741824 2)
+                               (d/multi-grid 1073741824 512))
+                         '(1 2 2048 8)))
+           0)))
+;; Header block of rank r for record x with 256 inline bytes.
+(def- block-of ((r i64) (x d/Pf)) -> str (d/fx-header x (vec r 256 1 0 0 32768 0 0 0 0 0 0 0 0 0)))
+;; Schedule exchange of two ranks: agreement, a different partition of equal size, and damaged or foreign blocks.
+(def- test-schedule () -> i64
+  (let* ((a (d/make-pf 0 8 1 12 0 11)) (b (d/make-pf 0 8 1 12 0 13)) (mine (block-of 0 a))
+         (judge (lambda ((other str) (cap int)) -> any
+                  (let ((v (d/fx-verify (cat mine other) mine 2 32768 t t cap))) (list (at v 0) (at v 1)))))
+         (good (block-of 1 a)))
+    (total (list (expect "block" (list (len mine) (sub mine 0 4)) '(128 "AFX1"))
+                 (expect "agreement" (judge good 256) '(0 -1)) (expect "partition" (judge (block-of 1 b) 256) '(5 1))
+                 (expect "sequence" (judge (block-of 1 (d/make-pf 0 8 2 12 0 11)) 256) '(5 1))
+                 (expect "elements" (judge (block-of 1 (d/make-pf 0 8 1 13 0 11)) 256) '(5 1))
+                 (expect "rejected by its rank" (judge (block-of 1 (d/make-pf 0 -1 1 12 0 11)) 256) '(4 1))
+                 (expect "flipped bit"
+                         (judge (cat (sub good 0 40) (bytes-byte (fxxor (byte good 40) 1)) (sub good 41 128)) 256)
+                         '(1 1))
+                 (expect "rank" (judge mine 256) '(1 1)) (expect "capacity" (judge good 512) '(1 0))
+                 (expect "record round trip" (d/pf-at (d/pf-bytes a) 0) a)
+                 (expect "a failed rank never matches" (d/pf-match a (d/make-pf 0 8 1 -1 0 11) nil) nil))
+           0)))
+;; Packet offsets of a quantized exchange among w ranks, where rank i sends 3 * (i mod 7) elements in rows of 3. The
+;; part of rank 0 stays local. Offsets are recomputed here from 2 bytes for each half value, or 11 for each int8 row
+;; with its scale and bias.
+(def- wire-want ((i i64) (w i64) (qm i64) (off i64)) -> (list int)
+  (if (fx>= i w)
+    nil
+    (let* ((rows (if (fx= i 0) 0 (fxmod i 7))) (size (if (fx= qm 3) (fx* 11 rows) (fx* 6 rows))))
+      (cons (if (fx= size 0) 0 off) (wire-want (fx+ i 1) w qm (fx+ off size))))))
+;; Elements that each rank sends.
+(def- splits ((i i64) (w i64)) -> (list int) (if (fx>= i w) nil (cons (fx* 3 (fxmod i 7)) (splits (fx+ i 1) w))))
+;; Sum of integers.
+(def- sum-of ((xs (list int))) -> int (if (null xs) 0 (+ (car xs) (sum-of (cdr xs)))))
+;; Checks all three modes for 1 to 33 ranks.
+(def- wire-checks ((w i64) (qm i64) (k i64)) -> i64
+  (cond ((fx> w 33) k)
+        ((fx> qm 3) (wire-checks (fx+ w 1) 1 k))
+        (t (let* ((ss (splits 0 w)) (n (sum-of ss))
+                  (pl (d/a2av-plan "QCOMMS" w 0 nil nil (vec 0 n (* 4 n)) qm 3 ss ss)))
+             (wire-checks w (fx+ qm 1)
+                          (fx+ k
+                               (expect (cat "wire offsets of " (str w) " ranks in mode " (str qm)) (d/wire-offsets pl)
+                                       (wire-want 0 w qm (fx* 8 w)))))))))
+;; Refused splits, and the byte count of quantized rows at the limits of 64 bits.
+(def- test-exchange () -> i64
+  (let* ((msg (lambda ((r any)) -> str (if (d/dnerr-p r) (cat (d/dnerr-code r) " " (d/dnerr-msg r)) "ok")))
+         (raw (lambda ((dt i64) (n int) (nccl bool) (p2p bool) (ss (list int)) (rs (list int))) -> str
+                (msg (d/a2av-plan "A2AV" 2 0 nccl p2p (vec dt n (* 4 n)) -1 0 ss rs))))
+         (top 9223372036854775807)
+         (q (lambda ((dt i64) (qm i64) (row int) (ss (list int))) -> str
+              (msg (d/a2av-plan "A2AV" 2 0 nil nil (vec dt (sum-of ss) 0) qm row ss ss)))))
+    (total (list (wire-checks 1 1 0) (expect "raw" (raw 0 5 t t '(2 3) '(2 9)) "ok")
+                 (expect "world" (raw 0 5 nil nil '(5) '(5)) "ERR_INVALID_ARG A2AV: invalid world/splits")
+                 (expect "dtype" (raw 11 5 nil nil '(2 3) '(2 9)) "ERR_INVALID_ARG A2AV: unsupported dtype")
+                 (expect "negative" (raw 0 5 nil nil '(6 -1) '(6 0)) "ERR_INVALID_ARG A2AV: negative split")
+                 (expect "overflow" (raw 0 5 nil nil (list top 1) (list top 0))
+                         "ERR_INVALID_ARG A2AV: split sum overflow")
+                 (expect "input size" (raw 0 6 nil nil '(2 3) '(2 9))
+                         "ERR_INVALID_ARG A2AV: send_splits sum != input numel")
+                 (expect "own part" (raw 0 5 nil nil '(2 3) '(3 9))
+                         "ERR_INVALID_ARG A2AV: self send_split != self recv_split")
+                 (expect "no transfers in the library" (raw 0 5 t nil '(2 3) '(2 9))
+                         "ERR_DIST_NCCL NCCL P2P symbols or dtype unavailable for A2AV")
+                 (expect "int8 rows" (list (q 0 3 2 '(4 4)) (q 0 3 3 '(3 4)) (q 8 3 3 '(3 3)))
+                         '("ERR_INVALID_ARG A2AV: int8 requires row_dim >= 3"
+                           "ERR_INVALID_ARG A2AV: splits not divisible by row_dim"
+                           "ERR_INVALID_ARG A2AV: unsupported dtype"))
+                 (expect "row bytes"
+                         (list (d/quant-bytes 6 3 3) (d/quant-bytes 6 1 0) (d/quant-bytes 4 3 3) (d/quant-bytes -1 1 3)
+                               (d/quant-bytes 3 0 3) (d/quant-bytes 3 4 3) (d/quant-bytes 0 3 top)
+                               (d/quant-bytes top 3 3) (d/quant-bytes 4611686018427387904 1 3)
+                               (d/quant-bytes 9223372036854775800 3 9223372036854775800))
+                         '(22 12 -1 -1 -1 -1 0 -1 -1 -1))
+                 (expect "grouped transfers"
+                         (d/a2av-ops (d/a2av-plan "A2AV" 3 1 t t (vec 0 9 36) -1 0 '(4 0 5) '(2 0 0)))
+                         '((nil 0 0 4) (t 0 0 2) (nil 2 16 5))))
+           0)))
+;; Reductions, roots, element types and result tensors of a collective, then transfers between ranks and shard geometry.
+(def- test-collectives () -> i64
+  (let* ((plan (lambda ((op i64) (dt i64) (n int) (arg i64) (nccl bool) (into any)) -> any
+                 (let ((r (d/coll-plan "DIST" (d/make-pf 0 op 1 n dt arg) 4 1 nccl (d/dtype-nccl dt) t into)))
+                   (if (d/dnerr-p r)
+                     (cat (d/dnerr-code r) " " (d/dnerr-msg r))
+                     (list (d/coll-nop r) (d/coll-es r) (d/coll-n r) (d/coll-uneven r))))))
+         (root "ERR_INVALID_ARG DIST: invalid op or src_rank") (types "ERR_INVALID_ARG DIST: unsupported dtype")
+         (into "ERR_INVALID_ARG DIST: bad into handle"))
+    (total (list (expect "mean of bf16" (plan 1 8 10 1 t nil) '(4 2 10 nil))
+                 (expect "uneven reduce-scatter" (plan 3 0 10 0 nil nil) '(0 4 3 t))
+                 (expect "result tensor" (plan 1 0 10 0 t (vec 0 10 t nil nil)) '(0 4 10 nil))
+                 (expect "reduction" (list (plan 1 0 10 3 t nil) (plan 3 0 10 2 t nil) (plan 1 0 10 -1 t nil))
+                         (list root root root))
+                 (expect "root" (list (plan 4 0 10 4 t nil) (plan 4 0 10 -1 t nil) (plan 4 0 10 3 t nil))
+                         (list root root '(0 4 10 nil)))
+                 (expect "dtype"
+                         (list (plan 1 6 10 0 t nil) (plan 2 6 10 0 t nil) (plan 1 9 10 0 nil nil)
+                               (plan 2 6 10 0 nil nil))
+                         (list types types types '(0 1 10 nil)))
+                 (expect "bad result tensors"
+                         (list (plan 1 0 10 0 t (vec 8 10 t nil nil)) (plan 1 0 10 0 t (vec 0 9 t nil nil))
+                               (plan 1 0 10 0 t (vec 0 10 nil nil nil)) (plan 1 0 10 0 t (vec 0 10 t nil t))
+                               (plan 1 0 10 0 t 'stale))
+                         (list into into into into "ERR_STALE_HANDLE DIST: stale into handle"))
+                 (expect "send and receive types"
+                         (list (d/sendrecv-types 4 1 0 2 8 0 5) (d/sendrecv-types 4 1 -1 2 6 0 5)
+                               (d/sendrecv-types 4 1 1 2 0 0 5) (d/sendrecv-types 4 1 4 2 0 0 5)
+                               (d/sendrecv-types 4 1 -1 -1 0 0 5) (d/sendrecv-types 4 1 0 2 6 0 5)
+                               (d/sendrecv-types 4 1 0 2 0 0 -1))
+                         '((9 . 7) (7 . 7) peers peers peers types types))
+                 (expect "shards cover every element" (d/ring-shards 10 1 4) '((2 . 3) (0 . 2) (7 . 3) (5 . 2) (2 . 3)))
+                 (expect "shard bytes"
+                         (list (d/gather-geometry 4 1 5 8) (d/gather-geometry 4 1 4611686018427387904 8)
+                               (d/gather-geometry 4 1 5 10))
+                         '((20 10 10 40) nil nil))
+                 (expect "peer counts" (list (d/even-total '(5 5 5) 5) (d/even-total '(5 6 5) 5)) '(15 -1))
+                 (expect "numbers"
+                         (list (d/parse-i32 "-2147483648") (d/parse-i32 "2147483648")
+                               (d/parse-u64 "18446744073709551615") (d/parse-u64 "18446744073709551616")
+                               (d/parse-u64 "-1") (d/parse-csv-u64 "7,8" 2) (d/parse-csv-u64 "7,8" 3)
+                               (d/parse-csv-u64 "7,,8" 3))
+                         '(-2147483648 nil 18446744073709551615 nil nil (7 8) nil nil)))
+           0)))
+
+;; ---- grouped NCCL transfers ----
+
+;; Session on rank 1 of 4 with calls in order, planned statuses (call . status), and flags capturing, cpu, poisoned and
+;; tainted.
+(struct Net (log (list str)) (plan (list (pair sym int))) (flags (list sym)))
+;; A session with planned statuses and flags.
+(def- net ((plan (list (pair sym int))) (flags (list sym))) -> Net (make-net nil plan flags))
+;; True when a flag is set.
+(def- flag ((x Net) (f sym)) -> bool (not (null (member f (net-flags x)))))
+;; Logs a step.
+(def- say ((x Net) (op sym) (xs (list int))) -> Net (net-with-log x (cons (cat (str op) (nums xs)) (net-log x))))
+;; Logs a driver call and gives its planned status.
+(def- call ((x Net) (op sym) (xs (list int))) -> (pair int Net)
+  (let ((v (assoc op (net-plan x)))) (cons (if (null v) 0 (cdr v)) (say x op xs))))
+;; Tensors by handle: 100 and 104 of f32[64], 101 of bf16[8], 102 bool, 103 on the host, 105 inside 100, 106 empty, 107
+;; past 2^64.
+(def- slot-of ((h int)) -> (? n/P2pSlot)
+  (let ((base 9223372036854775808)
+        (s (lambda ((dt int) (k int) (a int) (cuda bool)) -> n/P2pSlot (n/make-p2pslot dt k a cuda))))
+    (cond ((= h 100) (s 0 64 base t))
+          ((= h 101) (s 8 8 (+ base 4096) t))
+          ((= h 102) (s 6 4 (+ base 8192) t))
+          ((= h 103) (s 0 4 65536 nil))
+          ((= h 104) (s 0 64 (+ base 65536) t))
+          ((= h 105) (s 0 4 (+ base 252) t))
+          ((= h 106) (s 0 0 0 t))
+          ((= h 107) (s 0 5 18446744073709551600 t))
+          (t nil))))
+;; The driver of the grouped transfers.
+(impl (n/P2pDriver Net)
+  (def p2p-poisoned-p ((x Net)) -> bool (or (flag x 'poisoned) (flag x 'tainted)))
+  (def p2p-cuda-p ((x Net)) -> bool (not (flag x 'cpu)))
+  (def p2p-capturing-p ((x Net)) -> bool (flag x 'capturing))
+  (def p2p-mock-p ((_x Net)) -> bool nil)
+  (def p2p-can-wait-p ((_x Net)) -> bool t)
+  ;; Group 0 is live, group 1 aborted, group 2 has no communicator and group 3 runs over TCP.
+  (def p2p-group ((_x Net) (pg int)) -> (? n/P2pGroup)
+    (cond ((= pg 0) (n/make-p2pgroup 1 4 7001 t nil))
+          ((= pg 1) (n/make-p2pgroup 1 4 7002 t t))
+          ((= pg 2) (n/make-p2pgroup 1 4 0 t nil))
+          ((= pg 3) (n/make-p2pgroup 1 4 7003 nil nil))
+          (t nil)))
+  (def p2p-event ((_x Net) (eid int)) -> int (if (<= eid 2) (+ 9000 eid) 0))
+  (def p2p-poison! ((x Net) (open bool)) -> Net (net-with-flags x (cons (if open 'tainted 'poisoned) (net-flags x))))
+  (def p2p-streams! ((x Net)) -> (pair any Net) (cons nil x))
+  (def p2p-symbols! ((x Net)) -> (pair bool Net) (cons (not (flag x 'old-nccl)) x))
+  (def p2p-slot! ((x Net) (h int)) -> (pair (? n/P2pSlot) Net) (cons (slot-of h) x))
+  (def p2p-lane! ((x Net) (_pg int)) -> (pair any Net) (cons (cons 'ok 8001) x))
+  (def p2p-wait-event! ((x Net) (stream int) (ev int)) -> (pair int Net) (call x 'wait (list stream ev)))
+  (def p2p-lane-advance! ((x Net) (_pg int)) -> Net x)
+  (def p2p-lane-mark! ((x Net) (pg int) (stream int)) -> Net (say x 'mark (list pg stream)))
+  (def p2p-group-start! ((x Net)) -> (pair int Net) (call x 'start nil))
+  (def p2p-send! ((x Net) (addr int) (k int) (dt int) (peer int) (comm int) (stream int)) -> (pair int Net)
+    (call x 'send (list addr k dt peer comm stream)))
+  (def p2p-recv! ((x Net) (addr int) (k int) (dt int) (peer int) (comm int) (stream int)) -> (pair int Net)
+    (call x 'recv (list addr k dt peer comm stream)))
+  (def p2p-group-end! ((x Net)) -> (pair int Net) (call x 'end nil))
+  (def p2p-abort! ((x Net) (pg int)) -> Net (say x 'abort (list pg)))
+  (def p2p-lane-done! ((x Net) (stream int)) -> Net (say x 'fence (list stream)))
+  (def p2p-record-event! ((x Net) (ev int) (stream int)) -> (pair int Net) (call x 'record (list ev stream)))
+  (def p2p-event-recorded! ((x Net) (_eid int)) -> Net x))
+;; Reply of a request and its driver calls.
+(def- p2p ((x Net) (line str)) -> (list str)
+  (let ((r (n/dist-nccl-4d-p2p-try-dispatch x "NCCL_P2P_ASYNC" (words line 0 0 nil))))
+    (if (null r)
+      (error "not dispatched")
+      (let ((v (car r)))
+        (cons (if (eq (car v) 'ok) (cat "ok" (cdr v)) (cat (car (cdr v)) " " (cdr (cdr v))))
+              (reverse (net-log (cdr r))))))))
+;; Requests that must not reach the driver.
+(def- p2p-refusals () -> (list (list str))
+  '(("0 0 0 0" "ERR_PARSE NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")
+    ("0 0 0 2 s 0 100" "ERR_PARSE NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")
+    ("0 0 0 1 x 0 100" "ERR_PARSE NCCL_P2P_ASYNC dir must be 's' or 'r'")
+    ("0 0 0 1 s 0 18446744073709551616" "ERR_PARSE NCCL_P2P_ASYNC invalid peer or handle")
+    ("0 0 0 1 s 2147483648 100" "ERR_PARSE NCCL_P2P_ASYNC invalid peer or handle")
+    ("16 0 0 1 s 0 100" "ERR_INVALID_ARG invalid or inactive pg_id 16")
+    ("-1 0 0 1 s 0 100" "ERR_INVALID_ARG invalid or inactive pg_id -1")
+    ("1 0 0 1 s 0 100" "ERR_DIST_GROUP_ABORTED process group 1 is aborted")
+    ("2 0 0 1 s 0 100" "ERR_INVALID_ARG NCCL_P2P_ASYNC requires an active nccl process group")
+    ("3 0 0 1 s 0 100" "ERR_INVALID_ARG NCCL_P2P_ASYNC requires an active nccl process group")
+    ("0 64 0 1 s 0 100" "ERR_INVALID_ARG invalid wait event id: 64")
+    ("0 0 3 1 s 0 100" "ERR_INVALID_ARG invalid done event id: 3")
+    ("0 0 0 1 s 1 100" "ERR_INVALID_ARG NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=1 rank=1 world=4)")
+    ("0 0 0 2 s 0 100 r 4 101" "ERR_INVALID_ARG NCCL_P2P_ASYNC invalid dir/peer at op 1 (peer=4 rank=1 world=4)")
+    ("0 0 0 1 s -1 100" "ERR_INVALID_ARG NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=-1 rank=1 world=4)")
+    ("0 0 0 1 s 0 999" "ERR_STALE_HANDLE NCCL_P2P_ASYNC stale handle at op 0")
+    ("0 0 0 1 s 0 0" "ERR_STALE_HANDLE NCCL_P2P_ASYNC stale handle at op 0")
+    ("0 0 0 1 s 0 102" "ERR_INVALID_ARG NCCL_P2P_ASYNC unsupported NCCL dtype")
+    ("0 0 0 1 s 0 103" "ERR_INVALID_ARG NCCL_P2P_ASYNC requires CUDA slots")
+    ("0 0 0 2 s 0 100 r 2 100" "ERR_INVALID_ARG NCCL_P2P_ASYNC recv slot aliases another op in same group")
+    ("0 0 0 2 s 0 100 r 2 105" "ERR_INVALID_ARG NCCL_P2P_ASYNC recv slot aliases another op in same group")
+    ("0 0 0 1 r 0 107" "ERR_INVALID_ARG NCCL_P2P_ASYNC device address range exceeds 64 bits at op 0")))
+;; Checks a refused request, which logs nothing.
+(def- p2p-row ((row (list str))) -> i64
+  (expect (cat "NCCL_P2P_ASYNC " (car row)) (p2p (net nil nil) (car row)) (cdr row)))
+;; A pipeline stage that exchanges activations with both neighbours, then failures of each call.
+(def- test-p2p () -> i64
+  (let* ((line "0 1 2 3 r 0 104 s 2 100 s 2 101") (wait "wait 8001 9001") (mark "mark 0 8001")
+         (recv "recv 9223372036854841344 64 7 0 7001 8001") (s1 "send 9223372036854775808 64 7 2 7001 8001")
+         (s2 "send 9223372036854779904 8 9 2 7001 8001") (rec "record 9002 8001")
+         (lost "ERR_DIST_NCCL NCCL_P2P_ASYNC grouped send/recv failed")
+         (run (lambda ((plan (list (pair sym int))) (flags (list sym))) -> (list str) (p2p (net plan flags) line)))
+         (all (list wait mark "start" recv s1 s2 "end")))
+    (total (list (expect "exchange" (run nil nil) (cons "ok" (append all (list "fence 8001" rec))))
+                 (expect "same request, same calls" (run nil nil) (run nil nil))
+                 (expect "two sends of one tensor" (car (p2p (net nil nil) "0 0 0 2 s 0 100 s 2 100")) "ok")
+                 (expect "empty tensor needs no group" (p2p (net nil nil) "0 0 2 1 s 0 106")
+                         (list "ok" "fence 8001" rec))
+                 (expect "failed send closes the group, aborts and fences" (run '((send . 6)) nil)
+                         (cons lost (append all (list "abort 0" "fence 8001"))))
+                 (expect "failed start opens no group" (run '((start . 3)) nil)
+                         (list lost wait mark "start" "abort 0" "fence 8001"))
+                 (expect "failed end" (run '((end . 2)) nil) (cons lost (append all (list "abort 0" "fence 8001"))))
+                 (expect "failed wait" (run '((wait . 400)) nil) (list "ERR_CUDA cuStreamWaitEvent failed: 400" wait))
+                 (expect "lost context" (run '((wait . 700)) nil)
+                         (list "ERR_SESSION_POISONED cuStreamWaitEvent failed: 700" wait))
+                 (expect "failed record" (run '((record . 1)) nil)
+                         (cons "ERR_CUDA cuEventRecord failed: 1" (append all (list "fence 8001" rec))))
+                 (expect "poisoned session" (run nil '(poisoned)) '("ERR_SESSION_POISONED session is poisoned"))
+                 (expect "capture" (run nil '(capturing))
+                         '("ERR_CAPTURE NCCL_P2P_ASYNC is not allowed during CUDA Graph capture"))
+                 (expect "no device" (run nil '(cpu)) '("ERR_UNSUPPORTED NCCL_P2P_ASYNC requires a CUDA session"))
+                 (expect "old library" (run nil '(old-nccl))
+                         '("ERR_UNSUPPORTED NCCL P2P symbols unavailable for NCCL_P2P_ASYNC"))
+                 (expect "another verb" (n/dist-nccl-4d-p2p-try-dispatch (net nil nil) "NCCL_P2P_SYNC" nil) nil)
+                 (each-row (lambda (v) -> i64 (p2p-row v)) (p2p-refusals) 0))
+           0)))
+
+;; Runs all groups and prints the marker of the test runner.
+(def xa-cli-main () -> i64 !io
+  (let ((k (total (list (each-row (lambda (v) -> i64 (plan-row v)) (plan-rows) 0) (test-refused-configs) (test-guards)
+                        (test-columns) (test-lease) (test-order)
+                        (each-row (lambda (v) -> i64 (dma-row v)) (dma-rows) 0) (test-integer-forms) (test-failures)
+                        (test-filter) (test-frame-header) (test-stream-config) (test-slab) (test-stream-status)
+                        (test-fused-table) (test-schedule) (test-exchange) (test-collectives) (test-p2p))
+                  0)))
+    (print (cat "PASS p3_dw_gpu_dist_repl_test: " (str k) " checks"))
+    0))
