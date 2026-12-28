@@ -86,7 +86,7 @@
 
   ;; Group 5: Exact rescore, graph filters, allocated-slot promotion boundary and bounded rebuild.
   (def g-rescore-regimes-and-mutants () -> bool
-    (and (cancellation-rescore-p) (filtered-regimes-p)
+    (and (cancellation-rescore-p) (with-arena (filtered-regimes-p))
          (with-ok ((s0 (sidecar (vc/MetricL2) 4))
                    (s4096 (overwrite-pk1-n 0 4096 s0))
                    (s4097 (vc/vec-put s4096 1 (vec 4096.0 1.0 0.0 0.0) (vc/make-vectoken 1 4096))))
