@@ -1,0 +1,81 @@
+;;; tests/audio_rt/studio/synth_p3_signals.aln -- Deterministic input signals and ZDF edge hashes for synth_p3_test.aln.
+
+(module studio.synth_p3_signals
+  (import audio_rt.sched :as sc)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_ref_helpers :only (poke setp))
+  (import studio.synth_p3_common :only (need ok-st))
+  (export det-sig zdf-edge-hash)
+
+  ;; Exact unsigned 64-bit FNV-1a step folding a 32-bit IEEE f32 bit pattern `u32` into `h`.
+  (def- fnv64-u32 ((h int) (u32 i64)) -> int
+    (let* ((lo-i (mod h 4294967296))
+           (hi-i (/ (- h lo-i) 4294967296))
+           (lo (if (fixnump lo-i) lo-i 0))
+           (lo2 (fxxor lo (fxand u32 4294967295)))
+           (h1 (+ (* hi-i 4294967296) lo2)))
+      (mod (* h1 1099511628211) 18446744073709551616)))
+
+  ;; Fold paired L/R f64 lists as exact IEEE binary32 bit patterns into FNV-1a hash `h`.
+  (def- fnv64-lr ((h int) (ls (list f64)) (rs (list f64))) -> int
+    (if (or (null ls) (null rs)) h
+      (let* ((h1 (fnv64-u32 h (fe/f32-bits (car ls))))
+             (h2 (fnv64-u32 h1 (fe/f32-bits (car rs)))))
+        (fnv64-lr h2 (cdr ls) (cdr rs)))))
+
+  ;; ---- 3. 0-ULP Cross-Backend Parity (sched, C11, x64 AVX2, A64 NEON, Wasm32 Node+Bun) ----
+
+  ;; Generate a deterministic bipolar signal with a configurable amplitude.
+  (def- scaled-det-sig ((n i64) (off i64) (i i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((m (fx- (fx* 2 (fxmod (fx+ (fx* (fx+ i off) 7) 3) 16)) 15))
+             (v (fe/f32-round (f64* (f64 m) scale))))
+        (scaled-det-sig n off (fx+ i 1) scale (cons v acc)))))
+
+  ;; Generate the standard cross-backend parity input as exact f32 samples.
+  (def det-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+    (scaled-det-sig n off i 0.04 acc))
+
+  ;; Hash exact ladder output after invalid input and state, then test the near-zero flush from a cold start.
+  (def zdf-edge-hash ((p sc/Program)) -> int
+    (let* ((init (ok-st (sc/sched-init p (sc/sched-empty p) 48000) "zdf init"))
+           (params (setp p init (list (cons 0 18000.0) (cons 1 3.85) (cons 2 4.0) (cons 3 0.625))))
+           (tiny (fe/f32-of-bits 226492415))
+           (threshold (fe/f32-of-bits 226492416))
+           (big (fe/f32-of-bits 2139095039))
+           (inf (fe/f32-of-bits 2139095040))
+           (neg-inf (fe/f32-of-bits 4286578688))
+           (nan (fe/nan-c))
+           (bad-state (poke params "zdf_st" 0 (list nan inf 0.0 0.0 neg-inf big 0.0 0.0
+                                                 tiny (f64- 0.0 tiny) 0.0 0.0 4.0 -4.0 0.0 0.0)))
+           (in-l (list tiny threshold (f64- 0.0 threshold) nan inf neg-inf big -4.0 4.0 0.25 -0.125 0.0))
+           (in-r (reverse in-l))
+           (edge (sc/sched-process p bad-state (list in-l in-r) (len in-l)))
+           (st (sc/schedout-state edge))
+           (short (sc/sched-process p st (list (cdr in-l) in-r) (len in-l)))
+           (large (sc/sched-process p st (list in-l in-r) 129))
+           (_status (need (and (fx= (sc/schedout-status edge) (sc/ADSP-OK))
+                               (fx= (sc/schedout-status short) (sc/ADSP-ERR-ARG))
+                               (fx= (sc/schedout-status large) (sc/ADSP-ERR-ARG))
+                               (fx= (sc/schedstate-pos st) (len in-l))
+                               (fx= (sc/schedstate-pos (sc/schedout-state short)) (len in-l))
+                               (fx= (sc/schedstate-pos (sc/schedout-state large)) (len in-l)))
+                      "zdf frame validation status or sample position"))
+           (full (sc/sched-process p (sc/schedout-state short)
+                                    (list (det-sig 128 0 0 nil) (det-sig 128 5 0 nil)) 128))
+           (edge-outs (sc/schedout-outs edge))
+           (full-outs (sc/schedout-outs full))
+           (_full (need (and (fx= (sc/schedout-status full) (sc/ADSP-OK))
+                             (fx= (len (car full-outs)) 128) (fx= (len (nth 1 full-outs)) 128))
+                    "zdf full block after rejected short input"))
+           (quiet-state (ok-st (sc/sched-param-set p params 2 1.0) "zdf quiet drive"))
+           (quiet-l (scaled-det-sig 128 0 0 (f64* threshold 0.25) nil))
+           (quiet-r (scaled-det-sig 128 3 0 (f64* threshold 0.5) nil))
+           (quiet (sc/sched-process p quiet-state (list quiet-l quiet-r) 128))
+           (quiet-outs (sc/schedout-outs quiet))
+           (_quiet (need (and (fx= (sc/schedout-status quiet) (sc/ADSP-OK))
+                              (fx= (len (car quiet-outs)) 128) (fx= (len (nth 1 quiet-outs)) 128))
+                     "zdf quiet block"))
+           (h-edge (fnv64-lr 14695981039346656037 (car edge-outs) (nth 1 edge-outs)))
+           (h-full (fnv64-lr h-edge (car full-outs) (nth 1 full-outs))))
+      (fnv64-lr h-full (car quiet-outs) (nth 1 quiet-outs)))))

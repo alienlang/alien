@@ -1,0 +1,33 @@
+;;; tests/audio_rt/studio/synth_p3_common.aln -- Assertions and sample-list checks shared by the synth_p3_test.aln sections.
+
+(module studio.synth_p3_common
+  (import audio_rt.sched :as sc)
+  (export need fabs64 fin64? ok-st const-f64s all-bounded? sum-abs)
+
+  ;; Abort with diagnostic message if `ok` is false.
+  (def need ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "synth_p3_test: " msg))))
+
+  ;; Absolute value in f64.
+  (def fabs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True when `x` is finite (neither NaN nor +/-Inf).
+  (def fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Unwrap `sched-*` `(rc . state)` pair.
+  (def ok-st ((pr (pair i64 sc/SchedState)) (lbl str)) -> sc/SchedState
+    (if (fx= (car pr) (sc/ADSP-OK)) (cdr pr) (error (cat "synth_p3_test: " lbl " rc=" (str (car pr))))))
+
+  ;; Build a list of `n` constant f64 values.
+  (def const-f64s ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (const-f64s (fx- n 1) v (cons v acc))))
+
+  ;; Verify all elements in `xs` are finite and bounded in `[-lim, lim]`.
+  (def all-bounded? ((xs (list f64)) (lim f64)) -> bool
+    (cond ((null xs) t)
+          ((and (fin64? (car xs)) (not (f64> (fabs64 (car xs)) lim))) (all-bounded? (cdr xs) lim))
+          (t nil)))
+
+  ;; Sum of absolute values of `xs`.
+  (def sum-abs ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-abs (cdr xs) (f64+ acc (fabs64 (car xs)))))))

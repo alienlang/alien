@@ -1,0 +1,164 @@
+;;; tests/audio_rt/native/native_core_leaf_s_faults.aln -- Leaf, wrapper and memory-order faults for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_faults
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver plant-fault))
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (import native.native_core_leaf_s_driver_wrapper :only (driver-fifo-abi))
+  (export mutants run-mutants wrapper-srcs run-wrapper c-mutants run-c-mutants check-order)
+
+  ;; The two pthreads share sample memory only through production FIFO index publication.
+  (def- driver-race () -> (list any)
+    '((extern-c c-create "pthread_create" ((handle c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+      (extern-c c-join "pthread_join" ((handle u64) (out c-ptr)) -> i32)
+
+      ;; The producer writes once into an empty FIFO.
+      (def- produce ((ctx int)) -> int !ffi
+        (fifo-push (ffi-read-ptr ctx 0) (ffi-read-ptr ctx 8) 64)
+        0)
+
+      ;; The consumer polls only the FIFO, so a separate test signal cannot mask a race.
+      (def- consume ((ctx int)) -> int !ffi
+        (if (= (fifo-pop (ffi-read-ptr ctx 0) (ffi-read-ptr ctx 16) 64) 64) 0 (consume ctx)))
+
+      ;; Replay distinct sample bits to catch an incorrect transfer as well as TSan reports.
+      (def- race-case ((i i64) (ctx int) (f int) (back int) (src int) (dst int)) -> i64 !ffi
+        (check (= (fifo-init f back 64 2) 0) "race FIFO init" i)
+        (dotimes (k 128) (ffi-write-i32 src (* k 4) (+ 1065353216 (* 131 k) i)))
+        (ffi-memset dst 0 512)
+        (check (= (c-create (ffi-ptr-add ctx 24) 0 (ffi-callback consume ((ctx c-ptr)) -> c-ptr) ctx) 0) "start consumer" i)
+        (check (= (c-create (ffi-ptr-add ctx 32) 0 (ffi-callback produce ((ctx c-ptr)) -> c-ptr) ctx) 0) "start producer" i)
+        (check (= (c-join (ffi-read-u64 ctx 32) 0) 0) "join producer" i)
+        (check (= (c-join (ffi-read-u64 ctx 24) 0) 0) "join consumer" i)
+        (check (= (c-cmp src dst 512) 0) "race sample bits" i))
+
+      ;; All shared state stays allocated until both threads have joined.
+      (def race-main () -> i64 (!ffi !io)
+        (let* ((ctx (aligned 40)) (f (aligned 384)) (back (aligned 512))
+               (src (aligned 512)) (dst (aligned 512)))
+          (ffi-write-ptr ctx 0 f) (ffi-write-ptr ctx 8 src) (ffi-write-ptr ctx 16 dst)
+          (dotimes (i 25) (race-case i ctx f back src dst))
+          (c-free dst) (c-free src) (c-free back) (c-free f) (c-free ctx)
+          (print "native FIFO race ok")
+          0))
+      (export-c "adsp_test_race" race-main () -> i32)))
+
+  ;; Each mutant names the independent assertion that should reject it.
+  (def mutants () -> (list (vec str))
+    (list
+      (vec "avail-clamp" "fifo free" "(if (>= used cap) 0 (- cap used))" "(if (> used cap) 0 (- (- cap used) 1))")
+      (vec "fifo-clear-rd" "fifo clear" "(atomic-store-u32! f (offsetof NativeFifo rd_idx) 0 :release)"
+           "(atomic-store-u32! f (offsetof NativeFifo wr_idx) 0 :release)")
+      (vec "blend-tail" "blend sample bits" "(ptr-put-f32! out f (ptr-load-f32 xf f))" "(ptr-put-f32! out f (ptr-load-f32 xf fade))")
+      (vec "ns-scale" "timespec conversion" "(* a 1000000000)" "(* a 999999999)")
+      (vec "stats-min" "stats extremes" "(atomic-cas-u32! st (offsetof ShimStats min_callback_frames) cur fr :relaxed)"
+           "(atomic-cas-u32! st (offsetof ShimStats max_callback_frames) cur fr :relaxed)")
+      (vec "producer-bit" "producer gate word" "(bit-or cur 1)" "(bit-or cur 2)")
+      (vec "u32-move-short" "word move contents" "(while (< i count)" "(while (< i (- count 1))")
+      (vec "slot-align" "slot reuse" "(!= (bit-and slab (- need_a 1)) 0)" "(!= (bit-and slab need_a) 0)")
+      (vec "abort-cas" "abort state" "(atomic-cas-u32! r (offsetof SwapRack swap_state) 1 0 :acq-rel)"
+           "(atomic-cas-u32! r (offsetof SwapRack swap_state) 1 2 :acq-rel)")
+      (vec "fanout-state" "event fanout" "(and (!= st 1) (!= st 2))" "(!= st 1)")
+      (vec "blend-smooth" "blend sample bits" "(f32 3.0)" "(f32 2.0)")
+      (vec "blend-smooth-vec" "blend sample bits" "(load-v128-f32 BlendConsts 48)" "(load-v128-f32 BlendConsts 32)")
+      (vec "blend-rem-scalar" "blend sample bits" "(sbase i64 (- fade nsc))" "(sbase i64 (+ (- fade nsc) 1))")
+      (vec "proc-begin-pos" "RT fade progress" "(field-put! SwapRack xfade_pos r 0 0)" "(field-put! SwapRack xfade_pos r 0 1)")))
+
+  ;; Compile every leaf fault as a separately verified object and link the same driver.
+  (def run-mutants ((cc str) (root str) (dir str) (tgt str) (src str) (ms (list (vec str)))) -> bool (!io !fs !exec)
+    (or (null ms)
+        (let* ((m (car ms)) (tag (at m 0))
+               (path (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
+          (and (plant-fault src path (at m 2) (at m 3) tag)
+               (compile-leaf root path tgt nil obj (sh/path-join dir "mutant.h"))
+               (run-driver cc dir tag (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") obj) (at m 1))
+               (run-mutants cc root dir tgt src (cdr ms))))))
+
+  ;; Existing C wrappers are compiled as production inputs, with one override for a mutation.
+  (def wrapper-srcs ((root str) (which str) (path str)) -> (list str)
+    (list (if (equal which "fifo") path (sh/path-join root "ext/audio_rt/native/adsp_fifo.c"))
+          (if (equal which "gate") path (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
+          (if (equal which "swap") path (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c"))))
+
+  ;; Compile the wrapper translation units and link them to the Alien callback driver.
+  (def run-wrapper ((cc str) (root str) (dir str) (tag str) (srcs (list str)) (expected str)) -> bool (!io !exec)
+    (run-driver cc dir tag
+      (append (list "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                    (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native")))
+              (append srcs (list (sh/path-join dir "wrap_driver.o") (sh/path-join dir "core_host.o")
+                                 (sh/path-join dir "native_host.o") "-pthread" "-lm")))
+      expected))
+
+  ;; Planted wrapper faults use minimal edits to temporary copies of the actual C units.
+  (def c-mutants () -> (list (vec str))
+    (list (vec "fifo-null-src" "null FIFO source" "fifo" " || (!is_pop && !ext)" "")
+          (vec "slot-begin-skipped" "failed standby initialized" "swap"
+               "adsp_s_core_swap_slot_begin((uint8_t *)s, sizeof(*s), nb, na)"
+               "(s->slab && s->slab_cap_bytes >= nb && s->slab_align >= na)")
+          (vec "slot-need-one" "larger slab metadata" "swap" "sizeof(*s), nb, na)" "sizeof(*s), 1, na)")
+          (vec "error-keeps-audio" "wrapper output" "swap"
+               "if (rc != ADSP_OK) { adsp_swap_move_outs(outs, NULL, r->ch_out, frames);" "if (rc != ADSP_OK) {")
+          (vec "slab-reuse-dirty" "reused slab clear" "swap" "memset(s->slab, 0, nb);" "{}")
+          (vec "fade-both-fail-keeps-audio" "wrapper output" "swap"
+               "else if (step == 3) adsp_swap_move_outs(outs, NULL, r->ch_out, frames);" "")
+          (vec "fanout-rc2-ignored" "standby event error" "swap"
+               "if (rc == ADSP_OK && rc2 != ADSP_OK) rc = rc2;" "(void)rc2;")
+          (vec "clock-seconds-only" "clock bracket" "gate" "ts.tv_sec, ts.tv_nsec, 0" "ts.tv_sec, 0, 0")))
+
+  ;; Require the corresponding assertion from the wrapper, rather than any nonzero exit.
+  (def run-c-mutants ((cc str) (root str) (dir str) (ms (list (vec str)))) -> bool (!io !fs !fs-ro !exec)
+    (or (null ms)
+        (let* ((m (car ms)) (tag (at m 0)) (which (at m 2))
+               (unit (if (equal which "swap") "swap_rack" which))
+               (src (read-file (sh/path-join root (cat "ext/audio_rt/native/adsp_" unit ".c"))))
+               (path (sh/path-join dir (cat tag ".c"))))
+          (and (plant-fault src path (at m 3) (at m 4) tag)
+               (run-wrapper cc root dir tag (wrapper-srcs root which path) (at m 1))
+               (run-c-mutants cc root dir (cdr ms))))))
+
+  ;; Probe TSan with an Alien executable so the probe shares the driver's link path.
+  (def- tsan-ok-p ((clang str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)
+    (let ((bin (sh/path-join dir "tsan_probe")))
+      (and (compile-driver root dir tgt "tsan_probe" nil '((def main () -> i64 0)))
+           (fx= (at (sh/exec-cmd (list clang "-fsanitize=thread" (sh/path-join dir "tsan_probe.o") "-o" bin) "") 0) 0)
+           (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
+
+  ;; A faulty build must report a TSan data race; runtime startup failures cannot kill a mutant.
+  (def- run-race ((clang str) (root str) (dir str) (tag str) (fifo str) (fault bool)) -> bool (!io !exec)
+    (let ((bin (sh/path-join dir tag)))
+      (and (ok (cat "link " tag)
+               (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
+                     (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+                     fifo (sh/path-join dir "race_entry.o") (sh/path-join dir "race_driver.o") (sh/path-join dir "core_tsan.o")
+                     (sh/path-join dir "native_host.o") "-pthread" "-o" bin))
+           (let* ((r (sh/exec-cmd (list "env" "-u" "TSAN_OPTIONS" bin) ""))
+                  (pass (if fault
+                            (and (fx= (at r 0) 66) (s/contains (at r 2) "ThreadSanitizer: data race"))
+                            (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "native FIFO race ok")))))
+             (if pass (progn (print (cat "[OK] native_core_leaf_s_test " tag)) t)
+               (progn (print-err (cat "[FAIL] native_core_leaf_s_test " tag ":\n" (at r 1) (at r 2))) nil))))))
+
+  ;; Relax each half of the FIFO synchronization in a scratch copy of the production C wrapper.
+  (def check-order ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((clang (find-tool "clang")))
+      (if (or (null clang) (not (tsan-ok-p clang root dir tgt)))
+          (progn (print "[SKIP] native_core_leaf_s_test (FIFO memory orders): no runnable clang ThreadSanitizer") t)
+          (let* ((fifo (sh/path-join root "ext/audio_rt/native/adsp_fifo.c"))
+                 (src (read-file fifo))
+                 (write (sh/path-join dir "write_relaxed.c")) (read (sh/path-join dir "read_relaxed.c")))
+            (and (compile-leaf root leaf tgt (list "--tsan-atomics") (sh/path-join dir "core_tsan.o")
+                               (sh/path-join dir "adsp_native_core_leaf_s.h"))
+                 (compile-driver root dir tgt "race_driver" (list "--lib" "--lib-prefix" "race_")
+                                 (append (driver-common) (append (driver-fifo-abi) (driver-race))))
+                 (compile-driver root dir tgt "race_entry" nil
+                                 '((extern-c race "adsp_test_race" () -> i32)
+                                   (def main () -> i64 !ffi (race))))
+                 (plant-fault src write
+                              "else __atomic_store_n(&f->wr_idx, (uint32_t)((uint64_t)p[0] >> 32), __ATOMIC_RELEASE);"
+                              "else __atomic_store_n(&f->wr_idx, (uint32_t)((uint64_t)p[0] >> 32), __ATOMIC_RELAXED);" "write order")
+                 (plant-fault src read "is_pop ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED" "__ATOMIC_RELAXED" "read order")
+                 (run-race clang root dir "tsan_fifo" fifo nil)
+                 (run-race clang root dir "tsan_fifo_write_relaxed" write t)
+                 (run-race clang root dir "tsan_fifo_read_relaxed" read t)))))))

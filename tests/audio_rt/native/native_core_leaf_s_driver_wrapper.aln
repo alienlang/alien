@@ -1,0 +1,227 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper.aln -- Public FIFO, rack and clock wrapper driver for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_wrapper
+  (import str :as s)
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (export driver-fifo-abi wrapper-driver)
+
+  ;; Both integration drivers call the public FIFO functions from the actual native wrapper.
+  (def driver-fifo-abi () -> (list any)
+    '((extern-c fifo-init "adsp_fifo_init" ((f c-ptr) (buf c-ptr) (cap u32) (ch u32)) -> i32)
+      (extern-c fifo-reset "adsp_fifo_reset" ((f c-ptr)) -> void)
+      (extern-c fifo-read "adsp_fifo_avail_read" ((f c-ptr)) -> u32)
+      (extern-c fifo-write "adsp_fifo_avail_write" ((f c-ptr)) -> u32)
+      (extern-c fifo-push "adsp_fifo_push" ((f c-ptr) (buf c-ptr) (n u32)) -> u32)
+      (extern-c fifo-pop "adsp_fifo_pop" ((f c-ptr) (buf c-ptr) (n u32)) -> u32)))
+
+  ;; Drive the public FIFO against a packed queue with no ring indices.
+  (def- driver-fifo-model () -> (list any)
+    '((def- fifo-op ((state int) (f int) (input int) (out int) (model int)
+                     (cap i64) (ch i64) (held i64) (i i64)) -> i64 !ffi
+        (if (= i 200) held
+          (let* ((n (mod (random32 state) (+ cap 4))) (stride (* ch 4))
+                 (push (= (mod (random32 state) 2) 1))
+                 (room (if push (- cap held) held))
+                 (count (if (< n room) n room))
+                 (bytes (* count stride))
+                 (next (if push (+ held count) (- held count))))
+            (if push
+                (progn
+                  (dotimes (k (* n ch)) (ffi-write-i32 input (* k 4) (random32 state)))
+                  (if (= (mod i 37) 0)
+                      (progn (check (= (fifo-push f 0 n) 0) "null FIFO source" i)
+                             (check (= (fifo-read f) held) "null FIFO occupancy" i)) nil)
+                  (check (= (fifo-push f input n) count) "FIFO push count" i)
+                  (ffi-memcpy (ffi-ptr-add model (* held stride)) input bytes))
+                (let ((discard (= (mod i 29) 0)))
+                  (ffi-memset out 90 1088)
+                  (check (= (fifo-pop f (if discard 0 out) n) count) "FIFO pop count" i)
+                  (if (not discard) (check (= (c-cmp out model bytes) 0) "FIFO samples" i) nil)
+                  (ffi-memmove model (ffi-ptr-add model bytes) (* next stride))))
+            (check (= (fifo-read f) next) "FIFO readable" i)
+            (check (= (fifo-write f) (- cap next)) "FIFO writable" i)
+            (fifo-op state f input out model cap ch next (+ i 1)))))
+
+      ;; Sample the wrap paths over 40 rings and verify reset empties each one.
+      (def- wrapper-fifo () -> i64 !ffi
+        (let* ((f (aligned 384)) (back (aligned 1024)) (input (aligned 1088))
+               (out (aligned 1088)) (model (aligned 1024)) (state (aligned 128)))
+          (ffi-write-i32 state 0 2654435769)
+          (check (= (fifo-init f back 16 3) 0) "FIFO init" 0)
+          (check (= (fifo-push f 0 4) 0) "null FIFO source" 0)
+          (check (and (= (fifo-read f) 0) (= (fifo-write f) 16)) "FIFO initially empty" 0)
+          (dotimes (i 40)
+            (let* ((cap (fxshl 2 (mod (random32 state) 5))) (ch (+ 1 (mod (random32 state) 4))))
+              (check (= (fifo-init f back cap ch) 0) "FIFO init" i)
+              (fifo-op state f input out model cap ch 0 0)
+              (fifo-reset f)
+              (check (= (fifo-read f) 0) "FIFO reset" i)))
+          (c-free state) (c-free model) (c-free out) (c-free input) (c-free back) (c-free f)
+          0))))
+
+  ;; Alien callbacks implement the mock kernel behind the real C vtable.
+  (def- driver-kernel () -> (list any)
+    '((extern-c rack-init "adsp_swap_rack_init" ((r c-ptr) (vt c-ptr) (sr u32) (mf u32)) -> i32)
+      (extern-c rack-prepare "adsp_swap_rack_prepare" ((r c-ptr) (vt c-ptr) (sr u32)) -> i32)
+      (extern-c rack-commit "adsp_swap_rack_commit" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-process "adsp_swap_rack_process" ((r c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+      (extern-c rack-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
+      (extern-c rack-destroy "adsp_swap_rack_destroy" ((r c-ptr)) -> i32)
+      (struct Kernel (slab i64) (id i64) (init-rc i64) (fill i64) (proc-rc i64) (push-fail i64) (proc-fail i64))
+
+      ;; The control thread configures the mock before calling the rack.
+      (def- kernel () -> Kernel !ffi (ffi-state-get))
+      (def- k-abi () -> i64 1)
+      (def- k-layout-hash () -> int 1)
+      (def- k-slab () -> i64 !ffi (Kernel-slab (kernel)))
+      (def- k-align () -> i64 128)
+      (def- k-max () -> i64 512)
+      (def- k-chans () -> i64 2)
+      (def- k-zero () -> i64 0)
+      (def- k-init ((slab int) (sr i64)) -> i64 !ffi
+        (let ((k (kernel)))
+          (ffi-write-u8 slab 0 (Kernel-id k))
+          (Kernel-init-rc k)))
+      (def- k-param ((slab int) (i i64) (v f64)) -> i64 0)
+      (def- k-blob ((slab int) (i i64) (p int) (n i64)) -> i64 0)
+      (def- k-prefault ((slab int)) -> i64 0)
+      (def- k-position ((slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
+      (def- k-push ((slab int) (ev int) (n i64)) -> i64 !ffi
+        (if (= (ffi-read-u8 slab 0) (Kernel-push-fail (kernel))) -5 0))
+      (def- k-proc ((slab int) (in int) (out int) (n i64)) -> i64 !ffi
+        (let* ((k (kernel)) (id (ffi-read-u8 slab 0)) (base (+ (Kernel-fill k) id)))
+          (dotimes (c 2)
+            (let ((p (ffi-read-ptr out (* c 8))))
+              (dotimes (f n) (ffi-write-f32 p (* f 4) (f64 (+ base c))))))
+          (if (= id (Kernel-proc-fail k)) -5 (Kernel-proc-rc k))))
+      (def- k-interleaved ((slab int) (in int) (out int) (n i64)) -> i64 0)
+
+      ;; Match the order and signatures of adsp_kernel_vtable as declared in adsp_gate.h.
+      (def- vtable () -> int !ffi
+        (let ((v (aligned 144)))
+          (ffi-write-ptr v 0 (ffi-callback k-abi () -> u32))
+          (ffi-write-ptr v 8 (ffi-callback k-layout-hash () -> u64))
+          (ffi-write-ptr v 16 (ffi-callback k-slab () -> u32))
+          (ffi-write-ptr v 24 (ffi-callback k-align () -> u32))
+          (ffi-write-ptr v 32 (ffi-callback k-max () -> u32))
+          (ffi-write-ptr v 40 (ffi-callback k-chans () -> u32))
+          (ffi-write-ptr v 48 (ffi-callback k-chans () -> u32))
+          (ffi-write-ptr v 56 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 64 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 72 (ffi-callback k-init ((p c-ptr) (sr u32)) -> i32))
+          (ffi-write-ptr v 80 (ffi-callback k-param ((p c-ptr) (i u32) (v f64)) -> i32))
+          (ffi-write-ptr v 88 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 96 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 104 (ffi-callback k-prefault ((p c-ptr)) -> i32))
+          (ffi-write-ptr v 112 (ffi-callback k-position ((p c-ptr) (q c-ptr)) -> i32))
+          (ffi-write-ptr v 120 (ffi-callback k-push ((p c-ptr) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 128 (ffi-callback k-proc ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 136 (ffi-callback k-interleaved ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          v))))
+
+  ;; Exercise the rack wrapper's own allocations, callbacks, error handling and output writes.
+  (def- driver-wrapper-rack () -> (list any)
+    '((def- verify-output ((out int) (mode sym)) -> i64 !ffi
+        (let ((inv (round32 (f64/ 1.0 101.0))))
+          (dotimes (c 2)
+            (dotimes (f 512)
+              (let ((want (cond ((equal mode 'silent) 0.0)
+                                ((or (equal mode 'promote) (>= f 100)) (f64 (+ 12 c)))
+                                (t (mix (f64 (+ 2 c)) (f64 (+ 12 c)) (weight (+ f 1) inv))))))
+                (check (= (ffi-read-u32 out (+ (* c 2048) (* f 4))) (f64->f32-bits want)) "wrapper output" f)))))
+        0)
+
+      ;; Stage larger and failing replacements, then verify a processing error and healthy fade.
+      (def- wrapper-rack ((r int) (v int) (ip int) (op int) (out int)) -> i64 !ffi
+        (ffi-state-set (make-Kernel 256 0 0 1 0 255 255))
+        (check (= (rack-init r v 48000 512) 0) "rack init" 0)
+        (check (= (rack-prepare r v 48000) 0) "prepare initial standby" 0)
+        (check (and (= (ffi-read-u32 r 436) 1) (= (ffi-read-u32 r 376) 1)
+                    (= (ffi-read-u32 r 348) 256)) "initial standby metadata" 0)
+        (ffi-state-set (make-Kernel 4096 0 0 1 0 255 255))
+        (check (= (rack-prepare r v 48000) 0) "prepare larger slab" 0)
+        (check (and (= (ffi-read-u32 r 348) 4096) (= (ffi-read-u32 r 344) 4096)) "larger slab metadata" 0)
+        (let ((slab (ffi-read-ptr r 336)))
+          (ffi-write-u8 slab 4095 165)
+          (check (and (= (ffi-read-u8 slab 4095) 165) (= (ffi-read-u32 r 436) 1)) "larger slab canary" 0))
+        (ffi-state-set (make-Kernel 4096 0 -5 1 0 255 255))
+        (check (= (rack-prepare r v 48000) -5) "prepare returns init failure" 0)
+        (check (= (ffi-read-u32 r 436) 0) "failed standby ready" 0)
+        (check (= (ffi-read-u32 r 376) 0) "failed standby initialized" 0)
+        (check (not (= (rack-commit r 0) 0)) "cannot commit failed standby" 0)
+        (ffi-state-set (make-Kernel 256 0 0 9 -5 255 255))
+        (ffi-memset out 90 4096)
+        (check (= (rack-process r ip op 512) -5) "processing error" 0)
+        (verify-output out 'silent)
+        (check (= (ffi-read-i64 r 488) 1) "process error count" 0)
+        (ffi-state-set (make-Kernel 256 10 0 2 0 255 255))
+        (check (= (rack-prepare r v 48000) 0) "prepare fade" 0)
+        (check (= (rack-commit r 100) 0) "commit fade" 0)
+        (check (= (rack-process r ip op 512) 0) "process fade" 0)
+        (verify-output out 'blend)
+        (check (= (rack-destroy r) 0) "rack destroy" 0))
+
+      ;; Retain both error paths inside a fade; the old-only failure promotes the new audio.
+      (def- wrapper-fade-errors ((r int) (v int) (ip int) (op int) (out int) (event int) (both bool)) -> i64 !ffi
+        (ffi-state-set (make-Kernel 256 0 0 2 0 255 255))
+        (check (= (rack-init r v 48000 512) 0) "fault rack init" 0)
+        (ffi-state-set (make-Kernel 256 10 0 2 0 255 255))
+        (check (= (rack-prepare r v 48000) 0) "fault rack prepare" 0)
+        (let ((slab (ffi-read-ptr r 336)))
+          (ffi-memset slab 90 256)
+          (check (= (rack-prepare r v 48000) 0) "prepare reused slab" 0)
+          (check (and (= (ffi-read-ptr r 336) slab) (= (ffi-read-u32 r 348) 256)
+                      (= (ffi-read-u8 slab 0) 10)) "reused slab metadata" 0)
+          (dotimes (i 255) (check (= (ffi-read-u8 slab (+ 1 i)) 0) "reused slab clear" i)))
+        (check (= (rack-commit r 100) 0) "fault fade commit" 0)
+        (ffi-state-set (make-Kernel 256 10 0 2 0 10 255))
+        (check (= (rack-push r event 1) -5) "standby event error" 0)
+        (ffi-state-set (make-Kernel 256 10 0 2 (if both -5 0) 255 (if both 255 0)))
+        (check (= (rack-push r event 1) 0) "standby events" 0)
+        (ffi-memset out 90 4096)
+        (check (= (rack-process r ip op 512) (if both -5 0)) "fault fade result" 0)
+        (verify-output out (if both 'silent 'promote))
+        (check (and (= (ffi-read-u32 r 420) 3) (= (ffi-read-u32 r 416) (if both 0 1))) "fault fade state" 0)
+        (check (= (rack-destroy r) 0) "fault rack destroy" 0))))
+
+  ;; Bracket the public clock with POSIX's own samples and run the integrations.
+  (def- driver-wrapper-main () -> (list any)
+    '((extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+      (extern-c monotonic "adsp_monotonic_ns" () -> i64)
+
+      ;; Read the host's 64-bit timespec through the independent POSIX ABI.
+      (def- clock-sample ((clock i64) (ts int)) -> int !ffi
+        (check (= (c-clock clock ts) 0) "clock_gettime" 0)
+        (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+      ;; Every wrapper sample must fall between two direct reads of the same clock.
+      (def- wrapper-clock ((clock i64) (ts int)) -> i64 !ffi
+        (dotimes (i 200)
+          (let* ((lo (clock-sample clock ts)) (m (monotonic)) (hi (clock-sample clock ts)))
+            (check (and (> m 0) (>= m lo) (<= m hi)) "clock bracket" i))))
+
+      ;; Reuse one fixture after destroy returns the rack to an uninitialized state.
+      (def wrapper-main ((clock i64)) -> i64 (!io !ffi)
+        (wrapper-fifo)
+        (let* ((r (aligned 496)) (in (aligned 4096)) (out (aligned 4096))
+               (ip (aligned 16)) (op (aligned 16)) (event (aligned 24))
+               (v (vtable)) (ts (aligned 16)))
+          (channel-pointers ip in 2 512)
+          (channel-pointers op out 2 512)
+          (wrapper-rack r v ip op out)
+          (wrapper-fade-errors r v ip op out event t)
+          (wrapper-fade-errors r v ip op out event nil)
+          (wrapper-clock clock ts)
+          (c-free ts) (c-free v) (c-free event) (c-free op) (c-free ip) (c-free out) (c-free in) (c-free r)
+          (print "native wrapper parity ok")
+          0))))
+
+  ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
+  (def wrapper-driver ((tgt str)) -> (list any)
+    (append (driver-common)
+      (append (driver-fifo-abi)
+        (append (driver-fifo-model)
+          (append (driver-kernel)
+            (append (driver-wrapper-rack)
+              (append (driver-wrapper-main)
+                (list `(def main () -> i64 (!io !ffi) (wrapper-main ,(if (s/contains tgt "darwin") 6 1))))))))))))

@@ -1,0 +1,186 @@
+;;; tests/audio_rt/compiler/oracle_x64_words.aln -- Word access, event writers, hex traces and bit comparisons for ../oracle_x64_driver.aln.
+
+(module compiler.oracle_x64_words
+  (import compiler.oracle_x64_abi :only (to-fx ox-off))
+  (export hex32 wr-u32 wr-ev wr-bank6 wr-f32-list wr-u32-list wr-f64-list push-words! push-pairs! print-pairs
+    print-words print-mono diff-u32 earliest diff-ilv eq-u32 eq-ilv eq-words eq-regions all-zero-u32 fill-f32
+    fill-xf-sig fill-id40 interleave push-regions!)
+
+  ;; Format lower `n` hex digits of unsigned fixnum `v`.
+  (def- hex-u ((v i64) (sh i64) (sb !strbuf)) -> str
+    (if (fx< sh 0)
+      (strbuf-to-str sb)
+      (let* ((d (fxand (fxshr v sh) 15))
+             (ch (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+        (hex-u v (fx- sh 4) (strbuf-push-byte! sb ch)))))
+
+  ;; Format 32-bit unsigned fixnum as 8 lowercase hex chars.
+  (def hex32 ((u i64)) -> str (hex-u u 28 (strbuf-new 8)))
+
+  ;; Format 16-bit unsigned fixnum as 4 lowercase hex chars.
+  (def- hex16 ((u i64)) -> str (hex-u u 12 (strbuf-new 4)))
+
+  ;; Return canonicalized binary32 bits at `(p + off)` (`NaN -> 0x7FC00000`).
+  (def- canon32-at ((p int) (off i64)) -> i64 !ffi
+    (let ((u (ffi-read-u32 p off)))
+      (if (fx> (fxand u 2147483647) 2139095040) 2143289344 u)))
+
+  ;; Return canonicalized binary64 hex string (16 chars) at `(p + off)`.
+  (def- canon64-hex ((p int) (off i64)) -> str !ffi
+    (let* ((lo (ffi-read-u32 p off))
+           (hi (ffi-read-u32 p (fx+ off 4)))
+           (is-nan (and (fx= (fxand hi 2146435072) 2146435072)
+                        (or (not (fx= (fxand hi 1048575) 0)) (not (fx= lo 0))))))
+      (if is-nan "7ff8000000000000" (cat (hex32 hi) (hex32 lo)))))
+
+  ;; Return raw 64-bit hex string (16 chars) at `(p + off)`.
+  (def- raw64-hex ((p int) (off i64)) -> str !ffi
+    (cat (hex32 (ffi-read-u32 p (fx+ off 4))) (hex32 (ffi-read-u32 p off))))
+
+  ;; Hex of the word of `kind` at `(p + off)`: 0 canonical f32, 1 u32, 2 canonical f64, 3 u64, 4 u16.
+  (def- word-hex ((kind i64) (p int) (off i64)) -> str !ffi
+    (case kind
+      (0 (hex32 (canon32-at p off)))
+      (1 (hex32 (ffi-read-u32 p off)))
+      (2 (canon64-hex p off))
+      (3 (raw64-hex p off))
+      (else (hex16 (rd-u16 p off)))))
+
+  ;; Bytes of one word of `kind`.
+  (def- word-size ((kind i64)) -> i64 (case kind (0 4) (1 4) (4 2) (else 8)))
+
+  ;; Write unsigned 32-bit value at `p + off` via `ffi-write-i32`.
+  (def wr-u32 ((p int) (off i64) (u int)) -> i64 !ffi
+    (let ((fx (to-fx u)))
+      (ffi-write-i32 p off (if (fx>= fx 2147483648) (fx- fx 4294967296) fx))
+      0))
+
+  ;; Write unsigned 16-bit little-endian value at `p + off`.
+  (def- wr-u16 ((p int) (off i64) (u i64)) -> i64 !ffi
+    (ffi-write-u8 p off (fxand u 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+    0)
+
+  ;; Read unsigned 16-bit little-endian value at `p + off`.
+  (def- rd-u16 ((p int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+  ;; Write one `struct adsp_event` (24 bytes) at `buf + idx*24`.
+  (def wr-ev ((buf int) (idx i64) (kind i64) (flags i64) (tgt i64) (when int) (grp i64) (val f64)) -> i64 !ffi
+    (let ((o (fx* idx 24)))
+      (wr-u16 buf o kind)
+      (wr-u16 buf (fx+ o 2) flags)
+      (wr-u32 buf (fx+ o 4) tgt)
+      (wr-u32 buf (fx+ o 8) when)
+      (wr-u32 buf (fx+ o 12) grp)
+      (ffi-write-f64 buf (fx+ o 16) val)
+      0))
+
+  ;; Write a 6-record `EV_BANK` group (head + 5 `EV_BANK_COEF` members) into `buf`.
+  (def wr-bank6 ((buf int) (when int) (base-tgt i64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64)) -> i64 !ffi
+    (wr-ev buf 0 3 1 0 when 6 0.0)
+    (wr-ev buf 1 4 2 base-tgt when 0 c0)
+    (wr-ev buf 2 4 2 (fx+ base-tgt 1) when 0 c1)
+    (wr-ev buf 3 4 2 (fx+ base-tgt 2) when 0 c2)
+    (wr-ev buf 4 4 2 (fx+ base-tgt 3) when 0 c3)
+    (wr-ev buf 5 4 2 (fx+ base-tgt 4) when 0 c4))
+
+  ;; Write `f32` values from list into `buf` starting at element `i`.
+  (def wr-f32-list ((buf int) (i i64) (xs (list f64))) -> i64 !ffi
+    (if (null xs) 0 (progn (ffi-write-f32 buf (fx* i 4) (car xs)) (wr-f32-list buf (fx+ i 1) (cdr xs)))))
+
+  ;; Write `u32` bit patterns from list into `buf` starting at element `i`.
+  (def wr-u32-list ((buf int) (i i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) 0 (progn (wr-u32 buf (fx* i 4) (car xs)) (wr-u32-list buf (fx+ i 1) (cdr xs)))))
+
+  ;; Write `f64` values from list into `buf` starting at element `i`.
+  (def wr-f64-list ((buf int) (i i64) (xs (list f64))) -> i64 !ffi
+    (if (null xs) 0 (progn (ffi-write-f64 buf (fx* i 8) (car xs)) (wr-f64-list buf (fx+ i 1) (cdr xs)))))
+
+  ;; Push a space and the hex of `n` words of `kind`, `stride` bytes apart from `(p + off)`, onto `!strbuf`.
+  (def push-words! ((sb !strbuf) (kind i64) (p int) (off i64) (stride i64) (n i64)) -> !strbuf !ffi
+    (if (fx<= n 0) sb
+      (push-words! (strbuf-push-str! (strbuf-push-byte! sb 32) (word-hex kind p off)) kind p (fx+ off stride) stride (fx- n 1))))
+
+  ;; Push the `f32` pairs `o0[i], o1[i]` onto `!strbuf`.
+  (def push-pairs! ((sb !strbuf) (o0 int) (o1 int) (i i64) (n i64)) -> !strbuf !ffi
+    (if (fx>= i n) sb
+      (push-pairs! (push-words! (push-words! sb 1 o0 (fx* i 4) 4 1) 1 o1 (fx* i 4) 4 1) o0 o1 (fx+ i 1) n)))
+
+  ;; Print `"TAG <hex pairs>"`.
+  (def print-pairs ((tag str) (o0 int) (o1 int) (n i64)) -> i64 (!io !ffi)
+    (let (((sb !strbuf) (push-pairs! (strbuf-push-str! (strbuf-new (fx+ (len tag) (fx* n 18))) tag) o0 o1 0 n)))
+      (print (strbuf-to-str sb))
+      0))
+
+  ;; Print `tag` and the hex of `n` words of `kind`, `stride` bytes apart from `p`.
+  (def print-words ((tag str) (kind i64) (p int) (stride i64) (n i64)) -> i64 (!io !ffi)
+    (let (((sb !strbuf) (push-words! (strbuf-push-str! (strbuf-new (fx+ (len tag) (fx* n 17))) tag) kind p 0 stride n)))
+      (print (strbuf-to-str sb))
+      0))
+
+  ;; Print `"TAG <hex mono>"`.
+  (def print-mono ((tag str) (o0 int) (n i64)) -> i64 (!io !ffi) (print-words tag 1 o0 4 n))
+
+  ;; The first index from `i` on where the u32 words `a[i * sa]` and `b[i * sb]` differ (strides in bytes), or -1
+  ;; when the first `n` words all match.
+  (def diff-u32 ((a int) (sa i64) (b int) (sb i64) (i i64) (n i64)) -> i64 !ffi
+    (cond ((fx>= i n) -1)
+          ((fx= (ffi-read-u32 a (fx* i sa)) (ffi-read-u32 b (fx* i sb))) (diff-u32 a sa b sb (fx+ i 1) n))
+          (t i)))
+
+  ;; The earlier of two mismatch indices, where -1 means that comparison matched.
+  (def earliest ((a i64) (b i64)) -> i64
+    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+
+  ;; The first frame where the interleaved stereo at `il` differs from the planar pair, or -1.
+  (def diff-ilv ((il int) (o0 int) (o1 int) (n i64)) -> i64 !ffi
+    (earliest (diff-u32 il 8 o0 4 0 n) (diff-u32 (+ il 4) 8 o1 4 0 n)))
+
+  ;; True when `n` raw u32 words match, or when interleaved stereo matches planar.
+  (def eq-u32 ((a int) (b int) (n i64)) -> bool !ffi (fx< (diff-u32 a 4 b 4 0 n) 0))
+  (def eq-ilv ((il int) (o0 int) (o1 int) (n i64)) -> bool !ffi (fx< (diff-ilv il o0 o1 n) 0))
+
+  ;; Compare `n` words of `kind` at `a + off` vs `b + off`.
+  (def eq-words ((kind i64) (a int) (b int) (off i64) (n i64)) -> bool !ffi
+    (or (fx<= n 0)
+        (and (equal (word-hex kind a off) (word-hex kind b off)) (eq-words kind a b (fx+ off (word-size kind)) (fx- n 1)))))
+
+  ;; Compare slab regions, each a `(kind layout-index count)` row.
+  (def eq-regions ((a int) (b int) (rows (list (list i64)))) -> bool !ffi
+    (or (null rows)
+        (and (eq-words (nth 0 (car rows)) a b (ox-off (nth 1 (car rows))) (nth 2 (car rows))) (eq-regions a b (cdr rows)))))
+
+  ;; True when `n` raw f32 elements at `a + off` are all zero bits.
+  (def all-zero-u32 ((a int) (off i64) (n i64)) -> bool !ffi
+    (or (fx<= n 0) (and (fx= (ffi-read-u32 a off) 0) (all-zero-u32 a (fx+ off 4) (fx- n 1)))))
+
+  ;; Fill binary32 samples `i..n-1` of `dst` with `f` of their index.
+  (def fill-f32 ((dst int) (i i64) (n i64) (f (fn (i64) f64))) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f32 dst (fx* i 4) (funcall f i)) (fill-f32 dst (fx+ i 1) n f))))
+
+  ;; Fill `dst` with `n` samples of `((i + seed) % 8 - 3.5) * 0.2`.
+  (def fill-xf-sig ((dst int) (seed i64) (n i64)) -> i64 !ffi
+    (fill-f32 dst 0 n (lambda ((i i64)) -> f64 (f64* (f64- (f64 (fxmod (fx+ i seed) 8)) 3.5) 0.2))))
+
+  ;; Fill `dst` with 40 f64 identity biquad coefficients (`i % 5 == 0 -> 1.0`, else `0.0`).
+  (def fill-id40 ((dst int) (i i64)) -> i64 !ffi
+    (if (fx>= i 40) 0
+      (progn (ffi-write-f64 dst (fx* i 8) (if (fx= (fxmod i 5) 0) 1.0 0.0)) (fill-id40 dst (fx+ i 1)))))
+
+  ;; Copy `n` samples of each planar channel into the interleaved `dst`, from channel `c` of `width` on.
+  (def interleave ((dst int) (chans (list int)) (c i64) (width i64) (n i64)) -> i64 !ffi
+    (if (null chans) 0
+      (progn (copy-lane (+ dst (fx* c 4)) (fx* width 4) (car chans) 0 n) (interleave dst (cdr chans) (fx+ c 1) width n))))
+
+  ;; Copy u32 words `i..n-1` of `src` into `dst`, `stride` bytes apart.
+  (def- copy-lane ((dst int) (stride i64) (src int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (wr-u32 dst (fx* i stride) (ffi-read-u32 src (fx* i 4))) (copy-lane dst stride src (fx+ i 1) n))))
+
+  ;; ---- Section 2: full-ops differential + wraparound + split invariance ----
+
+  ;; Append slab regions, each a `(kind layout-index count)` row, onto `!strbuf`.
+  (def push-regions! ((sb !strbuf) (sl int) (rows (list (list i64)))) -> !strbuf !ffi
+    (if (null rows) sb
+      (let ((kind (nth 0 (car rows))))
+        (push-regions! (push-words! sb kind sl (ox-off (nth 1 (car rows))) (word-size kind) (nth 2 (car rows))) sl (cdr rows))))))

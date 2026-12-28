@@ -1,0 +1,165 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_state.aln -- Shared driver forms, leaf bindings and state cases for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_state
+  (export driver-common driver-leaves driver-state-cases)
+
+  ;; Compile these quoted Alien forms as a separate C-ABI driver. Keeping the declarations
+  ;; here lets the suite itself run through --run main, whose executable has no FFI imports.
+  (def driver-common () -> (list any)
+    '((defmacro dotimes (spec &rest body)
+        `(walk-cases 0 ,(cadr spec)
+           (lambda ((,(car spec) i64)) -> i64
+             ,@body
+             0)))
+      (def- walk-cases ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+        (if (= i n) 0 (progn (f i) (walk-cases (+ i 1) n f))))
+      (extern-c c-alloc "posix_memalign" ((out c-ptr) (align u64) (bytes u64)) -> i32)
+      (extern-c c-free "free" ((p c-ptr)) -> void)
+      (extern-c c-calloc "calloc" ((n u64) (bytes u64)) -> c-ptr)
+      (extern-c c-cmp "memcmp" ((a c-ptr) (b c-ptr) (bytes u64)) -> i32)
+
+      ;; Fail at the first discrepancy and give the mutation runner an assertion marker.
+      (def- check ((pass bool) (label str) (i i64)) -> i64
+        (if pass 0 (error (cat "native core assertion " label " case " (str i)))))
+
+      ;; Allocate a zeroed block whose base satisfies all the public structs' alignments.
+      (def- aligned ((bytes i64)) -> int !ffi
+        (let ((out (c-calloc 1 8)))
+          (check (not (= out 0)) "allocate pointer" 0)
+          (check (= (c-alloc out 128 bytes) 0) "aligned allocation" bytes)
+          (let ((p (ffi-read-ptr out 0)))
+            (c-free out)
+            (ffi-memset p 0 bytes)
+            p)))
+
+      ;; Keep the deterministic xorshift32 stream in one driver-owned word.
+      (def- random32 ((state int)) -> i64 !ffi
+        (let* ((a (ffi-read-u32 state 0)) (b (fxand (fxxor a (fxshl a 13)) 4294967295))
+               (c (fxxor b (fxshr b 17))) (d (fxand (fxxor c (fxshl c 5)) 4294967295)))
+          (ffi-write-i32 state 0 d)
+          d))
+
+      ;; Initialize every channel pointer, including those just outside the active count.
+      (def- channel-pointers ((rows int) (samples int) (chans i64) (width i64)) -> i64 !ffi
+        (dotimes (c chans)
+          (ffi-write-ptr rows (* c 8) (ffi-ptr-add samples (* c width 4))))
+        0)
+
+      ;; Round each intermediate to binary32 to model C with FP contraction disabled.
+      (def- round32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+      ;; Evaluate scalar smoothstep with the original operation order.
+      (def- weight ((position i64) (inv f64)) -> f64
+        (let ((q (round32 (f64* (f64 position) inv))))
+          (round32 (f64* (round32 (f64* q q)) (round32 (f64- 3.0 (round32 (f64* 2.0 q))))))))
+      ;; Round the two sample products before adding them.
+      (def- mix ((a f64) (b f64) (w f64)) -> f64
+        (f64+ (round32 (f64* (round32 (f64- 1.0 w)) a)) (round32 (f64* w b))))))
+
+  ;; Bind the exact flattened slice and pointer signatures from the generated header.
+  (def driver-leaves () -> (list any)
+    '((extern-c fifo-avail "adsp_s_core_fifo_avail" ((p c-ptr) (n i64) (write i64)) -> i64)
+      (extern-c fifo-clear "adsp_s_core_fifo_clear" ((p c-ptr) (n i64) (release i64)) -> i64)
+      (extern-c clock-convert "adsp_s_core_monotonic_ns" ((a i64) (b i64) (qpc i64)) -> i64)
+      (extern-c stats-record "adsp_s_core_stats_record" ((p c-ptr) (n i64) (nf i64)) -> i64)
+      (extern-c producer-enter "adsp_s_core_producer_try_enter" ((p c-ptr) (n i64)) -> i64)
+      (extern-c word-move "adsp_s_core_swap_u32_move" ((d c-ptr) (di i64) (s c-ptr) (si i64) (n i64)) -> i64)
+      (extern-c slot-begin "adsp_s_core_swap_slot_begin" ((p c-ptr) (n i64) (bytes i64) (align i64)) -> i64)
+      (extern-c rack-abort-addr "lh_target" () -> c-ptr)
+      (extern-c probe-call "lh_call" ((f c-ptr) (p c-ptr) (n i64) (c i64) (d i64)) -> i64)
+      (extern-c rack-fanout "adsp_s_core_swap_push_fanout" ((p c-ptr) (n i64) (st i64) (act i64)) -> i64)
+      (extern-c rack-begin "adsp_s_core_swap_proc_begin" ((p c-ptr) (n i64)) -> i64)
+      (extern-c rack-blend "adsp_s_core_swap_blend" ((o c-ptr) (x c-ptr) (step i64) (total i64) (nf i64) (nc i64)) -> i64)))
+
+  ;; Preserve the C ABI offsets independently of the production struct-layout declarations.
+  (def driver-state-cases () -> (list any)
+    '((def- fifo-cases ((state int) (f int)) -> i64 !ffi
+        (let ((edge (vec 0 1 2 15 16 17 63 64 2147483647 2147483648 4294967294 4294967295)))
+          (dotimes (i 700)
+            (let* ((cap (fxshl 2 (mod (random32 state) 8)))
+                   (wr (if (< i 144) (at edge (mod i 12)) (random32 state)))
+                   (rd (cond ((< i 144) (at edge (fx/ i 12)))
+                             ((= (mod i 3) 0) (random32 state))
+                             (t (mod (- wr (mod (random32 state) (+ cap 3))) 4294967296))))
+                   (used (mod (- wr rd) 4294967296)))
+              (ffi-memset f 0 384)
+              (ffi-write-i32 f 8 cap)
+              (ffi-write-i32 f 12 (+ 1 (mod (random32 state) 32)))
+              (ffi-write-i32 f 16 (- cap 1))
+              (ffi-write-i32 f 128 wr)
+              (ffi-write-i32 f 256 rd)
+              (check (= (fifo-avail f 384 0) used) "fifo occupancy" i)
+              (check (= (fifo-avail f 384 1) (if (< used cap) (- cap used) 0)) "fifo free" i)
+              (check (= (fifo-avail f 383 0) 0) "fifo short slice" i)
+              (fifo-clear f 384 (mod i 2))
+              (check (and (= (ffi-read-u32 f 128) 0) (= (ffi-read-u32 f 256) 0)
+                          (= (ffi-read-u32 f 8) cap)) "fifo clear" i))))
+        0)
+
+      ;; Compare the QPC branch to an exact product before division, using bignums.
+      (def- qpc-case ((q int) (freq i64) (i i64)) -> i64 !ffi
+        (let* ((modulus 18446744073709551616) (want (mod (/ (* q 1000000000) freq) modulus))
+               (signed (if (< q 9223372036854775808) q (- q modulus))))
+          (check (= (mod (clock-convert signed freq 1) modulus) want) "QPC conversion" i)))
+
+      ;; Check each update before the next sample can mask a missed intermediate result.
+      (def- stats-samples ((state int) (st int) (i i64) (k i64) (low i64) (high i64)) -> i64 !ffi
+        (if (= k 9) 0
+          (let* ((fr (cond ((= k 0) 0) ((= k 1) 4294967295) (t (random32 state))))
+                 (lo (if (< low fr) low fr)) (hi (if (> high fr) high fr)))
+            (stats-record st 96 fr)
+            (check (and (= (ffi-read-u32 st 88) lo) (= (ffi-read-u32 st 92) hi)) "stats extremes" i)
+            (stats-samples state st i (+ k 1) lo hi))))
+
+      ;; Cover both clocks, stats extrema after each record, and unrelated gate bits.
+      (def- gate-cases ((state int) (st int)) -> i64 !ffi
+        (dotimes (i 600)
+          (let* ((sec (- (mod (random32 state) 2000000000) 1000)) (ns (mod (random32 state) 1000000000))
+                 (q (+ (* (random32 state) 4294967296) (random32 state)))
+                 (freq (+ 1 (mod (random32 state) 100000000))))
+            (check (= (clock-convert sec ns 0) (+ (* sec 1000000000) ns)) "timespec conversion" i)
+            (qpc-case (if (= (mod i 7) 0) (mod q 1000000) q) freq i)))
+        (qpc-case 18446744073709551615 3 600)
+        (check (and (= (clock-convert 123 0 1) 0) (= (clock-convert 123 -5 1) 0)) "invalid QPC frequency" 0)
+        (dotimes (i 300)
+          (ffi-write-i32 st 88 4294967295)
+          (ffi-write-i32 st 92 0)
+          (stats-samples state st i 0 4294967295 0))
+        (dotimes (i 512)
+          (let* ((word (fxshr (mod (* i 2654435761) 4294967296) 3))
+                 (admit (if (= (fxand word 3) 0) 1 0)))
+            (ffi-write-i32 st 0 word)
+            (check (= (producer-enter st 4) admit) "producer admission" i)
+            (check (= (ffi-read-u32 st 0) (fxor word admit)) "producer gate word" i)))
+        0)
+
+      ;; Compare every destination word, including the range a copy must leave alone.
+      (def- move-cases ((state int) (d int) (src int) (ref int)) -> i64 !ffi
+        (dotimes (i 300)
+          (dotimes (k 512)
+            (ffi-write-i32 d (* 4 k) (random32 state))
+            (ffi-write-i32 src (* 4 k) (random32 state)))
+          (ffi-memcpy ref d 2048)
+          (let* ((n (mod (random32 state) 200)) (di (mod (random32 state) 100))
+                 (si (mod (random32 state) 100)) (zero (= (mod i 2) 1))
+                 (out (ffi-ptr-add ref (* 4 di))))
+            (if zero (ffi-memset out 0 (* 4 n)) (ffi-memcpy out (ffi-ptr-add src (* 4 si)) (* 4 n)))
+            (check (= (word-move d di (if zero 0 src) si n) n) "word move count" i)
+            (check (= (c-cmp d ref 2048) 0) "word move contents" i)))
+        0)
+
+      ;; Include null, under-sized, misaligned and insufficiently aligned slabs.
+      (def- slot-cases ((state int) (slot int)) -> i64 !ffi
+        (let ((slabs (vec 0 128 256 384 4096 4097 65536 65537)))
+          (dotimes (i 800)
+            (let* ((slab (at slabs (mod (random32 state) 8))) (cap (* 1024 (mod (random32 state) 4)))
+                   (align (fxshl 128 (mod (random32 state) 6))) (nb (* 1024 (mod (random32 state) 4)))
+                   (na (fxshl 128 (mod (random32 state) 6))))
+              (ffi-write-i64 slot 144 slab)
+              (ffi-write-i32 slot 156 cap)
+              (ffi-write-i32 slot 160 align)
+              (ffi-write-i32 slot 184 7)
+              (check (= (slot-begin slot 192 nb na)
+                        (if (and (> slab 0) (>= cap nb) (>= align na) (= (mod slab na) 0)) 1 0))
+                     "slot reuse" i)
+              (check (= (ffi-read-u32 slot 184) 0) "slot initialized cleared" i))))
+        (check (= (slot-begin 0 192 128 128) 0) "null slot" 0)))))

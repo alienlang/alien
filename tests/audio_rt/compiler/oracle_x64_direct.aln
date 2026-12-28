@@ -1,0 +1,214 @@
+;;; tests/audio_rt/compiler/oracle_x64_direct.aln -- Kernel traces, op torture and witnesses of the direct oracle in ../oracle_x64_driver.aln.
+
+(module compiler.oracle_x64_direct
+  (import compiler.oracle_x64_abi :only (ox-fn ox-init ox-pset ox-push ox-proc ox-pf ox-pos ox-proci ox-off with-mem
+      zalloc alloc-kslab ptr-array ptrs))
+  (import compiler.oracle_x64_words :only (hex32 wr-u32 wr-ev wr-bank6 wr-f32-list wr-u32-list print-words print-mono
+      diff-ilv fill-f32 interleave push-regions!))
+  (export xv-need xv-sig xv-sig-buf xv-hostile xv-isa-syn-ok xv-biquad xv-waves xv-phase2 xv-ops xv-witnesses xv-regs)
+
+  ;; ---- Direct x86-64 oracle (`oo/mode` 1, run by compiler/x64_oracle_test.aln) ----
+  ;; Kernel rows in the runner's table order: 0 biquad8, 1 svf16, 2 synth64, 3 freeverb,
+  ;; 4 comp_lim, 5 vad_16k, 6 ns_16k, 7 aec_16k, 8 rnn_vad, 9 w10b_full, 10 binaural_hrtf,
+  ;; 11 pitch_shift, 12 multiband_comp3, 13 chorus, 14 flanger, 15 x64_ops, 16 x64_bif,
+  ;; 17 x64_m1, 18 x64_r1b, 19 x64_r1b_sec, 20 x64_r1c, 21 r1_sound, 22 xf_safe,
+  ;; 23 gowners_ev, 24 w1_gain_mix (fallback wrapper), 25 disp_gm (cached dispatcher),
+  ;; 26/27/28 the C11 biquad8/RNN/W10b comparators, 29 rv_trace_f, 30 its C11 comparator,
+  ;; and row 31 holds the runner-encoded callee-save/MXCSR probe and race worker.
+  ;; Values: 0 is the biquad8 layout hash, 1..8 the ops regions (o32 o64 d0 d1 d2 d3
+  ;; b_snan b_nanop), and 9..12 the gowners counters (gc0..gc3).
+
+  ;; Exit with `code` unless `rc` is the `want` the C driver this replaces required.
+  (def xv-need ((rc i64) (want i64) (code i64)) -> i64 !ffi
+    (if (fx= rc want) 0 (progn (c-exit code) 0)))
+
+  ;; Pointer array for `n` contiguous channels of `stride` samples.
+  (def- xv-chan-ptrs ((base int) (stride i64) (n i64)) -> int (!io !ffi)
+    (ptr-array 0 (xv-chans base stride (fx- n 1) nil)))
+
+  ;; Channel-base list for contiguous channels `0..i` of `stride` samples, in front of `acc`.
+  (def- xv-chans ((base int) (stride i64) (i i64) (acc (list int))) -> (list int)
+    (if (fx< i 0) acc (xv-chans base stride (fx- i 1) (cons (+ base (fx* (fx* i stride) 4)) acc))))
+
+  ;; Fill `n` samples of `dst` with the deterministic rational signal `gen-sig` mirrors in the runner, at phase `off`.
+  (def xv-sig ((dst int) (n i64) (off i64)) -> int !ffi
+    (fill-f32 dst 0 n
+      (lambda ((i i64)) -> f64 (f64* (f64 (fx- (fx* 2 (fxmod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15)) 0.05)))
+    dst)
+
+  ;; Fresh signal buffer of `n` samples at phase `off`.
+  (def xv-sig-buf ((n i64) (off i64)) -> int (!io !ffi) (xv-sig (zalloc n 4) n off))
+
+  ;; Call a kernel's process through the encoded probe, which installs the hostile
+  ;; MXCSR, sentinel-fills rbx/r12-r15, and passes the frame count with dirty upper
+  ;; ecx bits (0xDEADBEEF). The kernel has to restore the MXCSR exactly, traps and
+  ;; sticky bits included, or this exits 11 for a clobber and 12 for a mismatch.
+  (def xv-hostile ((k i64) (sl int) (ins int) (outs int) (frames i64) (hostile i64)) -> i64 (!io !ffi)
+    (let* ((st (zalloc 1 64))
+           (_w (progn (ffi-write-ptr st 0 (ox-fn k 128)) (ffi-write-ptr st 8 sl)
+                      (ffi-write-ptr st 16 ins) (ffi-write-ptr st 24 outs)
+                      (wr-u32 st 32 frames) (wr-u32 st 36 3735928559)
+                      (wr-u32 st 40 1) (wr-u32 st 44 hostile)))
+           (rc (call-c-fn (c-fn (c-ptr) -> i32) (ox-fn 31 0) st))
+           (ok (ffi-read-u32 st 40)) (after (ffi-read-u32 st 52)))
+      (c-free st)
+      (if (fx= ok 0) (progn (print-err "CALLEE_SAVE_CLOBBER") (c-exit 11)) 0)
+      (if (not (fx= after hostile))
+        (progn (print-err (cat "MXCSR_MISMATCH got=" (hex32 after) " want=" (hex32 hostile))) (c-exit 12))
+        0)
+      rc))
+
+  ;; Init and process one fresh kernel, exiting `code` on a nonzero process result.
+  ;; Init's result goes unchecked here exactly where the C driver left it unchecked.
+  (def- xv-run ((k i64) (rate i64) (ins int) (outs int) (frames i64) (code i64)) -> i64 (!io !ffi)
+    (let ((sl (alloc-kslab k)))
+      (ox-init k sl rate 0)
+      (xv-need (ox-proc k sl ins outs frames 0) 0 code)
+      (c-free sl)
+      0))
+
+  ;; Stereo outputs for one fresh kernel, printed as `tag-l` and `tag-r` with `n` samples.
+  (def- xv-stereo ((k i64) (rate i64) (ins int) (o0 int) (o1 int) (frames i64) (code i64)
+                   (tag-l str) (tag-r str) (n i64)) -> i64 (!io !ffi)
+    (with-mem ((outs (ptrs 0 o0 o1)))
+      (xv-run k rate ins outs frames code)
+      (print-mono tag-l o0 n)
+      (print-mono tag-r o1 n)))
+
+  ;; The synthetic ISA-probe negative: AVX|FMA|OSXSAVE and XCR0 pass, AVX2 EBX[5] clear.
+  (def xv-isa-syn-ok () -> bool
+    (let ((ecx1 (fxor 4096 (fxor 134217728 268435456))) (xcr0 6) (ebx7 0) (eax0 7))
+      (and (fx>= eax0 7) (fx= (fxand ecx1 ecx1) ecx1) (fx= (fxand xcr0 6) 6)
+           (not (fx= (fxand ebx7 32) 0)))))
+
+  ;; Biquad8 on slab `sbq`: position rejections, hostile sticky MXCSR on 4-byte-aligned
+  ;; I/O, interleaved parity, and the live partial-bank crossfade.
+  (def xv-biquad ((sbq int) (i0 int) (i1 int) (o0 int) (o1 int) (pin2 int) (pout2 int)) -> i64 (!io !ffi)
+    (with-mem ((pos 2 4) (sbqi (alloc-kslab 0)) ((il-in il-out) 128 4) (bev 6 24))
+      (xv-need (ox-init 0 sbq 48000 0) 0 14)
+      (xv-need (ox-pf 0 sbq) 0 14)
+      (xv-need (ox-pos 0 sbq 0) -2 15)
+      (xv-need (ox-pos 0 sbq (+ pos 1)) -2 16)
+      (xv-need (ox-pos 0 sbq pos) 0 17)
+      (xv-need (ffi-read-u32 pos 0) 0 17)
+      (xv-need (xv-hostile 0 sbq pin2 pout2 64 65505) 0 18)
+      (xv-need (ox-pos 0 sbq pos) 0 19)
+      (xv-need (ffi-read-u32 pos 0) 64 19)
+      (print-mono "W1_L" o0 64)
+      (print-mono "W1_R" o1 64)
+      (ox-init 0 sbqi 48000 0)
+      (interleave il-in (list i0 i1) 0 2 64)
+      (xv-need (ox-proci 0 sbqi il-in il-out 64) 0 20)
+      (xv-need (diff-ilv il-out o0 o1 64) -1 21)
+      (wr-bank6 bev 64 0 0.06745527 0.13491054 0.06745527 -1.1429805 0.4128016)
+      (xv-need (ox-push 0 sbq bev 6 0) 0 32)
+      (xv-need (ox-proc 0 sbq pin2 pout2 64 0) 0 33)
+      (print-mono "W1_XF" o0 16)))
+
+  ;; W2 through W9 on the shared 4-byte-aligned buffers, with W7 and W8 on `v7i`.
+  (def xv-waves ((v7i int) (i0 int) (o0 int) (o1 int) (pin2 int) (pout2 int)) -> i64 (!io !ffi)
+    (with-mem ((p1 (ptrs 0 i0)) (q1 (ptrs 0 o0)) (ssv (alloc-kslab 1)) ((v7o v8o) 160 4)
+               (pv7 (ptrs 0 v7i)) (qv7 (ptrs 0 v7o)) (qv8 (ptrs 0 v8o))
+               (a0 (xv-sig-buf 128 1)) (a1 (xv-sig-buf 128 5)) ((a2 ao0 ao1) 128 4)
+               (pa9 (ptrs 0 a0 a1 a2)) (qa9 (ptrs 0 ao0 ao1)))
+      (ox-init 1 ssv 48000 0)
+      (xv-need (ox-pset 1 ssv 0 0.25 0) 0 22)
+      (xv-need (ox-proc 1 ssv p1 q1 64 0) 0 22)
+      (print-mono "W2_0" o0 64)
+      (xv-stereo 2 48000 0 o0 o1 64 23 "W3_L" "W3_R" 64)
+      (xv-run 3 48000 pin2 pout2 64 24)
+      (print-mono "W5_L" o0 64)
+      (xv-run 4 48000 pin2 pout2 64 25)
+      (print-mono "W6_L" o0 64)
+      (xv-run 5 16000 pv7 qv7 160 26)
+      (print-mono "W7_0" v7o 16)
+      (xv-run 6 16000 pv7 qv8 160 27)
+      (print-mono "W8_0" v8o 16)
+      (fill-f32 a2 0 128 (lambda ((_i i64)) -> f64 1.0))
+      (xv-run 7 16000 pa9 qa9 128 28)
+      (print-mono "W9_S" ao1 16)))
+
+  ;; Phase 2 kernels: RNN-VAD, W10b full, binaural HRTF, multiband comp3, chorus,
+  ;; flanger, and pitch-shift, on the same signals the reference runs.
+  (def xv-phase2 ((v7i int)) -> i64 (!io !ffi)
+    (with-mem ((pv7 (ptrs 0 v7i)) ((r7o f0 f1) 160 4) (qr7 (ptrs 0 r7o))
+               (b0 (xv-sig-buf 128 2)) (b1 (xv-sig-buf 128 9)) ((bo0 bo1) 128 4) (pb1 (ptrs 0 b0)) (pb2 (ptrs 0 b0 b1))
+               (pi0 (xv-sig-buf 256 2)) (pi1 (xv-sig-buf 256 9)) ((po0 po1) 256 4) (pp2 (ptrs 0 pi0 pi1)))
+      (xv-run 8 16000 pv7 qr7 160 40)
+      (print-mono "P2_RNNVAD" r7o 16)
+      (xv-stereo 9 16000 pv7 f0 f1 160 41 "P2_W10B_0" "P2_W10B_1" 16)
+      (xv-stereo 10 48000 pb1 bo0 bo1 128 42 "P2_HRTF_L" "P2_HRTF_R" 16)
+      (xv-stereo 12 48000 pb2 bo0 bo1 128 43 "P2_MB3_L" "P2_MB3_R" 16)
+      (xv-stereo 13 48000 pb2 bo0 bo1 128 44 "P2_CH_L" "P2_CH_R" 16)
+      (xv-stereo 14 48000 pb2 bo0 bo1 128 45 "P2_FL_L" "P2_FL_R" 16)
+      (xv-stereo 11 48000 pp2 po0 po1 256 46 "P2_PV_L" "P2_PV_R" 16)))
+
+  ;; The op-torture kernels. The full ops kernel runs on slab `sops` under a trap-enabled hostile
+  ;; MXCSR (0x8040, every FP exception unmasked plus FTZ and DAZ), and the caller keeps that slab
+  ;; for the region dump that follows the crossfade witnesses.
+  (def xv-ops ((sops int) (i0 int) (o0 int) (o1 int) (pout2 int)) -> i64 (!io !ffi)
+    (with-mem ((p1 (ptrs 0 i0)) (opo 32 4) (qops (xv-chan-ptrs opo 4 8)) (ri 3 4) (pri (ptrs 0 ri))
+               (so 16 4) (co 36 4) (pso (xv-chan-ptrs so 4 4)) (pco (xv-chan-ptrs co 4 9)))
+      (ox-init 15 sops 48000 0)
+      (xv-need (xv-hostile 15 sops p1 qops 1 32832) 0 29)
+      (print-words "OPS_OUT" 1 opo 16 8)
+      (xv-run 16 48000 0 pout2 1 31)
+      (print-mono "OPS_BIF" o0 1)
+      (print-mono "OPS_BIF64" o1 1)
+      (xv-run 17 48000 0 pout2 2 32)
+      (print-mono "OPS_M1A" o0 2)
+      (print-mono "OPS_M1B" o1 2)
+      (wr-u32 ri 0 2143289344)
+      (wr-f32-list ri 1 (list 1.25 10.0))
+      (xv-run 18 48000 pri pout2 3 33)
+      (print-mono "OPS_R1BA" o0 3)
+      (print-mono "OPS_R1BB" o1 3)
+      (xv-run 19 48000 0 pso 1 37)
+      (print-words "OPS_R1B_SEC" 1 so 16 4)
+      (xv-run 20 48000 0 pco 1 38)
+      (print-words "OPS_R1C" 1 co 16 9)))
+
+  ;; Print channels `i..chans-1` of `base`, `n` samples each, as `pfx<i>` lines.
+  (def- xv-chan-lines ((pfx str) (base int) (i i64) (chans i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i chans) 0
+      (progn (print-mono (cat pfx (str i)) (+ base (fx* (fx* i n) 4)) n) (xv-chan-lines pfx base (fx+ i 1) chans n))))
+
+  ;; The R1 soundness witness on NaN/zero/subnormal inputs, the zero-coefficient
+  ;; crossfade, and the gowners event kernel with its counters.
+  (def xv-witnesses () -> i64 (!io !ffi)
+    (with-mem ((sr1s (alloc-kslab 21)) ((x1 x2 xi xo) 6 4) (ro 96 4)
+               (pi1 (ptrs 0 x1)) (pi2 (ptrs 0 x2)) (po (xv-chan-ptrs ro 6 16))
+               (sxfs (alloc-kslab 22)) (xev 2 24) (pxi (ptrs 0 xi)) (pxo (ptrs 0 xo))
+               (sgo (alloc-kslab 23)) (gi 4 4) (go 24 4) (pgi (ptrs 0 gi)) (pgo (xv-chan-ptrs go 4 6)))
+      (ox-init 21 sr1s 48000 0)
+      (wr-u32-list x1 0 (list 2143289344 2147483648 0 4286578688 2139095040 1056964608))
+      (wr-u32-list x2 0 (list 3204448256 1 1065353216 3212836864 1048576000 3196059648))
+      (xv-need (ox-proc 21 sr1s pi1 po 6 0) 0 39)
+      (xv-chan-lines "R1A_" ro 0 16 6)
+      (xv-need (ox-proc 21 sr1s pi2 po 6 0) 0 40)
+      (xv-chan-lines "R1B_" ro 0 16 6)
+      (ox-init 22 sxfs 48000 0)
+      (wr-ev xev 0 3 1 0 2 2 0.0)
+      (wr-ev xev 1 4 2 0 2 0 0.0)
+      (xv-need (ox-push 22 sxfs xev 2 0) 0 41)
+      (xv-need (ox-proc 22 sxfs pxi pxo 6 0) 0 42)
+      (print-mono "XF_SAFE" xo 6)
+      (ox-init 23 sgo 48000 0)
+      (wr-f32-list gi 0 (list 1.0 2.0 3.0 4.0))
+      (xv-need (ox-proc 23 sgo pgi pgo 4 0) 0 43)
+      (xv-chan-lines "GO_EV" go 0 6 4)
+      (xv-go-regs sgo 0)))
+
+  ;; Print the four gowners counters from their certified slab offsets.
+  (def- xv-go-regs ((sgo int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 4) 0
+      (progn (print-mono (cat "REG_gc" (str i)) (+ sgo (ox-off (fx+ 9 i))) 1) (xv-go-regs sgo (fx+ i 1)))))
+
+  ;; Dump the ops slab regions the runner compares against the reference state.
+  (def xv-regs ((sops int)) -> i64 (!io !ffi)
+    (print-mono "REG_o32" (+ sops (ox-off 1)) 26)
+    (print-words "REG_o64" 3 (+ sops (ox-off 2)) 8 4)
+    (let (((sb !strbuf) (push-regions! (strbuf-push-str! (strbuf-new 90) "REG_d") sops
+                          '((3 3 1) (3 4 1) (3 5 1) (3 6 1) (1 7 1) (1 8 1)))))
+      (print (strbuf-to-str sb))
+      0)))

@@ -1,0 +1,178 @@
+;;; tests/audio_rt/compiler/oracle_x64_ops.aln -- Gain-mix ABI and full-ops sections of the C11 oracle in ../oracle_x64_driver.aln.
+
+(module compiler.oracle_x64_ops
+  (import compiler.oracle_x64_abi :only (ox-meta ox-init ox-pset ox-bset ox-push ox-proc ox-tset ox-pf ox-pos ox-proci
+      chk to-fx ox-off zeros? total every? with-mem alloc-kslab ptrs))
+  (import compiler.oracle_x64_words :only (wr-u32 wr-ev wr-bank6 wr-f32-list wr-u32-list wr-f64-list push-words!
+      print-pairs eq-u32 eq-ilv eq-words eq-regions fill-f32 interleave push-regions!))
+  (export test-gain-mix test-full-ops)
+
+  ;; ---- Section 1: gain_mix fused & unfused ABI + hostile MXCSR + interleaved/in-place parity ----
+
+  ;; Verify `adsp_gm_f` metadata, error exits, and snapshot invariance under hostile MXCSR.
+  (def- gm-part1 ((sf int) (snap int) (su int) (ssz i64)) -> i64 (!io !ffi)
+    (with-mem ((posp 1 8) (ev 1 24) (sent 2 4) (sout (ptrs 0 sent (+ sent 4))))
+      (wr-u32 posp 0 99)
+      (wr-ev ev 0 1 2 0 0 0 1.0)
+      (wr-u32-list sent 0 (list 305419896 591751049))
+      (total
+        (chk (and (= (ox-meta 0 0) 1) (= (ox-meta 0 1) (ox-off 0)) (= (ox-meta 0 2) (ox-off 1)) (= (ox-meta 0 3) (ox-off 2))
+                  (= (ox-meta 0 4) 128) (= (ox-meta 0 5) 4) (= (ox-meta 0 6) 2) (= (ox-meta 0 7) 0) (= (ox-meta 0 8) 64))
+             "gm_f meta")
+        (chk (and (fx= (ox-init 0 0 48000 0) -1) (fx= (ox-init 0 (+ sf 1) 48000 0) -1)
+                  (fx= (ox-init 0 sf 12345 0) -2) (fx= (ox-pos 0 sf posp) -1)
+                  (fx= (ox-pf 0 sf) -1) (fx= (ox-pset 0 sf 0 1.0 0) -1)) "gm_f pre-init")
+        (chk (and (zeros? (ox-init 0 sf 48000 0) (ox-init 1 su 48000 0) (ox-pf 0 sf)) (fx= (ox-pos 0 sf 0) -2)
+                  (fx= (ox-pos 0 sf (+ posp 1)) -2) (zeros? (ox-pos 0 sf posp) (ffi-read-u32 posp 0))) "gm init/pos")
+        (progn
+          (c-memcpy snap sf ssz)
+          (chk (every? (fx= (ox-init 0 sf 12345 1) -2) (zeros? (c-memcmp snap sf ssz))
+                       (fx= (ox-pset 0 sf 99 1.0 1) -2) (zeros? (c-memcmp snap sf ssz))
+                       (fx= (ox-push 0 sf ev 1 1) -4) (zeros? (c-memcmp snap sf ssz))) "gm hostile reject invariance"))
+        (chk (every? (zeros? (ox-proc 0 sf 0 0 0 0)) (zeros? (ox-proci 0 sf 0 0 0))) "gm frames=0")
+        (chk (and (fx= (ox-proc 0 sf 0 sout 129 1) -2) (fx= (ffi-read-u32 sent 0) 305419896)
+                  (= (ffi-read-u64 sf (ox-off 3)) 1)) "gm 129-frame reject")
+        (chk (and (fx= (ox-proc 0 sf 0 sout 1 0) -2) (fx= (ffi-read-u32 sent 0) 305419896)
+                  (= (ffi-read-u64 sf (ox-off 3)) 2)) "gm null-in reject"))))
+
+  ;; Verify FMA midpoint, NaN canon, -0.0, subnormal, interleaved, and in-place parity for `gm_f`/`gm_u`.
+  (def- gm-part2 ((sf int) (su int)) -> i64 (!io !ffi)
+    (with-mem (((sf2 sf3) (alloc-kslab 0))
+               ((in0 in1 in2 in3 of0 of1 ou0 ou1 ip0 ip1) 4 4) (iin 16 4) (iout 8 4)
+               (ins (ptrs 0 in0 in1 in2 in3)) (outf (ptrs 0 of0 of1)) (outu (ptrs 0 ou0 ou1))
+               (ipin (ptrs 0 ip0 ip1 in2 in3)) (ipout (ptrs 0 ip0 ip1)))
+      (wr-u32-list in0 0 (list 1065353217 2141266757 2147483648 1))
+      (wr-f32-list in1 0 (list 0.25 -0.5 1.0 -2.0))
+      (wr-u32-list in2 0 (list 2147483649 0 2147483648 0))
+      (wr-f32-list in3 0 (list 0.5 0.25 -0.75 1.25))
+      (let ((fails
+              (total
+                (chk (and (zeros? (ox-pset 0 sf 0 1.5 1) (ox-pset 0 sf 1 1.0 0) (ox-pset 1 su 0 1.5 0) (ox-pset 1 su 1 1.0 0)
+                                  (ox-proc 0 sf ins outf 4 1) (ox-proc 1 su ins outu 4 0))
+                          (fx= (ffi-read-u32 of0 0) 1069547521) (fx= (ffi-read-u32 ou0 0) 1069547522)
+                          (fx= (ffi-read-u32 of0 4) 2143289344) (fx= (ffi-read-u32 of0 8) 2147483648)
+                          (fx= (ffi-read-u32 of0 12) 2)) "gm FMA midpoint/NaN/subnormal")
+                ;; Copy the inputs only now, so a planar kernel that wrote to them breaks this parity.
+                (progn
+                  (interleave iin (list in0 in1 in2 in3) 0 4 4)
+                  (c-memcpy ip0 in0 16)
+                  (c-memcpy ip1 in1 16)
+                  (chk (and (zeros? (ox-init 0 sf2 48000 0) (ox-init 0 sf3 48000 0) (ox-pset 0 sf2 0 1.5 0) (ox-pset 0 sf2 1 1.0 0)
+                                    (ox-pset 0 sf3 0 1.5 0) (ox-pset 0 sf3 1 1.0 0)
+                                    (ox-proci 0 sf2 iin iout 4) (ox-proc 0 sf3 ipin ipout 4 0))
+                            (eq-ilv iout of0 of1 4) (eq-u32 ip0 of0 4) (eq-u32 ip1 of1 4)) "gm interleaved/in-place parity")))))
+        (print-pairs "GM_F" of0 of1 4)
+        (print-pairs "GM_U" ou0 ou1 4)
+        fails)))
+
+  ;; Run full `test_gain_mix` suite.
+  (def test-gain-mix () -> i64 (!io !ffi)
+    (let ((ssz (to-fx (ox-meta 0 2))))
+      (with-mem ((sf (alloc-kslab 0)) (snap 1 ssz) (su (alloc-kslab 1)))
+        (let ((e1 (fx+ (chk (and (not (= sf 0)) (not (= snap 0)) (not (= su 0))) "alloc gm slabs") (gm-part1 sf snap su ssz))))
+          (if (fx= e1 0) (gm-part2 sf su) (fx+ e1 1))))))
+
+  ;; Dump `OPS_OUT` and `OPS_PERSIST` lines matching `c11_oracle_test.aln` golden format.
+  (def- dump-ops-state ((sl int) (o0 int) (o1 int)) -> i64 (!io !ffi)
+    (print-pairs "OPS_OUT" o0 o1 16)
+    (let* (((sb !strbuf) (push-regions! (strbuf-push-str! (strbuf-new 1024) "OPS_PERSIST") sl
+                           '((0 5 4) (2 6 2) (1 7 4) (3 8 2) (4 9 8) (0 10 4) (0 11 1) (1 12 1) (0 13 2) (2 14 1)
+                             (0 15 6) (0 16 5) (0 17 5) (0 18 5) (0 19 5) (0 20 4) (3 21 5))))
+           ((sb !strbuf) (push-words! sb 1 sl (ox-off 22) 4 (ox-off 23)))
+           ((sb !strbuf) (push-words! (push-words! sb 1 sl 128 4 1) 1 sl 256 4 2)))
+      (print (strbuf-to-str sb))
+      0))
+
+  ;; Compare full persistent `adsp_ops` slab state between whole and split runs.
+  (def- compare-ops-persist ((a int) (b int)) -> i64 (!io !ffi)
+    (chk (and (eq-regions a b '((0 5 4) (2 6 2) (1 7 4) (3 8 2) (4 9 8) (0 10 4) (0 11 1) (1 12 1) (0 16 5) (0 20 4)))
+              (eq-words 1 a b (ox-off 22) (ox-off 23))
+              (fx= (ffi-read-u32 a 260) (ffi-read-u32 b 260)))
+         "ops split persist mismatch"))
+
+  ;; Initialize `adsp_ops` slab with tables 0/1 and verified bank setup (incl. hostile rejections).
+  (def- setup-ops-common ((sl int) (snap int) (ssz i64)) -> i64 (!io !ffi)
+    (with-mem ((td 4 4) (t256 256 4) ((bmag btri bgood) 5 8))
+      (wr-f32-list td 0 (list 0.25 0.5 0.75 1.0))
+      (fill-f32 t256 0 256 (lambda ((i i64)) -> f64 (f64* (f64 i) 0.00390625)))
+      (wr-f64-list bmag 0 (list 3.4028234663852886e38 0.0 0.0 0.0 0.0))
+      (wr-f64-list btri 0 (list 1.0 0.0 0.0 1.8 0.5))
+      (wr-f64-list bgood 0 (list 0.5 0.25 -0.125 0.1 -0.2))
+      (total
+        (chk (zeros? (ox-init 2 sl 48000 0) (ox-pf 2 sl)) "ops init/pf")
+        (progn (c-memcpy snap sl ssz)
+               (chk (every? (fx= (ox-tset 2 sl 0 td 3) -2) (zeros? (c-memcmp snap sl ssz))
+                            (zeros? (ox-tset 2 sl 0 td 4)) (zeros? (ox-tset 2 sl 1 t256 256))) "ops tables"))
+        (progn (c-memcpy snap sl ssz)
+               (chk (every? (fx= (ox-bset 2 sl 0 bmag 5 1) -5) (zeros? (c-memcmp snap sl ssz))
+                            (fx= (ox-bset 2 sl 0 btri 5 0) -5) (zeros? (c-memcmp snap sl ssz)) (zeros? (ox-bset 2 sl 0 bgood 5 1)))
+                    "ops banks")))))
+
+  ;; Fill 32 ring slots on `s-full` to verify `ADSP_ERR_FULL` and byte-snapshot invariance.
+  (def- fill-ring-32 ((s-full int) (ev int) (i i64)) -> bool (!io !ffi)
+    (if (fx>= i 32) t
+      (progn (wr-ev ev 0 1 0 0 i 0 1.0)
+             (if (fx= (ox-push 2 s-full ev 1 0) 0) (fill-ring-32 s-full ev (fx+ i 1)) nil))))
+
+  ;; Populate the 16-frame `ops` test inputs `in0` and `in1`.
+  (def- fill-ops-inputs ((in0 int) (in1 int)) -> i64 !ffi
+    (wr-u32-list in0 0 (list 1065353217 2141192193 2139095040 2147483648 1))
+    (wr-f32-list in0 5 (list 0.5 -1.25 2.0 -0.75 0.125 3.5 -0.25 1.0 -0.5 0.25 -0.125))
+    (wr-u32-list in1 0 (list 2147483649 1065353216 3212836864 2147483648))
+    (wr-f32-list in1 4 (list 0.25 -0.5 0.75 -1.5 1.0 -0.25 0.5 2.0 -0.25 0.75 -1.0 0.5)))
+
+  ;; Run full-ops scenario 2 (wraparound + corrupt slot + noFit across 12+4 frames) and dump state.
+  (def- ops-main-scenario ((sl int) (snap int) (ssz i64) (in0 int) (in1 int)) -> i64 (!io !ffi)
+    (with-mem ((ev6 6 24) ((mo0 mo1) 16 4) (mi1 (ptrs 0 in0 in1)) (mo1p (ptrs 0 mo0 mo1))
+               (mi2 (ptrs 48 in0 in1)) (mo2p (ptrs 48 mo0 mo1)))
+      (let ((e0 (setup-ops-common sl snap ssz)))
+        (wr-u32 sl 128 4294967293)
+        (wr-u32 sl 256 4294967293)
+        (wr-u32 sl 260 4294967293)
+        (wr-ev ev6 0 1 0 1 4294967294 0 0.5)
+        (wr-ev ev6 1 2 1 0 4294967295 3 0.0)
+        (wr-ev ev6 2 1 2 0 4294967295 0 1.5)
+        (wr-ev ev6 3 1 2 2 4294967295 0 0.25)
+        (let* ((r1 (ox-push 2 sl ev6 4 0))
+               (cp (ffi-read-u32 sl 128))
+               ;; Publish one corrupt record between the valid pushes.
+               (_ (wr-ev (+ sl (ox-off 4)) (fxand cp 31) 99 9 0 0 0 0.0))
+               (_ (wr-u32 sl 128 (fxand (fx+ cp 1) 4294967295)))
+               (_ (wr-bank6 ev6 4294967292 0 1.0 0.0 0.0 0.0 1.5))
+               (r2 (ox-push 2 sl ev6 6 0))
+               (_ (wr-bank6 ev6 6 0 0.75 0.125 -0.0625 -0.1 0.2))
+               (e1 (chk (every? (zeros? r1 r2) (zeros? (ox-push 2 sl ev6 6 0)) (zeros? (ox-proc 2 sl mi1 mo1p 12 0))
+                                (zeros? (ox-proc 2 sl mi2 mo2p 4 0))) "ops main 12+4")))
+          (dump-ops-state sl mo0 mo1)
+          (fx+ e0 e1)))))
+
+  ;; Run full-ops split invariance check (`12` vs `5 + 7`).
+  (def- ops-split-scenario ((sw int) (ss int) (snap int) (ssz i64) (in0 int) (in1 int)) -> i64 (!io !ffi)
+    (with-mem ((ev6 6 24) ((wo0 wo1 so0 so1) 12 4) (wi (ptrs 0 in0 in1)) (wo (ptrs 0 wo0 wo1)) (si2 (ptrs 20 in0 in1))
+               (so1p (ptrs 0 so0 so1)) (so2p (ptrs 20 so0 so1)))
+      (let ((e0 (fx+ (setup-ops-common sw snap ssz) (setup-ops-common ss snap ssz))))
+        (wr-ev ev6 0 2 1 0 2 3 0.0)
+        (wr-ev ev6 1 1 2 0 2 0 1.25)
+        (wr-ev ev6 2 1 2 2 2 0 0.5)
+        (let ((p1 (every? (zeros? (ox-push 2 sw ev6 3 0)) (zeros? (ox-push 2 ss ev6 3 0)))))
+          (wr-bank6 ev6 8 0 0.75 0.125 -0.0625 -0.1 0.2)
+          (total e0
+            (chk (every? p1 (zeros? (ox-push 2 sw ev6 6 0)) (zeros? (ox-push 2 ss ev6 6 0)) (zeros? (ox-proc 2 sw wi wo 12 0))
+                         (zeros? (ox-proc 2 ss wi so1p 5 0)) (zeros? (ox-proc 2 ss si2 so2p 7 0))
+                         (eq-u32 wo0 so0 12) (eq-u32 wo1 so1 12)) "ops split 12 vs 5+7")
+            (compare-ops-persist sw ss))))))
+
+  ;; Run full `test_full_ops` suite.
+  (def test-full-ops () -> i64 (!io !ffi)
+    (let ((ssz (to-fx (ox-meta 2 2))))
+      (with-mem (((sm sf sw ss) (alloc-kslab 2)) (snap 1 ssz)
+                 (ev 1 24) ((in0 in1) 16 4))
+        (fill-ops-inputs in0 in1)
+        (total
+          (chk (and (not (= sm 0)) (not (= sf 0)) (not (= sw 0)) (not (= ss 0)) (not (= snap 0))
+                    (zeros? (ox-init 2 sf 48000 0)) (fill-ring-32 sf ev 0)) "ops full init")
+          (progn (c-memcpy snap sf ssz)
+                 (wr-ev ev 0 1 0 0 32 0 1.0)
+                 (chk (and (fx= (ox-push 2 sf ev 1 0) -3) (zeros? (c-memcmp snap sf ssz))) "ops ring full"))
+          (ops-main-scenario sm snap ssz in0 in1)
+          (ops-split-scenario sw ss snap ssz in0 in1))))))
