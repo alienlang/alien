@@ -458,6 +458,136 @@
 (def- tombs ((from i64) (n i64)) -> (list sy/SyncRow)
   (f/tabulate from (fx+ from (fx- n 1)) (lambda ((pk i64)) -> sy/SyncRow (f/gran-dead pk (rg/make-regver (fxshl 1000 16) 7777)))))
 
+;; Encode a byte as lowercase hex digits.
+(def- hex-digit ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Convert raw bytes to lowercase hex text (tail-recursive).
+(def- to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (char-code-at s i)))
+      (to-hex-loop s (fx+ i 1) n
+                   (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fx/ b 16))) (hex-digit (fxmod b 16)))))))
+
+;; Return lowercase hex for raw bytes s.
+(def- to-hex ((s str)) -> str (to-hex-loop s 0 (len s) (strbuf-new (fx* 2 (len s)))))
+
+;; Value of a lowercase hex digit.
+(def- hex-val ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decode lowercase hex text into raw bytes (tail-recursive).
+(def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (char-code-at h i)))
+                                                         (hex-val (char-code-at h (fx+ i 1))))))))
+
+;; Return raw bytes for lowercase hex text h.
+(def- unhex ((h str)) -> str (unhex-loop h 0 (len h) (strbuf-new (fx/ (len h) 2))))
+
+;; Overwrite the 4-byte little-endian u32 at offset off.
+(def- put-u32-at ((raw str) (off i64) (v i64)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! (strbuf-new (len raw)) (sub raw 0 off)) v)
+                                  (sub raw (fx+ off 4) (len raw)))))
+
+;; Assemble an ADSM v2 frame directly from two pre-encoded ADMC chunk payloads.
+(def- wrap-adsm-v2 ((pt i64) (admw str) (c1 str) (c2 str)) -> str
+  (let* ((tot (fx+ 24 (fx+ (len admw) (fx+ 8 (fx+ (len c1) (len c2))))))
+         ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) "ADSM") 2))
+         ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s0 pt) (len admw)) 2)
+                                         admw))
+         ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! s1 (len c1)) c1)
+                                                          (len c2))
+                                         c2)))
+    (strbuf-to-str s2)))
+
+;; True iff two (tid . SyncRow) lists match element-for-element in exact wire order (tail-recursive).
+(def- pair-rows-eq-p ((got (list (pair i64 sy/SyncRow))) (want (list (pair i64 sy/SyncRow)))) -> bool
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) nil)
+    ((equal (car got) (car want)) (pair-rows-eq-p (cdr got) (cdr want)))
+    (t nil)))
+
+;; Table-1 cell tombstone and table-2 row tombstone fixtures with deterministic version stamps.
+(def- cell-tomb ((pk i64)) -> (pair i64 sy/SyncRow)
+  (cons 1 (f/cell-row pk (rg/make-regver (fxshl 1000 16) 7777) (rg/LiveDeleted) (map))))
+(def- gran-pair ((pk i64)) -> (pair i64 sy/SyncRow)
+  (cons 2 (f/gran-dead pk (rg/make-regver (fxshl 1000 16) 7777))))
+
+;; Golden 2-chunk ADSM v2 payload (pt=5000, admw="", chunk1=[t1:10,t2:20], chunk2=[t1:11,t2:21]).
+(def- golden-adsm-v2-2chunk () -> str
+  (unhex (cat "4144534d02000000881300000000000000000000020000008a00000041444d43"
+              "010100000100000000000000a8d37ed792ee3aef44b6488c644a6a9c3a73b95a"
+              "55c962e8baad89d1b5a3f1280100000000000000010000000000000002000601"
+              "0000000100010a000000000000000000e80300000000611e0000000000000100"
+              "00060200000001000214000000000000000000e80300000000611e0000000000"
+              "0000512a47a38a00000041444d43010100000100000000000000a8d37ed792ee"
+              "3aef44b6488c644a6a9c3a73b95a55c962e8baad89d1b5a3f128010000000000"
+              "00000100000000000000020006010000000100010b000000000000000000e803"
+              "00000000611e0000000000000100000602000000010002150000000000000000"
+              "00e80300000000611e000000000000009745c8f8")))
+
+;; Verify exact row ordering, golden 2-chunk bytes, and unknown version (0 and 3) rejection for ADSM and ADRG.
+(def- g-sync-persist-order-and-versions ((fp str) (adsm4200 str) (adsm-pairs (list (pair i64 sy/SyncRow)))
+                                         (adrg4200 str) (adrg-pairs (list (pair i64 sy/SyncRow)))) -> bool
+  (let* ((v1-pairs (list (cell-tomb 10) (cell-tomb 11) (gran-pair 20) (cell-tomb 12) (gran-pair 21) (gran-pair 22)))
+         (v1-enc (f/must "ADSM v1" (sp/adsm-encode 5000 "" v1-pairs fp)))
+         (c1-rows (append (list (cell-tomb 10) (cell-tomb 11))
+                          (append (f/map-list (lambda ((r sy/SyncRow)) -> (pair i64 sy/SyncRow) (cons 2 r))
+                                              (tombs 100 3997))
+                                  (list (cell-tomb 12)))))
+         (c2-rows (list (cell-tomb 13) (gran-pair 200)))
+         (mixed (append c1-rows c2-rows))
+         (mixed-enc (f/must "ADSM mixed" (sp/adsm-encode 5000 "ab" mixed fp)))
+         (c1-v1 (f/must "chunk1" (sp/adsm-encode 5000 "" c1-rows fp)))
+         (c2-v1 (f/must "chunk2" (sp/adsm-encode 5000 "" c2-rows fp)))
+         (rebuilt (wrap-adsm-v2 5000 "ab" (sub c1-v1 24 (len c1-v1)) (sub c2-v1 24 (len c2-v1))))
+         (tiny-want (list (cell-tomb 10) (gran-pair 20) (cell-tomb 11) (gran-pair 21)))
+         (tiny-dec (f/must "golden 2-chunk decode" (sp/adsm-decode (golden-adsm-v2-2chunk))))
+         (tiny-enc (wrap-adsm-v2 5000 ""
+                                 (sub (f/must "tc1" (sp/adsm-encode 5000 "" (list (cell-tomb 10) (gran-pair 20)) fp)) 24 162)
+                                 (sub (f/must "tc2" (sp/adsm-encode 5000 "" (list (cell-tomb 11) (gran-pair 21)) fp)) 24 162)))
+         (adrg-v1 (put-u32-at (sub adrg4200 0 32) 4 1))
+         (adsm-bad-ref (sp/adsm-decode "ADSM"))
+         (adrg-bad-ref (sp/adrg-decode "ADRG")))
+    (and (f/chk "ADSM 4200 exact order" (pair-rows-eq-p (sp/syncmergeframe-rows (f/must "ADSM d" (sp/adsm-decode adsm4200))) adsm-pairs))
+         (f/chk "ADRG 4200 exact order" (pair-rows-eq-p (sp/regckptpayload-rows (f/must "ADRG d" (sp/adrg-decode adrg4200))) adrg-pairs))
+         (f/want "ADSM 4200 len" 109386 (len adsm4200))
+         (f/want "ADSM 4200 chunks" 2 (bytes-u32-at adsm4200 20))
+         (f/chk "ADSM 4200 sha256"
+                (equal (to-hex (sha256 adsm4200)) "1e5128e66a5570a465232362e09f280a9a0d989a0f0963822abbeeb05930fca3"))
+         (f/want "ADRG 4200 len" 109394 (len adrg4200))
+         (f/want "ADRG 4200 chunks" 2 (bytes-u32-at adrg4200 12))
+         (f/chk "ADRG 4200 sha256"
+                (equal (to-hex (sha256 adrg4200)) "a2ac8c825dbfb0ebd1c0518dbb4dce74ac0a1975bd8d53f86d4d6ca3f16d514a"))
+         (f/want "ADSM v1 version" 1 (bytes-u32-at v1-enc 4))
+         (f/chk "ADSM v1 interleaved order"
+                (pair-rows-eq-p (sp/syncmergeframe-rows (f/must "ADSM v1 d" (sp/adsm-decode v1-enc))) v1-pairs))
+         (f/want "ADSM mixed v2 chunks" 2 (bytes-u32-at mixed-enc 20))
+         (f/want "ADSM mixed v2 len" 104269 (len mixed-enc))
+         (f/chk "ADSM mixed v2 exact framing bytes" (equal mixed-enc rebuilt))
+         (f/chk "ADSM mixed v2 sha256"
+                (equal (to-hex (sha256 mixed-enc)) "2b09437a675104d9f5061b1d618e53ebacfda5d864c8335935a2a6510a3087a3"))
+         (f/chk "ADSM mixed v2 exact order"
+                (pair-rows-eq-p (sp/syncmergeframe-rows (f/must "ADSM mixed d" (sp/adsm-decode mixed-enc))) mixed))
+         (f/chk "golden 2-chunk exact bytes" (equal tiny-enc (golden-adsm-v2-2chunk)))
+         (f/chk "golden 2-chunk exact order" (pair-rows-eq-p (sp/syncmergeframe-rows tiny-dec) tiny-want))
+         (f/chk "ADSM v2 version 0 rejected as SpBadPayload"
+                (let ((r (sp/adsm-decode (put-u32-at adsm4200 4 0)))) (and (res/err-p r) (equal r adsm-bad-ref))))
+         (f/chk "ADSM v2 version 3 rejected as SpBadPayload"
+                (let ((r (sp/adsm-decode (put-u32-at adsm4200 4 3)))) (and (res/err-p r) (equal r adsm-bad-ref))))
+         (f/chk "ADSM v1 version 0 rejected as SpBadPayload"
+                (let ((r (sp/adsm-decode (put-u32-at v1-enc 4 0)))) (and (res/err-p r) (equal r adsm-bad-ref))))
+         (f/chk "ADSM v1 version 3 rejected as SpBadPayload"
+                (let ((r (sp/adsm-decode (put-u32-at v1-enc 4 3)))) (and (res/err-p r) (equal r adsm-bad-ref))))
+         (f/chk "ADRG v2 version 0 rejected as SpBadPayload"
+                (let ((r (sp/adrg-decode (put-u32-at adrg4200 4 0)))) (and (res/err-p r) (equal r adrg-bad-ref))))
+         (f/chk "ADRG v2 version 3 rejected as SpBadPayload"
+                (let ((r (sp/adrg-decode (put-u32-at adrg4200 4 3)))) (and (res/err-p r) (equal r adrg-bad-ref))))
+         (f/chk "ADRG v1 version 0 rejected as SpBadPayload"
+                (let ((r (sp/adrg-decode (put-u32-at adrg-v1 4 0)))) (and (res/err-p r) (equal r adrg-bad-ref))))
+         (f/chk "ADRG v1 version 3 rejected as SpBadPayload"
+                (let ((r (sp/adrg-decode (put-u32-at adrg-v1 4 3)))) (and (res/err-p r) (equal r adrg-bad-ref)))))))
+
 ;; Group 8: a stamp at the end of the clock is refused from a peer but accepted from the own log, a flood of delete markers
 ;; stops at the byte budget, and ADSM and ADRG version 2 hold more than 4,096 rows and refuse nonzero padding.
 (def- g-hardening () -> bool
@@ -466,7 +596,9 @@
          (flood (sy/sync-respond-budget a (sy/make-syncreq (hdr a) (list (sy/ReqPush 2 (tombs 100000 200)))) 5000 100 4096))
          (pairs (f/map-list (lambda ((r sy/SyncRow)) -> (pair i64 sy/SyncRow) (cons 2 r)) (tombs 200000 4200)))
          (adsm (f/must "ADSM" (sp/adsm-encode 5000 "" pairs (sy/syncreplica-schema-fp a))))
-         (big (sy/syncmergeresult-replica (f/must "merge" (sy/sync-replica-merge-rows a 2 (tombs 100000 4200) 5000))))
+         (adrg-src (tombs 100000 4200))
+         (adrg-pairs (f/map-list (lambda ((r sy/SyncRow)) -> (pair i64 sy/SyncRow) (cons 2 r)) adrg-src))
+         (big (sy/syncmergeresult-replica (f/must "merge" (sy/sync-replica-merge-rows a 2 adrg-src 5000))))
          (adrg (f/must "ADRG" (sp/adrg-encode big))))
     (and (f/want "last stamp from a peer" 7 (status late)) (f/chk "it changes nothing" (not (sy/respondresult-changed late)))
          (f/chk "last millisecond from the own log"
@@ -478,6 +610,7 @@
          (f/want "ADSM rows" 4200 (len (sp/syncmergeframe-rows (f/must "ADSM decode" (sp/adsm-decode adsm)))))
          (f/want "ADRG version" 2 (bytes-u32-at adrg 4))
          (f/want "ADRG rows" 4200 (len (sp/regckptpayload-rows (f/must "ADRG decode" (sp/adrg-decode adrg)))))
+         (g-sync-persist-order-and-versions (sy/syncreplica-schema-fp a) adsm pairs adrg adrg-pairs)
          (f/chk "nonzero ADRG padding"
                 (res/err-p (sp/adrg-decode (cat (sub adrg 0 9) (bytes-byte 255) (sub adrg 10 (len adrg)))))))))
 

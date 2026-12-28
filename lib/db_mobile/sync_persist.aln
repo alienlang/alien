@@ -66,50 +66,49 @@
       (let ((gid (sg/read-u60 raw 8)))
         (if (fx< gid 1) (sp-err (SpBadPayload)) (res/Ok (make-groupframepayload gid))))))
 
-  ;; Group (tid . SyncRow) pairs into batched ReqPush items (at most 1 item per table per run, never hitting 4,096).
+  ;; Build ordered ReqPush items directly from the reversed chunk, grouping adjacent rows of the same table.
   (def- pairs-to-push-items ((ps (list (pair i64 sy/SyncRow))) (cur-tid i64) (cur-rs (list sy/SyncRow))
                              (acc (list sy/SyncReqItem))) -> (list sy/SyncReqItem)
     (if (null ps)
-      (reverse (if (null cur-rs) acc (cons (sy/ReqPush cur-tid (reverse cur-rs)) acc)))
+      (cons (sy/ReqPush cur-tid cur-rs) acc)
       (let* ((p (car ps)) (tid (car p)) (r (cdr p)))
-        (if (and (not (null cur-rs)) (fx= tid cur-tid))
+        (if (fx= tid cur-tid)
           (pairs-to-push-items (cdr ps) cur-tid (cons r cur-rs) acc)
           (pairs-to-push-items (cdr ps) tid (list r)
-                               (if (null cur-rs) acc (cons (sy/ReqPush cur-tid (reverse cur-rs)) acc)))))))
+                               (cons (sy/ReqPush cur-tid cur-rs) acc))))))
 
   ;; Flatten ReqPush items back into (tid . SyncRow) pairs (100% tail-recursive).
   (def- push-rows-loop ((tid i64) (rs (list sy/SyncRow)) (acc (list (pair i64 sy/SyncRow))))
       -> (list (pair i64 sy/SyncRow))
     (if (null rs) acc (push-rows-loop tid (cdr rs) (cons (cons tid (car rs)) acc))))
 
-  ;; Extract all (tid . SyncRow) pairs from decoded SyncReqItems (100% tail-recursive).
+  ;; Prepend decoded push rows in reverse order to the accumulator shared by all chunks.
   (def- items-to-pairs ((its (list sy/SyncReqItem)) (acc (list (pair i64 sy/SyncRow))))
       -> (res/Result (list (pair i64 sy/SyncRow)) SyncPersistErr)
-    (if (null its) (res/Ok (reverse acc))
+    (if (null its) (res/Ok acc)
       (match (car its)
         ((sy/ReqPush tid rs) (items-to-pairs (cdr its) (push-rows-loop tid rs acc)))
         (_ (res/Err (SpBadPayload))))))
 
-  ;; Encode one bounded batch of (tid . SyncRow) pairs as an ADMC request payload (empty string if no rows).
+  ;; Encode one nonempty reversed batch of (tid . SyncRow) pairs as an ADMC request payload.
   (def- encode-rows-admc ((rows (list (pair i64 sy/SyncRow))) (schema-fp str)) -> (res/Result str SyncPersistErr)
-    (let ((items (pairs-to-push-items rows 0 nil nil)))
-      (if (null items) (res/Ok "")
-        (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1) items))
-          ((res/Err _) (res/Err (SpBadPayload)))
-          ((res/Ok b) (res/Ok b))))))
+    (let* ((p (car rows)) (items (pairs-to-push-items (cdr rows) (car p) (list (cdr p)) nil)))
+      (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1) items))
+        ((res/Err _) (res/Err (SpBadPayload)))
+        ((res/Ok b) (res/Ok b)))))
 
-  ;; Partition rows into bounded ADMC request chunks (<= SP-CHUNK-MAX-ROWS and <= SP-CHUNK-MAX-BYTES each).
+  ;; Flush each bounded chunk in one place, keeping the pending list in reverse input order.
   (def- split-row-chunks ((rows (list (pair i64 sy/SyncRow))) (schema-fp str) (cur (list (pair i64 sy/SyncRow)))
                           (cur-n i64) (cur-b i64) (acc (list str))) -> (res/Result (list str) SyncPersistErr)
-    (if (null rows)
-      (if (null cur) (res/Ok (reverse acc))
-        (match (encode-rows-admc (reverse cur) schema-fp) ((res/Err e) (res/Err e)) ((res/Ok b) (res/Ok (reverse (cons b acc))))))
-      (let* ((p (car rows)) (rb (sy/sync-row-est-bytes (cdr p))))
-        (if (and (not (null cur)) (or (fx>= cur-n (SP-CHUNK-MAX-ROWS)) (fx> (fx+ cur-b rb) (SP-CHUNK-MAX-BYTES))))
-          (match (encode-rows-admc (reverse cur) schema-fp)
-            ((res/Err e) (res/Err e))
-            ((res/Ok b) (split-row-chunks (cdr rows) schema-fp (list p) 1 rb (cons b acc))))
-          (split-row-chunks (cdr rows) schema-fp (cons p cur) (fx+ cur-n 1) (fx+ cur-b rb) acc)))))
+    (let* ((done (null rows)) (rb (if done 0 (sy/sync-row-est-bytes (cdr (car rows))))))
+      (cond
+        ((and (null cur) done) (res/Ok (reverse acc)))
+        ((and (not (null cur)) (or done (fx>= cur-n (SP-CHUNK-MAX-ROWS)) (fx> (fx+ cur-b rb) (SP-CHUNK-MAX-BYTES))))
+         (match (encode-rows-admc cur schema-fp)
+           ((res/Err e) (res/Err e))
+           ((res/Ok b) (if done (res/Ok (reverse (cons b acc)))
+                          (split-row-chunks (cdr rows) schema-fp (list (car rows)) 1 rb (cons b acc))))))
+        (t (split-row-chunks (cdr rows) schema-fp (cons (car rows) cur) (fx+ cur-n 1) (fx+ cur-b rb) acc)))))
 
   ;; Sum encoded chunk bytes including 4-byte length prefix per chunk.
   (def- sum-chunk-bytes ((cs (list str)) (acc i64)) -> i64
@@ -129,9 +128,9 @@
              (match (syc/admc-decode-req (sub raw (fx+ off 4) nxt))
                ((res/Err _) (res/Err (SpBadPayload)))
                ((res/Ok req)
-                (match (items-to-pairs (sy/syncreq-items req) nil)
+                (match (items-to-pairs (sy/syncreq-items req) acc)
                   ((res/Err e) (res/Err e))
-                  ((res/Ok ps) (decode-chunks-u32 raw nxt end (fx- rem 1) (sl/dbm-rev-append ps acc)))))))))))
+                  ((res/Ok ps) (decode-chunks-u32 raw nxt end (fx- rem 1) ps))))))))))
 
   ;; Shared ADMC single-or-chunked row decoder used by both adsm-decode (v1/v2) and adrg-decode (v1/v2).
   (def- dec-admc-r ((raw str) (off i64) (end i64) (cfield i64) (is-v2 bool) (max-chunks i64))
@@ -144,7 +143,10 @@
       ((fx= cfield 0) (res/Ok nil))
       (t (match (syc/admc-decode-req (sub raw off end))
            ((res/Err _) (sp-err (SpBadPayload)))
-           ((res/Ok req) (items-to-pairs (sy/syncreq-items req) nil))))))
+           ((res/Ok req)
+            (match (items-to-pairs (sy/syncreq-items req) nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ps) (res/Ok (reverse ps)))))))))
 
   ;; Encode ADSM payload for ADML-OP-SYNC-MERGE (v1 single-ADMC or v2 multi-chunk ADMC).
   (def adsm-encode ((pt-ms i64) (admw-bytes str) (rows (list (pair i64 sy/SyncRow))) (schema-fp str))
