@@ -1,0 +1,97 @@
+;;; tests/stdlib/media/jpeg_checked_mods/interop.aln -- Grayscale encoder interop across all 256 values, in both directions.
+
+(module jpeg_checked_mods.interop
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_enc :as jenc)
+  (import jpeg_checked :as jc)
+  (import jpeg_checked_mods.fixtures :only (u8-slice u8-eq? enc-gray))
+  (export test-encoder-and-interop)
+
+  ;; 1. Verify all 256 grayscale values (0..255) encode, validate, and decode bit-exact via lib/image_mods/jpeg.aln!
+  (def- interop-gray-loop ((g i64)) -> bool
+    (if (fx> g 255)
+      t
+      (let* ((raw (enc-gray g))
+             ((m !i64-vec) (jc/jpeg-validate-into raw 0 146 0 4096 16777216 67108864 16 65536
+                                                  (jc/jpeg-meta-new)))
+             (rc (jc/jpeg-meta-rc m))
+             (ok-meta (and (fx= rc 0) (fx= (i64-vec-ref m 1) 1) (fx= (i64-vec-ref m 2) 1)
+                           (fx= (i64-vec-ref m 3) 1) (fx= (i64-vec-ref m 4) 192)
+                           (fx= (i64-vec-ref m 5) 1) (fx= (i64-vec-ref m 6) 1)
+                           (fx= (i64-vec-ref m 7) 1) (fx= (i64-vec-ref m 8) 1)
+                           (fx= (i64-vec-ref m 9) 0) (fx= (i64-vec-ref m 10) 0)
+                           (fx= (i64-vec-ref m 11) 146)))
+             (dec (jpeg/jpeg-decode (bytes-from-tvec raw 0 146)))
+             (ok-dec (match dec
+                       ((res/Ok jd)
+                        (let ((im (jpeg/jpegdecoded-image jd)))
+                          (and (fx= (img/image-width im) 1)
+                               (fx= (img/image-height im) 1)
+                               (fx= (img/image-sample-at im 0 0 0) g))))
+                       ((res/Err _) nil))))
+        (if (and ok-meta ok-dec) (interop-gray-loop (fx+ g 1)) nil))))
+
+  (def- mk-pattern-u8 ((w i64) (h i64) (ch i64)) -> u8-vec
+    (let* ((n (fx* (fx* w h) ch))
+           ((out !u8-vec) (u8-vec-make n 0)))
+      (mk-pattern-loop out 0 n)))
+
+  (def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (mk-pattern-loop (u8-vec-set out i (fxmod (fx+ (fx* i 37) 17) 256)) (fx+ i 1) n)))
+
+  (def- str-to-u8-loop ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (str-to-u8-loop s (u8-vec-set out i (byte s i)) (fx+ i 1) n)))
+
+  (def- str-to-u8 ((s str)) -> u8-vec
+    (let ((n (len s))) (str-to-u8-loop s (u8-vec-make n 0) 0 n)))
+
+  ;; Bidirectional interop: lib/image_mods/jpeg_enc.aln -> lib/jpeg_checked.aln on 8x8 gray, 16x16 RGB, 17x13 RGB.
+  (def- check-jenc-interop ((w i64) (h i64) (ch i64) (q i64)) -> bool
+    (let ((raw (mk-pattern-u8 w h ch)))
+      (match (jenc/jpeg-encode-u8 raw w h ch q)
+        ((res/Err _) nil)
+        ((res/Ok encoded)
+         (let* ((u (str-to-u8 encoded))
+                (n (u8-vec-len u))
+                ((m !i64-vec) (jc/jpeg-validate-into u 0 n 0 4096 16777216 67108864 16 65536
+                                                     (jc/jpeg-meta-new))))
+           (and (fx= (jc/jpeg-meta-rc m) 0)
+                (fx= (i64-vec-ref m 1) w)
+                (fx= (i64-vec-ref m 2) h)
+                (fx= (i64-vec-ref m 3) ch)
+                (fx= (i64-vec-ref m 4) 192)
+                (fx= (i64-vec-ref m 11) n)))))))
+
+  (def test-encoder-and-interop () -> bool
+    (let* ((aa145 (u8-vec-make 145 170))
+           (aa146 (u8-vec-make 146 170))
+           (aa4 (u8-vec-make 4 170))
+           (r-small (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 145 170) 0))
+           (r-neg (jc/jpeg-encode-1x1-gray-into -1 (u8-vec-make 146 170) 0))
+           (r-hi (jc/jpeg-encode-1x1-gray-into 256 (u8-vec-make 146 170) 0))
+           (r-wp (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 146 170) 1))
+           (r-off (jc/jpeg-encode-1x1-gray-into 128 (u8-vec-make 154 170) 4)))
+      (and
+        (fx= (jc/jpeg-encode-1x1-gray-size) 146)
+        (fx= (jc/jpeg-encode-1x1-gray-check 0 146 0) 146)
+        (fx= (jc/jpeg-encode-1x1-gray-check 255 146 0) 146)
+        (fx= (jc/jpeg-encode-1x1-gray-check -1 146 0) -14)
+        (fx= (jc/jpeg-encode-1x1-gray-check 256 146 0) -14)
+        (fx= (jc/jpeg-encode-1x1-gray-check 128 145 0) -14)
+        (fx= (jc/jpeg-encode-1x1-gray-check 128 146 1) -14)
+        (fx= (jc/jpeg-encode-1x1-gray-check 128 146 -1) -14)
+        (u8-eq? r-small aa145)
+        (u8-eq? r-neg aa146)
+        (u8-eq? r-hi aa146)
+        (u8-eq? r-wp aa146)
+        (u8-eq? (u8-slice r-off 0 4) aa4)
+        (u8-eq? (u8-slice r-off 150 154) aa4)
+        (fx= (jc/jpeg-validate r-off 4 150 0 4096 16777216 67108864 16 65536) 0)
+        (interop-gray-loop 0)
+        (check-jenc-interop 8 8 1 85)
+        (check-jenc-interop 16 16 3 85)
+        (check-jenc-interop 17 13 3 75)))))

@@ -1,0 +1,257 @@
+;;; tests/media/w5_camera/cases_c_mods/r1_parity.aln -- R1 camera optimization parity and the G5 audit seals.
+
+(module w5_camera.cases_c_mods.r1_parity
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_b :as b)
+  (export test-r1-cam-opt-parity test-r1-cam-audit-seals)
+
+  ;; Scalar division-based reference vignette oracle on packed rgb8 (ch=3) or straight rgba8 (ch=4) band [y0, y0+rows).
+  (def- vig-ref-pixel-ok ((src u8-vec) (got u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64)
+                          (r i64) (rows i64) (x i64) (ch i64) (str-q8 i64) (inn i64) (out i64)) -> bool
+    (cond
+      ((fx>= r rows) t)
+      ((fx>= x w) (vig-ref-pixel-ok src got off stride w full-h y0 (fx+ r 1) rows 0 ch str-q8 inn out))
+      (t
+       (let* ((mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+              (mr2 (if (fx< mr2-raw 1) 1 mr2-raw))
+              (dx2 (fx- (fx+ (fxshl x 1) 1) w))
+              (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
+              (r2-raw (fx/ (fx+ (fxshl (fx+ (fx* dx2 dx2) (fx* dy2 dy2)) 8) (fxshr mr2 1)) mr2))
+              (r2 (if (fx> r2-raw 256) 256 r2-raw))
+              (span (fx- out inn))
+              (tv (cond ((fx<= r2 inn) 0) ((fx>= r2 out) 256) (t (fx/ (fx+ (fx* (fx- r2 inn) 256) (fxshr span 1)) span))))
+              (sv (fxshr (fx+ (fx* tv tv) 128) 8))
+              (gv (fx- 256 (fxshr (fx+ (fx* str-q8 sv) 128) 8)))
+              (pi (fx+ (fx+ off (fx* r stride)) (fx* x ch)))
+              (er (fxshr (fx+ (fx* (u8-vec-ref src pi) gv) 128) 8))
+              (eg (fxshr (fx+ (fx* (u8-vec-ref src (fx+ pi 1)) gv) 128) 8))
+              (eb (fxshr (fx+ (fx* (u8-vec-ref src (fx+ pi 2)) gv) 128) 8))
+              (ok (and (fx= (u8-vec-ref got pi) er)
+                       (fx= (u8-vec-ref got (fx+ pi 1)) eg)
+                       (fx= (u8-vec-ref got (fx+ pi 2)) eb)
+                       (or (not (fx= ch 4))
+                           (fx= (u8-vec-ref got (fx+ pi 3)) (u8-vec-ref src (fx+ pi 3)))))))
+         (if ok
+           (vig-ref-pixel-ok src got off stride w full-h y0 r rows (fx+ x 1) ch str-q8 inn out)
+           nil)))))
+
+  ;; Checks mirror-symmetric vignette against the exact division reference on a strided sub-band.
+  (def- check-vig-case ((w i64) (full-h i64) (y0 i64) (rows i64) (ch i64) (pad i64)
+                        (str-q8 i64) (inn i64) (out i64) (seed i64)) -> bool
+    (match (mfilt/filter-build-plan (list (mfilt/FilterVignette str-q8 inn out)))
+      ((res/Err _) nil)
+      ((res/Ok vp)
+       (let* ((stride (fx+ (fx* w ch) pad))
+              (off 7)
+              (tot (fx+ off (fx* rows stride)))
+              (src (h/synth-u8 tot seed))
+              ((work !u8-vec) (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot))
+              ((got !u8-vec) (mfilt/filter-apply-band! vp work off stride w full-h y0 rows ch)))
+         (vig-ref-pixel-ok src got off stride w full-h y0 0 rows 0 ch str-q8 inn out)))))
+
+  ;; Checks fused lut-apply-plan-vig! against sequential lut-apply-plan! + filter-apply-band! on arbitrary straight rgba8.
+  (def- check-fused-lut-vig ((lplan mlut/LutPlan) (w i64) (full-h i64) (y0 i64) (rows i64) (pad i64)
+                             (str-q8 i64) (inn i64) (out i64) (seed i64)) -> bool
+    (match (mfilt/filter-build-plan (list (mfilt/FilterVignette str-q8 inn out)))
+      ((res/Err _) nil)
+      ((res/Ok vp)
+       (bind ((vopt (res/Option i32-vec)) (_vp2 mfilt/FilterPlan)) (mfilt/filter-pop-leading-vignette vp)
+         (if (res/none-p vopt)
+           nil
+           (let* ((stride (fx+ (fxshl w 2) pad))
+                  (off 4)
+                  (tot (fx+ off (fx* rows stride)))
+                  (src (h/synth-u8 tot seed))
+                  ((b-seq !u8-vec) (mfilt/filter-apply-band! vp
+                                     (mlut/lut-apply-plan! lplan (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                                           off stride w rows 4)
+                                     off stride w full-h y0 rows 4))
+                  ((b-fus !u8-vec) (mlut/lut-apply-plan-vig! lplan (res/some-val vopt)
+                                     (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                     off stride w full-h y0 rows)))
+             (u8-vec-eq-range b-seq 0 b-fus 0 tot)))))))
+
+  ;; Sets every 4th byte (alpha) of an rgba8 buffer to 255 in place.
+  (def- force-opaque-rgba! ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (force-opaque-rgba! (u8-vec-set buf (fx+ i 3) 255) (fx+ i 4) n)))
+
+  ;; Checks 3:2 Area R4 SIMD / 16-bit SWAR / opaque-alpha parity against the exact separable oracle across bands.
+  (def- check-area32-case ((sw i64) (sh i64) (dw i64) (dh i64) (bands i64) (seed i64)
+                           (fl mf/FrameLimits) (pl mf/PipelineLimits)) -> bool
+    (let* ((nbytes (fx* (fx* sw sh) 4))
+           (src (h/synth-u8 nbytes seed))
+           (opq (force-opaque-rgba! (u8-vec-copy (u8-vec-make nbytes 0) 0 src 0 nbytes) 0 nbytes))
+           (rp (mres/resize-build-plan sw sh dw dh 4 (mres/ResizeArea)))
+           (dbytes (fx* (fx* dw dh) 4))
+           (dstr (fxshl dw 2))
+           (sstr (fxshl sw 2))
+           ((o-all !u8-vec) (mres/resize-band-into! rp opq 0 sstr 0 sh 0 dh (u8-vec-make dbytes 0) 0 dstr))
+           ((o-opq !u8-vec) (mres/resize-band-opaque-into! rp opq 0 sstr 0 sh 0 dh (u8-vec-make dbytes 0) 0 dstr)))
+      (and (u8-vec-eq-range o-all 0 o-opq 0 dbytes)
+           (match (mf/frame-make-packed sw sh 'rgba8 src fl)
+             ((res/Err _) nil)
+             ((res/Ok fr)
+              (match (mres/resize-frame-bands fr dw dh (mres/ResizeArea) bands fl pl)
+                ((res/Err _) nil)
+                ((res/Ok o) (b/check-resize-oracle src sw sh (mf/frame-buffer o 0) dw dh 4 t 0 0 0))))))))
+
+  ;; Checks 1D-separable LUT (lut-row4-1d!) identity parity on arbitrary straight rgba8 across odd/even widths.
+  (def- check-lut1d-id ((lplan mlut/LutPlan) (w i64) (h i64) (seed i64)) -> bool
+    (let* ((n (fx* (fx* w h) 4))
+           (src (h/synth-u8 n seed))
+           ((got !u8-vec) (mlut/lut-apply-plan! lplan (u8-vec-copy (u8-vec-make n 0) 0 src 0 n) 0 (fxshl w 2) w h 4)))
+      (u8-vec-eq-range src 0 got 0 n)))
+
+  ;; Regression tests for R1 camera optimizations: mirror vignette, fused LUT+Vignette, 3:2 Area R4 SIMD/SWAR/opaque, and 1D LUT.
+  (def test-r1-cam-opt-parity ((errs (list str))) -> (list str)
+    (let* ((fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (vig-ok
+            (and (check-vig-case 1 1 0 1 4 0 90 96 256 961)
+                 (check-vig-case 1 1 0 1 3 0 256 0 1 962)
+                 (check-vig-case 2 2 0 2 4 4 90 96 256 963)
+                 (check-vig-case 3 3 0 3 4 0 256 0 256 964)
+                 (check-vig-case 3 3 0 3 3 3 256 0 256 965)
+                 (check-vig-case 7 5 1 3 4 8 180 32 200 966)
+                 (check-vig-case 7 5 1 3 3 5 180 32 200 967)
+                 (check-vig-case 15 9 0 9 4 0 90 96 256 968)
+                 (check-vig-case 16 12 2 7 4 4 0 0 256 969)
+                 (check-vig-case 31 17 0 17 4 0 256 255 256 970)
+                 (check-vig-case 32 16 0 16 3 0 90 96 256 971)
+                 (check-vig-case 63 33 4 15 4 12 90 96 256 972)
+                 (check-vig-case 64 36 0 36 4 0 90 96 256 973)))
+           (lplan-g5 (mlut/lut-plan (mlut/lut-g5-reference-33)))
+           (fused-ok
+            (and (check-fused-lut-vig lplan-g5 1 1 0 1 0 90 96 256 981)
+                 (check-fused-lut-vig lplan-g5 2 3 0 3 4 256 0 256 982)
+                 (check-fused-lut-vig lplan-g5 3 3 0 3 0 90 96 256 983)
+                 (check-fused-lut-vig lplan-g5 7 5 1 3 8 180 32 200 984)
+                 (check-fused-lut-vig lplan-g5 31 17 0 17 0 90 96 256 985)
+                 (check-fused-lut-vig lplan-g5 32 16 3 10 4 0 0 256 986)
+                 (check-fused-lut-vig lplan-g5 65 19 2 11 12 90 96 256 987)
+                 (check-fused-lut-vig lplan-g5 128 12 0 12 0 90 96 256 988)))
+           ;; Totality guards on lut-apply-plan-vig! (bad gtab len, OOB y0/rows) must return buffer untouched.
+           (guard-src (h/synth-u8 64 989))
+           (guard-ok
+            (and (u8-vec-eq-range guard-src 0
+                   (mlut/lut-apply-plan-vig! lplan-g5 (i32-vec-make 10 256)
+                     (u8-vec-copy (u8-vec-make 64 0) 0 guard-src 0 64) 0 16 4 4 0 4) 0 64)
+                 (u8-vec-eq-range guard-src 0
+                   (mlut/lut-apply-plan-vig! lplan-g5 (i32-vec-make 257 128)
+                     (u8-vec-copy (u8-vec-make 64 0) 0 guard-src 0 64) 0 16 4 4 2 4) 0 64)))
+           (area32-ok
+            (and (check-area32-case 6 6 4 4 1 991 fl pl)
+                 (check-area32-case 18 12 12 8 3 992 fl pl)
+                 (check-area32-case 42 18 28 12 5 993 fl pl)
+                 (check-area32-case 48 36 32 24 1 994 fl pl)
+                 (check-area32-case 96 48 64 32 7 995 fl pl)
+                 (check-area32-case 102 30 68 20 5 996 fl pl)
+                 (check-area32-case 192 36 128 24 7 997 fl pl)))
+           (lut1d-ok
+            (match (mlut/lut-identity 9)
+              ((res/Err _) nil)
+              ((res/Ok idl)
+               (let ((lp1 (mlut/lut-plan idl)))
+                 (and (check-lut1d-id lp1 1 3 998)
+                      (check-lut1d-id lp1 2 3 999)
+                      (check-lut1d-id lp1 3 4 1000)
+                      (check-lut1d-id lp1 7 5 1001)
+                      (check-lut1d-id lp1 31 4 1002)
+                      (check-lut1d-id lp1 32 4 1003)
+                      (check-lut1d-id lp1 65 3 1004)))))))
+      (->> errs
+        (h/chk vig-ok "r1-vig-mirror-exact-matrix")
+        (h/chk fused-ok "r1-fused-lut-vig-exact-matrix")
+        (h/chk guard-ok "r1-fused-lut-vig-totality-guards")
+        (h/chk area32-ok "r1-area32-simd-swar-opaque-exact-matrix")
+        (h/chk lut1d-ok "r1-lut1d-2x-unroll-parity"))))
+
+  ;; Checks that lut-apply-plan-vig! rejects an invalid gtab by returning buf untouched.
+  (def- check-lut-vig-rejects-gtab ((lplan mlut/LutPlan) (gtab i32-vec) (src u8-vec)) -> bool
+    (let* ((n (u8-vec-len src))
+           ((out !u8-vec) (mlut/lut-apply-plan-vig! lplan gtab
+                            (u8-vec-copy (u8-vec-make n 0) 0 src 0 n) 0 16 4 4 0 4)))
+      (and (fx= (mfilt/vig-gtab-r2-start gtab) -1)
+           (u8-vec-eq-range src 0 out 0 n))))
+
+  ;; Regression tests sealing R1 Camera G5 audit findings: O(N) narrow tall vignette, O(1) identity skip, and gtab validation.
+  (def test-r1-cam-audit-seals ((errs (list str))) -> (list str)
+    (let* ((lplan-g5 (mlut/lut-plan (mlut/lut-g5-reference-33)))
+           ;; 1) Narrow tall 1x4096, 2x4096, and 3x4096 vignette parity (both standalone and fused) + O(1) vig-row-xi checks.
+           (tall-ok
+            (and (check-vig-case 1 4096 0 4096 4 0 180 64 256 1011)
+                 (check-vig-case 1 4096 0 4096 3 1 180 64 256 1012)
+                 (check-vig-case 2 4096 0 4096 4 4 180 64 256 1013)
+                 (check-vig-case 2 4096 0 4096 3 2 180 64 256 1014)
+                 (check-vig-case 3 4096 512 2048 4 0 180 64 256 1015)
+                 (check-fused-lut-vig lplan-g5 1 4096 0 4096 0 180 64 256 1016)
+                 (check-fused-lut-vig lplan-g5 2 4096 0 4096 4 180 64 256 1017)
+                 (check-fused-lut-vig lplan-g5 3 4096 512 1024 0 180 64 256 1018)
+                 ;; Direct vig-row-xi boundary checks (including 1x1048576 and d == (w-1)^2 vs d == (w-1)^2 + 1).
+                 (fx= (mfilt/vig-row-xi 1 0 500000000000 96) 0)
+                 (fx= (mfilt/vig-row-xi 2 0 500000000000 96) 0)
+                 (fx= (mfilt/vig-row-xi 4 0 9 96) 1)
+                 (fx= (mfilt/vig-row-xi 4 0 10 96) 0)
+                 (fx= (mfilt/vig-row-xi 4 0 0 96) 2)
+                 (fx= (mfilt/vig-row-xi 4 0 5 257) 0)))
+           ;; 2) Zero-strength / identity vignette O(1) short-circuit (standalone filter-apply-band! & fused lut-apply-plan-vig!).
+           (id-gtab (i32-vec-make 257 256))
+           (id-ok
+            (and (fx= (mfilt/vig-gtab-r2-start id-gtab) 257)
+                 (check-vig-case 1 4096 0 4096 4 0 0 96 256 1021)
+                 (check-vig-case 4 4096 0 4096 3 4 0 0 256 1022)
+                 (check-fused-lut-vig lplan-g5 1 4096 0 4096 0 0 96 256 1023)
+                 (check-fused-lut-vig lplan-g5 2 4096 0 4096 4 0 96 256 1024)
+                 (check-fused-lut-vig lplan-g5 17 9 1 7 8 0 0 256 1025)
+                 (let* ((src (h/synth-u8 272 1026))
+                        ((o-ref !u8-vec) (mlut/lut-apply-plan! lplan-g5 (u8-vec-copy (u8-vec-make 272 0) 0 src 0 272) 0 68 17 4 4))
+                        ((o-fus !u8-vec) (mlut/lut-apply-plan-vig! lplan-g5 id-gtab
+                                           (u8-vec-copy (u8-vec-make 272 0) 0 src 0 272) 0 68 17 4 0 4)))
+                   (u8-vec-eq-range o-ref 0 o-fus 0 272))))
+           ;; 3) Out-of-range gtab (negative, 257, 300, trailing bad entry after valid <256 entry, bad length) rejected untouched.
+           (gsrc (h/synth-u8 64 1031))
+           (g-neg0 (i32-vec-set (i32-vec-make 257 256) 0 -5))
+           (g-neg-end (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 0 128) 256 -1))
+           (g-257-0 (i32-vec-set (i32-vec-make 257 256) 0 257))
+           (g-300-mid (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 10 200) 128 300))
+           (g-257-end (i32-vec-set (i32-vec-set (i32-vec-make 257 256) 0 100) 256 257))
+           (g-short (i32-vec-make 256 256))
+           (g-long (i32-vec-make 258 256))
+           (gtab-ok
+            (and (check-lut-vig-rejects-gtab lplan-g5 g-neg0 gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-neg-end gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-257-0 gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-300-mid gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-257-end gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-short gsrc)
+                 (check-lut-vig-rejects-gtab lplan-g5 g-long gsrc)
+                 ;; Valid boundary gtab (all 0s -> zero RGB, preserved alpha) succeeds cleanly.
+                 (let* ((g-zero (i32-vec-make 257 0))
+                        ((oz !u8-vec) (mlut/lut-apply-plan-vig! lplan-g5 g-zero
+                                        (u8-vec-copy (u8-vec-make 64 0) 0 gsrc 0 64) 0 16 4 4 0 4)))
+                   (and (fx= (mfilt/vig-gtab-r2-start g-zero) 0)
+                        (fx= (u8-vec-ref oz 0) 0)
+                        (fx= (u8-vec-ref oz 1) 0)
+                        (fx= (u8-vec-ref oz 2) 0)
+                        (fx= (u8-vec-ref oz 3) (u8-vec-ref gsrc 3))))
+                 ;; Exported vig-step-r2 totality guards (OOB r2 or short gtab never trap).
+                 (bind ((r0 i64) (_l0 i64) (g0 i64)) (mfilt/vig-step-r2 0 0 0 1 id-gtab)
+                   (and (fx= r0 0) (fx= g0 256)))
+                 (bind ((r1 i64) (_l1 i64) (g1 i64)) (mfilt/vig-step-r2 257 0 0 1 id-gtab)
+                   (and (fx= r1 0) (fx= g1 256)))
+                 (bind ((r2 i64) (_l2 i64) (g2 i64)) (mfilt/vig-step-r2 10 100 95 10 (i32-vec-make 5 100))
+                   (and (fx= r2 0) (fx= g2 256))))))
+      (->> errs
+        (h/chk tall-ok "r1-cam-audit-narrow-tall-o-n-vig")
+        (h/chk id-ok "r1-cam-audit-identity-vig-shortcircuit")
+        (h/chk gtab-ok "r1-cam-audit-gtab-range-and-step-guards"))))
+
+  ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
+)

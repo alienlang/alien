@@ -1,0 +1,84 @@
+;;; tests/stdlib/media/jpeg_checked_mods/fixtures.aln -- Byte-vector helpers and JPEG segment builders for the checked JPEG suite.
+
+(module jpeg_checked_mods.fixtures
+  (import jpeg_checked :as jc)
+  (export u8-of u8-cat u8-slice u8-eq? enc-gray val mk-dqt mk-dqt16 mk-dht mk-sof1 mk-sos1 mk-dri mk-app)
+
+  (def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+    (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+  (def u8-of ((xs (list i64))) -> u8-vec
+    (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+  (def- u8-copy-loop ((dst !u8-vec) (src u8-vec) (sp i64) (dp i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      dst
+      (u8-copy-loop (u8-vec-set dst dp (u8-vec-ref src sp)) src (fx+ sp 1) (fx+ dp 1) (fx- n 1))))
+
+  (def u8-cat ((a u8-vec) (b u8-vec)) -> u8-vec
+    (let* ((na (u8-vec-len a))
+           (nb (u8-vec-len b))
+           ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+           ((o1 !u8-vec) (u8-copy-loop out a 0 0 na)))
+      (u8-copy-loop o1 b 0 na nb)))
+
+  (def u8-slice ((a u8-vec) (lo i64) (hi i64)) -> u8-vec
+    (u8-copy-loop (u8-vec-make (fx- hi lo) 0) a lo 0 (fx- hi lo)))
+
+  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8-eq-loop a b (fx+ i 1) n))))
+
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+  (def enc-gray ((g i64)) -> u8-vec
+    (jc/jpeg-encode-1x1-gray-into g (u8-vec-make 146 170) 0))
+
+  (def val ((buf u8-vec) (flags i64)) -> i64
+    (jc/jpeg-validate buf 0 (u8-vec-len buf) flags 4096 16777216 67108864 16 65536))
+
+  ;; Build a valid DQT segment (Pq=0, Tq=tq, all 64 entries = v).
+  (def mk-dqt ((tq i64) (v i64)) -> u8-vec
+    (let* (((b !u8-vec) (u8-vec-make 69 v))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 219) 2 0) 3 67)))
+      (u8-vec-set b1 4 tq)))
+
+  ;; Build a valid 16-bit DQT segment (Pq=1, Tq=tq, all 64 entries = v).
+  (def mk-dqt16 ((tq i64) (v i64)) -> u8-vec
+    (let* (((b !u8-vec) (u8-vec-make 133 0))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 219) 2 0) 3 131))
+           ((b2 !u8-vec) (u8-vec-set b1 4 (fx+ 16 tq))))
+      (u8-fill-be16 b2 5 64 v)))
+
+  (def- u8-fill-be16 ((b !u8-vec) (p i64) (cnt i64) (v i64)) -> !u8-vec
+    (if (fx<= cnt 0)
+      b
+      (u8-fill-be16 (u8-vec-set (u8-vec-set b p (fx/ v 256)) (fx+ p 1) (fxmod v 256))
+                    (fx+ p 2) (fx- cnt 1) v)))
+
+  ;; Build a minimal valid DHT segment (Tc=tc, Th=th, L_1=1, symbol=0).
+  (def mk-dht ((tc i64) (th i64)) -> u8-vec
+    (let* (((b !u8-vec) (u8-vec-make 22 0))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 255) 1 196) 2 0) 3 20))
+           ((b2 !u8-vec) (u8-vec-set b1 4 (fx+ (fx* tc 16) th))))
+      (u8-vec-set b2 5 1)))
+
+  (def mk-sof1 ((marker i64) (prec i64) (w i64) (h i64) (hv i64) (tq i64)) -> u8-vec
+    (u8-of (list 255 marker 0 11 prec (fx/ h 256) (fxmod h 256)
+                 (fx/ w 256) (fxmod w 256) 1 1 hv tq)))
+
+  (def mk-sos1 ((cs i64) (tdta i64) (ss i64) (se i64) (ahal i64)) -> u8-vec
+    (u8-of (list 255 218 0 8 1 cs tdta ss se ahal)))
+
+  (def mk-dri ((iv i64)) -> u8-vec
+    (u8-of (list 255 221 0 4 (fx/ iv 256) (fxmod iv 256))))
+
+  ;; Build an APPn segment (marker 224..239 or 254) with `plen` payload bytes of `0x41`.
+  (def mk-app ((marker i64) (plen i64)) -> u8-vec
+    (let* ((sl (fx+ plen 2))
+           ((b !u8-vec) (u8-vec-make (fx+ sl 2) 65))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b 0 255) 1 marker)))
+      (u8-vec-set (u8-vec-set b1 2 (fx/ sl 256)) 3 (fxmod sl 256)))))
