@@ -139,8 +139,9 @@
         ((fx= n 2) (cp-str (bytes-u16be-at v 0)))
         (t (utf16-to-utf8 v 0 n (sb-chunk n))))))
 
-  ;; One CMap token: hex string, array of hex strings, section keyword tag (0 other, 1 bfchar, 2 bfrange, 3 end), or EOF.
-  (data CTok (CHex (v str)) (CArr (xs (list str))) (CKw (tag i64)) (CEnd))
+  ;; One CMap token: hex string, two-byte hex string "<HHHH>" as its value, array of hex strings, section keyword tag
+  ;; (0 other, 1 bfchar, 2 bfrange, 3 end), or EOF.
+  (data CTok (CHex (v str)) (CCode (v i64)) (CArr (xs (list str))) (CKw (tag i64)) (CEnd))
 
   ;; Zero-alloc length-indexed classification of CMap section keywords s[q..e).
   (def- cmap-kw-tag ((s str) (q i64) (e i64)) -> i64
@@ -151,14 +152,20 @@
         ((or (and (fx= ln 9) (string-eq-at s q "endbfchar")) (and (fx= ln 10) (string-eq-at s q "endbfrange"))) 3)
         (t 0))))
 
+  ;; Appends k hex digits at i to acc; negative when any of them is not a hex digit.
+  (def- hex-run ((s str) (i i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc (hex-run s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 4) (po/hex-val (byte s i))))))
+
   ;; Reads the next CMap token, skipping names/numbers/dicts with zero substring allocation on keywords.
   (def- ctok ((s str) (p i64) (n i64) (rem-arr i64)) -> (values CTok i64)
     (let ((q (po/skip-ws s p n)))
       (cond
         ((fx>= q n) (values (CEnd) n))
         ((and (fx= (byte s q) 60) (fx< (fx+ q 1) n) (not (fx= (byte s (fx+ q 1)) 60)))
-         (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
-           (match o ((po/PStr v) (values (CHex v) q2)) (_ (values (CKw 0) (fx+ q 1))))))
+         (let ((c (if (and (fx<= 6 (fx- n q)) (fx= (byte s (fx+ q 5)) 62)) (hex-run s (fx+ q 1) 4 0) -1)))
+           (if (fx>= c 0) (values (CCode c) (fx+ q 6))
+             (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
+               (match o ((po/PStr v) (values (CHex v) q2)) (_ (values (CKw 0) (fx+ q 1))))))))
         ((fx= (byte s q) 91) (let ((pr (cmap-arr s (fx+ q 1) rem-arr nil))) (values (car pr) (cdr pr))))
         ((po/regular? (byte s q)) (let ((e (po/scan-regular s q n))) (values (CKw (cmap-kw-tag s q e)) e)))
         (t (bind ((o po/Obj) (q2 i64)) (po/parse-value s q n 0 (po/default-limits))
@@ -181,31 +188,27 @@
                    (_ (cmap-arr s q2 rem acc))))))
             (t (cmap-arr s (fx+ q 1) rem acc)))))
 
-  ;; Fast 0..2-byte bfrange loop (including empty destinations): decodes 16-bit-wrapped code points directly via cp-str.
-  (def- range-seq2 ((m (map i64 str)) (a i64) (b i64) (c i64) (rem i64)) -> (values (map i64 str) i64)
-    (if (or (fx> a b) (fx<= rem 0) (fx>= (len m) 100000)) (values m rem)
-      (range-seq2 (put m a (cp-str (fxand c 65535))) (fx+ a 1) b (fx+ c 1) (fx- rem 1))))
-
-  ;; General bfrange loop for multi-code-unit destinations (width > 2 or non-empty prefix).
-  (def- range-seq ((m (map i64 str)) (a i64) (b i64) (prefix str) (c i64) (width i64) (rem i64))
-      -> (values (map i64 str) i64)
-    (if (or (fx> a b) (fx<= rem 0) (fx>= (len m) 100000)) (values m rem)
-      (let ((raw (cat prefix (strbuf-to-str (be-push (sb-chunk width) c (fx- width 1))))))
-        (range-seq (put m a (utf16-to-utf8 raw 0 (len raw) (strbuf-new 8)))
-                   (fx+ a 1) b prefix (fx+ c 1) width (fx- rem 1)))))
+  ;; Maps the codes [a, stop) to consecutive bfrange destinations: the code points from c on, wrapped to 16 bits, for a
+  ;; width of 0..2 bytes, else the UTF-16BE text of prefix and c in width bytes.
+  (def- range-seq ((m (!map i64 str)) (a i64) (stop i64) (prefix str) (c i64) (width i64)) -> (!map i64 str)
+    (if (or (fx>= a stop) (fx>= (len m) 100000)) m
+      (range-seq (put m a (if (fx<= width 2) (cp-str (fxand c 65535))
+                            (let ((raw (cat prefix (strbuf-to-str (be-push (sb-chunk width) c (fx- width 1))))))
+                              (utf16-to-utf8 raw 0 (len raw) (strbuf-new 8)))))
+                 (fx+ a 1) stop prefix (fx+ c 1) width)))
 
   ;; Pushes bytes of v from the most significant.
   (def- be-push ((sb !strbuf) (v i64) (k i64)) -> !strbuf
     (if (fx< k 0) sb (be-push (strbuf-push-byte! sb (fxand (fxshr v (fx* k 8)) 255)) v (fx- k 1))))
 
-  ;; bfrange with an array of destinations for codes in [a, b] under cumulative entry budget rem.
-  (def- range-arr ((m (map i64 str)) (a i64) (b i64) (xs (list str)) (rem i64)) -> (values (map i64 str) i64)
-    (if (or (fx> a b) (null xs) (fx<= rem 0) (fx>= (len m) 100000)) (values m rem)
-      (range-arr (if (fx> (len (car xs)) 64) m (put m a (dest-str (car xs)))) (fx+ a 1) b (cdr xs) (fx- rem 1))))
+  ;; Maps the codes [a, stop) to the destinations xs, skipping the ones over 64 bytes.
+  (def- range-arr ((m (!map i64 str)) (a i64) (stop i64) (xs (list str))) -> (!map i64 str)
+    (if (or (fx>= a stop) (null xs) (fx>= (len m) 100000)) m
+      (range-arr (if (fx> (len (car xs)) 64) m (put m a (dest-str (car xs)))) (fx+ a 1) stop (cdr xs))))
 
   ;; Zero-consing CMap section parser: p0/p1/pcnt hold up to 2 pending tokens without list allocation or reverse.
   (def- cmap-loop ((s str) (p i64) (n i64) (mode i64) (p0 CTok) (p1 CTok) (pcnt i64)
-                   (m (map i64 str)) (k i64) (rem i64)) -> (map i64 str)
+                   (m (!map i64 str)) (k i64) (rem i64)) -> (map i64 str)
     (if (or (fx> k 2000000) (fx<= rem 0)) m
       (bind ((t0 CTok) (q i64)) (ctok s p n rem)
         (match t0
@@ -216,44 +219,32 @@
           (_ (cond
                ((fx= mode 0) (cmap-loop s q n 0 (CEnd) (CEnd) 0 m (fx+ k 1) rem))
                ((fx= pcnt mode)
-                (bind ((m2 (map i64 str)) (r2 i64)) (if (fx= mode 1) (bfchar m p0 t0 rem) (bfrange m p0 p1 t0 rem))
-                  (cmap-loop s q n mode (CEnd) (CEnd) 0 m2 (fx+ k 1) r2)))
+                (let* ((a (tok-code p0)) (c (row-codes a (tok-code p1) t0 mode)) (used (if (fx< c rem) c rem)))
+                  (cmap-loop s q n mode (CEnd) (CEnd) 0 (row-put m a (fx+ a used) t0 mode) (fx+ k 1) (fx- rem used))))
                (t (cmap-loop s q n mode (if (fx= pcnt 0) t0 p0) t0 (fx+ pcnt 1) m (fx+ k 1) rem))))))))
 
-  ;; The bytes of a hex CMap token, or nil for any other token.
-  (def- hex-of ((tok CTok)) -> (? str) (match tok ((CHex v) v) (_ nil)))
+  ;; The source code of a hex CMap token, or -1 for any other token.
+  (def- tok-code ((tok CTok)) -> i64 (match tok ((CCode c) c) ((CHex v) (code-of v)) (_ -1)))
 
-  ;; Applies one bfchar pair (t0, t1) under cumulative entry budget rem.
-  (def- bfchar ((m (map i64 str)) (t0 CTok) (t1 CTok) (rem i64)) -> (values (map i64 str) i64)
-    (if (fx<= rem 0)
-      (values m 0)
-      (let ((src (hex-of t0))
-            (dst (hex-of t1)))
-        (if (or (null src) (null dst))
-          (values m rem)
-          (values
-            (cond
-              ((fx> (len dst) 64) m)
-              ((fx>= (len m) 100000) m)
-              (t (put m (code-of src) (dest-str dst))))
-            (fx- rem 1))))))
+  ;; Codes that a section row from code a to code b (bfchar, mode 1, has a = b) with destination dst charges to the entry budget.
+  (def- row-codes ((a i64) (b i64) (dst CTok) (mode i64)) -> i64
+    (let ((n (if (or (fx< a 0) (fx< b a) (fx> (fx- b a) 100000)) 0 (fx+ (fx- b a) 1))))
+      (match dst
+        ((CCode _) n)
+        ((CHex v) (if (and (fx= mode 2) (fx> (len v) 64)) 0 n))
+        ((CArr xs) (cond ((fx= mode 1) 0) ((fx< (length xs) n) (length xs)) (t n)))
+        (_ 0))))
 
-  ;; Applies one bfrange triple (t0, t1, t2) under cumulative entry budget rem.
-  (def- bfrange ((m (map i64 str)) (t0 CTok) (t1 CTok) (t2 CTok) (rem i64)) -> (values (map i64 str) i64)
-    (if (fx<= rem 0) (values m 0)
-      (let ((lo (hex-of t0)) (hi (hex-of t1)))
-        (if (or (null lo) (null hi)) (values m rem)
-            (let ((a (code-of lo)) (b (code-of hi)))
-              (if (or (fx< b a) (fx> (fx- b a) 100000)) (values m rem)
-                (match t2
-                  ((CHex dst)
-                   (let ((dn (len dst)))
-                     (cond ((fx> dn 64) (values m rem))
-                           ((fx<= dn 2) (range-seq2 m a b (code-of dst) rem))
-                           (t (let ((keep (if (fx> dn 4) 4 dn)))
-                                (range-seq m a b (sub dst 0 (fx- dn keep)) (code-of (sub dst (fx- dn keep) dn)) keep rem))))))
-                  ((CArr xs) (range-arr m a b xs rem))
-                  (_ (values m rem)))))))))
+  ;; Maps the codes [a, stop) of one section row to its destination.
+  (def- row-put ((m (!map i64 str)) (a i64) (stop i64) (dst CTok) (mode i64)) -> (!map i64 str)
+    (match dst
+      ((CCode c) (range-seq m a stop "" c 2))
+      ((CHex v)
+       (let* ((dn (len v)) (keep (if (fx> dn 4) 4 dn)))
+         (if (fx= mode 1) (range-arr m a stop (list v))
+           (range-seq m a stop (sub v 0 (fx- dn keep)) (code-of (sub v (fx- dn keep) dn)) keep))))
+      ((CArr xs) (range-arr m a stop xs))
+      (_ m)))
 
   ;; Parses the bfchar and bfrange sections of a ToUnicode CMap into code -> UTF-8 text (capped at 100k entries).
   (def parse-cmap ((s str)) -> (map i64 str) (cmap-loop s 0 (len s) 0 (CEnd) (CEnd) 0 (map) 0 100000))
@@ -359,11 +350,12 @@
 
   ;; The ToUnicode map of a font (empty when absent or undecodable) and its decoded-byte cost.
   (def- tounicode ((d rd/Doc) (f po/Obj)) -> (values (map i64 str) i64)
-    (match (rd/dict-res d f "ToUnicode")
-      ((po/PStream kv raw) (bind ((res (r/Result str str)) (w i64)) (rd/stream-data-cost d (po/PStream kv raw))
-                             (values (match res ((r/Ok s) (parse-cmap s)) ((r/Err _) (map))) w)))
-      ((po/PName _) (values (put (put (map) 0 (bytes-byte 0)) 1 (bytes-byte 1)) 0))
-      (_ (values (map) 0))))
+    (let ((o (rd/dict-res d f "ToUnicode")))
+      (match o
+        ((po/PStream _ _) (bind ((res (r/Result str str)) (w i64)) (rd/stream-data-cost d o)
+                            (values (match res ((r/Ok s) (parse-cmap s)) ((r/Err _) (map))) w)))
+        ((po/PName _) (values (put (put (map) 0 (bytes-byte 0)) 1 (bytes-byte 1)) 0))
+        (_ (values (map) 0)))))
 
   ;; Widths with every code missing.
   (def- missing-widths () -> f64-vec (f64-vec-make 256 -1.0))
@@ -420,7 +412,7 @@
 
   ;; Code of the space character: first CMap entry mapped to " ", else first encoding string " ", else 32.
   (def- space-code ((cm (map i64 str)) (es (vec str))) -> i64
-    (let ((c1 (cmap-space cm)))
+    (let ((c1 (cmap-space cm 0)))
       (if (fx>= c1 0) c1 (es-space es 0))))
 
   ;; First CMap key (ascending) mapped to " ".
@@ -438,11 +430,10 @@
       (fixed dw)
       (t (trunc-w (f64/ dw 2.0)))))
 
-  ;; First CMap code mapped to " ", or -1 when the map is empty or has none.
-  (def- cmap-space ((cm (map i64 str))) -> i64
-    (cond
-      ((fx= (len cm) 0) -1)
-      (t (cm-space (map-keys cm) cm))))
+  ;; First CMap code from c on mapped to " ", or -1. It is nearly always a one-byte code (codes are never negative), so in
+  ;; a map of more than 256 codes the ones up to 255 are tried in turn before all of them are sorted.
+  (def- cmap-space ((cm (map i64 str)) (c i64)) -> i64
+    (cond ((or (fx> c 255) (fx< (len cm) 257)) (cm-space (map-keys cm) cm)) ((se? (get-or cm c "") " ") c) (t (cmap-space cm (fx+ c 1)))))
 
   ;; Whether the font descriptor marks the font fixed-pitch (flags bit 1, 32 when absent), and /MissingWidth.
   (def- descriptor ((d rd/Doc) (f po/Obj) (core i64)) -> (values bool bool f64)
@@ -476,7 +467,7 @@
       (t (po/PNull))))
 
   ;; Walks a /W array under a cumulative entry budget so overlapping ranges cannot bypass the 100k cap.
-  (def- w-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (m (map i64 f64)) (rem i64)) -> (map i64 f64)
+  (def- w-loop ((d rd/Doc) (xs (vec po/Obj)) (i i64) (m (!map i64 f64)) (rem i64)) -> (map i64 f64)
     (if (or (fx>= i (len xs)) (fx<= rem 0)) m
       (let ((a (elem d xs i)) (b (elem d xs (fx+ i 1))))
         (match b
@@ -484,27 +475,27 @@
            (let ((c0 (po/obj-int a 0)))
              (if (or (fx< c0 0) (fx> c0 1048576))
                (w-loop d xs (fx+ i 2) m (fx- rem 1))
-               (bind ((m2 (map i64 f64)) (rem2 i64)) (w-list d ws c0 0 m rem)
-                 (w-loop d xs (fx+ i 2) m2 rem2)))))
+               (let ((n (if (fx< (len ws) rem) (len ws) rem)))
+                 (w-loop d xs (fx+ i 2) (w-list d ws c0 0 n m) (fx- rem n))))))
           (_ (let ((c-obj (elem d xs (fx+ i 2))))
                (if (and (fx< (fx+ i 2) (len xs)) (number? a) (number? b) (number? c-obj))
                  (let ((c1 (po/obj-int a 0)) (c2 (po/obj-int b 0)))
                    (if (or (fx< c1 0) (fx< c2 c1) (fx> (fx- c2 c1) 65536)) m
-                     (bind ((m2 (map i64 f64)) (rem2 i64)) (w-range m c1 c2 (po/obj-num c-obj 0.0) rem)
-                       (w-loop d xs (fx+ i 3) m2 rem2))))
+                     (let ((n (if (fx< (fx- c2 c1) rem) (fx+ (fx- c2 c1) 1) rem)))
+                       (w-loop d xs (fx+ i 3) (w-range m c1 (fx+ c1 n) (po/obj-num c-obj 0.0)) (fx- rem n)))))
                  (w-loop d xs (fx+ i 1) m (fx- rem 1)))))))))
 
   ;; True for integer and real objects.
   (def- number? ((o po/Obj)) -> bool (match o ((po/PInt _) t) ((po/PReal _) t) (_ nil)))
 
-  ;; "c [w1 w2 ...]" entries, decrementing the cumulative rem budget on every insertion.
-  (def- w-list ((d rd/Doc) (ws (vec po/Obj)) (c i64) (k i64) (m (map i64 f64)) (rem i64)) -> (values (map i64 f64) i64)
-    (if (or (fx>= k (len ws)) (fx<= rem 0)) (values m rem)
-      (w-list d ws c (fx+ k 1) (put m (fx+ c k) (po/obj-num (rd/resolve-dict d (at ws k)) 0.0)) (fx- rem 1))))
+  ;; Entries k up to stop of "c [w1 w2 ...]"; each one charges the caller's budget, repeated codes included.
+  (def- w-list ((d rd/Doc) (ws (vec po/Obj)) (c i64) (k i64) (stop i64) (m (!map i64 f64))) -> (!map i64 f64)
+    (if (fx>= k stop) m
+      (w-list d ws c (fx+ k 1) stop (put m (fx+ c k) (po/obj-num (rd/resolve-dict d (at ws k)) 0.0)))))
 
-  ;; "c1 c2 w" entries, decrementing the cumulative rem budget on every insertion.
-  (def- w-range ((m (map i64 f64)) (c i64) (c2 i64) (w f64) (rem i64)) -> (values (map i64 f64) i64)
-    (if (or (fx> c c2) (fx<= rem 0)) (values m rem) (w-range (put m c w) (fx+ c 1) c2 w (fx- rem 1))))
+  ;; "c1 c2 w" entries for the codes [c, stop), charged like the ones of w-list.
+  (def- w-range ((m (!map i64 f64)) (c i64) (stop i64) (w f64)) -> (!map i64 f64)
+    (if (fx>= c stop) m (w-range (put m c w) (fx+ c 1) stop w)))
 
   ;; Mean of positive CID widths (floored), for the default width of a font without /DW.
   (def- cid-default ((m (map i64 f64)) (sc i64) (fixed bool)) -> f64
@@ -531,7 +522,7 @@
   ;; Loads a composite (Type0) font with pre-baked 128-entry ASCII decode and width fast-path tables.
   (def- load-composite ((d rd/Doc) (f po/Obj) (cm (map i64 str))) -> Font
     (let* ((desc (rd/arr-res d (rd/dict-res d f "DescendantFonts") 0)) (cw (match (rd/resolve-dict d (po/dict-get-or-null desc "W")) ((po/PArr xs) (w-loop d xs 0 (map) 100000)) (_ (map))))
-           (sc (let ((c (cmap-space cm))) (if (fx>= c 0) c 32))))
+           (sc (let ((c (cmap-space cm 0))) (if (fx>= c 0) c 32))))
       (bind ((fixed bool) (_hm bool) (_mw f64)) (descriptor d desc -1)
         (let* ((dw0 (po/obj-num (rd/dict-res d desc "DW") 0.0))
                (dw (if (f64= dw0 0.0) (cid-default cw sc fixed) dw0))
@@ -886,11 +877,14 @@
   ;; True for pypdf's right-to-left characters.
   (def- rtl? ((c i64)) -> bool (or (in-range? c 1424 2303) (in-range? c 64285 65023) (in-range? c 65136 65279)))
 
-  ;; True when a string holds any right-to-left character (skips whole ASCII spans).
+  ;; True when a string holds any right-to-left character (skips whole ASCII spans). Only the lead bytes D6..E0 and EF
+  ;; start one, so any other byte, continuation bytes included, is passed without decoding.
   (def- has-rtl? ((s str) (i i64)) -> bool
-    (let ((p (bytes-find-non-ascii s i)))
+    (let ((p (if (and (fx< i (len s)) (fx> (byte s i) 127)) i (bytes-find-non-ascii s i))))
       (and (fx< p (len s))
-           (bind ((cp i64) (j i64)) (pe/utf8-next s p) (or (rtl? cp) (has-rtl? s j))))))
+           (let ((b (byte s p)))
+             (if (and (not (fx= b 239)) (or (fx< b 214) (fx> b 224))) (has-rtl? s (fx+ p 1))
+               (bind ((cp i64) (j i64)) (pe/utf8-next s p) (or (rtl? cp) (has-rtl? s j))))))))
 
   ;; pypdf's get_display_str over decoded text.
   (def- display ((st TS) (s str) (i i64)) -> TS

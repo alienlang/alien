@@ -328,10 +328,198 @@
                            (payload (cat s1 s2 s3 s4 s5 s6 s7 s8 "COUNT=" (str total) ";")))
                       (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total))))))))))))
 
+;; Asserts got equals want, showing both on failure.
+(def- same ((got str) (want str) (tag str)) -> i64
+  (assert-eq (equal got want) (cat tag ": want " want ", got " got)))
+
+;; Joins the object bodies, returning each one's offset (newest first) with the text; bodies start at offset 9.
+(def- lay-out ((xs (list str)) (acc str) (offs (list i64))) -> (pair str (list i64))
+  (if (null xs) (cons acc (reverse offs)) (lay-out (cdr xs) (cat acc (car xs)) (cons (len acc) offs))))
+
+;; A 10-digit offset.
+(def- pad10 ((n i64)) -> str (sub (str (fx+ n 10000000000)) 1 11))
+
+;; Three-object file body: catalog, page tree and page.
+(def- body3 () -> (pair str (list i64))
+  (lay-out (list "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                 "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n")
+           "%PDF-1.7\n" nil))
+
+;; Classic rows "off 00000 n" of consecutive objects, each followed by eol.
+(def- rows ((offs (list i64)) (eol str)) -> str
+  (if (null offs) "" (cat (pad10 (car offs)) " 00000 n" eol (rows (cdr offs) eol))))
+
+;; Appends a cross-reference section with the given trailer entries to the file s.
+(def- with-xref ((s str) (table str) (tr str)) -> str
+  (cat s "xref\n" table "trailer\n<< /Root 1 0 R " tr ">>\nstartxref\n" (str (len s)) "\n%%EOF\n"))
+
+;; One cross-reference entry of d as text.
+(def- ent ((d rd/Doc) (k i64)) -> str
+  (match (rd/xref-entry d k)
+    ((rd/XFree) "f") ((rd/XAt o g) (cat (str o) "/" (str g))) ((rd/XIn o i) (cat (str o) "#" (str i))) (_ "-")))
+
+;; Entries lo..hi of a strictly opened file with its entry count, or the error.
+(def- ents ((s str) (lim po/Limits) (lo i64) (hi i64)) -> str
+  (match (rd/open-strict s lim)
+    ((r/Err e) e)
+    ((r/Ok d) (cat (str (rd/doc-xref-size d)) (ents-loop d lo hi "")))))
+
+;; Accumulates " entry" texts.
+(def- ents-loop ((d rd/Doc) (k i64) (hi i64) (acc str)) -> str
+  (if (fx> k hi) acc (ents-loop d (fx+ k 1) hi (cat acc " " (ent d k)))))
+
+;; Classic tables: row shapes, 15 and 16-digit fields, duplicate subsections and both limits.
+(def- check-classic-tables () -> i64
+  (let* ((lim (po/default-limits)) (b (body3)) (s (car b)) (r3 (rows (cdr b) "\r\n"))
+         (f0 "0000000000 65535 f\r\n")
+         (all (cat "f " (str (car (cdr b))) "/0 " (str (nth 1 (cdr b))) "/0 " (str (nth 2 (cdr b))) "/0"))
+         (t1 (lambda ((table str)) -> str (ents (with-xref s table "") lim 0 4)))
+         (bad "pdf: malformed cross-reference table") (many "pdf: too many cross-reference entries"))
+    (progn
+      (same (t1 (cat "0 4\n" f0 r3)) (cat "4 " all " -") "crlf rows")
+      (same (t1 (cat "0 4\n0 1 f " (rows (cdr b) " "))) (cat "4 " all " -") "space rows")
+      (same (t1 (cat "0 4%c\n0 1 f\n" (rows (cdr b) "%n\n"))) (cat "4 " all " -") "comments between rows")
+      (same (t1 (cat "0 4\n" f0 r3 "2 1\n0000000077 00000 n\r\n4 1\n999999999999999 00007 n\r\n")) (cat "5 " all " 999999999999999/7") "first definition wins")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n1000000000000000 00000 n\r\n")) bad "16-digit offset")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n00000000x1 00000 n\r\n")) bad "letter in an offset")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n0000000001 00000 x\r\n")) bad "row type")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n0000000001 00000n\r\n")) bad "row type joined to the generation")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n0000000001 n\r\n")) bad "missing generation")
+      (same (t1 (cat "0 4\n" f0 r3 "/ ")) bad "delimiter for a header")
+      (same (t1 (cat "0 4\n" f0 r3 "4 1\n0000000001 -0001 n\r\n")) bad "signed generation")
+      (same (t1 (cat "0 5\n" f0 r3)) bad "short table")
+      (same (t1 (cat "0 4\n" f0 r3 "4\n")) bad "header without a count")
+      (same (ents (with-xref s (cat "0 4\n" f0 r3 "7 1\n" f0) "") (po/limits-with-max-xref lim 5) 7 7) "5 f" "entry limit met")
+      (same (ents (with-xref s (cat "0 4\n" f0 r3 "2 2\n" f0 f0) "") (po/limits-with-max-xref lim 5) 7 7) many "entry limit over two subsections")
+      (same (ents (with-xref s (cat "0 4\n" f0 r3 "8 3\n" f0 f0 f0) "") (po/limits-with-max-objects lim 9) 7 10) "5 - f - -" "object-number limit"))))
+
+;; /Prev chains: the newer section wins whether it is the smaller or the larger one, free entries included.
+(def- check-prev-merge () -> i64
+  (let* ((lim (po/default-limits)) (b (body3)) (s (car b)) (f0 "0000000000 65535 f\r\n") (os (cdr b))
+         (big (cat "0 4\n" f0 (rows os "\r\n") "5 3\n0000000050 00000 n\r\n0000000060 00000 n\r\n" f0))
+         (small "2 1\n0000000022 00002 n\r\n6 2\n0000000000 00009 f\r\n0000000070 00000 n\r\n9 1\n0000000090 00000 n\r\n")
+         (chain (lambda ((old str) (new str)) -> str
+                  (let ((s1 (with-xref s old ""))) (ents (with-xref s1 new (cat "/Prev " (str (len s)) " ")) lim 0 9))))
+         (o1 (str (nth 0 os))) (o2 (str (nth 1 os))) (o3 (str (nth 2 os))))
+    (progn
+      (same (chain big small) (cat "8 f " o1 "/0 22/2 " o3 "/0 - 50/0 f 70/0 - 90/0") "small newer section")
+      (same (chain small big) (cat "8 f " o1 "/0 " o2 "/0 " o3 "/0 - 50/0 60/0 f - 90/0") "large newer section"))))
+
+;; Type 2, type 1 and free rows of a /W [1 2 1] cross-reference stream.
+(def- xrow ((ty i64) (a i64) (b i64)) -> str
+  (cat (bytes-byte ty) (bytes-byte (fxshr a 8)) (bytes-byte (fxand a 255)) (bytes-byte b)))
+
+;; Object num as a stream with the given dictionary entries and data.
+(def- stm ((num i64) (dict str) (data str)) -> str
+  (cat (str num) " 0 obj\n<< " dict " /Length " (str (len data)) " >>\nstream\n" data "\nendstream\nendobj\n"))
+
+;; Object streams: named by a hybrid /XRefStm, by a cross-reference stream alone (with and without a type field), and
+;; found again when the cross-reference data is lost.
+(def- check-object-streams () -> i64
+  (let* ((lim (po/default-limits)) (b (body3)) (os (cdr b)) (o5 (len (car b)))
+         (s (cat (car b) (stm 5 "/Type /ObjStm /N 3 /First 13" "6 0 2 6 6 20 (six) << /Kids [] >> (dup)"))) (o7 (len s))
+         (six (lambda ((d rd/Doc) (k i64)) -> str (cat (po/obj-str (rd/load d k) "-") " " (po/obj-kind (rd/load d 2)) (str (po/dict-has? (rd/load d 2) "Parent")))))
+         (xs (stm 7 "/Type /XRef /W [1 2 1] /Size 8 /Index [2 1 5 2] /Root 1 0 R" (cat (xrow 2 5 1) (xrow 1 o5 0) (xrow 2 5 0))))
+         (hy (with-xref (cat s xs) (cat "0 7\n0000000000 65535 f\r\n" (rows os "\r\n") "0000000000 00000 f\r\n0000000000 00000 f\r\n0000000000 00000 f\r\n") (cat "/XRefStm " (str o7) " ")))
+         (px (stm 7 "/Type /XRef /W [1 2 1] /Size 8 /Root 1 0 R"
+                  (cat (xrow 0 0 0) (xrow 1 (nth 0 os) 0) (xrow 1 (nth 1 os) 0) (xrow 1 (nth 2 os) 0) (xrow 9 1 1) (xrow 1 o5 0) (xrow 2 5 0) (xrow 1 o7 0))))
+         (pure (cat s px "startxref\n" (str o7) "\n%%EOF\n"))
+         (w0 (cat s (stm 7 "/Type /XRef /W [0 2 1] /Size 4 /Root 1 0 R" (cat (sub (xrow 1 0 0) 1 4) (sub (xrow 1 (nth 0 os) 0) 1 4) (sub (xrow 1 (nth 1 os) 3) 1 4) (sub (xrow 1 (nth 2 os) 0) 1 4)))
+                  "startxref\n" (str o7) "\n%%EOF\n"))
+         (lost (cat s "trailer\n<< /Root 1 0 R >>\n"))
+         (sparse (cat s "%" (rep-str "0123456789abcdef" 1024 (strbuf-new 16384)) "\ntrailer\n<< /Root 1 0 R >>\n"))
+         (opened (lambda ((f str)) -> str (match (rd/open f) ((r/Err e) e) ((r/Ok d) (cat (six d 6) " " (str (rd/doc-repaired d))))))))
+    (progn
+      (same (ents hy lim 0 7) (cat "7 f " (str (nth 0 os)) "/0 " (str (nth 1 os)) "/0 " (str (nth 2 os)) "/0 f " (str o5) "/0 5#0 -") "hybrid entries")
+      (same (opened hy) "six dictnil nil" "hybrid object stream")
+      (same (ents pure lim 4 7) (cat "8 f " (str o5) "/0 5#0 " (str o7) "/0") "stream entries")
+      (same (opened pure) "six dictnil nil" "cross-reference stream object stream")
+      (same (ents w0 lim 0 3) (cat "4 0/0 " (str (nth 0 os)) "/0 " (str (nth 1 os)) "/3 " (str (nth 2 os)) "/0") "default entry type")
+      (same (opened lost) "six dictnil t" "rebuilt object stream")
+      (same (opened sparse) "six dictnil t" "rebuilt object stream in a file of few objects"))))
+
+;; Text of code c in a CMap, or "-".
+(def- cm-at ((m (map i64 str)) (c i64)) -> str (get-or m c "-"))
+
+;; CMap rows whose "<HHHH>" tokens take the direct path, next to near misses of that shape that must not.
+(def- check-cmap-tokens () -> i64
+  (let* ((m (tx/parse-cmap (cat "9 beginbfchar <0001><0041> <0002> <00e9> <0003> <00E9> <000G> <0004> < 0043> <0005> <0044 > <00 06> <0045> <00415> <0046> "
+                                "<0007> [<0047>] <0008> <> <0009> <48> <0A0b> <4e00> endbfchar "
+                                "3 beginbfrange [<0041>] <0000> <0061> <0010> <0012> <FFFF> <0020> <0020> <> <0021> <0022> <58> <0030> <0031> <00410042> <0032> <0033> <004142> <0034> <0034> <" (rep-str "0041" 33 (strbuf-new 132)) "> <0040> <0043> [<0050> <0051>] <0051> <0050> <0060> endbfrange "
+                                "1 beginbfchar <0001> <005A> <0099")))
+         (full (tx/parse-cmap "beginbfrange <0100> <0001> <0041> <0000> <FFFF> <0041> <0000> <8000> <0042> <0000> <8000> <0100> endbfrange")))
+    (progn
+      (same (cat (cm-at m 1) (cm-at m 2) (cm-at m 3) (cm-at m 5) (cm-at m 6) (cm-at m 9) (cm-at m 2571)) (cat "Z" (bytes-byte 195) (bytes-byte 169) (bytes-byte 195) (bytes-byte 169) "DEH" (bytes-byte 228) (bytes-byte 184) (bytes-byte 128)) "bfchar tokens")
+      (same (cat (cm-at m 4) (cm-at m 66) (cm-at m 7) "[" (cm-at m 8) "]" (cm-at m 16720)) "C--[]F" "bfchar near misses")
+      (same (cat (hex-str (cm-at m 16) 0 (strbuf-new 8)) " " (hex-str (cm-at m 17) 0 (strbuf-new 8)) " " (hex-str (cm-at m 18) 0 (strbuf-new 8)) " " (hex-str (cm-at m 32) 0 (strbuf-new 8))) "efbfbf 00 01 00" "bfrange wrap")
+      (same (cat (cm-at m 33) (cm-at m 34) (cm-at m 48) (cm-at m 49) (cm-at m 64) (cm-at m 65) (cm-at m 66) (cm-at m 81) (cm-at m 80) (cm-at m 0) (cm-at m 50) (cm-at m 51) (cm-at m 52)) "XYABACPQ----AA-" "bfrange destinations")
+      (same (cat (hex-str (cm-at full 0) 0 (strbuf-new 8)) " " (hex-str (cm-at full 1694) 0 (strbuf-new 8)) " " (hex-str (cm-at full 1695) 0 (strbuf-new 8))) "c480 de9e dba1" "entry budget"))))
+
+;; Text of a CMap whose bfrange rows, over 1,000 codes, leave one or two of the 100,000 budgeted entries for more.
+(def- spent ((two bool) (more str)) -> (map i64 str)
+  (tx/parse-cmap (cat "beginbfrange " (rep-str "<0000> <03E7> <0020>\n" 99 (strbuf-new 2100)) (if two "<0000> <03E5> <0020> " "<0000> <03E6> <0020> ") more)))
+
+;; Exact limits of CMap rows: bad digits in a "<HHHH>" source, the 64-byte destination, the longest range, and what each
+;; row charges to the entry budget (the row after it is mapped only when an entry is left).
+(def- check-cmap-edges () -> i64
+  (let* ((bad (tx/parse-cmap "beginbfchar <FG00> <0041> <F0G0> <0042> <F00G> <0043> <GG00> <0044> <0GG0> endbfchar"))
+         (d64 (cat "<" (rep-str "0041" 32 (strbuf-new 128)) "> ")) (d66 (cat "<" (rep-str "0041" 33 (strbuf-new 132)) "> "))
+         (fit (tx/parse-cmap (cat "beginbfchar <0001> " d64 "<0002> " d66 "endbfchar beginbfrange <0003> <0003> " d64 "<0004> <0004> " d66 "<0005> <0006> [" d64 d66 "]")))
+         (at4 (lambda ((m (map i64 str))) -> str (cat (cm-at m 0) (cm-at m 4097) (cm-at m 4098) (cm-at m 4099))))
+         (wide (lambda ((hi str)) -> str (at4 (spent nil (cat "<000000> <" hi "> <0041> <1001> <1001> <0042>"))))))
+    (progn
+      (same (cat (str (len bad)) (cm-at bad 65) (cm-at bad 67)) "2BD" "bad digit in a source code")
+      (same (cat (str (len fit)) " " (str (len (cm-at fit 1))) " " (str (len (cm-at fit 3))) " " (str (len (cm-at fit 5)))) "3 32 32 32" "64-byte destinations")
+      (same (at4 (spent t (cat "endbfrange beginbfchar <1001> " d66 "<1002> <0042> <1003> <0043>"))) " -B-" "an overlong bfchar destination is charged")
+      (same (at4 (spent nil (cat "<1001> <1002> " d66 "<1003> <1003> <0043> <1002> <1002> <0042>"))) " --C" "an overlong bfrange destination is free")
+      (same (at4 (spent t "<1001> <100A> [<0041>] <1002> <1002> <0042> <1003> <1003> <0043>")) " AB-" "a short array charges its entries")
+      (same (at4 (spent t "<1001> <1002> [<0041> <0042> <0043>] <1003> <1003> <0043>")) " AB-" "a long array charges its range")
+      (same (cat (wide "01869E") " " (wide "01869F") " " (wide "0186A0") " " (wide "0186A1")) "A--- A--- A---  B--" "longest range"))))
+
+;; Type0 font with the given CMap and /W entries (default width 1000).
+(def- w-font ((cmap str) (w str)) -> tx/Font
+  (match (po/parse-object (cat "<< /Subtype /Type0 /DescendantFonts [<< /DW 1000 /W [" w "] >>] >>"))
+    ((r/Ok (po/PDict kv)) (tx/load-font (mk-doc) (po/PDict (cons (cons "ToUnicode" (po/PStream nil cmap)) kv))))
+    (_ (error "w-font"))))
+
+;; Width of the two-byte code c.
+(def- cw ((f tx/Font) (c i64)) -> str (str (f64->int (tx/text-width f (cat (bytes-byte (fxshr c 8)) (bytes-byte (fxand c 255)))))))
+
+;; The space code is the smallest one mapped to " ", and /W ranges and lists stop exactly at the 100,000-entry budget.
+(def- check-space-and-widths () -> i64
+  (let* ((w "3 [111] 300 [222] 500 [333] 255 [444 555]") (many " endbfchar beginbfrange <1000> <1200> <0041> endbfrange beginbfchar ") (sp (lambda ((c str)) -> str (str (f64->int (tx/font-space-width (w-font (cat "beginbfchar " c " endbfchar") w))))))
+         (f (w-font "" "10 10 1 20 22 2 30 [3 4 5] 21 [6] 40 39 7 50 50 8"))
+         (g (w-font "" "0 65535 11 0 65535 22 5 5 33")) (g2 (w-font "" "0 65535 11 70000 104462 22 5 [33 44] 7 7 55"))
+         (g3 (w-font "" "0 65535 11 0 34464 22")) (g4 (w-font "" "0 65535 11 0 34463 22 5 5 33")))
+    (progn
+      (same (cat (sp "<0003> <0020> <012C> <0020>") " " (sp "<01F4> <0020> <012C> <0020>") " " (sp "<01F4> <0020>") " " (sp "<0003> <0041>")) "111 222 333 500" "space code")
+      (same (cat (sp (cat "<0003> <0020> <012C> <0020>" many)) " " (sp (cat "<01F4> <0020> <012C> <0020>" many)) " " (sp (cat "<00FF> <0020> <0100> <0020>" many)) " " (sp (cat "<0003> <0041>" many))) "111 222 444 500" "space code of a large map")
+      (same (cat (cw f 10) " " (cw f 11) " " (cw f 20) " " (cw f 21) " " (cw f 22) " " (cw f 30) " " (cw f 32) " " (cw f 33) " " (cw f 50)) "1 1000 2 6 2 3 5 1000 1000" "ranges and lists")
+      (same (cat (cw g 5) " " (cw g 34463) " " (cw g 34464) " " (cw g 65535)) "22 22 11 11" "width budget")
+      (same (cat (cw g2 5) " " (cw g2 6) " " (cw g2 7)) "33 11 11" "width budget within a list")
+      (same (cat (cw g3 34463) " " (cw g3 34464) " " (cw g4 34463) " " (cw g4 34464) " " (cw g4 5)) "22 11 22 11 22" "range one entry over the width budget"))))
+
+;; Text shown with an identity Type0 font, as hex.
+(def- shown ((us str)) -> str
+  (match (tx/text-of-content (mk-doc) (po/PDict (list (cons "Font" (po/PDict (list (cons "F" (po/PDict (list (cons "Subtype" (po/PName "Type0")))))))))) (cat "BT /F 9 Tf <" us "> Tj ET"))
+    ((r/Ok s) (hex-str s 0 (strbuf-new 64))) ((r/Err e) e)))
+
+;; Right-to-left characters at both ends of every lead-byte range are found after other multi-byte characters; the
+;; neighbours just outside keep the left-to-right order.
+(def- check-rtl-leads () -> i64
+  (progn
+    (same (shown "4E0005900591") "e4b880d691d690" "D6 lead")
+    (same (shown "4E0007FF07FE") "e4b880dfbedfbf" "DF lead")
+    (same (shown "00E908FF08FE") "c3a9e0a3bee0a3bf" "E0 lead")
+    (same (shown "D83DDE00FB1DFB1E") "f09f9880efac9eefac9d" "EF AC lead")
+    (same (shown "4E01FEFFFE70") "e4b881efb9b0efbbbf" "EF BB lead")
+    (same (shown "4E00058F0900FFFD") "e4b880d68fe0a480efbfbd" "neighbours")))
+
 ;; Entrypoint executing all Wave-8T differential, SWAR, carry-trap, CMap, bounded-chunk, Form XObject, and golden assertions.
 (def main () -> str
   (bind (dg cnt) (compute-golden)
-    (let* ((_ (assert-eq (fx= cnt 3836) (cat "expected 3836 cases, got " (str cnt))))
+    (let* ((_ (progn (check-classic-tables) (check-prev-merge) (check-object-streams) (check-cmap-tokens) (check-cmap-edges) (check-space-and-widths) (check-rtl-leads)))
+           (_ (assert-eq (fx= cnt 3836) (cat "expected 3836 cases, got " (str cnt))))
            (_ (assert-eq (equal dg "a7abd1135d0d9f4c0be4bf4539981b1ba01c7d74c4554fbd17fde7746cd1c304")
                          (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
       (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg))))
