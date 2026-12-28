@@ -16,6 +16,17 @@
 (extern-c x-symlink "symlink" ((target c-str) (path c-str)) -> i32)
 (extern-c x-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
 (extern-c x-truncate "truncate" ((path c-str) (n i64)) -> i32)
+(extern-c x-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+
+;; Let Linux report EFBIG for an RLIMIT_FSIZE failure instead of terminating this test process.
+(def- try-sparse-truncate ((truncate! (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((sigxfsz 25)
+         (sig-ign 1)
+         (old (x-signal sigxfsz sig-ign)))
+    (check! (not (= old 18446744073709551615)) "ignore SIGXFSZ for sparse truncate")
+    (let ((rc (truncate!)))
+      (check-eq! (x-signal sigxfsz old) sig-ign "restore SIGXFSZ handler")
+      rc)))
 
 ;; One session under test: context, registry, runtime state and a private directory with a trailing slash.
 (struct Env (ctx int) (reg rt/VerbRegistry) (st rt/RtState) (dir str))
@@ -398,8 +409,9 @@
     (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
     ;; A sparse file large enough for the declared length, so only the header cap can refuse it.
     (spit! path (cat (bytes-u64 67108865) "{}"))
-    (check-eq! (x-truncate path 70000000) 0 "grow sparse file")
-    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "64 MiB")
+    (if (fx= (try-sparse-truncate (lambda () (x-truncate path 67108873))) 0)
+      (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "64 MiB")
+      (print "[SKIP] 64 MiB header cap: could not grow sparse file past the cap"))
     (print (cat "[PASS] hostile files: " (str (length (bad-headers))) " headers, " (str (len img)) " truncations, header sizes"))
     t))
 
@@ -586,15 +598,44 @@
     (print "[PASS] sessions: isolation, limits, statistics, teardown (also when poisoned)")
     t))
 
-;; statx and the header reader must reject values outside the fixnum domain without trapping.
+;; Refuse a wide data offset before publishing a file id that ST_LOAD could use.
+(def- refuse-wide-offset! ((e Env) (path str) (next-id str) (end str) (reason str)) -> bool (!ffi !dyn !fs)
+  (let ((header (cat "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0," end "]}}")))
+    (spit! path (stc/st-frame header "x"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" reason)
+    (err! e "ST_LOAD" (list next-id "a" "raw") "ERR_INVALID_ARG" "unknown safetensors file id")))
+
+;; Preserve the exact statx overflow probe where supported; ext4 can still exercise the high size word.
+(def- test-wide-sparse! ((e Env) (path str)) -> bool (!io !ffi !dyn)
+  (cond
+    ((fx= (try-sparse-truncate (lambda () (x-truncate path 1152921504606846976))) 0)
+     (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "file size")
+     (print "[PASS] full-width sparse file: 2^60-byte file size rejected"))
+    ((fx= (try-sparse-truncate (lambda () (x-truncate path 1099511627776))) 0)
+     (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid for a 1099511627776-byte file")
+     (print "[PASS] full-width sparse file: 1 TiB fallback, oversized header rejected"))
+    (t (print "[SKIP] full-width sparse file: truncate failed at both 2^60 bytes and 1 TiB")))
+  t)
+
+;; Header length, offset overflow and offset bounds checks must run even without sparse files.
 (def test-full-width! ((e Env)) -> bool (!io !ffi !dyn !fs)
-  (let ((path (p e "wide.safetensors")))
+  (let ((path (p e "wide.safetensors")) (valid (stc/st-frame "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}" "x")))
+    (spit! path valid)
+    (let* ((f (head (ok! e "ST_OPEN" (list path)))) (next-id (str (fx+ (int f) 1))))
+      (ok! e "ST_CLOSE" (list f))
+      (refuse-wide-offset! e path next-id "1152921504606846975" "data_offsets outside the data section")
+      (refuse-wide-offset! e path next-id "1152921504606846976" "integer overflow")
+      (refuse-wide-offset! e path next-id "9223372036854775807" "integer overflow")
+      (spit! path valid)
+      (let ((g (head (ok! e "ST_OPEN" (list path)))))
+        (check-eq! g next-id "failed opens did not consume a file id")
+        (ok! e "ST_CLOSE" (list g))))
+    (spit! path (cat (bytes-u64 9223372036854775807) "{}"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
     (spit! path (cat (bytes-u64 1152921504606846976) "{}"))
     (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
-    (check-eq! (x-truncate path 1152921504606846976) 0 "create sparse 2^60-byte fixture")
-    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "file size")
-    (print "[PASS] full-width bounds: 2^60-byte sparse file and header rejected")
-    t))
+    (print "[PASS] full-width headers: 2^60 and 2^63-1 lengths and offsets rejected; no loadable id")
+    (test-wide-sparse! e path)))
 
 ;; Run the file tests in a private directory under /tmp, which the guard allows.
 (def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
