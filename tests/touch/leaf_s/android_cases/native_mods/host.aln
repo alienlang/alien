@@ -1,89 +1,136 @@
-;;; Host C11 checks for the Android leaf: shared visibility, bridge plans, O2, sanitizers and Valgrind.
-
+;;; ELF and C-ABI case checks for the Android host leaf and JNI bridge, with the mutants each one must kill.
 (module android_cases.native_mods.host
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
   (import android_leaf_s_helpers :as alh)
-  (import android_leaf_s_bridge_fixtures :as bridge)
-  (import android_leaf_s_settle_helpers :as alsh)
-  (import android_leaf_s_track_helpers :as tr)
+  (import helpers.android_leaf_s_host_probes :as host)
+  (import android_cases.jni_rows :as jr)
+  (import android_cases.leaf_verdict_rows :as vr)
+  (import android_cases.programs :as pg)
   (import android_cases.common)
   (import android_cases.native_mods.elf_wrapper :only (check-header-parity))
-  (import android_cases.native_mods.unit_wire)
-  (import android_cases.native_mods.unit_models)
-  (import android_cases.native_mods.unit_host)
   (export run-host-checks)
 
-  ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
-  (def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
-    (let* ((src (sh/path-join wd "san_probe.c")) (bin (sh/path-join wd "san_probe"))
-           (_ (write-file src "int main(void) { return 0; }\n"))
-           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-      (if (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+  ;; Link program kind in wd with extra flags and inputs, run it through the wrapper pre, and require check code 0.
+  (def- passes ((cc str) (wd str) (kind str) (sigs (list str)) (label str) (extra (list str)) (pre (list str))) -> i64 (!io !exec)
+    (let* ((bin (cat kind "_run")) (cmd (pg/link-cases cc wd kind sigs bin extra))
+           (err (pg/case-verdict (pg/run-cases cmd (append pre (list (sh/path-join wd bin)))) 0)))
+      (gate! (equal err "") (cat "(" label ")") (cat "test_android_leaf_s " label ": " err))))
 
-  ;; Build + run the unit binary with `extra` flags; returns 0 ok or -1 (prints diagnostics).
-  (def- build-run ((cc str) (label str) (src str) (obj str) (inc str) (bin str) (extra (list str))) -> i64 (!io !exec)
-    (let* ((cb (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                                    (append extra (list src obj "-o" bin))) ""))
-           (er (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cb 2)))))
-      (gate! (= (at er 0) 0) (cat "(" label ")") (cat "test_android_leaf_s " label ":\n" (at er 1) (at er 2)))))
+  ;; The emitted header of every leaf is warning-free C11.
+  (def- check-header-c ((cc str) (wd str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" (sh/path-join wd "am_android_leaf_s.h") "-x" "c" "/dev/null") "")))
+      (gate! (= (at r 0) 0) "(emitted header: C11, -Werror)" (cat "test_android_leaf_s emitted header: " (at r 2)))))
+
+  ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+  (def- probe-san ((cc str) (wd str) (flags (list str))) -> bool !exec
+    (let ((bin (sh/path-join wd "san_probe")))
+      (and (= (at (sh/exec-cmd (append (list cc "-x" "c" "-") (append flags (list "-o" bin))) "int main(void) { return 0; }\n") 0) 0)
+           (= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
   ;; Link a -nostdlib shared object around the freestanding leaf: 0 exported am_and_s_* and 0 JUMP_SLOT relocations.
-  (def- check-shared ((cc str) (re str) (wd str) (obj str) (inc str)) -> i64 (!io !fs !exec)
-    (let* ((c (sh/path-join wd "use_leaf.c")) (so (sh/path-join wd "libuse_leaf.so"))
-           (_ (write-file c (cat "#include <stdint.h>\n#include \"am_android_leaf_s.h\"\n"
-                                 "int64_t use_leaf(int64_t a) { return am_and_s_scalar(2, a, 1, 0, 0, 0, 0, 0); }\n")))
-           (cb (sh/exec-cmd (list cc "-std=c11" "-shared" "-fPIC" "-nostdlib" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
-                                  c obj "-o" so) ""))
+  (def- check-shared ((cc str) (re str) (wd str) (obj str) (sigs (list str))) -> i64 (!io !exec)
+    (let* ((so (sh/path-join wd "libuse_leaf.so"))
+           (cb (sh/exec-cmd (append (list cc "-shared" "-fPIC" "-nostdlib" (sh/path-join wd "verdict.o") obj "-o" so) sigs) ""))
            (ds (if (= (at cb 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at cb 2))))
            (rl (if (= (at ds 0) 0) (sh/exec-cmd (list re "-rW" so) "") ds)))
-      (gate! (and (= (at rl 0) 0) (not (s/contains (at ds 1) "am_and_s_")) (s/contains (at ds 1) "use_leaf")
-                  (not (s/contains (at rl 1) "JUMP_SLOT")))
-             "(shared -fPIC .so: 0 exported am_and_s_*, 0 JUMP_SLOT)"
+      (gate! (and (= (at rl 0) 0) (not (s/contains (at ds 1) " am_and_s_")) (s/contains (at ds 1) " leaf_cases")
+                  (not (s/contains (at rl 1) " am_and_s_")))
+             "(shared -fPIC .so: 0 exported or dynamically relocated am_and_s_*)"
              (cat "test_android_leaf_s shared visibility / PLT:\n" (at ds 1) (at rl 1) (at rl 2)))))
 
-  ;; Check the exact production prototypes and compile every plan variant with IR verification enabled.
-  (def- check-bridge-plans ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((inc (cat root "/ext/touch/android")) (hdr (cat wd "/bridge_emit.h")) (obj (cat wd "/bridge.o"))
-           (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (leaf (cat wd "/bridge.aln"))
-           (csrc (read-file (cat inc "/am_jni_bridge.c"))) (cfile (cat wd "/am_jni_bridge.c"))
-           (killed "leaf mutant killed: JNI bridge")
-           (cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
-                      "--emit-header" hdr "--file" leaf "--out-obj" obj))
-           (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge/bridge-plan-c)))
-           (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffunction-sections"
-                       "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
-                       probe obj (cat wd "/am_android_leaf_s_" htgt ".o") "-o" (cat wd "/bridge_probe"))))
-      (chain-zero!
-        (bridge/bridge-plan-runs cmd link wd leaf src killed (list (vec "baseline" "" "0")))
-        (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr)
-        (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed:" (bridge/bridge-guard-mutants))
-        (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
+  ;; Run mutants (code label needle replacement) of src: write each to file, rebuild with cmds and require its exact check
+  ;; code. A needle that does not match exactly once is a failure. Returns 0, or -1 when any mutant survives.
+  (def- kill-mutants ((cmds (list (list str))) (bin str) (file str) (src str) (label str) (ms any) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null ms) (if (> bad 0) -1 0)
+      (let* ((m (car ms)) (patched (host/replace-once src (nth 2 m) (nth 3 m))) (_ (write-file file (if (null patched) src patched)))
+             (r (build-all cmds)) (err (if (null patched) "needle not found once" (pg/case-verdict (if (= (car r) 0) (sys-exec (list bin) "") r) (car m)))))
+        (if (equal err "") (log-ok (cat label (nth 1 m) " (exit " (str (mod (car m) 256)) ", check " (str (car m)) ")"))
+          (log-fail (cat "test_android_leaf_s mutant survived: " label (nth 1 m) " '" (nth 2 m) "': " err)))
+        (kill-mutants cmds bin file src label (cdr ms) (if (equal err "") bad (+ bad 1))))))
+  (def- build-all ((cmds (list (list str)))) -> (list any) !exec
+    (if (null cmds) (list 0 "" "")
+      (let ((r (sys-exec (car cmds) ""))) (if (= (car r) 0) (build-all (cdr cmds)) (list -1 "" (nth 2 r))))))
 
-  ;; Host C11 checks: shared visibility, O2 unit run, ASan/UBSan run and Valgrind Memcheck.
+  ;; Command that builds leaf source file into obj, with the extra flags hdr.
+  (def- leaf-cmd ((root str) (htgt str) (file str) (obj str) (hdr (list str))) -> (list str)
+    (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--file" file "--out-obj" obj) hdr))
+
+  ;; C source src with external linkage for each file-local declaration in xs, so that bridge_state.als and the cases can link to it.
+  (def- expose ((src str) (xs (list str))) -> str
+    (if (null xs) src
+      (let ((r (host/replace-once src (cat "static " (car xs)) (car xs)))) (if (null r) (error (cat "no single static " (car xs))) (expose r (cdr xs))))))
+
+  ;; Bridge and JNI leaf: the sources pass and the leaf's prototypes match, then every mutant of each fails.
+  (def- check-bridge ((root str) (wd str) (cc str) (htgt str) (memcheck (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((inc (cat root "/ext/touch/android")) (leaf (cat wd "/bridge.aln")) (obj (cat wd "/bridge_leaf.o")) (bin (cat wd "/bridge"))
+           (lsrc (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (bfile (cat wd "/am_jni_bridge.c"))
+           (bsrc (expose (read-file (cat inc "/am_jni_bridge.c"))
+                         (list "jlong slot_transition(" "void slot_release(" "jsize pack_receipts(" "AmJniSlot g_slots["
+                               "int copy_in_bytes_slice(")))
+           (_1 (write-file leaf lsrc)) (_2 (write-file bfile bsrc))
+           (c (pg/compile-cases root wd "bridge" htgt)) (build (leaf-cmd root htgt leaf obj (list "--verify-ir" "--emit-header" (cat wd "/bridge_emit.h"))))
+           (link (pg/link-cases cc wd "bridge" (at c 2) "bridge"
+                   (list "-O2" "-Wpedantic" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
+                         "-Dfree=tracked_free" "-DALIEN_TOUCH_ANDROID_SHIM" "-DALIEN_TOUCH_EMBED_AOT" "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"demo\""
+                         "-include" (cat wd "/bridge_emit.h") bfile obj (cat wd "/am_android_leaf_s_" htgt ".o"))))
+           (r (if (= (at c 0) 0) (build-all (list build link)) (list -1 "" (at c 1))))
+           (err (if (= (car r) 0) (pg/case-verdict (sys-exec (list bin) "") 0) (nth 2 r))))
+      (if (not (equal err "")) (log-fail (cat "test_android_leaf_s bridge cases: " err))
+        (chain-zero!
+          ;; ASan global registration would retain unused slab-table sections with unrelated runtime dependencies.
+          ;; Instrument the live C accesses, stack and heap instead; Alien-S objects have no sanitizer lowering.
+          (if (probe-san cc wd (list "-fsanitize=address,undefined"))
+            (let* ((slink (pg/link-cases cc wd "bridge" (at c 2) "bridge_san"
+                            (append (list "-g" "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer")
+                                  (append (if (s/contains cc "clang") (list "-mllvm" "-asan-globals=0") (list "--param" "asan-globals=0"))
+                                  (list "-Wpedantic" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
+                                  "-Dfree=tracked_free" "-DALIEN_TOUCH_ANDROID_SHIM" "-DALIEN_TOUCH_EMBED_AOT" "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"demo\""
+                                  "-include" (cat wd "/bridge_emit.h") bfile obj (cat wd "/am_android_leaf_s_" htgt ".o"))))))
+                   (serr (pg/case-verdict (pg/run-cases slink (list (sh/path-join wd "bridge_san"))) 0)))
+              (gate! (equal serr "") "(ASan + UBSan bridge: instrumented C accesses, no global redzones)" (cat "test_android_leaf_s ASan + UBSan bridge: " serr)))
+            (progn (log-skip "(ASan+UBSan bridge): sanitizer runtime unavailable") 0))
+          (if (null memcheck) (progn (log-skip "(Valgrind bridge): valgrind not found") 0)
+            (let ((verr (pg/case-verdict (sys-exec (append memcheck (list bin)) "") 0)))
+              (gate! (equal verr "") "(Valgrind Memcheck bridge: 0 errors, 0 leaks)" (cat "test_android_leaf_s Valgrind Memcheck bridge: " verr))))
+          (check-header-parity (cat inc "/am_jni_leaf_s.h") (cat wd "/bridge_emit.h"))
+          (kill-mutants (list link) bin bfile bsrc "JNI bridge mutant killed: " (jr/bridge-mutants) 0)
+          (progn (write-file bfile bsrc) (kill-mutants (list build link) bin leaf lsrc "leaf mutant killed: JNI bridge" (jr/plan-mutants) 0))))))
+
+  ;; Signal deaths have a negative raw status, so they never look like a check code.
+  (def- check-exit-raw () -> i64 (!io !exec)
+    (let ((k (sys-exec (list "/bin/sh" "-c" "kill -9 $$") "")) (n (sys-exec (list "/bin/sh" "-c" "echo UNIT FAIL 460 got 0 >&2; exit 204") "")))
+      (gate! (and (< (car k) 0) (not (equal (pg/case-verdict k 137) "")) (equal (pg/case-verdict n 460) "") (not (equal (pg/case-verdict n 204) ""))
+                  (not (equal (pg/case-verdict n 461) "")))
+             "(raw exit status: signal death rejected, normal exit accepted)"
+             (cat "test_android_leaf_s raw exit status self-test: kill " (str (car k)) ", exit " (str (car n))))))
+
+  ;; Host C-ABI checks: the bridge, shared visibility, the leaf cases at O2, under ASan/UBSan and under Memcheck, and the
+  ;; verdict mutants of the leaf.
   (def run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc"))))
-      (if (null cc) (log-skip "(host C11 checks): no C compiler found")
-        (let* ((obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
-               (src (sh/path-join wd "am_android_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1-text) (unit-c-part2-text) (unit-c-part4-text) (unit-c-part5-text) (unit-c-part6-text)
-                                       (unit-c-part7-text) (unit-c-part8-text) (unit-c-part9-text) (unit-c-part10-text) (unit-c-part11-text)
-                                       (unit-c-part3-text) (alh/unit-c-plan) (alh/unit-c-plan-fuzz)
-                                       (alh/unit-c-overlap) (alh/unit-c-turn) (alh/unit-c-commit)
-                                       (alsh/unit-c-settle) (tr/unit-c-track) (tr/unit-c-main))))
-               (bin (sh/path-join wd "unit_o2"))
-               (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                          "-fno-omit-frame-pointer"))
-               (vg (sh/which "valgrind")))
-          (chain-ok!
-            (check-bridge-plans root wd cc htgt)
-            (check-shared cc re wd obj wd)
-            (build-run cc "O2 unit + fuzz" src obj wd bin nil)
-            (if (probe-san cc wd san)
-              (build-run cc "ASan + UBSan" src obj wd (sh/path-join wd "unit_san") san)
-              (log-skip "(ASan+UBSan): sanitizer runtime unavailable"))
-            (if (null vg) (log-skip "(Valgrind): valgrind not found")
-              (let ((ev (sh/exec-cmd (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" bin)) "")))
-                (gate! (= (at ev 0) 0) "(Valgrind Memcheck: 0 errors, 0 leaks)"
-                       (cat "Valgrind:\n" (at ev 1) (at ev 2)))))))))))
+      (if (null cc) (log-skip "(host C-ABI checks): no C compiler found")
+        (let* ((obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o"))) (w (pg/compile-cases root wd "wire" htgt)) (v (pg/compile-cases root wd "verdict" htgt))
+               ;; These Alien-S objects cannot be compiler-instrumented; Memcheck covers their accesses directly.
+               (san (list "-g" "-O2" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer" obj))
+               (vg (sh/which "valgrind"))
+               (memcheck (if (null vg) nil (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q"))))
+               (ma (sh/path-join wd "mutant.aln")) (mo (sh/path-join wd "mutant.o")) (lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln"))))
+          (if (not (and (= (at w 0) 0) (= (at v 0) 0))) (log-fail (cat "test_android_leaf_s case programs: " (at w 1) (at v 1)))
+            (chain-ok!
+              (check-bridge root wd cc htgt memcheck)
+              (check-header-c cc wd)
+              (check-shared cc re wd obj (at v 2))
+              (passes cc wd "wire" (at w 2) "O2 wire, ledger and grammar cases + random families" (list "-O2" obj) nil)
+              (passes cc wd "verdict" (at v 2) "O2 host verdict cases + random families" (list "-O2" obj) nil)
+              (if (probe-san cc wd (list "-fsanitize=address,undefined"))
+                (chain-zero! (passes cc wd "wire" (at w 2) "ASan + UBSan runtime wire (intercepted libc)" san nil)
+                             (passes cc wd "verdict" (at v 2) "ASan + UBSan runtime verdicts (intercepted libc)" san nil))
+                (log-skip "(ASan+UBSan): sanitizer runtime unavailable"))
+              (if (null vg) (log-skip "(Valgrind): valgrind not found")
+                (chain-zero! (passes cc wd "wire" (at w 2) "Valgrind Memcheck wire: 0 errors, 0 leaks" (list "-O2" obj) memcheck)
+                             (passes cc wd "verdict" (at v 2) "Valgrind Memcheck verdicts: 0 errors, 0 leaks" (list "-O2" obj) memcheck)))
+              (check-exit-raw)
+              (kill-mutants (list (leaf-cmd root htgt ma mo (list "--allow-static-mut")) (pg/link-cases cc wd "verdict" (at v 2) "mutant" (list mo)))
+                            (sh/path-join wd "mutant") ma lsrc "leaf mutant killed: " (vr/verdict-mutants) 0))))))))

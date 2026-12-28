@@ -1,0 +1,247 @@
+;;; C-ABI cases of the host verdict leaves: event admission, turns, commits, settles, tracking, scrolls, property
+;;; staging and tree edits. Every leaf mutant below must fail the check with its own code.
+(module android_cases.leaf_verdict_rows
+  (import android_cases.rows :only (join))
+  (export verdict-rows verdict-mutants)
+
+  ;; Event admission (460-467). The tap reads its enabled bit only under Wave 3. A pan packs vx and vy as Java shorts.
+  (def- event-rows () -> any
+    '(460 (set64 e 2 1 5 5 9 7 261 7 0 0 0 0 0 0 0 0) (ev e 128 o 72 0) (is64 o 9 7 _ _ _ _ 5)
+      (p64 (+ e 48) 5) (ev e 128 o 72 -102) (p64 (+ e 8) 0) (ev e 128 o 72 0)
+      466 (set64 e 16 _ 0x1ffffffff 0x1ffffffff _ _ _ _ _ -3 4 -1 2 1) (ev e 128 o 72 0) (is64 o _ _ _ -3 -65534 4 -1 1)
+      ;; TEXT_CHANGE: the revision rollover comes before the text cap.
+      467 (set64 e 4 _ 5 5 _ _ 6 _ _ 0xffffff00) (ev e 128 o 72 1) (set64 (+ e 72) 0xfffffefe _ _ _ _ 2) (ev e 128 o 72 -1)
+      (p64 (+ e 112) 0) (ev e 128 o 72 0) (is64 o _ _ _ _ -258)
+      461 (fill o 72 165) (ev 0 128 o 72 -1) (ev e 128 0 72 -1) (ev e 120 o 72 -1) (ev e 136 o 72 -1) (ev e 128 o 64 -1)
+      (ev e -128 o 72 -1) (ev e min o 72 -1) (ev e 128 o min -1) (ev e 128 o 80 -1) (ev_gate 0 128 -1) (ev_args e 128 0 72 -1)
+      (ev_bound 0 128 0 0) (ev_bound e 64 0 0) (same o 72 165 1) (admit e 128 o 72 0) (admit e 128 0 72 -1)
+      (fill o 72 165) (p64 e 8) (ev e 128 o 72 -1) (same o 72 165 1)
+      ;; The event may overlap the result, so every word is read before the first write.
+      462 (set64 e 15 _ _ _ _ _ _ _ _ 11 12 13 14) (ev e 128 e 72 0) (is64 e 9 _ _ 11 12 13 _ 14)
+      463 (events 1000000 = 0x27b3bf015725603a)))
+
+  ;; Turns (470-478), commit epochs (475, 477, 479) and commits (480-492). `any` accepts a result, whose bit 42 says valid.
+  (def- turn-rows () -> any
+    '(470 (turn 0 1 1 1 1 15 0 0) (turn 0 1 1 1 1 16 0 (tv 3 -1))
+      471 (turn 0 1 5 5 6 0 0 (tv 3 -15)) (turn 4 2 5 5 6 0 0 (tv 3 -15))
+      472 (turn 1 1 1 1 1 -5 0 (tv 3 -15)) (turn 1 1 1 1 1 -2 0 (tv 7 -2)) (turn 1 1 1 1 1 512 0 0)
+      473 (turn 2 1 1 1 1 0 1 (tv 3 0)) (turn 2 1 1 1 2 0 0 (tv 3 -15))
+      474 (turn 3 -7 1 1 1 0 0 (tv 3 -7)) (turn 3 2 1 1 1 0 0 0)
+      475 (epoch 3 1 0 4 1) (epoch 5 5 1 4 0) (epoch 6 5 1 4 2)
+      476 (turn 0 2 9 1 1 0 0 (tv 1 2)) (turn 0 0x100000001 1 1 1 0 0 0) (turn 4 0x100000000 1 1 1 0 0 (tv 1 0))
+      (turn 4 2 1 1 1 0 0 0)
+      477 (turn 0 1 1 1 1 -1 0 (tv 3 -1)) (turn 1 1 1 1 1 513 0 (tv 7 -1)) (turn 5 1 1 1 1 0 0 (tv 1 -1))
+      (turn -1 2 1 1 1 0 0 (tv 1 -1)) (epoch 0 -1 0 4 0) (epoch -3 -9 1 4 0)
+      478 (scalars 24 500000 (rnd -1 7) edge edge (arg 2) (arg 3) (rnd -15 40) (rnd 0 2) = 0x3cdbbb1a6cecc8cb)
+      (scalars 24 500000 (rnd 0 2) 1 edge (arg 2) (near 3) (rnd -15 545) (rnd 0 2) = 0xc4736f022e27c16b)
+      479 (scalars 25 1000000 edge (near 0) (rnd 0 3) edge 0 0 0 = 0x3d56256741f3391)
+      492 (commit 4 0 3 1 4 any) (bit 42 1) (commit 16 0 3 1 4 any) (bit 42 1) (commit 0 0 0 0 0 any) (bit 42 1) (commit 3 -7 3 1 4 any) (bit 42 1)
+      (scalar 32 0 0 0 0 0 0 0 0)
+      480 (commit 2 0 3 1 4 (cv 13 -26)) (commit 6 -7 3 1 4 (cv 13 -26))
+      481 (commit 3 0 3 1 4 (cv 0 -26)) (commit 15 5 3 1 4 (cv 0 -26))
+      482 (commit 4 0 3 1 4 (cv 0 0)) (commit 5 -7 3 1 4 (cv 0 0)) (commit 12 1 3 1 4 (cv 0 0))
+      483 (commit 0 -7 3 1 4 (cv 6 -7)) (commit 8 -2147483648 3 1 4 (cv 6 -2147483648))
+      484 (commit 1 -3 3 1 4 (cv 16 -3)) (commit 9 -21 3 1 4 (cv 16 -21))
+      485 (commit 8 0 5 5 0 (cv 288 0)) (commit 8 1 5 5 0 (cv 800 0))
+      486 (commit 0 0 6 5 0 (cv 416 0)) (commit 0 0 3 1 4 (cv 352 0))
+      487 (commit 1 0 9 1 4 (cv 256 0)) (commit 9 2 9 1 4 (cv 256 0)) (commit 1 1 9 1 4 (cv 256 0))
+      488 (commit 0 0xffffffff 3 1 4 (cv 6 -1)) (commit 0 0x100000000 3 3 0 (cv 288 0))
+      489 (commit 16 0 3 1 4 (cv 0 -1)) (commit -1 0 3 1 4 (cv 0 -1)) (commit min 0 3 1 4 (cv 0 -1))
+      490 (commit 8 0 3 1 4 (cv 416 0)) (commit 8 0 3 3 4 (cv 288 0))
+      491 (scalars 26 1000000 (rnd 0 18) edge edge (near 2) edge 0 0 = 0x55ba4c8659667a79)))
+
+  ;; Settles (540-558). The fact word is the kind, 256 closed, 512 undispatched, 1024 rollover reset, 2048 track kept,
+  ;; 4096 sample pending or TEXT_CHANGE bound, and a scroll node's kind above bit 16.
+  (def- settle-rows () -> any
+    '(540 (settle 0 0 0 0 0 0 0 (cv 0 0)) (settle 1028 0 5 5 6 2 4 any) (bit 42 1) (settle -1 0 0 0 0 0 0 any) (bit 42 1)
+      541 (settle 1028 0 5 5 6 2 4 any) (low -102) (settle 1028 -3 5 5 6 2 4 any) (low -3)
+      542 (settle 1028 0 5 5 6 2 4 (cv 0 -102)) (settle 1028 -3 5 5 6 2 4 (cv 4 -3)) (settle 1284 7 5 5 6 2 4 (cv 4 7))
+      543 (settle 516 -1 5 5 6 2 4 (cv 4 -1)) (settle 516 -102 5 5 6 2 4 (cv 4 -102)) (settle 516 -21 5 5 6 2 4 (cv 0 -21))
+      544 (settle 260 0 5 5 6 2 4 (cv 0 0)) (settle 260 -3 5 5 6 2 4 (cv 0 -3))
+      545 (settle 4 0 5 5 6 4 4 (cv 3 0)) (settle 4 0 5 5 6 6 4 (cv 1 0)) (settle 4 -3 5 5 6 2 4 (cv 4 -3))
+      (settle 4 2 5 5 6 2 4 (cv 0 2))
+      546 (settle 4 0 5 5 5 2 4 (cv 0 0)) (settle 4 0 5 5 -1 0 4 (cv 0 0))
+      547 (settle (scr 8 6144) 0 5 5 8 3 3 (cv 3 0)) (settle (scr 8 6144) 0 5 5 8 4 3 (cv 0 0))
+      548 (settle (scr 9 6144) 0 5 5 9 3 3 (cv 1 0)) (settle (scr 8 2048) 0 5 5 8 3 3 (cv 1 0))
+      (settle (scr 9 6144) 0 5 5 8 3 3 (cv 0 0))
+      549 (settle (scr 8 2048) -4 5 5 8 3 3 (cv 4 -4)) (settle (scr 8 0) -4 5 5 8 3 3 (cv 0 -4))
+      (settle (scr 8 2304) -4 5 5 8 3 3 (cv 0 -4)) (settle (scr 8 4096) 0 5 5 8 3 3 (cv 0 0))
+      550 (settle 5 0 5 5 10 1 0 (cv 4 0)) (settle 5 0 5 5 10 1 1 (cv 0 0)) (settle 5 -3 5 5 10 1 1 (cv 4 -3))
+      (settle 517 -102 5 5 10 1 1 (cv 4 -102)) (settle 517 -1 5 5 10 1 1 (cv 0 -1)) (settle 261 -3 5 5 10 1 1 (cv 0 -3))
+      (settle 5 0 5 5 4 1 0 (cv 0 0))
+      551 (settle 10 -3 5 5 6 0 0 (cv 4 -3)) (settle 4106 -3 5 5 6 0 0 (cv 0 -3)) (settle 522 -102 5 5 6 0 0 (cv 4 -102))
+      (settle 522 -1 5 5 6 0 0 (cv 0 -1)) (settle 10 2 5 5 6 0 0 (cv 0 2)) (settle 10 0 5 5 6 0 0 (cv 0 0))
+      552 (settle 13 0 0 0 -1 0 0 (cv 1 0)) (settle 269 0 0 0 -1 0 0 (cv 0 0)) (settle 269 -2 0 0 -1 0 0 (cv 8 -2))
+      (settle 13 -7 0 0 -1 0 0 (cv 8 -7)) (settle 13 -8 0 0 -1 0 0 (cv 0 -8))
+      553 (settle 14 -1 0 0 -1 0 0 (cv 0 -1)) (settle 14 -2 0 0 -1 0 0 (cv 8 -2)) (settle 14 -7 0 0 -1 0 0 (cv 8 -7))
+      (settle 14 -8 0 0 -1 0 0 (cv 0 -8)) (settle 14 0 0 0 -1 0 0 (cv 1 0)) (settle 14 1 0 0 -1 0 0 (cv 0 1))
+      (settle 13 -1 0 0 -1 0 0 (cv 0 -1))
+      554 (settle 270 0 0 0 -1 0 0 (cv 0 0)) (settle 270 -3 0 0 -1 0 0 (cv 0 -3))
+      555 (settle 525 0 0 0 -1 0 0 (cv 0 -1)) (settle 1029 0 5 5 10 1 0 (cv 0 -1)) (settle 1540 0 5 5 6 2 4 (cv 0 -1))
+      (settle (scr 8 512) 0 5 5 8 3 3 (cv 0 -1)) (settle 2052 0 5 5 6 2 4 (cv 0 -1)) (settle 2058 0 5 5 6 0 0 (cv 0 -1))
+      (settle 0x100000e 0 0 0 -1 0 0 (cv 0 -1)) (settle -1 0 0 0 0 0 0 (cv 0 -1)) (settle min14 0 0 0 -1 0 0 (cv 0 -1))
+      556 (settle 13 0x100000000 0 0 -1 0 0 (cv 1 0)) (settle 14 0xfffffffe 0 0 -1 0 0 (cv 8 -2))
+      (settle 4 0x1ffffffff 5 5 6 0 0 (cv 4 -1))
+      557 (settle 4 0 5 6 6 2 4 (cv 0 0)) (settle 5 0 5 6 10 1 0 (cv 0 0)) (settle (scr 8 6144) 0 5 6 8 3 3 (cv 0 0))
+      (settle (scr 8 2048) -4 5 6 8 3 3 (cv 0 -4)) (settle 4 -3 5 6 6 2 4 (cv 4 -3))
+      558 (scalars 27 200000 (mask 4 7936) edge (arg 3) edge (rnd 5 3) (near 6) edge = 0x997a89b815fb5a68)
+      (scalars 27 100000 (mask 5 7936) edge (arg 3) edge (rnd 9 3) (rnd 0 2) (rnd 0 2) = 0x6199b30eca566dfa)
+      ;; SCROLL kind 6; origin and event generation precede their related committed values in the draw order.
+      (scalars 27 200000 (mask (scr 8 0) 71936) (rnd -1 3) (arg 3) edge (rnd 7 4) (near 6) edge = 0xaaed547ec7b0f295)
+      (settle_coverage 1)
+      (scalars 27 100000 (mask 6 16719616) edge (arg 3) edge (rnd 0 256) (near 6) edge = 0xf02569825984d21a)
+      (scalars 27 300000 (mask 8 7943) edge (arg 3) edge (rnd -1 14) (near 6) edge = 0xcbb976139c49c88)
+      (scalars 27 100000 edge edge edge edge edge edge edge = 0x7a0975242e9be0ca)))
+
+  ;; Commit tracking (560-571) and scroll admission (572-583).
+  (def- track-rows () -> any
+    '(560 (track 0 0 0 0 1024) (scalar 32 9 1 2 3 0 0 0 0) 561 (track 9 0 7 7 1024) 562 (track 9 0 7 8 1025)
+      563 (track 9 1 7 7 1026) 564 (track 9 2 8 7 1027) (track 9 3 0 0 1026) 565 (track 9 4 1 2 1024) (track 9 min 2 3 1024)
+      566 (track 6 0 0 0 1028) 567 (track 6 0 -1 0 1024) (track 6 0 min min 1028) 568 (track 6 4 3 3 1024)
+      569 (track 6 4 4294967295 4 1028) 570 (track 6 5 2 1 1024) (track 6 1 2 1 1024) (track 8 0 1 2 1024)
+      571 (scalars 28 400000 9 (rnd 0 8) edge (near 2) 0 0 0 = 0x3fa58400867ecce) (scalars 28 400000 6 (rnd 0 8) edge (near 2) 0 0 0 = 0xc89c655bb5155bfa)
+      (scalars 28 200000 edge edge edge edge 0 0 0 = 0x8fe4ee3f15329fd6)
+      572 (scroll 0 0 0 0 0 0 0 1024) 573 (scroll 8 67108864 16 0 0 0 0 1025) 574 (scroll 8 67108865 16 0 0 0 0 1024)
+      575 (scroll 8 536870911 128 0 0 0 0 1024) 576 (scroll 9 71 16 max 7 7 55 1025) 577 (scroll 9 71 16 55 7 8 55 1024)
+      578 (scroll 9 71 16 54 7 7 55 1024) 579 (scroll 9 16 20 5 0 0 0 1025) 580 (scroll 9 71 16 min 0 0 0 1025)
+      581 (scroll 9 min 1 22 0 0 22 1025) 582 (scroll 9 (<< 1 40) 16 (<< 1 35) 0 0 (<< 1 35) 1025)
+      583 (scalars 29 200000 8 int int edge edge edge edge = 0xa73009df248108fb) (scalars 29 300000 9 (rnd 0 90) (rnd 0 20) (rnd -4 90) (rnd 0 2) (arg 4) (arg 3) = 0xb3bc38edaf85478c)
+      (scalars 29 300000 9 edge int edge edge (arg 4) (arg 3) = 0x54f9b5256f608761) (scalars 29 200000 (rnd 7 4) int int (rnd 0 9) edge (arg 4) (rnd 0 9) = 0x21070b7ffa636ab1)))
+
+  ;; Property staging (584-595): the high word is 1024 plus write 1, candidate 2 or reject 256. The grid covers every
+  ;; mode, profile, view kind and property, with random values.
+  (def- stage-rows () -> any
+    '(584 (stage 0 0 0 0 0 0 0 (cv 0 0)) 585 (stage 2 0 6 100 0 0 0 (cv 256 3)) 586 (stage 0 1 6 13 -1 0 0 (cv 1 -1))
+      587 (stage 0 0 8 17 99 99 0 (cv 0 0)) 588 (stage 2 1 10 10 0 1 0 (cv 1 0)) 589 (stage 2 1 0 11 0 0 0 (cv 3 1))
+      590 (stage 1 1 0 102 0 0 0 (cv 256 1)) 591 (stage 0 2 0 21 2 0 0 (cv 1 2)) 592 (stage 1 2 12 108 0 0 2 (cv 256 4))
+      593 (stage 1 2 12 108 0 0 1 (cv 0 0)) 594 (stage 1 2 0 109 0 0 0 (cv 256 5))
+      595 (scalars 30 283400 (grid -1 5) (grid -1 5) (grid 0 13) (grid 1 109) edge (arg 4) (rnd 0 3) = 0xd04632781ef37e22)
+      (scalars 30 306072 (grid 0 3) (grid 0 3) (grid 0 13) (grid 1 109) (rnd 0 2) (rnd 0 2) (rnd 0 3) = 0x9849bcc14957838)))
+
+  ;; Tree edits (600-621): remove 4, move 6, destroy 5, main root 2, presentation 3 and insert 7. The grid holds every
+  ;; operation, prior role, live root, parent, child count and index near an edge.
+  (def- tree-rows () -> any
+    '(600 (tree 0 0 0 0 1 0 0 1024) 601 (tree 4 0 0 1 1 1 99 1025) 602 (tree 4 0 0 0x100000001 1 1 0 1024)
+      603 (tree 4 0 0 1 1 0 0 1024) 604 (tree 6 0 0 1 1 2 2 1024) 605 (tree 6 0 0 1 1 2 -1 1024) 606 (tree 5 0 0 1 1 0 0 1024)
+      607 (tree 5 0 2 0 1 0 0 1024) 608 (tree 5 0 0 0 1 1 0 1024) 609 (tree 2 1 0 0 1 0 0 1024) 610 (tree 2 3 1 0 1 0 0 1025)
+      611 (tree 2 0 2 0 1 0 0 1024) 612 (tree 3 5 2 0 1 0 0 1025) 613 (tree 3 0 1 0 1 0 0 1024) 614 (tree 7 9 0 0 1 65535 65535 1025)
+      615 (tree 7 0 0 0 1 65536 0 1024) 616 (tree 7 0 1 0 1 0 0 1024) 617 (tree 7 0 0 0 1 1 0xffffffff 1024)
+      618 (tree 7 3 0 0 1 0 0 1024)
+      621 (scalars 31 146880 (grid 0 9) (grid 0 17) (grid 0 5) (table 0 4) 1 (table 8 6) (table 16 8) = 0x817646ceb99506eb)))
+
+  ;; The verdict checks in the order that lets each mutant reach its own code first.
+  (def verdict-rows () -> any
+    (join (list (event-rows) (turn-rows) (settle-rows) (track-rows) (stage-rows) (tree-rows))))
+
+  ;; Mutants of the admission, turn and commit leaves: (code label needle replacement).
+  (def- turn-mutants () -> any
+    '((460 "TAP ignores the Wave 3 enabled gate" "(if (= k 3) 1 w3)" "(if (= k 3) 1 0)")
+      (466 "PAN velocity vx mask" "(shl (bit-and x2 65535) 16)" "(shl (bit-and x2 32767) 16)")
+      (463 "REFRESH outstanding BUSY dropped" "(return (if (!= (bit-and bits 1) 0) -21 0))" "(return 0)")
+      (467 "TEXT_CHANGE rollover off by one" "(>= x0 0xffffff00)" "(> x0 0xffffff00)")
+      (470 "turn round cap off by one" "(or (< x 0) (>= x 16))" "(or (< x 0) (> x 16))")
+      (471 "turn env gate ignores a newer host gen" "(or (!= mg want) (> hg want))" "(!= mg want)")
+      (472 "AMMQ env gen reject not aborted" "((= x -5) (call-leaf am_and_s_tv 3 -15))"
+       "((= x -5) (call-leaf am_and_s_tv 1 -15))")
+      (473 "close during measure reports MEASURE_ENV" "((!= cr 0) (call-leaf am_and_s_tv 3 0))"
+       "((!= cr 0) (call-leaf am_and_s_tv 3 -15))")
+      (474 "failed AMMR reply not aborted" "(call-leaf am_and_s_tv 3 st) 0)" "(call-leaf am_and_s_tv 1 st) 0)")
+      (475 "commit epoch advances on an equal epoch" "((> ce prev) (return 2))" "((>= ce prev) (return 2))")
+      (480 "turn Pass-2 failure never rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 0 5)")
+      (481 "recovery Pass-2 failure rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 8 13)")
+      (492 "op 26 valid bit dropped" "(bit-or (shl 1024 32)" "(bit-or 0")
+      (482 "close during Pass 2 still publishes" "((!= (bit-and fl 4) 0) 0)" "((= (bit-and fl 5) 5) 0)")
+      (483 "failed turn commit not recovered" "(if (= rec 1) 16 6)" "(if (= rec 1) 16 2)")
+      (484 "failed recovery commit cleaned up like a turn" "(if (= rec 1) 16 6)" "(if (= rec 1) 6 6)")
+      (485 "effects delivered on rc == 0" "(if (> st 0) 512 0)" "(if (>= st 0) 512 0)")
+      (486 "code epoch advance bit lost" "(shl 32 ep)" "(shl 32 (bit-and ep 1))")
+      (487 "recovery adopts its code epoch" "((= rec 1) (call-leaf am_and_s_tv 256 0))"
+       "((= rec 1) (call-leaf am_and_s_tv 288 0))")
+      (488 "commit rc not read as a Java int" "(st i64 (call-leaf am_and_s_w32 rc))" "(st i64 rc)")
+      (489 "unknown flag bits accepted" "(bit-and fl -16)" "(bit-and fl -32)")
+      (490 "mounted bit ignored" "(if (!= (bit-and fl 8) 0) 1 0)" "0")))
+
+  ;; Mutants of the settle leaves.
+  (def- settle-mutants () -> any
+    '((540 "op 27 valid bit dropped" "(call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_misc"
+       "(call-leaf am_and_s_tv (bit-or 0 (call-leaf am_and_s_settle_misc")
+      (541 "OK rollover not reported stale" "(= st 0)) -102 st)" "(= st 0)) st st)")
+      (542 "OK rollover restores" "((!= (bit-and fl 1024) 0) (return (if (!= st 0) 4 0)))"
+       "((!= (bit-and fl 1024) 0) (return 4))")
+      (543 "undispatched INVALID edit not restored" "(if (or (= st -102) (= st -1)) 4 0)" "(if (= st -102) 4 0)")
+      (544 "closed text turn still settles" "\n        ((!= (bit-and fl 256) 0) (return 0))\n        ((< st 0) (return 4))"
+       "\n        ((< st 0) (return 4))")
+      (545 "equal committed text rev not acked" "(if (<= cx x) 3 1)" "(if (< cx x) 3 1)")
+      (546 "text rev recorded on a non-TEXT_FIELD" "(and (= st 0) (= live 1) (= ck 6))" "(and (= st 0) (= live 1))")
+      (547 "scroll gen ignored" "(= ck nk) (= cx x) (= kept 1)" "(= ck nk) (= kept 1)")
+      (558 "scroll gen narrowed to Java int" "(= ck nk) (= cx x) (= kept 1)"
+       "(= ck nk) (= (call-leaf am_and_s_w32 cx) (call-leaf am_and_s_w32 x)) (= kept 1)")
+      (548 "LAZY_LIST sample acked" "(if (and (= nk 8) (= pend 1)) 3 1)" "(if (= pend 1) 3 1)")
+      (549 "scroll restored without its track" "(if (and (= live 1) (= kept 1)) 4 0)" "(if (= live 1) 4 0)")
+      (550 "toggle mismatch restore inverted" "(= ck 10) (!= cx x)) 4)" "(= ck 10) (= cx x)) 4)")
+      (551 "submit restore despite TEXT_CHANGE" "((and (= (bit-and fl 4096) 0) (< st 0)) 4)" "((< st 0) 4)")
+      (552 "insets trap gated on close" "(and (= st 0) (= cl 0)) 1) ((= trap 1) 8)"
+       "(and (= st 0) (= cl 0)) 1) ((and (= trap 1) (= cl 0)) 8)")
+      (553 "app trap range takes INVALID" "(<= st -2) (>= st -7)" "(<= st -1) (>= st -7)")
+      (554 "closed deep link still retired" "((= k 14) (return (cond ((= cl 1) 0) " "((= k 14) (return (cond ")
+      (555 "unknown flag bits accepted" "(bit-not (bit-or m 511))" "(bit-not (bit-or m 1023))")
+      (556 "settle status not read as a Java int" "(let ((k i64 (bit-and fl 255)) (st i64 (call-leaf am_and_s_w32 st0))"
+       "(let ((k i64 (bit-and fl 255)) (st i64 st0)")
+      (557 "view epoch move ignored" "(live i64 (if (= ve origin) 1 0))" "(live i64 1)")))
+
+  ;; Mutants of the tracking, scroll, staging and tree leaves.
+  (def- track-mutants () -> any
+    '((560 "track validity" "(return 1024))" "(return 0))")
+      (561 "track equal generation" "(!= live prior)" "(= live prior)")
+      (562 "track decreasing generation" "(!= live prior)" "(> live prior)")
+      (563 "track full reset" "(if (!= flags 0) 2 0)" "(if (= flags 2) 2 0)")
+      (564 "track window update" "(if (!= flags 0) 2 0)" "(if (= flags 1) 2 0)")
+      (565 "track unknown flags" "(bit-and flags -4)" "(bit-and flags -8)")
+      (566 "track snapshot tie" "(>= live prior)" "(> live prior)")
+      (567 "track older snapshot" "(>= live prior)" "(>= live -1)")
+      (568 "track receipt tie" "(> live prior)" "(>= live prior)")
+      (569 "track wide receipt" "(> live prior)" "(> (call-leaf am_and_s_w32 live) prior)")
+      (570 "track mixed receipt flags" "(= kind 6) (= flags 4)" "(= kind 6) (>= flags 4)")
+      (572 "scroll dispatch missing" "(= op 29)" "(= op 31)")
+      (573 "scroll exclusive cap" "(<= (* content extent)" "(< (* content extent)")
+      (574 "scroll over cap" "(* content extent) 1073741824" "(* content extent) 1073741840")
+      (575 "scroll product narrowed" "(* content extent)" "(call-leaf am_and_s_w32 (* content extent))")
+      (576 "lazy ignores frame" "(- content extent)" "content") (577 "lazy ignores jump" "(= seq jump)" "(= seq seq)")
+      (578 "lazy ignores restore" "(= y restore)" "(= y y)")
+      (579 "lazy negative max" "(if (> limit 0) limit 0)" "limit")
+      (580 "lazy negative target" "am_and_s_clamp target 0" "am_and_s_clamp target -1")
+      (581 "lazy saturating limit" "(- content extent)" "(call-leaf am_and_s_sat_sub content extent)")
+      (582 "lazy narrow offset" "(= y restore)" "(= (call-leaf am_and_s_w32 y) restore)")
+      (584 "stage dispatch missing" "(= op 30)" "(= op 31)")
+      (585 "stage text unset" "am_and_s_tv 1280 3" "am_and_s_tv 1024 0")
+      (586 "stage text revision omitted" "(= prop 13) (= prop 16) (= prop 100)" "(= prop 16) (= prop 100)")
+      (587 "stage redundant copy" "(= prior v) skip" "(= prior -1) skip")
+      (588 "stage toggle skipped" "(= kind 10) (= prop 10)" "(= kind 9) (= prop 10)")
+      (589 "stage candidate lost" "1027 1280) w" "1025 1280) w")
+      (590 "stage ignores Wave 3 error" "1027 1280) w" "1027 1027) w")
+      (591 "stage UI transition lost" "(= prop 21) (return (call-leaf am_and_s_tv 1025 v))" "(= prop 21) (return skip)")
+      (592 "stage native rename" "(bit-and native -2)" "(bit-and native -4)")
+      (593 "stage repeat native kind" "(= native 0)" "(<= native 1)")
+      (594 "stage config on box" "(= prop 109) (!= kind 12)" "(= prop 109) (= kind 12)")
+      (600 "tree dispatch" "(call-leaf am_and_s_tree a b c d e f g)" "0")
+      (600 "tree invalid denial" "(deny i64 1024)" "(deny i64 0)")
+      (601 "tree invalid admission" "(allow i64 1025)" "(allow i64 1)")
+      (601 "remove checks index" "(or (= op 4) (and (>= idx" "(or (= op 8) (and (>= idx")
+      (602 "tree parent narrowed" "(!= parent owner)" "(!= (call-leaf am_and_s_w32 parent) owner)")
+      (603 "remove empty" "(<= count 0)" "(< count 0)") (604 "move past end" "(< idx count)" "(<= idx count)")
+      (605 "move negative" "(>= idx 0)" "(>= idx -1)")
+      (606 "destroy attached" "(!= parent 0) (return deny)" "(< parent 0) (return deny)")
+      (607 "destroy root" "(= roots 0) (= count 0)" "(<= roots 2) (= count 0)")
+      (608 "destroy parent" "(= roots 0) (= count 0)" "(= roots 0) (<= count 1)")
+      (609 "detached as new" "(if (!= old 0)\n      (let ((role" "(if (> old 1)\n      (let ((role")
+      (610 "main role" "(bit-and old 2)" "(bit-and old 4)")
+      (611 "main on presentation" "(bit-and roots -2)" "(bit-and roots -4)")
+      (612 "presentation role" "(bit-and old 4)" "(bit-and old 8)")
+      (613 "presentation on main" "(bit-and roots -3)" "(bit-and roots -4)")
+      (614 "insert append" "(> idx count)" "(>= idx count)") (615 "insert cap" "(>= count 65536)" "(> count 65536)")
+      (616 "insert root" "(!= roots 0) (< idx" "(< roots 0) (< idx")
+      (617 "insert narrow" "(> idx count)" "(> (call-leaf am_and_s_w32 idx) count)")
+      (618 "role transfer" "(!= role op)" "(!= role role)")))
+
+  (def verdict-mutants () -> any (join (list (turn-mutants) (settle-mutants) (track-mutants))))
+)

@@ -1,0 +1,44 @@
+;;; JNI table calls for fake_runtime.als, which cannot call through a function pointer.
+(module android_cases.jni_calls)
+
+;; The JNI specification fixes these slot numbers. A JNIEnv points at the table, and each slot is a pointer.
+(def- jni ((env int) (slot i64)) -> int !ffi (ffi-read-ptr (ffi-read-ptr env 0) (fx* slot 8)))
+(def- set-longs ((env int) (a int) (i i64) (n i64) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni env 212) env a i n p)
+  0)
+(def- set-bytes ((env int) (a int) (n i64) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni env 208) env a 0 n p)
+  0)
+(def- get-bytes ((env int) (a int) (n i64) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni env 200) env a 0 n p)
+  0)
+(def- set-ints ((env int) (a int) (n i64) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (jni env 211) env a 0 n p)
+  0)
+(def- array-length ((env int) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni env 171) env a))
+(def- pending ((env int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> u8) (jni env 228) env))
+(def- new-bytes ((env int) (n i64)) -> int !ffi (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (jni env 176) env n))
+(def- find-class ((env int) (name str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (jni env 6) env name))
+(def- throw-oom ((env int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (jni env 14) env (find-class env "java/lang/OutOfMemoryError") "injected AMMQ OOM"))
+
+;; SettleProbe.onStep(), and the exception object that CommitProbe.commitBoom holds.
+(def- on-step ((env int)) -> i64 !ffi
+  (let ((c (find-class env "com/alien/touch/SettleProbe")))
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (jni env 131) env c
+      (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 113) env c "onStep" "()I") 0)))
+(def- commit-boom ((env int)) -> i64 !ffi
+  (let* ((c (find-class env "com/alien/touch/CommitProbe"))
+         (f (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (jni env 144) env c "commitBoom" "Ljava/lang/RuntimeException;")))
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (jni env 13) env (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) (jni env 145) env c f))))
+
+(export-c "jni_set_longs" set-longs ((env c-ptr) (a c-ptr) (i i32) (n i32) (p c-ptr)) -> i64)
+(export-c "jni_set_bytes" set-bytes ((env c-ptr) (a c-ptr) (n i32) (p c-ptr)) -> i64)
+(export-c "jni_get_bytes" get-bytes ((env c-ptr) (a c-ptr) (n i32) (p c-ptr)) -> i64)
+(export-c "jni_set_ints" set-ints ((env c-ptr) (a c-ptr) (n i32) (p c-ptr)) -> i64)
+(export-c "jni_length" array-length ((env c-ptr) (a c-ptr)) -> i64)
+(export-c "jni_pending" pending ((env c-ptr)) -> i64)
+(export-c "jni_new_bytes" new-bytes ((env c-ptr) (n i32)) -> c-ptr)
+(export-c "jni_oom" throw-oom ((env c-ptr)) -> i64)
+(export-c "jni_on_step" on-step ((env c-ptr)) -> i64)
+(export-c "jni_commit_boom" commit-boom ((env c-ptr)) -> i64)

@@ -1,0 +1,175 @@
+;;; Assembler for the C-ABI case tables of the Android leaf suites. A table is a quoted list: a number sets the exit code
+;;; of the checks after it, and (fn arg... want) calls fn and compares its result. leaf_cases.als runs the table.
+(module android_cases.rows
+  (import android_cases.abi :only (pointer-rules))
+  (export join rows-source)
+
+  ;; Append the tables of xs.
+  (def join ((xs any)) -> any (if (null xs) nil (append (car xs) (join (cdr xs)))))
+
+  ;; Look up a symbol in a list of (name value...) entries, or stop with the unknown name.
+  (def- entry ((k any) (es any)) -> any
+    (cond ((null es) (error (cat "case table: unknown name " (str k)))) ((eq k (car (car es))) (cdr (car es))) (t (entry k (cdr es)))))
+  (def- entry? ((k any) (es any)) -> bool (and (pairp es) (or (eq k (car (car es))) (entry? k (cdr es)))))
+
+  ;; Pack an argument spec: kind, a signed 28-bit a and b.
+  (def- specs () -> any '((rnd 2) (near 3) (arg 4) (mask 7) (grid 8) (table 9)))
+  (def- spec ((k i64) (a i64) (b i64)) -> i64 (+ k (+ (* 16 (mod (+ a 268435456) 268435456)) (* b 4294967296))))
+
+  ;; Evaluate one argument. A word beyond 60 bits stays text: a string constant, or the symbol the reader makes of its hex.
+  ;; Names below 2^40 are workspace offsets and get the tag that leaf_cases.als turns into a pointer.
+  (def- value ((x any) (env any)) -> any
+    (cond ((numberp x) x)
+          ((and (symbolp x) (> (len (str x)) 2) (equal (sub (str x) 0 2) "0x")) (str x))
+          ((symbolp x) (let ((v (entry x env))) (if (eq (car v) '@) (+ 13043506440306688 (cadr v)) (car v))))
+          ((eq (car x) '+) (+ (value (cadr x) env) (value (nth 2 x) env)))
+          ;; Word i at a, and a field of an image ledger slot.
+          ((eq (car x) 'w) (+ (value (cadr x) env) (* 8 (value (nth 2 x) env))))
+          ((eq (car x) 'slot) (+ (value 'lg env) (* 8 (+ 210 (+ (* 11 (cadr x)) (nth 2 x))))))
+          ((eq (car x) '-) (- (value (cadr x) env) (value (nth 2 x) env)))
+          ((eq (car x) '<<) (* (value (cadr x) env) (expt2 (nth 2 x))))
+          ;; An action word above a Java int, as am_and_s_tv packs it.
+          ((eq (car x) 'tv) (+ (* (value (cadr x) env) 4294967296) (mod (+ (value (nth 2 x) env) 4294967296) 4294967296)))
+          ((eq (car x) 'cv) (value (list 'tv (+ 1024 (cadr x)) (nth 2 x)) env))
+          ;; Facts of a scroll settle for node kind a, and argument specs that leaf_cases.als draws from.
+          ((eq (car x) 'scr) (+ 6 (+ (* 65536 (cadr x)) (nth 2 x))))
+          ((entry? (car x) (specs)) (spec (car (entry (car x) (specs))) (value (cadr x) env) (if (null (cddr x)) 0 (nth 2 x))))
+          (t (error (cat "case table: bad argument " (str x))))))
+  (def- expt2 ((n i64)) -> i64 (if (= n 0) 1 (* 2 (expt2 (- n 1)))))
+
+  ;; Bytes of a string literal, or of (hex "...").
+  (def- text-bytes ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (if (< i 0) acc (text-bytes s (- i 1) (cons (byte s i) acc))))
+  (def- nibble ((b i64)) -> i64 (if (< b 58) (- b 48) (- b 87)))
+  (def- hex-bytes ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (if (< i 0) acc (hex-bytes s (- i 2) (cons (+ (* 16 (nibble (byte s i))) (nibble (byte s (+ i 1)))) acc))))
+
+  ;; Append the values of args to the reversed words. A literal adds its bytes to the pool and becomes a pointer and a length.
+  (def- push-args ((xs any) (env any) (ws any) (pool any) (pn i64)) -> any
+    (if (null xs) (list ws pool pn)
+      (let* ((x (car xs))
+             (bs (cond ((stringp x) (text-bytes x (- (len x) 1) nil))
+                       ((and (pairp x) (eq (car x) 'hex)) (hex-bytes (cadr x) (- (len (cadr x)) 2) nil)) (t ':none))))
+        (if (eq bs ':none) (push-args (cdr xs) env (cons (value x env) ws) pool pn)
+          (push-args (cdr xs) env (cons (len bs) (cons (+ (value 'pool env) pn) ws)) (rev-onto bs pool) (+ pn (len bs)))))))
+  (def- rev-onto ((xs any) (acc any)) -> any (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Spread the arguments of a short form over a call's slots. An unnamed slot takes its default, which is 0, a constant
+  ;; (= v) or the value of another slot.
+  (def- slot-of ((i i64) (slots any) (vals any)) -> any
+    (cond ((or (null slots) (null vals)) nil) ((= i (car slots)) (list (car vals))) (t (slot-of i (cdr slots) (cdr vals)))))
+  (def- default-of ((d any) (slots any) (vals any) (env any)) -> any
+    (if (eq (car d) '=) (list (value (cadr d) env)) (slot-of (car d) slots vals)))
+  (def- spread ((i i64) (n i64) (slots any) (vals any) (copy any) (env any) (acc any)) -> any
+    (if (>= i n) (reverse acc)
+      (let ((v (or (slot-of i slots vals) (and (entry? i copy) (default-of (entry i copy) slots vals env)) (list 0))))
+        (spread (+ i 1) n slots vals copy env (cons (car v) acc)))))
+
+  ;; Expand a form through the short names: (name fn op nslots (slot...) ((slot source)...)). Literals expand first, and an
+  ;; op of nil leaves the first slot to the form.
+  (def- short-form ((ws any) (sh any) (env any)) -> any
+    (if (null sh) ws
+      (let ((xs (spread 0 (nth 2 sh) (nth 3 sh) (reverse (cdr ws)) (nth 4 sh) env nil)))
+        (cons (car ws) (reverse (if (null (cadr sh)) xs (cons (cadr sh) xs)))))))
+
+  ;; Replace i by k in a form, and repeat forms for i from 0 below n.
+  (def- subst ((k i64) (x any)) -> any (cond ((eq x 'i) k) ((pairp x) (cons (subst k (car x)) (subst k (cdr x)))) (t x)))
+  (def- repeat ((k i64) (n i64) (fs any)) -> any (if (>= k n) nil (append (subst k fs) (repeat (+ k 1) n fs))))
+
+  ;; A list form over consecutive words: (set64 at v...) stores and (is64 at v...) compares. `_` skips a word.
+  (def- word-ops () -> any
+    '((set8 p8 1) (set16 p16 2) (set32 p32 4) (set64 p64 8) (is8 g8 1) (is16 g16 2) (is32 g32 4) (is64 g64 8)))
+  (def- each-word ((op any) (at any) (o i64) (vs any) (acc any)) -> any
+    (cond ((null vs) acc)
+          ((eq (car vs) '_) (each-word op at (+ o (cadr op)) (cdr vs) acc))
+          (t (each-word op at (+ o (cadr op)) (cdr vs) (cons (list (car op) (list '+ at o) (car vs)) acc)))))
+
+  ;; Arguments of a form with its result. Stores return 0, `=` is decoration and a number in a family is a constant spec.
+  (def- form-args ((f any)) -> any
+    (cond ((member (car f) '(p8 p16 p32 p64 fill copy mock array clear)) (append (cdr f) (list 0)))
+          ((eq (car f) 'scalars) (cons (cadr f) (cons (nth 2 f) (const-specs (cddr (cdr f))))))
+          (t (undecorated (cdr f)))))
+  (def- const-specs ((xs any)) -> any
+    (cond ((eq (car xs) '=) (cdr xs)) ((numberp (car xs)) (cons (* 16 (car xs)) (const-specs (cdr xs)))) (t (cons (car xs) (const-specs (cdr xs))))))
+  (def- undecorated ((xs any)) -> any
+    (cond ((null xs) nil) ((eq (car xs) '=) (undecorated (cdr xs))) (t (cons (car xs) (undecorated (cdr xs))))))
+
+  ;; Assemble the table into (words fns pool). fns lists (name index arity) in order of first use.
+  (def- assemble ((xs any) (env any) (shorts any) (code i64) (fns any) (pool any) (pn i64) (acc any)) -> any
+    (cond
+      ((null xs) (list (reverse acc) fns (reverse pool)))
+      ((numberp (car xs)) (assemble (cdr xs) env shorts (car xs) fns pool pn acc))
+      ((eq (car (car xs)) 'rep)
+       (assemble (append (repeat 0 (cadr (car xs)) (cddr (car xs))) (cdr xs)) env shorts code fns pool pn acc))
+      ((entry? (car (car xs)) (word-ops))
+       (let ((f (car xs)))
+         (assemble (rev-onto (each-word (entry (car f) (word-ops)) (cadr f) 0 (cddr f) nil) (cdr xs)) env shorts code fns pool pn acc)))
+      (t (let* ((f (car xs)) (sh (if (entry? (car f) shorts) (entry (car f) shorts) nil)) (fn (if (null sh) (car f) (car sh)))
+                (r (push-args (form-args f) env nil pool pn)) (ws (short-form (car r) sh env)) (n (- (len ws) 1))
+                (fs (if (entry? fn fns) fns (append fns (list (list fn (len fns) n))))))
+           (if (= n (cadr (entry fn fs))) nil (error (cat "case table: arity of " (str f))))
+           (assemble (cdr xs) env shorts code fs (cadr r) (nth 2 r)
+             (cons code (append ws (cons n (cons (car (entry fn fs)) acc)))))))))
+
+  ;; Space-separated numbers of xs.
+  (def- words ((xs any) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (words (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+  (def- each-arg ((i i64) (n i64) (f (fn (i64) str))) -> str (if (>= i n) "" (cat (funcall f i) (each-arg (+ i 1) n f))))
+
+  ;; Import the C symbol of every function that the case file neither defines (local) nor imports itself as t_NAME (own),
+  ;; and call function f with the arguments at word i. A link marked int returns a C int in the low half of a word.
+  (def- symbol-of ((f any) (links any) (pre str)) -> str (if (entry? f links) (car (entry f links)) (cat pre (str f))))
+  (def- imports ((fns any) (skip (list any)) (links any) (pre str)) -> str
+    (cond ((null fns) "")
+          ((member (car (car fns)) skip) (imports (cdr fns) skip links pre))
+          (t (cat "(extern-leaf c_" (str (cadr (car fns))) " \"" (symbol-of (car (car fns)) links pre) "\" ("
+                  (each-arg 0 (nth 2 (car fns)) (lambda ((i i64)) -> str (cat "(a" (str i) " i64)"))) ") -> i64)\n"
+                  (imports (cdr fns) skip links pre)))))
+  (def- arg-source ((i i64)) -> str (cat "(call-leaf arg base (+ i " (str i) "))"))
+
+  ;; One extent triple for stage, or mode 0 for an unused operand.
+  (def- span-source ((r any)) -> str
+    (if (null r) " 0 0 0"
+      (let* ((p (arg-source (car r))) (n (cadr r))
+             (size (cond ((numberp n) (arg-source n)) ((eq n 'cstr) (cat "(call-leaf cstr-size " p ")"))
+                         ((eq (car n) 'bytes) (str (cadr n))) (t (cat "(* 4 " (arg-source (cadr n)) ")")))))
+        (cat " " p " " size " " (str (nth 2 r))))))
+
+  ;; Dispatch using disjoint heap spans, not the fixture pointers. Bare dispatches carry only scalars or opaque references.
+  (def- call-source ((f any) (local (list any)) (own (list any)) (links any) (ps any)) -> str
+    (let* ((id (str (cadr f))) (name (car f)) (int (and (entry? name links) (pairp (cdr (entry name links)))))
+           (setup (if (null ps) "" (cat "(call-leaf stage" (each-arg 0 3 (lambda ((j i64)) -> str (span-source (if (< j (len ps)) (nth j ps) nil)))) ")\n    ")))
+           (op (cond ((member name local) (cat (str name) " m base")) ((member name own) (cat "t_" (str name))) (t (cat "c_" id)))))
+      (cat "  (if (= f " id ") (progn " setup "(return " (if int "(sar (shl " "")
+           (if (null ps) "" "(call-leaf unstage ") "(call-leaf " op
+           (each-arg 0 (nth 2 f) (lambda ((j i64)) -> str
+             (let ((k (span-index ps j 0))) (cat " " (if (< k 0) (arg-source j) (cat "(call-leaf staged " (str k) ")"))))))
+           ")" (if (null ps) "" ")") (if int " 32) 32)" "") ")))\n")))
+  (def- span-index ((ps any) (slot i64) (i i64)) -> i64
+    (cond ((null ps) -1) ((= (car (car ps)) slot) i) (t (span-index (cdr ps) slot (+ i 1)))))
+  (def- calls ((fns any) (local (list any)) (own (list any)) (links any) (rules any)) -> str
+    (if (null fns) ""
+      (let* ((f (car fns)) (ps (if (entry? (car f) rules) (entry (car f) rules) nil)))
+        (cat (call-source f local own links ps) (calls (cdr fns) local own links rules)))))
+
+  ;; Typed Alien-S source of a case program: the table, its imports and dispatcher, then the engine and case files.
+  (def rows-source ((rows any) (env any) (shorts any) (links any) (pre str) (local (list any)) (own (list any))
+                    (files str)) -> str
+    (let* ((r (assemble rows env shorts 0 nil nil 0 nil)) (ws (car r)) (fns (cadr r)) (pool (append (nth 2 r) (list 0))))
+      (cat "(static-data rows (array i64 " (str (len ws)) ") (" (words ws nil) "))\n"
+           "(const-table pool (array u8 " (str (len pool)) ") (" (words pool nil) "))\n"
+           (imports fns (append local own) links pre) files
+           "\n(def- dispatch ((m (slice u8 mut)) (base i64) (f i64) (i i64)) -> i64\n" (calls fns local own links (pointer-rules)) "  (return -99))\n"
+           "(def leaf_cases ((m (slice u8 mut)) (base i64)) -> i64\n"
+           "  (let ((pc i64 0) (n i64 0) (r i64 0))\n"
+           "    (while (< pc (len pool)) (put! m (+ " (str (cadr (entry 'pool env))) " pc) (table-ref pool pc)) (set! pc (+ pc 1)))\n"
+           "    (set! pc 0)\n"
+           "    (while (< pc (len rows))\n"
+           "      (set! n (table-ref rows (+ pc 1)))\n"
+           "      (set! r (call-leaf dispatch m base (table-ref rows pc) (+ pc 2)))\n"
+           "      (set! pc (+ pc (+ n 4)))\n"
+           "      (put-u64! m 152 r)\n"
+           "      (if (= (table-ref rows (- pc 2)) 0x2e5800000000) (put-u64! m 160 r)\n"
+           "        (if (!= r (call-leaf arg base (- pc 2))) (return (table-ref rows (- pc 1))))))\n"
+           "    (return 0)))\n")))
+)

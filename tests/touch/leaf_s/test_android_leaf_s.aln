@@ -1,23 +1,18 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_android_leaf_s.aln -- 4-target ELF64 symbol audit (0 UND, every leaf GLOBAL+HIDDEN),
-;;; AArch64 x18/x28 disassembly check, --emit-header prototype parity with the hosted Alien JNI bridge,
-;;; JNI vtable fault injection, strict bridge compiles and shared-object visibility, an
-;;; O2 + ASan/UBSan + Valgrind unit/fuzz suite (incl. NULL-slice / negative-length C-ABI rejects) for
-;;; `ext/touch/android/am_android_leaf_s.aln`, fresh-JVM -Xcheck:jni (plain + ASan/UBSan) lazy-bind,
-;;; mismatched-array-class and AMBP allocation probes, and a prebuilt-only CMake configure. This file only runs the
-;;; checks. They live in tests/touch/leaf_s/android_cases/: native.aln (ELF, JNI wrapper, C unit and fuzz),
-;;; packaging.aln (touch_cli, APK, Studio and CMake), jvm.aln (fresh-JVM probes and Java mutants) and common.aln
-;;; (status, chaining and fixture text macros). The leaf mutant gate,
-;;; mock JNIEnv driver, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe, CommitProbe and SettleProbe +
-;;; host Java mutants, StaleProbe), staging-plan, overlap, turn, commit and settle unit C, column 4 staging JVM probe
-;;; and JNI mutant tables live in tests/touch/leaf_s/android_leaf_s_helpers.aln and (the event settle part)
-;;; tests/touch/leaf_s/android_leaf_s_settle_helpers.aln.
+;;; tests/touch/leaf_s/test_android_leaf_s.aln -- Host leaf of the Android runtime, ext/touch/android/am_android_leaf_s.aln, and
+;;; the JNI code around it. This file only runs the checks. They live in tests/touch/leaf_s/android_cases/:
+;;;   native.aln: the four ELF64 targets (0 UND, every leaf GLOBAL and HIDDEN), AArch64 x18/x28, header parity, and the
+;;;   C-ABI cases at O2, under ASan/UBSan and under Memcheck with their mutants.
+;;;   jni_checks.aln: hardening, mock JNIEnv cases and mutants of the compiled Alien host bridge.
+;;;   leaf_wire_rows.aln, leaf_verdict_rows.aln and jni_rows.aln: the case tables. rows.aln and programs.aln assemble them into
+;;;   Typed Alien-S over leaf_cases.als, leaf_families.als, bridge_mock.als and bridge_state.als, with case_main.als as the entry.
+;;;   packaging.aln: touch_cli, APK, Studio and CMake.
+;;;   jvm.aln: fresh-JVM probes under -Xcheck:jni, over fake_runtime.als and jni_calls.aln, and the Java mutants. The AlienTouchHost
+;;;   probes are in helpers/android_leaf_s_host_probes.aln and the settle, track and tree helpers beside this file.
 
 (import sh :as sh)
 (import str :as s)
 (import android_leaf_s_helpers :as alh)
-(import android_leaf_s_settle_helpers :as alsh)
-(import android_leaf_s_track_helpers :as tr)
 (import android_cases.common :only (chain-ok! log-fail))
 (import android_cases.native :as native)
 (import android_cases.jni_checks :as jni)
@@ -62,13 +57,12 @@
                         ((not (= (at e0 0) 0)) (log-fail (cat "--emit-header:\n" (at e0 2))))
                         ((not (= (at g0 0) 0)) (log-fail (cat "JNI bridge compile:\n" (at g0 2))))
                         (t (jni/run-wrapper-checks root wd jc htgt))))
-                  (extra (append (alsh/settle-leaf-mutants) (tr/track-leaf-mutants)))
                   (sk (chain-ok! s0 (native/run-targets alien src wd re want specs) (native/audit-a64 wd)
-                                 (native/run-host-checks root wd re htgt) (alh/check-leaf-gates root wd htgt extra)
+                                 (native/run-host-checks root wd re htgt)
                                  (packaging/run-cli-checks root wd re)
                                  (jvm/run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")) htgt)
                                  (packaging/check-cmake-prebuilt root wd)))
-                  (what (cat "4 ELF64 targets, " (str want) " hidden leaves, wrapper/header parity, ASan/UBSan +"
+                  (what (cat "4 ELF64 targets, " (str want) " hidden leaves, bridge/header parity, ASan/UBSan +"
                              " Valgrind + fuzz, leaf + JNI mutants, fresh-JVM probes, prebuilt CMake, touch_cli"
                              " wiring")))
              (cond

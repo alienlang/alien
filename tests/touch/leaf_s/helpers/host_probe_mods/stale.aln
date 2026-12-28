@@ -1,11 +1,9 @@
-;;; Fake-runtime JVM StaleProbe: stale prebuilt leaves rejected before am_app_create, with omission and
-;;; late-rejection controls for each missing scalar operation.
-
+;;; Stale leaf and constructor JVM probes.
 (module helpers.host_probe_mods.stale
-  (import helpers.android_leaf_s_fixture_macros :only (code! host-mutants! stale-rows!))
+  (import helpers.android_leaf_s_fixture_macros :only (code! host-mutants!))
   (import helpers.host_probe_mods.common :as common)
-  (import helpers.host_probe_mods.commit :as commit)
   (import sh :as sh)
+  (import str :as s)
   (export stale-probe-java check-stale-leaf)
 
   ;; Instance initialization through the handle check, excluding all probes.
@@ -77,54 +75,24 @@
         (:sub (cat label " probe after am_app_create") (cat suffix cj) (cat cj suffix)
               "stale leaf reached am_app_create"))))
 
-  ;; Build stale leaf source src into wd/stale_<tag>.o, link with CommitProbe fake runtime, and run StaleProbe.
-  (def- run-stale ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (src str) (tag str))
-                   -> (tuple i64 str str) (!fs !exec)
-    (let* ((sa (sh/path-join wd (cat "stale_" tag ".aln")))
-           (so (sh/path-join wd (cat "stale_" tag ".o")))
-           (fc (sh/path-join wd (cat "stale_fake_" tag ".c")))
-           (dir (sh/path-join wd (cat "jvm-" tag)))
-           (_ (write-file sa src))
-           (_f (write-file fc (commit/commit-fake-c)))
-           (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2"
-                                 "--allow-static-mut" "--file" sa "--out-obj" so) ""))
-           (b (if (= (at c 0) 0)
-                (common/build-leaf-so (at tl 0) (at tl 1) root jc so dir (at tl 4) (list "-O2" (commit/commit-ren) fc))
-                c)))
-      (if (= (at b 0) 0)
-        (sh/exec-cmd (list (at tl 2) "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
-                           "com.alien.touch.StaleProbe") "")
-        b)))
-
-  ;; Require the exact stale exception and detect both an omitted probe and a probe run after native creation.
-  (def- check-stale-case ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (probe str)
-                          (leaf str) (tag str) (label str) (first str) (suffix str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((r (run-stale tl root jc wd cls leaf tag)))
-      (cond
-        ((not (common/jvm-probe-ok? r "StaleProbe"))
-         (progn (print-err (cat "[FAIL] StaleProbe " label ": " (at r 1) (at r 2))) -1))
-        ((> (common/host-mutant-runs (at tl 3) (at tl 2) srcs probe wd (vec "StaleProbe" (cat "jvm-" tag))
-                             (stale-host-mutants label first suffix) 0) 0) -1)
-        (t (progn (print (cat "[OK] StaleProbe: " label " rejected before am_app_create")) 0)))))
+  ;; Build stale leaf source, link it with the CommitProbe runtime and require the exact stale exception. An omitted probe and
+  ;; one that runs after native creation must both fail.
+  (def- check-stale-case ((tl (vec str)) (jc str) (srcs (list str)) (leaf str) (tag str) (label str) (first str) (suffix str)) -> i64
+                         (!io !fs !fs-ro !exec)
+    (let* ((sa (cat (at tl 6) "/stale_" tag ".aln")) (so (cat (at tl 6) "/stale_" tag ".o")) (_ (write-file sa leaf))
+           (c (sh/exec-cmd (list (cat (at tl 5) "/build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2" "--allow-static-mut" "--file" sa "--out-obj" so) "")))
+      (if (not (= (at c 0) 0)) (progn (print-err (cat "[FAIL] StaleProbe " label ": " (at c 2))) -1)
+        (common/check-probe tl jc so srcs "StaleProbe" (cat "jvm-" tag) "3" (cat label " rejected before am_app_create")
+          (stale-host-mutants label first suffix)))))
 
   ;; Drop scalar dispatch lines newest first to recreate each older suffix of missing ops.
-  (def- stale-cases ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (probe str)
-                     (leaf str) (suffix str) (cases (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
-    (if (null cases)
-      0
-      (let* ((row (car cases))
-             (op (at row 0))
-             (tag (cat "stale" op))
-             (line (cat "  (if (= op " op ") (return (call-leaf am_and_s_" (at row 1) ")))\n"))
-             (src (common/replace-once leaf line ""))
-             (probes (cat (at row 2) suffix)))
-        (cond
-          ((null src)
-           (progn (print-err (cat "[FAIL] op " op " dispatch not found once")) -1))
-          ((< (check-stale-case tl root jc wd cls srcs probe src tag (cat "op " op) (at row 2) probes) 0)
-           -1)
-          (t
-           (stale-cases tl root jc wd cls srcs probe src probes (cdr cases)))))))
+  (def- stale-cases ((tl (vec str)) (jc str) (srcs (list str)) (leaf str) (suffix str) (cases (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases) 0
+      (let* ((row (car cases)) (op (at row 0)) (probes (cat (at row 2) suffix))
+             (src (common/replace-once leaf (cat "  (if (= op " op ") (return (call-leaf am_and_s_" (at row 1) ")))\n") "")))
+        (cond ((null src) (progn (print-err (cat "[FAIL] op " op " dispatch not found once")) -1))
+              ((< (check-stale-case tl jc srcs src (cat "stale" op) (cat "op " op) (at row 2) probes) 0) -1)
+              (t (stale-cases tl jc srcs src probes (cdr cases)))))))
 
   ;; AMBP and URI constructor probe fragments for the missing-probe and late-probe controls.
   (def- stale-ambp-probe () -> str
@@ -142,39 +110,36 @@
         "    \"streamed ASCII identifiers (URI mode 8)\");")))
 
   ;; Isolate the missing array selector and legacy URI cap so either could independently reject creation.
-  (def- check-stale-reconciler ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (probe str)
-                                 (leaf str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-stale-reconciler ((tl (vec str)) (jc str) (srcs (list str)) (leaf str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((dispatch "(if (or (= op 2) (= op 18)) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))")
-           (android (sh/path-join root "ext/touch/android"))
+           (android (sh/path-join (at tl 5) "ext/touch/android"))
            (old-leaf (common/replace-once leaf dispatch "(if (= op 2) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))"))
            (old-jni (common/replace-once (read-file (sh/path-join android "am_touch_jni_host.aln"))
                                  "(and (not stream) (fx> n 2048))" "(and (not (fx= mode 3)) (fx> n 2048))"))
-           (stale-src (sh/path-join wd "stale_uri8.aln")) (stale-obj (sh/path-join wd "stale_uri8.o"))
+           (stale-src (sh/path-join (at tl 6) "stale_uri8.aln")) (stale-obj (sh/path-join (at tl 6) "stale_uri8.o"))
            (retry (stale-ambp-probe)) (uri (stale-uri-probe)))
       (cond
         ((or (null old-leaf) (null old-jni)) (progn (print-err "[FAIL] StaleProbe fixture source drift") -1))
-        ((< (check-stale-case tl root jc wd cls srcs probe old-leaf "stale18" "op 18" retry (cat retry uri)) 0) -1)
+        ((< (check-stale-case tl jc srcs old-leaf "stale18" "op 18" retry (cat retry uri)) 0) -1)
         (t (write-file stale-src old-jni)
-           (let ((b (sh/exec-cmd (list (sh/path-join root "build/alien") "--no-macro-cache" "--no-stdlib-cache"
+           (let ((b (sh/exec-cmd (list (sh/path-join (at tl 5) "build/alien") "--no-macro-cache" "--no-stdlib-cache"
                                       "--lib" "--strict-types" "--strict-c-abi" "--target" (at tl 4) "--caps" "ffi,try"
                                       "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--lib-dir" android
                                       "--file" stale-src "--out-obj" stale-obj) "")))
              (if (= (at b 0) 0)
-               (check-stale-case tl root stale-obj wd cls srcs probe leaf "staleuri8" "URI mode 8" uri uri)
+               (check-stale-case tl stale-obj srcs leaf "staleuri8" "URI mode 8" uri uri)
                (progn (print-err (cat "[FAIL] StaleProbe URI mutant build:\n" (at b 2))) -1)))))))
 
   ;; Pair each scalar dispatch with its corresponding constructor probe.
-  (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
-                        (!io !fs !fs-ro !exec)
-    (let* ((probe (sh/path-join pdir "StaleProbe.java"))
-           (leaf (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
-           (suffix (cat (stale-ambp-probe) (stale-uri-probe)))
-           (rc (stale-cases tl root jc wd cls srcs probe leaf suffix
-      (stale-rows!
-        ("31" "tree a b c d e f g" "        AlienViewReconciler.treeOk(0, 0, 0, 0, 0, 0, 0);\n")
-        ("30" "stage a b c d e f g" "        AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);\n")
-        ("29" "scroll_ok a b c d e f g" "        AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);\n")
-        ("28" "track a b c d" "        trackPlan(0, 0, 0L, 0L);\n")
-        ("27" "settle a b c d e f g" (common/stale-op-probe "LEAF_SETTLE" "27"))
-        ("26" "commit a b c d e" (common/stale-op-probe "LEAF_COMMIT" "26"))))))
-      (if (< rc 0) rc (check-stale-reconciler tl root jc wd cls srcs probe leaf)))))
+  (def check-stale-leaf ((tl (vec str)) (jc str) (srcs (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((leaf (read-file (sh/path-join (at tl 5) "ext/touch/android/am_android_leaf_s.aln")))
+           (rc (stale-cases tl jc srcs leaf (cat (stale-ambp-probe) (stale-uri-probe))
+                 (list
+                   (vec "31" "tree a b c d e f g" "        AlienViewReconciler.treeOk(0, 0, 0, 0, 0, 0, 0);\n")
+                   (vec "30" "stage a b c d e f g" "        AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);\n")
+                   (vec "29" "scroll_ok a b c d e f g" "        AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);\n")
+                   (vec "28" "track a b c d" "        trackPlan(0, 0, 0L, 0L);\n")
+                   (vec "27" "settle a b c d e f g" (common/stale-op-probe "LEAF_SETTLE" "27"))
+                   (vec "26" "commit a b c d e" (common/stale-op-probe "LEAF_COMMIT" "26"))))))
+      (if (< rc 0) rc (check-stale-reconciler tl jc srcs leaf))))
+)

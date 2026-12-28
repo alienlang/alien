@@ -1,7 +1,7 @@
-;;; ELF and native C unit and fuzz checks for the Android host leaf. The checks
-;;; live in android_cases/native_mods/: elf_wrapper (ELF64 targets, header, AArch64 registers),
-;;; unit_wire, unit_models and unit_host (the unit C text), and host (the host C11 runner). This facade
-;;; keeps the android_cases.native exports callers already use.
+;;; ELF and native C-ABI checks for the Android host leaf. The checks live in
+;;; android_cases/native_mods/: elf_wrapper (ELF64 targets, header, AArch64 registers)
+;;; and host (the host C-ABI runner and mutant gates). This facade keeps the
+;;; android_cases.native exports callers already use.
 (module android_cases.native
   (import android_cases.native_mods.elf_wrapper :as ew)
   (import android_cases.native_mods.host :as host)
@@ -17,6 +17,6 @@
   ;; Audit AArch64 disassembly for 0 x18/x28 register tokens; returns 0 ok, 1 skip, -1 fail.
   (def audit-a64 ((wd str)) -> i64 (!io !exec) (ew/audit-a64 wd))
 
-  ;; Host C11 checks: shared visibility, O2 unit run, ASan/UBSan run and Valgrind Memcheck.
+  ;; Host C-ABI checks: bridge, shared visibility, O2 case runs, ASan/UBSan and Valgrind Memcheck.
   (def run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
     (host/run-host-checks root wd re htgt)))

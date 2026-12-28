@@ -1,19 +1,9 @@
-;;; Android Leaf-S test helpers for tool discovery, leaf mutations, C unit probes and the staging JVM probe.
-;;; The AlienTouchHost JVM probes
-;;; and shared fixture emitters are defined under helpers/.
-;;; Tool discovery, leaf gates and the fixture tables live by topic under
-;;; tests/touch/leaf_s/android_helpers_mods/; this facade keeps the original module name and exports for callers.
-
+;;; Tool discovery, staging fixtures and source mutation helpers for the Android host leaf suite.
 (module android_leaf_s_helpers
-  (import helpers.android_leaf_s_host_probes :as host)
+  (import helpers.host_probe_mods.common :as host)
   (import android_helpers_mods.leaf_gates :as gates)
-  (import android_helpers_mods.unit_plan :as plan)
   (import android_helpers_mods.staging :as staging)
-  (import android_helpers_mods.turn_commit :as turn)
-  (export find-tool java-home build-leaf-so jni-clean replace-once host-mutant-runs host-probe-java check-leaf-gates check-host-probe
-          unit-c-plan unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging
-          turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
-          check-commit-mutants stale-op-probe stale-probe-java check-stale-leaf)
+  (export find-tool java-home replace-once jvm-probe-staging)
 
   ;; Probe a host binary on PATH.
   (def find-tool ((name str)) -> (? str) !exec
@@ -23,100 +13,11 @@
   (def java-home () -> str (!fs-ro !exec)
     (gates/java-home))
 
-  ;; Link the hosted JNI object and host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
-  ;; plan leaf is compiled for host target htgt.
-  (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (htgt str) (extra (list str)))
-                     -> (tuple i64 str str) (!fs !exec)
-    (host/build-leaf-so cc jh root jc obj dir htgt extra))
-
-  ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
-  (def jni-clean ((ls (list str))) -> bool
-    (host/jni-clean ls))
-
   ;; Replace needle with repl iff needle occurs exactly once in src, else nil.
   (def replace-once ((src str) (needle str) (repl str)) -> (? str)
     (host/replace-once src needle repl))
 
-  ;; Compile mutated Java sources with probe source probe of class pc[0] against wd/<pc[1]>; return surviving count.
-  (def host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
-                         (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
-    (host/host-mutant-runs javac java srcs probe wd pc ms bad))
-
-  ;; com.alien.touch.HostProbe Java source: real AlienTouchHost over host-fake-c.
-  (def host-probe-java () -> str
-    (host/host-probe-java))
-
-  ;; Fresh -Xcheck:jni JVM run of HostProbe (compiled into cls) against wd/jvm-host; returns 0 ok, -1 failure.
-  (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (host/check-host-probe cc jh java root jc obj wd cls htgt))
-
-  ;; com.alien.touch.TurnProbe Java source: 200,000-case op 24/25 parity and real AlienTouchHost gates.
-  (def turn-probe-java () -> str
-    (host/turn-probe-java))
-
-  ;; Fresh -Xcheck:jni JVM run of TurnProbe against wd/jvm-turn; returns 0 ok, -1 failure.
-  (def check-turn-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (host/check-turn-probe cc jh java root jc obj wd cls htgt))
-
-  ;; Host Java mutant gate over TurnProbe (run after check-turn-probe built wd/jvm-turn); returns 0 ok, -1 failure.
-  (def check-turn-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (host/check-turn-mutants javac java srcs probe wd))
-
-  ;; com.alien.touch.CommitProbe Java source.
-  (def commit-probe-java () -> str
-    (host/commit-probe-java))
-
-  ;; Fresh -Xcheck:jni JVM run of CommitProbe against wd/jvm-commit; returns 0 ok, -1 failure.
-  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (host/check-commit-probe cc jh java root jc obj wd cls htgt))
-
-  ;; Host Java mutant gate over CommitProbe (run after check-commit-probe built wd/jvm-commit); returns 0 ok, -1
-  ;; failure.
-  (def check-commit-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
-                            (!io !fs !fs-ro !exec)
-    (host/check-commit-mutants javac java srcs probe wd))
-
-  ;; Constructor stale-leaf probe for a scalar with the validity bit in the high word.
-  (def stale-op-probe ((sym str) (op str)) -> str
-    (host/stale-op-probe sym op))
-
-  ;; com.alien.touch.StaleProbe Java source: stale prebuilt leaf rejected before am_app_create.
-  (def stale-probe-java () -> str
-    (host/stale-probe-java))
-
-  ;; Pair each scalar dispatch with its corresponding constructor probe.
-  (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
-                        (!io !fs !fs-ro !exec)
-    (host/check-stale-leaf tl root jc wd cls srcs pdir))
-
-  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, and leaf mutants.
-  (def check-leaf-gates ((root str) (wd str) (htgt str) (extra (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
-    (gates/check-leaf-gates root wd htgt extra))
-
-  ;; Host leaf unit C, staging plan vectors: am_and_s_plan against the real leaf.
-  (def unit-c-plan () -> str
-    (plan/unit-c-plan))
-
-  ;; Host leaf unit C, staging plan fuzz: 100,000-case differential across AMEF/AMBP/AMMQ/JSON/header.
-  (def unit-c-plan-fuzz () -> str
-    (plan/unit-c-plan-fuzz))
-
-  ;; Host leaf unit C, direct C-ABI overlap for am_and_s_ambp_hdr and am_and_s_ammq (+ 40,000-case fuzz).
-  (def unit-c-overlap () -> str
-    (plan/unit-c-overlap))
-
   ;; LeafJvmProbe Java, column 4 staging on a real JVM (300-op AMBP heap stage + 512-record AMMQ stack).
   (def jvm-probe-staging () -> str
     (staging/jvm-probe-staging))
-
-  ;; Host leaf unit C, turn state machine: pre-port reference, vectors, and 1,000,000-case differential.
-  (def unit-c-turn () -> str
-    (turn/unit-c-turn))
-
-  ;; Host leaf unit C, patch commit outcome: pre-port reference, vectors, and 1,000,000-case diff.
-  (def unit-c-commit () -> str
-    (turn/unit-c-commit))
 )

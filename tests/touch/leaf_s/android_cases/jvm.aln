@@ -5,6 +5,7 @@
   (import android_leaf_s_helpers :as alh)
   (import android_leaf_s_settle_helpers :as alsh)
   (import android_leaf_s_track_helpers :as tr)
+  (import helpers.android_leaf_s_host_probes :as host)
   (import helpers.android_leaf_s_load_helpers :as ld)
   (import android_cases.common :only (chain-zero! def-text! gate! log-fail log-ok* log-skip))
   (import android_cases.packaging :as packaging)
@@ -530,7 +531,7 @@
                                    (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
                                          "com.alien.touch.LeafJvmProbe" (str k))) ""))
            (out (cat (at r 1) (at r 2))))
-      (if (and (= (at r 0) 0) (s/contains out (cat "[OK] LeafJvmProbe " (str k))) (alh/jni-clean (s/split-lines out)))
+      (if (and (= (at r 0) 0) (s/contains out (cat "[OK] LeafJvmProbe " (str k))) (host/jni-clean (s/split-lines out)))
         0 (log-fail (cat "test_android_leaf_s JVM probe " label " " (str k) ":\n" out)))))
 
   ;; Run the probe once per lazy-bind entry point (0..3) against the DSO in dir; returns 0 or -1.
@@ -546,6 +547,29 @@
       (if (= (at cp 0) 0) (chain-zero! (run-probe java cls dir nil 1 "AAR libalientouch-only")
                                         (run-probe java cls dir nil 4 "AAR libalientouch-only, loadLibrary()"))
         (log-fail (cat "test_android_leaf_s AAR DSO copy:\n" (at cp 2))))))
+
+  ;; Probes of the real AlienTouchHost over the fake runtime, each with its host Java mutants. TrackProbe reuses the DSO of
+  ;; CommitProbe.
+  (def- check-host-probes ((tl (vec str)) (jc str) (obj str) (srcs (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (chain-zero!
+      (host/check-probe tl jc obj srcs "HostProbe" "jvm-host" "1"
+        (cat "a send re-entering getScrollBindIncarnation keeps the outer scroll AMEV, a same-node one its track and monotonic auxSeq, a"
+             " differing-incarnation one 1 stale drop with no outer turn or seq advance; stale / rollover / deep-link events skip the O(n) text cap") nil)
+      (host/check-probe tl jc obj srcs "TurnProbe" "jvm-turn" "2"
+        (cat "200,000-case op 24 / 25 JNI parity with the pre-port Java checks; the real AlienTouchHost aborts the exact token once on a stale"
+             " round gen, the 17th round, a malformed or stale AMMQ, a throwing AMMQ leaf or measureText, close / env bump inside measureText, a"
+             " failed AMMR reply and stale patch / recovery gens, and commits first-mount / advance / hold code epochs") (host/turn-host-mutants))
+      (host/check-probe tl jc obj srcs "CommitProbe" "jvm-commit" "3"
+        (cat "200,000-case op 26 JNI parity with the pre-port Java commit tails; turn / recovery commits, effects and epochs, failed commits with"
+             " and without auto recovery, Pass-2 failures by identity, apply guard rejects and release, throwing commits, and publish before effects")
+        (host/commit-host-mutants))
+      (host/check-stale-leaf tl jc srcs)
+      (host/check-probe tl jc obj srcs "SettleProbe" "jvm-settle" "4"
+        (cat "200,000-case op 27 JNI parity with the pre-port Java send* tails; scroll, text, toggle, submit, deep-link and insets settles after"
+             " mid-turn moves and closes, a stale op 27 at create and at settle, and 120 failed-apply cleanups against the pre-port precedence")
+        (alsh/settle-host-mutants))
+      (host/check-probe tl jc obj srcs "TrackProbe" "jvm-commit" "" "tracking, scrolls, receipts, property staging, tree matrix and stale ops 28-31"
+        (tr/track-host-mutants))))
 
   ;; Fresh JVM probes: plain -O2 DSO bound lazily, then the loadLibrary() cases (mode 4 and LoadProbe), then an
   ;; ASan/UBSan DSO with the dynamic ASan runtime preloaded; htgt builds the stale leaf object. 0 ok, >= 1 skips,
@@ -565,10 +589,10 @@
                (leaf-src (cat (jvm-probe-1) (jvm-ascii-ids) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6a)
                               (jvm-probe-6b) (jvm-probe-7a) (jvm-probe-7b) (alh/jvm-probe-staging) (jvm-probe-2)))
                (probes (write-probes pdir
-                         (list (cons "LeafJvmProbe.java" leaf-src) (cons "HostProbe.java" (alh/host-probe-java))
-                               (cons "TurnProbe.java" (alh/turn-probe-java))
-                               (cons "CommitProbe.java" (alh/commit-probe-java))
-                               (cons "StaleProbe.java" (alh/stale-probe-java))
+                         (list (cons "LeafJvmProbe.java" leaf-src) (cons "HostProbe.java" (host/host-probe-java))
+                               (cons "TurnProbe.java" (host/turn-probe-java))
+                               (cons "CommitProbe.java" (host/commit-probe-java))
+                               (cons "StaleProbe.java" (host/stale-probe-java))
                                (cons "SettleProbe.java" (alsh/settle-probe-java))
                                (cons "TrackProbe.java" (tr/track-probe-java))
                                (cons "LoadProbe.java" (ld/load-probe-java))) nil))
@@ -584,7 +608,7 @@
                (jp (if (= (at jc-r 0) 0) (check-compiled-bridge javac java wd cls) 0))
                (plain (sh/path-join wd "jvm-plain"))
                (b1 (if (and (= (at jc-r 0) 0) (>= jp 0))
-                     (alh/build-leaf-so cc jh root jc obj plain htgt (list "-O2")) jc-r))
+                     (host/build-leaf-so cc jh root jc obj plain htgt (list "-O2")) jc-r))
                (nd (sh/path-join wd "jvm-nodso"))
                (_ (sh/mkdir-p nd)))
           (cond
@@ -597,15 +621,7 @@
                          (run-aar-probe java cls wd plain)
                          (ld/check-load cc jh javac java (sh/path-join jdir "AlienJniBridge.java") wd cls)
                          (run-probe java cls nd nil -1 "no-DSO pure-Java")
-                         (alh/check-host-probe cc jh java root jc obj wd cls htgt)
-                         (alh/check-turn-probe cc jh java root jc obj wd cls htgt)
-                         (alh/check-turn-mutants javac java srcs (sh/path-join pdir "TurnProbe.java") wd)
-                         (alh/check-commit-probe cc jh java root jc obj wd cls htgt)
-                         (alh/check-commit-mutants javac java srcs (sh/path-join pdir "CommitProbe.java") wd)
-                         (alh/check-stale-leaf (vec cc jh java javac htgt) root jc wd cls srcs pdir)
-                         (alsh/check-settle-probe cc jh java root jc obj wd cls htgt)
-                         (alsh/check-settle-mutants javac java srcs (sh/path-join pdir "SettleProbe.java") wd)
-                         (tr/check-track javac java srcs (sh/path-join pdir "TrackProbe.java") wd cls))))
+                         (check-host-probes (vec cc jh java javac htgt root wd cls) jc obj srcs))))
                (if (< rc 0) -1
                  (progn
                    (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only"
@@ -630,7 +646,7 @@
            (dir (sh/path-join wd "jvm-san"))
            (fl (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
                        (if clang (list "-shared-libsan") nil)))
-           (b (if (sh/file-p rt) (alh/build-leaf-so cc jh root jc obj dir htgt fl) (list 1 "" "no runtime"))))
+           (b (if (sh/file-p rt) (host/build-leaf-so cc jh root jc obj dir htgt fl) (list 1 "" "no runtime"))))
       (cond
         ((not (= (at b 0) 0)) (log-skip "(JVM ASan/UBSan): dynamic ASan runtime unavailable"))
         ((< (run-probes java cls dir (list (cat "LD_PRELOAD=" rt) "UBSAN_OPTIONS=halt_on_error=1"

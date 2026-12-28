@@ -3,7 +3,7 @@
 (module helpers.host_probe_mods.commit
   (import helpers.android_leaf_s_fixture_macros :only (sjoin code! host-mutants!))
   (import helpers.host_probe_mods.common :as common)
-  (export commit-fake-c commit-ren check-commit-probe commit-probe-java check-commit-mutants)
+  (export commit-probe-java commit-host-mutants)
 
   ;; com.alien.touch.CommitProbe Java source, part 1: op 26 parity, backend hooks, and runner.
   (def- commit-probe-java-1 () -> str
@@ -248,144 +248,6 @@
           "set(9, 0L);"))
       "}"))
 
-  ;; Fake runtime C for CommitProbe: nativeTapeStart(k << 56 | v) sets knob k (0 / 1 turn token 500 / recovery token
-  ;; 600 commit status, 2 the nativeSetApplyInProgress(true) status, 3 the recovery reply, 4 / 6 the turn / recovery
-  ;; META_CODE_EPOCH, 5 the token whose commit throws CommitProbe.commitBoom, 7 a one-record AMEF effect, 8 the ack
-  ;; status, 9 stale op 26, 10..13 stale ops 28..31 replies + 1) or resets counters (k = 15); nativeTapeCount(k) reads
-  ;; k (0 aborts, 1 / 2 the last and 3 / 4 the first aborted token / reason, 5 steps, 6 recovery resets, 7 / 8 apply
-  ;; guard on / off, 9 commits, 10 effect reads, 11 acks, 12 destroys, 13 creates). Every turn step is a pending 0-op
-  ;; FULL_RESET patch (token 500) at the next view epoch; recovery replies a pending patch (token 600), a pending AMBX
-  ;; patch, or nothing pending; simulate stale ops 26 and 28..31 via cfg[9..13].
-  (def commit-fake-c () -> str
-    (code!
-      (:c-jni-hdr :base :str :unused :nl :fn)
-      "static jlong cfg[16], st[16], vctr;"
-      (:c-jni-hdr :le)
-      (:blk "static void meta(JNIEnv *env, jlongArray m, jlong s, jlong tok, jlong ce, jlong ve, jlong plen) {"
-        "jlong w[10] = {s, tok, ce, 1, 0, ve, 0, 0, 0, plen};"
-        "(*env)->SetLongArrayRegion(env, m, 0, 10, w);")
-      "/* A 0-op FULL_RESET AMBP at the next view epoch (bad: AMBX magic). */"
-      (:blk "static jlong ambp(uint8_t *b, int bad) {"
-        "memset(b, 0, 20);"
-        "memcpy(b, bad ? \"AMBX\" : \"AMBP\", 4);"
-        "le(b + 4, 1, 2);"
-        "le(b + 6, 1, 2);"
-        "le(b + 8, (uint64_t)++vctr, 4);"
-        "le(b + 12, 1, 4);"
-        "return vctr;")
-      (:c-fn "jlong" "nativeCreateWithTier" "JNIEnv *env, jclass k, jint p, jint t"
-        "st[13]++;"
-        "return 1;")
-      (:c-fn-h "jint" "nativeDestroy" ""
-        "st[12]++;"
-        "return 0;")
-      (:c-fn-h "jint" "nativeTapeStart" ""
-        "int key = (int)((uint64_t)h >> 56);"
-        "if (key == 15) memset(st, 0, sizeof st);"
-        "else if (key >= 0 && key < 15) cfg[key] = (jlong)(int32_t)(uint32_t)h;"
-        "return 0;")
-      (:c-fn-h "jint" "nativeTapeCount" ""
-        "return (h >= 0 && h < 16) ? (jint)st[h] : -1;")
-      (:c-fn-h "jint" "nativeAbort" "jlong tok, jint reason"
-        "if (++st[0] == 1) {"
-        "  st[3] = tok;"
-        "  st[4] = reason;"
-        "}"
-        "st[1] = tok;"
-        "st[2] = reason;"
-        "return 0;")
-      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,"
-      "                               jintArray rc, jbyteArray out) {"
-      "  uint8_t b[20];"
-      "  st[5]++;"
-      "  jlong ve = ambp(b, 0);"
-      "  (*env)->SetByteArrayRegion(env, out, 0, 20, (const jbyte *)b);"
-      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 500, cfg[4], ve, 20);"
-      "  return NULL;"
-      "}"
-      "/* Recovery reply cfg[3]: 0 a pending 0-op FULL_RESET patch, 1 a pending AMBX patch, 2 nothing pending. */"
-      (:c-fn-h "jbyteArray" "nativeEmitRecoveryReset" "jlongArray m, jintArray rc"
-        "uint8_t b[20];"
-        "st[6]++;"
-        "if (cfg[3] == 2) {"
-        "  meta(env, m, 0, 0, cfg[6], 0, 0);"
-        "  return NULL;"
-        "}"
-        "jlong ve = ambp(b, cfg[3] == 1);"
-        "jbyteArray p = (*env)->NewByteArray(env, 20);"
-        "if (p == NULL) return NULL;"
-        "(*env)->SetByteArrayRegion(env, p, 0, 20, (const jbyte *)b);"
-        "if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 600, cfg[6], ve, 20);"
-        "return p;")
-      (:c-fn-h "jint" "nativeSetApplyInProgress" "jboolean on"
-        "st[on ? 7 : 8]++;"
-        "return on ? (jint)cfg[2] : 0;")
-      (:c-fn-h "jint" "nativeFinishApplyAndCommit" "jlong tok"
-        "st[9]++;"
-        "if (cfg[5] != 0 && tok == cfg[5]) {"
-        "  jclass p = (*env)->FindClass(env, \"com/alien/touch/CommitProbe\");"
-        "  const char *sig = \"Ljava/lang/RuntimeException;\";"
-        "  jfieldID f = (p != NULL) ? (*env)->GetStaticFieldID(env, p, \"commitBoom\", sig) : NULL;"
-        "  jobject t = (f != NULL) ? (*env)->GetStaticObjectField(env, p, f) : NULL;"
-        "  if (t != NULL) (*env)->Throw(env, (jthrowable)t);"
-        "  return 0;"
-        "}"
-        "return (jint)(tok == 600 ? cfg[1] : cfg[0]);")
-      "/* Effects: cfg[7] != 0 writes one AMEF v1 record (code epoch 9, effect 41, kind 3, payload \"fx\"). */"
-      (:c-fn-h "jbyteArray" "nativeReadEffectsInto" "jbyteArray buf, jintArray len"
-        "uint8_t e[26];"
-        "jint n = (cfg[7] != 0 && (*env)->GetArrayLength(env, buf) >= 26) ? 26 : 0;"
-        "st[10]++;"
-        "memset(e, 0, sizeof e);"
-        "memcpy(e, \"AMEF\", 4);"
-        "le(e + 4, 1, 2);"
-        "le(e + 8, 9, 4);"
-        "le(e + 12, 1, 4);"
-        "le(e + 16, 41, 4);"
-        "e[20] = 3;"
-        "le(e + 22, 2, 2);"
-        "memcpy(e + 24, \"fx\", 2);"
-        "if (n > 0) (*env)->SetByteArrayRegion(env, buf, 0, n, (const jbyte *)e);"
-        "if (!(*env)->ExceptionCheck(env)) (*env)->SetIntArrayRegion(env, len, 0, 1, &n);"
-        "return NULL;")
-      (:c-fn-h "jint" "nativeAckEffects" ""
-        "st[11]++;"
-        "return (jint)cfg[8];")
-      "/* cfg[9] != 0: op 26 returns 0 like the dispatcher of a stale prebuilt leaf that predates it. */"
-      (:c-interpose "nativeLeafScalar" "commit_real_leaf_scalar" "jlong"
-        "JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,
-                              jlong f, jlong g"
-        "JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,
-                            jlong f, jlong g"
-        "if (op == 26 && cfg[9] != 0) return 0;"
-        "if (op == 28 && cfg[10] != 0) return cfg[10] - 1;"
-        "if (op == 29 && cfg[11] != 0) return cfg[11] - 1;"
-        "if (op == 30 && cfg[12] != 0) return (int64_t)(((uint64_t)cfg[12] - 1) << 32);"
-        "if (op == 31 && cfg[13] != 0) {"
-        "  return cfg[13] - 1;"
-        "}"
-        "return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);")))
-
-  ;; The probe-only object rename lets CommitProbe interpose on op 26.
-  (def commit-ren () -> str
-    "--redefine-sym=Java_com_alien_touch_AlienJniBridge_nativeLeafScalar=commit_real_leaf_scalar")
-
-  ;; Fresh -Xcheck:jni JVM run of CommitProbe against wd/jvm-commit; returns 0 ok, -1 failure.
-  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (common/run-jvm-probe cc jh java root jc obj wd cls htgt
-      (vec "jvm-commit" "commit_fake.c" (commit-fake-c) (commit-ren) "CommitProbe"
-           (sjoin "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni CommitProbe: 200,000-case op 26 JNI parity"
-                  " with the pre-port Java commit tails; the real AlienTouchHost publishes turn / recovery"
-                  " commits (rc > 0 effects, first mount / advance, recovery keeps the code epoch), cleans up"
-                  " and recovers a failed commit (auto recovery re-read after cleanup), records / recovers /"
-                  " rethrows the exact Pass-2 RuntimeException, propagates a Pass-2 Error as is, aborts the"
-                  " exact tokens on an apply guard reject or invalid recovery patch, returns AM_OK on a"
-                  " close inside apply, releases the apply guard after a throwing apply, aborts a throwing"
-                  " commit HOST_RESET and recovers / rethrows it by identity, and publishes before a"
-                  " one-record effect delivery returning the ack status)"))))
-
-  ;; com.alien.touch.CommitProbe Java source.
   (def commit-probe-java () -> str
     (cat (commit-probe-java-1) (commit-probe-java-2) (commit-probe-java-3)))
 
@@ -402,7 +264,7 @@
         "}")))
 
   ;; Host Java mutants of the am_and_s_commit integration.
-  (def- commit-host-mutants () -> (list (vec str))
+  (def commit-host-mutants () -> (list (vec str))
     (host-mutants!
       (:sub "auto recovery re-read dropped"
             "        if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure\n"
@@ -458,9 +320,4 @@
              "        requireLeaf((a & 1024L) != 0, \"LEAF_COMMIT (op 26)\");\n"
              "stale leaf commit")))
 
-  ;; Host Java mutant gate over CommitProbe (run after check-commit-probe built wd/jvm-commit); returns 0 ok, -1
-  ;; failure.
-  (def check-commit-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
-                            (!io !fs !fs-ro !exec)
-    (let ((pc (vec "CommitProbe" "jvm-commit")))
-      (if (= (common/host-mutant-runs javac java srcs probe wd pc (commit-host-mutants) 0) 0) 0 -1))))
+)
