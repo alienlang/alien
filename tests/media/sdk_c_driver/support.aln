@@ -1,0 +1,189 @@
+;;; tests/media/sdk_c_driver/support.aln -- Error codes, fail-fast checks, C heap and struct accessors, AMM
+;;; object builders, and guarded image fixtures for sdk_c_driver.aln.
+
+(module sdk_c_driver.support
+  (export e-ok e-arg e-unsup e-limit e-oom e-disabled e-trapped e-shutdown pix-rgb pix-rgba fmt-png fmt-ll fmt-vp8
+          fmt-jpeg m64p1 m256p1 png-n chk zalloc free-all hex-buf hex-step has-sub dup-buf fill mem-eq cstr last-err
+          u8@ u32@ u64@ ptr@ u32! u8! ptr! u64! img-data img-len img-w img-h img-ch img-ori img-applied img-new
+          lim-new lim-with probe-new meta-new tiny-png guarded-copy b-guarded-free tiny-vp8)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-abort "abort" () -> void)
+  (extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
+  (extern-c amm-image-init "amm_image_init" ((img c-ptr)) -> void)
+  (extern-c amm-probe-init "amm_probe_init" ((p c-ptr)) -> void)
+  (extern-c amm-meta-init "amm_meta_init" ((m c-ptr)) -> void)
+  (extern-c amm-last-error "amm_last_error" () -> c-ptr)
+  (extern-c amm-limits-default-sret "amm_limits_default" ((out c-ptr)) -> c-ptr)
+  (extern-c leaf-limits-default "amm_s_limits_default" ((out c-ptr) (n i64)) -> i64)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+
+  ;; Frozen AmmError codes, pixel and container formats, and the 64 MiB + 1 / 256 MiB + 1 length probes.
+  (def e-ok () -> i64 0)
+  (def e-arg () -> i64 1)
+  (def e-unsup () -> i64 2)
+  (def e-limit () -> i64 3)
+  (def e-oom () -> i64 5)
+  (def e-disabled () -> i64 7)
+  (def e-trapped () -> i64 8)
+  (def e-shutdown () -> i64 9)
+  (def pix-rgb () -> i64 2)
+  (def pix-rgba () -> i64 3)
+  (def fmt-png () -> i64 1)
+  (def fmt-ll () -> i64 2)
+  (def fmt-vp8 () -> i64 3)
+  (def fmt-jpeg () -> i64 4)
+  (def m64p1 () -> i64 67108865)
+  (def m256p1 () -> i64 268435457)
+  (def png-n () -> i64 70)
+
+  ;; Always-active fail-fast check mirroring the C CHECK macro (prints the tag, then abort()).
+  (def chk ((ok bool) (tag str)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "CHECK FAILED: sdk_c_driver " tag)) (c-abort) 1)))
+
+  ;; Zeroed C heap block of n bytes (never NULL).
+  (def zalloc ((n int)) -> int (!io !ffi)
+    (let ((p (c-calloc 1 n))) (chk (not (= p 0)) "calloc") p))
+
+  ;; Frees every C heap block in ps.
+  (def free-all ((ps (list int))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+  ;; Copies hex-encoded bytes into a fresh C heap block, asserting the expected byte count.
+  (def hex-buf ((h str) (n i64)) -> int (!io !ffi)
+    (let ((p (zalloc (if (fx> n 0) n 1))))
+      (chk (fx= (len h) (fx* 2 n)) (cat "fixture length " (str n)))
+      (hex-step p h 0 n)
+      p))
+
+  ;; Decodes one lowercase/uppercase ASCII hex digit (aborts on anything else).
+  (def- hex-digit ((c i64)) -> i64 (!io !ffi)
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t (progn (chk nil "fixture hex digit") 0))))
+
+  ;; Writes hex pairs h[2i..2n) as bytes p[i..n).
+  (def hex-step ((p int) (h str) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 p i (fx+ (fx* 16 (hex-digit (byte h (fx* 2 i)))) (hex-digit (byte h (fx+ (fx* 2 i) 1)))))
+             (hex-step p h (fx+ i 1) n))))
+
+  ;; Substring test for diagnostics.
+  (def has-sub ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Copies n bytes of src into a fresh C heap block.
+  (def dup-buf ((src int) (n i64)) -> int (!io !ffi)
+    (let ((p (zalloc n))) (ffi-memcpy p src n) p))
+
+  ;; Fills p[i..n) with byte v.
+  (def fill ((p int) (v i64) (n i64)) -> i64 !ffi
+    (progn (ffi-memset p v n) 0))
+
+  ;; Byte-equality of two C spans of n bytes.
+  (def mem-eq ((a int) (b int) (n i64)) -> bool !ffi
+    (ffi-memeq a 0 b 0 n))
+
+  ;; NUL-terminated C string at p as an Alien str ("" for NULL).
+  (def cstr ((p int)) -> str !ffi
+    (let ((r (ffi-read-cstr p 4096))) (if (null r) "" r)))
+
+  ;; Current thread's amm_last_error() diagnostic.
+  (def last-err () -> str !ffi
+    (cstr (amm-last-error)))
+
+  ;; Field readers and writers over raw C structs.
+  (def u8@ ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+  (def u32@ ((p int) (o i64)) -> i64 !ffi (ffi-read-u32 p o))
+  (def u64@ ((p int) (o i64)) -> int !ffi (ffi-read-u64 p o))
+  (def ptr@ ((p int) (o i64)) -> int !ffi (ffi-read-ptr p o))
+  (def u32! ((p int) (o i64) (v i64)) -> int !ffi (progn (put-u32 p o v) p))
+  (def u8! ((p int) (o i64) (v i64)) -> int !ffi (progn (ffi-write-u8 p o v) p))
+  (def ptr! ((p int) (o i64) (v int)) -> int !ffi (progn (ffi-write-ptr p o v) p))
+  (def u64! ((p int) (o i64) (v int)) -> int !ffi (progn (ffi-write-u64 p o v) p))
+
+  ;; 32-bit little-endian store (ffi has no plain u32 writer; i32 store of the low 32 bits).
+  (def- put-u32 ((p int) (o i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i32 p o (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0))
+
+  ;; AmmImage field offsets (pinned against amm_core.h by sdk-c-check-header in run_media_tests.aln).
+  (def img-data ((p int)) -> int !ffi (ptr@ p 8))
+  (def img-len ((p int)) -> int !ffi (u64@ p 16))
+  (def img-w ((p int)) -> i64 !ffi (u32@ p 24))
+  (def img-h ((p int)) -> i64 !ffi (u32@ p 28))
+  (def img-ch ((p int)) -> i64 !ffi (u8@ p 32))
+  (def img-ori ((p int)) -> i64 !ffi (u8@ p 40))
+  (def img-applied ((p int)) -> i64 !ffi (u8@ p 41))
+
+  ;; Fresh amm_image_init'ed AmmImage.
+  (def img-new () -> int (!io !ffi)
+    (let ((p (zalloc 48))) (amm-image-init p) p))
+
+  ;; Populates out[0..48) via amm_limits_default() on SysV x86-64 (sret in rdi); on AArch64 uses amm_s_limits_default
+  ;; while run_media_tests.aln also runs a native C11 runtime probe of public amm_limits_default() on every ISA.
+  (def- b-limits-default ((out int)) -> i64 !ffi
+    (let ((ctx (ctx-ptr-get)))
+      (if (fx= (u8@ ctx 322) 1)
+        (progn (amm-limits-default-sret out) 0)
+        (leaf-limits-default out 48))))
+
+  ;; Host MAP_PRIVATE | MAP_ANON flags (verified against <sys/mman.h> by sdk-c-check-header).
+  (def- mmap-flags () -> i64 !ffi (ffi-read-i32 (ctx-ptr-get) 252))
+
+  ;; Host PROT_READ | PROT_WRITE flags (verified against <sys/mman.h> by sdk-c-check-header).
+  (def- prot-rw () -> i64 3)
+
+  ;; Fresh AmmLimits from amm_limits_default().
+  (def lim-new () -> int (!io !ffi)
+    (let ((p (zalloc 48))) (b-limits-default p) p))
+
+  ;; Fresh AmmLimits defaults with one u32 field overridden.
+  (def lim-with ((off i64) (v i64)) -> int (!io !ffi)
+    (u32! (lim-new) off v))
+
+  ;; Fresh amm_probe_init'ed AmmProbe / amm_meta_init'ed AmmMeta.
+  (def probe-new () -> int (!io !ffi)
+    (let ((p (zalloc 24))) (amm-probe-init p) p))
+  (def meta-new () -> int (!io !ffi)
+    (let ((p (zalloc 56))) (amm-meta-init p) p))
+
+  ;; Minimal valid 1x1 RGBA8 PNG (70 bytes), placed immediately before the no-access guard.
+  (def tiny-png () -> int (!io !ffi)
+    (let* ((h (tiny-png-heap)) (g (guarded-copy h (png-n))))
+      (free-all (list h))
+      g))
+
+  ;; 64 KiB writable followed by a 257 MiB no-access reservation for every oversized span.
+  (def- guarded-length () -> i64 269549568)
+
+  ;; Copy src to the writable tail so out-parameters cannot alias claimed input spans.
+  (def guarded-copy ((src int) (n int)) -> int (!io !ffi)
+    (chk (and (> n 0) (<= n 65536)) "guarded fixture length")
+    (let ((base (c-mmap 0 (guarded-length) 0 (mmap-flags) -1 0)))
+      (chk (not (= base 18446744073709551615)) "mmap fixture data")
+      (if (not (= (c-mprotect base 65536 (prot-rw)) 0))
+        (progn (c-munmap base (guarded-length)) (chk nil "mprotect fixture data"))
+        nil)
+      (let ((g (ffi-ptr-add base (- 65536 n))))
+        (ffi-memcpy g src n)
+        g)))
+
+  ;; Recover the page-aligned base from the fixture tail and release the entire reservation.
+  (def b-guarded-free ((g int) (n int)) -> i64 (!io !ffi)
+    (chk (= (c-munmap (ffi-ptr-add g (- n 65536)) (guarded-length)) 0) "munmap fixture data"))
+
+  ;; Heap copy of the 70-byte PNG fixture.
+  (def- tiny-png-heap () -> int (!io !ffi)
+    (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000100000001" "08060000001f15c489000000"
+                  "0d49444154789c63f8cfc0f0" "1f00050001ff89993d1d0000" "000049454e44ae426082") (png-n)))
+
+  ;; Minimal valid 3x3 VP8 WebP (90 bytes, Wave 8 parity fixture).
+  (def tiny-vp8 () -> int (!io !ffi)
+    (hex-buf (cat "524946465200000057454250" "56503820460000005002009d" "012a0300030001103425a402"
+                  "744c807e8001d9b75b180000" "fef93d25b1a3740af900c624" "27cf8f529d0df27503754082"
+                  "82af5570bf5e0dfa8a8e9c6f" "ad872a000000") 90)))
