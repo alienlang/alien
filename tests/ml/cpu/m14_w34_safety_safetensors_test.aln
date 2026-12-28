@@ -5,11 +5,13 @@
 ;;; Run from the repo root:
 ;;;   build/alien-run --lib-dir lib tests/ml/cpu/m14_w34_safety_safetensors_test.aln
 ;;;
-;;; 1. ext/ml/rt_path_guard.h: a C harness (embedded below, written to a temp dir) compiles the daemon in and checks
+;;; 1. ext/ml/rt_path_guard.h: a Typed Alien-S driver (w23_pure_drivers/path_guard.als), linked with a small C boundary (below)
+;;;    that compiles the daemon in, checks
 ;;;    `..` escapes, symlink escapes, embedded NUL bytes, the root jail (TMPDIR and ALIEN_ML_PATH_ROOTS), reserved and
 ;;;    daemon-owned write targets (also a symlink-configured cache dir), atomic 0600 commits, 8 threads committing into
 ;;;    the 64-file session table, and 8 racing first safetensors requests sharing one loader state.
-;;;    It is built with strict C11 (-Wall -Wextra -Werror), then again under ASan+UBSan and under TSan.
+;;;    The C part is built with strict C11 (-Wall -Wextra -Werror), then again under ASan+UBSan and under TSan. The driver
+;;;    itself is never instrumented.
 ;;; 2. ext/ml/rt_safetensors.h + lib/ml/safetensors.aln: the pure-Alien writer builds valid and deliberately
 ;;;    malformed files and the C loader (rt_st_open_single_into) must accept exactly the valid ones, with the exact
 ;;;    dtype, shape and offsets, and reject bad dtypes, shape/offset mismatches, gaps, overlaps, overflow, truncated or
@@ -18,8 +20,8 @@
 ;;;    a 0 dim, more than 1048576 tensors, malformed entries, images over the 64 MiB string cap), and st-encoded-size
 ;;;    predicts every image length exactly, up to an image of exactly 64 MiB.
 ;;; 3. tests/ml/fuzz: w3_ipc_line_fuzz.c (the daemon's C ABI for the Alien harnesses) and the mock driver compile with strict C11,
-;;;    and each fuzzer runs a deterministic seeded smoke pass under ASan+UBSan through an embedded libFuzzer-compatible
-;;;    driver (no libFuzzer runtime needed). The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
+;;;    and each fuzzer runs a deterministic seeded smoke pass through w23_pure_drivers/fuzz_driver.als, a stand-in for the
+;;;    libFuzzer runtime, with the runtime's C part under ASan+UBSan. The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
 ;;;    whose element count overflows before a trailing 0 dim) through its real dispatch path and checks every reply.
 ;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are probed), and
 ;;; M14_W34_FUZZ_RUNS scales the smoke passes. Missing tools print "[SKIP] <check>: <tool> not found" and are counted
@@ -30,6 +32,7 @@
 (import ml.runtime_build :as rb)
 (import str :as s)
 (import ml.safetensors :as st)
+(import san_probe :as sp)
 (import ml_cpu_pure_helpers :only (present))
 
 ;; Reports the failing invariant and aborts the run.
@@ -48,20 +51,9 @@
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io
   (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
 
-;; Returns t when cc links and runs a trivial program with the sanitizer flag.
-(def- san-works-p ((cc str) (flag str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmp "san_probe.c"))
-         (out (sh/path-join tmp (cat "san_probe" (str (len flag)))))
-         (_w (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-timeout 300 nil (list cc flag src "-o" out) "")))
-    (and (fx= (at r 0) 0) (fx= (at (sh/exec-timeout 60 nil (list out) "") 0) 0))))
-
-;; Returns the first candidate compiler whose sanitizer runtime links and runs, or "".
-(def- first-san-cc ((cands (list str)) (flag str) (tmp str)) -> str (!fs !fs-ro !exec !try)
-  (cond
-    ((null cands) "")
-    ((san-works-p (car cands) flag tmp) (car cands))
-    (t (first-san-cc (cdr cands) flag tmp))))
+;; The compiler whose runtime for a sanitizer kind links and runs, or "".
+(def- san-cc ((kind sym)) -> str (!fs-ro !exec)
+  (let ((p (sp/probe-sanitizer-cc kind nil))) (if (eq (car p) 'ok) (cdr p) "")))
 
 ;; Strict C11 warning flags shared by every build.
 (def- strict-flags () -> (list str)
@@ -75,16 +67,43 @@
 (def- job ((label str) (argv (list str))) -> any (!fs !fs-ro !exec)
   (vec label (rb/with-cpu-leaves argv) nil nil 1800))
 
-;; Harness builds: plain strict C11 always, ASan+UBSan and TSan when a capable compiler exists.
-(def- harness-jobs ((cc str) (san str) (tsan str) (src str) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
-  (let ((base (append (strict-flags) (cons src w2f))))
-    (append (list (job "harness strict C11" (append (cons cc base) (list "-o" (sh/path-join tmp "h_plain") "-ldl" "-lm"))))
-            (append (if (equal san "") nil
-                      (list (job "harness ASan+UBSan" (append (cons san (append (asan-flags) base))
-                                                              (list "-o" (sh/path-join tmp "h_asan") "-ldl" "-lm")))))
-                    (if (equal tsan "") nil
-                      (list (job "harness TSan" (append (cons tsan (cons "-fsanitize=thread" base))
-                                                        (list "-o" (sh/path-join tmp "h_tsan") "-ldl" "-lm")))))))))
+;; Harness builds as (label stem . compiler and flags): plain strict C11 always, ASan+UBSan and TSan when a capable compiler exists.
+(def- harness-builds ((cc str) (san str) (tsan str)) -> (list any)
+  (append (list (list "harness strict C11" "h_plain" cc))
+          (append (if (equal san "") nil (list (cons "harness ASan+UBSan" (cons "h_asan" (cons san (asan-flags))))))
+                  (if (equal tsan "") nil (list (list "harness TSan" "h_tsan" tsan "-fsanitize=thread"))))))
+
+;; Compile jobs of the C boundary src. -O0 keeps every static function of the runtime with the C calling convention.
+(def- harness-jobs ((bs (list any)) (src str) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (job (str (nth 0 b))
+                 (append (cdr (cdr b)) (append (strict-flags) (append (def-flags w2f nil)
+                                                                      (list "-O0" "-c" src "-o" (sh/path-join tmp (cat (nth 1 b) ".o")))))))
+            (harness-jobs (cdr bs) src tmp w2f)))))
+
+;; Static functions of the runtime that path_guard.als calls, without the rt_ prefix, which Typed Alien-S reserves.
+(def- driven-names () -> (list str)
+  (list "pg_resolve" "pg_resolve_n" "pg_release" "pg_open_read" "pg_create_tmp" "pg_commit_tmp" "pg_cleanup_session" "st_state"
+        "st_side_get" "safetensors_teardown" "st_open_single_into" "st_close_file"))
+
+;; objcopy options that make each rt_<name> a global symbol drv_<name>. objcopy versions differ in which name selects it.
+(def- globalize-args ((names (list str))) -> (list str)
+  (if (null names) nil
+    (let ((rt (cat "rt_" (car names))) (drv (cat "drv_" (car names))))
+      (append (list (cat "--globalize-symbol=" rt) (cat "--globalize-symbol=" drv) "--redefine-sym" (cat rt "=" drv))
+              (globalize-args (cdr names))))))
+
+;; Link jobs of the harness builds that compiled, each with the driver's linker inputs drv and the leaf objects.
+(def- harness-link-jobs ((bs (list any)) (tmp str) (drv (list str)) (objs (list str))) -> (list any) (!fs !fs-ro !exec)
+  (if (null bs) nil
+    (let* ((b (car bs)) (stem (sh/path-join tmp (str (nth 1 b)))) (obj (cat stem ".o")) (rest (harness-link-jobs (cdr bs) tmp drv objs)))
+      (if (not (sh/file-p obj)) rest
+        (let ((r (sh/exec-timeout 300 nil (cons "objcopy" (append (globalize-args (driven-names)) (list obj))) "")))
+          (check (cat "objcopy of " obj ": " (at r 2)) (fx= (at r 0) 0))
+          (cons (job (cat "link " (str (nth 0 b)))
+                     (append (cdr (cdr b)) (cons obj (append objs (append drv (list "-pthread" "-ldl" "-lm" "-o" stem))))))
+                rest))))))
 
 ;; The fuzz harness stems under tests/ml/fuzz/.
 (def- fuzzers () -> (list str)
@@ -120,14 +139,14 @@
                              (sh/path-join tmp "mock_libcublas_fs.o") "-o" (sh/path-join dir "libw3cublas.so")))))))
 
 ;; Link jobs of one flavor: each harness object with w3_ipc_line_fuzz.c's, the driver and the runtime's leaves, as <tmp>/<name>_<flavor>.
-(def- link-jobs ((flavor str) (cc str) (flags (list str)) (names (list str)) (drv str) (tmp str) (w2-objs (list str)))
+(def- link-jobs ((flavor str) (cc str) (flags (list str)) (names (list str)) (drv (list str)) (tmp str) (w2-objs (list str)))
   -> (list any) (!fs !fs-ro !exec)
   (if (null names)
     nil
     (cons (job (cat flavor " link " (car names))
                (append (cons cc flags)
                        (append (strict-flags)
-                               (append (list (sh/path-join tmp (cat (car names) "_aln.o")) drv)
+                               (append (cons (sh/path-join tmp (cat (car names) "_aln.o")) drv)
                                        (append (if (equal (car names) "w3_json_fuzz") nil
                                                  (cons (sh/path-join tmp (cat "w3_rt_" flavor ".o")) w2-objs))
                                                (list "-o" (sh/path-join tmp (cat (car names) "_" flavor)) "-ldl" "-lm"))))))
@@ -136,12 +155,6 @@
 ;; Keeps the -D flags of w2-leaf-flags for compile-only invocations.
 (def- def-flags ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (def-flags (cdr xs) (if (s/starts-with (car xs) "-D") (cons (car xs) acc) acc))))
-
-;; Keeps non--D leaf object paths from w2-leaf-flags for link-only invocations.
-(def- obj-only-flags ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (obj-only-flags (cdr xs) (if (s/starts-with (car xs) "-D") acc (cons (car xs) acc)))))
 
 ;; Valgrind Memcheck smoke job for one migrated fuzzer (fail-closed on any Memcheck error or definite/indirect leak).
 (def- vg-fuzz-job ((vg str) (name str) (tmp str)) -> any (!fs !fs-ro !exec !try)
@@ -689,16 +702,25 @@
          (paths (st-fixtures sess ln)))
     (run-st-each (built-harnesses tmp nil) sess paths 0)))
 
-;; Writes the embedded C sources and builds every harness, fuzzer and mock library in parallel.
+;; Linker inputs of the Typed Alien-S driver w23_pure_drivers/<name>.als, whose entry is <name>_main: its object in tmp and the
+;; flags that build_als.aln prints. Raises when it doesn't build.
+(def- build-als-driver! ((alien str) (alien-run str) (tmp str) (name str)) -> (list str) !exec
+  (let ((r (sh/exec-timeout 300 nil (list alien-run "--lib-dir" "lib" "tests/ml/core/w23_pure_drivers/build_als.aln" alien
+                                          (sh/path-join tmp (cat name ".o")) (cat name "_main")
+                                          "tests/ml/core/w23_pure_drivers/prelude.als"
+                                          (cat "tests/ml/cpu/w23_pure_drivers/" name ".als")) "")))
+    (if (fx= (at r 0) 0) (s/split-ws (str (at r 1))) (error (cat "building " name ".als: " (at r 1) (at r 2))))))
+
+;; Writes the C boundary and builds every harness, fuzzer and mock library in parallel.
 (def- build-all ((cc str) (san str) (tsan str) (vg (? str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
                   (if (stringp w) w "build/alien")))
          (alien-run (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
                       (if (stringp w) w "build/alien-run")))
-         (hsrc (sh/path-join tmp "m14_w34_harness.c"))
-         (dsrc (sh/path-join tmp "m14_w34_driver.c"))
-         (_h (write-file hsrc (cat (harness-src-1) (harness-src-2) (harness-src-3) (harness-src-4))))
-         (_d (write-file dsrc (driver-src-1)))
+         (hsrc (sh/path-join tmp "m14_w34_boundary.c"))
+         (_h (write-file hsrc (boundary-src)))
+         (pg-drv (build-als-driver! alien alien-run tmp "path_guard"))
+         (fuzz-drv (build-als-driver! alien alien-run tmp "fuzz_driver"))
          (cb-job (if (and (equal san "") (null vg))
                    nil
                    (list (job "freestanding mock_libcublas_fs.o"
@@ -706,25 +728,36 @@
                                     "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs")))))
          (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien (fuzzers) tmp) cb-job)))
          (w2f (rb/w2-leaf-flags "." tmp))
-         (rs (sh/run-parallel 2 (append (harness-jobs cc san tsan hsrc tmp w2f)
+         (hb (harness-builds cc san tsan))
+         (rs (sh/run-parallel 2 (append (harness-jobs hb hsrc tmp w2f)
                                         (append (rt-jobs cc san tmp w2f)
                                                 (append (if (equal san "") nil (mock-jobs "asan" san (list "-fsanitize=address") tmp))
                                                         (if (null vg) nil (mock-jobs "vg" cc nil tmp)))))))
-         (objs (obj-only-flags w2f nil))
-         (ls (sh/run-parallel 2 (append (if (equal san "") nil (link-jobs "asan" san (asan-flags) (fuzzers) dsrc tmp objs))
-                                        (if (null vg) nil (link-jobs "vg" cc nil (fuzzers) dsrc tmp objs))))))
+         (objs (rb/cpu-leaf-objs "."))
+         (ls (sh/run-parallel 2 (append (harness-link-jobs hb tmp pg-drv objs)
+                                        (append (if (equal san "") nil (link-jobs "asan" san (asan-flags) (fuzzers) fuzz-drv tmp objs))
+                                                (if (null vg) nil (link-jobs "vg" cc nil (fuzzers) fuzz-drv tmp objs)))))))
     (fx+ (total (build-verdicts aln-rs nil) 0) (fx+ (total (build-verdicts rs nil) 0) (total (build-verdicts ls nil) 0)))))
 
-;; Builds everything, runs the path-guard, safetensors, Valgrind and fuzz smoke checks, and fails on any failure.
+;; Runs every check on Linux x86-64. The drivers are x86-64 ELF objects that GNU --defsym and objcopy bind to the harnesses, so
+;; other hosts run the pure checks only.
 (def xa-cli-main () -> any (!io !fs !fs-ro !exec !actors !try)
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (if (equal host "Linux x86_64") (run-all!)
+      (progn
+        (print (cat "[SKIP] path-guard, safetensors loader, fuzz smoke, Valgrind and IPC checks: their drivers need Linux x86_64, this host is " host))
+        (check "pure checks failed" (fx= (pure-checks) 0))
+        (print "[PASS] m14_w34_safety_safetensors_test (pure checks only, see the [SKIP] line)")))))
+
+;; Builds everything, runs the path-guard, safetensors, Valgrind and fuzz smoke checks, and fails on any failure.
+(def- run-all! () -> any (!io !fs !fs-ro !exec !actors !try)
   (let* ((_root (check "run from the repo root (ext/ml/rt_path_guard.h not found)" (sh/file-p "ext/ml/rt_path_guard.h")))
          (ccs (present (list (sh/which "gcc") (sh/which "cc") (sh/which "clang")) nil))
          (cc (if (null ccs) "" (car ccs)))
          (_cc (check "a C11 compiler (gcc, cc or clang) is required" (fx> (len cc) 0)))
          (tmp (sh/mktemp-dir "alien-m14-w34"))
-         (cands (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil))
-         (san (first-san-cc cands "-fsanitize=address,undefined" tmp))
-         (tsan (first-san-cc cands "-fsanitize=thread" tmp))
+         (san (san-cc 'asan-ubsan))
+         (tsan (san-cc 'tsan))
          (vg (sh/which "valgrind"))
          (ln (sh/which "ln"))
          (skips (total (list (skip-if (equal san "") "ASan+UBSan harness, safetensors, fuzz smoke and IPC wire"
@@ -752,413 +785,28 @@
     (print (cat "[PASS] m14_w34_safety_safetensors_test"
                 (if (fx> skips 0) (cat " (" (str skips) " check(s) skipped, see [SKIP] lines)") "")))))
 
-;; ---------------------------------------------------------------------------
-;; Embedded C sources (written to the temp dir at run time)
-;; ---------------------------------------------------------------------------
-
-;; C harness source: path-guard cases, threaded commits and safetensors opens (part 1 of 4).
-(def- harness-src-1 () -> str
-  "/* m14_w34 harness: rt_path_guard.h confinement cases and rt_safetensors.h open/parse cases.
- *   harness pg   <sandbox>          path-guard cases (prints [PASS]/[FAIL] lines)
- *   harness pgmt <sandbox>          concurrent temp-file commits into the session dir (TSan target)
- *   harness st   <sessdir> <path>.. one \"<path> OK ...\" or \"<path> ERR <code>\" line per file
- */
-#define main alien_runtime_main
+;; C boundary of path_guard.als: sizes and field offsets of the runtime's private structs, and platform constants.
+(def- boundary-src () -> str
+  "#define main alien_runtime_main
 #include \"alien_ml_rt.c\"
 #undef main
-#include \"rt_path_guard.h\"
-#include \"rt_safetensors.h\"
-
-static int g_fails;
-static char g_sb[PATH_MAX], g_sess[PATH_MAX];
-static RtState *g_st;
-
-static void report(bool ok, const char *name, const char *detail) {
-    printf(\"[%s] %s%s%s\\n\", ok ? \"PASS\" : \"FAIL\", name, detail[0] ? \": \" : \"\", detail);
-    if (!ok) g_fails++;
+int64_t pgb_const(int64_t i) {
+    static const int64_t v[] = {
+        sizeof(RtState), offsetof(RtState, dir_fd), offsetof(RtState, session_dir),
+        offsetof(RtState, cache_dir), sizeof(RtPathRef), offsetof(RtPathRef, dirfd),
+        sizeof(RtStFile), offsetof(RtStFile, n), offsetof(RtStFile, data_len),
+        offsetof(RtStFile, header_len), O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        O_WRONLY | O_CREAT | O_TRUNC, ELOOP, PATH_MAX, NAME_MAX, offsetof(RtStFile, tensors),
+        sizeof(struct stat), offsetof(struct stat, st_dev), offsetof(struct stat, st_ino),
+        offsetof(struct stat, st_mode), offsetof(struct stat, st_size), AT_SYMLINK_NOFOLLOW,
+        ENOENT,
+    };
+    return v[i];
 }
-
-static void mk(const char *rel, int kind, const char *target) {
-    char p[PATH_MAX + 64];
-    snprintf(p, sizeof(p), \"%s/%s\", g_sb, rel);
-    if (kind == 0 && mkdir(p, 0700) != 0 && errno != EEXIST) abort();
-    if (kind == 1) {
-        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd < 0) abort();
-        (void)!write(fd, \"x\", 1);
-        close(fd);
-    }
-    if (kind == 2) {
-        unlink(p);
-        if (symlink(target, p) != 0) abort();
-    }
+int64_t pgb_errno(void) {
+    return errno;
 }
-
-static RtState *new_state(const char *sess) {
-    RtState *st = (RtState *)calloc(1, sizeof(RtState));
-    if (!st) abort();
-    st->dir_fd = open(sess, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (st->dir_fd < 0) abort();
-    snprintf(st->session_dir, sizeof(st->session_dir), \"%s\", sess);
-    if (snprintf(st->cache_dir, sizeof(st->cache_dir), \"%s/mycache\", g_sb) >= (int)sizeof(st->cache_dir)) abort();
-    return st;
-}
-
-static void setup(const char *sb) {
-    if (!realpath(sb, g_sb)) abort();
-    static const char *dirs[] = {\"sess\", \"sess/sub\", \"sess/sub/deep\", \"mycache\", \"alien-ml-cache-7\", \"jail\", \"jail/a\"};
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); ++i) mk(dirs[i], 0, NULL);
-    char foreign[64];
-    snprintf(foreign, sizeof(foreign), \"alien-ml-%u-99999-zz\", (unsigned)getuid());
-    mk(foreign, 0, NULL);
-    mk(\"sess/file\", 1, NULL);
-    mk(\"sess/rt.sock\", 1, NULL);
-    mk(\"sess/b_1.bin\", 1, NULL);
-    mk(\"sess/link\", 2, \"/etc\");
-    mk(\"sess/uplink\", 2, \"..\");
-    mk(\"sess/flink\", 2, \"/etc/passwd\");
-    mk(\"jail/a/f\", 1, NULL);
-    if (snprintf(g_sess, sizeof(g_sess), \"%s/sess\", g_sb) >= (int)sizeof(g_sess)) abort();
-    g_st = new_state(g_sess);
-}
-
-/* Resolves p and checks the verdict; on success the parent fd must be the directory rel_parent of the sandbox. */
-static void pg_case(const char *name, const char *p, size_t plen, bool wr, bool want_ok, const char *want_code,
-                    const char *rel_parent) {
-    RtPathRef ref;
-    const char *code = NULL, *msg = NULL;
-    bool ok = rt_pg_resolve_n(g_st, p, plen, wr, &ref, &code, &msg);
-    char det[PATH_MAX + 128];
-    snprintf(det, sizeof(det), \"%s -> %s%s%s\", p, ok ? \"ok\" : \"rejected \", ok ? \"\" : code, \"\");
-    bool good = ok == want_ok && (ok || !want_code || strcmp(code, want_code) == 0);
-    if (ok && good && rel_parent) {
-        char exp[PATH_MAX + 64];
-        struct stat a, b;
-        snprintf(exp, sizeof(exp), \"%s/%s\", g_sb, rel_parent);
-        good = fstat(ref.dirfd, &a) == 0 && stat(exp, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-    }
-    if (ok) rt_pg_release(&ref);
-    report(good, name, det);
-}
-
-")
-
-;; C harness source: path-guard cases, threaded commits and safetensors opens (part 2 of 4).
-(def- harness-src-2 () -> str
-  "static void pg_abs(const char *name, const char *rel, bool wr, bool want_ok, const char *code, const char *par) {
-    char p[PATH_MAX + 64];
-    snprintf(p, sizeof(p), \"%s/%s\", g_sb, rel);
-    pg_case(name, p, strlen(p), wr, want_ok, code, par);
-}
-
-static void pg_lexical(void) {
-    pg_case(\"valid relative leaf\", \"file\", 4, false, true, NULL, \"sess\");
-    pg_case(\"valid relative subdir\", \"sub/deep/x.bin\", 14, false, true, NULL, \"sess/sub/deep\");
-    pg_case(\"redundant slashes and dots\", \"sub//./deep/x\", 13, false, true, NULL, \"sess/sub/deep\");
-    pg_case(\"dotdot escape\", \"../escape\", 9, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"nested dotdot escape\", \"sub/../../x\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"dotdot leaf\", \"sub/..\", 6, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"dot leaf\", \"sub/.\", 5, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"trailing slash\", \"sub/\", 4, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"empty path\", \"\", 0, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"embedded NUL\", \"file\\0/../../etc/passwd\", 22, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"NUL-free bounded prefix\", \"file\\0junk\", 4, false, true, NULL, \"sess\");
-    pg_abs(\"absolute dotdot\", \"sess/sub/../../x\", false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_abs(\"absolute under /tmp root\", \"jail/a/f\", false, true, NULL, \"jail/a\");
-}
-
-static void pg_jail(void) {
-    pg_case(\"outside every root\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"filesystem root\", \"/\", 1, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"root prefix is not a component\", \"/tmpfoo/x\", 9, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"lexical climb out of /tmp\", \"/tmp/../etc/passwd\", 18, false, false, \"ERR_INVALID_ARG\", NULL);
-    setenv(\"TMPDIR\", \"/\", 1);
-    pg_case(\"TMPDIR=/ grants nothing\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
-    setenv(\"TMPDIR\", \"//.\", 1);
-    pg_case(\"TMPDIR=//. grants nothing\", \"/etc/hosts\", 10, false, false, \"ERR_INVALID_ARG\", NULL);
-    unsetenv(\"TMPDIR\");
-    setenv(\"ALIEN_ML_PATH_ROOTS\", \"etc:relative/dir\", 1);
-    pg_case(\"relative ALIEN_ML_PATH_ROOTS ignored\", \"/etc/passwd\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
-    setenv(\"ALIEN_ML_PATH_ROOTS\", \"/nonexistent-m14:/etc\", 1);
-    pg_case(\"explicit root grants its subtree\", \"/etc/hosts\", 10, false, true, NULL, NULL);
-    pg_case(\"explicit root is component-bounded\", \"/etcx/hosts\", 11, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"explicit root still refuses dotdot\", \"/etc/../usr/x\", 13, false, false, \"ERR_INVALID_ARG\", NULL);
-    unsetenv(\"ALIEN_ML_PATH_ROOTS\");
-}
-
-static void pg_symlinks(void) {
-    pg_case(\"symlinked dir escape\", \"link/passwd\", 11, false, false, \"ERR_IO\", NULL);
-    pg_case(\"symlinked parent escape\", \"uplink/sess/file\", 16, false, false, \"ERR_IO\", NULL);
-    pg_abs(\"absolute symlink escape\", \"sess/link/passwd\", false, false, \"ERR_IO\", NULL);
-    RtPathRef ref;
-    const char *code = NULL, *msg = NULL;
-    bool ok = rt_pg_resolve(g_st, \"flink\", false, &ref, &code, &msg);
-    int fd = ok ? rt_pg_open_read(&ref) : -1;
-    int err = errno;
-    report(ok && fd < 0 && err == ELOOP, \"symlinked leaf is not followed\", \"flink -> open refused (ELOOP)\");
-    if (fd >= 0) close(fd);
-    if (ok) rt_pg_release(&ref);
-}
-
-static void pg_writes(void) {
-    pg_case(\"write reserved rt.sock\", \"rt.sock\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved rpc.shm\", \"rpc.shm\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved bulk-in.bin\", \"bulk-in.bin\", 11, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved bulk-out.bin\", \"bulk-out.bin\", 12, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved bulk-arena-in.bin\", \"bulk-arena-in.bin\", 17, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved bulk-arena-out.bin\", \"bulk-arena-out.bin\", 18, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write reserved bulk-ulbuf-1.bin\", \"bulk-ulbuf-1.bin\", 16, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_abs(\"write abs reserved rpc.shm\", \"sess/rpc.shm\", true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write non-session rpc.shm allowed\", \"sub/rpc.shm\", 11, true, true, NULL, \"sess/sub\");
-    pg_case(\"write reserved upload blob\", \"b_1.bin\", 7, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write dot-file\", \".lock\", 5, true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_abs(\"write into kernel cache\", \"mycache/k.so\", true, false, \"ERR_INVALID_ARG\", NULL);
-    pg_abs(\"write into foreign cache\", \"alien-ml-cache-7/k.so\", true, false, \"ERR_INVALID_ARG\", NULL);
-    char rel[96];
-    snprintf(rel, sizeof(rel), \"alien-ml-%u-99999-zz/x\", (unsigned)getuid());
-    pg_abs(\"read inside foreign session\", rel, false, false, \"ERR_INVALID_ARG\", NULL);
-    pg_case(\"write valid subdir leaf\", \"sub/out.bin\", 11, true, true, NULL, \"sess/sub\");
-    /* A cache_dir configured through a symlink must still be recognized (by the inode of its target). */
-    mk(\"cachelink\", 2, \"mycache\");
-    char saved[PATH_MAX];
-    memcpy(saved, g_st->cache_dir, sizeof(saved));
-    if (snprintf(g_st->cache_dir, sizeof(g_st->cache_dir), \"%s/cachelink\", g_sb) >= (int)sizeof(g_st->cache_dir)) abort();
-    pg_abs(\"write into symlink-configured kernel cache\", \"mycache/k2.so\", true, false, \"ERR_INVALID_ARG\", NULL);
-    memcpy(g_st->cache_dir, saved, sizeof(saved));
-}
-
-static void pg_commit(void) {
-    RtPathRef ref;
-    const char *code = NULL, *msg = NULL;
-    char tmp[NAME_MAX + 1];
-    bool ok = rt_pg_resolve(g_st, \"sub/out.bin\", true, &ref, &code, &msg);
-    int fd = ok ? rt_pg_create_tmp(&ref, 1, tmp, sizeof(tmp)) : -1;
-    bool wrote = fd >= 0 && write(fd, \"data\", 4) == 4;
-    if (fd >= 0) close(fd);
-    bool committed = wrote && rt_pg_commit_tmp(&ref, tmp, &msg);
-    struct stat sb;
-    bool mode_ok = committed && fstatat(ref.dirfd, \"out.bin\", &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
-                   S_ISREG(sb.st_mode) && (sb.st_mode & 0777) == 0600 && sb.st_size == 4;
-    report(mode_ok, \"atomic commit creates a 0600 regular file\", \"sub/out.bin\");
-    if (ok) rt_pg_release(&ref);
-    ok = rt_pg_resolve(g_st, \"flink\", true, &ref, &code, &msg);
-    fd = ok ? rt_pg_create_tmp(&ref, 2, tmp, sizeof(tmp)) : -1;
-    if (fd >= 0) close(fd);
-    committed = fd >= 0 && rt_pg_commit_tmp(&ref, tmp, &msg);
-    struct stat lb;
-    bool still_link = fstatat(ref.dirfd, \"flink\", &lb, AT_SYMLINK_NOFOLLOW) == 0 &&
-                      S_ISLNK(lb.st_mode) && faccessat(ref.dirfd, tmp, F_OK, 0) != 0;
-    report(ok && fd >= 0 && !committed && still_link, \"commit refuses to replace a symlink\",
-           \"flink kept, temp removed\");
-    if (ok) rt_pg_release(&ref);
-}
-
-")
-
-;; C harness source: path-guard cases, threaded commits and safetensors opens (part 3 of 4).
-(def- harness-src-3 () -> str
-  "static int run_pg(const char *sb) {
-    setup(sb);
-    unsetenv(\"TMPDIR\");
-    unsetenv(\"ALIEN_ML_PATH_ROOTS\");
-    unsetenv(\"ALIEN_ML_ALLOW_UNSAFE_PATHS\");
-    pg_lexical();
-    pg_jail();
-    pg_symlinks();
-    pg_writes();
-    pg_commit();
-    rt_pg_cleanup_session(g_st);
-    close(g_st->dir_fd);
-    free(g_st);
-    printf(\"[SUMMARY] path guard failures=%d\\n\", g_fails);
-    return g_fails ? 1 : 0;
-}
-
-#define MT_THREADS 8
-#define MT_FILES 8
-
-static RtStState *g_mt_states[MT_THREADS];
-
-/* One thread's first safetensors request: fetches (or creates) the session's loader state. */
-static void *st_state_worker(void *arg) {
-    g_mt_states[(long)arg] = rt_st_state(g_st);
-    return NULL;
-}
-
-/* Races MT_THREADS first requests on one session: all must share one state, and teardown must detach it. */
-static void st_state_race(void) {
-    pthread_t th[MT_THREADS];
-    for (long k = 0; k < MT_THREADS; ++k) pthread_create(&th[k], NULL, st_state_worker, (void *)k);
-    for (int k = 0; k < MT_THREADS; ++k) pthread_join(th[k], NULL);
-    bool same = g_mt_states[0] != NULL;
-    for (int k = 1; k < MT_THREADS; ++k) same = same && g_mt_states[k] == g_mt_states[0];
-    report(same, \"concurrent first requests share one safetensors state\", \"\");
-    rt_safetensors_teardown(g_st);
-    report(rt_st_side_get(g_st) == NULL, \"teardown detaches the safetensors state\", \"\");
-}
-
-/* One writer thread: resolves, creates, fills and commits MT_FILES session-scoped files. */
-static void *mt_worker(void *arg) {
-    long k = (long)arg;
-    long good = 0;
-    for (int i = 0; i < MT_FILES; ++i) {
-        char leaf[32], tmp[NAME_MAX + 1];
-        snprintf(leaf, sizeof(leaf), \"t%ld_%d.st\", k, i);
-        RtPathRef ref;
-        const char *code = NULL, *msg = NULL;
-        if (!rt_pg_resolve(g_st, leaf, true, &ref, &code, &msg)) continue;
-        int fd = rt_pg_create_tmp(&ref, (unsigned long long)(k * 1000 + i), tmp, sizeof(tmp));
-        if (fd >= 0) {
-            bool w = write(fd, leaf, strlen(leaf)) == (ssize_t)strlen(leaf);
-            close(fd);
-            if (w && rt_pg_commit_tmp(&ref, tmp, &msg)) good++;
-        }
-        rt_pg_release(&ref);
-    }
-    return (void *)good;
-}
-
-static int run_pgmt(const char *sb) {
-    setup(sb);
-    pthread_t th[MT_THREADS];
-    for (long k = 0; k < MT_THREADS; ++k) pthread_create(&th[k], NULL, mt_worker, (void *)k);
-    long total = 0;
-    for (int k = 0; k < MT_THREADS; ++k) {
-        void *r = NULL;
-        pthread_join(th[k], &r);
-        total += (long)r;
-    }
-    char det[96];
-    snprintf(det, sizeof(det), \"%ld of %d commits\", total, MT_THREADS * MT_FILES);
-    report(total == MT_THREADS * MT_FILES, \"concurrent session commits\", det);
-    RtPathRef ref;
-    const char *code = NULL, *msg = NULL;
-    char tmp[NAME_MAX + 1];
-    bool ok = rt_pg_resolve(g_st, \"overflow.st\", true, &ref, &code, &msg);
-    int fd = ok ? rt_pg_create_tmp(&ref, 99999, tmp, sizeof(tmp)) : -1;
-    if (fd >= 0) close(fd);
-    bool refused = fd >= 0 && !rt_pg_commit_tmp(&ref, tmp, &msg);
-    report(refused, \"65th session file is refused\", refused ? msg : \"accepted\");
-    if (ok) rt_pg_release(&ref);
-    rt_pg_cleanup_session(g_st);
-    st_state_race();
-    struct stat sb2;
-    report(fstatat(g_st->dir_fd, \"t0_0.st\", &sb2, 0) != 0 && errno == ENOENT, \"teardown removes session files\",
-           \"t0_0.st gone\");
-    close(g_st->dir_fd);
-    free(g_st);
-    printf(\"[SUMMARY] path guard threads failures=%d\\n\", g_fails);
-    return g_fails ? 1 : 0;
-}
-
-")
-
-;; C harness source: path-guard cases, threaded commits and safetensors opens (part 4 of 4).
-(def- harness-src-4 () -> str
-  "/* Prints one tensor as name:DTYPE:d0xd1:begin:end. */
-static void st_print_tensor(const RtStTensor *t) {
-    printf(\" %.*s:%s:\", (int)t->name_len, t->name, rt_st_dtypes[t->dtype].name);
-    if (t->rank == 0) printf(\"s\");
-    for (unsigned d = 0; d < t->rank; ++d) printf(\"%s%\" PRIu64, d ? \"x\" : \"\", t->shape[d]);
-    printf(\":%\" PRIu64 \":%\" PRIu64, t->begin, t->end);
-}
-
-static int run_st(const char *sess, int n, char **paths) {
-    if (!realpath(sess, g_sess)) abort();
-    snprintf(g_sb, sizeof(g_sb), \"%s\", g_sess);
-    RtState *st = new_state(g_sess);
-    for (int i = 0; i < n; ++i) {
-        RtStFile f;
-        memset(&f, 0, sizeof(f));
-        char code[64] = {0}, err[512] = {0};
-        if (!rt_st_open_single_into(st, paths[i], &f, code, err, sizeof(err))) {
-            printf(\"%s ERR %s %s\\n\", paths[i], code, err);
-            continue;
-        }
-        printf(\"%s OK n=%u data=%\" PRIu64 \" hdr=%\" PRIu64, paths[i], f.n, f.data_len, f.header_len);
-        for (uint32_t k = 0; k < f.n; ++k) st_print_tensor(&f.tensors[k]);
-        printf(\"\\n\");
-        rt_st_close_file(&f);
-    }
-    close(st->dir_fd);
-    free(st);
-    return 0;
-}
-
-int main(int argc, char **argv) {
-    setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc >= 3 && strcmp(argv[1], \"pg\") == 0) return run_pg(argv[2]);
-    if (argc >= 3 && strcmp(argv[1], \"pgmt\") == 0) return run_pgmt(argv[2]);
-    if (argc >= 3 && strcmp(argv[1], \"st\") == 0) return run_st(argv[2], argc - 3, argv + 3);
-    fprintf(stderr, \"usage: harness pg|pgmt <sandbox> | st <sessdir> <path>...\\n\");
-    return 2;
-}
-")
-
-;; Deterministic libFuzzer-compatible driver source (part 1 of 1).
-(def- driver-src-1 () -> str
-  "/* Deterministic libFuzzer-compatible driver: driver <runs> <max_len> [seed-file...]. Runs every seed, then <runs>
- * xorshift64 inputs (half fresh random bytes, half byte mutations of a seed), and prints DRIVER_OK on success. */
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
-extern int LLVMFuzzerInitialize(int *argc, char ***argv) __attribute__((weak));
-
-static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
-
-static uint64_t next_rand(void) {
-    g_rng ^= g_rng << 13;
-    g_rng ^= g_rng >> 7;
-    g_rng ^= g_rng << 17;
-    return g_rng;
-}
-
-static uint8_t *read_seed(const char *path, size_t *n) {
-    FILE *f = fopen(path, \"rb\");
-    if (!f) return NULL;
-    uint8_t *buf = (uint8_t *)malloc(65536);
-    *n = buf ? fread(buf, 1, 65536, f) : 0;
-    fclose(f);
-    return buf;
-}
-
-int main(int argc, char **argv) {
-    if (argc < 3) return 2;
-    long runs = strtol(argv[1], NULL, 10);
-    size_t max_len = (size_t)strtoul(argv[2], NULL, 10);
-    if (LLVMFuzzerInitialize && LLVMFuzzerInitialize(&argc, &argv) != 0) return 5;
-    int nseeds = argc - 3;
-    uint8_t **seeds = (uint8_t **)calloc((size_t)(nseeds > 0 ? nseeds : 1), sizeof(uint8_t *));
-    size_t *lens = (size_t *)calloc((size_t)(nseeds > 0 ? nseeds : 1), sizeof(size_t));
-    uint8_t *buf = (uint8_t *)malloc(max_len + 65536);
-    if (!seeds || !lens || !buf) return 3;
-    for (int i = 0; i < nseeds; ++i) {
-        seeds[i] = read_seed(argv[3 + i], &lens[i]);
-        if (!seeds[i]) return 4;
-        memcpy(buf, seeds[i], lens[i]);
-        if (LLVMFuzzerTestOneInput(buf, lens[i]) != 0) return 6;
-    }
-    for (long r = 0; r < runs; ++r) {
-        size_t n;
-        if (nseeds > 0 && (r & 1)) {
-            int k = (int)(next_rand() % (uint64_t)nseeds);
-            n = lens[k];
-            memcpy(buf, seeds[k], n);
-            for (int m = 0; m < 4 && n > 0; ++m) buf[next_rand() % n] = (uint8_t)next_rand();
-        } else {
-            n = max_len ? (size_t)(next_rand() % (max_len + 1)) : 0;
-            for (size_t i = 0; i < n; ++i) buf[i] = (uint8_t)next_rand();
-        }
-        if (LLVMFuzzerTestOneInput(buf, n) != 0) return 7;
-    }
-    printf(\"DRIVER_OK seeds=%d runs=%ld\\n\", nseeds, runs);
-    for (int i = 0; i < nseeds; ++i) free(seeds[i]);
-    free(seeds);
-    free(lens);
-    free(buf);
-    return 0;
+const char *pgb_dtype(int64_t i) {
+    return rt_st_dtypes[i].name;
 }
 ")

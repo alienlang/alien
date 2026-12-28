@@ -1934,7 +1934,7 @@
         ("W2A NEON + GEMM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2a_neon_gemm_fs_test" ok)
         ("W2B QDecode + Loop freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2b_qdecode_fs_test" ok)
         ("W2C PathGuard + FP8 + AsyncCkpt + RecSys E2E freestanding leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2c_ckpt_wire_fs_test" ok)
-        ("W1C rt_ops planning/validation leaf (nm -u, hidden x86/AArch64/Mach-O, UBSan C-ABI differentials, live daemon pins)" "ffi/host_leaves" "m18_w1c_rt_ops_fs_test" passed)
+        ("W1C rt_ops planning/validation leaf (nm -u, hidden x86/AArch64/Mach-O, C-ABI differentials, live daemon pins)" "ffi/host_leaves" "m18_w1c_rt_ops_fs_test" passed)
         ("W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2d_kernels_xform_fs_test" ok)
         ("CUDA launch C ABI (FlashAttention, XFORM, FP8)" "ffi/cuda_leaves" "m18_cuda_launch_abi_test" ok)
         ("FlashAttention, XFORM and CUDA start-up traces against the C reference (gcc, UBSan, Valgrind)" "ffi/cuda_leaves" "m18_flash_xform_trace_test" ok)
