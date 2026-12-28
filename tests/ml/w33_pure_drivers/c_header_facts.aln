@@ -1,0 +1,138 @@
+#!/usr/bin/env alien-run
+;;; Print layout facts of C headers from the DWARF of an ELF object that was compiled with -g.
+;;;
+;;;   alien-run --lib-dir lib tests/ml/w33_pure_drivers/c_header_facts.aln OBJ QUERY...
+;;;
+;;; Each query prints one number on its own line:
+;;;   size:TYPE           size of a struct, or of a typedef of an unnamed struct
+;;;   offset:TYPE:PATH    offset of a field, where PATH can go through nested structs, as in cu.stream
+;;;   enum:NAME           value of an enumerator
+;;; A missing or ambiguous name is an error, so a renamed field stops the build of the driver that uses it.
+
+(import sh :as sh)
+(import str :as s)
+
+;; One debug entry: tag, nesting depth, name, type reference, size, member offset and constant.
+(struct Die (id str) (tag str) (depth i64) (name str) (type str) (size str) (at-off str) (value str))
+
+;; Every entry by offset, the children of each struct in order, and the entries that a query can name.
+(struct Index (dies (map str Die)) (kids (map str (list str))) (names (map str (list str))))
+
+;; Text after the last ": " of a string attribute, or after the first one of any other attribute.
+(def- attr-value ((line str)) -> str
+  (let* ((colon (string-find line ":" (fx+ (string-find line "DW_AT_" 0) 1))) (v (s/trim (sub line (fx+ colon 1) (len line))))
+         (form (if (s/starts-with v "(") (string-find v ")" 0) -1)) (w (if (fx< form 0) v (s/trim (sub v (fx+ form 1) (len v)))))
+         (w2 (if (s/starts-with w ":") (s/trim (sub w 1 (len w))) w))
+         (ofs (if (s/starts-with w2 "(offset") (string-find w2 "): " 0) -1)))
+    (if (fx< ofs 0) w2 (s/trim (sub w2 (fx+ ofs 3) (len w2))))))
+
+;; Hexadecimal entry offset inside a reference such as <0x1f>.
+(def- ref-id ((v str)) -> str
+  (let ((end (string-find v ">" 0))) (if (and (s/starts-with v "<0x") (fx> end 3)) (sub v 3 end) "")))
+
+;; Adds one attribute line to an entry.
+(def- with-attr ((d Die) (line str)) -> Die
+  (cond
+    ((s/contains line "DW_AT_name ") (Die-with-name d (attr-value line)))
+    ((s/contains line "DW_AT_type ") (Die-with-type d (ref-id (attr-value line))))
+    ((s/contains line "DW_AT_byte_size ") (Die-with-size d (attr-value line)))
+    ((s/contains line "DW_AT_data_member_location") (Die-with-at-off d (attr-value line)))
+    ((s/contains line "DW_AT_const_value ") (Die-with-value d (attr-value line)))
+    (t d)))
+
+;; Parses an entry header such as " <1><2f>: Abbrev Number: 5 (DW_TAG_member)", or returns nil.
+(def- header-die ((line str)) -> (? Die)
+  (let* ((tag (string-find line "(DW_TAG_" 0)) (a (string-find line "<" 0)) (b (string-find line "><" 0)))
+    (if (or (fx< tag 0) (fx< b 0)) nil
+      (let ((depth (s/parse-int-strict (sub line (fx+ a 1) b))))
+        (if (null depth) nil
+          (make-Die (sub line (fx+ b 2) (string-find line ">" (fx+ b 2))) (sub line (fx+ tag 8) (string-find line ")" tag))
+                    depth "" "" "" "" ""))))))
+
+;; Files a finished entry under its offset, under its parent if it is a member, and under its name if a query can use it.
+(def- file-die ((ix Index) (d Die) (parent str)) -> Index
+  (let* ((id (Die-id d)) (tag (Die-tag d)) (dies (put (Index-dies ix) id d))
+         (kids (if (equal tag "member") (put (Index-kids ix) parent (cons id (get-or (Index-kids ix) parent nil))) (Index-kids ix)))
+         (key (cond ((equal (Die-name d) "") "")
+                    ((or (equal tag "typedef") (and (equal tag "structure_type") (not (equal (Die-size d) "")))) (Die-name d))
+                    ((equal tag "enumerator") (cat "enum " (Die-name d)))
+                    (t ""))))
+    (make-Index dies kids (if (equal key "") (Index-names ix) (put (Index-names ix) key (cons id (get-or (Index-names ix) key nil)))))))
+
+;; Entry that encloses a new entry of this depth. The stack holds the open entries, innermost first.
+(def- enclosing ((stack (list Die)) (depth i64)) -> (list Die)
+  (if (or (null stack) (fx< (Die-depth (car stack)) depth)) stack (enclosing (cdr stack) depth)))
+
+;; Reads the dump line by line. The top of the stack is the entry whose attributes are being read.
+(def- index-lines ((lines (list str)) (stack (list Die)) (ix Index)) -> Index
+  (let* ((line (if (null lines) "" (car lines))) (next (if (null lines) nil (header-die line))))
+    (if (and (null next) (not (null lines)))
+      (index-lines (cdr lines)
+                   (if (and (not (null stack)) (s/contains line "DW_AT_")) (cons (with-attr (car stack) line) (cdr stack)) stack) ix)
+      (let ((filed (if (null stack) ix (file-die ix (car stack) (if (null (cdr stack)) "" (Die-id (cadr stack)))))))
+        (if (null next) filed (index-lines (cdr lines) (cons next (enclosing stack (Die-depth next))) filed))))))
+
+;; Follows typedefs and qualifiers to a struct or union entry.
+(def- record-of ((ix Index) (id str)) -> str
+  (let ((d (get-or (Index-dies ix) id nil)))
+    (cond ((null d) (error (cat "no debug entry " id)))
+          ((or (equal (Die-tag d) "structure_type") (equal (Die-tag d) "union_type")) id)
+          (t (record-of ix (Die-type d))))))
+
+;; Drops repeated ids.
+(def- distinct ((ids (list str)) (acc (list str))) -> (list str)
+  (cond ((null ids) acc) ((member (car ids) acc) (distinct (cdr ids) acc)) (t (distinct (cdr ids) (cons (car ids) acc)))))
+
+;; Resolves every candidate to its record.
+(def- records-of ((ix Index) (ids (list str))) -> (list str)
+  (if (null ids) nil (cons (record-of ix (car ids)) (records-of ix (cdr ids)))))
+
+;; Finds the only record with a name.
+(def- find-record ((ix Index) (name str)) -> str
+  (let ((ids (distinct (records-of ix (get-or (Index-names ix) name nil)) nil)))
+    (if (or (null ids) (not (null (cdr ids)))) (error (cat "no single C record " name)) (car ids))))
+
+;; Adds up hexadecimal digits, or returns nil at any other byte.
+(def- hex-value ((text str) (i i64) (acc i64)) -> (? i64)
+  (if (fx= i (len text)) acc
+    (let* ((b (byte text i)) (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1))))
+      (if (fx< d 0) nil (hex-value text (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Parses a decimal or 0x number.
+(def- number ((what str) (text str)) -> i64
+  (let ((v (if (s/starts-with text "0x") (hex-value text 2 0) (s/parse-int-strict text))))
+    (if (null v) (error (cat "no " what)) v)))
+
+;; Finds a member by name.
+(def- member-named ((ix Index) (ids (list str)) (name str)) -> Die
+  (if (null ids) (error (cat "no C field " name))
+    (let ((d (get-or (Index-dies ix) (car ids) nil)))
+      (if (and (not (null d)) (equal (Die-name d) name)) d (member-named ix (cdr ids) name)))))
+
+;; Adds up member offsets along a path.
+(def- offset-of ((ix Index) (record str) (path (list str)) (base i64)) -> i64
+  (let* ((d (member-named ix (get-or (Index-kids ix) record nil) (car path))) (off (fx+ base (number (car path) (Die-at-off d)))))
+    (if (null (cdr path)) off (offset-of ix (record-of ix (Die-type d)) (cdr path) off))))
+
+;; Answers one query.
+(def- answer ((ix Index) (q str)) -> i64
+  (let* ((parts (s/split-char q 58)) (kind (nth 0 parts)) (name (nth 1 parts)))
+    (cond
+      ((equal kind "enum")
+       (let* ((ids (get-or (Index-names ix) (cat "enum " name) nil)) (d (if (null ids) nil (get-or (Index-dies ix) (car ids) nil))))
+         (if (null d) (error (cat "no C enumerator " name)) (number name (Die-value d)))))
+      ((equal kind "size")
+       (let ((d (get-or (Index-dies ix) (find-record ix name) nil))) (if (null d) (error name) (number name (Die-size d)))))
+      ((equal kind "offset") (offset-of ix (find-record ix name) (s/split-char (nth 2 parts) 46) 0))
+      (t (error (cat "unknown query " q))))))
+
+;; Prints the answers in query order.
+(def- print-answers! ((ix Index) (qs (list str))) -> i64 !io
+  (if (null qs) 0 (progn (print (str (answer ix (car qs)))) (print-answers! ix (cdr qs)))))
+
+;; Reads the debug entries of the object and answers the queries.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv))) (r (sh/exec-env (list (cons "LC_ALL" "C") (cons "DEBUGINFOD_URLS" ""))
+                                               (list "readelf" "-W" "--debug-dump=info" (car args)) "")))
+    (if (fx= (at r 0) 0) (print-answers! (index-lines (s/split-lines (at r 1)) nil (make-Index (map) (map) (map))) (cdr args))
+      (error (cat "readelf failed: " (at r 2))))))

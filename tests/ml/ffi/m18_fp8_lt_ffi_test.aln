@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/ffi/m18_fp8_lt_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; tests/ml/ffi/m18_fp8_lt_ffi_test.aln -- End-to-end Alien FFI tests for
 ;;; ext/ml/rt_cublaslt_fp8.h, ext/ml/rt_ffi_fp8_lt.h, and lib/ml/cuda_ops_mods/cuda_fp8_lt.aln.
 ;;;
 ;;; Run from the repository root:
@@ -9,6 +9,7 @@
 (import fs_safe :as fs-safe)
 (import str :as s)
 (import testkit :as tk)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import ml_ffi_effect_helpers :only (prepend-ld))
 (import ml_ffi_pure_helpers :only (c-flags c-libs))
@@ -101,554 +102,124 @@
       nil)
     ok))
 
-;; Minimal C11 live-GPU probe exercising the production rt_fp8_apply_desc_plan descriptor ABI + CUDA Graph capture/scratch-growth/replay.
-(def- live-gpu-probe-source-p1 () -> str
-  (lines!
-    "#define _GNU_SOURCE"
-    "#include <dirent.h>"
-    "#include <dlfcn.h>"
-    "#include <errno.h>"
-    "#include <math.h>"
-    "#include <stdbool.h>"
-    "#include <stdint.h>"
-    "#include <stdio.h>"
-    "#include <stdlib.h>"
-    "#include <string.h>"
-    "#include <sys/stat.h>"
-    "#include <unistd.h>"
-    "#include \"rt_common.h\""
-    "#include \"rt_cublas.h\""
-    "#include \"rt_cublaslt.h\""
-    "static void rt_cgraph_mark_failed(RtState *st) { (void)st; }"
-    "static void rt_sk_f32_preinit(RtState *st) { (void)st; }"
-    "static int rt_sk_gemm_f32(RtState *st, CUdeviceptr a, CUdeviceptr b, CUdeviceptr c, int M, int N, int K, bool tb,"
-    "                          int lda, int ldb, int ldc, float alpha, float beta, bool tf32,"
-    "                          char *ec, char *eb, size_t ez) {"
-    "  (void)st; (void)a; (void)b; (void)c; (void)M; (void)N; (void)K; (void)tb;"
-    "  (void)lda; (void)ldb; (void)ldc; (void)alpha; (void)beta; (void)tf32; (void)ec; (void)eb; (void)ez; return 0;"
-    "}"
-    "static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *ec, char *eb, size_t ez) { (void)st; (void)ec; (void)eb; (void)ez; return false; }"
-    "static bool rt_cr8_silu_inplace(RtState *st, CUdeviceptr x, int64_t n, RtDtype dt, char *ec, char *eb, size_t ez) { (void)st; (void)x; (void)n; (void)dt; (void)ec; (void)eb; (void)ez; return false; }"
-    "static bool rt_plan_graph_live(const RtCompiledPlan *pl) { (void)pl; return false; }"
-    "static int rt_streams_capture_count(const RtState *st) { (void)st; return 0; }"
-    "static inline CUresult rt_cuda_sm90a_dense_fp8_gemm(RtState *st, CUdeviceptr a_ptr, CUdeviceptr b_ptr, CUdeviceptr d_ptr, CUdeviceptr sc_a_ptr, CUdeviceptr sc_b_ptr, int64_t M, int64_t N, int64_t K, float alpha) {"
-    "  (void)st; (void)a_ptr; (void)b_ptr; (void)d_ptr; (void)sc_a_ptr; (void)sc_b_ptr; (void)M; (void)N; (void)K; (void)alpha; return (CUresult)801;"
-    "}"
-    "#include \"rt_device_abi.h\""
-    "#include \"rt_cublaslt_fp8.h\""
-    "#include \"rt_ffi_api.h\""
-    "#define DIE(msg) do { fprintf(stderr, \"[FAIL] %s: %s\\n\", (msg), alien_ml_ffi_last_error()); return 1; } while (0)"
-    "#define CA(s,p,n) (s)->cu.cuMemAlloc_v2(&(p),(n))"
-    "#define CF(s,p) do { if (p) (s)->cu.cuMemFree_v2(p); } while (0)"
-    "#define H2D(s,d,h,n) (s)->cu.cuMemcpyHtoD_v2((d),(h),(n))"
-    "#define D2H(s,h,d,n) (s)->cu.cuMemcpyDtoH_v2((h),(d),(n))"
-    "#define LT_SET(op,a,v) (lt->op_set((op),(RtLtOpAttr)(a),&(v),sizeof(v))==CUBLAS_STATUS_SUCCESS)"
-    "static bool is_err_no_cuda(const char *err) { return err != NULL && strncmp(err, \"ERR_NO_CUDA UNAVAILABLE:\", 24) == 0; }"
-    "static void *open_active_cuda_lib(void) {"
-    "  const char *allow_mock = getenv(\"ALIEN_ML_ALLOW_MOCK\"), *mock_cu = getenv(\"ALIEN_ML_CUDA_LIB\");"
-    "  const char *path = (allow_mock && strcmp(allow_mock, \"1\") == 0 && mock_cu && mock_cu[0]) ? mock_cu : \"libcuda.so.1\";"
-    "  void *h = dlopen(path, RTLD_LAZY | RTLD_NOLOAD); return h ? h : dlopen(path, RTLD_LAZY);"
-    "}"
-    "/* Explicitly retains & binds device 0 primary context; restores previous context and releases on exit. */"
-    "typedef struct { void *cu_dl; CUdevice dev; CUcontext prev_ctx, ctx; CUresult (*fn_set)(CUcontext); CUresult (*fn_rel)(CUdevice); bool bound; } RawCtxGuard;"
-    "static int raw_ctx_acquire(RawCtxGuard *g, bool mock_mode) {"
-    "  memset(g, 0, sizeof(*g)); g->cu_dl = open_active_cuda_lib();"
-    "  if (!g->cu_dl) { fprintf(stderr, \"[FAIL] raw_ctx: cuda dlopen failed\\n\"); return 1; }"
-    "  typedef CUresult (*FnInit)(unsigned int); typedef CUresult (*FnDevGet)(CUdevice *, int);"
-    "  typedef CUresult (*FnRetain)(CUcontext *, CUdevice); typedef CUresult (*FnGet)(CUcontext *);"
-    "  FnInit fn_init = (FnInit)dlsym(g->cu_dl, \"cuInit\"); FnDevGet fn_dg = (FnDevGet)dlsym(g->cu_dl, \"cuDeviceGet\");"
-    "  FnRetain fn_ret = (FnRetain)dlsym(g->cu_dl, \"cuDevicePrimaryCtxRetain\"); FnGet fn_get = (FnGet)dlsym(g->cu_dl, \"cuCtxGetCurrent\");"
-    "  g->fn_set = (CUresult (*)(CUcontext))dlsym(g->cu_dl, \"cuCtxSetCurrent\");"
-    "  g->fn_rel = (CUresult (*)(CUdevice))dlsym(g->cu_dl, \"cuDevicePrimaryCtxRelease_v2\");"
-    "  if (!g->fn_rel) g->fn_rel = (CUresult (*)(CUdevice))dlsym(g->cu_dl, \"cuDevicePrimaryCtxRelease\");"
-    "  if (!fn_init || !fn_dg || !fn_ret || !g->fn_set || !g->fn_rel || (!mock_mode && !fn_get)) {"
-    "    fprintf(stderr, \"[FAIL] raw_ctx: missing CUDA context APIs\\n\"); dlclose(g->cu_dl); g->cu_dl = NULL; return 1;"
-    "  }"
-    "  if (fn_init(0) != 0 || fn_dg(&g->dev, 0) != 0 || fn_ret(&g->ctx, g->dev) != 0) {"
-    "    fprintf(stderr, \"[FAIL] raw_ctx: primary context retain failed\\n\"); dlclose(g->cu_dl); g->cu_dl = NULL; return 1;"
-    "  }"
-    "  if (fn_get) {"
-    "    CUresult grc = fn_get(&g->prev_ctx);"
-    "    if (!mock_mode && grc != 0) {"
-    "      fprintf(stderr, \"[FAIL] raw_ctx: cuCtxGetCurrent failed (%d)\\n\", (int)grc);"
-    "      (void)g->fn_rel(g->dev); dlclose(g->cu_dl); g->cu_dl = NULL; return 1;"
-    "    }"
-    "  }"
-    "  if (g->fn_set(g->ctx) != 0) {"
-    "    fprintf(stderr, \"[FAIL] raw_ctx: cuCtxSetCurrent failed\\n\"); (void)g->fn_rel(g->dev); dlclose(g->cu_dl); g->cu_dl = NULL; return 1;"
-    "  }"
-    "  g->bound = true; return 0;"
-    "}"
-    "static int raw_ctx_release(RawCtxGuard *g) {"
-    "  int err = 0;"
-    "  if (g->bound) {"
-    "    CUresult src = g->fn_set(g->prev_ctx), rrc = g->fn_rel(g->dev);"
-    "    if (src != 0) { fprintf(stderr, \"[FAIL] raw_ctx: restore cuCtxSetCurrent failed (%d)\\n\", (int)src); err = 1; }"
-    "    if (rrc != 0) { fprintf(stderr, \"[FAIL] raw_ctx: cuDevicePrimaryCtxRelease failed (%d)\\n\", (int)rrc); err = 1; }"
-    "    g->bound = false;"
-    "  }"
-    "  if (g->cu_dl) { dlclose(g->cu_dl); g->cu_dl = NULL; }"
-    "  return err;"
-    "}"))
+;; Layout facts that w33_pure_drivers/fp8_lt_probe.aln reads from the debug info of the header object.
+(def- fact-queries () -> (list str)
+  (s/split-ws (cat
+    "enum:RT_FP8_DESC_AMAX_D_POINTER enum:RT_FP8_DESC_A_SCALE_POINTER enum:RT_FP8_DESC_BIAS_DATA_TYPE "
+    "enum:RT_FP8_DESC_B_SCALE_POINTER enum:RT_FP8_DESC_D_SCALE_POINTER enum:RT_FP8_DESC_FAST_ACCUM "
+    "enum:RT_LT_DESC_BIAS_POINTER enum:RT_LT_DESC_EPILOGUE enum:RT_LT_DESC_TRANSA enum:RT_LT_DESC_TRANSB "
+    "offset:RtCublasLt:handle offset:RtCublasLt:heuristic offset:RtCublasLt:layout_create "
+    "offset:RtCublasLt:layout_destroy offset:RtCublasLt:op_create offset:RtCublasLt:op_destroy "
+    "offset:RtCublasLt:op_set offset:RtFp8CacheEntry:key offset:RtFp8CacheEntry:la offset:RtFp8CacheEntry:lb "
+    "offset:RtFp8CacheEntry:ld offset:RtFp8CacheEntry:op offset:RtFp8CacheKey:a_cu_dt offset:RtFp8CacheKey:b_cu_dt "
+    "offset:RtFp8CacheKey:bias_cu_dt offset:RtFp8CacheKey:c_cu_dt offset:RtFp8CacheKey:d_cu_dt "
+    "offset:RtFp8CacheKey:fast_accum offset:RtFp8CacheKey:has_a_sc offset:RtFp8CacheKey:has_amax_d "
+    "offset:RtFp8CacheKey:has_b_sc offset:RtFp8CacheKey:has_bias offset:RtFp8CacheKey:has_d_sc offset:RtFp8CacheKey:k "
+    "offset:RtFp8CacheKey:lt_epilogue offset:RtFp8CacheKey:m offset:RtFp8CacheKey:n offset:RtFp8GemmDesc:a_ptr "
+    "offset:RtFp8GemmDesc:alpha offset:RtFp8GemmDesc:amax_d_ptr offset:RtFp8GemmDesc:b_ptr "
+    "offset:RtFp8GemmDesc:bias_dtype offset:RtFp8GemmDesc:bias_ptr offset:RtFp8GemmDesc:d_dtype "
+    "offset:RtFp8GemmDesc:d_ptr offset:RtFp8GemmDesc:epilogue offset:RtFp8GemmDesc:fast_accum offset:RtFp8GemmDesc:k "
+    "offset:RtFp8GemmDesc:m offset:RtFp8GemmDesc:n offset:RtFp8GemmDesc:scale_a_ptr offset:RtFp8GemmDesc:scale_b_ptr "
+    "offset:RtFp8GemmDesc:scale_d_ptr offset:RtFp8GemmDesc:scale_mode offset:RtFp8GemmDesc:trans_a "
+    "offset:RtFp8GemmDesc:trans_b offset:RtFp8LtEngine:cache_hits offset:RtFp8LtEngine:calls_f32_fallback "
+    "offset:RtFp8LtEngine:calls_native_lt offset:RtFp8LtEngine:calls_native_lt_post "
+    "offset:RtFp8LtEngine:calls_transposes offset:RtFp8LtEngine:cc_major offset:RtFp8LtEngine:cc_minor "
+    "offset:RtFp8LtEngine:fp8_no_ws_pref offset:RtFp8LtEngine:fp8_pref offset:RtFp8LtEngine:has_hw_fp8 "
+    "offset:RtFp8ScratchNode:bytes offset:RtFp8ScratchNode:ptr offset:RtFp8StreamSlot:scratch "
+    "offset:RtLtHeuristic:state offset:RtLtHeuristic:workspace_size offset:RtState:cu.cuEventDestroy_v2 "
+    "offset:RtState:cu.cuLaunchKernel offset:RtState:cu.cuMemAlloc_v2 offset:RtState:cu.cuMemFree_v2 "
+    "offset:RtState:cu.cuMemcpyDtoH_v2 offset:RtState:cu.cuMemcpyHtoD_v2 offset:RtState:cu.cuMemsetD32Async "
+    "offset:RtState:cu.cuMemsetD8Async offset:RtState:cu.cuModuleGetFunction offset:RtState:cu.cuModuleLoadDataEx "
+    "offset:RtState:cu.cuModuleUnload offset:RtState:cu.cuStreamSynchronize offset:RtState:cu.dl_handle "
+    "offset:RtState:cu.loaded offset:RtState:cu.stream offset:RtState:cublaslt offset:RtState:is_cuda "
+    "offset:stat:st_mode size:RtFp8CacheEntry size:RtFp8CacheKey size:RtFp8LtEngine size:RtLtHeuristic size:RtState "
+    "size:stat")))
 
-;; Live GPU C11 probe source (part 2 of 5): driver version and descriptor ABI helpers.
-(def- live-gpu-probe-source-p2 () -> str
-  (lines!
-    "extern int64_t fp8_as_post_desc_flags(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-    "/* Test support: RtFp8CacheKey for the live cuBLASLt FP8 ABI self-test (pair 0..2, d_idx 0..4). */"
-    "static bool test_fp8_probe_key(int p, int di, RtFp8CacheKey *k) {"
-    "  static const int d_dt[5] = {CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F, 28, 29};"
-    "  static const uint32_t epi[4] = {RT_LT_NONE, RT_LT_BIAS, RT_LT_RELU_BIAS, RT_LT_GELU_BIAS};"
-    "  if (!k || p < 0 || p > 2 || di < 0 || di > 4) return false;"
-    "  *k = (RtFp8CacheKey){.m = 64, .n = 64, .k = 64, .a_cu_dt = p == 2 ? 29 : 28, .b_cu_dt = p == 1 ? 29 : 28,"
-    "      .c_cu_dt = d_dt[di], .d_cu_dt = d_dt[di], .bias_cu_dt = CUDA_R_16BF, .lt_epilogue = epi[di & 3],"
-    "      .fast_accum = 1, .has_a_sc = 1, .has_b_sc = 1, .has_d_sc = 1, .has_amax_d = 1, .has_bias = 1};"
-    "  return true;"
-    "}"
-    "static bool test_fp8_probe_key_layout(void) {"
-    "  union { struct { RtFp8CacheKey k; uint8_t guard[4]; } s; uint8_t b[sizeof(RtFp8CacheKey) + 4]; } u;"
-    "  _Static_assert(sizeof(RtFp8CacheKey) == 52 && sizeof(u) == 56, \"FP8 cache key layout\");"
-    "  memset(&u, 0xEE, sizeof(u)); uint32_t w[9];"
-    "  bool ok = test_fp8_probe_key(1, 3, &u.s.k) && u.b[52] == 0xEE; memcpy(w, u.b, sizeof(w));"
-    "  ok = ok && w[0] == 64u && w[3] == 28u && w[4] == 29u && w[5] == 28u && w[8] == 36u && u.b[44] == 1 && u.b[49] == 1;"
-    "  ok = ok && !test_fp8_probe_key(3, 0, &u.s.k) && !test_fp8_probe_key(0, 5, &u.s.k);"
-    "  if (!ok) fprintf(stderr, \"test_fp8_probe_key: wrong key layout\\n\");"
-    "  return ok;"
-    "}"
-    "static bool test_fp8_post(RtState *s, RtFp8LtEngine *eng, CUstream stream, CUdeviceptr in_p, RtFp8Dtype in_dt,"
-    "    const RtFp8GemmDesc *desc, bool bias, bool ab, bool wd, RtFp8Epilogue epi, bool amax, bool ramax,"
-    "    char *ec, char *eb, size_t ez) {"
-    "  int opt = bias | (ab << 1) | (wd << 2) | (amax << 3) | (ramax << 4);"
-    "  int64_t fl = fp8_as_post_desc_flags((const uint8_t *)desc, desc ? (int64_t)sizeof(*desc) : 0, in_dt, epi, opt);"
-    "  if (fl < 0) return rt_fp8_set_err(ec, eb, ez, \"BAD_ARGS\", \"invalid FP8 post epilogue descriptor\");"
-    "  return rt_fp8_launch_post_flags(s, eng, stream, in_p, desc, (uint32_t)fl, amax, ec, eb, ez);"
-    "}"
-    "static bool test_fp8_probe_desc_abi(RtState *st, RtFp8LtEngine *eng, char *errbuf, size_t errsz) {"
-    "  if ((!eng || !eng->initialized) && !rt_fp8_lt_engine_init(st, eng, errbuf, errsz)) return false;"
-    "  struct RtCublasLt *lt = st->cublaslt;"
-    "  if (!test_fp8_probe_key_layout()) return false;"
-    "  for (int p = 0; p < 3; ++p) for (int di = 0; di < 5; ++di) {"
-    "    RtFp8CacheEntry e = {0};"
-    "    bool ok = test_fp8_probe_key(p, di, &e.key) &&"
-    "              rt_fp8_apply_desc_plan(lt, &e.key, &e.op, &e.la, &e.lb, NULL, &e.ld, false);"
-    "    rt_fp8_cache_entry_destroy(lt, &e);"
-    "    if (!ok) {"
-    "      if (errbuf && errsz) snprintf(errbuf, errsz, \"cuBLASLt FP8 ABI probe failed at pair=%d out=%d\", p, di);"
-    "      return false;"
-    "    }"
-    "  }"
-    "  return true;"
-    "}"
-    "static bool driver_supports_v13(void) {"
-    "  void *cu_dl = open_active_cuda_lib(); if (!cu_dl) return false;"
-    "  typedef CUresult (*FnVer)(int *); FnVer fn_ver = (FnVer)dlsym(cu_dl, \"cuDriverGetVersion\");"
-    "  int ver = 0; bool ok = (fn_ver != NULL && fn_ver(&ver) == CUDA_SUCCESS && ver >= 13000);"
-    "  dlclose(cu_dl); return ok;"
-    "}"
-    "static int probe_vendor_desc_abi(bool mock_mode) {"
-    "  RawCtxGuard cg; if (raw_ctx_acquire(&cg, mock_mode) != 0) return 1;"
-    "  RtState *pst = (RtState *)calloc(1, sizeof(RtState));"
-    "  if (!pst) { fprintf(stderr, \"[FAIL] OOM RtState\\n\"); (void)raw_ctx_release(&cg); return 1; }"
-    "  pst->cu.dl_handle = cg.cu_dl; char eb[256] = {0};"
-    "  if (!rt_cublaslt_init(pst, eb, sizeof(eb))) {"
-    "    fprintf(stderr, \"[FAIL] rt_cublaslt_init: %s\\n\", eb);"
-    "    rt_cublaslt_shutdown(pst); free(pst); (void)raw_ctx_release(&cg); return 1;"
-    "  }"
-    "  RtFp8LtEngine eng; memset(&eng, 0, sizeof(eng)); eng.initialized = true;"
-    "  bool ok = test_fp8_probe_desc_abi(pst, &eng, eb, sizeof(eb));"
-    "  rt_cublaslt_shutdown(pst); free(pst); int rrc = raw_ctx_release(&cg);"
-    "  if (!ok) { fprintf(stderr, \"[FAIL] test_fp8_probe_desc_abi: %s\\n\", eb); return 1; }"
-    "  return rrc;"
-    "}"
-    "/* Exercises caller-owned external CUDA stream capture with explicit device 0 primary context binding. */"
-    "static CUresult (*g_real_cuMemAlloc_v2)(CUdeviceptr *, size_t) = NULL;"
-    "static uint64_t g_probe_alloc_calls = 0;"
-    "static CUresult probe_counting_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {"
-    "  ++g_probe_alloc_calls;"
-    "  return g_real_cuMemAlloc_v2 ? g_real_cuMemAlloc_v2(dptr, bytesize) : (CUresult)1;"
-    "}"
-    "static bool probe_case10_direct_avail(RtState *st, RtFp8LtEngine *eng) {"
-    "  struct RtCublasLt *lt = st->cublaslt; if (!lt || !lt->handle) return false;"
-    "  RtLtOp op = NULL; RtLtLayout la = NULL, lb = NULL, lc = NULL, ld = NULL;"
-    "  int32_t tr_t = CUBLAS_OP_T, tr_n = CUBLAS_OP_N, bdt = (int32_t)CUDA_R_16BF;"
-    "  uint32_t epi = (uint32_t)(fp8_as_epi_info(RT_FP8_EPI_GELU_BIAS) & 65535); int8_t fa = 1; const void *d16 = (const void *)(uintptr_t)256;"
-    "  bool ok = lt->op_create(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&"
-    "    LT_SET(op, RT_LT_DESC_TRANSA, tr_t) && LT_SET(op, RT_LT_DESC_TRANSB, tr_n) && LT_SET(op, RT_LT_DESC_EPILOGUE, epi) &&"
-    "    LT_SET(op, RT_FP8_DESC_FAST_ACCUM, fa) && LT_SET(op, RT_LT_DESC_BIAS_POINTER, d16) && LT_SET(op, RT_FP8_DESC_BIAS_DATA_TYPE, bdt) &&"
-    "    LT_SET(op, RT_FP8_DESC_A_SCALE_POINTER, d16) && LT_SET(op, RT_FP8_DESC_B_SCALE_POINTER, d16) &&"
-    "    LT_SET(op, RT_FP8_DESC_D_SCALE_POINTER, d16) && LT_SET(op, RT_FP8_DESC_AMAX_D_POINTER, d16) &&"
-    "    lt->layout_create(&la, (cudaDataType_t)RT_FP8_CUDA_R_8F_E4M3, 16, 16, 16) == CUBLAS_STATUS_SUCCESS &&"
-    "    lt->layout_create(&lb, (cudaDataType_t)RT_FP8_CUDA_R_8F_E4M3, 16, 16, 16) == CUBLAS_STATUS_SUCCESS &&"
-    "    lt->layout_create(&lc, CUDA_R_16BF, 16, 16, 16) == CUBLAS_STATUS_SUCCESS &&"
-    "    lt->layout_create(&ld, (cudaDataType_t)RT_FP8_CUDA_R_8F_E5M2, 16, 16, 16) == CUBLAS_STATUS_SUCCESS;"
-    "  bool found = false;"
-    "  if (ok) {"
-    "    RtLtHeuristic hs[RT_FP8_LT_HEURISTIC_MAX]; int cnt = 0;"
-    "    if (lt->heuristic(lt->handle, op, la, lb, lc, ld, eng->fp8_pref, RT_FP8_LT_HEURISTIC_MAX, hs, &cnt) == CUBLAS_STATUS_SUCCESS) {"
-    "      if (cnt > RT_FP8_LT_HEURISTIC_MAX) cnt = RT_FP8_LT_HEURISTIC_MAX;"
-    "      for (int i = 0; i < cnt; ++i) if (hs[i].state == CUBLAS_STATUS_SUCCESS && hs[i].workspace_size <= RT_FP8_LT_WORKSPACE_BYTES) { found = true; break; }"
-    "    }"
-    "    if (!found) {"
-    "      RtLtHeuristic h0; int cnt0 = 0;"
-    "      if (lt->heuristic(lt->handle, op, la, lb, lc, ld, eng->fp8_no_ws_pref, 1, &h0, &cnt0) == CUBLAS_STATUS_SUCCESS &&"
-    "          cnt0 == 1 && h0.state == CUBLAS_STATUS_SUCCESS && h0.workspace_size == 0) found = true;"
-    "    }"
-    "  }"
-    "  if (ld) { lt->layout_destroy(ld); }"
-    "  if (lc) { lt->layout_destroy(lc); }"
-    "  if (lb) { lt->layout_destroy(lb); }"
-    "  if (la) { lt->layout_destroy(la); }"
-    "  if (op) { lt->op_destroy(op); }"
-    "  return found;"
-    "}"
-    "static bool read_exact_file(const char *path, void *dst, size_t sz) {"
-    "  FILE *f = fopen(path, \"rb\"); if (!f) return false; bool ok = (fread(dst, 1, sz, f) == sz); fclose(f); return ok;"
-    "}"
-    "static bool write_exact_file(const char *path, const void *src, size_t sz) {"
-    "  FILE *f = fopen(path, \"wb\"); if (!f) return false; bool ok = (fwrite(src, 1, sz, f) == sz); if (fclose(f) != 0) ok = false; return ok;"
-    "}"))
+;; Functions of the header that the probe calls, and those that fp8_lt_stubs.als supplies. Alien reserves the rt_ prefix,
+;; so the compile renames the first group to hdr_* and the second to stub_*.
+(def- header-renames () -> (list str)
+  (append
+    (rename-flags "hdr_" (s/split-ws (cat "fp8_apply_desc_plan fp8_cache_entry_destroy cublaslt_init cublaslt_shutdown fp8_lt_engine_init fp8_lt_engine_free "
+                                         "fp8_lt_engine_warmup_stream fp8_get_stream_slot fp8_lt_gemm_ex_cap fp8_launch_post_flags fp8_launch_dequant_f32 "
+                                         "fp8_launch_transpose")) nil)
+    (rename-flags "stub_" (s/split-ws (cat "cgraph_mark_failed sk_f32_preinit sk_gemm_f32 cuda_ensure_plan_recsys_mod cr8_silu_inplace "
+                                          "streams_capture_count cuda_sm90a_dense_fp8_gemm")) nil)))
+;; Builds -Drt_NAME=PREFIXNAME for each name.
+(def- rename-flags ((prefix str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (rename-flags prefix (cdr names) (cons (cat "-Drt_" (car names) "=" prefix (car names)) acc))))
 
-;; Live GPU C11 probe source (part 2b of 5): direct FP8 codec & transpose helpers.
-(def- live-gpu-probe-source-p2b () -> str
-  (lines!
-    "static float ref_fp8_dec(uint8_t b, int is_e5) {"
-    "  int s = (b >> 7) & 1, mb = is_e5 ? 2 : 3, eb = is_e5 ? 5 : 4, bias = is_e5 ? 15 : 7;"
-    "  int exp = (b >> mb) & ((1 << eb) - 1), man = b & ((1 << mb) - 1);"
-    "  if (is_e5 && exp == 31) return man ? (0.0f / 0.0f) : (s ? -1.0f / 0.0f : 1.0f / 0.0f);"
-    "  if (!is_e5 && exp == 15 && man == 7) return 0.0f / 0.0f;"
-    "  float v = (exp == 0) ? ((float)man / (float)(1 << mb)) * (is_e5 ? (1.0f / 16384.0f) : (1.0f / 64.0f))"
-    "                       : (1.0f + (float)man / (float)(1 << mb)) * (float)(exp >= bias ? (1ULL << (exp - bias)) : (1.0 / (double)(1ULL << (bias - exp))));"
-    "  return s ? -v : v;"
-    "}"
-    "static uint8_t ref_f32_enc(float f, int is_e5) {"
-    "  uint32_t u = 0; memcpy(&u, &f, 4); uint8_t sign = (uint8_t)((u >> 24) & 0x80u);"
-    "  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0) return 0x7Fu;"
-    "  float lim = is_e5 ? 57344.0f : 448.0f, af = (f < 0.0f) ? -f : f;"
-    "  if (af >= lim) return (uint8_t)(sign | (is_e5 ? 0x7Bu : 0x7Eu));"
-    "  if (af == 0.0f) return sign;"
-    "  int best = 0, hi = is_e5 ? 0x7B : 0x7E; float bd = 1e30f;"
-    "  for (int c = 0; c <= hi; ++c) {"
-    "    float cv = ref_fp8_dec((uint8_t)c, is_e5), d = (af >= cv) ? (af - cv) : (cv - af);"
-    "    if (d < bd || (d == bd && (c & 1) == 0)) { bd = d; best = c; }"
-    "  }"
-    "  return (uint8_t)(sign | (uint8_t)best);"
-    "}"
-    "static bool probe_fp8_direct_codecs(RtState *est, RtFp8LtEngine *eng, CUstream s, bool mock_mode, char *ec, char *eb, size_t ez) {"
-    "  static const float edges[37] = {"
-    "    0.0f, -0.0f, 1.0f/131072.0f, 1.0f/65536.0f, 1.5f/65536.0f, 1.0f/32768.0f, 1.0f/16384.0f,"
-    "    1.0f/1024.0f, 1.5f/1024.0f, 1.0f/512.0f, 1.0f/256.0f, 1.0f/128.0f, 1.0f/64.0f,"
-    "    1.0f, -1.0f, 1.0625f, 1.125f, 1.1875f, 1.25f, 1.375f, 1.5f, 1.75f, 1.875f,"
-    "    240.0f, 448.0f, 464.0f, 480.0f, -448.0f, -480.0f, 57344.0f, 61440.0f, 65536.0f, -57344.0f, -65536.0f,"
-    "    1.0f/0.0f, -1.0f/0.0f, 0.0f/0.0f };"
-    "  uint8_t all256[256]; for (int i = 0; i < 256; ++i) all256[i] = (uint8_t)i;"
-    "  CUdeviceptr d_u8 = 0, d_f32 = 0, d_ein = 0, d_eout = 0; bool ok = false;"
-    "  if (CA(est,d_u8,256)||CA(est,d_f32,1024)||CA(est,d_ein,293*4)||CA(est,d_eout,293)||H2D(est,d_u8,all256,256)) goto c_done;"
-    "  for (int is_e5 = 0; is_e5 < 2; ++is_e5) {"
-    "    if (!rt_fp8_launch_dequant_f32(est, eng, s, d_u8, d_f32, 256, is_e5, ec, eb, ez)) goto c_done;"
-    "    float ein[293]; int en = 0;"
-    "    for (int i = 0; i < 256; ++i) { float rv = ref_fp8_dec((uint8_t)i, is_e5); if (rv == rv) ein[en++] = rv; }"
-    "    for (int i = 0; i < 37; ++i) ein[en++] = edges[i];"
-    "    if (H2D(est, d_ein, ein, (size_t)en * 4)) goto c_done;"
-    "    RtFp8GemmDesc d; memset(&d, 0, sizeof(d)); d.m = 1; d.n = en; d.k = 1;"
-    "    d.d_dtype = is_e5 ? RT_FP8_DT_E5M2 : RT_FP8_DT_E4M3; d.d_ptr = d_eout; d.alpha = 1.0f;"
-    "    if (!test_fp8_post(est, eng, s, d_ein, RT_FP8_DT_F32, &d, false, false, true, RT_FP8_EPI_NONE, false, false, ec, eb, ez)) goto c_done;"
-    "    if (!mock_mode) {"
-    "      float df32[256]; uint8_t egot[293];"
-    "      if (est->cu.cuStreamSynchronize(s) || D2H(est,df32,d_f32,1024) || D2H(est,egot,d_eout,(size_t)en)) goto c_done;"
-    "      for (int i = 0; i < 256; ++i) {"
-    "        float rv = ref_fp8_dec((uint8_t)i, is_e5);"
-    "        if (rv != rv) { if (df32[i] == df32[i]) goto c_done; }"
-    "        else { uint32_t ru = 0, gu = 0; memcpy(&ru, &rv, 4); memcpy(&gu, &df32[i], 4); if (ru != gu) goto c_done; }"
-    "      }"
-    "      for (int i = 0; i < en; ++i) {"
-    "        uint8_t wb = ref_f32_enc(ein[i], is_e5);"
-    "        if (ein[i] != ein[i]) { if (egot[i] != 0x7Fu) goto c_done; } else if (egot[i] != wb) goto c_done;"
-    "      }"
-    "    }"
-    "  }"
-    "  ok = true;"
-    "c_done:"
-    "  CF(est,d_eout); CF(est,d_ein); CF(est,d_f32); CF(est,d_u8); return ok;"
-    "}"
-    "static bool probe_fp8_transpose_cases(RtState *est, RtFp8LtEngine *eng, CUstream s, const char *obs_dir, bool mock_mode, uint64_t *d_tr_out, char *ec, char *eb, size_t ez) {"
-    "  static const int64_t tshapes[3][2] = {{37, 35}, {131, 67}, {257, 129}};"
-    "  uint64_t tr0 = eng->calls_transposes; char pbuf[512];"
-    "  for (int si = 0; si < 3; ++si) {"
-    "    int64_t rows = tshapes[si][0], cols = tshapes[si][1]; size_t nb = (size_t)(rows * cols);"
-    "    uint8_t *hsrc = (uint8_t *)malloc(nb), *hdst = (uint8_t *)calloc(nb, 1); CUdeviceptr dsrc = 0, ddst = 0;"
-    "    snprintf(pbuf, sizeof(pbuf), \"%s/tr_%d.in\", obs_dir, si);"
-    "    bool tok = hsrc && hdst && read_exact_file(pbuf, hsrc, nb) && CA(est,dsrc,nb)==0 && CA(est,ddst,nb)==0 &&"
-    "               H2D(est,dsrc,hsrc,nb)==0 && rt_fp8_launch_transpose(est, eng, s, dsrc, ddst, rows, cols, ec, eb, ez);"
-    "    if (tok && !mock_mode) {"
-    "      snprintf(pbuf, sizeof(pbuf), \"%s/tr_%d.out\", obs_dir, si);"
-    "      tok = (est->cu.cuStreamSynchronize(s)==0 && D2H(est,hdst,ddst,nb)==0 && write_exact_file(pbuf, hdst, nb));"
-    "    }"
-    "    CF(est,ddst); CF(est,dsrc); free(hdst); free(hsrc);"
-    "    if (!tok) { fprintf(stderr, \"[FAIL] rt_fp8_launch_transpose %lldx%lld: %s %s\\n\", (long long)rows, (long long)cols, ec, eb); return false; }"
-    "  }"
-    "  *d_tr_out = eng->calls_transposes - tr0; return true;"
-    "}"))
+;; Interleaves queries and their printed values into the entries of a map form.
+(def- fact-entries ((qs (list str)) (vs (list str)) (acc str)) -> str
+  (if (or (null qs) (null vs)) acc (fact-entries (cdr qs) (cdr vs) (cat acc "\"" (car qs) "\" " (car vs) "\n"))))
+;; Writes the module fp8_lt_facts from the debug info of the header object.
+(def- write-facts! ((obj str) (out str)) -> bool (!io !fs !exec)
+  (let* ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/w33_pure_drivers/c_header_facts.aln" obj) (fact-queries)) ""))
+         (vs (host-nonempty-lines (s/split-lines (at r 1)) nil)) (ok (and (fx= (at r 0) 0) (fx= (len vs) (len (fact-queries))))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "read C layout facts from the header object"))
+    (if ok
+      (progn (write-file out (cat "(module fp8_lt_facts (export fact)\n(def- facts () -> (map str i64) (map\n" (fact-entries (fact-queries) vs "") "))\n"
+                                  "(def fact ((q str)) -> i64 (let ((v (get-or (facts) q nil))) (if (null v) (error (cat \"no C fact \" q)) v))))\n")) t)
+      (progn (relay "  [err] " (cat (at r 1) (at r 2))) nil))))
 
-;; Live GPU C11 probe source (part 3 of 5): Case 10 BF16-bias helper and external-stream setup.
-(def- live-gpu-probe-source-p3 () -> str
-  (lines!
-    "static bool probe_fp8_case10_bf16_bias(RtState *est, RtFp8LtEngine *eng, CUstream s, CUdeviceptr da, CUdeviceptr db, const char *obs_dir, bool mock_mode, uint64_t *d_dir_o, uint64_t *d_post_o, uint64_t *d_fb_o, bool *dir_avail_o, char *ec, char *eb, size_t ez) {"
-    "  uint8_t hbias[32], hsc[16]; char pbuf[512];"
-    "  snprintf(pbuf, sizeof(pbuf), \"%s/c10_bias.bin\", obs_dir); bool bin_ok = read_exact_file(pbuf, hbias, sizeof(hbias));"
-    "  snprintf(pbuf, sizeof(pbuf), \"%s/c10_scales.bin\", obs_dir); bin_ok = bin_ok && read_exact_file(pbuf, hsc, sizeof(hsc));"
-    "  CUdeviceptr dbias = 0, dsa = 0, dsb = 0, dsd = 0, damax = 0, de5 = 0;"
-    "  if (!bin_ok || CA(est,dbias,sizeof(hbias)) || CA(est,dsa,4) || CA(est,dsb,4) || CA(est,dsd,4) || CA(est,damax,4) || CA(est,de5,256)) {"
-    "    fprintf(stderr, \"[FAIL] case10 fixture/alloc\\n\");"
-    "    CF(est,de5); CF(est,damax); CF(est,dsd); CF(est,dsb); CF(est,dsa); CF(est,dbias); return false;"
-    "  }"
-    "  bool h2d_ok = (H2D(est,dbias,hbias,sizeof(hbias))==0 && H2D(est,dsa,hsc,4)==0 && H2D(est,dsb,hsc+4,4)==0 &&"
-    "                 H2D(est,dsd,hsc+8,4)==0 && H2D(est,damax,hsc+12,4)==0);"
-    "  RtFp8GemmDesc gd; memset(&gd, 0, sizeof(gd));"
-    "  gd.m = 16; gd.n = 16; gd.k = 16; gd.trans_a = 0; gd.trans_b = 1;"
-    "  gd.a_dtype = RT_FP8_DT_E4M3; gd.b_dtype = RT_FP8_DT_E4M3; gd.d_dtype = RT_FP8_DT_E5M2; gd.bias_dtype = RT_FP8_DT_BF16;"
-    "  gd.epilogue = RT_FP8_EPI_GELU_BIAS; gd.scale_mode = RT_FP8_SCALE_TENSOR; gd.fast_accum = 1;"
-    "  gd.alpha = 1.0f; gd.beta = 0.0f; gd.a_ptr = da; gd.b_ptr = db; gd.d_ptr = de5;"
-    "  gd.bias_ptr = dbias; gd.scale_a_ptr = dsa; gd.scale_b_ptr = dsb; gd.scale_d_ptr = dsd; gd.amax_d_ptr = damax;"
-    "  uint64_t dir0 = eng->calls_native_lt, post0 = eng->calls_native_lt_post, gfb0 = eng->calls_f32_fallback;"
-    "  bool gok = h2d_ok && rt_fp8_lt_gemm_ex_cap(est, eng, &gd, false, ec, eb, ez);"
-    "  *d_dir_o = eng->calls_native_lt - dir0; *d_post_o = eng->calls_native_lt_post - post0; *d_fb_o = eng->calls_f32_fallback - gfb0;"
-    "  bool io_ok = true;"
-    "  if (gok && !mock_mode) {"
-    "    uint8_t he5[256] = {0}, ham[4] = {0};"
-    "    snprintf(pbuf, sizeof(pbuf), \"%s/c10_e5.out\", obs_dir);"
-    "    io_ok = (est->cu.cuStreamSynchronize(s)==0 && D2H(est,he5,de5,sizeof(he5))==0 && D2H(est,ham,damax,4)==0 && write_exact_file(pbuf,he5,sizeof(he5)));"
-    "    snprintf(pbuf, sizeof(pbuf), \"%s/c10_amax.out\", obs_dir); io_ok = io_ok && write_exact_file(pbuf, ham, 4);"
-    "  }"
-    "  CF(est,de5); CF(est,damax); CF(est,dsd); CF(est,dsb); CF(est,dsa); CF(est,dbias);"
-    "  *dir_avail_o = eng->has_hw_fp8 && (mock_mode ? true : probe_case10_direct_avail(est, eng));"
-    "  if (!gok || !io_ok) { fprintf(stderr, \"[FAIL] case10 abi launch/io failed (gok=%d io=%d %s %s)\\n\", gok, io_ok, ec, eb); return false; }"
-    "  return true;"
-    "}"
-    "static int test_external_stream_capture(bool mock_mode) {"
-    "  RawCtxGuard cg; if (raw_ctx_acquire(&cg, mock_mode) != 0) return 1;"
-    "  void *cu_dl = cg.cu_dl;"
-    "  typedef CUresult (*FnSC)(CUstream *, unsigned int); typedef CUresult (*FnSD)(CUstream);"
-    "  typedef CUresult (*FnSBC)(CUstream, CUstreamCaptureMode); typedef CUresult (*FnSEC)(CUstream, CUgraph *);"
-    "  typedef CUresult (*FnGI)(CUgraphExec *, CUgraph, unsigned long long); typedef CUresult (*FnGL)(CUgraphExec, CUstream);"
-    "  typedef CUresult (*FnGD)(CUgraph); typedef CUresult (*FnGED)(CUgraphExec); typedef CUresult (*FnSS)(CUstream);"
-    "  FnSC fn_sc = (FnSC)dlsym(cu_dl, \"cuStreamCreate\"); FnSD fn_sd = (FnSD)dlsym(cu_dl, \"cuStreamDestroy_v2\");"
-    "  FnSBC fn_sbc = (FnSBC)dlsym(cu_dl, \"cuStreamBeginCapture_v2\"); FnSEC fn_sec = (FnSEC)dlsym(cu_dl, \"cuStreamEndCapture\");"
-    "  FnGI fn_gi = (FnGI)dlsym(cu_dl, \"cuGraphInstantiateWithFlags\"); FnGL fn_gl = (FnGL)dlsym(cu_dl, \"cuGraphLaunch\");"
-    "  FnGD fn_gd = (FnGD)dlsym(cu_dl, \"cuGraphDestroy\"); FnGED fn_ged = (FnGED)dlsym(cu_dl, \"cuGraphExecDestroy\");"
-    "  FnSS fn_ss = (FnSS)dlsym(cu_dl, \"cuStreamSynchronize\");"
-    "  RtState *est = (RtState *)calloc(1, sizeof(RtState));"
-    "  if (!est || !fn_sc || !fn_sd || !fn_sbc || !fn_sec || !fn_gi || !fn_gl || !fn_gd || !fn_ged || !fn_ss) {"
-    "    fprintf(stderr, \"[FAIL] ext capture: missing CUDA stream/graph APIs\\n\"); free(est); (void)raw_ctx_release(&cg); return 1;"
-    "  }"
-    "  est->is_cuda = true; est->cu.loaded = true; est->cu.dl_handle = cu_dl;"
-    "  g_real_cuMemAlloc_v2 = dlsym(cu_dl, \"cuMemAlloc_v2\"); g_probe_alloc_calls = 0;"
-    "  est->cu.cuMemAlloc_v2 = probe_counting_cuMemAlloc_v2; est->cu.cuMemFree_v2 = dlsym(cu_dl, \"cuMemFree_v2\");"
-    "  est->cu.cuMemcpyHtoD_v2 = dlsym(cu_dl, \"cuMemcpyHtoD_v2\"); est->cu.cuMemcpyDtoH_v2 = dlsym(cu_dl, \"cuMemcpyDtoH_v2\");"
-    "  est->cu.cuMemsetD8Async = dlsym(cu_dl, \"cuMemsetD8Async\"); est->cu.cuMemsetD32Async = dlsym(cu_dl, \"cuMemsetD32Async\");"
-    "  est->cu.cuStreamSynchronize = dlsym(cu_dl, \"cuStreamSynchronize\"); est->cu.cuModuleLoadDataEx = dlsym(cu_dl, \"cuModuleLoadDataEx\");"
-    "  est->cu.cuModuleUnload = dlsym(cu_dl, \"cuModuleUnload\"); est->cu.cuModuleGetFunction = dlsym(cu_dl, \"cuModuleGetFunction\");"
-    "  est->cu.cuLaunchKernel = dlsym(cu_dl, \"cuLaunchKernel\"); est->cu.cuEventDestroy_v2 = dlsym(cu_dl, \"cuEventDestroy_v2\");"
-    "  RtFp8LtEngine eng; memset(&eng, 0, sizeof(eng)); char ec[64] = {0}, eb[256] = {0}; int rc = 1; CUdeviceptr da = 0, db = 0, dd = 0;"
-    "  if (!rt_fp8_lt_engine_init(est, &eng, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] ext capture engine_init: %s\\n\", eb); goto ext_done; }"
-    "  uint8_t a1[256], a2[256], b1[256]; float out[256] = {0};"
-    "  memset(a1, 0x38, sizeof(a1)); memset(a2, 0x40, sizeof(a2)); memset(b1, 0x38, sizeof(b1));"
-    "  if (CA(est,da,256)||CA(est,db,256)||CA(est,dd,1024)) { fprintf(stderr, \"[FAIL] ext capture alloc\\n\"); goto ext_done; }"
-    "  if (H2D(est,da,a1,256)||H2D(est,db,b1,256)) { fprintf(stderr, \"[FAIL] ext capture H2D\\n\"); goto ext_done; }"
-    "  RtFp8GemmDesc ed; memset(&ed, 0, sizeof(ed)); ed.m = 16; ed.n = 16; ed.k = 16; ed.trans_a = 1; ed.trans_b = 0;"
-    "  ed.a_dtype = RT_FP8_DT_E4M3; ed.b_dtype = RT_FP8_DT_E4M3; ed.d_dtype = RT_FP8_DT_F32; ed.fast_accum = 1; ed.alpha = 1.0f;"
-    "  ed.a_ptr = da; ed.b_ptr = db; ed.d_ptr = dd;"
-    "  int cold_err_capture = 0;"
-    "  { CUstream cold_s = NULL; CUgraph cg_h = NULL;"
-    "    if (fn_sc(&cold_s, 0) != 0 || fn_sbc(cold_s, 0) != 0) { fprintf(stderr, \"[FAIL] cold stream begin\\n\"); goto ext_done; }"
-    "    est->cu.stream = cold_s; bool cold_ok = rt_fp8_lt_gemm_ex_cap(est, &eng, &ed, false, ec, eb, sizeof(eb));"
-    "    (void)fn_sec(cold_s, &cg_h); if (cg_h) fn_gd(cg_h); fn_sd(cold_s);"
-    "    cold_err_capture = (!cold_ok && strcmp(ec, \"ERR_CAPTURE\") == 0) ? 1 : 0; }"))
+;; Exact C names of the mock cuBLASLt entry points, whose leaves have lower-case names.
+(def- cublaslt-names () -> (list str)
+  (list "GetVersion" "Create" "Destroy" "MatmulDescCreate" "MatmulDescDestroy" "MatmulDescSetAttribute" "MatrixLayoutCreate"
+        "MatrixLayoutDestroy" "MatmulPreferenceCreate" "MatmulPreferenceDestroy" "MatmulPreferenceSetAttribute"
+        "MatrixTransformDescCreate" "MatrixTransformDescDestroy" "MatrixTransformDescSetAttribute" "MatrixTransform"
+        "MatmulAlgoGetHeuristic" "Matmul"))
+;; Linker option that also gives the function `name` the symbol `new`. Apple's linker has no --defsym, and its C symbols start with _.
+(def- alias-flag ((target str) (new str) (name str)) -> str
+  (if (s/contains target "-apple-") (cat "-Wl,-alias,_" name ",_" new) (cat "-Wl,--defsym=" new "=" name)))
+;; Linker options that define the signature symbols an object imports, at any function of that object. Only an Alien-S
+;; module could define those of a C function.
+(def- signature-aliases ((target str) (name str) (lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let* ((line (car lines)) (i (s/index-of line "xa_leafsig_")))
+      (signature-aliases target name (cdr lines) (if (fx< i 0) acc (cons (alias-flag target (s/trim (sub line i (len line))) name) acc))))))
+(def- signatures-of ((obj str) (name str)) -> (list str) !exec
+  (signature-aliases (ch/host-target) name (s/split-lines (at (sh/exec-cmd (list "nm" "-u" obj) "") 1)) nil))
 
-;; Live GPU C11 probe source (part 4 of 5): external stream eager/capture, direct codecs, transpose, Case 10, OBS_ABI.
-(def- live-gpu-probe-source-p4 () -> str
-  (lines!
-    "  { const char *obs_dir = getenv(\"ALIEN_M18_OBS_DIR\");"
-    "    if (!obs_dir || !obs_dir[0]) { fprintf(stderr, \"[FAIL] missing ALIEN_M18_OBS_DIR\\n\"); goto ext_done; }"
-    "    CUstream ext_s = NULL; CUgraph g = NULL; CUgraphExec ge = NULL; char pbuf[512];"
-    "    if (fn_sc(&ext_s, 0) != 0) { fprintf(stderr, \"[FAIL] ext stream create\\n\"); goto ext_done; }"
-    "    est->cu.stream = ext_s;"
-    "    if (!rt_fp8_lt_engine_warmup_stream(est, &eng, ext_s, 4096, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] ext warmup: %s\\n\", eb); fn_sd(ext_s); goto ext_done; }"
-    "    RtFp8StreamSlot *eslot = rt_fp8_get_stream_slot(est, &eng, ext_s, false, eb, sizeof(eb));"
-    "    size_t prev_scratch_bytes = (eslot && eslot->scratch) ? eslot->scratch->bytes : 0u;"
-    "    CUdeviceptr prev_scratch_ptr = (eslot && eslot->scratch) ? eslot->scratch->ptr : 0;"
-    "    uint64_t nat0 = eng.calls_native_lt + eng.calls_native_lt_post, fb0 = eng.calls_f32_fallback;"
-    "    if (!rt_fp8_lt_gemm_ex_cap(est, &eng, &ed, false, ec, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] ext eager gemm: %s %s\\n\", ec, eb); fn_sd(ext_s); goto ext_done; }"
-    "    uint64_t e_nat = (eng.calls_native_lt + eng.calls_native_lt_post) - nat0, e_fb = eng.calls_f32_fallback - fb0;"
-    "    int has_cap = 0; uint64_t c_alloc = 0, c_hits = 0, c_nat = 0, c_fb = 0;"
-    "    if (dlsym(cu_dl, \"cuStreamGetCaptureInfo_v2\") != NULL) {"
-    "      has_cap = 1; uint64_t alloc0 = g_probe_alloc_calls, hits0 = eng.cache_hits;"
-    "      uint64_t cnat0 = eng.calls_native_lt + eng.calls_native_lt_post, cfb0 = eng.calls_f32_fallback;"
-    "      if (fn_sbc(ext_s, 0) != 0) { fprintf(stderr, \"[FAIL] ext begin capture\\n\"); fn_sd(ext_s); goto ext_done; }"
-    "      if (!rt_fp8_lt_gemm_ex_cap(est, &eng, &ed, false, ec, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] ext capture gemm: %s %s\\n\", ec, eb); (void)fn_sec(ext_s, &g); if (g) fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "      c_alloc = g_probe_alloc_calls - alloc0; c_hits = eng.cache_hits - hits0;"
-    "      c_nat = (eng.calls_native_lt + eng.calls_native_lt_post) - cnat0; c_fb = eng.calls_f32_fallback - cfb0;"
-    "      if (fn_sec(ext_s, &g) != 0 || !g || fn_gi(&ge, g, 0ULL) != 0 || !ge) { fprintf(stderr, \"[FAIL] ext end/inst\\n\"); if (g) fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "      if (est->cu.cuMemsetD32Async(dd, 0u, 256, ext_s) != 0 || fn_ss(ext_s) != 0 || fn_gl(ge, ext_s) != 0 || fn_ss(ext_s) != 0) { fprintf(stderr, \"[FAIL] ext replay1\\n\"); fn_ged(ge); fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "      if (!mock_mode) { snprintf(pbuf, sizeof(pbuf), \"%s/r1.out\", obs_dir); if (D2H(est,out,dd,1024) || !write_exact_file(pbuf, out, 1024)) { fprintf(stderr, \"[FAIL] ext r1 d2h/write\\n\"); fn_ged(ge); fn_gd(g); fn_sd(ext_s); goto ext_done; } }"
-    "    } else { printf(\"[SKIP] ext-stream cuStreamGetCaptureInfo_v2 capture/replay: API unavailable\\n\"); }"
-    "    if (!rt_fp8_lt_engine_warmup_stream(est, &eng, ext_s, 131072, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] ext growth: %s\\n\", eb); if (ge) fn_ged(ge); if (g) fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "    size_t post_scratch_bytes = (eslot && eslot->scratch) ? eslot->scratch->bytes : 0u;"
-    "    int sc_moved = (eslot && eslot->scratch && eslot->scratch->ptr != prev_scratch_ptr) ? 1 : 0;"
-    "    uint64_t d_tr = 0, d_dir = 0, d_post = 0, d_fb = 0; bool direct_avail = false;"
-    "    if (!probe_fp8_direct_codecs(est, &eng, ext_s, mock_mode, ec, eb, sizeof(eb))) { fprintf(stderr, \"[FAIL] direct FP8 codec check failed: %s %s\\n\", ec, eb); if (ge) fn_ged(ge); if (g) fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "    if (!probe_fp8_transpose_cases(est, &eng, ext_s, obs_dir, mock_mode, &d_tr, ec, eb, sizeof(eb)) ||"
-    "        !probe_fp8_case10_bf16_bias(est, &eng, ext_s, da, db, obs_dir, mock_mode, &d_dir, &d_post, &d_fb, &direct_avail, ec, eb, sizeof(eb))) {"
-    "      if (ge) { fn_ged(ge); }"
-    "      if (g) { fn_gd(g); }"
-    "      fn_sd(ext_s); goto ext_done;"
-    "    }"
-    "    if (ge) {"
-    "      if (H2D(est,da,a2,256) || fn_gl(ge, ext_s) != 0 || fn_ss(ext_s) != 0) { fprintf(stderr, \"[FAIL] ext replay2\\n\"); fn_ged(ge); fn_gd(g); fn_sd(ext_s); goto ext_done; }"
-    "      if (!mock_mode) { snprintf(pbuf, sizeof(pbuf), \"%s/r2.out\", obs_dir); if (D2H(est,out,dd,1024) || !write_exact_file(pbuf, out, 1024)) { fprintf(stderr, \"[FAIL] ext r2 d2h/write\\n\"); fn_ged(ge); fn_gd(g); fn_sd(ext_s); goto ext_done; } }"
-    "      fn_ged(ge); fn_gd(g);"
-    "    }"
-    "    printf(\"OBS_ABI mock=%d cc_maj=%d cc_min=%d has_hw_fp8=%d cold_err=%d pre_sc=%zu post_sc=%zu sc_moved=%d e_nat=%llu e_fb=%llu has_cap=%d c_alloc=%llu c_hits=%llu c_nat=%llu c_fb=%llu direct_avail=%d d_dir=%llu d_post=%llu d_fb=%llu d_tr=%llu\\n\","
-    "           mock_mode ? 1 : 0, eng.cc_major, eng.cc_minor, eng.has_hw_fp8 ? 1 : 0, cold_err_capture,"
-    "           prev_scratch_bytes, post_scratch_bytes, sc_moved, (unsigned long long)e_nat, (unsigned long long)e_fb, has_cap,"
-    "           (unsigned long long)c_alloc, (unsigned long long)c_hits, (unsigned long long)c_nat, (unsigned long long)c_fb,"
-    "           direct_avail ? 1 : 0, (unsigned long long)d_dir, (unsigned long long)d_post, (unsigned long long)d_fb, (unsigned long long)d_tr);"
-    "    fn_sd(ext_s); }"))
+;; Linker options that give each leaf its C name.
+(def- cublaslt-aliases ((target str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (cublaslt-aliases target (cdr names)
+      (cons (alias-flag target (cat "cublasLt" (car names)) (cat "cublaslt" (string-downcase (car names)))) acc))))
 
-;; Live GPU C11 probe source (part 5 of 5): cleanup and CLI entry point.
-(def- live-gpu-probe-source-p5 () -> str
-  (lines!
-    "  rc = 0;"
-    "ext_done:"
-    "  CF(est,dd); CF(est,db); CF(est,da);"
-    "  rt_fp8_lt_engine_free(est, &eng); rt_cublaslt_shutdown(est); free(est);"
-    "  if (raw_ctx_release(&cg) != 0) rc = 1;"
-    "  return rc;"
-    "}"
-    "int main(int argc, char **argv) {"
-    "  /* Narrow C ABI & errno-preserving POSIX primitives consumed by native Alien loader-verification policy. */"
-    "  if (argc >= 3 && strcmp(argv[1], \"--probe-lstat\") == 0) {"
-    "    struct stat sb;"
-    "    if (lstat(argv[2], &sb) != 0) { if (errno == ENOENT) printf(\"ENOENT\\n\"); else printf(\"ERRNO:%d\\n\", errno); return 0; }"
-    "    if (S_ISLNK(sb.st_mode)) printf(\"SYMLINK\\n\"); else if (S_ISDIR(sb.st_mode)) printf(\"DIR\\n\"); else printf(\"OTHER\\n\");"
-    "    return 0;"
-    "  }"
-    "  if (argc >= 3 && strcmp(argv[1], \"--probe-readdir\") == 0) {"
-    "    DIR *dp = opendir(argv[2]); if (!dp) { printf(\"ERRNO:%d\\n\", errno); return 1; }"
-    "    printf(\"OK\\n\");"
-    "    while (1) {"
-    "      errno = 0; struct dirent *de = readdir(dp);"
-    "      if (!de) { if (errno != 0) { int e = errno; closedir(dp); printf(\"ERRNO:%d\\n\", e); return 1; } break; }"
-    "      if (strcmp(de->d_name, \".\") != 0 && strcmp(de->d_name, \"..\") != 0) printf(\"%s\\n\", de->d_name);"
-    "    }"
-    "    closedir(dp); return 0;"
-    "  }"
-    "  if (argc >= 2 && strcmp(argv[1], \"--probe-driver-v13\") == 0) { printf(\"%d\\n\", driver_supports_v13() ? 1 : 0); return 0; }"
-    "  if (argc >= 3 && strcmp(argv[1], \"--probe-dlopen\") == 0) {"
-    "    (void)dlerror(); void *h = dlopen(argv[2], RTLD_LAZY);"
-    "    if (h) { dlclose(h); printf(\"PRESENT\\n\"); return 1; }"
-    "    const char *de = dlerror(); printf(\"DLERR:%s\\n\", de ? de : \"(null)\"); return 0;"
-    "  }"
-    "  if (!is_err_no_cuda(\"ERR_NO_CUDA UNAVAILABLE: missing\") ||"
-    "      is_err_no_cuda(\"ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1\")) {"
-    "    fprintf(stderr, \"[FAIL] is_err_no_cuda self-check failed\\n\"); return 1;"
-    "  }"
-    "  bool mock_mode = (argc >= 2 && strcmp(argv[1], \"--mock-verify\") == 0);"
-    "  RtFfiState *st = alien_ml_ffi_gpu_create(\"cuda\", 0, 1);"
-    "  if (!st) {"
-    "    const char *err = alien_ml_ffi_last_error();"
-    "    if (is_err_no_cuda(err)) { printf(\"[SKIP] live GPU cuBLASLt FP8 ABI & ext-stream probe: CUDA unavailable\\n\"); return 0; }"
-    "    fprintf(stderr, \"[FAIL] live GPU CUDA init error (not unavailable): %s\\n\", err ? err : \"(null)\"); return 1;"
-    "  }"
-    "  int32_t prep = alien_ml_ffi_fp8_lt_prepare(st, 4096);"
-    "  if (prep != RT_FFI_OK) {"
-    "    const char *perr = alien_ml_ffi_last_error(); char perr_copy[512];"
-    "    snprintf(perr_copy, sizeof(perr_copy), \"%s\", perr ? perr : \"(null)\");"
-    "    (void)alien_ml_ffi_destroy(st);"
-    "    /* Return structured prepare error to native Alien policy verifier (exit 42). */"
-    "    if (prep == RT_FFI_E_UNSUPPORTED) {"
-    "      printf(\"PREPARE_ERR:UNSUPPORTED:%s\\n\", perr_copy); fprintf(stderr, \"PREPARE_ERR:UNSUPPORTED:%s\\n\", perr_copy);"
-    "    } else {"
-    "      printf(\"PREPARE_ERR:OTHER(%d):%s\\n\", (int)prep, perr_copy); fprintf(stderr, \"PREPARE_ERR:OTHER(%d):%s\\n\", (int)prep, perr_copy);"
-    "    }"
-    "    return 42;"
-    "  }"
-    "  if (probe_vendor_desc_abi(mock_mode) != 0 || test_external_stream_capture(mock_mode) != 0) { (void)alien_ml_ffi_destroy(st); return 1; }"
-    "  int64_t ah = -1, ab = -1;"
-    "  if (alien_ml_ffi_stats(st, &ah, &ab, NULL) != RT_FFI_OK || ah != 0) DIE(\"active_handles!=0\");"
-    "  if (alien_ml_ffi_destroy(st) != RT_FFI_OK) DIE(\"destroy\");"
-    "  printf(\"[PASS] %s cuBLASLt FP8 desc ABI & eager-scratch probe\\n\", mock_mode ? \"mock\" : \"live GPU\");"
-    "  return 0;"
-    "}"))
+;; Compiles one Alien-S fixture of w33_pure_drivers for the host.
+(def- build-leaf! ((alien-bin str) (name str) (extra (list str)) (obj str)) -> bool (!io !exec)
+  (run-step! (cat "build " name ".o")
+             (append (list alien-bin "--target" (ch/host-target) "--file" (cat "tests/ml/ffi/w33_pure_drivers/" name ".als") "-O2")
+                     (append extra (list "--out-obj" obj)))
+             nil nil))
 
-;; Assembles the complete C11 live GPU cuBLASLt FP8 probe source.
-(def- live-gpu-probe-source () -> str
-  (lines!
-    (live-gpu-probe-source-p1) (live-gpu-probe-source-p2) (live-gpu-probe-source-p2b)
-    (live-gpu-probe-source-p3) (live-gpu-probe-source-p4) (live-gpu-probe-source-p5)))
-
-;; Minimal C11 mock libcublasLt.so.12 for CPU-only CUDA-Graph capture safety testing.
-(def- mock-cublaslt-source () -> str
-  (lines!
-    "#include <stddef.h>"
-    "#include <stdint.h>"
-    "#include <stdlib.h>"
-    "#include <string.h>"
-    "#include \"rt_device_abi.h\""
-    "typedef struct cublasLtContext *RtLtHandle; typedef struct RtLtOpOpaque *RtLtOp;"
-    "typedef struct RtLtLayoutOpaque *RtLtLayout; typedef struct RtLtTransformOpaque *RtLtTransform;"
-    "typedef struct RtLtPreferenceOpaque *RtLtPreference; typedef struct { uint64_t data[8]; } RtLtAlgo;"
-    "typedef struct { RtLtAlgo algo; size_t workspace_size; cublasStatus_t state; float waves_count; int reserved[4]; } RtLtHeuristic;"
-    "typedef enum { RT_LT_DESC_TRANSA = 3 } RtLtOpAttr;"
-    "typedef enum { RT_LT_PREF_MAX_WORKSPACE_BYTES = 1 } RtLtPreferenceAttr;"
-    "typedef enum { RT_LT_TRANSFORM_TRANSA = 2 } RtLtTransformAttr;"
-    "struct RtLtOpOpaque { int32_t a_sm, b_sm; const void *bias_p, *a_sc_p, *b_sc_p; };"
-    "struct RtLtPreferenceOpaque { uint64_t max_ws; };"
-    "size_t cublasLtGetVersion(void) { return 120900u; }"
-    "cublasStatus_t cublasLtCreate(RtLtHandle *h) {"
-    "  const char *f = getenv(\"ALIEN_ML_MOCK_LT_FAIL_CREATE\");"
-    "  if (f && strcmp(f, \"1\") == 0) { *h = NULL; return 1; }"
-    "  *h = calloc(1, 16); return *h ? 0 : 3;"
-    "}"
-    "cublasStatus_t cublasLtDestroy(RtLtHandle h) { free(h); return 0; }"
-    "cublasStatus_t cublasLtMatmulDescCreate(RtLtOp *d, cublasComputeType_t ct, cudaDataType_t st) { (void)ct; (void)st; *d = calloc(1, sizeof(struct RtLtOpOpaque)); return *d ? 0 : 3; }"
-    "cublasStatus_t cublasLtMatmulDescDestroy(RtLtOp d) { free(d); return 0; }"
-    "cublasStatus_t cublasLtMatmulDescSetAttribute(RtLtOp d, RtLtOpAttr a, const void *b, size_t n) {"
-    "  if (!d || !b) return 7;"
-    "  int attr = (int)a;"
-    "  if (attr == 8 && n == sizeof(void *)) memcpy(&d->bias_p, b, sizeof(void *));"
-    "  else if (attr == 17 && n == sizeof(void *)) memcpy(&d->a_sc_p, b, sizeof(void *));"
-    "  else if (attr == 18 && n == sizeof(void *)) memcpy(&d->b_sc_p, b, sizeof(void *));"
-    "  else if (attr == 31 && n == sizeof(int32_t)) memcpy(&d->a_sm, b, sizeof(int32_t));"
-    "  else if (attr == 32 && n == sizeof(int32_t)) memcpy(&d->b_sm, b, sizeof(int32_t));"
-    "  return 0;"
-    "}"
-    "cublasStatus_t cublasLtMatrixLayoutCreate(RtLtLayout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t ld) { (void)t; (void)r; (void)c; (void)ld; *l = calloc(1, 16); return *l ? 0 : 3; }"
-    "cublasStatus_t cublasLtMatrixLayoutDestroy(RtLtLayout l) { free(l); return 0; }"
-    "cublasStatus_t cublasLtMatmulPreferenceCreate(RtLtPreference *p) { *p = calloc(1, sizeof(struct RtLtPreferenceOpaque)); return *p ? 0 : 3; }"
-    "cublasStatus_t cublasLtMatmulPreferenceDestroy(RtLtPreference p) { free(p); return 0; }"
-    "cublasStatus_t cublasLtMatmulPreferenceSetAttribute(RtLtPreference p, RtLtPreferenceAttr a, const void *b, size_t n) {"
-    "  if (p && a == RT_LT_PREF_MAX_WORKSPACE_BYTES && b && n == sizeof(uint64_t)) memcpy(&p->max_ws, b, sizeof(uint64_t));"
-    "  return 0;"
-    "}"
-    "cublasStatus_t cublasLtMatrixTransformDescCreate(RtLtTransform *d, cudaDataType_t st) { (void)st; *d = calloc(1, 16); return *d ? 0 : 3; }"
-    "cublasStatus_t cublasLtMatrixTransformDescDestroy(RtLtTransform d) { free(d); return 0; }"
-    "cublasStatus_t cublasLtMatrixTransformDescSetAttribute(RtLtTransform d, RtLtTransformAttr a, const void *b, size_t n) { (void)d; (void)a; (void)b; (void)n; return 0; }"
-    "cublasStatus_t cublasLtMatrixTransform(RtLtHandle h, RtLtTransform d, const void *a, const void *A, RtLtLayout la, const void *b, const void *B, RtLtLayout lb, void *C, RtLtLayout lc, CUstream s) {"
-    "  (void)h; (void)d; (void)a; (void)A; (void)la; (void)b; (void)B; (void)lb; (void)C; (void)lc; (void)s; return 0;"
-    "}"
-    "cublasStatus_t cublasLtMatmulAlgoGetHeuristic(RtLtHandle h, RtLtOp op, RtLtLayout la, RtLtLayout lb, RtLtLayout lc, RtLtLayout ld, RtLtPreference pref, int req, RtLtHeuristic *res, int *ret) {"
-    "  (void)h; (void)op; (void)la; (void)lb; (void)lc; (void)ld; if (!res || !ret || req <= 0) return 7;"
-    "  memset(res, 0, sizeof(*res)); uint64_t mws = pref ? pref->max_ws : 0u;"
-    "  res->workspace_size = (mws >= 1048576u) ? 1048576u : 0u; res->state = 0; res->waves_count = 1.0f; *ret = 1; return 0;"
-    "}"
-    "cublasStatus_t cublasLtMatmul(RtLtHandle h, RtLtOp op, const void *al, const void *A, RtLtLayout la, const void *B, RtLtLayout lb, const void *be, const void *C, RtLtLayout lc, void *D, RtLtLayout ld, const RtLtAlgo *algo, void *ws, size_t wsb, CUstream s) {"
-    "  (void)h; (void)al; (void)A; (void)la; (void)B; (void)lb; (void)be; (void)C; (void)lc; (void)D; (void)ld; (void)algo; (void)s;"
-    "  if (wsb > 0 && !ws) return 7;"
-    "  if (op && op->bias_p && (((uintptr_t)op->bias_p) & 15u) != 0u) return 7;"
-    "  if (op && op->a_sm == 3 && op->a_sc_p && (((uintptr_t)op->a_sc_p) & 15u) != 0u) return 7;"
-    "  if (op && op->b_sm == 3 && op->b_sc_p && (((uintptr_t)op->b_sc_p) & 15u) != 0u) return 7;"
-    "  return 0;"
-    "}"))
+;; Builds the probe: the header object with every static function external, its stubs, its layout facts and the Alien driver.
+(def- build-probe! ((cc str) (alien-bin str) (tmp str) (lib-dir str) (ov-flags (list str)) (bin str)) -> bool (!io !fs !exec)
+  (let ((hdr-o (sh/path-join tmp "fp8_lt_header.o")) (stub-o (sh/path-join tmp "fp8_lt_stubs.o")) (drv-o (sh/path-join tmp "fp8_lt_probe.o")))
+    (and (run-step! "compile rt_cublaslt_fp8.h as its own object"
+                    (append (list cc "-O2" "-g" "-fno-eliminate-unused-debug-types" "-fvisibility=hidden" "-Wno-unused-function")
+                            (append (c-flags)
+                                    (append (list "-Dstatic=" "-Dinline=" "-Iext/ml")
+                                            (append (header-renames)
+                                                    (append (drop-objects ov-flags nil)
+                                                            (list "-include" "rt_common.h" "-include" "rt_cublas.h" "-include" "rt_cublaslt.h"
+                                                                  "-x" "c" "-c" "ext/ml/rt_cublaslt_fp8.h" "-o" hdr-o))))))
+                    nil nil)
+         (write-facts! hdr-o (sh/path-join tmp "fp8_lt_facts.aln"))
+         (build-leaf! alien-bin "fp8_lt_stubs" (list "--verify-ir") stub-o)
+         (run-step! "compile fp8_lt_probe.aln"
+                    (list alien-bin "--target" (ch/host-target) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" tmp
+                          "--file" "tests/ml/ffi/w33_pure_drivers/fp8_lt_probe.aln" "--out-obj" drv-o)
+                    nil nil)
+         (run-step! "build live_fp8_gpu_probe"
+                    (append (list cc drv-o hdr-o stub-o)
+                            (append (keep-objects ov-flags nil)
+                                    (append (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir) "-o" bin) (c-libs))))
+                    nil nil))))
+;; Splits the overlay flags into compiler flags and objects.
+(def- keep-objects ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((s/starts-with (car xs) "-") (keep-objects (cdr xs) acc)) (t (keep-objects (cdr xs) (cons (car xs) acc)))))
+(def- drop-objects ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((s/starts-with (car xs) "-") (drop-objects (cdr xs) (cons (car xs) acc))) (t (drop-objects (cdr xs) acc))))
 
 ;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, mock libcublasLt.so.12, and Pure-Alien m18_fp8_lt_cabi_test.
 (def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
@@ -662,13 +233,9 @@
          (_mk2 (sh/exec-cmd (list "mkdir" "-p" mock-dir) ""))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join mock-dir "mock_libcuda.so"))
-         (mock-lt-src (sh/path-join mock-dir "mock_libcublaslt.c"))
          (mock-lt (sh/path-join mock-dir "libcublasLt.so.12"))
-         (_wlt (write-file mock-lt-src (mock-cublaslt-source)))
          (test-bin (sh/path-join tmp "m18_fp8_lt_cabi_test"))
-         (probe-src (sh/path-join tmp "live_fp8_gpu_probe.c"))
          (probe-bin (sh/path-join tmp "live_fp8_gpu_probe"))
-         (_wpr (write-file probe-src (live-gpu-probe-source)))
          (cr (fs-safe/realpath-m tmp))
          (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
          (ptx-dir (sh/path-join canon-tmp "ptx"))
@@ -704,10 +271,13 @@
                                     "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
                                     (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm")
                               nil nil)))
-         (ok3 (run-step! "build mock libcublasLt.so.12"
-                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" mock-lt-src "-o" mock-lt)
-                         nil nil))
+         (mlt-o (sh/path-join mock-dir "mock_cublaslt.o"))
+         ;; Without --verify-ir, because the verifier lets no read-only or stack address reach getenv.
+         (ok3 (and (build-leaf! alien-bin "mock_cublaslt" nil mlt-o)
+                   (run-step! "build mock libcublasLt.so.12"
+                              (append (list cc "-shared" mlt-o) (append (cublaslt-aliases (ch/host-target) (cublaslt-names) (signatures-of mlt-o "cublasltgetversion"))
+                                                                         (list "-o" mock-lt)))
+                              nil nil)))
          (ok4 (run-step! "build Pure-Alien m18_fp8_lt_cabi_test"
                          (list alien-bin "-O2" "--lib-dir" "lib"
                                "--file" "tests/ml/ffi/m18_fp8_lt_cabi_test.aln"
@@ -715,16 +285,7 @@
                                "--link-lib" "alien_ml_rt"
                                "--link-dir" lib-dir)
                          nil nil))
-         (ok5 (and ok-ptx
-                   (run-step! "build live_fp8_gpu_probe"
-                              (append (list cc "-O2" "-Wno-unused-function")
-                                      (append (c-flags)
-                                              (append (list "-Iext/ml" probe-src)
-                                                      (append ov-flags
-                                                              (append (list "-L" lib-dir "-lalien_ml_rt"
-                                                                            (cat "-Wl,-rpath," lib-dir) "-o" probe-bin)
-                                                                      (c-libs))))))
-                              nil nil))))
+         (ok5 (and ok-ptx ok1 (build-probe! cc alien-bin tmp lib-dir ov-flags probe-bin))))
     (cons (and ok1 ok2 ok3 ok4 ok5) (list lib-dir mock-dir mock-cu mock-lt test-bin probe-bin))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_fp8_lt end-to-end (part 1: helpers, codecs & FP8 oracles).
@@ -1902,18 +1463,20 @@
                                           t)))
                   (bad-elf (sh/path-join mock-dir "bad_elf_lt.so"))
                   (_wbe (write-file bad-elf "NOT_AN_ELF_BINARY\n"))
-                  (dep-src (sh/path-join mock-dir "missing_dep.c"))
+                  (dep-o (sh/path-join mock-dir "missing_dep.o"))
                   (dep-so (sh/path-join mock-dir "libalien_missing_dep_999.so"))
-                  (bad-dep-src (sh/path-join mock-dir "bad_dep_lt.c"))
+                  (bad-dep-o (sh/path-join mock-dir "bad_dep_lt.o"))
                   (bad-dep (sh/path-join mock-dir "bad_dep_lt.so"))
-                  (_wds (write-file dep-src "int alien_missing_dep_sym(void) { return 1; }\n"))
-                  (_wbd (write-file bad-dep-src "extern int alien_missing_dep_sym(void); int use_dep(void) { return alien_missing_dep_sym(); }\n"))
-                  (ok-dep1 (run-step! "build temp dep for missing-DT_NEEDED check"
-                                      (list cc "-shared" "-fPIC" dep-src "-Wl,-soname,libalien_missing_dep_999.so" "-o" dep-so)
-                                      nil nil))
+                  (ok-dep1 (and (build-leaf! alien-bin "missing_dep" (list "--verify-ir") dep-o)
+                                (run-step! "build temp dep for missing-DT_NEEDED check"
+                                           (list cc "-shared" dep-o "-Wl,-soname,libalien_missing_dep_999.so" "-o" dep-so)
+                                           nil nil)))
                   (ok-dep2 (and ok-dep1
+                                (build-leaf! alien-bin "bad_dep_lt" (list "--verify-ir" "--allow-extern-leaf" "missing_dep_sym") bad-dep-o)
                                 (run-step! "build bad_dep_lt.so with missing DT_NEEDED"
-                                           (list cc "-shared" "-fPIC" bad-dep-src "-L" mock-dir "-Wl,--no-as-needed" "-lalien_missing_dep_999" "-o" bad-dep)
+                                           (append (list cc "-shared" bad-dep-o)
+                                                   (append (signatures-of bad-dep-o "use_dep")
+                                                           (list "-L" mock-dir "-Wl,--no-as-needed" "-lalien_missing_dep_999" "-o" bad-dep)))
                                            nil nil)))
                   (_rmdep (if ok-dep2 (sys-unlink dep-so) nil))
                   (bad-sym-dir (sh/path-join tmp "bad_sym_dir"))
