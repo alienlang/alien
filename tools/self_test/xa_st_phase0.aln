@@ -2113,7 +2113,7 @@
                    (bi-pairs (xat-irvp-bi-pairs (xa-std-parse-lisp (cdr (get mmap "xa_comp_mac.aln"))) nil))
                    (bclo-descs (xat-irvp-bclo-descs
                                  (append (xat-irvp-mod-defs mmap "xa_air_rt_link.aln"
-                                           (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b"))
+                                           (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b" "xa-air-rt-bclo-table"))
                                    (xat-irvp-mod-defs mmap "xa_comp_word.aln" (list "xa-word-u64-bclo-specs")))
                                  (map)))
                    (bclo-irv (xat-irvp-strs (xat-irvp-defs (xa-std-parse-lisp (get vmap "tools/ir_verify/xa_irv_air.aln"))

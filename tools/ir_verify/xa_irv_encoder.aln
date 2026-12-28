@@ -1208,6 +1208,7 @@
      (cond
        ((or (equal nm "rt_acr_io_read_line") (equal nm "rt_acr_io_sys_getcwd")) 0)
        ((or (equal nm "rt_acr_io_proc_read_line") (equal nm "rt_acr_io_proc_spawn")
+            (equal nm "rt_acr_io_proc_spawn_pgrp") (equal nm "rt_acr_io_proc_kill_pgrp")
             (equal nm "rt_acr_io_proc_wait") (equal nm "rt_acr_io_read_file")
             (equal nm "rt_acr_io_sys_lstat") (equal nm "rt_acr_io_sys_mkdir")
             (equal nm "rt_acr_io_sys_readdir") (equal nm "rt_acr_io_sys_readlink")

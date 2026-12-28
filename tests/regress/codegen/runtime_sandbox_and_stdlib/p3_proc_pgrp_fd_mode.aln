@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` give the same results compiled and in the reference evaluator,
+;; called directly and through first-class values.
+
+;; Call a one-argument process builtin through a function value.
+(def ap1 ((f (fn (any) any !exec)) a) -> any !exec (funcall f a))
+
+;; Call a two-argument descriptor builtin through a function value.
+(def ap2 ((f (fn (any any) any !fs)) a b) -> any !fs (funcall f a b))
+
+;; Permission bits of open descriptor `fd`.
+(def perm ((fd i64)) -> i64 !fs-ro (fxand (at (fd-fstat fd) 3) 511))
+
+;; Set the mode of a fresh file twice (bypassing the umask), then try a bad descriptor and an invalid mode.
+(def test-mode () -> any (!io !fs !fs-ro)
+  (let* ((p (cat "/tmp/alien-p3-fchmod-" (str (sys-time-ns)))) (fd (fd-openat -100 p 13 384))
+         (r1 (fd-fchmod fd 511)) (m1 (perm fd)) (r2 (ap2 fd-fchmod fd 256)) (m2 (perm fd))
+         (bad (list (fd-fchmod -1 384) (fd-fchmod fd 4096))) (_c (fd-close fd)) (_u (sys-unlink p)))
+    (list r1 m1 r2 m2 bad)))
+
+;; Kill a shell and its background child by process group; a plain child has no group to kill.
+(def test-group () -> any !exec
+  (let* ((h (proc-spawn-pgrp (list "/bin/sh" "-c" "echo up; sleep 60 & wait"))) (ln (proc-read-line h)) (k (proc-kill-pgrp h)) (rc (proc-wait h))
+         (h2 (ap1 proc-spawn-pgrp (list "/bin/sh" "-c" "sleep 60"))) (k2 (ap1 proc-kill-pgrp h2)) (rc2 (proc-wait h2))
+         (h3 (proc-spawn (list "/bin/true"))) (k3 (proc-kill-pgrp h3)) (rc3 (proc-wait h3)))
+    (list ln k rc k2 rc2 k3 rc3)))
+
+;; Run both groups of checks.
+(def main () -> any (!io !fs !fs-ro !exec) (list (test-mode) (test-group)))
