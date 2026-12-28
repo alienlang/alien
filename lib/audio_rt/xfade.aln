@@ -13,89 +13,32 @@
 
   ;; True when expression `e` loads region `rn`.
   (def- expr-uses-reg ((e ir/Expr) (rn str)) -> bool
-    (match e
-      ((ir/XLoad _ r _) (equal r rn))
-      ((ir/XFBin _ _ a b) (or (expr-uses-reg a rn) (expr-uses-reg b rn)))
-      ((ir/XFUn _ _ a) (expr-uses-reg a rn))
-      ((ir/XFma _ a b c)
-        (or (expr-uses-reg a rn) (expr-uses-reg b rn) (expr-uses-reg c rn)))
-      ((ir/XFCmp _ _ a b) (or (expr-uses-reg a rn) (expr-uses-reg b rn)))
-      ((ir/XIBin _ _ a b) (or (expr-uses-reg a rn) (expr-uses-reg b rn)))
-      ((ir/XIUn _ _ a) (expr-uses-reg a rn))
-      ((ir/XICmp _ _ a b) (or (expr-uses-reg a rn) (expr-uses-reg b rn)))
-      ((ir/XSelect _ m a b)
-        (or (expr-uses-reg m rn) (expr-uses-reg a rn) (expr-uses-reg b rn)))
-      ((ir/XGuard _ a r) (or (expr-uses-reg a rn) (expr-uses-reg r rn)))
-      ((ir/XCvt _ _ _ a) (expr-uses-reg a rn))
-      ((ir/XSplat _ a) (expr-uses-reg a rn))
-      ((ir/XExtract _ _ a) (expr-uses-reg a rn))
-      ((ir/XInsert _ _ a v) (or (expr-uses-reg a rn) (expr-uses-reg v rn)))
-      ((ir/XHadd _ a) (expr-uses-reg a rn))
-      ((ir/XDelayRead _ d) (expr-uses-reg d rn))
-      (_ nil)))
+    (match e ((ir/XLoad _ r _) (equal r rn)) (_ (ir/any-sub-p x e (expr-uses-reg x rn)))))
 
   ;; True when statement list `ss` loads or stores region `rn`.
   (def- stmts-uses-reg ((ss (list ir/Stmt)) (rn str)) -> bool
     (if (null ss)
       nil
-      (let ((hit
-              (match (car ss)
-                ((ir/SLet _ _ e) (expr-uses-reg e rn))
-                ((ir/SSet _ e) (expr-uses-reg e rn))
-                ((ir/SStore _ r _ v) (or (equal r rn) (expr-uses-reg v rn)))
-                ((ir/SIf c th el)
-                  (or (expr-uses-reg c rn)
-                    (stmts-uses-reg th rn)
-                    (stmts-uses-reg el rn)))
-                ((ir/SFor _ _ body) (stmts-uses-reg body rn))
-                ((ir/SLoopExit _ _ ex body) (or (expr-uses-reg ex rn) (stmts-uses-reg body rn)))
-                ((ir/SOut _ e) (expr-uses-reg e rn))
-                ((ir/SDelayWrite _ v) (expr-uses-reg v rn)))))
-        (or hit (stmts-uses-reg (cdr ss) rn)))))
+      (or (match (car ss)
+            ((ir/SStore _ r _ v) (or (equal r rn) (expr-uses-reg v rn)))
+            (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-reg e rn) b (or acc (stmts-uses-reg b rn))))))
+          (stmts-uses-reg (cdr ss) rn))))
 
   ;; True when step `st` loads or stores region `rn`.
   (def step-uses-region ((st ir/Step) (rn str)) -> bool (stmts-uses-reg (ir/step-body st) rn))
 
   ;; True when expression `e` references a delay primitive.
   (def- expr-uses-delay ((e ir/Expr)) -> bool
-    (match e
-      ((ir/XDelayRead _ _) t)
-      ((ir/XFBin _ _ a b) (or (expr-uses-delay a) (expr-uses-delay b)))
-      ((ir/XFUn _ _ a) (expr-uses-delay a))
-      ((ir/XFma _ a b c)
-        (or (expr-uses-delay a) (expr-uses-delay b) (expr-uses-delay c)))
-      ((ir/XFCmp _ _ a b) (or (expr-uses-delay a) (expr-uses-delay b)))
-      ((ir/XIBin _ _ a b) (or (expr-uses-delay a) (expr-uses-delay b)))
-      ((ir/XIUn _ _ a) (expr-uses-delay a))
-      ((ir/XICmp _ _ a b) (or (expr-uses-delay a) (expr-uses-delay b)))
-      ((ir/XSelect _ m a b)
-        (or (expr-uses-delay m) (expr-uses-delay a) (expr-uses-delay b)))
-      ((ir/XGuard _ a r) (or (expr-uses-delay a) (expr-uses-delay r)))
-      ((ir/XCvt _ _ _ a) (expr-uses-delay a))
-      ((ir/XSplat _ a) (expr-uses-delay a))
-      ((ir/XExtract _ _ a) (expr-uses-delay a))
-      ((ir/XInsert _ _ a v) (or (expr-uses-delay a) (expr-uses-delay v)))
-      ((ir/XHadd _ a) (expr-uses-delay a))
-      (_ nil)))
+    (match e ((ir/XDelayRead _ _) t) (_ (ir/any-sub-p x e (expr-uses-delay x)))))
 
   ;; True when statement list `ss` references any delay primitive.
   (def- stmts-uses-delay ((ss (list ir/Stmt))) -> bool
     (if (null ss)
       nil
-      (let ((hit
-              (match (car ss)
-                ((ir/SDelayWrite _ _) t)
-                ((ir/SLet _ _ e) (expr-uses-delay e))
-                ((ir/SSet _ e) (expr-uses-delay e))
-                ((ir/SStore _ _ _ v) (expr-uses-delay v))
-                ((ir/SIf c th el)
-                  (or (expr-uses-delay c)
-                    (stmts-uses-delay th)
-                    (stmts-uses-delay el)))
-                ((ir/SFor _ _ body) (stmts-uses-delay body))
-                ((ir/SLoopExit _ _ ex body) (or (expr-uses-delay ex) (stmts-uses-delay body)))
-                ((ir/SOut _ e) (expr-uses-delay e)))))
-        (or hit (stmts-uses-delay (cdr ss))))))
+      (or (match (car ss)
+            ((ir/SDelayWrite _ _) t)
+            (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-delay e) b (or acc (stmts-uses-delay b))))))
+          (stmts-uses-delay (cdr ss)))))
 
   ;; True when step `st` uses any delay primitive.
   (def step-uses-delay ((st ir/Step)) -> bool (stmts-uses-delay (ir/step-body st)))
@@ -114,36 +57,17 @@
   (def- expr-regs ((e ir/Expr) (acc (list str))) -> (list str)
     (match e
       ((ir/XLoad _ r _) (if (null (member r acc)) (cons r acc) acc))
-      ((ir/XFBin _ _ a b) (expr-regs b (expr-regs a acc)))
-      ((ir/XFUn _ _ a) (expr-regs a acc))
-      ((ir/XFma _ a b c) (expr-regs c (expr-regs b (expr-regs a acc))))
-      ((ir/XFCmp _ _ a b) (expr-regs b (expr-regs a acc)))
-      ((ir/XIBin _ _ a b) (expr-regs b (expr-regs a acc)))
-      ((ir/XIUn _ _ a) (expr-regs a acc))
-      ((ir/XICmp _ _ a b) (expr-regs b (expr-regs a acc)))
-      ((ir/XSelect _ m a b) (expr-regs b (expr-regs a (expr-regs m acc))))
-      ((ir/XGuard _ a r) (expr-regs r (expr-regs a acc)))
-      ((ir/XCvt _ _ _ a) (expr-regs a acc))
-      ((ir/XSplat _ a) (expr-regs a acc))
-      ((ir/XExtract _ _ a) (expr-regs a acc))
-      ((ir/XInsert _ _ a v) (expr-regs v (expr-regs a acc)))
-      ((ir/XHadd _ a) (expr-regs a acc))
       ((ir/XDelayRead ln d) (expr-regs d (if (null (member ln acc)) (cons ln acc) acc)))
-      (_ acc)))
+      (_ (ir/fold-sub (x acc) e (expr-regs x acc)))))
 
   ;; Collect distinct region names read or stored in `ss` onto `acc`.
   (def- stmts-regs ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
     (if (null ss) acc
       (stmts-regs (cdr ss)
         (match (car ss)
-          ((ir/SLet _ _ e) (expr-regs e acc))
-          ((ir/SSet _ e) (expr-regs e acc))
           ((ir/SStore _ r _ v) (expr-regs v (if (null (member r acc)) (cons r acc) acc)))
-          ((ir/SIf c th el) (stmts-regs el (stmts-regs th (expr-regs c acc))))
-          ((ir/SFor _ _ body) (stmts-regs body acc))
-          ((ir/SLoopExit _ _ ex body) (stmts-regs body (expr-regs ex acc)))
-          ((ir/SOut _ e) (expr-regs e acc))
-          ((ir/SDelayWrite ln v) (expr-regs v (if (null (member ln acc)) (cons ln acc) acc)))))))
+          ((ir/SDelayWrite ln v) (expr-regs v (if (null (member ln acc)) (cons ln acc) acc)))
+          (_ (ir/fold-stmt (car ss) acc e (expr-regs e acc) b (stmts-regs b acc)))))))
 
   ;; Keep only names in `ns` that refer to `KState` regions of `k`.
   (def- filter-kstate ((k ir/Kernel) (ns (list str)) (acc (list str))) -> (list str)

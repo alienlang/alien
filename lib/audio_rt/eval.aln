@@ -567,10 +567,7 @@
                    (t (make-ord (make-wsets (inter (wsets-must (ord-w a)) (wsets-must (ord-w b))) (union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
       ((ir/SFor _ n body) (if (fx<= n 0) (make-ord w "") (order-loop w body nil (fx>= n 2) t)))
       ((ir/SLoopExit _ m ex body) (if (fx<= m 0) (make-ord w "") (order-loop w body (list ex) (fx>= m 2) nil)))
-      ((ir/SLet _ _ e) (make-ord w (order-expr w e)))
-      ((ir/SSet _ e) (make-ord w (order-expr w e)))
-      ((ir/SStore _ _ _ v) (make-ord w (order-expr w v)))
-      ((ir/SOut _ e) (make-ord w (order-expr w e)))))
+      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (make-ord w (order-expr w e)))))
 
   ;; A loop of the order walk: when it can repeat, its body and exit test see the body's writes as possible; a counted loop (runs-once) adds the body's must writes afterwards, an early-exit loop only its may writes.
   (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord

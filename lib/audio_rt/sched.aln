@@ -956,10 +956,7 @@
                                             (s-union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
       ((ir/SFor _ n b) (if (fx<= n 0) (make-ord w "") (order-loop w b nil (fx>= n 2) t)))
       ((ir/SLoopExit _ m ex b) (if (fx<= m 0) (make-ord w "") (order-loop w b (list ex) (fx>= m 2) nil)))
-      ((ir/SLet _ _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
-      ((ir/SSet _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
-      ((ir/SStore _ _ _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))
-      ((ir/SOut _ e) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))))
+      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))))
 
   ;; Loop step of the delay-order walk.
   (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
@@ -992,16 +989,7 @@
   ;; Collect delay lines read by statements `ss`.
   (def- stmts-delay-reads ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
     (if (null ss) acc
-      (stmts-delay-reads (cdr ss)
-        (match (car ss)
-          ((ir/SLet _ _ e) (s-union (ih/used-delays-expr e nil) acc))
-          ((ir/SSet _ e) (s-union (ih/used-delays-expr e nil) acc))
-          ((ir/SStore _ _ _ v) (s-union (ih/used-delays-expr v nil) acc))
-          ((ir/SOut _ e) (s-union (ih/used-delays-expr e nil) acc))
-          ((ir/SDelayWrite _ v) (s-union (ih/used-delays-expr v nil) acc))
-          ((ir/SIf c th el) (stmts-delay-reads el (stmts-delay-reads th (s-union (ih/used-delays-expr c nil) acc))))
-          ((ir/SFor _ _ body) (stmts-delay-reads body acc))
-          ((ir/SLoopExit _ _ ex body) (stmts-delay-reads body (s-union (ih/used-delays-expr ex nil) acc)))))))
+      (stmts-delay-reads (cdr ss) (ir/fold-stmt (car ss) acc e (s-union (ih/used-delays-expr e nil) acc) b (stmts-delay-reads b acc)))))
 
   ;; Collect delay lines written by statements `ss`.
   (def- stmts-delay-writes ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
@@ -1009,10 +997,7 @@
       (stmts-delay-writes (cdr ss)
         (match (car ss)
           ((ir/SDelayWrite ln _) (s-union (list ln) acc))
-          ((ir/SIf _ th el) (stmts-delay-writes el (stmts-delay-writes th acc)))
-          ((ir/SFor _ _ body) (stmts-delay-writes body acc))
-          ((ir/SLoopExit _ _ _ body) (stmts-delay-writes body acc))
-          (_ acc)))))
+          (_ (ir/fold-stmt (car ss) acc e acc b (stmts-delay-writes b acc)))))))
 
   ;; Check cross-step delay ordering: a delay line written in an earlier frame step cannot be read in a later
   ;; frame step (section 5.4: split read/write steps must place read before write).
@@ -1289,20 +1274,6 @@
         (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
           (ev/slab-put sl rn (sync-stats-loop v0 sv i (STAT-COUNT)))))))
 
-  ;; Count SKBlock steps in `sts` to locate control counter slots in `_adsp_sched`.
-  (def- count-block-steps ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (match (ir/step-kind (car sts))
-        ((ir/SKBlock _) (count-block-steps (cdr sts) (fx+ acc 1)))
-        (_ (count-block-steps (cdr sts) acc)))))
-
-  ;; Count SKControl steps in `sts` to locate bank runtime slots in `_adsp_sched`.
-  (def- count-ctrl-steps ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (match (ir/step-kind (car sts))
-        ((ir/SKControl _) (count-ctrl-steps (cdr sts) (fx+ acc 1)))
-        (_ (count-ctrl-steps (cdr sts) acc)))))
-
   ;; Write scheduler words into `_adsp_sched` (sample_rate, delay cursors, block ctrs, ctrl ctrs, bank rt).
   (def- sync-sched-region ((p Program) (st SchedState) (sl ev/Slab)) -> ev/Slab
     (let ((cur (ev/slab-get sl (program-sched p))))
@@ -1310,8 +1281,8 @@
         (let* ((ds (program-delays p))
                (sts (ir/kernel-steps (program-kernel p)))
                (i1 (fx+ 1 (len ds)))
-               (i2 (fx+ i1 (count-block-steps sts 0)))
-               (i3 (fx+ i2 (count-ctrl-steps sts 0)))
+               (i2 (fx+ i1 (count-blocks sts 0)))
+               (i3 (fx+ i2 (count-ctrls sts 0)))
                ((v0 (!vec ev/Val)) (vec-set (vec-sub cur 0 (len cur)) 0 (ev/VI (ev/wrap32 (schedstate-rate st)))))
                ((v1 (!vec ev/Val)) (write-delay-words v0 ds (schedstate-cursors st) 1))
                ((v2 (!vec ev/Val)) (write-block-words v1 sts 0 (schedstate-block-ctrs st) i1))
