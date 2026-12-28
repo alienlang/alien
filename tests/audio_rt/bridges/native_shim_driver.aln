@@ -3,7 +3,7 @@
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
 ;;; with the Pure-Alien vtable and pthread bridge in tests/audio_rt/bridges/native_shim_bridge.aln.
 
-(import common.driver_common :only
+(import driver_common :only
   (memory-api check-status fill-f32! finite-f32-bits? with-scratch free-all! write-fields!
    copy-u64-fields! ca-buffer! ca-buffer-list! fields-match?))
 

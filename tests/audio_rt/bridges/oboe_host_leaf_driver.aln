@@ -1,7 +1,7 @@
 ;;; Differential driver for the linked production leaves. Reference decisions come from
 ;;; the comparator and stream lifecycle before the C++ migration.
 
-(import common.driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? assert-cases def-indexed-cases))
+(import driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? assert-cases def-indexed-cases))
 
 (extern-c config-ok "adsp_s_oboe_config_ok" ((cap i64) (ch i64)) -> i64)
 (extern-c validate "adsp_s_sh_aa_validate_cb" ((n i64) (cap i64) (addr i64)) -> i64)

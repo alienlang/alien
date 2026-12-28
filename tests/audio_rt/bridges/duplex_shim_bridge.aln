@@ -4,7 +4,7 @@
 ;;; stay in audio_test_cb_s.aln, and cross-thread words go through the Typed
 ;;; Alien-S atomics. The W9 vtable calls the linked kernel through its C ABI.
 
-(import common.driver_common :only
+(import driver_common :only
   (memory-api pthread-api mock-kernel-forwarders define-linked-vtable kernel-vtable! slot! start-thread
    join-thread start-owned-thread stop-owned-thread atomic-context-api def-c-fixture kernel-callback
    with-scratch))

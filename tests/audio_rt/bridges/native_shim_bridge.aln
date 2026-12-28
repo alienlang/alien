@@ -4,7 +4,7 @@
 ;;; audio_test_cb_s.aln, and cross-thread words go through the Typed Alien-S atomics.
 ;;; The runner checks header ABI data and compiles the real gate and swap-rack inlines.
 
-(import common.driver_common :only
+(import driver_common :only
   (memory-api pthread-api mock-kernel-forwarders define-linked-vtable kernel-vtable! slot! signed-u32
    fill-f32! finite-f32-bits? ca-buffer! ca-buffer-list! start-thread join-thread start-owned-thread
    stop-owned-thread write-fields! atomic-context-api def-c-fixture kernel-callback call-cases))

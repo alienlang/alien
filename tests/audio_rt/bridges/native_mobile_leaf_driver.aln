@@ -1,7 +1,7 @@
 ;;; Direct C-ABI tests of the mobile shim leaves, linked by native_shim_test.aln.
 ;;; Byte offsets are pinned against the C structs by the production shims.
 
-(import common.driver_common :only (memory-api check-status with-scratch fields-match? write-fields!))
+(import driver_common :only (memory-api check-status with-scratch fields-match? write-fields!))
 
 (memory-api alloc release compare)
 

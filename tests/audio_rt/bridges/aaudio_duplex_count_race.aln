@@ -1,7 +1,7 @@
 ;;; Two-thread writer for the AAudio duplex counters. It is built as a --lib object, so the
 ;;; workers can run on foreign pthreads, and it links to the same leaf object as the parity driver.
 
-(import common.driver_common :only (memory-api pthread-api aa-duplex-counters-api with-scratch join-thread))
+(import driver_common :only (memory-api pthread-api aa-duplex-counters-api with-scratch join-thread))
 
 (memory-api c-calloc c-free)
 (pthread-api c-create c-join)

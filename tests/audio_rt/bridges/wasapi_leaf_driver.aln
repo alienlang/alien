@@ -3,7 +3,7 @@
 ;;; 32-bit FNV-1a hash per section. `tests/audio_rt/windows/wasapi_leaf_s_test.aln` links this object with the real C
 ;;; shim and compares the output with hashes recorded from the C-only shim that the Typed Alien-S leaves replaced.
 
-(import common.driver_common :only (memory-api write-fields! kernel-callback call-cases))
+(import driver_common :only (memory-api write-fields! kernel-callback call-cases))
 
 (memory-api c-calloc c-free)
 (extern-c c-init "adsp_wasapi_init"

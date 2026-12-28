@@ -2,7 +2,7 @@
 ;;; All SDK and engine callbacks use the public C ABI. The adapter is built unchanged.
 
 (import bridges.leaf_abi :as abi)
-(import common.driver_common :only (memory-api))
+(import driver_common :only (memory-api))
 
 (memory-api c-calloc c-free)
 (extern-c c-abort "abort" () -> void)

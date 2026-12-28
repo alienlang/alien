@@ -5,7 +5,7 @@
 
   (import sh :as sh)
   (import str :as s)
-  (import bridges.shim_test_support :only (host-alien-target))
+  (import bridges.leaf_suite_helpers :only (host-alien-target))
 
   ;; The probe receives a target address and a pointer to saved native arguments.
   ;; Replay through volatile registers so lh_call observes clobbers from the target itself.

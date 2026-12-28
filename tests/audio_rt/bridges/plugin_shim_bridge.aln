@@ -5,7 +5,7 @@
 ;;; offsets, and the AUv3 static-inline lifecycle thunks.
 
 (import bridges.leaf_abi :as abi)
-(import common.driver_common :only (memory-api pthread-api signed-u32 start-thread join-thread def-c-fixture))
+(import driver_common :only (memory-api pthread-api signed-u32 start-thread join-thread def-c-fixture))
 
 (memory-api c-calloc c-free)
 (pthread-api c-create c-join)

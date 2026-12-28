@@ -1,6 +1,6 @@
 ;;; Compare the live C-ABI leaves with the pre-migration callback rules.
 
-(import common.driver_common :only (memory-api lcg32 ca-buffer! with-scratch))
+(import driver_common :only (memory-api lcg32 ca-buffer! with-scratch))
 
 (memory-api alloc release compare)
 (extern-c dims "adsp_s_cad_dims" ((cap i64) (far i64) (spk i64) (send i64)) -> i64)

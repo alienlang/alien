@@ -5,7 +5,7 @@
 ;;; Guard words surround every object a leaf receives, and every case checks all of them.
 
 (import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
-(import common.driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? write-fields! fields-match? def-indexed-cases with-scratch))
+(import driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? write-fields! fields-match? def-indexed-cases with-scratch))
 
 (memory-api alloc release)
 (extern-c extra-n "guard_adsp_s_cac_extra_n" ((ctx c-ptr)) -> i64)
