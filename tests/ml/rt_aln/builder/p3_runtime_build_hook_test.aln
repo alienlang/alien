@@ -487,8 +487,12 @@
   (check "legacy-only tree is rejected with a missing entry-point diagnostic"
     (let ((r (rb/build-daemon root nil))) (and (eq (car r) 'err) (s/contains (cdr r) "missing Pure Alien entry point"))))
   (production-fixtures root)
-  (let* ((daemon (path! (rb/build-daemon root nil))) (so (path! (rb/build-shared root)))
-         (build-dir (sh/path-join root "ext/ml/build")))
+  (let* ((daemon (path! (rb/build-daemon root nil))) (build-dir (sh/path-join root "ext/ml/build"))
+         (so (sh/path-join build-dir "libalien_ml_rt.so")))
+    (check "single-artifact CLI honors --repo and --out for the shared bridge"
+      (and (equal (run! (builder-cli (list "--repo" root "--out" so "--kind" "shared")))
+                  (cat "[PASS] runtime build: " so "\n"))
+           (sh/file-p so) (equal (path! (rb/build-shared root)) so)))
     (check "daemon executes production PagedAttention PTX emission with topic-folder imports"
       (equal (run! (list daemon)) "A!\n"))
     (check "daemon and shared outputs are canonical"

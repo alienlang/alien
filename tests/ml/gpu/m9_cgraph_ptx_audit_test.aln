@@ -135,11 +135,10 @@
          (_ra (if (eq (car ra) 'no-sanitizer) t (assert-ok "build ASan+UBSan alien-ml-rt" ra)))
          (san (eq (car ra) 'ok))
          (rt-bin (if san
-                   asan-bin
+                   (cdr ra)
                    (let* ((plain-bin (sh/path-join tmpdir "alien-ml-rt"))
-                          (_p (print (cat "[SKIP] ASan/UBSan daemon (using a plain build): " (str (cdr ra)))))
-                          (_b (assert-ok "build plain alien-ml-rt" (rt/rt-build-daemon plain-bin nil))))
-                     plain-bin))))
+                          (_p (print (cat "[SKIP] ASan/UBSan daemon (using a plain build): " (str (cdr ra))))))
+                     (assert-ok "build plain alien-ml-rt" (rt/rt-build-daemon plain-bin nil))))))
     (list (build-launcher! tmpdir "mock_launcher" rt-bin cuda-so cublas-so (list (cons "ALIEN_ML_PLAN_CGRAPH" "0")))
           (build-launcher! tmpdir "mock_launcher_plan_cgraph" rt-bin cuda-so cublas-so
                            (list (cons "ALIEN_ML_PLAN_CGRAPH" "1")))

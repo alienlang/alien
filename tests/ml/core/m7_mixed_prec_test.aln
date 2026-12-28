@@ -1127,13 +1127,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Builds both sides of the dynamically loaded ABI with sanitizers when ALIEN_ML_TEST_SAN_CC is set.
-(def- build-test-daemon! ((rt-bin str)) -> any (!fs !fs-ro !exec)
+(def- build-test-daemon! ((rt-bin str)) -> str (!fs !fs-ro !exec)
   (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
     (if (and (stringp cc) (fx> (len cc) 0))
-      (let* ((w2f (rb/w2-leaf-flags "." (sh/dirname rt-bin)))
-             (res (sh/exec-cmd (append (mock-build-flags) (list "ext/ml/alien_ml_rt.c") w2f
-                                       (list "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
-        (assert-true (cat "build sanitized alien-ml-rt failed: " (at res 2)) (fx= (at res 0) 0)))
+      (progn (let* ((w2f (rb/w2-leaf-flags "." (sh/dirname rt-bin)))
+                    (res (sh/exec-cmd (append (mock-build-flags) (list "ext/ml/alien_ml_rt.c") w2f
+                                              (list "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
+               (assert-true (cat "build sanitized alien-ml-rt failed: " (at res 2)) (fx= (at res 0) 0)))
+             rt-bin)
       (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))))
 
 ;; Builds alien-ml-rt into a temp directory and runs all 5 Milestone M7a mixed-precision gates.
@@ -1141,7 +1142,7 @@
   (sh/with-temp-dir "alien_m7_mp_"
     (lambda (tmpdir)
       (let* ((rt-bin (sh/path-join tmpdir "alien-ml-rt"))
-             (_b (build-test-daemon! rt-bin))
+             (rt-bin (build-test-daemon! rt-bin))
              (sess (assert-ok "start cpu alien-ml-rt" (rt/rt-start rt-bin "cpu")))
              (tr (xa-try
                    (lambda ()

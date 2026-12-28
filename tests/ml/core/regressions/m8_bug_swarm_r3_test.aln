@@ -240,7 +240,7 @@
   (let* ((tmp-dir (cat "/tmp/alien_ml_bug_r3_" (sh/rand-hex 6)))
          (_mk (assert-true "mkdir tmp-dir" (sh/mkdir-p tmp-dir)))
          (rt-bin (sh/path-join tmp-dir "alien-ml-rt"))
-         (_bld (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
+         (rt-bin (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))
          (sess (assert-ok "start alien-ml-rt" (rt/rt-start rt-bin "cpu")))
          (h0 (rt-live-handles sess)))
 
