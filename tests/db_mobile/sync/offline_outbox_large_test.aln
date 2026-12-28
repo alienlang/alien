@@ -10,14 +10,22 @@
 (def- body-at ((raw str) (from i64)) -> str (sub raw (fx+ from 20) (fx- (len raw) 4)))
 (def- canonical? ((base str) (raw str) (opcode i64)) -> bool
   (equal raw (cat base (f/ok (adml/adml-frame-encode "ADML0001" opcode 1 (body-at raw (len base)))))))
+;; Check queued operation, own register write, or remote register write without keeping all three live together.
+(def- rt-op ((st f/St) (base str) (g str) (text str)) -> bool
+  (let* ((op (f/enq st "a,\"p\":\"" "k" g -8 text)) (delta (mo/mo-take-unflushed op))
+         (packed (f/restart (f/compact op "ADML0002") "ADML0002")))
+    (and (canonical? base (f/wal op) 1) (equal (cdr delta) (f/wal op))
+         (f/same mo/mo-pending-ops (f/again op) op) (f/same mo/mo-pending-ops packed op))))
+(def- rt-own ((st f/St) (base str) (g str) (text str)) -> bool
+  (let ((own (f/lww st g text 1798402021000)))
+    (and (canonical? base (f/wal own) 1) (f/same mo/mo-get-lww (f/again own) own g))))
+(def- rt-far ((st f/St) (base str) (g str) (text str)) -> bool
+  (let ((far (f/remote st g (f/stamp 5) text 9 10)))
+    (and (canonical? base (f/wal far) 3) (f/same mo/mo-get-lww (f/again far) far g))))
 ;; Queued operations and both kinds of register write, whose text imitates the envelope around it.
 (def- round-trip ((text str)) -> bool
-  (let* ((st (f/fresh)) (base (f/wal st)) (g ",\"h\":1,\"v\":\"") (op (f/enq st "a,\"p\":\"" "k" g -8 text))
-         (own (f/lww st g text 1798402021000)) (far (f/remote st g (f/stamp 5) text 9 10)) (delta (mo/mo-take-unflushed op))
-         (packed (f/restart (f/compact op "ADML0002") "ADML0002")))
-    (and (canonical? base (f/wal op) 1) (canonical? base (f/wal own) 1) (canonical? base (f/wal far) 3)
-         (equal (cdr delta) (f/wal op)) (f/same mo/mo-pending-ops (f/again op) op) (f/same mo/mo-pending-ops packed op)
-         (f/same mo/mo-get-lww (f/again own) own g) (f/same mo/mo-get-lww (f/again far) far g))))
+  (let* ((st (f/fresh)) (base (f/wal st)) (g ",\"h\":1,\"v\":\""))
+    (and (rt-op st base g text) (rt-own st base g text) (rt-far st base g text))))
 ;; Plain, fully escaped and adversarial text on both sides of the 64 KiB record limit.
 (def- round-trips () -> bool
   (f/each round-trip (f/copies 65 65400) (f/copies 65 65536) (f/copies 1 11000) (cat (f/copies 34 40000) "\",\"h\":5}")
@@ -79,18 +87,24 @@
       (t (lww-with ",\"v\":\"\"" x "")) (t (lww-with "" x ",\"v\":\"\"")) (t (lww-with "" x ",\"z\":0"))
       (t (lww-with "" (cat x "\\") "")) (t (lww-with "" (cat x bad) "")) (t (lww-with "" x ","))
       (t (cat "{\"t\":\"max\",\"k\":\"k\",\"v\":{\"z\":1,\"p\":\"" x "\"}}")))))
-;; Replace a nearly full log of large registers by checkpoint and recovery, n times over.
-(def- generations ((n i64)) -> bool (or (fx= n 0)
-      (let* ((v (f/copies 65 2500000)) (w (f/copies 1 400000)) (st (f/lww (f/fresh) "a" v 100))
-             (b (f/lww (f/lww st "b" v 100) "b" w 100)) (full (f/lww (f/lww b "b" v 100) "b" w 100))
-             (again (f/restart (f/compact full "ADML0002") "ADML0002")))
-        (and (f/same mo/mobileoutbox-lww again full) (generations (fx- n 1))))))
+;; One checkpoint-and-recovery cycle over large registers.
+(def- gen-once () -> bool
+  (let* ((v (f/copies 65 2500000)) (w (f/copies 1 400000)) (st (f/lww (f/fresh) "a" v 100))
+         (b (f/lww (f/lww st "b" v 100) "b" w 100)) (full (f/lww (f/lww b "b" v 100) "b" w 100))
+         (again (f/restart (f/compact full "ADML0002") "ADML0002")))
+    (f/same mo/mobileoutbox-lww again full)))
+;; Replace a nearly full log of large registers by checkpoint and recovery, n times over (tail-recursive).
+(def- generations ((n i64)) -> bool (cond ((fx= n 0) t) ((not (gen-once)) nil) (t (generations (fx- n 1)))))
+;; Build the escaped-names state so temporary large strings and intermediates drop before recovery.
+(def- escaped-build () -> f/St
+  (let* ((k (f/copies 92 30)) (g (f/copies 107 20000)) (v (f/copies 65 3000000)) (p (f/copies 1 557000))
+         (own (f/lww (f/lww (f/lww (f/fresh) k v 100) g v 100) k v 101)))
+    (f/enq own (f/copies 34 128) "k" "g" 1 p)))
 ;; Short names made of escapes beside large text: 30 backslashes with 3 MB, a 20,000-byte key, and
 ;; 128 quotes with 557,000 control bytes.
 (def- escaped-names () -> bool
-  (let* ((k (f/copies 92 30)) (g (f/copies 107 20000)) (v (f/copies 65 3000000)) (p (f/copies 1 557000)) (st (f/fresh))
-         (own (f/lww (f/lww (f/lww st k v 100) g v 100) k v 101)) (full (f/enq own (f/copies 34 128) "k" "g" 1 p))
-         (again (f/again full))) (and (f/same mo/mobileoutbox-lww again full) (f/same mo/mo-pending-ops again full))))
+  (let* ((full (escaped-build)) (again (f/again full)))
+    (and (f/same mo/mobileoutbox-lww again full) (f/same mo/mo-pending-ops again full))))
 ;; The runner checks the printed result, not just the process exit code.
 (def main () -> i64 (cond ((not (generations 3)) 1) ((not (round-trips)) 2) ((not (malformed)) 3) ((not (malformed-keys)) 4)
         ((not (exact-texts)) 5) ((not (r/explicit-batch)) 6) ((not (r/generated-batch)) 7) ((not (escaped-names)) 8) (t 0)))

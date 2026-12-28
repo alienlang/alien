@@ -208,25 +208,43 @@
     ((res/Ok r) (let ((c (sy/sync-resp-status-code (sy/syncresp-status r)))) (if (fx= c 0) 0 (fx+ 1000 c))))
     ((res/Err _) -1)))
 
+;; Result of one side's OP-SYNC-STEP inside drive so the prior CoreState and Msg drop before the other side runs.
+(struct StepRes (ok bool) (p Peer) (kind i64) (wire str) (best i64) (err i64))
+
+;; Answer request `wire` on b, validate and append its staged frame, and release rb before a runs.
+(def- step-b ((b Peer) (wire str) (pt i64) (rows i64) (best i64)) -> StepRes
+  (let ((rb (step-op (peer-st b) 0 wire pt rows)))
+    (if (not (f/ok-p (cdr rb)))
+      (make-stepres nil b 0 "" best (pr/msg-code (cdr rb)))
+      (let* ((answer (f/item-bytes (cdr rb) 0))
+             (b1 (take-step b (car rb) (cdr rb) answer (resp-size answer))))
+        (make-stepres t b1 0 answer (larger (cdr rb) best) 0)))))
+
+;; Apply `answer` on a, validate and append its staged frame, and return the next request.
+(def- step-a ((a Peer) (answer str) (pt i64) (rows i64) (best i64)) -> StepRes
+  (let ((ra (step-op (peer-st a) 1 answer pt rows)))
+    (if (not (f/ok-p (cdr ra)))
+      (let ((st (answer-status answer)))
+        (make-stepres nil (with-state a (car ra)) 0 "" best (if (fx> st 0) st (pr/msg-code (cdr ra)))))
+      (let ((next (f/item-bytes (cdr ra) 1)))
+        (make-stepres t (take-step a (car ra) (cdr ra) next (req-size next)) (f/item-int (cdr ra) 0) next
+                      (larger (cdr ra) best) 0)))))
+
 ;; Deliver request `wire` to b, then its answer to a, until a's pass is done or `limit` round trips are used. The pass is
 ;; not done when a step fails, so a page that a receiver cannot store ends the run here.
 (def- drive ((a Peer) (b Peer) (kind i64) (wire str) (pt i64) (rows i64) (limit i64) (msgs i64) (bytes i64) (best i64)
               (dig str)) -> Run
   (if (or (not (fx= kind 1)) (fx<= limit 0))
     (make-run a b msgs bytes (fx= kind 2) 0 best dig)
-    (let ((rb (step-op (peer-st b) 0 wire pt rows)))
-      (if (not (f/ok-p (cdr rb)))
-        (make-run a b msgs bytes nil (pr/msg-code (cdr rb)) best dig)
-        (let* ((answer (f/item-bytes (cdr rb) 0))
-               (b1 (take-step b (car rb) (cdr rb) answer (resp-size answer)))
-               (ra (step-op (peer-st a) 1 answer pt rows)))
-          (if (not (f/ok-p (cdr ra)))
-            (make-run (with-state a (car ra)) b1 (fx+ msgs 1) bytes nil
-                      (let ((st (answer-status answer))) (if (fx> st 0) st (pr/msg-code (cdr ra)))) best dig)
-            (let ((next (f/item-bytes (cdr ra) 1)))
-              (drive (take-step a (car ra) (cdr ra) next (req-size next)) b1 (f/item-int (cdr ra) 0) next pt rows
-                     (fx- limit 1) (fx+ msgs 2) (fx+ bytes (fx+ (len wire) (len answer)))
-                     (larger (cdr ra) (larger (cdr rb) best)) (sha256 (cat dig wire answer))))))))))
+    (let ((sb (step-b b wire pt rows best)))
+      (if (not (stepres-ok sb))
+        (make-run a b msgs bytes nil (stepres-err sb) best dig)
+        (let ((sa (step-a a (stepres-wire sb) pt rows (stepres-best sb))))
+          (if (not (stepres-ok sa))
+            (make-run (stepres-p sa) (stepres-p sb) (fx+ msgs 1) bytes nil (stepres-err sa) best dig)
+            (drive (stepres-p sa) (stepres-p sb) (stepres-kind sa) (stepres-wire sa) pt rows (fx- limit 1)
+                   (fx+ msgs 2) (fx+ bytes (fx+ (len wire) (len (stepres-wire sb)))) (stepres-best sa)
+                   (sha256 (cat dig wire (stepres-wire sb))))))))))
 
 ;; Replace the engine state of a peer.
 (def- with-state ((p Peer) (st core/CoreState)) -> Peer (make-peer st (peer-gen p) (peer-man p) (peer-closed p) (peer-log p)))
@@ -368,9 +386,9 @@
 (def- growing-joins () -> bool
   (let* ((tables (text-table 1 100000))
          (r (sync (push-halves (new-peer 1 tables) 20 40 2 36000) (push-halves (new-peer 2 tables) 20 40 3 36000) 1 5000 10000
-                  20)))
-    (and (converged "rows that grow in the join" r 12 1 1 40)
-         (text-len "half of a survives" (run-b r) 9 1 36000) (text-len "half of b survives" (run-a r) 9 2 36000))))
+                  20))
+         (ok (and (text-len "half of a survives" (run-b r) 9 1 36000) (text-len "half of b survives" (run-a r) 9 2 36000))))
+    (and ok (converged "rows that grow in the join" r 12 1 1 40))))
 
 ;; Joined rows so large that one frame holds a single one, and leaves no room for a second in the answer's step. This is
 ;; the slowest case with both sides sending: one key per round trip, plus root, key and final root round trips.
@@ -652,10 +670,11 @@
          (ordinary-same "integer pages" (run-msgs r) (run-bytes r) want-msgs want-bytes
                         (short-digest (run-digest r)) want))))
 
-;; Scenarios that fit a 256 MiB Wasm instance together; 0 iff all pass.
+;; Scenarios that fit a 256 MiB Wasm instance together; 0 iff all pass. Ordinary runs first to avoid Wasm32 heap doubling.
 (def main () -> i64
-  (if (and (tight-admission t) (tight-admission nil) (one-sided 1 t) (growing-joins)
-           (ordinary "ordinary cell rows" 1 256 1074 724805 25669851029075470)) 0 1))
+  (if (and (ordinary "ordinary cell rows" 1 256 1074 724805 25669851029075470) (tight-admission t) (tight-admission nil)
+           (one-sided 1 t) (growing-joins))
+    0 1))
 
 ;; Exercise the receiving heap limit in both roles.
 (def main-heap () -> i64 (if (and (tight-admission t) (tight-admission nil)) 0 1))

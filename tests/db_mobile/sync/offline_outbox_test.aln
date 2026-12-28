@@ -132,24 +132,38 @@
 ;; Counter and register keys in bytewise order: upper case, shorter prefix, then non-ASCII.
 (def- sorted-keys () -> (list str) (list "B" "a" "aa" "b" "c" "d" "e" (f/accent)))
 ;; Value sizes depend only on the key. Alternating large sizes make greedy packing order sensitive.
-(def- value-for ((k str)) -> str
-  (cond ((or (equal k "a") (equal k "b")) (f/copies 1 360000)) ((or (equal k "aa") (equal k "c")) (f/copies 1 200000)) (t k)))
+(def- value-for ((k str) (big str) (mid str)) -> str
+  (cond ((or (equal k "a") (equal k "b")) big) ((or (equal k "aa") (equal k "c")) mid) (t k)))
 ;; Remote stamps below `now` make the clock and merge count independent of delivery order.
-(def- insert-all ((st f/St) (ks (list str))) -> f/St (if (null ks) st
-    (let* ((k (car ks)) (a (f/remote st k (f/stamp 5) (value-for k) 1000 10))
-           (name (if (equal k "d") (cat k (f/copies 1 100000)) k)) (b (f/bump a name 7))) (insert-all b (cdr ks)))))
+(def- insert-all ((st f/St) (ks (list str)) (big str) (mid str) (dname str)) -> f/St
+  (if (null ks) st
+    (let* ((k (car ks)) (a (f/remote st k (f/stamp 5) (value-for k big mid) 1000 10))
+           (b (f/bump a (if (equal k "d") dname k) 7)))
+      (insert-all b (cdr ks) big mid dname))))
 ;; Each needle must start after the previous one; prefixes omit closing quotes so the long counter key matches.
 (def- in-order? ((raw str) (needles (list str)) (from i64)) -> bool
   (or (null needles) (let ((i (string-find raw (car needles) from))) (and (fx>= i 0) (in-order? raw (cdr needles) (fx+ i 1))))))
 (def- prefixes ((tag str) (ks (list str))) -> (list str)
   (if (null ks) nil (cons (cat "{\"t\":\"" tag "\",\"k\":\"" (car ks)) (prefixes tag (cdr ks)))))
+;; Build and compact the forward order, returning (byte-len . sha256) so large WAL snapshots are not pinned together.
+(def- det-sig ((big str) (mid str) (dname str)) -> (pair i64 str)
+  (let* ((x (f/compact (insert-all (f/fresh) (sorted-keys) big mid dname) "ADML0002")) (raw (f/wal x))
+         (ok (and (fx= (mo/mobileoutbox-next-lsn x) 4)
+                  (in-order? raw (append (prefixes "ctr" (sorted-keys)) (prefixes "reg" (sorted-keys))) 0))))
+    (if ok (cons (len raw) (sha256 raw)) (cons -1 ""))))
+;; Verify reversed insertion order plus restart and double-compaction match the forward checkpoint length and SHA-256.
+(def- det-rest ((sig (pair i64 str)) (big str) (mid str) (dname str)) -> bool
+  (let* ((y (f/compact (insert-all (f/fresh) (reverse (sorted-keys)) big mid dname) "ADML0002")) (ry (f/wal y))
+         (ok-y (and (fx= (mo/mobileoutbox-next-lsn y) 4) (fx= (len ry) (car sig)) (equal (sha256 ry) (cdr sig)))))
+    (and ok-y
+         (let* ((again (f/compact (f/compact (f/restart y "ADML0002") "ADML0003") "ADML0002")) (ra (f/wal again)))
+           (and (fx= (mo/mobileoutbox-next-lsn again) 4) (fx= (len ra) (car sig)) (equal (sha256 ra) (cdr sig)))))))
 ;; Equal content gives equal checkpoint bytes and LSN, whatever the history or the process hash seed.
-(def- deterministic () -> bool (let* ((x (f/compact (insert-all (f/fresh) (sorted-keys)) "ADML0002"))
-         (y (f/compact (insert-all (f/fresh) (reverse (sorted-keys))) "ADML0002"))
-         (again (f/compact (f/compact (f/restart y "ADML0002") "ADML0003") "ADML0002")) (raw (f/wal x)))
-    (and (equal raw (f/wal y)) (equal raw (f/wal again)) (fx= (mo/mobileoutbox-next-lsn x) 4) (fx= (mo/mobileoutbox-next-lsn y) 4)
-         (fx= (mo/mobileoutbox-next-lsn again) 4)
-         (in-order? raw (append (prefixes "ctr" (sorted-keys)) (prefixes "reg" (sorted-keys))) 0))))
+(def- deterministic () -> bool
+  (let* ((big (f/copies 1 360000)) (mid (f/copies 1 200000)) (dname (cat "d" (f/copies 1 100000)))
+         (sig (det-sig big mid dname)))
+    (and (fx> (car sig) 0) (det-rest sig big mid dname))))
 ;; The runner checks the printed result, not just the process exit code. Code 8 was never a group here.
-(def main () -> i64 (f/groups (1 clocks) (2 levels) (3 collisions) (4 durability) (5 malformed) (6 bounds) (7 ceiling) (9 names)
-    (10 generated) (11 strict) (12 injective) (13 deterministic)))
+;; Deterministic runs first so its checkpoints do not sit above ceiling's warm Wasm32 old-space high-water.
+(def main () -> i64 (f/groups (13 deterministic) (1 clocks) (2 levels) (3 collisions) (4 durability) (5 malformed) (6 bounds)
+    (7 ceiling) (9 names) (10 generated) (11 strict) (12 injective)))
