@@ -1,0 +1,547 @@
+;;; tests/stdlib/checked/xml_checked_test.aln -- checked XML 1.0 validator and encoder: exact error
+;;; codes, limits, hostile input, slice bounds and differential parity with lib/data/xml.aln
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import data.xml :as xml)
+(import result :as res)
+(import xml_checked :as xc)
+
+;; Copy a string's raw bytes into a vector, last byte first.
+(def- to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< i 0) dst (to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+
+;; Preserve fixture bytes, including NUL and malformed UTF-8.
+(def- to-u8 ((s str)) -> u8-vec
+  (to-u8-loop s (fx- (len s) 1) (u8-vec-make (len s) 0)))
+
+;; Append buf[i..end) to a string builder.
+(def- to-str-loop ((buf u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end) (strbuf-to-str sb) (to-str-loop buf (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref buf i)))))
+
+;; Read encoded bytes back as a string.
+(def- to-str ((buf u8-vec) (i i64) (end i64)) -> str
+  (to-str-loop buf i end (strbuf-new (fx- end i))))
+
+;; Repeat a fixture fragment with logarithmic construction depth.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+    (t (let ((half (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+
+;; One raw byte as a string.
+(def- b1 ((b i64)) -> str (bytes-byte b))
+
+;; Three raw bytes as a string.
+(def- b3 ((a i64) (b i64) (c i64)) -> str (cat (b1 a) (b1 b) (b1 c)))
+
+;; Encode any scalar as UTF-8, including surrogates and values above 10FFFF that must be refused.
+(def- utf8 ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (b1 cp))
+    ((fx< cp 2048) (cat (b1 (fx+ 192 (fxshr cp 6))) (b1 (fx+ 128 (fxand cp 63)))))
+    ((fx< cp 65536) (b3 (fx+ 224 (fxshr cp 12)) (fx+ 128 (fxand (fxshr cp 6) 63)) (fx+ 128 (fxand cp 63))))
+    (t (cat (b1 (fx+ 240 (fxshr cp 18)))
+            (b3 (fx+ 128 (fxand (fxshr cp 12) 63)) (fx+ 128 (fxand (fxshr cp 6) 63)) (fx+ 128 (fxand cp 63)))))))
+
+;; Validate a whole string with explicit limits.
+(def- run ((s str) (depth i64) (attrs i64) (nodes i64) (name i64)) -> i64
+  (xc/xml-validate-doc (to-u8 s) 0 (len s) depth attrs nodes name))
+
+;; Validate at the hard ceilings, which match data.xml's defaults.
+(def- check ((s str)) -> i64 (run s 256 256 500000 65536))
+
+;; True iff the DOM parser accepts the string under the given limits.
+(def- dom-ok? ((s str) (depth i64) (attrs i64) (nodes i64)) -> bool
+  (res/ok-p (xml/xml-parse-opts s (xml/xml-opts 67108864 depth nodes attrs t t t))))
+
+;; Both parsers must reach the same verdict at the hard ceilings.
+(def- agree? ((s str)) -> bool
+  (let ((ok (fx= (check s) (len s))) (dom (dom-ok? s 256 256 500000)))
+    (if (and ok (fx> (len s) 0)) dom (not dom))))
+
+;; Every row must fail with its exact code, and data.xml must refuse the same bytes.
+(def- all-fail? ((rows (list (pair str i64)))) -> bool
+  (cond
+    ((null rows) t)
+    ((not (fx= (check (car (car rows))) (cdr (car rows))))
+     (error (cat "expected " (str (cdr (car rows))) " got " (str (check (car (car rows)))) " for: " (car (car rows)))))
+    ((not (agree? (car (car rows)))) (error (cat "data.xml accepts: " (car (car rows)))))
+    (t (all-fail? (cdr rows)))))
+
+;; The eight result slots of a work vector as one comparable list.
+(def- slot-list ((w &i64-vec)) -> (list i64)
+  (list (i64-vec-ref w 0) (i64-vec-ref w 1) (i64-vec-ref w 2) (i64-vec-ref w 3) (i64-vec-ref w 4) (i64-vec-ref w 5) (i64-vec-ref w 6) (i64-vec-ref w 7)))
+
+;; Slot values of s after `before` has left its counters, frames and names in the work vector.
+(def- slots-after ((before str) (s str) (depth i64) (attrs i64) (nodes i64) (name i64)) -> (list i64)
+  (let* (((w0 !i64-vec) (xc/xml-validate-doc-into (to-u8 before) 0 (len before) depth attrs 500000 65536 (xc/xml-work-new depth attrs)))
+         ((w !i64-vec) (xc/xml-validate-doc-into (to-u8 s) 0 (len s) depth attrs nodes name w0)))
+    (slot-list w)))
+
+;; Slot values must not depend on what the work vector held before.
+(def- slots-with ((s str) (depth i64) (attrs i64) (nodes i64) (name i64)) -> (list i64)
+  (let ((a (slots-after "<w><x p='' q=''><y><z/></y></x></w>" s depth attrs nodes name)) (b (slots-after "" s depth attrs nodes name))) (if (equal a b) a nil)))
+
+;; Slot values at the hard ceilings.
+(def- slots ((s str)) -> (list i64) (slots-with s 256 256 500000 65536))
+
+;; True iff s fails with this code at this offset and every success slot is cleared.
+(def- fails-at? ((s str) (depth i64) (attrs i64) (nodes i64) (name i64) (code i64) (at-byte i64)) -> bool
+  (or (equal (slots-with s depth attrs nodes name) (list code at-byte -1 -1 -1 -1 -1 -1))
+      (error (cat "expected " (str code) " at " (str at-byte) ", got " (str (slots-with s depth attrs nodes name)) " for: " s))))
+
+;; Each limit must be exact in both parsers: the measured use passes and one less fails.
+(def- exact-limits? ((s str)) -> bool
+  (let* ((buf (to-u8 s)) (n (len s))
+         ((w !i64-vec) (xc/xml-validate-doc-into buf 0 n 256 256 500000 65536 (xc/xml-work-new 256 256)))
+         (rc (xc/xml-work-rc w)) (stop (i64-vec-ref w 1)) (nodes (i64-vec-ref w 2)) (deep (i64-vec-ref w 3)))
+    (and (fx= rc n) (fx= stop n)
+      (fx= (run s deep 256 nodes 65536) n) (dom-ok? s deep 256 nodes)
+      (or (fx= nodes 1) (fx= (run s deep 256 (fx- nodes 1) 65536) -17))
+      (not (dom-ok? s deep 256 (fx- nodes 1)))
+      (or (fx= deep 1) (fx= (run s (fx- deep 1) 256 nodes 65536) -15))
+      (not (dom-ok? s (fx- deep 1) 256 nodes)))))
+
+;; Every fixture must pass, and its node and depth budgets must be exact.
+(def- all-pass? ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (check (car xs)) (len (car xs)))) (error (cat "rejected " (str (check (car xs))) ": " (car xs))))
+    ((not (exact-limits? (car xs))) (error (cat "limits differ: " (car xs))))
+    (t (all-pass? (cdr xs)))))
+
+;; A document that reaches every construct, used for mutation and slicing.
+(def- rich () -> str
+  (cat (b3 239 187 191) "<?xml version='1.0' encoding=\"UTF-8\" standalone='yes'?>\n<!-- a-b --><?p q?r?>\n"
+    (cat "<r:a x=\"1&lt;'\" y = '&#65;\"&#x1F642;'>t&amp;&gt;&quot;&apos;]] " (utf8 233) "<b/><c ></c >\n<![CDATA[<&]] >]]><!--z--><d e=''/></r:a>\n<?t?><!---->")))
+
+;; Accept well-formed documents, including every optional part and legal edge spelling.
+(def- test-accept () -> bool
+  (all-pass?
+    (list "<a/>" "<a />" "<a></a>" "<a></a \n>" " \t\r\n<a/> \t\r\n" "<_/>" "<:a/>" "<a.b-c_d:1/>" (rich)
+      "<a x='1'/>" "<a x=\"1\"\n\ty\r=\r'2' ></a>" "<a x='>'/>" "<a x='\"' y=\"'\"/>" "<a x=']]>'/>" "<a x='\t\r\n'/>"
+      "<a x='1' X='2' xx='3'/>" "<a>text</a>" "<a>></a>" "<a>]]</a>" "<a>]></a>" "<a>]] ></a>" "<a>\"'</a>" "<a><b><c/></b><b/></a>"
+      "<a r='' s=''><b r='' s=''><c r='' s=''><d r='' s=''><e r='' s=''/></d></c></b></a>"
+      "<a>&amp;&lt;&gt;&quot;&apos;</a>" "<a>&#9;&#10;&#13;&#32;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;&#1114111;</a>"
+      "<a>&#000000000000000000000000000000065;&#x0000000000000000000000aF;</a>" "<a>&amp;amp;</a>"
+      "<!----><a/>" "<!-- - - --><a/>" "<!--<!DOCTYPE a>&b;<c>--><a/>" "<!-->--><a/>" "<!--->--><a/>" "<a/><!--x-->"
+      "<a><![CDATA[]]></a>" "<a><![CDATA[]]]]></a>" "<a><![CDATA[]]]></a>" "<a><![CDATA[<b>&c;<!DOCTYPE x>-- ]></a>]]></a>"
+      "<a><![CDATA[x]]]]><![CDATA[>]]></a>" "<?p?><a/>" "<?p  ?><a/>" "<?p ??><a/>" "<?p <&--]]>?><a/>" "<a/><?p?>" "<a><?p x?></a>"
+      "<?xml-stylesheet?><a/>" "<?xmlx y?><a/>" "<?xm l?><a/>" "<a><?xmL- ?></a>"
+      "<?xml version='1.0'?><a/>" "<?xml version=\"1.1\"?><a/>" "<?xml version='1.0987'?><a/>" "<?xml\tversion\n=\r'1.0'\t?><a/>"
+      "<?xml version='1.0' encoding='utf-8'?><a/>" "<?xml version='1.0' encoding=\"Utf-8\" ?><a/>" "<?xml version='1.0' standalone='no'?><a/>"
+      "<?xml version='1.0' encoding='UTF-8' standalone=\"yes\"?><a/>" (cat (b3 239 187 191) "<a/>") (cat "<a>" (b3 239 187 191) (b1 127) "</a>")
+      (cat (cat "<" (utf8 233) (utf8 183)) (utf8 65536) "/>") (cat (cat "<a " (utf8 233) "='") (utf8 1114111) "'/>"))))
+
+;; Document type and entity declarations fail before their bodies are read, wherever they appear.
+(def- test-doctype () -> bool
+  (all-fail?
+    (list (cons "<!DOCTYPE a><a/>" -4) (cons "<!DOCTYPE" -4) (cons "<!ENTITY" -4) (cons "<a><!DOCTYPE x" -4) (cons "<a/><!ENTITY x" -4)
+      (cons "<!DOCTYPE a SYSTEM \"file:///etc/passwd\"><a/>" -4)
+      (cons "<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><a>&x;</a>" -4)
+      (cons "<!DOCTYPE a [<!ENTITY % p SYSTEM \"http://example.com/e.dtd\">%p;]><a/>" -4)
+      (cons (cat "<?xml version=\"1.0\"?>\n<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol1 \"" (rep "&lol;" 10)
+                 "\"><!ENTITY lol2 \"" (rep "&lol1;" 10) "\">]>\n<lolz>&lol2;</lolz>") -4)
+      (cons "<!ENTITY x 'y'><a/>" -4) (cons "<a>&lol;</a>" -10) (cons "<a x='&lol;'/>" -10)
+      ;; Near misses are not declarations, but none of them is legal markup either.
+      (cons "<!doctype a><a/>" -5) (cons "<!DOCTYP a><a/>" -5) (cons "<! DOCTYPE a><a/>" -5) (cons "<!ELEMENT a ANY><a/>" -5) (cons "<!><a/>" -5))))
+
+;; Exactly one root, with nothing but comments, instructions and whitespace around it.
+(def- test-root () -> bool
+  (all-fail?
+    (list (cons "" -14) (cons " \r\n\t" -14) (cons "<!--x-->" -14) (cons "<?p?>" -14) (cons "<?xml version='1.0'?>" -14)
+      (cons "text" -14) (cons "x<a/>" -14) (cons "<a/>x" -14) (cons "<a></a>x" -14) (cons "<a/>&amp;" -14) (cons "<a/>&#32;" -14)
+      (cons "<a/><b/>" -14) (cons "<a/><a/>" -14) (cons "<a></a><a>" -14) (cons "<a/> <!--x--> <b/>" -14)
+      (cons "<![CDATA[x]]><a/>" -14) (cons "<a/><![CDATA[]]>" -14) (cons (cat "<a/>" (b1 0)) -14) (cons (cat "<a/>" (b3 239 187 191)) -14))))
+
+;; Names, tags and nesting.
+(def- test-tags () -> bool
+  (all-fail?
+    (list (cons "<" -9) (cons "<a" -9) (cons "<a " -9) (cons "<a/" -9) (cons "<a x='1'" -9) (cons "<a x='1'/" -9) (cons "<a>" -9) (cons "<a>x" -9)
+      (cons "<a></" -9) (cons "<a></a" -9) (cons "<a></a " -9) (cons "<a><b></b>" -9) (cons "<a><b/>" -9) (cons "<a><!--x-->" -9)
+      (cons "< a/>" -5) (cons "<>" -5) (cons "<1/>" -5) (cons "<-a/>" -5) (cons "<.a/>" -5) (cons "<a / >" -5) (cons "<a/x>" -5) (cons "<a/x" -5) (cons "<a//>" -5)
+      (cons "<a<b/>" -5) (cons "<a&b/>" -5) (cons "<a='1'/>" -5) (cons "<a\"/>" -5) (cons "<a x='1'y='2'/>" -5) (cons "<a x='1'z/>" -5)
+      (cons "<a 1='x'/>" -5) (cons "<a ='x'/>" -5) (cons (cat "<" (utf8 183) "a/>") -5) (cons (cat "<a" (b1 1) "/>") -5)
+      (cons "</a>" -8) (cons "</" -8) (cons "<a/></a>" -8) (cons "<a></b>" -8) (cons "<a></A>" -8) (cons "<a></ab>" -8) (cons "<ab></a>" -8)
+      (cons "<ab></ac>" -8) (cons "<a></>" -8) (cons "<a></ a>" -8) (cons "<a></a/>" -8) (cons "<a></a x=''>" -8) (cons "<a><b></a></b>" -8)
+      (cons "<a><b></b></b>" -8) (cons "<a:b></b>" -8) (cons "<a><b></b></a></a>" -8) (cons "<abc></ab" -8))))
+
+;; Attribute syntax, raw markup in values and duplicate names.
+(def- test-attrs () -> bool
+  (and
+    (all-fail?
+      (list (cons "<a x/>" -6) (cons "<a x>" -6) (cons "<a x" -6) (cons "<a x=" -6) (cons "<a x=/>" -6) (cons "<a x=1/>" -6) (cons "<a x y='1'/>" -6)
+        (cons "<a x=='1'/>" -6) (cons "<a x=`1`/>" -6) (cons "<a x='1/>" -6) (cons "<a x='1\"/>" -6) (cons "<a x=\"1'/>" -6) (cons "<a x='" -6)
+        (cons "<a x='<'/>" -6) (cons "<a x=\"1<b>\"/>" -6) (cons "<a x=&quot;1&quot;/>" -6)
+        (cons "<a x='&'/>" -10) (cons "<a x='a & b'/>" -10) (cons "<a x='&amp'/>" -10) (cons "<a x='&#0;'/>" -10) (cons "<a x='&" -10)
+        (cons "<a x='1' x='1'/>" -7) (cons "<a x='1' y='' x=\"2\"/>" -7) (cons "<a xy='1' x='' xy=''/>" -7) (cons (cat "<a " (utf8 233) "='1' " (utf8 233) "='1'></a>") -7)
+        (cons "<a b='' c='' d='' e='' f='' g='' h='' i='' j='' k='' b=''/>" -7) (cons "<a b='' c='' d='' e='' f='' g='' h='' i='' j='' k='' k=''/>" -7)
+        (cons "<a><b x='' x=''/></a>" -7)))
+    ;; Same-length names that a base-257 hash modulo 2^31-1 cannot tell apart.
+    (all-pass? (list "<a jwzpcym='' jxwretl=''/>" "<a x=''><b x=''/><b x=''/></a>"
+                 ;; The first child leaves a sorted record for y just past the second child's two records.
+                 "<a><b p='' q='' y=''/><c x='' y=''/></a>"))
+    (all-fail? (list (cons "<a jwzpcym='' jxwretl='' jwzpcym=''/>" -7)))))
+
+;; Eight blocks chosen by the bits of i: 256 distinct 56-byte names that collide under base 257 modulo 2^31-1.
+(def- blocks ((i i64) (k i64) (acc str)) -> str
+  (if (fx= k 0) acc (blocks (fxshr i 1) (fx- k 1) (cat acc (if (fx= (fxand i 1) 0) "jwzpcym" "jxwretl")))))
+
+;; Name i of a family: mixed lengths with shared prefixes, or colliding names of one length.
+(def- nth-name ((hard bool) (i i64)) -> str
+  (if hard (blocks i 8 "") (cat (rep "a" (fx+ 1 (mod i 5))) (str (/ i 5)))))
+
+;; Write attributes i..n in the order i*step mod n, giving number `again` the name of number `of`.
+(def- attr-run ((hard bool) (i i64) (n i64) (step i64) (of i64) (again i64) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb)
+    (attr-run hard (fx+ i 1) n step of again
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") (nth-name hard (mod (fx* (if (fx= i again) of i) step) n))) "=''"))))
+
+;; Offset of attribute number i in a tag from attr-run: `<a`, then each earlier ` name=''`, then a space.
+(def- attr-at ((hard bool) (n i64) (step i64) (i i64) (acc i64)) -> i64
+  (if (fx= i 0) (fx+ acc 3) (attr-at hard n step (fx- i 1) (fx+ acc (fx+ 4 (len (nth-name hard (mod (fx* (fx- i 1) step) n))))))))
+
+;; A tag whose attribute `again` repeats attribute `of` must fail exactly at the repeat.
+(def- repeat-found? ((hard bool) (n i64) (step i64) (of i64) (again i64)) -> bool
+  (let ((s (cat "<a" (attr-run hard 0 n step of again (strbuf-new 64)) "/>")))
+    (and (fails-at? s 1 n (fx+ n 1) 65536 -7 (attr-at hard n step again 0)) (agree? s))))
+
+;; Try every (original, repeat) pair.
+(def- all-repeats? ((hard bool) (n i64) (step i64) (of i64) (again i64)) -> bool
+  (cond
+    ((fx>= of (fx- n 1)) t)
+    ((fx>= again n) (all-repeats? hard n step (fx+ of 1) (fx+ of 2)))
+    (t (and (repeat-found? hard n step of again) (all-repeats? hard n step of (fx+ again 1))))))
+
+;; At one count, distinct names in rising, falling and mixed order must pass and every repeat must fail.
+(def- count-ok? ((hard bool) (n i64) (steps (list i64))) -> bool
+  (or (null steps)
+      (let ((s (cat "<a" (attr-run hard 0 n (car steps) 0 -1 (strbuf-new 64)) "/>")))
+        (and (equal (slots s) (list (len s) (len s) (fx+ n 1) 1 1 n 1 2)) (agree? s)
+          (all-repeats? hard n (car steps) 0 1) (count-ok? hard n (cdr steps))))))
+
+;; Cover every heap shape up to 17 records.
+(def- counts-ok? ((n i64)) -> bool
+  (or (fx= n 18) (let ((steps (list 1 (fx- n 1) (if (fx= (mod n 7) 0) 5 7)))) (and (count-ok? nil n steps) (count-ok? t n steps) (counts-ok? (fx+ n 1))))))
+
+;; Duplicate search at small counts, at the 256-attribute ceiling, and with several repeats at once.
+(def- test-duplicates () -> bool
+  (and
+    (counts-ok? 2)
+    (let ((s (cat "<a" (attr-run t 0 256 77 0 -1 (strbuf-new 64)) "/>"))) (and (fx= (check s) (len s)) (agree? s)))
+    (repeat-found? t 256 1 0 255) (repeat-found? t 256 255 0 1) (repeat-found? t 256 77 254 255) (repeat-found? t 256 77 100 200) (repeat-found? nil 256 77 3 128)
+    ;; With several repeats, report the one that comes first in the document.
+    (fails-at? "<a b='' c='' b='' c=''/>" 1 9 9 9 -7 13) (fails-at? "<a c='' b='' b='' c=''/>" 1 9 9 9 -7 13) (fails-at? "<a b='' b='' b=''/>" 1 9 9 9 -7 8)
+    (fails-at? "<a z='' bb='' a='' bb='' z=''/>" 1 9 9 9 -7 19)
+    ;; A malformed attribute is reported before a repeat in the same tag.
+    (fails-at? "<a b='' b='' c/>" 1 9 9 9 -6 13)))
+
+;; References: only the five predefined names and character references to an XML Char.
+(def- test-refs () -> bool
+  (all-fail?
+    (list (cons "<a>&</a>" -10) (cons "<a>a & b</a>" -10) (cons "<a>&;</a>" -10) (cons "<a>&amp</a>" -10) (cons "<a>&amp" -10) (cons "<a>&AMP;</a>" -10)
+      (cons "<a>& amp;</a>" -10) (cons "<a>&am;</a>" -10) (cons "<a>&ampx;</a>" -10) (cons "<a>&lt</a>" -10) (cons "<a>&gt</a>" -10) (cons "<a>&quo;</a>" -10)
+      (cons "<a>&apo;</a>" -10) (cons "<a>&nbsp;</a>" -10) (cons "<a>&#;</a>" -10) (cons "<a>&#x;</a>" -10) (cons "<a>&#X41;</a>" -10) (cons "<a>&#65</a>" -10)
+      (cons "<a>&#" -10) (cons "<a>&#x" -10)
+      ;; '/', ':', '@', '`' and 'g' sit just outside the digit ranges.
+      (cons "<a>&#5/;</a>" -10) (cons "<a>&#4:;</a>" -10) (cons "<a>&#x4:;</a>" -10) (cons "<a>&#x4@;</a>" -10) (cons "<a>&#x4`;</a>" -10) (cons "<a>&#x4g;</a>" -10)
+      (cons "<a>&#6 5;</a>" -10) (cons "<a>&#-1;</a>" -10) (cons "<a>&#+1;</a>" -10) (cons "<a>&#A;</a>" -10) (cons "<a>&#xG;</a>" -10) (cons "<a>&#x41" -10)
+      (cons "<a>&#0;</a>" -10) (cons "<a>&#x0;</a>" -10) (cons "<a>&#8;</a>" -10) (cons "<a>&#11;</a>" -10) (cons "<a>&#12;</a>" -10) (cons "<a>&#x1F;</a>" -10)
+      (cons "<a>&#xD800;</a>" -10) (cons "<a>&#xDBFF;</a>" -10) (cons "<a>&#xDC00;</a>" -10) (cons "<a>&#xDFFF;</a>" -10) (cons "<a>&#55296;</a>" -10)
+      (cons "<a>&#xFFFE;</a>" -10) (cons "<a>&#xFFFF;</a>" -10) (cons "<a>&#x110000;</a>" -10) (cons "<a>&#1114112;</a>" -10)
+      (cons (cat "<a>&#x" (rep "F" 4000) ";</a>") -10) (cons (cat "<a>&#1" (rep "0" 4000) "65;</a>") -10))))
+
+;; Comments, CDATA, instructions and the XML declaration.
+(def- test-sections () -> bool
+  (all-fail?
+    (list (cons "<!--" -11) (cons "<!-->" -11) (cons "<!--->" -11) (cons "<!--x-->-->" -14) (cons "<!--x" -11) (cons "<!--x--" -11) (cons "<!--x->" -11)
+      (cons "<!--a--b--><a/>" -11) (cons "<!-- x ---><a/>" -11) (cons "<!------><a/>" -11) (cons "<a><!--x</a>" -11) (cons "<!-x--><a/>" -5)
+      (cons "<a>]]></a>" -12) (cons "<a>x]]]></a>" -12) (cons "<a>&amp;]]>" -12) (cons "<a><![CDATA[" -12) (cons "<a><![CDATA[x]]</a>" -12)
+      (cons "<a><![CDATA[x</a>" -12) (cons "<a><![CDATA[a]]>b]]></a>" -12) (cons "<a><![CDATA[a]]" -12) (cons "<a><![cdata[a]]></a>" -5) (cons "<a><![CDATA a]]></a>" -5)
+      (cons "<?" -13) (cons "<??><a/>" -13) (cons "<? p?><a/>" -13) (cons "<?p" -13) (cons "<?p <a/>" -13) (cons "<?p x?" -13) (cons "<?p!x?><a/>" -13)
+      (cons "<?p?x?><a/>" -13) (cons "<?1?><a/>" -13) (cons "<?xml?><a/>" -13) (cons "<?XML version='1.0'?><a/>" -13) (cons "<?xMl?><a/>" -13)
+      (cons " <?xml version='1.0'?><a/>" -13) (cons "<a/><?xml version='1.0'?>" -13) (cons "<a><?xml x?></a>" -13)
+      (cons "<?xml ?><a/>" -3) (cons "<?xml version='1.0'><a/>" -3) (cons "<?xml version='1.0' ?" -3) (cons "<?xml version='2.0'?><a/>" -3)
+      (cons "<?xml version='1.'?><a/>" -3) (cons "<?xml version='1'?><a/>" -3) (cons "<?xml version='1.0a'?><a/>" -3) (cons "<?xml version='1.0\"?><a/>" -3)
+      (cons "<?xml version=1.0?><a/>" -3) (cons "<?xml Version='1.0'?><a/>" -3) (cons "<?xml version='1.0" -3) (cons "<?xml version='1.0'encoding='UTF-8'?><a/>" -3)
+      (cons "<?xml encoding='UTF-8'?><a/>" -3) (cons "<?xml version='1.0' encoding='UTF-16'?><a/>" -3) (cons "<?xml version='1.0' encoding='UTF8'?><a/>" -3)
+      (cons "<?xml version='1.0' encoding='UTF-8\"?><a/>" -3) (cons "<?xml version='1.0' encoding=''?><a/>" -3)
+      (cons "<?xml version='1.0' standalone='maybe'?><a/>" -3) (cons "<?xml version='1.0' standalone='yes\"?><a/>" -3) (cons "<?xml version='1.0' standalone='YES'?><a/>" -3)
+      (cons "<?xml version='1.0' standalone='no' encoding='UTF-8'?><a/>" -3) (cons "<?xml version='1.0' version='1.0'?><a/>" -3)
+      (cons "<?xml version='1.0' x='y'?><a/>" -3) (cons (cat (b3 239 187 191) (b3 239 187 191) "<a/>") -14) (cons (cat " " (b3 239 187 191) "<a/>") -14))))
+
+;; Wrap one payload in each construct that carries characters.
+(def- wraps ((s str)) -> (list str)
+  (list (cat "<a>" s "</a>") (cat "<a x='" s "'/>") (cat "<!--" s "--><a/>") (cat "<a><![CDATA[" s "]]></a>") (cat "<?p " s "?><a/>")))
+
+;; Every wrapped form must give one code, or pass when code is zero, and agree with data.xml.
+(def- wrapped? ((xs (list str)) (code i64)) -> bool
+  (or (null xs)
+      (and (fx= (check (car xs)) (if (fx= code 0) (len (car xs)) code)) (agree? (car xs)) (wrapped? (cdr xs) code))))
+
+;; Refuse every malformed or forbidden payload with -2 in all five constructs.
+(def- bad-payloads? ((xs (list str))) -> bool
+  (or (null xs) (and (wrapped? (wraps (car xs)) -2) (bad-payloads? (cdr xs)))))
+
+;; Malformed UTF-8: stray, truncated and out-of-range continuations, overlongs, surrogates and noncharacters.
+(def- test-utf8 () -> bool
+  (and
+    (bad-payloads?
+      (list (b1 0) (b1 1) (b1 8) (b1 11) (b1 12) (b1 14) (b1 31) (b1 128) (b1 191) (b1 192) (b1 194) (cat (b1 192) (b1 128)) (cat (b1 193) (b1 191))
+        (cat (b1 194) (b1 127)) (cat (b1 194) (b1 192)) (b3 224 159 191) (b3 224 160 127) (b3 226 130 192) (b3 226 127 128) (b3 226 192 128) (cat (b1 226) (b1 130)) (b3 237 160 128)
+        (b3 237 191 191) (b3 239 191 190) (b3 239 191 191) (cat (b1 240) (b3 143 191 191)) (cat (b1 240) (b3 144 128 127)) (cat (b1 240) (b3 144 128 192)) (cat (b1 240) (b3 144 127 128))
+        (cat (b1 240) (b3 144 192 128)) (cat (b1 241) (b3 127 128 128)) (cat (b1 241) (b3 192 128 128)) (b3 240 144 128)
+        (cat (b1 244) (b3 144 128 128)) (cat (b1 245) (b3 128 128 128)) (b1 254) (b1 255)))
+    (all-fail? (list (cons (cat "<" (b1 128) "/>") -2) (cons (cat "<a" (b1 255) "/>") -2) (cons (cat "<a " (b1 255) "='1'/>") -2)
+                 (cons (cat "<?p" (b1 255) "?><a/>") -2) (cons (cat "<a>x" (b1 226)) -2)))))
+
+;; At each scalar, the exported classes, the validator and data.xml must agree in every position.
+(def- scalar-ok? ((cp i64)) -> bool
+  (let* ((c (utf8 cp)) (first (cat "<" c "/>")) (rest (cat "<a" c "/>")) (attr (cat "<a a" c "='1'/>"))
+         (start (xc/xml-name-start-char? cp)) (name (xc/xml-name-char? cp)))
+    (and (or (not start) name) (or (not name) (xc/xml-char? cp))
+      (fx= (if start 1 0) (if (fx= (check first) (len first)) 1 0)) (agree? first)
+      ;; Whitespace and '/' after a name are legal syntax, not name characters.
+      (or (fx< cp 48) (fx= (if name 1 0) (if (fx= (check rest) (len rest)) 1 0))) (agree? rest) (agree? attr)
+      (or (fx= cp 38) (fx= cp 60) (fx= cp 39) (wrapped? (wraps c) (if (xc/xml-char? cp) 0 -2)) (fx= cp 45)))))
+
+;; Check both neighbours of every range edge.
+(def- edges-ok? ((xs (list i64))) -> bool
+  (or (null xs)
+      (and (or (fx= (car xs) 0) (scalar-ok? (fx- (car xs) 1))) (scalar-ok? (car xs)) (scalar-ok? (fx+ (car xs) 1)) (edges-ok? (cdr xs)))))
+
+;; Check every ASCII and Latin-1 scalar.
+(def- low-ok? ((cp i64)) -> bool (or (fx= cp 256) (and (scalar-ok? cp) (low-ok? (fx+ cp 1)))))
+
+;; Range edges of Char, NameStartChar and NameChar, plus values no table should admit.
+(def- test-scalars () -> bool
+  (and (low-ok? 0)
+    (edges-ok? (list 767 768 879 880 893 894 895 2047 2048 8191 8192 8203 8204 8205 8206 8255 8256 8304 8591 8592 11264 11271 12271 12272 12288 12289
+                 55295 55296 56320 57343 57344 63743 63744 64975 64976 65007 65008 65533 65534 65535 65536 131071 262144 524287 983039 983040 1114111 1114112))
+    (not (xc/xml-char? -1)) (not (xc/xml-char? 0)) (not (xc/xml-name-char? -1)) (not (xc/xml-char? 1114112))))
+
+;; Replace byte i of a string.
+(def- subst ((s str) (i i64) (c str)) -> str (cat (sub s 0 i) c (sub s (fx+ i 1) (len s))))
+
+;; Compare verdicts after one replacement and one insertion of each interesting byte at i.
+(def- mutate-at? ((s str) (i i64) (cs str) (k i64)) -> bool
+  (or (fx= k (len cs))
+      (and (agree? (subst s i (sub cs k (fx+ k 1)))) (agree? (cat (sub s 0 i) (sub cs k (fx+ k 1)) (sub s i (len s))))
+        (mutate-at? s i cs (fx+ k 1)))))
+
+;; Walk every offset: mutate it, delete it, duplicate it and truncate there.
+(def- mutants-agree? ((s str) (i i64)) -> bool
+  (cond
+    ((fx= i (len s)) t)
+    ((and (mutate-at? s i (cat "<>/&;'\"=-]![?#x1a \n" (b1 0) (b1 191) (b1 226)) 0)
+       (agree? (cat (sub s 0 i) (sub s (fx+ i 1) (len s)))) (agree? (cat (sub s 0 (fx+ i 1)) (sub s i (len s)))) (agree? (sub s 0 i)))
+     (mutants-agree? s (fx+ i 1)))
+    (t (error (cat "data.xml disagrees near offset " (str i))))))
+
+;; Build n attributes with distinct names.
+(def- many-attrs ((i i64) (n i64) (acc str)) -> str
+  (if (fx= i n) acc (many-attrs (fx+ i 1) n (cat acc " a" (str i) "='" (str i) "'"))))
+
+;; Every limit admits its exact value and refuses the next one, in this order: nodes, depth, attributes, names.
+(def- test-limits () -> bool
+  (let* ((deep (cat (rep "<a>" 256) (rep "</a>" 256))) (deeper (cat (rep "<a>" 257) (rep "</a>" 257)))
+         (wide (cat "<a" (many-attrs 0 256 "") "/>")) (wider (cat "<a" (many-attrs 0 257 "") "/>"))
+         (name (rep "n" 100)) (long (cat "<" name " x" name "=''></" name ">")) (pi (cat "<?" name "?><a/>")))
+    (and
+      (fx= (run "<a x='' x=''/>" 8 2 9 9) -7) (fx= (check deep) (len deep)) (fx= (check deeper) -15) (agree? deep) (agree? deeper)
+      (fx= (run "<a><b/></a>" 1 0 9 9) -15) (fx= (run "<a><b/></a>" 2 0 9 9) 11) (fx= (run "<a><b/><b/></a>" 2 0 9 9) 15)
+      (fx= (check (rep "<a>" 200000)) -15) (fx= (check (rep "<a><b/>" 100000)) -15)
+      (fx= (check wide) (len wide)) (fx= (check wider) -16) (agree? wide) (agree? wider)
+      (fx= (run "<a x=''/>" 1 0 9 9) -16) (fx= (run "<a x=''/>" 1 1 2 9) 9) (fx= (run "<a x='' y=''/>" 1 1 9 9) -16)
+      (fx= (run "<a x=''/>" 1 1 1 9) -17) (fx= (run "<a>x</a>" 1 0 1 9) -17) (fx= (run "<a><!----></a>" 1 0 1 9) -17) (fx= (run "<a><b/></a>" 2 0 1 9) -17)
+      (fx= (run "<a><![CDATA[]]></a>" 1 0 1 9) -17) (fx= (run "<?p?><a/>" 1 0 1 9) -17) (fx= (run "<a/><?p?>" 1 0 1 9) -17) (fx= (run "<a/>" 1 0 1 1) 4)
+      (fx= (run long 1 1 9 101) (len long)) (fx= (run long 1 1 9 100) -18) (fx= (run long 1 1 9 99) -18) (fx= (run "<ab/>" 1 0 9 1) -18)
+      (fx= (run pi 1 1 9 100) (len pi)) (fx= (run pi 1 1 9 99) -18) (fx= (run (cat "<" (rep (utf8 233) 5) "/>") 1 0 1 10) 13) (fx= (run (cat "<" (rep (utf8 233) 5) "/>") 1 0 1 9) -18)
+      (fx= (check (cat "<" (rep "n" 65536) "/>")) 65539) (fx= (check (cat "<" (rep "n" 65537) "/>")) -18) (fx= (check (rep "n" 9)) -14)
+      ;; Text runs of any size are one node, and siblings do not add depth.
+      (fx= (run (cat "<a>" (rep "xyz " 50000) "</a>") 1 0 2 1) 200007) (fx= (run (cat "<a>" (rep "<b/>" 50000) "</a>") 2 0 50001 1) 200007)
+      (fx= (run (cat "<a>" (rep "<b/>" 50000) "</a>") 2 0 50000 1) -17))))
+
+;; Bad bounds, limits and work vectors return -1 without reading the input.
+(def- test-args () -> bool
+  (let* ((b (to-u8 "<a/>")) (big 1152921504606846975)
+         ((short !i64-vec) (xc/xml-validate-doc-into b 0 4 2 2 9 9 (i64-vec-make 15 7)))
+         ((tiny !i64-vec) (xc/xml-validate-doc-into b 0 4 2 2 9 9 (i64-vec-make 3 7)))
+         ((fit !i64-vec) (xc/xml-validate-doc-into b 0 4 2 2 9 9 (i64-vec-make 16 7))))
+    (and
+      (fx= (xc/xml-work-len 1 0) 10) (fx= (xc/xml-work-len 2 2) 16) (fx= (xc/xml-work-len 256 256) 1032)
+      (fx= (xc/xml-work-len 0 0) -1) (fx= (xc/xml-work-len 257 0) -1) (fx= (xc/xml-work-len 1 -1) -1) (fx= (xc/xml-work-len 1 257) -1)
+      (fx= (i64-vec-len (xc/xml-work-new 2 2)) 16) (fx= (i64-vec-len (xc/xml-work-new 0 2)) 0) (fx= (xc/xml-work-rc (xc/xml-work-new 2 2)) -1)
+      (fx= (xc/xml-work-rc (i64-vec-make 8 5)) 5) (fx= (xc/xml-work-rc (i64-vec-make 7 5)) -1)
+      (fx= (xc/xml-work-rc short) -1) (fx= (i64-vec-ref short 8) 7) (fx= (xc/xml-work-rc tiny) -1) (fx= (xc/xml-work-rc fit) 4)
+      (fx= (xc/xml-validate-doc b -1 4 1 0 9 9) -1) (fx= (xc/xml-validate-doc b 0 5 1 0 9 9) -1) (fx= (xc/xml-validate-doc b 3 2 1 0 9 9) -1)
+      (fx= (xc/xml-validate-doc b big big 1 0 9 9) -1) (fx= (xc/xml-validate-doc b 0 big 1 0 9 9) -1)
+      (fx= (run "<a/>" 0 0 9 9) -1) (fx= (run "<a/>" 257 0 9 9) -1) (fx= (run "<a/>" 1 -1 9 9) -1) (fx= (run "<a/>" 1 257 9 9) -1)
+      (fx= (run "<a/>" 1 0 0 9) -1) (fx= (run "<a/>" 1 0 500001 9) -1) (fx= (run "<a/>" 1 0 9 0) -1) (fx= (run "<a/>" 1 0 9 65537) -1)
+      (fx= (xc/xml-validate-doc b 4 4 1 0 9 9) -14) (xc/xml-doc-valid? b 0 4 1 0 1 1) (not (xc/xml-doc-valid? b 0 3 1 0 1 1)))))
+
+;; Success reports counts and the root name span; failure reports where the bad construct starts.
+(def- test-slots () -> bool
+  (and
+    (equal (slots "<!--c--><root x='1' y='2'><b><c z=''/></b>t</root>") (list 50 50 8 3 3 3 9 13))
+    (equal (slots "<a><b p='' q=''/><c r='' s=''/><d/><e t=''/></a>") (list 48 48 10 2 5 5 1 2))
+    (equal (slots "<a x='' y=''/>") (list 14 14 3 1 1 2 1 2))
+    (equal (slots "<a/>") (list 4 4 1 1 1 0 1 2))))
+
+;; Every code must come with the exact offset of the construct that failed, not of the byte inside it.
+(def- test-offsets () -> bool
+  (let* ((b (to-u8 "xx<a/>")) ((bad !i64-vec) (xc/xml-validate-doc-into b 2 9 9 9 9 9 (xc/xml-work-new 9 9))))
+    (and
+      (equal (slot-list bad) (list -1 2 -1 -1 -1 -1 -1 -1))
+      (fails-at? (cat "<a>ok" (b1 255) "</a>") 9 9 9 9 -2 3) (fails-at? (cat "<a>t<b" (b1 255) "/></a>") 9 9 9 9 -2 4)
+      (fails-at? (cat (b3 239 187 191) "<?xml ?><a/>") 9 9 9 9 -3 3) (fails-at? "<?xml version='1.0' x?><a/>" 9 9 9 9 -3 0)
+      (fails-at? " <!DOCTYPE a><a/>" 9 9 9 9 -4 1) (fails-at? "<a>x<!ENTITY y 'z'></a>" 9 9 9 9 -4 4)
+      (fails-at? "<a><1/></a>" 9 9 9 9 -5 3) (fails-at? "<a x=''y=''/>" 9 9 9 9 -5 7) (fails-at? "<a x='' /y>" 9 9 9 9 -5 8)
+      (fails-at? "<a x='1' y='<'/>" 9 9 9 9 -6 9)
+      (fails-at? "<a x='1' y='' x='2'/>" 9 9 9 9 -7 14)
+      (fails-at? "<a><b></c></a>" 9 9 9 9 -8 6) (fails-at? "<a/></a>" 9 9 9 9 -8 4)
+      (fails-at? "<a><b>" 9 9 9 9 -9 6) (fails-at? "<a x='1' " 9 9 9 9 -9 9) (fails-at? "<a>x</a" 9 9 9 9 -9 4)
+      (fails-at? "<a>t&x;</a>" 9 9 9 9 -10 3) (fails-at? "<a x='' y='&#0;'/>" 9 9 9 9 -10 8)
+      (fails-at? "<a>x<!--y--z--></a>" 9 9 9 9 -11 4)
+      (fails-at? "<a><b/>x]]></a>" 9 9 9 9 -12 7) (fails-at? "<a>x<![CDATA[y]]</a>" 9 9 9 9 -12 4)
+      (fails-at? "<a>x<?XML y?></a>" 9 9 9 9 -13 4)
+      (fails-at? "<a>ok</a><b/>" 9 9 9 9 -14 9) (fails-at? " \n " 9 9 9 9 -14 3) (fails-at? "<a/> x" 9 9 9 9 -14 5)
+      (fails-at? "<a><b><c/></b></a>" 2 9 9 9 -15 6)
+      (fails-at? "<a x='' y=''/>" 9 1 9 9 -16 8)
+      (fails-at? "<a>x<b/></a>" 9 9 2 9 -17 4) (fails-at? "<a x='' y=''/>" 9 9 2 9 -17 8)
+      (fails-at? "<a><bcd/></a>" 9 9 9 2 -18 3) (fails-at? "<a x='' yyy=''/>" 9 9 9 2 -18 8) (fails-at? "<?ppp?><a/>" 9 9 9 2 -18 0)
+      ;; A spent node budget is reported before the body of the construct that exceeds it is read.
+      (fails-at? "<a><!--a--b--></a>" 1 0 1 9 -17 3) (fails-at? "<a><![CDATA[x" 1 0 1 9 -17 3) (fails-at? "<a><?XML" 1 0 1 9 -17 3)
+      (fails-at? "<a>&bad;</a>" 1 0 1 9 -17 3) (fails-at? "<a><1/></a>" 2 0 1 9 -17 3) (fails-at? "<a/><!--a--b-->" 1 0 1 9 -17 4) (fails-at? "<a/><??>" 1 0 1 9 -17 4)
+      (fails-at? "<a><!DOCTYPE x></a>" 1 0 1 9 -4 3) (fails-at? "<a/><![CDATA[x]]>" 1 0 1 9 -14 4) (fails-at? "<a><!x></a>" 1 0 1 9 -5 3)
+      ;; The name limit counts bytes and stops the scan, so a malformed byte beyond it is never reached.
+      (fails-at? (cat "<" (utf8 233) (b1 255) "/>") 1 0 9 1 -18 0) (fails-at? (cat "<aa" (b1 255) "/>") 1 0 9 1 -18 0)
+      (fails-at? (cat "<" (utf8 233) (b1 255) "/>") 1 0 9 2 -2 0) (fails-at? (cat "<aa" (b1 255) "/>") 1 0 9 2 -2 0)
+      (fails-at? (cat "<" (utf8 233)) 1 0 9 1 -18 0) (fails-at? "<aa" 1 0 9 1 -18 0) (fails-at? "<aa" 1 0 9 2 -9 3)
+      (fails-at? (cat "<a a" (utf8 233) (b1 255) "=''/>") 1 1 9 2 -18 3) (fails-at? (cat "<?a" (utf8 65536) (b1 255)) 1 0 9 4 -18 0))))
+
+;; A slice must never borrow the bytes around it: each prefix is judged as if the buffer ended there.
+(def- prefixes-ok? ((s str) (buf u8-vec) (n i64)) -> bool
+  (or (fx> n (len s))
+      (and (fx= (xc/xml-validate-doc buf 5 (fx+ 5 n) 256 256 500000 65536) (check (sub s 0 n))) (prefixes-ok? s buf (fx+ n 1)))))
+
+;; Validate slices of a larger buffer, whose neighbours would complete a truncated construct.
+(def- test-slices () -> bool
+  (let ((s (rich)))
+    (and (prefixes-ok? s (to-u8 (cat "<a>;>" s "-->;'/>")) 0)
+      (fx= (xc/xml-validate-doc (to-u8 "<a></a>") 0 6 9 9 9 9) -9) (fx= (xc/xml-validate-doc (to-u8 "<a>&lt;</a>") 0 6 9 9 9 9) -10)
+      (fx= (xc/xml-validate-doc (to-u8 "xx<b/>yy") 2 6 9 9 9 9) 4))))
+
+;; Emit src through the escaper into an exact buffer at offset 1, between two guard bytes.
+(def- esc ((s str) (attr bool)) -> str
+  (let* ((src (to-u8 s)) (n (xc/xml-escaped-size src 0 (len s) attr)))
+    (if (fx< n 0) (str n)
+      (let (((out !u8-vec) (xc/xml-emit-escaped (u8-vec-make (fx+ n 2) 35) 1 src 0 (len s) attr)))
+        (if (and (fx= (u8-vec-ref out 0) 35) (fx= (u8-vec-ref out (fx+ n 1)) 35)) (to-str out 1 (fx+ n 1)) "guard overwritten")))))
+
+;; Write `<name attr="value">text</name>` with the element encoders, in one exact buffer.
+(def- element ((name str) (attr str) (val str) (txt str)) -> str
+  (let* ((n (to-u8 name)) (a (to-u8 attr)) (v (to-u8 val)) (x (to-u8 txt)) (nn (len name)) (na (len attr)) (nv (len val)) (nx (len txt))
+         (z1 (xc/xml-open-size n 0 nn)) (z2 (xc/xml-attr-size a 0 na v 0 nv)) (z3 (xc/xml-escaped-size x 0 nx nil)) (z4 (xc/xml-close-size n 0 nn))
+         (p2 (fx+ z1 z2)) (p3 (fx+ p2 1)) (p4 (fx+ p3 z3)) (tot (fx+ p4 z4))
+         ((o1 !u8-vec) (xc/xml-emit-open-checked (u8-vec-make tot 0) 0 n 0 nn))
+         ((o2 !u8-vec) (xc/xml-emit-attr-checked o1 z1 a 0 na v 0 nv))
+         ((o3 !u8-vec) (xc/xml-emit-open-end-checked o2 p2 nil))
+         ((o4 !u8-vec) (xc/xml-emit-escaped o3 p3 x 0 nx nil))
+         ((o5 !u8-vec) (xc/xml-emit-close-checked o4 p4 n 0 nn)))
+    (to-str o5 0 tot)))
+
+;; Encoded elements must validate, decode to their inputs in data.xml, and match its canonical spelling.
+(def- element-ok? ((name str) (attr str) (val str) (txt str)) -> bool
+  (let ((s (element name attr val txt)))
+    (and (fx= (check s) (len s))
+      (match (xml/xml-parse s)
+        ((res/Err _) nil)
+        ((res/Ok doc)
+         (let ((root (xml/xmldoc-root doc)))
+           (and (equal (xml/xml-text root) txt)
+             (match (xml/xml-attr root attr) ((res/Some v) (equal v val)) ((res/None) nil))
+             (match (xml/xml-format doc) ((res/Ok out) (equal out s)) ((res/Err _) nil)))))))))
+
+;; Round-trip every scalar below 256 that XML can carry, one element each.
+(def- bytes-round-trip? ((cp i64)) -> bool
+  (or (fx= cp 256)
+      (and (if (xc/xml-char? cp) (element-ok? "r" "k" (utf8 cp) (cat "x" (utf8 cp))) (equal (esc (utf8 cp) t) "-2"))
+        (bytes-round-trip? (fx+ cp 1)))))
+
+;; Check exact escapes, sizes and round trips.
+(def- test-encode () -> bool
+  (and
+    (equal (esc "a&b<c>d\"e'f\rg\th\n" nil) "a&amp;b&lt;c&gt;d&quot;e&apos;f&#xD;g\th\n")
+    (equal (esc "a&b<c>d\"e'f\rg\th\n" t) "a&amp;b&lt;c&gt;d&quot;e&apos;f&#xD;g&#x9;h&#xA;")
+    (equal (esc "" t) "") (equal (esc "]]>" nil) "]]&gt;") (equal (esc (cat (utf8 233) (utf8 1114111)) nil) (cat (utf8 233) (utf8 1114111)))
+    (equal (esc (b1 255) nil) "-2") (equal (esc (b3 239 191 191) t) "-2") (equal (esc (b1 0) nil) "-2") (equal (esc (cat "ab" (b1 226)) nil) "-2")
+    (equal (element "a:b" (utf8 233) "<&\"'>" "1 < 2 && ]]>") (cat "<a:b " (utf8 233) "=\"&lt;&amp;&quot;&apos;&gt;\">1 &lt; 2 &amp;&amp; ]]&gt;</a:b>"))
+    (element-ok? "a:b" (utf8 233) "<&\"'>\t\r\n" "1 < 2 && ]]>\t\r\n") (element-ok? "r" "k" "" "<!DOCTYPE x>&lol;") (bytes-round-trip? 0)))
+
+;; True iff every byte still holds the fill value.
+(def- filled? ((b u8-vec) (i i64)) -> bool (or (fx= i (u8-vec-len b)) (and (fx= (u8-vec-ref b i) 170) (filled? b (fx+ i 1)))))
+
+;; A fresh destination with a recognizable fill.
+(def- dst ((n i64)) -> !u8-vec (u8-vec-make n 170))
+
+;; Refused writes leave the destination untouched and report why through the size functions.
+(def- test-encode-errors () -> bool
+  (let* ((n (to-u8 "ab")) (bad (to-u8 "1b")) (v (to-u8 "x&y")) (raw (to-u8 (b1 7))) (sp (to-u8 "a b")))
+    (and
+      (fx= (xc/xml-emit-check 10 0 10) 10) (fx= (xc/xml-emit-check 10 1 10) -19) (fx= (xc/xml-emit-check 10 10 0) 0) (fx= (xc/xml-emit-check 10 11 0) -1)
+      (fx= (xc/xml-emit-check 10 -1 1) -1) (fx= (xc/xml-emit-check 10 0 -5) -5)
+      (fx= (xc/xml-escaped-size v 0 3 nil) 7) (fx= (xc/xml-escaped-size v 0 4 nil) -1) (fx= (xc/xml-escaped-size v -1 3 nil) -1) (fx= (xc/xml-escaped-size v 2 1 nil) -1)
+      (fx= (xc/xml-attr-size n 0 2 v 0 3) 13) (fx= (xc/xml-attr-size bad 0 2 v 0 3) -5) (fx= (xc/xml-attr-size sp 0 3 v 0 3) -5) (fx= (xc/xml-attr-size n 0 0 v 0 3) -5)
+      (fx= (xc/xml-attr-size n 0 3 v 0 3) -1) (fx= (xc/xml-attr-size n 0 2 v 0 4) -1) (fx= (xc/xml-attr-size n 0 2 raw 0 1) -2)
+      (fx= (xc/xml-open-size n 0 2) 3) (fx= (xc/xml-close-size n 0 2) 5) (fx= (xc/xml-open-size bad 0 2) -5) (fx= (xc/xml-close-size n 1 3) -1)
+      (xc/xml-name-valid? n 0 2) (xc/xml-name-valid? bad 1 2) (not (xc/xml-name-valid? bad 0 2)) (not (xc/xml-name-valid? n 1 1)) (not (xc/xml-name-valid? n 0 3))
+      (not (xc/xml-name-valid? n -1 2))
+      (filled? (xc/xml-emit-escaped (dst 6) 0 v 0 3 nil) 0) (filled? (xc/xml-emit-escaped (dst 9) 3 v 0 3 nil) 0) (filled? (xc/xml-emit-escaped (dst 9) -1 v 0 3 nil) 0)
+      (filled? (xc/xml-emit-escaped (dst 9) 0 raw 0 1 nil) 0) (filled? (xc/xml-emit-attr-checked (dst 12) 0 n 0 2 v 0 3) 0)
+      (filled? (xc/xml-emit-attr-checked (dst 40) 0 bad 0 2 v 0 3) 0) (filled? (xc/xml-emit-attr-checked (dst 40) 0 n 0 2 raw 0 1) 0)
+      (filled? (xc/xml-emit-attr-checked (dst 40) 28 n 0 2 v 0 3) 0) (not (filled? (xc/xml-emit-attr-checked (dst 40) 27 n 0 2 v 0 3) 0))
+      (filled? (xc/xml-emit-open-checked (dst 2) 0 n 0 2) 0) (filled? (xc/xml-emit-open-checked (dst 9) 0 sp 0 3) 0)
+      (filled? (xc/xml-emit-close-checked (dst 4) 0 n 0 2) 0) (filled? (xc/xml-emit-close-checked (dst 9) 0 bad 0 2) 0)
+      (filled? (xc/xml-emit-open-end-checked (dst 1) 0 t) 0) (filled? (xc/xml-emit-open-end-checked (dst 1) 1 nil) 0)
+      (equal (to-str (xc/xml-emit-open-end-checked (dst 2) 0 t) 0 2) "/>") (equal (to-str (xc/xml-emit-open-end-checked (dst 1) 0 nil) 0 1) ">"))))
+
+;; Every code has its own message; anything else gets the generic one.
+(def- msgs-distinct? ((r i64) (seen (map str bool))) -> bool
+  (or (fx< r -19) (let ((m (xc/xml-err-msg r))) (and (string-eq-at m 0 "xml: ") (not (has seen m)) (msgs-distinct? (fx- r 1) (put seen m t))))))
+
+;; Reuse one work vector across good, bad and good documents; stale frames must never leak through.
+(def- reuse-loop ((i i64) (good u8-vec) (n i64) (bad u8-vec) (m i64) (work !i64-vec)) -> bool
+  (if (fx= i 0) t
+    (let* (((w1 !i64-vec) (xc/xml-validate-doc-into good 0 n 8 4 99 99 work)) (r1 (xc/xml-work-rc w1))
+           ((w2 !i64-vec) (xc/xml-validate-doc-into bad 0 m 8 4 99 99 w1)) (r2 (xc/xml-work-rc w2)))
+      (if (and (fx= r1 n) (fx= r2 -8)) (reuse-loop (fx- i 1) good n bad m w2) nil))))
+
+;; Every suite must pass before the marker is returned.
+(def main () -> str
+  (cond
+    ((not (test-accept)) (error "xml_checked_test: accept failed"))
+    ((not (test-doctype)) (error "xml_checked_test: doctype failed"))
+    ((not (test-root)) (error "xml_checked_test: root failed"))
+    ((not (test-tags)) (error "xml_checked_test: tags failed"))
+    ((not (test-attrs)) (error "xml_checked_test: attrs failed"))
+    ((not (test-duplicates)) (error "xml_checked_test: duplicates failed"))
+    ((not (test-refs)) (error "xml_checked_test: refs failed"))
+    ((not (test-sections)) (error "xml_checked_test: sections failed"))
+    ((not (test-utf8)) (error "xml_checked_test: utf8 failed"))
+    ((not (test-scalars)) (error "xml_checked_test: scalars failed"))
+    ((not (test-limits)) (error "xml_checked_test: limits failed"))
+    ((not (test-args)) (error "xml_checked_test: args failed"))
+    ((not (test-slots)) (error "xml_checked_test: slots failed"))
+    ((not (test-offsets)) (error "xml_checked_test: offsets failed"))
+    ((not (test-slices)) (error "xml_checked_test: slices failed"))
+    ((not (test-encode)) (error "xml_checked_test: encode failed"))
+    ((not (test-encode-errors)) (error "xml_checked_test: encode errors failed"))
+    ((not (mutants-agree? (rich) 0)) (error "xml_checked_test: mutants failed"))
+    ((not (and (msgs-distinct? -1 (map)) (equal (xc/xml-err-msg 0) "xml: malformed") (equal (xc/xml-err-msg -20) "xml: malformed")))
+     (error "xml_checked_test: messages failed"))
+    ((not (let ((good (rich)) (bad "<a><b x='' y=''></a></b>"))
+            (reuse-loop 2000 (to-u8 good) (len good) (to-u8 bad) (len bad) (xc/xml-work-new 8 4))))
+     (error "xml_checked_test: reuse failed"))
+    (t "XML_CHECKED_OK ALL_TESTS_PASSED")))

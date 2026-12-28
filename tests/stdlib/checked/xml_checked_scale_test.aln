@@ -1,0 +1,49 @@
+;;; Time the duplicate-attribute check of lib/checked_mods/xml_checked.aln on its worst input: long names
+;;; of one length that share all but their last 56 bytes and collide under a base-257 polynomial hash.
+;;; Comparing scaling at a fixed input size keeps the gate independent of machine speed.
+(import data.xml :as xml)
+(import result :as res)
+(import xml_checked :as xc)
+
+;; Copy a string's raw bytes into a vector, last byte first.
+(def- to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< i 0) dst (to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+
+;; Repeat a string with logarithmic construction depth.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+    (t (let ((half (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+
+;; Eight blocks chosen by the bits of i; the two blocks have equal hashes, so all 256 names do too.
+(def- blocks ((i i64) (k i64) (acc str)) -> str
+  (if (fx= k 0) acc (blocks (fxshr i 1) (fx- k 1) (cat acc (if (fx= (fxand i 1) 0) "jwzpcym" "jxwretl")))))
+
+;; Append attributes i..n, whose names share the prefix pre.
+(def- attrs ((i i64) (n i64) (pre str) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb)
+    (attrs (fx+ i 1) n pre (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") pre) (blocks i 8 "")) "=''"))))
+
+;; One tag with n names of size bytes; extra is appended after them.
+(def- tag ((n i64) (size i64) (extra str)) -> str
+  (cat "<a" (attrs 0 n (rep "p" (fx- size 56)) (strbuf-new (fx* n (fx+ size 4)))) extra "/>"))
+
+;; Fastest of several runs in nanoseconds, or -1 if the result is ever not want.
+(def- best ((buf u8-vec) (n i64) (want i64) (trials i64) (fastest i64)) -> i64 !io
+  (if (fx= trials 0) fastest
+    (let* ((start (sys-time-ns)) (rc (xc/xml-validate-doc buf 0 n 1 256 257 65536)) (ns (fx- (sys-time-ns) start)))
+      (if (fx= rc want) (best buf n want (fx- trials 1) (if (fx< ns fastest) ns fastest)) -1))))
+
+;; Time a document that must give want, or return -1 when data.xml reaches the other verdict.
+(def- timed ((s str) (want i64)) -> i64 !io
+  (let ((n (len s)))
+    (if (eq (res/ok-p (xml/xml-parse s)) (fx> want 0))
+      (best (to-u8-loop s (fx- n 1) (u8-vec-make n 0)) n want 5 1000000000000) -1)))
+
+;; At equal size, four times the names may cost 8/6 as much when sorted, but four times as much pairwise.
+(def main () -> str !io
+  (let* ((few (tag 64 32768 "")) (many (tag 256 8192 "")) (again (tag 255 8192 (cat " " (rep "p" 8136) (blocks 0 8 "") "=''")))
+         (few-ns (timed few (len few))) (many-ns (timed many (len many))) (again-ns (timed again -7))
+         (note (cat (str (len many)) " bytes, 64 names " (str few-ns) " ns, 256 names " (str many-ns) " ns, last repeats first " (str again-ns) " ns")))
+    (cond ((or (fx<= few-ns 0) (fx<= many-ns 0) (fx<= again-ns 0)) (cat "FAIL: wrong verdict: " note))
+      ((or (fx> (fx* many-ns 2) (fx* few-ns 5)) (fx> (fx* again-ns 2) (fx* few-ns 5))) (cat "FAIL: more than 2.5x growth: " note))
+      (t (cat "XML_CHECKED_SCALE_OK " note)))))

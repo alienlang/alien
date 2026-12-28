@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added [checked XML 1.0 validation](../lib/checked_mods/xml_checked.aln): well-formedness with depth, attribute, node and
+  name limits, fail-closed DOCTYPE and ENTITY rejection, and a canonical escaping encoder, all allocation-free with a reused
+  work vector. Tests check parity with `data.xml`. It has no Lean proofs yet.
 - `alien-ir-verify` rejects oversized ELF function extents and tests longest-alias, nested-function and bounded Mach-O entry checks.
 
 - **Large native libraries compile in 6% to 17% less memory:** for an object with 1,024 or more functions, the compiler now
