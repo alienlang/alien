@@ -680,10 +680,135 @@
                            (hex (sub digest 1 33)))
                       (fx>= (string-find doc (cat "/ID [<" hex "> <" hex ">]") xo) 0)))))))
 
+;; Boundary checks for duplicate stream keys, predictor validation, Crypt caps, null inheritance, and keyword framing.
+(def- reader-filter-hardening-checks () -> (list (? str))
+  (let* ((dup-stm (po/PStream (list (cons "Length" (po/PInt 99)) (cons "Filter" (po/PName "X")) (cons "Length" (po/PInt 88))) "abc"))
+         (z-bt (pf/flate-encode "BT ET" 6))
+         (mk-pred (lambda ((dp str)) -> (r/Result str str)
+                    (pf/decode-one z-bt "FlateDecode" (po dp) 1024)))
+         (png1 (pf/flate-encode (cat (bytes-byte 0) "A") 6))
+         (inh-pdf (cat "%PDF-1.7\n"
+                       "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                       "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] /Rotate 90 >>\nendobj\n"
+                       "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox null /Rotate null >>\nendobj\n"
+                       "trailer\n<< /Root 1 0 R >>\n%%EOF\n"))
+         (fake-end (cat "%PDF-1.7\n"
+                        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                        "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+                        "4 0 obj\n<< /Length 999999 >>\nstream\nendstreamfoo\nBT ET\nendstream\nendobj\n"
+                        "trailer\n<< /Root 1 0 R >>\n%%EOF\n"))
+         (fake-decl (cat "%PDF-1.7\n"
+                         "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                         "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                         "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+                         "4 0 obj\n<< /Length 2 >>\nstream\nBT\nendstreamfoo\nendstream\nendobj\n"
+                         "trailer\n<< /Root 1 0 R >>\n%%EOF\n"))
+         (repair-spoof (cat "%PDF-1.7\n"
+                            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Note (/F1 0 obj /1 0 obj 1.25 0 obj -1 0 obj) >>\nendobj\n"
+                            "trailer\n<< /Root 1 0 R >>\n"
+                            "% /trailer << /Root 99 0 R >> mytrailer << /Root 99 0 R >> trailer_bad << /Root 99 0 R >>\n"
+                            "%%EOF\n"))
+         (trail-sx (cat (raw-page "BT /F1 12 Tf 72 700 Td (ok) Tj ET")
+                        "% trailing startxref comment mystartxref 999999 /startxref 999999 startxref999999\n")))
+    (list (chk "kv-put deduplicates repeated stream /Length keys"
+               (equal (po/serialize dup-stm) "<< /Length 3 /Filter /X >>\nstream\nabc\nendstream"))
+          (chk "decode-one Crypt enforces max-out and negative caps"
+               (and (equal (okstr (pf/decode-one "hi" "Crypt" (po/PNull) 2)) "hi")
+                    (equal (okstr (pf/decode-one "hello" "Crypt" (po/PNull) 2)) "ERR pdf: decoded stream exceeds limit")
+                    (equal (okstr (pf/decode-one "" "Crypt" (po/PNull) -1)) "ERR pdf: decoded stream exceeds limit")))
+          (chk "predictor rejects zero/negative/huge-real Columns and non-pow2 BitsPerComponent"
+               (and (equal (okstr (funcall mk-pred "<< /Predictor 12 /Columns 0 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 2 /Columns 0 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 12 /Columns -5 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 12 /Columns 999999999999999999.5 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 12 /Colors 0 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 12 /BitsPerComponent 3 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor 2 /BitsPerComponent 3 >>")) "ERR pdf: invalid predictor parameters")
+                    (equal (okstr (funcall mk-pred "<< /Predictor (bad) >>")) "ERR pdf: unsupported predictor")
+                    (equal (okstr (pf/decode-one png1 "FlateDecode" (po "<< /Predictor 12 /Columns null >>") 64)) "A")
+                    (equal (okstr (pf/decode-one "x" "LZWDecode" (po "<< /EarlyChange (bad) >>") 64)) "ERR pdf: invalid LZW EarlyChange")))
+          (chk "null page attributes inherit from parent /Pages per ISO 32000-1 7.3.9"
+               (match (rd/open inh-pdf)
+                 ((r/Ok d) (match (rd/pages d)
+                             ((r/Ok ps) (and (fx= (len ps) 1)
+                                             (f64= (at (rd/page-media (at ps 0)) 2) 300.0)
+                                             (f64= (at (rd/page-media (at ps 0)) 3) 400.0)
+                                             (fx= (rd/page-rotate (at ps 0)) 90)))
+                             (_ nil)))
+                 (_ nil)))
+          (chk "endstreamfoo prefix inside stream body does not truncate stream"
+               (and (match (rd/open fake-end)
+                      ((r/Ok d) (match (rd/pages d)
+                                  ((r/Ok ps) (equal (okstr (rd/page-contents d (at ps 0))) "endstreamfoo\nBT ET"))
+                                  (_ nil)))
+                      (_ nil))
+                    (match (rd/open fake-decl)
+                      ((r/Ok d) (match (rd/pages d)
+                                  ((r/Ok ps) (equal (okstr (rd/page-contents d (at ps 0))) "BT\nendstreamfoo"))
+                                  (_ nil)))
+                      (_ nil))))
+          (chk "repair ignores non-standalone obj and trailer tokens"
+               (match (rd/open repair-spoof)
+                 ((r/Ok d) (match (rd/page-count d) ((r/Ok n) (fx= n 1)) (_ nil)))
+                 (_ nil)))
+          (chk "open-strict ignores non-standalone or unnumbered startxref tokens in trailing comments"
+               (match (rd/open-strict trail-sx (po/default-limits))
+                 ((r/Ok d) (and (not (rd/doc-repaired d))
+                                (match (rd/page-count d) ((r/Ok n) (fx= n 1)) (_ nil))))
+                 (_ nil)))
+          (chk "double-FlateDecode preserves trailing 0x0A/0x00/0x0D/0x20 zlib Adler-32 bytes in step-cap"
+               (let* ((steps (list (cons "FlateDecode" (po/PNull)) (cons "FlateDecode" (po/PNull))))
+                      (z0a (bytes-of (list 120 218 171 184 245 246 32 35 47 3 3 195 161 5 223 253 115
+                                           249 217 69 24 40 5 5 9 156 143 24 24 1 9 150 8 10)))
+                      (z00 (bytes-of (list 120 218 171 184 245 246 160 33 35 3 3 195 161 5 95 253 115
+                                           57 226 23 48 80 12 44 120 185 147 24 24 1 86 48 8 0)))
+                      (z0d (bytes-of (list 120 218 171 184 245 246 32 35 47 3 3 195 161 5 223 253 115
+                                           249 217 69 24 40 5 5 137 156 79 24 24 1 9 161 8 13)))
+                      (z20 (bytes-of (list 120 218 171 184 245 246 96 35 3 16 28 94 240 51 88 254 33
+                                           83 40 35 3 197 192 134 153 207 147 129 17 0 114 198 8 32)))
+                      (want68051 (rep (bytes-byte 0) 68051))
+                      (pdf-0a (cat "%PDF-1.7\n"
+                                   "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                                   "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                                   "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+                                   "4 0 obj\n<< /Length 34 /Filter [/FlateDecode /FlateDecode] >>\nstream\n"
+                                   z0a "\nendstream\nendobj\n"
+                                   "trailer\n<< /Root 1 0 R >>\n%%EOF\n")))
+                 (and (fx= (len z0a) 34) (fx= (byte z0a 33) 10)
+                      (match (pf/decode-chain z0a steps 1048576)
+                        ((r/Ok o) (and (fx= (len o) 68051) (equal o want68051)))
+                        (_ nil))
+                      (match (pf/decode-chain z00 steps 1048576)
+                        ((r/Ok o) (and (fx= (len o) 68435) (equal o (rep (bytes-byte 0) 68435))))
+                        (_ nil))
+                      (match (pf/decode-chain z0d steps 1048576)
+                        ((r/Ok o) (and (fx= (len o) 68053) (equal o (rep (bytes-byte 0) 68053))))
+                        (_ nil))
+                      (match (pf/decode-chain z20 steps 1048576)
+                        ((r/Ok o) (and (fx= (len o) 69178) (equal o (rep (bytes-byte 0) 69178))))
+                        (_ nil))
+                      (match (rd/open pdf-0a)
+                        ((r/Ok d) (match (rd/stream-data d (rd/load d 4))
+                                    ((r/Ok o) (and (fx= (len o) 68051) (equal o want68051)))
+                                    (_ nil)))
+                        (_ nil)))))
+          (chk "obj-int and dict-int handle most-negative-fixnum (-2^60) fallback without self-recursion"
+               (let ((mnf -1152921504606846976)
+                     (dk (po/PDict (list (cons "K" (po/PInt 7))))))
+                 (and (fx= (po/obj-int (po/PInt 7) mnf) 7)
+                      (fx= (po/obj-int (po/PReal 7.9) mnf) 7)
+                      (fx= (po/obj-int (po/PNull) mnf) mnf)
+                      (fx= (po/dict-int dk "K" mnf) 7)
+                      (fx= (po/dict-int dk "Missing" mnf) mnf)))))))
+
 ;; Entry point: every check must pass.
 (def main () -> str
   (let* ((all (append (lexer-checks) (filter-checks) (enc-checks) (writer-checks) (misc-checks) (roundtrip-checks) (text-checks) (review1-checks)
-                      (review1-text) (text-regress-checks) (swar-boundary-checks) (writer-serialization-checks)))
+                      (review1-text) (text-regress-checks) (swar-boundary-checks) (writer-serialization-checks)
+                      (reader-filter-hardening-checks)))
          (bad (failures all nil)))
     (if (null bad) (cat "ALL_TESTS_PASSED checks=" (str (length all))) (cat "FAIL: " (string-join bad ", ")))))
 

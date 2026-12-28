@@ -23,7 +23,9 @@
   (import result :as r)
   (import pdf_obj :as po)
   (import pdf_filter :as pf)
-  (import pdf_enc :as pe) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  (import pdf_enc :as pe)
+  ;; Non-inlined string equality helper; unreachable (fx< (len a) 0) self-call keeps code size compact across sites.
+  (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Document model
 
@@ -42,8 +44,8 @@
   ;; The cross-reference entry of an object number, or nil.
   (def xref-entry ((d Doc) (num i64)) -> (? XRef) (get (doc-xref d) num))
 
-  ;; A failed load or parse as a PErr object.
-  (def- perr ((m str)) -> po/Obj (po/PErr m))
+  ;; A failed load or parse as a PErr object; unreachable (fx< (len m) 0) self-call blocks cold error-path inlining.
+  (def- perr ((m str)) -> po/Obj (if (fx< (len m) 0) (perr m) (po/PErr m)))
 
   ;; Object loading
 
@@ -56,12 +58,18 @@
   (def- uint-scan ((s str) (p i64) (j i64) (n i64) (acc i64)) -> (values i64 i64)
     (let* ((b (if (fx< j n) (byte s j) 32)) (d (fx- b 48)))
       (cond ((and (fx>= d 0) (fx<= d 9) (fx< (fx- j p) 15)) (uint-scan s p (fx+ j 1) n (fx+ (fx* acc 10) d)))
-            ((or (fx= j p) (po/regular? b)) (values -1 p))
+            ((or (fx= j p) (and (not (or (fx= b 32) (fx= b 10) (fx= b 13))) (po/regular? b))) (values -1 p))
             (t (values acc j)))))
+
+  ;; True when offset q starts a standalone token (not after '/' or regular byte); unreachable self-call blocks inlining.
+  (def- kw-start? ((s str) (q i64)) -> bool
+    (if (fx< (len s) 0) (kw-start? s q)
+      (or (fx<= q 0) (let ((bp (byte s (fx- q 1)))) (and (not (po/regular? bp)) (not (fx= bp 47)))))))
 
   ;; True when the keyword kw starts at p and ends at a delimiter, whitespace or the end of input.
   (def- kw-at? ((s str) (p i64) (n i64) (kw str)) -> bool
-    (and (string-eq-at s p kw) (or (fx>= (fx+ p (len kw)) n) (not (po/regular? (byte s (fx+ p (len kw))))))))
+    (let ((e (fx+ p (len kw))))
+      (and (string-eq-at s p kw) (or (fx>= e n) (let ((b (byte s e))) (or (fx= b 10) (fx= b 13) (fx= b 32) (not (po/regular? b))))))))
 
   ;; Parses "N G obj" at p; returns the object number (-1 on mismatch) and the offset after "obj".
   (def- obj-header ((s str) (p i64) (n i64)) -> (values i64 i64)
@@ -80,7 +88,8 @@
   ;; True when "endstream" follows offset e after optional whitespace and comments within 64 bytes (the scan stops there, so a long run of spaces after a /Length costs 64 bytes, not the rest of the file).
   (def- endstream-at? ((s str) (e i64) (n i64)) -> bool
     (and (fx>= e 0) (fx<= e n)
-         (let* ((w (if (fx< (fx- n e) 64) n (fx+ e 64))) (k (po/skip-ws s e w))) (and (fx< k w) (string-eq-at s k "endstream")))))
+         (let* ((w (if (fx< (fx- n e) 64) n (fx+ e 64))) (k (po/skip-ws s e w)))
+           (and (fx< k w) (kw-at? s k n "endstream")))))
 
   ;; End of stream data at the first "endstream" at or after start (trailing EOL dropped), or -1. The keyword offsets
   ;; come from the document's index, so many streams with a wrong /Length cost a binary search each, not a scan of
@@ -98,14 +107,21 @@
       (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (fx< (at ix mid) p) (next-end ix p (fx+ mid 1) hi) (next-end ix p lo mid)))))
 
-  ;; Number of "endstream" keywords at or after p.
+  ;; Number of trailing-delimited "endstream" keywords at or after p.
   (def- count-ends ((s str) (p i64) (k i64)) -> i64
-    (let ((q (string-find s "endstream" p))) (if (fx< q 0) k (count-ends s (fx+ q 9) (fx+ k 1)))))
+    (let ((q (string-find s "endstream" p)))
+      (if (fx< q 0) k
+        (count-ends s (fx+ q 9)
+                    (if (or (fx>= (fx+ q 9) (len s)) (not (po/regular? (byte s (fx+ q 9))))) (fx+ k 1) k)))))
 
-  ;; Stores the offsets of the next k "endstream" keywords at or after p from slot i.
+  ;; Stores the offsets of the next k trailing-delimited "endstream" keywords at or after p from slot i.
   (def- fill-ends ((s str) (p i64) (ix !i64-vec) (i i64) (k i64)) -> !i64-vec
     (if (fx>= i k) ix
-      (let ((q (string-find s "endstream" p))) (if (fx< q 0) ix (fill-ends s (fx+ q 9) (i64-vec-set ix i q) (fx+ i 1) k)))))
+      (let ((q (string-find s "endstream" p)))
+        (cond ((fx< q 0) ix)
+              ((or (fx>= (fx+ q 9) (len s)) (not (po/regular? (byte s (fx+ q 9)))))
+               (fill-ends s (fx+ q 9) (i64-vec-set ix i q) (fx+ i 1) k))
+              (t (fill-ends s (fx+ q 9) ix i k))))))
 
   ;; Sorted offsets of every "endstream" keyword of s (the keyword cannot overlap itself).
   (def- end-index ((s str)) -> i64-vec
@@ -123,8 +139,8 @@
          (_ (values (int-or (load d num)) 64))))
       (_ (values -1 0))))
 
-  ;; The value of an integer object, else -1.
-  (def- int-or ((o po/Obj)) -> i64 (match o ((po/PInt x) x) (_ -1)))
+  ;; The value of an integer object, else -1; unreachable (fx< 1 0) self-call blocks multi-site inlining.
+  (def- int-or ((o po/Obj)) -> i64 (if (fx< 1 0) (int-or o) (match o ((po/PInt x) x) (_ -1))))
 
   ;; End of the data of a stream with dictionary kv starting at q: the declared length when "endstream" follows it, else the searched end (-1 when none); plus the parse cost of an indirect /Length.
   (def- stream-end ((d Doc) (kv (list (pair str po/Obj))) (q i64)) -> (values i64 i64)
@@ -147,8 +163,9 @@
   ;; The object number of a reference, or -1 for any other object.
   (def- ref-num ((o po/Obj)) -> i64 (match o ((po/PRef n _) n) (_ -1)))
 
-  ;; The entries of a dictionary or stream object (nil for any other).
-  (def- kv-of ((o po/Obj)) -> (list (pair str po/Obj)) (match o ((po/PDict kv) kv) ((po/PStream kv _) kv) (_ nil)))
+  ;; The entries of a dictionary or stream object (nil for any other); unreachable (fx< 1 0) self-call blocks inlining.
+  (def- kv-of ((o po/Obj)) -> (list (pair str po/Obj))
+    (if (fx< 1 0) (kv-of o) (match o ((po/PDict kv) kv) ((po/PStream kv _) kv) (_ nil))))
 
   ;; The value of object num at offset off without its stream body, whether "stream" follows a dictionary value, and the offset just past the value (and the keyword probe). PErr when the header does not match.
   (def- head-at ((d Doc) (num i64) (off i64)) -> (values po/Obj bool i64)
@@ -249,16 +266,22 @@
 
   ;; Cross-reference tables
 
-  ;; Adds an entry (num is never negative) unless the section already defined the object; numbers from cap on are dropped.
-  (def- add-entry ((m (!map i64 XRef)) (num i64) (e XRef) (cap i64)) -> (!map i64 XRef)
-    (if (or (fx>= num cap) (has m num)) m (put m num e)))
+  ;; Adds an entry unless the section already defined the object (skipped when fresh? holds on a first subsection); numbers >= cap are dropped.
+  (def- add-entry ((m (!map i64 XRef)) (num i64) (e XRef) (cap i64) (fresh? bool)) -> (!map i64 XRef)
+    (if (or (fx>= num cap) (and (not fresh?) (has m num))) m (put m num e)))
 
   ;; One classic entry "offset gen n|f" at p, with the offset past it, or nil when malformed.
   (def- table-row ((s str) (p i64)) -> (values (? XRef) i64)
-    (bind ((off i64) (p1 i64)) (uint-tok s p (len s))
-      (bind ((g i64) (p2 i64)) (uint-tok s p1 (len s))
-        (let* ((q (po/skip-ws s p2 (len s))) (ty (if (fx< q (len s)) (byte s q) 0)))
-          (values (cond ((or (fx< off 0) (fx< g 0)) nil) ((fx= ty 110) (XAt off g)) ((fx= ty 102) (XFree)) (t nil)) (fx+ q 1))))))
+    (let ((n (len s)))
+      (bind ((off i64) (p1 i64)) (uint-tok s p n)
+        (bind ((g i64) (p2 i64)) (uint-tok s p1 n)
+          (let* ((q (po/skip-ws s p2 n)) (ty (if (fx< q n) (byte s q) 0)) (q1 (fx+ q 1))
+                 (sep (or (fx>= q1 n) (let ((bn (byte s q1))) (or (fx= bn 13) (fx= bn 10) (fx= bn 32) (not (po/regular? bn)))))))
+            (values (cond ((or (fx< off 0) (fx< g 0) (not sep)) nil)
+                          ((fx= ty 110) (XAt off g))
+                          ((fx= ty 102) (XFree))
+                          (t nil))
+                    q1))))))
 
   ;; A subsection header at p: its first object number, entry count and the offset past them. The number is -1 when
   ;; malformed and -2 at "trailer" (with the offset past that keyword).
@@ -271,29 +294,33 @@
   ;; Reads a classic table up to "trailer": the entries of objects num up to stop, then the next subsection header (room is
   ;; how many more entries may be announced). Returns the section map and the trailer offset, or -1 for a malformed table
   ;; and -2 past the entry limit.
-  (def- table-loop ((s str) (p i64) (num i64) (stop i64) (m (!map i64 XRef)) (room i64) (cap i64)) -> (values (map i64 XRef) i64)
+  (def- table-loop ((s str) (p i64) (num i64) (stop i64) (m (!map i64 XRef)) (room i64) (cap i64) (fresh? bool))
+    -> (values (map i64 XRef) i64)
     (if (fx< num stop)
       (bind ((e (? XRef)) (q i64)) (table-row s p)
-        (if (null e) (values m -1) (table-loop s q (fx+ num 1) stop (add-entry m num e cap) room cap)))
+        (if (null e) (values m -1) (table-loop s q (fx+ num 1) stop (add-entry m num e cap fresh?) room cap fresh?)))
       (bind ((start i64) (count i64) (q i64)) (table-head s p)
         (cond ((fx< start 0) (values m (if (fx= start -2) q -1)))
               ((fx> count room) (values m -2))
-              (t (table-loop s q start (fx+ start count) m (fx- room count) cap))))))
+              (t (let ((empty? (fx= (len m) 0)))
+                   (table-loop s q start (fx+ start count) m (fx- room count) cap empty?)))))))
 
   ;; One cross-reference section: its entries, trailer dictionary, the /Prev offset (-1 when absent), the bytes its cross-reference stream decoding cost (charged to the total limit) and the /XRefStm offset it read (-1 if none).
   (struct Section (entries (map i64 XRef)) (trailer po/Obj) (prev i64) (decoded i64) (xstm i64))
 
-  ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless a newer section already read that stream (done): its entries are then all merged already.
-  (def- classic-section ((d Doc) (p i64) (done (map i64 bool))) -> (values (? Section) str)
+  ;; Parses a classic "xref" section at offset p (just after the keyword); a /XRefStm entry is merged under it, unless a newer section already read that stream (done, keyed by whitespace-trimmed offset): its entries are then all merged already.
+  (def- classic-section ((d Doc) (p i64) (done (map i64 i64))) -> (values (? Section) str)
     (let* ((s (doc-src d)) (n (len s)) (lim (doc-limits d)))
-      (bind ((m (map i64 XRef)) (tp i64)) (table-loop s p 0 0 (map) (po/limits-max-xref lim) (po/limits-max-objects lim))
+      (bind ((m (map i64 XRef)) (tp i64)) (table-loop s p 0 0 (map) (po/limits-max-xref lim) (po/limits-max-objects lim) t)
         (cond
           ((fx= tp -2) (values nil "pdf: too many cross-reference entries"))
           ((fx< tp 0) (values nil "pdf: malformed cross-reference table"))
-          (t (bind ((tr po/Obj) (q i64)) (po/parse-value s tp n 0 lim)
+          (t (bind ((tr po/Obj) (_q i64)) (po/parse-value s tp n 0 lim)
                (match tr
                  ((po/PDict _)
-                  (let* ((x (po/dict-int tr "XRefStm" -1)) (xs (if (or (fx< x 0) (has done x)) -1 x)))
+                  (let* ((x0 (po/dict-int tr "XRefStm" -1))
+                         (x (if (and (fx>= x0 0) (fx< x0 n)) (po/skip-ws s x0 n) -1))
+                         (xs (if (or (fx< x 0) (fx>= x n) (has done x)) -1 x)))
                     (bind ((sec (? Section)) (_e str) (w i64)) (if (fx< xs 0) (values nil "" 0) (stream-section d xs))
                       (values (make-section (if (null sec) m (let ((es (section-entries sec))) (merge-loop (map-keys es) es m 1))) tr (po/dict-int tr "Prev" -1) w xs) ""))))
                  (_ (values nil "pdf: missing or malformed trailer dictionary")))))))))
@@ -312,30 +339,38 @@
 
   ;; Decodes the entries of one /Index subsection (objects num up to stop) of an xref stream.
   (def- xs-entries ((data str) (pos i64) (num i64) (stop i64) (w0 i64) (w1 i64) (w2 i64) (m (!map i64 XRef))
-                    (cap i64)) -> (!map i64 XRef)
+                    (cap i64) (fresh? bool)) -> (!map i64 XRef)
     (if (fx>= num stop) m
       (let* ((ty (be-loop data pos w0 (if (fx= w0 0) 1 0))) (f2 (be-loop data (fx+ pos w0) w1 0)) (f3 (be-loop data (fx+ (fx+ pos w0) w1) w2 0))
              (e (case ty ((1) (XAt f2 f3)) ((2) (XIn f2 f3)) (else (XFree)))))
-        (xs-entries data (fx+ pos (fx+ (fx+ w0 w1) w2)) (fx+ num 1) stop w0 w1 w2 (add-entry m num e cap) cap))))
+        (xs-entries data (fx+ pos (fx+ (fx+ w0 w1) w2)) (fx+ num 1) stop w0 w1 w2 (add-entry m num e cap fresh?) cap fresh?))))
 
-  ;; Walks the /Index pairs of an xref stream.
+  ;; Walks the /Index pairs of an xref stream; subsections starting at or above cap are skipped in O(1).
   (def- xs-index ((data str) (idx (vec po/Obj)) (i i64) (pos i64) (w0 i64) (w1 i64) (w2 i64) (m (!map i64 XRef)) (cap i64))
     -> (map i64 XRef)
     (if (fx>= (fx+ i 1) (len idx)) m
-      (let ((start (po/obj-int (at idx i) 0)) (count (po/obj-int (at idx (fx+ i 1)) 0)))
-        (xs-index data idx (fx+ i 2) (fx+ pos (fx* count (fx+ (fx+ w0 w1) w2))) w0 w1 w2
-                  (xs-entries data pos start (fx+ start count) w0 w1 w2 m cap) cap))))
+      (let* ((start (int-or (at idx i))) (count (int-or (at idx (fx+ i 1))))
+             (wl (fx+ (fx+ w0 w1) w2)) (empty? (fx= (len m) 0))
+             ((m2 (!map i64 XRef))
+              (if (fx>= start cap) m
+                (let ((stop0 (fx+ start count)))
+                  (xs-entries data pos start (if (fx> stop0 cap) cap stop0) w0 w1 w2 m cap empty?)))))
+        (xs-index data idx (fx+ i 2) (fx+ pos (fx* count wl)) w0 w1 w2 m2 cap))))
 
-  ;; Total entry count of an /Index array (negative counts make it -1).
+  ;; Total entry count of an even-length /Index array (-2 on odd length, -1 on negative, non-integer, or >64M counts).
   (def- index-total ((idx (vec po/Obj)) (i i64) (acc i64)) -> i64
-    (cond ((fx>= (fx+ i 1) (len idx)) acc)
-          ((fx> acc 1099511627776) -1)
-          ((or (fx< (po/obj-int (at idx (fx+ i 1)) -1) 0) (fx< (po/obj-int (at idx i) -1) 0)) -1)
-          (t (index-total idx (fx+ i 2) (fx+ acc (po/obj-int (at idx (fx+ i 1)) 0))))))
+    (cond ((not (fx= (fxand (len idx) 1) 0)) -2)
+          ((fx>= i (len idx)) acc)
+          (t (let ((s0 (int-or (at idx i))) (c0 (int-or (at idx (fx+ i 1)))))
+               (if (or (fx< s0 0) (fx> s0 1000000000000000000) (fx< c0 0) (fx> c0 67108864) (fx> (fx+ acc c0) 67108864))
+                 -1
+                 (index-total idx (fx+ i 2) (fx+ acc c0)))))))
 
-  ;; Field width i of a three-element /W array, or -1 when it is not an integer in 0..8.
+  ;; Field width i of a three-element /W array, or -1 when it is not an exact integer in 0..8.
   (def- field-w ((w po/Obj) (i i64)) -> i64
-    (match w ((po/PArr xs) (let ((v (if (fx= (len xs) 3) (po/obj-int (at xs i) -1) -1))) (if (fx> v 8) -1 v))) (_ -1)))
+    (match w
+      ((po/PArr xs) (if (fx= (len xs) 3) (let ((v (int-or (at xs i)))) (if (and (fx>= v 0) (fx<= v 8)) v -1)) -1))
+      (_ -1)))
 
   ;; Parses a cross-reference stream object at offset off (nil and an error text on failure); also returns its decoding work (failed decodes included), which the section chain charges to the total limit.
   (def- stream-section ((d Doc) (off i64)) -> (values (? Section) str i64)
@@ -356,8 +391,9 @@
            (total (index-total idx 0 0)))
       (cond
         ((not (se? (po/dict-name st "Type" "") "XRef")) (values nil "pdf: cross-reference stream lacks /Type /XRef" 0))
-        ((or (fx< w0 0) (fx< w1 0) (fx< w2 0) (fx= wl 0))
+        ((or (fx< (fxor w0 (fxor w1 w2)) 0) (fx= wl 0))
          (values nil "pdf: malformed /W in cross-reference stream" 0))
+        ((fx= total -2) (values nil "pdf: malformed /Index in cross-reference stream" 0))
         ((or (fx< total 0) (fx> total (po/limits-max-xref lim))) (values nil "pdf: too many cross-reference entries" 0))
         (t (bind ((res (r/Result str str)) (cost i64)) (stream-data-cost d st)
              (match res
@@ -379,7 +415,7 @@
     (if (fx>= i (len xs)) (reverse acc) (nv-loop xs (fx+ i 1) (cons (po/obj-num (at xs i) 0.0) acc))))
 
   ;; Parses the section at offset off (classic table or xref stream); done tracks /XRefStm streams already read in O(1).
-  (def- section-at ((d Doc) (off i64) (done (map i64 bool))) -> (values (? Section) str)
+  (def- section-at ((d Doc) (off i64) (done (map i64 i64))) -> (values (? Section) str)
     (let* ((s (doc-src d)) (n (len s)) (p (if (and (fx>= off 0) (fx< off n)) (po/skip-ws s off n) n)))
       (cond ((fx>= p n) (values nil "pdf: startxref offset out of range"))
             ((kw-at? s p n "xref") (classic-section d (fx+ p 4) done))
@@ -393,26 +429,26 @@
   (def- chain-doc ((d Doc) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj)))) -> (values Doc str)
     (values (doc-with-trailer (doc-with-xref d m) (po/PDict (reverse tr-rev))) ""))
 
-  ;; Follows the /Prev chain newest first, merging entries and trailers in O(total-keys) time; offsets already seen
-  ;; stop the chain in O(1) via hash sets, and so does cross-reference stream decoding past the total limit (used bytes
-  ;; so far, checked first so that the last section counts too; an error when strict).
-  (def- chain ((d Doc) (off i64) (seen (map i64 bool)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj)))
-               (k i64) (strict bool) (done (map i64 bool)) (used i64)) -> (values Doc str)
-    (cond
-      ((fx> used (po/limits-max-total (doc-limits d)))
-       (if strict (values d "pdf: decoded cross-reference streams exceed limit") (chain-doc d m tr-rev)))
-      ((fx< off 0) (chain-doc d m tr-rev))
-      ((has seen off) (if strict (values d "pdf: cyclic /Prev chain") (chain-doc d m tr-rev)))
-      ((fx> k 1024) (values d "pdf: too many cross-reference sections"))
-      (t (bind ((sec (? Section)) (err str)) (section-at (doc-with-xref d m) off done)
-           (if (null sec)
-             (if (or strict (fx= k 0)) (values d err) (chain-doc d m tr-rev))
-             (let ((m2 (merge-older m (section-entries sec))))
-               (if (fx> (len m2) (po/limits-max-xref (doc-limits d))) (values d "pdf: too many cross-reference entries")
-                 (chain d (section-prev sec) (put seen off t) m2 (rev-onto-kv (kv-of (section-trailer sec)) tr-rev)
-                        (fx+ k 1) strict
-                        (if (fx< (section-xstm sec) 0) done (put done (section-xstm sec) t))
-                        (fx+ used (section-decoded sec))))))))))
+  ;; Follows the /Prev chain newest first, merging entries and trailers in O(total-keys) time; whitespace-normalized
+  ;; offsets already seen stop the chain in O(1) via hash sets, and so does cross-reference stream decoding past the total limit.
+  (def- chain ((d Doc) (off i64) (seen (map i64 i64)) (m (map i64 XRef)) (tr-rev (list (pair str po/Obj)))
+               (k i64) (strict bool) (done (map i64 i64)) (used i64)) -> (values Doc str)
+    (let* ((s (doc-src d)) (n (len s)) (p (if (and (fx>= off 0) (fx< off n)) (po/skip-ws s off n) n)))
+      (cond
+        ((fx> used (po/limits-max-total (doc-limits d)))
+         (if strict (values d "pdf: decoded cross-reference streams exceed limit") (chain-doc d m tr-rev)))
+        ((fx< off 0) (chain-doc d m tr-rev))
+        ((and (fx< p n) (has seen p)) (if strict (values d "pdf: cyclic /Prev chain") (chain-doc d m tr-rev)))
+        ((fx> k 1024) (values d "pdf: too many cross-reference sections"))
+        (t (bind ((sec (? Section)) (err str)) (section-at (doc-with-xref d m) p done)
+             (if (null sec)
+               (if (or strict (fx= k 0)) (values d err) (chain-doc d m tr-rev))
+               (let ((m2 (merge-older m (section-entries sec))))
+                 (if (fx> (len m2) (po/limits-max-xref (doc-limits d))) (values d "pdf: too many cross-reference entries")
+                   (chain d (section-prev sec) (put seen p 1) m2 (rev-onto-kv (kv-of (section-trailer sec)) tr-rev)
+                          (fx+ k 1) strict
+                          (if (fx< (section-xstm sec) 0) done (put done (section-xstm sec) 1))
+                          (fx+ used (section-decoded sec)))))))))))
 
   ;; The entries of m and of an older section (m wins), walking only the smaller of the two maps.
   (def- merge-older ((m (map i64 XRef)) (sec (map i64 XRef))) -> (map i64 XRef)
@@ -420,12 +456,12 @@
 
   ;; Repair scan
 
-  ;; Start of the "N G" header before an "obj" keyword at q, or -1.
+  ;; Start of the standalone "N G" header before an "obj" keyword at q, or -1.
   (def- header-before ((s str) (q i64)) -> i64
     (let* ((a (back-ws s (fx- q 1))) (g0 (back-digits s a)))
       (if (or (fx= g0 a) (fx< a 0)) -1
         (let* ((b (back-ws s g0)) (n0 (back-digits s b)))
-          (if (or (fx= n0 b) (fx= b g0)) -1 (fx+ n0 1))))))
+          (if (or (fx= n0 b) (fx= b g0) (not (kw-start? s (fx+ n0 1)))) -1 (fx+ n0 1))))))
 
   ;; Index of the last non-whitespace byte at or before i (i itself when it is not whitespace).
   (def- back-ws ((s str) (i i64)) -> i64 (if (and (fx>= i 0) (po/ws? (byte s i))) (back-ws s (fx- i 1)) i))
@@ -449,12 +485,18 @@
   ;; byte are spent. Candidates that do not overlap spend at most about 5 bytes per byte (64 per 16-byte object).
   (def- repair-budget ((s str)) -> i64 (fx+ (fx* 8 (len s)) 65536))
 
-  ;; The last "trailer" dictionary holding /Root, else PNull (the best one found before the budget ran out).
+  ;; The last standalone "trailer" dictionary holding /Root, else PNull (the best one found before the budget ran out).
   (def- scan-trailers ((d Doc) (p i64) (best po/Obj) (budget i64)) -> po/Obj
-    (let* ((s (doc-src d)) (q (string-find s "trailer" p)))
-      (if (or (fx< q 0) (fx<= budget 0)) best
-        (bind ((tr po/Obj) (e i64)) (po/parse-value s (fx+ q 7) (len s) 0 (doc-limits d))
-          (scan-trailers d (fx+ q 7) (if (po/dict-has? tr "Root") tr best) (fx- budget (fx+ (fx- e q) 64)))))))
+    (let* ((s (doc-src d))
+           (n (len s))
+           (q (string-find s "trailer" p)))
+      (cond
+        ((or (fx< q 0) (fx<= budget 0)) best)
+        ((not (and (kw-start? s q) (kw-at? s q n "trailer")))
+         (scan-trailers d (fx+ q 7) best budget))
+        (t
+         (bind ((tr po/Obj) (e i64)) (po/parse-value s (fx+ q 7) n 0 (doc-limits d))
+           (scan-trailers d (fx+ q 7) (if (po/dict-has? tr "Root") tr best) (fx- budget (fx+ (fx- e q) 64))))))))
 
   ;; A trailer synthesized from the newest xref-stream or catalog object when no trailer keyword exists. Objects are probed without their stream bodies under the repair budget, which also pays for the extent checks of synth-pick.
   (def- synth-trailer ((d Doc) (ks (list i64)) (best po/Obj) (budget i64)) -> po/Obj
@@ -497,15 +539,15 @@
 
   ;; The object streams to decode, in ascending order: the ones XIn entries name or, in a rebuilt document (which has no
   ;; XIn entries), the objects with "ObjStm" in their first 512 bytes.
-  (def- objstm-nums ((d Doc) (ks (list i64)) (acc (map i64 bool))) -> (list i64)
+  (def- objstm-nums ((d Doc) (ks (list i64)) (acc (map i64 i64))) -> (list i64)
     (if (null ks) (map-keys acc)
       (let ((s (doc-src d)))
         (objstm-nums d (cdr ks)
                      (match (get-or (doc-xref d) (car ks) (XFree))
-                       ((XIn stm _) (put acc stm t))
+                       ((XIn stm _) (put acc stm 1))
                        ((XAt off _)
                         (if (and (doc-repaired d) (fx>= (find-within s "ObjStm" off (if (fx< (fx+ off 512) (len s)) (fx+ off 512) (len s))) 0))
-                          (put acc (car ks) t) acc))
+                          (put acc (car ks) 1) acc))
                        (_ acc))))))
 
   ;; True when d may have object streams. Only cross-reference streams make XIn entries, and the merged trailer keeps their
@@ -524,16 +566,18 @@
         (bind ((off i64) (p2 i64)) (uint-tok s p1 n)
           (if (or (fx< num 0) (fx<= off prev)) (reverse acc) (objstm-pairs s p2 n (fx+ k 1) count off (cons (cons num off) acc)))))))
 
-  ;; Parses the objects of one object stream; only objects the xref places in this stream are kept (the repair path keeps every object not defined directly).
+  ;; Parses the objects of one object stream; only objects the xref places in this stream are kept (the repair path keeps every object below max-objects not defined directly).
   (def- objstm-objects ((d Doc) (stm i64) (data str) (first i64) (ps (list (pair i64 i64))) (m (!map i64 po/Obj))) -> (!map i64 po/Obj)
-    (if (or (null ps) (fx>= (len m) (po/limits-max-objects (doc-limits d)))) m
-      (let* ((num (car (car ps))) (off (fx+ first (cdr (car ps)))) (e (get (doc-xref d) num))
-             (keep (and (not (has m num)) (if (doc-repaired d) (null e) (match e ((XIn s2 _) (fx= s2 stm)) (_ nil))))))
-        (objstm-objects d stm data first (cdr ps)
-                        (if (and keep (fx< off (len data)))
-                          (bind ((o po/Obj) (_q i64)) (po/parse-value data off (region-end data first (cdr ps)) 0 (doc-limits d))
-                            (match o ((po/PErr _) m) ((po/POp _) m) (_ (put m num o))))
-                          m)))))
+    (let ((cap (po/limits-max-objects (doc-limits d))))
+      (if (or (null ps) (fx>= (len m) cap)) m
+        (let* ((num (car (car ps))) (off (fx+ first (cdr (car ps)))) (e (get (doc-xref d) num))
+               (keep (and (fx>= num 0) (fx< num cap) (not (has m num))
+                          (if (doc-repaired d) (null e) (match e ((XIn s2 _) (fx= s2 stm)) (_ nil))))))
+          (objstm-objects d stm data first (cdr ps)
+                          (if (and keep (fx< off (len data)))
+                            (bind ((o po/Obj) (_q i64)) (po/parse-value data off (region-end data first (cdr ps)) 0 (doc-limits d))
+                              (match o ((po/PErr _) m) ((po/POp _) m) (_ (put m num o))))
+                            m))))))
 
   ;; End of an object's region inside an object stream: the next object's offset (offsets strictly increase), else the end of the data.
   (def- region-end ((data str) (first i64) (rest (list (pair i64 i64)))) -> i64
@@ -562,14 +606,16 @@
 
   ;; Opening
 
-  ;; Offset of the last "startxref" in the final 4 KiB, or -1.
-  (def- find-startxref ((s str)) -> i64
-    (let ((from (if (fx> (len s) 4096) (fx- (len s) 4096) 0)))
-      (last-find s "startxref" from -1)))
-
-  ;; Last occurrence of a needle at or after p.
-  (def- last-find ((s str) (needle str) (p i64) (best i64)) -> i64
-    (let ((q (string-find s needle p))) (if (fx< q 0) best (last-find s needle (fx+ q 1) q))))
+  ;; Scans "startxref" occurrences in s[p..n) and keeps the last standalone keyword followed by an unsigned integer.
+  (def- last-startxref ((s str) (p i64) (n i64) (best i64)) -> i64
+    (let ((q (string-find s "startxref" p)))
+      (cond
+        ((fx< q 0) best)
+        ((not (and (kw-start? s q) (kw-at? s q n "startxref")))
+         (last-startxref s (fx+ q 9) n best))
+        (t
+         (bind ((v i64) (_e i64)) (uint-tok s (fx+ q 9) n)
+           (last-startxref s (fx+ q 9) n (if (fx>= v 0) v best)))))))
 
   ;; Header version ("1.7"), or "" when there is no %PDF- header in the first 1 KiB.
   (def- header-version ((s str)) -> str
@@ -585,8 +631,7 @@
 
   ;; Reads the cross-reference data and object streams of the bare document d0; the text is "" on success.
   (def- open-doc ((d0 Doc) (repair? bool)) -> (values Doc str)
-    (let* ((s (doc-src d0)) (sx (find-startxref s))
-           (off (if (fx< sx 0) -1 (bind ((v i64) (_e i64)) (uint-tok s (fx+ sx 9) (len s)) v))))
+    (let* ((s (doc-src d0)) (off (last-startxref s (if (fx> (len s) 4096) (fx- (len s) 4096) 0) (len s) -1)))
       (bind ((d1 Doc) (e1 str))
             (if (fx< off 0) (values d0 "pdf: startxref not found") (chain d0 off (map) (map) nil 0 (not repair?) (map) 0))
         (bind ((d Doc) (err str))
@@ -634,8 +679,9 @@
     (make-inh (own-or n "Resources" (inh-res h)) (own-or n "MediaBox" (inh-media h)) (own-or n "CropBox" (inh-crop h))
               (own-or n "Rotate" (inh-rot h))))
 
-  ;; The value of key in dictionary n, or the inherited one when n has no such key.
-  (def- own-or ((n po/Obj) (key str) (inherited po/Obj)) -> po/Obj (or (po/dict-get n key) inherited))
+  ;; The value of key in dictionary n, or the inherited one when n lacks key or sets it to null (ISO 32000-1 7.3.9).
+  (def- own-or ((n po/Obj) (key str) (inherited po/Obj)) -> po/Obj
+    (let ((v (po/dict-get n key))) (if (or (null v) (match v ((po/PNull) t) (_ nil))) inherited v)))
 
   ;; Resolved number i of an array (0 for anything else).
   (def- num-at ((d Doc) (xs (vec po/Obj)) (i i64)) -> f64 (po/obj-num (resolve-dict d (at xs i)) 0.0))
@@ -666,7 +712,9 @@
         (if (fx>= idx (len xs))
           (walk d (cdr ws) seen acc count steps)
           (let* ((obj (at xs idx)) (num (ref-num obj))
-                 (max-pages (po/limits-max-pages (doc-limits d))) (max-steps (fx+ (fx* 4 max-pages) 1024)))
+                 (m0 (po/limits-max-pages (doc-limits d)))
+                 (max-pages (cond ((fx< m0 0) 0) ((fx> m0 67108864) 67108864) (t m0)))
+                 (max-steps (fx+ (fx* 4 max-pages) 1024)))
             (cond
               ((fx> steps max-steps) (values nil "pdf: page tree too large"))
               ((and (fx>= num 0) (has seen num)) (values nil "pdf: page tree cycle"))
@@ -674,7 +722,7 @@
               (t
                (let ((node (resolve-dict d obj))
                      (seen2 (if (fx>= num 0) (put seen num 1) seen))
-                     (ws1 (cons (make-work xs (fx+ idx 1) (work-inh w) depth) (cdr ws))))
+                     (ws1 (if (fx< (fx+ idx 1) (len xs)) (cons (make-work xs (fx+ idx 1) (work-inh w) depth) (cdr ws)) (cdr ws))))
                  (match node
                    ((po/PErr m) (values nil m))
                    ((po/PDict _)
@@ -685,6 +733,7 @@
                         (values nil "pdf: page tree cycle")
                         (let ((h (inherit node (work-inh w))))
                           (match (resolve d kraw)
+                            ((po/PErr m) (values nil m))
                             ((po/PArr kxs)
                              (cond
                                ((fx> mark 0) (values nil "pdf: page tree cycle"))
@@ -750,7 +799,7 @@
   (def page-contents-cost ((d Doc) (p Page) (room i64)) -> (values (r/Result str str) i64)
     (let* ((cc (content-cap (doc-limits d))) (eff (if (fx< room cc) room cc)))
       (match (dict-res d (page-dict p) "Contents")
-        ((po/PArr xs) (contents-join d xs 0 (strbuf-new 4096) 0 room 0))
+        ((po/PArr xs) (contents-join d xs 0 (strbuf-new 4096) 0 room 0 (map)))
         ((po/PErr m) (values (r/Err m) 0))
         (so (match so
               ((po/PStream _ _)
@@ -766,36 +815,48 @@
   ;; The most decoded content one page may produce: the total limit, at most the 64 MiB runtime string cap.
   (def content-cap ((lim po/Limits)) -> i64 (let ((t1 (po/limits-max-total lim))) (if (fx< t1 67108863) t1 67108863)))
 
-  ;; Concatenates decoded content streams (each followed by "\n" unless it already ends with one) within the content cap (total bounds the joined length) and room (spent is the decoding work so far).
-  (def- contents-join ((d Doc) (xs (vec po/Obj)) (i i64) (sb !strbuf) (total i64) (room i64) (spent i64)) -> (values (r/Result str str) i64)
+  ;; Concatenates decoded content streams within the content cap and room, memoizing indirect non-streams in non-stm.
+  (def- contents-join ((d Doc) (xs (vec po/Obj)) (i i64) (sb !strbuf) (total i64) (room i64) (spent i64)
+                       (non-stm (map i64 i64))) -> (values (r/Result str str) i64)
     (if (fx>= i (len xs)) (values (r/Ok (strbuf-to-str sb)) spent)
       (let* ((rem-out (fx- (content-cap (doc-limits d)) total))
              (rem-work (fx- room spent))
              (step-cap (if (fx< rem-out rem-work) rem-out rem-work)))
         (if (fx< step-cap 0)
           (values (r/Err "pdf: decoded content exceeds limit") spent)
-          (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d (at xs i) step-cap)
-            (match res
-              ((r/Ok b)
-               (let* ((nl (if (and (fx> (len b) 0) (fx= (byte b (fx- (len b) 1)) 10)) 0 1)) (t2 (fx+ total (fx+ (len b) 1))) (s2 (fx+ spent (fx+ w nl))))
-                 (if (or (fx> t2 (content-cap (doc-limits d))) (fx> s2 room)) (values (r/Err "pdf: decoded content exceeds limit") s2)
-                   (contents-join d xs (fx+ i 1) (if (fx= nl 0) (strbuf-push-str! sb b) (strbuf-push-byte! (strbuf-push-str! sb b) 10)) t2 room s2))))
-              ((r/Err e)
-               (if (se? e "pdf: not a stream")
-                 (contents-join d xs (fx+ i 1) sb total room (fx+ spent w))
-                 (values (r/Err (content-err d e step-cap)) (fx+ spent w))))))))))
+          (let* ((elem (at xs i)) (num (ref-num elem)))
+            (if (and (fx>= num 0) (has non-stm num))
+              (contents-join d xs (fx+ i 1) sb total room spent non-stm)
+              (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d elem step-cap)
+                (match res
+                  ((r/Ok b)
+                   (let* ((nl (if (and (fx> (len b) 0) (fx= (byte b (fx- (len b) 1)) 10)) 0 1))
+                          (t2 (fx+ total (fx+ (len b) 1))) (s2 (fx+ spent (fx+ w nl))))
+                     (if (or (fx> t2 (content-cap (doc-limits d))) (fx> s2 room))
+                       (values (r/Err "pdf: decoded content exceeds limit") s2)
+                       (contents-join d xs (fx+ i 1) (if (fx= nl 0) (strbuf-push-str! sb b) (strbuf-push-byte! (strbuf-push-str! sb b) 10)) t2 room s2 non-stm))))
+                  ((r/Err e)
+                   (if (se? e "pdf: not a stream")
+                     (contents-join d xs (fx+ i 1) sb total room (fx+ spent w) (if (fx>= num 0) (put non-stm num 1) non-stm))
+                     (values (r/Err (content-err d e step-cap)) (fx+ spent w))))))))))))
 
   ;; Metadata
 
   ;; A decoded Info field (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) as UTF-8, or nil when absent or not a string. Undecodable byte strings come back as "<hex>".
   (def info-field ((d Doc) (key str)) -> (? str)
-    (text-field d (dict-res d (doc-trailer d) "Info") key))
+    (text-field d (resolve-dict d (po/dict-get-or-null (doc-trailer d) "Info")) key))
+
+  ;; Decodes a resolved PDF text-string object (capped at 16 MiB so UTF-8 or hex expansion never hits the 64 MiB string limit).
+  (def- decode-field-obj ((o po/Obj)) -> (? str)
+    (match o
+      ((po/PStr v)
+       (if (fx> (len v) 16777216) nil
+         (bind ((txt str) (ok bool)) (pe/decode-text-string v) (if ok txt (po/hex-encode v)))))
+      (_ nil)))
 
   ;; A text string entry of dictionary o decoded as info-field does, or nil.
   (def- text-field ((d Doc) (o po/Obj) (key str)) -> (? str)
-    (match (dict-res d o key)
-      ((po/PStr v) (bind ((txt str) (ok bool)) (pe/decode-text-string v) (if ok txt (po/hex-encode v))))
-      (_ nil)))
+    (decode-field-obj (resolve-dict d (po/dict-get-or-null o key))))
 
   ;; The standard Info fields that are present, as (key . value) pairs.
   (def metadata ((d Doc)) -> (list (pair str str))
@@ -887,12 +948,6 @@
       ((po/PInt i) (values (if (and (fx>= i 0) (fx< i (len ps))) i -1) pi))
       (_ (values -1 pi))))
 
-  ;; The destination object of an annotation or outline item a with action act: its /Dest, or the /D of a GoTo action.
-  (def- dest-obj ((a po/Obj) (act po/Obj)) -> po/Obj
-    (cond ((po/dict-has? a "Dest") (po/dict-get-or-null a "Dest"))
-          ((se? (po/dict-name act "S" "") "GoTo") (po/dict-get-or-null act "D"))
-          (t (po/PNull))))
-
   ;; Page index of a destination using lazy O(1) page-index state pi (at most 8 nested /D dicts).
   (def- dest-page-k ((d Doc) (ps (vec Page)) (pi PageIdx) (dest po/Obj) (k i64)) -> (values i64 PageIdx)
     (if (fx> k 8) (values -1 pi)
@@ -904,8 +959,8 @@
 
   ;; The annotations of a page, in /Annots order (at most max-n, clamped to 0..100000).
   (def page-annots-limit ((d Doc) (ps (vec Page)) (p Page) (max-n i64)) -> (list Annot)
-    (match (dict-res d (page-dict p) "Annots")
-      ((po/PArr xs) (annots-loop d ps (pageidx-empty ps) xs 0 (if (fx> max-n 100000) 100000 max-n) nil))
+    (match (resolve-dict d (po/dict-get-or-null (page-dict p) "Annots"))
+      ((po/PArr xs) (annots-loop d ps (pageidx-empty ps) xs 0 (if (fx> max-n 100000) 100000 max-n) (map) nil))
       (_ nil)))
 
   ;; The annotations of a page, in /Annots order (at most 100000).
@@ -918,14 +973,15 @@
   ;; The starting scan state of a document (no records, empty memo).
   (def annotscan-empty () -> AnnotScan (make-annotscan nil 0 (map) (pageidx-empty (vec))))
 
-  ;; Resolves o through memo m: every indirect object loads at most once per document scan (32-link chains).
+  ;; Resolves o through memo m without copying stream payloads: every indirect object loads at most once per scan (32-link chains).
   (def- mres ((d Doc) (m (map i64 po/Obj)) (o po/Obj) (k i64)) -> (values po/Obj (map i64 po/Obj))
     (match o
       ((po/PRef num _)
        (cond ((has m num) (values (get-or m num (po/PNull)) m))
              ((fx> k 32) (values (perr "pdf: reference chain too long") m))
-             (t (bind ((v po/Obj) (m2 (map i64 po/Obj))) (mres d m (load d num) (fx+ k 1))
+             (t (bind ((v po/Obj) (m2 (map i64 po/Obj))) (mres d m (load-as d num t) (fx+ k 1))
                   (values v (put m2 num v))))))
+      ((po/PStream kv _) (values (po/PDict kv) m))
       (_ (values o m))))
 
   ;; Memoized /Rect: the array and its four elements resolve through m.
@@ -951,6 +1007,30 @@
           ((po/PDict _) (dest-m d ps pi m1 (po/dict-get-or-null r "D") (fx+ k 1)))
           (_ (values -1 pi m1))))))
 
+  ;; Resolves an annotation's /A action into a compact (URI . GoTo-D) summary cached at negative keys in m so large shared action dicts scan once.
+  (def- action-summary-m ((d Doc) (m (map i64 po/Obj)) (araw (? po/Obj))) -> (values str po/Obj (map i64 po/Obj))
+    (if (null araw) (values "" (po/PNull) m)
+      (let ((anum (ref-num araw)) (ak (fx- -1 (ref-num araw))))
+        (if (and (fx>= anum 0) (has m ak))
+          (match (get-or m ak (po/PNull))
+            ((po/PStream kv u) (values u (if (null kv) (po/PNull) (cdr (car kv))) m))
+            (_ (values "" (po/PNull) m)))
+          (bind ((act po/Obj) (m1 (map i64 po/Obj))) (mres d m araw 0)
+            (bind ((uri po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (po/dict-get-or-null act "URI") 0)
+              (let* ((us (po/obj-str uri ""))
+                     (gd (if (se? (po/dict-name act "S" "") "GoTo") (po/dict-get-or-null act "D") (po/PNull)))
+                     (m3 (if (fx>= anum 0) (put m2 ak (po/PStream (list (cons "D" gd)) us)) m2)))
+                (values us gd m3))))))))
+
+  ;; Builds one Annot record from resolved dictionary a, memoizing indirect /A, /URI, /Rect and /Dest objects in m.
+  (def- build-annot-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (a po/Obj))
+      -> (values Annot PageIdx (map i64 po/Obj))
+    (bind ((us str) (gd po/Obj) (m1 (map i64 po/Obj))) (action-summary-m d m (po/dict-get a "A"))
+      (bind ((rc (vec f64)) (m2 (map i64 po/Obj))) (rect-m d m1 (po/dict-get-or-null a "Rect"))
+        (let ((dst (let ((dv (po/dict-get a "Dest"))) (if (null dv) gd dv))))
+          (bind ((dp i64) (pi2 PageIdx) (m3 (map i64 po/Obj))) (dest-m d ps pi m2 dst 0)
+            (values (make-annot (po/dict-name a "Subtype" "") rc us dp) pi2 m3))))))
+
   ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is skipped, and every indirect object resolves at most once per document through the memo carried by prev.
   (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
     (let ((m (annotscan-memo prev))
@@ -974,12 +1054,8 @@
           (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
             (match a
               ((po/PDict _)
-               (bind ((act po/Obj) (m2 (map i64 po/Obj))) (mres d m1 (po/dict-get-or-null a "A") 0)
-                 (bind ((uri po/Obj) (m3 (map i64 po/Obj))) (mres d m2 (po/dict-get-or-null act "URI") 0)
-                   (bind ((rc (vec f64)) (m4 (map i64 po/Obj))) (rect-m d m3 (po/dict-get-or-null a "Rect"))
-                     (bind ((dp i64) (pi2 PageIdx) (m5 (map i64 po/Obj))) (dest-m d ps pi m4 (dest-obj a act) 0)
-                       (scan-loop d ps pi2 xs (fx+ i 1) stop m5
-                                  (cons (make-annot (po/dict-name a "Subtype" "") rc (po/obj-str uri "") dp) acc)))))))
+               (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 a)
+                 (scan-loop d ps pi2 xs (fx+ i 1) stop m2 (cons ann acc))))
               (_ (scan-loop d ps pi xs (fx+ i 1) stop m1 acc))))))))
 
   ;; A page link-URI scan: non-empty /URI strings, /Annots entries visited (every kind), the document's resolution memo and the /URI string of every indirect action already read (a shared action dictionary is scanned once).
@@ -1030,21 +1106,16 @@
                 (scan-link-uris-loop d xs (fx+ i 1) stop max-links kept m2 am2 acc)
                 (scan-link-uris-loop d xs (fx+ i 1) stop max-links (fx+ kept 1) m2 am2 (cons us acc)))))))))
 
-  ;; Builds the annotation records up to cap entries using lazy O(1) page-index state pi.
+  ;; Builds the annotation records up to cap entries using lazy O(1) page-index state pi and object memo m.
   (def- annots-loop ((d Doc) (ps (vec Page)) (pi PageIdx) (xs (vec po/Obj))
-                     (i i64) (cap i64) (acc (list Annot))) -> (list Annot)
+                     (i i64) (cap i64) (m (map i64 po/Obj)) (acc (list Annot))) -> (list Annot)
     (if (or (fx>= i (len xs)) (fx>= i cap)) (reverse acc)
-      (let ((a (resolve-dict d (at xs i))))
+      (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m (at xs i) 0)
         (match a
           ((po/PDict _)
-           (let* ((act (dict-res d a "A")) (uri (dict-res d act "URI")))
-             (bind ((dp i64) (pi2 PageIdx)) (dest-page-k d ps pi (dest-obj a act) 0)
-               (annots-loop d ps pi2 xs (fx+ i 1) cap
-                            (cons (make-annot (po/dict-name a "Subtype" "")
-                                              (rect-of d (po/dict-get-or-null a "Rect") (vec 0.0 0.0 0.0 0.0))
-                                              (po/obj-str uri "") dp)
-                                  acc)))))
-          (_ (annots-loop d ps pi xs (fx+ i 1) cap acc))))))
+           (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 a)
+             (annots-loop d ps pi2 xs (fx+ i 1) cap m2 (cons ann acc))))
+          (_ (annots-loop d ps pi xs (fx+ i 1) cap m1 acc))))))
 
   ;; One outline (bookmark) item: decoded title, nesting level (0 for top level) and destination page index (-1).
   (struct Outline (title str) (level i64) (page i64))
@@ -1052,25 +1123,51 @@
   ;; Pending outline traversal item: a node reference and its level.
   (struct OWork (ref po/Obj) (level i64))
 
+  ;; Decoded /Title of outline dictionary o ("" when absent or oversized), memoizing indirect title objects in tm.
+  (def- outline-title-m ((d Doc) (o po/Obj) (tm (map i64 po/Obj))) -> (values str (map i64 po/Obj))
+    (let ((raw (po/dict-get o "Title")))
+      (if (null raw) (values "" tm)
+        (let ((num (ref-num raw)))
+          (if (and (fx>= num 0) (has tm num))
+            (values (po/obj-str (get-or tm num (po/PNull)) "") tm)
+            (let ((s (or (decode-field-obj (resolve-dict d raw)) "")))
+              (values s (if (fx>= num 0) (put tm num (po/PStr s)) tm))))))))
+
   ;; Iterative pre-order walk of the outline tree (siblings via /Next, children via /First); revisits and more than 100000 items stop the walk. Uses lazy O(1) page-index state pi so P-page outlines resolve in O(P + B).
-  (def- outline-walk ((d Doc) (ps (vec Page)) (pi PageIdx) (ws (list OWork)) (seen (map i64 bool))
-                      (acc (list Outline)) (cnt i64)) -> (list Outline)
-    (if (or (null ws) (fx> cnt 100000)) (reverse acc)
-      (let* ((w (car ws)) (ref (owork-ref w)) (num (ref-num ref)))
+  (def- outline-walk ((d Doc) (ps (vec Page)) (pi PageIdx) (ws (list OWork)) (seen (map i64 i64))
+                      (tm (map i64 po/Obj)) (acc (list Outline)) (cnt i64)) -> (list Outline)
+    (if (or (null ws) (fx> cnt 100000))
+      (reverse acc)
+      (let* ((w (car ws))
+             (ref (owork-ref w))
+             (num (ref-num ref)))
         (if (and (fx>= num 0) (has seen num))
-          (outline-walk d ps pi (cdr ws) seen acc cnt)
-          (let* ((o (resolve-dict d ref)) (seen2 (if (fx>= num 0) (put seen num t) seen))
-                 (rest (cons (make-owork (po/dict-get-or-null o "Next") (owork-level w)) (cdr ws)))
-                 (rest2 (if (po/dict-has? o "First") (cons (make-owork (po/dict-get-or-null o "First") (fx+ (owork-level w) 1)) rest) rest)))
+          (outline-walk d ps pi (cdr ws) seen tm acc cnt)
+          (let ((o (resolve-dict d ref))
+                (seen2 (if (fx>= num 0) (put seen num 1) seen)))
             (match o
               ((po/PDict _)
-               (bind ((pg i64) (pi2 PageIdx))
-                     (dest-page-k d ps pi (dest-obj o (if (po/dict-has? o "Dest") (po/PNull) (dict-res d o "A"))) 0)
-                 (outline-walk d ps pi2 rest2 seen2
-                               (cons (make-outline (or (text-field d o "Title") "") (owork-level w) pg) acc) (fx+ cnt 1))))
-              (_ (outline-walk d ps pi (cdr ws) seen2 acc cnt))))))))
+                (let* ((nx (po/dict-get o "Next"))
+                       (fst (po/dict-get o "First"))
+                       (dst (po/dict-get o "Dest"))
+                       (act (if (null dst) (po/dict-get o "A") nil))
+                       (rest (if (null nx) (cdr ws) (cons (make-owork nx (owork-level w)) (cdr ws))))
+                       (rest2 (if (null fst) rest (cons (make-owork fst (fx+ (owork-level w) 1)) rest))))
+                  (bind ((pg i64) (pi2 PageIdx))
+                    (cond
+                      ((not (null dst)) (dest-page-k d ps pi dst 0))
+                      ((null act) (values -1 pi))
+                      (t
+                       (let ((ar (resolve-dict d act)))
+                         (if (se? (po/dict-name ar "S" "") "GoTo")
+                           (dest-page-k d ps pi (po/dict-get-or-null ar "D") 0)
+                           (values -1 pi)))))
+                    (bind ((ttl str) (tm2 (map i64 po/Obj))) (outline-title-m d o tm)
+                      (outline-walk d ps pi2 rest2 seen2 tm2
+                                    (cons (make-outline ttl (owork-level w) pg) acc) (fx+ cnt 1))))))
+              (_ (outline-walk d ps pi (cdr ws) seen2 tm acc cnt))))))))
 
   ;; The document outline flattened in pre-order with levels.
   (def outlines ((d Doc) (ps (vec Page))) -> (list Outline)
-    (outline-walk d ps (pageidx-empty ps) (list (make-owork (po/dict-get-or-null (dict-res d (catalog d) "Outlines") "First") 0))
-                  (map) nil 0)))
+    (let ((fst (po/dict-get (dict-res d (catalog d) "Outlines") "First")))
+      (if (null fst) nil (outline-walk d ps (pageidx-empty ps) (list (make-owork fst 0)) (map) (map) nil 0)))))

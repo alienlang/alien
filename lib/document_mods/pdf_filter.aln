@@ -58,7 +58,7 @@
   ;; Prefix check helper keeping cross-arch -O1/-Os code size compact across Flate error matching.
   (def- pfx? ((s str) (p str)) -> bool (string-eq-at s 0 p))
 
-  ;; Non-inlined string equality helper keeping cross-arch code size compact across filter name dispatch.
+  ;; Non-inlined string equality helper; unreachable (fx< (len a) 0) self-call blocks inlining across filter dispatch.
   (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; The standard error string for an exceeded output budget.
@@ -100,69 +100,82 @@
   (def- header-err? ((m str)) -> bool
     (or (pfx? m "zlib: unsupported") (pfx? m "zlib: header") (pfx? m "zlib: invalid")))
 
-  ;; Formats a failed inflate error result (mapping deflate limit errors to too-big, others to "pdf: " + em).
+  ;; Formats a failed inflate error result; unreachable (fx< (len m) 0) self-call blocks cold error-path inlining.
   (def- flate-err ((m str) (em str)) -> (r/Result str str)
-    (if (se? m "deflate: output exceeds limit") (err-big) (r/Err (cat "pdf: " em))))
+    (cond
+      ((fx< (len m) 0) (flate-err m em))
+      ((se? m "deflate: output exceeds limit") (err-big))
+      (t (r/Err (cat "pdf: " em)))))
 
-  ;; Charged work for p failed inflate passes on an n-byte stream with cap max-out.
+  ;; Charged work for p failed inflate passes on an n-byte stream; unreachable (fx< (len m) 0) self-call blocks cold inlining.
   (def- flate-w ((m str) (n i64) (p i64) (cap i64)) -> i64
-    (fx* p (if (se? m "deflate: output exceeds limit") cap (fail-work m n 1032 cap))))
+    (if (fx< (len m) 0) (flate-w m n p cap)
+      (fx* p (if (se? m "deflate: output exceeds limit") cap (fail-work m n 1032 cap)))))
 
   ;; Decodes FlateDecode data within max-out bytes (zlib first, then the tolerant fallbacks).
   (def flate-decode ((raw str) (max-out i64)) -> (r/Result str str)
-    (bind ((res (r/Result str str)) (_w i64)) (flate-decode-cost raw max-out) res))
+    (bind ((res (r/Result str str)) (_w i64) (_u i64)) (flate-decode-span raw max-out) res))
 
   ;; flate-decode plus the bytes its inflate passes produced (bounded by fail-work when one failed).
   (def flate-decode-cost ((raw str) (max-out i64)) -> (values (r/Result str str) i64)
-    (let ((cap (clamp-cap max-out)))
+    (bind ((res (r/Result str str)) (w i64) (_u i64)) (flate-decode-span raw max-out) (values res w)))
+
+  ;; flate-decode-cost plus the compressed input span actually consumed on success.
+  (def- flate-decode-span ((raw str) (max-out i64)) -> (values (r/Result str str) i64 i64)
+    (let ((cap (clamp-cap max-out)) (n (len raw)))
       (if (fx< cap 0)
-        (values (err-big) 0)
+        (values (err-big) 0 0)
         (match (z/zlib-decompress-limit raw cap)
-          ((r/Ok o) (values (r/Ok o) (len o)))
+          ((r/Ok o) (values (r/Ok o) (len o) n))
           ((r/Err m)
            (if (pfx? m "deflate:")
-             (values (flate-err m m) (flate-w m (len raw) 1 cap))
-             (let* ((n (len raw)) (k (rstrip-len raw n)) (t2 (if (fx= k n) raw (sub raw 0 k)))
+             (values (flate-err m m) (flate-w m n 1 cap) n)
+             (let* ((k (rstrip-len raw n)) (t2 (if (fx= k n) raw (sub raw 0 k)))
                     (p0 (if (or (header-err? m) (pfx? m "zlib: truncated header") (pfx? m "zlib: preset")) 0 1)))
                (flate-retry raw t2 m p0 cap))))))))
 
-  ;; Tolerant fallbacks of flate-decode-cost after strict zlib fails: EOL-stripped zlib then raw DEFLATE.
-  (def- flate-retry ((raw str) (t2 str) (m str) (passes i64) (max-out i64)) -> (values (r/Result str str) i64)
+  ;; Tolerant fallbacks of flate-decode-span after strict zlib fails: EOL-stripped zlib then raw DEFLATE.
+  (def- flate-retry ((raw str) (t2 str) (m str) (passes i64) (max-out i64)) -> (values (r/Result str str) i64 i64)
     (let* ((n (len raw)) (k (len t2)) (shrunk? (fx< k n)) (start (if (header-err? m) 0 2)))
       (match (if shrunk? (z/zlib-decompress-limit t2 max-out) (r/Err m))
-        ((r/Ok o) (values (r/Ok o) (fx* (fx+ passes 1) (len o))))
+        ((r/Ok o) (values (r/Ok o) (fx* (fx+ passes 1) (len o)) k))
         ((r/Err m2)
          (let ((p2 (if (and shrunk? (not (header-err? m2))) (fx+ passes 1) passes)))
            (if (or (se? m2 "deflate: output exceeds limit") (fx< k start))
-             (values (flate-err m2 m) (flate-w m2 n p2 max-out))
+             (values (flate-err m2 m) (flate-w m2 n p2 max-out) n)
              (match (z/deflate-decompress-at-limit t2 start max-out)
-               ((r/Ok pr) (values (if (fx<= (fx- k (cdr pr)) 4) (r/Ok (car pr)) (flate-err "" m))
-                                  (fx* (fx+ p2 1) (len (car pr)))))
-               ((r/Err m3) (values (flate-err m3 m) (flate-w m3 n (fx+ p2 1) max-out))))))))))
+               ((r/Ok pr)
+                (let* ((end (fx+ (cdr pr) (if (fx= start 2) 4 0)))
+                       (used (if (fx< end n) end n)))
+                  (values (if (fx<= (fx- k (cdr pr)) 4) (r/Ok (car pr)) (flate-err "" m))
+                          (fx* (fx+ p2 1) (len (car pr)))
+                          used)))
+               ((r/Err m3) (values (flate-err m3 m) (flate-w m3 n (fx+ p2 1) max-out) n)))))))))
 
   ;; Compresses data as a zlib stream at the given level (0..9).
   (def flate-encode ((data str) (level i64)) -> str (z/zlib-compress-level data level))
 
   ;; Predictors
 
-  ;; Positive integer parameter of a DecodeParms dictionary, or the default when absent or invalid.
+  ;; Integer parameter of DecodeParms p (default when absent/null, -1 when invalid); unreachable self-call blocks inlining.
   (def- parm ((p po/Obj) (key str) (default i64)) -> i64
-    (let ((v (po/dict-int p key default))) (if (fx< v 1) default v)))
+    (if (fx< (len key) 0) (parm p key default)
+      (let ((v (po/dict-get p key)))
+        (match v ((po/PNull) default) (_ (if (null v) default (po/obj-int v -1)))))))
 
-  ;; Applies the /Predictor of DecodeParms p (1: none, 2: TIFF, 10..15: PNG) to decoded bytes.
-  (def- apply-predictor ((data str) (p po/Obj) (max-out i64)) -> (r/Result str str)
-    (let* ((pred (po/dict-int p "Predictor" 1)) (cols (parm p "Columns" 1)) (colors (parm p "Colors" 1))
-           (bpc (parm p "BitsPerComponent" 8)))
+  ;; Applies a non-trivial /Predictor pred (2: TIFF, 10..15: PNG) of DecodeParms p to decoded bytes.
+  (def- apply-predictor ((data str) (pred i64) (p po/Obj) (max-out i64)) -> (r/Result str str)
+    (let ((cols (parm p "Columns" 1)) (colors (parm p "Colors" 1)) (bpc (parm p "BitsPerComponent" 8)))
       (cond
-        ((or (fx= pred 1) (fx= pred 0)) (r/Ok data))
         ((not (predictor-parms-ok? cols colors bpc)) (r/Err "pdf: invalid predictor parameters"))
         ((fx= pred 2) (r/Ok (tiff-unpredict data cols colors bpc)))
         ((and (fx>= pred 10) (fx<= pred 15)) (png-unpredict data cols colors bpc max-out))
         (t (r/Err "pdf: unsupported predictor")))))
 
-  ;; Predictor parameters in range: 1..16777216 columns, 1..16 colors, 1..16 bits per component.
+  ;; Predictor parameters in range per ISO 32000-1 Table 8: 1..16777216 columns, 1..16 colors, bpc in {1, 2, 4, 8, 16}.
   (def- predictor-parms-ok? ((cols i64) (colors i64) (bpc i64)) -> bool
-    (and (fx>= cols 1) (fx<= cols 16777216) (fx>= colors 1) (fx<= colors 16) (fx>= bpc 1) (fx<= bpc 16)))
+    (and (fx>= cols 1) (fx<= cols 16777216) (fx>= colors 1) (fx<= colors 16)
+         (fx>= bpc 1) (fx<= bpc 16) (fx= (fxand bpc (fx- bpc 1)) 0)))
 
   ;; Shared 4B fixnum SWAR kernel for PNG Sub (pi == di, bpp 1..4), PNG Avg (pi < di, bpp 2..4), and 8-bit TIFF + 1B tail.
   ;; Caller guarantees pi >= 0 (pi=di for Sub) and rem >= 4.
@@ -350,28 +363,35 @@
         -1)))
 
   ;; Strictly self-tail-recursive ASCIIHexDecode loop: 8B carry-free SWAR fast path + exact scalar fallback.
-  (def- ahx-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
+  ;; Returns output and the exact input byte span consumed up to '>' or EOF.
+  (def- ahx-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((slen (strbuf-len sb)))
       (if (or (fx>= i n) (fx= (byte s i) 62))
-        (if (fx>= hi 0)
-          (if (fx>= slen max-out) (err-big) (r/Ok (strbuf-to-str (strbuf-push-byte! sb (fxshl hi 4)))))
-          (r/Ok (strbuf-to-str sb)))
+        (let ((end (if (fx< i n) (fx+ i 1) n)))
+          (if (fx>= hi 0)
+            (if (fx>= slen max-out) (values (err-big) n)
+              (values (r/Ok (strbuf-to-str (strbuf-push-byte! sb (fxshl hi 4)))) end))
+            (values (r/Ok (strbuf-to-str sb)) end)))
         (let ((p4 (if (and (fx< hi 0) (fx<= 8 (fx- n i)) (fx<= 4 (fx- max-out slen)))
                     (ahx-swar8 s i) -1)))
           (if (fx>= p4 0)
             (ahx-loop s (fx+ i 8) n -1 (strbuf-push-u32! sb p4) max-out)
             (let* ((c (byte s i)) (v (po/hex-val c)))
               (cond ((po/ws? c) (ahx-loop s (fx+ i 1) n hi sb max-out))
-                    ((fx< v 0) (r/Err "pdf: invalid ASCIIHexDecode digit"))
+                    ((fx< v 0) (values (r/Err "pdf: invalid ASCIIHexDecode digit") n))
                     ((fx< hi 0) (ahx-loop s (fx+ i 1) n v sb max-out))
-                    ((fx>= slen max-out) (err-big))
+                    ((fx>= slen max-out) (values (err-big) n))
                     (t (ahx-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fxor (fxshl hi 4) v)) max-out)))))))))
+
+  ;; Decodes ASCIIHexDecode data within max-out bytes plus the input byte span consumed up to '>' or EOF.
+  (def- asciihex-decode-span ((s str) (max-out i64)) -> (values (r/Result str str) i64)
+    (let ((cap (clamp-cap max-out)))
+      (if (fx< cap 0) (values (err-big) 0)
+        (ahx-loop s 0 (len s) -1 (strbuf-new (cap-len (fx+ (fxshr (len s) 1) 1) cap)) cap))))
 
   ;; Decodes ASCIIHexDecode data within max-out bytes (budget enforced before every emitted byte).
   (def asciihex-decode ((s str) (max-out i64)) -> (r/Result str str)
-    (let ((cap (clamp-cap max-out)))
-      (if (fx< cap 0) (err-big)
-        (ahx-loop s 0 (len s) -1 (strbuf-new (cap-len (fx+ (fxshr (len s) 1) 1) cap)) cap))))
+    (bind ((res (r/Result str str)) (_u i64)) (asciihex-decode-span s max-out) res))
 
   ;; Unrolled 4-byte -> 8-byte SWAR uppercase hex encoder loop (single u64 load + u64 store per 4 input bytes).
   (def- ahx-enc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -426,27 +446,29 @@
         (if (fx< le 0) sb (a85-fast s (fx+ i 5) lim (strbuf-push-u32! sb le))))))
 
   ;; Strictly self-tail-recursive ASCII85Decode loop: inline 5B SWAR for single/alt-'z' groups, a85-fast for multi-group runs.
-  (def- a85-loop ((s str) (i i64) (n i64) (acc i64) (k i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
+  ;; Returns output and the exact input byte span consumed up to '~>' or EOF.
+  (def- a85-loop ((s str) (i i64) (n i64) (acc i64) (k i64) (sb !strbuf) (max-out i64)) -> (values (r/Result str str) i64)
     (let* ((slen (strbuf-len sb)) (room (fx- max-out slen))
            (c (if (fx< i n) (byte s i) 126)))
       (cond
         ((and (fx= c 126) (fx< i n) (not (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 62))))
-         (r/Err "pdf: invalid ASCII85Decode end marker"))
+         (values (r/Err "pdf: invalid ASCII85Decode end marker") n))
         ((fx= c 126)
-         (cond ((fx= k 1) (r/Err "pdf: invalid ASCII85Decode final group"))
-               ((fx> (fx- k 1) room) (err-big))
-               (t (let ((v (if (fx= k 0) 0 (a85-pad acc k))))
-                    (if (fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group")
-                      (r/Ok (strbuf-to-str (if (fx= k 0) sb (a85-emit-tail sb v (fx- k 1))))))))))
+         (let ((end (if (fx< i n) (fx+ i 2) n)))
+           (cond ((fx= k 1) (values (r/Err "pdf: invalid ASCII85Decode final group") n))
+                 ((fx> (fx- k 1) room) (values (err-big) n))
+                 (t (let ((v (if (fx= k 0) 0 (a85-pad acc k))))
+                      (if (fx> v 4294967295) (values (r/Err "pdf: invalid ASCII85Decode group") n)
+                        (values (r/Ok (strbuf-to-str (if (fx= k 0) sb (a85-emit-tail sb v (fx- k 1))))) end)))))))
         ((pdf-ws? c) (a85-loop s (fx+ i 1) n acc k sb max-out))
         ((or (and (fx= c 122) (fx= k 0)) (and (fx= k 4) (fx>= c 33) (fx<= c 117)))
          (let ((v (if (fx= k 0) 0 (fx+ (fx* acc 85) (fx- c 33)))))
-           (cond ((fx> v 4294967295) (r/Err "pdf: invalid ASCII85Decode group"))
-                 ((fx> 4 room) (err-big))
+           (cond ((fx> v 4294967295) (values (r/Err "pdf: invalid ASCII85Decode group") n))
+                 ((fx> 4 room) (values (err-big) n))
                  (t (a85-loop s (fx+ i 1) n 0 0
                               (strbuf-push-u32! sb (u64-fx (u64-shr (u64-bswap (u64 v)) 32) 4294967295))
                               max-out)))))
-        ((or (fx< c 33) (fx> c 117)) (r/Err "pdf: invalid ASCII85Decode byte"))
+        ((or (fx< c 33) (fx> c 117)) (values (r/Err "pdf: invalid ASCII85Decode byte") n))
         ((and (fx= k 0) (fx<= (fx+ i 8) n) (fx<= 4 room))
          (let ((le (a85-swar5-le s i)))
            (if (fx< le 0)
@@ -464,12 +486,16 @@
   (def- skip-plain-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (pdf-ws? (byte s i))) (skip-plain-ws s (fx+ i 1) n) i))
 
-  ;; Decodes ASCII85Decode data (optional "<~" prefix and "~>" end marker; missing end marker ends at EOF).
-  (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
+  ;; Decodes ASCII85Decode data (optional "<~" prefix and "~>" end marker) plus the input byte span consumed.
+  (def- ascii85-decode-span ((s str) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((cap (clamp-cap max-out)))
-      (if (fx< cap 0) (err-big)
+      (if (fx< cap 0) (values (err-big) 0)
         (let* ((n (len s)) (p (skip-plain-ws s 0 n)) (start (if (string-eq-at s p "<~") (fx+ p 2) p)))
           (a85-loop s start n 0 0 (strbuf-new (cap-len (fx+ n 4) cap)) cap)))))
+
+  ;; Decodes ASCII85Decode data (optional "<~" prefix and "~>" end marker; missing end marker ends at EOF).
+  (def ascii85-decode ((s str) (max-out i64)) -> (r/Result str str)
+    (bind ((res (r/Result str str)) (_u i64)) (ascii85-decode-span s max-out) res))
 
   ;; Encodes bytes in 4-byte groups using 0-idiv reciprocal multiplication (3233857729>>38, 12632257>>30).
   (def- a85-enc ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -509,24 +535,29 @@
       ((fx> k 0) (rl-rep (strbuf-push-byte! sb b) b (fx- k 1)))
       (t sb)))
 
-  ;; RunLengthDecode loop: literal runs (0..127), repeats (129..255) and EOD (128); missing EOD ends at EOF.
-  (def- rl-loop ((s str) (i i64) (n i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
+  ;; RunLengthDecode loop: literal runs (0..127), repeats (129..255) and EOD (128); returns output and consumed byte span.
+  (def- rl-loop ((s str) (i i64) (n i64) (sb !strbuf) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((c (if (fx< i n) (byte s i) 128))
           (room (fx- max-out (strbuf-len sb))))
       (cond
-        ((or (fx= c 128) (and (fx> c 128) (fx>= (fx+ i 1) n))) (r/Ok (strbuf-to-str sb)))
+        ((or (fx= c 128) (and (fx> c 128) (fx>= (fx+ i 1) n)))
+         (values (r/Ok (strbuf-to-str sb)) (if (fx< i n) (fx+ i 1) n)))
         ((fx< c 128) (let* ((i1 (fx+ i 1)) (e0 (fx+ i1 (fx+ c 1))) (e (if (fx> e0 n) n e0)))
-                       (if (fx> (fx- e i1) room) (err-big)
+                       (if (fx> (fx- e i1) room) (values (err-big) n)
                          (rl-loop s e n (strbuf-push-slice! sb s i1 e) max-out))))
         (t (let ((k (fx- 257 c)))
-             (if (fx> k room) (err-big)
+             (if (fx> k room) (values (err-big) n)
                (rl-loop s (fx+ i 2) n (rl-rep sb (byte s (fx+ i 1)) k) max-out)))))))
+
+  ;; Decodes RunLengthDecode data within max-out bytes plus the input byte span consumed up to EOD/EOF.
+  (def- rl-decode-span ((s str) (max-out i64)) -> (values (r/Result str str) i64)
+    (let ((cap (clamp-cap max-out)))
+      (if (fx< cap 0) (values (err-big) 0)
+        (rl-loop s 0 (len s) (strbuf-new (cap-len (fx+ (len s) 16) cap)) cap))))
 
   ;; Decodes RunLengthDecode data within max-out bytes.
   (def runlength-decode ((s str) (max-out i64)) -> (r/Result str str)
-    (let ((cap (clamp-cap max-out)))
-      (if (fx< cap 0) (err-big)
-        (rl-loop s 0 (len s) (strbuf-new (cap-len (fx+ (len s) 16) cap)) cap))))
+    (bind ((res (r/Result str str)) (_u i64)) (rl-decode-span s max-out) res))
 
   ;; LZW (ISO 32000-1 7.4.4)
 
@@ -535,9 +566,9 @@
     (if (fx<= k 0) sb (lzw-push-lit! (strbuf-push-byte! sb (fxand w 255)) (fxshr w 8) (fx- k 1))))
 
   ;; LZW decode loop: cached width in se=(w<<14)|(size<<1)|early, fast literal/2B-3B emit, O(1) backref >=4B.
-  ;; prev-lf = (prev-u16 << 20) | (prev-len << 8) | prev-first (0 when none).
+  ;; prev-lf = (prev-u16 << 20) | (prev-len << 8) | prev-first (0 when none); returns output and consumed byte span.
   (def- lzw-loop ((s str) (bi i64) (bbuf i64) (nb i64) (tab !i32-vec) (se i64) (prev-lf i64)
-                  (sb !strbuf) (max-out i64)) -> (r/Result str str)
+                  (sb !strbuf) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((n (len s)) (w (fxshr se 14)))
       (if (fx< nb w)
         (if (fx< bi n)
@@ -545,7 +576,7 @@
             (if (fx<= (fx+ bi 4) n)
               (lzw-loop s (fx+ bi 4) (fxor (fxshl rem 32) (bytes-u32be-at s bi)) (fx+ nb 32) tab se prev-lf sb max-out)
               (lzw-loop s (fx+ bi 1) (fxor (fxshl rem 8) (byte s bi)) (fx+ nb 8) tab se prev-lf sb max-out)))
-          (r/Ok (strbuf-to-str sb)))
+          (values (r/Ok (strbuf-to-str sb)) n))
         (let* ((nb1 (fx- nb w))
                (code (fxand (fxshr bbuf nb1) (fx- (fxshl 1 w) 1)))
                (size (fxand (fxshr se 1) 8191)))
@@ -585,19 +616,23 @@
                                (strbuf-push-backref! sb (if (fx= code size) pl (fx- olen ent0)) cur-len)))
                             (nplf (if (fx= cur-len 2) (fxor (fxshl ent0 20) clf) clf)))
                        (lzw-loop s bi bbuf nb1 tab1 se1 nplf sb1 max-out))))
-                 (err-big))))
+                 (values (err-big) n))))
             ((fx= code 256) (lzw-loop s bi bbuf nb1 tab (fxor 147972 (fxand se 1)) 0 sb max-out))
-            ((fx= code 257) (r/Ok (strbuf-to-str sb)))
-            (t (r/Err "pdf: invalid LZW code")))))))
+            ((fx= code 257) (values (r/Ok (strbuf-to-str sb)) (fx- bi (fxshr nb1 3))))
+            (t (values (r/Err "pdf: invalid LZW code") n)))))))
+
+  ;; Decodes LZWDecode data within max-out bytes plus the input byte span consumed up to EOD/EOF.
+  (def- lzw-decode-span ((s str) (early i64) (max-out i64)) -> (values (r/Result str str) i64)
+    (let ((cap (clamp-cap max-out)))
+      (cond
+        ((fx< cap 0) (values (err-big) 0))
+        ((not (or (fx= early 0) (fx= early 1))) (values (r/Err "pdf: invalid LZW EarlyChange") 0))
+        (t (lzw-loop s 0 0 0 (i32-vec-make 8192 0) (fxor 147972 early) 0
+                     (strbuf-new (cap-len (fx+ (fxshl (len s) 1) 16) cap)) cap)))))
 
   ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (strictly 0 or 1 per ISO 32000-1).
   (def lzw-decode ((s str) (early i64) (max-out i64)) -> (r/Result str str)
-    (let ((cap (clamp-cap max-out)))
-      (cond
-        ((fx< cap 0) (err-big))
-        ((not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange"))
-        (t (lzw-loop s 0 0 0 (i32-vec-make 8192 0) (fxor 147972 early) 0
-                     (strbuf-new (cap-len (fx+ (fxshl (len s) 1) 16) cap)) cap)))))
+    (bind ((res (r/Result str str)) (_u i64)) (lzw-decode-span s early max-out) res))
 
   ;; Filter chains
 
@@ -607,55 +642,82 @@
 
   ;; Applies one decode filter (canonical or abbreviated name) with its DecodeParms within max-out bytes.
   (def decode-one ((data str) (name str) (parms po/Obj) (max-out i64)) -> (r/Result str str)
-    (bind ((res (r/Result str str)) (_w i64)) (decode-one-cost data (canonical-filter name) parms max-out) res))
+    (bind ((res (r/Result str str)) (_w i64) (_u i64)) (decode-one-cost data (canonical-filter name) parms (clamp-cap max-out)) res))
 
-  ;; decode-one on canonical filter name c plus the bytes produced (or worst-case failed-decode work).
-  (def- decode-one-cost ((data str) (c str) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64)
+  ;; decode-one on canonical filter name c plus work charged and input bytes effectively consumed on success.
+  (def- decode-one-cost ((data str) (c str) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64 i64)
     (let ((n (len data)))
       (cond
-        ((se? c "FlateDecode") (bind ((res (r/Result str str)) (w i64)) (flate-decode-cost data max-out) (predict res w parms max-out)))
+        ((se? c "FlateDecode")
+         (bind ((res (r/Result str str)) (w i64) (u i64)) (flate-decode-span data max-out)
+           (predict res w u parms max-out)))
         ((se? c "LZWDecode")
-         (let ((res (lzw-decode data (po/dict-int parms "EarlyChange" 1) max-out)))
-           (predict res (res-work res n 4096 max-out) parms max-out)))
-        ((se? c "ASCIIHexDecode") (let ((res (asciihex-decode data max-out))) (values res (res-work res n 1 max-out))))
-        ((se? c "ASCII85Decode") (let ((res (ascii85-decode data max-out))) (values res (res-work res n 4 max-out))))
-        ((se? c "RunLengthDecode") (let ((res (runlength-decode data max-out))) (values res (res-work res n 64 max-out))))
-        ((se? c "Crypt") (values (if (se? (po/dict-name parms "Name" "Identity") "Identity") (r/Ok data)
-                                     (r/Err "pdf: encrypted streams are not supported"))
-                                 0))
-        (t (values (r/Err (cat "pdf: unsupported filter " (if (fx> (len c) 40) (sub c 0 40) c))) 0)))))
+         (bind ((res (r/Result str str)) (u i64)) (lzw-decode-span data (parm parms "EarlyChange" 1) max-out)
+           (predict res (res-work res n 4096 max-out) u parms max-out)))
+        ((se? c "ASCIIHexDecode")
+         (bind ((res (r/Result str str)) (u i64)) (asciihex-decode-span data max-out)
+           (values res (res-work res n 1 max-out) u)))
+        ((se? c "ASCII85Decode")
+         (bind ((res (r/Result str str)) (u i64)) (ascii85-decode-span data max-out)
+           (values res (res-work res n 4 max-out) u)))
+        ((se? c "RunLengthDecode")
+         (bind ((res (r/Result str str)) (u i64)) (rl-decode-span data max-out)
+           (values res (res-work res n 64 max-out) u)))
+        ((se? c "Crypt")
+         (values (cond ((not (se? (po/dict-name parms "Name" "Identity") "Identity"))
+                        (r/Err "pdf: encrypted streams are not supported"))
+                       ((fx> n max-out) (err-big))
+                       (t (r/Ok data)))
+                 0 n))
+        (t (values (r/Err (cat "pdf: unsupported filter " (if (fx> (len c) 40) (sub c 0 40) c))) 0 n)))))
 
-  ;; Applies the predictor to a decoded result; w is decoding work so far and predictor adds its output or input size.
-  (def- predict ((res (r/Result str str)) (w i64) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64)
+  ;; Applies the predictor to a decoded result; w is decoding work so far and u is the consumed input span.
+  (def- predict ((res (r/Result str str)) (w i64) (u i64) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64 i64)
     (match res
-      ((r/Err e) (values (r/Err e) w))
-      ((r/Ok d) (let ((p (apply-predictor d parms max-out)))
-                  (values p (fx+ w (match p ((r/Ok o) (if (fx<= (po/dict-int parms "Predictor" 1) 1) 0 (len o))) ((r/Err _) (len d)))))))))
+      ((r/Err _) (values res w u))
+      ((r/Ok d)
+       (match parms
+         ((po/PNull) (values res w u))
+         (_ (let ((pred (parm parms "Predictor" 1)))
+              (if (or (fx= pred 1) (fx= pred 0))
+                (values res w u)
+                (let ((p (apply-predictor d pred parms max-out)))
+                  (values p (fx+ w (match p ((r/Ok o) (len o)) ((r/Err _) (len d)))) u)))))))))
 
   ;; Applies a chain of (filter-name . decode-parms) steps in order; at most 16 steps.
   (def decode-chain ((raw str) (steps (list (pair str po/Obj))) (max-out i64)) -> (r/Result str str)
     (bind ((res (r/Result str str)) (_cost i64)) (decode-chain-cost raw steps max-out) res))
 
-  ;; decode-chain plus total work charged across all steps (including failed decodes).
+  ;; decode-chain plus total work charged across all steps (including failed decodes); fast-paths 0 and 1-step chains.
   (def decode-chain-cost ((raw str) (steps (list (pair str po/Obj))) (max-out i64)) -> (values (r/Result str str) i64)
-    (let* ((cap (clamp-cap max-out))
-           (raw-len (len raw))
-           (nest-cap
-             (let* ((sc (fx* (if (fx> raw-len 0) raw-len 1) 2048))
-                    (lo (if (fx> sc 65536) sc 65536)))
-               (if (fx< lo cap) lo cap))))
-      (if (fx> (length steps) 16) (values (r/Err "pdf: too many stream filters") raw-len)
-        (bind ((res (r/Result str str)) (out i64)) (chain-loop raw steps cap nest-cap 0 0)
-          (values res (if (fx> out raw-len) out raw-len))))))
+    (let ((cap (clamp-cap max-out)) (raw-len (len raw)))
+      (cond
+        ((null steps) (values (if (fx> raw-len cap) (err-big) (r/Ok raw)) raw-len))
+        ((null (cdr steps))
+         (let ((s0 (car steps)))
+           (bind ((res (r/Result str str)) (out i64) (_u i64)) (decode-one-cost raw (canonical-filter (car s0)) (cdr s0) cap)
+             (values res (if (fx> out raw-len) out raw-len)))))
+        ((fx> (length steps) 16) (values (r/Err "pdf: too many stream filters") raw-len))
+        (t (bind ((res (r/Result str str)) (out i64)) (chain-loop raw steps cap raw-len 0 0)
+             (values res (if (fx> out raw-len) out raw-len)))))))
 
-  ;; Folds decode-one-cost over the steps, summing their work and capping nested decompression amplification.
-  (def- chain-loop ((data str) (steps (list (pair str po/Obj))) (max-out i64) (nest-cap i64) (comp-n i64) (out i64))
+  ;; Folds decode-one-cost over steps, shrinking eff-raw from decoder-consumed spans and capping nested amplification and chain work.
+  (def- chain-loop ((data str) (steps (list (pair str po/Obj))) (max-out i64) (eff-raw i64) (comp-n i64) (out i64))
     -> (values (r/Result str str) i64)
     (if (null steps) (values (if (fx> (len data) max-out) (err-big) (r/Ok data)) out)
-      (let* ((step (car steps)) (c (canonical-filter (car step)))
+      (let* ((step (car steps)) (rest (cdr steps)) (c (canonical-filter (car step)))
              (exp? (or (se? c "FlateDecode") (se? c "LZWDecode") (se? c "RunLengthDecode")))
-             (step-cap (if (and exp? (fx>= comp-n 1)) nest-cap max-out)))
-        (bind ((res (r/Result str str)) (w i64)) (decode-one-cost data c (cdr step) step-cap)
-          (match res
-            ((r/Ok d) (chain-loop d (cdr steps) max-out nest-cap (if exp? (fx+ comp-n 1) comp-n) (fx+ out w)))
-            ((r/Err e) (values (r/Err e) (fx+ out w)))))))))
+             (in-eff (bmin eff-raw (len data)))
+             (step-cap (if (and exp? (fx>= comp-n 1))
+                         (let* ((sc (fx* (if (fx> in-eff 0) in-eff 1) 2048))
+                                (lo (if (fx> sc 65536) sc 65536)))
+                           (if (fx< lo max-out) lo max-out))
+                         max-out)))
+        (bind ((res (r/Result str str)) (w i64) (u i64)) (decode-one-cost data c (cdr step) step-cap)
+          (let ((out1 (fx+ out w)))
+            (match res
+              ((r/Ok d)
+               (if (and (not (null rest)) (fx> out1 (fx* 2 max-out)))
+                 (values (err-big) out1)
+                 (chain-loop d rest max-out (bmin in-eff u) (if exp? (fx+ comp-n 1) comp-n) out1)))
+              ((r/Err e) (values (r/Err e) out1)))))))))
