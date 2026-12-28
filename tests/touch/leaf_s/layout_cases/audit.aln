@@ -9,7 +9,7 @@
   (def- job ((opt str) (prefix str)) -> (tuple str str (tuple str (list str)) (list str))
     (vec (source) "am_layout_leaf_s"
          (vec prefix (leaves))
-         (list opt)))
+         (list opt "--emit-leaf-sigs")))
 
   ;; Count unique target triples, so a repeated spec cannot stand in for a missing one.
   (def- distinct-targets ((specs (list (tuple str (list str) i64 i64))) (seen (list str))) -> i64

@@ -1,0 +1,2 @@
+;; Link and run this empty object with the candidate sanitizer runtime.
+(def main () -> i64 0)

@@ -1,0 +1,54 @@
+;;; Direct schema calls execute the standalone codec object on native, Wasm32 and AArch64.
+(import probe_host :only (alloc release quit))
+
+(extern-c sd "am_codec_s_sd_expr" ((b c-ptr) (n i64) (p i64) (tc i64)) -> i64)
+
+;; Independent grammar walk with a maximum of 64 prefix tags.
+(def- sd-ref ((b i64) (n i64) (p i64) (tc i64) (k i64)) -> i64 !ffi
+  (if (or (fx>= k 64) (fx>= p n)) -22
+    (let ((tag (ffi-read-u8 b p)) (q (fx+ p 1)))
+      (cond ((fx<= tag 3) q)
+            ((and (fx= tag 8) (fx<= (fx+ q 2) n) (fx< (ffi-read-u16 b q) tc)) (fx+ q 2))
+            ((or (fx= tag 4) (fx= tag 5)) (sd-ref b n q tc (fx+ k 1)))
+            (t -22)))))
+
+;; Enumerate 66 depths, 256 tags, four truncation lengths and three type counts.
+(def- sd-exhaustive ((b i64) (d i64) (tag i64) (extra i64) (tc i64)) -> i64 !ffi
+  (cond
+    ((fx> d 65) 0)
+    ((fx>= tag 256)
+     (ffi-write-u8 b (fx+ 1 d) (fx+ 4 (fxand d 1)))
+     (sd-exhaustive b (fx+ d 1) 0 0 0))
+    ((fx> extra 3) (sd-exhaustive b d (fx+ tag 1) 0 0))
+    ((fx>= tc 3) (sd-exhaustive b d tag (fx+ extra 1) 0))
+    (t (let* ((at-byte (fx+ 1 d)) (n (fx+ at-byte extra)))
+         (ffi-write-u8 b at-byte tag) (ffi-write-u16 b (fx+ 1 at-byte) 1)
+         (if (fx= (sd b n 1 tc) (sd-ref b n 1 tc 0)) (sd-exhaustive b d tag extra (fx+ tc 1)) 11)))))
+
+;; One SD_REF record against the codec ABI's full-width type count.
+(def- row ((b i64) (index i64) (tc i64) (want i64)) -> bool !ffi
+  (ffi-write-u8 b 0 8) (ffi-write-u16 b 1 index)
+  (fx= (sd b 3 0 tc) want))
+
+;; Pass all-one length, offset and type-count words through the fixed i64 ABI.
+(def- check-sd () -> i64 !ffi
+  (let* ((b (alloc 65537)) (mx -1)
+         (rc (cond
+               ((or (not (fx= (sd 0 0 0 0) -22)) (not (fx= (sd 0 1 0 0) -22))) 1)
+               ((or (not (fx= (sd b 0 0 0) -22)) (not (fx= (sd b 4 4 0) -22))) 2)
+               ((or (not (fx= (sd b 4 5 0) -22)) (not (fx= (sd b 4 mx 0) -22))) 3)
+               ((or (not (fx= (sd b 65537 0 0) -22)) (not (fx= (sd b mx 0 0) -22))) 4)
+               ((or (not (row b 0 mx 3)) (not (row b 65535 mx 3))) 5)
+               ((or (not (row b 299 300 3)) (not (row b 299 299 -22))) 6)
+               ((or (not (row b 28671 28672 3)) (not (row b 28671 28671 -22))) 7)
+               ((or (not (row b 28672 28672 -22)) (not (row b 28672 28673 3))) 8)
+               (t (ffi-write-u8 b 65535 0) (ffi-write-u8 b 65536 0)
+                  (cond ((not (fx= (sd b 65536 65535 0) 65536)) 9)
+                        ((not (fx= (sd b 65537 65536 0) -22)) 10)
+                        (t (sd-exhaustive b 0 0 0 0)))))))
+    (release b) rc))
+
+(export-c "run" check-sd () -> i32)
+
+;; The native process and Wasm export share the same exact status.
+(def main () -> i64 !ffi (quit (check-sd)))

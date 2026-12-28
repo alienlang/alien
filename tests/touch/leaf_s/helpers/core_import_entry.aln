@@ -1,0 +1,6 @@
+;;; Process entry for separately compiled extern-leaf goldens linked to the audited core object.
+(import probe_host :only (quit))
+(extern-c checks "am_core_import_checks" () -> i64)
+
+;; Preserve the exact native witness status.
+(def main () -> i64 !ffi (quit (checks)))

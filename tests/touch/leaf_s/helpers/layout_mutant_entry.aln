@@ -1,0 +1,46 @@
+;;; A child runs one layout mutant. The parent reads its case word only after waitpid,
+;;; so a fault needs no signal handler and cannot reenter the Alien runtime.
+(extern-c cases "layout_leaf_cases" ((arena c-ptr) (n i64) (out c-ptr) (osize i64) (base i64) (ptrsize i64)) -> i64)
+(extern-c map-shared "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c fork-child "fork" () -> i32)
+(extern-c wait-child "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c limit "setrlimit" ((resource i32) (lim c-ptr)) -> i32)
+(extern-c exit-now "_exit" ((status i32)) -> void)
+
+;; Clamp exit codes outside 1..254 to 255 and require final stage word 222 on clean 0 exit.
+(def- result ((p i64) (status i64) (bus i64)) -> i64 !ffi
+  (let ((sig (fxand status 127)))
+    (cond ((fx= sig 0)
+           (let ((code (fxand (fxshr status 8) 255)))
+             (cond ((fx= code 0) (if (fx= (ffi-read-u32 p 5020) 222) 0 255))
+                   ((and (fx> code 0) (fx< code 255)) code)
+                   (t 255))))
+          ((or (fx= sig 4) (fx= sig 8) (fx= sig 11) (fx= sig bus))
+           (let ((stage (ffi-read-u32 p 5020))) (if (and (fx> stage 0) (fx< stage 255)) stage 255)))
+          (t 255))))
+
+;; Normalize the full case return before _exit truncates it to the low byte.
+(def- exit-code ((code i64)) -> i64
+  (if (or (fx= code 0) (and (fx> code 0) (fx< code 255))) code 255))
+
+;; Use the same POSIX wait status encoding on Linux and Darwin, but their MAP_ANON and SIGBUS differ.
+(def main () -> i64 (!ffi !io)
+  (let* ((darwin (equal (nth 1 (sys-argv)) "darwin"))
+         (p (map-shared 0 5120 3 (if darwin 4097 33) -1 0)))
+    (if (or (= p -1) (= p 18446744073709551615) (= p 0)) 255
+      (let ((status (ffi-ptr-add p 5024))
+            (core-lim (ffi-ptr-add p 5032))
+            (out (ffi-ptr-add p 5048))
+            (cpu-lim (ffi-ptr-add p 5104)))
+        ;; RLIMIT_CPU (0) = 10s soft/hard so looping children cannot outlive a killed parent.
+        (ffi-write-u64 cpu-lim 0 10)
+        (ffi-write-u64 cpu-lim 8 10)
+        (let ((pid (fork-child)))
+          (cond ((fx< pid 0) 255)
+                ((fx= pid 0)
+                 ;; RLIMIT_CORE (4) = 0 so expected mutant crashes do not write core files.
+                 (exit-now (if (and (fx= (limit 4 core-lim) 0) (fx= (limit 0 cpu-lim) 0))
+                             (exit-code (cases p 5024 out 56 p 8)) 255))
+                 255)
+                ((fx= (wait-child pid status 0) pid) (result p (ffi-read-u32 status 0) (if darwin 10 7)))
+                (t 255)))))))

@@ -1,17 +1,17 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/leaf_s/test_layout_leaf_s.aln -- `ext/touch/core/am_layout_leaf_s.aln`: differential parity against
-;;; embedded C11 flex, wrapping and geometry oracles and pinned digests of the child passes and the list window (-O2
-;;; and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU, Wasm32 via Node), whole-tree digests of the replaced C passes
+;;; live Typed Alien-S scalar geometry oracles and pinned digests from the retired C11 flex, wrapping, resolver,
+;;; child-pass and list-window oracles
+;;; (-O2/-Os, Valgrind, AArch64 via QEMU, Wasm32 via Node), whole-tree digests and real C-boundary ASan+UBSan
 ;;; (layout_tree_cases.aln), exact-exit mutants, and an 8-target object audit with --emit-header parity against
 ;;; `am_layout.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
 ;;; test_layout_v2_leaf_s.aln executes the variable-height list API of the same object.
-;;; The suite lives in tests/touch/leaf_s/layout_cases/: driver, driver_resolve and driver_geometry (the
-;;; differential driver and its C11 oracles), mutants (the exact-exit mutant tables), legs (native, whole-tree,
-;;; AArch64 and Wasm32 runs), audit (the 8-target object gate) and support (shared command and build helpers).
+;;; Topic modules in layout_cases/ hold reusable Alien drivers, exact-exit mutants, native/tree/cross-target legs,
+;;; object audits and shared build helpers. The native cases object is compiled once for all 232 mutant links.
 (import sh :as sh)
 (import str :as s)
 (import layout_cases.support :only (need-run))
-(import layout_cases.legs :only (trees native arm64 wasm32))
+(import layout_cases.legs :only (trees native cross))
 (import layout_cases.audit :only (audits))
 
 ;; Run all available verification legs in one private directory and always clean it up.
@@ -26,9 +26,7 @@
       (progn (print "[SKIP] layout leaf suite: clang not found") 0)
       (sh/with-temp-dir "touch-layout-leaf"
         (lambda (dir) -> i64
-          (audits dir cc target)
-          (native dir cc target)
-          (trees dir cc target)
-          (arm64 dir cc)
-          (wasm32 dir cc)
-          0)))))
+          (let* ((a (audits dir cc target)) (n (native dir cc target)) (t0 (trees dir cc target))
+                 (a64 (cross dir cc "aarch64-linux")) (w32 (cross dir cc "wasm32-none")))
+            (print (if (> (+ a n t0 a64 w32) 0) "[PASSED-WITH-SKIPS] test_layout_leaf_s" "[PASS] test_layout_leaf_s"))
+            0))))))

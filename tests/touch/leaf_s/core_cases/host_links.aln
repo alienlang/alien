@@ -3,7 +3,19 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export host-target probe-san join-paths layout-obj rec-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr)
+  (export host-target probe-san join-paths layout-obj rec-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr check-primitive-header need-run build-output)
+
+  ;; Preserve diagnostics and reject failed commands before returning output.
+  (def need-run ((cmd (list str))) -> str (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (= (at r 0) 0) (at r 1)
+        (error (cat (s/join-nonempty cmd " ") ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+  ;; Require fresh, nonempty objects and executables.
+  (def build-output ((cmd (list str)) (flag str) (path str)) -> str (!io !exec !fs-ro)
+    (oa/need-absent (list path))
+    (need-run (append cmd (list flag path)))
+    (if (oa/outputs-written (list path)) path (error (cat "missing or empty output: " path))))
 
   ;; Detect host Alien target triple, or empty string if unsupported.
   (def host-target () -> str !exec
@@ -14,12 +26,10 @@
         ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
         (t ""))))
 
-  ;; Probe whether `cc` can compile and execute a trivial program with sanitizer `flags`.
-  (def probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
-    (let* ((src (sh/path-join wd "san_probe.c"))
-           (bin (sh/path-join wd "san_probe"))
-           (_ (write-file src "int main(void) { return 0; }\n"))
-           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+  ;; Link and run an empty Alien object to probe the candidate sanitizer runtime.
+  (def probe-san ((cc str) (probe str) (flags (list str))) -> bool !exec
+    (let* ((bin (cat probe ".bin"))
+           (r (sh/exec-cmd (append (list cc) flags (list probe "-o" bin)) "")))
       (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
   ;; Prefix each relative path in `ps` with `root`.
@@ -123,17 +133,11 @@
       (if (or (null ar) (null nm))
         (progn (print "[SKIP] test_core_leaf_s (AOT-only ELF dead-code isolation): ar/nm not found") 1)
         (let* ((lib-a (sh/path-join wd "libcore_leaves.a"))
-               (c-src (sh/path-join wd "aot_only_iso.c"))
+               (caller (build-output (list (cat root "/build/alien") "--target" (host-target) "--strict-types" "--caps" "ffi"
+                                          "--lib-dir" (cat root "/tests/touch/c11") "-O2" "--file"
+                                          (cat root "/tests/touch/leaf_s/helpers/core_aot_isolation.aln"))
+                                    "--out-obj" (cat wd "/aot_only_iso.o")))
                (bin (sh/path-join wd "aot_only_iso"))
-               (_ (write-file c-src
-                    (cat "#include <string.h>\n#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
-                         "int main(void) {\n"
-                         "  AmExecCtx ctx; memset(&ctx, 0, sizeof(ctx)); int err = 0;\n"
-                         "  AmVal v = am_rt_i59_op(&ctx, 7U, am_val_from_i59(-1), am_val_from_i59(0), &err);\n"
-                         "  if (err != 0 || am_val_to_i59(v) != -1) return 2;\n"
-                         "  AmVal bad = am_rt_i59_op(&ctx, 18U, am_val_from_i59(5), am_val_from_i59(0), &err);\n"
-                         "  if (err != AM_ERR_INVALID || bad != AM_NIL) return 3;\n"
-                         "  return 0;\n}\n")))
                (r-ar (sh/exec-cmd (append (list ar "rcs" lib-a rl-obj) leaves) ""))
                (r-cc (if (fx= (at r-ar 0) 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
@@ -141,7 +145,7 @@
                                           "-Wl,-y,am_prim_pull_step" "-Wl,-y,am_prim_sheet_anchor"
                                           "-Wl,-y,am_prim_sheet_step" "-Wl,-y,am_prim_swipe_step"
                                           "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
-                                          c-src (sh/path-join root "ext/touch/core/am_runtime.c")
+                                          caller (sh/path-join root "ext/touch/core/am_runtime.c")
                                           (sh/path-join root "ext/touch/core/am_codec.c")
                                           (sh/path-join root "ext/touch/core/am_layout.c")
                                           (sh/path-join root "ext/touch/core/am_reconcile.c")
@@ -189,20 +193,31 @@
          (progn (print "[OK] test_core_leaf_s (Wasm AOT core linker map: am_core_s_vp_admit present, 0 gesture leaves)") 0))
         (t (progn (print-err (cat "[FAIL] Wasm AOT core build:\n" text)) -1)))))
 
-  ;; Verify combined --emit-header compiles standalone in an isolated directory (no -Iext/touch/core).
-  (def check-standalone-xcf-hdr ((cc str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((hdir (sh/path-join wd "xcf_hdr_only"))
-           (_ (sh/mkdir-p hdir))
-           (_ (write-file (sh/path-join hdir "am_core_leaf_s.h")
-                          (cat (read-file hdr-core) "\n" (read-file hdr-aot) "\n" (read-file hdr-rl) "\n")))
-           (c-tu (sh/path-join wd "xcf_hdr_probe.c"))
-           (_ (write-file c-tu
-                (cat "#include \"am_core_leaf_s.h\"\n"
-                     "int64_t probe_xcf_hdr(int64_t *out) {\n"
-                     "  return am_core_s_i59_op(0, 8, 16, 0, out) + am_core_s_prop_i32_valid(1, 0)\n"
-                     "       + am_reload_s_skip_texpr(0, 0, 0);\n}\n")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                 "-fsyntax-only" (cat "-I" hdir) c-tu) "")))
-      (if (fx= (at r 0) 0)
-        (progn (print "[OK] test_core_leaf_s (standalone XCFramework am_core_leaf_s.h compiles with zero core include paths)") 0)
-        (progn (print-err (cat "[FAIL] standalone XCFramework header compile:\n" (at r 2))) -1)))))
+  ;; Only four declarations intentionally spell ABI slots differently (enum, bool, size_t or typed pointers).
+  ;; Rename those emitted declarations only; Clang compares every other declaration under its real name.
+  (def check-primitive-header ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs !fs-ro)
+    (let ((tu (cat hdr ".c")))
+      (oa/need-absent (list tu))
+      (write-file tu (cat "#include \"am_primitives.h\"\n"
+                          "#define am_prim_sticky_header emitted_sticky_header\n"
+                          "#define am_prim_pull_step emitted_pull_step\n"
+                          "#define am_prim_sheet_step emitted_sheet_step\n"
+                          "#define am_prim_swipe_step emitted_swipe_step\n"
+                          "#include \"" (sh/basename hdr) "\"\n"))
+      (need-run (append flags (list (cat "-I" root "/ext/touch/core") tu)))))
+
+  ;; Compile the combined header alone and check it against the production C consumer.
+  (def check-standalone-xcf-hdr ((cc str) (root str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((hdr (cat wd "/xcf_am_core_leaf_s.h"))
+           (text (cat (read-file hdr-core) "\n" (read-file hdr-aot) "\n" (read-file hdr-rl)))
+           (protos (s/join-nonempty (oa/protos "am_" text) "\n"))
+           (args (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only")))
+      (if (not (and (s/contains protos " am_core_s_i59_op(") (s/contains protos " am_core_s_prop_i32_valid(")
+                    (s/contains protos " am_reload_s_skip_texpr(")))
+        (error "missing declaration in standalone XCFramework header"))
+      (write-file hdr text)
+      (need-run (append args (list "-Wpedantic" "-x" "c" hdr)))
+      (need-run (append args (list "-include" hdr (cat root "/ext/touch/core/am_runtime.c"))))
+      (print "[OK] test_core_leaf_s (standalone XCFramework header compiles and agrees with am_runtime.h)")
+      0)))
