@@ -1461,10 +1461,13 @@
            (equal (xa-acr-c-idle-reads (list (xa-acr-c-find-routine forms "rt_acr_rescue_wake")) nil) '(n s)))
     t (error "acr-selftest: a deque form does not read the nappers once and then the sleepers")))
 
+;; Replace every form in routine form f that equals old with new.
+(def- xa-acr-c-swap (f old new)
+  (cond ((equal f old) new) ((not (pairp f)) f)
+        (t (cons (xa-acr-c-swap (car f) old new) (xa-acr-c-swap (cdr f) old new)))))
+
 ;; Replace every form in routine form f that equals dead with an empty one.
-(def- xa-acr-c-blank (f dead)
-  (cond ((equal f dead) '(progn)) ((not (pairp f)) f)
-        (t (cons (xa-acr-c-blank (car f) dead) (xa-acr-c-blank (cdr f) dead)))))
+(def- xa-acr-c-blank (f dead) (xa-acr-c-swap f dead '(progn)))
 
 ;; Return t when op is a full barrier: an x86-64 xchg or lock-prefixed instruction, or an AArch64 dmb ish.
 (def- xa-acr-c-barrier-op-p (op)
@@ -1596,6 +1599,24 @@
          (error (cat "acr-selftest: the switch scan accepts a missing last look in " nm)))
         (t (xa-acr-c-check-switch-looks (cdr sites) forms sigs))))))
 
+;; Report whether x86-64 machine code loads or stores a 64-bit word in its frame.
+(def- xa-acr-c-frame-op-p (code)
+  (if (null code) nil
+    (let* ((ins (car code)) (op (car ins)))
+      (if (or (and (equal op (xa-op-id "mov-mr")) (equal (nth 1 ins) 5)) (and (equal op (xa-op-id "mov-rm")) (equal (nth 2 ins) 5)))
+        t (xa-acr-c-frame-op-p (cdr code))))))
+
+;; Verify that the x86-64 rt_acr_recv, which runs on every hop between two actors, keeps no value in memory across its rare
+;; calls. A value that outlives the call of the last look costs a store and loads on each hop, although nearly none makes that
+;; call. The scan must also find the values that the common form of the look keeps there.
+(def- xa-acr-c-check-recv-frame (forms sigs)
+  (let* ((r (xa-acr-c-find-routine forms "rt_acr_recv"))
+         (common (xa-acr-c-swap r (nth 1 (nth 1 (xa-acr-rt-abi-recv-last-look-form))) (xa-acr-cl-last-look-form 'w))))
+    (cond
+      ((xa-acr-c-frame-op-p (xa-acr-c-wake-code r t sigs)) (error "acr-selftest: rt_acr_recv keeps a value in its frame on every hop"))
+      ((not (xa-acr-c-frame-op-p (xa-acr-c-wake-code common t sigs))) (error "acr-selftest: the frame scan misses a kept value"))
+      (t t))))
+
 ;; Run the checks of the emitted wake and switch code. No interpreter or probe shows a store that the CPU delays past a load.
 (def- xa-acr-c-check-wake-code ()
   (let* ((v (cdr (xa-acr-validate-manifest (xa-acr-c-full-manifest)))) (forms (nth 1 v))
@@ -1603,6 +1624,7 @@
     (xa-acr-c-check-idle-read-order forms)
     (xa-acr-c-check-rescue-fence forms sigs)
     (xa-acr-c-check-pop-fence forms sigs)
+    (xa-acr-c-check-recv-frame forms sigs)
     (xa-acr-c-check-switch-looks
       '(("rt_acr_worker_entry" w (t)) ("rt_acr_park_wait_io" w (t t t nil)) ("rt_acr_recv" w (t)) ("rt_acr_try_recv_handoff" w (t))
         ("rt_acr_reactor_wait_park_fast" cw (t)) ("rt_acr_upb_read_pinned" cw (t)))
@@ -2221,7 +2243,8 @@
 
 ;; Judge the run when worker 0 goes on with an actor. Exit 0: fine. 1: fine, and the peer never looked. 2: the event is also
 ;; still to come. 10: private actors beside a napper. 11: a ready actor, seen or private, waits and nobody woke worker 1.
-;; 12: private actors at a switch, or at any time in a case that starts without them. In modes 4 and 5 the napper finds public actors.
+;; 12: private actors at a switch, or at any time in a case that starts without them. 13: a switch with a wrong argument. In modes
+;; 4 and 5 the napper finds public actors.
 (def- xa-acr-ho-judge ()
   '((routine "test_done" ((goes_on i64)) -> () (attrs noguard)
       (let* ((w ptr (i64->ptr (load i64 (i64->ptr (sym-addr "test_base")) 0))) (c ptr (i64->ptr (call "test_ctx" 8)))
@@ -2238,8 +2261,14 @@
         (sys-void exit_group (if (!= (load i64 (i64->ptr (sym-addr "test_ev")) 0) 0) 2 1))))
     ;; Stand-in for the switch. Worker 0 starts actor 1, which takes its action. Any other actor, or actor 1 again, ends the run.
     ;; When actor 1 gives the worker back, its call unwinds on this one stack with a made-up wake-up, unseen by the peer.
+    ;; All three arguments must be right: the slot of whoever runs now, then the stack and context of the worker or of the actor in
+    ;; w+88. A routine that reads them again after a call, as rt_acr_recv does past private actors (9, 25), can read a wrong word.
     (routine "rt_acr_ctx_switch" ((out i64) (sp i64) (tc i64)) -> () (attrs noguard)
-      (let* ((w i64 (load i64 (i64->ptr (sym-addr "test_base")) 0)) (a i64 (call "test_act" 1)) (ac i64 (call "test_ctx" 1)))
+      (let* ((w i64 (load i64 (i64->ptr (sym-addr "test_base")) 0)) (a i64 (call "test_act" 1)) (ac i64 (call "test_ctx" 1))
+             (wtc i64 (load i64 (i64->ptr w) 48)) (nx i64 (load i64 (i64->ptr w) 88)))
+        (if (!= out (if (== (load i64 (i64->ptr (sym-addr "test_tc")) 0) wtc) (+ w 40) (+ a 24))) (sys-void exit_group 13))
+        (if (== tc wtc) (if (!= sp (load i64 (i64->ptr w) 40)) (sys-void exit_group 13))
+          (if (or (!= sp (load i64 (i64->ptr nx) 24)) (!= tc (load i64 (i64->ptr nx) 32))) (sys-void exit_group 13)))
         (store i64 (i64->ptr (sym-addr "test_switch")) 0 1)
         (if (== out (+ w 40))
           (progn
@@ -2252,7 +2281,7 @@
             (store i64 (i64->ptr a) 128 0) (store i64 (i64->ptr (+ ac 122960)) 0 0) (store i64 (i64->ptr (sym-addr "test_gave")) 0 1)
             (store i64 (i64->ptr (sym-addr "test_tc")) 0 (load i64 (i64->ptr w) 48)) (store i64 (i64->ptr (sym-addr "test_armed")) 0 1))
           (progn
-            (if (!= tc (load i64 (i64->ptr w) 48)) (call-void "test_done" 1))
+            (if (!= tc wtc) (call-void "test_done" 1))
             (store i64 (i64->ptr (sym-addr "test_armed")) 0 2) (store i64 (i64->ptr a) 128 1) (store i64 (i64->ptr (+ ac 122960)) 0 11)))))
     ;; An idle worker 0 leaves nothing behind.
     (routine "rt_acr_try_steal" ((w i64) (full i64)) -> (i64) (attrs noguard) (call-void "test_done" 0) (ret 0))))
