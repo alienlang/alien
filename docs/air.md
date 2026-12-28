@@ -678,7 +678,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   on AArch64, so other caller-saved registers stay live across allocations on the hot path. The out-of-line
   [`rt_alloc`](../src/air/rt/xa_air_rt_core.aln#L317) slow path saves every caller-saved register live
   across the safepoint into RA-planned save slots
-  ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L325): counted GC slots for `val`, raw slots
+  ([`xa-air-ra-res-save-plan`](../src/air/xa_air_ra_alloc.aln#L356): counted GC slots for `val`, raw slots
   otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Cold-block calls (x86-64 & AArch64):** a `call`, `call.u`, `call.rt` (and `call.clo` on x86-64) inside a
   `cold` block (a slow path) is a cold safepoint too (MIR flag `256`, no clobber set) in any function
@@ -863,7 +863,7 @@ Instruction selection runs **before** register allocation and produces target MI
   offsets on AArch64) and parallel-copy cycle breaking: AArch64 `x16`, `x17` (also veneer temps;
   never live across instructions); x86-64 uses memory operands for spills where legal plus one temp register
   (`r11` outside `call.clo` staging). x86-64 parallel copies break cycles in registers
-  ([`xa-air-ra-resolve-parcopy-fp`](../src/air/xa_air_ra_alloc.aln#L237)): a GPR cycle through `r11` unless
+  ([`xa-air-ra-resolve-parcopy-fp`](../src/air/xa_air_ra_alloc.aln#L262)): a GPR cycle through `r11` unless
   one of its copies is slot-to-slot (which needs `r11` itself; a frame scratch slot then holds the broken
   value), and, in a function without SIMD values
   ([`xa-be-x64-parcopy-fpo`](../src/be/x64/xa_be_x64_peep_b.aln#L151)), a scalar FP cycle through the
@@ -888,7 +888,7 @@ Instruction selection runs **before** register allocation and produces target MI
 - At a safepoint or call, live `val`s are in `root` registers or GC slots, and live raws in `rawsave`/`fpsave` or the raw area (except across a cold safepoint, an `l.alloc` or on x86-64 and AArch64 a call in a `cold` block, whose slow path spills and reloads live caller-saved registers per the RA save plan; §6.3). Spill slots are typed and recycled; 16-byte SIMD raw slots are tracked separately. SIMD values always spill around calls (only the low 64 bits of AArch64 `d8..d15` are callee-saved).
 - Before `h.arena.exit`, the scrub plan zeroes every dead GC slot and root register that may hold an arena pointer (Section 6.1). The TC `mv-roots` are scanned by every collection but never cleared after a receive, so [`rt_arena_exit`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1162) resets them to `nil` before it can rewind the heap over the region.
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
-  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L963)): 1 in a
+  costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L994)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
   ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1600); a loop with several latches counts once, and
   an exit path laid out inside a loop counts not at all). When no candidate register is free, the scan first
@@ -899,7 +899,7 @@ Instruction selection runs **before** register allocation and produces target MI
   most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2508)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
-  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1251)), leaving the caller-saved
+  ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1282)), leaving the caller-saved
   registers to the raws. Elsewhere a `val` whose copy class has a raw member (an `l.val.bits` copy) takes
   only caller-saved register hints and is never relocated into a root register, so the raw copy keeps
   sharing its register.
