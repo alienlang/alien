@@ -65,14 +65,12 @@
          (i (string-find ln "+" 0)))
     (if (fx>= i 0) (sub ln 0 i) ln)))
 
-;; Build the Linux wait4 timing adapter from timer.c.
-(def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
+;; Build the shared Linux wait4 timing adapter.
+(def- build-timer ((root str) (dir str)) -> str (!fs-ro !exec)
   (let ((cc (locate "gcc")) (out (cat dir "/timer")))
     (if (equal cc "")
-      (error "gcc is required to build timer.c")
-      (progn
-        (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build")
-        out))))
+      (error "gcc is required to link the wait4 timer")
+      (bench/build-wait4-timer root cc out))))
 
 ;; Build one compiled comparator arm (C -O3, Rust -O, or Go stdlib) or return a skipped arm if absent.
 (def- compiled-arm ((name str) (tool str) (src-file str) (dir str)) -> Arm (!fs-ro !exec)
@@ -134,7 +132,7 @@
   (let ((p (string-find text key 0)))
     (if (fx< p 0) -1 (digits text (fx+ p (len key)) 0 nil))))
 
-;; Run one timed sample of arm a through timer.c.
+;; Run one timed sample of arm a through the wait4 timer.
 (def- measure ((a Arm) (dir str) (timer str) (o Options)) -> Sample (!fs-ro !exec)
   (let* ((stats (cat dir "/timing.stats"))
          (k (let ((x (fx/ (options-reps o) (arm-reps-div a)))) (if (fx< x 1) 1 x)))
@@ -272,7 +270,7 @@
 
 ;; Build arms, verify deterministic commit-log SHA-256 across all arms, run rounds, and write JSON results.
 (def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((timer (build-timer src dir))
+  (let* ((timer (build-timer root dir))
          (as (build-arms root src dir))
          (up (locate "uptime"))
          (up-start (if (equal up "") "unknown" (checked (list up) "uptime")))
@@ -291,7 +289,7 @@
                    (cat (json/encode-pretty
                           (map "schema" 1 "workload" "3-node-raft-commit-100k"
                                "entries" (options-entries o)
-                               "timing_method" "wait4 + in-process best kernel"
+                               "timing_method" "wait4 + in-process best kernel" "timer" (bench/wait4-timer-name)
                                "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
                                "cpu_pin" (options-cpu o) "rounds" (options-rounds o) "reps" (options-reps o)
                                "uptime_start" up-start "uptime_end" up-end

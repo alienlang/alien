@@ -82,14 +82,12 @@
       ((not (equal p2 "")) p2)
       (t (locate "/usr/bin/python3")))))
 
-;; Builds the Linux wait4 timing adapter.
-(def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
+;; Builds the shared Linux wait4 timing adapter.
+(def- build-timer ((root str) (dir str)) -> str (!fs-ro !exec)
   (let ((cc (resolve-cc)) (out (cat dir "/timer")))
     (if (equal cc "")
-      (error "cc is required to build timer.c")
-      (progn
-        (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build")
-        out))))
+      (error "cc is required to link the wait4 timer")
+      (bench/build-wait4-timer root cc out))))
 
 ;; Builds a C comparator with optional extra flags.
 (def- c-arm ((name str) (works (list str)) (src-file str) (extra (list str)) (dir str)) -> Arm (!fs-ro !exec)
@@ -233,7 +231,7 @@
                        (parse-gc-field txt "PEAK_LIVE=")
                        (parse-gc-field txt "GC_COLLECTIONS=")))))))
 
-;; Takes one timed sample via timer.c and validates the output signature.
+;; Takes one timed sample via the wait4 timer and validates the output signature.
 (def- measure-one ((a Arm) (w str) (dir str) (stats str) (expected-sig str) (timer str) (cpu str)) -> Sample (!fs-ro !exec)
   (let* ((gnu (fx= (arm-kind a) 2))
          (out-tmp (cat dir "/gnu.timed.out"))
@@ -389,8 +387,8 @@
               "FAILED")))))))
 
 ;; Orchestrates fixture generation, builds, verification, timing, and atomic JSON output.
-(def- run-suite ((o Options) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((timer (build-timer src dir))
+(def- run-suite ((o Options) (root str) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((timer (build-timer root dir))
          (built (build-arms src dir runner (options-against o)))
          (driver (car built))
          (as (cdr built))
@@ -403,7 +401,7 @@
          (up-start (checked (list (locate "uptime")) "uptime"))
          (rows (run-all ws as dir timer driver (options-cpu o) (options-reps o) nil))
          (up-end (checked (list (locate "uptime")) "uptime"))
-         (results (map "schema" 1 "suite" "query" "timing_method" "wait4" "cpu" cpu-model
+         (results (map "schema" 1 "suite" "query" "timing_method" "wait4" "timer" (bench/wait4-timer-name) "cpu" cpu-model
                        "cpu_affinity" (if (equal (options-cpu o) "") affinity (options-cpu o))
                        "uptime_start" up-start "uptime_end" up-end
                        "c_sanitizer" san "tool_versions" (tool-versions as (map))
@@ -419,4 +417,4 @@
          (runner (cat root "/build/alien-run"))
          (def-out (let ((e (sh/getenv-or "ALIEN_OUT_JSON" ""))) (if (fx> (len e) 0) e (cat src "/results.json"))))
          (o (parse-opts (cdr (sys-argv)) (make-options "" def-out "" 7 ""))))
-    (sh/with-temp-dir "alien-bench-query" (lambda (dir) (run-suite o src runner dir)))))
+    (sh/with-temp-dir "alien-bench-query" (lambda (dir) (run-suite o root src runner dir)))))

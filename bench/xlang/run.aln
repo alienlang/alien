@@ -266,15 +266,13 @@
           (+ (* 100 whole) frac)
           (error (cat "invalid GNU time seconds: " text)))))))
 
-;; Use the libc adapter for microsecond CPU counters; keep GNU time as a no-compiler fallback.
-(def- timing-tool ((src str) (dir str)) -> str (!io !fs-ro !exec)
+;; Use the shared wait4 timer for microsecond CPU counters; keep GNU time as a no-compiler fallback.
+(def- timing-tool ((root str) (dir str)) -> str (!io !fs-ro !exec)
   (let ((cc (locate "cc")) (timer (cat dir "/timer")))
     (if (equal cc "")
         (progn (print "[SKIP] wait4 timing adapter: cc not found")
                (if (needs (list "/usr/bin/time") t) "/usr/bin/time" ""))
-        (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/timer.c"))
-                        "wait4 timing adapter build")
-               timer))))
+        (bench/build-wait4-timer root cc timer))))
 
 ;; Consume one checked subprocess sample. Read the timing data after the wall clock stops.
 (def- measure ((a Arm) (w str) (input str) (stats str) (sig str) (timer str)) -> Sample (!io !fs-ro !exec)
@@ -398,7 +396,8 @@
          (start (checked (list uptime) "uptime"))
          (rows (suite-rows ws gold as dir timer (options-reps o) nil))
          (end (checked (list uptime) "uptime"))
-         (results (map "schema" 1 "timing_method" (if (equal timer "/usr/bin/time") "gnu-time" "wait4") "cpu" cpu "cpu_affinity" affinity "uptime_start" start "uptime_end" end
+         (results (map "schema" 1 "timing_method" (if (equal timer "/usr/bin/time") "gnu-time" "wait4")
+                       "timer" (if (equal timer "/usr/bin/time") "gnu-time" (bench/wait4-timer-name)) "cpu" cpu "cpu_affinity" affinity "uptime_start" start "uptime_end" end
                        "reps" (options-reps o) "workloads" (apply vec rows))))
     (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
         (error "could not write results.json")
@@ -419,5 +418,5 @@
     (if (not (needs (list runner "/usr/bin/timeout" "/usr/bin/env" "/bin/sh" "mktemp" "rm" "chmod" "uptime") t))
         77
         (sh/with-temp-dir "alien-exp-xlang" (lambda (dir)
-                                              (let ((timer (timing-tool src dir)))
+                                              (let ((timer (timing-tool root dir)))
                                                 (if (equal timer "") 77 (suite o src runner dir timer))))))))

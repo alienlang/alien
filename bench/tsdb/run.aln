@@ -83,11 +83,11 @@
       ((not (equal p2 "")) p2)
       (t (locate "/usr/bin/python3")))))
 
-;; Builds the wait4 timing adapter.
-(def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
+;; Builds the shared wait4 timing adapter.
+(def- build-timer ((root str) (dir str)) -> str (!fs-ro !exec)
   (let ((cc (resolve-cc)) (out (cat dir "/timer")))
-    (if (equal cc "") (error "gcc is required to build timer.c")
-      (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build") out))))
+    (if (equal cc "") (error "gcc is required to link the wait4 timer")
+      (bench/build-wait4-timer root cc out))))
 
 ;; A compiled comparator: C -O3, Rust -O (edition 2021) or Go (stdlib, offline), or a skipped arm when the
 ;; toolchain is missing.
@@ -299,7 +299,7 @@
 
 ;; Generates the fixtures, builds and verifies every arm, runs the rounds and writes results atomically.
 (def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((timer (build-timer src dir))
+  (let* ((timer (build-timer root dir))
          (as (build-arms root src dir))
          (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
          (_q (if (member "query" ws) (check-rate-parity as root src dir o) 0))
@@ -312,7 +312,7 @@
          (results (run-all ws as dir timer o nil))
          (up-end (if (equal up "") "unknown" (checked (list up) "uptime")))
          (doc0 (map "schema" 1 "suite" "tsdb"
-                    "timing_method" "wait4 + in-process best kernel" "cpu"
+                    "timing_method" "wait4 + in-process best kernel" "timer" (bench/wait4-timer-name) "cpu"
                     (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
                     "cpu_pin" (options-cpu o) "par_cpus" (options-par-cpus o) "rounds" (options-rounds o)
                     "reps" (options-reps o) "uptime_start" up-start "uptime_end" up-end

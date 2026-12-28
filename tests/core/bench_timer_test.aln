@@ -1,0 +1,317 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/core/bench_timer_test.aln -- The shared Linux wait4 timer the benchmark runners build
+;;; Usage: build/alien-run --lib-dir lib tests/core/bench_timer_test.aln
+;;;
+;;; The suite builds bench/wait4_timer.als through bench/build-wait4-timer, exactly as a runner
+;;; does, and then runs real children through it. What matters most isn't the numbers themselves,
+;;; which the kernel owns, but the contract around them: a failed child writes no stats and hands
+;;; back its own exit code or signal, the child's streams and arguments pass through untouched,
+;;; and every adapter failure names the call that failed. The timing checks therefore use wide
+;;; bounds that a loaded machine can't break, while the exit codes, file contents, modes and
+;;; error texts are exact.
+;;;
+;;; Peak RSS needs the same care: recent kernels report 0 KiB for a child that's over too quickly,
+;;; even one that plainly ran, so a short child may report zero here and the positive check uses a
+;;; child that genuinely touches 16 MiB. Hosts without Linux, a system compiler or the built Alien
+;;; tools print [SKIP] and run nothing, and a host without dd skips just the dd checks.
+
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+
+;; Prints one check and returns 1 when it failed, naming what the run actually produced.
+(def- chk ((ok bool) (label str) (seen str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " seen)) 1)))
+
+;; Describes a subprocess result for a failure message.
+(def- show ((r (tuple i64 str str))) -> str
+  (cat "rc=" (str (at r 0)) " stdout=" (format-sexp (at r 1)) " stderr=" (format-sexp (at r 2))))
+
+;; Runs the timer with args and the given standard input.
+(def- run ((timer str) (args (list str)) (stdin str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (cons timer args) stdin))
+
+;; Four unsigned fields and one newline, as a list of numbers; nil for anything else. The format
+;; is part of the contract, since every runner splits this line and expects four fields.
+(def- stats ((path str)) -> (list i64) !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (let* ((text (read-file path))
+           (fields (s/split-ws text))
+           (nums (map-uint fields nil)))
+      (if (and (fx= (len fields) 4)
+               (fx= (len nums) 4)
+               (fx> (len text) 0)
+               (fx= (byte text (fx- (len text) 1)) 10)
+               (fx= (len (s/split-lines (s/trim text))) 1)
+               (equal text (cat (string-join fields " ") "\n")))
+        nums
+        nil))))
+
+;; Parses every field as an unsigned integer, answering nil when one of them isn't.
+(def- map-uint ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    (reverse acc)
+    (let ((n (s/parse-uint (car xs))))
+      (if (numberp n) (map-uint (cdr xs) (cons n acc)) nil))))
+
+;; The usage line every malformed command line gets.
+(def- usage () -> str
+  "usage: timer [--allow-rc1] [--stdout PATH] STATS PROGRAM [ARGS...]\n")
+
+;; Permission bits of path, or -1 when it isn't there.
+(def- mode ((path str)) -> i64 !fs-ro
+  (let ((st (sys-stat path)))
+    (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Command lines that name no program, including options left dangling at the end.
+(def- usage-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a (run timer nil ""))
+         (b (run timer (list (cat dir "/s")) ""))
+         (c (run timer (list "--allow-rc1") ""))
+         (d (run timer (list "--stdout") ""))
+         (e (run timer (list "--stdout" (cat dir "/o")) ""))
+         (f (run timer (list "--allow-rc1" "--stdout" (cat dir "/o") (cat dir "/s")) "")))
+    (+ (chk (usage-p a) "no arguments is a usage error" (show a))
+       (chk (usage-p b) "stats without a program is a usage error" (show b))
+       (chk (usage-p c) "--allow-rc1 alone is a usage error" (show c))
+       (chk (usage-p d) "a trailing --stdout is a usage error" (show d))
+       (chk (usage-p e) "--stdout without stats or program is a usage error" (show e))
+       (chk (usage-p f) "options and stats without a program is a usage error" (show f))
+       (chk (not (sh/file-p (cat dir "/s"))) "a usage error writes no stats" "stats file exists"))))
+
+;; True for the exact usage answer: exit 1, nothing on standard output, the usage line on stderr.
+(def- usage-p ((r (tuple i64 str str))) -> bool
+  (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) (usage))))
+
+;; A child that succeeds, with its streams, arguments, environment and stats checked.
+(def- success-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sp (cat dir "/ok.stats"))
+         (_stale (write-file sp "stale contents that are much longer than any stats line\n"))
+         (r (sh/exec-cmd (list "/usr/bin/env" "BT_PROBE=42" timer sp "/bin/sh" "-c"
+                               "printf '%s|%s|%s' \"$BT_PROBE\" \"$1\" \"$2\"; printf warn >&2"
+                               "sh" "a b" "--allow-rc1")
+                         ""))
+         (v (stats sp))
+         (cat-p (cat dir "/cat.stats"))
+         (rc-cat (run timer (list cat-p "/bin/cat") "piped in\n"))
+         (sleep-p (cat dir "/sleep.stats"))
+         (rs (run timer (list sleep-p "/bin/sleep" "0.25") ""))
+         (vs (stats sleep-p))
+         (busy-p (cat dir "/busy.stats"))
+         (rb (run timer (list busy-p "/bin/sh" "-c"
+                              "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done")
+                  ""))
+         (vb (stats busy-p))
+         (true-p (cat dir "/true.stats"))
+         (rt (run timer (list true-p "/bin/true") ""))
+         (vt (stats true-p)))
+    (+ (chk (and (fx= (at r 0) 0) (equal (at r 1) "42|a b|--allow-rc1") (equal (at r 2) "warn"))
+            "environment, arguments and both streams pass through" (show r))
+       (chk (and (pairp v) (fx> (car v) 0) (fx>= (cadr v) 0) (fx>= (nth 2 v) 0) (fx>= (nth 3 v) 0))
+            "stats hold four fields and replace a longer stale file" (str v))
+       (chk (and (fx= (at rc-cat 0) 0) (equal (at rc-cat 1) "piped in\n") (pairp (stats cat-p)))
+            "standard input reaches the child" (show rc-cat))
+       (chk (and (fx= (at rs 0) 0) (pairp vs) (fx>= (car vs) 200000000) (fx< (car vs) 10000000000))
+            "the wall bracket covers a 250 ms sleep" (str vs))
+       (chk (and (fx= (at rb 0) 0) (pairp vb) (fx> (+ (cadr vb) (nth 2 vb)) 20000)
+                 (fx<= (* (+ (cadr vb) (nth 2 vb)) 1000) (+ (car vb) 100000000)))
+            "a busy child reports real CPU time inside its wall time" (str vb))
+       (chk (and (pairp vb) (fx> (cadr vb) 20000) (fx> (cadr vb) (fx* (nth 2 vb) 4)))
+            "a busy loop lands in user time, not system time" (str vb))
+       (chk (and (fx= (at rt 0) 0) (pairp vt) (fx>= (nth 3 vt) 0))
+            "a very short child may report zero peak RSS" (str vt)))))
+
+;; A child that touches real memory, and one whose work sits in the kernel. Copying a single
+;; 16 MiB block makes dd fault in its whole buffer, so the kernel gives it a real peak RSS in KiB
+;; where a near-empty child may get 0. Copying 2 GiB in 1 MiB blocks keeps dd inside read and
+;; write, which is what separates system time from user time. The ratios, not the raw numbers,
+;; carry both CPU checks, so load on the machine can't swap them.
+(def- dd-cases ((timer str) (dir str) (dd str)) -> i64 (!io !fs-ro !exec)
+  (if (equal dd "")
+    (progn (print "[SKIP] bench wait4 timer memory and system-time checks: dd not found") 0)
+    (let* ((rss-p (cat dir "/rss.stats"))
+           (rr (run timer (list rss-p dd "if=/dev/zero" "of=/dev/null" "bs=16M" "count=1") ""))
+           (vr (stats rss-p))
+           (sys-p (cat dir "/sys.stats"))
+           (rs (run timer (list sys-p dd "if=/dev/zero" "of=/dev/null" "bs=1M" "count=2000") ""))
+           (vs (stats sys-p)))
+      (+ (chk (and (fx= (at rr 0) 0) (pairp vr) (fx> (nth 3 vr) 1000) (fx< (nth 3 vr) 131072))
+              "a child that touches 16 MiB reports its own peak RSS, in KiB" (str vr))
+         (chk (and (fx= (at rs 0) 0) (pairp vs) (fx> (nth 2 vs) 5000) (fx> (nth 2 vs) (fx* (cadr vs) 4)))
+              "kernel copying lands in system time, not user time" (str vs))))))
+
+;; File modes under a zero umask, the descriptor a redirect mustn't leak, and a stats write the
+;; kernel refuses. The usual umask would hide a wrong mode, so the timer runs under umask 000 and
+;; both modes come out exact. The child lists its own descriptors through /proc with and without
+;; a redirect, which catches a redirect descriptor left open whatever number the kernel gave it.
+(def- file-contract-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((mout (cat dir "/mode.out"))
+         (mstats (cat dir "/mode.stats"))
+         (rm (sh/exec-cmd (list "/bin/sh" "-c" "umask 000; exec \"$@\"" "sh" timer "--stdout" mout
+                                mstats "/bin/sh" "-c" "printf x")
+                          ""))
+         (fds "i=0; while [ $i -lt 32 ]; do [ -e /proc/$$/fd/$i ] && printf '%s ' $i; i=$((i+1)); done")
+         (base (run timer (list (cat dir "/fd.stats") "/bin/sh" "-c" fds) ""))
+         (fout (cat dir "/fd.out"))
+         (redir (run timer (list "--stdout" fout (cat dir "/fd2.stats") "/bin/sh" "-c" fds) ""))
+         (full (if (sh/exists-p "/dev/full") (run timer (list "/dev/full" "/bin/true") "") nil)))
+    (+ (chk (and (fx= (at rm 0) 0) (fx= (mode mstats) 438))
+            "a new stats file has mode 0666 before the umask" (str (mode mstats)))
+       (chk (fx= (mode mout) 384)
+            "a new --stdout file has mode 0600 even under a zero umask" (str (mode mout)))
+       (chk (and (fx= (at base 0) 0) (fx= (at redir 0) 0) (fx> (len (at base 1)) 0)
+                 (equal (read-file fout) (at base 1)))
+            "a redirect leaves no extra descriptor open in the child"
+            (cat "plain=" (at base 1) " redirected=" (read-file fout)))
+       (if (null full)
+         (progn (print "[SKIP] bench wait4 timer full-disk check: /dev/full not found") 0)
+         (chk (and (fx= (at full 0) 1) (equal (at full 2) "write stats: No space left on device\n"))
+              "a full disk names the write, not the close" (show full))))))
+
+;; The clock the bracket reads, pinned at its single call site. A black-box run can't tell
+;; CLOCK_MONOTONIC from CLOCK_REALTIME without moving the system clock under the child, so the
+;; check reads the source instead: clock id 1 has to be the argument, and no clock call may ask
+;; for id 0. The name check sits here too, since new results record it to keep stored numbers
+;; from being compared across the change of timer.
+(def- clock-cases ((root str)) -> i64 (!io !fs-ro)
+  (let ((src (read-file (cat root "/bench/wait4_timer.als"))))
+    (+ (chk (and (s/contains src "(linux-syscall nr_clock 1 (+ scr off))")
+                 (not (s/contains src "(linux-syscall nr_clock 0")))
+            "the wall bracket reads CLOCK_MONOTONIC, not CLOCK_REALTIME" "clock call site changed")
+       (chk (equal (bench/wait4-timer-name) "wait4_timer.als")
+            "results record the shared timer by name" (bench/wait4-timer-name)))))
+
+;; Children that fail. None of them may write stats, and the adapter returns their own status.
+(def- failure-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p3 (cat dir "/rc3.stats"))
+         (_keep (write-file p3 "keep me\n"))
+         (r3 (run timer (list p3 "/bin/sh" "-c" "printf out; printf err >&2; exit 3") ""))
+         (p1 (cat dir "/rc1.stats"))
+         (r1 (run timer (list p1 "/bin/sh" "-c" "exit 1") ""))
+         (p1-absent (not (sh/file-p p1)))
+         (r1a (run timer (list "--allow-rc1" p1 "/bin/sh" "-c" "printf ran; exit 1") ""))
+         (p2 (cat dir "/rc2.stats"))
+         (r2 (run timer (list "--allow-rc1" p2 "/bin/sh" "-c" "exit 2") ""))
+         (pt (cat dir "/term.stats"))
+         (rt (run timer (list pt "/bin/sh" "-c" "kill -TERM $$") ""))
+         (pk (cat dir "/kill.stats"))
+         (rk (run timer (list pk "/bin/sh" "-c" "kill -KILL $$") ""))
+         (pv (cat dir "/segv.stats"))
+         (rv (run timer (list pv "/bin/sh" "-c" "kill -SEGV $$") "")))
+    (+ (chk (and (fx= (at r3 0) 3) (equal (at r3 1) "out") (equal (at r3 2) "err"))
+            "a failing child keeps its exit code and streams" (show r3))
+       (chk (equal (read-file p3) "keep me\n") "a failing child leaves the stats file alone"
+            (read-file p3))
+       (chk (and (fx= (at r1 0) 1) p1-absent) "exit 1 writes no stats by default" (show r1))
+       (chk (and (fx= (at r1a 0) 0) (equal (at r1a 1) "ran") (pairp (stats p1)))
+            "--allow-rc1 records a child that exits 1" (show r1a))
+       (chk (and (fx= (at r2 0) 2) (not (sh/file-p p2))) "--allow-rc1 doesn't forgive exit 2" (show r2))
+       (chk (and (fx= (at rt 0) 143) (not (sh/file-p pt))) "SIGTERM becomes 143 with no stats" (show rt))
+       (chk (and (fx= (at rk 0) 137) (not (sh/file-p pk))) "SIGKILL becomes 137 with no stats" (show rk))
+       (chk (and (fx= (at rv 0) 139) (not (sh/file-p pv))) "SIGSEGV becomes 139 with no stats" (show rv)))))
+
+;; Programs the kernel won't execute, each with the message for the errno it raised.
+(def- exec-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((plain (cat dir "/plain"))
+         (_w (write-file plain "not a program\n"))
+         (text (cat dir "/text"))
+         (_w2 (write-file text "also not a program\n"))
+         (_x (sh/chmod 493 text))
+         (a (run timer (list (cat dir "/a.stats") (cat dir "/missing")) ""))
+         (b (run timer (list (cat dir "/b.stats") plain) ""))
+         (c (run timer (list (cat dir "/c.stats") text) ""))
+         (d (run timer (list (cat dir "/d.stats") dir) "")))
+    (+ (chk (exec-fail-p a "execv: No such file or directory\n") "a missing program is 127" (show a))
+       (chk (exec-fail-p b "execv: Permission denied\n") "a file without execute permission is 127"
+            (show b))
+       (chk (exec-fail-p c "execv: Exec format error\n") "an executable text file is 127" (show c))
+       (chk (and (fx= (at d 0) 127) (s/starts-with (at d 2) "execv: "))
+            "a directory is 127" (show d))
+       (chk (not (sh/file-p (cat dir "/a.stats"))) "a program that never ran writes no stats"
+            "stats file exists"))))
+
+;; True for an exec failure with the expected message and nothing on standard output.
+(def- exec-fail-p ((r (tuple i64 str str)) (msg str)) -> bool
+  (and (fx= (at r 0) 127) (equal (at r 1) "") (equal (at r 2) msg)))
+
+;; Output redirection and the failures around the two files the adapter opens.
+(def- file-cases ((timer str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((out (cat dir "/child.out"))
+         (sp (cat dir "/redir.stats"))
+         (r (run timer (list "--stdout" out "--allow-rc1" "--allow-rc1" sp "/bin/sh" "-c"
+                             "printf 'to the file'; printf 'to stderr' >&2; exit 1")
+                 ""))
+         (big (cat dir "/big.out"))
+         (_old (write-file big "0123456789"))
+         (rbig (run timer (list "--stdout" big (cat dir "/big.stats") "/bin/sh" "-c"
+                                "head -c 200000 /dev/zero | tr '\\0' x")
+                    ""))
+         (rbad (run timer (list "--stdout" (cat dir "/no/such/out") (cat dir "/e.stats") "/bin/true") ""))
+         (rstats (run timer (list (cat dir "/no/such/stats") "/bin/sh" "-c" "printf ran") ""))
+         (rdir (run timer (list dir "/bin/true") "")))
+    (+ (chk (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "to stderr")
+                 (equal (read-file out) "to the file") (pairp (stats sp)))
+            "--stdout redirects only standard output, in any option order" (show r))
+       (chk (fx= (mode out) 384) "a new --stdout file has mode 0600" (str (mode out)))
+       (chk (and (fx= (at rbig 0) 0) (fx= (len (read-file big)) 200000))
+            "large redirected output arrives whole" (show rbig))
+       (chk (and (fx= (at rbad 0) 126) (equal (at rbad 2) "open stdout: No such file or directory\n")
+                 (not (sh/file-p (cat dir "/e.stats"))))
+            "an unwritable --stdout path is 126" (show rbad))
+       (chk (and (fx= (at rstats 0) 1) (equal (at rstats 1) "ran")
+                 (equal (at rstats 2) "open stats: No such file or directory\n"))
+            "unwritable stats fail after the child has run" (show rstats))
+       (chk (and (fx= (at rdir 0) 1) (equal (at rdir 2) "open stats: Is a directory\n"))
+            "a directory as stats names the real errno" (show rdir)))))
+
+;; The builder refuses unusable arguments instead of running a tool with an empty path.
+(def- builder-cases ((root str) (dir str)) -> i64 (!io !exec !try)
+  (let* ((a (xa-try (lambda () (bench/build-wait4-timer root "" (cat dir "/t")))))
+         (b (xa-try (lambda () (bench/build-wait4-timer "" "cc" (cat dir "/t")))))
+         (c (xa-try (lambda () (bench/build-wait4-timer root "cc" "")))))
+    (+ (chk (eq (at a 0) 'err) "the builder refuses an empty compiler" (str a))
+       (chk (eq (at b 0) 'err) "the builder refuses an empty root" (str b))
+       (chk (eq (at c 0) 'err) "the builder refuses an empty output" (str c)))))
+
+;; Builds the timer into dir and runs every group; returns the failure count.
+(def- suite ((root str) (cc str) (dd str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((timer (bench/build-wait4-timer root cc (cat dir "/timer"))))
+    (+ (chk (and (sh/exec-p timer) (sh/file-p (cat timer ".o")))
+            "the builder leaves an executable timer and its object" timer)
+       (usage-cases timer dir)
+       (success-cases timer dir)
+       (dd-cases timer dir dd)
+       (file-contract-cases timer dir)
+       (clock-cases root)
+       (failure-cases timer dir)
+       (exec-cases timer dir)
+       (file-cases timer dir)
+       (builder-cases root dir))))
+
+;; Entry point: skip cleanly where the timer can't exist, and fail loudly everywhere else.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((here (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname here)))
+         (host (sh/exec-cmd (list "uname" "-sm") ""))
+         (cc (or (sh/which "cc") ""))
+         (ready (and (fx= (at host 0) 0)
+                     (or (equal (s/trim (at host 1)) "Linux x86_64")
+                         (equal (s/trim (at host 1)) "Linux aarch64")
+                         (equal (s/trim (at host 1)) "Linux arm64"))
+                     (fx> (len cc) 0)
+                     (sh/exec-p (cat root "/build/alien"))
+                     (sh/exec-p (cat root "/build/alien-ir-verify")))))
+    (if (not ready)
+      (progn
+        (print (cat "[SKIP] bench wait4 timer: needs Linux on x86-64 or AArch64, cc, build/alien and "
+                    "build/alien-ir-verify (host: " (s/trim (at host 1)) ")"))
+        (print "BENCH_TIMER_DONE")
+        0)
+      (let ((fails (sh/with-temp-dir "alien-bench-timer"
+                     (lambda (dir) (suite root cc (or (sh/which "dd") "") dir)))))
+        (print (cat "bench wait4 timer: " (str fails) " failure(s)"))
+        (print "BENCH_TIMER_DONE")
+        (if (fx> fails 0) 1 0)))))

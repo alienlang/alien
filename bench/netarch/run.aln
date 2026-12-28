@@ -225,13 +225,13 @@
            (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/netarch.XXXXXXXX")) "scratch directory")))
            (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
       (checked (append (list (nth 2 tools) "-c" cpu) (list (need "true"))) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
+      (b/build-wait4-timer root cc timer)
       (checked (list runner "-O2" "--strict-types" "--caps" "fs,io" (cat src "/fixtures.aln") dir (cat src "/chain.pem"))
                "fixture generation")
       (let* ((as (arms root src dir before)) (san (sanitizers src dir cpu))
              (start (stdout (checked (list uptime) "uptime")))
              (body (suite (workloads) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
-             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n
+             (result (map "timer" (b/wait4-timer-name) "cpu" cpu "uptime_start" start "uptime_end" end "reps" n
                           "c_asan_ubsan_lsan" san "workloads" (apply vec body)))
              (out (cat dir "/results.json")))
         (write-file out (cat (json/encode-pretty result) "\n"))

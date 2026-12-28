@@ -245,12 +245,12 @@
            (gold (if (eq (car decoded) 'ok) (cdr decoded) (error "goldens.json is not valid JSON")))
            (ws (load-works gold (if (equal only "") (all-works) (s/split-char only 44)))))
       (checked (append (list (nth 2 tools) "-c" cpu) (list (need "true"))) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
+      (b/build-wait4-timer root cc timer)
       (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation")
       (let* ((as (arms root src dir before)) (san (sanitizers ws src dir cpu))
              (start (stdout (checked (list uptime) "uptime")))
              (body (suite ws as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
-             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n
+             (result (map "timer" (b/wait4-timer-name) "cpu" cpu "uptime_start" start "uptime_end" end "reps" n
                           "c_asan_ubsan_lsan" san "workloads" (apply vec body)))
              (out (cat dir "/results.json")))
         (write-file out (cat (json/encode-pretty result) "\n"))
