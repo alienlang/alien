@@ -249,8 +249,12 @@
 
 (extern-c path-copy "ampk_jni_path" ((src c-ptr) (cap i64) (dst c-ptr) (size i64) (n i64)
                                      (threads i64) (weights i64) (ceiling i64)) -> i64)
-(extern-c error-copy "ampk_jni_error" ((dst c-ptr) (size i64) (src c-ptr) (n i64)) -> i64)
+(extern-c error-copy "ampk_jni_error" ((dst c-ptr) (size i64) (src c-ptr)) -> i64)
+(extern-c report "ampk_jni_report" ((dst c-ptr) (size i64) (text i64) (msg c-ptr)) -> i64)
 (extern-c error-text "ampk_jni_text" ((dst c-ptr) (size i64) (text i64)) -> i64)
+
+(extern-c call-step "ampk_jni_step" ((k c-ptr) (size i64) (arg c-ptr) (arg-size i64) (in c-ptr) (cap i64)) -> i64)
+(extern-c call-transition "ampk_jni_transition" ((slots c-ptr) (size i64) (k c-ptr) (k-size i64)) -> i64)
 
 ;; Total length of the bridge's own texts from row i on, which must include none for an unused row.
 (def- text-total ((dst int) (i i64) (acc i64)) -> i64 !ffi
@@ -263,12 +267,74 @@
     (and (fx= (path-copy p 4095 dst 4096 4095 0 0 0) 0) (fx= (ffi-read-u8 dst 4095) 0)
          (fx= (path-copy p 4096 dst 4096 4096 0 0 0) -1) (fx= (path-copy p 1 dst 4096 2 0 0 0) -2)
          (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)
-         (fx= (error-copy dst 160 p 4096) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
-         (fx= (error-copy dst 160 0 0) 0) (fx= (ffi-read-u8 dst 0) 0)
+         (fx= (error-copy dst 160 p) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
+         (fx= (error-copy dst 160 0) 0) (fx= (ffi-read-u8 dst 0) 0)
          (fx= (error-text dst 7 60) 6) (equal (ffi-read-cstr dst 8) "invali") (fx= (ffi-read-u8 dst 7) 97)
          (fx= (error-text dst 160 61) 20) (equal (ffi-read-cstr dst 160) "stale or busy handle") (fx= (text-total dst 0 0) 1040)
          (fx= (error-text dst 160 65) 0) (fx= (ffi-read-u8 dst 0) 0) (fx= (error-text dst 160 -1) 0)
-         (fx= (error-text dst 160 9223372036854775807) 0) (fx= (error-text 0 160 60) 0) (fx= (error-text dst 0 60) 0))))
+         (fx= (error-text dst 160 9223372036854775807) 0) (fx= (error-text 0 160 60) 0) (fx= (error-text dst 0 60) 0)
+         (fx= (report dst 160 60 0) 14) (equal (ffi-read-cstr dst 160) "invalid handle")
+         (fx= (report dst 160 60 p) 159) (fx= (ffi-read-u8 dst 159) 0)
+         (fx= (report dst 160 -1 p) 0) (fx= (ffi-read-u8 dst 0) 0))))
+
+;; A heap address of AArch64 Android with its 0xb4 tag. It is negative as a signed word, and nothing here reads through it.
+(def- tagged-address () -> int 12970367472593281024)
+
+;; Offsets in the call record, which ampk_jni.c pins by static assertions: handle 16, move 24, outcome 32, diagnostic 40,
+;; rc 48, result 56, text 64, op 72, a 76, cap 84, input 96, output 112, model 128, message 144, data 152 and n 160.
+;; Starts a call at step 0.
+(def- begin-call ((k int) (op i64) (a i64) (in int) (in-cap i64) (out int) (out-cap i64)) -> i64 !ffi
+  (ffi-memset k 0 168)
+  (ffi-write-i32 k 72 op) (ffi-write-i32 k 76 a)
+  (ffi-write-ptr k 96 in) (ffi-write-i64 k 104 in-cap) (ffi-write-ptr k 112 out) (ffi-write-i64 k 120 out-cap)
+  (call-step k 168 0 0 in in-cap))
+
+;; Next action once C has done the last one.
+(def- next-call ((k int)) -> i64 !ffi (call-step k 168 0 0 0 -2))
+
+;; True when the finished call left the given return value and diagnostic row.
+(def- call-left ((k int) (result i64) (text i64)) -> bool !ffi
+  (and (fx= (ffi-read-i64 k 56) result) (fx= (ffi-read-i64 k 64) text)))
+
+;; Runs a transition of the record with a handle or model address, and compares its outcome and diagnostic.
+(def- moved ((slots int) (k int) (handle int) (move i64) (outcome int) (diagnostic i64)) -> bool !ffi
+  (progn
+    (ffi-write-ptr k 16 handle)
+    (and (fx= (ffi-read-i64 k 24) move) (fx= (call-transition slots 1024 k 168) 0)
+         (= (ffi-read-ptr k 32) outcome) (fx= (ffi-read-i64 k 40) diagnostic))))
+
+;; Tagged model, buffer and result addresses must pass every check of a call, and only 0 may count as absent.
+(def- check-steps ((p int)) -> bool !ffi
+  (let ((k (ffi-ptr-add p 2048)) (at (tagged-address)))
+    (ffi-memset p 0 1024)
+    (and (fx= (call-step 0 168 0 0 0 -2) 18) (fx= (call-transition p 1024 k 167) 0) (fx= (ffi-read-u32 p 8) 0)
+         (progn (ffi-memset k 0 168) (ffi-write-i32 k 72 12) (fx= (call-step k 167 0 0 0 -2) 18))
+         ;; Install the tagged model, prefill from a tagged buffer, release, and close.
+         (moved p k at 0 129 -1)
+         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved p k 129 1 at -1) (fx= (next-call k) 1) (= (ffi-read-ptr k 128) at)
+         (fx= (next-call k) 17) (call-left k 0 -1) (fx= (next-call k) 14) (moved p k 129 3 at -1) (fx= (next-call k) 18)
+         (fx= (begin-call k 12 0 0 -2 0 -2) 14) (moved p k 129 2 at -1) (fx= (next-call k) 16) (= (ffi-read-ptr k 128) at)
+         (fx= (next-call k) 17) (fx= (next-call k) 18) (call-left k 0 -1)
+         ;; The closed handle is stale: status methods return 1 and value methods -1.
+         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved p k 129 1 0 61) (fx= (next-call k) 17) (call-left k 1 61) (fx= (next-call k) 18)
+         (fx= (begin-call k 3 1 0 -2 at 4) 14) (moved p k 0 1 0 60) (fx= (next-call k) 17) (call-left k -1 60) (fx= (next-call k) 18)
+         ;; Tagged input of tokenize, image and VAD, then each rejected before any transition.
+         (fx= (begin-call k 0 5 at 5 at 16) 14) (fx= (ffi-read-i32 k 84) 4) (fx= (begin-call k 0 5 0 5 at 16) 17) (call-left k -1 1)
+         (fx= (begin-call k 4 0 at 48 at 16) 14) (fx= (begin-call k 4 0 at 48 0 16) 17) (call-left k -1 21)
+         (fx= (begin-call k 5 0 at 2048 at 4) 14) (fx= (begin-call k 5 0 0 2048 at 4) 17) (call-left k 1 26)
+         ;; A tagged result is copied, also when its call left a message. A missing one takes the bridge's own text.
+         (fx= (begin-call k 3 1 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 3))
+         (progn (ffi-write-ptr k 144 at) (ffi-write-ptr k 152 at) (ffi-write-i64 k 160 4) (fx= (next-call k) 15))
+         (call-left k 4 -1) (= (ffi-read-ptr k 144) 0)
+         (fx= (begin-call k 2 0 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 2))
+         (progn (ffi-write-i32 k 88 1) (fx= (next-call k) 17)) (call-left k -1 13)
+         (fx= (begin-call k 2 0 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 2))
+         (progn (ffi-write-i32 k 88 1) (ffi-write-ptr k 152 at) (fx= (next-call k) 15)) (call-left k 1 -1)
+         ;; Invalid sampling fails only when logits exist, and a tagged address of them is no error.
+         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 13))
+         (progn (ffi-write-ptr k 152 at) (fx= (next-call k) 17)) (call-left k -1 30)
+         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 13)) (fx= (next-call k) 6)
+         (fx= (ffi-read-i32 k 88) -1))))
 
 ;; Fill all slots and exercise both exclusive transitions at every index, including encoded slot 64.
 (def- fill-slots ((p int) (i i64)) -> bool !ffi
@@ -398,10 +464,10 @@
 (def- check-native () -> bool (!ffi !io)
   (let* ((p (fc/xalloc 8192))
          (ok (and (not (= p 0)) (check-slots p) (fuzz-jni p 10000 72871)
-                  (check-buffers) (check-sampling p) (check-strings p) (check-host p))))
+                  (check-buffers) (check-sampling p) (check-strings p) (check-steps p) (check-host p))))
     (fc/xfree p)
     (if ok (print "[PASS] jni_native: 64 slots, busy/ABA/retirement, sampling and 10000 boundary cases")
-      (fail "jni_native slot, fuzz, buffer, sampling or text contract, or the Apple timing host's options or verdict"))
+      (fail "jni_native slot, fuzz, buffer, sampling, text or call contract, or the Apple timing host's options or verdict"))
     ok))
 
 ;; ---- Whisper JNI checks ----
