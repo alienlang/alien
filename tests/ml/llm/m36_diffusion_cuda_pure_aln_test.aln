@@ -659,6 +659,32 @@
       (check! (cat "link interpose so: " (at r-imp 2)) (fx= (at r-imp 0) 0))
       (check! (cat "interposer exports zero ad_ia_* leaf symbols: " (at nm-imp 1))
               (and (fx= (at nm-imp 0) 0) (not (has? (at nm-imp 1) "ad_ia_")) (has? (at nm-imp 1) "ad_host_alloc_guard_hits")))
+      ;; Also build ad_cupti_leaves.o and run both diffusion freestanding leaf suites in PR CI.
+      (let* ((cupti-lv (sh/path-join dir "ad_cupti_leaves.o"))
+             (cupti-o (sh/path-join dir "test_cupti_leaves.o"))
+             (cupti-bin (sh/path-join dir "test_cupti_leaves"))
+             (ilv-o (sh/path-join dir "test_interpose_leaves.o"))
+             (ilv-bin (sh/path-join dir "test_interpose_leaves"))
+             (r-clv (sh/exec-timeout 120 nil
+                      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                            "--src" "ext/ml/diffusion/ad_cupti_leaves.aln" "--quoted-def" "xa-ad-cupti-leaves-src"
+                            "--out" cupti-lv "--alien" alien-abs "--verifier" (sh/path-join (sh/cwd) "build/alien-ir-verify")
+                            "--visibility" "hidden") ""))
+             (r-co (sh/exec-timeout 120 nil
+                     (list alien "-O2" "--lib-dir" "lib" "--out-obj" cupti-o "--file" "ext/ml/diffusion/test_cupti_leaves.aln") ""))
+             (r-cb (sh/exec-timeout 60 nil (list cc "-O2" cupti-o cupti-lv "-lpthread" "-ldl" "-lm" "-o" cupti-bin) ""))
+             (r-cr (sh/exec-timeout 60 nil (list cupti-bin) ""))
+             (r-io (sh/exec-timeout 120 nil
+                     (list alien "-O2" "--lib-dir" "lib" "--out-obj" ilv-o "--file" "ext/ml/diffusion/test_interpose_leaves.aln") ""))
+             (r-ib (sh/exec-timeout 60 nil (list cc "-O2" ilv-o imp-lv "-lpthread" "-ldl" "-lm" "-o" ilv-bin) ""))
+             (r-ir (sh/exec-timeout 60 nil (list ilv-bin) "")))
+        (check! (cat "build cupti leaves: " (at r-clv 2)) (fx= (at r-clv 0) 0))
+        (check! (cat "compile test_cupti_leaves: " (at r-co 2)) (fx= (at r-co 0) 0))
+        (check! (cat "link test_cupti_leaves: " (at r-cb 2)) (fx= (at r-cb 0) 0))
+        (check! (cat "run test_cupti_leaves: " (at r-cr 1) " " (at r-cr 2)) (fx= (at r-cr 0) 0))
+        (check! (cat "compile test_interpose_leaves: " (at r-io 2)) (fx= (at r-io 0) 0))
+        (check! (cat "link test_interpose_leaves: " (at r-ib 2)) (fx= (at r-ib 0) 0))
+        (check! (cat "run test_interpose_leaves: " (at r-ir 1) " " (at r-ir 2)) (fx= (at r-ir 0) 0)))
       (check! (cat "link mock drv so: " (at r-drv 2)) (fx= (at r-drv 0) 0))
       (check! (cat "link mock so: " (at r-so 2)) (fx= (at r-so 0) 0))
       (check! (cat "link test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0))

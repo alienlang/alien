@@ -1,0 +1,38 @@
+;;; ext/ml/diffusion/test_interpose_leaves.aln -- Boundary checks for the bootstrap pool copies.
+;;; test_interpose.aln drives these through the real wrappers; this test links the leaves directly so the
+;;; clamp edges (pool end, empty destination, out-of-range offset) are pinned exactly.
+
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c ia-copy-out "ad_ia_pool_copy_out" ((d c-ptr) (dn i64) (p c-ptr) (pn i64) (o i64)) -> i64)
+(extern-c ia-boot-copy "ad_ia_boot_copy" ((p c-ptr) (pn i64) (o i64) (n i64) (sz i64)) -> i64)
+(extern-c ia-calloc-bytes "ad_ia_calloc_bytes" ((n i64) (sz i64)) -> i64)
+(extern-c ia-pool-off "ad_ia_pool_off" ((b i64) (p i64) (n i64)) -> i64)
+
+;; Fails fast with a named diagnostic.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "[FAIL] test_interpose_leaves: " msg))))
+
+;; Fills 16 bytes with 1..16.
+(def- fill ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0 (progn (ffi-write-u8 p i (fx+ i 1)) (fill p (fx+ i 1)))))
+
+;; Runs the boundary checks against a 16-byte pool.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((pool (x-calloc 1 16))
+         (dst (x-calloc 1 16))
+         (_ (fill pool 0))
+         (_ (chk (fx= (ia-copy-out dst 16 pool 16 12) 4) "copy out clamps to pool end"))
+         (_ (chk (and (fx= (ffi-read-u8 dst 0) 13) (fx= (ffi-read-u8 dst 3) 16) (fx= (ffi-read-u8 dst 4) 0))
+                 "copied bytes exact"))
+         (_ (chk (fx= (ia-copy-out dst 2 pool 16 0) 2) "small destination wins"))
+         (_ (chk (fx= (ia-copy-out dst 0 pool 16 0) 0) "empty destination"))
+         (_ (chk (and (fx= (ia-copy-out dst 16 pool 16 16) 0) (fx= (ia-copy-out dst 16 pool 16 17) 0)
+                      (fx= (ia-copy-out dst 16 pool 16 -1) 0)) "at and past pool end"))
+         (_ (chk (fx= (ia-boot-copy pool 16 4 8 99) 4) "boot copy stops at new block"))
+         (_ (chk (and (fx= (ia-calloc-bytes 0 99) 0) (fx= (ia-calloc-bytes 3 7) 21)
+                      (fx= (ia-calloc-bytes 4611686018427387904 4) -1)) "calloc overflow"))
+         (_ (chk (and (fx= (ia-pool-off 4096 4096 16) 0) (fx= (ia-pool-off 4096 4111 16) 15)
+                      (fx= (ia-pool-off 4096 4112 16) -1) (fx= (ia-pool-off 4096 4095 16) -1))
+                 "pool offset edges")))
+    (print "[OK] Interposer leaves: copy clamps, calloc overflow, pool offsets\n")
+    0))

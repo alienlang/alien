@@ -25,6 +25,8 @@ extern HIDDEN int64_t ad_ia_hit(void *, int64_t, int64_t);
 extern HIDDEN int64_t ad_ia_hits(void *, int64_t, int64_t);
 extern HIDDEN int64_t ad_ia_boot_alloc(void *, int64_t, int64_t, int64_t);
 extern HIDDEN int64_t ad_ia_is_driver_lib(const void *, int64_t);
+extern HIDDEN int64_t ad_ia_pool_off(int64_t, int64_t, int64_t); extern HIDDEN int64_t ad_ia_calloc_bytes(int64_t, int64_t);
+extern HIDDEN int64_t ad_ia_boot_copy(void *, int64_t, int64_t, int64_t, int64_t); extern HIDDEN int64_t ad_ia_pool_copy_out(void *, int64_t, const void *, int64_t, int64_t);
 
 #define L(f, ...) f(g_st, (int64_t)sizeof g_st, ##__VA_ARGS__)
 
@@ -36,11 +38,8 @@ static const char *const k_sym[8] = {"malloc", "calloc", "realloc", "free",
                                      "posix_memalign", "aligned_alloc", "mmap", "sbrk"};
 #define R(T, i) ((T)g_real[i])
 
-/* True iff p points into the static bootstrap pool (uintptr_t comparison: no cross-object pointer UB). */
-static int is_boot(const void *p) {
-    uintptr_t a = (uintptr_t)p, lo = (uintptr_t)g_boot_pool;
-    return a >= lo && a < lo + POOL;
-}
+static int64_t boot_off(const void *p) { return ad_ia_pool_off((int64_t)(uintptr_t)g_boot_pool, (int64_t)(uintptr_t)p, POOL); }
+static int is_boot(const void *p) { return boot_off(p) >= 0; }
 
 static void *boot_alloc(size_t raw) {
     int64_t off = L(ad_ia_boot_alloc, (int64_t)raw, POOL);
@@ -121,13 +120,14 @@ void *malloc(size_t sz) {
     return CALL(void *(*)(size_t), 0, sz);
 }
 
-/* Re-entrant pre-init calloc: the bootstrap pool is zero-initialized static storage and never recycled. */
+/* Re-entrant pre-init calloc: the bootstrap pool is zeroed and never recycled. */
 static void *boot_calloc(size_t n, size_t sz) {
-    if (n != 0 && sz > SIZE_MAX / n) {
+    int64_t bytes = ad_ia_calloc_bytes((int64_t)n, (int64_t)sz);
+    if (bytes < 0) {
         errno = ENOMEM;
         return NULL;
     }
-    return boot_alloc(n * sz);
+    return boot_alloc((size_t)bytes);
 }
 
 void *calloc(size_t n, size_t sz) {
@@ -147,9 +147,8 @@ static void *boot_realloc(void *ptr, size_t sz) {
     void *np = sz ? boot_alloc(sz) : NULL;
     if (!np)
         return NULL;
-    uintptr_t p = (uintptr_t)ptr, n = (uintptr_t)np, end = (uintptr_t)g_boot_pool + POOL;
-    size_t avail = (size_t)((n > p ? n : end) - p);
-    return memmove(np, ptr, sz < avail ? sz : avail);
+    ad_ia_boot_copy(g_boot_pool, POOL, boot_off(ptr), boot_off(np), (int64_t)sz);
+    return np;
 }
 
 void *realloc(void *ptr, size_t sz) {
@@ -160,14 +159,14 @@ void *realloc(void *ptr, size_t sz) {
     }
     record_hit(2, __builtin_return_address(0));
     if (ptr && is_boot(ptr)) {
-        size_t avail = (size_t)((uintptr_t)g_boot_pool + POOL - (uintptr_t)ptr);
         void *np = (sz && g_real[0]) ? CALL(void *(*)(size_t), 0, sz) : NULL;
         if (!np) {
             if (sz)
                 errno = ENOMEM;
             return NULL;
         }
-        return memmove(np, ptr, sz < avail ? sz : avail);
+        ad_ia_pool_copy_out(np, (int64_t)(sz < POOL ? sz : POOL), g_boot_pool, POOL, boot_off(ptr));
+        return np;
     }
     NOREAL(2, NULL)
     return CALL(void *(*)(void *, size_t), 2, ptr, sz);
