@@ -320,6 +320,51 @@
              (patch-i61 (patch-i61 v2 pk-off 5) (fx+ pk-off 8) 5)
              (cat v2 "X"))))))))
 
+;; Reject a CRC-valid directory entry for table 1 when the schema contains only table 2.
+(def- g-unknown-directory-table () -> bool
+  (check-steps
+    ((:let (tables (list (mk-tbl2 64))))
+     ((res/Ok adsc) (cd/adsc-encode 1 tables))
+     ((res/Ok fp) (val/schema-fingerprint tables))
+     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 (list (mk-row2 4 "a"))))))
+     (:let* (forged (patch-u32 v2 (bytes-u32-at v2 12) 1))
+            (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged) 1)))
+     ((res/Ok seg) (sg/adms-encode-v2 hdr forged)))
+    (fx= (cd-err-code (rsv/row-seg-open-adms seg)) 3)))
+
+;; Lazy open accepts the CRC-valid segment. Every full scan must reject its duplicate key.
+(def- g-lazy-duplicate-keys () -> bool
+  (check-steps
+    ((:let (tables (list (mk-tbl2 64)))
+           (rows (list (mk-row2 4 "a") (mk-row2 5 "b") (mk-row2 6 "c"))))
+     ((res/Ok adsc) (cd/adsc-encode 1 tables))
+     ((res/Ok fp) (val/schema-fingerprint tables))
+     ((res/Ok v2) (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rows))))
+     (:let* (dir-off (bytes-u32-at v2 12))
+            (pk-off (bytes-u32-at v2 (fx+ dir-off 12)))
+            (offs-off (bytes-u32-at v2 (fx+ dir-off 16)))
+            (last-row (bytes-u32-at v2 (fx+ offs-off 8)))
+            ;; Skip the u16 column count and the integer tag to patch the row's key column.
+            (forged (patch-i61 (patch-i61 v2 (fx+ pk-off 16) 5) (fx+ last-row 3) 5))
+            (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len forged) 1)))
+     ((res/Ok seg) (sg/adms-encode-v2 hdr forged))
+     (:let* (crc (bytes-u32-at seg (fx- (len seg) 4)))
+            (opened (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-0-0.adms" crc nil
+                                                    (vv/vv-cache-new 1))))
+     ((res/Ok pr) (vv/vblkresult-val opened))
+     (:let (view (cdr pr))
+           (vc (vv/vblkresult-vcache opened))
+           (delta (put (map) 7 (mk-row2 7 "delta"))))
+     (:check (rsv/rowsegview-is-lazy-p view))
+     (:check (fx= (cd-err-code (vv/vblkresult-val (rsv/row-seg-range-vcache view 2 4 7 10 vc))) 3))
+     (:check (fx= (cd-err-code (vv/vblkresult-val
+                               (rsv/row-seg-range-metered-vcache view 2 delta (map) 4 7 10 10 1024 vc))) 3))
+     (:check (fx= (cd-err-code (vv/vblkresult-val
+                               (rsv/row-seg-materialize-overlay-vcache view 2 delta (map) vc))) 3)))
+    (fx= (cd-err-code (vv/vblkresult-val
+                       (rsv/row-seg-encode-adms-merged-vcache
+                         adsc (list (rsv/make-rowsegsrc 2 view delta (map))) fp 1 2 2 1 vc))) 3)))
+
 ;; Build a valid single-table ADRS v2 payload with 1 forged row (bypassing engine validation via row-seg-encode-v2).
 (def- forge-single-row-v2 ((adsc str) (pk i64) (vals (vec dbt/DbVal))) -> str
   (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list (dbt/make-dbrow pk vals)))))))
@@ -1046,4 +1091,6 @@
     ((not (lifecycle-ok 1000000 64 66560 16 t)) 18)
     ((not (sparse-ok)) 19)
     ((not (wide-first-ok)) 20)
+    ((not (g-unknown-directory-table)) 21)
+    ((not (g-lazy-duplicate-keys)) 22)
     (t 0)))
