@@ -508,7 +508,7 @@
   (cond
     ((has root "linux_host_scope")
      (let ((v (req-str root "linux_host_scope" label)))
-       (if (equal v "c11-swift-app-only-kotlin-parity") v
+       (if (equal v "c11-rooted-swift-app-only-kotlin-parity") v
          (error (cat "merge_clean_aot_compile: unknown linux_host_scope " v " at " label)))))
     (allow-legacy "")
     (t
@@ -1690,7 +1690,8 @@
            (all-mac-audited (cdr specs) rows))))
 
 ;; Builds canonical v1 methodology notes strictly from validated structured provenance (never copies raw input prose).
-(def- default-meta-block ((prov ProvenanceSummary) (any-quick bool) (any-qmiss bool)
+;; `hosts` is the linux_host_scope that both Linux inputs share, or "" for archived ones.
+(def- default-meta-block ((prov ProvenanceSummary) (hosts str) (any-quick bool) (any-qmiss bool)
                           (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
                           (warns (list str))) -> MetaBlock
   (let* ((aot-wall (provenancesummary-lin-aot prov))
@@ -1699,7 +1700,10 @@
          (ios-audited (provenancesummary-ios-audited prov))
          (note0 (cond
                   ((and aot-wall aot-perf)
-                   "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c), and the C11 and Swift programs ran app-only first-frame hosts, while the Kotlin rows still contain the parity driver and are not comparable with the others.")
+                   (cat "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)"
+                     (if (equal hosts "")
+                       ". The method text of these inputs does not record which host program each row links."
+                       ". The C11 programs hold the generated module and its engine and no host code, so their rows are not directly comparable with the Swift rows, which include an app-only first-frame host, or with older C11 rows, which include a host. The Kotlin rows still contain the parity driver and are not comparable with the others.")))
                   (aot-perf
                    "Linux x86-64 wall-time runs did not establish -DALIEN_TOUCH_AOT_ONLY provenance; load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).")
                   (aot-wall
@@ -2110,7 +2114,7 @@
                (equal wall-meth (archived-linux-wall-methodology))
                (equal perf-meth (archived-linux-perf-methodology))))
     0
-    (error (cat "merge_clean_aot_compile: --linux and --linux-perf shards can't be shown to have measured the same hosts (linux_host_scope " (if (equal wall-scope "") "absent" wall-scope) " against " (if (equal perf-scope "") "absent" perf-scope) ", and an unscoped pair merges only when both carry the archived method text); rerun both with the app-only host"))))
+    (error (cat "merge_clean_aot_compile: --linux and --linux-perf shards can't be shown to have measured the same hosts (linux_host_scope " (if (equal wall-scope "") "absent" wall-scope) " against " (if (equal perf-scope "") "absent" perf-scope) ", and an unscoped pair merges only when both carry the archived method text); rerun both with the current runner"))))
 
 ;; Validates cross-mode Linux toolchain consistency and resolves merged LinuxToolchains.
 (def- resolve-linux-toolchains ((lb LinuxWallBundle) (pb LinuxPerfBundle)
@@ -2223,7 +2227,7 @@
                         (gradlebundle-has-quick gb) (macbundle-has-quick mb)))
          (any-qmiss (or (linuxwallbundle-missing-quick lb) (linuxperfbundle-missing-quick pb)
                         (gradlebundle-missing-quick gb) (macbundle-missing-quick mb)))
-         (base-meta (default-meta-block prov any-quick any-qmiss
+         (base-meta (default-meta-block prov (linuxwallbundle-host-scope lb) any-quick any-qmiss
                                         (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns))
          (meta (attach-derived-caveats base-meta prov))
          (lc (resolve-line-counts (macbundle-rows mb) gmap meta-lines))
@@ -2386,14 +2390,14 @@
          (p2-bad (xa-try (lambda () (decode-perf-stat p2-bad-obj "m" "p2"))))
          (p2-ok-obj (parse-json-root "{\"m\":{\"runs\":2,\"insns_u_median\":200,\"insns_u_min\":100,\"insns_u_max\":300}}" "p2-ok"))
          (p2-ok (decode-perf-stat p2-ok-obj "m" "p2-ok"))
-         (bad-mixed-hosts (xa-try (lambda () (check-linux-hosts "c11-swift-app-only-kotlin-parity" "" (canonical-linux-wall-methodology) (archived-linux-perf-methodology)))))
+         (bad-mixed-hosts (xa-try (lambda () (check-linux-hosts "c11-rooted-swift-app-only-kotlin-parity" "" (canonical-linux-wall-methodology) (archived-linux-perf-methodology)))))
          ;; The pair that slipped through when an absent field simply meant the
          ;; parity oracle: an archived wall shard beside an app-only perf shard
          ;; that lost its scope. Both are unscoped, so only the method text can
          ;; tell them apart, and it must.
          (bad-unscoped-app-only (xa-try (lambda () (check-linux-hosts "" "" (archived-linux-wall-methodology) (canonical-linux-perf-methodology)))))
          (bad-unscoped-unknown (xa-try (lambda () (check-linux-hosts "" "" "archived text nobody recorded" (archived-linux-perf-methodology)))))
-         (ok-same-hosts (check-linux-hosts "c11-swift-app-only-kotlin-parity" "c11-swift-app-only-kotlin-parity" (canonical-linux-wall-methodology) (canonical-linux-perf-methodology)))
+         (ok-same-hosts (check-linux-hosts "c11-rooted-swift-app-only-kotlin-parity" "c11-rooted-swift-app-only-kotlin-parity" (canonical-linux-wall-methodology) (canonical-linux-perf-methodology)))
          (ok-archived-hosts (check-linux-hosts "" "" (archived-linux-wall-methodology) (archived-linux-perf-methodology)))
          (bad-strict-meth (xa-try (lambda () (resolve-canonical-methodology "The timed command ran the linker followed by strip -s." (canonical-linux-wall-methodology) "linux" "lin" nil nil))))
          (ok-canon-meth (resolve-canonical-methodology (canonical-linux-wall-methodology) (canonical-linux-wall-methodology) "linux" "lin" nil nil))
@@ -2440,12 +2444,14 @@
          (prov-un (make-provenancesummary t t t t t t nil nil nil t t t))
          (sr0 (make-sizerec 100 t 50 60))
          (rw0 (make-rawwallstat (make-wallstat 3 1 200 300 100 200) 100 t 50 60))
-         (def-strip-cav (attach-derived-caveats (default-meta-block prov-strip-f nil nil sr0 rw0 nil) prov-strip-f))
-         (def-dex-cav (attach-derived-caveats (default-meta-block prov-dex-f nil nil sr0 rw0 nil) prov-dex-f))
-         (def-un-cav (attach-derived-caveats (default-meta-block prov-un nil nil sr0 rw0 nil) prov-un))
-         (def-qk-cav (attach-derived-caveats (default-meta-block prov-all (car (car leg-qt)) (cdr (car leg-qt)) sr0 rw0 (cdr leg-qt)) prov-all))
-         (def-qm-cav (attach-derived-caveats (default-meta-block prov-all (car (car leg-qm)) (cdr (car leg-qm)) sr0 rw0 (cdr leg-qm)) prov-all))
-         (def-fname-safe (attach-derived-caveats (default-meta-block prov-all (car (car ok-qf)) (cdr (car ok-qf)) sr0 rw0 (list "legacy input lacks structured c11_core_source_count provenance at quick smoke input.json")) prov-all))
+         (def-strip-cav (attach-derived-caveats (default-meta-block prov-strip-f "" nil nil sr0 rw0 nil) prov-strip-f))
+         (def-dex-cav (attach-derived-caveats (default-meta-block prov-dex-f "" nil nil sr0 rw0 nil) prov-dex-f))
+         (def-un-cav (attach-derived-caveats (default-meta-block prov-un "" nil nil sr0 rw0 nil) prov-un))
+         (def-qk-cav (attach-derived-caveats (default-meta-block prov-all "" (car (car leg-qt)) (cdr (car leg-qt)) sr0 rw0 (cdr leg-qt)) prov-all))
+         (def-qm-cav (attach-derived-caveats (default-meta-block prov-all "" (car (car leg-qm)) (cdr (car leg-qm)) sr0 rw0 (cdr leg-qm)) prov-all))
+         (def-fname-safe (attach-derived-caveats (default-meta-block prov-all "" (car (car ok-qf)) (cdr (car ok-qf)) sr0 rw0 (list "legacy input lacks structured c11_core_source_count provenance at quick smoke input.json")) prov-all))
+         (scoped-note (car (metablock-notes (default-meta-block prov-all "c11-rooted-swift-app-only-kotlin-parity" nil nil sr0 rw0 nil))))
+         (archived-note (car (metablock-notes (default-meta-block prov-all "" nil nil sr0 rw0 nil))))
          (ok-slc-json (cat "{\"source_line_counts\":{\"method\":" (j/quote-str (canonical-source-line-method))
                            ",\"alienpic\":{\"alien\":737,\"swiftui\":10095,\"compose\":10703,\"swiftui_plus_compose\":20798}"
                            ",\"pulse_feed\":{\"alien\":16,\"swiftui\":6563,\"compose\":6920,\"swiftui_plus_compose\":13483}}}"))
@@ -2471,6 +2477,8 @@
              (not (car (car ok-qf))) (not (cdr (car ok-qf))) (null (cdr ok-qf))
              (car (car leg-qt)) (not (cdr (car leg-qt))) (not (null (cdr leg-qt)))
              (not (car (car leg-qm))) (cdr (car leg-qm)) (not (null (cdr leg-qm)))
+             (>= (string-find scoped-note "no host code, so their rows are not directly comparable with the Swift rows" 0) 0)
+             (< (string-find archived-note "no host code" 0) 0)
              (linecounts-present ok-slc) (= (linecounts-ap-alien ok-slc) 737)
              (= (len (metablock-notes def-strip-cav)) 4)
              (str-in-list? "Derived provenance caveat: at least one input shard did not establish structured strip_outside_timing=true provenance." (metablock-notes def-strip-cav))

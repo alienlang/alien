@@ -1,7 +1,7 @@
 ;;; Matched Alien `pulse_feed` implementation used by docs/TOUCH.md §7.2
 ;;; compile & iteration suite: 10,000 virtualized rows + header + filter
 ;;; toggle + search field + row-tap state. Semantically identical to the
-;;; matched C11, C++, ObjC, Java/JNI, and Go implementations under
+;;; matched standalone Alien, C++, ObjC, Java/JNI, Go, and Rust programs under
 ;;; bench/touch/compile/.
 (struct State
   (bumped i64)

@@ -1,6 +1,6 @@
-;;; bench/touch/anim_probe.aln -- Sits between bench_anim_120hz.c and the C engine in the
-;;; `--self-check` builds of run_touch_bench.aln, which rename am_anim_tick, clock_gettime and
-;;; malloc inside the shim to the exports below. The clock delegates to engine_fake_clock.als.
+;;; bench/touch/anim_probe.aln -- Sits between anim_bench.aln and the C engine in the
+;;; `--self-check` builds of run_touch_bench.aln, which build a copy of the driver whose am_anim_tick,
+;;; clock_gettime and malloc name the exports below. The clock delegates to engine_fake_clock.als.
 ;;;
 ;;; Every tick reaches the real engine and costs exactly 1 ms on that clock, so exact latencies
 ;;; show which ticks ran inside a timed burst and how many of them there were. The probe also
@@ -56,7 +56,7 @@
           (t 0))
         0))))
 
-;; malloc, which the malloc fault makes fail. The shim allocates once, before anything is timed.
+;; malloc, which the malloc fault makes fail. The driver allocates once, before anything is timed.
 (def probe-malloc ((n int)) -> int !ffi
   (if (fault? "malloc" 1) 0 (c-malloc n)))
 

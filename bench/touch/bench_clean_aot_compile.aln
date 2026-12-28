@@ -25,7 +25,8 @@
                              make-dex-fixture-2str ins-sorted json-str join-sep split-byte split-lines
                              home-path env-or-home-exe sdk-exe canonical-linux-wall-methodology canonical-linux-perf-methodology
                              canonical-linux-gradle-methodology canonical-macos-ios-methodology
-                             swift-first-frame-host))
+                             swift-first-frame-host rooted-link-flags))
+(import bench_abi :as abi)
 
 ;; Record describing one AlienTouch workload to compile.
 (struct Workload
@@ -110,7 +111,7 @@
       (error (cat "bench_clean_aot_compile: unknown --workload filter: " flt))
       res)))
 
-;; Core C11 sources required by the debug app-only host (includes am_reload.c).
+;; Core C11 sources of the debug app link (includes am_reload.c).
 (def- core-app-dbg-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
@@ -122,7 +123,7 @@
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
-;; Core C11 sources required by the AOT-only release app-only host (omits am_reload.c;
+;; Core C11 sources of the AOT-only release app link (omits am_reload.c;
 ;; am_vm.c compiled under -DALIEN_TOUCH_AOT_ONLY retains only value constructors, 0 VM symbols).
 (def- core-app-aot-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
@@ -293,7 +294,7 @@
 (def- must-exec ((argv (list str)) (label str)) -> str (!exec !io)
   (must-exec-input argv "" label))
 
-;; Run a measured app-only binary once, outside every timer. A size or link-time
+;; Run app-only programs once, outside every timer. A size or link-time
 ;; row for a program that can't commit its first frame would measure nothing.
 (def- run-measured-apps ((id str) (bins (list str))) -> i64 (!exec !io)
   (if (null bins)
@@ -859,35 +860,72 @@
           (if (equal tgt "aarch64-apple-ios") (list "--minos" "17.0") nil)
           (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/am_" stem "_leaf_s.aln") "--out-obj" out)))
 
+;; What a C11 link adds to the module and its engine: nothing but linker roots for the measured program, or the Alien host
+;; and its C boundary for the program that shows the same inputs commit a frame.
+(def- host-args ((work-dir str) (hosted bool)) -> (list str)
+  (if hosted (list (cat work-dir "/app_first_frame.o") (cat work-dir "/app_abi.c")) (rooted-link-flags)))
+
+;; Flags of one C11 configuration.
+(def- c11-flags ((release bool)) -> (list str)
+  (if release
+    (list "-O2" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections"
+          "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")
+    (list "-O0")))
+
+;; Compile the generated C and link it with the prebuilt engine archive.
+(def- linux-app-link ((clang str) (work-dir str) (c-file str) (bin str) (release bool) (hosted bool)) -> (list str)
+  (append (list clang "-std=c11") (c11-flags release) (list "-Iext/touch/core") (host-args work-dir hosted)
+          (list c-file (cat work-dir (if release "/libtouch_o2.a" "/libtouch_o0.a")) "-o" bin)))
+
+;; Leaf objects of a from-scratch build in `d`.
+(def- full-leaf-objs ((d str) (release bool)) -> (list str)
+  (append (list (cat d "/fs_am_core_leaf_s.o") (cat d "/fs_am_core_aot_leaf_s.o") (cat d "/fs_am_layout_leaf_s.o")
+                (cat d "/fs_am_reconcile_leaf_s.o") (cat d "/fs_am_codec_leaf_s.o"))
+          (if release nil
+            (list (cat d "/fs_am_core_reload_leaf_s.o") (cat d "/fs_am_reload_leaf_s.o") (cat d "/fs_am_vm_leaf_s.o")))))
+
+;; Compile the generated C and the whole engine, and link them with the leaf objects.
+(def- linux-full-link ((clang str) (work-dir str) (d str) (c-file str) (bin str) (release bool) (hosted bool)) -> (list str)
+  (append (list clang "-std=c11") (c11-flags release) (list "-Iext/touch/core") (host-args work-dir hosted)
+          (cons c-file (if release (core-app-aot-srcs) (core-app-dbg-srcs)))
+          (full-leaf-objs d release) (list "-o" bin)))
+
 ;; Share the exact clean outputs and compile/link sequence across wall-time and instruction trials.
-(def- linux-full-plan ((tgt str) (d str) (emit str) (src str) (c-file str) (clang str) (bin str) (release bool))
+(def- linux-full-plan ((tgt str) (work-dir str) (d str) (emit str) (src str) (c-file str) (clang str) (bin str) (release bool))
   -> (tuple (list str) (list (list str)))
-  (let* ((core (cat d "/fs_am_core_leaf_s.o")) (aot (cat d "/fs_am_core_aot_leaf_s.o"))
-         (layout (cat d "/fs_am_layout_leaf_s.o")) (reload (cat d "/fs_am_core_reload_leaf_s.o"))
-         (rec (cat d "/fs_am_reconcile_leaf_s.o"))
-         (delta (cat d "/fs_am_reload_leaf_s.o"))
-         (vm (cat d "/fs_am_vm_leaf_s.o"))
-         (codec (cat d "/fs_am_codec_leaf_s.o"))
-         (objs (append (list core aot layout rec codec) (if release nil (list reload delta vm))))
-         (flags (if release (list "-O2" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections"
-                                  "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") (list "-O0")))
-         (link (append (list clang "-std=c11") flags
-                       (list "-Iext/touch/core" "bench/touch/app_only_host.c"
-                         c-file)
-                       (if release (core-app-aot-srcs) (core-app-dbg-srcs)) objs (list "-o" bin))))
-    (vec (append (list c-file) objs (list bin))
+  (let ((leaf (lambda ((path str) (stem str)) -> (list str) (linux-leaf-cmd tgt path (cat d "/fs_" stem "_leaf_s.o"))))
+        (kernel (lambda ((stem str)) -> (list str) (kernel-cmd tgt stem (cat d "/fs_am_" stem "_leaf_s.o")))))
+    (vec (append (list c-file) (full-leaf-objs d release) (list bin))
          (append (list (list emit src c-file "app")
-                       (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" core)
-                       (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" aot)
-                       (kernel-cmd tgt "layout" layout) (kernel-cmd tgt "reconcile" rec)
-                       (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.aln" codec))
-                 (if release nil (list (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" reload)
-                                       (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.aln" delta)
-                                       (kernel-cmd tgt "vm" vm)))
-                 (list link)))))
+                       (funcall leaf "lib/touch/am_core_leaf_s.aln" "am_core")
+                       (funcall leaf "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot")
+                       (funcall kernel "layout") (funcall kernel "reconcile")
+                       (funcall leaf "ext/touch/core/am_codec_leaf_s.aln" "am_codec"))
+                 (if release nil (list (funcall leaf "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload")
+                                       (funcall leaf "ext/touch/core/am_reload_leaf_s.aln" "am_reload")
+                                       (funcall kernel "vm")))
+                 (list (linux-full-link clang work-dir d c-file bin release nil))))))
+
+;; Compile the Alien host that every configuration is checked with.
+(def- build-app-host ((work-dir str)) -> i64 (!exec !fs !io)
+  (write-file (cat work-dir "/app_abi.c") (abi/app-abi-c))
+  (must-exec (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" (linux-host-target) "-O2"
+                   "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" (cat work-dir "/app_first_frame.o"))
+             "alien app_first_frame")
+  0)
+
+;; Link the inputs of all four measured C11 programs again with the Alien host and commit a first frame in each, outside
+;; every timer. A size or link-time row for inputs that can't commit their first frame would measure nothing.
+(def- run-c11-hosts ((id str) (clang str) (work-dir str) (d str) (c-file str)) -> i64 (!exec !io)
+  (let ((app-o0 (cat d "/host_o0")) (app-o2 (cat d "/host_o2")) (full-o0 (cat d "/host_full_o0")) (full-o2 (cat d "/host_full_o2")))
+    (must-exec (linux-app-link clang work-dir c-file app-o0 nil t) (cat id " c11 -O0 host link"))
+    (must-exec (linux-app-link clang work-dir c-file app-o2 t t) (cat id " c11 -O2 host link"))
+    (must-exec (linux-full-link clang work-dir d c-file full-o0 nil t) (cat id " c11 -O0 full host link"))
+    (must-exec (linux-full-link clang work-dir d c-file full-o2 t t) (cat id " c11 -O2 full host link"))
+    (run-measured-apps id (list app-o0 app-o2 full-o0 full-o2))))
 
 ;; Assemble each configuration from the same sources as the full link trials.
-(def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !io)
+(def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !fs !io)
   (let* ((d0 (cat work-dir "/rt_o0"))
          (d2 (cat work-dir "/rt_o2"))
          (_ (must-exec (list "mkdir" "-p" d0 d2) "mkdir rt libs"))
@@ -908,8 +946,9 @@
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.aln" codec) "alien-s am_codec_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.aln" o4) "alien-s AMDP leaf linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.aln" o5) "alien-s am_vm_leaf_s linux"))
-         (dbg-srcs (append (core-app-dbg-srcs) (list "bench/touch/app_only_host.c")))
-         (rel-srcs (append (core-app-aot-srcs) (list "bench/touch/app_only_host.c"))))
+         (dbg-srcs (core-app-dbg-srcs))
+         (rel-srcs (core-app-aot-srcs)))
+    (build-app-host work-dir)
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
     (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
@@ -956,27 +995,24 @@
          (c-bin-o2 (cat d "/app_c_o2"))
          (st-c-o0 (measure-steps (list c-file c-bin-o0)
                     (list (list emit-aot src c-file "app")
-                          (list clang "-std=c11" "-O0" "-Iext/touch/core"
-                                c-file (cat work-dir "/libtouch_o0.a") "-o" c-bin-o0))
+                          (linux-app-link clang work-dir c-file c-bin-o0 nil nil))
                     c-bin-o0 c-w c-n (cat id " c11 -O0 app+lib")))
          (st-c-o2 (measure-steps (list c-file c-bin-o2)
                     (list (list emit-aot src c-file "app")
-                          (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
-                                "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                "-Iext/touch/core" c-file (cat work-dir "/libtouch_o2.a") "-o" c-bin-o2))
+                          (linux-app-link clang work-dir c-file c-bin-o2 t nil))
                     c-bin-o2 c-w c-n (cat id " c11 -O2 app+lib")))
          (sz-c-o2 (strip-elf-size c-bin-o2 (cat d "/app_c_o2.stripped") (cat id " c11 -O2 stripped")))
          (c-full-o0 (cat d "/app_c_full_o0"))
          (c-full-o2 (cat d "/app_c_full_o2"))
          (ltgt (linux-host-target))
-         (dbg (linux-full-plan ltgt d emit-aot src c-file clang c-full-o0 nil))
-         (rel (linux-full-plan ltgt d emit-aot src c-file clang c-full-o2 t))
+         (dbg (linux-full-plan ltgt work-dir d emit-aot src c-file clang c-full-o0 nil))
+         (rel (linux-full-plan ltgt work-dir d emit-aot src c-file clang c-full-o2 t))
          (st-c-full-o0 (measure-steps (at dbg 0) (at dbg 1)
                          c-full-o0 med-w med-n (cat id " c11 -O0 full")))
          (st-c-full-o2 (measure-steps (at rel 0) (at rel 1)
                          c-full-o2 med-w med-n (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
-         (_ (run-measured-apps id (list c-bin-o0 c-bin-o2 c-full-o0 c-full-o2)))
+         (_ (run-c11-hosts id clang work-dir d c-file))
          ;; 3. Swift 6 headless on Linux (-Onone, -O, -Osize + stripped size)
          (sw-file (cat d "/" app ".swift"))
          (st-emit-sw (measure-steps (list sw-file)
@@ -1110,25 +1146,22 @@
                       pf fast-r (cat id " emit_aot")))
          (pf-c-o0 (measure-perf (list c-file c-bin-o0)
                     (list (list emit-aot src c-file "app")
-                          (list clang "-std=c11" "-O0" "-Iext/touch/core"
-                                c-file (cat work-dir "/libtouch_o0.a") "-o" c-bin-o0))
+                          (linux-app-link clang work-dir c-file c-bin-o0 nil nil))
                     pf fast-r (cat id " c11 -O0 app+lib")))
          (pf-c-o2 (measure-perf (list c-file c-bin-o2)
                     (list (list emit-aot src c-file "app")
-                          (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
-                                "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                "-Iext/touch/core" c-file (cat work-dir "/libtouch_o2.a") "-o" c-bin-o2))
+                          (linux-app-link clang work-dir c-file c-bin-o2 t nil))
                     pf fast-r (cat id " c11 -O2 app+lib")))
          (sz-c-o2 (strip-elf-size c-bin-o2 (cat d "/app_c_o2.stripped") (cat id " c11 -O2 stripped")))
          (ltgt (linux-host-target))
-         (dbg (linux-full-plan ltgt d emit-aot src c-file clang c-full-o0 nil))
-         (rel (linux-full-plan ltgt d emit-aot src c-file clang c-full-o2 t))
+         (dbg (linux-full-plan ltgt work-dir d emit-aot src c-file clang c-full-o0 nil))
+         (rel (linux-full-plan ltgt work-dir d emit-aot src c-file clang c-full-o2 t))
          (pf-c-full-o0 (measure-perf (at dbg 0) (at dbg 1)
                          pf slow-r (cat id " c11 -O0 full")))
          (pf-c-full-o2 (measure-perf (at rel 0) (at rel 1)
                          pf slow-r (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
-         (_ (run-measured-apps id (list c-bin-o0 c-bin-o2 c-full-o0 c-full-o2)))
+         (_ (run-c11-hosts id clang work-dir d c-file))
          ;; 3. Swift 6 headless on Linux
          (sw-file (cat d "/" app ".swift"))
          (sw-dbg (cat d "/sw_onone"))
@@ -1419,7 +1452,7 @@
        "  \"c11_aot_only\": true,\n"
        "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
        "  \"strip_outside_timing\": true,\n"
-       "  \"linux_host_scope\": \"c11-swift-app-only-kotlin-parity\",\n"
+       "  \"linux_host_scope\": \"c11-rooted-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
        (if skip-gradle ""
          "  \"gradle_kotlin_in_process\": true,\n  \"gradle_kotlin_incremental\": false,\n")
@@ -1445,7 +1478,7 @@
        "  \"c11_aot_only\": true,\n"
        "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
        "  \"strip_outside_timing\": true,\n"
-       "  \"linux_host_scope\": \"c11-swift-app-only-kotlin-parity\",\n"
+       "  \"linux_host_scope\": \"c11-rooted-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
        "  \"methodology\": " (json-str (canonical-linux-perf-methodology)) ",\n"
        "  \"toolchains\": {\n"

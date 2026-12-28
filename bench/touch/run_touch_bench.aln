@@ -17,6 +17,8 @@
 (import sh :as sh)
 (import str :as s)
 (import engine_stats :as st)
+(import bench_abi :as abi)
+(import host_fixtures :as hf)
 (import touch.codec :as cod)
 (import result :as res)
 
@@ -191,22 +193,24 @@
 ;; The checkout's compiler, or the installed one.
 (def- host-alien () -> str !fs-ro (if (sh/file-p "build/alien") "build/alien" "alien"))
 
-;; Link inputs of one Alien driver, bench/touch/<name>.aln: the timed C calls, the driver object and its leaves. Returns
-;; nil with a diagnostic when a compile fails.
-(def- driver-objs ((out-dir str) (name str)) -> (list str) (!io !exec !fs-ro)
+;; Link inputs of one Alien driver, <src-dir>/<name>.aln: the C boundary of bench_abi.aln, the driver object and its
+;; leaves. Returns nil with a diagnostic when a compile fails.
+(def- driver-objs ((out-dir str) (src-dir str) (name str)) -> (list str) (!io !exec !fs !fs-ro)
   (let* ((tgt (host-target))
          (leaf (cat out-dir "/engine_leaf_s.o"))
          (obj (cat out-dir "/" name ".o"))
+         (boundary (cat out-dir "/engine_abi.c"))
+         (_ (write-file boundary (abi/engine-abi-c)))
          (r1 (if (equal tgt "")
                (vec 1 "" "unsupported host")
                (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" "bench/touch/engine_leaf_s.als" "--out-obj" leaf) nil)))
          (r2 (if (= (at r1 0) 0)
                (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" tgt
-                                  "-O2" "--verify-ir" "--file" (cat "bench/touch/" name ".aln") "--out-obj" obj) nil)
+                                  "-O2" "--verify-ir" "--file" (cat src-dir "/" name ".aln") "--out-obj" obj) nil)
                r1)))
     (if (= (at r2 0) 0)
-      (list "bench/touch/engine_clock.c" obj leaf)
+      (list boundary obj leaf)
       (progn (print-err (cat "[driver] FAILED " name " (rc=" (str (at r2 0)) "): " (at r2 1) (at r2 2))) nil))))
 
 ;; Build all host leaves alongside the iOS adapter; stop at the first failed compile.
@@ -324,14 +328,14 @@
           (release (compile-srcs clang-bin out-dir "rel" (list "-DALIEN_TOUCH_RELEASE") (core-c-srcs leaf-o) nil))
           (t (compile-srcs clang-bin out-dir "dev" nil (core-c-srcs-dev leaf-o) nil)))))))
 
-;; Link one Alien driver with the `engine` objects as `bin`. `extra` holds flags for engine_clock.c and more inputs.
-;; Returns the path, or nil when an input is missing or the link fails.
-(def- link-driver ((p Pre) (out-dir str) (name str) (bin str) (extra (list str)) (engine (list str)))
-  -> (? str) (!io !exec !fs-ro)
+;; Link the Alien driver <src-dir>/<name>.aln with the `engine` objects as `bin`. `extra` holds flags for the C boundary
+;; and more inputs. Returns the path, or nil when an input is missing or the link fails.
+(def- link-driver ((p Pre) (out-dir str) (src-dir str) (name str) (bin str) (extra (list str)) (engine (list str)))
+  -> (? str) (!io !exec !fs !fs-ro)
   (let ((clang-bin (Pre-clang p)))
     (if (or (null clang-bin) (null engine))
       nil
-      (let* ((objs (driver-objs out-dir name))
+      (let* ((objs (driver-objs out-dir src-dir name))
              (cmd (append (cons clang-bin (engine-cflags)) (append extra (append objs (append engine (list "-o" bin))))))
              (res (if (null objs) (vec 1 "" "driver compile") (sh/exec-cmd cmd nil))))
         (if (= (at res 0) 0)
@@ -339,12 +343,12 @@
           (progn (print (cat "[" name "] FAILED " bin ": " (at res 2))) nil))))))
 
 ;; The dev bench-engine: bench_engine.aln over the dev engine.
-(def- build-bench-engine ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs-ro)
-  (link-driver p out-dir "bench_engine" (cat out-dir "/bench-engine") nil dev))
+(def- build-bench-engine ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs !fs-ro)
+  (link-driver p out-dir "bench/touch" "bench_engine" (cat out-dir "/bench-engine") nil dev))
 
 ;; One bench-aot-<wid> binary: bench_engine.aln plus <wid>_aot.c over the release engine.
-(def- build-bench-aot ((p Pre) (out-dir str) (wid str) (rel (list str))) -> (? str) (!io !exec !fs-ro)
-  (link-driver p out-dir "bench_engine" (cat out-dir "/bench-aot-" wid)
+(def- build-bench-aot ((p Pre) (out-dir str) (wid str) (rel (list str))) -> (? str) (!io !exec !fs !fs-ro)
+  (link-driver p out-dir "bench/touch" "bench_engine" (cat out-dir "/bench-aot-" wid)
     (list "-DALIEN_TOUCH_RELEASE" (cat out-dir "/" wid "_aot.c")) rel))
 
 ;; Compile the addon's error-message leaves. Returns nil with a diagnostic when the compile fails.
@@ -382,8 +386,8 @@
                 (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))))
 
 ;; The bench_reload_iter.aln driver for the C3 hot-reload iteration measure.
-(def- build-reload-iter ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs-ro)
-  (link-driver p out-dir "bench_reload_iter" (cat out-dir "/bench-reload-iter") nil dev))
+(def- build-reload-iter ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs !fs-ro)
+  (link-driver p out-dir "bench/touch" "bench_reload_iter" (cat out-dir "/bench-reload-iter") nil dev))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime arm invokers
@@ -723,7 +727,8 @@
   (stage str)
   (argv (list str))
   (artifact str)   ;; path to observe size (or "")
-  (notes str))
+  (notes str)
+  (link (list str))) ;; second command of the same trial, or nil; it links <artifact>.o
 
 ;; Run one Stage across N trials, taking the median wall-clock ns and the
 ;; final on-disk artifact size. Cold trials purge their artifacts first and
@@ -769,7 +774,8 @@
 ;; Paths to rm -rf before every "cold" trial so the build genuinely rebuilds
 ;; from source. Defaults to (list artifact); the java-javac stage purges the
 ;; compiled .class file and its top-level package tree (<classes>/com) while
-;; keeping the <classes> target directory intact for `javac -d`.
+;; keeping the <classes> target directory intact for `javac -d`, and a linked
+;; stage purges its object too.
 (def- stage-cold-cleanup ((st Stage)) -> (list str)
   (if (stage-is-javac? st)
     (->> (dirname-of (Stage-artifact st))
@@ -777,7 +783,7 @@
       dirname-of
       dirname-of
       (list (Stage-artifact st)))
-    (list (Stage-artifact st))))
+    (cons (Stage-artifact st) (if (null (Stage-link st)) nil (list (cat (Stage-artifact st) ".o"))))))
 
 ;; Rm every path in `paths` (ignoring failures: the file may not exist on
 ;; the first cold trial for a given run).
@@ -815,8 +821,9 @@
          (res (if (null gc)
                 (sh/exec-cmd (Stage-argv st) nil)
                 (sh/exec-env (cons (cons "GOCACHE" gc) nil)
-                             (Stage-argv st) nil))))
-    (cons (at res 0) (at res 2))))
+                             (Stage-argv st) nil)))
+         (res2 (if (or (null (Stage-link st)) (not (= (at res 0) 0))) res (sh/exec-cmd (Stage-link st) nil))))
+    (cons (at res2 0) (at res2 2))))
 
 ;; Trial loop: times N invocations of the given Stage. Cold trials purge
 ;; their artifacts + run Go under per-trial GOCACHE; see run-one-trial.
@@ -868,7 +875,7 @@
 ;; the trailing bench-edit marker line.
 (def- comment-prefix-for ((path str)) -> str
   (cond
-    ((s/ends-with path ".aln") ";; ")
+    ((or (s/ends-with path ".aln") (s/ends-with path ".als")) ";; ")
     (t "// ")))
 
 ;; True iff byte b (ASCII) matches the trailing newline (LF = 10).
@@ -923,19 +930,28 @@
 (def- write-atomic-str ((p str) (c str)) -> bool (!fs !io !try !fs-ro)
   (sh/write-atomic p c nil))
 
+;; Stages of the matched JNI library: the leaves of `src` to an object, then the whole build that Java loads, which
+;; compiles its own object and links the .so that exports them under their JNI names. Neither needs a JNI header.
+(def- jni-stages ((clang str) (src str) (out-dir str)) -> (list Stage) (!io !exec)
+  (let ((tgt (host-target)) (jo (cat out-dir "/pulse_feed_jni.o")) (jso (cat out-dir "/libpulsefeed_bench.so")))
+    (list (make-Stage "java-jni-obj" "cold" (hf/jni-obj-argv tgt src jo) jo "build/alien -O2 --verify-ir on pulse_feed_jni_s.als" nil)
+          (make-Stage "java-jni" "cold" (hf/jni-obj-argv tgt src (cat jso ".o")) jso
+             "build/alien -O2 --verify-ir on pulse_feed_jni_s.als + clang -shared link of its object (matched JNI .so)"
+             (hf/jni-link-argv clang tgt (cat jso ".o") jso)))))
+
 ;; Build the full stage plan for the section 7.2 compile suite. All sources
 ;; are read from `work` (a per-run copy of bench/touch/compile/) so we
 ;; NEVER touch git-tracked files during timing (Neon H6).
 (def- plan-c1-c2 ((p Pre) (emit-bc (? str)) (emit-aot (? str))
                   (work str) (out-dir str)) -> (list Stage) (!fs !io !exec)
   (let* ((aln (cat work "/pulse_feed_bench.aln"))
-         (c   (cat work "/pulse_feed_bench.c"))
+         (main (cat work "/pulse_feed_main.aln"))
          (cxx (cat work "/pulse_feed_bench.cpp"))
          (mm  (cat work "/pulse_feed_bench.m"))
          (gg  (cat work "/pulse_feed_bench.go"))
-         (jni (cat work "/pulse_feed_bench_jni.c"))
+         (jni (cat work "/pulse_feed_jni_s.als"))
          (java (cat work "/PulseFeedBench.java"))
-         (oc   (cat out-dir "/pf_c"))
+         (omain (cat out-dir "/pf_main"))
          (ocxx (cat out-dir "/pf_cxx"))
          (omm  (cat out-dir "/pf_ios.o"))
          (omm-and (cat out-dir "/pf_and.o"))
@@ -956,13 +972,13 @@
       (if (null emit-bc) nil
         (list (make-Stage "alien-ambc" "cold"
                  (list emit-bc aln ambc-out) ambc-out
-                 "prebuilt emit-bytecode binary")))
+                 "prebuilt emit-bytecode binary" nil)))
       (append
         ;; aot source emit (C1 cold)
         (if (null emit-aot) nil
           (list (make-Stage "alien-aot-emit" "cold"
                    (list emit-aot aln aot-c-out "pulse_bench") aot-c-out
-                   "prebuilt emit-aot binary; source -> freestanding C11")))
+                   "prebuilt emit-aot binary; source -> freestanding C11" nil)))
         (append
           ;; aot C11 compile stages (require successful emit-aot first)
           (if (or (null emit-aot) (null clang)) nil
@@ -972,7 +988,7 @@
                    (list clang "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE"
                          "-Iext/touch/core" "-c" aot-c-out "-o" aot-host-o)
                    aot-host-o
-                   "host clang -O2 -DALIEN_TOUCH_RELEASE -c pulse_aot.c")
+                   "host clang -O2 -DALIEN_TOUCH_RELEASE -c pulse_aot.c" nil)
                 (make-Stage "alien-aot-ios-arm64" "cold"
                    (list clang "--target=arm64-apple-ios17.0" "-ffreestanding"
                          "-nostdinc" "-isystem" clang-rd
@@ -980,14 +996,14 @@
                          "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
                          "-c" aot-c-out "-o" aot-ios-o)
                    aot-ios-o
-                   "clang cross-compile for arm64-apple-ios17.0")
+                   "clang cross-compile for arm64-apple-ios17.0" nil)
                 (make-Stage "alien-aot-android-arm64" "cold"
                    (list clang "--target=aarch64-linux-android29" "-fPIC"
                          "-ffreestanding" "-nostdinc" "-isystem" clang-rd
                          "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE"
                          "-Iext/touch/core" "-c" aot-c-out "-o" aot-and-o)
                    aot-and-o
-                   "clang cross-compile for aarch64-linux-android29"))))
+                   "clang cross-compile for aarch64-linux-android29" nil))))
           (append
             ;; native-O1 and native-O2: compile native_bench.aln (which uses
             ;; lib/touch libs) through build/alien. This exercises the
@@ -997,25 +1013,23 @@
                            "--lib-dir" "lib"
                            "-O1" "--bin" (cat out-dir "/pf_native_O1"))
                      (cat out-dir "/pf_native_O1")
-                     "build/alien -O1 on native_bench.aln (pure Alien engine)")
+                     "build/alien -O1 on native_bench.aln (pure Alien engine)" nil)
                   (make-Stage "alien-native-O2" "cold"
                      (list "build/alien" "--file" "bench/touch/native_bench.aln"
                            "--lib-dir" "lib"
                            "-O2" "--bin" (cat out-dir "/pf_native_O2"))
                      (cat out-dir "/pf_native_O2")
-                     "build/alien -O2 on native_bench.aln (pure Alien engine)"))
+                     "build/alien -O2 on native_bench.aln (pure Alien engine)" nil))
             (append
-              (if (null clang) nil
-                (list (make-Stage "c11" "cold"
-                         (list clang "-std=c11" "-O2" "-Wall" "-Wextra"
-                               "-Werror" "-o" oc c)
-                         oc "clang -O2 on pulse_feed_bench.c")))
+              ;; the matched standalone program, straight to an executable with no C compiler or linker
+              (list (make-Stage "alien-main" "cold" (hf/pulse-main-argv main omain) omain
+                       "build/alien -O2 --bin on pulse_feed_main.aln" nil))
               (append
                 (if (null clangxx) nil
                   (list (make-Stage "cxx" "cold"
                            (list clangxx "-std=c++20" "-O2" "-Wall"
                                  "-Wextra" "-Werror" "-o" ocxx cxx)
-                           ocxx "clang++ -O2 on pulse_feed_bench.cpp")))
+                           ocxx "clang++ -O2 on pulse_feed_bench.cpp" nil)))
                 (append
                   (if (null clang) nil
                     (list (make-Stage "objc-ios" "cold"
@@ -1024,42 +1038,20 @@
                                    "-ffreestanding" "-nostdinc" "-O2"
                                    "-Wall" "-Wextra" "-Werror"
                                    "-c" "-o" omm mm)
-                             omm "clang ObjC -O2 freestanding for iOS")))
+                             omm "clang ObjC -O2 freestanding for iOS" nil)))
                   (append
                     (if (null go) nil
                       (list (make-Stage "go" "cold"
                                (list go "build" "-o" ogo gg)
-                               ogo "go build pulse_feed_bench.go")))
+                               ogo "go build pulse_feed_bench.go" nil)))
                     (append
                       (if (null javac) nil
                         (list (make-Stage "java-javac" "cold"
                                  (list javac "-Werror" "-d" oja java)
                                  (cat oja "/com/alien/touch/bench/PulseFeedBench.class")
-                                 "javac -d classes; artifact = PulseFeedBench.class size")))
+                                 "javac -d classes; artifact = PulseFeedBench.class size" nil)))
                       (append
-                        ;; java-jni compile stage: build the matched JNI .so
-                        ;; from pulse_feed_bench_jni.c as a real measured
-                        ;; compile target. Resolves symlinked javac first
-                        ;; (so the parent-dir trick finds the real JDK root)
-                        ;; and verifies <jdk>/include/jni.h exists; prints a
-                        ;; clean [SKIP] when it does not (Neon R2 H-1).
-                        (if (or (null clang) (null javac)) nil
-                          (let* ((jh (javac-home javac))
-                                 (jni-h (cat jh "/include/jni.h"))
-                                 (jso (cat out-dir "/libpulsefeed_bench.so")))
-                            (if (not (sh/exists-p jni-h))
-                              (progn
-                                (print (cat "[SKIP] java-jni: jni.h not found under "
-                                            jh "/include"))
-                                nil)
-                              (list (make-Stage "java-jni" "cold"
-                                       (list clang "-shared" "-fPIC" "-std=c11"
-                                             "-Wall" "-Wextra" "-Werror" "-O2"
-                                             (cat "-I" jh "/include")
-                                             (cat "-I" jh "/include/linux")
-                                             "-o" jso jni)
-                                       jso
-                                       "clang -shared -fPIC -O2 pulse_feed_bench_jni.c (matched JNI .so)")))))
+                        (if (or (null clang) (null javac)) nil (jni-stages clang jni out-dir))
                         ;; rustc stage (probed and [SKIP]ped if absent):
                         (let ((rc (Pre-rustc p)))
                           (if (null rc) nil
@@ -1069,20 +1061,7 @@
                                            "-o" (cat out-dir "/pf_rust")
                                            (cat work "/pulse_feed_bench.rs"))
                                      (cat out-dir "/pf_rust")
-                                     "rustc -O release pulse_feed_bench.rs (matched Rust)"))))))))))))))))
-
-;; Derive the JDK root from a (symlink-resolved) `javac` path by stripping
-;; the final `/bin/javac`. find-javac already runs `readlink -f` so the
-;; caller never passes `/usr/local/bin/javac` through: it always lands on
-;; the real `<jdk>/bin/javac` (Neon R2 H-1).
-(def- javac-home ((javac str)) -> str
-  (let* ((n (len javac))
-         (slash1 (find-rslash javac (- n 1))))
-    (if (< slash1 0)
-      ""
-      (let* ((p1 (sub javac 0 slash1))
-             (slash2 (find-rslash p1 (- (len p1) 1))))
-        (if (< slash2 0) "" (sub p1 0 slash2))))))
+                                     "rustc -O release pulse_feed_bench.rs (matched Rust)" nil))))))))))))))))
 
 ;; Rightmost ASCII `/` (0x2F) index in `s`, or -1 if none.
 (def- find-rslash ((s str) (i i64)) -> i64
@@ -1111,10 +1090,10 @@
 (def- touch-incremental-edits ((work str) (seq i64)) -> i64 (!io !fs !fs-ro !try)
   (let* ((files (list
                   "pulse_feed_bench.aln"
-                  "pulse_feed_bench.c"
+                  "pulse_feed_main.aln"
                   "pulse_feed_bench.cpp"
                   "pulse_feed_bench.m"
-                  "pulse_feed_bench_jni.c"
+                  "pulse_feed_jni_s.als"
                   "pulse_feed_bench.go"
                   "pulse_feed_bench.rs"
                   "PulseFeedBench.java")))
@@ -1144,7 +1123,7 @@
 ;; Return a copy of Stage `st` with its stage-tag (cold / incremental) replaced.
 (def- restage ((st Stage) (tag str)) -> Stage
   (make-Stage (Stage-impl st) tag (Stage-argv st)
-              (Stage-artifact st) (Stage-notes st)))
+              (Stage-artifact st) (Stage-notes st) (Stage-link st)))
 
 ;; ---------------------------------------------------------------------------
 ;; C3: edit-to-applied-patch iteration loop (hot reload)
@@ -1163,14 +1142,14 @@
          (_ (sh/mkdir-p work))
          (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.aln"
                                  (cat work "/pulse_feed_bench.aln")))
-         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.c"
-                                 (cat work "/pulse_feed_bench.c")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_main.aln"
+                                 (cat work "/pulse_feed_main.aln")))
          (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.cpp"
                                  (cat work "/pulse_feed_bench.cpp")))
          (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.m"
                                  (cat work "/pulse_feed_bench.m")))
-         (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench_jni.c"
-                                 (cat work "/pulse_feed_bench_jni.c")))
+         (_ (copy-compile-source "bench/touch/compile/pulse_feed_jni_s.als"
+                                 (cat work "/pulse_feed_jni_s.als")))
          (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.go"
                                  (cat work "/pulse_feed_bench.go")))
          (_ (copy-compile-source "bench/touch/compile/pulse_feed_bench.rs"
@@ -1552,8 +1531,7 @@
   (append
     (list (run-c4-alien-fast out-dir trials))
     (append
-      (if (null (Pre-clang p)) nil
-        (list (run-c4-c11-run (Pre-clang p) out-dir trials)))
+      (list (run-c4-main-run out-dir trials))
       (append
         (if (null (Pre-clangxx p)) nil
           (list (run-c4-cxx-run (Pre-clangxx p) out-dir trials)))
@@ -1580,13 +1558,12 @@
                                      (str (at res 0)) ": " (at res 2))))))
       (c4-alien-loop (- left 1) (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
 
-;; C4 headless C11 test: clang -O2 build + ./pf_c_test per trial.
-(def- run-c4-c11-run ((clang (? str)) (out-dir str) (trials i64)) -> CR (!io !exec)
-  (let* ((src "bench/touch/compile/pulse_feed_bench.c")
-         (bin (cat out-dir "/pf_c_test"))
-         (trs (c4-exec-loop (list clang "-std=c11" "-O2" "-o" bin src)
-                            (list bin) "c11-compile-run" trials nil)))
-    (trials->cr "c11-compile-run" "headless-test" trs 0 "clang -O2 build + ./pf_c_test")))
+;; C4 headless standalone Alien test: build/alien -O2 build + ./pf_main_test per trial.
+(def- run-c4-main-run ((out-dir str) (trials i64)) -> CR (!io !exec)
+  (let* ((bin (cat out-dir "/pf_main_test"))
+         (trs (c4-exec-loop (hf/pulse-main-argv "bench/touch/compile/pulse_feed_main.aln" bin)
+                            (list bin) "alien-compile-run" trials nil)))
+    (trials->cr "alien-compile-run" "headless-test" trs 0 "build/alien -O2 --bin build + ./pf_main_test")))
 
 ;; C4 headless C++ test: clang++ -O2 build + ./pf_cxx_test per trial.
 (def- run-c4-cxx-run ((clangxx (? str)) (out-dir str) (trials i64)) -> CR (!io !exec)
@@ -1723,7 +1700,7 @@
 (def- map-dashes ((cols (list str)) (acc (list str))) -> (list str)
   (if (null cols) (reverse acc) (map-dashes (cdr cols) (cons "---" acc))))
 
-;; Render one per-arm Markdown table row (p50/p95/p99 + trace hash).
+;; Render one per-arm Markdown table row (p50/p95/p99 + trace hash). Only the C engine arms report an Alien-to-C call cost.
 (def- render-arm-row ((e (vec str))) -> str
   (let* ((arm (at e 0))
          (wid (at e 1))
@@ -1734,6 +1711,7 @@
                    (fmt-ns (scrape-int raw "p95_ns"))
                    (fmt-ns (scrape-int raw "p99_ns"))
                    (fmt-ns (scrape-int raw "median_run_p50_ns"))
+                   (let ((ffi (scrape-str raw "ffi_ns_per_call"))) (if (equal ffi "") "-" (cat ffi " ns")))
                    (str (scrape-int raw "frame_arena_peak_bytes"))
                    (scrape-str raw "trace_fnv1a")))))
 
@@ -1771,7 +1749,7 @@
     "```\n" (join-strs pre-ls "\n") "\n```\n\n"
     "## Runtime Arm Results (per workload)\n\n"
     (md-header-table
-      (list "arm" "workload" "mode" "p50" "p95" "p99" "run-p50"
+      (list "arm" "workload" "mode" "p50" "p95" "p99" "run-p50" "ffi_per_call"
             "frame_arena_peak_bytes" "patch_trace_fnv1a"))
     (join-strs (render-arm-rows arms nil) "")
     "\n## Compile Suite (C1 cold + C2 incremental; prebuilt tools)\n\n"
@@ -1792,6 +1770,9 @@
     "- **AlienTouch AOT Release** (`aot_c11.aln` freestanding C11 + `am_app_register_aot`;"
     " release build with `-DALIEN_TOUCH_RELEASE`; zero reload symbols linked)\n"
     "- **AlienTouch AOT Release E2E** (release AOT engine + mock iOS host apply)\n"
+    "  - These four arms time a C engine from an Alien driver, so every frame includes calls from Alien into C at about"
+    " 10 to 12 ns each: four without a host, six with one, and four more per batch of text measures. `ffi_per_call` is the"
+    " cost of one call measured on this host after the last run.\n"
     "- **AlienTouch Native Pure** (`build/alien -O2` on `touch.app` +"
     " `layout` + `reconcile` + `codec`; engine-only, verified byte-identical AMBP hash"
     " with C11 VM and Release AOT across all 5 workloads)\n"
@@ -2086,7 +2067,7 @@
 
 ;; Build bench-aot-<wid> over the release engine for every workload; returns the (wid . bin) pairs that linked.
 (def- build-aot-bins ((p Pre) (out-dir str) (rel (list str)) (wls (list (vec str))) (acc (list (pair str str))))
-  -> (list (pair str str)) (!io !exec !fs-ro)
+  -> (list (pair str str)) (!io !exec !fs !fs-ro)
   (if (null wls)
     (reverse acc)
     (let* ((wid (at (car wls) 0)) (bin (build-bench-aot p out-dir wid rel)))
@@ -2112,7 +2093,7 @@
   (let ((p50 (scrape-int raw "p50_ns")) (p95 (scrape-int raw "p95_ns")) (state (scrape-int raw "state_bytes_copied"))
         (tree (scrape-int raw "tree_bytes_copied")))
     (and (> p50 0) (<= p50 p95) (<= p95 (scrape-int raw "p99_ns")) (> (scrape-int raw "median_run_p50_ns") 0)
-         (> state 0) (> tree state) (> (scrape-int raw "frame_arena_peak_bytes") tree))))
+         (not (equal (scrape-str raw "ffi_ns_per_call") "")) (not (equal (scrape-str raw "ffi_ns_per_call") "0.00")) (> state 0) (> tree state) (> (scrape-int raw "frame_arena_peak_bytes") tree))))
 
 ;; One engine arm must reproduce the patch facts of the pure-Alien arm and echo its own settings.
 (def- sc-arm ((bin str) (wid str) (ambc str) (mode str) (e2e bool) (want str)) -> i64 (!io !exec)
@@ -2188,6 +2169,28 @@
     (sc (and (not (null a)) (not (null b)) (equal (patch-facts (if (null a) "" a)) (patch-facts (if (null b) "?" b))))
       "driver w3 at the bottom of the list == native_bench")))
 
+;; Peak RSS of `runs` end-to-end w4 runs, in the unit of the host's ru_maxrss, or 0 when a run fails.
+(def- peak-rss ((helper str) (engine str) (out-dir str) (runs str)) -> i64 (!io !exec !fs-ro)
+  (let* ((out (cat out-dir "/maxrss-" runs))
+         (r (sh/exec-cmd (list helper out engine "w4" (cat out-dir "/w4.ambc") "sc" "3" "5" runs "vm" "--end-to-end") nil)))
+    (if (= (at r 0) 0) (int (s/trim (read-file out))) 0)))
+
+;; Fifty runs must not need twice the memory of one: a mock host kept from every run would take over twenty times as much.
+(def- sc-rss ((clang str) (engine str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((helper (cat out-dir "/maxrss"))
+         (r (sh/exec-cmd (list clang "-O2" "-o" helper "bench/perf_guard/maxrss.c") nil))
+         (one (if (= (at r 0) 0) (peak-rss helper engine out-dir "1") 0))
+         (fifty (if (> one 0) (peak-rss helper engine out-dir "50") 0)))
+    (sc (and (> fifty 0) (< fifty (* 2 one))) (cat "driver w4 end-to-end peak RSS: " (str one) " for 1 run, " (str fifty) " for 50"))))
+
+;; The summary must show the call cost of a C engine arm, and none for an arm that reports none.
+(def- sc-summary () -> i64 !io
+  (let ((md (render-summary t 1 nil (list (vec "a" "w1" "{\"mode\":\"vm\",\"median_run_p50_ns\":7,\"ffi_ns_per_call\":12.05,\"trace_fnv1a\":\"0f\"}")
+                                          (vec "b" "w1" "{\"mode\":\"x\",\"median_run_p50_ns\":8}")) nil nil nil)))
+    (sc (and (s/contains md "| run-p50 | ffi_per_call | frame_arena_peak_bytes |") (s/contains md "| 7 ns | 12.05 ns | 0 | 0f |")
+             (s/contains md "| 8 ns | - | 0 |") (s/contains md "`ffi_per_call` is the cost of one call"))
+      "summary: Alien-to-C call cost")))
+
 ;; Sorting and nearest-rank indexing against hand-computed values.
 (def- sc-stats () -> i64 !io
   (let ((v (st/sorted (list 9 2 7 2 100 1 5))) (one (st/sorted (list 4))))
@@ -2197,15 +2200,46 @@
                   (list 5 100 9 4 8 0)) "stats: percentiles"))))
 
 ;; Link engine_leaf_test.aln with the leaves alone and run it.
-(def- sc-leaves ((clang str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+(def- sc-leaves ((clang str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((bin (cat out-dir "/engine-leaf-test"))
-         (objs (driver-objs out-dir "engine_leaf_test"))
+         (objs (driver-objs out-dir "bench/touch" "engine_leaf_test"))
          (r1 (if (null objs) (vec 1 "" "compile failed") (sh/exec-cmd (append (cons clang (cdr objs)) (list "-o" bin)) nil)))
          (r2 (if (= (at r1 0) 0) (sh/exec-cmd (list bin) nil) r1)))
     (if (= (at r2 0) 0) nil (print-err (at r2 2)))
     (sc (and (= (at r2 0) 0) (s/contains (at r2 1) "[PASS] engine_leaf_s")) "zero-GC leaves")))
 
-;; Compile the probe and its clock; returns the engine_clock.c renames plus both objects, or nil with a diagnostic.
+;; Copy <src>.aln to `dir`, renaming each C symbol (old . new) that one of its extern-c forms names. Every rename must
+;; apply exactly once, so a probe build can't quietly keep calling the real function.
+(def- copy-renamed! ((dir str) (src str) (renames (list (pair str str)))) -> bool (!fs !fs-ro)
+  (progn (write-file (cat dir "/" src ".aln") (rename-externs (read-file (cat "bench/touch/" src ".aln")) renames)) t))
+
+;; `text` after every rename; an error when a name is missing or appears twice.
+(def- rename-externs ((text str) (renames (list (pair str str)))) -> str
+  (if (null renames)
+    text
+    (let* ((old (cat " \"" (car (car renames)) "\"")) (i (string-find text old 0)))
+      (if (or (< i 0) (>= (string-find text old (+ i 1)) 0))
+        (error (cat "run_touch_bench: probe rename needs exactly one extern-c of" old))
+        (rename-externs (s/replace-all text old (cat " \"" (cdr (car renames)) "\"")) (cdr renames))))))
+
+;; Engine calls of engine_ffi.aln that engine_probe.aln stands in for.
+(def- engine-renames () -> (list (pair str str))
+  (list (cons "clock_gettime" "bench_probe_clock") (cons "am_app_step" "bench_probe_step")
+        (cons "am_app_provide_measures" "bench_probe_measures") (cons "am_app_commit" "bench_probe_commit")
+        (cons "am_ios_host_apply_patch" "bench_probe_apply") (cons "am_app_hot_reload_authenticated" "bench_probe_reload")
+        (cons "am_app_get_stats" "bench_probe_stats")))
+
+;; Copy the drivers and their modules to <out-dir>/probe-src over an engine_ffi.aln that calls the probe.
+(def- probe-sources! ((out-dir str)) -> str (!io !fs !fs-ro)
+  (let ((dir (cat out-dir "/probe-src")))
+    (sh/mkdir-p dir)
+    (copy-renamed! dir "engine_ffi" (engine-renames))
+    (copy-renamed! dir "engine_stats" nil)
+    (copy-renamed! dir "bench_engine" nil)
+    (copy-renamed! dir "bench_reload_iter" nil)
+    dir))
+
+;; Compile the probe and its clock; returns both objects, or nil with a diagnostic.
 (def- probe-inputs ((out-dir str)) -> (list str) (!io !exec !fs-ro)
   (let* ((fake (cat out-dir "/engine_fake_clock.o"))
          (probe (cat out-dir "/engine_probe.o"))
@@ -2218,10 +2252,7 @@
                                   "--file" "bench/touch/engine_probe.aln" "--out-obj" probe) nil)
                r1)))
     (if (= (at r2 0) 0)
-      (list "-Dclock_gettime=bench_probe_clock" "-Dam_app_step=bench_probe_step"
-            "-Dam_app_provide_measures=bench_probe_measures" "-Dam_app_commit=bench_probe_commit"
-            "-Dam_ios_host_apply_patch=bench_probe_apply" "-Dam_app_hot_reload_authenticated=bench_probe_reload"
-            "-Dam_app_get_stats=bench_probe_stats" probe fake)
+      (list probe fake)
       (progn (print-err (cat "[probe] FAILED: " (at r2 1) (at r2 2))) nil))))
 
 ;; Run `argv` with each planted (fault . reason). It must exit 1 naming the reason, with exactly `out` on stdout.
@@ -2255,8 +2286,9 @@
 
 ;; Exact results of the probe builds. Interval j of a process lasts 4j + 1 ns plus the cost of the engine calls in it
 ;; (engine_probe.aln). Turn t takes 16t + 6 ns, or 36t + 15 ns with a host, plus 11 or 111 ms, and every w3
-;; turn answers one 2 ms measure batch. Each run has one
-;; viewport, one warm-up and three sampled turns. The reload boot takes three intervals. Stats field i reads 1000 + i.
+;; turn answers one 2 ms measure batch. Each run has one viewport, one warm-up and three sampled turns. After the 20 or
+;; 30 intervals of both runs, 51 intervals of 1000 free calls each measure the call cost, whose median is interval 45 or
+;; 55. The reload boot takes three intervals. Stats field i reads 1000 + i.
 (def- sc-exact ((engine str) (reload str) (w1 str) (w3 str)) -> i64 (!io !exec)
   (let* ((run (list engine "w1" w1 "sc" "1" "3" "2" "vm"))
          (a (at (sh/exec-cmd run nil) 1))
@@ -2271,13 +2303,15 @@
             "probe: end-to-end latencies")))
        (+ (sc (s/contains a "\"frame_arena_peak_bytes\":1002,\"state_bytes_copied\":1000,\"tree_bytes_copied\":1001,")
             "probe: stats fields")
-          (sc (equal c "trial_ns=1110000013\ntrial_ns=1110000017\n") "probe: reload latencies")))))
+          (+ (sc (and (s/contains a ",\"ffi_ns_per_call\":0.18,") (s/contains b ",\"ffi_ns_per_call\":0.22,")) "probe: call cost")
+             (sc (equal c "trial_ns=1110000013\ntrial_ns=1110000017\n") "probe: reload latencies"))))))
 
 ;; Build both drivers over the probe and check exact latencies, event packets and every planted fault.
-(def- sc-probe ((pre Pre) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs-ro)
+(def- sc-probe ((pre Pre) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((in (probe-inputs out-dir))
-         (engine (if (null in) nil (link-driver pre out-dir "bench_engine" (cat out-dir "/probe-engine") in dev)))
-         (reload (if (null engine) nil (link-driver pre out-dir "bench_reload_iter" (cat out-dir "/probe-reload") in dev)))
+         (src (probe-sources! out-dir))
+         (engine (if (null in) nil (link-driver pre out-dir src "bench_engine" (cat out-dir "/probe-engine") in dev)))
+         (reload (if (null engine) nil (link-driver pre out-dir src "bench_reload_iter" (cat out-dir "/probe-reload") in dev)))
          (w1 (cat out-dir "/w1.ambc"))
          (w3 (cat out-dir "/w3.ambc")))
     (if (or (null engine) (null reload))
@@ -2499,13 +2533,16 @@
           (let ((hmr (run-c3-node-hmr node addon (cat out-dir "/hmr") 2)))
             (+ rejects (+ (sc-js-workloads node addon native (js-specs) 0)
                           (sc (and (CR-ok hmr) (> (CR-median-ns hmr) 0)) "node hot-reload proxy over the addon")))))))))
-;; JSON of the defaults under the fake clock. The C driver printed these bytes over the same clock.
+;; JSON of the defaults under the fake clock. The C driver this replaced printed these bytes over the same clock, except
+;; ffi_ns_per_frame. Interval j lasts 4j + 1 ns plus 1 ms a tick, and the idle bursts are intervals 6000 to 7999 here, so
+;; their median, 7000, gives (20000000 + 28001) / 20 ns a frame.
 (def- sc-anim-want-default () -> str
   (cat "{\n"
        "  \"engine\": \"am_anim\",\n"
        "  \"max_slots\": 64,\n"
        "  \"struct_bytes\": 7192,\n"
        "  \"frame_budget_us_120hz\": 8333.33,\n"
+       "  \"ffi_ns_per_frame\": 1001400.05,\n"
        "  \"scenarios\": [\n"
        "    {\n"
        "      \"active_slots\": 1,\n"
@@ -2548,6 +2585,7 @@
        "  \"max_slots\": 64,\n"
        "  \"struct_bytes\": 7192,\n"
        "  \"frame_budget_us_120hz\": 8333.33,\n"
+       "  \"ffi_ns_per_frame\": 1000002.05,\n"
        "  \"scenarios\": [\n"
        "    {\n"
        "      \"active_slots\": 1,\n"
@@ -2617,34 +2655,52 @@
   (let ((r (sh/exec-cmd (list bin warm samples) nil)))
     (sc (and (= (at r 0) 0) (equal (at r 2) "") (s/contains (at r 1) (cat "\"checksum\": " checksum))) what)))
 
-;; Build the 120 Hz animation benchmark for real, under trapping UBSan and over anim_probe.aln, then
+;; Compile <src-dir>/anim_bench.aln to `obj`.
+(def- anim-driver? ((src-dir str) (tgt str) (obj str)) -> bool (!io !exec !fs-ro)
+  (sc-anim-build "anim_bench.aln"
+    (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
+          "--file" (cat src-dir "/anim_bench.aln") "--out-obj" obj)))
+
+;; Copy the animation driver and its modules to <out-dir>/anim-probe-src over anim_probe.aln.
+(def- anim-probe-sources! ((out-dir str)) -> str (!io !fs !fs-ro)
+  (let ((dir (cat out-dir "/anim-probe-src")))
+    (sh/mkdir-p dir)
+    (copy-renamed! dir "anim_bench"
+      (list (cons "clock_gettime" "anim_probe_clock") (cons "am_anim_tick" "anim_probe_tick")
+            (cons "malloc" "anim_probe_malloc")))
+    ;; The driver imports this module for its checks only, but both name the clock and must agree on its symbol.
+    (copy-renamed! dir "engine_ffi" (list (cons "clock_gettime" "anim_probe_clock")))
+    (copy-renamed! dir "engine_stats" nil)
+    dir))
+
+;; Build the 120 Hz animation benchmark for real, over an engine under trapping UBSan and over anim_probe.aln, then
 ;; check the exact probe reports, the real checksums, bad counts and every planted clock fault. The
-;; probe renames the tick, the clock and malloc inside bench_anim_120hz.c only, so the engine it
+;; probe replaces the tick, the clock and malloc of the driver only, so the engine it
 ;; reaches is the real one.
-(def- sc-anim ((clang str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+(def- sc-anim ((clang str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((tgt (host-target))
          (alien (host-alien))
          (c (cons clang (engine-cflags)))
          (leaf (cat out-dir "/anim-leaf.o"))
          (driver (cat out-dir "/anim-bench.o"))
+         (probe-driver (cat out-dir "/anim-bench-probe.o"))
+         (boundary (cat out-dir "/anim_abi.c"))
+         (_ (write-file boundary (abi/anim-abi-c)))
          (fake (cat out-dir "/anim-fake-clock.o"))
          (probe-o (cat out-dir "/anim-probe.o"))
-         (shim (cat out-dir "/anim-shim-probe.o"))
          (real (cat out-dir "/bench-anim-120hz"))
          (ubsan (cat out-dir "/bench-anim-ubsan"))
          (probe (cat out-dir "/bench-anim-probe"))
+         (engine (list "ext/touch/core/am_anim.c" leaf boundary))
          (built (and (not (equal tgt ""))
                      (sc-anim-build "am_anim leaf"
                        (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                              "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" leaf))
-                     (sc-anim-build "anim_bench.aln"
-                       (list alien "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt
-                             "-O2" "--verify-ir" "--file" "bench/touch/anim_bench.aln" "--out-obj" driver))
-                     (sc-anim-build "bench-anim-120hz"
-                       (append c (list "ext/touch/core/am_anim.c" leaf "bench/touch/bench_anim_120hz.c" driver "-o" real)))
+                     (anim-driver? "bench/touch" tgt driver)
+                     (sc-anim-build "bench-anim-120hz" (append c (append engine (list driver "-o" real))))
                      (sc-anim-build "bench-anim-120hz under UBSan"
-                       (append c (list "-fsanitize=undefined" "-fsanitize-trap=undefined" "ext/touch/core/am_anim.c" leaf
-                                       "bench/touch/bench_anim_120hz.c" driver "-o" ubsan)))
+                       (append c (append (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                                         (append engine (list driver "-o" ubsan)))))
                      (sc-anim-build "engine_fake_clock.als"
                        (list alien "--alien-s" "--hidden" "--allow-static-mut" "--target" tgt "-O2" "--verify-ir"
                              "--file" "bench/touch/engine_fake_clock.als" "--out-obj" fake))
@@ -2652,11 +2708,9 @@
                        (list alien "--lib" "--lib-prefix" "anim_probe_" "--lib-dir" "lib" "--strict-types"
                              "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
                              "--file" "bench/touch/anim_probe.aln" "--out-obj" probe-o))
-                     (sc-anim-build "anim shim over the probe"
-                       (append c (list "-Dclock_gettime=anim_probe_clock" "-Dam_anim_tick=anim_probe_tick"
-                                       "-Dmalloc=anim_probe_malloc" "-c" "bench/touch/bench_anim_120hz.c" "-o" shim)))
+                     (anim-driver? (anim-probe-sources! out-dir) tgt probe-driver)
                      (sc-anim-build "bench-anim-probe"
-                       (append c (list "ext/touch/core/am_anim.c" leaf shim probe-o fake driver "-o" probe))))))
+                       (append c (append engine (list probe-o fake probe-driver "-o" probe)))))))
     (if (not built)
       (sc nil "anim bench builds")
       (+ (+ (sc-anim-exact (list probe) (sc-anim-want-default) "anim probe: default report")
@@ -2681,6 +2735,114 @@
                           (cons "overflow:0" "clock read failed") (cons "nsec:0" "clock read failed"))
                     0)))))))))
 
+;; `bin` must print `head` and then the wanted text for every argument list.
+(def- sc-pulse-rows ((bin str) (head str) (rows (list (pair (list str) str))) (acc i64)) -> i64 (!io !exec)
+  (if (null rows)
+    acc
+    (let* ((args (car (car rows))) (r (sh/exec-cmd (cons bin args) nil)))
+      (sc-pulse-rows bin head (cdr rows)
+        (+ acc (sc (and (= (at r 0) 0) (equal (at r 1) (cat head (cdr (car rows)))))
+                   (cat (sh/basename bin) (if (null args) "" (cat " " (car args))) " == C11 pulse_feed")))))))
+
+;; Build the standalone program and, when a C++ compiler is there, its C++ counterpart, and hold both to the same rows.
+(def- sc-pulse ((clangxx (? str)) (out-dir str)) -> i64 (!io !exec)
+  (let* ((bin (cat out-dir "/pf_main")) (cxx (cat out-dir "/pf_cxx"))
+         (r (sh/exec-cmd (hf/pulse-main-argv "bench/touch/compile/pulse_feed_main.aln" bin) nil))
+         (a (if (= (at r 0) 0)
+              (sc-pulse-rows bin "{\"impl\":\"alien\"," (hf/pulse-rows) 0)
+              (progn (print-err (at r 2)) (sc nil "pulse_feed_main build")))))
+    (if (null clangxx)
+      (progn (print "[SKIP] C++ pulse_feed: clang++ not found") a)
+      (let ((r2 (sh/exec-cmd (list clangxx "-std=c++20" "-O2" "-o" cxx "bench/touch/compile/pulse_feed_bench.cpp") nil)))
+        (+ a (if (= (at r2 0) 0)
+               (sc-pulse-rows cxx "{\"impl\":\"cxx\"," (hf/pulse-rows) 0)
+               (progn (print-err (at r2 2)) (sc nil "pulse_feed_bench.cpp build"))))))))
+
+;; Build the JNI library of `st` once, load it into a real JVM and compare the printed hashes.
+(def- sc-jni-run ((st Stage) (work str) (run (list str)) (want str) (what str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((cr (run-stage st 1 work)) (r (sh/exec-cmd run nil)))
+    (if (= (at r 0) 0) nil (print-err (at r 2)))
+    (sc (and (CR-ok cr) (> (CR-bytes cr) 0) (= (at r 0) 0) (equal (at r 1) want)) what)))
+
+;; The java-jni stage against a real JVM. The cold build must hash as the C library it replaced did. An incremental build
+;; after a source edit must show the edit, so a stage that only links an old object fails.
+(def- sc-jni ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((javac (Pre-javac pre)) (java (Pre-java pre)))
+    (if (or (null javac) (null java))
+      (progn (print "[SKIP] JNI library: javac or java not found") 0)
+      (let* ((dir (cat out-dir "/jni-probe"))
+             (_ (sh/mkdir-p (cat dir "/classes")))
+             (src (cat dir "/PulseFeedBench.java"))
+             (_ (write-file src (hf/jni-probe-java)))
+             (als (cat dir "/pulse_feed_jni_s.als"))
+             (text (read-file "bench/touch/compile/pulse_feed_jni_s.als"))
+             (_ (write-file als text))
+             (st (cadr (jni-stages clang als dir)))
+             (run (list java "-cp" (cat dir "/classes") "com.alien.touch.bench.PulseFeedBench" (Stage-artifact st)))
+             (r (sh/exec-cmd (list javac "-d" (cat dir "/classes") src) nil))
+             (_ (if (= (at r 0) 0) nil (print-err (at r 2))))
+             (cold (sc-jni-run st "" run (hf/jni-hashes) "java-jni cold build in a JVM"))
+             (_ (write-file als (s/replace-all text "likes=" "LIKES="))))
+        (+ cold (sc-jni-run (restage st "incremental") dir run (hf/jni-edited-hashes)
+                  "java-jni incremental build recompiles an edited source"))))))
+
+;; `argv` over each (name . script) must exit with `want`.
+(def- sc-scripts ((argv (list str)) (tail (list str)) (out-dir str) (want i64) (rows (list (pair str str))) (acc i64))
+  -> i64 (!io !exec !fs)
+  (if (null rows)
+    acc
+    (let* ((path (cat out-dir "/turns.atsc"))
+           (_ (write-file path (cdr (car rows))))
+           (r (sh/exec-cmd (append argv (cons path tail)) nil)))
+      (sc-scripts argv tail out-dir want (cdr rows)
+        (+ acc (sc (= (at r 0) want) (cat (sh/basename (car argv)) " " (car (car rows)) " script exits " (str want))))))))
+
+;; Link the app hosts over the dev engine. The first frame of w5 and of AlienPic must match its reference: AlienPic's is the
+;; one that depends on the measured width and height of its text. The turn driver runs w5 in both modes over good and broken
+;; scripts.
+(def- sc-app-hosts ((clang str) (emit-aot (? str)) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((app (cat out-dir "/app_w5.c"))
+         (pic (cat out-dir "/app_pic.c"))
+         (boundary (cat out-dir "/app_abi.c"))
+         (_ (write-file boundary (abi/app-abi-c)))
+         (frame-o (cat out-dir "/app_first_frame.o"))
+         (turns-o (cat out-dir "/app_turns.o"))
+         (frame (cat out-dir "/app-first-frame"))
+         (pic-frame (cat out-dir "/app-first-frame-alienpic"))
+         (turns-aot (cat out-dir "/app-turns-aot"))
+         (turns-vm (cat out-dir "/app-turns-vm"))
+         (c (cons clang (engine-cflags)))
+         (w5 (cat out-dir "/w5.ambc"))
+         (built (and (emit-aot-c emit-aot "bench/touch/workloads/w5_chat60.aln" app "app")
+                     (emit-aot-c emit-aot "examples/alienpic/alienpic.aln" pic "app")
+                     (sc-anim-build "app_first_frame.aln" (app-host-argv "app_first_frame" frame-o))
+                     (sc-anim-build "app_turns.aln" (app-host-argv "app_turns" turns-o))
+                     (sc-anim-build "app-first-frame" (append c (append (list frame-o boundary app) (append dev (list "-o" frame)))))
+                     (sc-anim-build "app-first-frame-alienpic"
+                       (append c (append (list frame-o boundary pic) (append dev (list "-o" pic-frame)))))
+                     (sc-anim-build "app-turns-aot" (append c (append (list turns-o boundary app) (append dev (list "-o" turns-aot)))))
+                     (sc-anim-build "app-turns-vm" (append c (append (list turns-o boundary) (append dev (list "-o" turns-vm))))))))
+    (if (not built)
+      (sc nil "app host builds")
+      (let ((r1 (sh/exec-cmd (list frame) nil)) (r2 (sh/exec-cmd (list frame "--check") nil))
+            (r3 (sh/exec-cmd (list pic-frame "--check") nil))
+            (good (list (cons "good" (hf/atsc-script)))))
+        (+ (+ (sc (= (at r1 0) 0) "app host commits its first frame")
+              (+ (sc (and (= (at r2 0) 0) (s/contains (at r2 1) "first frame 225 patch bytes, identical\n"))
+                   "app host first frame == independent reference")
+                 (sc (and (= (at r3 0) 0) (s/contains (at r3 1) " patch bytes, identical\n"))
+                   "app host first frame of AlienPic, measured text == independent reference")))
+           (+ (+ (sc-scripts (list turns-aot) nil out-dir 0 good 0) (sc-scripts (list turns-vm) (list w5) out-dir 0 good 0))
+              (+ (+ (sc-scripts (list turns-aot) nil out-dir 1 (hf/bad-scripts) 0)
+                    (sc-scripts (list turns-vm) (list w5) out-dir 1 (hf/bad-scripts) 0))
+                 ;; The VM link carries no AOT module, so without an image there is nothing to run.
+                 (sc-scripts (list turns-vm) nil out-dir 1 good 0))))))))
+
+;; Compile one app host.
+(def- app-host-argv ((name str) (obj str)) -> (list str) (!io !exec !fs-ro)
+  (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" (host-target) "-O2" "--verify-ir"
+        "--file" (cat "bench/touch/" name ".aln") "--out-obj" obj))
+
 ;; Build every driver in `out-dir` and check it; returns the number of failures.
 (def- sc-drivers ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wls (workloads-quick))
@@ -2697,17 +2859,17 @@
       ((null reload) (sc nil "bench-reload-iter build"))
       ((not (and native-ok (= (len aots) (len wls)) (= (len compiled) (len wls)))) (sc nil "workload builds"))
       (t
-        (+ (+ (sc-workloads engine native aots out-dir 0) (+ (sc-bottom engine native out-dir) (sc-rejects engine reload out-dir)))
-           (+ (sc-reload reload out-dir) (+ (+ (sc-leaves clang out-dir) (sc-napi-leaves clang out-dir)) (+ (sc-js pre native out-dir) (sc-probe pre out-dir dev)))))))))
+        (+ (+ (sc-workloads engine native aots out-dir 0) (+ (+ (sc-rss clang engine out-dir) (sc-bottom engine native out-dir)) (sc-rejects engine reload out-dir)))
+           (+ (+ (sc-reload reload out-dir) (sc-app-hosts clang (cdr tools) out-dir dev)) (+ (+ (sc-leaves clang out-dir) (sc-napi-leaves clang out-dir)) (+ (sc-js pre native out-dir) (sc-probe pre out-dir dev)))))))))
 
 ;; Run every check; returns the exit code.
 (def- self-check ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pre (run-preflight))
          (clang (Pre-clang pre))
-         (stats (+ (sc-stats) (+ (sc-args) (sc-js-report))))
+         (stats (+ (+ (+ (sc-stats) (sc-summary)) (sc-pulse (Pre-clangxx pre) out-dir)) (+ (sc-args) (sc-js-report))))
          (fails (if (null clang)
                   (progn (print "[SKIP] engine drivers: clang not found") stats)
-                  (+ stats (+ (sc-drivers pre clang out-dir) (sc-anim clang out-dir))))))
+                  (+ stats (+ (+ (sc-drivers pre clang out-dir) (sc-anim clang out-dir)) (sc-jni pre clang out-dir))))))
     (print (cat "[self-check] failures=" (str fails)))
     (if (= fails 0) 0 1)))
 

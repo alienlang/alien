@@ -2,9 +2,14 @@
 ;;;
 ;;; Runs 1, 16 and 64 simultaneous slots in bursts of 20 ticks at 8333 us, reseeding before every
 ;;; burst so the slots stay active, and prints ns and us per frame with the share of the 8.333 ms
-;;; frame budget as JSON. bench_anim_120hz.c keeps the loops that the clock covers and the seeding
-;;; whose configs pass by value. Its workspace is opaque, so this driver reads no engine memory;
-;;; engine_stats.aln has the sorting and percentiles that the engine benches share.
+;;; frame budget as JSON. The clock covers 20 ticks and their checksums and nothing else. The C file
+;;; of bench_abi.aln passes the spring, decay and hero configs by value; engine_stats.aln has the
+;;; sorting and percentiles that the engine benches share.
+;;;
+;;; Every tick crosses from Alien into C inside the timed loop, and every number includes that. Next to
+;;; the C loop this replaced, a frame reads about 25 ns longer at 1 slot (143 against 118 ns), 38 ns at
+;;; 16 (2.3%) and 25 ns at 64 (0.4%). ffi_ns_per_frame reports the fixed part on the current host: the
+;;; median of the same loop over an engine with no active slot, whose tick returns at once.
 ;;;
 ;;; Usage:
 ;;;   bench-anim-120hz [warmup-bursts sample-bursts]
@@ -17,15 +22,133 @@
 (import engine_ffi :as e)
 (import engine_stats :as st)
 
-(extern-c c-new "anim_bench_new" () -> c-ptr)
-(extern-c c-free "anim_bench_free" ((b c-ptr)) -> void)
-(extern-c c-max-slots "anim_bench_max_slots" () -> i64)
-(extern-c c-struct-bytes "anim_bench_struct_bytes" () -> i64)
-(extern-c c-seed "anim_bench_seed" ((b c-ptr) (slots u32) (phase u32)) -> void)
-(extern-c c-warm "anim_bench_warm" ((b c-ptr)) -> void)
-(extern-c c-sample "anim_bench_sample" ((b c-ptr)) -> i64)
-(extern-c c-dt "anim_bench_dt" ((b c-ptr)) -> i64)
-(extern-c c-checksum "anim_bench_checksum" ((b c-ptr)) -> i64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+(extern-c c-clock-id "bench_abi_clock_id" () -> i32)
+(extern-c c-init "am_anim_init" ((eng c-ptr)) -> void)
+(extern-c c-tick "am_anim_tick" ((eng c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
+(extern-c c-preset "anim_abi_preset" ((preset i32) (out c-ptr)) -> void)
+(extern-c c-decay-default "anim_abi_decay_default" ((decel f64) (out c-ptr)) -> void)
+(extern-c c-spring "anim_abi_spring"
+  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (target f64) (cfg c-ptr)) -> void)
+(extern-c c-decay "anim_abi_decay"
+  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (cfg c-ptr)) -> void)
+(extern-c c-snap "anim_abi_snap"
+  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (decel f64) (detents c-ptr) (n u32) (cfg c-ptr))
+  -> void)
+(extern-c c-hero "anim_abi_hero"
+  ((eng c-ptr) (id u32) (from c-ptr) (to c-ptr) (pos f64) (vel f64) (target f64) (cfg c-ptr)) -> void)
+
+;; Engine capacity and size, which the C file of bench_abi.aln checks.
+(def- max-slots () -> i64 64)
+(def- engine-bytes () -> i64 7192)
+
+;; Bench state: the engine, its 64 output records, the two clock readings, the clock id, and the
+;; blocks that seeding reads: spring config, hero spring config, decay config, card and full
+;; rectangles, then three detents.
+(struct Bench (eng int) (out int) (t0 int) (t1 int) (clock i64)
+  (spring int) (snappy int) (decay int) (card int) (full int) (detents int))
+
+;; Write the six floats of a hero rectangle.
+(def- rect! ((p int) (x f64) (y f64) (w f64) (h f64) (radius f64) (opacity f64)) -> int !ffi
+  (progn
+    (ffi-write-f32 p 0 x)
+    (ffi-write-f32 p 4 y)
+    (ffi-write-f32 p 8 w)
+    (ffi-write-f32 p 12 h)
+    (ffi-write-f32 p 16 radius)
+    (ffi-write-f32 p 20 opacity)
+    p))
+
+;; Allocate the bench. The engine and its output stay uninitialized until the first seeding.
+(def- bench-new () -> Bench !ffi
+  (let* ((eng (c-malloc (fx+ (engine-bytes) (fx* (max-slots) 12))))
+         (_ (e/check (not (= eng 0)) "bench_anim_120hz: cannot allocate the workspace"))
+         (p (ffi-alloc-buf 256))
+         (detents (ffi-ptr-add p 224)))
+    (ffi-write-f64 detents 0 100.0)
+    (ffi-write-f64 detents 8 420.0)
+    (ffi-write-f64 detents 16 780.0)
+    (make-Bench eng (ffi-ptr-add eng (engine-bytes)) p (ffi-ptr-add p 16) (c-clock-id)
+      (ffi-ptr-add p 32) (ffi-ptr-add p 72) (ffi-ptr-add p 112)
+      (rect! (ffi-ptr-add p 168) 16.0 200.0 170.0 170.0 16.0 0.85)
+      (rect! (ffi-ptr-add p 192) 0.0 0.0 390.0 844.0 0.0 1.0)
+      detents)))
+
+;; Bounded fling decay with rubber-band bounce-back, at the fast deceleration for odd slots.
+(def- seed-decay! ((b Bench) (i i64) (dir f64)) -> i64 !ffi
+  (let ((c (Bench-decay b)))
+    (c-decay-default (if (fx= (fxand i 1) 1) 0.990 0.998) c)
+    (ffi-write-u8 c 48 1)
+    (ffi-write-u8 c 49 1)
+    (ffi-write-f64 c 16 0.0)
+    (ffi-write-f64 c 24 600.0)
+    (c-decay (Bench-eng b) (fx+ 100 i) 31 0 250.0 (f64* 2400.0 dir) c)
+    0))
+
+;; Start slot i of a mix of springs, flings, detent snaps and shared-element hero transitions. A
+;; lone slot is always a spring.
+(def- seed-slot! ((b Bench) (slots i64) (i i64) (phase i64)) -> i64 !ffi
+  (let ((role (if (fx= slots 1) 0 (fxand i 3)))
+        (dir (if (fx= (fxand (fx+ phase i) 1) 1) 1.0 -1.0))
+        (snappy (Bench-snappy b)))
+    (cond
+      ((fx<= role 1)
+       (c-preset (fxand (fx+ i phase) 3) (Bench-spring b))
+       (c-spring (Bench-eng b) (fx+ i 1) 25 0 0.0 (f64* 400.0 dir) (f64* 300.0 dir) (Bench-spring b))
+       0)
+      ((fx= role 2) (seed-decay! b i dir))
+      ((fx= (fxand i 4) 0)
+       (c-preset 0 snappy)
+       (c-snap (Bench-eng b) (fx+ 200 i) 25 0 420.0 (f64* 900.0 dir) 0.998 (Bench-detents b) 3 snappy)
+       0)
+      (t
+        (c-preset 0 snappy)
+        (ffi-write-f64 snappy 24 0.001)
+        (ffi-write-f64 snappy 32 0.001)
+        (c-hero (Bench-eng b) (fx+ 300 i) (Bench-card b) (Bench-full b) 0.0 0.0 1.0 snappy)
+        0))))
+
+;; Start slots i..n-1.
+(def- seed-slots! ((b Bench) (n i64) (i i64) (phase i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (seed-slot! b n i phase) (seed-slots! b n (fx+ i 1) phase))))
+
+;; Populate exactly `slots` active animations with a realistic mix.
+(def- seed! ((b Bench) (slots i64) (phase i64)) -> i64 !ffi
+  (progn (c-init (Bench-eng b)) (seed-slots! b slots 0 phase)))
+
+;; Add the values of output records i..n-1, as unsigned words, to acc.
+(def- add-values ((out int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (add-values out (fx+ i 1) n (fx+ acc (ffi-read-u32 out (fx+ 8 (fx* i 12)))))))
+
+;; Ticks f..19 at 8333 us, adding every value to the checksum acc.
+(def- burst! ((eng int) (out int) (f i64) (acc i64)) -> i64 !ffi
+  (if (fx>= f 20)
+    acc
+    (burst! eng out (fx+ f 1) (add-values out 0 (c-tick eng 8333 out 64) acc))))
+
+;; Warm-up ticks f..19, folding only the last record of each tick into the checksum acc.
+(def- warm! ((eng int) (out int) (f i64) (acc i64)) -> i64 !ffi
+  (if (fx>= f 20)
+    acc
+    (let ((n (c-tick eng 8333 out 64)))
+      (warm! eng out (fx+ f 1) (if (fx> n 0) (fx+ acc (ffi-read-u32 out (fx- (fx* n 12) 4))) acc)))))
+
+;; True for an integer that fits i64.
+(def- i64? ((v int)) -> bool (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+
+;; True for a legal tv_nsec.
+(def- nsec? ((v int)) -> bool (and (>= v 0) (<= v 999999999)))
+
+;; Nanoseconds between the two readings, or nil when either clock call failed or the interval can't
+;; be represented. Runs after the interval is closed.
+(def- interval ((b Bench) (rc0 i64) (rc1 i64)) -> (? int) !ffi
+  (let* ((n0 (ffi-read-i64 (Bench-t0 b) 8))
+         (n1 (ffi-read-i64 (Bench-t1 b) 8))
+         (scaled (* (- (ffi-read-i64 (Bench-t1 b) 0) (ffi-read-i64 (Bench-t0 b) 0)) 1000000000))
+         (dt (+ scaled (- n1 n0))))
+    (if (and (fx= rc0 0) (fx= rc1 0) (nsec? n0) (nsec? n1) (i64? scaled) (i64? dt)) dt nil)))
 
 ;; Exact fraction (num . den) of f < 1, which must not be negative; doubling f and subtracting 1 are exact.
 ;; lib/num/rational.aln would do this too, but importing it adds about 120 KB to the binary.
@@ -86,36 +209,49 @@
 
 ;; Warm-up bursts i..n-1 at phases i, adding their checksums to acc. The checksum is an exact
 ;; integer, because a large burst count takes it past a fixnum.
-(def- warm-loop! ((b int) (slots i64) (i i64) (n i64) (acc int)) -> int !ffi
+(def- warm-loop! ((b Bench) (slots i64) (i i64) (n i64) (acc int)) -> int !ffi
   (if (fx>= i n)
     acc
     (progn
-      (c-seed b slots i)
-      (c-warm b)
-      (warm-loop! b slots (fx+ i 1) n (+ acc (c-checksum b))))))
+      (seed! b slots i)
+      (warm-loop! b slots (fx+ i 1) n (+ acc (warm! (Bench-eng b) (Bench-out b) 0 0))))))
 
-;; One measured burst at phase, as (nanoseconds . checksum). A failed clock read is an error, and
-;; so is an interval that no burst of 20 ticks can honestly take.
-(def- sample! ((b int) (slots i64) (phase i64)) -> (pair i64 i64) !ffi
+;; One measured burst over the engine as it stands, as (nanoseconds . checksum). A failed clock read
+;; is an error, and so is an interval that no burst of 20 ticks can honestly take.
+(def- timed-burst! ((b Bench)) -> (pair i64 i64) !ffi
+  (let* ((eng (Bench-eng b)) (out (Bench-out b)) (clock (Bench-clock b)) (t0 (Bench-t0 b)) (t1 (Bench-t1 b))
+         (rc0 (c-clock clock t0))
+         (sum (burst! eng out 0 0))
+         (rc1 (c-clock clock t1))
+         (dt (interval b rc0 rc1)))
+    (cond
+      ((null dt) (e/fail "bench_anim_120hz: clock read failed") (cons 0 0))
+      (t
+        (e/check (and (>= dt 0) (<= dt 1000000000000)) (cat "bench_anim_120hz: clock interval of " (str dt) " ns"))
+        (ffi-write-i64 t0 0 dt)
+        (cons (ffi-read-i64-fx t0 0) sum)))))
+
+;; Nanoseconds of n bursts over an engine without active slots, which only pay for the calls.
+(def- idle-loop! ((b Bench) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx<= n 0) acc (idle-loop! b (fx- n 1) (cons (car (timed-burst! b)) acc))))
+
+;; Median cost of the calls in one frame, after the scenarios so that it can't disturb them.
+(def- ffi-ns! ((b Bench) (n i64)) -> str !ffi
   (progn
-    (c-seed b slots phase)
-    (let* ((rc (c-sample b)) (dt (c-dt b)))
-      (e/check (fx= rc 0) "bench_anim_120hz: clock read failed")
-      (e/check (and (fx>= dt 0) (fx<= dt 1000000000000))
-        (cat "bench_anim_120hz: clock interval of " (str dt) " ns"))
-      (cons dt (c-checksum b)))))
+    (c-init (Bench-eng b))
+    (fixed (f64/ (f64 (st/percentile (st/sorted (idle-loop! b n nil)) 50)) 20.0) 2)))
 
 ;; Measured bursts i..n-1 at phases i + warm, as (samples . checksum). Samples end up reversed,
 ;; which the statistics do not care about because they sort.
-(def- sample-loop! ((b int) (slots i64) (warm i64) (i i64) (n i64) (samples (list i64)) (acc int))
+(def- sample-loop! ((b Bench) (slots i64) (warm i64) (i i64) (n i64) (samples (list i64)) (acc int))
   -> (pair (list i64) int) !ffi
   (if (fx>= i n)
     (cons samples acc)
-    (let ((r (sample! b slots (fx+ i warm))))
+    (let ((r (progn (seed! b slots (fx+ i warm)) (timed-burst! b))))
       (sample-loop! b slots warm (fx+ i 1) n (cons (car r) samples) (+ acc (cdr r))))))
 
 ;; Warm and measure one slot count, returning its JSON block.
-(def- scenario! ((b int) (slots i64) (warm i64) (samples i64)) -> str !ffi
+(def- scenario! ((b Bench) (slots i64) (warm i64) (samples i64)) -> str !ffi
   (let* ((warm-sum (warm-loop! b slots 0 warm 0))
          (r (sample-loop! b slots warm 0 samples nil warm-sum)))
     (scenario-json slots samples (car r) (cdr r))))
@@ -141,22 +277,23 @@
       (progn (print-err "usage: bench-anim-120hz [warmup-bursts sample-bursts]") 1)
       (let* ((warm (if (fx= (len args) 0) 200 (count (nth 0 args) "bench_anim_120hz: warmup-bursts")))
              (samples (if (fx= (len args) 0) 2000 (count (nth 1 args) "bench_anim_120hz: sample-bursts")))
-             (b (c-new))
-             (_ (e/check (not (= b 0)) "bench_anim_120hz: cannot allocate the workspace"))
+             (b (bench-new))
              (s1 (scenario! b 1 warm samples))
              (s16 (scenario! b 16 warm samples))
              (s64 (scenario! b 64 warm samples))
+             (ffi-ns (ffi-ns! b samples))
              (report (cat "{\n"
                           "  \"engine\": \"am_anim\",\n"
-                          "  \"max_slots\": " (str (c-max-slots)) ",\n"
-                          "  \"struct_bytes\": " (str (c-struct-bytes)) ",\n"
+                          "  \"max_slots\": " (str (max-slots)) ",\n"
+                          "  \"struct_bytes\": " (str (engine-bytes)) ",\n"
                           "  \"frame_budget_us_120hz\": 8333.33,\n"
+                          "  \"ffi_ns_per_frame\": " ffi-ns ",\n"
                           "  \"scenarios\": [\n"
                           s1 ",\n"
                           s16 ",\n"
                           s64 "\n"
                           "  ]\n"
                           "}")))
-        (c-free b)
+        (c-free (Bench-eng b))
         (print report)
         0))))
