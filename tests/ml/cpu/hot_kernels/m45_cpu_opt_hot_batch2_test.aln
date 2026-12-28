@@ -764,7 +764,7 @@
 
 ;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
 (def main-in-process () -> i64 (!io !fs !fs-ro !exec !try)
-  (print "[SKIP] m45 compiler checks: 11 @opt-hot gates and the -O1 internal probe not run here; the -O2 row runs them")
+  (print "[SKIP] m45 compiler checks: 11 @opt-hot gates and the -O1 internal probe not run by this entry, only by main")
   (check-in-process!)
   (print "M45_CPU_OPT_HOT_B2_IN_PROCESS_OK")
   0)
