@@ -49,7 +49,7 @@
 (def- patches ((text str) (changes (list (pair i64 i64)))) -> (list str)
   (if (null changes) nil (cons (patch text (car (car changes)) (bytes-u32 (cdr (car changes)))) (patches text (cdr changes)))))
 
-;; tiny-exe with an import table (directory 1, at 208) at 768 in the file that names one DLL, of at most 31 bytes, and its function Sleep.
+;; tiny-exe with an import table (directory 1, at 208) at 768 in the file that names one DLL, of at most 63 bytes, and its function Sleep.
 ;; The parts are the descriptor, one pointer at 832, the name of the DLL at 864, and that of the function at 928.
 (def- importing ((dll str)) -> str
   (patch (patch (patch (patch (patch (tiny-exe) 208 (cat (bytes-u32 4352) (bytes-u32 40))) 768 (cat (bytes-u32 4416) (zero-bytes 8) (bytes-u32 4448) (bytes-u32 4416)))
@@ -99,8 +99,10 @@
 ;; directory of delayed imports (304, 308), whether that leads to a table or not.
 (def- exe-check-ok () -> bool
   (let ((good (importing "KERNEL32.dll")))
-    (and (all? h/amd64-exe? t (list good (importing "WS2_32.dll") (importing "kernel32.dll") (importing "KERNEL32.DLL") (importing "Bcrypt.DLL") (importing "API-MS-Win-Core-Synch-L1-2-0")))
-         (all? h/amd64-exe? nil (list (importing "msvcrt.dll") (importing "MSVCRT.DLL") (importing "ucrtbase.dll") (importing "VCRUNTIME140.dll") (importing "kernel32.dll.x")))
+    (and (all? h/amd64-exe? t (list good (importing "WS2_32.dll") (importing "kernel32.dll") (importing "KERNEL32.DLL") (importing "Bcrypt.DLL") (importing "ntdll.dll")
+                                 (importing "synchronization.dll") (importing "API-MS-Win-Core-Synch-L1-2-0.dll")))
+         (all? h/amd64-exe? nil (list (importing "msvcrt.dll") (importing "MSVCRT.DLL") (importing "ucrtbase.dll") (importing "VCRUNTIME140.dll") (importing "kernel32.dll.x")
+                                   (importing "api-ms-win-core-file-l1-1-0.dll") (importing "api-ms-win-core-synch-l1-1-0.dll") (importing "api-ms-win-core-synch-l1-2-0") (importing "user32.dll")))
          (h/amd64-exe? (beside-kernel32 "WS2_32.dll"))
          (all? (lambda ((dll str)) -> bool (or (h/amd64-exe? (importing dll)) (h/amd64-exe? (beside-kernel32 dll)))) nil
            (list "msvcr120.dll" "msvcp140.dll" "api-ms-win-crt-stdio-l1-1-0.dll" "libgcc_s_seh-1.dll" "libc++.dll" "libunwind.dll" "libwinpthread-1.dll"))
@@ -125,11 +127,13 @@
 ;; in memory, and the alignment in memory must be that in the file. With headers of 1024 bytes, data at 512 lies in them. A
 ;; program needs the flag of an executable file (2 in 86), and its entry section that of executable memory (536870912 in 364).
 ;; With a section of three bytes in memory (336), its last byte may be the entry point (104), but not the next one, which is
-;; still in the file.
+;; still in the file. With 424 bytes of the section in memory (336) and 512 in the file, the last entry point (104) is 4519.
 (def- image-check-ok () -> bool
   (let* ((good (importing "KERNEL32.dll")) (short (patch good 336 (bytes-u32 3))))
     (and (all? h/amd64-exe? t (patches short (list (cons 104 4096) (cons 104 4098)))) (not (h/amd64-exe? (patch short 104 (bytes-u32 4099))))
          (all? h/amd64-exe? t (list (low 512 512) (patch good 86 (enc-u16 34)) (patch good 364 (bytes-u32 536870912))))
+         (all? h/amd64-exe? t (patches (patch good 336 (bytes-u32 424)) (list (cons 104 4519))))
+         (all? h/amd64-exe? nil (patches (patch good 336 (bytes-u32 424)) (list (cons 104 4520) (cons 104 4607))))
          (all? h/amd64-exe? nil (list (low 512 1024) (low 1024 1024) (low 2048 2048) (patch good 86 (enc-u16 33)) (patch good 148 (bytes-u32 1024))))
          (all? h/amd64-exe? nil (patches good (list (cons 364 1073741856) (cons 364 3221225472) (cons 364 32) (cons 344 1024) (cons 348 1024) (cons 348 0)))))))
 
@@ -179,6 +183,7 @@
 ;; - broken: compile a wrong program from the directory exe for both targets. talk: see `check-talk`. lines: see `check-lines`.
 ;; - leave: commands leave processes behind, see `check-leave`. Then as hold, if there is an exe.
 ;; - boom, zero, skip, strict, fail, pass: raise an error, or return these counts, with --no-skip for strict.
+;; - altered, batch: compare outputs that a runner has damaged, see `check-altered` and `check-batch`.
 ;; - usage: bad arguments. lacks: print what a suite does without Wine.
 (def- child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (cond
@@ -201,6 +206,8 @@
              ((equal mode "broken") (let ((bs (append (h/builds (list "bad") "-O1" t) (h/builds (list "bad") "-O2" nil)))) (h/check-compiled (list 0 0 0) env bs (h/compile-all env exe bs))))
              ((equal mode "talk") (check-talk (list 0 0 0) env))
              ((equal mode "lines") (check-lines (list 0 0 0) env tools))
+             ((equal mode "altered") (check-altered (list 0 0 0) env))
+             ((equal mode "batch") (check-batch (list 0 0 0) env))
              ((equal mode "boom") (error "boom"))
              ((equal mode "zero") (list 0 0 0))
              (t (cond ((member mode (list "skip" "strict")) (list 1 0 1)) ((equal mode "fail") (list 1 1 0)) (t (list 1 0 0)))))))))))
@@ -235,6 +242,23 @@
         "a failure" (and (equal (out "long" 0) "") (equal (out "long" 4) "")))
       "an expected failure"
       (let ((text (out "long" 3))) (and (s/starts-with text "first\nxxx") (s/ends-with text "xxxerrors:\nlast\n\nexit code 3\ncomplete\n"))))))
+
+;; Compare the output of bin/talk with a reference below runners that leave it alone, change its first byte, end its lines with CRLF,
+;; lose its last line, and print nothing. Only the first may pass.
+(def- check-altered ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((bs (special "-O1" t "" nil (list "good" "two words") 0)) (wants (put (map) (h/title (car bs)) "good,two words,2\ncomplete\n"))
+         (below (lambda ((st (list i64)) (filter str)) -> (list i64) (h/check-outputs st env bs nil (list "/bin/sh" "-c" (cat "\"$@\" | " filter) "sh") wants))))
+    (sh/cp-file "bin/talk" (h/file-of env (car bs) ".exe"))
+    (below (below (below (below (below st "cat") "sed 1s/g/G/") "sed 's/$/\r/'") "sed '$d'") "sed d")))
+
+;; Compare two builds in one call, below a runner that changes the first byte of the second only. One must pass and one must fail.
+(def- check-batch ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((args (list "good" "two words")) (bs (append (special "-O1" t "" nil args 0) (special "-O2" t "" nil args 0)))
+         (runner (list "/bin/sh" "-c" "case $1 in *-O2-win.exe) \"$@\" | sed 1s/g/G/ ;; *) \"$@\" ;; esac" "sh")))
+    (sh/cp-file "bin/talk" (h/file-of env (car bs) ".exe"))
+    (sh/cp-file "bin/talk" (h/file-of env (nth 1 bs) ".exe"))
+    (tally3-check st "one of two builds passes and one fails"
+      (equal (h/check-outputs (list 0 0 0) env bs nil runner (put (map) (h/title (car bs)) "good,two words,2\ncomplete\n")) (list 1 1 0)))))
 
 ;; Compile and link with stand-ins, and print their command lines with DIR for the scratch directory. The compiler writes
 ;; objects that are no objects. The linker writes a program, which must be a new one each time, or no program with the option
@@ -300,7 +324,7 @@
                             "cp bin/server0-0 bin/wineserver\n"
                             "printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\necho started\\nexec sleep 600\\n' >bin/wine; cp bin/wine solo\n"
                             "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\necho \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
-                            "printf '#!/bin/sh\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
+                            "printf '#!/bin/sh\\n[ $# -eq 2 ] || exit 77\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
                             "printf '#!/bin/sh\\necho \"ld $*\"\\nfor a; do case $a in /out:*) out=${a#*:} ;; esac; done\\ncase $* in */junk*) echo junk >\"$out\" ;; *) cp \"${0%%/*}/../../tiny.exe\" \"$out\" ;; esac\\n' >bin/lld-link\n"
                             "printf '#!/bin/sh\\nexe=${1%%-win.exe}-linux.exe; shift; exec \"$exe\" \"$@\"\\n' >bin/linux; printf '#!/bin/sh\\n\"${1%%-win.exe}-linux.exe\" | sed \"s/$/\\r/\"\\n' >bin/crlf\n"
                             "printf '#!/bin/sh\\nsetsid /bin/sh -c \"sleep 600; :\" >/dev/null 2>&1 & echo $! >\"${0%%/*}/helper.pid\"\\n' >bin/helper\n"
@@ -375,7 +399,7 @@
 
 ;; Check run-file and the time limits. A background child would hold a pipe open, but holds a file here. A command and its child that
 ;; both ignore SIGTERM must be gone when the time is over.
-(def- check-commands ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+(def- check-commands ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((base (cat (h/env-dir env) "/cmd")) (sh1 (lambda ((secs i64) (script str)) -> h/Run (h/run-file env nil secs base (list "/bin/sh" "-c" script "sh" base))))
          (r1 (sh1 20 "test -c /dev/stdin && printf out; printf err >&2; exit 7")) (t0 (sys-wall-seconds)) (r2 (sh1 20 "sleep 9 & echo done")) (t1 (sys-wall-seconds))
          (r3 (sh1 1 "trap '' TERM; sleep 60 & echo $! >\"$1.pid\"; wait; sleep 60")) (t2 (sys-wall-seconds)) (gone (sh1 20 "! kill -0 $(cat \"$1.pid\")"))
@@ -383,7 +407,16 @@
          (st1 (tally3-check st "a command gives its exit code, output and errors, and reads from no pipe" (equal r1 (vec 7 "out" "err"))))
          (st2 (tally3-check st1 "a background child does not hold a command open" (and (equal r2 (vec 0 "done\n" "")) (fx< (fx- t1 t0) 7))))
          (st3 (tally3-check st2 "a command that ignores SIGTERM is killed with its child when the time is over" (and (fx= (at r3 0) 137) (fx< (fx- t2 t1) 5) (fx= (at gone 0) 0)))))
-    (tally3-check st3 "no command starts after the budget" (equal r4 (vec 124 "" "no time left\n")))))
+    (check-together (tally3-check st3 "no command starts after the budget" (equal r4 (vec 124 "" "no time left\n"))) env late)))
+
+;; Check run-files. The first command waits for a file of the second, so both must run at once, and it ends last but comes first in
+;; the results. The third runs out of time. The variables of a job reach only its command: the first unsets WORD, which the caller may have. None starts after the budget.
+(def- check-together ((st (list i64)) (env h/Env) (late h/Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((base (cat (h/env-dir env) "/job")) (job (lambda ((n str) (vars h/Vars) (secs i64) (script str)) -> h/Job (vec vars secs (cat base n) (list "/bin/sh" "-c" script "sh" base))))
+         (rs (h/run-files env 2 (list (job "1" (list (cons "WORD" nil)) 20 "until [ -e \"$1.go\" ]; do sleep 0.1; done; sleep 0.5; echo \"one$WORD$ALIEN_PARITY_MARK\"; exit 7")
+                                  (job "2" (list (cons "WORD" "two")) 20 ": >\"$1.go\"; echo $WORD; echo err >&2") (job "3" nil 1 "sleep 60")))))
+    (tally3-check (tally3-check st "commands run at once, and their results keep the order" (equal rs (list (vec 7 "one\n" "") (vec 0 "two\n" "err\n") (vec 137 "" ""))))
+      "no command of several starts after the budget" (equal (h/run-files late 2 (list (job "4" nil 20 "echo ran") (job "5" nil 20 "echo ran"))) (list (vec 124 "" "no time left\n") (vec 124 "" "no time left\n"))))))
 
 ;; ---- Supervisor ----
 
@@ -506,6 +539,15 @@
 
 ;; ---- Real programs ----
 
+;; Check that `check-outputs` fails for each output that a runner has damaged, and says where, also behind a build that passes.
+(def- check-changes ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((line " Win64 -O1 talk prints the same bytes\n")
+         (st1 (check-copy st env "a damaged output behind a good one of the same call fails" nil (list "--child" "batch") 0
+                (list (cat "  [PASS]" line "    byte 0 of 26 and 26\n") "[FAIL] Win64 -O2 talk prints the same bytes\n  [PASS] one of two builds passes and one fails\n" " FAIL=0 SKIP="))))
+    (check-copy st1 env "an output that a runner has damaged fails, at its first changed byte" nil (list "--child" "altered") 1
+      (list (cat "  [PASS]" line "    byte 0 of 26 and 26\n    want good,") (cat "[FAIL]" line "    byte 16 of 26 and 28\n") (cat "[FAIL]" line "    byte 17 of 26 and 17\n")
+        (cat "[FAIL]" line "    byte 0 of 26 and 0\n") " FAIL=4 SKIP="))))
+
 ;; Check that a failed compiler or program shows what it wrote. The compiler names the error and its place, once for each target.
 (def- check-messages ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let ((fix (cat (h/env-dir env) "/wrong")) (error-text "LispError: Unbound variable: no-such-function\n"))
@@ -515,7 +557,7 @@
            (ok (and (fx= (at r 0) 1) (fx= (count-substr out error-text) 2) (fx= (count-substr out (cat "--> " fix "/bad.aln:1:")) 2)
                     (all-substr-p out (list "[FAIL] Win64 -O1 bad compiles" "[FAIL] Linux -O2 bad compiles")))))
       (if ok nil (print (cat "    rc=" (str (at r 0)) " " out (at r 2))))
-      (check-copy (tally3-check st "a failed compiler shows its error for both targets" ok) env "an error or a wrong exit code hides an output, and a failed program shows how its output and errors begin and end" nil (list "--child" "talk") 0
+      (check-copy (check-changes (tally3-check st "a failed compiler shows its error for both targets" ok) env) env "an error or a wrong exit code hides an output, and a failed program shows how its output and errors begin and end" nil (list "--child" "talk") 0
         (list "    rc=3 first\nxxx" "xxx\n    ...\nxxx" "xxxlast\n" "    rc=0 warn,two words,2\ncomplete\ncareful\n")))))
 
 ;; Builds of a small program, and of one that prints its arguments and must fail.
@@ -540,7 +582,7 @@
            (differ (not (equal obj (sh/read-file-or (h/file-of env (nth 2 wins) ".obj") ""))))
            (ref (h/references (tally3-check st2 "-O1 and -O2 give different objects" differ) env l1 (map))) (want (get-or (cdr ref) "tiny" ""))
            (failed (equal (get-or (cdr ref) "wrong+args" "") "one|two words\nerrors:\nwrong input\n\nexit code 3\ncomplete\n"))
-           (st3 (tally3-check (car ref) "a changed copy of a real output is not equal" (and (h/tampered-ok want) (s/starts-with want "sum = 333833500\n"))))
+           (st3 (tally3-check (car ref) "a changed copy of a real output is not equal" (and (h/tampering-refused? want) (s/starts-with want "sum = 333833500\n"))))
            (st4 (h/check-outputs (tally3-check st3 "arguments, errors and exit code of a program that must fail are compared" failed) env l2 nil nil (cdr ref)))
            (st5 (h/link-all st4 env wins (h/make-tools "" "" (list (cat bin "link")) nil "" ""))) (st6 (h/check-outputs st5 env wins nil (list (cat bin "linux")) (cdr ref)))
            (crlf (h/output env (car wins) nil (list (cat bin "crlf")))) (st7 (tally3-check st6 "a runner that writes CRLF line ends is seen" (fx= (h/first-diff want crlf 0) 15)))
