@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/dns_fastpath_fuzz_test.aln -- Independent oracle, differential fuzzing, error-ordering, and boundary suite
-;;; for lib/net_mods/dns.aln fast paths (dec-default, dec-rrs-fwd, dec-soa-rdata, dec-ar1-glue, enc-plain-str, emit-plain-rrs,
+;;; for lib/net_mods/dns.aln fast paths (dec-default, dec-rrs-fwd, dec-soa-rdata, enc-plain-str, emit-plain-rrs,
 ;;; emit-soa-body, emit-opt-body, emit-txt-rare-cold, emit-plain-qs, valid-owner-wire) under --strict-types --caps none.
 
 (import dns :as dns)
@@ -937,6 +937,134 @@
              ((res/Ok w) (and (fx= (len w) 99) (match (dns/dns-decode w) ((res/Ok m2) (dns/dns-message-exact-equal? m-o20 m2)) ((res/Err _) nil))))
              ((res/Err _) nil))))))
 
+;; Presentation owner names of a record list.
+(def- owners ((rrs (list dns/DnsRR)) (acc (list str))) -> (list str)
+  (if (null rrs) (reverse acc) (owners (cdr rrs) (cons (dns/dns-name-format (dns/dnsrr-name (car rrs))) acc))))
+
+;; True when wire decodes, keeps default/opts parity, and its three sections have exactly these owner names.
+(def- owners-are? ((wire str) (an (list str)) (ns (list str)) (ar (list str))) -> bool
+  (and (parity-wire? wire)
+       (match (dns/dns-decode wire)
+         ((res/Err _) nil)
+         ((res/Ok m) (and (equal (owners (dns/dnsmessage-answers m) nil) an)
+                          (equal (owners (dns/dnsmessage-authorities m) nil) ns)
+                          (equal (owners (dns/dnsmessage-additionals m) nil) ar))))))
+
+;; Appends k A records whose owners are each one label "a" plus a pointer to the previous owner, so owner i needs i hops.
+(def- hop-rrs ((k i64) (off i64) (prev i64) (acc str)) -> str
+  (if (fx= k 0) acc
+    (let ((rr (mk-rr (cat (lbl "a") (be16 (fxor 49152 prev))) 1 1 60 "wxyz")))
+      (hop-rrs (fx- k 1) (fx+ off (len rr)) off (cat acc rr)))))
+
+;; Appends k CNAME records owned by QNAME whose targets are each one label "a" plus a pointer to the previous target.
+(def- cname-hops ((k i64) (off i64) (prev i64) (acc str)) -> str
+  (if (fx= k 0) acc
+    (let ((rr (mk-rr (be16 49164) 5 1 60 (cat (lbl "a") (be16 (fxor 49152 prev))))))
+      (cname-hops (fx- k 1) (fx+ off (len rr)) (fx+ off 12) (cat acc rr)))))
+
+;; Response header with one question and the given record counts.
+(def- hdr ((an i64) (ns i64) (ar i64)) -> str (cat (be16 7) (be16 33152) (be16 1) (be16 an) (be16 ns) (be16 ar)))
+
+;; A record owned by a pointer to offset o.
+(def- own ((o i64)) -> str (mk-rr (be16 (fxor 49152 o)) 1 1 60 "wxyz"))
+
+;; Number of answers in a decoded packet, or -1 on error.
+(def- sz ((w str)) -> i64
+  (match (dns/dns-decode w) ((res/Ok m) (len (dns/dnsmessage-answers m))) ((res/Err _) -1)))
+
+;; Tests the shared-owner loop, pointer chains, and resumption of a section at a record the short loop does not handle.
+(def- test-pointer-owners ((fails (list str))) -> (list str)
+  (let* ((ptr (be16 49164)) (a4 "wxyz") (ex "example.com.") (www "www.example.com.") (cdn "cdn.net.")
+         ;; www.example.com. question: example.com. at 16, com. at 24, records from 33, first CNAME target at 45.
+         (qs (cat (lbl "www") (lbl "example") (lbl "com") (bytes-byte 0) (be32 65537)))
+         (cn (mk-rr ptr 5 1 60 (cat (lbl "cdn") (lbl "net") (bytes-byte 0))))
+         (w-share (cat (hdr 8 2 3) qs cn (own 45) (own 45) (own 12) (own 45) (own 16) (own 16) (own 45)
+                       (mk-rr (be16 49176) 2 1 60 (cat (lbl "ns") (be16 49161))) (own 24) (own 45) (own 45) (own 16)))
+         (w-share-ok (cat (hdr 8 2 3) qs cn (own 45) (own 45) (own 12) (own 45) (own 16) (own 16) (own 45)
+                          (mk-rr (be16 49176) 2 1 60 (cat (lbl "ns") (be16 49201))) (own 24) (own 45) (own 45) (own 16)))
+         ;; Root, uncompressed and one-label owners next to shared ones; a root owner loads the word 0x0000.
+         (w-mixed (cat (hdr 6 0 0) qs (mk-rr (bytes-byte 0) 0 1 60 "") (own 16) (mk-rr (bytes-byte 0) 1 1 60 a4) (own 16)
+                       (mk-rr (cat (lbl "h") (be16 49168)) 1 1 60 a4) (mk-rr (cat (lbl "x") (bytes-byte 0)) 1 1 60 a4)))
+         ;; RRSIG in mid-section resumes in the general loop, which must keep earlier records and report later errors.
+         (sig (mk-rr ptr 46 1 60 (cat (be32 1) (be32 2) (be32 3) (be32 4) (be16 5) (bytes-byte 0) "sig")))
+         (w-sig (cat (hdr 4 0 1) qs cn (own 45) sig (own 45) (mk-rr (bytes-byte 0) 41 1232 0 "")))
+         (w-sig-bad (cat (hdr 4 0 0) qs cn (own 45) sig (mk-rr (be16 49197) 1 1 60 "abc")))
+         (w-own-bad (cat (hdr 3 0 0) qs cn (own 45) (mk-rr (be16 49197) 28 1 60 a4)))
+         (w-an-opt (cat (hdr 2 0 0) qs (own 16) (mk-rr (bytes-byte 0) 41 1232 0 "")))
+         (w-2opt (cat (hdr 0 0 3) qs (own 16) (mk-rr (bytes-byte 0) 41 1232 0 "") (mk-rr (bytes-byte 0) 41 1232 0 "")))
+         ;; Counts that cannot fit win over an earlier bad record; one byte more lets the record error through.
+         (w-count (cat (hdr 3 0 0) qs (mk-rr ptr 1 1 60 "abc") "z"))
+         (w-count-1 (cat w-count "z"))
+         ;; Pointer chains: 16 hops decode, 17 do not, in owners and in MX and SOA names.
+         (q1 (cat (lbl "x") (bytes-byte 0) (be32 65537)))
+         (h16 (hop-rrs 16 19 12 "")) (o16 (be16 (fxor 49152 (fx+ 19 (fx* 15 18)))))
+         (tms (cat (be32 1) (be32 2) (be32 3) (be32 4) (be32 5)))
+         (hop-e "dns: compression pointer hop limit exceeded")
+         (w-h16 (cat (hdr 16 0 0) q1 h16)) (w-h17 (cat (hdr 17 0 0) q1 (hop-rrs 17 19 12 "")))
+         (w-mx17 (cat (hdr 17 0 0) q1 h16 (mk-rr ptr 15 1 60 (cat (be16 1) o16))))
+         (w-soa17 (cat (hdr 17 0 0) q1 h16 (mk-rr ptr 6 1 60 (cat o16 (bytes-byte 0) tms))))
+         (o15 (be16 (fxor 49152 (fx+ 19 (fx* 14 18)))))
+         (w-mx16 (cat (hdr 17 0 0) q1 h16 (mk-rr ptr 15 1 60 (cat (be16 1) o15))))
+         (w-soa16 (cat (hdr 17 0 0) q1 h16 (mk-rr ptr 6 1 60 (cat o15 o15 tms))))
+         ;; Two-hop owners of exactly 255 and 256 bytes: 1 + 2 * 64 in the question, 64 and then 62 or 63 before the pointers.
+         (q129 (cat (lbl (rep "q" 63)) (lbl (rep "r" 63)) (bytes-byte 0) (be32 65537)))
+         (o1 (mk-rr (cat (lbl (rep "s" 63)) ptr) 1 1 60 a4))
+         (w-255 (cat (hdr 2 0 0) q129 o1 (mk-rr (cat (lbl (rep "t" 61)) (be16 49297)) 1 1 60 a4)))
+         (w-256 (cat (hdr 2 0 0) q129 o1 (mk-rr (cat (lbl (rep "t" 62)) (be16 49297)) 1 1 60 a4)))
+         ;; 42 records is the most the short path takes; 43 use the general one.
+         ;; The same limit for QNAME- and pointer-owned records: target i is at 19 + 16 * (i - 1) + 12 and needs i hops.
+         (c16 (cname-hops 16 19 12 "")) (t15 (fx+ 31 (fx* 14 16))) (t16 (fx+ 31 (fx* 15 16)))
+         (w-c16 (cat (hdr 17 0 0) q1 c16 (own t15))) (w-c17 (cat (hdr 17 0 0) q1 (cname-hops 17 19 12 "")))
+         (w-co17 (cat (hdr 17 0 0) q1 c16 (own t16)))
+         (w-cs17 (cat (hdr 17 0 0) q1 c16 (mk-rr ptr 6 1 60 (cat (be16 (fxor 49152 t16)) (bytes-byte 0) tms))))
+         ;; Offset 11 is the last header byte, a zero that must not read as a root name.
+         (w-p11 (cat (hdr 1 0 0) qs (own 11))) (w-p11-cn (cat (hdr 1 0 0) qs (mk-rr ptr 5 1 60 (cat (lbl "a") (be16 49163)))))
+         ;; A root owner with type 0 starts with the word 0x0000; read two bytes late, this record and the next still parse.
+         (r0 (cat (mk-rr (bytes-byte 0) 0 256 0 "") (mk-rr (cat (lbl "abcd") ptr) 1 1 60 a4)))
+         (w-r0-an (cat (hdr 2 0 0) qs r0)) (w-r0-ns (cat (hdr 0 2 0) qs r0)) (w-r0-ar (cat (hdr 0 0 2) qs r0))
+         (sig-of (cat (be32 1) (be32 2) (be32 3) (be32 4) (be16 5) (lbl (rep "a" 63)) (lbl (rep "b" 63)) (lbl (rep "c" 63))))
+         (w-sg255 (cat (hdr 1 0 0) qs (mk-rr ptr 46 1 60 (cat sig-of (lbl (rep "d" 61)) (bytes-byte 0) "s"))))
+         (w-sg256 (cat (hdr 1 0 0) qs (mk-rr ptr 46 1 60 (cat sig-of (lbl (rep "d" 62)) (bytes-byte 0) "s"))))
+         (w-42 (cat (hdr 42 0 0) qs (rep (own 16) 42))) (w-43 (cat (hdr 43 0 0) qs (rep (own 16) 43))))
+    (->> fails
+      (chk "shared owner: pointer into the header is rejected after shared owners" (dec-err-eq? w-share "dns: compression pointer targets header"))
+      (chk "shared owner: runs, QNAME between runs, and section starts"
+           (owners-are? w-share-ok (list www cdn cdn www cdn ex ex cdn) (list "com." "com.") (list cdn cdn ex)))
+      (chk "shared owner: root, one-label and spliced owners" (owners-are? w-mixed (list "." ex "." ex "h.example.com." "x.") nil nil))
+      (chk "resume: RRSIG in mid-section keeps every record" (owners-are? w-sig (list www cdn www cdn) nil (list ".")))
+      (chk "resume: error after the resumed record" (and (parity-wire? w-sig-bad) (dec-err-eq? w-sig-bad "dns: A RDATA must be 4 bytes")))
+      (chk "resume: error on a shared owner" (and (parity-wire? w-own-bad) (dec-err-eq? w-own-bad "dns: AAAA RDATA must be 16 bytes")))
+      (chk "resume: OPT in answers" (and (parity-wire? w-an-opt) (dec-err-eq? w-an-opt "dns: OPT pseudo-RR is only allowed in additional section")))
+      (chk "resume: two OPT records" (and (parity-wire? w-2opt) (dec-err-eq? w-2opt "dns: multiple OPT pseudo-RRs in message")))
+      (chk "counts: impossible section counts win"
+           (and (parity-wire? w-count) (dec-err-eq? w-count "dns: truncated message (section counts exceed packet length)")))
+      (chk "counts: record error once the counts fit" (and (parity-wire? w-count-1) (dec-err-eq? w-count-1 "dns: A RDATA must be 4 bytes")))
+      (chk "hops: 16 in an owner" (owners-are? w-h16 (match (dns/dns-decode w-h16) ((res/Ok m) (owners (dns/dnsmessage-answers m) nil)) ((res/Err _) nil)) nil nil))
+      (chk "hops: 16-hop owner text"
+           (match (dns/dns-decode w-h16)
+             ((res/Ok m) (equal (dns/dns-name-format (dns/dnsrr-name (car (reverse (dns/dnsmessage-answers m))))) (cat (rep "a." 16) "x.")))
+             ((res/Err _) nil)))
+      (chk "hops: 17 in an owner" (and (parity-wire? w-h17) (dec-err-eq? w-h17 hop-e)))
+      (chk "hops: 16 and 17 in MX" (and (fx= (sz w-mx16) 17) (parity-wire? w-mx16) (parity-wire? w-mx17) (dec-err-eq? w-mx17 hop-e)))
+      (chk "hops: 16 and 17 in SOA" (and (fx= (sz w-soa16) 17) (parity-wire? w-soa16) (parity-wire? w-soa17) (dec-err-eq? w-soa17 hop-e)))
+      (chk "hops: 16 in a target and in a pointer owner" (and (fx= (sz w-c16) 17) (parity-wire? w-c16)))
+      (chk "hops: 17 in a target" (and (parity-wire? w-c17) (dec-err-eq? w-c17 hop-e)))
+      (chk "hops: 17 in a pointer owner" (and (parity-wire? w-co17) (dec-err-eq? w-co17 hop-e)))
+      (chk "hops: 17 in a leading SOA name" (and (parity-wire? w-cs17) (dec-err-eq? w-cs17 hop-e)))
+      (chk "header: pointer to offset 11"
+           (and (parity-wire? w-p11) (dec-err-eq? w-p11 "dns: compression pointer targets header")
+                (parity-wire? w-p11-cn) (dec-err-eq? w-p11-cn "dns: compression pointer targets header")))
+      (chk "root owner of type 0 in each section"
+           (and (owners-are? w-r0-an (list "." "abcd.www.example.com.") nil nil) (owners-are? w-r0-ns nil (list "." "abcd.www.example.com.") nil)
+                (owners-are? w-r0-ar nil nil (list "." "abcd.www.example.com."))))
+      (chk "length: RRSIG signer of 255 B and 256 B"
+           (and (fx= (sz w-sg255) 1) (parity-wire? w-sg255) (parity-wire? w-sg256)
+                (dec-err-eq? w-sg256 "dns: domain name exceeds 255 wire bytes")))
+      (chk "length: two-hop 255 B owner" (and (parity-wire? w-255) (fx= (sz w-255) 2)))
+      (chk "length: two-hop 256 B owner" (and (parity-wire? w-256) (dec-err-eq? w-256 "dns: domain name exceeds 255 wire bytes")))
+      (chk "42 and 43 records" (and (fx= (sz w-42) 42) (fx= (sz w-43) 43) (parity-wire? w-42) (parity-wire? w-43)))
+      (chk "42 records with a trailing byte" (dec-err-eq? (cat w-42 "z") "dns: trailing bytes after DNS message")))))
+
 ;; Runs all fast-path oracle, boundary, forged-error-order, R3/R4/R5/R6 mutant guard, and differential fuzz checks.
 (def main () -> str
   (let ((fails (->> nil
@@ -951,5 +1079,6 @@
                  (test-r5-dec-survivors)
                  (test-r5-enc-survivors)
                  (test-r6-final-pins)
+                 (test-pointer-owners)
                  (test-diff-fuzz 0 1024))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "dns_fastpath_fuzz failed: " (car fails))))))
