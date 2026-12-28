@@ -1,43 +1,407 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_jni_leaf_s.aln -- 8-target binary audit at -O2 and -Os, AArch64 x18/x28 disassembly
-;;; check, C99/C11 --emit-header parity, 4-mode shared-library 0 JUMP_SLOT + hidden-visibility
-;;; check, object-audit mutation negatives, and exhaustive ASan/UBSan + Valgrind unit suite for
-;;; `lib/touch/am_jni_leaf_s.aln` (Wave 3E). Each missing optional tool skips only its own leg.
-;;; The checks live in tests/touch/leaf_s/jni_cases/: support.aln (tool lookup and exact-status runs),
-;;; object_audit.aln (ELF64 symbol audit and AArch64 disassembly), unit_c.aln (the C unit program),
-;;; host_checks.aln (shared-library visibility and the host sanitizer runs) and protocol.aln (the plan,
-;;; Java and object-audit mutation gates). This file only runs the suite.
+;;; Audit the JNI leaf objects and their C header, then exercise the live leaf and bridge from Alien and the JVM.
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import str :as s)
-(import jni_cases.support :only (find-root-up find-tool))
-(import jni_cases.object_audit :only (run-target-specs audit-a64-disasm))
-(import jni_cases.host_checks :only (run-host-checks))
-(import jni_cases.protocol :only (protocol-suite))
+(import leaf_obj_audit :as oa)
+(import leaf_obj_audit :only (rd-u16 rd-u32 rd-u64))
+(import san_probe :as sp)
+(import helpers.jni_plan_cases :only (plan-cases))
 
-;; Run the protocol gates and retain the separate nm, C99, shared-library and bridge checks.
+;; Walk upward from `dir` looking for `lib/touch/am_jni_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/touch/am_jni_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Canonical list of the expected `am_jni_s_*` Typed Alien-S leaf symbols.
+(def- expected-jni-leaf-names () -> (list str)
+  (list "am_jni_s_slots" "am_jni_s_key_eq" "am_jni_s_registry" "am_jni_s_tape_turn"
+        "am_jni_s_check_len" "am_jni_s_check_args" "am_jni_s_pack_staged_meta"
+        "am_jni_s_pack_receipts" "am_jni_s_anim_op" "am_jni_s_pack_v2"
+        "am_jni_s_sticky_op" "am_jni_s_protocol"))
+
+;; Determine canonical Alien host ELF64 target for native C11 link checks.
+(def- host-target () -> str !exec
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond ((equal arch "Linux x86_64") "x86-64-linux") ((equal arch "Linux aarch64") "aarch64-linux") (t ""))))
+
+;; Print `[SKIP] test_jni_leaf_s (leg): why` and count one skipped leg.
+(def- skip-leg ((leg str) (why str)) -> i64 !io
+  (progn (print (cat "[SKIP] test_jni_leaf_s (" leg "): " why)) 1))
+
+;; Run cmd and return its stdout. Any other exit status than want is an error, and so is output from a run that must
+;; fail: signals, stale binaries and compiler errors never count as successful kills.
+(def- run ((cmd (list str)) (want i64)) -> str (!io !exec)
+  (let ((r (sys-exec cmd "")))
+    (if (or (not (= (car r) want)) (and (> want 0) (not (equal (cat (cadr r) (nth 2 r)) ""))))
+      (error (cat (string-join cmd " ") " expected " (str want) ", got " (str (car r)) "\n" (cadr r) (nth 2 r))))
+    (cadr r)))
+
+;; Compile one leaf source for the host to `out`.
+(def- leaf! ((root str) (src str) (flags (list str)) (out str)) -> str (!io !exec)
+  (progn (run (append (list (cat root "/build/alien") "--alien-s" "--verify-ir" "--target" (host-target))
+                      (append flags (list "--file" src "--out-obj" out))) 0)
+         out))
+
+;; Leaves that every development link needs beside the JNI leaf, with their source path, object stem and flags.
+(def- core-leaves () -> (list (tuple str str (list str)))
+  (list (vec "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s" (list "--hidden" "-O2"))
+        (vec "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_anim_abi.als" "am_anim_abi" (list "--hidden" "--allow-fp-simd" "-O2"))
+        (vec "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s" (list "--hidden" "-Os"))
+        (vec "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" (list "--hidden" "-O2"))
+        (vec "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" "-Os"))
+        (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/android/am_android_leaf_s.aln" "am_android_leaf_s" (list "--hidden" "--allow-static-mut" "-O2"))))
+
+;; Compile the core leaves into `wd`.
+(def- build-core ((root str) (wd str) (xs (list (tuple str str (list str))))) -> (list str) (!io !exec)
+  (if (null xs) nil
+    (let ((x (car xs)))
+      (cons (leaf! root (cat root "/" (at x 0)) (at x 2) (cat wd "/" (at x 1) "_host.o"))
+            (build-core root wd (cdr xs))))))
+
+;; Mirror the Android SDK CMake project: release links drop the dev-only reload leaves, AOT-only also am_reload.c and
+;; the VM leaf.
+(def- drop-suffix ((ps (list str)) (suffix str)) -> (list str)
+  (cond ((null ps) nil)
+        ((s/ends-with (car ps) suffix) (drop-suffix (cdr ps) suffix))
+        (t (cons (car ps) (drop-suffix (cdr ps) suffix)))))
+
+;; Paths of the C sources `ps` of the touch core.
+(def- core-srcs ((root str) (ps (list str))) -> (list str)
+  (if (null ps) nil (cons (cat root "/ext/touch/core/" (car ps) ".c") (core-srcs root (cdr ps)))))
+
+;; Fail if a readelf listing of `so` names `tok`.
+(def- absent ((re str) (flags (list str)) (so str) (tok str)) -> i64 (!io !exec)
+  (if (s/contains (run (cons re (append flags (list so))) 0) tok)
+    (error (cat so ": readelf " (string-join flags " ") " names " tok))
+    0))
+
+;; Link the shared library in one JNI build mode (kind 0 dev, 1 release, 2 AOT-only) and require no relocation or export
+;; of a JNI leaf. Release and AOT-only libraries must also carry no am_reload_s_* symbol, even a hidden or local one.
+(def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str) (leaves (list str)) (label str) (kind i64)
+                    (extra (list str))) -> i64 (!io !exec)
+  (let* ((so (cat wd "/libam_jni_" label ".so"))
+         (rel (if (= kind 0) leaves (drop-suffix leaves "_reload_leaf_s_host.o")))
+         (srcs (core-srcs root (list "am_ambp_stream" "am_codec" "am_layout"
+                                     "am_reconcile" "am_reload" "am_runtime" "am_vm"))))
+    (run (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,-z,nodelete"
+                       "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android") (cat "-I" root "/ext/touch/core")
+                       "-o" so obj (cat root "/ext/touch/android/am_jni_bridge.c"))
+                 (append extra (append (if (= kind 2) (drop-suffix srcs "/am_reload.c") srcs)
+                                       (if (= kind 2) (drop-suffix rel "/am_vm_leaf_s_host.o") rel)))) 0)
+    (absent re (list "-rW") so "am_jni_s_")
+    (absent re (list "--dyn-syms" "-W") so "am_jni_s_")
+    (if (= kind 0) 0 (absent re (list "-sW") so "am_reload_s_"))))
+
+;; Check the DEV, RELEASE, WAVE3_SHELL and AOT_ONLY links, and an AOT-only link of a leaf object built without --hidden,
+;; which still must not leak leaves unused by that bridge.
+(def- check-shared ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !exec !fs-ro)
+  (if-some (re (oa/find-tool "readelf"))
+    (let* ((jni (cat wd "/am_touch_jni_host.o")) (aot (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,--no-undefined"))
+           (leaves (cons jni (build-core root wd (core-leaves)))))
+      (run (list (cat root "/build/alien") "--no-macro-cache" "--no-stdlib-cache" "--lib" "--strict-types" "--strict-c-abi"
+                 "--caps" "ffi,try" "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--target" (host-target)
+                 "--file" (cat root "/ext/touch/android/am_touch_jni_host.aln") "--out-obj" jni) 0)
+      (check-one-so cc re root wd obj leaves "dev" 0 nil)
+      (check-one-so cc re root wd obj leaves "rel" 1 (list "-DALIEN_TOUCH_RELEASE"))
+      (check-one-so cc re root wd obj leaves "w3" 1
+                    (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE"))
+      (check-one-so cc re root wd obj leaves "aot" 2 aot)
+      (check-one-so cc re root wd (leaf! root (cat root "/lib/touch/am_jni_leaf_s.aln") (list "-O2") (cat wd "/prebuilt.o"))
+                    leaves "prebuilt" 2 aot)
+      (print "[PASS] JNI dev+rel+w3+aot+prebuilt: 0 leaf JUMP_SLOT or exports") 0)
+    (skip-leg "shared .so visibility" "readelf not found")))
+
+;; The generated header is C99 by itself. Under C11 its prototypes must be compatible with the private header, whose
+;; assertions pin every record offset and nearly every constant that the driver spells out, in both slot layouts.
+(def- check-headers ((cc str) (root str) (hdr str)) -> i64 (!io !exec)
+  (let ((base (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr))
+        (abi (list "-std=c11" "-DALIEN_TOUCH_ANDROID_SHIM" "-DAM_JNI_BRIDGE_ABI" (cat "-I" root "/ext/touch/core")
+                   "-include" (cat root "/ext/touch/android/am_jni_leaf_s.h"))))
+    (run (cons cc (cons "-std=c99" base)) 0)
+    (run (cons cc (append abi base)) 0)
+    (run (cons cc (cons "-DALIEN_TOUCH_RELEASE" (append abi base))) 0)
+    (print (cat "[PASS] JNI C99 header, C11 prototype and record layout: " (sh/basename cc))) 0))
+
+;; The seven inputs of a plan row joined by `sep`, with `suffix` after the five Java long inputs.
+(def- plan-args ((a (vec i64)) (i i64) (sep str) (suffix str)) -> str
+  (cat (str (at a i)) (if (< i 2) "" suffix) (if (= i 6) "" (cat sep (plan-args a (+ i 1) sep suffix)))))
+
+;; Generate the executable checks for the two runtimes that cannot import the native Alien table.
+(def- plan-checks ((xs (list (tuple str str (vec i64) i64))) (i i64) (jvm bool)) -> str
+  (if (null xs) ""
+    (let ((a (at (car xs) 2)) (want (str (at (car xs) 3))) (id (str i)))
+      (cat (if jvm (cat "  if (AmProtocol.plan(" (plan-args a 0 "," "L") ") != " want ") throw new AssertionError(" id ");\n")
+                     (cat "  (if (!= (call-leaf am_jni_s_protocol " (plan-args a 0 " " "") ") " want ") (return " id "))\n"))
+           (plan-checks (cdr xs) (+ i 1) jvm)))))
+
+;; Isolate every source, object and executable. Mutate only the production plan, never a sibling guard, and run only the
+;; row that names the fault, even when an earlier row would also fail.
+(def- kill-plans ((xs (list (tuple str str (vec i64) i64))) (i i64) (src str) (root str) (wd str) (link (list str)))
+  -> i64 (!io !fs !exec)
+  (if (null xs) (- i 1)
+    (let* ((anchor (at (car xs) 0)) (path (cat wd "/mutant-" (str i))) (file (cat path ".aln"))
+           (a (string-find src "(def am_jni_s_protocol " 0)) (b (string-find src "(def am_jni_s_anim_op " a))
+           (body (sub src a b)))
+      (if (not (= (len (s/split-str body anchor)) 2)) (error (cat "nonunique plan anchor: " anchor)))
+      (write-file file (cat (sub src 0 a) (s/replace-all body anchor (at (car xs) 1)) (sub src b (len src))))
+      (run (append link (list (leaf! root file (list "--hidden" "-O2") (cat path ".o")) "-lm" "-o" path)) 0)
+      (run (list path (str i)) i)
+      (kill-plans (cdr xs) (+ i 1) src root wd link))))
+
+;; Offset of the first SHT_SYMTAB section header of ELF64 `bs` from index `i`, or -1.
+(def- elf-symtab-hdr ((bs str) (i i64)) -> i64
+  (if (>= i (rd-u16 bs 60)) -1
+    (let ((h (+ (rd-u64 bs 40) (* i (rd-u16 bs 58)))))
+      (if (= (rd-u32 bs (+ h 4)) 2) h (elf-symtab-hdr bs (+ i 1))))))
+
+;; Offset of the LC_SYMTAB command of Mach-O64 `bs`, scanning `k` load commands from `p`, or -1.
+(def- macho-symtab-cmd ((bs str) (p i64) (k i64)) -> i64
+  (cond ((<= k 0) -1)
+        ((= (rd-u32 bs p) 2) p)
+        (t (macho-symtab-cmd bs (+ p (rd-u32 bs (+ p 4))) (- k 1)))))
+
+;; Offset of the first `st`-byte entry in [p, end) whose byte `k` equals `want`, or -1.
+(def- find-entry ((bs str) (p i64) (end i64) (st i64) (k i64) (want i64)) -> i64
+  (cond ((> (+ p st) end) -1)
+        ((= (byte bs (+ p k)) want) p)
+        (t (find-entry bs (+ p st) end st k want))))
+
+;; `bs` with the byte at `off` replaced by `v`; raises when the mutation locator missed.
+(def- patch-byte ((bs str) (off i64) (v i64)) -> str
+  (if (< off 0) (error "JNI audit mutant: locator missed")
+    (cat (sub bs 0 off) (bytes-byte v) (sub bs (+ off 1) (len bs)))))
+
+;; Require the object audit verdict `got` to equal `want`.
+(def- verdict ((label str) (got i64) (want i64)) -> i64 !io
+  (if (= got want) 0 (error (cat "JNI audit mutant " label ": verdict " (str got) ", want " (str want)))))
+
+;; ELF64 mutants: a leaf typed STT_OBJECT and a weak non-leaf function must both be rejected.
+(def- elf-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((h (elf-symtab-hdr bs 0))
+         (so (rd-u64 bs (+ h 24)))
+         (end (+ so (rd-u64 bs (+ h 32))))
+         (leaf (find-entry bs so end 24 4 18))
+         (helper (find-entry bs so end 24 4 2)))
+    (verdict "ELF baseline" (oa/audit-elf lf bs 183) 0)
+    (verdict "ELF STT_OBJECT leaf" (oa/audit-elf lf (patch-byte bs (+ leaf 4) 17) 183) -1)
+    (verdict "ELF weak helper" (oa/audit-elf lf (patch-byte bs (+ helper 4) 34) 183) -1)))
+
+;; Mach-O mutants: N_WEAK_REF / N_WEAK_DEF on a leaf are rejected (the baseline proves both bits clear),
+;; N_ALT_ENTRY set or clear stays accepted.
+(def- macho-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((c (macho-symtab-cmd bs 32 (rd-u32 bs 16)))
+         (so (rd-u32 bs (+ c 8)))
+         (e (find-entry bs so (+ so (* 16 (rd-u32 bs (+ c 12)))) 16 4 31))
+         (lo (byte bs (+ e 6))))
+    (verdict "Mach-O baseline" (oa/audit-macho lf bs) 0)
+    (verdict "Mach-O N_WEAK_REF" (oa/audit-macho lf (patch-byte bs (+ e 6) (fxor lo 64))) -1)
+    (verdict "Mach-O N_WEAK_DEF" (oa/audit-macho lf (patch-byte bs (+ e 6) (fxor lo 128))) -1)
+    (verdict "Mach-O N_ALT_ENTRY clear" (oa/audit-macho lf (patch-byte bs (+ e 7) 0)) 0)
+    (verdict "Mach-O N_ALT_ENTRY set" (oa/audit-macho lf (patch-byte bs (+ e 7) 2)) 0)))
+
+;; Wasm mutants: a memory64 imported or defined memory is rejected, a defined wasm32 memory stays accepted.
+(def- wasm-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
+  (let* ((i (string-find bs "__linear_memory" 0))
+         (fl (if (and (>= i 0) (= (byte bs (+ i 15)) 2)) (+ i 16) -1))
+         (sec (lambda ((flags i64)) -> str
+                (cat bs (bytes-byte 5) (bytes-byte 3) (bytes-byte 1) (bytes-byte flags) (bytes-byte 1)))))
+    (verdict "Wasm baseline" (oa/audit-wasm lf bs) 0)
+    (verdict "Wasm64 imported memory" (oa/audit-wasm lf (patch-byte bs fl 4)) -1)
+    (verdict "Wasm32 defined memory" (oa/audit-wasm lf (sec 0)) 0)
+    (verdict "Wasm64 defined memory" (oa/audit-wasm lf (sec 4)) -1)))
+
+;; Binary mutation negatives over the freshly built JNI leaf objects in `dir`.
+(def- audit-mutants ((dir str)) -> i64 (!io !fs-ro)
+  (let ((lf (vec "am_jni_s_" (expected-jni-leaf-names)))
+        (stem (cat dir "/am_jni_leaf_s_")))
+    (elf-mutants lf (read-file (cat stem "aarch64-linux.o")))
+    (macho-mutants lf (read-file (cat stem "aarch64-apple-ios.o")))
+    (wasm-mutants lf (read-file (cat stem "wasm32-none.o")))
+    (print "[PASS] JNI object audit mutants: ELF STT_OBJECT/weak, Mach-O weak ref/def, Wasm64 memory rejected")
+    0))
+
+;; Every private prototype in header text `h` must carry AM_JNI_LEAF_HIDDEN.
+(def- hidden-decls ((h str) (names (list str))) -> bool
+  (or (null names)
+      (and (>= (string-find h (cat "\nAM_JNI_LEAF_HIDDEN int64_t " (car names) "(") 0) 0)
+           (hidden-decls h (cdr names)))))
+
+;; GNU objdump can still scan the AArch64 Linux object on a host without llvm-objdump. The 5-target leg stays skipped.
+(def- gnu-regs ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((od (or (oa/find-tool "aarch64-linux-gnu-objdump") (oa/find-tool "objdump") "false"))
+         (r (sys-exec (list od "-d" (cat dir "/am_jni_leaf_s_aarch64-linux.o")) "")))
+    (if (and (= (car r) 0) (s/contains (cadr r) "<am_jni_s_slots>:"))
+      (if (= (car (sys-exec (list "grep" "-Eqw" "[xw](18|28)") (cadr r))) 1)
+        (print "[OK] test_jni_leaf_s (AArch64 GNU disasm: 0 x18/x28)")
+        (error "JNI AArch64 disassembly touches x18/x28")))
+    1))
+
+;; Require `nm -u` to list nothing for the ELF objects of `ts`.
+(def- nm-audit ((nm str) (dir str) (ts (list str))) -> i64 (!io !exec)
+  (cond ((null ts) 0)
+        ((equal (s/trim (run (list nm "-u" (cat dir "/am_jni_leaf_s_" (car ts) ".o")) 0)) "") (nm-audit nm dir (cdr ts)))
+        (t (error (cat "JNI undefined symbol: " (car ts))))))
+
+;; Check the complete private header against each generated header, not one generated file against another.
+;; Returns the skip count of nm and of the AArch64 register audit (llvm-objdump missing).
+(def- plan-audit ((root str) (dir str) (opt str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((src (cat root "/lib/touch/am_jni_leaf_s.aln")) (stem "am_jni_leaf_s") (names (expected-jni-leaf-names))
+         (job (vec src stem (vec "am_jni_s_" names) (list opt))) (specs (oa/target-specs))
+         (h (read-file (cat root "/ext/touch/android/am_jni_leaf_s.h")))
+         (want (oa/protos "am_jni_s_" (s/replace-all h "AM_JNI_LEAF_HIDDEN " ""))))
+    (if (not (and (hidden-decls h names) (s/contains h "AM_TAPE_COMMIT = 3, AM_TAPE_DISCARD = 4 ")))
+      (error "JNI header visibility or tape operation drift"))
+    (sh/mkdir-p dir)
+    (if (or (not (= (len specs) 8)) (not (= (len want) 12)) (not (= (len names) 12))
+            (not (= (oa/run-targets (cat root "/build/alien") job dir specs 0) 0))
+            (oa/header-drift job dir specs want)) (error (cat "JNI object/header audit failed: " opt)))
+    (let* ((nm (oa/find-tool "nm")) (regs (oa/check-a64-regs dir stem))
+           (s-nm (if (null nm) (skip-leg (cat "ELF 0 UND " opt) "nm not found")
+                   (nm-audit nm dir (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "x86-64-linux-android")))))
+      (if (< regs 0) (error (cat "JNI register audit failed: " opt)))
+      (if (= regs 1) (gnu-regs dir))
+      (print (cat "[PASS] JNI " opt ": 8/8, 12 exact hidden prototypes, 0 UND"))
+      (+ regs s-nm))))
+
+;; Static AArch64 image of the audited object and an Alien-S entry, under QEMU. It needs no sysroot: Linux exit(93)
+;; conveys the exact failed row. The digest stands for seven i64 parameters and an i64 result, and the leaf object has
+;; no such mark because it must export only its leaves.
+(def- plan-arm ((root str) (dir str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")) (src (cat dir "/arm.als")) (exe (cat dir "/arm")))
+    (if (or (null qemu) (null lld))
+      (skip-leg (cat "AArch64 QEMU " opt) "needs ld.lld and qemu-aarch64")
+      (progn
+        (write-file src (cat "(extern-leaf am_jni_s_protocol ((op i64) (kind i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)\n"
+                             "(def- check () -> i64\n" (plan-checks (plan-cases) 1 nil) "  (return 0))\n"
+                             "(def jni_plan_start () -> i64 (return (linux-syscall 93 (call-leaf check))))\n"))
+        (run (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
+                   "--allow-syscall" "--allow-extern-leaf" "am_jni_s_protocol:7:gpr" "--file" src "--out-obj" (cat exe ".o")) 0)
+        (run (list lld "-static" "-e" "jni_plan_start" (cat exe ".o") (cat dir "/am_jni_leaf_s_aarch64-linux.o")
+                   "--defsym=xa_leafsig_am_jni_s_protocol_008d749c922c1ad3=am_jni_s_protocol" "-o" exe) 0)
+        (run (list qemu exe) 0)
+        (print (cat "[PASS] JNI protocol " opt ": AArch64 QEMU"))
+        0))))
+
+;; Run a driver executable, or a tool around it, to its success line.
+(def- drive ((cmd (list str)) (what str)) -> i64 (!io !exec)
+  (if (equal (run cmd 0) "JNI_LEAF_OK\n")
+    (progn (print (cat "[PASS] JNI leaf unit + protocol " what)) 0)
+    (error (cat "JNI driver did not finish: " what))))
+
+;; Link the driver to the shipped bridge and the audited object of one level. Run it natively, then in the optional
+;; Valgrind, ASan/UBSan (own binary, with the bridge instrumented) and AArch64 legs; returns the skipped leg count.
+(def- plan-run ((root str) (dir str) (opt str) (cc str) (bridge (list str)) (drv str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((exe (cat dir "/driver")) (san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (vg (sh/which "valgrind"))
+         (args (append bridge (list opt drv (cat dir "/am_jni_leaf_s_" (host-target) ".o") "-lm" "-o"))))
+    (run (cons cc (append args (list exe))) 0)
+    (drive (list exe) (cat opt ": native"))
+    (let ((s-vg (if (null vg) (skip-leg (cat "Valgrind " opt) "valgrind not found")
+                  (drive (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99" "--leak-check=full" exe)) (cat opt ": Valgrind"))))
+          (s-san (if (eq (car san) 'ok)
+                   (progn (run (cons (cdr san) (append args (list (cat exe "-san") "-g") (sp/sanitizer-flags 'asan-ubsan))) 0)
+                          (drive (list (cat exe "-san")) (cat opt ": ASan/UBSan")))
+                   (skip-leg (cat "ASan+UBSan " opt) (cdr san)))))
+      (+ s-vg (+ s-san (plan-arm root dir opt))))))
+
+;; Check offline APIs independently before binding JNI, then exhaustively cross the event/profile/view grid.
+(def- java-probe () -> str
+  (cat "package com.alien.touch;\nimport static com.alien.touch.AmProtocol.*;\n"
+       "final class ProtocolProbe {\n static void check(boolean ok) { if (!ok) throw new AssertionError(); }\n"
+       " public static void main(String[] args) {\n"
+       "  int[] ends = {-1, 0, 1, 2, 3, Integer.MIN_VALUE, Integer.MAX_VALUE};\n"
+       "  for (int p : ends) {\n"
+       "   boolean valid = p >= 0 && p <= 2;\n"
+       "   check(isValidProfile(p) == valid && profileCapMask(p) == (!valid ? 0 : p == 2 ? 63 : 31));\n"
+       "   for (int i = -2; i < 120; ++i) {\n"
+       "    check(isProfileI32Prop(p,i) == (valid && i >= 1 && i <= (p == 0 ? 17 : p == 1 ? 22 : 32)));\n"
+       "    check(isProfileStrProp(p,i) == (valid && i >= 100 && i <= 105 + p*2));\n"
+       "    check(isProfileEventAdmitted(p,i) == (valid && ((i >= 1 && i <= 9) ||\n"
+       "        (p > 0 && i >= 11 && i <= (p == 1 ? 14 : 19)))));\n"
+       "   }\n  }\n  check(!AlienJniBridge.isLoaded());\n  AlienJniBridge.loadLibrary();\n"
+       "  for (int p : ends) for (int k = -1; k <= 14; ++k) for (int e = -1; e <= 65; ++e) {\n"
+       "   boolean base = p >= 0 && p <= 2 && k >= 0 && k < (p == 2 ? 13 : 12) &&\n"
+       "       ((e >= 2 && e <= 6) || (p > 0 && (e == 11 || e == 12)) ||\n"
+       "        (p == 2 && ((e >= 15 && e <= 17) || (e == 18 && k == 12))));\n"
+       "   check(isProfileEventBindable(p,k,e) == base);\n"
+       "   boolean strict = base && (p != 1 || (e == 12 ? k == 8 || k == 9 : k != 11 || e != 3 && e != 11));\n"
+       "   if (p == 1) check(isWave3EventBindable(k,e) == strict);\n"
+       "   check(AmProtocol.plan(11,k,p,e,0,0,0) == (!strict ? 0 : p == 1 && e == 12 ? 2 : 1));\n  }\n"
+       (plan-checks (plan-cases) 1 t)
+       "  check(AmProtocol.plan(8,6,0xffffffffL,0x80000000L,0,0xffffffffL,0) == 2);\n"
+       "  check(AmProtocol.plan(12,9,1,0,Long.MIN_VALUE,0,0) == 3);\n"
+       "  System.out.println(\"JNI_PLAN_OK\");\n }\n}\n"))
+
+;; Exercise the actual Java declaration and C entry point, including JNI name and argument order; skips without a
+;; java / javac pair whose JDK ships include/jni.h.
+(def- live-plan ((root str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((path (cat root "/ext/touch/android")) (j (cat path "/src/main/java/com/alien/touch/"))
+         (java (or (oa/find-tool "java") "")) (javac (or (oa/find-tool "javac") ""))
+         (home (if (equal javac "") ""
+                 (sh/dirname (sh/dirname (s/trim (at (sh/exec-cmd (list "readlink" "-f" javac) "") 1))))))
+         (probe (cat dir "/ProtocolProbe.java")))
+    (if (or (equal java "") (equal javac "") (not (sh/file-p (cat home "/include/jni.h"))))
+      (skip-leg "live JNI protocol" "needs java, javac and jni.h")
+      (progn
+        (write-file probe (java-probe))
+        (run (list javac "-Xlint:all" "-Werror" "-h" dir "-d" dir (cat j "AlienJniBridge.java")
+                     (cat j "AmProtocol.java") probe) 0)
+        (run (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-DAM_JNI_PROTOCOL_ONLY"
+                     (cat "-I" home "/include") (cat "-I" home "/include/linux") (cat "-I" root "/ext/touch/core")
+                     "-include" (cat dir "/com_alien_touch_AmProtocol.h") (cat path "/am_jni_bridge.c")
+                     (cat dir "/am_jni_leaf_s_" (host-target) ".o") "-o" (cat dir "/libalien_touch_jni.so")) 0)
+        (let ((r (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" dir
+                                    "com.alien.touch.ProtocolProbe") "")))
+          (if (or (not (= (at r 0) 0)) (not (equal (at r 1) "JNI_PLAN_OK\n")) (s/contains (at r 2) "WARNING"))
+            (error (cat "protocol JVM probe failed: " (at r 1) (at r 2)))))
+        (print "[PASS] AmProtocol offline + live JNI profile, binding, frame, identity and scroll parity")
+        0))))
+
+;; Every production plan mutant must be killed by its own row.
+(def- plan-mutants ((root str) (dir str) (cc str) (bridge (list str)) (drv str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cases (plan-cases)) (obj (cat dir "/bridge.o")))
+    (run (cons cc (append bridge (list "-c" "-o" obj))) 0)
+    (if (not (= (kill-plans cases 1 (read-file (cat root "/lib/touch/am_jni_leaf_s.aln")) root dir (list cc drv obj)) 36))
+      (error "missing JNI mutants"))
+    (print "[PASS] JNI unique-path exact-exit production mutants: 36/36") 0))
+
+;; Object, header and register audits always run; the other legs need a C compiler to link and a supported host, and gate
+;; their optional tools independently. Returns the skipped leg count.
+(def- suite ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((o2 (cat wd "/o2"))
+         (os (cat wd "/os"))
+         (drv (cat wd "/driver.o"))
+         (tgt (host-target))
+         (clang (oa/find-tool "clang")) (gcc (oa/find-tool "gcc")) (cc (or clang gcc ""))
+         (bridge (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM" "-DAM_JNI_PROTOCOL_ONLY"
+                       (cat "-I" root "/ext/touch/core") (cat root "/ext/touch/android/am_jni_bridge.c")))
+         (s-audit (+ (plan-audit root o2 "-O2") (plan-audit root os "-Os"))))
+    (audit-mutants o2)
+    (if (or (equal cc "") (equal tgt ""))
+      (+ s-audit (skip-leg "host runtime" "needs a supported Linux host and clang or gcc"))
+      (progn
+        (run (list (cat root "/build/alien") "--no-macro-cache" "--target" tgt "--lib-dir" (cat root "/lib") "--lib-dir"
+                   (cat root "/tests/touch/leaf_s") "--strict-types" "--caps" "ffi,io" "-O2" "--file"
+                   (cat root "/tests/touch/leaf_s/helpers/jni_leaf_driver.aln") "--out-obj" drv) 0)
+        (let* ((s-o2 (plan-run root o2 "-O2" cc bridge drv)) (s-os (plan-run root os "-Os" cc bridge drv)))
+          (plan-mutants root o2 cc bridge drv)
+          (let ((hdr (cat o2 "/am_jni_leaf_s_" tgt ".h")))
+            (+ s-audit s-o2 s-os (live-plan root o2 cc) (check-shared cc root wd (cat o2 "/am_jni_leaf_s_" tgt ".o"))
+               (if (null clang) (skip-leg "Clang ABI" "clang not found") (check-headers clang root hdr))
+               (if (null gcc) (skip-leg "GCC ABI" "gcc not found") (check-headers gcc root hdr)))))))))
+
+;; Run every leg in a temporary directory. A failed check raises.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (find-root-up (sh/cwd)))
-         (alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "lib/touch/am_jni_leaf_s.aln"))
-         (nm (find-tool "nm"))
-         (specs (list (vec "x86-64-linux" nil 62)
-                      (vec "aarch64-linux" nil 183)
-                      (vec "aarch64-linux-android" (list "--android-api" "28") 183)
-                      (vec "x86-64-linux-android" (list "--android-api" "28") 62))))
-    (if (null nm) (print "[SKIP] test_jni_leaf_s (ELF 0 UND): nm not found"))
+  (let ((root (find-root-up (sh/cwd))))
     (sh/with-temp-dir "am-jni-leaf-s"
       (lambda ((tmp str)) -> i64
-        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (hdr (sh/path-join wd "am_jni_leaf_s_emit.h"))
-               (plan (protocol-suite root wd))
-               (s1 (run-target-specs alien src wd hdr nm specs t plan))
-               (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
-          (cond
-            ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
-            ((fx= (fx+ s1 (fx+ s2 s3)) 0)
-             (progn (print "[PASS] test_jni_leaf_s (16 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
-                    (print "TOUCH_JNI_LEAF_S_OK") 0))
-            (t (progn (print "PASSED-WITH-SKIPS test_jni_leaf_s (all executed checks passed; see [SKIP] lines above)")
-                      (print "TOUCH_JNI_LEAF_S_OK") 0))))))))
+        (let ((skips (suite root (sh/abs-path tmp))))
+          (print (if (= skips 0) "[PASS] test_jni_leaf_s" "[PASSED-WITH-SKIPS] test_jni_leaf_s"))
+          (print "TOUCH_JNI_LEAF_S_OK") 0)))))

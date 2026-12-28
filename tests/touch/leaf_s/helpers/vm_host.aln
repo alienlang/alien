@@ -1,0 +1,59 @@
+;;; Native C-ABI calls and guard-page boundaries for the Typed Alien-S VM test cases.
+(extern-c verify "am_vm_s_verify" ((h c-ptr) (hn i64) (b c-ptr) (n i64)) -> i64)
+(extern-c consts "am_vm_s_consts" ((b c-ptr) (n i64) (strings i64)) -> i64)
+(extern-c base-module "vm_base_module" ((img c-ptr) (n i64)) -> i64)
+(extern-c vm-run "am_vm_s_run" ((body c-ptr) (bn i64) (nf i64) (consts c-ptr) (cn i64)
+                                 (regs c-ptr) (rn i64) (st c-ptr) (sn i64) (work c-ptr) (wn i64)) -> i64)
+(extern-c cases "vm_cases" ((img c-ptr) (ni i64) (head c-ptr) (nh i64) (data c-ptr) (nd i64)
+                            (iters i64) (step i64)) -> i64)
+(extern-c page-size "getpagesize" () -> i32)
+(extern-c map-guard "mmap" ((p c-ptr) (n u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c quit "exit" ((status i32)) -> void)
+
+;; Exercise malformed pointer/length pairs directly at the C boundary, before the differential checks. The
+;; header and body end exactly at their guard pages, so reading past either one faults instead of finding
+;; scratch room. img stays plain generator scratch, since the cases copy exact spans onto the guards.
+(def- raw-cases ((img int) (head int) (data int) (room i64)) -> i64 !ffi
+  (let ((h (ffi-ptr-add head (- room 48))) (b (ffi-ptr-add data (- room 100))) (lo -9223372036854775808)
+        (st (ffi-ptr-add img 64)) (wk (ffi-ptr-add img 128)))
+    (base-module img 148)
+    (ffi-memcpy h img 48) (ffi-memcpy b (ffi-ptr-add img 48) 100)
+    (let ((r (cond ((not (= (verify 0 48 b 100) -22)) 2)
+                   ((not (= (verify h 48 0 100) -22)) 3)
+                   ((not (= (verify h 47 b 100) -22)) 4)
+                   ((not (= (verify h 49 b 100) -22)) 5)
+                   ((not (= (verify h 48 b 101) -22)) 6)
+                   ((not (= (verify h 48 b 96) -22)) 7)
+                   ((or (not (= (verify h lo b 100) -22)) (not (= (verify h 48 b lo) -22))) 8)
+                   ((not (= (consts 0 0 0) -22)) 120)
+                   ((or (not (= (consts h lo 0) -22)) (not (= (consts h -12 0) -22))) 123)
+                   (t 0))))
+      (if (not (= r 0)) r
+        (progn
+          ;; The VM refuses a NULL span. Without fuel it would otherwise stop with -5 before it reads one.
+          (ffi-memset img 0 256)
+          (cond ((not (= (vm-run img 16 1 img 0 b 8 st 48 wk 8) -5)) 144)
+                ((not (= (vm-run 0 16 1 img 0 b 8 st 48 wk 8) -1)) 140)
+                ((not (= (vm-run img 16 1 0 8 b 8 st 48 wk 8) -1)) 141)
+                ((not (= (vm-run img 16 1 img 0 0 8 st 48 wk 8) -1)) 142)
+                ((not (= (vm-run img 16 1 img 0 b 8 0 48 wk 8) -1)) 143)
+                ((not (= (vm-run img 16 1 img 0 b 8 st 48 0 8) -1)) 145)
+                (t 0)))))))
+
+;; Two writable spans between inaccessible pages. The case driver varies the alignment and exposed edge.
+(def main () -> i64 (!ffi !io)
+  (let* ((args (cdr (sys-argv))) (p (page-size)) (room 4194304) (stride (+ room (* 2 p)))
+         (n (+ stride stride)) (map (map-guard 0 n 0 34 -1 0))
+         (h (ffi-ptr-add map p)) (b (ffi-ptr-add h stride)) (img (ffi-alloc-buf room)))
+    ;; The raw AArch64 syscall returns a negative errno rather than -1, so any negative result fails.
+    (if (or (< (protect h room 3) 0) (< (protect b room 3) 0)) (error "VM guard mapping failed"))
+    (let* ((raw (raw-cases img h b room))
+           (rc (if (= raw 0) (cases img room h room b room
+                                    (if (null args) 20000 (string-to-number (car args)))
+                                    (if (null (cdr args)) 3 (string-to-number (cadr args)))) raw)))
+      (ffi-free-buf img room) (unmap map n)
+      (print (if (= rc 0) "[PASS] vm_leaf_s parity" (cat "VM LEAF FAIL " (str rc))))
+      (quit rc)
+      rc)))

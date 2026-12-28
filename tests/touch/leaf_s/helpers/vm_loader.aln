@@ -1,0 +1,74 @@
+;;; Reseal directed edits of a live AMBC fixture and pass them to the production C loader.
+(extern-c verify "am_bc_verify" ((p c-ptr) (n u64) (policy u32) (scratch c-ptr) (view c-ptr)) -> i32)
+(extern-c alloc "malloc" ((n u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+
+;; Keep the descriptor but replace all other sections with three zero-constant functions.
+(def- without-strings ((b str) (desc i64)) -> str
+  (let ((dl (bytes-u32-at b (- desc 4))))
+    (if (> (+ desc dl) (- (len b) 32)) (error "invalid fixture descriptor"))
+    (cat (sub b 0 24) (bytes-u64 0) (bytes-u32 3) (bytes-u32 131073) (bytes-u32 4294967295) (bytes-u32 3) (bytes-u32 0)
+         (bytes-u32 0) (bytes-u32 1) (bytes-u32 65536)
+         (bytes-u32 1) (bytes-u32 2) (bytes-u32 131074)
+         (bytes-u32 2) (bytes-u32 3) (bytes-u32 65537)
+         (bytes-u32 25) (bytes-u32 25) (bytes-u32 25) (sub b (- desc 4) (+ desc dl)) (sub b 0 32))))
+
+;; Table rows: diagnostic ID, section edit, offset/width, then the actual prefix with the old digest removed.
+(def- rows ((b str)) -> (list (tuple i64 i64 i64 str str))
+  (let* ((entries (+ 52 (* (bytes-u32-at b 24) 12))) (pool-at (- entries 4))
+         (fixed (+ entries (* (bytes-u32-at b 28) 8) (* (fxand (bytes-u32-at b 32) 65535) 12) (* (bytes-u32-at b 44) 4) 4))
+         (end (- (len b) 32)) (pool (bytes-u32-at b pool-at)) (desc (+ fixed (fxand (+ pool 3) -4))))
+    (if (or (= pool 0) (> desc end)) (error "counter fixture lost its string pool or descriptor"))
+    (let ((short (without-strings b desc)))
+      (list (vec 40 0 0 "" b)
+            (vec 41 -22 24 (bytes-u32 65536) b) (vec 42 -22 28 (bytes-u32 65536) b)
+            (vec 43 -22 32 (sub (bytes-u32 4096) 0 2) b) (vec 44 -22 44 (bytes-u32 524288) b)
+            (vec 45 -22 0 "" (sub b 0 80)) (vec 46 -22 0 "" (sub b 0 (+ fixed 31)))
+            (vec 47 -22 0 "" (sub b 0 (+ fixed 32)))
+            (vec 50 -22 pool-at (bytes-u32 2097152) b) (vec 51 -22 pool-at (bytes-u32 (+ (- end fixed) 4)) b)
+            (vec 52 -22 pool-at (bytes-u32 4294967295) b) (vec 53 0 0 "" short)
+            (vec 54 -22 48 (bytes-u32 4294967295) short)))))
+
+;; Update the size and reseal independently of the C loader's SHA-256 implementation.
+(def- reseal ((r (tuple i64 i64 i64 str str))) -> str
+  (let* ((off (at r 2)) (patch (at r 3)) (base (at r 4)) (n (len base))
+         (edit (cat (sub base 0 off) patch (sub base (+ off (len patch)) (- n 32))))
+         (body (cat (sub edit 0 8) (bytes-u32 n) (sub edit 12 (len edit)))))
+    (cat body (sha256 body))))
+
+;; Each input ends at the guard or the end of an exact-size ASan allocation. Mutants only run their own case.
+(def- run ((rs (list (tuple i64 i64 i64 str str))) (map int) (scratch int) (view int) (only i64)) -> i64 (!io !ffi)
+  (if (null rs) 0
+    (let* ((r (car rs)) (id (at r 0)))
+      (if (and (not (= only 0)) (not (= only id))) (run (cdr rs) map scratch view only)
+        (let* ((b (reseal r)) (n (len b)) (p (if (= map 0) (alloc n) (ffi-ptr-add map (- 1048576 n)))))
+          (if (ffi-ptr-null? p) (error "AMBC allocation failed"))
+          (ffi-write-bytes p n b)
+          ;; Poison the scratch bitmap and the view each call, so the loader cannot lean on zeroed buffers
+          ;; or on what an earlier fixture left behind.
+          (ffi-memset scratch 165 262144) (ffi-memset view 165 112)
+          (if (not (= only 0)) (print (cat "VM LOAD CASE " (str id))))
+          (let ((got (verify p n 4294967295 scratch view)))
+            (if (= map 0) (free p))
+            (if (= got (at r 1)) (run (cdr rs) map scratch view only)
+              (progn (print (cat "VM LOAD FAIL " (str id))) id))))))))
+
+;; Heap runs let ASan observe production C accesses, so scratch and view come from malloc at their exact
+;; pinned sizes (AM_BC_VERIFY_SCRATCH and sizeof(AmBcView)) rather than from a slab with room around them.
+;; Ordinary runs retain the large inaccessible tail for the input.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (b (read-file (car args))) (mode (cadr args))
+         (only (if (equal mode "heap") 0 (string-to-number mode)))
+         (map (if (equal mode "heap") 0 (mmap 0 9437184 0 34 -1 0)))
+         (scratch (alloc 262144)) (view (alloc 112)))
+    (if (or (ffi-ptr-null? scratch) (ffi-ptr-null? view)) (error "AMBC loader buffer allocation failed"))
+    (if (or (< (len b) 80) (>= (len b) 1048576)) (error "invalid AMBC fixture size"))
+    (if (and (not (= map 0)) (not (= (mprotect map 1048576 3) 0))) (error "AMBC guard mapping failed"))
+    (let ((rc (run (rows b) map scratch view only)))
+      (if (not (= map 0)) (munmap map 9437184))
+      (free scratch) (free view)
+      (if (= rc 0) (print "[PASS] am_vm loader bounds"))
+      rc)))
