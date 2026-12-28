@@ -269,17 +269,17 @@
                        (if (fx> n mx) n mx) ex (i64-vec-set ks i -1)))
           (rank-load (cdr xs) (fx+ i 1) j desc nf ord s0 l mx (and ex (not (fx= c 3)))
                      (i64-vec-set ks i (cond ((fx= c 0) (if nf 0 (rank-max))) (desc (fx- (fx- (rank-max) 1) r)) (t (fx+ r 1)))))))))
-  ;; Replaces the low b bits of every rank by its position, so one word sorts stably. ks[n] gets the bits in which ranks
-  ;; differ from the first one, k0, and ks[n+1] whether the words already ascend.
-  (def- (rank-pack a) ((vs (vec a)) (i i64) (n i64) (j i64) (l i64) (b i64) (desc bool) (ord (fn (a i64) (values i64 i64 str)))
+  ;; Clears the rank's position bits with a shared mask, then inserts the input position for stable sorting.
+  ;; ks[n] records differences from the first rank, and ks[n+1] records whether the words already ascend.
+  (def- (rank-pack a) ((vs (vec a)) (i i64) (n i64) (j i64) (l i64) (mask i64) (desc bool) (ord (fn (a i64) (values i64 i64 str)))
                        (k0 i64) (prev i64) (diff i64) (up bool) (ks !i64-vec)) -> !i64-vec
     (if (fx>= i n) (i64-vec-set (i64-vec-set ks n diff) (fx+ n 1) (if up 1 0))
       (let* ((k (i64-vec-ref ks i))
              (r (if (fx>= k 0) k
                   (bind (_c _r s) (funcall ord (vec-ref vs i) j)
                     (let ((tr (text-rank s l))) (if desc (fx- (rank-max) tr) tr)))))
-             (p (fxor (fxshl (fxshr r b) b) i)))
-        (rank-pack vs (fx+ i 1) n j l b desc ord (if (fx= i 0) r k0) p (if (fx= i 0) 0 (fxor diff (fxxor r k0))) (and up (fx> p prev))
+             (p (fxor (fxand r mask) i)))
+        (rank-pack vs (fx+ i 1) n j l mask desc ord (if (fx= i 0) r k0) p (if (fx= i 0) 0 (fxor diff (fxxor r k0))) (and up (fx> p prev))
                    (i64-vec-set ks i p)))))
   ;; Occurrences of each byte at shift sh.
   (def- radix-count ((src &i64-vec) (i i64) (n i64) (sh i64) (cnt !i64-vec)) -> !i64-vec
@@ -302,18 +302,19 @@
       ((fx= (fxand (fxshr diff sh) 255) 0) (radix-words a b n (fx+ sh 8) diff))
       (t (let (((d !i64-vec) (radix-move a 0 n sh (radix-starts 0 0 (radix-count a 0 n sh (i64-vec-make 256 0))) b)))
            (radix-words d a n (fx+ sh 8) diff)))))
-  ;; Elements of the words ps[..i] that share the bits r from sh up onto acc, and the index below them.
-  (def- (rank-group a) ((ps i64-vec) (vs (vec a)) (i i64) (b i64) (sh i64) (r i64) (acc (list a))) -> (values (list a) i64)
+  ;; Prepends the group of words matching r above bit sh, recovering positions with mask.
+  ;; Returns the group and the index immediately below it.
+  (def- (rank-group a) ((ps i64-vec) (vs (vec a)) (i i64) (mask i64) (sh i64) (r i64) (acc (list a))) -> (values (list a) i64)
     (if (or (fx< i 0) (not (fx= (fxshr (i64-vec-ref ps i) sh) r))) (values acc i)
-      (rank-group ps vs (fx- i 1) b sh r (cons (vec-ref vs (fxand (i64-vec-ref ps i) (fx- (fxshl 1 b) 1))) acc))))
+      (rank-group ps vs (fx- i 1) mask sh r (cons (vec-ref vs (fxand (i64-vec-ref ps i) mask)) acc))))
   ;; Elements of the n sorted words ps[..i] onto acc, each group of words equal from bit sh up sorted on its own. A
   ;; group with most of the elements costs two more levels, so ranks that hardly divide them give way to comparisons.
-  (def- (rank-emit a) ((ps i64-vec) (vs (vec a)) (i i64) (n i64) (b i64) (sh i64) (keys (list SortKey)) (ord (fn (a i64) (values i64 i64 str)))
+  (def- (rank-emit a) ((ps i64-vec) (vs (vec a)) (i i64) (n i64) (mask i64) (sh i64) (keys (list SortKey)) (ord (fn (a i64) (values i64 i64 str)))
                        (cmp (fn (a a) i64)) (lv i64) (acc (list a))) -> (list a)
     (if (fx< i 0) acc
-      (bind (xs j) (rank-group ps vs i b sh (fxshr (i64-vec-ref ps i) sh) nil)
+      (bind (xs j) (rank-group ps vs i mask sh (fxshr (i64-vec-ref ps i) sh) nil)
         (let ((m (fx- i j)))
-          (rank-emit ps vs j n b sh keys ord cmp lv
+          (rank-emit ps vs j n mask sh keys ord cmp lv
                      (if (fx= m 1) (cons (car xs) acc)
                        (rev-append (reverse (merge-run xs m cmp (car xs) (cdr xs) 1 0 keys ord (cond ((fx= m n) 0) ((fx> (fxshl m 1) n) (fx- lv 2)) (t lv)))) acc)))))))
   ;; Stable sort of n elements by ranks of the first key: NULLs, numbers and texts map to integers in key order, a radix
@@ -324,15 +325,15 @@
       -> (list a)
     (match (car keys)
       ((SortKey j desc nf)
-       (let* ((b (fx- 64 (i64-clz n))) (vs (apply vec xs))
+       (let* ((b (fx- 64 (i64-clz n))) (mask (fx- (fxshl 1 b) 1)) (vs (apply vec xs))
               ((ks !i64-vec) (rank-load xs 0 j desc nf ord "" -1 -1 t (i64-vec-make (fx+ n 2) 0)))
               (l (i64-vec-ref ks n)) (ex (i64-vec-ref ks (fx+ n 1)))
-              ((ps !i64-vec) (rank-pack vs 0 n j l b desc ord 0 -1 0 t ks))
+              ((ps !i64-vec) (rank-pack vs 0 n j l (fxxor mask -1) desc ord 0 -1 0 t ks))
               (diff (i64-vec-ref ps n)) (up (fx= (i64-vec-ref ps (fx+ n 1)) 1))
               (top (fx- (if (fx< n 1024) 40 32) (i64-clz diff))) (sh (if (or up (fx< top b)) b top)))
          (cond
            ((or (fx= ex 0) (not (fx= diff 0)))
-            (rank-emit (if up ps (radix-words ps (i64-vec-make n 0) n sh diff)) vs (fx- n 1) n b sh keys ord cmp (fx- lv 1) nil))
+            (rank-emit (if up ps (radix-words ps (i64-vec-make n 0) n sh diff)) vs (fx- n 1) n mask sh keys ord cmp (fx- lv 1) nil))
            ((null (cdr keys)) xs)
            (t (rank-sort xs n (cdr keys) ord cmp lv)))))))
   ;; Ascending sort keys i..n-1 with NULLs first.
