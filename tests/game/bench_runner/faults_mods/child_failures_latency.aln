@@ -1,0 +1,35 @@
+;;; tests/game/bench_runner/faults_mods/child_failures_latency.aln -- G4B latencies and counts that contradict each
+;;; other, for test_games_bench_runner.aln.
+
+(module bench_runner.faults_mods.child_failures_latency
+  (export latency-faults)
+  (import bench_runner.support :only (swaps))
+  (import bench_runner.checkout :only (g4-json))
+  (import bench_runner.faults_mods.child_failures_check :only (Fault make-fault))
+
+  ;; g4-json with other fractions of edits applied within 16.67 and 25 ms and other latencies.
+  (def- g4-late ((f16 str) (f25 str) (p95 str) (p99 str) (top str)) -> str
+    (swaps (g4-json)
+      (list (cons "\"applied_fraction_16_67ms_all_submitted\": 1,"
+                  (cat "\"applied_fraction_16_67ms_all_submitted\": " f16 ","))
+            (cons "\"applied_fraction_25ms_all_submitted\": 1,"
+                  (cat "\"applied_fraction_25ms_all_submitted\": " f25 ","))
+            (cons "\"p95_ms\": 2.5" (cat "\"p95_ms\": " p95)) (cons "\"p99_ms\": 3.5" (cat "\"p99_ms\": " p99))
+            (cons "\"max_applied_ms\": 4.5" (cat "\"max_applied_ms\": " top)))))
+
+  ;; Latencies and counts that contradict each other.
+  (def latency-faults () -> (list Fault)
+    (list (make-fault "g4.json" "" (g4-late "0.9" "0.95" "30" "35" "40") "G4B p95_ms is over 25 ms")
+          (make-fault "g4.json" "" (g4-late "0.9" "0.94" "20" "30" "40") "G4B p95_ms is under 25 ms")
+          (make-fault "g4.json" "" (g4-late "1" "1" "2.5" "3.5" "20") "G4B max_applied_ms is over 16.67 ms")
+          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "4.5") "G4B max_applied_ms is under 16.67 ms")
+          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "30") "G4B max_applied_ms is over 25 ms")
+          (make-fault "g4.json" "" (g4-late "0.99" "0.99" "2.5" "3.5" "20") "G4B max_applied_ms is under 25 ms")
+          (make-fault "g4.json" "" (g4-late "1" "1" "4" "3.5" "4.5") "invalid G4B latency percentile order")
+          (make-fault "g4.json" "\"p50_ms\": 1.5" "\"p50_ms\": \"not-reached (> 250 ms)\"" "G4B p50_ms must be a number")
+          (make-fault "g4.json" "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.502"
+                      "G4B livec_compile_p50_ms exceeds p50_ms")
+          (make-fault "g4.json" ""
+            (swaps (g4-json) (list (cons "\"applied_within_250ms\": 100" "\"applied_within_250ms\": 99.5")
+                                   (cons "\"never_applied_count\": 0" "\"never_applied_count\": 0.5")))
+            "G4B invalid applied_within_250ms: 99.5"))))

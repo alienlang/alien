@@ -1,0 +1,31 @@
+;;; tests/game/e2e_mods/e2e_agdl_slab_decode_fixtures.aln -- Node imports, module import checks and AGDL frame builders
+;;; for the decode script.
+
+(module e2e_mods.e2e_agdl_slab_decode_fixtures
+  (export fixtures-js)
+
+  ;; Import the renderers, check that they only need v7 exports, and define mkFrame, tri and noopCtx.
+  (def fixtures-js () -> str
+    (cat
+      "import assert from 'node:assert/strict';\n"
+      "import { readFileSync } from 'node:fs';\n"
+      "import { webCore } from './ext/game/web/game_share.mjs';\n"
+      "import { AlienCompositeRenderer, AlienWebGL2Renderer, renderAgdlToCanvas2D } from './ext/game/web/game_render_gl.mjs';\n"
+      "assert.ok(webCore);\n"
+      "// Partial PWA upgrade safety: render/audio modules only import pre-existing v7 game_share exports.\n"
+      "const v7Exports = new Set(['agdlRecBytes', 'rgbaCss', 'webCore']);\n"
+      "for (const fp of ['./ext/game/web/game_render_gl.mjs', './ext/game/web/game_audio.mjs']) {\n"
+      "  const m = readFileSync(fp, 'utf8').match(/import\\s*\\{([^}]+)\\}\\s*from\\s*'\\.\\/game_share\\.mjs'/);\n"
+      "  assert.ok(m, fp + ' must import from game_share.mjs');\n"
+      "  for (const name of m[1].split(',').map((s) => s.trim()).filter(Boolean)) assert.ok(v7Exports.has(name), fp + ' imported non-v7 symbol ' + name);\n"
+      "}\n"
+      "const F = (v) => ['f', v], U = (v) => ['u', v >>> 0];\n"
+      "const mkFrame = (list, cc) => {\n"
+      "  const parts = list.map(([op, a, b, ws]) => { const d = new DataView(new ArrayBuffer(4 + ws.length * 4)); d.setUint32(0, (op | (a << 8) | (b << 16)) >>> 0, true); ws.forEach(([t, v], i) => (t === 'f' ? d.setFloat32(4 + i * 4, v, true) : d.setUint32(4 + i * 4, v, true))); return new Uint8Array(d.buffer); });\n"
+      "  const total = 40 + parts.reduce((s, p) => s + p.length, 0), bytes = new Uint8Array(total), dv = new DataView(bytes.buffer), offs = [];\n"
+      "  dv.setUint32(0, 0x4c444741, true); dv.setUint16(4, 1, true); dv.setUint32(8, list.length, true); dv.setUint32(12, total, true); dv.setUint32(16, 360, true); dv.setUint32(20, 640, true);\n"
+      "  let o = 40; for (const p of parts) { offs.push(o); bytes.set(p, o); o += p.length; }\n"
+      "  return { frame: { dv, bytes, cmdCount: cc ?? list.length, totalBytes: total, vw: 360, vh: 640, tick: 1, commitSeq: 1 }, offs };\n"
+      "};\n"
+      "const tri = (a, z, x0, col, y = 0) => [5, a, z, [F(x0), F(y), F(x0 + 10), F(y), F(x0), F(y + 10), U(col)]];\n"
+      "const noopCtx = () => new Proxy({}, { get: (t, k) => (k in t ? t[k] : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } });\n")))

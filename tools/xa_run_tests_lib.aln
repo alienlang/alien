@@ -2518,7 +2518,20 @@
       "tests/media/wasm_parity/transport_mods/policy_fixtures.aln"
       "tests/media/wasm_parity/transport_mods/policy_routing.aln"
       "tests/media/wasm_parity/transport_mods/policy_versions.aln"
-      "tests/media/wasm_parity/units.aln"))
+      "tests/media/wasm_parity/units.aln"
+      "tests/game/bench_runner/faults_mods/child_failures_check.aln"
+      "tests/game/bench_runner/faults_mods/child_failures_latency.aln"
+      "tests/game/bench_runner/faults_mods/child_failures_output.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_decode_canvas.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_decode_fixtures.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_decode_run.aln"
+      "tests/game/e2e_mods/e2e_agdl_slab_decode_webgl.aln"
+      "tests/game/jni_lifecycle_mods/boot_and_step_boot.aln"
+      "tests/game/jni_lifecycle_mods/boot_and_step_bounds.aln"
+      "tests/game/jni_lifecycle_mods/boot_and_step_faults.aln"
+      "tests/game/v10_wasm_simd/self_test_mods/frame_cases_activity.aln"
+      "tests/game/v10_wasm_simd/self_test_mods/frame_cases_f64x2.aln"
+      "tests/game/v10_wasm_simd/self_test_mods/frame_cases_module.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

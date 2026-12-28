@@ -1,0 +1,33 @@
+;;; tests/game/e2e_mods/e2e_agdl_slab_decode_canvas.aln -- Canvas2D slab size, depth batch order and frame size limits
+;;; for the decode script.
+
+(module e2e_mods.e2e_agdl_slab_decode_canvas
+  (export canvas-order-js)
+
+  ;; Check the Canvas2D slab size, then the draw order of short, long, largest valid and oversized frames.
+  (def canvas-order-js () -> str
+    (cat
+      "// First Canvas2D call aliasing webCore Wasm memory before scratch alloc must not detach dv, and must allocate only the 263 KiB C2D slab.\n"
+      "if (webCore) {\n"
+      "  const { frame: cf } = mkFrame([[1, 0, 0, [U(0x000000ff)]], tri(0, 100, 1, 0xffffffff), tri(0, 300, 2, 0xffffffff)]);\n"
+      "  new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes).set(cf.bytes);\n"
+      "  const adv = new DataView(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes);\n"
+      "  renderAgdlToCanvas2D(noopCtx(), { ...cf, dv: adv, bytes: new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, cf.totalBytes) });\n"
+      "  assert.ok(webCore.ex.memory.buffer.byteLength <= 1572864, 'Canvas2D-only path must not reserve the 2.3 MiB WebGL2 slab: ' + webCore.ex.memory.buffer.byteLength);\n"
+      "}\n"
+      "// Canvas2D order: opaque z16 > 0 batches sort far-to-near (stable, both <=64 insertion & >64 radix); NaN keeps batch open; others flush.\n"
+      "const { frame: zf } = mkFrame([[1, 0, 0, [U(0x000000ff)]], tri(0, 100, 1, 0xffffffff), tri(0, 300, 2, 0xffffffff),\n"
+      "  tri(0, 200, NaN, 0xffffffff), tri(0, 300, 3, 0xffffffff), tri(0, 50, 4, 0xffffff80), tri(0, 900, 5, 0xffffffff), tri(1, 10, 6, 0xffffffff)]);\n"
+      "const drawOrder = (f) => { const xs = []; const ctx = new Proxy({}, { get: (t, k) => (k in t ? t[k] : k === 'moveTo' ? (x) => xs.push(x) : () => ({ addColorStop() {} })), set: (t, k, v) => { t[k] = v; return true; } }); renderAgdlToCanvas2D(ctx, f); return xs; };\n"
+      "assert.deepEqual(drawOrder(zf), [2, 3, 1, 4, 5, 6], 'Canvas2D depth batch order (<=64)');\n"
+      "assert.deepEqual(drawOrder({ ...zf, cmdCount: 3 }), [2, 1], 'Canvas2D cmdCount-limited order');\n"
+      "const big80 = []; for (let i = 0; i < 80; i++) big80.push(tri(0, ((i * 7) % 19) + 1, i, 0xffffffff));\n"
+      "const exp80 = big80.map((_, i) => i).sort((a, b) => (((b * 7) % 19) - ((a * 7) % 19)) || (a - b));\n"
+      "assert.deepEqual(drawOrder(mkFrame(big80).frame), exp80, 'Canvas2D depth batch order (>64 radix)');\n"
+      "// The largest valid frame (128 KiB, 4094 depth triangles) draws completely and in order; a longer one draws nothing.\n"
+      "for (const [N, drawn] of [[4094, 4094], [130000, 0]]) { const tot = 40 + N * 32, b = new Uint8Array(tot), d = new DataView(b.buffer);\n"
+      "  for (let i = 0, o = 40; i < N; i++, o += 32) { d.setUint32(o, (5 | (((i & 255) + 1) << 16)) >>> 0, true); d.setFloat32(o + 4, i, true); d.setUint32(o + 28, 0xffffffff, true); }\n"
+      "  const xs = drawOrder({ dv: d, bytes: b, cmdCount: N, totalBytes: tot, vw: 360, vh: 640, tick: 1, commitSeq: 2 });\n"
+      "  assert.equal(xs.length, drawn);\n"
+      "  for (let i = 1; i < xs.length; i++) assert.ok((xs[i] & 255) < (xs[i - 1] & 255) || ((xs[i] & 255) === (xs[i - 1] & 255) && xs[i] > xs[i - 1]), 'depth order at ' + i);\n"
+      "}\n")))

@@ -1,0 +1,61 @@
+;;; tests/game/v10_wasm_simd/self_test_mods/frame_cases_activity.aln -- Frame globals, helper calls and prologue offsets
+;;; of the hand-made module.
+
+(module v10_wasm_simd.self_test_mods.frame_cases_activity
+  (import v10_wasm_simd.support :only (chk chk-eq-i sort-i64))
+  (import v10_wasm_simd.parser :only (WasmBody-bytes WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder :only (DecBody-call-sites DecBody-global-gets DecBody-global-sets
+                                       DecBody-simd-offs decode-func-body-full
+                                       get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod OffIdx-idx
+                                       OffIdx-off))
+  (import v10_wasm_simd.frames :only (FrameAct-fg-gets FrameAct-fg-sets FrameAct-min-pro-off FrameAct-pro-offs
+                                      get-called-frame-helpers get-frame-activity get-frame-global-indices))
+  (import v10_wasm_simd.self_test_mods.frame_cases_f64x2 :only (check-f64x2-classes))
+  (import v10_wasm_simd.self_test_mods.frame_cases_module :only (frame-module))
+  (export self-test-decoder-frame)
+
+  ;; Self-test group 3 & 4: f64x2 classification + synthetic 1-import frame-global/activity unit test.
+  (def self-test-decoder-frame () -> bool
+    (let* ((_ (check-f64x2-classes))
+           (synth-mod (frame-module))
+           (sc (get-named-body-info synth-mod "caller_fn"))
+           (sfg (get-frame-global-indices (NamedBody-mod sc)))
+           (sc-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body sc))))
+           (sc-fr (get-frame-activity (NamedBody-mod sc) sc-dec sfg))
+           (si (get-named-body-info synth-mod "inline_pro_fn"))
+           (si-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body si))))
+           (si-fr (get-frame-activity (NamedBody-mod si) si-dec sfg)))
+      (chk-eq-i (WasmMod-imported-funcs (NamedBody-mod sc)) 1 "synth 1 import")
+      (chk-eq-i (NamedBody-fidx sc) 3 "caller_fn fidx 3")
+      (chk (equal (sort-i64 (map-keys sfg) nil) (list 2 3)) "frame globals [2, 3] excluding __wasm_epi1 $mvn")
+      (chk (equal (get-called-frame-helpers (NamedBody-mod sc) sc-dec) (list "__wasm_pro")) "called frame helpers")
+      (chk (and (fx= (len (DecBody-call-sites sc-dec)) 2)
+                (fx= (OffIdx-off (car (DecBody-call-sites sc-dec))) 1)
+                (fx= (OffIdx-idx (car (DecBody-call-sites sc-dec))) 1)
+                (fx= (OffIdx-off (car (cdr (DecBody-call-sites sc-dec)))) 13)
+                (fx= (OffIdx-idx (car (cdr (DecBody-call-sites sc-dec)))) 0)) "callSites exact")
+      (chk (and (fx= (len (DecBody-global-gets sc-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-gets sc-dec))) 9)
+                (fx= (OffIdx-idx (car (DecBody-global-gets sc-dec))) 3)
+                (fx= (len (DecBody-global-sets sc-dec)) 2)
+                (fx= (OffIdx-off (car (DecBody-global-sets sc-dec))) 7)
+                (fx= (OffIdx-idx (car (DecBody-global-sets sc-dec))) 4)
+                (fx= (OffIdx-off (car (cdr (DecBody-global-sets sc-dec)))) 11)
+                (fx= (OffIdx-idx (car (cdr (DecBody-global-sets sc-dec)))) 3)) "globalGets/globalSets exact")
+      (chk (and (fx= (len (FrameAct-pro-offs sc-fr)) 1) (fx= (car (FrameAct-pro-offs sc-fr)) 1)
+                (fx= (len (FrameAct-fg-gets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-gets sc-fr))) 9)
+                (fx= (len (FrameAct-fg-sets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets sc-fr))) 11)
+                (fx= (FrameAct-min-pro-off sc-fr) 1)
+                (fx< (FrameAct-min-pro-off sc-fr) (fx- (car (get (DecBody-simd-offs sc-dec) 73)) 1)))
+           "caller_fn outlined prologue before f64x2.lt")
+      (chk (null (get-called-frame-helpers (NamedBody-mod si) si-dec)) "inline_pro_fn 0 helper calls")
+      (chk (and (fx= (len (DecBody-global-gets si-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-gets si-dec))) 1)
+                (fx= (OffIdx-idx (car (DecBody-global-gets si-dec))) 3)
+                (fx= (len (DecBody-global-sets si-dec)) 1)
+                (fx= (OffIdx-off (car (DecBody-global-sets si-dec))) 3)
+                (fx= (OffIdx-idx (car (DecBody-global-sets si-dec))) 3)) "inline_pro_fn globalGets/globalSets exact")
+      (chk (and (fx= (len (FrameAct-fg-sets si-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets si-fr))) 3)
+                (fx< (FrameAct-min-pro-off si-fr) (fx- (car (get (DecBody-simd-offs si-dec) 73)) 1)))
+           "inline_pro_fn inline global.set before f64x2.lt")
+      t)))

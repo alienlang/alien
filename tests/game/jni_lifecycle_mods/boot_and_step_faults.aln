@@ -1,0 +1,49 @@
+;;; tests/game/jni_lifecycle_mods/boot_and_step_faults.aln -- Copy exceptions, exact frame timing and failed result
+;;; arrays in a step.
+
+(module jni_lifecycle_mods.boot_and_step_faults
+  (import android_mock_env :only (wd wd!))
+  (import jni_lifecycle_mods.fixture :only (stub-get))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-result-exception verify-step-faults)
+
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c jni-step "Java_org_alienlang_games_AlienGameBridge_nativeStepAndRender"
+            ((env c-ptr) (cls c-ptr) (agin c-ptr) (dt i32)) -> c-ptr)
+  (extern-c jni-step-ovr "Java_org_alienlang_games_AlienGameBridge_nativeStepWithOvr"
+            ((env c-ptr) (cls c-ptr) (agin c-ptr) (agov c-ptr) (dt i32)) -> c-ptr)
+
+  ;; Raise an exception while the bridge copies a finished frame. The step must return null and leave it pending.
+  (def verify-result-exception ((env int) (agin int)) -> i64 (!io !ffi)
+    (let* ((steps (stub-get 2))
+           (_ (wd! env 296 1))
+           (res (jni-step env (ffi-null-ptr) agin 16667))
+           (held (fx= (wd env 16) 1)))
+      (wd! env 296 0)
+      (wd! env 16 0)
+      (chk (and (= res 0) held (fx= (stub-get 2) (fx+ steps 1))) "pending exception after the result copy")))
+
+  ;; The bridge must stop at an exception from the override copy, hand ag_step the exact dt it was given on
+  ;; both step paths, and return null without copying when the JVM cannot make the result array.
+  (def verify-step-faults ((env int) (agin int) (agov int)) -> i64 (!io !ffi)
+    (let* ((st (c-state)) (nilp (ffi-null-ptr))
+           (attempts (wd st 48))
+           (_ (wd! env 304 2))
+           (exc (jni-step-ovr env nilp agin agov 16667))
+           (held (fx= (wd env 16) 1))
+           (exc-attempts (wd st 48))
+           (_ (wd! env 16 0))
+           (plain (jni-step env nilp agin 12345))
+           (plain-dt (wd st 104))
+           (overr (jni-step-ovr env nilp agin agov 54321))
+           (overr-dt (wd st 104))
+           (puts (wd env 320))
+           (faults (wd env 24))
+           (_ (wd! env 312 1))
+           (oom (jni-step env nilp agin 16667)))
+      (fx+ (chk (and (= exc 0) held (fx= exc-attempts attempts))
+                "pending exception after the override copy")
+           (fx+ (chk (and (not (= plain 0)) (fx= plain-dt 12345) (not (= overr 0)) (fx= overr-dt 54321))
+                     "the exact dt reaches ag_step")
+                (chk (and (= oom 0) (fx= (wd env 320) puts) (fx= (wd env 24) faults))
+                     "a null NewByteArray result takes no result copy"))))))

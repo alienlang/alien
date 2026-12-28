@@ -1,105 +1,24 @@
+;;; tests/game/bench_runner/faults_mods/child_failures.aln -- Planted faults in child programs for
+;;; test_games_bench_runner.aln.
+
 (module bench_runner.faults_mods.child_failures
   (export Fault check-faults faults latency-faults)
-  (import sh :as sh)
-  (import bench_runner.support :only (chk Ctx expect-fail has-text pass swap swap-all swaps))
-  (import bench_runner.checkout :only (bun-json g4-json go-json run-elf))
+  (import bench_runner.support :only (Ctx))
+  (import bench_runner.faults_mods.child_failures_check :as check)
+  (import bench_runner.faults_mods.child_failures_latency :as latency)
+  (import bench_runner.faults_mods.child_failures_output :as output)
 
   ;; One planted fault: a file of the stand-in checkout, text to replace (all of it when old is empty), its replacement
   ;; and the expected error.
-  (struct Fault (file str) (old str) (new str) (want str))
+  (type Fault check/Fault)
 
   ;; ---- Faults ----
 
-  ;; g4-json with other fractions of edits applied within 16.67 and 25 ms and other latencies.
-  (def- g4-late ((f16 str) (f25 str) (p95 str) (p99 str) (top str)) -> str
-    (swaps (g4-json)
-      (list (cons "\"applied_fraction_16_67ms_all_submitted\": 1,"
-                  (cat "\"applied_fraction_16_67ms_all_submitted\": " f16 ","))
-            (cons "\"applied_fraction_25ms_all_submitted\": 1,"
-                  (cat "\"applied_fraction_25ms_all_submitted\": " f25 ","))
-            (cons "\"p95_ms\": 2.5" (cat "\"p95_ms\": " p95)) (cons "\"p99_ms\": 3.5" (cat "\"p99_ms\": " p99))
-            (cons "\"max_applied_ms\": 4.5" (cat "\"max_applied_ms\": " top)))))
-
   ;; Latencies and counts that contradict each other.
-  (def latency-faults () -> (list Fault)
-    (list (make-fault "g4.json" "" (g4-late "0.9" "0.95" "30" "35" "40") "G4B p95_ms is over 25 ms")
-          (make-fault "g4.json" "" (g4-late "0.9" "0.94" "20" "30" "40") "G4B p95_ms is under 25 ms")
-          (make-fault "g4.json" "" (g4-late "1" "1" "2.5" "3.5" "20") "G4B max_applied_ms is over 16.67 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "4.5") "G4B max_applied_ms is under 16.67 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "30") "G4B max_applied_ms is over 25 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "0.99" "2.5" "3.5" "20") "G4B max_applied_ms is under 25 ms")
-          (make-fault "g4.json" "" (g4-late "1" "1" "4" "3.5" "4.5") "invalid G4B latency percentile order")
-          (make-fault "g4.json" "\"p50_ms\": 1.5" "\"p50_ms\": \"not-reached (> 250 ms)\"" "G4B p50_ms must be a number")
-          (make-fault "g4.json" "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.502"
-                      "G4B livec_compile_p50_ms exceeds p50_ms")
-          (make-fault "g4.json" ""
-            (swaps (g4-json) (list (cons "\"applied_within_250ms\": 100" "\"applied_within_250ms\": 99.5")
-                                   (cons "\"never_applied_count\": 0" "\"never_applied_count\": 0.5")))
-            "G4B invalid applied_within_250ms: 99.5")))
-
-  ;; Whole number of n nines. 309 of them exceed every double.
-  (def- nines ((n i64) (acc str)) -> str (if (fx= n 0) acc (nines (fx- n 1) (cat acc "9"))))
+  (def latency-faults () -> (list Fault) (latency/latency-faults))
 
   ;; Faults in child programs and their output.
-  (def faults () -> (list Fault)
-    (list (make-fault "node.json" "\"median_ms\": 8.125" (cat "\"median_ms\": " (nines 309 ""))
-                      "whole number overflows f64 range")
-          (make-fault "node.json" "\"median_ms\": 8.125" "\"median_ms\": 1e309" "number overflows f64 range")
-          (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-02-29T12:00:00.000Z" "invalid G4 timestamp_utc")
-          (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-99-99T99:99:99.999Z" "invalid G4 timestamp_utc")
-          (make-fault "node.json" "}}\n" "}" "malformed JSON from")
-          (make-fault "node.json" "{\"runtime\"" "{\"runtime\": \"Node v1\", \"runtime\"" "duplicate object key")
-          (make-fault "node.json" "\"runtime\"" "\"status\": \"FAIL\", \"runtime\"" "invalid Node benchmark output")
-          (make-fault "node.json" "\"max_ms\": 1.1e1" "\"max_ms\": 1e1" "G1 Node JS invalid range")
-          (make-fault "bun.json" "Bun 1.3.0" "Node v24.0.0" "invalid Bun benchmark output")
-          (make-fault "bun.json" "\"median_ms\": 8.753" "\"median_ms\": \"8.753\""
-                      "G1 Bun Alien invalid median_ms: \"8.753\"")
-          (make-fault "bun.json" "\"checksum_raw\": 6801931.069121755" "\"checksum_raw\": 6801931.0693"
-                      "G1 Bun JS checksum mismatch")
-          (make-fault "bun.json" "" (swap-all (bun-json) "6801931.06" "6801931.07" 0) "G1 Bun Alien checksum mismatch")
-          (make-fault "go.json" "" (swap-all (go-json) "335502.04" "335502.05" 0) "G2A Go checksum mismatch")
-          (make-fault "go.json" "9.5, " "" "G1 Go malformed Go samples: {\"checksums\": [6801931.069121718, ")
-          (make-fault "go.json" "[6801931.069121718, " "[6801931.069121719, " "G1 Go non-deterministic")
-          (make-fault "go.json" "{\"g1\"" "{\"status\": \"SKIP\", \"g1\"" "malformed Go bridge reply")
-          (make-fault "g4.json" "\"runs\": 5" "\"runs\": 4" "G4A -O1 invalid runs: 4")
-          (make-fault "g4.json" "\"p99_ms\": 3.5" "\"p99_ms\": 5" "p99_ms exceeds max_applied_ms")
-          (make-fault "g4.json" "05.678Z" "05Z" "invalid G4 timestamp_utc")
-          (make-fault "bin/node" "case" "exit 5; case" "exit 5 from")
-          (make-fault "bin/bun" "exec cat" "echo broken pipe >&2; exit 7; cat" "exit 7 from")
-          (make-fault "bin/bun" "exec cat" "echo half a report; exit 7; cat"
-                      " bench/games/bench_w4.mjs\nhalf a report\n")
-          (make-fault "bin/bun" "exec cat" "exit 124; cat" "timed out after 900 s: ")
-          (make-fault "bin/go" "if [" "exit 3; if [" "exit 3 from")
-          (make-fault "bin/go" "printf" "echo no compiler >&2; exit 1; printf" "no compiler")
-          (make-fault "bin/go" "printf 0123456789" ":" "invalid size of build/games/bench_go.wasm")
-          (make-fault "build/alien" "echo" "echo type error >&2; exit 1; echo" "type error")
-          (make-fault "build/alien-run" "echo" "exit 4; echo" "exit 4 from")
-          (make-fault "build/alien-run" "exec cat \"$ROOT/g4.json\"" "cat \"$ROOT/g4.json\"; exit 7"
-                      "exit 7 from ./build/alien-run --lib-dir lib bench/games/bench_g4.aln --no-write\n")
-          (make-fault "g4.json" "\"gzip9_bytes\": 40000" "\"gzip9_bytes\": 9007199254740993"
-                      "G4A -O1 invalid gzip9_bytes: 9007199254740992")
-          (make-fault "g4.json" "\"raw_bytes\": 120000" "\"raw_bytes\": 1e300" "G4A -O2 invalid raw_bytes: 1e+300")
-          (make-fault "bench/games/games_v8_bridge.mjs" "function sizes" "function" "SyntaxError")
-          (make-fault "bench/games/games_v8_bridge.mjs" "[bytes.byteLength, " "["
-                      "invalid size of build/games/plasma_rift.wasm: [21]")))
+  (def faults () -> (list Fault) (output/faults))
 
   ;; Each planted fault must fail with its own error and leave both old reports alone.
-  (def check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
-    (if (null fs)
-      (pass (cat (str n) " faults in child programs and their output are refused, old reports kept"))
-      (let* ((f (car fs))
-             (path (sh/path-join root (fault-file f)))
-             (games (cat root "/bench/games"))
-             (saved (read-file path))
-             (_old (progn (write-file (cat games "/results.json") "old")
-                          (write-file (cat games "/results_g4.json") "old")))
-             (_bug (write-file path (if (equal (fault-old f) "") (fault-new f) (swap saved (fault-old f) (fault-new f)))))
-             (r (run-elf ctx root root nil nil))
-             (_back (write-file path saved)))
-        (and (expect-fail (cat (fault-file f) " fault " (str n)) r 1 (fault-want f))
-             ;; A shell may first warn on stderr that the locale of the caller is not installed.
-             (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat "no [FAIL] line: " (at r 2)))
-             (chk (and (equal (read-file (cat games "/results.json")) "old")
-                       (equal (read-file (cat games "/results_g4.json")) "old"))
-                  "a failed run touched a report")
-             (check-faults ctx root (cdr fs) (fx+ n 1)))))))
+  (def check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec) (check/check-faults ctx root fs n)))
