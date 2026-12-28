@@ -90,44 +90,101 @@
 ;; Scripted Loopback HTTP Server (Records Raw Requests for Header/Body Checks)
 ;; ---------------------------------------------------------------------------
 
-;; Messages to the server's request log & counter actor.
-(data LogMsg (LogRec (raw str)) (LogGet (reply (pid LogReply))) (LogReset (reply (pid LogReply)))
-             (LogNextRetry (reply (pid LogReply))) (LogStop))
+;; Messages to the server's request log & counter actor. Every request that wants an answer carries a
+;; fresh ref, and the actor echoes it, so a reply that arrives after its caller timed out can't answer
+;; the next request either.
+(data LogMsg (LogRec (raw str)) (LogGet (ref i64) (reply (pid LogReply)))
+             (LogReset (ref i64) (reply (pid LogReply))) (LogNextRetry (ref i64) (reply (pid LogReply)))
+             (LogRelease (ref i64) (reply (pid LogReply))) (LogReleased (ref i64) (reply (pid LogReply)))
+             (LogStop))
 
-;; Replies from the request log actor.
-(data LogReply (LogData (reqs (list str)) (cnt i64)))
+;; Replies from the request log actor, each tagged with the ref of the request it answers. LogHeld also
+;; stays distinct, so log traffic can't be mistaken for a client's HTTP result.
+(data LogReply (LogData (ref i64) (reqs (list str)) (cnt i64)) (LogHeld (ref i64) (released i64)))
 
-;; Server state actor recording raw requests and a 503-then-200 toggle counter.
-(def- log-loop ((reqs (list str)) (rcnt i64)) -> bool !actors
+;; The stale-free test's second call, tagged so its selective receive takes that result and nothing else.
+(data StaleCall2 (StaleCall2Done (result cc/ClientResult)))
+
+;; Server state actor recording raw requests, a 503-then-200 toggle counter and the /held release flag.
+(def- log-loop ((reqs (list str)) (rcnt i64) (released bool)) -> bool !actors
   (recv-match
-    ((LogRec s) (log-loop (cons s reqs) rcnt))
-    ((LogGet r) (send r (LogData (reverse reqs) rcnt)) (log-loop reqs rcnt))
-    ((LogReset r) (send r (LogData nil 0)) (log-loop nil 0))
-    ((LogNextRetry r) (send r (LogData nil rcnt)) (log-loop reqs (fx+ rcnt 1)))
+    ((LogRec s) (log-loop (cons s reqs) rcnt released))
+    ((LogGet ref r) (send r (LogData ref (reverse reqs) rcnt)) (log-loop reqs rcnt released))
+    ((LogReset ref r) (send r (LogData ref nil 0)) (log-loop nil 0 nil))
+    ((LogNextRetry ref r) (send r (LogData ref nil rcnt)) (log-loop reqs (fx+ rcnt 1) released))
+    ((LogRelease ref r) (send r (LogHeld ref 1)) (log-loop reqs rcnt t))
+    ((LogReleased ref r) (send r (LogHeld ref (if released 1 0))) (log-loop reqs rcnt released))
     ((LogStop) t)))
 
 ;; Query recorded raw requests from the log actor.
-(def- log-read ((lp (pid LogMsg))) -> (list str) !actors
-  (let (((me (pid LogReply)) (self)))
-    (send lp (LogGet me))
-    (recv-match ((LogData xs _) xs) ((:after 2000) nil))))
+(def- log-read ((lp (pid LogMsg))) -> (list str) (!io !actors)
+  (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+    (send lp (LogGet ref me))
+    (recv-match ((LogData r xs _) :when (fx= r ref) xs) ((:after 2000) nil))))
 
 ;; Reset recorded requests and retry counter.
-(def- log-reset ((lp (pid LogMsg))) -> bool !actors
-  (let (((me (pid LogReply)) (self)))
-    (send lp (LogReset me))
-    (recv-match ((LogData _ _) t) ((:after 2000) nil))))
+(def- log-reset ((lp (pid LogMsg))) -> bool (!io !actors)
+  (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+    (send lp (LogReset ref me))
+    (recv-match ((LogData r _ _) :when (fx= r ref) t) ((:after 2000) nil))))
 
 ;; Atomically increment and read the retry counter.
-(def- log-next-retry ((lp (pid LogMsg))) -> i64 !actors
-  (let (((me (pid LogReply)) (self)))
-    (send lp (LogNextRetry me))
-    (recv-match ((LogData _ n) n) ((:after 2000) 0))))
+(def- log-next-retry ((lp (pid LogMsg))) -> i64 (!io !actors)
+  (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+    (send lp (LogNextRetry ref me))
+    (recv-match ((LogData r _ n) :when (fx= r ref) n) ((:after 2000) 0))))
+
+;; Release a held /held response and wait until the log actor has recorded the release.
+(def- log-release ((lp (pid LogMsg))) -> bool (!io !actors)
+  (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+    (send lp (LogRelease ref me))
+    (recv-match ((LogHeld r n) :when (fx= r ref) (fx= n 1)) ((:after 10000) nil))))
+
+;; True once the test has released a held /held response.
+(def- log-released-p ((lp (pid LogMsg))) -> bool (!io !actors)
+  (let (((me (pid LogReply)) (self)) (ref (net/acr-monotonic-ns)))
+    (send lp (LogReleased ref me))
+    (recv-match ((LogHeld r n) :when (fx= r ref) (fx= n 1)) ((:after 5000) nil))))
 
 ;; Extract request path from a raw HTTP/1.1 request line.
 (def- req-path ((raw str)) -> str
   (let* ((a (string-find raw " " 0)) (b (if (fx< a 0) -1 (string-find raw " " (fx+ a 1)))))
     (if (fx< b 0) "/" (sub raw (fx+ a 1) b))))
+
+;; True while dl-ms is still in the future. The polling helpers check this after each reply, because a
+;; pause can deliver a matching answer long after the deadline that was supposed to bound it.
+(def- deadline-live-p ((dl-ms i64)) -> bool !io (fx<= (net/acr-monotonic-ns) (fx* dl-ms 1000000)))
+
+;; Wait until the test releases a held response, or give nil once dl-ms passes.
+(def- wait-release ((lp (pid LogMsg)) (dl-ms i64)) -> bool (!io !actors)
+  (let ((released (log-released-p lp)))
+    (cond ((not (deadline-live-p dl-ms)) nil) (released t)
+          (t (sleep-ms 10) (wait-release lp dl-ms)))))
+
+;; True iff one recorded raw request in rs has path.
+(def- reqs-have-path-p ((rs (list str)) (path str)) -> bool
+  (and (not (null rs)) (or (equal (req-path (car rs)) path) (reqs-have-path-p (cdr rs) path))))
+
+;; Wait until the server has recorded a request for path, or give nil once dl-ms passes. Seeing the request is a
+;; causal barrier, not a timing guess: the client worker sends its gate messages for the hop before it dials.
+(def- wait-log-path ((lp (pid LogMsg)) (path str) (dl-ms i64)) -> bool (!io !actors)
+  (let ((seen (reqs-have-path-p (log-read lp) path)))
+    (cond ((not (deadline-live-p dl-ms)) nil) (seen t)
+          (t (sleep-ms 10) (wait-log-path lp path dl-ms)))))
+
+;; Wait until no worker or transport permit remains on c, or give nil once dl-ms passes. A result reaches its
+;; caller before the worker's closing CgFree reaches the gate, so a finished call does not mean a free slot yet.
+;; ClientStats has no completed-ring count, and wedged-workers is the field that tells a normal CgFree from a
+;; worker the gate moved to its wedged table. Seeing one fails at once instead of waiting for its reap, since
+;; a reaped worker never entered the ring. client-stats answers stopped on its own timeout, so that answer
+;; never counts as drained here either.
+(def- wait-client-drained ((c wc/Client) (dl-ms i64)) -> bool (!io !actors)
+  (let ((st (wc/client-stats c)))
+    (cond ((not (deadline-live-p dl-ms)) nil)
+          ((fx> (wc/clientstats-wedged-workers st) 0) nil)
+          ((and (not (wc/clientstats-stopped st)) (fx= (wc/clientstats-active-workers st) 0)
+                (fx= (wc/clientstats-active-permits st) 0) (fx= (wc/clientstats-wedged-workers st) 0)) t)
+          (t (sleep-ms 10) (wait-client-drained c dl-ms)))))
 
 ;; Write s one byte every gap-ms to simulate a slow-trickle peer.
 (def- trickle ((fd i64) (s str) (i i64) (gap-ms i64)) -> bool (!io !actors)
@@ -205,6 +262,11 @@
            (sleep-ms 350)
            (net/acr-tcp-write-opt fd (resp-200 "slow") 2000)
            (net/acr-tcp-close fd))
+          ((equal path "/held")
+           ;; Hold the response until the test releases it. The call can't finish early however long the
+           ;; runner stalls the test, and an unreleased call closes without a response instead of passing.
+           (if (wait-release logp (fx+ (now-ms) 20000)) (net/acr-tcp-write-opt fd (resp-200 "slow") 10000) nil)
+           (net/acr-tcp-close fd))
           (t (net/acr-tcp-write-opt fd (resp-200 "default") 2000) (net/acr-tcp-close fd)))))))
 
 ;; Accept loop for one scripted loopback server.
@@ -218,7 +280,7 @@
 ;; Start one loopback server returning (vec lfd port logp).
 (def- start-srv ((other-port i64)) -> (tuple i64 i64 (pid LogMsg)) (!io !actors)
   (let* ((lp (net/acr-tcp-listen-opt 0))
-         ((logp (pid LogMsg)) (spawn (lambda () (log-loop nil 0)) nil)))
+         ((logp (pid LogMsg)) (spawn (lambda () (log-loop nil 0 nil)) nil)))
     (if (null lp) (error "srv listen failed")
       (progn (spawn (lambda () (srv-accept (car lp) other-port logp)) nil)
              (vec (car lp) (cdr lp) logp)))))
@@ -534,7 +596,7 @@
     t))
 
 ;; 5. Round-1 §10.2 & hardening regressions: cached-nil stop, retry-timer full, probe crash, late CgFree, dead-caller reap, stopping reserve.
-(def- test-round1-regressions ((ca str) (p1 i64)) -> bool (!io !actors !fs-ro !try)
+(def- test-round1-regressions ((ca str) (p1 i64) (log1 (pid LogMsg))) -> bool (!io !actors !fs-ro !try)
   (let ((u1 (cat "http://127.0.0.1:" (str p1))))
     ;; (a) Cached idempotent nil from client-stop on timeout (both immediately AND after gate exits!).
     (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
@@ -584,27 +646,52 @@
                                     ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
       (chk "stop-r1-d" (wc/client-stop c 2000)))
     ;; (e) Late CgFree from earlier assignment ignored (both stale gen=0 and completed-ring gen=1 while gen=2 runs).
-    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+    ;; Every step waits on an event instead of sleeping a fixed slice, because a contended runner can stall
+    ;; any actor for longer than this test used to allow. Each barrier gets at most 10 s, so they stay
+    ;; comfortably inside the runner's 120 s budget even if several of them run long.
+    (log-reset log1)
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 25000 4096 16384 5 1 0 4096 8 8 2 nil))
            (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 0 0 nil t nil)))
-           ((me (pid cc/ClientResult)) (self)))
+           ((me (pid StaleCall2)) (self)) (t0 (now-ms)))
       (chk "stale-free-call1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
                                 ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      ;; Call 1's result beat its CgFree to the caller by design, and the queue holds nothing, so call 2 must
+      ;; wait for gen=1 to land in the completed ring or the gate rightly answers it Busy. The drain deadline
+      ;; is capped 20 s after t0, well before the gate could wedge this 25 s call at its deadline plus 1 s, so
+      ;; a drained slot here can only come from gate-free writing the ring. It can't be a wedge and reap that
+      ;; slipped between two polls, and wait-client-drained fails outright if it ever sees a wedged worker.
+      (let* ((dl (fx+ (now-ms) 10000)) (cap (fx+ t0 20000)))
+        (chk "stale-free-call1-drained" (wait-client-drained c (if (fx< dl cap) dl cap))))
+      (let ((st1 (wc/client-stats c)))
+        (chk "stale-free-call1-completed-not-wedged"
+          (and (not (wc/clientstats-stopped st1)) (fx= (wc/clientstats-active-workers st1) 0)
+               (fx= (wc/clientstats-active-permits st1) 0) (fx= (wc/clientstats-wedged-workers st1) 0))))
       (spawn (lambda () -> bool
-               (send me (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil))) t) nil)
-      (sleep-ms 80)
+               (send me (StaleCall2Done
+                          (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/held") nil "" nil "s1" nil)))) t) nil)
+      ;; The worker sends both stale CgFree messages to the gate before it dials, so a recorded /held request
+      ;; proves they're already ahead of the stats query in the gate mailbox. The held response also proves
+      ;; gen=2 is still in flight, which a fixed sleep before a 350 ms response couldn't do either way.
+      (chk "stale-free-call2-in-flight" (wait-log-path log1 "/held" (fx+ (now-ms) 10000)))
       ;; Despite late CgFree messages from gen=0 and gen=1, gen=2 remains busy with its permit held!
       (let ((st (wc/client-stats c)))
         (chk "stale-free-keeps-worker-busy" (and (fx= (wc/clientstats-active-workers st) 1)
-                                                 (fx= (wc/clientstats-active-permits st) 1))))
+                                                 (fx= (wc/clientstats-active-permits st) 1)
+                                                 (fx= (wc/clientstats-wedged-workers st) 0))))
       (chk "stale-free-concurrent-busy"
         (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
           ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
-      (let ((r2 (recv-match (r r) ((:after 2000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+      (chk "stale-free-release-held" (log-release log1))
+      ;; Only the tagged call 2 result can answer this receive, whatever log traffic is still queued.
+      (let ((r2 (recv-match ((StaleCall2Done r) r) ((:after 10000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
         (chk "stale-free-call2-ok" (match r2 ((cc/ClientOk 200 _ b _ 1) (equal b "slow")) (_ nil))))
+      ;; Call 2's result also beats its CgFree, so wait for the gate to apply the free before checking counts.
+      (chk "stale-free-call2-drained" (wait-client-drained c (fx+ (now-ms) 10000)))
       (let ((st2 (wc/client-stats c)))
         (chk "stale-free-drained" (and (fx= (wc/clientstats-active-workers st2) 0)
-                                       (fx= (wc/clientstats-active-permits st2) 0))))
-      (chk "stop-r1-e" (wc/client-stop c 2000)))
+                                       (fx= (wc/clientstats-active-permits st2) 0)
+                                       (fx= (wc/clientstats-wedged-workers st2) 0))))
+      (chk "stop-r1-e" (wc/client-stop c 10000)))
     ;; (f) Dead-caller reservation release via reap-dead-resvs + mailbox scan frees queued-bytes back to 0!
     (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
            (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 120 nil 0 0 0 nil nil t))))
@@ -628,7 +715,7 @@
     (test-breaker-limits-and-wire ca p1 p2)
     (test-retries-tls-and-backoff ca p1 log1)
     (test-gate-protocol-faults ca p1)
-    (test-round1-regressions ca p1)
+    (test-round1-regressions ca p1 log1)
     (send log1 (LogStop)) (send log2 (LogStop))
     (net/acr-tcp-close lfd1) (net/acr-tcp-close lfd2)
     (print "PASS w8_client_acr_test")
