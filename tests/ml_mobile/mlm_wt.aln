@@ -3,6 +3,7 @@
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
+  (import common.mlm_native_builds :as native)
   (import san_probe :as sp)
   (import mlm_wt_cases :as wc)
   (export run)
@@ -153,11 +154,11 @@
       (checked
         (if x
           (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                "--src" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
+                "--src" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
                 "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
                 "--platform" "macos" "--minos" "14.0" "--optimize-size" "--out" out)
           (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "aarch64-apple-darwin"
-                "--minos" "14.0" "--file" "ext/ml_mobile/ampk_view_s.aln" "--quoted-def" "xa-mlm-view-src"
+                "--minos" "14.0" "--file" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"
                 "--out-obj" out)))
       out))
 
@@ -604,8 +605,8 @@
   (def- check-tokenizer-oracle ((cc str) (dir str) (host str) (bridge str) (shared (list str))
                                 (shipping (list str)) (reference (list str)) (old (list str)))
     -> i64 (!io !fs !fs-ro !exec)
-    (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.aln"))
-           (body (read-file "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
+    (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.als"))
+           (body (read-file "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))
            (mut (s/replace-all body "(if (= (load-u32 byte-tok bto) 4294967295)" "(if (= 1 1)"))
            (cmd (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections" "-O2")))
       (if (equal body mut) (fail "tokenizer canary insertion point missing")
@@ -614,11 +615,14 @@
           (write-file src mut)
           (write-file (cat d "/requests") (wc/encode (wc/duplicate-bytes)))
           (let* ((want (arm cmd "" "" d "native" t bridge shared reference old))
-                 (leaf (ref-leaf d host "tok" src))
-                 (got (arm cmd "" "" d "native" nil bridge shared (cons leaf (cdr shipping)) old)))
-            (if (and (fx= (wc/duplicate-byte-id want) 65) (fx= (wc/duplicate-byte-id got) 321))
-              (pass "Whisper + tokenizer differential rejected the last-ID mutant for a duplicate byte")
-              (fail "Whisper + tokenizer duplicate-byte oracle canary")))))))
+                 (leaf (cat d "/tok-last.o"))
+                 (built (native/build-direct-leaf src host leaf nil)))
+            (if (not (fx= (at built 0) 0))
+              (fail (cat "tokenizer canary did not compile: " (at built 2)))
+              (let ((got (arm cmd "" "" d "native" nil bridge shared (cons leaf (cdr shipping)) old)))
+                (if (and (fx= (wc/duplicate-byte-id want) 65) (fx= (wc/duplicate-byte-id got) 321))
+                  (pass "Whisper + tokenizer differential rejected the last-ID mutant for a duplicate byte")
+                  (fail "Whisper + tokenizer duplicate-byte oracle canary")))))))))
 
   ;; Pin the exact pre-port blobs, including the Typed Alien-S leaves the C reference calls.
   (def- differential ((cc str) (ld (? str)) (node (? str)) (dir str) (host-bridge str) (wasm-inputs (list str))) -> i64 (!io !fs !fs-ro !exec)

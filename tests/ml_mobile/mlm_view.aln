@@ -13,13 +13,13 @@
       (if (fx= (at r 0) 0) (at r 1) (error (cat "view: " (string-join argv " ") "\n" (at r 1) (at r 2))))))
 
   ;; All target checks and mutation replays consume this production source.
-  (def- source () -> str "ext/ml_mobile/ampk_view_s.aln")
+  (def- source () -> str "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
 
   ;; Validate the operation ABI independently, including both direct geometry probes.
   (def- compile-ops ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
     (let ((h (cat obj ".h")))
       (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                     "--file" src "--quoted-def" "xa-mlm-ops-src" "--emit-header" h "--out-obj" obj))
+                     "--file" src "--emit-header" h "--out-obj" obj))
       (let* ((header (string-join (s/split-ws (read-file h)) " "))
              (c (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_plan_ops.c")) " "))
              (need "int64_t ampk_plan_need(int64_t nb, int64_t nv);")
@@ -36,7 +36,7 @@
   (def- compile-leaf ((src str) (target str) (obj str)) -> str (!fs-ro !exec)
     (let ((h (cat obj ".h")))
       (checked (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                     "--file" src "--quoted-def" "xa-mlm-view-src" "--emit-header" h "--out-obj" obj))
+                     "--file" src "--emit-header" h "--out-obj" obj))
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
              (format (read-file "ext/ml_mobile/ampk_validate.c"))
              (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
@@ -120,7 +120,7 @@
   ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display.
   (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
     (let* ((obj (compile-leaf (source) target (cat dir "/" target ".o")))
-           (ops (compile-ops "ext/ml_mobile/ampk_plan_s.aln" target (cat obj ".ops.o")))
+           (ops (compile-ops "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" target (cat obj ".ops.o")))
            (apple (s/contains target "apple")) (x64 (s/starts-with target "x86"))
            (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
            (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (p (if apple "_" "")))
@@ -149,7 +149,7 @@
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
         (let ((obj (compile-leaf (source) "wasm32-none" (cat dir "/view.wasm.o")))
-              (ops (compile-ops "ext/ml_mobile/ampk_plan_s.aln" "wasm32-none" (cat dir "/ops.wasm.o"))))
+              (ops (compile-ops "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "wasm32-none" (cat dir "/ops.wasm.o"))))
           (checked (list ld "--no-entry" "--export=ampk_view_check" "--export=ampk_view_end"
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
@@ -369,9 +369,9 @@
               (idx i64) (ops bool))
     -> i64 (!io !fs !fs-ro !exec)
     (if (null ms) idx
-      (let* ((m (car ms)) (path (if ops "ext/ml_mobile/ampk_plan_s.aln" (source)))
+      (let* ((m (car ms)) (path (if ops "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" (source)))
              (text (tc/mutate-source (read-file path) (car m) (cdr m)))
-             (bin (cat dir "/mut" (str idx))) (src (cat bin ".aln")))
+             (bin (cat dir "/mut" (str idx))) (src (cat bin ".als")))
         (if (null text) (error (cat "view mutation drift: " (car m))) (write-file src text))
         (let ((obj (if ops (compile-ops src (tc/host-alien-target) (cat bin ".o"))
                        (compile-leaf src (tc/host-alien-target) (cat bin ".o")))))

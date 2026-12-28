@@ -1,4 +1,4 @@
-/* C ABI adapters for ampk_plan_s.aln. The prefix, tensors and structural records are validated first. */
+/* C ABI adapters for ampk_plan_leaf_s.als. The prefix, tensors and structural records are validated first. */
 #include "ampk_internal.h"
 #include "ampk_plan.h"
 

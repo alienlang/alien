@@ -73,7 +73,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,sample,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
   - 11 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
@@ -81,27 +81,27 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         `ampk_metal_meta_leaf_s.als` in `ext/ml_mobile/`.
       - `metal_e3_native.o` and `host_e3_native.o` from `ampk_{metal,host}_e3_s.als` in the same directory.
         Apple `metal_apple_e3_native.o` uses `ext/ml_mobile/metal/ampk_metal_apple_e3_s.als`.
-      - `ampk_view_s.o` from `ext/ml_mobile/ampk_view_s.aln`: header padding, section table and META
+      - `ampk_view_s.o` from `ext/ml_mobile/leaves/ampk_view_leaf_s.als`: header padding, section table and META
         (`ampk_view_prefix`, `ampk_view_tail`), tokenizer piece boundaries (`ampk_view_piece`),
         tensor spans and storage (`ampk_view_tensors`), PLAN records (`ampk_view_plan`),
         view geometry (`ampk_view_check`), MEMPLAN buffer placement and role bindings (`ampk_view_memory`),
         and per-thread scratch and region limits (`ampk_view_scratch`).
-      - `ampk_plan_s.o` from `ext/ml_mobile/ampk_plan_s.aln`: row ends and overlap (`ampk_view_end`,
+      - `ampk_plan_s.o` from `ext/ml_mobile/leaves/ampk_plan_leaf_s.als`: row ends and overlap (`ampk_view_end`,
         `ampk_view_hit`), workspace sizing (`ampk_plan_need`), and PLAN operation validation (`ampk_plan_ops`).
         The validator reuses the recent-write log for liveness, strided coverage and tight placement sweeps.
     - 3 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):
+      - `tok_native.o` from `ext/ml_mobile/leaves/ampk_tok_e9_s.als` (tokenizer validation, special-token trie, vocab index,
+        and bounded indexed-heap BPE). Thin C11 `ext/ml_mobile/ampk_tok.c` calls this leaf and the shipped
+        `ampk_view_piece` and `ampk_view_tokenize_args` in `ampk_view_s.o`. The size-report copy of the
+        argument checks in `ampk_tokenize_view_s.als` is checked against the shipped version.
       - `xxh64_native.o` from `ext/ml_mobile/ampk_xxh64_e11_s.als` (seed-zero streaming package and KV hashes).
-        `ampk_run.c` pins the 80-byte state and passes disjoint lane and buffer slices to the update leaf.
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
       - `ampk_run_s.o` from `ext/ml_mobile/ampk_run_s.als`: role binding, prefill chunks and commits, sampling and
         reset admission, audio and VAD state, and the read-only accessors. `ampk_run.c` keeps the reader, token and
         Metal function pointers, the calls into C kernels and the FP environment, the weak profile stubs and the
         `ampk_err` message pointers. `test_abi_pins.aln` compares the leaves' view of `ampk_model` with the C struct.
-      - `tok_native.o` from `lib/ml_mobile_mods/ml_mobile_tok_native.aln` (tokenizer validation, special-token trie, vocab index,
-        and bounded indexed-heap BPE; paired with Lean-verified `ampk_view_piece` in `ampk_view_s.o` and wrapped by
-        thin C11 `ext/ml_mobile/ampk_tok.c`).
   - Hidden freestanding FP/SIMD objects (`--allow-fp-simd`, `-Os`, `--verify-ir`):
     - `ampk_whisper_s.o` builds directly from `ext/ml_mobile/ampk_whisper_s.als` and implements META tail validation,
       the prompt grammar, and the `LOGIT_RULES` mask and timestamp preference. The runtime headers pin the offsets
@@ -111,7 +111,8 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
       Mach-O and Wasm32 define the table in `ampk_tiers.c`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
-    - `math_e10_native.o`, `vision_e10_native.o`, and
+    - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. `vision_e10_native.o` builds from
+      `ext/ml_mobile/leaves/ampk_vision_e10_s.als`. The runtime also links
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.
       - A bridge in `ampk_run.c` stays in C because Typed Alien-S has neither `leaf-addr` nor
@@ -127,7 +128,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 - **Sampler (`ampk_sample_s.als`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
 - **Tokenizer (`ampk_view_piece`, `tok_native.o`, `ampk_tok.c`):** Lean-verified `ampk_view_piece` in
   `ampk_view_s.o` selects piece boundaries for Llama 3, Qwen2/3, and SmolLM2 over package-embedded Unicode ranges;
-  `tok_native.o` (`lib/ml_mobile_mods/ml_mobile_tok_native.aln`) handles validation, the special-token trie (`<= 1,024` specials),
+  `tok_native.o` (`ext/ml_mobile/leaves/ampk_tok_e9_s.als`) handles validation, the special-token trie (`<= 1,024` specials),
   the MSD radix vocab index, binary-searched `(left, right)` merges, and the bounded indexed min-heap in
   `TOKENIZER_SCRATCH`, wrapped by thin C11 `ext/ml_mobile/ampk_tok.c`. Whisper is decode-only.
 - **Wasm32 host interface:** two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, linear memory reused across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.

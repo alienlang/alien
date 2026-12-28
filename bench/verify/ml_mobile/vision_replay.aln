@@ -155,7 +155,7 @@
 
 ;; Reserve one extra counter lane only in the instrumented builds.
 (def- driver ((v (list str)) (trace bool)) -> str
-  (cat "\n(def vision-replay-src () '(\n"
+  (cat "\n"
        (floats "img" 363) (floats "patch" 75) (floats "lut" 256) (floats "plane" 12)
        (floats "pooled" (if trace 8 7)) (floats "unit" (if trace 8 7)) (floats "wide" (if trace 9 8))
        "(def replay_entry () -> i64 (return (x64-syscall0 60 (call-leaf replay))))\n"
@@ -188,14 +188,14 @@
        " (if (!= (call-leaf ampk_vis_e10_l2_norm pooled unit) 0) (return 69))\n"
        " (if (or (!= (f32->bits (load-f32 unit 0)) 0x3F19999A) (!= (f32->bits (load-f32 unit 1)) 0x3F4CCCCD)) (return 70))\n"
        (wide-pool v trace)
-       " (return 0))))\n"))
+       " (return 0))\n"))
 
 ;; Never accept a compile error, link failure or crash as a semantic kill.
 (def- replay ((dir str) (src str) (tag str) (want i64)) -> bool (!io !fs !exec)
-  (let* ((exe (cat dir "/" tag)) (file (cat exe ".aln")) (obj (cat exe ".o"))
+  (let* ((exe (cat dir "/" tag)) (file (cat exe ".als")) (obj (cat exe ".o"))
          (_ (write-file file src))
          (r (sh/exec-cmd (list "build/alien" "--target" "x86-64-none" "--allow-fp-simd" "--allow-static-mut"
-                               "--allow-syscall" "-Os" "--file" file "--quoted-def" "xa-mlm-vision-e10-src,vision-replay-src"
+                               "--allow-syscall" "--alien-s" "-Os" "--file" file
                                "--out-obj" obj) "")))
     (if (not (= (at r 0) 0)) (progn (print-err (cat (at r 1) (at r 2))) nil)
       (let ((link (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
@@ -259,7 +259,7 @@
 
 ;; Require uninstrumented clean controls on both sides of the mutation suite.
 (def- compare-native ((dir str) (v (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((leaf (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln")) (body (driver v nil)) (ms (mutants))
+  (let* ((leaf (read-file "ext/ml_mobile/leaves/ampk_vision_e10_s.als")) (body (driver v nil)) (ms (mutants))
          (guard "(<= (+ d 4) emb)")
          (paths (list (vec "pool-simd-bypass" guard "(< emb 0)" 0 43)
                       (vec "pool-simd-strict" guard "(< (+ d 4) emb)" 0 66))))

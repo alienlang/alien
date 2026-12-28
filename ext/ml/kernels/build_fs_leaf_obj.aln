@@ -2,9 +2,9 @@
 ;;;
 ;;; Compiles a standalone or quoted freestanding Typed Alien-S module (`x86-64-none` or `aarch64-none`) into a
 ;;; temporary object + MIR pair, unconditionally gates the MIR with `alien-ir-verify --strict-unpriv`
-;;; (failing closed and cleaning up on any error so a rejected `.o` is never published), verifies zero
-;;; relocations and zero undefined symbols in the emitted ELF64 object, and publishes either ELF64 (Linux)
-;;; or MH_OBJECT Mach-O 64 (Darwin, prefixing global C symbols with `_`) via checked atomic rename.
+;;; (failing closed and cleaning up on any error so a rejected `.o` is never published). The default audit
+;;; verifies zero relocations and zero undefined symbols in ELF64. The builder publishes ELF64 (Linux)
+;;; or MH_OBJECT Mach-O 64 (Darwin) via checked atomic rename.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
@@ -841,14 +841,12 @@
          (want-hdr (fx> (len hdr-out) 0))
          (fp-flags (if allow-fp-simd (list "--allow-fp-simd") nil))
          (hdr-flags (if want-hdr (list "--emit-header" tmp-hdr) nil))
+         (src-flags (if (equal qdef "") (list "--alien-s") (list "--quoted-def" qdef)))
          (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt opt)
-                                  (append fp-flags
-                                          (append hdr-flags
-                                                  (append (list "--file" eff-src "--trap-mode" "inline"
-                                                                "--out-obj" tmp-elf "--emit-mir" tmp-mir
-                                                                "--verify-ir" "--ir-verify-bin" verifier)
-                                                          (if (equal qdef "") (list "--alien-s")
-                                                            (list "--quoted-def" qdef)))))) "")))
+                                  fp-flags hdr-flags src-flags
+                                  (list "--file" eff-src "--trap-mode" "inline"
+                                        "--out-obj" tmp-elf "--emit-mir" tmp-mir
+                                        "--verify-ir" "--ir-verify-bin" verifier)) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (sys-unlink tmp-elf) (sys-unlink tmp-mir)
@@ -988,7 +986,9 @@
                  (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)) t))
          (pre-text (if has-pre (read-file prelude) ""))
          (groups (reverse (if explicit (prelude-groups pre-text imports) imports)))
-         (qdef (if (equal qdef-raw "") "" (resolve-quoted-def src src-data (if bundle "auto" qdef-raw))))
+         (qdef (if (equal qdef-raw "")
+                   (if has-pre (error "build_fs_leaf_obj: standalone source cannot use a quoted prelude") "")
+                   (resolve-quoted-def src src-data (if bundle "auto" qdef-raw))))
          (eff-qdef (cat (if explicit "xa-w3-common-src," "")
                         (if (null groups) "" (cat "xa-ml-" (string-join groups "-src,xa-ml-") "-src,")) qdef))
          (sc-path (cat out ".sha256"))

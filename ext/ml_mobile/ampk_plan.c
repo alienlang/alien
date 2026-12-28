@@ -1,4 +1,4 @@
-/* AMPK structural validation. PLAN and MEMPLAN checks live in ampk_view_s.aln. */
+/* AMPK structural validation. PLAN and MEMPLAN checks live in ampk_view_leaf_s.als. */
 #include "ampk_internal.h"
 #include "ampk_plan.h"
 

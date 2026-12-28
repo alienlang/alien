@@ -1,5 +1,5 @@
 /* AMPK vision executors: thin target-uniform C11 orchestration forwarding AMPK-RS1 resize,
- * IMAGE_NORM, PATCH_EMBED gather, POOL_MEAN, and L2_NORM to lib/ml_mobile_vision_native.aln. */
+ * IMAGE_NORM, PATCH_EMBED gather, POOL_MEAN, and L2_NORM to ampk_vision_e10_s.als. */
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 

@@ -4,7 +4,7 @@
 ;;; Strictly pure (--caps none --strict-types), zero library imports.
 ;;; Implements exact GGUF Q8_0 (34-byte blocks: f16 d + 32 i8 quants) dotted with AMPK A8_32
 ;;; (36-byte blocks: f16 d + i16 bsum + 32 i8 quants), bit-identical (0 ULP) to
-;;; ext/ml_mobile/ampk_scalar_s.aln, ampk_tier_dotprod.c, ampk_tier_wasm.c and
+;;; ext/ml_mobile/ampk_scalar_s.als, ampk_tier_dotprod.c, ampk_tier_wasm.c and
 ;;; lib/ml_mobile/ref_numerics.aln:
 ;;;   - Exact i32 integer accumulation of signed i8 products per 32-element block
 ;;;   - Binary16 scale widening via native `f16-bits->f32` (`l.f16.widen` -> F16C vcvtph2ps /

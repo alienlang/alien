@@ -281,7 +281,7 @@
 
   ;; Recompute the source closure in a fixed order with unambiguous fixed-width digest boundaries.
   (def run ((pin str) (host (pair str str)) (self bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
-    (let* ((w (source "ext/ml_mobile/ampk_whisper_s.als")) (b (source "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
+    (let* ((w (source "ext/ml_mobile/ampk_whisper_s.als")) (b (source "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))
            (samp (source "ext/ml_mobile/ampk_sample_s.als")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
            (digest (crypto/sha256-hex (cat (crypto/sha256-hex w) (crypto/sha256-hex b)
                                            (crypto/sha256-hex samp) (crypto/sha256-hex pure))))
@@ -296,6 +296,5 @@
                  (if (not (car res)) res
                    (progn (print (cat "[PASS] control Pure/Lean: 154 transitions, 3 traces, "
                                       (str (+ (len (vectors)) (len (extremes)))) " boundaries"))
-                          (native-check dir (cat "(def- xa-mlm-whisper-replay-src () '(" w "\n))\n" b
-                                                 "\n(def- xa-mlm-sample-e10-src () '(\n" samp "\n))\n")
+                          (native-check dir (cat "(def xa-mlm-replay-mobile-leaves () '(\n" w "\n" b "\n))\n(def- xa-mlm-sample-e10-src () '(\n" samp "\n))\n")
                                         table host self lean pure (cdr res))))))))))))

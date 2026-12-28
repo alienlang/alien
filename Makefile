@@ -2603,24 +2603,19 @@ check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 # -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
+MLM_VIEW_SRC := $(MLM_DIR)/leaves/ampk_view_leaf_s.als
 MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
 # Runtime archive supports Linux (x86_64/aarch64) and Apple Silicon macOS (DARWIN_HOST=Darwin-arm64);
 # Intel macOS (Darwin-x86_64) and unknown host OS/arch are rejected fail-closed via MLM_HOST_ERR / check-ampk-host.
 MLM_HOST_ERR := $(if $(filter unsupported,$(MLM_FS_TARGET)),ml-mobile-runtime unsupported host arch: $(HOST_ARCH),$(if $(filter Darwin,$(HOST_OS)),$(if $(DARWIN_HOST),,ml-mobile-runtime does not support Intel macOS (Darwin-$(HOST_ARCH)); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64)),$(if $(filter Linux,$(HOST_OS)),,ml-mobile-runtime unsupported host OS: $(HOST_OS); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64))))
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
-MLM_FP_QUOTED := vision
-MLM_FP_LEAVES := math $(MLM_FP_QUOTED)
-MLM_LEAF_DIR := lib/ml_mobile_mods/
-MLM_NATIVE_TYPED := open_fits metal_meta_leaf metal_e3 host_e3
-MLM_OPEN_PROC_SRC := $(MLM_DIR)/ampk_open_proc_s.als
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
-define MLM_WT_BUILD
-	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$(1)_native.aln \
-		--quoted-def xa-mlm-$(1)-$(2)-src --out-obj $(MLM_BUILD)/$(1)_native.o
-endef
+MLM_FP_SRCS := $(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/leaves/ampk_vision_e10_s.als
+MLM_WT_SRCS := $(MLM_DIR)/leaves/ampk_tok_e9_s.als $(MLM_DIR)/ampk_xxh64_e11_s.als
+MLM_NATIVE_TYPED := open_fits metal_meta_leaf metal_e3 host_e3
+MLM_OPEN_PROC_SRC := $(MLM_DIR)/ampk_open_proc_s.als
 # Audit ELF on every host and preserve dead-strip metadata when emitting Mach-O.
 define MLM_TYPED_BUILD
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
@@ -2693,15 +2688,28 @@ check-ampk-host:
 
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
+# View and PLAN must pass the strict section and relocation audit before archiving.
+MLM_AUDIT_DEPS := ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
+define MLM_BUILD_AUDITED_LEAF
+	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
+	mkdir -p $(@D)
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --file $< \
+		--target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --optimize-size --out $@
+endef
+$(MLM_BUILD)/ampk_view_s.o: $(MLM_VIEW_SRC) $(MLM_AUDIT_DEPS)
+	$(MLM_BUILD_AUDITED_LEAF)
+
+$(MLM_BUILD)/ampk_plan_s.o: $(MLM_DIR)/leaves/ampk_plan_leaf_s.als $(MLM_AUDIT_DEPS)
+	$(MLM_BUILD_AUDITED_LEAF)
+
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
-	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(MLM_DIR)/ampk_math_e10_s.als \
-	$(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
-	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_whisper_s.als \
+	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) \
+	$(MLM_BUILD)/ampk_view_s.o $(MLM_BUILD)/ampk_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
+	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
-	$(MLM_FP_QUOTED:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) $(MLM_DIR)/ampk_xxh64_e11_s.als \
-	$(MLM_LEAF_DIR)ml_mobile_tok_native.aln \
+	$(MLM_FP_SRCS) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2715,33 +2723,28 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_meta_leaf_s.als,metal_meta_native)
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_e3_s.als,metal_e3_native)
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_host_e3_s.als,host_e3_native)
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_view_s.aln \
-		--quoted-def xa-mlm-view-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/ampk_view_s.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_plan_s.aln \
-		--quoted-def xa-mlm-ops-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/ampk_plan_s.o
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_scalar_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_sample_s.als --out-obj $(MLM_BUILD)/sample_e10_native.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_math_e10_s.als --out-obj $(MLM_BUILD)/math_e10_native.o
-	build/alien --alien-s --allow-fp-simd --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_whisper_s.als --out-obj $(MLM_BUILD)/ampk_whisper_s.o
-	for u in $(MLM_FP_QUOTED); do \
-		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
-			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$${u}_native.aln \
-			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
-	done
-	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_ops_speech_s.als --out-obj $(MLM_BUILD)/ampk_ops_speech_s.o
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
-	$(call MLM_WT_BUILD,tok,e9)
-	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_xxh64_e11_s.als \
-		--out-obj $(MLM_BUILD)/xxh64_native.o
+	for src in $(MLM_FP_SRCS); do \
+		u=$${src##*/ampk_}; \
+		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
+			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file "$$src" \
+			--out-obj $(MLM_BUILD)/$${u%_s.als}_native.o || exit 1; \
+	done
+	build/alien --alien-s --allow-fp-simd --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_whisper_s.als --out-obj $(MLM_BUILD)/ampk_whisper_s.o
+	for src in $(MLM_WT_SRCS); do \
+		u=$${src##*/ampk_}; u=$${u%_s.als}; \
+		build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
+			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file "$$src" \
+			--out-obj $(MLM_BUILD)/$${u%_*}_native.o || exit 1; \
+	done
 	build/alien --target $(MLM_WT_TARGET) --hidden -Os --verify-ir $(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) \
 		--file $(MLM_DIR)/ampk_run_s.als --out-obj $(MLM_BUILD)/ampk_run_s.o
 	rm -f $@
@@ -2751,7 +2754,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o \
 		$(MLM_BUILD)/ampk_plan_s.o $(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o \
-		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o) \
+		$(MLM_BUILD)/math_e10_native.o $(MLM_BUILD)/vision_e10_native.o \
 		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel

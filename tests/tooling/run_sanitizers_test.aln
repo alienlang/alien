@@ -7,7 +7,6 @@
 ;;; A missing sanitizer tier prints [SKIP]; --strict requires working ASan+UBSan and Valgrind toolchains.
 ;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
 
-(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
@@ -195,31 +194,34 @@
 (def- mlm-fs-leaf-spec ((wd str) (label str) (src str) (qdef str) (out-name str)) -> any !exec
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" src "--visibility" "hidden" "--out" (sh/path-join wd out-name))
-               (if (equal qdef "") nil (list "--quoted-def" qdef))
-               (cond ((equal (sh/basename src) "ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
-                     ((or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
-                          (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size")) (t nil)))
+                     "--visibility" "hidden" "--out" (sh/path-join wd out-name))
+               (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
+               (cond ((equal src "ext/ml_mobile/ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
+                     ((or (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
+                          (equal src "ext/ml_mobile/leaves/ampk_plan_leaf_s.als")
+                          (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
+                     (t nil)))
        nil nil 300))
 
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
 (def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) (!exec !fs-ro)
   (if (null names) nil
     (let* ((name (car names))
-           (source (cond
-                     ((equal name "speech") (list "ext/ml_mobile/ampk_ops_speech_s.als"))
-                      ((equal name "math") (list "ext/ml_mobile/ampk_math_e10_s.als"))
-                     ((member name (list "scalar" "sample")) (list (cat "ext/ml_mobile/ampk_" name "_s.als")))
-                     (t (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
-                              "--quoted-def" (cat "xa-mlm-" name "-e10-src")))))
+           (src (cond ((or (equal name "sample") (equal name "scalar"))
+                       (cat "ext/ml_mobile/ampk_" name "_s.als"))
+                      ((equal name "speech") "ext/ml_mobile/ampk_ops_speech_s.als")
+                      ((equal name "vision") "ext/ml_mobile/leaves/ampk_vision_e10_s.als")
+                      (t "ext/ml_mobile/ampk_math_e10_s.als")))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
-           (args (if (equal name "scalar")
-                   (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
-                                 (car target) out) (cdr target))
-                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir" "--file")
-                           source (list "--out-obj" out "--target") target)))
+           (args (cond
+                   ((equal name "scalar")
+                    (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
+                                  (car target) out) (cdr target)))
+                   (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                    "--file" src
+                                    "--out-obj" out "--target") target))))
            (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
       (cons job (mlm-fp-jobs wd host (cdr names))))))
 
@@ -975,10 +977,10 @@
                                                        "ext/ml_mobile/ampk_host_e3_s.als" ""
                                                        "mlm_host_e3_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_view_s.o build"
-                                                       "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src"
+                                                       "ext/ml_mobile/leaves/ampk_view_leaf_s.als" ""
                                                        "mlm_ampk_view_s.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile tok_native.o build"
-                                                       "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src"
+                                                       "ext/ml_mobile/leaves/ampk_tok_e9_s.als" ""
                                                        "mlm_tok_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_whisper_s.o build"
                                                        "ext/ml_mobile/ampk_whisper_s.als" ""
@@ -999,7 +1001,7 @@
                                                "ext/ml_mobile/ampk_xxh64_e11_s.als" ""
                                                "mlm_xxh64_native.o")
                                              (mlm-fs-leaf-spec wd "ml_mobile ampk_plan_s.o build"
-                                               "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "mlm_ampk_plan_s.o"))
+                                               "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" "mlm_ampk_plan_s.o"))
                                        (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)

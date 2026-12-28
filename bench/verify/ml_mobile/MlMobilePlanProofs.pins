@@ -5,14 +5,14 @@
 ;;; live constants derived from `lib/ml_mobile/{ampk_check,ampk_defs,ampk_plan_check,ref_sample}.aln`
 ;;; and `bench/verify/ml_mobile/verify_plan.aln`,
 ;;; and C/model-only constants checked against the Lean source text by `check-ml-mobile-vectors.aln`.
-;;; `piece-sha256` binds the trimmed `xa-mlm-piece-src` slice of `ext/ml_mobile/ampk_view_s.aln`
-;;; (Section 7.8), replayed against whitespaceEnd by tests/ml_mobile/mlm_view.aln.
+;;; The piece digest binds the UTF-8 decoder and scanner (Section 7.8) in both Typed Alien-S view leaves.
+;;; tests/ml_mobile/mlm_view.aln replays the scanner against whitespaceEnd.
 ;;; Update only in a reviewed diff.
 
 (ml-mobile-pin
   (lean-version "4.36.0")
   (prefix-sha256 "65e8a91d9c3da1b9bd56a9c7d8701cec057eb0683dcf1008ba58eea180a1e388")
-  (piece-sha256 "be362abfde35b6a3801d49acb2a291f4b694ff74e55cefa6b305cec2ef3b4b22")
+  (piece-sha256 "76ea207d6abb90de68e16e48d21e00d5411aa2de0c9573e094c4067dbe8ab1c1")
   (lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
   (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
   (pinned-constants

@@ -615,16 +615,29 @@
            ((eq (car mres) 'err) (cons nil (cat pins-file ": " (cdr mres))))
            (t (cons t (cat pins-file " verified (sha256=" (sub got-sha 0 12) "...)")))))))))
 
-;; Bind the arithmetic model's differential replay to the production decoder and scanner, not other PLAN leaves.
-(def- audit-piece-pin ((pins-raw str) (view-raw str)) -> (pair bool str)
-  (let* ((src (normalize-lf view-raw))
-         (lo (string-find src "(def xa-mlm-piece-src" 0))
-         (hi (string-find src "(def xa-mlm-tail-src" 0))
+;; Locate the decoder and piece scanner without including tokenizer request validation.
+(def- piece-source ((src str)) -> str
+  (let* ((lo (string-find src "(def- ampk_utf8 " 0))
+         (hi (if (fx< lo 0) -1 (string-find src "\n\n;; Check the tokenizer request" lo))))
+    (if (fx> hi lo) (sub src lo hi) "")))
+
+;; Compare the complete shared tokenizer block byte-for-byte, including request validation.
+(def- tokenizer-source ((src str) (hosted bool)) -> str
+  (let* ((lo (string-find src ";; Section 7.8. The tokenizer and META reader" 0))
+         (hi (if hosted (string-find src "\n;; BEGIN AMPK META tail" 0) (len src))))
+    (if (and (fx>= lo 0) (fx> hi lo)) (sub src lo hi) "")))
+
+;; Bind the decoder and scanner in both production and the isolated component.
+(def- audit-piece-pin ((pins-raw str) (piece-raw str) (view-raw str)) -> (pair bool str)
+  (let* ((piece (piece-source (normalize-lf piece-raw)))
+         (shared (tokenizer-source piece-raw nil))
          (parsed (parse-pins pins-raw)))
     (cond
       ((not (car parsed)) (cons nil (cat "piece pin: " (cdr parsed))))
-      ((not (and (fx>= lo 0) (fx> hi lo))) (cons nil "piece-sha256: production slice not found"))
-      ((not (equal (at (cdr parsed) 6) (crypto/sha256-hex (s/trim (sub src lo hi)))))
+      ((equal piece "") (cons nil "piece-sha256: production slice not found"))
+      ((or (equal shared "") (not (equal shared (tokenizer-source view-raw t))))
+       (cons nil "piece-sha256: isolated tokenizer and production helper bytes differ"))
+      ((not (equal (at (cdr parsed) 6) (crypto/sha256-hex piece)))
        (cons nil "piece-sha256 mismatch for the ampk_view_piece production slice"))
       (t (cons t "ok")))))
 
@@ -644,10 +657,10 @@
            (sub src p (string-find src "\n" p)) "\n" (sub src q (string-find src "\n" q)) "\n"
            (source-group src "  (def dt-q4-k " "  (def has-kind " 0) "\n"))))
 
-;; Drop only the two closing parentheses of the quoted generator list and enclosing producer.
+;; Bind only the native tensor geometry and span checks.
 (def- tensor-source ((src str)) -> str
-  (cat (source-group src "    (def ampk_view_check " "    (def ampk_view_check " 2) "\n"
-       (source-group src "    (struct-layout Span " "    (def ampk_view_tensors " 2)))
+  (cat (source-group src "(def ampk_view_check " "(def ampk_view_check " 0) "\n"
+       (source-group src "(struct-layout Span " "(def ampk_view_tensors " 0)))
 
 ;; Bind the exact production closure as well as the proof-file digests and live constants in .pins.
 (def- source-pins () -> (list (pair str str))
@@ -655,14 +668,14 @@
     (cons "ml_mobile/ref_numerics" "e4e1702ce29acee1550fde00dd445b7983e49d623d0b787806f3490443cec508")
     (cons "ml/bin_codec" "b8bab1c3c13338652d5e5e0dc71013e6978f5cd0ace4cfeeab489dd49fa023de")
     (cons "ml/num" "d39a18ca5629e88761bc84e744cbd86ee1851b0c6833381d488326c669c28cc7")
-    (cons "ml_mobile/kernels_q8" "5fa74d73195b8c1dd5f754db4ff455b4b4fa47d0ca7d3248cecb548cb6047818")
+    (cons "ml_mobile/kernels_q8" "48c6f486b44b41b7b3c3571018c78c91834c272d2b99b7914a96c0815bce5f13")
     (cons "ml_mobile/ref_layout" "df79936ba473dbdf4d2a655b67361ac17d09d549058c950d4cec63e15a604e6d")
-    (cons "ml_mobile/ampk_check" "e05fb47e977eba21e797df4ff251eb2bd6f79fa2b0c6bf6914b48568324e6676")
+    (cons "ml_mobile/ampk_check" "294ce8e4ed625db506738ea205c693be7d497498c08458b4a95153befc43d7ac")
     (cons "ml_mobile/ampk_defs" "08c873c778a51ed6975930f96cd8504782ca35319bbbad49e5ac5ac0bddb02ff")))
 
 ;; Pin the native tensor and pool inputs independently of the scratch differential.
 (def- native-pins () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_view_s.aln" "155374edf36483d07abb98c914f021719fa46a8d221b9aa3aa328f82ac269f1b")
+  (list (cons "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "f92fba10d2fb9c2c895b965b15bfb119f7595c130d145964fbcd4988203f5ace")
         (cons "ext/ml_mobile/ampk_host_e3_s.als" "a9877c8c28a549d16dd0fc80a32fad62cdc3e952418d22488cd1c842d742310f")))
 
 ;; Pin Q8 through q8-0-dot-row-bits and all its callees, excluding unrelated GEMV and unpacked i32 paths.
@@ -671,7 +684,7 @@
     ((equal path "lib/ml_mobile/kernels_q8.aln")
      (let ((end (string-find src "  ;; Row loop for q8-0-gemv!" 0))) (if (fx> end 0) (sub src 0 end) "")))
     ((equal path "lib/ml_mobile/ampk_defs.aln") (defs-source src))
-    ((equal path "ext/ml_mobile/ampk_view_s.aln") (tensor-source src))
+    ((equal path "ext/ml_mobile/leaves/ampk_view_leaf_s.als") (tensor-source src))
     ((equal path "ext/ml_mobile/ampk_host_e3_s.als")
      (source-group (cat src "\n") "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 0))
     (t src)))
@@ -714,9 +727,10 @@
                 (a (audit-pin-pair lf (read-file lf) pf pins manifest-ver))
                 (p (cond
                      ((not (car a)) a)
-                     ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln")))
+                     ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
+                                                     (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als")))
                      ((equal lf (vision-lean-path))
-                      (audit-vision-pin pins (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln")
+                      (audit-vision-pin pins (read-file "ext/ml_mobile/leaves/ampk_vision_e10_s.als")
                                        (read-file "bench/verify/ml_mobile/verify_vision.aln")))
                      ((equal lf (control-lean-path)) (cv/run (at (cdr (parse-pins pins)) 6) host self))
                      (t a))))
@@ -1433,8 +1447,8 @@
 ;; a smaller ceiling rejects the exact 1 GiB input with rule 67. Replay clean after all mutants.
 (def- check-native ((dir str) (arm bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((tensor (read-leaf (car (native-pins)))) (pool (read-leaf (cadr (native-pins))))
-         (view (normalize-lf (read-file "ext/ml_mobile/ampk_view_s.aln")))
-         (scratch (source-group view "    (def ampk_view_scratch " "    (def ampk_view_scratch " 2))
+         (view (normalize-lf (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als")))
+         (scratch (source-group view "(def ampk_view_scratch " "(def ampk_view_scratch " 0))
          (leaves (cat tensor "\n" pool "\n" scratch)) (mut (s/replace-all pool "(if (< tid r) 1 0)" "0"))
          (small (s/replace-all tensor "(u>= (- size 1) 1073741824)" "(u>= (- size 1) 1073741823)"))
          (inclusive (s/replace-all pool "(u< tid nt)" "(u<= tid nt)"))
@@ -1756,21 +1770,24 @@
                     (progn (print-err "[FAIL] self-test 21 (non-ident numeric boundary helper)") 1))))
     (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21-pin f21-tok))))))))))
 
-;; Stale and absent piece-sha256 pins must both fail closed against the live production slice.
+;; Reject stale pins and drift between the two copies of the tokenizer helpers.
 (def- run-neg-fixtures-d ((mver str)) -> i64 (!io !fs-ro)
   (let* ((lf (plan-lean-path))
          (pf "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
          (pins (read-file pf))
-         (view (read-file "ext/ml_mobile/ampk_view_s.aln"))
+         (view (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als"))
          (field "(piece-sha256 \"")
-         (run (lambda ((p0 str)) (audit-piece-pin p0 view)))
+         (piece (read-file "ext/ml_mobile/leaves/ampk_tokenize_view_s.als"))
+         (run (lambda ((p0 str)) (audit-piece-pin p0 piece view)))
          (f22 (expect-mutated-fail "22 (stale piece-sha256)" pins field
                 (cat "(piece-sha256 \"" (make-const-str 64 48) "\")\n  ;; ")
                 run "piece-sha256 mismatch"))
          (f23 (expect-mutated-fail "23 (absent piece-sha256)" pins field ";; " run "piece-sha256 mismatch"))
+         (drift (expect-mutated-fail "isolated tokenizer helper drift" piece "(return 7)" "(return 6)"
+                  (lambda ((p0 str)) (audit-piece-pin pins p0 view)) "production helper bytes differ"))
          (ok (audit-pin-pair lf (read-file lf) pf pins mver)))
     (if (car ok)
-      (fx+ f22 f23)
+      (fx+ drift (fx+ f22 f23))
       (progn (print-err (cat "[FAIL] self-test 22/23 positive control: " (cdr ok))) 1))))
 
 ;; Give each decoy a matching full-file hash, so rejection must come from the scoped anchor check.
@@ -1877,7 +1894,7 @@
 (def- vision-pin-fixtures ((mver str)) -> i64 (!io !fs-ro)
   (let* ((pf (vision-pins-path)) (pins (read-file pf))
          (lf (vision-lean-path)) (proof (read-file lf))
-         (native (read-file "lib/ml_mobile_mods/ml_mobile_vision_native.aln"))
+         (native (read-file "ext/ml_mobile/leaves/ampk_vision_e10_s.als"))
          (contract (read-file "bench/verify/ml_mobile/verify_vision.aln")))
     (+ (expect-mutated-fail "24 (native Q22 drift)" native "(shr v 22)" "(shr v 21)"
          (lambda ((m str)) (audit-vision-pin pins m contract)) "piece-sha256 mismatch")
