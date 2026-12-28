@@ -1,0 +1,216 @@
+;;; Graceful shutdown, transport admission and extension boot policy for win64_ops_resilience_parity_test.aln.
+;;; Every refusal names its exact error, because these checks run before a listener opens and a wrong
+;;; reason would send an operator to the wrong setting. Origins follow RFC 1123 and canonical IP text.
+
+(import mvc.ext_core :as e)
+(import mvc.transport_core :as tr)
+(import ops_show :as w)
+(import result :as res)
+(import web.types :as wt)
+
+;; Drain grace bounds and shutdown flag files, including traversal and control bytes.
+(def- s1 () -> str
+  (cat (w/check "S1 drain constants and grace"
+         (list (list (tr/MVC-DEFAULT-DRAIN-GRACE-MS) (tr/MVC-MAX-DRAIN-GRACE-MS) (tr/MVC-TEARDOWN-BUDGET-MS)
+                     (tr/MVC-H1-MAX-NONCE-SLOT) (tr/MVC-UNIFIED-NONCE-SLOT) (tr/MVC-DIRECT-NONCE-SLOT)
+                     (tr/MVC-NONCE-SEQ-LIMIT) (tr/MVC-NONCE-BLOCK-SIZE))
+               (w/each tr/mvc-validate-drain-grace (list -1 0 15000 300000 300001)))
+         (list (list 15000 300000 28000 15999 65534 65535 1099511627776 4096)
+               (list (res/Err "transport: drain-grace-ms must be >= 0") (res/Ok 0) (res/Ok 15000) (res/Ok 300000)
+                     (res/Err "transport: drain-grace-ms exceeds 300000 ms cap"))))
+    (w/check "S1 shutdown triggers"
+      (w/each tr/mvc-validate-shutdown-trigger
+        (list (tr/ShutdownNone) (tr/ShutdownFlagFile "/run/app/stop" 10) (tr/ShutdownFlagFile "/s" 60000)
+              (tr/ShutdownFlagFile "" 100) (tr/ShutdownFlagFile "run/stop" 100) (tr/ShutdownFlagFile "/run/" 100)
+              (tr/ShutdownFlagFile (cat "/run/" (bytes-byte 1) "stop") 100)
+              (tr/ShutdownFlagFile "/run/../stop" 100) (tr/ShutdownFlagFile "/run//stop" 100)
+              (tr/ShutdownFlagFile "/run/./stop" 100) (tr/ShutdownFlagFile "/run/stop" 9)
+              (tr/ShutdownFlagFile "/run/stop" 60001) (tr/ShutdownFlagFile (cat "/" (w/rep "a" 4096)) 100)))
+      (list (res/Ok t) (res/Ok t) (res/Ok t)
+            (res/Err "transport: shutdown flag path length must be in 2..4096")
+            (res/Err "transport: shutdown flag path must be absolute")
+            (res/Err "transport: shutdown flag path must not end with '/'")
+            (res/Err "transport: shutdown flag path contains control bytes")
+            (res/Err "transport: shutdown flag path contains invalid segments")
+            (res/Err "transport: shutdown flag path contains invalid segments")
+            (res/Err "transport: shutdown flag path contains invalid segments")
+            (res/Err "transport: shutdown flag poll-ms must be in 10..60000")
+            (res/Err "transport: shutdown flag poll-ms must be in 10..60000")
+            (res/Err "transport: shutdown flag path length must be in 2..4096")))))
+
+;; Unified origin and port validation, with the production ban on an ephemeral port.
+(def- s2 () -> str
+  (let ((v (lambda ((origin str) (app i64) (port i64) (tls bool) (h3 bool) (clr bool)) -> (res/Result bool str)
+             (tr/mvc-validate-unified-origin-port origin app port "0.0.0.0" tls h3 clr nil))))
+    (cat (w/check "S2 accepted origins"
+           (list (funcall v "https://api.example" 443 443 t nil nil)
+                 (funcall v "https://api.example:443" 0 443 nil t nil)
+                 (funcall v "http://localhost:8080" 8080 8080 nil nil t)
+                 (funcall v "https://[2001:db8::1]:8443" 8443 8443 t nil nil)
+                 (funcall v "http://127.0.0.1" 80 80 nil nil t)
+                 (tr/mvc-validate-unified-origin-port "" 0 0 "127.0.0.1" nil nil t t)
+                 (list (tr/mvc-origin-https-p "https://api.example") (tr/mvc-origin-https-p "http://api.example")
+                       (tr/mvc-session-cookie-name-for-origin "https://api.example")
+                       (tr/mvc-session-cookie-name-for-origin "http://api.example")))
+           (list (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok t) (list t nil "__Host-sid" "sid")))
+      (w/check "S2 origin refusals"
+        (list (funcall v "https://api.example" -1 443 t nil nil)
+              (funcall v "https://api.example" 443 65536 t nil nil)
+              (funcall v "https://api.example" 443 443 nil nil nil)
+              (funcall v "https://api.example" 443 443 t nil t)
+              (funcall v "https://api.example" 8443 443 t nil nil)
+              (funcall v "" 0 0 nil nil t)
+              (tr/mvc-validate-unified-origin-port "" 0 0 "192.168.1.1" nil nil t t)
+              (funcall v "" 443 443 t nil nil)
+              (funcall v "https://api.example " 443 443 t nil nil)
+              (funcall v "ftp://api.example:8080" 8080 8080 nil nil t)
+              (funcall v "http://api.example:443" 443 443 t nil nil)
+              (funcall v "https://user@api.example" 443 443 t nil nil)
+              (funcall v "https://api.example/x" 443 443 t nil nil)
+              (funcall v "https://api.example?x=1" 443 443 t nil nil)
+              (funcall v "https://api.example#x" 443 443 t nil nil)
+              (funcall v "https://api..example" 443 443 t nil nil)
+              (funcall v "https://999.1.1.1" 443 443 t nil nil)
+              (funcall v "https://[2001:0db8::1]" 443 443 t nil nil)
+              (funcall v "https://api.example:8443" 443 443 t nil nil)
+              (funcall v "https://api.example:0443" 443 443 t nil nil))
+        (list (res/Err "transport: MvcAppCfg.port outside 0..65535")
+              (res/Err "transport: UnifiedServerCfg.port outside 0..65535")
+              (res/Err "transport: at least one unified transport must be enabled")
+              (res/Err "transport: cannot enable both TLS and cleartext")
+              (res/Err "transport: MvcAppCfg.port disagrees with UnifiedServerCfg.port")
+              (res/Err "transport: port == 0 is forbidden in production (test-only loopback override requires empty origin)")
+              (res/Err "transport: port == 0 is forbidden in production (test-only loopback override requires empty origin)")
+              (res/Err "transport: non-empty canonical origin required when port > 0")
+              (res/Err "transport: origin contains whitespace or control bytes")
+              (res/Err "transport: origin scheme must be https or http")
+              (res/Err "transport: TLS/H3 unified mode requires canonical https:// origin")
+              (res/Err "transport: origin must not contain userinfo")
+              (res/Err "transport: origin must not contain a path")
+              (res/Err "transport: origin must not contain a query")
+              (res/Err "transport: origin must not contain a fragment")
+              (res/Err "transport: origin host is invalid or non-canonical")
+              (res/Err "transport: invalid canonical origin URL")
+              (res/Err "transport: origin host is invalid or non-canonical")
+              (res/Err "transport: origin port does not match unified listener port")
+              (res/Err "transport: origin must be canonical lowercase authority without leading-zero port"))))))
+
+;; Peer addresses, loopback origins and forwarding headers. Anything malformed fails closed, which is
+;; what keeps a spoofed peer string from looking local.
+(def- s3 () -> str
+  (cat (w/check "S3 peers"
+         (list (w/each tr/mvc-strip-peer-port
+                 (list "127.0.0.1:54321" "127.0.0.1" "[::1]:54321" "[2001:db8::1]" "::1" "127.0.0.1:0"
+                       "127.0.0.1:054321" "127.0.0.1:65536" "[127.0.0.1]:80" "example.com:80" "1.2.3.4:80:90" ""))
+               (w/each tr/mvc-peer-is-loopback-p
+                 (list "127.0.0.1:80" "127.255.0.1" "[::1]:80" "::ffff:127.0.0.1" "128.0.0.1" "::2" "" "localhost")))
+         (list (list "127.0.0.1" "127.0.0.1" "::1" "2001:db8::1" "::1" nil nil nil nil nil nil nil)
+               (list t t t t nil nil nil nil)))
+    (w/check "S3 loopback origins and forwarding"
+      (list (w/each tr/mvc-origin-is-loopback-http-p
+              (list "http://localhost:8080" "http://127.0.0.2" "http://[::1]:8080" "https://localhost"
+                    "http://localhost.example" "http://192.168.1.1" "http://localhost/x" "http://localhost:08080" ""))
+            (w/each (lambda ((hs (list (pair str str)))) -> bool (tr/mvc-has-forwarding-headers-p (w/req "GET" "/x" "h" hs "")))
+              (list nil (list (cons "host" "h")) (list (cons "X-Forwarded-For" "1.2.3.4"))
+                    (list (cons "forwarded" "for=1.2.3.4")) (list (cons "x-real-ip" "1.2.3.4"))
+                    (list (cons "Via" "1.1 proxy")) (list (cons "x-forwarded" "no")))))
+      (list (list t t t nil nil nil nil nil nil) (list nil nil t t t t nil)))))
+
+;; Rate keys, job and stream admission bounds, deadlines and the 429 response.
+(def- e1 () -> str
+  (cat (w/check "E1 rate keys and bounds"
+         (list (list (e/rate-key-string "10.0.0.1" "1.2.3.4" t "tok" 7) (e/rate-key-string "10.0.0.1" "" nil "tok" 7)
+                     (e/rate-key-string "" "" nil "" 7) (e/rate-key-string "" "" nil "" 0) (e/MVC-RATE-MAX-FIELD-BYTES))
+               (list (e/rate-call-fields-ok-p (w/rep "t" 128) (w/rep "p" 8192) "" "" "")
+                     (e/rate-call-fields-ok-p (w/rep "t" 129) "" "" "" "")
+                     (e/rate-call-fields-ok-p "" "" "" (w/rep "b" 8193) ""))
+               (list (e/ext-boot-conflicts t t nil nil) (e/ext-boot-conflicts nil nil t t) (e/ext-boot-conflicts t nil t nil))
+               (list (w/resp (e/ext-rate-429-resp 0)) (w/resp (e/ext-rate-429-resp 30))))
+         (list (list "ip:1.2.3.4" "bearer:tok" "uid:7" "anonymous" 8192)
+               (list t nil nil)
+               (list "mvc: MvcAppCfg.rate and MvcExtOpts.rate-gate are mutually exclusive"
+                     "mvc: MvcAppCfg.gzip and MvcExtOpts.resp-encode are mutually exclusive" nil)
+               (list (list 429 (list (cons "Retry-After" "1") (cons "content-type" "text/plain; charset=utf-8")) nil "Too Many Requests")
+                     (list 429 (list (cons "Retry-After" "30") (cons "content-type" "text/plain; charset=utf-8")) nil "Too Many Requests"))))
+    (w/check "E1 job stream and clock bounds"
+      (list (list (e/mvc-validate-job-scalars "mail" 4 60000 300000 100) (e/mvc-validate-job-scalars "" 4 60000 300000 100)
+                  (e/mvc-validate-job-scalars "a|b" 4 60000 300000 100) (e/mvc-validate-job-scalars "mail" 65 60000 300000 100)
+                  (e/mvc-validate-job-scalars "mail" 4 59 300000 100) (e/mvc-validate-job-scalars "mail" 4 300001 300000 100)
+                  (e/mvc-validate-job-scalars "mail" 4 60000 300000 4))
+            (list (e/mvc-validate-stream-scalars 8 64) (e/mvc-validate-stream-scalars 65 64)
+                  (e/mvc-validate-stream-scalars 0 64) (e/mvc-validate-stream-scalars 8 0))
+            (w/each e/mvc-close-status-p (list 200 400 408 411 413 414 417 429 431 499 500 503))
+            (list (e/mvc-rate-slice-ms 0 100000000 nil) (e/mvc-rate-slice-ms 0 5000000 nil)
+                  (e/mvc-rate-slice-ms 0 500000 nil) (e/mvc-rate-slice-ms 5000000 5000000 nil)
+                  (e/mvc-rate-slice-ms 0 100000000 t)))
+      (list (list nil "mvc: invalid job pool settings" "mvc: invalid job pool settings" "mvc: invalid job pool settings"
+                  "mvc: invalid job pool settings" "mvc: invalid job pool settings" "mvc: invalid job pool settings")
+            (list nil "mvc: invalid stream limits" "mvc: invalid stream limits" "mvc: invalid stream limits")
+            (list nil t t t t t t nil t nil t t)
+            (list 10 5 1 0 0)))
+    (w/check "E1 boot scalars"
+      (list (e/mvc-validate-cfg-scalars 32 nil "/db" nil 8080 4 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 31 nil "/db" nil 8080 4 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 0 t "/db" nil 8080 4 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil (cat "/d" (bytes-byte 0) "b") nil 8080 4 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" nil 65536 4 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" nil 8080 17 2 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" nil 8080 4 5 "key-1" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" nil 8080 4 2 "bad id" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" t 8080 4 2 "bad id" "" t)
+            (e/mvc-validate-cfg-scalars 32 nil "/db" nil 8080 4 2 "key-1" "https://x" nil))
+      (list nil "mvc: master secret must be at least 32 bytes" nil "mvc: invalid database directory"
+            "mvc: invalid port" "mvc: acceptors must be in 1..16" "mvc: readers must be in 0..4"
+            "mvc: invalid durable key-id" nil "mvc: invalid canonical origin"))))
+
+;; Nonce slots that must never overlap, strict boot parsing and the request preflight.
+(def- e2 () -> str
+  (let ((nul (bytes-byte 0))
+        (pre (lambda ((method str) (path str) (authority str) (hs (list (pair str str))) (body bool) (safe bool)) -> any
+               (let ((r (e/mvc-preflight-core "api.example" (w/req method path authority hs "") body safe)))
+                 (if (null r) nil (w/resp r))))))
+    (cat (w/check "E2 nonce slots"
+           (list (list (e/mvc-conn-nonce-slot 0 0) (e/mvc-conn-nonce-slot 15 0) (e/mvc-conn-nonce-slot 15 16760438784)
+                       (e/mvc-conn-nonce-slot 3 16777216) (e/mvc-conn-nonce-slot 1 68719476736))
+                 (list (e/mvc-conn-nonce-seq 0 0) (e/mvc-conn-nonce-seq 12345678 9)
+                       (e/mvc-conn-nonce-seq 68719476735 7) (e/mvc-conn-nonce-seq 68719476736 0))
+                 (list (e/mvc-effective-origin "" 0) (e/mvc-effective-origin "" 8080)
+                       (e/mvc-effective-origin "https://api.example" 0)))
+           (list (list 0 15 15999 19 65536) (list 0 809086353417 1099511562247 1099511627776)
+                 (list "http://127.0.0.1" "http://127.0.0.1:8080" "https://api.example")))
+      (w/check "E2 strict boot parsing"
+        (list (w/each (lambda ((s str)) -> i64 (e/mvc-decimal s 65535))
+                (list "0" "65535" "65536" "00" "01" "" "12a" "-1" "999999999999999999999"))
+              (e/mvc-decimal "10" -1)
+              (list (e/mvc-environ-value (cat "A=1" nul "ALIEN_ACR_MAX_MBOX=64" nul "ALIEN_ACR_MAX_MBOX=99" nul) "ALIEN_ACR_MAX_MBOX=" 0)
+                    (e/mvc-environ-value (cat "XALIEN_ACR_MAX_MBOX=64" nul) "ALIEN_ACR_MAX_MBOX=" 0)
+                    (e/mvc-environ-value "" "A=" 0))
+              (list (e/mvc-registry-scan "key-1\nkey_2\n" 0 (map)) (e/mvc-registry-scan "key-1\nkey-1\n" 0 (map))
+                    (e/mvc-registry-scan "bad id\n" 0 (map)) (e/mvc-registry-scan "key-1" 0 (map)) (e/mvc-registry-scan "" 0 (map)))
+              (w/each e/mvc-key-id-p (list "a" "Key-1_2" "" "a b" "a/b" (w/rep "k" 64) (w/rep "k" 65))))
+        (list (list 0 65535 -1 -1 -1 -1 -1 -1 -1) -1 (list "64" "" "")
+              (list (res/Ok (put (put (map) "key-1" t) "key_2" t)) (res/Err "mvc: invalid key-id registry")
+                    (res/Err "mvc: invalid key-id registry") (res/Err "mvc: invalid key-id registry") (res/Ok (map)))
+              (list t t nil nil nil t nil)))
+      (w/check "E2 preflight"
+        (list (funcall pre "GET" "/x" "api.example" nil nil t)
+              (funcall pre "GET" "/x" "else.example" nil nil t)
+              (funcall pre "GET" "/x" "api.example" (list (cons "host" "else.example")) nil t)
+              (funcall pre "POST" "/static/app.js" "api.example" nil t nil)
+              (funcall pre "TRACE" "/x" "api.example" nil nil t)
+              (funcall pre "GET" "/x" "api.example" nil t t)
+              (w/each e/mvc-bearer-path-eligible-p
+                (list "/api/x" "/static/app.js" "/mvc/stream.js" "/mvc/stream" "/mvc/stream/grant" "/mvc/stream/snapshot"))
+              (list (e/mvc-origin-host-strip "https://api.example:8443") (e/mvc-origin-host-strip "http://API.example")
+                    (e/mvc-origin-host-strip "api.example")))
+        (list nil
+              (list 400 (list (cons "content-type" "text/plain; charset=utf-8")) nil "Invalid Host")
+              (list 400 (list (cons "content-type" "text/plain; charset=utf-8")) nil "Invalid Host")
+              (list 405 (list (cons "Allow" "GET, HEAD") (cons "content-type" "text/plain; charset=utf-8")) nil "Method Not Allowed")
+              (list 405 (list (cons "content-type" "text/plain; charset=utf-8")) nil "Method Not Allowed")
+              (list 400 (list (cons "content-type" "text/plain; charset=utf-8")) nil "Request body not allowed")
+              (list t nil nil nil nil nil)
+              (list "api.example:8443" "" ""))))))
+
+;; Every shutdown and boot-policy claim, in order.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (s1) (s2) (s3) (e1) (e2))))

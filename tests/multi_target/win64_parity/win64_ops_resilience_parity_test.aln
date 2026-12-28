@@ -1,0 +1,60 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_ops_resilience_parity_test.aln -- telemetry, shutdown
+;;; policy, circuit breakers, pools, drains and rate limits print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_ops_resilience_parity cover what earlier suites leave alone. Actor
+;;; tables, timers, timing wheels, SWIM, the GCRA table itself and the otel SDK are already pinned
+;;; elsewhere, so this suite takes the web and MVC shells around them: trusted-proxy chains, the passive
+;;; circuit breaker and its live pool and drain actors, two-stage rate-limit planning, the bounded cache
+;;; shell's queues and credits, trace context and latency histograms, the telemetry producer ring and
+;;; its sixteen metric families, and the transport and boot rules that refuse a bad configuration
+;;; before a listener opens.
+;;; Every case asserts an answer known independently, from the W3C Trace Context example, RFC 9110,
+;;; hand-counted buckets and Prometheus text, exact GCRA arithmetic and the documented cap of each ring
+;;; and credit, including explicit refusals with their exact errors. The fixture helper exports no way
+;;; to print a result without judging it, so a bug shared by both targets still fails. Only then does
+;;; the suite compare Linux at -O1 byte for byte with Linux at -O2 and with a stock Windows program at
+;;; -O1 and -O2, and a tampered copy of each real output must not compare equal.
+;;; The live actors are driven one call at a time. Cooldowns run for a minute and drain timeouts expire
+;;; while work is still held, so no schedule can change an answer, and the programs judge only values
+;;; the actors themselves decide, never a clock reading. No program opens a socket or reads a file.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_ops_resilience_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_ops_resilience_parity")
+
+;; Builds at one level and target, slowest compile first. Only the pool program needs the actor runtime.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (append (h/with-more (h/builds (list "pool") opt win) (h/make-more "" (list "--acr") nil nil 0))
+    (h/builds (list "shutdown" "telemetry") opt win)))
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build, through
+;; `h/same?` itself rather than only the byte predicate under it. Appending a byte is the one change
+;; `h/tampering-refused?` doesn't plant, so it goes through `h/same?` here as well.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (_note (print (cat "    " (h/label b) ": the refusal below is the negative control working")))
+           (ok (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))) (fx> (len out) 1000))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (builds "-O1" nil)) (l2 (builds "-O2" nil)) (w1 (builds "-O1" t)) (w2 (builds "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_ops_resilience_parity" (cdr (sys-argv)) 520 suite))
