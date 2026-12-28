@@ -1,0 +1,280 @@
+;;; tests/audio_rt/windows/wasapi_leaf_s_test.aln -- The WASAPI shim's C ABI on top of `adsp_wasapi_leaf_s.als`.
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/windows/wasapi_leaf_s_test.aln --run main -O2
+;;;   1. Compiles the leaves for x86-64 and AArch64 Linux and for Windows COFF at -O1, -O2 and -Os under `--verify-ir`, checks
+;;;      each MIR and object again with the independent verifier, and requires zero undefined symbols.
+;;;   2. Links the real C shim with each host object, and again with the C copies a default `_WIN32` build uses, and compares
+;;;      the seeded trace of `bridges/wasapi_leaf_driver.aln` with hashes recorded from the C-only shim before the leaves.
+;;;   3. Swaps fields and COM slots in the .als layout, which the C file must refuse to compile against, then plants one fault at
+;;;      a time in private copies of the leaves and of the header, and requires a changed trace.
+;;;   4. With MinGW, links the shim, FIFO and gate as a DLL against real COFF leaf objects, and again without any.
+;;; Prints [SKIP] for a missing tool and 0 on pass.
+
+(import sh :as sh)
+(import str :as s)
+(import audio_rt_host_helpers :only (find-tool repo-root find-qemu))
+
+;; Trace of the C-only shim. A deliberate change to the ABI's behavior is the only reason to record it again.
+(def- golden () -> (list str)
+  (list "init subsets 2507500681" "init dims 1895156866" "start sizes 165632665" "lifecycle 135168139"
+        "stream #(2 2 128 0 0 300) capture 1741652927" "stream #(3 2 64 0 1 480) capture 1852909842"
+        "stream #(1 1 32 0 1 100) capture 1092999490" "stream #(32 3 256 0 1 1024) capture 1432172778"
+        "stream #(1 2 256 1 0 256) capture 1453905105" "stream #(3 1 64 1 1 441) capture 925582380"
+        "stream #(0 2 128 0 0 300) render 1739064206" "stream #(0 1 256 1 0 16384) render 2965644080"
+        "stream #(2 2 64 0 1 200) render 2155316547" "stream #(0 2 128 0 0 300) capture 1949428284"))
+
+;; Apply `f` to each element.
+(def- (each a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool !e
+  (if (null xs) t (progn (f (car xs)) (each f (cdr xs)))))
+
+(def- leaf-src () -> str "ext/audio_rt/windows/adsp_wasapi_leaf_s.als")
+
+;; Run a command that must succeed, and return its standard output.
+(def- must ((what str) (cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "[FAIL] wasapi_leaf_s_test (" what "):\n" (at r 1) (at r 2))))))
+
+;; Compile one leaf module to `out`.o with its header beside it. COFF has no hidden visibility.
+(def- compile-leaf ((root str) (src str) (tgt str) (opt str) (out str) (hdr str)) -> str !exec
+  (must (cat "compile " (sh/basename src) " for " tgt " " opt)
+        (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" opt "--verify-ir" "--target" tgt "--file" src
+                      "--out-obj" (cat out ".o") "--emit-mir" (cat out ".mir") "--emit-header" hdr)
+                (if (equal tgt "x86-64-windows") nil (list "--hidden")))))
+
+;; Little-endian reads for the COFF symbol table.
+(def- u16 ((b str) (i i64)) -> i64 (fx+ (byte b i) (fxshl (byte b (fx+ i 1)) 8)))
+(def- u32 ((b str) (i i64)) -> i64 (fx+ (u16 b i) (fxshl (u16 b (fx+ i 2)) 16)))
+
+;; Count external COFF symbols without a section. Records are 18 bytes: section @12, class @16, aux count @17.
+(def- coff-und ((b str) (tab i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (fx+ tab (fx* 18 i))))
+      (coff-und b tab (fx+ i (fx+ 1 (byte b (fx+ r 17)))) n
+                (if (and (fx= (u16 b (fx+ r 12)) 0) (fx= (byte b (fx+ r 16)) 2)) (fx+ acc 1) acc)))))
+
+;; Fail when a leaf object needs any symbol.
+(def- check-und ((obj str) (tgt str) (nm (? str))) -> bool (!io !fs-ro !exec)
+  (if (equal tgt "x86-64-windows")
+    (let ((b (read-file obj)))
+      (or (and (fx= (u16 b 0) 34404) (fx> (u32 b 12) 8) (fx= (coff-und b (u32 b 8) 0 (u32 b 12) 0) 0))
+          (error (cat "[FAIL] wasapi_leaf_s_test: undefined symbols in " obj))))
+    (if-some (tool nm)
+      (or (equal (s/trim (must "nm" (list tool "-u" obj))) "") (error (cat "[FAIL] wasapi_leaf_s_test: undefined symbols in " obj)))
+      (progn (print (cat "[SKIP] wasapi_leaf_s_test (0 UND " tgt "): nm not found")) t))))
+
+;; Build and verify the leaves for one target at every optimization level.
+(def- build-target ((root str) (dir str) (tgt str) (opts (list str)) (nm (? str))) -> bool (!io !fs-ro !exec)
+  (if (null opts)
+    (progn (print (cat "[OK] wasapi_leaf_s_test (" tgt " -O1/-O2/-Os: verified MIR and object, 0 UND)")) t)
+    (let ((out (sh/path-join dir (cat tgt (car opts)))))
+      (compile-leaf root (sh/path-join root (leaf-src)) tgt (car opts) out (sh/path-join dir (cat tgt ".h")))
+      (must (cat "verify " tgt " " (car opts))
+            (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--target" tgt "--air-file" (cat out ".mir") "--obj-file" (cat out ".o")))
+      (check-und (cat out ".o") tgt nm)
+      (build-target root dir tgt (cdr opts) nm))))
+
+;; Compile the C shim to `obj`. `shim` may be a private copy, whose own folder supplies its header.
+(def- compile-shim ((root str) (dir str) (cc str) (shim str) (obj str) (flags (list str))) -> str !exec
+  (must (cat "compile " obj)
+        (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")))
+                (append flags (list "-c" shim "-o" obj)))))
+
+;; Link the driver with a shim object and `leaf` ("" for the C copies), run it, and return the trace.
+(def- trace ((dir str) (cc str) (shim-obj str) (leaf str) (bin str)) -> str !exec
+  (let ((objs (lambda ((n str)) -> str (sh/path-join dir n))))
+    (must (cat "link " bin)
+          (append (list cc (objs "driver.o") (objs "gate.o") (objs "fifo.o") (objs "native.o") (objs "core.o") shim-obj)
+                  (append (if (equal leaf "") nil (list leaf)) (list "-lm" "-o" bin))))
+    (must (cat "run " bin) (list bin))))
+
+;; Name the first section whose hash moved.
+(def- first-diff ((want (list str)) (got (list str))) -> str
+  (cond ((null want) (if (null got) "" (car got)))
+        ((null got) (cat "missing " (car want)))
+        ((equal (car want) (car got)) (first-diff (cdr want) (cdr got)))
+        (t (cat "want " (car want) ", got " (car got)))))
+
+(def- check-trace ((what str) (out str)) -> bool !io
+  (let ((d (first-diff (golden) (s/split-lines (s/trim out)))))
+    (if (equal d "") (progn (print (cat "[OK] wasapi_leaf_s_test (" what ": C ABI trace matches the C-only shim)")) t)
+      (error (cat "[FAIL] wasapi_leaf_s_test (" what "): " d)))))
+
+;; Leaf faults: name, unique source text, replacement.
+(def- leaf-faults () -> (list (vec str))
+  (list
+    (vec "mode limit" "(> mode 1)" "(> mode 2)")
+    (vec "padding method" "adsp_wasapi_audio_client_vtbl get_current_padding)" "adsp_wasapi_audio_client_vtbl get_buffer_size)")
+    (vec "capture control" "(if (or (= cap_ctl 0) (= cv 0))" "(if (or (= cv 0))")
+    (vec "channel limit" "(> ci 32) (<= co 0)" "(> ci 33) (<= co 0)")
+    (vec "validity needs input" "(= ci 0)) 0 1)" "(= ci 0)) 1 1)")
+    (vec "FIFO limit" "(> buf_frames 16384)" "(>= buf_frames 16384)")
+    (vec "FIFO rounding" "(- (shl buf_frames 2) 1)" "(shl buf_frames 2)")
+    (vec "FIFO minimum" "(if (< cap 256) 256 cap)" "(if (< cap 512) 512 cap)")
+    (vec "ready word" "(= (atomic-load-u32 ctx (offsetof adsp_gate ready) :acquire) 0)" "(= (atomic-load-u32 ctx (offsetof adsp_gate ready) :acquire) 9)")
+    (vec "consumed gap" "(bit-and (shr cur 2) 1)" "(bit-and cur 0)")
+    (vec "held gap mark" "(offsetof adsp_gate word) 1 5" "(offsetof adsp_gate word) 1 1")
+    (vec "refusal counter" "(if (= (bit-and cur 1) 0) (offsetof adsp_shim_stats callbacks_rejected_closed)" "(if (!= (bit-and cur 1) 0) (offsetof adsp_shim_stats callbacks_rejected_closed)")
+    (vec "stale period counter" "(field-put! adsp_wasapi_active_ctx last_clean_frames ctx 0 0)"
+         "(field-put! adsp_wasapi_active_ctx last_clean_frames ctx 0 (field-get adsp_wasapi_active_ctx last_clean_frames ctx 0))")
+    (vec "timestamp flag" "(if (!= (bit-and flags 7) 0) (return (call-leaf lose sh ctx got)))" "(if (!= (bit-and flags 3) 0) (return (call-leaf lose sh ctx got)))")
+    (vec "lost period frames" "(+ (field-get adsp_wasapi_active_ctx last_discontinuity_frames ctx 0) n)" "n")
+    (vec "silent flag" "(or (!= (bit-and flags 2) 0) (< (len raw)" "(or (!= (bit-and flags 0) 0) (< (len raw)")
+    (vec "validity flag" "(or (!= silent 0) (!= (bit-and flags 7) 0))" "(or (!= silent 0) (!= (bit-and flags 1) 0))")
+    (vec "packet offset" "(src i64 (shl (* off audio) 2))" "(src i64 0)")
+    (vec "validity sample" "1065353216" "1065353217")
+    (vec "overrun gap" "  (call-leaf mark-gap ctx)\n  (return (call-leaf lose sh ctx (- asked pushed)))" "  (return (call-leaf lose sh ctx (- asked pushed)))")
+    (vec "overrun count" "(call-leaf lose sh ctx (- asked pushed))" "(call-leaf lose sh ctx asked)")
+    (vec "underrun zeros" "(shl (* popped ci) 2) 0" "(shl (* popped ci) 2) 1")
+    (vec "gap frame" "(and (!= gap 0) (> popped 0))" "(and (!= gap 0) (> popped 999999))")
+    (vec "gap validity slot" "(put-u32! in_buf (shl (- ci 1) 2) 0)" "(put-u32! in_buf 0 0)")
+    (vec "underrun count" "(set! marked (- chunk popped))" "(set! marked chunk)")
+    (vec "rendered frames" "(if (= status 0) (call-leaf count" "(if (<= status 0) (call-leaf count")
+    (vec "failure gap" "(or (< status 0)" "(or (< status -2147483647)")
+    (vec "empty gap" "(and (!= status 0) (!= gap 0))" "(and (!= status 0) (!= gap 1))")
+    (vec "gate release" "ctx (offsetof adsp_gate word) -2" "ctx (offsetof adsp_gate word) -1")))
+
+;; Faults in the C copies, which no leaf fault can reach.
+(def- copy-faults () -> (list (vec str))
+  (list
+    (vec "C validity needs input" "(!sh->has_validity_ch || ci > 0)" "(!sh->has_validity_ch || ci >= 0)")
+    (vec "C capture methods" "!cr->lpVtbl->get_next_packet_size || " "")
+    (vec "C FIFO minimum" "int64_t cap = 256;" "int64_t cap = 512;")
+    (vec "C refusal counter" "d == ADSP_GATE_CLOSED ?" "d != ADSP_GATE_CLOSED ?")
+    (vec "C packet flags" "if (flags & 7) adsp_w32" "if (flags & 3) adsp_w32")
+    (vec "C packet offset" "raw + (size_t)(off + f) * audio" "raw + (size_t)f * audio")
+    (vec "C overrun gap" "adsp_gate_mark_gap(&x->gate); adsp_w32_wasapi_lose" "adsp_w32_wasapi_lose")
+    (vec "C gap frame" "if (gap && popped > 0)" "if (gap || popped > 0)")
+    (vec "C empty gap" "(status > 0 && gap)" "(status > 0 && !gap)")))
+
+;; Plant one fault in `text`, which must hold the pattern exactly once.
+(def- plant ((text str) (f (vec str))) -> str
+  (if (fx= (len (s/split-str text (at f 1))) 2) (s/replace-all text (at f 1) (at f 2))
+    (error (cat "[FAIL] wasapi_leaf_s_test: fault does not name one place: " (at f 0)))))
+
+;; A fault counts only when the faulty shim builds, runs to a clean exit and prints another trace.
+(def- check-killed ((f (vec str)) (out str)) -> bool
+  (or (not (equal (first-diff (golden) (s/split-lines (s/trim out))) "")) (error (cat "[FAIL] wasapi_leaf_s_test: survived fault: " (at f 0)))))
+
+(def- kill-leaf-faults ((root str) (dir str) (cc str) (tgt str) (text str) (fs (list (vec str)))) -> bool (!fs !exec)
+  (if (null fs) t
+    (let ((src (sh/path-join dir "fault.als")) (out (sh/path-join dir "fault")))
+      (write-file src (plant text (car fs)))
+      (compile-leaf root src tgt "-O2" out (cat out ".h"))
+      (check-killed (car fs) (trace dir cc (sh/path-join dir "shim.o") (cat out ".o") (sh/path-join dir "fault.bin")))
+      (kill-leaf-faults root dir cc tgt text (cdr fs)))))
+
+;; Layout faults: name, unique source text, replacement. Together they move the gate, every COM slot the leaves read, and
+;; fields of the shim, stats and context.
+(def- layout-faults () -> (list (vec str))
+  (list
+    (vec "period counters" "(last_discontinuity_frames u32) (last_clean_frames u32)" "(last_clean_frames u32) (last_discontinuity_frames u32)")
+    (vec "gate offset" "(gate adsp_gate) (slab c-ptr)" "(slab c-ptr) (gate adsp_gate)")
+    (vec "gate words" "(word u32) (ready u32)" "(ready u32) (word u32)")
+    (vec "stats" "(ts_discontinuities u64)\n  (gap_frames_marked u64)" "(gap_frames_marked u64)\n  (ts_discontinuities u64)")
+    (vec "shim clients" "(render_client_ctl c-ptr) (render_client c-ptr)" "(render_client c-ptr) (render_client_ctl c-ptr)")
+    (vec "audio client slots" "(get_buffer_size c-ptr) (get_current_padding c-ptr)" "(get_current_padding c-ptr) (get_buffer_size c-ptr)")
+    (vec "render client slots" "adsp_wasapi_render_client_vtbl (get_buffer c-ptr) (release_buffer c-ptr)" "adsp_wasapi_render_client_vtbl (release_buffer c-ptr) (get_buffer c-ptr)")
+    (vec "capture client slots" "(get_next_packet_size c-ptr) (get_buffer c-ptr)" "(get_buffer c-ptr) (get_next_packet_size c-ptr)")))
+
+;; Syntax-check the C shim against the leaf header in `d`.
+(def- check-shim-syntax ((root str) (cc str) (d str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" (cat "-I" d) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                     (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")) ""))
+
+;; Swapping two fields in the .als layout has to stop the C shim from compiling against the new header.
+(def- check-layout-pins ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !exec)
+  (let ((d (sh/path-join dir "pin")) (src (sh/path-join dir "pin.als")))
+    (sh/mkdir-p d)
+    (each (lambda ((f (vec str))) -> bool
+            (write-file src (plant text f))
+            (compile-leaf root src tgt "-O2" (sh/path-join d "pin") (sh/path-join d "adsp_wasapi_leaf_s.h"))
+            (let ((r (check-shim-syntax root cc d)))
+              (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "adsp_wasapi_leaf_s.als layout mismatch"))
+                  (error (cat "[FAIL] wasapi_leaf_s_test: a moved .als field went unnoticed (" (at f 0) "):\n" (at r 2))))))
+          (layout-faults))
+    (print (cat "[OK] wasapi_leaf_s_test (" (str (len (layout-faults))) " moved .als fields and COM slots stop the C build)"))
+    t))
+
+;; The copy lives in `dir`/rt/windows, so its "../native" includes need a link back to the real folder.
+(def- kill-copy-faults ((root str) (dir str) (cc str) (text str) (fs (list (vec str)))) -> bool (!fs !exec)
+  (if (null fs) t
+    (let ((obj (sh/path-join dir "fault_copy.o")))
+      (write-file (sh/path-join dir "rt/windows/adsp_wasapi.h") (plant text (car fs)))
+      (compile-shim root dir cc (sh/path-join dir "rt/windows/adsp_wasapi.c") obj (list "-D_WIN32"))
+      (check-killed (car fs) (trace dir cc obj "" (sh/path-join dir "fault.bin")))
+      (kill-copy-faults root dir cc text (cdr fs)))))
+
+;; Build a private folder shaped like ext/audio_rt, whose header the copy faults rewrite.
+(def- private-tree ((root str) (dir str)) -> str !exec
+  (must "private header folder"
+        (list "sh" "-c" "mkdir -p \"$2/rt/windows\" && ln -s \"$1/native\" \"$1/adsp_abi.h\" \"$2/rt/\" && cp \"$1/windows/adsp_wasapi.c\" \"$2/rt/windows/\""
+              "sh" (sh/path-join root "ext/audio_rt") dir)))
+
+;; MinGW command that links the three C files and `extra` into `w`/`dll`.
+(def- dll-command ((root str) (cc str) (w str) (extra (list str)) (dll str)) -> (list str)
+  (append (list cc "-shared" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" w) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
+          (append extra (list "-o" (sh/path-join w dll)))))
+
+;; Real PE links: once with COFF leaf objects for all three C files, once with their C copies alone. Leaving the WASAPI
+;; object out of the first link has to fail, or the shim would not be using it.
+(def- check-windows-link ((root str) (dir str)) -> bool (!io !fs !exec)
+  (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
+    (let* ((w (sh/path-join dir "win"))
+           (link (lambda ((extra (list str)) (dll str)) -> (list str) (dll-command root cc w extra dll))))
+      (sh/mkdir-p w)
+      (compile-leaf root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") "x86-64-windows" "-O2" (sh/path-join w "native") (sh/path-join w "adsp_native_leaf_s.h"))
+      (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln") "x86-64-windows" "-O2" (sh/path-join w "core") (sh/path-join w "adsp_native_core_leaf_s.h"))
+      (compile-leaf root (sh/path-join root (leaf-src)) "x86-64-windows" "-O2" (sh/path-join w "wasapi") (sh/path-join w "adsp_wasapi_leaf_s.h"))
+      (let* ((some (list "-DADSP_USE_WIN64_COFF_OBJ" (sh/path-join w "native.o") (sh/path-join w "core.o")))
+             (miss (sh/exec-cmd (link some "missing.dll") "")))
+        (must "link Windows DLL with COFF leaves" (link (append some (list (sh/path-join w "wasapi.o"))) "leaves.dll"))
+        (must "link default Windows DLL" (link nil "default.dll"))
+        (if (or (fx= (at miss 0) 0) (not (s/contains (at miss 2) "undefined reference to `adsp_s_wasapi_admit'")))
+          (error (cat "[FAIL] wasapi_leaf_s_test: the COFF build does not import the leaves:\n" (at miss 2))))
+        (print "[OK] wasapi_leaf_s_test (Windows DLL links with COFF leaves and with the default C copies)")
+        t))
+    (progn (print "[SKIP] wasapi_leaf_s_test (Windows DLL link): x86_64-w64-mingw32-gcc not found") t)))
+
+;; Compile what every host link shares: the driver, the gate and FIFO, and their leaves.
+(def- build-host ((root str) (dir str) (cc str) (tgt str)) -> str !exec
+  (must "compile driver"
+        (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+              "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/wasapi_leaf_driver.aln") "--out-obj" (sh/path-join dir "driver.o")))
+  (compile-leaf root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") tgt "-O2" (sh/path-join dir "native") (sh/path-join dir "adsp_native_leaf_s.h"))
+  (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln") tgt "-O2" (sh/path-join dir "core") (sh/path-join dir "adsp_native_core_leaf_s.h"))
+  (compile-leaf root (sh/path-join root (leaf-src)) tgt "-O2" (sh/path-join dir "wasapi") (sh/path-join dir "adsp_wasapi_leaf_s.h"))
+  (compile-shim root dir cc (sh/path-join root "ext/audio_rt/native/adsp_gate.c") (sh/path-join dir "gate.o") nil)
+  (compile-shim root dir cc (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") (sh/path-join dir "fifo.o") nil)
+  (compile-shim root dir cc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join dir "shim.o") nil)
+  (compile-shim root dir cc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join dir "shim_copies.o") (list "-D_WIN32")))
+
+;; Trace the shim over the leaf object of each optimization level, then over the C copies, and plant the faults.
+(def- run-host ((root str) (dir str) (cc str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((bin (sh/path-join dir "trace")) (inc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.h")))
+    (build-host root dir cc tgt)
+    (each (lambda ((opt str)) -> bool
+            (check-trace (cat tgt " leaves " opt) (trace dir cc (sh/path-join dir "shim.o") (sh/path-join dir (cat tgt opt ".o")) bin)))
+         (list "-O1" "-O2" "-Os"))
+    (check-trace "default _WIN32 C copies" (trace dir cc (sh/path-join dir "shim_copies.o") "" bin))
+    (check-layout-pins root dir cc tgt (read-file (sh/path-join root (leaf-src))))
+    (kill-leaf-faults root dir cc tgt (read-file (sh/path-join root (leaf-src))) (leaf-faults))
+    (private-tree root dir)
+    (kill-copy-faults root dir cc (read-file inc) (copy-faults))
+    (print (cat "[OK] wasapi_leaf_s_test (" (str (len (leaf-faults))) " leaf faults and " (str (len (copy-faults))) " C copy faults killed)"))
+    t))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (repo-root))
+         (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (tgt (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux") (t "")))
+         (cc (or (find-tool "clang") (find-tool "gcc"))))
+    (sh/with-temp-dir "adsp-wasapi-leaf"
+      (lambda ((tmp str)) -> i64
+        (let ((dir (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp))) (nm (find-tool "nm")))
+          (each (lambda ((t0 str)) -> bool (build-target root dir t0 (list "-O1" "-O2" "-Os") nm)) (list "x86-64-linux" "aarch64-linux" "x86-64-windows"))
+          (check-windows-link root dir)
+          (cond ((equal tgt "") (print "[SKIP] wasapi_leaf_s_test (C ABI trace): needs a Linux x86-64 or AArch64 host"))
+                ((null cc) (print "[SKIP] wasapi_leaf_s_test (C ABI trace): clang or gcc not found"))
+                (t (run-host root dir cc tgt)))
+          0)))))

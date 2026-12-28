@@ -1,23 +1,52 @@
-;;; Pure policy for adsp_oboe_host.hpp. The C++ adapter owns SDK calls, atomics and render dispatch.
+;;; Callback policy and telemetry for adsp_oboe_host.hpp. The C++ adapter owns SDK calls, the gate
+;;; atomics and render dispatch. Counters keep the relaxed order they had there.
+
+;; Named view of the C struct. The adapter pins every field used here with static_assert.
+(struct-layout adsp_shim_stats
+  (callbacks_admitted u64) (callbacks_rejected_unready u64) (callbacks_rejected_closed u64)
+  (callbacks_rejected_held u64) (callbacks_oversized u64) (callbacks_bad_buffers u64)
+  (chunk_errors u64) (ts_discontinuities u64) (gap_frames_marked u64) (frames_rendered u64)
+  (restarts u64) (min_callback_frames u32) (max_callback_frames u32))
+
+;; Add n to the relaxed u64 counter at a byte offset. Absent stats have length 0 and record nothing.
+(def- count ((st (slice u8 mut)) (off i64) (n i64)) -> i64
+  (if (< (len st) (sizeof adsp_shim_stats)) (return 0))
+  (let ((_old i64 (atomic-xadd-u64! st off n :relaxed))) (return 0)))
 
 ;; Reject invalid comparator dimensions once, before the callback can access the gate.
 (def adsp_s_oboe_config_ok ((h_max i64) (chans i64)) -> i64
   (return (if (and (> h_max 0) (<= h_max 65536) (> chans 0) (<= chans 32)) 1 0)))
 
-;; Plan effects after gate acquisition. Low bits are stop=1, exit=2, mark-gap=4,
-;; render=8, count-gap=16, oversized=32 and bad-buffer=64. High bits carry
-;; the number of samples to silence.
-(def adsp_s_oboe_callback_plan ((gate i64) (validation i64) (frames i64) (chans i64) (gap i64)) -> i64
-  (let ((error i64 (if (= validation 0) 0 (if (= validation 1) 32 64))))
-    (if (= gate 1) (return (+ error 1)))
-    (if (!= error 0) (return (+ error (if (= gate 2) 1 7))))
-    (if (= gate 2) (return (shl (* frames chans) 7)))
-    (if (= frames 0) (return (if (= gap 0) 2 6)))
-    (return (if (= gap 0) 10 26))))
+;; Record one callback and plan its effects. The gate decision is 0=admitted, 1=held, 2=closed
+;; or 3=not ready. Low plan bits are stop=1, exit=2, mark-gap=4 and render=8. The bits above
+;; them carry the number of samples to silence.
+(def adsp_s_oboe_admit ((st (slice u8 mut)) (gate i64) (validation i64) (frames i64) (chans i64) (gap i64)) -> i64
+  (call-leaf count st
+    (cond
+      ((= gate 0) (offsetof adsp_shim_stats callbacks_admitted))
+      ((= gate 1) (offsetof adsp_shim_stats callbacks_rejected_held))
+      ((= gate 2) (offsetof adsp_shim_stats callbacks_rejected_closed))
+      (t (offsetof adsp_shim_stats callbacks_rejected_unready)))
+    1)
+  (if (= gate 3) (return 1))
+  (if (!= validation 0)
+    (progn
+      (call-leaf count st
+        (if (= validation 1) (offsetof adsp_shim_stats callbacks_oversized) (offsetof adsp_shim_stats callbacks_bad_buffers))
+        1)
+      (return (if (= gate 0) 7 1))))
+  (if (= gate 1) (return 1))
+  (if (= gate 2) (return (shl (* frames chans) 4)))
+  (if (= frames 0) (return (if (= gap 0) 2 6)))
+  (if (!= gap 0) (call-leaf count st (offsetof adsp_shim_stats gap_frames_marked) 1))
+  (return 10))
 
-;; A failed render silences the entire admitted span; a successful render keeps it.
-(def adsp_s_oboe_render_silence ((status i64) (frames i64) (chans i64)) -> i64
-  (return (if (= status 0) 0 (* frames chans))))
+;; Record a render and plan its exit. A failure silences the whole admitted span and leaves a GAP.
+(def adsp_s_oboe_render_done ((st (slice u8 mut)) (status i64) (frames i64) (chans i64)) -> i64
+  (if (= status 0)
+    (progn (call-leaf count st (offsetof adsp_shim_stats frames_rendered) frames) (return 2)))
+  (call-leaf count st (offsetof adsp_shim_stats chunk_errors) 1)
+  (return (+ 6 (shl (* frames chans) 4))))
 
 ;; A quiesced gate is required before touching the stream. A missing stream needs no SDK call.
 (def adsp_s_oboe_close_begin ((quiesced i64) (has_stream i64)) -> i64
