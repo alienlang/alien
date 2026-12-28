@@ -649,10 +649,148 @@
                    ((res/Err e) (res/Err e))))
     ((res/Err e) (res/Err e))))
 
+;; Reference Quoted-Printable encoder written from RFC 2045 section 6.7 one byte at a time, sharing nothing with the
+;; library: out holds finished text and col its current line width.
+(def- qp-ref ((s str) (i i64) (col i64) (out str)) -> str
+  (if (fx>= i (len s)) out
+    (let* ((b (byte s i)) (eol (lambda ((k i64)) -> bool (or (fx= k (len s)) (string-eq-at s k "\r\n")))))
+      (if (and (fx= b 13) (fx< (fx+ i 1) (len s)) (funcall eol i)) (qp-ref s (fx+ i 2) 0 (cat out "\r\n"))
+        (let* ((last (funcall eol (fx+ i 1))) (hex "0123456789ABCDEF")
+               (plain (if (or (fx= b 32) (fx= b 9)) (not last) (and (fx> b 32) (fx< b 127) (not (fx= b 61)))))
+               (piece (if plain (bytes-byte b) (cat "=" (bytes-byte (byte hex (fxshr b 4))) (bytes-byte (byte hex (fxand b 15)))))))
+          (if (fx> (fx+ col (len piece)) (if last 76 75)) (qp-ref s (fx+ i 1) (len piece) (cat out "=\r\n" piece))
+            (qp-ref s (fx+ i 1) (fx+ col (len piece)) (cat out piece))))))))
+
+;; First pad width in 0..n at which some tail encodes differently from the reference or does not decode back, or -1.
+(def- qp-sweep ((tails (list str)) (pad i64) (n i64)) -> i64
+  (cond
+    ((fx> pad n) -1)
+    ((all-pass? (lambda ((x str)) -> bool
+                  (let ((s (cat (rep "a" pad) x)))
+                    (match (m/qp-encode s) ((res/Ok e) (and (equal e (qp-ref s 0 0 "")) (okv (m/qp-decode e) s))) (_ nil)))) tails)
+     (qp-sweep tails (fx+ pad 1) n))
+    (t pad)))
+
+;; First byte 0..255 that mime-safe-filename treats differently from the policy between two letters and at the end, or -1.
+(def- name-bytes ((b i64)) -> i64
+  (if (fx> b 255) -1
+    (let* ((c (bytes-byte b)) (mid (m/mime-safe-filename (cat "x" c "y"))) (end (m/mime-safe-filename (cat "xy" c)))
+           (keep (and (fx>= b 32) (fx< b 127) (fx< (bytes-find-byte "\"*/:<>?\\|" 0 b) 0))))
+      (if (cond ((or (fx= b 47) (fx= b 92)) (and (equal mid "y") (equal end "")))
+                ((or (fx< b 32) (fx= b 127)) (and (equal mid "xy") (equal end "xy")))
+                (keep (and (equal mid (cat "x" c "y")) (equal end (if (or (fx= b 32) (fx= b 46)) "xy" (cat "xy" c)))))
+                (t (and (equal mid "x_y") (equal end "xy_"))))
+        (name-bytes (fx+ b 1)) b))))
+
+;; First case at which stripping blanks before a line end goes wrong, or -1. Case k is k mod 18 letters before k / 18
+;; blanks, up to 80 of them, as SPs, as HTABs and as SPs around one HTAB.
+(def- blank-sweep ((k i64)) -> i64
+  (if (fx>= k 1458) -1
+    (let* ((n (fx/ k 18)) (x (rep "a" (fxmod k 18))))
+      (if (all-pass? (lambda ((b str)) -> bool
+                       (let ((xb (cat x b)))
+                         (and (okv (m/qp-decode (cat xb "\r\nz")) (cat x "\r\nz")) (okv (m/qp-decode (cat xb "\n" xb "\n")) (cat x "\n" x "\n")) (okv (m/qp-decode xb) x)
+                              (okv (m/qp-decode (cat xb "x")) (cat xb "x")) (okv (m/qp-decode (cat "=41" xb "\r\n")) (cat "A" x "\r\n")) (okv (m/qp-decode (cat "=41" xb)) (cat "A" x))
+                              (okv (m/qp-decode (cat xb "=\nq")) (cat xb "q")) (okv (m/qp-decode (cat x "=" b "\r\nq")) (cat x "q"))
+                              (err-is (m/qp-decode (cat x "=" b)) "mime: truncated soft line break at end of input"))))
+                     (list (rep " " n) (rep "\t" n) (cat (rep " " (fxshr n 1)) "\t" (rep " " (fxshr n 1)))))
+        (blank-sweep (fx+ k 1)) k))))
+
+;; First case at which a byte is misread inside a full 8-byte word, or -1. Case k puts byte k / 8 at offset k mod 8, so
+;; every byte value meets every lane of the word masks in both directions.
+(def- lane-sweep ((k i64)) -> i64
+  (if (fx>= k 2048) -1
+    (let* ((b (fx/ k 8)) (p (fxmod k 8)) (s (cat (rep "a" p) (bytes-byte b) (rep "z" (fx- 7 p)) "ghijklmnop")) (d (m/qp-decode s)))
+      (if (and (match (m/qp-encode s) ((res/Ok e) (and (equal e (qp-ref s 0 0 "")) (okv (m/qp-decode e) s))) (_ nil))
+               (cond ((fx= b 13) (err-is d "mime: bare CR in Quoted-Printable text"))
+                     ((fx= b 61) (err-is d "mime: invalid or truncated =XX escape"))
+                     ((or (fx= b 9) (fx= b 10) (and (fx>= b 32) (fx< b 127))) (okv d s))
+                     (t (err-is d "mime: invalid byte in Quoted-Printable text"))))
+        (lane-sweep (fx+ k 1)) k))))
+
+;; First case at which a byte that is no blank is lost in a long blank run, or -1. Case k puts byte k / 90 behind k mod 90
+;; blanks and in front of 90 more, ahead of a line end, more text and the end of the input, and in a soft line break.
+(def- blank-fault-sweep ((k i64)) -> i64
+  (if (fx>= k 2880) -1
+    (let* ((n (fxmod k 90)) (b (fx/ k 90)) (c (bytes-byte b)) (bad (if (fx= b 13) "mime: bare CR in Quoted-Printable text" "mime: invalid byte in Quoted-Printable text")))
+      (if (or (fx= b 9) (fx= b 10)
+              (all-pass? (lambda ((x str)) -> bool
+                           (let ((r (cat (rep x n) c (rep " " 90))))
+                             (and (err-is (m/qp-decode (cat r "\r\nz")) bad) (err-is (m/qp-decode (cat "a" r "z")) bad) (err-is (m/qp-decode r) bad)
+                                  (err-is (m/qp-decode (cat "=41" r "\n")) bad)
+                                  (err-is (m/qp-decode (cat "a=" r "\r\n")) "mime: invalid or truncated =XX escape"))))
+                         (list " " "\t")))
+        (blank-fault-sweep (fx+ k 1)) k))))
+
+;; Word-at-a-time Quoted-Printable and filename paths against byte-at-a-time references and exact error text.
+(def- word-paths () -> i64
+  (let* ((sp (list " " "\t" "=" "b" " \r\n" "\t\r\n" "=\r\n" "b\r\n" "b\r" "\r" "\n" " b" "  " " \r" " =" "\r\n" "b\r\nc" "\t \r\n" "\t\t" "b\tc\n" "bc\r\n\r\nd\r\n"))
+         (hi (list (bs (list 195 169)) (bs (list 230 151 165)) (bs (list 230 151 165 230 156 172)) (cat (bs (list 195 169)) "\r\n") (cat (bs (list 200)) "b\r\n")
+                   (cat " " (bs (list 255)) " \r\n") (rep (bytes-byte 255) 26) (cat (rep (bytes-byte 128) 25) "b\r\n")))
+         (mix (list "The quick brown fox = jumps over\tthe lazy dog  \r\nand then some more words follow here, long enough for two breaks."
+                    (cat (rep " " 90) "x") (cat (rep " " 90) "\r\n") (cat (bytes-byte 0) "~" (bytes-byte 127) " " (bytes-byte 31) "}")
+                    ;; Every boundary byte of the literal class inside a full 8-byte word.
+                    (cat "ab" (bytes-byte 127) "cdefghijkl" (bytes-byte 31) "mnopqrstu~<>=vwxyz ABCDEF" (bytes-byte 128) "GHIJKLMNO"))))
+    (first-bad
+      (list
+        (fx= (qp-sweep sp 0 160) -1) (fx= (qp-sweep hi 0 160) -1) (fx= (qp-sweep mix 0 80) -1) (fx= (blank-sweep 0) -1)
+        (fx= (lane-sweep 0) -1) (fx= (blank-fault-sweep 0) -1)
+        (okv (m/qp-decode "0123456789 word=20 \t \r\nabcdefg  \r\n  x \t\n") "0123456789 word \r\nabcdefg\r\n  x\n")
+        (okv (m/qp-decode "=E6=97=a5=e6 =C3=\r\n=A9=\n.") (cat (bs (list 230 151 165 230)) " " (bs (list 195 169)) "."))
+        (okv (m/qp-decode "abcdefgh ijklmno       ") "abcdefgh ijklmno")
+        (okv (m/qp-decode "=41B42=42>43cdefghij") "AB42B>43cdefghij")
+        (err-is (m/qp-decode "abcdefgh=41=4") "mime: invalid or truncated =XX escape")
+        (err-is (m/qp-decode "abcdefgh=41=4G") "mime: invalid or truncated =XX escape")
+        (err-is (m/qp-decode "abcdefgh= b") "mime: invalid or truncated =XX escape")
+        (err-is (m/qp-decode "=41= \t") "mime: truncated soft line break at end of input")
+        (err-is (m/qp-decode "abcdefgh=") "mime: truncated soft line break at end of input")
+        (err-is (m/qp-decode "abcdefgh  \rx") "mime: bare CR in Quoted-Printable text")
+        (err-is (m/qp-decode "=41\r") "mime: bare CR in Quoted-Printable text")
+        (err-is (m/qp-decode (cat "abcdefgh " (bytes-byte 127))) "mime: invalid byte in Quoted-Printable text")
+        (err-is (m/qp-decode (cat "ab" (bytes-byte 127) "cdefghijkl")) "mime: invalid byte in Quoted-Printable text")
+        (err-is (m/qp-decode (cat "=41ab" (bytes-byte 31) "cdefghijkl")) "mime: invalid byte in Quoted-Printable text")
+        (err-is (m/qp-decode (cat "=41" (bytes-byte 128))) "mime: invalid byte in Quoted-Printable text")
+        (fx= (name-bytes 0) -1)
+        (equal (m/mime-safe-filename (cat " . ." (bs (list 239 188 142)) " .x(1) [a]{b};'c',d&e%.txt")) "x(1) [a]{b};'c',d&e%.txt")
+        (equal (m/mime-safe-filename (cat (rep "a" 1023) "/" (rep "b" 1022) ". x")) (rep "b" 255))
+        (equal (m/mime-safe-filename (cat "lpt1" (rep " " 1020) "x")) "_lpt1")
+        (equal (m/mime-safe-filename (cat (bs (list 239 188 172 239 188 176)) "T" (bs (list 194 179)) " .log")) (cat "_LPT" (bs (list 194 179)) " .log"))
+        ;; A byte that no boundary may hold is refused at every position of a word and of the tail, an inner SP is not.
+        ;; All of them but "@" are HTTP token characters, so a scan that asks for a token instead lets them through.
+        (all-pass? (lambda ((c str)) -> bool
+                     (and (not (m/multipart-boundary? (rep c 4))) (not (m/multipart-boundary? (rep c 9)))
+                          (res/err-p (m/multipart-encode nil (rep c 4))) (res/err-p (m/multipart-boundary (cat "multipart/form-data; boundary=" (rep c 4))))
+                          (all-pass? (lambda ((k i64)) -> bool (not (m/multipart-boundary? (cat (rep "a" k) c (rep "a" (fx- 9 k)))))) (list 0 1 2 3 4 5 6 7 8 9))))
+                   (list "!" "#" "$" "%" "&" "*" "^" "`" "|" "~" "@"))
+        (all-pass? (lambda ((k i64)) -> bool (m/multipart-boundary? (cat (rep "a" k) " " (rep "a" (fx- 9 k)) "b"))) (list 0 1 2 3 4 5 6 7 8 9))
+        ;; A bare CR or a single "-" after the boundary does not make a delimiter line.
+        (all-pass? (lambda ((x str)) -> bool
+                     (match (m/multipart-parse "multipart/form-data; boundary=B" (cat x "\r\n--B\r\nX: 1\r\n\r\n1\r\n--B--"))
+                       ((res/Ok ps) (and (fx= (length ps) 1) (equal (m/multipart-part-body (car ps)) "1"))) (_ nil)))
+                   (list "" "--B\rx" "--B-" "--B-x" "x\r\n--B\rx" "x\r\n--B-"))
+        ;; A three-byte slash lookalike right at the start of the name still separates.
+        (equal (m/mime-safe-filename (cat (bs (list 239 188 143)) "etc")) "etc") (equal (m/mime-safe-filename (bs (list 239 188 143))) "")
+        (equal (m/mime-safe-filename "PrN") "_PrN") (equal (m/mime-safe-filename "auxx") "auxx") (equal (m/mime-safe-filename "com") "com"))
+      0)))
+
+;; Appends 8n letters.
+(def- fill-a ((out !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) out (fill-a (strbuf-push-str! out "aaaaaaaa") (fx- n 1))))
+
+;; Refuses 4 MB of clean text that ends in each kind of first error, allocating nothing for it. Run with: --gc-size 65536
+;; --gc-max-heap 7000000 --run heap-cap-main. The cap leaves no room for a second buffer of that size, so a decoder that
+;; reserves its output or copies the clean text before it has checked the first '=' ends in "Out of memory".
+(def heap-cap-main () -> str
+  (if (all-pass? (lambda ((c (pair str str))) -> bool
+                   (err-is (m/qp-decode (strbuf-to-str (strbuf-push-str! (fill-a (strbuf-new 4000008) 500000) (car c)))) (cdr c)))
+                 (list (cons "=ZZ" "mime: invalid or truncated =XX escape") (cons "=4" "mime: invalid or truncated =XX escape")
+                       (cons "= \t" "mime: truncated soft line break at end of input") (cons "\rx" "mime: bare CR in Quoted-Printable text")
+                       (cons (bytes-byte 127) "mime: invalid byte in Quoted-Printable text")))
+    "MIME_HEAP_CAP_OK" "FAIL"))
+
 ;; Returns the success marker only after every section passes.
 (def main () -> str
   (let ((r (list (cons "media-types" (media-types)) (cons "accept" (accept)) (cons "dispositions" (dispositions))
-                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)))))
+                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)) (cons "word-paths" (word-paths)))))
     (report r)))
 
 ;; Names the first failing section and check index.

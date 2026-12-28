@@ -114,28 +114,36 @@
     `(let* ((hr--w ,w) (hr--m (u64-and hr--w 16204198715729174752)) (hr--x (u64-xor hr--w 9187201950435737471)))
        (and (u64= (u64-and (u64-and (u64- hr--m 72340172838076673) (u64-not hr--m)) 9259542123273814144) 0)
             (u64= (u64-and (u64-and (u64- hr--x 72340172838076673) (u64-not hr--x)) 9259542123273814144) 0))))
-  ;; Inline 8-byte unboxed u64 SWAR predicate: true iff all 8 bytes are [32..126] excluding '=' (61) AND byte 7 != ' ' (32)
-  ;; (guarantees no byte can be trailing space before EOL/EOF, accelerating English/prose QP encode & decode 8B at a time!).
-  (defmacro qp-lit-u64? (w)
-    `(let ((ql--w ,w))
-       (and (u64= (u64-and ql--w 9259542123273814144) 0)
-            (not (u64= (u64-shr ql--w 56) 32))
-            (u64= (u64-and (u64+ ql--w 6944656592455360608) 9259542123273814144) 9259542123273814144)
-            (u64= (u64-and (u64+ ql--w 72340172838076673) 9259542123273814144) 0)
-            (let ((ql--x (u64-xor ql--w 4412750543122677053)))
-              (u64= (u64-and (u64-and (u64- ql--x 72340172838076673) (u64-not ql--x)) 9259542123273814144) 0)))))
-  ;; Inner 64-byte / 8-byte u64 SWAR loop for multi-byte space runs (entered only after >=2 consecutive ws bytes).
+  ;; True for a byte QP text may hold as itself: SP..'~' except '='.
+  (defmacro qp-lit? (b) `(let ((ql--b ,b)) (and (fx>= ql--b 32) (fx<= ql--b 126) (not (fx= ql--b 61)))))
+  ;; High bit of every byte of the u64 word w that QP text cannot hold as itself, so 0 means 8 literal bytes; an HTAB
+  ;; counts as a literal here. Exact in every byte: with 7-bit bytes none of the sums and differences carries over.
+  (defmacro qp-bad (w)
+    `(let* ((qb--w ,w) (qb--7 (u64-and qb--w 9187201950435737471)))
+       ;; Non-ASCII, DEL, "=", and controls (below 32) except HTAB.
+       (u64-and (u64-or (u64-or qb--w (u64+ qb--7 72340172838076673))
+                        (u64-or (u64- 9259542123273814144 (u64-xor qb--7 4412750543122677053))
+                                (u64-xor (u64- 11502087481254191007 qb--7) (u64- 9259542123273814144 (u64-xor qb--7 651061555542690057)))))
+                9259542123273814144)))
+  ;; Inner loop for SP and HTAB runs (entered only after >=2 consecutive ws bytes): 64, 32, 16 or 8 SPs per step, then
+  ;; one bit scan to the byte that ends the SPs.
   (def- skip-ws-run ((s str) (i i64) (end i64)) -> i64
     (cond
-      ((fx>= i end) end)
-      ((and (fx<= (fx+ i 64) end)
-            (u64= (u64-or (u64-or (u64-or (u64-xor (bytes-u64-at s i) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 8)) 2314885530818453536))
-                                  (u64-or (u64-xor (bytes-u64-at s (fx+ i 16)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 24)) 2314885530818453536)))
-                          (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ i 32)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 40)) 2314885530818453536))
-                                  (u64-or (u64-xor (bytes-u64-at s (fx+ i 48)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 56)) 2314885530818453536)))) 0))
-       (skip-ws-run s (fx+ i 64) end))
-      ((and (fx<= (fx+ i 8) end) (u64= (bytes-u64-at s i) 2314885530818453536)) (skip-ws-run s (fx+ i 8) end))
-      ((_cu/ws-byte-p (byte s i)) (skip-ws-run s (fx+ i 1) end))
+      ((fx<= (fx+ i 8) end)
+       (let ((x (u64-xor (bytes-u64-at s i) 2314885530818453536)))
+         (cond
+           ((not (u64= x 0)) (let ((j (fx+ i (fxshr (i64-ctz x) 3)))) (if (fx= (byte s j) 9) (skip-ws-run s (fx+ j 1) end) j)))
+           ((fx> (fx+ i 64) end) (skip-ws-run s (fx+ i 8) end))
+           (t
+            (let* ((a (u64-xor (bytes-u64-at s (fx+ i 8)) 2314885530818453536))
+                   (b (u64-or a (u64-or (u64-xor (bytes-u64-at s (fx+ i 16)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 24)) 2314885530818453536))))
+                   (c (u64-or b (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ i 32)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 40)) 2314885530818453536))
+                                        (u64-or (u64-xor (bytes-u64-at s (fx+ i 48)) 2314885530818453536) (u64-xor (bytes-u64-at s (fx+ i 56)) 2314885530818453536))))))
+              (cond ((u64= c 0) (skip-ws-run s (fx+ i 64) end))
+                    ((u64= b 0) (skip-ws-run s (fx+ i 32) end))
+                    (t (skip-ws-run s (fx+ i (if (u64= a 0) 16 8)) end))))))))
+      ((and (fx< i end) (_cu/ws-byte-p (byte s i)))
+       (skip-ws-run s (fx+ i 1) end))
       (t i)))
   ;; Skips SP and HTAB runs from i; returns in 1 byte test for common 1-space OWS, else enters 64B u64 SWAR loop.
   (def- skip-ws-loop ((s str) (i i64) (end i64)) -> i64
@@ -998,10 +1006,10 @@
           (and (fx= a 239) (or (and (fx= b 188) (or (fx= c 143) (fx= c 188))) (and (fx= b 185) (fx= c 168)))))))
   ;; Start of the last path component: just past the final "/", "\" or Unicode slash lookalike, scanning backward.
   (def- name-start ((s str) (i i64)) -> i64
-    (cond ((fx< i 0) 0)
-          ((let ((b (byte s i))) (or (fx= b 47) (fx= b 92))) (fx+ i 1))
-          ((and (fx>= i 2) (slash3? s (fx- i 2))) (fx+ i 1))
-          (t (name-start s (fx- i 1)))))
+    (if (fx< i 0) 0
+      (let ((b (byte s i)))
+        (if (if (fx< b 128) (or (fx= b 47) (fx= b 92)) (and (fx>= i 2) (slash3? s (fx- i 2)))) (fx+ i 1)
+          (name-start s (fx- i 1))))))
   ;; Width of the UTF-8 sequence a lead byte announces (1 for ASCII and invalid leads).
   (def- utf8-width ((b i64)) -> i64 (cond ((fx< b 194) 1) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 245) 4) (t 1)))
   ;; Code point of the RFC 3629 sequence of width w at i, or -1 when it is invalid, overlong or truncated.
@@ -1022,21 +1030,29 @@
           (fx= cp 12644) (and (fx>= cp 65024) (fx<= cp 65039)) (fx= cp 65279) (fx= cp 65440)
           (and (fx>= cp 65520) (fx<= cp 65528)) (and (fx>= cp 113824) (fx<= cp 113827))
           (and (fx>= cp 119155) (fx<= cp 119162)) (and (fx>= cp 917504) (fx<= cp 921599)))))
+  ;; True for a printable ASCII code point that Windows also allows in a filename: not one of  " * / : < > ? \ |
+  ;; ("\" and "|" differ only in bit 5).
+  (defmacro name-ascii? (cp)
+    `(let ((na--c ,cp))
+       (if (fx>= na--c 64) (and (fx< na--c 127) (not (fx= (fxor na--c 32) 124)))
+         (and (fx>= na--c 32) (fx< na--c 62) (not (or (fx= na--c 34) (fx= na--c 42) (fx= na--c 47) (fx= na--c 58) (fx= na--c 60)))))))
   ;; Filename policy for a code point (-1 is an invalid UTF-8 byte): 0 keep, 1 drop, 2 replace with "_".
-  (def- name-class ((cp i64)) -> i64
-    (cond
-      ((fx< cp 0) 2)
-      ((or (fx< cp 32) (and (fx>= cp 127) (fx<= cp 159)) (ignorable? cp)) 1)
-      ((or (fx= cp 60) (fx= cp 62) (fx= cp 58) (fx= cp 34) (fx= cp 124) (fx= cp 63) (fx= cp 42) (fx= cp 47) (fx= cp 92)
-           (fx= cp 165) (fx= cp 8361) (fx= cp 8260) (fx= cp 8725) (fx= cp 8726) (fx= cp 9585) (fx= cp 9586)
-           (fx= cp 10741) (fx= cp 10744) (fx= cp 10745) (fx= cp 65128))
-       2)
-      (t 0)))
+  (defmacro name-class (cp)
+    `(let ((nc--c ,cp))
+       (cond
+         ((fx< nc--c 0) 2)
+         ((name-ascii? nc--c) 0)
+         ((or (fx< nc--c 32) (and (fx>= nc--c 127) (fx<= nc--c 159)) (ignorable? nc--c)) 1)
+         ((or (fx< nc--c 128) (fx= nc--c 165) (fx= nc--c 8361) (fx= nc--c 8260) (fx= nc--c 8725) (fx= nc--c 8726) (fx= nc--c 9585)
+              (fx= nc--c 9586) (fx= nc--c 10741) (fx= nc--c 10744) (fx= nc--c 10745) (fx= nc--c 65128))
+          2)
+         (t 0))))
   ;; Copies the last component under name-class directly into out until 1,024 bytes are kept.
   (def- name-copy-sb ((s str) (i i64) (n i64) (lead bool) (kept i64) (run i64) (out !strbuf)) -> str
-    (if (or (fx>= i n) (fx>= kept 1024))
-      (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out))
-      (let* ((w (utf8-width (byte s i))) (raw (utf8-cp s i w n)) (k (if (fx< raw 0) 1 w))
+    (cond
+      ((or (fx>= i n) (fx>= kept 1024)) (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out)))
+      ((let ((b (byte s i))) (and (name-ascii? b) (not (and lead (or (fx= b 46) (fx= b 32)))))) (name-copy-sb s (fx+ i 1) n nil (fx+ kept 1) run out))
+      (t (let* ((w (utf8-width (byte s i))) (raw (utf8-cp s i w n)) (k (if (fx< raw 0) 1 w))
              (cp (if (and (fx>= raw 65281) (fx<= raw 65374)) (fx- raw 65248) raw)) (c (name-class cp)))
         (cond
           ((or (fx= c 1) (and lead (fx= c 0) (or (fx= cp 46) (fx= cp 32))))
@@ -1044,7 +1060,7 @@
           ((and (fx= c 0) (fx= cp raw)) (name-copy-sb s (fx+ i k) n nil (fx+ kept k) run out))
           (t (let* (((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out))
                     ((o2 !strbuf) (strbuf-push-byte! o1 (if (fx= c 2) 95 cp))))
-               (name-copy-sb s (fx+ i k) n nil (fx+ kept 1) (fx+ i k) o2)))))))
+               (name-copy-sb s (fx+ i k) n nil (fx+ kept 1) (fx+ i k) o2))))))))
   ;; Drops trailing dots and spaces from s[lo, hi).
   (def- trim-dots ((s str) (lo i64) (hi i64)) -> i64
     (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 46) (fx= b 32)))) (trim-dots s lo (fx- hi 1)) hi))
@@ -1052,7 +1068,7 @@
   (def- device? ((s str)) -> bool
     (let ((e (trim-ws s 0 (find-in s 0 (len s) 46))))
       (and (fx<= e 7)
-           (let ((stem (lower-str (sub s 0 e))))
+           (let ((stem (string-downcase (sub s 0 e))))
              (or (equal stem "con") (equal stem "prn") (equal stem "aux") (equal stem "nul")
                  (equal stem "conin$") (equal stem "conout$") (equal stem "clock$")
                  (and (or (string-eq-at stem 0 "com") (string-eq-at stem 0 "lpt"))
@@ -1150,19 +1166,15 @@
                    (hs (if (null ct) (list (cons "content-disposition" cd)) (list (cons "content-disposition" cd) (cons "content-type" ct)))))
               (if (fx> (fx+ (headers-size hs "\n" 64 0 nil nil 0) 2) 16384) (fail "part headers exceed the header byte budget")
                 (res/Ok (make-part hs (str name) fname ct (str body)))))))))))
-  ;; 4-byte 1-branch LUT scanner: mask=2 checks non-SP bchars (falling back to SP check); mask=3 checks unquoted tchar&bchar in 1 pass.
+  ;; True when every byte of b[i, n) is a bchar: 4 non-SP bchars per 1-branch LUT step, else one byte that may also be SP.
   (def- boundary-scan? ((b str) (i i64) (n i64)) -> bool
     (let ((lut (mime-lut-str)))
       (cond
-        ((fx<= (fx+ i 4) n)
-         (let* ((w (bytes-u32-at b i)) (c0 (fxand w 255)) (c1 (fxand (fxshr w 8) 255))
-                (c2 (fxand (fxshr w 16) 255)) (c3 (fxshr w 24))
-                (m0 (byte lut c0)) (m1 (byte lut c1)) (m2 (byte lut c2)) (m3 (byte lut c3)))
-           (if (not (fx= (fxand (fxand (fxand m0 m1) (fxand m2 m3)) 2) 0))
-             (boundary-scan? b (fx+ i 4) n)
-             (and (or (not (fx= (fxand m0 2) 0)) (fx= c0 32)) (or (not (fx= (fxand m1 2) 0)) (fx= c1 32))
-                  (or (not (fx= (fxand m2 2) 0)) (fx= c2 32)) (or (not (fx= (fxand m3 2) 0)) (fx= c3 32))
-                  (boundary-scan? b (fx+ i 4) n)))))
+        ((and (fx<= (fx+ i 4) n)
+              (let ((w (bytes-u32-at b i)))
+                (not (fx= (fxand (fxand (fxand (byte lut (fxand w 255)) (byte lut (fxand (fxshr w 8) 255)))
+                                        (fxand (byte lut (fxand (fxshr w 16) 255)) (byte lut (fxshr w 24)))) 2) 0))))
+         (boundary-scan? b (fx+ i 4) n))
         ((fx>= i n) t)
         (t (let ((c (byte b i))) (and (or (not (fx= (fxand (byte lut c) 2) 0)) (fx= c 32)) (boundary-scan? b (fx+ i 1) n)))))))
   ;; Single-pass 4-byte 1-branch check that every byte in s[i..n) is BOTH RFC 9110 tchar (bit 0) AND RFC 2046 bchar (bit 1).
@@ -1224,14 +1236,14 @@
   (def- delim-next? ((s str) (k i64) (n i64)) -> bool
     (or (fx>= k n)
         (let ((b (byte s k)))
-          (or (_cu/ws-byte-p b) (fx= b 13) (fx= b 10) (and (fx= b 45) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 45))))))
+          (or (_cu/ws-byte-p b) (fx= b 13) (fx= b 10) (and (fx< (fx+ k 1) n) (fx= (bytes-u16-at s k) 11565))))))
   ;; Classifies the rest of a delimiter line at k, just past the boundary.
   (def- delim-line ((s str) (k i64) (n i64)) -> (values i64 i64)
-    (let* ((close (and (fx< (fx+ k 1) n) (fx= (byte s k) 45) (fx= (byte s (fx+ k 1)) 45)))
+    (let* ((close (and (fx< (fx+ k 1) n) (fx= (bytes-u16-at s k) 11565)))
            (j (skip-ws s (if close (fx+ k 2) k) n)))
       (cond ((fx>= j n) (values (if close 2 3) n))
             ((fx= (byte s j) 10) (values (if close 2 1) (fx+ j 1)))
-            ((and (fx= (byte s j) 13) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (values (if close 2 1) (fx+ j 2)))
+            ((and (fx< (fx+ j 1) n) (fx= (bytes-u16-at s j) 2573)) (values (if close 2 1) (fx+ j 2)))
             (t (values 0 j)))))
   ;; Finds the next "\n--boundary" at or after i whose following byte can start a delimiter line, or -1.
   (def- find-delim ((s str) (nlb str) (i i64) (n i64)) -> i64
@@ -1662,66 +1674,65 @@
   ;; ---- RFC 2045 Quoted-Printable and RFC 2047 encoded words ----
   ;; True at a CRLF hard line break or at the end of input.
   (def- eol-at? ((s str) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (fx= (byte s i) 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))))
-  ;; Exact zero-allocation output-byte counter for QP inputs > 20.48 MiB, accelerated 8/25 bytes/step via u64 SWAR.
+    (or (fx>= i n) (and (fx< (fx+ i 1) n) (fx= (bytes-u16-at s i) 2573))))
+  ;; What qp-next returns: position j, column c there and change x. Bit 1 of x escapes the byte before j, bit 0 puts a
+  ;; soft break ahead of that escape or, without one, at j, and x = 0 is the end of s.
+  (defmacro qp-pack (j c x) `(fxor (fxshl ,j 9) (fxor (fxshl ,c 2) ,x)))
+  ;; The qp-next result at a line end or the end of s: a blank that is the last of col columns has to be escaped. It
+  ;; returns column 0, at which the same line end no longer has a blank to escape.
+  (def- qp-pad ((s str) (i i64) (col i64)) -> i64
+    (fxor (fxshl i 9) (if (and (fx> col 0) (let ((b (byte s (fx- i 1)))) (or (fx= b 32) (fx= b 9)))) (if (fx> col 74) 3 2) 0)))
+  ;; Runs over text that the QP encoder copies, whole lines included, to the next change. A line holds 76 columns, or 75
+  ;; before a soft break, and column 0 never breaks. A blank is text until a line end is found behind it.
+  (def- qp-next ((s str) (i i64) (n i64) (col i64)) -> i64
+    (if (fx>= i n) (qp-pad s i col)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 13) (fx< (fx+ i 1) n) (fx= (bytes-u16-at s i) 2573)) (let ((p (qp-pad s i col))) (if (fx= (fxand p 3) 0) (qp-next s (fx+ i 2) n 0) p)))
+          ((and (fx<= (fx+ i 8) n) (fx<= col 67))
+           (let ((bad (qp-bad (bytes-u64-at s i))))
+             (cond
+               ((u64= bad 0) (qp-next s (fx+ i 8) n (fx+ col 8)))
+               ((not (u64= (u64-and bad 128) 0)) (qp-pack (fx+ i 1) (fx+ col 3) 2))
+               ;; Constant steps for the shortest spans: the next line need not wait for a bit scan.
+               ((not (u64= (u64-and bad 32768) 0)) (qp-next s (fx+ i 1) n (fx+ col 1)))
+               ((not (u64= (u64-and bad 8388608) 0)) (qp-next s (fx+ i 2) n (fx+ col 2)))
+               (t (let ((k (fxshr (i64-ctz bad) 3))) (qp-next s (fx+ i k) n (fx+ col k)))))))
+          (t
+           (let* ((lit (or (qp-lit? b) (fx= b 9))) (end (fx+ col (if lit 1 3))))
+             (cond ((and (fx> end 75) (not (and (fx= end 76) (or (fx> b 32) (not lit)) (eol-at? s (fx+ i 1) n)))) (fxor (fxshl i 9) 1))
+                   (lit (qp-next s (fx+ i 1) n end))
+                   (t (qp-pack (fx+ i 1) end 2)))))))))
+  ;; Exact zero-allocation output-byte counter for QP inputs > 20.48 MiB. total is the output size if s[i, n) needs no
+  ;; escape and no soft break, so plain text leaves it alone. Text runs in qp-next, 8 bytes per step; escapes and the
+  ;; letters between them step here. Non-ASCII bytes take 25 per step from column 0 (a full line and its soft break;
+  ;; byte 26 shows that the line goes on), and 8 per step while all end by column 75.
   (def- qp-count ((s str) (i i64) (n i64) (col i64) (total i64)) -> i64
-    (cond
-      ((fx>= i n) total)
-      ((fx> (fx+ total (fx- n i)) 67108864) 67108865)
-      ((and (fx= col 3) (fx<= (fx+ i 25) n)
-            (u64= (u64-and (u64-and (bytes-u64-at s i)
-                                    (u64-and (bytes-u64-at s (fx+ i 8))
-                                             (u64-and (bytes-u64-at s (fx+ i 16)) (bytes-u64-at s (fx+ i 17)))))
-                           9259542123273814144)
-                  9259542123273814144))
-       (qp-count s (fx+ i 25) n 3 (fx+ total 78)))
-      ((and (fx<= col 66) (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i)))
-       (qp-count s (fx+ i 8) n (fx+ col 8) (fx+ total 8)))
-      ((and (fx<= col 51) (fx<= (fx+ i 8) n)
-            (u64= (u64-and (bytes-u64-at s i) 9259542123273814144) 9259542123273814144))
-       (qp-count s (fx+ i 8) n (fx+ col 24) (fx+ total 24)))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((and (fx< col 74) (fx>= b 33) (fx<= b 126) (not (fx= b 61)))
-            (qp-count s (fx+ i 1) n (fx+ col 1) (fx+ total 1)))
-           ((and (fx= b 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-            (qp-count s (fx+ i 2) n 0 (fx+ total 2)))
-           ((and (fx< col 73) (or (fx>= b 128) (fx= b 61) (fx< b 9) (and (fx> b 13) (fx< b 32)) (fx= b 127)))
-            (qp-count s (fx+ i 1) n (fx+ col 3) (fx+ total 3)))
-           (t
-            (let* ((end-next (eol-at? s (fx+ i 1) n))
-                   (lit (or (and (fx>= b 33) (fx<= b 126) (not (fx= b 61))) (and (_cu/ws-byte-p b) (not end-next))))
-                   (w (if lit 1 3))
-                   (soft (fx> (fx+ col w) (if end-next 76 75))))
-              (qp-count s (fx+ i 1) n (fx+ (if soft 0 col) w) (fx+ total (if soft (fx+ w 3) w))))))))))
-  ;; Single-buffer QP encoder using u64 SWAR literal-run skipping and direct !strbuf pushes (zero chunk lists).
+    (if (or (fx> total 67108864) (fx>= i n)) total
+      (let* ((w (if (fx< (fx+ i 25) n) (bytes-u64-at s i) 0)) (b (u64-and w 255)) (hi (u64-and w 9259542123273814144)))
+        (cond
+          ((or (u64= hi 0) (fx> col 72) (u64< b 62))
+           ;; Three plain bytes at column 0 step alone: the whole words behind them then end exactly at column 75. The mask
+           ;; finds controls, "=" and DEL, and "?" and "}" with them.
+           (if (and (fx= col 0) (u64= (u64-and (u64-or (u64+ (u64-or w 4342338) 65793) (u64- w 2105376)) 8421504) 0))
+             (qp-count s (fx+ i 3) n 3 total)
+             (let ((r (qp-next s i n col)))
+               (qp-count s (fxshr r 9) n (fxand (fxshr r 2) 127) (fx+ total (fx+ (fxand r 3) (fxand (fx+ r r) 2)))))))
+          ((or (fx> col 51) (not (u64= hi 9259542123273814144)))
+           (let ((e (if (u64> b 126) 2 0))) (qp-count s (fx+ i 1) n (fx+ (fx+ col e) 1) (fx+ total e))))
+          ((and (fx= col 0) (u64= (u64-and hi (u64-and (bytes-u64-at s (fx+ i 8)) (u64-and (bytes-u64-at s (fx+ i 16)) (bytes-u64-at s (fx+ i 18))))) hi))
+           (qp-count s (fx+ i 25) n 0 (fx+ total 53)))
+          (t (qp-count s (fx+ i 8) n (fx+ col 24) (fx+ total 16)))))))
+  ;; Single-buffer QP encoder: s[run, i) is text not yet copied to out. It makes the changes that qp-next finds, but most
+  ;; escapes need no call.
   (def- qp-emit-sb ((s str) (i i64) (n i64) (col i64) (run i64) (out !strbuf)) -> str
-    (cond
-      ((fx>= i n) (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-      ((and (fx<= col 66) (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i)))
-       (qp-emit-sb s (fx+ i 8) n (fx+ col 8) run out))
-      ((let ((b (byte s i))) (and (fx< col 74) (fx>= b 33) (fx<= b 126) (not (fx= b 61))))
-       (qp-emit-sb s (fx+ i 1) n (fx+ col 1) run out))
-      ((and (fx= (byte s i) 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-       (qp-emit-sb s (fx+ i 2) n 0 run out))
-      (t
-       (let* ((b (byte s i))
-              (end-next (eol-at? s (fx+ i 1) n))
-              (lit (or (and (fx>= b 33) (fx<= b 126) (not (fx= b 61))) (and (_cu/ws-byte-p b) (not end-next))))
-              (w (if lit 1 3))
-              (soft (fx> (fx+ col w) (if end-next 76 75)))
-              ((o1 !strbuf) (if soft
-                              (let (((ox !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-                                (strbuf-push-u16! (strbuf-push-byte! ox 61) 2573))
-                              out))
-              (run1 (if soft i run))
-              (col1 (fx+ (if soft 0 col) w)))
-         (if lit
-           (qp-emit-sb s (fx+ i 1) n col1 run1 o1)
-           (let* (((o2 !strbuf) (if (fx> i run1) (strbuf-push-slice! o1 s run1 i) o1))
-                  ((o3 !strbuf) (push-hex-esc! o2 61 b)))
-             (qp-emit-sb s (fx+ i 1) n col1 (fx+ i 1) o3)))))))
+    (let* ((r (if (and (fx< i n) (fx< col 73) (let ((b (byte s i))) (or (fx>= b 128) (fx= b 61) (fx= b 10))))
+                (qp-pack (fx+ i 1) (fx+ col 3) 2) (qp-next s i n col)))
+           (j (fxshr r 9)) (x (fxand r 3)) (hi (fx- j (fxshr x 1)))
+           ((o1 !strbuf) (if (fx> hi run) (strbuf-push-slice! out s run hi) out))
+           ((o2 !strbuf) (if (fx= (fxand x 1) 0) o1 (strbuf-push-byte! (strbuf-push-u16! o1 3389) 10))))
+      (if (fx= x 0) (strbuf-to-str o2)
+        (qp-emit-sb s j n (fxand (fxshr r 2) 127) j (if (fx= x 1) o2 (push-hex-esc! o2 61 (byte s (fx- j 1))))))))
 
   ;; Encodes bytes as canonical Quoted-Printable.
   (def (qp-encode a) ((x a)) -> (res/Result str str)
@@ -1729,97 +1740,63 @@
       ((not (stringp x)) (fail "expected a string"))
       ((fx> (len (str x)) 67108864) (fail "input exceeds 67108864 bytes"))
       (t (let* ((s (str x)) (n (len s))
-                (total (if (fx<= n 21474836) 0 (qp-count s 0 n 0 0))))
-           (if (fx> total 67108864)
-             (fail "encoded output exceeds 67108864 bytes")
-             (let ((cap (if (fx> total 0) total (let ((est (fx+ n (fx+ (fxshr n 2) 16)))) (if (fx< est 67108864) est 67108864)))))
-               (res/Ok (qp-emit-sb s 0 n 0 0 (strbuf-new cap)))))))))
-  ;; True when s[i..] holds only SP/HTAB up to a CRLF, an LF or the end; returns the EOL position or -1.
-  (def- pad-eol ((s str) (i i64) (n i64)) -> i64
-    (let ((j (skip-ws s i n)))
-      (cond ((fx>= j n) n) ((fx= (byte s j) 10) j)
-            ((and (fx= (byte s j) 13) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) j)
-            (t -1))))
-  ;; Single-buffer QP decode loop (entered only once an '=' escape or stripped trailing whitespace occurs).
-  (def- qp-dec-sb ((s str) (i i64) (n i64) (run i64) (out !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx>= i n) (res/Ok (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out))))
-      ((and (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i))) (qp-dec-sb s (fx+ i 8) n run out))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx= b 61)
-            (let ((e (pad-eol s (fx+ i 1) n)))
-              (cond ((fx= e n) (fail "truncated soft line break at end of input"))
-                    ((fx>= e 0)
-                     (let ((next (fx+ e (if (fx= (byte s e) 13) 2 1)))
-                           ((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-                       (qp-dec-sb s next n next o1)))
-                    (t (let ((v (hex-pair s i n)))
-                         (if (fx< v 0)
-                           (fail "invalid or truncated =XX escape")
-                           (let (((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-                             (qp-dec-sb s (fx+ i 3) n (fx+ i 3) (strbuf-push-byte! o1 v)))))))))
-           ((_cu/ws-byte-p b)
-            (let ((j (skip-ws-loop s (fx+ i 1) n)))
-              (cond
-                ((fx>= j n) (res/Ok (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out))))
-                ((or (fx= (byte s j) 10)
-                     (and (fx= (byte s j) 13) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)))
-                 (let (((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-                   (qp-dec-sb s j n j o1)))
-                (t (qp-dec-sb s j n run out)))))
-           ((fx= b 10) (qp-dec-sb s (fx+ i 1) n run out))
-           ((fx= b 13) (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-                         (qp-dec-sb s (fx+ i 2) n run out)
-                         (fail "bare CR in Quoted-Printable text")))
-           ((and (fx>= b 33) (fx<= b 126)) (qp-dec-sb s (fx+ i 1) n run out))
-           (t (fail "invalid byte in Quoted-Printable text")))))))
-  ;; Initial QP decode buffer size when switching from zero-copy scan to !strbuf.
-  (def- qp-cap ((n i64) (i i64)) -> i64
-    (cond ((fx<= n 65536) n) ((fx> i 4096) (fx+ i 4096)) (t 4096)))
-  ;; Zero-copy QP decode fast path: scans with u64 SWAR without allocating until the first valid '=' or stripped trailing space.
-  (def- qp-dec-clean ((s str) (i i64) (n i64)) -> (res/Result str str)
-    (cond
-      ((fx>= i n) (res/Ok s))
-      ((and (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i))) (qp-dec-clean s (fx+ i 8) n))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx= b 61)
-            (let ((e (pad-eol s (fx+ i 1) n)))
-              (cond
-                ((fx= e n) (fail "truncated soft line break at end of input"))
-                ((fx>= e 0)
-                 (let ((next (fx+ e (if (fx= (byte s e) 13) 2 1))) ((o0 !strbuf) (strbuf-new (qp-cap n i))))
-                   (qp-dec-sb s next n next (if (fx> i 0) (strbuf-push-slice! o0 s 0 i) o0))))
-                (t
-                 (let ((v (hex-pair s i n)))
-                   (if (fx< v 0) (fail "invalid or truncated =XX escape")
-                     (let* (((o0 !strbuf) (strbuf-new (qp-cap n i)))
-                            ((o1 !strbuf) (if (fx> i 0) (strbuf-push-slice! o0 s 0 i) o0)))
-                       (qp-dec-sb s (fx+ i 3) n (fx+ i 3) (strbuf-push-byte! o1 v)))))))))
-           ((_cu/ws-byte-p b)
-            (let ((j (skip-ws-loop s (fx+ i 1) n)))
-              (cond
-                ((fx>= j n) (res/Ok (if (fx= i 0) "" (sub s 0 i))))
-                ((or (fx= (byte s j) 10)
-                     (and (fx= (byte s j) 13) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)))
-                 (let (((o0 !strbuf) (strbuf-new (qp-cap n i))))
-                   (qp-dec-sb s j n j (if (fx> i 0) (strbuf-push-slice! o0 s 0 i) o0))))
-                (t (qp-dec-clean s j n)))))
-           ((fx= b 10) (qp-dec-clean s (fx+ i 1) n))
-           ((fx= b 13) (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
-                         (qp-dec-clean s (fx+ i 2) n)
-                         (fail "bare CR in Quoted-Printable text")))
-           ((and (fx>= b 33) (fx<= b 126)) (qp-dec-clean s (fx+ i 1) n))
-           (t (fail "invalid byte in Quoted-Printable text")))))))
+                ;; Above 20.48 MiB the output could pass 64 MiB, so size it exactly; below that estimate and let it grow.
+                (cap (if (fx<= n 21474836) (fx+ n (fx+ (fxshr n 2) 16)) (qp-count s 0 n 0 n))))
+           (if (fx> cap 67108864) (fail "encoded output exceeds 67108864 bytes") (res/Ok (qp-emit-sb s 0 n 0 0 (strbuf-new cap))))))))
+  ;; Width of the line end at i < n: 1 for LF, 2 for CRLF, else 0.
+  (defmacro qp-eol (s i n)
+    `(cond ((fx= (byte ,s ,i) 10) 1) ((and (fx< (fx+ ,i 1) ,n) (fx= (bytes-u16-at ,s ,i) 2573)) 2) (t 0)))
+  ;; Appends s[run, hi) to out. The first change to the text (run is still 0) gets a new buffer sized for the rest. This
+  ;; is a macro because a call would hide that out has one owner, and strbuf-to-str would then copy the whole result.
+  (defmacro qp-put! (s run hi n out)
+    `(strbuf-push-slice! (if (fx= ,run 0) (strbuf-new (if (fx<= ,n 65536) ,n (fx+ ,hi 4096))) ,out) ,s ,run ,hi))
+  ;; QP decode loop: s[run, i) is decoded text not yet copied to out, and run stays 0 until the text changes. Each byte is
+  ;; checked before the text ahead of it is copied, so a first error allocates no buffer. Blanks are text until a line
+  ;; end is found behind them, and 8 SPs in one word are left to the faster skip-ws-run.
+  (def- qp-dec ((s str) (i i64) (n i64) (run i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (let ((e (trim-ws s run i)))
+        (res/Ok (cond ((fx> run 0) (strbuf-to-str (strbuf-push-slice! out s run e))) ((fx= e (len s)) s) (t (sub s 0 e)))))
+      (let* ((b (byte s i)) (w (if (fx<= b 13) (qp-eol s i n) 0)))
+        (cond
+          ((fx> w 0)
+           (let ((e (trim-ws s run i)))
+             (if (fx= e i) (qp-dec s (fx+ i w) n run out) (qp-dec s (fx+ i w) n i (qp-put! s run e n out)))))
+          ((fx= b 61)
+           (let ((v (if (and (fx< (fx+ i 1) n) (fx> (byte s (fx+ i 1)) 32)) (hex-pair s i n) -1)))
+             (if (fx>= v 0)
+               (let ((v2 (if (and (fx<= (fx+ i 6) n) (fx= (byte s (fx+ i 3)) 61)) (hex-pair s (fx+ i 3) n) -1))
+                     ((o1 !strbuf) (strbuf-push-byte! (if (or (fx= run 0) (fx> i run)) (qp-put! s run i n out) out) v)))
+                 (if (fx< v2 0) (qp-dec s (fx+ i 3) n (fx+ i 3) o1) (qp-dec s (fx+ i 6) n (fx+ i 6) (strbuf-push-byte! o1 v2))))
+               (let* ((j (skip-ws s (fx+ i 1) n)) (w (if (fx< j n) (qp-eol s j n) -1)))
+                 (cond ((fx> w 0) (qp-dec s (fx+ j w) n (fx+ j w) (if (or (fx= run 0) (fx> i run)) (qp-put! s run i n out) out)))
+                       ((fx= w 0) (fail "invalid or truncated =XX escape"))
+                       (t (fail "truncated soft line break at end of input")))))))
+          ((fx<= (fx+ i 8) n)
+           (let* ((w (bytes-u64-at s i)) (bad (qp-bad w)))
+             (cond
+               ((not (u64= bad 0))
+                (cond
+                  ((not (u64= (u64-and bad 128) 0)) (if (fx= b 13) (fail "bare CR in Quoted-Printable text") (fail "invalid byte in Quoted-Printable text")))
+                  ;; Constant steps for the shortest spans: the next line need not wait for a bit scan.
+                  ((not (u64= (u64-and bad 32768) 0)) (qp-dec s (fx+ i 1) n run out))
+                  ((not (u64= (u64-and bad 8388608) 0)) (qp-dec s (fx+ i 2) n run out))
+                  (t (qp-dec s (fx+ i (fxshr (i64-ctz bad) 3)) n run out))))
+               ((u64= w 2314885530818453536)
+                (let ((j (skip-ws-run s (fx+ i 8) n)))
+                  (cond ((fx>= j n) (qp-dec s i i run out))
+                        ((fx> (qp-eol s j n) 0) (qp-dec s j n j (let ((e (trim-ws s run i))) (qp-put! s run e n out))))
+                        (t (qp-dec s j n run out)))))
+               (t (qp-dec s (fx+ i 8) n run out)))))
+          ((or (qp-lit? b) (fx= b 9)) (qp-dec s (fx+ i 1) n run out))
+          ((fx= b 13) (fail "bare CR in Quoted-Printable text"))
+          (t (fail "invalid byte in Quoted-Printable text"))))))
 
   ;; Strictly decodes Quoted-Printable: rejects =ZZ, a truncated "=" and bytes that QP text cannot contain.
   (def (qp-decode a) ((x a)) -> (res/Result str str)
     (cond ((not (stringp x)) (fail "expected a string"))
           ((fx> (len (str x)) 67108864) (fail "input exceeds 67108864 bytes"))
-          (t (qp-dec-clean (str x) 0 (len (str x))))))
+          (t (qp-dec (str x) 0 (len (str x)) 0 (strbuf-new 0)))))
   ;; Leaf 5-register zero-spill RFC 2047 Q decoder into !strbuf: returns (values (? str) valid-utf8-ctlfree?) in 1 pass!
   (def- q-decode-sb ((s str) (i i64) (end i64) (out !strbuf) (ok i64)) -> (values (? str) bool)
     (let ((lut (mime-lut-str)))
