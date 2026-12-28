@@ -287,6 +287,7 @@
 (def- test-cast-edges ((r Rig)) -> i64 (!ffi !dyn)
   (let ((inf (f64 "inf")) (ninf (f64 "-inf")) (nan (f64 "nan")))
     (cast-case r 1 (list nan inf ninf -1.9 1.9 3e9) 2 '(0 2147483647 -2147483648 -1 1 2147483647))
+    (cast-case r 0 (list nan 2147483648.0 inf) 2 '(0 2147483647 2147483647))
     (cast-case r 1 (list nan inf ninf -1.9 4294967294.9) 3 '(0 4294967295 0 0 4294967294))
     (cast-case r 1 (list nan inf ninf 9223372036854774784.0 -9223372036854775808.0) 4
                '(0 9223372036854775807 -9223372036854775808 9223372036854774784 -9223372036854775808))
@@ -299,6 +300,10 @@
     (cast-case r 1 (list (bits->f64 9218868437227405313)) 7 '(32256))
     ;; Any nonzero byte is a true boolean, and reads as 1.
     (cast-case r 6 '(2 0 255) 2 '(1 0 1))
+    ;; i32 stays signed on the way to either float, where an unsigned load would turn -1 huge.
+    (cast-case r 2 '(-2147483648 -1 -123456789 0 2147483647) 1
+               '(-2147483648.0 -1.0 -123456789.0 0.0 2147483647.0))
+    (cast-case r 2 '(-2147483648 -1 2147483647) 0 '(-2147483648.0 -1.0 2147483648.0))
     (cast-case r 2 '(-1 256 65537) 9 '(255 0 1))
     (cast-case r 2 '(-1 -2147483648) 5 '(18446744073709551615 18446744071562067968))
     (cast-case r 5 '(18446744073709551615 9223372036854775808) 4 '(-1 -9223372036854775808))
@@ -336,6 +341,34 @@
   (if (null xs) 0
     (let ((want (if (fx> (fxand i 32767) inf) (fxor i quiet) i)))
       (if (fx= want (car xs)) (check-half (cdr xs) (fx+ i 1) inf quiet) (check "half round trip" want (car xs))))))
+
+;; One signaling BF16 NaN by index: 63 positive payloads, then the same 63 with the sign set.
+(def- snan-bits ((i i64)) -> i64
+  (fx+ (fx+ 32640 (if (fx< i 63) (fx+ i 1) (fx- i 62))) (if (fx< i 63) 0 32768)))
+
+;; Writes signaling NaNs i..125 as raw BF16 encodings.
+(def- poke-snans! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 126) 0 (progn (ffi-write-u16 p (fx* i 2) (snan-bits i)) (poke-snans! p (fx+ i 1)))))
+
+;; Checks that signaling NaNs i..125 widened to the same payload with bit 22 set.
+(def- check-snans ((p i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 126) 0
+    (progn
+      (check (cat "signaling NaN " (str i)) (fxor (fxshl (snan-bits i) 16) 4194304)
+             (ffi-read-u32 p (fx* i 4)))
+      (check-snans p (fx+ i 1)))))
+
+;; CAST goes through a float, so it quiets every signaling NaN. Check the binary32 bits directly,
+;; since narrowing them back to BF16 would set the quiet bit anyway and hide a missing one here.
+(def- test-cast-snan ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) 8 '(126) nil))))
+    (poke-snans! (rt/tensorslot-host-ptr x) 0)
+    (let ((y (run r (cat "CAST f32 " (str (rt/tensorslot-handle x))))))
+      (check "0x7f81 quiets to 0x7fc10000" 2143354880
+             (ffi-read-u32 (rt/tensorslot-host-ptr (slot r y)) 0))
+      (check-snans (rt/tensorslot-host-ptr (slot r y)) 0)
+      (free! r y)
+      (free! r (str (rt/tensorslot-handle x))))))
 
 ;; ---- Elementwise ----
 
@@ -488,6 +521,7 @@
     (go "MUL" 6 '(1 1) '(1 0) '(1 0))
     (binary-case r "LT" 5 '(1) '(9223372036854775808) '(1) '(1) 6 '(1) '(0))
     (binary-case r "LT" 4 '(1) '(-9223372036854775808) '(1) '(1) 6 '(1) '(1))
+    (binary-case r "LE" 2 '(2) '(7 -5) '(2) '(7 -5) 6 '(2) '(1 1))
     (binary-case r "NE" 4 '(1) '(9007199254740993) '(1) '(9007199254740992) 6 '(1) '(1))
     (binary-case r "DIV" 2 '(0) nil '(1) '(0) 2 '(0) nil)
     0))
@@ -619,6 +653,84 @@
     (expect-err r (cat "MAX " e " 1") "BAD_ARG")
     (expect-err r (cat "ARGMIN " e) "BAD_ARG")
     (expect-err r (cat "SUM " (tensor r 0 nil '(1.0)) " 0") "BAD_ARG")))
+
+;; A cell of the row-reduction fixture, where kind 0 is the minimum and kind 1 the product. Both
+;; give neighbouring outputs different answers, so swapped or shifted lanes cannot hide.
+(def- row-cell ((kind i64) (r i64) (j i64) (i i64)) -> f64
+  (if (fx= kind 0)
+    (f64 (fx+ (fx- (fxmod (fx+ (fx* i 37) (fx* r 1009)) 9005) 4500)
+              (if (fx= j (fxmod i 17)) 0 (fx+ j 1))))
+    (f64+ 1.0 (f64+ (f64/ (f64 (fx- (fxmod (fx+ (fx* i 7) (fx* r 5)) 17) 8)) 256.0)
+                    (f64/ (f64 (fx- (fxmod j 5) 2)) 1024.0)))))
+
+;; Writes flat element idx onward of a 2x17x9005 fixture, in the order memory holds them.
+(def- poke-rows! ((kind i64) (p i64) (idx i64) (n i64)) -> i64 !ffi
+  (if (fx>= idx n) 0
+    (let* ((i (fxmod idx 9005)) (rest (fx/ idx 9005)))
+      (ffi-write-f32 p (fx* idx 4) (row-cell kind (fx/ rest 17) (fxmod rest 17) i))
+      (poke-rows! kind p (fx+ idx 1) n))))
+
+;; Folds one output from the fixture formula alone, in ascending axis order.
+(def- ref-row ((kind i64) (r i64) (j i64) (i i64) (acc f64)) -> f64
+  (if (fx>= j 17) acc
+    (let ((v (row-cell kind r j i)))
+      (ref-row kind r (fx+ j 1) i
+               (if (fx= kind 0) (if (f64< v acc) v acc) (f64* acc v))))))
+
+;; Checks output idx onward against the formula, rounded once to binary32.
+(def- check-rows ((kind i64) (p i64) (idx i64) (n i64)) -> i64 !ffi
+  (if (fx>= idx n) 0
+    (let* ((i (fxmod idx 9005)) (r (fx/ idx 9005))
+           (want (if (fx= kind 0) (ref-row kind r 1 i (row-cell kind r 0 i))
+                   (ref-row kind r 0 i 1.0))))
+      (check (cat "row reduction lane " (str idx)) (f32-round want) (ffi-read-f32 p (fx* idx 4)))
+      (check-rows kind p (fx+ idx 1) n))))
+
+;; Reduces the middle axis of a wide tensor and checks every lane. The width crosses an
+;; accumulator tile and leaves a remainder, and the two outer blocks hold different data.
+(def- row-case ((r Rig) (verb str) (kind i64)) -> i64 (!ffi !dyn)
+  (let ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) 0 '(2 17 9005) nil))))
+    (poke-rows! kind (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-numel x))
+    (let* ((y (run r (cat verb " " (str (rt/tensorslot-handle x)) " 1"))) (out (slot r y)))
+      (check (cat verb " rows shape") '(2 9005) (rt/tensorslot-shape out))
+      (check-rows kind (rt/tensorslot-host-ptr out) 0 18010)
+      (free! r y)
+      (free! r (str (rt/tensorslot-handle x))))))
+
+;; The minimum on the lane loop and the product over whole rows at a wide shape, which small
+;; shapes alone never reach.
+(def- test-reduce-rows ((r Rig)) -> i64 (!ffi !dyn)
+  (progn (row-case r "MIN" 0) (row-case r "PROD" 1)))
+
+;; A wide reduction must not keep scratch sized by its tensor. The header word at +56 holds the
+;; workspace capacity, and runtime workspace only grows, so checking it here says exactly what a
+;; memory cap would. Summing 2x8388608 f32 once kept 64 MiB, which left no room for the 152 MiB
+;; allocation below under a 200 MiB cap even after both tensors were freed.
+(def- test-reduce-scratch ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) 0 '(1 2 8388608) nil))))
+    (ffi-write-f32 (rt/tensorslot-host-ptr x) 0 1.5)
+    (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* 8388607 4) 2.5)
+    (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* 8388608 4) 4.0)
+    (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* 16777215 4) -1.0)
+    (let* ((y (run r (cat "SUM " (str (rt/tensorslot-handle x)) " 1"))) (out (slot r y))
+           (ws (ffi-read-i64-fx (rt/rtstate-raw (rig-st r)) 56)))
+      (check "wide sum shape" '(1 8388608) (rt/tensorslot-shape out))
+      (check "wide sum first lane" 5.5 (ffi-read-f32 (rt/tensorslot-host-ptr out) 0))
+      (check "wide sum tile boundary" 0.0 (ffi-read-f32 (rt/tensorslot-host-ptr out) (fx* 8192 4)))
+      (check "wide sum last lane" 1.5 (ffi-read-f32 (rt/tensorslot-host-ptr out) (fx* 8388607 4)))
+      (check "reduction workspace stays within 64 KiB" t (fx<= ws 65536))
+      (check "retained scratch plus 152 MiB fits a 200 MiB cap" t
+             (fx<= (fx+ ws 159383552) 209715200))
+      (free! r y)
+      (free! r (str (rt/tensorslot-handle x)))
+      (let ((big (ok "152 MiB after a wide reduction"
+                     (rt/rt-tensor-alloc! (rig-st r) 9 '(159383552) nil))))
+        (ffi-write-u8 (rt/tensorslot-host-ptr big) 0 7)
+        (ffi-write-u8 (rt/tensorslot-host-ptr big) 159383551 9)
+        (check "152 MiB tensor is usable" '(7 9)
+               (list (ffi-read-u8 (rt/tensorslot-host-ptr big) 0)
+                     (ffi-read-u8 (rt/tensorslot-host-ptr big) 159383551)))
+        (free! r (str (rt/tensorslot-handle big)))))))
 
 ;; ---- Layout: each result is compared with a model that computes source positions one element at a time ----
 
@@ -853,6 +965,197 @@
       (ffi-write-i64 raw 96 free)
       0)))
 
+;; Row-reduction mutant killers: a 2x16x64 fixture whose rows permute differently per lane, so a
+;; swapped, shifted or first-row-skipping fold cannot hide. The inner extent of 64 keeps the
+;; row loop for SUM/MEAN/PROD and for BF16 MIN/MAX, while f32/f64 MIN/MAX keep the lane loop,
+;; and the values stay exact.
+(def- row-max-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (r (fx/ idx 64)))
+      (row-max-build (fx+ idx 1) n (cons (f64 (fx+ i (fx+ 960 (fx* r 1024)))) acc)))))
+
+(def- row-min-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (r (fx/ idx 64)))
+      (row-min-build (fx+ idx 1) n (cons (f64 (fx+ i (fx* r 1024))) acc)))))
+
+(def- row-mean-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (r (fx/ idx 64)))
+      (row-mean-build (fx+ idx 1) n (cons (f64 (fx+ i (fx+ 480 (fx* r 1024)))) acc)))))
+
+(def- row-sum-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (r (fx/ idx 64)))
+      (row-sum-build (fx+ idx 1) n (cons (f64 (fx+ (fx* i 16) (fx+ 7680 (fx* r 16384)))) acc)))))
+
+(def- row-max-expected ((n i64)) -> (list f64) (row-max-build 0 n nil))
+(def- row-min-expected ((n i64)) -> (list f64) (row-min-build 0 n nil))
+(def- row-mean-expected ((n i64)) -> (list f64) (row-mean-build 0 n nil))
+(def- row-sum-expected ((n i64)) -> (list f64) (row-sum-build 0 n nil))
+
+;; BF16 row fixture: bits grow with the inner column and the axis step, so neighbouring outputs
+;; differ and a lane or step shift changes the answer. All values stay positive and near 1.0.
+(def- bf16-row-bits ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (rest (fx/ idx 64)) (j (fxmod rest 16)))
+      (bf16-row-bits (fx+ idx 1) n (cons (fx+ 16256 (fx+ (fxmod i 32) j)) acc)))))
+
+(def- bf16-row-input ((n i64)) -> (list i64) (bf16-row-bits 0 n nil))
+
+(def- bf16-max-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (let ((i (fxmod idx 64)))
+      (bf16-max-build (fx+ idx 1) n (cons (fx+ 16256 (fx+ (fxmod i 32) 15)) acc)))))
+
+(def- bf16-min-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (let ((i (fxmod idx 64)))
+      (bf16-min-build (fx+ idx 1) n (cons (fx+ 16256 (fxmod i 32)) acc)))))
+
+(def- bf16-max-expected ((n i64)) -> (list i64) (bf16-max-build 0 n nil))
+(def- bf16-min-expected ((n i64)) -> (list i64) (bf16-min-build 0 n nil))
+
+;; BF16 middle-row extremes: the unique maximum (top) and unique minimum (bottom) sit at axis
+;; step 8, not at the first or last row, so a fold that skips middle rows or swaps MIN and MAX
+;; cannot hide. The per-lane answers are the same numbers as the first/last-row fixture above.
+(def- bf16-mid-max-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (j (fxmod (fx/ idx 64) 16)))
+      (bf16-mid-max-build (fx+ idx 1) n
+                          (cons (fx+ 16256 (fx+ (fxmod i 32) (if (fx= j 8) 15 0))) acc)))))
+
+(def- bf16-mid-min-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (let* ((i (fxmod idx 64)) (j (fxmod (fx/ idx 64) 16)))
+      (bf16-mid-min-build (fx+ idx 1) n
+                          (cons (fx+ 16256 (fx+ (fxmod i 32) (if (fx= j 8) 0 15))) acc)))))
+
+(def- bf16-mid-max-input ((n i64)) -> (list i64) (bf16-mid-max-build 0 n nil))
+(def- bf16-mid-min-input ((n i64)) -> (list i64) (bf16-mid-min-build 0 n nil))
+
+;; Workspace capacity: the header word at +56, as in test-reduce-scratch. The row path asks for
+;; a tile of workspace and the lane loop asks for none, so this word witnesses which loop ran.
+(def- ws-cap ((r Rig)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (rig-st r)) 56))
+
+;; Runs one reduction of a zero tensor and checks the workspace therefore held.
+(def- dispatch-case ((r Rig) (verb str) (dt i64) (shape (list i64)) (want i64)) -> i64 (!ffi !dyn)
+  (let* ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) dt shape nil)))
+         (y (run r (cat verb " " (str (rt/tensorslot-handle x)) " 1"))))
+    (check (cat verb " dispatch workspace") want (ws-cap r))
+    (free! r y)
+    (free! r (str (rt/tensorslot-handle x)))))
+
+;; Dispatch witness: f32/f64 MIN/MAX at a wide shape take no workspace, so they keep the lane
+;; loop, while PROD/SUM/MEAN and BF16 MAX/MIN ask for a growing tile in order, so each step
+;; proves its own op folded over rows.
+(def- test-row-dispatch ((r Rig)) -> i64 (!ffi !dyn)
+  (progn
+    (check "fresh workspace" 0 (ws-cap r))
+    (dispatch-case r "MAX" 0 '(2 16 1024) 0)
+    (dispatch-case r "MIN" 0 '(2 16 1024) 0)
+    (dispatch-case r "MAX" 1 '(2 16 1024) 0)
+    (dispatch-case r "MIN" 1 '(2 16 1024) 0)
+    (dispatch-case r "PROD" 0 '(2 16 64) 512)
+    (dispatch-case r "SUM" 0 '(2 16 128) 1024)
+    (dispatch-case r "MEAN" 0 '(2 16 256) 2048)
+    (dispatch-case r "MAX" 8 '(2 16 512) 4096)
+    (dispatch-case r "MIN" 8 '(2 16 1024) 8192)))
+
+;; Writes rows 0..7 of a 1x8x8201 f32 tensor, row j filled with j, so the MEAN over the axis is
+;; exactly 3.5 at every lane, including the remainder past the 8192-wide tile.
+(def- poke-mean-tile! ((p i64) (idx i64) (n i64)) -> i64 !ffi
+  (if (fx>= idx n) 0
+    (progn (ffi-write-f32 p (fx* idx 4) (f64 (fx/ idx 8201)))
+           (poke-mean-tile! p (fx+ idx 1) n))))
+
+;; MEAN over rows with a tile remainder: 8201 is not a multiple of the 8192 tile, and 3.5 is
+;; the exact mean of rows 0..7 at every lane only when every tile and the remainder are folded.
+(def- test-mean-tile ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (ok "alloc" (rt/rt-tensor-alloc! (rig-st r) 0 '(1 8 8201) nil))))
+    (poke-mean-tile! (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-numel x))
+    (let* ((y (run r (cat "MEAN " (str (rt/tensorslot-handle x)) " 1"))) (out (slot r y)))
+      (check "mean tile shape" '(1 8201) (rt/tensorslot-shape out))
+      (check "mean tile workspace" 65536 (ws-cap r))
+      (check "mean tile value" (repeat 8201 3.5)
+             (peek-all 0 (rt/tensorslot-host-ptr out) 8201 nil))
+      (free! r y)
+      (free! r (str (rt/tensorslot-handle x))))))
+
+;; MAX on the lane loop and MEAN over rows for f32 at this shape; small shapes never exercise
+;; the MEAN row path.
+(def- test-row-max-mean ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 0 '(2 16 64) (fiota 0 2048))))
+    (expect r (cat "MAX " x " 1") 0 '(2 64) (row-max-expected 128))
+    (expect r (cat "MEAN " x " 1") 0 '(2 64) (row-mean-expected 128))
+    (free! r x)))
+
+;; f64 MAX/MIN on the lane loop and SUM over rows must each land bit-exactly, since a swapped
+;; loop or a dropped accumulator would shift the lane answers.
+(def- test-row-f64 ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 1 '(2 16 64) (fiota 0 2048))))
+    (expect r (cat "MAX " x " 1") 1 '(2 64) (row-max-expected 128))
+    (expect r (cat "MIN " x " 1") 1 '(2 64) (row-min-expected 128))
+    (expect r (cat "SUM " x " 1") 1 '(2 64) (row-sum-expected 128))
+    (free! r x)))
+
+;; Row loops over BF16: the narrow dtype must keep its own read and store, not borrow the f32 one.
+(def- test-row-bf16 ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 8 '(2 16 64) (bf16-row-input 2048))))
+    (expect r (cat "MAX " x " 1") 8 '(2 64) (bf16-max-expected 128))
+    (expect r (cat "MIN " x " 1") 8 '(2 64) (bf16-min-expected 128))
+    (free! r x)))
+
+;; BF16 MAX/MIN with the extremes in the middle row: skipping the middle rows or swapping the
+;; two ops gives the other answer at every lane.
+(def- test-row-bf16-mid ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 8 '(2 16 64) (bf16-mid-max-input 2048))))
+    (expect r (cat "MAX " x " 1") 8 '(2 64) (bf16-max-expected 128))
+    (free! r x))
+  (let ((x (tensor r 8 '(2 16 64) (bf16-mid-min-input 2048))))
+    (expect r (cat "MIN " x " 1") 8 '(2 64) (bf16-min-expected 128))
+    (free! r x)))
+
+;; u8 arithmetic at the unsigned boundary: values at and above 128 must compare as unsigned, and
+;; ADD must wrap at 256. A signed read would flip the high half of the range.
+(def- test-u8-edges ((r Rig)) -> i64 (!ffi !dyn)
+  (progn
+    (binary-case r "ADD" 9 '(3) '(200 255 128) '(3) '(100 1 128) 9 '(3) '(44 0 0))
+    (binary-case r "ADD" 9 '(2) '(0 200) '(2) '(0 100) 9 '(2) '(0 44))
+    (binary-case r "MAXIMUM" 9 '(4) '(0 127 128 255) '(4) '(127 128 255 0) 9 '(4) '(127 128 255 255))
+    (binary-case r "MINIMUM" 9 '(4) '(0 127 128 255) '(4) '(127 128 255 0) 9 '(4) '(0 127 128 0))
+    (binary-case r "MAXIMUM" 9 '(2) '(200 100) '(2) '(100 200) 9 '(2) '(200 200))
+    (binary-case r "MINIMUM" 9 '(2) '(200 100) '(2) '(100 200) 9 '(2) '(100 100))
+    (binary-case r "MUL" 9 '(3) '(3 15 20) '(3) '(4 17 20) 9 '(3) '(12 255 144))
+    (binary-case r "LT" 9 '(4) '(3 5 5 200) '(4) '(5 3 5 50) 6 '(4) '(1 0 0 0))
+    0))
+
+;; i32 RELU at every sign: a negative, zero, a positive and INT32_MIN, which must stay zero and
+;; never wrap to itself.
+(def- test-i32-relu ((r Rig)) -> i64 (!ffi !dyn)
+  (progn
+    (unary-case r "RELU" 2 '(-5 0 7 -2147483648) '(0 0 7 0))
+    (unary-case r "RELU" 2 '(-2147483648 -1 0 2147483647) '(0 0 0 2147483647))
+    0))
+
+;; BF16 elementwise and casts with a sentinel that must survive: one element past the output would
+;; be caught by the exact values and the byte count, and a heap overwrite would spill into the
+;; neighbouring sentinel tensor.
+(def- test-bf16-canary ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((a (tensor r 8 '(3) '(16256 16384 16448)))
+        (b (tensor r 8 '(3) '(16256 16256 16256)))
+        (sentinel (tensor r 9 '(8) '(9 8 7 6 5 4 3 2))))
+    (expect r (cat "ADD " a " " b) 8 '(3) '(16384 16448 16512))
+    (cast-case r 8 '(16256 16384) 0 '(1.0 2.0))
+    (cast-case r 0 '(1.0 2.0) 8 '(16256 16384))
+    (check-tensor r "bf16 canary sentinel" sentinel 9 '(8) '(9 8 7 6 5 4 3 2))
+    (let* ((y (run r (cat "ADD " a " " b))) (out (slot r y)))
+      (check "bf16 output nbytes" 6 (rt/tensorslot-nbytes out))
+      (free! r y))
+    (free! r a)
+    (free! r b)
+    (free! r sentinel)))
+
 ;; Verbs shared by the whole registry: names, arity, and refusal of states no CPU verb may touch.
 (def- test-state ((r Rig)) -> i64 (!ffi !dyn)
   (let ((raw (rt/rtstate-raw (rig-st r))) (x (tensor r 0 '(2) '(1.0 2.0))))
@@ -883,6 +1186,7 @@
     (group reg test-random)
     (group reg (lambda ((r Rig)) -> i64 (test-cast-pairs r 0 0)))
     (group reg test-cast-edges)
+    (group reg test-cast-snan)
     (group reg (lambda ((r Rig)) -> i64 (test-half-roundtrip r 7 31744 512)))
     (group reg (lambda ((r Rig)) -> i64 (test-half-roundtrip r 8 32640 64)))
     (group reg test-unary)
@@ -892,6 +1196,17 @@
     (group reg test-where-clamp)
     (group reg test-reduce)
     (group reg test-reduce-edges)
+    (group reg test-reduce-rows)
+    (group reg test-reduce-scratch)
+    (group reg test-row-max-mean)
+    (group reg test-row-f64)
+    (group reg test-row-bf16)
+    (group reg test-row-bf16-mid)
+    (group reg test-row-dispatch)
+    (group reg test-mean-tile)
+    (group reg test-u8-edges)
+    (group reg test-i32-relu)
+    (group reg test-bf16-canary)
     (group reg test-permute)
     (group reg test-slice-join)
     (group reg test-huge-extents)

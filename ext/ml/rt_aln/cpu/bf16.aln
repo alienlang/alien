@@ -14,16 +14,16 @@
   (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits verb-tag tag-name dispatch-tag
           wpack-bf16 gemm-packed-bf16 attention-bf16)
 
-  ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs.
+  ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs. Adding
+  ;; 32767 plus the kept low bit before the shift rounds to nearest even without a data-dependent
+  ;; branch, which random tensor data would otherwise mispredict on about half the elements; the
+  ;; carry moves into the exponent by itself, so overflow still reaches infinity.
   (def f32-bits-to-bf16 ((bits i64)) -> i64
     (ensures (and (fx>= result 0) (fx<= result 65535)))
-    (let* ((word (fxand bits 4294967295))
-           (high (fxshr word 16))
-           (low (fxand word 65535)))
-      (cond
-        ((fx> (fxand word 2147483647) 2139095040) (if (fx= (fxand high 64) 0) (fx+ high 64) high))
-        ((or (fx> low 32768) (and (fx= low 32768) (fx= (fxand high 1) 1))) (fx+ high 1))
-        (t high))))
+    (let ((word (fxand bits 4294967295)))
+      (if (fx> (fxand word 2147483647) 2139095040)
+        (let ((high (fxshr word 16))) (if (fx= (fxand high 64) 0) (fx+ high 64) high))
+        (fxshr (fx+ word (fx+ 32767 (fxand (fxshr word 16) 1))) 16))))
 
   ;; Bitwise widening is exact, even for signed zeros, subnormals and signaling NaNs.
   (def bf16-to-f32-bits ((bits i64)) -> i64
@@ -39,6 +39,10 @@
   ;; Read a BF16 element into a widened scalar for arithmetic.
   (def- load-bf16 ((ptr i64) (i i64)) -> f64 !ffi
     (f32-bits->f64 (bf16-to-f32-bits (ffi-read-u16 ptr (fx* i 2)))))
+
+  ;; Read the BF16 element at a byte offset, as the blocked kernels address their panels.
+  (def- load-at ((ptr i64) (off i64)) -> f64 !ffi
+    (f32-bits->f64 (fxshl (ffi-read-u16 ptr off) 16)))
 
   ;; Pick a tile end without rounding up a dimension.
   (def- imin ((a i64) (b i64)) -> i64
@@ -81,14 +85,24 @@
   (def- matrix? ((x rt/TensorSlot)) -> bool
     (fx= (length (rt/tensorslot-shape x)) 2))
 
-  ;; Round or widen in integer space so raw NaN payloads survive the conversion.
-  (def- convert! ((src i64) (dst i64) (i i64) (n i64) (narrow bool)) -> i64 !ffi
+  ;; Narrow in integer space so raw NaN payloads survive. The direction is picked below, once,
+  ;; because a per-element branch keeps the compiler from proving either loop's address range.
+  (def- narrow! ((src i64) (dst i64) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
       (progn
-        (if narrow
-          (ffi-write-u16 dst (fx* i 2) (f32-bits-to-bf16 (ffi-read-u32 src (fx* i 4))))
-          (ffi-write-i32 dst (fx* i 4) (bf16-to-f32-bits (ffi-read-u16 src (fx* i 2)))))
-        (convert! src dst (fx+ i 1) n narrow))))
+        (ffi-write-u16 dst (fx* i 2) (f32-bits-to-bf16 (ffi-read-u32 src (fx* i 4))))
+        (narrow! src dst (fx+ i 1) n))))
+
+  ;; Widen in integer space, which keeps signaling NaNs and signed zeros exact.
+  (def- widen! ((src i64) (dst i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-i32 dst (fx* i 4) (bf16-to-f32-bits (ffi-read-u16 src (fx* i 2))))
+        (widen! src dst (fx+ i 1) n))))
+
+  ;; Round or widen n elements, in whichever direction the caller asked for.
+  (def- convert! ((src i64) (dst i64) (i i64) (n i64) (narrow bool)) -> i64 !ffi
+    (if narrow (narrow! src dst i n) (widen! src dst i n)))
 
   ;; Cast or copy to a fresh tensor with the original shape, including scalars and empties.
   (def- transfer ((st rt/RtState) (args (list str)) (from i64) (to i64)) -> (pair sym any) !ffi
@@ -120,12 +134,33 @@
         (ffi-write-u16 dst (fx* r 2) (ffi-read-u16 src (fx* (fx+ (fx* r cols) c) 2)))
         (transpose-col! src dst (fx+ r 1) rows cols c))))
 
-  ;; Traverse output rows contiguously while swapping the two source axes.
+  ;; Transpose eight adjacent columns in one pass down the source. One column at a time reads a
+  ;; single element from each source cache line, while eight columns use the whole line they touch
+  ;; and leave eight independent store streams for the hardware prefetcher.
+  (def- transpose-8! ((src i64) (dst i64) (r i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+    (if (fx>= r rows) 0
+      (let ((so (fx* (fx+ (fx* r cols) c) 2)) (d (fx* r 2)) (rw (fx* rows 2)))
+        (ffi-write-u16 dst d (ffi-read-u16 src so))
+        (ffi-write-u16 dst (fx+ d rw) (ffi-read-u16 src (fx+ so 2)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 2)) (ffi-read-u16 src (fx+ so 4)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 3)) (ffi-read-u16 src (fx+ so 6)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 4)) (ffi-read-u16 src (fx+ so 8)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 5)) (ffi-read-u16 src (fx+ so 10)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 6)) (ffi-read-u16 src (fx+ so 12)))
+        (ffi-write-u16 dst (fx+ d (fx* rw 7)) (ffi-read-u16 src (fx+ so 14)))
+        (transpose-8! src dst (fx+ r 1) rows cols c))))
+
+  ;; Traverse output rows contiguously while swapping the two source axes, eight columns at a time
+  ;; with the single-column loop finishing the remainder.
   (def- transpose! ((src i64) (dst i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
-    (if (or (fx= rows 0) (fx>= c cols)) 0
-      (progn
-        (transpose-col! src (fx+ dst (fx* (fx* c rows) 2)) 0 rows cols c)
-        (transpose! src dst rows cols (fx+ c 1)))))
+    (cond
+      ((or (fx= rows 0) (fx>= c cols)) 0)
+      ((fx<= (fx+ c 8) cols)
+       (transpose-8! src (fx+ dst (fx* (fx* c rows) 2)) 0 rows cols c)
+       (transpose! src dst rows cols (fx+ c 8)))
+      (t
+       (transpose-col! src (fx+ dst (fx* (fx* c rows) 2)) 0 rows cols c)
+       (transpose! src dst rows cols (fx+ c 1)))))
 
   ;; A transpose changes shape, not dtype or any element bits.
   (def- transpose-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
@@ -138,32 +173,66 @@
               (transpose! (rt/tensorslot-host-ptr src) (rt/tensorslot-host-ptr dst) rows cols 0)
               (rt/ok-val (rt/tensorslot-handle dst))))))))
 
-  ;; Accumulate a strided pair in increasing reduction order, with +0 for K=0.
-  (def- dot ((a i64) (b i64) (ai i64) (bi i64) (sa i64) (sb i64) (k i64) (sum f64)) -> f64 !ffi
-    (if (fx= k 0) sum
-      (dot a b (fx+ ai sa) (fx+ bi sb) sa sb (fx- k 1) (mac32 sum (load-bf16 a ai) (load-bf16 b bi)))))
+  ;; Accumulate a strided pair of byte-addressed lanes in increasing reduction order, with +0 for K=0.
+  (def- dot ((a i64) (b i64) (sa i64) (sb i64) (p i64) (k i64) (sum f64)) -> f64 !ffi
+    (if (fx>= p k) sum
+      (dot a b sa sb (fx+ p 1) k (mac32 sum (load-at a (fx* p sa)) (load-at b (fx* p sb))))))
 
-  ;; Write exactly a column shard of one row, including explicit zero stores for K=0.
-  (def- gemm-row-shard! ((a i64) (b i64) (c i64) (ai i64) (j i64) (j1 i64)
-                        (sa i64) (n i64) (k i64) (tb bool)) -> i64 !ffi
-    (if (fx>= j j1) 0
-      (let* ((bi (if tb (fx* j k) j)) (sb (if tb 1 n)) (sum (dot a b ai bi sa sb k 0.0)))
-        (ffi-write-u16 c (fx* j 2) (f32-bits-to-bf16 (f64->f32-bits sum)))
-        (gemm-row-shard! a b c ai (fx+ j 1) j1 sa n k tb))))
+  ;; Accumulate four output lanes against one shared lane. The binary32 rounding after every
+  ;; product and addition serializes a single dot product on the convert latency, so the scalar
+  ;; loop runs at roughly one multiply-add per rounding chain whatever the memory system can do.
+  ;; Four lanes give the core four independent chains and read the shared lane once. Each lane still
+  ;; sees its products in ascending reduction order with the same rounding, so every result is
+  ;; bit-identical to the single dot product above.
+  (def- dot-4 ((a i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (sa i64) (sb i64) (p i64) (k i64)
+               (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> (values f64 f64 f64 f64) !ffi
+    (if (fx>= p k) (values s0 s1 s2 s3)
+      (let ((x (load-at a (fx* p sa))) (o (fx* p sb)))
+        (dot-4 a b0 b1 b2 b3 sa sb (fx+ p 1) k
+               (mac32 s0 x (load-at b0 o)) (mac32 s1 x (load-at b1 o))
+               (mac32 s2 x (load-at b2 o)) (mac32 s3 x (load-at b3 o))))))
 
-  ;; Complete the current shard before moving on to the next group of columns.
+  ;; Narrow one finished binary32 sum into a BF16 output lane.
+  (def- store-bf16! ((c i64) (off i64) (sum f64)) -> i64 !ffi
+    (progn (ffi-write-u16 c off (f32-bits-to-bf16 (f64->f32-bits sum))) 0))
+
+  ;; Write a column shard of one row, four columns at a time. Column j starts at b + j*bstep and
+  ;; steps by sb bytes through the reduction, which covers both B layouts, and explicit zero stores
+  ;; still happen for K=0.
+  (def- gemm-row-shard! ((a i64) (b i64) (c i64) (j i64) (j1 i64)
+                        (sa i64) (bstep i64) (sb i64) (k i64)) -> i64 !ffi
+    (cond
+      ((fx>= j j1) 0)
+      ((fx<= (fx+ j 4) j1)
+       (let ((b0 (fx+ b (fx* j bstep))))
+         (bind (s0 s1 s2 s3)
+             (dot-4 a b0 (fx+ b0 bstep) (fx+ b0 (fx* bstep 2)) (fx+ b0 (fx* bstep 3)) sa sb 0 k 0.0 0.0 0.0 0.0)
+           (store-bf16! c (fx* j 2) s0)
+           (store-bf16! c (fx+ (fx* j 2) 2) s1)
+           (store-bf16! c (fx+ (fx* j 2) 4) s2)
+           (store-bf16! c (fx+ (fx* j 2) 6) s3)
+           (gemm-row-shard! a b c (fx+ j 4) j1 sa bstep sb k))))
+      (t
+       (store-bf16! c (fx* j 2) (dot a (fx+ b (fx* j bstep)) sa sb 0 k 0.0))
+       (gemm-row-shard! a b c (fx+ j 1) j1 sa bstep sb k))))
+
+  ;; Complete the current shard before moving on to the next group of columns. The row of A starts
+  ;; at a + r*astep and steps by sa through the reduction, which covers both A layouts.
   (def- gemm-shard! ((a i64) (b i64) (c i64) (r i64) (rows i64) (j i64) (end i64)
-                    (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+                    (n i64) (k i64) (astep i64) (sa i64) (bstep i64) (sb i64)) -> i64 !ffi
     (if (fx>= r rows) 0
       (progn
-        (gemm-row-shard! a b (fx+ c (fx* (fx* r n) 2)) (if ta r (fx* r k)) j end (if ta rows 1) n k tb)
-        (gemm-shard! a b c (fx+ r 1) rows j end n k ta tb))))
+        (gemm-row-shard! (fx+ a (fx* r astep)) b (fx+ c (fx* (fx* r n) 2)) j end sa bstep sb k)
+        (gemm-shard! a b c (fx+ r 1) rows j end n k astep sa bstep sb))))
 
-  ;; Visit bounded column shards; each output sees the same ascending K sequence.
+  ;; Visit bounded column shards; each output sees the same ascending K sequence. A 32-column shard
+  ;; keeps its panel of B in cache across the rows of A.
   (def- gemm! ((a i64) (b i64) (c i64) (rows i64) (n i64) (k i64) (ta bool) (tb bool) (j i64)) -> i64 !ffi
     (if (or (fx= rows 0) (fx>= j n)) 0
       (let ((end (imin n (fx+ j 32))))
-        (gemm-shard! a b c 0 rows j end n k ta tb)
+        (gemm-shard! a b c 0 rows j end n k
+                     (if ta 2 (fx* k 2)) (if ta (fx* rows 2) 2)
+                     (if tb (fx* k 2) 2) (if tb 2 (fx* n 2)))
         (gemm! a b c rows n k ta tb end))))
 
   ;; Infer M/N/K from the physical shapes and transpose flags before allocating output.
@@ -279,11 +348,58 @@
         (packed-lanes! w wi out 0 width (load-bf16 a p))
         (packed-row! a w out width k (fx+ p 1)))))
 
+  ;; Store eight finished binary32 sums to consecutive output lanes.
+  (def- packed-store-8! ((out i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                         (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> i64 !ffi
+    (ffi-write-f32 out 0 s0) (ffi-write-f32 out 4 s1)
+    (ffi-write-f32 out 8 s2) (ffi-write-f32 out 12 s3)
+    (ffi-write-f32 out 16 s4) (ffi-write-f32 out 20 s5)
+    (ffi-write-f32 out 24 s6) (ffi-write-f32 out 28 s7)
+    0)
+
+  ;; Hold eight output lanes in accumulators across the whole reduction, a packed K pair at a time.
+  ;; The lane loop above reloads and restores every output element once per depth step, so it pays
+  ;; a store-to-load round trip for each multiply-add on top of the rounding chain. Here the packed
+  ;; layout streams past once and the outputs are written once, at the end. Each lane still sees
+  ;; its products in ascending depth order with the same binary32 rounding, and an odd depth
+  ;; finishes with its last element before the store.
+  (def- packed-8! ((a i64) (w i64) (out i64) (q i64) (k i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> i64 !ffi
+    (if (fx>= q (fxshr k 1))
+      (if (fx= (fxand k 1) 0)
+        (packed-store-8! out s0 s1 s2 s3 s4 s5 s6 s7)
+        (let ((x (load-at a (fx* (fx- k 1) 2))) (o (fx* q 128)))
+          (packed-store-8! out
+                           (mac32 s0 x (load-at w o)) (mac32 s1 x (load-at w (fx+ o 4)))
+                           (mac32 s2 x (load-at w (fx+ o 8))) (mac32 s3 x (load-at w (fx+ o 12)))
+                           (mac32 s4 x (load-at w (fx+ o 16))) (mac32 s5 x (load-at w (fx+ o 20)))
+                           (mac32 s6 x (load-at w (fx+ o 24))) (mac32 s7 x (load-at w (fx+ o 28))))))
+      (let* ((x (load-at a (fx* q 4))) (y (load-at a (fx+ (fx* q 4) 2))) (o (fx* q 128))
+             (t0 (mac32 s0 x (load-at w o))) (t1 (mac32 s1 x (load-at w (fx+ o 4))))
+             (t2 (mac32 s2 x (load-at w (fx+ o 8)))) (t3 (mac32 s3 x (load-at w (fx+ o 12))))
+             (t4 (mac32 s4 x (load-at w (fx+ o 16)))) (t5 (mac32 s5 x (load-at w (fx+ o 20))))
+             (t6 (mac32 s6 x (load-at w (fx+ o 24)))) (t7 (mac32 s7 x (load-at w (fx+ o 28)))))
+        (packed-8! a w out (fx+ q 1) k
+                   (mac32 t0 y (load-at w (fx+ o 2))) (mac32 t1 y (load-at w (fx+ o 6)))
+                   (mac32 t2 y (load-at w (fx+ o 10))) (mac32 t3 y (load-at w (fx+ o 14)))
+                   (mac32 t4 y (load-at w (fx+ o 18))) (mac32 t5 y (load-at w (fx+ o 22)))
+                   (mac32 t6 y (load-at w (fx+ o 26))) (mac32 t7 y (load-at w (fx+ o 30)))))))
+
+  ;; Decode one row of a panel, eight lanes at a time, with the lane loop finishing a partial panel
+  ;; or the remainder of a full one.
+  (def- packed-row-lanes! ((a i64) (w i64) (out i64) (j i64) (width i64) (k i64)) -> i64 !ffi
+    (cond
+      ((fx>= j width) 0)
+      ((fx<= (fx+ j 8) width)
+       (packed-8! a (fx+ w (fx* j 4)) (fx+ out (fx* j 4)) 0 k 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+       (packed-row-lanes! a w out (fx+ j 8) width k))
+      (t (packed-row! a (fx+ w (fx* j 4)) (fx+ out (fx* j 4)) (fx- width j) k 0))))
+
   ;; Keep the panel hot across multiple activation rows in prefill.
   (def- packed-rows! ((a i64) (w i64) (out i64) (rows i64) (width i64) (n i64) (k i64)) -> i64 !ffi
     (if (fx= rows 0) 0
       (progn
-        (packed-row! a w out width k 0)
+        (packed-row-lanes! a w out 0 width k)
         (packed-rows! (fx+ a (fx* k 2)) w (fx+ out (fx* n 4)) (fx- rows 1) width n k))))
 
   ;; The fresh f32 output is zero-initialized, including the K=0 case.
@@ -315,12 +431,30 @@
           ((not (matrix? a)) (rt/err-val "ERR_SHAPE" "activations must have shape [M,K]"))
           (t (m/let-ok ((dims (pack-dims pack))) (packed-product st a pack (car dims) (cdr dims))))))))
 
-  ;; Score the live part of a key tile and carry the maximum into the next tile.
+  ;; Carry a running maximum past one score; NaN scores never raise it, exactly as before.
+  (def- raise-peak ((peak f64) (score f64)) -> f64 (if (f64> score peak) score peak))
+
+  ;; Score four keys of a tile at once and carry the maximum through them in key order.
+  (def- qk-4! ((q i64) (k i64) (scratch i64) (d i64) (j i64) (scale f64) (peak f64)) -> f64 !ffi
+    (let ((k0 (fx+ k (fx* (fx* j d) 2))) (step (fx* d 2)))
+      (bind (s0 s1 s2 s3)
+          (dot-4 q k0 (fx+ k0 step) (fx+ k0 (fx* step 2)) (fx+ k0 (fx* step 3)) 2 2 0 d 0.0 0.0 0.0 0.0)
+        (let* ((a (r32 (f64* scale s0))) (b (r32 (f64* scale s1)))
+               (c (r32 (f64* scale s2))) (e (r32 (f64* scale s3))) (o (fx* j 4)))
+          (ffi-write-f32 scratch o a) (ffi-write-f32 scratch (fx+ o 4) b)
+          (ffi-write-f32 scratch (fx+ o 8) c) (ffi-write-f32 scratch (fx+ o 12) e)
+          (raise-peak (raise-peak (raise-peak (raise-peak peak a) b) c) e)))))
+
+  ;; Score the live part of a key tile, four keys at a time, and carry the maximum into the next tile.
   (def- qk-tile! ((q i64) (k i64) (scratch i64) (d i64) (j i64) (end i64) (scale f64) (peak f64)) -> f64 !ffi
-    (if (fx>= j end) peak
-      (let ((score (r32 (f64* scale (dot q k 0 (fx* j d) 1 1 d 0.0)))))
-        (ffi-write-f32 scratch (fx* j 4) score)
-        (qk-tile! q k scratch d (fx+ j 1) end scale (if (f64> score peak) score peak)))))
+    (cond
+      ((fx>= j end) peak)
+      ((fx<= (fx+ j 4) end)
+       (qk-tile! q k scratch d (fx+ j 4) end scale (qk-4! q k scratch d j scale peak)))
+      (t
+       (let ((score (r32 (f64* scale (dot q (fx+ k (fx* (fx* j d) 2)) 2 2 0 d 0.0)))))
+         (ffi-write-f32 scratch (fx* j 4) score)
+         (qk-tile! q k scratch d (fx+ j 1) end scale (raise-peak peak score))))))
 
   ;; Score this query row in key tiles. Causal attention never reads a masked key.
   (def- qk-row! ((q i64) (k i64) (scratch i64) (d i64) (j i64) (n i64) (scale f64) (peak f64)) -> f64 !ffi
@@ -348,12 +482,31 @@
       (wv-dot w v col width (fx+ j 1) n
               (mac32 sum (ffi-read-f32 w (fx* j 4)) (load-bf16 v (fx+ (fx* j width) col))))))
 
-  ;; Narrow once after the full WV reduction.
+  ;; Reduce four adjacent output lanes over the visible keys, for the same reason the GEMM blocks
+  ;; four columns: one lane alone is bound by the binary32 rounding chain, and the shared softmax
+  ;; weight is read once here instead of once per lane.
+  (def- wv-dot-4 ((w i64) (v i64) (width i64) (j i64) (n i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> (values f64 f64 f64 f64) !ffi
+    (if (fx>= j n) (values s0 s1 s2 s3)
+      (let ((x (ffi-read-f32 w (fx* j 4))) (o (fx* (fx* j width) 2)))
+        (wv-dot-4 w v width (fx+ j 1) n
+                  (mac32 s0 x (load-at v o)) (mac32 s1 x (load-at v (fx+ o 2)))
+                  (mac32 s2 x (load-at v (fx+ o 4))) (mac32 s3 x (load-at v (fx+ o 6)))))))
+
+  ;; Narrow once after the full WV reduction, four lanes at a time.
   (def- wv-row! ((scratch i64) (v i64) (out i64) (col i64) (width i64) (live i64)) -> i64 !ffi
-    (if (fx>= col width) 0
-      (let ((sum (wv-dot scratch v col width 0 live 0.0)))
-        (ffi-write-u16 out (fx* col 2) (f32-bits-to-bf16 (f64->f32-bits sum)))
-        (wv-row! scratch v out (fx+ col 1) width live))))
+    (cond
+      ((fx>= col width) 0)
+      ((fx<= (fx+ col 4) width)
+       (bind (s0 s1 s2 s3) (wv-dot-4 scratch (fx+ v (fx* col 2)) width 0 live 0.0 0.0 0.0 0.0)
+         (store-bf16! out (fx* col 2) s0)
+         (store-bf16! out (fx+ (fx* col 2) 2) s1)
+         (store-bf16! out (fx+ (fx* col 2) 4) s2)
+         (store-bf16! out (fx+ (fx* col 2) 6) s3)
+         (wv-row! scratch v out (fx+ col 4) width live)))
+      (t
+       (store-bf16! out (fx* col 2) (wv-dot scratch v col width 0 live 0.0))
+       (wv-row! scratch v out (fx+ col 1) width live))))
 
   ;; One reusable score row avoids materializing the M x N attention matrix.
   (def- attention! ((q i64) (k i64) (v i64) (out i64) (scratch i64) (i i64)

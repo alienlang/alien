@@ -73,6 +73,25 @@
                   (bits (fx+ r (fxshl (fx- ex emin) mbits))))
              (fxor sign (if (fx> bits inf) inf bits)))))))
 
+  ;; Narrows binary32 bits to BF16. Adding 32767 plus the kept low bit before the shift rounds to
+  ;; nearest even without a data-dependent branch, which random tensor data would otherwise
+  ;; mispredict on about half the elements; NaNs keep their payload bits and gain the quiet bit.
+  (def- f32-bits->bf16 ((w i64)) -> i64
+    (if (fx> (fxand w 2147483647) 2139095040)
+      (let ((high (fxshr w 16))) (if (fx= (fxand high 64) 0) (fx+ high 64) high))
+      (fxshr (fx+ w (fx+ 32767 (fxand (fxshr w 16) 1))) 16)))
+
+  ;; Rounds an f64 to BF16 exactly as (f64->half x 7 -126 32640) does, at a fraction of the cost.
+  ;; Going through binary32 is safe except where the binary32 value lands exactly on a BF16 tie,
+  ;; since the original may have sat just either side of that tie and double rounding would then
+  ;; pick the even neighbour regardless. Those values, along with subnormal and non-finite
+  ;; binary32 results, take the general path, and all three cases are rare in real tensors.
+  (def- f64->bf16 ((x f64)) -> i64
+    (let* ((w (f64->f32-bits x)) (e (fxand (fxshr w 23) 255)))
+      (if (or (fx= e 0) (fx= e 255) (fx= (fxand w 65535) 32768))
+        (f64->half x 7 -126 32640)
+        (f32-bits->bf16 w))))
+
   ;; Truncates toward zero into [lo, hi], given as floats and as integers; NaN becomes 0.
   (def- saturate ((x f64) (flo f64) (fhi f64) (lo int) (hi int)) -> int
     (cond
@@ -118,7 +137,7 @@
       (cond
         ((fx= dt (rt/DT-F32)) (ffi-write-f32 p 0 x))
         ((fx= dt (rt/DT-F64)) (ffi-write-f64 p 0 x))
-        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p 0 (f64->half x 7 -126 32640)))
+        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p 0 (f64->bf16 x)))
         ((fx= dt (rt/DT-F16)) (ffi-write-u16 p 0 (f64->half x 10 -14 31744)))
         ((fx= dt (rt/DT-I64)) (ffi-write-i64 p 0 (f64->i64 x)))
         ((fx= dt (rt/DT-U64)) (ffi-write-u64 p 0 (f64->u64 x)))
@@ -161,24 +180,56 @@
         (t (rt/rt-memcpy d s n)))
       0))
 
-  ;; ---- Loop generators: each kernel becomes an f32, an f64 and an any-dtype loop ----
+  ;; ---- Loop generators: each kernel becomes f32, f64, BF16 and any-dtype loops, as fits it ----
 
-  ;; Named element accesses: macro output may call these but not the foreign memory builtins themselves.
-  (def- f32@ ((p i64)) -> f64 !ffi (ffi-read-f32 p 0))
-  (def- f64@ ((p i64)) -> f64 !ffi (ffi-read-f64 p 0))
-  (def- f32! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p 0 v) 0))
-  (def- f64! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p 0 v) 0))
-  (def- flag! ((p i64) (v bool)) -> i64 !ffi (progn (ffi-write-u8 p 0 (if v 1 0)) 0))
+  ;; Named element accesses at a byte offset: macro output may call these but not the foreign memory builtins.
+  (def- f32@ ((p i64) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+  (def- f64@ ((p i64) (off i64)) -> f64 !ffi (ffi-read-f64 p off))
+  (def- bf16@ ((p i64) (off i64)) -> f64 !ffi (f32-bits->f64 (fxshl (ffi-read-u16 p off) 16)))
+  (def- f32! ((p i64) (off i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p off v) 0))
+  (def- f64! ((p i64) (off i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p off v) 0))
+  (def- bf16! ((p i64) (off i64) (v f64)) -> i64 !ffi (progn (ffi-write-u16 p off (f64->bf16 v)) 0))
+  (def- flag! ((p i64) (off i64) (v bool)) -> i64 !ffi (progn (ffi-write-u8 p off (if v 1 0)) 0))
+
+  ;; The same accesses where the pointer already sits on the element, as the original loops had
+  ;; them. Keeping both forms matters, because routing every loop through one accessor stopped the
+  ;; compiler inlining it into the folds.
+  (def- f32h@ ((p i64)) -> f64 !ffi (ffi-read-f32 p 0))
+  (def- f64h@ ((p i64)) -> f64 !ffi (ffi-read-f64 p 0))
+  (def- bf16h@ ((p i64)) -> f64 !ffi (f32-bits->f64 (fxshl (ffi-read-u16 p 0) 16)))
+  (def- f32h! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p 0 v) 0))
+  (def- f64h! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p 0 v) 0))
+  (def- bf16h! ((p i64) (v f64)) -> i64 !ffi (progn (ffi-write-u16 p 0 (f64->bf16 v)) 0))
+  (def- flagh! ((p i64) (v bool)) -> i64 !ffi (progn (ffi-write-u8 p 0 (if v 1 0)) 0))
 
   ;; Reads an operand in the loop's own representation.
-  (defmacro kind-load (kind dt p)
-    (cond ((eq kind 'f32) `(f32@ ,p)) ((eq kind 'f64) `(f64@ ,p)) (t `(load-f ,dt ,p))))
+  (defmacro kind-load (kind dt p off)
+    (cond ((eq kind 'f32) `(f32@ ,p ,off))
+          ((eq kind 'f64) `(f64@ ,p ,off))
+          ((eq kind 'bf16) `(bf16@ ,p ,off))
+          (t `(load-f ,dt (fx+ ,p ,off)))))
 
   ;; Writes a result in the loop's own representation; bool results are bytes in every loop.
-  (defmacro kind-store (kind dt p v)
-    (cond ((eq kind 'bool) `(flag! ,p ,v))
-          ((eq kind 'f32) `(f32! ,p ,v))
-          ((eq kind 'f64) `(f64! ,p ,v))
+  (defmacro kind-store (kind dt p off v)
+    (cond ((eq kind 'bool) `(flag! ,p ,off ,v))
+          ((eq kind 'f32) `(f32! ,p ,off ,v))
+          ((eq kind 'f64) `(f64! ,p ,off ,v))
+          ((eq kind 'bf16) `(bf16! ,p ,off ,v))
+          (t `(store-f! ,dt (fx+ ,p ,off) ,v))))
+
+  ;; Reads the element a pointer is on, in the loop's own representation.
+  (defmacro kind-load-here (kind dt p)
+    (cond ((eq kind 'f32) `(f32h@ ,p))
+          ((eq kind 'f64) `(f64h@ ,p))
+          ((eq kind 'bf16) `(bf16h@ ,p))
+          (t `(load-f ,dt ,p))))
+
+  ;; Writes a result where the pointer sits; bool results are bytes in every loop.
+  (defmacro kind-store-here (kind dt p v)
+    (cond ((eq kind 'bool) `(flagh! ,p ,v))
+          ((eq kind 'f32) `(f32h! ,p ,v))
+          ((eq kind 'f64) `(f64h! ,p ,v))
+          ((eq kind 'bf16) `(bf16h! ,p ,v))
           (t `(store-f! ,dt ,p ,v))))
 
   ;; Macro-time name builder.
@@ -193,50 +244,141 @@
       (cons (list (join-sym "p-" (car vs)) 'i64)
             (cons (list (join-sym "s-" (car vs)) 'i64) (operand-params (cdr vs))))))
 
-  ;; Macro-time: the operand arguments of the next iteration, each pointer advanced by its stride.
-  (def- operand-steps (vs)
-    (if (null vs) nil
-      (let ((p (join-sym "p-" (car vs))) (s (join-sym "s-" (car vs))))
-        (cons (list 'fx+ p s) (cons s (operand-steps (cdr vs)))))))
-
-  ;; Macro-time: let bindings from each operand to its element.
-  (def- operand-loads (vs kind)
-    (if (null vs) nil
-      (cons (list (car vs) (list 'kind-load kind 'dt (join-sym "p-" (car vs))))
-            (operand-loads (cdr vs) kind))))
-
-  ;; Macro-time: the dispatcher shared by both generators, picking the loop for dt.
-  (def- dispatcher (name sig ret)
-    (let ((call (lambda (kind) (cons (join-sym (cat (str name) "-") kind) (param-names sig)))))
+  ;; Macro-time: the dispatcher shared by the generators, picking the loop for dt and starting it at 0.
+  ;; bf says the generator made a BF16 loop, any a general one for the rest, and indexed means the
+  ;; loops take a starting index. Pointer-advancing loops take none, since a dummy parameter alone
+  ;; was enough to slow the folds and broadcast rows measurably.
+  (def- dispatcher (name sig ret bf any indexed)
+    (let ((call (lambda (kind) (append (cons (join-sym (cat (str name) "-") kind) (param-names sig)) (if indexed (list 0) nil)))))
       `(def- ,name ,sig -> ,ret !ffi
          (cond
            ((fx= dt (rt/DT-F32)) ,(call 'f32))
            ((fx= dt (rt/DT-F64)) ,(call 'f64))
-           (t ,(call 'any))))))
+           ,@(if bf (list `((fx= dt (rt/DT-BF16)) ,(call 'bf16))) nil)
+           (t ,(call (if any 'any 'bf16)))))))
+
+  ;; Macro-time: the operand arguments of the next iteration, each pointer advanced by its stride.
+  (def- operand-steps (vs)
+    (if (null vs) nil
+      (let ((p (join-sym "p-" (car vs))) (st (join-sym "s-" (car vs))))
+        (cons (list 'fx+ p st) (cons st (operand-steps (cdr vs)))))))
+
+  ;; Macro-time: let bindings from each operand to the element its pointer is on.
+  (def- operand-loads-here (vs kind)
+    (if (null vs) nil
+      (cons (list (car vs) (list 'kind-load-here kind 'dt (join-sym "p-" (car vs))))
+            (operand-loads-here (cdr vs) kind))))
+
 
   ;; Defines (name dt w n o [p-in s-in].. extra..), storing expr over n elements. w is the output width; each
   ;; input is a pointer and a byte stride, bound to its element inside expr. out is float or bool.
+  ;;
+  ;; The cheap maps get a BF16 loop, and a contiguous indexed loop for each float dtype
+  ;; on top of the strided pointer-advancing one. That last loop is where most of the speed is: with the element width
+  ;; in the code rather than in a register, the compiler proves the loop's whole address range once
+  ;; and drops the per-access checks that otherwise dominate a cheap elementwise loop. A runtime stride keeps the
+  ;; checks, so broadcast rows stay on the strided loop, where advancing pointers measured
+  ;; faster than counting an index anyway.
+  ;; The transcendentals and the branchy max/min/clamp keep the older pointer-advancing shape
+  ;; entirely, because indexing measured silu, exp and maximum 10% to 15% slower once a whole
+  ;; inlined math function or a data-dependent branch sits in the body. A
+  ;; fourth copy of that function costs binary size for a loop where addressing was never the
+  ;; bottleneck. BF16 transcendentals still reach the general loop, whose BF16 store is the fast one.
+
+  ;; Macro-time: an element width in bytes.
+  (def- kind-width (kind) (cond ((eq kind 'f32) 4) ((eq kind 'f64) 8) (t 2)))
+
+  ;; Macro-time: let bindings from each operand to its contiguous element i.
+  (def- operand-loads-c (vs kind)
+    (if (null vs) nil
+      (cons (list (car vs) (list 'kind-load kind 'dt (join-sym "p-" (car vs))
+                                 (list 'fx* 'i (kind-width kind))))
+            (operand-loads-c (cdr vs) kind))))
+
+  ;; Macro-time: the pointer parameters of the operands, without their strides.
+  (def- operand-pointers (vs)
+    (if (null vs) nil (cons (list (join-sym "p-" (car vs)) 'i64) (operand-pointers (cdr vs)))))
+
+  ;; Macro-time: tests that each operand stride is exactly one element.
+  (def- operand-contiguous? (vs kind)
+    (if (null vs) nil
+      (cons (list 'fx= (join-sym "s-" (car vs)) (kind-width kind)) (operand-contiguous? (cdr vs) kind))))
+
+  (defmacro def-map-cheap (name ins extra out expr)
+    (let* ((sig (append '((dt i64) (w i64) (n i64) (o i64)) (append (operand-params ins) extra)))
+           (csig (append '((dt i64) (n i64) (o i64)) (append (operand-pointers ins) extra)))
+           (loop (lambda (kind)
+                   (let ((nm (join-sym (cat (str name) "-") kind)))
+                     `(def- ,nm ,sig -> i64 !ffi
+                        (if (fx<= n 0) 0
+                          (let ,(operand-loads-here ins kind)
+                            (kind-store-here ,(if (eq out 'bool) 'bool kind) dt o ,expr)
+                            (,nm dt w (fx- n 1) (fx+ o w) ,@(operand-steps ins) ,@(param-names extra))))))))
+           (cloop (lambda (kind)
+                    (let ((nm (join-sym (cat (str name) "-c-") kind))
+                          (ow (if (eq out 'bool) 1 (kind-width kind))))
+                      `(def- ,nm ,(append csig '((i i64))) -> i64 !ffi
+                         (if (fx>= i n) 0
+                           (let ,(operand-loads-c ins kind)
+                             (kind-store ,(if (eq out 'bool) 'bool kind) dt o (fx* i ,ow) ,expr)
+                             (,nm ,@(param-names csig) (fx+ i 1))))))))
+           (pick (lambda (kind dtnm)
+                   (let ((ow (if (eq out 'bool) 1 (kind-width kind))))
+                     `((fx= dt ,dtnm)
+                       (if (and (fx= w ,ow) ,@(operand-contiguous? ins kind))
+                         (,(join-sym (cat (str name) "-c-") kind) ,@(param-names csig) 0)
+                         (,(join-sym (cat (str name) "-") kind) ,@(param-names sig))))))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'bf16) ,(loop 'any)
+              ,(cloop 'f32) ,(cloop 'f64) ,(cloop 'bf16)
+              (def- ,name ,sig -> i64 !ffi
+                (cond ,(pick 'f32 `(rt/DT-F32)) ,(pick 'f64 `(rt/DT-F64)) ,(pick 'bf16 `(rt/DT-BF16))
+                      (t (,(join-sym (cat (str name) "-") 'any) ,@(param-names sig))))))))
+
+  ;; The pointer-advancing map, for the math-bound and branchy ops.
   (defmacro def-map (name ins extra out expr)
     (let* ((sig (append '((dt i64) (w i64) (n i64) (o i64)) (append (operand-params ins) extra)))
            (loop (lambda (kind)
                    (let ((nm (join-sym (cat (str name) "-") kind)))
                      `(def- ,nm ,sig -> i64 !ffi
                         (if (fx<= n 0) 0
-                          (let ,(operand-loads ins kind)
-                            (kind-store ,(if (eq out 'bool) 'bool kind) dt o ,expr)
+                          (let ,(operand-loads-here ins kind)
+                            (kind-store-here ,(if (eq out 'bool) 'bool kind) dt o ,expr)
                             (,nm dt w (fx- n 1) (fx+ o w) ,@(operand-steps ins) ,@(param-names extra)))))))))
-      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'any) ,(dispatcher name sig 'i64))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'any) ,(dispatcher name sig 'i64 nil t nil))))
 
-  ;; Defines (name dt p stride n acc extra..) -> f64, folding expr over acc and the element x.
-  (defmacro def-fold (name extra expr)
+  ;; Defines (name dt p stride n acc extra..) -> f64, folding expr over acc and the element x, in order.
+  ;; The accumulator chain sets the pace here, and counting an index only added work to it, so these
+  ;; loops advance a pointer. What they gained is the BF16 loop, which took a BF16 sum off the
+  ;; per-element dtype dispatch.
+  (defmacro def-fold-kinds (name extra bf expr)
     (let* ((sig (append '((dt i64) (p i64) (stride i64) (n i64) (acc f64)) extra))
            (loop (lambda (kind)
                    (let ((nm (join-sym (cat (str name) "-") kind)))
                      `(def- ,nm ,sig -> f64 !ffi
                         (if (fx<= n 0) acc
                           (,nm dt (fx+ p stride) stride (fx- n 1)
-                            (let ((x (kind-load ,kind dt p))) ,expr) ,@(param-names extra))))))))
-      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'any) ,(dispatcher name sig 'f64))))
+                            (let ((x (kind-load-here ,kind dt p))) ,expr)
+                            ,@(param-names extra))))))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,@(if bf (list (loop 'bf16)) nil) ,(loop 'any)
+              ,(dispatcher name sig 'f64 bf t nil))))
+
+  ;; Folds get the BF16 loop too, apart from the one that inlines a pow. Every fold advances a pointer:
+  ;; counting an index regressed long-row f32 MAX and short strided lanes by about 25%, so the maxima
+  ;; keep the same pointer form as the sums, products and minima.
+  (defmacro def-fold (name extra expr) `(def-fold-kinds ,name ,extra t ,expr))
+
+  ;; Defines (name dt sc p n), folding one contiguous row of n elements into the f64 accumulators at sc.
+  ;; Only the three float dtypes the row reductions accept get a loop.
+  (defmacro def-row-fold (name expr)
+    (let* ((sig '((dt i64) (sc i64) (p i64) (n i64)))
+           (loop (lambda (kind)
+                   (let ((nm (join-sym (cat (str name) "-") kind)))
+                     `(def- ,nm ,(append sig '((i i64))) -> i64 !ffi
+                        (if (fx>= i n) 0
+                          (let ((acc (f64@ sc (fx* i 8))) (x (kind-load ,kind dt p (fx* i ,(kind-width kind)))))
+                            (f64! sc (fx* i 8) ,expr)
+                            (,nm ,@(param-names sig) (fx+ i 1)))))))))
+      `(progn ,(loop 'f32) ,(loop 'f64) ,(loop 'bf16) ,(dispatcher name sig 'i64 t nil t))))
 
   ;; ---- Float kernels ----
 
@@ -258,31 +400,31 @@
   ;; Unary maps. The f32 loop computes in f64 and rounds once, except RSQRT, which also rounds its root.
   (def-map map-exp (x) () float (mp/exp x))
   (def-map map-log (x) () float (mp/log x))
-  (def-map map-sqrt (x) () float (f64sqrt x))
+  (def-map-cheap map-sqrt (x) () float (f64sqrt x))
   (def-map map-rsqrt (x) () float (f64/ 1.0 (if (fx= dt (rt/DT-F32)) (f32-round (f64sqrt x)) (f64sqrt x))))
   (def-map map-sin (x) () float (mp/sin x))
   (def-map map-cos (x) () float (mp/cos x))
   (def-map map-tanh (x) () float (mp/tanh x))
-  (def-map map-relu (x) () float (relu x))
+  (def-map-cheap map-relu (x) () float (relu x))
   (def-map map-sigmoid (x) () float (mp/sigmoid x))
   (def-map map-silu (x) () float (mp/silu x))
   (def-map map-gelu (x) () float (mp/gelu-exact x))
   (def-map map-clamp (x) ((lo f64) (hi f64)) float (let ((y (if (f64< x lo) lo x))) (if (f64> y hi) hi y)))
 
   ;; Binary maps and quiet IEEE comparisons.
-  (def-map map-add (x y) () float (f64+ x y))
-  (def-map map-sub (x y) () float (f64- x y))
-  (def-map map-mul (x y) () float (f64* x y))
-  (def-map map-div (x y) () float (f64/ x y))
+  (def-map-cheap map-add (x y) () float (f64+ x y))
+  (def-map-cheap map-sub (x y) () float (f64- x y))
+  (def-map-cheap map-mul (x y) () float (f64* x y))
+  (def-map-cheap map-div (x y) () float (f64/ x y))
   (def-map map-pow (x y) () float (mp/pow x y))
   (def-map map-max (x y) () float (fmax x y))
   (def-map map-min (x y) () float (fmin x y))
-  (def-map map-eq (x y) () bool (f64= x y))
-  (def-map map-ne (x y) () bool (not (f64= x y)))
-  (def-map map-lt (x y) () bool (f64< x y))
-  (def-map map-le (x y) () bool (or (f64< x y) (f64= x y)))
-  (def-map map-gt (x y) () bool (f64> x y))
-  (def-map map-ge (x y) () bool (or (f64> x y) (f64= x y)))
+  (def-map-cheap map-eq (x y) () bool (f64= x y))
+  (def-map-cheap map-ne (x y) () bool (not (f64= x y)))
+  (def-map-cheap map-lt (x y) () bool (f64< x y))
+  (def-map-cheap map-le (x y) () bool (or (f64< x y) (f64= x y)))
+  (def-map-cheap map-gt (x y) () bool (f64> x y))
+  (def-map-cheap map-ge (x y) () bool (or (f64> x y) (f64= x y)))
 
   ;; Reduction folds, all accumulating in f64.
   (def-fold fold-sum () (f64+ acc x))
@@ -292,8 +434,98 @@
   (def-fold fold-sqdev ((mu f64)) (let ((d (f64- x mu))) (f64+ acc (f64* d d))))
   (def-fold fold-abs-sum () (f64+ acc (fabs x)))
   (def-fold fold-abs-max () (fmax acc (fabs x)))
-  (def-fold fold-abs-pow ((q f64)) (f64+ acc (mp/pow (fabs x) q)))
+  (def-fold-kinds fold-abs-pow ((q f64)) nil (f64+ acc (mp/pow (fabs x) q)))
   (def-fold fold-nonzero () (if (f64= x 0.0) acc (f64+ acc 1.0)))
+
+  ;; Whole rows folded into f64 accumulators, for reductions whose axis leaves an inner extent.
+  (def-row-fold row-init x)
+  (def-row-fold row-sum (f64+ acc x))
+  (def-row-fold row-prod (f64* acc x))
+  (def-row-fold row-max (fmax acc x))
+  (def-row-fold row-min (fmin acc x))
+
+  ;; ---- Integer kernels for i32 and u8 ----
+  ;;
+  ;; The general integer row below re-dispatches on the dtype and the op for every element and
+  ;; computes in exact integers, so i32 addition ran about six times slower than f32 addition.
+  ;; These loops pick the op once per row and work in fixnums instead. Results wrap at the store,
+  ;; exactly as the general path's store wraps its exact result. The 64-bit dtypes keep the general path, since
+  ;; their values don't always fit a fixnum.
+
+  ;; Named i32 and u8 accesses at a byte offset.
+  (def- i32@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+  (def- u8@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-u8 p off))
+  (def- i32! ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p off (fxand v 4294967295)) 0))
+  (def- u8! ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-u8 p off (fxand v 255)) 0))
+
+  ;; The low 32 bits of a product. Fixnum multiplication wraps modulo 61 bits, so masking after
+  ;; the multiply keeps the exact low word even when the full product of two i32 values wouldn't
+  ;; fit, and nothing above the low 32 bits can reach a store or the hash below anyway.
+  (def- mul32 ((x i64) (y i64)) -> i64 (fxand (fx* x y) 4294967295))
+
+  ;; Quotient truncated toward zero in fixnums; y is not 0, as the caller has already checked.
+  (def- quot-fx ((x i64) (y i64)) -> i64
+    (let ((q (fx/ (if (fx< x 0) (fx- 0 x) x) (if (fx< y 0) (fx- 0 y) y))))
+      (if (eq (fx< x 0) (fx< y 0)) q (fx- 0 q))))
+
+  ;; Defines (name w n o a sa b sb i), storing expr over the elements x and y of two rows. Rows of
+  ;; iw-byte inputs and ow-byte outputs that turn out contiguous take a constant-width loop, for
+  ;; the same reason the float maps have one.
+  (defmacro def-int-map (name rd wr iw ow expr)
+    (let ((snm (join-sym (cat (str name) "-s") "")) (cnm (join-sym (cat (str name) "-c") "")))
+      `(progn
+         (def- ,snm ((w i64) (n i64) (o i64) (a i64) (sa i64) (b i64) (sb i64) (i i64)) -> i64 !ffi
+           (if (fx>= i n) 0
+             (let ((x (,rd a (fx* i sa))) (y (,rd b (fx* i sb))))
+               (,wr o (fx* i w) ,expr)
+               (,snm w n o a sa b sb (fx+ i 1)))))
+         (def- ,cnm ((n i64) (o i64) (a i64) (b i64) (i i64)) -> i64 !ffi
+           (if (fx>= i n) 0
+             (let ((x (,rd a (fx* i ,iw))) (y (,rd b (fx* i ,iw))))
+               (,wr o (fx* i ,ow) ,expr)
+               (,cnm n o a b (fx+ i 1)))))
+         (def- ,name ((w i64) (n i64) (o i64) (a i64) (sa i64) (b i64) (sb i64) (i i64)) -> i64 !ffi
+           (if (and (fx= w ,ow) (fx= sa ,iw) (fx= sb ,iw)) (,cnm n o a b i) (,snm w n o a sa b sb i))))))
+
+  ;; Defines (name w n o p i), storing expr over the elements x of one contiguous row of iw bytes.
+  (defmacro def-int-unary (name rd wr iw expr)
+    `(def- ,name ((w i64) (n i64) (o i64) (p i64) (i i64)) -> i64 !ffi
+       (if (fx>= i n) 0
+         (let ((x (,rd p (fx* i ,iw))))
+           (,wr o (fx* i ,iw) ,expr)
+           (,name w n o p (fx+ i 1))))))
+
+  ;; i32 arithmetic and comparisons. POW stays on the general path, where it goes through f64.
+  (def-int-map i32-add i32@ i32! 4 4 (fx+ x y))
+  (def-int-map i32-sub i32@ i32! 4 4 (fx- x y))
+  (def-int-map i32-mul i32@ i32! 4 4 (mul32 x y))
+  (def-int-map i32-div i32@ i32! 4 4 (quot-fx x y))
+  (def-int-map i32-max i32@ i32! 4 4 (if (fx< x y) y x))
+  (def-int-map i32-min i32@ i32! 4 4 (if (fx< y x) y x))
+  (def-int-map i32-eq i32@ flag! 4 1 (fx= x y))
+  (def-int-map i32-ne i32@ flag! 4 1 (not (fx= x y)))
+  (def-int-map i32-lt i32@ flag! 4 1 (fx< x y))
+  (def-int-map i32-le i32@ flag! 4 1 (fx<= x y))
+  (def-int-map i32-gt i32@ flag! 4 1 (fx> x y))
+  (def-int-map i32-ge i32@ flag! 4 1 (fx>= x y))
+  (def-int-unary i32-neg i32@ i32! 4 (fx- 0 x))
+  (def-int-unary i32-abs i32@ i32! 4 (if (fx< x 0) (fx- 0 x) x))
+  (def-int-unary i32-relu i32@ i32! 4 (if (fx< x 0) 0 x))
+
+  ;; u8 arithmetic and comparisons, where every value is small enough to need no care at all.
+  (def-int-map u8-add u8@ u8! 1 1 (fx+ x y))
+  (def-int-map u8-sub u8@ u8! 1 1 (fx- x y))
+  (def-int-map u8-mul u8@ u8! 1 1 (fx* x y))
+  (def-int-map u8-div u8@ u8! 1 1 (fx/ x y))
+  (def-int-map u8-max u8@ u8! 1 1 (if (fx< x y) y x))
+  (def-int-map u8-min u8@ u8! 1 1 (if (fx< y x) y x))
+  (def-int-map u8-eq u8@ flag! 1 1 (fx= x y))
+  (def-int-map u8-ne u8@ flag! 1 1 (not (fx= x y)))
+  (def-int-map u8-lt u8@ flag! 1 1 (fx< x y))
+  (def-int-map u8-le u8@ flag! 1 1 (fx<= x y))
+  (def-int-map u8-gt u8@ flag! 1 1 (fx> x y))
+  (def-int-map u8-ge u8@ flag! 1 1 (fx>= x y))
+  (def-int-unary u8-neg u8@ u8! 1 (fx- 0 x))
 
   ;; ---- Row kernels: one contiguous or broadcast row, dispatched once per row ----
 
@@ -319,14 +551,24 @@
       (abs (if (< x 0) (- 0 x) x))
       (else (if (< x 0) 0 x))))
 
-  ;; Integer NEG, ABS and RELU without a lossy trip through f64.
-  (def- int-unary-row! ((op sym) (dt i64) (w i64) (n i64) (o i64) (p i64)) -> i64 !ffi
+  ;; The general integer unary row, in exact integers.
+  (def- int-unary-generic! ((op sym) (dt i64) (w i64) (n i64) (o i64) (p i64)) -> i64 !ffi
     (if (fx<= n 0) 0
       (progn
         (store-i! dt o (int-unary op (load-i dt p)))
-        (int-unary-row! op dt w (fx- n 1) (fx+ o w) (fx+ p w)))))
+        (int-unary-generic! op dt w (fx- n 1) (fx+ o w) (fx+ p w)))))
+
+  ;; Integer NEG, ABS and RELU without a lossy trip through f64. ABS and RELU of a u8 are the byte
+  ;; itself, so they copy.
+  (def- int-unary-row! ((op sym) (dt i64) (w i64) (n i64) (o i64) (p i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-I32))
+       (case op (neg (i32-neg w n o p 0)) (abs (i32-abs w n o p 0)) (else (i32-relu w n o p 0))))
+      ((fx= dt (rt/DT-U8)) (if (eq op 'neg) (u8-neg w n o p 0) (progn (rt/rt-memcpy o p n) 0)))
+      (t (int-unary-generic! op dt w n o p))))
 
   ;; Flips or clears the sign bit, held by the last byte of each float, so NaNs and zeros behave as IEEE asks.
+  ;; This byte loop stays pointer-advancing, which measured faster than counting an index here.
   (def- sign-row! ((flip bool) (w i64) (n i64) (last i64)) -> i64 !ffi
     (if (fx<= n 0) 0
       (let ((b (ffi-read-u8 last 0)))
@@ -377,15 +619,44 @@
       (gt (> x y))
       (else (>= x y))))
 
-  ;; Applies an integer binary op or comparison to one row.
-  (def- int-binary-row! ((op sym) (cmp bool) (dt i64) (w i64) (n i64) (o i64)
-                         (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+  ;; The general integer binary row, in exact integers.
+  (def- int-binary-generic! ((op sym) (cmp bool) (dt i64) (w i64) (n i64) (o i64)
+                             (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
     (if (fx<= n 0) 0
       (let ((x (load-i dt a)) (y (load-i dt b)))
         (if cmp
           (ffi-write-u8 o 0 (if (int-compare op x y) 1 0))
           (store-i! dt o (int-binary op dt x y)))
-        (int-binary-row! op cmp dt w (fx- n 1) (fx+ o w) (fx+ a sa) sa (fx+ b sb) sb))))
+        (int-binary-generic! op cmp dt w (fx- n 1) (fx+ o w) (fx+ a sa) sa (fx+ b sb) sb))))
+
+  ;; Picks the i32 loop for one op. POW never reaches here.
+  (def- i32-binary! ((op sym) (w i64) (n i64) (o i64) (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+    (case op
+      (add (i32-add w n o a sa b sb 0)) (sub (i32-sub w n o a sa b sb 0))
+      (mul (i32-mul w n o a sa b sb 0)) (div (i32-div w n o a sa b sb 0))
+      (max (i32-max w n o a sa b sb 0)) (min (i32-min w n o a sa b sb 0))
+      (eq (i32-eq w n o a sa b sb 0)) (ne (i32-ne w n o a sa b sb 0))
+      (lt (i32-lt w n o a sa b sb 0)) (le (i32-le w n o a sa b sb 0))
+      (gt (i32-gt w n o a sa b sb 0)) (else (i32-ge w n o a sa b sb 0))))
+
+  ;; Picks the u8 loop for one op. POW never reaches here.
+  (def- u8-binary! ((op sym) (w i64) (n i64) (o i64) (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+    (case op
+      (add (u8-add w n o a sa b sb 0)) (sub (u8-sub w n o a sa b sb 0))
+      (mul (u8-mul w n o a sa b sb 0)) (div (u8-div w n o a sa b sb 0))
+      (max (u8-max w n o a sa b sb 0)) (min (u8-min w n o a sa b sb 0))
+      (eq (u8-eq w n o a sa b sb 0)) (ne (u8-ne w n o a sa b sb 0))
+      (lt (u8-lt w n o a sa b sb 0)) (le (u8-le w n o a sa b sb 0))
+      (gt (u8-gt w n o a sa b sb 0)) (else (u8-ge w n o a sa b sb 0))))
+
+  ;; Applies an integer binary op or comparison to one row, dispatching once per row. POW and the
+  ;; wider integer dtypes keep the exact general loop.
+  (def- int-binary-row! ((op sym) (cmp bool) (dt i64) (w i64) (n i64) (o i64)
+                         (a i64) (sa i64) (b i64) (sb i64)) -> i64 !ffi
+    (cond
+      ((and (fx= dt (rt/DT-I32)) (not (eq op 'pow))) (i32-binary! op w n o a sa b sb))
+      ((and (fx= dt (rt/DT-U8)) (not (eq op 'pow))) (u8-binary! op w n o a sa b sb))
+      (t (int-binary-generic! op cmp dt w n o a sa b sb))))
 
   ;; Copies n elements of w bytes, as one block when both sides are contiguous.
   (def- copy-row! ((w i64) (n i64) (o i64) (so i64) (p i64) (sp i64)) -> i64 !ffi
@@ -800,9 +1071,6 @@
         (random! dt (width out) (rt/tensorslot-host-ptr out) (rt/tensorslot-numel out) normal
                  (ph/rng-key-from-int seed) 0 nil))))
 
-  ;; Low 32 bits of a product.
-  (def- mul32 ((a i64) (b i64)) -> i64 (fxand (fx* a b) 4294967295))
-
   ;; The 32-bit hash behind FILL_RAND: a word that depends only on the element index and the seed.
   (def- hash32 ((i i64) (s1 i64) (s2 i64)) -> i64
     (let* ((a (mul32 (fxand (fx+ i s1) 4294967295) 2654435761))
@@ -832,11 +1100,67 @@
                      (f32-round (f64* (f32-round scale) (f32-round 4.656612873077393e-10)))))))))
 
   ;; Converts n elements, through an exact integer when the source is one and through f64 otherwise.
-  (def- cast! ((from i64) (fw i64) (p i64) (to i64) (tw i64) (o i64) (n i64) (ints bool)) -> i64 !ffi
-    (if (fx<= n 0) 0
+  (def- cast! ((from i64) (fw i64) (p i64) (to i64) (tw i64) (o i64) (n i64) (ints bool) (i i64)) -> i64 !ffi
+    (if (fx>= i n) 0
       (progn
-        (if ints (store-i! to o (load-i from p)) (store-f! to o (load-f from p)))
-        (cast! from fw (fx+ p fw) to tw (fx+ o tw) (fx- n 1) ints))))
+        (if ints (store-i! to (fx+ o (fx* i tw)) (load-i from (fx+ p (fx* i fw))))
+          (store-f! to (fx+ o (fx* i tw)) (load-f from (fx+ p (fx* i fw)))))
+        (cast! from fw p to tw o n ints (fx+ i 1)))))
+
+  ;; Named raw accesses for the cast loops.
+  (def- u32@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+  (def- u16@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-u16 p off))
+  (def- u16! ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p off v) 0))
+
+  ;; The f32 to i32 store of store-f!, with its bounds already known: NaN is 0 and the rest saturates.
+  (def- sat-i32 ((x f64)) -> i64
+    (cond
+      ((nan? x) 0)
+      ((not (f64< x 2147483647.0)) 2147483647)
+      ((not (f64> x -2147483648.0)) -2147483648)
+      (t (f64->int x))))
+
+  ;; Defines (name p o n i) running body for each element i. The general cast above re-dispatches
+  ;; on both dtypes for every element, which made a BF16 widening cost several times the shift it
+  ;; actually is, so the pairs real tensors move between get loops of their own. Each one keeps
+  ;; the general path's bits, including NaN payloads in the integer-space conversions.
+  (defmacro def-cast (name body)
+    `(def- ,name ((p i64) (o i64) (n i64) (i i64)) -> i64 !ffi
+       (if (fx>= i n) 0 (progn ,body (,name p o n (fx+ i 1))))))
+
+  ;; Widens one BF16 encoding to binary32. The general cast goes through f64, and that conversion
+  ;; quiets a signaling NaN, so a NaN here gains bit 22 and keeps the rest of its payload. The
+  ;; BF16 verb that promises exact bits has its own widening and doesn't use this.
+  (def- bf16-widened ((b i64)) -> i64
+    (fxor (fxshl b 16)
+          (if (and (fx= (fxand b 32640) 32640) (not (fx= (fxand b 127) 0))) 4194304 0)))
+
+  (def-cast cast-f32-bf16! (u16! o (fx* i 2) (f32-bits->bf16 (u32@ p (fx* i 4)))))
+  (def-cast cast-bf16-f32! (i32! o (fx* i 4) (bf16-widened (u16@ p (fx* i 2)))))
+  (def-cast cast-f32-f64! (f64! o (fx* i 8) (f32@ p (fx* i 4))))
+  (def-cast cast-f64-f32! (f32! o (fx* i 4) (f64@ p (fx* i 8))))
+  (def-cast cast-bf16-f64! (f64! o (fx* i 8) (bf16@ p (fx* i 2))))
+  (def-cast cast-f64-bf16! (bf16! o (fx* i 2) (f64@ p (fx* i 8))))
+  (def-cast cast-f32-i32! (i32! o (fx* i 4) (sat-i32 (f32@ p (fx* i 4)))))
+  (def-cast cast-i32-f32! (f32! o (fx* i 4) (f64 (i32@ p (fx* i 4)))))
+  (def-cast cast-i32-f64! (f64! o (fx* i 8) (f64 (i32@ p (fx* i 4)))))
+
+  ;; True when a cast goes between the two given dtypes.
+  (defmacro cast-pair? (from to a b) `(and (fx= ,from ,a) (fx= ,to ,b)))
+
+  ;; Converts n elements, using a dedicated loop where one exists and the general cast otherwise.
+  (def- cast-elements! ((from i64) (fw i64) (p i64) (to i64) (tw i64) (o i64) (n i64)) -> i64 !ffi
+    (cond
+      ((cast-pair? from to (rt/DT-F32) (rt/DT-BF16)) (cast-f32-bf16! p o n 0))
+      ((cast-pair? from to (rt/DT-BF16) (rt/DT-F32)) (cast-bf16-f32! p o n 0))
+      ((cast-pair? from to (rt/DT-F32) (rt/DT-F64)) (cast-f32-f64! p o n 0))
+      ((cast-pair? from to (rt/DT-F64) (rt/DT-F32)) (cast-f64-f32! p o n 0))
+      ((cast-pair? from to (rt/DT-BF16) (rt/DT-F64)) (cast-bf16-f64! p o n 0))
+      ((cast-pair? from to (rt/DT-F64) (rt/DT-BF16)) (cast-f64-bf16! p o n 0))
+      ((cast-pair? from to (rt/DT-F32) (rt/DT-I32)) (cast-f32-i32! p o n 0))
+      ((cast-pair? from to (rt/DT-I32) (rt/DT-F32)) (cast-i32-f32! p o n 0))
+      ((cast-pair? from to (rt/DT-I32) (rt/DT-F64)) (cast-i32-f64! p o n 0))
+      (t (cast! from fw p to tw o n (not (float-dt? from)) 0))))
 
   ;; A copy of x with its elements converted to dt; the same dtype keeps every bit.
   (def- converted ((st rt/RtState) (dt i64) (x rt/TensorSlot)) -> (pair sym any) !ffi
@@ -844,8 +1168,8 @@
       (with-out (out st dt (rt/tensorslot-shape x))
         (if (fx= dt from)
           (rt/rt-memcpy (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))
-          (cast! from (width x) (rt/tensorslot-host-ptr x) dt (width out) (rt/tensorslot-host-ptr out)
-                 (rt/tensorslot-numel x) (not (float-dt? from)))))))
+          (cast-elements! from (width x) (rt/tensorslot-host-ptr x) dt (width out)
+                          (rt/tensorslot-host-ptr out) (rt/tensorslot-numel x))))))
 
   ;; CAST dtype x.
   (def- cast ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
@@ -1066,6 +1390,120 @@
                        (prod (reduce-int op dt p s n 1))
                        (else (reduce-int op dt (fx+ p s) s (fx- n 1) (load-i dt p)))))))))
 
+  ;; ---- Row-wise reductions, for an axis that leaves an inner extent ----
+  ;;
+  ;; The lane loop below walks one output's inputs at a stride of the whole inner extent, so on a
+  ;; 1024x1024 f32 sum over axis 0 it touches a fresh cache line for nearly every element and
+  ;; throws the line away before the next output wants it. Folding whole contiguous rows into f64
+  ;; accumulators reads the tensor once, in order. Each accumulator still receives its own inputs
+  ;; in ascending axis order, starting from the same value the lane loop starts from, so sums,
+  ;; products, means and extremes come out bit-identical, NaNs and signed zeros included.
+  ;;
+  ;; The accumulators cover a bounded tile of the inner extent rather than all of it. Runtime
+  ;; workspace only ever grows, so a tile sized by a caller's tensor would stay allocated for the
+  ;; rest of the session and could make a later allocation fail. A 64 KiB tile still keeps the
+  ;; accumulators in cache across the rows of one block, and it caps what a reduction can retain
+  ;; whatever shape it was handed.
+
+  ;; Inner elements per reduction tile: 8192 f64 accumulators, which is 64 KiB of workspace.
+  (def- REDUCE-TILE () -> i64 8192)
+
+  ;; Fills the f64 accumulators with a reduction's starting value.
+  (def- scratch-fill! ((sc i64) (v f64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f64 sc (fx* i 8) v) (scratch-fill! sc v n (fx+ i 1)))))
+
+  ;; Defines (name o sc n d mean i), storing the accumulators as w-byte elements, divided by d for a mean.
+  (defmacro def-scratch-store (name wr w)
+    `(def- ,name ((o i64) (sc i64) (n i64) (d f64) (mean bool) (i i64)) -> i64 !ffi
+       (if (fx>= i n) 0
+         (let ((acc (f64@ sc (fx* i 8))))
+           (,wr o (fx* i ,w) (if mean (f64/ acc d) acc))
+           (,name o sc n d mean (fx+ i 1))))))
+
+  (def-scratch-store scratch-f32! f32! 4)
+  (def-scratch-store scratch-f64! f64! 8)
+  (def-scratch-store scratch-bf16! bf16! 2)
+
+  ;; Stores the accumulators in the tensor's own dtype, rounding once.
+  (def- scratch-store! ((dt i64) (o i64) (sc i64) (n i64) (d f64) (mean bool)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (scratch-f32! o sc n d mean 0))
+      ((fx= dt (rt/DT-F64)) (scratch-f64! o sc n d mean 0))
+      (t (scratch-bf16! o sc n d mean 0))))
+
+  ;; Folds rows j..n-1 of one tile into the accumulators. Rows sit stride bytes apart, which is
+  ;; the whole inner extent, while m is only the part of it this tile covers.
+  (def- reduce-rows-in! ((op sym) (dt i64) (stride i64) (sc i64) (p i64) (j i64) (n i64) (m i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (let ((row (fx+ p (fx* j stride))))
+        (case op
+          ((sum mean) (row-sum dt sc row m))
+          (prod (row-prod dt sc row m))
+          (max (row-max dt sc row m))
+          (else (row-min dt sc row m)))
+        (reduce-rows-in! op dt stride sc p (fx+ j 1) n m))))
+
+  ;; Reduces one tile: seed the accumulators the way the lane loop seeds its own, fold the
+  ;; remaining rows in, then store. MAX and MIN have n > 0, as reduce-over has already checked.
+  (def- reduce-tile! ((op sym) (dt i64) (stride i64) (sc i64) (p i64) (o i64) (n i64) (m i64)) -> i64 !ffi
+    (let ((first (if (member op '(max min)) 1 0)))
+      (if (fx= first 1) (row-init dt sc p m)
+        (scratch-fill! sc (if (eq op 'prod) 1.0 0.0) m 0))
+      (reduce-rows-in! op dt stride sc p first n m)
+      (scratch-store! dt o sc m (f64 n) (eq op 'mean))))
+
+  ;; Reduces one outer block a tile at a time, reusing the same bounded accumulators.
+  (def- reduce-block! ((op sym) (dt i64) (w i64) (sc i64) (p i64) (o i64)
+                       (n i64) (inner i64) (off i64)) -> i64 !ffi
+    (if (fx>= off inner) 0
+      (let ((m (if (fx< (fx- inner off) (REDUCE-TILE)) (fx- inner off) (REDUCE-TILE))))
+        (reduce-tile! op dt (fx* inner w) sc (fx+ p (fx* off w)) (fx+ o (fx* off w)) n m)
+        (reduce-block! op dt w sc p o n inner (fx+ off m)))))
+
+  ;; Reduces every outer block, reusing one set of accumulators.
+  (def- reduce-blocks! ((op sym) (dt i64) (w i64) (sc i64) (p i64) (o i64)
+                        (r i64) (outer i64) (n i64) (inner i64)) -> i64 !ffi
+    (if (fx>= r outer) 0
+      (progn
+        (reduce-block! op dt w sc (fx+ p (fx* (fx* (fx* r n) inner) w)) (fx+ o (fx* (fx* r inner) w)) n inner 0)
+        (reduce-blocks! op dt w sc p o (fx+ r 1) outer n inner))))
+
+  ;; True when folding rows measured at least 10% faster than the lane loop for this op, dtype
+  ;; and layout, in an -O2 sweep of the grid outer in {1, 256}, n in {8, 15, 32, 100, 128, 512,
+  ;; 1024} and inner in {15, 32, 64, 127, 128, 256, 384, 512, 1024}. Shapes between sweep points
+  ;; keep the lane loop, since neither loop wins everywhere: rows pay a call and accumulator
+  ;; traffic per row while lanes pay a call per output and then strided access.
+  ;; f32 and f64 MIN/MAX always keep the lane loop. SUM, MEAN and PROD keep the earlier limits,
+  ;; and BF16 MIN/MAX keep their bands: MIN at n at most 8, or inner 128 or more, or n at most
+  ;; 32 with inner 32 or more; MAX at n at most 8, or inner 1024 or more, or n at most 32 with
+  ;; inner 64 or more, or n at most 128 with inner 512 or more. VAR and NORM need a second pass
+  ;; over each lane and the ARG ops track positions, so they keep the lane loop, as does f16.
+  (def- row-reduce? ((op sym) (dt i64) (outer i64) (n i64) (inner i64)) -> bool
+    (and (member op '(sum mean prod max min))
+         (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (fx= dt (rt/DT-BF16)))
+         ;; MIN/MAX rows only for BF16; f32/f64 MIN/MAX stay on the lane loop.
+         (or (member op '(sum mean prod)) (fx= dt (rt/DT-BF16)))
+         (fx> outer 0) (fx> n 0) (fx>= inner 16)
+         (or (and (fx<= n 8)
+                  (or (member op '(sum mean prod))
+                      (fx= dt (rt/DT-BF16))))
+             (case op
+               (min (cond
+                      ((fx= dt (rt/DT-BF16)) (or (fx>= inner 128)
+                                                (and (fx<= n 32) (fx>= inner 32))))
+                      (t nil)))
+               (max (cond
+                      ((fx= dt (rt/DT-BF16)) (or (fx>= inner 1024)
+                                                (and (fx<= n 32) (fx>= inner 64))
+                                                (and (fx<= n 128) (fx>= inner 512))))
+                      (t nil)))
+               ;; The block byte count can't overflow here. A nonempty tensor holds at most
+               ;; 64 GiB, and one outer block is part of it.
+               (else (or (fx>= inner 1024)
+                         (and (fx<= n 16) (fx>= inner 64))
+                         (and (not (fx= dt (rt/DT-BF16))) (fx>= inner 256)
+                              (fx>= (fx* (fx* n inner) (rt/dtype-size dt)) 393216))))))))
+
   ;; Reduces the middle level of an outer x n x inner layout into the given output shape.
   (def- reduce-over ((st rt/RtState) (op sym) (x rt/TensorSlot) (outer i64) (n i64) (inner i64)
                      (shape (list i64)) (arg f64)) -> (pair sym any) !ffi
@@ -1078,11 +1516,19 @@
          (fail "BAD_DTYPE" (str op) " needs a float tensor, got " (rt/dtype-to-str dt)))
         (t
          (with-out (out st odt shape)
-           (let ((ow (width out)))
-             (walk! (list outer inner) (list (fx* n lane) w) (list 0 0) (list 0 0) (list (fx* inner ow) ow)
-                    (rt/tensorslot-host-ptr x) 0 0 (rt/tensorslot-host-ptr out)
-                    (lambda ((d Dim) (p i64) (_b i64) (_c i64) (o i64)) -> i64
-                      (reduce-row! op dt (dim-n d) p (dim-a d) lane n o ow arg)))))))))
+           (let* ((ow (width out))
+                  ;; Workspace is a speed choice, not a requirement. Asking after the output exists,
+                  ;; and falling back when it can't be had, keeps every error the caller can see
+                  ;; exactly as it was.
+                  (ws (if (row-reduce? op dt outer n inner)
+                    (rt/rt-host-ws! st (fx* (if (fx< inner (REDUCE-TILE)) inner (REDUCE-TILE)) 8)) nil)))
+             (if (and ws (eq (car ws) 'ok))
+               (reduce-blocks! op dt w (cdr ws) (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr out)
+                               0 outer n inner)
+               (walk! (list outer inner) (list (fx* n lane) w) (list 0 0) (list 0 0) (list (fx* inner ow) ow)
+                      (rt/tensorslot-host-ptr x) 0 0 (rt/tensorslot-host-ptr out)
+                      (lambda ((d Dim) (p i64) (_b i64) (_c i64) (o i64)) -> i64
+                        (reduce-row! op dt (dim-n d) p (dim-a d) lane n o ow arg))))))))))
 
   ;; Reduces k neighbouring lanes.
   (def- reduce-row! ((op sym) (dt i64) (k i64) (p i64) (sp i64) (lane i64) (n i64)
