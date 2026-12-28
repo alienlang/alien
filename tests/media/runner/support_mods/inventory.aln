@@ -1,0 +1,18 @@
+;;; tests/media/runner/support_mods/inventory.aln -- Directory listing and filename suffix filtering for media inventories.
+
+(module runner.support_mods.inventory
+  (export dir-files with-ext)
+  (import sh :as sh)
+  (import runner.support_mods.records :only (lines-of))
+
+  ;; The files of dir ending with ext, as dir/name.
+  (def dir-files ((dir str) (ext str)) -> (list str) (!fs-ro !exec)
+    (let ((r (sh/exec-cmd (list "ls" "-1" dir) ""))) (with-ext dir ext (lines-of (at r 1)) nil)))
+
+  ;; dir/name for each name ending with ext.
+  (def with-ext ((dir str) (ext str) (ns (list str)) (acc (list str))) -> (list str)
+    (cond ((null ns) (reverse acc))
+          ((and (fx> (len (car ns)) (len ext)) (string-eq-at (car ns) (fx- (len (car ns)) (len ext)) ext)) (with-ext dir ext (cdr ns) (cons (cat dir "/" (car ns)) acc)))
+          (t (with-ext dir ext (cdr ns) acc))))
+
+)

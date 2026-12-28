@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_flac_limits.aln -- FLAC LPC edge cases and frame and metadata offset guards.
+
+(module audio_regress.bounds_mods.pcm_and_wave_flac_limits
+  (export check-w3 check-w4)
+  (import result :as res)
+  (import flac_crc :as fc)
+  (import flac_meta :as fm)
+  (import flac_frame :as ff)
+  (import flac_lpc :as lpc)
+  (import audio_regress.fixtures :only (fails))
+
+  ;; Large-argument flac_lpc/f64-cos stays finite in [-1, 1], and best-order returns 0 on an empty LpcSet.
+  (def check-w3 () -> str
+    (let* ((c1 (lpc/f64-cos 1.0e200))
+           (c2 (lpc/f64-sin -1.0e200))
+           (ls (lpc/analyze (i64-vec-make 64 0) 0 64 (lpc/tukey 64 0.5) 8))
+           (bo (lpc/best-order ls 64 16)))
+      (fails (list (cons (and (f64= (f64- c1 c1) 0.0) (not (f64< c1 -1.000001)) (not (f64> c1 1.000001)))
+                         "w3 f64-cos(1e200) not finite in [-1, 1]")
+                   (cons (and (f64= (f64- c2 c2) 0.0) (not (f64< c2 -1.000001)) (not (f64> c2 1.000001)))
+                         "w3 f64-sin(-1e200) not finite in [-1, 1]")
+                   (cons (and (fx= (lpc/lpcset-order ls) 0) (fx= bo 0))
+                         "w3 best-order on silent LpcSet must be 0")))))
+
+  ;; Regression: flac_frame/parse-header and flac_meta/parse-streaminfo reject 61-bit p+K wraparound and negative offsets.
+  (def check-w4 () -> str
+    (let* ((fxmax 1152921504606846975)
+           (tb8 (fc/crc8-table))
+           (s34 "0123456789012345678901234567890123"))
+      (fails (list (cons (res/err-p (ff/parse-header "123456" (fx- fxmax 5) 44100 1 16 -1 tb8))
+                         "w4 parse-header wrap must fail closed")
+                   (cons (res/err-p (ff/parse-header "123456" -1 44100 1 16 -1 tb8))
+                         "w4 parse-header negative offset must fail closed")
+                   (cons (res/err-p (fm/parse-streaminfo s34 (fx- fxmax 33)))
+                         "w4 parse-streaminfo wrap must fail closed")
+                   (cons (res/err-p (fm/parse-streaminfo s34 -1))
+                         "w4 parse-streaminfo negative offset must fail closed")))))
+
+)

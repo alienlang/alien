@@ -1,0 +1,47 @@
+;;; tests/media/runner/support_mods/builds.aln -- Fresh-artifact builds for Alien and native test binaries.
+
+(module runner.support_mods.builds
+  (export build build-quiet cleared-p native-quiet)
+  (import sh :as sh)
+  (import runner.support_mods.environment :only (timeout-path))
+  (import runner.support_mods.records :only (show pass-skips lines-of))
+
+  ;; Compiles suite file with flags into bin within secs seconds, after deleting any earlier bin; returns 0 on success
+  ;; (exit 0 and a freshly written bin), 1 after printing why.
+  (def build ((alien str) (label str) (flags (list str)) (file str) (bin str) (secs str)) -> i64 (!io !exec !fs-ro !fs)
+    (let ((b (build-quiet alien flags file bin secs)))
+      (cond ((fx= (len (nth 0 b)) 0) (progn (pass-skips (lines-of (nth 1 b))) (pass-skips (lines-of (nth 2 b))) 0))
+            (t (progn (print (cat "[FAIL] " label ": " (nth 0 b))) (show (nth 1 b) (nth 2 b)) 1)))))
+
+  ;; build without printing: (problem stdout stderr), where problem is "" when the build exited 0 and freshly wrote bin.
+  (def build-quiet ((alien str) (flags (list str)) (file str) (bin str) (secs str)) -> (list str) (!exec !fs-ro !fs)
+    (if (not (cleared-p bin))
+      (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
+      (let* ((caps (cond
+                     ((equal file "tests/media/r4_simd_test.aln") "io,fs,try")
+                     ((equal file "tests/media/r5_simd_test.aln") "io,try")
+                     ((equal file "tests/media/r5_m1i_jdec_test.aln") "io")
+                     ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
+                     (t "io,fs")))
+             (r (sh/exec-cmd (append (list (timeout-path) secs alien)
+                                     (append flags (list "--strict-types" "--caps" caps "--lib-dir" "lib" "--lib-dir" "tests/media" "--file" file "--bin" bin)))
+                             ""))
+             (rc (at r 0)))
+        (list (cond ((not (= rc 0)) (cat "build failed (rc=" (str rc) ")")) ((not (sh/file-p bin)) (cat "the build exited 0 without writing " bin)) (t ""))
+              (at r 1) (at r 2)))))
+
+  ;; Deletes path and returns true only when nothing is left at it (a deletion that silently fails, for example in a
+  ;; read-only directory, returns false, so a stale binary or module is never reused).
+  (def cleared-p ((path str)) -> bool (!fs !fs-ro !exec)
+    (progn (sh/rm-rf path) (not (sh/exists-p path))))
+
+  ;; A native build that must write bin afresh: (problem stdout stderr), where problem is "" only when the earlier bin
+  ;; was removed, the build exited 0, and bin exists afterwards.
+  (def native-quiet ((argv (list str)) (bin str)) -> (list str) (!exec !fs-ro !fs)
+    (if (not (cleared-p bin))
+      (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
+      (let ((r (sh/exec-cmd argv "")))
+        (list (cond ((not (= (at r 0) 0)) (cat "build failed (rc=" (str (at r 0)) ")")) ((not (sh/file-p bin)) (cat "the build exited 0 without writing " bin)) (t ""))
+              (at r 1) (at r 2)))))
+
+)

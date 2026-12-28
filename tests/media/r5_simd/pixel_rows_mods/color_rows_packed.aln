@@ -1,0 +1,41 @@
+;;; tests/media/r5_simd/pixel_rows_mods/color_rows_packed.aln -- Palette lookup fixtures and packed i32-to-u8 row checks.
+
+(module r5_simd.pixel_rows_mods.color_rows_packed
+  (export mk-pal8-lut chk-i32u8-n)
+  (import r5_simd.common :only (make-rand-i32 chk))
+
+  ;; Builds a 1024-byte pal8 LUT with valid entries [0..pn) and 0xFFFFFFFF sentinels for [pn..256).
+  ;; For has-a=t, mixes both low alpha (<128) and high alpha (>=128) across entries.
+  (def mk-pal8-lut ((pn i64) (has-a bool) (i i64) (tab !u8-vec)) -> u8-vec
+    (if (fx>= i pn) tab
+      (let* ((r (fxand (fx* i 37) 255)) (g (fxand (fx* i 73) 255)) (b (fxand (fx* i 113) 255))
+             (a (if has-a (fxand (fx* i 17) 255) 0))
+             (v (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+        (mk-pal8-lut pn has-a (fx+ i 1) (u8-vec-set-u32 tab (fxshl i 2) v)))))
+
+  ;; Verifies flt=12 (i32-vec -> u8-vec copy / BGRA->RGBA / SubtractGreen+BGRA->RGBA) for width n.
+  (def chk-i32u8-n ((n i64) (seed i64)) -> i64
+    (let* ((src (make-rand-i32 (fx+ n 4) seed))
+           (emp (u8-vec-make 0 0))
+           (c0 (u8-vec-png-unfilter-row 12 0 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n))
+           (c1 (u8-vec-png-unfilter-row 12 1 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n))
+           (c2 (u8-vec-png-unfilter-row 12 2 (u8-vec-make (fxshl n 2) 0) 0 src 2 emp 0 n)))
+      (chk-i32u8-loop src 2 c0 c1 c2 0 n 0)))
+
+  ;; Element-by-element verifier for flt=12 bpp=0/1/2 against scalar bit math.
+  (def- chk-i32u8-loop ((src i32-vec) (so i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((w (i32-vec-ref src (fx+ so i)))
+             (b0 (fxand w 255)) (g0 (fxand (fxshr w 8) 255))
+             (r0 (fxand (fxshr w 16) 255)) (a0 (fxand (fxshr w 24) 255))
+             (o (fxshl i 2))
+             (r2 (fxand (fx+ r0 g0) 255)) (b2 (fxand (fx+ b0 g0) 255)))
+        (chk (and (fx= (u8-vec-ref c0 o) b0) (fx= (u8-vec-ref c0 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c0 (fx+ o 2)) r0) (fx= (u8-vec-ref c0 (fx+ o 3)) a0)) "flt12 bpp0 mismatch")
+        (chk (and (fx= (u8-vec-ref c1 o) r0) (fx= (u8-vec-ref c1 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c1 (fx+ o 2)) b0) (fx= (u8-vec-ref c1 (fx+ o 3)) a0)) "flt12 bpp1 mismatch")
+        (chk (and (fx= (u8-vec-ref c2 o) r2) (fx= (u8-vec-ref c2 (fx+ o 1)) g0)
+                  (fx= (u8-vec-ref c2 (fx+ o 2)) b2) (fx= (u8-vec-ref c2 (fx+ o 3)) a0)) "flt12 bpp2 mismatch")
+        (chk-i32u8-loop src so c0 c1 c2 (fx+ i 1) n (fx+ acc (fx+ r2 b2))))))
+
+)

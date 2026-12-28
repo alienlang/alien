@@ -1,0 +1,73 @@
+;;; tests/media/runner/support_mods/records.aln -- Child output parsing, skip reporting, and phase totals.
+
+(module runner.support_mods.records
+  (export words last-byte terminal-record hex64? lines-of show pass-skips child-skips count-skips add-results)
+
+  ;; Splits a space-separated string into its nonempty fields.
+  (def words ((s str) (pos i64) (acc (list str))) -> (list str)
+    (let ((sp (bytes-find-byte s pos 32)))
+      (if (fx< sp 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (words s (fx+ sp 1) (if (fx> sp pos) (cons (sub s pos sp) acc) acc)))))
+
+  ;; Last index of byte b in s at or below i, or -1.
+  (def last-byte ((s str) (b i64) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) b) i) (t (last-byte s b (fx- i 1)))))
+
+  ;; The last nonempty line of s without surrounding quotes.
+  (def terminal-record ((s str)) -> str
+    (let* ((n0 (len s))
+           (n1 (if (and (fx> n0 0) (fx= (byte s (fx- n0 1)) 10)) (fx- n0 1) n0))
+           (nl (last-byte s 10 (fx- n1 1)))
+           (ln (sub s (fx+ nl 1) n1))
+           (a (if (and (fx> (len ln) 0) (fx= (byte ln 0) 34)) 1 0))
+           (b (if (and (fx> (len ln) a) (fx= (byte ln (fx- (len ln) 1)) 34)) (fx- (len ln) 1) (len ln))))
+      (sub ln a b)))
+
+  ;; True when x is 64 lowercase hexadecimal digits.
+  (def hex64? ((x str)) -> bool
+    (and (fx= (len x) 64) (hex-from? x 0)))
+
+  ;; True when every character of x from i is a lowercase hexadecimal digit.
+  (def- hex-from? ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t)
+          ((or (and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (and (fx>= (byte x i) 97) (fx<= (byte x i) 102))) (hex-from? x (fx+ i 1)))
+          (t nil)))
+
+  ;; The lines of s.
+  (def lines-of ((s str)) -> (list str)
+    (lines-loop s 0 nil))
+
+  ;; Splits s at newlines from pos.
+  (def- lines-loop ((s str) (pos i64) (acc (list str))) -> (list str)
+    (let ((nl (bytes-find-byte s pos 10)))
+      (if (fx< nl 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (lines-loop s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+  ;; Prints a child's output after a failure.
+  (def show ((out str) (err str)) -> i64 (!io)
+    (progn
+      (if (fx> (len out) 0) (print out) nil)
+      (if (fx> (len err) 0) (print-err err) nil)
+      0))
+
+  ;; Prints every line that starts with [SKIP] (so a successful child's skips reach the parent's count); returns how many.
+  (def pass-skips ((ls (list str))) -> i64 (!io)
+    (cond ((null ls) 0)
+          ((string-eq-at (car ls) 0 "[SKIP]") (progn (print (car ls)) (+ 1 (pass-skips (cdr ls)))))
+          (t (pass-skips (cdr ls)))))
+
+  ;; The [SKIP] lines of both streams of a successful child, printed and counted.
+  (def child-skips ((r any)) -> i64 (!io)
+    (+ (pass-skips (lines-of (at r 1))) (pass-skips (lines-of (at r 2)))))
+
+  ;; Number of lines of out that start with [SKIP].
+  (def count-skips ((out str) (pos i64) (n i64)) -> i64
+    (let ((hit (string-find out "[SKIP]" pos)))
+      (if (fx< hit 0) n (count-skips out (fx+ hit 6) (if (or (fx= hit 0) (fx= (byte out (fx- hit 1)) 10)) (fx+ n 1) n)))))
+
+  ;; (failures skips) totals of two phase results.
+  (def add-results ((a (list i64)) (b (list i64))) -> (list i64)
+    (list (+ (nth 0 a) (nth 0 b)) (+ (nth 1 a) (nth 1 b))))
+)

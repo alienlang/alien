@@ -2,149 +2,25 @@
 
 (module audio_regress.bounds_mods.pcm_and_wave
   (export check-h5 check-w1 check-w2 check-w3 check-w4 check-w5)
-  (import result :as res)
-  (import flac_crc :as fc)
-  (import audio_pcm :as pcm)
-  (import flac_meta :as fm)
-  (import flac_frame :as ff)
-  (import flac :as flac)
-  (import flac_enc :as fe)
-  (import flac_lpc :as lpc)
-  (import audio :as audio)
-  (import audio_regress.fixtures :only (ipcm fails i64-vec-to-list))
+  (import audio_regress.bounds_mods.pcm_and_wave_pcm :as pcm)
+  (import audio_regress.bounds_mods.pcm_and_wave_roundtrip :as roundtrip)
+  (import audio_regress.bounds_mods.pcm_and_wave_flac_limits :as limits)
 
-  ;; H5: pcm-sample/pcm-fsample guard against 61-bit wraparound, md5-lanes/md5-samples clamp nb & bounds,
-  ;; and convert-bits widening saturates out-of-range samples without shift overflow.
-  (def check-h5 () -> str
-    (let* ((p2 (ipcm 48000 2 16 (list 11 22 33 44)))
-           (p4 (ipcm 48000 4 16 (list 99 88 77 66)))
-           (pf (match (pcm/pcm-float-new 48000 4 64 (f64-vec-from-list (list 0.25 0.5 0.75 1.0)))
-                 ((res/Ok x) x) ((res/Err e) (error e))))
-           (huge 576460752303423488)
-           (hb-i (pcm/make-pcm 48000 huge 16 16 0 nil (i64-vec-from-list (list 1 2 3 4)) (pcm/empty-f64) 0))
-           (hb-f (pcm/make-pcm 48000 huge 64 64 0 t (pcm/empty-i64) (f64-vec-from-list (list 0.5 0.25 0.75 1.0)) 0))
-           (m1 (fc/md5-update (fc/md5-new) "a"))
-           (ml (pcm/md5-lanes m1 (pcm/pcm-samples p2) -5 999999999 0))
-           (ml-ref (fc/md5-update m1 (pcm/pack-signed-le (pcm/pcm-samples p2) 0 4 4)))
-           (ms (pcm/md5-samples (pcm/pcm-samples p2) -3 0))
-           (p-oob (ipcm 48000 1 8 (list 1125899906842624 -1125899906842624 127 -128 128 -129)))
-           (wid (match (audio/convert-bits p-oob 32)
-                  ((res/Ok q) (i64-vec-to-list (pcm/pcm-samples q)))
-                  ((res/Err _) nil)))
-           (p-nar8 (ipcm 48000 1 8 (list 1152921504606846975 1152921504606846974 -1152921504606846976 63 64 -63 -64 -191 -192)))
-           (nar1 (match (audio/convert-bits p-nar8 1)
-                   ((res/Ok q) (i64-vec-to-list (pcm/pcm-samples q)))
-                   ((res/Err _) nil)))
-           (p-nar32 (ipcm 48000 1 32 (list 1152921504606846975 -1152921504606846976 2147483647 -2147483648)))
-           (nar16 (match (audio/convert-bits p-nar32 16)
-                    ((res/Ok q) (i64-vec-to-list (pcm/pcm-samples q)))
-                    ((res/Err _) nil))))
-      (fails (list (cons (fx= (pcm/pcm-sample p2 huge 0) 0) "pcm-sample 2ch wrapped")
-                   (cons (fx= (pcm/pcm-sample p4 huge 0) 0) "pcm-sample 4ch wrapped to frame 0")
-                   (cons (f64= (pcm/pcm-fsample pf huge 0) 0.0) "pcm-fsample 4ch wrapped to frame 0")
-                   (cons (fx= (pcm/pcm-sample hb-i 2 0) 0) "pcm-sample 2^59-channel Pcm wrapped")
-                   (cons (f64= (pcm/pcm-fsample hb-f 2 0) 0.0) "pcm-fsample 2^59-channel Pcm wrapped")
-                   (cons (equal (fc/md5-final ml) (fc/md5-final ml-ref)) "md5-lanes clamping/nb=0 mismatch")
-                   (cons (equal ms (fc/md5 "")) "md5-samples negative count/0-bit mismatch")
-                   (cons (equal wid (list 2147483647 -2147483648 2130706432 -2147483648 2147483647 -2147483648))
-                         "convert-bits widening wrapped on out-of-range samples")
-                   (cons (equal nar1 (list 0 0 -1 0 0 0 -1 -1 -1))
-                         "convert-bits 8->1 narrowing wrapped near 61-bit max or negative halfway")
-                   (cons (equal nar16 (list 32767 -32768 32767 -32768))
-                         "convert-bits 32->16 narrowing wrapped near 61-bit max")))))
+  ;; Checks PCM indexing, MD5 bounds, and bit conversion.
+  (def check-h5 () -> str (pcm/check-h5))
 
-  ;; Fills a deterministic 16-bit waveform into a unique sample vector for multi-frame FLAC regression testing.
-  (def- fill-wave ((v !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) v (fill-wave (i64-vec-set v i (fxmod (fx* i 137) 1000)) (fx+ i 1) n)))
+  ;; Checks a multi-frame FLAC waveform round trip.
+  (def check-w1 () -> str (roundtrip/check-w1))
 
-  ;; Multi-frame FLAC decode (800 frames) must stay O(1) stack on Wasm32 --wasm-no-tail-call and round-trip cleanly.
-  (def check-w1 () -> str
-    (let* ((n (fx* 192 800))
-           (v (fill-wave (i64-vec-make n 0) 0 n)))
-      (match (pcm/pcm-int 44100 1 16 v)
-        ((res/Err e) (cat "w1 pcm-int failed: " e))
-        ((res/Ok p)
-         (match (fe/flac-encode-opts p (fe/with-blocksize (fe/enc-level 0) 192))
-           ((res/Err e) (cat "w1 flac-encode failed: " e))
-           ((res/Ok raw)
-            (match (flac/flac-decode raw)
-              ((res/Err e) (cat "w1 flac-decode failed: " e))
-              ((res/Ok p2)
-               (fails (list (cons (fx= (pcm/pcm-frames p2) n) "w1 decoded frame count mismatch")
-                            (cons (fx= (pcm/pcm-sample p2 0 0) (pcm/pcm-sample p 0 0)) "w1 first sample mismatch")
-                            (cons (fx= (pcm/pcm-sample p2 (fx- n 1) 0) (pcm/pcm-sample p (fx- n 1) 0)) "w1 last sample mismatch")))))))))))
+  ;; Checks a FLAC round trip with large Rice residuals.
+  (def check-w2 () -> str (roundtrip/check-w2))
 
-  ;; Fills a deterministic alternating high-residual 16-bit waveform for Rice partition stress.
-  (def- fill-alt ((v !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) v
-      (fill-alt (i64-vec-set v i (if (fx= (fxand i 1) 0) 30000 -30000)) (fx+ i 1) n)))
+  ;; Checks the LPC trig and silent-signal limits.
+  (def check-w3 () -> str (limits/check-w3))
 
-  ;; High-partition / large-residual FLAC Rice encoding must stay O(1) stack on Wasm32 --wasm-no-tail-call.
-  (def check-w2 () -> str
-    (let* ((n 4096)
-           (v (fill-alt (i64-vec-make n 0) 0 n)))
-      (match (pcm/pcm-int 44100 1 16 v)
-        ((res/Err e) (cat "w2 pcm-int failed: " e))
-        ((res/Ok p)
-         (match (fe/flac-encode-opts p (fe/enc-level 5))
-           ((res/Err e) (cat "w2 flac-encode failed: " e))
-           ((res/Ok raw)
-            (match (flac/flac-decode raw)
-              ((res/Err e) (cat "w2 flac-decode failed: " e))
-              ((res/Ok p2)
-               (fails (list (cons (fx= (pcm/pcm-frames p2) n) "w2 decoded frame count mismatch")
-                            (cons (fx= (pcm/pcm-sample p2 0 0) (pcm/pcm-sample p 0 0)) "w2 first sample mismatch")
-                            (cons (fx= (pcm/pcm-sample p2 (fx- n 1) 0) (pcm/pcm-sample p (fx- n 1) 0)) "w2 last sample mismatch")))))))))))
+  ;; Checks that FLAC parsers reject invalid offsets.
+  (def check-w4 () -> str (limits/check-w4))
 
-  ;; Large-argument flac_lpc/f64-cos stays finite in [-1, 1], and best-order returns 0 on an empty LpcSet.
-  (def check-w3 () -> str
-    (let* ((c1 (lpc/f64-cos 1.0e200))
-           (c2 (lpc/f64-sin -1.0e200))
-           (ls (lpc/analyze (i64-vec-make 64 0) 0 64 (lpc/tukey 64 0.5) 8))
-           (bo (lpc/best-order ls 64 16)))
-      (fails (list (cons (and (f64= (f64- c1 c1) 0.0) (not (f64< c1 -1.000001)) (not (f64> c1 1.000001)))
-                         "w3 f64-cos(1e200) not finite in [-1, 1]")
-                   (cons (and (f64= (f64- c2 c2) 0.0) (not (f64< c2 -1.000001)) (not (f64> c2 1.000001)))
-                         "w3 f64-sin(-1e200) not finite in [-1, 1]")
-                   (cons (and (fx= (lpc/lpcset-order ls) 0) (fx= bo 0))
-                         "w3 best-order on silent LpcSet must be 0")))))
-
-  ;; Regression: flac_frame/parse-header and flac_meta/parse-streaminfo reject 61-bit p+K wraparound and negative offsets.
-  (def check-w4 () -> str
-    (let* ((fxmax 1152921504606846975)
-           (tb8 (fc/crc8-table))
-           (s34 "0123456789012345678901234567890123"))
-      (fails (list (cons (res/err-p (ff/parse-header "123456" (fx- fxmax 5) 44100 1 16 -1 tb8))
-                         "w4 parse-header wrap must fail closed")
-                   (cons (res/err-p (ff/parse-header "123456" -1 44100 1 16 -1 tb8))
-                         "w4 parse-header negative offset must fail closed")
-                   (cons (res/err-p (fm/parse-streaminfo s34 (fx- fxmax 33)))
-                         "w4 parse-streaminfo wrap must fail closed")
-                   (cons (res/err-p (fm/parse-streaminfo s34 -1))
-                         "w4 parse-streaminfo negative offset must fail closed")))))
-
-  ;; Regression: integer mixdown (stereo and multi-channel) must not wrap 61-bit fixnums at FX_MAX/FX_MIN.
-  (def check-w5 () -> str
-    (let* ((fxmax 1152921504606846975)
-           (fxmin -1152921504606846976)
-           (p2 (match (pcm/pcm-int 48000 2 16 (i64-vec-from-list (list fxmax fxmax fxmin fxmin fxmax fxmin fxmax (fx+ fxmin 1))))
-                 ((res/Ok p) p) ((res/Err e) (error e))))
-           (m2 (pcm/pcm-samples (audio/mixdown p2)))
-           (p3 (match (pcm/pcm-int 48000 3 16 (i64-vec-from-list (list fxmin 0 0 fxmin fxmin 0 fxmin fxmin fxmin fxmax fxmax fxmax)))
-                 ((res/Ok p) p) ((res/Err e) (error e))))
-           (m3 (pcm/pcm-samples (audio/mixdown p3)))
-           (p4 (match (pcm/pcm-int 48000 4 16 (i64-vec-from-list (list fxmax fxmax fxmax fxmax 5 -3 0 0 -5 3 0 0)))
-                 ((res/Ok p) p) ((res/Err e) (error e))))
-           (m4 (pcm/pcm-samples (audio/mixdown p4))))
-      (fails (list (cons (fx= (i64-vec-ref m2 0) fxmax) "w5 stereo FX_MAX mixdown wrapped")
-                   (cons (fx= (i64-vec-ref m2 1) fxmin) "w5 stereo FX_MIN mixdown wrapped")
-                   (cons (fx= (i64-vec-ref m2 2) -1) "w5 stereo (FX_MAX, FX_MIN) rounding mismatch")
-                   (cons (fx= (i64-vec-ref m2 3) 0) "w5 stereo (FX_MAX, FX_MIN+1) mismatch")
-                   (cons (fx= (i64-vec-ref m3 0) -384307168202282325) "w5 3ch (FX_MIN, 0, 0) wrapped")
-                   (cons (fx= (i64-vec-ref m3 1) -768614336404564651) "w5 3ch (FX_MIN, FX_MIN, 0) rounding mismatch")
-                   (cons (fx= (i64-vec-ref m3 2) fxmin) "w5 3ch all-FX_MIN mismatch")
-                   (cons (fx= (i64-vec-ref m3 3) fxmax) "w5 3ch all-FX_MAX mismatch")
-                   (cons (fx= (i64-vec-ref m4 0) fxmax) "w5 4ch all-FX_MAX wrapped")
-                   (cons (fx= (i64-vec-ref m4 1) 1) "w5 4ch mixed-sign +0.5 mismatch")
-                   (cons (fx= (i64-vec-ref m4 2) -1) "w5 4ch mixed-sign -0.5 mismatch")))))
+  ;; Checks integer mixdown at the fixnum limits.
+  (def check-w5 () -> str (pcm/check-w5))
 )
