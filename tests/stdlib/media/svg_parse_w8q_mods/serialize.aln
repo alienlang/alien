@@ -6,119 +6,46 @@
   (import svg_parse :as sp)
   (import raster_math :as rm)
   (import raster_path :as rp)
-  (import raster_scan :as sc)
   (import result :as res)
+  (import svg_parse_w8q_mods.serialize_core :as core)
+  (import svg_parse_w8q_mods.serialize_push :as push)
+  (import svg_parse_w8q_mods.serialize_paths :as paths)
 
-  ;; Raises on failed assertion so every backend exits non-zero on mismatch.
-  (def assert-eq ((ok bool) (msg str)) -> i64
-    (if ok 0 (error (cat "svg_parse_w8q_test FAIL: " msg))))
+  ;; Forwards to serialize_core: raises on failed assertion so every backend exits non-zero on mismatch.
+  (def assert-eq ((ok bool) (msg str)) -> i64 (core/assert-eq ok msg))
 
-  ;; Converts a binary byte string to lowercase hex.
-  (def hex-str ((s str) (i i64) (out !strbuf)) -> str
-    (if (fx>= i (len s))
-      (strbuf-to-str out)
-      (let ((b (byte s i)) (d "0123456789abcdef"))
-        (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+  ;; Forwards to serialize_core: converts a binary byte string to lowercase hex.
+  (def hex-str ((s str) (i i64) (out !strbuf)) -> str (core/hex-str s i out))
 
-  ;; Joins a chunked !strbuf accumulator into one string via (string-join (reverse ...) "").
-  (def sb-finish ((sb !strbuf) (chunks (list str))) -> str
-    (let ((tail (strbuf-to-str sb)))
-      (if (null chunks) tail (string-join (reverse (cons tail chunks)) ""))))
+  ;; Forwards to serialize_core: joins a chunked !strbuf accumulator into one string.
+  (def sb-finish ((sb !strbuf) (chunks (list str))) -> str (core/sb-finish sb chunks))
 
-  ;; Repeats string s k times in <=4096 B !strbuf chunks joined once at the end (no old-gen !strbuf under GC64K).
-  (def- rep-str-loop ((s str) (k i64) (cur !strbuf) (chunks (list str))) -> str
-    (if (fx<= k 0)
-      (sb-finish cur chunks)
-      (let (((c1 !strbuf) (strbuf-push-str! cur s)))
-        (if (fx>= (strbuf-len c1) 3072)
-          (rep-str-loop s (fx- k 1) (strbuf-new 4096) (cons (strbuf-to-str c1) chunks))
-          (rep-str-loop s (fx- k 1) c1 chunks)))))
+  ;; Forwards to serialize_core: repeats string s k times using bounded !strbuf chunks.
+  (def rep-str ((s str) (k i64)) -> str (core/rep-str s k))
 
-  ;; Repeats string s k times using bounded <=4096 B !strbuf chunks.
-  (def rep-str ((s str) (k i64)) -> str
-    (let* ((est (fx* (len s) k))
-           (cap (if (fx< est 4096) (if (fx< est 32) 32 est) 4096)))
-      (rep-str-loop s k (strbuf-new cap) nil)))
+  ;; Forwards to serialize_push: appends an integer followed by ';' to out.
+  (def push-int ((out !strbuf) (v i64)) -> !strbuf (push/push-int out v))
 
-  ;; Appends an integer followed by ';' to out.
-  (def push-int ((out !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+  ;; Forwards to serialize_push: appends a length-prefixed string to out for unambiguous serialization.
+  (def push-lstr ((out !strbuf) (s str)) -> !strbuf (push/push-lstr out s))
 
-  ;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
-  (def push-lstr ((out !strbuf) (s str)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+  ;; Forwards to serialize_push: appends exact IEEE-754 binary64 bit pattern as two halves.
+  (def push-f64 ((out !strbuf) (x f64)) -> !strbuf (push/push-f64 out x))
 
-  ;; Appends exact IEEE-754 binary64 bit pattern as two 32-bit unsigned halves.
-  (def push-f64 ((out !strbuf) (x f64)) -> !strbuf
-    (let* ((u (f64->bits x))
-           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-str! out (str (u64->i64 (u64-shr u 32)))) 58)))
-      (strbuf-push-byte! (strbuf-push-str! o1 (str (u64->i64 (u64-and u 4294967295)))) 59)))
+  ;; Forwards to serialize_push: appends a tagged SvgPaint result unambiguously to out.
+  (def push-paint ((out !strbuf) (p (? sp/SvgPaint))) -> !strbuf (push/push-paint out p))
 
-  ;; Appends a tagged SvgPaint result unambiguously to out.
-  (def push-paint ((out !strbuf) (p (? sp/SvgPaint))) -> !strbuf
-    (if (null p)
-      (strbuf-push-str! out "N;")
-      (match p
-        ((sp/SvgPaintNone) (strbuf-push-str! out "Z;"))
-        ((sp/SvgPaintCurrent) (strbuf-push-str! out "U;"))
-        ((sp/SvgPaintUrl id) (push-lstr (strbuf-push-byte! out 76) id))
-        ((sp/SvgPaintColor c)
-         (push-int (push-int (push-int (push-int (strbuf-push-byte! out 67) (sc/color-r c)) (sc/color-g c))
-                             (sc/color-b c))
-                   (sc/color-a c))))))
+  ;; Forwards to serialize_push: appends a Matrix (6 exact IEEE-754 f64 bit patterns) to out.
+  (def push-mat ((out !strbuf) (m rm/Matrix)) -> !strbuf (push/push-mat out m))
 
-  ;; Appends a Matrix (6 exact IEEE-754 f64 bit patterns) to out.
-  (def push-mat ((out !strbuf) (m rm/Matrix)) -> !strbuf
-    (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 77)
-                                                                (rm/matrix-a m))
-                                                      (rm/matrix-b m))
-                                            (rm/matrix-c m))
-                                  (rm/matrix-d m))
-                        (rm/matrix-e m))
-              (rm/matrix-f m)))
+  ;; Forwards to serialize_paths: appends a list of f64 values unambiguously to out.
+  (def push-f64-list ((out !strbuf) (xs (list f64))) -> !strbuf (paths/push-f64-list out xs))
 
-  ;; Appends a list of f64 values unambiguously to out.
-  (def push-f64-list ((out !strbuf) (xs (list f64))) -> !strbuf
-    (if (null xs) (strbuf-push-byte! out 93) (push-f64-list (push-f64 out (car xs)) (cdr xs))))
+  ;; Forwards to serialize_paths: appends a list of (f64 . f64) point pairs unambiguously to out.
+  (def push-pts ((out !strbuf) (xs (list (pair f64 f64)))) -> !strbuf (paths/push-pts out xs))
 
-  ;; Appends a list of (f64 . f64) point pairs unambiguously to out.
-  (def push-pts ((out !strbuf) (xs (list (pair f64 f64)))) -> !strbuf
-    (if (null xs)
-      (strbuf-push-byte! out 93)
-      (let ((pt (car xs))) (push-pts (push-f64 (push-f64 out (car pt)) (cdr pt)) (cdr xs)))))
+  ;; Forwards to serialize_paths: appends a path parse Result unambiguously to out.
+  (def push-path-res ((out !strbuf) (r (res/Result rp/Path str))) -> !strbuf (paths/push-path-res out r))
 
-  ;; Appends a list of PathCmd items unambiguously to out.
-  (def- push-path-cmds ((out !strbuf) (xs (list rp/PathCmd))) -> !strbuf
-    (if (null xs)
-      (strbuf-push-byte! out 93)
-      (let (((o1 !strbuf)
-             (match (car xs)
-               ((rp/PMove x y) (push-f64 (push-f64 (strbuf-push-byte! out 77) x) y))
-               ((rp/PLine x y) (push-f64 (push-f64 (strbuf-push-byte! out 76) x) y))
-               ((rp/PQuad x1 y1 x y) (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 81) x1) y1) x) y))
-               ((rp/PCubic x1 y1 x2 y2 x y)
-                (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 67) x1) y1) x2) y2) x) y))
-               ((rp/PArc rx ry rot la sw x y)
-                (push-f64 (push-f64 (push-int (push-int (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 65) rx) ry) rot)
-                                                        (if la 1 0))
-                                              (if sw 1 0))
-                                    x)
-                          y))
-               ((rp/PClose) (strbuf-push-byte! out 90)))))
-        (push-path-cmds o1 (cdr xs)))))
-
-  ;; Appends a path parse Result unambiguously to out.
-  (def push-path-res ((out !strbuf) (r (res/Result rp/Path str))) -> !strbuf
-    (match r
-      ((res/Ok p) (push-path-cmds (push-int (strbuf-push-str! out "OK:") (rp/path-count p)) (rp/path-cmds p)))
-      ((res/Err e) (push-lstr (strbuf-push-str! out "ER:") e))))
-
-  ;; Appends a style map for a fixed sorted key probe list unambiguously to out.
-  (def push-style-probes ((out !strbuf) (m (map str str)) (ks (list str))) -> !strbuf
-    (if (null ks)
-      (strbuf-push-byte! out 125)
-      (let* ((k (car ks))
-             (v (get m k))
-             ((o1 !strbuf) (if (null v) (push-lstr (strbuf-push-byte! out 45) k)
-                             (push-lstr (push-lstr (strbuf-push-byte! out 43) k) v))))
-        (push-style-probes o1 m (cdr ks))))))
+  ;; Forwards to serialize_paths: appends a style map for a fixed sorted key probe list.
+  (def push-style-probes ((out !strbuf) (m (map str str)) (ks (list str))) -> !strbuf (paths/push-style-probes out m ks)))

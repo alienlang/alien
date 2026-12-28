@@ -1,0 +1,29 @@
+;;; tests/media/jni/attach_mods/layout.aln -- State block layout, method names, and failure checks for the attach driver.
+
+(module attach_mods.layout
+  (export o-calls o-thread o-result o-old o-cap o-data o-ints o-fns o-got o-table o-said block-bytes names must count!)
+
+  ;; Zeroed state block. Its first word points to the function table, so the block is also the JNIEnv. The two arrays hold 16
+  ;; words of 77 each, which no refused call may change.
+  (def o-calls () -> i64 8)
+  (def o-thread () -> i64 16)
+  (def o-result () -> i64 24)
+  (def o-old () -> i64 32)
+  (def o-cap () -> i64 48)
+  (def o-data () -> i64 64)
+  (def o-ints () -> i64 128)
+  (def o-fns () -> i64 256)
+  (def o-got () -> i64 384)
+  (def o-table () -> i64 512)
+  (def o-said () -> i64 3072)
+  (def block-bytes () -> i64 4096)
+
+  ;; Native methods of AlienMedia, in the order they are called.
+  (def names () -> (vec str)
+    (vec "AbiVersion" "Shutdown" "ExifOrientation" "Decode" "DecodeRegion" "DecodeThumbnail" "DecodeThumbnailEx" "Encode" "Probe" "ExtractMeta"))
+
+  ;; Stops the program when a step of the test itself fails.
+  (def must ((ok bool) (what str)) -> i64 (if ok 0 (error (cat "attach_driver: " what))))
+
+  ;; JNI functions. Each counts its call. Every slot without a function of its own gets jni-other, which returns NULL.
+  (def count! ((b int)) -> i64 !ffi (progn (ffi-write-i64 b (o-calls) (fx+ (ffi-read-i64-fx b (o-calls)) 1)) 0)))

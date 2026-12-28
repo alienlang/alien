@@ -1,0 +1,64 @@
+;;; tests/media/sdk_lifecycle_mods/state.aln -- World layout, plans, and call completions for the SDK lifecycle driver.
+
+(module sdk_lifecycle_mods.state
+  (export Plan make-plan plan-n plan-spawn-ok plan-init-ok plan-trap-at plan-teardown-fails ix must wake event-of-role-p end-submit end-shutdown run-command)
+
+  ;; A world is one vector: lifecycle word, owner of the slot (-1 none), commands run, worker spawns, then five words per
+  ;; thread from index 4. Thread 0 is the worker.
+  ;; Thread words: status (0 ready, 1-4 waiting on that condition variable, 5 joining, 6 finished, 7 not started, 8 joined),
+  ;; next event, role (0 worker, 1 submitter, 2 shutdown), calls left, and commands run for the current call.
+
+  ;; A scenario: threads, spawn succeeds, startup succeeds, ordinal of the command that traps (0 none), teardown fails.
+  (struct Plan (n i64) (spawn-ok bool) (init-ok bool) (trap-at i64) (teardown-fails bool))
+
+  ;; Index of word f of thread i.
+  (def ix ((i i64) (f i64)) -> i64 (fx+ 4 (fx+ (fx* i 5) f)))
+
+  ;; Fails the test with a description of the world.
+  (def must ((ok bool) (what str) (w (vec i64))) -> i64
+    (if ok 0 (error (cat "sdk_lifecycle_driver: " what " in " (str w)))))
+
+  ;; Marks every thread waiting on a condition variable in the wake mask as ready.
+  (def wake ((w (vec i64)) (mask i64) (i i64) (n i64)) -> (vec i64)
+    (if (fx>= i n) w
+      (let* ((st (at w (ix i 0)))
+             (hit (and (fx>= st 1) (fx<= st 4) (fx= (fxand (fxshr mask (fx- st 1)) 1) 1))))
+        (wake (if hit (vec-set w (ix i 0) 0) w) mask (fx+ i 1) n))))
+
+  ;; True once the plan's trapping command has run.
+  (def- trap-ran ((p Plan) (w (vec i64))) -> bool
+    (and (fx> (plan-trap-at p) 0) (fx>= (at w 2) (plan-trap-at p))))
+
+  ;; True when a thread of this role may raise or resume with event ev.
+  (def event-of-role-p ((role i64) (ev i64)) -> bool
+    (cond ((fx= role 0) (and (fx>= ev 4) (fx<= ev 9)))
+          ((fx= role 1) (or (fx= ev 1) (fx= ev 2) (fx= ev 10) (fx= ev 11) (fx= ev 14)))
+          (t (or (fx= ev 3) (fx= ev 12) (fx= ev 13)))))
+
+  ;; A submitter call ended with a result code. Success requires exactly one run of its own command, failure requires none.
+  (def end-submit ((p Plan) (w (vec i64)) (i i64) (ev i64) (code i64)) -> (vec i64)
+    (let ((left (fx- (at w (ix i 3)) 1)) (state (at w 0)))
+      (must (fx= (at w (ix i 4)) (if (fx= code 0) 1 0)) "a call and its command disagree" w)
+      (must (cond ((fx= ev 10) (fx= code 3)) ((fx= ev 14) (fx= code 4)) ((fx= ev 2) (fx= code 0))
+                  ((fx= code 1) (fx> (fxand state 8) 0)) (t (and (fx= code 2) (fx>= (fxand state 7) 3))))
+            (cat "unexplained submit result " (str code)) w)
+      (must (or (fx> (fxand state 8) 0) (not (or (fx>= code 3) (and (fx= code 0) (trap-ran p w))))) "a trap is not latched" w)
+      (let ((v (vec-set (vec-set (vec-set w (ix i 3) left) (ix i 4) 0) (ix i 1) 1)))
+        (vec-set v (ix i 0) (if (fx> left 0) 0 6)))))
+
+  ;; A shutdown call ended. The worker must be gone, and the result must report a latched trap.
+  (def end-shutdown ((p Plan) (w (vec i64)) (i i64) (code i64)) -> (vec i64)
+    (progn
+      (must (fx= (fxand (at w 0) 7) 4) "shutdown returned before the stop" w)
+      (must (fx>= (at w (ix 0 0)) 7) "shutdown returned before the worker was joined" w)
+      (must (or (fx> (fxand (at w 0) 8) 0) (not (or (trap-ran p w) (and (fx> (at w 3) 0) (or (plan-teardown-fails p) (not (plan-init-ok p)))))))
+            "shutdown lost a trap" w)
+      (must (fx= code (if (fx> (fxand (at w 0) 8) 0) 1 0)) "shutdown hides or invents a trap" w)
+      (vec-set w (ix i 0) 6)))
+
+  ;; The worker runs its command outside the mutex, so the next event is a separate action.
+  (def run-command ((p Plan) (w (vec i64))) -> (vec i64)
+    (let* ((o (at w 1)) (cmds (fx+ (at w 2) 1)))
+      (must (fx> o 0) "the worker took a command without an owner" w)
+      (let ((v (vec-set (vec-set w 2 cmds) (ix o 4) (fx+ (at w (ix o 4)) 1))))
+        (vec-set v (ix 0 1) (if (fx= cmds (plan-trap-at p)) 6 5))))))

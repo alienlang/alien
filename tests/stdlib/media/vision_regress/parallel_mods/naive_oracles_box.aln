@@ -1,0 +1,42 @@
+;;; Independent naive box-blur oracles for vision_regress.parallel.
+
+(module vision_regress.parallel_mods.naive_oracles_box
+  (export build-naive-hsums check-naive-box-clamp fill-alt-01)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert!))
+
+  ;; Independent naive 1D clamped box sum along row y around x for radius r.
+  (def- naive-box-hsum ((src u8-vec) (w i64) (y i64) (x i64) (dx i64) (r i64) (acc i64)) -> i64
+    (if (fx> dx r) acc
+      (let ((sx (vc0/clamp-i64 (fx+ x dx) 0 (fx- w 1))))
+        (naive-box-hsum src w y x (fx+ dx 1) r (fx+ acc (u8-vec-ref src (fx+ (fx* y w) sx)))))))
+
+  ;; Independent naive vertical sum of clamped 1D row sums for radius r (exact O(k) oracle for r > 128).
+  (def- naive-box-clamp-px ((hsum i64-vec) (w i64) (h i64) (x i64) (y i64) (dy i64) (r i64) (acc i64)) -> i64
+    (if (fx> dy r)
+      (let* ((k (fx+ (fxshl r 1) 1)) (area (fx* k k)))
+        (fx/ (fx+ acc (fxshr area 1)) area))
+      (let ((sy (vc0/clamp-i64 (fx+ y dy) 0 (fx- h 1))))
+        (naive-box-clamp-px hsum w h x y (fx+ dy 1) r (fx+ acc (i64-vec-ref hsum (fx+ (fx* sy w) x)))))))
+
+  ;; Builds independent naive 1D clamped horizontal sums for box oracle.
+  (def build-naive-hsums ((src u8-vec) (w i64) (h i64) (r i64) (y i64) (x i64) (dst !i64-vec)) -> i64-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (build-naive-hsums src w h r (fx+ y 1) 0 dst))
+      (t (build-naive-hsums src w h r y (fx+ x 1)
+           (i64-vec-set dst (fx+ (fx* y w) x) (naive-box-hsum src w y x (fx- 0 r) r 0))))))
+
+  ;; Verifies clamped box blur output matches independent exact-rounding oracle at every pixel.
+  (def check-naive-box-clamp ((hsum i64-vec) (out u8-vec) (w i64) (h i64) (r i64) (y i64) (x i64) (tag str)) -> bool
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x w) (check-naive-box-clamp hsum out w h r (fx+ y 1) 0 tag))
+      (t (let ((want (naive-box-clamp-px hsum w h x y (fx- 0 r) r 0))
+               (got (u8-vec-ref out (fx+ (fx* y w) x))))
+           (assert! (fx= got want) (cat tag " naive r>128 box exact"))
+           (check-naive-box-clamp hsum out w h r y (fx+ x 1) tag)))))
+
+  ;; Fills alternating 0/1 columns (exact r=129 half-rounding boundary on parallel-sized images).
+  (def fill-alt-01 ((d !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) d (fill-alt-01 (u8-vec-set d i (fxand i 1)) (fx+ i 1) n))))

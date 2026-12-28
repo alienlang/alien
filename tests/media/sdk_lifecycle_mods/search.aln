@@ -1,0 +1,51 @@
+;;; tests/media/sdk_lifecycle_mods/search.aln -- World exploration and caller mixes for the SDK lifecycle driver.
+
+(module sdk_lifecycle_mods.search
+  (export mixes)
+  (import sdk_lifecycle_mods.state :only (Plan make-plan plan-n ix))
+  (import sdk_lifecycle_mods.engine :only (drive check-end check-parked))
+
+  ;; Successor worlds of w by thread. Spurious wakeups are explored but do not count as progress.
+  (def- successors ((p Plan) (w (vec i64)) (i i64) (acc (list (vec i64))) (live bool)) -> (list (vec i64)) !ffi
+    (if (fx>= i (plan-n p))
+      (progn (if live 0 (check-end p w 1)) acc)
+      (let* ((st (at w (ix i 0))) (joinable (and (fx= st 5) (fx= (at w (ix 0 0)) 6))) (go (or (fx= st 0) joinable)))
+        (if (or go (and (fx>= st 1) (fx<= st 4)))
+          (let ((v (if joinable (vec-set w (ix 0 0) 8) w)))
+            (successors p w (fx+ i 1) (cons (drive p (vec-set v (ix i 0) 0) i (at w (ix i 1))) acc) (or live go)))
+          (successors p w (fx+ i 1) acc live)))))
+
+  ;; Visits every world reachable from the pending ones and returns how many there are.
+  (def- explore ((p Plan) (todo (list (vec i64))) (seen (map str bool)) (count i64)) -> i64 !ffi
+    (if (null todo) count
+      (let* ((w (car todo)) (key (str w)))
+        (if (has seen key)
+          (explore p (cdr todo) seen count)
+          (progn (check-parked p w 0) (explore p (successors p w 0 (cdr todo) nil) (map-put seen key t) (fx+ count 1)))))))
+
+  ;; Initial thread words after the worker: submitters with one call, submitters with two, then shutdown callers.
+  (def- callers ((ones i64) (twos i64) (stops i64)) -> (vec i64)
+    (cond ((fx> ones 0) (vec-append (vec 0 1 1 1 0) (callers (fx- ones 1) twos stops)))
+          ((fx> twos 0) (vec-append (vec 0 1 1 2 0) (callers 0 (fx- twos 1) stops)))
+          ((fx> stops 0) (vec-append (vec 0 3 2 1 0) (callers 0 0 (fx- stops 1))))
+          (t (vec))))
+
+  ;; Explores one mix of callers under each plan and returns the number of worlds.
+  (def- under ((w (vec i64)) (plans (list Plan)) (count i64)) -> i64 !ffi
+    (if (null plans) count (under w (cdr plans) (explore (car plans) (list w) (map) count))))
+
+  ;; One mix of callers under every fault: none, failed spawn, failed startup, a trap in the first or second command, a
+  ;; failed teardown, and a trap followed by a failed teardown.
+  (def- mix ((ones i64) (twos i64) (stops i64)) -> i64 !ffi
+    (let ((n (fx+ 1 (fx+ ones (fx+ twos stops)))))
+      (under (vec-append (vec 0 -1 0 0 7 7 0 0 0) (callers ones twos stops))
+             (list (make-plan n t t 0 nil) (make-plan n nil t 0 nil) (make-plan n t nil 0 nil) (make-plan n t t 1 nil)
+                   (make-plan n t t 2 nil) (make-plan n t t 0 t) (make-plan n t t 1 t))
+             0)))
+
+  ;; Explores every mix from this one on: up to three submitters with one or two calls each and up to two shutdown callers.
+  (def mixes ((ones i64) (twos i64) (stops i64) (worlds i64)) -> i64 !ffi
+    (cond ((fx> stops 2) worlds)
+          ((fx> ones 3) (mixes 0 0 (fx+ stops 1) worlds))
+          ((fx> (fx+ ones twos) 3) (mixes (fx+ ones 1) 0 stops worlds))
+          (t (mixes ones (fx+ twos 1) stops (fx+ worlds (mix ones twos stops)))))))

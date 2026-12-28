@@ -1,0 +1,29 @@
+;;; Independent naive 3x3 clamped min/max morphology oracle for vision_regress.parallel.
+
+(module vision_regress.parallel_mods.naive_oracles_morph
+  (export check-naive-morph1)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert!))
+
+  ;; Independent naive 3x3 clamped min/max oracle for r=1 morphology at (x, y).
+  (def- naive-morph1-px ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (dilate-p bool)
+                         (dy i64) (dx i64) (acc i64)) -> i64
+    (cond
+      ((fx> dy 1) acc)
+      ((fx> dx 1) (naive-morph1-px src w h x y dilate-p (fx+ dy 1) -1 acc))
+      (t (let* ((sy (vc0/clamp-i64 (fx+ y dy) 0 (fx- h 1)))
+                (sx (vc0/clamp-i64 (fx+ x dx) 0 (fx- w 1)))
+                (v (u8-vec-ref src (fx+ (fx* sy w) sx)))
+                (nacc (if dilate-p (vc0/max-i64 acc v) (vc0/min-i64 acc v))))
+           (naive-morph1-px src w h x y dilate-p dy (fx+ dx 1) nacc)))))
+
+  ;; Verifies r=1 erode/dilate output matches naive 3x3 oracle at every pixel.
+  (def check-naive-morph1 ((src u8-vec) (out u8-vec) (w i64) (h i64) (dilate-p bool)
+                            (y i64) (x i64) (tag str)) -> bool
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x w) (check-naive-morph1 src out w h dilate-p (fx+ y 1) 0 tag))
+      (t (let ((want (naive-morph1-px src w h x y dilate-p -1 -1 (if dilate-p 0 255)))
+               (got (u8-vec-ref out (fx+ (fx* y w) x))))
+           (assert! (fx= got want) (cat tag " naive 3x3 morph1 exact"))
+           (check-naive-morph1 src out w h dilate-p y (fx+ x 1) tag))))))
