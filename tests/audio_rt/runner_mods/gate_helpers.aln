@@ -1,0 +1,124 @@
+(module runner_mods.gate_helpers
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.cert :as cert)
+  (import runner_mods.gate_common :only (verify-copy-as gate-fail replace-once rejected-file-for lean-exit1-p))
+  (export gate-helpers-lean extract-voice-alloc gate-helpers-fresh)
+
+  ;; Verify bench/verify/audio_rt/AdspHelpers.lean on a private snapshot with negative tests (injected sorry,
+  ;; dropped axiom report, and broken proof).
+  (def gate-helpers-lean ((root str) (lean-bin str) (helpers-opt (? str))) -> bool (!io !fs !exec !try)
+    (let ((tdir (sh/mktemp-dir "audio_rt_helpers_gate"))
+          (helpers (if (null helpers-opt) "" helpers-opt)))
+      (cond
+        ((null helpers-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspHelpers.lean"))
+        ((null tdir) (gate-fail "cannot create a temporary directory for AdspHelpers"))
+        (t
+         (let* ((n (len (cert/cert-theorem-names helpers)))
+                (ok-line (cat "[OK] AdspHelpers.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+                (r0 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" helpers))
+                (sorry-copy (replace-once helpers "  cases xs <;> rfl\n" "  sorry\n"))
+                (drop-copy (replace-once helpers "#print axioms AdspHelpers.voice_alloc_unique\n" ""))
+                (broken-copy (replace-once helpers "  cases xs <;> rfl\n" "  rfl\n"))
+                (r1 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" sorry-copy))
+                (r2 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" drop-copy))
+                (r3 (verify-copy-as root lean-bin tdir "AdspHelpers.lean" broken-copy))
+                (_ (sh/rm-rf tdir)))
+           (cond
+             ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+              (gate-fail (cat "run_verify rejected AdspHelpers.lean:\n" (at r0 1))))
+             ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+              (gate-fail "negative test setup: a mutation target is missing from AdspHelpers.lean"))
+             ((not (rejected-file-for r1 "AdspHelpers.lean" "forbidden token(s) [sorry]"))
+              (gate-fail "AdspHelpers.lean: an injected sorry was not rejected as such"))
+             ((not (rejected-file-for r2 "AdspHelpers.lean" "without a '#print axioms' command: AdspHelpers.voice_alloc_unique"))
+              (gate-fail "AdspHelpers.lean: a dropped axiom report was not rejected as such"))
+             ((not (and (rejected-file-for r3 "AdspHelpers.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                        (not (s/contains (at r3 1) "timed out"))))
+              (gate-fail "AdspHelpers.lean: a broken proof was not rejected by a Lean error"))
+             (t (progn (print (cat "[OK] verify-audio-rt: AdspHelpers.lean " (str n)
+                                   " theorems verified on a private snapshot (voice_alloc_unique + voice_alloc_bounded); "
+                                   "negative controls rejected"))
+                       t))))))))
+
+  ;; Extract lib/audio_rt/voice_alloc.aln via alien --expand-macros + alien-lean --roots; returns text or nil.
+  (def extract-voice-alloc ((root str)) -> (? str) (!io !fs !fs-ro !exec !try)
+    (let ((tdir (sh/mktemp-dir "audio_rt_va_ext")))
+      (if (null tdir)
+        nil
+        (let* ((exp-p (sh/path-join tdir "voice_alloc.expanded.aln"))
+               (lean-p (sh/path-join tdir "voice_alloc.lean"))
+               (roots (cat "audio_rt.voice_alloc/va-word32,audio_rt.voice_alloc/va-age-next,"
+                           "audio_rt.voice_alloc/va-age-elapsed,audio_rt.voice_alloc/va-find-note,"
+                           "audio_rt.voice_alloc/va-find-free,audio_rt.voice_alloc/va-find-oldest,"
+                           "audio_rt.voice_alloc/va-pick-voice,audio_rt.voice_alloc/va-assign-at,"
+                           "audio_rt.voice_alloc/va-set-age,audio_rt.voice_alloc/va-alloc-steps"))
+               (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros"
+                                      "--file" (sh/path-join root "lib/audio_rt/voice_alloc.aln")
+                                      "--lib-dir" (sh/path-join root "lib") "--out" exp-p)
+                                ""))
+               (r2 (if (fx= (at r1 0) 0)
+                     (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp-p
+                                        "--roots" roots "--module" "AdspHelpers" "--typed" "--import-prelude"
+                                        "--out" lean-p)
+                                  "")
+                     (vec 1 "" "")))
+               (txt (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/file-p lean-p)) (read-file lean-p) nil))
+               (_ (sh/rm-rf tdir)))
+          txt))))
+
+  ;; True when a mutated helpers copy is rejected by source/extraction checks or the frozen helpers contract.
+  (def- helpers-rejected-p ((htext str) (extracted str) (hcontract str)) -> bool
+    (or (not (null (cert/cert-helpers-violations htext extracted)))
+        (not (equal (cert/cert-helpers-spec htext) hcontract))))
+
+  ;; Static freshness, source-rule, contract, and 7 negative controls on the exact AdspHelpers.lean snapshot.
+  (def gate-helpers-fresh ((helpers (? str)) (hcontract (? str)) (extracted (? str))) -> bool !io
+    (cond
+      ((null helpers) (gate-fail (cat "cannot read " (cert/cert-helpers-file-path))))
+      ((null hcontract) (gate-fail (cat "cannot read " (cert/cert-helpers-contract-path))))
+      ((null extracted) (gate-fail "failed to extract lib/audio_rt/voice_alloc.aln via alien-lean"))
+      ((not (null (cert/cert-helpers-violations helpers extracted)))
+       (gate-fail (cat "AdspHelpers.lean breaks a source/extraction rule: "
+                       (car (cert/cert-helpers-violations helpers extracted)))))
+      ((not (equal (cert/cert-helpers-spec helpers) hcontract))
+       (gate-fail (cat "AdspHelpers.lean statements or definitions differ from "
+                       (cert/cert-helpers-contract-path))))
+      (t
+       (let* ((edit-ext (replace-once helpers "def audio_rt_voice_alloc_va_word32_int"
+                                      "def audio_rt_voice_alloc_va_word32_int_edit"))
+              (weak-uniq (replace-once helpers "UniqueActive notes' := by" "True := by"))
+              (weak-bnd (replace-once helpers "0 ≤ steps ∧ steps ≤ 3 * n) := by" "True) := by"))
+              (redef-ua (replace-once helpers "0 ≤ xs[i]! → xs[i]! = xs[j]! → i = j" "True"))
+              (decoy (replace-once helpers "theorem voice_alloc_unique "
+                                   "-- theorem voice_alloc_unique \ntheorem voice_alloc_unique_renamed "))
+              (extra-imp (replace-once helpers "\nnamespace AdspHelpers\n\nopen AlienPrelude"
+                                       "\nimport Std\nnamespace AdspHelpers\n\nopen AlienPrelude"))
+              (bad-var (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                     "variable [AValModel]\nvariable (hFalse : False)\n\n/-- Explicit"))
+              (bad-cont (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                      "variable [AValModel]\n  (hFalse : False)\n\n/-- Explicit")))
+         (cond
+           ((or (equal edit-ext "") (equal weak-uniq "") (equal weak-bnd "") (equal redef-ua "")
+                (equal decoy "") (equal extra-imp "") (equal bad-var "") (equal bad-cont ""))
+            (gate-fail "helpers negative test setup: a mutation target is missing from AdspHelpers.lean"))
+           ((not (helpers-rejected-p edit-ext extracted hcontract))
+            (gate-fail "a 1-byte edit inside the extracted voice_alloc region was accepted"))
+           ((not (helpers-rejected-p weak-uniq extracted hcontract))
+            (gate-fail "a weakened voice_alloc_unique statement was accepted"))
+           ((not (helpers-rejected-p weak-bnd extracted hcontract))
+            (gate-fail "a weakened voice_alloc_bounded statement was accepted"))
+           ((not (helpers-rejected-p redef-ua extracted hcontract))
+            (gate-fail "a redefined UniqueActive definition was accepted"))
+           ((not (helpers-rejected-p decoy extracted hcontract))
+            (gate-fail "a comment decoy for voice_alloc_unique was accepted"))
+           ((not (helpers-rejected-p extra-imp extracted hcontract))
+            (gate-fail "an extra import Std in AdspHelpers.lean was accepted"))
+           ((not (helpers-rejected-p bad-var extracted hcontract))
+            (gate-fail "an injected variable (hFalse : False) in AdspHelpers.lean was accepted"))
+           ((not (helpers-rejected-p bad-cont extracted hcontract))
+            (gate-fail "a binder continuing the allowlisted variable line in AdspHelpers.lean was accepted"))
+           (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-helpers-file-path)
+                                 " extracted region and statement contract are fresh; 8 helper negatives rejected"))
+                     t)))))))
+)

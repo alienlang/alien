@@ -1,0 +1,28 @@
+(module runner_mods.options
+  (import sh :as sh)
+  (export art-job art-result art-options find-root)
+
+  (type art-env (list (pair str str)))
+
+  (type art-job (tuple str (list str) (? art-env) str i64))
+
+  (type art-result (tuple str i64 str str i64))
+
+  ;; Declare CLI options for the audio_rt test runner.
+  (def art-options ()
+    (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16, the sh/run-parallel pool limit)")
+          (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
+          (list "fast" 'flag nil nil "Fast tier (skips million-quantum, fuzz, and external-comparator parity suites)")
+          (list "full" 'flag nil nil "Full tier (default; runs all suites and Lean gate)")
+          (list "lean-only" 'flag nil nil "Run only the Lean gate, with its source faults")
+          (list "require-lean" 'flag nil nil "Fail when lean is missing instead of skipping the Lean proofs")
+          (list "help" 'flag "-h" nil "Show usage")))
+
+  ;; Locate the Alien checkout root from a candidate directory.
+  (def find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir "tests/audio_rt/run_audio_rt_tests.aln")) dir)
+      (t (let ((p (sh/dirname dir)))
+           (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+)

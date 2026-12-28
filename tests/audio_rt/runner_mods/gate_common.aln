@@ -1,0 +1,62 @@
+(module runner_mods.gate_common
+  (import sh :as sh)
+  (import str :as s)
+  (export exact-lean-4360-p verify-copy-as verify-copy gate-fail replace-once rejected-file-for rejected-for lean-exit1-p gen-check-ok read-opt)
+
+  ;; True iff Lean --version output declares exactly version 4.36.0.
+  (def exact-lean-4360-p ((out str)) -> bool
+    (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+        (s/ends-with (s/trim out) "version 4.36.0")))
+
+  ;; Run run_verify.aln --verify-acr-file on path; returns (exit-code combined-output).
+  (def- verify-file ((root str) (lean-bin str) (path str)) -> (list str) (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "bench/verify/run_verify.aln") "--verify-acr-file" path
+                                "--lean" lean-bin)
+                          "")))
+      (list (str (at r 0)) (cat (at r 1) (at r 2)))))
+
+  ;; Write text to dir/fname and verify it; returns (exit-code combined-output).
+  (def verify-copy-as ((root str) (lean-bin str) (dir str) (fname str) (text str)) -> (list str) (!io !fs !exec)
+    (let ((p (sh/path-join dir fname)))
+      (progn (write-file p text) (verify-file root lean-bin p))))
+
+  ;; Write text to dir/AdspCertificates.lean and verify it; returns (exit-code combined-output).
+  (def verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !exec)
+    (verify-copy-as root lean-bin dir "AdspCertificates.lean" text))
+
+  ;; Print a gate failure and return nil.
+  (def gate-fail ((msg str)) -> bool !io
+    (progn (print-err (cat "[FAIL] verify-audio-rt: " msg)) nil))
+
+  ;; Replace the first occurrence of old in text with new; "" when old does not occur (a setup failure).
+  (def replace-once ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+  ;; True when run_verify rejected a copy of fname for the expected reason.
+  (def rejected-file-for ((r (list str)) (fname str) (why str)) -> bool
+    (and (not (equal (at r 0) "0")) (s/contains (at r 1) (cat "[REJECT] " fname ": ")) (s/contains (at r 1) why)))
+
+  ;; True when run_verify rejected a copy of AdspCertificates.lean for the expected reason.
+  (def rejected-for ((r (list str)) (why str)) -> bool
+    (rejected-file-for r "AdspCertificates.lean" why))
+
+  ;; True when text reports `lean exited 1` exactly (a Lean error), not another exit status such as a timeout.
+  (def lean-exit1-p ((text str) (from i64)) -> bool
+    (let ((i (string-find text "lean exited 1" from)))
+      (cond ((fx< i 0) nil)
+            ((or (fx>= (fx+ i 13) (len text)) (not (and (fx>= (byte text (fx+ i 13)) 48) (fx<= (byte text (fx+ i 13)) 57)))) t)
+            (t (lean-exit1-p text (fx+ i 1))))))
+
+  ;; Run gen_certs.aln --check, the developer path to the same freshness check; true when it exits 0.
+  (def gen-check-ok ((root str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "bench/verify/audio_rt/gen_certs.aln") "--check")
+                          "")))
+      (if (fx= (at r 0) 0) t (gate-fail (cat "gen_certs.aln --check failed:\n" (at r 1) (at r 2))))))
+
+  ;; Read a repository file, or nil when it does not exist.
+  (def read-opt ((root str) (rel str)) -> (? str) !fs-ro
+    (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil)))
+)

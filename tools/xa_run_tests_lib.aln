@@ -2445,7 +2445,19 @@
       "tests/media/studio_suite/engine.aln"
       "tests/media/studio_suite/xmp.aln"
       "tests/media/web_sdk_suite/observer_mods/prelude.aln"
-      "tests/media/web_sdk_suite/observer_mods/raw.aln"))
+      "tests/media/web_sdk_suite/observer_mods/raw.aln"
+      "tests/audio_rt/runner_mods/gate_common.aln"
+      "tests/audio_rt/runner_mods/gate_helpers.aln"
+      "tests/audio_rt/runner_mods/gate_lean.aln"
+      "tests/audio_rt/runner_mods/gate_model.aln"
+      "tests/audio_rt/runner_mods/options.aln"
+      "tests/audio_rt/web/browser_common.aln"
+      "tests/audio_rt/web/browser_contract.aln"
+      "tests/audio_rt/web/browser_html.aln"
+      "tests/audio_rt/web/browser_results.aln"
+      "tests/audio_rt/web/browser_studio.aln"
+      "tests/audio_rt/web/worklet_bundles.aln"
+      "tests/audio_rt/web/worklet_gc.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

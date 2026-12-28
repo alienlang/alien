@@ -1,0 +1,131 @@
+(module runner_mods.gate_model
+  (import str :as s)
+  (import audio_rt.cert :as cert)
+  (import runner_mods.gate_common :only (gate-fail replace-once))
+  (export gate-fresh)
+
+  ;; True when a model copy is rejected by the model checks: a source-rule violation, a missing required theorem,
+  ;; or a statement contract mismatch.
+  (def- model-rejected-p ((model str) (contract str)) -> bool
+    (or (not (null (cert/cert-source-violations model))) (not (null (cert/cert-missing-required model)))
+        (not (equal (cert/cert-spec model) contract))))
+
+  ;; The static half of the gate: the model and every kernel section follow the source rules, the model declares
+  ;; every required theorem and matches the frozen statement contract, and the committed certificate equals the
+  ;; rendering byte for byte. Weakened, deleted, and redefined copies of the model must be rejected.
+  (def gate-fresh ((model (? str)) (committed (? str)) (contract (? str))) -> bool !io
+    (cond
+      ((null model) (gate-fail (cat "cannot read " (cert/cert-model-path))))
+      ((null committed) (gate-fail (cat "cannot read " (cert/cert-file-path))))
+      ((null contract) (gate-fail (cat "cannot read " (cert/cert-contract-path))))
+      ((not (null (cert/cert-source-violations model)))
+       (gate-fail (cat "AdspModel.lean.in breaks a source rule: " (car (cert/cert-source-violations model)))))
+      ((not (null (sections-violations (cert/cert-kernel-sections) nil)))
+       (gate-fail (cat "a kernel section breaks a source rule: " (car (sections-violations (cert/cert-kernel-sections) nil)))))
+      ((not (null (cert/cert-missing-required model)))
+       (gate-fail (cat "AdspModel.lean.in lacks required theorem " (car (cert/cert-missing-required model)))))
+      ((not (null (cert/cert-missing-kernel-required committed)))
+       (gate-fail (cat "AdspCertificates.lean lacks required kernel theorem " (car (cert/cert-missing-kernel-required committed)))))
+      ((not (equal (cert/cert-spec model) contract))
+       (gate-fail (cat "the model's statements or definitions differ from " (cert/cert-contract-path)
+                       "; review the change and update the contract with gen_certs.aln --print-contract")))
+      ((not (equal committed (cert/cert-render model (cert/cert-kernel-sections))))
+       (gate-fail "AdspCertificates.lean is stale or hand-edited: run bench/verify/audio_rt/gen_certs.aln --write"))
+      (t (gate-negatives model contract))))
+
+  ;; The source-rule violations of every kernel section.
+  (def- sections-violations ((secs (list str)) (acc (list str))) -> (list str)
+    (if (null secs) acc (sections-violations (cdr secs) (append acc (cert/cert-source-violations (car secs))))))
+
+  ;; The contract-faking copy of the model: ring_protocol weakened to `True` and declared after the last tactic of
+  ;; contents_release on the same line, with its frozen statement kept inside a `/--/` doc comment that Lean never
+  ;; closes there, so only a scan that misreads both sees the original theorem ("" when an anchor is missing).
+  (def- doc-fake-copy ((model str)) -> str
+    (let* ((weak (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                               "  congr 2\n  omega theorem ring_protocol : True := trivial\n\n/-- The protocol state"))
+           (i (string-find weak "/-- `ring_protocol`:" 0))
+           (j (string-find weak "theorem ring_protocol {α : Type} :" 0))
+           (e (if (fx< j 0) -1 (string-find weak ":= by\n" j)))
+           (k (string-find weak "theorem occ_refines " 0)))
+      (if (or (equal weak "") (fx< i 0) (fx< j i) (fx< e j) (fx< k e))
+        ""
+        (cat (sub weak 0 i) "/--/\n" (sub weak j (fx+ e 6)) "  trivial -/\n" (sub weak k (len weak))))))
+
+  ;; Model-level negatives: a weakened statement (one also inside a record update), a deleted required theorem, a
+  ;; redefined definition, a theorem hidden behind a comment, Init-only breaches with a tab and behind a comment, an
+  ;; indented `variable`, a string literal that hides a comment marker, a definition declared after a tactic on the
+  ;; same line (it would shadow `min` in later statements), a weakened theorem behind a `/--/` copy of its statement
+  ;; (`doc-fake-copy`), a `/-/- -/` comment-desync hidden `def`, char/comment/operator/numeral token-gluing bypasses
+  ;; (`'a'def`, `'a'/- -/def`, `!sorry`, `1def`), glued comment openers (`//-` hiding `instance hiddenInst`, `<--`
+  ;; hiding `sorry`), an Init-only `assert_not_exists` command, and a one-byte edit must each be rejected or seen as
+  ;; stale.
+  (def- gate-negatives ((model str) (contract str)) -> bool !io
+    (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
+           (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
+                                 "contents { r with mem := r.mem } = contents r"))
+           (gone (replace-once model "theorem drain_exact " "theorem drain_exact_gone "))
+           (redef (replace-once model "  | p, F, [] => p = F\n" "  | _, _, [] => True\n"))
+           (hidden (replace-once model "theorem split_invariant " "/- the original -/ theorem split_invariant "))
+           (tabimp (cat "import\tStd\n" model))
+           (cmtimp (cat "/- a note -/ import Std\n" model))
+           (varhide (replace-once model "namespace AdspCertificates\n" "namespace AdspCertificates\n  variable (hFalse : False)\n"))
+           (strhide (replace-once model "theorem split_invariant "
+                                  "theorem pad : True := by\n  let _x := \"/-\"\n  trivial\n-- -/\ntheorem split_invariant "))
+           (midshadow (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                    "  congr 2\n  omega def min (a b : Nat) : Nat := a\n\n/-- The protocol state"))
+           (docfake (doc-fake-copy model))
+           (opdesync (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
+                                   "  congr 2\n  omega\n\n/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n\n/-- The protocol state"))
+           (chardef (replace-once model "  exact bmod_of_inR x h\n"
+                                  "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
+           (charcmt (replace-once model "  exact bmod_of_inR x h\n"
+                                  "  exact (fun (_ : Char) => bmod_of_inR x h) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
+           (bangsorry (replace-once model "  exact bmod_of_inR x h\n" "  have _ : Bool := !sorry\n  exact bmod_of_inR x h\n"))
+           (numdef (replace-once model "  exact bmod_of_inR x h\n"
+                                 "  exact (fun (_ : Nat) => bmod_of_inR x h) 1def hidden_num_def (n : Nat) : Nat := n\n"))
+           (initcmd (replace-once model "  exact bmod_of_inR x h\n"
+                                  "  exact bmod_of_inR x h assert_not_exists NonExistentFoo\n"))
+           (subhide (replace-once model "  exact bmod_of_inR x h\n"
+                                  "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+           (bindhide (replace-once model "  exact bmod_of_inR x h\n"
+                                   "  exact bmod_of_inR x h <-- sorry\n"))
+           (let-a "namespace AdspCertificates\ntheorem t_let : let x := 0; x = 0 := rfl\nend AdspCertificates\n")
+           (let-b "namespace AdspCertificates\ntheorem t_let : let x := 0; True := trivial\nend AdspCertificates\n")
+           (chr-a "namespace AdspCertificates\ntheorem t_chr (h : ')' = ')') : 1 = 1 := rfl\nend AdspCertificates\n")
+           (chr-b "namespace AdspCertificates\ntheorem t_chr (h : ')' = ')') : True := trivial\nend AdspCertificates\n"))
+      (cond
+        ((or (equal weak "") (equal recupd "") (equal gone "") (equal redef "") (equal hidden "") (equal varhide "")
+             (equal strhide "") (equal midshadow "") (equal docfake "") (equal opdesync "") (equal chardef "")
+             (equal charcmt "") (equal bangsorry "") (equal numdef "") (equal initcmd "") (equal subhide "")
+             (equal bindhide ""))
+         (gate-fail "negative test setup: a mutation target is missing from the model"))
+        ((not (model-rejected-p weak contract)) (gate-fail "a weakened group_atomic statement was accepted"))
+        ((not (model-rejected-p recupd contract)) (gate-fail "a weakened writes_invisible statement was accepted"))
+        ((not (model-rejected-p gone contract)) (gate-fail "a deleted drain_exact theorem was accepted"))
+        ((not (model-rejected-p redef contract)) (gate-fail "a redefined Covers was accepted"))
+        ((not (model-rejected-p hidden contract)) (gate-fail "a theorem behind a comment was accepted"))
+        ((not (model-rejected-p tabimp contract)) (gate-fail "a tab-separated import was accepted"))
+        ((not (model-rejected-p cmtimp contract)) (gate-fail "an import behind a comment was accepted"))
+        ((not (model-rejected-p varhide contract)) (gate-fail "an indented variable was accepted"))
+        ((not (model-rejected-p strhide contract)) (gate-fail "a string literal hiding a comment marker was accepted"))
+        ((not (model-rejected-p midshadow contract)) (gate-fail "a definition declared after a tactic on the same line was accepted"))
+        ((not (model-rejected-p docfake contract)) (gate-fail "a weakened ring_protocol behind a /--/ copy of its statement was accepted"))
+        ((not (model-rejected-p opdesync contract)) (gate-fail "a def behind /-/- -/ comment opener desync was accepted"))
+        ((not (model-rejected-p chardef contract)) (gate-fail "a def glued to a char literal ('a'def) was accepted"))
+        ((not (model-rejected-p charcmt contract)) (gate-fail "a def separated from a char literal by a block comment ('a'/- -/def) was accepted"))
+        ((not (model-rejected-p bangsorry contract)) (gate-fail "an operator-prefixed !sorry was accepted"))
+        ((not (model-rejected-p numdef contract)) (gate-fail "a def glued to a numeral (1def) was accepted"))
+        ((not (model-rejected-p initcmd contract)) (gate-fail "an Init command (assert_not_exists) was accepted"))
+        ((not (model-rejected-p subhide contract)) (gate-fail "a glued //- opener hiding instance hiddenInst was accepted"))
+        ((not (model-rejected-p bindhide contract)) (gate-fail "a glued <-- opener hiding sorry was accepted"))
+        ((equal (cert/cert-spec let-a) (cert/cert-spec let-b))
+         (gate-fail "cert-spec truncated theorem statement at depth-0 'let ... :='"))
+        ((or (equal (cert/cert-spec chr-a) (cert/cert-spec chr-b))
+             (s/contains (cert/cert-spec chr-a) "rfl"))
+         (gate-fail "cert-spec bracket depth was desynced by ')' char literal"))
+        ((equal (cert/cert-render model (cert/cert-kernel-sections)) (cert/cert-render (cat model "\n") (cert/cert-kernel-sections)))
+         (gate-fail "the freshness check cannot see a one-byte model edit"))
+        (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-file-path) " is fresh, " (str (len (cert/cert-required-theorems)))
+                              " required theorems present, statement contract unchanged; 22 model negatives rejected"))
+                  t)))))
+)
