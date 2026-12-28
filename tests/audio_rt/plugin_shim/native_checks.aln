@@ -1,0 +1,408 @@
+;;; Native leaf builds, ABI parity suites, and plugin binary audits.
+
+(module plugin_shim.native_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (export host-alien-target compile-leaf-s-obj compile-clap-leaf-s-obj compile-plugin-leaf-s-obj plugin-leaf-win32-source run-disasm-ret-selftest audit-clap-so-relocs)
+
+  ;; Determine canonical Alien host target for --out-obj, or "" when unsupported.
+  (def host-alien-target () -> str !exec
+    (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+           (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+            ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+            ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+            (t ""))))
+
+  ;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--hidden --verify-ir`,
+  ;; plus the native core leaves the gate and FIFO in this suite link. Each compile also generates its header
+  ;; with `--emit-header` next to the object, and either failure fails the pair.
+  (def compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+    (let ((tgt (host-alien-target)))
+      (if (equal tgt "")
+        nil
+        (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
+               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                     "--target" tgt
+                                     "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
+                                     "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_native_leaf_s.h"))
+                               ""))
+               (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                      "--target" tgt
+                                      "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+                                      "--out-obj" (sh/path-join tmp "adsp_native_core_leaf_s.o")
+                                      "--emit-header" (sh/path-join tmp "adsp_native_core_leaf_s.h"))
+                                "")))
+          (if (and (fx= (at r 0) 0) (fx= (at rc 0) 0))
+            obj
+            (progn (print-err (cat "[FAIL] compile native leaves:\n" (at r 1) (at r 2) (at rc 1) (at rc 2))) nil))))))
+
+  ;; Compile the CLAP adapter's own leaves the same way, with the header its C includes. The CLAP
+  ;; suites cover the leaves themselves; here the object only has to link into the plugin and driver.
+  (def compile-clap-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+    (let ((tgt (host-alien-target)))
+      (if (equal tgt "")
+        nil
+        (let* ((obj (sh/path-join tmp "adsp_clap_leaf_s.o"))
+               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                     "--target" tgt "--file" (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
+                                     "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_clap_leaf_s.h")) "")))
+          (if (fx= (at r 0) 0)
+            obj
+            (progn (print-err (cat "[FAIL] compile adsp_clap_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+
+  ;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 25).
+  (def- plg-syms-hidden-p ((lines (list str)) (seen i64)) -> bool
+    (cond
+      ((null lines) (fx= seen 25))
+      ((s/contains (car lines) "adsp_s_plg_")
+       (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
+         (plg-syms-hidden-p (cdr lines) (fx+ seen 1))
+         nil))
+      (t (plg-syms-hidden-p (cdr lines) seen))))
+
+  ;; True iff `text` contains standalone register token `reg`.
+  (def- has-reg-tok-p ((text str) (reg str) (pos i64)) -> bool
+    (let ((i (string-find text reg pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+               (ni (fx+ i (len reg)))
+               (nxt (if (fx< ni (len text)) (byte text ni) 32))
+               (aln (lambda ((c i64)) -> bool
+                      (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                          (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))))
+          (if (and (not (aln prev)) (not (aln nxt))) t (has-reg-tok-p text reg (fx+ i 1)))))))
+
+  ;; Read little-endian u32 from raw binary string `b` at byte offset `o`.
+  (def- rd-u32-le ((b str) (o i64)) -> i64
+    (fx+ (byte b o)
+         (fx+ (fx* (byte b (fx+ o 1)) 256)
+              (fx+ (fx* (byte b (fx+ o 2)) 65536)
+                   (fx* (byte b (fx+ o 3)) 16777216)))))
+
+  ;; Extract NUL-terminated C string from `b` starting at `o`.
+  (def- rd-cstr ((b str) (o i64) (lim i64)) -> str
+    (let ((end (rd-cstr-end b o lim)))
+      (if (fx<= end o) "" (sub b o end))))
+
+  ;; Scan for NUL terminator in `b` starting at `o`.
+  (def- rd-cstr-end ((b str) (i i64) (lim i64)) -> i64
+    (cond
+      ((fx>= i lim) lim)
+      ((fx= (byte b i) 0) i)
+      (t (rd-cstr-end b (fx+ i 1) lim))))
+
+  ;; Walk Mach-O 64-bit `nlist_64` table: returns count of `_adsp_s_plg_` symbols with N_PEXT, or -1 on any UND/non-PEXT error.
+  (def- macho-check-syms ((b str) (symoff i64) (stroff i64) (strsz i64) (i i64) (nsyms i64) (seen i64)) -> i64
+    (if (fx>= i nsyms)
+      seen
+      (let* ((o (fx+ symoff (fx* i 16)))
+             (strx (rd-u32-le b o))
+             (ntype (byte b (fx+ o 4)))
+             (nsect (byte b (fx+ o 5)))
+             (st-type (fxand ntype 14))
+             (has-pext (not (fx= (fxand ntype 16) 0)))
+             (name (if (and (fx>= strx 0) (fx< strx strsz))
+                     (rd-cstr b (fx+ stroff strx) (fx+ stroff strsz))
+                     "")))
+        (cond
+          ((and (fx= st-type 0) (fx= nsect 0)) -1)
+          ((s/contains name "adsp_s_plg_")
+           (if has-pext
+             (macho-check-syms b symoff stroff strsz (fx+ i 1) nsyms (fx+ seen 1))
+             -1))
+          (t (macho-check-syms b symoff stroff strsz (fx+ i 1) nsyms seen))))))
+
+  ;; Find `LC_SYMTAB` (cmd == 2) in Mach-O 64-bit load commands and verify 0 UND + 25 N_PEXT symbols.
+  (def- macho-find-symtab ((b str) (off i64) (left i64)) -> i64
+    (if (or (fx<= left 0) (fx> (fx+ off 8) (len b)))
+      -1
+      (let ((cmd (rd-u32-le b off))
+            (cmdsz (rd-u32-le b (fx+ off 4))))
+        (cond
+          ((fx< cmdsz 8) -1)
+          ((fx= cmd 2)
+           (if (fx> (fx+ off 24) (len b))
+             -1
+             (let ((symoff (rd-u32-le b (fx+ off 8)))
+                   (nsyms (rd-u32-le b (fx+ off 12)))
+                   (stroff (rd-u32-le b (fx+ off 16)))
+                   (strsz (rd-u32-le b (fx+ off 20))))
+               (if (or (fx> (fx+ symoff (fx* nsyms 16)) (len b))
+                       (fx> (fx+ stroff strsz) (len b)))
+                 -1
+                 (macho-check-syms b symoff stroff strsz 0 nsyms 0)))))
+          (t (macho-find-symtab b (fx+ off cmdsz) (fx- left 1)))))))
+
+  ;; Audit an `aarch64-apple-darwin` Mach-O 64-bit object directly in Pure Alien (0 UND, 25 N_PEXT).
+  (def- audit-macho-plugin-obj ((path str)) -> bool (!fs-ro)
+    (let ((b (read-file path)))
+      (if (fx< (len b) 32)
+        nil
+        (let ((magic (rd-u32-le b 0))
+              (ncmds (rd-u32-le b 16)))
+          (and (fx= magic 4277009103)
+               (fx= (macho-find-symtab b 32 ncmds) 25))))))
+
+  ;; Fail-closed ELF audit for one compiled plugin-leaf `.o`: checks exit codes, 0 UND, and 25 STV_HIDDEN (0 DEFAULT).
+  (def- audit-elf-plugin-obj ((obj str) (label str) (nm (? str)) (re (? str))) -> bool (!io !exec)
+    (let* ((nm-ok (if (null nm)
+                    (progn (print (cat "[SKIP] plugin_shim_test (" label " nm -u): nm not found")) t)
+                    (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+                      (cond
+                        ((not (fx= (at r 0) 0))
+                         (progn (print-err (cat "[FAIL] nm -u " label " rc=" (str (at r 0)) ":\n" (at r 2))) nil))
+                        ((not (equal (s/trim (at r 1)) ""))
+                         (progn (print-err (cat "[FAIL] " label " has UND symbols:\n" (at r 1))) nil))
+                        (t t)))))
+           (re-ok (if (or (not nm-ok) (null re))
+                    (if (and nm-ok (null re))
+                      (progn (print (cat "[SKIP] plugin_shim_test (" label " readelf -sW): readelf not found")) t)
+                      nm-ok)
+                    (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
+                      (cond
+                        ((not (fx= (at r 0) 0))
+                         (progn (print-err (cat "[FAIL] readelf -sW " label " rc=" (str (at r 0)) ":\n" (at r 2))) nil))
+                        ((not (plg-syms-hidden-p (s/split-lines (at r 1)) 0))
+                         (progn (print-err (cat "[FAIL] " label " visibility/count mismatch (need 25 STV_HIDDEN, 0 DEFAULT)")) nil))
+                        (t t))))))
+      (and nm-ok re-ok)))
+
+  ;; Dispatch host object audit by magic bytes (ELF 0x464C457F vs Mach-O 0xFEEDFACF).
+  (def- audit-host-plugin-obj ((obj str) (nm (? str)) (re (? str))) -> bool (!io !fs-ro !exec)
+    (let ((b (read-file obj)))
+      (if (fx< (len b) 4)
+        (progn (print-err "[FAIL] host adsp_plugin_leaf_s.o truncated") nil)
+        (let ((magic (rd-u32-le b 0)))
+          (cond
+            ((fx= magic 1179403647) (audit-elf-plugin-obj obj "host adsp_plugin_leaf_s.o" nm re))
+            ((fx= magic 4277009103)
+             (if (audit-macho-plugin-obj obj) t
+               (progn (print-err "[FAIL] host Mach-O adsp_plugin_leaf_s.o audit failed (need 0 UND, 25 N_PEXT)") nil)))
+            (t (progn (print-err (cat "[FAIL] host adsp_plugin_leaf_s.o unknown magic=" (str magic))) nil)))))))
+
+  ;; Check whether `out` contains any of `needles`.
+  (def- contains-any-p ((out str) (needles (list str))) -> bool
+    (cond
+      ((null needles) nil)
+      ((s/contains out (car needles)) t)
+      (t (contains-any-p out (cdr needles)))))
+
+  ;; Probe `tool flag` and return `tool` only when its combined stdout/stderr contains any capability `needle`.
+  (def- probe-tool-caps ((tool str) (flag str) (needles (list str))) -> (? str) !exec
+    (let* ((r (sh/exec-cmd (list tool flag) ""))
+           (out (cat (at r 1) "\n" (at r 2))))
+      (if (contains-any-p out needles) tool nil)))
+
+  ;; Return `llvm-objdump` only when `--version` lists a registered `aarch64` target.
+  (def- find-a64-llvm-objdump () -> (? str) !exec
+    (if-some (lod (find-tool "llvm-objdump"))
+      (probe-tool-caps lod "--version" (list "aarch64"))
+      nil))
+
+  ;; Find an AArch64-capable disassembler (capability-probes `llvm-objdump --version` and generic `objdump -i`).
+  (def- find-a64-objdump () -> (? str) !exec
+    (let ((p1 (or (find-a64-llvm-objdump) (find-tool "aarch64-linux-gnu-objdump"))))
+      (if (not (null p1))
+        p1
+        (if-some (od (find-tool "objdump"))
+          (let ((r (sh/exec-cmd (list od "-i") "")))
+            (if (and (fx= (at r 0) 0) (s/contains (at r 1) "aarch64")) od nil))
+          nil))))
+
+  ;; Check whether byte `c` is an ASCII hex digit.
+  (def- hex-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70))))
+
+  ;; Check whether bytes `[i, len)` of `tok` are all ASCII hex digits.
+  (def- hex-from-p ((tok str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len tok)) t)
+      ((hex-byte-p (byte tok i)) (hex-from-p tok (fx+ i 1)))
+      (t nil)))
+
+  ;; Check whether `tok` is a non-empty ASCII hex token.
+  (def- hex-tok-p ((tok str)) -> bool
+    (and (fx> (len tok) 0) (hex-from-p tok 0)))
+
+  ;; Check whether `tok` is an instruction-encoding byte group (even-length 2-8 hex digits).
+  (def- enc-tok-p ((tok str)) -> bool
+    (let ((k (len tok)))
+      (and (fx>= k 2) (fx<= k 8) (fx= (fxand k 1) 0) (hex-tok-p tok))))
+
+  ;; Drop leading instruction-encoding byte groups from `toks`.
+  (def- skip-enc-toks ((toks (list str))) -> (list str)
+    (cond
+      ((null toks) nil)
+      ((enc-tok-p (car toks)) (skip-enc-toks (cdr toks)))
+      (t toks)))
+
+  ;; Check whether one line decodes an instruction whose mnemonic is `ret`: objdump `<hex>: <enc> ret` or
+  ;; otool `<hex> ret`; symbol headers (`<hex> <ret>:`), labels (`_ret:`), and operands (`bl <ret>`) never match.
+  (def- a64-ret-line-p ((line str)) -> bool
+    (let ((toks (s/split-ws line)))
+      (if (or (null toks) (null (cdr toks)))
+        nil
+        (let* ((a (car toks))
+               (k (len a)))
+          (cond
+            ((and (fx> k 1) (fx= (byte a (fx- k 1)) 58) (hex-tok-p (sub a 0 (fx- k 1))))
+             (and (enc-tok-p (car (cdr toks)))
+                  (let ((rest (skip-enc-toks (cdr toks))))
+                    (and (not (null rest)) (equal (car rest) "ret")))))
+            ((hex-tok-p a) (equal (car (cdr toks)) "ret"))
+            (t nil))))))
+
+  ;; Check whether any disassembly line decodes a `ret` instruction in mnemonic position.
+  (def- a64-disasm-has-ret-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((a64-ret-line-p (car lines)) t)
+      (t (a64-disasm-has-ret-p (cdr lines)))))
+
+  ;; Self-test the decoded `ret` parser on synthetic llvm-objdump/GNU objdump/otool output, including negatives
+  ;; whose only `ret` is a symbol header, label, or call operand over a `nop` body.
+  (def run-disasm-ret-selftest () -> i64 !io
+    (let ((has (lambda ((txt str)) -> bool (a64-disasm-has-ret-p (s/split-lines txt)))))
+      (if (and (funcall has "\n0000000000000000 <f>:\n       0: d65f03c0     \tret\n")
+               (funcall has "   0:\td65f03c0 \tret\n")
+               (funcall has "_f:\n0000000000000000\tret\n")
+               (not (funcall has "0000000000000000 <ret>:\n       0: d503201f     \tnop\n"))
+               (not (funcall has "_ret:\n0000000000000000\tnop\n"))
+               (not (funcall has "       4: 94000000     \tbl\t0x4 <ret>\n"))
+               (not (funcall has "       8: \tret\n")))
+        (progn (print "[OK] plugin_shim_test (disasm parser: decoded `ret` mnemonic only; rejects `<ret>:` header + `nop` body)") 0)
+        (progn (print-err "[FAIL] plugin_shim_test disasm `ret` parser self-test") 1))))
+
+  ;; Audit AArch64 disassembly of `cmd`: require >= 1 decoded `ret` instruction and 0 x18/w18/x28/w28 operand tokens.
+  (def- audit-a64-disasm-cmd ((cmd (list str)) (label str)) -> bool (!io !exec)
+    (let* ((od (sh/exec-cmd cmd ""))
+           (txt (at od 1)))
+      (cond
+        ((not (fx= (at od 0) 0))
+         (progn (print-err (cat "[FAIL] " label " disasm rc=" (str (at od 0)) ":\n" (at od 2))) nil))
+        ((not (a64-disasm-has-ret-p (s/split-lines txt)))
+         (progn (print-err (cat "[FAIL] " label " disasm decoded 0 instructions (no `ret` mnemonic):\n" txt)) nil))
+        ((or (has-reg-tok-p txt "x18" 0) (has-reg-tok-p txt "w18" 0)
+             (has-reg-tok-p txt "x28" 0) (has-reg-tok-p txt "w28" 0))
+         (progn (print-err (cat "[FAIL] " label " touches reserved AArch64 x18/x28")) nil))
+        (t t))))
+
+  ;; Find a capability-checked AArch64 Mach-O disassembler (`llvm-objdump -d` with aarch64, or Apple `otool -tvV`).
+  (def- find-a64-macho-disasm ((obj str)) -> (? (list str)) !exec
+    (if-some (lod (find-a64-llvm-objdump))
+      (list lod "-d" obj)
+      (if-some (ot (find-tool "otool"))
+        (if-some (otc (probe-tool-caps ot "--version" (list "Apple Inc." "cctools-" "LLVM version ")))
+          (list otc "-tvV" obj)
+          nil)
+        nil)))
+
+  ;; Compile and fail-closed audit `ext/audio_rt/native/adsp_plugin_leaf_s.aln` across host, aarch64-linux, and aarch64-apple-darwin.
+  ;; The host compile also generates `adsp_plugin_leaf_s.h` with `--emit-header`, for the C that links it.
+  (def compile-plugin-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+    (let ((tgt (host-alien-target)))
+      (if (equal tgt "")
+        nil
+        (let* ((src (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln"))
+               (obj (sh/path-join tmp "adsp_plugin_leaf_s.o"))
+               (a64 (sh/path-join tmp "adsp_plugin_leaf_s_a64.o"))
+               (mac (sh/path-join tmp "adsp_plugin_leaf_s_mac.o"))
+               (al (sh/path-join root "build/alien"))
+               (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj
+                                     "--emit-header" (sh/path-join tmp "adsp_plugin_leaf_s.h") "--emit-struct-defs") ""))
+               (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
+               (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
+               (nm (find-tool "nm"))
+               (re (find-tool "readelf"))
+               (aod (find-a64-objdump))
+               (mcmd (find-a64-macho-disasm mac)))
+          (cond
+            ((not (fx= (at r1 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r1 1) (at r1 2))) nil))
+            ((not (fx= (at r2 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln (aarch64-linux):\n" (at r2 1) (at r2 2))) nil))
+            ((not (fx= (at r3 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln (aarch64-apple-darwin):\n" (at r3 1) (at r3 2))) nil))
+            ((not (audit-host-plugin-obj obj nm re)) nil)
+            ((not (audit-elf-plugin-obj a64 "aarch64-linux adsp_plugin_leaf_s.o" nm re)) nil)
+            ((not (audit-macho-plugin-obj mac))
+             (progn (print-err "[FAIL] aarch64-apple-darwin Mach-O audit failed (need 0 UND, 25 N_PEXT)") nil))
+            (t
+             (let ((elf-ok (if (null aod)
+                             (progn (print "[SKIP] plugin_shim_test (aarch64-linux ELF x18/x28 disasm): no AArch64-capable objdump found") t)
+                             (audit-a64-disasm-cmd (list aod "-d" a64) "aarch64-linux adsp_plugin_leaf_s.o")))
+                   (mac-ok (if (null mcmd)
+                             (progn (print "[SKIP] plugin_shim_test (aarch64-apple-darwin Mach-O x18/x28 disasm): no capability-checked aarch64 llvm-objdump/otool found") t)
+                             (audit-a64-disasm-cmd mcmd "aarch64-apple-darwin adsp_plugin_leaf_s.o"))))
+               (if (or (not elf-ok) (not mac-ok))
+                 nil
+                 (progn
+                   (if (and (not (null nm)) (not (null re)) (not (null aod)) (not (null mcmd)))
+                     (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 25 STV_HIDDEN/0 UND, Mach-O 25 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
+                     (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: compiled 3 targets + Mach-O N_PEXT + available disasm verified; see [SKIP] above)"))
+                   obj)))))))))
+
+  ;; The Win32 boundary: a separate unit compiled with the inline leaves turned on,
+  ;; exporting wrappers for both _WIN32 inline CLAP fallbacks. Only a C unit can
+  ;; instantiate header inlines, and it holds no checks. The Alien driver calls
+  ;; these beside the hidden Typed Alien-S leaves.
+  (def plugin-leaf-win32-source () -> str
+    (cat
+      "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n"
+      "#define adsp_s_plg_clap_ev_decode w32_clap_ev_decode\n"
+      "#define adsp_s_plg_clap_sr w32_clap_sr\n"
+      "#include \"clap/adsp_clap_adapter.h\"\n"
+      "int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol) { return w32_clap_ev_decode(e, el, o, ol); }\n"
+      "int64_t w32_call_clap_sr(double sr) { return w32_clap_sr(sr); }\n"))
+
+  ;; Check `readelf -rW` on a compiled CLAP `.so` to verify zero lazy PLT `JUMP_SLOT` relocations for `adsp_s_*`.
+  (def- has-adsp-jump-slot-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((and (s/contains (car lines) "JUMP_SLOT") (s/contains (car lines) "adsp_s_")) t)
+      (t (has-adsp-jump-slot-p (cdr lines)))))
+
+  ;; Check `readelf --dyn-syms -W` output for any exported `adsp_s_*` symbol in `.dynsym`.
+  (def- has-adsp-dynsym-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((s/contains (car lines) "adsp_s_") t)
+      (t (has-adsp-dynsym-p (cdr lines)))))
+
+  ;; Audit CLAP shared library by magic bytes: ELF (`readelf` 0 JUMP_SLOT & 0 .dynsym `adsp_s_*`),
+  ;; Mach-O 64-bit (`nm -gU` 0 external `adsp_s_*` & `otool -Iv` 0 indirect lazy stubs for `adsp_s_*`).
+  (def audit-clap-so-relocs ((clap-so str) (tag str)) -> i64 (!io !fs-ro !exec)
+    (let ((b (read-file clap-so)))
+      (if (fx< (len b) 4)
+        (progn (print-err (cat "[FAIL] CLAP shared lib (" tag ") truncated")) 1)
+        (let ((magic (rd-u32-le b 0)))
+          (cond
+            ((fx= magic 1179403647)
+             (if-some (re (find-tool "readelf"))
+               (let ((r (sh/exec-cmd (list re "-rW" clap-so) ""))
+                     (d (sh/exec-cmd (list re "--dyn-syms" "-W" clap-so) "")))
+                 (cond
+                   ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " clap-so ":\n" (at r 2))) 1))
+                   ((not (fx= (at d 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms -W " clap-so ":\n" (at d 2))) 1))
+                   ((has-adsp-jump-slot-p (s/split-lines (at r 1)))
+                    (progn (print-err (cat "[FAIL] CLAP .so (" tag ") has lazy PLT JUMP_SLOT for adsp_s_*:\n" (at r 1))) 1))
+                   ((has-adsp-dynsym-p (s/split-lines (at d 1)))
+                    (progn (print-err (cat "[FAIL] CLAP .so (" tag ") exports adsp_s_* in .dynsym:\n" (at d 1))) 1))
+                   (t (progn (print (cat "[OK] plugin_shim_test (CLAP .so " tag ": 0 JUMP_SLOT & 0 .dynsym exports for adsp_s_*)")) 0))))
+               (progn (print (cat "[SKIP] plugin_shim_test (CLAP .so " tag " ELF audit): readelf not found")) 0)))
+            ((fx= magic 4277009103)
+             (let ((nm (find-tool "nm"))
+                   (ot (find-tool "otool")))
+               (if (or (null nm) (null ot))
+                 (progn (print (cat "[SKIP] plugin_shim_test (CLAP Mach-O " tag " audit): nm/otool not found")) 0)
+                 (let ((rn (sh/exec-cmd (list nm "-gU" clap-so) ""))
+                       (ro (sh/exec-cmd (list ot "-Iv" clap-so) "")))
+                   (cond
+                     ((not (fx= (at rn 0) 0)) (progn (print-err (cat "[FAIL] nm -gU " clap-so ":\n" (at rn 2))) 1))
+                     ((not (fx= (at ro 0) 0)) (progn (print-err (cat "[FAIL] otool -Iv " clap-so ":\n" (at ro 2))) 1))
+                     ((has-adsp-dynsym-p (s/split-lines (at rn 1)))
+                      (progn (print-err (cat "[FAIL] CLAP Mach-O (" tag ") exports adsp_s_* externally")) 1))
+                     ((has-adsp-dynsym-p (s/split-lines (at ro 1)))
+                      (progn (print-err (cat "[FAIL] CLAP Mach-O (" tag ") has indirect lazy stub for adsp_s_*")) 1))
+                     (t (progn (print (cat "[OK] plugin_shim_test (CLAP Mach-O " tag ": 0 external exports & 0 lazy stubs for adsp_s_*)")) 0)))))))
+            (t (progn (print-err (cat "[FAIL] CLAP shared lib (" tag ") unknown magic=" (str magic))) 1))))))))

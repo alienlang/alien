@@ -464,6 +464,7 @@
       "tests/db_mobile/posix_fixtures/common.aln"
       "tests/db_mobile/posix_fixtures/errno_path.aln"
       "tests/db_mobile/posix_fixtures/intent_name.aln"
+      "tests/audio_rt/plugin_shim/native_checks.aln" "tests/audio_rt/plugin_shim/web_checks.aln"
       "lib/game/replay.aln" "tests/game/replay_test.aln"
       "tests/audio_rt/opt_p21/expr_facts.aln"
       "tests/audio_rt/opt_p21/fixtures.aln"
