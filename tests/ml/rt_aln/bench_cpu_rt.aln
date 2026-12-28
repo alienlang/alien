@@ -1,0 +1,272 @@
+;;; Standalone CPU runtime benchmarks. Build and run from the repository root:
+;;;   dir=$(mktemp -d)
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/bench_cpu_rt.aln --link-exe "$dir/bench_cpu_rt" \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+;;;   "$dir/bench_cpu_rt"     # or pass --full for larger fixtures
+;;;   rm -r -- "$dir"
+;;; Run separately from tests/ml/run_ml_tests.aln, which only auto-discovers
+;;; files matching test_*, *_test, or *_suite.
+;;; Smoke is the default. Both modes verify every result, including warmups.
+;;; Timings cover one call, including any dispatch and allocation inside it.
+;;; Fixture setup, prepacking, validation and release are outside the timer.
+
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as simd)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.ops :as ops)
+(import cpu.tbe :as tbe)
+(import cpu.quant_extra :as quant)
+(import str :as s)
+
+;; Fail closed even in optimized builds.
+(def- require! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "bench_cpu_rt: " label))))
+
+;; Preserve the runtime's error code and message on a failed call.
+(def- need ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res)
+    (error (cat label ": " (rt/rterr-code (cdr res)) ": " (rt/rterr-msg (cdr res))))))
+
+;; Use the production allocator for fixtures and caller-owned outputs.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (need "fixture allocation" (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Encode handles before the timed dispatches.
+(def- h ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Access native storage with the same buffer API as the runtime.
+(def- p ((x rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr x))
+
+;; Resolve the tensor handle returned by a successful dispatch.
+(def- slot ((st rt/RtState) (label str) (res (pair sym any))) -> rt/TensorSlot !ffi
+  (need "output lookup" (rt/rt-tensor-get st (need label res))))
+
+;; Verify metadata before reading output storage.
+(def- check-shape! ((label str) (x rt/TensorSlot) (dt i64) (shape (list i64))) -> i64
+  (let ((n (rt/shape-numel shape)))
+    (require! (and (fx= (rt/tensorslot-dtype x) dt) (equal (rt/tensorslot-shape x) shape)
+                   (fx= (rt/tensorslot-numel x) n) (fx= (rt/tensorslot-nbytes x) (fx* n (rt/dtype-size dt))))
+              (cat label " output metadata"))))
+
+;; Fill an f32 fixture outside the timer.
+(def- fill-f32! ((x rt/TensorSlot) (f (fn (i64) f64)) (i i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (progn (ffi-write-f32 (p x) (fx* i 4) (f i)) (fill-f32! x f (fx+ i 1)))))
+
+;; Compare every lane against an analytic oracle; ordered comparisons reject NaN.
+(def- check-floats! ((label str) (x rt/TensorSlot) (f (fn (i64) f64)) (tol f64) (i i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (let* ((v (if (fx= (rt/tensorslot-dtype x) (rt/DT-BF16))
+                (f32-bits->f64 (fxshl (ffi-read-u16 (p x) (fx* i 2)) 16))
+                (ffi-read-f32 (p x) (fx* i 4))))
+           (want (f i)) (err (f64- v want)))
+      (if (or (f64= err 0.0) (and (f64< err tol) (f64> err (f64- 0.0 tol))))
+        (check-floats! label x f tol (fx+ i 1))
+        (error (cat label " lane " (str i) ": got " (f64->str v) ", expected " (f64->str want)))))))
+
+;; Three warmups and 21 measured calls put nearest-rank p95 at sample 20.
+(def- warmups () -> i64 3)
+
+;; Keep the sample count fixed across modes so percentiles are comparable.
+(def- samples () -> i64 21)
+
+;; Check every call, retaining only measured durations.
+(def- collect! ((i i64) (ds (list i64)) (prepare (fn () any !ffi))
+                (work (fn () any (!ffi !dyn))) (check (fn (any) any (!ffi !dyn)))) -> (list i64) (!io !ffi !dyn)
+  (if (fx= i (fx+ (warmups) (samples))) ds
+    (progn
+      (prepare)
+      (let* ((t0 (sys-time-ns)) (out (work)) (dt (fx- (sys-time-ns) t0)))
+        (require! (fx> dt 0) "monotonic clock did not advance")
+        (check out)
+        (collect! (fx+ i 1) (if (fx< i (warmups)) ds (cons dt ds)) prepare work check)))))
+
+;; Render a derived rate to three decimal places without rounding the timer.
+(def- decimal ((x f64)) -> str
+  (let ((m (f64->int (f64+ (f64* x 1000.0) 0.5))))
+    (cat (str (fx/ m 1000)) "." (s/pad-left (str (fxmod m 1000)) 3 "0"))))
+
+;; Work divided by nanoseconds gives decimal giga-units per second.
+(def- bench! ((label str) (shape str) (unit str) (amount i64) (prepare (fn () any !ffi))
+              (work (fn () any (!ffi !dyn))) (check (fn (any) any (!ffi !dyn)))) -> i64 (!io !ffi !dyn)
+  (let* ((ds (s/sort-i64s (collect! 0 nil prepare work check)))
+         (med (nth (fx/ (samples) 2) ds))
+         (p95 (nth (fx/ (fx- (fx* 95 (samples)) 1) 100) ds)))
+    (print (cat "bench name=" label " shape=" shape " min_ns=" (str (car ds))
+                " median_ns=" (str med) " p95_ns=" (str p95)
+                " " unit "=" (decimal (f64/ (f64 amount) (f64 med)))))
+    0))
+
+;; A verb allocating its own output needs no preparation.
+(def- ready () -> i64 0)
+
+;; Clear caller-owned outputs so stale values cannot satisfy the next oracle.
+(def- clear! ((x rt/TensorSlot)) -> i64 !ffi
+  (rt/rt-memset (p x) 0 (rt/tensorslot-nbytes x)))
+
+;; Check a verb's fresh result and return its slot to the allocator before the next call.
+(def- tensor-bench! ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (size str)
+                     (args (list str)) (unit str) (amount i64) (dt i64) (shape (list i64))
+                     (want (fn (i64) f64)) (tol f64)) -> i64 (!io !ffi !dyn)
+  (bench! verb size unit amount ready
+    (lambda () (rt/verb-dispatch reg st verb args))
+    (lambda (res)
+      (let ((x (slot st verb res)))
+        (check-shape! verb x dt shape)
+        (check-floats! verb x want tol 0)
+        (need "output release" (rt/rt-tensor-free! st (rt/tensorslot-handle x)))))))
+
+;; Vary A rows across blocks and panels so wrong strides or panel offsets show up.
+(def- gemm-factor ((i i64)) -> i64
+  (fx+ 1 (fxand (fxxor (fxxor i (fxshr i 2)) (fxxor (fxshr i 4) (fxshr i 7))) 3)))
+
+;; Alternate the sign of B columns to distinguish row and column order.
+(def- gemm-weight ((i i64)) -> i64
+  (fx* (gemm-factor i) (if (fx= (fxand i 1) 0) 1 -1)))
+
+;; Both operands vary across 128-wide K blocks: A has period (1,2,3,4), B has (1,2,1,2).
+(def- gemm-code ((outer i64) (k i64) (rhs bool)) -> i64
+  (let ((base (fx* (if rhs (gemm-weight outer) (gemm-factor outer))
+                   (fx+ 1 (fxand k (if rhs 1 3))))))
+    (fx* base (fx+ 1 (fxshr k 7)))))
+
+;; Four products sum to 16 before applying the two 1/8 input scales; for n=256
+;; the second K block (k >= 128) doubles both A and B, giving 8 + 32 = 40.
+(def- gemm-want ((n i64)) -> (fn (i64) f64)
+  (let ((k-scale (if (fx= n 256) 40 (fx/ n 16))))
+    (lambda (i) (f64 (fx* k-scale (fx* (gemm-factor (fx/ i n)) (gemm-weight (fxmod i n))))))))
+
+;; Count a multiply and an add for each term, for both float and integer GEMMs.
+(def- gemm-ops ((n i64)) -> i64 (fx* 2 (fx* n (fx* n n))))
+
+;; Format the dimensions once per row rather than per sample.
+(def- gemm-size ((n i64)) -> str
+  (let ((d (str n))) (cat d "x" d "x" d)))
+
+;; Feed either operand layout; the FP8 encoder is used only in untimed setup.
+(def- gemm-input! ((x rt/TensorSlot) (n i64) (rhs bool) (kn bool) (fp bool) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (let* ((r (fx/ i n)) (c (fxmod i n)) (code (gemm-code (if kn c r) (if kn r c) rhs))
+           (v (f64* (f64 code) 0.125)) (dt (rt/tensorslot-dtype x)))
+      (cond ((fx= dt (rt/DT-U8)) (ffi-write-u8 (p x) i (if fp (fp8/encode-e4m3 v) (fxand code 255))))
+            ((fx= dt (rt/DT-BF16)) (ffi-write-u16 (p x) (fx* i 2) (fxshr (f64->f32-bits v) 16)))
+            (t (ffi-write-f32 (p x) (fx* i 4) v)))
+      (gemm-input! x n rhs kn fp (fx+ i 1)))))
+
+;; Measure the SIMD leaf with caller-owned buffers and beta=0 (overwrite C).
+(def- bench-simd! ((st rt/RtState) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((shape (list n n)) (dt (rt/DT-F32)) (a (alloc st dt shape)) (b (alloc st dt shape)) (c (alloc st dt shape))
+         (want (gemm-want n)) (pa (p a)) (pb (p b)) (pc (p c)))
+    (gemm-input! a n nil nil nil 0)
+    (gemm-input! b n t t nil 0)
+    (bench! "simd-gemm-f32" (gemm-size n) "GFLOP/s" (gemm-ops n)
+      (lambda () (clear! c))
+      (lambda () (simd/simd-gemm-f32 nil nil n n n 1.0 pa n pb n 0.0 pc n))
+      (lambda (rc)
+        (require! (fx= rc 0) "simd-gemm-f32 return code")
+        (check-floats! "simd-gemm-f32" c want 0.0 0)))))
+
+;; Benchmark BF16 dense and reusable packed weights on identical inputs.
+(def- bench-bf16! ((st rt/RtState) (reg rt/VerbRegistry) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((shape (list n n)) (dt (rt/DT-BF16)) (a (alloc st dt shape)) (b (alloc st dt shape))
+         (size (gemm-size n)) (want (gemm-want n)))
+    (gemm-input! a n nil nil nil 0)
+    (gemm-input! b n t nil nil 0)
+    (let ((pack (slot st "CPU_BF16_WPACK" (rt/verb-dispatch reg st "CPU_BF16_WPACK" (list (h b))))))
+      (tensor-bench! st reg "CPU_BF16_GEMM" (cat size ":NT") (list (h a) (h b) "0" "1")
+        "GFLOP/s" (gemm-ops n) dt shape want 0.0)
+      (tensor-bench! st reg "CPU_BF16_GEMM_PACKED" size (list (h a) (h pack))
+        "GFLOP/s" (gemm-ops n) (rt/DT-F32) shape want 0.0))))
+
+;; Measure E4M3 inputs with unit tensor scales and f32 output.
+(def- bench-fp8! ((st rt/RtState) (reg rt/VerbRegistry) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((shape (list n n)) (a (alloc st (rt/DT-U8) shape)) (b (alloc st (rt/DT-U8) shape))
+         (scale (alloc st (rt/DT-F32) nil)) (d (str n)))
+    (gemm-input! a n nil nil t 0)
+    (gemm-input! b n t nil t 0)
+    (ffi-write-f32 (p scale) 0 1.0)
+    (tensor-bench! st reg "FP8_GEMM_CPU" (cat (gemm-size n) ":e4m3:NT")
+      (list (h a) (h b) (h scale) (h scale) d d d "NT")
+      "GFLOP/s" (gemm-ops n) (rt/DT-F32) shape (gemm-want n) 0.0)))
+
+;; Use the same dot oracle for integer GEMM with dyadic row/channel scales.
+(def- bench-quant! ((st rt/RtState) (reg rt/VerbRegistry) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((shape (list n n)) (dt (rt/DT-F32)) (a (alloc st (rt/DT-U8) shape)) (b (alloc st (rt/DT-U8) shape))
+         (y (alloc st dt shape)) (scale (alloc st dt (list n))) (d (str n)) (want (gemm-want n))
+         (verb "QUANT_W8A8_GEMM") (args (list (h a) (h b) (h scale) (h scale) (h y) d d d)))
+    (gemm-input! a n nil nil nil 0)
+    (gemm-input! b n t nil nil 0)
+    (fill-f32! scale (lambda (_i) 0.125) 0)
+    (bench! verb (gemm-size n) "GOP/s" (gemm-ops n)
+      (lambda () (clear! y))
+      (lambda () (rt/verb-dispatch reg st verb args))
+      (lambda (res) (need verb res) (check-floats! verb y want 0.0 0)))))
+
+;; A repeating nonconstant operand with an independent exp and sum oracle.
+(def- op-x ((i i64)) -> f64 (f64* 0.5 (f64 (fx+ 1 (fxand i 3)))))
+
+;; Count logical bytes (inputs plus outputs), not physical memory traffic.
+(def- bench-ops! ((st rt/RtState) (reg rt/VerbRegistry) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((size (cat (str n) "xf32")) (shape (list n)) (dt (rt/DT-F32)) (a (alloc st dt shape)) (b (alloc st dt shape))
+         (total (f64* (f64 n) 1.25)))
+    (fill-f32! a op-x 0)
+    (fill-f32! b (lambda (i) (f64 (fxand i 7))) 0)
+    (tensor-bench! st reg "ADD" size (list (h a) (h b)) "GB/s" (fx* 12 n) dt shape
+      (lambda (i) (f64+ (op-x i) (f64 (fxand i 7)))) 0.0)
+    (tensor-bench! st reg "EXP" size (list (h a)) "GB/s" (fx* 8 n) dt shape
+      (lambda (i) (nth (fxand i 3) '(1.6487212707001282 2.718281828459045 4.4816890703380645 7.38905609893065)))
+      0.000002)
+    (tensor-bench! st reg "SUM" size (list (h a)) "GB/s" (fx+ (fx* 4 n) 4) dt nil
+      (lambda (_i) total) 0.0)))
+
+;; An odd multiplier visits every table row over a full power-of-two period.
+(def- row-index ((i i64) (mask i64)) -> i64 (fxand (fx+ (fx* 4051 i) 17) mask))
+
+;; Evaluate the row component of one 16-index bag's sum.
+(def- bag-base ((i i64) (end i64) (mask i64) (acc i64)) -> i64
+  (if (fx= i end) acc (bag-base (fx+ i 1) end mask (fx+ acc (fxmod (row-index i mask) 31)))))
+
+;; Store the signed CSR offsets and row indices.
+(def- fill-i64! ((x rt/TensorSlot) (f (fn (i64) i64)) (i i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (progn (ffi-write-i64 (p x) (fx* i 8) (f i)) (fill-i64! x f (fx+ i 1)))))
+
+;; Sum-pool one table with 16 indices per bag and account for CSR metadata bytes.
+(def- bench-tbe! ((st rt/RtState) (reg rt/VerbRegistry) (rows i64) (bags i64) (width i64)) -> i64 (!io !ffi !dyn)
+  (let* ((idt (rt/DT-I64)) (dt (rt/DT-F32)) (mask (fx- rows 1)) (n (fx* 16 bags)) (offsets (fx+ bags 1))
+         (w (alloc st dt (list rows width))) (ro (alloc st idt (list 2)))
+         (ix (alloc st idt (list n))) (bo (alloc st idt (list offsets)))
+         (size (cat (str bags) "x16x" (str width)))
+         (args (list (h w) (h ro) (h ix) (h bo) "none" (str bags) "1" (str width) "0"))
+         (bytes (fx+ (fx* 4 (fx* (fx+ n bags) width)) (fx* 8 (fx+ n (fx+ offsets 2))))))
+    (fill-f32! w (lambda (i) (f64+ (f64 (fxmod (fx/ i width) 31)) (f64* 0.125 (f64 (fxand i 7))))) 0)
+    (fill-i64! ro (lambda (i) (fx* i rows)) 0)
+    (fill-i64! bo (lambda (i) (fx* i 16)) 0)
+    (fill-i64! ix (lambda (i) (row-index i mask)) 0)
+    (tensor-bench! st reg "TBE_FWD" size args "GB/s" bytes dt (list bags 1 width)
+      (lambda (i) (let ((start (fx* 16 (fx/ i width))))
+        (f64 (fx+ (bag-base start (fx+ start 16) mask 0) (fx* 2 (fxand i 7)))))) 0.0)))
+
+;; Give each workload its own session and release all remaining fixture slots.
+(def- run! ((f (fn (rt/RtState) i64 (!io !ffi !dyn)))) -> i64 (!io !ffi !dyn !try)
+  (let ((st (rt/rt-state-new 1)))
+    (unwind-protect (f st) (rt/rt-state-destroy! st))))
+
+;; Run the same checks at smoke or full sizes; print PASS only after cleanup.
+(def main () -> i64 (!io !ffi !dyn !try)
+  (let* ((args (cdr (sys-argv))) (full (equal args '("--full"))) (n (if full 128 32)))
+    (require! (or full (null args) (equal args '("--smoke"))) "usage: bench_cpu_rt [--smoke | --full]")
+    (print (cat "suite=cpu_rt mode=" (if full "full" "smoke") " clock=monotonic threads=1 warmup="
+                (str (warmups)) " samples=" (str (samples)) " percentile=nearest_rank"))
+    (run! (lambda (st) (bench-simd! st n)))
+    (if full (run! (lambda (st) (bench-simd! st 256))) 0)
+    (run! (lambda (st) (bench-bf16! st (bf/register-bf16-verbs! (rt/verb-registry-new)) n)))
+    (run! (lambda (st) (bench-fp8! st (fp8/register-fp8-verbs! (rt/verb-registry-new)) n)))
+    (run! (lambda (st) (bench-quant! st (quant/register-quant-extra-verbs! (rt/verb-registry-new)) n)))
+    (run! (lambda (st) (bench-ops! st (ops/register-ops-verbs! (rt/verb-registry-new)) (if full 262144 4096))))
+    (run! (lambda (st) (bench-tbe! st (tbe/register-tbe-verbs! (rt/verb-registry-new))
+                                   (if full 8192 256) (if full 1024 32) (if full 64 32))))
+    (print "PASS cpu_rt benchmark verification")
+    0))
