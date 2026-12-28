@@ -1,0 +1,47 @@
+;;; Pure-Alien quantized-decode runtime core: exact binary16, binary32 and rounding arithmetic.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;; All values are bit patterns or exact binary32 values held in f64, and every product, quotient and sum rounds once to f32.
+(module qdecode_num
+  (export single half->single single->half round-even round-even-single round-away sign32 rt-qd-f16-to-f32 rt-qd-f32-to-f16
+          rt-qd-nonfinite)
+
+  ;; Rounds an f64 result to binary32, as each native f32 operation does.
+  (def single ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Signed value of a 32-bit word.
+  (def sign32 ((w i64)) -> i64 (if (fx>= w 2147483648) (fx- w 4294967296) w))
+
+  ;; Exact binary16 to binary32 bits: subnormals become normal, and NaN payloads and signs are kept.
+  (def half->single ((h i64)) -> i64
+    (let* ((sign (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond
+        ((fx= e 0) (fxor sign (f64->f32-bits (f64* (f64 m) (bits->f64 4499096027743125504)))))
+        ((fx= e 31) (fxor sign (fxor 2139095040 (fxshl m 13))))
+        (t (fxor sign (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+  ;; Rounds half to even for |x| < 2^31. Adding 1.5 * 2^52 leaves no fraction bits in the sum.
+  (def round-even ((x f64)) -> i64 (f64->int (f64- (f64+ x 6755399441055744.0) 6755399441055744.0)))
+
+  ;; Rounds binary32 bits half to even, and saturates |x| >= 2^31, infinities and NaN by sign.
+  (def round-even-single ((u i64)) -> i64
+    (if (fx>= (fxand u 2147483647) 1325400064) (if (fx>= u 2147483648) -2147483648 2147483647) (round-even (f32-bits->f64 u))))
+
+  ;; C roundf for |x| < 2^31: half goes away from zero.
+  (def round-away ((x f64)) -> i64 (f64->int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5))))
+
+  ;; Binary32 to binary16 bits, half to even. |x| >= 65520 gives infinity and NaN gives 0x7E00 with its sign.
+  (def single->half ((u i64)) -> i64
+    (let ((sign (fxand (fxshr u 16) 32768)) (a (fxand u 2147483647)))
+      (cond
+        ((fx> a 2139095040) (fxor sign 32256))
+        ((fx>= a 1199566848) (fxor sign 31744))
+        ((fx< a 947912704) (fxor sign (round-even (f64* (f32-bits->f64 a) 16777216.0))))
+        (t (let* ((h (fxshr (fx- a 939524096) 13)) (rem (fxand a 8191)))
+             (fxor sign (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand h 1) 1))) (fx+ h 1) h)))))))
+
+  ;; rt_qd_f16_to_f32, on bit patterns.
+  (def rt-qd-f16-to-f32 ((h i64)) -> i64 (half->single (fxand h 65535)))
+  ;; rt_qd_f32_to_f16, on bit patterns.
+  (def rt-qd-f32-to-f16 ((u i64)) -> i64 (single->half (fxand u 4294967295)))
+  ;; rt_qd_nonfinite: true for infinities and NaN.
+  (def rt-qd-nonfinite ((u i64)) -> bool (fx= (fxand u 2139095040) 2139095040)))

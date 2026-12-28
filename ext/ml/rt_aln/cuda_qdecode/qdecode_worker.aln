@@ -1,0 +1,177 @@
+;;; Pure-Alien quantized-decode runtime core: the lanes that the thread pool runs, over driver memory.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;;
+;;; A lane reads bounded windows, computes on them without effects and writes its own output range. Lanes never overlap, so a
+;;; native driver may run them on any threads. Lane flags: 1 is a non-finite value and 2 is a fault in a guarded source.
+;;;
+;;; NOT FAST ENOUGH FOR PRODUCTION YET. The product lanes are a pure scalar core. A review timed one Q8_0 tile at about 232 us
+;;; here, 127 to 135 us in the scalar C kernel and 2.4 us in the AVX-512 VNNI one. A second run, with 16 rows of 40 blocks, took
+;;; about 780, 363 and 2.4 us at -O2. So this core is 100 to 330 times slower than the kernel it would replace. Before the daemon
+;;; switches, a native driver must run Gemm jobs on a SIMD or VNNI fast path, or a measurement of the Phase-3 daemon must show that
+;;; this speed is acceptable. Each job names its tier for that purpose.
+;;;
+;;; The C dispatcher refuses memory-mapped operands with ERR_INVALID_ARG before it calls the header, so these verbs do not look
+;;; at slot-mmap, except for the scales of a file pack. A router that calls this core must keep that check: only the source of a
+;;; file pack is read under the fault guard.
+(module qdecode_worker
+  (import qdecode_driver :as d)
+  (import qdecode_plan :as p)
+  (import qdecode_block :as b)
+  (export run-lane run-serial rt-qd-pack-w-range rt-qd-pack-s-range rt-qd-pack-ws-range rt-qd-gemm-units rt-qd-dequant-row)
+
+  ;; Blocks in one window of a row.
+  (def- window-blocks () -> i64 256)
+  ;; First item of lane tid when n items are split over nt lanes.
+  (def- first-item ((n i64) (tid i64) (nt i64)) -> i64 (fx/ (fx* n tid) nt))
+  ;; Reads memory that cannot fault. A driver that reports a fault here has broken its contract.
+  (def- (load-bytes a !e :where (d/QdDriver a !e)) ((x a) (addr int) (n i64)) -> u8-vec !e
+    (let ((v (d/qd-read x addr n))) (if (null v) (error "QDECODE: unguarded host memory faulted") v)))
+
+  ;; ---- rt_qd_quant_worker ----
+
+  ;; Quantizes activation row i from block at on. A bad block ends the row.
+  (def- (quant-row a !e :where (d/QdDriver a !e)) ((x a) (j d/QuantJob) (i i64) (at i64)) -> i64 !e
+    (let* ((nb (d/quantjob-nb j)) (n (p/small (p/low (window-blocks) (fx- nb at)))) (cell (fx+ (fx* i nb) at)))
+      (if (fx= n 0) 0
+        (let ((r (b/rt-qd-quant-row (load-bytes x (+ (d/quantjob-x j) (fx* 128 cell)) (fx* 128 n)) 0 n (d/quantjob-bias j))))
+          (if (null r) 1
+            (let ()
+              (d/qd-write x (+ (d/quantjob-qa j) (fx* 32 cell)) (b/quantrow-q r))
+              (d/qd-write x (+ (d/quantjob-da j) (fx* 4 cell)) (b/quantrow-d r))
+              (d/qd-write x (+ (d/quantjob-corr j) (fx* 4 cell)) (b/quantrow-corr r))
+              (quant-row x j i (fx+ at n))))))))
+  ;; Rows i to end of a lane. A bad row does not stop the later ones.
+  (def- (quant-rows a !e :where (d/QdDriver a !e)) ((x a) (j d/QuantJob) (i i64) (end i64) (flags i64)) -> i64 !e
+    (if (fx= i end) flags (quant-rows x j (fx+ i 1) end (fxor flags (quant-row x j i 0)))))
+
+  ;; ---- rt_qd_quantize_worker ----
+
+  ;; Quantizes weight row i from block at on.
+  (def- (quantize-row a !e :where (d/QdDriver a !e)) ((x a) (j d/QuantizeJob) (i i64) (at i64)) -> i64 !e
+    (let* ((f (d/quantizejob-fmt j)) (nb (d/quantizejob-nb j)) (n (p/small (p/low (window-blocks) (fx- nb at)))) (cell (fx+ (fx* i nb) at)))
+      (if (fx= n 0) 0
+        (let ((r (b/rt-qd-quantize-row-ref f (load-bytes x (+ (d/quantizejob-src j) (fx* 128 cell)) (fx* 128 n)) n)))
+          (if (null r) 1
+            (let (((blocks u8-vec) r))
+              (d/qd-write x (+ (d/quantizejob-raw j) (fx* cell (p/rt-qd-raw-block-bytes f))) blocks)
+              (quantize-row x j i (fx+ at n))))))))
+  ;; Rows i to end of a lane.
+  (def- (quantize-rows a !e :where (d/QdDriver a !e)) ((x a) (j d/QuantizeJob) (i i64) (end i64) (flags i64)) -> i64 !e
+    (if (fx= i end) flags (quantize-rows x j (fx+ i 1) end (fxor flags (quantize-row x j i 0)))))
+
+  ;; ---- rt_qd_pack_worker ----
+
+  ;; Windows of blocks [at, at + n) of the rows r to 16 of a panel. A padding row is nil. Returns nil after a fault.
+  (def- (panel-rows a !e :where (d/QdDriver a !e)) ((x a) (j d/PackJob) (panel i64) (at i64) (n i64) (r i64) (acc (list (? u8-vec))))
+      -> (? (vec (? u8-vec))) !e
+    (if (fx= r 16) (apply vec (reverse acc))
+      (let ((row (fx+ (fx* 16 panel) r)) (bs (p/rt-qd-raw-block-bytes (d/packjob-fmt j))))
+        (if (fx>= row (d/packjob-n j)) (panel-rows x j panel at n (fx+ r 1) (cons nil acc))
+          (let ((v (d/qd-read x (+ (d/packjob-raw j) (fx* bs (fx+ (fx* (p/source-row row (d/packjob-n j) (d/packjob-heads j)) (d/packjob-nb j)) at)))
+                              (fx* bs n))))
+            (if (null v) (if (d/packjob-guarded j) nil (error "QDECODE: unguarded host memory faulted"))
+              (panel-rows x j panel at n (fx+ r 1) (cons v acc))))))))
+  ;; Writes the scales of one block and returns 1 when one of them is not finite.
+  (def- (store-scales a !e :where (d/QdDriver a !e)) ((x a) (addr int) (s u8-vec)) -> i64 !e
+    (let () (d/qd-write x addr s) (if (b/finite-scales? s 0) 0 1)))
+  ;; Writes blocks i to n of a window. Block cells of the two panels of a pair alternate.
+  (def- (panel-blocks a !e :where (d/QdDriver a !e)) ((x a) (j d/PackJob) (rows (vec (? u8-vec))) (cell i64) (i i64) (n i64) (flags i64)) -> i64 !e
+    (if (fx= i n) flags
+      (let* ((f (d/packjob-fmt j)) (at (fx+ cell (fx* 2 i)))
+             (bad (if (= (d/packjob-s j) 0) 0 (store-scales x (+ (d/packjob-s j) (fx* 32 at)) (b/pack-scales f rows i)))))
+        (if (= (d/packjob-w j) 0) nil
+          (d/qd-write x (+ (d/packjob-w j) (fx* (p/rt-qd-panel-block-bytes f) at)) (b/pack-weights f rows i)))
+        (panel-blocks x j rows cell (fx+ i 1) n (fxor flags bad)))))
+  ;; Panels from panel to end, one window at a time. A fault abandons the lane. A non-finite scale does not.
+  (def- (pack-panels a !e :where (d/QdDriver a !e)) ((x a) (j d/PackJob) (panel i64) (end i64) (at i64) (flags i64)) -> i64 !e
+    (let ((nb (d/packjob-nb j)))
+      (cond
+        ((fx= panel end) flags)
+        ((fx= at nb) (pack-panels x j (fx+ panel 1) end 0 flags))
+        (t (let* ((n (p/small (p/low (window-blocks) (fx- nb at)))) (rows (panel-rows x j panel at n 0 nil)))
+             (if (null rows) (fxor flags 2)
+               (pack-panels x j panel end (fx+ at n)
+                 (panel-blocks x j rows (fx+ (fx* 2 (fx+ (fx* (fxshr panel 1) nb) at)) (fxand panel 1)) 0 n flags))))))))
+
+  ;; Packs a checked range outside a job. Returns 1, or 0 for a bad context and for a non-finite scale. An empty range is done
+  ;; once it is valid: its context may describe more rows than a pack job can hold.
+  (def- (pack-range a !e :where (d/QdDriver a !e)) ((x a) (c p/PackCtx) (raw int) (w int) (s int)) -> i64 !e
+    (cond
+      ((not (p/pack-valid? c (not (= w 0)) (not (= s 0)))) 0)
+      ((= (p/packctx-p0 c) (p/packctx-p1 c)) 1)
+      (t (let* ((p0 (p/small (p/packctx-p0 c))) (p1 (p/small (p/packctx-p1 c)))
+                (j (d/make-packjob 1 (p/packctx-fmt c) (d/address raw) (p/small (p/packctx-n c)) (p/small (p/packctx-nb c))
+                                   (p/small (p/packctx-heads c)) p1 (d/address w) (d/address s) nil)))
+           (if (fx= (pack-panels x j p0 p1 0 0) 0) 1 0)))))
+  ;; rt_qd_pack_w_range: weights of panels [p0, p1).
+  (def (rt-qd-pack-w-range a !e :where (d/QdDriver a !e)) ((x a) (c p/PackCtx) (raw int) (w int)) -> i64 !e (pack-range x c raw w 0))
+  ;; rt_qd_pack_s_range: scales of panels [p0, p1).
+  (def (rt-qd-pack-s-range a !e :where (d/QdDriver a !e)) ((x a) (c p/PackCtx) (raw int) (s int)) -> i64 !e (pack-range x c raw 0 s))
+  ;; rt_qd_pack_ws_range: both in one pass.
+  (def (rt-qd-pack-ws-range a !e :where (d/QdDriver a !e)) ((x a) (c p/PackCtx) (raw int) (w int) (s int)) -> i64 !e (pack-range x c raw w s))
+
+  ;; ---- rt_qd_gemm_worker ----
+
+  ;; Adds blocks [at, at + n) to rows i to mr of a tile. w and s hold those blocks of the panel pair.
+  (def- (tile-window a !e :where (d/QdDriver a !e)) ((x a) (j d/GemmJob) (row0 i64) (i i64) (mr i64) (at i64) (n i64) (w u8-vec) (s u8-vec)
+                                                     (acc !f64-vec)) -> !f64-vec !e
+    (if (fx= i mr) acc
+      (let* ((cell (fx+ (fx* (fx+ row0 i) (d/gemmjob-nb j)) at))
+             (q (load-bytes x (+ (d/gemmjob-qa j) (fx* 32 cell)) (fx* 32 n)))
+             (da (load-bytes x (+ (d/gemmjob-da j) (fx* 4 cell)) (fx* 4 n)))
+             (c (load-bytes x (+ (d/gemmjob-corr j) (fx* 4 cell)) (fx* 4 n))))
+        (tile-window x j row0 (fx+ i 1) mr at n w s
+          (b/dot-window (d/gemmjob-fmt j) (b/make-dotview w 0 s 0 q 0 da 0 c) 0 n 0 32 acc (fx* 32 i))))))
+  ;; Adds every block of a panel pair to a tile, window by window.
+  (def- (tile-blocks a !e :where (d/QdDriver a !e)) ((x a) (j d/GemmJob) (pair i64) (row0 i64) (mr i64) (at i64) (acc !f64-vec)) -> !f64-vec !e
+    (let* ((nb (d/gemmjob-nb j)) (n (p/small (p/low (window-blocks) (fx- nb at)))) (cell (fx+ (fx* pair nb) at))
+           (pb2 (fx* 2 (p/rt-qd-panel-block-bytes (d/gemmjob-fmt j)))))
+      (if (fx= n 0) acc
+        (let ((w (load-bytes x (+ (d/gemmjob-weights j) (fx* pb2 cell)) (fx* pb2 n)))
+              (s (load-bytes x (+ (d/gemmjob-scales j) (fx* 64 cell)) (fx* 64 n))))
+          (tile-blocks x j pair row0 mr (fx+ at n) (tile-window x j row0 0 mr at n w s acc))))))
+  ;; Stores rows i to mr of a tile, without the padding columns.
+  (def- (store-tile a !e :where (d/QdDriver a !e)) ((x a) (j d/GemmJob) (row0 i64) (c0 i64) (nc i64) (i i64) (mr i64) (acc f64-vec)) -> nil !e
+    (if (fx= i mr) nil
+      (let ()
+        (d/qd-write x (+ (d/gemmjob-out j) (fx* 4 (fx+ (fx* (fx+ row0 i) (d/gemmjob-n j)) c0))) (b/acc-bytes acc (fx* 32 i) nc))
+        (store-tile x j row0 c0 nc (fx+ i 1) mr acc))))
+  ;; rt_qd_gemm_units: tiles u to end. A tile is 16 rows by one panel pair, and rows vary fastest.
+  (def (rt-qd-gemm-units a !e :where (d/QdDriver a !e)) ((x a) (j d/GemmJob) (u i64) (end i64)) -> nil !e
+    (if (fx>= u end) nil
+      (let* ((rt (d/gemmjob-rtiles j)) (pair (fx/ u rt)) (row0 (fx* 16 (fxmod u rt))) (c0 (fx* 32 pair))
+             (mr (p/small (p/low 16 (fx- (d/gemmjob-m j) row0)))) (nc (p/small (p/low 32 (fx- (d/gemmjob-n j) c0)))))
+        (store-tile x j row0 c0 nc 0 mr (tile-blocks x j pair row0 mr 0 (f64-vec-make (fx* 32 mr) 0.0)))
+        (rt-qd-gemm-units x j (fx+ u 1) end))))
+  ;; Claims chunks of tiles until none is left.
+  (def- (gemm-lane a !e :where (d/QdDriver a !e)) ((x a) (j d/GemmJob)) -> i64 !e
+    (let* ((units (fx* (d/gemmjob-pairs j) (d/gemmjob-rtiles j))) (u (d/qd-claim x (d/gemmjob-chunk j))))
+      (if (fx>= u units) 0
+        (let ()
+          (rt-qd-gemm-units x j u (p/small (p/low units (fx+ u (d/gemmjob-chunk j)))))
+          (gemm-lane x j)))))
+
+  ;; ---- rt_qd_dequant_row ----
+
+  ;; Blocks at to nb of packed row row, written as floats at out. The addresses may be tagged, so each is made unsigned first.
+  (def (rt-qd-dequant-row a !e :where (d/QdDriver a !e)) ((x a) (f i64) (qw int) (sc int) (nb i64) (row i64) (at i64) (out int)) -> nil !e
+    (if (fx= at nb) nil
+      (let* ((panel (fxshr row 4)) (r (fxand row 15)) (pb (p/rt-qd-panel-block-bytes f))
+             (cell (fx+ (fx* 2 (fx+ (fx* (fxshr panel 1) nb) at)) (fxand panel 1)))
+             (scale (u8-vec-u16-at (load-bytes x (+ (d/address sc) (fx+ (fx* 32 cell) (fx* 2 r))) 2) 0)))
+        (d/qd-write x (+ (d/address out) (fx* 128 at))
+          (b/dequant-weights f (load-bytes x (+ (d/address qw) (fx+ (fx* pb cell) (fx* 4 r))) (fx- pb 60)) scale))
+        (rt-qd-dequant-row x f qw sc nb row (fx+ at 1) out))))
+
+  ;; ---- lanes ----
+
+  ;; Body of rt_pool_run: runs lane tid of nt and returns its flags.
+  (def (run-lane a !e :where (d/QdDriver a !e)) ((x a) (job d/Job) (tid i64) (nt i64)) -> i64 !e
+    (match job
+      ((d/Quant j) (quant-rows x j (first-item (d/quantjob-m j) tid nt) (first-item (d/quantjob-m j) (fx+ tid 1) nt) 0))
+      ((d/Gemm j) (gemm-lane x j))
+      ((d/Pack j) (pack-panels x j (first-item (d/packjob-np j) tid nt) (first-item (d/packjob-np j) (fx+ tid 1) nt) 0 0))
+      ((d/Quantize j) (quantize-rows x j (first-item (d/quantizejob-n j) tid nt) (first-item (d/quantizejob-n j) (fx+ tid 1) nt) 0))))
+  ;; Runs lanes tid to nt in order on the calling thread, for a driver without a pool.
+  (def (run-serial a !e :where (d/QdDriver a !e)) ((x a) (job d/Job) (tid i64) (nt i64) (flags i64)) -> i64 !e
+    (if (fx= tid nt) flags (run-serial x job (fx+ tid 1) nt (fxor flags (run-lane x job tid nt))))))

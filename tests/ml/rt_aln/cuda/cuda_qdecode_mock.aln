@@ -1,0 +1,340 @@
+;;; Strict handle-typed mock of the qdecode driver trait. It writes the same tape as the C oracle fixtures.
+;;;
+;;; Host memory is a set of regions 4 GiB apart in the upper half of the address space. The mock hands out every other address as
+;;; a negative i64, as tagged ARM64 pointers may arrive, and takes back only unsigned ones. It raises on an unknown handle, a read
+;;; or write outside one live region, a second free, a use after free, a write to a source, a negative scratch address, a job whose
+;;; output overlaps one of its inputs and any other broken contract.
+(module cuda_qdecode_mock
+  (import qdecode_driver :as d)
+  (import qdecode_worker :as w)
+  (export Mock new-mock ask reset! config! note! add-region! add-slot! edit-slot! region-bytes region-size tape live-regions calls
+          writes-tile? reads-tile? fnv hex64 region-base session-set!)
+
+  ;; The mock is the address of the actor that holds its state.
+  (struct Mock (pid any))
+  ;; Memory region: size in bytes, contents, liveness, and whether the runtime may write it.
+  (struct Region (size i64) (data u8-vec) (live bool) (writable bool))
+
+  ;; ---- digests ----
+
+  ;; FNV-1a over bytes i to n. The hash is held as two 32-bit halves.
+  (def- fnv-loop ((v u8-vec) (i i64) (n i64) (hi i64) (lo i64)) -> str
+    (if (fx= i n) (cat (hex32 hi 28 "") (hex32 lo 28 ""))
+      (let* ((x (fxxor lo (u8-vec-ref v i))) (p (fx* x 435)))
+        (fnv-loop v (fx+ i 1) n (fxand (fx+ (fx+ (fx* hi 435) (fxshr p 32)) (fxshl x 8)) 4294967295) (fxand p 4294967295)))))
+  ;; Hexadecimal digits of a 32-bit word from bit sh down.
+  (def- hex32 ((v i64) (sh i64) (acc str)) -> str
+    (if (fx< sh 0) acc (let ((k (fxand (fxshr v sh) 15))) (hex32 v (fx- sh 4) (cat acc (sub "0123456789abcdef" k (fx+ k 1)))))))
+  ;; FNV-1a digest of a byte vector.
+  (def fnv ((v u8-vec)) -> str (fnv-loop v 0 (u8-vec-len v) 3421674724 2216829733))
+  ;; Sixteen zero digits stand for a missing digest.
+  (def hex64 () -> str "0000000000000000")
+
+  ;; ---- state ----
+
+  ;; First address of region id.
+  (def region-base ((id i64)) -> int (+ 18446603336221196288 (* id 4294967296)))
+  ;; Address of region id as the driver reports it: every other one as a negative i64.
+  (def- reported ((id i64)) -> int (if (fx= (fxand id 1) 1) (- (region-base id) 18446744073709551616) (region-base id)))
+  ;; Fresh state with a configuration. Region ids start at 1, as in the oracle.
+  (def- fresh ((cfg any)) -> any (map 'cfg cfg 'regions (map) 'slots (map) 'next 1 'tape nil 'writes (map) 'reads (map) 'calls 0 'claim 0 'fstats 0 'preads 0
+                                      'cap 0 'scratch 0 'istft 0 'tier (get-or cfg 'cached 0)))
+  ;; Configured value of a fault or limit.
+  (def- cfg ((st any) (key sym) (default any)) -> any (get-or (get-or st 'cfg (map)) key default))
+  ;; Appends a tape entry.
+  (def- log ((st any) (line str)) -> any (put st 'tape (cons line (get-or st 'tape nil))))
+  ;; Reply that makes the caller raise.
+  (def- broken ((st any) (what str)) -> any (cons st (cons 'broken what)))
+  ;; Narrows a size that fits in a region.
+  (def- fit ((n int)) -> i64 (if (fixnump n) n (error "size too large")))
+  ;; n bytes of the pattern that marks memory nobody has written.
+  (def- blank ((n i64)) -> u8-vec (u8-vec-make n 165))
+  ;; Adds a region and returns (state . id).
+  (def- add ((st any) (data u8-vec) (size i64) (writable bool)) -> any
+    (let ((id (get-or st 'next 1)))
+      (cons (put (put st 'next (+ id 1)) 'regions (put (get-or st 'regions (map)) id (make-region size data t writable))) id)))
+  ;; Region id and offset of an unsigned address, or nil.
+  (def- locate ((st any) (addr int) (n int)) -> any
+    (let* ((rel (- addr 18446603336221196288)) (id (/ rel 4294967296)) (off (mod rel 4294967296)) (r (if (< rel 0) nil (get-or (get-or st 'regions (map)) id nil))))
+      (if (and r (region-live r) (>= n 0) (<= (+ off n) (region-size r))) (vec id off r) nil)))
+  ;; Tape name of a region address.
+  (def- name ((st any) (addr int)) -> str
+    (let ((h (locate st addr 0))) (cond ((null h) (cat "BAD" (str addr))) ((= (at h 1) 0) (cat "R" (str (at h 0)))) (t (cat "R" (str (at h 0)) "+" (str (at h 1)))))))
+  ;; Records one access in a per-region list.
+  (def- touch ((st any) (kind sym) (id i64) (off int) (n int)) -> any
+    (let ((m (get-or st kind (map)))) (put st kind (put m id (cons (cons off n) (get-or m id nil))))))
+  ;; Ends the life of a region.
+  (def- kill ((st any) (id i64)) -> any
+    (let ((rs (get-or st 'regions (map)))) (put st 'regions (put rs id (region-with-live (get-or rs id nil) nil)))))
+  ;; Replaces bytes of a region.
+  (def- store ((st any) (id i64) (off i64) (data u8-vec)) -> any
+    (let* ((rs (get-or st 'regions (map))) (r (get-or rs id nil)))
+      (put st 'regions (put rs id (region-with-data r (u8-vec-copy (region-data r) off data 0 (u8-vec-len data)))))))
+
+  ;; ---- memory calls ----
+
+  ;; Copies a range out. A guarded mapping may be configured to fault from one of its bytes on.
+  (def- do-read ((st any) (a any)) -> any
+    (let ((h (locate st (at a 0) (at a 1))) (n (at a 1)))
+      (cond
+        ((null h) (broken st (cat "read of " (str n) " bytes outside live memory at " (str (at a 0)))))
+        ((and (= (at h 0) (get-or st 'mapping 0)) (> (+ (at h 1) n) (cfg st 'fault-from 4294967296))) (cons st nil))
+        (t (cons (touch st 'reads (at h 0) (at h 1) n)
+                 (u8-vec-copy (u8-vec-make n 0) 0 (region-data (at h 2)) (at h 1) n))))))
+  ;; Copies bytes in. Sources and mappings are read-only.
+  (def- do-write ((st any) (addr int) (data u8-vec)) -> any
+    (let ((h (locate st addr (u8-vec-len data))))
+      (cond
+        ((null h) (broken st (cat "write of " (str (u8-vec-len data)) " bytes outside live memory at " (str addr))))
+        ((not (region-writable (at h 2))) (broken st (cat "write to source R" (str (at h 0)))))
+        (t (cons (store (touch st 'writes (at h 0) (at h 1) (u8-vec-len data)) (at h 0) (at h 1) data) nil)))))
+  ;; Publishes n bytes from one region to another.
+  (def- do-memcpy ((st any) (a any)) -> any
+    (let ((s (locate st (at a 1) (at a 2))))
+      (if (or (null s) (null (locate st (at a 0) (at a 2)))) (broken st "memcpy outside live memory")
+        (let ((r (do-write st (at a 0) (u8-vec-copy (u8-vec-make (at a 2) 0) 0 (region-data (at s 2)) (at s 1) (at a 2)))))
+          (cons (log (car r) (cat "memcpy(" (name st (at a 0)) "," (name st (at a 1)) "," (str (at a 2)) ")")) (cdr r))))))
+  ;; Allocation by malloc or posix_memalign. what is its tape name.
+  (def- do-heap ((st any) (what str) (n int) (fail bool)) -> any
+    (if fail (cons (log st (cat what "=!")) 0)
+      (let ((r (add st (blank (fit n)) (fit n) t))) (cons (log (car r) (cat what "=R" (str (cdr r)))) (reported (cdr r))))))
+  ;; Free of a null or a live whole region.
+  (def- do-free ((st any) (addr int)) -> any
+    (let ((h (locate st addr 0)))
+      (cond
+        ((= addr 0) (cons (log st "free(0)") nil))
+        ((or (null h) (not (= (at h 1) 0))) (broken st (cat "free of a dead or unknown address " (str addr))))
+        (t (cons (kill (log st (cat "free(" (name st addr) ")")) (at h 0)) nil)))))
+
+  ;; ---- slot, pool and file calls ----
+
+  ;; Allocates a slot over a fresh region with the runtime's own limits and messages.
+  (def- do-alloc ((st any) (dt i64) (n int)) -> any
+    (let* ((size (* n (case dt ((0 2 3) 4) ((1 4 5) 8) ((6 9) 1) ((7 8) 2) (else 0)))) (line (cat "alloc(" (str dt) "," (str n) ")=")))
+      (cond
+        ((cfg st 'no-slot nil) (cons (log st (cat line "!")) "host allocation failed"))
+        ((> size 68719476736) (cons (log st (cat line "!")) "buffer byte size exceeds limit"))
+        (t (let* ((r (add st (blank (fit size)) (fit size) t)) (id (cdr r))
+                  (slot (d/make-slot (cfg st 'bad-handle (+ 100 id)) dt n nil nil nil nil (cfg st 'bad-host (reported id)))))
+             (cons (put (log (car r) (cat line "R" (str id))) 'slots (put (get-or (car r) 'slots (map)) (+ 100 id) slot)) slot))))))
+  ;; Releases a slot and its region.
+  (def- do-free-slot ((st any) (h int)) -> any
+    (let ((s (get-or (get-or st 'slots (map)) h nil)))
+      (if (null s) (broken st (cat "free of unknown slot " (str h)))
+        (cons (kill (put (log st (cat "freeslot(R" (str (- h 100)) ")")) 'slots (del (get-or st 'slots (map)) h)) (fit (- h 100))) nil))))
+  ;; Metadata of the open file. The second call may see another file state.
+  (def- do-fstat ((st any) (fd i64)) -> any
+    (let* ((k (get-or st 'fstats 0)) (s1 (put st 'fstats (+ k 1))) (regular (not (cfg st (if (= k 0) 'fifo 'fifo-after) nil)))
+           (size (if (= k 0) (cfg st 'size 0) (cfg st 'size-after (cfg st 'size 0)))))
+      (cond
+        ((not (= fd 7)) (broken st "fstat of a closed descriptor"))
+        ((cfg st (if (= k 0) 'no-stat 'no-stat-after) nil) (cons (log s1 "fstat(7)=!") nil))
+        (t (cons (log s1 (cat "fstat(7)=" (if regular "1" "0") "," (str size))) (d/make-filestat regular size))))))
+  ;; Maps a page-aligned part of the file.
+  (def- do-mmap ((st any) (a any)) -> any
+    (let* ((n (at a 0)) (off (at a 2)) (line (cat "mmap(" (str n) "," (str (at a 1)) "," (str off) ")=")))
+      (cond
+        ((or (not (= (mod off 4096) 0)) (not (= (at a 1) 7))) (broken st "bad mmap arguments"))
+        ((cfg st 'no-map nil) (cons (log st (cat line "!")) 0))
+        (t (let ((r (add st (u8-vec-copy (u8-vec-make n 0) 0 (cfg st 'file nil) off n) n nil)))
+             (cons (put (log (car r) (cat line "R" (str (cdr r)))) 'mapping (cdr r)) (reported (cdr r))))))))
+  ;; Unmaps exactly one whole mapping.
+  (def- do-munmap ((st any) (addr int) (n int)) -> any
+    (let ((h (locate st addr n)))
+      (if (or (null h) (not (= (at h 0) (get-or st 'mapping 0))) (not (= (region-size (at h 2)) n))) (broken st "bad munmap")
+        (cons (kill (log st (cat "munmap(" (name st addr) "," (str n) ")")) (at h 0)) nil))))
+  ;; Bytes that call k of pread returns for a request of n bytes.
+  (def- pread-count ((mode i64) (k i64) (n i64)) -> i64
+    (case mode
+      ((1) (cond ((= k 0) -4) ((> n 100) 100) (t n))) ((2) (if (= k 0) (- n 1) 0)) ((3) -5) ((4) (+ n 1)) (else n)))
+  ;; Reads the file into memory.
+  (def- do-pread ((st any) (a any)) -> any
+    (let* ((k (get-or st 'preads 0)) (addr (at a 1)) (n (at a 2)) (off (at a 3)) (rc (pread-count (cfg st 'pread 0) k n)) (h (locate st addr n))
+           (id (if h (at h 0) 0)) (at-off (if h (at h 1) 0))
+           (s1 (log (put st 'preads (+ k 1)) (cat "pread(" (str (at a 0)) ",R" (str id) "+" (str at-off) "," (str n) "," (str off) ")=" (str rc)))))
+      (cond
+        ((or (null h) (not (= (at a 0) 7))) (broken st "bad pread arguments"))
+        ((or (<= rc 0) (> rc n)) (cons s1 rc))
+        (t (cons (store (touch s1 'writes id at-off rc) id at-off (u8-vec-copy (u8-vec-make rc 0) 0 (cfg st 'file nil) off rc)) rc)))))
+  ;; Answer of the path guard for the oracle's fixed path names.
+  (def- do-resolve ((st any) (path str)) -> any
+    (let ((s1 (log st (cat "resolve(" path ",0)"))))
+      (cons s1
+        (cond ((equal path "../x") (d/PathError "ERR_INVALID_ARG" "policy text")) ((equal path "/tmp/io") (d/PathError "ERR_IO" "walk text"))
+              ((equal path "/tmp/nomsg") (d/PathError nil nil)) (t (d/PathRef 9))))))
+  ;; True when any (address . bytes) range of outs shares a byte with one of ins. It does not use the runtime's own check.
+  (def- clash? ((outs (list any)) (ins (list any)) (all (list any))) -> bool
+    (cond
+      ((null outs) nil)
+      ((null ins) (clash? (cdr outs) all all))
+      (t (let* ((a (car (car outs))) (b (car (car ins))) (lo (if (> a b) a b)) (ae (+ a (cdr (car outs)))) (be (+ b (cdr (car ins)))))
+           (or (< lo (if (< ae be) ae be)) (clash? outs (cdr ins) all))))))
+  ;; Ranges that a job writes and ranges that it reads, as (outputs . inputs). An output of address 0 is skipped.
+  (def- job-ranges ((job d/Job)) -> any
+    (match job
+      ((d/Quant j)
+       (let ((cells (* 4 (d/quantjob-m j) (d/quantjob-nb j))))
+         (cons (list (cons (d/quantjob-qa j) (* 8 cells)) (cons (d/quantjob-da j) cells) (cons (d/quantjob-corr j) cells))
+               (list (cons (d/quantjob-x j) (* 32 cells))))))
+      ((d/Gemm j)
+       (let ((cells (* 4 (d/gemmjob-m j) (d/gemmjob-nb j))) (blocks (* 2 (d/gemmjob-pairs j) (d/gemmjob-nb j))))
+         (cons (list (cons (d/gemmjob-out j) (* 4 (d/gemmjob-m j) (d/gemmjob-n j))))
+               (list (cons (d/gemmjob-qa j) (* 8 cells)) (cons (d/gemmjob-da j) cells) (cons (d/gemmjob-corr j) cells)
+                     (cons (d/gemmjob-weights j) (* blocks (if (= (d/gemmjob-fmt j) 1) 512 256))) (cons (d/gemmjob-scales j) (* 32 blocks))))))
+      ((d/Pack j)
+       (let ((blocks (* (d/packjob-np j) (d/packjob-nb j))) (w (d/packjob-w j)) (s (d/packjob-s j)))
+         (cons (list (cons w (if (= w 0) 0 (* blocks (if (= (d/packjob-fmt j) 1) 512 256)))) (cons s (if (= s 0) 0 (* 32 blocks))))
+               (list (cons (d/packjob-raw j) (* (d/packjob-n j) (d/packjob-nb j) (if (= (d/packjob-fmt j) 1) 34 18)))))))
+      ((d/Quantize j)
+       (let ((blocks (* (d/quantizejob-n j) (d/quantizejob-nb j))))
+         (cons (list (cons (d/quantizejob-raw j) (* blocks (if (= (d/quantizejob-fmt j) 1) 34 18)))) (list (cons (d/quantizejob-src j) (* 128 blocks))))))))
+  ;; Starts a job: the claim counter restarts, and the reply is the pool size.
+  (def- do-run ((st any) (job d/Job)) -> any
+    (let ((n (d/job-name job)) (rs (job-ranges job)))
+      (if (clash? (car rs) (cdr rs) (cdr rs)) (broken st (cat (sub n 6 (- (len n) 7)) " output overlaps a live input"))
+        (cons (put (put (log st (cat "run(" (sub n 6 (- (len n) 7)) "," (str (d/job-threads job)) ")")) 'claim 0) 'job job) (cfg st 'threads 8)))))
+  ;; Records the scratch buffer, unless it is configured to refuse a new one.
+  (def- do-set-scratch ((st any) (addr int) (cap int)) -> any
+    (cond
+      ((< addr 0) (broken st (cat "set-scratch of the negative address " (str addr))))
+      ((and (cfg st 'no-record nil) (not (= addr 0))) (cons st nil))
+      (t (cons (put (put st 'scratch addr) 'cap cap) t))))
+
+  ;; One driver call.
+  (def- driver-call ((st any) (op sym) (a any)) -> any
+    (case op
+      (state (cons st (d/make-session (cfg st 'cuda nil) (get-or st 'scratch 0) (get-or st 'cap 0) (get-or st 'istft 0))))
+      (slot (cons st (get-or (get-or st 'slots (map)) a nil)))
+      (alloc (do-alloc st (at a 0) (at a 1)))
+      (free-slot (do-free-slot st a))
+      (huge (cons (log st (cat "huge(" (name st (at a 0)) "," (str (at a 1)) ")")) nil))
+      (pool-init (cons (log st (cat "poolinit=" (str (cfg st 'threads 8)))) (cfg st 'threads 8)))
+      (run (do-run st a))
+      (claim (let ((v (get-or st 'claim 0))) (cons (put (log st (cat "claim(" (str a) ")=" (str v))) 'claim (+ v a)) v)))
+      (read (do-read st a))
+      (write (do-write st (at a 0) (at a 1)))
+      (memcpy (do-memcpy st a))
+      (memalign (do-heap st (cat "memalign(" (str (at a 0)) "," (str (at a 1)) ")") (at a 1) (cfg st 'no-align nil)))
+      (malloc (do-heap st (cat "malloc(" (str a) ")") a (cfg st 'no-malloc nil)))
+      (free (do-free st a))
+      (set-scratch (do-set-scratch st (at a 0) (at a 1)))
+      (clear-istft (cons (put st 'istft 0) nil))
+      (best-tier (cons st (cfg st 'best 2)))
+      (cached-tier (cons st (get-or st 'tier 0)))
+      (cache-tier (cons (put st 'tier a) nil))
+      (env (cons (log st (cat "env(" a ")")) (cfg st 'env nil)))
+      (page-size (cons (log st "pagesize") (cfg st 'page 4096)))
+      (resolve (do-resolve st a))
+      (open (cons (log st (if (cfg st 'no-open nil) "open=!" "open=7")) (if (cfg st 'no-open nil) -1 7)))
+      (release (if (= a 9) (cons (log st "release") nil) (broken st "release of an unknown path reference")))
+      (fstat (do-fstat st a))
+      (close (if (= a 7) (cons (log st "close(7)") nil) (broken st "close of an unknown descriptor")))
+      (mmap (do-mmap st a))
+      (munmap (do-munmap st (at a 0) (at a 1)))
+      (sigbus (cons (log st (if (cfg st 'no-guard nil) "sigbus=0" "sigbus=1")) (not (cfg st 'no-guard nil))))
+      (pread (do-pread st a))
+      (else (broken st "unknown driver call"))))
+
+  ;; Serves driver calls and test controls. An error in the mock itself goes to the caller too, so that it cannot hang a test.
+  (def- loop ((st any)) -> any (!actors !try)
+    (let* ((m (recv)) (from (car m)) (op (cadr m)) (a (nth 2 m)))
+      (case op
+        (reset (send from nil) (loop (fresh a)))
+        (config (send from nil) (loop (put st 'cfg (put (get-or st 'cfg (map)) (car a) (cdr a)))))
+        (field (send from (get-or st a nil)) (loop st))
+        (set-field (send from nil) (loop (put st (car a) (cdr a))))
+        (note (send from nil) (loop (log st a)))
+        (region (let ((r (add st (at a 0) (at a 1) (at a 2)))) (send from (cdr r)) (loop (car r))))
+        (region-of (send from (get-or (get-or st 'regions (map)) a nil)) (loop st))
+        (put-slot (send from nil) (loop (put st 'slots (put (get-or st 'slots (map)) (d/slot-handle a) a))))
+        (stop (send from nil))
+        (else
+          (let* ((s1 (put st 'calls (+ 1 (get-or st 'calls 0)))) (tr (xa-try (lambda () (driver-call s1 op a)))) (r (if (eq (at tr 0) 'ok) (at tr 1) (broken s1 (str (at tr 1))))))
+            (send from (cdr r)) (loop (car r)))))))
+
+  ;; Sends one request and waits. A broken contract raises here, in the caller.
+  (def ask ((m Mock) (op sym) (a any)) -> any (!actors !net)
+    (let ((_s (send (mock-pid m) (list (self) op a))) (r (recv)))
+      (if (and (pairp r) (eq (car r) 'broken)) (error (cat "[FAIL] mock: " (cdr r))) r)))
+
+  ;; The trait forwards each call. Lanes run one after another in the caller.
+  (impl (d/QdDriver Mock (!actors !net))
+    (def qd-state ((x Mock)) -> d/Session (!actors !net) (ask x 'state nil))
+    (def qd-slot ((x Mock) (handle int)) -> (? d/Slot) (!actors !net) (ask x 'slot handle))
+    (def qd-alloc-slot ((x Mock) (dtype i64) (numel int)) -> (or d/Slot str) (!actors !net) (ask x 'alloc (vec dtype numel)))
+    (def qd-free-slot ((x Mock) (handle int)) -> nil (!actors !net) (ask x 'free-slot handle))
+    (def qd-hugepage ((x Mock) (addr int) (bytes int)) -> nil (!actors !net) (ask x 'huge (vec addr bytes)))
+    (def qd-pool-init ((x Mock)) -> i64 (!actors !net) (ask x 'pool-init nil))
+    (def qd-pool-run ((x Mock) (job d/Job)) -> i64 (!actors !net)
+      (w/run-serial x job 0 (d/lane-count (d/job-threads job) (ask x 'run job)) 0))
+    (def qd-claim ((x Mock) (count i64)) -> i64 (!actors !net) (ask x 'claim count))
+    (def qd-read ((x Mock) (addr int) (bytes i64)) -> (? u8-vec) (!actors !net) (ask x 'read (vec addr bytes)))
+    (def qd-write ((x Mock) (addr int) (data u8-vec)) -> nil (!actors !net) (ask x 'write (vec addr data)))
+    (def qd-memcpy ((x Mock) (dst int) (src int) (bytes int)) -> nil (!actors !net) (ask x 'memcpy (vec dst src bytes)))
+    (def qd-memalign ((x Mock) (align i64) (bytes int)) -> int (!actors !net) (ask x 'memalign (vec align bytes)))
+    (def qd-malloc ((x Mock) (bytes int)) -> int (!actors !net) (ask x 'malloc bytes))
+    (def qd-free ((x Mock) (addr int)) -> nil (!actors !net) (ask x 'free addr))
+    (def qd-set-scratch ((x Mock) (addr int) (cap int)) -> bool (!actors !net) (ask x 'set-scratch (vec addr cap)))
+    (def qd-clear-istft ((x Mock)) -> nil (!actors !net) (ask x 'clear-istft nil))
+    (def qd-best-tier ((x Mock)) -> i64 (!actors !net) (ask x 'best-tier nil))
+    (def qd-cached-tier ((x Mock)) -> i64 (!actors !net) (ask x 'cached-tier nil))
+    (def qd-cache-tier ((x Mock) (tier i64)) -> nil (!actors !net) (ask x 'cache-tier tier))
+    (def qd-env ((x Mock) (name str)) -> (? str) (!actors !net) (ask x 'env name))
+    (def qd-page-size ((x Mock)) -> int (!actors !net) (ask x 'page-size nil))
+    (def qd-resolve ((x Mock) (path str)) -> d/Resolved (!actors !net) (ask x 'resolve path))
+    (def qd-open-read ((x Mock) (ref int)) -> i64 (!actors !net) (ask x 'open ref))
+    (def qd-release ((x Mock) (ref int)) -> nil (!actors !net) (ask x 'release ref))
+    (def qd-fstat ((x Mock) (fd i64)) -> (? d/FileStat) (!actors !net) (ask x 'fstat fd))
+    (def qd-close ((x Mock) (fd i64)) -> nil (!actors !net) (ask x 'close fd))
+    (def qd-mmap ((x Mock) (bytes int) (fd i64) (offset int)) -> int (!actors !net) (ask x 'mmap (vec bytes fd offset)))
+    (def qd-munmap ((x Mock) (addr int) (bytes int)) -> nil (!actors !net) (ask x 'munmap (vec addr bytes)))
+    (def qd-sigbus-init ((x Mock)) -> bool (!actors !net) (ask x 'sigbus nil))
+    (def qd-pread ((x Mock) (fd i64) (addr int) (bytes int) (offset int)) -> int (!actors !net) (ask x 'pread (vec fd addr bytes offset))))
+
+  ;; ---- controls ----
+
+  ;; Starts a mock.
+  (def new-mock () -> Mock (!actors !try) (make-mock (spawn loop (list (fresh (map))))))
+  ;; Forgets everything and installs a configuration.
+  (def reset! ((m Mock) (cfg any)) -> nil (!actors !net) (ask m 'reset cfg))
+  ;; Changes one configured fault or limit.
+  (def config! ((m Mock) (key sym) (v any)) -> nil (!actors !net) (ask m 'config (cons key v)))
+  ;; Adds a line of the test's own to the tape.
+  (def note! ((m Mock) (line str)) -> nil (!actors !net) (ask m 'note line))
+  ;; Adds a region and returns its id.
+  (def add-region! ((m Mock) (data u8-vec) (writable bool)) -> i64 (!actors !net) (ask m 'region (vec data (u8-vec-len data) writable)))
+  ;; Adds a slot over a new region, or over no memory for nil data. Returns its handle.
+  (def add-slot! ((m Mock) (dt i64) (n int) (data (? u8-vec)) (writable bool)) -> int (!actors !net)
+    (let* ((id (ask m 'region (vec (if (null data) (u8-vec-make 0 0) data) (if (null data) 0 (u8-vec-len data)) writable))) (h (+ 100 id)))
+      (ask m 'put-slot (d/make-slot h dt n nil nil nil nil (if (null data) 0 (reported id))))
+      h))
+  ;; Replaces the slot of a handle by f of it.
+  (def edit-slot! ((m Mock) (h int) (f (fn (d/Slot) d/Slot))) -> int (!actors !net)
+    (let () (ask m 'put-slot (f (ask m 'slot h))) h))
+  ;; Contents of a region.
+  (def region-bytes ((m Mock) (id i64)) -> u8-vec (!actors !net) (region-data (ask m 'region-of id)))
+  ;; Tape so far, in order, or - when it is empty.
+  (def tape ((m Mock)) -> str (!actors !net) (let ((l (ask m 'field 'tape))) (if (null l) "-" (string-join (reverse l) " "))))
+  ;; Driver calls so far, including the ones that the tape leaves out.
+  (def calls ((m Mock)) -> i64 (!actors !net) (ask m 'field 'calls))
+  ;; Session fields for tests of the buffer lifetime: 'scratch, 'cap, 'istft or 'tier.
+  (def session-set! ((m Mock) (key sym) (v any)) -> nil (!actors !net) (ask m 'set-field (cons key v)))
+  ;; Ids of the live regions from id on.
+  (def- live-from ((m Mock) (id i64) (end i64)) -> (list i64) (!actors !net)
+    (cond
+      ((fx= id end) nil)
+      ((region-live (ask m 'region-of id))
+       (cons id (live-from m (fx+ id 1) end)))
+      (t (live-from m (fx+ id 1) end))))
+  ;; Ids of all live regions.
+  (def live-regions ((m Mock)) -> (list i64) (!actors !net) (live-from m 1 (ask m 'field 'next)))
+
+  ;; Adds one to every byte count that an access covers.
+  (def- mark ((xs (list any)) (ones u8-vec) (acc !u8-vec)) -> !u8-vec
+    (if (null xs) acc (mark (cdr xs) ones (u8-vec-byte-op 0 acc (car (car xs)) acc (car (car xs)) ones 0 (cdr (car xs))))))
+  ;; True when the accesses cover bytes [0, n) exactly times times each.
+  (def- tiles? ((xs (list any)) (n i64) (times i64)) -> bool (equal (mark xs (u8-vec-make n 1) (u8-vec-make n 0)) (u8-vec-make n times)))
+  ;; True when the writes to region id cover it once, without a gap or an overlap.
+  (def writes-tile? ((m Mock) (id i64)) -> bool (!actors !net) (tiles? (get-or (ask m 'field 'writes) id nil) (region-size (ask m 'region-of id)) 1))
+  ;; True when the reads of region id cover it exactly times times.
+  (def reads-tile? ((m Mock) (id i64) (times i64)) -> bool (!actors !net) (tiles? (get-or (ask m 'field 'reads) id nil) (region-size (ask m 'region-of id)) times)))

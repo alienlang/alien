@@ -1,0 +1,143 @@
+;;; Pure-Alien quantized-decode runtime core: FILE_READ and CPU_QD_PACK_FILE.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;; Every exit releases the descriptor, the mapping, the staging buffer and the unpublished output exactly once, in the native
+;;; order. A file pack changes the caller's scale tensor only after the whole source was read and checked.
+(module qdecode_file
+  (import qdecode_driver :as d)
+  (import qdecode_plan :as p)
+  (import qdecode_ops :as o)
+  (export rt-qd-op-file-read rt-qd-op-pack-file)
+
+  ;; Wire message of a path that resolves but does not open.
+  (def- open-message () -> str "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+
+  ;; Checks the opened file and the range, and closes a file that fails. Returns (fd . window) or the error.
+  (def- (check-range a !e :where (d/QdDriver a !e)) ((x a) (fd i64) (off int) (n int) (page int) (op str)) -> any !e
+    (let* ((st (d/qd-fstat x fd)) (win (if (or (null st) (not (d/filestat-regular st))) nil (p/plan-window off n (d/filestat-size st) page))))
+      (if (null win) (let () (d/qd-close x fd) (d/rt-qd-err "BAD_ARGS" op)) (cons fd win))))
+  ;; rt_qd_open_reg_range: resolves path under the path guard and opens a regular file that holds [off, off + n).
+  (def- (open-range a !e :where (d/QdDriver a !e)) ((x a) (path str) (off int) (n int) (page int) (op str)) -> any !e
+    (match (d/qd-resolve x path)
+      ((d/PathError code msg) (d/rt-qd-err (if (equal code "ERR_IO") "IO_ERROR" "BAD_ARGS") (if (null msg) op msg)))
+      ((d/PathRef ref)
+       (let ((fd (d/qd-open-read x ref)))
+         (d/qd-release x ref)
+         (if (fx< fd 0) (d/rt-qd-err "IO_ERROR" (open-message)) (check-range x fd off n page op))))))
+
+  ;; ---- FILE_READ ----
+
+  ;; Reads the rest of a range. Returns the bytes read: an interrupted call is repeated, and an error or end of file stops.
+  (def- (read-all a !e :where (d/QdDriver a !e)) ((x a) (fd i64) (addr int) (off int) (n int) (done int)) -> int !e
+    (if (= done n) done
+      (let ((rc (d/qd-pread x fd (+ addr done) (- n done) (+ off done))))
+        (cond
+          ((= rc -4) (read-all x fd addr off n done))
+          ((or (<= rc 0) (> rc (- n done))) done)
+          (t (read-all x fd addr off n (+ done rc)))))))
+  ;; Reads an opened range into a new slot.
+  (def- (file-read-run a !e :where (d/QdDriver a !e)) ((x a) (fd i64) (dt i64) (numel int) (off int) (n int)) -> d/QdResult !e
+    (let ((out (o/alloc-output x dt numel nil)))
+      (if (pairp out)
+        (let* ((h (car out)) (done (read-all x fd (cdr out) off n 0)))
+          (d/qd-close x fd)
+          (if (= done n) (d/Done h) (let () (d/qd-free-slot x h) (d/rt-qd-err "IO_ERROR" "FILE_READ short read"))))
+        (let () (d/qd-close x fd) out))))
+  ;; rt_qd_op_file_read: numel elements of a file at a byte offset, as a new tensor.
+  (def (rt-qd-op-file-read a !e :where (d/QdDriver a !e)) ((x a) (path (? str)) (off int) (dtype (? str)) (numel int)) -> d/QdResult !e
+    (let* ((dt (p/parse-dtype dtype)) (n (* numel (p/dtype-bytes dt))))
+      (cond
+        ((d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "FILE_READ is CPU-only"))
+        ((or (null path) (not (p/valid-path? path)) (fx< dt 0) (< numel 1) (< off 0))
+         (d/rt-qd-err "BAD_ARGS" "FILE_READ needs a valid path, offset >= 0, dtype and numel >= 1"))
+        ((> n (p/slot-byte-limit)) (d/rt-qd-err "OVERFLOW" "FILE_READ size overflow or exceeds the slot limit"))
+        (t (let* (((name str) path) (r (open-range x name off n 4096 "FILE_READ range/path rejected")))
+             (if (pairp r) (file-read-run x (car r) dt numel off n) r))))))
+
+  ;; ---- CPU_QD_PACK_FILE ----
+
+  ;; Checked request of a file pack: the source range, its mapping and the destination of the scales.
+  (struct FilePack (fmt i64) (n i64) (heads i64) (plan p/Plan) (off int) (sc int) (fd i64) (map int) (win p/Window) (tmp int))
+  ;; Bytes of the scale tensor.
+  (def- scale-bytes ((q FilePack)) -> int (* 2 (p/plan-scales (filepack-plan q))))
+
+  ;; Unmaps and closes the source, then reports an error.
+  (def- (abandon-map a !e :where (d/QdDriver a !e)) ((x a) (q FilePack) (r d/QdResult)) -> d/QdResult !e
+    (let ()
+      (d/qd-munmap x (filepack-map q) (p/window-bytes (filepack-win q)))
+      (d/qd-close x (filepack-fd q))
+      r))
+  ;; Frees the staging buffer and the output, then reports an error.
+  (def- (abandon-output a !e :where (d/QdDriver a !e)) ((x a) (q FilePack) (h int) (code str) (msg str)) -> d/QdResult !e
+    (let ()
+      (d/qd-free x (filepack-tmp q))
+      (d/qd-free-slot x h)
+      (d/rt-qd-err code msg)))
+  ;; True when the file no longer holds the range. It is checked after the read, since a mapping cannot report truncation itself.
+  (def- (truncated? a !e :where (d/QdDriver a !e)) ((x a) (q FilePack)) -> bool !e
+    (let ((st (d/qd-fstat x (filepack-fd q))))
+      (or (null st) (not (d/filestat-regular st))
+          (null (p/plan-window (filepack-off q) (p/plan-raw (filepack-plan q)) (d/filestat-size st) 4096)))))
+  ;; Packs the mapping into the output and the staging buffer, then publishes the scales.
+  (def- (pack-mapped a !e :where (d/QdDriver a !e)) ((x a) (q FilePack) (h int) (w int)) -> d/QdResult !e
+    (let* ((pl (filepack-plan q)) (np (p/small (p/plan-np pl))) (nb (p/small (p/plan-nb pl))) (win (filepack-win q))
+           (flags (d/qd-pool-run x (d/Pack (d/make-packjob (p/small (p/plan-threads pl)) (filepack-fmt q) (+ (filepack-map q) (p/window-delta win))
+                                                           (filepack-n q) nb (filepack-heads q) np w (filepack-tmp q) t)))))
+      (d/qd-munmap x (filepack-map q) (p/window-bytes win))
+      (let ((short (truncated? x q)))
+        (d/qd-close x (filepack-fd q))
+        (cond
+          ((or short (fx>= flags 2)) (abandon-output x q h "IO_ERROR" "CPU_QD_PACK_FILE source truncated during read"))
+          ((fx= flags 1) (abandon-output x q h "NON_FINITE" "Inf or NaN fp16 scale in CPU_QD_PACK_FILE source"))
+          (t (let ()
+               (d/qd-memcpy x (filepack-sc q) (filepack-tmp q) (scale-bytes q))
+               (d/qd-free x (filepack-tmp q))
+               (d/Done h)))))))
+  ;; Memory that the weights must not overlap: the caller's scales, the mapping and the staging buffer.
+  (def- live-memory ((q FilePack)) -> (list d/Range)
+    (list (d/make-range (filepack-sc q) (scale-bytes q)) (d/make-range (filepack-map q) (p/window-bytes (filepack-win q)))
+          (d/make-range (filepack-tmp q) (scale-bytes q))))
+  ;; Allocates the output and arms the fault guard.
+  (def- (pack-output a !e :where (d/QdDriver a !e)) ((x a) (q FilePack)) -> d/QdResult !e
+    (let ((out (o/alloc-output x 9 (p/plan-weights (filepack-plan q)) (live-memory q))))
+      (if (pairp out)
+        (let* ((h (car out)) (w (cdr out)))
+          (d/qd-hugepage x w (p/plan-weights (filepack-plan q)))
+          (d/qd-hugepage x (filepack-sc q) (scale-bytes q))
+          (if (d/qd-sigbus-init x) (pack-mapped x q h w)
+            (abandon-map x q (abandon-output x q h "IO_ERROR" "SIGBUS guard install failed"))))
+        (let () (d/qd-free x (filepack-tmp q)) (abandon-map x q out)))))
+  ;; Maps the source and stages the scales outside the caller's tensor.
+  (def- (pack-map a !e :where (d/QdDriver a !e)) ((x a) (q FilePack)) -> d/QdResult !e
+    (let* ((win (filepack-win q)) (m (d/address (d/qd-mmap x (p/window-bytes win) (filepack-fd q) (p/window-offset win)))))
+      (if (= m 0) (let () (d/qd-close x (filepack-fd q)) (d/rt-qd-err "IO_ERROR" "CPU_QD_PACK_FILE mmap failed"))
+        (let* ((q1 (filepack-with-map q m)) (tmp (d/address (d/qd-malloc x (scale-bytes q)))))
+          (if (= tmp 0) (abandon-map x q1 (d/rt-qd-err "OOM" "CPU_QD_PACK_FILE scale staging buffer"))
+            (pack-output x (filepack-with-tmp q1 tmp)))))))
+
+  ;; Planned sizes against the scale slot, then the source file.
+  (def- (pack-file-shapes a !e :where (d/QdDriver a !e)) ((x a) (f i64) (path str) (off int) (n int) (k int) (heads int) (sc d/Slot)) -> d/QdResult !e
+    (let ((pl (p/plan-dims 3 f 1 n k heads 1 (p/slot-byte-limit))))
+      (cond
+        ((fixnump pl) (d/rt-qd-plan-err pl "CPU_QD_PACK_FILE invalid args/shape/overflow"))
+        ((not (= (d/slot-numel sc) (p/plan-scales pl))) (d/rt-qd-err "BAD_SHAPE" "CPU_QD_PACK_FILE scale slot numel mismatch"))
+        ((not (d/span? (d/slot-host sc) (* 2 (p/plan-scales pl)))) (d/rt-qd-err "BAD_HANDLE" "invalid host address range"))
+        (t (let* ((ps (d/qd-page-size x)) (page (if (> ps 0) ps 4096))
+                  (r (open-range x path off (p/plan-raw pl) page "CPU_QD_PACK_FILE range/path rejected")))
+             (if (pairp r)
+               (pack-map x (make-filepack f (p/small n) (p/small heads) pl off (d/address (d/slot-host sc)) (car r) 0 (cdr r) 0))
+               r))))))
+  ;; True for a host f16 slot that may be overwritten.
+  (def- writable-scales? ((s d/Slot)) -> bool
+    (and (= (d/slot-dtype s) 7) (not (d/slot-mmap s)) (not (d/slot-readonly s)) (not (d/slot-kv-pool s)) (not (= (d/slot-host s) 0))))
+  ;; rt_qd_op_pack_file: packs GGUF blocks at a file offset into a new weight tensor and the given scale tensor.
+  (def (rt-qd-op-pack-file a !e :where (d/QdDriver a !e))
+    ((x a) (fmt (? str)) (path (? str)) (off int) (n int) (k int) (heads int) (scales int)) -> d/QdResult !e
+    (let ((f (p/rt-qd-parse-fmt fmt)))
+      (if (d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "CPU_QD_PACK_FILE is CPU-only")
+        (let ((sc (o/lookup x scales)))
+          (cond
+            ((d/cuda-slot? sc) (d/rt-qd-err "UNSUPPORTED_BACKEND" "CPU_QD_PACK_FILE is CPU-only"))
+            ((or (null path) (< off 0) (not (p/valid-path? path)))
+             (d/rt-qd-err "BAD_ARGS" "CPU_QD_PACK_FILE needs valid path and offset >= 0"))
+            ((or (null sc) (not (writable-scales? sc))) (d/rt-qd-err "BAD_DTYPE" "CPU_QD_PACK_FILE scale slot must be writable f16"))
+            (t (let (((name str) path) ((slot d/Slot) sc)) (pack-file-shapes x f name off n k heads slot)))))))))

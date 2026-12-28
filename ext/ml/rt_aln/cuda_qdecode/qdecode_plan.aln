@@ -1,0 +1,123 @@
+;;; Pure-Alien quantized-decode runtime core: formats, checked sizes, file windows and argument validation.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;; Sizes are exact integers, so a product is compared with the signed 64-bit limit instead of being allowed to wrap.
+(module qdecode_plan
+  (export rt-qd-parse-fmt rt-qd-raw-block-bytes rt-qd-panel-block-bytes rt-qd-weight-bias rt-qd-alloc-panels
+          Plan plan-nb plan-np plan-raw plan-weights plan-scales plan-out plan-qa-bytes plan-nb-bytes plan-scratch
+          plan-pairs plan-rtiles plan-threads plan-chunk plan-dims
+          Window window-offset window-delta window-bytes plan-window valid-path? source-row
+          PackCtx make-packctx packctx-fmt packctx-n packctx-nb packctx-heads packctx-p0 packctx-p1 packctx-raw-len
+          packctx-w-len packctx-s-len pack-ctx pack-valid? dtype-bytes parse-dtype slot-byte-limit small low hi64)
+
+  ;; Largest signed 64-bit value.
+  (def hi64 () -> int 9223372036854775807)
+  ;; Largest tensor in bytes, 64 GiB.
+  (def slot-byte-limit () -> i64 68719476736)
+  ;; Smaller of two integers.
+  (def low ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Narrows a count that an earlier check bounded.
+  (def small ((x int)) -> i64 (if (fixnump x) x (error "QDECODE: size outside the validated range")))
+
+  ;; RtQdFmt of a wire name: 1 is Q8_0, 2 is Q4_0 and 0 is unknown.
+  (def rt-qd-parse-fmt ((s (? str))) -> i64
+    (cond ((null s) 0) ((equal s "ggml_q8_0") 1) ((equal s "ggml_q4_0") 2) (t 0)))
+  ;; Bytes of one GGUF block: a binary16 scale and 32 weights.
+  (def rt-qd-raw-block-bytes ((f i64)) -> i64 (if (fx= f 1) 34 18))
+  ;; Bytes of one packed block of 16 rows.
+  (def rt-qd-panel-block-bytes ((f i64)) -> i64 (if (fx= f 1) 512 256))
+  ;; Offset that packing adds to a signed weight.
+  (def rt-qd-weight-bias ((f i64)) -> i64 (if (fx= f 1) 128 8))
+  ;; Panels of 16 rows for n rows, rounded up to a pair.
+  (def rt-qd-alloc-panels ((n int)) -> int (if (< n 1) 0 (* 2 (/ (+ n 31) 32))))
+
+  ;; Checked sizes of one verb. qa-bytes, nb-bytes and scratch describe the activation buffer of QGEMM.
+  (struct Plan (nb int) (np int) (raw int) (weights int) (scales int) (out int) (qa-bytes int) (nb-bytes int) (scratch int)
+          (pairs int) (rtiles int) (threads int) (chunk int))
+
+  ;; True when a product does not fit in a signed 64-bit size.
+  (def- over? ((v int)) -> bool (> v (hi64)))
+  ;; Heads must divide the rows into even head widths. Zero heads means no permutation.
+  (def- heads-ok? ((n int) (heads int)) -> bool
+    (cond ((< heads 0) nil) ((= heads 0) t) (t (and (= (mod n heads) 0) (= (mod (/ n heads) 2) 0)))))
+  ;; Threads of a loop over n items that is worth splitting.
+  (def- split ((big bool) (n int)) -> int (if big (low n 16) 1))
+
+  ;; Quantization sizes: n * k floats in, n * k / 32 blocks out.
+  (def- plan-quantize ((f i64) (n int) (k int) (nb int) (np int)) -> any
+    (let ((nk (* n k)) (out (* n nb (rt-qd-raw-block-bytes f))))
+      (if (or (over? nk) (over? out)) 3 (make-plan nb np nk 0 0 out 0 0 0 0 0 (split (>= nk 65536) n) 0))))
+
+  ;; Pack sizes. A file pack also bounds its source and its weights by the tensor limit.
+  (def- plan-pack ((op i64) (f i64) (n int) (nb int) (np int) (wn int) (sn int) (weights bool) (maxb int)) -> any
+    (let ((raw (* n nb (rt-qd-raw-block-bytes f))))
+      (if (or (over? raw) (and (= op 3) (or (> raw maxb) (> wn maxb)))) 3
+        (make-plan nb np raw wn sn (if weights wn sn) 0 0 0 0 0 (split (>= (* np nb) 256) np) 0))))
+
+  ;; Product sizes: activation scratch in 64-byte units, then tiles of 32 columns by 16 rows. The output and the scratch bound
+  ;; every other product here.
+  (def- plan-gemm ((m int) (n int) (k int) (nb int) (np int) (wn int) (sn int) (pool int)) -> any
+    (let* ((mk (* m k)) (mn (* m n)) (mnb (* m nb)) (pairs (/ np 2)) (rtiles (/ (+ m 15) 16)) (units (* pairs rtiles))
+           (qa (* 64 (/ (+ mk 63) 64))) (nbb (* 64 (/ (+ (* 4 mnb) 63) 64))))
+      (if (or (over? mn) (over? (+ qa (* 2 nbb)))) 3
+        (let* ((nt (if (>= (* mn k) 1048576) (low units (if (> pool 1) pool 1)) 1)) (ch (/ units (* 4 nt))))
+          (make-plan nb np mk wn sn mn qa nbb (+ qa (* 2 nbb)) pairs rtiles nt (if (< ch 1) 1 ch))))))
+
+  ;; qd_as_plan_dims. op is 1 packed check, 2 pack, 3 file pack, 4 quantize or 5 product. extra selects weights for a pack and
+  ;; is the pool size for a product. Returns a Plan, or 1 for bad arguments, 2 for a bad shape and 3 for an overflow.
+  (def plan-dims ((op i64) (f i64) (m int) (n int) (k int) (heads int) (extra int) (maxb int)) -> any
+    (let* ((nb (/ k 32)) (np (rt-qd-alloc-panels n)) (nbp (* np nb)) (wn (* nbp (rt-qd-panel-block-bytes f))) (sn (* nbp 16)))
+      (cond
+        ((or (< op 1) (> op 5) (not (or (= f 1) (= f 2))) (and (= op 5) (< m 1))) 1)
+        ((or (< n 1) (< k 32) (not (= (mod k 32) 0))) 2)
+        ((and (or (= op 2) (= op 3)) (not (heads-ok? n heads))) 1)
+        ((= op 4) (plan-quantize f n k nb np))
+        ((over? wn) 3)
+        ((= op 1) (make-plan nb np 0 wn sn 0 0 0 0 0 0 0 0))
+        ((= op 5) (plan-gemm m n k nb np wn sn extra))
+        (t (plan-pack op f n nb np wn sn (not (= extra 0)) maxb)))))
+
+  ;; Page-aligned file window: offset is the map start and delta the first wanted byte in it.
+  (struct Window (offset int) (delta int) (bytes int))
+  ;; qd_as_plan_mmap_range. Returns nil unless [off, off + n) lies in the file.
+  (def plan-window ((off int) (n int) (size int) (page int)) -> (? Window)
+    (if (or (< off 0) (< n 0) (< size 0) (<= page 0) (> (+ off n) size)) nil
+      (let ((delta (mod off page))) (make-window (- off delta) delta (+ delta n)))))
+
+  ;; True from byte i on when no byte is a control character.
+  (def- printable? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 32) (not (fx= (byte s i) 127)) (printable? s (fx+ i 1)))))
+  ;; qd_as_validate_path: a present, non-empty path without control bytes.
+  (def valid-path? ((s (? str))) -> bool (if (null s) nil (and (fx> (len s) 0) (printable? s 0))))
+
+  ;; GGUF row that packed row r reads. Heads undo the llama.cpp RoPE order, which stores the halves of each head interleaved.
+  (def source-row ((r i64) (n i64) (heads i64)) -> i64
+    (if (fx= heads 0) r
+      (let* ((hd (fx/ n heads)) (half (fx/ hd 2)) (i (fxmod r hd)) (base (fx- r i)))
+        (if (fx>= i half) (fx+ base (fx+ (fx* 2 (fx- i half)) 1)) (fx+ base (fx* 2 i))))))
+
+  ;; RtQdPackCtx without its row cache: geometry, a panel range and the three buffer sizes in bytes.
+  (struct PackCtx (fmt i64) (n int) (nb int) (heads int) (p0 int) (p1 int) (raw-len int) (w-len int) (s-len int))
+  ;; Context whose buffers have exactly the planned sizes, as each native pack wrapper computes it.
+  (def pack-ctx ((f i64) (n i64) (nb i64) (heads i64) (p0 i64) (p1 i64)) -> PackCtx
+    (let ((cells (* (rt-qd-alloc-panels n) nb)))
+      (make-packctx f n nb heads p0 p1 (* n nb (rt-qd-raw-block-bytes f)) (* cells (rt-qd-panel-block-bytes f)) (* cells 32))))
+
+  ;; qd_pack_valid. An empty range needs no buffers. A split pair still needs the bytes of both of its panels.
+  (def pack-valid? ((c PackCtx) (weights bool) (scales bool)) -> bool
+    (let* ((f (packctx-fmt c)) (n (packctx-n c)) (nb (packctx-nb c)) (heads (packctx-heads c)) (p0 (packctx-p0 c)) (p1 (packctx-p1 c))
+           (raw (* n nb (rt-qd-raw-block-bytes f))) (cells (* nb 2 (/ (+ p1 1) 2)))
+           (w (* cells (rt-qd-panel-block-bytes f))) (s (* cells 32)))
+      (and (or (= f 1) (= f 2)) (> n 0) (<= n 9223372036854775776) (> nb 0) (>= p0 0) (>= p1 p0) (>= (packctx-raw-len c) 0) (heads-ok? n heads)
+           (<= p1 (rt-qd-alloc-panels n))
+           (or (= p0 p1)
+               (and (not (over? raw)) (>= (packctx-raw-len c) raw)
+                    (or (not weights) (and (not (over? w)) (>= (packctx-w-len c) w)))
+                    (or (not scales) (and (not (over? s)) (>= (packctx-s-len c) s))))))))
+
+  ;; Element bytes of a runtime dtype id.
+  (def dtype-bytes ((dt i64)) -> i64 (case dt ((0 2 3) 4) ((1 4 5) 8) ((6 9) 1) ((7 8) 2) (else 0)))
+  ;; Runtime dtype id of a wire name, or -1.
+  (def parse-dtype ((s (? str))) -> i64
+    (let ((hit (if (null s) nil (assoc s '(("f32" . 0) ("f64" . 1) ("i32" . 2) ("u32" . 3) ("i64" . 4) ("u64" . 5) ("bool" . 6)
+                                          ("f16" . 7) ("bf16" . 8) ("u8" . 9))))))
+      (if (null hit) -1 (cdr hit)))))
