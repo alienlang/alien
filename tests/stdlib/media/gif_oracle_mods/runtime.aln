@@ -1,0 +1,30 @@
+;;; Runtime support for the original test facade.
+
+(module gif_oracle_mods.runtime
+  (export run-oracle)
+  (import sh :as sh)
+  (import gif_oracle_mods.go_source :only (go-oracle-src))
+  (import gif_oracle_mods.checks :only (run-checks))
+
+  ;; Builds the temporary Go oracle once and runs the requested check scope.
+  (def run-oracle ((full bool)) -> str (!io !fs !exec)
+    (let* ((env-go (sh/getenv "ALIEN_GO_BIN"))
+           (go (cond
+                 ((and (stringp env-go) (fx> (len env-go) 0)) (if (sh/exec-p env-go) env-go nil))
+                 (t (sh/which "go")))))
+      (if (null go)
+        (progn (print "[SKIP] exp_gif_oracle: go not found") "GIF_ORACLE_SKIP")
+        (let ((tmp (sh/mktemp-dir "gif_oracle")))
+          (if (null tmp) "FAIL: mktemp-dir failed"
+            (let* ((src (sh/path-join tmp "main.go"))
+                   (bin (sh/path-join tmp "gif_oracle"))
+                   (_w (write-file src (go-oracle-src)))
+                   (env (list (cons "GOCACHE" (sh/path-join tmp "gocache"))
+                              (cons "GOPATH" (sh/path-join tmp "gopath"))))
+                   (br (sh/exec-in-dir tmp env (list go "build" "-o" bin src) "")))
+              (if (not (fx= (at br 0) 0))
+                (progn (sh/rm-rf tmp) (print (cat "[FAIL] go build failed: " (at br 2))) "FAIL: go build")
+                (let ((passed (run-checks bin tmp full)))
+                  (sh/rm-rf tmp)
+                  (if passed "GIF_ORACLE_OK" "FAIL: gif oracle mismatch")))))))))
+)

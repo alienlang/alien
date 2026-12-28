@@ -1,0 +1,35 @@
+;;; Seams support for the original test facade.
+
+(module jpeg.parallel_mods.seams
+  (export jpg-seam-stuff-ok?)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_enc :as jenc)
+  (import jpeg.parallel_mods.fixtures :only (mk-noise-jpg-img fill-mw-opt-jpg!))
+  (import jpeg.parallel_mods.parity :only (jpg-enc-par-eq?))
+
+  ;; Targeted 0xFF seam byte-stuffing & multi-wave R5 mutant killers (q=100 AC[63] forces sb==0xFF; 8192x176 fast & 8192x352 opt hit multi-wave DC/bit/hist carry).
+  (def jpg-seam-stuff-ok? () -> bool
+    (let ((im-y420 (mk-noise-jpg-img 128 256 3 8919))
+          (im-g-opt (mk-noise-jpg-img 128 256 1 159380))
+          (im-g-fast (mk-noise-jpg-img 128 256 1 1000))
+          (im-q90 (mk-noise-jpg-img 128 256 3 90001))
+          (im-mw-fast (mk-noise-jpg-img 8192 176 3 7711))
+          (im-mw-opt (match (img/image-make 8192 352 3 8 (fill-mw-opt-jpg! (u8-vec-make (fx* (fx* 8192 352) 3) 0) 8192 352 0 0 7722))
+                       ((res/Ok im) im) ((res/Err e) (error e))))
+          (opts-mw-fast (jenc/jpeg-enc-opts 90 'y420 nil 0 67108864))
+          (opts-mw-opt (jenc/jpeg-enc-opts 100 'y420 t 0 67108864)))
+      (and (jpg-enc-par-eq? im-y420 (jenc/jpeg-enc-opts 100 'y420 nil 0 67108864))
+           (jpg-enc-par-eq? im-y420 (jenc/jpeg-enc-opts 100 'y420 t 0 67108864))
+           (jpg-enc-par-eq? im-g-opt (jenc/jpeg-enc-opts 100 'gray t 0 67108864))
+           (jpg-enc-par-eq? im-g-fast (jenc/jpeg-enc-opts 100 'gray nil 0 67108864))
+           (jpg-enc-par-eq? im-q90 (jenc/jpeg-enc-opts 90 'y420 t 0 67108864))
+           (jpg-enc-par-eq? im-q90 (jenc/jpeg-enc-opts 90 'y420 nil 0 67108864))
+           (match (jenc/jpeg-encode-opts im-mw-fast opts-mw-fast)
+             ((res/Ok ref) (match (jenc/jpeg-encode-opts-par im-mw-fast opts-mw-fast 4) ((res/Ok got) (equal got ref)) ((res/Err _) nil)))
+             ((res/Err _) nil))
+           (match (jenc/jpeg-encode-opts im-mw-opt opts-mw-opt)
+             ((res/Ok ref) (match (jenc/jpeg-encode-opts-par im-mw-opt opts-mw-opt 4) ((res/Ok got) (equal got ref)) ((res/Err _) nil)))
+             ((res/Err _) nil)))))
+)

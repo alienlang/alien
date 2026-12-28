@@ -1,0 +1,55 @@
+;;; Fixtures support for the original test facade.
+
+(module jpeg.parallel_mods.fixtures
+  (export mk-par-jpg-img mk-noise-jpg-img fill-mw-opt-jpg!)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Fills a deterministic high-contrast RGB8/Gray8 buffer with strong vertical DC ramps (kills DC-stitch bugs).
+  (def- fill-par-jpg ((v !u8-vec) (w i64) (h i64) (ch i64) (seed i64) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x w) (fill-par-jpg v w h ch seed (fx+ y 1) 0))
+      (t (let* ((o (fx* (fx+ (fx* y w) x) ch))
+                (r (fxand (fx+ (fx* y 7) (fx+ (fx* x 3) (fx* seed 29))) 255))
+                (g (fxand (fxxor (fx* y 13) (fx+ (fx* x 5) (fx* seed 17))) 255))
+                (b (fxand (fx- 255 (fxand (fx+ (fx* y 11) (fx+ x (fx* seed 7))) 255)) 255))
+                ((v1 !u8-vec) (u8-vec-set v o r))
+                ((v2 !u8-vec) (if (fx= ch 3) (u8-vec-set (u8-vec-set v1 (fx+ o 1) g) (fx+ o 2) b) v1)))
+           (fill-par-jpg v2 w h ch seed y (fx+ x 1))))))
+
+  ;; Builds a deterministic high-contrast RGB8/Gray8 image for JPEG parallel tests.
+  (def mk-par-jpg-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+    (match (img/image-make w h ch 8 (fill-par-jpg (u8-vec-make (fx* (fx* w h) ch) 0) w h ch seed 0 0))
+      ((res/Ok im) im) ((res/Err e) (error e))))
+
+  ;; Fills deterministic high-entropy xorshift noise into !u8-vec for 0xFF seam byte-stuffing & wave-budget checks.
+  (def- fill-noise-jpg! ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((s1 (fxxor s (fxshr s 12)))
+             (s2 (fxxor s1 (fxshl (fxand s1 1099511627775) 17)))
+             (s3 (fxxor s2 (fxshr s2 25))))
+        (fill-noise-jpg! (u8-vec-set v i (fxand s3 255)) (fx+ i 1) n (fx+ s3 2654435769)))))
+
+  ;; Builds a deterministic high-entropy noise image (Gray8 or RGB8) for 0xFF seam byte-stuffing & wave-budget checks.
+  (def mk-noise-jpg-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+    (match (img/image-make w h ch 8 (fill-noise-jpg! (u8-vec-make (fx* (fx* w h) ch) 0) 0 (fx* (fx* w h) ch) seed))
+      ((res/Ok im) im) ((res/Err e) (error e))))
+
+  ;; Fills deterministic striped high-entropy noise (alternating 64-row bands: [0..63] vs [192..255]) so q100 forces
+  ;; multi-wave R5 AND creates DC category-11 transitions strictly at 4-MCU-row wave boundaries (kills hist DC-carry mutants).
+  (def fill-mw-opt-jpg! ((v !u8-vec) (w i64) (h i64) (y i64) (x i64) (s i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x w) (fill-mw-opt-jpg! v w h (fx+ y 1) 0 s))
+      (t (let* ((s1 (fxxor s (fxshr s 12)))
+                (s2 (fxxor s1 (fxshl (fxand s1 1099511627775) 17)))
+                (s3 (fxxor s2 (fxshr s2 25)))
+                (base (if (fx= (fxand (fxshr y 6) 1) 0) 0 192))
+                (o (fx* (fx+ (fx* y w) x) 3))
+                (r (fx+ base (fxand s3 63)))
+                (g (fx+ base (fxand (fxshr s3 8) 63)))
+                (b (fx+ base (fxand (fxshr s3 16) 63)))
+                ((v1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set v o r) (fx+ o 1) g) (fx+ o 2) b)))
+           (fill-mw-opt-jpg! v1 w h y (fx+ x 1) (fx+ s3 2654435769))))))
+)

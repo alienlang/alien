@@ -1,0 +1,55 @@
+;;; Checks support for the original test facade.
+
+(module gif_oracle_mods.checks
+  (export run-checks)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import crypto :as crypto)
+  (import gif_oracle_mods.frames :only (ok alien-gif-digest synth-frame))
+
+  ;; Compares Go's live gif.DecodeAll digest against Alien's gif decoder on one GIF file.
+  (def- check-gif-file ((go-bin str) (label str) (path str)) -> bool (!io !fs-ro !exec)
+    (let* ((gr (sh/exec-cmd (list go-bin "digest" path) ""))
+           (raw (mmap-file path))
+           (ar (alien-gif-digest raw)))
+      (cond
+        ((not (fx= (at gr 0) 0))
+         (progn (print (cat "[FAIL] " label ": Go decode failed: " (at gr 2))) nil))
+        (t (match ar
+             ((res/Err e) (progn (print (cat "[FAIL] " label ": Alien decode failed: " e)) nil))
+             ((res/Ok got)
+              (let ((want (s/trim (at gr 1))))
+                (if (equal got want)
+                  (progn (print (cat "[PASS] " label ": " got)) t)
+                  (progn (print (cat "[FAIL] " label ": Go=" want " Alien=" got)) nil)))))))))
+
+  ;; Runs bidirectional Go <-> Alien checks for synthetic animations and optional real repo GIFs.
+  (def run-checks ((go-bin str) (tmp str) (full bool)) -> bool (!io !fs !exec)
+    (let* ((lim (c/codec-default-limits))
+           (go-gen (sh/path-join tmp "go_disposal.gif"))
+           (gr (sh/exec-cmd (list go-bin "gen" go-gen) ""))
+           (f0 (synth-frame 48 36 1 nil)) (f1 (synth-frame 48 36 2 nil)) (f2 (synth-frame 48 36 3 nil))
+           (t0 (synth-frame 36 24 4 t)) (t1 (synth-frame 36 24 5 t))
+           (p-anim (sh/path-join tmp "alien_anim.gif"))
+           (p-trans (sh/path-join tmp "alien_trans_dither.gif"))
+           (p-reset (sh/path-join tmp "alien_lzw_reset.gif"))
+           (_w1 (write-file p-anim (ok (gif/gif-encode-anim (list f0 f1 f2) (list 4 8 12) 5))))
+           (_w2 (write-file p-trans (ok (gif/gif-encode-anim-opts (list t0 t1 t0) (list 5 10 15) 0 t lim))))
+           (_w3 (write-file p-reset (ok (gif/gif-encode-opts (synth-frame 128 96 9 nil) t lim)))))
+      (and (fx= (at gr 0) 0)
+           (check-gif-file go-bin "Go->Alien 4-disposal animation" go-gen)
+           (check-gif-file go-bin "Alien->Go animated delta GIF" p-anim)
+           (check-gif-file go-bin "Alien->Go transparent dithered GIF" p-trans)
+           (check-gif-file go-bin "Alien->Go LZW-reset 128x96 GIF" p-reset)
+           (or (not full)
+               (and (or (not (sh/file-p "docs/assets/showcases/touch-iteration-ios.gif"))
+                        (check-gif-file go-bin "Go->Alien real docs/assets/showcases/touch-iteration-ios.gif"
+                                        "docs/assets/showcases/touch-iteration-ios.gif"))
+                    (or (not (sh/file-p "docs/assets/showcases/touch-iteration-android.gif"))
+                        (check-gif-file go-bin "Go->Alien real docs/assets/showcases/touch-iteration-android.gif"
+                                        "docs/assets/showcases/touch-iteration-android.gif")))))))
+)
