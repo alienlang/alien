@@ -19,9 +19,9 @@ Apply [root rules](../../AGENTS.md), the [compiler checklist](../agents/compiler
 
 ## Remove Dependencies on C
 
-Port callers with [shipped capabilities](../alien-s.md#current-capabilities-and-limits): static storage, `(values T0 T1)` returns, `--allow-bounded-recursion` and `--allow-fp-simd` (`f32`, `f64`, `v128`).
+Port callers with [shipped capabilities](../alien-s.md#current-capabilities-and-limits): static storage, `(values T0 T1)` returns, `--allow-bounded-recursion` and `--allow-fp-simd` (`f32`, `f64`, `v128`, `f16`/`bf16` conversions, x86-64 `v256` and `v512`).
 
-- Close open gaps: `extern-fn`, `call-indirect`, `leaf-addr`, `extern-leaf` imports, `v256`, `v512`, `f16`, `bf16`, NEON `SDOT`.
+- Close open gaps: `extern-fn`, `call-indirect`, `leaf-addr`, `extern-leaf` imports.
 - Enforce `--allow-syscall`: require explicit Linux or Android for `linux-syscall`. Restrict `a64-svc0` and `x64-syscall0` to matching ELF64 `*-none` targets. Use CLI-only authority, identical compiler and independent verifier clobbers, no ISR or Lean extraction route.
 - Enforce `--allow-priv-isa`: gate boot and interrupt intrinsics such as x86 STI, CLI, LIDT and hardware ISRs or AArch64 EL1 separately.
 

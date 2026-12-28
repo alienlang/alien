@@ -1727,7 +1727,7 @@
     (98 (xa-gas-mr "  movupd xmmword ptr " (nth 1 ins) (nth 2 ins) (xa-xmm-name (nth 3 ins))))
     (99 (xa-gas-xx "  addpd " (nth 1 ins) (nth 2 ins))) (100 (xa-gas-xx "  mulpd " (nth 1 ins) (nth 2 ins)))
     (101 (xa-gas-xx "  unpcklpd " (nth 1 ins) (nth 2 ins))) (102 (xa-gas-xx "  unpckhpd " (nth 1 ins) (nth 2 ins)))
-    (103 "  cpuid\n") (104 "  xgetbv\n") (105 "  vzeroupper\n")
+    (103 (if (pairp (cdr ins)) (xa-gas-avx2-probe ins) "  cpuid\n")) (104 "  xgetbv\n") (105 "  vzeroupper\n")
     (106 (xa-gas-ym "  vmovupd " "ymmword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (107 (xa-gas-mr "  vmovupd ymmword ptr " (nth 1 ins) (nth 2 ins) (xa-ymm-name (nth 3 ins))))
     (108 (xa-gas-yyy "  vaddpd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))

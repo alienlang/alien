@@ -1087,6 +1087,7 @@
          (or (not (pairp rem)) (not (or (fx= tb 32) (and (fx= tb 64) (equal ety "i64"))))
              (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0))))
       ((equal opstr "v.broadcast") (xa-be-x64-wide-bcast-bad-p rem d0-ty vmap loc-map))
+      ((xa-s3-v256-x64-op-p opstr d0-ty) (xa-s3-v256-x64-bad-p rem valtbl vmap loc-map))
       (t t))))
 
 ;; True when a 256/512-bit `v.broadcast` of `(car rem)` into `d0-ty` has no register-resident lowering.
@@ -2398,7 +2399,8 @@
           (xa-be-x64-fpx-defs bs b (fx+ i 1) d (fxor mask (fxand bit (fxor mask 15)))))))))
 
 ;; Is this SSA operand a canonical CPU feature read proving AVX-512VL+DQ (`need512` true) or AVX2/FMA (`need512` nil)?
-;; AVX-512VL+DQ proves both AVX-512 and AVX2/FMA; AVX2/FMA never proves AVX-512.
+;; AVX-512VL+DQ proves both AVX-512 and AVX2/FMA; AVX2/FMA never proves AVX-512. `need512` = `fs` asks for the AVX2 flag itself:
+;; the AVX-512 probe of a freestanding module doesn't test F16C.
 (def- xa-be-x64-fpx-avx-read-p (a defs need512)
   (let ((v (xa-air-pwf-var a)))
     (if (null v) nil
@@ -2407,8 +2409,8 @@
              (let ((f (xa-air-v-op-arg1 (car (xa-air-inst-args in)))))
                (and (stringp f)
                     (let ((df (string-downcase f)))
-                      (if need512 (equal df "avx512vl-dq")
-                        (or (equal df "avx2-fma") (equal df "avx512vl-dq")))))))))))
+                      (if (and need512 (not (eq need512 'fs))) (equal df "avx512vl-dq")
+                        (or (equal df "avx2-fma") (equal df "avx2-fma-fs") (and (null need512) (equal df "avx512vl-dq"))))))))))))
 
 ;; Return the proven edge's position in a branch for `need512`, allowing either operand order in the zero comparison.
 (def- xa-be-x64-fpx-guard-edge (tm defs need512)
@@ -2748,7 +2750,7 @@
                  ((or (xa-be-x64-fpx-any-private-p (at r 1)) (xa-be-x64-fpx-any-private-p (at r 2)))
                   (xa-be-x64-fpx-user-table))
                  (t nil)))
-             (own (and runtime fp (xa-sb-get-val nm fp)))
+             (own (or (xa-s3-v256-pre-p orig) (and runtime fp (xa-sb-get-val nm fp))))
              (bad (and fp (xa-be-x64-fpx-member (at r 2) fp)))
              (need (or (at r 0) (and fp (xa-be-x64-fpx-member (at r 1) fp))))
              (_check (if (or bad (at r 3) (and need (not own))) (error (cat "unproven x64 FP feature in " nm)) t))

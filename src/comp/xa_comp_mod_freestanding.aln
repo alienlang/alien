@@ -501,7 +501,7 @@
         ((equal op "l.isa")
          (let* ((ka (xa-air-v-get-attr attrs "isa"))
                 (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) ""))
-                (fpe-p (or (xa-fs-s3-fp-env-isa-p kind) (xa-s3-v512-isa-p kind) (and fp-ok (not allow-priv-p) (equal kind "x64-mxcsr-mask"))))
+                (fpe-p (or (xa-fs-s3-fp-env-isa-p kind) (xa-s3-v256-isa-p kind) (xa-s3-v512-isa-p kind) (and fp-ok (not allow-priv-p) (equal kind "x64-mxcsr-mask"))))
                 (want-arch (if (equal isa "x86-64") "x64" "a64"))
                 (_ok (cond
                        ((equal isa "wasm32") (xa-fs-s3-audit-wasm-isa ins fn-nm allow-grow))
@@ -609,13 +609,13 @@
       ((227 228 229) 1)
       (else (xa-fs-s3-x64-def-mask ins)))))
 
-;; Detect x86-64 memory access `(base . disp)` (including indexed ops; indexed `rsp` fails closed) or `nil`.
+;; x86-64 memory access `(base . disp)` (indexed `rsp` fails closed) or `nil`; a memory op missing here loses its frame.
 (def xa-fs-x64-mem-bd (ins)
   (let ((op (car ins)))
     (case op
-      ((2 14 38 81 95 97 114 135 143 245 261 388 391 291 294 306 309 326 342 344 465) (cons (nth 2 ins) (nth 3 ins)))
-      ((3 39 72 73 74 96 98 115 136 142 144 146 147 440 441 442 443 444 445 446 151 390 476 477 292 307 327 466) (cons (nth 1 ins) (nth 2 ins)))
-      ((430 431 432 435 436 437 438) (cons (nth 1 ins) 0))
+      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 171 245 261 388 391 291 294 306 309 326 342 344 465) (cons (nth 2 ins) (nth 3 ins)))
+      ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 146 147 440 441 442 443 444 445 446 151 390 476 477 292 307 327 466) (cons (nth 1 ins) (nth 2 ins)))
+      ((430 431 432 435 436 437 438) (cons (nth 1 ins) 0)) (419 (cons (nth 3 ins) (if (and (fx= (nth 3 ins) 4) (fx>= (nth 4 ins) 0)) -1 (nth 5 ins))))
       ((40 42 44 120 187 246 247)
        (let ((b (nth 2 ins)) (d (xa-idx-disp ins))) (if (fx= b 4) (cons 4 -1) (cons b d))))
       ((41 43 45 188 248 389)
@@ -1932,7 +1932,7 @@
 ;; with optional `(syscall-abi ...)` and authenticated ELF metadata manifest `elf-man` when `--out-elf` is emitted.
 (def- xa-fs-build-mir (isa prepped leaves lfuncs ext-leaves sys-abi allow-br smap-p elf-man stbl aa-set)
   (let* ((s-part (if (stringp sys-abi) (cat " (syscall-abi \"" (cat sys-abi "\")")) ""))
-         (e-part (if (stringp elf-man) (cat " " elf-man) ""))
+         (e-part (cat (if (stringp elf-man) (cat " " elf-man) "") (xa-s3-v256-mir-pre lfuncs "")))
          (tail (cat ")" (cat s-part (cat e-part ")\n")))))
     (if (equal isa "x86-64")
       (let ((v2-p (or allow-br (pairp ext-leaves) (xa-fs-lfuncs-has-fs-stack-p lfuncs)
@@ -2541,16 +2541,16 @@
 ;; Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and deduplicates/hoists imm64 constants;
 ;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off). Loop versioning
 ;; runs last and cleans up after itself: `xa-air-opt-l-mod` must not see its slow loops again.
-(def- xa-fs-opt-lmod (m0 o2-p opt-size is-x64 is-wasm)
-  (let* ((ma0 (xa-air-mod-attrs m0))
+(def- xa-fs-opt-lmod (m00 o2-p opt-size is-x64 is-wasm)
+  (let* ((m0 (if is-x64 (xa-s3-v256-pre-mod m00) m00)) (ma0 (xa-air-mod-attrs m0))
          (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
          (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
          (lmod1 (if (and o2-p (not opt-size)) (car (xa-fs-s3-licm-mod lmod0)) lmod0)))
-    (if (and o2-p (not is-wasm))
+    (xa-s3-v256-post-if is-x64 (if (and o2-p (not is-wasm))
       (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
-      lmod1)))
+      lmod1))))
 
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
 (def- xa-fs-build-wasm-outputs (cfg structs leaves wr)

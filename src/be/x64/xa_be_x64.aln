@@ -490,7 +490,7 @@
 (def xa-be-x64-cpu-has-flag-p (args)
   (and (pairp args) (pairp (car args)) (stringp (xa-air-v-op-arg1 (car args)))
        (let ((f (string-downcase (xa-air-v-op-arg1 (car args)))))
-         (or (equal f "avx2-fma") (equal f "avx512vl-dq") (equal f "avx512-vnni") (equal f "avx512-bf16") (equal f "f16c") (equal f "sse41") (equal f "bmi2") (equal f "crc32c")))))
+         (or (equal f "avx2-fma") (equal f "avx2-fma-fs") (equal f "avx512vl-dq") (equal f "avx512-vnni") (equal f "avx512-bf16") (equal f "f16c") (equal f "sse41") (equal f "bmi2") (equal f "crc32c")))))
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def- xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
@@ -1276,6 +1276,9 @@
            ((and (eq dt 'ymm) (eq s-t 'mem-ymm)) (xa-be-x64-emit (list 106 dv 5 sv) st))
            ((and (eq dt 'mem-ymm) (eq s-t 'ymm)) (xa-be-x64-emit (list 107 5 dv sv) st))
            ((and (eq dt 'mem-ymm) (eq s-t 'mem-ymm)) (error "x64 SIMD: 256-bit cycle temp copied onto itself"))
+           ;; A narrow value that breaks a cycle in a `v256` leaf (`xa-s3-v256-narrow-tmp`), in its VEX.128 form.
+           ((and (eq dt 'mem-ymm) (eq s-t 'xmm)) (xa-be-x64-emit (list 151 5 dv sv 1) st))
+           ((and (eq dt 'xmm) (eq s-t 'mem-ymm)) (xa-be-x64-emit (list 81 dv 5 sv 1) st))
            ;; A widened edge register moving to or from a slot holds a value of at most 16 bytes (256-bit values
            ;; are register-resident at edges): move it at its XMM width.
            (t (xa-be-x64-mov-xloc (xa-be-x64-narrow-xloc dst-xloc) (xa-be-x64-narrow-xloc src-xloc) fr st))))

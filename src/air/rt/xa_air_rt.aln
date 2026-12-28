@@ -1375,7 +1375,7 @@
     ((eq kind 'vget)
      (xa-air-rt-emit1 "vg_" (car extra) "v.extract"
        (list (xa-air-top (car extra)) (car (nth 0 vals)) (xa-air-iop (cdr extra))) st))
-    (t (or (xa-s3-v128-rt-finish kind extra vals st) (xa-s3-v512-rt-finish kind extra vals st) (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
+    (t (or (xa-s3-v128-rt-finish kind extra vals st) (xa-s3-v256-rt-finish kind extra vals st) (xa-s3-v512-rt-finish kind extra vals st) (xa-air-rt-finish-s-expr kind extra vals st) (error "xa-air-rt: unknown expr call kind")))))
 
 ;; Emits the AIR instruction for a Typed Alien-S `s-*` statement form once argument expressions are lowered.
 (def- xa-air-rt-finish-s-stmt (kind extra vals st)
@@ -2200,6 +2200,7 @@
          (xa-air-rt-eval-args 'vget (cons (xa-air-rt-parse-ty (nth 1 form)) k) (list (nth 2 form)) nil kstk st))))
     ((xa-set-has hd " vneon vneon-value vneon-bind vneon-select ") (xa-s3-neon-rt-step hd form kstk st))
     ((xa-s3-v128-rt-hd-p hd) (xa-s3-v128-rt-step hd form kstk st))
+    ((equal hd "vy") (xa-s3-v256-rt-step form kstk st))
     (t (or (xa-s3-v512-rt-step hd form kstk st) (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form))))))))
 
 ;; Lowers one Alien-S v2 statement using O(1) first-byte dispatch via CPS.

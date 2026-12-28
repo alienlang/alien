@@ -2903,7 +2903,8 @@
           acc)))))
 
 ;; Shared x86-64/AArch64 linear-time (`O(I + A log A + V + E)`) spilled `l.alloca` + `l.ptr.to.i64`/`l.i64.to.ptr`/`l.copy`
-;; alias rematerialization: converts spilled `(raw-slot k)` frame pointers into `(alloca eff-off)` and records live
+;; alias rematerialization: converts spilled `(raw-slot k)` frame pointers (and every pointer to a demoted vector's slot, so
+;; those never use up the GPRs that temp saves may touch) into `(alloca eff-off)` and records live
 ;; frame-derived GPRs in `fr[22]['xa-al-gprs]` (even when zero allocas spilled) so temp saves never spill frame addresses.
 (def xa-be-remat-spilled-allocas (ra-res fr air-l-fn mfn vmap target a-base a-map use-lv-p)
   (let ((lm (xa-air-ra-res-loc-map ra-res))
@@ -2928,7 +2929,7 @@
                     (lambda (acc dn aoff)
                       (let* ((vid (xa-air-ra-vmap-get vmap dn))
                              (loc (if (null vid) nil (get lm vid))))
-                        (if (xa-air-ra-raw-slot-p loc)
+                        (if (or (xa-air-ra-raw-slot-p loc) (and (stringp loc) (xa-s3-v256-slot-name-p dn)))
                           (let* ((off (fx+ a-base aoff))
                                  (r1 (put (at acc 0) vid off))
                                  (l1 (put (at acc 1) vid (list 'alloca off)))

@@ -1,0 +1,702 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/freestanding/alien_s_v256_simd_test.aln
+;;; Typed Alien-S 256-bit SIMD (AVX2 + FMA3 + F16C) and f16/bf16 conversions:
+;;;   1. Every `v256-*` operator against scalar C, at -O1, -O2 and -Os under `--verify-ir`.
+;;;   2. f16/bf16 conversions, vector and scalar: every half, and binary32 sweeps with ties, subnormals, inf and NaN.
+;;;   3. Kernels: dot product, elementwise loops, 20 live accumulators, rotated accumulators, values live across calls,
+;;;      and checked 32-byte addresses (past the end, negative, and scaled-index overflow).
+;;;   4. One binary, two paths: `ALIEN_NO_AVX2=1` takes the scalar path through `(cpu-has-avx2-fma)`.
+;;;   5. Vectors carried around loops as block parameters (swapped, rotated), functions that keep more 256-bit, 128-bit,
+;;;      f32 and f64 values live than there are registers, and the startup probe beside bounded recursion or under a `v512` leaf.
+;;;   6. Fail-closed compiler errors, and MIR mutations (guard, flag word, its address, vzeroupper on a live vector, calls and
+;;;      conditional jumps, op 276 spelling) the verifier must reject.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-file-or find-host-cc))
+
+;; ---- Runners ----
+
+;; Print `[PASS]`, or fail the suite with `[FAIL]`.
+(def- ck ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Run `argv`, requiring exit status 0; returns its output.
+(def- run-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (if (fx= (at r 0) 0) (progn (ck label t) out) (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" out)))))
+
+;; Run `argv`, requiring failure with `need` in the output.
+(def- run-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (cond ((fx= (at r 0) 0) (error (cat "[FAIL] " label ": expected a failure\n" out)))
+          ((not (s/contains out need)) (error (cat "[FAIL] " label ": expected '" need "', got:\n" out)))
+          (t (ck label t)))))
+
+;; Concatenate `(f i x)` over `xs` in O(N).
+(def- cat-map ((xs (list any)) (i i64) (f (fn (i64 any) str)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (cat-map (cdr xs) (fx+ i 1) f (cons (funcall f i (car xs)) acc))))
+
+;; Concatenate `(f k)` for `k` in `[0, n)`.
+(def- cat-n ((n i64) (f (fn (i64) str))) -> str (cat-n-acc 0 n f nil))
+;; Worker of `cat-n`.
+(def- cat-n-acc ((i i64) (n i64) (f (fn (i64) str)) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc)) (cat-n-acc (fx+ i 1) n f (cons (funcall f i) acc))))
+
+;; ---- 1. Operator table ----
+
+;; Rows `(op operand-kinds result-kind scalar-C)`: kinds `f` (f32 lanes), `d` (f64), `i` (integer); the C statement reads
+;; unions `a`, `b`, `c` and writes `e`. `F`, `D`, `I`, `H` and `B` loop over 8, 4, 8, 16 and 32 lanes.
+(def- op-rows () -> (list any)
+  '(("v256-add-f32" "ff" "f" "F(e.f[i]=a.f[i]+b.f[i])") ("v256-sub-f32" "ff" "f" "F(e.f[i]=a.f[i]-b.f[i])")
+    ("v256-mul-f32" "ff" "f" "F(e.f[i]=a.f[i]*b.f[i])") ("v256-max-f32" "ff" "f" "F(e.f[i]=a.f[i]>b.f[i]?a.f[i]:b.f[i])")
+    ("v256-min-f32" "ff" "f" "F(e.f[i]=a.f[i]<b.f[i]?a.f[i]:b.f[i])") ("v256-fmadd-f32" "fff" "f" "F(e.f[i]=fmaf(a.f[i],b.f[i],c.f[i]))")
+    ("v256-add-f64" "dd" "d" "D(e.d[i]=a.d[i]+b.d[i])") ("v256-sub-f64" "dd" "d" "D(e.d[i]=a.d[i]-b.d[i])")
+    ("v256-mul-f64" "dd" "d" "D(e.d[i]=a.d[i]*b.d[i])") ("v256-max-f64" "dd" "d" "D(e.d[i]=a.d[i]>b.d[i]?a.d[i]:b.d[i])")
+    ("v256-min-f64" "dd" "d" "D(e.d[i]=a.d[i]<b.d[i]?a.d[i]:b.d[i])") ("v256-fmadd-f64" "ddd" "d" "D(e.d[i]=fma(a.d[i],b.d[i],c.d[i]))")
+    ("v256-and-f32" "ff" "i" "F(e.u[i]=a.u[i]&b.u[i])") ("v256-or-f32" "ff" "i" "F(e.u[i]=a.u[i]|b.u[i])")
+    ("v256-xor-f32" "ff" "i" "F(e.u[i]=a.u[i]^b.u[i])") ("v256-andnot-f32" "ff" "i" "F(e.u[i]=~a.u[i]&b.u[i])")
+    ("v256-and-f64" "dd" "i" "D(e.w[i]=a.w[i]&b.w[i])") ("v256-or-f64" "dd" "i" "D(e.w[i]=a.w[i]|b.w[i])")
+    ("v256-xor-f64" "dd" "i" "D(e.w[i]=a.w[i]^b.w[i])") ("v256-andnot-f64" "dd" "i" "D(e.w[i]=~a.w[i]&b.w[i])")
+    ("v256-and-i256" "ii" "i" "D(e.w[i]=a.w[i]&b.w[i])") ("v256-or-i256" "ii" "i" "D(e.w[i]=a.w[i]|b.w[i])")
+    ("v256-xor-i256" "ii" "i" "D(e.w[i]=a.w[i]^b.w[i])") ("v256-andnot-i256" "ii" "i" "D(e.w[i]=~a.w[i]&b.w[i])")
+    ("v256-add-i32" "ii" "i" "I(e.u[i]=a.u[i]+b.u[i])") ("v256-sub-i32" "ii" "i" "I(e.u[i]=a.u[i]-b.u[i])")
+    ("v256-mullo-i32" "ii" "i" "I(e.u[i]=a.u[i]*b.u[i])") ("v256-max-i32" "ii" "i" "I(e.i[i]=a.i[i]>b.i[i]?a.i[i]:b.i[i])")
+    ("v256-min-i32" "ii" "i" "I(e.i[i]=a.i[i]<b.i[i]?a.i[i]:b.i[i])") ("v256-cmpgt-i32" "ii" "i" "I(e.i[i]=a.i[i]>b.i[i]?-1:0)")
+    ("v256-add-i64" "ii" "i" "D(e.w[i]=a.w[i]+b.w[i])") ("v256-sub-i64" "ii" "i" "D(e.w[i]=a.w[i]-b.w[i])")
+    ("v256-cmpgt-i64" "ii" "i" "D(e.q[i]=a.q[i]>b.q[i]?-1:0)") ("v256-cmpgt-i16" "ii" "i" "H(e.h[i]=a.h[i]>b.h[i]?-1:0)")
+    ("v256-max-i16" "ii" "i" "H(e.h[i]=a.h[i]>b.h[i]?a.h[i]:b.h[i])") ("v256-min-i16" "ii" "i" "H(e.h[i]=a.h[i]<b.h[i]?a.h[i]:b.h[i])")
+    ("v256-madd-i16->i32" "ii" "i" "I(e.u[i]=(uint32_t)(a.h[2*i]*b.h[2*i])+(uint32_t)(a.h[2*i+1]*b.h[2*i+1]))")
+    ("v256-maddubs-u8xi8->i16" "ii" "i" "H(e.h[i]=sat16(a.c[2*i]*b.b[2*i]+a.c[2*i+1]*b.b[2*i+1]))")
+    ("v256-blendv-i8" "iii" "i" "B(e.c[i]=(c.c[i]&128)?b.c[i]:a.c[i])")))
+
+;; Rows `(als-statement result-kind scalar-C)` for one-input forms: `x` is a 32-byte `(slice u8)`, `d` the output slice.
+(def- un-rows () -> (list any)
+  '(("(v256-storeu-i256 d 0 (v256-srli-i32 (v256-loadu-i256 x 0) 7))" "i" "I(e.u[i]=a.u[i]>>7)")
+    ("(v256-storeu-i256 d 0 (v256-slli-i32 (v256-loadu-i256 x 0) 31))" "i" "I(e.u[i]=a.u[i]<<31)")
+    ("(v256-storeu-i256 d 0 (v256-srli-i64 (v256-loadu-i256 x 0) 33))" "i" "D(e.w[i]=a.w[i]>>33)")
+    ("(v256-storeu-i256 d 0 (v256-slli-i64 (v256-loadu-i256 x 0) 63))" "i" "D(e.w[i]=a.w[i]<<63)")
+    ("(put-v128! d 0 (v256-extractf128-f32 (v256-loadu-f32 x 0) 0))" "i" "memcpy(&e,&a,16)")
+    ("(put-v128! d 0 (v256-extractf128-f32 (v256-loadu-f32 x 0) 1))" "i" "memcpy(&e,a.c+16,16)")
+    ("(put-v128! d 0 (v256-extractf128-f64 (v256-loadu-f64 x 0) 1))" "i" "memcpy(&e,a.c+16,16)")
+    ("(put-v128! d 0 (v256-extracti128-i256 (v256-loadu-i256 x 0) 1))" "i" "memcpy(&e,a.c+16,16)")
+    ("(put-u64! d 0 (v256-movemask-i8 (v256-loadu-i256 x 0)))" "i" "B(e.w[0]|=(uint64_t)(a.c[i]>>7)<<i)")
+    ("(put-u64! d 0 (v256-movemask-f32 (v256-loadu-f32 x 0)))" "i" "I(e.w[0]|=(uint64_t)(a.u[i]>>31)<<i)")
+    ("(put-u64! d 0 (v256-movemask-f64 (v256-loadu-f64 x 0)))" "i" "D(e.w[0]|=(a.w[i]>>63)<<i)")
+    ("(put-u32! d 0 (bit-and (v256-hsum-i32 (v256-loadu-i256 x 0)) 4294967295))" "i" "I(e.u[0]+=a.u[i])")
+    ("(put-f32! d 0 (v256-hsum-f32 (v256-loadu-f32 x 0)))" "f" "e.f[0]=((a.f[0]+a.f[4])+(a.f[1]+a.f[5]))+((a.f[2]+a.f[6])+(a.f[3]+a.f[7]))")
+    ("(put-f64! d 0 (v256-hsum-f64 (v256-loadu-f64 x 0)))" "d" "e.d[0]=(a.d[0]+a.d[2])+(a.d[1]+a.d[3])")
+    ("(v256-storeu-i256 d 0 (v256-set1-i64 (load-i64 x 0)))" "i" "D(e.w[i]=a.w[0])")
+    ("(v256-storeu-i256 d 0 (v256-set1-i32 (load-u32 x 0)))" "i" "I(e.u[i]=a.u[0])")
+    ("(v256-storeu-i256 d 0 (v256-set1-i16 (load-u16 x 0)))" "i" "H(e.h[i]=a.h[0])")
+    ("(v256-storeu-i256 d 0 (v256-set1-i8 (load-u8 x 0)))" "i" "B(e.c[i]=a.c[0])")
+    ("(v256-storeu-i256 d 0 (v256-set1-i16 -300))" "i" "H(e.h[i]=-300)") ("(v256-storeu-i256 d 0 (v256-set1-i8 -5))" "i" "B(e.b[i]=-5)")
+    ("(v256-storeu-f32 d 0 (v256-set1-f32 (load-f32 x 0)))" "i" "I(e.u[i]=a.u[0])") ("(v256-storeu-f32 d 0 (v256-set1-f32 1.7))" "i" "F(e.f[i]=1.7f)")
+    ("(v256-storeu-f64 d 0 (v256-set1-f64 (load-f64 x 0)))" "i" "D(e.w[i]=a.w[0])") ("(v256-storeu-f64 d 0 (v256-set1-f64 -2.25))" "i" "D(e.d[i]=-2.25)")
+    ("(v256-storeu-f32 d 0 (v256-setzero-f32))" "i" "memset(&e,0,32)") ("(v256-storeu-f64 d 0 (v256-setzero-f64))" "i" "memset(&e,0,32)")
+    ("(v256-storeu-i256 d 0 (v256-setzero-i256))" "i" "memset(&e,0,32)")
+    ("(v256-storeu-f64 d 0 (v256-cast-i256->f64 (v256-cast-f32->i256 (v256-cast-f64->f32 (v256-loadu-f64 x 0)))))" "i" "e=a")
+    ("(v256-storeu-f32 d 0 (v256-cast-i256->f32 (v256-cast-f64->i256 (v256-cast-f32->f64 (v256-loadu-f32 x 0)))))" "i" "e=a")
+    ;; Integer lane types convert on `let` and on operands; floats need a cast.
+    ("(let* ((p i32x8 (v256-loadu-i256 x 0)) (q i16x16 p) (r v256 (v256-add-i64 q p)) (z u8x32 r)) (v256-storeu-i256 d 0 z))" "i" "D(e.w[i]=a.w[i]+a.w[i])")))
+
+;; Load form suffix of operand kind `k`.
+(def- kind-ld ((k i64)) -> str (cond ((fx= k 102) "f32") ((fx= k 100) "f64") (t "i256")))
+
+;; Leaf module covering both tables: `opN` guards inline, `unN` is a contract leaf.
+(def- ops-als () -> str
+  (cat "(def ops_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n"
+    (cat-map (op-rows) 0
+      (lambda ((i i64) (r any)) -> str
+        (let* ((ks (nth 1 r)) (n (len ks)) (nm (lambda ((j i64)) -> str (sub "abc" j (fx+ j 1)))))
+          (cat "(def op" (str i) " (" (cat-n n (lambda ((j i64)) -> str (cat "(" (funcall nm j) " (ptr u8)) "))) "(d (ptr u8 mut))) -> i64\n"
+               "  (if (cpu-has-avx2-fma) (progn (v256-storeu-" (kind-ld (byte ks 0)) " d 0 (" (nth 0 r)
+               (cat-n n (lambda ((j i64)) -> str (cat " (v256-loadu-" (kind-ld (byte ks j)) " " (funcall nm j) " 0)"))) ")) (return 1)))\n  (return 0))\n"))) nil)
+    (cat-map (un-rows) 0
+      (lambda ((i i64) (r any)) -> str
+        (cat "(def un" (str i) " ((x (slice u8)) (d (slice u8 mut))) -> i64 (attrs avx2-fma) " (nth 0 r) " (return 1))\n")) nil)))
+
+;; Shared C prelude: the lane union, pseudo-random inputs with special values, and NaN-tolerant comparison.
+(def- c-prelude () -> str
+  (string-join
+    '("#include <stdint.h>" "#include <stdio.h>" "#include <stdlib.h>" "#include <string.h>" "#include <math.h>"
+      "typedef union { float f[8]; double d[4]; int32_t i[8]; uint32_t u[8]; int64_t q[4]; uint64_t w[4]; int16_t h[16]; int8_t b[32]; uint8_t c[32]; } V;"
+      "#define L(n, x) for (int i = 0; i < n; i++) { x; }"
+      "#define F(x) L(8, x)" "#define D(x) L(4, x)" "#define I(x) L(8, x)" "#define H(x) L(16, x)" "#define B(x) L(32, x)"
+      "static uint64_t rs = 88172645463325252ull;"
+      "static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }"
+      "static int sat16(int x) { return x > 32767 ? 32767 : x < -32768 ? -32768 : x; }"
+      "static V gen(int m) { V v; D(v.w[i] = rnd())"
+      "  static const uint32_t sp[8] = {0, 0x80000000u, 0x7f800000u, 0xff800000u, 1, 0x7f7fffffu, 0x3f800000u, 0x7fc00000u};"
+      "  if (m == 1) F(v.f[i] = (float)((int)(rnd() % 2001) - 1000) * 0.125f) if (m == 2) D(v.d[i] = (double)((int)(rnd() % 2001) - 1000) * 0.125)"
+      "  if (m == 3) I(v.u[i] = sp[rnd() % 8]) return v; }"
+      "static int same(const V *x, const V *y, int k) { if (!memcmp(x, y, 32)) return 1;"
+      "  if (k == 'f') { F(if (x->u[i] != y->u[i] && !(isnan(x->f[i]) && isnan(y->f[i]))) return 0) return 1; }"
+      "  if (k == 'd') { D(if (x->w[i] != y->w[i] && !(isnan(x->d[i]) && isnan(y->d[i]))) return 0) return 1; } return 0; }") "\n"))
+
+;; C driver comparing every table row against its scalar statement.
+(def- ops-c () -> str
+  (cat (c-prelude) "\n#include \"ops.h\"\n"
+    "int main(void) { int bad = 0, n = 0; V a, b, c, d, e; const int off = getenv(\"ALIEN_NO_AVX2\") != NULL; ops_init(off);\n"
+    "  const int avx = (int)op0(a.c, b.c, d.c);\n  for (int it = 0; it < 2000; it++) { a = gen(it % 4); b = gen(it % 4); c = gen(it % 4);\n"
+    (cat-map (op-rows) 0
+      (lambda ((i i64) (r any)) -> str
+        (cat "  memset(&d, 0, 32); memset(&e, 0, 32); if (avx) { " (nth 3 r) "; }\n  if (op" (str i) "("
+             (if (fx= (len (nth 1 r)) 3) "a.c, b.c, c.c" "a.c, b.c") ", d.c) != avx || !same(&d, &e, '" (nth 2 r)
+             "')) { if (bad++ < 9) puts(\"" (nth 0 r) "\"); }\n")) nil)
+    "  if (avx) {\n"
+    (cat-map (un-rows) 0
+      (lambda ((i i64) (r any)) -> str
+        (cat "  memset(&d, 0, 32); memset(&e, 0, 32); " (nth 2 r) "; n += (int)un" (str i) "(a.c, 32, d.c, 32);\n  if (!same(&d, &e, '" (nth 1 r)
+             "')) { if (bad++ < 9) puts(\"un" (str i) "\"); }\n")) nil)
+    "  } }\n  printf(\"path=%s bad=%d unary=%d\\n\", avx ? \"avx2\" : \"scalar\", bad, n); return bad != 0; }\n"))
+
+;; ---- 2 and 3. Conversions and kernels ----
+
+;; Kernel leaves. `many` and `rot` keep 20 accumulators live, more than the 16 YMM registers.
+(def- kern-als () -> str
+  (let* ((n 20)
+         (binds (cat-n n (lambda ((i i64)) -> str (cat "(s" (str i) " f32x8 (v256-setzero-f32)) "))))
+         (step (cat-n n (lambda ((i i64)) -> str
+                 (cat "(set! s" (str i) " (v256-fmadd-f32 (v256-loadu-f32 a (+ i " (str (fx* 8 i)) ")) (v256-loadu-f32 b i) s" (str i) ")) "))))
+         (red (cat "(let ((r f32 0.0)) " (cat-n n (lambda ((i i64)) -> str (cat "(set! r (f32+ (f32* r 0.5) (v256-hsum-f32 s" (str i) "))) "))) "(return r))"))
+         (rot (cat "(let ((tt f32x8 s0)) " (cat-n (fx- n 1) (lambda ((i i64)) -> str (cat "(set! s" (str i) " s" (str (fx+ i 1)) ") "))) "(set! s19 tt))"))
+         (tail "(while (< i n) "))
+    (cat
+      "(def k_init ((off i64)) -> i64 (cpu-features-init! off) (return (cpu-probe-avx2-fma)))\n"
+      "(def k_has () -> i64 (if (cpu-has-avx2-fma) (return 1)) (return 0))\n"
+      "(def- dot_avx ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 (attrs avx2-fma)\n"
+      "  (let* ((s f32x8 (v256-setzero-f32)) (i i64 0))\n"
+      "    (while (<= i (- n 8)) (set! s (v256-fmadd-f32 (v256-loadu-f32 a i) (v256-loadu-f32 b i) s)) (set! i (+ i 8)))\n"
+      "    (let ((r f32 (v256-hsum-f32 s))) " tail "(set! r (f32+ r (f32* (load-f32 a i) (load-f32 b i)))) (set! i (+ i 1))) (return r))))\n"
+      "(def k_dot ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32\n"
+      "  (if (cpu-has-avx2-fma) (return (call-leaf dot_avx a b n)))\n"
+      "  (let* ((r f32 0.0) (i i64 0)) " tail "(set! r (f32+ r (f32* (load-f32 a i) (load-f32 b i)))) (set! i (+ i 1))) (return r)))\n"
+      "(def k_scale ((a (slice f32 mut)) (k f32)) -> i64\n"
+      "  (let ((i i64 0) (n i64 (len a)))\n"
+      "    (if (cpu-has-avx2-fma) (let ((kv f32x8 (v256-set1-f32 k)))\n"
+      "      (while (<= i (- n 8)) (v256-storeu-f32 a i (v256-mul-f32 (v256-loadu-f32 a i) kv)) (set! i (+ i 8)))))\n"
+      "    " tail "(put-f32! a i (f32* (load-f32 a i) k)) (set! i (+ i 1))) (return i)))\n"
+      "(def k_to_bf ((s (slice f32)) (d (slice u8 mut)) (n i64)) -> i64\n  (let ((i i64 0))\n"
+      "    (if (cpu-has-avx2-fma) (while (<= i (- n 8)) (put-v128! d (* i 2) (v256-f32x8->bf16x8 (v256-loadu-f32 s i))) (set! i (+ i 8))))\n"
+      "    " tail "(put-u16! d (* i 2) (f32->bf16-bits (load-f32 s i))) (set! i (+ i 1))) (return i)))\n"
+      "(def k_from_bf ((s (slice u8)) (d (slice f32 mut)) (n i64)) -> i64\n  (let ((i i64 0))\n"
+      "    (if (cpu-has-avx2-fma) (while (<= i (- n 8)) (v256-storeu-f32 d i (v256-bf16x8->f32x8 (load-v128 s (* i 2)))) (set! i (+ i 8))))\n"
+      "    " tail "(put-f32! d i (bf16-bits->f32 (load-u16 s (* i 2)))) (set! i (+ i 1))) (return i)))\n"
+      "(def k_to_f16 ((s (slice f32)) (d (slice u8 mut)) (n i64)) -> i64\n  (let ((i i64 0))\n"
+      "    (if (cpu-has-avx2-fma) (while (<= i (- n 8)) (put-v128! d (* i 2) (v256-cvtps-ph (v256-loadu-f32 s i))) (set! i (+ i 8))))\n"
+      "    " tail "(put-u16! d (* i 2) (f32->f16-bits (load-f32 s i))) (set! i (+ i 1))) (return i)))\n"
+      "(def k_from_f16 ((s (slice u8)) (d (slice f32 mut)) (n i64)) -> i64\n  (let ((i i64 0))\n"
+      "    (if (cpu-has-avx2-fma) (while (<= i (- n 8)) (v256-storeu-f32 d i (v256-cvtph-f32 (load-v128 s (* i 2)))) (set! i (+ i 8))))\n"
+      "    " tail "(put-f32! d i (f16-bits->f32 (load-u16 s (* i 2)))) (set! i (+ i 1))) (return i)))\n"
+      "(def k_many ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 (attrs avx2-fma) (let* (" binds "(i i64 0)) (while (< i n) " step "(set! i (+ i 8))) " red "))\n"
+      "(def k_rot ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 (attrs avx2-fma) (let* (" binds "(i i64 0)) (while (< i n) " step rot " (set! i (+ i 8))) " red "))\n"
+      "(def- addk ((k f32) (v f32)) -> f32 (return (f32+ v k)))\n"
+      "(def k_calls ((a (ptr f32)) (n i64) (k f32)) -> f32 (attrs avx2-fma)\n"
+      "  (let* ((s f32x8 (v256-setzero-f32)) (kv f32x8 (v256-set1-f32 k)) (r f32 0.0) (i i64 0))\n"
+      "    (while (< i n) (set! r (call-leaf addk k r)) (set! s (v256-fmadd-f32 (v256-loadu-f32 a i) kv s)) (set! i (+ i 8)))\n"
+      "    (return (f32+ r (v256-hsum-f32 s)))))\n"
+      ;; An integer-only callee: both vectors must keep lanes 4..7 across the `vzeroupper` in front of each call.
+      "(def- mixk ((x i64) (y i64)) -> i64\n"
+      "  (let* ((r i64 0) (i i64 0)) (while (< i x) (set! r (bit-xor (+ (* r 31) i) y)) (set! i (+ i 1))) (return r)))\n"
+      "(def k_live ((p (ptr u8)) (d (ptr u8 mut)) (n i64)) -> i64 (attrs avx2-fma)\n"
+      "  (let* ((a i32x8 (v256-loadu-i256 p 0)) (b f32x8 (v256-loadu-f32 p 32)) (r i64 (call-leaf mixk n 5)) (q i64 (call-leaf mixk (+ n 3) r)))\n"
+      "    (v256-storeu-i256 d 0 (v256-add-i32 a (v256-set1-i32 r))) (v256-storeu-f32 d 32 b) (return q)))\n"
+      ;; Checked addresses: slices and pointers of 1, 2, 4 and 8-byte elements.
+      "(def x_lds ((s (slice f32)) (d (ptr u8 mut)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-f32 d 0 (v256-loadu-f32 s i)) (return 1))\n"
+      "(def x_sts ((s (slice f64 mut)) (d (ptr u8)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-f64 s i (v256-loadu-f64 d 0)) (return 1))\n"
+      "(def x_ldb ((s (slice u8)) (d (ptr u8 mut)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-i256 d 0 (v256-loadu-i256 s i)) (return 1))\n"
+      "(def x_ldp ((s (ptr f32)) (d (ptr u8 mut)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-f32 d 0 (v256-loadu-f32 s i)) (return 1))\n"
+      "(def x_stp ((s (ptr f64 mut)) (d (ptr u8)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-f64 s i (v256-loadu-f64 d 0)) (return 1))\n"
+      "(def x_ldh ((s (ptr u16)) (d (ptr u8 mut)) (i i64)) -> i64 (attrs avx2-fma) (v256-storeu-i256 d 0 (v256-loadu-i256 s i)) (return 1))\n")))
+
+;; C driver for the kernels, with an independent half-precision reference built on `rint` and `ldexp`.
+(def- kern-c () -> str
+  (cat (c-prelude) "\n#include <signal.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#include \"kern.h\"\n"
+    (string-join
+      '("static float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
+        "static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
+        "static uint32_t ref_from16(uint32_t h) { uint32_t s = (h & 0x8000u) << 16, m = h & 1023, x = h >> 10 & 31;"
+        "  if (x == 31) return s | 0x7f800000u | (m ? 0x400000u | m << 13 : 0);"
+        "  return s | fbits((float)(x ? ldexp(1024 + m, (int)x - 25) : ldexp(m, -24))); }"
+        "static uint32_t ref_to16(uint32_t u) { uint32_t s = u >> 16 & 0x8000u, a = u & 0x7fffffffu; if (a > 0x7f800000u) return s | 0x7e00u | (a >> 13 & 1023);"
+        "  double v = fabs((double)bitsf(u)); if (v >= 65520.0) return s | 0x7c00u; int x; frexp(v, &x); x = v == 0 || x < -13 ? -13 : x;"
+        "  uint32_t q = (uint32_t)rint(ldexp(v, 11 - x)); return s | (q + ((uint32_t)(x + 13) << 10)); }"
+        "static uint32_t ref_tobf(uint32_t u) { uint32_t a = u & 0x7fffffffu, r = u & 0xffffu, t = u >> 16; if (a > 0x7f800000u) return t | 0x40u;"
+        "  return t + (r > 0x8000u || (r == 0x8000u && (t & 1))); }"
+        "static float hs(const float *q) { return ((q[0] + q[4]) + (q[1] + q[5])) + ((q[2] + q[6]) + (q[3] + q[7])); }"
+        "static int bad; static void fail(const char *w, uint32_t x, uint32_t g, uint32_t r) { if (bad++ < 9) printf(\"%s %08x got %08x want %08x\\n\", w, x, g, r); }"
+        "static float a[2048], b[2048], acc[20][8]; static uint16_t h[65536 + 8]; static float o[65536 + 8];"
+        "static void sweep(const uint32_t *u, int n) { static uint16_t z[4096], y; k_to_bf((const float *)u, n, (uint8_t *)z, 2 * n, n);"
+        "  L(n, if (z[i] != ref_tobf(u[i])) fail(\"bf16\", u[i], z[i], ref_tobf(u[i]))) k_to_f16((const float *)u, n, (uint8_t *)z, 2 * n, n);"
+        "  L(n, if (z[i] != ref_to16(u[i])) fail(\"f16\", u[i], z[i], ref_to16(u[i])))"
+        "  L(n, k_to_f16((const float *)u + i, 1, (uint8_t *)&y, 2, 1); if (y != ref_to16(u[i])) fail(\"f16 scalar\", u[i], y, ref_to16(u[i])))"
+        "  L(n, k_to_bf((const float *)u + i, 1, (uint8_t *)&y, 2, 1); if (y != ref_tobf(u[i])) fail(\"bf16 scalar\", u[i], y, ref_tobf(u[i]))) }"
+        "static int64_t mix(int64_t x, int64_t y) { uint64_t r = 0; for (int64_t i = 0; i < x; i++) r = (r * 31 + (uint64_t)i) ^ (uint64_t)y; return (int64_t)r; }"
+        "#define TRAPS(e) ({ int st_; fflush(stdout); pid_t pid_ = fork(); if (pid_ == 0) { (void)(e); _exit(0); } waitpid(pid_, &st_, 0); WIFSIGNALED(st_) && WTERMSIG(st_) == SIGILL; })"
+        "static void live(void) { V in[2] = {gen(0), gen(1)}, w[2]; for (int n = 0; n < 40; n++) { const int64_t r = mix(n, 5), q = k_live(in[0].c, w[0].c, n);"
+        "  int ok = q == mix(n + 3, r) && !memcmp(&w[1], &in[1], 32); L(8, ok &= w[0].u[i] == in[0].u[i] + (uint32_t)r) if (!ok) fail(\"live\", (uint32_t)n, 0, 0); } }"
+        "static void bounds(void) { static double g[64]; static float f[64]; V o = gen(1); const uint8_t *fb = (const uint8_t *)f; const uint16_t *fh = (const uint16_t *)f;"
+        "  if (x_lds(f, 16, o.c, 8) != 1 || x_sts(g, 8, o.c, 4) != 1 || x_ldb(fb, 40, o.c, 8) != 1 || x_ldp(f, o.c, 3) != 1 || x_stp(g, o.c, 3) != 1 || x_ldh(fh, o.c, 5) != 1) fail(\"in bounds\", 0, 0, 0);"
+        "  if (!TRAPS(x_lds(f, 16, o.c, 9)) || !TRAPS(x_sts(g, 8, o.c, 5)) || !TRAPS(x_ldb(fb, 40, o.c, 9)) || !TRAPS(x_lds(f, 7, o.c, 0))) fail(\"past the end\", 0, 0, 0);"
+        "  static const int64_t bi[] = {-1, INT64_MIN, INT64_MAX, 1LL << 60, 1LL << 61, 1LL << 62, INT64_MIN + 8, -(1LL << 61), -(1LL << 62)};"
+        "  L(9, const int64_t k = bi[i]; const int u8_ok = TRAPS(x_ldb(fb, 40, o.c, k)); if (!u8_ok || !TRAPS(x_lds(f, 16, o.c, k)) || !TRAPS(x_sts(g, 8, o.c, k))) fail(\"slice index\", (uint32_t)i, 0, 0);"
+        "    /* A pointer has no length: it traps once the scaled 32-byte range leaves 63 bits, so 2^60 and 2^61 aren't common cases. */"
+        "    if (i != 3 && i != 4 && (!TRAPS(x_ldp(f, o.c, k)) || !TRAPS(x_stp(g, o.c, k)) || !TRAPS(x_ldh(fh, o.c, k)))) fail(\"pointer index\", (uint32_t)i, 0, 0))"
+        "  if (!TRAPS(x_ldp(f, o.c, (1LL << 61) - 7)) || !TRAPS(x_stp(g, o.c, (1LL << 60) - 3)) || !TRAPS(x_ldh(fh, o.c, (1LL << 62) - 15))) fail(\"first overflowing index\", 0, 0, 0); }"
+        "int main(void) { const int off = getenv(\"ALIEN_NO_AVX2\") != NULL; const int64_t before = k_has(), probe = k_init(off), has = k_has();"
+        "  if (before != 0 || has != (off ? 0 : probe)) fail(\"flag\", 0, (uint32_t)has, (uint32_t)probe);"
+        "  L(2048, a[i] = (float)(i * 7919 % 201 - 100) * 0.25f; b[i] = (float)(i * 7907 % 101 - 50) * 0.5f)"
+        "  for (int n = 0; n < 300; n++) { float s = 0; L(n, s += a[i] * b[i]) if (k_dot(a, b, n) != s) fail(\"dot\", (uint32_t)n, 0, 0); }"
+        "  { float x[37], y[37]; L(37, x[i] = y[i] = (float)i * 0.37f) k_scale(x, 37, 1.7f); L(37, if (x[i] != y[i] * 1.7f) fail(\"scale\", (uint32_t)i, 0, 0)) }"
+        "  L(65536, h[i] = (uint16_t)i) for (int n = 65536; n > 65528; n -= 7) {"
+        "    k_from_f16((const uint8_t *)h, 131072, o, 65536, n); L(n, if (fbits(o[i]) != ref_from16((uint32_t)i)) fail(\"from f16\", (uint32_t)i, fbits(o[i]), ref_from16((uint32_t)i)))"
+        "    k_from_bf((const uint8_t *)h, 131072, o, 65536, n); L(n, if (fbits(o[i]) != (uint32_t)i << 16) fail(\"from bf16\", (uint32_t)i, fbits(o[i]), (uint32_t)i << 16)) }"
+        "  L(65536, float q; k_from_f16((const uint8_t *)(h + i), 2, &q, 1, 1); if (fbits(q) != ref_from16((uint32_t)i)) fail(\"from f16 scalar\", (uint32_t)i, fbits(q), ref_from16((uint32_t)i)))"
+        "  { static uint32_t u[4096]; int n = 0;"
+        "    for (uint32_t x = 0; x < 65536; x++) { uint32_t c = ref_from16(x), k = x << 16; const uint32_t t[8] = {c, c + 1, c - 1, c + 0x1000, c + 0x0fff, c + 0x1001, k + 0x8000, k + 0x7fff};"
+        "      L(8, u[n++] = t[i]) if (n == 4096) { sweep(u, n); n = 0; } }"
+        "    for (uint64_t x = 0; x <= 0xffffffffu; x += 6151) { u[n++] = (uint32_t)x; if (n == 4096) { sweep(u, n); n = 0; } } sweep(u, n); }"
+        "  if (has) for (int n = 0; n < 96; n += 8) for (int r = 0; r < 2; r++) { memset(acc, 0, sizeof acc);"
+        "    for (int j = 0; j < n; j += 8) { for (int k = 0; k < 20; k++) L(8, acc[k][i] = fmaf(a[j + 8 * k + i], b[j + i], acc[k][i]))"
+        "      if (r) { float t[8]; memcpy(t, acc[0], 32); memmove(acc[0], acc[1], 19 * 32); memcpy(acc[19], t, 32); } }"
+        "    float x = 0; L(20, x = x * 0.5f + hs(acc[i])) if ((r ? k_rot(a, b, n) : k_many(a, b, n)) != x) fail(r ? \"rot\" : \"many\", (uint32_t)n, 0, 0);"
+        "    float s[8] = {0}, q = 0; for (int j = 0; j < n; j += 8) { q += 1.5f; L(8, s[i] = fmaf(a[j + i], 1.5f, s[i])) } if (k_calls(a, n, 1.5f) != q + hs(s)) fail(\"calls\", (uint32_t)n, 0, 0); }"
+        "  if (has) { live(); bounds(); }"
+        "  printf(\"path=%s bad=%d\\n\", has ? \"avx2\" : \"scalar\", bad); return bad != 0; }") "\n") "\n"))
+
+;; ---- 5. Loop-carried vectors and register pressure ----
+
+;; Leaves whose vectors cross loop edges. `c_swap` and `c_keep` swap two vectors; `c_keep` has no FP code before its loop and
+;; owns a stack buffer, so a `vzeroupper` in front of the loop, or a frame dropped under the 32-byte swap slot, changes its
+;; result. `c_mix` keeps 16 f32x4 and 2 f32x8 live, `c_cvt` 16 half-precision results, `c_live` a vector of each kind across
+;; a call, `c_wide` 18 f32x8 beside f32 and f64, and `c_grd` has AVX2 code inside a loop of baseline SSE code.
+(def- press-als () -> str
+  (let* ((sw "(let ((tt f32x8 a)) (set! a b) (set! b tt)) (set! i (+ i 1)))\n    (v256-storeu-f32 d 0 a) (v256-storeu-f32 d 8 b)")
+         (v (lambda ((p str) (i i64)) -> str (cat p (str i))))
+         (sum8 (lambda ((b i64)) -> str
+                 (let ((q (lambda ((i i64)) -> str (cat "(v128-f32x4-add a" (str (fx+ b i)) " a" (str (fx+ b (fx+ i 1))) ")"))))
+                   (cat "(v128-f32x4-add (v128-f32x4-add " (funcall q 0) " " (funcall q 2) ") (v128-f32x4-add " (funcall q 4) " " (funcall q 6) "))")))))
+    (cat
+      "(def p_init ((off i64)) -> i64 (cpu-features-init! off) (return (cpu-probe-avx2-fma)))\n"
+      "(def c_swap ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma)\n"
+      "  (let* ((a f32x8 (v256-loadu-f32 p 0)) (b f32x8 (v256-loadu-f32 p 8)) (i i64 0))\n    (while (< i n) " sw " (return 0)))\n"
+      "(def c_keep ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma)\n  (local-buf pad 64)\n"
+      "  (let* ((a f32x8 (v256-loadu-f32 p 0)) (b f32x8 (v256-loadu-f32 p 8)) (i i64 0))\n    (while (< i n) " sw " (return (load-u8 pad 0))))\n"
+      ;; Three vectors of three lane types rotate, and one more is only passed around the loop.
+      "(def c_rot ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma)\n"
+      "  (let* ((a f32x8 (v256-loadu-f32 p 0)) (b f32x8 (v256-loadu-f32 p 8)) (c f32x8 (v256-loadu-f32 p 16)) (k f64x4 (v256-cast-f32->f64 (v256-loadu-f32 p 24))) (i i64 0))\n"
+      "    (while (< i n) (let ((tt f32x8 a)) (set! a b) (set! b c) (set! c tt)) (set! i (+ i 1)))\n"
+      "    (v256-storeu-f32 d 0 a) (v256-storeu-f32 d 8 b) (v256-storeu-f32 d 16 c) (v256-storeu-f32 d 24 (v256-cast-f64->f32 k)) (return 0)))\n"
+      "(def c_mix ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma)\n  (let* ("
+      (cat-n 16 (lambda ((i i64)) -> str (cat "(" (funcall v "a" i) " f32x4 (load-v128-f32 p " (str (fx* 4 i)) ")) ")))
+      "(v0 f32x8 (v256-loadu-f32 p 64)) (v1 f32x8 (v256-loadu-f32 p 72)) (i i64 0))\n    (while (< i n) "
+      (cat-n 16 (lambda ((i i64)) -> str (cat "(set! a" (str i) " (v128-f32x4-add a" (str i) " a" (str (fxand (fx+ i 1) 15)) ")) ")))
+      "(set! i (+ i 1)))\n    (v256-storeu-f32 d 0 (v256-add-f32 v0 v1)) (put-v128-f32! d 8 " (funcall sum8 0) ") (put-v128-f32! d 12 " (funcall sum8 8) ") (return 0)))\n"
+      "(def c_cvt ((p (ptr u8)) (o (ptr u8 mut))) -> i64 (attrs avx2-fma) (let* ("
+      (cat-n 16 (lambda ((i i64)) -> str (cat "(h" (str i) " v128 (v256-cvtps-ph (v256-loadu-f32 p " (str (fx* 32 i)) "))) "))) ") "
+      (cat-n 16 (lambda ((i i64)) -> str (cat "(put-v128! o " (str (fx* 16 i)) " h" (str i) ") "))) "(return 1)))\n"
+      "(def- clob ((p (ptr u8)) (o (ptr u8 mut))) -> i64 (attrs avx2-fma)\n"
+      "  (let* ((a f32x8 (v256-loadu-f32 p 0)) (b f32x8 (v256-loadu-f32 p 32)) (c f32x8 (v256-fmadd-f32 a b a))) (v256-storeu-f32 o 160 (v256-fmadd-f32 b c a)) (return 3)))\n"
+      "(def c_live ((p (ptr u8)) (o (ptr u8 mut)) (x f32)) -> f32 (attrs avx2-fma)\n"
+      "  (let* ((a i32x8 (v256-loadu-i256 p 1)) (b f32x8 (v256-loadu-f32 p 33)) (h v128 (load-v128 p 0)) (f f32 (f32+ x 1.0)) (r i64 (call-leaf clob p o)))\n"
+      "    (v256-storeu-i256 o 1 (v256-add-i32 a (v256-set1-i32 r))) (v256-storeu-f32 o 33 b) (put-v128! o 96 h) (return f)))\n"
+      "(def c_wide ((p (ptr f32)) (d (ptr f32 mut)) (n i64) (x f32)) -> f32 (attrs avx2-fma)\n  (let* ("
+      (cat-n 18 (lambda ((i i64)) -> str (cat "(w" (str i) " f32x8 (v256-loadu-f32 p " (str (fx* 8 i)) ")) ")))
+      "(s0 f32 (load-f32 p 0)) (s1 f32 (load-f32 p 1)) (e f64 (f32->f64 x)) (i i64 0))\n    (while (< i n) (let ((tt f32x8 w0)) "
+      (cat-n 17 (lambda ((i i64)) -> str (cat "(set! w" (str i) " (v256-add-f32 w" (str (fx+ i 1)) " (v256-set1-f32 x))) ")))
+      "(set! w17 tt)) (let ((u f32 s0)) (set! s0 (f32+ s1 x)) (set! s1 u)) (set! e (f64+ e 1.0)) (set! i (+ i 1)))\n    "
+      (cat-n 18 (lambda ((i i64)) -> str (cat "(v256-storeu-f32 d " (str (fx* 8 i)) " w" (str i) ") "))) "(return (f32+ (f32* s0 s1) (f64->f32 e)))))\n"
+      ;; AVX2 inside a baseline loop: 17 vectors and 3 scalars live outside the guard, 3 more vectors inside it.
+      "(def c_grd ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64\n  (let* ("
+      (cat-n 17 (lambda ((i i64)) -> str (cat "(a" (str i) " f32x4 (load-v128-f32 p " (str (fx* 4 i)) ")) ")))
+      "(s0 f32 (load-f32 p 0)) (s1 f32 (load-f32 p 1)) (s2 f32 (load-f32 p 2)) (i i64 0))\n    (while (< i n)\n"
+      "      (if (cpu-has-avx2-fma) (let* ((x f32x8 (v256-loadu-f32 p i)) (y f32x8 (v256-loadu-f32 p 8)) (z f32x8 (v256-add-f32 x y)) (j i64 0))\n"
+      "        (while (< j 3) (let ((tt f32x8 x)) (set! x y) (set! y z) (set! z tt)) (set! s2 (f32+ s2 s0)) (set! j (+ j 1)))\n"
+      "        (v256-storeu-f32 d 0 x) (v256-storeu-f32 d 8 y) (v256-storeu-f32 d 16 z)))\n      "
+      (cat-n 17 (lambda ((i i64)) -> str (cat "(set! a" (str i) " (v128-f32x4-add a" (str i) " a" (str (if (fx= i 16) 0 (fx+ i 1))) ")) ")))
+      "(let ((tt f32 s0)) (set! s0 s1) (set! s1 tt)) (set! i (+ i 1)))\n    "
+      (cat-n 17 (lambda ((i i64)) -> str (cat "(put-v128-f32! d " (str (fx+ 24 (fx* 4 i))) " a" (str i) ") "))) "(put-f32! d 92 s0) (put-f32! d 93 s1) (return 0)))\n"
+      ;; Baseline code: the scalar `s4` takes over the 16-byte home of `v4`, which dies on the edge into the loop.
+      "(def- ihl ((a i64)) -> i64 (return (+ 1 (mod a 7))))\n"
+      "(def c_home ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64\n"
+      "  (let* ((v3 f32x4 (load-v128-f32 p 60)) (v4 f32x4 (load-v128-f32 p 64)) (s2 f32 (load-f32 p 74)) (s4 f32 (load-f32 p 76)) (s5 f32 (load-f32 p 77)) (acc i64 n) (j i64 0))\n"
+      "    (set! s4 s2) (set! acc (+ acc (call-leaf ihl acc)))\n"
+      "    (while (< j n) (set! acc (+ acc (call-leaf ihl acc))) (set! v4 (v128-f32x4-add v3 v3)) (let ((tt f32 s5)) (set! s5 s4) (set! s4 tt)) (set! j (+ j 1)))\n"
+      "    (put-f32! d 0 s2) (put-v128-f32! d 1 v4) (put-f32! d 5 s4) (put-f32! d 6 s5) (return acc)))\n"
+      ;; Bounded recursion, without and with 256-bit code, in the module that owns the startup probe.
+      "(def- rc ((n i64) (depth i64)) -> i64 (attrs (max-depth 8)) (if (<= n 0) (return 0)) (return (+ 1 (call-leaf rc (- n 1) (+ depth 1)))))\n"
+      "(def c_rec ((n i64)) -> i64 (return (call-leaf rc n 0)))\n"
+      "(def- rv ((d (ptr f32 mut)) (n i64) (depth i64)) -> i64 (attrs avx2-fma (max-depth 8))\n"
+      "  (if (<= n 0) (return 0)) (v256-storeu-f32 d (* 8 (- n 1)) (v256-set1-f32 (i64->f32 n))) (return (call-leaf rv d (- n 1) (+ depth 1))))\n"
+      "(def c_recv ((d (ptr f32 mut)) (n i64)) -> i64 (if (cpu-has-avx2-fma) (return (call-leaf rv d n 0))) (return 0))\n")))
+
+;; C driver comparing every lane of the pressure leaves with a scalar model.
+(def- press-c () -> str
+  (cat (c-prelude) "\n#include \"press.h\"\n"
+    (string-join
+      '("static int bad; static float p[256], d[256], e[256];"
+        "static void eq(const char *w, int n, int k) { for (int i = 0; i < k; i++) if (memcmp(&d[i], &e[i], 4)) { if (bad++ < 9) printf(\"%s n=%d lane %d: got %g want %g\\n\", w, n, i, d[i], e[i]); } memset(d, 0, sizeof d); memset(e, 0, sizeof e); }"
+        "static void rot(float *x, int k) { float t[8]; memcpy(t, x, 32); memmove(x, x + 8, (size_t)(k - 1) * 32); memcpy(x + 8 * (k - 1), t, 32); }"
+        "static void mix(float (*a)[4], int k, int n) { while (n-- > 0) for (int j = 0; j < k; j++) L(4, a[j][i] += a[(j + 1) % k][i]) }"
+        "static void avx(int n) { float a[16][4], w[18][8]; memcpy(e, p, 64); if (n & 1) rot(e, 2); c_swap(p, d, n); eq(\"swap\", n, 16);"
+        "  memcpy(e, p, 64); if (n & 1) rot(e, 2); if (c_keep(p, d, n) != 0) bad++; eq(\"keep\", n, 16);"
+        "  memcpy(e, p, 128); L(n, rot(e, 3)) c_rot(p, d, n); eq(\"rot\", n, 32);"
+        "  memcpy(a, p, 256); mix(a, 16, n); L(8, e[i] = p[64 + i] + p[72 + i]) for (int h = 0; h < 2; h++) L(4, float q[8]; for (int j = 0; j < 8; j++) q[j] = a[8 * h + j][i];"
+        "    e[8 + 4 * h + i] = ((q[0] + q[1]) + (q[2] + q[3])) + ((q[4] + q[5]) + (q[6] + q[7]))) c_mix(p, d, n); eq(\"mix\", n, 16);"
+        "  memcpy(w, p, 576); float s0 = p[0], s1 = p[1]; double x = 1.5; for (int k = 0; k < n; k++) { float t[8]; memcpy(t, w[0], 32); for (int j = 0; j < 17; j++) L(8, w[j][i] = w[j + 1][i] + 1.5f) memcpy(w[17], t, 32);"
+        "    float u = s0; s0 = s1 + 1.5f; s1 = u; x += 1.0; } memcpy(e, w, 576); d[200] = c_wide(p, d, n, 1.5f); e[200] = s0 * s1 + (float)x; eq(\"wide\", n, 201);"
+        "  if (n < 8) { if (c_recv(d, n) != 0) bad++; for (int j = 0; j < n; j++) L(8, e[8 * j + i] = (float)(j + 1)) eq(\"recv\", n, 64); } }"
+        "static void once(void) { static uint8_t in[512], o[512], r[512]; memcpy(in, p, 512); if (c_cvt(in, o) != 1) bad++; memcpy(d, o, 256);"
+        "  L(128, const float f = p[i]; int k; uint16_t q = 0; if (f != 0) { const float m = frexpf(fabsf(f), &k); q = (uint16_t)((f < 0 ? 0x8000 : 0) + ((k + 13) << 10) + (int)(m * 2048)); } memcpy((uint8_t *)e + 2 * i, &q, 2)) eq(\"cvt\", 0, 64);"
+        "  L(512, in[i] = (uint8_t)(i * 7 + 3)) memcpy(r + 1, in + 1, 64); L(8, uint32_t u; memcpy(&u, r + 1 + 4 * i, 4); u += 3; memcpy(r + 1 + 4 * i, &u, 4)) memcpy(r + 96, in, 16);"
+        "  memset(o, 0, 512); if (c_live(in, o, 2.5f) != 3.5f || memcmp(o + 1, r + 1, 64) || memcmp(o + 96, r + 96, 16)) { bad++; puts(\"live\"); } }"
+        "static void grd(int n, int has) { float a[17][4], s0 = p[0], s1 = p[1]; memcpy(a, p, 272); mix(a, 17, n); if (n & 1) { s0 = p[1]; s1 = p[0]; }"
+        "  if (has && n > 0) L(8, e[i] = p[n - 1 + i]; e[8 + i] = p[8 + i]; e[16 + i] = p[n - 1 + i] + p[8 + i]) memcpy(e + 24, a, 272); e[92] = s0; e[93] = s1; c_grd(p, d, n); eq(\"guarded\", n, 94); }"
+        "static void home(int n) { float s4 = p[74], s5 = p[77]; if (n & 1) { s4 = p[77]; s5 = p[74]; } e[0] = p[74]; L(4, e[1 + i] = n ? p[60 + i] + p[60 + i] : p[64 + i]) e[5] = s4; e[6] = s5; c_home(p, d, n); eq(\"home\", n, 7); }"
+        "int main(void) { const int off = getenv(\"ALIEN_NO_AVX2\") != NULL, has = p_init(off) && !off; L(256, p[i] = (float)((i * 37) % 61 - 30) * 0.25f)"
+        "  if (has) { once(); for (int n = 0; n < 7; n++) avx(n); } for (int n = 0; n < 7; n++) { grd(n, has); home(n); if (c_rec(n) != n) { bad++; puts(\"rec\"); } }"
+        "  printf(\"path=%s bad=%d\\n\", has ? \"avx2\" : \"scalar\", bad); return bad != 0; }") "\n") "\n"))
+
+;; Shapes `(vectors f32s)` of leaves that return a loop-carried scalar which lost its register to the 256-bit values beside it.
+(def- ret-shapes () -> (list any) '((24 8) (21 8) (24 2)))
+
+;; `rN_K` returns its first `f32` and `dN_K` an `f64`: the terminator itself must reload the value from its stack slot.
+(def- ret-als () -> str
+  (cat "(def t_init ((off i64)) -> i64 (cpu-features-init! off) (return (cpu-probe-avx2-fma)))\n"
+    (cat-map (ret-shapes) 0
+      (lambda ((_i i64) (r any)) -> str
+        (let* ((n (nth 0 r)) (k (nth 1 r)) (nm (cat (str n) "_" (str k)))
+               (leaf (lambda ((p str) (ty str) (dbl str) (ret str)) -> str
+                       (cat "(def " p nm " ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> " ty " (attrs avx2-fma)\n  (let* ("
+                         (cat-n n (lambda ((i i64)) -> str (cat "(w" (str i) " f32x8 (v256-loadu-f32 p " (str (fx* 8 i)) ")) ")))
+                         (cat-n k (lambda ((i i64)) -> str (cat "(s" (str i) " f32 (load-f32 p " (str (fx+ 200 i)) ")) "))) dbl "(j i64 0))\n    (while (< j n) "
+                         (cat-n n (lambda ((i i64)) -> str
+                           (let ((w (cat "w" (str i)))) (cat "(set! " w " (v256-add-f32 " w " w" (str (if (fx= (fx+ i 1) n) 0 (fx+ i 1))) ")) (set! " w " (v256-add-f32 " w " " w ")) "))))
+                         (cat-n k (lambda ((i i64)) -> str (cat "(if (= j 2) (set! s" (str i) " (f32+ s" (str i) " 1.0))) "))) (if (equal dbl "") "" "(if (= j 2) (set! e (f64+ e 1.0))) ") "(set! j (+ j 1)))\n    "
+                         (cat-n n (lambda ((i i64)) -> str (cat "(v256-storeu-f32 d " (str (fx* 8 i)) " w" (str i) ") ")))
+                         (cat-n (fx- k 1) (lambda ((i i64)) -> str (cat "(put-f32! d " (str (fx+ 201 i)) " s" (str (fx+ i 1)) ") "))) "(return " ret ")))\n"))))
+          (cat (funcall leaf "r" "f32" "" "s0") (funcall leaf "d" "f64" "(e f64 (f32->f64 (load-f32 p 220))) " "e")))) nil)))
+
+;; C driver comparing both leaves of every shape with a scalar model.
+(def- ret-c () -> str
+  (cat (c-prelude) "\n#include \"ret.h\"\nstatic int bad; static float p[256], d[256], e[256];\n"
+    "static void model(int n, int k, int it) { memset(d, 0, sizeof d); memset(e, 0, sizeof e); memcpy(e, p, (size_t)n * 32);\n"
+    "  while (it-- > 0) for (int j = 0; j < n; j++) L(8, e[8 * j + i] += e[8 * ((j + 1) % n) + i]; e[8 * j + i] += e[8 * j + i]) L(k - 1, e[201 + i] = p[201 + i]) }\n"
+    "static void chk(const char *w, int it, int ok) { if (!ok || memcmp(d, e, sizeof d)) { bad++; printf(\"%s n=%d\\n\", w, it); } }\n"
+    "int main(void) { const int has = t_init(getenv(\"ALIEN_NO_AVX2\") != NULL) && !getenv(\"ALIEN_NO_AVX2\"); L(256, p[i] = (float)((i * 37) % 61 - 30) * 0.25f)\n"
+    "  if (has) for (int it = 0; it < 7; it++) { const float up = it > 2 ? 1.0f : 0.0f;\n"
+    (cat-map (ret-shapes) 0
+      (lambda ((_i i64) (r any)) -> str
+        (let* ((n (str (nth 0 r))) (k (str (nth 1 r))) (nm (cat n "_" k))
+               (run (lambda ((q str) (x str)) -> str
+                      (cat "    { model(" n ", " k ", it); L(" k " - 1, e[201 + i] += up) const double g = " q nm "(p, d, it); chk(\"" q nm "\", it, g == (double)p[" x "] + up); }\n"))))
+          (cat (funcall run "r" "200") (funcall run "d" "220")))) nil)
+    "  }\n  printf(\"path=%s bad=%d\\n\", has ? \"avx2\" : \"scalar\", bad); return bad != 0; }\n"))
+
+;; One module with both wide families: contract leaves and self-guarded leaves of each width, and leaves that choose between them.
+(def- mix-als () -> str
+  (let ((sum (lambda ((v str) (ty str) (n str) (red str)) -> str
+               (cat "(let* ((s " ty " (" v "-setzero-f32)) (i i64 0)) (while (<= i (- n " n ")) (set! s (" v "-fmadd-f32 (" v "-loadu-f32 a i) (" v "-loadu-f32 b i) s)) (set! i (+ i " n "))) (return (" red " s)))")))
+        (sg "((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 "))
+    (cat "(def m_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n"
+         "(def- k5 " sg "(attrs avx512) " (funcall sum "v512" "f32x16" "16" "v512-reduce-add-f32") ")\n"
+         "(def- k2 " sg "(attrs avx2-fma) " (funcall sum "v256" "f32x8" "8" "v256-hsum-f32") ")\n"
+         "(def- g5 " sg "(if (cpu-has-avx512) (return (v512-reduce-add-f32 (v512-mul-f32 (v512-loadu-f32 a 0) (v512-loadu-f32 b 0))))) (return 0.0))\n"
+         "(def- g2 " sg "(if (cpu-has-avx2-fma) " (funcall sum "v256" "f32x8" "8" "v256-hsum-f32") ") (return -1.0))\n"
+         "(def- sc " sg "(let* ((r f32 0.0) (i i64 0)) (while (< i n) (set! r (f32+ r (f32* (load-f32 a i) (load-f32 b i)))) (set! i (+ i 1))) (return r)))\n"
+         "(def m_dot ((a (ptr f32)) (b (ptr f32)) (n i64) (w (ptr i64 mut))) -> f32\n"
+         "  (if (cpu-has-avx512) (progn (ptr-put-i64! w 0 5) (return (call-leaf k5 a b n))))\n"
+         "  (if (cpu-has-avx2-fma) (progn (ptr-put-i64! w 0 2) (return (call-leaf k2 a b n))))\n  (ptr-put-i64! w 0 0) (return (call-leaf sc a b n)))\n"
+         "(def m_two " sg "(return (f32+ (call-leaf g5 a b n) (call-leaf g2 a b n))))\n")))
+
+;; C driver for `mix-als`: every path gives the same sum, and `m_two` adds what the CPU supports.
+(def- mix-c () -> str
+  (cat (c-prelude) "\n#include \"mix.h\"\nint main(void) { static float a[256], b[256]; int64_t w = -1; float r = 0, q = 0; L(256, a[i] = (float)(i % 13); b[i] = (float)(i % 7))\n"
+    "  const int off = getenv(\"ALIEN_NO_AVX2\") != NULL; m_init(off); L(128, r += a[i] * b[i]) L(16, q += a[i] * b[i])\n"
+    "  const float g = m_dot(a, b, 128, &w), t = m_two(a, b, 128); const int has2 = t == r || t == r + q, bad = g != r || (off && (has2 || w == 2)) || !(has2 || t == -1.0f || t == q - 1.0f);\n"
+    "  printf(\"path=%s bad=%d width=%d\\n\", has2 ? \"avx2\" : \"scalar\", bad, (int)w); return bad; }\n"))
+
+;; Modules `(name . source)` in which a `v512` leaf and an AVX2 probe or its flag write end up in one leaf if `-Os` inlines the
+;; private leaf that has only one caller: the helper into a `v512` leaf, or a `v512` leaf into one that probes. The last one picks
+;; between a BF16 `v512` leaf and a `v256` leaf.
+(def- probe-mods () -> (list any)
+  (let ((v5 "((a (ptr f32)) (d (ptr f32 mut))) -> i64 (attrs avx512)\n  (v512-storeu-f32 d 0 (v512-add-f32 (v512-loadu-f32 a 0) (v512-set1-f32 1.0)))\n"))
+    (list
+      (cons "mix512_probe_os" (cat "(def- probe_h () -> i64 (return (cpu-probe-avx2-fma)))\n(def f512 " v5 "  (return (call-leaf probe_h)))\n"))
+      (cons "mix512_init_os" (cat "(def- init_h () -> i64 (cpu-features-init! 0) (return 1))\n(def f512 " v5 "  (return (call-leaf init_h)))\n"))
+      (cons "mix512_callee_os" (cat (init-src) "(def- w5 " v5 "  (return 1))\n"
+        "(def f ((a (ptr f32)) (d (ptr f32 mut))) -> i64 (if (cpu-has-avx512) (return (call-leaf w5 a d))) (return (cpu-probe-avx2-fma)))\n"))
+      (cons "mix512_bf16" (cat (init-src) "(def- b5 ((a (ptr f32)) (d (ptr f32 mut))) -> i64 (attrs avx512-bf16)\n"
+        "  (let ((h i32x16 (v512-cvtne2ps2bf16 (v512-loadu-f32 a 16) (v512-loadu-f32 a 0)))) (v512-storeu-f32 d 0 (v512-dpbf16ps (v512-setzero-f32) h h)))\n  (return 2))\n"
+        "(def- b2 ((a (ptr f32)) (d (ptr f32 mut))) -> i64 (attrs avx2-fma) (v256-storeu-f32 d 0 (v256-bf16x8->f32x8 (v256-f32x8->bf16x8 (v256-loadu-f32 a 0)))) (return 1))\n"
+        "(def f ((a (ptr f32)) (d (ptr f32 mut))) -> i64\n  (if (cpu-has-avx512-bf16) (return (call-leaf b5 a d))) (if (cpu-has-avx2-fma) (return (call-leaf b2 a d))) (return 0))\n")))))
+
+;; Compile and verify every module of `ms` at -O1, -O2 and -Os.
+(def- run-probe-mods ((alien str) (irv str) (d str) (ms (list any))) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let ((nm (car (car ms))))
+      (write-file (cat d "/" nm ".als") (cdr (car ms)))
+      (build-run alien irv "" d nm "-O1") (build-run alien irv "" d nm "-O2") (build-run alien irv "" d nm "-Os")
+      (run-probe-mods alien irv d (cdr ms)))))
+
+;; Compile `name.als` at `opt`, link it with `name.c` and run both dispatch paths; returns whether AVX2 ran.
+(def- build-run ((alien str) (irv str) (cc str) (d str) (name str) (opt str)) -> bool (!io !fs !exec)
+  (let* ((base (cat d "/" name opt)) (lbl (cat name " " opt)))
+    (run-ok (cat lbl ": compile + verify-ir")
+      (list alien "--target" "x86-64-linux" opt "--allow-fp-simd" "--allow-bounded-recursion" "--file" (cat d "/" name ".als") "--out-obj" (cat base ".o")
+            "--emit-header" (cat d "/" name ".h") "--emit-mir" (cat base ".mir") "--verify-ir" "--ir-verify-bin" irv))
+    (if (equal cc "") nil
+      (progn
+        (run-ok (cat lbl ": link") (list cc "-std=gnu11" "-O1" "-ffp-contract=off" "-fno-strict-aliasing" (cat d "/" name ".c") (cat base ".o") "-lm" "-o" base))
+        (let ((o1 (run-ok (cat lbl ": run") (list base))) (o2 (run-ok (cat lbl ": run with ALIEN_NO_AVX2=1") (list "env" "ALIEN_NO_AVX2=1" base))))
+          (ck (cat lbl ": 0 mismatches, scalar path under ALIEN_NO_AVX2=1") (and (s/contains o1 "bad=0") (s/contains o2 "path=scalar bad=0")))
+          (s/contains o1 "path=avx2"))))))
+
+;; Occurrences of `pat` in `text` from offset `i`.
+(def- count-in ((text str) (pat str) (acc i64)) -> i64
+  (let ((i (s/index-of text pat))) (if (fx< i 0) acc (count-in (sub text (fx+ i (len pat)) (len text)) pat (fx+ acc 1)))))
+
+;; Pin code quality of the bf16 widening kernel at -O2: one `vzeroupper`, on the edge from the AVX2 loop to the scalar tail
+;; loop. Placing it lazily gave a second one inside a loop.
+(def- check-vzu ((d str)) -> bool (!io !fs-ro)
+  (let* ((m (read-file (cat d "/kern-O2.mir"))) (a (s/index-of m "(\"xfn:k_from_bf\"")) (rest (sub m (fx+ a 1) (len m)))
+         (f (sub rest 0 (s/index-of rest "(\"xfn:"))) (n (count-in f "(105)" 0)))
+    (ck (cat "kern -O2: exactly 1 vzeroupper in k_from_bf (got " (str n) ")") (fx= n 1))))
+
+;; ---- 6. Fail-closed checks ----
+
+;; Startup leaf used by the negative modules.
+(def- init-src () -> str "(def ini ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n")
+;; A contract leaf.
+(def- cl-src () -> str "(def cl ((p (ptr f32 mut))) -> i64 (attrs avx2-fma) (v256-storeu-f32 p 0 (v256-set1-f32 1.5)) (return 0))\n")
+
+;; Rows `(label target allow-fp source expected-error flag...)`; expected-error nil means the module must build and verify.
+(def- cli-rows () -> (list any)
+  (let ((i (init-src)) (c (cl-src)) (w "(v256-storeu-f32 p 0 (v256-set1-f32 1.5)) (return 0))"))
+    (list
+      (list "contract leaf" "x86-64-none" t c nil)
+      (list "guarded call" "x86-64-linux" t (cat i c "(def g ((p (ptr f32 mut))) -> i64 (if (cpu-has-avx2-fma) (return (call-leaf cl p))) (return 0))") nil)
+      (list "guard inside and" "x86-64-linux" t (cat i c "(def g ((p (ptr f32 mut)) (n i64)) -> i64 (if (and (> n 8) (cpu-has-avx2-fma)) (return (call-leaf cl p))) (return 0))") nil)
+      (list "early return guard" "x86-64-linux" t (cat i c "(def g ((p (ptr f32 mut))) -> i64 (if (not (cpu-has-avx2-fma)) (return 0)) (return (call-leaf cl p)))") nil)
+      (list "v256 and v512 vectors in one leaf" "x86-64-linux" t
+        "(def g ((p (ptr f32 mut))) -> i64 (attrs avx512) (v512-storeu-f32! p 0 (v512-setzero-f32)) (v256-storeu-f32 p 0 (v256-setzero-f32)) (return 0))" "can't combine v256 or v512 vectors")
+      (list "v512 vectors behind an AVX2 contract" "x86-64-linux" t "(def g ((p (ptr f32 mut))) -> i64 (attrs avx2-fma) (v512-storeu-f32! p 0 (v512-setzero-f32)) (return 0))" "can't combine v256 or v512 vectors")
+      (list "v256 vectors beside an AVX-512 check" "x86-64-linux" t (cat i "(def g ((p (ptr f32 mut))) -> i64 (if (cpu-has-avx512) (return 1)) (if (cpu-has-avx2-fma) (v256-storeu-f32 p 0 (v256-setzero-f32))) (return 0))")
+        "can't combine v256 or v512 vectors")
+      (list "v256 vectors beside an AVX-512 BF16 check" "x86-64-linux" t
+        (cat i "(def g ((p (ptr f32 mut))) -> i64 (if (cpu-has-avx512-bf16) (return 1)) (if (cpu-has-avx2-fma) (v256-storeu-f32 p 0 (v256-setzero-f32))) (return 0))")
+        "can't combine v256 or v512 vectors")
+      (list "AVX-512 BF16 and AVX2 checks in one leaf" "x86-64-linux" t
+        (cat i "(def g () -> i64 (if (cpu-has-avx512-bf16) (return 2)) (if (cpu-has-avx2-fma) (return 1)) (return 0))") nil)
+      (list "variables named after the other width" "x86-64-linux" t
+        (cat i "(def g ((p (ptr f32 mut)) (cpu-has-avx512 i64)) -> i64 (let ((v512 i64 (+ cpu-has-avx512 1)) (f32x16 i64 2)) (if (cpu-has-avx2-fma) (v256-storeu-f32 p 0 (v256-setzero-f32))) (return (+ v512 f32x16))))") nil)
+      (list "AVX-512 check for an AVX2 contract" "x86-64-linux" t (cat i c "(def g ((p (ptr f32 mut))) -> i64 (if (cpu-has-avx512) (return (call-leaf cl p))) (return 0))") "call-leaf to (attrs avx2-fma) leaf cl outside")
+      (list "guard inside or" "x86-64-linux" t (cat i c "(def g ((p (ptr f32 mut)) (n i64)) -> i64 (if (or (cpu-has-avx2-fma) (> n 8)) (return (call-leaf cl p))) (return 0))") "call-leaf to (attrs avx2-fma) leaf cl outside")
+      (list "no guard" "x86-64-linux" t (cat "(def g ((p (ptr f32 mut))) -> i64 " w) "AVX2 operation outside")
+      (list "unguarded call" "x86-64-linux" t (cat c "(def g ((p (ptr f32 mut))) -> i64 (return (call-leaf cl p)))") "call-leaf to (attrs avx2-fma) leaf cl outside")
+      (list "flag without init" "x86-64-linux" t "(def g () -> i64 (if (cpu-has-avx2-fma) (return 1)) (return 0))" "needs a (cpu-features-init! off) leaf")
+      (list "no --allow-fp-simd" "x86-64-linux" nil "(def g ((p (ptr u8 mut))) -> i64 (attrs avx2-fma) (v256-storeu-i256 p 0 (v256-setzero-i256)) (return 0))" "requires --allow-fp-simd")
+      (list "probe without --allow-fp-simd" "x86-64-linux" nil "(def g () -> i64 (return (cpu-probe-avx2-fma)))" "requires --allow-fp-simd")
+      (list "bf16 without --allow-fp-simd" "x86-64-linux" nil "(def g ((n i64)) -> i64 (return (f32->bf16-bits (bf16-bits->f32 n))))" "requires --allow-fp-simd")
+      (list "v256 local in isr" "x86-64-none" t "(def g ((n i64)) -> i64 (attrs isr) (let ((x f32x8 (v256-setzero-f32))) (return n)))" "forbidden in (attrs isr) leaf")
+      (list "v256 store in isr" "x86-64-none" t "(def g ((p (ptr u8 mut))) -> i64 (attrs isr) (v256-storeu-i256 p 0 (v256-setzero-i256)) (return 0))" "forbidden in (attrs isr) leaf")
+      (list "cpu-has in isr" "x86-64-none" t (cat i "(def g () -> i64 (attrs isr) (if (cpu-has-avx2-fma) (return 1)) (return 0))") "forbidden in (attrs isr) leaf")
+      (list "f16 in isr" "x86-64-none" t "(def g ((n i64)) -> i64 (attrs isr) (return (f32->f16-bits 1.0)))" "forbidden in (attrs isr) leaf")
+      (list "contract marker written by hand" "x86-64-linux" t "(def g ((p (ptr f32 mut))) -> i64 (cpu-assume-avx2-fma) (v256-storeu-f32 p 0 (v256-set1-f32 1.5)) (return 0))" "(cpu-assume-avx2-fma) is internal to the compiler; mark the leaf (attrs avx2-fma)")
+      (list "contract marker below a guarded leaf" "x86-64-linux" t "(def g ((n i64)) -> i64 (attrs avx2-fma) (if (> n 0) (cpu-assume-avx2-fma)) (return 0))" "(cpu-assume-avx2-fma) is internal to the compiler")
+      (list "isr with avx2-fma" "x86-64-none" t "(def g () -> i64 (attrs isr avx2-fma) (return 0))" "cannot be combined with isr")
+      (list "aarch64" "aarch64-linux" t c "requires an x86-64 target")
+      (list "wasm32" "wasm32-none" t c "requires an x86-64 target")
+      (list "windows" "x86-64-windows" t c "isn't supported on x86-64-windows")
+      (list "v256 parameter" "x86-64-linux" t "(def g ((x f32x8)) -> i64 (return 0))" "unsupported parameter type")
+      (list "v256 return" "x86-64-linux" t "(def g () -> f32x8 (attrs avx2-fma) (return (v256-setzero-f32)))" "unsupported return type")
+      (list "lane type mismatch" "x86-64-linux" t "(def g ((n i64)) -> f32 (attrs avx2-fma) (return (v256-hsum-f32 (v256-set1-i32 n))))" "convert it with a v256-cast-* form")
+      (list "v256 in put-v128!" "x86-64-linux" t "(def g ((p (ptr u8 mut))) -> i64 (attrs avx2-fma) (put-v128! p 0 (v256-setzero-f32)) (return 0))" "must be a 128-bit SIMD vector")
+      (list "lane immediate" "x86-64-linux" t "(def g ((p (ptr f32 mut))) -> i64 (attrs avx2-fma) (put-v128! p 0 (v256-extractf128-f32 (v256-setzero-f32) 2)) (return 0))" "needs an integer literal in 0..1")
+      (list "read-only store" "x86-64-linux" t (cat "(def g ((p (ptr f32))) -> i64 (attrs avx2-fma) " w) "needs a mutable slice or pointer")
+      (list "f64 load from f32" "x86-64-linux" t "(def g ((p (ptr f32))) -> f64 (attrs avx2-fma) (return (v256-hsum-f64 (v256-loadu-f64 p 0))))" "needs (slice|ptr f64 or u8)")
+      (list "scalar half conversions on aarch64" "aarch64-linux" t "(def g ((n i64)) -> i64 (return (+ (f32->f16-bits (bf16-bits->f32 n)) (f32->bf16-bits (f16-bits->f32 n)))))" nil)
+      (list "scalar half conversions on wasm32" "wasm32-none" t "(def g ((n i64)) -> i64 (return (+ (f32->f16-bits (bf16-bits->f32 n)) (f32->bf16-bits (f16-bits->f32 n)))))" nil)
+      (list "extern trap mode" "x86-64-linux" t (cat i c) nil "--trap-mode" "extern")
+      (list "user statics beside the flag word" "x86-64-linux" t
+        (cat i "(static-buf sb 64)\n(def g ((x (ptr u8))) -> i64 (if (cpu-has-avx2-fma) (v256-storeu-i256 sb 32 (v256-loadu-i256 x 0))) (return (load-u8 sb 33)))") nil "--allow-static-mut")
+      (list "FP environment scope" "x86-64-linux" t
+        "(def g ((sv (slice u8 mut)) (a (ptr f32 mut))) -> i64 (attrs avx2-fma) (fp-env-enter! sv) (v256-storeu-f32 a 0 (v256-mul-f32 (v256-loadu-f32 a 0) (v256-set1-f32 1.5))) (fp-env-leave! sv) (return 0))" nil)
+      (list "stack-passed pointers" "x86-64-linux" t
+        (cat i "(def e8 ((a (ptr f32)) (b (ptr f32)) (c (ptr f32)) (d (ptr f32)) (e (ptr f32)) (f (ptr f32)) (g (ptr f32)) (o (ptr f32 mut))) -> i64 (attrs avx2-fma)\n"
+             "  (v256-storeu-f32 o 0 (v256-fmadd-f32 (v256-loadu-f32 a 0) (v256-loadu-f32 b 0) (v256-fmadd-f32 (v256-loadu-f32 c 0) (v256-loadu-f32 d 0) (v256-fmadd-f32 (v256-loadu-f32 e 0) (v256-loadu-f32 f 0) (v256-loadu-f32 g 0))))) (return 1))\n"
+             "(def g ((a (ptr f32)) (o (ptr f32 mut))) -> i64 (if (cpu-has-avx2-fma) (return (call-leaf e8 a a a a a a a o))) (return 0))") nil)
+      (list "bounded recursion" "x86-64-linux" t
+        (cat "(def- r ((p (ptr f32 mut)) (n i64) (depth i64)) -> i64 (attrs avx2-fma (max-depth 8)) (if (<= n 0) (return 0)) (v256-storeu-f32 p 0 (v256-set1-f32 2.0)) (return (call-leaf r p (- n 1) (+ depth 1))))\n"
+             "(def g ((p (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma) (return (call-leaf r p n 0)))") nil "--allow-bounded-recursion"))))
+
+;; Run the compiler rows at -O2.
+(def- run-cli-rows ((alien str) (irv str) (d str) (rows (list any))) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let* ((r (car rows)) (src (cat d "/neg.als")) (_w (write-file src (nth 3 r)))
+           (argv (append (list alien "--target" (nth 1 r) "-O2" "--file" src "--out-obj" (cat d "/neg.o") "--verify-ir" "--ir-verify-bin" irv)
+                         (append (if (nth 2 r) (list "--allow-fp-simd") nil) (cdr (cdr (cdr (cdr (cdr r)))))))))
+      (if (null (nth 4 r)) (run-ok (cat "accepts: " (nth 0 r)) argv) (run-fail (cat "rejects: " (nth 0 r)) (nth 4 r) argv))
+      (run-cli-rows alien irv d (cdr rows)))))
+
+;; Rows `(label old new expected-error)` applied to the verified MIR of `mut-src`.
+(def- mir-rows () -> (list any)
+  (let ((v2 "CPU flag word may only be read whole or written by the startup probe") (g "requires proven rt_has_avx2_fma guard"))
+    (list
+      (list "vzeroupper removed" "(105)\n" "" "returns with dirty upper YMM halves")
+      (list "guard inverted" "(6 \"ne\" 3)" "(6 \"e\" 3)" g)
+      (list "guard removed" "(28 0 0)\n(6 \"ne\" 3)\n(21)\n(0 3)\n" "" g)
+      (list "flag read replaced by a constant" "(15 0 \"xsd_xa_cpu_avx2_fma\")\n(2 0 0 0)" "(4 0 1)" g)
+      (list "flag read at an offset" "(2 0 0 0)" "(2 0 0 8)" v2)
+      (list "flag written from an argument" "(3 11 0 1)" "(3 11 0 7)" v2)
+      (list "probe removed before the store" "(103 1)\n" "" v2)
+      (list "probe with another register" "(103 1)" "(103 2)" "malformed AVX2 startup probe")
+      (list "flag row without its marker" " cpu-profile" "" "must carry the cpu-profile flag")
+      (list "flag read replaced by the runtime's flag" "(15 0 \"xsd_xa_cpu_avx2_fma\")\n(2 0 0 0)" "(16 0 \"rt_has_avx2_fma\")" "reads a runtime CPU flag instead of the startup flag word")
+      (list "isr leaf" "(\"xfn:cp\" 0 0 t" "(\"xfn:cp\" 0 0 isr" "not an ordinary leaf")
+      (list "contract list removed" "(cpu-pre \"xfn:lb\" \"xfn:sw\")" "" g)
+      (list "unknown contract leaf" "(cpu-pre \"xfn:lb\" \"xfn:sw\")" "(cpu-pre \"xfn:lb\" \"xfn:sw\" \"xfn:zz\")" "names an unknown leaf")
+      (list "duplicate contract list" "(cpu-pre \"xfn:lb\" \"xfn:sw\")" "(cpu-pre \"xfn:lb\" \"xfn:sw\") (cpu-pre \"xfn:lb\" \"xfn:sw\")" "malformed (cpu-pre ...)")
+      (list "32-byte store reaching the frame header" "(128 0 32 0)" "(128 0 112 0)" "overlaps protected frame header"))))
+
+;; Rows (same format) for control flow that leaves a leaf: calls, jumps and conditional jumps need the feature guard when they
+;; reach a contract leaf, and clean upper halves always. The last ones destroy the upper half of a live vector.
+(def- flow-rows () -> (list any)
+  (let ((g "requires proven rt_has_avx2_fma guard") (cp "(0 \"xfn:cp\")\n") (st "(211 2 8 0 0 0 3)\n") (up "reads an upper YMM half that vzeroupper"))
+    (list
+      (list "unguarded call to a contract leaf" cp (cat cp "(9 \"xfn:lb\")\n") g)
+      (list "unguarded jump to a contract leaf" cp (cat cp "(7 \"xfn:lb\")\n") g)
+      (list "unguarded conditional jump to a contract leaf" cp (cat cp "(28 7 7)\n(5 \"e\" \"xfn:lb\")\n") g)
+      (list "address of a contract leaf" cp (cat cp "(15 0 \"xfn:lb\")\n") "takes the address of an (attrs avx2-fma) leaf")
+      (list "call with dirty upper halves" st (cat st "(9 \"xfn:ini\")\n") "calls baseline code with dirty upper YMM halves")
+      (list "contract call with dirty upper halves" st (cat st "(9 \"xfn:lb\")\n") "calls baseline code with dirty upper YMM halves")
+      (list "jump with dirty upper halves" st (cat st "(7 \"xfn:ini\")\n") "jumps out of the leaf with dirty upper YMM halves")
+      (list "conditional jump with dirty upper halves" st (cat st "(28 7 7)\n(5 \"e\" \"xfn:ini\")\n") "jumps out of the leaf with dirty upper YMM halves")
+      (list "vzeroupper between a load and its store" "(127 0 7 0)\n" "(127 0 7 0)\n(105)\n" up)
+      (list "vzeroupper in front of a loop that carries vectors" "(163 0 0)\n(8 " "(105)\n(163 0 0)\n(8 " up)
+      (list "vzeroupper on the back edge" "(106 1 5 -80)\n" "(106 1 5 -80)\n(105)\n" up)
+      (list "call over a live vector" "(127 0 7 0)\n" "(127 0 7 0)\n(105)\n(9 \"xfn:ini\")\n" up)
+      (list "VEX.128 load over a live vector" "(127 0 7 0)\n" "(127 0 7 0)\n(81 0 7 0 1)\n" up))))
+
+;; Rows (same format) for a destroyed upper half that goes through the stack: `ymm0` loses its upper half, is stored whole and comes
+;; back through a `lea` alias of the slot, through `rsp` after it moved, through a variable index, a scalar load or a callee. The
+;; rows with a file name are the forged dumps of that name.
+(def- slot-rows () -> (list any)
+  (let* ((old "(127 0 7 0)\n(128 0 32 0)\n") (cp "(123 1 1 1)\n(128 0 32 1)\n") (sv "(107 4 32 0)\n(106 0 4 32)\n") (b64 "(10 6 64)\n(5 \"ae\" \"rt_prim_oob\")\n(40 0 0 6)\n")
+         (row (lambda ((nm str) (body str)) -> any (list (cat "destroyed half " nm) old (cat "(127 0 7 0)\n(105)\n" body) "reads an upper YMM half that vzeroupper"))))
+    (list
+      (funcall row "reloaded through a lea alias (atk_v5_launder.mir)" (cat "(107 4 0 0)\n(106 1 0 0)\n" cp))
+      (funcall row "reloaded after rsp moved (atk_v5_rsp_shift.mir)" (cat "(107 4 32 0)\n(12 4 32)\n(106 1 4 64)\n(11 4 32)\n" cp))
+      (funcall row "read by a callee (xcall_atk.mir)" (cat "(1 1 0)\n" sv "(105)\n(1 7 1)\n(4 6 64)\n(9 \"xfn:ini\")\n"))
+      (funcall row "read at a variable index (var_u8.mir)" (cat sv b64))
+      (funcall row "read by a vector load at a variable index (var_qret.mir)" (cat sv "(10 6 56)\n(5 \"a\" \"rt_prim_oob\")\n(187 0 0 6)\n"))
+      (funcall row "saved into a buffer through rbp (atk_v5_rbp_buf.mir)" (cat "(107 5 -112 0)\n(106 0 5 -112)\n" b64))
+      (funcall row "restored by a scalar load, then broadcast (atk_v5_1b.mir)"
+        (cat "(107 4 32 0)\n(2 11 4 32)\n(10 6 1)\n(5 \"ae\" \"rt_prim_oob\")\n(44 11 0 6 48)\n(259 1 11)\n(165 1 1)\n(128 0 32 1)\n"))
+      (funcall row "restored by a scalar load (atk_v5_own_loadu8.mir)" (cat "(107 4 32 0)\n(2 11 4 32)\n" b64)))))
+
+;; Rows (same format) for the flag word: a value other than the probe result, any other store, and every way its address could
+;; reach code that isn't checked against these rules.
+(def- flag-rows () -> (list any)
+  (let* ((lea "(15 11 \"xsd_xa_cpu_avx2_fma\")\n") (st "(3 11 0 1)\n") (rd "(2 0 0 0)\n") (cp "(0 \"xfn:cp\")\n")
+         (cl (cat cp "(15 11 \"xsd_xa_cpu_avx2_fma\")\n(2 0 11 0)\n")) (w "CPU flag word written outside the startup probe")
+         (u "uses the CPU flag word's address outside its load and store"))
+    (list
+      (list "flag forged after a read" (cat "(103 1)\n" lea st) (cat "(4 1 1)\n" lea "(2 0 11 0)\n" st) w)
+      (list "flag stored twice" st (cat st "(4 1 1)\n" st) w)
+      (list "flag forged from another leaf" cp (cat cl "(4 1 1)\n" st) w)
+      (list "flag forged by a byte store" cp (cat cl "(39 11 0 1)\n") u)
+      (list "flag forged by a constant store" cp (cat cl "(142 11 0 1)\n") u)
+      (list "flag forged by a vector store" cp (cat cl "(98 11 0 0)\n") u)
+      (list "flag forged by an exchange" cp (cat cl "(73 11 0 1)\n") u)
+      (list "flag address copied" cp (cat cl "(1 0 11)\n") u)
+      (list "flag address offset" cp (cat cl "(14 0 11 8)\n") u)
+      (list "flag address stored" cp (cat cl "(3 2 0 11)\n") u)
+      (list "flag address pushed" cp (cat cl "(18 11)\n") u)
+      (list "flag address moved to a vector register" cp (cat cl "(79 0 11)\n") u)
+      (list "flag address passed to a call" cp (cat cl "(9 \"xfn:ini\")\n") "calls baseline code with the CPU flag word's address")
+      (list "flag address passed to a conditional jump" cp (cat cl "(28 0 0)\n(5 \"e\" \"xfn:ini\")\n") "jumps out of the leaf with the CPU flag word's address")
+      (list "flag address passed to a trap" cp (cat cl "(28 0 0)\n(5 \"e\" \"rt_prim_oob\")\n") "jumps out of the leaf with the CPU flag word's address")
+      (list "flag address returned" rd "(2 1 0 0)\n(21)\n" "returns with the CPU flag word's address")
+      (list "flag address left in a scratch register" "(163 11 11)\n" "" "returns with the CPU flag word's address")
+      (list "flag word named by another instruction" cp (cat cp "(16 0 \"xsd_xa_cpu_avx2_fma\")\n") "CPU flag word named outside its address load"))))
+
+;; Rows (same format) for op 276, checked in the spelling of the dump: `k` = 256 + form.
+(def- spell-rows () -> (list any)
+  (let* ((e "malformed VEX.256 op 276")
+         (ld "(127 0 7 0)\n")
+         (two "(127 0 7 0)\n(127 1 7 0)\n(127 2 7 0)\n")
+         (un (lambda ((k i64)) -> any (list (cat "op 276 form " (str k) " with two different sources") ld (cat two "(276 0 1 2 " (str k) ")\n") e))))
+    (list
+      (funcall un 264) (funcall un 265) (funcall un 266) (funcall un 267)
+      (list "op 276 with form 0" ld (cat two "(276 0 1 1 256)\n") e) (list "op 276 with an unknown form" ld (cat two "(276 0 1 1 268)\n") e)
+      (list "op 276 with a negative immediate" ld (cat two "(276 0 1 1 -1)\n") e) (list "op 276 with an extra operand" ld (cat two "(276 0 1 1 265 0)\n") e)
+      (list "op 276 in unreachable code" "(4 0 1)\n(21)\n" "(4 0 1)\n(21)\n(276 0 1 2 265)\n(21)\n" e))))
+
+;; Leaf module behind the MIR rows.
+(def- mut-src () -> str
+  (cat (init-src) "(def cp ((a (slice u8)) (d (slice u8 mut)) (i i64)) -> i64\n"
+       "  (if (cpu-has-avx2-fma) (progn (v256-storeu-i256 d i (v256-loadu-i256 a i)) (return 1))) (return 0))\n"
+       "(def lb ((x (ptr u8)) (n i64)) -> i64 (attrs avx2-fma)\n"
+       "  (local-buf b 64) (v256-storeu-i256 b 32 (v256-loadu-i256 x 0)) (return (load-u8 b n)))\n"
+       "(def sw ((p (ptr f32)) (d (ptr f32 mut)) (n i64)) -> i64 (attrs avx2-fma)\n"
+       "  (let* ((a f32x8 (v256-loadu-f32 p 0)) (b f32x8 (v256-loadu-f32 p 8)) (i i64 0))\n"
+       "    (while (< i n) (let ((tt f32x8 a)) (set! a b) (set! b tt)) (set! i (+ i 1)))\n"
+       "    (v256-storeu-f32 d 0 a) (v256-storeu-f32 d 8 b) (return 0)))\n"))
+
+;; Replace the only occurrence of `old`; a stale row fails here rather than passing by accident.
+(def- swap ((label str) (text str) (old str) (new str)) -> str
+  (let ((i (s/index-of text old)))
+    (if (fx< i 0) (error (cat "[FAIL] stale MIR row: " label)) (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+;; Check every MIR row against the independent verifier.
+(def- run-mir-rows ((irv str) (d str) (text str) (rows (list any))) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let* ((r (car rows)) (p (cat d "/mut.mir")) (_w (write-file p (swap (nth 0 r) text (nth 1 r) (nth 2 r)))))
+      (run-fail (cat "verifier rejects: " (nth 0 r)) (nth 3 r) (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" p))
+      (run-mir-rows irv d text (cdr rows)))))
+
+;; Compile `mut-src`, then mutate its dump.
+(def- run-mutations ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let ((src (cat d "/mut.als")) (m (cat d "/base.mir")))
+    (write-file src (mut-src))
+    (run-ok "mutation base compiles" (list alien "--target" "x86-64-linux" "-O1" "--allow-fp-simd" "--file" src "--out-obj" (cat d "/mut.o") "--emit-mir" m))
+    (run-ok "mutation base verifies" (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" m "--obj-file" (cat d "/mut.o")))
+    (run-fail "verifier rejects: dump without --allow-fp-simd" "requires --allow-fp-simd" (list irv "--target" "x86-64-linux" "--strict-unpriv" "--air-file" m))
+    (run-mir-rows irv d (read-file m) (append (mir-rows) (append (flow-rows) (append (slot-rows) (append (flag-rows) (spell-rows))))))))
+
+;; Run the whole suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien (env-file-or "ALIEN_CLI_BIN" "./build/alien")) (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
+        (cc (find-host-cc)))
+    (sh/with-temp-dir "alien-s-v256-"
+      (lambda ((d str))
+        (write-file (cat d "/ops.als") (ops-als))
+        (write-file (cat d "/ops.c") (ops-c))
+        (write-file (cat d "/kern.als") (kern-als))
+        (write-file (cat d "/kern.c") (kern-c))
+        (write-file (cat d "/press.als") (press-als))
+        (write-file (cat d "/press.c") (press-c))
+        (write-file (cat d "/ret.als") (ret-als))
+        (write-file (cat d "/ret.c") (ret-c))
+        (write-file (cat d "/mix.als") (mix-als))
+        (write-file (cat d "/mix.c") (mix-c))
+        (if (equal cc "") (print "[SKIP] live execution: cc, gcc or clang not found") nil)
+        (let* ((r1 (build-run alien irv cc d "ops" "-O1")) (r2 (build-run alien irv cc d "ops" "-O2")) (r3 (build-run alien irv cc d "ops" "-Os"))
+               (k1 (build-run alien irv cc d "kern" "-O1")) (k2 (build-run alien irv cc d "kern" "-O2")) (k3 (build-run alien irv cc d "kern" "-Os"))
+               (p1 (build-run alien irv cc d "press" "-O1")) (p2 (build-run alien irv cc d "press" "-O2")) (p3 (build-run alien irv cc d "press" "-Os"))
+               (t1 (build-run alien irv cc d "ret" "-O1")) (t2 (build-run alien irv cc d "ret" "-O2")) (t3 (build-run alien irv cc d "ret" "-Os"))
+               (m1 (build-run alien irv cc d "mix" "-O1")) (m2 (build-run alien irv cc d "mix" "-O2")) (m3 (build-run alien irv cc d "mix" "-Os")))
+          (if (and (not (equal cc "")) (not (and r1 r2 r3 k1 k2 k3 p1 p2 p3 t1 t2 t3 m1 m2 m3))) (print "[SKIP] AVX2 path: this CPU lacks AVX2, FMA or F16C") nil))
+        (check-vzu d)
+        (run-probe-mods alien irv d (probe-mods))
+        (write-file (cat d "/image.als") (cl-src))
+        (run-ok "contract leaf in an ELF image"
+          (list alien "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--file" (cat d "/image.als") "--out-elf" (cat d "/image.elf") "--emit-mir" (cat d "/image.mir")))
+        (run-ok "verifier binds the ELF image to its MIR"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" (cat d "/image.mir") "--verify-elf-mir" (cat d "/image.elf")))
+        (run-cli-rows alien irv d (cli-rows))
+        (run-mutations alien irv d)
+        (print "[OK] Typed Alien-S v256 and f16/bf16 suite passed")
+        0))))

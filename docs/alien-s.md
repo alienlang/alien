@@ -94,7 +94,7 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
   - Unboxed 64-bit two's-complement integer (wrapping arithmetic, no BigInt promotion); by default all local variables, intermediate expressions, and return values are `i64` (with `u64` parameter/local annotations for explicit unsigned intent).
   - Integer literals must fit within signed 64-bit range (`-2^63 .. 2^63 - 1`, or full unsigned 64-bit `0x...` hex literals).
 - **Opt-in unboxed FP and portable `v128` SIMD (`--allow-fp-simd`, non-ISR leaves only):**
-  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2` SIMD locals across x86-64 (SSE/SSE2/SSSE3), AArch64 (ARMv8 NEON), and `wasm32-none` (SIMD128); see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction). On x86-64 ELF targets it also enables 512-bit [`v512` SIMD](#x86-64-v512-simd-avx-512-vnni-and-bf16).
+  - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2` SIMD locals across x86-64 (SSE/SSE2/SSSE3), AArch64 (ARMv8 NEON), and `wasm32-none` (SIMD128), plus guarded 256-bit `v256` locals on x86-64 (AVX2 + FMA3 + F16C) and scalar `f16`/`bf16` conversions; see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction). On x86-64 ELF targets it also enables 512-bit [`v512` SIMD](#x86-64-v512-simd-avx-512-vnni-and-bf16).
 - **Borrowed byte slices (`(slice u8)` and `(slice u8 mut)`):**
   - Valid in parameter positions only (never stored in locals or returned).
   - `(slice u8)` is read-only: any `put*!`, `field-put!`, `mmio-put-*!`, or mutating `atomic-*!` form on it is rejected at expansion time.
@@ -929,6 +929,7 @@ Verified leaf & fuzz coverage across the repository:
 - **Differential fuzzing against independent reference oracles (x86-64 & AArch64):**
   - [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln): differentially fuzzes all arithmetic, bit, slice, struct, trap-boundary, and BCE forms against the pure-Alien hosted reference interpreter [`tests/alien_s/alien_s_s1_fuzz_ref.aln`](../tests/alien_s/alien_s_s1_fuzz_ref.aln).
   - [`tests/alien_s/run_alien_s_s2_p1c_fuzz.aln`](../tests/alien_s/run_alien_s_s2_p1c_fuzz.aln): differentially fuzzes 2,048 generated leaves exercising checked MMIO, fences across `call-leaf` chains, loop versioning/hoisting, read-modify-write, proven-nonzero `tzcnt`, and eager conditions.
+  - [`alien_s_v256_simd_test.aln`](../tests/multi_target/freestanding/alien_s_v256_simd_test.aln): checks every `v256` operator and `f16`/`bf16` conversion against scalar C on both dispatch paths, and the guard, flag-word and `vzeroupper` rules against damaged MIR.
   - [`tests/alien_s/run_alien_s_s2_atomics_test.aln`](../tests/alien_s/run_alien_s_s2_atomics_test.aln) and [`tests/alien_s/run_alien_s_s2_mmio_test.aln`](../tests/alien_s/run_alien_s_s2_mmio_test.aln): verify checked 64-bit atomics, `(attrs isr)` hygiene, MMIO alignment traps, and privileged x86-64/AArch64 ISA intrinsics.
 - **Production `--strict-unpriv` bare-metal leaf suites (both x86-64 & AArch64):**
   - Layer-0 OS self-test ([`tests/alien_s/run_alien_s_os_selftest.aln`](../tests/alien_s/run_alien_s_os_selftest.aln)): **31/31** leaves.
@@ -1067,6 +1068,77 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       dominate the latch and required exits (including conditional accesses) remain in-loop. Loops that
       bounds-check a value that may be a 64-bit memory load, received directly or through an internal call,
       likewise remain in-loop because `--strict-unpriv` needs that check to dominate each access.
+  - **x86-64 `v256` SIMD (`--allow-fp-simd`, AVX2 + FMA3 + F16C):**
+    - **Targets:** x86-64 ELF (`x86-64-linux`, `x86-64-none`). Other targets, `x86-64-windows` included, reject every
+      `v256-*` form at compile time.
+    - **Types:** `let`/`let*` locals `f32x8`, `f64x4`, `i32x8`, `i64x4`, `i16x16`, `i8x32` (or `u8x32`), and `v256`, which
+      takes the type of its initializer. Integer lane types convert to each other for free where one is expected; between
+      `f32x8`, `f64x4` and integers use a `v256-cast-*` form. Like `v128`, they can't be parameters or returns.
+    - **CPU check:** every 256-bit operation must run under a taken `(if (cpu-has-avx2-fma) ...)`, or in a leaf marked
+      `(attrs avx2-fma)`. The compiler rejects anything else, and a marked leaf may only be called from guarded code or
+      from another marked leaf. `(and (cpu-has-avx2-fma) ...)` and an early return on `(not (cpu-has-avx2-fma))` count as
+      guards. A marked public leaf is a promise by its C caller that the CPU has AVX2, FMA and F16C.
+      - `(cpu-has-avx2-fma)` reads one private word in the object, which starts at 0, so the scalar path runs until startup
+        code says otherwise.
+      - `(cpu-features-init! off)` sets that word once at startup from CPUID and XGETBV (AVX2, FMA, F16C and enabled YMM
+        state). A nonzero `off` leaves it at 0: pass `getenv("ALIEN_NO_AVX2") != NULL` to keep the usual switch. Each object
+        that reads the word needs its own init call, and a module that reads it without an init site doesn't compile.
+      - `(cpu-probe-avx2-fma)` returns the live probe as `0`/`1` for a C dispatcher that keeps its own flag.
+      - The word is writable storage, so such a module needs `--out-obj`. Bounded recursion may sit beside it.
+    - **Loads and stores:** `(v256-loadu-{f32,f64,i256} p i)` and `(v256-storeu-{f32,f64,i256} p i v)` check all 32 bytes.
+      The `f32`/`f64` forms take a `(slice|ptr f32|f64)` indexed by element, and every form takes `u8` indexed by byte; the
+      `i256` forms take any element type.
+    - **Constants:** `v256-set1-{f32,f64,i64,i32,i16,i8}`, `v256-setzero-{f32,f64,i256}`. Constant splats move out of loops.
+    - **Float:** `v256-{add,sub,mul,min,max,and,or,xor,andnot}-{f32,f64}`, `v256-fmadd-{f32,f64}` (`a * b + c`, rounded
+      once), `v256-movemask-{f32,f64}`. `min` and `max` return the second operand on NaN and on zeros of either sign.
+    - **Integer:** `v256-{add,sub}-{i32,i64}`, `v256-mullo-i32`, `v256-{min,max}-{i32,i16}`, `v256-cmpgt-{i64,i32,i16}`,
+      `v256-{srli,slli}-{i32,i64}` (literal count), `v256-madd-i16->i32`, `v256-maddubs-u8xi8->i16`,
+      `v256-{and,or,xor,andnot}-i256`, `v256-blendv-i8`, `v256-movemask-i8`. Operand order matches the `_mm256_*` intrinsic.
+    - **Casts, halves and sums:** `v256-cast-{i256,f32,f64}->{i256,f32,f64}`, `v256-extractf128-{f32,f64}` and
+      `v256-extracti128-i256` (literal half `0`/`1`), `v256-hsum-{f32,f64,i32}`. `v256-hsum-f32` adds the two halves, then
+      `(0 + 1) + (2 + 3)`; `v256-hsum-f64` adds the halves, then `0 + 1`.
+    - **Half precision:** `v256-cvtph-f32` and `v256-cvtps-ph` (F16C), `v256-bf16x8->f32x8` and `v256-f32x8->bf16x8`, each
+      between an `f32x8` and a 128-bit vector of 8 half lanes. Narrowing rounds to nearest even.
+    - **Boundaries:** the compiler places `vzeroupper` before returns, calls and scalar or 128-bit FP code, never where a
+      256-bit value is live, loop-carried ones included. When 256-bit, 128-bit, `f32` and `f64` values together need more than
+      the 16 registers, the cheapest move to stack slots of their own size, as do vectors live across a call.
+    - **Independent check:** `alien-ir-verify` proves again, on the final instructions, that each AVX instruction and each
+      call or jump to a marked leaf is guarded, that only the startup probe writes the flag word and its address never
+      leaves the leaf, that no leaf returns, calls or jumps (conditionally or not) to other code with dirty upper halves,
+      and that no 256-bit instruction reads an upper half that `vzeroupper` or a call destroyed. A 256-bit store is such a
+      read, so a destroyed half never gets into memory.
+    - **With `v512`:** a module may hold leaves of both widths, but one leaf can't combine `v256` or `v512` vectors with vectors
+      or CPU checks of the other width. Give each width its own leaf, and let a leaf without wide vectors test
+      `(cpu-has-avx512)`, then `(cpu-has-avx2-fma)`, and call the match. An AVX-512 check doesn't guard `v256` code.
+  - **Scalar `f16` and `bf16` conversions (`--allow-fp-simd`, every Typed Alien-S target):** `(f16-bits->f32 h)`,
+    `(f32->f16-bits x)`, `(bf16-bits->f32 h)` and `(f32->bf16-bits x)` convert between an `f32` and the low 16 bits of an
+    `i64`. They round to nearest even, keep subnormals and signed zeros, and quiet NaNs with their sign and top payload bits.
+    They use integer instructions only and return the same bits as the F16C and `v256` forms.
+
+```lisp
+;; Dot product with one AVX2 + FMA path and one scalar path in the same binary.
+(def ml_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))
+
+(def- dot_avx2 ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32 (attrs avx2-fma)
+  (let* ((s f32x8 (v256-setzero-f32)) (i i64 0))
+    (while (<= i (- n 8))
+      (set! s (v256-fmadd-f32 (v256-loadu-f32 a i) (v256-loadu-f32 b i) s))
+      (set! i (+ i 8)))
+    (let ((r f32 (v256-hsum-f32 s)))
+      (while (< i n)
+        (set! r (f32+ r (f32* (load-f32 a i) (load-f32 b i))))
+        (set! i (+ i 1)))
+      (return r))))
+
+(def ml_dot ((a (ptr f32)) (b (ptr f32)) (n i64)) -> f32
+  (if (cpu-has-avx2-fma) (return (call-leaf dot_avx2 a b n)))
+  (let* ((r f32 0.0) (i i64 0))
+    (while (< i n)
+      (set! r (f32+ r (f32* (load-f32 a i) (load-f32 b i))))
+      (set! i (+ i 1)))
+    (return r)))
+```
+
   - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone
     strict-W^X callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--rodata-addr`,
     `--rodata-phys-addr`, `--entry` on ELF64 `*-none` targets only; stateless images emit a single `RX`
@@ -1278,8 +1350,8 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   independent bounded-recursion verification (`alien-ir-verify --strict-unpriv` on native targets and
   `--verify-wasm-fs` on `wasm32-none`), `-Os` cost-gated small `def-` inlining + frameless true leaves,
   signed `/` and `mod` + checked `udiv`/`urem`/`sdiv`/`srem`, hardware `crc32c*`, `secure-wipe!`, checked
-  MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128`) across
-  x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
+  MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128` and scalar `f16`/`bf16` conversions) across
+  x86-64/AArch64/`wasm32-none` and `v256` on x86-64 ELF, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
   `aarch64-none`, `x64-syscall0` on `x86-64-none`), opt-in `--allow-priv-isa` OS boot / `(attrs hw-isr)` /
   `(attrs hw-isr-err)` + `--smap` / `(attrs fpu-state-transfer)` FXSAVE+XSAVE / AArch64 EL1 + SMP TLBI
   intrinsics, multi-segment strict-W^X `--out-elf` (`--rodata-addr`/`--rodata-phys-addr`) +
@@ -1371,8 +1443,8 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
       rejects the image for the missing `_start`. Forging the signature companion and teaching the linker to alias
       the entry would hide the missing compiler form behind two unchecked claims, so the build does not do either.
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
-  - 256-bit `v256` (and so the 128- and 256-bit BF16 forms), standalone scalar `f16`/`bf16` types, and `v512` compares,
-    permutes, gathers, shifts and other lane-width conversions. 512-bit vectors cover x86-64 only (see [`v512`](#x86-64-v512-simd-avx-512-vnni-and-bf16)).
+  - `v256` and `v512` outside x86-64 ELF, or as parameters and returns. `v256` has no gathers, masked loads or lane permutes yet, and
+    `v512` no compares, permutes, gathers, shifts or other lane-width conversions (see [`v512`](#x86-64-v512-simd-avx-512-vnni-and-bf16)).
   - `v128` lane division, lane compares and selects, integer lane adds and shifts, and a free cast between lane types.
   - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
     [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.

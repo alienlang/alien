@@ -459,7 +459,7 @@
       (xav-gen-cross 273 rrr)
       (xav-gen-cross 274 (list r r '(0 1 2 7 12 16 24 31)))
       (xav-gen-cross 275 (list r r '(0 1 2 7 12 16 24 31)))
-      (xav-gen-cross 276 (list r r r '(0 1 85 170 255)))
+      (xav-gen-cross 276 (list r r r '(0 1 85 170 255 257 258 259 260 261 262 263)))
       (xav-gen-cross 277 rrr)
       (xav-gen-cross 278 (list r r r '(0 7 8 15)))
       ;; Wave-4B/4D f32/f64 cmp/blend/movemask/vfmadd132 opcodes 393..404, 406..409 (SSE/AVX2/AVX-512)
@@ -571,6 +571,7 @@
          (a (xav-gen-sse-mem 98 xregs m-bases m-disps a))
          ;; 103..113: CPUID, XGETBV, VZEROUPPER, AVX2, FMA3
          (a (xav-push-insts a (103) (104) (105)))
+         (a (xav-push-insts a (276 0 7 7 264) (276 8 15 15 264) (276 7 8 8 265) (276 15 0 0 265) (276 0 15 15 266) (276 8 7 7 266) (276 15 8 8 267) (276 0 7 7 267)))
          (a (xav-gen-sse-mem 106 xregs m-bases m-disps a))
          (a (xav-gen-sse-mem 107 xregs m-bases m-disps a))
          (a (xav-push-insts a (108 0 7 8) (108 8 12 15) (108 15 0 12)))
@@ -1002,8 +1003,8 @@
             (values t "fpx_bytes=OK")
             (values nil "numeric SIMD x86 fixture: text bytes differ")))))))
 
-;; Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..278, and the
-;; masked, VNNI and BF16 AVX-512 opcodes 464..471, against exact VEX and EVEX bytes taken from GNU as.
+;; Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..278, the masked, VNNI and
+;; BF16 AVX-512 opcodes 464..471, the extended op 276 forms and the `(103 1)` AVX2 startup probe against exact bytes from GNU as.
 (def- xav-check-avx2-int-encoding ((comp str) (td str)) -> (values bool str) (!fs !exec)
   (let* ((path (xav-path-join td "enc_avx2_int.elf"))
          (args (cat "(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) "
@@ -1033,7 +1034,9 @@
                     "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (387 15 8 12) "
                     "(464 0 4) (464 13 4) (464 9 1) (465 15 13 0 4) (465 8 12 64 4) (465 1 7 -8 8) (465 2 0 128 1) "
                     "(466 5 -72 0 4) (466 12 64 8 8) (467 15 8 4) (468 15 8 12) (468 0 15 8) "
-                    "(469 15 8 12) (469 0 15 8) (470 15 8) (470 0 15) (471 15 8 12) (471 0 15 8) (21)) ((46 1)) 0)"))
+                    "(469 15 8 12) (469 0 15 8) (470 15 8) (470 0 15) (471 15 8 12) (471 0 15 8) "
+                    "(276 15 8 12 257) (276 0 15 8 258) (276 8 15 0 259) (276 15 0 8 260) (276 12 3 9 261) (276 3 12 9 262) "
+                    "(276 9 1 14 263) (276 15 8 8 264) (276 8 15 15 265) (276 8 15 15 266) (276 15 8 8 267) (103 1) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
@@ -1060,12 +1063,14 @@
                    "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c4423d00fc"
                    "c5f892c8c4c17892cdc4c1fb92c962517cc9107d0062517cc91044240162f1fdc9108ff8ffffff62f17fc96f500262f1"
                    "7c491185b8ffffff6251fd491144240162517cc928f862523d4850fc62d2054850c0"
-                   "62523e4852fc62d2064852c062527e4872f862d27e4872c762523f4872fc62d2074872c0c3")))
+                   "62523e4852fc62d2064852c062527e4872f862d27e4872c762523f4872fc62d2074872c0"
+                   "c4413df5fcc4c20504c0c462052bc0c4417ddff8c4416565e1c4c11deed9c44175eacec4427d33f8c4427d13c7c4437d1df800c443fd00f808"
+                   "4885c9753c31c00fa283f8077233b8010000000fa281e10010003881f900100038751e31c90f01d024063c067513b80700000031c90fa289d9c1e90583e101eb0231c9c3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 1084) (xav-enc-hex-at-p raw 192 hex 0))
+          (if (and (fx>= (len raw) 1212) (xav-enc-hex-at-p raw 192 hex 0))
             (values t "avx2_int_bytes=OK")
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 

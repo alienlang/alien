@@ -2513,11 +2513,11 @@
 ;; True when `ty` is an internal Typed Alien-S 128-bit vector type.
 (def- xa-air-rt-s-v128-ty-p (ty) (xa-s3-v128-ty-p ty))
 
-;; True when `ty` is an allowed `let`/`let*` annotation: a scalar, `v128` or one of its lane types, or `v512` or one of its lane types.
-(def- xa-air-rt-s-let-ty-p (ty) (or (xa-air-rt-s-scalar-ty-p ty) (xa-s3-v128-let-ty-p ty) (xa-s3-v512-let-ty-p ty)))
+;; True when `ty` is an allowed `let`/`let*` annotation: a scalar, or `v128`, `v256` or `v512` or one of their lane types.
+(def- xa-air-rt-s-let-ty-p (ty) (or (xa-air-rt-s-scalar-ty-p ty) (xa-s3-v128-let-ty-p ty) (xa-s3-v256-let-ty-p ty) (xa-s3-v512-let-ty-p ty)))
 
 ;; Map an internal Typed Alien-S local type to its Alien-S v2 routine AST type.
-(def- xa-air-rt-s-v2-ty (ty) (xa-s3-v512-v2-ty ty))
+(def- xa-air-rt-s-v2-ty (ty) (if (xa-s3-v256-ty-p ty) (xa-s3-v256-v2-ty ty) (xa-s3-v512-v2-ty ty)))
 
 ;; Parse `(slice elem [mut])` into `(cons elem mut-p)` for `u8`, `f32`, `f64`, or nil.
 (def- xa-air-rt-s-slice-ty-info (ty)
@@ -2563,24 +2563,23 @@
     ((eq ty-sym 'v128)
      (let* ((typed (xa-air-rt-s-expr-type-pub init-e env fs))
             (actual (car typed)))
-       (if (xa-air-rt-s-v128-ty-p actual)
-         typed
+       (if (xa-air-rt-s-v128-ty-p actual) typed
          (error "Alien-S: v128 binding initializer must produce a 128-bit SIMD vector"))))
+    ((xa-s3-v256-let-ty-p ty-sym) (xa-s3-v256-let-init ty-sym init-e env fs))
     (t (error "Alien-S: unsupported let binding type"))))
 
 ;;; ---- Scalar FP & v128 SIMD Expression Expansion ----
 
 ;; True when `op` is a Typed Alien-S scalar FP or `v128` SIMD expression operator.
 (def- xa-air-rt-s-fp-expr-op-p (op)
-  (or (xa-s3-neon-expr-op-p op) (xa-s3-v128-expr-op-p op) (xa-s3-v512-expr-op-p op)
+  (or (xa-s3-neon-expr-op-p op) (xa-s3-v128-expr-op-p op) (xa-s3-v256-expr-op-p op) (xa-s3-v512-expr-op-p op)
       (and (symbolp op)
            (xa-set-has (symbol-to-string op)
              " f32 f64 f32+ f32- f32* f32/ f32-neg f32-abs f32-min f32-max f32-sqrt f32-eq f32-ne f32-lt f32-le f32-gt f32-ge f64+ f64- f64* f64/ f64-neg f64-abs f64-min f64-max f64-sqrt f64-eq f64-ne f64-lt f64-le f64-gt f64-ge f32->f64 f64->f32 i64->f32 f32->i64 i64->f64 f64->i64 f32->bits bits->f32 f64->bits bits->f64 load-f32 load-f64 ptr-load-f32 ptr-load-f64 load-v128 load-v128-f32 load-v128-u8 ptr-load-v128 ptr-load-v128-f32 ptr-load-v128-u8 v128-splat-f32 v128-splat-u8 v128-f32x4-add v128-f32x4-sub v128-f32x4-mul v128-f32x4-min v128-f32x4-max v128-f32x4-extract v128-f32x4-hsum v128-u8x16-add-sat v128-u8x16-sub-sat v128-u8x16-and v128-u8x16-or v128-u8x16-xor v128-u8x16-min v128-u8x16-max "))))
 
 ;; True when `op` is a Typed Alien-S scalar FP or `v128` SIMD store statement operator.
 (def- xa-air-rt-s-fp-stmt-op-p (op)
-  (and (symbolp op)
-       (or (xa-s3-v512-stmt-op-p op) (xa-set-has (symbol-to-string op)
+  (and (symbolp op) (or (xa-s3-v256-stmt-op-p op) (xa-s3-v512-stmt-op-p op) (xa-set-has (symbol-to-string op)
          " put-f32! put-f64! ptr-put-f32! ptr-put-f64! put-v128! put-v128-f32! put-v128-u8! ptr-put-v128! ptr-put-v128-f32! ptr-put-v128-u8! "))))
 
 ;; Map scalar FP comparison symbol to routine-v2 `f*` comparator and operand type `(cons ty v2-op)`.
@@ -2692,6 +2691,7 @@
   (cond
     ((xa-s3-neon-expr-op-p (car x)) (xa-s3-neon-expand x env fs))
     ((xa-s3-v128-expr-op-p (car x)) (xa-s3-v128-expand-expr x env fs))
+    ((xa-s3-v256-expr-op-p (car x)) (xa-s3-v256-expand-expr x env fs))
     ((xa-s3-v512-expr-op-p (car x)) (xa-s3-v512-expand-expr x env fs))
     (t (let* ((op (car x)) (n (xa-list-len x))
          (ci (xa-air-rt-s-fp-cmp-info op))
@@ -2805,9 +2805,9 @@
   (let ((op (car x))
         (n (xa-list-len x)))
     (cond
+      ((xa-s3-v256-stmt-op-p op) (xa-s3-v256-expand-stmt x env fs brk))
       ((xa-s3-v512-stmt-op-p op) (xa-s3-v512-expand-stmt x env fs brk))
-      ((not (fx= n 4))
-       (error (cat "Alien-S: " (cat (symbol-to-string op) " expects 3 operands"))))
+      ((not (fx= n 4)) (error (cat "Alien-S: " (cat (symbol-to-string op) " expects 3 operands"))))
       ((or (eq op 'put-f32!) (eq op 'put-f64!) (eq op 'ptr-put-f32!) (eq op 'ptr-put-f64!))
        (xa-air-rt-s-expand-fp-put op (nth 1 x) (nth 2 x) (nth 3 x) env fs brk))
       (t
@@ -2818,7 +2818,7 @@
 ;; True when `ty` in a Typed Alien-S signature uses FP/SIMD types.
 (def- xa-fs-sig-ty-fp-p (ty)
   (cond
-    ((or (eq ty 'f32) (eq ty 'f64) (xa-s3-v128-let-ty-p ty) (xa-s3-v512-let-ty-p ty)) t)
+    ((or (eq ty 'f32) (eq ty 'f64) (xa-s3-v128-let-ty-p ty) (xa-s3-v256-let-ty-p ty) (xa-s3-v512-let-ty-p ty)) t)
     ((and (pairp ty) (or (eq (car ty) 'ptr) (eq (car ty) 'slice)) (pairp (cdr ty)))
      (or (eq (nth 1 ty) 'f32) (eq (nth 1 ty) 'f64)))
     (t nil)))
@@ -2922,12 +2922,12 @@
 
 ;; True when AIR-L type `ty` is an opt-in `--allow-fp-simd` freestanding type (`f32`, `f64`, any 128-bit `vec`, or a `v512` type).
 (def- xa-fs-air-ty-fp-p (ty)
-  (cond ((pairp ty) (or (xa-s3-v128-air-ty-p ty) (xa-s3-v512-air-ty-p ty)))
+  (cond ((pairp ty) (or (xa-s3-v128-air-ty-p ty) (xa-s3-v256-air-ty-p ty) (xa-s3-v512-air-ty-p ty)))
     (t (let ((s (if (stringp ty) ty (str ty)))) (or (equal s "f32") (equal s "f64"))))))
 
 ;; True when AIR-L opcode `op` is in the strict positive opt-in `--allow-fp-simd` freestanding allowlist.
 (def- xa-fs-air-op-fp-p (op)
-  (or (xa-s3-v128-air-op-p op) (xa-set-has op " v.neon v.fma v.sdot v.f16.widen v.f16.narrow l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast l.cpu.has v.div v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.cmpgt v.select v.broadcast v.extract v.reduce ")))
+  (or (xa-s3-v128-air-op-p op) (xa-s3-v256-air-op-p op) (xa-set-has op " v.neon v.fma v.sdot v.f16.widen v.f16.narrow l.popcnt l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f64.f32 l.cvt.f32.f64 l.bitcast v.div v.load v.store v.add v.sub v.mul v.min v.max v.umin v.umax v.uadd.sat v.usub.sat v.and v.or v.xor v.cmpgt v.select v.broadcast v.extract v.reduce ")))
 
 ;; True when x86-64 MIR `ins` is in the `--allow-fp-simd` allowlist: SSE/SSE2/SSSE3, or a `v512` AVX-512 form that `xa-s3-v512-audit-mod` guarded.
 (def- xa-fs-x64-op-fp-ok-p (ins)
@@ -2935,8 +2935,8 @@
     (case op
       ((69 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119 151 152 153 154 155 156 168 169 170 179 181 184 185
         192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 217 218 219 220 221 222 223 224 319 320 362 363 364 411 412 413 414 415 416 417 418 447 448 449 450 451 452 453 454 476 477) t)
-      ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10))) (xa-s3-v512-mir-ok-p ins)))))
-      (else (xa-s3-v512-mir-ok-p ins)))))
+      ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (or (fx= k 0) (fx= k 1) (and (fx= op 211) (or (fx= k 9) (fx= k 10))) (xa-s3-v256-x64-mir-ok-p ins) (xa-s3-v512-mir-ok-p ins)))))
+      (else (or (xa-s3-v256-x64-mir-ok-p ins) (xa-s3-v512-mir-ok-p ins))))))
 
 ;; True when AArch64 MIR opcode `op` is in the strict positive ARMv8 baseline FP/NEON `--allow-fp-simd` allowlist.
 (def- xa-fs-a64-op-fp-ext-p (op)

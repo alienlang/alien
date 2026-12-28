@@ -1165,7 +1165,7 @@
          (not (xa-air-v-has-attr-p e-attrs "hw-isr"))
          (not (xa-air-v-has-attr-p e-attrs "hw-isr-err"))
          (equal (xa-fs-p3-fn-isa-attr caller-fn) (xa-fs-p3-fn-isa-attr callee-fn))
-         (or (xa-s3-v512-fn-p caller-fn) (not (xa-s3-v512-fn-p callee-fn)))
+         (xa-s3-v256-inline-ok-p caller-fn callee-fn)
          (or (not (xa-air-v-has-attr-p c-attrs "isr")) (xa-air-v-has-attr-p e-attrs "isr")))))
 
 ;; True when any parameter in leaf metadata param list `ps` has a Wasm32 32-bit narrowed ABI type (`usize`/`isize`/`u32`/`i32`/`c-ptr`/`ptr`/`slice`).
@@ -1481,12 +1481,18 @@
   (if (and (pairp tail) (pairp (car tail)) (xa-air-proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
-           (pr (xa-fs-p3-check-def-attrs as nil nil nil))
+           (avx-p (xa-air-rt-in-list-p 'avx2-fma as))
+           (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil))
            (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error "Alien-S: (attrs avx512) cannot be combined with an isr or fpu-state-transfer leaf") t)))
-      (if (and (nth 0 pr) (not (null (nth 1 pr))))
-        (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)")
-        (list (nth 0 pr) (nth 1 pr) body (nth 2 pr))))
+      (cond
+        ((and (nth 0 pr) (not (null (nth 1 pr)))) (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)"))
+        ((and avx-p (nth 0 pr)) (error "Alien-S: (attrs avx2-fma) cannot be combined with isr, hw-isr or fpu-state-transfer"))
+        (t (list (nth 0 pr) (nth 1 pr) (if avx-p (xa-s3-v256-attr-body body) body) (nth 2 pr)))))
     (list nil nil tail nil)))
+
+;; `xs` without its first occurrence of symbol `s` (`acc` holds the reversed prefix).
+(def- xa-fs-p3-drop-sym (xs s acc)
+  (cond ((null xs) (reverse acc)) ((eq (car xs) s) (xa-rev-prepend acc (cdr xs))) (t (xa-fs-p3-drop-sym (cdr xs) s (cons (car xs) acc)))))
 
 ;; Compatibility wrapper returning `(isr-p . body-stmts)` for callers (e.g. `src/comp/xa_fs_s3_static.aln`).
 (def xa-air-rt-s-parse-def-attrs (tail)

@@ -2576,7 +2576,8 @@
                                           "-v1 xa-air-mir-dump root is disallowed with --allow-extern-leaf (use xa-air-mir-dump-v2)" nil)
                                         (if (and (not strict-p) (or (not (null hmod)) (not (null lmod)))) (xav-amir-check-unpriv-d4a-fns mir-fns) nil)
                                         (if (and strict-p (or (xav-rt-fs-target-p rt-tbls) (equal (str mode) "x64-alien-s") (xav-rt-allow-fp-simd-p rt-tbls)))
-                                          (xav-amir-check-fs-fp-fns mir-fns (xav-rt-allow-fp-simd-p rt-tbls)) nil))))
+                                          (xav-amir-check-fs-fp-fns (if (xav-rt-v256-ok-p rt-tbls) (xav-y-base-fns mir-fns nil) mir-fns)
+                                            (xav-rt-allow-fp-simd-p rt-tbls)) nil))))
                       (if (not (null d4a-err))
                         (values nil (cat "[" (str mode) " MIR] " d4a-err) (fx+ nf-h nf-l) 0 0)
                       (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
@@ -2635,7 +2636,8 @@
                             (let ((ferr (if (or (null mir-fns) (xav-bopts-fpx-p bopts)) nil
                                           (xav-amir-fpx-guard-fns-ex mir-fns
                                             (fxor (if (xav-v5-rt-p rt-tbls) 9 0) (fxor (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-crc32-p rt-tbls)) 32 0)
-                                                  (if (and strict-p (xav-rt-raw-s-p tbls) (xav-rt-allow-fp-simd-p rt-tbls)) 4 0)))))))
+                                                  (fxor (if (and strict-p (xav-rt-raw-s-p tbls) (xav-rt-v256-ok-p rt-tbls)) 3 0)
+                                                        (if (and strict-p (xav-rt-raw-s-p tbls) (xav-rt-allow-fp-simd-p rt-tbls)) 4 0))))))))
                               (if (not (null ferr))
                                 (values nil (cat "[" (str mode) " MIR] " ferr) (fx+ nf-h nf-l) m-fns m-insts)
                                 (let ((is-raw-s-mode (and (equal mode "x64-alien-s") (null hmod) (null lmod) (not (xav-rt-image-fpx-p rt-tbls)))))

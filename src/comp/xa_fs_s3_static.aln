@@ -514,6 +514,15 @@
         (xa-fs-s3-mk 'i64 "xa_fpu_size" ".bss" 8 8 'i64 nil 'local nil nil 1 'fpu-prof (fx+ idx0 1) nil nil)
         (xa-fs-s3-mk 'i64 "xa_fpu_mxcsr" ".bss" 8 8 'i64 nil 'local nil nil 1 'fpu-prof (fx+ idx0 2) nil nil)))
 
+;; True when the module reads the AVX2 + FMA + F16C startup flag; reading it without a `(cpu-features-init! off)` site,
+;; which would leave the fast path dead, and flat images, which have no writable word, are errors.
+(def- xa-fs-s3-cpu-flag-p (forms flat-p)
+  (let ((ni (xa-fs-s3-count-op forms 'cpu-features-init! 0)) (nh (xa-fs-s3-count-op forms 'cpu-has-avx2-fma 0)))
+    (cond ((and (fx= ni 0) (fx= nh 0)) nil)
+          ((fx= ni 0) (error "Alien-S: (cpu-has-avx2-fma) needs a (cpu-features-init! off) leaf in the same module"))
+          (flat-p (error "freestanding: (cpu-features-init! off) requires --out-obj (its flag is a writable .bss word)"))
+          (t t))))
+
 ;; True when lexical `env` carries `sctx` with cached x86-64 FPU CPU profile enabled.
 (def xa-fs-s3-has-fpu-prof-p (env)
   (let ((sctx (xa-sb-get-val "xa-s-sctx" env)))
@@ -611,8 +620,9 @@
                  (error "freestanding: (x64-fpu-probe!) requires --out-obj (writable .bss profile words; flat --out-bin/--out-elf images keep S3-6 inline CPUID)"))
                 (t t)))
          (has-prof (fx= np 1))
+         (has-cpu (xa-fs-s3-cpu-flag-p forms (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6)))))
          (pmode (xa-s3-v512-probe-mode forms isa okind (xa-tgt-name td) (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6)))))
-         (has-st (or has-user-st has-prof (not (null pmode))))
+         (has-st (or has-user-st has-prof has-cpu (not (null pmode))))
          (_out (if (and has-user-st (or (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
                  (error "freestanding: static storage requires --out-obj (flat --out-elf/--out-bin images have no loader for .bss/.data/.tbss)")
                  t))
@@ -626,9 +636,9 @@
                 (xa-fs-s3-resolve-records urs0 (xa-fs-s3-rec-map urs0 (map)) (xa-fs-s3-callable-emits forms (xa-fs-s3-leaf-addresses leaves (map))) nil)
                 nil))
          (rs0 (if has-prof (xa-append-fast urs (xa-fs-s3-fpu-prof-recs (xa-list-len urs))) urs))
-         (rs (if (null pmode) rs0
-               (xa-append-fast rs0 (xa-s3-v512-probe-recs pmode (xa-list-len rs0)
-                 (lambda (nm sec i) (xa-fs-s3-mk 'i64 nm sec 8 8 'i64 nil 'local nil nil 1 'cpu-prof i nil nil))))))
+         (cpu-mk (lambda (nm sec i) (xa-fs-s3-mk 'i64 nm sec 8 8 'i64 nil 'local nil nil 1 'cpu-prof i nil nil)))
+         (rs1 (if has-cpu (xa-append-fast rs0 (list (funcall cpu-mk "xa_cpu_avx2_fma" ".bss" (xa-list-len rs0)))) rs0))
+         (rs (if (null pmode) rs1 (xa-append-fast rs1 (xa-s3-v512-probe-recs pmode (xa-list-len rs1) cpu-mk))))
          (rm (xa-fs-s3-rec-map urs (map)))
          (_mg (xa-fs-s3-mod-gates rs cfg okind))
          (iso (if has-user-st (xa-fs-s3-isr-scan forms rm (map) (map)) nil))
