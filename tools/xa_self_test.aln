@@ -51,6 +51,37 @@
       (put cfg "bad-arg" (car res))
       (put cfg "phases" (cdr res)))))
 
+;; First element of xs that is not in ys, or -1.
+(def xat-phase-not-in (xs ys)
+  (cond
+    ((null xs) -1)
+    ((xat-int-in-list (car xs) ys) (xat-phase-not-in (cdr xs) ys))
+    (t (car xs))))
+
+;; Elements of xs that are not in ys, in order, after the reversed ones in acc.
+(def xat-phases-without (xs ys acc)
+  (if (null xs)
+    (reverse acc)
+    (xat-phases-without (cdr xs) ys (if (xat-int-in-list (car xs) ys) acc (cons (car xs) acc)))))
+
+;; Nil when --skip-phases selects exactly the phases of the runner's own list that it does not name, else a failure.
+(def xat-phase-select-selfcheck ()
+  (let* ((all (xat-all-phase-nums)) (skip (list 1 6 17)) (left (get (xat-parse-skip-phases (map) "1,6,17") "skip-phases")) (rest (xat-phases-without all left nil)))
+    (if (and (equal left skip) (equal (xat-phases-without all rest nil) skip) (fx= (fx+ (len rest) 3) (len all))
+             (not (null (get (xat-parse-skip-phases (map) "1,1") "bad-arg"))) (null (get (xat-parse-skip-phases (map) "1,1") "skip-phases")))
+      nil
+      "--skip-phases does not select the rest of the phase list")))
+
+;; Parse `--skip-phases LIST`: every phase of the runner's own list except these. A phase that the runner does not have is
+;; an error, so a caller that runs the named ones elsewhere cannot lose one.
+(def xat-parse-skip-phases (cfg v)
+  (let* ((res (xat-parse-phases-loop v nil)) (err (car res)) (odd (if (null err) (xat-phase-not-in (cdr res) (xat-all-phase-nums)) -1)))
+    (cond
+      ((not (null (get cfg "skip-phases"))) (put cfg "bad-arg" "--skip-phases is given twice"))
+      ((not (null err)) (put cfg "bad-arg" (cat "--skip-phases" (sub err 8 (len err)))))
+      ((fx>= odd 0) (put cfg "bad-arg" (cat "--skip-phases names phase " (str odd) ", which does not exist")))
+      (t (put cfg "skip-phases" (cdr res))))))
+
 ;; True when p starts with an ASCII drive letter and a root separator.
 (def xat-drive-path-p (p)
   (and (fx>= (len p) 3) (fx= (at p 1) 58)
@@ -184,7 +215,7 @@
           (rem (cdr args)))
       (cond
         ((and (member a (list "--dir" "--compiler" "--eval" "--linker" "--cli"
-                              "--only" "--phases" "--jobs" "--skip-out" "--summary-out"
+                              "--only" "--phases" "--skip-phases" "--jobs" "--skip-out" "--summary-out"
                               "--work-dir" "--regress-dir"))
               (or (null rem) (equal (car rem) "") (xat-startswith (car rem) "--")
                   (equal (car rem) "-h")))
@@ -205,6 +236,8 @@
          (xat-parse-args-loop (cdr rem) (xat-parse-jobs cfg (car rem))))
         ((and (equal a "--phases") (pairp rem))
          (xat-parse-args-loop (cdr rem) (xat-parse-phases cfg (car rem))))
+        ((and (equal a "--skip-phases") (pairp rem))
+         (xat-parse-args-loop (cdr rem) (xat-parse-skip-phases cfg (car rem))))
         ((equal a "--worker")
          (xat-parse-args-loop rem (put cfg "worker" t)))
         ((equal a "--skip-bootstrap")
@@ -232,6 +265,8 @@
       ((not (null (get cfg "bad-arg"))) cfg)
       ((and (fx>= (get cfg "only") 0) (not (null (get cfg "phases"))))
        (put cfg "bad-arg" "--only and --phases cannot be combined"))
+      ((and (not (null (get cfg "skip-phases"))) (or (fx>= (get cfg "only") 0) (not (null (get cfg "phases")))))
+       (put cfg "bad-arg" "--skip-phases cannot be combined with --only or --phases"))
       ((and (not (null (get cfg "skip-bootstrap"))) (fx= (get cfg "only") 2))
        (put cfg "bad-arg" "--skip-bootstrap cannot be combined with --only 2"))
       (t cfg))))
@@ -361,12 +396,12 @@
      (xat-order-phase-deps (cdr phases) t))
     (t (cons (car phases) (xat-order-phase-deps (cdr phases) defer-3)))))
 
-;; Determine the phase list to run from `--only`, `--phases`, or all 24 phases by default.
+;; Determine the phase list to run from `--only`, `--phases`, `--skip-phases`, or all 24 phases by default.
 (def xat-selected-phases (cfg)
   (cond
     ((fx>= (get cfg "only") 0) (list (get cfg "only")))
     ((not (null (get cfg "phases"))) (xat-order-phase-deps (get cfg "phases") nil))
-    (t (xat-all-phase-nums))))
+    (t (xat-phases-without (xat-all-phase-nums) (get cfg "skip-phases") nil))))
 
 ;; Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
 ;; printed verbatim).
@@ -818,7 +853,7 @@
 
 ;; Return the CLI usage and environment help text for `alien-test`.
 (def xat-usage-line ()
-  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h] | alien-test --version\n  --work-dir is a parent for per-run scratch; existing contents are preserved. On Windows it needs a drive or a share and defaults to the current directory.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
+  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST | --skip-phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h] | alien-test --version\n  --work-dir is a parent for per-run scratch; existing contents are preserved. On Windows it needs a drive or a share and defaults to the current directory.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
 
 ;; Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 (def xat-main-run (t0 cfg) (!io !fs !net !exec !actors !try)
@@ -827,6 +862,7 @@
       (progn
         (print (cat "=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler="
                     (get cfg "compiler") ") ==="))
+        (if (or (null (get cfg "skip-phases")) (not (null (get cfg "bad-arg")))) nil (print (cat "  phases: " (str (xat-selected-phases cfg)))))
         (if (get cfg "windows") (print "  [SKIP] dependency preflight: POSIX tools are not used on Windows") (xat-preflight)))
       nil)
     (if (not (null (get cfg "bad-arg")))
@@ -838,7 +874,7 @@
           (progn (print (cat "[FAIL] " (cdr td-res))) 1)
           (let ((td (cdr td-res)))
             (if (and (fx< (get cfg "only") 0)
-                     (null (get cfg "phases"))
+                     (null (get cfg "phases")) (null (get cfg "skip-phases"))
                      (not worker-p) (not (get cfg "darwin")) (not (get cfg "windows"))
                      (fx> (get cfg "jobs") 1))
               (xat-cleanup-and-finish-cfg cfg td t0 (xat-run-parallel-phases cfg td))

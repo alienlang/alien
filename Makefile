@@ -916,17 +916,88 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln
 	@printf '[N/A] freestanding_lib_and_air_opt_test.aln: Linux-only (requires build/alien-compiler-selftest and x86-64 ELF host)\n'
 
+# Shell helpers that run independent checks ("lanes") at the same time, for POSIX sh and the bash 3.2 of macOS. The macOS CI
+# job gets the same text from `make lanes-sh`.
+#  lanes_open: make the private directory $lanes. When the shell exits for any reason, a signal included, every lane still
+#     running is stopped, its partial log is printed and $lanes is removed.
+#  lanes_cancel: what a signal runs. It ignores further signals first, because make passes on its own and a second one would
+#     end the cleanup half way.
+#  lanes_hold, lanes_go: a signal between the two ends the shell at lanes_go. Start and note a lane between them, or a
+#     signal in that gap would lose it.
+#  lane NAME PID: note the background job PID, started under `set -m` so that it leads a process group. Its output goes to
+#     $lanes/NAME.log. A lane without that file writes straight to the terminal.
+#  lanes_start NAME COMMAND...: start COMMAND as a lane with $lanes/NAME as its TMPDIR.
+#  lanes_wait: print each log as soon as its lane ends, so that a lane that hangs holds back only its own. Sets lanes_rc=1
+#     if any lane exits nonzero.
+#  lanes_kill PID...: stop these lanes: TERM, then KILL after LANES_GRACE seconds (default 2; a cancelled GitHub job has
+#     about 7 s before its own TERM). lanes_wait does this for what a lane leaves behind. It reaches the child processes,
+#     the process groups of the lanes and those seen below them, but not a process that moved to its own session after
+#     its parent ended. Without a process list, only the groups of the lanes.
+define LANES_SH
+lanes_cancel() { trap '' HUP INT TERM; exit 1; }; \
+lanes_open() { lanes=; lanes_live=; lanes_rc=0; trap 'lanes_stop' EXIT; trap 'lanes_cancel' HUP INT TERM; \
+	lanes=$$(mktemp -d "$${TMPDIR:-/tmp}/ln.XXXXXX"); }; \
+lanes_hold() { lanes_sig=; trap 'lanes_sig=1' HUP INT TERM; }; \
+lanes_go() { trap 'lanes_cancel' HUP INT TERM; [ -z "$$lanes_sig" ] || lanes_cancel; }; \
+lane() { lanes_live="$$lanes_live $$1:$$2"; }; \
+lanes_start() { _n=$$1; shift; mkdir -- "$$lanes/$$_n"; lanes_hold; set -m; \
+	TMPDIR="$$lanes/$$_n" "$$@" > "$$lanes/$$_n.log" 2>&1 & lane "$$_n" "$$!"; set +m; lanes_go; }; \
+lanes_print() { \
+	if [ -n "$${GITHUB_ACTIONS:-}" ]; then echo "::group::$$1 ($$2)"; else echo "=== $$1 ($$2) ==="; fi; \
+	if [ -f "$$lanes/$$1.log" ]; then cat -- "$$lanes/$$1.log"; [ -z "$$(tail -c 1 "$$lanes/$$1.log")" ] || echo; fi; \
+	[ -z "$${GITHUB_ACTIONS:-}" ] || echo "::endgroup::"; }; \
+lanes_busy() { case " $$(ps -o ppid= -o stat= -p "$$1" 2>/dev/null) " in \
+	*" $$$$ "*Z*) return 1;; *" $$$$ "*) return 0;; "  ") kill -0 "$$1" 2>/dev/null;; *) return 1;; esac; }; \
+lanes_wait() { while [ -n "$$lanes_live" ]; do for _l in $$lanes_live; do _p=$${_l##*:}; _s=0; \
+	! lanes_busy "$$_p" || continue; \
+	wait "$$_p" || _s=$$?; lanes_kill "$$_p"; \
+	lanes_hold; _left=; for _m in $$lanes_live; do [ "$$_m" = "$$_l" ] || _left="$$_left $$_m"; done; lanes_live=$$_left; \
+	lanes_print "$${_l%:*}" "exit $$_s"; [ "$$_s" = 0 ] || { echo "FAIL: lane $${_l%:*} exited $$_s" >&2; lanes_rc=1; }; lanes_go; \
+	done; [ -z "$$lanes_live" ] || sleep 1; done; }; \
+lanes_scan() { _t=$$(ps -A -o pid= -o ppid= -o pgid= -o stat=) && [ -n "$$_t" ] || return 1; \
+	_o=$$(printf '%s\n' "$$_t" | awk -v seen="$$lanes_seen" -v self="$$$$" ' \
+	BEGIN { n = split(seen, a, " "); for (i = 1; i <= n; i++) g[a[i]] = 1 } \
+	{ p[NR] = $$1; q[NR] = $$2; r[NR] = $$3; z[NR] = $$4; if ($$1 == self) mine = $$3 } \
+	END { do { c = 0; for (i = 1; i <= NR; i++) if (!(p[i] in k) && p[i] != self \
+		&& ((q[i] == self && (p[i] in g)) || (q[i] in k) || (r[i] != mine && (r[i] in g)))) { k[p[i]] = 1; c = 1; if (r[i] != mine) g[r[i]] = 1 } } while (c); \
+		for (i = 1; i <= NR; i++) if ((p[i] in k) && z[i] !~ /^Z/) printf "%s ", p[i]; \
+		printf "|"; for (i in g) printf "%s ", i }') || return 1; lanes_pids=$${_o%%|*}; lanes_seen=$${_o#*|}; }; \
+lanes_kill() { lanes_seen=$$*; _i=0; while [ "$$_i" -lt $$(($${LANES_GRACE:-2} * 2 + 4)) ]; do \
+	lanes_scan || { lanes_pids=; for _g in $$lanes_seen; do lanes_pids="$$lanes_pids -$$_g"; done; }; \
+	[ -n "$$lanes_pids" ] || break; _g=KILL; [ "$$_i" -ge $$(($${LANES_GRACE:-2} * 2)) ] || _g=TERM; \
+	kill -s "$$_g" -- $$lanes_pids 2>/dev/null || :; sleep 0.5; _i=$$((_i + 1)); done; }; \
+lanes_stop() { trap '' HUP INT TERM; trap - EXIT; _q=; for _l in $$lanes_live; do _q="$$_q $${_l##*:}"; done; \
+	[ -z "$$_q" ] || lanes_kill $$_q; \
+	for _l in $$lanes_live; do lanes_print "$${_l%:*}" "stopped, log so far"; done; [ -z "$$lanes" ] || rm -rf -- "$$lanes"; }
+endef
+
+.PHONY: lanes-sh
+lanes-sh:
+	@printf '%s\n' $(call sh-quote,$(LANES_SH))
+
 # Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test
 # run (which includes Phase 0) passes --skip-bootstrap.
+# Four checks run at the same time. Phase 1 compiles the whole compiler with its self-tests: it starts with a long
+# single-core part that needs little memory, and the other three checks are short and small, so they fit beside it.
+# Phases 6 and 17 wait on actor timers, so they run alone at the end. The second check gets every other phase of the
+# list that alien-test itself runs: --skip-phases refuses a phase that is named twice or does not exist. Each check has
+# its own TMPDIR (short, for socket paths). A check that exits nonzero fails the target after all of them ran.
+DARWIN_HEAVY_PHASES := 1
+DARWIN_TIMED_PHASES := 6,17
 .PHONY: test-darwin-full
 test-darwin-full:
 	@for t in "$(CC)" "$(DARWIN_CC)" cmp shasum; do \
 		command -v "$$t" >/dev/null || { echo "test-darwin-full: $$t not found" >&2; exit 1; }; done
 	$(MAKE) bootstrap
 	$(MAKE) render-src
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test --skip-bootstrap
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); $(LANES_SH); PATH="$(TOOL_PATH)"; export PATH; lanes_open; \
+	lanes_start heavy build/alien-test --skip-bootstrap --phases $(DARWIN_HEAVY_PHASES); \
+	lanes_start rest build/alien-test --skip-bootstrap --skip-phases $(DARWIN_HEAVY_PHASES),$(DARWIN_TIMED_PHASES); \
+	lanes_start p10 $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln; \
+	lanes_start p11 $(TIMEOUT_120) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln; \
+	lanes_wait; \
+	lanes_start timed build/alien-test --skip-bootstrap --phases $(DARWIN_TIMED_PHASES); \
+	lanes_wait; exit "$$lanes_rc"
 else
 test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-run build/alien-fmt build/alien-pkg build/alien-eval build/alien-ir-verify build/alien-lean build/xa_compiler_all.aln build/xa_fmt_all.aln \
 		build/alien-verify build/alien-render build/alien-link build/alien-air-eval build/alien-test

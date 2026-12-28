@@ -984,7 +984,7 @@ make test-mt
     and bounded pruning.
 - **Render & test scope:** `make render-src` uses a private stamp directory, `sh/rand-hex` uses the OS CSPRNG, the BSD env fallback preserves renderer vars without `env -0`, and [`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) needs no GNU `sed`/`stat`.
 - **Native verification:**
-  - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, and runs `build/alien-test --only 0`, `make render-src`, and `build/alien-test`.
+  - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, runs `make render-src`, then runs every `build/alien-test` phase, P10-MT1 and P11-MT1. Four checks run at once with separate logs; the timer phases 6 and 17 run alone at the end.
   - The native runner executes the full source audit and portable subsets of the test stages (AIR verification, runtime/optimizer parity, kqueue actors, types, collections, stdlib, macros), reporting Linux-only fixtures as skips. `make test-mt` is the Apple SDK and multi-target smoke gate.
 - **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/apple/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
 

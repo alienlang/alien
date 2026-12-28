@@ -2956,6 +2956,7 @@
          (m (put m "jobs" 16))
          (m (put m "skip-bootstrap" nil))
          (m (put m "phases" nil))
+         (m (put m "skip-phases" nil))
          (m (put m "worker" nil))
          (m (put m "skip-out" ""))
          (m (put m "summary-out" ""))

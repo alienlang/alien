@@ -47,8 +47,8 @@
 #                             ARM64 execution of core ACR static ELFs (t01, t02, t07, t_r16, t72), plus
 #                             `make test-multicore` with the cross-built AArch64 Linux host tools.
 #   macos-arm64               `macos-15`: starts immediately after `bootstrap-and-crossbuild`; SDK layout asserts,
-#                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate, Vulkan adapter,
-#                             cache hit, SwiftPM XCFramework, NEON/SDOT + Metal MSL, `make test-mt`, and
+#                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate, Vulkan adapter +
+#                             SwiftPM XCFramework + NEON/SDOT + Metal MSL in parallel, cache hit, `make test-mt`, and
 #                             `make test-multicore` (explicit [SKIP] lines: macOS has no /proc/self/task).
 #   win64-stock-crossbuild    downloads `linux-x64-build`: compiles the stock Win64 COFF objects and uploads
 #                             `win64-stock-objs` for `windows-x64-stock`.
@@ -1659,7 +1659,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make -j4 test-darwin-full BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o
+          # make runs as a lane that writes straight to this log, so that a cancel also stops the checks that it started.
+          lanes_sh=$(make -s lanes-sh)
+          eval "$lanes_sh"
+          LANES_GRACE=5
+          lanes_open
+          lanes_hold
+          set -m
+          make -j4 test-darwin-full BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o &
+          lane gate "$!"
+          set +m
+          lanes_go
+          lanes_wait
+          [ "$lanes_rc" = 0 ] || exit 1
           host_tools=$(file build/alien-compiler build/alien build/alien-run)
           printf '%s\n' "$host_tools"
           rc=0
@@ -1672,29 +1684,146 @@ jobs:
             exit 1
           fi
 
-      - name: Build and smoke-test the SDK-free Vulkan adapter alongside native Metal
+      # Three independent builds share the 3 vCPU runner. Each lane has its own log, TMPDIR and output directory
+      # (ext/ml/build, build/swift-smoke, build/m13*). A log comes out when its lane ends, all lanes run to their end, and any
+      # nonzero lane fails the step. A cancel stops the lanes and their child processes, and the partial logs come out.
+      - name: Vulkan adapter, SwiftPM XCFramework and NEON/Metal checks (parallel lanes)
         shell: bash
         run: |
           set -euo pipefail
-          make -j2 ml-runtime CC=clang
-          ft_rt=$(file ext/ml/build/alien-ml-rt)
-          grep -q 'Mach-O 64-bit executable arm64' <<< "$ft_rt"
-          ft_so=$(file ext/ml/build/libalien_ml_rt.so)
-          grep -q 'Mach-O 64-bit dynamically linked shared library arm64' <<< "$ft_so"
-          status=0
-          output=$(ext/ml/build/alien-ml-rt --device vulkan:99 2>&1) || status=$?
-          printf '%s\n' "$output"
-          test "$status" -eq 1
-          grep -q 'only vulkan:0' <<< "$output"
-          rc=0
-          grep -q '^READY' <<< "$output" || rc=$?
-          if [ "$rc" -eq 0 ]; then exit 1; elif [ "$rc" -ne 1 ]; then exit 1; fi
-          build/alien-run --lib-dir lib tests/ml/fixtures/rt_ffi_abi_check.aln clang
-          build/alien --target aarch64-apple-darwin -O2 --strict-types --verify-ir --lib-dir lib \
-            --file tests/ml/fixtures/p8_vulkan_ffi_driver.aln --out-obj ext/ml/build/p8-vulkan-ffi-smoke.o
-          clang ext/ml/build/p8-vulkan-ffi-smoke.o -o ext/ml/build/p8-vulkan-ffi-smoke
-          ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
-            "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
+          # A download beside the xcodebuild of the SwiftPM lane could collide. Without the compiler the NEON/Metal lane fails.
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain || echo "Metal toolchain download failed" >&2
+          fi
+          lanes_sh=$(make -s lanes-sh)
+          eval "$lanes_sh"
+          lanes_open
+          mkdir -- "$lanes/vulkan" "$lanes/swiftpm" "$lanes/neon_metal"
+          lanes_hold
+          set -m
+
+          # Build and smoke-test the SDK-free Vulkan adapter alongside native Metal.
+          (
+            export TMPDIR="$lanes/vulkan"
+            make -j2 ml-runtime CC=clang
+            ft_rt=$(file ext/ml/build/alien-ml-rt)
+            grep -q 'Mach-O 64-bit executable arm64' <<< "$ft_rt"
+            ft_so=$(file ext/ml/build/libalien_ml_rt.so)
+            grep -q 'Mach-O 64-bit dynamically linked shared library arm64' <<< "$ft_so"
+            status=0
+            output=$(ext/ml/build/alien-ml-rt --device vulkan:99 2>&1) || status=$?
+            printf '%s\n' "$output"
+            test "$status" -eq 1
+            grep -q 'only vulkan:0' <<< "$output"
+            rc=0
+            grep -q '^READY' <<< "$output" || rc=$?
+            if [ "$rc" -eq 0 ]; then exit 1; elif [ "$rc" -ne 1 ]; then exit 1; fi
+            build/alien-run --lib-dir lib tests/ml/fixtures/rt_ffi_abi_check.aln clang
+            build/alien --target aarch64-apple-darwin -O2 --strict-types --verify-ir --lib-dir lib \
+              --file tests/ml/fixtures/p8_vulkan_ffi_driver.aln --out-obj ext/ml/build/p8-vulkan-ffi-smoke.o
+            clang ext/ml/build/p8-vulkan-ffi-smoke.o -o ext/ml/build/p8-vulkan-ffi-smoke
+            ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
+              "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
+          ) > "$lanes/vulkan.log" 2>&1 &
+          lane vulkan "$!"
+
+          # SwiftPM XCFramework integration (macOS slice).
+          (
+            export TMPDIR="$lanes/swiftpm"
+            command -v swift
+            command -v xcodebuild
+            command -v libtool
+            export PATH="$PWD/build:$PATH"
+            pkg=build/swift-smoke
+            ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
+              --lib-prefix smoke_ --out "$pkg" --emit-swift-package "$pkg" -O2 | tee swift-package.txt
+            test -f "$pkg/AlienSmoke.xcframework/Info.plist"
+            rc=0
+            grep -F '[SKIP]' swift-package.txt || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "FAIL: unexpected [SKIP] in build-xcframework.aln output" >&2
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "FAIL: grep error ($rc) inspecting swift-package.txt" >&2
+              exit 1
+            fi
+            swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
+            grep -F 'Executed 1 test, with 0 failures' swift-test.txt
+          ) > "$lanes/swiftpm.log" 2>&1 &
+          lane swiftpm "$!"
+
+          # Apple Silicon NEON/SDOT parity and Metal shader compile.
+          (
+            export TMPDIR="$lanes/neon_metal"
+            command -v xcrun
+            command -v xcodebuild
+            xcrun -sdk macosx metal --version
+            phys_pwd=$(pwd -P)
+            export PATH="$phys_pwd/build:$PATH"
+            diag_alien_run_err() {
+              local rc=$?
+              set +x
+              echo "DIAG: alien-run failed (rc=$rc) phys_pwd=$phys_pwd pwd=$(pwd -P)" >&2
+              ls -ld -- "$phys_pwd/build" "$phys_pwd/build/alien-run" >&2 || true
+              local sh_rc=0
+              # shellcheck disable=SC2016
+              if /usr/bin/env -u SHELLOPTS -u BASHOPTS /bin/sh -c '[ -x "$1" ]' _ "$phys_pwd/build/alien-run"; then
+                echo "DIAG: sh [ -x ] ok" >&2
+              else
+                sh_rc=$?
+                echo "DIAG: sh [ -x ] failed (rc=$sh_rc)" >&2
+              fi
+              return "$rc"
+            }
+            trap diag_alien_run_err ERR
+            set -x
+            "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir ext/ml/kernels ext/ml/kernels/emit_shaders_cli.aln --out-dir build --only metal-msl
+            "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+              --src ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln --quoted-def xa-w5a-metal-dw-recsys-leaves-src \
+              --visibility hidden --platform macos --minos 14.0 --out build/w5a_metal_dw_recsys_leaves.o --alien build/alien --verifier build/alien-ir-verify
+            "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+              --src ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln --quoted-def auto \
+              --target aarch64-none --format macho64 --visibility hidden --platform macos --minos 14.0 \
+              --out build/rt_neon_leaves.o --alien build/alien --verifier build/alien-ir-verify
+            "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+              --src ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln --quoted-def auto \
+              --visibility hidden --platform macos --minos 14.0 --out build/rt_vk_metal_leaves.o --alien build/alien --verifier build/alien-ir-verify
+            set +x
+            trap - ERR
+            "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir tests/ml tests/ml/m13_aarch64_neon_metal_test.aln -- --emit-neon-table build/m13_neon_table.c
+            xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
+              -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
+              -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -Ibuild \
+              -c build/m13_neon_table.c -o build/m13_neon_table.o
+            xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
+              -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
+              -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -Ibuild \
+              -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_live.o
+            # The strict objects above must also link: every symbol resolves, or this step fails.
+            xcrun -sdk macosx clang -arch arm64 -fobjc-arc -dynamiclib -Wl,-undefined,error \
+              build/m13_neon_table.o build/rt_metal_ops_live.o build/rt_neon_leaves.o build/rt_vk_metal_leaves.o \
+              build/w5a_metal_dw_recsys_leaves.o -framework Metal -framework Foundation -lm \
+              -o build/m13_strict_neon_metal.dylib
+            "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir tests/ml tests/ml/m13_aarch64_neon_metal_test.aln -- --driver-only --dotprod | tee m13-macos.txt
+            grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
+            grep -Fx M13_NEON_PARITY_DRIVER_PASSED m13-macos.txt
+            printf '%s\n' '#include <stdio.h>' '#include "ext/ml/rt_metal_ops.h"' \
+              'int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }' > build/m13-emit-msl.c
+            xcrun -sdk macosx clang -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -I. -Ibuild build/m13-emit-msl.c build/w5a_metal_dw_recsys_leaves.o -o build/m13-emit-msl
+            build/m13-emit-msl > build/m13-kernels.metal
+            test -s build/m13-kernels.metal
+            xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
+            xcrun -sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -DALIEN_ML_NO_GEN_MSL=1 -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_nomsl.o
+            if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
+              echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
+            fi
+          ) > "$lanes/neon_metal.log" 2>&1 &
+          lane neon_metal "$!"
+
+          set +m
+          lanes_go
+          lanes_wait
+          exit "$lanes_rc"
 
       # The Darwin gate's uncached bootstrap verified the Stage-2 == Stage-3 fixed point and stored that Stage-2 in
       # .build_cache (COMPILER_CACHE_SEED), so the first real `make compiler NO_CACHE=0` must hit without a rebuild.
@@ -1789,30 +1918,6 @@ jobs:
           test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
           test "$(shasum -a 256 build/alien-compiler | cut -d' ' -f1)" = "$compiler_sha"
 
-      - name: SwiftPM XCFramework integration (macOS slice)
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v swift
-          command -v xcodebuild
-          command -v libtool
-          export PATH="$PWD/build:$PATH"
-          pkg=build/swift-smoke
-          ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
-            --lib-prefix smoke_ --out "$pkg" --emit-swift-package "$pkg" -O2 | tee swift-package.txt
-          test -f "$pkg/AlienSmoke.xcframework/Info.plist"
-          rc=0
-          grep -F '[SKIP]' swift-package.txt || rc=$?
-          if [ "$rc" -eq 0 ]; then
-            echo "FAIL: unexpected [SKIP] in build-xcframework.aln output" >&2
-            exit 1
-          elif [ "$rc" -ne 1 ]; then
-            echo "FAIL: grep error ($rc) inspecting swift-package.txt" >&2
-            exit 1
-          fi
-          swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
-          grep -F 'Executed 1 test, with 0 failures' swift-test.txt
-
       # This step was written without a Mac to try it on. Remove continue-on-error after its first green run.
       - name: Type-check the Swift host files that need UIKit or SwiftUI
         continue-on-error: true
@@ -1820,79 +1925,6 @@ jobs:
         run: |
           set -euo pipefail
           build/alien-run --lib-dir lib tests/touch/host_sources_test.aln --apple
-
-      - name: Apple Silicon NEON/SDOT parity and Metal shader compile
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v xcrun
-          command -v xcodebuild
-          if ! xcrun -sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          xcrun -sdk macosx metal --version
-          phys_pwd=$(pwd -P)
-          export PATH="$phys_pwd/build:$PATH"
-          diag_alien_run_err() {
-            local rc=$?
-            set +x
-            echo "DIAG: alien-run failed (rc=$rc) phys_pwd=$phys_pwd pwd=$(pwd -P)" >&2
-            ls -ld -- "$phys_pwd/build" "$phys_pwd/build/alien-run" >&2 || true
-            local sh_rc=0
-            # shellcheck disable=SC2016
-            if /usr/bin/env -u SHELLOPTS -u BASHOPTS /bin/sh -c '[ -x "$1" ]' _ "$phys_pwd/build/alien-run"; then
-              echo "DIAG: sh [ -x ] ok" >&2
-            else
-              sh_rc=$?
-              echo "DIAG: sh [ -x ] failed (rc=$sh_rc)" >&2
-            fi
-            return "$rc"
-          }
-          trap diag_alien_run_err ERR
-          set -x
-          "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir ext/ml/kernels ext/ml/kernels/emit_shaders_cli.aln --out-dir build --only metal-msl
-          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
-            --src ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln --quoted-def xa-w5a-metal-dw-recsys-leaves-src \
-            --visibility hidden --platform macos --minos 14.0 --out build/w5a_metal_dw_recsys_leaves.o --alien build/alien --verifier build/alien-ir-verify
-          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
-            --src ext/ml/kernels/rt_cuda_mods/rt_neon_leaves.aln --quoted-def auto \
-            --target aarch64-none --format macho64 --visibility hidden --platform macos --minos 14.0 \
-            --out build/rt_neon_leaves.o --alien build/alien --verifier build/alien-ir-verify
-          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
-            --src ext/ml/kernels/rt_cuda_mods/rt_vk_metal_leaves.aln --quoted-def auto \
-            --visibility hidden --platform macos --minos 14.0 --out build/rt_vk_metal_leaves.o --alien build/alien --verifier build/alien-ir-verify
-          set +x
-          trap - ERR
-          "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir tests/ml tests/ml/m13_aarch64_neon_metal_test.aln -- --emit-neon-table build/m13_neon_table.c
-          xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
-            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
-            -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -Ibuild \
-            -c build/m13_neon_table.c -o build/m13_neon_table.o
-          xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
-            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
-            -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -Ibuild \
-            -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_live.o
-          # The strict objects above must also link: every symbol resolves, or this step fails.
-          xcrun -sdk macosx clang -arch arm64 -fobjc-arc -dynamiclib -Wl,-undefined,error \
-            build/m13_neon_table.o build/rt_metal_ops_live.o build/rt_neon_leaves.o build/rt_vk_metal_leaves.o \
-            build/w5a_metal_dw_recsys_leaves.o -framework Metal -framework Foundation -lm \
-            -o build/m13_strict_neon_metal.dylib
-          "$phys_pwd/build/alien-run" --lib-dir lib --lib-dir tests/ml tests/ml/m13_aarch64_neon_metal_test.aln -- --driver-only --dotprod | tee m13-macos.txt
-          grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
-          grep -Fx M13_NEON_PARITY_DRIVER_PASSED m13-macos.txt
-          cat > build/m13-emit-msl.c <<'EOF'
-          #include <stdio.h>
-          #include "ext/ml/rt_metal_ops.h"
-          int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }
-          EOF
-          xcrun -sdk macosx clang -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -I. -Ibuild build/m13-emit-msl.c build/w5a_metal_dw_recsys_leaves.o -o build/m13-emit-msl
-          build/m13-emit-msl > build/m13-kernels.metal
-          test -s build/m13-kernels.metal
-          xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
-          xcrun -sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -DALIEN_ML_NO_GEN_MSL=1 -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_nomsl.o
-          if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
-            echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
-          fi
 
       - name: Native build/alien --bin and --acr --bin runs
         shell: bash

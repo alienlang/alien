@@ -223,8 +223,14 @@
          (d (command-check p (cat host " rejects a duplicate phase")
               (append argv (list "--phases" "0,0")) 2 "contains duplicate phase 0"))
          (c (command-check d (cat host " rejects conflicting phase selectors")
-              (append argv (list "--only" "0" "--phases" "1")) 2 "--only and --phases cannot be combined")))
-    (command-check c (cat host " rejects zero workers") (append argv (list "--jobs" "0")) 2 "--jobs expects an integer")))
+              (append argv (list "--only" "0" "--phases" "1")) 2 "--only and --phases cannot be combined"))
+         (s (command-check c (cat host " rejects a phase that is skipped twice")
+              (append argv (list "--skip-phases" "1,1")) 2 "--skip-phases contains duplicate phase 1"))
+         (w (command-check s (cat host " rejects --skip-phases given twice")
+              (append argv (list "--skip-phases" "1" "--skip-phases" "2")) 2 "--skip-phases is given twice"))
+         (e (command-check w (cat host " rejects --skip-phases beside --phases")
+              (append argv (list "--phases" "0" "--skip-phases" "1")) 2 "--skip-phases cannot be combined")))
+    (command-check e (cat host " rejects zero workers") (append argv (list "--jobs" "0")) 2 "--jobs expects an integer")))
 
 ;; Replays two live sessions through the host CLI with a spaced filename.
 (def- host-replay ((st (list i64)) (dir str) (argv (list str))) -> (list i64) (!io !fs !exec)
