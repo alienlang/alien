@@ -15,7 +15,7 @@
 ;;;   6. Zero-allocation hot interval via --wrap interposition (0 alloc, 0 map, 0 thread-create + canary).
 ;;;   7. Worker stack depth and Linux RssAnon+VmSwap memory evidence.
 ;;;
-;;; Usage: test_runtime.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_runtime.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import str :as s)
@@ -23,6 +23,9 @@
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import mlm_xxh64 :as xh)
+(import san_probe :as sp)
+(import common.mlm_harness :as h)
+(import common.mlm_supervise :as sup)
 (import runtime.suite_fixtures)
 (import runtime.suite_harness)
 (import runtime.tagged_heap :as tagged)
@@ -59,6 +62,345 @@
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
+;; The worker limit of --jobs, else of MLM_TEST_JOBS, else 4. An invalid or repeated one is nil, a usage error.
+(def- job-limit ((args (list str))) -> (? i64) !exec
+  (cond ((null args) (h/env-job-limit 4))
+        ((equal (car args) "--jobs") (if (member "--jobs" (cddr args)) nil (h/job-limit (cadr args))))
+        (t (job-limit (cdr args)))))
+
+;; Remove the worker limit before interpreting the existing mode and scratch arguments.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond ((null args) nil)
+        ((equal (car args) "--jobs") (suite-args (cddr args)))
+        (t (cons (car args) (suite-args (cdr args))))))
+
+;; One scratch directory per worker, all under a fresh run directory. Workers do not launch pools.
+(def- job-specs ((ids (list str)) (dir str) (args (list str))) -> (list (vec any)) (!io !fs)
+  (if (null ids) nil
+    (let* ((id (car ids)) (out (sh/path-join dir id)))
+      (sh/mkdir-p out)
+      (cons (vec id (append (list (car (sys-argv)) "--leg-worker" id dir) args) nil nil 300)
+            (job-specs (cdr ids) dir args)))))
+
+;; The files a build worker must leave for its consumers. Check workers have none and report result lines instead.
+(def- leg-outputs ((id str) (dir str)) -> (list str) (!io !fs-ro !exec)
+  (let ((out (sh/path-join dir id)))
+    (cond
+      ((equal id "open") (tc/open-native-objs out))
+      ((equal id "host-objects")
+       (append (list (cat out "/rt_runtime_alien.o") (cat out "/rt_runtime_state.o") (cat out "/mlm_probe_pool.c")
+                     (cat out "/rt_pool_callbacks.aln-" (tc/host-alien-target) ".o")
+                     (cat out "/fenv_hostile.aln-" (tc/host-alien-target) ".o"))
+               (if (null (tc/audit-gap)) (list (cat out "/rt_hot_alloc.o")) nil)))
+      ((equal id "a64") (list (cat out "/a64_rt_test")))
+      ((equal id "guard-archive") (list (cat out "/libampk.a")))
+      ((equal id "guard-acr") (list (cat out "/rt_ffi_guard_acr.o")))
+      ((equal id "vision") (list (cat out "/vis_sig_f16.ampk")))
+      ((equal id "speech") (list (cat out "/whisper_en_f16kv.ampk") (cat out "/vad_biased.ampk")))
+      ((not (null (member id (variant-ids)))) (list (job-bin dir id)))
+      (t nil))))
+
+(def- variant-ids () -> (list str)
+  (list "clang_o2" "clang_ubsan" "gcc_o2" "st_clang_o2" "st_clang_ubsan" "hot_clang_o2" "clang_o0" "clang_o3" "clang_os"))
+
+;; An expected check: the starts that its one result may have, each a mark and the whole name of the check. A result is
+;; a [PASS] or [SKIP] line, or [FILE] and the path of an output that the parent found on disk.
+(type Check (list str))
+
+;; The probes that rt_kernel_unit must refuse. Each reports its own line.
+(def- unit-refusals () -> (list str)
+  (list "a missing file:" "text after a float:" "a float over 48 characters:" "an extra argument:"))
+
+;; One check for each name, with the same tag before all of them.
+(def- checks-of ((tag str) (names (list str))) -> (list Check)
+  (if (null names) nil (cons (list (cat tag (car names))) (checks-of tag (cdr names)))))
+
+;; Every check of a worker by name. A [SKIP] start is listed only where a host may lack what the check needs, and
+;; host-lacks-p then decides whether this host does.
+(def- leg-checks ((id str) (dir str)) -> (list Check) (!io !fs-ro !exec)
+  (cond
+    ((equal id "ffi")
+     (let ((names (list "w2-oracles:" "runtime negatives:" "sampler oracle:" "layout1 parity:" "l2-pad:" "text-ops:")))
+       (if (equal (tc/host-alien-target) "") (checks-of "[SKIP] " names)
+         (append (checks-of "[PASS] " (append names (list "ffi guard shared runtime:" "ffi guard:")))
+                 (checks-of "[PASS] rt_kernel_unit refuses " (unit-refusals))))))
+    ((equal id "xxh64")
+     (list (list "[PASS] XXH64 golden vectors:")
+           (list "[PASS] XXH64 leaf ASan-UBSan:" "[SKIP] XXH64 leaf sanitizer:")
+           (list "[PASS] XXH64 leaf aarch64:" "[SKIP] XXH64 leaf AArch64:")))
+    ((equal id "pool")
+     (checks-of "[PASS] "
+       (list "pool sysfs: /cpufreq/cpuinfo_max_freq," "pool sysfs: /cpufreq/scaling_max_freq,"
+             "pool waits: futex, four threads, six CPUs," "pool waits: futex, four threads, one CPU,"
+             "pool host probe: sysfs," "pool waits: POSIX condvar, four threads, six CPUs,"
+             "pool waits: POSIX condvar, four threads, one CPU," "pool host probe: POSIX condvar sleep and wake")))
+    ((equal id "open-apple") (list (list "[PASS] open on iOS:")))
+    ;; The ffi worker runs the classic guard. Only the --acr build may report here.
+    ((equal id "guard") (list (list "[PASS] ffi guard (--acr):") (list "[PASS] ffi guard kill:" "[SKIP] ffi guard kill:")))
+    ;; One skip line stands for both checks.
+    ((equal id "sealed") (list (list "[PASS] sealed fd weights mmap:" "[SKIP] sealed fd:")
+                               (list "[PASS] sealed fd decode" "[SKIP] sealed fd:")))
+    ((equal id "a64-check") (checks-of "[PASS] " (list "a64-merges vocab=" "a64-env sample and prefill:" "runtime AArch64 E2E parity:")))
+    ((equal id "a64") (list (list (cat "[FILE] " (car (leg-outputs id dir))) "[SKIP] runtime AArch64 E2E parity:")))
+    ((equal id "tagged-a64") (list (list "[PASS] AArch64 0xb4 tagged heap:" "[SKIP] AArch64 0xb4 tagged heap:")))
+    ((equal id "cgroup")
+     (list (list "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0):" "[SKIP] Linux cgroup v2 constrained scope:")))
+    (t (checks-of "[FILE] " (leg-outputs id dir)))))
+
+;; The [FILE] results of the paths that exist.
+(def- found-files ((paths (list str))) -> (list str) !fs-ro
+  (cond ((null paths) nil)
+        ((sh/file-p (car paths)) (cons (cat "[FILE] " (car paths)) (found-files (cdr paths))))
+        (t (found-files (cdr paths)))))
+
+(def- count-lines ((lines (list str)) (prefix str) (n i64)) -> i64
+  (if (null lines) n (count-lines (cdr lines) prefix (if (s/starts-with (car lines) prefix) (fx+ n 1) n))))
+
+;; The lines that report a result, wherever in the line it is.
+(def- result-lines ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((or (s/contains (car lines) "[PASS") (s/contains (car lines) "[SKIP"))
+         (cons (car lines) (result-lines (cdr lines))))
+        (t (result-lines (cdr lines)))))
+
+;; Whether line reports the check that start names. A start that ends with a colon, a comma or an equals sign holds the
+;; end of the name. Any other start is the whole line, because a space could also lead to more words of another name.
+(def- reports-p ((line str) (start str)) -> bool
+  (or (equal line start)
+      (and (s/starts-with line start) (or (s/ends-with start ":") (s/ends-with start ",") (s/ends-with start "=")))))
+
+(def- count-reports ((results (list str)) (start str) (n i64)) -> i64
+  (if (null results) n (count-reports (cdr results) start (if (reports-p (car results) start) (fx+ n 1) n))))
+
+(def- count-results ((results (list str)) (check Check) (n i64)) -> i64
+  (if (null check) n (count-results results (cdr check) (count-reports results (car check) n))))
+
+;; The first line with a second result mark, or nil. Only the first mark would count, so the second result would be lost.
+(def- crowded-line ((lines (list str))) -> (? str)
+  (if (null lines) nil
+    (let ((marks (fx+ (fx+ (len (s/split-str (car lines) "[PASS")) (len (s/split-str (car lines) "[SKIP")))
+                      (len (s/split-str (car lines) "[FAIL")))))
+      ;; A split gives one part more than the line has marks, so three splits of a line with one mark give four.
+      (if (fx> marks 4) (car lines) (crowded-line (cdr lines))))))
+
+;; The first check without exactly one result, or nil. A repeated line therefore cannot stand in for a missing one.
+(def- check-problem ((checks (list Check)) (results (list str))) -> (? str)
+  (if (null checks) nil
+    (let ((n (count-results results (car checks) 0)))
+      (if (fx= n 1) (check-problem (cdr checks) results)
+        (cat (str n) " results for check " (car (car checks)) " (want 1)")))))
+
+;; Whether line reports some check.
+(def- listed-p ((line str) (checks (list Check))) -> bool
+  (and (pairp checks) (or (reports-any-p line (car checks)) (listed-p line (cdr checks)))))
+
+(def- reports-any-p ((line str) (starts (list str))) -> bool
+  (and (pairp starts) (or (reports-p line (car starts)) (reports-any-p line (cdr starts)))))
+
+;; The first result that no check lists, or nil.
+(def- unlisted-result ((results (list str)) (checks (list Check))) -> (? str)
+  (cond ((null results) nil)
+        ((listed-p (car results) checks) (unlisted-result (cdr results) checks))
+        (t (car results))))
+
+;; Why a worker's report cannot be accepted, or nil. The tally only shows that the worker reached its end. files is what
+;; the parent found on disk. Each expected check needs exactly one file or result line, each of those must belong to a
+;; check, and a line may hold only one result, so a worker that did nothing, or repeated one check and left out another, cannot pass by printing the
+;; expected tally. Results go to stdout; one on stderr is refused, because nothing would count it.
+(def- job-problem ((id str) (rc i64) (out str) (err str) (checks (list Check)) (files (list str))) -> (? str)
+  (let* ((want (len checks)) (tally (cat "runtime done " id " " (str want) "\n"))
+         (body-end (fx- (len out) (len tally)))
+         (lines (s/split-lines out))
+         (results (append files (result-lines lines)))
+         (stray (or (unlisted-result (result-lines (s/split-lines err)) nil) (unlisted-result results checks)))
+         (crowded (crowded-line lines)) (mismatch (check-problem checks results)))
+    (cond
+      ((not (fx= rc 0)) (cat "exit " (str rc)))
+      ((or (s/contains out "[FAIL]") (s/contains err "[FAIL]")) "a [FAIL] line with exit 0")
+      ((or (fx<= want 0) (not (s/ends-with out tally)) (not (fx= (count-lines lines "runtime done " 0) 1))
+           (and (fx> body-end 0) (not (fx= (byte out (fx- body-end 1)) 10))))
+       (cat "missing or invalid completion tally, want " (str want) " checks"))
+      ((not (null crowded)) (cat "more than one result on a line: " crowded))
+      ((not (null mismatch)) mismatch)
+      ((not (null stray)) (cat "unexpected result " stray))
+      (t nil))))
+
+;; Whether this host lacks what the check of a [SKIP] line needs. The parent asks the host itself, and refuses the skip
+;; of a check that could have run. An unknown skip is refused too.
+(def- host-lacks-p ((line str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tgt (tc/host-alien-target))
+         (no-cross (lambda ((cl (? str))) -> bool (null (and cl (tc/find-lld) (sh/find-qemu-aarch64)))))
+         (skips (lambda ((name str)) -> bool (s/starts-with line (cat "[SKIP] " name)))))
+    (cond
+      ((equal tgt "") t)
+      ((skips "XXH64 leaf sanitizer:") (not (equal (car (sp/probe-sanitizer-cc 'asan-ubsan nil)) 'ok)))
+      ((or (skips "XXH64 leaf AArch64:") (skips "AArch64 0xb4 tagged heap:")) (no-cross (sh/which "clang")))
+      ((skips "runtime AArch64 E2E parity:") (no-cross (sh/sys-which "clang")))
+      ((skips "ffi guard kill:") (not (null (tc/audit-gap))))
+      ((skips "sealed fd:") (memfd-missing-p (runtime-cc) tgt dir))
+      ((skips "Linux cgroup v2 constrained scope:") (null (cgroup-scope)))
+      (t nil))))
+
+;; The first [SKIP] line of a check that this host could have run, or nil.
+(def- false-skip ((lines (list str)) (dir str)) -> (? str) (!io !fs !fs-ro !exec)
+  (cond ((null lines) nil)
+        ((and (s/starts-with (car lines) "[SKIP]") (not (host-lacks-p (car lines) dir)))
+         (cat "this host can run a skipped check: " (car lines)))
+        (t (false-skip (cdr lines) dir))))
+
+;; Replay exact output bytes without the tally. Returns failures, or one skip mark per [SKIP] line.
+(def- report-job ((r (vec any)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((id (at r 0)) (out (at r 2)) (err (at r 3)) (checks (leg-checks id dir))
+         (problem (or (job-problem id (at r 1) out err checks (found-files (leg-outputs id dir)))
+                      (false-skip (s/split-lines out) (sh/path-join dir id))))
+         (tally-len (len (cat "runtime done " id " " (str (len checks)) "\n")))
+         (body (if (null problem) (sub out 0 (fx- (len out) tally-len)) out)))
+    (if (equal body "") nil (write-stdout body))
+    (if (equal err "") nil (print-err (s/trim-right err)))
+    (if (null problem) (fx* (count-lines (s/split-lines body) "[SKIP]" 0) (tc/skip-mark))
+      (let ((fails (count-lines (s/split-lines (cat out "\n" err)) "[FAIL]" 0)))
+        (print-err (cat "[FAIL] runtime job " id ": " problem))
+        (if (fx= fails 0) 1 fails)))))
+
+;; The report check must refuse each malformed, empty or repeated report, for the right reason, before any worker result
+;; counts. The two expected checks are a, which must pass, and b, which may be skipped.
+(def- report-check-ok-p () -> bool (!io !fs-ro !exec)
+  (let* ((checks (list (list "[PASS] a:") (list "[PASS] b:" "[SKIP] b:")))
+         (body "[PASS] a: 1\n[SKIP] b: 2\n")
+         (bad (lambda ((why str) (rc i64) (out str) (err str)) -> bool
+                (s/contains (or (job-problem "x" rc out err checks nil) "accepted") why)))
+         (bad-end (lambda ((end str)) -> bool (bad "completion tally" 0 (cat body end) "")))
+         (bad-body (lambda ((why str) (lines str)) -> bool (bad why 0 (cat lines "runtime done x 2\n") "")))
+         (file-problem (lambda ((files (list str))) -> (? str)
+                         (job-problem "x" 0 "runtime done x 1\n" "" (list (list "[FILE] /o")) files)))
+         (name-problem (lambda ((start str) (line str)) -> str
+                         (or (job-problem "x" 0 (cat line "\nruntime done x 1\n") "" (list (list start)) nil) "accepted")))
+         (scope "[PASS] Linux cgroup v2 constrained scope") (scope-start (car (car (leg-checks "cgroup" "")))))
+    (and (null (job-problem "x" 0 (cat body "runtime done x 2\n") "" checks nil))
+         (null (job-problem "x" 0 "[PASS] b: 2\n[PASS] a: 1\nruntime done x 2\n" "" checks nil))
+         (bad "exit 1" 1 (cat body "runtime done x 2\n") "") (bad "[FAIL]" 0 (cat body "runtime done x 2\n") "[FAIL] c")
+         (bad-body "[FAIL]" (cat "[FAIL] a\n" body)) (bad "completion tally" 0 "" "")
+         ;; The tally: absent, unfinished, wrong, for another job, with text behind it (once as long as the tally itself, so
+         ;; that a line starts where the tally should), twice, without a number, inside a line.
+         (bad-end "") (bad-end "runtime done x 2") (bad-end "runtime done x 0\n") (bad-end "runtime done y 2\n")
+         (bad-end "runtime done x 2\n\n") (bad-end "runtime done x 2\nand sixteen more\n") (bad-end "runtime done x 2 more\n")
+         (bad-end "runtime done x 2\nruntime done x 2\n") (bad-end "runtime done x 1\nruntime done x 2\n")
+         (bad-end "runtime done x\n") (bad-end "runtime done x \n") (bad-end "note runtime done x 2\n")
+         (bad-end "runtime done x\nnote runtime done x 2\n")
+         ;; The results: none, one twice in place of the other, an unknown one, one too many, a skip where none is allowed.
+         (bad-body "0 results for check [PASS] a:" "")
+         (bad-body "2 results for check [PASS] a:" "[PASS] a: 1\n[PASS] a: 1\n")
+         (bad-body "2 results for check [PASS] b:" "[PASS] a: 1\n[PASS] b: 2\n[SKIP] b: 2\n")
+         (bad-body "0 results for check [PASS] b:" "[PASS] a: 1\n[PASS] c: 2\n")
+         (bad-body "unexpected result [PASS] c: 3" (cat body "[PASS] c: 3\n"))
+         (bad-body "unexpected result note [PASS] a: 1" (cat body "note [PASS] a: 1\n"))
+         (bad "unexpected result [PASS] a: 1" 0 (cat body "runtime done x 2\n") "[PASS] a: 1\n")
+         (bad "unexpected result [SKIP] b: 2" 0 (cat body "runtime done x 2\n") "warning\n[SKIP] b: 2\n")
+         (bad-body "0 results for check [PASS] a:" "[SKIP] a: 1\n[SKIP] b: 2\n")
+         ;; Two results on one line, the second listed, unknown or a skip, and with no space between them.
+         (bad-body "more than one result on a line" "[PASS] a: 1 [PASS] b: 2\n[PASS] b: 2\n")
+         (bad-body "more than one result on a line" "[PASS] a: 1 [PASS] c: 2\n[PASS] b: 2\n")
+         (bad-body "more than one result on a line" "[PASS] a: 1[SKIP] b: 2\n[SKIP] b: 2\n")
+         ;; A name ends where the expected one ends. A start without a delimiter must be the whole line, so neither a
+         ;; longer word nor more words count.
+         (equal (name-problem "[PASS] a b" "[PASS] a b") "accepted") (equal (name-problem "[PASS] a b:" "[PASS] a b: 1") "accepted")
+         (equal (name-problem "[PASS] a b=" "[PASS] a b=1") "accepted")
+         (s/contains (name-problem "[PASS] a b" "[PASS] a b-c") "0 results") (s/contains (name-problem "[PASS] a b" "[PASS] a b c: 1") "0 results")
+         (s/contains (name-problem "[PASS] a b" "[PASS] a b: 1") "0 results")
+         (equal (name-problem scope-start (cat scope " (MemoryMax=64M, MemorySwapMax=0): 1")) "accepted")
+         (s/contains (name-problem scope-start (cat scope " preflight only: 1")) "0 results")
+         (null (file-problem (list "[FILE] /o"))) (not (null (file-problem nil)))
+         (not (null (job-problem "x" 0 "runtime done x 0\n" "" nil nil)))
+         ;; One skip may stand for two checks that list it. The classic guard may not stand for the --acr one.
+         (null (job-problem "sealed" 0 "[SKIP] sealed fd: 1\nruntime done sealed 2\n" "" (leg-checks "sealed" "") nil))
+         (s/contains (or (job-problem "guard" 0 "[PASS] ffi guard: 1\n[PASS] ffi guard kill: 2\nruntime done guard 2\n" ""
+                                      (leg-checks "guard" "") nil) "")
+                     "0 results for check [PASS] ffi guard (--acr):"))))
+
+(def- runtime-cc () -> str !exec (or (sh/sys-which "clang") (sh/sys-which "cc") ""))
+
+(def- check-ffi ((cl str) (inputs str) (dir str) (nv i64)) -> i64 (!io !fs !fs-ro !exec)
+  (run-rt-ffi-checks (input-of "rt-mod") (input-of "rt-e2e") (input-of "rt-unit") (input-of "rt-guard")
+                     (input-of "rt-shared") (input-of "counters") cl (cat inputs "/open") dir
+                     (cat inputs "/synth_llama.ampk") nv
+                     (cat inputs "/oracle_q4k_emb.ampk") (cat inputs "/oracle_q6k_emb.ampk")
+                     (cat inputs "/pad261_l0.ampk") (cat inputs "/pad261_l2.ampk")
+                     (cat inputs "/bad_tok.ampk") (cat inputs "/bad_tail.ampk")
+                     (cat inputs "/norm_ovf.ampk") (cat inputs "/gelu_ovf.ampk")
+                     (cat inputs "/bad_tail_wkey.ampk") (cat inputs "/sampler_vectors.txt")))
+
+;; First-wave workers produce objects and fixtures. Second-wave workers consume those read-only, or need none and fill
+;; the slots beside the long guard leg.
+(def- run-leg ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join dir id)) (cl (runtime-cc)) (tgt (tc/host-alien-target))
+         (open-dir (cat dir "/open")) (pkg (cat dir "/synth_llama.ampk")))
+    (cond
+      ((equal id "open")
+       (let ((r (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt out)))
+         (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at r 2))) 1))))
+      ((equal id "host-objects")
+       (build-runtime-objects (input-of "rt-al") (input-of "rt-st") (input-of "rt-hot")
+                              (input-of "pool-cb") (input-of "fenv") tgt (null (tc/audit-gap)) out))
+      ((equal id "a64") (build-a64-e2e (input-of "a64-aln") (input-of "mem") (input-of "io")
+                                      (input-of "fenv") (input-of "open-native") (input-of "metal-native") out))
+      ((equal id "guard-archive")
+       (let ((r (sh/exec-cmd (list "make" (cat "CC=" cl) (cat "MLM_BUILD=" out) "ml-mobile-runtime") "")))
+         (if (and (fx= (at r 0) 0) (sh/file-p (cat out "/libampk.a"))) 0
+           (progn (print-err (cat "[FAIL] ffi guard archive: " (at r 1) (at r 2))) 1))))
+      ((or (equal id "vision") (equal id "speech"))
+       (let* ((paths (inputs-of "guard-fixtures")) (source (if (equal id "vision") (car paths) (cadr paths)))
+              (r (run-expect-marker (cat "guard " id " fixtures") (cat "[PASS] " id " fixtures written")
+                    (list "build/alien-run" "--lib-dir" "lib" source "--emit" out))))
+         (if (car r) 0 1)))
+      ((equal id "guard-acr") (build-guard-acr tgt (input-of "rt-guard") out))
+      ((equal id "xxh64") (xh/runtime out (input-of "mem") (input-of "io") (input-of "xxh-probe")))
+      ((equal id "tagged-a64") (tagged/run (input-of "tagged-a64") (sh/dirname (input-of "metal-bridge")) (input-of "mem") (input-of "io") out))
+      ((equal id "ffi") (check-ffi cl dir out (or (s/parse-uint (car args)) 0)))
+      ((equal id "cgroup") (run-cgroup-evidence (job-bin dir "clang_o2") pkg))
+      ((equal id "a64-check")
+       (run-a64-e2e pkg (cat dir "/synth_llama_l2.ampk") (cat dir "/synth_q8kv.ampk")
+                    (cat dir "/synth_kquant_l3.ampk") (cat dir "/synth_gqa5_f16.ampk") (cat dir "/synth_gqa5_q8.ampk")
+                    (cat dir "/synth_merges.ampk") (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)
+                    (cat dir "/a64")))
+      ((equal id "guard") (run-guard-acr cl tgt out dir (cat dir "/guard-acr") (cat dir "/guard-archive")
+                                          (cat dir "/vision") (cat dir "/speech")
+                                          (input-of "interpose") (input-of "counters")))
+      ((equal id "sealed")
+       (let ((r (run-sealed-fd (input-of "rt-e2e") cl tgt open-dir out pkg)))
+         (cond ((not (car r)) 1) ((equal (cdr r) "[SKIP]") (tc/skip "sealed fd: memfd_create is not available"))
+               (t 0))))
+      ((equal id "pool")
+       (let ((r (run-pool-host-probe cl tgt open-dir out (input-of "pool-waits") (input-of "pool-probe")
+                                    (input-of "pool-cb"))))
+         (if (car r) (progn (print (cdr r)) 0) 1)))
+      ((equal id "open-apple")
+       (let ((r (run-open-apple cl tgt open-dir out (input-of "open-apple") (input-of "apple-services") pkg)))
+         (if (car r) (progn (print (cdr r)) 0) 1)))
+      ((member id (variant-ids))
+       (build-runtime-variant id (if (equal id "gcc_o2") (or (sh/sys-which "gcc") "") cl) tgt
+                             (if (equal id "hot_clang_o2") (cons (input-of "interpose") (input-of "counters")) nil)
+                             open-dir (cat dir "/host-objects") out))
+      (t (error (cat "unknown runtime worker: " id))))))
+
+;; Print the completion tally only after every check of the leg has passed or been skipped. The parent decides from the
+;; results themselves which checks these were.
+(def- leg-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((id (car args)) (dir (cadr args)) (n (run-leg id dir (cddr args))))
+    (if (fx= (tc/fails-of n) 0) (progn (print (cat "runtime done " id " " (str (len (leg-checks id dir))))) 0) 1)))
+
+;; Index each batch by name so scheduling can change without changing replay order.
+(def- index-jobs ((rs (list (vec any))) (acc (map str (vec any)))) -> (map str (vec any))
+  (if (null rs) acc (index-jobs (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+(def- run-jobs ((jobs i64) (ids (list str)) (dir str) (args (list str))) -> (map str (vec any))
+  (!io !fs !fs-ro !exec !actors !try)
+  (index-jobs (sh/run-parallel jobs (job-specs ids dir args)) (make-map)))
+
+(def- replay ((results (map str (vec any))) (id str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (report-job (get results id) dir))
+
+(def- job-bin ((dir str) (tag str)) -> str (cat dir "/" tag "/rt_al_" tag))
+
 ;; Print the verdict over all runtime checks and return the exit code.
 (def- report-runtime ((tot-f i64) (tot-s i64) (nv i64)) -> i64 !io
   (if (fx= tot-f 0)
@@ -70,39 +412,51 @@
           " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
     (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1)))
 
+(def- replay-all ((results (map str (vec any))) (ids (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ids) 0 (fx+ (replay results (car ids) dir) (replay-all results (cdr ids) dir))))
+
 ;; Build all host variants and compare their outputs on the validated fixture set.
-(def- run-runtime-checks ((dir str) (nv i64) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-runtime-checks ((dir str) (nv i64) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux")) (gap (tc/audit-gap))
          (llama-p (cat dir "/synth_llama.ampk")) (llama2-p (cat dir "/synth_llama_l2.ampk"))
          (q8kv-p (cat dir "/synth_q8kv.ampk")) (kq0-p (cat dir "/synth_kquant_l0.ampk"))
-         (kq3-p (cat dir "/synth_kquant_l3.ampk")) (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
-         (q6e-p (cat dir "/oracle_q6k_emb.ampk")) (p0-p (cat dir "/pad261_l0.ampk"))
-         (p2-p (cat dir "/pad261_l2.ampk")) (nan-p (cat dir "/synth_nan.ampk"))
-         (merge-p (cat dir "/synth_merges.ampk")) (btok-p (cat dir "/bad_tok.ampk"))
-         (btail-p (cat dir "/bad_tail.ampk")) (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
-         (novf-p (cat dir "/norm_ovf.ampk")) (govf-p (cat dir "/gelu_ovf.ampk"))
-         (samp-p (cat dir "/sampler_vectors.txt"))
-         (tgt (tc/host-alien-target))
-         (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
-         (gcc-opt (sh/sys-which "gcc"))
-         (cl (if (null cl-opt) "" cl-opt))
-         (b (build-runtime-bins (input-of "open-native") (input-of "metal-native") (input-of "rt-al")
-                                (input-of "rt-st") (input-of "rt-hot") (input-of "pool-cb")
-                                (input-of "interpose") (input-of "counters") (input-of "fenv") cl gcc-opt tgt (null gap) dir)))
-    (if (or (equal cl "")
-            (and (not (equal tgt ""))
-                 (or (not (car (rtbins-main b))) (not (car (rtbins-main-ub b))) (not (car (rtbins-state b)))
-                     (not (car (rtbins-state-ub b))) (and (null gap) (not (car (rtbins-hot b)))))))
+         (kq3-p (cat dir "/synth_kquant_l3.ampk")) (nan-p (cat dir "/synth_nan.ampk"))
+         (btail-p (cat dir "/bad_tail.ampk"))
+         (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
+         (tgt (tc/host-alien-target)) (has-al (not (equal tgt "")))
+         (has-hot (and has-al (null gap))) (has-seal (and is-linux has-al))
+         (has-acr (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+         (cl (runtime-cc)) (gcc-opt (sh/sys-which "gcc"))
+         (base-links (if has-al (list "clang_o2" "clang_ubsan" "st_clang_o2" "st_clang_ubsan") nil))
+         (links (append base-links (if (and has-al gcc-opt) (list "gcc_o2") nil)
+                        (if has-hot (list "hot_clang_o2") nil)
+                        (if (and full has-al) (list "clang_o0" "clang_o3" "clang_os") nil))))
+    (if (equal cl "")
       1
-      (let* ((abin (cdr (rtbins-main b))) (aubin (cdr (rtbins-main-ub b)))
-             (gbin (if (car (rtbins-gcc b)) (cdr (rtbins-gcc b)) ""))
-             (sbin (cdr (rtbins-state b))) (subin (cdr (rtbins-state-ub b))) (hbin (cdr (rtbins-hot b)))
-             (has-al (not (equal abin "")))
-             (has-hot (and (null gap) (not (equal hbin "")))) (has-seal (and is-linux has-al))
-             (fw2 (run-rt-ffi-checks (input-of "rt-mod") (input-of "rt-e2e") (input-of "rt-unit")
-                                     (input-of "rt-guard") (input-of "rt-shared") (input-of "interpose") (input-of "counters")
-                                     (inputs-of "guard-fixtures") cl dir nv
-                                     q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
+      (let* ((prep-ids (append (if has-acr (list "guard-archive") nil)
+                               (if has-al (list "open" "host-objects") nil)
+                               (if has-acr (list "vision" "speech" "guard-acr") nil)))
+             (prep (run-jobs jobs prep-ids dir nil))
+             (prep-tally (fx+ (if has-al (fx+ (replay prep "open" dir) (replay prep "host-objects" dir)) 0)
+                              (if has-acr (fx+ (fx+ (replay prep "guard-archive" dir) (replay prep "vision" dir))
+                                              (fx+ (replay prep "speech" dir) (replay prep "guard-acr" dir))) 0))))
+        (if (fx> (tc/fails-of prep-tally) 0)
+          (report-runtime (tc/fails-of prep-tally) 0 nv)
+          (let* ((siblings (append (if has-acr (list "guard") nil) (if has-al (list "a64") nil)
+                                   (list "xxh64" "tagged-a64" "ffi") (if has-seal (list "sealed" "pool" "open-apple") nil)))
+                 (checks (run-jobs jobs (append siblings links) dir (list (str nv))))
+                 (link-tally (replay-all checks links dir))
+                 (abin (job-bin dir "clang_o2")) (aubin (job-bin dir "clang_ubsan"))
+                 (gbin (if gcc-opt (job-bin dir "gcc_o2") ""))
+                 (sbin (job-bin dir "st_clang_o2")) (subin (job-bin dir "st_clang_ubsan"))
+                 (hbin (if has-hot (job-bin dir "hot_clang_o2") "")))
+            (if (fx> (tc/fails-of link-tally) 0)
+              ;; The runs below need every link. The other workers have finished, so report their failures as well.
+              (report-runtime (tc/fails-of (fx+ link-tally (replay-all checks siblings dir))) 0 nv)
+              (let* ((fw2 (fx+ (replay checks "ffi" dir)
+                               (cond (has-acr (replay checks "guard" dir))
+                                     (has-al (tc/skip "ffi guard --acr: this host target has no --acr object output"))
+                                     (t 0))))
              (r-st (if has-al (run-expect-marker "state machine" "[PASS] state machine:" (list sbin "--state"
                  llama-p nan-p)) (cons t "")))
              (r-st-ub (if has-al (run-expect-marker "state machine ubsan" "[PASS] state machine:" (list subin
@@ -114,7 +468,7 @@
                  "--admission" llama-p)) (cons t "")))
              (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin
                  "--hot-alloc" llama-p)) (cons t "")))
-             (r-sealed (if has-seal (run-sealed-fd (input-of "rt-e2e") cl tgt dir llama-p) (cons t "")))
+             (f-sealed (if has-seal (replay checks "sealed" dir) 0))
              (f-hot-skip (cond
                            (has-hot 0)
                            ((not is-linux) (tc/skip
@@ -136,15 +490,8 @@
                  (cons t "")))
              (r-pa-ub (if has-al (run-expect-marker "pool-audit ubsan" "[PASS] pool-audit:" (list subin
                  "--pool-audit")) (cons t "")))
-             (r-pw (if (and has-al is-linux)
-                       (run-pool-host-probe cl tgt dir (input-of "pool-waits") (input-of "pool-probe")
-                                            (input-of "pool-cb"))
-                       (cons t "")))
-             (_pw (if (and has-al is-linux (car r-pw)) (print (cdr r-pw)) nil))
-             (r-ios (if (and has-al is-linux)
-                        (run-open-apple cl tgt dir (input-of "open-apple") (input-of "apple-services") llama-p)
-                        (cons t "")))
-             (_pi (if (and has-al is-linux (car r-ios)) (print (cdr r-ios)) nil))
+             (f-pool (if has-seal (replay checks "pool" dir) 0))
+             (f-ios (if has-seal (replay checks "open-apple" dir) 0))
              (_p3 (if (and has-al (car r-st)) (print (cdr r-st)) nil))
              (_p4 (if (and has-al (car r-adm)) (print (cdr r-adm)) nil))
              (_p5 (if (and has-hot (car r-hot)) (print (cdr r-hot)) nil))
@@ -170,7 +517,9 @@
                              " path/fd/forward-reader, prefill/append/reset, clang/gcc and trapping"
                              " UBSan"))))))
                     nil))
-             (fopt (if (and full has-al) (run-opt-level-parity cl (rtbins-aobj b) dir llama-p sig-a) 0))
+             (fopt (if (and full has-al)
+                     (run-opt-level-parity (job-bin dir "clang_o0") (job-bin dir "clang_o3") (job-bin dir "clang_os")
+                                           llama-p sig-a) 0))
              (g5-refs (s/split-lines (read-file (cat dir "/gqa5_ref.txt"))))
              (g5f-p (cat dir "/synth_gqa5_f16.ampk"))
              (g5q-p (cat dir "/synth_gqa5_q8.ampk"))
@@ -178,50 +527,79 @@
                     (run-gqa5-native abin aubin gbin g5f-p g5q-p (car g5-refs) (cadr
                         g5-refs))
                     (cons 0 (cons "" ""))))
-             (fa64 (if has-al
-                     (run-a64-e2e (input-of "a64-aln") (input-of "mem")
-                                  (input-of "io") (input-of "fenv") (input-of "open-native") (input-of "metal-native")
-                                  llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
-                                  sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
-                     0))
-             (ftag (tagged/run (input-of "tagged-a64") (sh/dirname (input-of "metal-bridge")) (input-of "mem") (input-of "io") (cat dir "/tagged-a64")))
-             (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
-             (fxh (xh/runtime dir (input-of "mem") (input-of "io") (input-of "xxh-probe")))
-             (f-sealed-skip
-               (if (equal (cdr r-sealed) "[SKIP]") (tc/skip "sealed fd: memfd_create is not available") 0))
+             (a64-build (if has-al (replay checks "a64" dir) 0))
+             (cross-ready (and has-al (fx= a64-build 0)))
+             (tail (if has-al
+                     (run-jobs jobs (if cross-ready (list "a64-check" "cgroup") (list "cgroup")) dir
+                               (list sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5))))
+                     (make-map)))
+             (fa64 (if cross-ready (replay tail "a64-check" dir) a64-build))
+             (ftag (replay checks "tagged-a64" dir))
+             (fcg (if has-al (replay tail "cgroup" dir) 0))
+             (fxh (replay checks "xxh64" dir))
              (base-fails
-               (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
+               (fx+ (fx+ (fx+ (tc/fails-of f-sealed) (fx+ f-pool f-ios)) (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev)))))
                     (count-failed-runs
-                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-sealed r-pa r-pa-ub r-pw r-ios r-ea r-eb r-ek) 0)))
+                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
              (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of (fx+ fxh ftag))))
                          (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
              (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 (fx+ fxh ftag))) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
-                         (fx+ (fx+ (tc/skips-of f-hot-skip) (tc/skips-of f-sealed-skip))
+                         (fx+ (fx+ (tc/skips-of f-hot-skip) (tc/skips-of f-sealed))
                               (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
-        (report-runtime tot-f tot-s nv)))))
+        (report-runtime tot-f tot-s nv)))))))))
 
-;; Main test suite runner (supports `--emit DIR` for tests/tooling/run_sanitizers_test.aln).
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (emit-only (and (pairp args) (equal (car args) "--emit")))
-         (full (not (and (pairp args) (equal (car args) "--fast"))))
-         (dir (if (and (pairp args) (s/starts-with (car args) "--")) (cadr args) (car args)))
-         (_mk (sh/mkdir-p dir))
-         (em (emit-runtime-fixtures dir))
-         (nv (cdr em)))
+;; Emit the fixtures into dir, then run every check there unless mode is --emit, which keeps them for the caller.
+(def- run-in ((dir str) (mode str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((em (emit-runtime-fixtures dir)) (nv (cdr em)))
     (cond
       ((not (car em))
        (print-err "[FAIL] runtime fixtures: synthetic packages did not pass Alien container + plan-full checks") 1)
-      (emit-only
-       (print (cat "[PASS] runtime fixtures written (" (cat (str nv) " sampler vectors + 3 synthetic packages)"))) 0)
-      (t (run-runtime-checks dir nv full)))))
+      ((equal mode "--emit")
+       (print (cat "[PASS] runtime fixtures written (" (str nv) " sampler vectors + 3 synthetic packages)")) 0)
+      (t (run-runtime-checks dir nv (not (equal mode "--fast")) jobs)))))
+
+;; Run the suite in a fresh directory, removed on success, failure, signals and time limits. A direct run starts itself
+;; again under a watchdog, which outlives this script to stop the workers and remove the directory. The domain runner
+;; already supervises the suite, so there it uses the runner's private directory.
+(def- run-private ((root str) (mode str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((owned (sup/private-dir)) (guard (if (null owned) (sup/guard "") nil)))
+    (cond
+      ((stringp owned)
+       (let ((dir (sh/path-join owned "run"))) (sh/mkdir-p dir) (run-in dir mode jobs)))
+      ((null guard) (sh/with-temp-dir-in root "runtime" (lambda ((dir str)) -> i64 (run-in dir mode jobs))))
+      (t (let ((r (sh/exec-cmd (sup/wrap guard (cat root "/runtime.XXXXXX")
+                                         (list (car (sys-argv)) "--checked" mode "--jobs" (str jobs) root)) "")))
+           (if (equal (at r 1) "") nil (write-stdout (at r 1)))
+           (if (equal (at r 2) "") nil (print-err (s/trim-right (at r 2))))
+           (at r 0))))))
+
+(def- run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (job-limit args)) (rest (suite-args args)) (first (car rest))
+         (has-mode (and (stringp first) (s/starts-with first "--")))
+         (mode (if has-mode first "--full"))
+         (dir0 (if has-mode (cadr rest) first)))
+    (cond
+      ((or (null jobs) (not (stringp dir0)) (equal dir0 "") (not (fx= (len rest) (if has-mode 2 1)))
+           (not (member mode (list "--fast" "--full" "--emit"))))
+       (print-err "usage: test_runtime.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR") 2)
+      ((not (report-check-ok-p)) (print-err "[FAIL] runtime: the worker report check accepts a bad report") 1)
+      (t (let ((root (sh/abs-path dir0)))
+           (cond
+             ((equal mode "--emit") (sh/mkdir-p root) (run-in root mode jobs))
+             ;; The guard archive is built by make, which splits its output path at white space.
+             ((not (equal (s/split-ws root) (list root)))
+              (print-err (cat "[FAIL] runtime: scratch path must not contain white space: " root)) 2)
+             (t (sh/mkdir-p root) (run-private root mode jobs))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
+      ((equal (car args) "--leg-worker") (leg-worker (cdr args)))
+      ;; run-private starts this script again after the header check below has passed.
+      ((equal (car args) "--checked") (run-cli (cdr args)))
       ;; For tests/tooling/run_sanitizers_test.aln, which links the pool audit itself.
       ((and (fx= (len args) 2) (equal (car args) "--emit-pool-probe"))
        (print (cat "[PASS] wrote " (cp/probe "pool" (cadr args)))) 0)
-      ((abi/layouts-ok-p "") (run-cli))
+      ((abi/layouts-ok-p "") (run-cli args))
       (t 1))))

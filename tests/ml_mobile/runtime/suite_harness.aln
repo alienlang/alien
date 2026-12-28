@@ -8,10 +8,10 @@
   (import ml_mobile.ampk_format :as af)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
-  (export RtBins rtbins-aobj rtbins-main rtbins-main-ub rtbins-gcc rtbins-state rtbins-state-ub rtbins-hot
-          build-runtime-bins check-runtime-constants check-tail-mirror check-state-hot-negatives
+  (export build-runtime-objects build-runtime-variant build-guard-acr run-guard-acr
+          build-a64-e2e check-runtime-constants check-tail-mirror check-state-hot-negatives
           check-alien-rt-negatives run-evidence-check run-rt-ffi-checks count-failed-runs extract-sig
-          run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence
+          run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence cgroup-scope memfd-missing-p
           run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe run-open-apple)
 
   ;; The META section bytes of the package at path (section table slot of kind 1).
@@ -59,17 +59,10 @@
         obj
         (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
-  ;; Build an Alien runtime harness binary with the runtime C units, extra link inputs, and optional allocation wrappers.
-  ;; `wrap` holds the Typed Alien-S wrapper source and the Alien counters source, or nil to link without allocation wrappers.
-  (def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (extra-link (list str)) (wrap (? (pair str str)))
-                                (aobj str) (dir str) (tag str))
-    -> (pair bool str) (!io !fs-ro !exec)
-    (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (fenv-o (cat dir (cat "/afenv_" (cat tag ".o"))))
-           (dp-o (cat dir (cat "/adp_" (cat tag ".o"))))
-           (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
-           (bin (cat dir (cat "/rt_al_" tag)))
-           (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o)))
+  ;; Compile the host tier and floating-point environment inputs for one configuration.
+  (def- build-rt-aux ((cc str) (opt str) (extra (list str)) (base (list str)) (fenv-o str) (dp-o str) (i8-o str))
+    -> (tuple i64 str str) (!io !fs-ro !exec)
+    (let* ((c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o)))
                ""))
            (c2 (if (fx= (at c1 0) 0)
                  (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append
@@ -79,7 +72,20 @@
            (c2b (if (fx= (at c2 0) 0)
                   (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                                                 (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
-                  c2))
+                  c2)))
+      c2b))
+
+  ;; Build an Alien runtime harness binary reading open-native objects from open-dir and writing outputs into dir.
+  ;; `wrap` holds the Typed Alien-S wrapper source and the Alien counters source, or nil to link without allocation wrappers.
+  (def- build-alien-rt-harness-in ((cc str) (opt str) (extra (list str)) (extra-link (list str))
+                                   (wrap (? (pair str str))) (aobj str) (open-dir str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
+           (fenv-o (cat dir (cat "/afenv_" (cat tag ".o"))))
+           (dp-o (cat dir (cat "/adp_" (cat tag ".o"))))
+           (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
+           (bin (cat dir (cat "/rt_al_" tag)))
+           (c2b (build-rt-aux cc opt extra base fenv-o dp-o i8-o))
            (base-srcs (append (runtime-c-units) extra-link))
            (srcs (if (null wrap)
                    base-srcs
@@ -87,8 +93,8 @@
                                        (list (tc/counters-obj (cdr wrap) (tc/host-alien-target) dir))))))
            (c3 (if (fx= (at c2b 0) 0)
                  (sh/exec-cmd (cons cc (append base (append srcs
-                                    (append (cons aobj (append (tc/open-native-objs dir) (list dp-o i8-o fenv-o))) (append
-                                        (tc/host-link-libs) (list "-o" bin)))))) "")
+                                    (append (cons aobj (append (tc/open-native-objs open-dir) (list dp-o i8-o fenv-o)))
+                                        (append (tc/host-link-libs) (list "-o" bin)))))) "")
                  c2b)))
       (if (fx= (at c3 0) 0)
         (cons t bin)
@@ -213,46 +219,59 @@
            (d65 "99999999999999999999999999999999999999999999999999999999999999999")
            (_w1 (write-file bad-semi "COUNT 1\nCASE 1 0 0 0.0;garbage 0 1.0 0.0 1.0 0 0 0 0 0 0\n00000000\n"))
            (_w2 (write-file bad-long (cat "COUNT 1\nCASE 1 0 0 " (cat d65 " 0 1.0 0.0 1.0 0 0 0 0 0 0\n00000000\n")))))
-      (fx+ (check-neg-cmd "rt_kernel_unit missing file" 1 "[FAIL] sampler cannot open "
+      (fx+ (check-refusal "a missing file" 1 "[FAIL] sampler cannot open "
                           (list ubin "--sample" (cat dir "/does_not_exist.txt")))
-           (fx+ (check-neg-cmd "rt_kernel_unit 0.0;garbage" 1 "[FAIL] sampler bad header"
-                               (list ubin "--sample" bad-semi))
-                (fx+ (check-neg-cmd "rt_kernel_unit >48-char float" 1 "[FAIL] sampler bad header"
+           (fx+ (check-refusal "text after a float" 1 "[FAIL] sampler bad header" (list ubin "--sample" bad-semi))
+                (fx+ (check-refusal "a float over 48 characters" 1 "[FAIL] sampler bad header"
                                     (list ubin "--sample" bad-long))
-                     (check-neg-cmd "rt_kernel_unit bad arity" 2 "usage: rt_kernel_unit"
-                                    (list ubin "--layout1" "extra")))))))
+                     (check-refusal "an extra argument" 2 "usage: rt_kernel_unit" (list ubin "--layout1" "extra")))))))
 
-  ;; Generate real media packages and link the measured guard against the production kernel archive. The kill mode counts
-  ;; native blocks, so without the allocation wrappers only the default mode runs.
-  (def- run-ffi-kill ((cc str) (tgt str) (dir str) (src str) (interpose str) (counts str)
-                     (fixtures (list str))) -> i64 (!io !fs-ro !exec)
-    (let* ((vision (cat dir "/guard-vision")) (speech (cat dir "/guard-speech"))
-           (archive (cat dir "/guard-lib"))
-           (v (run-expect-marker "guard vision fixtures" "[PASS] vision fixtures written"
-                (list "build/alien-run" "--lib-dir" "lib" (car fixtures) "--emit" vision)))
-           (s (run-expect-marker "guard speech fixtures" "[PASS] speech fixtures written"
-                (list "build/alien-run" "--lib-dir" "lib" (cadr fixtures) "--emit" speech)))
-           (m (sh/exec-cmd (list "make" (cat "CC=" cc) (cat "MLM_BUILD=" archive) "ml-mobile-runtime") "")))
-      (cond
-        ((not (fx= (at m 0) 0)) (print-err (cat "[FAIL] ffi guard archive: " (at m 1) (at m 2))) 1)
-        ((not (and (car v) (car s))) 1)
-        (else
-         (let* ((gap (tc/audit-gap))
-                (wrap (cons counts (if gap nil (ip/wrap-inputs interpose dir))))
-                (bin (build-one-alien-bin "rt_ffi_guard --acr" cc tgt (list "--acr") src
-                       (cat dir "/rt_ffi_guard_acr.o") (cat dir "/rt_ffi_guard_acr")
-                       (list (cat archive "/libampk.a")) wrap))
-                (pkg (cat dir "/synth_llama.ampk")))
-           (if (equal bin "") 1
-             (let ((normal (run-expect-marker "ffi guard --acr" "[PASS] ffi guard:" (list bin pkg)))
-                   (kills (if gap (cons t "")
-                            (run-expect-marker "ffi guard --acr kill" "[PASS] ffi guard kill:"
-                              (list bin "--kill" pkg (cat vision "/vis_sig_f16.ampk")
-                                    (cat speech "/whisper_en_f16kv.ampk") (cat speech "/vad_biased.ampk"))))))
-               (if (car normal) (print (cat (cdr normal) " (--acr)")) nil)
-               (if (and (null gap) (car kills)) (print (cdr kills)) nil)
-               (fx+ (count-failed-runs (list normal kills) 0)
-                    (if gap (tc/skip (cat "ffi guard kill: " gap)) 0)))))))))
+  ;; One negative probe of rt_kernel_unit. It reports its own result, so that the suite notices when it does not run.
+  (def- check-refusal ((what str) (want-rc i64) (want-err str) (argv (list str))) -> i64 (!io !exec)
+    (let ((f (check-neg-cmd (cat "rt_kernel_unit refuses " what) want-rc want-err argv)))
+      (if (fx= f 0) (print (cat "[PASS] rt_kernel_unit refuses " what ": exit " (str want-rc))) nil)
+      f))
+
+  ;; Compile rt_ffi_guard.aln with --acr for the kill check.
+  (def build-guard-acr ((tgt str) (src str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (if (not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+      0
+      (let ((r (sh/exec-cmd (list "build/alien" "--acr" "--lib-dir" "lib" "--strict-types"
+                                  "--target" tgt "--file" src "--out-obj" (cat dir "/rt_ffi_guard_acr.o")) "")))
+        (if (fx= (at r 0) 0)
+          0
+          (progn (print-err (cat "[FAIL] rt_ffi_guard --acr object build: " (cat (at r 1) (at r 2)))) 1)))))
+
+  ;; Link and run rt_ffi_guard --acr normal and --kill modes from the prepared archive and fixtures.
+  (def run-guard-acr ((cc str) (tgt str) (dir str) (fx-dir str) (acr-dir str) (archive-dir str)
+                           (vision-dir str) (speech-dir str) (interpose-src str) (counters-src str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+      (tc/skip "ffi guard --acr: this host target has no --acr object output")
+      (let ((acr-obj (cat acr-dir "/rt_ffi_guard_acr.o"))
+            (lib-a (cat archive-dir "/libampk.a")))
+        (if (or (not (sh/file-p acr-obj)) (not (sh/file-p lib-a)))
+          (progn (print-err "[FAIL] ffi guard --acr: missing archive or object") 1)
+          (let* ((gap (tc/audit-gap))
+                 (counts (tc/counters-obj counters-src tgt dir))
+                 (wrap (cons counts (if gap nil (ip/wrap-inputs interpose-src dir))))
+                 (bin (cat dir "/rt_ffi_guard_acr"))
+                 (l (sh/exec-cmd (cons cc (append (cons acr-obj (cons lib-a wrap))
+                                                  (append (tc/host-link-libs) (list "-o" bin)))) "")))
+            (if (not (fx= (at l 0) 0))
+              (progn (print-err (cat "[FAIL] rt_ffi_guard --acr native build: " (cat (at l 1) (at l 2)))) 1)
+              (let* ((pkg (cat fx-dir "/synth_llama.ampk"))
+                     (normal (run-expect-marker "ffi guard --acr" "[PASS] ffi guard:" (list bin pkg)))
+                     (kills (if gap (cons t "")
+                              (run-expect-marker "ffi guard --acr kill" "[PASS] ffi guard kill:"
+                                (list bin "--kill" pkg (cat vision-dir "/vis_sig_f16.ampk")
+                                      (cat speech-dir "/whisper_en_f16kv.ampk")
+                                      (cat speech-dir "/vad_biased.ampk"))))))
+                ;; The marker is at the start of the line. Name the ACR run, so the classic guard cannot stand in for it.
+                (if (car normal) (print (cat "[PASS] ffi guard (--acr):" (sub (cdr normal) 17 (len (cdr normal))))) nil)
+                (if (and (null gap) (car kills)) (print (cdr kills)) nil)
+                (fx+ (count-failed-runs (list normal kills) 0)
+                     (if gap (tc/skip (cat "ffi guard kill: " gap)) 0)))))))))
 
   ;; Build both marshaling paths as shared-runtime exports on the native object target.
   (def- check-ffi-shared ((src str) (tgt str) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -263,24 +282,19 @@
         (progn (print "[PASS] ffi guard shared runtime: prefill and hex image exports") 0)
         (progn (print-err (cat "[FAIL] ffi guard shared runtime: " (at r 1) (at r 2))) 1))))
 
-  ;; Exercise classic actor parity, then run Linux ACR cancellation and stack-overflow cases.
-  (def- run-ffi-guard ((cc str) (tgt str) (dir str) (src str) (interpose str) (counters str)
-                      (fixtures (list str)) (objs (list str)) (aux (list str))) -> i64 (!io !fs-ro !exec)
+  ;; Exercise classic actor parity against the host runtime.
+  (def- run-ffi-guard ((cc str) (tgt str) (dir str) (pkg str) (src str) (counters str) (objs (list str)) (aux (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((counts (tc/counters-obj counters tgt dir))
            (bin (build-one-alien-bin "rt_ffi_guard" cc tgt (list "--caps" "ffi,io,try,actors") src
                   (cat dir "/rt_ffi_guard.o") (cat dir "/rt_ffi_guard") objs (cons counts aux)))
            (r (if (equal bin "") (cons nil "")
-                (run-expect-marker "ffi guard" "[PASS] ffi guard:" (list bin (cat dir "/synth_llama.ampk"))))))
-      (if (car r) (print (cdr r)) nil)
-      (fx+ (if (car r) 0 1)
-           (if (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux"))
-             (run-ffi-kill cc tgt dir src interpose counts fixtures)
-             (tc/skip "ffi guard --acr: this host target has no --acr object output")))))
+                (run-expect-marker "ffi guard" "[PASS] ffi guard:" (list bin pkg)))))
+      (if (car r) (progn (print (cdr r)) 0) 1)))
 
   ;; Build and run pure-Alien --w2-oracles, --runtime-negatives, --sample, --layout1, --l2-pad and --text-ops independently;
   ;; returns failure count + skip marks.
   (def run-rt-ffi-checks ((rt-mod str) (e2e-src str) (unit-src str) (guard-src str) (shared-src str)
-                           (interpose-src str) (counters-src str) (fixtures (list str)) (cc str) (dir str) (nv i64)
+                           (counters-src str) (cc str) (open-dir str) (dir str) (pkg str) (nv i64)
                            (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)
                            (btok-p str) (btail-p str) (novf-p str) (govf-p str) (bwkey-p str)
                            (samp-p str)) -> i64 (!io !fs !fs-ro !exec)
@@ -294,10 +308,12 @@
                             (tc/skip "text-ops: unsupported host target for Alien native object link")))))
         (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
                (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
-               (aux (append (tc/open-native-objs dir) (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat
-                   dir "/afenv_clang_o2.o")))))
-          (if (or (null objs) (fx= (len rt-mod) 0))
-            (progn (print-err "[FAIL] runtime shared C object build failed") 1)
+               (dp (cat dir "/adp_clang_o2.o")) (i8 (cat dir "/ai8_clang_o2.o"))
+               (fenv (cat dir "/afenv_clang_o2.o"))
+               (c (build-rt-aux cc "-O2" nil (cons "-O2" flags) fenv dp i8))
+               (aux (append (tc/open-native-objs open-dir) (list dp i8 fenv))))
+          (if (or (null objs) (fx= (len rt-mod) 0) (not (fx= (at c 0) 0)))
+            (progn (print-err (cat "[FAIL] runtime shared C object build failed: " (at c 2))) 1)
             (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
                                               (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") objs aux))
                    (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt (list "--caps" "ffi,io,fs-ro") unit-src
@@ -325,16 +341,15 @@
                                     "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                                                       (list ubin "--l2-pad")))
                               (rto (run-expect-marker "text-ops" "[PASS] text-ops: GEMM tails, bias, bounds and aliases, "
-                                                      (list ubin "--text-ops")))
-                              (fneg (check-unit-negatives ubin dir)))
+                                                      (list ubin "--text-ops"))))
                          (if (car rs) (print (cdr rs)) nil)
                          (if (car rl1) (print (cdr rl1)) nil)
                          (if (car rl2) (print (cdr rl2)) nil)
                          (if (car rto) (print (cdr rto)) nil)
-                         (fx+ (count-failed-runs (list rs rl1 rl2 rto) 0) fneg)))))
+                         (fx+ (count-failed-runs (list rs rl1 rl2 rto) 0) (check-unit-negatives ubin dir))))))
               (fx+ (fx+ f1 f2)
                    (fx+ (check-ffi-shared shared-src tgt dir)
-                        (run-ffi-guard cc tgt dir guard-src interpose-src counters-src fixtures objs aux)))))))))
+                        (run-ffi-guard cc tgt dir pkg guard-src counters-src objs aux)))))))))
 
   ;; Count nil `car` entries in a list of `(ok . out)` check results.
   (def count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64
@@ -363,12 +378,30 @@
   (def run-expect-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
     (run-expect-marker label "[PASS]" argv))
 
+  ;; The memfd_create call of both the sealed fd check and the probe for it. A sandbox may refuse only some flags, so the
+  ;; two must agree on them: MFD_CLOEXEC | MFD_ALLOW_SEALING.
+  (def- memfd-create-call ((a64 bool) (name any)) -> (list any)
+    `(linux-syscall ,(if a64 279 319) ,name 3))
+
   ;; Use Linux syscalls because the hosted FFI has no variadic fcntl binding.
   (def- sealed-fd-syscalls ((a64 bool)) -> (list any)
     `((def ampk_test_memfd ((name (ptr u8))) -> i64
-        (return (linux-syscall ,(if a64 279 319) name 3))) ;; MFD_CLOEXEC | MFD_ALLOW_SEALING
+        (return ,(memfd-create-call a64 'name)))
       (def ampk_test_seal_fd ((fd i64)) -> i64
         (return (linux-syscall ,(if a64 25 72) fd 1033 14))))) ;; F_ADD_SEALS: WRITE | SHRINK | GROW
+
+  ;; Whether the kernel, or a sandbox around this suite, lacks the memfd_create call of the sealed fd check. A tiny
+  ;; program of its own makes that call with a null name, which fails with EFAULT where the call exists. Anything but its
+  ;; answer for ENOSYS, a failed build included, counts as present, so that a skip needs proof.
+  (def memfd-missing-p ((cc str) (tgt str) (dir str)) -> bool (!fs !exec)
+    (let* ((src (cat dir "/memfd_probe.aln")) (obj (cat dir "/memfd_probe.o")) (bin (cat dir "/memfd_probe"))
+           (_ (write-file src (format-program
+                 `((def memfd_missing () -> i64
+                     (return (if (= ,(memfd-create-call (equal tgt "aarch64-linux") 0) -38) 3 0)))))))
+           (c (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-syscall" "--verify-ir" "--target" tgt "--file" src
+                                 "--out-obj" obj) ""))
+           (l (if (fx= (at c 0) 0) (sh/exec-cmd (list cc obj "-Wl,--defsym=main=memfd_missing" "-o" bin) "") c)))
+      (and (fx= (at l 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 3))))
 
   ;; Linux host program linked only for this check, so the wrapper and memfd APIs stay out of the other binaries.
   (def- sealed-fd-source () -> (list any)
@@ -442,7 +475,7 @@
        (cons nil ""))))
 
   ;; Require the observed mmap flags as well as successful inference and process exit.
-  (def run-sealed-fd ((e2e-src str) (cc str) (tgt str) (dir str) (pkg str)) -> (pair bool str) (!io !fs !fs-ro !exec)
+  (def run-sealed-fd ((e2e-src str) (cc str) (tgt str) (roots str) (dir str) (pkg str)) -> (pair bool str) (!io !fs !fs-ro !exec)
     (let* ((a64 (equal tgt "aarch64-linux"))
            (sys-src (cat dir "/rt_sealed_syscalls.aln"))
            (sys-obj (cat dir "/rt_sealed_syscalls.o"))
@@ -459,8 +492,8 @@
                 s)))
       (if (not (fx= (at c 0) 0))
         (progn (print-err (cat "[FAIL] sealed fd object build: " (at c 1) (at c 2))) (cons nil ""))
-        (let ((bin (build-alien-rt-harness cc "-O2" nil
-                     (list "-Wl,--wrap=mmap,--defsym=__wrap_mmap=ampk_test_wrap_mmap" sys-obj) nil obj dir "sealed_fd")))
+        (let ((bin (build-alien-rt-harness-in cc "-O2" nil
+                     (list "-Wl,--wrap=mmap,--defsym=__wrap_mmap=ampk_test_wrap_mmap" sys-obj) nil obj roots dir "sealed_fd")))
           (if (car bin)
             (let ((run (sh/exec-cmd (list (cdr bin) pkg) "")))
               (sealed-fd-verdict (at run 0) (s/trim (at run 1)) (at run 2)))
@@ -520,11 +553,9 @@
         nil)
       (cons tot (cons sf sq))))
 
-  ;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
-  (def run-a64-e2e ((a64-src str) (mem-src str) (io-src str) (fenv-src str)
-                     (open-native-src str) (metal-native-src str)
-                     (llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
-                     (merge-p str) (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
+  ;; Build the freestanding binary independently of the host reference runs.
+  (def build-a64-e2e ((a64-src str) (mem-src str) (io-src str) (fenv-src str) (open-native-src str) (metal-native-src str)
+                      (dir str))
     -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
@@ -577,69 +608,81 @@
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
-             (let* ((lk (sh/exec-cmd (list qemu "-cpu" "max" bin "--leak") ""))
-                    (lk-ok (fx= (at lk 0) 99))
-                    (_ (if lk-ok nil (print-err (cat "[FAIL] a64 leak control: want exit 99, got " (str (at lk 0))))))
-                    (fg (if (and (car (run-expect-pass "a64 guards" (list qemu "-cpu" "max" bin "--check-guards"))) lk-ok) 0 1))
-                    (f1 (fx+ fg
-                             (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar")
-                                 ref-a)
-                                       (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
-                                  (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod")
-                                      ref-a)
-                                    (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm")
-                                        ref-a)
-                                    (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar")
-                                        ref-b)
-                                    (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod")
-                                        ref-b)
-                                    (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon")
-                                        ref-k)
-                                    (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm")
-                                        ref-k)))))))))
-                    (f2 (fx+ (fx+ (check-e2e-sig "a64 gqa5 f16 scalar" (list qemu "-cpu" "max" bin g5f-p "scalar")
+             0))))))
+
+  ;; Run the cross-built binary under QEMU and compare against the completed host references.
+  (def run-a64-e2e ((llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
+                    (merge-p str) (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((qemu (or (sh/find-qemu-aarch64) (error "runtime: qemu-aarch64 disappeared after the cross-build")))
+           (bin (cat dir "/a64_rt_test"))
+           (lk (sh/exec-cmd (list qemu "-cpu" "max" bin "--leak") ""))
+           (lk-ok (fx= (at lk 0) 99))
+           (_ (if lk-ok nil (print-err (cat "[FAIL] a64 leak control: want exit 99, got " (str (at lk 0))))))
+           (fg (if (and (car (run-expect-pass "a64 guards" (list qemu "-cpu" "max" bin "--check-guards"))) lk-ok) 0 1))
+           (f1 (fx+ fg
+                    (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar")
+                        ref-a)
+                              (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
+                         (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod")
+                             ref-a)
+                           (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm")
+                               ref-a)
+                           (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar")
+                               ref-b)
+                           (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod")
+                               ref-b)
+                           (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon")
+                               ref-k)
+                           (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm")
+                               ref-k)))))))))
+           (f2 (fx+ (fx+ (check-e2e-sig "a64 gqa5 f16 scalar" (list qemu "-cpu" "max" bin g5f-p "scalar")
+               ref-g5f)
+                         (check-e2e-sig "a64 gqa5 f16 neon" (list qemu "-cpu" "max" bin g5f-p "neon") ref-g5f))
+                    (fx+ (check-e2e-sig "a64 gqa5 f16 dotprod" (list qemu "-cpu" "max" bin g5f-p "dotprod")
                         ref-g5f)
-                                  (check-e2e-sig "a64 gqa5 f16 neon" (list qemu "-cpu" "max" bin g5f-p "neon") ref-g5f))
-                             (fx+ (check-e2e-sig "a64 gqa5 f16 dotprod" (list qemu "-cpu" "max" bin g5f-p "dotprod")
-                                 ref-g5f)
-                                  (fx+ (check-e2e-sig "a64 gqa5 q8 scalar" (list qemu "-cpu" "max" bin g5q-p "scalar")
-                                      ref-g5q)
-                                    (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon")
-                                        ref-g5q)
-                                    (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod")
-                                        ref-g5q)
-                                    (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm")
-                                        ref-g5q)))))))
-                    (rm (run-expect-marker "a64 merges" "[PASS] a64-merges"
-                                           (list qemu "-cpu" "max" bin "--check-merges" merge-p)))
-                    (_pm (if (car rm) (print (cdr rm)) nil))
-                    (rp (run-expect-marker "a64 env" "[PASS] a64-env"
-                                           (list qemu "-cpu" "max" bin "--check-env" llama-p)))
-                    (_pp (if (car rp) (print (cdr rp)) nil))
-                    (f (fx+ (fx+ f1 f2) (fx+ (if (car rm) 0 1) (if (car rp) 0 1)))))
-               (if (fx= f 0)
-                 (print
-                     (cat "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match"
-                          " x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0"
-                          " KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models"))
-                 nil)
-               f)))))))
+                         (fx+ (check-e2e-sig "a64 gqa5 q8 scalar" (list qemu "-cpu" "max" bin g5q-p "scalar")
+                             ref-g5q)
+                           (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon")
+                               ref-g5q)
+                           (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod")
+                               ref-g5q)
+                           (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm")
+                               ref-g5q)))))))
+           (rm (run-expect-marker "a64 merges" "[PASS] a64-merges"
+                                  (list qemu "-cpu" "max" bin "--check-merges" merge-p)))
+           (_pm (if (car rm) (print (cdr rm)) nil))
+           (rp (run-expect-marker "a64 env" "[PASS] a64-env"
+                                  (list qemu "-cpu" "max" bin "--check-env" llama-p)))
+           (_pp (if (car rp) (print (cdr rp)) nil))
+           (f (fx+ (fx+ f1 f2) (fx+ (if (car rm) 0 1) (if (car rp) 0 1)))))
+      (if (fx= f 0)
+        (print
+            (cat "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match"
+                 " x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0"
+                 " KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models"))
+        nil)
+      f))
+
+  ;; The systemd-run command that limits a child to 64 MiB, or nil where this user cannot run one.
+  (def cgroup-scope () -> (list str) (!fs-ro !exec)
+    (let ((sr (sh/sys-which "systemd-run")))
+      (if (null sr) nil
+        (let ((argv (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0")))
+          (if (fx= (at (sh/exec-cmd (append argv (list "/bin/true")) "") 0) 0) argv nil)))))
 
   ;; Run optional Linux cgroup v2 constrained scope check (prints [SKIP] if unprivileged systemd-run scope unavailable).
+  ;; Its line quotes the evidence without the [PASS] of that, because a line may report only one result.
   (def run-cgroup-evidence ((bin str) (pkg str)) -> i64 (!io !fs-ro !exec)
-    (let ((sr (sh/sys-which "systemd-run")))
-      (if (null sr)
-        (tc/skip "Linux cgroup v2 constrained scope: systemd-run not found")
-        (let ((probe (sh/exec-cmd (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" "/bin/true")
-            "")))
-          (if (not (fx= (at probe 0) 0))
-            (tc/skip
-                "Linux cgroup v2 constrained scope: unprivileged systemd-run --user --scope unavailable on this host")
-            (let ((r (run-expect-pass "cgroup v2 scope"
-                                    (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" bin
-                                        "--evidence" pkg))))
-              (if (car r) (progn (print (cat "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0): "
-                  (cdr r))) 0) 1)))))))
+    (let ((scope (cgroup-scope)))
+      (cond
+        ((null (sh/sys-which "systemd-run")) (tc/skip "Linux cgroup v2 constrained scope: systemd-run not found"))
+        ((null scope)
+         (tc/skip "Linux cgroup v2 constrained scope: unprivileged systemd-run --user --scope unavailable on this host"))
+        (t
+         (let ((r (run-expect-pass "cgroup v2 scope" (append scope (list bin "--evidence" pkg)))))
+           (if (car r) (progn (print (cat "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0): "
+               (s/trim (sub (cdr r) (len "[PASS]") (len (cdr r)))))) 0) 1))))))
+
   ;; Check E2E bit-exact parity across thread counts (2/4/8), COPY/MAP, path/fd/reader, K-quant L3, UBSan, and GCC.
   (def run-e2e-parity-matrix ((abin str) (aubin str) (gcc-bin str) (has-gcc bool) (llama-p str) (llama2-p str)
                                (q8kv-p str) (kq3-p str) (sig-a str) (sig-b str) (sig-k str)) -> i64 (!io !exec)
@@ -673,28 +716,13 @@
                         (t 1))))))))))))
 
   ;; Check -O0, -O3, and -Os Clang optimization-level bit-exact parity against the -O2 reference signature.
-  (def run-opt-level-parity ((cl str) (aobj str) (dir str) (llama-p str) (sig-a str)) -> i64 (!io !fs-ro !exec)
-    (let* ((bo0 (build-alien-rt-harness cl "-O0" nil nil nil aobj dir "clang_o0"))
-           (bo3 (build-alien-rt-harness cl "-O3" nil nil nil aobj dir "clang_o3"))
-           (bos (build-alien-rt-harness cl "-Os" nil nil nil aobj dir "clang_os")))
-      (if (and (car bo0) (car bo3) (car bos))
-        (let ((fo (fx+ (check-e2e-sig "llama clang-O0" (list (cdr bo0) "--e2e" llama-p "2" "0" "path") sig-a)
-                       (fx+ (check-e2e-sig "llama clang-O3" (list (cdr bo3) "--e2e" llama-p "2" "0" "path") sig-a)
-                            (check-e2e-sig "llama clang-Os" (list (cdr bos) "--e2e" llama-p "2" "0" "path") sig-a)))))
-          (if (fx= fo 0) (print "[PASS] runtime opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
-          fo)
-        1)))
-
-  ;; Host binaries of the runtime suite: the Alien harness object and, as (built? . path), its clang, trapping UBSan and GCC builds,
-  ;; the state machine harness with and without UBSan, and the hot-interval allocation counter.
-  (struct RtBins
-    (aobj str)
-    (main (pair bool str))
-    (main-ub (pair bool str))
-    (gcc (pair bool str))
-    (state (pair bool str))
-    (state-ub (pair bool str))
-    (hot (pair bool str)))
+  (def run-opt-level-parity ((o0 str) (o3 str) (os str) (llama-p str) (sig-a str)) -> i64 (!io !exec)
+    (let* ((args (list "--e2e" llama-p "2" "0" "path"))
+           (fo (fx+ (check-e2e-sig "llama clang-O0" (cons o0 args) sig-a)
+                    (fx+ (check-e2e-sig "llama clang-O3" (cons o3 args) sig-a)
+                         (check-e2e-sig "llama clang-Os" (cons os args) sig-a)))))
+      (if (fx= fo 0) (print "[PASS] runtime opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
+      fo))
 
   ;; Link one wait variant of the probe and run it. `defs` selects the C half, and `pool` is the matching object.
   (def- run-pool-variant ((cl str) (dir str) (tag str) (defs (list str)) (objs (list str)) (pool str)
@@ -705,7 +733,7 @@
                        "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
                        "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
                        "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
-                       "ext/ml_mobile/ampk_pool.c" (cat dir "/ampk_fenv_s.o") pool "-lm" "-o" bin))
+                       "ext/ml_mobile/ampk_pool.c" pool "-lm" "-o" bin))
            (r (sh/exec-cmd (cons cl (append (tc/prod-flags) (append defs (append objs link)))) "")))
       (if (fx= (at r 0) 0)
         (run-expect-marker (cat "pool host probe " tag) marker (cons bin args))
@@ -713,19 +741,19 @@
 
   ;; Wrap just the Alien-S pool's host import. The production C wrapper still issues the futex calls,
   ;; and a second Linux build makes the condition-variable calls that other POSIX hosts use.
-  (def run-pool-host-probe ((cl str) (tgt str) (dir str) (waits str) (wrapper str)
+  (def run-pool-host-probe ((cl str) (tgt str) (roots str) (dir str) (waits str) (wrapper str)
                              (callback str)) -> (pair bool str) (!io !fs !fs-ro !exec)
     (let ((main (compile-alien-obj "pool waits" "ffi,io" waits (cat dir "/pool-waits.o") tgt)))
       (if (equal main "")
         (cons nil "")
         (let* ((probe (tc/leaf-obj wrapper tgt dir
                         (list "--allow-static-mut" "--allow-extern-leaf" "mlm_real_pool_host:6:gpr")))
-               (objs (list (cp/probe "pool" dir) main probe (tc/leaf-obj callback tgt dir nil) (cat dir "/host_e3_native.o")
-                           (cat dir "/open_native_proc.o")))
+               (objs (list (cp/probe "pool" dir) main probe (tc/leaf-obj callback tgt dir nil) (cat roots "/host_e3_native.o")
+                           (cat roots "/open_native_proc.o") (cat roots "/ampk_fenv_s.o")))
                (posix-o (cat dir "/pool-posix.o"))
                (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt posix-o
                                      "--posix-condvar") ""))
-               (futex (run-pool-variant cl dir "futex" nil objs (cat dir "/pool.o") "[PASS] pool sysfs:" nil))
+               (futex (run-pool-variant cl dir "futex" nil objs (cat roots "/pool.o") "[PASS] pool sysfs:" nil))
                (posix (if (fx= (at b 0) 0)
                         (run-pool-variant cl dir "posix" (list "-DAMPK_POOL_FORCE_POSIX_CONDVAR=1") objs posix-o
                                           "[PASS] pool waits: POSIX condvar" (list "--posix-condvar"))
@@ -734,18 +762,21 @@
 
   ;; Run the native open with the services of a physical iOS device in place of those of Linux, and with the C library
   ;; calls whose words differ between the two.
-  (def run-open-apple ((cl str) (tgt str) (dir str) (main str) (services str) (pkg str)) -> (pair bool str) (!io !fs-ro !exec)
+  (def run-open-apple ((cl str) (tgt str) (roots str) (dir str) (main str) (services str) (pkg str))
+    -> (pair bool str) (!io !fs-ro !exec)
     (let* ((obj (compile-alien-obj "open on iOS" "ffi,io,fs" main (cat dir "/rt_open_apple.o") tgt)) (os (cat dir "/open_ios_s.o"))
            (b (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--emit-leaf-sigs" "--allow-extern-c" "--target" tgt
                                  "--file" "ext/ml_mobile/open/ampk_open_ios_s.als" "--out-obj" os) ""))
-           (bin (cat dir "/rt_open_apple"))
-           (r (if (fx= (at b 0) 0)
+           (bin (cat dir "/rt_open_apple")) (dp (cat dir "/adp.o")) (i8 (cat dir "/ai8.o")) (fenv (cat dir "/afenv.o"))
+           (x (if (fx= (at b 0) 0)
+                (build-rt-aux cl "-O2" nil (append (tc/prod-flags) (list "-O2") (tc/host-isa nil)) fenv dp i8) b))
+           (r (if (fx= (at x 0) 0)
                 (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil) (runtime-c-units)
                                               (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut"))
-                                                    (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat dir "/afenv_clang_o2.o"))
-                                              (drop-obj (tc/open-native-objs dir) "/ampk_open_os_s.o")
+                                                    dp i8 fenv)
+                                              (drop-obj (tc/open-native-objs roots) "/ampk_open_os_s.o")
                                               (wrap-flags (list "open" "fcntl" "fstat" "mmap"))
-                                              (tc/host-link-libs) (list "-o" bin))) "") b)))
+                                              (tc/host-link-libs) (list "-o" bin))) "") x)))
       (if (fx= (at r 0) 0)
         (run-expect-marker "open on iOS" "[PASS] open on iOS:" (list bin pkg))
         (progn (print-err (cat "[FAIL] open on iOS link: " (at r 2))) (cons nil "")))))
@@ -760,40 +791,34 @@
   (def- drop-obj ((objs (list str)) (suffix str)) -> (list str)
     (cond ((null objs) nil) ((s/ends-with (car objs) suffix) (cdr objs)) (t (cons (car objs) (drop-obj (cdr objs) suffix)))))
 
-  ;; Build them all for `tgt`. A variant this host can't build has an empty path, and so has the allocation audit unless `audits`.
-  (def build-runtime-bins ((open-native-src str) (metal-native-src str) (main-src str) (state-src str) (hot-src str)
-                            (pool-cb-src str) (interpose-src str) (counters-src str) (fenv-src str)
-                            (cl str) (gcc-opt (? str)) (tgt str) (audits bool) (dir str)) -> RtBins (!io !fs !fs-ro !exec)
-    (let* ((ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
-           (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
-                   (tc/build-open-native-pair open-native-src metal-native-src tgt dir)))
-           (op-ok (fx= (at op-r 0) 0))
-           (_op-e (if op-ok nil (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at op-r 2)))))
-           (aobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
-                   (compile-alien-obj "rt_runtime_alien" "ffi,io,fs,actors" main-src (cat dir
-                       "/rt_runtime_alien.o") tgt)))
-           (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
-                   (compile-alien-obj "rt_runtime_state" "ffi,io,fs" state-src (cat dir
-                       "/rt_runtime_state.o") tgt)))
-           (hobj (if (or (not audits) (equal cl "") (equal tgt "") (not op-ok)) ""
-                   (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" hot-src (cat dir "/rt_hot_alloc.o")
-                       tgt)))
-           (pa-srcs (if (equal sobj "") nil (list (cp/probe "pool" dir) (tc/leaf-obj pool-cb-src tgt dir nil)
-                                                 (tc/fenv-obj fenv-src tgt dir))))
-           (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir
-               "clang_o2")))
-           (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir
-               "clang_ubsan")))
-           (ba-gcc (if (or (null gcc-opt) (equal aobj "")) (cons nil "") (build-alien-rt-harness gcc-opt "-O2" nil
-               nil nil aobj dir "gcc_o2")))
-           (bs-cl (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil pa-srcs nil sobj dir
-               "st_clang_o2")))
-           (bs-ub (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra pa-srcs nil sobj dir
-               "st_clang_ubsan")))
-           (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil
-               (cons interpose-src counters-src) hobj dir
-               "hot_clang_o2"))))
-      (make-rtbins aobj ba-cl ba-ub ba-gcc bs-cl bs-ub bh-cl)))
+  ;; Compile the Alien test objects once, for reuse by each host configuration.
+  (def build-runtime-objects ((main-src str) (state-src str) (hot-src str) (pool-cb-src str) (fenv-src str)
+                              (tgt str) (audits bool) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((a (compile-alien-obj "rt_runtime_alien" "ffi,io,fs,actors" main-src (cat dir "/rt_runtime_alien.o") tgt))
+          (st (compile-alien-obj "rt_runtime_state" "ffi,io,fs" state-src (cat dir "/rt_runtime_state.o") tgt))
+          (h (if audits
+               (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" hot-src (cat dir "/rt_hot_alloc.o") tgt) "unused")))
+      (cp/probe "pool" dir)
+      (tc/leaf-obj pool-cb-src tgt dir nil)
+      (tc/fenv-obj fenv-src tgt dir)
+      (if (or (equal a "") (equal st "") (equal h "")) 1 0)))
+
+  ;; Variant workers share read-only Alien objects and write their own compiler and link outputs.
+  (def build-runtime-variant ((tag str) (cc str) (tgt str) (wrap (? (pair str str)))
+                              (roots str) (obj-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((state (s/starts-with tag "st_"))
+           (ub (s/ends-with tag "_ubsan"))
+           (hot (not (null wrap)))
+           (obj (cat obj-dir (cond (state "/rt_runtime_state.o") (hot "/rt_hot_alloc.o") (t "/rt_runtime_alien.o"))))
+           (pa (if state (list (cat obj-dir "/mlm_probe_pool.c")
+                               (cat obj-dir "/rt_pool_callbacks.aln-" tgt ".o")
+                               (cat obj-dir "/fenv_hostile.aln-" tgt ".o")) nil))
+           (flags (if ub (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil))
+           (opt (cond ((equal tag "clang_o0") "-O0") ((equal tag "clang_o3") "-O3")
+                      ((equal tag "clang_os") "-Os") (t "-O2")))
+           (b (build-alien-rt-harness-in cc opt flags pa wrap obj roots dir tag)))
+      (if (and (car b) (sh/exec-p (cdr b))) 0
+        (progn (if (car b) (print-err (cat "[FAIL] missing linked runtime executable: " (cdr b))) nil) 1))))
 
   ;; Check the stack and memory margin constants of the C runtime header.
   (def check-runtime-constants () -> i64 (!io !fs-ro)

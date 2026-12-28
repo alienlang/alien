@@ -1,0 +1,147 @@
+;;; Process-session supervision for ml_mobile test jobs.
+;;; GNU timeout gives each job its own process group, so a signal to the runner's group, or the runner's death, leaves
+;;; the workers running. A supervised command runs in its own session under a small shell watchdog that stays outside it.
+;;; The watchdog never enables job control, so Ctrl-C keeps reaching the runner's foreground group.
+;;;
+;;; Limits:
+;;; - SIGKILL to the watchdog itself. No other process watches the session, so its workers run on until they finish or
+;;;   reach the time limit of their own pool, and the private directory stays.
+;;; - A process that has left the session after its parent ended. It is then no longer a descendant of the command.
+;;; - run_ml_mobile_tests.aln --suite ID DIR for one in-process suite (manifest, pure, fmt or size). That is how the runner
+;;;   starts such a suite under its own watchdog. A direct call has none, so a signal to it need not stop its children.
+;;; - A host without /proc, or without one of the tools that the watchdog runs. No watchdog starts there, so nothing stops
+;;;   the workers of a suite that is killed. A ps that cannot list the columns that the watchdog reads, such as that of
+;;;   BusyBox, counts as missing unless PATH holds one that can.
+
+(module common.mlm_supervise
+  (import sh :as sh)
+  (import str :as s)
+  (export guard wrap private-dir)
+
+  ;; Arguments: SELF and CALLER as pid:start-time, an ORPHAN directory or "", the path of each of tools, a mktemp
+  ;; TEMPLATE, then the command.
+  ;; Any signal, or the death of SELF or CALLER, ends the whole session. TERM comes first, then KILL inside the two
+  ;; seconds that sh/run-parallel's timeout leaves. Removals run in their own session, so that timeout's own KILL cannot
+  ;; stop one half way. The command gets a private directory made from TEMPLATE, also its TMPDIR because a killed
+  ;; compiler leaves its temporary files, and the directory is removed on every path. ORPHAN is removed only when its
+  ;; owner is gone. A failed removal is reported and turns success into failure, but keeps any earlier status.
+  (def- watchdog () -> str
+    (cat "unset IFS\n"
+         "birth() {\n"
+         "  IFS= read -r stat <\"/proc/$1/stat\" || return 1\n"
+         "  set -- ${stat##*) }; [ \"$1\" != Z ] || return 1\n"
+         "  printf '%s' \"${20}\"\n"
+         "} 2>/dev/null\n"
+         "alive() { [ \"$(birth \"${1%:*}\")\" = \"${1#*:}\" ]; }\n"
+         "guarded() { alive \"$self\" && alive \"$caller\"; }\n"
+         "drop() {\n"
+         "  \"$setsid\" \"$rm\" -rf -- \"$1\" || { \"$chmod\" -R u+rwx -- \"$1\"; \"$setsid\" \"$rm\" -rf -- \"$1\"; }\n"
+         "  [ ! -e \"$1\" ]\n"
+         "} 2>/dev/null\n"
+         ;; Every descendant of the child counts, including one that started a session of its own.
+         "members() {\n"
+         "  \"$ps\" -eo pid=,ppid=,sid=,stat= | \"$awk\" -v s=\"$child\" -v me=$$ '\n"
+         "    { p[NR] = $1; q[NR] = $2; g[NR] = $3; z[NR] = ($4 ~ /^Z/)\n"
+         "      if ($3 == s || ($1 == s && $2 == me)) m[$1] = 1 }\n"
+         "    END { do { n = 0; for (i = 1; i <= NR; i++)\n"
+         "            if (!(p[i] in m) && ((q[i] in m) || (g[i] in m))) { m[p[i]] = 1; n = 1 } } while (n)\n"
+         "          for (i = 1; i <= NR; i++) if ((p[i] in m) && !z[i]) print p[i] }'\n"
+         "}\n"
+         "self=$1 caller=$2 orphan=$3 setsid=$4 ps=$5 awk=$6 env=$7 mktemp=$8 rm=$9 chmod=${10} sleep=${11}; shift 11\n"
+         "template=$1; shift\n"
+         "stop=; trap 'stop=129' HUP; trap 'stop=130' INT; trap 'stop=143' TERM\n"
+         "made=$(\"$mktemp\" -d \"$template\") || { echo \"[FAIL] cannot create scratch directory $template\" >&2; exit \"${stop:-1}\"; }\n"
+         ;; A shell without job control starts background commands with SIGINT and SIGQUIT ignored.
+         "reset=; \"$env\" --default-signal=INT /bin/sh -c : 2>/dev/null && reset=--default-signal=INT,QUIT\n"
+         "guarded || stop=${stop:-143}\n"
+         "child=\n"
+         "if [ -z \"$stop\" ]; then\n"
+         "  MLM_SUPERVISED_DIR=$made TMPDIR=$made ${reset:+\"$env\" \"$reset\"} \"$setsid\" \"$@\" & child=$!\n"
+         "  while [ -z \"$stop\" ] && [ -n \"$(birth \"$child\")\" ]; do\n"
+         "    guarded || stop=143\n"
+         "    [ -n \"$stop\" ] || \"$sleep\" 0.1\n"
+         "  done\n"
+         "  if [ -z \"$stop\" ]; then wait \"$child\"; rc=$?; stop=${stop:-$rc}; fi\n"
+         "  trap '' HUP INT TERM\n"
+         "  pids=$(members); [ -z \"$pids\" ] || kill -TERM $pids 2>/dev/null\n"
+         "  tries=0\n"
+         "  while [ -n \"$pids\" ] && [ \"$tries\" -lt 10 ]; do\n"
+         "    \"$sleep\" 0.1; tries=$((tries + 1)); pids=$(members)\n"
+         "  done\n"
+         "  tries=0\n"
+         "  while [ -n \"$pids\" ] && [ \"$tries\" -lt 50 ]; do\n"
+         "    kill -KILL $pids 2>/dev/null; \"$sleep\" 0.02; tries=$((tries + 1)); pids=$(members)\n"
+         "  done\n"
+         "  wait \"$child\" 2>/dev/null\n"
+         "fi\n"
+         "trap '' HUP INT TERM\n"
+         "if ! drop \"$made\"; then\n"
+         "  echo \"[FAIL] cannot remove scratch directory $made\" >&2; [ \"$stop\" != 0 ] || stop=1\n"
+         "fi\n"
+         "[ -z \"$orphan\" ] || guarded || drop \"$orphan\"\n"
+         "exit \"$stop\"\n"))
+
+  ;; The fields of a /proc stat record that follow the command name: state, parent pid, and so on.
+  (def- stat-fields ((stat str)) -> (list str)
+    (s/split-ws (sub stat (fx+ (s/last-index-of stat ") ") 2) (len stat))))
+
+  ;; The pid:start-time tag of a process, from its stat record. A reused pid has another start time.
+  (def- tag ((stat str)) -> str
+    (cat (car (s/split-ws stat)) ":" (nth 19 (stat-fields stat))))
+
+  ;; The programs that the watchdog runs, in the order of its arguments.
+  (def- tools () -> (list str) (list "setsid" "ps" "awk" "env" "mktemp" "rm" "chmod" "sleep"))
+
+  ;; Whether the ps at path lists what the watchdog reads. It gets the exact arguments that members in the watchdog uses,
+  ;; and must report the pid, parent and session of this process as stat has them, and a state.
+  (def- ps-works-p ((path str) (stat str)) -> bool !exec
+    (let* ((r (sh/exec-cmd (list path "-eo" "pid=,ppid=,sid=,stat=") "")) (fields (stat-fields stat))
+           (want (list (car (s/split-ws stat)) (nth 1 fields) (nth 3 fields))))
+      (and (fx= (at r 0) 0) (lists-row-p (s/split-lines (at r 1)) want))))
+
+  ;; Whether one of lines holds the three fields of want and one more.
+  (def- lists-row-p ((lines (list str)) (want (list str))) -> bool
+    (and (pairp lines)
+         (let ((row (s/split-ws (car lines))))
+           (or (and (fx= (len row) 4) (equal (list (nth 0 row) (nth 1 row) (nth 2 row)) want))
+               (lists-row-p (cdr lines) want)))))
+
+  ;; The first ps in dirs that works and that no other user could replace, or nil.
+  (def- ps-in ((dirs (list str)) (stat str)) -> (? str) (!fs-ro !exec)
+    (if (null dirs) nil
+      (let ((path (cat (car dirs) "/ps")))
+        (if (and (sh/safe-exe-p path) (ps-works-p path stat)) path (ps-in (cdr dirs) stat)))))
+
+  ;; The system ps when it works, else one from PATH that does, or nil. A nil leaves the host unsupervised: a watchdog
+  ;; with a ps that fails would find no workers to stop.
+  (def- find-ps () -> (? str) (!fs-ro !exec)
+    (let ((system (sh/sys-which "ps")) (stat (read-file "/proc/self/stat")))
+      (if (and (stringp system) (ps-works-p system stat)) system
+        (ps-in (s/split-char (sh/getenv-or "PATH" "") ":") stat))))
+
+  ;; The path of each tool, or nil when one is missing. The watchdog runs these paths, because PATH may lack a tool that
+  ;; the search finds in a system directory.
+  (def- tool-paths ((names (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null names) (reverse acc)
+      (let ((path (if (equal (car names) "ps") (find-ps) (sh/sys-which (car names)))))
+        (if (null path) nil (tool-paths (cdr names) (cons path acc))))))
+
+  ;; Identify this process and its launcher for the watchdogs of the commands it starts, or return nil where the host has
+  ;; no /proc or lacks one of tools. A signal can stop just the alien-run launcher, so its death counts as this script's.
+  (def guard ((orphan str)) -> (list str) (!fs-ro !exec !try)
+    (let ((paths (if (sh/file-p "/proc/self/stat") (tool-paths (tools) nil) nil)))
+      (if (null paths)
+        nil
+        (let* ((stat (read-file "/proc/self/stat"))
+               (self (tag stat))
+               (parent (cat "/proc/" (nth 1 (stat-fields stat))))
+               (launched (equal (s/trim (sh/read-file-or (cat parent "/comm") "")) "alien-run")))
+          (append (list self (if launched (tag (read-file (cat parent "/stat"))) self) orphan) paths)))))
+
+  ;; The argv that runs a command under the watchdog, or the command itself when the host cannot supervise it.
+  (def wrap ((guard (list str)) (template str) (argv (list str))) -> (list str)
+    (if (null guard) argv
+      (append (list "/bin/sh" "-c" (watchdog) "mlm-watchdog") guard (list template) argv)))
+
+  ;; The private directory of the watchdog that already supervises this process, or nil.
+  (def private-dir () -> (? str) !exec (sh/getenv "MLM_SUPERVISED_DIR")))
