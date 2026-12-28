@@ -1,0 +1,26 @@
+;;; tests/media/runner/sdk_mods/c_sdk_toolchain.aln -- Selects clang and the host target, and builds the Typed Alien-S core leaf.
+
+(module runner.sdk_mods.c_sdk_toolchain
+  (import sh :as sh)
+  (import runner.support :only (timeout-path))
+  (export sdk-c-clang sdk-c-leaf sdk-host-target)
+
+  ;; The clang used for clang and sanitizer builds: $ALIEN_CLANG_BIN when set, else clang on PATH ("" when absent).
+  (def sdk-c-clang () -> str (!fs-ro !exec)
+    (let ((v (sh/getenv "ALIEN_CLANG_BIN")))
+      (if (and (stringp v) (fx> (len v) 0)) v (let ((p (sh/which "clang"))) (if (null p) "" p)))))
+
+  ;; Build the standalone and packaged leaf variants, and the C header amm_core.c includes, with the mobile builds' checks.
+  (def sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
+    (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
+                       "--emit-header" (sh/path-join wdir "amm_leaf_s.h")
+                       "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
+
+  ;; Resolves canonical Alien host target for Typed Alien-S linking, or "" on unsupported host OS/arch.
+  (def sdk-host-target () -> str !exec
+    (let* ((os (at (sh/exec-cmd (list "uname" "-s") "") 1))
+           (arch (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+      (cond ((and (fx>= (string-find os "Darwin" 0) 0) (fx>= (string-find arch "arm64" 0) 0)) "aarch64-apple-darwin")
+            ((and (fx>= (string-find os "Linux" 0) 0) (or (fx>= (string-find arch "x86_64" 0) 0) (fx>= (string-find arch "amd64" 0) 0))) "x86-64-linux")
+            ((and (fx>= (string-find os "Linux" 0) 0) (or (fx>= (string-find arch "aarch64" 0) 0) (fx>= (string-find arch "arm64" 0) 0))) "aarch64-linux")
+            (t "")))))

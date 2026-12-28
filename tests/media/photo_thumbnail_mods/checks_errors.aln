@@ -1,0 +1,42 @@
+;;; tests/media/photo_thumbnail_mods/checks_errors.aln -- Whole-image, per-channel and 4x4-block pixel error measurement and limits.
+
+(module photo_thumbnail_mods.checks_errors
+  (import photo_thumbnail_mods.support :only (imax))
+  (import photo_thumbnail_mods.checks_table
+    :only (Expectation expectation-mean-milli expectation-peak expectation-block-milli))
+  (export PixelErrors errors within-pixel-limits error-report)
+
+  ;; Accumulates byte errors over one 4x4 region of a packed raster.
+  (def- block-errors ((actual u8-vec) (ref u8-vec) (start i64) (stride i64) (row-bytes i64)
+                      (i i64) (sum i64) (peak i64)) -> (pair i64 i64)
+    (if (fx= i (fx* 4 row-bytes)) (cons sum peak)
+      (let* ((row (fx/ i row-bytes))
+             (at (fx+ start (fx+ (fx* row stride) (fx- i (fx* row row-bytes)))))
+             (d (fx- (u8-vec-ref actual at) (u8-vec-ref ref at)))
+             (delta (imax d (fx- 0 d))))
+        (block-errors actual ref start stride row-bytes (fx+ i 1) (fx+ sum delta) (imax peak delta)))))
+
+  ;; Tracks total error and the worst local block as well as the worst individual channel.
+  (struct PixelErrors (sum i64) (peak i64) (block-sum i64))
+
+  ;; Visits each 4x4 region once so isolated damage cannot hide in the all-image mean.
+  (def errors ((actual u8-vec) (ref u8-vec) (stride i64) (row-bytes i64) (start i64) (col i64)
+                (sum i64) (peak i64) (block-sum i64)) -> PixelErrors
+    (cond
+      ((fx= start (u8-vec-len ref)) (make-pixelerrors sum peak block-sum))
+      ((fx= col stride) (errors actual ref stride row-bytes (fx+ start (fx* stride 4)) 0 sum peak block-sum))
+      (t (let ((local (block-errors actual ref (fx+ start col) stride row-bytes 0 0 0)))
+           (errors actual ref stride row-bytes start (fx+ col row-bytes) (fx+ sum (car local))
+                   (imax peak (cdr local)) (imax block-sum (car local)))))))
+
+  ;; Applies the same per-row bounds to decoded pixels and all negative controls.
+  (def within-pixel-limits ((diff PixelErrors) (expect Expectation) (n i64) (ch i64)) -> bool
+    (and (fx<= (fx* (pixelerrors-sum diff) 1000) (fx* (expectation-mean-milli expect) n))
+         (fx<= (pixelerrors-peak diff) (expectation-peak expect))
+         (fx<= (fx* (pixelerrors-block-sum diff) 1000) (fx* (expectation-block-milli expect) (fx* 16 ch)))))
+
+  ;; Describes overall and worst-block mean absolute errors in thousandths of one level.
+  (def error-report ((diff PixelErrors) (n i64) (ch i64)) -> str
+    (cat "mean*1000=" (str (fx/ (fx* (pixelerrors-sum diff) 1000) n))
+         " peak=" (str (pixelerrors-peak diff))
+         " block*1000=" (str (fx/ (fx* (pixelerrors-block-sum diff) 1000) (fx* 16 ch))))))

@@ -1,0 +1,48 @@
+;;; tests/media/photo_thumbnail_mods/checks_matrix.aln -- Decodes each photo fixture at 256 and 512 pixels and counts the working requests.
+
+(module photo_thumbnail_mods.checks_matrix
+  (import result :as res)
+  (import image :as img)
+  (import media_tile :as mt)
+  (import photo_thumbnail_mods.support :only (need check))
+  (import photo_thumbnail_mods.fixtures :only (fixture full-picture))
+  (import photo_thumbnail_mods.checks_table
+    :only (Photo photo-name photo-kind photo-width photo-orientation photo-at-256 photo-at-512 photos))
+  (import photo_thumbnail_mods.checks_thumbnail :only (check-pixels check-outcome check-recipe))
+  (export run-table)
+
+  ;; Generates one file and runs both requests through the decoder used by both SDKs.
+  ;; The native and Wasm defaults share the same working and work budgets for these sizes.
+  (def- run-photo ((p Photo) (dir str)) -> i64 (!io !fs)
+    (let* ((w (photo-width p)) (h (fx/ (fx* w 3) 4))
+           (name (photo-name p)) (kind (photo-kind p)) (ori (photo-orientation p))
+           (data (fixture kind w h)) (lim (mt/tile-default-limits))
+           (probe (need (mt/media-probe data lim) name))
+           (small (cat name "-256")) (large (cat name "-512")))
+      (check (and (fx= w (mt/mediaprobe-width probe)) (fx= h (mt/mediaprobe-height probe))
+                  (fx= ori (mt/mediaprobe-orientation probe)) (equal (eq kind 'progressive) (mt/mediaprobe-progressive probe)))
+             (cat name ": incorrect fixture header " (str (mt/mediaprobe-width probe)) "x" (str (mt/mediaprobe-height probe))
+                  " orientation=" (str (mt/mediaprobe-orientation probe)) " progressive=" (str (mt/mediaprobe-progressive probe))))
+      (check-recipe kind probe data name)
+      (if (fx> (len dir) 0) (write-file (cat dir "/" name) data) nil)
+      (let* ((a (check-outcome (mt/media-decode-thumbnail-meta data 256 256 t lim) (photo-at-256 p) small))
+             (b (check-outcome (mt/media-decode-thumbnail-meta data 512 512 t lim) (photo-at-512 p) large)))
+        (if (and (res/err-p a) (res/err-p b))
+          0
+          (let ((im (full-picture kind data w h name)))
+            (check (and (fx= w (img/image-width im)) (fx= h (img/image-height im))) (cat name ": incorrect full picture"))
+            (fx+ (match a ((res/Ok tr) (check-pixels tr im ori 256 small dir (photo-at-256 p) "")) ((res/Err _) 0))
+                 (match b ((res/Ok tr) (check-pixels tr im ori 512 large dir (photo-at-512 p)
+                                                         (if (and (eq kind 'jpeg420) (fx= w 4000)) data ""))) ((res/Err _) 0))))))))
+
+  ;; Walks the matrix one fixture at a time to keep large temporary rasters short-lived.
+  (def- run-photos ((ps (list Photo)) (dir str) (works i64)) -> i64 (!io !fs)
+    (if (null ps) works (run-photos (cdr ps) dir (fx+ works (run-photo (car ps) dir)))))
+
+  ;; Requires all fixture entries and records coverage at the default memory and work limits.
+  (def run-table ((dir str)) -> str (!io !fs)
+    (let ((ps (photos)))
+      (check (fx= (length ps) 19) "expected 19 photo fixtures")
+      (check (fx= (mt/tilelimits-max-working-bytes (mt/tile-default-limits)) 16777216) "expected 16 MiB thumbnail working limit")
+      (check (fx= (mt/tilelimits-max-work (mt/tile-default-limits)) 536870912) "expected default thumbnail work limit")
+      (cat "MEDIA_PHOTO_THUMBNAIL_OK works=" (str (run-photos ps dir 0)) " total=38"))))

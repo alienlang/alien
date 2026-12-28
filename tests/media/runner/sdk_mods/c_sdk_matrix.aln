@@ -1,0 +1,83 @@
+;;; tests/media/runner/sdk_mods/c_sdk_matrix.aln -- The gcc, clang, sanitizer and Valgrind configurations of the C11 SDK test.
+
+(module runner.sdk_mods.c_sdk_matrix
+  (import memcheck.support :as mcs)
+  (import sh :as sh)
+  (import runner.support :only (timeout-path))
+  (import runner.sdk_mods.c_sdk_link :only (sdk-c-link))
+  (import runner.sdk_mods.c_sdk_run :only (sdk-c-run-modes sdk-c-run-neg-oob))
+  (export sdk-c-matrix)
+
+  ;; One configuration (cfg = tag cc prof flags modes): links and runs every mode plus --neg-oob-check; returns failures.
+  (def- sdk-c-config ((wdir str) (drv str) (leaf str) (state str) (cfg (list any)) (env (list any))) -> i64 (!io !fs-ro !exec)
+    (let* ((tag (nth 0 cfg))
+           (prof (nth 2 cfg))
+           (lib-obj (sh/path-join wdir (cat "amm_p" prof ".o")))
+           (wrk-obj (sh/path-join wdir "sdk_c_worker.o"))
+           (bin (sdk-c-link (nth 1 cfg) wdir (list drv wrk-obj state lib-obj leaf) prof tag (nth 3 cfg) env)))
+      (if (fx= (len bin) 0)
+        1
+        (+ (sdk-c-run-modes nil env bin tag (nth 4 cfg) 0)
+           (sdk-c-run-neg-oob bin tag env (fx>= (string-find tag "asan" 0) 0))))))
+
+  ;; Sums failures over configurations.
+  (def- sdk-c-configs ((wdir str) (drv str) (leaf str) (state str) (cfgs (list any)) (env (list any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null cfgs)
+      fails
+      (sdk-c-configs wdir drv leaf state (cdr cfgs) env (+ fails (sdk-c-config wdir drv leaf state (car cfgs) env)))))
+
+  ;; ASan+UBSan and TSan runs of both AMM_TESTING profiles (clang preferred, else gcc); returns (failures skips).
+  (def- sdk-c-sanitizers ((wdir str) (drv str) (leaf str) (cc str) (all-m (list str))) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((asan (list "-DAMM_TESTING" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+           (tsan (list "-DAMM_TESTING" "-g" "-fsanitize=thread"))
+           (state (sh/path-join wdir "sdk_c_state.o"))
+           (state-tsan (sh/path-join wdir "sdk_c_state_tsan.o"))
+           (a-ok (mcs/sdk-c-san-ok cc wdir "asan" (cdr asan)))
+           (t-ok (mcs/sdk-c-san-ok cc wdir "tsan" (cdr tsan)))
+           (fa (if a-ok
+                 (sdk-c-configs wdir drv leaf state (list (list "asan_p0" cc "0" asan all-m) (list "asan_p1" cc "1" asan all-m))
+                                (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")) 0)
+                 (progn (print (cat "[SKIP] sdk_c ASan+UBSan: sanitizer runtime unavailable for " cc)) 0)))
+           (ft (if t-ok
+                 (sdk-c-configs wdir drv leaf state-tsan (list (list "tsan_p0" cc "0" tsan all-m) (list "tsan_p1" cc "1" tsan all-m))
+                                (list (cons "TSAN_OPTIONS" "halt_on_error=1")) 0)
+                 (progn (print (cat "[SKIP] sdk_c TSan: sanitizer runtime unavailable for " cc)) 0))))
+      (list (+ fa ft) (+ (if a-ok 0 1) (if t-ok 0 1)))))
+
+  ;; Valgrind memcheck (errors and definite/indirect/possible leaks fail) over every mode of both gcc AMM_TESTING binaries,
+  ;; then over two planted faults that it must still report.
+  (def- sdk-c-valgrind ((wdir str) (all-m (list str))) -> (list i64) (!io !fs !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg)
+        (progn (print "[SKIP] sdk_c valgrind: valgrind not found") (list 0 1))
+        (let ((pre (list vg "-q" "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                         "--errors-for-leak-kinds=definite,indirect,possible" (mcs/ld-preload-supp! wdir)))
+              (env (list (cons "DEBUGINFOD_URLS" "")))
+              (p1 (sh/path-join wdir "sdk_c_p1")))
+          (list (+ (sdk-c-run-modes pre env (sh/path-join wdir "sdk_c_p0") "valgrind_p0" all-m 0)
+                   (sdk-c-run-modes pre env p1 "valgrind_p1" all-m 0)
+                   (mcs/planted-faults (append (list (timeout-path) "300") pre) env p1 "valgrind_p1"))
+                0)))))
+
+  ;; gcc matrix (AMM_PROFILE=0/1 AMM_TESTING, -fshort-enums, prod), clang matrix, sanitizers, and valgrind.
+  (def sdk-c-matrix ((wdir str) (gcc str) (clang str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((drv (sh/path-join wdir "sdk_c_driver.o"))
+           (leaf (sh/path-join wdir "amm_core_leaf_s.o"))
+           (state (sh/path-join wdir "sdk_c_state.o"))
+           (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
+           (t1 (list "-DAMM_TESTING"))
+           (fg (sdk-c-configs wdir drv leaf state
+                              (list (list "p0" gcc "0" t1 all-m) (list "p1" gcc "1" t1 all-m)
+                                    (list "p1_se" gcc "1" (list "-DAMM_TESTING" "-fshort-enums") all-m)
+                                    (list "p1_prod" gcc "1" nil (list ""))) nil 0))
+           (fs (sdk-c-configs wdir drv (sh/path-join wdir "amm_core_leaf_os.o") state
+                              (list (list "os_p0" gcc "0" t1 all-m) (list "os_p1" gcc "1" t1 all-m)) nil 0))
+           (no-clang (fx= (len clang) 0))
+           (fc (if no-clang
+                 (progn (print "[SKIP] sdk_c clang matrix: clang not found (set ALIEN_CLANG_BIN)") 0)
+                 (sdk-c-configs wdir drv leaf state
+                                (list (list "clang_p0" clang "0" t1 all-m) (list "clang_p1" clang "1" t1 all-m)
+                                      (list "clang_p1_prod" clang "1" nil (list ""))) nil 0)))
+           (san (sdk-c-sanitizers wdir drv leaf (if no-clang gcc clang) all-m))
+           (vg (sdk-c-valgrind wdir all-m)))
+      (list (+ (+ fg fs) (+ fc (+ (nth 0 san) (nth 0 vg)))) (+ (if no-clang 1 0) (+ (nth 1 san) (nth 1 vg)))))))

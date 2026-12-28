@@ -1,0 +1,65 @@
+;;; tests/media/runner/sdk_mods/c_sdk_link.aln -- Compiles amm_core.c, probes the by-value limits ABI and links one C11 SDK test binary.
+
+(module runner.sdk_mods.c_sdk_link
+  (import sh :as sh)
+  (import runner.support :only (timeout-path show))
+  (import runner.sdk_mods.c_sdk_header :only (sdk-c-check-header))
+  (export sdk-c-link)
+
+  ;; True on Linux hosts where -rdynamic exports executable symbols for dlopen(NULL).
+  (def- sdk-linux-host-p () -> bool !exec
+    (fx>= (string-find (at (sh/exec-cmd (list "uname" "-s") "") 1) "Linux" 0) 0))
+
+  ;; Compiles and runs a tiny stdin C11 runtime probe against core-obj + lib/leaf objects to verify the public
+  ;; by-value C ABI of amm_limits_default() on every ISA (both SysV x86-64 rdi sret and AAPCS64 x8 sret).
+  (def- sdk-c-check-limits-default ((cc str) (wdir str) (core-obj str) (lib-obj str) (leaf str) (prof str) (tag str)
+                                      (flags (list str)) (env (list any))) -> i64 (!io !fs-ro !exec)
+    (let* ((bin (sh/path-join wdir (cat "sdk_c_lim_" tag)))
+           (src (cat "#include \"amm_core.h\"\n"
+                     "int main(void) {\n"
+                     "  AmmLimits l = amm_limits_default();\n"
+                     "  return (l.struct_size == 48U && l.max_width == 16384U && l.max_height == 16384U"
+                     " && l.max_pixels == 16777216ULL && l.max_bytes == 67108864ULL && l.max_frames == 64U"
+                     " && l.max_input_bytes == 67108864U && l.max_output_bytes == 67108864U"
+                     " && l.auto_orient == 1U) ? 0 : 1;\n"
+                     "}\n"))
+           (c (sh/exec-cmd (append (list (timeout-path) "120" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
+                                         "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
+                                         "-Iext/media_mobile/core")
+                                   (append flags (list "-x" "c" "-" "-x" "none" core-obj lib-obj leaf "-lpthread" "-lm"
+                                                       "-ldl" "-o" bin)))
+                           src)))
+      (if (not (= (at c 0) 0))
+        (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default probe link failed")) (show (at c 1) (at c 2)) 1)
+        (let ((r (sh/exec-in-dir "." env (list (timeout-path) "60" bin) "")))
+          (if (= (at r 0) 0)
+            0
+            (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default runtime probe failed (rc=" (str (at r 0)) ")"))
+                   (show (at r 1) (at r 2)) 1))))))
+
+  ;; Compiles amm_core.c once into amm_core_<tag>.o, verifies public amm_limits_default() via native C11 ABI on all
+  ;; ISAs, and links the Pure-Alien driver, worker library, Typed Alien-S state leaf, Alien --lib, and core leaf.
+  (def sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str)) (env (list any))) -> str (!io !fs-ro !exec)
+    (if (not (= (sdk-c-check-header cc prof tag flags) 0))
+      ""
+      (let* ((core-obj (sh/path-join wdir (cat "amm_core_" tag ".o")))
+             (bin (sh/path-join wdir (cat "sdk_c_" tag)))
+             (rdyn (if (sdk-linux-host-p) (list "-rdynamic") nil))
+             (cc-core (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
+                                                 "-Werror" "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE"
+                                                 (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core" (cat "-I" wdir)
+                                                 (cat "-I" (sh/path-join wdir (cat "p" prof))))
+                                           (append flags (list "-c" "ext/media_mobile/core/amm_core.c" "-o" core-obj))) "")))
+        (cond
+          ((not (= (at cc-core 0) 0))
+           (progn (print (cat "[FAIL] sdk_c " tag " amm_core.c compile failed")) (show (at cc-core 1) (at cc-core 2)) ""))
+          ((not (= (sdk-c-check-limits-default cc wdir core-obj (nth 3 objs) (nth 4 objs) prof tag flags env) 0))
+           "")
+          (t
+           (let ((c (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2")
+                                         (append rdyn
+                                                 (append flags (append (list core-obj)
+                                                                       (append objs (list "-lpthread" "-lm" "-ldl" "-o" bin)))))) "")))
+             (if (= (at c 0) 0)
+               bin
+               (progn (print (cat "[FAIL] sdk_c " tag " C link failed")) (show (at c 1) (at c 2)) "")))))))))
