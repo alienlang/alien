@@ -61,11 +61,11 @@
                   "--file" (sh/path-join root (cat "ext/touch/core/" file)) "--out-obj" obj)
             (if (equal file "am_anim_abi.als") (list "--allow-fp-simd") nil)))
 
-  ;; True iff `txt` names any hidden leaf symbol: core, anim, layout, AMDP reload, reconcile, codec or VM verifier.
+  ;; True iff `txt` names any hidden leaf symbol: core, runtime, anim, layout, AMDP reload, reconcile, codec or VM verifier.
   ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
   (def- mentions-leaf-sym ((txt str)) -> bool
     (or (s/contains txt "am_core_s_") (s/contains txt "am_prim_") (s/contains txt "am_varlist_")
-        (s/contains txt "am_anim_")
+        (s/contains txt "am_rt_s_") (s/contains txt "am_anim_")
         (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
         (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
         (s/contains txt "am_vm_s_") (s/contains txt "am_codec_s_")))

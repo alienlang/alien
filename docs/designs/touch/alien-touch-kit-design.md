@@ -126,7 +126,7 @@ Acyclic, no umbrella module:
 ### 3.3 `AMST v1` State Preservation, Runtime-Instance Isolation, and Epoch-Keyed Reload Recovery
 
 - Maxima `AM_AMST_MAX_DEPTH = 64`, `AM_AMST_MAX_NODES = 100,000`, `AM_AMST_MAX_BYTES = 4 MiB` (subject to tier limits); snapshot overflow rejects the swap and falls back to a clean host cold restart.
-- **Runtime-instance binding:** a fresh runtime restarts at `code_epoch = 1`, `effect_id = 1` (`am_rt_slab.h:192-195`), so every adapter assigns a monotonic **`host_runtime_instance_id`** (`1, 2, 3, ...`).
+- **Runtime-instance binding:** a fresh runtime restarts at `code_epoch = 1`, `effect_id = 1` (`app_init_in` in `am_runtime.c`), so every adapter assigns a monotonic **`host_runtime_instance_id`** (`1, 2, 3, ...`).
   - It invalidates the old instance (`active_instance_id` incremented) BEFORE cold restart, and binds every pending timer/native callback to `(origin_instance_id, origin_code_epoch, kind, effect_id)`; callbacks with `origin_instance_id !== active_instance_id` are dropped (Wave 4 tests a delayed callback after a restart reissued effect ID `1`).
 - **Probe-first epoch commit via `touch_kit.caps`:** `AM_EV_LIFECYCLE(FOREGROUND)` never triggers recovery. Dev hosts step `"touch_kit.caps"` `AM_EV_NATIVE_EVENT(arg0 = host_native_views_mask, arg1_u = committed_code_epoch)` on initial mount and on EVERY `code_epoch` commit (`FULL_RESET` and differential reloads keeping the probe node) BEFORE draining queued input.
   - Boot (`last_caps_epoch == 0`) records mask and epoch without recovery; a reload (`ev_epoch > last_caps_epoch`) updates `last_caps_epoch` and runs `toast-recover-after-reload` and `list-recover-after-reload` ONCE before any new-epoch input.

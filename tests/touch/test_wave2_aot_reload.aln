@@ -267,10 +267,11 @@
          (delta-o (cat bin "_reload_leaf_s.o"))
          (vm-o (cat bin "_vm_leaf_s.o"))
          (codec-o (cat bin "_codec_leaf_s.o"))
+         (runtime-o (cat bin "_runtime_leaf_s.o"))
          (rc0 (tp/compile-probe-and-leaves "wave2_harness" "tests/touch/c11/test_wave2_aot_harness.aln"
-                obj core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o (not release) t))
-         (leaf-os (if release (list core-o aot-o lay-o rec-o codec-o vm-o)
-                    (list core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o)))
+                obj core-o aot-o rl-o lay-o rec-o delta-o codec-o runtime-o vm-o (not release) t))
+         (leaf-os (if release (list core-o aot-o lay-o rec-o codec-o runtime-o vm-o)
+                    (list core-o aot-o rl-o lay-o rec-o delta-o codec-o runtime-o vm-o)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                              (cat "-DAM_TEST_VTABLES=V(counter) V(pulse) V(spacer) V(edge) V(inftail) V(fib) V(stack) V(trap_abs) "
                                   "V(trap_clamp) V(shadow) V(r15scope)")

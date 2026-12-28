@@ -2,7 +2,10 @@
 ;;; 6,000 whole turns of a small app. The same program links to the current runtime and to the one from before the port.
 ;;; Each family prints the digest of everything it saw. test_runtime_leaf_s.aln makes the functions that am_runtime.c
 ;;; keeps static visible to it. runtime_probe.als writes the inputs, and knows every offset.
-;;; Usage: runtime_probe [current]. Table counts that wrapped in the original C are only tried on the current runtime.
+;;; Then an app whose state is made of strings runs in a slab that this program allocates, with its last bytes in use. Its
+;;; lines spell out what they saw.
+;;; Usage: runtime_probe [current | tagged]. Table counts that wrapped in the original C, and full tables, where it did not
+;;; stop, are only tried on the current runtime. tagged runs only that app, at an address with the top byte 0xb4.
 (import probe_host :only (alloc quit))
 
 ;; Support leaves.
@@ -59,6 +62,16 @@
   ((b c-ptr) (cap u64) (round u32) (token i64) (gen u32) (count u32)) -> i32)
 (extern-c am-schema-hash "am_schema_hash" ((b c-ptr) (n u32)) -> u64)
 
+;; An app in memory of the caller, with its hosts' view of it.
+(extern-c am-bytes "am_app_required_bytes_for" ((config c-ptr)) -> u64)
+(extern-c am-init "am_app_init_with_config_profile" ((profile u32) (caps u32) (slab c-ptr) (n u64) (config c-ptr)) -> c-ptr)
+(extern-c am-recover "am_app_emit_recovery_reset" ((app c-ptr) (patch c-ptr)) -> i32)
+(extern-c am-stats "am_app_get_stats" ((app c-ptr) (out c-ptr)) -> void)
+(extern-c am-view-epoch "am_app_committed_view_epoch" ((app c-ptr)) -> u32)
+(extern-c am-frame-seq "am_app_committed_frame_seq" ((app c-ptr)) -> u32)
+(extern-c am-event-header "am_amev_write_header" ((b c-ptr) (cap u64) (flags u32) (epoch u32) (seq u32) (count u32)) -> i32)
+(extern-c am-event-record "am_amev_write_record" ((b c-ptr) (cap u64) (record c-ptr)) -> i32)
+
 ;; Tables that the runtime shares with layout, and the functions it keeps to itself.
 (extern-c am-table "am_alloc_ht32" ((arena c-ptr) (n u32) (cap c-ptr)) -> c-ptr)
 (extern-c am-index-lists "am_index_old_lists" ((app c-ptr) (tree c-ptr) (table c-ptr) (cap c-ptr)) -> i32)
@@ -87,10 +100,18 @@
 (extern-c rt-effect "am_rt_mk_effect" ((ctx c-ptr) (kind i64) (payload u64) (err c-ptr)) -> u64)
 (extern-c rt-get "am_rt_struct_get" ((ctx c-ptr) (s u64) (i u32) (err c-ptr)) -> u64)
 (extern-c rt-tag "am_rt_struct_tag_of" ((ctx c-ptr) (s u64) (err c-ptr)) -> u32)
+(extern-c rt-const "am_rt_const_str" ((ctx c-ptr) (k u32) (s c-ptr) (n u32) (err c-ptr)) -> u64)
+(extern-c rt-item "am_rt_vec_get" ((ctx c-ptr) (v u64) (i i64) (err c-ptr)) -> u64)
+(extern-c rt-items "am_rt_vec_len" ((ctx c-ptr) (v u64) (err c-ptr)) -> i64)
+(extern-c rt-freeze "am_rt_freeze" ((ctx c-ptr) (v u64) (err c-ptr)) -> u64)
 
 (extern-c c-thread-create "pthread_create" ((id c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
 (extern-c c-thread-join "pthread_join" ((id u64) (result c-ptr)) -> i32)
 (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((to c-ptr) (from c-ptr) (n u64)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
 
 ;; Bytes of AmApp, of the tree prefix the cases use, of a node, an event record, a node index and the two envelopes.
 (def- app-size () -> i64 197936)
@@ -492,13 +513,161 @@
                     (str (at seen 3))))
         0))))
 
-;; Missing apps and envelopes, a thread that does not own the app, and an app that is busy. The thread runs
-;; am_app_ack_effects itself, so its result is the status.
-(def- admission ((app int) (tmp int)) -> bool !ffi
-  (and (fx= (am-commit 0 1) -1) (fx= (am-abort 0 1 1) -1) (fx= (am-step app 0 0 0 0) -1)
-       (fx= (c-thread-create tmp 0 (c-symbol 2) app) 0) (fx= (c-thread-join (ffi-read-u64 tmp 0) (+ tmp 8)) 0)
-       (fx= (ffi-read-i32 tmp 8) -20) (fx= (am-enter app) 0)
-       (let ((rc (am-ack app))) (am-leave app) (fx= rc -21))))
+;; Missing apps and envelopes.
+(def- admission ((app int)) -> bool !ffi
+  (and (fx= (am-commit 0 1) -1) (fx= (am-abort 0 1 1) -1) (fx= (am-step 0 0 0 0 0) -1) (fx= (am-step app 0 0 0 0) -1)))
+
+;;; An app whose state is a vector of strings, in a code string arena of 64 bytes that its two constants fill to the end. An
+;;; AOT-only host has nothing behind that arena, so the header of the empty string is then the end of the slab. The scratch
+;;; block is that of the screen, with the last update at 8, the value of the empty string at 24 and the kind of app at 32.
+
+(def- app-of ((ctx int)) -> int !ffi (ffi-read-ptr ctx 0))
+
+;; 48 bytes and an empty string. App 1 has only the empty one for a state.
+(def- strings-init ((ctx int) (out int)) -> i64 !ffi
+  (let ((m (fresh ctx)))
+    (c-memset (+ m 448) 120 48)
+    (let ((long (rt-const ctx 0 (+ m 448) 48 m)) (empty (rt-const ctx 1 0 0 m)))
+      (ffi-write-u64 m 24 empty)
+      (val! (+ m 320) 0 long)
+      (val! (+ m 320) 1 empty)
+      (val! out 0 (if (fx= (ffi-read-i64-fx m 32) 1) empty (rt-vec ctx (+ m 320) 2 m)))
+      (status m))))
+
+;; Copy items from i on to the children, and return their number.
+(def- copy-items ((ctx int) (m int) (state int) (from i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx= from n) k
+    (progn (val! (+ m 320) k (rt-item ctx state from m)) (copy-items ctx m state (fx+ from 1) n (fx+ k 1)))))
+
+;; Keep the last five strings and add one. Every third is frozen, so it goes to the old space, which holds 512 bytes. While
+;; a callback runs, no host call may get in. Update 7 returns a result with a positive status, 8 only leaves a trap behind.
+(def- strings-update ((ctx int) (state int) (event int) (out int)) -> i64 !ffi
+  (let* ((m (fresh ctx)) (k (fx+ (ffi-read-i64-fx m 8) 1)) (n (rt-items ctx state m)))
+    (ffi-write-i64 m 8 k)
+    (c-mark (am-ack (app-of ctx)))
+    (c-mark (am-commit (app-of ctx) (token (app-of ctx))))
+    (cond
+      ((fx= k 7) (progn (val! out 0 (rt-pair ctx state 1 m)) 5))
+      ((fx= k 8) (progn (rt-item ctx state 99 (+ m 16)) (val! out 0 (rt-pair ctx state 1 m)) (status m)))
+      (t (let ((kept (copy-items ctx m state (if (fx> n 5) (fx- n 5) 0) n 0)) (text (rt-int-str ctx (fx* k 1000003) m)))
+           (val! (+ m 320) kept (if (fx= (mod k 3) 0) (rt-freeze ctx text m) text))
+           (val! out 0 (rt-pair ctx (rt-vec ctx (+ m 320) (fx+ kept 1) m) 1 m))
+           (status m))))))
+
+;; Trace where the collector put the state, and each string in it, below a root view.
+(def- mark-items ((ctx int) (m int) (state int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (mark-text ctx (rt-item ctx state i m) (+ m 16)) (mark-items ctx m state (fx+ i 1) n))))
+(def- strings-view ((ctx int) (state int) (out int)) -> i64 !ffi
+  (let ((m (fresh ctx)))
+    (c-mark (mod (- state (app-of ctx)) 4294967296))
+    (if (= (mod state 8) 2) (mark-text ctx state (+ m 16)) (mark-items ctx m state 0 (rt-items ctx state m)))
+    (val! out 0 (element ctx m 1 0 1 1 1 0 1))
+    (status m)))
+
+;; Its table: a state that is one string for app 1, or else a vector of them.
+(def- strings-table ((kind i64)) -> int !ffi
+  (let ((vt (alloc 72)) (schema (alloc 4)) (m (alloc 512)))
+    (zero vt 72) (zero m 512) (zero schema 4)
+    (ffi-write-i64 m 32 kind)
+    (ffi-write-u8 schema 2 (if (fx= kind 1) 3 5)) (ffi-write-u8 schema 3 3)
+    (ffi-write-i32 vt 0 1)
+    (ffi-write-u64 vt 8 (am-schema-hash schema (if (fx= kind 1) 3 4)))
+    (ffi-write-ptr vt 16 schema)
+    (ffi-write-i32 vt 24 (if (fx= kind 1) 3 4))
+    (ffi-write-ptr vt 32 (ffi-callback strings-init ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback strings-update ((ctx c-ptr) (state u64) (event u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback strings-view ((ctx c-ptr) (state u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 64 m)
+    vt))
+
+;; The packet of a turn: none for the first, then one deep link to "/". An AmEvRec holds its kind at 0, the length of its
+;; text at 2, the code epoch at 32 and the text at 56.
+(def- strings-packet ((app int) (packet int) (event int) (text int) (first bool)) -> i64 !ffi
+  (let ((n (am-event-header packet 212 0 (am-view-epoch app) (am-frame-seq app) (if first 0 1))))
+    (if first n
+      (progn
+        (zero event 64) (ffi-write-u8 event 0 14) (ffi-write-u8 event 2 1) (ffi-write-i32 event 32 1)
+        (ffi-write-ptr event 56 text)
+        (fx+ n (am-event-record (+ packet n) 100 event))))))
+
+;; Turns from i on. A pending patch refuses another step, and one in five is aborted. Trace each status and the counters, and return the peak use of the old space.
+(def- strings-turns ((app int) (packet int) (event int) (text int) (patch int) (measure int) (i i64) (n i64) (peak i64)) -> i64 !ffi
+  (if (fx= i n) peak
+    (let ((rc (am-step app packet (strings-packet app packet event text (fx= i 0)) patch measure)))
+      (c-mark rc)
+      (c-mark (if (fx= rc 2) (am-step app packet 20 event measure) 9))
+      (c-mark (if (fx= rc 2) (if (fx= (mod i 5) 4) (am-abort app (ffi-read-i64 patch 0) 1) (am-commit app (ffi-read-i64 patch 0))) 9))
+      (am-stats app event)
+      (c-bytes event 32)
+      (let ((used (ffi-read-u32 event 20)))
+        (strings-turns app packet event text patch measure (fx+ i 1) n (if (fx> used peak) used peak))))))
+
+;; A status in text.
+(def- show ((rc i64)) -> str (cat " " (str rc)))
+
+;; A thread of its own that calls the app.
+(def- from-thread ((app int) (tmp int)) -> i64 !ffi
+  (progn (c-thread-create tmp 0 (c-symbol 2) app) (c-thread-join (ffi-read-u64 tmp 0) (+ tmp 8)) (ffi-read-i32 tmp 8)))
+
+;; Every entry point of an app that is in use, one in another thread, one after it is free again, a recovery with and
+;; without a view epoch left, a second engine, and an app that is gone.
+(def- locks ((app int) (table int) (packet int) (patch int) (measure int) (tmp int)) -> str !ffi
+  (let* ((in (am-enter app)) (again (am-enter app)) (step (am-step app packet 20 patch measure)) (commit (am-commit app 1))
+         (abort (am-abort app 1 1)) (ack (am-ack app)) (read (am-read-effects app tmp (+ tmp 8))) (provide (am-provide app 1 packet 24 patch measure))
+         (load (am-register app table)) (_ (am-destroy app)) (_0 (am-leave app)) (thread (from-thread app tmp)) (free (am-ack app))
+         (recover (am-recover app patch)) (_1 (am-abort app (ffi-read-i64 patch 0) 1)) (_2 (ffi-write-i32 app (c-offset 7) -256)) (late (am-recover app patch))
+         (second (am-register app table)) (_3 (am-destroy app)) (gone (am-enter app)))
+    (cat (show in) (show again) (show step) (show commit) (show abort) (show ack) (show read) (show provide) (show load) ", thread"
+         (show thread) ", free" (show free) ", recovery" (show recover) (show late) ", second engine" (show second) ", destroyed" (show gone))))
+
+;; A slab for the smallest tier with a small old space, at an address with the given top byte.
+(def- strings-app ((config int) (top int)) -> int !ffi
+  (c-memcpy config (c-symbol 0) 68)
+  (ffi-write-i32 config 8 512)
+  (ffi-write-i32 config 60 64)
+  (let ((slab (+ (c-calloc (am-bytes config) 1) (* top 72057594037927936))))
+    (am-init 2 0 slab (am-bytes config) config)))
+
+(def- run-strings ((packet int) (patch int) (measure int) (tmp int) (top int)) -> i64 (!ffi !io)
+  (let* ((config (alloc 68)) (event (alloc 64)) (text (alloc 1)) (one (strings-table 1)) (many (strings-table 2))
+         (app (strings-app config top)) (rc (am-register app one)) (m (ffi-read-ptr one 64))
+         (left (- (+ app (am-bytes config)) (- (ffi-read-u64 m 24) 2))) (app2 (strings-app config top)) (rc2 (am-register app2 many)))
+    (text! text "/" 0)
+    (print (cat "empty string: registered" (show rc) ", " (str left) " bytes from the end of the slab"))
+    (strings-turns app packet event text patch measure 0 1 0)
+    (let ((peak (strings-turns app2 packet event text patch measure 0 100 0)))
+      (print (cat "strings: registered" (show rc2) ", old space at most " (str peak) " and at last " (str (ffi-read-u32 event 20))))
+      (trace "strings" tmp)
+      (print (cat "locks:" (locks app2 many packet patch measure tmp)))
+      0)))
+
+;; Tables with no free slot, which only a fault could leave: four nodes or samples without the key 5. Then the first of two
+;; nodes with the ID 9, which no layout makes.
+(def- full-tables ((config int) (tmp int)) -> i64 (!ffi !io)
+  (let* ((app (strings-app config 0)) (tree (alloc 640)) (ht (alloc 16)) (index (alloc 64)) (nodes (+ (tree-of app 0) 64)))
+    (zero tree 640)
+    (ffi-write-i32 ht 0 1) (ffi-write-i32 ht 4 2) (ffi-write-i32 ht 8 3) (ffi-write-i32 ht 12 4)
+    (ffi-write-ptr tmp 0 ht)
+    (print (cat "full tables:" (show (am-find-list tree ht 4 5)) (show (am-staged-find app ht 4 0 5))
+                (if (= (am-staged-slot app tmp 4 0 5) 0) " no slot" " a slot")))
+    (zero index 64)
+    (ffi-write-i32 nodes -60 2) (ffi-write-i32 nodes 8 9) (ffi-write-i32 nodes 152 9)
+    (print (cat "equal IDs: built" (show (rt-index app index)) ", node" (show (if (= (rt-find index 9) nodes) 1 2))))
+    0))
+
+;; Install the named signal handler. Only x86-64 needs one, because AArch64 ignores the top byte. The struct is the
+;; 152-byte sigaction of glibc with SA_SIGINFO.
+(def- install ((sig i64) (name str)) -> bool !ffi
+  (let ((h (c-dlsym 0 name)))
+    (or (= h 0)
+        (let ((act (c-calloc 1 152)))
+          (ffi-write-ptr act 0 h)
+          (ffi-write-i32 act 136 4)
+          (fx= (c-sigaction sig act 0) 0)))))
+(def- run-tagged ((packet int) (patch int) (measure int) (tmp int)) -> i64 (!ffi !io)
+  (if (not (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step"))) 5
+    (run-strings packet patch measure tmp 180)))
 
 ;; The six families on one small app.
 (def- run-cases ((app int) (packet int) (reply int) (patch int) (measure int) (tmp int)) -> i64 (!ffi !io)
@@ -521,13 +690,22 @@
     (am-destroy app)
     0))
 
-;; 0, 2 for a wrong admission, 3 for a table that should have been refused and 4 for an app that does not start.
-(def- run ((current bool)) -> i64 (!ffi !io)
+;; 0, 2 for a wrong admission, 3 for a table that should have been refused, 4 for an app that does not start and 5 without
+;; signal handlers.
+(def- run ((mode str)) -> i64 (!ffi !io)
   (let ((app (am-create 2 0 (c-symbol 0))) (packet (alloc (packet-size))) (reply (alloc (reply-size))) (patch (alloc 72))
-        (measure (alloc 32)) (tmp (alloc 16)))
+        (measure (alloc 32)) (tmp (alloc 16)) (current (equal mode "current")))
     (cond
-      ((or (= app 0) (not (admission app tmp))) 2)
+      ((equal mode "tagged") (run-tagged packet patch measure tmp))
+      ((or (= app 0) (not (admission app))) 2)
       ((and current (not (refused-tables app tmp 8))) 3)
-      (t (run-cases app packet reply patch measure tmp) (run-turns packet reply patch measure tmp)))))
+      (t (progn
+           (run-cases app packet reply patch measure tmp)
+           (let ((rc (run-turns packet reply patch measure tmp)))
+             (cond ((not (fx= rc 0)) rc)
+                   ((not (fx= (run-strings packet patch measure tmp 0) 0)) 4)
+                   (current (full-tables packet tmp))
+                   (t 0))))))))
 
-(def main () -> i64 (!ffi !io) (quit (run (= (len (sys-argv)) 2))))
+(def main () -> i64 (!ffi !io)
+  (let ((args (cdr (sys-argv)))) (quit (run (if (null args) "" (car args))))))

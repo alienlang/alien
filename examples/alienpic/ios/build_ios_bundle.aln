@@ -214,7 +214,11 @@
                     (vec "codec (iphoneos)" "ext/touch/core/am_codec_leaf_s.als"
                          "am_codec_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
                     (vec "codec (iphonesimulator)" "ext/touch/core/am_codec_leaf_s.als"
-                         "am_codec_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
+                         "am_codec_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)
+                    (vec "runtime (iphoneos)" "ext/touch/core/am_runtime_leaf_s.als"
+                         "am_runtime_leaf_s_ios_arm64.o" "aarch64-apple-ios" nil)
+                    (vec "runtime (iphonesimulator)" "ext/touch/core/am_runtime_leaf_s.als"
+                         "am_runtime_leaf_s_sim_arm64.o" "aarch64-apple-ios-sim" nil)))
                 (rc1k (if (not (fx= rc1 0)) rc1 (emit-ios-leaves alien-bin root leaf-dir leaf-specs)))
                 (rc1s (if (not (fx= rc1k 0)) rc1k
                         (let ((r (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_ios_arm64.o" "aarch64-apple-ios")))

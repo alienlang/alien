@@ -80,7 +80,8 @@
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (vm-o (cat dir "/am_vm_leaf_s.o"))
          (codec-o (cat dir "/am_codec_leaf_s.o"))
-         (leaves (list core-o aot-o rl-o lay-o rec-o delta-o vm-o codec-o))
+         (runtime-o (cat dir "/am_runtime_leaf_s.o"))
+         (leaves (list core-o aot-o rl-o lay-o rec-o delta-o vm-o codec-o runtime-o))
          (rc (run-stages
                (list (list "./build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" "--facts" cc)
                      (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
@@ -91,6 +92,7 @@
                      (leaf-build "ext/touch/core/am_reload_leaf_s.als" delta-o)
                      (leaf-build "ext/touch/core/am_vm_leaf_s.als" vm-o)
                      (leaf-build "ext/touch/core/am_codec_leaf_s.als" codec-o)
+                     (leaf-build "ext/touch/core/am_runtime_leaf_s.als" runtime-o)
                      (alien-build "tests/touch/unit/test_wave1a_alien.aln" "io" wave1a)
                      (list wave1a "--call" "main")
                      (alien-obj "tests/touch/c11/test_wave1b_core.aln" "ffi,io" wave1b-o)

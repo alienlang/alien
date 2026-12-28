@@ -89,6 +89,7 @@
          (rec-leaf-o (cat (Tools-out ctx) "/am_reconcile_leaf_s_" tag ".o"))
          (vm-leaf-o (cat (Tools-out ctx) "/am_vm_leaf_s_" tag ".o"))
          (codec-leaf-o (cat (Tools-out ctx) "/am_codec_leaf_s_" tag ".o"))
+         (runtime-leaf-o (cat (Tools-out ctx) "/am_runtime_leaf_s_" tag ".o"))
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (delta-o (cat (Tools-out ctx) "/am_reload_leaf_s_" tag ".o"))
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
@@ -98,6 +99,8 @@
          (as-prefix (list alien "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2" "--verify-ir"))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append as-prefix (list "--file" "ext/touch/core/am_native_service.als" "--out-obj" nsv-o)))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (append as-prefix (list "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-leaf-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append as-prefix (list "--file" "ext/touch/ios/am_uikit_node_index.als" "--out-obj" node-o)))))
          ;; The app itself: the debug build runs the live checks before a smoke report.
@@ -174,7 +177,7 @@
                             "ext/touch/core/am_codec.c")
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
                       (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                            core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o vm-leaf-o
+                            core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o runtime-leaf-o vm-leaf-o
                             comb-o uikit-leaf-o nsv-o node-o app-o symbols-o))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)

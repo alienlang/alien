@@ -1081,7 +1081,7 @@
 ;; Files that must stay out of the Tier 1 list although they are next to listed ones: VM, GC, allocator, file and network access, key and
 ;; digest code, model package checks, preloaded libraries, the ABI core, generators and build files, and tests of the ABI, bounds and compiler.
 (def- tier1-held-files () -> (list str)
-  (list "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h"
+  (list "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_runtime_leaf_s.als"
         "ext/touch/core/am_arena.h" "ext/touch/core/am_mem.h" "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_reconcile_leaf_s.als"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_runtime.h" "ext/touch/core/am_reload.c" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_codec.c"
         "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_native_service_val.h" "ext/touch/web/am_wasm_memory_s.als" "ext/touch/web/am_wasm_exports.c"

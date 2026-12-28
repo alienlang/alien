@@ -840,7 +840,8 @@
 ;; Leaf objects of a from-scratch build in `d`.
 (def- full-leaf-objs ((d str) (release bool)) -> (list str)
   (append (list (cat d "/fs_am_core_leaf_s.o") (cat d "/fs_am_core_aot_leaf_s.o") (cat d "/fs_am_layout_leaf_s.o")
-                (cat d "/fs_am_reconcile_leaf_s.o") (cat d "/fs_am_codec_leaf_s.o"))
+                (cat d "/fs_am_reconcile_leaf_s.o") (cat d "/fs_am_codec_leaf_s.o")
+                (cat d "/fs_am_runtime_leaf_s.o"))
           (if release nil
             (list (cat d "/fs_am_core_reload_leaf_s.o") (cat d "/fs_am_reload_leaf_s.o") (cat d "/fs_am_vm_leaf_s.o")))))
 
@@ -860,7 +861,8 @@
                        (funcall leaf "lib/touch/am_core_leaf_s.aln" "am_core")
                        (funcall leaf "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot")
                        (funcall kernel "layout") (funcall kernel "reconcile")
-                       (funcall leaf "ext/touch/core/am_codec_leaf_s.als" "am_codec"))
+                       (funcall leaf "ext/touch/core/am_codec_leaf_s.als" "am_codec")
+                       (funcall leaf "ext/touch/core/am_runtime_leaf_s.als" "am_runtime"))
                  (if release nil (list (funcall leaf "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload")
                                        (funcall leaf "ext/touch/core/am_reload_leaf_s.als" "am_reload")
                                        (funcall kernel "vm")))
@@ -904,10 +906,12 @@
          (o4 (cat work-dir "/am_reload_leaf_s.o"))
          (o5 (cat work-dir "/am_vm_leaf_s.o"))
          (codec (cat work-dir "/am_codec_leaf_s.o"))
+         (runtime (cat work-dir "/am_runtime_leaf_s.o"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" o1) "alien-s am_core_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" o2) "alien-s am_core_aot_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" o3) "alien-s am_core_reload_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.als" codec) "alien-s am_codec_leaf_s linux"))
+         (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_runtime_leaf_s.als" runtime) "alien-s am_runtime_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.als" o4) "alien-s AMDP leaf linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.als" o5) "alien-s am_vm_leaf_s linux"))
          (dbg-srcs (core-app-dbg-srcs))
@@ -916,9 +920,9 @@
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
     (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
-                     (list o1 o2 layout-o rec-o o3 o4 o5 codec))
+                     (list o1 o2 layout-o rec-o o3 o4 o5 codec runtime))
     (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs)
-                     (list o1 o2 layout-o rec-o codec))
+                     (list o1 o2 layout-o rec-o codec runtime))
     0))
 
 ;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
@@ -1647,6 +1651,7 @@
           (rec-o (cat work-dir "/am_reconcile_leaf_s_ios_arm64.o"))
           (vm-o (cat work-dir "/am_vm_leaf_s_ios_arm64.o"))
           (codec-o (cat work-dir "/am_codec_leaf_s_ios_arm64.o"))
+          (runtime-o (cat work-dir "/am_runtime_leaf_s_ios_arm64.o"))
           (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o"))
           (node-o (cat work-dir "/am_uikit_node_index_ios_arm64.o"))
           (nsv-o (cat work-dir "/am_native_service_ios_arm64.o")))
@@ -1679,14 +1684,15 @@
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)
                  "alien-s am_codec_leaf_s ios arm64")
+      (must-exec (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o) "alien-s am_runtime_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
         (append (ios-entry-objs d-dbg) (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-                                         rl-o delta-o codec-o vm-o)))
+                                         rl-o delta-o codec-o runtime-o vm-o)))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
         (append (ios-entry-objs d-rel) (list (cat d-rel "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-                                         codec-o))))
+                                         codec-o runtime-o))))
     0))
 
 ;; Compile an integer-only leaf for a device link.
@@ -1730,7 +1736,8 @@
          (layout-o (cat d "/am_layout_leaf_s.o"))
          (rec-o (cat d "/am_reconcile_leaf_s.o"))
          (codec-o (cat d "/am_codec_leaf_s.o"))
-         (rel-objs (append (ios-entry-objs d) (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o)))
+         (runtime-o (cat d "/am_runtime_leaf_s.o"))
+         (rel-objs (append (ios-entry-objs d) (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o runtime-o)))
          (dbg-objs (append rel-objs (list rl-o delta-o vm-o)))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
@@ -1753,6 +1760,7 @@
                           "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
          (rel-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
                          (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o)
+                         (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o)
                          core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd))
          (dbg-cmds (append rel-cmds (list rl-cmd delta-cmd vm-cmd)))
          (c-file (cat d "/fs_app.c"))

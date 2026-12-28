@@ -1,0 +1,19 @@
+;;; Runs the families of slab_leaf_cases.als. The exit code is 0, or the number of the first family that fails.
+(import probe_host :only (alloc report quit))
+
+(extern-c c-family "am_rt_t_slab"
+  ((k i64) (s c-ptr) (sn i64) (none c-ptr) (zn i64) (cfg c-ptr) (limit c-ptr) (out c-ptr) (keys c-ptr) (kn i64)
+   (table c-ptr) (tn i64)) -> i64)
+
+;; Families from k on. A failed plan leaves its size, digest and row in out.
+(def- families ((k i64) (s i64) (cfg i64) (limit i64) (out i64) (keys i64) (table i64)) -> i64 (!ffi !io)
+  (cond ((fx> k 12) 0)
+        ((fx= (c-family k s 262144 0 0 cfg limit out keys 2000 table 1024) 0) (families (fx+ k 1) s cfg limit out keys table))
+        (t (progn (report "slab leaf family" k (fx+ out 8)) k))))
+
+;; 0, or the first failing family.
+(def run () -> i64 (!ffi !io)
+  (families 1 (alloc 262144) (alloc 68) (alloc 68) (alloc 24) (alloc 2000) (alloc 1024)))
+;; Node calls run, and a native process main.
+(export-c "run" run () -> i32)
+(def main () -> i64 (!ffi !io) (quit (run)))

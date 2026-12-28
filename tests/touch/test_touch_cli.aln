@@ -63,12 +63,17 @@
          (cf (if (= (at vf 0) 0)
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) "")
-               vf)))
-    (if (not (= (at cf 0) 0))
-      cf
+               vf))
+         (runtime-o (cat out "_runtime_leaf_s.o"))
+         (tf (if (= (at cf 0) 0)
+               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o) "")
+               cf)))
+    (if (not (= (at tf 0) 0))
+      tf
       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
-                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o)
+                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o runtime-o vm-o)
                            (core-sources) (list "-o" out)) ""))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub. The driver relays

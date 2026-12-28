@@ -2,12 +2,15 @@
 ;;; C-ABI traces of the runtime around its Typed Alien-S leaves, and the leaves on their own.
 ;;;
 ;;; One observation program, pure_drivers/runtime_probe.aln, runs against the C runtime from before the port and against
-;;; the current one, with the bytecode VM and as an AOT-only host. A second one calls each leaf over the cases of
-;;; runtime_leaf_cases.als, whose tables cover exact boundaries and whose digests are pinned from the old C code. It runs
-;;; natively, under Node on Wasm32, and under QEMU on AArch64. Planted faults show which observation catches what.
+;;; the current one, with the bytecode VM and as an AOT-only host. Two more call the leaves over the cases of
+;;; runtime_leaf_cases.als and slab_leaf_cases.als, whose tables cover exact boundaries and whose digests are pinned from
+;;; the old C code. They run natively, under Node on Wasm32, and under QEMU on AArch64. Planted faults show which
+;;; observation catches what. Part of the program runs again with its slab at an address whose top byte is 0xb4, as on the
+;;; heap of Android 11 and later.
 (import sh :as sh)
 (import str :as s)
 (import touch_native_support :as native)
+(import leaf_obj_audit :as oa)
 
 ;; Where the drivers and their support leaves live.
 (def- drivers () -> str "tests/touch/leaf_s/pure_drivers")
@@ -18,12 +21,13 @@
     (if (= (at r 0) 0) (at r 1)
       (error (cat label " failed (" (str (at r 0)) ")\n" (at r 1) (at r 2))))))
 
-;; Compile the common dependencies once per build. Each variant supplies its own C runtime and core leaf. The other
-;; runtime objects are identical.
+;; Compile the common dependencies once per build. Each variant supplies its own C runtime and the two leaves it calls.
+;; The other runtime objects are identical.
 (def- common-objs ((cc str) (dir str) (defs (list str)) (paths (list str))) -> (list str) (!exec !fs-ro)
   (cond
     ((null paths) nil)
-    ((or (s/ends-with (car paths) "/am_runtime.c") (s/ends-with (car paths) "/am_core_leaf_s.o"))
+    ((or (s/ends-with (car paths) "/am_runtime.c") (s/ends-with (car paths) "/am_core_leaf_s.o")
+         (s/ends-with (car paths) "/am_runtime_leaf_s.o"))
      (common-objs cc dir defs (cdr paths)))
     ((s/ends-with (car paths) ".o") (cons (car paths) (common-objs cc dir defs (cdr paths))))
     (t (let* ((obj (cat dir "/" (sh/basename (car paths)) (if (null defs) "" ".aot") ".o"))
@@ -70,17 +74,27 @@
     (build-leaf host "-O2" (cat (drivers) "/runtime_probe.als") support
       (list "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
             "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker"))
-    (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)))
+    (append (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)
+            (tag-handlers dir host))))
+
+;; The signal handlers that let x86-64 Linux ignore the top byte of an address. AArch64 does it alone. Other hosts skip it.
+(def- tag-handlers ((dir str) (host str)) -> (list str) !exec
+  (if (not (equal host "x86-64-linux")) nil
+    (let ((obj (cat dir "/tbi.o")))
+      (run-ok "compile the tagged address handlers"
+        (list "build/alien" "--alien-s" "--target" host "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir"
+              "--file" "tests/game/android_tbi_s.aln" "--out-obj" obj))
+      (list obj))))
 
 ;; Connect the observation program to either the old or the current runtime, and return the command that runs it. The
 ;; trace does not depend on `opt`, so planted faults compile without optimization.
-(def- build-probe ((cc str) (opt str) (dir str) (defs (list str)) (common (list str)) (runtime str) (leaf str) (current bool))
+(def- build-probe ((cc str) (opt str) (dir str) (defs (list str)) (common (list str)) (runtime str) (leaves (list str)) (current bool))
   -> (list str) (!fs !exec)
   (let ((src (cat dir "/runtime_under_test.c")) (obj (cat dir "/runtime_under_test.o")) (bin (cat dir "/probe")))
     (write-file src (expose runtime))
     (run-ok "compile the runtime"
-      (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core") defs (list "-c" src "-o" obj)))
-    (run-ok "link the runtime probe" (append (list cc "-pthread" obj leaf) common (list "-o" bin)))
+      (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread") defs (list "-Iext/touch/core" "-c" src "-o" obj)))
+    (run-ok "link the runtime probe" (append (list cc "-pthread" "-rdynamic" obj) leaves common (list "-ldl" "-o" bin)))
     (if current (list bin "current") (list bin))))
 
 ;; The trace of the original C runtime, for source exports and shallow clones. An AOT-only host refuses commits that
@@ -93,7 +107,29 @@
        "dispatch 9a0afb28bdbc84f2\n"
        "batches 5b3496ba005f5a64\n"
        "turns a874e2653e2daf29\n"
-       "measured 2334 patched 2023 in-place 286 completed 70\n"))
+       "measured 2334 patched 2023 in-place 286 completed 70\n"
+       (strings-trace aot)))
+
+;; The lines of the app with a state of strings, also at a tagged address. On an AOT-only host the empty string ends the slab.
+(def- strings-trace ((aot bool)) -> str
+  (cat "empty string: registered 0, " (if aot "8" "41032") " bytes from the end of the slab\n"
+       "strings: registered 0, old space at most 400 and at last 160\n"
+       "strings 0013ab21ce2a0b89\n"
+       "locks: 0 -21 -21 -21 -21 -21 -21 -21 -21, thread -20, free 0, recovery 2 -18, second engine -1, destroyed -1\n"))
+
+;; What only the current runtime prints: the original never left a full table.
+(def- current-trace () -> str "full tables: 0 0 no slot\nequal IDs: built 0, node 1\n")
+
+;; Every core header that am_runtime.c included at that revision.
+(def- old-header-names () -> (list str)
+  (list "am_runtime.h" "am_val.h" "am_arena.h" "am_aot_rt.h" "am_bc_spec.h" "am_protocol.h" "am_mem.h" "am_rt_gc.h" "am_rt_slab.h"))
+
+;; Copy headers of a revision to a directory. The original runtime uses its own, two of which have left the tree.
+(def- old-headers ((base str) (dir str) (names (list str))) -> str (!fs !exec)
+  (if (null names) dir
+    (progn
+      (write-file (cat dir "/" (car names)) (run-ok "read historical headers" (list "git" "show" (cat base ":ext/touch/core/" (car names)))))
+      (old-headers base dir (cdr names)))))
 
 ;; The paths other than one.
 (def- without ((paths (list str)) (path str)) -> (list str)
@@ -136,8 +172,11 @@
           (run-ok "read historical layout leaves" (list "git" "show" (cat base ":ext/touch/core/am_layout_leaf_s.aln"))))
         (build-leaf host "-O2" src obj nil)
         (build-leaf host "-O2" layout-src layout nil)
+        (sh/mkdir-p (cat dir "/original"))
         (run-ok "historical C runtime"
-          (build-probe cc "-O2" dir defs (cons layout (without-layout (historical-reconciler cc dir defs base common))) (at r 1) obj nil)))
+          (build-probe cc "-O2" dir
+            (cons (cat "-I" (old-headers base (cat dir "/original") (old-header-names))) defs)
+            (without-layout (historical-reconciler cc dir defs base common)) (at r 1) (list obj layout) nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 
@@ -149,7 +188,7 @@
     (vec "drop the committed viewport" nil 0 "    am_memcpy(AM_APP_ENV(app), AM_TURN_ENV(t), AM_ENV_BYTES);\n" "")
     (vec "keep the old completion queue on commit" nil 0 "am_memcpy(app->pending_async, t->pending_async," "am_memcpy(t->pending_async, app->pending_async,")
     (vec "leave a replaced code slot loaded" nil 0 "app->code[old_slot].loaded = false;" "app->code[old_slot].loaded = true;")
-    (vec "allow a code slot change in an AOT-only commit" t 0 "const int aot_only = 1;" "const int aot_only = 0;")
+    (vec "allow a code slot change in an AOT-only commit" t 0 "enum { AM_RT_AOT = 1 };" "enum { AM_RT_AOT = 0 };")
     (vec "pass an incorrect measurement request extent" nil 2 "(size_t)count * sizeof(AmMReq), ammr, len" "(size_t)count * sizeof(AmMReq) + 1U, ammr, len")
     (vec "put a different scroll generation in the patch" nil 3 "clamped, next_gen);" "clamped, next_gen ^ 1U);")
     (vec "stage the generation as the sample" nil 3 "ss->sample_seq = (uint32_t)scroll[2];" "ss->sample_seq = (uint32_t)scroll[1];")
@@ -160,9 +199,46 @@
     (vec "allow UI events in a stale batch" nil 6 "AM_EVENT_VIEW(r), allow_ui)" "AM_EVENT_VIEW(r), allow_ui || app->has_tree)")
     (vec "drop a viewport event" nil 6 "case VIEWPORT: return am_viewport_admit(app, r);" "case VIEWPORT: return AM_OK;")
     (vec "drop a navigation event" nil 6 "case UPDATE: return run_update(app, r, state);" "case UPDATE: return AM_OK;")
-    (vec "complete an effect of the same batch" nil 6 "if (!async_committed(app, r->kind, r->arg1_u) || !async_remove(t," "if (!async_remove(t,")
-    (vec "lose the ID of a completion receipt" nil 6 "rc->kind = r->kind; rc->id = r->arg1_u;" "rc->kind = r->kind; rc->id = 0;")
-    (vec "fire an event for another handler" nil 6 "bound != 0U && bound == r->handler_id, state)" "bound != 0U, state)")))
+    (vec "complete an effect of the same batch" nil 6 "if (!async_committed(app, r->kind, r->arg1_u) || !async_remove(&app->turn," "if (!async_remove(&app->turn,")
+    (vec "lose the ID of a completion receipt" nil 6 ".kind = r->kind, .id = r->arg1_u" ".kind = r->kind, .id = 0")
+    (vec "fire an event for another handler" nil 6 "bound != 0U && bound == r->handler_id, state)" "bound != 0U, state)")
+    (vec "stage a scroll sample that is not newer" nil 4 "if (r->aux_seq <= (*sp" "if (r->aux_seq < (*sp")
+    (vec "keep the first of two staged scroll views" nil 4 "(AmStagedSv){ n->node_id, r->arg0 }" "(AmStagedSv){ n->node_id, 0 }")
+    ;; Target lookup.
+    (vec "look up the node behind the target" nil 6 "AmTNode, node_id), node_id) - 1U;" "AmTNode, node_id), node_id);")
+    (vec "search for a lone event's target by another ID" nil 6 "nodes[v].node_id != node_id" "nodes[v].node_id == node_id")
+    (vec "take the binding of another event kind" nil 1 "if (b[i].ev_kind == kind)" "if (b[i].ev_kind != kind)")
+    (vec "find the last of two nodes with one ID" nil 13 "n, n, 1, NULL);" "n, n, -1, NULL);")
+    (vec "find the first of two staged records" nil 1 "n, n, -1, NULL);" "n, n, 1, NULL);")
+    (vec "index the lists by another column" nil 6 "AM_KEYS(on, AmTNode, kind), n" "AM_KEYS(on, AmTNode, list_id), n")
+    (vec "take the first slot of a full table" nil 12 "    }\n    return NULL;\n}\n\n/* The number" "    }\n    return ht;\n}\n\n/* The number")
+    ;; Locks and engine admission.
+    (vec "let a callback back in" nil 10
+      "if (!atomic_compare_exchange_strong(&app->busy, &expect, 1U)) return AM_ERR_BUSY;" "(void)atomic_compare_exchange_strong(&app->busy, &expect, 1U);")
+    (vec "let another thread in" nil 11 "    if (app->owner_tid != am_current_tid()) return AM_ERR_WRONG_THREAD;\n" "")
+    (vec "stay locked after an acknowledgement" nil 0 "    app->effect_len = 0;\n    am_app_leave(app);" "    app->effect_len = 0;")
+    (vec "destroy an app that is in use" nil 11 "    if (am_app_enter(app) != AM_OK) return;\n    app->magic" "    if (app == NULL) return;\n    app->magic")
+    (vec "enter an app that is gone" nil 11 "    app->magic = 0;\n" "")
+    (vec "load a second engine" nil 11 "((*slot)->loaded || code == NULL)" "(code == NULL)")
+    (vec "step over a pending patch" nil 10
+      "    int rc = am_app_guard_turn(app);\n    if (rc != AM_OK) return rc;\n    if (!app->code" "    int rc = AM_OK;\n    if (!app->code")
+    (vec "accept a positive status" nil 10 "return rc > 0 ? AM_ERR_INVALID : rc;" "return rc > 0 ? AM_OK : rc;")
+    (vec "miss a trap" nil 10 "if (rc == AM_OK) return ctx->trap;" "if (rc == AM_OK) return AM_OK;")
+    ;; Epochs.
+    (vec "retire a completion of another code epoch" nil 5 "        r->arg3_u != app->committed_code_epoch ||\n" "")
+    (vec "record another epoch for a mismatch" nil 6 "t->mismatch_epoch = me;" "t->mismatch_epoch = me + 1U;")
+    (vec "answer a quarantined batch with the next epoch" nil 5
+      "patch_header(app, app->committed_view_epoch," "patch_header(app, app->committed_view_epoch + 1U,")
+    ;; Roots that move.
+    (vec "commit the root from before the first collection" t 10 "app->committed_state = t->staged_state;" "app->committed_state = st;")
+    (vec "leave the first state in the inactive nursery" t 10 "    app->state_active ^= 1U;\n" "")
+    (vec "render the root from before the collection" nil 10 "t->staged_state, &t->view_root" "new_state, &t->view_root")
+    (vec "render from the old nursery" nil 10 "app->state_active ^ (uint32_t)t->state_changed" "app->state_active")
+    (vec "render from the old space of before a compaction" nil 10 "app->old_active ^ (uint32_t)t->compacted" "app->old_active")
+    (vec "keep stale forwarding words of the nursery" nil 10 "        am_memset(app->fwd_nursery, 0, app->nursery[app->state_active].used);\n" "")
+    (vec "keep stale forwarding words of the old space" nil 10 "        if (t->compacted) am_memset(app->fwd_old, 0, src->used / 2U);\n" "")
+    (vec "keep what an aborted turn promoted" nil 10 "    app->old_gen[app->old_active].used = t->old_watermark;\n" "")
+    (vec "never compact" nil 10 "(rc != AM_ERR_OOM || t->compacted)" "(true)")))
 
 ;; Faults in the leaves, each with the number of the leaf family that must reject it.
 (def- leaf-faults () -> (list (tuple str i64 str str))
@@ -234,6 +310,53 @@
     (vec "route an event without committed fields" 11 "(slice-null? app) (slice-null? event)" "(slice-null? event)")
     (vec "route an event without a record" 11 "(slice-null? app) (slice-null? event)" "(slice-null? app)")))
 
+;; Faults in am_runtime_leaf_s.als, each with the family of slab_leaf_cases.als that must reject it.
+(def- slab-faults () -> (list (tuple str i64 str str))
+  (list
+    (vec "accept a size below its minimum" 1 "(< v low)" "(< (+ v 1) low)")
+    (vec "limit the entry count by AM_SLAB_MAX" 1 "(!= i 9)" "(!= i 99)")
+    (vec "check the reload buffer of a release build" 1 "(!= i 11)" "(!= i 99)")
+    (vec "accept a slot count that is no power of two" 1 "(bit-and slots (- slots 1))" "(bit-and slots 0)")
+    (vec "give the old space a full forwarding table" 2 "(- 4 unit)" "3")
+    (vec "carve buffers that a build leaves out" 2 "(bit-and (shr skip i) 1)" "(bit-and (shr skip i) 0)")
+    (vec "start a buffer off its boundary" 2 "(+ (+ off n) 63) -64)" "(+ (+ off n) 63) -32)")
+    (vec "move on by more than a slot" 3 "(set! slot (bit-and (+ slot 4) mask))" "(set! slot (bit-and (+ slot 8) mask))")
+    (vec "overwrite a slot that is taken" 3 "(while (!= (load-u32 ht slot) 0)" "(while (= (load-u32 ht slot) -1)")
+    (vec "report a full table as done" 3 "(if (<= left 0) (return -7))" "(if (<= left 0) (return 0))")
+    (vec "count a node of another kind" 4 "(!= (load-u8 nodes (+ at 32)) 9))" "(u< (load-u8 nodes (+ at 32)) 8))")
+    (vec "note the node behind a list" 4 "(put-u32! found to (bit-and i 0xffffffff))" "(put-u32! found to (bit-and (+ i 1) 0xffffffff))")
+    (vec "index any node behind the noted lists" 4 "(while (!= (load-u8 keys (- (* i 144) 144)) 9)" "(while (= (load-u8 keys (- (* i 144) 144)) 99)")
+    (vec "leave an object where a moved one refers to it" 5 "                  (put-u64! s i v))))" "                  (put-u64! s i (load-u64 s i)))))")
+    (vec "return the root from before the collection" 5 "(ptr-put-i64! out 0 root)" "(ptr-put-i64! out 0 at)")
+    (vec "copy a shared object twice" 5 "(if (= used 0)" "(if (>= used 0)")
+    (vec "drop the last byte of a string" 5 "(bit-and (+ n 15) -8)) (i i64 8)" "(bit-and (+ n 14) -8)) (i i64 8)")
+    (vec "take a struct's first word for a value" 6 "(= (bit-and h 7) 4) 16 8)" "(= (bit-and h 7) 9) 16 8)")
+    (vec "keep a frozen object in the nursery" 6 "0xc1)" "0xc0)")
+    (vec "promote at age 8" 6 "0xc1)" "0x81)")
+    (vec "let the old space refer to the nursery" 6 "(+ from 64)" "from")
+    (vec "move a committed old object in a minor step" 6 "(if (= a old) (return v))" "")
+    (vec "read the flags of a code string" 6 "(set! h 0)" "(set! h h)")
+    (vec "forward both code slots through one table" 6 "(set! table 4)" "(set! table 3)")
+    (vec "copy from a space that is not a source" 7 "(= (bit-and (shr from id) 1) 0)" "(= id 0xff)")
+    (vec "copy an object that runs past its space" 7 "(> (+ (+ off 8) n) used)" "(> off used)")
+    (vec "copy a vector of half a value" 7 "((= tag 3) (bit-and n -8))" "((= tag 3) n)")
+    (vec "copy half a pair" 7 "((= tag 6) 16)" "((= tag 6) n)")
+    (vec "copy a view node" 7 "(t -1))" "(t n))")
+    (vec "write past the end of the nursery" 7 "(> end (-" "(> (- end 8) (-")
+    (vec "refuse an empty string at the end of a slab" 8 "(if (u> p (- (len s) 8))" "(if (u> p (- (len s) 16))")))
+
+;; Faults that only show at an address with its top bit set, which Wasm32 does not have.
+(def- tagged-faults () -> (list (tuple str i64 str str))
+  (list
+    (vec "take a negative address of a field for an error" 9 "(or (= v -1) (= v -7))" "(< v 0)")
+    (vec "take a negative address of the root for an error" 9 "(or (= root -1) (= root -7))" "(< root 0)")))
+
+;; The leaf sources with their cases, their driver and what a failure is called.
+(def- core-suite () -> (vec str)
+  (vec "lib/touch/am_core_leaf_s.aln" "runtime_leaf_cases.als" "runtime_leaf_driver" "11 turn and event leaves"))
+(def- slab-suite () -> (vec str)
+  (vec "ext/touch/core/am_runtime_leaf_s.als" "slab_leaf_cases.als" "slab_leaf_driver" "slab, table and GC leaves"))
+
 ;; Only fork a mutated runtime after verifying PID namespace isolation.
 (def- isolation () -> (list str)
   (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--"))
@@ -246,36 +369,48 @@
       (cat (sub source 0 i) new (sub source (+ i (len old)) (len source))))))
 
 ;; Build and run one adapter edit at a time, with strict exit and trace checks.
-(def- check-adapter-faults ((cc str) (dir str) (defs (list str)) (common (list str)) (leaf str) (source str) (oracle (list str))
+(def- check-adapter-faults ((cc str) (dir str) (defs (list str)) (common (list str)) (leaves (list str)) (source str) (oracle (list str))
                             (cases (list (tuple str bool i64 str str)))) -> i64 (!fs !exec !io)
   (cond
     ((null cases) 0)
-    ((not (equal (at (car cases) 1) (not (null defs)))) (check-adapter-faults cc dir defs common leaf source oracle (cdr cases)))
+    ((not (equal (at (car cases) 1) (not (null defs)))) (check-adapter-faults cc dir defs common leaves source oracle (cdr cases)))
     (t
      (let* ((case (car cases)) (label (at case 0)) (line (at case 2))
-            (run (build-probe cc "-O0" dir defs common (plant source (at case 3) (at case 4) label) leaf t))
+            (run (build-probe cc "-O0" dir defs common (plant source (at case 3) (at case 4) label) leaves t))
             (lines (s/split-lines (run-ok label (append (isolation) run)))))
        (if (or (not (= (len lines) (len oracle))) (equal (at lines line) (at oracle line)))
          (error (cat "planted fault was not detected by its trace: " label))
          (progn
            (print (cat "[OK] Detected C adapter fault: " label))
-           (+ 1 (check-adapter-faults cc dir defs common leaf source oracle (cdr cases)))))))))
+           (+ 1 (check-adapter-faults cc dir defs common leaves source oracle (cdr cases)))))))))
+
+;; Run the app with a state of strings in a slab at an address with the top byte 0xb4.
+(def- check-tagged ((dir str) (name str) (aot bool)) -> i64 (!exec !io)
+  (let ((host (native/dbm-host-alien-target)))
+    (if (not (member host '("x86-64-linux" "aarch64-linux")))
+      (progn (print (cat "[SKIP] " name " runtime at a tagged address: needs Linux")) 0)
+      (let ((out (run-ok "runtime at a tagged address" (list (cat dir "/probe") "tagged"))))
+        (if (equal out (strings-trace aot)) nil (error (cat name " runtime differs at a tagged address\n" out)))
+        (print (cat "[PASS] " name " runtime collected, compacted and rendered its state in a slab tagged 0xb4"))
+        0))))
 
 ;; Compare the original and current C entry points on the same inputs in one build, then plant its adapter faults.
 (def- check-build ((cc str) (dir str) (aot bool) (isolated bool) (probe (list str))) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((source (read-file "ext/touch/core/am_runtime.c")) (leaf (cat dir "/am_core_leaf_s.o"))
+  (let* ((source (read-file "ext/touch/core/am_runtime.c")) (core (cat dir "/am_core_leaf_s.o"))
+         (leaves (list core (cat dir "/am_runtime_leaf_s.o")))
          (defs (if aot (list "-DALIEN_TOUCH_AOT_ONLY") nil))
          (deps (native/core-link dir))
          (common (append probe (common-objs cc dir defs (if aot (native/aot-only-srcs deps) deps))))
          (old (baseline cc dir defs common))
-         (now (run-ok "current runtime" (build-probe cc "-O2" dir defs common source leaf t)))
+         (now (run-ok "current runtime" (build-probe cc "-O2" dir defs common source leaves t)))
          (name (if aot "AOT-only" "VM")))
-    (if (or (not (equal old (expected-trace aot))) (not (equal now old)))
+    (if (or (not (equal old (expected-trace aot))) (not (equal now (cat old (current-trace)))))
       (error (cat name " runtime trace mismatch\nOriginal C:\n" old "Current runtime:\n" now))
       (progn
         (print (cat "[PASS] " name " runtime ABI matched the original C across 24,576 deterministic cases and 6,000 turns"))
+        (check-tagged dir name aot)
         (if isolated
-          (let ((n (check-adapter-faults cc dir defs common leaf source (s/split-lines old) (adapter-faults))))
+          (let ((n (check-adapter-faults cc dir defs common leaves source (s/split-lines now) (adapter-faults))))
             (print (cat "[PASS] " name " runtime ABI detected " (str n) " planted C adapter faults"))
             0)
           (progn (print (cat "[SKIP] " name " runtime mutation execution: PID namespace unavailable")) 1))))))
@@ -324,36 +459,38 @@
         (print (cat "[PASS] " (str n) " struct sizes and field offsets of the observation program match am_runtime.h"))
         0))))
 
-;; Link the core leaf source with its cases to the leaf program and return the exit code of the run.
-(def- leaf-exit ((dir str) (target str) (opt str) (source str) (link (list str)) (run (list str))) -> i64 (!fs !fs-ro !exec)
+;; Link a leaf source with its cases to the leaf program and return the exit code of the run.
+(def- leaf-exit ((dir str) (target str) (opt str) (source str) (cases str) (link (list str)) (run (list str))) -> i64 (!fs !fs-ro !exec)
   (let ((src (cat dir "/leaf_under_test.als")) (obj (cat dir "/leaf_under_test.o")) (bin (cat dir "/leaf_under_test.bin")))
-    (write-file src (cat source "\n" (read-file (cat (drivers) "/runtime_leaf_cases.als"))))
+    (write-file src (cat source "\n" (read-file (cat (drivers) "/" cases))))
     (build-leaf target opt src obj nil)
     (run-ok "link leaf program" (append link (list obj "-o" bin)))
     (at (sh/exec-timeout 90 nil (append run (list bin)) "") 0)))
 
 ;; Every planted leaf fault must fail in its own family.
-(def- check-leaf-faults ((dir str) (target str) (source str) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
+(def- check-leaf-faults ((dir str) (target str) (source str) (file str) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
   -> i64 (!fs !fs-ro !exec !io)
   (if (null cases) 0
-    (let* ((case (car cases)) (rc (leaf-exit dir target "-O2" (plant source (at case 2) (at case 3) (at case 0)) link run)))
+    (let* ((case (car cases)) (rc (leaf-exit dir target "-O2" (plant source (at case 2) (at case 3) (at case 0)) file link run)))
       (if (not (= rc (at case 1)))
         (error (cat "planted fault was not detected by leaf " (str (at case 1)) ", exit " (str rc) ": " (at case 0)))
         (progn
           (print (cat "[OK] Detected leaf fault (" target "): " (at case 0)))
-          (+ 1 (check-leaf-faults dir target source link run (cdr cases))))))))
+          (+ 1 (check-leaf-faults dir target source file link run (cdr cases))))))))
 
-;; Run every leaf family at both optimization levels, then the planted faults.
-(def- check-leaves ((dir str) (target str) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
+;; Run every leaf family at the levels that ship, -O1 on Wasm32 and the others in native builds, then the planted faults.
+(def- check-leaves ((dir str) (target str) (suite (vec str)) (link (list str)) (run (list str)) (cases (list (tuple str i64 str str))))
   -> i64 (!fs !fs-ro !exec !io)
-  (let* ((source (read-file "lib/touch/am_core_leaf_s.aln"))
-         (fast (leaf-exit dir target "-O2" source link run)) (small (leaf-exit dir target "-Os" source link run)))
-    (if (or (not (= fast 0)) (not (= small 0)))
-      (error (cat "core leaf differs from its pins on " target ": leaf " (str fast) " at -O2, " (str small) " at -Os"))
+  (let* ((source (read-file (at suite 0))) (file (at suite 1))
+         (fast (leaf-exit dir target "-O2" source file link run)) (small (leaf-exit dir target "-Os" source file link run))
+         (web (leaf-exit dir target "-O1" source file link run)))
+    (if (or (not (= fast 0)) (not (= small 0)) (not (= web 0)))
+      (error (cat (at suite 0) " differs from its pins on " target ": family " (str fast) " at -O2, " (str small) " at -Os, "
+                  (str web) " at -O1"))
       (progn
-        (print (cat "[PASS] 11 runtime leaves matched the pins of their C references on " target " at -O2 and -Os"))
+        (print (cat "[PASS] " (at suite 3) " matched the pins of their C references on " target " at -O1, -O2 and -Os"))
         (if (null cases) nil
-          (print (cat "[PASS] " target " leaves detected " (str (check-leaf-faults dir target source link run cases))
+          (print (cat "[PASS] " target " leaves detected " (str (check-leaf-faults dir target source file link run cases))
                       " planted faults")))
         0))))
 
@@ -362,9 +499,9 @@
   (let* ((clang (sh/which "clang")) (tool (if (null clang) nil (native/find-clang-tool clang name))))
     (if (null tool) (sh/which name) tool)))
 
-;; Run the leaf program under Node on Wasm32 and under QEMU on AArch64. The Wasm stack starts at address 0, which its
+;; Run one suite of leaf programs under Node on Wasm32 and under QEMU on AArch64. The Wasm stack starts at address 0, which its
 ;; cases need. The AArch64 program enters main directly and calls Linux without a libc.
-(def- check-cross ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+(def- check-cross ((dir str) (suite (vec str)) (nulls (list (tuple str i64 str str)))) -> i64 (!fs !fs-ro !exec !io)
   (let* ((node (sh/which "node")) (qemu (sh/find-qemu-aarch64)) (wld (find-linker "wasm-ld")) (ld (find-linker "ld.lld"))
          (wasm-flags (list "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc")) (a64 "aarch64-linux")
          (memory (cat dir "/wasm_memory.o")) (process (cat dir "/a64_process.o"))
@@ -374,29 +511,58 @@
          (progn (print "[SKIP] Runtime leaves on Wasm32: wasm-ld or node not found") 1)
          (progn
            (build-leaf "wasm32-none" "-Os" (cat (drivers) "/wasm/wasm_memory.als") memory (list "--allow-static-mut"))
-           (check-leaves dir "wasm32-none"
+           (check-leaves dir "wasm32-none" suite
              (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--stack-first" "--initial-memory=1048576"
-                   (build-driver "runtime_leaf_driver" "wasm" wasm-flags (cat dir "/leaves_wasm32.o")) memory)
-             (list node "-e" js) (null-faults))))
+                   (build-driver (at suite 2) "wasm" wasm-flags (cat dir "/leaves_wasm32.o")) memory)
+             (list node "-e" js) nulls)))
        (if (or (null ld) (null qemu))
          (progn (print "[SKIP] Runtime leaves on AArch64: ld.lld or qemu-aarch64 not found") 1)
          (progn
            (build-leaf a64 "-Os" (cat (drivers) "/native/a64_process.als") process (list "--allow-syscall"))
-           (check-leaves dir a64
+           (check-leaves dir a64 suite
              (list ld "-static" "--gc-sections" "-e" "main"
-                   (build-driver "runtime_leaf_driver" "native" (list "--target" a64) (cat dir "/leaves_aarch64.o")) process)
+                   (build-driver (at suite 2) "native" (list "--target" a64) (cat dir "/leaves_aarch64.o")) process)
              (list qemu) nil))))))
+
+;; Run one suite of leaf programs and its planted faults on the host.
+(def- check-host ((dir str) (cc str) (target str) (suite (vec str)) (cases (list (tuple str i64 str str)))) -> i64 (!fs !fs-ro !exec !io)
+  (check-leaves dir target suite
+    (list cc (build-driver (at suite 2) "native" (list "--target" target) (cat dir "/leaves_host.o"))) nil cases))
+
+;; Compile am_runtime.c after the header that the compiler emits for its leaf, so both declare the same functions.
+(def- check-protos ((dir str) (clang str) (specs (list (pair str str)))) -> i64 !exec
+  (if (null specs) 0
+    (progn
+      (run-ok (cat "leaf prototypes for " (car (car specs)))
+        (list clang (cat "--target=" (cdr (car specs))) "-std=c11" "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-Wall" "-Wextra" "-Werror"
+              "-fsyntax-only" "-Iext/touch/core" "-include" (cat dir "/am_runtime_leaf_s_" (car (car specs)) ".h")
+              "ext/touch/core/am_runtime.c"))
+      (check-protos dir clang (cdr specs)))))
+
+;; The leaf object of each shipped target: only the five hidden leaves, nothing undefined and no reserved register.
+(def- check-abi ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let ((clang (sh/which "clang")) (wd (cat dir "/abi"))
+        (names (list "am_rt_s_gc" "am_rt_s_slab_valid" "am_rt_s_slab_plan" "am_rt_s_lists" "am_rt_s_index")))
+    (sh/mkdir-p wd)
+    (if (> (oa/run-targets "build/alien" (vec (at (slab-suite) 0) "am_runtime_leaf_s" (vec "am_rt_s_" names) (list "-O2")) wd
+                           (oa/target-specs) 0) 0)
+      (error "runtime leaf object audit failed") nil)
+    (let ((regs (oa/check-a64-regs wd "am_runtime_leaf_s")))
+      (if (< regs 0) (error "runtime leaf uses a reserved register") nil)
+      (+ regs
+         (if (null clang) (progn (print "[SKIP] Runtime leaf prototypes: clang not found") 1)
+           (check-protos wd clang (list (cons "x86-64-linux" "x86_64-linux-gnu") (cons "aarch64-linux" "aarch64-linux-gnu")
+                                        (cons "aarch64-apple-ios" "arm64-apple-ios17.0") (cons "wasm32-none" "wasm32"))))))))
 
 ;; Trace both runtime builds, then run the leaves on every target this host can execute.
 (def- run-suite ((cc str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((isolated (= (at (sh/exec-cmd (append (isolation) (list "/bin/true")) "") 0) 0))
          (host-target (native/dbm-host-alien-target)) (probe (probe-objs dir)) (layouts (check-layouts dir))
          (vm (check-build cc dir nil isolated probe)) (aot (check-build cc dir t isolated probe))
-         (host (check-leaves dir host-target
-                 (list cc (build-driver "runtime_leaf_driver" "native" (list "--target" host-target) (cat dir "/leaves_host.o")))
-                 nil (leaf-faults)))
-         (cross (check-cross dir)))
-    (print (if (> (+ layouts vm aot host cross) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
+         (host (+ (check-host dir cc host-target (core-suite) (leaf-faults)) (check-host dir cc host-target (slab-suite) (append (slab-faults) (tagged-faults)))))
+         (cross (+ (check-cross dir (core-suite) (null-faults)) (check-cross dir (slab-suite) nil)))
+         (abi (check-abi dir)))
+    (print (if (> (+ layouts vm aot host cross abi) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
     0))
 
 ;; Execute in a fresh directory, including when the consolidated runner is sharded.

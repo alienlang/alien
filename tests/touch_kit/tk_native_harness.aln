@@ -47,7 +47,7 @@
         (cons (build-leaf tgt (at sp 0) (at sp 1) (cat dir "/" (at sp 2)) "")
               (build-leaves-loop tgt dir (cdr specs))))))
 
-  ;; Compile all 8 core/layout/reconcile/reload/vm/codec leaves plus am_native_service into dir.
+  ;; Compile all 9 core/layout/reconcile/reload/vm/codec/runtime leaves plus am_native_service into dir.
   (def- build-touch-leaves ((dir str)) -> (list str) (!io !exec)
     (let ((tgt (host-target)))
       (append
@@ -59,7 +59,8 @@
                 (vec "-O2" "ext/touch/core/am_layout_leaf_s.als" "am_layout_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s.o")
                 (vec "-O2" "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s.o")
-                (vec "-Os" "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s.o")))
+                (vec "-Os" "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s.o")
+                (vec "-O2" "ext/touch/core/am_runtime_leaf_s.als" "am_runtime_leaf_s.o")))
         (list (build-nsv-leaf dir)))))
 
   ;; Compile tests/touch_kit/tk_native_driver.aln, link with core + leaves + touch_test_abi.c, and run args.

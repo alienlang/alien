@@ -16,7 +16,8 @@
         (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
         (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
-        (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")))
+        (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+        (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")))
 
 ;; Run one command and fail the suite on a nonzero exit.
 (def- ok! ((argv (list str)) (label str)) -> i64 (!exec !io)
