@@ -59,10 +59,15 @@
 ;;;         live bidirectional references against bzip2, xz and Python (also under AArch64 QEMU), bzip2_checked
 ;;;         Bzip2 stream/first-block anti-CVE conformance, and xz_checked XZ v1.0.4 anti-CVE checked codec
 ;;;         conformance (-O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
-;;;   crypto crypto & PQC pure cryptography suites (--strict-types --caps none), standalone compile checks of all 12
-;;;         zero-capability crypto modules (core, field/scalar25519, hash, bitsliced AES, SHA-3, ML-KEM, ML-DSA, SLH-DSA, HPKE),
-;;;         codec memory/scale bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity and linked
-;;;         dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64, [SKIP] without it).
+;;;   crypto   Umbrella alias for the 4 balanced crypto sub-suites below (crypto_core, crypto_pqc, crypto_guard_o1, crypto_guard_o1gc).
+;;;   crypto_core  20 zero-cap module compiles, crypto/mem/scale/scalar25519/wycheproof_corpus/stream (+ verify-ir, AES-NI/SW,
+;;;                65/256 MiB, PEAK_LIVE <= 64 KiB, standalone link)/xeddsa/blake3 (+ PEAK_LIVE <= 64 KiB)/webauth_jwks/p256_fast
+;;;                (+ AVX2 dispatch)/safe/quic_1rtt_zc/noise_pq, HW parity (SHA-256/512, BLAKE2b, SHA-1, HMAC-SHA256), modexp_ct
+;;;                (+ Wasm32 + fuel), ct_dudect_linked, stack-headroom guards, and crypto_builtin_guard_test AArch64 -O2.
+;;;   crypto_pqc   acvp_pqc_kat, pqc_mlkem, pqc_mldsa, pqc_slhdsa_hpke, wycheproof_acvp, pqc_simd_parity,
+;;;                crypto_builtin_guard_test native (-O1/-O2, default and GC64K), and strict apply rejects.
+;;;   crypto_guard_o1    crypto_builtin_guard_test AArch64 -O1 default run under qemu-aarch64 ([SKIP] without qemu-aarch64).
+;;;   crypto_guard_o1gc  crypto_builtin_guard_test AArch64 -O1 GC64K run under qemu-aarch64 ([SKIP] without qemu-aarch64).
 ;;;   cryptoproto bech32, argon2, noise, and age pure zero-caps compiles (--strict-types --caps none), standards-vector suite
 ;;;         (tests/stdlib/net/crypto_proto_test.aln: BIP-173/BIP-350, RFC 7693 BLAKE2b, RFC 9106 Argon2d/2i/2id + PHC, Noise XX/IK/NK, C2SP age v1,
 ;;;         exact SHA-256 parity across -O1/-O2/GC64K/AArch64), and hostile bomb + mutation fuzz suite (tests/stdlib/net/crypto_proto_hostile_test.aln).
@@ -2309,8 +2314,8 @@
           base))
       (run-line-check repo-dir label cmd nil marker tally))))
 
-;; Compile once per target/optimization mode, then run with default and 64 KiB GC heaps.
-(def- run-linked-crypto-opt ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (qemu (? str)) (opt str) (strict-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+;; Compile once per target/optimization mode, then run default and/or 64 KiB GC heaps per default-p/gc-p.
+(def- run-linked-crypto-opt-sel ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (qemu (? str)) (opt str) (strict-p bool) (default-p bool) (gc-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((arch (if (null qemu) "native" "aarch64"))
          (label (cat suite " " arch " " opt))
          (bin (sh/path-join tmp-dir (cat suite "-" arch opt)))
@@ -2330,10 +2335,46 @@
                     ((and (equal suite "modexp_ct_test") (null qemu)) "modexp")
                     (t ""))))
     (if (fx> (car built) (car tally))
-      (->> built
-        (run-linked-crypto-binary repo-dir label cmd marker sha (not (null qemu)))
-        (run-linked-crypto-binary repo-dir (cat label " GC64K") (append cmd (list "--gc-size" "65536")) marker sha (not (null qemu))))
+      (let ((t1 (if default-p (run-linked-crypto-binary repo-dir label cmd marker sha (not (null qemu)) built) built)))
+        (if gc-p
+          (run-linked-crypto-binary repo-dir (cat label " GC64K") (append cmd (list "--gc-size" "65536")) marker sha (not (null qemu)) t1)
+          t1))
       built)))
+
+;; Compile once per target/optimization mode, then run with default and 64 KiB GC heaps.
+(def- run-linked-crypto-opt ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (qemu (? str)) (opt str) (strict-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-linked-crypto-opt-sel repo-dir alien tmp-dir suite marker qemu opt strict-p t t tally))
+
+;; Expected pass marker for crypto_builtin_guard_test runs across native and AArch64 modes.
+(def- crypto-builtin-guard-marker () -> str
+  "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures")
+
+;; Compile and run crypto_builtin_guard_test natively across -O1 and -O2 (default and GC64K).
+(def- run-crypto-builtin-guard-native ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((marker (crypto-builtin-guard-marker)))
+    (->> tally
+      (run-linked-crypto-opt repo-dir alien tmp-dir "crypto_builtin_guard_test" marker nil "-O1" nil)
+      (run-linked-crypto-opt repo-dir alien tmp-dir "crypto_builtin_guard_test" marker nil "-O2" nil))))
+
+;; Compile and run crypto_builtin_guard_test on AArch64 for opt, running default and/or GC64K under QEMU.
+(def- run-crypto-builtin-guard-a64 ((repo-dir str) (alien str) (tmp-dir str) (opt str) (default-p bool) (gc-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (let* ((bin (sh/path-join tmp-dir (cat "crypto_builtin_guard_test-aarch64" opt)))
+             (built (run-marker-check repo-dir (cat "crypto_builtin_guard_test aarch64 " opt " build")
+                      (list alien opt "--lib-dir" "lib" "--file" "tests/crypto/crypto_builtin_guard_test.aln"
+                            "--bin" bin "--target" "aarch64-linux")
+                      nil nil tally)))
+        (print
+          (cat "[SKIP] crypto_builtin_guard_test AArch64 "
+            opt
+            (cond
+              ((and default-p gc-p) "")
+              (gc-p " GC64K")
+              (t " default"))
+            ": qemu-aarch64 not found"))
+        built)
+      (run-linked-crypto-opt-sel repo-dir alien tmp-dir "crypto_builtin_guard_test" (crypto-builtin-guard-marker) qemu opt nil default-p gc-p tally))))
 
 ;; Exercise one linked crypto test natively and, when available, under QEMU with strict or gradual typing.
 (def- run-linked-crypto-mode ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (strict-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2350,10 +2391,6 @@
 ;; Exercise each test strictly natively and, when available, under QEMU. Dudect runs in smoke mode only.
 (def- run-linked-crypto ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (run-linked-crypto-mode repo-dir alien tmp-dir suite marker t tally))
-
-;; Exercise a gradual-mode linked crypto runtime-guard test natively and, when available, under QEMU.
-(def- run-linked-crypto-gradual ((repo-dir str) (alien str) (tmp-dir str) (suite str) (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (run-linked-crypto-mode repo-dir alien tmp-dir suite marker nil tally))
 
 ;; Verify --strict-types --check-only statically rejects a snippet with err-needle.
 (def- run-crypto-strict-reject ((repo-dir str) (alien str) (tmp-dir str) (name str) (desc str) (src str) (err-needle str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -3197,9 +3234,9 @@
 ;; The one ordered media mapping, (section runner --part) in dispatch order. Section rows, valid and
 ;; individual selectors, the umbrella expansion and the usage text all build from this list, and
 ;; media-mapping-problem verifies it before any dispatch, so deleting an entry or routing two sections to one
-;; part cannot quietly drop work. The order puts the mapping at the old "media" index of
-;; all-individual-sections: five sections in place of one shifts later indices by four, a whole number of
-;; CI shards, so every other section keeps its shard. Suites-a and sdk are the pair that shares a shard;
+;; part cannot quietly drop work. Putting five sections at the old "media" index adds four (zero mod 4),
+;; while the earlier split of "crypto" into four sections shifts every index after "crypto" by three (mod 4).
+;; Suites-a and sdk remain four apart and share a shard;
 ;; measured parts run about 360 to 440 CPU-seconds each, with suites-a the lightest.
 (def- media-parts () -> (list (list str))
   (list (list "media_suites_a" "suites-a") (list "media_wasm_a" "wasm-a") (list "media_suites_b" "suites-b")
@@ -4674,10 +4711,11 @@
 
 ;; Section rows, part 2 of 12, in `all` execution order (see section-table).
 (def- section-rows-2 () (!io !fs !exec !dyn !try)
-  (list
-    ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
-    ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
-    (sec "deflate" '((rat run-pdf-compiles ("deflate"))
+  (append
+    (list
+      ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
+      ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
+      (sec "deflate" '((rat run-pdf-compiles ("deflate"))
       (ra run-modes "deflate --strict-types --caps none" "tests/stdlib/codec/compression/deflate_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "deflate_w7o --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7o_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "deflate_w7q --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7q_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4724,55 +4762,9 @@
         "COMPRESSION_R54_OK" (mem 25165824 3200000000 0) all)
       (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
       (rat run-deflate-oom) (rat run-deflate-wasm32-1024p) (rat run-named-checked-codec "gzip_checked")))
-    (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked")))
-    ;; Run the package crypto gate: module builds, unit/linked suites and static strict-type rejects, folding (pass . fail).
-    (sec "crypto" '((rat run-pdf-compiles
-                      ("crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct" "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem"
-                        "crypto_mldsa_ntt" "crypto_mldsa" "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa" "crypto_hpke" "webauth_jwks"
-                        "crypto_p256" "crypto_safe" "crypto_stream" "crypto_xeddsa" "crypto_blake3"))
-      (ra run-modes "crypto --strict-types --caps none" "tests/crypto_test.aln" strict "ALL_TESTS_PASSED" all)
-      (ra run-modes "crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/stdlib/net/crypto_mem_test.aln"
-        ("--strict-types" "--caps" "fs-ro") "CRYPTO_MEM_OK" all)
-      (ra run-modes "crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/stdlib/net/crypto_scale_test.aln" ("--strict-types" "--caps" "io")
-        "CRYPTO_SCALE_OK" (o2))
-      (rat run-pure-a64 "crypto" "tests/crypto_test.aln")
-      (rat run-crypto-suites
-        (("crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_wycheproof_corpus" "tests/crypto/wycheproof_corpus_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_acvp_pqc_kat" "tests/crypto/pqc/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_pqc_mlkem" "tests/crypto/pqc/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_stream" "tests/crypto/crypto_stream_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_xeddsa" "tests/crypto/crypto_xeddsa_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_blake3" "tests/crypto/crypto_blake3_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_pqc_mldsa" "tests/crypto/pqc/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
-          ("crypto_pqc_slhdsa_hpke" "tests/crypto/pqc/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
-          ("crypto_p256_fast" "tests/crypto/p256_fast_test.aln" "ALL_TESTS_PASSED")
-          ("crypto_safe" "tests/crypto/crypto_safe_suite.aln" "ALL_TESTS_PASSED")
-          ("crypto_quic_1rtt_zc" "tests/crypto/quic_1rtt_zc_suite.aln" "ALL_TESTS_PASSED")))
-      (ra run-peak-live-modes "crypto_blake3 4 MiB O(1) live state PEAK_LIVE <= 64 KiB" "tests/crypto/crypto_blake3_test.aln" strict "ALL_TESTS_PASSED"
-        65536 (o2gc))
-      (rat run-crypto-stream-modes) (rat run-crypto-p256-hw-dispatch)
-      (rat run-linked-crypto "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203/204/205 adversarial vectors")
-      (rat run-linked-crypto "sha256_hw_parity_test"
-        "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks, 11 midstate checks, 3 closure checks")
-      (rat run-linked-crypto "sha512_hw_parity_test" "PASS SHA-512/SHA-384: 4101 lengths (0..4096 + 4 large), 7 FIPS 180-4 known answers")
-      (rat run-linked-crypto "blake2b_test" "PASS BLAKE2b: RFC 7693 KATs, 650-case sweep (21102 B), Argon2 fill-block, closures, and 18 error checks")
-      (rat run-linked-crypto "sha1_test" "PASS SHA-1/HMAC-SHA1: FIPS 180-4 KATs, RFC 2202 7/7, 357-case sweep (7140 B), and closures")
-      (rat run-linked-crypto "hmac_sha256_keyed_test"
-        "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 5 error checks")
-      (rat run-linked-crypto "modexp_ct_test"
-        "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
-      (rat run-modexp-wasm32 "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
-      (rt run-modexp-fuel)
-      (rat run-linked-crypto-gradual "crypto_builtin_guard_test"
-        "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures")
-      (rat run-crypto-strict-apply-rejects)
-      (rat run-linked-crypto "pqc_simd_parity_test" "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
-      (rat run-linked-crypto "ct_dudect_linked" "PASS linked smoke (no timing claim)")
-      (r run-line-check "crypto large-alloca TC[504] stack-headroom guards (16 KiB pthread + canary + parity)"
-        ((repo "build/alien-run") "--lib-dir" "lib" "tests/crypto/crypto_stack_guard_test.aln") nil "CRYPTO_STACK_GUARD_PASSED")))
+    (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked"))))
+    (append (section-crypto-rows)
+      (list
     ;; Section wasm: wasm compiles with zero caps, its pure suite in every mode and on AArch64, the live wasm32
     ;; end-to-end test (real wasm32 binaries interpreted and compared with native runs), the wall-clock scale guard, the
     ;; round-50 local-run regressions (10,000 x 50,000 declared locals compile in < 1 s) and the pathological-module heap
@@ -4819,7 +4811,63 @@
       (ra run-modes "webauth --strict-types --caps none" "tests/webauth_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "webauth" "tests/webauth_test.aln")
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
-      (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
+      (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))))
+
+;; Four balanced crypto section rows (all selectable together via umbrella alias "crypto"):
+;; keeps crypto_stream paired with run-crypto-stream-modes (shared tmp-dir binary crypto_stream_a64)
+;; and splits the two ~228 s AArch64 -O1 runs of crypto_builtin_guard_test into their own sections.
+(def- section-crypto-rows () (!io !fs !exec !dyn !try)
+  (list
+    (sec (list "crypto" "crypto_core") '((rat run-pdf-compiles
+                      ("crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct" "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem"
+                        "crypto_mldsa_ntt" "crypto_mldsa" "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa" "crypto_hpke" "webauth_jwks"
+                        "crypto_p256" "crypto_safe" "crypto_stream" "crypto_xeddsa" "crypto_blake3"))
+      (ra run-modes "crypto --strict-types --caps none" "tests/crypto_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "crypto hex/Base64 codecs on 3 MiB grow peak RSS < 256 MiB" "tests/stdlib/net/crypto_mem_test.aln"
+        ("--strict-types" "--caps" "fs-ro") "CRYPTO_MEM_OK" all)
+      (ra run-modes "crypto Base64 small-to-medium latency (64 B..32 KiB)" "tests/stdlib/net/crypto_scale_test.aln" ("--strict-types" "--caps" "io")
+        "CRYPTO_SCALE_OK" (o2))
+      (rat run-pure-a64 "crypto" "tests/crypto_test.aln")
+      (rat run-crypto-suites
+        (("crypto_scalar25519" "tests/crypto/scalar25519_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_wycheproof_corpus" "tests/crypto/wycheproof_corpus_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_stream" "tests/crypto/crypto_stream_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_xeddsa" "tests/crypto/crypto_xeddsa_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_blake3" "tests/crypto/crypto_blake3_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
+          ("crypto_p256_fast" "tests/crypto/p256_fast_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_safe" "tests/crypto/crypto_safe_suite.aln" "ALL_TESTS_PASSED")
+          ("crypto_quic_1rtt_zc" "tests/crypto/quic_1rtt_zc_suite.aln" "ALL_TESTS_PASSED")))
+      (ra run-peak-live-modes "crypto_blake3 4 MiB O(1) live state PEAK_LIVE <= 64 KiB" "tests/crypto/crypto_blake3_test.aln" strict "ALL_TESTS_PASSED"
+        65536 (o2gc))
+      (rat run-crypto-stream-modes) (rat run-crypto-p256-hw-dispatch)
+      (rat run-linked-crypto "sha256_hw_parity_test"
+        "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks, 11 midstate checks, 3 closure checks")
+      (rat run-linked-crypto "sha512_hw_parity_test" "PASS SHA-512/SHA-384: 4101 lengths (0..4096 + 4 large), 7 FIPS 180-4 known answers")
+      (rat run-linked-crypto "blake2b_test" "PASS BLAKE2b: RFC 7693 KATs, 650-case sweep (21102 B), Argon2 fill-block, closures, and 18 error checks")
+      (rat run-linked-crypto "sha1_test" "PASS SHA-1/HMAC-SHA1: FIPS 180-4 KATs, RFC 2202 7/7, 357-case sweep (7140 B), and closures")
+      (rat run-linked-crypto "hmac_sha256_keyed_test"
+        "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 5 error checks")
+      (rat run-linked-crypto "modexp_ct_test"
+        "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
+      (rat run-modexp-wasm32 "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
+      (rt run-modexp-fuel)
+      (rat run-linked-crypto "ct_dudect_linked" "PASS linked smoke (no timing claim)")
+      (r run-line-check "crypto large-alloca TC[504] stack-headroom guards (16 KiB pthread + canary + parity)"
+        ((repo "build/alien-run") "--lib-dir" "lib" "tests/crypto/crypto_stack_guard_test.aln") nil "CRYPTO_STACK_GUARD_PASSED")
+      (rat run-crypto-builtin-guard-a64 "-O2" t t)))
+    (sec (list "crypto" "crypto_pqc") '((rat run-crypto-suites
+        (("crypto_acvp_pqc_kat" "tests/crypto/pqc/acvp_pqc_kat_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_pqc_mlkem" "tests/crypto/pqc/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
+          ("crypto_pqc_mldsa" "tests/crypto/pqc/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
+          ("crypto_pqc_slhdsa_hpke" "tests/crypto/pqc/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")))
+      (rat run-linked-crypto "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203/204/205 adversarial vectors")
+      (rat run-linked-crypto "pqc_simd_parity_test" "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
+      (rat run-crypto-builtin-guard-native)
+      (rat run-crypto-strict-apply-rejects)))
+    (sec (list "crypto" "crypto_guard_o1") '((rat run-crypto-builtin-guard-a64 "-O1" t nil)))
+    (sec (list "crypto" "crypto_guard_o1gc") '((rat run-crypto-builtin-guard-a64 "-O1" nil t)))))
 
 ;; Section sql: zero-caps compile + opt-fallback checks, pure sql & Wave-8S sql_text suites (native/AArch64/Wasm32 compact), and DoS guard.
 (def- section-row-sql () (!io !fs !exec !dyn !try)
@@ -6638,7 +6686,11 @@
   (append
    (list
     "all" "pkg" "fs" "pure" "eccqr" "os" "fastpaths" "lsp" "mcp" "prop" "regex"
-    "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "xz_checked" "crypto" "cryptoproto"
+    "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "xz_checked"
+    "crypto")
+   (append (crypto-sections)
+   (append
+   (list "cryptoproto"
     "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
     "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath"
     "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime"
@@ -6651,7 +6703,7 @@
     "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))
+    "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn !try)
@@ -6684,6 +6736,10 @@
           ((s/starts-with tl "=== Test Summary: ") (stream-inner h seen (summary-pass-count tl) nskip))
           (t (stream-inner h seen npass nskip)))))))
 
+;; Ordered list of crypto sub-suites shared by valid-sections, umbrella selector "crypto", parallel "all", and usage text.
+(def- crypto-sections () -> (list str)
+  (list "crypto_core" "crypto_pqc" "crypto_guard_o1" "crypto_guard_o1gc"))
+
 ;; AlienDW sub-suites expanded by umbrella selector "dw", longest first so that a parallel run doesn't end with one
 ;; worker still busy on a long suite. Parallel "all" keeps its own order (all-individual-sections).
 (def- dw-sections () -> (list str)
@@ -6697,9 +6753,10 @@
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
   (append
-   (list
-    "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "mcp" "prop" "regex" "deflate"
-    "crypto" "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
+   (list "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "mcp" "prop" "regex" "deflate")
+   (append (crypto-sections)
+   (append
+   (list "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
     "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr"
     "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch"
     "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet"
@@ -6711,9 +6768,9 @@
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
-;; Expand umbrella aliases ("all", "dw", "media") into individual section names, deduplicating in deterministic order.
+;; Expand umbrella aliases ("all", "crypto", "dw", "media") into individual section names, deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
@@ -6721,6 +6778,8 @@
       (cond
         ((equal x "all")
          (expand-sections-loop (append (all-individual-sections) (cdr xs)) seen acc))
+        ((equal x "crypto")
+         (expand-sections-loop (append (crypto-sections) (cdr xs)) seen acc))
         ((equal x "dw")
          (expand-sections-loop (append (dw-sections) (cdr xs)) seen acc))
         ((equal x "media")
@@ -7032,7 +7091,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (media-sections) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (media-sections) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
