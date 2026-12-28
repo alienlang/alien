@@ -1,0 +1,680 @@
+;;; ext/ml/rt_aln/engines/engine_vlm_embed_core.aln -- GPU driver interface, kernel program executor and safetensors
+;;; reader shared by the VLM and embedding engines.
+;;;
+;;; Engines describe GPU work as data. A program is a list of Cmd values (kernel launches, GEMMs, fills), and exec-prog
+;;; runs it on a stream through one trait, Drv, whose single method takes an Op and returns a CuRet and the next driver
+;;; state. engine_vlm_embed_cuda implements it on libcuda and libcublasLt; tests implement it on a pure map. Handles,
+;;; pointers and sizes are exact integers, so the whole 64-bit range works.
+
+(module engine_vlm_embed_core
+  (import sjson :as j)
+  (import ml.math_pure :as mp)
+  (export KArg ArgP ArgU ArgF ArgT Cmd Kern Gemm Fill GemmKey gemmkey-m gemmkey-n gemmkey-k gemmkey-kind
+          gemmkey-epi gemmkey-add CuRet make-curet curet-rc curet-val curet-aux curet-bytes Drv Op Init
+          DevGet DevAttr DevMem PrimRetain PrimRelease CtxGet CtxSet CtxPush CtxPop MemAlloc MemFree
+          HostAlloc HostFree MemInfo HostPut HostGet H2D D2H D2D H2DNow D2HNow Set8 Set8Now StreamNew
+          StreamDel StreamSync StreamWait GraphBegin GraphEnd GraphInst GraphUpload GraphRun GraphDel
+          ExecDel EvNew EvDel EvRec EvQuery EvSync EvMs PtrAttr AddrRange PoolAccess VmmGran VmmAccess
+          ModLoad ModUnload Launch LtVersion Nonce LtNew LtDel LtPlanNew LtPlanDel LtRun FileOpen FileRead
+          FileClose DirList Policy make-policy Cx make-cx cx-drv cx-lt cx-ws cx-mods cx-with-drv cx-with-lt
+          cx-with-ws cx-with-mods cx-with-capturing cx-capturing cx-dead cx-plans cx-with-plans small ms-val step steps release
+          exec-prog drop-plans sticky-p rc-tma align256 zeros pack-i32 pack-u64 i32-at f32-round bf16-of
+          bf16-finite-p StCodes make-stcodes Tensor tensor-fd tensor-dtype tensor-shape tensor-off
+          tensor-len Fault make-fault fault-p fault-code fault-dma fault-msg Archive archive-tensors
+          archive-fds no-archive open-shard shape-count close-archive read-tensor read-text regions-at carve region
+          in-range count-up graph-sizes take-pages give-pages member-int first-n diffs longest repeat repeat-rows split-rows skip-n cut-rows bytes-list dims-list push-all unpack-i32 copy-ops fetch-ops pad-row product count-byte Alt Regions carve-layers find-prefix finite-pos flat imax inv-sqrt make-gemmkey
+          make-regions max2 min2 region-bytes regions-end rev-onto rope-denoms sum-aligned)
+
+  ;;; ---- Programs ----
+
+  ;; One kernel parameter: pointer, u32, f32, or a 2-D BF16 tensor map over rows x cols elements at base.
+  (data KArg (ArgP (v int)) (ArgU (v i64)) (ArgF (v f64)) (ArgT (base int) (rows i64) (cols i64)))
+
+  ;; GEMM shape key. kind is 0 for BF16 output, 1 for f32 output and 2 for int8 into int32. epi is 0 for none, 1 for
+  ;; bias and 2 for GELU then bias. add is 1 when the result adds to the destination.
+  (struct GemmKey (m i64) (n i64) (k i64) (kind i64) (epi i64) (add i64))
+
+  ;; One GPU command. Kern names a kernel of a loaded module with its grid, block and dynamic shared bytes. Gemm
+  ;; computes c[m,n] = a[m,k] * b[n,k]^T, padding the batch to mp rows, or uses the native kernel when mp is 0. Alt runs
+  ;; its second command when the driver cannot encode the tensor maps of the first.
+  (data Cmd
+    (Kern (mod sym) (name str) (grid (list i64)) (block (list i64)) (smem i64) (args (list KArg)))
+    (Gemm (a int) (b int) (bias int) (c int) (m i64) (mp i64) (key GemmKey))
+    (Fill (dst int) (v i64) (n int))
+    (Alt (first Cmd) (second Cmd)))
+
+  ;;; ---- Driver interface ----
+
+  ;; Result of an op: its CUresult or errno-style code, up to two integers and a byte payload.
+  (struct CuRet (rc i64) (val int) (aux int) (bytes str))
+
+  ;; Everything an engine asks of the host and the GPU. Now ops are synchronous; the others are ordered on a stream.
+  (data Op
+    (Init) (DevGet (ord i64)) (DevAttr (attr i64) (dev i64)) (DevMem (dev i64))
+    (PrimRetain (dev i64)) (PrimRelease (dev i64)) (CtxGet) (CtxSet (ctx int)) (CtxPush (ctx int)) (CtxPop)
+    (MemAlloc (n int)) (MemFree (p int)) (HostAlloc (n int)) (HostFree (p int)) (MemInfo)
+    (HostPut (p int) (b str)) (HostGet (p int) (n int))
+    (H2D (dst int) (src int) (n int) (st int)) (D2H (dst int) (src int) (n int) (st int))
+    (D2D (dst int) (src int) (n int) (st int)) (H2DNow (dst int) (b str)) (D2HNow (src int) (n int))
+    (Set8 (dst int) (v i64) (n int) (st int)) (Set8Now (dst int) (v i64) (n int))
+    (StreamNew) (StreamDel (st int)) (StreamSync (st int)) (StreamWait (st int) (ev int))
+    (GraphBegin (st int) (mode i64)) (GraphEnd (st int)) (GraphInst (g int)) (GraphUpload (ge int) (st int))
+    (GraphRun (ge int) (st int)) (GraphDel (g int)) (ExecDel (ge int))
+    (EvNew) (EvDel (ev int)) (EvRec (ev int) (st int)) (EvQuery (ev int)) (EvSync (ev int)) (EvMs (a int) (b int))
+    (PtrAttr (attr i64) (p int)) (AddrRange (p int)) (PoolAccess (pool int) (dev i64)) (VmmGran (dev i64))
+    (VmmAccess (dev i64) (p int))
+    (ModLoad (ptx str)) (ModUnload (m int)) (Launch (m int) (k Cmd) (st int))
+    (LtVersion) (Nonce) (LtNew) (LtDel (h int)) (LtPlanNew (h int) (key GemmKey) (cands i64) (wsb i64))
+    (LtPlanDel (p int))
+    (LtRun (h int) (plan int) (cand i64) (g Cmd) (ws int) (wsb i64) (st int))
+    (FileOpen (path str)) (FileRead (fd int) (off int) (n int)) (FileClose (fd int)) (DirList (path str)))
+
+  ;; A GPU driver of state type d. EvMs returns f32 bits, MemInfo free and total, AddrRange base and size, DirList
+  ;; newline-separated names, and LtPlanNew a plan and a mask of the candidates it can run. Nonce returns a positive
+  ;; number that no other Nonce in the process returned, whichever driver value answered it. FileOpen returns the
+  ;; descriptor and size of a regular file. File ops fail with positive errno values, so 2 means that a path does not
+  ;; exist, and FileRead may return fewer bytes than asked for. A driver never turns a CUresult that loses the context
+  ;; into another code.
+  (trait (Drv d !e)
+    (drv ((x d) (o Op)) -> (pair CuRet d) !e))
+
+  ;; How GEMM plans are chosen: candidates to request and to time, timed runs each, fewest rows worth timing, whether
+  ;; adding GEMMs are timed, whether candidate 0 must be marked usable, and whether a native kernel backs failures up.
+  (struct Policy (cands i64) (tries i64) (reps i64) (min-rows i64) (time-add bool) (need-ok bool) (native bool))
+
+  ;; A chosen cuBLASLt plan and candidate.
+  (struct LtPlan (h int) (cand i64))
+  ;; What looking for a plan gave: a plan, or nil when cuBLASLt has none that runs, and the code of a rejected plan that
+  ;; could not be destroyed, else 0.
+  (struct Choice (rc i64) (plan (? LtPlan)))
+
+  ;; Execution state: driver, cuBLASLt handle and workspace, loaded modules by name, the plan cache, whether the stream
+  ;; is capturing a graph, and the CUresult that lost the context, or 0.
+  (struct (Cx d)
+    (drv d) (lt int) (ws int) (wsb i64) (mods (map sym int)) (plans (map str LtPlan)) (policy Policy) (capturing bool)
+    (dead i64))
+
+  ;; Code Launch returns when a tensor map cannot be encoded, distinct from every CUresult.
+  (def rc-tma () -> i64 -7001)
+
+  ;; True for a CUresult that leaves the CUDA context unusable.
+  (def sticky-p ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 201) (fx= rc 214) (fx= rc 700) (fx= rc 702) (fx= rc 710)
+        (and (fx>= rc 714) (fx<= rc 719)) (fx= rc 999)))
+
+  ;; True for ops that never touch CUDA, whose codes are errno values, and so keep working after the context is lost.
+  (def- file-op-p ((o Op)) -> bool
+    (match o ((FileOpen _) t) ((FileRead _ _ _) t) ((FileClose _) t) ((DirList _) t) (else nil)))
+  ;; True for cuBLASLt ops, whose codes are cublasStatus_t values, all below 200.
+  (def- lt-op-p ((o Op)) -> bool
+    (match o
+      ((LtNew) t) ((LtDel _) t) ((LtVersion) t) ((LtPlanNew _ _ _ _) t) ((LtPlanDel _) t) ((LtRun _ _ _ _ _ _ _) t)
+      (else nil)))
+
+  ;; True when code rc of op o says that the CUDA context is lost.
+  (def- loses-p ((o Op) (rc i64)) -> bool
+    (and (sticky-p rc) (not (file-op-p o)) (or (fx>= rc 200) (not (lt-op-p o)))))
+  (def- pop-p ((o Op)) -> bool (match o ((CtxPop) t) (else nil)))
+
+  ;; Runs one op. Once an op loses the context the driver sees no further device op: each one fails with the code of the
+  ;; loss here, so nothing can touch a lost context. Only a context pop still goes through, to give the caller's own
+  ;; context back.
+  (def (step d !e :where (Drv d !e)) ((cx (Cx d)) (o Op)) -> (pair CuRet (Cx d)) !e
+    (let ((dead (cx-dead cx)))
+      (if (and (not (fx= dead 0)) (not (file-op-p o)) (not (pop-p o)))
+        (cons (make-curet dead 0 0 "") cx)
+        (let* ((r (drv (cx-drv cx) o)) (rc (curet-rc (car r))) (cx (cx-with-drv cx (cdr r))))
+          (cons (car r) (if (and (fx= dead 0) (loses-p o rc)) (cx-with-dead cx rc) cx))))))
+
+  ;; Runs ops until one fails, returning its code or 0.
+  (def (steps d !e :where (Drv d !e)) ((cx (Cx d)) (ops (list Op))) -> (pair i64 (Cx d)) !e
+    (if (null ops)
+      (cons 0 cx)
+      (let* ((r (step cx (car ops))) (rc (curet-rc (car r))))
+        (if (fx= rc 0) (steps (cdr r) (cdr ops)) (cons rc (cdr r))))))
+
+  ;; Runs every op even after failures, so one failure leaks nothing. Returns the first nonzero code; whether a later op
+  ;; lost the context is in cx-dead.
+  (def (release d !e :where (Drv d !e)) ((cx (Cx d)) (ops (list Op)) (first i64)) -> (pair i64 (Cx d)) !e
+    (if (null ops)
+      (cons first cx)
+      (let ((r (step cx (car ops))))
+        (release (cdr r) (cdr ops) (if (fx= first 0) (curet-rc (car r)) first)))))
+
+  ;;; ---- Executor ----
+
+  (def- key-text ((k GemmKey)) -> str
+    (cat (str (gemmkey-m k)) "," (str (gemmkey-n k)) "," (str (gemmkey-k k)) "," (str (gemmkey-kind k)) ","
+         (str (gemmkey-epi k)) "," (str (gemmkey-add k))))
+
+  (def- copies ((o Op) (n i64) (acc (list Op))) -> (list Op) (if (fx<= n 0) acc (copies o (fx- n 1) (cons o acc))))
+
+  ;; Milliseconds an EvMs op returned as f32 bits.
+  (def ms-val ((r CuRet)) -> f64
+    (let ((v (curet-val r))) (if (and (fixnump v) (>= v 0) (< v 4294967296)) (f32-bits->f64 v) 0.0)))
+
+  ;; Times candidates i..n of plan on the real operands after one warm-up run each. best is -1 until one succeeds.
+  (def- (time-cands d !e :where (Drv d !e))
+    ((cx (Cx d)) (g Cmd) (plan int) (mask i64) (i i64) (n i64) (best i64) (best-ms f64) (ev0 int) (ev1 int) (st int))
+    -> (pair i64 (Cx d)) !e
+    (cond
+      ((fx>= i n) (cons best cx))
+      ((fx= (fxand (fxshr mask i) 1) 0) (time-cands cx g plan mask (fx+ i 1) n best best-ms ev0 ev1 st))
+      (t
+       (let* ((run (LtRun (cx-lt cx) plan i g (cx-ws cx) (cx-wsb cx) st))
+              (r (steps cx
+                        (append (list run (EvRec ev0 st))
+                                (copies run (policy-reps (cx-policy cx)) (list (EvRec ev1 st) (EvSync ev1))))))
+              ((m (pair CuRet (Cx d)))
+               (if (fx= (car r) 0) (step (cdr r) (EvMs ev0 ev1)) (cons (make-curet (car r) 0 0 "") (cdr r))))
+              (ok (fx= (curet-rc (car m)) 0))
+              (ms (if ok (ms-val (car m)) 0.0))
+              (win (and ok (or (fx< best 0) (f64< ms best-ms)))))
+         (time-cands (cdr m) g plan mask (fx+ i 1) n (if win i best) (if win ms best-ms) ev0 ev1 st)))))
+
+  ;; Chooses a candidate of a new plan, or -1 when none can run or a timing event could not be destroyed. Timing would
+  ;; pollute a capture, so capturing takes 0.
+  (def- (choose-cand d !e :where (Drv d !e)) ((cx (Cx d)) (g Cmd) (key GemmKey) (plan int) (mask i64) (st int))
+    -> (pair i64 (Cx d)) !e
+    (let* ((p (cx-policy cx))
+           (fallback (if (and (policy-need-ok p) (fx= (fxand mask 1) 0)) -1 0))
+           (single (and (not (policy-need-ok p)) (fx= mask 1))))
+      (if (or (cx-capturing cx) single (fx< (gemmkey-m key) (policy-min-rows p))
+              (and (fx= (gemmkey-add key) 1) (not (policy-time-add p))))
+        (cons fallback cx)
+        (let* ((e0 (step cx (EvNew))) (e1 (step (cdr e0) (EvNew)))
+               (a (curet-val (car e0))) (b (curet-val (car e1)))
+               (ok (and (fx= (curet-rc (car e0)) 0) (fx= (curet-rc (car e1)) 0)))
+               ((r (pair i64 (Cx d)))
+                (if ok (time-cands (cdr e1) g plan mask 0 (policy-tries p) -1 0.0 a b st) (cons -1 (cdr e1))))
+               (evs (append (if (fx= (curet-rc (car e0)) 0) (list (EvDel a)) nil)
+                            (if (fx= (curet-rc (car e1)) 0) (list (EvDel b)) nil)))
+               (best (if (and (fx< (car r) 0) (not (policy-need-ok p))) 0 (car r))) (gone (release (cdr r) evs 0)))
+          (cons (if (fx= (car gone) 0) best -1) (cdr gone))))))
+
+  ;; A candidate mask as a fixnum; a driver that answers out of range offers nothing.
+  (def- mask-of ((v int)) -> i64 (if (and (fixnump v) (>= v 0)) v 0))
+
+  ;; The cached plan for a GEMM, creating it on first use.
+  (def- (plan-for d !e :where (Drv d !e)) ((cx (Cx d)) (g Cmd) (key GemmKey) (st int)) -> (pair Choice (Cx d)) !e
+    (let* ((k (key-text key)) (hit (get (cx-plans cx) k)))
+      (cond
+        ((or (not (null hit)) (= (cx-lt cx) 0)) (cons (make-choice 0 hit) cx))
+        (t
+         (let*
+           ((r (step cx (LtPlanNew (cx-lt cx) key (policy-cands (cx-policy cx)) (cx-wsb cx)))) (h (curet-val (car r))))
+           (if (not (fx= (curet-rc (car r)) 0))
+             (if (= h 0)
+               (cons (make-choice 0 nil) (cdr r))
+               (cons (make-choice 0 nil)
+                     (cx-with-plans (cdr r) (put (cx-plans (cdr r)) (cat "orphan:" (str h)) (make-ltplan h 0)))))
+             (let ((c (choose-cand (cdr r) g key h (mask-of (curet-aux (car r))) st)))
+               (if (fx< (car c) 0)
+                 (let*
+                   ((x (step (cdr c) (LtPlanDel h))) (rc (curet-rc (car x))))
+                   (if (or (= h 0) (fx= rc 0))
+                     (cons (make-choice rc nil) (cdr x))
+                     (cons (make-choice rc nil)
+                           (cx-with-plans (cdr x)
+                             (put (cx-plans (cdr x)) (cat "orphan:" (str h)) (make-ltplan h 0))))))
+                 (let ((p (make-ltplan h (car c))))
+                   (cons (make-choice 0 p) (cx-with-plans (cdr c) (put (cx-plans (cdr c)) k p))))))))))))
+
+  (def- grid-empty-p ((g (list i64))) -> bool (and (not (null g)) (or (fx<= (car g) 0) (grid-empty-p (cdr g)))))
+
+  ;; The hand-written GEMM kernel, for shapes cuBLASLt cannot run or rejects.
+  (def- native-gemm ((a int) (b int) (bias int) (c int) (m i64) (k GemmKey)) -> Cmd
+    (Kern 'sm80 "k_vlm_native_gemm_bf16" (list (fx/ (fx+ (gemmkey-n k) 15) 16) (fx/ (fx+ m 15) 16) 1) (list 16 16 1) 0
+          (list (ArgP a) (ArgP b) (ArgP bias) (ArgP c) (ArgU m) (ArgU (gemmkey-n k)) (ArgU (gemmkey-k k))
+                (ArgU (gemmkey-kind k))
+                (ArgU (gemmkey-epi k)) (ArgU (gemmkey-add k)))))
+
+  ;; Clears the padding rows m..mp of a GEMM input so they never carry stale NaNs into the padded product.
+  (def- zero-tail ((a int) (m i64) (mp i64) (k i64)) -> Cmd
+    (Kern 'sm80 "k_vlm_zero_tail_rows" (list (fx- mp m) 1 1) (list 256 1 1) 0
+          (list (ArgP a) (ArgU m) (ArgU mp) (ArgU k))))
+
+  ;; True when every kernel argument fits the width it is passed at.
+  (def- args-fit ((xs (list KArg))) -> bool
+    (or (null xs)
+        (and (match (car xs) ((ArgP p) (and (>= p 0) (< p 18446744073709551616)))
+               ((ArgU v) (and (fx>= v -2147483648) (fx< v 4294967296)))
+               ((ArgT p r w) (and (> p 0) (< p 18446744073709551616) (fx> r 0) (fx> w 0))) (else t))
+             (args-fit (cdr xs)))))
+  (def- grid-fits ((xs (list i64))) -> bool (or (null xs) (and (fx<= (car xs) 2147483647) (grid-fits (cdr xs)))))
+
+  ;; Runs one command on stream st, returning 0 or its failure code. A launch whose arguments do not fit their
+  ;; parameters is refused with CUDA_ERROR_INVALID_VALUE before the driver sees it.
+  (def- (exec-cmd d !e :where (Drv d !e)) ((cx (Cx d)) (c Cmd) (st int)) -> (pair i64 (Cx d)) !e
+    (match c
+      ((Kern mod _ grid _ _ args)
+       (cond
+         ((grid-empty-p grid) (cons 0 cx))
+         ((not (and (args-fit args) (grid-fits grid))) (cons 1 cx))
+         (t
+         (let ((r (step cx (Launch (get-or (cx-mods cx) mod 0) c st)))) (cons (curet-rc (car r)) (cdr r))))))
+      ((Fill dst v n) (if (<= n 0) (cons 0 cx) (steps cx (list (Set8 dst v n st)))))
+      ((Alt a b)
+       (let ((r (exec-cmd cx a st))) (if (fx= (car r) (rc-tma)) (exec-cmd (cdr r) b st) r)))
+      ((Gemm a b bias out m mp key)
+       (let* ((native (policy-native (cx-policy cx)))
+              ((z (pair i64 (Cx d))) (if (fx> mp m) (exec-cmd cx (zero-tail a m mp (gemmkey-k key)) st) (cons 0 cx)))
+              ((p (pair Choice (Cx d)))
+               (if (and (fx> mp 0) (fx= (car z) 0)) (plan-for (cdr z) c key st) (cons (make-choice 0 nil) (cdr z))))
+              (stuck (if (fx= (car z) 0) (choice-rc (car p)) (car z))) (plan (choice-plan (car p)))
+              ((cx (Cx d)) (cdr p))
+              ((r (pair i64 (Cx d))) (if (null plan)
+                                       (cons (if (fx= stuck 0) 1 stuck) cx)
+                                       (steps cx
+                                              (list (LtRun (cx-lt cx) (ltplan-h plan) (ltplan-cand plan) c (cx-ws cx)
+                                                           (cx-wsb cx) st))))))
+         (if (or (fx= (car r) 0) (not native) (not (fx= stuck 0))) r
+           (exec-cmd (cdr r) (native-gemm a b bias out m key) st))))))
+
+  ;; Runs a program in order on stream st and stops at the first failure.
+  (def (exec-prog d !e :where (Drv d !e)) ((cx (Cx d)) (prog (list Cmd)) (st int)) -> (pair i64 (Cx d)) !e
+    (if (null prog)
+      (cons 0 cx)
+      (let ((r (exec-cmd cx (car prog) st)))
+        (if (fx= (car r) 0) (exec-prog (cdr r) (cdr prog) st) r))))
+
+  ;; Destroys every cached GEMM plan. A plan that could not be destroyed stays cached, so a retry destroys it
+  ;; instead of forgetting it; the first failure is reported once every plan has been tried.
+  (def (drop-plans d !e :where (Drv d !e)) ((cx (Cx d))) -> (pair i64 (Cx d)) !e
+    (drop-plans-in cx (cx-plans cx) (map-keys (cx-plans cx)) (map) 0))
+
+  (def- (drop-plans-in d !e :where (Drv d !e)) ((cx (Cx d)) (m (map str LtPlan)) (ks (list str)) (kept (map str LtPlan))
+    (first i64)) -> (pair i64 (Cx d)) !e
+    (if (null ks)
+      (cons first (cx-with-plans cx kept))
+      (let* ((p (get m (car ks))) (r (step cx (LtPlanDel (ltplan-h p)))) (rc (curet-rc (car r))))
+        (drop-plans-in (cdr r) m (cdr ks) (if (fx= rc 0) kept (put kept (car ks) p))
+                       (if (fx= first 0) rc first)))))
+
+  ;;; ---- Bytes and numbers ----
+
+  ;; Rounds a byte count up to 256; -1 when the count is out of range.
+  (def align256 ((n i64)) -> i64
+    (cond ((fx<= n 0) 0) ((fx> n 1152921504606846720) -1) (t (fxand (fx+ n 255) -256))))
+
+  ;; Total size of regions that each start on a 256-byte boundary.
+  (def sum-aligned ((ns (list i64)) (acc i64)) -> i64
+    (if (null ns) acc (sum-aligned (cdr ns) (fx+ acc (align256 (car ns))))))
+
+  ;; n zero bytes.
+  (def zeros ((n i64)) -> str (if (fx<= n 0) "" (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+
+  (def- pack-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (pack-loop (cdr xs) (strbuf-push-u32! out (car xs)))))
+  ;; Little-endian 32-bit words of a list.
+  (def pack-i32 ((xs (list i64))) -> str (pack-loop xs (strbuf-new 64)))
+  (def- pack64-loop ((xs (list int)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (pack64-loop (cdr xs) (strbuf-push-u64! out (car xs)))))
+  ;; Little-endian 64-bit words of a list.
+  (def pack-u64 ((xs (list int))) -> str (pack64-loop xs (strbuf-new 64)))
+  ;; Signed 32-bit word at byte offset o.
+  (def i32-at ((s str) (o i64)) -> i64 (let ((v (bytes-u32-at s o))) (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+  ;; x rounded to f32.
+  (def f32-round ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; f32 bits to BF16, halves to even; NaNs stay quiet NaNs.
+  (def- f32-bf16 ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxshr u 16) 64)
+      (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+  (def- f16-f32 ((h i64)) -> i64
+    (let ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond ((fx= e 31) (fxor s (fxor 2139095040 (fxshl m 13))))
+        ((fx= e 0) (fxor s (f64->f32-bits (f64* (f64 m) 0.000000059604644775390625))))
+        (t (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+  (def- narrow32 ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out) (narrow32 s (fx+ i 4) n (strbuf-push-u16! out (f32-bf16 (bytes-u32-at s i))))))
+  (def- narrow16 ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (narrow16 s (fx+ i 2) n (strbuf-push-u16! out (f32-bf16 (f16-f32 (bytes-u16-at s i)))))))
+  ;; BF16 bytes of a BF16, F32 or F16 payload.
+  (def bf16-of ((s str) (dtype str)) -> str
+    (cond ((equal dtype "F32") (narrow32 s 0 (len s) (strbuf-new (fx+ 16 (fx/ (len s) 2)))))
+      ((equal dtype "F16") (narrow16 s 0 (len s) (strbuf-new (fx+ 16 (len s)))))
+      (t s)))
+  (def- finite-loop ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (fxand (bytes-u16-at s i) 32640) 32640) nil) (t (finite-loop s (fx+ i 2) n))))
+  ;; True when no BF16 element is infinite or NaN.
+  (def bf16-finite-p ((s str)) -> bool (finite-loop s 0 (len s)))
+
+  ;;; ---- Safetensors ----
+
+  ;; A failed engine call: status code, whether device DMA may still be running (1) or is drained (0), and a message.
+  (struct Fault (code i64) (dma i64) (msg str))
+
+  ;; Each engine's status codes for checkpoint faults, the header size cap, and whether the strict rules apply: exactly
+  ;; three fields per tensor, string metadata, known dtypes and payload spans that tile the file.
+  (struct StCodes (io i64) (arg i64) (bounds i64) (dup i64) (schema i64) (max-hdr i64) (strict bool))
+
+  ;; Where a tensor lives: file descriptor, dtype name, shape, absolute offset and byte length.
+  (struct Tensor (fd int) (dtype str) (shape (list int)) (off int) (len int))
+
+  ;; Open shards and the tensors they hold.
+  (struct Archive (tensors (map str Tensor)) (fds (list int)) (paths (list str)))
+  ;; An archive with no shards and no tensors.
+  (def no-archive () -> Archive (make-archive (map) nil nil))
+
+  (def- dtype-bytes ((dt str)) -> i64
+    (case dt
+      (("BF16" "F16" "I16" "U16") 2) (("F32" "I32" "U32") 4) (("F64" "I64" "U64") 8)
+      (("BOOL" "U8" "I8" "F8_E4M3" "F8_E5M2") 1) (else 0)))
+
+  ;; Reads exactly n bytes, retrying short reads; nil on an error or early end of file.
+  (def- (read-exact d !e :where (Drv d !e)) ((cx (Cx d)) (fd int) (off int) (n int) (acc (list str)))
+    -> (pair (? str) (Cx d)) !e
+    (if (<= n 0)
+      (cons (if (and (not (null acc)) (null (cdr acc))) (car acc) (bytes-concat (reverse acc))) cx)
+      (let* ((r (step cx (FileRead fd off n))) (b (curet-bytes (car r))) (k (len b)))
+        (if (or (not (fx= (curet-rc (car r)) 0)) (fx= k 0) (> k n))
+          (cons nil (cdr r))
+          (read-exact (cdr r) fd (+ off k) (- n k) (cons b acc))))))
+
+  ;; n bytes of a tensor's payload from byte offset at, or nil.
+  (def (read-tensor d !e :where (Drv d !e)) ((cx (Cx d)) (x Tensor) (at-b int) (n int)) -> (pair (? str) (Cx d)) !e
+    (read-exact cx (tensor-fd x) (+ (tensor-off x) at-b) n nil))
+
+  ;; A whole regular file of 1 to cap bytes, or why it cannot be read: 2 when it does not exist, else another code.
+  (def (read-text d !e :where (Drv d !e)) ((cx (Cx d)) (path str) (cap i64)) -> (pair (or str i64) (Cx d)) !e
+    (let* ((o (step cx (FileOpen path))) (fd (curet-val (car o))) (n (curet-aux (car o)))
+           ((no (or str i64)) (curet-rc (car o))))
+      (if (not (fx= (curet-rc (car o)) 0))
+        (cons no (cdr o))
+        (let* (((r (pair (? str) (Cx d)))
+                (if (or (<= n 0) (> n cap)) (cons nil (cdr o)) (read-exact (cdr o) fd 0 n nil))) (s (car r))
+               ((got (or str i64)) (if (null s) -1 s)))
+          (cons got (cdr (step (cdr r) (FileClose fd))))))))
+
+  (def- shape-of ((v (vec any)) (i i64) (acc (list int))) -> any
+    (if (fx>= i (len v))
+      (reverse acc)
+      (let ((x (at v i))) (if (and (integerp x) (>= x 0)) (shape-of v (fx+ i 1) (cons x acc)) 'bad))))
+  (def- has-zero ((xs (list int))) -> bool (and (not (null xs)) (or (= (car xs) 0) (has-zero (cdr xs)))))
+  (def- product-to ((xs (list int)) (cap int) (acc int)) -> int
+    (cond ((> acc cap) (+ cap 1)) ((null xs) acc) (t (product-to (cdr xs) cap (* acc (car xs))))))
+  ;; Elements of a shape, or cap + 1 when there are more than cap. It stops at the first dimension that passes the cap,
+  ;; so a file cannot make it multiply huge numbers.
+  (def shape-count ((xs (list int)) (cap int)) -> int (if (has-zero xs) 0 (product-to xs cap 1)))
+  (def- all-strings ((ks (list str)) (m (map str any))) -> bool
+    (or (null ks) (and (stringp (get m (car ks))) (all-strings (cdr ks) m))))
+
+  ;; One header entry as a Tensor or a Fault. base is where payloads start and size the file length.
+  (def- parse-entry ((k StCodes) (name str) (v any) (fd int) (base int) (size int)) -> (or Tensor Fault)
+    (let ((bad (lambda ((code i64) (why str)) -> Fault (make-fault code 0 (cat why ": " name)))))
+      (if (not (mapp v))
+        (bad (stcodes-io k) "tensor entry must be an object")
+        (let* ((dt (get v "dtype")) (sh (get v "shape")) (os (get v "data_offsets"))
+               (shape (if (vecp sh) (shape-of sh 0 nil) 'bad)) (off (if (vecp os) (shape-of os 0 nil) 'bad)))
+          (if (or (not (stringp dt)) (eq shape 'bad) (eq off 'bad) (not (fx= (length off) 2))
+                  (and (stcodes-strict k) (or (not (fx= (len v) 3)) (fx= (dtype-bytes dt) 0))))
+            (bad (stcodes-io k) "malformed tensor entry")
+            (let ((o0 (car off)) (o1 (cadr off)))
+              (cond
+                ((or (< o1 o0) (> o1 (- size base))) (bad (stcodes-bounds k) "tensor span outside the file"))
+                ((and (stcodes-strict k) (not (= (* (shape-count shape (- o1 o0)) (dtype-bytes dt)) (- o1 o0))))
+                 (bad (stcodes-arg k) "shape, dtype and byte length disagree"))
+                (t (make-tensor fd dt shape (+ base o0) (- o1 o0))))))))))
+
+  (def- merge-spans ((a (list Tensor)) (b (list Tensor)) (acc (list Tensor))) -> (list Tensor)
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+      ((or (< (tensor-off (car a)) (tensor-off (car b)))
+           (and (= (tensor-off (car a)) (tensor-off (car b))) (<= (tensor-len (car a)) (tensor-len (car b)))))
+       (merge-spans (cdr a) b (cons (car a) acc)))
+      (t (merge-spans a (cdr b) (cons (car b) acc)))))
+  (def- halve ((xs (list Tensor)) (a (list Tensor)) (b (list Tensor))) -> (pair (list Tensor) (list Tensor))
+    (if (null xs) (cons a b) (halve (cdr xs) b (cons (car xs) a))))
+  (def- sort-spans ((xs (list Tensor))) -> (list Tensor)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (halve xs nil nil))) (merge-spans (sort-spans (car h)) (sort-spans (cdr h)) nil))))
+  ;; "" when sorted spans cover the payload exactly.
+  (def- tiling-fault ((xs (list Tensor)) (at-b int) (end int)) -> str
+    (cond ((null xs) (if (= at-b end) "" "unindexed trailing payload bytes"))
+      ((not (= (tensor-off (car xs)) at-b)) "overlapping or non-contiguous payload intervals")
+      (t (tiling-fault (cdr xs) (+ at-b (tensor-len (car xs))) end))))
+
+  (def- add-entries
+    ((k StCodes) (ks (list str)) (m (map str any)) (fd int) (base int) (size int) (a (map str Tensor))
+     (mine (list Tensor)) (meta bool)) -> (or Fault (pair (map str Tensor) (pair (list Tensor) bool)))
+    (cond
+      ((null ks) (cons a (cons mine meta)))
+      ((equal (car ks) "__metadata__")
+       (if meta
+         ;; Two __metadata__ keys that land in different chunks are duplicates just like one chunk's two.
+         (make-fault (stcodes-dup k) 0 "duplicate __metadata__ across header chunks")
+         (let ((v (get m "__metadata__")))
+           (if (and (stcodes-strict k) (not (and (mapp v) (all-strings (map-keys v) v))))
+             (make-fault (stcodes-io k) 0 "malformed __metadata__")
+             (add-entries k (cdr ks) m fd base size a mine t)))))
+      ((has a (car ks)) (make-fault (stcodes-dup k) 0 (cat "duplicate tensor across shards: " (car ks))))
+      (t
+       (let ((e (parse-entry k (car ks) (get m (car ks)) fd base size)))
+         (if (fault-p e) e (add-entries k (cdr ks) m fd base size (put a (car ks) e) (cons e mine) meta))))))
+
+  ;; Adds the entries of a JSON object to acc: all tensors so far, those of this shard, and whether a __metadata__
+  ;; entry was seen, newest first. Returns the same list, or a Fault.
+  (def- parse-header ((k StCodes) (acc (pair (map str Tensor) (pair (list Tensor) bool))) (text str) (fd int)
+    (base int) (size int) (path str)) -> any
+    (let ((r (j/decode text)))
+      (cond
+        ((not (eq (car r) 'ok))
+         (make-fault (if (fx>= (string-find (cdr r) "duplicate" 0) 0) (stcodes-dup k) (stcodes-io k)) 0
+                     (cat "malformed safetensors header (" path "): " (cdr r))))
+        ((not (mapp (cdr r))) (make-fault (stcodes-io k) 0 (cat "safetensors header must be an object (" path ")")))
+        (t (add-entries k (map-keys (cdr r)) (cdr r) fd base size (car acc) (cadr acc) (cddr acc))))))
+
+  ;; The archive with a parsed header's tensors, once its spans pass the strict rules.
+  (def- index-shard ((k StCodes) (ar Archive) (got any) (base int) (size int) (path str)) -> (or Archive Fault)
+    (if (fault-p got)
+      got
+      (let ((gap (if (stcodes-strict k) (tiling-fault (sort-spans (cadr got)) base size) "")))
+        (if (equal gap "") (make-archive (car got) (archive-fds ar) (archive-paths ar))
+          (make-fault (stcodes-arg k) 0 (cat gap " (" path ")"))))))
+
+  ;; Longest header read as one text, and the piece size of a longer one: a str holds at most 64 MiB.
+  (def- text-max () -> i64 67108864)
+  (def- piece-max () -> i64 33554432)
+  (def- blank-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (let ((c (byte s i))) (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9))))
+      (blank-end s (fx+ i 1))
+      i))
+
+  ;; Scans object members from byte i, depth brackets deep and inside a string when q. Returns the last comma between
+  ;; members, and the brace that closes the object, or -1 for either.
+  (def- member-ends ((s str) (i i64) (depth i64) (q bool) (cut i64)) -> (pair i64 i64)
+    (if (fx>= i (len s))
+      (cons cut -1)
+      (let ((c (byte s i)))
+        (cond
+          (q (member-ends s (fx+ i (if (fx= c 92) 2 1)) depth (not (fx= c 34)) cut))
+          ((fx= c 34) (member-ends s (fx+ i 1) depth t cut))
+          ((or (fx= c 123) (fx= c 91)) (member-ends s (fx+ i 1) (fx+ depth 1) nil cut))
+          ((and (fx= depth 0) (fx= c 125)) (cons cut i))
+          ((or (fx= c 125) (fx= c 93)) (member-ends s (fx+ i 1) (fx- depth 1) nil cut))
+          (t (member-ends s (fx+ i 1) depth nil (if (and (fx= c 44) (fx= depth 0)) i cut)))))))
+
+  ;; True when bytes off..end of a file are JSON whitespace.
+  (def- (blank-to d !e :where (Drv d !e)) ((cx (Cx d)) (fd int) (off int) (end int)) -> (pair bool (Cx d)) !e
+    (if (>= off end)
+      (cons t cx)
+      (let* ((n (if (< (- end off) (piece-max)) (- end off) (piece-max))) (r (read-exact cx fd off n nil)) (s (car r)))
+        (if (or (null s) (fx< (blank-end s 0) (len s))) (cons nil (cdr r)) (blank-to (cdr r) fd (+ off n) end)))))
+
+  ;; Parses a header too long for one text in pieces of whole members. read-so-far is not parsed yet, reading goes
+  ;; on at off, and first is set until a member was parsed. A member larger than one read chunk keeps the parser's
+  ;; accumulated text and reads on across chunks, up to the longest text a str can hold, where it is refused.
+  (def- (parse-long d !e :where (Drv d !e))
+    ((cx (Cx d)) (k StCodes) (acc (pair (map str Tensor) (pair (list Tensor) bool))) (read-so-far str) (fd int)
+     (off int) (base int) (size int) (path str) (first bool)) -> (pair any (Cx d)) !e
+    (let*
+      ((text (sub read-so-far (blank-end read-so-far 0) (len read-so-far))) (ends (member-ends text 0 0 nil -1))
+       (cut (car ends)) (close (cdr ends))
+       (bad
+         (lambda ((why str)) -> Fault
+           (make-fault (stcodes-io k) 0 (cat "malformed safetensors header (" path "): " why))))
+       (more (lambda ((upto i64)) -> any
+               (if (and (fx= upto 0) (not (and first (fx= upto close)))) (bad "empty member")
+                 (parse-header k acc (cat "{" (sub text 0 upto) "}") fd base size path)))))
+      (cond
+        ((fx>= close 0)
+         (let* ((got (more close)) (r (blank-to cx fd off base)))
+           (cons (if (or (fault-p got) (and (car r) (fx= (blank-end text (fx+ close 1)) (len text)))) got (bad "text after the object"))
+             (cdr r))))
+        ((fx>= cut 0)
+         (let ((got (more cut)))
+           (if (fault-p got) (cons got cx)
+             (parse-long cx k got (sub text (fx+ cut 1) (len text)) fd off base size path nil))))
+        ((or (>= off base) (fx>= (len text) (fx- (text-max) 2))) (cons (bad "unfinished or oversized member") cx))
+        (t
+         (let* ((room (fx- (fx- (text-max) 2) (len text)))
+                (want (if (< room (piece-max)) room (piece-max)))
+                (n (if (< (- base off) want) (- base off) want))
+                (r (read-exact cx fd off n nil)) (s (car r)))
+           (if (null s) (cons (bad "short read") (cdr r))
+             (parse-long (cdr r) k acc (cat text s) fd (+ off n) base size path first)))))))
+
+  (def- member-str ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member-str x (cdr xs)))))
+
+  ;; Opens a shard, checks its header and adds its tensors. The archive keeps the descriptor even when the header is
+  ;; bad, so closing the returned archive always releases everything.
+  (def (open-shard d !e :where (Drv d !e)) ((cx (Cx d)) (k StCodes) (ar Archive) (path str)) ->
+      (pair (pair (? Fault) Archive) (Cx d)) !e
+    (if (member-str path (archive-paths ar))
+        (cons (cons (make-fault (stcodes-arg k) 0 (cat "duplicate shard path " path)) ar) cx)
+        (let* ((o (step cx (FileOpen path))) (fd (curet-val (car o))) (size (curet-aux (car o))))
+          (if (not (fx= (curet-rc (car o)) 0))
+              (cons (cons (make-fault (stcodes-io k) 0 (cat "cannot open shard " path)) ar) (cdr o))
+              (let* ((ar (make-archive (archive-tensors ar) (cons fd (archive-fds ar))
+                                       (cons path (archive-paths ar))))
+                     ((b (pair (? str) (Cx d))) (if (< size 10) (cons nil (cdr o)) (read-exact (cdr o) fd 0 8 nil)))
+                     (len8 (car b)) (n (if (null len8) 0 (bytes-u64-at len8 0)))
+                     (ok (and (fixnump n) (> n 0) (<= n (stcodes-max-hdr k)) (<= n (- size 8)))) (base (+ 8 n))
+                     ((h (pair (? str) (Cx d)))
+                      (if ok (read-exact (cdr b) fd 8 (if (> n (text-max)) (piece-max) n) nil) (cons nil (cdr b))))
+                     (text (car h)) (acc (cons (archive-tensors ar) (cons (list) nil))))
+                (if (null text)
+                    (cons (cons (make-fault (stcodes-io k) 0 (cat "invalid safetensors header length (" path ")")) ar)
+                          (cdr h))
+                    (let* ((at0 (blank-end text 0))
+                           ((g (pair any (Cx d)))
+                            (if (or (<= n (text-max)) (fx>= at0 (len text)) (not (fx= (byte text at0) 123)))
+                              (cons (parse-header k acc text fd base size path) (cdr h))
+                            (parse-long (cdr h) k acc (sub text (fx+ at0 1) (len text)) fd (+ 8 (len text)) base size
+                              path t)))
+                           (p (index-shard k ar (car g) base size path)))
+                      (cons (if (fault-p p) (cons p ar) (cons nil p)) (cdr g)))))))))
+
+  (def- file-closes ((fds (list int)) (acc (list Op))) -> (list Op)
+    (if (null fds) acc (file-closes (cdr fds) (cons (FileClose (car fds)) acc))))
+  ;; Closes every shard of an archive.
+  (def (close-archive d !e :where (Drv d !e)) ((cx (Cx d)) (ar Archive)) -> (Cx d) !e
+    (cdr (release cx (file-closes (archive-fds ar) nil) 0)))
+
+  ;; First prefix p for which p followed by name is a tensor, or "".
+  (def find-prefix ((ar Archive) (name str) (ps (list str))) -> str
+    (cond ((null ps) "") ((has (archive-tensors ar) (cat (car ps) name)) (car ps)) (t (find-prefix ar name (cdr ps)))))
+
+  ;;; ---- Arena regions ----
+
+  ;; Named regions laid end to end on 256-byte boundaries, and where the last one ends.
+  (struct Regions (at (map str int)) (end int))
+
+  ;; Named regions laid end to end on 256-byte boundaries from cur, and where the last one ends.
+  (def carve ((rs (list (pair str i64))) (cur int) (m (map str int))) -> Regions
+    (if (null rs)
+      (make-regions m cur)
+      (carve (cdr rs) (+ cur (align256 (cdr (car rs)))) (put m (car (car rs)) cur))))
+  (def- sizes-of ((rs (list (pair str i64))) (acc (list i64))) -> (list i64)
+    (if (null rs) (reverse acc) (sizes-of (cdr rs) (cons (cdr (car rs)) acc))))
+  ;; Total bytes of named regions.
+  (def- region-bytes ((rs (list (pair str i64)))) -> i64 (sum-aligned (sizes-of rs nil) 0))
+  ;; Address of a region; 0 when it does not exist, which kernels read as an absent operand.
+  (def region ((m (map str int)) (k str)) -> int (get-or m k 0))
+
+  (def- carve-row ((ns (list i64)) (cur int) (acc (list int))) -> (pair (vec int) int)
+    (if (null ns) (cons (apply vec (reverse acc)) cur) (carve-row (cdr ns) (+ cur (align256 (car ns))) (cons cur acc))))
+  ;; n identical layers of regions, as one vector of addresses per layer, and the end.
+  (def- carve-layers ((ns (list i64)) (n i64) (cur int) (acc (list (vec int)))) -> (pair (vec (vec int)) int)
+    (if (fx= n 0)
+      (cons (apply vec (reverse acc)) cur)
+      (let ((r (carve-row ns cur nil))) (carve-layers ns (fx- n 1) (cdr r) (cons (car r) acc)))))
+
+  ;;; ---- Shared helpers ----
+
+  (def in-range ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- imax ((a int) (b int)) -> int (if (> a b) a b))
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  (def- finite-pos ((x f64)) -> bool (let ((y (f32-round x))) (and (f64> y 0.0) (f64< y 1.0e39))))
+
+  ;; A size already checked against an engine limit, as a fixnum.
+  (def- small ((v int)) -> i64 (if (fixnump v) v -1))
+  (def- rope-denoms ((theta f64) (denom f64) (k i64) (n i64) (acc (list f64))) -> (vec f64)
+    (if (fx>= k n)
+      (apply vec (reverse acc))
+      (rope-denoms theta denom (fx+ k 1) n (cons (mp/pow theta (f64/ (f64 (fx* 2 k)) denom)) acc))))
+  (def- inv-sqrt ((n i64)) -> f64 (f64/ 1.0 (f64sqrt (f64 n))))
+  (def- flat ((ps (list (list Cmd))) (acc (list Cmd))) -> (list Cmd)
+    (if (null ps) (reverse acc) (flat (cdr ps) (rev-onto (car ps) acc))))
+  (def- rev-onto ((p (list Cmd)) (acc (list Cmd))) -> (list Cmd)
+    (if (null p) acc (rev-onto (cdr p) (cons (car p) acc))))
+  (def count-up ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (count-up (fx+ i 1) n))))
+  (def graph-sizes ((xs (list i64)) (cap i64)) -> (list i64)
+    (if (or (null xs) (fx>= (car xs) cap)) (list cap) (cons (car xs) (graph-sizes (cdr xs) cap))))
+  (def take-pages ((free (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx= n 0) (cons (reverse acc) free) (take-pages (cdr free) (fx- n 1) (cons (car free) acc))))
+  (def give-pages ((free (list i64)) (ps (list i64))) -> (list i64)
+    (if (null ps) free (give-pages (cons (car ps) free) (cdr ps))))
+  (def member-int ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= x (car xs)) (member-int x (cdr xs)))))
+  (def first-n ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+  (def diffs ((ends (list i64)) (prev i64)) -> (list i64)
+    (if (null ends) nil (cons (fx- (car ends) prev) (diffs (cdr ends) (car ends)))))
+  (def longest ((xs (list i64)) (m i64)) -> i64 (if (null xs) m (longest (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+  (def repeat ((x i64) (n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (repeat x (fx- n 1) (cons x acc))))
+  (def repeat-rows ((r (list i64)) (n i64)) -> (list (list i64))
+    (if (fx<= n 0) nil (cons r (repeat-rows r (fx- n 1)))))
+  (def split-rows ((xs (list i64)) (n i64) (b i64)) -> (list (list i64))
+    (if (fx<= b 0) nil (cons (first-n xs n) (split-rows (skip-n xs n) n (fx- b 1)))))
+  (def skip-n ((xs (list i64)) (n i64)) -> (list i64) (if (or (fx<= n 0) (null xs)) xs (skip-n (cdr xs) (fx- n 1))))
+  (def cut-rows ((b str) (dims (list i64)) (stride i64) (i i64)) -> (list str)
+    (if (null dims) nil (cons (sub b i (fx+ i (fx* 4 (car dims)))) (cut-rows b (cdr dims) stride (fx+ i stride)))))
+  (def bytes-list ((s str) (i i64)) -> (list i64) (if (fx>= i (len s)) nil (cons (byte s i) (bytes-list s (fx+ i 1)))))
+  (def dims-list ((b str) (n i64)) -> (list i64) (unpack-i32 b 0 n))
+  (def push-all ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (push-all (cdr xs) (cons (car xs) acc))))
+  (def unpack-i32 ((b str) (i i64) (n i64)) -> (list i64)
+    (if (fx>= i n) nil (cons (i32-at b (fx* 4 i)) (unpack-i32 b (fx+ i 1) n))))
+
+  (def copy-ops ((xs (list (pair int str))) (p int) (st int) (acc (list Op))) -> (list Op)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (len (cdr (car xs))) 0) (copy-ops (cdr xs) p st acc))
+      (t
+       (let* ((x (car xs)) (n (len (cdr x))))
+         (copy-ops (cdr xs) (+ p (fxand (fx+ n 15) -16)) st
+                   (cons (H2D (car x) p n st) (cons (HostPut p (cdr x)) acc)))))))
+  (def fetch-ops ((xs (list (pair int i64))) (p int) (st int) (cp (list Op)) (rd (list (pair int i64)))) ->
+    (pair (list Op) (list (pair int i64)))
+    (if (null xs)
+      (cons (reverse cp) (reverse rd))
+      (let ((n (cdr (car xs))))
+        (fetch-ops (cdr xs) (+ p (fxand (fx+ n 15) -16)) st (if (fx= n 0) cp (cons (D2H p (car (car xs)) n st) cp))
+                   (cons (cons p n) rd)))))
+  (def pad-row ((b str) (i i64) (rb i64) (gap str) (acc (list str))) -> str
+    (if (fx>= i (len b)) (bytes-concat (reverse acc))
+      (pad-row b (fx+ i rb) rb gap (cons gap (cons (sub b i (fx+ i rb)) acc)))))
+  (def product ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (product (cdr xs) (fx* acc (car xs)))))
+  (def count-byte ((s str) (c i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (count-byte s c (fx+ i 1) (if (fx= (byte s i) c) (fx+ acc 1) acc))))
+)

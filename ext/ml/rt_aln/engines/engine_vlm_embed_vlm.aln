@@ -1,0 +1,981 @@
+;;; ext/ml/rt_aln/engines/engine_vlm_embed_vlm.aln -- Pure planning for the VLM engine: configurations, the static
+;;; arena, image and patch grids, rotary positions, the decode control block, kernel programs and the checkpoint layout.
+
+(module engine_vlm_embed_vlm
+  (import engine_vlm_embed_core)
+  (import ml.math_pure :as mp)
+  (export VlmCfg make-vlmcfg vlmcfg-fam vlmcfg-prec vlmcfg-lh vlmcfg-vocab vlmcfg-tie vlmcfg-mpages
+          vlmcfg-mrope vlmcfg-mgrid vlmcfg-mvis vlmcfg-mpre vlmcfg-mbatch vlmcfg-mgen vlmcfg-mmedia
+          vlmcfg-with-fam vlmcfg-with-prec vlmcfg-with-vd vlmcfg-with-vh vlmcfg-with-vheads
+          vlmcfg-with-vhdim vlmcfg-with-vint vlmcfg-with-vintp vlmcfg-with-patch vlmcfg-with-tpatch
+          vlmcfg-with-merge vlmcfg-with-window vlmcfg-with-ll vlmcfg-with-lh vlmcfg-with-lint
+          vlmcfg-with-lheads vlmcfg-with-lkv vlmcfg-with-lhdim vlmcfg-with-vocab vlmcfg-with-tie
+          vlmcfg-with-mpages vlmcfg-with-pgsz vlmcfg-with-mrope vlmcfg-with-mgrid vlmcfg-with-mpatch
+          vlmcfg-with-mvis vlmcfg-with-mpre vlmcfg-with-mbatch vlmcfg-with-mgen vlmcfg-with-mmedia
+          vlmcfg-with-vchunk vlmcfg-with-lchunk vlmcfg-with-max-rgb vlmcfg-with-max-hz vlmcfg-with-max-rs
+          vlmcfg-with-min-px vlmcfg-with-max-px vlm-preset-qwen25 vlm-preset-siglip VlmPlan make-vlmplan
+          vlmplan-off-vit vlmplan-vit vlmplan-off-llm vlmplan-llm vlmplan-off-kv vlmplan-kv
+          vlmplan-off-persist vlmplan-persist vlmplan-off-work vlmplan-work vlmplan-vit-work
+          vlmplan-prefill-work vlmplan-decode-work vlmplan-fp8 vlmplan-slab vlmplan-ws vlmplan-total
+          vlmplan-stage vlm-arena-plan Slab slab-at slab-vit slab-llm slab-enc slab-pre slab-dec slab-work
+          vlm-carve Media make-media media-hi media-wi media-frames vlm-smart-resize admit-qwen admit-siglip
+          VisEntry make-visentry visentry-video visentry-gt visentry-lh visentry-lw visentry-spgt
+          visentry-off visentry-cnt Navit navit-win navit-rev navit-pos navit-cus navit-cuw navit-tus
+          navit-tuw navit-max-frame navit-max-window navit-entries navit-tokens navit-plan rope-table
+          rope-table-inv PromptRow make-promptrow promptrow-toks promptrow-start promptrow-count
+          promptrow-expected RopeState ropestate-t ropestate-h ropestate-w ropestate-scat ropestate-top
+          rope-start plan-row CtrlRow make-ctrlrow ctrlrow-tok ctrlrow-slen ctrlrow-rpos ctrlrow-fin
+          ctrlrow-rstep Ctrl make-ctrl ctrl-bytes encode-ctrl ctrl-row ctrl-out-len ctrl-row-fault
+          ctrl-prefill-fault qwen-encode-prog siglip-encode-prog token-check-prog prefill-prog decode-prog
+          compact-prog Load make-load load-name load-dst load-shape load-cols vlm-loads vlm-pad-fills col)
+
+  ;;; ---- VLM configuration and arena plan ----
+
+  ;; VLM shape and limits. fam is 0 for Qwen2.5-VL and 1 for SigLIP; prec is 0 for BF16, 1 for FP8 and 2 for both.
+  (struct VlmCfg
+    (fam i64) (prec i64) (vd i64) (vh i64) (vheads i64) (vhdim i64) (vint i64) (vintp i64) (patch i64) (tpatch i64)
+    (merge i64) (window i64) (ll i64) (lh i64) (lint i64) (lheads i64) (lkv i64) (lhdim i64) (vocab i64) (tie i64)
+    (mpages i64) (pgsz i64) (mrope i64) (mgrid i64) (mpatch i64) (mvis i64) (mpre i64) (mbatch i64) (mgen i64)
+    (mmedia i64) (vchunk i64) (lchunk i64) (max-rgb i64) (max-hz i64) (max-rs i64) (min-px i64) (max-px i64))
+
+  ;; Qwen2.5-VL 7B at full capacity.
+  (def vlm-preset-qwen25 ((prec i64)) -> VlmCfg
+    (make-vlmcfg 0 prec 32 1280 16 80 3420 3424 14 2 2 112 28 3584 18944 28 4 128 152064 0 2048 16 32768 512 16384 4096
+                 8192 8 4096 64 4096 2048 67108864 25165824 20971520 3136 12845056))
+  ;; SigLIP-SO400M at 384 pixels with batches of 16.
+  (def vlm-preset-siglip () -> VlmCfg
+    (make-vlmcfg 1 0 27 1152 16 72 4304 4304 14 1 1 384 0 0 0 0 0 0 0 0 0 0 0 27 11664 16 0 16 0 16 4096 0 67108864
+                 25165824 20971520 147456 147456))
+
+  (def- qwen-cfg-ok ((c VlmCfg)) -> bool
+    (and (in-range (vlmcfg-vd c) 1 32) (in-range (vlmcfg-ll c) 1 36) (fx= (vlmcfg-vh c) 1280) (fx= (vlmcfg-vheads c) 16)
+         (fx= (vlmcfg-vhdim c) 80) (fx= (vlmcfg-patch c) 14) (fx= (vlmcfg-merge c) 2) (fx= (vlmcfg-tpatch c) 2)
+         (fx= (vlmcfg-window c) 112) (in-range (vlmcfg-vint c) 8 (vlmcfg-vintp c)) (fx= (fxand (vlmcfg-vintp c) 7) 0)
+         (fx<= (vlmcfg-vintp c) 16384) (fx= (vlmcfg-lhdim c) 128) (in-range (vlmcfg-lkv c) 1 16)
+         (in-range (vlmcfg-lheads c) 1 64) (fx= (fxmod (vlmcfg-lheads c) (vlmcfg-lkv c)) 0)
+         (fx<= (vlmcfg-lheads c) (fx* (vlmcfg-lkv c) 8)) (fx= (vlmcfg-lh c) (fx* (vlmcfg-lheads c) 128))
+         (in-range (vlmcfg-lint c) 8 65536) (fx= (fxand (vlmcfg-lint c) 7) 0) (in-range (vlmcfg-vocab c) 16 262136)
+         (fx= (fxand (vlmcfg-vocab c) 7) 0) (in-range (vlmcfg-tie c) 0 1) (fx= (vlmcfg-pgsz c) 16)
+         (in-range (vlmcfg-mpages c) 1 2048) (in-range (vlmcfg-mbatch c) 1 8) (in-range (vlmcfg-mmedia c) 1 64)
+         (in-range (vlmcfg-mpatch c) 4 16384) (fx= (fxand (vlmcfg-mpatch c) 3) 0)
+         (fx= (vlmcfg-mvis c) (fxshr (vlmcfg-mpatch c) 2)) (in-range (vlmcfg-mpre c) 1 8192)
+         (in-range (vlmcfg-mgen c) 1 4096) (in-range (vlmcfg-mrope c) 1 32768) (in-range (vlmcfg-mgrid c) 1 512)
+         (fx= (vlmcfg-vchunk c) 4096) (fx= (vlmcfg-lchunk c) 2048)))
+
+  (def- siglip-cfg-ok ((c VlmCfg)) -> bool
+    (and (fx= (vlmcfg-prec c) 0) (fx= (vlmcfg-vd c) 27) (fx= (vlmcfg-vh c) 1152) (fx= (vlmcfg-vheads c) 16)
+         (fx= (vlmcfg-vhdim c) 72) (fx= (vlmcfg-patch c) 14) (fx= (vlmcfg-vint c) 4304) (fx= (vlmcfg-vintp c) 4304)
+         (fx= (vlmcfg-mpages c) 0) (in-range (vlmcfg-mbatch c) 1 16) (in-range (vlmcfg-mmedia c) 1 (vlmcfg-mbatch c))
+         (fx= (vlmcfg-mpatch c) (fx* (vlmcfg-mbatch c) 729)) (fx>= (vlmcfg-max-hz c) 1152)
+         (fx>= (vlmcfg-max-rs c) (fx* 442368 (vlmcfg-mbatch c)))))
+
+  ;; True when the engine's kernels and arenas support a configuration.
+  (def vlm-cfg-ok ((c VlmCfg)) -> bool
+    (and (in-range (vlmcfg-prec c) 0 2) (in-range (vlmcfg-max-rgb c) 1 67108864) (in-range (vlmcfg-max-hz c) 1 67108864)
+         (in-range (vlmcfg-max-rs c) 1 67108864) (fx>= (vlmcfg-min-px c) 1) (fx>= (vlmcfg-max-px c) (vlmcfg-min-px c))
+         (case (vlmcfg-fam c) (0 (qwen-cfg-ok c)) (1 (siglip-cfg-ok c)) (else nil))))
+
+  (def- kv-dim ((c VlmCfg)) -> i64 (fx* (vlmcfg-lkv c) (vlmcfg-lhdim c)))
+
+  ;; Weights of the Qwen vision tower outside its blocks.
+  (def- qwen-vit-base ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((h (vlmcfg-vh c)) (m (fx* 4 h)) (l (vlmcfg-lh c)))
+      (list (cons "patch_vid" (fx* h 2352)) (cons "patch_img" (fx* h 1184)) (cons "m_ln" (fx* h 2))
+            (cons "m_w0" (fx* m (fx* m 2))) (cons "m_b0" (fx* m 2)) (cons "m_w2" (fx* l (fx* m 2)))
+            (cons "m_b2" (fx* l 2)))))
+  ;; One vision block: norm1, qkv, qkv bias, proj, proj bias, norm2, gate+up, gate+up bias, down, down bias.
+  (def- qwen-vit-layer ((c VlmCfg)) -> (list i64)
+    (let ((h (vlmcfg-vh c)) (i (vlmcfg-vintp c)))
+      (list (fx* h 2) (fx* (fx* 6 h) h) (fx* 6 h) (fx* (fx* 2 h) h) (fx* h 2) (fx* h 2) (fx* (fx* 4 i) h) (fx* 4 i)
+            (fx* (fx* 2 h) i) (fx* h 2))))
+  (def- qwen-llm-base ((c VlmCfg)) -> (list (pair str i64))
+    (let ((e (fx* (vlmcfg-vocab c) (fx* (vlmcfg-lh c) 2))) (n (cons "final_norm" (fx* (vlmcfg-lh c) 2))))
+      (if (fx= (vlmcfg-tie c) 0) (list (cons "embed" e) n (cons "lm_head" e)) (list (cons "embed" e) n))))
+  ;; One decoder layer: norm1, qkv, qkv bias, o_proj, norm2, gate+up, down.
+  (def- qwen-llm-layer ((c VlmCfg)) -> (list i64)
+    (let* ((h (vlmcfg-lh c)) (i (vlmcfg-lint c)) (q (fx+ h (fx* 2 (kv-dim c)))))
+      (list (fx* h 2) (fx* q (fx* h 2)) (fx* q 2) (fx* h (fx* h 2)) (fx* h 2) (fx* (fx* 4 i) h) (fx* h (fx* i 2)))))
+  (def- kv-bytes ((c VlmCfg)) -> i64
+    (fx* (fx* (vlmcfg-ll c) 2) (fx* (fx* (vlmcfg-mpages c) (vlmcfg-pgsz c)) (fx* (kv-dim c) 2))))
+  ;; State that outlives a call: the visual embedding, rope tables, window tables, prompt staging and the control block.
+  (def- qwen-persist ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((mv (vlmcfg-mvis c)) (sp (vlmcfg-mpre c)) (cu (fx* (fx+ (fxshr (vlmcfg-mpatch c) 2) 1) 4)))
+      (list (cons "vis_emb" (fx* mv (fx* (vlmcfg-lh c) 2)))
+            (cons "rope3d" (fx* (fx* 2 (vlmcfg-mrope c)) (fx* (fxshr (vlmcfg-lhdim c) 1) 4)))
+            (cons "rope2d" (fx* (fx* 2 (vlmcfg-mgrid c)) (fx* (fxshr (vlmcfg-vhdim c) 2) 4)))
+            (cons "win_idx" (fx* mv 4)) (cons "rev_idx" (fx* mv 4)) (cons "cu_seq" cu) (cons "cu_win" cu)
+            (cons "pre_tok" (fx* sp 4)) (cons "pre_p3d" (fx* (fx* 3 sp) 4)) (cons "vis_scat" (fx* sp 8))
+            (cons "page_tab" (fx* (fx* (vlmcfg-mbatch c) (vlmcfg-mpages c)) 4))
+            (cons "out_toks" (fx* (fx* (vlmcfg-mbatch c) (vlmcfg-mgen c)) 4)) (cons "ctrl" 8192))))
+  (def- qwen-vit-work ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((n (vlmcfg-mpatch c)) (h (vlmcfg-vh c)) (i (vlmcfg-vintp c)) (x (fx* (fx* n h) 2)) (ch (vlmcfg-vchunk c)))
+      (list (cons "rgb" (vlmcfg-max-rgb c)) (cons "hz" (vlmcfg-max-hz c)) (cons "rs" (vlmcfg-max-rs c))
+            (cons "pat" (fx* n 2352)) (cons "x" x) (cons "xn" x) (cons "qkv" (fx* 3 x))
+            (cons "sq" (fx* (fx* (fx+ n 128) h) 6)) (cons "ao" x) (cons "gu" (fx* (fx* ch i) 4))
+            (cons "act" (fx* (fx* ch i) 2))
+            (cons "mh" (fx* (vlmcfg-mvis c) (fx* 8 h))) (cons "vw" (fx* (vlmcfg-mvis c) (fx* (vlmcfg-lh c) 2))))))
+  (def- qwen-prefill-work ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((s (vlmcfg-mpre c)) (h (vlmcfg-lh c)) (k (kv-dim c)) (x (fx* (fx* s h) 2)) (g (fx+ s 128))
+           (ch (fx* (vlmcfg-lchunk c) (vlmcfg-lint c))))
+      (list (cons "x" x) (cons "xn" x) (cons "qkv" (fx* (fx* s (fx+ h (fx* 2 k))) 2)) (cons "qr" (fx* (fx* g h) 2))
+            (cons "kc" (fx* (fx* g k) 2)) (cons "vc" (fx* (fx* g k) 2)) (cons "ao" x) (cons "gu" (fx* ch 4))
+            (cons "act" (fx* ch 2)) (cons "log" (fx* (fx* (vlmcfg-mbatch c) (vlmcfg-vocab c)) 4)) (cons "pv" 32768))))
+  (def- qwen-decode-work ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((b (vlmcfg-mbatch c)) (h (vlmcfg-lh c)) (x (fx* (fx* b h) 2)) (i (fx* b (vlmcfg-lint c)))
+           (bh (fx* b (vlmcfg-lheads c))))
+      (list (cons "x" x) (cons "xn" x) (cons "qkv" (fx* (fx* b (fx+ h (fx* 2 (kv-dim c)))) 2))
+            (cons "so" (fx* (fx* bh 128) (vlmcfg-lhdim c))) (cons "sl" (fx* bh 128)) (cons "ao" x) (cons "gu" (fx* i 4))
+            (cons "act" (fx* i 2)) (cons "log" (fx* (fx* b (vlmcfg-vocab c)) 4)) (cons "pv" 32768))))
+
+  (def- siglip-base ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((h (vlmcfg-vh c)) (i (vlmcfg-vint c)) (v (fx* h 2)))
+      (list (cons "patch_w" (fx* h 1184)) (cons "patch_b" v) (cons "pos_emb" (fx* 729 v)) (cons "post_ln_w" v)
+            (cons "post_ln_b" v) (cons "probe" v) (cons "in_w" (fx* (fx* 6 h) h)) (cons "in_b" (fx* 6 h))
+            (cons "o_w" (fx* h v))
+            (cons "o_b" v) (cons "ln_w" v) (cons "ln_b" v) (cons "fc1_w" (fx* i v)) (cons "fc1_b" (fx* i 2))
+            (cons "fc2_w" (fx* h (fx* i 2))) (cons "fc2_b" v))))
+  ;; One SigLIP block: norm1 w b, qkv w b, out w b, norm2 w b, fc1 w b, fc2 w b.
+  (def- siglip-layer ((c VlmCfg)) -> (list i64)
+    (let* ((h (vlmcfg-vh c)) (i (vlmcfg-vint c)) (v (fx* h 2)))
+      (list v v (fx* (fx* 6 h) h) (fx* 6 h) (fx* h v) v v v (fx* i v) (fx* i 2) (fx* h (fx* i 2)) v)))
+  (def- siglip-persist ((c VlmCfg)) -> (list (pair str i64))
+    (list (cons "sig_map" (fx* (vlmcfg-mbatch c) (fx* (vlmcfg-vh c) 2)))
+          (cons "sig_cu" (fx* (fx+ (vlmcfg-mbatch c) 1) 4))))
+  ;; mlp_full and mlp_pad are one operand: the unchunked MLP activation spans both.
+  (def- siglip-work ((c VlmCfg)) -> (list (pair str i64))
+    (let* ((n (vlmcfg-mpatch c)) (h (vlmcfg-vh c)) (i (vlmcfg-vint c)) (x (fx* (fx* n h) 2)))
+      (list (cons "rgb" (vlmcfg-max-rgb c)) (cons "hz" (vlmcfg-max-hz c)) (cons "rs" (vlmcfg-max-rs c))
+            (cons "pat" (fx* n 1184)) (cons "x" x) (cons "xn" x) (cons "qkv" (fx* 3 x))
+            (cons "mlp_full" (fx* (fx* 3 (fx+ n 128)) 2560)) (cons "mlp_pad" (fx* n 2560)) (cons "ao" x)
+            (cons "mlp_chunk" (fx* 8192 i)) (cons "map_kv" (fx* 2 x))
+            (cons "map_q" (fx* (vlmcfg-mbatch c) (fx* (fx+ 1280 i) 2))))))
+
+  ;; Byte budget of every arena region and its offset in the device slab.
+  (struct VlmPlan (off-vit i64) (vit i64) (off-llm i64) (llm i64) (off-kv i64) (kv i64) (off-persist i64)
+          (persist i64) (off-work i64) (work i64) (vit-work i64) (prefill-work i64) (decode-work i64) (fp8 i64)
+          (slab i64) (ws i64) (total i64) (stage i64))
+
+  ;; Elements in the linear layers FP8 converts, and the scales that go with them.
+  (def- fp8-linear ((c VlmCfg)) -> i64
+    (let* ((h (vlmcfg-lh c)) (v (vlmcfg-vh c)) (q (fx+ h (fx* 2 (kv-dim c)))))
+      (fx+ (fx* (vlmcfg-ll c) (fx+ (fx+ (fx* q h) (fx* h h)) (fx* (fx* 3 (vlmcfg-lint c)) h)))
+           (fx* (vlmcfg-vd c) (fx+ (fx* (fx* 4 v) v) (fx* (fx* 3 (vlmcfg-vintp c)) v))))))
+  (def- fp8-extra ((c VlmCfg)) -> i64
+    (let* ((h (vlmcfg-lh c)) (v (vlmcfg-vh c)) (q (fx+ h (fx* 2 (kv-dim c)))))
+      (fx+ (fx+ (fp8-linear c) 56164352)
+           (fx* 4
+                (fx+ (fx* (vlmcfg-ll c) (fx+ (fx+ q (fx* 2 h)) (fx* 2 (vlmcfg-lint c))))
+                     (fx* (vlmcfg-vd c) (fx+ (fx* 5 v) (fx* 2 (vlmcfg-vintp c)))))))))
+
+  (def- finish-plan ((vit i64) (llm i64) (kv i64) (persist i64) (vw i64) (pw i64) (dw i64) (fp8 i64)) -> VlmPlan
+    (let* ((o2 (fx+ vit llm)) (o3 (fx+ o2 kv)) (o4 (fx+ o3 persist)) (work (max2 vw (max2 pw dw)))
+           (slab (fx+ (fx+ o4 work) fp8)))
+      (make-vlmplan 0 vit vit llm o2 kv o3 persist o4 work vw pw dw fp8 slab 67108864 (fx+ slab 67108864) 67108864)))
+
+  ;; The static arena plan of a configuration, or nil when the configuration is unsupported.
+  (def vlm-arena-plan ((c VlmCfg)) -> (? VlmPlan)
+    (cond
+      ((not (vlm-cfg-ok c)) nil)
+      ((fx= (vlmcfg-fam c) 1)
+       (finish-plan (fx+ (region-bytes (siglip-base c)) (fx* (vlmcfg-vd c) (sum-aligned (siglip-layer c) 0))) 0 0
+                    (region-bytes (siglip-persist c)) (region-bytes (siglip-work c)) 0 0 0))
+      (t
+       (let* ((vit (fx+ (region-bytes (qwen-vit-base c)) (fx* (vlmcfg-vd c) (sum-aligned (qwen-vit-layer c) 0))))
+              (llm (fx+ (region-bytes (qwen-llm-base c)) (fx* (vlmcfg-ll c) (sum-aligned (qwen-llm-layer c) 0))))
+              (prec (vlmcfg-prec c)) (sole (fx- (fx+ vit llm) (fx* 2 (fp8-linear c)))))
+         (if (and (fx= prec 1) (fx< sole 0))
+           nil
+           (finish-plan (if (fx= prec 1) sole vit) (if (fx= prec 1) 0 llm) (align256 (kv-bytes c))
+                        (region-bytes (qwen-persist c)) (region-bytes (qwen-vit-work c))
+                        (region-bytes (qwen-prefill-work c))
+                        (region-bytes (qwen-decode-work c)) (if (fx= prec 0) 0 (fp8-extra c))))))))
+
+  ;; Every address the engine uses inside its slab: named regions, vision blocks, decoder layers, and per-phase work.
+  (struct Slab
+    (at (map str int)) (vit (vec (vec int))) (llm (vec (vec int))) (enc (map str int)) (pre (map str int))
+    (dec (map str int)) (work int))
+
+  ;; Carves the slab at base. The regions come from the lists the plan sums, so the two cannot disagree.
+  (def vlm-carve ((c VlmCfg) (base int)) -> Slab
+    (if (fx= (vlmcfg-fam c) 1)
+        (let* ((r (carve (siglip-base c) base (map)))
+               (v (carve-layers (siglip-layer c) (vlmcfg-vd c) (regions-end r) nil))
+               (p (carve (siglip-persist c) (cdr v) (regions-at r))) (w (regions-end p)))
+          (make-slab (regions-at p) (car v) (vec) (regions-at (carve (siglip-work c) w (map))) (map) (map) w))
+        (let* ((r (carve (qwen-vit-base c) base (map)))
+               (v (carve-layers (qwen-vit-layer c) (vlmcfg-vd c) (regions-end r) nil))
+               (l (carve (qwen-llm-base c) (cdr v) (regions-at r)))
+               (d (carve-layers (qwen-llm-layer c) (vlmcfg-ll c) (regions-end l) nil))
+               (p (carve (cons (cons "kv" (kv-bytes c)) (qwen-persist c)) (cdr d) (regions-at l))) (w (regions-end p))
+               (at (if (fx= (vlmcfg-tie c) 0)
+                       (regions-at p)
+                       (put (regions-at p) "lm_head" (region (regions-at p) "embed")))))
+          (make-slab at (car v) (car d) (regions-at (carve (qwen-vit-work c) w (map)))
+                     (regions-at (carve (qwen-prefill-work c) w (map)))
+                     (regions-at (carve (qwen-decode-work c) w (map))) w))))
+
+  ;;; ---- Images and patch grids ----
+
+  ;; One image or video. hi x wi is the RGB input, ho x wo the resized target, spgt the seconds per temporal grid step.
+  (struct Media (video bool) (hi i64) (wi i64) (ho i64) (wo i64) (frames i64) (spgt f64))
+
+  (def- half-even-div ((n i64) (f i64)) -> i64
+    (let* ((q (fx/ n f)) (r2 (fx* 2 (fxmod n f))))
+      (if (or (fx> r2 f) (and (fx= r2 f) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+  (def- scaled ((x f64)) -> i64 (fx* (f64->int x) 28))
+
+  ;; Height and width as multiples of 28 near the input's shape, with an area between min-px and max-px. nil rejects
+  ;; empty images, bad limits and aspect ratios above 200. Rounding matches the reference preprocessor bit for bit.
+  (def vlm-smart-resize ((h i64) (w i64) (min-px i64) (max-px i64)) -> (? (pair i64 i64))
+    (if (or (fx<= h 0) (fx<= w 0) (fx<= min-px 0) (fx< max-px min-px) (> (max2 h w) (* 200 (min2 h w))))
+        nil
+        (let* ((h0 (fx* (half-even-div h 28) 28)) (w0 (fx* (half-even-div w 28) 28)) (area (* h0 w0)) (hf (f64 h))
+               (wf (f64 w)))
+          (cond ((> area max-px)
+                 (let ((b (f64sqrt (f64/ (f64* hf wf) (f64 max-px)))))
+                   (cons (max2 28 (scaled (f64-floor (f64/ (f64/ hf b) 28.0))))
+                         (max2 28 (scaled (f64-floor (f64/ (f64/ wf b) 28.0)))))))
+                ((< area min-px)
+                 (let ((b (f64sqrt (f64/ (f64 min-px) (f64* hf wf)))))
+                   (cons (scaled (f64-ceil (f64/ (f64* hf b) 28.0))) (scaled (f64-ceil (f64/ (f64* wf b) 28.0))))))
+                (t (cons h0 w0))))))
+  ;; Temporal grid steps: two frames each, with an odd last frame repeated.
+  (def- grid-t ((m Media)) -> i64 (if (media-video m) (fxshr (fx+ (media-frames m) 1) 1) 1))
+  ;; Patches of one image or frame, in both window orders.
+  (def media-patches ((m Media)) -> int (* (grid-t m) (* (fx/ (media-ho m) 14) (fx/ (media-wo m) 14))))
+  (def- resized-p ((m Media)) -> bool (not (and (fx= (media-hi m) (media-ho m)) (fx= (media-wi m) (media-wo m)))))
+  (def- rgb-bytes ((m Media)) -> int (* (media-frames m) (* 3 (* (media-hi m) (media-wi m)))))
+
+  ;; Checks Qwen media against the engine's limits. Returns the total RGB bytes and patches, or why it is refused.
+  (def admit-qwen ((c VlmCfg) (ms (list Media)) (rgb i64) (patches i64)) -> (or Fault (pair i64 i64))
+    (if (null ms)
+        (cons rgb patches)
+        (let* ((m (car ms)) (ho (media-ho m)) (wo (media-wo m)) (r (+ rgb (rgb-bytes m)))
+               (p (+ patches (media-patches m))))
+          (cond ((or (fx<= (media-hi m) 0) (fx<= (media-wi m) 0) (fx<= (media-frames m) 0))
+                 (make-fault -1 0 "invalid media dim/kind"))
+                ((and (not (media-video m)) (not (fx= (media-frames m) 1)))
+                 (make-fault -1 0 "image t_frames must be 1"))
+                ((and (media-video m) (not (finite-pos (media-spgt m)))) (make-fault -1 0 "invalid video desc"))
+                ((or (fx< ho 28) (fx< wo 28) (not (fx= (fxmod ho 28) 0)) (not (fx= (fxmod wo 28) 0)))
+                 (make-fault -1 0 "invalid media geometry"))
+                ((or (fx> (fx/ ho 14) (vlmcfg-mgrid c)) (fx> (fx/ wo 14) (vlmcfg-mgrid c)))
+                 (make-fault -2 0 "grid exceeds max_grid_side"))
+                ((> r (vlmcfg-max-rgb c)) (make-fault -2 0 "RGB input exceeds max_input_rgb_bytes"))
+                ((and (resized-p m)
+                      (or (> (* (media-hi m) (* wo 3)) (vlmcfg-max-hz c)) (> (* ho (* wo 3)) (vlmcfg-max-rs c))))
+                 (make-fault -2 0 "resize scratch exceeded"))
+                ((> p (vlmcfg-mpatch c)) (make-fault -2 0 "patches > max"))
+                (t (admit-qwen c (cdr ms) (small r) (small p)))))))
+
+  ;; The same for SigLIP, which takes only single images resized to 384 x 384. Patches count images here.
+  (def admit-siglip ((c VlmCfg) (ms (list Media)) (rgb i64) (n i64)) -> (or Fault (pair i64 i64))
+    (if (null ms)
+      (cons rgb n)
+      (let* ((m (car ms)) (r (+ rgb (rgb-bytes m))))
+        (cond
+          ((or (media-video m) (not (fx= (media-frames m) 1)) (fx<= (media-hi m) 0) (fx<= (media-wi m) 0)
+               (not (fx= (media-ho m) 384)) (not (fx= (media-wo m) 384)))
+           (make-fault -1 0 "invalid SigLIP media desc"))
+          ((> r (vlmcfg-max-rgb c)) (make-fault -2 0 "RGB input exceeds max_input_rgb_bytes"))
+          ((and (resized-p m) (or (> (* (media-hi m) 1152) (vlmcfg-max-hz c)) (fx> 442368 (vlmcfg-max-rs c))))
+           (make-fault -2 0 "resize scratch exceeded"))
+          (t (admit-siglip c (cdr ms) (small r) (fx+ n 1)))))))
+
+  ;; One media item in the visual embedding: its merged grid and its span of vision tokens.
+  (struct VisEntry (video bool) (gt i64) (lh i64) (lw i64) (spgt f64) (off i64) (cnt i64))
+
+  ;; Window attention tables for a batch of media, as packed i32 words. win maps window order to raster order, rev is
+  ;; its inverse, pos holds each patch's row and column in window order, and cus and cuw are cumulative patch counts per
+  ;; frame and per window. tus and tuw list the 128-patch attention tiles of each.
+  (struct Navit
+    (win str) (rev str) (pos str) (cus str) (cuw str) (tus str) (tuw str) (frames i64) (windows i64) (max-frame i64)
+    (max-window i64) (frame-tiles i64) (window-tiles i64) (entries (list VisEntry)) (tokens i64))
+
+  ;; Tables under construction, newest first.
+  (struct Nv (win (list i64)) (pos (list i64)) (cus (list i64)) (cuw (list i64)) (mf i64) (mw i64))
+
+  ;; Appends the cells of one window in row order, with their four patches.
+  (def- nv-cells ((v Nv) (base i64) (lw i64) (r0 i64) (c0 i64) (r i64) (c i64) (wh i64) (ww i64)) -> Nv
+    (cond
+      ((fx>= r wh) v)
+      ((fx>= c ww) (nv-cells v base lw r0 c0 (fx+ r 1) 0 wh ww))
+      (t
+       (let* ((row (fx+ r0 r)) (col (fx+ c0 c)) (h (fx* 2 row)) (w (fx* 2 col)) (h1 (fx+ h 1)) (w1 (fx+ w 1))
+              (pos (cons w1 (cons h1 (cons w (cons h1 (cons w1 (cons h (cons w (cons h (nv-pos v)))))))))))
+         (nv-cells (make-nv (cons (fx+ base (fx+ (fx* row lw) col)) (nv-win v)) pos (nv-cus v) (nv-cuw v) (nv-mf v)
+                            (nv-mw v))
+                   base lw r0 c0 r (fx+ c 1) wh ww)))))
+  ;; Splits one frame into 4 x 4 windows of merged cells.
+  (def- nv-windows ((v Nv) (base i64) (lh i64) (lw i64) (r0 i64) (c0 i64)) -> Nv
+    (cond
+      ((fx>= r0 lh) v)
+      ((fx>= c0 lw) (nv-windows v base lh lw (fx+ r0 4) 0))
+      (t
+       (let* ((wh (min2 4 (fx- lh r0))) (ww (min2 4 (fx- lw c0))) (n (fx* 4 (fx* wh ww)))
+              (v (nv-cells v base lw r0 c0 0 0 wh ww)))
+         (nv-windows (make-nv (nv-win v) (nv-pos v) (nv-cus v) (cons (fx+ n (car (nv-cuw v))) (nv-cuw v)) (nv-mf v)
+                              (max2 n (nv-mw v)))
+                     base lh lw r0 (fx+ c0 4))))))
+  (def- nv-frames ((v Nv) (base i64) (n i64) (lh i64) (lw i64)) -> Nv
+    (if (fx= n 0)
+        v
+        (let* ((v (nv-windows v base lh lw 0 0)) (p (fx* 4 (fx* lh lw))))
+          (nv-frames (make-nv (nv-win v) (nv-pos v) (cons (fx+ p (car (nv-cus v))) (nv-cus v)) (nv-cuw v)
+                              (max2 p (nv-mf v)) (nv-mw v))
+                     (fx+ base (fx* lh lw)) (fx- n 1) lh lw))))
+  (def- nv-media ((ms (list Media)) (v Nv) (base i64) (acc (list VisEntry))) -> (pair Nv (list VisEntry))
+    (if (null ms)
+        (cons v (reverse acc))
+        (let* ((m (car ms)) (gt (grid-t m)) (lh (fx/ (media-ho m) 28)) (lw (fx/ (media-wo m) 28))
+               (n (fx* gt (fx* lh lw))))
+          (nv-media (cdr ms) (nv-frames v base gt lh lw) (fx+ base n)
+                    (cons (make-visentry (media-video m) gt lh lw (if (media-video m) (f32-round (media-spgt m)) 1.0)
+                                         base n)
+                          acc)))))
+
+  (def- tiles-of-seg ((s i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc (tiles-of-seg s (fx+ i 1) n (cons (fxor (fxshl s 16) i) acc))))
+  ;; Tiles of 128 patches as segment and index, from cumulative lengths.
+  (def- tile-map ((cu (list i64)) (s i64) (acc (list i64))) -> (list i64)
+    (if (or (null cu) (null (cdr cu)))
+      (reverse acc)
+      (tile-map (cdr cu) (fx+ s 1) (tiles-of-seg s 0 (fx/ (fx+ (fx- (cadr cu) (car cu)) 127) 128) acc))))
+  (def- invert ((win (list i64)) (i i64) (v !i32-vec)) -> !i32-vec
+    (if (null win) v (invert (cdr win) (fx+ i 1) (i32-vec-set v (car win) i))))
+
+  ;; Builds the window tables and manifest entries of admitted media.
+  (def navit-plan ((ms (list Media))) -> Navit
+    (let* ((r (nv-media ms (make-nv nil nil (list 0) (list 0) 0 0) 0 nil)) (v (car r)) (win (reverse (nv-win v)))
+           (m (length win)) (cus (reverse (nv-cus v))) (cuw (reverse (nv-cuw v))) (tus (tile-map cus 0 nil))
+           (tuw (tile-map cuw 0 nil)) ((inv !i32-vec) (i32-vec-make m 0)))
+      (make-navit (pack-i32 win) (bytes-from-tvec (invert win 0 inv) 0 m) (pack-i32 (reverse (nv-pos v))) (pack-i32 cus)
+                  (pack-i32 cuw) (pack-i32 tus) (pack-i32 tuw) (fx- (length cus) 1) (fx- (length cuw) 1) (nv-mf v)
+                  (nv-mw v)
+                  (length tus) (length tuw) (cdr r) m)))
+
+  ;;; ---- Rotary tables and multimodal positions ----
+
+  (def- rope-fill ((v !f32-vec) (inv (vec f64)) (p i64) (k i64) (np i64) (nk i64) (fk bool)) -> !f32-vec
+    (cond
+      ((fx>= p np) v)
+      ((fx>= k nk) (rope-fill v inv (fx+ p 1) 0 np nk fk))
+      (t
+       (let ((a (f64/ (f64 p) (at inv k))))
+         (rope-fill (f32-vec-set v (fx+ (fx* p nk) k) (if fk (mp/cos a) (mp/sin a))) inv p (fx+ k 1) np nk fk)))))
+  ;; Cosines then sines of p / theta^(2k/denom) for positions below np and nk frequencies, as f32 bytes.
+  (def rope-table ((np i64) (nk i64) (theta f64) (denom f64)) -> str
+    (let* ((inv (rope-denoms theta denom 0 nk nil))
+           (n (fx* np nk))
+           ((c !f32-vec) (f32-vec-make n 0.0))
+           ((s !f32-vec) (f32-vec-make n 0.0)))
+      (cat (bytes-from-tvec (rope-fill c inv 0 0 np nk t) 0 n) (bytes-from-tvec (rope-fill s inv 0 0 np nk nil) 0 n))))
+
+  ;; The same tables with angles p * (1 / theta^(2k/(2 nk))), the rounding the embedding models were trained against.
+  (def rope-table-inv ((np i64) (nk i64) (theta f64)) -> str
+    (let* ((inv (rope-inverses (rope-denoms theta (f64 (fx* 2 nk)) 0 nk nil) 0 nil))
+           (n (fx* np nk))
+           ((c !f32-vec) (f32-vec-make n 0.0))
+           ((s !f32-vec) (f32-vec-make n 0.0)))
+      (cat (bytes-from-tvec (rope-scale c inv 0 0 np nk t) 0 n)
+           (bytes-from-tvec (rope-scale s inv 0 0 np nk nil) 0 n))))
+  (def- rope-inverses ((d (vec f64)) (i i64) (acc (list f64))) -> (vec f64)
+    (if (fx>= i (len d)) (apply vec (reverse acc)) (rope-inverses d (fx+ i 1) (cons (f64/ 1.0 (at d i)) acc))))
+  (def- rope-scale ((v !f32-vec) (inv (vec f64)) (p i64) (k i64) (np i64) (nk i64) (fk bool)) -> !f32-vec
+    (cond
+      ((fx>= p np) v)
+      ((fx>= k nk) (rope-scale v inv (fx+ p 1) 0 np nk fk))
+      (t
+       (let ((a (f64* (f64 p) (at inv k))))
+         (rope-scale (f32-vec-set v (fx+ (fx* p nk) k) (if fk (mp/cos a) (mp/sin a))) inv p (fx+ k 1) np nk fk)))))
+
+  ;; One prompt: its tokens, its slice of the visual manifest, and the media the caller believes is there.
+  (struct PromptRow (toks (list i64)) (start i64) (count i64) (expected (? (list VisEntry))))
+
+  ;; Positions planned so far, newest first: temporal, row and column per token, (token, embedding) pairs to scatter,
+  ;; the next axis position, the largest used, and the token count.
+  (struct RopeState (t (list i64)) (h (list i64)) (w (list i64)) (scat (list i64)) (axis i64) (top i64) (n i64))
+  ;; Rope state as the first prompt row starts, empty.
+  (def rope-start () -> RopeState (make-ropestate nil nil nil nil 0 0 0))
+
+  (def- rope-text ((r RopeState) (n i64)) -> RopeState
+    (if (fx= n 0)
+      r
+      (let ((p (ropestate-axis r)))
+        (rope-text (make-ropestate (cons p (ropestate-t r)) (cons p (ropestate-h r)) (cons p (ropestate-w r))
+                                   (ropestate-scat r) (fx+ p 1) (max2 p (ropestate-top r)) (fx+ (ropestate-n r) 1))
+                   (fx- n 1)))))
+  ;; One temporal step of a vision run at position pt, scattering embeddings from e on.
+  (def- rope-grid ((r RopeState) (pt i64) (h i64) (w i64) (lh i64) (lw i64) (e i64)) -> RopeState
+    (cond
+      ((fx>= h lh) r)
+      ((fx>= w lw) (rope-grid r pt (fx+ h 1) 0 lh lw e))
+      (t
+       (let ((a (ropestate-axis r)))
+         (rope-grid (make-ropestate (cons pt (ropestate-t r)) (cons (fx+ a h) (ropestate-h r))
+                                    (cons (fx+ a w) (ropestate-w r))
+                                    (cons e (cons (ropestate-n r) (ropestate-scat r))) a (ropestate-top r)
+                                    (fx+ (ropestate-n r) 1))
+                    pt h (fx+ w 1) lh lw (fx+ e 1))))))
+  ;; All temporal steps. Video steps advance by the f32 product of the step and twice the seconds per grid step.
+  (def- rope-steps ((r RopeState) (v VisEntry) (i i64) (step-t f64) (room i64) (last i64)) -> (or Fault RopeState)
+    (if (fx>= i (visentry-gt v))
+      (let* ((a (ropestate-axis r)) (top (max2 last (fx+ a (fx- (max2 (visentry-lh v) (visentry-lw v)) 1)))))
+        (make-ropestate (ropestate-t r) (ropestate-h r) (ropestate-w r) (ropestate-scat r) (fx+ top 1)
+                        (max2 top (ropestate-top r)) (ropestate-n r)))
+      (let ((d (f32-round (f64* (f32-round (f64 i)) step-t))))
+        (if (not (and (not (f64< d 0.0)) (f64< d (f64 (fx+ room 1)))))
+          (make-fault -2 0 "video pos_t exceeds remaining RoPE budget")
+          (let ((pt (fx+ (ropestate-axis r) (f64->int d))) (cells (fx* (visentry-lh v) (visentry-lw v))))
+            (rope-steps (rope-grid r pt 0 0 (visentry-lh v) (visentry-lw v) (fx+ (visentry-off v) (fx* i cells)))
+                        v (fx+ i 1) step-t room pt))))))
+
+  (def- same-media ((a VisEntry) (b VisEntry)) -> bool
+    (and (eq (visentry-video a) (visentry-video b)) (fx= (visentry-gt a) (visentry-gt b))
+         (fx= (visentry-lh a) (visentry-lh b))
+         (fx= (visentry-lw a) (visentry-lw b))
+         (or (not (visentry-video a)) (fx= (f64->f32-bits (visentry-spgt a)) (f64->f32-bits (visentry-spgt b))))))
+
+  (def- rope-vision ((r RopeState) (v VisEntry) (video bool) (n i64) (tokens i64) (mrope i64)) -> (or Fault RopeState)
+    (let ((room (fx- (fx- mrope 1) (ropestate-axis r))))
+      (cond
+        ((not (and (eq (visentry-video v) video) (fx> (visentry-gt v) 0) (fx> (visentry-lh v) 0) (fx> (visentry-lw v) 0)
+                   (fx= (visentry-cnt v) n) (= n (* (visentry-gt v) (* (visentry-lh v) (visentry-lw v))))
+                   (fx>= (visentry-off v) 0) (fx<= n (fx- tokens (visentry-off v)))))
+         (make-fault -1 0 "modality run length/offset/kind mismatch"))
+        ((or (fx< room 0) (fx> (fx- (visentry-lh v) 1) room) (fx> (fx- (visentry-lw v) 1) room))
+         (make-fault -2 0 "vision M-RoPE exceeds max_rope_pos"))
+        ((and video (not (finite-pos (visentry-spgt v)))) (make-fault -1 0 "invalid video desc"))
+        (t (rope-steps r v 0 (if video (f32-round (f64* 2.0 (f32-round (visentry-spgt v)))) 1.0) room
+                       (ropestate-axis r))))))
+
+  (def- modality ((id i64) (img i64) (vid i64)) -> i64 (cond ((fx= id img) 1) ((fx= id vid) 2) (t 0)))
+  ;; Length of the leading run of tokens with modality m, and what follows it.
+  (def- run-of ((xs (list i64)) (m i64) (img i64) (vid i64) (n i64)) -> (pair i64 (list i64))
+    (if (or (null xs) (not (fx= (modality (car xs) img vid) m))) (cons n xs) (run-of (cdr xs) m img vid (fx+ n 1))))
+  (def- drop ((xs (list VisEntry)) (n i64)) -> (list VisEntry)
+    (if (or (null xs) (fx<= n 0)) xs (drop (cdr xs) (fx- n 1))))
+
+  (def- rope-runs
+    ((r RopeState) (toks (list i64)) (vis (list VisEntry)) (left i64) (ex (? (list VisEntry))) (check bool)
+     (img i64) (vid i64) (tokens i64) (mrope i64)) -> (or Fault RopeState)
+    (if (null toks)
+      (if (fx= left 0) r (make-fault -1 0 "unconsumed manifest entries in prompt"))
+      (let* ((m (modality (car toks) img vid)) (run (run-of toks m img vid 0)) (n (car run)))
+        (cond
+          ((fx= m 0)
+           (if (fx> n (fx- mrope (ropestate-axis r)))
+             (make-fault -2 0 "text M-RoPE exceeds max_rope_pos")
+             (rope-runs (rope-text r n) (cdr run) vis left ex check img vid tokens mrope)))
+          ((or (null vis) (fx<= left 0)) (make-fault -1 0 "extra modality run in prompt"))
+          ((and check (null ex)) (make-fault -1 0 "expected_media required for engine-encoded media rows"))
+          ((and check (not (same-media (car ex) (car vis)))) (make-fault -1 0 "expected_media descriptor mismatch"))
+          (t
+           (let ((s (rope-vision r (car vis) (fx= m 2) n tokens mrope)))
+             (if (fault-p s) s
+               (rope-runs s (cdr run) (cdr vis) (fx- left 1) (if (null ex) nil (cdr ex)) check img vid tokens
+                          mrope))))))))
+
+  ;; Plans one prompt after those in r. vis is the manifest and tokens its vision token count. check is set when the
+  ;; media came from this engine, so the caller must name what it expects. The row's next decode position is axis top +
+  ;; 1.
+  (def plan-row
+      ((r RopeState) (row PromptRow) (vis (list VisEntry)) (tokens i64) (check bool) (img i64) (vid i64) (mrope i64))
+      -> (or Fault RopeState)
+    (let ((nm (length vis)) (s (promptrow-start row)) (k (promptrow-count row)))
+      (if (or (fx< s 0) (fx< k 0) (and (not (null vis)) (or (fx> s nm) (fx> k (fx- nm s)))))
+          (make-fault -2 0 "media manifest slice out of bounds")
+          (rope-runs (make-ropestate (ropestate-t r) (ropestate-h r) (ropestate-w r) (ropestate-scat r) 0 0
+                                     (ropestate-n r))
+                     (promptrow-toks row) (drop vis s) k (promptrow-expected row) check img vid tokens mrope))))
+
+  ;;; ---- Decode control block ----
+
+  ;; One batch row as the decode kernels see it.
+  (struct CtrlRow (tok i64) (slen i64) (slots i64) (rpos i64) (fin i64) (seed int) (rstep int))
+  ;; Batch-wide decode state. The kernels read and advance it on the device, so its bytes follow their layout.
+  (struct Ctrl (rows (list CtrlRow)) (batch i64) (ignore-eos i64) (eos (list i64)) (pad i64) (temp f64) (top-p f64)
+    (cu (list i64)))
+  ;; Bytes of one row of the sampling control block.
+  (def ctrl-bytes () -> i64 536)
+
+  (def- pad-to ((xs (list i64)) (n i64)) -> (list i64)
+    (if (fx<= n 0) nil (cons (if (null xs) 0 (car xs)) (pad-to (if (null xs) nil (cdr xs)) (fx- n 1)))))
+  (def- col ((rows (list CtrlRow)) (f (fn (CtrlRow) i64)) (acc (list i64))) -> (list i64)
+    (if (null rows) (pad-to (reverse acc) 8) (col (cdr rows) f (cons (f (car rows)) acc))))
+  (def- col64 ((rows (list CtrlRow)) (f (fn (CtrlRow) int)) (n i64) (acc (list int))) -> str
+    (if (fx= n 0)
+      (pack-u64 (reverse acc))
+      (col64 (if (null rows) nil (cdr rows)) f (fx- n 1) (cons (if (null rows) 0 (f (car rows))) acc))))
+  ;; Packs a control block for the device.
+  (def encode-ctrl ((x Ctrl) (c VlmCfg)) -> str
+    (let ((rs (ctrl-rows x)))
+      (cat (pack-i32 (list (ctrl-batch x) 0 (ctrl-ignore-eos x) (length (ctrl-eos x))))
+           (pack-i32 (pad-to (ctrl-eos x) 8))
+           (pack-i32 (list (ctrl-pad x) (vlmcfg-mgen c) (vlmcfg-mpages c) (vlmcfg-vocab c)
+                           (f64->f32-bits (ctrl-temp x)) (f64->f32-bits (ctrl-top-p x))))
+           (pack-i32 (col rs ctrlrow-tok nil)) (pack-i32 (col rs ctrlrow-slen nil))
+           (pack-i32 (col rs ctrlrow-slots nil)) (pack-i32 (col rs ctrlrow-rpos nil))
+           (pack-i32 (col rs ctrlrow-fin nil)) (zeros 128) (col64 rs ctrlrow-seed 8 nil)
+           (col64 rs ctrlrow-rstep 8 nil) (pack-i32 (pad-to (ctrl-cu x) 9)) (zeros 12))))
+  ;; Row b of the control block the device returned; and its output length, row fault and prefill fault words.
+  (def ctrl-row ((s str) (b i64)) -> CtrlRow
+    (let ((o (fx* b 4)) (q (fx* b 8)))
+      (make-ctrlrow (i32-at s (fx+ 72 o)) (i32-at s (fx+ 104 o)) (i32-at s (fx+ 136 o)) (i32-at s (fx+ 168 o))
+                    (i32-at s (fx+ 200 o)) (bytes-u64-at s (fx+ 360 q)) (bytes-u64-at s (fx+ 424 q)))))
+  ;; Length of batch row b in the sampling control block.
+  (def ctrl-out-len ((s str) (b i64)) -> i64 (i32-at s (fx+ 232 (fx* b 4))))
+  ;; Status code of batch row b in the sampling control block.
+  (def ctrl-row-fault ((s str) (b i64)) -> i64 (i32-at s (fx+ 264 (fx* b 4))))
+  ;; Fault code of prefill batch row b in the sampling control block.
+  (def ctrl-prefill-fault ((s str) (b i64)) -> i64 (i32-at s (fx+ 328 (fx* b 4))))
+
+  ;;; ---- VLM programs ----
+
+  ;; A kernel launched one 256-thread block per row.
+  (def- rows-k ((name str) (n i64) (args (list KArg))) -> Cmd (Kern 'sm80 name (list n 1 1) (list 256 1 1) 0 args))
+
+  ;; Batch sizes GEMMs are padded to, so a few cached plans serve every prompt length.
+  (def- pad-rows ((m i64)) -> i64
+    (cond ((fx<= m 64) 64) ((fx<= m 128) 128) ((fx<= m 256) 256) ((fx<= m 512) 512) ((fx<= m 1024) 1024)
+      ((fx<= m 2048) 2048)
+      ((fx<= m 4096) 4096) (t m)))
+  (def- pad-batch ((m i64) (cap i64)) -> i64
+    (let ((p (cond ((fx<= m 1) 1) ((fx<= m 2) 2) ((fx<= m 4) 4) ((fx<= m 8) 8) (t 16))))
+      (if (and (fx<= m 16) (fx<= p cap)) p m)))
+
+  ;; c[m,n] = a[m,k] b^T into row crow of c. mp pads the batch, and drops to 0 (native kernel) when either operand has
+  ;; no room for the padding.
+  (def- mk-gemm
+    ((a int) (arow i64) (acap i64) (b int) (bias int) (c int) (crow i64) (ccap i64) (m i64) (mp i64) (n i64) (k i64)
+     (kind i64) (add i64)) -> Cmd
+    (Gemm (+ a (fx* (fx* arow k) 2)) b bias (+ c (fx* (fx* crow n) (if (fx= kind 1) 4 2))) m
+          (if (or (fx> mp (fx- acap arow)) (fx> mp (fx- ccap crow))) 0 mp)
+          (make-gemmkey (if (or (fx> mp (fx- acap arow)) (fx> mp (fx- ccap crow))) m mp) n k kind (if (= bias 0) 0 1)
+                        add)))
+  ;; A GEMM over live rows in chunks of at most cmax, padding the last chunk when pad is set.
+  (def- chunked
+    ((a int) (b int) (c int) (cap i64) (live i64) (n i64) (k i64) (cmax i64) (pad bool) (s i64) (acc (list Cmd)))
+    -> (list Cmd)
+    (if (fx>= s live)
+      (reverse acc)
+      (let* ((m (min2 cmax (fx- live s))) (mp (if (and pad (fx= (fx+ s m) live)) (pad-rows m) m)))
+        (chunked a b c cap live n k cmax pad (fx+ s cmax) (cons (mk-gemm a s cap b 0 c s cap m mp n k 0 0) acc)))))
+
+  (def- rms ((x int) (w int) (o int) (n i64) (h i64)) -> Cmd
+    (rows-k "k_vlm_rmsnorm" n (list (ArgP x) (ArgP w) (ArgP o) (ArgU n) (ArgU h) (ArgF 1.0e-6))))
+  (def- layernorm ((x int) (w int) (b int) (o int) (n i64) (h i64)) -> Cmd
+    (rows-k "k_vlm_layernorm" n (list (ArgP x) (ArgP w) (ArgP b) (ArgP o) (ArgU n) (ArgU h) (ArgF 1.0e-6))))
+  (def- add-res ((x int) (y int) (b int) (n i64) (h i64)) -> Cmd
+    (rows-k "k_vlm_add_bias_res" n (list (ArgP x) (ArgP y) (ArgP b) (ArgU n) (ArgU h))))
+  (def- add-bias ((x int) (b int) (n i64) (h i64)) -> Cmd
+    (rows-k "k_vlm_add_bias_inplace" n (list (ArgP x) (ArgP b) (ArgU n) (ArgU h))))
+  (def- gelu ((x int) (b int) (n i64) (h i64) (tanh i64)) -> Cmd
+    (rows-k "k_vlm_gelu_inplace" n (list (ArgP x) (ArgP b) (ArgU n) (ArgU h) (ArgU tanh))))
+  (def- swiglu ((gu int) (b int) (o int) (n i64) (i i64)) -> Cmd
+    (rows-k "k_vlm_swiglu" n (list (ArgP gu) (ArgP b) (ArgP o) (ArgU n) (ArgU i))))
+
+  ;; Two-pass bicubic resize of one frame, through the horizontal scratch image.
+  (def- bicubic ((src int) (hz int) (dst int) (m Media)) -> (list Cmd)
+    (let ((gx (fx/ (fx+ (media-wo m) 15) 16)) (hi (media-hi m)) (ho (media-ho m)) (wo (media-wo m)))
+      (list (Kern 'sm80 "k_vlm_bicubic_horiz_u8" (list gx (fx/ (fx+ hi 15) 16) 1) (list 16 16 1) 0
+                  (list (ArgP src) (ArgP hz) (ArgU hi) (ArgU (media-wi m)) (ArgU wo)))
+            (Kern 'sm80 "k_vlm_bicubic_vert_u8" (list gx (fx/ (fx+ ho 15) 16) 1) (list 16 16 1) 0
+                  (list (ArgP hz) (ArgP dst) (ArgU hi) (ArgU ho) (ArgU wo))))))
+
+  ;; Attention over variable-length segments, one tile of 128 queries per block. 128-wide heads use the sm_90 kernel
+  ;; when fa3 is set, falling back to sm_80 if its tensor maps cannot be encoded.
+  (def- attention
+    ((fa3 bool) (q int) (k int) (v int) (o int) (cu int) (nseq i64) (longest i64) (nh i64) (nkv i64) (dh i64)
+     (causal i64) (live i64) (tiles int) (ntiles i64)) -> (list Cmd)
+    (let* ((qt (fx/ (fx+ longest 127) 128)) (gx (if (= tiles 0) qt ntiles)) (kv (fx* nkv dh))
+           (scale (ArgF (inv-sqrt dh)))
+           (ampere (Kern 'sm80 (if (fx= dh 80) "k_vlm_flash_varlen_bf16_d80" "k_vlm_flash_varlen_bf16_d128")
+                         (list gx nh (if (= tiles 0) nseq 1)) (list 256 1 1) 0
+                         (list (ArgP q) (ArgP k) (ArgP v) (ArgP o) (ArgP cu) (ArgU nseq) (ArgU nh) (ArgU nkv) scale
+                               (ArgU causal) (ArgP tiles)))))
+      (cond
+        ((or (fx<= gx 0) (fx<= nseq 0)) nil)
+        ((and fa3 (fx= dh 128) (fx> live 0) (fx> qt 0))
+         (list (Alt (Kern 'sm90 "k_vlm_sm90_fa3_varlen_bf16_d128" (list qt nh nseq) (list 384 1 1) 65600
+                          (list (ArgT k live kv) (ArgT v live kv) (ArgP q) (ArgP v) (ArgP o) (ArgP cu) (ArgU nseq)
+                                (ArgU nh) (ArgU nkv) scale (ArgU causal)))
+                    ampere)))
+        (t (list ampere)))))
+
+  ;; Resizes and patchifies every frame of one media item, writing patches in window order.
+  (def- qwen-frames ((s Slab) (m Media) (e VisEntry) (rgb int) (f i64) (acc (list Cmd))) -> (pair (list Cmd) int)
+    (let ((w (slab-enc s)) (n (media-frames m)))
+      (if (fx>= f n)
+          (cons acc rgb)
+          (let* ((rs (resized-p m)) (src (if rs (region w "rs") rgb)) (gh (fx/ (media-ho m) 14))
+                 (gw (fx/ (media-wo m) 14))
+                 (both (or (not (media-video m)) (and (fx= (fx+ f 1) n) (fx= (fxand n 1) 1))))
+                 (k (rows-k "k_vlm_qwen_patchify_frame" (fx* gh gw)
+                            (list (ArgP src) (ArgP (region w "pat")) (ArgP (region (slab-at s) "rev_idx"))
+                                  (ArgU (media-ho m)) (ArgU (media-wo m)) (ArgU (visentry-off e))
+                                  (ArgU (if (media-video m) (fxshr f 1) 0)) (ArgU (if both 2 (fxand f 1)))))))
+            (qwen-frames s m e (+ rgb (fx* 3 (fx* (media-hi m) (media-wi m)))) (fx+ f 1)
+                         (cons k (if rs (rev-onto (bicubic rgb (region w "hz") src m) acc) acc)))))))
+  (def- qwen-patches ((s Slab) (ms (list Media)) (es (list VisEntry)) (rgb int) (acc (list Cmd))) -> (list Cmd)
+    (if (or (null ms) (null es))
+      (reverse acc)
+      (let ((r (qwen-frames s (car ms) (car es) rgb 0 acc))) (qwen-patches s (cdr ms) (cdr es) (cdr r) (car r)))))
+
+  ;; SwiGLU MLP in chunks of rows, so its scratch stays bounded. up and down are weights, ub the gate and up bias.
+  (def- mlp-chunks
+    ((xn int) (gu int) (act int) (o int) (cap i64) (live i64) (h i64) (i i64) (up int) (ub int) (down int)
+     (chunk i64) (s i64) (acc (list Cmd))) -> (list Cmd)
+    (if (fx>= s live)
+      (reverse acc)
+      (let* ((m (min2 chunk (fx- live s))) (mp (if (fx= (fx+ s m) live) (pad-rows m) m)))
+        (mlp-chunks xn gu act o cap live h i up ub down chunk (fx+ s chunk)
+                    (cons (mk-gemm act 0 chunk down 0 o s cap m mp h i 0 0)
+                          (cons (swiglu gu ub act m i)
+                                (cons (mk-gemm xn s cap up 0 gu 0 chunk m mp (fx* 2 i) h 0 0) acc)))))))
+
+  ;; Blocks 7, 15, 23 and 31 attend over whole frames; the rest attend within windows.
+  (def- qwen-block ((c VlmCfg) (s Slab) (v Navit) (fa3 bool) (l i64) (tiles int) (n i64)) -> (list Cmd)
+    (let* ((w (slab-enc s)) (k (at (slab-vit s) l)) (np (vlmcfg-mpatch c)) (h (vlmcfg-vh c)) (x (region w "x"))
+           (xn (region w "xn"))
+           (qkv (region w "qkv")) (q (region w "sq")) (st (fx* (fx+ np 128) (fx* h 2))) (ao (region w "ao"))
+           (full (fx= (fxand l 7) 7))
+           (a (slab-at s)))
+      (flat (list
+                  (list (rms x (at k 0) xn n h))
+                  (chunked xn (at k 1) qkv np n (fx* 3 h) h 4096 t 0 nil)
+                  (list (rows-k "k_vlm_vit_qkv_rope2d" n
+                                (list (ArgP qkv) (ArgP (at k 2)) (ArgP (region w "mh")) (ArgP (region a "rope2d"))
+                                      (ArgP q) (ArgP (+ q st))
+                                      (ArgP (+ q (fx* 2 st))) (ArgU n) (ArgU (vlmcfg-mgrid c)))))
+                  (if full
+                    (attention fa3 q (+ q st) (+ q (fx* 2 st)) ao (region a "cu_seq") (navit-frames v)
+                               (navit-max-frame v) 16 16
+                               80 0 0 tiles (navit-frame-tiles v))
+                    (attention fa3 q (+ q st) (+ q (fx* 2 st)) ao (region a "cu_win") (navit-windows v)
+                               (navit-max-window v) 16 16
+                               80 0 0 (+ tiles (fx* 4 (navit-frame-tiles v))) (navit-window-tiles v)))
+                  (chunked ao (at k 3) xn np n h h 4096 t 0 nil)
+                  (list (add-res x xn (at k 4) n h) (rms x (at k 5) xn n h))
+                  (mlp-chunks xn (region w "gu") (region w "act") ao np n h (vlmcfg-vintp c) (at k 6) (at k 7) (at k 8)
+                              4096 0 nil)
+                  (list (add-res x ao (at k 9) n h)))
+            nil)))
+  (def- qwen-blocks ((c VlmCfg) (s Slab) (v Navit) (fa3 bool) (l i64) (tiles int) (n i64) (acc (list (list Cmd)))) ->
+    (list Cmd)
+    (if (fx>= l (vlmcfg-vd c))
+      (flat (reverse acc) nil)
+      (qwen-blocks c s v fa3 (fx+ l 1) tiles n (cons (qwen-block c s v fa3 l tiles n) acc))))
+
+  ;; Encodes admitted media whose RGB starts at rgb and whose tables are staged. The result lands in vis_emb in raster
+  ;; order, with a count of non-finite rows in the control block.
+  (def qwen-encode-prog ((c VlmCfg) (s Slab) (v Navit) (ms (list Media)) (rgb int) (fa3 bool)) -> (list Cmd)
+    (let* ((w (slab-enc s)) (a (slab-at s)) (m (navit-tokens v)) (n (fx* 4 m)) (np (vlmcfg-mpatch c))
+           (mv (vlmcfg-mvis c)) (h (vlmcfg-vh c)) (hm (fx* 4 h)) (hl (vlmcfg-lh c)) (mp (pad-rows m))
+           (x (region w "x")) (xn (region w "xn")) (mh (region w "mh")) (vw (region w "vw")))
+      (flat (list (qwen-patches s ms (navit-entries v) rgb nil)
+                  (chunked (region w "pat") (region a "patch_vid") x np n h 1176 4096 t 0 nil)
+                  (qwen-blocks c s v fa3 0 (+ mh (fx* n 8)) n nil)
+                  (list (rms x (region a "m_ln") xn n h) (mk-gemm xn 0 mv (region a "m_w0") 0 mh 0 mv m mp hm hm 0 0)
+                        (gelu mh (region a "m_b0") m hm 0)
+                        (mk-gemm mh 0 mv (region a "m_w2") 0 vw 0 mv m mp hl hm 0 0)
+                        (add-bias vw (region a "m_b2") m hl)
+                        (rows-k "k_vlm_unpermute_to_persist" m
+                                (list (ArgP vw) (ArgP (region a "rev_idx")) (ArgP (region a "vis_emb"))
+                                      (ArgP (+ (region a "ctrl") 524)) (ArgU m) (ArgU hl)))))
+            nil)))
+
+  (def- siglip-patches ((s Slab) (ms (list Media)) (b i64) (rgb int) (acc (list Cmd))) -> (list Cmd)
+    (if (null ms)
+        (reverse acc)
+        (let* ((m (car ms)) (w (slab-enc s)) (rs (resized-p m)) (src (if rs (region w "rs") rgb))
+               (acc (if rs (rev-onto (bicubic rgb (region w "hz") src m) acc) acc)))
+          (siglip-patches s (cdr ms) (fx+ b 1) (+ rgb (fx* 3 (fx* (media-hi m) (media-wi m))))
+                          (cons (rows-k "k_vlm_siglip_patchify_img" 729
+                                        (list (ArgP src) (ArgP (region w "pat")) (ArgU b)))
+                                acc)))))
+  (def- siglip-blocks ((s Slab) (l i64) (b i64) (cap i64) (acc (list Cmd))) -> (list Cmd)
+    (if (fx>= l 27)
+      (reverse acc)
+      (let* ((w (slab-enc s)) (k (at (slab-vit s) l)) (n (fx* b 729)) (x (region w "x")) (xn (region w "xn"))
+             (qkv (region w "qkv")) (ao (region w "ao")) (mf (region w "mlp_full")))
+        (siglip-blocks s (fx+ l 1) b cap
+                       (rev-onto
+                                 (list (layernorm x (at k 0) (at k 1) xn n 1152)
+                                       (mk-gemm xn 0 cap (at k 2) (at k 3) qkv 0 cap n n 3456 1152 0 0)
+                                       (Kern 'sm80 "k_vlm_flash_siglip_direct_bf16" (list 6 16 b) (list 256 1 1) 0
+                                             (list (ArgP qkv) (ArgP ao) (ArgU b) (ArgF (inv-sqrt 72))))
+                                       (mk-gemm ao 0 cap (at k 4) (at k 5) x 0 cap n n 1152 1152 0 1)
+                                       (layernorm x (at k 6) (at k 7) xn n 1152)
+                                       (mk-gemm xn 0 cap (at k 8) 0 mf 0 cap n n 4304 1152 0 0)
+                                       (gelu mf (at k 9) n 4304 1)
+                                       (mk-gemm mf 0 cap (at k 10) (at k 11) x 0 cap n n 1152 4304 0 1))
+                                 acc)))))
+
+  ;; Encodes b images through the 27 blocks and the attention pooling head into sig_map; map_q holds the finiteness
+  ;; flag.
+  (def siglip-encode-prog ((c VlmCfg) (s Slab) (ms (list Media)) (rgb int)) -> (list Cmd)
+    (let* ((w (slab-enc s)) (a (slab-at s)) (b (length ms)) (n (fx* b 729)) (cap (vlmcfg-mpatch c))
+           (bm (vlmcfg-mbatch c)) (bp (pad-batch b bm)) (x (region w "x")) (xn (region w "xn"))
+           (k (region w "map_kv")) (v (+ k (fx* cap 2304))) (q (region w "map_q")) (ma (+ q 2560))
+           (mc (region w "mlp_chunk")) (mh (+ mc (fx* bm 2304))) (o (region a "sig_map")) (iw (region a "in_w"))
+           (ib (region a "in_b")))
+      (flat (list (siglip-patches s ms 0 rgb nil)
+                  (list (mk-gemm (region w "pat") 0 cap (region a "patch_w") 0 x 0 cap n n 1152 592 0 0)
+                        (rows-k "k_vlm_siglip_add_bias_pos" n
+                                (list (ArgP x) (ArgP (region a "patch_b")) (ArgP (region a "pos_emb")) (ArgU n)
+                                      (ArgU 1152))))
+                  (siglip-blocks s 0 b cap nil)
+                  (list (layernorm x (region a "post_ln_w") (region a "post_ln_b") xn n 1152)
+                        (rows-k "k_vlm_siglip_map_proj_q" 5
+                                (list (ArgP (region a "probe")) (ArgP iw) (ArgP ib) (ArgP q))))
+                  (chunked xn (+ iw 2654208) k cap n 1152 1152 2916 nil 0 nil) (list (add-bias k (+ ib 2304) n 1152))
+                  (chunked xn (+ iw 5308416) v cap n 1152 1152 2916 nil 0 nil)
+                  (list (add-bias v (+ ib 4608) n 1152)
+                        (Kern 'sm80 "k_vlm_siglip_map_attn" (list b 16 1) (list 128 1 1) 0
+                              (list (ArgP q) (ArgP k) (ArgP v) (ArgP ma) (ArgU b) (ArgF (inv-sqrt 72))))
+                        (mk-gemm ma 0 bm (region a "o_w") 0 o 0 bm b bp 1152 1152 0 0)
+                        (add-bias o (region a "o_b") b 1152)
+                        (layernorm o (region a "ln_w") (region a "ln_b") mc b 1152)
+                        (mk-gemm mc 0 bm (region a "fc1_w") 0 mh 0 bm b bp 4304 1152 0 0)
+                        (gelu mh (region a "fc1_b") b 4304 1)
+                        (mk-gemm mh 0 bm (region a "fc2_w") 0 ma 0 bm b bp 1152 4304 0 0)
+                        (add-res o ma (region a "fc2_b") b 1152) (Fill q 0 4)
+                        (rows-k "k_vlm_check_finite_bf16" (fx/ (fx+ (fx* b 1152) 255) 256)
+                                (list (ArgP o) (ArgU (fx* b 1152)) (ArgP q)))))
+            nil)))
+
+  ;; Checks n token ids at toks against the vocabulary on the device, flagging bad ones in the control block.
+  (def token-check-prog ((c VlmCfg) (s Slab) (n i64)) -> (list Cmd)
+    (let ((flag (+ (region (slab-at s) "ctrl") 528)))
+      (list (Fill flag 0 4)
+            (rows-k "k_vlm_validate_token_ids" (fx/ (fx+ n 255) 256)
+                    (list (ArgP (region (slab-at s) "pre_tok")) (ArgU n) (ArgU (vlmcfg-vocab c)) (ArgP flag))))))
+
+  (def- prefill-layer ((c VlmCfg) (s Slab) (fa3 bool) (l i64) (n i64) (b i64) (longest i64)) -> (list Cmd)
+    (let* ((w (slab-pre s)) (a (slab-at s)) (k (at (slab-llm s) l)) (cap (vlmcfg-mpre c)) (h (vlmcfg-lh c))
+           (kv (kv-dim c))
+           (nh (vlmcfg-lheads c)) (nkv (vlmcfg-lkv c)) (x (region w "x")) (xn (region w "xn")) (qkv (region w "qkv"))
+           (q (region w "qr")) (kc (region w "kc")) (vc (region w "vc")) (ao (region w "ao")) (ctl (region a "ctrl")))
+      (flat (list
+                  (list (rms x (at k 0) xn n h))
+                  (chunked xn (at k 1) qkv cap n (fx+ h (fx* 2 kv)) h 4096 t 0 nil)
+                  (list (rows-k "k_vlm_prefill_rope3d_kv" n
+                                (list (ArgP qkv) (ArgP (at k 2)) (ArgP (region a "pre_p3d")) (ArgP (region a "rope3d"))
+                                      (ArgP ctl)
+                                      (ArgP (region a "page_tab")) (ArgP q) (ArgP kc) (ArgP vc) (ArgP (region a "kv"))
+                                      (ArgP (+ ctl 328)) (ArgU n) (ArgU l)
+                                      (ArgU nh) (ArgU nkv) (ArgU (vlmcfg-mrope c)) (ArgU (vlmcfg-mpages c)) (ArgU b))))
+                  (attention fa3 q kc vc ao (+ ctl 488) b longest nh nkv 128 1 n 0 0)
+                  (chunked ao (at k 3) xn cap n h h 4096 t 0 nil)
+                  (list (add-res x xn 0 n h) (rms x (at k 4) xn n h))
+                  (mlp-chunks xn (region w "gu") (region w "act") ao cap n h (vlmcfg-lint c) (at k 5) 0 (at k 6) 2048 0
+                              nil)
+                  (list (add-res x ao 0 n h)))
+            nil)))
+  (def- prefill-layers ((c VlmCfg) (s Slab) (fa3 bool) (l i64) (n i64) (b i64) (longest i64) (acc (list (list Cmd)))) ->
+    (list Cmd)
+    (if (fx>= l (vlmcfg-ll c))
+      (flat (reverse acc) nil)
+      (prefill-layers c s fa3 (fx+ l 1) n b longest (cons (prefill-layer c s fa3 l n b longest) acc))))
+  ;; Final norm of each prompt's last token, packed to consecutive rows.
+  (def- last-norms ((s Slab) (h i64) (ends (list i64)) (b i64) (acc (list Cmd))) -> (list Cmd)
+    (if (null ends)
+      (reverse acc)
+      (last-norms s h (cdr ends) (fx+ b 1)
+                  (cons (rms (+ (region (slab-pre s) "x") (fx* (fx* (fx- (car ends) 1) h) 2))
+                             (region (slab-at s) "final_norm")
+                             (+ (region (slab-pre s) "xn") (fx* (fx* b h) 2)) 1 h)
+                        acc))))
+
+  (def- sample ((s Slab) (logits int) (b i64) (vocab i64) (prefill i64)) -> Cmd
+    (rows-k "k_vlm_sample_step" b
+            (list (ArgP logits) (ArgP (region (slab-at s) "ctrl")) (ArgP (region (slab-at s) "out_toks")) (ArgU b)
+                  (ArgU vocab) (ArgU prefill))))
+
+  ;; Prefills packed prompts whose cumulative ends are given, scattering pairs vision embeddings from vis, then samples
+  ;; each row's first token or only checks its logits.
+  (def prefill-prog
+      ((c VlmCfg) (s Slab) (ends (list i64)) (longest i64) (pairs i64) (vis int) (fa3 bool) (emit bool)) -> (list Cmd)
+    (let* ((w (slab-pre s)) (a (slab-at s)) (b (length ends)) (n (last-of ends 0)) (h (vlmcfg-lh c))
+           (v (vlmcfg-vocab c)) (x (region w "x")) (lg (region w "log")) (bm (vlmcfg-mbatch c)))
+      (flat (list (list (rows-k "k_vlm_embed_gather" n
+                                (list (ArgP (region a "pre_tok")) (ArgP (region a "embed")) (ArgP x) (ArgU n) (ArgU h)
+                                      (ArgU v)))
+                        (rows-k "k_vlm_vis_scatter" pairs
+                                (list (ArgP vis) (ArgP (region a "vis_scat")) (ArgP x) (ArgU pairs) (ArgU h))))
+                  (prefill-layers c s fa3 0 n b longest nil) (last-norms s h ends 0 nil)
+                  (list (mk-gemm (region w "xn") 0 (vlmcfg-mpre c) (region a "lm_head") 0 lg 0 bm b (pad-batch b bm) v
+                                 h 1 0)
+                        (if emit
+                            (sample s lg b v 1)
+                            (rows-k "k_vlm_check_logits_finite_fp32" b
+                                    (list (ArgP lg) (ArgP (region a "ctrl")) (ArgU b) (ArgU v))))))
+            nil)))
+  (def- last-of ((xs (list i64)) (v i64)) -> i64 (if (null xs) v (last-of (cdr xs) (car xs))))
+
+  (def- gemv ((x int) (w int) (y int) (b i64) (n i64) (k i64) (f32-out i64)) -> Cmd
+    (Kern 'sm80 "k_vlm_decode_gemv_bf16" (list (fx/ (fx+ n 7) 8) b 1) (list 256 1 1) 0
+          (list (ArgP x) (ArgP w) (ArgP 0) (ArgP y) (ArgU b) (ArgU n) (ArgU k) (ArgU f32-out))))
+  (def- gemv-res ((x int) (w int) (y int) (b i64) (n i64) (k i64)) -> Cmd
+    (Kern 'sm80 "k_vlm_decode_gemv_res_bf16" (list (fx/ (fx+ n 7) 8) b 1) (list 256 1 1) 0
+          (list (ArgP x) (ArgP w) (ArgP y) (ArgU b) (ArgU n) (ArgU k))))
+
+  (def- decode-layer ((c VlmCfg) (s Slab) (l i64) (b i64)) -> (list Cmd)
+    (let* ((w (slab-dec s)) (a (slab-at s)) (k (at (slab-llm s) l)) (h (vlmcfg-lh c)) (i (vlmcfg-lint c))
+           (nh (vlmcfg-lheads c)) (nkv (vlmcfg-lkv c)) (mp (vlmcfg-mpages c)) (x (region w "x")) (xn (region w "xn"))
+           (qkv (region w "qkv")) (so (region w "so")) (sl (region w "sl")) (ao (region w "ao"))
+           (act (region w "act")) (ctl (region a "ctrl")))
+      (list (rms x (at k 0) xn b h) (gemv xn (at k 1) qkv b (fx+ h (fx* 2 (kv-dim c))) h 0)
+            (rows-k "k_vlm_decode_rope3d_kv" b
+                    (list (ArgP qkv) (ArgP (at k 2)) (ArgP (region a "rope3d")) (ArgP ctl)
+                          (ArgP (region a "page_tab")) (ArgP xn) (ArgP (region a "kv")) (ArgU b) (ArgU l) (ArgU nh)
+                          (ArgU nkv) (ArgU (vlmcfg-mrope c)) (ArgU mp)))
+            (Kern 'sm80 "k_vlm_paged_gqa_split" (list 32 nkv b) (list 256 1 1) 0
+                  (list (ArgP xn) (ArgP (region a "kv")) (ArgP (region a "page_tab")) (ArgP ctl) (ArgP so) (ArgP sl)
+                        (ArgU b) (ArgU l) (ArgU nh) (ArgU nkv) (ArgU mp) (ArgF (inv-sqrt 128))))
+            (Kern 'sm80 "k_vlm_paged_gqa_merge" (list nh b 1) (list 128 1 1) 0
+                  (list (ArgP so) (ArgP sl) (ArgP ctl) (ArgP ao) (ArgU b) (ArgU nh)))
+            (gemv-res ao (at k 3) x b h h) (rms x (at k 4) xn b h)
+            (Kern 'sm80 "k_vlm_decode_gu_swiglu_bf16" (list (fx/ (fx+ i 7) 8) b 1) (list 256 1 1) 0
+                  (list (ArgP xn) (ArgP (at k 5)) (ArgP act) (ArgU b) (ArgU i) (ArgU h)))
+            (gemv-res act (at k 6) x b h i))))
+  (def- decode-layers ((c VlmCfg) (s Slab) (l i64) (b i64) (acc (list (list Cmd)))) -> (list Cmd)
+    (if (fx>= l (vlmcfg-ll c)) (flat (reverse acc) nil)
+      (decode-layers c s (fx+ l 1) b (cons (decode-layer c s l b) acc))))
+
+  ;; One decode step for a batch of b rows, captured into a graph and replayed once per token. Both samplers run; each
+  ;; acts only when the control block's temperature selects it.
+  (def decode-prog ((c VlmCfg) (s Slab) (b i64)) -> (list Cmd)
+    (let* ((w (slab-dec s)) (a (slab-at s)) (h (vlmcfg-lh c)) (v (vlmcfg-vocab c)) (x (region w "x"))
+           (xn (region w "xn")) (lg (region w "log")) (pv (region w "pv")) (ctl (region a "ctrl")) (pi (+ pv 2048))
+           (pb (+ pv 4096)))
+      (flat (list (list (rows-k "k_vlm_decode_embed" b
+                                (list (ArgP ctl) (ArgP (region a "embed")) (ArgP x) (ArgU b) (ArgU h))))
+                  (decode-layers c s 0 b nil)
+                  (list (rms x (region a "final_norm") xn b h) (gemv xn (region a "lm_head") lg b v h 1)
+                        (Kern 'sm80 "k_vlm_greedy_stage1" (list 64 b 1) (list 256 1 1) 0
+                              (list (ArgP lg) (ArgP ctl) (ArgP pv) (ArgP pi) (ArgP pb) (ArgU b) (ArgU v)))
+                        (Kern 'sm80 "k_vlm_greedy_stage2" (list b 1 1) (list 64 1 1) 0
+                              (list (ArgP pv) (ArgP pi) (ArgP pb) (ArgP ctl) (ArgP (region a "out_toks")) (ArgU b)))
+                        (sample s lg b v 0)
+                        (Kern 'sm80 "k_vlm_commit_row_verdict" (list 1 1 1) (list 32 1 1) 0
+                              (list (ArgP ctl) (ArgU b) (ArgU 1)))))
+            nil)))
+
+  ;; Packs the first r tokens of b rows to dst.
+  (def compact-prog ((c VlmCfg) (s Slab) (b i64) (r i64) (dst int)) -> (list Cmd)
+    (list (Kern 'sm80 "k_vlm_compact_out_tokens" (list (fx/ (fx+ r 255) 256) b 1) (list 256 1 1) 0
+                (list (ArgP (region (slab-at s) "out_toks")) (ArgP (region (slab-at s) "ctrl")) (ArgP dst) (ArgU b)
+                      (ArgU r) (ArgU (vlmcfg-mgen c))))))
+
+  ;;; ---- VLM checkpoint layout ----
+
+  ;; A checkpoint tensor and where it goes. cols is the row stride in elements when rows are zero-padded, else 0.
+  (struct Load (name str) (dst int) (shape (list i64)) (cols i64))
+
+  (def- ld ((p str) (n str) (dst int) (shape (list i64))) -> Load (make-load (cat p n) dst shape 0))
+
+  (def- qwen-vit-loads ((c VlmCfg) (s Slab) (l i64) (acc (list Load))) -> (list Load)
+    (if (fx>= l (vlmcfg-vd c))
+      acc
+      (let* ((k (at (slab-vit s) l)) (p (cat "visual.blocks." (str l) ".")) (h (vlmcfg-vh c)) (i (vlmcfg-vint c))
+             (ip (vlmcfg-vintp c)))
+        (qwen-vit-loads c s (fx+ l 1)
+                        (append (list (ld p "norm1.weight" (at k 0) (list h))
+                                      (ld p "attn.qkv.weight" (at k 1) (list (fx* 3 h) h))
+                                      (ld p "attn.qkv.bias" (at k 2) (list (fx* 3 h)))
+                                      (ld p "attn.proj.weight" (at k 3) (list h h))
+                                      (ld p "attn.proj.bias" (at k 4) (list h)) (ld p "norm2.weight" (at k 5) (list h))
+                                      (ld p "mlp.gate_proj.weight" (at k 6) (list i h))
+                                      (ld p "mlp.up_proj.weight" (+ (at k 6) (fx* (fx* ip h) 2)) (list i h))
+                                      (ld p "mlp.gate_proj.bias" (at k 7) (list i))
+                                      (ld p "mlp.up_proj.bias" (+ (at k 7) (fx* ip 2)) (list i))
+                                      (make-load (cat p "mlp.down_proj.weight") (at k 8) (list h i) ip)
+                                      (ld p "mlp.down_proj.bias" (at k 9) (list h)))
+                                acc)))))
+  (def- qwen-llm-loads ((c VlmCfg) (s Slab) (l i64) (acc (list Load))) -> (list Load)
+    (if (fx>= l (vlmcfg-ll c))
+      acc
+      (let* ((k (at (slab-llm s) l)) (p (cat "model.layers." (str l) ".")) (h (vlmcfg-lh c)) (i (vlmcfg-lint c))
+             (kv (kv-dim c))
+             (q (at k 1)) (b (at k 2)))
+        (qwen-llm-loads c s (fx+ l 1)
+                        (append (list (ld p "input_layernorm.weight" (at k 0) (list h))
+                                      (ld p "self_attn.q_proj.weight" q (list h h))
+                                      (ld p "self_attn.k_proj.weight" (+ q (fx* (fx* h h) 2)) (list kv h))
+                                      (ld p "self_attn.v_proj.weight" (+ q (fx* (fx* (fx+ h kv) h) 2)) (list kv h))
+                                      (ld p "self_attn.q_proj.bias" b (list h))
+                                      (ld p "self_attn.k_proj.bias" (+ b (fx* h 2)) (list kv))
+                                      (ld p "self_attn.v_proj.bias" (+ b (fx* (fx+ h kv) 2)) (list kv))
+                                      (ld p "self_attn.o_proj.weight" (at k 3) (list h h))
+                                      (ld p "post_attention_layernorm.weight" (at k 4) (list h))
+                                      (ld p "mlp.gate_proj.weight" (at k 5) (list i h))
+                                      (ld p "mlp.up_proj.weight" (+ (at k 5) (fx* (fx* i h) 2)) (list i h))
+                                      (ld p "mlp.down_proj.weight" (at k 6) (list h i)))
+                                acc)))))
+  (def- siglip-layer-loads ((s Slab) (l i64) (acc (list Load))) -> (list Load)
+    (if (fx>= l 27)
+      acc
+      (let* ((k (at (slab-vit s) l)) (p (cat "vision_model.encoder.layers." (str l) ".")) (h (list 1152))
+             (hh (list 1152 1152)))
+        (siglip-layer-loads s (fx+ l 1)
+                            (append (list (ld p "layer_norm1.weight" (at k 0) h) (ld p "layer_norm1.bias" (at k 1) h)
+                                          (ld p "self_attn.q_proj.weight" (at k 2) hh)
+                                          (ld p "self_attn.k_proj.weight" (+ (at k 2) 2654208) hh)
+                                          (ld p "self_attn.v_proj.weight" (+ (at k 2) 5308416) hh)
+                                          (ld p "self_attn.q_proj.bias" (at k 3) h)
+                                          (ld p "self_attn.k_proj.bias" (+ (at k 3) 2304) h)
+                                          (ld p "self_attn.v_proj.bias" (+ (at k 3) 4608) h)
+                                          (ld p "self_attn.out_proj.weight" (at k 4) hh)
+                                          (ld p "self_attn.out_proj.bias" (at k 5) h)
+                                          (ld p "layer_norm2.weight" (at k 6) h) (ld p "layer_norm2.bias" (at k 7) h)
+                                          (ld p "mlp.fc1.weight" (at k 8) (list 4304 1152))
+                                          (ld p "mlp.fc1.bias" (at k 9) (list 4304))
+                                          (ld p "mlp.fc2.weight" (at k 10) (list 1152 4304))
+                                          (ld p "mlp.fc2.bias" (at k 11) h))
+                                    acc)))))
+
+  ;; Every tensor a checkpoint must supply for the configuration.
+  (def vlm-loads ((c VlmCfg) (s Slab)) -> (list Load)
+    (let ((a (slab-at s)))
+      (if (fx= (vlmcfg-fam c) 1)
+        (let ((p "vision_model.") (h (list 1152)) (hh (list 1152 1152)))
+          (append (list (make-load "vision_model.embeddings.patch_embedding.weight" (region a "patch_w")
+                                   (list 1152 3 14 14) 592)
+                        (ld p "embeddings.patch_embedding.bias" (region a "patch_b") h)
+                        (ld p "embeddings.position_embedding.weight" (region a "pos_emb") (list 729 1152))
+                        (ld p "post_layernorm.weight" (region a "post_ln_w") h)
+                        (ld p "post_layernorm.bias" (region a "post_ln_b") h)
+                        (ld p "head.probe" (region a "probe") (list 1 1 1152))
+                        (ld p "head.attention.in_proj_weight" (region a "in_w") (list 3456 1152))
+                        (ld p "head.attention.in_proj_bias" (region a "in_b") (list 3456))
+                        (ld p "head.attention.out_proj.weight" (region a "o_w") hh)
+                        (ld p "head.attention.out_proj.bias" (region a "o_b") h)
+                        (ld p "head.layernorm.weight" (region a "ln_w") h)
+                        (ld p "head.layernorm.bias" (region a "ln_b") h)
+                        (ld p "head.mlp.fc1.weight" (region a "fc1_w") (list 4304 1152))
+                        (ld p "head.mlp.fc1.bias" (region a "fc1_b") (list 4304))
+                        (ld p "head.mlp.fc2.weight" (region a "fc2_w") (list 1152 4304))
+                        (ld p "head.mlp.fc2.bias" (region a "fc2_b") h))
+                  (siglip-layer-loads s 0 nil)))
+        (let* ((h (vlmcfg-vh c)) (m (fx* 4 h)) (l (vlmcfg-lh c)) (v (vlmcfg-vocab c)) (p "visual.")
+               (head (list (ld p "patch_embed.proj.weight" (region a "patch_vid") (list h 3 2 14 14))
+                           (ld p "merger.ln_q.weight" (region a "m_ln") (list h))
+                           (ld p "merger.mlp.0.weight" (region a "m_w0") (list m m))
+                           (ld p "merger.mlp.0.bias" (region a "m_b0") (list m))
+                           (ld p "merger.mlp.2.weight" (region a "m_w2") (list l m))
+                           (ld p "merger.mlp.2.bias" (region a "m_b2") (list l))
+                           (ld "" "model.embed_tokens.weight" (region a "embed") (list v l))
+                           (ld "" "model.norm.weight" (region a "final_norm") (list l))))
+               (tied (if (fx= (vlmcfg-tie c) 0) (list (ld "" "lm_head.weight" (region a "lm_head") (list v l))) nil)))
+          (append head tied (qwen-vit-loads c s 0 nil) (qwen-llm-loads c s 0 nil))))))
+
+  ;; Fills that zero the gate and up padding rows before their weights load.
+  (def vlm-pad-fills ((c VlmCfg) (s Slab) (l i64) (acc (list Cmd))) -> (list Cmd)
+    (if (or (fx= (vlmcfg-fam c) 1) (fx>= l (vlmcfg-vd c)))
+        acc
+        (let ((k (at (slab-vit s) l)) (ip (vlmcfg-vintp c)))
+          (vlm-pad-fills c s (fx+ l 1)
+                         (cons (Fill (at k 6) 0 (fx* (fx* 4 ip) (vlmcfg-vh c)))
+                               (cons (Fill (at k 7) 0 (fx* 4 ip)) acc)))))))
