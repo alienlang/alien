@@ -426,30 +426,72 @@
       (progn (print "[SKIP] test_games_web_static (JNI version script): Linux, ld.lld, readelf or cmake not found") t)
       (sh/with-temp-dir "ag-jni-vs-" (lambda ((wd str)) -> bool (run-jni-version-script ld re wd))))))
 
-;; Build and exercise the Android GL calls against a generated host header and the real batch planner.
+;; Replace `old` with `rep` in `txt`, failing loudly unless `old` occurs exactly once.
+(def- patch-gl3-once ((txt str) (old str) (rep str)) -> str
+  (let* ((i (string-find txt old 0))
+         (_1 (chk (fx>= i 0) (cat "generated gl3.h missing expected prototype: " old)))
+         (j (string-find txt old (fx+ i (len old))))
+         (_2 (chk (fx< j 0) (cat "generated gl3.h matched prototype more than once: " old))))
+    (cat (sub txt 0 i) rep (sub txt (fx+ i (len old)) (len txt)))))
+
+;; Tighten the compiler-generated `void *` pointer parameters in `gl3.h` to the exact GLES3 typed pointer signatures
+;; so wrong-pointer call mistakes in `alien_game_gles3.c` fail compilation under `-Werror`.
+(def- patch-gl3-header ((h0 str)) -> str
+  (let* ((h1 (patch-gl3-once h0 "void glShaderSource(uint32_t sh, int32_t cnt, void *src, void *lens);"
+                             "void glShaderSource(uint32_t sh, int32_t cnt, const char *const *src, const int32_t *lens);"))
+         (h2 (patch-gl3-once h1 "void glGetShaderiv(uint32_t sh, uint32_t pname, void *val);"
+                             "void glGetShaderiv(uint32_t sh, uint32_t pname, int32_t *val);"))
+         (h3 (patch-gl3-once h2 "void glGetProgramiv(uint32_t prog, uint32_t pname, void *val);"
+                             "void glGetProgramiv(uint32_t prog, uint32_t pname, int32_t *val);"))
+         (h4 (patch-gl3-once h3 "void glGenVertexArrays(int32_t cnt, void *arrs);"
+                             "void glGenVertexArrays(int32_t cnt, uint32_t *arrs);"))
+         (h5 (patch-gl3-once h4 "void glGenBuffers(int32_t cnt, void *bufs);"
+                             "void glGenBuffers(int32_t cnt, uint32_t *bufs);"))
+         (h6 (patch-gl3-once h5 "void glDeleteVertexArrays(int32_t cnt, void *arrs);"
+                             "void glDeleteVertexArrays(int32_t cnt, const uint32_t *arrs);"))
+         (h7 (patch-gl3-once h6 "void glDeleteBuffers(int32_t cnt, void *bufs);"
+                             "void glDeleteBuffers(int32_t cnt, const uint32_t *bufs);"))
+         (h8 (patch-gl3-once h7 "void glBufferData(uint32_t tgt, int64_t sz, void *data, uint32_t usage);"
+                             "void glBufferData(uint32_t tgt, int64_t sz, const void *data, uint32_t usage);"))
+         (h9 (patch-gl3-once h8 "void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint32_t norm, int32_t stride, void *pointer);"
+                             "void glVertexAttribPointer(uint32_t idx, int32_t sz, uint32_t ty, uint32_t norm, int32_t stride, const void *pointer);")))
+    (patch-gl3-once h9 "void glBufferSubData(uint32_t tgt, int64_t off, int64_t sz, void *data);"
+                    "void glBufferSubData(uint32_t tgt, int64_t off, int64_t sz, const void *data);")))
+
+;; Build and exercise the Android GL calls against compiler-emitted gl3.h prototypes and Pure-Alien GLES3 mocks.
 (def- run-gles3-draw ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((hdr-dir (sh/path-join wd "GLES3"))
+         (hdr-p (sh/path-join hdr-dir "gl3.h"))
          (ag-o (sh/path-join wd "ag_agdl_s.o"))
          (draw-o (sh/path-join wd "ag_gles3_draw_s.o"))
          (drv-o (sh/path-join wd "gles3_drv.o"))
          (bin (sh/path-join wd "test_android_gles3_draw"))
-         (hdr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/game/write_mock_gles3.aln") ""))
-         (_h (chk (fx= (at hdr 0) 0) (cat "GLES3 mock header generation failed: " (at hdr 2))))
          (_d (sh/mkdir-p hdr-dir))
-         (_w (write-file (sh/path-join hdr-dir "gl3.h") (at hdr 1)))
          (ag (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
                                 "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
          (draw (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
                                   "--emit-struct-defs" "--emit-header" (sh/path-join wd "ag_gles3_draw_s.h")
                                   "--file" "ext/game/native/ag_gles3_draw_s.aln" "--out-obj" draw-o) ""))
          (drv (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                 "--caps" "ffi,io" "--target" host-tgt
+                                 "--caps" "ffi,io" "--target" host-tgt "--emit-header" hdr-p
                                  "--file" "tests/game/test_android_gles3_draw_driver.aln" "--out-obj" drv-o) ""))
          (_o (chk (and (fx= (at ag 0) 0) (fx= (at draw 0) 0) (fx= (at drv 0) 0))
                   (cat "GLES3 test Alien objects failed: " (at ag 2) (at draw 2) (at drv 2))))
-         (link (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-D__ANDROID__"
-                                  (cat "-I" wd) drv-o ag-o draw-o "ext/game/android/jni/alien_game_gles3.c"
-                                  "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin) ""))
+         (_h (write-file hdr-p (patch-gl3-header (read-file hdr-p))))
+         (gl-defs (list "-DGLenum=uint32_t" "-DGLuint=uint32_t" "-DGLbitfield=uint32_t"
+                        "-DGLint=int32_t" "-DGLsizei=int32_t" "-DGLintptr=int64_t" "-DGLsizeiptr=int64_t"
+                        "-DGLboolean=uint8_t" "-DGLfloat=float"
+                        "-DGL_FALSE=0" "-DGL_TRUE=1" "-DGL_ONE=1" "-DGL_TRIANGLES=0x0004"
+                        "-DGL_DEPTH_BUFFER_BIT=0x0100" "-DGL_COLOR_BUFFER_BIT=0x4000" "-DGL_LEQUAL=0x0203"
+                        "-DGL_SRC_ALPHA=0x0302" "-DGL_ONE_MINUS_SRC_ALPHA=0x0303" "-DGL_DEPTH_TEST=0x0B71"
+                        "-DGL_BLEND=0x0BE2" "-DGL_FLOAT=0x1406" "-DGL_ARRAY_BUFFER=0x8892"
+                        "-DGL_STREAM_DRAW=0x88E0" "-DGL_FRAGMENT_SHADER=0x8B30" "-DGL_VERTEX_SHADER=0x8B31"
+                        "-DGL_COMPILE_STATUS=0x8B81" "-DGL_LINK_STATUS=0x8B82"))
+         (link (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-D__ANDROID__"
+                                          (cat "-I" wd))
+                                    gl-defs
+                                    (list drv-o ag-o draw-o "ext/game/android/jni/alien_game_gles3.c"
+                                          "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin)) ""))
          (_l (chk (fx= (at link 0) 0) (cat "GLES3 test link failed: " (at link 2))))
          (r (sh/exec-timeout 120 nil (list bin) "")))
     (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "[PASS] test_android_gles3_draw"))

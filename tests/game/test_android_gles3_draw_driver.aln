@@ -1,8 +1,9 @@
 ;;; Drive the Android GLES3 shim with synthetic counts and compare the recorded host GL calls.
+;;; All mock GLES3 entry points are implemented directly in Pure Alien and exported via `(export-c ...)`
+;;; so `--emit-header` supplies the host `<GLES3/gl3.h>` prototypes without any hand-written C mock code.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-state "jni_test_state" () -> c-ptr)
 (extern-c c-gl-size "ag_gles3_struct_size" () -> u64)
 (extern-c c-gl-init-cpu "ag_gles3_init_cpu" ((ren c-ptr)) -> i32)
@@ -11,7 +12,7 @@
 (extern-c c-gl-destroy "ag_gles3_destroy_gl" ((ren c-ptr)) -> void)
 (extern-c c-gl-destroy-cpu "ag_gles3_destroy_cpu" ((ren c-ptr)) -> void)
 
-;; Read one word from the recorder or packed call arguments.
+;; Read one word from the recorder.
 (def- wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
 
 ;; Store a recorder word and return it.
@@ -21,25 +22,116 @@
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_android_gles3_draw: " msg)) 1)))
 
-;; Append the packed native call, converting the upload's source pointer to a byte offset.
-;; Recorder layout is used words +0, vertex base +8, then 128 words of transcript at +16.
-(def mock-gl-emit ((args int) (n i64)) -> i64 !ffi
+;; Append a list of i64 words to the active recorder (layout: used +0, vertex base +8, 128 transcript words +16).
+(def- rec-write-words ((rec int) (off i64) (ws (list i64))) -> i64 !ffi
+  (if (null ws)
+    0
+    (progn
+      (wd! rec off (car ws))
+      (rec-write-words rec (fx+ off 8) (cdr ws)))))
+
+;; Record one mock GL call if a recorder is currently active in `jni_test_state() + 8`.
+(def- rec-push ((ws (list i64))) -> i64 !ffi
   (let ((rec (ffi-read-ptr (c-state) 8)))
     (if (= rec 0)
       0
       (let* ((used (wd rec 0))
-             (next (fx+ used n))
-             (slot (fx+ 16 (fx* used 8))))
+             (n (len ws))
+             (next (fx+ used n)))
         (if (fx<= next 128)
-          (progn
-            (c-memcpy (ffi-ptr-add rec slot) args (fx* n 8))
-            (if (fx= (wd args 0) (byte "U" 0))
-              (wd! rec (fx+ slot 32) (fx- (wd args 32) (wd rec 8)))
-              0))
+          (rec-write-words rec (fx+ 16 (fx* used 8)) ws)
           0)
         (wd! rec 0 next)))))
 
-(export-c "mock_gl_emit" mock-gl-emit ((args c-ptr) (n i64)) -> void)
+;; Pure-Alien mock GLES3 setup & teardown hooks (exported via export-c so --emit-header emits gl3.h prototypes).
+(def gl-create-shader ((ty i64)) -> i64 ty)
+(def gl-shader-source ((sh i64) (cnt i64) (src int) (lens int)) -> i64 0)
+(def gl-compile-shader ((sh i64)) -> i64 0)
+(def gl-get-shaderiv ((sh i64) (pname i64) (val int)) -> i64 !ffi (progn (ffi-write-i32 val 0 1) 0))
+(def gl-delete-shader ((sh i64)) -> i64 0)
+(def gl-create-program () -> i64 7)
+(def gl-attach-shader ((prog i64) (sh i64)) -> i64 0)
+(def gl-link-program ((prog i64)) -> i64 0)
+(def gl-get-programiv ((prog i64) (pname i64) (val int)) -> i64 !ffi (progn (ffi-write-i32 val 0 1) 0))
+(def gl-delete-program ((prog i64)) -> i64 0)
+(def gl-get-uniform-location ((prog i64) (name str)) -> i64
+  (cond ((equal name "uLightPos") 1) ((equal name "uLightCol") 2) ((equal name "uLightEn") 3) (t -1)))
+(def gl-gen-vertex-arrays ((cnt i64) (arrs int)) -> i64 !ffi (progn (ffi-write-i32 arrs 0 8) 0))
+(def gl-gen-buffers ((cnt i64) (bufs int)) -> i64 !ffi (progn (ffi-write-i32 bufs 0 9) 0))
+(def gl-delete-vertex-arrays ((cnt i64) (arrs int)) -> i64 0)
+(def gl-delete-buffers ((cnt i64) (bufs int)) -> i64 0)
+(def gl-buffer-data ((tgt i64) (sz i64) (data int) (usage i64)) -> i64 0)
+(def gl-enable-vertex-attrib-array ((idx i64)) -> i64 0)
+(def gl-vertex-attrib-pointer ((idx i64) (sz i64) (ty i64) (norm i64) (stride i64) (pointer int)) -> i64 0)
+
+;; Pure-Alien mock GLES3 draw-call recorders (IEEE-754 f32 bits via native f64->f32-bits).
+(def gl-viewport ((x i64) (y i64) (w i64) (h i64)) -> i64 !ffi (rec-push (list (byte "V" 0) x y w h)))
+(def gl-clear-color ((r f64) (g f64) (b f64) (a f64)) -> i64 !ffi
+  (rec-push (list (byte "C" 0) (f64->f32-bits r) (f64->f32-bits g) (f64->f32-bits b) (f64->f32-bits a))))
+(def gl-clear-depthf ((d f64)) -> i64 !ffi (rec-push (list (byte "Z" 0) (f64->f32-bits d))))
+(def gl-clear ((mask i64)) -> i64 !ffi (rec-push (list (byte "c" 0) mask)))
+(def gl-use-program ((prog i64)) -> i64 !ffi (rec-push (list (byte "P" 0) prog)))
+(def gl-bind-vertex-array ((arr i64)) -> i64 !ffi (rec-push (list (byte "A" 0) arr)))
+(def gl-bind-buffer ((tgt i64) (buf i64)) -> i64 !ffi (rec-push (list (byte "B" 0) tgt buf)))
+(def gl-enable ((cap i64)) -> i64 !ffi (rec-push (list (byte "+" 0) cap)))
+(def gl-disable ((cap i64)) -> i64 !ffi (rec-push (list (byte "-" 0) cap)))
+(def gl-depth-mask ((flag i64)) -> i64 !ffi (rec-push (list (byte "M" 0) (fxand flag 255))))
+(def gl-depth-func ((func i64)) -> i64 !ffi (rec-push (list (byte "F" 0) func)))
+(def gl-blend-func ((src i64) (dst i64)) -> i64 !ffi (rec-push (list (byte "f" 0) src dst)))
+(def gl-uniform1f ((loc i64) (a f64)) -> i64 !ffi (rec-push (list (byte "1" 0) loc (f64->f32-bits a))))
+(def gl-uniform2f ((loc i64) (a f64) (b f64)) -> i64 !ffi
+  (rec-push (list (byte "2" 0) loc (f64->f32-bits a) (f64->f32-bits b))))
+(def gl-uniform3f ((loc i64) (a f64) (b f64) (c f64)) -> i64 !ffi
+  (rec-push (list (byte "3" 0) loc (f64->f32-bits a) (f64->f32-bits b) (f64->f32-bits c))))
+(def gl-buffer-sub-data ((tgt i64) (off i64) (sz i64) (data int)) -> i64 !ffi
+  (let ((rec (ffi-read-ptr (c-state) 8)))
+    (if (= rec 0)
+      0
+      (let* ((used (wd rec 0))
+             (next (fx+ used 5)))
+        (if (fx<= next 128)
+          (progn
+            (ffi-write-ptr rec 1040 data)
+            (rec-push (list (byte "U" 0) tgt off sz (fx- (wd rec 1040) (wd rec 8)))))
+          (wd! rec 0 next))))))
+(def gl-draw-arrays ((mode i64) (first i64) (cnt i64)) -> i64 !ffi (rec-push (list (byte "D" 0) mode first cnt)))
+
+(export-c "glCreateShader" gl-create-shader ((ty u32)) -> u32)
+(export-c "glShaderSource" gl-shader-source ((sh u32) (cnt i32) (src c-ptr) (lens c-ptr)) -> void)
+(export-c "glCompileShader" gl-compile-shader ((sh u32)) -> void)
+(export-c "glGetShaderiv" gl-get-shaderiv ((sh u32) (pname u32) (val c-ptr)) -> void)
+(export-c "glDeleteShader" gl-delete-shader ((sh u32)) -> void)
+(export-c "glCreateProgram" gl-create-program () -> u32)
+(export-c "glAttachShader" gl-attach-shader ((prog u32) (sh u32)) -> void)
+(export-c "glLinkProgram" gl-link-program ((prog u32)) -> void)
+(export-c "glGetProgramiv" gl-get-programiv ((prog u32) (pname u32) (val c-ptr)) -> void)
+(export-c "glDeleteProgram" gl-delete-program ((prog u32)) -> void)
+(export-c "glGetUniformLocation" gl-get-uniform-location ((prog u32) (name c-str)) -> i32)
+(export-c "glGenVertexArrays" gl-gen-vertex-arrays ((cnt i32) (arrs c-ptr)) -> void)
+(export-c "glGenBuffers" gl-gen-buffers ((cnt i32) (bufs c-ptr)) -> void)
+(export-c "glDeleteVertexArrays" gl-delete-vertex-arrays ((cnt i32) (arrs c-ptr)) -> void)
+(export-c "glDeleteBuffers" gl-delete-buffers ((cnt i32) (bufs c-ptr)) -> void)
+(export-c "glBufferData" gl-buffer-data ((tgt u32) (sz i64) (data c-ptr) (usage u32)) -> void)
+(export-c "glEnableVertexAttribArray" gl-enable-vertex-attrib-array ((idx u32)) -> void)
+(export-c "glVertexAttribPointer" gl-vertex-attrib-pointer
+          ((idx u32) (sz i32) (ty u32) (norm u32) (stride i32) (pointer c-ptr)) -> void)
+(export-c "glViewport" gl-viewport ((x i32) (y i32) (w i32) (h i32)) -> void)
+(export-c "glClearColor" gl-clear-color ((r f32) (g f32) (b f32) (a f32)) -> void)
+(export-c "glClearDepthf" gl-clear-depthf ((d f32)) -> void)
+(export-c "glClear" gl-clear ((mask u32)) -> void)
+(export-c "glUseProgram" gl-use-program ((prog u32)) -> void)
+(export-c "glBindVertexArray" gl-bind-vertex-array ((arr u32)) -> void)
+(export-c "glBindBuffer" gl-bind-buffer ((tgt u32) (buf u32)) -> void)
+(export-c "glEnable" gl-enable ((cap u32)) -> void)
+(export-c "glDisable" gl-disable ((cap u32)) -> void)
+(export-c "glDepthMask" gl-depth-mask ((flag u32)) -> void)
+(export-c "glDepthFunc" gl-depth-func ((func u32)) -> void)
+(export-c "glBlendFunc" gl-blend-func ((src u32) (dst u32)) -> void)
+(export-c "glUniform1f" gl-uniform1f ((loc i32) (a f32)) -> void)
+(export-c "glUniform2f" gl-uniform2f ((loc i32) (a f32) (b f32)) -> void)
+(export-c "glUniform3f" gl-uniform3f ((loc i32) (a f32) (b f32) (c f32)) -> void)
+(export-c "glBufferSubData" gl-buffer-sub-data ((tgt u32) (off i64) (sz i64) (data c-ptr)) -> void)
+(export-c "glDrawArrays" gl-draw-arrays ((mode u32) (first i32) (cnt i32)) -> void)
 
 ;; Compare the mock GLES3 transcript word for word, including the end of the draw.
 (def- gl-record-matches ((tape int) (want (list i64)) (i i64) (n i64)) -> bool !ffi
@@ -85,7 +177,7 @@
   (ffi-write-i32 glh 16 1065353216) (ffi-write-i32 glh 20 1065353216)
   (ffi-write-i32 glh 24 1048576000) (ffi-write-i32 glh 28 1056964608)
   (ffi-write-i32 glh 32 1065353216)
-  (let ((rec (c-calloc 130 8))
+  (let ((rec (c-calloc 131 8))
         (depth (gl-depth-events))
         (alpha (gl-blend-events 771 1376256 616 22))
         (add (gl-blend-events 1 2752512 924 33)))
