@@ -6,7 +6,8 @@
 (import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root))
 (import sh :as sh)
 (import str :as s)
-(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd c-cmd plant-once all-p bad))
+(import bridges.c_header_layout :as layout)
+(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd plant! plant-once all-p bad))
 
 ;; Captures build failures distinctly from a rejected mutant.
 (def- command-ok ((cmd (list str))) -> bool (!io !exec)
@@ -99,7 +100,7 @@
           (bad (cat "[FAIL] nonunique mutation site: " (car m)))))) xs))
 
 ;; Audit both Linux targets and execute differential and mutation cases on the host.
-(def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((leaf (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln"))
          (shim (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (driver (sh/path-join root "tests/audio_rt/bridges/aaudio_duplex_leaf_driver.aln"))
@@ -108,6 +109,8 @@
          (a64 (compile-aa-duplex-leaf root dir "aarch64-linux" leaf "a64"))
          (obj (if (equal host "x86-64-linux") x64 a64))
          (src (read-file leaf))
+         ;; Use PATH lookup so omitting readelf skips only the DWARF checks.
+         (have-readelf (not (null (find-tool "readelf"))))
          (plain (if (one-cpu) nil (plain-mutants))))
     (if (and (not (null x64)) (not (null a64)) (not (null obj))
              (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "--emit-leaf-sigs" "-O2" "--verify-ir")
@@ -116,72 +119,159 @@
                                      host driver (sh/path-join dir "driver.o")))
              (command-ok (driver-cmd root (list "-O2" "--lib" "--lib-prefix" "aar_" "--strict-types" "--verify-ir" "--caps" "ffi")
                                      host race (sh/path-join dir "race.o")))
-             (check-layout root dir host cc leaf)
+             (check-layout root dir host cc leaf have-readelf)
              (check-run cc dir obj "" "")
              (check-mutants root dir host cc src "" (mutants))
              (check-mutants root dir host cc src "4096 cases matched\n" plain))
-      (progn (print (cat "[OK] strict IR and object checks on x86-64 and AArch64, "
+      (progn (print (cat (if (and have-readelf (not (null plain))) "[PASS]" "[PASS-WITH-SKIPS]")
+                         " aaudio_duplex_leaf_s_test: strict IR and object checks on x86-64 and AArch64, "
                          (str (fx+ (len (mutants)) (len plain))) " mutation kills")) 0)
       1)))
 
-;; Static assertions that hold the leaf's named layouts to the real C structs, field by field.
-(def- layout-source () -> str
-  (cat
-    "#include \"android/adsp_aaudio_duplex.h\"\n"
-    "#include <adsp_aaudio_duplex_layout.h>\n"
-    "#define SAME(L, S, f) _Static_assert(offsetof(L, f) == offsetof(struct S, f) && \\\n"
-    "  sizeof(((L *)0)->f) == sizeof(((struct S *)0)->f), #L \".\" #f);\n"
-    "#define SIZE(L, S) _Static_assert(sizeof(L) == sizeof(struct S), #L);\n"
-    "#define ST(f) SAME(shim_stats, adsp_shim_stats, f)\n"
-    "#define AC(f) SAME(duplex_account, adsp_aa_duplex_account, f)\n"
-    "#define IO(f) SAME(input_ops, adsp_aa_input_ops, f)\n"
-    "#define CX(f) SAME(duplex_ctx, adsp_aa_duplex_ctx, f)\n"
-    "#define PO(f) SAME(pair_ops, adsp_aa_duplex_pair_ops, f)\n"
-    "#define MG(f) SAME(duplex_manager, adsp_aa_duplex_manager, f)\n"
-    "#define BUF(i, f) _Static_assert(offsetof(duplex_ctx, scratch) + 8 * (i) == offsetof(struct adsp_aa_duplex_ctx, f), #f);\n"
-    "SIZE(gate_words, adsp_gate) SIZE(kernel_vtable, adsp_kernel_vtable) SIZE(shim_stats, adsp_shim_stats)\n"
-    "SIZE(duplex_account, adsp_aa_duplex_account) SIZE(input_ops, adsp_aa_input_ops) SIZE(duplex_ctx, adsp_aa_duplex_ctx)\n"
-    "SIZE(pair_ops, adsp_aa_duplex_pair_ops) SIZE(duplex_manager, adsp_aa_duplex_manager)\n"
-    "ST(callbacks_admitted) ST(callbacks_rejected_unready) ST(callbacks_rejected_closed) ST(callbacks_rejected_held)\n"
-    "ST(callbacks_oversized) ST(callbacks_bad_buffers) ST(chunk_errors) ST(ts_discontinuities) ST(gap_frames_marked)\n"
-    "ST(frames_rendered) ST(restarts) ST(min_callback_frames) ST(max_callback_frames)\n"
-    "AC(handoff_frames) AC(kernel_attempted_frames) AC(kernel_ok_frames) AC(speaker_frames) AC(zero_filled_frames)\n"
-    "AC(repeated_frames) AC(dropped_frames) AC(discarded_resync_frames) AC(resync_events) AC(xrun_delta_sum)\n"
-    "AC(far_end_underflows) AC(send_drops) AC(xrun_probe_result) AC(capture_read_errors)\n"
-    "IO(user) IO(read_nonblocking) IO(get_xrun_count) IO(get_frames_read)\n"
-    "CX(gate) CX(teardown_req) CX(h_max) CX(cap_chans) CX(far_chans) CX(spk_chans) CX(send_chans) CX(input_capacity)\n"
-    "CX(fifo_low_water) CX(fifo_high_water) CX(vt) CX(slab) CX(max_frames) CX(sample_rate) CX(in_stream) CX(in_ops)\n"
-    "CX(cap_fifo) CX(far_fifo) CX(send_fifo) CX(last_xrun_count) CX(have_xrun_baseline) CX(pending_next_gap)\n"
-    "CX(has_last_cap_fr) CX(stats) CX(acct) CX(test_hook) CX(test_hook_user)\n"
-    "BUF(0, read_ilv_buf) BUF(1, cap_ilv_buf) BUF(2, cap_buf) BUF(3, far_ilv_buf) BUF(4, far_buf) BUF(5, val_buf)\n"
-    "BUF(6, spk_buf) BUF(7, send_buf) BUF(8, send_ilv_buf) BUF(9, last_cap_fr)\n"
-    "PO(user) PO(open_pair) PO(start_pair) PO(stop_and_close_stream)\n"
-    "MG(ops) MG(in_ops) MG(prod_gate) MG(stats) MG(acct) MG(active_ctx) MG(active_ctx_owned) MG(active_in_stream)\n"
-    "MG(active_out_stream) MG(slab) MG(slab_bytes) MG(restart_count) MG(failed_fatal)\n"
-    "/* The shared shim leaf still uses these raw offsets. */\n"
-    "#define RAW(S, f, n) _Static_assert(offsetof(struct S, f) == (n), \"shim \" #S \".\" #f);\n"
-    "RAW(adsp_aa_duplex_ctx, teardown_req, 12) RAW(adsp_aa_duplex_ctx, h_max, 16)\n"
-    "RAW(adsp_aa_duplex_ctx, cap_chans, 20) RAW(adsp_aa_duplex_ctx, far_chans, 24)\n"
-    "RAW(adsp_aa_duplex_ctx, spk_chans, 28) RAW(adsp_aa_duplex_ctx, send_chans, 32)\n"
-    "RAW(adsp_aa_duplex_ctx, input_capacity, 36) RAW(adsp_aa_duplex_ctx, fifo_low_water, 40)\n"
-    "RAW(adsp_aa_duplex_ctx, fifo_high_water, 44) RAW(adsp_aa_duplex_ctx, vt, 48)\n"
-    "RAW(adsp_aa_duplex_ctx, slab, 192) RAW(adsp_aa_duplex_ctx, max_frames, 200)\n"
-    "RAW(adsp_aa_duplex_ctx, sample_rate, 204) RAW(adsp_aa_duplex_ctx, in_stream, 208)\n"
-    "RAW(adsp_aa_duplex_ctx, in_ops, 216) RAW(adsp_aa_duplex_ctx, cap_fifo, 248)\n"
-    "RAW(adsp_aa_duplex_ctx, far_fifo, 256) RAW(adsp_aa_duplex_ctx, send_fifo, 264)\n"
-    "RAW(adsp_aa_duplex_ctx, cap_buf, 288) RAW(adsp_aa_duplex_ctx, far_buf, 304)\n"
-    "RAW(adsp_aa_duplex_ctx, val_buf, 312) RAW(adsp_aa_duplex_ctx, spk_buf, 320)\n"
-    "RAW(adsp_aa_duplex_ctx, send_buf, 328) RAW(adsp_aa_duplex_ctx, stats, 368)\n"
-    "RAW(adsp_aa_duplex_ctx, acct, 376) RAW(adsp_aa_duplex_account, zero_filled_frames, 32)\n"))
+(type layout-pair (tuple str str (list str)))
 
-;; Emit the layouts as C types beside the shipped header and compile the assertions.
-(def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str)) -> bool (!io !fs !exec)
-  (write-file (sh/path-join dir "layout.c") (layout-source))
-  (and (command-ok (alien-s-cmd root (list "--hidden" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
-                                (list "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h"))))
-       (command-ok (c-cmd cc (list "-fsyntax-only" "-I" (sh/path-join root "ext/audio_rt") "-I" dir
-                                   (sh/path-join dir "layout.c"))))
-       (progn (print "[OK] duplex leaf layouts match the C structs") t)))
+;; Each pair compares sizes and the listed fields' offsets and storage widths.
+(def- layout-pairs () -> (list layout-pair)
+  (list (vec "gate_words" "adsp_gate" nil)
+        (vec "kernel_vtable" "adsp_kernel_vtable" nil)
+        (vec "shim_stats" "adsp_shim_stats"
+             '("callbacks_admitted" "callbacks_rejected_unready" "callbacks_rejected_closed"
+               "callbacks_rejected_held" "callbacks_oversized" "callbacks_bad_buffers" "chunk_errors"
+               "ts_discontinuities" "gap_frames_marked" "frames_rendered" "restarts"
+               "min_callback_frames" "max_callback_frames"))
+        (vec "duplex_account" "adsp_aa_duplex_account"
+             '("handoff_frames" "kernel_attempted_frames" "kernel_ok_frames" "speaker_frames"
+               "zero_filled_frames" "repeated_frames" "dropped_frames" "discarded_resync_frames"
+               "resync_events" "xrun_delta_sum" "far_end_underflows" "send_drops" "xrun_probe_result"
+               "capture_read_errors"))
+        (vec "input_ops" "adsp_aa_input_ops" '("user" "read_nonblocking" "get_xrun_count" "get_frames_read"))
+        (vec "duplex_ctx" "adsp_aa_duplex_ctx"
+             '("gate" "teardown_req" "h_max" "cap_chans" "far_chans" "spk_chans" "send_chans" "input_capacity"
+               "fifo_low_water" "fifo_high_water" "vt" "slab" "max_frames" "sample_rate" "in_stream" "in_ops"
+               "cap_fifo" "far_fifo" "send_fifo" "last_xrun_count" "have_xrun_baseline" "pending_next_gap"
+               "has_last_cap_fr" "stats" "acct" "test_hook" "test_hook_user"))
+        (vec "pair_ops" "adsp_aa_duplex_pair_ops" '("user" "open_pair" "start_pair" "stop_and_close_stream"))
+        (vec "duplex_manager" "adsp_aa_duplex_manager"
+             '("ops" "in_ops" "prod_gate" "stats" "acct" "active_ctx" "active_ctx_owned" "active_in_stream"
+               "active_out_stream" "slab" "slab_bytes" "restart_count" "failed_fatal"))))
+
+;; The shared shim leaf uses these raw offsets independently of the named leaf layouts.
+(def- raw-ctx-offsets () -> (list (pair str i64))
+  (list (cons "teardown_req" 12) (cons "h_max" 16) (cons "cap_chans" 20) (cons "far_chans" 24)
+        (cons "spk_chans" 28) (cons "send_chans" 32) (cons "input_capacity" 36)
+        (cons "fifo_low_water" 40) (cons "fifo_high_water" 44) (cons "vt" 48) (cons "slab" 192)
+        (cons "max_frames" 200) (cons "sample_rate" 204) (cons "in_stream" 208) (cons "in_ops" 216)
+        (cons "cap_fifo" 248) (cons "far_fifo" 256) (cons "send_fifo" 264) (cons "cap_buf" 288)
+        (cons "far_buf" 304) (cons "val_buf" 312) (cons "spk_buf" 320) (cons "send_buf" 328)
+        (cons "stats" 368) (cons "acct" 376)))
+
+;; Index the decoded fields once per record. Never accept a bit-field as an ordinary member.
+(def- field-index ((fields (list any)) (index (map str any))) -> (map str any)
+  (if (null fields) index
+    (let ((f (car fields)))
+      (field-index (cdr fields)
+        (if (null (layout/field-bit-range f)) (put index (layout/field-path f) f) index)))))
+
+;; A layout assertion cannot succeed if the field is missing or is a bit-field.
+(def- ordinary-field ((index (map str any)) (name str) (path str)) -> any
+  (or (map-get-or index path nil) (error (cat "missing ordinary field " name "." path))))
+
+;; Recover byte width from normalized DWARF types, not C spelling equality: Alien-S uses
+;; opaque pointers and unsigned words for some native typed pointers and signed words.
+(def- field-width ((obj any) (defs (map str str)) (ty str)) -> int
+  (let ((word (cond ((s/starts-with ty "unsigned ") (sub ty 9 (len ty)))
+                    ((s/starts-with ty "signed ") (sub ty 7 (len ty)))
+                    (t ty))))
+    (cond ((or (s/starts-with ty "const ") (s/starts-with ty "volatile ") (s/starts-with ty "_Atomic "))
+           (field-width obj defs (sub ty (fx+ (s/index-of ty " ") 1) (len ty))))
+          ((and (s/contains ty "*") (not (s/contains ty "["))) (layout/define-int defs "__SIZEOF_POINTER__"))
+          ((or (s/starts-with ty "struct ") (s/starts-with ty "union "))
+           (layout/struct-size (layout/record-layout obj ty)))
+          ((equal word "char") 1)
+          (t (let ((suffix (case word ("short" "SHORT") ("int" "INT") ("long" "LONG")
+                                  ("long long" "LONG_LONG") ("float" "FLOAT") ("double" "DOUBLE") (t ""))))
+               (if (equal suffix "") (error (cat "unsupported duplex field type " ty))
+                 (layout/define-int defs (cat "__SIZEOF_" suffix "__"))))))))
+
+;; Name the exact rejected fact so a negative control cannot pass on a tool error.
+(def- same-value ((label str) (expected int) (actual int)) -> bool
+  (or (= expected actual) (error (cat label " expected " (str expected) ", got " (str actual)))))
+
+;; Keep both offset and sizeof(field) parity for every shared member, regardless of signedness.
+(def- check-pair ((obj any) (defs (map str str)) (pin layout-pair)) -> bool
+  (let* ((leaf (at pin 0)) (native (at pin 1))
+         (l (layout/record-layout obj leaf)) (r (layout/record-layout obj native))
+         (lf (field-index (layout/struct-fields l) (map))) (rf (field-index (layout/struct-fields r) (map))))
+    (and (same-value (cat "size of " native) (layout/struct-size l) (layout/struct-size r))
+         (all-p (lambda ((path str)) -> bool
+                  (let* ((a (ordinary-field lf leaf path)) (b (ordinary-field rf native path))
+                         (label (cat native "." path)))
+                    (and (same-value (cat "offset of " label) (layout/field-byte-offset a) (layout/field-byte-offset b))
+                         (same-value (cat "field width of " label)
+                                     (field-width obj defs (layout/field-type a))
+                                     (field-width obj defs (layout/field-type b)))))) (at pin 2)))))
+
+;; Map the ten Alien-S scratch slots to separate C fields in their original order.
+(def- check-buffers ((obj any) (names (list str)) (off i64)) -> bool
+  (or (null names)
+      (and (layout/assert-field-offset obj "adsp_aa_duplex_ctx" (car names) off)
+           (check-buffers obj (cdr names) (fx+ off 8)))))
+
+;; Cross-check named layouts, scratch slots and the raw shared-shim offsets.
+(def- check-layout-facts ((obj any) (defs (map str str))) -> bool
+  (and (all-p (lambda ((pin layout-pair)) -> bool (check-pair obj defs pin)) (layout-pairs))
+       (let* ((ctx (layout/record-layout obj "duplex_ctx"))
+              (scratch (ordinary-field (field-index (layout/struct-fields ctx) (map)) "duplex_ctx" "scratch")))
+         (check-buffers obj '("read_ilv_buf" "cap_ilv_buf" "cap_buf" "far_ilv_buf" "far_buf" "val_buf"
+                              "spk_buf" "send_buf" "send_ilv_buf" "last_cap_fr") (layout/field-byte-offset scratch)))
+       (all-p (lambda ((pin (pair str i64))) -> bool
+                (layout/assert-field-offset obj "adsp_aa_duplex_ctx" (car pin) (cdr pin))) (raw-ctx-offsets))
+       (layout/assert-field-offset obj "adsp_aa_duplex_account" "zero_filled_frames" 32)))
+
+;; Retain unused debug types in the header-only object, not in the separate macro-only preprocessing step.
+(def- compile-layout-object ((cc str) (src str) (obj str) (flags (list str))) -> str !exec
+  (layout/compile-object cc src obj
+    (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-fno-eliminate-unused-debug-types") flags)))
+
+;; Change only the private header copy; every mutant must compile and reach its specific assertion.
+(def- kill-layout-faults ((cc str) (src str) (obj str) (flags (list str)) (include-dir str) (dir str))
+    -> bool (!fs !fs-ro !exec !io !try)
+  (let* ((name "adsp_aaudio_duplex.h") (original (read-file (sh/path-join include-dir name)))
+         (mutant (sh/path-join dir name)))
+    (all-p (lambda ((row (tuple str str str))) -> bool
+             (let ((diagnostic (at row 2)))
+               (write-file mutant (plant! (cat "nonunique layout mutation for " diagnostic) original (at row 0) (at row 1)))
+               (let* ((data (layout/read-layouts (compile-layout-object cc src obj flags)))
+                      (defs (layout/read-defines cc src "" flags))
+                      (r (xa-try (lambda () (check-layout-facts data defs)))))
+                 (if (and (eq (at r 0) 'err) (s/contains (str (at r 1)) diagnostic))
+                   (progn (print (cat "[KILLED] " diagnostic)) t)
+                   (bad (cat "[FAIL] layout mutation did not yield " diagnostic ": " (str r)))))))
+           (list (vec "int failed_fatal;\n}" "int failed_fatal;\n  uint64_t padding;\n}"
+                      "size of adsp_aa_duplex_manager expected 336, got 344")
+                 (vec "int32_t  last_xrun_count;\n  uint32_t have_xrun_baseline;"
+                      "uint32_t have_xrun_baseline;\n  int32_t  last_xrun_count;"
+                      "offset of adsp_aa_duplex_ctx.last_xrun_count expected 352, got 356")
+                 (vec "int32_t  xrun_probe_result;" "int16_t  xrun_probe_result;"
+                      "field width of adsp_aa_duplex_account.xrun_probe_result expected 4, got 2")
+                 (vec "float *read_ilv_buf; /* cap_chans * h_max */\n  float *cap_ilv_buf;"
+                      "float *cap_ilv_buf; /* cap_chans * h_max */\n  float *read_ilv_buf;"
+                      "offset of adsp_aa_duplex_ctx.read_ilv_buf expected 272, got 280")))))
+
+;; Compile both headers with warnings as errors even if the DWARF inspection tool is absent.
+(def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str) (have-readelf bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "layout.c")) (obj (sh/path-join dir "layout-c.o"))
+         (include-dir (sh/path-join root "ext/audio_rt/android"))
+         (flags (list "-iquote" include-dir "-I" dir)))
+    (write-file src "#include \"adsp_aaudio_duplex.h\"\n#include <adsp_aaudio_duplex_layout.h>\n")
+    (and (command-ok (alien-s-cmd root (list "--hidden" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
+                                  (list "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h"))))
+         (let ((compiled (compile-layout-object cc src obj flags)))
+           (if have-readelf
+             (and (check-layout-facts (layout/read-layouts compiled) (layout/read-defines cc src "" flags))
+                  (kill-layout-faults cc src obj flags include-dir dir)
+                  (progn (print "[OK] duplex leaf DWARF layouts match the C structs (4 layout mutation kills)") t))
+             (progn (print "[SKIP] aaudio_duplex_leaf_s_test (DWARF layout and its 4 mutants): readelf not found") t))))))
 
 ;; One CPU cannot overlap the two threads, so plain adds may keep every update there.
 (def- one-cpu () -> bool (!io !exec)
@@ -192,6 +282,6 @@
 ;; The compiled reference executes on a supported Linux host with a C linker.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((target (host-target nil)) (cc (find-tool "cc")))
-    (if (or (equal target "") (null cc))
-      (progn (print "[SKIP] aaudio_duplex_leaf_s_test: needs x86-64/AArch64 Linux and cc") 0)
-      (sh/with-temp-dir "aaudio-duplex" (lambda ((dir str)) -> i64 (run-in (repo-root) dir target cc))))))
+    (cond ((or (equal target "") (null cc))
+           (print "[SKIP] aaudio_duplex_leaf_s_test: needs x86-64/AArch64 Linux and cc") 0)
+          (t (sh/with-temp-dir "aaudio-duplex" (lambda ((dir str)) -> i64 (run-in (repo-root) dir target cc)))))))
