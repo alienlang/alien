@@ -870,7 +870,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
 - **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
   statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
   definitions, so they do not say that shipped code is right.
-- **Of those, over public library code that no other shipped module imports:** 43 files, 1,304 public theorems. Most are
+- **Of those, over public library code that no other shipped module imports:** 41 files, 1,268 public theorems. Most are
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
