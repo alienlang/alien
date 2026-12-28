@@ -69,6 +69,8 @@
       (render-check "{{rows|len}}/{{inner|len}}/{{user.profile.name|len}}/{{nil|len}}" v "2/2/7/0")
       (render-check "{{title|truncate:2}}/{{title|truncate:99999999999999999999999999999999}}" v "&lt;&amp;/&lt;&amp;&gt;&quot;&#39;")
       (render-check "{{.|truncate:2}}/{{.|truncate:3}}/{{.|truncate:4}}/{{.|truncate:7}}" (tpl/TStr "aé🌍z") "a/aé/aé/aé🌍")
+      (render-check "{{.|truncate:2|len}}/{{{.|truncate:3|len|json}}}/{{.|truncate:0|len|default:empty}}"
+        (tpl/TStr (cat "a" (bytes-byte 195) (bytes-byte 169) "z")) "1/3/empty")
       (render-check "{{title|html}}/{{{title | html}}}/{{title|html|upper}}" v "&lt;&amp;&gt;&quot;&#39;/&lt;&amp;&gt;&quot;&#39;/&lt;&amp;&gt;&quot;&#39;")
       (render-check "{{.|attr|html}}" (tpl/TStr "a /`=\t\"&") "a&#x20;&#x2f;&#x60;&#x3d;&#x09;&quot;&amp;")
       (render-check "{{& rows | json}}/{{title|json}}" v "[\"one\",\"two\"]/&quot;&lt;&amp;&gt;\\&quot;&#39;&quot;")
@@ -167,9 +169,18 @@
          (opts (limits 4096 65536 32 600 16 nil))
          (ps (ladder (register (map) "p0" "{{.|truncate:32768|len}}") 1 15 5)))
     (list
+      (check (output? (render-with "{{.|truncate:32768|default:x|len}}" v (limits 100 65536 1 519 1 nil) (map)) "32768") "copying truncate fits in 519 steps")
+      (check (match (render-with "{{.|truncate:32768|default:x|len}}" v (limits 100 65536 1 518 1 nil) (map)) ((res/Err e) (equal e "template: render step budget exceeded")) ((res/Ok _) nil)) "copying truncate needs 519 steps")
       (check (error? (render-with "{{.|truncate:32768|truncate:32767|len}}" v opts (map))
                 "render step budget") "chained truncate charges both copies")
       (check (error? (render-with "{{>p15}}" v opts ps) "render step budget") "shared partials debit truncate copies")
+      ;; Three includes and two 518-step leaves charge 1039 steps in total.
+      (check (output? (render-with "{{>p1}}" v (limits 4096 65536 32 1039 16 nil) ps) "3276832768")
+        "shared truncate lengths fit in 1039 steps")
+      (check (match (render-with "{{>p1}}" v (limits 4096 65536 32 1038 16 nil) ps)
+               ((res/Err e) (equal e "template: render step budget exceeded"))
+               ((res/Ok _) nil))
+        "shared truncate lengths need 1039 steps")
       (check (output? (render-with "{{.|truncate:32768|len}}" v (limits 100 65536 1 518 1 nil) (map)) "32768")
         "32 KiB copy fits in 518 steps")
       (check (error? (render-with "{{.|truncate:32768|len}}" v (limits 100 65536 1 517 1 nil) (map))
