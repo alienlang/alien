@@ -1,0 +1,14 @@
+;;; Named known-answer checks with stable output for the four-way comparison.
+(module w
+  (export check finish)
+
+  ;; Compare and print the actual values.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n")
+      (error (cat "wrong " name ": got " got ", expected " want))))
+
+  ;; Only a fixture that passed every assertion can emit the completion marker.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text)
+    (write-stdout "complete\n")
+    0))
