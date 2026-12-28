@@ -1,0 +1,133 @@
+;;; JPEG parallel range planning and bounded batch scheduling.
+
+(module jpeg_enc_batch
+  (export jenc-split-ranges
+          jenc-split-aligned
+          jenc-pad-ranges
+          jenc-wave-end
+          jenc-bal-ranges
+          jenc-store-str-list!
+          jenc-result-err
+          jenc-batch-waves)
+
+  (import result :as res)
+
+  ;; Splits [lo..hi) into up to nc balanced non-empty (a . b) ranges.
+  (def jenc-split-ranges ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo hi))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- hi lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (ny (let ((t1 (fx+ lo step))) (if (fx< t1 hi) t1 hi))))
+        (jenc-split-ranges ny hi nc (fx+ ci 1) (cons (cons lo ny) acc)))))
+
+  ;; Splits [0..mrows) into up to nc bands aligned to multiples of unit rows (for row-aligned DRI).
+  (def- split-aligned-go ((nunits i64) (unit i64) (mrows i64) (nc i64) (ci i64) (u0 i64)
+                          (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= u0 nunits))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- nunits u0)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (u1 (let ((t1 (fx+ u0 step))) (if (fx< t1 nunits) t1 nunits)))
+             (r0 (fx* u0 unit))
+             (r1 (let ((t2 (fx* u1 unit))) (if (fx< t2 mrows) t2 mrows))))
+        (split-aligned-go nunits unit mrows nc (fx+ ci 1) u1 (cons (cons r0 r1) acc)))))
+
+  ;; Splits [0..mrows) into up to nc bands aligned to unit-row restart boundaries.
+  (def jenc-split-aligned ((mrows i64) (unit i64) (nc i64)) -> (vec (pair i64 i64))
+    (let* ((nunits (fx/ (fx+ mrows (fx- unit 1)) unit))
+           (k (if (fx< nc nunits) nc nunits)))
+      (split-aligned-go nunits unit mrows k 0 0 nil)))
+
+  ;; Pads 2..3 active ranges to length 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def jenc-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
+  (def jenc-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
+    (if (fx>= j n) (cons j acc)
+      (let ((e (i64-vec-ref est j)))
+        (if (and (fx> j idx) (fx> (fx+ acc e) cap)) (cons j acc)
+          (jenc-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
+
+  ;; Advances one balanced range boundary toward target weight.
+  (def- jenc-bal-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
+                       (rem i64) (target i64) (j i64) (cur i64)
+                       (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= j max-end) (fx>= cur target))
+      (jenc-bal-ranges est j hi nc (fx+ ci 1) (fx- rem cur) (cons (cons lo j) acc))
+      (jenc-bal-step est lo hi max-end nc ci rem target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
+
+  ;; Splits [lo..hi) into up to nc work-balanced non-empty index ranges.
+  (def jenc-bal-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
+      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
+      (t
+       (let* ((left (fx- nc ci)) (max-end (fx- hi (fx- left 1))) (target (fx/ rem left)))
+         (jenc-bal-step est lo hi max-end nc ci rem target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
+
+  ;; Stores encoded strings into affine output vector out starting at idx.
+  (def jenc-store-str-list! ((xs (list str)) (idx i64) (out (!vec str))) -> (!vec str)
+    (if (null xs) out (jenc-store-str-list! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
+
+  ;; Non-acyclic Result Err builder preventing -Os ret-sroa bloat in batch callers.
+  (def (jenc-result-err a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg))) (if (fx< (len msg) 0) (jenc-result-err msg) r)))
+
+  ;; Encodes chunk items[i..hi) via f-seq stopping at exact first error.
+  (def- (jb-chunk a) ((items (vec a)) (f-seq (fn (a) (res/Result str str))) (i i64) (hi i64)
+                      (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i hi) (res/Ok (reverse acc))
+      (match (f-seq (vec-ref items i))
+        ((res/Err e) (jenc-result-err e)) ((res/Ok bs) (jb-chunk items f-seq (fx+ i 1) hi (cons bs acc))))))
+
+  ;; Collects one wave's encoded chunks in ascending order (exact first-error order), tail-calling jb-waves-go.
+  (def- (jb-collect a) ((items (vec a)) (f-seq (fn (a) (res/Result str str)))
+                        (f-par (fn (a i64) (res/Result str str))) (est i64-vec) (wend i64) (n i64) (max-nc i64)
+                        (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list str) str)))
+                        (k i64) (nk i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k nk) (jb-waves-go items f-seq f-par est wend n max-nc out)
+      (let ((lo (car (vec-ref ranges k))))
+        (if (fx>= lo (cdr (vec-ref ranges k)))
+          (jb-collect items f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk out)
+          (match (vec-ref parts k)
+            ((res/Err e) (jenc-result-err e))
+            ((res/Ok xs) (jb-collect items f-seq f-par est wend n max-nc ranges parts (fx+ k 1) nk
+                                     (jenc-store-str-list! xs lo out))))))))
+
+  ;; Executes wave-bounded parallel batch JPEG encode (<= 48 MiB live working-set/wave, exact first-error order).
+  (def- (jb-waves-go a) ((items (vec a)) (f-seq (fn (a) (res/Result str str)))
+                         (f-par (fn (a i64) (res/Result str str))) (est i64-vec) (idx i64) (n i64)
+                         (max-nc i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((e0 (i64-vec-ref est idx))
+             (wpr (if (or (fx<= max-nc 1) (fx>= e0 25165824)) (cons (fx+ idx 1) e0)
+                    (jenc-wave-end est idx n idx 0 50331648)))
+             (wend (car wpr)) (wtot (cdr wpr))
+             (cnt (fx- wend idx)) (nc (if (fx< max-nc cnt) max-nc cnt)))
+        (if (fx< nc 2)
+          (match (if (fx<= max-nc 1) (f-seq (vec-ref items idx)) (f-par (vec-ref items idx) max-nc))
+            ((res/Err e) (jenc-result-err e))
+            ((res/Ok bs) (jb-waves-go items f-seq f-par est (fx+ idx 1) n max-nc (vec-set out idx bs))))
+          (let* ((ranges (jenc-bal-ranges est idx wend nc 0 wtot nil))
+                 (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (res/Result (list str) str)
+                                    (if (fx>= (car rg) (cdr rg)) (res/Ok nil)
+                                      (jb-chunk items f-seq (car rg) (cdr rg) nil)))
+                                  (jenc-pad-ranges ranges))))
+            (jb-collect items f-seq f-par est wend n max-nc ranges parts 0 (vec-len ranges) out))))))
+
+  ;; Generic wave-bounded parallel batch JPEG encoder (<= 48 MiB/wave, T=2/3 padded, exact first-error order).
+  (def (jenc-batch-waves a) ((items (vec a)) (est i64-vec) (threads i64)
+                             (f-seq (fn (a) (res/Result str str)))
+                             (f-par (fn (a i64) (res/Result str str)))) -> (res/Result (vec str) str)
+    (let ((n (vec-len items)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (jenc-result-err "jpeg: threads out of range (1..256)"))
+        ((fx= n 0) (res/Ok (vec)))
+        (t (jb-waves-go items f-seq f-par est 0 n (if (fx> threads 16) 16 threads) (vec-make n "")))))))

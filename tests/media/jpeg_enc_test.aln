@@ -5,8 +5,22 @@
 (import jpeg_enc.cases_color :as b)
 (import jpeg_enc.cases_fast :as c)
 (import jpeg_enc.cases_highres :as d)
+(import jpeg_fdct :as fdct)
 
+;; Checks every magnitude against its JPEG category interval, including zero.
+(def- check-cat-lut ((lut i32-vec) (i i64) (category i64)) -> i64
+  (if (fx>= i 2048)
+    0
+    (let ((want (if (fx= i (fxshl 1 category)) (fx+ category 1) category)))
+      (if (fx= (i32-vec-ref lut i) want)
+        (check-cat-lut lut (fx+ i 1) want)
+        (error (cat "incorrect JPEG magnitude category for " (str i)))))))
+
+;; Runs the JPEG encoder conformance and parity cases.
 (def main () -> str
+  (let ((lut (fdct/build-cat-lut)))
+    (if (not (fx= (i32-vec-len lut) 2048)) (error "wrong JPEG category table length")
+      (check-cat-lut lut 0 0)))
   (a/test-opts-api)
   (a/test-12-negatives)
   (a/test-chunked-parity)
