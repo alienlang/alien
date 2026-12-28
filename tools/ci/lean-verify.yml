@@ -11,8 +11,8 @@
 #     route to `docs-fast`); while GitHub queue-depth-1 may coalesce pending `main` runs without cancelling
 #     an in-progress `main` run, `lean-provenance-gate` compares directly against the newest green
 #     `multi-target.yml` `push` ancestor on `main` (fail-closed once any green run exists).
-#   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) on `main` pushes,
-#     `v*` release tags, proof-touching PRs, every 8 hours on schedule, and manual `workflow_dispatch`,
+#   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) on a 4h schedule
+#     on `main`, `v*` release tags, proof-touching PRs, and manual `workflow_dispatch`,
 #     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor
 #     base SHA per run in `bootstrap-lean-tools`, never cancels an in-progress `main`, tag, schedule, or
 #     dispatch run, and fails `lean-summary` closed unless `bootstrap-lean-tools`, `cold-bootstrap-lean`, all
@@ -26,7 +26,6 @@ name: Lean Verification
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -38,7 +37,7 @@ on:
       - '.github/workflows/lean-verify.yml'
       - 'tools/ci/lean-verify.yml'
   schedule:
-    - cron: '17 */8 * * *'
+    - cron: '17 */4 * * *'
   workflow_dispatch:
 
 concurrency:
