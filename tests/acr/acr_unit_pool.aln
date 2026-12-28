@@ -1,0 +1,234 @@
+;;; tests/acr/acr_unit_pool.aln -- Child processes of run-acr-tests.aln: how many run at a time, what each one reports, and
+;;; who ends them when the run is interrupted.
+;;;
+;;; An Alien program catches no signal, alien-run passes none on, and `timeout` puts what it starts into a process group of
+;;; its own. So a small shell, the watcher, looks five times a second whether the run still exists. When it is gone, for
+;;; whatever reason, the watcher ends every process that carries the mark of the run in its environment, whatever group or
+;;; session that is in, and removes the scratch folder.
+
+(module acr_unit_pool
+  (import sh :as sh)
+  (import str :as s)
+  (export quota-cpus cgroup-path cpu-count env-problem start-watcher remove-scratch counts-text read-counts child-problem
+          name-set name-problem Child run-pool replay)
+
+  ;;; ---- How many CPUs ----
+
+  ;; Whole CPUs that a quota of q microseconds in every p allows, at least 1, or 0 when there is none ("max", "-1" or bad text).
+  (def quota-cpus ((q str) (p str)) -> i64
+    (let ((qn (s/parse-int-strict (s/trim q))) (pn (s/parse-int-strict (s/trim p))))
+      (cond
+        ((not (and (fixnump qn) (fixnump pn) (fx>= qn 0) (fx> pn 0))) 0)
+        ((fx< qn pn) 1)
+        (t (fx/ qn pn)))))
+
+  ;; Folder of this process below the mount of a control group controller, from the lines of /proc/self/cgroup, or nil. The
+  ;; controller "" is version 2, whose line starts with 0::.
+  (def cgroup-path ((lines (list str)) (controller str)) -> (? str)
+    (if (null lines) nil
+      (let ((f (s/split-str (car lines) ":")))
+        (if (and (fx>= (len f) 3) (not (null (member controller (s/split-str (nth 1 f) ",")))))
+          (string-join (cdr (cdr f)) ":")
+          (cgroup-path (cdr lines) controller)))))
+
+  ;; Fewest CPUs that a quota at path below root, or at a folder above it, allows, or best when that is lower and not 0.
+  (def- quota-above ((root str) (path str) (best i64)) -> i64 (!fs-ro !try)
+    (let* ((dir (cat root path "/"))
+           (w (s/split-ws (sh/read-file-or (cat dir "cpu.max") "")))
+           (n (if (fx= (len w) 2) (quota-cpus (nth 0 w) (nth 1 w))
+                (quota-cpus (sh/read-file-or (cat dir "cpu.cfs_quota_us") "") (sh/read-file-or (cat dir "cpu.cfs_period_us") ""))))
+           (low (if (and (fx> n 0) (or (fx= best 0) (fx< n best))) n best))
+           (cut (s/last-index-of path "/")))
+      (if (fx< cut 0) low (quota-above root (sub path 0 cut) low))))
+
+  ;; CPUs this process may use: those of its affinity mask, or fewer when a control group of version 2 or 1 has a quota.
+  ;; OMP_NUM_THREADS and OMP_THREAD_LIMIT are for OpenMP programs, but nproc obeys them too, so it gets neither.
+  (def cpu-count () -> i64 (!fs-ro !exec !try)
+    (let* ((r (sh/exec-env (list (cons "OMP_NUM_THREADS" nil) (cons "OMP_THREAD_LIMIT" nil)) (list "nproc") ""))
+           (n (s/parse-int-strict (s/trim (at r 1))))
+           (cpus (if (and (fx= (at r 0) 0) (fixnump n) (fx> n 0)) n (sh/nproc)))
+           (lines (s/split-lines (sh/read-file-or "/proc/self/cgroup" "")))
+           (v1 (or (cgroup-path lines "cpu") ""))
+           (q (quota-above "/sys/fs/cgroup" (or (cgroup-path lines "") "")
+                (quota-above "/sys/fs/cgroup/cpu,cpuacct" v1 (quota-above "/sys/fs/cgroup/cpu" v1 0)))))
+      (if (and (fx> q 0) (fx< q cpus)) q cpus)))
+
+  ;;; ---- The watcher ----
+
+  ;; Environment variable with the marks of the runs that a process belongs to, outermost first: "<pid>x<start time>/" for a
+  ;; run and "<number>/" after it for its child.
+  (def- mark-name () -> str "ALIEN_TEST_RUN")
+
+  ;; What is wrong with the environment, or "". The scratch folder is below TMPDIR, and its path and the marks come back from
+  ;; the shell as one line each, so a newline in there would name another folder, which the run would then remove.
+  (def env-problem () -> str !exec
+    (cond
+      ((control-char-p (sh/getenv-or "TMPDIR" "") 0) "TMPDIR holds a control character")
+      ((control-char-p (sh/getenv-or (mark-name) "") 0) (cat (mark-name) " holds a control character"))
+      (t "")))
+
+  ;; True when a byte of s from i on is a control character, such as a newline.
+  (def- control-char-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) nil (or (fx< (at s i) 32) (fx= (at s i) 127) (control-char-p s (fx+ i 1)))))
+
+  ;; Shell functions. `look` reads the parent and the start time of process $1 and fails when it has ended. `reap` ends all
+  ;; processes whose marks begin with $1, with signal $2 and after a second with SIGKILL, until two looks in a row find none.
+  ;; It fails when some are left. `wipe` removes $1 when it is a folder $5.XXXXXX that holds the mark of this run, and no link.
+  (def- shell-functions () -> str
+    (cat "unset IFS\n"
+         "look() { read -r s <\"/proc/$1/stat\" || return 1; set -- ${s##*) }; up=$2 born=${20}; [ \"$1\" != Z ]; } 2>/dev/null\n"
+         "reap() { [ -n \"$1\" ] || return 1; n=0 none=0 sig=$2; while [ $none -lt 2 ] && [ $n -lt 100 ]; do\n"
+         "    p=$(grep -lszF \"" (mark-name) "=$1\" /proc/[0-9]*/environ | sed 's/[^0-9]//g'); n=$((n+1)) none=$((none+1))\n"
+         "    if [ -z \"$p\" ]; then sleep 0.1; else none=0; kill -s \"$sig\" $p; [ $n -lt 5 ] || sig=KILL; sleep 0.2; fi\n"
+         "  done; [ $none -ge 2 ]; } 2>/dev/null\n"
+         "wipe() { case ${1##*/} in \"$prefix\".??????) [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(cat \"$1/run\")\" = \"$mark\" ] && rm -rf -- \"$1\" ;; esac; } 2>/dev/null\n"))
+
+  ;; Shell program of the watcher: the run and its start time, the alien-run that started it or "", its mark, the first part
+  ;; of the name of the scratch folder or "", and "keep" to leave that behind. It makes the folder itself, so no signal can
+  ;; come in between, and leaves the mark in its file "run". The run is killed when alien-run is gone, because it would go on
+  ;; and start more. Without /proc it only makes the folder.
+  (def- watcher-script () -> str
+    (cat (shell-functions)
+         "trap '' HUP INT TERM PIPE; run=$1 since=$2 caller=$3 mark=$4 prefix=$5 dir=\n"
+         "[ -z \"$prefix\" ] || { dir=$(mktemp -d -- \"${TMPDIR:-/tmp}/$prefix.XXXXXX\") && printf '%s\\n' \"$mark\" >\"$dir/run\"; } || { echo; exit 1; }\n"
+         "printf '%s\\n' \"$dir\"; [ -n \"$since\" ] || exit; exec >/dev/null\n"
+         "while look \"$run\" && [ \"$born\" = \"$since\" ]; do\n"
+         "  [ -z \"$caller\" ] || [ \"$up\" = \"$caller\" ] || kill -s KILL \"$run\"; sleep 0.2\ndone 2>/dev/null\n"
+         "reap \"$mark\" TERM; [ -z \"$dir\" ] || [ \"$6\" = keep ] || wipe \"$dir\"\n"))
+
+  ;; Start the watcher of this process, and return its mark and a scratch folder whose name begins with prefix ("" for none).
+  ;; `setsid` keeps the signals of the terminal away from the watcher, which carries no mark itself.
+  (def start-watcher ((prefix str) (keep bool)) -> (tuple str str) (!fs-ro !exec !try)
+    (let* ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                             (cat (shell-functions)
+                                  "run=$PPID born= up=; look \"$run\"; since=$born caller=$up mark=$" (mark-name) "${run}x$born/\n"
+                                  "read -r name <\"/proc/$caller/comm\" && [ \"$name\" = alien-run ] || caller=\n"
+                                  "unset " (mark-name) "; own=setsid; command -v setsid >/dev/null || own=\n"
+                                  "{ $own /bin/sh -c \"$1\" watcher \"$run\" \"$since\" \"$caller\" \"$mark\" \"$2\" \"$3\" </dev/null 2>/dev/null & } |\n"
+                                  "  { IFS= read -r dir; printf '%s\\n%s\\n' \"$mark\" \"$dir\"; }\n")
+                             "sh" (watcher-script) prefix (if keep "keep" "")) ""))
+           (lines (s/split-lines (at r 1)))
+           (mark (if (null lines) "" (car lines)))
+           (dir (if (fx< (len lines) 2) "" (nth 1 lines))))
+      (if (or (equal mark "") (and (not (equal prefix "")) (not (and (scratch-p dir prefix mark) (fx= (len (sys-readdir dir)) 1)))))
+        (error (cat "cannot watch this run for signals or make its scratch folder: " (at r 2)))
+        (vec mark dir))))
+
+  ;; True when dir is the scratch folder of the run with mark: a folder prefix.XXXXXX, no link, that holds the mark.
+  (def- scratch-p ((dir str) (prefix str) (mark str)) -> bool (!fs-ro !try)
+    (let ((name (sh/basename dir)))
+      (and (fx= (len name) (fx+ (len prefix) 7)) (s/starts-with name (cat prefix ".")) (sh/dir-p dir) (not (sh/symlink-p dir))
+           (equal (sh/read-file-or (sh/path-join dir "run") "") (cat mark "\n")))))
+
+  ;; Remove dir with all that is in it when it is the scratch folder of the run with mark, and nothing else.
+  (def remove-scratch ((dir str) (prefix str) (mark str)) -> bool (!fs !fs-ro !exec !try)
+    (if (scratch-p dir prefix mark) (sh/rm-rf dir) nil))
+
+  ;; Kill every process whose marks begin with mark. False when some are left.
+  (def- reap ((mark str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" (cat (shell-functions) "reap \"$1\" KILL") "sh" mark) "") 0) 0))
+
+  ;;; ---- What a child reports ----
+
+  ;; Text of the file in which the child of unit leaves its four counts: passes, failures, skips and skipped sub-checks. Only
+  ;; the child itself writes that file; what a fixture prints cannot change it.
+  (def counts-text ((unit str) (counts (list i64))) -> str
+    (cat unit "\n" (string-join (map-str counts) " ") "\n"))
+
+  ;; Each of xs as text.
+  (def- map-str ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (map-str (cdr xs)))))
+
+  ;; Counts of unit in text, or nil unless that is exactly what counts-text gives for some counts, none below 0.
+  (def read-counts ((unit str) (text str)) -> (? (list i64))
+    (let* ((lines (s/split-lines text))
+           (ns (if (fx= (len lines) 2) (whole-numbers (s/split-ws (nth 1 lines))) nil)))
+      (if (and (fx= (len ns) 4) (equal text (counts-text unit ns))) ns nil)))
+
+  ;; The numbers in xs up to the first that is none, below 0, or too large.
+  (def- whole-numbers ((xs (list str))) -> (list i64)
+    (if (null xs) nil
+      (let ((n (s/parse-int-strict (car xs)))) (if (and (fixnump n) (fx>= n 0)) (cons n (whole-numbers (cdr xs))) nil))))
+
+  ;; Why a child is a failure as a whole, whatever its counts say, or "". A child that came to its end exits with 0, or with 1
+  ;; when a check failed, and with 3 after an error. `timeout` gives 124 or 137 when the time is over, and a signal gives 128
+  ;; and its number.
+  (def child-problem ((rc i64) (counts (? (list i64)))) -> str
+    (cond
+      ((or (fx= rc 124) (fx= rc 137)) "ran out of time or was killed")
+      ((fx= rc 3) "stopped with an error")
+      ((not (or (fx= rc 0) (fx= rc 1))) (if (fx> rc 128) "crashed" "did not come to its end"))
+      ((null counts) "left no valid counts")
+      ((fx= 0 (fx+ (nth 0 counts) (fx+ (nth 1 counts) (nth 2 counts)))) "checked nothing")
+      ((not (eq (fx= rc 0) (fx= (nth 1 counts) 0))) "has an exit status that contradicts its counts")
+      (t "")))
+
+  ;; m with each of xs.
+  (def name-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
+
+  ;; What is wrong with the unit names xs: one that known does not hold, or one that is there twice. "" when nothing is.
+  (def name-problem ((xs (list str)) (known (map str bool)) (seen (map str bool))) -> str
+    (cond
+      ((null xs) "")
+      ((not (has known (car xs))) (cat "unknown unit: " (car xs)))
+      ((has seen (car xs)) (cat "unit named twice: " (car xs)))
+      (t (name-problem (cdr xs) known (put seen (car xs) t)))))
+
+  ;;; ---- The pool ----
+
+  ;; A child to run: #(unit files argv). Its output goes to <files>.out and <files>.err, and it leaves its counts in
+  ;; <files>.counts, which an earlier run in the same folder may have left too.
+  (type Child (tuple str str (list str)))
+
+  ;; Run child c with the mark, for at most limit seconds, and report to boss: #(child pid exit-status milliseconds note).
+  ;; Before that, kill whatever the child has left running, also after a normal end, so that it cannot disturb other units or
+  ;; write to the counts of this one before the boss reads them. TMPDIR is <files>/tmp, so the temporary files there go with
+  ;; the scratch folder.
+  (def- run-child ((boss any) (c Child) (mark str) (limit i64)) -> bool (!io !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns))
+           (r (xa-try (lambda ()
+                (sh/exec-timeout limit (list (cons (mark-name) mark) (cons "TMPDIR" (cat (at c 1) "/tmp")))
+                  (append (list "/bin/sh" "-c" "mkdir -p -- \"$TMPDIR\" && rm -f -- \"$0.counts\" && exec \"$@\" >\"$0.out\" 2>\"$0.err\""
+                                (at c 1))
+                          (at c 2))
+                  ""))))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (alone (reap mark)))
+      (send boss
+        (cond
+          ((not (eq (at r 0) 'ok)) (vec 'child (self) -1 ms (str (at r 1))))
+          ((not alone) (vec 'child (self) -1 ms "it left processes that cannot be killed"))
+          (t (vec 'child (self) (at (at r 1) 0) ms (at (at r 1) 2)))))
+      t))
+
+  ;; Run the children of todo, up to jobs at a time, and call done with acc, the child, its exit status, its milliseconds and
+  ;; a note as soon as each has ended. running holds those that run now, and i is the number of the next.
+  (def (run-pool a) ((jobs i64) (todo (list Child)) (mark str) (limit i64) (done (fn (a Child i64 i64 str) a (!io !fs !fs-ro !try))) (acc a))
+      -> a (!io !fs !fs-ro !exec !actors !try)
+    (pool-loop jobs todo (make-map) 0 mark limit done acc))
+
+  ;; See run-pool. A thread that ends without a report counts as a child that did not come to its end.
+  (def- (pool-loop a) ((jobs i64) (todo (list Child)) (running (map any Child)) (i i64) (mark str) (limit i64)
+                       (done (fn (a Child i64 i64 str) a (!io !fs !fs-ro !try))) (acc a)) -> a (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((and (pairp todo) (fx< (map-len running) jobs))
+       (let ((p (spawn run-child (list (self) (car todo) (cat mark (str i) "/") limit))))
+         (monitor p)
+         (pool-loop jobs (cdr todo) (put running p (car todo)) (fx+ i 1) mark limit done acc)))
+      ((fx= (map-len running) 0) acc)
+      (t
+       (let* ((m (recv-match
+                   ((vec 'child p rc ms note) :when (has running p) (vec p rc ms note))
+                   ((list 'down p why) :when (has running p) (vec p -1 0 (cat "its thread ended: " (str why))))))
+              (c (get running (at m 0))))
+         (pool-loop jobs todo (del running (at m 0)) i mark limit done (done acc c (at m 1) (at m 2) (at m 3)))))))
+
+  ;; Write the file at path to descriptor fd, a piece at a time, so that no output is too large to pass on.
+  (def replay ((path str) (fd i64)) -> bool (!io !fs !fs-ro)
+    (let ((h (fd-open path 0 0)))
+      (if (fx< h 0) nil (progn (replay-from h fd 0) (fd-close h) t))))
+
+  ;; Write what descriptor h holds from offset off on to fd.
+  (def- replay-from ((h i64) (fd i64) (off i64)) -> bool (!io !fs !fs-ro)
+    (let ((b (fd-pread h 1048576 off)))
+      (if (equal b "") t (progn (sys-fd-write-bytes fd b 0 (len b)) (replay-from h fd (fx+ off (len b))))))))
