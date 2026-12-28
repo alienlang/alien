@@ -1,0 +1,424 @@
+;;; status_exec coverage of db_mobile.adm_store_leaf_s: status mapping, serve packing,
+;;; exec and read plans, ABI classify and pointer table.
+;;; Each row holds an actual leaf result and a Python-derived want.
+;;; The leaf is linked as a C object; this program only marshals bytes.
+(import adm_store_rows :as w)
+
+;; C ABI of adm_store_leaf_s (slice = base, len; ptr = base).
+(extern-c leaf-map "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+(extern-c leaf-bind "adm_s_open_bind_reply" ((direct i64) (st i64) (rc i64)) -> i64)
+(extern-c leaf-seal-reply "adm_s_seal_reply" ((kind i64) (rc i64) (cap i64)) -> i64)
+(extern-c leaf-sync-io "adm_s_sync_io" ((kind i64) (dir i64) (n i64) (dst i64) (cap i64)) -> i64)
+(extern-c leaf-admr "adm_s_admr_verify_hdr" ((resp c-ptr) (resplen i64) (crc i64) (outst c-ptr)) -> i64)
+(extern-c leaf-exit "adm_s_exit_trap" ((native i64) (rc i64) (err i64) (shut i64) (reply i64)) -> i64)
+(extern-c leaf-live "adm_s_live" ((state i64) (started i64) (eh i64) (api i64) (blocked i64)) -> i64)
+(extern-c leaf-exec "adm_s_exec_plan" ((phase i64) (rc i64) (cap i64) (scratch i64)) -> i64)
+(extern-c leaf-readrc "adm_s_read_rc" ((got i64) (bias i64) (cut i64) (cap i64) (minlen i64) (out c-ptr)) -> i64)
+(extern-c leaf-classify "adm_s_classify_abi_reply" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+(extern-c leaf-serve "adm_s_serve_pack_cmd" ((cmd c-ptr) (cmdlen i64) (scratch c-ptr) (scratchlen i64) (vals c-ptr) (meta c-ptr)) -> i64)
+(extern-c leaf-ptrtab "adm_s_ptr_table_op" ((tab c-ptr) (tablen i64) (val i64) (mode i64)) -> i64)
+
+;; Allocate a zeroed ffi buffer; the process exits, so leaks do not matter.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+;; Copy a hosted byte string into a buffer and return the buffer address.
+(def- buf-of ((bs str)) -> i64 !ffi
+  (let ((p (alloc (len bs))))
+    (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)
+    p))
+
+;; A zeroed buffer of length n for output slots.
+(def- zero-n ((n i64)) -> i64 !ffi (alloc n))
+
+;; Allocate vals array from list of i64 (little-endian 64-bit words).
+(def- vals-of ((xs (list i64)) (isnull bool)) -> i64 !ffi
+  (if isnull 0
+    (let ((p (alloc (fx* (len xs) 8))))
+      (vals-fill p xs 0)
+      p)))
+
+(def- vals-fill ((p i64) (xs (list i64)) (off i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i64 p off (car xs)) (vals-fill p (cdr xs) (fx+ off 8)))))
+
+;; Read back n i64 words from p as commas.
+(def- read-i64s ((p i64) (n i64) (isnull bool)) -> str !ffi
+  (if isnull "null" (w/csv (read-i64s-go p n 0))))
+
+(def- read-i64s-go ((p i64) (n i64) (off i64)) -> (list i64) !ffi
+  (if (fx>= off n) nil (cons (ffi-read-i64 p (fx* off 8)) (read-i64s-go p n (fx+ off 1)))))
+
+;; Exact-capacity guards: a 0x5a fill plus a check that the bytes after the accepted length (or the whole buffer after a refusal) stay 0x5a.
+(def- rep5a ((n i64)) -> str
+  (cond ((fx<= n 0) "")
+    ((fx= (fxand n 1) 1) (cat (rep5a (fx- n 1)) (bytes-byte 90)))
+    (t (let ((h (rep5a (fxshr n 1)))) (cat h h)))))
+(def- fill-5a ((p i64) (n i64)) -> nil !ffi
+  (if (fx<= n 0) nil (ffi-write-bytes p n (rep5a n))))
+(def- guard-go ((p i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+    ((fx= (ffi-read-u8 p i) 90) (guard-go p (fx+ i 1) n))
+    (t nil)))
+(def- guard-5a ((p i64) (start i64) (n i64)) -> bool !ffi (guard-go p start n))
+
+;; Single-value status cases report rc only.
+(def- map-case ((kind i64) (c i64)) -> str !ffi (cat "rc=" (str (leaf-map kind c))))
+(def- bind-case ((direct i64) (st i64) (rc i64)) -> str !ffi (cat "rc=" (str (leaf-bind direct st rc))))
+(def- seal-reply-case ((kind i64) (rc i64) (cap i64)) -> str !ffi (cat "rc=" (str (leaf-seal-reply kind rc cap))))
+
+;; Sync io with a real destination buffer, so the null-dst guard never decides the row.
+(def- sync-io-case ((kind i64) (dir i64) (n i64) (cap i64)) -> str !ffi
+  (let* ((dst (alloc 8)) (rc (leaf-sync-io kind dir n dst cap)))
+    (cat "rc=" (str rc))))
+(def- exit-case ((native i64) (rc i64) (err i64) (shut i64) (reply i64)) -> str !ffi (cat "rc=" (str (leaf-exit native rc err shut reply))))
+(def- live-case ((state i64) (started i64) (eh i64) (api i64) (blocked i64)) -> str !ffi (cat "rc=" (str (leaf-live state started eh api blocked))))
+(def- exec-case ((phase i64) (rc i64) (cap i64) (scratch i64)) -> str !ffi (cat "rc=" (str (leaf-exec phase rc cap scratch))))
+
+;; ADMR verify: resp hex with explicit len, calc crc, out status word. The buf is at least resplen.
+(def- admr-case ((resphex str) (resplen i64) (crc i64) (outnull bool)) -> str !ffi
+  (let* ((raw (w/raw resphex)) (resp (alloc (if (fx< (len raw) resplen) resplen (len raw)))) (out (alloc 8))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes resp (len raw) raw) nil) (leaf-admr resp resplen crc (if outnull 0 out)))))
+    (cat "rc=" (str rc) "|st=" (read-i64s out 1 outnull))))
+
+;; Read-rc: out 1 word.
+(def- readrc-case ((got i64) (bias i64) (cut i64) (cap i64) (minlen i64) (outnull bool)) -> str !ffi
+  (let* ((out (alloc 8)) (rc (leaf-readrc got bias cut cap minlen (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 1 outnull))))
+
+;; Classify: vals 5 words, out 3 words.
+(def- classify-case ((mode i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (valsnull bool) (outnull bool)) -> str !ffi
+  (let* ((vals (vals-of (list v0 v1 v2 v3 v4) valsnull)) (out (alloc 24)) (rc (leaf-classify mode vals (if outnull 0 out))))
+    (cat "rc=" (str rc) "|out=" (read-i64s out 3 outnull))))
+
+;; Serve pack: cmd 24, scratch sized per row (op23 needs 28+cap), vals 5 (op,h,n,cap,a0), meta hex for op23.
+;; The meta buffer is at least cap, so the op23 copy never reads past it.
+(def- serve-case ((op i64) (h i64) (n i64) (cap i64) (a0 i64) (metahex str) (scratchlen i64) (cmdlen i64) (valsnull bool) (metanull bool)) -> str !ffi
+  (let* ((cmd (alloc (if (fx<= cmdlen 0) 1 cmdlen))) (scratch (alloc (if (fx<= scratchlen 0) 1 scratchlen))) (vals (vals-of (list op h n cap a0) valsnull))
+         (mraw (w/raw metahex)) (meta (if metanull 0 (alloc (if (fx< (len mraw) cap) cap (len mraw))))) (rc (progn (if (and (not metanull) (fx> (len mraw) 0)) (ffi-write-bytes meta (len mraw) mraw) nil) (leaf-serve cmd cmdlen scratch scratchlen vals meta))))
+    (cat "rc=" (str rc) "|cmd=" (w/hex (ffi-read-str cmd (if (fx< cmdlen 0) 0 cmdlen))) "|scratch=" (w/hex (ffi-read-str scratch (if (fx< scratchlen 0) 0 scratchlen))))))
+
+;; Ptr table: tab bytes, val, mode. The tab is at least tablen.
+(def- ptrtab-case ((tabhex str) (tablen i64) (val i64) (mode i64)) -> str !ffi
+  (let* ((raw (w/raw tabhex)) (tab (alloc (if (fx< (len raw) tablen) tablen (len raw))))
+         (rc (progn (if (fx> (len raw) 0) (ffi-write-bytes tab (len raw) raw) nil) (leaf-ptrtab tab tablen val mode))))
+    (cat "rc=" (str rc) "|tab=" (w/hex (ffi-read-str tab (if (fx< tablen 0) 0 tablen))))))
+
+;; Exact-capacity guard cases: one accepted row at the exact length with 0x5a guards behind it, and one refusal row over a 0x5a buffer checked untouched afterwards.
+;; ADMR out is 8 bytes; the valid frame accepts. The frame is 32 bytes, so the buffer is 32 plus 16 guard.
+(def- admr-exact-case () -> str !ffi
+  (let* ((raw (w/raw "41444d5201000000150000000000000000000000000000000000000000000000")) (resp (alloc 48)) (out (alloc 24)) (rc (progn (ffi-write-bytes resp (len raw) raw) (fill-5a (fx+ resp 32) 16) (fill-5a out 24) (leaf-admr resp 21 0 out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 8 24)) "|gr=" (w/yn (guard-5a (fx+ resp 32) 0 16)))))
+(def- admr-refuse-case () -> str !ffi
+  (let* ((raw (w/raw "41444d52")) (resp (alloc 24)) (out (alloc 24)) (rc (progn (ffi-write-bytes resp (len raw) raw) (fill-5a out 24) (leaf-admr resp 4 0 out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 0 24)))))
+;; Read-rc out is 8 bytes; the accepted row writes 100.
+(def- readrc-exact-case () -> str !ffi
+  (let* ((out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-readrc 100 0 0 200 10 out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 8 24)))))
+(def- readrc-refuse-case () -> str !ffi
+  (let* ((out (alloc 24)) (rc (progn (fill-5a out 24) (leaf-readrc 5 0 0 200 10 out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 0 24)))))
+;; Classify out is 24 bytes; mode 0 with vals 100,0,0,200,10 accepts.
+(def- classify-exact-case () -> str !ffi
+  (let* ((vals (vals-of (list 100 0 0 200 10) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-classify 0 vals out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 24 40)))))
+(def- classify-refuse-case () -> str !ffi
+  (let* ((vals (vals-of (list 0 0 0 0 0) nil)) (out (alloc 40)) (rc (progn (fill-5a out 40) (leaf-classify 9 vals out))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a out 0 40)))))
+;; Serve writes 24 byte command and up to 64 byte scratch; accepted op 1 and refused short command both check their tails.
+(def- serve-exact-case () -> str !ffi
+  (let* ((cmd (alloc 40)) (scratch (alloc 80)) (vals (vals-of (list 1 2 3 4 5) nil)) (rc (progn (fill-5a cmd 40) (fill-5a scratch 80) (leaf-serve cmd 24 scratch 64 vals 0))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a cmd 24 40)) "|" (w/yn (guard-5a scratch 64 80)))))
+(def- serve-refuse-case () -> str !ffi
+  (let* ((cmd (alloc 40)) (scratch (alloc 80)) (vals (vals-of (list 1 2 3 4 5) nil)) (rc (progn (fill-5a cmd 40) (fill-5a scratch 80) (leaf-serve cmd 23 scratch 64 vals 0))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a cmd 0 40)) "|" (w/yn (guard-5a scratch 0 80)))))
+;; Ptr table holds 16 bytes; the accepted insert writes one slot and the refused insert into a full table leaves it untouched.
+(def- ptrtab-exact-case () -> str !ffi
+  (let* ((tab (alloc 32)) (rc (progn (fill-5a (fx+ tab 16) 16) (leaf-ptrtab tab 16 99 1))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a (fx+ tab 16) 0 16)))))
+(def- ptrtab-refuse-case () -> str !ffi
+  (let* ((tab (alloc 32)) (rc (progn (ffi-write-i64 tab 0 1) (ffi-write-i64 tab 8 1) (fill-5a (fx+ tab 16) 16) (leaf-ptrtab tab 16 99 1))))
+    (cat "rc=" (str rc) "|g=" (w/yn (guard-5a (fx+ tab 16) 0 16)))))
+
+;; Rows for status mapping: every ADMR range and every kind.
+(def- rows-map () -> (list w/Row) !ffi
+  (list
+    (w/row "map.k0-0" (map-case 0 0))
+    (w/row "map.k0-100" (map-case 0 100))
+    (w/row "map.k0-101" (map-case 0 101))
+    (w/row "map.k0-103" (map-case 0 103))
+    (w/row "map.k0-105" (map-case 0 105))
+    (w/row "map.k0-108" (map-case 0 108))
+    (w/row "map.k0-109" (map-case 0 109))
+    (w/row "map.k0-110" (map-case 0 110))
+    (w/row "map.k0-112" (map-case 0 112))
+    (w/row "map.k0-114" (map-case 0 114))
+    (w/row "map.k0-115" (map-case 0 115))
+    (w/row "map.k0-116" (map-case 0 116))
+    (w/row "map.k0-201" (map-case 0 201))
+    (w/row "map.k0-202" (map-case 0 202))
+    (w/row "map.k0-203" (map-case 0 203))
+    (w/row "map.k0-206" (map-case 0 206))
+    (w/row "map.k0-207" (map-case 0 207))
+    (w/row "map.k0-401" (map-case 0 401))
+    (w/row "map.k0-410" (map-case 0 410))
+    (w/row "map.k0-412" (map-case 0 412))
+    (w/row "map.k0-501" (map-case 0 501))
+    (w/row "map.k0-515" (map-case 0 515))
+    (w/row "map.k0-516" (map-case 0 516))
+    (w/row "map.k0-651" (map-case 0 651))
+    (w/row "map.k0-652" (map-case 0 652))
+    (w/row "map.k0-701" (map-case 0 701))
+    (w/row "map.k0-705" (map-case 0 705))
+    (w/row "map.k0-1" (map-case 0 1))
+    (w/row "map.k0-901" (map-case 0 901))
+    (w/row "map.k0-903" (map-case 0 903))
+    (w/row "map.k1-1" (map-case 1 1))
+    (w/row "map.k1-103" (map-case 1 103))
+    (w/row "map.k2-neg1" (map-case 2 -1))
+    (w/row "map.k2-neg5" (map-case 2 -5))
+    (w/row "map.k2-neg6" (map-case 2 -6))
+    (w/row "map.k2-0" (map-case 2 0))
+    (w/row "map.k3-neg1" (map-case 3 -1))
+    (w/row "map.k3-neg4" (map-case 3 -4))
+    (w/row "map.k3-neg9" (map-case 3 -9))
+    (w/row "map.badkind" (map-case 9 101))))
+
+;; Rows for bind, seal reply and sync io.
+(def- rows-bind-seal () -> (list w/Row) !ffi
+  (list
+    (w/row "bind.st" (bind-case 0 5 0))
+    (w/row "bind.ok" (bind-case 0 0 0))
+    (w/row "bind.direct" (bind-case 1 0 -15))
+    (w/row "bind.indirect" (bind-case 0 0 -4))
+    (w/row "bind.other" (bind-case 0 0 -5))
+    (w/row "seal.k11-ok" (seal-reply-case 11 0 0))
+    (w/row "seal.k11-err" (seal-reply-case 11 -4 0))
+    (w/row "seal.seg-neg1" (seal-reply-case 3 -1 0))
+    (w/row "seal.log-neg6" (seal-reply-case 5 -6 0))
+    (w/row "seal.neg" (seal-reply-case 3 -4 0))
+    (w/row "seal.zero" (seal-reply-case 3 0 10))
+    (w/row "seal.over" (seal-reply-case 3 11 10))
+    (w/row "seal.k0-ne" (seal-reply-case 0 5 10))
+    (w/row "sync.k0-zero" (sync-io-case 0 0 0 0))
+    (w/row "sync.k0-cap" (sync-io-case 0 1 100 100))
+    (w/row "sync.k0-cap2" (sync-io-case 0 1 100 200))
+    (w/row "sync.k0-big" (sync-io-case 0 1 3669953 99999999))
+    (w/row "sync.k8" (sync-io-case 8 1 100 0))
+    (w/row "sync.k9" (sync-io-case 9 1 100 0))
+    (w/row "sync.k9-big" (sync-io-case 9 1 3670017 0))
+    (w/row "sync.baddir" (sync-io-case 8 3 100 0))
+    (w/row "sync.badkind" (sync-io-case 1 1 100 0))))
+
+;; Rows for exec plan, live and exit trap.
+(def- rows-exec-live () -> (list w/Row) !ffi
+  (list
+    (w/row "exec.p0-s0" (exec-case 0 0 0 0))
+    (w/row "exec.p0-big" (exec-case 0 9000 0 1))
+    (w/row "exec.p0-small" (exec-case 0 100 0 1))
+    (w/row "exec.p1" (exec-case 1 2000 0 1))
+    (w/row "exec.p2-need" (exec-case 2 -100 0 0))
+    (w/row "exec.p2-neg" (exec-case 2 -65 0 0))
+    (w/row "exec.p3-over" (exec-case 3 17 16 0))
+    (w/row "exec.p3-ok" (exec-case 3 16 16 0))
+    (w/row "exec.badphase" (exec-case 4 16 16 0))
+    (w/row "live.ok" (live-case 0 1 1 1 0))
+    (w/row "live.state" (live-case 1 1 1 1 0))
+    (w/row "live.started" (live-case 0 0 1 1 0))
+    (w/row "live.eh0" (live-case 0 1 0 1 0))
+    (w/row "live.blocked" (live-case 0 1 1 1 1))
+    (w/row "exit.shutdown" (exit-case 0 0 0 0 0))
+    (w/row "exit.native" (exit-case 1 0 1 1 0))
+    (w/row "exit.native0" (exit-case 1 0 0 1 0))
+    (w/row "exit.managed" (exit-case 0 0 1 1 0))
+    (w/row "exit.managed-ok" (exit-case 0 0 0 1 0))
+    (w/row "exit.reply" (exit-case 0 0 1 1 1))))
+
+;; Rows for read-rc, classify, serve and ptr table.
+(def- rows-read-serve () -> (list w/Row) !ffi
+  (list
+    (w/row "read.ok" (readrc-case 100 0 0 200 10 nil))
+    (w/row "read.short" (readrc-case 5 0 0 200 10 nil))
+    (w/row "read.over" (readrc-case 300 0 0 200 10 nil))
+    (w/row "read.need" (readrc-case -100 0 -50 200 0 nil))
+    (w/row "read.need0" (readrc-case -64 0 -50 200 0 nil))
+    (w/row "read.map" (readrc-case -5 0 -50 200 0 nil))
+    (w/row "read.outnull" (readrc-case 100 0 0 200 10 t))
+    (w/row "class.m0" (classify-case 0 100 0 0 200 10 nil nil))
+    (w/row "class.m1-ok" (classify-case 1 0 100 200 1 0 nil nil))
+    (w/row "class.m1-herr" (classify-case 1 1 100 200 1 0 nil nil))
+    (w/row "class.m1-arcneg" (classify-case 1 0 -15 200 1 0 nil nil))
+    (w/row "class.m1-arcneg2" (classify-case 1 0 -5 200 1 0 nil nil))
+    (w/row "class.m1-arcbig" (classify-case 1 0 300 200 1 0 nil nil))
+    (w/row "class.m2-ok" (classify-case 2 0 100 0 0 0 nil nil))
+    (w/row "class.m3-ok" (classify-case 3 100 200 0 0 0 nil nil))
+    (w/row "class.m4-21" (classify-case 4 21 0 1 0 0 nil nil))
+    (w/row "class.badmode" (classify-case 9 0 0 0 0 0 nil nil))
+    (w/row "serve.op0" (serve-case 1 2 3 4 5 "00" 64 24 nil nil))
+    (w/row "serve.op23" (serve-case 23 2 3 100 5 "01020304" 128 24 nil nil))
+    (w/row "serve.op26" (serve-case 26 2 3 4 99 "00" 64 24 nil nil))
+    (w/row "serve.short" (serve-case 1 2 3 4 5 "00" 64 23 nil nil))
+    (w/row "ptrtab.m0-hit" (ptrtab-case "0100000000000000" 8 0 0))
+    (w/row "ptrtab.m0-miss" (ptrtab-case "0000000000000000" 8 0 0))
+    (w/row "ptrtab.m1" (ptrtab-case "00000000000000000000000000000000" 16 99 1))
+    (w/row "ptrtab.m1-full" (ptrtab-case "01000000000000000100000000000000" 16 99 1))
+    (w/row "ptrtab.m2" (ptrtab-case "63000000000000000000000000000000" 16 99 2))
+    (w/row "ptrtab.short" (ptrtab-case "0102" 2 99 1))
+    (w/row "admr.ok" (admr-case "41444d5201000000150000000000000000000000000000000000000000000000" 21 0 nil))
+    (w/row "admr.short" (admr-case "41444d52" 4 0 nil))
+    (w/row "admr.exact" (admr-exact-case))
+    (w/row "admr.refuse" (admr-refuse-case))
+    (w/row "admr.badmagic" (admr-case "42444d520100000015000000000000000000000000" 21 0 nil))
+    (w/row "admr.badlenfield" (admr-case "41444d520100000016000000000000000000000000" 21 0 nil))
+    (w/row "admr.badcrc" (admr-case "41444d520100000015000000000000000001000000" 21 0 nil))
+    (w/row "admr.shortlen" (admr-case "41444d5201000000140000000000000000000000" 20 0 nil))
+    (w/row "admr.outnull" (admr-case "41444d520100000015000000000000000000000000" 21 0 t))
+    (w/row "read.exact" (readrc-exact-case))
+    (w/row "read.refuse" (readrc-refuse-case))
+    (w/row "class.exact" (classify-exact-case))
+    (w/row "class.refuse" (classify-refuse-case))
+    (w/row "serve.exact" (serve-exact-case))
+    (w/row "serve.refuse" (serve-refuse-case))
+    (w/row "ptrtab.exact" (ptrtab-exact-case))
+    (w/row "ptrtab.refuse" (ptrtab-refuse-case))))
+
+;; Assemble every group.
+(def- rows () -> (list w/Row) !ffi
+  (append (append (rows-map) (rows-bind-seal)) (append (rows-exec-live) (rows-read-serve))))
+
+;; Put one expected value; the map goes last for the threading form.
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+;; Wants from the Python models, never from running the leaf.
+(def- wants () -> (map str str)
+  (->> (map)
+    (put-want "map.k0-0" "rc=0")
+    (put-want "map.k0-100" "rc=-2")
+    (put-want "map.k0-101" "rc=-1")
+    (put-want "map.k0-103" "rc=-3")
+    (put-want "map.k0-105" "rc=-13")
+    (put-want "map.k0-108" "rc=-20")
+    (put-want "map.k0-109" "rc=-11")
+    (put-want "map.k0-110" "rc=-10")
+    (put-want "map.k0-112" "rc=-6")
+    (put-want "map.k0-114" "rc=-2")
+    (put-want "map.k0-115" "rc=-17")
+    (put-want "map.k0-116" "rc=-2")
+    (put-want "map.k0-201" "rc=-1")
+    (put-want "map.k0-202" "rc=-1")
+    (put-want "map.k0-203" "rc=-11")
+    (put-want "map.k0-206" "rc=-20")
+    (put-want "map.k0-207" "rc=-6")
+    (put-want "map.k0-401" "rc=-1")
+    (put-want "map.k0-410" "rc=-11")
+    (put-want "map.k0-412" "rc=-11")
+    (put-want "map.k0-501" "rc=-1")
+    (put-want "map.k0-515" "rc=-10")
+    (put-want "map.k0-516" "rc=-11")
+    (put-want "map.k0-651" "rc=-1")
+    (put-want "map.k0-652" "rc=-6")
+    (put-want "map.k0-701" "rc=-1")
+    (put-want "map.k0-705" "rc=-11")
+    (put-want "map.k0-1" "rc=-11")
+    (put-want "map.k0-901" "rc=-1")
+    (put-want "map.k0-903" "rc=-5")
+    (put-want "map.k1-1" "rc=-11")
+    (put-want "map.k1-103" "rc=-3")
+    (put-want "map.k2-neg1" "rc=-1")
+    (put-want "map.k2-neg5" "rc=-2")
+    (put-want "map.k2-neg6" "rc=-5")
+    (put-want "map.k2-0" "rc=-16")
+    (put-want "map.k3-neg1" "rc=-17")
+    (put-want "map.k3-neg4" "rc=-6")
+    (put-want "map.k3-neg9" "rc=-6")
+    (put-want "map.badkind" "rc=-2")
+    (put-want "bind.st" "rc=5")
+    (put-want "bind.ok" "rc=1")
+    (put-want "bind.direct" "rc=0")
+    (put-want "bind.indirect" "rc=0")
+    (put-want "bind.other" "rc=-2")
+    (put-want "seal.k11-ok" "rc=0")
+    (put-want "seal.k11-err" "rc=-6")
+    (put-want "seal.seg-neg1" "rc=-6")
+    (put-want "seal.log-neg6" "rc=-6")
+    (put-want "seal.neg" "rc=-6")
+    (put-want "seal.zero" "rc=-13")
+    (put-want "seal.over" "rc=-13")
+    (put-want "seal.k0-ne" "rc=-6")
+    (put-want "sync.k0-zero" "rc=0")
+    (put-want "sync.k0-cap" "rc=2")
+    (put-want "sync.k0-cap2" "rc=1")
+    (put-want "sync.k0-big" "rc=-1")
+    (put-want "sync.k8" "rc=124")
+    (put-want "sync.k9" "rc=100")
+    (put-want "sync.k9-big" "rc=-1")
+    (put-want "sync.baddir" "rc=-1")
+    (put-want "sync.badkind" "rc=-1")
+    (put-want "exec.p0-s0" "rc=4096")
+    (put-want "exec.p0-big" "rc=9000")
+    (put-want "exec.p0-small" "rc=8192")
+    (put-want "exec.p1" "rc=4096")
+    (put-want "exec.p2-need" "rc=36")
+    (put-want "exec.p2-neg" "rc=1")
+    (put-want "exec.p3-over" "rc=-2")
+    (put-want "exec.p3-ok" "rc=0")
+    (put-want "exec.badphase" "rc=-2")
+    (put-want "live.ok" "rc=0")
+    (put-want "live.state" "rc=-13")
+    (put-want "live.started" "rc=-12")
+    (put-want "live.eh0" "rc=-12")
+    (put-want "live.blocked" "rc=-1")
+    (put-want "exit.shutdown" "rc=1")
+    (put-want "exit.native" "rc=1")
+    (put-want "exit.native0" "rc=0")
+    (put-want "exit.managed" "rc=1")
+    (put-want "exit.managed-ok" "rc=0")
+    (put-want "exit.reply" "rc=0")
+    (put-want "read.ok" "rc=0|out=100")
+    (put-want "read.short" "rc=-2|out=0")
+    (put-want "read.over" "rc=-2|out=0")
+    (put-want "read.need" "rc=-11|out=100")
+    (put-want "read.need0" "rc=-11|out=64")
+    (put-want "read.map" "rc=-2|out=0")
+    (put-want "read.outnull" "rc=-16|out=null")
+    (put-want "class.m0" "rc=0|out=100,0,0")
+    (put-want "class.m1-ok" "rc=0|out=0,0,0")
+    (put-want "class.m1-herr" "rc=1|out=-14,0,0")
+    (put-want "class.m1-arcneg" "rc=-1|out=-12,0,1")
+    (put-want "class.m1-arcneg2" "rc=-1|out=-2,0,1")
+    (put-want "class.m1-arcbig" "rc=-1|out=-14,1,0")
+    (put-want "class.m2-ok" "rc=0|out=0,0,0")
+    (put-want "class.m3-ok" "rc=0|out=0,0,0")
+    (put-want "class.m4-21" "rc=1|out=0,0,0")
+    (put-want "class.badmode" "rc=-16|out=0,0,0")
+    (put-want "serve.op0" "rc=1|cmd=24:010000000000000002000000000000000300000000000000|scratch=64:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "serve.op23" "rc=1|cmd=24:170000000000000002000000000000000300000000000000|scratch=128:0000000000000000000000000000000000000000000000006400000001020304000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "serve.op26" "rc=1|cmd=24:1a0000000000000002000000000000000300000000000000|scratch=64:00000000000000000000000000000000000000000000000063000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "serve.short" "rc=0|cmd=23:0000000000000000000000000000000000000000000000|scratch=64:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "ptrtab.m0-hit" "rc=1|tab=8:0100000000000000")
+    (put-want "ptrtab.m0-miss" "rc=0|tab=8:0000000000000000")
+    (put-want "ptrtab.m1" "rc=0|tab=16:63000000000000000000000000000000")
+    (put-want "ptrtab.m1-full" "rc=-1|tab=16:01000000000000000100000000000000")
+    (put-want "ptrtab.m2" "rc=0|tab=16:00000000000000000000000000000000")
+    (put-want "ptrtab.short" "rc=-1|tab=2:0102")
+    (put-want "admr.ok" "rc=1|st=0")
+    (put-want "admr.short" "rc=0|st=0")
+    (put-want "admr.exact" "rc=1|g=y|gr=y")
+    (put-want "admr.refuse" "rc=0|g=y")
+    (put-want "admr.badmagic" "rc=0|st=0")
+    (put-want "admr.badlenfield" "rc=0|st=0")
+    (put-want "admr.badcrc" "rc=0|st=0")
+    (put-want "admr.shortlen" "rc=0|st=0")
+    (put-want "admr.outnull" "rc=0|st=null")
+    (put-want "read.exact" "rc=0|g=y")
+    (put-want "read.refuse" "rc=-2|g=y")
+    (put-want "class.exact" "rc=0|g=y")
+    (put-want "class.refuse" "rc=-16|g=y")
+    (put-want "serve.exact" "rc=1|g=y|y")
+    (put-want "serve.refuse" "rc=0|g=y|y")
+    (put-want "ptrtab.exact" "rc=0|g=y")
+    (put-want "ptrtab.refuse" "rc=-1|g=y")))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows) (wants)))

@@ -164,6 +164,7 @@
     "win64_crdt_fsm_parse_parity_test.aln"
     "wasm32_serial_par_r6_test.aln"
     "win64_wide_simd_test.aln"
+    "win64_db_mobile_adm_store_leaf_s_parity_test.aln"
     "win64_net_proto_mods_parity_test.aln"
     "win64_media_meta_build_orient_webp_parity_test.aln"
     "win64_db_mobile_parity_test.aln"
