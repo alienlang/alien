@@ -1,0 +1,192 @@
+;;; Drives the C ABI of libalien_ml_rt.so on a GPU: a plan that adds two arrays and casts the sum to BF16, replayed from a
+;;; CUDA graph whose nodes read and write the caller's own buffers, and the memory pools of two contexts.
+;;; m13_cr11_cg_zerocopy_test.aln builds this program and runs it on the real libraries, or on fake_runtime.als.
+;;;
+;;;   zero_copy_driver FACTS TARGET LIBRARY
+;;;
+;;; C types: RtDlPtrArg RtFfiTensorView RtDlPoolStats RtDlPlanPatchStats
+;;; C fields: RtDlPtrArg dev_ptr numel dtype flags
+;;; C fields: RtFfiTensorView dev_ptr
+;;; C fields: RtDlPoolStats pool_bytes cap_bytes entries trims trimmed_bytes evictions
+;;; C fields: RtDlPlanPatchStats patch_enable patch_live patch_inputs patch_outputs hits fallbacks d2d_bytes_saved
+;;; C constants: RT_FFI_F32 RT_FFI_BF16 RT_DLPACK_RUN_ASYNC RT_DLPACK_RUN_NO_CGRAPH RT_DLPACK_RUN_CG_PATCH
+;;; C constants: RT_DLPACK_STREAM_RESTORE
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import gpu_probe_drivers.runtime_library :as r)
+(import gpu_probe_drivers.busy_stream :as busy)
+
+;; Elements of every array, and the bytes of one with floats and of one with BF16.
+(def- n () -> i64 4194304)
+(def- wide () -> i64 (fx* 4 (n)))
+(def- half () -> i64 (fx* 2 (n)))
+
+;; Arrays of one kind: three handles and their device addresses. Set k has inputs x and y, outputs z0 and z1 of patched
+;; runs, and outputs r0 and r1 of plain ones.
+(struct Set (x r/Tensor) (y r/Tensor) (z0 r/Tensor) (z1 r/Tensor) (r0 r/Tensor) (r1 r/Tensor))
+
+;; Writes the inputs of set j to host arrays x and y.
+(def- fill-inputs! ((x int) (y int) (j i64)) -> bool !ffi
+  (k/times (i 0 (n))
+    (k/f32! x i (f64- (f64* 0.25 (f64 (fxmod (fx+ (fx* 7 i) (fx* 13 j)) 1009))) 120.0))
+    (k/f32! y i (f64* 0.5 (f64 (fxmod (fx+ (fx* 3 i) j) 517))))))
+
+;; Uploads set j. The host arrays keep its inputs.
+(def- new-set! ((st int) (hx int) (hy int) (zeros int) (j i64)) -> Set !ffi
+  (let ((up (lambda ((dtype str) (p int)) -> r/Tensor (r/upload! st dtype p (n)))))
+    (fill-inputs! hx hy j)
+    (let* ((x (up "RT_FFI_F32" hx)) (y (up "RT_FFI_F32" hy)) (z0 (up "RT_FFI_F32" zeros)) (z1 (up "RT_FFI_BF16" zeros))
+           (r0 (up "RT_FFI_F32" zeros)) (r1 (up "RT_FFI_BF16" zeros)))
+      (make-set x y z0 z1 r0 r1))))
+(def- free-set! ((st int) (x Set)) -> bool !ffi
+  (k/each (t0 (list (set-x x) (set-y x) (set-z0 x) (set-z1 x) (set-r0 x) (set-r1 x)))
+    (r/must! "free" (fx= (r/free! st t0) 0))))
+
+;; Runs the plan on the arrays at device addresses x and y, with outputs at z0 and z1. Gives its status.
+(def- run ((st int) (plan int) (stream int) (x int) (y int) (z0 int) (z1 int) (flags i64)) -> i64 !ffi
+  (r/run st plan stream (list (cons x "RT_FFI_F32") (cons y "RT_FFI_F32"))
+         (list (cons z0 "RT_FFI_F32") (cons z1 "RT_FFI_BF16")) (n) flags))
+(def- patched () -> i64 !ffi (c/const "RT_DLPACK_RUN_CG_PATCH"))
+
+;; Fails unless n bytes of two tensors are equal. a and b are host buffers for them.
+(def- same! ((what str) (st int) (t1 r/Tensor) (t2 r/Tensor) (nb i64) (a int) (b int)) -> bool !ffi
+  (r/download! st t1 a nb)
+  (r/download! st t2 b nb)
+  (r/must! what (k/same-bytes? a b nb)))
+
+;; Plain runs of every set, then six patched ones whose outputs go to another set each time.
+(def- check-replays! ((st int) (plan int) (stream int) (sets (vec any)) (a int) (b int)) -> bool !ffi
+  (k/times (j 0 3)
+    (let ((x (at sets j)))
+      (r/must! "eager reference run"
+        (fx= (run st plan stream (r/dev (set-x x)) (r/dev (set-y x)) (r/dev (set-r0 x))
+                  (r/dev (set-r1 x)) (c/const "RT_DLPACK_RUN_NO_CGRAPH")) 0))))
+  (k/times (step 0 6)
+    (let ((in (at sets (fxmod step 3))) (out (at sets (fxmod (fx+ step 1) 3))))
+      (r/must! "patched run"
+        (fx= (run st plan stream (r/dev (set-x in)) (r/dev (set-y in))
+                  (r/dev (set-z0 out)) (r/dev (set-z1 out)) (patched)) 0))
+      (same! "patched == eager bits" st (set-z0 out) (set-r0 in) (wide) a b)
+      (same! "patched == eager bits" st (set-z1 out) (set-r1 in) (half) a b))))
+
+;; Counter nm of the patched runs of a plan.
+(def- patch-stats! ((st int) (plan int) (out int)) -> bool !ffi
+  (r/must! "patch stats" (fx= (r/patch-stats st plan out) 0)))
+(def- stat ((p int) (nm str)) -> int !ffi (c/get p (cat "RtDlPlanPatchStats." nm)))
+(def- check-counters! ((st int) (plan int) (stats int)) -> int !ffi
+  (patch-stats! st plan stats)
+  (r/must! "patch stats"
+    (and (= (stat stats "patch_enable") 1) (= (stat stats "patch_live") 1)
+         (= (stat stats "patch_inputs") 2) (= (stat stats "patch_outputs") 2)
+         (> (stat stats "hits") 0)
+         (> (stat stats "d2d_bytes_saved") 0)))
+  (stat stats "fallbacks"))
+
+;; An output that is aligned to its elements but not to 256 bytes, and one that is an input too, are staged and still
+;; exact. Returns the first tensor, which has 128 more elements.
+(def- check-staged! ((st int) (plan int) (stream int) (sets (vec any)) (hx int) (zeros int) (a int) (b int)) -> r/Tensor
+  !ffi
+  (let* ((s0 (at sets 0)) (s1 (at sets 1)) (s2 (at sets 2))
+         (long (r/upload! st "RT_FFI_F32" zeros (fx+ (n) 128))) (all (fx+ (wide) 512)) (host (k/buf all)))
+    (r/must! "misaligned run"
+      (fx= (run st plan stream (r/dev (set-x s0)) (r/dev (set-y s0)) (+ (r/dev long) 4) (r/dev (set-z1 s1)) (patched))
+           0))
+    (r/download! st long host all)
+    (r/download! st (set-r0 s0) a (wide))
+    (r/must! "misaligned exact" (k/same-bytes? (+ host 4) a (wide)))
+    (let ((both (r/upload! st "RT_FFI_F32" hx (n))))
+      (r/must! "aliased run"
+        (fx= (run st plan stream (r/dev both) (r/dev (set-y s2)) (r/dev both) (r/dev (set-z1 s0)) (patched)) 0))
+      (same! "aliased exact" st both (set-r0 s2) (wide) a b)
+      (r/must! "free" (fx= (r/free! st both) 0)))
+    long))
+
+;; Counter nm of the pool of a session, after a new reading.
+(def- pool! ((what str) (st int) (out int)) -> bool !ffi (r/must! what (fx= (r/pool-stats st out) 0)))
+(def- pooled ((p int) (nm str)) -> int !ffi (c/get p (cat "RtDlPoolStats." nm)))
+
+;; Allocates and frees 560 MiB on session sb, whose pool must stay below its cap of 64 MiB. Then trims it to nothing. The
+;; pool of session sa keeps its own cap. Gives the bytes that the trim freed.
+(def- check-pools! ((sa int) (sb int) (plan int) (x Set)) -> int !ffi
+  (let ((pa (c/new "RtDlPoolStats")) (pb (c/new "RtDlPoolStats")) (freed (k/i64s '(0))) (cap (fx* 64 1048576)))
+    (r/must! "plan id is per context"
+      (not (fx= (run sb plan 0 (r/dev (set-x x)) (r/dev (set-y x)) (r/dev (set-z0 x)) (r/dev (set-z1 x)) (patched)) 0)))
+    (r/must! "pool cap" (and (fx= (r/set-cap sb 64) 0) (not (fx= (r/set-cap sb 16777217) 0))))
+    (pool! "pool stats a" sa pa)
+    (k/times (_rep 0 4)
+      (k/each (mb '(1 3 8 16 24 40 48))
+        (let ((h (r/ask! sb (cat "ALLOC f32 " (str (fx* 262144 mb))))))
+          (r/must! "free" (>= (r/request sb (cat "FREE " (str h))) 0))
+          (pool! "pool under cap" sb pb)
+          (r/must! "pool under cap" (and (<= (pooled pb "pool_bytes") cap) (= (pooled pb "cap_bytes") cap))))))
+    (r/must! "stress volume" (fx>= (fx* 4 (apply + '(1 3 8 16 24 40 48))) 512))
+    (r/must! "trim to 0" (fx= (r/trim sb 0 freed) 0))
+    (pool! "trim to 0" sb pb)
+    (r/must! "trim to 0"
+      (and (= (pooled pb "pool_bytes") 0) (= (pooled pb "entries") 0)
+           (> (pooled pb "trims") 0) (> (pooled pb "evictions") 0)))
+    (let ((cap-a (pooled pa "cap_bytes")))
+      (pool! "context a untouched" sa pa)
+      (r/must! "context a untouched" (= (pooled pa "cap_bytes") cap-a)))
+    (ffi-read-u64 freed 0)))
+
+;; Frees a block above the pool's cap while runs that write to it wait behind a busy stream of the caller, which the
+;; session has adopted or not. The free must wait for the stream, and count one eviction of exactly this block.
+(def- check-over-cap! ((st int) (plan int) (g busy/Stream) (adopt bool) (x Set) (zeros int)) -> bool !ffi
+  (let ((before (c/new "RtDlPoolStats")) (after (c/new "RtDlPoolStats"))
+        (block (r/upload! st "RT_FFI_F32" zeros (n))) (stream (busy/handle g))
+        (flags (fx+ (c/const "RT_DLPACK_RUN_ASYNC") (patched))))
+    (if adopt (r/must! "adopt caller stream" (fx= (r/set-stream st stream) 0)) nil)
+    (pool! "pool stats before the over-cap free" st before)
+    (k/times (i 0 8)
+      (if (fx= i 7) (r/must! "host node" (fx= (busy/hold! g) 0)) nil)
+      (r/must! "async replay on the caller stream"
+        (fx= (run st plan stream (r/dev (set-x x)) (r/dev (set-y x)) (r/dev block) (r/dev (set-z1 x)) flags) 0)))
+    (r/must! "over-cap free" (fx= (r/free! st block) 0))
+    (r/must! "over-cap free joined the caller stream first" (fx= (busy/query g) 0))
+    (pool! "over-cap eviction telemetry" st after)
+    (r/must! "over-cap eviction telemetry"
+      (and (= (pooled after "evictions") (+ (pooled before "evictions") 1))
+           (= (pooled after "trimmed_bytes") (+ (pooled before "trimmed_bytes") (wide)))
+           (= (pooled after "pool_bytes") (pooled before "pool_bytes"))))
+    (if adopt (r/must! "restore stream" (fx= (r/set-stream st (c/wide-const "RT_DLPACK_STREAM_RESTORE")) 0)) nil)
+    t))
+
+;; Everything on two contexts of device 0. Returns the line of the verdict.
+(def- check-all! () -> str !ffi
+  (k/scope
+    (let* ((sa (r/session!)) (sb (r/session!)) (_s (r/must! "two CUDA contexts" (and (not (= sa 0)) (not (= sb 0)))))
+           (plan (r/ask! sa "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:1;CAST bf16 r:0"))
+           (hx (k/buf (wide))) (hy (k/buf (wide))) (zeros (k/zbuf (fx+ (wide) 512)))
+           (a (k/buf (wide))) (b (k/buf (wide))) (s0 (new-set! sa hx hy zeros 0)) (s1 (new-set! sa hx hy zeros 1))
+           (s2 (new-set! sa hx hy zeros 2)) (sets (vec s0 s1 s2))
+           (stream (r/stream-of! sa)) (stats (c/new "RtDlPlanPatchStats")))
+      (check-replays! sa plan stream sets a b)
+      (let* ((staged (check-counters! sa plan stats)) (long (check-staged! sa plan stream sets hx zeros a b)))
+        (patch-stats! sa plan stats)
+        (r/must! "fallbacks counted" (> (stat stats "fallbacks") staged))
+        (let ((freed (check-pools! sa sb plan s0)) (g (busy/open!)))
+          (r/must! "pool cap 8 MiB" (fx= (r/set-cap sa 8) 0))
+          (check-over-cap! sa plan g nil s0 zeros)
+          (check-over-cap! sa plan g t s0 zeros)
+          (same! "caller-stream replays exact" sa (set-z1 s0) (set-r1 s0) (half) a b)
+          (busy/close! g)
+          (k/each (x (list s0 s1 s2)) (free-set! sa x))
+          (r/must! "free" (fx= (r/free! sa long) 0))
+          (r/must! "destroy" (and (fx= (r/end-session! sb) 0) (fx= (r/end-session! sa) 0)))
+          (cat "FFI_CG_ZEROCOPY_OK hits=" (str (stat stats "hits"))
+               " saved=" (str (stat stats "d2d_bytes_saved")) " fallbacks="
+               (str (stat stats "fallbacks")) " freed=" (str freed)))))))
+
+;; Loads the library and runs the checks.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (if (not (fx= (len av) 4)) (progn (print "FAIL usage") 2)
+      (progn
+        (k/scope
+          (c/load-facts! (nth 1 av))
+          (r/open! (nth 3 av))
+          (print (check-all!)))
+        0))))

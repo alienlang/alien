@@ -1,0 +1,78 @@
+;;; Checks that fake_cuda.als refuses what a CUDA driver may not get: freed memory, destroyed streams, unknown contexts, and
+;;; addresses and handles that lost their top byte or a low bit. m13_cr17_moe_v2_test.aln runs this program.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.expect :as x)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; Driver function name.
+(def- entry ((name str)) -> int !ffi
+  (let ((p (c-dlsym (k/tally 1) name))) (k/chk! (cat "the stand-in has " name) (not (= p 0))) p))
+;; Calls with one address or handle, and ones that store an address in out.
+(def- on ((name str) (p int)) -> i64 !ffi (call-c-fn (c-fn (u64) -> i32) (entry name) p))
+(def- alloc ((out int) (n i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u64) -> i32) (entry "cuMemAlloc_v2") out n))
+(def- upload ((p int) (from int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry "cuMemcpyHtoD_v2") p from n))
+(def- download ((to int) (p int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry "cuMemcpyDtoH_v2") to p n))
+(def- numbered ((name str) (out int) (i i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr i32) -> i32) (entry name) out i))
+
+;; v without its top byte.
+(def- untagged ((v int)) -> int (mod v (u64-shl 1 56)))
+
+;; The first block has the address 0xb400000000010000. It takes 64 bytes and no more, and only until it is freed.
+(def- check-memory ((out int) (host int)) -> bool !ffi
+  (x/want! ((alloc out 64) 0) ((ffi-read-u64 out 0) (x/word64 (x/hx "b4000000") 65536)))
+  (let ((p (ffi-read-u64 out 0)) (back (k/dirty 64 90)))
+    (x/want! ((upload p host 64) 0) ((download back p 64) 0) ((k/same-bytes? back host 64) t)
+             ((upload p host 65) 1) ((upload (+ p 1) host 64)
+                                     1) ((upload (- p 1) host 64) 1) ((upload (untagged p) host 64) 1)
+             ((upload host host 64) 1) ((on "cuMemFree_v2" (+ p 1)) 1) ((on "cuMemFree_v2" (untagged p)) 1)
+             ((on "cuMemFree_v2" p) 0) ((on "cuMemFree_v2" p) 1) ((upload p host 64) 1) ((download back p 64) 1)
+             ((alloc out 64) 0) ((= (ffi-read-u64 out 0) p) nil)
+             ((on "cuMemFree_v2" (ffi-read-u64 out 0)) 0))))
+
+;; Lets a host function sleep on the stream s.
+(def- hold ((s int) (us i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr c-ptr) -> i32) (entry "cuLaunchHostFunc") s (c-dlsym 0 "host_sleep") us))
+
+;; A stream lives until it is destroyed, which waits for a host function that sleeps.
+(def- check-stream ((out int) (context int)) -> bool !ffi
+  (x/want! ((numbered "cuStreamCreate" out 1) 0))
+  (let ((s (ffi-read-u64 out 0)))
+    (x/want! ((k/low32 (/ s (u64-shl 1 56))) 180) ((on "cuStreamQuery" s) 0)
+             ((on "cuStreamQuery" (untagged s)) 400) ((on "cuStreamQuery" context) 400)
+             ((on "cuStreamDestroy_v2" (+ s 16)) 400) ((hold s 100000) 0)
+             ((on "cuStreamQuery" s) 600) ((on "cuStreamDestroy_v2" s) 0) ((on "cuStreamDestroy_v2" s) 400)
+             ((on "cuStreamQuery" s) 400))))
+
+;; A module lives until it is unloaded, or until the last release of the context.
+(def- check-module ((out int) (text int)) -> bool !ffi
+  (let ((load (lambda () -> i64 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry "cuModuleLoadData") out text))))
+    (x/want! ((load) 0) ((on "cuModuleUnload" (+ (ffi-read-u64 out 0) 16)) 400)
+             ((on "cuModuleUnload" (ffi-read-u64 out 0)) 0)
+             ((on "cuModuleUnload" (ffi-read-u64 out 0)) 400) ((load) 0))))
+
+;; No device before cuInit, and nothing without a current context.
+(def main () -> i64 (!io !ffi)
+  (k/tally! 1 (c-dlopen "libcuda.so.1" 2))
+  (k/scope
+    (let ((out (k/dirty 8 90)) (host (k/fill64! (k/buf 65) 65)))
+      (x/want! ((numbered "cuDeviceGet" out 0) 3) ((call-c-fn (c-fn (u32) -> i32) (entry "cuInit") 0) 0)
+               ((numbered "cuDeviceGet" out 1) 101)
+               ((numbered "cuDeviceGet" out 0) 0)
+               ((ffi-read-i32 out 0) 5) ((alloc out 64) 201) ((numbered "cuDevicePrimaryCtxRetain" out 0) 101)
+               ((numbered "cuDevicePrimaryCtxRetain" out 5) 0))
+      (let ((context (ffi-read-u64 out 0)))
+        (x/want! ((on "cuCtxPushCurrent_v2" (untagged context)) 201) ((on "cuCtxPushCurrent_v2" context) 0))
+        (check-memory out host)
+        (check-stream out context)
+        (check-module out (k/cstr "module text"))
+        (x/want! ((on "cuCtxPopCurrent_v2" out) 0) ((ffi-read-u64 out 0) context) ((alloc out 64) 201)
+                 ((on "cuDevicePrimaryCtxRelease_v2" 5) 0)
+                 ((on "cuDevicePrimaryCtxRelease_v2" 5) 101)))))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS fake_cuda_driver")
+  0)

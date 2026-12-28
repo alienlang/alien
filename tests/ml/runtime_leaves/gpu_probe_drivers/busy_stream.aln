@@ -1,0 +1,52 @@
+;;; A CUDA stream of the caller, which a host function keeps busy for 100 ms. CUDA calls that function on a thread of its
+;;; own, where no Alien code with a heap may run, so it is the leaf of host_sleep.als.
+
+(module gpu_probe_drivers.busy_stream
+  (import w18_pure_drivers.driver_kit :as k)
+  (import gpu_probe_drivers.runtime_library :as r)
+  (export Stream handle open! close! hold! query)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; The driver library, the primary context, its device and the stream.
+  (struct Stream (cuda int) (context int) (device i64) (stream int))
+  (def handle ((g Stream)) -> int (stream-stream g))
+
+  (def- entry ((cuda int) (name str)) -> int !ffi (let ((p (c-dlsym cuda name))) (r/must! name (not (= p 0))) p))
+
+  ;; Makes the primary context of device 0 current, with a new stream that does not block.
+  (def open! () -> Stream !ffi
+    (let ((cuda (c-dlopen (k/cstr "libcuda.so.1") 2)) (dev (k/i32s '(0)))
+          (context (k/i64s '(0))) (stream (k/i64s '(0))))
+      (r/must! "dlopen libcuda.so.1" (not (= cuda 0)))
+      (r/must! "caller stream" (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cuda "cuDeviceGet") dev 0) 0))
+      (r/must! "caller stream"
+        (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cuda "cuDevicePrimaryCtxRetain") context (ffi-read-i32 dev 0))
+             0))
+      (r/must! "caller stream"
+        (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry cuda "cuCtxPushCurrent_v2") (ffi-read-ptr context 0)) 0))
+      (r/must! "caller stream" (fx= (call-c-fn (c-fn (c-ptr u32) -> i32) (entry cuda "cuStreamCreate") stream 1) 0))
+      (make-stream cuda (ffi-read-ptr context 0) (ffi-read-i32 dev 0) (ffi-read-ptr stream 0))))
+
+  ;; Destroys the stream and lets go of the context.
+  (def close! ((g Stream)) -> bool !ffi
+    (let ((cuda (stream-cuda g)) (old (k/i64s '(0))))
+      (r/must! "caller stream teardown"
+        (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry cuda "cuStreamDestroy_v2") (stream-stream g)) 0))
+      (r/must! "caller stream teardown" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry cuda "cuCtxPopCurrent_v2") old) 0))
+      (r/must! "caller stream teardown" (= (ffi-read-ptr old 0) (stream-context g)))
+      (r/must! "caller stream teardown"
+        (fx= (call-c-fn (c-fn (i32) -> i32) (entry cuda "cuDevicePrimaryCtxRelease_v2") (stream-device g)) 0))
+      (r/must! "dlclose" (fx= (c-dlclose cuda) 0))))
+
+  ;; Status of putting host_sleep(100000) on the stream. Its argument is the pointer that CUDA passes on.
+  (def hold! ((g Stream)) -> i64 !ffi
+    (let* ((self (c-dlopen 0 2)) (sleep (entry self "host_sleep")))
+      (r/must! "dlclose" (fx= (c-dlclose self) 0))
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (entry (stream-cuda g) "cuLaunchHostFunc")
+                 (stream-stream g) sleep 100000)))
+  ;; 0 when all work on the stream is done.
+  (def query ((g Stream)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (entry (stream-cuda g) "cuStreamQuery") (stream-stream g))))

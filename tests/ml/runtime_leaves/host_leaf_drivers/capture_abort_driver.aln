@@ -1,0 +1,39 @@
+;;; Calls the static function of the C runtime that adds a note to an error reply when a request arrives during a CUDA Graph
+;;; capture. The session is only a struct, and the capture ends in a function of this driver.
+;;; C types: RtState
+;;; C fields: RtState cu.is_capturing cu.cuStreamEndCapture
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+
+(extern-c note-abort "c_rt_shm_note_capture_abort" ((st c-ptr) (reply c-ptr) (n u32) (cap u32) (text bool)) -> u32)
+
+;; cuStreamEndCapture: stores no graph and counts itself in tally 1.
+(def- on-end ((_stream int) (graph int)) -> i64 !ffi
+  (k/tally! 1 (+ (k/tally 1) 1))
+  (if (= graph 0) nil (ffi-write-u64 graph 0 0))
+  0)
+
+;; The reply with the note, as long as the function says and without a NUL. The rest of the buffer keeps its 0x5a bytes.
+(def- check-note ((st int)) -> bool !ffi
+  (let* ((line "ERR 0 0 ERR_PARSE bad\n") (reply (k/dirty 128 90))
+         (want "ERR 0 0 ERR_PARSE bad (CUDA Graph capture aborted)\n"))
+    (ffi-write-bytes reply (len line) line)
+    (let ((n (note-abort st reply (len line) 128 t)))
+      (x/want! (n (len want)) ((k/tally 1) 1) ((s/index-of (ffi-read-str reply n) (bytes-byte 0)) -1)
+               ((ffi-read-str reply n) want)
+               ((k/filled? reply 90 n 128) t)))))
+
+;; A session that is capturing.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-note
+      (c/fields! (c/new "RtState") "RtState" ("cu.is_capturing" 1)
+                 ("cu.cuStreamEndCapture" (ffi-callback on-end ((stream c-ptr) (graph c-ptr)) -> i32)))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS capture_abort_driver")
+  0)

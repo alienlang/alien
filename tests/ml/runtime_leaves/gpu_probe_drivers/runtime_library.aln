@@ -1,0 +1,119 @@
+;;; The entry points of libalien_ml_rt.so that zero_copy_driver.aln calls, found with dlsym as an application would. Handles,
+;;; addresses and sizes keep all 64 bits.
+
+(module gpu_probe_drivers.runtime_library
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (export must! open! session! end-session! request ask! Tensor dev upload! download!
+          free! stream-of! set-stream run patch-stats set-cap trim pool-stats)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-write "write" ((fd i32) (text c-str) (n u64)) -> i64)
+  (extern-c c-exit "_exit" ((status i32)) -> void)
+
+  ;; Tally 1 has the library.
+  (def- entry ((name str)) -> int !ffi (c-dlsym (k/tally 1) name))
+  (def- api ((name str)) -> int !ffi (let ((p (entry name))) (must! (cat "dlsym " name) (not (= p 0))) p))
+
+  ;; Ends the program with status 1 unless ok. The report has the library's last error.
+  (def must! ((what str) (ok bool)) -> bool !ffi
+    (if ok t
+      (let* ((f (if (= (k/tally 1) 0) 0 (entry "alien_ml_ffi_last_error")))
+             (p (if (= f 0) 0 (call-c-fn (c-fn () -> c-ptr) f)))
+             (text (cat "FAIL " what " (" (if (= p 0) "" (k/cstr-at p 1024)) ")\n")))
+        (c-write 1 text (len text))
+        (c-exit 1)
+        nil)))
+
+  ;; Loads the library. Every entry point must exist before the first call.
+  (def open! ((path str)) -> bool !ffi
+    (k/tally! 1 (c-dlopen (k/cstr path) 2))
+    (must! (cat "dlopen " path) (not (= (k/tally 1) 0)))
+    (k/each (name '("gpu_create" "destroy" "exec_cmd" "upload" "download" "tensor_view" "free" "last_error"))
+      (api (cat "alien_ml_ffi_" name)))
+    (k/each (name '("get_stream" "set_stream" "plan_run_ptrs" "plan_patch_stats")) (api (cat "alien_ml_dlpack_" name)))
+    (k/each (name '("set_pool_cap_mb" "trim_pool" "pool_stats")) (api (cat "alien_ml_ctx_" name))))
+
+  ;; A session on GPU 0 with two threads, or 0. And its end, as a status.
+  (def session! () -> int !ffi (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (api "alien_ml_ffi_gpu_create") "cuda" 0 2))
+  (def end-session! ((st int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (api "alien_ml_ffi_destroy") st))
+
+  ;; Length of the answer to a request, or a negative status.
+  (def request ((st int) (line str)) -> int !ffi (k/scope (answer st line (k/dirty 512 90))))
+  (def- answer ((st int) (line str) (out int)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64)
+               (api "alien_ml_ffi_exec_cmd") st (k/cstr line) (len line) out 512))
+  ;; The number after the id in the answer "OK ID NUMBER", or 0 without one. The answer must end where the length says.
+  (def ask! ((st int) (line str)) -> int !ffi
+    (k/scope
+      (let* ((out (k/dirty 512 90)) (n (answer st line out)))
+        (must! line (and (>= n 3) (< n 512)))
+        (must! (cat line ": terminated answer") (fx= (ffi-read-u8 out n) 0))
+        (let* ((text (ffi-read-str out n)) (words (s/split-ws text)))
+          (must! line (and (s/starts-with text "OK ") (fx< (s/index-of text (bytes-byte 0)) 0)))
+          (or (if (fx> (len words) 2) (s/parse-uint (nth 2 words)) nil) 0)))))
+
+  ;; A tensor: its handle and device address.
+  (struct Tensor (handle int) (addr int))
+  (def dev ((x Tensor)) -> int (tensor-addr x))
+
+  ;; Copies n elements at p to a new tensor.
+  (def upload! ((st int) (dtype str) (p int) (n i64)) -> Tensor !ffi
+    (k/scope
+      (let ((h (k/i64s '(0))) (view (c/new "RtFfiTensorView")))
+        (must! "upload"
+          (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32)
+                          (api "alien_ml_ffi_upload") st (c/const dtype) p n h) 0))
+        (let ((handle (ffi-read-u64 h 0)))
+          (must! "view"
+            (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (api "alien_ml_ffi_tensor_view") st handle view) 0))
+          (must! "view" (not (= (c/get view "RtFfiTensorView.dev_ptr") 0)))
+          (make-tensor handle (c/get view "RtFfiTensorView.dev_ptr"))))))
+  ;; Fills the nb bytes at p from a tensor of exactly that size.
+  (def download! ((st int) (x Tensor) (p int) (nb i64)) -> bool !ffi
+    (k/scope
+      (let ((got (k/i64s '(0))))
+        (must! "download"
+          (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                          (api "alien_ml_ffi_download") st (tensor-handle x) p nb got) 0))
+        (must! "download" (= (ffi-read-u64 got 0) nb)))))
+  (def free! ((st int) (x Tensor)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> i32) (api "alien_ml_ffi_free") st (tensor-handle x)))
+
+  ;; The stream of a session, and the status of using another one.
+  (def stream-of! ((st int)) -> int !ffi
+    (k/scope
+      (let ((out (k/i64s '(0))))
+        (must! "get stream" (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (api "alien_ml_dlpack_get_stream") st out) 0))
+        (ffi-read-u64 out 0))))
+  (def set-stream ((st int) (stream int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> i32) (api "alien_ml_dlpack_set_stream") st stream))
+
+  ;; An array of RtDlPtrArg for n elements at each (address . type).
+  (def- buffers ((rows (list (pair int str))) (n i64)) -> int !ffi
+    (let ((p (k/zbuf (fx* (len rows) (c/size "RtDlPtrArg")))))
+      (k/times (i 0 (len rows))
+        (c/fields! (c/item p "RtDlPtrArg" i) "RtDlPtrArg" ("dev_ptr" (car (nth i rows)))
+                   ("numel" n) ("dtype" (c/const (cdr (nth i rows))))))
+      p))
+  ;; Status of a run of the plan on the stream.
+  (def run
+    ((st int) (plan int) (stream int) (in (list (pair int str)))
+     (out (list (pair int str))) (n i64) (flags i64)) -> i64 !ffi
+    (k/scope
+      (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                 (api "alien_ml_dlpack_plan_run_ptrs") st plan stream (len in)
+                 (buffers in n)
+                 (len out) (buffers out n) flags)))
+  (def patch-stats ((st int) (plan int) (out int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (api "alien_ml_dlpack_plan_patch_stats") st plan out))
+
+  ;; Statuses of pool calls.
+  (def set-cap ((st int) (mb i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> i32) (api "alien_ml_ctx_set_pool_cap_mb") st mb))
+  (def trim ((st int) (target i64) (freed int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (api "alien_ml_ctx_trim_pool") st target freed))
+  (def pool-stats ((st int) (out int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (api "alien_ml_ctx_pool_stats") st out)))

@@ -1,0 +1,48 @@
+;;; Builds the pure Alien programs in tests/ml/runtime_leaves/gpu_probe_drivers/, and the libraries there that stand in for
+;;; CUDA and for the runtime on hosts without a GPU.
+(module pure_drivers.gpu_probe_runner
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export elf-host? build-probe! stand-in! host-sleep host-object! on-stand-in memchecked)
+
+  ;; Whether libraries here are ELF files, as the stand-ins are.
+  (def elf-host? () -> bool !exec (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux"))
+
+  ;; Runs run_driver.aln with args, which its header describes.
+  (def- run-driver! ((args (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                        "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args) "")))
+      (if (fx= (at r 0) 0) t (error (cat "run_driver " (string-join args " ") ": " (at r 1) (at r 2))))))
+
+  ;; Builds program name in dir and returns its path. flags name C headers whose layout it reads from PATH.facts.
+  (def build-probe! ((dir str) (name str) (cc str) (flags (list str)) (link (list str))) -> str !exec
+    (run-driver! (append (list dir (cat "gpu_probe_drivers/" name) "probe" "build" cc) flags (list "--link") link))
+    (sh/path-join dir (cat name "-probe")))
+
+  ;; What a program links that puts host_sleep on a stream.
+  (def host-sleep () -> str "tests/ml/runtime_leaves/gpu_probe_drivers/host_sleep.als")
+
+  ;; Builds library lib from file name.als there, with one planted fault or 0. With tracing 1 it lists its calls on stderr.
+  (def stand-in! ((name str) (lib str) (fault i64) (tracing i64) (cc str) (link (list str))) -> str !exec
+    (run-driver! (append (list "library" (cat "tests/ml/runtime_leaves/gpu_probe_drivers/" name ".als")
+                               lib (str fault) (str tracing) cc) link))
+    lib)
+
+  ;; Compiles file name.als there to dir/name.o.
+  (def host-object! ((dir str) (name str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (run-driver! (append (list "object" (cat "tests/ml/runtime_leaves/gpu_probe_drivers/" name ".als") obj) flags))
+      obj))
+
+  ;; Environment in which dlopen finds the libraries in dir first.
+  (def on-stand-in ((dir str)) -> (list (pair str (? str))) (list (cons "LD_LIBRARY_PATH" dir)))
+
+  ;; argv under Valgrind: any error, and any block without a pointer to it, is status 99. Without Valgrind, nil.
+  (def memchecked ((dir str) (argv (list str))) -> (list str) (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (vgs/valgrind-argv (str vg) dir
+          (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect")
+                  argv))))))

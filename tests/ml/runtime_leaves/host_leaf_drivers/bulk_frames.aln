@@ -1,0 +1,90 @@
+;;; Bulk transfers of the C runtime in host memory: bytes packed seven bits at a time, a binary frame that updates two
+;;; tensors in place, an output appended to a text reply, and small tensors packed into kernel parameter blocks.
+
+(module host_leaf_drivers.bulk_frames
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import host_leaf_drivers.safetensors_files :as files)
+  (export check-septets check-frame check-param-blocks)
+
+  (extern-c decode-septets "bio_as_decode_septets" ((t c-ptr) (tn i64) (o c-ptr) (on i64) (n i64)) -> i64)
+  (extern-c pack-params "bio_as_pack_param_block" ((e c-ptr) (en i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c describe-hs "c_rt_bulk_describe_hs" ((st c-ptr) (hs c-ptr) (n u64) (b c-ptr)) -> c-ptr)
+  (extern-c metadata! "c_rt_bulk_metadata" ((b c-ptr) (frame c-ptr)) -> void)
+  (extern-c shm-into "c_rt_bulk_shm_into"
+    ((st c-ptr) (frame c-ptr) (size u64) (reply c-ptr) (cap u32) (ok c-ptr)) -> u32)
+  (extern-c append-output "c_rt_bulk_shm_append_output" ((st c-ptr) (reply c-ptr) (n u32) (cap u32)) -> u32)
+  (extern-c le32 "c_rt_device_le32" ((p c-ptr)) -> u32)
+
+  ;; A block of n bytes, where byte i is i times mul plus add.
+  (def- pattern ((n i64) (mul i64) (add i64)) -> int !ffi
+    (let ((p (k/buf n))) (k/times (i 0 n) (ffi-write-u8 p i (fxand (fx+ (fx* i mul) add) 255))) p))
+
+  ;; Bits from to from + 6 of the seven bytes at p, of which n exist, with the high bit set.
+  (def- septet ((p int) (n i64) (from i64)) -> i64 !ffi
+    (let* ((i (fx/ from 8)) (load (lambda ((j i64)) -> i64 (if (fx< j n) (ffi-read-u8 p j) 0))))
+      (fxxor 128 (fxand (fxshr (fx+ (load i) (if (fx< i 6) (fx* 256 (load (fx+ i 1))) 0)) (fxmod from 8)) 127))))
+
+  ;; Every length from 0 to 128 comes back from eight bytes for each seven.
+  (def check-septets () -> bool !ffi
+    (k/times (n 0 129)
+      (k/scope
+        (let* ((src (pattern n 73 19)) (groups (fx/ (fx+ n 6) 7)) (enc (k/buf (fx* 8 groups))) (dec (k/dirty 128 204)))
+          (k/times (g 0 groups)
+            (k/times (i 0 8)
+              (ffi-write-u8 enc (fx+ (fx* 8 g) i) (septet (+ src (fx* 7 g)) (fx- n (fx* 7 g)) (fx* 7 i)))))
+          (x/same! (cat (str n) " bytes decode") (decode-septets enc (fx* 8 groups) dec 128 n) 0)
+          (k/chk! (cat (str n) " decoded bytes") (k/same-bytes? src dec n))))))
+
+  ;; A frame with four floats and five bytes replaces the data of two tensors. Then the first output follows a reply, but
+  ;; not when the reply alone is longer than the buffer.
+  (def check-frame () -> bool !ffi
+    (k/scope
+      (let* ((st (c/new "RtState")) (none (k/buf 1)) (t1 (files/tensor! st "DT_F32" 4 none 0))
+             (t2 (files/tensor! st "DT_U8" 5 none 0))
+             (batch (c/new "RtBulkBatch")) (frame (k/dirty 128 85)) (reply (k/dirty 128 90)) (ok (k/dirty 1 90))
+             (floats (k/f32s '(10.0 20.0 30.0 40.0))) (small (pattern 5 1 1))
+             (part (lambda ((i i64)) -> int
+                     (+ frame
+                        (c/get (c/item (c/addr batch "RtBulkBatch.entries[0]") "RtBulkEntry" i) "RtBulkEntry.off")))))
+        (x/want! ((describe-hs st (k/i64s (list (cdr t1) (cdr t2))) 2 batch) 0) ((c/get batch "RtBulkBatch.size") 93))
+        (metadata! batch frame)
+        (k/copy! (part 0) floats 16)
+        (k/copy! (part 1) small 5)
+        (let* ((n (shm-into st frame 93 reply 128 ok)) (text (ffi-read-str reply n)))
+          (k/chk! (cat "reply to the frame: " text)
+            (and (fx> n 4) (s/starts-with text "OK ") (fx< (s/index-of text (bytes-byte 0)) 0))))
+        (x/want! ((ffi-read-u8 ok 0) 1) ((k/same-bytes? (files/host-data st (car t1)) floats 16) t)
+                 ((k/same-bytes? (files/host-data st (car t2)) small 5) t))
+        (let* ((line (cat "OK 1 " (str (cdr t1)) "\n")) (n (len line)))
+          (k/chk! line (fx> n 6))
+          (k/copy! reply (k/cstr line) (fx+ n 1))
+          (x/want! ((append-output st reply n (fx- n 1)) (fx- n 1)) ((append-output st reply n 128) (fx+ n 16))
+                   ((ffi-read-str reply n) line)
+                   ((k/same-bytes? (+ reply n) floats 16) t)))
+        (files/release! st (list t1 t2)))))
+
+  ;; Launches until every byte of ten tensors is packed. Each part lies in the block, behind the header and its table.
+  (def- pack-all ((entries int) (src int) (blk int) (size i64) (launches i64) (total i64)) -> (pair i64 i64) !ffi
+    (let ((n (pack-params entries 560 src 6000 blk size)))
+      (k/chk! "packed parts" (fx>= n 0))
+      (if (fx= n 0) (cons launches total)
+        (let ((lens (k/listing (lambda ((i i64)) -> any
+                                 (let* ((row (+ blk (fx+ 8 (fx* 16 i)))) (at (le32 (+ row 8))) (len (le32 (+ row 12))))
+                                   (k/chk! "part inside the block" (and (fx>= at 136) (fx<= (fx+ at len) 4096)))
+                                   len)) n)))
+          (pack-all entries src blk size (fx+ launches 1) (fx+ total (apply + lens)))))))
+
+  ;; Ten tensors of 500 bytes take more than one block.
+  (def check-param-blocks () -> bool !ffi
+    (k/scope
+      (let ((entries (k/zbuf (fx* 10 (c/size "RtBulkEntry")))) (size (fx+ 16 (c/const "RT_BULK_PARAM_BYTES"))))
+        (k/times (i 0 10)
+          (c/fields! (c/item entries "RtBulkEntry" i) "RtBulkEntry"
+                     ("dev_ptr" (fx+ 4096 (fx* 1024 i))) ("handle" (fx+ i 1))
+                     ("numel" 500) ("off" (fx* 512 i)) ("bytes" 500) ("dt" (c/const "DT_U8")) ("flags" 1)))
+        (x/want! ((c/size "RtBulkEntry") 56))
+        (let ((done (pack-all entries (pattern 6000 31 7) (k/zbuf size) size 0 0)))
+          (x/want! ((cdr done) 5000) ((fx>= (car done) 2) t)))))))

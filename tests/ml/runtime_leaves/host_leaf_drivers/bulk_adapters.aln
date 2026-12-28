@@ -1,0 +1,181 @@
+;;; Compares the stio leaves, which read live tensor slots, with the leaves for descriptors and schedules: every batch
+;;; length, colliding and stale handles, short slices, failed bindings and offsets that wrap.
+
+(module host_leaf_drivers.bulk_adapters
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-adapters)
+
+  ;; p is an address and i an integer or the size of the block before it.
+  (a/leaves "stio_" (header "pipipiipipi") (spec "pipipi") (writer "pipipipipi") (lookup "pipipiipipipi")
+            (list "pipiiiiipipi" file-list) (info "piiipipi") (batch "piipiiipi") (new "piipi" new-batch)
+            (inputs "piipipipipii") (overlap "pipiiiiipipipi") (cg "pipipipipi") (stamp "piipi") (ticket "piii"))
+  (a/leaves "bio_as_" (describe "pipi") (parse-batch "pipipi") (plan-h2d-overlap "pipipi"))
+  (a/leaves "w8e_bio_" (resolve-slots "pipipipi"))
+  (extern-c describe-hs "c_rt_bulk_describe_hs" ((st c-ptr) (hs c-ptr) (n u64) (b c-ptr)) -> c-ptr)
+  (extern-c metadata! "c_rt_bulk_metadata" ((b c-ptr) (frame c-ptr)) -> void)
+
+  ;; A session with its slots and their size, a batch and its descriptors, and the buffers of both sides.
+  (struct Rig (st int) (slots int) (sl i64) (b int) (entries int)
+    (hs int) (io int) (metas int) (frame int) (old int) (now int))
+
+  ;; Bytes of every buffer of metadata, and of n descriptors.
+  (def- metas-size () -> i64 14336)
+  (def- rows ((n i64)) -> i64 (fx* 56 n))
+  (def- slot ((r Rig) (i i64)) -> int !ffi (c/elem (rig-st r) "RtState.slots" i))
+  (def- batch-size ((r Rig)) -> i64 !ffi (k/low32 (c/get (rig-b r) "RtBulkBatch.size")))
+  (def- refused ((what str) (v int)) -> bool !ffi (k/chk! (cat what " gave " (str v)) (< v 0)))
+
+  ;; Requests with a buffer that is too short, or a window of tensors that does not exist.
+  (def- check-short-buffers ((r Rig)) -> bool !ffi
+    (let ((j (k/bytes-of (cat "{}" (s-zeros 6)))) (rec (k/zbuf 112))
+          (diag (k/zbuf 32)) (m (k/buf 96)) (key (k/dirty 4097 0))
+          (q (k/buf 40)) (old (rig-old r)) (now (rig-now r)))
+      (x/want! ((header j 2 rec 0 key 1 0 now 0 diag 31) 72) ((header j 2 rec 0 key 1 -1 now 0 diag 32) 72)
+               ((file-list rec 112 j 2 1 1 0 1 now 512 m 96) -3)
+               ((file-list rec 112 j 2 0 1 0 1 now 26 m 96) -1))
+      (refused "text of negative length" (spec j -1 rec 88 key 4097))
+      (refused "short record" (spec j 1 rec 87 key 4097))
+      (refused "writer table of 19 bytes" (writer now 19 old 0 key 8 j 1 q 40))
+      (refused "short writer answer" (writer now 16 old 0 key 8 j 1 q 39))
+      (refused "short key" (lookup rec 112 diag 4 j 2 0 j 1 key 4096 q 40))
+      (refused "short lookup answer" (lookup rec 112 diag 4 j 2 0 j 1 key 4097 q 39))
+      (refused "tensor -1" (info rec 112 -1 0 now 512 m 96))
+      (refused "short description" (info rec 112 0 0 now 512 m 95))))
+  (def- s-zeros ((n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte 0) (s-zeros (fx- n 1)))))
+
+  ;; Puts CUDA tensor i, which has handle 1:k, into slot k.
+  (def- add-tensor! ((r Rig) (i i64) (dev int)) -> any !ffi
+    (let* ((n (fx+ i 1)) (k (fx+ 1 (fx* 65 i))) (dt (fxmod i 10)) (numel (fxmod i 9)))
+      (k/w! (rig-hs r) i (fx+ 32768 k))
+      (c/fields! (slot r k) "RtSlot" ("gen" 1) ("in_use" 1) ("is_cuda" 1)
+                 ("dtype" dt) ("dev_ptr" (+ dev 4096 (fx* 256 n)))
+                 ("numel" numel) ("nbytes" (fx* numel (nth dt '(4 8 4 4 8 8 1 2 2 1)))) ("last_use_epoch" n))))
+
+  ;; Parses the frame of n tensors, for tensors that exist when into is 1, with bit 7 of byte off flipped, or as it is
+  ;; when off is -1. The adapter must agree with resolving the slots and then parsing.
+  (def- compare-parse ((r Rig) (n i64) (into i64) (off i64)) -> bool !ffi
+    (let* ((frame (rig-frame r)) (head (fx+ 8 (fx* 32 n))) (size (batch-size r)) (old (rig-old r)) (now (rig-now r))
+           (flip (lambda () -> any (if (fx< off 0) nil (ffi-write-u8 frame off (fxxor (ffi-read-u8 frame off) 128))))))
+      (flip)
+      (if (fx= into 1)
+        (progn (k/w! (rig-io r) 0 0)
+               (k/chk! "slots of a frame"
+                 (>= (resolve-slots (rig-slots r) (rig-sl r) frame head (rig-metas r) (metas-size) (rig-io r) 24) 0))
+               (k/w! (rig-io r) 0 1))
+        nil)
+      (let ((want (parse-batch frame head (rig-metas r) (rows n) old 16400))
+            (got (if (fx= into 1) (batch (rig-slots r) (rig-sl r) (rig-slots r) frame head size 1 now 16384)
+                   (new-batch frame head size now 16384))))
+        (x/same! (cat "batch of " (str n) ", mode " (str into) ", byte " (str off)) got want)
+        (k/chk! "descriptors of a batch" (or (< got 0) (k/same-bytes? old now (rows n))))
+        (if (fx< off 0) (x/want! (got n)) nil))
+      (flip)
+      t))
+
+  ;; The same for each of the last descriptor's 32 bytes, then for the frame as it is.
+  (def- compare-parses ((r Rig) (n i64) (into i64)) -> bool !ffi
+    (k/w! (+ (rig-old r) 16384) 0 (batch-size r))
+    (k/w! (+ (rig-old r) 16384) 1 into)
+    (k/times (m 0 32) (compare-parse r n into (fx+ m (fx- (fx* 32 n) 24))))
+    (compare-parse r n into -1))
+
+  ;; The first n tensors: described by handle and by record, then parsed with each bit 7 of the last descriptor flipped.
+  (def- check-length ((r Rig) (n i64)) -> any !ffi
+    (let* ((old (rig-old r)) (hs (rig-hs r)) (frame (rig-frame r)) (now (rig-now r))
+           (head (fx+ 8 (fx* 32 n))) (_d (x/want! ((describe-hs (rig-st r) hs n (rig-b r)) 0)))
+           (size (batch-size r)))
+      (k/w! (rig-io r) 1 n)
+      (x/want! ((resolve-slots (rig-slots r) (rig-sl r) hs (fx* 8 n) (rig-metas r) (metas-size) (rig-io r) 24) n))
+      (k/times (j 0 n) (c/put! (c/item old "RtBulkEntry" j) "RtBulkEntry.handle" (ffi-read-u64 hs (fx* 8 j))))
+      (x/want! ((describe (rig-metas r) (rows n) old (rows n)) size) ((k/same-bytes? old (rig-entries r) (rows n)) t))
+      (metadata! (rig-b r) frame)
+      (compare-parses r n 1)
+      (x/want! ((batch (rig-slots r) (rig-sl r) (rig-slots r) frame (fx- head 1) size 1 now 16384) -3))
+      (refused "short slot table" (batch (rig-slots r) (fx- (rig-sl r) 1) (rig-slots r) frame head size 1 now 16384))
+      (k/times (j 0 n) (ffi-memset (+ frame (fx+ 32 (fx* 32 j))) 0 8))
+      (compare-parses r n 0)
+      (refused "short descriptors" (new-batch frame head size now (fx- (rows n) 1)))
+      (x/want! ((new-batch frame head (fx+ size 1) now 16384) -11))))
+
+  ;; Binds two inputs to slots, of which one is bound already or none, and then to a slot of the table itself.
+  (def- check-inputs ((r Rig) (ptrs int)) -> bool !ffi
+    (let* ((slots (rig-slots r)) (hs (rig-hs r)) (bound (k/bytes-of (cat (bytes-byte 1) (bytes-byte 1))))
+           (result (k/zbuf 16)) (one (slot r 1))
+           (stamp-inputs (lambda ((out int) (epoch int)) -> int
+                   (inputs slots (rig-sl r) slots hs 16 ptrs 16 bound 2 out 16 epoch))))
+      (refused "bound input without an address" (stamp-inputs result 88))
+      (x/want! ((c/get one "RtSlot.last_use_epoch") 1))
+      (ffi-write-u8 bound 1 0)
+      (x/want! ((stamp-inputs result 88) 2) ((c/get one "RtSlot.last_use_epoch") 88)
+               ((ffi-read-u64 result 8) (slot r 66)))
+      (refused "handles of negative length"
+               (inputs slots (rig-sl r) slots (rig-old r) -1 (rig-old r) 0 (rig-old r) 0 (rig-now r) 0 1))
+      ;; Stamping slot 1 overwrites the first output pointer.
+      (k/w! hs 1 (ffi-read-u64 hs 0))
+      (x/want! ((stamp-inputs (c/addr one "RtSlot.last_use_epoch") (x/hx "12345678")) 2)
+               ((c/get one "RtSlot.last_use_epoch") (x/hx "12345678")))
+      (k/w! hs 1 (fx+ 32768 66))
+      t))
+
+  ;; The schedule of overlapping uploads for one running graph with one input, from slots and from records.
+  (def- check-overlap ((r Rig)) -> bool !ffi
+    (let* ((cfg (k/buf 4128)) (size (c/size "RtBulkDmaLists"))
+           (la (c/new "RtBulkDmaLists")) (lb (c/new "RtBulkDmaLists")) (e (rig-entries r))
+           (io (k/i64s (list 5 256 1024 14 12 1 (ffi-read-u64 (rig-hs r) 8)))))
+      (x/want! ((resolve-slots (rig-slots r) (rig-sl r) e (metas-size) cfg 4128 io 56) 256))
+      (let ((want (plan-h2d-overlap e (metas-size) cfg 4128 la size)))
+        (x/same! "overlap schedule"
+          (overlap (rig-slots r) (rig-sl r) e (metas-size) 256 1024 14 12
+                   (+ (rig-hs r) 8) 8 (k/buf 4128) 4128 lb size) want))
+      (x/want! ((k/same-bytes? la lb size) t))
+      (refused "graph inputs of negative length"
+        (overlap (rig-slots r) (rig-sl r) (rig-old r) 56 1 0 0 0 (rig-old r) -1 cfg 4128 (rig-now r) 16384))))
+
+  ;; Output records of a captured graph, and the ticket of a download arena.
+  (def- check-outputs ((r Rig) (ptrs int)) -> bool !ffi
+    (let* ((sizes (k/i64s '(12 0))) (now (rig-now r)) (old (rig-old r))
+           (frame (rig-frame r)) (nums (k/i64s '(3 0))) (types (k/i32s '(0 0)))
+           (records (lambda () -> int (cg ptrs 16 sizes 16 nums 16 types 8 now 112))))
+      (x/want! ((records) 88))
+      (k/w! sizes 1 1)
+      (refused "output without an address" (records))
+      (k/w! sizes 0 (k/u64max))
+      (refused "output sizes that wrap" (records))
+      (k/chk! "stamped arena" (>= (stamp frame (fx+ (batch-size r) 8) -1 (rig-entries r) (metas-size)) 0))
+      (k/chk! "ticket of the arena" (not (= (ticket frame 8 -1 0) 0)))
+      (x/want! ((ticket frame 7 -1 0) 0) ((ticket frame 8 -1 -1) 0))
+      (refused "outputs of negative length" (cg old -1 old 0 old 0 old 0 now 0))
+      (refused "arena of 7 bytes" (stamp now 7 1 old 0))))
+
+  ;; 65 descriptors of 64 MiB, so that the last offset exceeds 32 bits. Its high bit must not become a length bit.
+  (def- check-wide-offset ((r Rig)) -> bool !ffi
+    (let ((wire (k/zbuf 2088)))
+      (k/w! wire 0 (x/word64 65 (x/hx "31424c4d")))
+      (k/times (i 0 65)
+        (let ((n (if (fx< i 64) 67108864 0)))
+          (k/w! wire (fx+ 1 (fx* 4 i)) 9)
+          (k/w! wire (fx+ 2 (fx* 4 i)) n)
+          (k/w! wire (fx+ 3 (fx* 4 i)) (u64-or (fx+ 2088 (fx* 67108864 i)) (x/word64 n 0)))))
+      (x/want! ((new-batch wire 2088 (+ (x/word64 1 0) 2088) (rig-now r) 16384) -6))))
+
+  ;; All of it on one session with device memory from address dev on.
+  (def check-adapters ((dev int)) -> bool !ffi
+    (let* ((st (c/new "RtState")) (slots (c/addr st "RtState.slots")) (b (c/new "RtBulkBatch")) (hs (k/zbuf 2048))
+           (r (make-rig st slots (c/size "RtState.slots") b (c/addr b "RtBulkBatch.entries[0]")
+                        hs (k/i64s (list 1 0 slots)) (k/buf (metas-size))
+                        (k/dirty 32768 0) (k/dirty 16400 0) (k/dirty 16384 0))))
+      (check-short-buffers r)
+      (k/times (i 0 256) (add-tensor! r i dev) (check-length r (fx+ i 1)))
+      (metadata! b (rig-frame r))
+      (k/copy! (+ (rig-frame r) (fx+ 32 (fx* 90 32))) hs 8)
+      (x/want! ((batch slots (rig-sl r) slots (rig-frame r) 8200 (batch-size r) 1 (rig-now r) 16384) -10))
+      (let ((ptrs (k/i64s (list (c/get (slot r 1) "RtSlot.dev_ptr") 0))))
+        (check-inputs r ptrs)
+        (check-overlap r)
+        (check-outputs r ptrs))
+      (refused "frame of negative length" (new-batch (rig-frame r) -1 0 (rig-now r) 0))
+      (refused "table at address -1" (batch slots (rig-sl r) -1 (rig-frame r) 8 0 2 (rig-now r) 16384))
+      (check-wide-offset r))))

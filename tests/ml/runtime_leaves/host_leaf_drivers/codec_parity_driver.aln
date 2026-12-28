@@ -1,0 +1,93 @@
+;;; Checks leaves of the VLM, vision, RL, quantized, FA4, SHM and FP8 headers through the C ABI against references that
+;;; are written out here: every E4M3 and FP16 bit pattern, 2D rotary embeddings, unaligned buffers, hostile requests and
+;;; protocol text. m18_w4d_vlm_qmm_fa4_vk_fs_test.aln links this driver with the leaf objects.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.expect :as x)
+(import host_leaf_drivers.plan_refusals :as plans)
+(import host_leaf_drivers.shm_text :as text)
+
+(extern-c e4m3->f32 "w4d_fp8_e4m3_to_f32_bits" ((b i64)) -> i64)
+(extern-c f32->e4m3 "w4d_fp8_f32_to_e4m3" ((u i64)) -> i64)
+(extern-c f16->f32 "w4d_fp8_f16_to_f32_bits" ((h i64)) -> i64)
+(extern-c f32->f16 "w4d_fp8_f32_to_f16" ((u i64)) -> i64)
+(extern-c load-elem "w4d_fp8_load_elem_bits" ((b c-ptr) (n i64) (i i64) (dt i64)) -> i64)
+(extern-c store-elem "w4d_fp8_store_elem_bits" ((b c-ptr) (n i64) (i i64) (dt i64) (u i64)) -> i64)
+(extern-c rope-synth "w4d_vlm_vit_rope_synth"
+  ((gt i64) (gh i64) (gw i64) (ms i64) (qtr i64) (theta i64) (hc c-ptr) (nc i64) (hs c-ptr) (ns i64)) -> i64)
+(extern-c init-hdr "w4d_shm_init_hdr" ((h c-ptr) (n i64) (cap i64)) -> i64)
+(extern-c check-upload "w4d_shm_check_upload" ((h c-ptr) (n i64) (len i64) (o c-ptr) (on i64)) -> i64)
+(extern-c c-pow "pow" ((a f64) (b f64)) -> f64)
+(extern-c c-cos "cos" ((a f64)) -> f64)
+(extern-c c-sin "sin" ((a f64)) -> f64)
+
+;; Float bits of the E4M3 byte b: four exponent bits with bias 7, three of mantissa, and all of them set for a NaN.
+(def- e4m3-bits ((b i64)) -> i64
+  (let ((sign (fxshl (fxand b 128) 24)) (e (fxshr (fxand b 120) 3)) (m (fxand b 7)))
+    (cond
+      ((and (fx= e 15) (fx= m 7)) (x/hx "7fc00000"))
+      ((fx> e 0) (fxxor sign (fxxor (fxshl (fx+ e 120) 23) (fxshl m 20))))
+      ((fx= m 0) sign)
+      (t (let ((sh (cond ((fx>= m 4) 1) ((fx>= m 2) 2) (t 3))))
+           (fxxor sign (fxxor (fxshl (fx- 121 sh) 23) (fxshl (fxand (fxshl m sh) 7) 20))))))))
+
+;; All 256 E4M3 bytes decode to the reference, and all but the NaNs come back.
+(def- check-e4m3 () -> bool !ffi
+  (k/times (b 0 256)
+    (let ((u (e4m3->f32 b)))
+      (x/same! (cat "E4M3 decode of " (str b)) (k/low32 u) (e4m3-bits b))
+      (if (fx= (fxand b 127) 127) t (x/same! (cat "E4M3 round trip of " (str b)) (k/low8 (f32->e4m3 (k/low32 u))) b)))))
+
+;; All 65,536 FP16 patterns, but for infinities and NaNs, come back.
+(def- check-f16 () -> bool !ffi
+  (k/times (h 0 65536)
+    (let ((back (f32->f16 (k/low32 (f16->f32 h)))))
+      (if (fx= (fxand h (x/hx "7c00")) (x/hx "7c00")) t
+        (x/same! (cat "FP16 round trip of " (str h)) (fxand back (x/hx "ffff")) h)))))
+
+;; Fails when float i of got is not within 1e-6 of want, or is a NaN.
+(def- near! ((what str) (got int) (i i64) (want f64)) -> bool !ffi
+  (let ((d (k/magnitude (x/single (f64- (x/single want) (ffi-read-f32 got (fx* 4 i))))))
+        (most (x/single 1e-6)))
+    (k/chk! (cat what " " (str i)) (or (f64< d most) (f64= d most)))))
+
+;; Two frames of 4 x 4 patches in 2 x 2 blocks: four angles of the row, then four of the column, for each patch.
+(def- check-rope () -> bool !ffi
+  (k/scope
+    (let ((hc (k/buf 1024)) (hs (k/buf 1024)) (theta (k/f64s '(10000.0))))
+      (x/want! ((rope-synth 2 4 4 2 4 (k/w theta 0) hc 1024 hs 1024) 0))
+      (k/times (tok 0 32)
+        (let* ((in-frame (fxmod tok 16)) (block (fx/ in-frame 4)) (inner (fxmod in-frame 4))
+               (row (fx+ (fx* 2 (fx/ block 2)) (fx/ inner 2))) (col (fx+ (fx* 2 (fxmod block 2)) (fxmod inner 2))))
+          (k/times (i 0 4)
+            (let ((inv (f64/ 1.0 (c-pow 10000.0 (f64/ (f64 (fx* 2 i)) 8.0)))) (at (fx+ (fx* 8 tok) i)))
+              (near! "row cosine" hc at (c-cos (f64* (f64 row) inv)))
+              (near! "row sine" hs at (c-sin (f64* (f64 row) inv)))
+              (near! "column cosine" hc (fx+ at 4) (c-cos (f64* (f64 col) inv)))
+              (near! "column sine" hs (fx+ at 4) (c-sin (f64* (f64 col) inv))))))))))
+
+;; Headers, requests and elements that start one byte past an aligned address.
+(def- check-unaligned () -> bool !ffi
+  (k/scope
+    (let ((hdr (+ (k/zbuf 65) 1)) (req (+ (k/zbuf 13) 1)) (info (+ (k/zbuf 25) 1)) (elems (+ (k/zbuf 17) 1)))
+      (ffi-write-u8 req 0 1)
+      (ffi-write-u8 req 4 2)
+      (x/want! ((init-hdr hdr 64 65536) 1) ((check-upload req 12 20 info 24) 0)
+               ((store-elem elems 16 1 4 (x/hx "3f800000")) 1)
+               ((k/low32 (load-elem elems 16 1 4)) (x/hx "3f800000"))))))
+
+;; Each group in turn.
+(def main () -> i64 (!io !ffi)
+  (check-e4m3)
+  (check-f16)
+  (check-rope)
+  (check-unaligned)
+  (plans/check-short-spans)
+  (plans/check-overflows)
+  (plans/check-slot-counts)
+  (text/check-lines)
+  (text/check-replies)
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS codec_parity_driver")
+  0)

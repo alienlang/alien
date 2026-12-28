@@ -1,0 +1,44 @@
+;;; Text lines and replies of the shared-memory protocol: which control byte a refusal names, for every byte value at every
+;;; offset of the vector loop, and handles printed into replies of every capacity.
+
+(module host_leaf_drivers.shm_text
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-lines check-replies)
+
+  (extern-c line-length "w4d_shm_validate_text_line" ((l c-ptr) (n i64)) -> i64)
+  (extern-c write-ok "w4d_shm_fmt_ok_u64" ((r c-ptr) (cap i64) (h i64)) -> i64)
+
+  ;; A NUL is -1, a CR -2 and an LF before the end -3, in this order. Otherwise a line has its length without the final LF.
+  ;; The 73 bytes start one past an aligned address and cover two vectors of 32 bytes, a word of 8 and the end.
+  (def check-lines () -> bool !ffi
+    (k/scope
+      (let ((line (+ (k/fill-byte! (k/buf 74) 97 74) 1)))
+        (ffi-write-u8 line 72 10)
+        (x/want! ((line-length (k/bytes-of (cat "a\n\r" (bytes-byte 0))) 4) -1)
+                 ((line-length (k/bytes-of "a\n\r") 3) -2)
+                 ((line-length (k/bytes-of "a\nb\n") 4) -3)
+                 ((line-length 0 1) -1)
+                 ((line-length line 73) 72))
+        (k/times (i 0 72)
+          (k/times (b 0 256)
+            (ffi-write-u8 line i b)
+            (x/same! (cat "line with byte " (str b) " at " (str i)) (line-length line 73)
+                     (case b ((0) -1) ((13) -2) ((10) -3) (else 72))))
+          (ffi-write-u8 line i 97))
+        (k/each (hit '((7 . 10) (39 . 13) (71 . 0))) (ffi-write-u8 line (car hit) (cdr hit)))
+        (x/want! ((line-length line 73) -1)))))
+
+  ;; "OK HANDLE\n" cut to the capacity. No byte before or after the part that fits may change.
+  (def check-replies () -> bool !ffi
+    (x/want! ((write-ok 0 24 -1) 0) ((str (k/u64max)) "18446744073709551615"))
+    (k/each (h (list 0 1 9 10 99 100 12345 999999 1000000 (k/imax) (+ (k/imax) 1) (k/u64max)))
+      (let ((full (cat "OK " (str h) "\n")))
+        (k/times (cap -1 26)
+          (k/scope
+            (let ((got (k/dirty 27 165)) (n (cond ((fx< cap 0) 0) ((fx< cap (len full)) cap) (t (len full)))))
+              (x/same! (cat full "length at capacity " (str cap)) (write-ok (+ got 1) cap (x/s64 h)) n)
+              (k/chk! (cat full "bytes at capacity " (str cap))
+                      (equal (ffi-read-str got 27)
+                             (cat (bytes-byte 165) (sub full 0 n) (s/repeat (bytes-byte 165) (fx- 26 n))))))))))))

@@ -85,14 +85,17 @@
     (cond ((equal op "*") (* a b)) ((equal op "+") (+ a b)) ((equal op "-") (- a b)) ((equal op "<<") (* a (u64-shl 1 b)))
           ((equal op ">>") (u64-shr a b)) ((equal op "&") (u64-and a b)) (t (u64-or a b))))
 
-  ;; Parses a primary: literal, name, parenthesis or minus. The UINT64_C family only adds a suffix, so its name is skipped.
+  ;; Parses a primary: literal, name, parenthesis or minus. The UINT64_C family, with __ in front in glibc,
+  ;; only adds a suffix, so its name is skipped.
   (def- primary ((ts (list str)) (look (fn (str) (? int)))) -> (? Val)
     (cond
       ((null ts) nil)
       ((equal (car ts) "(")
        (let ((r (binary (cdr ts) look 1))) (if (or (null r) (null (val-rest r)) (not (equal (car (val-rest r)) ")"))) nil (make-val (val-v r) (cdr (val-rest r))))))
       ((equal (car ts) "-") (let ((r (primary (cdr ts) look))) (if (null r) nil (make-val (- 0 (val-v r)) (val-rest r)))))
-      ((and (or (s/starts-with (car ts) "UINT") (s/starts-with (car ts) "INT")) (s/ends-with (car ts) "_C")) (primary (cdr ts) look))
+      ((and (or (s/starts-with (car ts) "UINT") (s/starts-with (car ts) "INT") (s/starts-with (car ts) "__UINT") (s/starts-with (car ts) "__INT"))
+            (s/ends-with (car ts) "_C"))
+       (primary (cdr ts) look))
       (t (let ((v (or (literal (car ts)) (look (car ts))))) (if (null v) nil (make-val v (cdr ts)))))))
 
   ;; Precedence climbing from operators of strength lo.
