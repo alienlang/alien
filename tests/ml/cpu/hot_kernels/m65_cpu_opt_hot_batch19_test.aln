@@ -838,9 +838,8 @@
     (check "ann wire log" (equal (hs (run-probe tdir "ann" (ann-probe-src))) '(3098 3319273282667530)))
     (check "awq wire log" (equal (hs (run-probe tdir "awq" (aw-probe-src))) '(52411 2188496921795429)))))
 
-;; Run all CPU checks and the standalone optimization gate. Readable checks
-;; below pin the folding, launch-line and config results the hashes cover.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (bf16-edge-checks)
   (check "sections" (equal (list (hx (cf-all)) (hx (cb-all)) (hx (cd-all)) (hx (dc-all))
                                  (hx (bb-all)) (hx (bl-all)) (hx (aw-all))) (section-expected)))
@@ -848,8 +847,24 @@
   (check "fold skips" (equal (sksum (bl/half-fold-skips (nodes) (nmap (nodes) (map)) (list 26 999))) '((1 8 13) (t t t))))
   (check "fold dotted" (equal (sksum (bl/half-fold-skips (nodes) (nmap (nodes) (map)) (anyv (cons 1 26)))) '((8 13 26) (t t t))))
   (check "keys" (equal (bb/bwd-all-kernel-keys) '("ln_res_bwd_f32" "ln_res_bwd_bf16" "ln_res_bwd_f16" "ln_res_bwd_vec4_bf16" "ln_res_bwd_vec4_f16" "rmsnorm_res_bwd_f32" "rmsnorm_res_bwd_bf16" "rmsnorm_res_bwd_f16" "rmsnorm_res_bwd_vec4_bf16" "rmsnorm_res_bwd_vec4_f16" "chained_ln_bwd_f32" "chained_ln_bwd_bf16" "chained_ln_bwd_f16" "chained_ln_bwd_vec4_bf16" "chained_ln_bwd_vec4_f16" "chained_rmsnorm_bwd_f32" "chained_rmsnorm_bwd_bf16" "chained_rmsnorm_bwd_f16" "chained_rmsnorm_bwd_vec4_bf16" "chained_rmsnorm_bwd_vec4_f16" "dc_bwd_du_f32" "dc_bwd_du_bf16" "dc_bwd_du_f16" "dc_bwd_dw_dbias_f32" "dc_bwd_dw_dbias_bf16" "dc_bwd_dw_dbias_f16" "dc_bwd_dx_f32" "dc_bwd_dx_bf16" "dc_bwd_dx_f16")))
-  (check "qwen" (equal (awcfg (cons 'ok (aw/awq-config-qwen3-32b))) '(ok 64 5120 64 8 128 25600 151936 1000000.0 1.0e-6 nil t awq 128 0)))
+  (check "qwen" (equal (awcfg (cons 'ok (aw/awq-config-qwen3-32b))) '(ok 64 5120 64 8 128 25600 151936 1000000.0 1.0e-6 nil t awq 128 0))))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "m65_ann" (lambda ((d str)) -> bool (ann-probe d)))
-  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (verify (targets) (sh/run-parallel 2 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate. Readable checks
+;; below pin the folding, launch-line and config results the hashes cover.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M65_CPU_OPT_HOT_BATCH19_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m65 compiler checks: 8 @opt-hot gates and 2 probe runs not run by this entry, only by main")
+  (in-process)
+  (print "M65_CPU_OPT_HOT_BATCH19_IN_PROCESS_OK")
   0)

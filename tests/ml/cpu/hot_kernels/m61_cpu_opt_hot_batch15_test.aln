@@ -368,8 +368,8 @@
              (lambda ((v i64-vec)) (cons 'ok 7)))))
     (check "wire upload" (equal r '(err f32 4 16 63 64 128)))))
 
-;; Run all CPU checks and the standalone optimization gate.
-(def main () -> i64 (!io !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (air)
   (fcer)
   (listwise)
@@ -377,7 +377,22 @@
   (optim)
   (pipe)
   (dyn)
-  (wire)
-  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (wire))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs-ro !exec !actors !try)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M61_CPU_OPT_HOT_BATCH15_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m61 compiler checks: 8 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M61_CPU_OPT_HOT_BATCH15_IN_PROCESS_OK")
   0)

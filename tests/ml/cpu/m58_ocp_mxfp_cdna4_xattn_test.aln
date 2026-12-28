@@ -564,15 +564,26 @@
     (print "  [OK] @opt-hot gate: 13 targets active, 0 bailouts; module is --caps none")
     t))
 
-;; Runs the whole Wave 12C suite and prints the pass marker the ML runner looks for.
-(def main () (!io !exec !try)
-  (print "=== M58 OCP MXFP6/MXFP4, CDNA4 K128, grouped cross-attention suite ===")
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (test-elements)
   (test-ue8m0)
   (test-blocks)
   (test-ptx)
   (test-cdna4)
-  (test-xattn)
+  (test-xattn))
+
+;; Runs the whole Wave 12C suite and prints the pass marker the ML runner looks for.
+(def main () (!io !exec !try)
+  (print "=== M58 OCP MXFP6/MXFP4, CDNA4 K128, grouped cross-attention suite ===")
+  (in-process)
   (test-opt-hot)
   (print "M58_OCP_MXFP_CDNA4_XATTN_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m58 compiler checks: the @opt-hot gate and the --caps none check not run by this entry, only by main")
+  (in-process)
+  (print "M58_OCP_MXFP_CDNA4_XATTN_IN_PROCESS_OK")
   0)
