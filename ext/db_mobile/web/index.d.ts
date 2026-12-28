@@ -163,7 +163,7 @@ export interface OpenOptions {
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
-  openVerify?: 'full' | 'lazy-block';
+  openVerify?: 'full' | 'lazy-block' | 'rescue';
   segFormat?: 1 | 2;
   /** Search definitions sent before replay via OP-OPEN-DEFS. */
   searchDefs?: Array<{

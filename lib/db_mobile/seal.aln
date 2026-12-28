@@ -1429,9 +1429,11 @@
         ((SLogNextShort) (slog-stop hdr acc expected required off t nil))
         ((SLogNextInvalid e) (slog-stop hdr acc expected required off t e)))))
 
-  ;; Effective last required LSN for a sealed log scan (matching ADML sections 6.7-6.8).
+  ;; Effective last required LSN for a sealed log scan (matching ADML sections 6.7-6.8). A required LSN of -1 is a
+  ;; rescue: no frame must be present, not even up to a recorded end, and that end still bounds the scan.
   (def- slog-eff-req ((first i64) (cut i64) (required i64) (end i64) (end-rec? bool)) -> i64
     (cond
+      ((fx= required -1) (fx- first 1))
       ((and end-rec? (fx>= end 0)) end)
       ((fx> required cut) required)
       (t (fx- first 1))))

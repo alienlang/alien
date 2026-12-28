@@ -245,9 +245,11 @@
       ((null reason) (res/Err (LogTruncated)))
       (t (res/Err (LogCorrupt reason)))))
 
-  ;; The last LSN that must be present.
+  ;; The last LSN that must be present. A required LSN of -1 is a rescue: no frame must be present, not even up to a
+  ;; recorded end. That end still bounds the scan, so a whole frame behind it is neither shown nor an overlap.
   (def- effective-required ((first i64) (cut i64) (required i64) (end i64) (end-recorded? bool)) -> i64
     (cond
+      ((fx= required -1) (fx- first 1))
       ((and end-recorded? (fx>= end 0)) end)
       ((fx> required cut) required)
       (t (fx- first 1))))

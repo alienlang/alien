@@ -294,8 +294,7 @@ AdmStatus adm_store_handle_append_log(AdmStoreHandle *h, uint64_t log_seq, uint6
 AdmStatus adm_store_handle_flush_log(AdmStoreHandle *h, uint64_t log_seq, uint64_t *out_flushed_lsn);
 AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname);
-AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
-                                               const uint8_t *slot_bytes, size_t len);
+AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx, const uint8_t *slot_bytes, size_t len);
 void adm_store_handle_set_active_log(AdmStoreHandle *h, uint64_t log_seq);
 AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname);
 AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64], size_t cap, size_t *out_count);
@@ -332,8 +331,7 @@ AdmStatus adm_store_vec_open_and_stage(AdmStoreHandle *h, const char *path, bool
 void adm_store_vec_unlink_staged(AdmStoreHandle *h, const char *stage_name);
 AdmStatus adm_store_vec_export_preflight(const AdmStoreHandle *h, const char *out_path,
                                          int *out_parent_fd, char *out_leaf, size_t leaf_cap);
-AdmStatus adm_store_vec_export_commit(int parent_fd, const char *leaf,
-                                      const uint8_t *data, size_t len);
+AdmStatus adm_store_vec_export_commit(int parent_fd, const char *leaf, const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }

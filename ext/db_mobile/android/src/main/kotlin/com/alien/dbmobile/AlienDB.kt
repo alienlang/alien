@@ -185,7 +185,8 @@ data class SearchDef(
 enum class OpenVerify(val code: Int) {
     DEFAULT(0),
     FULL(1),
-    LAZY_BLOCK(2)
+    LAZY_BLOCK(2),
+    RESCUE(3)
 }
 
 /** Per-open or runtime ADMS segment format matching AdmOpenOptsV2.seg_format_override / adm_db_set_seg_format. */

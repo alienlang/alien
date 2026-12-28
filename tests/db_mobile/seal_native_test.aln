@@ -971,6 +971,31 @@
     (print "  [handles] a busy handle is refused and keeps its ring, a full handle table answers FULL and takes no slot")
     t))
 
+;; Only an all-ones req_lsn lane is a rescue at the seal FFI. This log ends at 11, although its recorded end is
+;; 12, so a lane with a high bit but a clear bit elsewhere keeps its old meaning and the recorded end still
+;; requires the missing frame. The all-ones lane drops that floor and unseals frame 11.
+(def- test-rescue-lane () -> bool (!io !ffi)
+  (let* ((h (open-r1 (skn/seal-backend-native))) (salt (seq-bytes 33 24)) (dst (ffi-alloc-buf 512))
+         (lh-n (sf/r1-seal-log-header-seal h 2 11 (write-raw (ffi-alloc-buf 24) salt 0) dst 512))
+         (lh (ffi-read-str dst lh-n))
+         (fr-req (cat (bytes-u64 2) salt (bytes-u64 100) (bytes-u64 11) (bytes-u32 1) "frame"))
+         (fr-n (sf/r1-seal-log-frame-seal h (write-raw (ffi-alloc-buf (len fr-req)) fr-req 0) (len fr-req) dst 512))
+         (raw (cat lh (ffi-read-str dst fr-n)))
+         (ones (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+         (unseal (lambda ((lane str)) -> i64
+                   (let ((req (cat (bytes-u64 2) salt (bytes-u64 11) (bytes-u64 10) lane (bytes-u64 13)
+                                   (bytes-u32 1) (bytes-u32 16) raw)))
+                     (sf/r1-seal-log-unseal h (write-raw (ffi-alloc-buf (len req)) req 0) (len req) dst 512)))))
+    (chk (and (fx= lh-n 100) (fx> fr-n 0)) "rescue lane fixture")
+    (chk (fx= (unseal (cat (bytes-u32 4294967294) (bytes-u32 4294967295))) -21)
+         "0xfffffffffffffffe must not activate rescue")
+    (chk (fx= (unseal (cat (bytes-u32 0) (bytes-u32 268435456))) -21)
+         "0x1000000000000000 must not activate rescue")
+    (chk (fx> (unseal ones) 36) "0xffffffffffffffff must activate rescue and keep frame 11")
+    (chk (fx= (sf/r1-seal-keyring-close h) 0) "rescue lane ring closes")
+    (print "  [rescue lane] only the all-ones req_lsn drops a recorded end's floor; other high-bit lanes answer -21")
+    t))
+
 ;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !ffi)
   (let ((args (cdr (sys-argv))))
@@ -991,6 +1016,7 @@
   (test-each-step-fails)
   (test-op-raises)
   (test-object-keys)
+  (test-rescue-lane)
   (if scan? (test-secret-slot-slab-wipe) (print "[SKIP] /proc/self/mem audit: --no-memory-scan"))
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))

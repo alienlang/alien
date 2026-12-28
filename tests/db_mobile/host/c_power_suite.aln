@@ -17,6 +17,9 @@
 
 (import adm_test_ffi :as tf)
 (import adm_abi :only (abi-set!))
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
 (import posix_fault_fixture :as fx)
 (import posix_fault_engine :as eng)
 
@@ -28,6 +31,7 @@
 (extern-c raw-at "syscall" ((n i64) (dfd i64) (name c-ptr) (a i64) (b i64)) -> i64)
 (extern-c raw-open "adm_db_open" ((sh c-ptr) (name c-str) (rw i32) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
 (extern-c raw-open-sealed "adm_db_open_sealed" ((sh c-ptr) (name c-str) (rw i32) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+(extern-c raw-open-opts "adm_db_open_sealed_with_opts2" ((sh c-ptr) (name c-str) (opts c-ptr) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
 (extern-c raw-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c raw-write "adm_db_write_raw" ((db c-ptr) (req c-ptr) (len u64) (flush i32) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
 (extern-c raw-exec "adm_db_exec_raw" ((db c-ptr) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
@@ -649,6 +653,163 @@
       "power: the first change stops when the flush of the slot fails")
     (tf/xfree out) t))
 
+;; Open with options: `rw`, an open-verify option, a segment format and a seal configuration or 0.
+(def- try-opts ((u Setup) (rw i64) (verify i64) (fmt i64) (seal int) (out int)) -> i64 !ffi
+  (let ((o (tf/xalloc 40)))
+    (tf/mem-set out 0 24) (new-process u)
+    (ffi-write-i32 o 0 40) (ffi-write-i32 o 4 2) (ffi-write-i32 o 8 rw) (ffi-write-i32 o 32 verify) (ffi-write-i32 o 36 fmt)
+    (let ((rc (raw-open-opts (eng/engine-shell (setup-e u)) "power" o seal out (ffi-ptr-add out 8) (ffi-ptr-add out 12)))) (tf/xfree o) rc)))
+;; Open for a rescue, with `rw` 1 as an open that must write.
+(def- try-rescue ((u Setup) (rw i64) (out int)) -> i64 !ffi (try-opts u rw 3 0 (setup-seal u) out))
+;; Last log number that the open database shows (6) or that its manifest calls durable (7), from its statistics.
+(def- stat ((e eng/Engine) (db int) (i i64)) -> i64 !ffi
+  (let* ((req (tf/finish-admq (pr/OP-STATS) (tf/bytes-of (list 0)))) (p (tf/xalloc-bytes req)) (rc (raw-exec db p (len req) (eng/engine-buf e) 4194304 (eng/engine-n e))))
+    (tf/xfree p)
+    (if (not (fx= rc 0)) -1
+      (match (pr/admr-decode (ffi-read-str (eng/engine-buf e) (tf/i64-of (tf/read-size-bounded (eng/engine-n e) 4194304))) 67108864)
+        ((res/Ok m) (match (pr/msg-body m) ((pr/MvList xs) (match (vec-ref xs 0) ((pr/MvList ys) (match (vec-ref ys i) ((pr/MvInt n) n) (_ -1))) (_ -1))) (_ -1)))
+        (_ -1)))))
+;; Rows that were ever written, in their order: every session writes higher numbers than the ones before it, and each write
+;; takes the next log number.
+(def- in-order ((s Told) (n i64)) -> (list i64) (cond ((fx> n (ROWS)) nil) ((has (told-wrote s) n) (cons n (in-order s (fx+ n 1)))) (t (in-order s (fx+ n 1)))))
+;; Row that is wrong when the database shows exactly the first k rows of ns and no other from n on, 0 for none.
+(def- not-first ((e eng/Engine) (db int) (ns (list i64)) (k i64) (n i64)) -> i64 !ffi
+  (cond ((fx> n (ROWS)) 0)
+        ((and (not (null ns)) (fx= (car ns) n)) (if (if (fx> k 0) (eng/row-is e db n (title n) n) (eng/row-absent e db n)) (not-first e db (cdr ns) (fx- k 1) (fx+ n 1)) n))
+        ((eng/row-absent e db n) (not-first e db ns k (fx+ n 1))) (t n)))
+(def- NO-RESCUE () -> str "a rescue does not open the database")
+;; Open what a power cut left, disk d, for a rescue. Returns the broken rule, or "": it opens, shows the rows of an earlier
+;; moment, tells which numbers are lost (`hurt`: at least one, else none), takes no write, and changes no file.
+(def- check-rescue ((u Setup) (d Disk) (s Told) (hurt bool)) -> str (!io !fs-ro !ffi !try)
+  (restore (setup-dir u) d)
+  (let* ((e (setup-e u)) (out (tf/xalloc 24)) (r (tf/xalloc 40))
+         (ev (cdr (recorded
+                    (lambda ()
+                      (let* ((rc (try-rescue u 0 out)) (db (ffi-read-ptr out 0)) (ok (fx= rc 0)) (k (if ok (stat e db 6) 0)))
+                        (ffi-write-i64 r 0 rc) (ffi-write-i64 r 8 k) (ffi-write-i64 r 16 (if ok (stat e db 7) 0))
+                        (ffi-write-i64 r 24 (if ok (not-first e db (in-order s 1) k 1) 0))
+                        (ffi-write-i64 r 32 (if (and ok (or (not (fx= (ffi-read-i32 out 8) 0)) (eng/write-row e db 9 (title 9) 9 nil))) 1 0))
+                        (if (= db 0) t (fx= (raw-close db) 0)))))))
+         (rc (ffi-read-i64 r 0)) (k (ffi-read-i64 r 8)) (f (ffi-read-i64 r 16)) (bad (ffi-read-i64 r 24)) (wrote (ffi-read-i64 r 32)))
+    (tf/xfree out) (tf/xfree r)
+    (cond ((fx= rc -6) (NO-RESCUE)) ((not (fx= rc 0)) (cat "a rescue does not open: status " (str rc)))
+          ((not (fx= bad 0)) (cat "a rescue up to number " (str k) " is wrong about row " (str bad)))
+          ((not (eq hurt (fx< k f))) (cat "a rescue shows number " (str k) " and says " (str f) " was durable"))
+          ((fx= wrote 1) "a rescue takes a write") ((not (null ev)) (cat "a rescue touches " (ev-path (car ev)))) (t ""))))
+;; Totals of rescues: databases that only a rescue opens, those with an unreadable slot, which stay shut, healthy ones, and the
+;; first broken rule.
+(struct Saved (hurt i64) (blank i64) (well i64) (why str))
+;; True when a slot of disk d cannot be read: then the other one is older, and says nothing about what was lost. A sealed
+;; one hides that, and is only counted.
+(def- no-slot ((u Setup) (d Disk) (ks (list str))) -> bool
+  (and (not (null ks))
+       (or (not (= (setup-seal u) 0))
+           (and (tf/str-starts-with (base-of (car ks)) "manifest.") (match (sg/admn-decode (file-seen (get (disk-files d) (car ks)))) ((res/Err _) t) (_ nil)))
+           (no-slot u d (cdr ks)))))
+(def- rescued ((u Setup) (ds (list Disk)) (s Told) (at str) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+  (if (or (null ds) (not (equal (saved-why v) ""))) v
+    (let* ((d (car ds)) (rc (open-status u d)) (hurt (not (fx= rc 0))) (why (if (and hurt (not (fx= rc -6))) (cat "status " (str rc)) (check-rescue u d s hurt)))
+           (blank (and hurt (equal why (NO-RESCUE)) (no-slot u d (map-keys (disk-files d)))))
+           (all (cond (blank "") ((not (equal why "")) why) ((and hurt (not (fx= (open-as-is u) -6))) "a rescue repairs the files") (t ""))))
+      (rescued u (cdr ds) s at
+               (make-saved (if (and hurt (not blank)) (fx+ (saved-hurt v) 1) (saved-hurt v)) (if blank (fx+ (saved-blank v) 1) (saved-blank v))
+                           (if hurt (saved-well v) (fx+ (saved-well v) 1)) (if (equal all "") "" (cat at ": " all)))))))
+;; Status of an open for writing of disk d, and of the files that are there.
+(def- open-status ((u Setup) (d Disk)) -> i64 (!io !fs-ro !ffi !try) (restore (setup-dir u) d) (open-as-is u))
+(def- open-as-is ((u Setup)) -> i64 !ffi
+  (let* ((out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0))) (if (= db 0) 0 (raw-close db)) (tf/xfree out) rc))
+(def- told-all ((s Told) (evs (list Ev))) -> Told (if (null evs) s (told-all (told s (car evs)) (cdr evs))))
+;; Rescue everything that a power cut can leave after events i, i + 1, ... of a session; s knows all rows of its end.
+(def- rescue-cuts ((u Setup) (d Disk) (evs (list Ev)) (s Told) (i i64) (at str) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+  (let ((v1 (if (cut-here evs) (rescued u (leftovers d (fx* 17 i)) s (cat at " cut " (str i)) v) v)))
+    (if (null evs) v1 (rescue-cuts u (after d (car evs)) (cdr evs) s (fx+ i 1) at v1))))
+;; Kill an older build after events i, i + 1, ... of its first session, let it open and write again, and cut the power
+;; everywhere. Such databases do not open any more when their logs have a gap.
+(def- rescue-kills ((u Setup) (d Disk) (evs (list Ev)) (s Told) (i i64) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+  (let ((v1 (if (or (not (cut-here evs)) (not (equal (saved-why v) ""))) v
+              (progn (restore (setup-dir u) d)
+                (let ((ev (as-before (cdr (session u (if (fx= (fxand i 1) 0) (list 7 100 8) (list 200 7)))) d nil))) (rescue-cuts u d ev (told-all s ev) 0 (cat "crash " (str i)) v))))))
+    (if (null evs) v1 (rescue-kills u (after d (car evs)) (cdr evs) (told s (car evs)) (fx+ i 1) v1))))
+;; A rescue also leaves the files of an unfinished vector import, which an open for writing removes.
+(def- keeps-staging ((u Setup) (d Disk)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((dir (cat (dir-of (slot-path (map-keys (disk-files d)))) "/vec_staging")) (f (cat dir "/import-1.tmp")) (out (tf/xalloc 24)) (p (tf/xalloc-bytes "x")))
+    (restore (setup-dir u) d)
+    (tf/mkdir-700 dir)
+    (let* ((made (tf/write-file-exact f p 1)) (rc (try-rescue u 0 out)) (db (ffi-read-ptr out 0)))
+      (if (= db 0) 0 (raw-close db))
+      (let ((kept (tf/file-exists-p f)) (usual (open-as-is u)))
+        (tf/xfree out) (tf/xfree p)
+        (and made (fx= rc 0) kept (fx= usual 0) (not (tf/file-exists-p f)))))))
+(def- slot-path ((ks (list str))) -> str (cond ((null ks) "") ((equal (base-of (car ks)) "manifest.0") (car ks)) (t (slot-path (cdr ks)))))
+(def- rescues ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (r (session u (list 1 100 300 2 200 3 4 100 5 200 6)))
+         (v (rescue-kills u d (as-before (cdr r) d nil) (nothing) 0 (make-saved 0 0 0 ""))) (out (tf/xalloc 24)) (rc (try-rescue u 1 out)))
+    (print (cat "power: rescue" (if (= (setup-seal u) 0) "" " sealed") (if (fx= (setup-mode u) 1) " normal" " full") ": " (str (saved-hurt v)) " databases that only a rescue opens, " (str (saved-blank v)) " without the last manifest, "
+                (str (saved-well v)) " healthy ones; " (saved-why v)))
+    (tf/xfree out)
+    (tf/chk-ok chk (fx= rc -1) "power: a rescue never writes")
+    (tf/chk-ok chk (keeps-staging u (after-all d (cdr r))) "power: a rescue leaves the files of a vector import")
+    (tf/chk-ok chk (and (car r) (equal (saved-why v) "")) (cat "power: rescue: " (saved-why v)))
+    (tf/chk-ok chk (and (fx> (saved-hurt v) 20) (fx> (saved-well v) 200)) "power: rescue of damaged and healthy databases")))
+
+;; The log of m with the most bytes, and disk d with other bytes in file p.
+(def- fullest-log ((ks (list str)) (m (map str File)) (p str)) -> str
+  (cond ((null ks) p)
+        ((and (tf/str-starts-with (base-of (car ks)) "log-") (or (equal p "") (fx> (len (file-seen (get m (car ks)))) (len (file-seen (get m p)))))) (fullest-log (cdr ks) m (car ks)))
+        (t (fullest-log (cdr ks) m p))))
+(def- with-bytes ((d Disk) (p str) (b str)) -> Disk (make-disk (put (disk-files d) p (make-file b b t)) (disk-dirs d) (disk-gone d)))
+;; Where the frame of log b at off ends, and the log number that it carries. A sealed frame is 36 bytes longer than
+;; its ciphertext and a plain one 24 bytes longer than its payload, and both lengths stand at the start.
+(def- frame-end ((u Setup) (b str) (off i64)) -> i64 (fx+ off (fx+ (bytes-u32-at b off) (if (= (setup-seal u) 0) 24 36))))
+(def- frame-lsn ((u Setup) (b str) (off i64)) -> i64 (bytes-u32-at b (fx+ off (if (= (setup-seal u) 0) 8 4))))
+;; Status of an open of disk d as a rescue (`rescue`) or as usual, 1 when it shows the wrong rows or numbers: rows
+;; 1, 2 and 4, no row 3, and log number 3 shown. The manifest that a rescue reads calls 2 durable, and the one
+;; that the usual open writes calls 3 durable.
+(def- trailing-rows ((u Setup) (d Disk) (rescue bool)) -> i64 (!io !fs-ro !ffi !try)
+  (restore (setup-dir u) d)
+  (let* ((out (tf/xalloc 24)) (rc (if rescue (try-rescue u 0 out) (try-open u out))) (db (ffi-read-ptr out 0))
+         (ok (and (fx= rc 0) (not (= db 0)) (all-shown (setup-e u) db (list 1 2 4)) (eng/row-absent (setup-e u) db 3)
+                  (fx= (stat (setup-e u) db 6) 3) (fx= (stat (setup-e u) db 7) (if rescue 2 3)))))
+    (if (= db 0) 0 (raw-close db))
+    (tf/xfree out) (cond ((not (fx= rc 0)) rc) (ok 0) (t 1))))
+;; Sealed log b with a byte of the ciphertext of the frame at off flipped and both salted checksums made to fit
+;; again, so only the authentication can tell. The salt stands in the header.
+(def- tampered ((b str) (off i64) (end i64)) -> str
+  (let* ((fr (sub b off end)) (x (cat (sub fr 0 20) (bytes-byte (fxxor (byte fr 20) 1)) (sub fr 21 (len fr))))
+         (salt (sub b 56 80)) (f12 (sub x 0 12)) (ct (sub x 16 (fx- (len x) 4)))
+         (hcrc (crc32c-str (crc32c-str 0 salt 0 24) f12 0 12)))
+    (cat (sub b 0 off) f12 (bytes-u32 hcrc) ct (bytes-u32 (crc32c-str hcrc ct 0 (len ct))) (sub b end (len b)))))
+;; A power cut kept a whole frame 3 in a log that a later open, which had seen only frames up to 2, closed at 2.
+;; The newest log then holds another frame 3, with row 4. That database is healthy, so a rescue opens it like the
+;; usual open does: the recorded end bounds the closed log, and the frame behind it is no overlap. The options of
+;; the sealed open are checked here too, and a sealed rescue still refuses a frame that does not authenticate,
+;; instead of treating it as the gap that it is looking for.
+(def- rescue-trailing ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((c (created u)) (d0 (after-all (make-disk (map) (map) (map)) (cdr c))) (a (session u (list 1 2 3)))
+         (d1 (after-all d0 (cdr a))) (p (fullest-log (map-keys (disk-files d1)) (disk-files d1) "")) (whole (file-seen (get (disk-files d1) p)))
+         (hdr (if (= (setup-seal u) 0) 36 100)) (off2 (frame-end u whole hdr)) (cut (frame-end u whole off2))
+         (short (with-bytes d1 p (sub whole 0 cut))) (b (progn (restore (setup-dir u) short) (session u (list 4))))
+         (d (with-bytes (after-all short (cdr b)) p whole)) (out (tf/xalloc 24)) (got (trailing-rows u d t))
+         (lbl (cat "power: rescue of a closed log with a whole frame behind its recorded end" (if (= (setup-seal u) 0) "" " sealed"))))
+    (tf/chk-ok chk (and (car c) (car a) (car b) (not (equal p "")) (fx= (frame-lsn u whole hdr) 1) (fx= (frame-lsn u whole off2) 2)
+                       (fx= (frame-lsn u whole cut) 3) (fx= (frame-end u whole cut) (len whole)))
+      (cat lbl ": the files"))
+    (tf/chk-ok chk (fx= got 0) (cat lbl ": status " (str got)))
+    (tf/chk-ok chk (fx= (trailing-rows u d nil) 0) (cat lbl ": the usual open"))
+    (restore (setup-dir u) d) (tf/mem-set out 0 24) (new-process u)
+    (tf/chk-ok chk (fx= (raw-open-opts (eng/engine-shell (setup-e u)) "power" 0 (setup-seal u) out (ffi-ptr-add out 8) (ffi-ptr-add out 12)) -1)
+      "power: an open without options is refused")
+    (if (= (setup-seal u) 0) t
+      (progn
+        (tf/chk-ok chk (and (fx= (try-opts u 0 2 0 (setup-seal u) out) -1) (fx= (try-opts u 0 0 2 (setup-seal u) out) -1)
+                           (fx= (try-opts u 0 3 2 (setup-seal u) out) -1) (= (ffi-read-ptr out 0) 0))
+          "power: a sealed open takes neither lazy blocks nor the second segment format")
+        (restore (setup-dir u) (with-bytes d p (tampered whole off2 cut)))
+        (let ((rc (try-rescue u 0 out)))
+          (if (= (ffi-read-ptr out 0) 0) 0 (raw-close (ffi-read-ptr out 0)))
+          (tf/chk-ok chk (fx= rc -18) (cat "power: a sealed rescue refuses a tampered frame: status " (str rc))))))
+    (tf/xfree out) t))
+
 ;; A read-only open shows the row that a killed process left unflushed. It flushes nothing, and calls only the two rows
 ;; flushed that its manifest calls durable.
 (def- read-only ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
@@ -672,6 +833,8 @@
          (seal (if sealed (eng/make-seal) 0)) (e (eng/shell-open chk dir nil "power: shell")) (level (raw-profile (eng/engine-shell e))))
     (tf/set-word! 1 (tf/xalloc-dirty (JOURNAL)))
     (tf/chk-ok chk (and (fx>= level 0) (fx<= level 3)) "power: profile level")
+    (rescue-trailing chk (make-setup e dir seal 1 level))
+    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (database chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (database chk (make-setup e dir seal 2 level))
@@ -679,6 +842,10 @@
     (rotation chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (update chk (make-setup e dir seal 1 level))
+    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
+    (rescues chk (make-setup e dir seal 1 level))
+    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
+    (rescues chk (make-setup e dir seal 2 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
     (torn-header chk (make-setup e dir seal 1 level))
     (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
