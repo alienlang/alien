@@ -1,0 +1,620 @@
+#!/usr/bin/env alien-run
+;;; Parity of ext/ml/rt_aln/cpu/simd_portable_v128.als with scalar references on x86-64 and AArch64.
+;;; Runner: alien-run
+;;; Usage, from the repository root: build/alien-run --lib-dir lib tests/ml/rt_aln/parity/test_simd_portable_v128.aln
+;;;
+;;; The kernels and a small driver are compiled together as a standalone ELF, without an assembler, linker or libc. The
+;;; driver reads a memory image with a command table, runs each command and writes the whole image back. Checking the
+;;; whole image also catches stray writes. AArch64 images run under qemu-aarch64, which is optional.
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
+
+;; One operand: count elements of w bytes, with element i holding the bits (gen i).
+(struct Operand (w i64) (count i64) (gen (fn (i64) i64)))
+;; Byte offsets of a case's operands in the image. 0 passes a null pointer.
+(struct Placed (row i64) (d i64) (a i64) (b i64) (end i64))
+;; Outcome of a check: an empty message on success, and the largest error in ULP.
+(struct Verdict (msg str) (ulp i64))
+;; One kernel call. An operand without a generator is output, and d with count 0 means in place when inplace is set.
+(struct Probe (name str) (op i64) (n int) (x int) (skew (list i64)) (d Operand) (a Operand) (b Operand)
+  (inplace bool) (check (fn (str Placed) Verdict)))
+
+;; ---- Bits and generators ----
+
+;; Quiet NaN in f32 bits. A tolerant comparison treats every NaN as equal.
+(def- QNAN () -> i64 2143289344)
+;; Fill byte around every operand.
+(def- CANARY () -> i64 165)
+
+;; Round x to f32 bits.
+(def- f32b ((x f64)) -> i64 (f64->f32-bits x))
+;; Widen f32 bits exactly.
+(def- val ((bits i64)) -> f64 (f32-bits->f64 bits))
+;; True for f32 NaN bits.
+(def- nan-bits? ((bits i64)) -> bool (fx> (fxand bits 2147483647) 2139095040))
+
+;; Deterministic 32-bit hash of an index and a seed.
+(def- mix ((seed i64) (i i64)) -> i64
+  (let* ((h0 (fxand (fx+ (fx+ (fx* i 2654435) (fx* seed 7919)) 12345) 4294967295))
+         (h1 (fxand (fx* (fxxor h0 (fxshr h0 15)) 95772313) 4294967295))
+         (h2 (fxand (fx* (fxxor h1 (fxshr h1 13)) 28865369) 4294967295)))
+    (fxxor h2 (fxshr h2 16))))
+
+;; Uniform f32 in [-lim, lim).
+(def- noise ((seed i64) (lim f64)) -> (fn (i64) i64)
+  (lambda ((i i64)) -> i64 (f32b (f64* lim (f64- (f64/ (f64 (mix seed i)) 2147483648.0) 1.0)))))
+;; Raw hash bits masked to w bytes.
+(def- raw ((seed i64) (mask i64)) -> (fn (i64) i64)
+  (lambda ((i i64)) -> i64 (fxand (mix seed i) mask)))
+;; The same bits at every index.
+(def- same ((bits i64)) -> (fn (i64) i64) (lambda ((_i i64)) -> i64 bits))
+;; g with element k replaced.
+(def- poke ((g (fn (i64) i64)) (k i64) (bits i64)) -> (fn (i64) i64)
+  (lambda ((i i64)) -> i64 (if (fx= i k) bits (g i))))
+;; Elements of a list, repeated.
+(def- cycle ((xs (list i64))) -> (fn (i64) i64)
+  (let ((n (length xs))) (lambda ((i i64)) -> i64 (nth (fxmod i n) xs))))
+;; Elements of a list, one per packed group of 4, repeated.
+(def- steps ((xs (list i64))) -> (fn (i64) i64)
+  (let ((g (cycle xs))) (lambda ((i i64)) -> i64 (g (fxshr i 2)))))
+
+;; Larger of two integers.
+(def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+;; Magnitude of x.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; ---- Verdicts ----
+
+;; Successful verdict with its largest error.
+(def- pass ((ulp i64)) -> Verdict (make-Verdict "" ulp))
+;; Failed verdict.
+(def- fail ((msg str)) -> Verdict (make-Verdict msg 0))
+
+;; Distance in ULP. NaN matches only NaN, an infinite reference must match exactly, and the signs must agree.
+(def- ulps ((got i64) (want i64)) -> i64
+  (cond ((nan-bits? want) (if (nan-bits? got) 0 1000000000))
+        ((fx= got want) 0)
+        ((or (nan-bits? got) (fx= (fxand want 2147483647) 2139095040) (not (fx= (fxshr got 31) (fxshr want 31)))) 1000000000)
+        (t (let ((gap (fx- got want))) (max2 gap (fx- 0 gap))))))
+
+;; Read element i of w bytes.
+(def- elem ((out str) (off i64) (w i64) (i i64)) -> i64
+  (cond ((fx= w 4) (bytes-u32-at out (fx+ off (fx* i 4))))
+        ((fx= w 2) (bytes-u16-at out (fx+ off (fx* i 2))))
+        (t (byte out (fx+ off i)))))
+
+;; Compare n output elements with (want i). A negative tolerance requires equal bits.
+(def- elems ((out str) (off i64) (w i64) (n i64) (tol i64) (want (fn (i64) i64)) (i i64) (worst i64)) -> Verdict
+  (if (fx>= i n) (pass worst)
+    (let* ((got (elem out off w i)) (ref (want i))
+           (err (if (fx< tol 0) (if (fx= got ref) 0 1000000000) (ulps got ref))))
+      (if (fx> err (max2 tol 0))
+        (fail (cat "element " (str i) ": got bits " (str got) ", want " (str ref) ", error " (str err) " ULP"))
+        (elems out off w n tol want (fx+ i 1) (max2 worst err))))))
+
+;; True when a sum got is within bound of ref. NaN and infinity must match exactly.
+(def- near? ((got i64) (ref f64) (bound f64)) -> bool
+  (let ((want (f32b ref)))
+    (if (or (nan-bits? want) (fx= (fxand want 2147483647) 2139095040) (nan-bits? got))
+      (fx= (ulps got want) 0)
+      (not (f64> (fabs (f64- (val got) ref)) bound)))))
+
+;; The status word a command leaves in its table row.
+(def- status ((out str) (p Placed)) -> int (bytes-i64-at out (fx+ (Placed-row p) 48)))
+;; v, unless the kernel's status is not want.
+(def- with-status ((out str) (p Placed) (want i64) (v Verdict)) -> Verdict
+  (if (= (status out p) want) v (fail (cat "status " (str (status out p)) ", want " (str want)))))
+
+;; ---- Cases ----
+
+;; Lengths around every group size of the kernels.
+(def- lengths () -> (list i64) (list 0 1 2 3 4 5 7 8 9 11 15 16 17 31 33 63 64 65 127 255))
+;; Byte offsets of dst, a and b from a 64-byte boundary: aligned, element-aligned and unaligned.
+(def- skews () -> (list (list i64)) (list (list 0 0 0) (list 4 8 12) (list 2 1 3)))
+
+;; Absent operand.
+(def- none () -> Operand (make-Operand 1 0 (same 0)))
+;; Output operand, filled with canaries until the kernel writes it.
+(def- output ((w i64) (n i64)) -> Operand
+  (make-Operand w n (same (cond ((fx= w 4) 2779096485) ((fx= w 2) 42405) (t 165)))))
+
+;; f64 sum of (f i) over [i, n).
+(def- sum-of ((f (fn (i64) f64)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-of f (fx+ i 1) n (f64+ acc (f i)))))
+
+;; Sum |a[i] * b[i]| 2^-24 terms and an absolute 2^-149 underflow term for a sum of steps rounded additions.
+(def- sum-bound ((steps i64) (mag f64)) -> f64
+  (f64+ (f64* (f64* (f64 steps) 5.9604644775390625e-8) mag) (f64* (f64 steps) 1.401298464324817e-45)))
+
+;; dot_f32 against the f64 dot product, within the kernel's documented error.
+(def- dot-case ((name str) (n i64) (skew (list i64)) (ga (fn (i64) i64)) (gb (fn (i64) i64))) -> Probe
+  (let ((term (lambda ((i i64)) -> f64 (f64* (val (ga i)) (val (gb i))))))
+    (make-Probe name 1 n 0 skew (none) (make-Operand 4 n ga) (make-Operand 4 n gb) nil
+      (lambda ((out str) (p Placed)) -> Verdict
+        (let* ((got (bytes-u32-at out (fx+ (Placed-row p) 48))) (ref (sum-of term 0 n 0.0))
+               (mag (sum-of (lambda ((i i64)) -> f64 (fabs (term i))) 0 n 0.0)))
+          (if (near? got ref (sum-bound (fx+ (fxshr n 4) 8) mag)) (pass 0)
+            (fail (cat "sum bits " (str got) ", want " (str (f32b ref))))))))))
+
+;; dot_f32 where the products cancel to exactly 0.0, although their f32 partial sums may overflow.
+(def- dot-cancels ((name str) (n i64) (ga (fn (i64) i64)) (gb (fn (i64) i64))) -> Probe
+  (make-Probe name 1 n 0 (list 0 4 0) (none) (make-Operand 4 n ga) (make-Operand 4 n gb) nil
+    (lambda ((out str) (p Placed)) -> Verdict (with-status out p 0 (pass 0)))))
+
+;; gemm_f32_4x4 against f64, including the row gaps of a wide ldc.
+(def- gemm-case ((name str) (k i64) (ldc i64) (skew (list i64)) (ga (fn (i64) i64)) (gb (fn (i64) i64))) -> Probe
+  (let ((gc (noise 5 2.0)) (count (fx* 4 k)) (cells (fx+ (fx* 3 ldc) 4)))
+    (make-Probe name 2 k ldc skew (make-Operand 4 cells gc) (make-Operand 4 count ga) (make-Operand 4 count gb) nil
+      (lambda ((out str) (p Placed)) -> Verdict
+        (with-status out p 0 (gemm-check out (Placed-d p) cells k ldc ga gb gc 0))))))
+
+;; gemm_f32_4x4 calls that return want and leave every bit of C unchanged: rejected sizes, k = 0, and products that
+;; cancel exactly. A and B hold 4 steps.
+(def- gemm-keeps ((name str) (k int) (ldc int) (want i64) (ga (fn (i64) i64)) (gb (fn (i64) i64))) -> Probe
+  (let ((gc (noise 5 2.0)))
+    (make-Probe name 2 k ldc (list 0 4 8) (make-Operand 4 16 gc) (make-Operand 4 16 ga) (make-Operand 4 16 gb) nil
+      (lambda ((out str) (p Placed)) -> Verdict (with-status out p want (elems out (Placed-d p) 4 16 -1 gc 0 0))))))
+
+;; Check C cell by cell: c0 + sum over steps of a[row] * b[col] inside the tile, and c0 itself outside it.
+(def- gemm-check ((out str) (d i64) (cells i64) (k i64) (ldc i64) (ga (fn (i64) i64)) (gb (fn (i64) i64))
+                  (gc (fn (i64) i64)) (i i64)) -> Verdict
+  (if (fx= i cells) (pass 0)
+    (let* ((got (elem out d 4 i)) (row (fx/ i (max2 ldc 1))) (col (fx- i (fx* row ldc)))
+           (term (lambda ((s i64)) -> f64 (f64* (val (ga (fx+ (fx* s 4) row))) (val (gb (fx+ (fx* s 4) col))))))
+           (mag (lambda ((s i64)) -> f64 (fabs (term s)))) (c0 (val (gc i))))
+      (if (if (or (fx= k 0) (fx> col 3)) (fx= got (gc i))
+            (near? got (sum-of term 0 k c0) (sum-bound (fx+ (fxshr k 1) 4) (sum-of mag 0 k (fabs c0)))))
+        (gemm-check out d cells k ldc ga gb gc (fx+ i 1))
+        (fail (cat "C[" (str row) "][" (str col) "] bits " (str got)))))))
+
+;; An elementwise kernel: op writes n elements of dw bytes from n elements of aw bytes, and element i must equal
+;; (want bits-of-a[i]) within tol ULP, or bit for bit when tol is negative.
+(def- map-case ((name str) (op i64) (n i64) (skew (list i64)) (dw i64) (aw i64) (ga (fn (i64) i64)) (tol i64)
+                (want (fn (i64) i64)) (inplace bool)) -> Probe
+  (make-Probe name op n 0 skew (output dw n) (make-Operand aw n ga) (none) inplace
+    (lambda ((out str) (p Placed)) -> Verdict
+      (with-status out p 0 (elems out (Placed-d p) dw n tol (lambda ((i i64)) -> i64 (want (ga i))) 0 0)))))
+
+;; binary16 to f32 bits by value: mantissa * 2^(e - 25) for normals, mantissa * 2^-24 for subnormals.
+(def- half-ref ((h i64)) -> i64
+  (let* ((e (fxand (fxshr h 10) 31)) (m (fxand h 1023)) (s (fxshl (fxand h 32768) 16)))
+    (fxor s
+      (cond ((fx= e 31) (if (fx= m 0) 2139095040 (fxor (QNAN) (fxshl m 13))))
+            ((fx= e 0) (f32b (f64* (f64 m) 5.9604644775390625e-8)))
+            (t (f32b (f64* (f64 (fx+ 1024 m)) (f64/ (f64 (fxshl 1 e)) 33554432.0))))))))
+
+;; f32 bits to bf16 by comparing the dropped half with its midpoint. NaN keeps its top payload bits, quieted.
+(def- brain-ref ((b i64)) -> i64
+  (let ((hi (fxshr b 16)) (lo (fxand b 65535)))
+    (cond ((nan-bits? b) (fxor hi 64))
+          ((or (fx> lo 32768) (and (fx= lo 32768) (fx= (fxand hi 1) 1))) (fx+ hi 1))
+          (t hi))))
+
+;; silu of f32 bits, from the f64 library function rounded once. The result has the sign of x, down to -0.0 for -inf.
+(def- silu-ref ((b i64)) -> i64
+  (if (nan-bits? b) (QNAN) (fxor (fxand b 2147483648) (f32b (mp/silu (val b))))))
+
+;; Signed value of a byte.
+(def- signed ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+;; Exact integer dot product.
+(def- int-dot ((ga (fn (i64) i64)) (gb (fn (i64) i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (int-dot ga gb (fx+ i 1) n (fx+ acc (fx* (signed (ga i)) (signed (gb i)))))))
+;; sdot_i8_vec, which must be exact.
+(def- sdot-case ((name str) (n i64) (skew (list i64)) (ga (fn (i64) i64)) (gb (fn (i64) i64))) -> Probe
+  (make-Probe name 6 n 0 skew (none) (make-Operand 1 n ga) (make-Operand 1 n gb) nil
+    (lambda ((out str) (p Placed)) -> Verdict (with-status out p (int-dot ga gb 0 n 0) (pass 0)))))
+
+;; rmsnorm_f32 against f64 within 4 ULP, or 2 ULP where the squares leave the f32 range and the sum is taken in f64.
+(def- rms-case ((name str) (n i64) (skew (list i64)) (ga (fn (i64) i64)) (eps f64) (inplace bool)) -> Probe
+  (make-Probe name 7 n (f64->bits eps) skew (output 4 n) (make-Operand 4 n ga) (none) inplace
+    (lambda ((out str) (p Placed)) -> Verdict
+      (let* ((sq (lambda ((i i64)) -> f64 (f64* (val (ga i)) (val (ga i)))))
+             (rms (f64sqrt (f64+ (f64/ (sum-of sq 0 n 0.0) (f64 (max2 n 1))) eps))))
+        (with-status out p 0
+          (elems out (Placed-d p) 4 n (if (or (f64< rms 8e-16) (f64> rms 1e19)) 2 4)
+            (lambda ((i i64)) -> i64 (f32b (f64/ (val (ga i)) rms))) 0 0))))))
+
+;; silu_f32 on one repeated value: vector lanes and every tail length must return identical bits.
+(def- lane-case ((n i64) (bits i64)) -> Probe
+  (make-Probe "silu lanes agree" 8 n 0 (list 0 4 0) (output 4 n) (make-Operand 4 n (same bits)) (none) nil
+    (lambda ((out str) (p Placed)) -> Verdict
+      (elems out (Placed-d p) 4 n -1 (lambda ((_i i64)) -> i64 (elem out (Placed-d p) 4 0)) 0 0))))
+
+;; All eight kernels at one length and skew. a and b are filled independently of the length.
+(def- sweep-cases ((n i64) (skew (list i64)) (rest (list Probe))) -> (list Probe)
+  (append
+    (list (dot-case "dot" n skew (noise 1 4.0) (noise 2 4.0))
+          (gemm-case "gemm" n 4 skew (noise 1 2.0) (noise 2 2.0))
+          (gemm-case "gemm ldc 7" n 7 skew (noise 3 2.0) (noise 4 2.0))
+          (map-case "bf16 to f32" 3 n skew 4 2 (raw 3 65535) -1 (lambda ((h i64)) -> i64 (fxshl h 16)) nil)
+          (map-case "f16 to f32" 4 n skew 4 2 (raw 4 65535) -1 half-ref nil)
+          (map-case "f32 to bf16" 5 n skew 2 4 (raw 5 4294967295) -1 brain-ref nil)
+          (sdot-case "sdot" n skew (raw 6 255) (raw 7 255))
+          (rms-case "rmsnorm" n skew (noise 8 3.0) 1e-6 nil)
+          (rms-case "rmsnorm in place" n skew (noise 9 3.0) 1e-6 t)
+          (map-case "silu" 8 n skew 4 4 (noise 10 12.0) 3 silu-ref nil)
+          (map-case "silu in place" 8 n skew 4 4 (noise 11 100.0) 3 silu-ref t))
+    rest))
+
+;; sweep-cases for every skew of one length.
+(def- skew-cases ((n i64) (ks (list (list i64))) (rest (list Probe))) -> (list Probe)
+  (if (null ks) rest (sweep-cases n (car ks) (skew-cases n (cdr ks) rest))))
+;; skew-cases for every length.
+(def- length-cases ((ns (list i64)) (rest (list Probe))) -> (list Probe)
+  (if (null ns) rest (skew-cases (car ns) (skews) (length-cases (cdr ns) rest))))
+
+;; Zeros, subnormals, range ends, infinities and NaNs of both signs, as f32 bits.
+(def- specials () -> (list i64)
+  (list 0 2147483648 1 2147483649 3 2147483651 8388607 2155872255 8388608 2155872256
+        2139095039 4286578687 2139095040 4286578688 2143289344 4290772993 2139095041 4286578689
+        1065353216 3212836864 (f32b -87.3) (f32b -88.8) (f32b -103.0) (f32b -108.0) (f32b -110.5) (f32b 110.5)
+        (f32b 17.5) (f32b -17.5) 864026624 3011510272 796917760 2944401408))
+
+;; Special values in every vector lane and in the scalar tails of the summing kernels.
+(def- special-sums ((n i64) (k i64) (rest (list Probe))) -> (list Probe)
+  (if (fx>= k n) rest
+    (let* ((skew (list 0 4 0)) (a (noise 21 2.0)) (b (noise 22 2.0)) (inf 2139095040))
+      (append
+        (list (dot-case "dot NaN" n skew (poke a k (QNAN)) b)
+              (dot-case "dot inf" n skew (poke a k inf) b)
+              (dot-case "dot inf * 0" n skew (poke a k inf) (poke b k 0))
+              (gemm-case "gemm NaN" (fxshr (fx+ n 3) 2) 5 skew (poke a k (QNAN)) b)
+              (gemm-case "gemm inf" (fxshr (fx+ n 3) 2) 5 skew a (poke b k 4286578688))
+              (rms-case "rmsnorm NaN" n skew (poke a k (QNAN)) 1e-6 nil)
+              (rms-case "rmsnorm inf" n skew (poke a k 4286578688) 1e-6 nil))
+        (special-sums n (fx+ k 1) rest)))))
+
+;; Sums at the ends of the f32 range: subnormal operands, exact integers, overflow and underflow of the squares.
+(def- range-sums ((n i64) (rest (list Probe))) -> (list Probe)
+  (let ((skew (list 0 0 4)) (int (lambda ((i i64)) -> i64 (f32b (f64 (fx- (fxmod (mix 31 i) 201) 100))))))
+    (append
+      (list (dot-case "dot zero" n skew (same 0) (noise 32 9.0))
+            (dot-case "dot negative zero" n skew (same 2147483648) (same 1065353216))
+            (dot-case "dot subnormal" n skew (raw 33 8388607) (noise 34 1e6))
+            (dot-case "dot underflow" n skew (raw 33 8388607) (noise 34 1.0))
+            (dot-case "dot integers" n skew int int)
+            (gemm-case "gemm subnormal" n 4 skew (raw 33 8388607) (noise 34 1e6))
+            (rms-case "rmsnorm zero" n skew (cycle (list 0 2147483648)) 1e-6 nil)
+            (rms-case "rmsnorm zero, eps 0" n skew (same 0) 0.0 nil)
+            ;; Scales far outside the f32 range, from an epsilon that dominates the mean.
+            (rms-case "rmsnorm zero, eps 1e-120" n skew (cycle (list 0 2147483648)) 1e-120 nil)
+            (rms-case "rmsnorm zero, eps 1e-300" n skew (cycle (list 2147483648 0)) 1e-300 t)
+            (rms-case "rmsnorm 3e38, eps 1e150" n skew (cycle (list (f32b 3e38) (f32b -3e38))) 1e150 nil)
+            (rms-case "rmsnorm noise, eps 1e150" n skew (noise 40 3e38) 1e150 t)
+            (rms-case "rmsnorm 3e38, eps 1e300" n skew (noise 40 3e38) 1e300 nil)
+            (rms-case "rmsnorm subnormal" n skew (raw 35 8388607) 0.0 nil)
+            (rms-case "rmsnorm least subnormal" n skew (same 1) 0.0 nil)
+            (rms-case "rmsnorm 1e-25" n skew (noise 36 1e-25) 0.0 nil)
+            (rms-case "rmsnorm 1e-15" n skew (noise 36 1e-15) 0.0 nil)
+            (rms-case "rmsnorm 1e18" n skew (noise 37 1e18) 1e-6 nil)
+            (rms-case "rmsnorm 1e30" n skew (noise 38 1e30) 1e-6 t)
+            (rms-case "rmsnorm 3e38" n skew (noise 39 3e38) 1e-6 nil)
+            (rms-case "rmsnorm largest" n skew (cycle (list 2139095039 4286578687)) 1e-6 nil)
+            ;; The exact scale lies 3/8 of the way between two subnormal f32 values, so rounding it there costs 3 ULP.
+            (rms-case "rmsnorm subnormal scale" n skew (cycle (list 2139095037 4286578685)) 0.0 nil)
+            (rms-case "rmsnorm mixed" n skew (cycle (list 2139095039 1 1065353216 2155872256)) 1e-6 nil))
+      rest)))
+
+;; range-sums for several lengths.
+(def- range-cases ((ns (list i64)) (rest (list Probe))) -> (list Probe)
+  (if (null ns) rest (range-sums (car ns) (range-cases (cdr ns) rest))))
+;; lane-case for several lengths and values.
+(def- lane-cases ((ns (list i64)) (bits i64) (rest (list Probe))) -> (list Probe)
+  (if (null ns) rest (cons (lane-case (car ns) bits) (lane-cases (cdr ns) bits rest))))
+
+;; GEMM where only the given row of C has sums that overflow with both signs and cancel.
+(def- row-cancels ((row i64)) -> Probe
+  (let ((g (noise 42 2.0)))
+    (gemm-case (cat "gemm, only row " (str row) " cancels") 6 7 (list 0 4 0)
+      (lambda ((i i64)) -> i64 (cond ((not (fx= (fxand i 3) row)) (g i)) ((fx= (fxand i 4) 0) 2139095039) (t 4286578687)))
+      (cycle (list 1065353216 3212836864 1056964608 1048576000)))))
+
+;; Finite inputs at FLT_MAX whose f32 partial sums overflow with both signs, and sums that really are infinite.
+(def- cancel-cases ((rest (list Probe))) -> (list Probe)
+  (let* ((hi 2139095039) (lo 4286578687) (one (same 1065353216)) (skew (list 0 4 0)) (pairs (cycle (list hi hi lo lo))))
+    (append
+      (list (dot-cancels "dot cancels, one vector" 4 pairs one)
+            (dot-cancels "dot cancels, vector loop" 64 pairs one)
+            (dot-cancels "dot cancels, both loops" 36 pairs one)
+            (dot-cancels "dot cancels, infinite products in the tail" 2 (same hi) (cycle (list hi lo)))
+            (dot-cancels "dot cancels, infinite products" 32 (same hi) (cycle (list hi lo)))
+            (dot-case "dot tail overflows on the way" 3 skew (cycle (list hi hi lo)) one)
+            (dot-case "dot overflows" 23 skew (same hi) one)
+            (gemm-keeps "gemm cancels, max alternating" 4 4 0 (steps (list hi lo hi lo)) one)
+            (gemm-keeps "gemm cancels, max in pairs" 4 4 0 (steps (list hi hi lo lo)) one)
+            (gemm-keeps "gemm cancels, infinite products" 4 4 0 (same hi) (steps (list hi hi lo lo)))
+            (row-cancels 0) (row-cancels 1) (row-cancels 2) (row-cancels 3)
+            (gemm-case "gemm overflows" 5 5 skew (same hi) one))
+      rest)))
+
+;; Sizes gemm_f32_4x4 must reject before it touches C, and the last accepted ldc. A byte offset that wraps would make
+;; several of these calls look small and valid.
+(def- reject-cases ((rest (list Probe))) -> (list Probe)
+  (let* ((one (same 1065353216))
+         (no (lambda ((k int) (ldc int)) -> Probe (gemm-keeps (cat "gemm rejects ldc " (str ldc)) k ldc -1 one one))))
+    (append
+      (list (no -1 4) (no -4611686018427387903 4) (no 4 3) (no 4 -4) (no 0 3)
+            (no 576460752303423488 4) (no 2305843009213693952 4) (no 4611686018427387905 4) (no 9223372036854775807 4)
+            (no 4 768614336404564650) (no 0 768614336404564650) (no 4 4611686018427387908) (no 4 9223372036854775807)
+            (gemm-keeps "gemm k = 0, largest ldc" 0 768614336404564649 0 one one))
+      rest)))
+
+;; Exhaustive 16-bit inputs, dense activation sweeps and an sdot long enough to overflow i32 lanes.
+(def- wide-cases () -> (list Probe)
+  (let ((flat (list 0 0 0)) (id (lambda ((i i64)) -> i64 i)) (sp (cycle (specials))) (ns (length (specials)))
+        (edges (vec 0 1 32767 32768 32769 65535)) (long 1200015))
+    (list (map-case "bf16 to f32, all inputs" 3 65536 flat 4 2 id -1 (lambda ((h i64)) -> i64 (fxshl h 16)) nil)
+          (map-case "f16 to f32, all inputs" 4 65536 flat 4 2 id -1 half-ref nil)
+          (map-case "f32 to bf16, all halves at each rounding edge" 5 393216 flat 2 4
+            (lambda ((i i64)) -> i64 (fxor (fxshl (fx/ i 6) 16) (vec-ref edges (fxmod i 6)))) -1 brain-ref nil)
+          (map-case "f32 to bf16, short specials" 5 7 (list 2 0 0) 2 4 (cycle (list 2139095041 4286578689 32768 98304 98305 1 2139095039))
+            -1 brain-ref nil)
+          (map-case "silu specials" 8 ns flat 4 4 sp 3 silu-ref nil)
+          (map-case "silu specials, scalar tails" 8 3 flat 4 4 (cycle (list 4286578688 2147483648 2143289344)) 3 silu-ref nil)
+          (map-case "silu over all exponents" 8 65536 flat 4 4 (lambda ((i i64)) -> i64 (fx+ (fx* i 65536) (fxand (mix 41 i) 65535))) 3
+            silu-ref nil)
+          (map-case "silu on [-110, 20)" 8 262144 flat 4 4
+            (lambda ((i i64)) -> i64 (f32b (f64+ -110.0 (f64* (f64 i) 0.00049591064453125)))) 3 silu-ref nil)
+          (sdot-case "sdot of -128, long" long (list 0 1 3) (same 128) (same 128))
+          (sdot-case "sdot of -128 * 127, long" long flat (same 128) (same 127))
+          (sdot-case "sdot extremes" 63 flat (cycle (list 128 127 128 129 0)) (cycle (list 128 128 127 255))))))
+
+;; Every case of one image.
+(def- all-cases () -> (list Probe)
+  (->> (wide-cases)
+    (cancel-cases)
+    (reject-cases)
+    (special-sums 23 0)
+    (range-cases (list 1 3 7 16 17 63 200))
+    (lane-cases (list 1 2 3 5 6 7 63) (f32b -3.7))
+    (lane-cases (list 1 2 3 5 6 7) (f32b 0.61))
+    (lane-cases (list 1 2 3 5 6 7) (f32b -104.2))
+    (length-cases (lengths))))
+
+;; ---- Memory image ----
+
+;; Bytes of an operand.
+(def- extent ((o Operand)) -> i64 (fx* (Operand-w o) (max2 (Operand-count o) 0)))
+;; First offset at or after cur + 64 that lies skew bytes past a 64-byte boundary.
+(def- slot ((cur i64) (skew i64)) -> i64 (fx+ (fxand (fx+ cur 127) -64) skew))
+
+;; Assign image offsets in the order a, b, d. Empty operands get offset 0.
+(def- place ((c Probe) (row i64) (cur i64)) -> Placed
+  (let* ((sk (Probe-skew c)) (na (extent (Probe-a c))) (nb (extent (Probe-b c))) (nd (extent (Probe-d c)))
+         (a (if (fx= na 0) 0 (slot cur (nth 1 sk)))) (ea (if (fx= na 0) cur (fx+ a na)))
+         (b (if (fx= nb 0) 0 (slot ea (nth 2 sk)))) (eb (if (fx= nb 0) ea (fx+ b nb)))
+         (d (cond ((fx= nd 0) 0) ((Probe-inplace c) a) (t (slot eb (nth 0 sk))))))
+    (make-Placed row d a b (if (or (fx= nd 0) (Probe-inplace c)) eb (fx+ d nd)))))
+;; Place every case, one 64-byte table row each.
+(def- place-all ((cs (list Probe)) (row i64) (cur i64) (acc (list Placed))) -> (list Placed)
+  (if (null cs) (reverse acc)
+    (let ((p (place (car cs) row cur)))
+      (place-all (cdr cs) (fx+ row 64) (Placed-end p) (cons p acc)))))
+
+;; Append canaries up to offset end.
+(def- pad-to ((sb !strbuf) (end i64)) -> !strbuf
+  (if (fx>= (strbuf-len sb) end) sb (pad-to (strbuf-push-byte! sb (CANARY)) end)))
+;; Append elements [i, count) of an operand.
+(def- fill ((sb !strbuf) (o Operand) (g (fn (i64) i64)) (i i64)) -> !strbuf
+  (if (fx>= i (Operand-count o)) sb
+    (let ((v (g i)) (w (Operand-w o)))
+      (fill (cond ((fx= w 4) (strbuf-push-u32! sb v)) ((fx= w 2) (strbuf-push-u16! sb v)) (t (strbuf-push-byte! sb v)))
+        o g (fx+ i 1)))))
+;; Append one operand at its offset.
+(def- emit ((sb !strbuf) (o Operand) (off i64)) -> !strbuf
+  (if (fx= off 0) sb (fill (pad-to sb off) o (Operand-gen o) 0)))
+
+;; Append 64-bit words.
+(def- push-words ((sb !strbuf) (xs (list int))) -> !strbuf
+  (if (null xs) sb (push-words (strbuf-push-u64! sb (car xs)) (cdr xs))))
+
+;; Append a table row: op, n, d, a, b, x, status, unused.
+(def- emit-rows ((sb !strbuf) (cs (list Probe)) (ps (list Placed))) -> !strbuf
+  (if (or (null cs) (null ps)) sb
+    (let ((c (car cs)) (p (car ps)))
+      (emit-rows
+        (push-words sb (list (Probe-op c) (u64-and (Probe-n c) 18446744073709551615) (Placed-d p) (Placed-a p) (Placed-b p)
+                         (Probe-x c) 0 0))
+        (cdr cs) (cdr ps)))))
+;; Append every operand.
+(def- emit-data ((sb !strbuf) (cs (list Probe)) (ps (list Placed))) -> !strbuf
+  (if (or (null cs) (null ps)) sb
+    (let ((c (car cs)) (p (car ps)))
+      (emit-data
+        (let* (((s1 !strbuf) (emit sb (Probe-a c) (Placed-a p))) ((s2 !strbuf) (emit s1 (Probe-b c) (Placed-b p))))
+          (if (Probe-inplace c) s2 (emit s2 (Probe-d c) (Placed-d p))))
+        (cdr cs) (cdr ps)))))
+
+;; The input image: row count, rows, operands and a final pad.
+(def- build-image ((cs (list Probe)) (ps (list Placed))) -> str
+  (let* (((sb !strbuf) (strbuf-new 1048576))
+         ((s1 !strbuf) (pad-to (strbuf-push-u64! sb (length cs)) 64))
+         ((s2 !strbuf) (emit-data (emit-rows s1 cs ps) cs ps))
+         (end (fx+ (strbuf-len s2) 64)))
+    (strbuf-to-str (pad-to s2 end))))
+
+;; ---- Driver ----
+
+;; System calls of the freestanding targets: read, write, exit and brk. a64-svc0 always takes four arguments, so PAD1
+;; and PAD3 fill up calls that have one and three.
+(def- syscalls ((src str) (a64 bool)) -> str
+  (->> src
+    (swap "(READ " (if a64 "(a64-svc0 63 0 " "(x64-syscall0 0 0 "))
+    (swap "(WRITE " (if a64 "(a64-svc0 64 1 " "(x64-syscall0 1 1 "))
+    (swap "(EXIT " (if a64 "(a64-svc0 93 " "(x64-syscall0 60 "))
+    (swap "(BRK " (if a64 "(a64-svc0 214 " "(x64-syscall0 12 "))
+    (swap "PAD1" (if a64 " 0 0 0" ""))
+    (swap "PAD3" (if a64 " 0" ""))))
+;; s/replace-all with the subject last.
+(def- swap ((from str) (to str) (src str)) -> str (s/replace-all src from to))
+
+;; Typed Alien-S driver. It holds the image in brk memory and calls each kernel through its public pointers.
+(def- driver () -> str
+  "
+(def- t_f32 ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))
+(def- t_u16 ((a i64)) -> (values (ptr u16 mut) i64) (return (values a 0)))
+(def- t_u8 ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+(def- t_u64 ((a i64)) -> (values (ptr u64 mut) i64) (return (values a 0)))
+(def- t_addr ((base i64) (off i64)) -> i64 (return (if (= off 0) 0 (+ base off))))
+(def- t_call ((op i64) (n i64) (d i64) (a i64) (b i64) (x i64)) -> i64
+  (let-mv ((df (ptr f32 mut)) (_0 i64)) (call-leaf t_f32 d)
+  (let-mv ((af (ptr f32 mut)) (_1 i64)) (call-leaf t_f32 a)
+  (let-mv ((bf (ptr f32 mut)) (_2 i64)) (call-leaf t_f32 b)
+  (let-mv ((dh (ptr u16 mut)) (_3 i64)) (call-leaf t_u16 d)
+  (let-mv ((ah (ptr u16 mut)) (_4 i64)) (call-leaf t_u16 a)
+  (let-mv ((ab (ptr u8 mut)) (_5 i64)) (call-leaf t_u8 a)
+  (let-mv ((bb (ptr u8 mut)) (_6 i64)) (call-leaf t_u8 b)
+    (if (= op 1) (return (f32->bits (call-leaf dot_f32 af bf n))))
+    (if (= op 2) (return (call-leaf gemm_f32_4x4 n af bf df x)))
+    (if (= op 3) (return (call-leaf bf16_to_f32_batch df ah n)))
+    (if (= op 4) (return (call-leaf f16_to_f32_batch df ah n)))
+    (if (= op 5) (return (call-leaf f32_to_bf16_batch dh af n)))
+    (if (= op 6) (return (call-leaf sdot_i8_vec ab bb n)))
+    (if (= op 7) (return (call-leaf rmsnorm_f32 df af n (bits->f64 x))))
+    (if (= op 8) (return (call-leaf silu_f32 df af n)))
+  (return -99)))))))))
+(def t_main () -> i64
+(let* ((base i64 (bit-and (+ (BRK 0PAD1) 4095) -4096)) (size i64 33554432)
+       (top i64 (BRK (+ base size)PAD1)) (got i64 0) (r i64 1) (i i64 0) (put i64 0))
+  (if (< top (+ base size)) (return (EXIT 90PAD1)))
+  (while (> r 0)
+    (set! r (READ (+ base got) (- size got)PAD3))
+    (if (< r 0) (return (EXIT 91PAD1)))
+    (set! got (+ got r)))
+  (let-mv ((w (ptr u64 mut)) (_z i64)) (call-leaf t_u64 base)
+    (while (< i (ptr-load-u64 w 0))
+      (let ((k i64 (* (+ i 1) 8)))
+        (ptr-put-u64! w (+ k 6)
+          (call-leaf t_call (ptr-load-u64 w k) (ptr-load-u64 w (+ k 1))
+            (call-leaf t_addr base (ptr-load-u64 w (+ k 2))) (call-leaf t_addr base (ptr-load-u64 w (+ k 3)))
+            (call-leaf t_addr base (ptr-load-u64 w (+ k 4))) (ptr-load-u64 w (+ k 5)))))
+      (set! i (+ i 1))))
+  (while (< put got)
+    (set! r (WRITE (+ base put) (- got put)PAD3))
+    (if (<= r 0) (return (EXIT 92PAD1)))
+    (set! put (+ put r)))
+  (return (EXIT 0PAD1))))
+")
+
+;; ---- Runs ----
+
+;; Repository path of the kernels.
+(def- KERNELS () -> str "ext/ml/rt_aln/cpu/simd_portable_v128.als")
+
+;; Run a command that must succeed.
+(def- must-run ((args (list str))) -> bool (!io !exec)
+  (let ((r (sys-exec args "")))
+    (if (= (at r 0) 0) t (error (cat (format-sexp args) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Compile the kernels alone for one target, with independent IR verification.
+(def- verify-object ((dir str) (label str) (flags (list str))) -> bool (!io !exec)
+  (progn
+    (must-run (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--file" (KERNELS) "--out-obj" (cat dir "/k.o")
+                            "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify") flags))
+    (print (cat "[PASS] --verify-ir " label))
+    t))
+;; Verify the object at every optimization level.
+(def- verify-target ((dir str) (opts (list str)) (flags (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (progn (verify-object dir (string-join (cons (car opts) (cdr flags)) " ") (cons (car opts) flags))
+      (verify-target dir (cdr opts) flags))))
+
+;; Name of a case in diagnostics.
+(def- label ((c Probe)) -> str
+  (cat (Probe-name c) " n=" (str (Probe-n c)) " skew=" (format-sexp (Probe-skew c))))
+
+;; First offset in [i, n) where a and b differ, or n.
+(def- first-diff ((a str) (b str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (fx= (byte a i) (byte b i)))) i (first-diff a b (fx+ i 1) n)))
+
+;; Check every case, and that all bytes outside the outputs are unchanged. Returns the number of failures.
+(def- check-all ((img str) (out str) (cs (list Probe)) (ps (list Placed)) (pos i64) (ulp i64) (bad i64)) -> i64 !io
+  (if (or (null cs) (null ps))
+    (let ((clean (equal (sub out pos (len out)) (sub img pos (len img)))))
+      (print (cat "       largest silu/rmsnorm error " (str ulp) " ULP"))
+      (if clean bad
+        (progn
+          (print-err (cat "[FAIL] stray write after the last output, which ends at image offset " (str pos)
+                       ": first changed byte at " (str (first-diff out img pos (len img)))))
+          (fx+ bad 1))))
+    (let* ((c (car cs)) (p (car ps)) (d (Placed-d p)) (stop (if (fx= d 0) pos d))
+           (v ((Probe-check c) out p))
+           (msg (if (equal (sub out pos stop) (sub img pos stop)) (Verdict-msg v) "wrote outside its output")))
+      (if (equal msg "") nil (print-err (cat "[FAIL] " (label c) ": " msg)))
+      (check-all img out (cdr cs) (cdr ps) (if (fx= d 0) pos (fx+ d (extent (Probe-d c)))) (max2 ulp (Verdict-ulp v))
+        (if (equal msg "") bad (fx+ bad 1))))))
+
+;; Compile the kernels with the driver as a standalone ELF.
+(def- link-driver ((dir str) (a64 bool) (flags (list str))) -> str (!io !exec !fs !fs-ro)
+  (let ((src (cat dir "/driver.als")) (exe (cat dir "/driver.elf")))
+    (progn
+      (write-file src (cat (read-file (KERNELS)) (syscalls (driver) a64)))
+      (must-run (append (list "build/alien" "--alien-s" "--target" (if a64 "aarch64-none" "x86-64-none") "--allow-fp-simd"
+                              "--allow-syscall" "--file" src "--out-elf" exe "--entry" "t_main" "--verify-ir"
+                              "--ir-verify-bin" "build/alien-ir-verify") flags))
+      (must-run (list "chmod" "700" exe))
+      exe)))
+
+;; The driver must report its own failures. Reading a directory fails, which is exit code 91.
+(def- exit-check ((name str) (cmd (list str))) -> i64 (!io !exec)
+  (let ((r (sys-exec (append (list "sh" "-c" "exec \"$@\" < /" "sh") cmd) "")))
+    (if (= (at r 0) 91) 0
+      (progn (print-err (cat "[FAIL] " name ": exit " (str (at r 0)) " on unreadable input, want 91")) 1))))
+
+;; Run the image through one build and check it.
+(def- parity ((dir str) (img str) (cs (list Probe)) (ps (list Placed)) (a64 bool) (runner (list str)) (flags (list str)))
+  -> i64 (!io !exec !fs !fs-ro)
+  (let* ((cmd (append runner (list (link-driver dir a64 flags)))) (r (sys-exec cmd img))
+         (name (cat (if a64 "aarch64 " "x86-64 ") (string-join flags " ") (if (null runner) "" (cat " on " (string-join (cdr runner) " "))))))
+    (if (or (not (= (at r 0) 0)) (not (= (len (at r 1)) (len img))))
+      (progn (print-err (cat "[FAIL] " name ": exit " (str (at r 0)) ", " (str (len (at r 1))) " bytes " (at r 2))) 1)
+      (let ((bad (fx+ (exit-check name cmd) (check-all img (at r 1) cs ps (fx+ 64 (fx* 64 (length cs))) 0 0))))
+        (progn (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name ": " (str (length cs)) " cases, " (str bad) " failures"))
+          bad)))))
+
+;; A DotProd build must fault on a core without the extension. That proves it contains SDOT, and the baseline build
+;; passing on the same core proves that it does not. Core dumps are off because the fault is expected.
+(def- dotprod-faults ((dir str) (img str) (qemu str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((r (sys-exec (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" qemu "-cpu" "cortex-a53"
+                       (link-driver dir t (list "-O2" "--a64-dotprod"))) img)))
+    (if (not (= (at r 0) -4))
+      (progn (print-err (cat "[FAIL] --a64-dotprod on a core without DotProd: exit " (str (at r 0)) ", want -4 (SIGILL)")) 1)
+      (progn (print "[PASS] --a64-dotprod needs a DotProd core (Cortex-A53 rejects it)") 0))))
+
+;; Run the AArch64 builds, or count one skip.
+(def- a64-suite ((dir str) (img str) (cs (list Probe)) (ps (list Placed))) -> (tuple i64 i64) (!io !exec !fs !fs-ro)
+  (let ((qemu (sh/which "qemu-aarch64")))
+    (if (stringp qemu)
+      (let ((a53 (list qemu "-cpu" "cortex-a53")) (big (list qemu "-cpu" "max")))
+        (vec 0 (fx+ (fx+ (fx+ (parity dir img cs ps t a53 (list "-O1")) (parity dir img cs ps t a53 (list "-O2")))
+                           (fx+ (parity dir img cs ps t a53 (list "-Os")) (parity dir img cs ps t big (list "-O2" "--a64-dotprod"))))
+                      (dotprod-faults dir img qemu))))
+      (progn (print "[SKIP] AArch64 parity: qemu-aarch64 not found") (vec 1 0)))))
+
+;; Run the x86-64 builds natively, or count one skip on another host.
+(def- x64-suite ((dir str) (img str) (cs (list Probe)) (ps (list Placed))) -> (tuple i64 i64) (!io !exec !fs !fs-ro)
+  (if (s/contains (at (sys-exec (list "uname" "-m") "") 1) "x86_64")
+    (vec 0 (fx+ (parity dir img cs ps nil nil (list "-O1"))
+                  (fx+ (parity dir img cs ps nil nil (list "-O2")) (parity dir img cs ps nil nil (list "-Os")))))
+    (progn (print "[SKIP] x86-64 parity: not an x86-64 host") (vec 1 0))))
+
+;; Verify every object, run every build and fail on any mismatch.
+(def- suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((opts (list "-O1" "-O2" "-Os")))
+    (verify-target dir opts (list "--target" "x86-64-linux"))
+    (verify-target dir opts (list "--target" "aarch64-linux"))
+    (verify-target dir opts (list "--target" "aarch64-linux" "--a64-dotprod"))
+    (verify-target dir opts (list "--target" "wasm32-none"))
+    (let* ((cs (all-cases)) (ps (place-all cs 64 (fx+ 64 (fx* 64 (length cs))) nil)) (img (build-image cs ps))
+           (x (x64-suite dir img cs ps)) (a (a64-suite dir img cs ps)) (bad (fx+ (at x 1) (at a 1))))
+      (if (= bad 0)
+        (progn (print (if (= (fx+ (at x 0) (at a 0)) 0) "[PASSED] portable v128 kernels"
+                        "[PASSED-WITH-SKIPS] portable v128 kernels")) 0)
+        (error (cat (str bad) " portable v128 kernel failures"))))))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "alien-v128-ml" suite))
+
+(main)
