@@ -1,0 +1,76 @@
+;;; tests/stdlib/media/audio_regress/enc_golden_mods/rows.aln -- Pinned FLAC encoder MD5 digest golden row tables.
+
+(module audio_regress.enc_golden_mods.rows
+  (export enc-rows0 enc-rows1 enc-rows2 enc-rows3 enc-rows4)
+
+  ;; Expected digests and rows of enc-digest, part 1.
+  (def enc-rows0 () -> (list (pair str (list i64)))
+    (list (cons "8b2c176a" (list 2 0 1 16 65 4096 1 0 2 0 0 1)) (cons "52b42784" (list 2 0 1 16 66 4096 2 0 2 0 0 1))
+          (cons "c501e721" (list 2 0 1 16 67 4096 3 0 2 0 0 1)) (cons "bbd5e1df" (list 2 0 1 16 68 4096 4 0 2 0 0 1))
+          (cons "310833a1" (list 0 3 1 16 259 4096 0 0 3 0 2 0)) (cons "22bb86cc" (list 0 8 1 16 259 4096 0 0 3 0 2 0))
+          (cons "c56d1aa0" (list 0 9 1 16 259 4096 0 0 3 0 2 0)) (cons "e6caa261" (list 0 10 1 16 259 4096 0 0 3 0 2 0))
+          (cons "f1dc1ccd" (list 0 11 1 16 259 4096 0 0 3 0 2 0)) (cons "be189869" (list 0 12 1 16 259 4096 0 0 3 0 2 0))
+          (cons "bfb7621b" (list 0 13 1 16 259 4096 0 0 3 0 2 0)) (cons "173c9f39" (list 0 14 1 24 262 4096 0 0 3 0 2 0))
+          (cons "9aa1cb07" (list 0 17 1 24 262 4096 0 0 3 0 2 0)) (cons "a3fd8f35" (list 0 20 1 24 262 4096 0 0 3 0 2 0))
+          (cons "26398244" (list 0 22 1 24 262 4096 0 0 3 0 2 0)) (cons "ac01c2dd" (list 0 23 1 24 262 4096 0 0 3 0 2 0))
+          (cons "22e1f2ac" (list 0 26 1 32 203 4096 0 0 2 0 2 0)) (cons "6d02871f" (list 0 28 1 32 203 4096 0 0 2 0 2 0))
+          (cons "4c99c81c" (list 0 30 1 32 203 4096 0 0 2 0 2 0)) (cons "4a65b673" (list 0 31 1 32 203 4096 0 0 2 0 2 0))
+          (cons "62eea453" (list 1 6 1 16 515 4096 0 0 0 0 2 0)) (cons "b6b6fb2f" (list 1 11 1 16 515 4096 0 0 0 0 2 0))
+          (cons "97d01c96" (list 1 14 1 16 515 4096 0 0 0 0 2 0)) (cons "86c21249" (list 1 22 1 24 515 4096 0 0 0 0 2 0))))
+
+  ;; Expected digests and rows of enc-digest, part 2.
+  (def enc-rows1 () -> (list (pair str (list i64)))
+    (list (cons "c3f44f50" (list 1 29 1 32 130 4096 8 0 0 0 0 0)) (cons "4dcaa57d" (list 4 0 1 16 256 4096 0 0 4 0 2 1))
+          (cons "7eefbd03" (list 4 1 1 16 256 4096 0 0 4 0 2 1)) (cons "39148866" (list 4 4 1 16 256 4096 0 0 4 0 2 1))
+          (cons "cacf9461" (list 4 9 1 16 256 4096 0 0 4 0 2 1)) (cons "02170225" (list 4 13 1 16 256 4096 0 0 4 0 2 1))
+          (cons "dd6589ac" (list 4 22 1 24 254 4096 0 0 1 0 2 1)) (cons "08bb61e2" (list 4 27 1 32 256 4096 0 0 5 0 2 1))
+          (cons "ed43e6a7" (list 4 28 1 32 256 4096 0 0 5 0 2 1)) (cons "5164f243" (list 4 30 1 32 256 4096 0 0 3 0 2 0))
+          (cons "c8b40d8a" (list 4 31 1 32 254 4096 0 0 1 0 2 0)) (cons "b5c5b759" (list 0 3 2 4 33 4096 0 0 0 -1 1 1))
+          (cons "a9ec499d" (list 0 7 2 8 34 4096 0 0 0 -1 1 1)) (cons "82a020fa" (list 0 15 2 16 35 4096 0 0 0 -1 1 1))
+          (cons "4f7ff883" (list 0 23 2 24 36 4096 0 0 0 -1 1 1)) (cons "eea20772" (list 0 27 2 28 37 4096 0 0 0 -1 1 1))
+          (cons "295df7cb" (list 0 28 2 29 38 4096 0 0 0 -1 1 1)) (cons "47234c56" (list 0 31 2 32 39 4096 0 0 0 -1 1 1))
+          (cons "840e6307" (list 3 0 1 24 133 4096 0 0 3 0 2 1)) (cons "5a0a3cb1" (list 3 0 1 24 390 4096 0 0 3 0 2 1))
+          (cons "cd23902b" (list 3 1 1 24 134 4096 0 0 3 0 2 1)) (cons "858752e8" (list 3 1 1 24 391 4096 0 0 3 0 2 1))
+          (cons "9e2ec7d4" (list 3 2 1 24 135 4096 0 0 3 0 2 1)) (cons "25f44b29" (list 3 2 1 24 392 4096 0 0 3 0 2 1))))
+
+  ;; Expected digests and rows of enc-digest, part 3.
+  (def enc-rows2 () -> (list (pair str (list i64)))
+    (list (cons "5f1e0c57" (list 3 3 1 24 136 4096 0 0 3 0 2 1)) (cons "ddf69efc" (list 3 3 1 24 393 4096 0 0 3 0 2 1))
+          (cons "266d7b81" (list 3 4 1 24 137 4096 0 0 3 0 2 1)) (cons "a43fa879" (list 3 4 1 24 394 4096 0 0 3 0 2 1))
+          (cons "20a4e4eb" (list 3 2 1 16 4 4096 0 0 2 0 2 1)) (cons "2c18731f" (list 3 2 1 16 5 4096 0 0 2 0 2 1))
+          (cons "111b5da6" (list 3 2 1 16 6 4096 0 0 2 0 2 1)) (cons "87663b9f" (list 3 2 1 16 7 4096 0 0 2 0 2 1))
+          (cons "6131f8e1" (list 3 2 1 16 8 4096 0 0 2 0 2 1)) (cons "2f2ea691" (list 3 2 1 16 9 4096 0 0 2 0 2 1))
+          (cons "a8005cc7" (list 3 2 1 16 17 4096 0 0 2 0 2 1)) (cons "fab3bf36" (list 3 2 1 16 31 4096 0 0 2 0 2 1))
+          (cons "f7f5dbaf" (list 3 2 1 16 32 4096 0 0 2 0 2 1)) (cons "af967bd0" (list 3 2 1 16 33 4096 0 0 2 0 2 1))
+          (cons "45e7cb0b" (list 8 14 1 16 900 4096 3 15 3 0 0 1)) (cons "5da519d7" (list 8 14 1 16 900 4096 8 15 3 0 0 1))
+          (cons "2b2358d9" (list 8 14 1 16 900 4096 9 15 3 0 0 1)) (cons "873858e3" (list 8 14 1 16 900 4096 10 15 3 0 0 1))
+          (cons "cfe75c52" (list 8 14 1 16 900 4096 11 15 3 0 0 1)) (cons "dff4ac1f" (list 8 14 1 16 900 4096 12 15 3 0 0 1))
+          (cons "303f5094" (list 8 14 1 16 900 4096 13 15 3 0 0 1)) (cons "a83ef76c" (list 8 14 1 16 900 4096 20 15 3 0 0 1))
+          (cons "d195eda3" (list 8 14 1 16 900 4096 32 15 3 0 0 1)) (cons "fef5ca22" (list 8 22 1 24 901 4096 4 15 3 0 0 1))))
+
+  ;; Expected digests and rows of enc-digest, part 4.
+  (def enc-rows3 () -> (list (pair str (list i64)))
+    (list (cons "7919d743" (list 8 22 1 24 901 4096 8 15 3 0 0 1)) (cons "8f1226f1" (list 8 22 1 24 901 4096 9 15 3 0 0 1))
+          (cons "d1560fd3" (list 8 22 1 24 901 4096 11 15 3 0 0 1)) (cons "d1560fd3" (list 8 22 1 24 901 4096 12 15 3 0 0 1))
+          (cons "5d22ec6f" (list 8 22 1 24 901 4096 16 15 3 0 0 1)) (cons "39ec9901" (list 8 30 1 32 902 4096 8 15 3 0 0 1))
+          (cons "46348469" (list 8 14 2 16 603 4096 8 15 3 3 0 1)) (cons "921c4e1b" (list 8 14 2 17 604 4096 8 15 2 1 0 1))
+          (cons "95c2995c" (list 8 30 1 32 902 4096 12 15 3 0 0 1)) (cons "37f82ff9" (list 8 14 2 16 603 4096 12 15 3 3 0 1))
+          (cons "751a7310" (list 8 14 2 17 604 4096 12 15 2 1 0 1)) (cons "ecc25efc" (list 8 12 1 16 3 4096 12 0 2 0 0 1))
+          (cons "1d912fe4" (list 8 12 1 16 12 4096 12 0 2 0 0 1)) (cons "6e05e344" (list 8 12 1 16 13 4096 12 0 2 0 0 1))
+          (cons "646b622b" (list 8 12 1 16 14 4096 12 0 2 0 0 1)) (cons "20aff7eb" (list 8 12 1 16 16 4096 12 0 2 0 0 1))
+          (cons "d515cd5b" (list 8 14 1 16 700 4096 12 4 3 0 0 1)) (cons "c7594516" (list 8 14 1 16 700 4096 8 7 3 0 0 1))
+          (cons "481c5f81" (list 8 10 1 16 2100 1040 8 0 3 0 0 1)) (cons "c2a32a3e" (list 9 15 1 24 512 4096 0 0 3 0 2 0))
+          (cons "15dcbde1" (list 9 16 1 24 512 4096 0 0 3 0 2 0)) (cons "c1db7c1b" (list 9 17 1 24 512 4096 0 0 3 0 2 0))
+          (cons "2f551257" (list 5 0 2 16 200 4096 8 0 3 -1 0 1)) (cons "b8a4057f" (list 5 -7 1 16 200 4096 8 0 3 0 0 1))))
+
+  ;; Expected digests and rows of enc-digest, part 5.
+  (def enc-rows4 () -> (list (pair str (list i64)))
+    (list (cons "e6d48e39" (list 5 64 1 16 200 4096 8 0 3 0 0 1)) (cons "69a73aa4" (list 6 9 1 16 300 4096 8 0 3 0 0 1))
+          (cons "b94c00e9" (list 6 11 1 24 300 4096 0 0 3 0 2 1)) (cons "3f1d578e" (list 7 8 1 16 200 4096 8 0 3 0 0 1))
+          (cons "c0fb4d48" (list 7 8 1 16 64 4096 8 0 3 0 0 1)) (cons "2399e77f" (list 8 12 2 16 127 128 8 0 3 -1 0 1))
+          (cons "1fdb8039" (list 8 12 2 16 128 128 8 0 3 -1 0 1)) (cons "bd8ab631" (list 8 12 2 16 129 128 8 0 3 -1 0 1))
+          (cons "924b6af1" (list 8 12 2 16 256 128 8 0 3 -1 0 1)) (cons "02070389" (list 8 12 2 16 300 128 8 0 3 -1 0 1))
+          (cons "ad56de10" (list 8 12 3 16 130 64 8 0 3 -1 0 1)) (cons "fcf069c2" (list 8 20 2 24 520 256 0 0 3 -1 2 1))
+          (cons "39ff4096" (list 8 12 1 16 130 64 12 0 3 0 0 1))))
+
+)
